@@ -28,7 +28,8 @@ import (
 // are assigned in shuffled order, so ID order differs from name order. Every
 // ID-keyed merge output must be ID-keyed, carry the newest input generation,
 // and hold exactly the name-keyed output's records and envelopes, re-keyed.
-// A deleted name's records drop; an ID the dictionary never assigned fails.
+// A deleted name keeps its records until it revives, then its old ID's
+// records drop; an ID the dictionary never assigned fails.
 func TestIDKeyedMergeMatchesNameKeyed(t *testing.T) {
 	if coreTestProcess(t) {
 		return
@@ -300,14 +301,27 @@ func TestIDKeyedMergeMatchesNameKeyed(t *testing.T) {
 	if _, err = mergeParts(context.Background(), idDir, filepath.Join(idDir, "mixed.sst"), []v2part.Descriptor{m3, s6i}, 0, 0, true, nil, dict, nil); err == nil {
 		t.Fatal("merge of mixed key generations succeeded")
 	}
-	// A deleted name drops with all its records; the rest is unchanged.
+	// A deleted name keeps all its records: its expiry envelope masks older
+	// and classic data until the name revives.
 	dropped := names[0]
 	if ok, err := dict.Delete(string(group), v2part.Route(dropped), []byte(dropped)); err != nil || !ok {
 		t.Fatal("delete", ok, err)
 	}
 	next = v2part.PartID{0xA5, 3} // m3i's part, so rows compare byte for byte
-	path := filepath.Join(idDir, "dropped.sst")
+	path := filepath.Join(idDir, "deleted.sst")
 	dd, err := mergeParts(context.Background(), idDir, path, []v2part.Descriptor{m1i, m2i, latei}, 0, 0, true, nil, dict, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := expanded(path, dd), expanded(partPath(idDir, m3i), m3i); len(got) != len(want) {
+		t.Fatalf("deleted name: %d rows, want all %d", len(got), len(want))
+	}
+	// A revived name's old ID drops with all its records; the rest is unchanged.
+	if _, _, err := dict.Append(string(group), v2part.Route(dropped), []byte(dropped), 0); err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.Join(idDir, "dropped.sst")
+	dd, err = mergeParts(context.Background(), idDir, path, []v2part.Descriptor{m1i, m2i, latei}, 0, 0, true, nil, dict, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,11 +335,11 @@ func TestIDKeyedMergeMatchesNameKeyed(t *testing.T) {
 	}
 	got := expanded(path, dd)
 	if len(want) == len(expanded(partPath(idDir, m3i), m3i)) || len(got) != len(want) {
-		t.Fatalf("deleted name: %d rows, want %d", len(got), len(want))
+		t.Fatalf("revived name: %d rows, want %d", len(got), len(want))
 	}
 	for i := range want {
 		if !bytes.Equal(got[i].Key, want[i].Key) || !bytes.Equal(got[i].Value, want[i].Value) {
-			t.Fatalf("deleted name: row %d differs", i)
+			t.Fatalf("revived name: row %d differs", i)
 		}
 	}
 	// A dictionary that never assigned the parts' IDs fails the merge.
