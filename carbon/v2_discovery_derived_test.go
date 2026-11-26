@@ -86,46 +86,19 @@ func TestV2DiscoveryDerivedNotPersisted(t *testing.T) {
 		t.Fatalf("discovery left files at rest: %v", err)
 	}
 
-	// Plant the previous build's startup projection: a whole base and a name
-	// log whose last record is torn. It lists two names the catalogs no longer
-	// hold and lacks late.c.
-	var old v2index.Catalog
-	if err := old.SetDir(indexDir); err != nil {
+	// Plant what the previous build left: a base file and a name log (with a
+	// torn last record) listing two names the catalogs no longer hold.
+	if err := os.MkdirAll(indexDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := old.Publish(1, []string{"keep.a", "keep.b", "stale.moved"}); err != nil {
-		t.Fatal(err)
+	for name, body := range map[string]string{
+		"base-000001.fc": "keep.a keep.b stale.moved stale.expired",
+		"log-000001":     "stale.expired\x09\x00\x00\x00\x01\x02",
+	} {
+		if err := os.WriteFile(filepath.Join(indexDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := old.Apply(2, []string{"stale.expired"}, nil); err != nil {
-		t.Fatal(err)
-	}
-	old.Close()
-	logs, _ := filepath.Glob(filepath.Join(indexDir, "log-*"))
-	bases, _ := filepath.Glob(filepath.Join(indexDir, "base-*"))
-	if len(logs) == 0 || len(bases) != 1 {
-		t.Fatalf("fixture: logs %v bases %v", logs, bases)
-	}
-	f, err := os.OpenFile(logs[len(logs)-1], os.O_WRONLY|os.O_APPEND, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.Write([]byte{9, 0, 0, 0, 1, 2}); err != nil { // torn record
-		t.Fatal(err)
-	}
-	f.Close()
-	// The fixture is one the previous build served at once on restart.
-	probe := filepath.Join(t.TempDir(), "probe")
-	if err := os.CopyFS(probe, os.DirFS(indexDir)); err != nil {
-		t.Fatal(err)
-	}
-	var check v2index.Catalog
-	if err := check.SetDir(probe); err != nil {
-		t.Fatal(err)
-	}
-	if got := slices.Collect(check.Snapshot().Names()); !slices.Equal(got, []string{"keep.a", "keep.b", "stale.expired", "stale.moved"}) {
-		t.Fatalf("fixture projection serves %v", got)
-	}
-	check.Close()
 
 	globs := []string{"*", "keep.*", "stale.*", "late.*", "*.c", "keep.{a,b}", "nothing.*"}
 	for restart := 0; restart < 2; restart++ {

@@ -23,8 +23,6 @@ func TestFrontCodedMatchesOldIndex(t *testing.T) {
 	}
 	for seed := int64(1); seed <= 24; seed++ {
 		rng := rand.New(rand.NewSource(seed))
-		// Even seeds keep the base in a file and reopen it after each install.
-		file := seed%2 == 0
 		name := func() string {
 			// Long shared prefixes and short tails exercise front coding.
 			parts := make([]string, 1+rng.Intn(5))
@@ -35,11 +33,6 @@ func TestFrontCodedMatchesOldIndex(t *testing.T) {
 		}
 		var nc Catalog
 		var oc oldCatalog
-		if file {
-			if err := nc.SetDir(t.TempDir()); err != nil {
-				t.Fatal(err)
-			}
-		}
 		t.Cleanup(nc.Close)
 		for revision := uint64(1); revision <= 120; revision++ {
 			var add, remove []string
@@ -67,24 +60,11 @@ func TestFrontCodedMatchesOldIndex(t *testing.T) {
 			if (nerr == nil) != (oerr == nil) {
 				t.Fatalf("seed %d rev %d: errors differ: %v vs %v", seed, revision, nerr, oerr)
 			}
-			settled := rng.Intn(3) == 0
-			if settled {
+			if rng.Intn(3) == 0 {
 				for nc.settle(); nc.job != nil; nc.settle() {
 				}
 			}
 			ns, os := nc.Snapshot(), oc.Snapshot()
-			if file && len(ns.levels) > 0 && ns.levels[0].path != "" {
-				reopened, err := openRun(ns.levels[0].path)
-				if err != nil {
-					t.Fatalf("seed %d rev %d: reopen: %v", seed, revision, err)
-				}
-				base := &level{run: reopened, dead: ns.levels[0].dead}
-				if !slices.Equal(levelNames(base), levelNames(ns.levels[0])) {
-					t.Fatalf("seed %d rev %d: reopened base differs", seed, revision)
-				}
-			} else if file && settled && len(ns.levels) > 0 && nc.Err() == nil {
-				t.Fatalf("seed %d rev %d: base is not file-backed", seed, revision)
-			}
 			want := slices.Collect(os.Names())
 			if ns.Len() != os.Len() || ns.Revision() != os.Revision() || !slices.Equal(slices.Collect(ns.Names()), want) || !ns.EqualNames(want) {
 				t.Fatalf("seed %d rev %d: names differ", seed, revision)
@@ -111,4 +91,37 @@ func TestFrontCodedMatchesOldIndex(t *testing.T) {
 			}
 		}
 	}
+}
+
+// settle waits for the background base merge and installs it.
+func (c *Catalog) settle() { c.install(c.Snapshot(), true) }
+
+// Apply never runs the base merge: heap levels stay below 1/levelFanout of
+// the base and the merge is installed by the next writer call or settle.
+func TestBaseMergeInstalls(t *testing.T) {
+	var c Catalog
+	defer c.Close()
+	name := func(i, salt int) string { return fmt.Sprintf("app%d.host%04d.metric%d.%d", i%7, i, salt, i%13) }
+	var first, add []string
+	for i := range 64000 {
+		first = append(first, name(i, 1))
+	}
+	for i := range 10000 {
+		add = append(add, name(i, 2))
+	}
+	if err := c.Publish(1, first); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < len(add); i += 1000 {
+		if err := c.Apply(uint64(2+i/1000), add[i:i+1000], nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for c.settle(); c.job != nil; c.settle() {
+	}
+	s := c.Snapshot()
+	if s.Len() != 74000 || s.levels[0].n <= 64000 {
+		t.Fatalf("merge not installed: levels=%d len=%d", s.Levels(), s.Len())
+	}
+	checkLevels(t, s)
 }
