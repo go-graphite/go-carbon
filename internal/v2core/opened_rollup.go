@@ -330,8 +330,13 @@ func (c *PolicyCatalog) readIdentity(meta RollupMetadata, slim bool, key v2part.
 	}
 	h := c.lookup(id)
 	known := key.ByID && h != nil && h.dictID.Load() != 0
+	ended := false
 	if known && (h.policy.Group != key.Group || h.vshard != key.VShard || h.dictID.Load() != key.Local+1) {
-		return nil, errors.New("inconsistent rollup dictionary identity")
+		// A revived name's rows from before its expiry carry the old ID.
+		if h.policy.Group != key.Group || h.vshard != key.VShard || !c.deadDictID(string(key.Group), key.VShard, key.Local) {
+			return nil, errors.New("inconsistent rollup dictionary identity")
+		}
+		known, ended = false, true
 	}
 	var named uint32
 	if !slim || !known {
@@ -352,7 +357,8 @@ func (c *PolicyCatalog) readIdentity(meta RollupMetadata, slim bool, key v2part.
 	if err != nil {
 		return nil, err
 	}
-	if key.ByID && !known {
+	// A deleted ID is never the name's ID: its revival is admitted anew.
+	if key.ByID && !known && !ended && !meta.Expired && !c.deadDictID(string(key.Group), key.VShard, key.Local) {
 		h.rememberDictID(key.Local)
 	} else if named != 0 {
 		h.rememberDictID(named - 1)
