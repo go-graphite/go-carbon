@@ -2,9 +2,13 @@ package carbon
 
 import (
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -92,6 +96,9 @@ func TestV2DictionaryDiscoveryMatchesParts(t *testing.T) {
 	await("unsealed", want)
 	app.Stop()
 	globs := []string{"*", "c.*", "e.*", "*.revived", "*.{sealed,unsealed}", "nothing.*"}
+	// Sealed, pending (u.unsealed), expired (dictionary entry deleted, classic
+	// masked) and revived names, by wildcard and by literal prefix.
+	queries := []string{"*", "c.*", "e.*", "r.*", "s.*", "u.*", "*.revived", "*.{sealed,unsealed}", "c.expired", "e.expired", "c.revived", "r.revived", "u.unsealed", "c.s*", "nothing.*"}
 	for restart := 0; restart < 2; restart++ {
 		app = setup(0)
 		if err := app.Start(); err != nil {
@@ -118,6 +125,46 @@ func TestV2DictionaryDiscoveryMatchesParts(t *testing.T) {
 		}
 		if got, ref := matchAll(t, app.v2.catalog.Snapshot(), globs), matchAll(t, parts.Snapshot(), globs); !slices.EqualFunc(got, ref, slices.Equal[[]string]) {
 			t.Fatalf("restart %d: dictionary find %v, part-derived %v", restart, got, ref)
+		}
+		// Find before the first publication: HTTP find on an unpublished
+		// catalog seeks the dictionary and answers like the parts.
+		base := "http://" + app.Carbonserver.HTTPListener().Addr().String()
+		finds := func(source v2index.Source) []string {
+			t.Helper()
+			if err := app.Carbonserver.SetV2Catalog(source); err != nil {
+				t.Fatal(err)
+			}
+			out := make([]string, len(queries))
+			for i, query := range queries {
+				response, err := http.Get(base + "/metrics/find/?format=json&query=" + url.QueryEscape(query))
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(response.Body)
+				response.Body.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				out[i] = fmt.Sprintf("%d %s", response.StatusCode, body)
+			}
+			return out
+		}
+		early := &v2PublishedCatalog{early: app.v2.catalog.early}
+		if _, ok := early.PrefixNames(""); !ok {
+			t.Fatal("unpublished catalog does not answer from the dictionary")
+		}
+		if _, ok := app.v2.catalog.PrefixNames(""); ok {
+			t.Fatal("published catalog still answers from the dictionary")
+		}
+		got, ref := finds(early), finds(&parts)
+		if !slices.Equal(got, ref) {
+			t.Fatalf("restart %d: find before publication\n%q\npart-derived\n%q", restart, got, ref)
+		}
+		if !strings.Contains(got[0], "u") || !strings.Contains(got[1], "c.revived") {
+			t.Fatalf("restart %d: find before publication is empty: %q", restart, got[:2])
+		}
+		if err := app.Carbonserver.SetV2Catalog(&app.v2.catalog); err != nil {
+			t.Fatal(err)
 		}
 		app.Stop()
 	}

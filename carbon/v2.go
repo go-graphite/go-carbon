@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -284,6 +285,40 @@ func (app *App) startV2() error {
 	if v.quotas == nil {
 		dict = v.store.Core.DiscoveryDictionary()
 	}
+	// withClassic adds the classic names with prefix that masks do not hide.
+	// Owner names arrive sorted and unique; only classic names are sorted.
+	withClassic := func(names []string, masks map[string]bool, prefix string) []string {
+		var classic []string
+		for _, name := range classicNames {
+			if strings.HasPrefix(name, prefix) && !masks[name] {
+				classic = append(classic, name)
+			}
+		}
+		slices.Sort(classic)
+		return v2read.MergeNames(names, slices.Compact(classic))
+	}
+	// dictNames lists the visible names with prefix from the dictionary: its
+	// live entries are the visible v2 names (a name is admitted before its
+	// first point is durable and deleted once its expiry is), and a classic
+	// name needs a mask only when it is not visible, which is exactly a
+	// deleted entry. No part is read and owner hydration is not awaited.
+	// With prefix "" it is the startup publication; with a glob's literal
+	// prefix it answers find until that publication, the way an index seek
+	// does, so find does not wait for the listing.
+	dictNames := func(prefix string) []string {
+		live, deleted := dict.Names(runtime.GOMAXPROCS(0), []byte(prefix))
+		names := v2read.MergeNames(live...)
+		masks := make(map[string]bool, len(deleted))
+		for _, name := range deleted {
+			if _, visible := slices.BinarySearch(names, name); !visible {
+				masks[name] = true
+			}
+		}
+		return withClassic(names, masks, prefix)
+	}
+	if dict != nil {
+		v.catalog.early = dictNames
+	}
 	var moreQueued bool
 	refreshOnce := func() (refreshErr error) {
 		var quotaFence uint64
@@ -293,39 +328,18 @@ func (app *App) startV2() error {
 		old := v.catalog.Snapshot()
 		if !initialized {
 			var names []string
-			var masks map[string]bool
 			if dict != nil {
-				// The dictionary's live entries are the visible v2 names: a
-				// name is admitted before its first point is durable and is
-				// deleted once its expiry is. A classic name needs a mask only
-				// when it is not visible, which is exactly a deleted entry.
-				// No part is read and owner hydration is not awaited; it
-				// starts once this catalog is published, so it does not take
-				// the processors the listing needs (beside it, a listing of
-				// 8.5M names took 4.7 s instead of 2.1 s).
-				live, deleted := dict.Names(runtime.GOMAXPROCS(0))
-				names = v2read.MergeNames(live...)
-				masks = make(map[string]bool, len(deleted))
-				for _, name := range deleted {
-					if _, visible := slices.BinarySearch(names, name); !visible {
-						masks[name] = true
-					}
-				}
+				// Owner hydration starts once this catalog is published, so
+				// it does not take the processors the listing needs (beside
+				// it, a listing of 8.5M names took 4.7 s instead of 2.1 s).
+				names = dictNames("")
 			} else {
-				var err error
-				if names, masks, err = r.NamesWithMasks(ctx); err != nil {
+				parts, masks, err := r.NamesWithMasks(ctx)
+				if err != nil {
 					return err
 				}
+				names = withClassic(parts, masks, "")
 			}
-			// Owner names arrive sorted and unique; only classic names are sorted.
-			var classic []string
-			for _, name := range classicNames {
-				if !masks[name] {
-					classic = append(classic, name)
-				}
-			}
-			slices.Sort(classic)
-			names = v2read.MergeNames(names, slices.Compact(classic))
 			if err := publishV2QuotasContext(ctx, v.quotas, quotaFence, r, names, historicalQuota); err != nil {
 				return err
 			}
@@ -620,9 +634,29 @@ func (v *v2Runtime) close() {
 	}
 }
 
-// v2PublishedCatalog exposes only the latest immutable publication to HTTP.
+// v2PublishedCatalog exposes only the latest immutable publication to HTTP
+// and, until the first one, the dictionary's answer for a find prefix.
 // Its single background owner performs refresh and quota fencing.
-type v2PublishedCatalog struct{ v2index.Catalog }
+type v2PublishedCatalog struct {
+	v2index.Catalog
+	early   func(prefix string) []string // set before HTTP serves; nil without a dictionary
+	earlyMu sync.Mutex                   // one early listing at a time bounds its memory
+}
+
+// PrefixNames answers find before the first publication: the names with
+// prefix that publication holds, listed from the dictionary. A broad prefix
+// costs a listing, so concurrent early finds take turns.
+func (c *v2PublishedCatalog) PrefixNames(prefix string) ([]string, bool) {
+	if c.early == nil {
+		return nil, false
+	}
+	c.earlyMu.Lock()
+	defer c.earlyMu.Unlock()
+	if c.Snapshot().Revision() != 0 {
+		return nil, false
+	}
+	return c.early(prefix), true
+}
 
 // forceMerge (POST /admin/v2/merge) merges every owner's parts down to one per
 // group and time partition and replies {"merges": n}. Repeat until n is 0.
