@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -355,4 +357,110 @@ func testV2UnionExpiryReset(t *testing.T, early bool) {
 	}
 	checkReset()
 	checkRender()
+}
+
+// TestV2UnionExpiryMergeKeepsClassicMasked: an expired name is deleted from
+// the store dictionary, and a forced merge then covers the part recording
+// its expiry. The merge keeps the deleted name's rows, so after a restart
+// its expiry still masks the classic history of the same name.
+func TestV2UnionExpiryMergeKeepsClassicMasked(t *testing.T) {
+	if isolatedTestProcess(t) {
+		return
+	}
+	root := t.TempDir()
+	setup := func(expire time.Duration) *App {
+		app := v2TestApp(t, root)
+		retentions, err := persister.ParseRetentionDefs("1s:1h")
+		if err != nil {
+			t.Fatal(err)
+		}
+		app.Config.Whisper.Schemas[0].Retentions = retentions
+		app.Config.Whisper.StoreExpiration = &Duration{expire}
+		return app
+	}
+	app := setup(5 * time.Second)
+	if !app.Config.V2.IDKeys {
+		t.Fatal("test needs ID-keyed parts")
+	}
+	stamp := time.Now().Unix() - 10
+	for _, name := range []string{"old", "overlap"} {
+		w, err := whisper.Create(filepath.Join(app.Config.Whisper.DataDir, name+".wsp"), app.Config.Whisper.Schemas[0].Retentions, whisper.Average, .5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = w.UpdateMany([]*whisper.TimeSeriesPoint{{Time: int(stamp), Value: 2}}); err != nil {
+			t.Fatal(err)
+		}
+		if err = w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := app.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if app != nil {
+			app.Stop()
+		}
+	}()
+	conn, err := net.Dial("tcp", app.v2.server.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = fmt.Fprintf(conn, "overlap 11 %d\n", stamp); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	checkMasked := func(what string) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			masked, err := app.v2.reader.Masked(t.Context(), "overlap")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if masked && app.v2.catalog.Snapshot().Len() == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: expiry does not mask classic: masked=%v names=%v", what, masked, app.v2.catalog.Snapshot().Len())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if b := v2HTTP(t, app, "/metrics/find/?format=json&query=*"); !strings.Contains(string(b), "old") || strings.Contains(string(b), "overlap") {
+			t.Fatalf("%s: expired union names: %s", what, b)
+		}
+		// The masked name renders nothing (404); classic history would render 2.
+		resp, err := http.Get(fmt.Sprintf("http://%s/render/?format=json&target=overlap&from=%d&until=%d", app.Carbonserver.HTTPListener().Addr(), stamp-1, stamp))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusNotFound && strings.Contains(string(b), "2") {
+			t.Fatalf("%s: classic history resurrected: %d %s %v", what, resp.StatusCode, b, err)
+		}
+	}
+	checkMasked("expired")
+	merges := 0
+	for {
+		n, err := app.v2.store.Core.ForceMerge()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+		merges += n
+	}
+	if merges == 0 {
+		t.Fatal("no merge covered the expiry")
+	}
+	checkMasked("merged")
+	app.Stop()
+	app = setup(0)
+	if err := app.Start(); err != nil {
+		t.Fatal(err)
+	}
+	checkMasked("merged and restarted")
 }

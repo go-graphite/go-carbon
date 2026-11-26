@@ -79,12 +79,14 @@ type mergeNames struct {
 	name       []byte
 }
 
-// live reports whether the merge keeps ID-keyed metric k: its ID is the
-// newest entry of a name that is not deleted. A deleted name's ID, and the
-// old ID of a revived name (assigned, but no name's newest entry), drop
-// with all their records. An ID the dictionary never assigned is an error,
-// never a drop: a lost or foreign dictionary must not delete data. Without
-// a dictionary every metric is kept.
+// live reports whether the merge keeps ID-keyed metric k: its ID is a
+// name's newest entry, deleted or not. A deleted name (expired, moved out)
+// keeps its records until it revives: its envelope's expiry masks the
+// name's older and classic data, as on reads (keyName). The old ID of a
+// revived name (assigned, but no name's newest entry) drops with all its
+// records. An ID the dictionary never assigned is an error, never a drop:
+// a lost or foreign dictionary must not delete data. Without a dictionary
+// every metric is kept.
 //
 // The common case reads no dictionary: the identity of the envelope's
 // numeric ID (metaID) holds k's ID as its current one, set by the seal that
@@ -101,11 +103,9 @@ func (n *mergeNames) live(k v2part.Key, metaID uint64) (bool, error) {
 			return true, nil
 		}
 	}
-	var e v2dict.Entry
 	var ok bool
-	n.name, e, ok = n.dict.LookupID(string(k.Group), k.VShard, k.Local, n.name[:0])
-	if ok {
-		return !e.Deleted(), nil
+	if n.name, _, ok = n.dict.LookupID(string(k.Group), k.VShard, k.Local, n.name[:0]); ok {
+		return true, nil
 	}
 	if k.Local >= n.dict.NextID(string(k.Group), k.VShard) {
 		return false, errors.New("ID-keyed part holds an ID the store dictionary never assigned")
