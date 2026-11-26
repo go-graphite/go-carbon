@@ -8,6 +8,8 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 )
 
 // Iter walks one vshard's names in sorted order over a fixed view: the
@@ -404,4 +406,44 @@ func (d *Dict) mergeKind(in []*level, compact bool) error {
 		}
 	}
 	return nil
+}
+
+// Names lists the dictionary for discovery: per (group, vshard) scope, in
+// sorted order, the names whose newest entry is live, and every name whose
+// newest entry is deleted. Up to procs scopes are scanned at once. Names
+// appended during the call may or may not be listed.
+func (d *Dict) Names(procs int) (live [][]string, deleted []string) {
+	type scope struct {
+		group  string
+		vshard uint16
+	}
+	var scopes []scope
+	for i := range d.shards {
+		sh := &d.shards[i]
+		sh.mu.RLock()
+		for sk := range sh.scopeIx {
+			sl := len(sk) - 2
+			scopes = append(scopes, scope{sk[:sl-1], binary.BigEndian.Uint16([]byte(sk[sl:]))})
+		}
+		sh.mu.RUnlock()
+	}
+	live = make([][]string, len(scopes))
+	dead := make([][]string, max(1, procs))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for p := range dead {
+		wg.Go(func() {
+			for i := int(next.Add(1) - 1); i < len(scopes); i = int(next.Add(1) - 1) {
+				for name, e := range d.Entries(scopes[i].group, scopes[i].vshard) {
+					if e.Deleted() {
+						dead[p] = append(dead[p], string(name))
+					} else {
+						live[i] = append(live[i], string(name))
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return live, slices.Concat(dead...)
 }

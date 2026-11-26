@@ -223,6 +223,7 @@ type coreOwner struct {
 	hydrateErr          error
 	hydrated            atomic.Bool
 	backgroundHydration *sync.Mutex
+	dictCovered         bool // the store dictionary lists every name (deferOwnerRollups)
 
 	ready          []atomic.Uint64
 	work           chan struct{}
@@ -547,10 +548,11 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 				if err = db.Set(rollupDirectoryKey, []byte(absolute), pebble.Sync); err != nil {
 					return err
 				}
-				lazy, err := deferOwnerRollups(db, identities.partDict())
+				lazy, covered, err := deferOwnerRollups(db, identities.partDict())
 				if err != nil {
 					return err
 				}
+				o.dictCovered = covered
 				r := newCoreRollups()
 				r.db, r.identities = db, identities
 				var copied bool
