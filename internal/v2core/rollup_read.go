@@ -881,7 +881,7 @@ func readRollupPart(ctx context.Context, it *archiveIter, scope []byte, identiti
 		if err != nil {
 			return nil, err
 		}
-		h, err := identities.readIdentity(meta, slim, key, &definition)
+		h, err := identities.readIdentity(meta, slim, key, names.deletedKey(key), &definition)
 		if err != nil {
 			return nil, err
 		}
