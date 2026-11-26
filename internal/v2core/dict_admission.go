@@ -13,10 +13,13 @@ import (
 )
 
 // AdmitNames gives every identity in hs that has no dictionary ID yet its
-// ID now, with its durable policy suffix, then syncs the dictionary once:
-// the producer's drain calls it where it syncs its catalog, so a name is
-// durable in the dictionary before any L0 run or seal carries its points,
-// and a seal finds the ID already present. A deleted (expired) name stays
+// ID now, with its durable policy suffix, and writes the records to the
+// dictionary log without an fsync. The producer's drain calls it before
+// core sees the points, so a name's record reaches the log before any L0
+// run carries its points and survives a kill -9 as that run does (both sit
+// in the page cache); the seal's Sync (seal plan) makes it durable against
+// power loss before a part names its ID, and the seal finds the ID already
+// present. Syncing here cost one fsync per drain. A deleted (expired) name stays
 // deleted: its first seal, after its owner hydrated, revives it, so until
 // then reads by name find its expired rows and keep its reset barrier.
 // Identities may repeat. It is a no-op without a store dictionary
@@ -38,7 +41,7 @@ func (e *coreEngine) AdmitNames(hs []*ApplicationPolicy) error {
 	if err := e.identities.dictAppend(d, hs, false); err != nil {
 		return err
 	}
-	return d.Sync() // no fsync when an earlier Sync covers every append
+	return d.Write() // the seal syncs: one fsync per seal, not per drain
 }
 
 // dictAppend appends the names of ms that have no dictionary ID yet, each

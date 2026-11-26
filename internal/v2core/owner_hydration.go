@@ -64,8 +64,9 @@ func deferOwnerRollups(db *pebble.DB, dict *v2dict.Dict) (lazy, covered bool, er
 // DiscoveryDictionary returns the store dictionary when it lists every name
 // the owners hold, else nil (no dictionary, or an owner holds copied, legacy
 // or name-keyed parts): then only the parts can list the names. A dictionary
-// name is durable before any L0 run or seal carries its points (AdmitNames)
-// and is deleted once its expiry is durable (dictDeleteExpired, recover).
+// name reaches the log before any L0 run carries its points and is synced
+// before any seal does (AdmitNames), and is deleted once its expiry is
+// durable (dictDeleteExpired, recover).
 func (e *coreEngine) DiscoveryDictionary() *v2dict.Dict {
 	for _, o := range e.owners {
 		if o == nil || !o.dictCovered {

@@ -435,7 +435,7 @@ func (p *Producer) Seal() error {
 	return nil
 }
 
-// Drain syncs the catalog and the dictionary IDs of new names, then sends the exact queued order to core. On
+// Drain syncs the catalog, writes the dictionary IDs of new names, then sends the exact queued order to core. On
 // layer 3 core writes it to L0 run files at its next publication.
 func (p *Producer) Drain() error {
 	if p.failed != nil {
@@ -453,10 +453,12 @@ func (p *Producer) Drain() error {
 			return p.fail(err)
 		}
 	}
-	// New names got their packed dictionary IDs at admission; they are
-	// durable before core sees their points: at most one fsync per drain.
+	// New names got their packed dictionary IDs at admission; the drain
+	// writes their records to the dictionary log before core sees their
+	// points, without an fsync (the next seal syncs them, before a part
+	// names an ID).
 	if d := p.engine.Dictionary(); d != nil {
-		if err := d.Sync(); err != nil {
+		if err := d.Write(); err != nil {
 			return p.fail(err)
 		}
 	}
