@@ -300,13 +300,9 @@ func (app *App) startV2() error {
 				// deleted once its expiry is. A classic name needs a mask only
 				// when it is not visible, which is exactly a deleted entry.
 				// No part is read and owner hydration is not awaited; it
-				// starts here, as the part-derived path started it, and runs
-				// beside the listing for renders, seals and publications.
-				v.wg.Go(func() {
-					if err := r.AwaitHydration(ctx); err != nil && ctx.Err() == nil {
-						zapwriter.Logger("v2").Error("v2 owner hydration failed", zap.Error(err))
-					}
-				})
+				// starts once this catalog is published, so it does not take
+				// the processors the listing needs (beside it, a listing of
+				// 8.5M names took 4.7 s instead of 2.1 s).
 				live, deleted := dict.Names(runtime.GOMAXPROCS(0))
 				names = v2read.MergeNames(live...)
 				masks = make(map[string]bool, len(deleted))
@@ -337,6 +333,14 @@ func (app *App) startV2() error {
 				return err
 			}
 			initialized = true
+			if dict != nil {
+				// Renders, seals and publications need the owners hydrated.
+				v.wg.Go(func() {
+					if err := r.AwaitHydration(ctx); err != nil && ctx.Err() == nil {
+						zapwriter.Logger("v2").Error("v2 owner hydration failed", zap.Error(err))
+					}
+				})
+			}
 			return nil
 		}
 		var add []string
@@ -491,6 +495,17 @@ func (app *App) startV2() error {
 	v.wg.Add(1)
 	go func() {
 		defer v.wg.Done()
+		failed := func(err error) bool {
+			if err != nil && ctx.Err() == nil {
+				zapwriter.Logger("v2").Error("v2 discovery publication failed", zap.Error(err))
+				v.server.Abort(err)
+			}
+			return err != nil
+		}
+		// The first publication runs at once, not at the first tick.
+		if failed(refresh()) {
+			return
+		}
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -531,12 +546,7 @@ func (app *App) startV2() error {
 
 					return refresh()
 				}
-				if err := maintain(); err != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					zapwriter.Logger("v2").Error("v2 discovery publication failed", zap.Error(err))
-					v.server.Abort(err)
+				if failed(maintain()) {
 					return
 				}
 			}
