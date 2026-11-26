@@ -409,10 +409,12 @@ func (d *Dict) mergeKind(in []*level, compact bool) error {
 }
 
 // Names lists the dictionary for discovery: per (group, vshard) scope, in
-// sorted order, the names whose newest entry is live, and every name whose
-// newest entry is deleted. Up to procs scopes are scanned at once. Names
-// appended during the call may or may not be listed.
-func (d *Dict) Names(procs int) (live [][]string, deleted []string) {
+// sorted order, the names with prefix whose newest entry is live, and every
+// name with prefix whose newest entry is deleted. A nil prefix lists all
+// names (startup discovery); a glob's literal prefix answers find before
+// that discovery is published. Up to procs scopes are scanned at once.
+// Names appended during the call may or may not be listed.
+func (d *Dict) Names(procs int, prefix []byte) (live [][]string, deleted []string) {
 	type scope struct {
 		group  string
 		vshard uint16
@@ -434,13 +436,14 @@ func (d *Dict) Names(procs int) (live [][]string, deleted []string) {
 	for p := range dead {
 		wg.Go(func() {
 			for i := int(next.Add(1) - 1); i < len(scopes); i = int(next.Add(1) - 1) {
-				for name, e := range d.Entries(scopes[i].group, scopes[i].vshard) {
+				d.Scan(scopes[i].group, scopes[i].vshard, prefix, func(name []byte, e Entry) bool {
 					if e.Deleted() {
 						dead[p] = append(dead[p], string(name))
 					} else {
 						live[i] = append(live[i], string(name))
 					}
-				}
+					return true
+				})
 			}
 		})
 	}
