@@ -2,12 +2,16 @@ package v2core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -329,5 +333,111 @@ func TestDictLivenessMoveOut(t *testing.T) {
 	}
 	if !live(a.Fence.Group, v2part.Route(v2part.ID(stay)), stay) || !live("other", moved, "fixture.metric") {
 		t.Fatal("move-out deleted a name outside the moved vshard of the group")
+	}
+}
+
+// TestDictLivenessKillAfterDeleteAndAdmission SIGKILLs a store after its
+// seal deleted expired dead.a and a later admission wrote fresh.c to the
+// dictionary log without an fsync, then tears the log's tail. Restart must
+// keep dead.a deleted with no ID, keep keep.b's ID, find fresh.c under the
+// ID admission gave it (the written record survives the kill), and revive
+// dead.a under a new ID of its scope, never its deleted one.
+func TestDictLivenessKillAfterDeleteAndAdmission(t *testing.T) {
+	const fresh uint64 = 9
+	if root := os.Getenv("V2_DICTLIVE_KILL2_ROOT"); root != "" {
+		v2part.IDKeys.Store(true)
+		cfg := coreTestConfig()
+		cfg.Shards, cfg.Producers, cfg.Owners = 1, 1, 1
+		cfg.Rollups = true
+		cfg.SealInterval = time.Hour
+		l := &dictLiveness{t: t, root: root, cfg: cfg, now: time.Unix(1794700800, 0).Add(2 * time.Minute)}
+		dictLiveOrder, _ = strconv.ParseUint(os.Getenv("V2_DICTLIVE_CURSOR"), 10, 64)
+		l.open()
+		l.seal() // expires dead.a: the delete is synced after the part
+		if _, ok := l.live("dead.a"); ok {
+			t.Fatal("child: dead.a not deleted by its expiry seal")
+		}
+		_, policy := rollupTestPolicy(t, "fresh.c", "1s:1d,1m:30d", sealrollup.Average, .5)
+		h, err := l.e.RegisterApplicationPolicy(fresh, "fresh.c", policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen := l.e.Dictionary().Generation()
+		if err = l.e.AdmitNames([]*ApplicationPolicy{h}); err != nil {
+			t.Fatal(err)
+		}
+		id, ok := l.identityID(fresh)
+		if !ok || l.e.Dictionary().Generation() != gen {
+			t.Fatalf("child: admission id=%d ok=%v, or it fsynced", id, ok)
+		}
+		fmt.Printf("ADMITTED %d\n", id)
+		p, _ := os.FindProcess(os.Getpid())
+		_ = p.Kill()
+		select {}
+	}
+	l := newDictLiveness(t)
+	l.write(dictLiveDead, dictLiveKeep)
+	old, okOld := l.live("dead.a")
+	keep, okKeep := l.live("keep.b")
+	if !okOld || !okKeep {
+		t.Fatal("names not live after their first seal")
+	}
+	l.close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDictLivenessKillAfterDeleteAndAdmission$", "-test.v")
+	cmd.Env = append(os.Environ(), "V2_DICTLIVE_KILL2_ROOT="+l.root, fmt.Sprintf("V2_DICTLIVE_CURSOR=%d", dictLiveOrder))
+	out, err := cmd.CombinedOutput()
+	var freshID uint64
+	for _, line := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(line); len(f) == 2 && f[0] == "ADMITTED" {
+			freshID, _ = strconv.ParseUint(f[1], 10, 32)
+		}
+	}
+	exit := &exec.ExitError{}
+	if !strings.Contains(string(out), "ADMITTED") || !errors.As(err, &exit) || !exit.Sys().(syscall.WaitStatus).Signaled() {
+		t.Fatalf("child did not admit and die by SIGKILL (%v): %s", err, out)
+	}
+	logs, _ := filepath.Glob(filepath.Join(storeDictDir(l.root), "*.log"))
+	if len(logs) == 0 {
+		t.Fatal("no dictionary log")
+	}
+	slices.Sort(logs)
+	f, err := os.OpenFile(logs[len(logs)-1], os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Write([]byte{60, 0, 0, 0, 1, 2, 3, 4, 9, 0, 't', 'e'}); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	l.now = l.now.Add(2 * time.Minute)
+	l.open()
+	defer l.cleanup()
+	check := func(when string) {
+		t.Helper()
+		if !l.expiredInParts(dictLiveDead) {
+			t.Fatalf("%s: dead.a expiry part lost", when)
+		}
+		if _, ok := l.live("dead.a"); ok {
+			t.Fatalf("%s: dead.a live again", when)
+		}
+		if _, ok := l.identityID(dictLiveDead); ok {
+			t.Fatalf("%s: dead.a identity holds its deleted ID", when)
+		}
+		if id, ok := l.live("keep.b"); !ok || id != keep {
+			t.Fatalf("%s: keep.b id=%d live=%v, want %d", when, id, ok, keep)
+		}
+		if id, ok := l.live("fresh.c"); !ok || uint64(id) != freshID {
+			t.Fatalf("%s: fresh.c id=%d live=%v, want %d", when, id, ok, freshID)
+		}
+	}
+	check("after the kill")
+	l.restart()
+	check("after a clean restart")
+	l.write(dictLiveDead)
+	if revived, ok := l.live("dead.a"); !ok || revived <= old {
+		t.Fatalf("revived dead.a: id=%d live=%v, old %d", revived, ok, old)
+	}
+	if _, _, ok := l.e.Dictionary().LookupID("test", v2part.Route("dead.a"), old, nil); ok {
+		t.Fatal("the deleted ID resolves after the revival")
 	}
 }

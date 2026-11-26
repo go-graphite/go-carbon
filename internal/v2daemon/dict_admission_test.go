@@ -99,8 +99,9 @@ func TestAdmissionAssignsDictionaryIDs(t *testing.T) {
 	if err = p.Drain(); err != nil {
 		t.Fatal(err)
 	}
-	if g := s.Core.Dictionary().Generation(); g-gen != 40 {
-		t.Fatalf("drain made %d dictionary records durable, want 40 (one per new name)", g-gen)
+	// The drain writes the records without an fsync; the seal syncs them.
+	if g := s.Core.Dictionary().Generation(); g != gen {
+		t.Fatalf("drain fsynced %d dictionary records, want 0 (the seal syncs)", g-gen)
 	}
 	ids := map[string]uint32{}
 	for i := range 40 {
@@ -118,7 +119,7 @@ func TestAdmissionAssignsDictionaryIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if g := s.Core.Dictionary().Generation(); g-gen != 40 {
-		t.Fatalf("seal appended %d more dictionary records", g-gen-40)
+		t.Fatalf("seal made %d dictionary records durable, want 40 (one per new name)", g-gen)
 	}
 	for name, id := range ids {
 		if _, got := admitted(t, s, name); got != id {
@@ -129,8 +130,9 @@ func TestAdmissionAssignsDictionaryIDs(t *testing.T) {
 
 // TestAdmissionDictionaryKill SIGKILLs a store right after a drain admitted
 // a never-sealed name, tears the dictionary log's tail, and requires the
-// name durable in the dictionary on restart, with the same ID and the same
-// definition when it is admitted again.
+// name in the dictionary on restart (admission wrote it, unsynced, before
+// the kill), with the same ID and the same definition when it is admitted
+// again.
 func TestAdmissionDictionaryKill(t *testing.T) {
 	v2part.IDKeys.Store(true)
 	defer v2part.IDKeys.Store(false)
@@ -234,7 +236,7 @@ func TestAdmissionDictionaryKill(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	// Durable at admission: present before any re-admission.
+	// Written at admission: present before any re-admission.
 	for name, id := range want {
 		e, ok := s.Core.Dictionary().Lookup("test", v2part.Route(v2part.ID(name)), []byte(name))
 		if !ok || e.ID != id || e.Policy == 0 {
@@ -384,4 +386,71 @@ func knownIdentity(t *testing.T, p *Producer, name string) *v2core.ApplicationPo
 		return h
 	}
 	return p.applications[p.catalog.Find(name)]
+}
+
+// TestAdmissionSyncsPerSeal: drains that admit new names write the
+// dictionary log and never fsync it; each seal fsyncs it once, and a seal
+// with no new name since the last one not at all. Generation moves exactly
+// when a log fsync (or a level flush, which this small run never reaches)
+// makes records durable, so it counts the fsyncs.
+func TestAdmissionSyncsPerSeal(t *testing.T) {
+	v2part.IDKeys.Store(true)
+	defer v2part.IDKeys.Store(false)
+	s, err := Open(t.TempDir(), admitConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	p, d := s.Producers[0], s.Core.Dictionary()
+	const drains, perDrain, sealEvery = 120, 25, 10
+	var order uint64
+	drainSyncs, sealSyncs, seals := 0, 0, 0
+	start := time.Now()
+	for i := range drains {
+		apps := make([]Application, 0, perDrain)
+		for range perDrain {
+			order++
+			a := admitApp(t, fmt.Sprintf("rate.%d", order), order)
+			a.Clock = a.Points[0].Timestamp + 20
+			apps = append(apps, a)
+		}
+		if err = p.AppendApplications(apps); err != nil {
+			t.Fatal(err)
+		}
+		gen := d.Generation()
+		if err = p.Drain(); err != nil {
+			t.Fatal(err)
+		}
+		if d.Generation() != gen {
+			drainSyncs++
+		}
+		if (i+1)%sealEvery == 0 {
+			gen = d.Generation()
+			if err = s.Core.AppendBatches(0, nil, p.cursor, true); err != nil {
+				t.Fatal(err)
+			}
+			seals++
+			if d.Generation() != gen {
+				sealSyncs++
+			}
+		}
+	}
+	gen := d.Generation()
+	if err = s.Core.AppendBatches(0, nil, p.cursor, true); err != nil {
+		t.Fatal(err)
+	}
+	if d.Generation() != gen {
+		t.Fatal("a seal with no new name fsynced the dictionary")
+	}
+	elapsed := time.Since(start)
+	t.Logf("dictionary fsyncs: %d at %d drains, %d at %d seals, %.0f/s over %v", drainSyncs, drains, sealSyncs, seals, float64(drainSyncs+sealSyncs)/elapsed.Seconds(), elapsed.Round(time.Millisecond))
+	// A drain never fsyncs; under -race one owner-side seal or maintenance
+	// pass was seen to land inside a drain's window (1 of 120), so allow 2.
+	// A per-drain fsync shows as one per drain (120).
+	if drainSyncs > 2 || sealSyncs != seals {
+		t.Fatalf("dictionary fsyncs: %d at drains (want 0), %d at %d seals (want one each)", drainSyncs, sealSyncs, seals)
+	}
+	for _, name := range []string{"rate.1", fmt.Sprintf("rate.%d", order)} {
+		admitted(t, s, name)
+	}
 }

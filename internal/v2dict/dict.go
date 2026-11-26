@@ -768,8 +768,23 @@ func (d *Dict) writePending() error {
 	return nil
 }
 
-// Sync makes every earlier append and delete durable: the point admission
-// waits on before it writes a journal record that uses a new ID. The fsync
+// Write hands every earlier append and delete, including the records the
+// shards still keep, to the log file without an fsync. Like an L0 run file it then survives a kill -9 (the page cache
+// holds it); the next Sync makes it durable against power loss too.
+func (d *Dict) Write() error {
+	if err := d.logShards(); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.writable(); err != nil {
+		return err
+	}
+	return d.writePending()
+}
+
+// Sync makes every earlier append and delete durable: a seal syncs before a
+// part carries an ID, so every ID a part names is durable first. The fsync
 // runs without the lock, so appends and lookups go on meanwhile; a frozen
 // append level's log is synced too until its level file is installed.
 func (d *Dict) Sync() error {
@@ -787,8 +802,8 @@ func (d *Dict) Sync() error {
 	}
 	log, frozenLog, gen := d.log, d.frozenLog, d.logSeq<<32|uint64(d.logRecs)
 	if gen <= d.synced {
-		// An earlier Sync, flush or open already covers every record: the
-		// producers' drains sync once per new-name batch, not per call.
+		// An earlier Sync, flush or open already covers every record: a
+		// seal with no new name since the last one costs no fsync.
 		d.mu.Unlock()
 		return nil
 	}
