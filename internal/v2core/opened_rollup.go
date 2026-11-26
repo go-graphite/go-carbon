@@ -274,7 +274,7 @@ func (s *OpenedRollupParts) SnapshotForNames(ctx context.Context, snapshot *pebb
 				_ = c.Close()
 				return nil, err
 			}
-			h, err := s.identities.readIdentity(meta, slim, key, &definition)
+			h, err := s.identities.readIdentity(meta, slim, key, ids.deleted, &definition)
 			if err != nil {
 				_ = c.Close()
 				return nil, err
@@ -318,7 +318,10 @@ func (s *OpenedRollupParts) SnapshotForNames(ctx context.Context, snapshot *pebb
 // With a store dictionary the row's identity is its packed dictionary ID,
 // whatever meta.ID an older part carries: ID-keyed rows derive it from the
 // key, name-keyed rows map the name through the dictionary.
-func (c *PolicyCatalog) readIdentity(meta RollupMetadata, slim bool, key v2part.Key, definition *[]byte) (*PolicyIdentity, error) {
+// deleted reports that key's dictionary entry, which the caller resolved,
+// is a deleted name's (expired, moved out, not revived): its ID is never
+// remembered. readIdentity reads no dictionary.
+func (c *PolicyCatalog) readIdentity(meta RollupMetadata, slim bool, key v2part.Key, deleted bool, definition *[]byte) (*PolicyIdentity, error) {
 	id, err := c.keyEngineID(meta.ID, key)
 	if err != nil {
 		return nil, err
@@ -332,8 +335,8 @@ func (c *PolicyCatalog) readIdentity(meta RollupMetadata, slim bool, key v2part.
 	known := key.ByID && h != nil && h.dictID.Load() != 0
 	ended := false
 	if known && (h.policy.Group != key.Group || h.vshard != key.VShard || h.dictID.Load() != key.Local+1) {
-		// A revived name's rows from before its expiry carry the old ID.
-		if h.policy.Group != key.Group || h.vshard != key.VShard || !c.deadDictID(string(key.Group), key.VShard, key.Local) {
+		// A name deleted under its old ID, whose identity was re-admitted.
+		if h.policy.Group != key.Group || h.vshard != key.VShard || !deleted {
 			return nil, errors.New("inconsistent rollup dictionary identity")
 		}
 		known, ended = false, true
@@ -358,7 +361,7 @@ func (c *PolicyCatalog) readIdentity(meta RollupMetadata, slim bool, key v2part.
 		return nil, err
 	}
 	// A deleted ID is never the name's ID: its revival is admitted anew.
-	if key.ByID && !known && !ended && !meta.Expired && !c.deadDictID(string(key.Group), key.VShard, key.Local) {
+	if key.ByID && !known && !ended && !meta.Expired && !deleted {
 		h.rememberDictID(key.Local)
 	} else if named != 0 {
 		h.rememberDictID(named - 1)
