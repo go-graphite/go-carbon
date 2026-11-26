@@ -8,9 +8,11 @@ import (
 	"errors"
 	"iter"
 	"math/bits"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -132,14 +134,66 @@ func (w *levelWriter) finish() *run {
 	return &w.r
 }
 
+// newRun front-codes sorted names. Every block restarts its prefix, so the
+// startup publication encodes block-aligned spans in parallel and joins them.
 func newRun(names []string) *run {
-	var w levelWriter
-	w.r.data = make([]byte, 0, len(names)*16)
-	for _, name := range names {
-		w.add([]byte(name))
+	spans := parallelSpans(len(names), blockNames)
+	runs := make([]*run, len(spans))
+	eachSpan(spans, func(i int, lo, hi int) {
+		var w levelWriter
+		w.r.data = make([]byte, 0, (hi-lo)*16)
+		for _, name := range names[lo:hi] {
+			w.add([]byte(name))
+		}
+		runs[i] = w.finish()
+	})
+	if len(runs) == 1 {
+		return runs[0]
 	}
-	return w.finish()
+	out := &run{n: len(names)}
+	size, blocks := 0, 0
+	for _, r := range runs {
+		size, blocks = size+len(r.data), blocks+len(r.blocks)
+	}
+	out.data, out.blocks = make([]byte, 0, size), make([]int, 0, blocks)
+	for _, r := range runs {
+		for _, b := range r.blocks {
+			out.blocks = append(out.blocks, len(out.data)+b)
+		}
+		out.data = append(out.data, r.data...)
+	}
+	return out
 }
+
+// parallelSpans splits n items into up to GOMAXPROCS spans whose bounds are
+// multiples of align; below parallelMin items it returns one span.
+func parallelSpans(n, align int) [][2]int {
+	parts := min(runtime.GOMAXPROCS(0), n/parallelMin)
+	if parts <= 1 {
+		return [][2]int{{0, n}}
+	}
+	step := (n/parts + align - 1) / align * align
+	var spans [][2]int
+	for lo := 0; lo < n; lo += step {
+		spans = append(spans, [2]int{lo, min(lo+step, n)})
+	}
+	return spans
+}
+
+func eachSpan(spans [][2]int, fn func(i, lo, hi int)) {
+	if len(spans) == 1 {
+		fn(0, spans[0][0], spans[0][1])
+		return
+	}
+	var wg sync.WaitGroup
+	for i, s := range spans {
+		wg.Go(func() { fn(i, s[0], s[1]) })
+	}
+	wg.Wait()
+}
+
+// parallelMin keeps incremental publications serial.
+const parallelMin = 1 << 16
 
 func newLevel(names []string) *level { return &level{run: newRun(names)} }
 
@@ -319,15 +373,23 @@ func (c *Catalog) Snapshot() *Snapshot {
 // Sorted, unique input (the startup publication) is returned as is: no copy,
 // no sort. Callers must not modify the result.
 func sortedNames(names []string) ([]string, error) {
-	sorted := true
-	for i, name := range names {
-		// Slash/NUL and empty components do not have an unambiguous classic path.
-		if name == "" || strings.ContainsAny(name, "/\x00") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.Contains(name, "..") {
-			return nil, errors.New("v2 index: name has no classic metric path")
+	spans := parallelSpans(len(names), 1)
+	invalid, unsorted := make([]bool, len(spans)), make([]bool, len(spans))
+	eachSpan(spans, func(s, lo, hi int) {
+		for i := lo; i < hi; i++ {
+			name := names[i]
+			// Slash/NUL and empty components do not have an unambiguous classic path.
+			if name == "" || strings.ContainsAny(name, "/\x00") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.Contains(name, "..") {
+				invalid[s] = true
+				return
+			}
+			unsorted[s] = unsorted[s] || (i > 0 && names[i-1] >= name)
 		}
-		sorted = sorted && (i == 0 || names[i-1] < name)
+	})
+	if slices.Contains(invalid, true) {
+		return nil, errors.New("v2 index: name has no classic metric path")
 	}
-	if sorted {
+	if !slices.Contains(unsorted, true) {
 		return names, nil
 	}
 	out := slices.Clone(names)
