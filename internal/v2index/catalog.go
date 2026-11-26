@@ -8,12 +8,10 @@ import (
 	"errors"
 	"iter"
 	"math/bits"
-	"os"
 	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
-	"time"
 )
 
 // Source returns a detached, immutable host-wide union of live catalog names.
@@ -77,13 +75,11 @@ const blockNames = 32
 // data blocks or VictoriaMetrics mergeset items: each entry stores the length
 // of the prefix it shares with the previous name, then the rest. The first
 // name of every block is stored whole, so a seek binary-searches block starts
-// and decodes at most one block of blockNames names. The base run is a
-// read-only file mapping (page cache); only its block offsets are on the heap.
+// and decodes at most one block of blockNames names.
 type run struct {
 	data   []byte // entries: uvarint shared, uvarint suffix length, suffix
 	blocks []int  // offset of each block's first (whole) name in data
 	n      int
-	path   string // base file; empty on the heap
 }
 
 // level is a run minus its removed names: sorted positions in the run. A
@@ -95,31 +91,22 @@ type level struct {
 
 func (l *level) live() int { return l.n - len(l.dead) }
 
-// levelWriter appends names in strictly increasing order. With out set it
-// streams the entries to a file in chunks and keeps only block offsets.
+// levelWriter appends names in strictly increasing order.
 type levelWriter struct {
 	r    run
 	prev []byte
-	out  *os.File
-	size int
-	err  error
 }
 
 func (w *levelWriter) add(name []byte) {
 	shared := 0
 	if w.r.n%blockNames == 0 {
-		w.r.blocks = append(w.r.blocks, w.size)
-		if w.out != nil && len(w.r.data) >= 64<<10 {
-			w.flush()
-		}
+		w.r.blocks = append(w.r.blocks, len(w.r.data))
 	} else {
 		shared = sharedPrefix(w.prev, name)
 	}
-	before := len(w.r.data)
 	w.r.data = binary.AppendUvarint(w.r.data, uint64(shared))
 	w.r.data = binary.AppendUvarint(w.r.data, uint64(len(name)-shared))
 	w.r.data = append(w.r.data, name[shared:]...)
-	w.size += len(w.r.data) - before
 	w.prev = append(w.prev[:0], name...)
 	w.r.n++
 }
@@ -289,9 +276,9 @@ func (c *cursor) skipTo(key string) {
 
 // Catalog is a single-writer projection; Snapshot is safe concurrently.
 // Publish, PublishCore, Apply* and Close must not overlap: the writer state
-// (the background merge job and file sequence) has no lock, and an
-// overlapping writer panics like a concurrent Go map write. Calls from
-// different goroutines are fine when they are ordered (one owner at a time).
+// (the background merge job) has no lock, and an overlapping writer panics
+// like a concurrent Go map write. Calls from different goroutines are fine
+// when they are ordered (one owner at a time).
 // Publish/Apply belong at the catalog publication boundary, never per point.
 // Recovery may publish its first view after discovery is attached.
 //
@@ -299,16 +286,9 @@ func (c *cursor) skipTo(key string) {
 // inside Publish's successor Apply calls, so publication latency does not
 // grow with the host's name count. Apply installs a finished merge.
 type Catalog struct {
-	current  atomic.Pointer[Snapshot]
-	writer   atomic.Bool // a Publish, Apply or Close is running
-	dir      string      // base files; empty keeps the base on the heap
-	seq      int
-	log      *os.File // name log of base-seq; nil when not persisted
-	logged   int      // bytes of changes in log
-	job      *baseMerge
-	err      atomic.Pointer[error] // the failure of the heap base's file write
-	failures atomic.Uint64
-	retryAt  time.Time // the next spill of a heap base after a failed write
+	current atomic.Pointer[Snapshot]
+	writer  atomic.Bool // a Publish, Apply or Close is running
+	job     *baseMerge
 }
 
 // own asserts the single-writer contract and returns its release.
@@ -325,10 +305,7 @@ type baseMerge struct {
 	inputs []*level
 	done   chan struct{}
 	cancel context.CancelFunc
-	path   string
-	out    *run
-	err    error // the file write failed; out is on the heap
-	seq    int   // the base file's sequence number
+	out    *run // nil when canceled
 }
 
 func (c *Catalog) Snapshot() *Snapshot {
@@ -336,15 +313,6 @@ func (c *Catalog) Snapshot() *Snapshot {
 		return s
 	}
 	return &Snapshot{}
-}
-
-// Err returns the base file failure of the current streak. The index stays
-// correct: the base is kept on the heap until the next file write succeeds.
-func (c *Catalog) Err() error {
-	if p := c.err.Load(); p != nil {
-		return *p
-	}
-	return nil
 }
 
 // sortedNames validates names once and returns them sorted and unique.
@@ -381,22 +349,9 @@ func (c *Catalog) Publish(revision uint64, names []string) error {
 	}
 	snapshot := &Snapshot{revision: revision, n: len(next)}
 	if len(next) > 0 {
-		r, err := c.writeBase(context.Background(), func(w *levelWriter) error {
-			for _, name := range next {
-				w.add([]byte(name))
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		snapshot.levels = []*level{{run: r}}
+		snapshot.levels = []*level{{run: newRun(next)}}
 	}
 	c.current.Store(snapshot)
-	for _, l := range old.levels {
-		retire(l.run)
-	}
-	c.dropLogs(c.seq)
 	return nil
 }
 
@@ -426,7 +381,7 @@ func (c *Catalog) ApplyBeforePublishContext(ctx context.Context, revision uint64
 	if revision <= old.revision {
 		return errors.New("v2 index: stale catalog revision")
 	}
-	snapshot, added, removed, err := c.apply(ctx, old, revision, add, remove)
+	snapshot, err := c.apply(ctx, old, revision, add, remove)
 	if err != nil || snapshot == nil {
 		return err
 	}
@@ -435,18 +390,16 @@ func (c *Catalog) ApplyBeforePublishContext(ctx context.Context, revision uint64
 			return err
 		}
 	}
-	c.appendLog(added, removed)
 	c.current.Store(snapshot)
 	c.startBaseMerge(snapshot.levels)
 	return nil
 }
 
-// apply returns old plus add minus remove (nil without a membership change)
-// and the names it added and removed, sorted.
-func (c *Catalog) apply(ctx context.Context, old *Snapshot, revision uint64, add, remove []string) (*Snapshot, []string, []string, error) {
+// apply returns old plus add minus remove (nil without a membership change).
+func (c *Catalog) apply(ctx context.Context, old *Snapshot, revision uint64, add, remove []string) (*Snapshot, error) {
 	additions, err := sortedNames(add)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	deletions := slices.Clone(remove)
 	slices.Sort(deletions)
@@ -461,7 +414,6 @@ func (c *Catalog) apply(ctx context.Context, old *Snapshot, revision uint64, add
 	drop := slices.Clone(removed)
 	levels := make([]*level, 0, len(old.levels)+1)
 	n, changed := old.n, false
-	var added, gone []string
 	for _, l := range old.levels {
 		// A name is in at most one run, live or removed.
 		var revive, kill []uint32
@@ -469,13 +421,11 @@ func (c *Catalog) apply(ctx context.Context, old *Snapshot, revision uint64, add
 			drop[i] = true
 			if !removed[i] && isDead(l.dead, pos) {
 				revive = append(revive, uint32(pos))
-				added = append(added, additions[i])
 			}
 		})
 		l.find(deletions, func(i, pos int) {
 			if !isDead(l.dead, pos) {
 				kill = append(kill, uint32(pos))
-				gone = append(gone, deletions[i])
 			}
 		})
 		if len(revive)+len(kill) > 0 {
@@ -491,7 +441,7 @@ func (c *Catalog) apply(ctx context.Context, old *Snapshot, revision uint64, add
 		}
 	}
 	if len(fresh) == 0 && !changed {
-		return nil, nil, nil, nil
+		return nil, nil
 	}
 	if len(fresh) > 0 {
 		levels, n = append(levels, newLevel(fresh)), n+len(fresh)
@@ -501,12 +451,9 @@ func (c *Catalog) apply(ctx context.Context, old *Snapshot, revision uint64, add
 		floor = len(c.job.inputs)
 	}
 	if levels, err = compact(ctx, levels, floor); err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	added = append(added, fresh...)
-	slices.Sort(added)
-	slices.Sort(gone)
-	return &Snapshot{revision: revision, levels: levels, n: n}, added, gone, nil
+	return &Snapshot{revision: revision, levels: levels, n: n}, nil
 }
 
 func isDead(dead []uint32, pos int) bool {
@@ -584,30 +531,30 @@ func mergeInto(ctx context.Context, w *levelWriter, a, b *level) error {
 }
 
 // startBaseMerge rewrites the base with level 1 once level 1 reaches
-// 1/levelFanout of it, once that many of its names were removed, once its
-// log is as large as it (names flapping), or when a heap base (the first
-// names of an Apply-built view) should be a file.
+// 1/levelFanout of it, or once that many of the base's names were removed.
 func (c *Catalog) startBaseMerge(levels []*level) {
 	if c.job != nil || len(levels) == 0 {
 		return
 	}
 	base, k := levels[0], min(len(levels), 2)
-	spill := c.dir != "" && base.path == "" && time.Now().After(c.retryAt) // a heap base moves to a file
 	grown := k == 2 && levels[1].n*levelFanout >= base.n
-	if !spill && !grown && len(base.dead)*levelFanout < base.n && (c.logged == 0 || c.logged < len(base.data)) {
+	if !grown && len(base.dead)*levelFanout < base.n {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	j := &baseMerge{inputs: slices.Clone(levels[:k]), done: make(chan struct{}), cancel: cancel, path: c.nextPath(levels[k:])}
+	j := &baseMerge{inputs: slices.Clone(levels[:k]), done: make(chan struct{}), cancel: cancel}
 	c.job = j
-	j.seq = c.seq
 	go func() {
 		defer close(j.done)
 		var b *level
 		if k == 2 {
 			b = j.inputs[1]
 		}
-		j.out, j.err = writeRun(ctx, j.path, func(w *levelWriter) error { return mergeInto(ctx, w, j.inputs[0], b) })
+		var w levelWriter
+		w.r.data = make([]byte, 0, len(j.inputs[0].data))
+		if mergeInto(ctx, &w, j.inputs[0], b) == nil {
+			j.out = w.finish()
+		}
 	}()
 }
 
@@ -634,11 +581,9 @@ func (c *Catalog) install(old *Snapshot, wait bool) *Snapshot {
 		stale = old.levels[i].run != j.inputs[i].run // a Publish replaced the inputs
 	}
 	if stale {
-		retire(j.out)
 		c.startBaseMerge(old.levels)
 		return old
 	}
-	c.noteBase(j.path, j.err)
 	k := len(j.inputs)
 	base := &level{run: j.out}
 	var revived []string
@@ -668,12 +613,6 @@ func (c *Catalog) install(old *Snapshot, wait bool) *Snapshot {
 	levels, _ = compact(context.Background(), levels, 1) // cannot be canceled
 	s := &Snapshot{revision: old.revision, levels: levels, n: old.n}
 	c.current.Store(s)
-	for _, in := range j.inputs {
-		retire(in.run)
-	}
-	if j.out.path != "" {
-		c.dropLogs(j.seq)
-	}
 	c.startBaseMerge(levels) // names that arrived meanwhile may be due
 	return s
 }
@@ -685,12 +624,5 @@ func (c *Catalog) Close() {
 		j.cancel()
 		<-j.done
 		c.job = nil
-		if j.out != nil {
-			retire(j.out)
-		}
-	}
-	if c.log != nil {
-		c.log.Close()
-		c.log = nil
 	}
 }

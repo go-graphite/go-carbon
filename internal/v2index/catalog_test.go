@@ -94,9 +94,6 @@ func TestCatalogConcurrentReaders(t *testing.T) {
 // fine, overlapping ones panic instead of racing on the background merge job.
 func TestCatalogSingleWriter(t *testing.T) {
 	c := &Catalog{}
-	if err := c.SetDir(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
 	if err := c.Publish(1, []string{"a.base"}); err != nil {
 		t.Fatal(err)
 	}
