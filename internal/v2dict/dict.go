@@ -502,12 +502,15 @@ func (d *Dict) Append(group string, vshard uint16, name []byte, policy uint16) (
 // NewName is one name of AppendBatch: the request, then the name's live
 // entry and whether the batch assigned it.
 type NewName struct {
-	Group   string
-	VShard  uint16
-	Name    string
-	Policy  uint16
-	Entry   Entry
-	Created bool
+	Group  string
+	VShard uint16
+	Name   string
+	Policy uint16
+	// KeepDeleted leaves a deleted name deleted (Created false, Entry its
+	// deleted entry), for a caller that revives it only later.
+	KeepDeleted bool
+	Entry       Entry
+	Created     bool
 }
 
 func (n *NewName) key(dst []byte) ([]byte, error) {
@@ -556,7 +559,7 @@ func lookupLevels(names []NewName, s *snapshot) error {
 		}
 		var ok bool
 		n.Entry, ok = s.get(key)
-		n.Created = !ok || n.Entry.Deleted()
+		n.Created = !ok || (n.Entry.Deleted() && !n.KeepDeleted)
 	}
 	return nil
 }
@@ -588,7 +591,7 @@ func (d *Dict) appendRun(sh *shard, names []NewName) error {
 		// name may have won since s, or an earlier name of this batch.
 		if v := sh.buf.get(key); v != nil {
 			n.Entry = decode(v)
-			n.Created = n.Entry.Deleted()
+			n.Created = n.Entry.Deleted() && !n.KeepDeleted
 		}
 		if !n.Created {
 			continue
