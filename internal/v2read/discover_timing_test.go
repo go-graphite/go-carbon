@@ -123,7 +123,7 @@ func TestDiscoverRestartTiming(t *testing.T) {
 		} else {
 			hydrated <- 0
 		}
-		live, _ := e.DiscoveryDictionary().Names(runtime.GOMAXPROCS(0))
+		live, _ := e.DiscoveryDictionary().Names(runtime.GOMAXPROCS(0), nil)
 		t1 := time.Now()
 		merged := MergeNames(live...)
 		t2 := time.Now()
@@ -153,7 +153,7 @@ func TestDiscoverRestartTiming(t *testing.T) {
 	var dictTook time.Duration
 	if d := e.DiscoveryDictionary(); d != nil {
 		start = time.Now()
-		live, deleted := d.Names(runtime.GOMAXPROCS(0))
+		live, deleted := d.Names(runtime.GOMAXPROCS(0), nil)
 		dictNames = MergeNames(live...)
 		dictTook = time.Since(start)
 		if len(deleted) != 0 {

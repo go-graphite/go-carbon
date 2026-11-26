@@ -187,7 +187,7 @@ func TestV2RestartHydrationFindRenderDifferential(t *testing.T) {
 	if dict == nil {
 		t.Fatal("ID-keyed owners: dictionary does not cover discovery")
 	}
-	live, deleted := dict.Names(2)
+	live, deleted := dict.Names(2, nil)
 	var dictCatalog v2index.Catalog
 	if err = dictCatalog.Publish(1, v2read.MergeNames(live...)); err != nil || len(deleted) != 0 {
 		t.Fatal(err, deleted)

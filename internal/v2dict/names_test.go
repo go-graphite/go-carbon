@@ -2,6 +2,7 @@ package v2dict
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -43,7 +44,7 @@ func TestDictNames(t *testing.T) {
 	add("b", 1, "f.seven")
 	check := func(what string) {
 		t.Helper()
-		live, deleted := d.Names(3)
+		live, deleted := d.Names(3, nil)
 		var all []string
 		for _, l := range live {
 			if !slices.IsSorted(l) {
@@ -58,6 +59,31 @@ func TestDictNames(t *testing.T) {
 		}
 		if want := []string{"e.six", "m.three"}; !slices.Equal(deleted, want) {
 			t.Fatalf("%s: deleted %v, want %v", what, deleted, want)
+		}
+		// A prefix (find before discovery is published) lists the same
+		// entries with that prefix, deleted ones apart.
+		for _, prefix := range []string{"", "c.", "e", "m.three", "z.one.x"} {
+			live, deleted := d.Names(2, []byte(prefix))
+			var got []string
+			for _, l := range live {
+				got = append(got, l...)
+			}
+			slices.Sort(got)
+			var want, wantDeleted []string
+			for _, n := range all {
+				if strings.HasPrefix(n, prefix) {
+					want = append(want, n)
+				}
+			}
+			for _, n := range []string{"e.six", "m.three"} {
+				if strings.HasPrefix(n, prefix) {
+					wantDeleted = append(wantDeleted, n)
+				}
+			}
+			slices.Sort(deleted)
+			if !slices.Equal(got, want) || !slices.Equal(deleted, wantDeleted) {
+				t.Fatalf("%s: prefix %q: live %v deleted %v, want %v %v", what, prefix, got, deleted, want, wantDeleted)
+			}
 		}
 	}
 	check("open")
