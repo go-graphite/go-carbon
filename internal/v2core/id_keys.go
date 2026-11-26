@@ -53,8 +53,9 @@ func descriptorByID(d v2part.Descriptor) bool { return d.DictGeneration != 0 }
 
 // metricKey sets the metric of scope key k (Group, VShard, Partition, Part
 // and ByID set) to name: the name for a GCP3 part, the name's dictionary ID
-// for a GCI2 part. ok is false when the dictionary has no live ID for the
-// name, so no GCI2 part holds it.
+// for a GCI2 part. ok is false when the dictionary has no ID for the name,
+// so no GCI2 part holds it. A deleted (expired) name keeps its ID until it
+// revives: its rows carry the expiry, which masks older and classic data.
 func metricKey(k v2part.Key, name v2part.ID, dict *v2dict.Dict) (v2part.Key, bool, error) {
 	if !k.ByID {
 		k.Metric, k.Local = name, 0
@@ -64,7 +65,7 @@ func metricKey(k v2part.Key, name v2part.ID, dict *v2dict.Dict) (v2part.Key, boo
 		return k, false, errNoPartDict
 	}
 	e, ok := dict.Lookup(string(k.Group), k.VShard, []byte(name))
-	if !ok || e.Deleted() {
+	if !ok {
 		return k, false, nil
 	}
 	k.Metric, k.Local = "", e.ID
