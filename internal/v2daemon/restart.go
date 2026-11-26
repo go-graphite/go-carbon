@@ -18,16 +18,25 @@ type restartGeometry struct{ Version, Layer, Producers, Shards int }
 
 // Version 3 binds producer ownership and fingerprints to XXH3-64. Older
 // journals and catalogues must be rebuilt, never replayed under another hash.
-const restartVersion = 3
+// Version 4 makes the store dictionary the liveness authority: an expired or
+// moved-out name is deleted from it, and discovery lists its live entries.
+// A version-3 store (its expired names still live) is upgraded at open
+// (upgradeRestartVersion); a version-3 binary refuses version 4, whose
+// deleted entries it would read as unknown part IDs.
+const restartVersion = 4
+
+// upgradableVersion is the version Open upgrades in place.
+const upgradableVersion = 3
 
 // lockRoot prevents two writable opens, including before core has opened its DBs.
 // Geometry is independent of tuning knobs and survives a process crash.
-func lockRoot(root string, c Config) (*os.File, bool, error) {
+// upgrade reports a version-3 store, which upgradeRestartVersion converts.
+func lockRoot(root string, c Config) (_ *os.File, existing, upgrade bool, _ error) {
 	f, err := os.OpenFile(filepath.Join(root, "restart.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
-	fail := func(err error) (*os.File, bool, error) { _ = f.Close(); return nil, false, err }
+	fail := func(err error) (*os.File, bool, bool, error) { _ = f.Close(); return nil, false, false, err }
 	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return fail(err)
 	}
@@ -36,9 +45,11 @@ func lockRoot(root string, c Config) (*os.File, bool, error) {
 	b, err := os.ReadFile(path)
 	if err == nil {
 		var got restartGeometry
-		if json.Unmarshal(b, &got) != nil || got.Version != restartVersion {
+		if json.Unmarshal(b, &got) != nil || (got.Version != restartVersion && got.Version != upgradableVersion) {
 			return fail(errors.New("unsupported restart format version"))
 		}
+		upgrade = got.Version == upgradableVersion
+		got.Version = restartVersion
 		if got != want {
 			return fail(errors.New("restart geometry mismatch"))
 		}
@@ -48,7 +59,7 @@ func lockRoot(root string, c Config) (*os.File, bool, error) {
 		if err = validateMoveRecords(root); err != nil {
 			return fail(err)
 		}
-		return f, true, nil
+		return f, true, upgrade, nil
 	}
 	if !os.IsNotExist(err) {
 		return fail(err)
@@ -67,7 +78,34 @@ func lockRoot(root string, c Config) (*os.File, bool, error) {
 	if err != nil {
 		return fail(err)
 	}
-	return f, false, nil
+	return f, false, false, nil
+}
+
+// upgradeRestartVersion converts an opened version-3 store: the dictionary
+// deletes the names whose parts record their expiry and syncs, and only then
+// restart.json says version 4 (written aside, synced, renamed). A kill
+// before the rename leaves version 3, so the next open reconciles again.
+func upgradeRestartVersion(root string, c Config, reconcile func() error) error {
+	if err := reconcile(); err != nil {
+		return fmt.Errorf("upgrade store dictionary: %w", err)
+	}
+	b, err := json.Marshal(restartGeometry{restartVersion, c.Layer, c.Producers, c.Shards})
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(root, "restart.json.tmp")
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = out.Write(b)
+	if err = errors.Join(err, out.Sync(), out.Close()); err != nil {
+		return err
+	}
+	if err = os.Rename(tmp, filepath.Join(root, "restart.json")); err != nil {
+		return err
+	}
+	return syncDir(root)
 }
 
 // maxJournalRecord bounds one legacy journal record.
