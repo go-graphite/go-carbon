@@ -41,8 +41,9 @@ func (r *coreRollups) stageKey(s *rollupStage, m *PolicyIdentity, dict *v2dict.D
 func (r *coreRollups) dictKeys(dict *v2dict.Dict) error {
 	// Admission (AdmitNames) resolved every name a producer drained; this
 	// appends only names that reached the seal by another route (L0 replay,
-	// moves, baselines) and orders the stages by ID.
-	if err := r.identities.dictAppend(dict, r.stageMetrics); err != nil {
+	// moves, baselines) or were deleted (revived here, hydrated), and orders
+	// the stages by ID.
+	if err := r.identities.dictAppend(dict, r.stageMetrics, true); err != nil {
 		return err
 	}
 	for i := range r.stages {

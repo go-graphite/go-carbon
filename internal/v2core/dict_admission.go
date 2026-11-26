@@ -16,8 +16,11 @@ import (
 // ID now, with its durable policy suffix, then syncs the dictionary once:
 // the producer's drain calls it where it syncs its catalog, so a name is
 // durable in the dictionary before any L0 run or seal carries its points,
-// and a seal finds the ID already present. Identities may repeat. It is a
-// no-op without a store dictionary (name-keyed parts). hs is reordered.
+// and a seal finds the ID already present. A deleted (expired) name stays
+// deleted: its first seal, after its owner hydrated, revives it, so until
+// then reads by name find its expired rows and keep its reset barrier.
+// Identities may repeat. It is a no-op without a store dictionary
+// (name-keyed parts). hs is reordered.
 func (e *coreEngine) AdmitNames(hs []*ApplicationPolicy) error {
 	d := e.identities.partDict()
 	if d == nil || len(hs) == 0 {
@@ -32,15 +35,16 @@ func (e *coreEngine) AdmitNames(hs []*ApplicationPolicy) error {
 		}
 		return cmp.Compare(uintptr(unsafe.Pointer(a)), uintptr(unsafe.Pointer(b)))
 	})
-	if err := e.identities.dictAppend(d, hs); err != nil {
+	if err := e.identities.dictAppend(d, hs, false); err != nil {
 		return err
 	}
 	return d.Sync() // no fsync when an earlier Sync covers every append
 }
 
 // dictAppend appends the names of ms that have no dictionary ID yet, each
-// with its policy suffix index, and remembers their IDs. The caller syncs.
-func (c *PolicyCatalog) dictAppend(d *v2dict.Dict, ms []*PolicyIdentity) error {
+// with its policy suffix index, and remembers their IDs. A deleted name is
+// revived only with revive (a seal); else it keeps no ID. The caller syncs.
+func (c *PolicyCatalog) dictAppend(d *v2dict.Dict, ms []*PolicyIdentity, revive bool) error {
 	var scratch [dictChunk]v2dict.NewName
 	var metrics [dictChunk]*PolicyIdentity
 	n := 0
@@ -48,7 +52,9 @@ func (c *PolicyCatalog) dictAppend(d *v2dict.Dict, ms []*PolicyIdentity) error {
 		err := d.AppendBatch(scratch[:n])
 		if err == nil {
 			for i := range n {
-				metrics[i].rememberDictID(scratch[i].Entry.ID)
+				if !scratch[i].Entry.Deleted() {
+					metrics[i].rememberDictID(scratch[i].Entry.ID)
+				}
 			}
 		}
 		n = 0
@@ -62,7 +68,7 @@ func (c *PolicyCatalog) dictAppend(d *v2dict.Dict, ms []*PolicyIdentity) error {
 		if err != nil {
 			return err
 		}
-		scratch[n], metrics[n] = v2dict.NewName{Group: string(m.policy.Group), VShard: m.vshard, Name: string(m.metricName()), Policy: policy}, m
+		scratch[n], metrics[n] = v2dict.NewName{Group: string(m.policy.Group), VShard: m.vshard, Name: string(m.metricName()), Policy: policy, KeepDeleted: !revive}, m
 		if n++; n == dictChunk {
 			if err := appendNames(); err != nil {
 				return err
