@@ -55,21 +55,22 @@ func descriptorByID(d v2part.Descriptor) bool { return d.DictGeneration != 0 }
 // and ByID set) to name: the name for a GCP3 part, the name's dictionary ID
 // for a GCI2 part. ok is false when the dictionary has no ID for the name,
 // so no GCI2 part holds it. A deleted (expired) name keeps its ID until it
-// revives: its rows carry the expiry, which masks older and classic data.
-func metricKey(k v2part.Key, name v2part.ID, dict *v2dict.Dict) (v2part.Key, bool, error) {
+// revives: its rows carry the expiry, which masks older and classic data;
+// deleted reports it.
+func metricKey(k v2part.Key, name v2part.ID, dict *v2dict.Dict) (_ v2part.Key, ok, deleted bool, _ error) {
 	if !k.ByID {
 		k.Metric, k.Local = name, 0
-		return k, true, nil
+		return k, true, false, nil
 	}
 	if dict == nil {
-		return k, false, errNoPartDict
+		return k, false, false, errNoPartDict
 	}
 	e, ok := dict.Lookup(string(k.Group), k.VShard, []byte(name))
 	if !ok {
-		return k, false, nil
+		return k, false, false, nil
 	}
 	k.Metric, k.Local = "", e.ID
-	return k, true, nil
+	return k, true, e.Deleted(), nil
 }
 
 // keyName returns the name of decoded key k: k.Metric for a GCP3 key, the

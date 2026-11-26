@@ -61,7 +61,7 @@ func TestReadValidationCost(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		_, err = c.readIdentity(got, slim, key, &definition)
+		_, err = c.readIdentity(got, slim, key, false, &definition)
 		if err != nil {
 			panic(err)
 		}
@@ -96,13 +96,13 @@ func TestReadIdentityDictionaryValidation(t *testing.T) {
 			meta.Frontier.Order = 5
 			var definition []byte
 			// First encounter must validate the canonical definition and bind the ID.
-			got, err := c.readIdentity(meta, true, key, &definition)
+			got, err := c.readIdentity(meta, true, key, false, &definition)
 			if err != nil || got != h || !bytes.Equal(definition, raw) || h.dictID.Load() != e.ID+1 {
 				t.Fatalf("first encounter: %v", err)
 			}
 			// Poison only the handle's byte resolver. The catalog still owns the dictionary.
 			h.catalog = &PolicyCatalog{}
-			got, err = c.readIdentity(meta, true, key, &definition)
+			got, err = c.readIdentity(meta, true, key, false, &definition)
 			if err != nil || got != h {
 				t.Fatalf("known identity: %v", err)
 			}
@@ -143,23 +143,23 @@ func TestReadIdentityDictionaryValidation(t *testing.T) {
 				t.Run(change.name, func(t *testing.T) {
 					m, k := meta, key
 					change.mutate(&m, &k)
-					if _, err := c.readIdentity(m, true, k, &definition); err == nil {
+					if _, err := c.readIdentity(m, true, k, false, &definition); err == nil {
 						t.Fatal("accepted corruption")
 					}
 				})
 			}
 			full := meta
 			full.Policy = raw
-			if _, err = c.readIdentity(full, false, key, &definition); err != nil {
+			if _, err = c.readIdentity(full, false, key, false, &definition); err != nil {
 				t.Fatal(err)
 			}
 			_, changed := rollupTestPolicy(t, name+"changed", "1s:1h,1m:1d", sealrollup.Last, .5)
 			full.Policy = append([]byte(" "), raw...)
-			if _, err = c.readIdentity(full, false, key, &definition); err == nil {
+			if _, err = c.readIdentity(full, false, key, false, &definition); err == nil {
 				t.Fatal("accepted noncanonical full definition")
 			}
 			full.Policy = changed
-			if _, err = c.readIdentity(full, false, key, &definition); err == nil {
+			if _, err = c.readIdentity(full, false, key, false, &definition); err == nil {
 				t.Fatal("accepted changed full definition")
 			}
 			// First encounters cannot use a conflicting numeric identity or canonical name.
@@ -167,7 +167,7 @@ func TestReadIdentityDictionaryValidation(t *testing.T) {
 			h.withName(name)
 			bad := key
 			bad.Metric = v2part.ID(name + "changed")
-			if _, err = c.readIdentity(meta, true, bad, &definition); err == nil {
+			if _, err = c.readIdentity(meta, true, bad, false, &definition); err == nil {
 				t.Fatal("accepted changed first name")
 			}
 			h.rememberDictID(e.ID)

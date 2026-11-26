@@ -159,21 +159,6 @@ func (h *PolicyIdentity) forgetDictID(name string) {
 	h.dictID.Store(0)
 }
 
-// deadDictID reports an ID of (group, vshard) the store dictionary deleted:
-// an expired or moved-out name, or a revived name's old ID. Rows keyed by it
-// belong to an ended life of the name.
-func (c *PolicyCatalog) deadDictID(group string, vshard uint16, id uint32) bool {
-	d := c.partDict()
-	if d == nil {
-		return false
-	}
-	var buf [256]byte
-	if _, e, ok := d.LookupID(group, vshard, id, buf[:0]); ok {
-		return e.Deleted()
-	}
-	return id < d.NextID(group, vshard)
-}
-
 // definitionBytes reconstructs the unchanged canonical journal/part encoding.
 // Ordinary routing and registered application lookup need only the handle.
 func (h *PolicyIdentity) definitionBytes() []byte {
