@@ -29,34 +29,50 @@ func (o *coreOwner) ensureHydrated() error {
 // deferOwnerRollups checks only descriptor/namespace metadata. Copied, mixed
 // name-keyed and legacy stores retain their eager validation/adoption path.
 // ID-keyed owners reuse the existing dictionary when their first demand arrives.
-func deferOwnerRollups(db *pebble.DB, dict *v2dict.Dict) (bool, error) {
+// covered reports that the dictionary holds every name of the owner (no
+// copied, legacy or name-keyed part), so discovery may list it from there.
+func deferOwnerRollups(db *pebble.DB, dict *v2dict.Dict) (lazy, covered bool, err error) {
 	if dict == nil {
-		return false, nil
+		return false, false, nil
 	}
 	snap := db.NewSnapshot()
 	defer snap.Close()
 	copied, err := snapshotHasCopiedParts(snap)
 	if err != nil || copied {
-		return false, err
+		return false, false, err
 	}
 	legacy, err := snapshotHasLegacyRows(snap)
 	if err != nil || legacy {
-		return false, err
+		return false, false, err
 	}
 	it, err := snap.NewIter(&pebble.IterOptions{LowerBound: sealedPartPrefix, UpperBound: v2part.PrefixEnd(sealedPartPrefix)})
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	found, eligible := false, true
 	for ok := it.First(); ok; ok = it.Next() {
 		d, e := v2part.ParseDescriptor(it.Value())
 		if e != nil {
-			return false, errors.Join(e, it.Close())
+			return false, false, errors.Join(e, it.Close())
 		}
 		found = true
 		eligible = eligible && descriptorByID(d)
 	}
-	return found && eligible, errors.Join(it.Error(), it.Close())
+	return found && eligible, eligible, errors.Join(it.Error(), it.Close())
+}
+
+// DiscoveryDictionary returns the store dictionary when it lists every name
+// the owners hold, else nil (no dictionary, or an owner holds copied, legacy
+// or name-keyed parts): then only the parts can list the names. A dictionary
+// name is durable before any L0 run or seal carries its points (AdmitNames)
+// and is deleted once its expiry is durable (dictDeleteExpired, recover).
+func (e *coreEngine) DiscoveryDictionary() *v2dict.Dict {
+	for _, o := range e.owners {
+		if o == nil || !o.dictCovered {
+			return nil
+		}
+	}
+	return e.identities.partDict()
 }
 
 // hydrateForMaintenance admits one background recovery per engine. Busy owners

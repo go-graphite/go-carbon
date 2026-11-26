@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"runtime"
 	"runtime/metrics"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -95,6 +97,21 @@ func TestDiscoverRestartTiming(t *testing.T) {
 			t.Error(err)
 		}
 	}()
+	// ID-keyed stores list discovery from the dictionary first (no part
+	// decode, no hydration); it must equal the part-derived names below.
+	var dictNames []string
+	var dictTook time.Duration
+	if d := e.DiscoveryDictionary(); d != nil {
+		start = time.Now()
+		live, deleted := d.Names(runtime.GOMAXPROCS(0))
+		dictNames = MergeNames(live...)
+		dictTook = time.Since(start)
+		if len(deleted) != 0 {
+			t.Fatalf("deleted=%d", len(deleted))
+		}
+	} else if idKeys {
+		t.Fatal("ID-keyed store: dictionary does not cover discovery")
+	}
 	// Allocation and GC CPU of discovery alone, the costs that scale with names.
 	sample := []metrics.Sample{{Name: "/gc/heap/allocs:bytes"}, {Name: "/cpu/classes/gc/total:cpu-seconds"}}
 	metrics.Read(sample)
@@ -107,11 +124,14 @@ func TestDiscoverRestartTiming(t *testing.T) {
 	if err != nil || len(names) != n {
 		t.Fatalf("names=%d err=%v", len(names), err)
 	}
+	if dictNames != nil && !slices.Equal(dictNames, names) {
+		t.Fatalf("dictionary names differ: %d vs %d", len(dictNames), len(names))
+	}
 	h := sha256.New()
 	for _, name := range names {
 		fmt.Fprintf(h, "%s %v\n", name, masks[name])
 	}
-	t.Logf("DISCOVER names=%d seals=%d owners=%d open=%s discover=%s alloc=%dB/name gc_cpu=%.2fs digest=%x", n, seals, owners, opened.Round(time.Millisecond), took.Round(time.Millisecond), allocPerName, gcCPU, h.Sum(nil)[:6])
+	t.Logf("DISCOVER names=%d seals=%d owners=%d open=%s discover=%s dict=%s alloc=%dB/name gc_cpu=%.2fs digest=%x", n, seals, owners, opened.Round(time.Millisecond), took.Round(time.Millisecond), dictTook.Round(time.Millisecond), allocPerName, gcCPU, h.Sum(nil)[:6])
 }
 
 func btoi(b bool) int {

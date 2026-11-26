@@ -181,6 +181,27 @@ func TestV2RestartHydrationFindRenderDifferential(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("exact render waited for writable inventory recovery")
 	}
+	// Discovery from the dictionary answers every find while hydration is
+	// still blocked, without the owner fence, and matches the eager answers.
+	dict := engine.DiscoveryDictionary()
+	if dict == nil {
+		t.Fatal("ID-keyed owners: dictionary does not cover discovery")
+	}
+	live, deleted := dict.Names(2)
+	var dictCatalog v2index.Catalog
+	if err = dictCatalog.Publish(1, v2read.MergeNames(live...)); err != nil || len(deleted) != 0 {
+		t.Fatal(err, deleted)
+	}
+	unfenced := &CarbonserverListener{maxGlobs: math.MaxInt, maxMetricsGlobbed: math.MaxInt}
+	if err = unfenced.SetV2Catalog(&dictCatalog); err != nil {
+		t.Fatal(err)
+	}
+	for i, q := range queries {
+		got := unfenced.expandV2Catalog(unfenced.v2Catalog.Load(), q)
+		if !reflect.DeepEqual(v2Found(got.Files, got.Leafs), v2Found(eager[i].Files, eager[i].Leafs)) || got.Err != nil {
+			t.Fatalf("dictionary find during hydration changed: %q %+v", q, got)
+		}
+	}
 	select {
 	case got := <-findDone:
 		t.Fatalf("unfenced find returned during hydration: %+v", got)
