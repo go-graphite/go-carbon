@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -144,6 +145,35 @@ func (h *PolicyIdentity) rememberDictID(id uint32) {
 	}
 }
 
+// forgetDictID drops the name's dictionary ID once the dictionary deleted
+// it (expiry, move-out), keeping the name's bytes in the identity first: a
+// deleted ID stops resolving when the name revives, and the revival is
+// admitted again under a new ID.
+func (h *PolicyIdentity) forgetDictID(name string) {
+	if h.dictID.Load() == 0 {
+		return
+	}
+	if h.name.Load() == nil {
+		h.name.Store(unsafe.StringData(strings.Clone(name)))
+	}
+	h.dictID.Store(0)
+}
+
+// deadDictID reports an ID of (group, vshard) the store dictionary deleted:
+// an expired or moved-out name, or a revived name's old ID. Rows keyed by it
+// belong to an ended life of the name.
+func (c *PolicyCatalog) deadDictID(group string, vshard uint16, id uint32) bool {
+	d := c.partDict()
+	if d == nil {
+		return false
+	}
+	var buf [256]byte
+	if _, e, ok := d.LookupID(group, vshard, id, buf[:0]); ok {
+		return e.Deleted()
+	}
+	return id < d.NextID(group, vshard)
+}
+
 // definitionBytes reconstructs the unchanged canonical journal/part encoding.
 // Ordinary routing and registered application lookup need only the handle.
 func (h *PolicyIdentity) definitionBytes() []byte {
@@ -200,8 +230,10 @@ func (h *PolicyIdentity) matchesNameBytes(name []byte) bool {
 	if p := h.name.Load(); p != nil {
 		return bytes.Equal(name, unsafe.Slice(p, int(h.nameLen)))
 	}
+	// The newest entry may be deleted (an expired name recovered from parts
+	// that predate its expiry): its ID still names these bytes.
 	e, ok := h.catalog.partDict().Lookup(string(h.policy.Group), h.vshard, name)
-	return ok && !e.Deleted() && e.ID+1 == h.dictID.Load()
+	return ok && e.ID+1 == h.dictID.Load()
 }
 
 func detachedPolicy(id uint64, p RollupPolicy, raw []byte, prepared *sealrollup.Prepared) *PolicyIdentity {

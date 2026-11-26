@@ -147,7 +147,7 @@ type keyNames struct {
 	group  v2part.Group
 	vshard uint16
 	loaded bool
-	names  []v2part.ID // by ID: the live name, "" for unknown or deleted IDs
+	names  []v2part.ID // by ID: the name (deleted ones too), "" for unknown or old IDs
 }
 
 // resolve sets k.Metric for an ID-keyed key; name keys pass unchanged.
@@ -162,9 +162,6 @@ func (c *keyNames) resolve(k *v2part.Key) error {
 		clear(c.names)
 		c.names = c.names[:0]
 		for name, e := range c.dict.Entries(string(k.Group), k.VShard) {
-			if e.Deleted() {
-				continue
-			}
 			if n := int(e.ID) + 1; n > len(c.names) {
 				c.names = append(c.names, make([]v2part.ID, n-len(c.names))...)
 			}
@@ -173,7 +170,7 @@ func (c *keyNames) resolve(k *v2part.Key) error {
 		c.group, c.vshard, c.loaded = k.Group, k.VShard, true
 	}
 	if int(k.Local) >= len(c.names) || c.names[k.Local] == "" {
-		return errUnknownPartID
+		return endedOrUnknown(c.dict, *k)
 	}
 	k.Metric = c.names[k.Local]
 	return nil

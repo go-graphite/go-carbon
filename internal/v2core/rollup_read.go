@@ -873,7 +873,10 @@ func readRollupPart(ctx context.Context, it *archiveIter, scope []byte, identiti
 		}
 		meta, slim, err := decodeRollupMetadataHeader(it.Value())
 		if err == nil {
-			err = names.resolve(&key)
+			if err = names.resolve(&key); errors.Is(err, errEndedPartID) {
+				it.Next()
+				continue
+			}
 		}
 		if err != nil {
 			return nil, err
