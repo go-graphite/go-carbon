@@ -99,7 +99,7 @@ func (l *dictLiveness) write(ids ...uint64) {
 	l.t.Helper()
 	var batches []Batch
 	for _, id := range ids {
-		name := map[uint64]string{dictLiveDead: "dead.a", dictLiveKeep: "keep.b"}[id]
+		name := map[uint64]string{dictLiveDead: "dead.a", dictLiveKeep: "keep.b", dictLiveDead2: "dead.c"}[id]
 		_, policy := rollupTestPolicy(l.t, name, "1s:1d,1m:30d", sealrollup.Average, .5)
 		dictLiveOrder++
 		batches = append(batches, Batch{ID: id, Order: dictLiveOrder, Clock: l.now.Unix(), Policy: policy, Points: []Row{{ID: id, Time: l.now.Unix() - 1, Bits: math.Float64bits(float64(dictLiveOrder)), Seq: dictLiveOrder}}})
@@ -264,7 +264,7 @@ func dictLivenessChild(t *testing.T, root string) {
 	cfg.SealInterval = time.Hour
 	l := &dictLiveness{t: t, root: root, cfg: cfg, now: time.Unix(1794700800, 0).Add(2 * time.Minute)}
 	dictLiveOrder, _ = strconv.ParseUint(os.Getenv("V2_DICTLIVE_CURSOR"), 10, 64)
-	dictDeleteHook = func() {
+	dictDeleteHook = func() bool {
 		os.Stdout.WriteString("EXPIRY_DURABLE\n")
 		p, _ := os.FindProcess(os.Getpid())
 		_ = p.Kill()

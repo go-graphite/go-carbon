@@ -11,7 +11,7 @@ import (
 )
 
 func TestRestartRejectsOldNameRouting(t *testing.T) {
-	for _, version := range []int{1, 2, 4} {
+	for _, version := range []int{1, 2, 5} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			root := t.TempDir()
 			path := filepath.Join(root, "restart.json")
@@ -65,8 +65,41 @@ func TestRestartWritesCurrentNameRouting(t *testing.T) {
 		if err = json.Unmarshal(data, &geometry); err != nil {
 			t.Fatal(err)
 		}
-		if geometry.Version != 3 {
-			t.Fatalf("restart version %d, want XXH3 version 3", geometry.Version)
+		if geometry.Version != 4 {
+			t.Fatalf("restart version %d, want dictionary-liveness version 4", geometry.Version)
 		}
+	}
+}
+
+// TestRestartUpgradesVersion3: a version-3 store (written by the binary
+// before dictionary liveness) opens, is reconciled, and then says version 4.
+func TestRestartUpgradesVersion3(t *testing.T) {
+	root := t.TempDir()
+	s, err := Open(root, Config{Layer: 3, Producers: 2, Shards: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "restart.json")
+	old, _ := json.Marshal(restartGeometry{3, 3, 2, 4})
+	if err = os.WriteFile(path, old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(root, Config{Layer: 3, Producers: 2, Shards: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	var geometry restartGeometry
+	if err != nil || json.Unmarshal(data, &geometry) != nil || geometry != (restartGeometry{4, 3, 2, 4}) {
+		t.Fatalf("after upgrade: %s %v", data, err)
+	}
+	if _, err = os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatal("upgrade left its temporary file", err)
 	}
 }
