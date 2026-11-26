@@ -266,8 +266,11 @@ func (app *App) startV2() error {
 	// never call discovery, take a refresh mutex, or wait for this work.
 	// Without quotas (whose projection needs every name at once) a backlog is
 	// published in bounded chunks, back to back, so no publication is long.
-	// The base level of the discovery index lives in files (page cache).
-	if err := v.catalog.SetDir(filepath.Join(c.V2.Path, "index")); err != nil {
+	// Discovery is a projection, not a durable name copy: the startup refresh
+	// below derives it from the owners' canonical catalogs (the dictionary
+	// stays the existence authority), so nothing of it is kept at rest. Remove
+	// the startup projection files (base + name logs) an earlier build kept.
+	if err := os.RemoveAll(filepath.Join(c.V2.Path, "index")); err != nil {
 		return err
 	}
 	chunk := v2CatalogChunk
