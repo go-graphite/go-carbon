@@ -20,6 +20,7 @@ import (
 	"github.com/go-graphite/go-carbon/carbonserver"
 	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2daemon"
+	"github.com/go-graphite/go-carbon/internal/v2dict"
 	"github.com/go-graphite/go-carbon/internal/v2index"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/internal/v2read"
@@ -277,6 +278,12 @@ func (app *App) startV2() error {
 	if v.quotas != nil {
 		chunk = 0
 	}
+	// With quotas the startup projection reads every name's parts anyway
+	// (publishV2QuotasContext), so it keeps the part-derived path.
+	var dict *v2dict.Dict
+	if v.quotas == nil {
+		dict = v.store.Core.DiscoveryDictionary()
+	}
 	var moreQueued bool
 	refreshOnce := func() (refreshErr error) {
 		var quotaFence uint64
@@ -285,9 +292,34 @@ func (app *App) startV2() error {
 		}
 		old := v.catalog.Snapshot()
 		if !initialized {
-			names, masks, err := r.NamesWithMasks(ctx)
-			if err != nil {
-				return err
+			var names []string
+			var masks map[string]bool
+			if dict != nil {
+				// The dictionary's live entries are the visible v2 names: a
+				// name is admitted before its first point is durable and is
+				// deleted once its expiry is. A classic name needs a mask only
+				// when it is not visible, which is exactly a deleted entry.
+				// No part is read and owner hydration is not awaited; it
+				// starts here, as the part-derived path started it, and runs
+				// beside the listing for renders, seals and publications.
+				v.wg.Go(func() {
+					if err := r.AwaitHydration(ctx); err != nil && ctx.Err() == nil {
+						zapwriter.Logger("v2").Error("v2 owner hydration failed", zap.Error(err))
+					}
+				})
+				live, deleted := dict.Names(runtime.GOMAXPROCS(0))
+				names = v2read.MergeNames(live...)
+				masks = make(map[string]bool, len(deleted))
+				for _, name := range deleted {
+					if _, visible := slices.BinarySearch(names, name); !visible {
+						masks[name] = true
+					}
+				}
+			} else {
+				var err error
+				if names, masks, err = r.NamesWithMasks(ctx); err != nil {
+					return err
+				}
 			}
 			// Owner names arrive sorted and unique; only classic names are sorted.
 			var classic []string
@@ -391,7 +423,13 @@ func (app *App) startV2() error {
 		v.metrics.unregister = func() { app.PromRegisterer.Unregister(v.metrics) }
 	}
 	if mode != v2Shadow {
-		if err = app.Carbonserver.SetV2Catalog(&v.catalog, r.AwaitHydration); err != nil {
+		// Dictionary-derived names need no owner fence: find serves them
+		// while hydration continues; renders and info keep their own rules.
+		fence := r.AwaitHydration
+		if dict != nil {
+			fence = nil
+		}
+		if err = app.Carbonserver.SetV2Catalog(&v.catalog, fence); err != nil {
 			return err
 		}
 	}
