@@ -781,8 +781,8 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 		if err := r.dictKeys(dict); err != nil {
 			return coreSealPlan{}, err
 		}
-		// Admission synced the names producers drained; this syncs the
-		// names dictKeys appended and costs nothing when nothing is new.
+		// This syncs the names admission wrote since the last seal and
+		// those dictKeys appended; it costs nothing when nothing is new.
 		if err := dict.Sync(); err != nil {
 			return coreSealPlan{}, err
 		}
