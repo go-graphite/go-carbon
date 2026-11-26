@@ -33,13 +33,19 @@ func TestDiscoverRestartTiming(t *testing.T) {
 	built := statErr == nil
 	cfg := testConfig()
 	cfg.Shards, cfg.Owners = owners, owners
+	// V2_DISCOVER_IDKEYS=1 times the daemon default: ID-keyed parts, whose
+	// owners hydrate their rollups on first demand (here: discovery).
+	idKeys := os.Getenv("V2_DISCOVER_IDKEYS") == "1"
+	if idKeys {
+		defer v2part.IDKeys.Store(v2part.IDKeys.Swap(true))
+	}
 	open := func() (*Reader, *v2core.Engine) {
 		r, err := New(owners, 256<<20, 16<<20)
 		if err != nil {
 			t.Fatal(err)
 		}
 		r.Identities = &v2core.PolicyCatalog{}
-		e, err := v2core.Open(dir, cfg, v2core.Hooks{Identities: r.Identities, PublishBatchesWithInventory: r.PublishWithInventory})
+		e, err := v2core.Open(dir, cfg, v2core.Hooks{Identities: r.Identities, PublishBatchesWithInventory: r.PublishWithInventory, IDKeys: idKeys})
 		if err != nil {
 			t.Fatal(err)
 		}
