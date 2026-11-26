@@ -136,7 +136,7 @@ func openWithRecoveryWorkers(root string, c Config, hooks v2core.Hooks, workers 
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}
-	lock, existed, err := lockRoot(root, c)
+	lock, existed, upgrade, err := lockRoot(root, c)
 	if err != nil {
 		return nil, err
 	}
@@ -231,6 +231,12 @@ func openWithRecoveryWorkers(root string, c Config, hooks v2core.Hooks, workers 
 		if err != nil {
 			_ = s.Close()
 			return nil, fmt.Errorf("load L0 run files: %w", err)
+		}
+	}
+	if upgrade {
+		if err := upgradeRestartVersion(root, c, e.ReconcileDictionary); err != nil {
+			_ = s.Close()
+			return nil, err
 		}
 	}
 	e.ResumeMerges()

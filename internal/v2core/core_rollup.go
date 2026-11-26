@@ -860,8 +860,9 @@ func (r *coreRollups) commitPlan() {
 	}
 }
 
-// dictDeleteHook runs before an expiry's dictionary delete (kill tests).
-var dictDeleteHook func()
+// dictDeleteHook runs before an expiry's dictionary delete (kill tests);
+// skip leaves the entry live, as stores before restart version 4 did.
+var dictDeleteHook func() (skip bool)
 
 // dictDeleteExpired deletes the names this plan expired from the store
 // dictionary, then syncs it once. The plan's part, which records the
@@ -879,8 +880,8 @@ func (r *coreRollups) dictDeleteExpired() {
 		if s.batches != 0 || !s.next.Expired || m.dictID.Load() == 0 {
 			continue
 		}
-		if dictDeleteHook != nil {
-			dictDeleteHook()
+		if dictDeleteHook != nil && dictDeleteHook() {
+			continue
 		}
 		name := m.Name()
 		if _, err := d.Delete(string(m.policy.Group), m.vshard, []byte(name)); err != nil {
@@ -1129,6 +1130,9 @@ func (r *coreRollups) reconcileExpired(expired []recoveredExpiry) {
 		group := string(x.m.policy.Group)
 		name, e, ok := d.LookupID(group, x.m.vshard, x.id, buf[:0])
 		if !ok || e.Deleted() {
+			continue
+		}
+		if dictDeleteHook != nil && dictDeleteHook() {
 			continue
 		}
 		if _, err := d.Delete(group, x.m.vshard, name); err != nil {

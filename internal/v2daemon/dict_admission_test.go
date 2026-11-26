@@ -263,8 +263,11 @@ func TestAdmissionDictionaryKill(t *testing.T) {
 	admitted(t, s, "fresh.1")
 }
 
-// TestAdmissionRevivedNameGetsNewID: a name deleted from the dictionary and
-// admitted again gets a new ID; the old one is never reused.
+// TestAdmissionRevivedNameGetsNewID: admission leaves a deleted name
+// deleted (it gets no ID, the vshard allocates none, its old entry still
+// resolves to its deleted record) so reads by name keep its old rows'
+// expiry barrier until its first seal, which revives it under a new ID
+// (TestDictLivenessExpiry). The old ID is never reused.
 func TestAdmissionRevivedNameGetsNewID(t *testing.T) {
 	v2part.IDKeys.Store(true)
 	defer v2part.IDKeys.Store(false)
@@ -292,6 +295,7 @@ func TestAdmissionRevivedNameGetsNewID(t *testing.T) {
 	if ok, err := d.Delete("test", vshard, []byte(name)); !ok || err != nil {
 		t.Fatalf("delete: %v %v", ok, err)
 	}
+	next := d.NextID("test", vshard)
 	if err = d.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -306,12 +310,16 @@ func TestAdmissionRevivedNameGetsNewID(t *testing.T) {
 	if err = s.Producers[0].Drain(); err != nil {
 		t.Fatal(err)
 	}
-	_, revived := admitted(t, s, name)
-	if revived <= old {
-		t.Fatalf("revived name reused ID %d (old %d)", revived, old)
+	dict := s.Core.Dictionary()
+	if e, ok := dict.Lookup("test", vshard, []byte(name)); !ok || !e.Deleted() || e.ID != old {
+		t.Fatalf("admission revived the deleted name: entry %+v ok=%v, old ID %d", e, ok, old)
 	}
-	if _, _, ok := s.Core.Dictionary().LookupID("test", vshard, old, nil); ok {
-		t.Fatal("the deleted ID still resolves")
+	if got := dict.NextID("test", vshard); got != next {
+		t.Fatalf("admission allocated an ID for a deleted name: next %d, want %d", got, next)
+	}
+	local := s.Producers[0].catalog.Find(name)
+	if id, ok := s.Core.ApplicationPolicy(NumericID(local, s.Producers[0].index, s.Producers[0].count)).DictID(); ok {
+		t.Fatalf("deleted name's identity holds ID %d after admission", id)
 	}
 }
 

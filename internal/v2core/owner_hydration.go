@@ -2,10 +2,12 @@ package v2core
 
 import (
 	"errors"
+	"runtime"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/go-graphite/go-carbon/internal/v2dict"
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"golang.org/x/sync/errgroup"
 )
 
 // ensureHydrated gates discovery, publication, seals and background maintenance.
@@ -74,6 +76,28 @@ func (e *coreEngine) DiscoveryDictionary() *v2dict.Dict {
 		}
 	}
 	return e.identities.partDict()
+}
+
+// ReconcileDictionary makes the dictionary the liveness authority of a store
+// written before it was (restart version 3 never deleted an expired name):
+// every owner hydrates, and recovery deletes the entries of the names whose
+// parts record their expiry (reconcileExpired); then the deletes are synced.
+// After a kill it reruns: deleted entries are skipped. ID-keyed parts could
+// not move before (errIDKeyedMove), so no moved-out name is live.
+func (e *coreEngine) ReconcileDictionary() error {
+	d := e.DiscoveryDictionary()
+	if d == nil {
+		return nil
+	}
+	var g errgroup.Group
+	g.SetLimit(runtime.GOMAXPROCS(0))
+	for _, o := range e.owners {
+		g.Go(o.ensureHydrated)
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	return d.Sync()
 }
 
 // hydrateForMaintenance admits one background recovery per engine. Busy owners
