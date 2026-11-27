@@ -555,6 +555,9 @@ type rollupStage struct {
 	slot     uint32
 	vshard   uint16
 	fresh    bool
+	// revive marks points for an expired name: dictKeys clears its
+	// dictionary entry's FlagDeleted (same ID) before the part names it.
+	revive bool
 }
 
 type rollupPlannerLane struct {
@@ -712,7 +715,7 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 			}
 			r.pendingNames.Put(fp, uint32(len(stages)))
 		}
-		stages = append(stages, rollupStage{next: meta, slot: slot, fresh: fresh, batch: uint32(batch), batches: uint32(j - i)})
+		stages = append(stages, rollupStage{next: meta, slot: slot, fresh: fresh, revive: meta.Expired, batch: uint32(batch), batches: uint32(j - i)})
 		metrics = append(metrics, m)
 		s := &stages[len(stages)-1]
 		s.next.Expired = false
@@ -865,7 +868,8 @@ func (r *coreRollups) commitPlan() {
 var dictDeleteHook func() (skip bool)
 
 // dictDeleteExpired deletes the names this plan expired from the store
-// dictionary, then syncs it once. The plan's part, which records the
+// dictionary (FlagDeleted; each keeps its ID, so producer bindings, L0 and
+// parts stay valid), then syncs it once. The plan's part, which records the
 // expiry, is durable first: a kill between the two leaves live entries
 // that recovery deletes again (recover), never a deleted name with live
 // rows. A failure is sticky in the dictionary and fails the next seal.
@@ -883,11 +887,9 @@ func (r *coreRollups) dictDeleteExpired() {
 		if dictDeleteHook != nil && dictDeleteHook() {
 			continue
 		}
-		name := m.Name()
-		if _, err := d.Delete(string(m.policy.Group), m.vshard, []byte(name)); err != nil {
+		if _, err := d.Delete(string(m.policy.Group), m.vshard, []byte(m.Name())); err != nil {
 			return
 		}
-		m.forgetDictID(name)
 		deleted++
 	}
 	if deleted > 0 {
@@ -1074,9 +1076,7 @@ func (r *coreRollups) recover() (bool, error) {
 		if k.Archive != rollupMetadataArchive {
 			continue
 		}
-		if err = names.resolve(&k); errors.Is(err, errEndedPartID) {
-			continue
-		} else if err != nil {
+		if err = names.resolve(&k); err != nil {
 			return false, err
 		}
 		entry := rollupScanEntry{group: k.Group}
@@ -1093,11 +1093,11 @@ func (r *coreRollups) recover() (bool, error) {
 		} else if !entry.meta.after(r.meta[r.slotOf(meta.ID, m)]) {
 			continue
 		}
-		if k.ByID && entry.meta.Expired {
-			m.forgetDictID(string(k.Metric))
-			expired = append(expired, recoveredExpiry{m, k.Local})
-		} else if k.ByID {
+		if k.ByID {
 			m.rememberDictID(k.Local)
+			if entry.meta.Expired {
+				expired = append(expired, recoveredExpiry{m, k.Local})
+			}
 		}
 		r.install(meta.ID, m, entry.meta)
 	}
@@ -1115,7 +1115,9 @@ type recoveredExpiry struct {
 
 // reconcileExpired deletes the dictionary entries a kill left live after the
 // part recording their expiry was durable (dictDeleteExpired), for names
-// still expired after recovery, then syncs once.
+// still expired after recovery, then syncs once. A name admission revived
+// before this hydration is deleted again here; its first seal revives it
+// (dictKeys), under the same ID either way.
 func (r *coreRollups) reconcileExpired(expired []recoveredExpiry) {
 	d := r.identities.partDict()
 	if d == nil || len(expired) == 0 {
@@ -1124,7 +1126,7 @@ func (r *coreRollups) reconcileExpired(expired []recoveredExpiry) {
 	var buf [256]byte
 	deleted := 0
 	for _, x := range expired {
-		if x.m.dictID.Load() != 0 || !r.meta[r.slotOf(x.m.id, x.m)].Expired {
+		if !r.meta[r.slotOf(x.m.id, x.m)].Expired {
 			continue // revived later in the recovered parts
 		}
 		group := string(x.m.policy.Group)

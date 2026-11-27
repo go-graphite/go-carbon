@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -58,7 +57,7 @@ func TestReadValidationCost(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		_, err = c.readIdentity(got, slim, key, false, &definition)
+		_, err = c.readIdentity(got, slim, key, &definition)
 		if err != nil {
 			panic(err)
 		}
@@ -93,13 +92,13 @@ func TestReadIdentityDictionaryValidation(t *testing.T) {
 			meta.Frontier.Order = 5
 			var definition []byte
 			// First encounter must validate the canonical definition and bind the ID.
-			got, err := c.readIdentity(meta, true, key, false, &definition)
+			got, err := c.readIdentity(meta, true, key, &definition)
 			if err != nil || got != h || !bytes.Equal(definition, raw) || h.dictID.Load() != e.ID+1 {
 				t.Fatalf("first encounter: %v", err)
 			}
 			// Poison only the handle's byte resolver. The catalog still owns the dictionary.
 			h.catalog = &PolicyCatalog{}
-			got, err = c.readIdentity(meta, true, key, false, &definition)
+			got, err = c.readIdentity(meta, true, key, &definition)
 			if err != nil || got != h {
 				t.Fatalf("known identity: %v", err)
 			}
@@ -117,7 +116,7 @@ func TestReadIdentityDictionaryValidation(t *testing.T) {
 			// the identity.
 			legacy := meta
 			legacy.ID = 7
-			if got, err = c.readIdentity(legacy, true, key, false, &definition); err != nil || got != h {
+			if got, err = c.readIdentity(legacy, true, key, &definition); err != nil || got != h {
 				t.Fatalf("legacy NumericID meta.ID: %v", err)
 			}
 			_, otherRaw := rollupTestPolicy(t, name+".other", "1s:1h,1m:1d", sealrollup.Last, .5)
@@ -140,23 +139,23 @@ func TestReadIdentityDictionaryValidation(t *testing.T) {
 				t.Run(change.name, func(t *testing.T) {
 					m, k := meta, key
 					change.mutate(&m, &k)
-					if _, err := c.readIdentity(m, true, k, false, &definition); err == nil {
+					if _, err := c.readIdentity(m, true, k, &definition); err == nil {
 						t.Fatal("accepted corruption")
 					}
 				})
 			}
 			full := meta
 			full.Policy = raw
-			if _, err = c.readIdentity(full, false, key, false, &definition); err != nil {
+			if _, err = c.readIdentity(full, false, key, &definition); err != nil {
 				t.Fatal(err)
 			}
 			_, changed := rollupTestPolicy(t, name+"changed", "1s:1h,1m:1d", sealrollup.Last, .5)
 			full.Policy = append([]byte(" "), raw...)
-			if _, err = c.readIdentity(full, false, key, false, &definition); err == nil {
+			if _, err = c.readIdentity(full, false, key, &definition); err == nil {
 				t.Fatal("accepted noncanonical full definition")
 			}
 			full.Policy = changed
-			if _, err = c.readIdentity(full, false, key, false, &definition); err == nil {
+			if _, err = c.readIdentity(full, false, key, &definition); err == nil {
 				t.Fatal("accepted changed full definition")
 			}
 			// First encounters cannot use a conflicting numeric identity or canonical name.
@@ -164,14 +163,13 @@ func TestReadIdentityDictionaryValidation(t *testing.T) {
 			h.withName(name)
 			bad := key
 			bad.Metric = v2part.ID(name + "changed")
-			if _, err = c.readIdentity(meta, true, bad, false, &definition); err == nil {
+			if _, err = c.readIdentity(meta, true, bad, &definition); err == nil {
 				t.Fatal("accepted changed first name")
 			}
 			h.rememberDictID(e.ID)
 			// Real call sites resolve dictionary keys before the slim shortcut. A
 			// deleted (expired) name's rows stay readable, since their envelope
-			// records the expiry; its old ID is invalid once the name revives,
-			// even if a stale handle exists.
+			// records the expiry, and its revival keeps the same ID.
 			if _, err = d.Delete(string(key.Group), key.VShard, []byte(name)); err != nil {
 				t.Fatal(err)
 			}
@@ -185,11 +183,14 @@ func TestReadIdentityDictionaryValidation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if next.ID == e.ID || h.matchesName(name) {
-				t.Fatal("revived name reused stale ID")
+			if next.ID != e.ID || next.Deleted() || !h.matchesName(name) {
+				t.Fatalf("revival changed the name's ID: %d -> %d", e.ID, next.ID)
 			}
-			if err := (&keyNames{dict: d}).resolve(&key); !errors.Is(err, errEndedPartID) {
-				t.Fatalf("old revived ID resolved: %v", err)
+			if revived := key; (&keyNames{dict: d}).resolve(&revived) != nil || string(revived.Metric) != name {
+				t.Fatal("revived name's rows unreadable")
+			}
+			if got, err := c.readIdentity(meta, true, key, &definition); err != nil || got != h {
+				t.Fatalf("revived identity: %v", err)
 			}
 		})
 	}
