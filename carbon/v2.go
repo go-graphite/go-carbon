@@ -335,21 +335,16 @@ func (app *App) startV2() error {
 			if err := publishV2Dict(&v.catalog.Catalog, old.Revision()+1, dict); err != nil {
 				return err
 			}
+			// Owners hydrate on demand (find fence, seal, publication) and
+			// one per maintenance tick, as without a dictionary: hydrating
+			// them all here held every owner's rollups and their recovery
+			// garbage at once (kill -9 at 2M names: +430 MB peak heap).
 			initialized = true
-			// Renders, seals and publications need the owners hydrated.
-			v.wg.Go(func() {
-				if err := r.AwaitHydration(ctx); err != nil && ctx.Err() == nil {
-					zapwriter.Logger("v2").Error("v2 owner hydration failed", zap.Error(err))
-				}
-			})
 			return nil
 		}
 		if !initialized {
 			var names []string
 			if dict != nil {
-				// Owner hydration starts once this catalog is published, so
-				// it does not take the processors the listing needs (beside
-				// it, a listing of 8.5M names took 4.7 s instead of 2.1 s).
 				names = dictNames("")
 			} else {
 				parts, masks, err := r.NamesWithMasks(ctx)
@@ -365,14 +360,6 @@ func (app *App) startV2() error {
 				return err
 			}
 			initialized = true
-			if dict != nil {
-				// Renders, seals and publications need the owners hydrated.
-				v.wg.Go(func() {
-					if err := r.AwaitHydration(ctx); err != nil && ctx.Err() == nil {
-						zapwriter.Logger("v2").Error("v2 owner hydration failed", zap.Error(err))
-					}
-				})
-			}
 			return nil
 		}
 		var add []string
