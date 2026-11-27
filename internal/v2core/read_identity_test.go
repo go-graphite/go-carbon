@@ -120,7 +120,7 @@ func TestReadIdentityDictionaryValidation(t *testing.T) {
 			// the identity.
 			legacy := meta
 			legacy.ID = 7
-			if got, err = c.readIdentity(legacy, true, key, &definition); err != nil || got != h {
+			if got, err = c.readIdentity(legacy, true, key, false, &definition); err != nil || got != h {
 				t.Fatalf("legacy NumericID meta.ID: %v", err)
 			}
 			_, otherRaw := rollupTestPolicy(t, name+".other", "1s:1h,1m:1d", sealrollup.Last, .5)
