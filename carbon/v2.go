@@ -308,6 +308,9 @@ func (app *App) startV2() error {
 	dictNames := func(prefix string) []string {
 		live, deleted := dict.Names(runtime.GOMAXPROCS(0), []byte(prefix))
 		names := v2read.MergeNames(live...)
+		if len(classicNames) == 0 {
+			return names
+		}
 		masks := make(map[string]bool, len(deleted))
 		for _, name := range deleted {
 			if _, visible := slices.BinarySearch(names, name); !visible {
@@ -326,6 +329,21 @@ func (app *App) startV2() error {
 			quotaFence = v.quotas.Fence()
 		}
 		old := v.catalog.Snapshot()
+		if !initialized && dict != nil && len(classicNames) == 0 {
+			// Without classic names no mask is needed: stream the listing
+			// into the publication, no name is materialized.
+			if err := publishV2Dict(&v.catalog.Catalog, old.Revision()+1, dict); err != nil {
+				return err
+			}
+			initialized = true
+			// Renders, seals and publications need the owners hydrated.
+			v.wg.Go(func() {
+				if err := r.AwaitHydration(ctx); err != nil && ctx.Err() == nil {
+					zapwriter.Logger("v2").Error("v2 owner hydration failed", zap.Error(err))
+				}
+			})
+			return nil
+		}
 		if !initialized {
 			var names []string
 			if dict != nil {
@@ -673,4 +691,33 @@ func (v *v2Runtime) forceMerge(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	fmt.Fprintf(w, "{\"merges\":%d}\n", n)
+}
+
+// v2ListingRanges bounds the parallel ranges of the startup listing: each
+// range takes its own view of every scope (a copy of the append level).
+const v2ListingRanges = 16
+
+// publishV2Dict publishes the dictionary's live names as the startup
+// discovery view, streamed: ranges are merged in parallel straight into the
+// catalog's run, so the peak is about one run, not a copy of every name.
+func publishV2Dict(c *v2index.Catalog, revision uint64, dict *v2dict.Dict) error {
+	bounds := dict.Bounds(min(v2ListingRanges, runtime.GOMAXPROCS(0)), nil)
+	scans := make([]func(func([]byte, bool)), len(bounds)+1)
+	return c.PublishSorted(revision, len(scans), func(i int, add func([]byte)) {
+		if scans[i] == nil {
+			var lo, hi []byte
+			if i > 0 {
+				lo = bounds[i-1]
+			}
+			if i < len(bounds) {
+				hi = bounds[i]
+			}
+			scans[i] = dict.ScanRange(nil, lo, hi)
+		}
+		scans[i](func(name []byte, deleted bool) {
+			if !deleted {
+				add(name)
+			}
+		})
+	})
 }
