@@ -481,20 +481,7 @@ func (d *Dict) writeMerge(in []*level) error {
 // that discovery is published. Up to procs scopes are scanned at once.
 // Names appended during the call may or may not be listed.
 func (d *Dict) Names(procs int, prefix []byte) (live [][]string, deleted []string) {
-	type scope struct {
-		group  string
-		vshard uint16
-	}
-	var scopes []scope
-	for i := range d.shards {
-		sh := &d.shards[i]
-		sh.mu.RLock()
-		for sk := range sh.scopeIx {
-			sl := len(sk) - 2
-			scopes = append(scopes, scope{sk[:sl-1], binary.BigEndian.Uint16([]byte(sk[sl:]))})
-		}
-		sh.mu.RUnlock()
-	}
+	scopes := d.scopes()
 	live = make([][]string, len(scopes))
 	dead := make([][]string, max(1, procs))
 	var next atomic.Int64

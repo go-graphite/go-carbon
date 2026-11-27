@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -378,8 +377,7 @@ func sortedNames(names []string) ([]string, error) {
 	eachSpan(spans, func(s, lo, hi int) {
 		for i := lo; i < hi; i++ {
 			name := names[i]
-			// Slash/NUL and empty components do not have an unambiguous classic path.
-			if name == "" || strings.ContainsAny(name, "/\x00") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.Contains(name, "..") {
+			if invalidName(name) {
 				invalid[s] = true
 				return
 			}
