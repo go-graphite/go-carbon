@@ -2,12 +2,12 @@
 // policy index, flags), the VictoriaMetrics indexdb/mergeset analogue scoped
 // to the vshard.
 //
-// IDs are dense per (group, vshard), assigned at append and never reused: a
-// deleted name keeps its entry with FlagDeleted, and appending it again
-// assigns a new ID (revival). The name -> entry mapping is the only truth:
+// IDs are dense per (group, vshard), assigned at append, and an ID is reused
+// only by the same name in the same scope: a deleted name keeps its entry
+// and ID with FlagDeleted, and appending it again clears the flag (revival)
+// under the same ID and policy. The name -> entry mapping is the only truth:
 // the newest entry of a key wins, so a deletion or a revival is a newer
-// entry of the same key. ID -> name is an index of that mapping; an ID that
-// is no longer any name's newest entry (revived) is reported as unknown.
+// entry of the same key. ID -> name is an index of that mapping.
 //
 // Storage is an LSM of name-sorted, front-coded, mmapped level files plus a
 // bounded in-memory append level with a write-ahead log. The append level
@@ -43,7 +43,8 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-// FlagDeleted marks a deleted (expired) name. The ID is never reused.
+// FlagDeleted marks a deleted (expired) name. Its ID stays the name's: no
+// other name gets it, and a revival clears the flag.
 const FlagDeleted = 1
 
 // NoID marks a name Rekey maps to nothing (deleted in the donor).
@@ -433,8 +434,8 @@ func (d *Dict) Lookup(group string, vshard uint16, name []byte) (Entry, bool) {
 }
 
 // LookupID appends the name of (group, vshard, id) to dst and returns its
-// entry. It reports false for an ID never assigned or no longer any name's
-// newest entry (a revived name's old ID, which is always deleted).
+// entry, deleted or not. It reports false for an ID never assigned (or, in
+// a store written before revivals kept their ID, a revived name's old ID).
 func (d *Dict) LookupID(group string, vshard uint16, id uint32, dst []byte) ([]byte, Entry, bool) {
 	var ab [256]byte
 	var kb [keyBuf]byte
@@ -494,8 +495,9 @@ func (d *Dict) LookupID(group string, vshard uint16, id uint32, dst []byte) ([]b
 }
 
 // Append returns the live entry of (group, vshard, name), assigning the
-// next ID of the vshard with policy when the name is new or deleted. The
-// entry is durable after the next successful Sync.
+// next ID of the vshard with policy when the name is new, and clearing
+// FlagDeleted of a deleted name (revival: same ID; policy only when the entry
+// has none). The entry is durable after the next successful Sync.
 func (d *Dict) Append(group string, vshard uint16, name []byte, policy uint16) (Entry, bool, error) {
 	// AppendBatch copies a name and keeps no reference, so it reads name in place.
 	n := [1]NewName{{Group: group, VShard: vshard, Name: unsafe.String(unsafe.SliceData(name), len(name)), Policy: policy}}
@@ -504,17 +506,14 @@ func (d *Dict) Append(group string, vshard uint16, name []byte, policy uint16) (
 }
 
 // NewName is one name of AppendBatch: the request, then the name's live
-// entry and whether the batch assigned it.
+// entry and whether the batch assigned or revived it.
 type NewName struct {
-	Group  string
-	VShard uint16
-	Name   string
-	Policy uint16
-	// KeepDeleted leaves a deleted name deleted (Created false, Entry its
-	// deleted entry), for a caller that revives it only later.
-	KeepDeleted bool
-	Entry       Entry
-	Created     bool
+	Group   string
+	VShard  uint16
+	Name    string
+	Policy  uint16
+	Entry   Entry
+	Created bool
 }
 
 func (n *NewName) key(dst []byte) ([]byte, error) {
@@ -563,7 +562,7 @@ func lookupLevels(names []NewName, s *snapshot) error {
 		}
 		var ok bool
 		n.Entry, ok = s.get(key)
-		n.Created = !ok || (n.Entry.Deleted() && !n.KeepDeleted)
+		n.Created = !ok || n.Entry.Deleted()
 	}
 	return nil
 }
@@ -595,9 +594,19 @@ func (d *Dict) appendRun(sh *shard, names []NewName) error {
 		// name may have won since s, or an earlier name of this batch.
 		if v := sh.buf.get(key); v != nil {
 			n.Entry = decode(v)
-			n.Created = n.Entry.Deleted() && !n.KeepDeleted
+			n.Created = n.Entry.Deleted()
 		}
 		if !n.Created {
+			continue
+		}
+		if n.Entry.Deleted() {
+			// Revival: the name keeps its ID, so every holder of the ID
+			// (producer bindings, L0, parts) stays valid.
+			n.Entry.Flags &^= FlagDeleted
+			if n.Entry.Policy == 0 {
+				n.Entry.Policy = n.Policy
+			}
+			d.put(sh, key, n.Entry)
 			continue
 		}
 		sk := key[:len(key)-len(n.Name)]

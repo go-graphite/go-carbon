@@ -39,9 +39,7 @@ func ScanCatalogNamesWithDict(ctx context.Context, snapshot *pebble.Snapshot, di
 		if partsformat.IsIDKey(it.Key()) {
 			key, err = v2part.DecodeKey(it.Key())
 			if err == nil && key.Archive == rollupMetadataArchive {
-				if err = names.resolve(&key); errors.Is(err, errEndedPartID) {
-					continue
-				}
+				err = names.resolve(&key)
 			}
 		} else {
 			key, err = partsformat.Decode(it.Key())

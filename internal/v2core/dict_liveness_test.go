@@ -29,11 +29,14 @@ type dictLiveness struct {
 	cfg  coreConfig
 	now  time.Time
 	e    *Engine
+	// bound holds the packed IDs this process admitted, as a producer
+	// caches them: a bound name writes without admission.
+	bound map[string]uint64
 }
 
 const (
-	dictLiveDead uint64 = 7 // dead.a
-	dictLiveKeep uint64 = 8 // keep.b
+	dictLiveDead = "dead.a"
+	dictLiveKeep = "keep.b"
 )
 
 func newDictLiveness(t *testing.T) *dictLiveness {
@@ -68,7 +71,7 @@ func (l *dictLiveness) open() {
 			l.t.Fatal(err)
 		}
 	}
-	l.e = e
+	l.e, l.bound = e, nil
 }
 
 func (l *dictLiveness) close() {
@@ -94,13 +97,25 @@ func (l *dictLiveness) restart() {
 
 var dictLiveOrder uint64
 
-// write appends one point of each name at the store clock and seals.
-func (l *dictLiveness) write(ids ...uint64) {
+// write appends one point of each name at the store clock and seals. A name
+// this process has not bound is admitted first (under its packed ID); a
+// bound one writes under its cached ID, as a producer does.
+func (l *dictLiveness) write(names ...string) {
 	l.t.Helper()
 	var batches []Batch
-	for _, id := range ids {
-		name := map[uint64]string{dictLiveDead: "dead.a", dictLiveKeep: "keep.b", dictLiveDead2: "dead.c"}[id]
+	for _, name := range names {
 		_, policy := rollupTestPolicy(l.t, name, "1s:1d,1m:30d", sealrollup.Average, .5)
+		id, ok := l.bound[name]
+		if !ok {
+			id = writerID(l.t, l.e.identities, 0, policy)
+			if !IsPackedID(id) {
+				l.t.Fatalf("%s admitted under %#x, not a packed ID", name, id)
+			}
+			if l.bound == nil {
+				l.bound = map[string]uint64{}
+			}
+			l.bound[name] = id
+		}
 		dictLiveOrder++
 		batches = append(batches, Batch{ID: id, Order: dictLiveOrder, Clock: l.now.Unix(), Policy: policy, Points: []Row{{ID: id, Time: l.now.Unix() - 1, Bits: math.Float64bits(float64(dictLiveOrder)), Seq: dictLiveOrder}}})
 	}
@@ -127,94 +142,119 @@ func (l *dictLiveness) live(name string) (uint32, bool) {
 	return e.ID, ok && !e.Deleted()
 }
 
-// identityID is the dictionary ID the engine's identity of id holds.
-func (l *dictLiveness) identityID(id uint64) (uint32, bool) {
-	h := l.e.identities.lookup(id)
+// packed is name's packed identity from its dictionary entry, deleted or
+// not (no admission).
+func (l *dictLiveness) packed(name string) uint64 {
+	l.t.Helper()
+	e, ok := l.entry(name)
+	g, err := l.e.identities.GroupIndex("test")
+	if !ok || err != nil {
+		l.t.Fatalf("%s: no dictionary entry (%v)", name, err)
+	}
+	return PackID(g, v2part.Route(v2part.ID(name)), e.ID)
+}
+
+// identityID is the dictionary ID the engine's identity of name holds.
+func (l *dictLiveness) identityID(name string) (uint32, bool) {
+	h := l.e.identities.lookup(l.packed(name))
 	if h == nil {
 		return 0, false
 	}
 	return h.DictID()
 }
 
-func (l *dictLiveness) expiredInParts(id uint64) bool {
+// expiredInParts reports name's recovered expiry; every recovered row of
+// name must carry its one packed identity.
+func (l *dictLiveness) expiredInParts(name string) bool {
 	l.t.Helper()
 	snap := l.e.DBs()[0].NewSnapshot()
 	defer snap.Close()
 	expired, found := false, false
-	err := scanRollups(snap, l.e.identities, func(_ RollupPolicy, m RollupMetadata, _ []sealrollup.Record) error {
-		if m.ID == id {
+	var ids []uint64
+	err := scanRollups(snap, l.e.identities, func(p RollupPolicy, m RollupMetadata, _ []sealrollup.Record) error {
+		if string(p.Name) == name {
 			expired, found = m.Expired, true
+			ids = append(ids, m.ID)
 		}
 		return nil
 	})
 	if err != nil || !found {
-		l.t.Fatalf("scan %d: found=%v err=%v", id, found, err)
+		l.t.Fatalf("scan %s: found=%v err=%v", name, found, err)
+	}
+	if want := l.packed(name); slices.ContainsFunc(ids, func(id uint64) bool { return id != want }) {
+		l.t.Fatalf("%s rows carry identities %#x, want only %#x", name, ids, want)
 	}
 	return expired
 }
 
 // TestDictLivenessExpiry: the seal that expires a name deletes it from the
-// dictionary after its part is durable; a restart neither resurrects it nor
-// gives its identity the deleted ID; a revival gets a new ID that survives a
-// restart, and the old ID no longer resolves. A live name keeps its ID.
+// dictionary after its part is durable, and the name keeps its ID and
+// identity; a restart does not resurrect it. A revival, by the seal of a
+// producer that still holds the name's binding (in-process) or by admission
+// after restarts, clears the deletion under the same ID, so the packed
+// identity, the producer binding and every row stay the name's; it survives
+// a restart. A live name keeps its ID.
 func TestDictLivenessExpiry(t *testing.T) {
-	l := newDictLiveness(t)
-	defer l.cleanup()
-	l.write(dictLiveDead, dictLiveKeep)
-	old, ok := l.live("dead.a")
-	keep, keepOK := l.live("keep.b")
-	if !ok || !keepOK {
-		t.Fatal("names not live after their first seal")
-	}
-	l.now = l.now.Add(2 * time.Minute)
-	l.seal()
-	if !l.expiredInParts(dictLiveDead) {
-		t.Fatal("dead.a did not expire")
-	}
-	if _, ok := l.live("dead.a"); ok {
-		t.Fatal("expired dead.a is live in the dictionary")
-	}
-	if _, ok := l.identityID(dictLiveDead); ok {
-		t.Fatal("expired dead.a identity kept its deleted dictionary ID")
-	}
-	if id, ok := l.live("keep.b"); !ok || id != keep {
-		t.Fatalf("keep.b: id=%d live=%v, want %d", id, ok, keep)
-	}
-	for restart := range 2 {
-		l.restart()
-		if _, ok := l.live("dead.a"); ok {
-			t.Fatalf("restart %d resurrected dead.a in the dictionary", restart)
-		}
-		if _, ok := l.identityID(dictLiveDead); ok {
-			t.Fatalf("restart %d gave dead.a its deleted ID", restart)
-		}
-		if id, ok := l.live("keep.b"); !ok || id != keep {
-			t.Fatalf("restart %d: keep.b id=%d live=%v", restart, id, ok)
-		}
-	}
-	l.write(dictLiveDead)
-	revived, ok := l.live("dead.a")
-	if !ok || revived <= old {
-		t.Fatalf("revived dead.a: id=%d live=%v, old %d", revived, ok, old)
-	}
-	if id, ok := l.identityID(dictLiveDead); !ok || id != revived {
-		t.Fatalf("revived identity holds %d (%v), want %d", id, ok, revived)
-	}
-	if l.expiredInParts(dictLiveDead) {
-		t.Fatal("revived dead.a reads expired")
-	}
-	if _, _, ok := l.e.Dictionary().LookupID("test", v2part.Route("dead.a"), old, nil); ok {
-		t.Fatal("the deleted ID still resolves after the revival")
-	}
-	l.restart()
-	if id, ok := l.live("dead.a"); !ok || id != revived {
-		t.Fatalf("after restart revived dead.a: id=%d live=%v", id, ok)
-	}
-	if id, ok := l.identityID(dictLiveDead); !ok || id != revived {
-		t.Fatalf("after restart revived identity holds %d (%v)", id, ok)
-	}
-	if l.expiredInParts(dictLiveDead) {
-		t.Fatal("revived dead.a reads expired after restart")
+	for _, revive := range []string{"in-process", "after-restart"} {
+		t.Run(revive, func(t *testing.T) {
+			l := newDictLiveness(t)
+			defer l.cleanup()
+			l.write(dictLiveDead, dictLiveKeep)
+			old, ok := l.live("dead.a")
+			keep, keepOK := l.live("keep.b")
+			if !ok || !keepOK {
+				t.Fatal("names not live after their first seal")
+			}
+			identity := l.packed("dead.a")
+			l.now = l.now.Add(2 * time.Minute)
+			l.seal()
+			check := func(when string) {
+				t.Helper()
+				if !l.expiredInParts(dictLiveDead) {
+					t.Fatalf("%s: dead.a did not expire", when)
+				}
+				if e, ok := l.entry("dead.a"); !ok || !e.Deleted() || e.ID != old {
+					t.Fatalf("%s: expired dead.a entry %+v %v, want deleted ID %d", when, e, ok, old)
+				}
+				if id, ok := l.identityID(dictLiveDead); !ok || id != old {
+					t.Fatalf("%s: expired dead.a identity holds %d (%v), want %d", when, id, ok, old)
+				}
+				if id, ok := l.live("keep.b"); !ok || id != keep {
+					t.Fatalf("%s: keep.b id=%d live=%v, want %d", when, id, ok, keep)
+				}
+			}
+			check("after expiry")
+			if revive == "after-restart" {
+				for restart := range 2 {
+					l.restart()
+					check(fmt.Sprintf("restart %d", restart))
+				}
+			} else if _, bound := l.bound["dead.a"]; !bound {
+				t.Fatal("the producer binding of dead.a was dropped")
+			}
+			l.write(dictLiveDead)
+			revived := func(when string) {
+				t.Helper()
+				if id, ok := l.live("dead.a"); !ok || id != old {
+					t.Fatalf("%s: revived dead.a id=%d live=%v, want its ID %d", when, id, ok, old)
+				}
+				if got := l.packed("dead.a"); got != identity {
+					t.Fatalf("%s: revived dead.a identity %#x, want %#x", when, got, identity)
+				}
+				if id, ok := l.identityID(dictLiveDead); !ok || id != old {
+					t.Fatalf("%s: revived identity holds %d (%v), want %d", when, id, ok, old)
+				}
+				if l.expiredInParts(dictLiveDead) {
+					t.Fatalf("%s: revived dead.a reads expired", when)
+				}
+				if name, _, ok := l.e.Dictionary().LookupID("test", v2part.Route("dead.a"), old, nil); !ok || string(name) != "dead.a" {
+					t.Fatalf("%s: ID %d resolves to %q (%v)", when, old, name, ok)
+				}
+			}
+			revived("after the revival")
+			l.restart()
+			revived("after restart")
+		})
 	}
 }
 
@@ -339,11 +379,10 @@ func TestDictLivenessMoveOut(t *testing.T) {
 // TestDictLivenessKillAfterDeleteAndAdmission SIGKILLs a store after its
 // seal deleted expired dead.a and a later admission wrote fresh.c to the
 // dictionary log without an fsync, then tears the log's tail. Restart must
-// keep dead.a deleted with no ID, keep keep.b's ID, find fresh.c under the
+// keep dead.a deleted under its ID, keep keep.b's ID, find fresh.c under the
 // ID admission gave it (the written record survives the kill), and revive
-// dead.a under a new ID of its scope, never its deleted one.
+// dead.a under its own ID.
 func TestDictLivenessKillAfterDeleteAndAdmission(t *testing.T) {
-	const fresh uint64 = 9
 	if root := os.Getenv("V2_DICTLIVE_KILL2_ROOT"); root != "" {
 		v2part.IDKeys.Store(true)
 		cfg := coreTestConfig()
@@ -358,15 +397,13 @@ func TestDictLivenessKillAfterDeleteAndAdmission(t *testing.T) {
 			t.Fatal("child: dead.a not deleted by its expiry seal")
 		}
 		_, policy := rollupTestPolicy(t, "fresh.c", "1s:1d,1m:30d", sealrollup.Average, .5)
-		h, err := l.e.RegisterApplicationPolicy(fresh, "fresh.c", policy)
-		if err != nil {
-			t.Fatal(err)
-		}
 		gen := l.e.Dictionary().Generation()
-		if err = l.e.AdmitNames([]*ApplicationPolicy{h}); err != nil {
+		writerID(t, l.e.identities, 0, policy)
+		// The producer's drain writes admitted names without an fsync.
+		if err := l.e.Dictionary().Write(); err != nil {
 			t.Fatal(err)
 		}
-		id, ok := l.identityID(fresh)
+		id, ok := l.identityID("fresh.c")
 		if !ok || l.e.Dictionary().Generation() != gen {
 			t.Fatalf("child: admission id=%d ok=%v, or it fsynced", id, ok)
 		}
@@ -417,11 +454,11 @@ func TestDictLivenessKillAfterDeleteAndAdmission(t *testing.T) {
 		if !l.expiredInParts(dictLiveDead) {
 			t.Fatalf("%s: dead.a expiry part lost", when)
 		}
-		if _, ok := l.live("dead.a"); ok {
-			t.Fatalf("%s: dead.a live again", when)
+		if e, ok := l.entry("dead.a"); !ok || !e.Deleted() || e.ID != old {
+			t.Fatalf("%s: dead.a entry %+v %v, want deleted ID %d", when, e, ok, old)
 		}
-		if _, ok := l.identityID(dictLiveDead); ok {
-			t.Fatalf("%s: dead.a identity holds its deleted ID", when)
+		if id, ok := l.identityID(dictLiveDead); !ok || id != old {
+			t.Fatalf("%s: dead.a identity holds %d (%v), want %d", when, id, ok, old)
 		}
 		if id, ok := l.live("keep.b"); !ok || id != keep {
 			t.Fatalf("%s: keep.b id=%d live=%v, want %d", when, id, ok, keep)
@@ -434,10 +471,10 @@ func TestDictLivenessKillAfterDeleteAndAdmission(t *testing.T) {
 	l.restart()
 	check("after a clean restart")
 	l.write(dictLiveDead)
-	if revived, ok := l.live("dead.a"); !ok || revived <= old {
-		t.Fatalf("revived dead.a: id=%d live=%v, old %d", revived, ok, old)
+	if revived, ok := l.live("dead.a"); !ok || revived != old {
+		t.Fatalf("revived dead.a: id=%d live=%v, want its ID %d", revived, ok, old)
 	}
-	if _, _, ok := l.e.Dictionary().LookupID("test", v2part.Route("dead.a"), old, nil); ok {
-		t.Fatal("the deleted ID resolves after the revival")
+	if l.expiredInParts(dictLiveDead) {
+		t.Fatal("revived dead.a reads expired")
 	}
 }

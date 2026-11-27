@@ -263,12 +263,12 @@ func TestAdmissionDictionaryKill(t *testing.T) {
 	admitted(t, s, "fresh.1")
 }
 
-// TestAdmissionRevivedNameGetsNewID: admission leaves a deleted name
-// deleted (it gets no ID, the vshard allocates none, its old entry still
-// resolves to its deleted record) so reads by name keep its old rows'
-// expiry barrier until its first seal, which revives it under a new ID
-// (TestDictLivenessExpiry). The old ID is never reused.
-func TestAdmissionRevivedNameGetsNewID(t *testing.T) {
+// TestAdmissionRevivesUnderSameID: admission of a deleted (expired) name in
+// a fresh process revives it under its own ID: the entry is live again, the
+// vshard allocates no ID, and the name's packed identity is the one it had,
+// so its rows (with their expiry barrier), L0 runs and producer bindings
+// stay its own (TestDictLivenessExpiry covers the seal-side revival).
+func TestAdmissionRevivesUnderSameID(t *testing.T) {
 	v2part.IDKeys.Store(true)
 	defer v2part.IDKeys.Store(false)
 	root := t.TempDir()
@@ -284,7 +284,8 @@ func TestAdmissionRevivedNameGetsNewID(t *testing.T) {
 	if err = s.Producers[0].Drain(); err != nil {
 		t.Fatal(err)
 	}
-	_, old := admitted(t, s, name)
+	h, old := admitted(t, s, name)
+	identity := h.ID()
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -310,16 +311,12 @@ func TestAdmissionRevivedNameGetsNewID(t *testing.T) {
 	if err = s.Producers[0].Drain(); err != nil {
 		t.Fatal(err)
 	}
-	dict := s.Core.Dictionary()
-	if e, ok := dict.Lookup("test", vshard, []byte(name)); !ok || !e.Deleted() || e.ID != old {
-		t.Fatalf("admission revived the deleted name: entry %+v ok=%v, old ID %d", e, ok, old)
+	h, id := admitted(t, s, name) // the entry is live again
+	if id != old || h.ID() != identity {
+		t.Fatalf("revival changed the identity: ID %d -> %d, packed %#x -> %#x", old, id, identity, h.ID())
 	}
-	if got := dict.NextID("test", vshard); got != next {
-		t.Fatalf("admission allocated an ID for a deleted name: next %d, want %d", got, next)
-	}
-	local := s.Producers[0].catalog.Find(name)
-	if id, ok := s.Core.ApplicationPolicy(NumericID(local, s.Producers[0].index, s.Producers[0].count)).DictID(); ok {
-		t.Fatalf("deleted name's identity holds ID %d after admission", id)
+	if got := s.Core.Dictionary().NextID("test", vshard); got != next {
+		t.Fatalf("revival allocated an ID: next %d, want %d", got, next)
 	}
 }
 
