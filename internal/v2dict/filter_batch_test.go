@@ -115,8 +115,8 @@ func TestCheckNamesBlockBatch(t *testing.T) {
 	if decodes != 0 {
 		t.Fatalf("decoded %d blocks for %d names", decodes, len(names))
 	}
-	// Newest tombstone/revival, absent IDs, wrong names and scope all fail.
-	for _, mutation := range []string{"id", "name", "scope", "deleted", "revived"} {
+	// Absent IDs, wrong names and scope fail.
+	for _, mutation := range []string{"id", "name", "scope"} {
 		t.Run(mutation, func(t *testing.T) {
 			bad := append([]NameID(nil), names...)
 			switch mutation {
@@ -126,19 +126,26 @@ func TestCheckNamesBlockBatch(t *testing.T) {
 				bad[0].Name += ".wrong"
 			case "scope":
 				bad[0].VShard++
-			case "deleted", "revived":
-				if _, err := d.Delete("g", 2, []byte(bad[0].Name)); err != nil {
-					t.Fatal(err)
-				}
-				if mutation == "revived" {
-					d.Append("g", 2, []byte(bad[0].Name), 0)
-					if err := d.Flush(); err != nil {
-						t.Fatal(err)
-					}
-				}
 			}
 			if err := d.CheckNames(bad); err == nil {
 				t.Fatal("accepted changed name/ID")
+			}
+		})
+	}
+	// A deleted name, revived or not, still holds its ID.
+	for _, mutation := range []string{"deleted", "revived"} {
+		t.Run(mutation, func(t *testing.T) {
+			if _, err := d.Delete("g", 2, []byte(names[0].Name)); err != nil {
+				t.Fatal(err)
+			}
+			if mutation == "revived" {
+				d.Append("g", 2, []byte(names[0].Name), 0)
+				if err := d.Flush(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := d.CheckNames(names); err != nil {
+				t.Fatal("rejected the name's own ID:", err)
 			}
 		})
 	}

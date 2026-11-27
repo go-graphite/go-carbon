@@ -15,7 +15,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-const dictLiveDead2 uint64 = 9 // dead.c
+const dictLiveDead2 = "dead.c"
 
 // headStore writes dead.a, dead.c and keep.b and expires both dead names the
 // way restart version 3 did: the expiry is in the parts, and the dictionary
@@ -27,9 +27,9 @@ func headStore(t *testing.T) (*dictLiveness, [32]byte) {
 	l.now = l.now.Add(2 * time.Minute)
 	l.seal()
 	dictDeleteHook = nil
-	for _, id := range []uint64{dictLiveDead, dictLiveDead2} {
-		if !l.expiredInParts(id) {
-			t.Fatalf("%d did not expire", id)
+	for _, name := range []string{dictLiveDead, dictLiveDead2} {
+		if !l.expiredInParts(name) {
+			t.Fatalf("%s did not expire", name)
 		}
 	}
 	for _, name := range []string{"dead.a", "dead.c", "keep.b"} {
@@ -105,7 +105,7 @@ func (l *dictLiveness) checkUpgraded(when string, keep uint32) {
 // dictionary entries (restart version 3) is reconciled at open: discovery
 // (the startup listing and an early find's prefix) omits them before any
 // owner is hydrated by a reader, after hydration and after a restart; the
-// parts and so the renders are unchanged; a revival gets a new ID.
+// parts and so the renders are unchanged; a revival keeps the name's ID.
 func TestDictUpgradeFromHeadStore(t *testing.T) {
 	l, before := headStore(t)
 	defer l.cleanup()
@@ -129,8 +129,8 @@ func TestDictUpgradeFromHeadStore(t *testing.T) {
 	l.open()
 	old, _ := l.entry("dead.a")
 	l.write(dictLiveDead)
-	if id, ok := l.live("dead.a"); !ok || id <= old.ID {
-		t.Fatalf("revived dead.a: id=%d live=%v, old %d", id, ok, old.ID)
+	if id, ok := l.live("dead.a"); !ok || id != old.ID {
+		t.Fatalf("revived dead.a: id=%d live=%v, want its ID %d", id, ok, old.ID)
 	}
 	if l.expiredInParts(dictLiveDead) || !l.expiredInParts(dictLiveDead2) {
 		t.Fatal("revival changed expiry")

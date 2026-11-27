@@ -347,7 +347,7 @@ func (e *coreEngine) RetireMovedParts(owner int, ids []v2part.Digest, old, next 
 // dictDeleteMoved deletes every live name of the moved-out vshards of group
 // from the store dictionary, after their parts' retirement is durable, and
 // syncs once: the receiver owns the names now, and one moved back in is
-// admitted under a new ID.
+// admitted again under its old ID.
 func (e *coreEngine) dictDeleteMoved(group string, vshards []uint16) error {
 	d := e.identities.partDict()
 	if d == nil || len(vshards) == 0 {

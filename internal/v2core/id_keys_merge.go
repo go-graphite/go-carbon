@@ -81,9 +81,10 @@ type mergeNames struct {
 
 // live reports whether the merge keeps ID-keyed metric k: its ID is a
 // name's newest entry, deleted or not. A deleted name (expired, moved out)
-// keeps its records until it revives: its envelope's expiry masks the
-// name's older and classic data, as on reads (keyName). The old ID of a
-// revived name (assigned, but no name's newest entry) drops with all its
+// keeps its records and ID: its envelope's expiry masks the name's older
+// and classic data, as on reads (keyName), and a revival continues under
+// the same ID. An ID that is no name's newest entry (a revived name's old
+// ID in a store written before revivals kept their ID) drops with all its
 // records. An ID the dictionary never assigned is an error, never a drop:
 // a lost or foreign dictionary must not delete data. Without a dictionary
 // every metric is kept.

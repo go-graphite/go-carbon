@@ -77,11 +77,7 @@ type metricIDs struct {
 	group  v2part.Group
 	vshard uint16
 	id     uint32
-	state  uint8 // 0 not looked up, 1 found, 2 no live ID
-	// deleted reports that the last key's ID belongs to a deleted name
-	// (expired, moved out) that has not revived.
-	deleted bool
-	found   bool // the cached ID's deleted flag
+	state  uint8 // 0 not looked up, 1 found, 2 no ID
 }
 
 // key is metricKey with the lookup cached. The identity's own (group,
@@ -94,7 +90,6 @@ func (c *metricIDs) key(k v2part.Key, name v2part.ID) (v2part.Key, bool, error) 
 		k.Metric, k.Local = name, 0
 		return k, true, nil
 	}
-	c.deleted = false
 	if h := c.known; h != nil && k.Group == h.policy.Group && k.VShard == h.vshard {
 		if id := h.dictID.Load(); id != 0 {
 			k.Metric, k.Local = "", id-1
@@ -105,11 +100,11 @@ func (c *metricIDs) key(k v2part.Key, name v2part.ID) (v2part.Key, bool, error) 
 		if name == "" && c.known != nil {
 			name = c.known.metricName()
 		}
-		found, ok, deleted, err := metricKey(k, name, c.dict)
+		found, ok, err := metricKey(k, name, c.dict)
 		if err != nil {
 			return k, false, err
 		}
-		c.group, c.vshard, c.id, c.state, c.found = k.Group, k.VShard, found.Local, 2, deleted
+		c.group, c.vshard, c.id, c.state = k.Group, k.VShard, found.Local, 2
 		if ok {
 			c.state = 1
 		}
@@ -117,7 +112,7 @@ func (c *metricIDs) key(k v2part.Key, name v2part.ID) (v2part.Key, bool, error) 
 	if c.state != 1 {
 		return k, false, nil
 	}
-	k.Metric, k.Local, c.deleted = "", c.id, c.found
+	k.Metric, k.Local = "", c.id
 	return k, true, nil
 }
 
@@ -148,18 +143,11 @@ func snapshotHasIDKeyedParts(snapshot *pebble.Snapshot) (bool, error) {
 // table by ID, so each key resolves with one slice index instead of one
 // dictionary lookup per part and metric. The table holds one vshard at a time.
 type keyNames struct {
-	dict    *v2dict.Dict
-	group   v2part.Group
-	vshard  uint16
-	loaded  bool
-	names   []v2part.ID // by ID: the name (deleted ones too), "" for unknown or old IDs
-	deleted []bool      // by ID: the name is deleted (expired, moved out) and not revived
-}
-
-// deletedKey reports whether resolved key k is a deleted name's ID, from the
-// entries resolve read: no dictionary lookup.
-func (c *keyNames) deletedKey(k v2part.Key) bool {
-	return k.ByID && int(k.Local) < len(c.deleted) && c.deleted[k.Local]
+	dict   *v2dict.Dict
+	group  v2part.Group
+	vshard uint16
+	loaded bool
+	names  []v2part.ID // by ID: the name (deleted ones too), "" for unknown IDs
 }
 
 // resolve sets k.Metric for an ID-keyed key; name keys pass unchanged.
@@ -172,19 +160,17 @@ func (c *keyNames) resolve(k *v2part.Key) error {
 	}
 	if !c.loaded || c.vshard != k.VShard || c.group != k.Group {
 		clear(c.names)
-		clear(c.deleted)
-		c.names, c.deleted = c.names[:0], c.deleted[:0]
+		c.names = c.names[:0]
 		for name, e := range c.dict.Entries(string(k.Group), k.VShard) {
 			if n := int(e.ID) + 1; n > len(c.names) {
 				c.names = append(c.names, make([]v2part.ID, n-len(c.names))...)
-				c.deleted = append(c.deleted, make([]bool, n-len(c.deleted))...)
 			}
-			c.names[e.ID], c.deleted[e.ID] = v2part.ID(name), e.Deleted()
+			c.names[e.ID] = v2part.ID(name)
 		}
 		c.group, c.vshard, c.loaded = k.Group, k.VShard, true
 	}
 	if int(k.Local) >= len(c.names) || c.names[k.Local] == "" {
-		return endedOrUnknown(c.dict, *k)
+		return errUnknownPartID
 	}
 	k.Metric = c.names[k.Local]
 	return nil

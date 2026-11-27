@@ -136,8 +136,9 @@ func TestAppendLookupReopen(t *testing.T) {
 }
 
 // TestDeleteRevive checks that a deleted name keeps its ID, that appending
-// it again assigns a new ID, and that the old ID becomes unknown, wherever
-// the entries live (append level, level files, after merges).
+// it again clears the flag under the same ID and policy (no ID is used by
+// two names), wherever the entries live (append level, level files, after
+// merges).
 func TestDeleteRevive(t *testing.T) {
 	for _, flushAt := range []string{"none", "after-delete", "after-revive", "both"} {
 		t.Run(flushAt, func(t *testing.T) {
@@ -165,26 +166,30 @@ func TestDeleteRevive(t *testing.T) {
 			if _, e, ok := d.LookupID("g", 1, e0.ID, nil); !ok || !e.Deleted() {
 				t.Fatalf("LookupID after delete: %+v %v", e, ok)
 			}
-			e1, created, _ := d.Append("g", 1, name, 2)
-			if !created || e1.ID != 2 || e1.Deleted() {
-				t.Fatalf("revival = %+v %v", e1, created)
+			// A revival with another policy keeps the recorded one.
+			e1, created, _ := d.Append("g", 1, name, 3)
+			if !created || e1 != e0 {
+				t.Fatalf("revival = %+v %v, want %+v", e1, created, e0)
+			}
+			if again, created, _ := d.Append("g", 1, name, 3); created || again != e0 {
+				t.Fatalf("second append = %+v %v", again, created)
 			}
 			if flushAt == "after-revive" || flushAt == "both" {
 				d.Flush()
 			}
 			check := func(stage string) {
-				if e, ok := d.Lookup("g", 1, name); !ok || e != e1 {
-					t.Fatalf("%s: Lookup = %+v %v, want %+v", stage, e, ok, e1)
+				if e, ok := d.Lookup("g", 1, name); !ok || e != e0 {
+					t.Fatalf("%s: Lookup = %+v %v, want %+v", stage, e, ok, e0)
 				}
-				if got, _, ok := d.LookupID("g", 1, e0.ID, nil); ok {
-					t.Fatalf("%s: old ID still resolves to %q", stage, got)
+				if got, e, ok := d.LookupID("g", 1, e0.ID, nil); !ok || string(got) != "a.b.c" || e != e0 {
+					t.Fatalf("%s: LookupID = %q %+v %v", stage, got, e, ok)
 				}
-				if got, e, ok := d.LookupID("g", 1, e1.ID, nil); !ok || string(got) != "a.b.c" || e != e1 {
-					t.Fatalf("%s: LookupID(new) = %q %+v %v", stage, got, e, ok)
+				if n := d.NextID("g", 1); n != 2 {
+					t.Fatalf("%s: NextID = %d, want 2", stage, n)
 				}
 				var seen []Entry
 				d.Scan("g", 1, []byte("a.b"), func(_ []byte, e Entry) bool { seen = append(seen, e); return true })
-				if len(seen) != 1 || seen[0] != e1 {
+				if len(seen) != 1 || seen[0] != e0 {
 					t.Fatalf("%s: Scan = %+v", stage, seen)
 				}
 			}

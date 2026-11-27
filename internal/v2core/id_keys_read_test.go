@@ -191,10 +191,10 @@ func TestIDKeyReadHelpers(t *testing.T) {
 		}
 	}
 	// An unknown name has no ID: no ID-keyed part holds it.
-	if _, ok, _, err := metricKey(v2part.Key{Group: "g", VShard: base.VShard, ByID: true}, "helpers.metric.unknown", dict); ok || err != nil {
+	if _, ok, err := metricKey(v2part.Key{Group: "g", VShard: base.VShard, ByID: true}, "helpers.metric.unknown", dict); ok || err != nil {
 		t.Fatalf("unknown name: %v %v", ok, err)
 	}
-	if _, _, _, err := metricKey(v2part.Key{ByID: true}, name, nil); err == nil {
+	if _, _, err := metricKey(v2part.Key{ByID: true}, name, nil); err == nil {
 		t.Fatal("ID-keyed key without a dictionary")
 	}
 }
