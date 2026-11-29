@@ -109,6 +109,9 @@ type syncOptions struct {
 	sampleEvery      int
 	includeShort     bool
 	fullHistory      bool
+	noScanDigest     bool  // keep per-name digests even when every store serves scan-digest
+	verifyUntil      int64 // operator cap on the bulk verification horizon (write-move time)
+	scanRunNames     int   // names per scan run; 0 is the store limit (65,536)
 	progress         time.Duration
 	now              func() time.Time
 }
@@ -217,6 +220,14 @@ type syncRow struct {
 	NotOwned              int                      `json:"not_owned,omitempty"`
 	Unchanged             int                      `json:"unchanged_since,omitempty"` // discovered: names no donor wrote since --changed-since
 	Time                  string                   `json:"time"`
+	// scan_verified rows: one per scan request (run of names x window).
+	Window    string `json:"window,omitempty"`
+	Buckets   int    `json:"buckets,omitempty"`
+	ScanSeed  string `json:"seed,omitempty"`
+	ScanDirty []int  `json:"dirty,omitempty"`
+	ScanClean int    `json:"scan_clean,omitempty"`
+	ScanFrom  int64  `json:"from,omitempty"`
+	ScanUntil int64  `json:"until,omitempty"`
 }
 
 type syncJournal struct {
@@ -378,6 +389,7 @@ type syncer struct {
 	digests              sync.Map        // store -> bool: serves /v1/transfer/digest
 	changedFallback      sync.Map        // store -> true: lists no activity, full scope
 	prog                 syncProgress
+	scan                 syncScanState
 }
 
 func syncIdentity(o syncOptions) (string, error) {
@@ -401,6 +413,9 @@ func syncIdentity(o syncOptions) (string, error) {
 	}
 	if o.ringIdentity != "" {
 		identityFields["ring"] = o.ringIdentity
+	}
+	if o.verifyUntil > 0 {
+		identityFields["verify_until"] = o.verifyUntil
 	}
 	identity, err := json.Marshal(identityFields)
 	return string(identity), err
@@ -1369,6 +1384,7 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 		ids   []int64
 		names []string
 		masks []uint64
+		pre   *syncPreStamps
 	}
 	jobs := make(chan job)
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -1393,7 +1409,11 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 				var err error
 				if s.frontier != nil {
 					prior := done[jb.names[0]]
-					row, err = s.verifyFrontierBatch(workCtx, journalRound, jb.names, jb.ids, prior)
+					batchCtx := workCtx
+					if jb.pre != nil {
+						batchCtx = context.WithValue(workCtx, syncPreStampsKey{}, jb.pre)
+					}
+					row, err = s.verifyFrontierBatch(batchCtx, journalRound, jb.names, jb.ids, prior)
 				} else {
 					var adopted bool
 					row, adopted, err = s.adoptLegacyObservation(workCtx, journalRound, jb.names, jb.ids, done[jb.names[0]], nil, nil, "")
@@ -1440,6 +1460,31 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 	}
 	resumed, fed := 0, 0
 	var feedErr error
+	scanning := s.frontier != nil && s.scanEnabled(ctx)
+	var run []job
+	runNames := 0
+	// flush scans the buffered run and hands its batches to the workers.
+	flush := func() bool {
+		if len(run) == 0 {
+			return true
+		}
+		pres := make([]*syncPreStamps, len(run))
+		for i := range run {
+			pres[i] = &syncPreStamps{names: run[i].names}
+			run[i].pre = pres[i]
+		}
+		s.scanPrepare(ctx, journalRound, pres)
+		for _, chunk := range run {
+			select {
+			case jobs <- chunk:
+			case <-ctx.Done():
+				run, runNames = nil, 0
+				return false
+			}
+		}
+		run, runNames = nil, 0
+		return true
+	}
 feed:
 	for {
 		var chunk job
@@ -1493,11 +1538,22 @@ feed:
 			resumed += len(chunk.names)
 			continue
 		}
+		if scanning {
+			run = append(run, chunk)
+			runNames += len(chunk.names)
+			if runNames+s.o.batch > s.o.scanRun() && !flush() {
+				break feed
+			}
+			continue
+		}
 		select {
 		case jobs <- chunk:
 		case <-ctx.Done():
 			break feed
 		}
+	}
+	if feedErr == nil && ctx.Err() == nil {
+		flush()
 	}
 	close(jobs)
 	wg.Wait()
