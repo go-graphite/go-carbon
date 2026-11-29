@@ -642,19 +642,20 @@ func (s *syncer) recoverMissingWaves(src int, missing []syncMissing) error {
 		return err
 	}
 	rows := s.j.find(func(r syncRow) bool { return r.Source == s.o.from[src] })
+	// One pass over the rows: a campaign has thousands of wave journals and
+	// hundreds of thousands of rows, and a scan per journal copies every row.
+	represented := map[int]bool{}
+	for i := range rows {
+		if rows[i].Kind == "missing-wave" {
+			represented[rows[i].Round] = true
+		}
+	}
 	for _, path := range paths {
 		var group, source int
 		if _, err := fmt.Sscanf(filepath.Base(path), "missing-batch-r%d-s%d", &group, &source); err != nil || source != src {
 			continue
 		}
-		represented := false
-		for _, r := range rows {
-			if r.Kind == "missing-wave" && r.Round == group {
-				represented = true
-				break
-			}
-		}
-		if represented {
+		if represented[group] {
 			continue
 		}
 		namesPath := strings.TrimSuffix(path, ".jsonl") + ".names"
