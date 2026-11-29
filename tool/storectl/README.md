@@ -79,6 +79,7 @@ names already present, `--engine metric` for deferred names, then optionally
 | --- | --- |
 | Refill a host from a replica | `sync --source REPLICA --to HOST` |
 | Refill an outage window | `sync ... --window id:FROM:UNTIL --no-full-history` |
+| Fill a cutover window after a verified bulk copy | `sync ... --window id:FROM:UNTIL --no-full-history --changed-since HORIZON` |
 | Copy a name list between clusters | `sync --names FILE --source SRC --to DST` |
 | Location to location, ring-aware | one `sync --ring RING --to NODE` per target node, all source nodes as `--source` |
 | Rebalance/resize with source deletion | `plan` → `run --engine bulk` → `--reconcile` → `--delete` |
@@ -265,6 +266,20 @@ Windows are half-open `[FROM, UNTIL)` in Unix seconds.
   name omitted by a pending source snapshot can progress after it becomes available.
   Resume retains the initial receipt and recovers lost acknowledgements before
   attempting another transfer. Incomplete boundary buckets remain named residuals.
+- `--changed-since T` (Unix seconds or RFC3339, window-only) limits the window
+  phases to names some donor wrote at or after `T`. Use the verified horizon of an
+  earlier sync of the same donors and target (its `scope.Now - settle`): a name no
+  donor wrote since then has exactly the window points that sync verified, so
+  re-reading it is wasted work. Discovery lists each donor with
+  `/v1/transfer/list?changed_since=T`, which marks names whose stored activity
+  (advanced by every write, import, combine and migration) is at or after `T`,
+  unknown, or still queued in the write cache. Unchanged names are never in
+  `union.tsv`; they are counted as `unchanged_since` in `sync_discovered`,
+  `progress.json` (`names_unchanged_since`) and `sync_done`. A donor that answers
+  the plain list (an older build) cannot tell, so every name it holds stays in
+  scope (`sync_changed_since_unsupported`). The value is part of the scope: a
+  state keeps it on `--resume` and refuses a different one; READY and `--names`
+  are rejected with it.
 - Historical windows require a source server with archive-aware window export;
   update the client as well to resume previously deferred window fills. Existing
   clients can consume the new export format. Older source servers fail closed on

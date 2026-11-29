@@ -88,7 +88,8 @@ func (s *Service) bulk(w http.ResponseWriter, r *http.Request) {
 			StagedCopyVerification bool
 			Sync                   bool
 			SyncRecover            bool // /v1/transfer/sync accepts Recover
-		}{s.store.Stats(), s.MaxTransfers(), s.store.TransferL0StopWrites(), s.config.MaxBodyBytes, s.store.TransferFormat(), 1, hostname, runtime.GOMAXPROCS(0), true, true, true, true})
+			ListActivity           bool // /v1/transfer/list accepts changed_since
+		}{s.store.Stats(), s.MaxTransfers(), s.store.TransferL0StopWrites(), s.config.MaxBodyBytes, s.store.TransferFormat(), 1, hostname, runtime.GOMAXPROCS(0), true, true, true, true, true})
 		return
 	}
 	if !s.acquireTransfer() {
@@ -153,6 +154,20 @@ func (s *Service) bulk(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		if limit == 0 {
 			limit = 10000
+		}
+		if raw := r.URL.Query().Get("changed_since"); raw != "" {
+			since, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || since <= 0 {
+				writeError(w, errors.New("changed_since must be positive Unix seconds"), 400)
+				return
+			}
+			page, err := s.store.ListPage(r.Context(), r.URL.Query().Get("prefix"), r.URL.Query().Get("after"), limit)
+			if err != nil {
+				fail(err)
+				return
+			}
+			reply(listActivity(page, since, s.store.HasPendingWrites))
+			return
 		}
 		page, err := s.store.ListTransferNames(r.Context(), r.URL.Query().Get("prefix"), r.URL.Query().Get("after"), limit)
 		if err != nil {

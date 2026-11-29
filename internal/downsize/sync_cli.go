@@ -35,6 +35,7 @@ type effectiveSyncPolicy struct {
 	Phase          string `json:"phase"`
 	NoCopy         bool   `json:"no_copy"`
 	NoVerify       bool   `json:"no_verify"`
+	ChangedSince   int64  `json:"changed_since,omitempty"`
 }
 
 type syncCommand struct {
@@ -91,6 +92,7 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	flags.Lookup("state").Usage = "state directory; existing copy journal FILE resumes first, with sync state in FILE.sync"
 	flags.Lookup("streams").Usage = "total per-host transfer budget; the default 64 is lowered to the smallest max_transfers the source or target advertises, so it never causes 429s; an explicit value is used as given; 0 uses only the advertised capacity; serial verify and copy phases share this budget"
 	flags.Var(&c.sync.windows, "window", "[label:]FROM:UNTIL in Unix seconds; repeat for ALL gap windows in this run; full history is also checked/copied unless --no-full-history")
+	flags.Var((*syncChangedSince)(&c.sync.changedSince), "changed-since", "with --window --no-full-history: scope only names a donor wrote at or after this time (Unix seconds or RFC3339); names no donor changed are counted as unchanged_since, not verified. Use a time at or before the horizon an earlier sync verified")
 	flags.IntVar(&c.sync.batch, "verify-batch", 500, "names per verification batch")
 	flags.IntVar(&c.sync.maxRounds, "max-rounds", 2, "verification round limit; default verifies once, fills, then verifies repairs; 0 uses two rounds unless --rescan-all")
 	flags.BoolVar(&c.sync.rescanAll, "rescan-all", false, "opt in to full-catalog convergence with mutation proofs; --max-rounds=0 converges while making progress")
@@ -141,6 +143,9 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	}
 	if c.ready.scope == "windows" && (c.sync.fullHistory || len(c.sync.windows) == 0 || c.sync.settle != 0 || len(c.ready.period) != 0) {
 		return c, errors.New("--ready-scope=windows requires --window --no-full-history --settle=0s and no --period")
+	}
+	if err := c.validateChangedSince(); err != nil {
+		return c, err
 	}
 	// Sampling is inactive outside full-history window verification. Retain its
 	// historical identity value there so unchanged old journals still resume.
@@ -267,6 +272,7 @@ func (c *syncCommand) policy(streams int) *effectiveSyncPolicy {
 			p.SampleEvery = 0
 		}
 	}
+	p.ChangedSince = c.sync.changedSince
 	return p
 }
 

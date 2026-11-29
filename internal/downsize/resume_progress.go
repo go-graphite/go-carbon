@@ -32,6 +32,7 @@ type syncDiscoveryCheckpoint struct {
 	UnionBytes                               int64             `json:"union_bytes"`
 	MissingBytes                             int64             `json:"missing_bytes"`
 	Names, Missing, NotOwned, OnTarget, Both int
+	Unchanged                                int `json:",omitempty"`
 }
 
 func cloneCursors(m map[string]string) map[string]string {
@@ -112,6 +113,7 @@ type progressSnapshot struct {
 	Quarantined              int64                `json:"quarantined"`
 	PolicySkipped            int64                `json:"policy_skipped"`
 	OwnershipExcluded        int64                `json:"ownership_excluded"`
+	UnchangedSince           int64                `json:"names_unchanged_since,omitempty"`
 	RepairFailedNames        int64                `json:"repair_failed_names"`         // distinct names still missing after an accepted fill
 	NextVerifyNames          *int64               `json:"next_verify_names,omitempty"` // distinct names after this fill; nil until planned
 	WaitingForStore          bool                 `json:"waiting_for_store"`
@@ -138,6 +140,7 @@ func (p *progressSnapshot) apply(r syncRow) {
 	if r.Discovery != nil {
 		p.Cursors = r.Discovery.Cursors
 		p.Discovered = int64(r.Discovery.Names)
+		p.UnchangedSince = int64(r.Discovery.Unchanged)
 	}
 	switch r.Kind {
 	case "ownership-scope":
@@ -159,6 +162,7 @@ func (p *progressSnapshot) apply(r syncRow) {
 		p.RedoNames[r.Phase] += int64(r.Names)
 	case "discovered":
 		p.Discovered = int64(r.Names)
+		p.UnchangedSince = int64(r.Unchanged)
 	case "verified":
 		p.LegacyAdopted += int64(r.LegacyAdopted)
 		p.LegacyReverified += int64(r.LegacyReverified)
