@@ -190,7 +190,12 @@ func (g *syncRedoGuard) report(phase, store string, from, until int64, n int) er
 	event("sync_redo", map[string]any{"level": "error", "phase": phase, "store": store, "from": from, "until": until, "redo_names": n, "reason": reason})
 	return g.j.append(syncRow{Kind: "redo", Phase: phase, Source: store, Names: n})
 }
-func (s *syncer) redoImport(ctx context.Context, source string, names []string, phase string) error {
+
+// A resumed wave whose receipt lists failed names is retried with its original
+// input so the same child journal applies: that journal credits every completed
+// batch without a transfer and only the failed names are attempted again. Such
+// a retry is expected work, reported as sync_wave_retry rather than as a redo.
+func (s *syncer) redoImport(ctx context.Context, source string, names []string, phase string, round int) error {
 	if s.redo == nil {
 		return nil
 	}
@@ -208,7 +213,7 @@ func (s *syncer) redoImport(ctx context.Context, source string, names []string, 
 	}
 	s.redo.mu.Lock()
 	rows := s.redo.imports[source]
-	repeated := 0
+	repeated, retried := 0, 0
 	for _, n := range names {
 		end := sort.Search(len(rows), func(i int) bool { return rows[i].First > n })
 		start := sort.Search(len(s.redo.importMax[source]), func(i int) bool { return s.redo.importMax[source][i] >= n })
@@ -233,6 +238,10 @@ func (s *syncer) redoImport(ctx context.Context, source string, names []string, 
 						break
 					}
 				}
+				if !failed && phase == "missing-batch" && r.Phase == phase && r.Round == round && len(r.Failed) > 0 {
+					retried++
+					break
+				}
 				if !failed {
 					repeated++
 					break
@@ -241,6 +250,9 @@ func (s *syncer) redoImport(ctx context.Context, source string, names []string, 
 		}
 	}
 	s.redo.mu.Unlock()
+	if retried > 0 {
+		event("sync_wave_retry", map[string]any{"phase": phase, "round": round, "source": source, "names": len(names), "journal_credited": retried, "reason": "failed names of a completed wave; its child journal credits completed batches"})
+	}
 	if repeated > 0 {
 		return s.redo.report("import", source, 0, 0, repeated)
 	}
