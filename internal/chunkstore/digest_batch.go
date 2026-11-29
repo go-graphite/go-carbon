@@ -33,7 +33,11 @@ func (s *Store) digestReadBatch(ctx context.Context) *digestReadBatch {
 // missing name is reported with ErrNotFound; other errors stop the batch.
 // The callback must not retain or use its context outside the callback.
 func (s *Store) DigestBatch(ctx context.Context, names []string, visit func(context.Context, int) error) error {
-	if len(names) == 0 || len(names) > MaxTransferMetrics {
+	return s.digestBatch(ctx, names, MaxTransferMetrics, visit)
+}
+
+func (s *Store) digestBatch(ctx context.Context, names []string, limit int, visit func(context.Context, int) error) error {
+	if len(names) == 0 || len(names) > limit {
 		return ErrTransferLimit
 	}
 	ctx, finish, err := s.beginRead(ctx)
