@@ -17,6 +17,17 @@ export and target-wins import as `/v1/transfer/pull`. The reply has one row
 per name: `equal`, `copied`, `merged` or `absent_on_source`. `From`/`Until`
 bound the comparison only; a differing name is merged whole.
 
+`POST /v1/transfer/scan-digest` with `{Mode: "nsum-v1", Names, From, Until,
+Buckets, Seed, Workers, BudgetMs, Lane2}` is the bulk verify read: up to
+65,536 sorted names (optionally gzip) in one request, answered as NDJSON with
+one additive, name-bound sum per bucket (`NameHash(Seed, name) % Buckets`) or
+per name (`Buckets: 0`), then a trailer `{End, Names, Absent, Next,
+Truncated}`. Sums add up across names, donors and `Next` continuations, so a
+target bucket equals the sum of its donors' buckets when together they hold
+the same points. Only archive slots wholly inside `[From, Until)` count, so
+writes after `Until` never change a sum. It takes one transfer slot, and
+`/v1/transfer/status` lists it under `ScanDigest`.
+
 Only a `copied` row carries the source's `TransferVersion`, for a fenced
 `/v1/transfer/delete`: the name was absent on the target and its keys were
 copied verbatim, so the target durably holds every stored point of that
