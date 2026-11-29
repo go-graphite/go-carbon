@@ -143,6 +143,9 @@ func TestNativeBucketReadersAndWritersBoundDeepHistory(t *testing.T) {
 func TestNativeIngestCancellationBetweenFileGroups(t *testing.T) {
 	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, s)
+	// Nine tables in groups of eight: cancellation lands between two calls.
+	s.nativeLimits = defaultNativeTableLimits
+	s.nativeLimits.ingestFiles = 8
 	tables, err := s.newNativeTables(strings.Repeat("c", 64), 1)
 	if err != nil {
 		t.Fatal(err)
