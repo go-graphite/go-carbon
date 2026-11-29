@@ -2,6 +2,7 @@ package downsize
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -205,4 +206,61 @@ func TestSyncResumeFixtureCost(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("RESUME names=%d done_before=%d waves=%d journal_mb=%d time_to_first_copy=%.3fs total=%.3fs", total, done, waves, journal.Size()>>20, firstCopy.Seconds(), time.Since(resumed).Seconds())
+}
+
+// TestSyncResumeFixtureAcrossBuilds resumes a state interrupted by another
+// build: run it with STORECTL_RESUME_FIXTURE_XPHASE=interrupt on the old build
+// and =resume on the new one, both with STORECTL_RESUME_FIXTURE_XSTATE=DIR.
+func TestSyncResumeFixtureAcrossBuilds(t *testing.T) {
+	state, phase := os.Getenv("STORECTL_RESUME_FIXTURE_XSTATE"), os.Getenv("STORECTL_RESUME_FIXTURE_XPHASE")
+	if state == "" {
+		t.Skip("set STORECTL_RESUME_FIXTURE_XSTATE and STORECTL_RESUME_FIXTURE_XPHASE")
+	}
+	const names, streams, batch = 3000, 4, 25
+	src := []string{"http://s0:4242", "http://s1:4242"}
+	f := newResumeFixture("http://target:4242", src, names)
+	ledger := filepath.Join(state, "fixture-imported.json")
+	switch phase {
+	case "interrupt":
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f.stopAfter, f.cancel = 7, cancel
+		if err := runSync(ctx, resumeFixtureOptions(state, streams, batch), f); err == nil {
+			t.Fatal("interrupted run finished")
+		}
+		data, err := json.Marshal(f.imported)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ledger, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	case "resume":
+		data, err := os.ReadFile(ledger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &f.imported); err != nil {
+			t.Fatal(err)
+		}
+		before := len(f.imported)
+		if err := runSync(context.Background(), resumeFixtureOptions(state, streams, batch), f); err != nil {
+			t.Fatal(err)
+		}
+		whole := newResumeFixture("http://target:4242", src, names)
+		if err := runSync(context.Background(), resumeFixtureOptions(t.TempDir(), streams, batch), whole); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.imported) != len(whole.imported) {
+			t.Fatalf("resumed target has %d names, uninterrupted %d", len(f.imported), len(whole.imported))
+		}
+		for n, c := range f.imported {
+			if whole.imported[n] == 0 || c != 1 {
+				t.Fatalf("%s imported %d times, uninterrupted %d", n, c, whole.imported[n])
+			}
+		}
+		t.Logf("CROSS resumed %d -> %d names, each imported once", before, len(f.imported))
+	default:
+		t.Fatalf("unknown phase %q", phase)
+	}
 }
