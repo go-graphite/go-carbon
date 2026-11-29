@@ -541,6 +541,9 @@ func (s *syncer) scanPrepare(ctx context.Context, round int, chunks []*syncPreSt
 
 // parseVerifyUntil accepts Unix seconds or RFC3339.
 func parseVerifyUntil(v string) (int64, error) {
+	if v == "" || v == "0" {
+		return 0, nil // unset; resume re-applies saved flags verbatim
+	}
 	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 		if n <= 0 {
 			return 0, errors.New("--verify-until must be positive")
