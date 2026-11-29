@@ -717,6 +717,10 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if len(s.copied) == 0 {
+		// Growing a map of tens of millions of names rehashes it repeatedly.
+		s.copied = make(map[string]bool, s.j.copyReceiptNames())
+	}
 	done := map[string]syncRow{}
 	for _, r := range s.j.find(func(r syncRow) bool { return r.Kind == "copied" && !r.Forbidden && r.Phase == "missing" }) {
 		done[r.Source] = r
@@ -734,7 +738,9 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 		replayBase := s.prog.done.Load()
 		var names []string
 		for _, m := range missing {
-			if !s.copied[m.name] && !short[m.name] && !s.failedCp[m.name] && firstSource(m.mask, s.forbid, s.o.from) == src {
+			// The source test is a few bit operations; test it before three
+			// lookups in maps that hold every copied name of a large campaign.
+			if firstSource(m.mask, s.forbid, s.o.from) == src && !s.copied[m.name] && !short[m.name] && !s.failedCp[m.name] {
 				names = append(names, m.name)
 			}
 		}
