@@ -129,9 +129,16 @@ type progressSnapshot struct {
 	Copied                   int64                `json:"names_copied"`
 	Holes                    int64                `json:"holes"` // cumulative hole point observations across rounds
 	Rate                     float64              `json:"names_per_second"`
-	Updated                  time.Time            `json:"last_update"`
-	Status                   string               `json:"status"`
-	Error                    string               `json:"error,omitempty"`
+	// Copied batch bytes in this phase and round; observational only. A resume
+	// of the same phase continues the count saved here (older files: zero).
+	BytesDone            int64              `json:"bytes_done"`
+	BytesPerSecond       float64            `json:"bytes_per_second"`
+	BytesLeftEstimate    int64              `json:"bytes_left_estimate"` // names left x recent bytes/name; -1 unknown
+	BytesPerName         float64            `json:"bytes_per_name,omitempty"`
+	BytesPerNameBySource map[string]float64 `json:"bytes_per_name_by_source,omitempty"`
+	Updated              time.Time          `json:"last_update"`
+	Status               string             `json:"status"`
+	Error                string             `json:"error,omitempty"`
 }
 
 func (p *progressSnapshot) apply(r syncRow) {
@@ -196,7 +203,7 @@ func startProgressFile(ctx context.Context, path string, snapshot func() progres
 		}
 		p.Rate = rate.observe(p.Updated, p)
 		if status != "running" {
-			p.Rate = 0
+			p.Rate, p.BytesPerSecond = 0, 0
 		}
 		outputMu.Lock()
 		if progressObserver != nil {

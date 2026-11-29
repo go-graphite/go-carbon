@@ -45,12 +45,12 @@ func TestProgressMetricsWireAndSyncPhases(t *testing.T) {
 		p.observe("nested.progress.json", progressSnapshot{Done: 999, Total: 999})
 		p.send()
 		got := map[string]string{}
-		count := 34
+		count := 38 // includes bytes_done, bytes_per_second, bytes_left_estimate and eta_bytes_seconds
 		if index == 0 {
 			count++
 		}
 		if index > 0 {
-			count += 2
+			count += 3
 		}
 		for i := 0; i < count; i++ {
 			select {
@@ -98,7 +98,7 @@ func TestProgressMetricsWireAndSyncPhases(t *testing.T) {
 		t.Fatal("wait duration lost", p.storeWaitSeconds)
 	}
 	p.observe("state/progress.json", progressSnapshot{Phase: "verify round 2", Status: "incomplete", RepairFailedNames: 7})
-	for i := 0; i < 34; i++ {
+	for i := 0; i < 38; i++ {
 		select {
 		case line := <-lines:
 			if strings.Contains(line, ".repair_failed_names ") && !strings.Contains(line, ".repair_failed_names 7 ") {
