@@ -346,6 +346,22 @@ storectl sync --resume /var/lib/carbon/sync-state
 storectl sync --resume /var/lib/carbon/sync-state --streams 8 --rate 100000000
 ```
 
+Changing the copy rate needs no restart. `storectl rate` writes `rate.json` in
+the state folder; the running sync applies it within 5 seconds and logs
+`sync_rate_changed`. A later `--resume` without `--rate` keeps it, and an
+explicit `--rate` on resume replaces it. Without a value, it prints the live rate:
+
+```sh
+storectl rate --state /var/lib/carbon/sync-state 300000000
+storectl rate --state /var/lib/carbon/sync-state
+```
+
+A resume replays the journal on every CPU (`sync_journal_replayed` reports its
+rows, bytes and seconds). A wave that finished with failed names is retried
+with its original input on resume. Its child journal credits the completed
+batches without a transfer, so the retry logs `sync_wave_retry` and is not
+counted as a redo.
+
 `--streams`, `--rate` (aggregate copied bytes/s, paced between completed
 batches; zero means unlimited) and `--cache-threshold`, plus the READY inputs `--carbonapi-url`,
 `--period` and `--gap-ledger-complete`, may override a saved run. For example,

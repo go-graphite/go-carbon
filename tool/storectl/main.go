@@ -64,6 +64,9 @@ func run(args []string) error {
 			return inventoryMain(args[1:])
 		case "clone":
 			return cloneMain(args[1:])
+		case "rate":
+			// A control write, not a sync: never publish progress metrics for it.
+			return downsize.SyncRateMain(args[1:], os.Stdout)
 		}
 	}
 	return downsize.MainWithMetrics(args, version())
