@@ -71,17 +71,17 @@ func (r *syncRateLimit) setCeiling(rate int64) int64 {
 
 // adoptRateControl runs before the resume config is saved, so the effective
 // rate is also recorded in config.json.
-func (c *syncCommand) adoptRateControl() (*syncRateControl, error) {
+func (c *syncCommand) adoptRateControl() error {
 	ctl, err := readSyncRateControl(c.sync.state)
 	if err != nil || ctl == nil {
-		return ctl, err
+		return err
 	}
 	if c.explicit["rate"] {
 		if ctl.Rate != c.rate {
 			event("sync_rate_changed", map[string]any{"from": ctl.Rate, "to": c.rate, "by": "--rate", "reason": "explicit --rate on resume replaces the live rate control"})
-			return ctl, writeSyncRateControl(c.sync.state, c.rate, "--rate")
+			return writeSyncRateControl(c.sync.state, c.rate, "--rate")
 		}
-		return ctl, nil
+		return nil
 	}
 	if ctl.Rate != c.rate {
 		event("sync_rate_changed", map[string]any{"from": c.rate, "to": ctl.Rate, "by": ctl.By, "set_at": ctl.Time, "reason": "restored from " + syncRateFile})
@@ -90,7 +90,7 @@ func (c *syncCommand) adoptRateControl() (*syncRateControl, error) {
 	if c.config.Flags != nil {
 		c.config.Flags["rate"] = strconv.FormatInt(ctl.Rate, 10)
 	}
-	return ctl, nil
+	return nil
 }
 
 // watchRateControl applies a changed rate file to the running sync.

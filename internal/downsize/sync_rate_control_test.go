@@ -49,13 +49,13 @@ func TestSyncRateControlLiveAndResume(t *testing.T) {
 	// A resume without --rate keeps the live value and records it in config.json.
 	c := syncCommand{rate: 300, explicit: map[string]bool{}, config: savedSyncConfig{Flags: map[string]string{"rate": "300"}}}
 	c.sync.state = state
-	if _, err := c.adoptRateControl(); err != nil || c.rate != 200 || c.config.Flags["rate"] != "200" {
+	if err := c.adoptRateControl(); err != nil || c.rate != 200 || c.config.Flags["rate"] != "200" {
 		t.Fatalf("resume rate %d flags %v err %v", c.rate, c.config.Flags, err)
 	}
 	// An explicit --rate on resume wins and replaces the live control.
 	c = syncCommand{rate: 500, explicit: map[string]bool{"rate": true}, config: savedSyncConfig{Flags: map[string]string{"rate": "500"}}}
 	c.sync.state = state
-	if _, err := c.adoptRateControl(); err != nil || c.rate != 500 {
+	if err := c.adoptRateControl(); err != nil || c.rate != 500 {
 		t.Fatalf("explicit rate lost: %d %v", c.rate, err)
 	}
 	if ctl, err := readSyncRateControl(state); err != nil || ctl.Rate != 500 || ctl.By != "--rate" {

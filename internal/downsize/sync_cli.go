@@ -315,7 +315,7 @@ func SyncMain(ctx context.Context, args []string) error {
 		return err
 	}
 	defer owner.Close()
-	if _, err := c.adoptRateControl(); err != nil {
+	if err := c.adoptRateControl(); err != nil {
 		return err
 	}
 	if err := c.saveConfig(); err != nil {

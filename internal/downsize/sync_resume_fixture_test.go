@@ -37,8 +37,8 @@ func resumeFixtureName(i int) string {
 	return fmt.Sprintf("infra.osquery.metrics.five_minutely.production.aws.region-%02d.kubernetes.ip-10-58-%03d.osqueryd.numeric.m%09d", i%7, i%251, i)
 }
 
-func newResumeFixture(target string, sources []string, names int) *resumeFixture {
-	f := &resumeFixture{catalog: map[string][]string{}, target: target, imported: map[string]int{}, firstCopy: make(chan struct{})}
+func newResumeFixture(sources []string, names int) *resumeFixture {
+	f := &resumeFixture{catalog: map[string][]string{}, target: "http://target:4242", imported: map[string]int{}, firstCopy: make(chan struct{})}
 	for i, src := range sources {
 		var own []string
 		for n := range names {
@@ -119,7 +119,7 @@ func resumeFixtureOptions(state string, streams, batch int) syncOptions {
 func TestSyncResumeFixtureMatchesUninterrupted(t *testing.T) {
 	t.Parallel()
 	const names, streams, batch = 3000, 4, 25
-	whole := newResumeFixture("http://target:4242", []string{"http://s0:4242", "http://s1:4242"}, names)
+	whole := newResumeFixture([]string{"http://s0:4242", "http://s1:4242"}, names)
 	if err := runSync(context.Background(), resumeFixtureOptions(t.TempDir(), streams, batch), whole); err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func TestSyncResumeFixtureMatchesUninterrupted(t *testing.T) {
 		t.Run(strconv.FormatInt(stop, 10), func(t *testing.T) {
 			t.Parallel()
 			state := t.TempDir()
-			f := newResumeFixture("http://target:4242", []string{"http://s0:4242", "http://s1:4242"}, names)
+			f := newResumeFixture([]string{"http://s0:4242", "http://s1:4242"}, names)
 			ctx, cancel := context.WithCancel(context.Background())
 			f.stopAfter, f.cancel = stop, cancel
 			if err := runSync(ctx, resumeFixtureOptions(state, streams, batch), f); err == nil {
@@ -167,7 +167,7 @@ func TestSyncResumeFixtureCost(t *testing.T) {
 		state = t.TempDir()
 	}
 	src := []string{"http://s0:4242", "http://s1:4242"}
-	f := newResumeFixture("http://target:4242", src, total)
+	f := newResumeFixture(src, total)
 	waves := int64(total / (streams * batch))
 	ctx, cancel := context.WithCancel(context.Background())
 	f.stopAfter, f.cancel = waves*85/100, cancel
@@ -218,7 +218,7 @@ func TestSyncResumeFixtureAcrossBuilds(t *testing.T) {
 	}
 	const names, streams, batch = 3000, 4, 25
 	src := []string{"http://s0:4242", "http://s1:4242"}
-	f := newResumeFixture("http://target:4242", src, names)
+	f := newResumeFixture(src, names)
 	ledger := filepath.Join(state, "fixture-imported.json")
 	switch phase {
 	case "interrupt":
@@ -247,7 +247,7 @@ func TestSyncResumeFixtureAcrossBuilds(t *testing.T) {
 		if err := runSync(context.Background(), resumeFixtureOptions(state, streams, batch), f); err != nil {
 			t.Fatal(err)
 		}
-		whole := newResumeFixture("http://target:4242", src, names)
+		whole := newResumeFixture(src, names)
 		if err := runSync(context.Background(), resumeFixtureOptions(t.TempDir(), streams, batch), whole); err != nil {
 			t.Fatal(err)
 		}

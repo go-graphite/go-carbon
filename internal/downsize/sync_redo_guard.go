@@ -195,7 +195,7 @@ func (g *syncRedoGuard) report(phase, store string, from, until int64, n int) er
 // input so the same child journal applies: that journal credits every completed
 // batch without a transfer and only the failed names are attempted again. Such
 // a retry is expected work, reported as sync_wave_retry rather than as a redo.
-func (s *syncer) redoImport(ctx context.Context, source string, names []string, phase string, round int) error {
+func (s *syncer) redoImport(_ context.Context, source string, names []string, phase string, round int) error {
 	if s.redo == nil {
 		return nil
 	}
