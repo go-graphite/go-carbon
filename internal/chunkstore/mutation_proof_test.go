@@ -266,3 +266,77 @@ func TestMutationProofDeletionReclaimsScope(t *testing.T) {
 		})
 	}
 }
+
+// A contained scope ignores a coarse rollup slot that spans its Until: writes
+// after Until roll into that slot without moving the token. A changed slot
+// wholly inside the scope still moves it. Intersecting scopes keep both fences.
+func TestContainedMutationProofIgnoresRollupSpanningUntil(t *testing.T) {
+	s := proofTestStore(t, t.TempDir())
+	defer s.Close()
+	ctx := context.Background()
+	if _, err := s.Create(ctx, MetricConfig{Name: "proof", Retentions: []Retention{{Step: 10, Count: 1200}, {Step: 1000, Count: 100}}, AggregationMethod: Average}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateMany(ctx, "proof", []Point{{Timestamp: 9800, Value: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	proofs := func() (string, string) {
+		t.Helper()
+		contained, _, err := s.ContainedMutationProof(ctx, "proof", 1, 9905)
+		if err != nil || contained == "" {
+			t.Fatalf("contained=%q err=%v", contained, err)
+		}
+		bounded, _, err := s.MutationProof(ctx, "proof", 1, 9905)
+		if err != nil || bounded == "" {
+			t.Fatalf("bounded=%q err=%v", bounded, err)
+		}
+		if contained == bounded {
+			t.Fatal("contained and intersecting scopes share a token")
+		}
+		return contained, bounded
+	}
+	contained, bounded := proofs()
+	// 9950 is after Until; its 1000 s rollup slot starts at 9000 and spans 9905.
+	if err := s.UpdateMany(ctx, "proof", []Point{{Timestamp: 9950, Value: 5}}); err != nil {
+		t.Fatal(err)
+	}
+	afterLive, afterLiveBounded := proofs()
+	if afterLive != contained {
+		t.Fatal("write after Until moved the contained proof")
+	}
+	if afterLiveBounded == bounded {
+		t.Fatal("spanning rollup change did not move the intersecting proof")
+	}
+	// 9810 is wholly inside the scope in the fine archive: a late point.
+	if err := s.UpdateMany(ctx, "proof", []Point{{Timestamp: 9810, Value: 7}}); err != nil {
+		t.Fatal(err)
+	}
+	if late, _ := proofs(); late == afterLive {
+		t.Fatal("late point inside the scope kept the contained proof")
+	}
+}
+
+func TestMutationScopeHitContained(t *testing.T) {
+	retentions := []Retention{{Step: 10, Count: 10}, {Step: 1000, Count: 10}}
+	scope := mutationScope{From: 1, Until: 9905, Contained: true}
+	for _, tc := range []struct {
+		r    MutationRange
+		want bool
+	}{
+		{MutationRange{0, 9890, 9891}, true},  // fine slot ends at 9900
+		{MutationRange{0, 9900, 9901}, false}, // fine slot spans Until
+		{MutationRange{1, 9000, 9001}, false}, // rollup slot spans Until
+		{MutationRange{1, 8000, 8001}, true},  // rollup slot ends at 9000
+		{MutationRange{0, 9950, 9951}, false}, // after Until
+		{MutationRange{5, 9900, 9901}, true},  // unknown archive counts
+	} {
+		if got := mutationScopeHit(scope, tc.r, retentions); got != tc.want {
+			t.Fatalf("%+v hit=%v want %v", tc.r, got, tc.want)
+		}
+		scope.Contained = false
+		if got := mutationScopeHit(scope, tc.r, retentions); got != (tc.r.From < 9905) {
+			t.Fatalf("intersecting %+v hit=%v", tc.r, got)
+		}
+		scope.Contained = true
+	}
+}
