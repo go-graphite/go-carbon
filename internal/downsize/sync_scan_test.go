@@ -1,0 +1,296 @@
+package downsize
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-graphite/go-carbon/internal/chunkstore"
+)
+
+// scanFake serves nsum-v1 over fakeSync's points with buckyd's rules: the
+// serving archive is the first covering From, a point counts when
+// ts >= From && ts+step <= Until, NaN and Inf are skipped.
+type scanFake struct {
+	*proofFixture
+	incapable map[string]bool
+	callMu    sync.Mutex
+	calls     map[string]int // store -> bucket scan requests
+	drills    map[string]int // store -> per-name requests
+	windowed  atomic.Int64   // names digested per name over the bulk window
+}
+
+// Digest counts only bulk-window digests: resolveAbsent's one-day target
+// probe is outside the scan's scope and unchanged.
+func (f *scanFake) Digest(ctx context.Context, store string, names []string, from, until int64) (map[string][]syncDigest, error) {
+	if from == scanWindowFrom {
+		f.windowed.Add(int64(len(names)))
+	}
+	return f.fakeSync.Digest(ctx, store, names, from, until)
+}
+
+func (f *scanFake) ScanCapable(_ context.Context, store string) (bool, error) {
+	return !f.incapable[store], nil
+}
+
+func (f *scanFake) ScanDigest(_ context.Context, store string, r syncScanRequest) (syncScanReply, error) {
+	f.callMu.Lock()
+	if r.Buckets > 0 {
+		f.calls[store]++
+	} else {
+		f.drills[store]++
+	}
+	f.callMu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	reply := newScanReply(r.Buckets)
+	reply.Calls = 1
+	s := f.store(store)
+	for _, n := range r.Names {
+		schema, ok := s.archives[n]
+		if !ok {
+			continue
+		}
+		var step int64
+		for _, a := range schema {
+			if syncTestNow-a.Step*a.Points <= r.From {
+				step = a.Step
+				break
+			}
+		}
+		var one, two chunkstore.PointSum
+		h1, h2 := chunkstore.NameHash(r.Seed, n), chunkstore.NameHash2(r.Seed, n)
+		for ts, v := range s.points[n][step] {
+			if step > 0 && ts >= r.From && ts+step <= r.Until {
+				one.AddNamed(h1, ts, v)
+				two.AddNamedAlt(h2, ts, v)
+			}
+		}
+		sum := syncScanSum{N: 1, Sum: one.Sum, Sum2: two.Sum, Cnt: one.Count}
+		if r.Buckets > 0 {
+			reply.Buckets[chunkstore.NameHash(r.Seed, n)%uint64(r.Buckets)].add(sum)
+		} else {
+			reply.Names[n] = sum
+		}
+	}
+	return reply, nil
+}
+
+const scanWindowFrom, scanWindowUntil = syncTestNow - 4*86400, syncTestNow - 7200
+
+// scanFixture: count names on the target; with split, donor 1 holds the
+// points before the window's midpoint and donor 2 the rest (disjoint).
+func scanFixture(t *testing.T, count int, split bool) (*scanFake, syncOptions) {
+	t.Helper()
+	f := &scanFake{proofFixture: &proofFixture{fakeSync: newFakeSync(), epoch: "one", unknown: map[string]bool{}, seen: map[string]bool{}},
+		incapable: map[string]bool{}, calls: map[string]int{}, drills: map[string]int{}}
+	f.listPageSize = 1000
+	schema := []syncArchive{{3600, 240}}
+	for i := range count {
+		n := fmt.Sprintf("metric.%04d", i)
+		for _, host := range []string{syncT, syncD1, syncD2} {
+			f.put(host, n, schema)
+		}
+		if split {
+			mid := (scanWindowFrom + scanWindowUntil) / 2
+			for ts := range f.store(syncT).points[n][3600] {
+				if ts < mid {
+					delete(f.store(syncD2).points[n][3600], ts)
+				} else {
+					delete(f.store(syncD1).points[n][3600], ts)
+				}
+			}
+		}
+	}
+	o := syncOptions{rescanAll: true, to: syncT, from: []string{syncD1, syncD2}, state: t.TempDir(), batch: 7, streams: 2, maxRounds: 1, noCopy: true,
+		windows: syncRanges{{"bulk", scanWindowFrom, scanWindowUntil}}, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	return f, o
+}
+
+func scanRowsKind(t *testing.T, o syncOptions, kind string) []syncRow {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(o.state, "sync.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []syncRow
+	for _, line := range strings.Split(string(data), "\n") {
+		var r syncRow
+		if json.Unmarshal([]byte(line), &r) == nil && r.Kind == kind {
+			rows = append(rows, r)
+		}
+	}
+	return rows
+}
+
+func TestSyncScanUnionOfDisjointDonorsIsClean(t *testing.T) {
+	t.Parallel()
+	f, o := scanFixture(t, 40, true)
+	if err := runSync(context.Background(), o, f); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.windowed.Load(); got != 0 {
+		t.Fatalf("clean union still digested %d names per name", got)
+	}
+	for _, store := range []string{syncT, syncD1, syncD2} {
+		if f.calls[store] != 1 || f.drills[store] != 0 {
+			t.Fatalf("%s: %d scans %d drill-downs, want 1/0", store, f.calls[store], f.drills[store])
+		}
+	}
+}
+
+func TestSyncScanMissingTargetPointDrillsDownToHole(t *testing.T) {
+	t.Parallel()
+	f, o := scanFixture(t, 40, true)
+	hole := syncTestNow - 3*86400
+	delete(f.store(syncT).points["metric.0007"][3600], hole)
+	err := runSync(context.Background(), o, f)
+	if !errors.Is(err, ErrSyncResidual) {
+		t.Fatalf("want residual for the hole, got %v", err)
+	}
+	// Only the hole's name reaches the per-name digest path (target + 2 donors).
+	if got := f.windowed.Load(); got != 3 {
+		t.Fatalf("per-name digests = %d, want 3 (metric.0007 on 3 stores)", got)
+	}
+	var holes []syncHole
+	for _, r := range scanRowsKind(t, o, "verified") {
+		holes = append(holes, r.Holes...)
+	}
+	if len(holes) != 1 || holes[0].Name != "metric.0007" {
+		t.Fatalf("holes = %+v, want metric.0007", holes)
+	}
+	scans := scanRowsKind(t, o, "scan_verified")
+	if len(scans) != 1 || len(scans[0].ScanDirty) != 1 || scans[0].ScanClean != 39 {
+		t.Fatalf("scan rows = %+v, want one row, one dirty bucket, 39 clean names", scans)
+	}
+}
+
+func TestSyncScanOverlappingDonorsNoFalseHole(t *testing.T) {
+	t.Parallel()
+	f, o := scanFixture(t, 20, false) // both donors hold every point
+	if err := runSync(context.Background(), o, f); err != nil {
+		t.Fatalf("overlap must verify through the point path, got %v", err)
+	}
+	if f.windowed.Load() == 0 {
+		t.Fatal("overlapping donors cannot be clean by sum; want per-name digests")
+	}
+}
+
+func TestSyncScanWriteAfterUntilStaysClean(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		ts    int64
+		dirty bool
+	}{
+		{"after until", scanWindowUntil + 3600, false},
+		{"slot spanning until", scanWindowUntil - 1800, false},
+		{"inside", scanWindowFrom + 7200, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f, o := scanFixture(t, 20, true)
+			f.store(syncT).points["metric.0003"][3600][tc.ts] = 12345
+			o.windows = syncRanges{{"bulk", scanWindowFrom, scanWindowUntil - 1800}}
+			if err := runSync(context.Background(), o, f); err != nil {
+				t.Fatal(err)
+			}
+			if dirty := f.windowed.Load() > 0; dirty != tc.dirty {
+				t.Fatalf("dirty = %v (digests %d), want %v", dirty, f.windowed.Load(), tc.dirty)
+			}
+		})
+	}
+}
+
+func TestSyncScanResumeRepeatsOnlyTheScan(t *testing.T) {
+	t.Parallel()
+	f, o := scanFixture(t, 30, true)
+	delete(f.store(syncT).points["metric.0011"][3600], syncTestNow-3*86400)
+	if err := runSync(context.Background(), o, f); !errors.Is(err, ErrSyncResidual) {
+		t.Fatal(err)
+	}
+	before := f.windowed.Load()
+	f.calls = map[string]int{}
+	o.now = func() time.Time { return time.Unix(syncTestNow+600, 0) }
+	if err := runSync(context.Background(), o, f); !errors.Is(err, ErrSyncResidual) {
+		t.Fatal(err)
+	}
+	// Clean names reuse their frontier receipts. Only the open hole is
+	// checked again by name (target + 2 donors), as on today's path.
+	if got := f.windowed.Load() - before; got != 3 {
+		t.Fatalf("resume digested %d names again, want 3 (the hole)", got)
+	}
+}
+
+func TestSyncScanCallCountPerRound(t *testing.T) {
+	t.Parallel()
+	f, o := scanFixture(t, 200, true)
+	o.scanRunNames, o.batch = 50, 10
+	if err := runSync(context.Background(), o, f); err != nil {
+		t.Fatal(err)
+	}
+	for _, store := range []string{syncT, syncD1, syncD2} {
+		if want := (200 + 49) / 50; f.calls[store] > want {
+			t.Fatalf("%s: %d scan calls, want <= %d", store, f.calls[store], want)
+		}
+	}
+	if f.windowed.Load() != 0 {
+		t.Fatalf("digested %d", f.windowed.Load())
+	}
+}
+
+func TestSyncScanFallsBackWhenAHolderLacksIt(t *testing.T) {
+	t.Parallel()
+	f, o := scanFixture(t, 20, true)
+	f.incapable[syncD2] = true
+	if err := runSync(context.Background(), o, f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.calls) != 0 || f.windowed.Load() == 0 {
+		t.Fatalf("scan calls %v digests %d: want today's path", f.calls, f.windowed.Load())
+	}
+}
+
+func TestSyncScanDirtyRunSwitchesToPerName(t *testing.T) {
+	t.Parallel()
+	f, o := scanFixture(t, 200, false) // overlap: every bucket dirty
+	o.scanRunNames, o.batch = 100, 10
+	if err := runSync(context.Background(), o, f); err != nil {
+		t.Fatal(err)
+	}
+	// Run 1 uses buckets and finds them all dirty; run 2 goes per name.
+	if f.calls[syncT] != 1 || f.drills[syncT] != 2 {
+		t.Fatalf("target: %d bucket scans %d per-name scans, want 1/2", f.calls[syncT], f.drills[syncT])
+	}
+}
+
+func TestDecodeScanDigestContinuation(t *testing.T) {
+	reply := newScanReply(2)
+	next, err := decodeScanDigest([]byte(`{"B":0,"N":1,"Sum":"ff","Cnt":2}
+{"B":1,"N":0,"Sum":"0000000000000000","Cnt":0}
+{"End":true,"Names":1,"Next":"b","Truncated":true}
+`), 2, &reply)
+	if err != nil || next != "b" || reply.Buckets[0].Sum != 255 || reply.Buckets[0].Cnt != 2 {
+		t.Fatalf("next %q err %v reply %+v", next, err, reply)
+	}
+	if _, err := decodeScanDigest([]byte(`{"B":0,"N":1,"Sum":"ff","Cnt":2}`+"\n"), 2, &reply); err == nil || !strings.Contains(err.Error(), "trailer") {
+		t.Fatalf("missing trailer accepted: %v", err)
+	}
+	if _, err := decodeScanDigest([]byte(`{"End":true,"Error":"boom"}`), 2, &reply); err == nil {
+		t.Fatal("error trailer accepted")
+	}
+	if _, err := parseVerifyUntil("2027-01-02T03:04:05Z"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := parseVerifyUntil("1800000000"); v != 1800000000 {
+		t.Fatal(v)
+	}
+}

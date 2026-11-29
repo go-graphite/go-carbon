@@ -311,8 +311,11 @@ func (s *syncer) verifyWindows(ctx context.Context, row *syncRow, names []string
 		key := [2]int64{w.From, w.Until}
 		verdict, ok := seen[key]
 		if !ok {
-			if err := s.checkWindow(ctx, &verdict, names, schemas, w); err != nil {
-				return err
+			// Names a scan of this batch's run proved skip the per-name path.
+			if pending := scanUnproven(ctx, key, names); len(pending) > 0 {
+				if err := s.checkWindow(ctx, &verdict, pending, schemas, w); err != nil {
+					return err
+				}
 			}
 			seen[key] = verdict
 		}
@@ -1097,6 +1100,13 @@ func (s *syncer) progressLine() {
 		"compared_by_digest": p.digests.Load(), "read_point_by_point": p.reads.Load(), "limiter": fmt.Sprintf("streams=%d verify_streams=%d", s.o.streams, s.o.verifyConcurrency())}
 	if live, ok := s.b.(*syncLiveBackend); ok {
 		fields["waiting_for_target_health"], fields["target_health_pause_seconds"] = live.health.snapshot()
+	}
+	if s.scan.enabled.Load() {
+		fields["scan_names"], fields["scan_buckets_clean"], fields["scan_buckets_dirty"] = s.scan.names.Load(), s.scan.clean.Load(), s.scan.dirty.Load()
+		fields["scan_drill_down_names"], fields["scan_to_point_path"], fields["scan_calls"] = s.scan.drilled.Load(), s.scan.residual.Load(), s.scan.calls.Load()
+		if elapsed > 0 {
+			fields["scan_names_per_second"] = float64(s.scan.names.Load()) / elapsed
+		}
 	}
 	fields["verify_batches"] = p.batches.Load()
 	fields["batch_seconds"] = float64(p.batchNanos.Load()) / float64(time.Second)

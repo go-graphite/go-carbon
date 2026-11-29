@@ -152,7 +152,13 @@ func (s *syncer) verificationHorizon() int64 {
 	if s.frontier != nil {
 		now = min(now, s.frontier.scope.Now)
 	}
-	return now - int64(s.o.settle.Seconds())
+	horizon := now - int64(s.o.settle.Seconds())
+	if s.o.verifyUntil > 0 {
+		// Operator cap: the write-move time. Later writes are the window
+		// phase's job (--changed-since), never the bulk verify's.
+		horizon = min(horizon, s.o.verifyUntil)
+	}
+	return horizon
 }
 
 // proofStamps reads only metadata. The serving-index schema participates too:
@@ -319,7 +325,16 @@ func observationProof(names []string, ids []int64, stamps []syncProof) string {
 func (s *syncer) verifyFrontierBatch(ctx context.Context, round int, names []string, ids []int64, prior syncRow) (syncRow, error) {
 	var donorBefore []syncProof
 	var targetInfo map[string][]syncArchive
-	before, v2, err := s.proofStampsMetadata(ctx, names, &donorBefore, &targetInfo)
+	var before []syncProof
+	var v2 bool
+	var err error
+	if pre := preStampsFor(ctx, names); pre != nil {
+		// Fences read before the run's scan: the bracket covers the scan.
+		before, v2, donorBefore, targetInfo = pre.before, pre.v2, pre.donors, pre.info
+		ctx = withScanClean(ctx, pre.clean)
+	} else {
+		before, v2, err = s.proofStampsMetadata(ctx, names, &donorBefore, &targetInfo)
+	}
 	if !v2 {
 		donorBefore = nil
 	}
