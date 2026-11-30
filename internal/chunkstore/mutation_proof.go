@@ -32,6 +32,26 @@ type mutationScope struct {
 	Reason      string
 	// LastRegistered is Unix nanoseconds; zero denotes a legacy registration.
 	LastRegistered int64 `json:",omitempty"`
+	// Contained scopes cover only archive slots lying wholly inside
+	// [From, Until). A slot that also spans Until (a rollup still taking newer
+	// points) is outside the scope, so writes after Until never move it.
+	Contained bool `json:",omitempty"`
+}
+
+// mutationScopeHit reports whether a recorded change can alter data the scope
+// covers. It over-approximates: a range whose first slot could end by Until
+// counts, and an unknown archive or step always counts.
+func mutationScopeHit(scope mutationScope, r MutationRange, retentions []Retention) bool {
+	if r.From >= scope.Until || r.Until <= scope.From {
+		return false
+	}
+	if !scope.Contained {
+		return true
+	}
+	if r.Archive < 0 || r.Archive >= len(retentions) || retentions[r.Archive].Step <= 0 {
+		return true
+	}
+	return r.From+int64(retentions[r.Archive].Step) <= scope.Until
 }
 
 type mutationHistory struct {
@@ -195,7 +215,7 @@ func stageMutationHistoryFrom(b *pebble.Batch, m Metadata, h mutationHistory, ra
 		h.Head = next
 		for i, scope := range h.Scopes {
 			for _, r := range ranges {
-				if r.From < scope.Until && r.Until > scope.From {
+				if mutationScopeHit(scope, r, m.Retentions) {
 					h.Scopes[i].Revision = next
 					h.Scopes[i].Reason = "in-window mutation"
 					break
@@ -234,6 +254,18 @@ func bReader(b *pebble.Batch, fallback pebble.Reader) pebble.Reader {
 // Only revisions whose complete range record intersects this window enter the
 // token. Unsupported paths advance Floor and consequently reopen this name.
 func (s *Store) MutationProof(ctx context.Context, name string, from, until int64) (string, string, error) {
+	return s.mutationProof(ctx, name, from, until, false)
+}
+
+// ContainedMutationProof is MutationProof for slots lying wholly inside
+// [from, until) in every archive. A history verified up to a horizon compares
+// exactly those slots, so later writes rolling into a coarse slot that spans
+// the horizon keep this token. Its tokens never equal MutationProof tokens.
+func (s *Store) ContainedMutationProof(ctx context.Context, name string, from, until int64) (string, string, error) {
+	return s.mutationProof(ctx, name, from, until, true)
+}
+
+func (s *Store) mutationProof(ctx context.Context, name string, from, until int64, contained bool) (string, string, error) {
 	ctx, finish, err := s.beginRead(ctx)
 	if err != nil {
 		return "", "", err
@@ -282,7 +314,7 @@ func (s *Store) MutationProof(ctx context.Context, name string, from, until int6
 					dirty = true
 				}
 				scope := &h.Scopes[i]
-				if scope.From == from && scope.Until == until {
+				if scope.From == from && scope.Until == until && scope.Contained == contained {
 					scope.LastRegistered = now
 					dirty = true
 					exists = true
@@ -292,7 +324,7 @@ func (s *Store) MutationProof(ctx context.Context, name string, from, until int6
 				if len(h.Scopes) == mutationScopeLimit {
 					h.Scopes = h.Scopes[1:]
 				}
-				h.Scopes = append(h.Scopes, mutationScope{From: from, Until: until, Revision: m.Revision, Reason: "scope registered", LastRegistered: now})
+				h.Scopes = append(h.Scopes, mutationScope{From: from, Until: until, Revision: m.Revision, Reason: "scope registered", LastRegistered: now, Contained: contained})
 				dirty = true
 			}
 			if dirty {
@@ -319,7 +351,7 @@ func (s *Store) MutationProof(ctx context.Context, name string, from, until int6
 		}
 		if h.Version == 1 && h.Head == m.Revision {
 			for _, scope := range h.Scopes {
-				if scope.From == from && scope.Until == until {
+				if scope.From == from && scope.Until == until && scope.Contained == contained {
 					revision = scope.Revision
 					reason = scope.Reason
 					break
@@ -333,7 +365,8 @@ func (s *Store) MutationProof(ctx context.Context, name string, from, until int6
 		ID, Generation, Revision uint64
 		Config                   MetricConfig
 		From, Until              int64
-	}{s.proofLineage.Incarnation, s.proofLineage.Era, name, found, m.ID, m.Generation, revision, m.MetricConfig, from, until})
+		Contained                bool `json:",omitempty"`
+	}{s.proofLineage.Incarnation, s.proofLineage.Era, name, found, m.ID, m.Generation, revision, m.MetricConfig, from, until, contained})
 	if err != nil {
 		return "", "", err
 	}

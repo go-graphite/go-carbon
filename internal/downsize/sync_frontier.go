@@ -26,6 +26,14 @@ type syncWindowPresenceBackend interface {
 	WindowProofsPresence(context.Context, string, []string, int64, int64) ([]string, []bool, error)
 }
 
+// syncContainedProofBackend proves only archive slots lying wholly inside
+// [from, until). The history check compares exactly those slots below the
+// verification horizon, so a later write rolling into a coarse slot that spans
+// the horizon is outside the proof. errSyncNoProof selects proof-v2.
+type syncContainedProofBackend interface {
+	ContainedWindowProofsPresence(context.Context, string, []string, int64, int64) ([]string, []bool, error)
+}
+
 type syncProofBackend interface {
 	Proofs(context.Context, string, []string) ([]string, error)
 }
@@ -580,10 +588,21 @@ func (s *syncer) windowProofsVersion(ctx context.Context, host string, names []s
 		var proofs []string
 		var missing []bool
 		var err error
-		if presence, ok := s.b.(syncWindowPresenceBackend); ok {
-			proofs, missing, err = presence.WindowProofsPresence(ctx, host, requested, w.From, until)
-		} else {
-			proofs, err = b.WindowProofs(ctx, host, requested, w.From, until)
+		label := w.Name
+		if c, ok := s.b.(syncContainedProofBackend); ok && wi >= len(s.o.windows) {
+			proofs, missing, err = c.ContainedWindowProofsPresence(ctx, host, requested, w.From, until)
+			if err == nil {
+				label += "/contained"
+			} else if !errors.Is(err, errSyncNoProof) {
+				return nil, false, err
+			}
+		}
+		if label == w.Name {
+			if presence, ok := s.b.(syncWindowPresenceBackend); ok {
+				proofs, missing, err = presence.WindowProofsPresence(ctx, host, requested, w.From, until)
+			} else {
+				proofs, err = b.WindowProofs(ctx, host, requested, w.From, until)
+			}
 		}
 		if errors.Is(err, errSyncNoProof) {
 			proofs, err := s.b.(syncProofBackend).Proofs(ctx, host, names)
@@ -608,7 +627,7 @@ func (s *syncer) windowProofsVersion(ctx context.Context, host string, names []s
 				known[i] = false
 				continue
 			}
-			fmt.Fprintln(hash[i], w.Name, w.From, until, p)
+			fmt.Fprintln(hash[i], label, w.From, until, p)
 		}
 	}
 	if len(absentOut) > 0 {
