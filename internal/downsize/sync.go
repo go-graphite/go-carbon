@@ -29,7 +29,7 @@ import (
 //  3. verify: every name present on both sides, every archive. A hole is a
 //     timestamp where a source has a finite point and the target has none.
 //  4. fill: re-pull names with holes from each source that has the points
-//     (the importer keeps existing target points), then re-verify only them.
+//     (the importer keeps finite target points), then re-verify only them.
 //  5. report remaining holes after the repair verification (two rounds by default).
 //
 // Every phase is journaled under --state; --resume restores the saved run.
@@ -72,7 +72,7 @@ type syncCopyResult struct {
 
 // syncBackend is everything sync needs from the stores. Info and Fetch omit
 // names the store does not know; Copy pulls names from source into target
-// with existing target points winning, journaled at journal.
+// with finite target points winning, journaled at journal.
 type syncBackend interface {
 	List(ctx context.Context, store, prefix, after string, limit int) ([]string, error)
 	Info(ctx context.Context, store string, names []string) (map[string][]syncArchive, error)
@@ -86,6 +86,7 @@ type syncBackend interface {
 type syncOptions struct {
 	issues           *syncIssues
 	noCopy, noVerify bool
+	noReleaseProofs  bool
 	restartWindow    bool // known restart: prior history is already proven
 	verifyStreams    int
 	policy           *effectiveSyncPolicy
@@ -102,6 +103,7 @@ type syncOptions struct {
 	rescanAll        bool // opt in to full-catalog convergence with a mutation frontier
 	settle           time.Duration
 	windows          syncRanges
+	changedSince     int64 // --changed-since: scope only names a donor wrote at or after this Unix time
 	readyFrontier    bool
 	sourceScope      bool // verify only names a source held at discovery (READY off, the default)
 	sampleEvery      int
@@ -213,6 +215,7 @@ type syncRow struct {
 	OnTarget              int                      `json:"on_target,omitempty"`
 	Both                  int                      `json:"both,omitempty"`
 	NotOwned              int                      `json:"not_owned,omitempty"`
+	Unchanged             int                      `json:"unchanged_since,omitempty"` // discovered: names no donor wrote since --changed-since
 	Time                  string                   `json:"time"`
 }
 
@@ -354,6 +357,7 @@ type syncPhase struct {
 
 type syncSummary struct {
 	Discovered, OnTarget, Missing, NotOwned, Short  int
+	Unchanged                                       int // donor names out of scope: unchanged since --changed-since
 	Copied, CopyFailed                              int
 	Verified, HoleNames, HolePoints                 int
 	Filled, Residual, ResidualPoints, ResidualNames int
@@ -393,6 +397,7 @@ type syncer struct {
 	down                 sync.Map        // store -> reason: unavailable for --host-wait
 	expectedAbsences     sync.Map        // current invocation, never historical exclusions
 	digests              sync.Map        // store -> bool: serves /v1/transfer/digest
+	changedFallback      sync.Map        // store -> true: lists no activity, full scope
 	prog                 syncProgress
 }
 
@@ -400,6 +405,9 @@ func syncIdentity(o syncOptions) (string, error) {
 	identityFields := map[string]any{"to": o.to, "from": o.from, "ring": o.ring, "prefix": o.prefix, "windows": o.windows.String(), "sample_every": o.sampleEvery}
 	if o.restartWindow {
 		identityFields["restart_window"] = true
+	}
+	if o.changedSince > 0 {
+		identityFields["changed_since"] = o.changedSince
 	}
 	if o.namesHash != "" {
 		identityFields["names_sha256"] = o.namesHash
@@ -1618,7 +1626,7 @@ func (s *syncer) summary(err error) {
 	}
 	fields := map[string]any{
 		"to": s.o.to, "discovered": s.sum.Discovered, "on_target_at_start": s.sum.OnTarget, "target_only_skipped": s.targetOnlySkipped(), "missing": s.sum.Missing,
-		"short_skipped": s.sum.Short, "not_owned": s.sum.NotOwned, "copied": s.sum.Copied, "copy_failed": s.sum.CopyFailed,
+		"short_skipped": s.sum.Short, "not_owned": s.sum.NotOwned, "copied": s.sum.Copied, "copy_failed": s.sum.CopyFailed, "unchanged_since": s.sum.Unchanged,
 		"verified": s.sum.Verified, "hole_names": s.sum.HoleNames, "hole_points": s.sum.HolePoints, "filled": s.sum.Filled,
 		"rounds": s.sum.Rounds, "residual": s.sum.Residual, "residual_names": s.sum.ResidualNames, "residual_points": points,
 		"pending_selections": pendingSelections, "residual_detail": residual, "forbidden_sources": forbidden, "phases": phases, "seconds": time.Since(s.started).Seconds(),

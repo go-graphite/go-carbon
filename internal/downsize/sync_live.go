@@ -62,6 +62,7 @@ type syncLiveBackend struct {
 	waits                atomic.Int64  // retries while a store was unavailable
 	busy                 atomic.Int64  // retries after 429 (all transfer slots taken)
 	timings              sync.Map      // phase + store -> *syncIOTime
+	noContainedProofs    sync.Map      // store -> struct{}, rejected proof-v3 in this process
 	windowSelectionSlots sync.Map      // source -> *windowSelectionCapacity
 	evidenceOnce         sync.Once
 	evidenceSlots        chan struct{} // expiration-evidence requests in flight, all stores
@@ -433,13 +434,31 @@ func (b *syncLiveBackend) WindowProofs(ctx context.Context, host string, names [
 // WindowProofsPresence retains the explicit native absence already returned by
 // proof-v2. Unknown proofs and old responses never establish absence.
 func (b *syncLiveBackend) WindowProofsPresence(ctx context.Context, host string, names []string, from, until int64) ([]string, []bool, error) {
+	return b.windowProofsMode(ctx, host, names, from, until, "proof-v2")
+}
+
+// ContainedWindowProofsPresence requests proof-v3: slots wholly inside the
+// window. Older stores reject the mode, and the caller falls back to proof-v2.
+// A rejection is remembered for the process, so one run never mixes modes.
+func (b *syncLiveBackend) ContainedWindowProofsPresence(ctx context.Context, host string, names []string, from, until int64) ([]string, []bool, error) {
+	if _, rejected := b.noContainedProofs.Load(host); rejected {
+		return nil, nil, errSyncNoProof
+	}
+	proofs, absent, err := b.windowProofsMode(ctx, host, names, from, until, "proof-v3")
+	if errors.Is(err, errSyncNoProof) {
+		b.noContainedProofs.Store(host, struct{}{})
+	}
+	return proofs, absent, err
+}
+
+func (b *syncLiveBackend) windowProofsMode(ctx context.Context, host string, names []string, from, until int64, mode string) ([]string, []bool, error) {
 	ctx, cancel := b.readContext(ctx)
 	defer cancel()
 	request := struct {
 		Names       []string
 		Mode        string
 		From, Until int64
-	}{names, "proof-v2", from, until}
+	}{names, mode, from, until}
 	var reply []struct {
 		Name, Mode, Proof, Reason string
 		Found                     *bool
@@ -462,7 +481,7 @@ func (b *syncLiveBackend) WindowProofsPresence(ctx context.Context, host string,
 	out := make([]string, len(names))
 	absent := make([]bool, len(names))
 	for i, r := range reply {
-		if r.Mode != "proof-v2" || r.Name != names[i] {
+		if r.Mode != mode || r.Name != names[i] {
 			return nil, nil, errSyncNoProof
 		}
 		out[i] = r.Proof

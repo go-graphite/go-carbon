@@ -7,9 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/cockroachdb/pebble"
 )
+
+const DefaultMutationProofScopeTTL = 72 * time.Hour
 
 const mutationHistoryLimit = 16
 const mutationScopeLimit = 16
@@ -27,6 +30,28 @@ type mutationScope struct {
 	From, Until int64
 	Revision    uint64
 	Reason      string
+	// LastRegistered is Unix nanoseconds; zero denotes a legacy registration.
+	LastRegistered int64 `json:",omitempty"`
+	// Contained scopes cover only archive slots lying wholly inside
+	// [From, Until). A slot that also spans Until (a rollup still taking newer
+	// points) is outside the scope, so writes after Until never move it.
+	Contained bool `json:",omitempty"`
+}
+
+// mutationScopeHit reports whether a recorded change can alter data the scope
+// covers. It over-approximates: a range whose first slot could end by Until
+// counts, and an unknown archive or step always counts.
+func mutationScopeHit(scope mutationScope, r MutationRange, retentions []Retention) bool {
+	if r.From >= scope.Until || r.Until <= scope.From {
+		return false
+	}
+	if !scope.Contained {
+		return true
+	}
+	if r.Archive < 0 || r.Archive >= len(retentions) || retentions[r.Archive].Step <= 0 {
+		return true
+	}
+	return r.From+int64(retentions[r.Archive].Step) <= scope.Until
 }
 
 type mutationHistory struct {
@@ -72,7 +97,7 @@ func readMutationHistory(reader pebble.Reader, m Metadata) (mutationHistory, err
 		return h, errors.New("invalid mutation history")
 	}
 	for _, scope := range h.Scopes {
-		if scope.From <= 0 || scope.Until <= scope.From || scope.Revision > h.Head {
+		if scope.From <= 0 || scope.Until <= scope.From || scope.Revision > h.Head || scope.LastRegistered < 0 {
 			return h, errors.New("invalid mutation scope")
 		}
 	}
@@ -91,13 +116,80 @@ func readMutationHistory(reader pebble.Reader, m Metadata) (mutationHistory, err
 	return h, nil
 }
 
+// proofExpiry accumulates only within one staged transaction. Publish its
+// counters after a successful commit; failed or retried batches count nothing.
+type proofExpiry struct{ scopes, histories uint64 }
+
+func (s *Store) recordProofExpiry(e proofExpiry) {
+	s.proofCounters.expiredScopes.Add(e.scopes)
+	s.proofCounters.expiredHistories.Add(e.histories)
+}
+
+// expireMutationScopes runs only while the caller owns the metric mutation
+// stripe/reservation. Changes share the point/revision batch, so no writer can
+// restore a saved scope after untracked writes. Legacy scopes get a full grace
+// period from their first touch. Wall-clock rollback delays expiry conservatively.
+func (s *Store) expireMutationScopes(b *pebble.Batch, m Metadata, h mutationHistory, expiry *proofExpiry) (mutationHistory, bool, error) {
+	if h.Version == 0 || s.mutationProofScopeTTL == 0 {
+		return h, false, nil
+	}
+	now := s.now()
+	dirty, expired := false, uint64(0)
+	kept := h.Scopes[:0]
+	for _, scope := range h.Scopes {
+		if scope.LastRegistered == 0 {
+			scope.LastRegistered = now.UnixNano()
+			dirty = true
+		} else if now.Sub(time.Unix(0, scope.LastRegistered)) > s.mutationProofScopeTTL {
+			expired++
+			dirty = true
+			continue
+		}
+		kept = append(kept, scope)
+	}
+	h.Scopes = kept
+	if !dirty && len(kept) != 0 {
+		return h, false, nil
+	}
+	if len(kept) == 0 {
+		if err := b.Delete(mutationKey(m), nil); err != nil {
+			return h, false, err
+		}
+		expiry.histories++
+		h = mutationHistory{}
+	} else {
+		data, err := json.Marshal(h)
+		if err != nil {
+			return h, false, err
+		}
+		if err := b.Set(mutationKey(m), data, nil); err != nil {
+			return h, false, err
+		}
+	}
+	expiry.scopes += expired
+	return h, true, nil
+}
+
 // stageMutationHistory is in the same atomic batch as the points and revision.
 // A missing revision in this chain is an UNKNOWN fence, never an empty delta.
-func (s *Store) stageMutationHistory(b *pebble.Batch, m Metadata, ranges []MutationRange, complete bool) error {
+func (s *Store) stageMutationHistory(b *pebble.Batch, m Metadata, ranges []MutationRange, complete bool, expiry *proofExpiry) error {
 	h, err := readMutationHistory(bReader(b, s.db), m)
 	if err != nil {
 		return err
 	}
+	h, _, err = s.expireMutationScopes(b, m, h, expiry)
+	if err != nil {
+		return err
+	}
+	if !m.Continuation {
+		s.recordProofWrite(h.Version == 1)
+	}
+	return stageMutationHistoryFrom(b, m, h, ranges, complete)
+}
+
+// The caller may reuse history read under the same metric mutation reservation.
+// No codec writes this key; points, proof history and revision commit atomically.
+func stageMutationHistoryFrom(b *pebble.Batch, m Metadata, h mutationHistory, ranges []MutationRange, complete bool) error {
 	if h.Version == 0 {
 		return nil
 	}
@@ -123,7 +215,7 @@ func (s *Store) stageMutationHistory(b *pebble.Batch, m Metadata, ranges []Mutat
 		h.Head = next
 		for i, scope := range h.Scopes {
 			for _, r := range ranges {
-				if r.From < scope.Until && r.Until > scope.From {
+				if mutationScopeHit(scope, r, m.Retentions) {
 					h.Scopes[i].Revision = next
 					h.Scopes[i].Reason = "in-window mutation"
 					break
@@ -162,6 +254,18 @@ func bReader(b *pebble.Batch, fallback pebble.Reader) pebble.Reader {
 // Only revisions whose complete range record intersects this window enter the
 // token. Unsupported paths advance Floor and consequently reopen this name.
 func (s *Store) MutationProof(ctx context.Context, name string, from, until int64) (string, string, error) {
+	return s.mutationProof(ctx, name, from, until, false)
+}
+
+// ContainedMutationProof is MutationProof for slots lying wholly inside
+// [from, until) in every archive. A history verified up to a horizon compares
+// exactly those slots, so later writes rolling into a coarse slot that spans
+// the horizon keep this token. Its tokens never equal MutationProof tokens.
+func (s *Store) ContainedMutationProof(ctx context.Context, name string, from, until int64) (string, string, error) {
+	return s.mutationProof(ctx, name, from, until, true)
+}
+
+func (s *Store) mutationProof(ctx context.Context, name string, from, until int64, contained bool) (string, string, error) {
 	ctx, finish, err := s.beginRead(ctx)
 	if err != nil {
 		return "", "", err
@@ -203,8 +307,16 @@ func (s *Store) MutationProof(ctx context.Context, name string, from, until int6
 				}
 			}
 			exists := false
-			for _, scope := range h.Scopes {
-				if scope.From == from && scope.Until == until {
+			now := s.now().UnixNano()
+			for i := range h.Scopes {
+				if h.Scopes[i].LastRegistered == 0 {
+					h.Scopes[i].LastRegistered = now
+					dirty = true
+				}
+				scope := &h.Scopes[i]
+				if scope.From == from && scope.Until == until && scope.Contained == contained {
+					scope.LastRegistered = now
+					dirty = true
 					exists = true
 				}
 			}
@@ -212,7 +324,7 @@ func (s *Store) MutationProof(ctx context.Context, name string, from, until int6
 				if len(h.Scopes) == mutationScopeLimit {
 					h.Scopes = h.Scopes[1:]
 				}
-				h.Scopes = append(h.Scopes, mutationScope{from, until, m.Revision, "scope registered"})
+				h.Scopes = append(h.Scopes, mutationScope{From: from, Until: until, Revision: m.Revision, Reason: "scope registered", LastRegistered: now, Contained: contained})
 				dirty = true
 			}
 			if dirty {
@@ -223,6 +335,9 @@ func (s *Store) MutationProof(ctx context.Context, name string, from, until int6
 					unlock()
 					return "", "", e
 				}
+			}
+			if !exists {
+				s.proofCounters.registered.Add(1)
 			}
 		}
 		unlock()
@@ -236,7 +351,7 @@ func (s *Store) MutationProof(ctx context.Context, name string, from, until int6
 		}
 		if h.Version == 1 && h.Head == m.Revision {
 			for _, scope := range h.Scopes {
-				if scope.From == from && scope.Until == until {
+				if scope.From == from && scope.Until == until && scope.Contained == contained {
 					revision = scope.Revision
 					reason = scope.Reason
 					break
@@ -250,7 +365,8 @@ func (s *Store) MutationProof(ctx context.Context, name string, from, until int6
 		ID, Generation, Revision uint64
 		Config                   MetricConfig
 		From, Until              int64
-	}{s.proofLineage.Incarnation, s.proofLineage.Era, name, found, m.ID, m.Generation, revision, m.MetricConfig, from, until})
+		Contained                bool `json:",omitempty"`
+	}{s.proofLineage.Incarnation, s.proofLineage.Era, name, found, m.ID, m.Generation, revision, m.MetricConfig, from, until, contained})
 	if err != nil {
 		return "", "", err
 	}
@@ -263,6 +379,17 @@ func (io *continuationIO) MutationBaseline() (ContinuationIO, func()) {
 		return nil, func() {}
 	}
 	base := io.store.newContinuationIO(io.ctx, io.store.db, nil, io.metric)
+	// Reuse only immutable committed state for this reserved metric revision.
+	// A separate view keeps baseline reads independent of writer changes.
+	// A nonempty batch may contain earlier updates to this name, while the
+	// baseline reader still sees the committed DB. Keep that path uncached.
+	// The codec still opens and validates the cached header bytes.
+	if io.state != nil && io.batch != nil && io.batch.Count() == 0 {
+		st := io.state.base
+		if st != nil && st.meta.ID == io.metric.ID && st.meta.Generation == io.metric.Generation && st.meta.Revision == io.metric.Revision {
+			base.state = io.store.newStateView(st, io.metric)
+		}
+	}
 	return base, func() { _ = base.Close() }
 }
 func (io *continuationIO) RecordMutation(archive int, from, until int64) {

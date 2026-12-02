@@ -291,6 +291,7 @@ func (s *syncer) restorePhase() error {
 	for _, r := range s.j.rows {
 		if r.Kind == "discovered" {
 			s.sum.Discovered, s.sum.Missing, s.sum.NotOwned, s.sum.OnTarget, s.both = r.Names, r.Missing, r.NotOwned, r.OnTarget, r.Both
+			s.sum.Unchanged = r.Unchanged
 		}
 	}
 	if saved.Summary.Discovered > 0 {

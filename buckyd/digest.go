@@ -62,7 +62,7 @@ type DigestResult struct {
 }
 
 func (r DigestRequest) validate() error {
-	if r.Mode == "proof-v2" && r.Step != 0 {
+	if (r.Mode == "proof-v2" || r.Mode == "proof-v3") && r.Step != 0 {
 		return errors.New("window mutation proofs require zero step")
 	}
 	if r.Mode == "proof-v1" && (r.From != 0 || r.Until != 0 || r.Step != 0) {
@@ -71,7 +71,7 @@ func (r DigestRequest) validate() error {
 	if len(r.Names) == 0 || len(r.Names) > chunkstore.MaxTransferMetrics {
 		return fmt.Errorf("digest needs 1..%d names", chunkstore.MaxTransferMetrics)
 	}
-	if r.Mode != "" && r.Mode != "sum-v1" && r.Mode != "proof-v1" && r.Mode != "proof-v2" {
+	if r.Mode != "" && r.Mode != "sum-v1" && r.Mode != "proof-v1" && r.Mode != "proof-v2" && r.Mode != "proof-v3" {
 		return errors.New("unknown digest mode")
 	}
 	if !(r.Mode == "proof-v1" || r.Mode == "sum-v1" && r.From == 0 && r.Until == 0) && (r.From <= 0 || r.Until <= r.From || r.Until > math.MaxInt32) {
@@ -104,14 +104,19 @@ func (s *Service) digest(ctx context.Context, r DigestRequest) ([]DigestResult, 
 		}
 		out[i].Name = name
 		out[i].Mode = r.Mode
-		if r.Mode == "proof-v2" {
+		// proof-v3 is proof-v2 restricted to slots wholly inside the window.
+		if r.Mode == "proof-v2" || r.Mode == "proof-v3" {
 			out[i].Incarnation, out[i].Process, out[i].Predecessor, out[i].LineageReason = s.store.ProofLineage()
 			_, e := s.store.Metadata(ctx, name)
 			if e != nil && !errors.Is(e, chunkstore.ErrNotFound) {
 				return e
 			}
 			out[i].Found = e == nil
-			out[i].Proof, out[i].Reason, e = s.store.MutationProof(ctx, name, r.From, r.Until)
+			if r.Mode == "proof-v3" {
+				out[i].Proof, out[i].Reason, e = s.store.ContainedMutationProof(ctx, name, r.From, r.Until)
+			} else {
+				out[i].Proof, out[i].Reason, e = s.store.MutationProof(ctx, name, r.From, r.Until)
+			}
 			return e
 		}
 		if r.Mode == "proof-v1" {
