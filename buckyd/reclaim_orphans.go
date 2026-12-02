@@ -18,13 +18,22 @@ func (s *Service) reclaimOrphans(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Action  string
-		Options chunkstore.OnlineReclaimOptions
+		Options *chunkstore.OnlineReclaimOptions
+		Rate    *chunkstore.OnlineReclaimRateOptions
 	}
 	if r.Method == http.MethodPost {
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil {
 			writeError(w, err, 400)
+			return
+		}
+		if (req.Action == "resume" || req.Action == "set-rate") && req.Options != nil {
+			writeError(w, errors.New("resume/set-rate accept only Rate limits; Options, fence and mode are immutable"), 400)
+			return
+		}
+		if req.Rate != nil && req.Action != "resume" && req.Action != "set-rate" {
+			writeError(w, errors.New("Rate requires resume or set-rate"), 400)
 			return
 		}
 	}
@@ -42,7 +51,7 @@ func (s *Service) reclaimOrphans(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err, 500)
 			return
 		}
-		if req.Action == "cancel" || req.Options.Apply || (req.Action != "start" && st.Options.Apply) {
+		if req.Action == "cancel" || (req.Options != nil && req.Options.Apply) || (req.Action != "start" && st.Options.Apply) {
 			op = "update"
 		}
 	}
@@ -63,15 +72,30 @@ func (s *Service) reclaimOrphans(w http.ResponseWriter, r *http.Request) {
 	} else {
 		switch req.Action {
 		case "start":
-			st, err = s.store.StartOnlineReclaim(r.Context(), req.Options)
+			var opt chunkstore.OnlineReclaimOptions
+			if req.Options != nil {
+				opt = *req.Options
+			}
+			st, err = s.store.StartOnlineReclaim(r.Context(), opt)
 		case "step":
 			st, err = s.store.OnlineReclaimStep(r.Context(), false)
 		case "resume":
-			st, err = s.store.OnlineReclaimStep(r.Context(), true)
+			if req.Rate != nil {
+				st, err = s.store.SetOnlineReclaimRate(r.Context(), *req.Rate)
+			}
+			if err == nil {
+				st, err = s.store.OnlineReclaimStep(r.Context(), true)
+			}
+		case "set-rate":
+			if req.Rate == nil {
+				writeError(w, errors.New("set-rate requires Rate limits"), 400)
+				return
+			}
+			st, err = s.store.SetOnlineReclaimRate(r.Context(), *req.Rate)
 		case "cancel":
 			st, err = s.store.CancelOnlineReclaim()
 		default:
-			writeError(w, errors.New("action must be start, step, resume or cancel"), 400)
+			writeError(w, errors.New("action must be start, step, resume, set-rate or cancel"), 400)
 			return
 		}
 	}

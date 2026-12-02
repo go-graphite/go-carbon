@@ -20,8 +20,71 @@ type OnlineReclaimOptions struct {
 	UnreferencedOptions
 	MaxIDs         uint64 // maximum ID span per range deletion (default 65536)
 	MaxBytes       uint64 // estimated bytes per compaction span (default 64MiB)
-	BytesPerSecond uint64 // estimated input bytes, default 32MiB/s
+	BytesPerSecond uint64 // estimated input bytes; start defaults to 32MiB/s, set-rate accepts 0 (unpaced)
 	L0Threshold    int64  // pause at this many L0 sublevels (default 12)
+}
+
+// OnlineReclaimRateOptions patches only admission limits. Nil retains the saved
+// value; an explicit zero BytesPerSecond disables pacing. Write stalls always
+// pause immediately, independently of these limits.
+type OnlineReclaimRateOptions struct {
+	MaxIDs         *uint64 `json:",omitempty"`
+	MaxBytes       *uint64 `json:",omitempty"`
+	BytesPerSecond *uint64 `json:",omitempty"`
+	L0Threshold    *int64  `json:",omitempty"`
+}
+
+// SetOnlineReclaimRate checkpoints new limits between bounded steps, without
+// advancing or resuming the job. The fence, cursor and apply mode are immutable.
+func (s *Store) SetOnlineReclaimRate(ctx context.Context, rate OnlineReclaimRateOptions) (OnlineReclaimStatus, error) {
+	if !s.onlineReclaim.run.TryLock() {
+		return OnlineReclaimStatus{}, ErrConflict
+	}
+	defer s.onlineReclaim.run.Unlock()
+	_, finish, err := s.beginRead(ctx)
+	if err != nil {
+		return OnlineReclaimStatus{}, err
+	}
+	defer finish()
+	st, err := s.OnlineReclaimStatus()
+	if err != nil {
+		return st, err
+	}
+	if s.readOnly {
+		return st, ErrReadOnly
+	}
+	if st.State != "running" && st.State != "paused" && st.State != "canceled" {
+		return st, errors.New("no unfinished reclaim job")
+	}
+	opt := st.Options
+	if rate.MaxIDs != nil {
+		if *rate.MaxIDs == 0 {
+			return st, errors.New("MaxIDs must be positive")
+		}
+		opt.MaxIDs = *rate.MaxIDs
+	}
+	if rate.MaxBytes != nil {
+		if *rate.MaxBytes == 0 {
+			return st, errors.New("MaxBytes must be positive")
+		}
+		opt.MaxBytes = *rate.MaxBytes
+	}
+	if rate.BytesPerSecond != nil {
+		opt.BytesPerSecond = *rate.BytesPerSecond
+	}
+	if rate.L0Threshold != nil {
+		if *rate.L0Threshold == 0 {
+			return st, errors.New("L0Threshold must be positive")
+		}
+		opt.L0Threshold = *rate.L0Threshold
+	}
+	// Validate bounds using the start validator, but retain an explicit zero
+	// rate rather than replacing it with the start default.
+	if _, err = normalizeOnlineReclaim(opt); err != nil {
+		return st, err
+	}
+	st.Options = opt
+	return st, s.saveOnlineReclaim(st, nil)
 }
 
 // OnlineReclaimStatus is the durable cursor and most recent job's progress.
@@ -388,7 +451,10 @@ func (s *Store) OnlineReclaimStep(ctx context.Context, resume bool) (st OnlineRe
 		}
 		// Pace before publishing; the wait is cancelable. One oversized ID is the
 		// minimum unit, and is reported as such by EstimatedBytes.
-		wait := time.Duration(float64(size)/float64(opt.BytesPerSecond)*float64(time.Second)) - time.Since(started)
+		var wait time.Duration
+		if opt.BytesPerSecond > 0 {
+			wait = time.Duration(float64(size)/float64(opt.BytesPerSecond)*float64(time.Second)) - time.Since(started)
+		}
 		if wait > 0 {
 			timer := time.NewTimer(wait)
 			select {

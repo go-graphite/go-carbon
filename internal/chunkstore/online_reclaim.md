@@ -29,6 +29,17 @@ synced WAL transaction. The next step always finishes a pending compaction
 before examining the cursor, so a crash after a tombstone cannot silently skip
 physical reclamation. A failed commit retains the last synced cursor.
 
+Pacing updates use `SetOnlineReclaimRate` under the same step mutex and sync
+only a patched copy of the saved options. The patch type exposes byte rate,
+ID/byte step bounds and L0 threshold, never reference selection, fence, cursor,
+pending compaction, watermark or apply mode. HTTP `resume` and `set-rate` reject
+immutable options even when explicitly zero/false. An explicit zero rate is
+stored as zero and skips only the timer: both pressure checks, including the
+one before pending-compaction replay, remain independent of rate. Active write
+stalls always pause immediately; there is no tunable stall grace period. Updates
+take effect between bounded requests and survive restart without normalizing
+zero back to the start default. Defaults for new jobs remain unchanged.
+
 No dependency fork or vendor change is needed. The existing per-ID key-space
 list and reference decoder are shared with offline reclamation. Data writes,
 reads and normal catalog mutation locks retain their existing boundaries.

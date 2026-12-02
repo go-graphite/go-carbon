@@ -85,6 +85,11 @@ func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	zero, maxIDs, maxBytes, l0 := uint64(0), uint64(16), uint64(8<<20), int64(90)
+	st, e = s.SetOnlineReclaimRate(ctx, store.OnlineReclaimRateOptions{BytesPerSecond: &zero, MaxIDs: &maxIDs, MaxBytes: &maxBytes, L0Threshold: &l0})
+	if e != nil {
+		t.Fatal(e)
+	}
 	cursor := st.NextID
 	space := st.Space
 	if e = s.Close(); e != nil {
@@ -92,7 +97,7 @@ func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
 	}
 	s = open(dir)
 	restored, e := s.OnlineReclaimStatus()
-	if e != nil || restored.NextID != cursor || restored.Space != space {
+	if e != nil || restored.NextID != cursor || restored.Space != space || restored.Options != st.Options {
 		t.Fatalf("resume cursor: %+v %v", restored, e)
 	}
 	service, err := buckyd.New(buckyd.Config{TmpDir: t.TempDir()}, s)
@@ -190,6 +195,9 @@ func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
 	}
 	if e != nil || st.State != "done" {
 		t.Fatalf("sweep: %+v %v", st, e)
+	}
+	if st.Options.BytesPerSecond != 0 {
+		t.Fatal("oracle was paced")
 	}
 	if writes.Load() == 0 || reads.Load() == 0 {
 		t.Fatal("no concurrent traffic")

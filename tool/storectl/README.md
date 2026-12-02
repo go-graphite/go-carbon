@@ -1182,7 +1182,13 @@ storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
   -secret-file /path/to/buckyd-secret -action cancel
 # Resume an apply job after cancellation, client loss or daemon restart:
 storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
-  -secret-file /path/to/buckyd-secret -action resume -apply
+  -secret-file /path/to/buckyd-secret -action resume
+# Ramp an unfinished job to 256MiB/s without moving its cursor:
+storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+  -secret-file /path/to/buckyd-secret -action set-rate -bytes-per-second 268435456
+# Or resume it unpaced, retaining write-stall and L0 guards:
+storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+  -secret-file /path/to/buckyd-secret -action resume -bytes-per-second 0
 ```
 
 `-batch-ids` (default 65,536) bounds each range deletion. `-batch-bytes`
@@ -1195,13 +1201,37 @@ compaction finishes. Explicit compaction can read overlapping SST data beyond
 its estimated span, so these are admission limits rather than a hard device
 bandwidth guarantee. Existing store-wide compaction pacing still applies.
 
+`resume` and `set-rate` accept `-bytes-per-second`, `-batch-ids`, `-batch-bytes`
+and `-l0-threshold`. Only explicitly supplied flags replace saved values, and
+the replacement is synced before another step. `-bytes-per-second 0` removes
+the rate wait, including on a new CLI start. Write stalls always pause immediately;
+there is no configurable stall grace period. L0 pauses remain active when unpaced.
+Step-size defaults are unchanged. `set-rate` prints status and exits without
+advancing or resuming; it can run alongside a client driving steps and takes
+effect between bounded requests. It also works on paused or canceled jobs.
+An in-flight rate wait or compaction finishes first; cancel interrupts the wait,
+after which `resume` can both change limits and continue. New limits survive
+client loss and daemon restart. Fence, cursor and apply/dry mode cannot be
+overridden; even explicit `-apply=false` or fence flags on resume/set-rate are
+rejected. Start a new job to change those options. Resume signs an update-capable
+token automatically; repeating `-apply` is unnecessary and rejected.
+
 `GET /v1/maintenance/reclaim-orphans` returns status. POST accepts
 `{"Action":"start","Options":{"Below":300000000,"From":90000000,"Margin":16777216,"MinRunIDs":64,"Apply":false}}`,
 or `{"Action":"step"}`, `{"Action":"resume"}`, `{"Action":"cancel"}`.
+Rate patches use a separate, restricted object, for example
+`{"Action":"set-rate","Rate":{"BytesPerSecond":0,"MaxIDs":131072,"MaxBytes":134217728,"L0Threshold":8}}`
+or `{"Action":"resume","Rate":{"BytesPerSecond":268435456}}`.
+Omitted or null rate fields retain the saved value; byte/ID bounds and the L0
+threshold must be positive. Unknown fields (including fence, mode or cursor
+fields inside `Rate`) and `Options` on resume/set-rate are rejected. The API
+retains its start default of 32MiB/s for omitted/zero `Options.BytesPerSecond`;
+use an explicit zero in `Rate` to remove pacing. Changing an apply job's rate
+requires root `update`, just like advancing it; dry-run rate changes need `read`.
 Only one job exists per store. Every POST step performs at most one range
 deletion and compaction; storectl drives those steps until done. Disconnecting
-leaves a durable cursor without an unattended background sweep. Resume uses
-the stored options; a completed or canceled job can be replaced with a new
+leaves a durable cursor without an unattended background sweep. Resume retains
+stored options except explicitly patched rate limits; a completed or canceled job can be replaced with a new
 start. If a canceled job has pending compaction, resume it before starting a
 new job. No `-store` open occurs in online mode; offline mode remains available.
 

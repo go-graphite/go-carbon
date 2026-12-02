@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -101,9 +102,13 @@ func TestOnlineReclaimPressure(t *testing.T) {
 	if _, err := s.StartOnlineReclaim(ctx, onlineOptions(true)); err != nil {
 		t.Fatal(err)
 	}
+	zero := uint64(0)
+	if _, err := s.SetOnlineReclaimRate(ctx, OnlineReclaimRateOptions{BytesPerSecond: &zero}); err != nil {
+		t.Fatal(err)
+	}
 	s.writeStallBegin(pebble.WriteStallBeginInfo{Reason: "test"})
 	st, err := s.OnlineReclaimStep(ctx, false)
-	if err != nil || st.State != "paused" || st.RangesDeleted != 0 {
+	if err != nil || st.State != "paused" || st.RangesDeleted != 0 || st.Options.BytesPerSecond != 0 || st.NextID != 1 {
 		t.Fatalf("stall %+v %v", st, err)
 	}
 	s.writeStallEnd()
@@ -402,8 +407,61 @@ func TestOnlineReclaimL0Pause(t *testing.T) {
 	if _, err := s.StartOnlineReclaim(ctx, opt); err != nil {
 		t.Fatal(err)
 	}
+	zero := uint64(0)
+	if _, err := s.SetOnlineReclaimRate(ctx, OnlineReclaimRateOptions{BytesPerSecond: &zero}); err != nil {
+		t.Fatal(err)
+	}
 	st, err := s.OnlineReclaimStep(ctx, false)
-	if err != nil || st.State != "paused" || st.RangesDeleted != 0 || st.NextID != 1 {
+	if err != nil || st.State != "paused" || st.RangesDeleted != 0 || st.NextID != 1 || st.Options.BytesPerSecond != 0 {
 		t.Fatalf("L0 pressure ignored: %+v %v", st, err)
+	}
+}
+
+func TestOnlineReclaimRateCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	for _, state := range []string{"running", "paused", "canceled"} {
+		t.Run(state, func(t *testing.T) {
+			s := onlineFixture(t)
+			before, err := s.StartOnlineReclaim(ctx, onlineOptions(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			before.State = state
+			before.PendingLower, before.PendingUpper = []byte("u/start"), []byte("u/stop")
+			if err = s.saveOnlineReclaim(before, nil); err != nil {
+				t.Fatal(err)
+			}
+			ids, size, pace, l0 := uint64(128), uint64(128<<20), uint64(0), int64(8)
+			patch := OnlineReclaimRateOptions{MaxIDs: &ids, MaxBytes: &size, BytesPerSecond: &pace, L0Threshold: &l0}
+			got, err := s.SetOnlineReclaimRate(ctx, patch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := before
+			want.Options.MaxIDs, want.Options.MaxBytes, want.Options.BytesPerSecond, want.Options.L0Threshold = ids, size, pace, l0
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("changed immutable state: got %+v want %+v", got, want)
+			}
+			// Reload the synced record without any volatile job state.
+			s.onlineReclaim.mu.Lock()
+			s.onlineReclaim.status = nil
+			s.onlineReclaim.mu.Unlock()
+			s.onlineReclaim.live = nil
+			got, err = s.OnlineReclaimStatus()
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("limits not durable: %+v %v", got, err)
+			}
+			zero, largeIDs, largeBytes, largeRate := uint64(0), uint64(1<<21), uint64(1<<31), uint64(1<<41)
+			badL0 := int64(-1)
+			for _, invalid := range []OnlineReclaimRateOptions{{MaxIDs: &zero}, {MaxIDs: &largeIDs}, {MaxBytes: &zero}, {MaxBytes: &largeBytes}, {BytesPerSecond: &largeRate}, {L0Threshold: &badL0}} {
+				if _, err = s.SetOnlineReclaimRate(ctx, invalid); err == nil {
+					t.Fatal("accepted invalid limit")
+				}
+			}
+			got, err = s.OnlineReclaimStatus()
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("invalid patch changed checkpoint: %+v %v", got, err)
+			}
+		})
 	}
 }
