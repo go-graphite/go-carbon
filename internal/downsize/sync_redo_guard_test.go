@@ -101,13 +101,13 @@ func TestRedoGuardImportExactMembershipAndFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.redo = newSyncRedoGuard(j)
-	if err := s.redoImport(context.Background(), syncD1, []string{"a", "b", "m", "z"}, "missing-batch"); err != nil {
+	if err := s.redoImport(context.Background(), syncD1, []string{"a", "b", "m", "z"}, "missing-batch", -1); err != nil {
 		t.Fatal(err)
 	}
 	if j.progress.RedoNames["import"] != 2 {
 		t.Fatalf("incorrect import redo: %v", j.progress.RedoNames)
 	}
-	if err := s.redoImport(context.Background(), syncD1, []string{"a"}, "fill"); err != nil {
+	if err := s.redoImport(context.Background(), syncD1, []string{"a"}, "fill", -1); err != nil {
 		t.Fatal(err)
 	}
 	if j.progress.RedoNames["import"] != 2 {
@@ -273,7 +273,7 @@ func TestRedoGuardInitialImportsRemainDoneAfterCheckpoint(t *testing.T) {
 	defer j.close()
 	j.checkpoint = &syncPhaseCheckpoint{}
 	s.redo = newSyncRedoGuard(j)
-	if err := s.redoImport(context.Background(), syncD1, []string{"a", "b"}, "missing-batch"); err != nil {
+	if err := s.redoImport(context.Background(), syncD1, []string{"a", "b"}, "missing-batch", -1); err != nil {
 		t.Fatal(err)
 	}
 	if j.progress.RedoNames["import"] != 2 {
@@ -281,4 +281,29 @@ func TestRedoGuardInitialImportsRemainDoneAfterCheckpoint(t *testing.T) {
 	}
 	// Avoid writing the synthetic checkpoint from this fixture during close.
 	j.checkpoint = nil
+}
+
+// A resumed wave with failed names reruns its own input; the child journal
+// credits its completed batches, so this retry is not a redo error.
+func TestRedoGuardFailedWaveRetryIsNotRedo(t *testing.T) {
+	t.Parallel()
+	j, s := checkpointFixture(t)
+	defer j.close()
+	if err := j.append(syncRow{Kind: "copied", Phase: "missing-batch", Round: 7, Source: syncD1, First: "a", Last: "z", Names: 3, Copied: 2, Selected: []string{"a", "m", "z"}, Failed: []string{"m"}}); err != nil {
+		t.Fatal(err)
+	}
+	s.redo = newSyncRedoGuard(j)
+	if err := s.redoImport(context.Background(), syncD1, []string{"a", "m", "z"}, "missing-batch", 7); err != nil {
+		t.Fatal(err)
+	}
+	if j.progress.RedoNames["import"] != 0 {
+		t.Fatalf("own wave retry counted as redo: %v", j.progress.RedoNames)
+	}
+	// Another wave importing the same completed names is still a redo.
+	if err := s.redoImport(context.Background(), syncD1, []string{"a", "m", "z"}, "missing-batch", 8); err != nil {
+		t.Fatal(err)
+	}
+	if j.progress.RedoNames["import"] != 2 {
+		t.Fatalf("cross-wave repeat not reported: %v", j.progress.RedoNames)
+	}
 }

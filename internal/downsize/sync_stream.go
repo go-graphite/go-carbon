@@ -620,16 +620,20 @@ func (s *syncer) dropShort(ctx context.Context, src int, names []string) (keep, 
 			}
 		}()
 	}
-feed:
-	for i := range rows {
-		select {
-		case jobs <- i:
-		case <-ctx.Done():
-			break feed
+	// The workers touch only their rows, the journal (which locks itself) and
+	// the donor, so overlapping waves may precheck while another one copies.
+	s.ioUnlocked(func() {
+	feed:
+		for i := range rows {
+			select {
+			case jobs <- i:
+			case <-ctx.Done():
+				break feed
+			}
 		}
-	}
-	close(jobs)
-	wg.Wait()
+		close(jobs)
+		wg.Wait()
+	})
 	if firstErr != nil {
 		return nil, nil, nil, firstErr
 	}
@@ -664,19 +668,20 @@ func (s *syncer) recoverMissingWaves(src int, missing []syncMissing) error {
 		return err
 	}
 	rows := s.j.find(func(r syncRow) bool { return r.Source == s.o.from[src] })
+	// One pass over the rows: a campaign has thousands of wave journals and
+	// hundreds of thousands of rows, and a scan per journal copies every row.
+	represented := map[int]bool{}
+	for i := range rows {
+		if rows[i].Kind == "missing-wave" {
+			represented[rows[i].Round] = true
+		}
+	}
 	for _, path := range paths {
 		var group, source int
 		if _, err := fmt.Sscanf(filepath.Base(path), "missing-batch-r%d-s%d", &group, &source); err != nil || source != src {
 			continue
 		}
-		represented := false
-		for _, r := range rows {
-			if r.Kind == "missing-wave" && r.Round == group {
-				represented = true
-				break
-			}
-		}
-		if represented {
+		if represented[group] {
 			continue
 		}
 		namesPath := strings.TrimSuffix(path, ".jsonl") + ".names"
@@ -739,6 +744,10 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if len(s.copied) == 0 {
+		// Growing a map of tens of millions of names rehashes it repeatedly.
+		s.copied = make(map[string]bool, s.j.copyReceiptNames())
+	}
 	done := map[string]syncRow{}
 	for _, r := range s.j.find(func(r syncRow) bool { return r.Kind == "copied" && !r.Forbidden && r.Phase == "missing" }) {
 		done[r.Source] = r
@@ -756,7 +765,9 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 		replayBase := s.prog.done.Load()
 		var names []string
 		for _, m := range missing {
-			if !s.copied[m.name] && !short[m.name] && !s.failedCp[m.name] && firstSource(m.mask, s.forbid, s.o.from) == src {
+			// The source test is a few bit operations; test it before three
+			// lookups in maps that hold every copied name of a large campaign.
+			if firstSource(m.mask, s.forbid, s.o.from) == src && !s.copied[m.name] && !short[m.name] && !s.failedCp[m.name] {
 				names = append(names, m.name)
 			}
 		}
@@ -821,13 +832,21 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 			nextGroup = max(nextGroup, r.Round+1)
 		}
 		wave := s.o.batch * s.o.streams
+		if sized, ok := s.b.(interface{ copyWaveNames(string, int) int }); ok {
+			wave = sized.copyWaveNames(source, s.o.batch)
+		}
 		var fresh []string
 		for i, n := range names {
 			if reserved[i/64]&(uint64(1)<<uint(i%64)) == 0 && !s.copied[n] && !short[n] && !s.failedCp[n] {
 				fresh = append(fresh, n)
 			}
 		}
-		process := func(chunk []string, group int, prepared bool) error {
+		depth := 1
+		if p, ok := s.b.(interface{ copyPipelineDepth(string) int }); ok {
+			depth = max(1, p.copyPipelineDepth(source))
+		}
+		pipe := s.startWavePipe(ctx, depth)
+		process := func(ctx context.Context, chunk []string, group int, prepared bool) error {
 			unfinished := false
 			for _, n := range chunk {
 				unfinished = unfinished || (!s.copied[n] && !short[n] && !s.failedCp[n] && !s.o.issues.excluded(n))
@@ -891,22 +910,22 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 		s.prog.advance(int64(len(s.copied) + len(short) + len(s.failedCp)))
 		s.prog.replayed.Add(s.prog.done.Load() - replayBase)
 		for _, r := range pending {
-			if err := process(r.Selected, r.Round, r.SelectionComplete); err != nil {
-				return err
-			}
-			if s.forbid[source] {
+			if !pipe.run(func(ctx context.Context) error { return process(ctx, r.Selected, r.Round, r.SelectionComplete) }) || s.forbid[source] {
 				break
 			}
 		}
-		for start := 0; start < len(fresh) && !s.forbid[source]; start += wave {
-			chunk := fresh[start:min(start+wave, len(fresh))]
-			if err := s.j.append(syncRow{Kind: "missing-wave", Source: source, Round: nextGroup, Selected: chunk}); err != nil {
-				return err
+		for start := 0; start < len(fresh) && !s.forbid[source] && !pipe.failed(); start += wave {
+			chunk, group := fresh[start:min(start+wave, len(fresh))], nextGroup
+			if err := s.j.append(syncRow{Kind: "missing-wave", Source: source, Round: group, Selected: chunk}); err != nil {
+				return errors.Join(err, pipe.wait())
 			}
-			if err := process(chunk, nextGroup, false); err != nil {
-				return err
+			if !pipe.run(func(ctx context.Context) error { return process(ctx, chunk, group, false) }) {
+				break
 			}
 			nextGroup++
+		}
+		if err := pipe.wait(); err != nil {
+			return err
 		}
 		for i := range missing {
 			if absentSource[missing[i].name] {

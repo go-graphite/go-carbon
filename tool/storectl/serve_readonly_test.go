@@ -309,7 +309,7 @@ func TestServeReadOnlySyncDifferential(t *testing.T) {
 						t.Fatal(err)
 					}
 					ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-					args := []string{"--names", namesFile, "--source", origin, "--to", targetHTTP.URL, "--state", state, "--jwt-secret", secret, "--carbonserver-port", fmt.Sprint(carbonPort), "--streams=1", "--target-health=false", "--settle=0s"}
+					args := []string{"--names", namesFile, "--source", origin, "--to", targetHTTP.URL, "--state", state, "--jwt-secret", secret, "--carbonserver-port", fmt.Sprint(carbonPort), "--streams=1", "--target-health=false", "--settle=0s", "--no-release-proofs"}
 					if window {
 						args = append(args, "--window", fmt.Sprintf("past:%d:%d", time.Now().Unix()-7200, time.Now().Unix()-600), "--no-full-history")
 					}

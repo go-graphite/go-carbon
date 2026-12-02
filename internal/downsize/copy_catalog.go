@@ -211,5 +211,12 @@ func (c *planFreeCopier) progressSnapshot() progressSnapshot {
 	if c.o.names != "" {
 		p.Discovered = c.stats.discovered.Load()
 	}
+	c.bytes.fill(&p)
+	if c.journal != nil {
+		// The journal holds every batch's bytes, so a resume keeps the exact count.
+		c.journal.mu.Lock()
+		p.BytesDone = c.journal.completedBytes
+		c.journal.mu.Unlock()
+	}
 	return p
 }
