@@ -93,8 +93,10 @@ store-native-combine-memory = 2147483648
 # throughput at the cost of slower debt reduction.
 store-compaction-workers = 0
 # Store-wide uncached SST block loads, shared by reads, writeout and compaction.
-# 0 keeps 16; range 0..1024. Reloadable; lowering lets active loads finish.
-# Increase only when profiles show admission waits and the device has headroom.
+# 0 uses GOMAXPROCS, clamped to 16..256; explicit values 1..1024 override it.
+# Slots cover disk reads, checksum, decompression and cache insertion.
+# SIGHUP recomputes the default; lowering lets active loads finish.
+# Tune using pebble_block_load_capacity/pebble_block_loads_in_progress and memory.
 store-block-load-concurrency = 0
 # Foreground store reads (render, metadata, digest and history fetch) share this
 # budget. 0 uses 4 * GOMAXPROCS, bounded to 32..1024; range 0..1024.
@@ -208,7 +210,7 @@ store-l0-compaction-concurrency = 0
 # iterator over the metric's keys instead of one lookup per read. Those reads
 # consult bloom filters; prefix walks, like any iterator's, cannot. Requires
 # restart.
-# store-fetch-shared-iterator = false
+# store-fetch-shared-iterator = true
 # Prune v9 sealed groups outside a fetch's time range using existing headers.
 # No format change; old blocks keep the full reader. Skipped payloads are not
 # decompressed or checked by the sealed CRC. Restart required.
@@ -404,6 +406,10 @@ store-max-open-files = 0
 # since the last successful sync; sync delays can extend the interval.
 # Requires restart. Ignored by the files backend.
 store-sync-interval = "1s"
+
+# Proof scopes idle longer than this expire on the next write. Repeated proof-v2
+# requests renew them. 0s disables expiry; changing this requires restart.
+mutation-proof-scope-ttl = "72h"
 # Ready metrics to combine in a shared-store commit (1..8). One retains the
 # normal path. Eight amortizes synchronous WAL commits; benchmark interval-
 # synced workloads before enabling it, as per-key work still dominates.
@@ -711,8 +717,17 @@ remove-empty-file = false
 # visits if scan scheduling overhead outweighs live-input latency. Default on;
 # SIGHUP applies to the next queue rebuild. Persistence and quotas are unchanged.
 writeout-scan-yield = true
-# Limit of in-memory stored points (not metrics)
-max-size = "1M"
+# Limit of in-memory stored points (not metrics). When omitted, startup and
+# SIGHUP derive it from total RAM (or the smaller cgroup limit):
+# floor(floor(total_bytes * memory-share) / bytes_per_point), at least 1 point.
+# An explicit max-size always wins, including 0 for unlimited.
+# max-size = "1M"
+# Fraction of total memory for the estimated write cache, independent of
+# common.memory-budget. Must be > 0 and <= 0.9; default 0.15. Not an RSS cap.
+# memory-share = 0.15
+# Fixed bytes per point for automatic sizing. 0 (default) uses 3.0 at startup,
+# then EstimatedBytes / Size on SIGHUP when at least 1M points are cached.
+# bytes-per-point = 0
 # Optional additional byte budget, using cache_estimated_bytes (0 disables).
 # Includes metric names, compact buffer capacity and input-log tracking. This is
 # an estimate, not an RSS limit; leave room for Go GC, Pebble and native memory.

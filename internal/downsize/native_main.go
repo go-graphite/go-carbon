@@ -14,16 +14,23 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	hashing "github.com/go-graphite/go-carbon/internal/downsize/buckyhash"
+
+	"github.com/go-graphite/go-carbon/internal/storehttp"
 )
 
 // nativeRangeNames caps every native range at the receiver limit; tests lower it.
 var nativeRangeNames = int64(chunkstore.NativeMaxRangeNames)
 
+// Cleanup is best effort: native intents and receipts, rather than source-pin
+// release, protect resume. Keep remote cleanup inside the CLI stop budget.
+const stopCleanupTimeout = 2 * time.Second
+
 type nativeController struct {
 	*mover
-	mu       sync.Mutex
-	sessions map[string]*nativeRemoteSession
-	issued   atomic.Int64
+	mu              sync.Mutex
+	sessions        map[string]*nativeRemoteSession
+	issued          atomic.Int64
+	committedWindow bool
 }
 
 func runNative(ctx context.Context, o options) error {
@@ -88,7 +95,7 @@ func runNative(ctx context.Context, o options) error {
 			return errors.New("--deferred-range must identify an acknowledged native journal range")
 		}
 	}
-	client := &http.Client{Transport: &http.Transport{MaxIdleConns: runtime.NumCPU() * 4, MaxIdleConnsPerHost: runtime.NumCPU() * 2}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Transport: storehttp.NewTransport(&http.Transport{MaxIdleConns: runtime.NumCPU() * 4, MaxIdleConnsPerHost: runtime.NumCPU() * 2}), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
 	m := &mover{options: o, planData: p, journal: j, client: client}
 	c := &nativeController{mover: m, sessions: make(map[string]*nativeRemoteSession)}
@@ -205,6 +212,7 @@ type nativeSourceCheckpoint struct {
 	SnapshotStartedAt, SnapshotPinnedAt time.Time
 	BackfillFromUnix                    int64
 	BackfillFullRetention               bool
+	CommittedWindow                     bool
 }
 
 func (c *nativeController) session(ctx context.Context, source string) (string, error) {
@@ -224,11 +232,19 @@ func (c *nativeController) session(ctx context.Context, source string) (string, 
 		return entry.id, nil
 	}
 	var response nativeSourceCheckpoint
-	if _, err := c.requestOnce(ctx, source, "/v1/native/source", struct{ MergeSession string }{c.mergeSession}, &response); err != nil {
+	if _, err := c.requestOnce(ctx, source, "/v1/native/source", struct {
+		MergeSession    string
+		CommittedWindow bool `json:",omitempty"`
+	}{c.mergeSession, c.committedWindow}, &response); err != nil {
 		return "", err
 	}
 	if len(response.ID) != 32 {
 		return "", errors.New("invalid native source session")
+	}
+	if c.committedWindow && !response.CommittedWindow {
+		// Close even an unsupported pin rather than retaining it on failure.
+		entry.id, entry.ready = response.ID, false
+		return "", errors.New("source does not support committed historical window snapshots")
 	}
 	entry.id = response.ID
 	if c.mergeSession != "" {
@@ -252,7 +268,7 @@ func (c *nativeController) release() {
 	sessions := c.sessions
 	c.sessions = make(map[string]*nativeRemoteSession)
 	c.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), stopCleanupTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
 	for source, entry := range sessions {

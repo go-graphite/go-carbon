@@ -21,9 +21,12 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
+
+	"github.com/go-graphite/go-carbon/internal/storehttp"
 )
 
 type options struct {
+	stallNow func() time.Time // optional clock for resilient-copy stall accounting
 	// debtGuardOff drops the compaction-debt governor: the tuner's debt pause
 	// and baseline requirement, and (via chunkstore.TransferDebtGuardHeader) the
 	// target's transfer-max-compaction-debt 429. Hard limits stay.
@@ -64,14 +67,16 @@ type apiError struct {
 func (e *apiError) Error() string { return e.Message }
 
 type mover struct {
-	hostToken        hostTokenCache
-	absentProofSlots sync.Map
-	warnedEstimate   atomic.Bool
-	batchesSent      atomic.Int64
-	backpressure     atomic.Int64 // 429 responses seen by request
-	localSources     map[string]*chunkstore.TransferSource
-	localTargets     map[string]string
-	binaryProofs     sync.Map
+	hostToken         hostTokenCache
+	absentProofSlots  sync.Map
+	warnedEstimate    atomic.Bool
+	batchesSent       atomic.Int64
+	backpressure      atomic.Int64 // 429 responses seen by request
+	backpressureMu    sync.Mutex
+	backpressureHosts map[string]copyBackpressure
+	localSources      map[string]*chunkstore.TransferSource
+	localTargets      map[string]string
+	binaryProofs      sync.Map
 	options
 	planData *manifest
 	client   *http.Client
@@ -236,7 +241,7 @@ func run(ctx context.Context, o options) error {
 	for h := range hosts {
 		origins = append(origins, h)
 	}
-	m := &mover{options: o, planData: p, helpers: map[string]string{}, client: &http.Client{Timeout: 10 * time.Minute, Transport: &http.Transport{MaxIdleConnsPerHost: 2 * o.streams, MaxIdleConns: 256, ResponseHeaderTimeout: 90 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	m := &mover{options: o, planData: p, helpers: map[string]string{}, client: &http.Client{Timeout: 10 * time.Minute, Transport: storehttp.NewTransport(&http.Transport{MaxIdleConnsPerHost: 2 * o.streams, MaxIdleConns: 256, ResponseHeaderTimeout: 90 * time.Second}), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	defer m.client.CloseIdleConnections()
 	if o.delete && len(p.Whole) == 0 {
 		if err := m.checkBarrier(); err != nil {
@@ -377,13 +382,13 @@ func run(ctx context.Context, o options) error {
 	}
 	if o.blockReads {
 		if err := m.readLeases(ctx, origins, false); err != nil {
-			cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			cleanup, cancel := context.WithTimeout(context.Background(), stopCleanupTimeout)
 			defer cancel()
 			_ = m.readLeases(cleanup, origins, true)
 			return err
 		}
 		defer func() {
-			cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			cleanup, cancel := context.WithTimeout(context.Background(), stopCleanupTimeout)
 			defer cancel()
 			_ = m.readLeases(cleanup, origins, true)
 		}()
@@ -509,8 +514,9 @@ func (m *mover) request(ctx context.Context, endpoint, path string, body any, ou
 		if maximumSpeed {
 			backoffHost = maximumSpeedBackpressureHost(endpoint, path, body, api)
 		}
-		m.backpressure.Add(1)
-		event("backpressure", map[string]any{"host": backoffHost, "via_endpoint": endpoint, "path": path, "attempt": attempt + 1})
+		rejectedHost := maximumSpeedBackpressureHost(endpoint, path, body, api)
+		reason := m.recordBackpressure(rejectedHost, api)
+		event("backpressure", map[string]any{"host": rejectedHost, "via_endpoint": endpoint, "path": path, "reason": reason, "attempt": attempt + 1})
 		if m.tuner != nil {
 			m.tuner.backoff(backoffHost)
 		}
@@ -547,13 +553,21 @@ func (m *mover) requestOnce(ctx context.Context, endpoint, path string, body any
 	}
 }
 
-func (m *mover) requestAttempt(ctx context.Context, endpoint, path string, body any, out any) (http.Header, error) {
+func (m *mover) requestAttempt(ctx context.Context, endpoint, path string, body any, out any) (headers http.Header, err error) {
+	defer func(parent context.Context) {
+		if parent.Err() == nil && restartCopyError(err) && !storehttp.LocalError(err) {
+			// Run after response bodies close so a stopping daemon cannot
+			// return its connection to the idle pool for the next retry.
+			storehttp.CloseOriginConnections(m.client.Transport, endpoint)
+			m.binaryProofs.Delete(endpoint)
+		}
+	}(ctx)
 	if !m.idleBounded(path) {
 		return m.requestOnceWatched(ctx, endpoint, path, body, out, nil)
 	}
 	ctx, watch, stop := watchIdle(ctx, m.transferIdle)
 	defer stop()
-	headers, err := m.requestOnceWatched(ctx, endpoint, path, body, out, watch)
+	headers, err = m.requestOnceWatched(ctx, endpoint, path, body, out, watch)
 	if err != nil && errors.Is(context.Cause(ctx), errTransferIdleCause) {
 		return nil, &transferIdleError{endpoint: endpoint, path: path, idle: m.transferIdle}
 	}

@@ -3,6 +3,7 @@ package carbon
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -417,6 +418,49 @@ func TestCollectorReportsCumulativeAdmissionRejections(t *testing.T) {
 	}
 }
 
+func TestCollectorBalancesNameRefusalsAcrossIntakePaths(t *testing.T) {
+	c := cache.New()
+	name := []byte(strings.Repeat("x", points.MaxMetricNameBytes+1))
+	c.Add(points.OnePoint(string(name), 1, 10).Add(2, 10))
+	c.AddPoint(name, 3, 10)
+	c.AddPoints(name, []points.Point{{Value: 4, Timestamp: 10}, {Value: 5, Timestamp: 10}})
+	var ref cache.PointRef
+	c.AddPointRef(&ref, name, 6, 10)
+	var slot any
+	c.AddStreamPoint(name, 7, 10, &slot)
+	c.AddPointBatch([][]byte{name}, []points.Point{{Value: 8, Timestamp: 10}})
+	c.AddRecovered(points.OnePoint(string(name), 9, 10))
+	// Repeated timestamps with a valid name remain separate unfinished input.
+	c.Add(points.OnePoint("accepted", 1, 10).Add(2, 10))
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(&migrationCollector{app: &App{Cache: c}})
+	for range 2 {
+		c.Stat(func(string, float64) {})
+		families, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts := map[string]float64{}
+		for _, f := range families {
+			switch f.GetName() {
+			case "cache_name_too_long_rejected_points_total":
+				t.Fatal("duplicate intake name-refusal counter is registered")
+			case "receiver_name_too_long_rejected_points_total", "cache_received_points_total", "cache_recovered_points_total":
+				if f.GetType() != dto.MetricType_COUNTER {
+					t.Fatalf("%s is not a counter", f.GetName())
+				}
+				counts[f.GetName()] = f.GetMetric()[0].GetCounter().GetValue()
+			}
+		}
+		if counts["receiver_name_too_long_rejected_points_total"] != 9 || counts["cache_received_points_total"] != 10 || counts["cache_recovered_points_total"] != 1 {
+			t.Fatalf("incorrect intake accounting: %v", counts)
+		}
+		if counts["cache_received_points_total"]+counts["cache_recovered_points_total"] != counts["receiver_name_too_long_rejected_points_total"]+float64(c.Size()) {
+			t.Fatalf("unbalanced intake: %v, queued %d", counts, c.Size())
+		}
+	}
+}
+
 func TestPendingCheckpointMetrics(t *testing.T) {
 	app := &App{Cache: cache.New()}
 	app.pendingRecoveryFailures.Store(3)
@@ -449,5 +493,99 @@ func TestPendingCheckpointMetrics(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("missing checkpoint metrics: %v", want)
+	}
+}
+
+func TestSharedBatchFallbackMetricReasons(t *testing.T) {
+	want := map[string]uint64{"import_pending": 1, "absent": 2, "format": 3, "reanchor_deferred": 4}
+	snapshot := &migrationSnapshot{batchFallbacks: want}
+	found := make(map[string]bool)
+	for _, spec := range migrationMetricSpecs {
+		if !strings.Contains(spec.desc.String(), `fqName: "persister_shared_batch_fallbacks_total"`) {
+			continue
+		}
+		metric := prometheus.MustNewConstMetric(spec.desc, spec.kind, spec.value(snapshot))
+		out := &dto.Metric{}
+		if err := metric.Write(out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Label) != 1 || out.Label[0].GetName() != "reason" {
+			t.Fatal(out)
+		}
+		reason := out.Label[0].GetValue()
+		if out.GetCounter().GetValue() != float64(want[reason]) || want[reason] == 0 {
+			t.Fatal(out)
+		}
+		found[reason] = true
+	}
+	if len(found) != len(want) {
+		t.Fatal(found)
+	}
+}
+
+func TestMigrationCollectorKeepsStoreMetricsWhileStateBusy(t *testing.T) {
+	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	p := persister.NewWhisper(t.TempDir(), nil, nil, nil, nil, nil, nil)
+	p.SetMetricStore(db)
+	app := &App{MetricStore: db, Persister: p}
+	m := &incrementalStoreMigration{maximum: 8, phase: "files"}
+	m.metrics.Store(17)
+	app.incrementalMigration.Store(m)
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(&migrationCollector{app: app})
+	m.mu.Lock()
+	families, err := reg.Gather()
+	m.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, f := range families {
+		found[f.GetName()] = true
+		if f.GetName() == "persister_pebble_write_failures_total" && f.Metric[0].GetCounter().GetValue() != 0 {
+			t.Fatal("fabricated backend failure")
+		}
+		if f.GetName() == "store_migration_converted_total" && f.Metric[0].GetCounter().GetValue() != 17 {
+			t.Fatal("lost atomic migration progress")
+		}
+	}
+	for _, name := range []string{"pebble_disk_bytes", "store_migration_converted_total", "persister_pebble_write_failures_total"} {
+		if !found[name] {
+			t.Errorf("%s missing while migration state is busy", name)
+		}
+	}
+	for _, name := range []string{"store_migration_running", "store_migration_failed"} {
+		if found[name] {
+			t.Errorf("%s fabricated while migration state is busy", name)
+		}
+	}
+}
+
+func TestMigrationCollectorKeepsBackendCountersWithoutStoreSnapshot(t *testing.T) {
+	// A store whose first telemetry sample is unavailable follows the same
+	// collector exit as a busy control lock. Its independent write counters
+	// must still be readable; absence must never look like a healthy zero.
+	app := &App{MetricStore: &store.Store{}, Persister: persister.NewWhisper(t.TempDir(), nil, nil, nil, nil, nil, nil)}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(&migrationCollector{app: app})
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, f := range families {
+		if f.GetName() == "persister_pebble_write_failures_total" {
+			found = true
+			if f.Metric[0].GetCounter().GetValue() != 0 {
+				t.Fatal("fabricated failures")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("backend failures unavailable with optional store snapshot")
 	}
 }

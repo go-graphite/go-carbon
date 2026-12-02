@@ -45,6 +45,9 @@ func main() {
 	}
 	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, err)
+		if errors.Is(err, downsize.ErrSyncQuarantined) {
+			os.Exit(3)
+		}
 		if errors.Is(err, downsize.ErrSyncNotReady) {
 			os.Exit(2)
 		}
@@ -59,7 +62,9 @@ func run(args []string) error {
 			return maintain(args[1:])
 		case "inventory":
 			return inventoryMain(args[1:])
+		case "clone":
+			return cloneMain(args[1:])
 		}
 	}
-	return downsize.MainWithMetrics(args)
+	return downsize.MainWithMetrics(args, version())
 }

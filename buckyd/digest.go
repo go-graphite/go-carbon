@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -44,20 +45,36 @@ type DigestArchive struct {
 // name the store does not hold. Archives holds the serving archive; it is
 // empty when the window lies wholly outside the name's retention.
 type DigestResult struct {
-	Name     string
-	Mode     string `json:",omitempty"`
-	Found    bool
-	Archives []DigestArchive `json:",omitempty"`
+	Incarnation   string `json:",omitempty"`
+	Process       string `json:",omitempty"`
+	Predecessor   string `json:",omitempty"`
+	LineageReason string `json:",omitempty"`
+	Name          string
+	Proof         string `json:",omitempty"`
+	Reason        string `json:",omitempty"`
+	Mode          string `json:",omitempty"`
+	Found         bool
+	Archives      []DigestArchive `json:",omitempty"`
+	// Version (sum-v1 only) comes from the same store view as the digested
+	// points, so it is never newer than them. It fences a later
+	// /v1/transfer/delete of a name whose digest matched elsewhere.
+	Version *chunkstore.TransferVersion `json:",omitempty"`
 }
 
 func (r DigestRequest) validate() error {
+	if (r.Mode == "proof-v2" || r.Mode == "proof-v3") && r.Step != 0 {
+		return errors.New("window mutation proofs require zero step")
+	}
+	if r.Mode == "proof-v1" && (r.From != 0 || r.Until != 0 || r.Step != 0) {
+		return errors.New("mutation proofs require zero bounds and step")
+	}
 	if len(r.Names) == 0 || len(r.Names) > chunkstore.MaxTransferMetrics {
 		return fmt.Errorf("digest needs 1..%d names", chunkstore.MaxTransferMetrics)
 	}
-	if r.Mode != "" && r.Mode != "sum-v1" {
+	if r.Mode != "" && r.Mode != "sum-v1" && r.Mode != "proof-v1" && r.Mode != "proof-v2" && r.Mode != "proof-v3" {
 		return errors.New("unknown digest mode")
 	}
-	if !(r.Mode == "sum-v1" && r.From == 0 && r.Until == 0) && (r.From <= 0 || r.Until <= r.From || r.Until > math.MaxInt32) {
+	if !(r.Mode == "proof-v1" || r.Mode == "sum-v1" && r.From == 0 && r.Until == 0) && (r.From <= 0 || r.Until <= r.From || r.Until > math.MaxInt32) {
 		return errors.New("digest window needs 0 < From < Until (Unix seconds)")
 	}
 	seen := make(map[string]struct{}, len(r.Names))
@@ -87,8 +104,47 @@ func (s *Service) digest(ctx context.Context, r DigestRequest) ([]DigestResult, 
 		}
 		out[i].Name = name
 		out[i].Mode = r.Mode
+		// proof-v3 is proof-v2 restricted to slots wholly inside the window.
+		if r.Mode == "proof-v2" || r.Mode == "proof-v3" {
+			out[i].Incarnation, out[i].Process, out[i].Predecessor, out[i].LineageReason = s.store.ProofLineage()
+			_, e := s.store.Metadata(ctx, name)
+			if e != nil && !errors.Is(e, chunkstore.ErrNotFound) {
+				return e
+			}
+			out[i].Found = e == nil
+			if r.Mode == "proof-v3" {
+				out[i].Proof, out[i].Reason, e = s.store.ContainedMutationProof(ctx, name, r.From, r.Until)
+			} else {
+				out[i].Proof, out[i].Reason, e = s.store.MutationProof(ctx, name, r.From, r.Until)
+			}
+			return e
+		}
+		if r.Mode == "proof-v1" {
+			m, err := s.store.Metadata(ctx, name)
+			if err != nil && !errors.Is(err, chunkstore.ErrNotFound) {
+				return err
+			}
+			out[i].Found = err == nil
+			// Legacy files can change outside the native revision fence. Such
+			// ownership is explicitly unknown, never a reusable clean proof.
+			if s.proofEpoch == "" || s.store.IncrementalSource() != "" && (!out[i].Found || m.FileMigration != chunkstore.FileReclaimed) {
+				return nil
+			}
+			data, err := json.Marshal(struct {
+				Epoch   string
+				Found   bool
+				Version chunkstore.TransferVersion
+				Config  chunkstore.MetricConfig
+			}{s.proofEpoch, out[i].Found, chunkstore.TransferVersion{Name: name, ID: m.ID, Generation: m.Generation, Revision: m.Revision}, m.MetricConfig})
+			if err != nil {
+				return err
+			}
+			proof := sha256.Sum256(data)
+			out[i].Proof = hex.EncodeToString(proof[:])
+			return nil
+		}
 		if r.Mode == "sum-v1" {
-			archives, err := s.store.SumDigest(ctx, name, int(r.From), int(r.Until), r.Step)
+			archives, version, err := s.store.SumDigestVersion(ctx, name, int(r.From), int(r.Until), r.Step)
 			if errors.Is(err, chunkstore.ErrNotFound) {
 				return nil
 			}
@@ -96,6 +152,7 @@ func (s *Service) digest(ctx context.Context, r DigestRequest) ([]DigestResult, 
 				return fmt.Errorf("sum digest %s: %w", name, err)
 			}
 			out[i].Found = true
+			out[i].Version = &version
 			for _, a := range archives {
 				out[i].Archives = append(out[i].Archives, DigestArchive{Step: a.Step, Points: a.Points, Count: int(a.Count), Hash: a.Sum, From: a.From, Until: a.Until})
 			}

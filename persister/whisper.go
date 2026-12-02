@@ -77,6 +77,8 @@ type Whisper struct {
 	metricStore              MetricStore
 	incrementalStore         IncrementalMetricStore
 	incrementalScratch       string
+	incrementalCapture       [incrementalCaptureShards]sync.Once
+	incrementalCaptureErrors [incrementalCaptureShards]error
 	incrementalArchive       string
 	incrementalPriority      atomic.Pointer[func(string)]
 	// incrementalComplete routes writes to the store without an ownership
@@ -113,6 +115,7 @@ type Whisper struct {
 	autoUpdate              autoUpdateRate
 	updateTicker            *helper.ThrottleTicker
 	storeMutex              [storeMutexCount]sync.Mutex
+	storePending            [storeMutexCount]map[string]chan struct{}
 	// converting names metrics whose original is being imported. Their
 	// writeouts are deferred instead of holding a store stripe for the import.
 	converting sync.Map
@@ -526,21 +529,21 @@ func storeMutexIndex(metric string) uint64 {
 	return (helper.HashString(metric) >> 32) & (storeMutexCount - 1)
 }
 
-func (p *Whisper) store(metric string) {
+func (p *Whisper) store(metric string) { p.storeTimed(metric, nil) }
+
+func (p *Whisper) storeTimed(metric string, scratch *stagetime.Update) {
 	// Every writeout's total time is recorded; one in stagetime.SampleEvery
 	// also times its stages and labels its goroutine for CPU profiles.
 	start := time.Now()
-	ctx, timer := stagetime.Start(phasecpu.Context(phasecpu.Persister))
+	ctx, timer := stagetime.StartReusable(phasecpu.Context(phasecpu.Persister), start, scratch)
 	defer func() {
-		timer.Finish()
-		stagetime.ObserveUpdate(time.Since(start))
+		timer.FinishUpdate(start)
 	}()
 	timer.Enter(stagetime.LockWait)
 	// avoid concurrent store same metric
 	// @TODO: may be flock?
-	mutexIndex := storeMutexIndex(metric)
-	p.storeMutex[mutexIndex].Lock()
-	defer p.storeMutex[mutexIndex].Unlock()
+	unlock := p.lockStoreMetrics([]string{metric})
+	defer unlock()
 	if _, converting := p.converting.Load(metric); converting {
 		// The points stay cached; a later writeout routes them to the new owner.
 		return
@@ -816,7 +819,8 @@ func (p *Whisper) writeWhisper(w *whisper.Whisper, metric, path string) {
 func (p *Whisper) worker(exit chan bool) {
 	phasecpu.Set(phasecpu.Persister)
 	defer phasecpu.Set(phasecpu.Other)
-	storeFunc := p.store
+	var stageTimer stagetime.Update
+	storeFunc := func(metric string) { p.storeTimed(metric, &stageTimer) }
 	var doneCb func()
 	if p.mockStore != nil {
 		storeFunc, doneCb = p.mockStore()
@@ -898,7 +902,7 @@ LOOP:
 		if len(metrics) > 0 {
 			additional = metrics[1:]
 			if len(metrics) > 1 {
-				p.storeSharedBatch(metrics)
+				p.storeSharedBatchTimed(metrics, &stageTimer)
 			} else {
 				storeFunc(metric)
 			}

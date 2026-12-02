@@ -22,7 +22,7 @@ import (
 // CPU, re-reading what the same process had just committed.
 //
 // Consistency rests on the rule that every mutation of a metric holds its
-// metricMu stripe (lockMetricMutation, or the purge loop). Under that stripe,
+// metricMu stripe or an exact-name publication reservation. Under the stripe,
 // beginMutation marks the name pending before anything commits, and
 // endMutation either installs the state the mutation committed (an update's
 // write-through, see installMutation) or forgets the name.
@@ -31,7 +31,7 @@ import (
 // including revision-neutral relayout. Restored records stay provisional
 // until their revision is validated by the loader or first use.
 //
-// A writer holding the stripe may use the entry's state as the latest
+// A writer owning the stripe or its name's reservation may use state as the latest
 // committed state: no other mutation can commit meanwhile.
 //
 // A reader without the stripe (Fetch) captures its shard's epoch before
@@ -197,8 +197,8 @@ func (c *stateCache) get(stripe uint64, name string, epoch uint64) *metricState 
 	return st
 }
 
-// locked returns name's latest committed state for a writer holding the
-// name's stripe in a mutation, or nil.
+// locked returns name's latest committed state for a writer owning the
+// name through its stripe or exact-name reservation, or nil.
 func (c *stateCache) locked(stripe uint64, name string) *metricState {
 	sh := &c.shards[stripe]
 	hash := c.hash(name)
@@ -258,8 +258,8 @@ func (c *stateCache) beginMutation(stripe uint64, name string) {
 }
 
 // installMutation records st as the state the current mutation of name left
-// committed. Call it under the stripe, after the commit succeeded or when the
-// mutation committed nothing.
+// committed. Call it while owning the name through its stripe or reservation,
+// after the commit succeeded or when the mutation committed nothing.
 func (c *stateCache) installMutation(stripe uint64, name string, st *metricState) {
 	sh := &c.shards[stripe]
 	sh.mu.Lock()
@@ -270,7 +270,8 @@ func (c *stateCache) installMutation(stripe uint64, name string, st *metricState
 }
 
 // endMutation installs what installMutation recorded, or forgets name; call it
-// before releasing the stripe, whether the mutation committed or not.
+// while owning the name through its stripe or exact-name reservation, whether
+// the mutation committed or not.
 func (c *stateCache) endMutation(stripe uint64, name string) {
 	sh := &c.shards[stripe]
 	hash := c.hash(name)

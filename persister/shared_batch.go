@@ -3,12 +3,11 @@ package persister
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
-	"github.com/go-graphite/go-carbon/internal/lockset"
+	"github.com/go-graphite/go-carbon/internal/phasecpu"
 	"github.com/go-graphite/go-carbon/internal/stagetime"
 	"github.com/go-graphite/go-carbon/points"
 	"go.uber.org/zap"
@@ -46,25 +45,17 @@ func (p *Whisper) takeBatchToken() bool {
 	}
 }
 
-func (p *Whisper) storeSharedBatch(metrics []string) {
+func (p *Whisper) storeSharedBatch(metrics []string) { p.storeSharedBatchTimed(metrics, nil) }
+
+func (p *Whisper) storeSharedBatchTimed(metrics []string, scratch *stagetime.Update) {
 	settings := p.settings()
 	start := time.Now()
-	ctx, timer := stagetime.Start(context.Background())
-	defer timer.Finish()
+	ctx, timer := stagetime.StartReusable(phasecpu.Context(phasecpu.Persister), start, scratch)
+
 	timer.Enter(stagetime.LockWait)
-	stripes := make([]uint64, 0, len(metrics))
-	for _, metric := range metrics {
-		stripes = append(stripes, storeMutexIndex(metric))
-	}
-	slices.Sort(stripes)
-	stripes = slices.Compact(stripes)
-	lockset.Lock(p.storeMutex[:], stripes)
-	unlock := func() {
-		for i := len(stripes) - 1; i >= 0; i-- {
-			p.storeMutex[stripes[i]].Unlock()
-		}
-	}
-	// Release all group stripes before a missing/native metric uses the ordinary
+	unlock := p.lockStoreMetrics(metrics)
+	timer.Enter(stagetime.CachePop)
+	// Release all name reservations before a missing/native metric uses the ordinary
 	// create/update route. Requeue retains the input log's original batch identity.
 	fallback := false
 	func() {
@@ -91,16 +82,20 @@ func (p *Whisper) storeSharedBatch(metrics []string) {
 		if len(values) == 0 {
 			return
 		}
+		// This worker spends the batch's wall time once, including retries and
+		// acknowledgement, regardless of how many metrics it contains.
 		var maintenance *store.ContinuationMaintenance
 		if settings.outOfOrder.enabled {
 			m := p.sharedMaintenance()
 			maintenance = &m
 		}
 		err := p.metricStore.(batchMetricStore).UpdateBatch(ctx, updates, maintenance)
-		timer.Leave()
-		if !errors.Is(err, store.ErrImportPending) {
+		updated := time.Now()
+		timer.EnterAt(stagetime.Acknowledge, updated)
+		reason := sharedBatchFallbackReason(err)
+		if reason < 0 {
 			for _, batch := range values {
-				p.writeStats.shared.observe(len(batch.Data), time.Since(start), err)
+				p.writeStats.shared.observe(len(batch.Data), updated.Sub(start), err)
 			}
 		}
 		if err != nil {
@@ -109,7 +104,10 @@ func (p *Whisper) storeSharedBatch(metrics []string) {
 			}
 			// A deferred re-anchor fails the whole batch; retry one by one so
 			// only that metric's points stay cached.
-			fallback = errors.Is(err, store.ErrImportPending) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrFormat) || errors.Is(err, store.ErrReanchorDeferred)
+			fallback = reason >= 0
+			if fallback {
+				p.writeStats.batchFallbacks[reason].Add(1)
+			}
 			if !fallback {
 				p.logger.Error("write shared batch", zap.Error(err))
 			}
@@ -132,12 +130,45 @@ func (p *Whisper) storeSharedBatch(metrics []string) {
 			if settings.tagsEnabled && settings.taggedFn != nil && strings.Contains(batch.Metric, ";") {
 				settings.taggedFn(batch.Metric, false)
 			}
-			stagetime.ObserveUpdate(time.Since(start))
 		}
 	}()
+	// Fallback attempts have their own timers; keep them outside this batch.
+	timer.FinishUpdate(start)
 	if fallback {
 		for _, metric := range metrics {
-			p.store(metric)
+			p.storeTimed(metric, scratch)
 		}
+	}
+}
+
+var sharedBatchFallbackReasons = [...]string{"import_pending", "absent", "format", "reanchor_deferred"}
+
+// Inspect every joined leaf: an expected deferral must never hide an IO error.
+func sharedBatchFallbackReason(err error) int {
+	if group, ok := err.(interface{ Unwrap() []error }); ok {
+		reason := -1
+		for _, child := range group.Unwrap() {
+			next := sharedBatchFallbackReason(child)
+			if next < 0 || reason >= 0 && reason != next {
+				return -1
+			}
+			reason = next
+		}
+		return reason
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		return sharedBatchFallbackReason(wrapped.Unwrap())
+	}
+	switch {
+	case errors.Is(err, store.ErrImportPending):
+		return 0
+	case errors.Is(err, store.ErrNotFound):
+		return 1
+	case errors.Is(err, store.ErrFormat):
+		return 2
+	case errors.Is(err, store.ErrReanchorDeferred):
+		return 3
+	default:
+		return -1
 	}
 }

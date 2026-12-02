@@ -19,6 +19,7 @@ import (
 // Exercise real checksum-validated exporters with concurrent selection and compare
 // every digest and copied point bit with the serial client.
 func TestSyncWindowSelectionCapacityDifferential(t *testing.T) {
+	t.Parallel()
 	for _, advertised := range []int{0, 1, 2, 8, 16, 1000} {
 		t.Run(fmt.Sprint(advertised), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -87,7 +88,7 @@ func TestSyncWindowSelectionCapacityDifferential(t *testing.T) {
 			}
 			// A separate serial client is the differential oracle for the same source pin.
 			serial := newSyncLiveBackend(syncLiveOptions{})
-			serial.windowSelectionSlots.Store(donor.URL, func() (chan struct{}, error) { return make(chan struct{}, 1), nil })
+			serial.windowSelectionSlots.Store(donor.URL, &windowSelectionCapacity{load: func() (chan struct{}, error) { return make(chan struct{}, 1), nil }})
 			want, err := serial.WindowPresenceRanges(ctx, donor.URL, names, windows)
 			if err != nil || !reflect.DeepEqual(want, oracle) {
 				t.Fatal("serial/concurrent export differs", err, want, oracle)

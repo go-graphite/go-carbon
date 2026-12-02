@@ -35,6 +35,7 @@ import (
 	"github.com/go-graphite/go-carbon/persister"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-carbon/receiver"
+	"github.com/go-graphite/go-carbon/receiver/socketstats"
 	"github.com/go-graphite/go-carbon/tags"
 	whisper "github.com/go-graphite/go-whisper"
 	"github.com/lomik/zapwriter"
@@ -79,6 +80,7 @@ type App struct {
 	Config                 *Config
 	Api                    *api.Api
 	Cache                  *cache.Cache
+	SocketStats            *socketstats.Collector
 	Receivers              []*NamedReceiver
 	CarbonLink             *cache.CarbonlinkListener
 	Persister              *persister.Whisper
@@ -112,6 +114,9 @@ type App struct {
 	heartbeatMetrics       atomic.Pointer[heartbeat.Heartbeat] // kept after stop for scrapes
 	heartbeatUncleanStarts atomic.Int64
 	heartbeatCollectorOnce sync.Once
+	// cacheLimit is the resolved write-cache limit (see resolveCacheLimit).
+	cacheLimit              atomic.Pointer[cacheLimit]
+	cacheLimitCollectorOnce sync.Once
 	// readRelease, when set, lets the next instance start while this one keeps
 	// serving reads after a dump stop (see SetReadHandoff).
 	readRelease             func()
@@ -472,6 +477,9 @@ func (app *App) ReloadConfig() error {
 		if err = app.MetricStore.SetBlockLoadConcurrency(app.Config.Whisper.StoreBlockLoadConcurrency); err != nil {
 			return err
 		}
+		zapwriter.Logger("storage").Info("shared store block load concurrency reloaded",
+			zap.Int("configured", app.Config.Whisper.StoreBlockLoadConcurrency),
+			zap.Int64("effective", app.MetricStore.BlockLoadConcurrency()))
 		// Compaction concurrency and pacing trade background store work
 		// against foreground flushes, so they are tuned on a live host.
 		if err = app.MetricStore.SetCompactionWorkers(storeCompactionWorkers(app.Config.Whisper.StoreCompactionWorkers, runtime.NumCPU())); err != nil {
@@ -509,6 +517,9 @@ func (app *App) ReloadConfig() error {
 	// Publishing identical cache settings invalidates deadline summaries and
 	// rebuilding an unchanged bloom filter discards its history. Preserve both
 	// on unrelated reloads, as well as preserving the writer pool below.
+	// A reload re-derives an automatic max-size from total memory and the
+	// cache's measured bytes per point.
+	app.resolveCacheLimit(app.Config, app.Cache)
 	before, after := previousConfig.Cache, app.Config.Cache
 	if before.MaxSize != after.MaxSize {
 		app.Cache.SetMaxSize(after.MaxSize)
@@ -566,6 +577,7 @@ func (app *App) ReloadConfig() error {
 	if app.Buckyd != nil {
 		app.Buckyd.SetTransferMaxCompactionDebt(app.Config.Buckyd.TransferMaxCompactionDebt)
 		app.Buckyd.SetMaxTransfers(app.Config.Buckyd.MaxTransfers)
+		app.Buckyd.SetTransferSources(app.Config.Buckyd.TransferSources)
 	}
 	return nil
 }
@@ -584,6 +596,13 @@ func (app *App) stopListeners() <-chan struct{} {
 // Keep reads available while receivers and other input cleanup finish.
 // Assumes we are holding app.Lock().
 func (app *App) stopInputListeners() {
+	if app.SocketStats != nil {
+		app.SocketStats.Stop()
+		if app.PromRegisterer != nil {
+			app.PromRegisterer.Unregister(app.SocketStats)
+		}
+		app.SocketStats = nil
+	}
 	logger := zapwriter.Logger("app")
 	if app.Receivers != nil {
 		for i := 0; i < len(app.Receivers); i++ {
@@ -1054,6 +1073,7 @@ func (app *App) startBackgroundWorkers(core *cache.Cache, restoreBeforeReceivers
 	app.applyRuntimeProfiling()
 	app.startExpiration()
 	app.startReanchorSweep()
+	app.startSocketStats()
 	app.Collector = NewCollector(app)
 	if app.Carbonserver != nil {
 		app.quotaReloader = startQuotaReloader(app.Config, app.Carbonserver)
@@ -1101,6 +1121,8 @@ func (app *App) startStorage() (core *cache.Cache, err error) {
 		}
 	}
 	core = cache.New()
+	app.resolveCacheLimit(conf, nil)
+	app.registerCacheLimitMetrics()
 	core.SetMaxSize(conf.Cache.MaxSize)
 	core.SetMaxBytes(conf.Cache.MaxBytes)
 	if runtime.GOOS == "linux" {
@@ -1144,6 +1166,7 @@ func (app *App) startStorage() (core *cache.Cache, err error) {
 			continuation = &whisperio.ContinuationCodec{ReuseBlockKeys: conf.Whisper.StoreReuseBlockKeys, DirectLateWrites: conf.Whisper.StoreOOODirectWrites, RangeReadsEnabled: func() bool { return app.readPolicyConfig.Load().Whisper.StoreRangeReads }, Reanchor: app.reanchorPacer}
 		}
 		compactionWarmup := conf.Whisper.StoreCompactionWarmup.Value()
+		proofTTL := conf.Whisper.MutationProofScopeTTL.Value()
 		app.MetricStore, err = app.openStoreWithHandoff(core, store.Options{
 			NativeExportConcurrency:   conf.nativeExportConcurrency(availableMemory),
 			NativeImportConcurrency:   conf.Whisper.StoreNativeImportConcurrency,
@@ -1167,6 +1190,7 @@ func (app *App) startStorage() (core *cache.Cache, err error) {
 			IngestParallel:            conf.Whisper.StoreMigrationIngestParallel,
 			CacheSize:                 conf.Whisper.StoreCacheSize, MemTableSize: conf.Whisper.StoreMemTableSize,
 
+			MutationProofScopeTTL:       &proofTTL,
 			SyncInterval:                conf.Whisper.StoreSyncInterval.Value(),
 			BlockLoadConcurrency:        conf.Whisper.StoreBlockLoadConcurrency,
 			ReadConcurrency:             conf.Whisper.StoreReadConcurrency,
@@ -1202,7 +1226,9 @@ func (app *App) startStorage() (core *cache.Cache, err error) {
 		}
 		ot := app.MetricStore.OpenTimings()
 		zapwriter.Logger("storage").Info("shared store opened", zap.Duration("wal_move", ot.MoveWAL), zap.Duration("pebble", ot.Pebble),
-			zap.Duration("configure", ot.Configure))
+			zap.Duration("configure", ot.Configure),
+			zap.Int("block_load_concurrency_configured", conf.Whisper.StoreBlockLoadConcurrency),
+			zap.Int64("block_load_concurrency_effective", app.MetricStore.BlockLoadConcurrency()))
 		if app.storeHandoffReady {
 			// The handoff attached the pending checkpoint before the store
 			// opened, too early for restoreWithPendingReads to prewarm it.
@@ -1560,6 +1586,7 @@ func (app *App) listenCarbonserver(core *cache.Cache, newMetricsQueue *helper.Me
 		// Start the filesystem scan only after restored files have been written.
 		if app.Config.Whisper.Quotas != nil {
 			core.SetThrottleWithHash(cs.ShouldThrottleMetricWithHash)
+			core.SetCreationThrottle(cs.ShouldThrottleCreation)
 		}
 		if conf.Carbonserver.CacheScan {
 			core.InitCacheScanAdds()
@@ -1567,6 +1594,9 @@ func (app *App) listenCarbonserver(core *cache.Cache, newMetricsQueue *helper.Me
 		core.SetNewMetricsQueue(newMetricsQueue)
 		core.SetMetricExists(cs.MetricExists)
 		if err = cs.Listen(conf.Carbonserver.Listen); err != nil {
+			return
+		}
+		if err = cs.WaitForQuotaIndex(); err != nil {
 			return
 		}
 		if conf.Carbonserver.Grpc.Enabled {
@@ -1655,6 +1685,7 @@ func (app *App) startReceivers(core *cache.Cache) (err error) {
 		}
 	}
 	addStreamPoint := core.AddStreamPoint
+	addStreamPoints := core.AddStreamPoints
 	// Start inherited handlers (including dictionary replay and bounded raw
 	// socket read-ahead) before replaying the tail. Gate every live sink, on
 	// every connection, so corrections in the tail always precede live rows.
@@ -1669,6 +1700,12 @@ func (app *App) startReceivers(core *cache.Cache) (err error) {
 		}()
 		oldAdd, oldPoint, oldPoints, oldStream := add, addPoint, addPoints, addStreamPoint
 		oldBatch := addPointBatch
+		oldStreamPoints := addStreamPoints
+		addStreamPoints = func(name []byte, data []points.Point, slot *any) {
+			if gate.pass() {
+				oldStreamPoints(name, data, slot)
+			}
+		}
 		addPointBatch = func(names [][]byte, data []points.Point) {
 			if gate.pass() {
 				oldBatch(names, data)
@@ -1756,6 +1793,11 @@ func (app *App) startReceivers(core *cache.Cache) (err error) {
 			SetStreamPointOut(func([]byte, float64, int64, *any))
 		}); ok && receiverStoreHook == nil {
 			r.SetStreamPointOut(addStreamPoint)
+			if batches, ok := rcv.(interface {
+				SetStreamPointsOut(func([]byte, []points.Point, *any))
+			}); ok {
+				batches.SetStreamPointsOut(addStreamPoints)
+			}
 			if names, ok := rcv.(interface{ SetStreamNameResolver(func([]byte) any) }); ok {
 				names.SetStreamNameResolver(core.ResolveStreamName)
 			}
@@ -1883,6 +1925,10 @@ func (app *App) startBuckyd() (err error) {
 		if app.metricStoreIndex != nil {
 			app.Buckyd.SetOnChange(app.metricStoreIndex.notify)
 		}
+		if app.Carbonserver != nil {
+			app.Buckyd.SetOnNativeImport(app.Carbonserver.QueueNewMetric)
+		}
+		app.configureExpirationEvidence()
 		app.configureTransferCache()
 		if err := app.configureStoreCopy(); err != nil {
 			return fmt.Errorf("configure store copy: %w", err)

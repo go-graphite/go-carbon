@@ -18,6 +18,8 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"
+
+	"github.com/go-graphite/go-carbon/internal/storehttp"
 )
 
 type nativeSourceSession struct {
@@ -41,10 +43,10 @@ type nativePullRequest struct {
 
 const nativeMergeHeader = "X-Native-Merge-Session"
 
-var nativeTransferClient = &http.Client{Transport: nativeTransport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+var nativeTransferClient = &http.Client{Transport: storehttp.NewTransport(nativeTransport()), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func nativeTransport() *http.Transport {
-	t := bulkTransferClient.Transport.(*http.Transport).Clone()
+	t := bulkTransport()
 	t.ResponseHeaderTimeout = 0
 	return t
 }
@@ -121,7 +123,7 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "/v1/native/capabilities" && r.Method == http.MethodGet {
-		writeNativeJSON(w, map[string]any{"NativeSourceCensus": true, "NativeSourceCensusProtocol": 1, "Protocol": 1, "Node": s.config.Node, "CPULimit": runtime.GOMAXPROCS(0), "NativeExportConcurrency": s.store.NativeExportConcurrency(), "NativeImportConcurrency": s.store.NativeImportConcurrency(), "StoreFormat": s.store.TransferFormat(), "AcceptStoreFormat": s.store.AcceptTransferFormat(), "NativeAbsentOnly": true, "NativeExactCombine": true, "NativeTimeWindow": true, "NativeDeferredCombine": true, "NativePinnedMerge": true, "DurableRangeReceipt": true})
+		writeNativeJSON(w, map[string]any{"NativeSourceCensus": true, "NativeSourceCensusProtocol": 1, "Protocol": 1, "Node": s.config.Node, "CPULimit": runtime.GOMAXPROCS(0), "NativeExportConcurrency": s.store.NativeExportConcurrency(), "NativeImportConcurrency": s.store.NativeImportConcurrency(), "StoreFormat": s.store.TransferFormat(), "AcceptStoreFormat": s.store.AcceptTransferFormat(), "NativeAbsentOnly": true, "NativeExactCombine": true, "NativeTimeWindow": true, "NativeCommittedWindowSource": true, "NativeDeferredCombine": true, "NativePinnedMerge": true, "DurableRangeReceipt": true})
 		return
 	}
 	if strings.HasPrefix(path, "/v1/native/source/") && r.Method == http.MethodDelete {
@@ -164,14 +166,24 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 	}
 	switch path {
 	case "/v1/native/source":
-		var request struct{ MergeSession string }
+		var request struct {
+			MergeSession    string
+			CommittedWindow bool
+		}
 		decoder := json.NewDecoder(r.Body)
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&request); err != nil && !errors.Is(err, io.EOF) {
 			writeError(w, err, bodyErrorStatus(err))
 			return
 		}
+		if request.CommittedWindow && request.MergeSession != "" {
+			fail(chunkstore.ErrFormat)
+			return
+		}
 		id, session, err := s.openNativeSource(r.Context(), func() (*chunkstore.NativeSource, error) {
+			if request.CommittedWindow {
+				return s.store.PinNativeWindowSource()
+			}
 			if request.MergeSession == "" {
 				return s.store.PinNativeSource()
 			}
@@ -182,7 +194,7 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		pin := session.source
-		writeNativeJSON(w, map[string]any{"ID": id, "StoreFormat": s.store.TransferFormat(), "Expires": time.Now().Add(15 * time.Minute), "MergeSession": pin.MergeSession, "SnapshotStartedAt": pin.SnapshotStartedAt, "SnapshotPinnedAt": pin.SnapshotPinnedAt, "BackfillFromUnix": int64(0), "BackfillFullRetention": pin.MergeSession != ""})
+		writeNativeJSON(w, map[string]any{"ID": id, "StoreFormat": s.store.TransferFormat(), "Expires": time.Now().Add(15 * time.Minute), "MergeSession": pin.MergeSession, "CommittedWindow": request.CommittedWindow, "SnapshotStartedAt": pin.SnapshotStartedAt, "SnapshotPinnedAt": pin.SnapshotPinnedAt, "BackfillFromUnix": int64(0), "BackfillFullRetention": pin.MergeSession != ""})
 	case "/v1/native/export":
 		var request nativeExportRequest
 		if !decode(&request) {
@@ -285,6 +297,7 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if receipt, err := s.store.NativeReceipt(r.Context(), request.Range); err == nil {
+			s.nativeImported(request.Range.Names, receipt)
 			writeNativeJSON(w, receipt)
 			return
 		} else if !errors.Is(err, pebble.ErrNotFound) {
@@ -295,7 +308,7 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 			fail(err)
 			return
 		} else if ready {
-			s.changed()
+			s.nativeImported(request.Range.Names, receipt)
 			writeNativeJSON(w, receipt)
 			return
 		}
@@ -335,11 +348,25 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 			fail(err)
 			return
 		}
-		s.changed()
+		s.nativeImported(request.Range.Names, receipt)
 		writeNativeJSON(w, receipt)
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Service) nativeImported(names []string, receipt chunkstore.NativeReceipt) {
+	s.mu.Lock()
+	callback := s.onNativeImport
+	s.mu.Unlock()
+	if callback != nil {
+		for i, name := range names {
+			if receipt.IsCopied(i) {
+				callback(name)
+			}
+		}
+	}
+	s.changed()
 }
 
 type nativeResponseWriter struct {

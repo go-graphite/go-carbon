@@ -21,6 +21,8 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/downsize/ringplan"
+
+	"github.com/go-graphite/go-carbon/internal/storehttp"
 )
 
 // Plan-free copy: discover names (source catalog or --names), optionally keep
@@ -30,6 +32,8 @@ import (
 // points win in the importer, so redoing a batch is harmless.
 
 type copyOptions struct {
+	health                                           *targetHealthGate
+	stallNow                                         func() time.Time // optional clock for stall accounting; nil uses time.Now
 	onWaiting                                        func(bool)
 	onCommitted                                      func(int)         // optional observer, called after a durable new batch receipt
 	onProgress                                       func(int64, bool) // completed journal names, after fsync; includes replay
@@ -86,9 +90,9 @@ func (l *originList) Set(value string) error {
 }
 
 func registerCopyFlags(flags *flag.FlagSet, o *copyOptions) {
-	flags.Var((*originList)(&o.froms), "source", "source buckyd origin, e.g. http://donor:4242; repeat (or comma-separate) to copy every donor of a block into --to in one run")
-	flags.Var((*originList)(&o.froms), "from", "compatibility alias for --source (URL)")
-	flags.StringVar(&o.to, "to", "", "target buckyd origin; the target pulls from --from")
+	flags.Var((*endpointList)(&o.froms), "source", "source buckyd: host, host:port or URL (default http, port 4242), e.g. donor-a; repeat (or comma-separate) to copy every donor of a block into --to in one run")
+	flags.Var((*endpointList)(&o.froms), "from", "compatibility alias for --source")
+	flags.Var(endpointValue{&o.to}, "to", "target buckyd: host, host:port or URL; the target pulls from --source (sync default: this host's own buckyd)")
 	flags.StringVar(&o.names, "names", "", "UTF-8 text file, one metric name per line, byte-sorted unique (LC_ALL=C sort -u); not JSON; default discovers catalogs")
 	flags.StringVar(&o.prefix, "prefix", "", "discover only source names with this prefix")
 	flags.StringVar(&o.ring, "ring", "", "optional ring file (resize spec: its new ring; or a bare topology); names the target does not own are skipped")
@@ -208,9 +212,14 @@ func planFreeCopy(ctx context.Context, o copyOptions) error {
 		return err
 	}
 	m := &mover{options: options{engine: "metric", tokenEnv: o.tokenEnv, tick: o.tick, transferIdle: o.transferIdle, debtGuardOff: !o.debtGuard},
-		client: &http.Client{Timeout: 10 * time.Minute, Transport: &http.Transport{MaxIdleConnsPerHost: 128, MaxIdleConns: 256, ResponseHeaderTimeout: copyHeaderTimeout(o.transferIdle)}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+		client: &http.Client{Timeout: 10 * time.Minute, Transport: storehttp.NewTransport(&http.Transport{MaxIdleConnsPerHost: 128, MaxIdleConns: 256, ResponseHeaderTimeout: copyHeaderTimeout(o.transferIdle)}), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	defer m.client.CloseIdleConnections()
 	withSyncJWT(m.client, o.auth, append(append([]string(nil), o.froms...), o.to)...)
 	progress := newCopyProgress()
+	if o.stallNow != nil {
+		progress.now = o.stallNow
+		progress.lastSuccess = progress.now()
+	}
 	c := &planFreeCopier{hostWaiter: &hostWaiter{m: m, tick: o.tick, maxBackoff: o.maxBackoff, stallTimeout: o.stallTimeout, progress: progress, observeWait: o.onWaiting}, progress: progress, o: o, started: time.Now(), multi: len(o.froms) > 1}
 	var target copyStatus
 	sourceTransfers := 0
@@ -242,6 +251,7 @@ func planFreeCopy(ctx context.Context, o copyOptions) error {
 		o.onProgress(journal.completedNames, true)
 	}
 	c.o, c.journal, c.serverMax = o, journal, target.MaxBodyBytes
+	progress.resume(o.state, journal.completedNames)
 	defer c.closeCatalogs()
 	c.sizer = &batchSizer{budget: min(o.maxBytes, target.MaxBodyBytes), maxNames: o.maxNames, perName: copyInitialBytesPerName}
 	event("copy_start", map[string]any{"from": o.froms, "to": o.to, "names": o.names, "prefix": o.prefix, "ring": o.ring, "state": o.state, "streams": o.streams, "batch_bytes": c.sizer.budget, "max_body_bytes": target.MaxBodyBytes, "max_batch_names": o.maxNames, "resumed_ranges": len(journal.ranges), "source_max_transfers": sourceTransfers, "target_max_transfers": target.MaxTransfers, "stall_timeout": o.stallTimeout.String(), "effective": o.policy})
@@ -497,6 +507,9 @@ func (c *planFreeCopier) produce(ctx context.Context, source copySource, owner f
 // other definitive rejections split a multi-name batch in half; a single name
 // that still fails is journaled as a failure and skipped, so nothing stalls.
 func (c *planFreeCopier) send(ctx context.Context, source string, names []string, settled bool) error {
+	if err := c.o.health.wait(ctx); err != nil {
+		return err
+	}
 	if len(names) == 1 {
 		if err := chunkstore.ValidateMetricName(names[0]); err != nil {
 			return c.rejectName(source, names[0], 0, err)
@@ -662,7 +675,9 @@ func (c *planFreeCopier) rowSource(source string) string {
 func (c *planFreeCopier) summary(err error, skippedFile string) {
 	seconds := time.Since(c.started).Seconds()
 	skipped := c.skippedCount()
-	fields := map[string]any{"discovered": c.stats.discovered.Load(), "resumed_skipped": c.stats.resumed.Load(), "not_owned": c.stats.notOwned.Load(), "copied": c.stats.copied.Load(), "skip_events": c.stats.failed.Load(), "skipped": skipped, "batches": c.stats.batches.Load(), "bytes": c.stats.bytes.Load(), "seconds": seconds, "retries": c.progress.retries.Load(), "target_429s": c.m.backpressure.Load()}
+	backpressure, target429 := c.m.backpressureSnapshot(c.o.to)
+	fields := map[string]any{"discovered": c.stats.discovered.Load(), "resumed_skipped": c.stats.resumed.Load(), "not_owned": c.stats.notOwned.Load(), "copied": c.stats.copied.Load(), "skip_events": c.stats.failed.Load(), "skipped": skipped, "batches": c.stats.batches.Load(), "bytes": c.stats.bytes.Load(), "seconds": seconds, "retries": c.progress.retries.Load(), "http_429s": backpressure, "target_429s": target429.total(), "source_429s": backpressure - target429.total(), "target_429_reasons": target429.reasons()}
+	_, fields["target_health_pause_seconds"] = c.o.health.snapshot()
 	if skippedFile != "" {
 		fields["skipped_file"] = skippedFile
 		c.skipMu.Lock()

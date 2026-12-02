@@ -24,6 +24,7 @@ import (
 )
 
 var (
+	ErrReadOnly       = pebble.ErrReadOnly
 	ErrClosed         = errors.New("chunk store is closing")
 	ErrNotFound       = errors.New("metric not found")
 	ErrExists         = errors.New("metric already exists")
@@ -46,8 +47,18 @@ const (
 )
 
 type Options struct {
+	// MutationProofScopeTTL defaults to 72h when nil; zero disables lazy idle
+	// expiry. Negative durations are rejected. Changes require reopening.
+	MutationProofScopeTTL *time.Duration
+
+	// ReadOnly opens existing storage without any filesystem mutations. It does
+	// not upgrade formats, move WALs, save checkpoints or run maintenance.
+	// The directory must not be open by another store; this is an offline view.
+	ReadOnly bool
+
 	// BlockLoadConcurrency bounds simultaneous uncached SST block loads across
-	// foreground readers, persisters and compactions. Zero selects 16.
+	// foreground readers, persisters and compactions. Zero selects GOMAXPROCS,
+	// clamped to 16..256; explicit positive limits are used unchanged.
 	// The limit can be changed without reopening with SetBlockLoadConcurrency.
 	BlockLoadConcurrency int
 	// ReadConcurrency bounds foreground reads; zero scales with GOMAXPROCS. Reloadable.
@@ -231,6 +242,10 @@ func (o Options) WithFS(fs vfs.FS) Options {
 }
 
 type Store struct {
+	mutationProofScopeTTL time.Duration
+	proofLineage          proofLineage
+	readOnly              bool
+
 	readSlots             *fifo.Semaphore
 	readQueued            atomic.Int64
 	blockLoadSlots        *fifo.Semaphore
@@ -239,7 +254,10 @@ type Store struct {
 	readDone              chan struct{} // closed after cancellation and the last view closes
 	readCtx               context.Context
 	readCancel            context.CancelFunc
+	readParents           [32]context.Context
+	readParentNext        atomic.Uint64
 	nativeCounters        nativeCounters
+	proofCounters         proofCounters
 	nativeReady           func() error // installed before listeners; native/shared ownership only
 	nativePendingSnapshot func() (map[string]struct{}, error)
 	nativePendingCheck    func(string) bool
@@ -269,6 +287,7 @@ type Store struct {
 	transferApply          transferApplyCounters
 	transferApplyTestHook  func() // deterministic concurrent-publication tests only
 	transferCommitTestHook func() // after stripes are released, before import commit
+	transferReadTestHook   func() // before target revision revalidation
 	sidecars               sidecarCatalog
 	transferDeleteRanges   atomic.Uint64
 	compactOnce            compactOnceState
@@ -322,11 +341,11 @@ type Store struct {
 	syncStop                       chan struct{}
 	syncDone                       chan struct{}
 	// mu serializes metric ID allocation from the catalog sequence. Mutations
-	// of one metric hold its metricMu stripe or an import publication reservation;
+	// of one metric hold its metricMu stripe or an exact-name publication reservation;
 	// readers use consistent read views.
 	mu               sync.Mutex
 	metricMu         [metricStripes]sync.Mutex
-	importPublishing [metricStripes]map[string]chan struct{}
+	importPublishing [metricStripes]map[string]pendingMutation
 	finitePatchMu    sync.Mutex
 	// mutationEpoch advances at both ends of every mutation, even without a
 	// metadata cache. Optimistic maintenance can validate its immutable view
@@ -369,7 +388,8 @@ type Store struct {
 	// transferMergeAppendOff merges every present continuation name with
 	// RestoreArchives (differential tests).
 	transferMergeAppendOff bool
-	// transferBatchBytes can reduce the import WAL byte cap in tests/benchmarks.
+	// transferBatchBytes reduces the WAL staging byte cap in differential
+	// tests and manual benchmarks. Zero uses the production bound.
 	transferBatchBytes int
 	// backgroundStopped is set once StopBackground completed.
 	backgroundStopped atomic.Bool
@@ -395,6 +415,13 @@ var storeComparer = func() *pebble.Comparer {
 // Open accepts only a new directory or an explicitly identified chunk store.
 // A legacy Pebble directory is rejected before Pebble can modify its manifest.
 func Open(dir string, options Options) (*Store, error) {
+	proofTTL := DefaultMutationProofScopeTTL
+	if options.MutationProofScopeTTL != nil {
+		proofTTL = *options.MutationProofScopeTTL
+	}
+	if proofTTL < 0 {
+		return nil, errors.New("mutation proof scope TTL must be non-negative")
+	}
 	if options.NativeExportConcurrency == 0 {
 		options.NativeExportConcurrency = AutoNativeExportConcurrency()
 	}
@@ -488,12 +515,16 @@ func Open(dir string, options Options) (*Store, error) {
 	if fs == nil {
 		fs = vfs.Default
 	}
+	fs = &storeLockFS{FS: fs}
+	if options.ReadOnly {
+		fs = readOnlyFS{FS: fs}
+	}
 	// Count real filesystem I/O innermost, below deferred syncs, so a batched
 	// sync is counted when it happens.
 	counting := newCountingFS(fs)
 	fs = counting
 	var deferredSync *deferredSyncFS
-	if options.ParallelTableSyncs > 0 {
+	if options.ParallelTableSyncs > 0 && !options.ReadOnly {
 		deferredSync = newDeferredSyncFS(fs, dir, options.ParallelTableSyncs)
 		fs = deferredSync
 	}
@@ -517,8 +548,9 @@ func Open(dir string, options Options) (*Store, error) {
 	if options.MemTableSize == 0 {
 		options.MemTableSize = 64 << 20
 	}
-	s := &Store{readSlots: fifo.NewSemaphore(readConcurrency(options.ReadConcurrency)), now: options.Now, writeOptions: pebble.Sync, exactBlocks: options.ExactBlocks, fileReadMu: new([32768]sync.RWMutex), deferredSync: deferredSync, fsStats: counting, compactionPacing: pacing}
-	s.readCtx, s.readCancel = context.WithCancel(context.Background())
+	s := &Store{readOnly: options.ReadOnly, readSlots: fifo.NewSemaphore(readConcurrency(options.ReadConcurrency)), now: options.Now, writeOptions: pebble.Sync, exactBlocks: options.ExactBlocks, fileReadMu: new([32768]sync.RWMutex), deferredSync: deferredSync, fsStats: counting, compactionPacing: pacing}
+	s.mutationProofScopeTTL = proofTTL
+	s.initReadContexts()
 	s.readDone = make(chan struct{})
 	s.maintenanceWait = options.MaintenanceWait
 	s.maintenanceCtx, s.maintenanceStop = context.WithCancel(context.Background())
@@ -560,7 +592,7 @@ func Open(dir string, options Options) (*Store, error) {
 	s.referenceFormat.Store(format >= 12)
 	s.compactionWorkers.Store(int64(max(1, options.CompactionWorkers)))
 	s.blockLoadSlots = fifo.NewSemaphore(blockLoadConcurrency(options.BlockLoadConcurrency))
-	opts := &pebble.Options{MemTableSize: options.MemTableSize, Comparer: storeComparer, Merger: chunkMerger, FS: fs,
+	opts := &pebble.Options{ReadOnly: options.ReadOnly, DisableAutomaticCompactions: options.ReadOnly, MemTableSize: options.MemTableSize, Comparer: storeComparer, Merger: chunkMerger, FS: fs,
 		LoadBlockSema:            s.blockLoadSlots,
 		MaxConcurrentCompactions: func() int { return int(s.compactionWorkers.Load()) },
 		EventListener:            &pebble.EventListener{WriteStallBegin: s.writeStallBegin, WriteStallEnd: s.writeStallEnd, TableCreated: pacing.tableCreated},
@@ -651,9 +683,20 @@ func Open(dir string, options Options) (*Store, error) {
 	}
 	opts.WALDir = walDirOption(dir, walDir)
 	opened := time.Now()
-	if err := moveWAL(fs, dir, walDir, opts); err != nil {
-		unrefCaches(s)
-		return nil, fmt.Errorf("move chunk store WAL: %w", err)
+	if options.ReadOnly {
+		// Replay the recorded WAL in memory. A read-only open never relocates it.
+		recorded, err := readWALDir(fs, dir)
+		if err != nil {
+			unrefCaches(s)
+			return nil, err
+		}
+		opts.WALDir = walDirOption(dir, recorded)
+	}
+	if !options.ReadOnly {
+		if err := moveWAL(fs, dir, walDir, opts); err != nil {
+			unrefCaches(s)
+			return nil, fmt.Errorf("move chunk store WAL: %w", err)
+		}
 	}
 	s.openTimings.MoveWAL = time.Since(opened)
 	opened = time.Now()
@@ -670,7 +713,7 @@ func Open(dir string, options Options) (*Store, error) {
 		}
 		return nil, fmt.Errorf("open chunk store: %w", err)
 	}
-	if upgradeMarker {
+	if upgradeMarker && !options.ReadOnly {
 		if err := replaceFormatMarker(fs, dir, formatMarkerTimeBuckets); err != nil {
 			closeErr := db.Close()
 			unrefCaches(s)
@@ -678,11 +721,24 @@ func Open(dir string, options Options) (*Store, error) {
 		}
 	}
 	s.db, s.dir, s.fs, s.pebbleOptions = db, dir, fs, opts.Clone().EnsureDefaults()
+	if options.ReadOnly {
+		s.incrementalSource = options.IncrementalSource
+		// Sidecar readiness loading can create a durable readiness stamp.
+		// Fetch and catalog reads do not need that maintenance inventory.
+		s.sidecars.readyCh = make(chan struct{})
+		s.invalidateReadCache()
+		return s, nil
+	}
 	if options.MetadataCacheCheckpoint && s.stateCache != nil {
 		s.checkpoint.lazy = options.MetadataCacheCheckpointLazy
 		if err := s.openMetadataCheckpoint(); err != nil {
 			return nil, s.openFailure(db, err)
 		}
+	}
+	// Consume the metadata checkpoint before publishing the process marker: the
+	// marker changes Pebble sequence without changing any metric.
+	if err := s.openProofLineage(); err != nil {
+		return nil, s.openFailure(db, fmt.Errorf("open proof lineage: %w", err))
 	}
 	s.startSnapshotRelease()
 	s.startWALSyncer()
@@ -691,6 +747,9 @@ func Open(dir string, options Options) (*Store, error) {
 	}
 	if err := s.loadSidecars(); err != nil {
 		return nil, s.openFailure(db, fmt.Errorf("load sidecar catalog: %w", err))
+	}
+	if err := s.recoverTransferTables(); err != nil {
+		return nil, s.openFailure(db, fmt.Errorf("recover transfer tables: %w", err))
 	}
 	if err := s.recoverNative(); err != nil {
 		return nil, s.openFailure(db, fmt.Errorf("recover native bulk: %w", err))
@@ -913,7 +972,7 @@ func checkFormatForContinuation(fs vfs.FS, dir string, options Options) (int, bo
 				return 0, false, false, fmt.Errorf("%w: continuation codec lacks v12 reference reader", ErrFormat)
 			}
 		}
-		if format == 6 && options.TimeBuckets {
+		if format == 6 && options.TimeBuckets && !options.ReadOnly {
 			// v6 data stays readable; only new blocks use the v7 layout. Open
 			// replaces the marker after Pebble opens.
 			return 7, false, true, nil
@@ -1162,6 +1221,13 @@ func (s *Store) close(forExit bool) error {
 		close(s.readDone)
 	}
 	s.readMu.Unlock()
+	if s.readOnly {
+		s.maintenanceStop()
+		<-s.readDone
+		err := s.db.Close()
+		unrefCaches(s)
+		return err
+	}
 	// Refuse new owner operations and cancel every admitted caller before any
 	// joins. Cancellation reaches each span's admission check synchronously.
 	s.explicitMaintenance.cancel()
@@ -1213,6 +1279,7 @@ func (s *Store) close(forExit bool) error {
 	<-s.readDone
 	// Writers must be stopped before Close. Pebble flushes and syncs the WAL
 	// on close, including mutations made after the final periodic sync.
+	lineageErr := s.sealProofLineage()
 	var err error
 	if forExit {
 		err = s.db.CloseForExit()
@@ -1234,23 +1301,36 @@ func (s *Store) close(forExit bool) error {
 	if s.rangeDelCache != nil {
 		s.rangeDelCache.Unref()
 	}
-	return errors.Join(err, coldPackErr)
+	return errors.Join(err, coldPackErr, lineageErr)
 }
 
 // Sync makes completed mutations durable without flushing the memtables.
 // Recovery sources may be retired only after this boundary, even when ordinary
 // mutations use periodic WAL syncing.
-func (s *Store) Sync() error { return s.syncWAL() }
+func (s *Store) Sync() error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
+	return s.syncWAL()
+}
 
 // Flush writes the memtables at full speed: its caller waits for them.
 func (s *Store) Flush() error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	s.compactionControl.urgentFlush(1)
 	defer s.compactionControl.urgentFlush(-1)
 	return s.db.Flush()
 }
 
 // AsyncFlush starts a flush nobody waits for, which flush pacing may spread.
-func (s *Store) AsyncFlush() (<-chan struct{}, error) { return s.db.AsyncFlush() }
+func (s *Store) AsyncFlush() (<-chan struct{}, error) {
+	if s.readOnly {
+		return nil, ErrReadOnly
+	}
+	return s.db.AsyncFlush()
+}
 func (s *Store) Compact() error {
 	// Explicit/offline compactions share the close lifetime. Close
 	// must not race a caller admitting its next file span after cancellation.
@@ -1274,6 +1354,7 @@ type CompactionKinds struct {
 }
 
 type Stats struct {
+	Proof                                                   ProofStats
 	BlockLoadCapacity, BlockLoadsInProgress, BlockLoadWaits int64
 	ReadCapacity, ReadsInProgress, ReadsQueued              int64
 
@@ -1420,6 +1501,7 @@ func (s *Store) statsFrom(m *pebble.Metrics, pacing compactionPacingStats, cold 
 	stats.IngestTables, stats.IngestEntries, stats.IngestBytes = s.ingestStats.tables.Load(), s.ingestStats.entries.Load(), s.ingestStats.bytes.Load()
 	stats.IngestL0Bytes, stats.IngestMemtableOverlaps = s.ingestStats.l0Bytes.Load(), s.ingestStats.memtableOverlaps.Load()
 	stats.TransferBatchCommits, stats.TransferBatchEntries, stats.TransferBatchBytes = s.transferBatchStats.commits.Load(), s.transferBatchStats.entries.Load(), s.transferBatchStats.bytes.Load()
+	stats.Proof = s.ProofStats()
 	stats.TransferMergeAppended, stats.TransferMergeAppendedClassic, stats.TransferMergeFallbacks = s.transferMergeStats.snapshot()
 	stats.ContinuationRangeDeletes = continuationRangeDeletes.Load()
 	stats.CompactionKinds = CompactionKinds{Default: uint64(m.Compact.DefaultCount), DeleteOnly: uint64(m.Compact.DeleteOnlyCount), ElisionOnly: uint64(m.Compact.ElisionOnlyCount),
@@ -1518,9 +1600,17 @@ func (s *Store) SetReadConcurrency(limit int) error {
 
 func blockLoadConcurrency(limit int) int64 {
 	if limit == 0 {
-		return maxConcurrentBlockLoads
+		// Slots cover checksum, decompression and cache insertion as well as
+		// disk reads. Scale CPU work with available execution threads, while
+		// bounding cold-block allocations on both small and very large hosts.
+		return int64(min(256, max(16, runtime.GOMAXPROCS(0))))
 	}
 	return int64(limit)
+}
+
+// BlockLoadConcurrency returns the effective store-wide block load budget.
+func (s *Store) BlockLoadConcurrency() int64 {
+	return s.blockLoadSlots.Stats().Capacity
 }
 
 // SetBlockLoadConcurrency resizes the existing admission gate. In-flight loads
@@ -1587,6 +1677,9 @@ func (s *Store) metricStripe(name string) uint64 {
 }
 
 func (s *Store) commit(batch *pebble.Batch) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	if err := batch.Commit(s.writeOptions); err != nil {
 		return err
 	}
@@ -1653,6 +1746,9 @@ func revisionKey(m Metadata) []byte {
 }
 
 func (s *Store) Create(ctx context.Context, config MetricConfig) (Metadata, error) {
+	if s.readOnly {
+		return Metadata{}, ErrReadOnly
+	}
 	if err := s.fileOwnershipError(); err != nil {
 		return Metadata{}, err
 	}

@@ -38,6 +38,9 @@ type nativeCombinePiece struct {
 	Deferred bool
 	Skipped  *NativeSkip `json:",omitempty"`
 	InPlace  bool        `json:",omitempty"`
+	// Retired records that Old was retired before the final receipt, by an
+	// abandoned or retained oversized combine. Retiring it again is a no-op.
+	Retired bool `json:",omitempty"`
 }
 
 type nativeCombinePrepared struct {
@@ -642,6 +645,7 @@ func (s *Store) publishNativeCombineName(ctx context.Context, identity string, p
 	// exceptional absent name; present names still combine without a cache gate.
 	if p.Old.ID == 0 && s.pendingTransfer(p.Meta.Name) {
 		p.Deferred = true
+		p.Skipped = &NativeSkip{Ordinal: p.Position, Name: p.Meta.Name, Reason: "target catalog absent with pending writes"}
 		data, err = json.Marshal(p.nativeCombinePiece)
 		if err != nil {
 			return false, err
@@ -682,7 +686,7 @@ func (s *Store) publishNativeCombineName(ctx context.Context, identity string, p
 		return false, err
 	}
 	held = time.Since(locked)
-	unlock = s.releaseImportStripes([]string{p.Meta.Name}, nil, unlock)
+	unlock = s.releaseImportStripes([]string{p.Meta.Name}, nil)
 	if s.transferCommitTestHook != nil {
 		s.transferCommitTestHook()
 	}

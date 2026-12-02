@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -195,6 +196,8 @@ func TestSharedStorageConfigRejectsUnsupportedPolicies(t *testing.T) {
 		{"invalid compaction rate", func(c *Config) { c.Whisper.StoreCompactionRate = -2 }},
 		{"low compaction headroom", func(c *Config) { c.Whisper.StoreCompactionHeadroom = 0.5 }},
 		{"high compaction headroom", func(c *Config) { c.Whisper.StoreCompactionHeadroom = 4.5 }},
+		{"missing proof TTL", func(c *Config) { c.Whisper.MutationProofScopeTTL = nil }},
+		{"negative proof TTL", func(c *Config) { c.Whisper.MutationProofScopeTTL = &Duration{-time.Second} }},
 		{"missing compaction warmup", func(c *Config) { c.Whisper.StoreCompactionWarmup = nil }},
 		{"negative compaction warmup", func(c *Config) { c.Whisper.StoreCompactionWarmup = &Duration{-time.Second} }},
 		{"long compaction warmup", func(c *Config) { c.Whisper.StoreCompactionWarmup = &Duration{25 * time.Hour} }},
@@ -476,6 +479,17 @@ func TestReloadTunesCompactionWorkersAndRelayoutRate(t *testing.T) {
 	if got := store.RelayoutStats(); got.MinFreeBytes != 300<<30 || got.MaxCompactionDebt != 16<<30 || got.ReclaimBytes != 64<<30 {
 		t.Fatalf("reloaded relayout limits: %+v", got)
 	}
+	// Resetting the override recomputes the budget after max-cpu is applied.
+	next.Whisper.StoreBlockLoadConcurrency = 0
+	next.Common.MaxCPU = 48
+	writeSharedConfig(t, path, &next)
+	if err := app.ReloadConfig(); err != nil {
+		t.Fatal(err)
+	}
+	if app.MetricStore != store || store.BlockLoadConcurrency() != 48 || runtime.GOMAXPROCS(0) != 48 {
+		t.Fatalf("automatic reload: capacity=%d CPUs=%d", store.BlockLoadConcurrency(), runtime.GOMAXPROCS(0))
+	}
+
 	off := next
 	off.Whisper.StoreTimeBucketsRelayoutRate = 0
 	if !storageSettingsChanged(&next, &off) {
@@ -489,6 +503,9 @@ func TestReloadTunesCompactionWorkersAndRelayoutRate(t *testing.T) {
 }
 
 func TestReloadCompactionRate(t *testing.T) {
+	if isolatedTestProcess(t) {
+		return
+	}
 	path, cfg := incrementalAppFixture(t)
 	writeSharedConfig(t, path, cfg)
 	app := startIncrementalApp(t, path)
@@ -520,6 +537,9 @@ func TestReloadCompactionRate(t *testing.T) {
 }
 
 func TestReloadCompactionHeadroomAndWarmup(t *testing.T) {
+	if isolatedTestProcess(t) {
+		return
+	}
 	path, cfg := incrementalAppFixture(t)
 	cfg.Whisper.StoreCompactionRate = -1
 	cfg.Whisper.StoreCompactionHeadroom = 1.25
@@ -554,6 +574,9 @@ func TestReloadCompactionHeadroomAndWarmup(t *testing.T) {
 }
 
 func TestReloadFlushRate(t *testing.T) {
+	if isolatedTestProcess(t) {
+		return
+	}
 	path, cfg := incrementalAppFixture(t)
 	cfg.Whisper.StoreFlushRate = 4 << 20
 	writeSharedConfig(t, path, cfg)
@@ -588,6 +611,9 @@ func TestReloadFlushRate(t *testing.T) {
 }
 
 func TestAutomaticCompactionPacingMigration(t *testing.T) {
+	if isolatedTestProcess(t) {
+		return
+	}
 	path, cfg := incrementalAppFixture(t)
 	cfg.Whisper.StoreCompactionRate = -1
 	writeSharedConfig(t, path, cfg)
@@ -662,5 +688,29 @@ func TestDumpStopFlushesSharedStoreEarly(t *testing.T) {
 	}
 	if stats := db.Stats(); stats.WALBytes > 1<<20 {
 		t.Fatal("successor replays a WAL", stats.WALBytes)
+	}
+}
+
+func TestMutationProofScopeTTLConfig(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", 72 * time.Hour}, {`mutation-proof-scope-ttl = "0s"`, 0}, {`mutation-proof-scope-ttl = "12h"`, 12 * time.Hour},
+	} {
+		cfg := NewConfig()
+		if _, err := toml.Decode("[whisper]\n"+tc.value, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Whisper.MutationProofScopeTTL.Value() != tc.want {
+			t.Fatal(cfg.Whisper.MutationProofScopeTTL)
+		}
+		next := NewConfig()
+		next.Whisper.StorageBackend = "pebble-chunk"
+		cfg.Whisper.StorageBackend = "pebble-chunk"
+		next.Whisper.MutationProofScopeTTL = &Duration{tc.want + time.Second}
+		if !storageSettingsChanged(cfg, next) {
+			t.Fatal("TTL change did not require reopen")
+		}
 	}
 }

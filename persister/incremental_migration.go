@@ -58,8 +58,19 @@ func (p *Whisper) SetIncrementalMigrationComplete() {
 	// A writer may already have selected an original under its stripe. Drain
 	// those writes before publishing completion; subsequent routes use the store.
 	for i := range p.storeMutex {
-		p.storeMutex[i].Lock()
-		p.storeMutex[i].Unlock()
+		for {
+			p.storeMutex[i].Lock()
+			var pending chan struct{}
+			for _, done := range p.storePending[i] {
+				pending = done
+				break
+			}
+			p.storeMutex[i].Unlock()
+			if pending == nil {
+				break
+			}
+			<-pending
+		}
 	}
 }
 
@@ -72,16 +83,26 @@ func (p *Whisper) SetIncrementalMigration(db IncrementalMetricStore, scratch str
 		return nil
 	}
 	scratch = filepath.Join(scratch, ".incremental-capture")
-	// OOO snapshots create and remove a private directory per conversion.
-	// Give them independent parents instead of serializing on one directory.
-	// Store startup recursively removes this disposable tree.
-	for i := range incrementalCaptureShards {
-		if err := os.MkdirAll(filepath.Join(scratch, fmt.Sprintf("%02x", i)), 0750); err != nil {
-			return err
-		}
+	// Validate the private root at startup. Prepare each stable shard parent
+	// only when a conversion first needs it, rather than spending readiness on
+	// 256 mkdirs even for an empty or already-owned source tree.
+	if err := os.MkdirAll(scratch, 0750); err != nil {
+		return err
 	}
+	p.incrementalCapture = [incrementalCaptureShards]sync.Once{}
+	p.incrementalCaptureErrors = [incrementalCaptureShards]error{}
 	p.incrementalStore, p.incrementalScratch = db, scratch
 	return nil
+}
+
+// A shard is never removed while the persister runs. Concurrent conversions
+// share its initialization, then create private snapshots below that parent.
+func (p *Whisper) incrementalCaptureDir(shard uint64) (string, error) {
+	path := filepath.Join(p.incrementalScratch, fmt.Sprintf("%02x", shard))
+	p.incrementalCapture[shard].Do(func() {
+		p.incrementalCaptureErrors[shard] = os.MkdirAll(path, 0750)
+	})
+	return path, p.incrementalCaptureErrors[shard]
 }
 
 // Called under the ordinary per-metric writer lock, before popping cache data.
@@ -174,8 +195,25 @@ func canonicalMetricPath(root, path, metric string) bool {
 }
 
 func (p *Whisper) lockMetricContext(ctx context.Context, name string) (func(), error) {
-	mutex := &p.storeMutex[storeMutexIndex(name)]
-	for !mutex.TryLock() {
+	for {
+		mutex := &p.storeMutex[storeMutexIndex(name)]
+		if mutex.TryLock() {
+			pending := p.storePending[storeMutexIndex(name)][name]
+			if pending == nil {
+				if err := ctx.Err(); err != nil {
+					mutex.Unlock()
+					return nil, err
+				}
+				return p.reserveStoreMetricsLocked([]string{name}, []uint64{storeMutexIndex(name)}), nil
+			}
+			mutex.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-pending:
+			}
+			continue
+		}
 		timer := time.NewTimer(10 * time.Millisecond)
 		select {
 		case <-ctx.Done():
@@ -184,11 +222,6 @@ func (p *Whisper) lockMetricContext(ctx context.Context, name string) (func(), e
 		case <-timer.C:
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		mutex.Unlock()
-		return nil, err
-	}
-	return mutex.Unlock, nil
 }
 
 // FileConversion reports physical bytes unlinked, not a promised reduction in
@@ -274,7 +307,10 @@ func (p *Whisper) convertFile(ctx context.Context, metric string, fault func(str
 		} else {
 			sourceActivity = info.ModTime()
 		}
-		scratch := filepath.Join(p.incrementalScratch, fmt.Sprintf("%02x", helper.HashString(metric)%incrementalCaptureShards))
+		scratch, err := p.incrementalCaptureDir(helper.HashString(metric) % incrementalCaptureShards)
+		if err != nil {
+			return result, err
+		}
 		ctx = whisperio.WithConversionSource(ctx)
 		snapshot, err := whisperio.ReadSnapshotIn(ctx, metric, path, scratch)
 		if err != nil {

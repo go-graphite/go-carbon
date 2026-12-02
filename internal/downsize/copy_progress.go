@@ -2,6 +2,7 @@ package downsize
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,19 +19,31 @@ import (
 // copyProgress tracks what a long copy is doing for the periodic progress
 // line and the stall watchdog. All methods are nil-safe.
 type copyProgress struct {
-	restartWaiting atomic.Int64
-	mu             sync.Mutex
-	waiting        map[string]time.Time // host -> not answering since
-	lastSuccess    time.Time
-	retries        atomic.Int64
-	inFlight       atomic.Int64
-	total          atomic.Int64 // names this run will copy; -1 until counted
+	now              func() time.Time // immutable after construction
+	restartWaiting   atomic.Int64
+	mu               sync.Mutex
+	waiting          map[string]time.Time // host -> not answering since
+	lastSuccess      time.Time
+	retries          atomic.Int64
+	inFlight         atomic.Int64
+	total            atomic.Int64 // cumulative names, including completed receipts; -1 until counted
+	completedAtStart int64        // immutable after opening the journal, before workers start
 }
 
 func newCopyProgress() *copyProgress {
-	p := &copyProgress{waiting: map[string]time.Time{}, lastSuccess: time.Now()}
+	p := &copyProgress{waiting: map[string]time.Time{}, now: time.Now, lastSuccess: time.Now()}
 	p.total.Store(-1)
 	return p
+}
+
+// Retain a previously counted denominator while the catalog is counted again.
+// The journal cursor is authoritative even for older remaining-only snapshots.
+func (p *copyProgress) resume(state string, completed int64) {
+	p.completedAtStart = completed
+	var previous progressSnapshot
+	if data, err := os.ReadFile(state + ".progress.json"); err == nil && json.Unmarshal(data, &previous) == nil {
+		p.total.Store(max(completed, previous.Total))
+	}
 }
 
 func (p *copyProgress) down(host string) {
@@ -40,7 +53,7 @@ func (p *copyProgress) down(host string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, ok := p.waiting[host]; !ok {
-		p.waiting[host] = time.Now()
+		p.waiting[host] = p.now()
 	}
 }
 
@@ -66,7 +79,7 @@ func (p *copyProgress) success() {
 		return
 	}
 	p.mu.Lock()
-	p.lastSuccess = time.Now()
+	p.lastSuccess = p.now()
 	p.mu.Unlock()
 }
 
@@ -96,9 +109,9 @@ func (p *copyProgress) stuck() time.Duration {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.restartWaiting.Load() > 0 || len(p.waiting) > 0 || p.inFlight.Load() == 0 {
-		p.lastSuccess = time.Now()
+		p.lastSuccess = p.now()
 	}
-	return time.Since(p.lastSuccess)
+	return p.now().Sub(p.lastSuccess)
 }
 
 type copySkip struct {
@@ -198,10 +211,10 @@ func (c *planFreeCopier) writeSkipped() (string, error) {
 	return path, os.WriteFile(path, []byte(b.String()), 0o644)
 }
 
-// countTotal counts the names this run will copy (owned, not yet journaled)
-// with a second pass over each name stream, so progress can show an ETA.
+// countTotal adds the remaining owned names to the durable starting cursor.
+// Newly appended receipts are already included in that remaining-name pass.
 func (c *planFreeCopier) countTotal(ctx context.Context, owner func(string) bool) {
-	var total int64
+	total := c.progress.completedAtStart
 	for _, from := range c.o.froms {
 		next, closeNames, err := c.nameSource(ctx, from)
 		if err != nil {
@@ -245,6 +258,7 @@ func (c *planFreeCopier) report(ctx context.Context, stall func(error)) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	lastAt, lastCopied, lastBytes, lastRetries, last429 := c.started, int64(0), int64(0), int64(0), int64(0)
+	var lastTarget429 copyBackpressure
 	for {
 		select {
 		case <-ctx.Done():
@@ -253,17 +267,22 @@ func (c *planFreeCopier) report(ctx context.Context, stall func(error)) {
 		}
 		now := time.Now()
 		copied, bytes := c.stats.copied.Load(), c.stats.bytes.Load()
-		retries, backpressure := c.progress.retries.Load(), c.m.backpressure.Load()
+		retries := c.progress.retries.Load()
+		backpressure, target429 := c.m.backpressureSnapshot(c.o.to)
+		targetDelta := target429.since(lastTarget429)
 		seconds := now.Sub(lastAt).Seconds()
 		rate := float64(copied-lastCopied) / seconds
 		mbps := float64(bytes-lastBytes) / seconds / 1e6
 		skipped := c.skippedCount()
-		done := copied + int64(skipped)
-		total := c.progress.total.Load()
+		snapshot := c.progressSnapshot()
+		done, total := snapshot.Done, c.progress.total.Load()
+		if total >= 0 {
+			total = snapshot.Total
+		}
 		busy := c.progress.inFlight.Load()
 		waits := c.progress.waits(roles)
 		fields := map[string]any{"copied": copied, "skipped": skipped, "done": done, "names_per_second": rate, "mb_per_second": mbps,
-			"avg_names_per_second": float64(copied) / now.Sub(c.started).Seconds(), "retries": retries - lastRetries, "target_429s": backpressure - last429,
+			"avg_names_per_second": float64(copied) / now.Sub(c.started).Seconds(), "retries": retries - lastRetries, "http_429s": backpressure - last429, "target_429s": targetDelta.total(), "source_429s": backpressure - last429 - targetDelta.total(), "target_429_reasons": targetDelta.reasons(),
 			"streams_busy": busy, "streams": c.o.streams, "waiting": waits, "elapsed": now.Sub(c.started).Round(time.Second).String()}
 		eta := "unknown"
 		totalText := "?"
@@ -285,14 +304,20 @@ func (c *planFreeCopier) report(ctx context.Context, stall func(error)) {
 			fields["target_l0_sublevels"], fields["target_compaction_debt_bytes"], fields["target_write_stall"] = target.L0Sublevels, target.CompactionDebt, target.WriteStallActive
 		}
 		limiter := "headroom"
+		cacheGuard, paused := c.o.rate.limiter()
+		if paused {
+			// A deliberate cache pause is not a stall.
+			c.progress.success()
+		}
 		switch {
+		case cacheGuard != "":
+			limiter = cacheGuard
 		case len(waits) > 0:
 			limiter = waits[0]
+		case targetDelta.total() > 0:
+			limiter = targetDelta.limiter()
 		case backpressure > last429:
-			limiter = "target 429 backpressure (storage guard)"
-			if statusErr == nil {
-				limiter = fmt.Sprintf("target 429 backpressure (debt %.1f GB, L0 %d, write stall %v)", float64(target.CompactionDebt)/1e9, target.L0Sublevels, target.WriteStallActive)
-			}
+			limiter = "source HTTP 429 backpressure"
 		case retries > lastRetries:
 			limiter = "transient errors, retrying"
 		case busy >= int64(c.o.streams):
@@ -304,6 +329,7 @@ func (c *planFreeCopier) report(ctx context.Context, stall func(error)) {
 		fields["line"] = fmt.Sprintf("%d/%s names, %.0f names/s, %.1f MB/s, ETA %s, limiter: %s, retries %d, skipped %d", done, totalText, rate, mbps, eta, limiter, retries-lastRetries, skipped)
 		event("progress", fields)
 		lastAt, lastCopied, lastBytes, lastRetries, last429 = now, copied, bytes, retries, backpressure
+		lastTarget429 = target429
 		if stuck := c.progress.stuck(); stuck >= c.o.stallTimeout {
 			event("copy_stalled", map[string]any{"level": "error", "stuck_seconds": stuck.Seconds(), "stall_timeout": c.o.stallTimeout.String(), "streams_busy": busy, "note": "no batch succeeded while every source and the target answered"})
 			stall(fmt.Errorf("%w: no batch succeeded for %s with every host up (--stall-timeout %s)", errCopyStall, stuck.Round(time.Second), c.o.stallTimeout))

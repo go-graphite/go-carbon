@@ -64,11 +64,13 @@ func (c *writeChunk) mergeDelta() chunk {
 }
 
 type chunkWriter struct {
+	mutationRanges         []MutationRange
 	store                  *Store
 	metadata               Metadata
 	chunks                 map[chunkAddress]*writeChunk
 	materialized, operands uint64
 	dirty                  bool
+	protectFutureSlots     bool
 }
 
 var chunkWriters = sync.Pool{New: func() any { return new(chunkWriter) }}
@@ -94,8 +96,9 @@ func (w *chunkWriter) release() {
 	} else {
 		clear(w.chunks)
 	}
+	w.mutationRanges = w.mutationRanges[:0]
 	w.store, w.metadata = nil, Metadata{}
-	w.materialized, w.operands, w.dirty = 0, 0, false
+	w.materialized, w.operands, w.dirty, w.protectFutureSlots = 0, 0, false, false
 	chunkWriters.Put(w)
 }
 func (w *chunkWriter) load(archive, slot int) (*writeChunk, error) {
@@ -133,6 +136,26 @@ func (w *chunkWriter) setPoint(archive, timestamp int, value float64) error {
 	}
 	p := Point{Timestamp: int64(timestamp), Value: value}
 	chunkSlot := slot % chunkSlots
+	// Direct archive imports/repairs protect currently retained owners.
+	// Automatic writes follow classic UpdateMany's circular overwrite order,
+	// including accepted future points.
+	now := int64(0)
+	if w.protectFutureSlots && w.store != nil && w.store.now != nil {
+		now = w.store.now().Unix()
+	}
+	if now > 0 && c.current.has(chunkSlot) && p.Timestamp > now &&
+		!PreferArchiveTimestamp(p.Timestamp, c.current.Points[chunkSlot].Timestamp, r, now) {
+		return nil
+	}
+	if c.current.has(chunkSlot) {
+		old := c.current.Points[chunkSlot]
+		if old.Timestamp != p.Timestamp || math.Float64bits(old.Value) != math.Float64bits(p.Value) {
+			w.recordMutation(archive, old.Timestamp, r.Step)
+			w.recordMutation(archive, p.Timestamp, r.Step)
+		}
+	} else {
+		w.recordMutation(archive, p.Timestamp, r.Step)
+	}
 	c.current.set(chunkSlot, p)
 	c.changed[chunkSlot/64] |= uint64(1) << uint(chunkSlot%64)
 	c.dirty = true
@@ -261,4 +284,10 @@ func applyEpochZeroSentinel(reader pebble.Reader, m Metadata, archive, from, ste
 		values[-from/step] = 0
 	}
 	return nil
+}
+
+func (w *chunkWriter) recordMutation(archive int, ts int64, _ int) {
+	if len(w.mutationRanges) <= mutationRangeLimit {
+		w.mutationRanges = append(w.mutationRanges, MutationRange{archive, ts, ts + 1})
+	}
 }

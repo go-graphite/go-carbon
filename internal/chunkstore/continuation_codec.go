@@ -48,17 +48,18 @@ func (s *Store) updateContinuation(ctx context.Context, m Metadata, input []Poin
 	return s.updateContinuationFrom(ctx, m, nil, false, input, retention, maintenance)
 }
 
-// updateContinuationFrom updates m, whose stripe the caller holds in a
-// mutation. With cache, it starts from m's cached state (nil when unknown) and
-// records the state it commits; the caller must commit nothing else in that
-// mutation.
+// updateContinuationFrom updates m, whose name the caller owns through a
+// mutation stripe or reservation. With cache, it starts from m's cached state
+// (nil when unknown) and records the state it commits; the caller must commit
+// nothing else in that mutation.
 func (s *Store) updateContinuationFrom(ctx context.Context, m Metadata, state *metricState, cache bool, input []Point, retention int, maintenance *ContinuationMaintenance) error {
 	if s.continuation == nil {
 		return ErrFormat
 	}
 	batch := s.db.NewIndexedBatch()
 	defer batch.Close()
-	m, view, sidecar, changed, err := s.prepareContinuationUpdate(ctx, batch, m, state, cache, input, retention, maintenance)
+	var expiry proofExpiry
+	m, view, sidecar, changed, err := s.prepareContinuationUpdate(ctx, batch, m, state, cache, input, retention, maintenance, &expiry)
 	if err != nil {
 		return err
 	}
@@ -68,6 +69,8 @@ func (s *Store) updateContinuationFrom(ctx context.Context, m Metadata, state *m
 			return err
 		}
 	}
+	s.recordProofExpiry(expiry)
+	stagetime.FromContext(ctx).Enter(stagetime.Publish)
 	if cache {
 		s.installState(view, m)
 	}
@@ -75,9 +78,22 @@ func (s *Store) updateContinuationFrom(ctx context.Context, m Metadata, state *m
 }
 
 // prepareContinuationUpdate stages one metric without publishing its cache
-// state. The caller holds its stripe until the enclosing batch commits.
-func (s *Store) prepareContinuationUpdate(ctx context.Context, batch *pebble.Batch, m Metadata, state *metricState, cache bool, input []Point, retention int, maintenance *ContinuationMaintenance) (Metadata, *stateView, *SidecarSummary, bool, error) {
+// state. The caller reserves its name until the enclosing batch commits.
+func (s *Store) prepareContinuationUpdate(ctx context.Context, batch *pebble.Batch, m Metadata, state *metricState, cache bool, input []Point, retention int, maintenance *ContinuationMaintenance, expiry *proofExpiry) (Metadata, *stateView, *SidecarSummary, bool, error) {
 	io := s.newContinuationIO(ctx, batch, batch, m)
+	history, err := readMutationHistory(batch, m)
+	if err != nil {
+		return m, nil, nil, false, err
+	}
+	history, historyChanged, err := s.expireMutationScopes(batch, m, history, expiry)
+	if err != nil {
+		return m, nil, nil, false, err
+	}
+	io.mutationTracked = history.Version == 1
+	s.recordProofWrite(io.mutationTracked)
+	for _, scope := range history.Scopes {
+		io.mutationWindows = append(io.mutationWindows, MutationRange{From: scope.From, Until: scope.Until})
+	}
 	io.indexRevision = m.Revision + 1
 	if cache {
 		io.state = s.newStateView(state, m)
@@ -96,13 +112,16 @@ func (s *Store) prepareContinuationUpdate(ctx context.Context, batch *pebble.Bat
 		if m.Revision == math.MaxUint64 {
 			return m, nil, nil, false, errors.New("metric revision exhausted")
 		}
+		if err := stageMutationHistoryFrom(batch, m, history, io.mutationRanges, io.mutationComplete); err != nil {
+			return m, nil, nil, false, err
+		}
 		m.Revision++
 		m.LastUpdate = s.nextActivity(m.LastUpdate)
 		if err := batch.Set(revisionKey(m), revisionBytes(m), nil); err != nil {
 			return m, nil, nil, false, err
 		}
 	}
-	return m, io.state, io.sidecar, io.changed, nil
+	return m, io.state, io.sidecar, io.changed || historyChanged, nil
 }
 
 func (s *Store) continuationSnapshot(ctx context.Context, reader pebble.Reader, m Metadata) (Snapshot, error) {

@@ -5,6 +5,7 @@ package buckyd
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +69,7 @@ type Config struct {
 	Nodes            []string `toml:"nodes"`
 	// TransferSources lists hosts, besides the ring nodes, that /v1/transfer/pull
 	// may fetch from, e.g. the members of another ring during a resize.
+	// Reloadable with SIGHUP.
 	TransferSources []string `toml:"transfer-sources"`
 	ReadMTime       bool     `toml:"mtime"`
 	Sparse          bool     `toml:"sparse"`
@@ -112,6 +114,7 @@ type ACL struct {
 }
 
 type Service struct {
+	proofEpoch             string // service lifetime: metadata proofs never cross restarts
 	nativeRejectedRequests atomic.Uint64
 	nativePullOnce         sync.Once
 	nativePullAdmission    chan struct{}
@@ -121,14 +124,15 @@ type Service struct {
 	nativeClosing          map[string]*nativeSourceSession
 	nativeSourceStopped    bool
 
-	config       Config
-	transferDebt atomic.Int64
-	store        *chunkstore.Store
-	whisperIO    *whisperio.Adapter
-	secret       []byte
-	authPending  atomic.Bool // no handler runs until secret is set; readiness scrapes never enter mu
-	server       *http.Server
-	listener     net.Listener
+	config          Config
+	transferSources atomic.Pointer[[]string]
+	transferDebt    atomic.Int64
+	store           *chunkstore.Store
+	whisperIO       *whisperio.Adapter
+	secret          []byte
+	authPending     atomic.Bool // no handler runs until secret is set; readiness scrapes never enter mu
+	server          *http.Server
+	listener        net.Listener
 	// transferActive counts admitted transfers against transferLimit, which
 	// SetMaxTransfers changes live (SIGHUP) without a restart.
 	transferActive, transferLimit atomic.Int64
@@ -139,6 +143,8 @@ type Service struct {
 	serveErr                      chan error
 	nodes                         []Node
 	onChange                      func()
+	onNativeImport                func(string)
+	expirationPolicy              func(string) (string, time.Duration, bool)
 	flushTransfer                 func(context.Context, []string) error
 	pyroscope                     *pyroscope.Profiler
 	pprofServer                   *http.Server
@@ -171,9 +177,10 @@ func New(config Config, metricStore *chunkstore.Store) (*Service, error) {
 	if err != nil && !waiting {
 		return nil, err
 	}
-	s := &Service{config: config, store: metricStore, whisperIO: whisperio.New(metricStore), secret: secret, maintenance: make(chan struct{}, config.MaxMaintenanceRequests), nodes: nodes}
+	s := &Service{proofEpoch: rand.Text(), config: config, store: metricStore, whisperIO: whisperio.New(metricStore), secret: secret, maintenance: make(chan struct{}, config.MaxMaintenanceRequests), nodes: nodes}
 	s.SetTransferMaxCompactionDebt(config.TransferMaxCompactionDebt)
 	s.SetMaxTransfers(config.MaxTransfers)
+	s.SetTransferSources(config.TransferSources)
 	s.authPending.Store(waiting)
 	return s, nil
 }
@@ -387,6 +394,15 @@ func (s *Service) SetOnChange(callback func()) {
 	s.onChange = callback
 }
 
+// SetOnNativeImport installs a callback for each committed name in a successful
+// native or legacy bulk import, including receipt retries. It queues names without
+// waiting for a catalog scan.
+func (s *Service) SetOnNativeImport(callback func(string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onNativeImport = callback
+}
+
 // SetStoreCopy attaches the App-owned checkpoint input boundary before Start.
 func (s *Service) SetStoreCopy(manager *storecopy.Manager) {
 	manager.SetMinimumFreeBytes(s.config.CopyMinFreeBytes)
@@ -442,6 +458,9 @@ func (s *Service) changed() {
 func (s *Service) CancelTransfers() {
 	s.mu.Lock()
 	s.stopped = true
+	if s.server != nil {
+		s.server.SetKeepAlivesEnabled(false)
+	}
 	if s.requestCancel != nil {
 		s.requestCancel()
 	}
@@ -549,20 +568,24 @@ func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", s.list)
 	mux.HandleFunc("/metrics/", s.metric)
+	mux.HandleFunc(deleteBatchEndpoint, s.deleteBatch)
 	mux.HandleFunc("/hashring", s.hashring)
 	mux.HandleFunc(storecopy.Endpoint, s.copyHandler)
 	mux.HandleFunc(storecopy.Endpoint+"/", s.copyHandler)
 	mux.HandleFunc("/v1/transfer/", s.bulk)
 	mux.HandleFunc("/v1/native/", s.native)
 	mux.HandleFunc("/v1/activity-backfill", s.activityBackfill)
+	mux.HandleFunc("/v1/expiration/evidence", s.expirationEvidence)
 	mux.HandleFunc("/v1/maintenance/archive-anchors", s.archiveAnchors)
 	mux.HandleFunc("/v1/maintenance/sidecars", s.sidecars)
+	mux.HandleFunc("/v1/maintenance/mutation-proofs", s.mutationProofs)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		phasecpu.Set(phasecpu.Buckyd)
 		defer phasecpu.Set(phasecpu.Other)
 		s.mu.Lock()
 		if s.stopped {
 			s.mu.Unlock()
+			w.Header().Set("Connection", "close")
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "buckyd is stopping; retry after restart", http.StatusServiceUnavailable)
 			return
@@ -623,6 +646,11 @@ func (s *Service) allowed(metric, op string, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	return claims.allows(metric, op)
+}
+
+// allows checks one metric against already verified claims.
+func (claims *ACL) allows(metric, op string) error {
 	ns := false
 	for _, pattern := range claims.Namespaces {
 		match, e := filepath.Match(pattern, metric)

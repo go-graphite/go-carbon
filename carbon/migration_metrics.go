@@ -25,18 +25,21 @@ type migrationCollector struct {
 var migrationSkippedDesc = prometheus.NewDesc("migration_metrics_skipped_total", "Scrapes skipped because application lifecycle or migration state was busy; other collectors remain available.", nil, nil)
 
 type metricSpec struct {
-	desc      *prometheus.Desc
-	kind      prometheus.ValueType
-	store     bool // reported only when a shared store is open
-	persister bool // reported only when a persister runs
-	migration bool // reported only while a migration run exists, including after it finished
-	cache     bool // reported only when the write cache exists
-	value     func(*migrationSnapshot) float64
+	desc           *prometheus.Desc
+	kind           prometheus.ValueType
+	store          bool // reported only when a shared store is open
+	persister      bool // reported only when a persister runs
+	backendWrites  bool // independent atomic backend counters, emitted before optional snapshots
+	migrationState bool // requires the migration phase/failure mutex
+	migration      bool // reported only while a migration run exists, including after it finished
+	cache          bool // reported only when the write cache exists
+	value          func(*migrationSnapshot) float64
 }
 
 type migrationSnapshot struct {
 	sidecars                              store.SidecarInventory
 	migration, running                    bool
+	migrationStateBusy                    bool
 	converted, points, reclaimed, resumed uint64
 	skipped                               uint64
 	inFlight, workers, maxWorkers         int
@@ -47,6 +50,7 @@ type migrationSnapshot struct {
 	persister                             bool
 	pebble, whisper                       persister.BackendWrites
 	transferRequeued                      map[string]uint64
+	batchFallbacks                        map[string]uint64
 	nameTooLongDropped, nativeRejected    uint64
 	committedPoints, writeDroppedPoints   uint64
 	store                                 bool
@@ -70,6 +74,7 @@ type migrationSnapshot struct {
 }
 
 type storeStatsView struct {
+	proof                                                                   store.ProofStats
 	blockLoadCapacity, blockLoadsInProgress, blockLoadWaits                 int64
 	readCapacity, readsInProgress, readsQueued                              int64
 	coldPack                                                                store.ColdPackStats
@@ -134,7 +139,7 @@ func importSidecarFoldCounts() []importFoldCount {
 
 var migrationMetricSpecs = func() []metricSpec {
 	spec := func(kind prometheus.ValueType, name, help string, v func(*migrationSnapshot) float64) metricSpec {
-		return metricSpec{desc: prometheus.NewDesc(name, help, nil, nil), kind: kind, store: strings.HasPrefix(name, "pebble_") || strings.HasPrefix(name, "store_") && !strings.HasPrefix(name, "store_migration_"), value: v}
+		return metricSpec{desc: prometheus.NewDesc(name, help, nil, nil), kind: kind, migrationState: name == "store_migration_running" || name == "store_migration_failed", store: strings.HasPrefix(name, "pebble_") || strings.HasPrefix(name, "store_") && !strings.HasPrefix(name, "store_migration_"), value: v}
 	}
 	counter := func(name, help string, v func(*migrationSnapshot) float64) metricSpec {
 		return spec(prometheus.CounterValue, name, help, v)
@@ -187,6 +192,14 @@ var migrationMetricSpecs = func() []metricSpec {
 		counter("pebble_transfer_batch_commits_total", "Imported transfers committed as one batch instead of ingested tables.", func(s *migrationSnapshot) float64 { return float64(s.stats.transferBatchCommits) }),
 		counter("pebble_transfer_batch_entries_total", "Metrics imported through batch-committed transfers.", func(s *migrationSnapshot) float64 { return float64(s.stats.transferBatchEntries) }),
 		counter("pebble_transfer_batch_bytes_total", "Bytes of batch-committed transfers.", func(s *migrationSnapshot) float64 { return float64(s.stats.transferBatchBytes) }),
+		counter("pebble_mutation_proof_tracked_writes_total", "Mutation proof tracked writes, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.TrackedWrites) }),
+		counter("pebble_mutation_proof_untracked_writes_total", "Mutation proof untracked writes, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.UntrackedWrites) }),
+		counter("pebble_mutation_proof_scopes_registered_total", "Mutation proof scopes registered, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.Registered) }),
+		counter("pebble_mutation_proof_scopes_released_total", "Mutation proof scopes released, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.Released) }),
+		counter("pebble_mutation_proof_scopes_expired_total", "Mutation proof scopes expired for idleness, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.ExpiredScopes) }),
+		counter("pebble_mutation_proof_histories_expired_total", "Mutation proof history keys deleted for idle expiry, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.ExpiredHistories) }),
+		counter("pebble_mutation_proof_resets_total", "Mutation proof resets, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.Resets) }),
+		counter("pebble_mutation_proof_release_errors_total", "Mutation proof release errors, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.Errors) }),
 		counter("pebble_transfer_merge_appended_total", "Imported names already on this store merged by appending its newer points to the copy, without re-encoding the copy's history.", func(s *migrationSnapshot) float64 { return float64(s.stats.transferMergeAppended) }),
 		counter("pebble_transfer_merge_appended_classic_total", "Of pebble_transfer_merge_appended_total, names merged into a classic (uncompressed) source or target by writing only the ring slots that differ.", func(s *migrationSnapshot) float64 { return float64(s.stats.transferMergeAppendedClassic) }),
 		counter("pebble_flush_bytes_total", "Bytes written by memtable flushes.", func(s *migrationSnapshot) float64 { return float64(s.stats.flushBytes) }),
@@ -253,10 +266,10 @@ var migrationMetricSpecs = func() []metricSpec {
 	} {
 		get := backend.get
 		specs = append(specs,
-			persisterSpec("persister_"+backend.name+"_updates_total", "Committed persister updates to the "+backend.name+" backend (Pebble store or original whisper files).", func(s *migrationSnapshot) float64 { return float64(get(s).Updates) }),
-			persisterSpec("persister_"+backend.name+"_points_total", "Points committed to the "+backend.name+" backend.", func(s *migrationSnapshot) float64 { return float64(get(s).Points) }),
-			persisterSpec("persister_"+backend.name+"_write_failures_total", "Failed persister updates to the "+backend.name+" backend.", func(s *migrationSnapshot) float64 { return float64(get(s).Failures) }),
-			persisterSpec("persister_"+backend.name+"_write_seconds_total", "Seconds spent in successful "+backend.name+" backend updates.", func(s *migrationSnapshot) float64 { return get(s).Seconds }),
+			backendWriteSpec("persister_"+backend.name+"_updates_total", "Committed persister updates to the "+backend.name+" backend (Pebble store or original whisper files).", func(s *migrationSnapshot) float64 { return float64(get(s).Updates) }),
+			backendWriteSpec("persister_"+backend.name+"_points_total", "Points committed to the "+backend.name+" backend.", func(s *migrationSnapshot) float64 { return float64(get(s).Points) }),
+			backendWriteSpec("persister_"+backend.name+"_write_failures_total", "Failed persister updates to the "+backend.name+" backend.", func(s *migrationSnapshot) float64 { return float64(get(s).Failures) }),
+			backendWriteSpec("persister_"+backend.name+"_write_seconds_total", "Seconds spent in successful "+backend.name+" backend updates.", func(s *migrationSnapshot) float64 { return get(s).Seconds }),
 		)
 	}
 	specs = append(specs,
@@ -269,6 +282,14 @@ var migrationMetricSpecs = func() []metricSpec {
 	for _, reason := range []string{"canceled", "deadline", "absent", "storage_error"} {
 		item := persisterSpec("persister_transfer_flush_requeued_total", "Transfer flush groups requeued after an error, once per group; storage_error also increments backend write failures.", func(s *migrationSnapshot) float64 { return float64(s.transferRequeued[reason]) })
 		item.desc = prometheus.NewDesc("persister_transfer_flush_requeued_total", "Transfer flush groups requeued after an error, once per group; storage_error also increments backend write failures.", nil, prometheus.Labels{"reason": reason})
+		specs = append(specs, item)
+	}
+
+	for _, reason := range []string{"import_pending", "absent", "format", "reanchor_deferred"} {
+		const name = "persister_shared_batch_fallbacks_total"
+		const help = "Shared batches requeued and retried individually for expected routing or deferral outcomes; excludes storage write failures."
+		item := persisterSpec(name, help, func(s *migrationSnapshot) float64 { return float64(s.batchFallbacks[reason]) })
+		item.desc = prometheus.NewDesc(name, help, nil, prometheus.Labels{"reason": reason})
 		specs = append(specs, item)
 	}
 	specs = append(specs,
@@ -343,7 +364,7 @@ var migrationMetricSpecs = func() []metricSpec {
 			value: func(s *migrationSnapshot) float64 { return float64(s.workingReserved) }},
 		metricSpec{desc: prometheus.NewDesc("cache_pending_checkpoint_unclaimed_metrics", "Saved metric names not yet loaded into cache.", nil, nil), kind: prometheus.GaugeValue, cache: true, value: func(s *migrationSnapshot) float64 { return float64(s.pendingRecovery.Unclaimed) }},
 		metricSpec{desc: prometheus.NewDesc("cache_pending_checkpoint_confirmations", "Claimed checkpoint batches awaiting persistence confirmation before source retirement.", nil, nil), kind: prometheus.GaugeValue, cache: true, value: func(s *migrationSnapshot) float64 { return float64(s.pendingRecovery.Confirmations) }},
-		metricSpec{desc: prometheus.NewDesc("cache_pending_checkpoint_urgent_confirmations", "Claimed checkpoint batches awaiting persistence confirmation before the first scan may open.", nil, nil), kind: prometheus.GaugeValue, cache: true, value: func(s *migrationSnapshot) float64 { return float64(s.pendingRecovery.Urgent) }},
+		metricSpec{desc: prometheus.NewDesc("cache_pending_checkpoint_urgent_confirmations", "Claimed checkpoint batches awaiting persistence confirmation without a startup spread deadline.", nil, nil), kind: prometheus.GaugeValue, cache: true, value: func(s *migrationSnapshot) float64 { return float64(s.pendingRecovery.Urgent) }},
 		metricSpec{desc: prometheus.NewDesc("cache_points", "Points held in the write cache.", nil, nil), kind: prometheus.GaugeValue, cache: true,
 			value: func(s *migrationSnapshot) float64 { return float64(s.cachePoints) }},
 		metricSpec{desc: prometheus.NewDesc("cache_realtime_index_pending", "Distinct names waiting for realtime index insertion, including the current batch.", nil, nil), kind: prometheus.GaugeValue, cache: true,
@@ -399,10 +420,10 @@ var storeRangeDeletesDesc = prometheus.NewDesc("store_range_deletes_total", "Peb
 // Persister stage timing: summed work per stage (stagetime), the update
 // duration histogram and the slowest update per scrape.
 var (
-	persisterStageSecondsDesc = prometheus.NewDesc("persister_stage_seconds_total", "Seconds persister updates spent in each stage, summed across workers (stages other than total are sampled and scaled).", []string{"stage"}, nil)
-	persisterStageCallsDesc   = prometheus.NewDesc("persister_stage_calls_total", "Calls of each persister update stage (stages other than total are sampled and scaled).", []string{"stage"}, nil)
-	persisterUpdateDesc       = prometheus.NewDesc("persister_update_duration_seconds", "Wall time of persister updates (metric writeouts).", nil, nil)
-	persisterUpdateMaxDesc    = prometheus.NewDesc("persister_update_seconds_max", "Slowest persister update since the previous scrape.", nil, nil)
+	persisterStageSecondsDesc = prometheus.NewDesc("persister_stage_seconds_total", "Seconds persister batches spent in each stage; total is their sum. Sampled and scaled across workers.", []string{"stage"}, nil)
+	persisterStageCallsDesc   = prometheus.NewDesc("persister_stage_calls_total", "Batch attempts for total; sampled and scaled batches visiting each exclusive stage otherwise.", []string{"stage"}, nil)
+	persisterUpdateDesc       = prometheus.NewDesc("persister_update_duration_seconds", "Wall time of persister batch attempts, including failures and no-work attempts.", nil, nil)
+	persisterUpdateMaxDesc    = prometheus.NewDesc("persister_update_seconds_max", "Slowest persister batch attempt since the previous scrape.", nil, nil)
 )
 
 // Write amplification differs by LSM level; these locate it.
@@ -426,6 +447,12 @@ func relayoutProgress(r store.RelayoutStats) float64 {
 
 func persisterSpec(name, help string, v func(*migrationSnapshot) float64) metricSpec {
 	return metricSpec{desc: prometheus.NewDesc(name, help, nil, nil), kind: prometheus.CounterValue, persister: true, value: v}
+}
+
+func backendWriteSpec(name, help string, v func(*migrationSnapshot) float64) metricSpec {
+	s := persisterSpec(name, help, v)
+	s.backendWrites = true
+	return s
 }
 
 var startupCaptureDescs = []*prometheus.Desc{
@@ -603,6 +630,12 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(migrationSkippedDesc, prometheus.CounterValue, float64(c.skipped.Load()))
 	}()
 	var s migrationSnapshot
+	var backendMetrics []prometheus.Metric
+	defer func() {
+		for _, metric := range backendMetrics {
+			ch <- metric
+		}
+	}()
 	// Start/reload/Stop can hold this lock for minutes. Never queue scrapes
 	// behind them: this used to accumulate hundreds of blocked HTTP handlers.
 	if !c.app.TryRLock() {
@@ -621,6 +654,17 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 			c.app.RUnlock()
 		}
 	}()
+	// Backend write health is atomic and independent of advisory snapshots.
+	// Snapshot it while lifecycle-pinned, before any optional TryLock can skip
+	// the rest of this observation; emit after releasing the lifecycle lock.
+	if p != nil {
+		s.pebble, s.whisper = p.WriteStats()
+		for _, spec := range migrationMetricSpecs {
+			if spec.backendWrites {
+				backendMetrics = append(backendMetrics, prometheus.MustNewConstMetric(spec.desc, spec.kind, spec.value(&s)))
+			}
+		}
+	}
 	if m := c.app.incrementalMigration.Load(); m != nil {
 		s.migration = true
 		s.converted, s.points, s.resumed = m.metrics.Load(), m.points.Load(), m.resumed.Load()
@@ -630,15 +674,17 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 		if m.budget != nil {
 			s.workers, s.inFlight, _ = m.budget.status()
 		}
-		if !m.mu.TryLock() {
+		if m.mu.TryLock() {
+			s.failed = m.failure != ""
+			// Keep completed counters while reporting no active conversions.
+			s.running = m.phase != "shared" && m.phase != "cancelled" && m.phase != "failed"
+			m.mu.Unlock()
+		} else {
+			// Only phase/failure are unavailable. Preserve independent atomic
+			// counters and store health, especially backend write failures.
+			s.migrationStateBusy = true
 			c.skipped.Add(1)
-			return
 		}
-		s.failed = m.failure != ""
-		// The run object outlives the run: after it ends its counters stay
-		// reported, but nothing is converting any more.
-		s.running = m.phase != "shared" && m.phase != "cancelled" && m.phase != "failed"
-		m.mu.Unlock()
 		s.waitingForSpace = m.spaceWaiting.Load() > 0
 		s.workingReserved = m.working.Load()
 	}
@@ -653,6 +699,7 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 		s.reclaimQueued, s.reclaim = pm.ReclaimQueued, pm.Reclaim
 		s.pebble, s.whisper = p.WriteStats()
 		s.transferRequeued = p.TransferFlushRequeues()
+		s.batchFallbacks = p.SharedBatchFallbacks()
 		s.nameTooLongDropped = p.NameTooLongDroppedPoints()
 		s.committedPoints = p.CommittedPoints()
 		s.writeDroppedPoints = p.WriteDroppedPoints()
@@ -683,7 +730,7 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 		s.store = true
 		s.storeSnapshotAge = db.TelemetryAge().Seconds()
 		s.sidecars = sidecars
-		s.stats = storeStatsView{coldPack: st.ColdPack, thaws: whisperio.ColdPackThaws(), classicReanchors: whisperio.ClassicReanchors(), classicReanchorPace: c.app.reanchorPacer.Stats(),
+		s.stats = storeStatsView{proof: st.Proof, coldPack: st.ColdPack, thaws: whisperio.ColdPackThaws(), classicReanchors: whisperio.ClassicReanchors(), classicReanchorPace: c.app.reanchorPacer.Stats(),
 			ingestTables: st.IngestTables, ingestEntries: st.IngestEntries, ingestBytes: st.IngestBytes,
 			ingestL0Bytes: st.IngestL0Bytes, ingestOverlaps: st.IngestMemtableOverlaps,
 			transferBatchCommits: st.TransferBatchCommits, transferBatchEntries: st.TransferBatchEntries, transferBatchBytes: st.TransferBatchBytes,
@@ -709,7 +756,7 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 	c.app.RUnlock()
 	locked = false
 	for _, spec := range migrationMetricSpecs {
-		if spec.store && !s.store || spec.persister && !s.persister || spec.migration && !s.migration || spec.cache && !s.cache {
+		if spec.backendWrites || spec.migrationState && s.migrationStateBusy || spec.store && !s.store || spec.persister && !s.persister || spec.migration && !s.migration || spec.cache && !s.cache {
 			continue
 		}
 		ch <- prometheus.MustNewConstMetric(spec.desc, spec.kind, spec.value(&s))

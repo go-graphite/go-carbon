@@ -13,18 +13,32 @@ var ErrImportPending = errors.New("metric import publication pending")
 // importPendingLocked is protected by name's metric stripe. Reservations are
 // per name: unrelated names hashing to the same stripe continue normally.
 func (s *Store) importPendingLocked(name string) chan struct{} {
-	return s.importPublishing[s.metricStripe(name)][name]
+	return s.importPublishing[s.metricStripe(name)][name].done
 }
 
-// releaseImportStripes exchanges the held mutexes for exact-name reservations.
+type pendingMutation struct {
+	done   chan struct{}
+	update bool // ordinary writes wait; imports ask foreground writers to retry
+}
+
+// releaseImportStripes exchanges held mutexes for exact-name reservations.
 // The original mutation remains pending, keeping reader caches fenced. Every
 // mutator checks reservations under the stripe before reading its target. Live
-// TryUpdateMany and UpdateBatch return ErrImportPending; ordinary synchronous
-// operations wait without owning stripes.
-// Thus no mutation can overtake publication, and no mutex spans Pebble commit.
-// The returned cleanup reacquires only the original stripes and ends mutations.
-func (s *Store) releaseImportStripes(names []string, held []bool, unlock func()) func() {
+// TryUpdateMany and UpdateBatch return ErrImportPending for imports and wait
+// without stripes for another ordinary update. No mutation overtakes publication.
+// Cleanup finishes each stripe independently; unrelated names never wait for
+// the cache publication of a sibling stripe.
+func (s *Store) releaseImportStripes(names []string, held []bool) func() {
+	return s.releaseMutationStripes(names, held, false)
+}
+
+func (s *Store) releaseUpdateStripes(names []string) func() {
+	return s.releaseMutationStripes(names, nil, true)
+}
+
+func (s *Store) releaseMutationStripes(names []string, held []bool, update bool) func() {
 	owned := make([]string, 0, len(names))
+	byStripe := make(map[uint64][]string)
 	done := make(chan struct{})
 	for i, name := range names {
 		if held != nil && !held[i] {
@@ -32,21 +46,32 @@ func (s *Store) releaseImportStripes(names []string, held []bool, unlock func())
 		}
 		stripe := s.metricStripe(name)
 		if s.importPublishing[stripe] == nil {
-			s.importPublishing[stripe] = make(map[string]chan struct{})
+			s.importPublishing[stripe] = make(map[string]pendingMutation)
 		}
-		s.importPublishing[stripe][name] = done
+		s.importPublishing[stripe][name] = pendingMutation{done: done, update: update}
 		owned = append(owned, name)
+		byStripe[stripe] = append(byStripe[stripe], name)
 	}
 	stripes := s.transferStripes(owned)
 	for i := len(stripes) - 1; i >= 0; i-- {
 		s.metricMu[stripes[i]].Unlock()
 	}
 	return func() {
-		lockset.Lock(s.metricMu[:], stripes)
-		for _, name := range owned {
-			delete(s.importPublishing[s.metricStripe(name)], name)
+		for _, stripe := range stripes {
+			// The reservation still excludes every competing writer. Cache
+			// publication can compact a shard; do that without a metric stripe.
+			for _, name := range byStripe[stripe] {
+				if c := s.stateCache; c != nil {
+					c.endMutation(stripe, name)
+				}
+			}
+			s.metricMu[stripe].Lock()
+			for _, name := range byStripe[stripe] {
+				s.finishStateMutationEpoch(name)
+				delete(s.importPublishing[stripe], name)
+			}
+			s.metricMu[stripe].Unlock()
 		}
-		unlock()
 		close(done)
 	}
 }

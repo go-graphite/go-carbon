@@ -26,9 +26,11 @@ import (
 // syncNameSource yields names with their source masks in byte order; next
 // returns io.EOF at the end.
 type syncNameSource struct {
-	total int
-	next  func() (string, uint64, error)
-	close func()
+	id     func() int64 // stable union catalog line number for the last yielded name
+	total  int
+	next   func() (string, uint64, error)
+	close  func()
+	rewind func() // local catalog only; never relists a backend
 }
 
 func (s *syncer) unionPath() string   { return filepath.Join(s.o.state, "union.tsv") }
@@ -160,8 +162,13 @@ func (s *syncer) discover(ctx context.Context) error {
 		event("sync_discover_resumed", map[string]any{"names": r.Names, "missing": r.Missing})
 		return nil
 	}
+	if s.phaseBeforeResume("discover", 0) {
+		return errors.New("resume: completed discovery has no durable receipt; refusing backend replay")
+	}
 	s.phase("discover")
-	s.prog.begin("discover", 0)
+	if err := s.beginPhase("discover", 0, 0); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stores := append([]string{s.o.to}, s.o.from...)
@@ -259,7 +266,7 @@ func (s *syncer) discover(ctx context.Context) error {
 				mask |= 1 << uint(i-1)
 			}
 		}
-		owned := inTarget || s.owner == nil || s.owner(head)
+		owned := s.owner == nil || mask != 0 && s.owner(head)
 		if !owned {
 			notOwned++
 		} else {
@@ -301,8 +308,7 @@ func (s *syncer) discover(ctx context.Context) error {
 		return err
 	}
 	event("sync_discovered", map[string]any{"names": names, "on_target": onTarget, "on_target_and_source": both, "missing": nMissing, "not_owned": notOwned})
-	s.endPhase("discover", names)
-	return nil
+	return s.endPhase("discover", names)
 }
 
 func parseUnionLine(line string) (name string, mask uint64, onTarget bool, err error) {
@@ -324,17 +330,39 @@ func openLines(path string) (*os.File, *bufio.Scanner, error) {
 	return f, scanner, nil
 }
 
-// unionSource streams the names to verify in round 1: on the target (or
-// copied by this sync) and held by at least one source.
+// verifyScopeNames is the size of the round-1 verification scope.
+func (s *syncer) verifyScopeNames() int {
+	if s.adoptingLegacyRound() {
+		return s.sum.Discovered
+	}
+	if s.legacyCopyReceipts {
+		return s.both + len(s.copied)
+	}
+	return s.sum.Discovered - s.targetOnlySkipped()
+}
+
+// targetOnlySkipped counts names only the target held at discovery. With
+// sourceScope they are not verified: no source has points to give them.
+func (s *syncer) targetOnlySkipped() int {
+	if !s.o.sourceScope || s.legacyCopyReceipts {
+		return 0
+	}
+	return s.sum.OnTarget - s.both
+}
+
+// unionSource streams the names to verify in round 1: every discovered name,
+// or with sourceScope only names held by at least one source. Ordinals count
+// skipped lines too, so ids stay stable catalog line numbers.
 func (s *syncer) unionSource() syncNameSource {
+	// Old entered rounds included target-only names. A newer READY-off
+	// default must not shrink their input or invalidate their batch cursors.
+	legacyRound := s.adoptingLegacyRound()
+	ordinal := int64(-1)
 	var f *os.File
 	var scanner *bufio.Scanner
-	total := s.sum.Discovered
-	if s.legacyCopyReceipts {
-		total = s.both + len(s.copied)
-	}
 	return syncNameSource{
-		total: total,
+		id:    func() int64 { return ordinal },
+		total: s.verifyScopeNames(),
 		next: func() (string, uint64, error) {
 			if f == nil {
 				var err error
@@ -347,7 +375,11 @@ func (s *syncer) unionSource() syncNameSource {
 				if err != nil {
 					return "", 0, err
 				}
+				ordinal++
 				if s.legacyCopyReceipts && (mask == 0 || (!onTarget && !s.copied[name])) {
+					continue
+				}
+				if s.o.sourceScope && !legacyRound && mask == 0 && onTarget {
 					continue
 				}
 				return name, mask, nil
@@ -361,6 +393,12 @@ func (s *syncer) unionSource() syncNameSource {
 			if f != nil {
 				_ = f.Close()
 			}
+		},
+		rewind: func() {
+			if f != nil {
+				_ = f.Close()
+			}
+			f, scanner, ordinal = nil, nil, -1
 		},
 	}
 }
@@ -377,30 +415,36 @@ func (s *syncer) setSource(set []string) (syncNameSource, error) {
 	}
 	defer f.Close()
 	type entry struct {
+		id   int64
 		name string
 		mask uint64
 	}
 	var picked []entry
+	ordinal := int64(-1)
 	for scanner.Scan() && len(picked) < len(want) {
+		ordinal++
 		name, mask, _, err := parseUnionLine(scanner.Text())
 		if err != nil {
 			return syncNameSource{}, err
 		}
 		if want[name] {
-			picked = append(picked, entry{name, mask})
+			picked = append(picked, entry{ordinal, name, mask})
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return syncNameSource{}, err
 	}
+	if len(picked) != len(want) {
+		return syncNameSource{}, fmt.Errorf("verification frontier contains %d names absent from catalog", len(want)-len(picked))
+	}
 	i := 0
-	return syncNameSource{total: len(picked), next: func() (string, uint64, error) {
+	return syncNameSource{id: func() int64 { return picked[i-1].id }, total: len(picked), next: func() (string, uint64, error) {
 		if i >= len(picked) {
 			return "", 0, io.EOF
 		}
 		i++
 		return picked[i-1].name, picked[i-1].mask, nil
-	}, close: func() {}}, nil
+	}, close: func() {}, rewind: func() { i = 0 }}, nil
 }
 
 type syncMissing struct {
@@ -419,6 +463,13 @@ func (s *syncer) readMissing() ([]syncMissing, error) {
 		name, mask, _, err := parseUnionLine(scanner.Text())
 		if err != nil {
 			return nil, err
+		}
+		skip, e := s.excludePolicy(name, "missing")
+		if e != nil {
+			return nil, e
+		}
+		if skip {
+			continue
 		}
 		out = append(out, syncMissing{name, mask})
 	}
@@ -583,9 +634,9 @@ feed:
 }
 
 // recoverMissingWaves adopts pre-wave-manifest journals from older clients.
-// Their immutable names files already contain the successful precheck result.
-// Validate the full identity before treating any such file as campaign state.
-func (s *syncer) recoverMissingWaves(src int) error {
+// Authenticate each original prechecked name set before adopting its receipts.
+// Older clients could overwrite the sibling input when reusing a wave number.
+func (s *syncer) recoverMissingWaves(src int, missing []syncMissing) error {
 	paths, err := filepath.Glob(filepath.Join(s.o.state, fmt.Sprintf("missing-batch-r*-s%d*.jsonl", src)))
 	if err != nil {
 		return err
@@ -617,25 +668,9 @@ func (s *syncer) recoverMissingWaves(src int) error {
 		if err != nil {
 			return fmt.Errorf("read legacy copy header: %w", err)
 		}
-		identity, err := copyIdentity(copyOptions{froms: []string{s.o.from[src]}, to: s.o.to, names: namesPath})
+		names, err := s.legacyWaveNames(header, namesPath, src, group, rows, missing)
 		if err != nil {
-			return err
-		}
-		if header.Kind != "header" || header.Identity != identity {
-			return fmt.Errorf("legacy missing-copy journal identity mismatch: %s", path)
-		}
-		f, scan, err := openLines(namesPath)
-		if err != nil {
-			return err
-		}
-		var names []string
-		for scan.Scan() {
-			names = append(names, scan.Text())
-		}
-		err = scan.Err()
-		f.Close()
-		if err != nil {
-			return err
+			return fmt.Errorf("legacy missing-copy journal %s: %w", path, err)
 		}
 		if len(names) == 0 {
 			continue
@@ -683,11 +718,16 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 		return err
 	}
 	done := map[string]syncRow{}
-	for _, r := range s.j.find(func(r syncRow) bool { return r.Kind == "copied" && r.Phase == "missing" }) {
+	for _, r := range s.j.find(func(r syncRow) bool { return r.Kind == "copied" && !r.Forbidden && r.Phase == "missing" }) {
 		done[r.Source] = r
 	}
 	s.phase("copy")
-	s.prog.begin("copy", len(missing))
+	if err := s.beginPhase("copy", 0, len(missing)); err != nil {
+		return err
+	}
+	if !s.legacyCopyReceipts {
+		s.prog.planVerification(int64(s.verifyScopeNames()))
+	}
 	short := map[string]bool{}
 	work := 0
 	for src, source := range s.o.from {
@@ -713,7 +753,7 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 		// Batch widths depend on the stream budget, which may change on resume.
 		// Recover old receipts by their sorted name bounds before making new waves.
 		for _, r := range s.j.find(func(r syncRow) bool {
-			return r.Kind == "copied" && r.Phase == "missing-batch" && r.Source == source
+			return r.Kind == "copied" && !r.Forbidden && r.Phase == "missing-batch" && r.Source == source
 		}) {
 			first := sort.SearchStrings(names, r.First)
 			last := sort.Search(len(names), func(i int) bool { return names[i] > r.Last })
@@ -743,35 +783,32 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 			}
 			s.restoreMissingCopy(batch, r)
 		}
-		if err := s.recoverMissingWaves(src); err != nil {
+		if err := s.recoverMissingWaves(src, missing); err != nil {
 			return err
 		}
 		absentSource := map[string]bool{}
 		// Keep a pending wave's exact input stable across retries and changes to
 		// concurrency. Its precheck rows and transfer journal remain reusable.
 		pending := s.j.find(func(r syncRow) bool { return r.Kind == "missing-wave" && r.Source == source })
-		reserved := map[string]bool{}
+		reserved := reserveMissingWaves(names, pending)
 		nextGroup := 1
 		for _, r := range s.j.find(func(r syncRow) bool { return r.Kind == "copied" && r.Source == source }) {
 			nextGroup = max(nextGroup, r.Round+1)
 		}
 		for _, r := range pending {
 			nextGroup = max(nextGroup, r.Round+1)
-			for _, n := range r.Selected {
-				reserved[n] = true
-			}
 		}
 		wave := s.o.batch * s.o.streams
 		var fresh []string
-		for _, n := range names {
-			if !reserved[n] && !s.copied[n] && !short[n] && !s.failedCp[n] {
+		for i, n := range names {
+			if reserved[i/64]&(uint64(1)<<uint(i%64)) == 0 && !s.copied[n] && !short[n] && !s.failedCp[n] {
 				fresh = append(fresh, n)
 			}
 		}
 		process := func(chunk []string, group int, prepared bool) error {
 			unfinished := false
 			for _, n := range chunk {
-				unfinished = unfinished || (!s.copied[n] && !short[n] && !s.failedCp[n])
+				unfinished = unfinished || (!s.copied[n] && !short[n] && !s.failedCp[n] && !s.o.issues.excluded(n))
 			}
 			if !unfinished {
 				return nil
@@ -795,7 +832,7 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 			event("sync_prechecked", map[string]any{"source": source, "names": len(chunk), "keep": len(keep), "short": len(shortNames), "absent": len(absent), "group": group, "seconds": time.Since(checkedAt).Seconds(), "names_per_second": float64(len(chunk)) / time.Since(checkedAt).Seconds()})
 			allDone := true
 			for _, n := range keep {
-				allDone = allDone && (s.copied[n] || s.failedCp[n])
+				allDone = allDone && (s.copied[n] || s.failedCp[n] || s.o.issues.excluded(n))
 			}
 			completed := int64(len(s.copied) + len(short) + len(s.failedCp))
 			s.prog.advance(completed)
@@ -865,8 +902,7 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 			s.addResidual(syncHole{Name: m.name, Source: s.sourcesOf(m.mask)}, reason)
 		}
 	}
-	s.endPhase("copy", work)
-	return nil
+	return s.endPhase("copy", work)
 }
 
 // Failed names remain eligible on resume; only successful receipts suppress
@@ -900,7 +936,7 @@ func (s *syncer) applyCopy(names, short []string, copied int, failed []string, f
 	}
 	newlyCopied := 0
 	for _, n := range names {
-		if !skip[n] && !s.copied[n] {
+		if !skip[n] && !s.copied[n] && !s.o.issues.excluded(n) {
 			s.copied[n] = true
 			newlyCopied++
 		}

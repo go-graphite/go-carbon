@@ -10,7 +10,6 @@ import (
 	"runtime/metrics"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/go-graphite/go-carbon/cache"
@@ -229,7 +228,7 @@ func (s *startupShard) newSegment(index uint64, syncDirectory bool) (*startupSeg
 			return nil, err
 		}
 	}
-	return &startupSegment{file: f, path: path, unlock: unlock, source: s.stream.Next()}, nil
+	return &startupSegment{file: f, path: path, unlock: unlock, source: s.stream.NextCaptured()}, nil
 }
 func (s *startupInput) CaptureShards() []tcp.Capture {
 	out := make([]tcp.Capture, len(s.shards))
@@ -286,11 +285,20 @@ func (s *startupInput) waitCaptureUntil(cancel <-chan struct{}) error {
 	// Capture append queues already bound input buffering. Recovery admission
 	// bounds replay memory; pending appends are not a replay capacity signal.
 	// A global append threshold can park every reader behind one busy writer.
+	// These channels only close. Separate nonblocking receives avoid select's
+	// shared channel locks on the per-group replay path; every closed case has
+	// the same result, so there is no choice among distinct cancellation actions.
 	select {
 	case <-cancel:
 		return errStartupReplayStopped
+	default:
+	}
+	select {
 	case <-s.stop:
 		return errStartupReplayStopped
+	default:
+	}
+	select {
 	case <-s.replayStop:
 		return errStartupReplayStopped
 	default:
@@ -580,17 +588,13 @@ func (s *startupInput) sampleDiskSpace() {
 	// Take the append frontier first: writes concurrent with statfs may already
 	// be reflected in Bavail, so double-counting them is conservative.
 	written := s.diskWritten.Load()
-	var info syscall.Statfs_t
-	if err := syscall.Statfs(filepath.Dir(s.path), &info); err != nil {
+	free, total, err := startupDiskUsage(filepath.Dir(s.path))
+	if err != nil {
 		s.fallback.Store(true)
 		zapwriter.Logger("app").Error("startup input cannot sample disk safety reserve; keeping previous sample", zap.Error(err))
 		return
 	}
-	free := uint64(0)
-	if info.Bavail > 0 {
-		free = uint64(info.Bavail) * uint64(info.Bsize)
-	}
-	s.updateDiskSpace(free, uint64(info.Blocks)*uint64(info.Bsize), written)
+	s.updateDiskSpace(free, total, written)
 }
 func (s *startupInput) notePause() {
 	if s.paused.CompareAndSwap(false, true) {
@@ -861,7 +865,7 @@ func (s *startupInput) startReplay(sink *startupSink, legacy func() error) {
 			}
 			root := s.legacy.current.Load()
 			if root.source == nil {
-				root.source = s.legacy.stream.Next()
+				root.source = s.legacy.stream.NextCaptured()
 			}
 			root.sealed.Store(true)
 			root.replayed.Store(true)

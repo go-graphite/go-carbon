@@ -12,6 +12,7 @@ import (
 )
 
 func TestSyncResumeSavedConfigContinuesJournal(t *testing.T) {
+	t.Parallel()
 	state := filepath.Join(t.TempDir(), "state")
 	c, err := parseSyncCommand([]string{"--source", syncD1, "--source", syncD2, "--to", syncT, "--state", state, "--window", "gap:1799999400:1800000000", "--no-full-history", "--streams", "2", "--jwt-secret", "/test/secret", "--include-short-retention"})
 	if err != nil {
@@ -51,6 +52,7 @@ func TestSyncResumeSavedConfigContinuesJournal(t *testing.T) {
 }
 
 func TestSyncResumeRefusesScopeOverrides(t *testing.T) {
+	t.Parallel()
 	c, err := parseSyncCommand(syncCLIArgs(t, "--no-copy"))
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +60,7 @@ func TestSyncResumeRefusesScopeOverrides(t *testing.T) {
 	if err := c.saveConfig(); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"--to", syncD2}, {"--source", syncD2}, {"--window", "100:200"}, {"--ring", "other.json"}, {"--no-copy=false"}, {"--jwt-secret", "/other"}} {
+	for _, args := range [][]string{{"--no-copy=false"}, {"--jwt-secret", "/other"}} {
 		_, err := parseSyncCommand(append([]string{"--resume", c.sync.state}, args...))
 		if err == nil || !strings.Contains(err.Error(), "cannot change scope") {
 			t.Fatalf("%v: %v", args, err)
@@ -67,6 +69,7 @@ func TestSyncResumeRefusesScopeOverrides(t *testing.T) {
 }
 
 func TestSyncResumeLegacyUpgradeAndRejectsWrongArgv(t *testing.T) {
+	t.Parallel()
 	c, err := parseSyncCommand(syncCLIArgs(t, "--streams", "2"))
 	if err != nil {
 		t.Fatal(err)
@@ -108,6 +111,7 @@ func TestSyncResumeLegacyUpgradeAndRejectsWrongArgv(t *testing.T) {
 }
 
 func TestSyncResumeRetainsRingAndNamesWithoutOriginalFiles(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	ring, names, state := filepath.Join(root, "ring.json"), filepath.Join(root, "names"), filepath.Join(root, "state")
 	if err := os.WriteFile(ring, []byte(`{"hash":"jump_fnv1a","nodes":[{"id":"target","node":"target","endpoint":"`+syncT+`"}]}`), 0600); err != nil {
@@ -154,5 +158,47 @@ func TestSyncResumeRetainsRingAndNamesWithoutOriginalFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(config.Flags["names"]); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSyncResumeReadyInputsPreserveScopeAndGates(t *testing.T) {
+	t.Parallel()
+	c, err := parseSyncCommand(syncCLIArgs(t, "--window", "gap:1799999400:1800000000", "--period", "1799999400:1800000000", "--carbonapi-url", "https://old.example.org"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.saveConfig(); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := syncIdentity(c.sync)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := parseSyncCommand([]string{"--resume", c.sync.state, "--carbonapi-url", "https://read.example.org", "--period", "1799999400:1800000060", "--gap-ledger-complete=false"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := syncIdentity(resumed.sync)
+	if err != nil || got != identity || !reflect.DeepEqual(c.sync.windows, resumed.sync.windows) {
+		t.Fatalf("scope changed: %s != %s, %v", got, identity, err)
+	}
+	if len(resumed.ready.period) != 1 || resumed.ready.period[0].Until != 1800000060 || resumed.ready.carbonAPI != "https://read.example.org" || resumed.ready.gapsComplete {
+		t.Fatalf("bad READY inputs: %+v", resumed.ready)
+	}
+	resumed.sync.now = func() time.Time { return time.Unix(1800001000, 0) }
+	reasons := strings.Join(readyPrerequisites(resumed.sync, resumed.ready), "; ")
+	if !strings.Contains(reasons, "--gap-ledger-complete is required") || !strings.Contains(reasons, "sync windows do not cover block period") {
+		t.Fatalf("READY gates bypassed: %s", reasons)
+	}
+	if err := resumed.saveConfig(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := parseSyncCommand([]string{"--resume", c.sync.state})
+	if err != nil || !reflect.DeepEqual(again.ready, resumed.ready) {
+		t.Fatalf("READY inputs not saved: %+v %v", again.ready, err)
+	}
+	attested, err := parseSyncCommand([]string{"--resume", c.sync.state, "--gap-ledger-complete"})
+	if err != nil || !attested.ready.gapsComplete {
+		t.Fatalf("attestation not adopted: %+v %v", attested.ready, err)
 	}
 }

@@ -20,6 +20,8 @@ import (
 	"time"
 
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
+
+	"github.com/go-graphite/go-carbon/internal/storehttp"
 )
 
 // syncLiveBackend reaches real stores: catalogs through buckyd
@@ -42,6 +44,7 @@ type syncLiveOptions struct {
 }
 
 type syncLiveBackend struct {
+	health               *targetHealthGate
 	o                    syncLiveOptions
 	m                    *mover
 	client               *http.Client
@@ -52,14 +55,20 @@ type syncLiveBackend struct {
 	waiting              atomic.Int64
 	waitLogMu            sync.Mutex
 	waitLog              time.Time
+	readTimeout          time.Duration // tests may shorten the verification read budget
 	retryTick            time.Duration // tests may shorten restart waits
 	waits                atomic.Int64  // retries while a store was unavailable
 	busy                 atomic.Int64  // retries after 429 (all transfer slots taken)
 	timings              sync.Map      // phase + store -> *syncIOTime
-	windowSelectionSlots sync.Map      // source -> once-initialized selection admission
+	noContainedProofs    sync.Map      // store -> struct{}, rejected proof-v3 in this process
+	windowSelectionSlots sync.Map      // source -> *windowSelectionCapacity
+	evidenceOnce         sync.Once
+	evidenceSlots        chan struct{} // expiration-evidence requests in flight, all stores
 	windowMu             sync.RWMutex
 	windowSources        *nativeController // scoped to the missing-window scan
+	windowCopySources    *nativeController // committed history is for repair, never absence proofs
 	windowPinned         time.Time
+	windowRestarted      atomic.Bool
 }
 
 // syncIOTime reports cumulative request time, including retries. Concurrent
@@ -126,11 +135,32 @@ func newSyncLiveBackend(o syncLiveOptions) *syncLiveBackend {
 		// shorter header deadline discards healthy work queued behind store
 		// reads and can make every retry repeat the same unfinished batch.
 		// The overall request deadline and caller context still bound each call.
-		client: &http.Client{Timeout: 10 * time.Minute, Transport: &http.Transport{MaxIdleConnsPerHost: 64}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	b := &syncLiveBackend{o: o, m: m, client: &http.Client{Timeout: 10 * time.Minute, Transport: &http.Transport{MaxIdleConnsPerHost: 64}}, copy: planFreeCopy}
+		client: &http.Client{Timeout: 10 * time.Minute, Transport: storehttp.NewTransport(&http.Transport{MaxIdleConnsPerHost: 64}), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	b := &syncLiveBackend{o: o, m: m, client: &http.Client{Timeout: 10 * time.Minute, Transport: storehttp.NewTransport(&http.Transport{MaxIdleConnsPerHost: 64})}, copy: planFreeCopy}
+
+	restarted := func(origin string) {
+		b.m.binaryProofs.Delete(origin)
+		b.windowSelectionSlots.Delete(origin)
+		b.windowRestarted.Store(true)
+	}
+	b.m.client.Transport.(*storehttp.Transport).OnRestart = restarted
+	b.client.Transport.(*storehttp.Transport).OnRestart = restarted
 	withSyncJWT(b.m.client, o.auth, o.authOrigins...)
 	withSyncJWT(b.client, o.auth, o.authOrigins...)
 	return b
+}
+
+// readContext bounds a read and all of its restart/busy retries together.
+// Keep the existing ten-minute allowance for healthy batched work. Expiration
+// returns to verification's split/skip path, with its parent still usable.
+func (b *syncLiveBackend) readContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	// A canceled wait leaves ctx canceled; callers observe it through the read.
+	_ = b.health.wait(ctx)
+	budget := b.readTimeout
+	if budget <= 0 {
+		budget = 10 * time.Minute
+	}
+	return context.WithTimeout(ctx, budget)
 }
 
 // carbon maps a buckyd origin to the same host's carbonserver.
@@ -154,6 +184,9 @@ func (e *syncHTTPError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.sta
 // Jittered backoff caps at 30s and wait logs are limited to once per minute.
 func (b *syncLiveBackend) wait(ctx context.Context, what, store string, call func() error) error {
 	defer b.recordTime(what, store)()
+	if once, _ := ctx.Value(syncWindowAttemptKey{}).(bool); once {
+		return call()
+	}
 	delay := b.retryTick
 	if delay <= 0 {
 		delay = 2 * time.Second
@@ -162,6 +195,7 @@ func (b *syncLiveBackend) wait(ctx context.Context, what, store string, call fun
 	defer func() {
 		if waiting {
 			b.waiting.Add(-1)
+			observeStoreWait(-1, false)
 		}
 	}()
 	var since time.Time
@@ -196,17 +230,29 @@ func (b *syncLiveBackend) wait(ctx context.Context, what, store string, call fun
 			busy++
 			continue
 		}
+		// Retire ephemeral state before the next attempt. In-flight requests
+		// keep their connections and borrowed pins until they finish.
+		if !storehttp.LocalError(err) {
+			b.windowSelectionSlots.Delete(store)
+			b.expireWindowPins()
+		}
 		b.waits.Add(1)
+		delta := int64(0)
 		if !waiting {
 			waiting = true
 			b.waiting.Add(1)
+			delta = 1
 		}
+		observeStoreWait(delta, true)
 		b.waitLogMu.Lock()
 		if time.Since(b.waitLog) >= time.Minute {
 			b.waitLog = time.Now()
-			event("sync_host_wait", map[string]any{"state": "waiting for store", "what": what, "store": store, "attempt": attempt, "delay_seconds": delay.Seconds(), "error": err.Error()})
+			event("sync_host_wait", map[string]any{"level": "warn", "waiting_seconds": time.Since(since).Seconds(), "state": "waiting for store", "what": what, "store": store, "attempt": attempt, "delay_seconds": delay.Seconds(), "error": err.Error()})
 		}
 		b.waitLogMu.Unlock()
+		if attempt == 1 && restartCopyError(err) {
+			continue
+		}
 		if err := sleepContext(ctx, delay/2+rand.N(delay/2+1)); err != nil {
 			return err
 		}
@@ -263,6 +309,21 @@ func (b *syncLiveBackend) post(ctx context.Context, url string, body []byte) ([]
 	return data, nil
 }
 
+// Older info handlers report a request-body read timeout as HTTP 400 with
+// this format error. Our request is a locally marshaled v3 protobuf, so retry
+// that exact legacy response as a truncated read, within the current batch.
+// Keep other validation errors terminal and never interpret it as absence.
+func (b *syncLiveBackend) postInfo(ctx context.Context, base string, body []byte) ([]byte, error) {
+	// New servers omit absent names in one response. Older servers ignore the
+	// option and retain the existing 404 bisection below.
+	data, err := b.post(ctx, base+"/info/?format=carbonapi_v3_pb&allowPartial=1", body)
+	var h *syncHTTPError
+	if errors.As(err, &h) && h.status == http.StatusBadRequest && h.body == "Bad request (unsupported format)" {
+		return nil, fmt.Errorf("info body read failed (%v): %w", err, io.ErrUnexpectedEOF)
+	}
+	return data, err
+}
+
 // syncDigestWire mirrors buckyd's /v1/transfer/digest response.
 type syncDigestWire struct {
 	Name     string
@@ -274,6 +335,8 @@ type syncDigestWire struct {
 // Digest asks buckyd for per-archive digests. 404/405 (an older build
 // without the endpoint) is errSyncNoDigest so the caller reads points.
 func (b *syncLiveBackend) Digest(ctx context.Context, store string, names []string, from, until int64) (map[string][]syncDigest, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	request := struct {
 		Names       []string
 		From, Until int64
@@ -300,9 +363,111 @@ func (b *syncLiveBackend) Digest(ctx context.Context, store string, names []stri
 	return out, nil
 }
 
+// Proofs returns metadata-only mutation fences, including explicit absence.
+// Empty tokens mean unknown ownership. Old endpoints cannot authorize reuse.
+func (b *syncLiveBackend) Proofs(ctx context.Context, store string, names []string) ([]string, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
+	request := struct {
+		Names []string
+		Mode  string
+	}{names, "proof-v1"}
+	var reply []struct{ Name, Mode, Proof string }
+	err := b.wait(ctx, "proof", store, func() error {
+		reply = nil
+		_, err := b.m.requestOnce(ctx, store, "/v1/transfer/digest", request, &reply)
+		return err
+	})
+	var api *apiError
+	if errors.As(err, &api) && (api.Status == http.StatusNotFound || api.Status == http.StatusMethodNotAllowed || api.Status == http.StatusBadRequest) {
+		return nil, errSyncNoProof
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(reply) != len(names) {
+		return nil, errSyncNoProof
+	}
+	out := make([]string, len(names))
+	for i, r := range reply {
+		if r.Mode != "proof-v1" || r.Name != names[i] {
+			return nil, errSyncNoProof
+		}
+		out[i] = r.Proof
+	}
+	return out, nil
+}
+
+// WindowProofs negotiates durable proof-v2 without weakening old endpoints.
+func (b *syncLiveBackend) WindowProofs(ctx context.Context, host string, names []string, from, until int64) ([]string, error) {
+	proofs, _, err := b.WindowProofsPresence(ctx, host, names, from, until)
+	return proofs, err
+}
+
+// WindowProofsPresence retains the explicit native absence already returned by
+// proof-v2. Unknown proofs and old responses never establish absence.
+func (b *syncLiveBackend) WindowProofsPresence(ctx context.Context, host string, names []string, from, until int64) ([]string, []bool, error) {
+	return b.windowProofsMode(ctx, host, names, from, until, "proof-v2")
+}
+
+// ContainedWindowProofsPresence requests proof-v3: slots wholly inside the
+// window. Older stores reject the mode, and the caller falls back to proof-v2.
+// A rejection is remembered for the process, so one run never mixes modes.
+func (b *syncLiveBackend) ContainedWindowProofsPresence(ctx context.Context, host string, names []string, from, until int64) ([]string, []bool, error) {
+	if _, rejected := b.noContainedProofs.Load(host); rejected {
+		return nil, nil, errSyncNoProof
+	}
+	proofs, absent, err := b.windowProofsMode(ctx, host, names, from, until, "proof-v3")
+	if errors.Is(err, errSyncNoProof) {
+		b.noContainedProofs.Store(host, struct{}{})
+	}
+	return proofs, absent, err
+}
+
+func (b *syncLiveBackend) windowProofsMode(ctx context.Context, host string, names []string, from, until int64, mode string) ([]string, []bool, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
+	request := struct {
+		Names       []string
+		Mode        string
+		From, Until int64
+	}{names, mode, from, until}
+	var reply []struct {
+		Name, Mode, Proof, Reason string
+		Found                     *bool
+	}
+	err := b.wait(ctx, "proof", host, func() error {
+		reply = nil
+		_, e := b.m.requestOnce(ctx, host, "/v1/transfer/digest", request, &reply)
+		return e
+	})
+	var api *apiError
+	if errors.As(err, &api) && (api.Status == http.StatusNotFound || api.Status == http.StatusMethodNotAllowed || api.Status == http.StatusBadRequest) {
+		return nil, nil, errSyncNoProof
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(reply) != len(names) {
+		return nil, nil, errSyncNoProof
+	}
+	out := make([]string, len(names))
+	absent := make([]bool, len(names))
+	for i, r := range reply {
+		if r.Mode != mode || r.Name != names[i] {
+			return nil, nil, errSyncNoProof
+		}
+		out[i] = r.Proof
+		absent[i] = r.Found != nil && !*r.Found && r.Proof != ""
+	}
+	return out, absent, nil
+}
+
 // SumDigest requires an explicit mode echo: older endpoints can ignore Mode
 // and return SHA digests with a superficially identical wire shape.
 func (b *syncLiveBackend) SumDigest(ctx context.Context, store string, names []string, step, from, until int64) (map[string][]syncDigest, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	request := struct {
 		Names       []string
 		Mode        string
@@ -341,6 +506,8 @@ func (b *syncLiveBackend) SumDigest(ctx context.Context, store string, names []s
 // not identify the missing name. Recursively split failing batches,
 // preserving healthy sub-batches and omitting only individual absent names.
 func (b *syncLiveBackend) Info(ctx context.Context, store string, names []string) (map[string][]syncArchive, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	base, err := b.carbon(store)
 	if err != nil {
 		return nil, err
@@ -362,7 +529,7 @@ func (b *syncLiveBackend) Info(ctx context.Context, store string, names []string
 					if err != nil {
 						return err
 					}
-					data, err = b.post(ctx, base+"/info/?format=carbonapi_v3_pb", body)
+					data, err = b.postInfo(ctx, base, body)
 					if ctx.Err() != nil || count <= 1 || !syncInfoTooLarge(err) {
 						return err
 					}
@@ -417,6 +584,8 @@ func syncInfoTooLarge(err error) bool {
 }
 
 func (b *syncLiveBackend) Fetch(ctx context.Context, store string, names []string, from, until int64) (map[string]syncSeries, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	base, err := b.carbon(store)
 	if err != nil {
 		return nil, err
@@ -460,7 +629,7 @@ func (b *syncLiveBackend) copyOptions(source, target, names, journal string, max
 	if idle == 0 {
 		idle = defaultTransferIdle
 	}
-	o := copyOptions{onWaiting: func(waiting bool) {
+	o := copyOptions{health: b.health, onWaiting: func(waiting bool) {
 		if waiting {
 			b.waiting.Add(1)
 		} else {
@@ -486,12 +655,21 @@ type syncCopyDurableProgressKey struct{}
 // aborts (a store restarting) are rerun from its journal up to
 // --copy-attempts; names still failing are reported, not fatal.
 func (b *syncLiveBackend) Copy(ctx context.Context, source, target string, names []string, journal string) (syncCopyResult, error) {
+	if err := b.health.wait(ctx); err != nil {
+		return syncCopyResult{}, err
+	}
 	if b.o.noCopy {
 		return syncCopyResult{Failed: append([]string(nil), names...)}, nil
 	}
 	defer b.recordTime("copy", source)()
 	progress, _ := ctx.Value(syncCopyDurableProgressKey{}).(func(int64, bool))
-	namesPath := journal[:len(journal)-len(".jsonl")] + ".names"
+	namesPath, err := syncCopyInput(journal, names)
+	if err != nil {
+		return syncCopyResult{}, err
+	}
+	if result, handled, err := b.resumeAbsentCopy(ctx, source, target, names, namesPath, journal, progress); handled || err != nil {
+		return result, err
+	}
 	probeNames := journal + ".probe.names"
 	if err := os.WriteFile(probeNames, []byte(names[0]+"\n"), 0o644); err != nil {
 		return syncCopyResult{}, err

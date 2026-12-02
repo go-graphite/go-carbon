@@ -91,27 +91,41 @@ type syncSkip struct {
 
 // syncProgress is the live counter set the progress ticker reports.
 type syncProgress struct {
-	copyActive   int64 // fresh committed names in the unfinished source list
-	copyFresh    int64 // fresh committed names over this phase
-	copyObserved bool
-	mu           sync.Mutex
-	phase        string
-	total        int
-	started      time.Time
-	done         atomic.Int64
-	replayed     atomic.Int64 // journal progress, excluded from live throughput
-	skipped      atomic.Int64
-	digests      atomic.Int64 // names compared by digest
-	reads        atomic.Int64 // names read point by point
-	batches      atomic.Int64
-	batchNanos   atomic.Int64
-	compareNanos atomic.Int64
+	nextVerifyNames *int64 // immutable count for the next convergence pass, guarded by mu
+	durableFloor    int64  // completed verification receipts, visible while replaying
+	copyActive      int64  // fresh committed names in the unfinished source list
+	copyFresh       int64  // fresh committed names over this phase
+	copyObserved    bool
+	mu              sync.Mutex
+	phase           string
+	total           int
+	started         time.Time
+	done            atomic.Int64
+	replayed        atomic.Int64 // journal progress, excluded from live throughput
+	skipped         atomic.Int64
+	digests         atomic.Int64 // names compared by digest
+	reads           atomic.Int64 // names read point by point
+	batches         atomic.Int64
+	batchNanos      atomic.Int64
+	compareNanos    atomic.Int64
+}
+
+func (p *syncProgress) planVerification(names int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.nextVerifyNames = &names
 }
 
 func (p *syncProgress) begin(phase string, total int) {
+	p.beginReplay(phase, total, 0)
+}
+
+func (p *syncProgress) beginReplay(phase string, total int, durable int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.phase, p.total, p.started = phase, total, time.Now()
+	p.nextVerifyNames = nil
+	p.durableFloor = durable
 	p.copyActive, p.copyFresh, p.copyObserved = 0, 0, false
 	p.done.Store(0)
 	p.replayed.Store(0)
@@ -144,14 +158,20 @@ func (s *syncer) markDown(store string, err error) {
 	}
 }
 
-// verifyBatch verifies names; a failure that is not the target being down is
-// retried on halves down to single names, which are skipped with a reason so
-// one bad metric never stalls the run.
+// verifyBatch verifies names. Backend read failures are split at the request
+// boundary so completed reads are not repeated. Remaining comparison errors
+// fall back to name-batch isolation; singleton failures are recorded as skips.
 func (s *syncer) verifyBatch(ctx context.Context, round int, names []string) (syncRow, error) {
+	if _, ok := ctx.Value(syncReadFailuresKey{}).(*syncReadFailures); !ok {
+		ctx = context.WithValue(ctx, syncReadFailuresKey{}, &syncReadFailures{names: map[string]string{}})
+	}
 	started := time.Now()
 	defer func() { s.prog.batches.Add(1); s.prog.batchNanos.Add(int64(time.Since(started))) }()
 	row := syncRow{Kind: "verified", Round: round, First: names[0], Last: names[len(names)-1], Names: len(names)}
 	err := s.verifyNames(ctx, &row, names)
+	if err == nil {
+		finishVerifyReads(ctx, &row)
+	}
 	if err == nil || ctx.Err() != nil || errors.Is(err, errSyncStoreDown) && s.isDown(s.o.to) {
 		return row, err
 	}
@@ -182,12 +202,56 @@ func (s *syncer) verifyBatch(ctx context.Context, round int, names []string) (sy
 }
 
 func (s *syncer) verifyNames(ctx context.Context, row *syncRow, names []string) error {
-	info, err := s.b.Info(ctx, s.o.to, names)
+	ctx = withSyncDigestMemo(ctx)
+	info, err := s.verifyInfo(ctx, s.o.to, names)
 	if errors.Is(err, errSyncStoreDown) {
 		s.markDown(s.o.to, err)
 	}
 	if err != nil {
 		return fmt.Errorf("target info: %w", err)
+	}
+	var absent []string
+	for _, n := range names {
+		if _, ok := info[n]; !ok {
+			absent = append(absent, n)
+		}
+	}
+	excluded, err := s.expectedAbsent(ctx, absent)
+	if err != nil {
+		return err
+	}
+	for _, n := range absent {
+		if excluded[n] {
+			row.Resolved = append(row.Resolved, syncSkip{n, "expected_absent_target_expiration"})
+		}
+	}
+	active := make([]string, 0, len(names))
+	for _, n := range names {
+		if !excluded[n] {
+			active = append(active, n)
+		}
+	}
+	names = active
+	if len(names) == 0 {
+		return nil
+	}
+	if s.o.restartWindow {
+		if !s.windowOnly() {
+			return errors.New("restart window proof requires explicit windows without full history")
+		}
+		// The original generation proves history. Only the restart gaps lost
+		// that proof. In particular, absence outside a gap must not trigger
+		// resolveAbsent's whole-retention probes. Empty donor window digests
+		// need no point reads; positive mismatches still use every holder.
+		eligible := make([]string, 0, len(names))
+		for _, name := range names {
+			if archives, known := info[name]; known && !s.o.includeShort && syncShort(archives) {
+				row.Short = append(row.Short, name)
+				continue
+			}
+			eligible = append(eligible, name)
+		}
+		return s.verifyWindows(ctx, row, eligible, nil, s.o.now().Unix())
 	}
 	if err := s.resolveAbsent(ctx, row, names, info); err != nil {
 		return err
@@ -217,20 +281,44 @@ func (s *syncer) verifyNames(ctx context.Context, row *syncRow, names []string) 
 		}
 	}
 	now := s.o.now().Unix()
-	horizon := now - int64(s.o.settle.Seconds())
-	for _, w := range s.o.windows {
-		w.Until = min(w.Until, horizon)
-		if w.From >= w.Until || len(eligible) == 0 {
-			continue
-		}
-		if err := s.checkWindow(ctx, row, eligible, schemas, w); err != nil {
-			return err
-		}
+	horizon := s.verificationHorizon()
+	if err := s.verifyWindows(ctx, row, eligible, schemas, horizon); err != nil {
+		return err
 	}
 	if len(full) > 0 {
 		if err := s.checkFull(ctx, row, full, schemas, now); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// verifyWindows shares physical comparisons for labels with identical effective
+// bounds. Keep a separate verdict under each label; the cache belongs only to
+// this name batch and does not replace subsequent rounds or full-history reads.
+func (s *syncer) verifyWindows(ctx context.Context, row *syncRow, names []string, schemas map[string][]syncArchive, horizon int64) error {
+	seen := make(map[[2]int64]syncRow)
+	for _, w := range s.o.windows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		w.Until = min(w.Until, horizon)
+		if w.From >= w.Until || len(names) == 0 {
+			continue
+		}
+		key := [2]int64{w.From, w.Until}
+		verdict, ok := seen[key]
+		if !ok {
+			if err := s.checkWindow(ctx, &verdict, names, schemas, w); err != nil {
+				return err
+			}
+			seen[key] = verdict
+		}
+		for _, hole := range verdict.Holes {
+			hole.Window = w.Name
+			row.Holes = append(row.Holes, hole)
+		}
+		row.Skipped = append(row.Skipped, verdict.Skipped...)
 	}
 	return nil
 }
@@ -247,11 +335,18 @@ func (s *syncer) holders(src int, names []string) []string {
 }
 
 func (s *syncer) fetch(ctx context.Context, store string, names []string, from, until int64) (map[string]syncSeries, error) {
-	got, err := s.b.Fetch(ctx, store, names, from, until)
-	if errors.Is(err, errSyncStoreDown) {
-		s.markDown(store, err)
-	}
-	return got, err
+	return splitVerifyRead(ctx, "fetch", store, names, func(names []string) (map[string]syncSeries, error) {
+		finish, err := s.redo.begin(ctx, "fetch", store, names, from, until)
+		if err != nil {
+			return nil, err
+		}
+		got, err := s.b.Fetch(ctx, store, names, from, until)
+		finish(err == nil)
+		if errors.Is(err, errSyncStoreDown) {
+			s.markDown(store, err)
+		}
+		return got, err
+	})
 }
 
 // noDigest reports a store already known not to serve digests.
@@ -265,20 +360,47 @@ func (s *syncer) digest(ctx context.Context, store string, names []string, w syn
 	if s.noDigest(store) {
 		return nil, errSyncNoDigest
 	}
-	got, err := s.b.Digest(ctx, store, names, w.From, w.Until)
-	if errors.Is(err, errSyncNoDigest) {
-		if _, loaded := s.digests.LoadOrStore(store, false); !loaded {
-			event("sync_digest_unavailable", map[string]any{"store": store, "fallback": "carbonserver multi-fetch"})
+	memo := syncDigestMemoFrom(ctx)
+	known, pending := memo.split(store, w, names)
+	if len(pending) == 0 {
+		return known, nil
+	}
+	got, err := s.digestRead(ctx, store, pending, w)
+	if err != nil {
+		return got, err
+	}
+	if got == nil {
+		got = map[string][]syncDigest{}
+	}
+	memo.remember(ctx, store, w, pending, got)
+	for n, d := range known {
+		got[n] = d
+	}
+	return got, nil
+}
+
+func (s *syncer) digestRead(ctx context.Context, store string, names []string, w syncRange) (map[string][]syncDigest, error) {
+	return splitVerifyRead(ctx, "digest", store, names, func(names []string) (map[string][]syncDigest, error) {
+		finish, err := s.redo.begin(ctx, "verify", store, names, w.From, w.Until)
+		if err != nil {
+			return nil, err
 		}
-		return nil, err
-	}
-	if errors.Is(err, errSyncStoreDown) {
-		s.markDown(store, err)
-	}
-	if err == nil {
-		s.digests.Store(store, true)
-	}
-	return got, err
+		got, err := s.b.Digest(ctx, store, names, w.From, w.Until)
+		finish(err == nil)
+		if errors.Is(err, errSyncNoDigest) {
+			if _, loaded := s.digests.LoadOrStore(store, false); !loaded {
+				event("sync_digest_unavailable", map[string]any{"store": store, "fallback": "carbonserver multi-fetch"})
+			}
+			return nil, err
+		}
+		if errors.Is(err, errSyncStoreDown) {
+			s.markDown(store, err)
+		}
+		if err == nil {
+			s.digests.Store(store, true)
+		}
+		return got, err
+	})
 }
 
 // checkWindow compares every name over one window: by digest where both
@@ -556,6 +678,11 @@ func (s *syncer) checkFull(ctx context.Context, row *syncRow, names []string, sc
 		group := groups[key]
 		for _, a := range keyed[key] {
 			from, until := syncWindow(now, a, s.o.settle)
+			if s.frontier != nil {
+				// Only slots ending by the horizon: the history proof covers
+				// exactly these, and a resume compares what the first run did.
+				until = min(until, s.verificationHorizon()/a.Step*a.Step)
+			}
 			if from >= until {
 				continue
 			}
@@ -575,7 +702,15 @@ func (s *syncer) fullDigest(ctx context.Context, store string, names []string, s
 	key := "sum-v1:" + store
 	v, known := s.digests.Load(key)
 	if ok && (!known || v.(bool)) {
-		got, err := b.SumDigest(ctx, store, names, step, w.From, w.Until)
+		got, err := splitVerifyRead(ctx, "sum digest", store, names, func(names []string) (map[string][]syncDigest, error) {
+			finish, err := s.redo.begin(ctx, "verify", fmt.Sprintf("%s#sum:%d", store, step), names, w.From, w.Until)
+			if err != nil {
+				return nil, err
+			}
+			got, err := b.SumDigest(ctx, store, names, step, w.From, w.Until)
+			finish(err == nil)
+			return got, err
+		})
 		if !errors.Is(err, errSyncNoDigest) {
 			return got, true, err
 		}
@@ -951,12 +1086,16 @@ func (s *syncer) progressLine() {
 	p := &s.prog
 	p.mu.Lock()
 	phase, total, started := p.phase, p.total, p.started
-	done := p.done.Load() + p.copyActive
+	accounted := p.done.Load() + p.copyActive
+	done := max(accounted, p.durableFloor)
 	fresh, observed := p.copyFresh, p.copyObserved
 	p.mu.Unlock()
 	elapsed := time.Since(started).Seconds()
 	fields := map[string]any{"phase": phase, "done": done, "total": total, "skipped": p.skipped.Load(),
 		"compared_by_digest": p.digests.Load(), "read_point_by_point": p.reads.Load(), "limiter": fmt.Sprintf("streams=%d verify_streams=%d", s.o.streams, s.o.verifyConcurrency())}
+	if live, ok := s.b.(*syncLiveBackend); ok {
+		fields["waiting_for_target_health"], fields["target_health_pause_seconds"] = live.health.snapshot()
+	}
 	fields["verify_batches"] = p.batches.Load()
 	fields["batch_seconds"] = float64(p.batchNanos.Load()) / float64(time.Second)
 	fields["compare_seconds"] = float64(p.compareNanos.Load()) / float64(time.Second)
@@ -971,7 +1110,7 @@ func (s *syncer) progressLine() {
 		}
 	}
 	if elapsed > 0 && done > 0 {
-		rate := float64(max(0, done-p.replayed.Load())) / elapsed
+		rate := float64(max(0, accounted-p.replayed.Load())) / elapsed
 		if observed {
 			rate = float64(fresh) / elapsed
 		}

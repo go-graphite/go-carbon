@@ -100,23 +100,38 @@ func atomicStateJSON(path string, value any) error {
 }
 
 type progressSnapshot struct {
-	WaitingForStore bool                 `json:"waiting_for_store"`
-	rateSet         bool                 // controller supplied Rate from its live phase counters
-	Done            int64                `json:"done"`
-	Total           int64                `json:"total"`
-	Effective       *effectiveSyncPolicy `json:"effective,omitempty"`
-	Phase           string               `json:"phase"`
-	Round           int                  `json:"round"`
-	Cursors         map[string]string    `json:"cursors"`
-	Discovered      int64                `json:"names_discovered"`
-	Verified        int64                `json:"names_verified"`
-	Filled          int64                `json:"names_filled"`
-	Copied          int64                `json:"names_copied"`
-	Holes           int64                `json:"holes"` // cumulative hole point observations across rounds
-	Rate            float64              `json:"names_per_second"`
-	Updated         time.Time            `json:"last_update"`
-	Status          string               `json:"status"`
-	Error           string               `json:"error,omitempty"`
+	WaitingForTargetHealth   bool                 `json:"waiting_for_target_health"`
+	TargetHealthPauseSeconds float64              `json:"target_health_pause_seconds"`
+	LegacyAdopted            int64                `json:"legacy_observation_adopted"`
+	LegacyReverified         int64                `json:"legacy_observation_reverified"`
+	AmbiguousReceiptNames    int64                `json:"ambiguous_receipt_names"`
+	ReceiptContradictions    int64                `json:"receipt_contradictions"`
+	PhaseRegressions         int64                `json:"phase_regressions"`
+	LegacyRevalidated        int64                `json:"legacy_revalidated_names"`
+	RedoNames                map[string]int64     `json:"redo_names,omitempty"`
+	Quarantined              int64                `json:"quarantined"`
+	PolicySkipped            int64                `json:"policy_skipped"`
+	OwnershipExcluded        int64                `json:"ownership_excluded"`
+	RepairFailedNames        int64                `json:"repair_failed_names"`         // distinct names still missing after an accepted fill
+	NextVerifyNames          *int64               `json:"next_verify_names,omitempty"` // distinct names after this fill; nil until planned
+	WaitingForStore          bool                 `json:"waiting_for_store"`
+	FreshDoneAvailable       bool                 `json:"fresh_done_available"` // controller supplied fresh work counter
+	FreshDone                int64                `json:"fresh_done"`           // excludes journal replay and discovery
+	Done                     int64                `json:"done"`
+	Total                    int64                `json:"total"`
+	Effective                *effectiveSyncPolicy `json:"effective,omitempty"`
+	Phase                    string               `json:"phase"`
+	Round                    int                  `json:"round"`
+	Cursors                  map[string]string    `json:"cursors"`
+	Discovered               int64                `json:"names_discovered"`
+	Verified                 int64                `json:"names_verified"`
+	Filled                   int64                `json:"names_filled"`
+	Copied                   int64                `json:"names_copied"`
+	Holes                    int64                `json:"holes"` // cumulative hole point observations across rounds
+	Rate                     float64              `json:"names_per_second"`
+	Updated                  time.Time            `json:"last_update"`
+	Status                   string               `json:"status"`
+	Error                    string               `json:"error,omitempty"`
 }
 
 func (p *progressSnapshot) apply(r syncRow) {
@@ -125,9 +140,29 @@ func (p *progressSnapshot) apply(r syncRow) {
 		p.Discovered = int64(r.Discovery.Names)
 	}
 	switch r.Kind {
+	case "ownership-scope":
+		p.OwnershipExcluded = int64(r.NotOwned)
+	case "ambiguous-receipt":
+		p.AmbiguousReceiptNames += int64(r.Names)
+	case "receipt-contradiction":
+		p.ReceiptContradictions++
+	case "phase-regression":
+		p.PhaseRegressions++
+	case "phase-position":
+		if r.Position != nil {
+			p.Round = r.Position.Round
+		}
+	case "redo":
+		if p.RedoNames == nil {
+			p.RedoNames = map[string]int64{}
+		}
+		p.RedoNames[r.Phase] += int64(r.Names)
 	case "discovered":
 		p.Discovered = int64(r.Names)
 	case "verified":
+		p.LegacyAdopted += int64(r.LegacyAdopted)
+		p.LegacyReverified += int64(r.LegacyReverified)
+		p.LegacyRevalidated += int64(r.LegacyRevalidated)
 		p.Verified += int64(r.Names)
 		for _, h := range r.Holes {
 			p.Holes += int64(h.Points)
@@ -151,9 +186,7 @@ func startProgressFile(ctx context.Context, path string, snapshot func() progres
 	stop := make(chan struct{})
 	var writeErr error
 	var mu sync.Mutex
-	started := time.Now()
-	initial := snapshot()
-	base := initial.Discovered + initial.Verified + initial.Filled + initial.Copied
+	var rate progressRate
 	write := func(status string, runErr error) {
 		p := snapshot()
 		p.Updated = time.Now()
@@ -161,8 +194,9 @@ func startProgressFile(ctx context.Context, path string, snapshot func() progres
 		if runErr != nil {
 			p.Error = runErr.Error()
 		}
-		if !p.rateSet {
-			p.Rate = float64(p.Discovered+p.Verified+p.Filled+p.Copied-base) / time.Since(started).Seconds()
+		p.Rate = rate.observe(p.Updated, p)
+		if status != "running" {
+			p.Rate = 0
 		}
 		outputMu.Lock()
 		if progressObserver != nil {
@@ -212,4 +246,34 @@ func startProgressFile(ctx context.Context, path string, snapshot func() progres
 		defer mu.Unlock()
 		return writeErr
 	}
+}
+
+// progressRate measures fresh work over three minutes, rather than a lifetime
+// average or a sum of discovery, copied and verified counters for the same name.
+// Each progress writer owns one estimator, so nested controllers do not mix.
+type progressRate struct {
+	phase   string
+	round   int
+	samples []progressMetricSample
+}
+
+func (r *progressRate) observe(now time.Time, p progressSnapshot) float64 {
+	done := float64(p.Done)
+	if p.FreshDoneAvailable {
+		done = float64(p.FreshDone)
+	}
+	if r.phase != p.Phase || r.round != p.Round || len(r.samples) > 0 && done < r.samples[len(r.samples)-1].done {
+		r.samples = nil
+	}
+	r.phase, r.round = p.Phase, p.Round
+	r.samples = append(r.samples, progressMetricSample{now, done})
+	cutoff := now.Add(-3 * time.Minute)
+	for len(r.samples) > 1 && r.samples[1].at.Before(cutoff) {
+		r.samples = r.samples[1:]
+	}
+	first := r.samples[0]
+	if elapsed := now.Sub(first.at).Seconds(); elapsed > 0 {
+		return max(0, done-first.done) / elapsed
+	}
+	return 0
 }

@@ -305,6 +305,8 @@ type CarbonserverListener struct {
 	scanTicker        *time.Ticker
 	forceScanChan     chan struct{}
 	indexWarmupDone   chan struct{}
+	quotaIndexReady   chan struct{}
+	quotaIndexOnce    sync.Once
 	indexWarmupOnce   sync.Once
 	indexWorkers      sync.WaitGroup
 	stopOnce          sync.Once
@@ -617,6 +619,7 @@ func NewCarbonserverListener(cacheGetFunc func(key string) []points.Point) *Carb
 	return &CarbonserverListener{
 		// Config variables
 		metrics:           &metricStruct{},
+		quotaIndexReady:   make(chan struct{}),
 		exitChan:          make(chan struct{}),
 		metricsAsCounters: false,
 		cacheGet:          cacheGetFunc,
@@ -950,7 +953,7 @@ func (listener *CarbonserverListener) isQuotaEnabled() bool {
 func (listener *CarbonserverListener) ShouldThrottleMetric(ps *points.Points, inCache bool) bool {
 	fidx := listener.CurrentFileIndex()
 	if fidx == nil || fidx.trieIdx == nil {
-		return false
+		return listener.isQuotaEnabled()
 	}
 
 	var throttled = fidx.trieIdx.throttle(ps, inCache)
@@ -1031,7 +1034,51 @@ func (listener *CarbonserverListener) CurrentFileIndex() *fileIndex {
 	return p.(*fileIndex)
 }
 
-func (listener *CarbonserverListener) UpdateFileIndex(fidx *fileIndex) { listener.fileIdx.Store(fidx) }
+func (listener *CarbonserverListener) UpdateFileIndex(fidx *fileIndex) {
+	listener.fileIdx.Store(fidx)
+	if fidx != nil && fidx.trieIdx != nil && listener.quotaIndexReady != nil {
+		listener.quotaIndexOnce.Do(func() { close(listener.quotaIndexReady) })
+	}
+}
+
+// WaitForQuotaIndex keeps live input/capture replay behind the first complete
+// quota accounting. Listen starts the updater first; raw input may spool while
+// it builds the index. A failed scan never turns unknown usage into zero usage.
+func (listener *CarbonserverListener) WaitForQuotaIndex() error {
+	if !listener.isQuotaEnabled() {
+		return nil
+	}
+	if !listener.trieIndex || listener.getMetricIndexStore() == nil && listener.scanFrequency == 0 {
+		return fmt.Errorf("quota enforcement requires an active trie index updater")
+	}
+	select {
+	case <-listener.quotaIndexReady:
+		return nil
+	case <-listener.exitChan:
+		return fmt.Errorf("quota index initialization stopped")
+	}
+}
+
+// ShouldThrottleCreation enforces storage limits for raw restart input.
+// Accepted history uses separate recovery sources and never calls this hook.
+// Throughput windows continue to account live input through the ordinary hook.
+func (listener *CarbonserverListener) ShouldThrottleCreation(ps *points.Points, inCache bool) bool {
+	fidx := listener.CurrentFileIndex()
+	if fidx == nil || fidx.trieIdx == nil {
+		return listener.isQuotaEnabled()
+	}
+	if inCache {
+		return false
+	}
+	ti := fidx.trieIdx
+	if _, isNew := ti.metricPath(ps.Metric, nil); !isNew {
+		return false
+	}
+	dirs, isNew := ti.metricDirs(ps)
+	// Replay time is unrelated to arrival time: do not charge throughput or
+	// the creates-per-second limiter again when a durable source is replayed.
+	return isNew && ti.throttleUsage(ps, dirs)
+}
 
 // skipcq: RVV-A0005
 func (listener *CarbonserverListener) UpdateMetricsAccessTimes(metrics map[string]int64, initial bool) {
@@ -1143,12 +1190,12 @@ func (listener *CarbonserverListener) fileListUpdater(dir string, scanFrequency 
 	}
 	stopRealtime := listener.startRealtimeIndexer(exit)
 	defer stopRealtime()
-	if listener.startupScanGate != nil {
-		select {
-		case <-listener.startupScanGate:
-		case <-exit:
-			return
-		}
+	// Pending recovery delays scans, but the published index must still
+	// service quota reloads and accounting while recovery is in progress.
+	startupScanGate := listener.startupScanGate
+	scanEvents, forceEvents := scanFrequency, force
+	if startupScanGate != nil {
+		scanEvents, forceEvents = nil, nil
 	}
 	cacheMetricNames := make(map[string]struct{})
 	knownMetricsStatTicker, quotaAndUsageStatTicker, stopTickers := listener.fileListStatTickers()
@@ -1160,8 +1207,12 @@ uloop:
 		select {
 		case <-exit:
 			return
-		case <-scanFrequency:
-		case <-force:
+		case <-startupScanGate:
+			startupScanGate = nil
+			scanEvents, forceEvents = scanFrequency, force
+			continue uloop
+		case <-scanEvents:
+		case <-forceEvents:
 		case <-knownMetricsStatTicker:
 			// It's only useful when using realtime index as the
 			// scanFrequency should be a long interval/duration
@@ -1294,13 +1345,9 @@ func (listener *CarbonserverListener) statKnownMetrics(knownMetricsStatTicker <-
 }
 
 func (listener *CarbonserverListener) refreshQuotaAndUsage(quotaAndUsageStatTicker <-chan time.Time) {
-	listener.refreshIndexQuotaAndUsage(listener.CurrentFileIndex(), quotaAndUsageStatTicker)
-}
-
-func (listener *CarbonserverListener) refreshIndexQuotaAndUsage(fidx *fileIndex, quotaAndUsageStatTicker <-chan time.Time) {
 	listener.metricStoreIndexMu.Lock()
 	defer listener.metricStoreIndexMu.Unlock()
-	listener.refreshIndexQuotaAndUsageLocked(fidx, quotaAndUsageStatTicker)
+	listener.refreshIndexQuotaAndUsageLocked(listener.CurrentFileIndex(), quotaAndUsageStatTicker)
 }
 
 func (listener *CarbonserverListener) refreshIndexQuotaAndUsageLocked(fidx *fileIndex, quotaAndUsageStatTicker <-chan time.Time) {
@@ -1318,10 +1365,9 @@ func (listener *CarbonserverListener) refreshIndexQuotaAndUsageLocked(fidx *file
 		}
 	}()
 
+	// Publication passes the next index before installing it as current.
+	// Always account against the supplied generation, including shared stores.
 	sharedStore := listener.getMetricIndexStore() != nil
-	if sharedStore {
-		fidx = listener.CurrentFileIndex()
-	}
 
 	if !listener.isQuotaEnabled() || (!sharedStore && (!listener.concurrentIndex || listener.realtimeIndex <= 0)) || fidx == nil || fidx.trieIdx == nil {
 		return
@@ -1472,8 +1518,6 @@ func (listener *CarbonserverListener) updateFileListWithCache(dir string, cacheM
 }
 
 func (listener *CarbonserverListener) updateFileListWithPending(dir string, cacheMetricNames map[string]struct{}, quotaAndUsageStatTicker <-chan time.Time, cacheOnly bool, prepare func(string, func(string) error, func(string) error) error) (readFromCache bool) {
-	listener.legacyWhisperMu.RLock()
-	defer listener.legacyWhisperMu.RUnlock()
 	metricStore := listener.getMetricIndexStore()
 	if metricStore != nil && !(cacheOnly && prepare != nil) {
 		if err := listener.updateMetricStoreIndex(metricStore); err != nil {
@@ -1481,6 +1525,10 @@ func (listener *CarbonserverListener) updateFileListWithPending(dir string, cach
 		}
 		return false
 	}
+	// Shared catalog reconciliation performs no legacy-file I/O. Holding this
+	// gate across it would delay source retirement and native-copy readiness.
+	listener.legacyWhisperMu.RLock()
+	defer listener.legacyWhisperMu.RUnlock()
 	logger := listener.logger.With(zap.String("handler", "fileListUpdated"))
 	defer func() {
 		if r := recover(); r != nil {

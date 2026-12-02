@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -80,7 +81,12 @@ func (s *syncer) copyMissingWindow(ctx context.Context) error {
 		defer b.beginWindowCopy()()
 	}
 	s.phase("copy")
-	s.prog.begin("window missing", s.sum.Missing)
+	if err := s.beginPhase("window missing", 0, s.sum.Missing); err != nil {
+		return err
+	}
+	if !s.legacyCopyReceipts {
+		s.prog.planVerification(int64(s.verifyScopeNames()))
+	}
 	selections, completed := map[syncWindowSelectionKey]syncRow{}, map[syncWindowSelectionKey]syncRow{}
 	for _, r := range s.j.find(func(r syncRow) bool {
 		return r.Kind == "window-selected" || r.Kind == "copied" && r.Phase == "window-missing"
@@ -109,8 +115,8 @@ func (s *syncer) copyMissingWindow(ctx context.Context) error {
 		err          error
 	}
 	results := make(chan result, workers)
-	// Read-only selections remain cancellable. Issued pulls drain separately
-	// because cancelling a pull can lose the server's durable acknowledgement.
+	// Selections and issued pulls share cancellation. Native intents are durable
+	// before dispatch; receipts resolve a lost acknowledgement on resume.
 	var firstErr error
 	collect := func() {
 		r := <-results
@@ -195,8 +201,7 @@ func (s *syncer) copyMissingWindow(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.endPhase("copy", scanned)
-	return nil
+	return s.endPhase("copy", scanned)
 }
 
 // Replayed groups advance the durable cursor, but did no work in this run.
@@ -234,6 +239,13 @@ func (s *syncer) copyWindowGroup(ctx context.Context, group int, names []string,
 			continue
 		}
 		for i, n := range names {
+			skip, e := s.excludePolicy(n, "window missing")
+			if e != nil {
+				return e
+			}
+			if skip {
+				continue
+			}
 			if masks[i]&(1<<uint(src)) != 0 {
 				if err := chunkstore.ValidateMetricName(n); err == nil {
 					subsets[src] = append(subsets[src], n)
@@ -290,7 +302,7 @@ func (s *syncer) copyWindowGroup(ctx context.Context, group int, names []string,
 		if r, ok := selections[k]; ok && (r.First != names[0] || r.Last != names[len(names)-1] || r.Names != len(names)) {
 			return fmt.Errorf("window selection differs from catalog batch %d", group)
 		}
-		if r, ok := completed[k]; ok && r.SelectionComplete {
+		if r, ok := completed[k]; ok && r.SelectionComplete && !r.Forbidden {
 			s.applyCopy(r.Selected, nil, r.Copied, r.Failed, r.Forbidden)
 			continue
 		}
@@ -353,7 +365,7 @@ func (s *syncer) copyWindowGroup(ctx context.Context, group int, names []string,
 			return err
 		}
 		copyStarted := time.Now()
-		res, err := s.copyFrom(context.WithoutCancel(ctx), "window-missing", group, src, selected)
+		res, err := s.copyFrom(ctx, "window-missing", group, src, selected)
 		event("sync_window_group_copy", map[string]any{"group": group, "source": source, "names": len(selected), "seconds": time.Since(copyStarted).Seconds()})
 		if err != nil {
 			return err
@@ -379,23 +391,37 @@ func (b *syncLiveBackend) splitRejectedWindow(ctx context.Context, source, targe
 	if !errors.As(err, &api) || (api.Status != http.StatusRequestEntityTooLarge && api.Status != http.StatusConflict) {
 		return result, err
 	}
+	return b.splitWindowRange(ctx, source, target, names, journalPath, windows, err.Error(), false)
+}
+
+func (b *syncLiveBackend) splitWindowRange(ctx context.Context, source, target string, names []string, journalPath string, windows syncRanges, reason string, planned bool) (syncCopyResult, error) {
 	if len(names) <= 1 {
-		event("sync_window_copy_unresolved", map[string]any{"level": "error", "source": source, "target": target, "names": names, "reason": err.Error(), "retained": true})
+		event("sync_window_copy_unresolved", map[string]any{"level": "error", "source": source, "target": target, "names": names, "reason": reason, "retained": true})
 		return syncCopyResult{Failed: append([]string(nil), names...)}, nil
 	}
-	event("sync_window_copy_split", map[string]any{"source": source, "target": target, "names": len(names), "reason": err.Error()})
+	kind := "sync_window_copy_split"
+	if planned {
+		kind = "sync_window_copy_plan"
+	}
+	event(kind, map[string]any{"source": source, "target": target, "names": len(names), "reason": reason})
 	mid := len(names) / 2
 	identity := sha256.Sum256([]byte(journalPath))
 	base := filepath.Join(filepath.Dir(journalPath), "window-split-"+hex.EncodeToString(identity[:16]))
 	left, err := b.CopyWindow(ctx, source, target, names[:mid], base+".left", windows)
-	if err != nil {
+	if err != nil && !restartCopyError(err) {
 		return left, err
 	}
-	right, err := b.CopyWindow(ctx, source, target, names[mid:], base+".right", windows)
+	right, rightErr := b.CopyWindow(ctx, source, target, names[mid:], base+".right", windows)
+	if rightErr != nil && (err == nil || !restartCopyError(rightErr)) {
+		err = rightErr
+	}
 	return syncCopyResult{Copied: left.Copied + right.Copied, Failed: append(left.Failed, right.Failed...), Forbidden: left.Forbidden || right.Forbidden}, err
 }
 
 func (b *syncLiveBackend) CopyWindow(ctx context.Context, source, target string, names []string, journalPath string, windows syncRanges) (syncCopyResult, error) {
+	if err := b.health.wait(ctx); err != nil {
+		return syncCopyResult{}, err
+	}
 	var result syncCopyResult
 	err := b.wait(ctx, "CopyWindow", source, func() error {
 		var err error
@@ -429,12 +455,10 @@ func (b *syncLiveBackend) copyWindowOnce(ctx context.Context, source, target str
 	var failedMu sync.Mutex
 	markFailed := func(n string) { failedMu.Lock(); failed[n] = true; failedMu.Unlock() }
 	type windowCopy struct {
-		w                          syncRange
-		id, pointPath, journalPath string
-		before                     int64
-		beforeErr                  error
-		measurement                windowPointCount
-		m                          *mover
+		w               syncRange
+		id, journalPath string
+		measure         bool
+		m               *mover
 	}
 	copies := make([]windowCopy, 0, len(windows))
 	defer func() {
@@ -443,19 +467,12 @@ func (b *syncLiveBackend) copyWindowOnce(ctx context.Context, source, target str
 		}
 	}()
 	for wi, w := range windows {
-		started := time.Now()
-		before, beforeErr := b.windowPointTotal(ctx, target, names, w)
-		event("sync_window_digest", map[string]any{"stage": "before", "source": source, "names": len(names), "seconds": time.Since(started).Seconds()})
 		data, _ := json.Marshal([]any{source, target, names, w.From, w.Until})
 		hash := sha256.Sum256(data)
 		id := hex.EncodeToString(hash[:])
 		path := fmt.Sprintf("%s.window-%d-%s", journalPath, wi, id[:16])
 		pointPath := path + ".window-points.json"
-		measurement := windowPointCount{Source: source, Window: w}
-		if beforeErr == nil {
-			measurement.Before = &before
-		}
-		measurement, err := readWindowPointCount(pointPath, measurement)
+		measure, err := prepareWindowRangeCounts(pointPath, windowPointCount{Source: source, Window: w})
 		if err != nil {
 			return syncCopyResult{}, err
 		}
@@ -467,27 +484,73 @@ func (b *syncLiveBackend) copyWindowOnce(ctx context.Context, source, target str
 		if m.transferIdle <= 0 {
 			m.transferIdle = defaultTransferIdle
 		}
-		copies = append(copies, windowCopy{w, id, pointPath, path, before, beforeErr, measurement, m})
+		copies = append(copies, windowCopy{w, id, path, measure, m})
 	}
 	progress, _ := ctx.Value(syncWindowProgressKey{}).(func(string, int, bool))
 	// Each worker completes all windows of one disjoint name range. This
 	// exposes fully processed names without waiting for a whole donor/window.
 	err := runSyncWindowRanges(ctx, len(names), b.o.copyStreams, func(ctx context.Context, start, end int) error {
 		fresh := false
+		var retry error
 		for _, copy := range copies {
 			err := func() error {
 				w, id, m, j := copy.w, copy.id, copy.m, copy.m.journal
-				c, release, err := b.windowController(ctx, m, source)
-				if err != nil {
-					return err
-				}
-				defer func() { release() }()
 				t := task{Stream: id, Source: source, Target: target, Start: int64(start), End: int64(end)}
 				m.stateMu.Lock()
 				if saved, ok := j.tasks[taskKey(t)]; ok {
 					t = saved
 				}
 				m.stateMu.Unlock()
+				pointPath := fmt.Sprintf("%s.range-%d-%d.window-points.json", copy.journalPath, start, end)
+				if err := chunkstore.ValidateNativeNames(names[start:end]); err != nil && (t.Native == nil || !t.Native.complete()) {
+					// Preserve the old binary split identities and any receipts already
+					// written by failure-driven splitting. Plan from known name bytes,
+					// before measuring or exporting a range the receiver cannot accept.
+					if copy.measure {
+						if _, err := prepareWindowRangeCounts(pointPath, windowPointCount{Source: source, Window: w}); err != nil {
+							return err
+						}
+					}
+					childCtx := context.WithValue(ctx, syncWindowProgressKey{}, func(_ string, n int, replayed bool) {
+						if n > 0 && !replayed {
+							fresh = true
+						}
+					})
+					path := fmt.Sprintf("%s.range-%d-%d", copy.journalPath, start, end)
+					res, err := b.splitWindowRange(childCtx, source, target, names[start:end], path, syncRanges{w}, err.Error(), true)
+					if err != nil {
+						return err
+					}
+					if res.Forbidden {
+						return errors.New("window split source or target became forbidden")
+					}
+					for _, n := range res.Failed {
+						markFailed(n)
+					}
+					return nil
+				}
+				c, release, err := b.windowController(ctx, m, source)
+				if err != nil {
+					return err
+				}
+				defer func() { release() }()
+				var measurement windowPointCount
+				if copy.measure {
+					measurement, err = b.beginWindowRangeCount(ctx, target, names[start:end], w, pointPath, t.Native != nil, source)
+					if err != nil {
+						return err
+					}
+				}
+				rangeFailed := false
+				finishCount := func() error {
+					if !copy.measure || measurement.After != nil {
+						return nil
+					}
+					if rangeFailed {
+						measurement.Before = nil
+					}
+					return b.finishWindowRangeCount(ctx, target, names[start:end], w, pointPath, measurement)
+				}
 				if t.Native == nil || !t.Native.complete() {
 					err := b.executeWindowRange(ctx, c, t, names[start:end])
 					if err != nil {
@@ -511,7 +574,8 @@ func (b *syncLiveBackend) copyWindowOnce(ctx context.Context, source, target str
 						for _, n := range res.Failed {
 							markFailed(n)
 						}
-						return nil
+						rangeFailed = true // children own their own counts; parent is uncertain
+						return finishCount()
 					}
 					fresh = true
 					m.stateMu.Lock()
@@ -521,22 +585,46 @@ func (b *syncLiveBackend) copyWindowOnce(ctx context.Context, source, target str
 						return err
 					}
 				}
-				for _, skip := range t.Native.Receipt.WindowSkipped {
+				skips := slices.Clone(t.Native.Receipt.WindowSkipped)
+				for _, attempt := range t.Native.Combines {
+					if attempt.Receipt != nil {
+						skips = append(skips, attempt.Receipt.WindowSkipped...)
+					}
+				}
+				for _, skip := range skips {
 					if skip.Timestamp >= w.From && skip.Timestamp < w.Until && skip.Ordinal >= 0 && skip.Ordinal < end-start {
-						markFailed(names[start+skip.Ordinal])
+						name := names[start+skip.Ordinal]
+						repaired, err := b.repairWindowBoundary(ctx, c, source, target, name, skip)
+						if err != nil {
+							return err
+						}
+						if repaired {
+							fresh = true
+							continue
+						}
+						rangeFailed = true
+						markFailed(name)
 						event("sync_window_boundary_skip", map[string]any{"level": "warn", "metric": names[start+skip.Ordinal], "timestamp": skip.Timestamp, "reason": skip.Reason})
 					}
 				}
 				for i, n := range names[start:end] {
 					if !t.Native.done(i) {
+						rangeFailed = true
 						markFailed(n)
 					}
 				}
-				return nil
+				return finishCount()
 			}()
 			if err != nil {
+				if ctx.Err() == nil && restartCopyError(err) {
+					retry = err
+					continue // other windows retain independent receipts
+				}
 				return err
 			}
+		}
+		if retry != nil {
+			return retry
 		}
 		if progress != nil {
 			progress(fmt.Sprintf("%s:%d:%d", journalPath, start, end), end-start, !fresh)
@@ -545,24 +633,6 @@ func (b *syncLiveBackend) copyWindowOnce(ctx context.Context, source, target str
 	})
 	if err != nil {
 		return syncCopyResult{}, err
-	}
-	for _, copy := range copies {
-		started := time.Now()
-		after, afterErr := b.windowPointTotal(ctx, target, names, copy.w)
-		measurement := copy.measurement
-		if measurement.After == nil && afterErr == nil {
-			if len(failed) > 0 {
-				measurement.Before = nil
-			}
-			measurement.After = &after
-			if err := atomicStateJSON(copy.pointPath, measurement); err != nil {
-				return syncCopyResult{}, err
-			}
-		}
-		event("sync_window_digest", map[string]any{"stage": "after", "source": source, "names": len(names), "seconds": time.Since(started).Seconds()})
-		if copy.beforeErr == nil && afterErr == nil {
-			event("sync_window_points", map[string]any{"scope": "serving_archive", "source": source, "names": len(names), "window": copy.w.Name, "before": copy.before, "after": after, "added": after - copy.before})
-		}
 	}
 	return syncCopyResult{Copied: len(names) - len(failed), Failed: sortedKeys(failed)}, nil
 }
@@ -586,6 +656,9 @@ func (b *syncLiveBackend) WindowPresence(ctx context.Context, source string, nam
 // gaps are ignored. Precise copy windows still own boundary skips and receipts;
 // an envelope may conservatively select a trailing coarse bucket for that copy.
 func (b *syncLiveBackend) WindowPresenceRanges(ctx context.Context, source string, names []string, windows syncRanges) (map[string][]syncDigest, error) {
+	if err := b.health.wait(ctx); err != nil {
+		return nil, err
+	}
 	var result map[string][]syncDigest
 	err := b.wait(ctx, "WindowPresenceRanges", source, func() error {
 		var err error
@@ -598,6 +671,10 @@ func (b *syncLiveBackend) WindowPresenceRanges(ctx context.Context, source strin
 	return result, err
 }
 
+type windowSelectionCapacity struct {
+	load func() (chan struct{}, error)
+}
+
 func (b *syncLiveBackend) windowPresenceRangesOnce(ctx context.Context, source string, names []string, windows syncRanges) (map[string][]syncDigest, error) {
 	if len(windows) == 0 {
 		return map[string][]syncDigest{}, nil
@@ -606,7 +683,7 @@ func (b *syncLiveBackend) windowPresenceRangesOnce(ctx context.Context, source s
 	// Match the donor's export capacity, leaving one slot for copy pulls.
 	// Older donors omit the capability and retain serial selection. Learn once
 	// per donor so disjoint groups share a bound without retaining queued pins.
-	v, _ := b.windowSelectionSlots.LoadOrStore(source, sync.OnceValues(func() (chan struct{}, error) {
+	v, _ := b.windowSelectionSlots.LoadOrStore(source, &windowSelectionCapacity{load: sync.OnceValues(func() (chan struct{}, error) {
 		var capability struct{ NativeExportConcurrency int }
 		if _, err := b.m.requestOnce(ctx, source, "/v1/native/capabilities", nil, &capability); err != nil {
 			return nil, err
@@ -614,9 +691,12 @@ func (b *syncLiveBackend) windowPresenceRangesOnce(ctx context.Context, source s
 		limit := max(1, min(chunkstore.MaxNativeExportConcurrency, capability.NativeExportConcurrency)-1)
 		event("sync_window_selection_capacity", map[string]any{"source": source, "exports": capability.NativeExportConcurrency, "selections": limit})
 		return make(chan struct{}, limit), nil
-	}))
-	slot, err := v.(func() (chan struct{}, error))()
+	})})
+	slot, err := v.(*windowSelectionCapacity).load()
 	if err != nil {
+		// OnceValues retains errors too. A restart must not poison this
+		// donor forever; remove only the generation we just observed.
+		b.windowSelectionSlots.CompareAndDelete(source, v)
 		return nil, err
 	}
 	select {
@@ -653,6 +733,13 @@ func (b *syncLiveBackend) windowPresenceRangesOnce(ctx context.Context, source s
 	conflict := errors.New("window selection conflict")
 	var readSubset func([]string) error
 	readSubset = func(subset []string) error {
+		if err := chunkstore.ValidateNativeNames(subset); err != nil && len(subset) > 1 {
+			mid := len(subset) / 2
+			if err := readSubset(subset[:mid]); err != nil {
+				return err
+			}
+			return readSubset(subset[mid:])
+		}
 		body, _ := json.Marshal(struct {
 			Session string
 			Names   []string
@@ -813,7 +900,11 @@ const syncWindowPinAge = 15 * time.Minute
 
 func (b *syncLiveBackend) beginWindowCopy() func() {
 	b.windowMu.Lock()
+	// Selection can prove absence and must retain its pending/revision fence.
+	// Repair only fills target holes from committed history; it uses a distinct
+	// pin so queued current writes cannot starve a closed historical window.
 	b.windowSources = &nativeController{mover: b.m, sessions: map[string]*nativeRemoteSession{}}
+	b.windowCopySources = &nativeController{mover: b.m, committedWindow: true, sessions: map[string]*nativeRemoteSession{}}
 	b.windowPinned = time.Now()
 	b.windowMu.Unlock()
 	return func() {
@@ -821,27 +912,34 @@ func (b *syncLiveBackend) beginWindowCopy() func() {
 		defer b.windowMu.Unlock()
 		b.windowSources.release()
 		b.windowSources = nil
+		b.windowCopySources.release()
+		b.windowCopySources = nil
 	}
 }
 
 func (b *syncLiveBackend) windowController(ctx context.Context, m *mover, source string) (*nativeController, func(), error) {
-	c := &nativeController{mover: m, sessions: map[string]*nativeRemoteSession{}}
+	committed := m.nativeWindow != nil && m.nativeWindow.Until <= time.Now().Unix()
+	c := &nativeController{mover: m, committedWindow: committed, sessions: map[string]*nativeRemoteSession{}}
 	b.windowMu.RLock()
 	if b.windowSources == nil {
 		b.windowMu.RUnlock()
 		return c, c.release, nil
 	}
-	if time.Since(b.windowPinned) >= syncWindowPinAge {
+	if b.windowRestarted.Load() || time.Since(b.windowPinned) >= syncWindowPinAge {
 		b.windowMu.RUnlock()
 		b.windowMu.Lock()
-		if b.windowSources != nil && time.Since(b.windowPinned) >= syncWindowPinAge {
+		if b.windowSources != nil && (b.windowRestarted.Swap(false) || time.Since(b.windowPinned) >= syncWindowPinAge) {
 			b.windowSources.release()
+			b.windowCopySources.release()
 			b.windowPinned = time.Now()
 		}
 		b.windowMu.Unlock()
 		b.windowMu.RLock()
 	}
 	shared := b.windowSources
+	if committed {
+		shared = b.windowCopySources
+	}
 	if shared == nil {
 		b.windowMu.RUnlock()
 		return c, c.release, nil
@@ -859,10 +957,9 @@ func (b *syncLiveBackend) windowController(ctx context.Context, m *mover, source
 	return c, b.windowMu.RUnlock, nil
 }
 
-// Borrowers release their read lock before retrying. Rotation happens only once
-// all current users finish, so a donor restart cannot invalidate a live borrow.
+// A nested digest can fail while its caller borrows a source pin. Mark it
+// stale without taking the exclusive lock; the next borrower rotates it once
+// all current users finish.
 func (b *syncLiveBackend) expireWindowPins() {
-	b.windowMu.Lock()
-	b.windowPinned = time.Time{}
-	b.windowMu.Unlock()
+	b.windowRestarted.Store(true)
 }
