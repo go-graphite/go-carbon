@@ -137,6 +137,7 @@ type Service struct {
 	// SetMaxTransfers changes live (SIGHUP) without a restart.
 	transferActive, transferLimit atomic.Int64
 	maintenance                   chan struct{}
+	reclaimMu                     sync.Mutex // serializes job transitions with their authorization checks
 	transferPool                  sync.Pool
 	mu                            sync.Mutex
 	handlers                      sync.WaitGroup
@@ -586,6 +587,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/v1/expiration/evidence", s.expirationEvidence)
 	mux.HandleFunc("/v1/maintenance/archive-anchors", s.archiveAnchors)
 	mux.HandleFunc("/v1/maintenance/sidecars", s.sidecars)
+	mux.HandleFunc("/v1/maintenance/reclaim-orphans", s.reclaimOrphans)
 	mux.HandleFunc("/v1/maintenance/mutation-proofs", s.mutationProofs)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		phasecpu.Set(phasecpu.Buckyd)

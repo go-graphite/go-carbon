@@ -1132,12 +1132,135 @@ are installed. Run `storectl maintain ACTION --help` for action flags.
 | `storectl maintain cold-pack` | Pack, unpack or downgrade an exclusively opened offline store; see [cold-pack](../../doc/cold-pack.md). |
 | `storectl maintain convert` | Import complete Whisper archives with identity-bound resume and verification; see [conversion](../../doc/shared-exact-blocks.md#bulk-conversion). |
 | `storectl maintain prune-empty-dirs` | Remove empty original directories while checking daemon readiness; see [pruning](../../internal/storemaint/prune/README.md). |
-| `storectl maintain reclaim-orphans` | Inspect orphaned staged imports offline; `-apply` publishes reclaimed ownership. |
+| `storectl maintain reclaim-orphans` | With `-online -host URL`, sweep unreferenced IDs through the live daemon; otherwise inspect orphaned staged imports offline; `-apply` publishes reclaimed ownership. With `-unreferenced-ids -below-id ID`, count (or with `-apply` delete) the keys of metric IDs that nothing references. |
 
 Offline actions retain the store's exclusive-open and source-binding checks.
 Stop the daemon before cold-pack, conversion into its store, or orphan reclaim.
+
+### Unreferenced metric IDs
+
+A metric generation keeps its data under per-ID key spaces: chunks (`c`),
+metric-prefixed continuation keys (`u`), continuation keys in every time bucket
+(`t` + bucket + `u`), revisions (`r`), transfer receipts (`a`) and mutation
+histories (`proof/ranges/`). When a catalog record is replaced or removed
+without dropping them, nothing reads them again and compaction keeps them.
+
+`storectl maintain reclaim-orphans -store DIR -unreferenced-ids -below-id ID`
+builds a bitmap of every referenced ID: catalog records, native reservations
+and receipts, combine intents, origins and pieces, staged transfer deletes and
+pending file cleanups. It then reports each maximal run of other IDs in
+`[-from-id, -below-id)` that still holds keys, per key space, with byte
+estimates (`EstimateDiskUsage`). The fence must be at least `-margin-ids`
+(default 16,777,216) below the allocator watermark, so recent reservations are
+never swept. The dry run opens the store read-only; `-apply` writes one range
+deletion per run and key space, and compaction frees the space later.
+`-min-run-ids N` leaves shorter runs alone, which bounds the number of range
+deletions; `-count-keys` also counts the keys (it scans every range).
+
+```sh
+storectl maintain reclaim-orphans -store /var/lib/carbon/store -unreferenced-ids -below-id 300000000 -from-id 90000000
+storectl maintain reclaim-orphans -store /var/lib/carbon/store -unreferenced-ids -below-id 300000000 -from-id 90000000 -apply
+```
 Pruning checks the running local daemon and retains its health and filesystem
 guards. Existing maintenance checkpoints and receipts retain their data format.
+
+### Online unreferenced-ID reclamation
+
+Use the running daemon's open database through buckyd; ingestion and render
+requests continue. Dry run is the default. The URL is the buckyd admin listener,
+and the secret file is the same JWT secret used by other maintenance commands.
+Root (`namespaces: ["*"]`) `read` permits status and dry-run jobs; root `update`
+is required to start or advance an apply job, and to cancel a job.
+
+```sh
+storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+  -secret-file /path/to/buckyd-secret -below-id 300000000 -from-id 90000000 -min-run-ids 64
+# After reviewing the dry-run result, repeat with -apply.
+storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+  -secret-file /path/to/buckyd-secret -action status
+storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+  -secret-file /path/to/buckyd-secret -action cancel
+# Resume an apply job after cancellation, client loss or daemon restart:
+storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+  -secret-file /path/to/buckyd-secret -action resume
+# Ramp an unfinished job to 256MiB/s without moving its cursor:
+storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+  -secret-file /path/to/buckyd-secret -action set-rate -bytes-per-second 268435456
+# Or resume it unpaced, retaining write-stall and L0 guards:
+storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+  -secret-file /path/to/buckyd-secret -action resume -bytes-per-second 0
+```
+
+`-batch-ids` (default 2^33) bounds each range deletion. `-batch-bytes`
+(default 1TiB) splits ranges by estimated disk usage, down to one ID.
+`-bytes-per-second` (default 32MiB/s) optionally caps estimated tombstone input;
+a positive rate additionally limits a range to about one second of input.
+A zero rate permits whole orphan runs, subject to the explicit bounds and store
+pressure. Each deletion checkpoints its cursor and pending span atomically;
+the next step flushes the tombstone so Pebble can form delete-only compaction
+hints. There is no synchronous manual compaction per range. Fully covered older
+SSTs can be dropped without rewriting their contents; partially covered files
+are left to normal background compaction. `done` means the tombstones are
+flushed, not that every physical byte has already been returned.
+
+Jobs pause during Pebble write stalls, at `-l0-threshold` (default 12 L0 sublevels),
+or when compaction debt reaches 5% of the disk footprint (bounded to 1..64GiB).
+Pressure guards remain active when unpaced. Existing store-wide I/O pacing applies.
+
+`resume` and `set-rate` accept `-bytes-per-second`, `-batch-ids`, `-batch-bytes`
+and `-l0-threshold`. Only explicitly supplied flags replace saved values, and
+the replacement is synced before another step. Existing jobs retain their old
+small bounds until explicitly widened, for example with `-batch-ids 8589934592
+-batch-bytes 1099511627776 -bytes-per-second 0`. `set-rate` prints status and exits
+without advancing or resuming; it takes effect between bounded requests and also
+works on paused or canceled jobs. Cancel interrupts a rate or flush wait; pending
+work remains durable. Pebble owns already submitted I/O, which can finish after
+cancel. New limits survive client loss and daemon restart. Fence, cursor and
+apply/dry mode cannot be overridden; even explicit `-apply=false` or fence flags
+on resume/set-rate are rejected. Start a new job to change those options. Resume
+signs an update-capable token automatically; repeating `-apply` is unnecessary
+and rejected.
+
+`GET /v1/maintenance/reclaim-orphans` returns status. POST accepts
+`{"Action":"start","Options":{"Below":300000000,"From":90000000,"Margin":16777216,"MinRunIDs":64,"Apply":false}}`,
+or `{"Action":"step"}`, `{"Action":"resume"}`, `{"Action":"cancel"}`.
+Rate patches use a separate, restricted object, for example
+`{"Action":"set-rate","Rate":{"BytesPerSecond":0,"MaxIDs":131072,"MaxBytes":134217728,"L0Threshold":8}}`
+or `{"Action":"resume","Rate":{"BytesPerSecond":268435456}}`.
+Omitted or null rate fields retain the saved value; byte/ID bounds and the L0
+threshold must be positive. Unknown fields (including fence, mode or cursor
+fields inside `Rate`) and `Options` on resume/set-rate are rejected. The API
+retains its start default of 32MiB/s for omitted/zero `Options.BytesPerSecond`;
+use an explicit zero in `Rate` to remove pacing. Changing an apply job's rate
+requires root `update`, just like advancing it; dry-run rate changes need `read`.
+Only one job exists per store. Every POST step performs at most one range
+deletion or pending flush; storectl drives those steps until done. Disconnecting
+leaves a durable cursor without an unattended background sweep. Resume retains
+stored options except explicitly patched rate limits; a completed or canceled job can be replaced with a new
+start. If a canceled job has a pending flush, resume it before starting a
+new job. No `-store` open occurs in online mode; offline mode remains available.
+
+The job captures the allocator watermark and one consistent snapshot of all
+durable references. It also retains IDs from this process's earliest import
+reservation onward: those reservations can still publish from memory. This also covers
+non-contiguous combine preparation reservations beyond an intent's first-ID
+plus count envelope.
+This deliberately leaves some new orphans for a later process lifetime; an ID
+margin alone cannot protect an old, long-running reservation. Native/combine
+intents, receipts, pieces and origins are included in the live bitmap. A fresh
+bitmap is built after restart; the original fence, bucket list and cursor stay
+fixed. The snapshot is released before deletion so it does not pin SST files.
+
+A synced transaction records each tombstone together with its pending
+flush span and next cursor. Restart replays the pending flush before
+advancing, including when the deleted keys are already invisible. Status
+reports estimated orphan bytes and disk bytes before/after. Reclaimed bytes
+are the positive net disk reduction, affected by concurrent writes and delayed
+obsolete-file removal. Prometheus exports `store_orphan_reclaim_ids_swept`
+(ID/key-space pairs), `ranges_deleted`, `estimated_bytes`, `reclaimed_bytes`,
+`paused`, and `state` under the same `store_orphan_reclaim_` prefix. These are
+per-job gauges, restored from the durable checkpoint on daemon startup; state codes are idle=0, running=1, paused=2, canceled=3 and done=4.
+
 
 ## Input journal inventory
 

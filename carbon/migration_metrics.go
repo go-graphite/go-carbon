@@ -37,6 +37,7 @@ type metricSpec struct {
 }
 
 type migrationSnapshot struct {
+	orphanReclaim                         store.OnlineReclaimStatus
 	sidecars                              store.SidecarInventory
 	migration, running                    bool
 	migrationStateBusy                    bool
@@ -156,6 +157,19 @@ var migrationMetricSpecs = func() []metricSpec {
 	specs := []metricSpec{
 		counter("pending_checkpoint_failures_total", "Pending checkpoint load, sync or retirement failures; recovery sources remain retained.", func(s *migrationSnapshot) float64 { return float64(s.pendingRecoveryFailures) }),
 
+		gauge("store_orphan_reclaim_ids_swept", "ID/key-space pairs swept in the current durable job.", func(s *migrationSnapshot) float64 { return float64(s.orphanReclaim.SweptIDs) }),
+		gauge("store_orphan_reclaim_ranges_deleted", "Range tombstones committed by the current durable job.", func(s *migrationSnapshot) float64 { return float64(s.orphanReclaim.RangesDeleted) }),
+		gauge("store_orphan_reclaim_estimated_bytes", "Estimated orphan bytes visited by the current durable job.", func(s *migrationSnapshot) float64 { return float64(s.orphanReclaim.EstimatedBytes) }),
+		gauge("store_orphan_reclaim_reclaimed_bytes", "Positive net store disk reduction observed during the current job; concurrent writes affect this value.", func(s *migrationSnapshot) float64 { return float64(s.orphanReclaim.ReclaimedBytes) }),
+		gauge("store_orphan_reclaim_paused", "One when orphan reclamation yields to storage pressure.", func(s *migrationSnapshot) float64 {
+			if s.orphanReclaim.State == "paused" {
+				return 1
+			}
+			return 0
+		}),
+		gauge("store_orphan_reclaim_state", "Orphan job state: idle=0, running=1, paused=2, canceled=3, done=4.", func(s *migrationSnapshot) float64 {
+			return float64(map[string]int{"running": 1, "paused": 2, "canceled": 3, "done": 4}[s.orphanReclaim.State])
+		}),
 		gauge("store_metrics_snapshot_age_seconds", "Age of the background Pebble/cache observation; grows if storage I/O stalls the sampler. Application counters remain live.", func(s *migrationSnapshot) float64 { return s.storeSnapshotAge }),
 		gauge("store_ooo_sidecars", "Sidecars currently present; complete when store_ooo_inventory_ready is 1.", func(s *migrationSnapshot) float64 { return float64(s.sidecars.Count) }),
 		gauge("store_ooo_sidecar_points", "Physical sidecar records, including expired slots.", func(s *migrationSnapshot) float64 { return float64(s.sidecars.Points) }),
@@ -722,6 +736,7 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 		s.admission = cache.AdmissionStats()
 	}
 	if db != nil {
+		s.orphanReclaim = db.OnlineReclaimTelemetry()
 		st, sidecars, ok := db.TelemetryStats()
 		if !ok {
 			c.skipped.Add(1)
