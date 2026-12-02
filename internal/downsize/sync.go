@@ -451,6 +451,8 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 
 	defer func() { result = errors.Join(result, o.issues.checkpoint()) }()
 	s := &syncer{o: o, b: b, j: j, forbid: map[string]bool{}, failedCp: map[string]bool{}, copied: map[string]bool{}, started: time.Now()}
+	// Read the previous progress file before any phase begins or rewrites it.
+	s.prog.bytes = newByteProgress(filepath.Join(o.state, "progress.json"))
 	if err := s.preserveWindowRetryProgress(); err != nil {
 		return err
 	}
@@ -470,6 +472,9 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 	event("sync_start", map[string]any{"to": o.to, "from": o.from, "ring": o.ring, "prefix": o.prefix, "state": o.state, "streams": o.streams, "verify_batch": o.batch, "max_rounds": o.maxRounds, "round_limit": o.roundLimit(), "rescan_all": o.rescanAll, "windows": o.windows.String(), "sample_every": o.sampleEvery, "resumed_rows": len(j.rows) - 1, "effective": o.policy})
 	ctx, cancelFile := context.WithCancelCause(ctx)
 	defer cancelFile(nil)
+	// Nested copies report committed batch bytes; a resume continues the count.
+	copiedBytes := s.prog.bytes
+	ctx = withCopyBytes(ctx, copiedBytes.observe)
 	progressCtx, stopProgress := context.WithCancel(ctx)
 	go s.progressLoop(progressCtx, o.progress)
 	var progressJournalErr error
@@ -527,6 +532,7 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 			snap.PhaseRegressions = j.progress.PhaseRegressions
 			j.mu.Unlock()
 		}
+		copiedBytes.fill(&snap)
 		return snap
 	}, cancelFile)
 	err = s.run(ctx)

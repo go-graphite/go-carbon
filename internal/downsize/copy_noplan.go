@@ -158,6 +158,8 @@ type planFreeCopier struct {
 	sizer     *batchSizer
 	serverMax int64
 	stats     copyStats
+	bytes     *byteProgress            // own progress file; done comes from the journal
+	onBytes   func(string, int, int64) // enclosing controller, if any
 	started   time.Time
 	multi     bool
 }
@@ -227,6 +229,7 @@ func planFreeCopy(ctx context.Context, o copyOptions) error {
 		progress.lastSuccess = progress.now()
 	}
 	c := &planFreeCopier{hostWaiter: &hostWaiter{m: m, tick: o.tick, maxBackoff: o.maxBackoff, stallTimeout: o.stallTimeout, progress: progress, observeWait: o.onWaiting}, progress: progress, o: o, started: time.Now(), multi: len(o.froms) > 1}
+	c.bytes, c.onBytes = newByteProgress(""), copyBytesObserver(ctx)
 	var target copyStatus
 	sourceTransfers := 0
 	for _, from := range o.froms {
@@ -577,6 +580,10 @@ func (c *planFreeCopier) send(ctx context.Context, source string, names []string
 			}
 			c.progress.success()
 			c.stats.bytes.Add(bytes)
+			c.bytes.observe(source, len(names), bytes)
+			if c.onBytes != nil {
+				c.onBytes(source, len(names), bytes)
+			}
 			batches := c.stats.batches.Add(1)
 			event("batch", map[string]any{"source": source, "first": names[0], "last": names[len(names)-1], "names": len(names), "bytes": bytes, "seconds": time.Since(start).Seconds(), "batches": batches, "next_batch_names": c.sizer.names()})
 			return nil
@@ -786,6 +793,7 @@ type copyJournal struct {
 	file           *os.File
 	ranges         []copyRange
 	completedNames int64
+	completedBytes int64 // X-Transfer-Bytes of done rows; every journal records them
 	onProgress     func(int64, bool)
 }
 
@@ -851,6 +859,7 @@ func openCopyJournal(path, identity string) (*copyJournal, error) {
 		case "done":
 			j.ranges = append(j.ranges, copyRange{row.Source, row.First, row.Last})
 			j.completedNames += int64(row.Names)
+			j.completedBytes += row.Bytes
 		}
 	}
 	if err := f.Truncate(good); err != nil {
@@ -904,6 +913,7 @@ func (j *copyJournal) appendRows(rows []copyRow) error {
 	for _, row := range rows {
 		if row.Kind == "done" {
 			j.completedNames += int64(row.Names)
+			j.completedBytes += row.Bytes
 		}
 	}
 	if j.onProgress != nil {
