@@ -258,32 +258,10 @@ func openSyncJournal(path, identity string, checkpointOptions ...string) (*syncJ
 		f.Close()
 		return nil, err
 	}
-	reader := bufio.NewReaderSize(f, 1<<20)
-	for {
-		line, err := reader.ReadBytes('\n')
-		if errors.Is(err, io.EOF) {
-			break // a torn final line is truncated below
-		}
-		if err != nil {
-			f.Close()
-			return nil, err
-		}
-		var row syncRow
-		if err := json.Unmarshal(line, &row); err != nil {
-			f.Close()
-			return nil, fmt.Errorf("journal %s: corrupt row at byte %d: %w", path, good, err)
-		}
-		good += int64(len(line))
-		if len(j.rows) == 0 && (row.Kind != "header" || row.Identity != identity) {
-			f.Close()
-			return nil, fmt.Errorf("journal %s: missing or invalid sync header; refusing fresh start", path)
-		}
-		if row.Kind == "header" && row.Identity != identity {
-			f.Close()
-			return nil, fmt.Errorf("journal %s belongs to another sync (%s); use a new --state", path, row.Identity)
-		}
-		j.rows = append(j.rows, row)
-		j.progress.apply(row)
+	good, err = replaySyncJournal(f, path, identity, good, j)
+	if err != nil {
+		f.Close()
+		return nil, err
 	}
 	if err := f.Truncate(good); err != nil {
 		f.Close()
@@ -375,7 +353,8 @@ type syncResidual struct {
 }
 
 type syncer struct {
-	phaseMu              sync.Mutex // phase entry and progress publication are one transition
+	phaseMu              sync.Mutex  // phase entry and progress publication are one transition
+	pipeMu               *sync.Mutex // overlapping copy waves: held except around I/O (syncWavePipe)
 	resume               syncPhasePosition
 	phaseJournal         bool
 	newScope             []string
@@ -453,6 +432,8 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 
 	defer func() { result = errors.Join(result, o.issues.checkpoint()) }()
 	s := &syncer{o: o, b: b, j: j, forbid: map[string]bool{}, failedCp: map[string]bool{}, copied: map[string]bool{}, started: time.Now()}
+	// Read the previous progress file before any phase begins or rewrites it.
+	s.prog.bytes = newByteProgress(filepath.Join(o.state, "progress.json"))
 	if err := s.preserveWindowRetryProgress(); err != nil {
 		return err
 	}
@@ -472,6 +453,9 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 	event("sync_start", map[string]any{"to": o.to, "from": o.from, "ring": o.ring, "prefix": o.prefix, "state": o.state, "streams": o.streams, "verify_batch": o.batch, "max_rounds": o.maxRounds, "round_limit": o.roundLimit(), "rescan_all": o.rescanAll, "windows": o.windows.String(), "sample_every": o.sampleEvery, "resumed_rows": len(j.rows) - 1, "effective": o.policy})
 	ctx, cancelFile := context.WithCancelCause(ctx)
 	defer cancelFile(nil)
+	// Nested copies report committed batch bytes; a resume continues the count.
+	copiedBytes := s.prog.bytes
+	ctx = withCopyBytes(ctx, copiedBytes.observe)
 	progressCtx, stopProgress := context.WithCancel(ctx)
 	go s.progressLoop(progressCtx, o.progress)
 	var progressJournalErr error
@@ -529,6 +513,7 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 			snap.PhaseRegressions = j.progress.PhaseRegressions
 			j.mu.Unlock()
 		}
+		copiedBytes.fill(&snap)
 		return snap
 	}, cancelFile)
 	err = s.run(ctx)
@@ -815,7 +800,10 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 			eligible = append(eligible, n)
 		}
 	}
-	excluded, err := s.expectedAbsent(ctx, eligible)
+	var excluded map[string]bool
+	var err error
+	// Target and donor expiration evidence only reads the stores.
+	s.ioUnlocked(func() { excluded, err = s.expectedAbsent(ctx, eligible) })
 	if err != nil {
 		return syncCopyResult{}, err
 	}
@@ -869,7 +857,7 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 	if err != nil {
 		return syncCopyResult{}, err
 	}
-	if err := s.redoImport(ctx, source, names, phase); err != nil {
+	if err := s.redoImport(ctx, source, names, phase, round); err != nil {
 		return syncCopyResult{}, err
 	}
 	event("sync_copy", map[string]any{"phase": phase, "round": round, "source": source, "names": len(names), "journal": journal})
@@ -899,7 +887,10 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 		if phase == "fill" {
 			ctx = context.WithValue(ctx, syncCopyProgressKey{}, s.prog.copyCommitted)
 		}
-		res, err = s.b.Copy(ctx, source, s.o.to, names, journal)
+		if phase == "missing-batch" {
+			ctx = context.WithValue(ctx, syncAbsentCopyKey{}, true)
+		}
+		s.ioUnlocked(func() { res, err = s.b.Copy(ctx, source, s.o.to, names, journal) })
 	}
 	if err != nil {
 		return res, err
@@ -1230,11 +1221,17 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	native, _ := s.b.(interface{ windowFailureReason(string) string })
 	for _, n := range names {
 		for _, h := range latest[n] {
 			reason := "copy_failed"
 			if limit := s.o.roundLimit(); limit > 0 && s.sum.Rounds >= limit {
 				reason = "round_limit"
+			}
+			if native != nil {
+				if why := native.windowFailureReason(n); why != "" {
+					reason = "native window copy unconverged: " + why
+				}
 			}
 			switch {
 			case s.forbid[h.Source]:

@@ -49,8 +49,18 @@ storectl ◀──── NativeReceipt (copied bitmap, skips, SST identities) �
    selected metric names and identify the names missing on the target.
    `--ring` keeps only names the target owns. `--names` restricts the selected
    names to a fixed list.
-2. **copy** — native-pull missing names from a source that holds them, after
-   batched retention checks, in bounded waves (window-only exports with `--window --no-full-history`).
+2. **copy** — copy missing names from a source that holds them, after batched
+   retention checks, in bounded waves. The default `--copy-engine metric` uses
+   the metric engine (`/v1/transfer/pull`, target wins). With `--copy-engine
+   native` the target native-pulls them whole (`/v1/native/pull`, plain donor
+   pin, create-if-absent SSTs) in ranges of at most 4,096 names; names the target
+   holds by then, names the donor is still writing (deferred by the pin), failed
+   ranges and stores without the native endpoint use the metric engine. Native copies are credited in the same copy journal, so resume
+   never repeats them, and `--resume` may switch the engine. The target admits
+   `store-native-import-concurrency` native pulls at once (default 1), so on a
+   target whose pebble ingest is slow the metric engine's parallel streams are
+   faster; compare both on one host first. Window-only exports run with
+   `--window --no-full-history`.
 3. **verify** — read source and target over every archive and window
    (`/v1/transfer/digest` and `/render/` point reads) and list holes per
    `(name, source)`. Later rounds re-read only names that were filled or changed.
@@ -247,9 +257,12 @@ Windows are half-open `[FROM, UNTIL)` in Unix seconds.
 - `--no-copy` makes verification read-only: missing coverage stays residual.
   `--no-verify` stops after discovery/copy and does not prove readiness.
 - `--streams` is the total per-host transfer budget, default 64. Unless set explicitly,
-  the default is lowered to the smallest `max_transfers` the source or target
-  advertises, so it never causes 429 storms; an explicit value is used as given. Zero
-  resolves only the advertised capacity (the smallest advertised per-host cap for end-to-end sync).
+  verification uses the smallest `max_transfers` any source or the target advertises,
+  and each donor's copy streams are min(budget, that donor's, the target's
+  `max_transfers`), so a small donor no longer slows the others' copy; nothing causes
+  429 storms. An explicit value is used as given for every phase. Zero resolves only
+  the advertised capacity. Absent-name waves hold verify-batch × that donor's copy
+  streams names, at least 8 native ranges (32,768 names) with the native engine.
   `--progress-interval` defaults to 60s for sync. Verify and copy are serial phases, so each can use the
   entire budget. Native window fills run disjoint ranges of at most 4,096 names
   concurrently up to this budget, preserving donor order and durable range receipts.
@@ -361,6 +374,22 @@ storectl sync --resume /var/lib/carbon/sync-state
 storectl sync --resume /var/lib/carbon/sync-state --streams 8 --rate 100000000
 ```
 
+Changing the copy rate needs no restart. `storectl rate` writes `rate.json` in
+the state folder; the running sync applies it within 5 seconds and logs
+`sync_rate_changed`. A later `--resume` without `--rate` keeps it, and an
+explicit `--rate` on resume replaces it. Without a value, it prints the live rate:
+
+```sh
+storectl rate --state /var/lib/carbon/sync-state 300000000
+storectl rate --state /var/lib/carbon/sync-state
+```
+
+A resume replays the journal on every CPU (`sync_journal_replayed` reports its
+rows, bytes and seconds). A wave that finished with failed names is retried
+with its original input on resume. Its child journal credits the completed
+batches without a transfer, so the retry logs `sync_wave_retry` and is not
+counted as a redo.
+
 `--streams`, `--rate` (aggregate copied bytes/s, paced between completed
 batches; zero means unlimited) and `--cache-threshold`, plus the READY inputs `--carbonapi-url`,
 `--period` and `--gap-ledger-complete`, may override a saved run. For example,
@@ -392,6 +421,44 @@ The `sync_jwt_secret` event logs the path and the config it came from; a failing
 token hourly at request time, including after idle phases. It rereads the secret
 file on renewal. Only the secret path is saved; tokens and signing keys remain in
 memory. A token-minting wrapper or `BUCKYD_TOKEN` is unnecessary for sync.
+
+## Finish-first merge (`merge`)
+
+`storectl merge` folds donor stores into a target with bucky semantics and no
+READY phase. The pass is done when it completes, and skipped names are reported.
+
+```bash
+storectl merge --to http://TARGET:4242 --from http://DONOR1:4242,http://DONOR2:4242 \
+  --state /var/lib/carbon/merge --streams 32 --until CUTOVER_UNIX
+```
+
+- The name list is the union of the donors' names, written once to
+  `STATE/names`. `--limit` and `--after` select a range.
+- For each batch of names and each donor, the tool reads a `sum-v1` digest of
+  both sides over `[1, --until)`; `--until 0` digests the full history. Names
+  whose non-empty donor archives already equal the target's are done without a
+  write. All other names are merged with `POST /v1/transfer/pull` on the target.
+  The target exports them from the donor and imports them with a union: existing
+  target points win and donor-only points are added. A retention mismatch is a
+  409 and the name is skipped. `--no-digest` pulls every name.
+- Choose `--until` at or just after the donor's last write. Target points
+  written after that time make the digests differ, which costs only extra pulls.
+  A window that ends before the donor's last write can miss donor points written
+  after its end.
+- `STATE/done.log` and `STATE/errors.log` (name, source, reason) are append-only
+  and fsynced. A rerun with the same `--state` skips done names.
+- A failing batch is retried and then halved until single names fail on their
+  own. A single name gets `--retries` attempts. 429, 502, 503, 504 and
+  connection errors are waited out for up to `--wait-out` (default 30m).
+  Afterwards, one retry pass runs over every name that is not done.
+- `STATE/streams`, when present, sets the stream count and is read before
+  each batch, so tuning needs no restart.
+- `STATE/report.json` holds the totals, the skipped names with their reasons and
+  a digest parity sample of `--sample` names against every donor (equal, missing
+  on target, differ). With target-wins merges, "differ" is expected wherever the
+  target kept its own value.
+- Exit status is 0 when the pass completed, even with skipped names. A
+  configuration or state-directory error exits non-zero.
 
 ## READY and block inputs
 
