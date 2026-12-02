@@ -291,6 +291,7 @@ func (s *syncer) restorePhase() error {
 	for _, r := range s.j.rows {
 		if r.Kind == "discovered" {
 			s.sum.Discovered, s.sum.Missing, s.sum.NotOwned, s.sum.OnTarget, s.both = r.Names, r.Missing, r.NotOwned, r.OnTarget, r.Both
+			s.sum.Unchanged = r.Unchanged
 		}
 	}
 	if saved.Summary.Discovered > 0 {
@@ -485,6 +486,8 @@ func (s *syncer) hasPendingWindowSelections() bool {
 
 // Stream budgets and verification batch boundaries do not invalidate a data
 // proof. Native missing-window selections alone freeze their batching contract.
+// Windows saved before they settled match the requested windows clipped at the
+// older horizon; settling more of the requested period is not a scope change.
 func (s *syncer) compatiblePhaseOptions(options string) bool {
 	var saved, current struct {
 		Settle  int64
@@ -494,9 +497,7 @@ func (s *syncer) compatiblePhaseOptions(options string) bool {
 	if json.Unmarshal([]byte(options), &saved) != nil || json.Unmarshal([]byte(syncCheckpointOptions(s.o)), &current) != nil {
 		return false
 	}
-	a, _ := json.Marshal(saved.Windows)
-	b, _ := json.Marshal(current.Windows)
-	if saved.Settle != current.Settle || string(a) != string(b) {
+	if saved.Settle != current.Settle || !s.settledWindowsCompatible(saved.Windows) {
 		return false
 	}
 	if saved.Batch != current.Batch {

@@ -91,10 +91,11 @@ type syncSkip struct {
 
 // syncProgress is the live counter set the progress ticker reports.
 type syncProgress struct {
-	nextVerifyNames *int64 // immutable count for the next convergence pass, guarded by mu
-	durableFloor    int64  // completed verification receipts, visible while replaying
-	copyActive      int64  // fresh committed names in the unfinished source list
-	copyFresh       int64  // fresh committed names over this phase
+	nextVerifyNames *int64        // immutable count for the next convergence pass, guarded by mu
+	bytes           *byteProgress // copied batch bytes per phase; set before the first phase
+	durableFloor    int64         // completed verification receipts, visible while replaying
+	copyActive      int64         // fresh committed names in the unfinished source list
+	copyFresh       int64         // fresh committed names over this phase
 	copyObserved    bool
 	mu              sync.Mutex
 	phase           string
@@ -129,6 +130,7 @@ func (p *syncProgress) beginReplay(phase string, total int, durable int64) {
 	p.copyActive, p.copyFresh, p.copyObserved = 0, 0, false
 	p.done.Store(0)
 	p.replayed.Store(0)
+	p.bytes.begin()
 }
 
 // advance accepts replayed or live durable receipts without moving backwards.
@@ -679,7 +681,9 @@ func (s *syncer) checkFull(ctx context.Context, row *syncRow, names []string, sc
 		for _, a := range keyed[key] {
 			from, until := syncWindow(now, a, s.o.settle)
 			if s.frontier != nil {
-				until = min(until, s.verificationHorizon())
+				// Only slots ending by the horizon: the history proof covers
+				// exactly these, and a resume compares what the first run did.
+				until = min(until, s.verificationHorizon()/a.Step*a.Step)
 			}
 			if from >= until {
 				continue

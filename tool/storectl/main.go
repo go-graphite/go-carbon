@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 
 	"github.com/go-graphite/go-carbon/internal/downsize"
+	"github.com/go-graphite/go-carbon/internal/mergepass"
 )
 
 // BuildVersion may be set by release builds; source builds use Go's VCS stamp.
@@ -67,6 +68,8 @@ func run(args []string) error {
 		case "rate":
 			// A control write, not a sync: never publish progress metrics for it.
 			return downsize.SyncRateMain(args[1:], os.Stdout)
+		case "merge":
+			return mergepass.Main(args[1:])
 		}
 	}
 	return downsize.MainWithMetrics(args, version())

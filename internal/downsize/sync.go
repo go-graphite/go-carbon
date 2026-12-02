@@ -103,6 +103,7 @@ type syncOptions struct {
 	rescanAll        bool // opt in to full-catalog convergence with a mutation frontier
 	settle           time.Duration
 	windows          syncRanges
+	changedSince     int64 // --changed-since: scope only names a donor wrote at or after this Unix time
 	readyFrontier    bool
 	sourceScope      bool // verify only names a source held at discovery (READY off, the default)
 	sampleEvery      int
@@ -214,6 +215,7 @@ type syncRow struct {
 	OnTarget              int                      `json:"on_target,omitempty"`
 	Both                  int                      `json:"both,omitempty"`
 	NotOwned              int                      `json:"not_owned,omitempty"`
+	Unchanged             int                      `json:"unchanged_since,omitempty"` // discovered: names no donor wrote since --changed-since
 	Time                  string                   `json:"time"`
 }
 
@@ -333,6 +335,7 @@ type syncPhase struct {
 
 type syncSummary struct {
 	Discovered, OnTarget, Missing, NotOwned, Short  int
+	Unchanged                                       int // donor names out of scope: unchanged since --changed-since
 	Copied, CopyFailed                              int
 	Verified, HoleNames, HolePoints                 int
 	Filled, Residual, ResidualPoints, ResidualNames int
@@ -348,7 +351,8 @@ type syncResidual struct {
 }
 
 type syncer struct {
-	phaseMu              sync.Mutex // phase entry and progress publication are one transition
+	phaseMu              sync.Mutex  // phase entry and progress publication are one transition
+	pipeMu               *sync.Mutex // overlapping copy waves: held except around I/O (syncWavePipe)
 	resume               syncPhasePosition
 	phaseJournal         bool
 	newScope             []string
@@ -372,6 +376,7 @@ type syncer struct {
 	down                 sync.Map        // store -> reason: unavailable for --host-wait
 	expectedAbsences     sync.Map        // current invocation, never historical exclusions
 	digests              sync.Map        // store -> bool: serves /v1/transfer/digest
+	changedFallback      sync.Map        // store -> true: lists no activity, full scope
 	prog                 syncProgress
 }
 
@@ -379,6 +384,9 @@ func syncIdentity(o syncOptions) (string, error) {
 	identityFields := map[string]any{"to": o.to, "from": o.from, "ring": o.ring, "prefix": o.prefix, "windows": o.windows.String(), "sample_every": o.sampleEvery}
 	if o.restartWindow {
 		identityFields["restart_window"] = true
+	}
+	if o.changedSince > 0 {
+		identityFields["changed_since"] = o.changedSince
 	}
 	if o.namesHash != "" {
 		identityFields["names_sha256"] = o.namesHash
@@ -421,6 +429,8 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 
 	defer func() { result = errors.Join(result, o.issues.checkpoint()) }()
 	s := &syncer{o: o, b: b, j: j, forbid: map[string]bool{}, failedCp: map[string]bool{}, copied: map[string]bool{}, started: time.Now()}
+	// Read the previous progress file before any phase begins or rewrites it.
+	s.prog.bytes = newByteProgress(filepath.Join(o.state, "progress.json"))
 	if err := s.preserveWindowRetryProgress(); err != nil {
 		return err
 	}
@@ -440,6 +450,9 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 	event("sync_start", map[string]any{"to": o.to, "from": o.from, "ring": o.ring, "prefix": o.prefix, "state": o.state, "streams": o.streams, "verify_batch": o.batch, "max_rounds": o.maxRounds, "round_limit": o.roundLimit(), "rescan_all": o.rescanAll, "windows": o.windows.String(), "sample_every": o.sampleEvery, "resumed_rows": len(j.rows) - 1, "effective": o.policy})
 	ctx, cancelFile := context.WithCancelCause(ctx)
 	defer cancelFile(nil)
+	// Nested copies report committed batch bytes; a resume continues the count.
+	copiedBytes := s.prog.bytes
+	ctx = withCopyBytes(ctx, copiedBytes.observe)
 	progressCtx, stopProgress := context.WithCancel(ctx)
 	go s.progressLoop(progressCtx, o.progress)
 	var progressJournalErr error
@@ -497,6 +510,7 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 			snap.PhaseRegressions = j.progress.PhaseRegressions
 			j.mu.Unlock()
 		}
+		copiedBytes.fill(&snap)
 		return snap
 	}, cancelFile)
 	err = s.run(ctx)
@@ -783,7 +797,10 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 			eligible = append(eligible, n)
 		}
 	}
-	excluded, err := s.expectedAbsent(ctx, eligible)
+	var excluded map[string]bool
+	var err error
+	// Target and donor expiration evidence only reads the stores.
+	s.ioUnlocked(func() { excluded, err = s.expectedAbsent(ctx, eligible) })
 	if err != nil {
 		return syncCopyResult{}, err
 	}
@@ -858,7 +875,10 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 		if phase == "fill" {
 			ctx = context.WithValue(ctx, syncCopyProgressKey{}, s.prog.copyCommitted)
 		}
-		res, err = s.b.Copy(ctx, source, s.o.to, names, journal)
+		if phase == "missing-batch" {
+			ctx = context.WithValue(ctx, syncAbsentCopyKey{}, true)
+		}
+		s.ioUnlocked(func() { res, err = s.b.Copy(ctx, source, s.o.to, names, journal) })
 	}
 	if err != nil {
 		return res, err
@@ -1188,11 +1208,17 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	native, _ := s.b.(interface{ windowFailureReason(string) string })
 	for _, n := range names {
 		for _, h := range latest[n] {
 			reason := "copy_failed"
 			if limit := s.o.roundLimit(); limit > 0 && s.sum.Rounds >= limit {
 				reason = "round_limit"
+			}
+			if native != nil {
+				if why := native.windowFailureReason(n); why != "" {
+					reason = "native window copy unconverged: " + why
+				}
 			}
 			switch {
 			case s.forbid[h.Source]:
@@ -1597,7 +1623,7 @@ func (s *syncer) summary(err error) {
 	}
 	fields := map[string]any{
 		"to": s.o.to, "discovered": s.sum.Discovered, "on_target_at_start": s.sum.OnTarget, "target_only_skipped": s.targetOnlySkipped(), "missing": s.sum.Missing,
-		"short_skipped": s.sum.Short, "not_owned": s.sum.NotOwned, "copied": s.sum.Copied, "copy_failed": s.sum.CopyFailed,
+		"short_skipped": s.sum.Short, "not_owned": s.sum.NotOwned, "copied": s.sum.Copied, "copy_failed": s.sum.CopyFailed, "unchanged_since": s.sum.Unchanged,
 		"verified": s.sum.Verified, "hole_names": s.sum.HoleNames, "hole_points": s.sum.HolePoints, "filled": s.sum.Filled,
 		"rounds": s.sum.Rounds, "residual": s.sum.Residual, "residual_names": s.sum.ResidualNames, "residual_points": points,
 		"pending_selections": pendingSelections, "residual_detail": residual, "forbidden_sources": forbidden, "phases": phases, "seconds": time.Since(s.started).Seconds(),

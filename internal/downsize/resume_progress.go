@@ -32,6 +32,7 @@ type syncDiscoveryCheckpoint struct {
 	UnionBytes                               int64             `json:"union_bytes"`
 	MissingBytes                             int64             `json:"missing_bytes"`
 	Names, Missing, NotOwned, OnTarget, Both int
+	Unchanged                                int `json:",omitempty"`
 }
 
 func cloneCursors(m map[string]string) map[string]string {
@@ -112,6 +113,7 @@ type progressSnapshot struct {
 	Quarantined              int64                `json:"quarantined"`
 	PolicySkipped            int64                `json:"policy_skipped"`
 	OwnershipExcluded        int64                `json:"ownership_excluded"`
+	UnchangedSince           int64                `json:"names_unchanged_since,omitempty"`
 	RepairFailedNames        int64                `json:"repair_failed_names"`         // distinct names still missing after an accepted fill
 	NextVerifyNames          *int64               `json:"next_verify_names,omitempty"` // distinct names after this fill; nil until planned
 	WaitingForStore          bool                 `json:"waiting_for_store"`
@@ -129,15 +131,23 @@ type progressSnapshot struct {
 	Copied                   int64                `json:"names_copied"`
 	Holes                    int64                `json:"holes"` // cumulative hole point observations across rounds
 	Rate                     float64              `json:"names_per_second"`
-	Updated                  time.Time            `json:"last_update"`
-	Status                   string               `json:"status"`
-	Error                    string               `json:"error,omitempty"`
+	// Copied batch bytes in this phase and round; observational only. A resume
+	// of the same phase continues the count saved here (older files: zero).
+	BytesDone            int64              `json:"bytes_done"`
+	BytesPerSecond       float64            `json:"bytes_per_second"`
+	BytesLeftEstimate    int64              `json:"bytes_left_estimate"` // names left x recent bytes/name; -1 unknown
+	BytesPerName         float64            `json:"bytes_per_name,omitempty"`
+	BytesPerNameBySource map[string]float64 `json:"bytes_per_name_by_source,omitempty"`
+	Updated              time.Time          `json:"last_update"`
+	Status               string             `json:"status"`
+	Error                string             `json:"error,omitempty"`
 }
 
 func (p *progressSnapshot) apply(r syncRow) {
 	if r.Discovery != nil {
 		p.Cursors = r.Discovery.Cursors
 		p.Discovered = int64(r.Discovery.Names)
+		p.UnchangedSince = int64(r.Discovery.Unchanged)
 	}
 	switch r.Kind {
 	case "ownership-scope":
@@ -159,6 +169,7 @@ func (p *progressSnapshot) apply(r syncRow) {
 		p.RedoNames[r.Phase] += int64(r.Names)
 	case "discovered":
 		p.Discovered = int64(r.Names)
+		p.UnchangedSince = int64(r.Unchanged)
 	case "verified":
 		p.LegacyAdopted += int64(r.LegacyAdopted)
 		p.LegacyReverified += int64(r.LegacyReverified)
@@ -196,7 +207,7 @@ func startProgressFile(ctx context.Context, path string, snapshot func() progres
 		}
 		p.Rate = rate.observe(p.Updated, p)
 		if status != "running" {
-			p.Rate = 0
+			p.Rate, p.BytesPerSecond = 0, 0
 		}
 		outputMu.Lock()
 		if progressObserver != nil {

@@ -1762,3 +1762,7 @@ func (s *Store) SetTransferPending(pending func(string) bool, anyPending ...func
 func (s *Store) pendingTransfer(name string) bool {
 	return s.transferPending != nil && s.transferPending(name)
 }
+
+// HasPendingWrites reports whether the app write cache still queues points for
+// name. Stored activity (Metadata.LastUpdate) does not reflect them yet.
+func (s *Store) HasPendingWrites(name string) bool { return s.pendingTransfer(name) }
