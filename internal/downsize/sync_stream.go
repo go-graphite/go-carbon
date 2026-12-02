@@ -26,29 +26,31 @@ import (
 // syncNameSource yields names with their source masks in byte order; next
 // returns io.EOF at the end.
 type syncNameSource struct {
-	id    func() int64 // stable union catalog line number for the last yielded name
-	total int
-	next  func() (string, uint64, error)
-	close func()
+	id     func() int64 // stable union catalog line number for the last yielded name
+	total  int
+	next   func() (string, uint64, error)
+	close  func()
+	rewind func() // local catalog only; never relists a backend
 }
 
 func (s *syncer) unionPath() string   { return filepath.Join(s.o.state, "union.tsv") }
 func (s *syncer) missingPath() string { return filepath.Join(s.o.state, "missing.tsv") }
 
 type syncLister struct {
-	pages    chan []string
-	errc     chan error
-	page     []string
-	head     string
-	done     bool
-	finished chan struct{}
+	pages       chan syncNamePage
+	errc        chan error
+	page        syncNamePage
+	head        string
+	headChanged bool // head may have changed since --changed-since (always true without it)
+	done        bool
+	finished    chan struct{}
 }
 
 func (s *syncer) startList(ctx context.Context, store, after string) *syncLister {
 	if s.o.namesFile != "" {
 		return s.startScopedList(ctx, store, after)
 	}
-	l := &syncLister{pages: make(chan []string, 4), errc: make(chan error, 1), finished: make(chan struct{})}
+	l := &syncLister{pages: make(chan syncNamePage, 4), errc: make(chan error, 1), finished: make(chan struct{})}
 	go func() {
 		defer close(l.pages)
 		defer close(l.finished)
@@ -78,11 +80,12 @@ func (s *syncer) startList(ctx context.Context, store, after string) *syncLister
 			advanceScope()
 		}
 		for {
-			page, err := s.b.List(ctx, store, s.o.prefix, after, syncListPage)
+			listed, err := s.listPage(ctx, store, after)
 			if err != nil {
 				l.errc <- fmt.Errorf("list %s: %w", store, err)
 				return
 			}
+			page := listed.names
 			if len(page) == 0 {
 				return
 			}
@@ -107,10 +110,10 @@ func (s *syncer) startList(ctx context.Context, store, after string) *syncLister
 					l.errc <- fmt.Errorf("--names: %w", err)
 					return
 				}
-				page = selected
+				page, listed.changed = selected, nil
 			}
 			select {
-			case l.pages <- page:
+			case l.pages <- syncNamePage{page, listed.changed}:
 			case <-ctx.Done():
 				return
 			}
@@ -120,8 +123,8 @@ func (s *syncer) startList(ctx context.Context, store, after string) *syncLister
 }
 
 func (l *syncLister) advance(ctx context.Context) error {
-	for len(l.page) == 0 {
-		var page []string
+	for len(l.page.names) == 0 {
+		var page syncNamePage
 		var ok bool
 		select {
 		case page, ok = <-l.pages:
@@ -142,7 +145,11 @@ func (l *syncLister) advance(ctx context.Context) error {
 		}
 		l.page = page
 	}
-	l.head, l.page = l.page[0], l.page[1:]
+	l.head, l.headChanged = l.page.names[0], l.page.changed == nil || l.page.changed[0]
+	l.page.names = l.page.names[1:]
+	if l.page.changed != nil {
+		l.page.changed = l.page.changed[1:]
+	}
 	return nil
 }
 
@@ -158,7 +165,8 @@ func (s *syncer) discover(ctx context.Context) error {
 	if rows := s.j.find(func(r syncRow) bool { return r.Kind == "discovered" }); len(rows) > 0 {
 		r := rows[0]
 		s.sum.Discovered, s.sum.Missing, s.sum.NotOwned, s.sum.OnTarget, s.both = r.Names, r.Missing, r.NotOwned, r.OnTarget, r.Both
-		event("sync_discover_resumed", map[string]any{"names": r.Names, "missing": r.Missing})
+		s.sum.Unchanged = r.Unchanged
+		event("sync_discover_resumed", map[string]any{"names": r.Names, "missing": r.Missing, "unchanged_since": r.Unchanged})
 		return nil
 	}
 	if s.phaseBeforeResume("discover", 0) {
@@ -191,7 +199,8 @@ func (s *syncer) discover(ctx context.Context) error {
 	}
 	defer missing.file.Close()
 	names, nMissing, notOwned, onTarget, both := cp.Names, cp.Missing, cp.NotOwned, cp.OnTarget, cp.Both
-	s.prog.done.Store(int64(names))
+	unchanged := cp.Unchanged
+	s.prog.done.Store(int64(names + unchanged))
 	checkpoint := func() error {
 		u, err := union.durableOffset()
 		if err != nil {
@@ -203,6 +212,7 @@ func (s *syncer) discover(ctx context.Context) error {
 		}
 		cp.UnionBytes, cp.MissingBytes = u, m
 		cp.Names, cp.Missing, cp.NotOwned, cp.OnTarget, cp.Both = names, nMissing, notOwned, onTarget, both
+		cp.Unchanged = unchanged
 		saved := cp
 		saved.Cursors = cloneCursors(cp.Cursors)
 		return s.j.append(syncRow{Kind: "discover_checkpoint", Discovery: &saved})
@@ -253,7 +263,7 @@ func (s *syncer) discover(ctx context.Context) error {
 			}
 			lastCheckpoint, processed = time.Now(), 0
 		}
-		var mask uint64
+		var mask, changed uint64
 		inTarget := false
 		for i, l := range listers {
 			if l.done || l.head != head {
@@ -263,11 +273,19 @@ func (s *syncer) discover(ctx context.Context) error {
 				inTarget = true
 			} else if i <= len(s.o.from) {
 				mask |= 1 << uint(i-1)
+				if l.headChanged {
+					changed |= 1 << uint(i-1)
+				}
 			}
 		}
-		owned := inTarget || s.owner == nil || s.owner(head)
+		owned := s.owner == nil || mask != 0 && s.owner(head)
 		if !owned {
 			notOwned++
+		} else if s.o.changedSince > 0 && mask != 0 && changed == 0 {
+			// No donor wrote it since --changed-since: its window points are
+			// what the earlier verified copy proved. Counted, never in scope.
+			unchanged++
+			s.prog.done.Add(1)
 		} else {
 			names++
 			s.prog.done.Add(1)
@@ -303,10 +321,15 @@ func (s *syncer) discover(ctx context.Context) error {
 		return err
 	}
 	s.sum.Discovered, s.sum.Missing, s.sum.NotOwned, s.sum.OnTarget, s.both = names, nMissing, notOwned, onTarget, both
-	if err := s.j.append(syncRow{Kind: "discovered", Names: names, Missing: nMissing, NotOwned: notOwned, OnTarget: onTarget, Both: both}); err != nil {
+	s.sum.Unchanged = unchanged
+	if err := s.j.append(syncRow{Kind: "discovered", Names: names, Missing: nMissing, NotOwned: notOwned, OnTarget: onTarget, Both: both, Unchanged: unchanged}); err != nil {
 		return err
 	}
-	event("sync_discovered", map[string]any{"names": names, "on_target": onTarget, "on_target_and_source": both, "missing": nMissing, "not_owned": notOwned})
+	fields := map[string]any{"names": names, "on_target": onTarget, "on_target_and_source": both, "missing": nMissing, "not_owned": notOwned}
+	if s.o.changedSince > 0 {
+		fields["changed_since"], fields["unchanged_since"] = s.o.changedSince, unchanged
+	}
+	event("sync_discovered", fields)
 	return s.endPhase("discover", names)
 }
 
@@ -393,6 +416,12 @@ func (s *syncer) unionSource() syncNameSource {
 				_ = f.Close()
 			}
 		},
+		rewind: func() {
+			if f != nil {
+				_ = f.Close()
+			}
+			f, scanner, ordinal = nil, nil, -1
+		},
 	}
 }
 
@@ -437,7 +466,7 @@ func (s *syncer) setSource(set []string) (syncNameSource, error) {
 		}
 		i++
 		return picked[i-1].name, picked[i-1].mask, nil
-	}, close: func() {}}, nil
+	}, close: func() {}, rewind: func() { i = 0 }}, nil
 }
 
 type syncMissing struct {
@@ -951,7 +980,7 @@ func sortedKeys(m map[string]bool) []string {
 // Explicit scope names are discovery candidates even when every catalog omits
 // them. Their synthetic cursor carries no source bit and makes absence durable.
 func (s *syncer) startExplicitNames(ctx context.Context, after string) *syncLister {
-	l := &syncLister{pages: make(chan []string, 4), errc: make(chan error, 1), finished: make(chan struct{})}
+	l := &syncLister{pages: make(chan syncNamePage, 4), errc: make(chan error, 1), finished: make(chan struct{})}
 	go func() {
 		defer close(l.pages)
 		defer close(l.finished)
@@ -964,7 +993,7 @@ func (s *syncer) startExplicitNames(ctx context.Context, after string) *syncList
 		var page []string
 		send := func() bool {
 			select {
-			case l.pages <- page:
+			case l.pages <- syncNamePage{names: page}:
 				page = nil
 				return true
 			case <-ctx.Done():
@@ -996,7 +1025,7 @@ func (s *syncer) startExplicitNames(ctx context.Context, after string) *syncList
 // an unrelated multi-million-name catalog. The synthetic lister retains names
 // absent from every probe, so absence still requires the verifier's full proof.
 func (s *syncer) startScopedList(ctx context.Context, store, after string) *syncLister {
-	l := &syncLister{pages: make(chan []string, 4), errc: make(chan error, 1), finished: make(chan struct{})}
+	l := &syncLister{pages: make(chan syncNamePage, 4), errc: make(chan error, 1), finished: make(chan struct{})}
 	go func() {
 		defer close(l.pages)
 		defer close(l.finished)
@@ -1038,7 +1067,7 @@ func (s *syncer) startScopedList(ctx context.Context, store, after string) *sync
 			batch = nil
 			for _, page := range pages {
 				select {
-				case l.pages <- page:
+				case l.pages <- syncNamePage{names: page}:
 				case <-ctx.Done():
 					return false
 				}

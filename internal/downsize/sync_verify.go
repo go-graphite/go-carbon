@@ -679,7 +679,9 @@ func (s *syncer) checkFull(ctx context.Context, row *syncRow, names []string, sc
 		for _, a := range keyed[key] {
 			from, until := syncWindow(now, a, s.o.settle)
 			if s.frontier != nil {
-				until = min(until, s.verificationHorizon())
+				// Only slots ending by the horizon: the history proof covers
+				// exactly these, and a resume compares what the first run did.
+				until = min(until, s.verificationHorizon()/a.Step*a.Step)
 			}
 			if from >= until {
 				continue
