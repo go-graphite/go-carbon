@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/downsize"
 	"github.com/go-graphite/go-carbon/internal/mergepass"
+	"github.com/go-graphite/go-carbon/internal/storeinspect"
 )
 
 // BuildVersion may be set by release builds; source builds use Go's VCS stamp.
@@ -59,6 +60,8 @@ func main() {
 func run(args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
+		case "inspect":
+			return storeinspect.Main(args[1:], os.Stdout)
 		case "serve-readonly":
 			return serveReadOnly(args[1:])
 		case "maintain":

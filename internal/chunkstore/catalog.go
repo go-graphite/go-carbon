@@ -9,6 +9,12 @@ import (
 
 const catalogHeaderSize = 29
 
+// DecodeCatalogRecord decodes an immutable catalog value for read-only inspection.
+// It does not open a store or resolve MVCC visibility across files.
+func DecodeCatalogRecord(name string, value []byte) (Metadata, error) {
+	return decodeCatalog(name, value)
+}
+
 // Exact stores keep names in catalog keys and immutable policy in a compact
 // value. Revisions and activity remain in their existing transactional record.
 // This avoids JSON parsing on every read/write without retaining a second

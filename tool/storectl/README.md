@@ -1364,3 +1364,60 @@ target$ storectl clone verify -dir /data/clone/v1
 - A store with an incremental-migration binding keeps its recorded source
   path; rewrite that line to the clone's own empty original directory before
   starting a daemon on it.
+
+## Read-only store analysis
+
+`inspect` never opens a database or takes its LOCK. SST readers open regular
+files read-only with no symlink following; they do not hardlink, pin, flush,
+checkpoint, compact or write store paths. Redirect JSON output outside the store.
+They can run alongside the daemon under `nice -n 19 ionice -c3`.
+
+```sh
+storectl inspect ids -store /path/to/shared > ids.json
+storectl inspect names -store /path/to/shared -sample-mod 1000 > names.jsonl
+storectl inspect bytes -input names.jsonl -limit 100 \
+  -host http://localhost:4242 -secret-file /path/to/secret > bytes.jsonl
+```
+
+- `ids`: SST endpoint histogram with estimated compressed bytes per 10 million
+  IDs (`-bin-width`). Matching `u` or bucketed `t` endpoints apportion the whole
+  file uniformly over its ID interval. Mixed keyspaces remain unattributed.
+  Catalog counts are physical SET records, including superseded versions. This
+  reproduces a cheap diagnostic for disproportionate bytes per catalog record;
+  it is **not exact unreferenced-ID detection or a deletion plan**. The fenced
+  reference analysis belongs to the `maintain reclaim-orphans` dry run in
+  [the unreferenced-ID work](https://github.com/go-graphite/go-carbon/pull/1761);
+  this command deliberately does not implement a second reference scanner.
+- `names`: select precisely `FNV-1a-64(name) % sample-mod == 0`, independent of
+  local IDs. Emit sorted JSONL records (`type=name`) and one `type=summary`.
+  Resolve point deletes and catalog range deletes by sequence number across
+  observed files. `kind=1` is a surviving SET; other kinds are deleted samples.
+  Each record includes identity and an opaque SHA-256 policy fingerprint from the shared
+  catalog decoder. `sample_live * sample_mod` estimates distinct names.
+- `bytes`: read a name list or `names` JSONL, one metric per live transfer-export
+  request, at most `-limit` names (default 100). Uses the existing transfer
+  decoder and snapshot conversion for encoded KV bytes, per-archive oldest and
+  newest finite point, count and retentions. Real zero values count as points.
+  The token has only the `read` operation and is never printed. This does not
+  measure per-name compressed SST allocation. Any failed name has an `error`
+  record and makes the command exit nonzero. `-pause` defaults to 100ms.
+
+SST observations are **not snapshots**: WAL/memtables are excluded, and concurrent
+compaction can omit or double-count records even with zero `missing_files`.
+Files disappearing before open increment `missing_files`; decode, iterator and
+permission errors stop the command. Do not equate sample differences with lost
+writes; confirm selected names through the live read API. A pinned offline copy
+removes scan drift if one is already available.
+
+SST scans use one reader at a time and default to `-read-mib-s 64` (0 disables
+pacing). Hard limits: 250,000 SST files, 1,000,000 selected records, 1,024 bytes per
+name, a 256MiB retained-sample accounting budget, 100,000 ID bins and 100,000 catalog range-deletion spans. Exceeding a limit
+fails explicitly; increase `sample-mod` or `bin-width` where applicable. Byte
+probes limit each encoded response to 32MiB and decoded retention slots to two
+million, with one request in flight. SIGINT/SIGTERM cancels SST pacing and HTTP
+requests. For fewer probes without prefix bias, supply an independently selected
+name list; `-limit` takes the first live input records.
+
+The fixture tests exercise the operator examples against an open store, including
+cross-SST point/range deletion and recreation, plus a real store export/decode.
+These are analysis commands; no repair or service lifecycle operation is added.
