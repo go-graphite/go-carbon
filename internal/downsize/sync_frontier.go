@@ -26,6 +26,14 @@ type syncWindowPresenceBackend interface {
 	WindowProofsPresence(context.Context, string, []string, int64, int64) ([]string, []bool, error)
 }
 
+// syncContainedProofBackend proves only archive slots lying wholly inside
+// [from, until). The history check compares exactly those slots below the
+// verification horizon, so a later write rolling into a coarse slot that spans
+// the horizon is outside the proof. errSyncNoProof selects proof-v2.
+type syncContainedProofBackend interface {
+	ContainedWindowProofsPresence(context.Context, string, []string, int64, int64) ([]string, []bool, error)
+}
+
 type syncProofBackend interface {
 	Proofs(context.Context, string, []string) ([]string, error)
 }
@@ -51,7 +59,10 @@ func (s *syncer) openFrontier(ctx context.Context) error {
 		return nil
 	}
 	source := s.unionSource()
-	name, _, err := source.next()
+	name, mask, err := source.next()
+	for err == nil && !s.ownsSyncName(name, mask) {
+		name, mask, err = source.next()
+	}
 	source.close()
 	if errors.Is(err, io.EOF) {
 		return nil
@@ -61,21 +72,32 @@ func (s *syncer) openFrontier(ctx context.Context) error {
 	}
 	// Negotiate every holder before adopting a fixed verification generation.
 	// A legacy holder keeps the complete current verification path.
-	for _, store := range append([]string{s.o.to}, s.o.from...) {
-		got, err := b.Proofs(ctx, store, []string{name})
-		if errors.Is(err, errSyncNoProof) {
-			if _, e := os.Stat(filepath.Join(s.o.state, "verification-scope.json")); errors.Is(e, os.ErrNotExist) {
-				return nil
-			} else if e != nil {
-				return e
+	// A legacy resume already negotiated and persisted this scope. Do not
+	// issue a proof request for a completed name just to reopen its frontier.
+	_, savedScopeErr := os.Stat(filepath.Join(s.o.state, "verification-scope.json"))
+	legacyRound := s.adoptingLegacyRound()
+	if legacyRound && errors.Is(savedScopeErr, os.ErrNotExist) {
+		// The old round ran without a frontier. Preserve that mode until its
+		// cursor is consumed, rather than negotiating against an earlier name.
+		return nil
+	}
+	if (!legacyRound || savedScopeErr != nil) && !(s.owner != nil && savedScopeErr == nil) {
+		for _, store := range append([]string{s.o.to}, s.o.from...) {
+			got, err := b.Proofs(ctx, store, []string{name})
+			if errors.Is(err, errSyncNoProof) {
+				if _, e := os.Stat(filepath.Join(s.o.state, "verification-scope.json")); errors.Is(e, os.ErrNotExist) {
+					return nil
+				} else if e != nil {
+					return e
+				}
+				continue
 			}
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if len(got) != 1 {
-			return errors.New("invalid mutation proof response")
+			if err != nil {
+				return err
+			}
+			if len(got) != 1 {
+				return errors.New("invalid mutation proof response")
+			}
 		}
 	}
 	for _, w := range s.o.windows {
@@ -566,10 +588,21 @@ func (s *syncer) windowProofsVersion(ctx context.Context, host string, names []s
 		var proofs []string
 		var missing []bool
 		var err error
-		if presence, ok := s.b.(syncWindowPresenceBackend); ok {
-			proofs, missing, err = presence.WindowProofsPresence(ctx, host, requested, w.From, until)
-		} else {
-			proofs, err = b.WindowProofs(ctx, host, requested, w.From, until)
+		label := w.Name
+		if c, ok := s.b.(syncContainedProofBackend); ok && wi >= len(s.o.windows) {
+			proofs, missing, err = c.ContainedWindowProofsPresence(ctx, host, requested, w.From, until)
+			if err == nil {
+				label += "/contained"
+			} else if !errors.Is(err, errSyncNoProof) {
+				return nil, false, err
+			}
+		}
+		if label == w.Name {
+			if presence, ok := s.b.(syncWindowPresenceBackend); ok {
+				proofs, missing, err = presence.WindowProofsPresence(ctx, host, requested, w.From, until)
+			} else {
+				proofs, err = b.WindowProofs(ctx, host, requested, w.From, until)
+			}
 		}
 		if errors.Is(err, errSyncNoProof) {
 			proofs, err := s.b.(syncProofBackend).Proofs(ctx, host, names)
@@ -594,7 +627,7 @@ func (s *syncer) windowProofsVersion(ctx context.Context, host string, names []s
 				known[i] = false
 				continue
 			}
-			fmt.Fprintln(hash[i], w.Name, w.From, until, p)
+			fmt.Fprintln(hash[i], label, w.From, until, p)
 		}
 	}
 	if len(absentOut) > 0 {

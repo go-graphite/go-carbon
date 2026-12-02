@@ -175,11 +175,14 @@ func readSyncCheckpoint(f *os.File, identity string, options ...string) (*syncPh
 // Keep large receipt frontiers on disk. The size limit bounds the metadata
 // envelope, never the amount of verification evidence a sync may retain.
 func keepVerificationRow(row syncRow) bool {
+	if row.Kind == "ownership-scope" {
+		return true
+	}
 	if len(row.Resolved) > 0 {
 		return true
 	}
 	switch row.Kind {
-	case "verification-invalidated", "ambiguous-receipt", "receipt-reverified", "receipt-contradiction", "redo", "phase-regression", "phase-scope", "phase-progress", "phase-position", "header", "verified", "verification-retry", "verification-incomplete", "verification-pass", "window-resolved", "window-retry-visited", "window-retry-floor", "window-retry-terminal", "window-policy":
+	case "legacy-round-repair", "legacy-round-adoption", "verification-round-scope", "verification-invalidated", "ambiguous-receipt", "receipt-reverified", "receipt-contradiction", "redo", "phase-regression", "phase-scope", "phase-progress", "phase-position", "header", "verified", "verification-retry", "verification-incomplete", "verification-pass", "window-resolved", "window-retry-visited", "window-retry-floor", "window-retry-terminal", "window-policy":
 		return true
 	case "window-selected":
 		return len(row.Skipped) > 0

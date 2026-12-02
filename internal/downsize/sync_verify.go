@@ -202,6 +202,7 @@ func (s *syncer) verifyBatch(ctx context.Context, round int, names []string) (sy
 }
 
 func (s *syncer) verifyNames(ctx context.Context, row *syncRow, names []string) error {
+	ctx = withSyncDigestMemo(ctx)
 	info, err := s.verifyInfo(ctx, s.o.to, names)
 	if errors.Is(err, errSyncStoreDown) {
 		s.markDown(s.o.to, err)
@@ -359,6 +360,26 @@ func (s *syncer) digest(ctx context.Context, store string, names []string, w syn
 	if s.noDigest(store) {
 		return nil, errSyncNoDigest
 	}
+	memo := syncDigestMemoFrom(ctx)
+	known, pending := memo.split(store, w, names)
+	if len(pending) == 0 {
+		return known, nil
+	}
+	got, err := s.digestRead(ctx, store, pending, w)
+	if err != nil {
+		return got, err
+	}
+	if got == nil {
+		got = map[string][]syncDigest{}
+	}
+	memo.remember(ctx, store, w, pending, got)
+	for n, d := range known {
+		got[n] = d
+	}
+	return got, nil
+}
+
+func (s *syncer) digestRead(ctx context.Context, store string, names []string, w syncRange) (map[string][]syncDigest, error) {
 	return splitVerifyRead(ctx, "digest", store, names, func(names []string) (map[string][]syncDigest, error) {
 		finish, err := s.redo.begin(ctx, "verify", store, names, w.From, w.Until)
 		if err != nil {
@@ -658,7 +679,9 @@ func (s *syncer) checkFull(ctx context.Context, row *syncRow, names []string, sc
 		for _, a := range keyed[key] {
 			from, until := syncWindow(now, a, s.o.settle)
 			if s.frontier != nil {
-				until = min(until, s.verificationHorizon())
+				// Only slots ending by the horizon: the history proof covers
+				// exactly these, and a resume compares what the first run did.
+				until = min(until, s.verificationHorizon()/a.Step*a.Step)
 			}
 			if from >= until {
 				continue
@@ -1070,6 +1093,9 @@ func (s *syncer) progressLine() {
 	elapsed := time.Since(started).Seconds()
 	fields := map[string]any{"phase": phase, "done": done, "total": total, "skipped": p.skipped.Load(),
 		"compared_by_digest": p.digests.Load(), "read_point_by_point": p.reads.Load(), "limiter": fmt.Sprintf("streams=%d verify_streams=%d", s.o.streams, s.o.verifyConcurrency())}
+	if live, ok := s.b.(*syncLiveBackend); ok {
+		fields["waiting_for_target_health"], fields["target_health_pause_seconds"] = live.health.snapshot()
+	}
 	fields["verify_batches"] = p.batches.Load()
 	fields["batch_seconds"] = float64(p.batchNanos.Load()) / float64(time.Second)
 	fields["compare_seconds"] = float64(p.compareNanos.Load()) / float64(time.Second)

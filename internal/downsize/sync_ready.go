@@ -130,7 +130,7 @@ func runSyncReadyPrepared(ctx context.Context, o *syncOptions, r syncReadyOption
 	if r.noReady {
 		path := filepath.Join(o.state, "ready.json")
 		if _, e := os.Stat(path); e == nil {
-			if e = atomicStateJSON(path, readyReport{Schema: 1, Verdict: "NOT_READY", Reasons: []string{"READY disabled by --no-ready"}}); e != nil {
+			if e = atomicStateJSON(path, readyReport{Schema: 1, Verdict: "NOT_READY", Reasons: []string{"READY not requested (--ready)"}}); e != nil {
 				return e
 			}
 		} else if !errors.Is(e, os.ErrNotExist) {
@@ -141,6 +141,9 @@ func runSyncReadyPrepared(ctx context.Context, o *syncOptions, r syncReadyOption
 				return err
 			}
 		}
+		// Without READY nothing attests target-only names, and no source can
+		// fill them, so verification covers only names a source holds.
+		o.sourceScope = true
 		return initial()
 	}
 	resume, err := inspectReadyResume(ctx, *o, r, b)
@@ -604,6 +607,10 @@ func readyRestartWindows(before, after map[string]readyProcess) syncRanges {
 // Independent reads take the 100 lowest stable name hashes per source and
 // for target read-back, so disjoint donor catalogs retain meaningful minima.
 func readyChecks(ctx context.Context, o syncOptions, r syncReadyOptions, b syncReadyBackend, state string, report *readyReport) error {
+	scope := &syncer{o: o}
+	if err := scope.initOwnership(); err != nil {
+		return err
+	}
 	if err := frontierReadyBounds(o, r, report); err != nil {
 		return err
 	}
@@ -700,7 +707,7 @@ func readyChecks(ctx context.Context, o syncOptions, r syncReadyOptions, b syncR
 		if e != nil {
 			return e
 		}
-		if mask == 0 && o.namesFile == "" || o.issues.excluded(name) || len(recheck) > 0 && !recheck[name] {
+		if !scope.ownsSyncName(name, mask) || mask == 0 && o.namesFile == "" || o.issues.excluded(name) || len(recheck) > 0 && !recheck[name] {
 			continue
 		}
 		batch = append(batch, name)

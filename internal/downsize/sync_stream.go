@@ -26,10 +26,11 @@ import (
 // syncNameSource yields names with their source masks in byte order; next
 // returns io.EOF at the end.
 type syncNameSource struct {
-	id    func() int64 // stable union catalog line number for the last yielded name
-	total int
-	next  func() (string, uint64, error)
-	close func()
+	id     func() int64 // stable union catalog line number for the last yielded name
+	total  int
+	next   func() (string, uint64, error)
+	close  func()
+	rewind func() // local catalog only; never relists a backend
 }
 
 func (s *syncer) unionPath() string   { return filepath.Join(s.o.state, "union.tsv") }
@@ -265,7 +266,7 @@ func (s *syncer) discover(ctx context.Context) error {
 				mask |= 1 << uint(i-1)
 			}
 		}
-		owned := inTarget || s.owner == nil || s.owner(head)
+		owned := s.owner == nil || mask != 0 && s.owner(head)
 		if !owned {
 			notOwned++
 		} else {
@@ -329,19 +330,39 @@ func openLines(path string) (*os.File, *bufio.Scanner, error) {
 	return f, scanner, nil
 }
 
-// unionSource streams the names to verify in round 1: on the target (or
-// copied by this sync) and held by at least one source.
+// verifyScopeNames is the size of the round-1 verification scope.
+func (s *syncer) verifyScopeNames() int {
+	if s.adoptingLegacyRound() {
+		return s.sum.Discovered
+	}
+	if s.legacyCopyReceipts {
+		return s.both + len(s.copied)
+	}
+	return s.sum.Discovered - s.targetOnlySkipped()
+}
+
+// targetOnlySkipped counts names only the target held at discovery. With
+// sourceScope they are not verified: no source has points to give them.
+func (s *syncer) targetOnlySkipped() int {
+	if !s.o.sourceScope || s.legacyCopyReceipts {
+		return 0
+	}
+	return s.sum.OnTarget - s.both
+}
+
+// unionSource streams the names to verify in round 1: every discovered name,
+// or with sourceScope only names held by at least one source. Ordinals count
+// skipped lines too, so ids stay stable catalog line numbers.
 func (s *syncer) unionSource() syncNameSource {
+	// Old entered rounds included target-only names. A newer READY-off
+	// default must not shrink their input or invalidate their batch cursors.
+	legacyRound := s.adoptingLegacyRound()
 	ordinal := int64(-1)
 	var f *os.File
 	var scanner *bufio.Scanner
-	total := s.sum.Discovered
-	if s.legacyCopyReceipts {
-		total = s.both + len(s.copied)
-	}
 	return syncNameSource{
 		id:    func() int64 { return ordinal },
-		total: total,
+		total: s.verifyScopeNames(),
 		next: func() (string, uint64, error) {
 			if f == nil {
 				var err error
@@ -358,6 +379,9 @@ func (s *syncer) unionSource() syncNameSource {
 				if s.legacyCopyReceipts && (mask == 0 || (!onTarget && !s.copied[name])) {
 					continue
 				}
+				if s.o.sourceScope && !legacyRound && mask == 0 && onTarget {
+					continue
+				}
 				return name, mask, nil
 			}
 			if err := scanner.Err(); err != nil {
@@ -369,6 +393,12 @@ func (s *syncer) unionSource() syncNameSource {
 			if f != nil {
 				_ = f.Close()
 			}
+		},
+		rewind: func() {
+			if f != nil {
+				_ = f.Close()
+			}
+			f, scanner, ordinal = nil, nil, -1
 		},
 	}
 }
@@ -414,7 +444,7 @@ func (s *syncer) setSource(set []string) (syncNameSource, error) {
 		}
 		i++
 		return picked[i-1].name, picked[i-1].mask, nil
-	}, close: func() {}}, nil
+	}, close: func() {}, rewind: func() { i = 0 }}, nil
 }
 
 type syncMissing struct {
@@ -696,7 +726,7 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 		return err
 	}
 	if !s.legacyCopyReceipts {
-		s.prog.planVerification(int64(s.sum.Discovered))
+		s.prog.planVerification(int64(s.verifyScopeNames()))
 	}
 	short := map[string]bool{}
 	work := 0

@@ -44,6 +44,7 @@ type syncLiveOptions struct {
 }
 
 type syncLiveBackend struct {
+	health               *targetHealthGate
 	o                    syncLiveOptions
 	m                    *mover
 	client               *http.Client
@@ -54,11 +55,15 @@ type syncLiveBackend struct {
 	waiting              atomic.Int64
 	waitLogMu            sync.Mutex
 	waitLog              time.Time
+	readTimeout          time.Duration // tests may shorten the verification read budget
 	retryTick            time.Duration // tests may shorten restart waits
 	waits                atomic.Int64  // retries while a store was unavailable
 	busy                 atomic.Int64  // retries after 429 (all transfer slots taken)
 	timings              sync.Map      // phase + store -> *syncIOTime
+	noContainedProofs    sync.Map      // store -> struct{}, rejected proof-v3 in this process
 	windowSelectionSlots sync.Map      // source -> *windowSelectionCapacity
+	evidenceOnce         sync.Once
+	evidenceSlots        chan struct{} // expiration-evidence requests in flight, all stores
 	windowMu             sync.RWMutex
 	windowSources        *nativeController // scoped to the missing-window scan
 	windowCopySources    *nativeController // committed history is for repair, never absence proofs
@@ -143,6 +148,19 @@ func newSyncLiveBackend(o syncLiveOptions) *syncLiveBackend {
 	withSyncJWT(b.m.client, o.auth, o.authOrigins...)
 	withSyncJWT(b.client, o.auth, o.authOrigins...)
 	return b
+}
+
+// readContext bounds a read and all of its restart/busy retries together.
+// Keep the existing ten-minute allowance for healthy batched work. Expiration
+// returns to verification's split/skip path, with its parent still usable.
+func (b *syncLiveBackend) readContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	// A canceled wait leaves ctx canceled; callers observe it through the read.
+	_ = b.health.wait(ctx)
+	budget := b.readTimeout
+	if budget <= 0 {
+		budget = 10 * time.Minute
+	}
+	return context.WithTimeout(ctx, budget)
 }
 
 // carbon maps a buckyd origin to the same host's carbonserver.
@@ -317,6 +335,8 @@ type syncDigestWire struct {
 // Digest asks buckyd for per-archive digests. 404/405 (an older build
 // without the endpoint) is errSyncNoDigest so the caller reads points.
 func (b *syncLiveBackend) Digest(ctx context.Context, store string, names []string, from, until int64) (map[string][]syncDigest, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	request := struct {
 		Names       []string
 		From, Until int64
@@ -346,6 +366,8 @@ func (b *syncLiveBackend) Digest(ctx context.Context, store string, names []stri
 // Proofs returns metadata-only mutation fences, including explicit absence.
 // Empty tokens mean unknown ownership. Old endpoints cannot authorize reuse.
 func (b *syncLiveBackend) Proofs(ctx context.Context, store string, names []string) ([]string, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	request := struct {
 		Names []string
 		Mode  string
@@ -385,11 +407,31 @@ func (b *syncLiveBackend) WindowProofs(ctx context.Context, host string, names [
 // WindowProofsPresence retains the explicit native absence already returned by
 // proof-v2. Unknown proofs and old responses never establish absence.
 func (b *syncLiveBackend) WindowProofsPresence(ctx context.Context, host string, names []string, from, until int64) ([]string, []bool, error) {
+	return b.windowProofsMode(ctx, host, names, from, until, "proof-v2")
+}
+
+// ContainedWindowProofsPresence requests proof-v3: slots wholly inside the
+// window. Older stores reject the mode, and the caller falls back to proof-v2.
+// A rejection is remembered for the process, so one run never mixes modes.
+func (b *syncLiveBackend) ContainedWindowProofsPresence(ctx context.Context, host string, names []string, from, until int64) ([]string, []bool, error) {
+	if _, rejected := b.noContainedProofs.Load(host); rejected {
+		return nil, nil, errSyncNoProof
+	}
+	proofs, absent, err := b.windowProofsMode(ctx, host, names, from, until, "proof-v3")
+	if errors.Is(err, errSyncNoProof) {
+		b.noContainedProofs.Store(host, struct{}{})
+	}
+	return proofs, absent, err
+}
+
+func (b *syncLiveBackend) windowProofsMode(ctx context.Context, host string, names []string, from, until int64, mode string) ([]string, []bool, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	request := struct {
 		Names       []string
 		Mode        string
 		From, Until int64
-	}{names, "proof-v2", from, until}
+	}{names, mode, from, until}
 	var reply []struct {
 		Name, Mode, Proof, Reason string
 		Found                     *bool
@@ -412,7 +454,7 @@ func (b *syncLiveBackend) WindowProofsPresence(ctx context.Context, host string,
 	out := make([]string, len(names))
 	absent := make([]bool, len(names))
 	for i, r := range reply {
-		if r.Mode != "proof-v2" || r.Name != names[i] {
+		if r.Mode != mode || r.Name != names[i] {
 			return nil, nil, errSyncNoProof
 		}
 		out[i] = r.Proof
@@ -424,6 +466,8 @@ func (b *syncLiveBackend) WindowProofsPresence(ctx context.Context, host string,
 // SumDigest requires an explicit mode echo: older endpoints can ignore Mode
 // and return SHA digests with a superficially identical wire shape.
 func (b *syncLiveBackend) SumDigest(ctx context.Context, store string, names []string, step, from, until int64) (map[string][]syncDigest, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	request := struct {
 		Names       []string
 		Mode        string
@@ -462,6 +506,8 @@ func (b *syncLiveBackend) SumDigest(ctx context.Context, store string, names []s
 // not identify the missing name. Recursively split failing batches,
 // preserving healthy sub-batches and omitting only individual absent names.
 func (b *syncLiveBackend) Info(ctx context.Context, store string, names []string) (map[string][]syncArchive, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	base, err := b.carbon(store)
 	if err != nil {
 		return nil, err
@@ -538,6 +584,8 @@ func syncInfoTooLarge(err error) bool {
 }
 
 func (b *syncLiveBackend) Fetch(ctx context.Context, store string, names []string, from, until int64) (map[string]syncSeries, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	base, err := b.carbon(store)
 	if err != nil {
 		return nil, err
@@ -581,7 +629,7 @@ func (b *syncLiveBackend) copyOptions(source, target, names, journal string, max
 	if idle == 0 {
 		idle = defaultTransferIdle
 	}
-	o := copyOptions{onWaiting: func(waiting bool) {
+	o := copyOptions{health: b.health, onWaiting: func(waiting bool) {
 		if waiting {
 			b.waiting.Add(1)
 		} else {
@@ -607,6 +655,9 @@ type syncCopyDurableProgressKey struct{}
 // aborts (a store restarting) are rerun from its journal up to
 // --copy-attempts; names still failing are reported, not fatal.
 func (b *syncLiveBackend) Copy(ctx context.Context, source, target string, names []string, journal string) (syncCopyResult, error) {
+	if err := b.health.wait(ctx); err != nil {
+		return syncCopyResult{}, err
+	}
 	if b.o.noCopy {
 		return syncCopyResult{Failed: append([]string(nil), names...)}, nil
 	}
