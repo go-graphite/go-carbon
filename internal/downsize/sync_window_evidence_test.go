@@ -233,3 +233,29 @@ func TestWindowSelectionWaitLoadedDonor(t *testing.T) {
 		t.Fatal(b.calls, s.sum.residual)
 	}
 }
+
+type peerPendingWindowFixture struct {
+	*windowEvidenceFixture
+	flushed map[string]bool
+}
+
+func (b *peerPendingWindowFixture) ExpirationEvidence(_ context.Context, source string, names []string, _ bool) (map[string]buckyd.ExpirationEvidence, error) {
+	out := map[string]buckyd.ExpirationEvidence{}
+	for _, n := range names {
+		out[n] = buckyd.ExpirationEvidence{Pending: !b.flushed[source]}
+	}
+	return out, nil
+}
+func (b *peerPendingWindowFixture) prepareWindowSelection(_ context.Context, source string, _ []string) error {
+	b.flushed[source] = true
+	return nil
+}
+func TestWindowEvidenceRefreshesPendingPeers(t *testing.T) {
+	f := newFakeSync()
+	b := &peerPendingWindowFixture{windowEvidenceFixture: &windowEvidenceFixture{retrySelectionBackend: &retrySelectionBackend{f, true}}, flushed: map[string]bool{syncD1: true}}
+	s := &syncer{o: syncOptions{now: func() time.Time { return time.Unix(syncTestNow, 0) }, from: []string{syncD1, syncD2}, windows: syncRanges{{From: syncTestNow - 600, Until: syncTestNow - 120}}}, b: b}
+	got, err := s.resolveWindowEvidence(context.Background(), syncD1, []string{"empty"})
+	if err != nil || !got["empty"].expected || !b.flushed[syncD2] {
+		t.Fatalf("pending peer was never refreshed: %+v %v %v", got, err, b.flushed)
+	}
+}

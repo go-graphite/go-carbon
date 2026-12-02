@@ -1385,7 +1385,7 @@ digests and both live evidence responses. This scoped absence is distinct from
 whole-history absence and target expiration.
 
 Transient flush/evidence failures retain the dirty set for retry. A frontier with
-no progress for 30 minutes fails with named residuals; cancellation preserves it.
+no progress for 30 minutes fails with named residuals; cancellation preserves it. Pending peer donors receive the same targeted read-export flush, including peers without an original skipped selection row.
 Copy rejection still fails immediately. Previously resolved selections and
 completed copy receipts are reused.
 

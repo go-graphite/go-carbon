@@ -47,6 +47,30 @@ func (s *syncer) resolveWindowEvidence(ctx context.Context, source string, names
 		if err != nil {
 			return nil, err
 		}
+		// A peer may not have an original skipped row of its own. Its cold
+		// queued writes still need the same targeted read-export flush before
+		// all-donor emptiness can resolve; polling alone cannot persist them.
+		if donor != source && !s.o.noCopy {
+			if refresh, ok := s.b.(interface {
+				prepareWindowSelection(context.Context, string, []string) error
+			}); ok {
+				var pending []string
+				for _, n := range names {
+					if before[n].Pending {
+						pending = append(pending, n)
+					}
+				}
+				if len(pending) > 0 {
+					if err := refresh.prepareWindowSelection(ctx, donor, pending); err != nil {
+						return nil, err
+					}
+					before, err = backend.ExpirationEvidence(ctx, donor, names, false)
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
 		local := map[string]syncWindowEvidenceResult{}
 		for _, n := range names {
 			local[n] = syncWindowEvidenceResult{empty: true}
