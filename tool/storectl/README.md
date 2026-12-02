@@ -7,6 +7,31 @@ resumable command. Build with
 The owning donor and receiver daemons must also contain the native engine.
 A stopped donor can instead use `serve-readonly` (below).
 
+## Plugins
+
+`storectl example [args]` runs an executable named `storectl-example` when
+`example` is not a built-in command. Names must match `[a-z0-9][a-z0-9-]*`.
+Built-ins always take precedence. Search uses each directory in
+`STORECTL_PLUGIN_PATH` (colon-separated on Unix), then `PATH`, in order.
+`storectl plugins` lists executable plugins with their paths and marks later
+matches as shadowed. Built-in collisions are marked as shadowed by a built-in;
+non-executable files are omitted.
+
+For example, save this as `storectl-example` in a directory on `PATH` and
+make it executable with `chmod +x storectl-example`:
+
+```sh
+#!/bin/sh
+printf 'Running with %s\n' "$STORECTL"
+"$STORECTL" --version
+```
+
+Run it with `storectl example`. Plugins receive all remaining arguments verbatim,
+inherit stdin, stdout, stderr and the environment, and receive `STORECTL` set to
+the current storectl executable's absolute path. Unix replaces the process, so
+signals and exit status pass through directly; other platforms run a child and
+return its exit status. Only install plugins from sources you trust.
+
 ## How it works
 
 storectl keeps its progress in a local state directory. Native transfers
