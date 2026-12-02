@@ -246,9 +246,9 @@ func (b *peerPendingWindowFixture) ExpirationEvidence(_ context.Context, source 
 	}
 	return out, nil
 }
-func (b *peerPendingWindowFixture) prepareWindowSelection(_ context.Context, source string, _ []string) error {
+func (b *peerPendingWindowFixture) prepareWindowSelection(ctx context.Context, source string, _ []string) error {
 	b.flushed[source] = true
-	return nil
+	return ctx.Err()
 }
 func TestWindowEvidenceRefreshesPendingPeers(t *testing.T) {
 	f := newFakeSync()
