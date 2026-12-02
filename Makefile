@@ -73,6 +73,11 @@ vendor:
 	patch --batch --fuzz=0 -p1 < patches/pebble-integration-delta.patch
 	patch --batch --fuzz=0 -p1 < patches/pebble-visible-sequence.patch
 
+GOLANGCI_LINT ?= golangci-lint
+.PHONY: lint
+lint:
+	$(GOLANGCI_LINT) run --max-same-issues=0
+
 run-test:
 	./test/run-tests.sh $(GO) $(COMMAND)
 

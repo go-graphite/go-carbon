@@ -234,6 +234,7 @@ func (s *Store) reserveFileMetricID() (uint64, error) {
 	if err := batch.Set(sequenceKey(), uint64Bytes(id), nil); err != nil {
 		return 0, err
 	}
+	s.protectUnpublishedIDs(id)
 	return id, s.commitFileStage(batch)
 }
 

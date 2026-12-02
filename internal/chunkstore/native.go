@@ -541,6 +541,7 @@ func (s *Store) reserveNativeIDs(identity string, count int) (nativeIntent, erro
 		return nativeIntent{}, errors.New("native metric IDs exhausted")
 	}
 	intent := nativeIntent{First: high + 1, Count: count, Directory: s.fs.PathJoin(s.dir, nativeDirectory(identity, high+1))}
+	s.protectUnpublishedIDs(intent.First)
 	data, err := json.Marshal(intent)
 	if err != nil {
 		return intent, err

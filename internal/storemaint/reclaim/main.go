@@ -3,8 +3,8 @@
 // originals without publishing ownership serves those metrics again. With
 // -unreferenced-ids it instead deletes the keys of metric IDs below a fence
 // that no catalog record, reservation, receipt or staged operation
-// references. Run it with go-carbon stopped; without -apply it only counts
-// and opens the store read-only.
+// references. Offline mode requires go-carbon stopped and opens read-only
+// without -apply. Online mode drives bounded steps on the running daemon.
 package reclaim
 
 import (
@@ -31,6 +31,15 @@ func Main(args []string) error {
 	apply := flags.Bool("apply", false, "write the reclaimed state; without it only count")
 	cache := flags.Int64("cache-bytes", 256<<20, "Pebble block cache budget")
 	unreferenced := flags.Bool("unreferenced-ids", false, "delete keys of metric IDs nothing references instead of reclaiming staged imports")
+	online := flags.Bool("online", false, "sweep through the running daemon; no exclusive store open")
+	host := flags.String("host", "http://127.0.0.1:4242", "buckyd HTTP URL for online mode")
+	secret := flags.String("secret-file", "", "buckyd auth secret file")
+	action := flags.String("action", "start", "online: start, resume, status or cancel")
+	var onlineOpt store.OnlineReclaimOptions
+	flags.Uint64Var(&onlineOpt.MaxIDs, "batch-ids", 65536, "online: maximum ID span per deletion")
+	flags.Uint64Var(&onlineOpt.MaxBytes, "batch-bytes", 64<<20, "online: maximum estimated bytes per compaction span (one ID minimum)")
+	flags.Uint64Var(&onlineOpt.BytesPerSecond, "bytes-per-second", 32<<20, "online: estimated input byte rate")
+	flags.Int64Var(&onlineOpt.L0Threshold, "l0-threshold", 12, "online: pause at this many L0 sublevels")
 	var opt store.UnreferencedOptions
 	flags.Uint64Var(&opt.Below, "below-id", 0, "with -unreferenced-ids: sweep IDs below this fence (required)")
 	flags.Uint64Var(&opt.From, "from-id", 1, "with -unreferenced-ids: first ID swept")
@@ -42,6 +51,11 @@ func Main(args []string) error {
 	}
 	if flags.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
+	}
+	if *online {
+		opt.Apply = *apply
+		onlineOpt.UnreferencedOptions = opt
+		return runOnline(*host, *secret, *action, onlineOpt)
 	}
 	if *unreferenced {
 		if *dir == "" || opt.Below == 0 {

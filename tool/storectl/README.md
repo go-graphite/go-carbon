@@ -1132,7 +1132,7 @@ are installed. Run `storectl maintain ACTION --help` for action flags.
 | `storectl maintain cold-pack` | Pack, unpack or downgrade an exclusively opened offline store; see [cold-pack](../../doc/cold-pack.md). |
 | `storectl maintain convert` | Import complete Whisper archives with identity-bound resume and verification; see [conversion](../../doc/shared-exact-blocks.md#bulk-conversion). |
 | `storectl maintain prune-empty-dirs` | Remove empty original directories while checking daemon readiness; see [pruning](../../internal/storemaint/prune/README.md). |
-| `storectl maintain reclaim-orphans` | Inspect orphaned staged imports offline; `-apply` publishes reclaimed ownership. With `-unreferenced-ids -below-id ID`, count (or with `-apply` delete) the keys of metric IDs that nothing references. |
+| `storectl maintain reclaim-orphans` | With `-online -host URL`, sweep unreferenced IDs through the live daemon; otherwise inspect orphaned staged imports offline; `-apply` publishes reclaimed ownership. With `-unreferenced-ids -below-id ID`, count (or with `-apply` delete) the keys of metric IDs that nothing references. |
 
 Offline actions retain the store's exclusive-open and source-binding checks.
 Stop the daemon before cold-pack, conversion into its store, or orphan reclaim.
@@ -1163,6 +1163,69 @@ storectl maintain reclaim-orphans -store /var/lib/carbon/store -unreferenced-ids
 ```
 Pruning checks the running local daemon and retains its health and filesystem
 guards. Existing maintenance checkpoints and receipts retain their data format.
+
+### Online unreferenced-ID reclamation
+
+Use the running daemon's open database through buckyd; ingestion and render
+requests continue. Dry run is the default. The URL is the buckyd admin listener,
+and the secret file is the same JWT secret used by other maintenance commands.
+Root (`namespaces: ["*"]`) `read` permits status and dry-run jobs; root `update`
+is required to start or advance an apply job, and to cancel a job.
+
+```sh
+storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+  -secret-file /path/to/buckyd-secret -below-id 300000000 -from-id 90000000 -min-run-ids 64
+# After reviewing the dry-run result, repeat with -apply.
+storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+  -secret-file /path/to/buckyd-secret -action status
+storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+  -secret-file /path/to/buckyd-secret -action cancel
+# Resume an apply job after cancellation, client loss or daemon restart:
+storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+  -secret-file /path/to/buckyd-secret -action resume -apply
+```
+
+`-batch-ids` (default 65,536) bounds each range deletion. `-batch-bytes`
+(default 64MiB) splits ranges by estimated disk usage, down to one ID;
+a single oversized ID is the minimum unit. `-bytes-per-second` (default
+32MiB/s) paces estimated compaction input. Jobs pause during Pebble write
+stalls or at `-l0-threshold` (default 12 L0 sublevels), and resume when pressure
+clears. Cancellation interrupts rate waits; an already submitted bounded
+compaction finishes. Explicit compaction can read overlapping SST data beyond
+its estimated span, so these are admission limits rather than a hard device
+bandwidth guarantee. Existing store-wide compaction pacing still applies.
+
+`GET /v1/maintenance/reclaim-orphans` returns status. POST accepts
+`{"Action":"start","Options":{"Below":300000000,"From":90000000,"Margin":16777216,"MinRunIDs":64,"Apply":false}}`,
+or `{"Action":"step"}`, `{"Action":"resume"}`, `{"Action":"cancel"}`.
+Only one job exists per store. Every POST step performs at most one range
+deletion and compaction; storectl drives those steps until done. Disconnecting
+leaves a durable cursor without an unattended background sweep. Resume uses
+the stored options; a completed or canceled job can be replaced with a new
+start. If a canceled job has pending compaction, resume it before starting a
+new job. No `-store` open occurs in online mode; offline mode remains available.
+
+The job captures the allocator watermark and one consistent snapshot of all
+durable references. It also retains IDs from this process's earliest import
+reservation onward: those reservations can still publish from memory. This also covers
+non-contiguous combine preparation reservations beyond an intent's first-ID
+plus count envelope.
+This deliberately leaves some new orphans for a later process lifetime; an ID
+margin alone cannot protect an old, long-running reservation. Native/combine
+intents, receipts, pieces and origins are included in the live bitmap. A fresh
+bitmap is built after restart; the original fence, bucket list and cursor stay
+fixed. The snapshot is released before deletion so it does not pin SST files.
+
+A synced transaction records each tombstone together with its pending
+compaction span and next cursor. Restart replays pending compaction before
+advancing, including when the deleted keys are already invisible. Status
+reports estimated orphan bytes and disk bytes before/after. Reclaimed bytes
+are the positive net disk reduction, affected by concurrent writes and delayed
+obsolete-file removal. Prometheus exports `store_orphan_reclaim_ids_swept`
+(ID/key-space pairs), `ranges_deleted`, `estimated_bytes`, `reclaimed_bytes`,
+`paused`, and `state` under the same `store_orphan_reclaim_` prefix. These are
+per-job gauges, restored from the durable checkpoint on daemon startup; state codes are idle=0, running=1, paused=2, canceled=3 and done=4.
+
 
 ## Input journal inventory
 

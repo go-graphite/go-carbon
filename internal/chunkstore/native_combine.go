@@ -337,6 +337,7 @@ func (s *Store) reserveNativeCombineIDs(intent *nativeCombineIntent, count int) 
 		return 0, ErrFormat
 	}
 	first := high + 1
+	s.protectUnpublishedIDs(first)
 	intent.Receipt.ReservedIDs += count
 	if intent.Receipt.FirstID == 0 {
 		intent.Receipt.FirstID = first

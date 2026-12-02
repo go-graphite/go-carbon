@@ -345,10 +345,14 @@ type Store struct {
 	// mu serializes metric ID allocation from the catalog sequence. Mutations
 	// of one metric hold its metricMu stripe or an exact-name publication reservation;
 	// readers use consistent read views.
-	mu               sync.Mutex
-	metricMu         [metricStripes]sync.Mutex
-	importPublishing [metricStripes]map[string]pendingMutation
-	finitePatchMu    sync.Mutex
+	mu sync.Mutex
+	// Lowest import reservation made by this process, guarded by mu.
+	// Conservatively retain all later IDs during online orphan reclamation.
+	unreferencedPendingFrom uint64
+	onlineReclaim           onlineReclaimState
+	metricMu                [metricStripes]sync.Mutex
+	importPublishing        [metricStripes]map[string]pendingMutation
+	finitePatchMu           sync.Mutex
 	// mutationEpoch advances at both ends of every mutation, even without a
 	// metadata cache. Optimistic maintenance can validate its immutable view
 	// under the stripe without an LSM read. Saturation disables that shortcut.
@@ -723,6 +727,9 @@ func Open(dir string, options Options) (*Store, error) {
 		}
 	}
 	s.db, s.dir, s.fs, s.pebbleOptions = db, dir, fs, opts.Clone().EnsureDefaults()
+	// Restore maintenance telemetry without starting a sweep. A bad optional
+	// checkpoint is reported by the admin API, never an ingestion boot failure.
+	_, _ = s.OnlineReclaimStatus()
 	if options.ReadOnly {
 		s.incrementalSource = options.IncrementalSource
 		// Sidecar readiness loading can create a durable readiness stamp.

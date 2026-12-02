@@ -1,0 +1,247 @@
+package chunkstore_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+
+	"fmt"
+	"math"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-graphite/go-carbon/buckyd"
+	store "github.com/go-graphite/go-carbon/internal/chunkstore"
+	"github.com/go-graphite/go-carbon/internal/whisperio"
+)
+
+// Exercise the real continuation codec and render path, with a second store
+// receiving exactly the same ordered writes, creations and deletions.
+func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	controlDir := t.TempDir()
+	now := time.Unix(100000, 0)
+	opts := func() store.Options {
+		return store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, TimeBuckets: true, Now: func() time.Time { return now }, CacheSize: 4 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
+	}
+	open := func(dir string) *store.Store {
+		s, e := store.Open(dir, opts())
+		if e != nil {
+			t.Fatal(e)
+		}
+		return s
+	}
+	s := open(dir)
+	control := open(controlDir)
+	defer control.Close()
+	config := func(name string) store.MetricConfig {
+		return store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: 1, Count: 3600}}, AggregationMethod: store.Average}
+	}
+	var names []string
+	var orphanIDs []uint64
+	for i := 0; i < 320; i++ {
+		name := fmt.Sprintf("seed.%03d", i)
+		m, e := s.Create(ctx, config(name))
+		if e != nil {
+			t.Fatal(e)
+		}
+		if i >= 32 && i < 288 {
+			orphanIDs = append(orphanIDs, m.ID)
+			continue
+		}
+		names = append(names, name)
+		if _, e = control.Create(ctx, config(name)); e != nil {
+			t.Fatal(e)
+		}
+		points := []store.Point{{Timestamp: 99900, Value: math.Float64frombits(0x8000000000000000)}, {Timestamp: 99901, Value: math.Float64frombits(0x3ff0000000000001)}}
+		for _, db := range []*store.Store{s, control} {
+			if e = db.UpdateMany(ctx, name, points); e != nil {
+				t.Fatal(e)
+			}
+		}
+	}
+	if e := s.SeedOnlineOrphansForTest(orphanIDs); e != nil {
+		t.Fatal(e)
+	}
+	defer func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	}()
+	before := s.Stats().DiskBytes
+	opt := store.OnlineReclaimOptions{UnreferencedOptions: store.UnreferencedOptions{From: 1, Below: 320, MinRunIDs: 4, Apply: true}, MaxIDs: 32, MaxBytes: 4 << 20, BytesPerSecond: 1 << 40, L0Threshold: 100}
+	st, e := s.StartOnlineReclaim(ctx, opt)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// One committed step, then a real store close/open: live bitmap is lost,
+	// while options, fence, space and next ID must survive.
+	st, e = s.OnlineReclaimStep(ctx, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cursor := st.NextID
+	space := st.Space
+	if e = s.Close(); e != nil {
+		t.Fatal(e)
+	}
+	s = open(dir)
+	restored, e := s.OnlineReclaimStatus()
+	if e != nil || restored.NextID != cursor || restored.Space != space {
+		t.Fatalf("resume cursor: %+v %v", restored, e)
+	}
+	service, err := buckyd.New(buckyd.Config{TmpDir: t.TempDir()}, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(service.Handler())
+	defer server.Close()
+	stepHTTP := func() (store.OnlineReclaimStatus, error) {
+		var status store.OnlineReclaimStatus
+		resp, err := http.Post(server.URL+"/v1/maintenance/reclaim-orphans", "application/json", bytes.NewBufferString(`{"Action":"step"}`))
+		if err != nil {
+			return status, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return status, fmt.Errorf("online HTTP %d", resp.StatusCode)
+		}
+		err = json.NewDecoder(resp.Body).Decode(&status)
+		return status, err
+	}
+	var writes, reads atomic.Uint64
+	done := make(chan struct{})
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for n := 0; ; n++ {
+			select {
+			case <-done:
+				if n >= 100 {
+					return
+				}
+			default:
+			}
+			name := names[n%len(names)]
+			points := []store.Point{{Timestamp: 99902 + int64(n%90), Value: math.Float64frombits(0x3ff0000000000000 + uint64(n))}}
+			for _, db := range []*store.Store{s, control} {
+				if err := db.UpdateMany(ctx, name, points); err != nil {
+					errs <- err
+					return
+				}
+			}
+			if n%10 == 0 {
+				name = fmt.Sprintf("new.%d", n)
+				for _, db := range []*store.Store{s, control} {
+					if _, err := db.Create(ctx, config(name)); err != nil {
+						errs <- err
+						return
+					}
+					if err := db.UpdateMany(ctx, name, points); err != nil {
+						errs <- err
+						return
+					}
+				}
+				if n%20 == 0 {
+					for _, db := range []*store.Store{s, control} {
+						if err := db.Delete(ctx, name); err != nil {
+							errs <- err
+							return
+						}
+					}
+				}
+			}
+			writes.Add(1)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for n := 0; ; n++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if _, err := s.Fetch(ctx, names[n%len(names)], 99800, 100000); err != nil {
+				errs <- err
+				return
+			}
+			reads.Add(1)
+		}
+	}()
+	for steps := 0; st.State != "done" && steps < 1000; steps++ {
+		st, e = stepHTTP()
+		if e != nil {
+			break
+		}
+	}
+	close(done)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if e != nil || st.State != "done" {
+		t.Fatalf("sweep: %+v %v", st, e)
+	}
+	if writes.Load() == 0 || reads.Load() == 0 {
+		t.Fatal("no concurrent traffic")
+	}
+	// Include every surviving new name, not just the original live names.
+	listed, e := control.List(ctx, "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, m := range listed {
+		a, err := s.Fetch(ctx, m.Name, 99800, 100000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := control.Fetch(ctx, m.Name, 99800, 100000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(a.Values) != len(b.Values) {
+			t.Fatalf("%s lengths", m.Name)
+		}
+		for i := range a.Values {
+			if math.Float64bits(a.Values[i]) != math.Float64bits(b.Values[i]) {
+				t.Fatalf("%s point %d differs", m.Name, i)
+			}
+		}
+	}
+	// Let obsolete-table removal finish; net disk includes concurrent live writes.
+	deadline := time.Now().Add(time.Second)
+	for s.Stats().DiskBytes >= before/2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	after := s.Stats().DiskBytes
+	if after >= before/2 {
+		t.Fatalf("space not returned: %d -> %d", before, after)
+	}
+	// A fresh dry run counts residual orphan spans after all compactions.
+	opt.Apply = false
+	if _, e = s.StartOnlineReclaim(ctx, opt); e != nil {
+		t.Fatal(e)
+	}
+	for steps := 0; steps < 1000; steps++ {
+		st, e = s.OnlineReclaimStep(ctx, false)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if st.State == "done" {
+			break
+		}
+	}
+	if st.EstimatedBytes != 0 {
+		t.Fatalf("orphan bytes remain: %+v", st)
+	}
+	t.Logf("BIT_IDENTICAL names=%d writes=%d renders=%d disk_before=%d disk_after=%d space_back=%.2f%%", len(listed), writes.Load(), reads.Load(), before, after, 100*(1-float64(after)/float64(before)))
+}
