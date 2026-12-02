@@ -84,6 +84,8 @@ type syncBackend interface {
 }
 
 type syncOptions struct {
+	retryWindowSelections bool
+
 	issues           *syncIssues
 	noCopy, noVerify bool
 	noReleaseProofs  bool
@@ -173,6 +175,7 @@ type syncInvalidation struct {
 }
 
 type syncRow struct {
+	WindowEvidence        []syncWindowEvidence     `json:"window_evidence,omitempty"`
 	MutationObserved      bool                     `json:"mutation_observed,omitempty"`
 	LegacyExpiry          map[string]int64         `json:"legacy_expiration_receipts,omitempty"`
 	LegacyDonorProofs     map[string]string        `json:"legacy_donor_proofs,omitempty"`
@@ -1654,6 +1657,13 @@ func (s *syncer) summary(err error) {
 	fields["resolved_empty"] = len(resolved)
 	expected := 0
 	s.expectedAbsences.Range(func(_, _ any) bool { expected++; return true })
+	for _, item := range resolved {
+		if item.Reason == "expected_absent_source_window" {
+			if _, counted := s.expectedAbsences.Load(item.Name); !counted {
+				expected++
+			}
+		}
+	}
 	fields["expected_absent"] = expected
 	if err := atomicStateJSON(filepath.Join(s.o.state, "resolved.json"), resolved); err != nil {
 		event("sync_resolution_error", map[string]any{"error": err.Error()})

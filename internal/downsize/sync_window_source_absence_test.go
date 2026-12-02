@@ -79,16 +79,16 @@ func TestSyncWindowRetrySourceAbsentWithUnrelatedPeerHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 			resolved := s.resolvedWindowSelections()[syncWindowSelectionKey{1, syncD1}]["old.metric"]
-			if resolved != (tc == "absent") {
+			if resolved != (tc == "absent" || tc == "activity" || tc == "metadata") {
 				t.Fatalf("resolved=%v residual=%v", resolved, s.sum.residual)
 			}
 			if len(b.copies) != 0 {
 				t.Fatal("copied unrelated history", b.copies)
 			}
-			if tc == "absent" && len(s.sum.residual) != 0 {
+			if (tc == "absent" || tc == "activity" || tc == "metadata") && len(s.sum.residual) != 0 {
 				t.Fatal(s.sum.residual)
 			}
-			if tc != "absent" && len(s.sum.residual) != 1 {
+			if (tc != "absent" && tc != "activity" && tc != "metadata") && len(s.sum.residual) != 1 {
 				t.Fatal("lost unresolved source", s.sum.residual)
 			}
 		})

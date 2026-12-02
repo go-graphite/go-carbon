@@ -59,7 +59,7 @@ func (c *syncCommand) restoreConfig(flags *flag.FlagSet, resume string) error {
 	overrides := map[string]string{}
 	for name := range c.explicit {
 		switch name {
-		case "resume":
+		case "resume", "retry-window-selections":
 		// Batch caps change only how names are grouped into pulls, never which
 		// names or windows are copied: receipts are exact name sets and ranges.
 		case "max-batch-bytes", "max-batch-names":
@@ -145,13 +145,13 @@ func (c *syncCommand) captureConfig(flags *flag.FlagSet) {
 		switch f.Name {
 		// copy-engine is chosen per invocation and never saved, so a state
 		// written by this build still resumes with older builds.
-		case "resume", "from", "allow-fresh-start", "copy-engine":
+		case "resume", "from", "allow-fresh-start", "copy-engine", "retry-window-selections":
 			return
 		}
 		c.config.Flags[f.Name] = f.Value.String()
 	})
 	for name, explicit := range c.explicit {
-		if name != "resume" && name != "allow-fresh-start" && name != "copy-engine" {
+		if name != "resume" && name != "allow-fresh-start" && name != "copy-engine" && name != "retry-window-selections" {
 			c.config.Explicit[name] = explicit
 		}
 	}

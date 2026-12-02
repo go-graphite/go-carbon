@@ -1364,3 +1364,39 @@ target$ storectl clone verify -dir /data/clone/v1
 - A store with an incremental-migration binding keeps its recorded source
   path; rewrite that line to the clone's own empty original directory before
   starting a daemon on it.
+
+### Re-resolving terminal window selections
+
+A window selection with missing metadata or a pending native snapshot is unknown
+coverage. Normal native pins omit a name while cached writes or a revision change
+make that pin incomplete. The expiration evidence field `Pending` also describes
+live activity; it is not an asynchronous digest job ID. `sum-v1` runs synchronously
+and returns all native archives. There is no snapshot job queue or job lifetime
+in this protocol.
+
+For saved unresolved names, sync flushes the source and retries fresh selection.
+If selection is still unknown, it reads bounded `sum-v1` digests for every selected
+window. Committed positive counts select the name for the existing native window
+copy, which preserves finite target values. Zero counts resolve a source only
+with known, non-pending evidence before and after the read. A name counts as
+`expected_absent_source_window` only if every donor proves every selected window
+empty. The journal's `window_evidence` preserves the donor, name, window, archive
+digests and both live evidence responses. This scoped absence is distinct from
+whole-history absence and target expiration.
+
+Transient flush/evidence failures retain the dirty set for retry. A frontier with
+no progress for 30 minutes fails with named residuals; cancellation preserves it.
+Copy rejection still fails immediately. Previously resolved selections and
+completed copy receipts are reused.
+
+A normal resume preserves terminal selection failures. To request fresh evidence
+for those selections, explicitly run:
+
+```sh
+storectl sync --resume /path/to/state --retry-window-selections --streams 32 --rate 0
+```
+
+This operational flag is not saved and does not change the data scope. It allows
+only original unresolved selection membership to be re-resolved; it does not
+waive copy failures or edit/delete the original terminal rows. Once their names
+have durable resolutions, those terminal rows no longer block a normal resume.

@@ -77,6 +77,7 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	resume := flags.String("resume", "", "resume from the saved configuration in this state directory; only operational scheduling, timeout, streams, rate, cache-threshold and READY inputs may override it")
 	flags.StringVar(&c.jwtSecret, "jwt-secret", "", "buckyd JWT signing secret file; tokens refresh automatically before expiry (default: [buckyd] auth-jwt-secret-file from --config, else "+hostJWTSecretPath+")")
 	flags.StringVar(&c.goCarbonConfig, "config", "", "local go-carbon config read for the default --jwt-secret (default: the -config of the running go-carbon, else "+defaultGoCarbonConfig+")")
+	flags.BoolVar(&c.sync.retryWindowSelections, "retry-window-selections", false, "re-resolve only saved terminal window selections; never waive unresolved evidence or copy failures")
 	flags.BoolVar(&c.sync.noReleaseProofs, "no-release-proofs", false, "retain mutation-proof scopes after terminal closeout")
 	flags.Bool("ready", false, "run the final READY attestation (off by default)")
 	c.copy.streams, c.copy.progressInterval = defaultSyncStreams, defaultSyncProgress
