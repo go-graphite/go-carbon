@@ -151,6 +151,10 @@ func (c *syncCommand) captureConfig(flags *flag.FlagSet) {
 	}
 	// source/to are normalized by parseSyncCommand; --from shares source storage.
 	c.config.Flags["source"] = (*originList)(&c.copy.froms).String()
+	// Saved only when set: states without it still resume with older builds.
+	if c.config.Flags["changed-since"] == "" {
+		delete(c.config.Flags, "changed-since")
+	}
 }
 
 func (c *syncCommand) saveConfig() error {
