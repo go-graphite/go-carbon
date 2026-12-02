@@ -45,6 +45,10 @@ func main() {
 		return
 	}
 	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
+		var exit *pluginExitError
+		if errors.As(err, &exit) {
+			os.Exit(exit.code)
+		}
 		fmt.Fprintln(os.Stderr, err)
 		if errors.Is(err, downsize.ErrSyncQuarantined) {
 			os.Exit(3)
@@ -56,22 +60,36 @@ func main() {
 	}
 }
 
+// mainCommands is also used to exclude built-ins from plugin discovery.
+func mainCommands() map[string]func([]string) error {
+	return map[string]func([]string) error{
+		"serve-readonly": serveReadOnly,
+		"maintain":       maintain,
+		"inventory":      inventoryMain,
+		"clone":          cloneMain,
+		// A control write never publishes progress metrics.
+		"rate":    func(args []string) error { return downsize.SyncRateMain(args, os.Stdout) },
+		"merge":   mergepass.Main,
+		"plugins": listPlugins,
+	}
+}
+
+func isBuiltin(name string) bool {
+	_, ok := mainCommands()[name]
+	return ok || downsize.IsCommand(name) || name == "--version"
+}
+
 func run(args []string) error {
 	if len(args) > 0 {
-		switch args[0] {
-		case "serve-readonly":
-			return serveReadOnly(args[1:])
-		case "maintain":
-			return maintain(args[1:])
-		case "inventory":
-			return inventoryMain(args[1:])
-		case "clone":
-			return cloneMain(args[1:])
-		case "rate":
-			// A control write, not a sync: never publish progress metrics for it.
-			return downsize.SyncRateMain(args[1:], os.Stdout)
-		case "merge":
-			return mergepass.Main(args[1:])
+		if handler, ok := mainCommands()[args[0]]; ok {
+			return handler(args[1:])
+		}
+		if !downsize.IsCommand(args[0]) && validPluginName(args[0]) {
+			if path := findPlugin(args[0]); path != "" {
+				return runPlugin(path, args[1:])
+			}
+			err := downsize.MainWithMetrics(args, version())
+			return fmt.Errorf("%w\nhint: searched for executable storectl-%s in STORECTL_PLUGIN_PATH and PATH", err, args[0])
 		}
 	}
 	return downsize.MainWithMetrics(args, version())
