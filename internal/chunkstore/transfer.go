@@ -19,8 +19,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/lockset"
-
 	"github.com/cockroachdb/pebble"
 )
 
@@ -222,6 +220,16 @@ func (s *Store) transferFromLimit(ctx context.Context, reader pebble.Reader, m M
 // the codec's descriptors directly, so size admission never retains history.
 func (s *Store) visitTransferKeys(ctx context.Context, reader pebble.Reader, m Metadata, add func([]byte, []byte) error, shared ...*transferReader) error {
 	if m.Continuation {
+		// Digest entries are disposable local caches, not transfer payload.
+		// A receiver's revision can numerically match the sender after merging
+		// different point sets, so a copied cache fence must never be trusted.
+		sourceAdd := add
+		add = func(key, value []byte) error {
+			if bytes.HasPrefix(key, []byte(ContinuationDigestPrefix)) {
+				return nil
+			}
+			return sourceAdd(key, value)
+		}
 		kv := s.newContinuationIO(ctx, reader, nil, m).withIterator()
 		if len(shared) > 0 {
 			it, err := shared[0].iterator(&shared[0].continuation, continuationLower, continuationUpper)
@@ -328,9 +336,9 @@ func (s *Store) transferSnapshotCached(ctx context.Context, reader pebble.Reader
 	return snapshotFrom(reader, m.Name)
 }
 
-// ImportTransfer reserves disjoint IDs and stages their keys (one batch, or
-// whole SSTs for large transfers) before catalog publication. A target created meanwhile is merged under its writer lock.
-// Publication and merge use bounded stripe groups and a final WAL barrier.
+// ImportTransfer reserves disjoint IDs and stages their keys in verified SSTs
+// before catalog publication. Existing targets are merged from a stable view,
+// then revalidated under writer stripes before publication and a final WAL barrier.
 func (s *Store) ImportTransfer(ctx context.Context, records []TransferMetric) ([]TransferProof, error) {
 	if len(records) == 0 || len(records) > MaxTransferMetrics {
 		return nil, errors.New("transfer needs 1..10000 metrics")
@@ -401,36 +409,17 @@ func (s *Store) ImportTransfer(ctx context.Context, records []TransferMetric) ([
 	}
 	began = time.Now()
 	stage := s.stageTransfer(first, records, metas)
-	if limit := s.transferBatchLimit(); len(stage.keys) > 0 && stage.bytes <= limit {
-		// Normal-size transfers commit as one NoSync batch: Pebble applies
-		// batches concurrently, while ingestion runs one SST set at a time.
-		// The final WAL barrier below makes the data durable together with
-		// the receipts published after it.
-		batch, err := s.writeTransferBatch(ctx, stage)
-		s.transferApply.build.Add(uint64(time.Since(began)))
-		if err != nil {
+	if needsFloatFormat {
+		if err := s.fenceFloatCodec(); err != nil {
 			return nil, err
 		}
-		if needsFloatFormat {
-			if err := s.fenceFloatCodec(); err != nil {
-				return nil, errors.Join(err, batch.Close())
-			}
-		}
-		began = time.Now()
-		err = errors.Join(ctx.Err(), batch.Commit(pebble.NoSync))
-		size := uint64(len(batch.Repr()))
-		err = errors.Join(err, batch.Close())
-		s.transferApply.ingest.Add(uint64(time.Since(began)))
-		if err != nil {
-			return nil, err
-		}
-		s.pendingSync.Store(true)
-		s.transferBatchStats.commits.Add(1)
-		s.transferBatchStats.entries.Add(uint64(len(records)))
-		s.transferBatchStats.bytes.Add(size)
-	} else if err := s.ingestTransferStage(ctx, first, stage, len(records), needsFloatFormat, began); err != nil {
+	}
+	s.transferApply.build.Add(uint64(time.Since(began)))
+	began = time.Now()
+	if err := s.stageTransferData(ctx, stage, len(records)); err != nil {
 		return nil, err
 	}
+	s.transferApply.ingest.Add(uint64(time.Since(began)))
 	proofs := make([]TransferProof, 0, len(records))
 	// Uncontended groups share one commit. A contended group falls back to
 	// per-name publication, which joins each ordinary single-stripe queue.
@@ -454,44 +443,6 @@ func (s *Store) ImportTransfer(ctx context.Context, records []TransferMetric) ([
 	return proofs, nil
 }
 
-// ingestTransferStage writes one SST per namespace/time bucket and ingests
-// them; used for transfers above transferBatchLimit.
-func (s *Store) ingestTransferStage(ctx context.Context, first uint64, stage *transferStage, entries int, needsFloatFormat bool, began time.Time) error {
-	paths, err := s.writeTransferTables(ctx, first, stage)
-	s.transferApply.build.Add(uint64(time.Since(began)))
-	defer func() {
-		for _, p := range paths {
-			_ = s.fs.Remove(p)
-		}
-	}()
-	if err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if len(paths) == 0 {
-		return nil
-	}
-	if needsFloatFormat {
-		if err := s.fenceFloatCodec(); err != nil {
-			return err
-		}
-	}
-	began = time.Now()
-	stats, err := s.db.IngestWithStats(paths)
-	s.transferApply.ingest.Add(uint64(time.Since(began)))
-	if err != nil {
-		return err
-	}
-	s.ingestStats.tables.Add(uint64(len(paths)))
-	s.ingestStats.entries.Add(uint64(entries))
-	s.ingestStats.bytes.Add(stats.Bytes)
-	s.ingestStats.l0Bytes.Add(stats.ApproxIngestedIntoL0Bytes)
-	s.ingestStats.memtableOverlaps.Add(uint64(stats.MemtableOverlappingFiles))
-	return nil
-}
-
 func (s *Store) lockTransfer(names []string) func() {
 	unlock, _, _ := s.acquireTransfer(names, false, nil)
 	return unlock
@@ -510,7 +461,7 @@ func (s *Store) transferStripes(names []string) []uint64 {
 // A hint only: publication rechecks the complete set after preparation.
 func (s *Store) transferBusy(names []string) bool {
 	stripes := s.transferStripes(names)
-	if !lockset.TryLock(s.metricMu[:], stripes) {
+	if !s.lockImportFreeNames(names, true) {
 		return true
 	}
 	for i := len(stripes) - 1; i >= 0; i-- {
@@ -536,12 +487,8 @@ func (s *Store) transferEpochs(metas []Metadata) []uint64 {
 // advances the epochs; a saturated epoch never compares unchanged.
 func (s *Store) acquireTransfer(names []string, try bool, epochs []uint64) (unlock func(), stripeCount int, unchanged []bool) {
 	stripes := s.transferStripes(names)
-	if try {
-		if !lockset.TryLock(s.metricMu[:], stripes) {
-			return nil, 0, nil
-		}
-	} else {
-		lockset.Lock(s.metricMu[:], stripes)
+	if !s.lockImportFreeNames(names, try) {
+		return nil, 0, nil
 	}
 	if len(epochs) == len(names) {
 		unchanged = make([]bool, len(names))
@@ -577,12 +524,24 @@ func (s *Store) acquireTransferFree(names []string, epochs []uint64) (unlock fun
 	stripes := s.transferStripes(names)
 	owned := make([]uint64, 0, len(stripes))
 	for _, stripe := range stripes {
-		if s.metricMu[stripe].TryLock() {
+		if !s.metricMu[stripe].TryLock() {
+			continue
+		}
+		usable := false
+		for _, name := range names {
+			if s.metricStripe(name) == stripe && s.importPendingLocked(name) == nil {
+				usable = true
+				break
+			}
+		}
+		if usable {
 			owned = append(owned, stripe)
+		} else {
+			s.metricMu[stripe].Unlock()
 		}
 	}
 	if len(owned) == 0 {
-		lockset.Lock(s.metricMu[:], stripes)
+		s.lockImportFreeNames(names, false)
 		owned = append(owned, stripes...)
 	}
 	held = make([]bool, len(names))
@@ -590,6 +549,7 @@ func (s *Store) acquireTransferFree(names []string, epochs []uint64) (unlock fun
 	for i, name := range names {
 		stripe := s.metricStripe(name)
 		_, held[i] = slices.BinarySearch(owned, stripe)
+		held[i] = held[i] && s.importPendingLocked(name) == nil
 		unchanged[i] = held[i] && epochs[i] != math.MaxUint64 && epochs[i] == s.mutationEpoch[stripe].Load()
 	}
 	for i, name := range names {
@@ -643,8 +603,8 @@ const (
 	// cannot take: sidecar files, shared references, an empty slot zero with
 	// points, off-grid slots, or a write that would expose unallocated slots.
 	TransferMergeFallbackClassic = "classic"
-	// TransferMergeFallbackNaN: a copy holds NaN (or off-grid) points that
-	// the union drops; an append would keep them in the source's blocks.
+	// TransferMergeFallbackNaN: a copy holds NaN, off-grid, or repaired Inf points that
+	// the union changes; an append would preserve the unnormalized values.
 	TransferMergeFallbackNaN = "nan"
 	// TransferMergeFallbackOverlap: a target point is at or before the
 	// source's newest block point.
@@ -689,6 +649,10 @@ func (t *transferMergeStats) snapshot() (appended, classic uint64, fallbacks map
 // the target from one immutable view. Only private reserved IDs are read through
 // the indexed batch. The caller validates every target revision before commit.
 func (s *Store) prepareTransfer(ctx context.Context, records []TransferMetric, metas []Metadata, view pebble.Reader) (prepared *preparedTransfer, err error) {
+	var leases transferSnapshotLeases
+	defer leases.close()
+	unionScratch := transferUnionPool.Get().(*transferUnionScratch)
+	defer unionScratch.release()
 	b := s.db.NewIndexedBatch()
 	defer func() {
 		if prepared == nil {
@@ -702,6 +666,7 @@ func (s *Store) prepareTransfer(ctx context.Context, records []TransferMetric, m
 	var sidecars []SidecarRecord
 	expected := make([]Metadata, len(records))
 	for i, r := range records {
+		leases.close()
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -728,12 +693,16 @@ func (s *Store) prepareTransfer(ctx context.Context, records []TransferMetric, m
 				return nil, err
 			}
 		}
+		var source Snapshot
+		sourceDecoded := false
 		if r.PointDigest != "" && !r.Continuation {
-			snapshot, err := s.transferSnapshot(ctx, b, m)
+			var err error
+			source, err = s.transferSnapshot(ctx, b, m)
 			if err != nil {
 				return nil, err
 			}
-			digest, counts := snapshotDigest(snapshot)
+			digest, counts := snapshotDigest(source)
+			sourceDecoded = true
 			if digest != r.PointDigest || !slices.Equal(counts, r.Counts) {
 				return nil, fmt.Errorf("source point verification %s failed", m.Name)
 			}
@@ -745,10 +714,9 @@ func (s *Store) prepareTransfer(ctx context.Context, records []TransferMetric, m
 			if err := s.checkFileOwnership(old); err != nil {
 				return nil, err
 			}
-			var source Snapshot
 			if m.Continuation {
-				source, err = s.continuation.Snapshot(ctx, transferRecordIO(r), m, s.now)
-			} else {
+				source, err = leases.snapshot(ctx, s.continuation, transferRecordIO(r), m, s.now)
+			} else if !sourceDecoded {
 				source, err = s.transferSnapshot(ctx, b, m)
 			}
 			if err != nil {
@@ -762,7 +730,7 @@ func (s *Store) prepareTransfer(ctx context.Context, records []TransferMetric, m
 			if old.Continuation {
 				raw, err = s.transferFromLimit(ctx, view, old, math.MaxInt64, walk)
 				if err == nil {
-					target, err = s.continuation.Snapshot(ctx, transferRecordIO(raw), old, s.now)
+					target, err = leases.snapshot(ctx, s.continuation, transferRecordIO(raw), old, s.now)
 				}
 			} else {
 				target, err = s.transferSnapshot(ctx, view, old)
@@ -774,19 +742,20 @@ func (s *Store) prepareTransfer(ctx context.Context, records []TransferMetric, m
 			want.Archives = make([]Archive, len(source.Archives))
 			normalized := false
 			for j, a := range source.Archives {
-				points, _, changed, err := nativeArchiveUnion(a, target.Archives[j])
+				points, _, changed, err := nativeArchiveUnionInto(a, target.Archives[j], unionScratch.buffer(j), false)
 				if err != nil {
 					return nil, err
 				}
+				unionScratch.archives[j] = points
 				normalized = normalized || changed
-				points = retainTransferSlots(points, a.Retention)
+				points = retainTransferSlotsAt(points, a.Retention, s.now().Unix())
 				want.Archives[j] = Archive{a.Retention, points}
 			}
 			appended := false
 			if m.Continuation && old.Continuation {
 				fallback, classic := TransferMergeFallbackDisabled, false
 				if merger, ok := s.continuation.(ContinuationArchiveMerger); normalized && ok && !s.transferMergeAppendOff {
-					// The union dropped points the appended copy would keep, so
+					// The union dropped or repaired points the appended copy would keep, so
 					// the merger's verify would fail after doing all its work.
 					fallback = TransferMergeFallbackNaN
 				} else if ok && !s.transferMergeAppendOff {
@@ -823,7 +792,7 @@ func (s *Store) prepareTransfer(ctx context.Context, records []TransferMetric, m
 				if err := restorer.RestoreArchives(ctx, kv, want, s.now); err != nil {
 					return nil, err
 				}
-				got, err := s.continuationSnapshot(ctx, b, m)
+				got, err := leases.snapshot(ctx, s.continuation, s.newContinuationIO(ctx, b, nil, m), m, s.now)
 				if err != nil {
 					return nil, err
 				}
@@ -896,18 +865,57 @@ func (s *Store) prepareTransfer(ctx context.Context, records []TransferMetric, m
 	return &preparedTransfer{batch: b, expected: expected, metas: metas, proofs: proofs, sidecars: sidecars}, nil
 }
 
+// PreferArchiveTimestamp resolves distinct epochs sharing a ring slot. A future
+// timestamp must not hide a point still readable within the current retention.
+// Otherwise the newer epoch wins; equal timestamps retain caller precedence.
+func PreferArchiveTimestamp(candidate, current int64, r Retention, now int64) bool {
+	if now <= 0 {
+		return candidate >= current
+	}
+	cutoff := now - int64(r.Step)*int64(r.Count)
+	if candidate > now && current > cutoff && current <= now {
+		return false
+	}
+	if current > now && candidate > cutoff && candidate <= now {
+		return true
+	}
+	return candidate >= current
+}
+
+func retainTransferSlotsAt(points []Point, retention Retention, now int64) []Point {
+	if len(points) > 1 && points[len(points)-1].Timestamp > now {
+		retained := borrowTransferSlots()
+		cutoff := now - int64(retention.Step)*int64(retention.Count)
+		for _, p := range points {
+			if p.Timestamp > cutoff && p.Timestamp <= now {
+				retained[p.Timestamp/int64(retention.Step)%int64(retention.Count)] = struct{}{}
+			}
+		}
+		points = slices.DeleteFunc(points, func(p Point) bool {
+			_, occupied := retained[p.Timestamp/int64(retention.Step)%int64(retention.Count)]
+			return p.Timestamp > now && occupied
+		})
+		releaseTransferSlots(retained)
+	}
+	return retainTransferSlots(points, retention)
+}
+
 // retainTransferSlots applies the same finite archive capacity as an ordinary
-// writer. fillArchive has already resolved equal timestamps in the target's
-// favor and sorted them. Different timestamps can still alias a circular slot
+// writer. fillArchive has already resolved equal timestamps (finite targets
+// win) and sorted them. Different timestamps can still alias a circular slot
 // after the target has advanced past the source's last write; keep the newer
 // interval while preserving every non-aliased point, even in sparse archives.
 func retainTransferSlots(points []Point, retention Retention) []Point {
 	if len(points) < 2 || (points[len(points)-1].Timestamp-points[0].Timestamp)/int64(retention.Step) < int64(retention.Count) {
 		return points
 	}
+	if retention.Count <= transferBitmapSlots && retention.Count > 0 && len(points) >= 128 && points[0].Timestamp >= 0 {
+		return retainTransferSlotsBitmap(points, retention)
+	}
 	// Allocate only for slots actually present in the validated transfer; the
 	// archive capacity comes from the sender and must not size an allocation.
-	seen := make(map[int64]struct{})
+	seen := borrowTransferSlots()
+	defer releaseTransferSlots(seen)
 	start := len(points)
 	for i := len(points) - 1; i >= 0; i-- {
 		slot := points[i].Timestamp / int64(retention.Step) % int64(retention.Count)
@@ -1079,6 +1087,80 @@ func (s *Store) VerifyTransfer(ctx context.Context, proofs []TransferProof) erro
 	return nil
 }
 
+// VerifyTransferCopy reports, per record, whether this store's current metric
+// of that name was created by a verbatim copy of exactly that source export:
+// the import receipt matches the proof such a copy wrote, and the metric is
+// still at the revision the copy published. It lets a retry recover a copy
+// whose reply was lost, without trusting a point digest. Any mismatch (a
+// merge, another source version, rewritten source keys, a recreated target)
+// is false. So is any later write to the target: it keeps the receipt but can
+// displace a copied point from its archive slot. The copy must be visible
+// before the WAL sync and still at the same revision after it. An import can
+// publish a copy before its final sync. Records are not imported.
+func (s *Store) VerifyTransferCopy(ctx context.Context, records []TransferMetric) ([]bool, error) {
+	ctx, finish, err := s.beginRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
+	before := s.db.NewSnapshot()
+	defer before.Close()
+	if err := s.Sync(); err != nil {
+		return nil, err
+	}
+	if s.transferReadTestHook != nil {
+		s.transferReadTestHook()
+	}
+	after := s.db.NewSnapshot()
+	defer after.Close()
+	copied := make([]bool, len(records))
+	var encoder transferProofEncoder
+	for i := range records {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.checkContinuationIndexes(&records[i]) // as ImportTransfer, before the digest
+		r := records[i]
+		m, err := metadataFrom(before, r.Config.Name)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if m.Revision != 1 { // a copy publishes its target at revision 1
+			continue
+		}
+		proof := TransferProof{Source: r.Version, Target: transferVersion(m),
+			Digest: transferDigest(r), KeyCount: len(r.Keys), Counts: r.Counts, Sampled: r.PointDigest != ""}
+		want, err := encoder.digest(&proof)
+		if err != nil {
+			return nil, err
+		}
+		receipt, closer, err := before.Get(transferReceiptKey(m))
+		if errors.Is(err, pebble.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		matches := bytes.Equal(want[:], receipt)
+		_ = closer.Close()
+		if !matches {
+			continue
+		}
+		current, err := metadataFrom(after, r.Config.Name)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		copied[i] = transferVersion(current) == proof.Target
+	}
+	return copied, nil
+}
+
 // DeleteTransfer is an atomic, durable conditional delete of a bounded batch.
 // A changed source aborts the whole batch; no metric is silently skipped.
 func (s *Store) DeleteTransfer(ctx context.Context, versions []TransferVersion) error {
@@ -1117,6 +1199,9 @@ func (s *Store) DeleteTransfer(ctx context.Context, versions []TransferVersion) 
 			return err
 		}
 		if err := s.rangeTransferDelete(ctx, b, m, ranges); err != nil {
+			return err
+		}
+		if err := b.Delete(expirationReceiptKey(v.Name), nil); err != nil {
 			return err
 		}
 		if err := b.Delete(catalogKey(v.Name), nil); err != nil {
@@ -1506,8 +1591,29 @@ func (s *Store) VerifyStagedTransfer(ctx context.Context, operation string) (int
 }
 
 func (s *Store) lockTransferWriters() func() {
+	for {
+		var pending chan struct{}
+		for i := range s.metricMu {
+			s.metricMu[i].Lock()
+		}
+		for i := range s.importPublishing {
+			for _, done := range s.importPublishing[i] {
+				pending = done.done
+				break
+			}
+			if pending != nil {
+				break
+			}
+		}
+		if pending == nil {
+			break
+		}
+		for i := len(s.metricMu) - 1; i >= 0; i-- {
+			s.metricMu[i].Unlock()
+		}
+		<-pending
+	}
 	for i := range s.metricMu {
-		s.metricMu[i].Lock()
 		s.advanceMutationEpoch(uint64(i))
 	}
 	return func() {

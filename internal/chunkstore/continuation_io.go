@@ -53,6 +53,33 @@ type ContinuationIO interface {
 	Visit([]byte, func([]byte, []byte) error) error
 }
 
+// ContinuationRangeReader visits a half-open suffix range on an immutable view.
+// Callback bytes are borrowed until the callback returns. It lets adapters read
+// adjacent physical groups with one seek instead of a point lookup per group.
+type ContinuationRangeReader interface {
+	VisitRange(start, end []byte, visit func([]byte, []byte) error) error
+}
+
+func (io *continuationIO) VisitRange(start, end []byte, visit func([]byte, []byte) error) error {
+	if err := io.ctx.Err(); err != nil {
+		return err
+	}
+	iter, err := io.reader.NewIter(&pebble.IterOptions{LowerBound: io.key(start), UpperBound: io.key(end)})
+	if err != nil {
+		return err
+	}
+	defer iter.Close()
+	for iter.First(); iter.Valid(); iter.Next() {
+		if err := io.ctx.Err(); err != nil {
+			return err
+		}
+		if err := visit(io.suffix(iter.Key()), iter.Value()); err != nil {
+			return err
+		}
+	}
+	return iter.Error()
+}
+
 // ContinuationProber reads keys that are usually absent or long unchanged,
 // where an io reading through one shared iterator saves opening a table per
 // read in every level (see continuationIO.Probe). Results equal Get's.
@@ -120,15 +147,20 @@ func isContinuationBucketSuffix(suffix []byte) bool {
 }
 
 type continuationIO struct {
-	revision, indexRevision uint64
-	indexBinder             ContinuationIndexBinder
-	sidecar                 *SidecarSummary
-	ctx                     context.Context
-	reader                  pebble.Reader
-	batch                   *pebble.Batch
-	prefix                  [17]byte
-	changed                 bool
-	buckets                 bool
+	mutationWindows                   []MutationRange
+	store                             *Store
+	metric                            Metadata
+	mutationTracked, mutationComplete bool
+	mutationRanges                    []MutationRange
+	revision, indexRevision           uint64
+	indexBinder                       ContinuationIndexBinder
+	sidecar                           *SidecarSummary
+	ctx                               context.Context
+	reader                            pebble.Reader
+	batch                             *pebble.Batch
+	prefix                            [17]byte
+	changed                           bool
+	buckets                           bool
 	// Non-nil only for a new ID/generation whose publication still has a
 	// catalog conflict check. Its visible state is entirely in this batch.
 	pendingKeys map[string]struct{}
@@ -147,6 +179,8 @@ type continuationIO struct {
 	// iterBorrowed marks an iter the io's caller owns (see
 	// withBorrowedIterator): Close leaves it open.
 	iterBorrowed bool
+	// digestBatch also routes fresh Get calls through the batch iterator.
+	digestBatch bool
 	// iterBatch is the batch length iter last observed: a writable io's
 	// iterator is refreshed when the batch has grown since.
 	iterBatch int
@@ -294,6 +328,14 @@ func newFreshContinuationIO(ctx context.Context, batch *pebble.Batch, metric Met
 
 func (s *Store) newContinuationIO(ctx context.Context, reader pebble.Reader, batch *pebble.Batch, metric Metadata) *continuationIO {
 	io := newContinuationIO(ctx, reader, batch, metric)
+	io.store, io.metric = s, metric
+	if b := s.digestReadBatch(ctx); b != nil && batch == nil && reader == b.view {
+		iter, err := b.walk.iterator(&b.walk.continuation, continuationLower, continuationUpper)
+		if err == nil {
+			io.withBorrowedIterator(iter)
+			io.digestBatch = true
+		}
+	}
 	io.buckets = s.timeBuckets
 	io.indexBinder, _ = s.continuation.(ContinuationIndexBinder)
 	return io
@@ -422,7 +464,7 @@ func (io *continuationIO) read(key []byte, probe bool) ([]byte, error) {
 
 // readStore reads key from the io's reader (see read).
 func (io *continuationIO) readStore(key []byte, probe bool) ([]byte, error) {
-	if !probe {
+	if !probe && !io.digestBatch {
 		return io.lookup(key)
 	}
 	iter, err := io.sharedIter(key)
@@ -432,9 +474,18 @@ func (io *continuationIO) readStore(key []byte, probe bool) ([]byte, error) {
 	countStoreRead()
 	// The comparer's Split is the whole key, so a prefix seek is a point
 	// lookup: it consults each table's bloom filter as a fresh lookup does,
-	// where SeekGE reads index and data blocks in every level.
+	// where independent SeekGE calls read index/data blocks in every level.
+	// A borrowed batch iterator instead reuses its positioned level handles.
 	full := io.key(key)
-	if iter.SeekPrefixGE(full) && bytes.Equal(iter.Key(), full) {
+	var found bool
+	if io.iterBorrowed {
+		// Prewarm owns a bounded, ID-sorted batch. Keep its level iterators
+		// and decoded indexes positioned instead of doing a fresh bloom probe.
+		found = iter.SeekGE(full)
+	} else {
+		found = iter.SeekPrefixGE(full)
+	}
+	if found && bytes.Equal(iter.Key(), full) {
 		return append([]byte(nil), iter.Value()...), nil
 	}
 	if err := iter.Error(); err != nil {

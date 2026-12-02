@@ -199,7 +199,7 @@ func validateStorageConfig(cfg *Config) error {
 		return errors.New("cold pack requires exact incremental time-bucketed storage")
 	}
 
-	if archive := cfg.Whisper.StoreMigrationArchiveDir; archive != "" {
+	if archive := cfg.Whisper.StoreMigrationArchiveDir; archive != "" && !cfg.incrementalMigrationComplete {
 		if !cfg.Whisper.StoreIncrementalMigration {
 			return errors.New("store-migration-archive-dir requires incremental migration")
 		}
@@ -216,8 +216,10 @@ func validateStorageConfig(cfg *Config) error {
 		if cfg.Whisper.StoreMigrationWorkers < 0 || cfg.Whisper.StoreMigrationWorkers > maxStoreMigrationWorkers || cfg.Whisper.StoreMigrationBytesInFlight <= 0 || cfg.Whisper.StoreMigrationMinFreeBytes < 0 {
 			return fmt.Errorf("incremental migration requires 0..%d workers, positive bytes-in-flight and nonnegative free-space reserve", maxStoreMigrationWorkers)
 		}
-		if err := validateMirrorPaths(cfg.Whisper.DataDir, cfg.Whisper.StoreDir); err != nil {
-			return err
+		if !cfg.incrementalMigrationComplete {
+			if err := validateMirrorPaths(cfg.Whisper.DataDir, cfg.Whisper.StoreDir); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -269,6 +271,12 @@ func validateStorageConfig(cfg *Config) error {
 	if cfg.Whisper.StoreCacheSize <= 0 || cfg.Whisper.StoreMemTableSize < 64<<10 {
 		return errors.New("shared storage requires positive cache size and memtable size >= 65536")
 	}
+	if cfg.Whisper.StoreReadConcurrency < 0 || cfg.Whisper.StoreReadConcurrency > 1024 {
+		return errors.New("whisper.store-read-concurrency must be 0..1024")
+	}
+	if cfg.Whisper.StoreBlockLoadConcurrency < 0 || cfg.Whisper.StoreBlockLoadConcurrency > 1024 {
+		return errors.New("whisper.store-block-load-concurrency must be 0..1024")
+	}
 	if cfg.Whisper.StoreCompactionWorkers < 0 || cfg.Whisper.StoreCompactionWorkers > 64 || cfg.Whisper.StoreL0CompactionConcurrency < 0 || cfg.Whisper.StoreL0CompactionConcurrency > 64 {
 		return errors.New("shared storage compaction workers and L0 concurrency must be 0..64")
 	}
@@ -286,6 +294,9 @@ func validateStorageConfig(cfg *Config) error {
 	}
 	if budget := cfg.Whisper.StoreMaxOpenFiles; budget < 0 || budget > 1<<20 || budget > 0 && budget < 64 {
 		return errors.New("shared storage table-reader budget must be zero or 64..1048576")
+	}
+	if ttl := cfg.Whisper.MutationProofScopeTTL; ttl == nil || ttl.Value() < 0 {
+		return errors.New("whisper.mutation-proof-scope-ttl must be a non-negative duration")
 	}
 	if cfg.Whisper.StoreSyncInterval == nil || cfg.Whisper.StoreSyncInterval.Value() < 0 {
 		return errors.New("whisper.store-sync-interval must be a non-negative duration")
@@ -343,12 +354,13 @@ func storageSettingsChanged(old, next *Config) bool {
 	if old.Common.MemoryBudget != next.Common.MemoryBudget || old.memoryLimit != next.memoryLimit {
 		return true
 	}
-	// Transfer debt and the transfer cap are the only buckyd settings that
-	// change live. Keep listener, identity, authorization and the other
-	// concurrency settings restart-only.
+	// Transfer debt, the transfer cap and additional trusted origins change
+	// live. Keep listener, identity, credentials and the other concurrency
+	// settings restart-only.
 	before, after := old.Buckyd, next.Buckyd
 	before.TransferMaxCompactionDebt = after.TransferMaxCompactionDebt
 	before.MaxTransfers = after.MaxTransfers
+	before.TransferSources = after.TransferSources
 	if old.Whisper.StorageBackend != next.Whisper.StorageBackend || !reflect.DeepEqual(before, after) {
 		return true
 	}
@@ -357,6 +369,8 @@ func storageSettingsChanged(old, next *Config) bool {
 		return false
 	}
 	return sharedStorePath(old) != sharedStorePath(next) ||
+		old.Whisper.StoreNativeExportConcurrency != next.Whisper.StoreNativeExportConcurrency ||
+		old.Whisper.StoreNativeImportConcurrency != next.Whisper.StoreNativeImportConcurrency ||
 		old.Whisper.StoreNativeCombineWorkers != next.Whisper.StoreNativeCombineWorkers ||
 		old.Whisper.StoreNativeCombineMemory != next.Whisper.StoreNativeCombineMemory ||
 		old.Whisper.StoreMigrationArchiveDir != next.Whisper.StoreMigrationArchiveDir ||
@@ -394,6 +408,7 @@ func storageSettingsChanged(old, next *Config) bool {
 		old.Whisper.StoreFetchSharedIterator != next.Whisper.StoreFetchSharedIterator ||
 		old.Whisper.StoreMetadataCacheSize != next.Whisper.StoreMetadataCacheSize ||
 		old.Whisper.StoreBytesPerSync != next.Whisper.StoreBytesPerSync ||
+		old.Whisper.MutationProofScopeTTL.Value() != next.Whisper.MutationProofScopeTTL.Value() ||
 		old.Whisper.StoreSyncInterval.Value() != next.Whisper.StoreSyncInterval.Value()
 }
 
@@ -427,6 +442,12 @@ func (s *storeStats) Stat(send helper.StatCallback) {
 	send("compactionDebt", float64(stats.CompactionDebt))
 	send("compactionsInProgress", float64(stats.CompactionsInProgress))
 	send("compactionWorkers", float64(stats.CompactionWorkers))
+	send("readCapacity", float64(stats.ReadCapacity))
+	send("readsInProgress", float64(stats.ReadsInProgress))
+	send("readsQueued", float64(stats.ReadsQueued))
+	send("blockLoadCapacity", float64(stats.BlockLoadCapacity))
+	send("blockLoadsInProgress", float64(stats.BlockLoadsInProgress))
+	send("blockLoadWaits", float64(stats.BlockLoadWaits))
 	send("compactionRate", float64(stats.CompactionRate))
 	send("compactionPacerTargetRate", float64(stats.CompactionPacerTargetRate))
 	var auto, bypass float64
@@ -457,14 +478,21 @@ func (s *storeStats) Stat(send helper.StatCallback) {
 	send("tableCacheEntries", float64(stats.TableCacheEntries))
 	send("tableCacheHits", float64(stats.TableCacheHits-s.prev.TableCacheHits))
 	send("tableCacheMisses", float64(stats.TableCacheMisses-s.prev.TableCacheMisses))
+	send("mutationProofTrackedWrites", float64(stats.Proof.TrackedWrites-s.prev.Proof.TrackedWrites))
+	send("mutationProofUntrackedWrites", float64(stats.Proof.UntrackedWrites-s.prev.Proof.UntrackedWrites))
+	send("mutationProofRegistered", float64(stats.Proof.Registered-s.prev.Proof.Registered))
+	send("mutationProofReleased", float64(stats.Proof.Released-s.prev.Proof.Released))
+	send("mutationProofExpiredScopes", float64(stats.Proof.ExpiredScopes-s.prev.Proof.ExpiredScopes))
+	send("mutationProofExpiredHistories", float64(stats.Proof.ExpiredHistories-s.prev.Proof.ExpiredHistories))
+	send("mutationProofResets", float64(stats.Proof.Resets-s.prev.Proof.Resets))
+	send("mutationProofErrors", float64(stats.Proof.Errors-s.prev.Proof.Errors))
 	s.prev = stats
 }
 
 func (app *App) configureTransferCache() {
 	core := app.Cache
 	app.MetricStore.SetTransferPending(core.Has, func() bool { return !core.IsEmpty() })
-	app.MetricStore.SetNativePendingSnapshot(core.NativePendingNames)
-	app.Buckyd.SetFiniteCacheFence(core.FenceEmptyMetric)
+	app.MetricStore.SetNativePendingCheck(core.Has)
 	app.Buckyd.SetTransferFlush(func(ctx context.Context, names []string) error {
 		// Stop can hold App's lock while waiting for Buckyd handlers.
 		if !app.TryRLock() {

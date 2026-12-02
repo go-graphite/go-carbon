@@ -14,10 +14,9 @@ import (
 
 	"github.com/go-graphite/go-carbon/cache"
 	"github.com/go-graphite/go-carbon/internal/handoff"
-	"github.com/go-graphite/go-carbon/internal/recovery"
+	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-carbon/receiver/tcp"
-	"github.com/klauspost/compress/zstd"
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"
 )
@@ -42,6 +41,7 @@ type startupShard struct {
 	stream       cache.RecoveryStream
 	names        map[string]string
 	nameBytes    int
+	writer       *inputlog.SegmentWriter
 	timings      [captureIOCount]captureTiming
 }
 type startupSegment struct {
@@ -50,13 +50,22 @@ type startupSegment struct {
 	unlock                    func() error
 	source                    *cache.RecoverySource
 	next                      atomic.Pointer[startupSegment]
-	size                      atomic.Int64
+	size, offset              atomic.Int64
 	sealed, replayed, retired atomic.Bool
+	closed, unlocked          bool // owned by the monitor, after the durable unlink
 }
 type startupPosition struct {
 	segment *startupSegment
 	offset  int64
 }
+
+// A coherent filesystem sample, plus the capture append frontier before statfs.
+// Appends since that frontier consume headroom until the next sample; retirement
+// only returns headroom after statfs observes the freed blocks.
+type startupDiskSample struct {
+	free, reserve, written int64
+}
+
 type startupWriteError struct{ err error }
 type startupAppend struct {
 	data     []byte
@@ -66,6 +75,7 @@ type startupAppend struct {
 	promoted chan bool
 	fenced   chan error
 	seal     bool
+	rotate   bool
 }
 
 // RecoveryAdmission is deliberately structural: adaptive-caps owns allocation
@@ -75,6 +85,7 @@ type captureAdmission interface {
 	RecoveryMetricBytes([]byte) int64
 }
 type startupSink struct {
+	groupedAdd  func(cache.RecoveryMetric, *points.Points, *cache.RecoverySource, bool)
 	admission   captureAdmission
 	add         func(*points.Points, *cache.RecoverySource)
 	liveAdd     func(*points.Points, *cache.RecoverySource)
@@ -86,12 +97,20 @@ type startupSink struct {
 	drain       func(bool)
 }
 type startupInput struct {
+	resume                                                              *startupResume
+	journalOnly                                                         bool         // No checkpoint/legacy dump; the continuous journal precedes capture.
+	diskWritten                                                         atomic.Int64 // Physical appends only; opening older sources consumes no new disk.
+	diskSample                                                          atomic.Pointer[startupDiskSample]
+	overBudget                                                          atomic.Bool
 	file                                                                *os.File
 	path                                                                string
 	policy                                                              startupCapturePolicy
 	legacy                                                              *startupShard
 	shards                                                              []*startupShard
 	size, rawBytes, points, replayedPoints, replayedBytes, retiredBytes atomic.Int64
+	releasableBytes, releaseFailures                                    atomic.Int64
+	historyReleasableBytes, liveReleasableBytes                         atomic.Int64
+	historyMu                                                           sync.Mutex // publishes history and advances its prefix, including an empty list
 	receiver                                                            *tcp.TCP
 	observe                                                             func(*points.Points)
 	started                                                             time.Time
@@ -115,8 +134,13 @@ type startupInput struct {
 	replayStarted                                                       atomic.Bool
 	historyReady                                                        atomic.Bool
 	historyLog                                                          atomic.Pointer[startupSegment]
+	journalReset                                                        bool // owned by the direct-transition lock
+	journalMu                                                           sync.Mutex
+	journalOffsets                                                      map[uint16]inputlog.ReplayCursor
 	replayYields                                                        atomic.Int64
 	historyPoints                                                       atomic.Int64
+	historyPendingBytes                                                 atomic.Int64
+	historyPendingSegments                                              atomic.Int64
 	epoch                                                               int64
 	direct                                                              atomic.Bool
 	transition                                                          sync.Mutex
@@ -152,6 +176,10 @@ func openStartupInputWithPolicy(path string, p startupCapturePolicy) (_ *startup
 	s.file = f
 	s.legacy = &startupShard{owner: s, file: f, path: path}
 	s.legacy.size.Store(info.Size())
+	s.historyPendingBytes.Store(info.Size())
+	if info.Size() > 0 {
+		s.historyPendingSegments.Store(1)
+	}
 	s.size.Store(info.Size())
 	legacy := &startupSegment{file: f, path: path, unlock: unlock}
 	legacy.size.Store(info.Size())
@@ -200,7 +228,7 @@ func (s *startupShard) newSegment(index uint64, syncDirectory bool) (*startupSeg
 			return nil, err
 		}
 	}
-	return &startupSegment{file: f, path: path, unlock: unlock, source: s.stream.Next()}, nil
+	return &startupSegment{file: f, path: path, unlock: unlock, source: s.stream.NextCaptured()}, nil
 }
 func (s *startupInput) CaptureShards() []tcp.Capture {
 	out := make([]tcp.Capture, len(s.shards))
@@ -220,6 +248,7 @@ func (s *startupInput) Write(raw []byte, n int) error {
 		s.legacy.size.Add(int64(written))
 		s.legacy.first.Load().size.Add(int64(written))
 		s.size.Add(int64(written))
+		s.diskWritten.Add(int64(written))
 		s.rawBytes.Add(int64(written))
 		s.points.Add(int64(n))
 	}
@@ -247,46 +276,76 @@ func (s *startupShard) fail(err error) {
 	}
 }
 
-// A socket flush fans out to the capture queues before it can acknowledge its
-// input. Let append owners clear a burst before replay consumes more CPU/cache
-// capacity. The per-shard request count includes encoding/writes and blocked
-// submitters; an empty channel alone can hide a stalled coalesced batch.
+// Replay waits only for cancellation here; memory admission governs capacity.
 func (s *startupInput) waitCapture() error {
-	for {
-		// At the disk reserve capture needs replay/persistence to retire sources.
-		// Yielding to its blocked writer would create a circular wait.
-		if s.paused.Load() {
-			return nil
-		}
-		busy := false
-		for _, shard := range s.shards {
-			if shard.pending.Load() > 4 {
-				busy = true
-				break
-			}
-		}
-		if !busy {
-			return nil
-		}
-		s.replayYields.Add(1)
-		select {
-		case <-s.stop:
-			return errStartupReplayStopped
-		case <-s.replayStop:
-			return errStartupReplayStopped
-		case <-time.After(time.Millisecond):
-		}
+	return s.waitCaptureUntil(nil)
+}
+
+func (s *startupInput) waitCaptureUntil(cancel <-chan struct{}) error {
+	// Capture append queues already bound input buffering. Recovery admission
+	// bounds replay memory; pending appends are not a replay capacity signal.
+	// A global append threshold can park every reader behind one busy writer.
+	// These channels only close. Separate nonblocking receives avoid select's
+	// shared channel locks on the per-group replay path; every closed case has
+	// the same result, so there is no choice among distinct cancellation actions.
+	select {
+	case <-cancel:
+		return errStartupReplayStopped
+	default:
+	}
+	select {
+	case <-s.stop:
+		return errStartupReplayStopped
+	default:
+	}
+	select {
+	case <-s.replayStop:
+		return errStartupReplayStopped
+	default:
+		return nil
 	}
 }
 
 func (s *startupShard) appendLoop() {
 	defer close(s.written)
-	enc, _ := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderCRC(false))
-	defer enc.Close()
-	var buf, frame []byte
+	var buf []byte
+	defer func() {
+		if s.writer != nil {
+			s.writer.Close()
+		}
+	}()
+	var batch captureBatch
+	var records []*points.Points
+	names := &captureWriteNames{}
+	writeSink := &startupSink{admission: names}
+	// Requests are acknowledged only after the coalesced frame is written. The
+	// bounded linger adds no newly acknowledged, memory-only crash window.
+	linger := time.NewTimer(time.Hour)
+	linger.Stop()
+	defer linger.Stop()
 	var held startupAppend
 	haveHeld := false
 	var index uint64
+	rotate := func(cur *startupSegment) (*startupSegment, error) {
+		started := time.Now()
+		defer s.timings[captureRotate].observe(started)
+		if err := s.syncFile(cur.file); err != nil {
+			return cur, err
+		}
+		next, err := s.newSegment(index+1, true)
+		if err != nil {
+			return cur, err
+		}
+		index++
+		if s.writer != nil {
+			s.writer.Close()
+			s.writer = nil
+		}
+		cur.next.Store(next)
+		s.current.Store(next)
+		cur.sealed.Store(true)
+		return next, nil
+	}
 	pending := make([]startupAppend, 0, 256)
 	for {
 		var first startupAppend
@@ -300,6 +359,18 @@ func (s *startupShard) appendLoop() {
 		}
 		if !ok {
 			break
+		}
+		if first.rotate {
+			cur, applied := s.current.Load(), s.applied.Load()
+			if !cur.sealed.Load() && cur.size.Load() > 0 && applied.segment == cur && applied.offset == cur.size.Load() && cur.source.Pending() == 0 {
+				if _, err := rotate(cur); err != nil {
+					s.owner.releaseFailed(s, err)
+					s.fail(err)
+				} else {
+					cur.replayed.Store(true)
+				}
+			}
+			continue
 		}
 		if first.fenced != nil {
 			cur, applied := s.current.Load(), s.applied.Load()
@@ -333,6 +404,7 @@ func (s *startupShard) appendLoop() {
 		pending = append(pending[:0], first)
 		buf = append(buf[:0], first.data...)
 		count := first.count
+		linger.Reset(200 * time.Microsecond)
 
 	drain:
 		for len(buf) < s.owner.policy.writeBuffer {
@@ -341,7 +413,7 @@ func (s *startupShard) appendLoop() {
 				if !open {
 					break drain
 				}
-				if next.promoted != nil || next.fenced != nil {
+				if next.promoted != nil || next.fenced != nil || next.rotate {
 					held = next
 					haveHeld = true
 					break drain
@@ -349,10 +421,11 @@ func (s *startupShard) appendLoop() {
 				pending = append(pending, next)
 				buf = append(buf, next.data...)
 				count += next.count
-			default:
+			case <-linger.C:
 				break drain
 			}
 		}
+		linger.Stop()
 		var err error
 		if s.current.Load().sealed.Load() {
 			err = errors.New("startup capture partition is sealed")
@@ -360,52 +433,51 @@ func (s *startupShard) appendLoop() {
 			err = failure.err
 		} else {
 			encodedAt := time.Now()
-			frame = recovery.EncodeCaptureFrame(enc, buf, frame, count)
-			s.timings[captureEncode].observe(encodedAt)
+			err = batch.prepare(buf, writeSink)
+			if err == nil {
+				err = batch.checkCount(count)
+			}
 			cur := s.current.Load()
-			if cur.size.Load() > 0 && cur.size.Load()+int64(len(frame)) > s.owner.policy.segmentBytes {
-				// Sealing rotates the append file, never the socket or the input stream.
-				rotatedAt := time.Now()
-				err = s.syncFile(cur.file)
-				if err == nil {
-					next, e := s.newSegment(index+1, true)
-					err = e
-					if err == nil {
-						index++
-						cur.next.Store(next)
-						s.current.Store(next)
-						cur.sealed.Store(true)
-						cur = next
-					}
+			if err == nil && cur.size.Load() > 0 && cur.size.Load()+int64(len(buf)) > s.owner.policy.segmentBytes {
+				if s.writer != nil {
+					s.writer.Close()
+					s.writer = nil
 				}
-
-				s.timings[captureRotate].observe(rotatedAt)
+				cur, err = rotate(cur)
+			}
+			if err == nil && s.writer == nil {
+				s.writer, err = inputlog.NewSegmentWriter(cur.file, index+1)
 			}
 			if err == nil {
-				for s.owner.diskDanger(int64(len(frame))) {
-					s.owner.notePause()
-					select {
-					case <-s.owner.stop:
-						err = errors.New("capture stopped at disk safety reserve")
-					case <-time.After(10 * time.Millisecond):
-					}
-					if err != nil {
-						break
-					}
+				clear(records)
+				records = records[:0]
+				for i := range batch.used {
+					g := &batch.groups[i]
+					g.point.Metric, g.point.Data = g.name, g.data
+					records = append(records, &g.point)
 				}
-			}
-			if err == nil {
-				writtenAt := time.Now()
-				n, e := cur.file.Write(frame)
-				s.timings[captureWrite].observe(writtenAt)
-				err = e
-				if err == nil && n != len(frame) {
-					err = io.ErrShortWrite
-				}
+				before := s.writer.Metrics()
+				var n int64
+				n, err = s.writer.Append(records, func(n int64) error {
+					s.timings[captureEncode].observe(encodedAt)
+					for s.owner.diskDanger(n) {
+						s.owner.notePause()
+						select {
+						case <-s.owner.stop:
+							return errors.New("capture stopped at disk safety reserve")
+						case <-time.After(10 * time.Millisecond):
+						}
+					}
+					return nil
+				})
+				after := s.writer.Metrics()
+				s.timings[captureWrite].observeDuration(after.Stages[inputlog.StageWrite] - before.Stages[inputlog.StageWrite])
+				s.timings[captureSync].observeDuration(after.Stages[inputlog.StageSync] - before.Stages[inputlog.StageSync])
 				if err == nil {
-					cur.size.Add(int64(n))
-					s.size.Add(int64(n))
-					s.owner.size.Add(int64(n))
+					cur.size.Add(n)
+					s.size.Add(n)
+					s.owner.size.Add(n)
+					s.owner.diskWritten.Add(n)
 					s.owner.rawBytes.Add(int64(len(buf)))
 					s.owner.points.Add(int64(count))
 					if s.owner.observe != nil {
@@ -487,17 +559,49 @@ func (s *startupInput) requestFallback() {
 	}
 }
 func (s *startupInput) diskDanger(n int64) bool {
-	if !s.monitored.Load() {
+	disk := s.diskSample.Load()
+	if disk == nil {
 		return false
 	}
-	limit := s.effectiveBytes.Load()
-	return s.size.Load()-s.retiredBytes.Load()+n > max(0, limit)
+	if disk.free < disk.reserve {
+		return true
+	}
+	written := max(0, s.diskWritten.Load()-disk.written)
+	return n > disk.free-disk.reserve-written
+}
+
+func (s *startupInput) updateDiskSpace(free, total uint64, written int64) {
+	retained := max(0, s.size.Load()-s.retiredBytes.Load())
+	budget := (int64(min(free, 1<<62)) + retained) / 4
+	s.effectiveBytes.Store(budget)
+	s.diskSample.Store(&startupDiskSample{free: startupCapacityBytes(free), reserve: startupCapacityBytes(total / 20), written: written})
+	if retained > budget {
+		if s.overBudget.CompareAndSwap(false, true) {
+			zapwriter.Logger("app").Error("startup input exceeded soft spool budget; continuing durable capture without pausing input", zap.Int64("retained_bytes", retained), zap.Int64("budget_bytes", budget))
+		}
+	} else {
+		s.overBudget.Store(false)
+	}
+}
+
+func (s *startupInput) sampleDiskSpace() {
+	// Take the append frontier first: writes concurrent with statfs may already
+	// be reflected in Bavail, so double-counting them is conservative.
+	written := s.diskWritten.Load()
+	free, total, err := startupDiskUsage(filepath.Dir(s.path))
+	if err != nil {
+		s.fallback.Store(true)
+		zapwriter.Logger("app").Error("startup input cannot sample disk safety reserve; keeping previous sample", zap.Error(err))
+		return
+	}
+	s.updateDiskSpace(free, total, written)
 }
 func (s *startupInput) notePause() {
 	if s.paused.CompareAndSwap(false, true) {
 		s.fallback.Store(true)
 		s.pauseExpected.Store(-1)
-		zapwriter.Logger("app").Error("startup input reached actual disk safety reserve; capture backpressured", zap.Int64("retained_bytes", s.size.Load()-s.retiredBytes.Load()), zap.Int64("budget_bytes", s.effectiveBytes.Load()), zap.Int64("expected_pause_seconds", -1))
+		disk := s.diskSample.Load()
+		zapwriter.Logger("app").Error("startup input reached actual disk safety reserve; capture backpressured", zap.Int64("retained_bytes", s.size.Load()-s.retiredBytes.Load()), zap.Int64("budget_bytes", s.effectiveBytes.Load()), zap.Int64("expected_pause_seconds", -1), zap.Int64("sampled_free_bytes", disk.free), zap.Int64("reserve_bytes", disk.reserve), zap.Int64("written_since_sample_bytes", max(0, s.diskWritten.Load()-disk.written)))
 	}
 }
 
@@ -505,8 +609,9 @@ func (s *startupInput) notePause() {
 // convergence margin reports continued capture; only a disk safety reserve or
 // an I/O failure can backpressure sockets.
 func (s *startupInput) startMonitor(maxBytes int64) {
-	s.monitored.Store(true)
 	s.effectiveBytes.Store(maxBytes)
+	s.sampleDiskSpace()
+	s.monitored.Store(true)
 	go func() {
 		defer close(s.done)
 		tick := time.NewTicker(time.Second)
@@ -550,13 +655,11 @@ func (s *startupInput) startMonitor(maxBytes int64) {
 				idleBefore = cpu[0].Value.Float64()
 				s.idleCPUs.Store(int64(idle * 1000))
 
-				retained := s.size.Load() - s.retiredBytes.Load()
-				if free, err := migrationDiskFree(filepath.Dir(s.path)); err == nil {
-					s.effectiveBytes.Store((int64(min(free, 1<<62)) + retained) / 4)
-				}
+				s.sampleDiskSpace()
 				if s.syncing.CompareAndSwap(false, true) {
 					s.syncWG.Go(func() {
 						defer s.syncing.Store(false)
+						s.rotateConfirmed()
 						var wg sync.WaitGroup
 						for _, sh := range s.shards {
 							wg.Go(func() { sh.fail(sh.sync()) })
@@ -578,78 +681,169 @@ func (s *startupShard) sync() error {
 	return s.syncFile(cur.file)
 }
 
-// Delete only a durably retired contiguous prefix. A directory sync between
-// removals prevents an older correction reappearing after a newer segment was
-// removed in a crash. The history stream gates all current partition retirement.
-func (s *startupInput) reclaim() {
-	sink := s.sink.Load()
-	if sink == nil || !sink.canRetire() || !s.historyReady.Load() {
+// A caught-up partition can retain an almost-full append file indefinitely
+// while another partition or older history prevents the direct switch. Ask its
+// sole append owner to rotate a confirmed frontier so reclaim can free it. This
+// request must never wait behind a writer paused at the disk reserve.
+func (s *startupInput) rotateConfirmed() {
+	if s.direct.Load() {
 		return
 	}
-	retire := func(sh *startupShard) bool {
-		for seg := sh.first.Load(); seg != nil; seg = sh.first.Load() {
+	for _, sh := range s.shards {
+		select {
+		case sh.requests <- startupAppend{rotate: true}:
+		default:
+		}
+	}
+}
+
+// release is retryable after unlink, directory sync, close or unlock fails. A
+// missing name is expected after an interrupted release; sync it again before
+// advancing the prefix. Never retry Close on an already invalidated descriptor.
+func (seg *startupSegment) release(syncHistory func() error, remove func(string) error, syncDirectory func(string) error) error {
+	if seg.file == nil {
+		if syncHistory != nil {
+			return syncHistory()
+		}
+		return nil
+	}
+	if err := inputlog.RetireSegment(seg.path, remove, syncDirectory); err != nil {
+		return err
+	}
+	var errs []error
+	if !seg.closed {
+		seg.closed = true
+		errs = append(errs, seg.file.Close())
+	}
+	if !seg.unlocked {
+		seg.unlocked = true
+		errs = append(errs, seg.unlock())
+	}
+	return errors.Join(errs...)
+}
+
+func (s *startupInput) releaseFailed(sh *startupShard, err error) {
+	s.releaseFailures.Add(1)
+	zapwriter.Logger("app").Error("startup spool release failed; retaining recovery prefix", zap.String("filename", sh.path), zap.Error(err))
+	s.fallback.Store(true)
+}
+
+// appendHistory publishes a fully initialized immutable source. Replay may discover
+// another source after reclaim removed the last published one, so both publication
+// and prefix advancement serialize the empty-list transition.
+func (s *startupInput) appendHistory(tail, seg *startupSegment) {
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+	tail.next.Store(seg)
+	if s.legacy.first.Load() == nil {
+		s.legacy.first.Store(seg)
+	}
+}
+
+// Delete only a durably retired contiguous prefix. The checkpoint and older
+// history remain ordering barriers: otherwise a crash could replay an older
+// correction after a newer source was deleted. Snapshot confirmation candidates
+// BEFORE the store sync, so confirmations arriving during Sync wait for the next
+// fence. One store sync covers the whole candidate batch; directory syncs still
+// separate every unlink to preserve prefix order through crashes.
+func (s *startupInput) reclaim() {
+	s.reclaimWith(os.Remove, syncDir)
+}
+
+func (s *startupInput) reclaimWith(remove func(string) error, syncDirectory func(string) error) {
+	sink := s.sink.Load()
+	if sink == nil {
+		return
+	}
+	// Capture is a finite recovery obligation even when some partitions are
+	// already live. Waiting for all partitions to switch to direct input lets
+	// ordinary batching keep source references (and disk space) pinned.
+	if sink.drain != nil {
+		sink.drain(!s.direct.Load() || s.size.Load() != s.retiredBytes.Load())
+	}
+	s.releasableBytes.Store(0)
+	s.historyReleasableBytes.Store(0)
+	s.liveReleasableBytes.Store(0)
+	if !sink.canRetire() {
+		return
+	}
+	type candidate struct {
+		sh  *startupShard
+		seg *startupSegment
+	}
+	var candidates []candidate
+	var releasable int64
+	collect := func(sh *startupShard) bool {
+		for seg := sh.first.Load(); seg != nil; seg = seg.next.Load() {
 			if !seg.sealed.Load() || !seg.replayed.Load() || seg.source.Pending() != 0 {
 				return false
 			}
-			var err error
-			if sink.syncStore != nil {
-				if err = sink.syncStore(); err != nil {
-					sh.fail(err)
-					return false
-				}
-			}
-			if seg.file == nil {
-				if sink.syncHistory != nil {
-					err = sink.syncHistory()
-				}
-			} else {
-				err = os.Remove(seg.path)
-				if err == nil {
-					err = syncDir(filepath.Dir(seg.path))
-				}
-				if err == nil {
-					err = errors.Join(seg.file.Close(), seg.unlock())
-				}
-			}
-			if err != nil {
-				sh.fail(err)
-				return false
-			}
-			seg.retired.Store(true)
-			s.retiredBytes.Add(seg.size.Load())
-			sh.first.CompareAndSwap(seg, seg.next.Load())
+			candidates = append(candidates, candidate{sh, seg})
+			releasable += seg.size.Load()
 		}
 		return true
 	}
-	if !retire(s.legacy) {
-		return
-	}
-	all := true
-	for _, sh := range s.shards {
-		if !retire(sh) {
-			all = false
+	// Read completion before traversing: reaching the end of the currently
+	// published list is not proof that replay has discovered all history.
+	historyReady := s.historyReady.Load()
+	historyComplete := collect(s.legacy) && historyReady
+	historyBytes := releasable
+	all := historyComplete
+	if all {
+		for _, sh := range s.shards {
+			if !collect(sh) {
+				all = false
+			}
 		}
+	}
+	s.releasableBytes.Store(releasable)
+	s.historyReleasableBytes.Store(historyBytes)
+	s.liveReleasableBytes.Store(releasable - historyBytes)
+	if len(candidates) > 0 && sink.syncStore != nil {
+		if err := sink.syncStore(); err != nil {
+			s.releaseFailed(s.legacy, err)
+			return
+		}
+	}
+	for _, c := range candidates {
+		seg, sh := c.seg, c.sh
+		if err := seg.release(sink.syncHistory, remove, syncDirectory); err != nil {
+			s.releaseFailed(sh, err)
+			return
+		}
+		seg.retired.Store(true)
+		s.retiredBytes.Add(seg.size.Load())
+		s.releasableBytes.Add(-seg.size.Load())
+		if sh == s.legacy {
+			s.historyReleasableBytes.Add(-seg.size.Load())
+			s.historyMu.Lock()
+			sh.first.CompareAndSwap(seg, seg.next.Load())
+			s.historyMu.Unlock()
+		} else {
+			s.liveReleasableBytes.Add(-seg.size.Load())
+			sh.first.CompareAndSwap(seg, seg.next.Load())
+		}
+	}
+	if !historyComplete {
+		return
 	}
 	if all && s.directFence != nil && !s.directFence.retired.Load() {
 		seg := s.directFence
-		if err := os.Remove(seg.path); err != nil {
-			s.legacy.fail(err)
+		if err := seg.release(nil, remove, syncDirectory); err != nil {
+			s.releaseFailed(s.legacy, err)
 			return
 		}
-		if err := syncDir(filepath.Dir(seg.path)); err != nil {
-			s.legacy.fail(err)
-			return
-		}
-		_ = seg.file.Close()
-		_ = seg.unlock()
 		seg.retired.Store(true)
 	}
 	if s.releaseLog != nil && (s.directFence == nil || s.directFence.retired.Load()) {
 		if err := s.releaseLog(); err != nil {
-			s.legacy.fail(err)
+			s.releaseFailed(s.legacy, err)
 			return
 		}
 		s.releaseLog = nil
+	}
+	if sink.drain != nil && s.direct.Load() && s.size.Load() == s.retiredBytes.Load() {
+		sink.drain(false)
 	}
 }
 
@@ -671,7 +865,7 @@ func (s *startupInput) startReplay(sink *startupSink, legacy func() error) {
 			}
 			root := s.legacy.current.Load()
 			if root.source == nil {
-				root.source = s.legacy.stream.Next()
+				root.source = s.legacy.stream.NextCaptured()
 			}
 			root.sealed.Store(true)
 			root.replayed.Store(true)
@@ -687,14 +881,14 @@ func (s *startupInput) startReplay(sink *startupSink, legacy func() error) {
 	})
 }
 func (s *startupShard) replay(sink *startupSink) {
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
-	if err != nil {
-		s.fail(err)
-		return
-	}
-	defer dec.Close()
-	window := captureReadWindow{target: s.owner.policy.readBuffer}
-	raw := make([]byte, 0, s.owner.policy.readBuffer)
+	var replay *inputlog.SegmentReplay
+	var replaySegment *startupSegment
+	defer func() {
+		if replay != nil {
+			replay.Close()
+		}
+	}()
+	var batch captureBatch
 	for {
 		select {
 		case <-s.owner.replayStop:
@@ -742,27 +936,34 @@ func (s *startupShard) replay(sink *startupSink) {
 			time.Sleep(time.Millisecond)
 			continue
 		}
-		frame, e := window.frame(seg, pos.offset, seg.size.Load())
-		if e != nil {
-			s.fail(e)
-			return
+		if replaySegment != seg {
+			if replay != nil {
+				replay.Close()
+			}
+			var err error
+			replay, err = inputlog.NewSegmentReplay(seg.file)
+			if err != nil {
+				s.fail(err)
+				return
+			}
+			replaySegment = seg
 		}
-		size := len(frame)
-		var count int
-		raw, count, err = recovery.DecodeCaptureFrame(dec, frame, raw)
+		records, end, count, err := replay.Next(seg.size.Load())
+		if errors.Is(err, io.EOF) {
+			s.commit(seg, end, 0, end-pos.offset)
+			continue
+		}
 		if err != nil {
 			s.fail(err)
 			return
 		}
-		if err := s.owner.waitCapture(); err != nil {
+		if err = s.owner.waitCapture(); err != nil {
 			return
 		}
-		cost, e := captureMetricBytes(raw, sink.admission)
-		if e != nil {
-			s.fail(e)
-			return
-		}
-		for !sink.admission.HasRecoveryCapacityBatch(count, cost) {
+		batch.prepareRecords(records, sink)
+		size := end - pos.offset
+
+		for !sink.admission.HasRecoveryCapacityBatch(count, batch.cost) {
 			s.live.Store(false)
 			select {
 			case <-s.owner.replayStop:
@@ -776,10 +977,7 @@ func (s *startupShard) replay(sink *startupSink) {
 		if s.live.Load() && sink.liveAdd != nil {
 			applySink.add = sink.liveAdd
 		}
-		if err = s.apply(raw, seg.source, &applySink); err != nil {
-			s.fail(err)
-			return
-		}
+		batch.apply(seg.source, &applySink, s.live.Load() && sink.liveAdd != nil)
 		s.commit(seg, pos.offset+int64(size), count, int64(size))
 	}
 }
@@ -847,15 +1045,29 @@ func (s *startupInput) close() error {
 				if !seg.retired.Load() && seg.file != nil {
 					// Append owners have already joined after their final Sync;
 					// history files were immutable before this process opened them.
-					if seg == s.legacy.current.Load() {
+					if seg == s.legacy.current.Load() && !seg.closed {
 						errs = append(errs, seg.file.Sync())
 					}
-					errs = append(errs, seg.file.Close(), seg.unlock())
+					if !seg.closed {
+						seg.closed = true
+						errs = append(errs, seg.file.Close())
+					}
+					if !seg.unlocked {
+						seg.unlocked = true
+						errs = append(errs, seg.unlock())
+					}
 				}
 			}
 		}
 		if seg := s.directFence; seg != nil && !seg.retired.Load() {
-			errs = append(errs, seg.file.Close(), seg.unlock())
+			if !seg.closed {
+				seg.closed = true
+				errs = append(errs, seg.file.Close())
+			}
+			if !seg.unlocked {
+				seg.unlocked = true
+				errs = append(errs, seg.unlock())
+			}
 		}
 		s.closeErr = errors.Join(errs...)
 		s.sealedAt = time.Now()

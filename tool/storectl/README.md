@@ -1,0 +1,1219 @@
+# Store controller
+
+`storectl sync` discovers, copies, verifies and fills metric histories in one
+resumable command. Build with
+`GOTOOLCHAIN=go1.27.0 GOFLAGS=-mod=vendor go build ./tool/storectl`.
+`storectl --version` reports the release build revision (or the Go VCS stamp).
+The owning donor and receiver daemons must also contain the native engine.
+
+## How it works
+
+storectl keeps its progress in a local state directory. Native transfers
+move metric history directly between go-carbon daemons through their embedded
+buckyd API (`:4242`). The controller sends names and ranges and collects
+durable receipts.
+
+```
+storectl ──POST /v1/native/source──▶ donor buckyd    (pin an MVCC snapshot, 15 min idle TTL)
+storectl ──POST /v1/native/pull────▶ target buckyd
+                                       └─POST /v1/native/export──▶ donor (stored blocks, v2/v3 stream)
+                                       └─reserve IDs, build SSTs, ingest hidden, publish absent names
+storectl ◀──── NativeReceipt (copied bitmap, skips, SST identities) ── target
+```
+
+- **Snapshot, not files.** The donor exports encoded blocks from a pinned Pebble
+  snapshot while it keeps ingesting. Raw SSTs are never copied between hosts:
+  metric IDs are per store, so the receiver re-keys everything under fresh IDs.
+- **Target-wins.** Absent names are published whole. Present names (fill,
+  `--combine-existing`, `--window`) are merged natively; existing target points
+  win at equal timestamps. The first referenced combine raises the target to
+  `go-carbon-chunks-v12` (see [native combine](../../doc/native-combine.md)).
+- **Trust.** The target only pulls from its ring nodes plus `transfer-sources`
+  in its `[buckyd]` config; others return 403 and that source is skipped.
+  storectl signs its own JWT from `--jwt-secret`.
+- **Exactly once.** Each range (≤ 4,096 names) has an identity. The controller
+  fsyncs an intent before the pull; the target writes a durable receipt with the
+  publish. A lost response is resolved by `/v1/native/receipt`, never by a second
+  import. Names the target could not take (live in cache, revised since the pin,
+  too large) come back as deferred/skipped, not as copied.
+- **Admission.** The controller shares the `--streams` budget across the
+  hosts. Each daemon enforces its transfer limit and stops native bulk work
+  below 10% free disk.
+
+### `sync` phases
+
+`sync` (`internal/downsize/sync*.go`) runs these phases, each checkpointed in
+`STATE/sync.jsonl`, so `--resume` continues mid-phase:
+
+1. **discover** — page every source catalog (`/v1/transfer/list`), build the
+   selected metric names and identify the names missing on the target.
+   `--ring` keeps only names the target owns. `--names` restricts the selected
+   names to a fixed list.
+2. **copy** — native-pull missing names from a source that holds them, after
+   batched retention checks, in bounded waves (window-only exports with `--window --no-full-history`).
+3. **verify** — read source and target over every archive and window
+   (`/v1/transfer/digest` and `/render/` point reads) and list holes per
+   `(name, source)`. Later rounds re-read only names that were filled or changed.
+4. **fill** — target-wins pull of the holed names; then verify again. Rounds
+   repeat while the hole count shrinks (`--max-rounds` caps them).
+5. **ready** — with `--ready`, attest policy parity, cohort read-back through
+   `--carbonapi-url` and process restart fences in `STATE/ready.json`.
+
+Exit codes are `0` for success, `2` for unresolved gaps (`residual.json`),
+`3` for READY_EXCEPT (`quarantine.json`) and `1` for errors. Progress goes to
+`STATE/progress.json` and Graphite (below).
+
+### `plan` + `run` (ring changes)
+
+For resize/rebalance, `storectl plan --spec` (`internal/downsize/ringplan`)
+reads old/new ring members and their inventories and writes an immutable plan:
+which names move from which member to which. `storectl run --plan P --state J`
+executes it: `--engine bulk` for the native baseline, `--combine-existing` for
+names already present, `--engine metric` for deferred names, then optionally
+`--reconcile` (writer-drain barrier plus final verify) and `--delete`
+(remove retired source copies). `storectl status` reads the journal.
+
+### Which command for which job
+
+| Job | Command |
+| --- | --- |
+| Refill a host from a replica | `sync --source REPLICA --to HOST` |
+| Refill an outage window | `sync ... --window id:FROM:UNTIL --no-full-history` |
+| Copy a name list between clusters | `sync --names FILE --source SRC --to DST` |
+| Location to location, ring-aware | one `sync --ring RING --to NODE` per target node, all source nodes as `--source` |
+| Rebalance/resize with source deletion | `plan` → `run --engine bulk` → `--reconcile` → `--delete` |
+| Rename metrics | not supported; native transfers keep names |
+
+## Source and target addresses
+
+`--source` and `--to` take a bare host name, `host:port` or a full URL. No
+scheme means `http://`, no port means buckyd's default `4242`; the saved
+`config.json` stores the normalized URL, so `--resume` works for old and new
+states. On the survivor itself, `--to` may be omitted: it defaults to this
+host's own buckyd (the `[buckyd] bind` of the running go-carbon's `-config`,
+or `--config`; an unspecified bind address becomes `127.0.0.1`).
+
+```sh
+storectl sync --source host-a --source host-b --state /var/lib/carbon/sync-state
+storectl sync --source host-a.example.org:4242 --to host-c --state ./state
+```
+
+The target authorizes a pull source by the literal host, against its ring
+nodes and `transfer-sources`, which normally list addresses. For `http`
+origins `storectl` therefore resolves each host name through the system
+resolver (search domains apply; IPv4 preferred) before sending it to the
+target, and logs an `endpoint_resolved` event per source. An unresolvable
+name stops the run with an error naming the host. Addresses and `https`
+origins are sent unchanged.
+
+## Controller progress metrics
+
+Sync protects the target's live ingest by default. Before starting work and every
+10s, it reads `cache_points`, `cache_limit_points`, and
+`cache_overflow_dropped_points_total` from the target's `/metrics` endpoint
+(default port 7007; configurable with `--process-metrics-port`). New verify,
+fill, and copy batches wait when cache occupancy reaches 75% or the overflow
+counter increases. In-flight batches finish. Work resumes below 60% once the
+overflow counter stops increasing. Health waits retain every name and do not
+consume per-batch timeouts. An unreachable, invalid, or timed-out health endpoint
+logs a warning and allows work to continue; each scrape has a 5s timeout.
+
+Use `--target-health-high=0.75 --target-health-low=0.60` to change the thresholds,
+or `--target-health=false` to disable monitoring. These operational settings may
+also be overridden with `--resume`. `progress.json` exposes
+`waiting_for_target_health` and `target_health_pause_seconds`; the summary counts
+elapsed pause seconds once per target, including any active pause, for the current
+invocation. Pause and resume events include cache occupancy when available.
+
+Every `storectl` command with a `--state` sends Graphite plaintext to `127.0.0.1:2003`
+by default. Set `STORECTL_GRAPHITE_ADDR=receiver:2003` when the controller
+runs elsewhere. The receiver must accept and route this namespace. No daemon
+or scrape configuration change is required when a local receiver already exists.
+
+Series are `tools.storectl.<runner>.<run>.<command>.<phase>.<metric>`:
+`done`, `fresh_done`, `total`, `names_per_second`, `active` and `heartbeat` (Unix seconds).
+Runner punctuation becomes underscores. The run label is the `--block` filename
+without its extension, or the `--resume` state-directory basename (`--state`
+basename for direct launches), lowercased with punctuation replaced by `-` and
+leading/trailing hyphens removed. For example, `--block history-east.json`
+publishes `tools.storectl.<runner>.history-east.sync.<phase>.<metric>`.
+Host-local claims in the user's cache directory (`storectl/metric-labels`) keep
+separate state paths from sharing a label: a colliding label gets the stable
+12-character SHA256 state-path hash appended. Empty labels become `state`.
+The first chosen label is retained on resume, including legacy journal adoption.
+Keep this cache across client replacements; it contains only state paths and labels.
+If the cache cannot be accessed, telemetry falls back to the state-path hash.
+Existing processes retain their original metric paths until relaunched.
+PID, start time and stream settings do not enter the identity. Snapshots are emitted at
+startup, every 15s and on exit. A phase transition clears the previous phase’s activity and rate.
+`active=0` records termination, not successful
+verification. Consult the command exit status and summary for success/residuals.
+Disconnected receivers produce a stderr warning and bounded retries at the next
+snapshot; telemetry never changes transfer admission or the command result.
+
+`fresh_done` counts only fresh work in the current controller phase, excluding
+journal replay, restored floors and discovery. Progress JSON also exposes
+`fresh_done_available`; a false value means the controller does not supply this
+counter. Graphite exports `phase_fresh_done`, `fresh_done_available` and
+`process_start_time_seconds` at the command root. Measure a fresh rate with
+`delta(phase_fresh_done)/elapsed` only when availability is 1 and the process
+epoch, phase and round stay constant across the entire interval. The counter
+resets on a new phase or process; it is not a lifetime counter. A waiting flag
+can coexist with fresh work from other requests.
+
+Sync uses the exact snapshot also written to progress JSON, including
+`done` and `total` for the current phase. The legacy missing-copy phase keeps
+one total across all preparation and transfer waves: metadata prechecks do not
+reset it. Verified, fsynced per-name transfer receipts advance it within a wave;
+resuming restores those receipts without reporting them as new throughput.
+Exact precheck results and wave inputs are journaled so changes to batch size or
+concurrency do not repeat completed metadata requests or transfers. Retryable
+transfer failures back off and retry uncovered names using the same journal.
+Durable cumulative counters and the rate retain their existing meanings. Nested copy snapshots cannot replace
+the parent sync snapshot. Commands without a progress file emit only lifecycle
+heartbeats. Phase appears in the series name.
+
+Command-root `eta_seconds` estimates only the current phase. The READY metrics are:
+
+- `eta_ready_seconds`: remaining time through controller READY, or `-1` when
+  any required work is unmeasured. Only a completed READY attestation is zero;
+  entering the final READY checks does not mean they have passed.
+- `eta_ready_known_seconds`: conditional projection for measured work: the
+  current phase plus the next planned verification after copying or filling,
+  when this client has measured a verification rate. It is a partial estimate,
+  not a completion deadline or a guaranteed lower bound.
+- `eta_ready_unknown_parts`: number of unmeasured components, including future
+  residual repairs/convergence and final parity, gap coverage and read-back.
+- `phases_left`: minimum known stages through READY; `-1` means the remaining
+  stage count is unknown. Additional repairs may add stages.
+
+READY projections use fresh work observed during this client lifetime, exclude
+journal replay, and lose the current rate after a stall. Phase/round changes
+reset the measurement window. Progress JSON `next_verify_names` reports the
+planned distinct-name convergence count; it is omitted until known. Hole point
+observations are never interpreted as a count of repair names. Future repair
+volume and final READY checks have no measured work/rate yet, so the full ETA
+stays unknown while their measured portion remains visible. Controller READY
+covers its configured sources and windows; decommissioning a block additionally
+requires every copy, the complete gap ledger, and parity against every required
+donor and peer. These metrics do not authorize decommissioning.
+
+These metrics require installing this tool version and launching a new process.
+An already running binary cannot start exporting them, and history is not backfilled.
+
+
+## One end-to-end command (`sync`)
+
+
+`sync` discovers the source/target union, copies missing names, verifies coverage,
+fills gaps, reverifies and runs READY gates in one resumable run. Existing finite target values win.
+There is no plan directory or per-name byte estimate. Names absent on the target
+go directly to transfer after batched source retention checks; coverage comparison
+runs after transfer, when both stores hold the name.
+
+```sh
+# sync signs and refreshes JWTs from the secret named by go-carbon's [buckyd] auth-jwt-secret-file (the default here)
+storectl sync \
+  --source http://donor-a:4242 --source http://donor-b:4242 \
+  --to http://target:4242 --state ./block-state \
+  --window period:1794500000:1794603600 \
+  --window closed:1794592020:1794592680 \
+  --window shard:1794595620:1794597120 \
+  --window dump:1794600000:1794603600 \
+  --period 1794500000:1794603600 --gap-ledger-complete \
+  --carbonapi-url https://read.example.org
+```
+
+The whole period and all three gap windows are selected, copied, verified and filled in this invocation;
+no separate gap commands or shell receipt chain is needed.
+`storectl sync --resume ./block-state` restores the saved configuration and
+continues the durable discovery cursor, verification batches and native receipts.
+
+SIGINT and SIGTERM cancel active HTTP requests, verification and retry backoff,
+join workers, and save interrupted progress before exiting. Native imports use
+fsynced intents and durable receipts: an import that committed before its response
+was cancelled is recovered on resume without applying the range twice. Source-pin
+cleanup is best effort with a shared 2s deadline; a stopped run never declares READY.
+Resume with the same state directory after replacing or restarting the client.
+
+Windows are half-open `[FROM, UNTIL)` in Unix seconds.
+
+- Full-history copy/fill is enabled by default, including runs with windows. Every
+  selected window is verified for every name; additional full histories are sampled
+  (`--sample-every 1` by default, 1=all, 0=none). Set `--no-full-history` with windows to
+  restrict all writes to those windows using the native target-wins combiner.
+  `--full-history` remains an accepted compatibility spelling.
+- `--no-copy` makes verification read-only: missing coverage stays residual.
+  `--no-verify` stops after discovery/copy and does not prove readiness.
+- `--streams` is the total per-host transfer budget, default 64. Unless set explicitly,
+  the default is lowered to the smallest `max_transfers` the source or target
+  advertises, so it never causes 429 storms; an explicit value is used as given. Zero
+  resolves only the advertised capacity (the smallest advertised per-host cap for end-to-end sync).
+  `--progress-interval` defaults to 60s for sync. Verify and copy are serial phases, so each can use the
+  entire budget. Native window fills run disjoint ranges of at most 4,096 names
+  concurrently up to this budget, preserving donor order and durable range receipts.
+  Fill `done` and `names_per_second` advance after each range completes all selected
+  windows; replayed receipts advance progress without adding fresh throughput.
+  `effective_config`, `sync_start` and `progress.json.effective` state the actual
+  engine, stream allocation, batch limits and window/full-history scope.
+- `--copy-streams` and `--verify-streams` no longer create independent pools: a different positive value is
+  rejected; an equal value or zero warns to remove it. In native window mode,
+  `--copy-streams`, `--max-batch-bytes` and other metric-engine-only settings are
+  rejected. Explicit inactive `--sample-every` warns. `--transport-retries` has
+  been removed and is an unknown flag.
+- Window retries resume deferred ordinals through chained native receipts, so a
+  name omitted by a pending source snapshot can progress after it becomes available.
+  Resume retains the initial receipt and recovers lost acknowledgements before
+  attempting another transfer. Incomplete boundary buckets remain named residuals.
+- Historical windows require a source server with archive-aware window export;
+  update the client as well to resume previously deferred window fills. Existing
+  clients can consume the new export format. Older source servers fail closed on
+  windows older than their finest archive's retention.
+- Use repeated/comma-separated `--source URL`; `--from URL` remains a compatibility
+  alias in both spellings. This is distinct from legacy `run --from TIME`.
+- `--names FILE` means UTF-8 text, one metric name per line, byte-sorted and unique
+  (`LC_ALL=C sort -u`), **not a JSON array**. It restricts discovery while retaining
+  actual donor membership through bounded existence probes. It also retains
+  explicitly requested names absent from every catalog, so verification can
+  classify them. The file hash binds the sync journal. Inventories stream from
+  disk, including very large lists; unrelated catalogs are not scanned.
+- Names whose every archive retains at most three days are excluded from sync
+  unless `--include-short-retention` is set. `--settle 10m` excludes newest points.
+  These exclusions are part of the requested coverage, not a READY guarantee.
+
+### Existing copy journals
+
+Plain sync adopts an existing copy journal for the same source/target and scope:
+
+```sh
+storectl sync --source http://donor:4242 --to http://target:4242 \
+  --names sorted-names.txt --state copy.jsonl --streams 0
+```
+
+The original importer, real-byte batching, retry handling and journal identity are
+unchanged. Completed donor/name ranges resume without transfer, existing target
+points win, and unfinished ranges use the same bulk copy engine and stream budget.
+After copying, verification/fill continues in `FILE.sync/`; copy progress remains
+in `FILE.progress.json` and sync progress is in `FILE.sync/progress.json`.
+`--no-verify` stops after the resumed copy, and `--no-copy` skips all writes,
+including the legacy copy phase. No phase selector is needed.
+
+A new `.jsonl` state path also uses this journal format. Other new runs use a
+state directory directly. Windows may accompany a legacy journal with full
+history enabled; `--no-full-history` requires a directory because the legacy
+copy phase transfers complete histories. Source/target and scope must match the
+old journal; a mismatched identity fails rather than reusing unrelated ranges.
+`--max-batch-bytes` defaults to 16MiB, capped by target `max_body_bytes`; a single
+name may use the full target cap. `--max-batch-names` defaults to8192.
+
+Window sync defaults are one contract for every build of this code. Previously,
+master copied windows only unless `--full-history` was set, while older forks
+verified windows and copied complete histories. The shared default now includes
+full history, following the all-phases-by-default contract. Merge this CLI and its
+window dispatch into older branches together; use `--no-full-history` to retain
+an existing window-only journal, and `--full-history` (or no scope flag) for an
+existing full-history journal. Scope is bound to the journal identity, so an
+incompatible resume fails rather than silently widening old work.
+
+### Cache guard
+
+`sync` polls every source and the target carbonserver
+(`/admin/info?scopes=cache`, `--carbonserver-port`) every 10s and slows the copy
+while a write cache fills. It uses the larger of the point and byte fill
+ratios. The target ingest health check also gates new batches using cache
+occupancy and dropped points from the target's metrics endpoint.
+
+- At or above `--cache-threshold` (default `0.75`): each poll halves the copy
+  rate, down to 1 MiB/s.
+- At or above 95%: the copy pauses until the cache is below both limits.
+  Streams finish their in-flight batch first.
+- Under the threshold: each poll raises the rate by a quarter, back to `--rate`
+  or unlimited.
+- Unreachable telemetry holds the current rate; after three failed polls a
+  paused copy resumes at its reduced rate.
+
+`--cache-threshold 0` disables the guard. State changes are logged as
+`sync_cache_throttle` events and named in the progress `limiter` field. A store
+without a cache limit cannot throttle the copy and is reported once.
+
+### Resume without reconstructing a command
+
+`sync` saves its effective flags and local ring/names/block inputs in the state
+folder, alongside its durable journal and progress JSON. Resume it with:
+
+```sh
+storectl sync --resume /var/lib/carbon/sync-state
+storectl sync --resume /var/lib/carbon/sync-state --streams 8 --rate 100000000
+```
+
+`--streams`, `--rate` (aggregate copied bytes/s, paced between completed
+batches; zero means unlimited) and `--cache-threshold`, plus the READY inputs `--carbonapi-url`,
+`--period` and `--gap-ledger-complete`, may override a saved run. For example,
+finish configuring a copy that started before its READY evidence was available:
+
+```sh
+storectl sync --resume /var/lib/carbon/sync-state \
+  --carbonapi-url https://read.example.org --period 1794500000:1794603600 \
+  --gap-ledger-complete=false
+```
+
+The replacement period replaces the saved period; it does not append to it or
+extend copied windows. READY checks run for changed inputs: an uncovered period or an
+incomplete gap ledger still blocks READY. Set the ledger attestation true only
+when every known input gap has been backfilled and verified. Overrides are saved
+for later resumes. Changes to `--source`/`--from`, `--to`, `--ring`, `--names`, or `--window`
+select a deterministic `scope-*` child state and log the invalidating journal
+record. The original journal remains intact. Extending completed windows opens
+only uncovered intervals with full-history copying disabled. Phase opt-outs and
+authentication remain frozen. An old state without `config.json` needs its
+original flags once alongside `--resume`; the tool checks the journal identity
+and saves the configuration for subsequent resumes.
+
+Sync signs its own buckyd JWT using `--jwt-secret`. Without it, the path comes from
+`[buckyd] auth-jwt-secret-file` in the local go-carbon config: `--config` when given,
+else the `-config` of the running go-carbon process, else `/etc/go-carbon/go-carbon.conf`,
+falling back to `/etc/go-carbon/buckyd_api_jwt_secret` when no config names a secret.
+The `sync_jwt_secret` event logs the path and the config it came from; a failing read names the path it tried. The shared signer renews its four-hour
+token hourly at request time, including after idle phases. It rereads the secret
+file on renewal. Only the secret path is saved; tokens and signing keys remain in
+memory. A token-minting wrapper or `BUCKYD_TOKEN` is unnecessary for sync.
+
+## READY and block inputs
+
+For a closed crash repair, explicitly scope READY to the declared windows:
+
+```sh
+storectl sync --source http://replica-a:4242 --source http://replica-b:4242 \
+  --to http://target:4242 --state ./crash-state --streams 0 \
+  --window early:1794500000:1794501200 --window late:1794503600:1794504800 \
+  --no-full-history --settle 0s --include-short-retention \
+  --ready-scope windows --gap-ledger-complete \
+  --carbonapi-url http://read.example.org
+```
+
+This real repair invocation uses the existing native target-wins window importer,
+checks every discovered eligible name against all supplied replicas, and finishes
+with independent policy, window parity, process fencing and window read-back checks.
+`ready.json` records `scope: windows`; this attests only the named windows and is
+not a full-history or decommissioning certificate. Omit `--period` for this mode.
+Sparse windows do not require 50 names with data. The 100-name policy cohort and
+all-name verification still apply. A restart is repaired with fresh window-only
+journals without widening the import to full histories.
+
+The report includes `repair.filled_points`, measured as net finite point additions
+in the serving archive over each native window transfer, including missing-name
+copies. Each bounded name range saves its baseline, imports, and measures its
+after-count before advancing to the next range; copying starts without a
+whole-catalog point-count scan. Completed measurements are reused on resume.
+Completed totals from older clients are retained once; incomplete older totals
+are superseded by range measurements, with already-imported ranges left unknown.
+An interrupted,
+failed or unavailable measurement yields a null total and an unmeasured-transfer
+count. These are stored archive points, not the original received point count;
+live persistence in the same windows can also contribute to net additions.
+`unrecoverable_points` is null: data absent from every replica cannot be counted
+without an independent input inventory. Replica parity cannot prove that no such
+data was lost.
+
+READY is opt-in (`--ready`); without it sync stops after verification and fill, and verifies only names
+some source held at discovery: target-only names have nothing to fill from and are counted as
+`target_only_skipped`. `--ready` verifies every discovered name. With `--ready` it writes atomic `STATE/ready.json`
+with `verdict: READY` or `NOT_READY`, reasons, scope, process snapshots, sample and
+counts. Exit 0 establishes READY; exit 2 reports incomplete sync or READY gates.
+An earlier verdict is invalidated before a new run. A run without `--ready`
+invalidates a previous READY (states saved by older versions with `no-ready` resume as before); `--no-verify` cannot establish readiness.
+`--no-full-history` requires explicit `--ready-scope windows` for a scoped proof.
+No separate ready, check, fill or verify command is needed.
+
+Provide every donor and peer as a source, the complete closed block period with
+`--period FROM:UNTIL`, all known input gaps with `--window`, the read API URL with
+`--carbonapi-url`, and `--gap-ledger-complete`. A windowed run must include a
+window enclosing the period. Future/open windows block READY. Default full-history
+verification checks all names; sampled full-history verification cannot certify READY.
+
+The final checks compare aggregation, retention and xFilesFactor on every eligible
+discovered source name. Deterministic cohorts of up to 100 names per source are independently read
+over the whole period, every gap and all retained archives;
+require at least 50 names with data per source over full history and the period.
+Sparse gap windows have no artificial sample floor. A separate 100-name target
+cohort drives carbonapi read-back, which checks
+24h and 7d windows ending one hour ago, requiring 50 target-data names and matching
+steps, finite coverage and values. Historical parity keeps existing target values;
+read-back compares values with 1e-9 relative tolerance. Normal short-retention
+exclusions and the 2400s archive-expiration margin remain in effect.
+
+Process snapshots use `process_start_time_seconds` at each store's metrics endpoint
+(port 7007; change with `--process-metrics-port`). Target or source restarts add
+conservative windows spanning the observation interval. The same invocation closes,
+fills and verifies them using fresh full-history journals and copy receipts, then
+repeats independent checks and the process fence. Interrupted or legacy journals
+without a process snapshot require a fresh verification generation before READY.
+An unresolved policy conflict or an open declared gap remains NOT_READY.
+
+A generic JSON file can supply all block inputs. A complete, synthetic
+[example-block.json](example-block.json) is included for adaptation:
+
+```json
+{
+  "target": "http://target:4242",
+  "donors": ["http://donor-a:4242", "http://donor-b:4242"],
+  "peers": ["http://peer:4242"],
+  "ring": "",
+  "period": {"from": 1794500000, "until": 1794603600},
+  "gaps": [{"name": "restart", "from": 1794592020, "until": 1794592680}],
+  "gap_ledger_complete": true,
+  "carbonapi_url": "https://read.example.org",
+  "state": "./block-state"
+}
+```
+
+```sh
+storectl sync --block block.json --streams 0
+storectl sync --resume ./block-state
+```
+
+Block fields are strict: unknown fields are rejected. `target` is the receiver
+URL; `donors` and `peers` enumerate every source to compare; `ring` is a ring
+file path (empty means the full catalog); `period` is the complete closed
+cutover interval; `gaps` contains uniquely named closed windows with `from` and
+`until` Unix seconds. `gap_ledger_complete` attests that all required windows
+are recorded, and `carbonapi_url` supplies independent read-back. `state` is
+the durable controller state path. An optional `names` path restricts discovery
+to a sorted inventory; omission means full discovery, not a sample.
+Use absolute input/state paths on the controller. Draft or open windows and an
+incomplete ledger must remain blocking until reviewed against the actual writer
+and restart ledger; never clear a flag just to pass validation.
+
+Starting an unchanged finished block again, with either `--block` or `--resume`,
+validates its saved scope, process identities, serving schemas and metadata-only
+mutation fences. It preserves `ready.json` and the journal, publishes phase
+`ready`, and exits zero for both READY and READY_EXCEPT. It performs no copy,
+data digest, render, or read-back work. Missing or unauthenticated saved proof
+fails closed. Completed verification with a blocked READY step resumes at READY.
+Changed metric fences reopen only affected names; a process restart opens only
+its new interval. A new attestation retains its prior attestation as provenance.
+
+`storectl sync --block /absolute/path/to/block.json --help` expands the block
+before displaying help without starting sync. It checks strict schema and block
+prerequisites, but does not check connectivity or establish READY; help returns
+the CLI help exit status. Exit status, `ready.json`, and complete source/window
+coverage decide readiness. Resume uses the saved local inputs, so the original
+campaign file need not remain in a repository.
+
+An optional `names` path restricts discovery to a fixed inventory. Block scope
+cannot be overridden by flags. Saved configuration retains the descriptor and READY
+inputs; use `--resume ./block-state` to continue. Sync renews its JWT as described above. Existing legacy copy journal FILE
+continues to use FILE.sync/ for subsequent verification and READY state.
+
+
+## Resize / merge baseline
+
+After the campaign owner pauses the existing controller, retains its journal and
+approves the concrete binary/plan through the campaign's PLAN-READY/WRITE-OK flow:
+
+```sh
+storectl run --plan /path/to/existing-plan --state /path/to/existing-journal \
+  --engine bulk --bulk-only --apply
+storectl status --plan /path/to/existing-plan --state /path/to/existing-journal
+```
+
+Do not create another journal or change the operation identity. The existing
+journal lock excludes overlapping controllers. Existing completed ranges are
+skipped; an incomplete native intent resolves its daemon receipt before replay.
+`--max-batches 1` bounds a canary's scope. The default concurrency comes from
+receiver CPUs and the existing independent plan streams; `--streams` can specify
+concurrency explicitly. Batch bytes/name pacing, transfer slots, tuner, debt,
+cache-age and read-p99 guards do not govern native work.
+Pending-intent retries and resolution of a durable lost acknowledgement each
+consume that same range budget; a max1 retry cannot also import a new gap.
+
+A pinned donor snapshot exports native stored blocks through the existing v2
+framing. Queued/recovery source names and revisions changed since the pin are
+conservatively deferred. No cache flush, Whisper conversion or expiration gate
+runs on this path. The receiver reserves IDs, writes namespace/time-bucket SSTs,
+ingests hidden IDs, then atomically publishes only names still absent under the
+normal creation lock. Existing/live-created names remain deferred. The atomic
+range receipt binds the plan/name digest, copied bitmap, reserved ID mapping,
+stream digest and SST bounds/size/entry identities. Ordinary live writes continue.
+
+Native sessions become ready when restart recovery finishes loading, without
+waiting for saved-history writeout. Receiver presence includes restored,
+queued and in-flight cache names as well as the catalog, checked both before
+export and again under the creation lock at publication. These names remain
+for the existing importer/phase 2. Whole-store checkpoint and expiration
+readiness still wait for their original recovery boundary.
+
+ID reservation and catalog/receipt publication release the creation lock after
+Pebble applies the atomic batch, then wait for WAL sync before acknowledging.
+The per-range lock keeps receipt queries and duplicate imports behind that
+durability wait. `PublishHoldSeconds` excludes this sync;
+`PublishSyncSeconds` reports the separate wait.
+
+Durable native receipts, not client responses alone, authorize completion. A lost
+acknowledgement is resolved by receipt query without importing history twice.
+Unpublished reserved IDs and private SST directories recover on daemon open.
+Write/ingest errors, integrity failures, crashes and less than 10% free disk stop
+native work. Native pins expire after inactivity and are released on controller
+exit. No store lifecycle, routing or configuration action is performed by this CLI.
+
+`--bulk-only` leaves deferred work for a reviewed handoff. Without it, the same
+controller switches to the existing metric importer after the native baseline.
+Resuming `--engine metric` also handles only unfinished deferred ordinals. An old
+controller must not resume a mixed journal: it fails on the empty-proof native
+intent; update the controller/status reader first. `completed_names` and
+`native_deferred_names` are the native-aware status counters. Counting entire
+`verified` ranges as completed is incorrect for mixed journals.
+
+### Range size, explicit name lists and idle transfers
+
+The daemon rejects native ranges above 4096 names (`chunkstore.NativeMaxRangeNames`).
+The controller sends every native plan stream as consecutive sub-ranges of at
+most 4096 names, so plans with larger segments (the old 100,000-name default,
+or `config --mode plan --segment-metrics 10000`) also work. Resume skips the
+sub-ranges that already completed. `storectl plan --segment-metrics N` sets
+the names per plan stream segment and defaults to 4096.
+
+`storectl plan --names FILE --source URL --target URL --out DIR --apply` plans an
+exact name list (one name per line, byte-sorted and unique: `LC_ALL=C sort -u`)
+from one buckyd origin to another. The result is the same plan, byte for byte,
+that `config --mode plan` writes for a one-member old ring, a one-member new ring
+and a `lines` inventory of that file. Use it for gap, deferred and missing-point
+fills with `run --engine metric`. `--estimated-bytes` (default 65536) is the
+estimate **per name** that the importer batches by.
+
+A spec input's `estimated_bytes` is also per name for `lines`, `buckyd` and
+`transfer` inventories, not the inventory total. Planning rejects values above
+64 MiB. With an inventory total there (1.2 GB per name in the 13 Nov user/vm
+deferred specs), the importer sent one name per transfer. `run` treats a
+committed per-name estimate above 128 MiB as unknown. It logs one
+`implausible_estimate` error event and batches those rows at 64 KiB per name.
+The target's HTTP 413 still splits any batch whose real export exceeds
+`--batch-bytes`.
+
+`run --transfer-idle-timeout` (default 2m, 0 disables) bounds each metric-engine
+pull, import and verify request. When no request or response bytes move for that
+long, the controller aborts the request and logs a `transfer_idle_timeout` event
+with `"level":"error"`. A batch of several names splits in half and retries. A
+single name gets 3 attempts, then the run aborts and keeps its journal. Verify is
+read-only and retries on its own. A native-deferred child is not retried: its
+bulk intent stays uncertain and fail-closed, as with any other lost response.
+Re-pulling a plain metric task is a target-wins union, so existing target points
+still win.
+
+### Metric importer governor thresholds
+
+The metric importer pauses or halves admission when a target's read p99 rises
+above:
+
+```
+limit = min(--read-p99-ms, max(--read-p99-floor-ms, --read-p99-ratio × baseline))
+```
+
+| Flag | Default | Meaning |
+| --- | ---: | --- |
+| `--read-p99-ms` | 100 | Absolute ceiling (ms); 0 leaves only the relative limit |
+| `--read-p99-floor-ms` | 50 | The limit is never below this (ms) |
+| `--read-p99-ratio` | 1.5 | Multiple of the pre-copy read p99 baseline (>= 1) |
+
+The baseline is the median of the valid read-p99 samples taken during the
+pre-copy observation window (read-isolated samples and samples with fewer than
+20 reads are skipped), not the single last reading. A 1.26 ms baseline therefore
+gives a 50 ms limit, not 2 ms. Later baselines (after read isolation, or before
+whole-store work) use the latest sample. The cache-backlog ceilings
+(`--backlog-hard-ratio`, the 90% host-memory estimate), write errors and the
+other hard guards still abort the copy. A process restart or counter reset is
+not a guard: the host is re-baselined (`rebaseline` event), a host whose helper
+or status does not answer is parked (`host_unavailable`, then `host_back`), and
+transfers that fail transiently re-send the same batch. `--stall-timeout`
+(30m) fails the run only while both hosts of a transfer are up.
+
+Resuming an existing journal: the read-p99 thresholds and the backlog thresholds
+(`--backlog-soft-ratio`, `--backlog-hard-ratio`, `--backlog-growth-samples`,
+`--cache-bytes-per-point`) are saved in the journal. A resume without these flags
+keeps the saved values. A resume that passes one of them overrides the saved
+value, raising or lowering it, without a new journal or re-copy. Each override
+is printed as a `policy_override` event and a `WARNING` line on stderr, saved in
+the journal before any transfer is admitted, and listed with the effective
+policy under `backlog_policy`, `read_p99_policy` and `policy_overrides` in
+`storectl status`. `--backlog-baseline-window` is fixed: it describes how the
+saved baseline was learned. Journals written before the read policy was saved
+adopt this run's read flags (default floor 50 ms) and record the replaced 2 ms
+floor as an override.
+
+```sh
+storectl run --engine metric --plan SAME_PLAN --state SAME_STATE \
+  --health-map SAME_HEALTH_MAP --apply --read-p99-floor-ms 80 --backlog-soft-ratio 4
+```
+
+Phase 1 is copy-only. Retirement and a writer-drained final delta reconciliation
+still require the campaign's separate existing approval. Overlap combining is
+currently the reviewed importer and retains its existing admission policy;
+phase 2 will replace that combine stage with exact native unions.
+
+### Preserve the campaign's maximum-speed metric policy
+
+The native baseline and deferred metric importer have separate admission paths.
+`--engine bulk --bulk-only` remains governor-free and does not inspect metric
+policy or host-JWT-renewal environment variables. For a campaign already using
+the owner's maximum-speed amendments, a compatible `--engine metric` handoff
+must explicitly restore that same policy instead of falling back to the older
+metric governor. Preserve the original plan, state, operation, metric flags and
+health map; set these bindings to the existing immutable host-local artifacts:
+
+```sh
+export RESIZE_MAX_SPEED_DECISION=/campaign/resize-MAX-SPEED-DECISION-v3.json
+export RESIZE_MAX_SPEED_DECISION_SHA256=EXACT_RAW_DECISION_SHA256
+export RESIZE_MAX_SPEED_WRITE_OK=/campaign/existing-WRITE-OK.json
+export RESIZE_MAX_SPEED_WRITE_OK_SHA256=EXACT_EXISTING_WRITE_OK_SHA256
+export RESIZE_HOST_JWT_REFRESH=1
+storectl run --engine metric --plan SAME_PLAN --state SAME_STATE \
+  --health-map SAME_HEALTH_MAP --apply # retain the original metric arguments
+```
+
+The decision requires the explicit 14:50 debt removal, 15:20 relative read
+thresholds and 15:45 cache-headroom amendments. Its existing copy-only WRITE-OK
+must bind the actual manifest ID and SHA256. Host JWT renewal is optional; when
+enabled, it reads only the fixed host secret path, keeps key/JWT material in
+memory, renews hourly or after401, and grants only read/update. Delete, read
+isolation, whole-store and checkpoint-local modes cannot use this override.
+There is no new admission baseline or warm-up. Saved normal envelopes and MAX
+cache/read/write/process state survive resumes. A real inherited destination
+cache pause can be adopted once with `RESIZE_CACHE_PAUSED_ON_START=1`; an already
+initialized recovered guard is never rearmed by a retained startup flag.
+
+Metric work retains the exact MAXv3 behavior: pair-local write/process pauses,
+destination free-disk and sustained one-minute read guards, cache/age hysteresis,
+CPU/NIC/disk/L0/write-stall throttles, no compaction-debt or unlogged throttle,
+and measured server transfer limits. Independent source pools and releasing
+admission before a429 retry keep a busy source from starving other pairs. The
+former90-second response-header deadline is disabled only in this explicit
+metric mode; the ten-minute overall request bound and contexts remain.
+
+Only native-deferred bitmap ordinals reach the metric importer. Native-copied
+names are never replayed as ordinary empty-proof tasks. An acknowledged native
+range resolves its exact durable receipt first; a missing/mismatched receipt
+requires native recovery. A deferred child's known proof is checkpointed before
+verification and reused after a transient verification failure. If a crash or
+lost response leaves only its `bulk-intent` without a proof, metric retry/resume
+fails closed instead of importing it twice. Integrity splits retain exact native
+ordinals; every permitted skip is separately journaled. Source absence still
+requires authenticated HEAD404 plus a fresh exact-prefix catalog absence proof,
+bounded to eight concurrent proofs per source, with no MAX count/ratio budget.
+
+Old policy/decision rows, original baselines and unknown campaign audit fields
+remain byte-preserved. Mixed/MAX journals therefore retain their history instead
+of compacting unknown fields away. This controller changes no daemon API or
+storage behavior and includes no optional receipt-reuse or initial-copy-marker
+accelerator. Normal metric behavior is unchanged when MAX has never been enabled;
+an audited MAX metric resume cannot silently drop its explicit decision.
+
+## Proof input and profiles
+
+These commands write private proof artifacts and stores, never a live destination.
+Use a root read token in `BUCKYD_TOKEN`; no token is written to capture metadata.
+Check free disk before capture, and remove private captures/profiles afterward.
+
+```sh
+storectl capture-native --source http://DONOR:PORT \
+  --names planned-sample-names.json --out /private/scratch/native.json
+storectl bulk-eval --native --native-capture /private/scratch/native.json \
+  --scratch /private/scratch --batch 100000 --workers 32 \
+  --overlap-percent 50 --profile-prefix /private/scratch/native-proof
+```
+
+The evaluator seeds its donor through the reviewed importer, compares the native
+candidate with that importer, includes native build/ingest/publication in timing,
+and compares every archive's retention and point bits. Deferred combines run
+outside native timing. `--memory` uses virtual Pebble files and must not be reported
+as physical disk/NIC performance. Classic `--fixtures` inputs retain real archive
+values but do not prove original production native layout. `--repeat` is reported
+as replication and is allowed only for classic fixtures.
+
+The private donor defaults to a 1 GiB block cache with 128 data shards, matching
+production export concurrency rather than the old 32 MiB / seven-shard fixture.
+`--source-cache-bytes` and `--source-cache-shards` permit matched controls.
+`--source-scratch` places the donor on a separate disk when available. Native
+daemon sessions use the owning daemon's configured cache directly.
+
+An opt-in Linux diagnostic compares both cache topologies on synthetic native
+histories and checks every point bit; it does not qualify production throughput:
+
+```sh
+GRAPHITE_NATIVE_CACHE_EVAL=/private/evidence TMPDIR=/private/scratch \
+  GOTOOLCHAIN=go1.27.0 go test -mod=vendor ./internal/downsize \
+  -run '^TestNativeExportCacheScaling$' -v -count=1
+```
+
+`GET /v1/native/stats` reports native wire/SST bytes, build/ingest time and creation
+lock wait/hold/max-hold. CPU/mutex/block profiles and Linux device/NIC/CPU counters
+must establish what binds before claiming sustained physical throughput.
+
+## Time-window gap fills
+
+Native export, transfer and combine accept an optional **[from, until)** window
+of archive timestamps. Both endpoints are required, in Unix seconds or whole
+second RFC3339. Use the target-wins engine for existing names:
+
+```sh
+storectl plan --spec gap-spec.json --out gap-plan --apply \
+  --from 2026-01-01T00:00:00Z --until 2026-01-01T01:00:00Z
+storectl run --plan gap-plan --state gap-window.jsonl \
+  --engine bulk --bulk-only --combine-existing --apply
+```
+
+Alternatively supply `--from` and `--until` on `run` with an existing range plan
+and a separate gap-fill journal. The window is hashed into new plans and range
+identities, checksummed into v3 transfer headers, and saved in the journal domain.
+Resumes inherit saved endpoints; changing them requires a separate operation.
+All peers must advertise `NativeTimeWindow`. Windowed runs require `--bulk-only`;
+metric fallback, whole-store replacement and `--merge-session` are refused.
+Without a window, the original v2 protocol and full-retention behavior remain.
+
+Each archive keeps the same normalized, ring-selected source values as the full
+native copy. Equal target timestamps win, including signed zero. Target points
+outside the window retain their exact timestamp and IEEE-754 value bits, including
+NaN payloads. A ring alias that would evict an outside target point fails closed. Sources with
+newer ring owners a full retention span beyond `from` also fail closed, since
+those omitted owners could invalidate target timestamps inside an expired window.
+An overlapping leading bucket has its timestamp before `from` and is skipped.
+A coarse bucket starting inside the window but ending after `until` is copied
+only when its entire source interval has elapsed and every immediate finer
+sample is present and non-NaN. Its stored coarse value stays authoritative;
+it is never recomputed. Other partial boundary buckets are skipped. Receipts
+persist `WindowSkipped` (ordinal, archive, timestamp, reason), also emitted as
+`boundary_skipped`; inspect these before declaring the gap covered.
+
+Only window points go over the wire. The source still checks retained groups for
+ring ownership and integrity; the receiver may read/reassemble the target history.
+Existing per-name and worker memory limits continue to apply. This reduces network
+bytes, without promising throughput proportional to the byte reduction.
+
+Local Apple M4 Max benchmark (32 names, 2M physical points per archive on both
+sides, real target-wins publication, in-memory Pebble, three 1× runs):
+
+| Mode | Median names/s | Wire bytes/name |
+| --- | ---: | ---: |
+| Full retention | 17.48 | 1,060,362 |
+| 1-hour window | 17.80 | 2,201 |
+
+The throughput ratio is 1.02×; wire reduction is 481.8×. This measures the existing
+heavy synthetic fixture, not production disk/NIC throughput. Run with
+`go test -p 1 -parallel 1 ./internal/chunkstore -run '^$' -bench
+'^BenchmarkNativeWindowHeavy$' -benchtime=1x -count=3`.
+
+Sync also accepts `--max-batch-bytes` and `--transfer-idle-timeout` and
+forwards them to every missing-name and hole-fill transfer, including probes
+and retries. Configure these limits when starting a new run:
+
+```sh
+storectl sync --source http://source:4242 --to http://target:4242 \
+  --state ./sync-state --max-batch-bytes=16777216 --transfer-idle-timeout=80s
+```
+
+If a long-name catalog page exceeds the HTTP decoder byte limit, discovery
+retries the same cursor with fewer names and retains the smaller page size.
+Existing sync and single-source copy journals remain reusable.
+
+Missing-name retention checks use `--streams` bounded parallel batches and
+checkpoint each completed `--verify-batch` in the sync journal. Each bounded
+wave is copied before checking the next wave, so large catalogs start importing
+without waiting for every source name to be checked. A batch `/info` 404 falls
+back to recursive halves until missing names are isolated; healthy sub-batches
+remain batched. An absent name can be tried on a later source. Before resolving
+an empty name, sync checks the target and every configured source, including
+peer survivors, over all native retention archives. Proven empty names receive
+`absent_all_sources` in `sync.jsonl` and `resolved.json`, and do not remain residual.
+Failed or incomplete proofs retain machine-readable reasons in `residual.json`.
+Fill rounds continue while the remaining hole/skip count decreases; use
+`--max-rounds N` to impose a limit (`0`, the default, converges). Stalled fills
+retain `persisted_after_fill` with source, step, count and timestamp evidence.
+Resume with the same batch and stream settings to reuse the copy wave journals.
+If a metadata request ends in EOF or a timeout, the client halves its name
+batch and retries the same cursor. It remembers the smaller cap per source
+for the rest of the run; single-name failures still use `--host-wait`.
+
+### Recover a recent gap in short-retention metrics
+
+Sync normally skips names whose archives all retain at most three days. For a
+recent gap, explicitly include those names so a two-day archive is compared and
+filled over the requested window too:
+
+```sh
+storectl sync --source http://peer-a:4242 --from http://peer-b:4242 \
+  --to http://target:4242 --window incident:1794595620:1794597120 \
+  --include-short-retention --state ./incident-fill
+# Independent verification: use a new state directory with the same options.
+storectl sync --source http://peer-a:4242 --from http://peer-b:4242 \
+  --to http://target:4242 --window incident:1794595620:1794597120 \
+  --include-short-retention --state ./incident-verify
+```
+
+Existing target points still win. The opt-in is part of the journal identity:
+use a fresh state directory when enabling it after a default run, so earlier
+skipped comparisons cannot be reused as verification.
+
+### Window-only sync copies
+
+With `sync --window`, missing names are selected by source native exports over
+those windows. Names with no window points are skipped; selected names are
+copied immediately in bounded batches through the existing native window
+exporter and target-wins combiner. Hole fills use the same window restriction.
+The catalog still has to be scanned, but full-history metadata and transfers
+are avoided. Sources must support native time windows, and the
+target must support native window combine; missing support fails explicitly.
+No full-history transfer fallback is used. Incomplete trailing coarse buckets
+omitted by the native window exporter are reported as failed names/residuals,
+so a partial boundary copy cannot be reported as complete.
+
+```sh
+storectl sync --source http://source:4242 --to http://target:4242 \
+  --state ./gap-state --window incident:1794592020:1794592680
+```
+
+Window ranges are planned against both the name-count and total name-byte
+limits before a pull or selection export. Planned splits retain the same child
+journal identities as older failure-driven splits, so resume reuses their receipts.
+A target-side window conflict leaves that name unchanged and records its name,
+ordinal and reason in the durable receipt's `Skipped` list. Other names in the
+range continue. Sparse compressed history can contain multiple timestamps for
+one circular slot; the combiner must retain such a conflict rather than rebuild
+it into a ring that loses outside points. These deferred names remain failed
+copies for exhaustive verification and prevent readiness until resolved. Older
+servers still return a range-level conflict and require client isolation retries.
+
+Existing target values and points outside the windows remain unchanged. The
+usual `--settle` cutoff and short-retention policy still apply. Full-history
+sampling is disabled in window-only mode. To request the previous full-history
+missing-name copies, fills and `--sample-every` behavior, add `--full-history`.
+Without `--window`, behavior is unchanged.
+
+The saved configuration fixes the full-history/window-only scope, windows,
+verification batches and settle cutoff. Changed donor, target, ownership or window
+inputs select a named child scope as described under resume above.
+
+A catalogued source name whose native snapshot omits retention metadata is unresolved (for example, pending writer state). Window selection records that name as an unresolved residual and continues copying healthy peers in the batch. Skipped selections are retried on fresh native pins when resuming and again after the missing-name scan. Only a complete window selection, followed by a successful window-only copy when points exist, writes a durable resolution. Original selection and native copy intents stay unchanged. Unresolved source coverage still prevents a successful exit even if another replica or serving-archive verification finds no holes; it is never treated as empty history.
+
+### Durable discovery and progress snapshots
+
+Run `storectl sync --resume <state-dir>` after SIGINT, a deadline, or a crash.
+Sync appends its union and missing-name files in bounded chunks, fsyncs
+both, and journals their byte offsets and each source's last consumed name.
+Recovery discards only bytes after that checkpoint and continues each source
+with `after=<saved name>`. Prefetched pages never advance the saved cursor.
+Completed verify, retention-check, and fill batches keep their existing journals.
+Existing state directories remain valid; earlier completed listings are reused.
+Old interrupted listings without checkpoints require one fresh discovery.
+
+Plan-free `copy` also saves each source's catalogue in fsynced pages beside its
+state journal. On resume, saved names are replayed through completed transfer
+ranges before listing the remaining pages. This keeps discovered but not yet
+copied names pending. The copier and background name counter share this log,
+so counting does not relist the source. Keep these sidecar files with the journal.
+Only one process may use a state at a time.
+
+Watch `STATE/progress.json` for `sync`, or `STATE.progress.json` for `copy`
+(where copy's `STATE` is a journal filename). The file is atomically replaced
+at startup, every three seconds, and on exit. It includes `phase`, `round`,
+`cursors` keyed by source origin, `names_discovered`, `names_verified`,
+`names_copied`, `names_filled`, `holes`, `names_per_second`, `last_update`,
+`status`, and an optional `error`. Counts come from durable journals: discovery
+counts the union for sync and source catalogue entries for copy; verification
+and hole observations accumulate across rounds. `holes` counts observed missing
+points, including observations repeated in later rounds. The rate counts newly
+checkpointed work per second since this invocation started. Journals remain
+the source of truth; the snapshot is for monitoring. No tokens enter these files.
+
+Copy progress events and the final summary separate `http_429s` across all
+peers from `target_429s` and `source_429s`. `target_429_reasons` counts observed
+`transfer_slots`, `storage_pressure`, and `unknown` responses. Each backpressure
+event includes its rejecting `host`, request `via_endpoint`, and `reason`.
+Recognized forwarded source-export rejections belong to the source; unrecognized
+responses remain unclassified. A later debt sample does not establish why an
+earlier request was rejected. Retry and admission behavior is unchanged.
+
+Resume verification with more parallel reads while keeping copy batch receipts stable:
+
+```sh
+storectl sync --from http://source:4242 --to http://target:4242 \
+  --state ./sync-state --streams 16 --verify-streams 128
+```
+
+Keep the original `--streams` and `--verify-batch` when resuming. `--verify-streams`
+changes verification workers only; zero keeps the original shared worker count.
+
+### Pre-cutover merge from a live donor
+
+Use an explicit session only when a later backfill owns the donor's cached and
+post-snapshot delta:
+
+```sh
+storectl run --plan plan --state merge-state.jsonl \
+  --engine bulk --bulk-only --merge-session precutover-history --apply
+```
+
+Both donor and destination must advertise `NativePinnedMerge`; upgrade hosts
+before using this mode. It exports the donor's committed MVCC snapshot even for
+names already in cache or revised after the pin. A name that exists only in cache
+has no committed history to export and remains deferred. Every target name is
+still created only if absent at publication, including a name created while the
+import was being prepared. Existing names are skipped. Combine, metric fallback,
+deferred combine, deletion and reconciliation are refused in this mode.
+
+The controller fsyncs a `NativeSource` journal row before the first pull from each
+pin. It contains the donor origin, merge session, source pin ID,
+`SnapshotStartedAt` (before the pin), `SnapshotPinnedAt` (after the pin),
+`BackfillFromUnix: 0` and `BackfillFullRetention: true`. The explicit safe event
+lower bound is Unix 0, so no queued or historical timestamp can fall before it.
+Retain every row across resumes and use the earliest start per donor for the
+post-cutover delta. This is a **commit boundary**, not an event-time watermark:
+queued points and late input can carry earlier timestamps. Backfill all retained
+history for those names (or use an independently proven earlier event bound),
+then require complete timestamp/IEEE-754 parity. Do not truncate backfill to the
+wall-clock pin time. A restarted controller takes a new pin and records another
+boundary; completed range receipts remain authoritative.
+
+Without `--merge-session`, live cached/revised names retain their existing
+conservative deferral behavior.
+
+## Local maintenance
+
+The same binary provides maintenance commands; no separate maintenance binaries
+are installed. Run `storectl maintain ACTION --help` for action flags.
+
+| Command | Use |
+| --- | --- |
+| `storectl maintain cold-pack` | Pack, unpack or downgrade an exclusively opened offline store; see [cold-pack](../../doc/cold-pack.md). |
+| `storectl maintain convert` | Import complete Whisper archives with identity-bound resume and verification; see [conversion](../../doc/shared-exact-blocks.md#bulk-conversion). |
+| `storectl maintain prune-empty-dirs` | Remove empty original directories while checking daemon readiness; see [pruning](../../internal/storemaint/prune/README.md). |
+| `storectl maintain reclaim-orphans` | Inspect orphaned staged imports offline; `-apply` publishes reclaimed ownership. |
+
+Offline actions retain the store's exclusive-open and source-binding checks.
+Stop the daemon before cold-pack, conversion into its store, or orphan reclaim.
+Pruning checks the running local daemon and retains its health and filesystem
+guards. Existing maintenance checkpoints and receipts retain their data format.
+
+## Input journal inventory
+
+`storectl inventory inputlog -manifest snapshot.json -output candidates.jsonl.gz`
+reads an immutable, exact-length input journal prefix. It verifies the full
+captured SHA256 and every payload CRC, then writes sorted candidate names for
+the manifest's timestamp windows. It never opens a running journal or writes
+metric data. See the [manifest and limits](../../internal/inputlog/inventory/README.md).
+The candidate list alone does not authorize filling; use `storectl sync` with
+the appropriate acknowledged source and gap windows for recovery.
+
+`storectl maintain anchors -secret-file /path/to/secret -journal dry-run.jsonl`
+inspects archive anchors through buckyd. Applying requires `-apply -plan PLAN
+-write-ok WRITE-OK`, with the plan SHA256 in WRITE-OK. See
+[anchor maintenance](../../internal/storemaint/anchors/README.md).
+
+`storectl inventory sealed -sst-dir SNAPSHOT -out inventory.json` inspects
+immutable SST classes and ordinary eligibility; see [limits and interpretation](../../internal/sealedinventory/README.md).
+
+`storectl maintain fold-ooo -secret-file /path/to/secret -dry-run` inspects
+sidecars through authenticated buckyd maintenance. Omit `-dry-run` and supply
+`-checkpoint cursor.json` to fold with resumable progress. See [sidecar maintenance](../../doc/store-ooo-fold.md).
+
+`storectl maintain migration rebind -proof FILE` preserves reboot-stable
+source/store bindings for systemd ExecStartPre. Use `record` once and `inspect`
+for a read-only qualification. See [installation and safety contract](../../internal/storemaint/migration/README.md).
+
+### Store restarts during sync
+
+`sync` waits through refused/reset connections, truncated responses, HTTP
+502/503/504 (including source errors forwarded by native pulls), and store
+recovery/readiness errors during copy, verification, fill and final READY checks.
+Restart waits use jittered exponential backoff capped at 30 seconds and have no
+time limit by default; `--host-wait` remains the admission busy budget.
+Authorization, invalid data, consistency and storage failures still fail.
+
+Native snapshot pins lost during restart are replaced, while durable range
+receipts and discovery/verification cursors retain the original journal identity.
+After stopping the client, use `storectl sync --resume STATE_DIRECTORY` to load its
+saved settings. Keep that directory and any adopted legacy copy journal.
+
+Use `storectl sync --resume STATE --timeout 2h` to bound the whole invocation,
+including restart waits, or `--timeout 0` to remove a saved deadline on resume.
+Cancellation keeps durable progress for the next `--resume`.
+
+Rate-limited WARN events report retry attempts and waiting seconds. Graphite
+exports `store_retries`, `store_wait_seconds` (wall time with at least one pending
+restart wait), and `waiting_for_store` under the existing run prefix, including
+capacity probes and READY read-back before/after the main transfer phases.
+The main transfer's `progress.json` also exposes `waiting_for_store`.
+
+A terminal sync with residuals emits `sync_done` with `level: "ERROR"` and returns
+a nonzero exit status. Each distinct metric that still has holes after an
+accepted fill also emits `sync_repair_failed` with `level: "ERROR"`, `metric`,
+`reason: "persisted_after_fill"`, and its source/window/archive evidence. These
+failures publish the fixed Graphite gauge
+`tools.storectl.<runner>.<run>.sync.repair_failed_names`; metric names remain in
+logs rather than becoming Graphite series. The count is retained through parent
+READY finalization within that client invocation and starts at zero for a new
+invocation. `residual.json` retains the full terminal residual evidence. An
+accepted transfer alone never proves a repair.
+
+Fill progress totals count distinct `(metric, source)` transfers. A metric with
+holes in multiple archives or windows is selected once per source; donor fan-out
+can legitimately make this count exceed the preceding distinct verified-name
+count. `sync_round.holes` separately retains archive/window hole observations.
+
+### Named sync exceptions
+
+`storectl sync` records names exceeding the store's 4,096-byte creation limit in
+`policy-skipped.json`. These names never reach copy, verification or READY reads
+and do not prevent READY. Names still unresolved after the existing bounded
+selection or repair retries are recorded in `quarantine.json`; the remaining
+names continue through every phase. Both files contain the name, reason, phase,
+and first/last observation time and survive `--resume`. Recovery jobs share their
+parent's lists, preserving the original journals and immutable copy selections.
+
+Each issue update is durably appended to `quarantine.json.jsonl` or
+`policy-skipped.json.jsonl` before a phase can acknowledge the exclusion.
+Phase completion and exit checkpoint these journals into the same sorted JSON
+arrays using atomic rename. Resume replays pending transactions; a torn final
+append is discarded, while complete corrupt records fail loudly. Keep journals
+with their snapshots. Before downgrading to an older client, let the new client
+checkpoint so the legacy arrays include every acknowledged exception.
+
+Each newly excluded name emits an ERROR event. Progress JSON and Graphite expose
+`quarantined` and `policy_skipped` counts under the existing sync metric prefix.
+An otherwise successful final attestation is `READY_EXCEPT` when quarantined
+names remain, with their count and list path in `ready.json` and exit code **3**.
+It does not certify coverage for those names or count them as copied. Exit **2**
+continues to mean incomplete readiness; process, scope and read-back gates still
+apply to every other name. Keep both lists with the unit's saved state; resume
+preserves the exceptions rather than repeatedly attempting their failed work.
+
+### Widen final readiness without changing a saved copy
+
+A legacy copy may have selected one donor or only restart windows. Attach an
+independent block definition to the same command:
+
+```sh
+storectl sync --resume ./existing-copy --ready-block ./complete-readiness.json
+```
+
+`complete-readiness.json` uses the block schema (`target`, `donors`, `peers`,
+`ring` or `names` if ownership requires them, `period`, `gaps`,
+`gap_ledger_complete`, `carbonapi_url`); `state` is optional and ignored here.
+Its target must match the saved copy. List every required donor and peer and
+all closed gap windows. Omitted names/ring fields mean the entire source union,
+not the original copy's restricted cohort: provide the authoritative target
+ownership ring when only part of that union belongs on the receiver.
+
+The copy keeps its original journal identity. After all gap receipts and the
+complete-ledger attestation are present, READY resumes that copy and runs
+exhaustive retained-history and period/gap verification with
+sample-every=1, including short retentions, in `ready-proof-<scope hash>/`.
+Changing the descriptor or ownership inputs creates a new proof journal;
+unchanged scope resumes the same proof. The descriptor is saved with the copy,
+its exact bytes are retained in the proof directory, and `ready-proof.json`
+points to that proof. Accepted quarantine/policy exclusions remain in the
+original ledger and are never counted as repaired. READY/READY_EXCEPT still
+requires policy checks, donor/peer parity, read-back and a true complete-gap
+attestation. The tool does not infer closure of unknown input gaps.
+
+Closed gaps can be filled while the READY block still contains open gaps:
+
+```sh
+storectl sync --resume ./existing-copy --ready-block ./readiness.json \
+  --gapfill-window outage-a --gapfill-window outage-b
+```
+
+`--gapfill-window` selects gap IDs, without changing the saved copy scope. Omit
+it to fill every closed gap without a receipt. Open gaps are never assigned an
+estimated end. Each completed window has its own receipt under
+`gapfill-window-*/receipt-*.json`, recording the target, all donors and peers,
+processed names, source-name fill transfers, measured point additions and retention
+samples. Point additions remain explicitly unknown if an interrupted measurement
+cannot establish the original baseline. Identical bounds share the fill work.
+
+The gap phase shares one durable discovery snapshot across windows. It never
+runs the original copy or full-history proof while gaps are open, the ledger is
+incomplete, or any window lacks a receipt. After interruption, completed windows
+are skipped; `filled.json` also preserves a finished native fill while
+`samples.json` resumes its bounded retention samples. Receipts are bound to the
+source list and ownership/name inputs, independently of other ledger entries.
+
+The command finishes `NOT_READY` and lists every open gap and pending receipt.
+READY still requires all windows closed with receipts, an explicitly complete
+ledger, and the independent all-donor proof and read-back. That final proof also
+covers names created after the gap inventory snapshot. Keep the existing state
+directory and provide the updated `--ready-block` when end evidence arrives.
+
+### Retire verification bookkeeping
+
+Successful `storectl sync` terminal closeout now releases window mutation-proof
+scopes on the target and every donor, including independent READY/recovery
+holders. The default is on; `--no-release-proofs` retains scopes for overlapping
+verification jobs or older servers. Copy completion, intermediate rounds and
+process exit do not release scopes. A failed comparison retains them. A terminal
+`READY_EXCEPT` keeps its exclusions and verdict.
+
+`STATE/proof-closeout.json` durably records terminal closeout and cleanup cursors.
+If cleanup fails, keep the state/catalogues and run `storectl sync --resume STATE`
+to finish the pending cleanup. This invocation completes that historical closeout
+without publishing a new attestation. Later normal passes still validate their
+saved frontier and recompare changed names. Pages with durable acknowledgements
+are skipped; requests with lost replies can be retried idempotently. State is
+retained until an operator removes it after successful cleanup.
+
+For a host whose old sync state has already been removed:
+
+```sh
+# Prints the exact POST URL and empty request body; makes no network request.
+storectl proof-reset --host http://host-a:4242
+
+# Explicitly apply on this one host, without restarting it.
+storectl proof-reset --host http://host-a:4242 --jwt-secret ./jwt-secret --apply
+# Or use an existing root/update JWT from BUCKYD_TOKEN (custom --token-env allowed).
+storectl proof-reset --host http://host-a:4242 --apply
+```
+
+`proof-reset` also accepts `--config FILE` for the usual signing-secret lookup and
+`--timeout 10m`. Dry-run is the default and needs no credential file. Apply
+requires an authenticated root/update token and returns a UTC completion receipt.
+Coordinate active local and remote verification before resetting: scopes have no
+owners, so release can conservatively invalidate other consumers' proof reuse.
+Reset changes only proof history, not points, receipts or lineage. No rollback is
+needed; the next verification registers fresh scopes. See
+[window mutation proofs](../../doc/window-mutation-proofs.md#explicit-retirement)
+for the per-name API, fencing protocol and counters.
+
+## Whole-store clone
+
+`storectl clone` copies a whole Pebble store as raw files into an empty
+directory on another host, for fixtures and rehearsals. File numbers and
+metric IDs stay as they are, so raw tables are valid there; merging into a
+live store still uses the re-keyed native transfer.
+
+```
+target$ storectl clone recv -listen :18431 -dir /data/clone/v1
+source$ sudo nice -n 10 storectl clone send -source /var/lib/carbon/store/shared \
+          -staging /var/lib/carbon/clone-staging -to target:18431 -streams 16 \
+          -cache-metrics http://localhost:7007/metrics
+target$ storectl clone verify -dir /data/clone/v1
+```
+
+- `send` never writes the store directory and needs no daemon change. It
+  hard-links every table into a new staging directory on the same
+  filesystem, copies the current manifest up to its last complete record,
+  and links any table that manifest names but the first pass missed. When a
+  named table was compacted away meanwhile, it copies a newer manifest and
+  repeats. WAL files are skipped: the clone is the last flushed state.
+- It streams only the live tables plus the small metadata files over N TCP
+  connections with a SHA-256 per file, and removes the staging directory on
+  exit, error or SIGTERM. It pauses while the source cache is at or above
+  `-pause-at` of its limit or its overflow-drop counter rises, resumes below
+  `-resume-at`, and aborts below `-abort-free` free space on the staging
+  filesystem, because the links keep compacted tables alive.
+- `recv` refuses to overwrite files, checks size and SHA-256 per file, syncs
+  each file and the directory, and writes `CLONE-FILES.json` once the
+  sender's list matches what arrived.
+- `verify` opens the clone read-only, checks that every live table exists at
+  its recorded size, and validates every block checksum in parallel.
+- `send -raw DIR` streams a plain directory as it is (network probes).
+- A store with an incremental-migration binding keeps its recorded source
+  path; rewrite that line to the clone's own empty original directory before
+  starting a daemon on it.

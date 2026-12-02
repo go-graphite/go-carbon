@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -22,6 +21,8 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/downsize/ringplan"
+
+	"github.com/go-graphite/go-carbon/internal/storehttp"
 )
 
 // Plan-free copy: discover names (source catalog or --names), optionally keep
@@ -31,14 +32,21 @@ import (
 // points win in the importer, so redoing a batch is harmless.
 
 type copyOptions struct {
+	health                                           *targetHealthGate
+	stallNow                                         func() time.Time // optional clock for stall accounting; nil uses time.Now
+	onWaiting                                        func(bool)
+	onCommitted                                      func(int)         // optional observer, called after a durable new batch receipt
+	onProgress                                       func(int64, bool) // completed journal names, after fsync; includes replay
+	auth                                             *hostTokenCache
+	rate                                             *syncRateLimit
 	froms                                            []string
 	to, names, prefix, ring, state, engine, tokenEnv string
 	streams, maxNames, maxFailures                   int
 	maxBytes                                         int64
 	tick, transferIdle, maxBackoff, stallTimeout     time.Duration
 	progressInterval                                 time.Duration
-	transportRetries                                 int
 	debtGuard                                        bool
+	policy                                           *effectiveSyncPolicy
 }
 
 const (
@@ -59,7 +67,7 @@ const (
 // idle bound. Pull and verify send no bytes until the target finishes the
 // batch, so a header deadline shorter than the idle bound turned slow batches
 // into transport errors that retried at full size (and aborted the run after
-// --transport-retries) instead of idle timeouts that split the batch.
+// a separate retry bound) instead of idle timeouts that split the batch.
 func copyHeaderTimeout(idle time.Duration) time.Duration {
 	if idle <= 0 {
 		return copyHeaderTimeoutMin
@@ -81,12 +89,11 @@ func (l *originList) Set(value string) error {
 	return nil
 }
 
-func PlanFreeCopyMain(ctx context.Context, args []string) error {
-	flags := flag.NewFlagSet("store-copy copy", flag.ContinueOnError)
-	var o copyOptions
-	flags.Var((*originList)(&o.froms), "from", "source buckyd origin, e.g. http://donor:4242; repeat (or comma-separate) to copy every donor of a block into --to in one run")
-	flags.StringVar(&o.to, "to", "", "target buckyd origin; the target pulls from --from")
-	flags.StringVar(&o.names, "names", "", "byte-sorted unique name list (LC_ALL=C sort -u); default discovers the source catalog")
+func registerCopyFlags(flags *flag.FlagSet, o *copyOptions) {
+	flags.Var((*endpointList)(&o.froms), "source", "source buckyd: host, host:port or URL (default http, port 4242), e.g. donor-a; repeat (or comma-separate) to copy every donor of a block into --to in one run")
+	flags.Var((*endpointList)(&o.froms), "from", "compatibility alias for --source")
+	flags.Var(endpointValue{&o.to}, "to", "target buckyd: host, host:port or URL; the target pulls from --source (sync default: this host's own buckyd)")
+	flags.StringVar(&o.names, "names", "", "UTF-8 text file, one metric name per line, byte-sorted unique (LC_ALL=C sort -u); not JSON; default discovers catalogs")
 	flags.StringVar(&o.prefix, "prefix", "", "discover only source names with this prefix")
 	flags.StringVar(&o.ring, "ring", "", "optional ring file (resize spec: its new ring; or a bare topology); names the target does not own are skipped")
 	flags.StringVar(&o.state, "state", "", "append-only journal of completed name ranges; rerun the same command to resume")
@@ -99,17 +106,9 @@ func PlanFreeCopyMain(ctx context.Context, args []string) error {
 	flags.IntVar(&o.maxFailures, "max-failures", 0, "0 (default): a name that keeps failing is skipped, retried once at the end and reported (exit non-zero), never stopping the run; N>0 aborts above N skipped names")
 	flags.DurationVar(&o.tick, "retry-interval", 2*time.Second, "first backoff after a transient guard response (429/502/503/504) or transport error")
 	flags.DurationVar(&o.maxBackoff, "max-backoff", 30*time.Second, "backoff ceiling for transient retries")
-	flags.IntVar(&o.transportRetries, "transport-retries", 0, "deprecated and ignored: transport errors, refused connections and 502/503/504 retry until --stall-timeout")
 	flags.DurationVar(&o.progressInterval, "progress-interval", 30*time.Second, "print one progress line (done/total, names/s, MB/s, ETA, limiter, retries, waits, skipped) per interval")
 	flags.DurationVar(&o.stallTimeout, "stall-timeout", 30*time.Minute, "abort with an error once a source or target has been unreachable (or answered only transient errors) this long without progress")
 	flags.DurationVar(&o.transferIdle, "transfer-idle-timeout", defaultTransferIdle, "abort a pull/verify after this long without bytes; a multi-name batch splits, one name gets 3 attempts")
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	if flags.NArg() != 0 {
-		return fmt.Errorf("unexpected arguments: %v", flags.Args())
-	}
-	return planFreeCopy(ctx, o)
 }
 
 // defaultCopyStreams fills every transfer slot both ends advertise: each
@@ -140,6 +139,10 @@ type copyStats struct {
 }
 
 type planFreeCopier struct {
+	catalogMu         sync.Mutex
+	catalogs          map[string]*copyCatalog
+	catalogProgressMu sync.Mutex
+	catalogProgress   map[string]catalogCheckpoint
 	*hostWaiter
 	o         copyOptions
 	progress  *copyProgress
@@ -195,11 +198,8 @@ func planFreeCopy(ctx context.Context, o copyOptions) error {
 	if o.maxBytes < 65536 {
 		return errors.New("--max-batch-bytes must be at least 65536 (source export minimum)")
 	}
-	if o.streams < 0 || o.maxFailures < 0 || o.transportRetries < 0 || o.tick <= 0 || o.maxBackoff < o.tick || o.stallTimeout <= 0 {
-		return errors.New("invalid streams/max-failures/transport-retries/retry-interval/max-backoff/stall-timeout")
-	}
-	if o.transportRetries > 0 {
-		event("deprecated_flag", map[string]any{"flag": "--transport-retries", "value": o.transportRetries, "note": "ignored; transient errors retry until --stall-timeout"})
+	if o.streams < 0 || o.maxFailures < 0 || o.tick <= 0 || o.maxBackoff < o.tick || o.stallTimeout <= 0 {
+		return errors.New("invalid streams/max-failures/retry-interval/max-backoff/stall-timeout")
 	}
 	var owner func(string) bool
 	if o.ring != "" {
@@ -212,9 +212,15 @@ func planFreeCopy(ctx context.Context, o copyOptions) error {
 		return err
 	}
 	m := &mover{options: options{engine: "metric", tokenEnv: o.tokenEnv, tick: o.tick, transferIdle: o.transferIdle, debtGuardOff: !o.debtGuard},
-		client: &http.Client{Timeout: 10 * time.Minute, Transport: &http.Transport{MaxIdleConnsPerHost: 128, MaxIdleConns: 256, ResponseHeaderTimeout: copyHeaderTimeout(o.transferIdle)}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+		client: &http.Client{Timeout: 10 * time.Minute, Transport: storehttp.NewTransport(&http.Transport{MaxIdleConnsPerHost: 128, MaxIdleConns: 256, ResponseHeaderTimeout: copyHeaderTimeout(o.transferIdle)}), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	defer m.client.CloseIdleConnections()
+	withSyncJWT(m.client, o.auth, append(append([]string(nil), o.froms...), o.to)...)
 	progress := newCopyProgress()
-	c := &planFreeCopier{hostWaiter: &hostWaiter{m: m, tick: o.tick, maxBackoff: o.maxBackoff, stallTimeout: o.stallTimeout, progress: progress}, progress: progress, o: o, started: time.Now(), multi: len(o.froms) > 1}
+	if o.stallNow != nil {
+		progress.now = o.stallNow
+		progress.lastSuccess = progress.now()
+	}
+	c := &planFreeCopier{hostWaiter: &hostWaiter{m: m, tick: o.tick, maxBackoff: o.maxBackoff, stallTimeout: o.stallTimeout, progress: progress, observeWait: o.onWaiting}, progress: progress, o: o, started: time.Now(), multi: len(o.froms) > 1}
 	var target copyStatus
 	sourceTransfers := 0
 	for _, from := range o.froms {
@@ -240,9 +246,15 @@ func planFreeCopy(ctx context.Context, o copyOptions) error {
 		return err
 	}
 	defer journal.close()
+	journal.onProgress = o.onProgress
+	if o.onProgress != nil {
+		o.onProgress(journal.completedNames, true)
+	}
 	c.o, c.journal, c.serverMax = o, journal, target.MaxBodyBytes
+	progress.resume(o.state, journal.completedNames)
+	defer c.closeCatalogs()
 	c.sizer = &batchSizer{budget: min(o.maxBytes, target.MaxBodyBytes), maxNames: o.maxNames, perName: copyInitialBytesPerName}
-	event("copy_start", map[string]any{"from": o.froms, "to": o.to, "names": o.names, "prefix": o.prefix, "ring": o.ring, "state": o.state, "streams": o.streams, "batch_bytes": c.sizer.budget, "max_body_bytes": target.MaxBodyBytes, "max_batch_names": o.maxNames, "resumed_ranges": len(journal.ranges), "source_max_transfers": sourceTransfers, "target_max_transfers": target.MaxTransfers, "stall_timeout": o.stallTimeout.String()})
+	event("copy_start", map[string]any{"from": o.froms, "to": o.to, "names": o.names, "prefix": o.prefix, "ring": o.ring, "state": o.state, "streams": o.streams, "batch_bytes": c.sizer.budget, "max_body_bytes": target.MaxBodyBytes, "max_batch_names": o.maxNames, "resumed_ranges": len(journal.ranges), "source_max_transfers": sourceTransfers, "target_max_transfers": target.MaxTransfers, "stall_timeout": o.stallTimeout.String(), "effective": o.policy})
 	sources := make([]copySource, 0, len(o.froms))
 	for _, from := range o.froms {
 		next, closeNames, err := c.nameSource(ctx, from)
@@ -256,6 +268,7 @@ func planFreeCopy(ctx context.Context, o copyOptions) error {
 	defer stall(nil)
 	var background sync.WaitGroup
 	reportCtx, stopReport := context.WithCancel(ctx)
+	stopFile := startProgressFile(reportCtx, o.state+".progress.json", c.progressSnapshot, stall)
 	background.Add(2)
 	go func() { defer background.Done(); c.report(reportCtx, stall) }()
 	go func() { defer background.Done(); c.countTotal(reportCtx, owner) }()
@@ -265,6 +278,13 @@ func planFreeCopy(ctx context.Context, o copyOptions) error {
 	}
 	stopReport()
 	background.Wait()
+	progressErr := err
+	if progressErr == nil && c.skippedCount() > 0 {
+		progressErr = &copySkippedError{count: c.skippedCount()}
+	}
+	if perr := stopFile(progressErr); perr != nil {
+		err = errors.Join(err, perr)
+	}
 	if cause := context.Cause(ctx); cause != nil && errors.Is(cause, errCopyStall) {
 		err = cause
 	}
@@ -277,9 +297,20 @@ func planFreeCopy(ctx context.Context, o copyOptions) error {
 		return err
 	}
 	if n := c.skippedCount(); n > 0 {
-		return fmt.Errorf("%d names still skipped after a final retry (listed in %s); rerun the same command to retry them", n, skippedFile)
+		return &copySkippedError{count: n, path: skippedFile}
 	}
 	return nil
+}
+
+// copySkippedError means the engine completed its final per-name retry.
+// Callers can report the remaining names without restarting the whole engine.
+type copySkippedError struct {
+	count int
+	path  string
+}
+
+func (e *copySkippedError) Error() string {
+	return fmt.Sprintf("%d names still skipped after a final retry (listed in %s); rerun the same command to retry them", e.count, e.path)
 }
 
 func copyIdentity(o copyOptions) (string, error) {
@@ -335,39 +366,7 @@ func (c *planFreeCopier) nameSource(ctx context.Context, from string) (func() (s
 			return "", io.EOF
 		}, func() { _ = f.Close() }, nil
 	}
-	var page []string
-	var after string
-	done := false
-	return func() (string, error) {
-		for len(page) == 0 {
-			if done {
-				return "", io.EOF
-			}
-			query := url.Values{"after": {after}, "limit": {strconv.Itoa(copyListPage)}}
-			if c.o.prefix != "" {
-				query.Set("prefix", c.o.prefix)
-			}
-			var next []string
-			if err := c.retryTransient(ctx, from+"/v1/transfer/list", []string{from}, func() error {
-				next = nil
-				_, err := c.m.request(ctx, from, "/v1/transfer/list?"+query.Encode(), nil, &next)
-				return err
-			}); err != nil {
-				return "", fmt.Errorf("source catalog: %w", err)
-			}
-			if len(next) > copyListPage {
-				return "", errors.New("oversize source catalog page")
-			}
-			done = len(next) == 0
-			page = next
-			if len(next) > 0 {
-				after = next[len(next)-1]
-			}
-		}
-		name := page[0]
-		page = page[1:]
-		return name, nil
-	}, func() {}, nil
+	return c.catalogSource(ctx, from)
 }
 
 type copySource struct {
@@ -429,6 +428,15 @@ func (c *planFreeCopier) run(ctx context.Context, sources []copySource, owner fu
 func (c *planFreeCopier) produce(ctx context.Context, source copySource, owner func(string) bool, out chan<- copyBatch) error {
 	cover := c.journal.cover(source.origin)
 	var batch []string
+	var rejected []string
+	flushRejected := func() error {
+		if len(rejected) == 0 {
+			return nil
+		}
+		err := c.rejectNames(source.origin, rejected, 0, chunkstore.ErrNameTooLong)
+		rejected = nil
+		return err
+	}
 	previous, first := "", true
 	flush := func() error {
 		if len(batch) == 0 {
@@ -448,6 +456,9 @@ func (c *planFreeCopier) produce(ctx context.Context, source copySource, owner f
 		}
 		name, err := source.next()
 		if errors.Is(err, io.EOF) {
+			if err := flushRejected(); err != nil {
+				return err
+			}
 			return flush()
 		}
 		if err != nil {
@@ -466,6 +477,23 @@ func (c *planFreeCopier) produce(ctx context.Context, source copySource, owner f
 			c.stats.notOwned.Add(1)
 			continue
 		}
+		if err := chunkstore.ValidateMetricName(name); err != nil {
+			// Catalogs can retain names written before the intake limit. Keep
+			// failures explicit without poisoning every neighboring batch.
+			if err := flush(); err != nil {
+				return err
+			}
+			rejected = append(rejected, name)
+			if len(rejected) >= 1000 {
+				if err := flushRejected(); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := flushRejected(); err != nil {
+			return err
+		}
 		batch = append(batch, name)
 		if len(batch) >= c.sizer.names() {
 			if err := flush(); err != nil {
@@ -479,6 +507,14 @@ func (c *planFreeCopier) produce(ctx context.Context, source copySource, owner f
 // other definitive rejections split a multi-name batch in half; a single name
 // that still fails is journaled as a failure and skipped, so nothing stalls.
 func (c *planFreeCopier) send(ctx context.Context, source string, names []string, settled bool) error {
+	if err := c.o.health.wait(ctx); err != nil {
+		return err
+	}
+	if len(names) == 1 {
+		if err := chunkstore.ValidateMetricName(names[0]); err != nil {
+			return c.rejectName(source, names[0], 0, err)
+		}
+	}
 	budget := c.sizer.budget
 	if len(names) == 1 {
 		budget = c.serverMax
@@ -495,6 +531,10 @@ func (c *planFreeCopier) send(ctx context.Context, source string, names []string
 			proofs = nil
 			var err error
 			headers, err = c.m.pull(ctx, t, names, budget, &proofs)
+			var conflict *apiError
+			if len(names) == 1 && errors.As(err, &conflict) && conflict.Status == http.StatusConflict {
+				headers, err = c.m.copyPolicyConflict(ctx, t, names[0], budget, &proofs, err)
+			}
 			return err
 		})
 		if err == nil {
@@ -505,11 +545,17 @@ func (c *planFreeCopier) send(ctx context.Context, source string, names []string
 		}
 		if err == nil {
 			bytes, _ := strconv.ParseInt(headers.Get("X-Transfer-Bytes"), 10, 64)
+			if err := c.o.rate.wait(ctx, bytes); err != nil {
+				return err
+			}
 			c.sizer.observe(len(names), bytes)
 			if err := c.journal.done(c.rowSource(source), names[0], names[len(names)-1], len(names), bytes, time.Since(start)); err != nil {
 				return err
 			}
 			c.stats.copied.Add(int64(len(names)))
+			if c.o.onCommitted != nil {
+				c.o.onCommitted(len(names))
+			}
 			c.progress.success()
 			c.stats.bytes.Add(bytes)
 			batches := c.stats.batches.Add(1)
@@ -577,17 +623,31 @@ func (c *planFreeCopier) send(ctx context.Context, source string, names []string
 		if api != nil {
 			status = api.Status
 		}
-		if err := c.journal.failed(c.rowSource(source), names[0], status, err.Error()); err != nil {
-			return err
-		}
-		c.stats.failed.Add(1)
-		failed := c.skip(copySkip{Source: source, Name: names[0], Status: status, Reason: err.Error()})
-		event("name_skipped", map[string]any{"level": "warn", "source": source, "metric": names[0], "status": status, "error": err.Error(), "skipped": failed})
-		if c.o.maxFailures > 0 && failed > c.o.maxFailures {
-			return fmt.Errorf("%d names skipped, above --max-failures %d (last %s: %v)", failed, c.o.maxFailures, names[0], err)
-		}
-		return nil
+		return c.rejectName(source, names[0], status, err)
 	}
+}
+
+func (c *planFreeCopier) rejectName(source, name string, status int, reason error) error {
+	return c.rejectNames(source, []string{name}, status, reason)
+}
+
+func (c *planFreeCopier) rejectNames(source string, names []string, status int, reason error) error {
+	rows := make([]copyRow, len(names))
+	for i, name := range names {
+		rows[i] = copyRow{Kind: "failed", Source: c.rowSource(source), Name: name, Status: status, Error: reason.Error()}
+	}
+	if err := c.journal.appendRows(rows); err != nil {
+		return err
+	}
+	for _, name := range names {
+		c.stats.failed.Add(1)
+		failed := c.skip(copySkip{Source: source, Name: name, Status: status, Reason: reason.Error()})
+		if c.o.maxFailures > 0 && failed > c.o.maxFailures {
+			return fmt.Errorf("%d names skipped, above --max-failures %d (last %s: %s)", failed, c.o.maxFailures, name, reason.Error())
+		}
+	}
+	event("names_skipped", map[string]any{"level": "warn", "source": source, "names": len(names), "status": status, "error": reason.Error(), "skipped": c.skippedCount(), "journal": c.o.state})
+	return nil
 }
 
 var errCopyProof = errors.New("import proof mismatch")
@@ -615,7 +675,9 @@ func (c *planFreeCopier) rowSource(source string) string {
 func (c *planFreeCopier) summary(err error, skippedFile string) {
 	seconds := time.Since(c.started).Seconds()
 	skipped := c.skippedCount()
-	fields := map[string]any{"discovered": c.stats.discovered.Load(), "resumed_skipped": c.stats.resumed.Load(), "not_owned": c.stats.notOwned.Load(), "copied": c.stats.copied.Load(), "skip_events": c.stats.failed.Load(), "skipped": skipped, "batches": c.stats.batches.Load(), "bytes": c.stats.bytes.Load(), "seconds": seconds, "retries": c.progress.retries.Load(), "target_429s": c.m.backpressure.Load()}
+	backpressure, target429 := c.m.backpressureSnapshot(c.o.to)
+	fields := map[string]any{"discovered": c.stats.discovered.Load(), "resumed_skipped": c.stats.resumed.Load(), "not_owned": c.stats.notOwned.Load(), "copied": c.stats.copied.Load(), "skip_events": c.stats.failed.Load(), "skipped": skipped, "batches": c.stats.batches.Load(), "bytes": c.stats.bytes.Load(), "seconds": seconds, "retries": c.progress.retries.Load(), "http_429s": backpressure, "target_429s": target429.total(), "source_429s": backpressure - target429.total(), "target_429_reasons": target429.reasons()}
+	_, fields["target_health_pause_seconds"] = c.o.health.snapshot()
 	if skippedFile != "" {
 		fields["skipped_file"] = skippedFile
 		c.skipMu.Lock()
@@ -676,9 +738,12 @@ func (s *batchSizer) tooLarge(names int) {
 // copyJournal is append-only JSON lines: one header with the copy identity,
 // then done ranges (first/last name in source order) and per-name failures.
 type copyJournal struct {
-	mu     sync.Mutex
-	file   *os.File
-	ranges []copyRange
+	lock           *os.File
+	mu             sync.Mutex
+	file           *os.File
+	ranges         []copyRange
+	completedNames int64
+	onProgress     func(int64, bool)
 }
 
 type copyRange struct{ Source, First, Last string }
@@ -699,11 +764,21 @@ type copyRow struct {
 }
 
 func openCopyJournal(path, identity string) (*copyJournal, error) {
+	lock, err := lockResumeState(path)
+	if err != nil {
+		return nil, err
+	}
+	opened := false
+	defer func() {
+		if !opened {
+			lock.Close()
+		}
+	}()
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	j := &copyJournal{file: f}
+	j := &copyJournal{file: f, lock: lock}
 	reader := bufio.NewReaderSize(f, 1<<20)
 	var good int64
 	header := false
@@ -732,6 +807,7 @@ func openCopyJournal(path, identity string) (*copyJournal, error) {
 			header = true
 		case "done":
 			j.ranges = append(j.ranges, copyRange{row.Source, row.First, row.Last})
+			j.completedNames += int64(row.Names)
 		}
 	}
 	if err := f.Truncate(good); err != nil {
@@ -752,21 +828,45 @@ func openCopyJournal(path, identity string) (*copyJournal, error) {
 			return nil, err
 		}
 	}
+	opened = true
 	return j, nil
 }
 
 func (j *copyJournal) append(row copyRow) error {
-	row.Time = time.Now().UTC().Format(time.RFC3339Nano)
-	data, err := json.Marshal(row)
-	if err != nil {
-		return err
+	return j.appendRows([]copyRow{row})
+}
+
+// appendRows keeps local validation failures durable without one fsync per
+// name. Each row still has its own newline, so interrupted writes resume.
+func (j *copyJournal) appendRows(rows []copyRow) error {
+	var data []byte
+	stamp := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, row := range rows {
+		row.Time = stamp
+		encoded, err := json.Marshal(row)
+		if err != nil {
+			return err
+		}
+		data = append(data, encoded...)
+		data = append(data, '\n')
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if _, err := j.file.Write(append(data, '\n')); err != nil {
+	if _, err := j.file.Write(data); err != nil {
 		return err
 	}
-	return j.file.Sync()
+	if err := j.file.Sync(); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.Kind == "done" {
+			j.completedNames += int64(row.Names)
+		}
+	}
+	if j.onProgress != nil {
+		j.onProgress(j.completedNames, false)
+	}
+	return nil
 }
 
 func (j *copyJournal) done(source, first, last string, names int, bytes int64, took time.Duration) error {
@@ -777,7 +877,7 @@ func (j *copyJournal) failed(source, name string, status int, message string) er
 	return j.append(copyRow{Kind: "failed", Source: source, Name: name, Status: status, Error: message})
 }
 
-func (j *copyJournal) close() { _ = j.file.Close() }
+func (j *copyJournal) close() { _ = j.file.Close(); _ = j.lock.Close() }
 
 // cover returns a predicate for names arriving in increasing byte order: true
 // when the name lies inside a completed range. Failed names are never inside

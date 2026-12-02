@@ -181,6 +181,9 @@ func (s *Store) Delete(ctx context.Context, name string) error { return s.delete
 // unreferenced. The compaction then rewrites only the tables over that key
 // range, dropping the long keys and their tombstones.
 func (s *Store) PurgeInvalidNames(ctx context.Context) (int, error) {
+	if s.readOnly {
+		return 0, ErrReadOnly
+	}
 	ctx, end, ok := s.explicitMaintenance.begin(ctx)
 	if !ok {
 		return 0, context.Canceled
@@ -241,7 +244,13 @@ func (s *Store) PurgeInvalidNames(ctx context.Context) (int, error) {
 		var err error
 		for _, r := range group {
 			m, decodeErr := decodeCatalog(r.name, r.value)
-			if err = b.Delete(catalogKey(r.name), nil); err == nil && decodeErr == nil {
+			if err = b.Delete(expirationReceiptKey(r.name), nil); err == nil {
+				err = b.Delete(catalogKey(r.name), nil)
+			}
+			if err == nil && decodeErr == nil {
+				err = b.Delete(mutationKey(m), nil)
+			}
+			if err == nil && decodeErr == nil {
 				err = b.Delete(revisionKey(m), nil)
 			}
 			if err == nil {
@@ -298,10 +307,32 @@ func (s *Store) DeleteIfUnchanged(ctx context.Context, name string, expected Met
 	return s.deleteMetric(ctx, name, &expected)
 }
 
+// DeleteMetricsIfUnchanged is the administrative form of DeleteBatchIfUnchanged:
+// up to 512 metrics leave in one atomic commit, as expiration deletes them.
+// Like Delete, it refuses a read-only store and invalidates cached reads once
+// a metric was removed. Results follow input order: nil, ErrNotFound or
+// ErrConflict for a changed metric, which stays untouched.
+func (s *Store) DeleteMetricsIfUnchanged(ctx context.Context, expected []Metadata) ([]error, error) {
+	if s.readOnly {
+		return nil, ErrReadOnly
+	}
+	results, err := s.deleteBatchIfUnchanged(ctx, expected, nil)
+	if err != nil {
+		return nil, err
+	}
+	if slices.Contains(results, error(nil)) {
+		s.invalidateReadCache()
+	}
+	return results, nil
+}
+
 // InitializeActivity assigns an activity time to a legacy metric whose
 // revision record predates activity tracking. It only mutates the exact
 // revision observed by the caller, so an expiration scan cannot race a write.
 func (s *Store) InitializeActivity(ctx context.Context, name string, expected Metadata) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -332,6 +363,9 @@ func (s *Store) InitializeActivity(ctx context.Context, name string, expected Me
 }
 
 func (s *Store) deleteMetric(ctx context.Context, name string, expected *Metadata) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -443,6 +477,9 @@ func (s *Store) CreateFromSnapshot(ctx context.Context, snapshot Snapshot) (Meta
 }
 
 func (s *Store) replaceSnapshot(ctx context.Context, snapshot Snapshot, mustAbsent bool) (Metadata, error) {
+	if s.readOnly {
+		return Metadata{}, ErrReadOnly
+	}
 	if s.continuation != nil || snapshot.Metadata.Continuation {
 		return Metadata{}, fmt.Errorf("%w: flattened snapshots cannot replace writer continuation state; use verified file conversion", ErrFormat)
 	}
@@ -519,6 +556,9 @@ func (s *Store) commitReplacement(m Metadata, chunks []map[int][]byte, old *Meta
 		}
 		oldChunks := chunkPrefix(old.ID, old.Generation)
 		if err := deleteRange(b, rangeDeleteReplaceChunks, oldChunks, prefixEnd(oldChunks)); err != nil {
+			return Metadata{}, err
+		}
+		if err := b.Delete(mutationKey(*old), nil); err != nil {
 			return Metadata{}, err
 		}
 		if err := b.Delete(revisionKey(*old), nil); err != nil {
@@ -653,6 +693,9 @@ func storageTimestamp(timestamp int64) (int, error) {
 }
 
 func (s *Store) Fill(ctx context.Context, source Snapshot) (Metadata, error) {
+	if s.readOnly {
+		return Metadata{}, ErrReadOnly
+	}
 	if s.continuation != nil || source.Metadata.Continuation {
 		return Metadata{}, fmt.Errorf("%w: flattened fill cannot preserve writer continuation state", ErrFormat)
 	}
@@ -704,8 +747,17 @@ func fillArchive(source, destination []Point, step int) ([]Point, error) {
 	if err := addFillPoints(byTime, source, step); err != nil {
 		return nil, err
 	}
-	if err := addFillPoints(byTime, destination, step); err != nil {
+	// Resolve duplicates within the target first: its last point still wins,
+	// even if that point is infinite. Only the donor may repair that winner.
+	target := make(map[int64]float64, len(destination))
+	if err := addFillPoints(target, destination, step); err != nil {
 		return nil, err
+	}
+	for timestamp, value := range target {
+		donor, exists := byTime[timestamp]
+		if !exists || !PreferFiniteFill(donor, value) {
+			byTime[timestamp] = value
+		}
 	}
 	points := make([]Point, 0, len(byTime))
 	for timestamp, value := range byTime {

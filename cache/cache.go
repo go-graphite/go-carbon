@@ -75,7 +75,7 @@ type Cache struct {
 
 	writeStrategy WriteStrategy
 	writeoutQueue *WriteoutQueue
-	logPressure   chan struct{} // bounded wake for restore waiting on journal space
+	logPressure   chan struct{} // bounded wake for intake waiting on journal space
 
 	// Keep read-mostly settings off the cache lines written by counters and
 	// queue bookkeeping, including machines with 128-byte cache lines.
@@ -86,18 +86,25 @@ type Cache struct {
 	stat struct {
 		size                int64 // published part of the size, changing via atomic; see Shard.sizeDelta
 		bytes               atomic.Int64
-		queueBuildCnt       uint32        // number of times writeout queue was built
-		queueBuildTimeMs    uint32        // time spent building writeout queue in milliseconds
-		queueWriteoutTime   uint32        // in milliseconds
-		overflowCnt         uint32        // drop packages if cache full
-		queryCnt            uint32        // number of queries
-		tagsNormalizeErrors uint32        // tags normalize errors count
+		queueBuildCnt       uint32 // number of times writeout queue was built
+		queueBuildTimeMs    uint32 // time spent building writeout queue in milliseconds
+		queueWriteoutTime   uint32 // in milliseconds
+		overflowCnt         uint32 // drop packages if cache full
+		queryCnt            uint32 // number of queries
+		tagsNormalizeErrors uint32 // tags normalize errors count
+		receivedPoints      atomic.Uint64
+		recoveredPoints     atomic.Uint64
+		xlogDivertedPoints  atomic.Uint64
+		invalidTagPoints    atomic.Uint64
+		xlogFailedPoints    atomic.Uint64
 		nameTooLong         atomic.Uint64 // points refused because the name exceeds points.MaxMetricNameBytes
+		divertThrottled     atomic.Uint64
 
 		droppedRealtimeIndex uint32 // new metrics failed to be indexed in realtime
 	}
 
 	newMetricsChan   chan string
+	newMetricsQueue  *helper.MetricQueue
 	newMetricCf      atomic.Pointer[indexFilter]
 	filterGeneration atomic.Uint64
 	metricExists     func(string) bool
@@ -107,6 +114,7 @@ type Cache struct {
 	restartEnd       func()
 
 	throttleWithHash func(ps *points.Points, inCache bool, hash uint64, state *any) bool
+	creationThrottle func(ps *points.Points, inCache bool) bool
 }
 
 type indexFilter struct {
@@ -116,7 +124,18 @@ type indexFilter struct {
 }
 
 // A "thread" safe string to anything map.
+// Accounting writers hold mu, so load/store publication needs no atomic RMW.
+// Readers use atomic loads and never wait for ingestion or dump locks.
 type Shard struct {
+	recoveredPoints     atomic.Uint64 // writers hold mu
+	receivedPoints      atomic.Uint64 // live inputs refused/diverted after shard resolution
+	inFlightPoints      atomic.Int64  // writers hold mu
+	throttledPoints     atomic.Uint64 // writers hold mu
+	overflowPoints      atomic.Uint64 // writers hold mu
+	replayPoints        uint64        // accepted independently durable input, protected by mu
+	livePoints          uint64        // accepted live points, protected by mu; excludes restoration
+	livePointsPublished atomic.Uint64 // receipt publication, at most 63 accepted points behind
+
 	streamGeneration uint64
 	streamSeries     []seriesSlot
 	streamSeriesUsed int
@@ -272,6 +291,10 @@ func (c *Cache) SetMaxSize(maxSize uint64) {
 
 // SetBloomSize of bloom filter
 func (c *Cache) SetBloomSize(bloomSize uint64) {
+	if c.newMetricsQueue != nil {
+		c.newMetricCf.Store(nil)
+		return
+	}
 	if bloomSize > 0 {
 		filter := blobloom.NewSyncOptimized(blobloom.Config{
 			Capacity: bloomSize, // Expected number of keys.
@@ -290,6 +313,16 @@ func (c *Cache) SetTagsEnabled(value bool) {
 
 func (c *Cache) SetNewMetricsChan(ch chan string) { c.newMetricsChan = ch }
 
+// SetNewMetricsQueue enables lossless, coalesced realtime notifications. Configure before input.
+func (c *Cache) SetNewMetricsQueue(q *helper.MetricQueue) {
+	c.newMetricsQueue = q
+	if q != nil {
+		c.newMetricCf.Store(nil)
+	}
+}
+
+func (c *Cache) RealtimeIndexPending() int { return c.newMetricsQueue.Len() }
+
 // SetMetricExists avoids notifying the realtime index about metrics it already
 // contains. Configure this callback before starting ingestion.
 func (c *Cache) SetMetricExists(exists func(string) bool) { c.metricExists = exists }
@@ -298,10 +331,14 @@ func (*Cache) Stop() {}
 
 // Collect cache metrics
 func (c *Cache) Stat(send helper.StatCallback) {
+	if c.newMetricsQueue != nil {
+		send("realtimeIndexPending", float64(c.newMetricsQueue.Len()))
+	}
 	send("streamSeriesIndexBytes", float64(c.StreamSeriesIndexBytes()))
 	s := c.settings.Load().(*cacheSettings)
 
 	send("size", float64(c.Size()))
+	c.admissionStat(send)
 	send("metrics", float64(c.Len()))
 	send("maxSize", float64(s.maxSize))
 	send("notConfirmed", float64(c.NotConfirmedLength()))
@@ -420,6 +457,7 @@ func removeNotConfirmed(shard *Shard, p *points.Points) bool {
 
 		copy(shard.notConfirmed[i:], shard.notConfirmed[i+1:shard.notConfirmedUsed])
 		shard.notConfirmedUsed--
+		shard.inFlightPoints.Store(shard.inFlightPoints.Load() - int64(len(p.Data)))
 		shard.inFlightBytes -= flightMemory(p)
 		shard.notConfirmed[shard.notConfirmedUsed] = nil
 		return true
@@ -467,6 +505,7 @@ func (c *Cache) Requeue(p *points.Points) {
 	}
 	shard.moveSource(p, values.identity())
 	values.firstArrival = first
+	values.Arrival.Store(arrivalNanos(first))
 	shard.log.mergeFlight(values, p)
 	refs, independent := shard.recoverySources[values.pending]
 	if !independent || refs.needsJournal() {
@@ -566,6 +605,7 @@ func (c *Cache) DivertToXlog(w io.Writer) {
 		newSettings.xlog = func(p *points.Points) error { _, err := p.WriteTo(w); return err }
 	}
 	c.settings.Store(&newSettings)
+	go c.wakeLogAdmission()
 }
 
 // DivertToBinaryXlog writes complete binary records under one lock. Binary dump
@@ -582,6 +622,17 @@ func (c *Cache) DivertToBinaryXlog(w io.Writer) {
 		return err
 	}
 	c.settings.Store(&s)
+	go c.wakeLogAdmission()
+}
+
+// Diversion may be installed by a callback already holding a shard lock.
+// Wake asynchronously; waiters recheck diversion under their shard lock.
+func (c *Cache) wakeLogAdmission() {
+	for _, shard := range c.data {
+		shard.mu.Lock()
+		shard.log.wakeRestore()
+		shard.mu.Unlock()
+	}
 }
 
 // send metric to the new metrics channel
@@ -627,12 +678,21 @@ func (c *Cache) AddPoint(name []byte, value float64, timestamp int64) {
 		c.add(points.OnePoint(string(name), value, timestamp), false, false)
 		return
 	}
-	defer shard.mu.Unlock()
-
-	c.addPointLocked(shard, s, values, hash, value, timestamp)
+	handled := func() bool {
+		defer shard.mu.Unlock()
+		return c.addPointLocked(shard, s, values, hash, value, timestamp)
+	}()
+	if !handled {
+		c.add(points.OnePoint(string(name), value, timestamp), false, false)
+	}
 }
 
-func (c *Cache) addPointLocked(shard *Shard, s *cacheSettings, values *item, hash uint64, value float64, timestamp int64) {
+// addPointLocked returns false before admission when journal space is exhausted.
+// The caller must release its lock and retry through the waiting intake path.
+func (c *Cache) addPointLocked(shard *Shard, s *cacheSettings, values *item, hash uint64, value float64, timestamp int64) bool {
+	if shard.log.first != nil && shard.log.entries.Len() >= maxShardLogEntries {
+		return false
+	}
 	if c.throttleWithHash != nil {
 		// The throttle does not retain the points of a cached metric.
 		shard.scratchData[0] = points.Point{Value: value, Timestamp: timestamp}
@@ -640,11 +700,14 @@ func (c *Cache) addPointLocked(shard *Shard, s *cacheSettings, values *item, has
 		throttled := c.throttleWithHash(&shard.scratch, true, hash, &values.throttle)
 		shard.scratch.Metric = ""
 		if throttled {
-			return
+			shard.throttledPoints.Store(shard.throttledPoints.Load() + 1)
+			shard.receivedPoints.Store(shard.receivedPoints.Load() + 1)
+			return true
 		}
 	}
-	if c.overflows(s, 1) {
-		return
+	if c.overflows(shard, s, 1) {
+		shard.receivedPoints.Store(shard.receivedPoints.Load() + 1)
+		return true
 	}
 	capacity := cap(values.compact.buf)
 	logGrew := false
@@ -657,11 +720,16 @@ func (c *Cache) addPointLocked(shard *Shard, s *cacheSettings, values *item, has
 		shard.items.pointBytes += int64(cap(values.compact.buf) - capacity)
 		c.syncMemoryLocked(shard)
 	}
+	shard.livePoints++
+	if shard.livePoints&63 == 0 {
+		shard.livePointsPublished.Store(shard.livePoints)
+	}
 	c.addedLocked(shard, s, values, 1, true, false)
+	return true
 }
 
-// AddRestored adds dump data without starting a new buffering deadline. Unlike
-// live input it waits for input-log space: the dump may be removed after Sync,
+// AddRestored adds dump data without starting a new buffering deadline. It
+// waits for input-log space: the dump may be removed after Sync,
 // so its points must never overflow the log's bounded admission buffer.
 func (c *Cache) AddRestored(p *points.Points) {
 	c.addRestored(p, false)
@@ -711,21 +779,45 @@ func (c *Cache) AddRecovered(p *points.Points) {
 }
 
 func (c *Cache) add(p *points.Points, restored, recovered bool) {
-	c.addWithRestore(p, restored, recovered, false, nil, nil)
+	c.addWaiting(p, restored, recovered, nil)
 }
 
-func (c *Cache) addWithRestore(p *points.Points, restored, recovered, immediate bool, series *streamPointHint, source *RecoverySource) <-chan struct{} {
+// addWaiting reserves bounded journal space before accepting live input. A
+// completed Sync covers every accepted point; pressure requests an early cycle.
+func (c *Cache) addWaiting(p *points.Points, restored, recovered bool, series *streamPointHint) {
+	for {
+		wait := c.addWithRestore(p, restored, recovered, false, series, nil)
+		if wait == nil {
+			return
+		}
+		if !recovered && len(p.Data) > maxShardLogEntries {
+			batch := *p
+			for start := 0; start < len(p.Data); start += maxShardLogEntries {
+				batch.Data = p.Data[start:min(start+maxShardLogEntries, len(p.Data))]
+				c.addWaiting(&batch, restored, recovered, series)
+			}
+			return
+		}
+		select {
+		case c.logPressure <- struct{}{}:
+		default:
+		}
+		<-wait
+	}
+}
+
+func (c *Cache) addWithRestore(p *points.Points, restored, recovered, immediate bool, series *streamPointHint, source *RecoverySource) (wait <-chan struct{}) {
+	return c.addWithRestoreHashed(p, restored, recovered, immediate, series, source, nil)
+}
+
+func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, immediate bool, series *streamPointHint, source *RecoverySource, metric *RecoveryMetric) (wait <-chan struct{}) {
 	s := c.settings.Load().(*cacheSettings)
 
 	// Every new name reaches the cache here: the fast paths only append to
 	// names already cached, so a refused name never takes cache memory.
 	if len(p.Metric) > points.MaxMetricNameBytes {
+		c.recordUnshardedInput(p, restored || recovered)
 		c.rejectNameTooLong(p)
-		return nil
-	}
-
-	if s.xlog != nil {
-		s.xlog(p)
 		return nil
 	}
 
@@ -734,25 +826,55 @@ func (c *Cache) addWithRestore(p *points.Points, restored, recovered, immediate 
 		p.Metric, err = tags.Normalize(p.Metric)
 		if err != nil {
 			atomic.AddUint32(&c.stat.tagsNormalizeErrors, 1)
+			c.recordUnshardedInput(p, restored || recovered)
+			c.stat.invalidTagPoints.Add(uint64(len(p.Data)))
 			return nil
 		}
 	}
 
+	if s.xlog != nil {
+		c.recordUnshardedInput(p, restored || recovered)
+		checkCreation := !restored && !recovered || source != nil && source.captured
+		inCache := checkCreation && c.creationThrottle != nil && c.Has(p.Metric)
+		c.divert(s.xlog, p, checkCreation, inCache)
+		return nil
+	}
+
 	// Get map shard.
-	hash := xxh3.HashString(p.Metric)
+	var hash uint64
+	if metric != nil && metric.name == p.Metric {
+		hash = metric.hash
+	} else {
+		hash = xxh3.HashString(p.Metric)
+	}
 	shard := c.data[hash&(shardCount-1)]
 	shard.mu.Lock()
-	defer shard.mu.Unlock()
+	accepted := false
+	defer func() {
+		if wait == nil {
+			if restored || recovered {
+				shard.recoveredPoints.Store(shard.recoveredPoints.Load() + uint64(len(p.Data)))
+			} else if !accepted {
+				shard.receivedPoints.Store(shard.receivedPoints.Load() + uint64(len(p.Data)))
+			}
+		}
+		shard.mu.Unlock()
+	}()
 
 	// An Add may have loaded its settings before graceful diversion, then waited
 	// behind the shard dump. Recheck under the same lock so it cannot miss both
 	// the dump and the input log.
 	if current := c.settings.Load().(*cacheSettings); current.xlog != nil {
-		current.xlog(p)
+		checkCreation := !restored && !recovered || source != nil && source.captured
+		c.divert(current.xlog, p, checkCreation, shard.items.getHashed(hash, p.Metric) != nil)
 		return nil
 	}
-	if restored && !recovered {
-		if wait := shard.log.restoreSpace(len(p.Data)); wait != nil {
+	if !recovered {
+		limit := maxShardLogEntries
+		if restored {
+			limit = maxShardRestoredLogEntries
+		}
+		if wait := shard.log.space(len(p.Data), limit); wait != nil {
 			return wait
 		}
 	}
@@ -786,6 +908,13 @@ func (c *Cache) addWithRestore(p *points.Points, restored, recovered, immediate 
 	}
 	var throttleState any
 	liveAdmission := !recovered && (!restored || !immediate)
+	// Capture files contain raw input, unlike the post-admission journal.
+	// Durability must not exempt a previously unseen name from storage quotas.
+	// Keep recovery's capacity/source tracking and avoid charging throughput again.
+	if recovered && source != nil && source.captured && c.creationThrottle != nil && c.creationThrottle(p, exists) {
+		shard.throttledPoints.Store(shard.throttledPoints.Load() + uint64(len(p.Data)))
+		return nil
+	}
 	if liveAdmission && c.throttleWithHash != nil {
 		if exists {
 			shard.throttleScratch = values.throttleState()
@@ -794,12 +923,13 @@ func (c *Cache) addWithRestore(p *points.Points, restored, recovered, immediate 
 		throttleState = shard.throttleScratch
 		shard.throttleScratch = nil
 		if rejected {
+			shard.throttledPoints.Store(shard.throttledPoints.Load() + uint64(len(p.Data)))
 			return nil
 		}
 	}
 
 	count := len(p.Data)
-	if liveAdmission && c.overflows(s, count) {
+	if liveAdmission && c.overflows(shard, s, count) {
 		return nil
 	}
 
@@ -826,13 +956,29 @@ func (c *Cache) addWithRestore(p *points.Points, restored, recovered, immediate 
 		}
 		// if no bloom filter - just add metric to new channel
 		// if missed in cache, as it was before
-		if c.newMetricsChan != nil && c.newMetricCf.Load() == nil {
+		if c.newMetricsQueue == nil && c.newMetricsChan != nil && c.newMetricCf.Load() == nil {
 			sendMetricToNewMetricChan(c, p.Metric)
 		}
 	}
-	metadataChanged := shard.setItemThrottle(values, throttleState)
+	if restored && p.FirstArrival != 0 && !immediate && (!exists || !values.firstArrival.IsZero() && p.FirstArrival < values.firstArrival.UnixNano()) {
+		if exists {
+			shard.items.invalidateItemDeadline(values)
+			shard.writeout.add(values, -1)
+		}
+		values.firstArrival = time.Unix(0, p.FirstArrival)
+		values.setFlag(itemStartup, false)
+		if exists {
+			shard.writeout.add(values, 1)
+		}
+		c.writeoutQueue.notifyAt(writeoutDeadline(values, s))
+	}
 	if source != nil {
+		shard.replayPoints += uint64(len(p.Data))
+	}
+	metadataChanged := shard.setItemThrottle(values, throttleState)
+	if source != nil && (values.source == nil || values.source.stream != source.stream || values.source.sequence > source.sequence) {
 		shard.trackSource(shard.itemIdentity(values), source)
+		values.source = source
 		metadataChanged = true
 	}
 	capacity, logCapacity := cap(values.compact.buf), shard.log.stagingBytes()
@@ -864,16 +1010,25 @@ func (c *Cache) addWithRestore(p *points.Points, restored, recovered, immediate 
 		shard.items.pointBytes += int64(cap(values.compact.buf) - capacity)
 		c.syncMemoryLocked(shard)
 	}
-	c.addedLocked(shard, s, values, count, exists, restored && !spreadRestore)
+	if !restored && !recovered {
+		accepted = true
+		shard.livePoints += uint64(count)
+		if shard.livePoints&63 < uint64(count) {
+			shard.livePointsPublished.Store(shard.livePoints)
+		}
+	}
+	c.addedLocked(shard, s, values, count, exists, restored && !spreadRestore && (!recovered || s.writeoutPhase.IsZero() || p.FirstArrival == 0 || immediate))
+	values.Arrival.Store(arrivalNanos(values.firstArrival))
 	if series != nil && !exists && hash == series.hash && p.Metric == series.name {
 		shard.bindStreamHint(series.hint, values, slot)
 	}
 	return nil
 }
 
-func (c *Cache) overflows(s *cacheSettings, count int) bool {
+func (c *Cache) overflows(shard *Shard, s *cacheSettings, count int) bool {
 	if s.maxSize > 0 && c.approxSize() > s.maxSize || s.maxBytes > 0 && c.stat.bytes.Load()+c.queueMemory() > s.maxBytes {
 		atomic.AddUint32(&c.stat.overflowCnt, uint32(count))
+		shard.overflowPoints.Store(shard.overflowPoints.Load() + uint64(count))
 		return true
 	}
 	return false
@@ -883,7 +1038,14 @@ func (c *Cache) overflows(s *cacheSettings, count int) bool {
 // holds under values.Metric. immediate makes the item eligible at once, as for
 // restored points that must not wait.
 func (c *Cache) addedLocked(shard *Shard, s *cacheSettings, values *item, count int, exists, immediate bool) {
-	if filter := c.newMetricCf.Load(); c.newMetricsChan != nil && filter != nil && values.indexGeneration != filter.generation {
+	if c.newMetricsQueue != nil {
+		if values.indexGeneration == 0 {
+			if c.metricExists == nil || !c.metricExists(values.Metric) {
+				c.newMetricsQueue.Add(values.Metric)
+			}
+			values.indexGeneration = 1
+		}
+	} else if filter := c.newMetricCf.Load(); c.newMetricsChan != nil && filter != nil && values.indexGeneration != filter.generation {
 		hash := helper.HashString(values.Metric)
 		if filter.Has(hash) {
 			values.indexGeneration = filter.generation
@@ -991,6 +1153,7 @@ func (c *Cache) PopNotConfirmed(key string) (p *points.Points, exists bool) {
 			shard.notConfirmed = append(shard.notConfirmed, p)
 		}
 		shard.notConfirmedUsed++
+		shard.inFlightPoints.Store(shard.inFlightPoints.Load() + int64(len(p.Data)))
 		shard.flightPeak = max(shard.flightPeak, shard.notConfirmedUsed)
 		shard.inFlightBytes += flightMemory(p)
 		c.syncMemoryLocked(shard)
@@ -1072,6 +1235,7 @@ func (c *Cache) DivertToPointWriter(write func(*points.Points) error) {
 	s := *c.settings.Load().(*cacheSettings)
 	s.xlog = write
 	c.settings.Store(&s)
+	go c.wakeLogAdmission()
 }
 
 // SetRestartOrder serves the oldest eligible queued points during restart.

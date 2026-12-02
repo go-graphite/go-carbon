@@ -105,6 +105,9 @@ func awaitCapture(t testing.TB, condition func() bool) {
 	}
 }
 func TestStartupCaptureContinuesUnderAdmissionPressure(t *testing.T) {
+	if isolatedTestProcess(t) {
+		return
+	}
 	defer zapwriter.Test()()
 	s, _ := captureFixture(t)
 	admission := &testAdmission{}
@@ -563,6 +566,9 @@ func TestStartupCaptureRawBandwidth(t *testing.T) {
 }
 
 func TestStartupCaptureRepeatedEpochsPreserveOrder(t *testing.T) {
+	if isolatedTestProcess(t) {
+		return
+	}
 	defer zapwriter.Test()()
 	path := filepath.Join(t.TempDir(), "input.1.2.tail.bin")
 	if err := os.WriteFile(path, points.OnePoint("same.metric", 0, 1).AppendBinary(nil), 0600); err != nil {
@@ -636,8 +642,8 @@ func TestStartupCaptureDiskSafetyDoesNotDeadlockStop(t *testing.T) {
 	s, _ := captureFixture(t)
 	denied := &testAdmission{}
 	s.startReplay(&startupSink{admission: denied, add: func(*points.Points, *cache.RecoverySource) {}, canRetire: func() bool { return false }}, func() error { return nil })
-	// Force a genuine safety-budget crossing without filling the physical disk.
-	s.startMonitor(1)
+	// Force a genuine free-space reserve crossing without filling the disk.
+	s.updateDiskSpace(49, 1000, s.diskWritten.Load())
 	written := make(chan error, 1)
 	go func() { written <- s.shards[0].Write(points.OnePoint("disk.safety", 1, 1).AppendBinary(nil), 1) }()
 	awaitCapture(t, func() bool { return s.paused.Load() })

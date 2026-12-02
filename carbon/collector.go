@@ -75,7 +75,12 @@ func NewCollector(app *App) *Collector {
 		}
 	}
 
+	// Modules may have counted input throughout a long startup (or reload).
+	// Establish their baseline without publishing that unbounded window as one
+	// metric interval. Stat still updates cumulative Prometheus counters.
+	discardStat := func(string, float64) {}
 	moduleCallback := func(moduleName string, moduleObj statModule) statFunc {
+		moduleObj.Stat(discardStat)
 		return func() {
 			moduleObj.Stat(sendCallback(moduleName))
 		}
@@ -84,6 +89,10 @@ func NewCollector(app *App) *Collector {
 	c.stats = append(c.stats, func() {
 		RuntimeStat(sendCallback("runtime"))
 	})
+
+	if app.SocketStats != nil {
+		c.stats = append(c.stats, moduleCallback("tcp", app.SocketStats))
+	}
 
 	if app.Cache != nil {
 		c.stats = append(c.stats, moduleCallback("cache", app.Cache))

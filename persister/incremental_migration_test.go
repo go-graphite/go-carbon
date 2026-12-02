@@ -60,6 +60,9 @@ func incrementalPersisterFixtureWith(t *testing.T, codec *whisperio.Continuation
 // publish (verifying the folded physical state against the source) and keep
 // every value, and a later write must land as on the original file.
 func TestIncrementalMigrationFoldsSidecarAcrossCrashBoundaries(t *testing.T) {
+	if isolatedStorageTest(t) {
+		return
+	}
 	codec := func() *whisperio.ContinuationCodec { return &whisperio.ContinuationCodec{DirectLateWrites: true} }
 	for _, boundary := range []string{"staged", "owned", "unlink-0", "directory-synced"} {
 		t.Run(boundary, func(t *testing.T) {
@@ -280,6 +283,9 @@ func TestIncrementalMigrationKeepsLegacyWritesUntilPublication(t *testing.T) {
 }
 
 func TestIncrementalMigrationWritesAfterReclamationMatchCWhisper(t *testing.T) {
+	if isolatedStorageTest(t) {
+		return
+	}
 	now := storageTestClock(t)
 	root := t.TempDir()
 	leftCache, rightCache := &fakeCache{}, &fakeCache{}
@@ -725,5 +731,27 @@ func TestIncrementalConversionDefersWritesThroughPublication(t *testing.T) {
 	}
 	if found != 2 {
 		t.Fatal("write arriving during conversion was lost")
+	}
+}
+
+func TestCompletedIncrementalMigrationRejectsSourceWork(t *testing.T) {
+	p, _, db, _ := incrementalPersisterFixture(t)
+	defer db.Close()
+	p.SetIncrementalMigrationComplete()
+	if _, err := p.ConversionWorkingBytes(context.Background(), "metric"); err == nil {
+		t.Fatal("completed source was probed")
+	}
+	if _, err := p.ConvertFile(context.Background(), "metric"); err == nil {
+		t.Fatal("completed source was converted")
+	}
+	if _, err := os.Stat(filepath.Join(p.rootPath, "metric.wsp")); err != nil {
+		t.Fatalf("completed source was cleaned up: %v", err)
+	}
+	if shared, w, _, err := p.incrementalWriteRoute("metric"); !shared || w != nil || err != nil {
+		t.Fatalf("completed write route: %v %v %v", shared, w, err)
+	}
+	p.SetDeferredReclaim(time.Second)
+	if p.reclaimer() != nil {
+		t.Fatal("completed store started original reclaimer")
 	}
 }

@@ -13,12 +13,15 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
-	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
+
+	"github.com/go-graphite/go-carbon/internal/storehttp"
 )
 
 // syncLiveBackend reaches real stores: catalogs through buckyd
@@ -26,6 +29,11 @@ import (
 // multi-fetch, and copies through the plan-free copy engine (planFreeCopy),
 // which owns batching, retries and its own resume journal.
 type syncLiveOptions struct {
+	auth         *hostTokenCache
+	authOrigins  []string
+	rate         *syncRateLimit
+	noCopy       bool
+	copyTemplate *copyOptions
 	carbonPort   int
 	copyStreams  int
 	tokenEnv     string
@@ -36,14 +44,76 @@ type syncLiveOptions struct {
 }
 
 type syncLiveBackend struct {
-	o         syncLiveOptions
-	m         *mover
-	client    *http.Client
-	copy      func(context.Context, copyOptions) error
-	listLimit atomic.Int64 // learned catalog page cap after a truncated JSON response
-	bytes     atomic.Int64 // response bytes read for verification
-	waits     atomic.Int64 // retries while a store was unavailable
-	busy      atomic.Int64 // retries after 429 (all transfer slots taken)
+	health               *targetHealthGate
+	o                    syncLiveOptions
+	m                    *mover
+	client               *http.Client
+	copy                 func(context.Context, copyOptions) error
+	listLimit            atomic.Int64 // learned catalog page cap after a truncated JSON response
+	infoLimits           sync.Map     // store -> *atomic.Int64, learned metadata request cap
+	bytes                atomic.Int64 // response bytes read for verification
+	waiting              atomic.Int64
+	waitLogMu            sync.Mutex
+	waitLog              time.Time
+	readTimeout          time.Duration // tests may shorten the verification read budget
+	retryTick            time.Duration // tests may shorten restart waits
+	waits                atomic.Int64  // retries while a store was unavailable
+	busy                 atomic.Int64  // retries after 429 (all transfer slots taken)
+	timings              sync.Map      // phase + store -> *syncIOTime
+	noContainedProofs    sync.Map      // store -> struct{}, rejected proof-v3 in this process
+	windowSelectionSlots sync.Map      // source -> *windowSelectionCapacity
+	evidenceOnce         sync.Once
+	evidenceSlots        chan struct{} // expiration-evidence requests in flight, all stores
+	windowMu             sync.RWMutex
+	windowSources        *nativeController // scoped to the missing-window scan
+	windowCopySources    *nativeController // committed history is for repair, never absence proofs
+	windowPinned         time.Time
+	windowRestarted      atomic.Bool
+}
+
+// syncIOTime reports cumulative request time, including retries. Concurrent
+// calls overlap, so these seconds measure work, not elapsed phase time.
+type syncIOTime struct {
+	calls  atomic.Int64
+	nanos  atomic.Int64
+	active atomic.Int64
+	peak   atomic.Int64
+}
+type syncIOTiming struct {
+	Operation string  `json:"operation"`
+	Store     string  `json:"store"`
+	Calls     int64   `json:"calls"`
+	Seconds   float64 `json:"seconds"`
+	Active    int64   `json:"active"`
+	Peak      int64   `json:"peak"`
+}
+
+func (b *syncLiveBackend) recordTime(operation, store string) func() {
+	started := time.Now()
+	v, _ := b.timings.LoadOrStore([2]string{operation, store}, &syncIOTime{})
+	t := v.(*syncIOTime)
+	active := t.active.Add(1)
+	for peak := t.peak.Load(); active > peak; peak = t.peak.Load() {
+		if t.peak.CompareAndSwap(peak, active) {
+			break
+		}
+	}
+	return func() { t.active.Add(-1); t.nanos.Add(int64(time.Since(started))); t.calls.Add(1) }
+}
+func (b *syncLiveBackend) syncTimings() []syncIOTiming {
+	var out []syncIOTiming
+	b.timings.Range(func(key, value any) bool {
+		k, v := key.([2]string), value.(*syncIOTime)
+		out = append(out, syncIOTiming{k[0], k[1], v.calls.Load(), float64(v.nanos.Load()) / float64(time.Second), v.active.Load(), v.peak.Load()})
+		return true
+	})
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Operation != out[j].Operation {
+			return out[i].Operation < out[j].Operation
+		}
+		return out[i].Store < out[j].Store
+	})
+	return out
 }
 
 func (b *syncLiveBackend) syncStats() (int64, int64, int64) {
@@ -61,8 +131,36 @@ func syncBusyDelay(busy int) time.Duration {
 
 func newSyncLiveBackend(o syncLiveOptions) *syncLiveBackend {
 	m := &mover{options: options{engine: "metric", tokenEnv: o.tokenEnv, tick: 2 * time.Second, transferIdle: defaultTransferIdle},
-		client: &http.Client{Timeout: 10 * time.Minute, Transport: &http.Transport{MaxIdleConnsPerHost: 64, ResponseHeaderTimeout: 2 * time.Minute}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	return &syncLiveBackend{o: o, m: m, client: &http.Client{Timeout: 10 * time.Minute, Transport: &http.Transport{MaxIdleConnsPerHost: 64}}, copy: planFreeCopy}
+		// Digest handlers send headers after processing the entire batch. A
+		// shorter header deadline discards healthy work queued behind store
+		// reads and can make every retry repeat the same unfinished batch.
+		// The overall request deadline and caller context still bound each call.
+		client: &http.Client{Timeout: 10 * time.Minute, Transport: storehttp.NewTransport(&http.Transport{MaxIdleConnsPerHost: 64}), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	b := &syncLiveBackend{o: o, m: m, client: &http.Client{Timeout: 10 * time.Minute, Transport: storehttp.NewTransport(&http.Transport{MaxIdleConnsPerHost: 64})}, copy: planFreeCopy}
+
+	restarted := func(origin string) {
+		b.m.binaryProofs.Delete(origin)
+		b.windowSelectionSlots.Delete(origin)
+		b.windowRestarted.Store(true)
+	}
+	b.m.client.Transport.(*storehttp.Transport).OnRestart = restarted
+	b.client.Transport.(*storehttp.Transport).OnRestart = restarted
+	withSyncJWT(b.m.client, o.auth, o.authOrigins...)
+	withSyncJWT(b.client, o.auth, o.authOrigins...)
+	return b
+}
+
+// readContext bounds a read and all of its restart/busy retries together.
+// Keep the existing ten-minute allowance for healthy batched work. Expiration
+// returns to verification's split/skip path, with its parent still usable.
+func (b *syncLiveBackend) readContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	// A canceled wait leaves ctx canceled; callers observe it through the read.
+	_ = b.health.wait(ctx)
+	budget := b.readTimeout
+	if budget <= 0 {
+		budget = 10 * time.Minute
+	}
+	return context.WithTimeout(ctx, budget)
 }
 
 // carbon maps a buckyd origin to the same host's carbonserver.
@@ -81,12 +179,25 @@ type syncHTTPError struct {
 
 func (e *syncHTTPError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.status, e.body) }
 
-// wait retries transport errors and 429/5xx answers until the store has
-// failed for --host-wait without one success: a restart or a busy store is
-// waited out inside the tool. A 429 is retried after syncBusyDelay; other
-// failures back off from 2 s to 30 s.
+// wait keeps restart failures inside the current operation, without a deadline.
+// A 429 retains its busy budget. Other API/validation errors return immediately.
+// Jittered backoff caps at 30s and wait logs are limited to once per minute.
 func (b *syncLiveBackend) wait(ctx context.Context, what, store string, call func() error) error {
-	delay := 2 * time.Second
+	defer b.recordTime(what, store)()
+	if once, _ := ctx.Value(syncWindowAttemptKey{}).(bool); once {
+		return call()
+	}
+	delay := b.retryTick
+	if delay <= 0 {
+		delay = 2 * time.Second
+	}
+	var waiting bool
+	defer func() {
+		if waiting {
+			b.waiting.Add(-1)
+			observeStoreWait(-1, false)
+		}
+	}()
 	var since time.Time
 	busy := 0
 	for attempt := 1; ; attempt++ {
@@ -102,13 +213,13 @@ func (b *syncLiveBackend) wait(ctx context.Context, what, store string, call fun
 		} else if errors.As(err, &api) {
 			status = api.Status
 		}
-		if status != 0 && status != http.StatusTooManyRequests && status < 500 {
+		if status != http.StatusTooManyRequests && !restartCopyError(err) {
 			return err
 		}
 		if since.IsZero() {
 			since = time.Now()
 		}
-		if time.Since(since) > b.o.hostWait {
+		if !restartCopyError(err) && time.Since(since) > b.o.hostWait {
 			return fmt.Errorf("%s %s: %w for %s: %w", what, store, errSyncStoreDown, b.o.hostWait, err)
 		}
 		if status == http.StatusTooManyRequests {
@@ -119,9 +230,30 @@ func (b *syncLiveBackend) wait(ctx context.Context, what, store string, call fun
 			busy++
 			continue
 		}
+		// Retire ephemeral state before the next attempt. In-flight requests
+		// keep their connections and borrowed pins until they finish.
+		if !storehttp.LocalError(err) {
+			b.windowSelectionSlots.Delete(store)
+			b.expireWindowPins()
+		}
 		b.waits.Add(1)
-		event("sync_host_wait", map[string]any{"what": what, "store": store, "attempt": attempt, "delay_seconds": delay.Seconds(), "error": err.Error()})
-		if err := sleepContext(ctx, delay); err != nil {
+		delta := int64(0)
+		if !waiting {
+			waiting = true
+			b.waiting.Add(1)
+			delta = 1
+		}
+		observeStoreWait(delta, true)
+		b.waitLogMu.Lock()
+		if time.Since(b.waitLog) >= time.Minute {
+			b.waitLog = time.Now()
+			event("sync_host_wait", map[string]any{"level": "warn", "waiting_seconds": time.Since(since).Seconds(), "state": "waiting for store", "what": what, "store": store, "attempt": attempt, "delay_seconds": delay.Seconds(), "error": err.Error()})
+		}
+		b.waitLogMu.Unlock()
+		if attempt == 1 && restartCopyError(err) {
+			continue
+		}
+		if err := sleepContext(ctx, delay/2+rand.N(delay/2+1)); err != nil {
 			return err
 		}
 		delay = min(2*delay, 30*time.Second)
@@ -177,9 +309,25 @@ func (b *syncLiveBackend) post(ctx context.Context, url string, body []byte) ([]
 	return data, nil
 }
 
+// Older info handlers report a request-body read timeout as HTTP 400 with
+// this format error. Our request is a locally marshaled v3 protobuf, so retry
+// that exact legacy response as a truncated read, within the current batch.
+// Keep other validation errors terminal and never interpret it as absence.
+func (b *syncLiveBackend) postInfo(ctx context.Context, base string, body []byte) ([]byte, error) {
+	// New servers omit absent names in one response. Older servers ignore the
+	// option and retain the existing 404 bisection below.
+	data, err := b.post(ctx, base+"/info/?format=carbonapi_v3_pb&allowPartial=1", body)
+	var h *syncHTTPError
+	if errors.As(err, &h) && h.status == http.StatusBadRequest && h.body == "Bad request (unsupported format)" {
+		return nil, fmt.Errorf("info body read failed (%v): %w", err, io.ErrUnexpectedEOF)
+	}
+	return data, err
+}
+
 // syncDigestWire mirrors buckyd's /v1/transfer/digest response.
 type syncDigestWire struct {
 	Name     string
+	Mode     string
 	Found    bool
 	Archives []syncDigest
 }
@@ -187,6 +335,8 @@ type syncDigestWire struct {
 // Digest asks buckyd for per-archive digests. 404/405 (an older build
 // without the endpoint) is errSyncNoDigest so the caller reads points.
 func (b *syncLiveBackend) Digest(ctx context.Context, store string, names []string, from, until int64) (map[string][]syncDigest, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	request := struct {
 		Names       []string
 		From, Until int64
@@ -213,55 +363,229 @@ func (b *syncLiveBackend) Digest(ctx context.Context, store string, names []stri
 	return out, nil
 }
 
-// Info returns retentions for the names carbonserver knows. One unknown name
-// fails a whole v3 info request with 404, so a 404 batch is split in halves.
+// Proofs returns metadata-only mutation fences, including explicit absence.
+// Empty tokens mean unknown ownership. Old endpoints cannot authorize reuse.
+func (b *syncLiveBackend) Proofs(ctx context.Context, store string, names []string) ([]string, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
+	request := struct {
+		Names []string
+		Mode  string
+	}{names, "proof-v1"}
+	var reply []struct{ Name, Mode, Proof string }
+	err := b.wait(ctx, "proof", store, func() error {
+		reply = nil
+		_, err := b.m.requestOnce(ctx, store, "/v1/transfer/digest", request, &reply)
+		return err
+	})
+	var api *apiError
+	if errors.As(err, &api) && (api.Status == http.StatusNotFound || api.Status == http.StatusMethodNotAllowed || api.Status == http.StatusBadRequest) {
+		return nil, errSyncNoProof
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(reply) != len(names) {
+		return nil, errSyncNoProof
+	}
+	out := make([]string, len(names))
+	for i, r := range reply {
+		if r.Mode != "proof-v1" || r.Name != names[i] {
+			return nil, errSyncNoProof
+		}
+		out[i] = r.Proof
+	}
+	return out, nil
+}
+
+// WindowProofs negotiates durable proof-v2 without weakening old endpoints.
+func (b *syncLiveBackend) WindowProofs(ctx context.Context, host string, names []string, from, until int64) ([]string, error) {
+	proofs, _, err := b.WindowProofsPresence(ctx, host, names, from, until)
+	return proofs, err
+}
+
+// WindowProofsPresence retains the explicit native absence already returned by
+// proof-v2. Unknown proofs and old responses never establish absence.
+func (b *syncLiveBackend) WindowProofsPresence(ctx context.Context, host string, names []string, from, until int64) ([]string, []bool, error) {
+	return b.windowProofsMode(ctx, host, names, from, until, "proof-v2")
+}
+
+// ContainedWindowProofsPresence requests proof-v3: slots wholly inside the
+// window. Older stores reject the mode, and the caller falls back to proof-v2.
+// A rejection is remembered for the process, so one run never mixes modes.
+func (b *syncLiveBackend) ContainedWindowProofsPresence(ctx context.Context, host string, names []string, from, until int64) ([]string, []bool, error) {
+	if _, rejected := b.noContainedProofs.Load(host); rejected {
+		return nil, nil, errSyncNoProof
+	}
+	proofs, absent, err := b.windowProofsMode(ctx, host, names, from, until, "proof-v3")
+	if errors.Is(err, errSyncNoProof) {
+		b.noContainedProofs.Store(host, struct{}{})
+	}
+	return proofs, absent, err
+}
+
+func (b *syncLiveBackend) windowProofsMode(ctx context.Context, host string, names []string, from, until int64, mode string) ([]string, []bool, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
+	request := struct {
+		Names       []string
+		Mode        string
+		From, Until int64
+	}{names, mode, from, until}
+	var reply []struct {
+		Name, Mode, Proof, Reason string
+		Found                     *bool
+	}
+	err := b.wait(ctx, "proof", host, func() error {
+		reply = nil
+		_, e := b.m.requestOnce(ctx, host, "/v1/transfer/digest", request, &reply)
+		return e
+	})
+	var api *apiError
+	if errors.As(err, &api) && (api.Status == http.StatusNotFound || api.Status == http.StatusMethodNotAllowed || api.Status == http.StatusBadRequest) {
+		return nil, nil, errSyncNoProof
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(reply) != len(names) {
+		return nil, nil, errSyncNoProof
+	}
+	out := make([]string, len(names))
+	absent := make([]bool, len(names))
+	for i, r := range reply {
+		if r.Mode != mode || r.Name != names[i] {
+			return nil, nil, errSyncNoProof
+		}
+		out[i] = r.Proof
+		absent[i] = r.Found != nil && !*r.Found && r.Proof != ""
+	}
+	return out, absent, nil
+}
+
+// SumDigest requires an explicit mode echo: older endpoints can ignore Mode
+// and return SHA digests with a superficially identical wire shape.
+func (b *syncLiveBackend) SumDigest(ctx context.Context, store string, names []string, step, from, until int64) (map[string][]syncDigest, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
+	request := struct {
+		Names       []string
+		Mode        string
+		Step        int64
+		From, Until int64
+	}{names, "sum-v1", step, from, until}
+	var reply []syncDigestWire
+	err := b.wait(ctx, "digest", store, func() error {
+		reply = nil
+		_, err := b.m.requestOnce(ctx, store, "/v1/transfer/digest", request, &reply)
+		return err
+	})
+	var api *apiError
+	if errors.As(err, &api) && (api.Status == http.StatusNotFound || api.Status == http.StatusMethodNotAllowed || api.Status == http.StatusBadRequest) {
+		return nil, errSyncNoDigest
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(reply) != len(names) {
+		return nil, errSyncNoDigest
+	}
+	out := make(map[string][]syncDigest, len(reply))
+	for i, r := range reply {
+		if r.Mode != "sum-v1" || r.Name != names[i] {
+			return nil, errSyncNoDigest
+		}
+		if r.Found {
+			out[r.Name] = r.Archives
+		}
+	}
+	return out, nil
+}
+
+// Info returns retentions for the names carbonserver knows. A batch 404 does
+// not identify the missing name. Recursively split failing batches,
+// preserving healthy sub-batches and omitting only individual absent names.
 func (b *syncLiveBackend) Info(ctx context.Context, store string, names []string) (map[string][]syncArchive, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	base, err := b.carbon(store)
 	if err != nil {
 		return nil, err
 	}
+	value, _ := b.infoLimits.LoadOrStore(store, &atomic.Int64{})
+	cap := value.(*atomic.Int64)
 	out := map[string][]syncArchive{}
 	var walk func([]string) error
 	walk = func(names []string) error {
-		body, err := (&protov3.MultiGlobRequest{Metrics: names}).MarshalVT()
-		if err != nil {
-			return err
-		}
-		var data []byte
-		err = b.wait(ctx, "info", store, func() error {
-			data, err = b.post(ctx, base+"/info/?format=carbonapi_v3_pb", body)
-			return err
-		})
-		var httpErr *syncHTTPError
-		if errors.As(err, &httpErr) && httpErr.status == http.StatusNotFound {
-			if len(names) == 1 {
-				return nil
+		for cursor := 0; cursor < len(names); {
+			count := len(names) - cursor
+			if learned := cap.Load(); learned > 0 {
+				count = min(count, int(learned))
 			}
-			if err := walk(names[:len(names)/2]); err != nil {
-				return err
+			var data []byte
+			err := b.wait(ctx, "info", store, func() error {
+				for {
+					body, err := (&protov3.MultiGlobRequest{Metrics: names[cursor : cursor+count]}).MarshalVT()
+					if err != nil {
+						return err
+					}
+					data, err = b.postInfo(ctx, base, body)
+					if ctx.Err() != nil || count <= 1 || !syncInfoTooLarge(err) {
+						return err
+					}
+					// A slow batch can outlive the server's write deadline. Retry
+					// this cursor with fewer names, retaining every unprocessed name.
+					count /= 2
+					for old := cap.Load(); old == 0 || int64(count) < old; old = cap.Load() {
+						if cap.CompareAndSwap(old, int64(count)) {
+							break
+						}
+					}
+					event("sync_info_batch_reduced", map[string]any{"store": store, "limit": count, "error": err.Error()})
+				}
+			})
+			var httpErr *syncHTTPError
+			if errors.As(err, &httpErr) && httpErr.status == http.StatusNotFound {
+				if count > 1 {
+					mid := cursor + count/2
+					for _, half := range [][]string{names[cursor:mid], names[mid : cursor+count]} {
+						if err := walk(half); err != nil {
+							return err
+						}
+					}
+				}
+			} else {
+				if err != nil {
+					return err
+				}
+				var resp protov3.MultiMetricsInfoResponse
+				if err := resp.UnmarshalVT(data); err != nil {
+					return fmt.Errorf("decode info from %s: %w", base, err)
+				}
+				for _, m := range resp.Metrics {
+					archives := make([]syncArchive, 0, len(m.Retentions))
+					for _, r := range m.Retentions {
+						archives = append(archives, syncArchive{Step: r.SecondsPerPoint, Points: r.NumberOfPoints})
+					}
+					out[m.Name] = archives
+				}
 			}
-			return walk(names[len(names)/2:])
-		}
-		if err != nil {
-			return err
-		}
-		var resp protov3.MultiMetricsInfoResponse
-		if err := resp.UnmarshalVT(data); err != nil {
-			return fmt.Errorf("decode info from %s: %w", base, err)
-		}
-		for _, m := range resp.Metrics {
-			archives := make([]syncArchive, 0, len(m.Retentions))
-			for _, r := range m.Retentions {
-				archives = append(archives, syncArchive{Step: r.SecondsPerPoint, Points: r.NumberOfPoints})
-			}
-			out[m.Name] = archives
+			cursor += count
 		}
 		return nil
 	}
 	return out, walk(names)
 }
 
+func syncInfoTooLarge(err error) bool {
+	var timeout net.Error
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		(errors.As(err, &timeout) && timeout.Timeout())
+}
+
 func (b *syncLiveBackend) Fetch(ctx context.Context, store string, names []string, from, until int64) (map[string]syncSeries, error) {
+	ctx, cancel := b.readContext(ctx)
+	defer cancel()
 	base, err := b.carbon(store)
 	if err != nil {
 		return nil, err
@@ -305,10 +629,25 @@ func (b *syncLiveBackend) copyOptions(source, target, names, journal string, max
 	if idle == 0 {
 		idle = defaultTransferIdle
 	}
-	return copyOptions{froms: []string{source}, to: target, names: names, state: journal, engine: "metric", tokenEnv: b.o.tokenEnv,
+	o := copyOptions{health: b.health, onWaiting: func(waiting bool) {
+		if waiting {
+			b.waiting.Add(1)
+		} else {
+			b.waiting.Add(-1)
+		}
+	}, auth: b.o.auth, rate: b.o.rate, froms: []string{source}, to: target, names: names, state: journal, engine: "metric", tokenEnv: b.o.tokenEnv,
 		streams: b.o.copyStreams, maxBytes: maxBytes, maxNames: 8192, maxFailures: maxFailures,
 		tick: 2 * time.Second, maxBackoff: 30 * time.Second, transferIdle: idle, stallTimeout: 30 * time.Minute}
+	if b.o.copyTemplate != nil {
+		template := b.o.copyTemplate
+		o.maxNames, o.tick, o.maxBackoff, o.stallTimeout = template.maxNames, template.tick, template.maxBackoff, template.stallTimeout
+		o.progressInterval, o.debtGuard, o.policy = template.progressInterval, template.debtGuard, template.policy
+	}
+	return o
 }
+
+type syncCopyProgressKey struct{}
+type syncCopyDurableProgressKey struct{}
 
 // Copy runs the copy engine over a name list. A one-name probe first detects
 // a target that refuses the source (403: not in its transfer-sources), so a
@@ -316,36 +655,101 @@ func (b *syncLiveBackend) copyOptions(source, target, names, journal string, max
 // aborts (a store restarting) are rerun from its journal up to
 // --copy-attempts; names still failing are reported, not fatal.
 func (b *syncLiveBackend) Copy(ctx context.Context, source, target string, names []string, journal string) (syncCopyResult, error) {
-	namesPath := journal[:len(journal)-len(".jsonl")] + ".names"
+	if err := b.health.wait(ctx); err != nil {
+		return syncCopyResult{}, err
+	}
+	if b.o.noCopy {
+		return syncCopyResult{Failed: append([]string(nil), names...)}, nil
+	}
+	defer b.recordTime("copy", source)()
+	progress, _ := ctx.Value(syncCopyDurableProgressKey{}).(func(int64, bool))
+	namesPath, err := syncCopyInput(journal, names)
+	if err != nil {
+		return syncCopyResult{}, err
+	}
+	if result, handled, err := b.resumeAbsentCopy(ctx, source, target, names, namesPath, journal, progress); handled || err != nil {
+		return result, err
+	}
 	probeNames := journal + ".probe.names"
 	if err := os.WriteFile(probeNames, []byte(names[0]+"\n"), 0o644); err != nil {
 		return syncCopyResult{}, err
 	}
 	probeJournal := journal + ".probe"
-	_ = os.Remove(probeJournal)
-	if err := b.copy(ctx, b.copyOptions(source, target, probeNames, probeJournal, 0)); err != nil {
-		if ctx.Err() != nil {
-			return syncCopyResult{}, ctx.Err()
-		}
-		var api *apiError
-		if (errors.As(err, &api) && api.Status == http.StatusForbidden) || journalStatus(probeJournal, http.StatusForbidden) {
-			return syncCopyResult{Forbidden: true}, nil
-		}
-		event("sync_copy_probe_failed", map[string]any{"level": "warn", "source": source, "error": err.Error()})
+	// A successful probe (or main transfer) is durable. Only failed probes
+	// need another request, since an allowlist may have changed on resume.
+	unprobed, err := copyJournalFailures(journal, source, names[:1])
+	if err != nil {
+		return syncCopyResult{}, err
 	}
-	var err error
+	if len(unprobed) > 0 {
+		unprobed, err = copyJournalFailures(probeJournal, source, names[:1])
+		if err != nil {
+			return syncCopyResult{}, err
+		}
+	}
+	probeWasNew := len(unprobed) > 0
+	if probeWasNew {
+		if err := os.Remove(probeJournal); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return syncCopyResult{}, err
+		}
+		if err := b.copyResuming(ctx, source, b.copyOptions(source, target, probeNames, probeJournal, 0)); err != nil {
+			if ctx.Err() != nil {
+				return syncCopyResult{}, ctx.Err()
+			}
+			var api *apiError
+			if (errors.As(err, &api) && api.Status == http.StatusForbidden) || journalStatus(probeJournal, http.StatusForbidden) {
+				return syncCopyResult{Forbidden: true}, nil
+			}
+			event("sync_copy_probe_failed", map[string]any{"level": "warn", "source": source, "error": err.Error()})
+		}
+	}
+	// The probe already imported and verified this name. Credit it in the
+	// immutable main journal, so the full copy never imports it a second time.
+	probeFailed, err := copyJournalFailures(probeJournal, source, names[:1])
+	if err != nil {
+		return syncCopyResult{}, err
+	}
+	if len(probeFailed) == 0 {
+		options := b.copyOptions(source, target, namesPath, journal, len(names))
+		identity, err := copyIdentity(options)
+		if err != nil {
+			return syncCopyResult{}, err
+		}
+		j, err := openCopyJournal(journal, identity)
+		if err != nil {
+			return syncCopyResult{}, err
+		}
+		if !j.cover(source)(names[0]) {
+			err = j.done("", names[0], names[0], 1, 0, 0)
+			if committed, ok := ctx.Value(syncCopyProgressKey{}).(func(int)); err == nil && probeWasNew && ok {
+				committed(1)
+			}
+		}
+		if err == nil && progress != nil {
+			progress(j.completedNames, !probeWasNew)
+		}
+		j.close()
+		if err != nil {
+			return syncCopyResult{}, err
+		}
+	}
 	for attempt := 1; attempt <= b.o.copyAttempts; attempt++ {
-		err = b.copy(ctx, b.copyOptions(source, target, namesPath, journal, len(names)))
+		options := b.copyOptions(source, target, namesPath, journal, len(names))
+		options.onCommitted, _ = ctx.Value(syncCopyProgressKey{}).(func(int))
+		options.onProgress = progress
+		err = b.copyResuming(ctx, source, options)
 		if err == nil || ctx.Err() != nil {
 			break
 		}
-		event("sync_copy_retry", map[string]any{"level": "warn", "source": source, "attempt": attempt, "error": err.Error()})
-		if strings.Contains(err.Error(), "names failed") {
-			if attempt >= 2 {
-				break // per-name failures retried once: report them
-			}
-			continue
+		var skipped *copySkippedError
+		if errors.As(err, &skipped) {
+			// The engine has already retried individual failures once. Keep
+			// its completed ranges and report the residual names immediately.
+			event("sync_copy_skipped", map[string]any{"level": "warn", "source": source, "names": skipped.count, "error": err.Error()})
+			break
 		}
+		event("sync_copy_retry", map[string]any{"level": "warn", "source": source, "attempt": attempt, "error": err.Error()})
+
 		if attempt < b.o.copyAttempts {
 			if err := sleepContext(ctx, time.Duration(attempt)*30*time.Second); err != nil {
 				return syncCopyResult{}, err
@@ -410,4 +814,8 @@ func copyJournalFailures(path, source string, names []string) ([]string, error) 
 		}
 	}
 	return failed, nil
+}
+
+func (b *syncLiveBackend) copyResuming(ctx context.Context, source string, options copyOptions) error {
+	return b.wait(ctx, "copy", source, func() error { return b.copy(ctx, options) })
 }

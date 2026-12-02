@@ -3,9 +3,11 @@ package downsize
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,17 +24,18 @@ type fakeSyncStore struct {
 }
 
 type fakeSync struct {
-	mu        sync.Mutex
-	stores    map[string]*fakeSyncStore
-	forbidden map[string]bool
-	copies    []string // "source names..." per Copy call
-	fetches   atomic.Int64
-	failAfter int64 // cancel the run after this many fetches (0 = never)
-	cancel    context.CancelFunc
-	hide      map[string]bool // names the target's carbonserver does not index yet
-	noDigest  map[string]bool // stores on a build without /v1/transfer/digest
-	poison    string          // fetching this name always fails
-	digested  atomic.Int64
+	listPageSize int // zero keeps tiny pages for paging tests
+	mu           sync.Mutex
+	stores       map[string]*fakeSyncStore
+	forbidden    map[string]bool
+	copies       []string // "source names..." per Copy call
+	fetches      atomic.Int64
+	failAfter    int64 // cancel the run after this many fetches (0 = never)
+	cancel       context.CancelFunc
+	hide         map[string]bool // names the target's carbonserver does not index yet
+	noDigest     map[string]bool // stores on a build without /v1/transfer/digest
+	poison       string          // fetching this name always fails
+	digested     atomic.Int64
 }
 
 const syncTestNow = int64(1_800_000_000)
@@ -63,8 +66,8 @@ func (f *fakeSync) put(origin, name string, schema []syncArchive, skip ...int64)
 		gaps[ts] = true
 	}
 	for _, a := range schema {
-		pts := map[int64]float64{}
 		from, until := syncWindow(syncTestNow, a, 0)
+		pts := make(map[int64]float64, (until-from)/a.Step+2)
 		for ts := from - a.Step; ts < until+a.Step; ts += a.Step {
 			if !gaps[ts] {
 				pts[ts] = float64(ts % 997)
@@ -84,7 +87,11 @@ func (f *fakeSync) List(_ context.Context, store, prefix, after string, limit in
 		}
 	}
 	sort.Strings(names)
-	return names[:min(limit, 2, len(names))], nil // tiny pages exercise paging
+	pageSize := f.listPageSize
+	if pageSize == 0 {
+		pageSize = 2 // tiny pages exercise paging
+	}
+	return names[:min(limit, pageSize, len(names))], nil
 }
 
 func (f *fakeSync) Info(_ context.Context, store string, names []string) (map[string][]syncArchive, error) {
@@ -127,7 +134,7 @@ func (f *fakeSync) Fetch(ctx context.Context, store string, names []string, from
 			continue
 		}
 		start := (from + step - 1) / step * step
-		var values []float64
+		values := make([]float64, 0, max(0, (until-start+step-1)/step))
 		for ts := start; ts < until; ts += step {
 			v, ok := s.points[n][step][ts]
 			if !ok {
@@ -150,12 +157,17 @@ func (f *fakeSync) Digest(_ context.Context, store string, names []string, from,
 	s := f.store(store)
 	out := map[string][]syncDigest{}
 	for _, n := range names {
+		// The production digest reads the same series as Fetch, so a corrupt
+		// name must fail both paths rather than yielding an apparently equal hash.
+		if n == f.poison {
+			return nil, errors.New("digest: corrupt series " + n)
+		}
 		schema, ok := s.archives[n]
 		if !ok {
 			continue
 		}
 		for _, a := range schema {
-			var ts []int64
+			ts := make([]int64, 0, len(s.points[n][a.Step]))
 			for t := range s.points[n][a.Step] {
 				if t >= from && t < until {
 					ts = append(ts, t)
@@ -240,6 +252,7 @@ func threeSources(t *testing.T) (*fakeSync, syncOptions, []int64) {
 }
 
 func TestSyncThreeSourcesFillsEverything(t *testing.T) {
+	t.Parallel()
 	f, o, holes := threeSources(t)
 	if err := runSync(context.Background(), o, f); err != nil {
 		t.Fatal(err)
@@ -279,6 +292,7 @@ func TestSyncThreeSourcesFillsEverything(t *testing.T) {
 }
 
 func TestSyncForbiddenPeerReportsResidual(t *testing.T) {
+	t.Parallel()
 	f, o, holes := threeSources(t)
 	f.forbidden[syncP] = true
 	err := runSync(context.Background(), o, f)
@@ -301,6 +315,7 @@ func TestSyncForbiddenPeerReportsResidual(t *testing.T) {
 }
 
 func TestSyncResumesAfterRestart(t *testing.T) {
+	t.Parallel()
 	f, o, _ := threeSources(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel, f.failAfter = cancel, 6
@@ -313,6 +328,7 @@ func TestSyncResumesAfterRestart(t *testing.T) {
 	}
 	f.failAfter = 0
 	f.fetches.Store(0)
+	o.verifyStreams = 8 // Raising verification concurrency preserves copy receipts.
 	if err := runSync(context.Background(), o, f); err != nil {
 		t.Fatal(err)
 	}
@@ -332,6 +348,7 @@ func TestSyncResumesAfterRestart(t *testing.T) {
 }
 
 func TestSyncUnindexedNameRetriedNextRound(t *testing.T) {
+	t.Parallel()
 	f, o, _ := threeSources(t)
 	f.hide["d.missing"] = true // copied, but carbonserver indexes it late
 	var calls atomic.Int64
@@ -349,6 +366,7 @@ func TestSyncUnindexedNameRetriedNextRound(t *testing.T) {
 }
 
 func TestSyncCompareCountsOnlyTargetAbsence(t *testing.T) {
+	t.Parallel()
 	src := syncSeries{Start: 0, Step: 60, Values: []float64{1, 2, math.NaN(), 4}}
 	dst := syncSeries{Start: 0, Step: 60, Values: []float64{9, math.NaN(), math.NaN(), math.NaN()}}
 	h, ok := syncCompare("x", "s", src, dst, 60, 0, 240)
@@ -358,6 +376,7 @@ func TestSyncCompareCountsOnlyTargetAbsence(t *testing.T) {
 }
 
 func TestSyncOptions(t *testing.T) {
+	t.Parallel()
 	o := syncOptions{to: "http://t:4242", from: []string{"http://t:4242"}, state: "x", streams: 1, batch: 1, maxRounds: 1}
 	if err := o.normalize(); err == nil {
 		t.Fatal("source equal to target must be refused")
@@ -374,6 +393,7 @@ func windowsAround(holes []int64) syncRanges {
 }
 
 func TestSyncWindowsByDigest(t *testing.T) {
+	t.Parallel()
 	f, o, holes := threeSources(t)
 	o.windows, o.sampleEvery = windowsAround(holes), 0
 	if err := runSync(context.Background(), o, f); err != nil {
@@ -396,7 +416,9 @@ func TestSyncWindowsByDigest(t *testing.T) {
 }
 
 func TestSyncWindowsWithoutDigestEndpoint(t *testing.T) {
+	t.Parallel()
 	f, o, holes := threeSources(t)
+	o.fullHistory = true // compatibility path for sources without window digests
 	o.windows, o.sampleEvery = windowsAround(holes), 0
 	f.noDigest[syncT], f.noDigest[syncD2] = true, true // older builds: point reads
 	if err := runSync(context.Background(), o, f); err != nil {
@@ -408,6 +430,7 @@ func TestSyncWindowsWithoutDigestEndpoint(t *testing.T) {
 }
 
 func TestSyncSkipsBadMetric(t *testing.T) {
+	t.Parallel()
 	f, o, holes := threeSources(t)
 	f.poison = "a.clean"
 	err := runSync(context.Background(), o, f)
@@ -424,6 +447,7 @@ func TestSyncSkipsBadMetric(t *testing.T) {
 }
 
 func TestSyncRangesFlag(t *testing.T) {
+	t.Parallel()
 	var r syncRanges
 	if err := r.Set("w00:100:200 300:400,x:5:6"); err != nil {
 		t.Fatal(err)
@@ -437,6 +461,7 @@ func TestSyncRangesFlag(t *testing.T) {
 }
 
 func TestSyncPrefixScopesTheRun(t *testing.T) {
+	t.Parallel()
 	f, o, holes := threeSources(t)
 	o.prefix = "b."
 	if err := runSync(context.Background(), o, f); err != nil {
@@ -451,5 +476,186 @@ func TestSyncPrefixScopesTheRun(t *testing.T) {
 	}
 	if _, ok := dst.points["c.peerhole"][60][holes[0]]; ok {
 		t.Fatal("name outside the prefix filled")
+	}
+}
+
+func TestSyncShortRetentionRecovery(t *testing.T) {
+	t.Parallel()
+	for _, include := range []bool{false, true} {
+		t.Run(fmt.Sprintf("include=%t", include), func(t *testing.T) {
+			f := newFakeSync()
+			schema := []syncArchive{{Step: 60, Points: 2 * 1440}}
+			hole := (syncTestNow - 3600) / 60 * 60
+			f.put(syncT, "existing", schema, hole)
+			f.put(syncD1, "existing", schema)
+			f.put(syncD1, "missing", schema)
+			// Copying a peer must preserve a finite target value.
+			f.store(syncT).points["existing"][60][hole-60] = 12345
+			o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), streams: 2, batch: 2, maxRounds: 4,
+				includeShort: include, windows: syncRanges{{Name: "gap", From: hole - 120, Until: hole + 120}},
+				now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+			if err := runSync(context.Background(), o, f); err != nil {
+				t.Fatal(err)
+			}
+			_, filled := f.store(syncT).points["existing"][60][hole]
+			_, copied := f.store(syncT).archives["missing"]
+			if filled != include || copied != include {
+				t.Fatalf("filled=%t copied=%t, include=%t", filled, copied, include)
+			}
+			if got := f.store(syncT).points["existing"][60][hole-60]; got != 12345 {
+				t.Fatalf("overwrote target value: %v", got)
+			}
+			if include {
+				f.copies = nil
+				o.state = t.TempDir()
+				if err := runSync(context.Background(), o, f); err != nil {
+					t.Fatal(err)
+				}
+				if len(f.copies) != 0 {
+					t.Fatalf("fresh verification copied again: %v", f.copies)
+				}
+			}
+		})
+	}
+}
+
+// Every detail request must be in flight before any is allowed to finish.
+// This catches serial fallback reads without depending on benchmark timing.
+type rendezvousSync struct {
+	*fakeSync
+	entered atomic.Int64
+	ready   chan struct{}
+	want    int64
+}
+
+func (b *rendezvousSync) Fetch(ctx context.Context, store string, names []string, from, until int64) (map[string]syncSeries, error) {
+	if b.entered.Add(1) == b.want {
+		close(b.ready)
+	}
+	select {
+	case <-b.ready:
+		return b.fakeSync.Fetch(ctx, store, names, from, until)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestSyncWindowConcurrentDetailParity(t *testing.T) {
+	t.Parallel()
+	for _, fallback := range []bool{false, true} {
+		t.Run(strconv.FormatBool(fallback), func(t *testing.T) {
+			f, o, holes := threeSources(t)
+			f.noDigest[syncD2] = fallback
+			f.noDigest[syncP] = fallback
+			names := []string{"b.holes", "c.peerhole"}
+			w := syncRange{"test", holes[0] - 600, holes[0] + 600}
+			schemas := map[string][]syncArchive{}
+			var want []syncHole
+			for _, n := range names {
+				schemas[n] = syncTestSchema
+			}
+			target, _ := f.Fetch(context.Background(), syncT, names, w.From, w.Until)
+			for _, source := range []string{syncD2, syncP} {
+				got, _ := f.Fetch(context.Background(), source, names, w.From, w.Until)
+				if !fallback {
+					sd, _ := f.Digest(context.Background(), source, names, w.From, w.Until)
+					td, _ := f.Digest(context.Background(), syncT, names, w.From, w.Until)
+					for _, n := range names {
+						_, coarse := syncDigestMismatch(sd[n], td[n])
+						for _, h := range coarse {
+							h.Name, h.Source, h.Window = n, source, w.Name
+							h.First, h.Last = w.From, w.Until-1
+							want = append(want, h)
+						}
+					}
+				}
+				for _, n := range names {
+					if h, ok := syncCompare(n, source, got[n], target[n], 60, w.From, w.Until); ok {
+						h.Window = w.Name
+						want = append(want, h)
+					}
+				}
+			}
+			// Legacy sources are read concurrently before deciding whether the
+			// target needs a detail read. Digest mismatches fan out together.
+			wantReads := int64(3)
+			if fallback {
+				wantReads = 2
+			}
+			backend := &rendezvousSync{fakeSync: f, ready: make(chan struct{}), want: wantReads}
+			s := &syncer{o: o, b: backend}
+			for _, n := range names {
+				s.masks.Store(n, uint64(6))
+			}
+			var row syncRow
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := s.checkWindow(ctx, &row, names, schemas, w); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(row.Holes, want) {
+				t.Fatalf("holes %+v, want %+v", row.Holes, want)
+			}
+		})
+	}
+}
+
+// The fake models the transport boundary, keeping the full-history path intact.
+func (f *fakeSync) CopyWindow(ctx context.Context, source, target string, names []string, journal string, windows syncRanges) (syncCopyResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.forbidden[source] {
+		return syncCopyResult{Forbidden: true}, nil
+	}
+	f.copies = append(f.copies, source+" "+strings.Join(names, ","))
+	src, dst := f.store(source), f.store(target)
+	for _, n := range names {
+		if _, ok := dst.archives[n]; !ok {
+			dst.archives[n] = src.archives[n]
+			dst.points[n] = map[int64]map[int64]float64{}
+		}
+		for step, pts := range src.points[n] {
+			if dst.points[n][step] == nil {
+				dst.points[n][step] = map[int64]float64{}
+			}
+			for ts, v := range pts {
+				for _, w := range windows {
+					if ts >= w.From && ts < w.Until {
+						if _, ok := dst.points[n][step][ts]; !ok {
+							dst.points[n][step][ts] = v
+						}
+					}
+				}
+			}
+		}
+	}
+	return syncCopyResult{Copied: len(names)}, nil
+}
+
+func TestSyncVerifyConcurrencyBitExact(t *testing.T) {
+	t.Parallel()
+	var want map[string]uint64
+	for _, workers := range []int{0, 8} {
+		f, o, holes := threeSources(t)
+		o.verifyStreams = workers
+		for i, v := range []float64{0, math.Copysign(0, -1), math.SmallestNonzeroFloat64, math.MaxFloat64} {
+			f.store(syncT).points["a.clean"][60][holes[0]+int64(i)*60] = v
+		}
+		if err := runSync(context.Background(), o, f); err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]uint64{}
+		for name, steps := range f.store(syncT).points {
+			for step, points := range steps {
+				for timestamp, value := range points {
+					got[fmt.Sprintf("%s/%d/%d", name, step, timestamp)] = math.Float64bits(value)
+				}
+			}
+		}
+		if want == nil {
+			want = got
+		} else if !reflect.DeepEqual(got, want) {
+			t.Fatal("verification worker count changed target point bits")
+		}
 	}
 }

@@ -78,6 +78,8 @@ func (listener *CarbonserverListener) UsesSharedCatalogIndex() bool {
 // filesystem index. It deliberately does not consult the file-list cache: the
 // store catalog is authoritative across carbonserver restarts.
 func (listener *CarbonserverListener) updateMetricStoreIndex(metricStore *store.Store) error {
+	listener.metricStoreRefreshMu.Lock()
+	defer listener.metricStoreRefreshMu.Unlock()
 	phasecpu.Set(phasecpu.Index)
 	defer phasecpu.Set(phasecpu.Other)
 	listener.metricStoreIndexMu.Lock()
@@ -85,6 +87,13 @@ func (listener *CarbonserverListener) updateMetricStoreIndex(metricStore *store.
 	if listener.indexPaused.Load() {
 		return nil
 	}
+
+	// Catalog discovery no longer scans the legacy filesystem. Drop its last
+	// sidecar counts, including when a completed source switches to the catalog
+	// or a catalog refresh has no changes to publish.
+	atomic.StoreUint64(&listener.metrics.OOOFiles, 0)
+	atomic.StoreUint64(&listener.metrics.OOOPhysicalBytes, 0)
+	atomic.StoreUint64(&listener.metrics.LockFiles, 0)
 
 	started := time.Now()
 	after := listener.metricStoreCursor
@@ -140,13 +149,15 @@ func (listener *CarbonserverListener) updateMetricStoreIndex(metricStore *store.
 		}
 	}
 	defer listener.observeMetricStoreIndexRebuild()()
+	listener.metricStoreIndexMu.Unlock()
 	files, details, trieIdx, metricsKnown, err := listener.loadMetricStoreCatalog(metricStore)
+	listener.metricStoreIndexMu.Lock()
 	if err != nil {
 		return err
 	}
 
 	var freeSpace, totalSpace uint64
-	if err := metricStoreFilesystemStats(listener.whisperData, &freeSpace, &totalSpace); err != nil {
+	if err := metricStoreFilesystemStats(listener.storageFilesystemPath(), &freeSpace, &totalSpace); err != nil {
 		listener.logger.Debug("failed to read shared metric-store filesystem stats", zap.Error(err))
 	}
 	nfidx := &fileIndex{
@@ -166,6 +177,11 @@ func (listener *CarbonserverListener) updateMetricStoreIndex(metricStore *store.
 		nfidx.trieIdx = trieIdx
 		count, files, dirs := trieIdx.builder.nodes, int(trieIdx.getFileCount()), trieIdx.builder.dirs
 		trieIdx.builder = nil
+		if previous != nil && previous.trieIdx != nil {
+			if err := listener.mergeRealtimeOverlayLocked(previous.trieIdx, trieIdx); err != nil {
+				return err
+			}
+		}
 		atomic.StoreUint64(&listener.metrics.TrieNodes, uint64(count))
 		atomic.StoreUint64(&listener.metrics.TrieFiles, uint64(files))
 		atomic.StoreUint64(&listener.metrics.TrieDirs, uint64(dirs))
@@ -218,7 +234,7 @@ func (listener *CarbonserverListener) observeMetricStoreIndexRebuild() func() {
 
 func (listener *CarbonserverListener) refreshMetricStoreSpace(previous *fileIndex) {
 	var free, total uint64
-	if err := metricStoreFilesystemStats(listener.whisperData, &free, &total); err == nil && (free != previous.freeSpace || total != previous.totalSpace) {
+	if err := metricStoreFilesystemStats(listener.storageFilesystemPath(), &free, &total); err == nil && (free != previous.freeSpace || total != previous.totalSpace) {
 		// Readers retain their index; only the small space-stat wrapper changes.
 		next := *previous
 		next.freeSpace, next.totalSpace = free, total
@@ -336,4 +352,26 @@ func (listener *CarbonserverListener) applySharedStoreQuotas(trieIdx *trieIndex)
 	atomic.StoreUint64(&listener.metrics.UsageRefreshTimeNs, uint64(time.Since(usageStarted)))
 	atomic.StoreUint64(&listener.metrics.MetricsKnown, files)
 	return nil
+}
+
+// canRenderWithoutIndex is limited to native storage: the committed catalog and
+// point reader can resolve literal names without discovery or filesystem scans.
+func (listener *CarbonserverListener) canRenderWithoutIndex() bool {
+	return listener.getMetricIndexStore() != nil
+}
+
+func literalRenderTargets(names []string) bool {
+	if len(names) == 0 {
+		return false
+	}
+	for _, name := range names {
+		if name == "" || strings.ContainsAny(name, "*?[]{}\\/\x00") {
+			return false
+		}
+	}
+	return true
+}
+
+func (listener *CarbonserverListener) renderNeedsIndex(names []string) bool {
+	return listener.canRenderWithoutIndex() && listener.CurrentFileIndex() == nil && !literalRenderTargets(names)
 }

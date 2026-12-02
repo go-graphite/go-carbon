@@ -94,8 +94,10 @@ type metricStruct struct {
 	OOOFiles                             uint64
 	OOOPhysicalBytes                     uint64
 	LockFiles                            uint64
+	UnexpectedWhisperFiles               uint64
 	FileScanTimeNS                       uint64
 	IndexBuildTimeNS                     uint64
+	RealtimeIndexDropped                 uint64
 	MetricStoreIndexUpdateErrors         uint64
 	MetricStoreIndexUnindexableNames     uint64
 	MetricsFetched                       uint64
@@ -138,9 +140,10 @@ const (
 )
 
 type QueryItem struct {
-	Data          atomic.Value
-	Flags         uint64 // DataIsAvailable or QueryIsPending
-	QueryFinished chan struct{}
+	discoveryVersion int64
+	Data             atomic.Value
+	Flags            uint64 // DataIsAvailable or QueryIsPending
+	QueryFinished    chan struct{}
 }
 
 // TODO merge with globs struct
@@ -266,9 +269,18 @@ func (s *cacheEntrySizes) average() uint64 {
 	return 0
 }
 
-func (q *expireCache) getQueryItem(k string, size uint64, expire int32) *QueryItem {
-	emptyQueryItem := &QueryItem{QueryFinished: make(chan struct{})}
-	return q.ec.GetOrSet(k, emptyQueryItem, size, expire).(*QueryItem)
+func (q *expireCache) getQueryItem(k string, size uint64, expire int32, versions ...int64) *QueryItem {
+	var version int64
+	if len(versions) > 0 {
+		version = versions[0]
+	}
+	empty := &QueryItem{QueryFinished: make(chan struct{}), discoveryVersion: version}
+	item := q.ec.GetOrSet(k, empty, size, expire).(*QueryItem)
+	if item.discoveryVersion != version {
+		q.ec.Set(k, empty, size, expire)
+		return empty
+	}
+	return item
 }
 
 type CarbonserverListener struct {
@@ -293,6 +305,8 @@ type CarbonserverListener struct {
 	scanTicker        *time.Ticker
 	forceScanChan     chan struct{}
 	indexWarmupDone   chan struct{}
+	quotaIndexReady   chan struct{}
+	quotaIndexOnce    sync.Once
 	indexWarmupOnce   sync.Once
 	indexWorkers      sync.WaitGroup
 	stopOnce          sync.Once
@@ -332,6 +346,7 @@ type CarbonserverListener struct {
 	globCacheSizeMB            int
 	globCache                  expireCache
 	discoveryCacheTTLs         []discoveryCacheTTLRule
+	discoveryChanges           [257]atomic.Int64
 	trigramIndex               bool
 	trieIndex                  bool
 	concurrentIndex            bool
@@ -340,18 +355,23 @@ type CarbonserverListener struct {
 	fileListCache        string
 	scanWorkers          int
 
-	realtimeIndex  int
-	newMetricsChan chan string
+	realtimeIndex   int
+	newMetricsQueue *helper.MetricQueue
 
-	fileIdx            atomic.Value
-	fileIdxMutex       sync.Mutex
-	metricStoreIndexMu sync.Mutex
-	metricStoreIndex   *store.Store
-	metricStoreCursor  uint64
-	checkpointMu       sync.Mutex
-	checkpointIndex    *fileIndex
-	sharedRequestMu    sync.RWMutex
-	sharedStoreStopped bool
+	fileIdx      atomic.Value
+	fileIdxMutex sync.Mutex
+	// Serializes index writers; readers use atomic trie links and publication.
+	metricStoreRefreshMu sync.Mutex // serialize rebuilds while their I/O releases the writer lock
+	metricStoreIndexMu   sync.Mutex
+	realtimeScan         *fileListUpdate
+	realtimeNext         *trieIndex
+	realtimePath         []byte
+	metricStoreIndex     *store.Store
+	metricStoreCursor    uint64
+	checkpointMu         sync.Mutex
+	checkpointIndex      *fileIndex
+	sharedRequestMu      sync.RWMutex
+	sharedStoreStopped   bool
 
 	// Prefixes requested from /metrics/namespace-hashes/, prewarmed per snapshot.
 	namespaceHashPrefixes sync.Map
@@ -366,6 +386,8 @@ type CarbonserverListener struct {
 	metricStoreMu         sync.RWMutex
 	metricStore           *store.Store
 	metricStoreFileIndex  bool
+	legacyWhisperDisabled atomic.Bool
+	legacyWhisperMu       sync.RWMutex
 	incrementalIndexDir   string
 
 	prometheus prometheus
@@ -416,6 +438,7 @@ type prometheus struct {
 	metricStoreIndexRebuilds         prom.Counter
 	metricStoreIndexRebuildDurations prom.Histogram
 	metricStoreIndexUpdateErrors     prom.Counter
+	unexpectedWhisperFiles           prom.Counter
 	metricStoreIndexUnindexable      prom.Gauge
 
 	returnedMetrics prom.Counter
@@ -502,6 +525,9 @@ func (c *CarbonserverListener) InitPrometheus(reg prom.Registerer) {
 			Name: "metric_store_index_update_errors_total",
 			Help: "Failed shared-store discovery index updates, excluding cancellation by shutdown.",
 		}),
+		unexpectedWhisperFiles: prom.NewCounter(prom.CounterOpts{
+			Name: "unexpected_whisper_files_total", Help: "Whisper source files discovered after terminal source completion; these files are refused.",
+		}),
 		metricStoreIndexUnindexable: prom.NewGauge(prom.GaugeOpts{
 			Name: "metric_store_index_unindexable_names",
 			Help: "Shared-store names the last full discovery index rebuild skipped because the index cannot hold them (path too long, NUL or trailing dot).",
@@ -560,6 +586,7 @@ func (c *CarbonserverListener) InitPrometheus(reg prom.Registerer) {
 	reg.MustRegister(c.prometheus.metricStoreIndexRebuilds)
 	reg.MustRegister(c.prometheus.metricStoreIndexRebuildDurations)
 	reg.MustRegister(c.prometheus.metricStoreIndexUpdateErrors)
+	reg.MustRegister(c.prometheus.unexpectedWhisperFiles)
 	reg.MustRegister(c.prometheus.metricStoreIndexUnindexable)
 }
 
@@ -592,6 +619,7 @@ func NewCarbonserverListener(cacheGetFunc func(key string) []points.Point) *Carb
 	return &CarbonserverListener{
 		// Config variables
 		metrics:           &metricStruct{},
+		quotaIndexReady:   make(chan struct{}),
 		exitChan:          make(chan struct{}),
 		metricsAsCounters: false,
 		cacheGet:          cacheGetFunc,
@@ -886,10 +914,14 @@ func (listener *CarbonserverListener) SetConfigRetriever(retriever configRetriev
 func (listener *CarbonserverListener) SetConcurrentIndex(enabled bool) {
 	listener.concurrentIndex = enabled
 }
-func (listener *CarbonserverListener) SetRealtimeIndex(num int) chan string {
+func (listener *CarbonserverListener) SetRealtimeIndex(num int) *helper.MetricQueue {
 	listener.realtimeIndex = num
-	listener.newMetricsChan = make(chan string, num)
-	return listener.newMetricsChan
+	if num > 0 {
+		listener.newMetricsQueue = helper.NewMetricQueue()
+	} else {
+		listener.newMetricsQueue = nil
+	}
+	return listener.newMetricsQueue
 }
 func (listener *CarbonserverListener) SetFileListCacheVersion(version int) {
 	listener.fileListCacheVersion = FLCVersion(version)
@@ -921,7 +953,7 @@ func (listener *CarbonserverListener) isQuotaEnabled() bool {
 func (listener *CarbonserverListener) ShouldThrottleMetric(ps *points.Points, inCache bool) bool {
 	fidx := listener.CurrentFileIndex()
 	if fidx == nil || fidx.trieIdx == nil {
-		return false
+		return listener.isQuotaEnabled()
 	}
 
 	var throttled = fidx.trieIdx.throttle(ps, inCache)
@@ -1002,7 +1034,51 @@ func (listener *CarbonserverListener) CurrentFileIndex() *fileIndex {
 	return p.(*fileIndex)
 }
 
-func (listener *CarbonserverListener) UpdateFileIndex(fidx *fileIndex) { listener.fileIdx.Store(fidx) }
+func (listener *CarbonserverListener) UpdateFileIndex(fidx *fileIndex) {
+	listener.fileIdx.Store(fidx)
+	if fidx != nil && fidx.trieIdx != nil && listener.quotaIndexReady != nil {
+		listener.quotaIndexOnce.Do(func() { close(listener.quotaIndexReady) })
+	}
+}
+
+// WaitForQuotaIndex keeps live input/capture replay behind the first complete
+// quota accounting. Listen starts the updater first; raw input may spool while
+// it builds the index. A failed scan never turns unknown usage into zero usage.
+func (listener *CarbonserverListener) WaitForQuotaIndex() error {
+	if !listener.isQuotaEnabled() {
+		return nil
+	}
+	if !listener.trieIndex || listener.getMetricIndexStore() == nil && listener.scanFrequency == 0 {
+		return fmt.Errorf("quota enforcement requires an active trie index updater")
+	}
+	select {
+	case <-listener.quotaIndexReady:
+		return nil
+	case <-listener.exitChan:
+		return fmt.Errorf("quota index initialization stopped")
+	}
+}
+
+// ShouldThrottleCreation enforces storage limits for raw restart input.
+// Accepted history uses separate recovery sources and never calls this hook.
+// Throughput windows continue to account live input through the ordinary hook.
+func (listener *CarbonserverListener) ShouldThrottleCreation(ps *points.Points, inCache bool) bool {
+	fidx := listener.CurrentFileIndex()
+	if fidx == nil || fidx.trieIdx == nil {
+		return listener.isQuotaEnabled()
+	}
+	if inCache {
+		return false
+	}
+	ti := fidx.trieIdx
+	if _, isNew := ti.metricPath(ps.Metric, nil); !isNew {
+		return false
+	}
+	dirs, isNew := ti.metricDirs(ps)
+	// Replay time is unrelated to arrival time: do not charge throughput or
+	// the creates-per-second limiter again when a durable source is replayed.
+	return isNew && ti.throttleUsage(ps, dirs)
+}
 
 // skipcq: RVV-A0005
 func (listener *CarbonserverListener) UpdateMetricsAccessTimes(metrics map[string]int64, initial bool) {
@@ -1112,12 +1188,14 @@ func (listener *CarbonserverListener) fileListUpdater(dir string, scanFrequency 
 	if !listener.waitForInitialIndex(exit) {
 		return
 	}
-	if listener.startupScanGate != nil {
-		select {
-		case <-listener.startupScanGate:
-		case <-exit:
-			return
-		}
+	stopRealtime := listener.startRealtimeIndexer(exit)
+	defer stopRealtime()
+	// Pending recovery delays scans, but the published index must still
+	// service quota reloads and accounting while recovery is in progress.
+	startupScanGate := listener.startupScanGate
+	scanEvents, forceEvents := scanFrequency, force
+	if startupScanGate != nil {
+		scanEvents, forceEvents = nil, nil
 	}
 	cacheMetricNames := make(map[string]struct{})
 	knownMetricsStatTicker, quotaAndUsageStatTicker, stopTickers := listener.fileListStatTickers()
@@ -1126,16 +1204,15 @@ func (listener *CarbonserverListener) fileListUpdater(dir string, scanFrequency 
 uloop:
 	for {
 		phasecpu.Set(phasecpu.Index)
-		fidx := listener.CurrentFileIndex()
-		var newMetricsChan <-chan string
-		if listener.trieIndex && listener.concurrentIndex && fidx != nil && fidx.trieIdx != nil {
-			newMetricsChan = listener.newMetricsChan
-		}
 		select {
 		case <-exit:
 			return
-		case <-scanFrequency:
-		case <-force:
+		case <-startupScanGate:
+			startupScanGate = nil
+			scanEvents, forceEvents = scanFrequency, force
+			continue uloop
+		case <-scanEvents:
+		case <-forceEvents:
 		case <-knownMetricsStatTicker:
 			// It's only useful when using realtime index as the
 			// scanFrequency should be a long interval/duration
@@ -1150,18 +1227,6 @@ uloop:
 			continue uloop
 		case <-quotaAndUsageStatTicker:
 			listener.refreshQuotaAndUsage(quotaAndUsageStatTicker)
-
-			continue uloop
-		case m := <-newMetricsChan:
-			// listener.newMetricsChan might have high traffic, but
-			// in theory, there should be no starvation on other channels:
-			// https://groups.google.com/g/golang-nuts/c/4BR2Sdb6Zzk (2015)
-
-			listener.metricStoreIndexMu.Lock()
-			fidx = listener.CurrentFileIndex()
-			listener.insertRealtimeMetric(fidx.trieIdx, m)
-			listener.metricStoreIndexMu.Unlock()
-
 			continue uloop
 		}
 
@@ -1184,20 +1249,37 @@ uloop:
 
 // Consume only the current backlog so a busy producer cannot starve the scan.
 func (listener *CarbonserverListener) drainRealtimeMetrics(trie *trieIndex) {
-	for remaining := len(listener.newMetricsChan); remaining > 0; remaining-- {
-		listener.insertRealtimeMetric(trie, <-listener.newMetricsChan)
+	for remaining := listener.newMetricsQueue.Len(); remaining > 0; {
+		batch := listener.newMetricsQueue.Take(min(4096, remaining))
+		if len(batch) == 0 {
+			return
+		}
+		for _, metric := range batch {
+			listener.insertRealtimeMetric(trie, metric)
+		}
+		listener.newMetricsQueue.Ack(batch)
+		remaining -= len(batch)
 	}
 }
 
 func (listener *CarbonserverListener) insertRealtimeMetric(trie *trieIndex, metric string) *trieNode {
-	path, ok := listener.storableMetricPath(metric)
-	if !ok {
-		return nil
+	before := trie.getFileCount()
+	node, err, handled := listener.insertRealtimeCanonical(trie, metric)
+	if !handled {
+		path, ok := listener.storableMetricPath(metric)
+		if !ok {
+			listener.realtimeMetricDropped(metric)
+			return nil
+		}
+		node, err = trie.insert(path, 0, 0, 0, 0)
 	}
-	node, err := trie.insert(path, 0, 0, 0, 0)
 	if err != nil {
+		listener.realtimeMetricDropped(metric)
 		listener.logTrieInsertError(listener.logger, "failed to insert realtime metric", metric, err)
 		return nil
+	}
+	if node != nil && trie.getFileCount() != before {
+		node.pending.Store(true)
 	}
 	return node
 }
@@ -1263,10 +1345,12 @@ func (listener *CarbonserverListener) statKnownMetrics(knownMetricsStatTicker <-
 }
 
 func (listener *CarbonserverListener) refreshQuotaAndUsage(quotaAndUsageStatTicker <-chan time.Time) {
-	listener.refreshIndexQuotaAndUsage(listener.CurrentFileIndex(), quotaAndUsageStatTicker)
+	listener.metricStoreIndexMu.Lock()
+	defer listener.metricStoreIndexMu.Unlock()
+	listener.refreshIndexQuotaAndUsageLocked(listener.CurrentFileIndex(), quotaAndUsageStatTicker)
 }
 
-func (listener *CarbonserverListener) refreshIndexQuotaAndUsage(fidx *fileIndex, quotaAndUsageStatTicker <-chan time.Time) {
+func (listener *CarbonserverListener) refreshIndexQuotaAndUsageLocked(fidx *fileIndex, quotaAndUsageStatTicker <-chan time.Time) {
 	phasecpu.Set(phasecpu.Quota)
 	defer phasecpu.Set(phasecpu.Index)
 	defer func() {
@@ -1281,12 +1365,9 @@ func (listener *CarbonserverListener) refreshIndexQuotaAndUsage(fidx *fileIndex,
 		}
 	}()
 
+	// Publication passes the next index before installing it as current.
+	// Always account against the supplied generation, including shared stores.
 	sharedStore := listener.getMetricIndexStore() != nil
-	if sharedStore {
-		listener.metricStoreIndexMu.Lock()
-		defer listener.metricStoreIndexMu.Unlock()
-		fidx = listener.CurrentFileIndex()
-	}
 
 	if !listener.isQuotaEnabled() || (!sharedStore && (!listener.concurrentIndex || listener.realtimeIndex <= 0)) || fidx == nil || fidx.trieIdx == nil {
 		return
@@ -1385,11 +1466,14 @@ type fileListUpdate struct {
 	snapshotReady         bool
 	catalogRecovery       bool
 	snapshotNotifications map[string]*trieNode
+	acceptRealtime        bool
 	scanCancelled         bool
 	scanFailed            bool
 }
 
 func newFileListUpdate(listener *CarbonserverListener, cacheMetricNames map[string]struct{}) *fileListUpdate {
+	listener.metricStoreIndexMu.Lock()
+	defer listener.metricStoreIndexMu.Unlock()
 	u := &fileListUpdate{
 		listener: listener, logger: listener.logger.With(zap.String("handler", "fileListUpdated")), started: time.Now(),
 		fileIndex: listener.CurrentFileIndex(), details: make(map[string]*protov3.MetricDetails), cacheMetricNames: cacheMetricNames, cacheMetricLen: len(cacheMetricNames),
@@ -1404,6 +1488,7 @@ func newFileListUpdate(listener *CarbonserverListener, cacheMetricNames map[stri
 		}
 	}
 	u.populateCacheMetrics(cacheMetricNames)
+	listener.realtimeScan = u
 	return u
 }
 
@@ -1440,6 +1525,10 @@ func (listener *CarbonserverListener) updateFileListWithPending(dir string, cach
 		}
 		return false
 	}
+	// Shared catalog reconciliation performs no legacy-file I/O. Holding this
+	// gate across it would delay source retirement and native-copy readiness.
+	listener.legacyWhisperMu.RLock()
+	defer listener.legacyWhisperMu.RUnlock()
 	logger := listener.logger.With(zap.String("handler", "fileListUpdated"))
 	defer func() {
 		if r := recover(); r != nil {
@@ -1450,12 +1539,20 @@ func (listener *CarbonserverListener) updateFileListWithPending(dir string, cach
 		}
 	}()
 	u := newFileListUpdate(listener, cacheMetricNames)
+	defer func() {
+		listener.metricStoreIndexMu.Lock()
+		listener.realtimeScan, listener.realtimeNext = nil, nil
+		listener.metricStoreIndexMu.Unlock()
+	}()
 	u.catalogRecovery = metricStore != nil && cacheOnly && prepare != nil
 	defer func() { readFromCache = u.readFromCache }()
 	defer u.closeFileListCaches()
 	if !u.loadFileListCache(cacheOnly) {
 		return false
 	}
+	listener.metricStoreIndexMu.Lock()
+	u.acceptRealtime = true
+	listener.metricStoreIndexMu.Unlock()
 	if u.catalogRecovery && (u.trieIdx == nil || u.trieIdx.snapshot == nil) {
 		return false
 	}
@@ -1492,14 +1589,14 @@ func (u *fileListUpdate) loadFileListCache(cacheOnly bool) bool {
 		overlayRead.Go(func() {
 			overlay, overlayBase, overlayErr = pending.readSnapshotOverlay(u.listener.fileListCache)
 		})
-		snapshot, err := openIndexSnapshot(u.listener.fileListCache, u.listener.whisperData)
+		snapshot, err := u.listener.openSavedIndexSnapshot()
 		overlayRead.Wait()
 		if err != nil {
 			// This one-time bootstrap uses the existing saved catalogue. Waiting
 			// for a filesystem scan can starve behind repeated quota traversals
 			// of a very large legacy trie before the first accelerator exists.
 			u.logger.Info("building compact index from saved file list")
-			snapshot, err = buildSnapshotFromCache(u.listener.fileListCache, u.listener.whisperData, u.listener.exitChan)
+			snapshot, err = buildSnapshotFromCache(u.listener.fileListCache, u.listener.storageFilesystemPath(), u.listener.exitChan)
 		}
 		if err == nil {
 			u.trieIdx = pending
@@ -1586,6 +1683,10 @@ func (u *fileListUpdate) resetTrie() {
 }
 
 func (u *fileListUpdate) scanFiles(dir string, quotaAndUsageStatTicker <-chan time.Time) bool {
+	if u.listener.legacyWhisperDisabled.Load() {
+		u.scanCancelled = true
+		return false
+	}
 	if u.incrementalSpool != nil {
 		return u.scanFilesSequential(dir, quotaAndUsageStatTicker)
 	}
@@ -1632,7 +1733,7 @@ func (u *fileListUpdate) newFileListCacheWriter() FileListCache {
 	// Build restart snapshots only while a complete read index is already live.
 	// A first scan without a usable cache must not wait for snapshot construction.
 	if u.fileIndex != nil && u.listener.trieIndex && u.listener.concurrentIndex && flc.GetVersion() == FLCVersion2 {
-		if writer, err := newIndexSnapshotWriter(u.listener.fileListCache, u.listener.whisperData); err != nil {
+		if writer, err := newIndexSnapshotWriter(u.listener.fileListCache, u.listener.storageFilesystemPath()); err != nil {
 			u.logger.Warn("failed to prepare index snapshot", zap.Error(err))
 		} else {
 			u.snapshotWriter = writer
@@ -1682,6 +1783,14 @@ func (u *fileListUpdate) logWhisperDataDir(dir string) {
 }
 
 func (u *fileListUpdate) walkFile(path string, info os.FileInfo, walkErr error, quotaAndUsageStatTicker <-chan time.Time) error {
+	if u.listener.legacyWhisperDisabled.Load() {
+		if info != nil && !info.IsDir() {
+			u.listener.unexpectedWhisperFile(path)
+		}
+		u.scanCancelled = true
+		return filepath.SkipAll
+	}
+
 	if u.incrementalSpoolErr != nil {
 		return u.incrementalSpoolErr
 	}
@@ -1728,6 +1837,9 @@ func (u *fileListUpdate) cancelled() bool {
 }
 
 func (u *fileListUpdate) stopped() bool {
+	if u.listener.legacyWhisperDisabled.Load() && !u.catalogRecovery {
+		return true
+	}
 	if !u.catalogRecovery && u.listener.getMetricIndexStore() != nil {
 		return true
 	}
@@ -1752,9 +1864,7 @@ func (u *fileListUpdate) refreshQuotaAndRealtimeMetrics(quotaAndUsageStatTicker 
 		default:
 		}
 	}
-	if u.listener.trieIndex && u.listener.concurrentIndex {
-		u.drainRealtimeMetrics()
-	}
+	// Realtime input has its own consumer; filesystem I/O cannot delay it.
 }
 
 func (u *fileListUpdate) addFile(path string, info os.FileInfo) {
@@ -1791,6 +1901,8 @@ func (u *fileListUpdate) metricSizes(path string, info os.FileInfo, trimmedName 
 }
 
 func (u *fileListUpdate) indexFile(name string, isFullMetric bool, logicalSize, physicalSize, dataPoints int64) int64 {
+	u.listener.metricStoreIndexMu.Lock()
+	defer u.listener.metricStoreIndexMu.Unlock()
 	if _, present := u.cacheMetricNames[name]; present {
 		delete(u.cacheMetricNames, name)
 		return 0
@@ -1812,7 +1924,8 @@ func (u *fileListUpdate) indexFile(name string, isFullMetric bool, logicalSize, 
 		node, err := u.trieIdx.insert(name, logicalSize, physicalSize, dataPoints, 0)
 		if err != nil {
 			u.listener.logTrieInsertError(u.logger, "updateFileList.trie: failed to index path", name, err)
-		} else if node.meta.Load() != nil {
+		} else if node != nil && node.meta.Load() != nil {
+			node.pending.Store(false)
 			firstSeenAt = node.meta.Load().(*fileMeta).firstSeenAt
 		}
 	}
@@ -1855,50 +1968,67 @@ func (u *fileListUpdate) addMetricDetails(info os.FileInfo, name string, isFullM
 }
 
 func (u *fileListUpdate) pruneRealtimeMetrics() {
-	if u.listener.concurrentIndex && u.trieIdx != nil {
-		// Include notifications queued while loading the file-list cache.
-		u.drainRealtimeMetrics()
-		// Fresh tries have no old generations or deleted branches. Insertion
-		// already maintains the compressed radix shape, so pruning adds a full
-		// traversal without changing this private tree.
-		if u.trieIdx.builder == nil && !u.scanFailed {
-			metricStore := u.listener.getMetricStore()
-			if metricStore != nil && metricStore.IncrementalSource() == "" {
-				metricStore = nil
+	if !u.listener.concurrentIndex || u.trieIdx == nil {
+		return
+	}
+	u.drainRealtimeMetrics()
+	if u.trieIdx.builder != nil || u.scanFailed {
+		return
+	}
+	// Check storage and cache outside the writer lock so reconciliation does
+	// not stall realtime insertion. Scanned and newly notified leaves survive.
+	_ = u.trieIdx.walkMutableMetrics(func(path []byte, node *trieNode) error {
+		u.listener.metricStoreIndexMu.Lock()
+		stale := node.gen != u.trieIdx.root.gen
+		u.listener.metricStoreIndexMu.Unlock()
+		if stale {
+			name := string(path)
+			keep := u.listener.cacheGet != nil && len(u.listener.cacheGet(name)) > 0
+			if !keep && u.trieIdx.snapshot != nil {
+				if db := u.listener.getMetricStore(); db != nil && db.IncrementalSource() != "" {
+					_, err := db.Metadata(context.Background(), name)
+					if err != nil && !errors.Is(err, store.ErrNotFound) {
+						u.scanFailed = true
+						u.logger.Error("reconcile native discovery before pruning", zap.String("metric", name), zap.Error(err))
+						return err
+					}
+					keep = err == nil
+				}
 			}
-			if u.trieIdx.snapshot != nil && (u.listener.cacheGet != nil || metricStore != nil) {
-				// An overlay name can commit after the scan's catalog view was
-				// read and leave cache before prune. Recheck that small delta
-				// against current durable ownership, as well as pending points.
-				names, nodes, _, _, _ := u.trieIdx.allMetricsNodeMutable(u.trieIdx.root, '.', "", int(^uint(0)>>1), false)
-				for i, name := range names {
-					if nodes[i].gen == u.trieIdx.root.gen {
-						continue
-					}
-					if u.cancelled() {
-						return
-					}
-					keep := u.listener.cacheGet != nil && len(u.listener.cacheGet(name)) > 0
-					if !keep && metricStore != nil {
-						_, err := metricStore.Metadata(context.Background(), name)
-						if err != nil && !errors.Is(err, store.ErrNotFound) {
-							u.scanFailed = true
-							u.logger.Error("reconcile native discovery before pruning", zap.String("metric", name), zap.Error(err))
-							return
-						}
-						keep = err == nil
-					}
-					if keep {
-						u.listener.insertRealtimeMetric(u.trieIdx, name)
+			if !keep && node.pending.Load() && !u.listener.legacyWhisperDisabled.Load() {
+				// Persistence may have removed the cache item after the walk listed
+				// this directory. Verify only unconfirmed realtime leaves, not every
+				// stored metric, and retain them on an I/O failure.
+				path, _ := u.listener.storableMetricPath(name)
+				_, err := os.Stat(u.listener.whisperData + path)
+				keep = !errors.Is(err, os.ErrNotExist)
+				if !keep {
+					if db := u.listener.getMetricStore(); db != nil {
+						_, err = db.Metadata(context.Background(), name)
+						keep = !errors.Is(err, store.ErrNotFound)
 					}
 				}
 			}
-			u.trieIdx.prune()
+			if keep {
+				u.listener.metricStoreIndexMu.Lock()
+				node := u.listener.insertRealtimeMetric(u.trieIdx, name)
+				u.rememberRealtimeMetric(name, node)
+				u.listener.metricStoreIndexMu.Unlock()
+			}
 		}
+		return nil
+	})
+	if u.scanFailed {
+		return
 	}
+	u.listener.metricStoreIndexMu.Lock()
+	u.trieIdx.prune()
+	u.listener.metricStoreIndexMu.Unlock()
 }
 
 func (u *fileListUpdate) publish(dir string, quotaAndUsageStatTicker <-chan time.Time) bool {
+	u.listener.metricStoreIndexMu.Lock()
+	defer u.listener.metricStoreIndexMu.Unlock()
 	freeSpace, totalSpace, ok := u.fileSystemSpace(dir)
 	if !ok {
 		return u.readFromCache
@@ -1914,7 +2044,7 @@ func (u *fileListUpdate) publish(dir string, quotaAndUsageStatTicker <-chan time
 	if u.fileIndex == nil || (index.trieIdx != nil && index.trieIdx != u.fileIndex.trieIdx) {
 		// The first published index must already enforce its configured quotas.
 		quotaStarted := time.Now()
-		u.listener.refreshIndexQuotaAndUsage(index, quotaAndUsageStatTicker)
+		u.listener.refreshIndexQuotaAndUsageLocked(index, quotaAndUsageStatTicker)
 		u.infos = append(u.infos, zap.Duration("initial_quota_usage_time", time.Since(quotaStarted)))
 	}
 	// A complete snapshot may finish publication just as shutdown cancels the
@@ -1927,8 +2057,9 @@ func (u *fileListUpdate) publish(dir string, quotaAndUsageStatTicker <-chan time
 		index.trieIdx.builder = nil
 	}
 	u.listener.UpdateFileIndex(index)
+	u.listener.realtimeNext = nil
 	// File-list caches omit sidecars, and incomplete scans can undercount them.
-	if !u.readFromCache && !u.scanFailed {
+	if !u.readFromCache && !u.scanFailed && !u.listener.legacyWhisperDisabled.Load() {
 		atomic.StoreUint64(&u.listener.metrics.OOOFiles, u.oooFiles)
 		atomic.StoreUint64(&u.listener.metrics.OOOPhysicalBytes, u.oooPhysicalBytes)
 		atomic.StoreUint64(&u.listener.metrics.LockFiles, u.lockFiles)
@@ -1938,6 +2069,9 @@ func (u *fileListUpdate) publish(dir string, quotaAndUsageStatTicker <-chan time
 }
 
 func (u *fileListUpdate) fileSystemSpace(dir string) (uint64, uint64, bool) {
+	if u.listener.legacyWhisperDisabled.Load() || u.listener.getMetricIndexStore() != nil {
+		dir = u.listener.storageFilesystemPath()
+	}
 	var stat syscall.Statfs_t
 	if err := syscall.Statfs(dir, &stat); err != nil {
 		u.logger.Info("error getting FS Stats", zap.String("dir", dir), zap.Error(err))
@@ -2096,7 +2230,7 @@ func (listener *CarbonserverListener) expandGlobFiles(globs []string, useGlob bo
 	fidx := listener.CurrentFileIndex()
 	fallbackToFS := !listener.trigramIndex || fidx == nil || len(fidx.files) == 0
 	files := listener.matchGlobIndex(fidx, globs, useGlob)
-	if useGlob || fallbackToFS {
+	if (useGlob || fallbackToFS) && listener.getMetricIndexStore() == nil && !listener.legacyWhisperDisabled.Load() {
 		files = append(files, listener.matchGlobFilesystem(globs)...)
 	}
 	return files
@@ -2132,6 +2266,11 @@ func matchGlobDocuments(fidx *fileIndex, glob string, docs map[trigram.DocID]str
 }
 
 func (listener *CarbonserverListener) matchGlobFilesystem(globs []string) []string {
+	listener.legacyWhisperMu.RLock()
+	defer listener.legacyWhisperMu.RUnlock()
+	if listener.legacyWhisperDisabled.Load() {
+		return nil
+	}
 	var files []string
 	for _, glob := range globs {
 		if matched, err := filepath.Glob(listener.whisperData + "/" + glob); err == nil {
@@ -2142,8 +2281,10 @@ func (listener *CarbonserverListener) matchGlobFilesystem(globs []string) []stri
 }
 
 func (listener *CarbonserverListener) normalizeGlobFiles(files []string) ([]string, []bool) {
+	listener.legacyWhisperMu.RLock()
+	defer listener.legacyWhisperMu.RUnlock()
 	leafs := make([]bool, len(files))
-	virtual := listener.getMetricIndexStore() != nil
+	virtual := listener.getMetricIndexStore() != nil || listener.legacyWhisperDisabled.Load()
 	for i, path := range files {
 		var info os.FileInfo
 		if !virtual {
@@ -2301,7 +2442,9 @@ func (listener *CarbonserverListener) Stat(send helper.StatCallback) {
 	senderRaw("oooFiles", &listener.metrics.OOOFiles, send)
 	senderRaw("oooPhysicalBytes", &listener.metrics.OOOPhysicalBytes, send)
 	senderRaw("lockFiles", &listener.metrics.LockFiles, send)
+	sender("unexpectedWhisperFiles", &listener.metrics.UnexpectedWhisperFiles, send)
 	sender("index_build_time_ns", &listener.metrics.IndexBuildTimeNS, send)
+	sender("realtime_index_dropped", &listener.metrics.RealtimeIndexDropped, send)
 	sender("metric_store_index_update_errors", &listener.metrics.MetricStoreIndexUpdateErrors, send)
 	senderRaw("metric_store_index_unindexable_names", &listener.metrics.MetricStoreIndexUnindexableNames, send)
 	sender("file_scan_time_ns", &listener.metrics.FileScanTimeNS, send)
@@ -2552,7 +2695,7 @@ func (listener *CarbonserverListener) rateLimitRequest(h http.HandlerFunc) http.
 			zap.String("peer", req.RemoteAddr),
 		))
 
-		if listener.shouldBlockForIndex() {
+		if listener.shouldBlockForIndex() && !(listener.canRenderWithoutIndex() && req.URL.Path == "/render/") {
 			accessLogger.Error("request denied",
 				zap.Duration("runtime_seconds", time.Since(t0)),
 				zap.String("reason", "index not ready"),
@@ -2793,7 +2936,6 @@ func (listener *CarbonserverListener) newHTTPMux() *http.ServeMux {
 	mux.HandleFunc("/forcescan", listener.forceScanHandler)
 	mux.HandleFunc("/admin/quota", listener.quotaHandler)
 	mux.HandleFunc("/admin/info", listener.adminInfoHandler)
-	mux.HandleFunc("/admin/store/sidecars", listener.sidecarsHandler)
 	mux.HandleFunc("/robots.txt", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "User-agent: *\nDisallow: /") })
 	return mux
 }
@@ -3074,7 +3216,7 @@ func (listener *CarbonserverListener) UnaryServerRatelimitHandler() grpc.UnarySe
 			ctx = newCtx
 		}
 
-		if err := listener.grpcServerRatelimitHandler(ctx, ratelimiter, payload, t0); err != nil {
+		if err := listener.grpcServerRatelimitHandler(ctx, ratelimiter, payload, t0, false); err != nil {
 			return nil, err
 		}
 		return handler(ctx, req)
@@ -3100,14 +3242,14 @@ func (listener *CarbonserverListener) StreamServerRatelimitHandler() grpc.Stream
 		}
 
 		ctx := wss.Context()
-		if err := listener.grpcServerRatelimitHandler(ctx, ratelimiter, wss.Payload(), t0); err != nil {
+		if err := listener.grpcServerRatelimitHandler(ctx, ratelimiter, wss.Payload(), t0, fullMethodName == "/carbonapi_v2_grpc.CarbonV2/Render"); err != nil {
 			return err
 		}
 		return handler(srv, ss)
 	}
 }
 
-func (listener *CarbonserverListener) grpcServerRatelimitHandler(ctx context.Context, ratelimiter *ApiPerPathRatelimiter, payload string, t0 time.Time) error {
+func (listener *CarbonserverListener) grpcServerRatelimitHandler(ctx context.Context, ratelimiter *ApiPerPathRatelimiter, payload string, t0 time.Time, nativeRender bool) error {
 	var reqPeer string
 	if p, ok := peer.FromContext(ctx); ok {
 		reqPeer = p.Addr.String()
@@ -3118,7 +3260,7 @@ func (listener *CarbonserverListener) grpcServerRatelimitHandler(ctx context.Con
 		zap.String("peer", reqPeer),
 	))
 
-	if listener.shouldBlockForIndex() {
+	if listener.shouldBlockForIndex() && !(nativeRender && listener.canRenderWithoutIndex()) {
 		accessLogger.Error("request denied",
 			zap.Duration("runtime_seconds", time.Since(t0)),
 			zap.String("reason", "index not ready"),
@@ -3170,8 +3312,8 @@ func (listener *CarbonserverListener) grpcServerRatelimitHandler(ctx context.Con
 // getWithCache returns the cached value of key or stores the one f computes.
 // The entry is sized by the average entry before f runs; sizeOf measures the
 // value for later entries.
-func getWithCache(logger *zap.Logger, cache expireCache, key string, expire int32, sizeOf func(interface{}) int, f func() (interface{}, error)) (result interface{}, fromCache bool, err error) {
-	item := cache.getQueryItem(key, cache.sizes.average(), expire)
+func getWithCache(logger *zap.Logger, cache expireCache, key string, expire int32, sizeOf func(interface{}) int, f func() (interface{}, error), versions ...int64) (result interface{}, fromCache bool, err error) {
+	item := cache.getQueryItem(key, cache.sizes.average(), expire, versions...)
 	res, ok := item.FetchOrLock()
 	switch {
 	case !ok:

@@ -39,8 +39,8 @@ func (s *Store) SeedMemtableRangeTombstonesForTest(n int) error {
 	return b.Commit(nil)
 }
 
-// SetTransferBatchBytesForTest overrides the batch/ingest threshold of
-// ImportTransfer: 0 restores the default, negative always ingests SSTs.
+// SetTransferBatchBytesForTest reduces the WAL staging byte cap; zero
+// restores the production bound.
 func (s *Store) SetTransferBatchBytesForTest(n int) { s.transferBatchBytes = n }
 
 // PebbleMetricsForTest renders the Pebble LSM metrics (levels, files, sizes).

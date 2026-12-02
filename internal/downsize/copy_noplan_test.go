@@ -131,7 +131,7 @@ func newFakeCopy(t *testing.T, catalog []string) (*fakeCopy, string, string) {
 }
 
 func copyTestOptions(t *testing.T, from, to string) copyOptions {
-	return copyOptions{froms: []string{from}, to: to, stallTimeout: time.Minute, state: filepath.Join(t.TempDir(), "copy.jsonl"), engine: "metric", tokenEnv: "NO_SUCH_TOKEN_ENV", streams: 4, maxBytes: 1 << 20, maxNames: 8192, maxFailures: 100, tick: time.Millisecond, maxBackoff: 5 * time.Millisecond, transportRetries: 3, transferIdle: time.Minute}
+	return copyOptions{froms: []string{from}, to: to, stallTimeout: time.Minute, state: filepath.Join(t.TempDir(), "copy.jsonl"), engine: "metric", tokenEnv: "NO_SUCH_TOKEN_ENV", streams: 4, maxBytes: 1 << 20, maxNames: 8192, maxFailures: 100, tick: time.Millisecond, maxBackoff: 5 * time.Millisecond, transferIdle: time.Minute}
 }
 
 func copyNames(prefix string, n int) []string {
@@ -142,7 +142,48 @@ func copyNames(prefix string, n int) []string {
 	return out
 }
 
+func TestPlanFreeCopyRejectsLegacyLongNamesLocally(t *testing.T) {
+	t.Parallel()
+	boundary := "b" + strings.Repeat("x", store.MaxMetricNameBytes-1)
+	invalid := "c" + strings.Repeat("x", store.MaxMetricNameBytes)
+	// UTF-8 limits are bytes, not runes.
+	unicode := "d" + strings.Repeat("é", store.MaxMetricNameBytes/2)
+	names := []string{"a", boundary, invalid, unicode, "z"}
+	f, src, dst := newFakeCopy(t, names)
+	o := copyTestOptions(t, src, dst)
+	err := planFreeCopy(context.Background(), o)
+	var skipped *copySkippedError
+	if !errors.As(err, &skipped) || skipped.count != 2 {
+		t.Fatalf("want two explicit failures, got %v", err)
+	}
+	for _, n := range []string{invalid, unicode} {
+		if f.imported[n] != 0 {
+			t.Fatal("invalid name sent to target")
+		}
+	}
+	for _, n := range []string{"a", boundary, "z"} {
+		if f.imported[n] != 1 {
+			t.Fatalf("valid name imported %d times", f.imported[n])
+		}
+	}
+	failed, err := copyJournalFailures(o.state, src, names)
+	if err != nil || len(failed) != 2 || failed[0] != invalid || failed[1] != unicode {
+		t.Fatalf("failed names lost inside successful ranges: %d, %v", len(failed), err)
+	}
+	// Resume rechecks failures locally, without recopying healthy neighbors.
+	err = planFreeCopy(context.Background(), o)
+	if !errors.As(err, &skipped) || skipped.count != 2 || len(f.imported) != 3 {
+		t.Fatalf("resume: imports=%d, err=%v", len(f.imported), err)
+	}
+	for _, count := range f.imported {
+		if count != 1 {
+			t.Fatal("resume recopied a completed name")
+		}
+	}
+}
+
 func TestPlanFreeCopyDiscoversPagedPrefixAndBatchesByBytes(t *testing.T) {
+	t.Parallel()
 	wanted := copyNames("a.", 3000)
 	catalog := append(append([]string{}, wanted...), copyNames("b.", 500)...)
 	sort.Strings(catalog)
@@ -176,6 +217,7 @@ func TestPlanFreeCopyDiscoversPagedPrefixAndBatchesByBytes(t *testing.T) {
 }
 
 func TestPlanFreeCopyNamesFileMustBeSorted(t *testing.T) {
+	t.Parallel()
 	_, src, dst := newFakeCopy(t, nil)
 	o := copyTestOptions(t, src, dst)
 	o.names = filepath.Join(t.TempDir(), "names")
@@ -188,6 +230,7 @@ func TestPlanFreeCopyNamesFileMustBeSorted(t *testing.T) {
 }
 
 func TestPlanFreeCopyRingKeepsOnlyTargetOwnedNames(t *testing.T) {
+	t.Parallel()
 	all := copyNames("ring.", 900)
 	f, src, dst := newFakeCopy(t, all)
 	ring := filepath.Join(t.TempDir(), "ring.json")
@@ -243,6 +286,7 @@ func TestPlanFreeCopyRingKeepsOnlyTargetOwnedNames(t *testing.T) {
 }
 
 func TestPlanFreeCopySendsOversizedNameAloneAndSkipsImpossibleOne(t *testing.T) {
+	t.Parallel()
 	all := copyNames("x.", 20)
 	f, src, dst := newFakeCopy(t, all)
 	f.maxBody = 4 << 20
@@ -253,6 +297,10 @@ func TestPlanFreeCopySendsOversizedNameAloneAndSkipsImpossibleOne(t *testing.T) 
 	err := planFreeCopy(context.Background(), o)
 	if err == nil || !strings.Contains(err.Error(), "1 names still skipped") {
 		t.Fatal("want one skipped name, got", err)
+	}
+	var skipped *copySkippedError
+	if !errors.As(err, &skipped) || skipped.count != 1 || skipped.path != o.state+".skipped" {
+		t.Fatalf("final skip result lost its type or report path: %v", err)
 	}
 	if list, _ := os.ReadFile(o.state + ".skipped"); !strings.Contains(string(list), "\tx.00015\t413\t") {
 		t.Fatalf("skipped list lacks x.00015: %q", list)
@@ -303,6 +351,7 @@ func TestPlanFreeCopySendsOversizedNameAloneAndSkipsImpossibleOne(t *testing.T) 
 }
 
 func TestPlanFreeCopyResumesAfterKillWithoutLosingOrDuplicating(t *testing.T) {
+	t.Parallel()
 	all := copyNames("r.", 600)
 	f, src, dst := newFakeCopy(t, all)
 	f.maxBody = 64 << 20
@@ -356,6 +405,7 @@ func TestPlanFreeCopyResumesAfterKillWithoutLosingOrDuplicating(t *testing.T) {
 }
 
 func TestPlanFreeCopyRetriesTransientGuards(t *testing.T) {
+	t.Parallel()
 	all := copyNames("g.", 200)
 	f, src, dst := newFakeCopy(t, all)
 	f.inject = func(attempt int, _ []string) int {
@@ -385,6 +435,7 @@ func TestPlanFreeCopyRetriesTransientGuards(t *testing.T) {
 }
 
 func TestPlanFreeCopyEndToEndTargetWins(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	source, target := localStore(t), localStore(t)
 	all := copyNames("e2e.", 40)
@@ -419,9 +470,10 @@ func TestPlanFreeCopyEndToEndTargetWins(t *testing.T) {
 	}
 }
 
-// store-copy fills the transfer slots both ends advertise instead of a fixed
+// storectl fills the transfer slots both ends advertise instead of a fixed
 // guess: the old 64 ceiling held copies at a fraction of the hosts' caps.
 func TestDefaultCopyStreams(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ source, target, want int }{
 		{128, 128, 128}, {128, 192, 128}, {192, 128, 128}, {59, 128, 59},
 		{0, 160, 160}, {160, 0, 160}, {0, 0, 64},

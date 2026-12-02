@@ -158,29 +158,30 @@ read or write is needed. The existing style catalogue recognizes `runtime CPU: *
 for a 12-panel grid but does not yet recognize the new `runtime CPU by phase: *`
 row names; preserve this spec's explicitly requested 2x4 grid in later style sweeps.
 
-## Pipeline overhead A/B
+## Pipeline overhead measurements
 
-Build the standalone local harness with its benchmark-only 1µs p99 histogram:
+Use the package benchmarks (`make bench-storage`) and the runtime phase metrics
+above to measure storage work. The former standalone pipeline profiling
+experiment is retired; its recorded measurements remain historical evidence.
 
-```sh
-GOTOOLCHAIN=go1.27.0 GOFLAGS=-mod=vendor go build -tags phasecpubench -o /tmp/phase-cpu-bench ./tool/phase-cpu-bench
-python3 tool/phase-cpu-bench/run.py --binary /tmp/phase-cpu-bench --dir /tmp/phase-cpu-fixture --output /tmp/phase-cpu-results
-```
+## Persister stages
 
-The harness seeds and verifies at least one million realistic metric names through
-plain TCP into the shared Pebble store. The sender is a separate process, excluded
-from server CPU. GOMAXPROCS stays fixed at four. A bounded TCP feedback window
-keeps the cache stable while throughput follows the persist pipeline. The driver
-interleaves unprofiled controls with phase accounting and independent mutex/block
-settings at 1000/100/10, five repetitions each. It records uptime before/after each
-60s measurement and waits when load exceeds eight. Contaminated attempts remain
-in the raw JSON and are retried. The default phase interval is 60s with one 1s
-window, fully inside measurement after five seconds of settling.
+The same profiler also exports `persister_stage_cpu_seconds_total{stage}`. These
+are estimates of real CPU samples, never wall duration renamed as CPU. One in
+eight write batches carries stage labels, so these samples are scaled by eight
+and by the successful profiling interval/window ratio. The companion
+`persister_stage_sampled_cpu_seconds_total` reports raw observed CPU seconds.
+Use at least a ten-minute rate; short or rare stages may have no samples.
 
-The `phasecpubench` tag adds a 512KiB microsecond histogram at the existing update
-observation point. The ordinary-build hook is empty and inlined away. This avoids
-claiming sub-bucket p99 changes from the production doubling buckets. The results
-include CPU seconds per million committed points, persisted/received points per
-second, p99 and its exact 1µs bucket bounds, cache backlog, drops, and actual
-profile-window coverage. CPU accounting accuracy is a separate check; it is not
-an overhead measurement.
+Stages cover synchronous worker work, including caller-side Pebble apply and
+sync CPU. Asynchronous flush, compaction and WAL workers remain separate phase
+CPU and are excluded even if they inherited a stage label. Stage CPU therefore
+does not sum to process CPU. Use the existing phase CPU counters for the rest.
+No additional profiler is started; disabled or conflicting profiling produces
+no new stage estimates, and skipped windows remain visible in profile counters.
+
+`persister_stage_seconds_total` remains wall time. Its exclusive stages partition
+the same sampled batch lifetime; `other` includes instrumentation and short
+boundary work. Queue collection and throttling before a batch starts are outside
+that lifetime. Read metadata, input pop, lock waits, update/codec work, commit,
+publication, and acknowledgement are named separately.

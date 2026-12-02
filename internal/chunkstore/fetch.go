@@ -17,11 +17,7 @@ import (
 // each. Admit before opening a view and retain the slot until all iterators and
 // value handles close. Queued callers hold no Pebble buffers. Block loading is
 // separately bounded for writeout and background readers as well.
-const (
-	maxConcurrentStoreReads = 32
-	maxConcurrentBlockLoads = 16
-)
-
+//
 // readAdmission is a store read slot taken by AdmitRead and carried by its
 // context. Fetch and Metadata calls with that context use it instead of
 // waiting for another slot until the caller releases it.
@@ -49,7 +45,7 @@ func (s *Store) AdmitRead(ctx context.Context, name string) (context.Context, fu
 	if !s.catalogMembership.mayContain(name) {
 		return ctx, cancel, nil
 	}
-	if err := s.readSlots.Acquire(ctx, 1); err != nil {
+	if err := s.waitReadSlot(ctx); err != nil {
 		cancel()
 		return ctx, func() {}, err
 	}
@@ -70,6 +66,16 @@ func (s *Store) AdmitRead(ctx context.Context, name string) (context.Context, fu
 	return context.WithValue(ctx, readAdmissionKey{}, a), release, nil
 }
 
+// waitReadSlot tracks acquisitions queued behind the foreground read budget.
+func (s *Store) waitReadSlot(ctx context.Context) error {
+	if s.readSlots.TryAcquire(1) {
+		return nil
+	}
+	s.readQueued.Add(1)
+	defer s.readQueued.Add(-1)
+	return s.readSlots.Acquire(ctx, 1)
+}
+
 // acquireReadSlot uses a held admission from ctx, or waits for a slot.
 func (s *Store) acquireReadSlot(ctx context.Context) (func(), error) {
 	if err := s.ReadError(); err != nil {
@@ -81,7 +87,7 @@ func (s *Store) acquireReadSlot(ctx context.Context) (func(), error) {
 	if a, ok := ctx.Value(readAdmissionKey{}).(*readAdmission); ok && a.store == s && !a.released.Load() {
 		return func() {}, nil
 	}
-	if err := s.readSlots.Acquire(ctx, 1); err != nil {
+	if err := s.waitReadSlot(ctx); err != nil {
 		return nil, err
 	}
 	if err := errors.Join(s.ReadError(), ctx.Err()); err != nil {
@@ -126,6 +132,10 @@ func (s *Store) fetch(ctx context.Context, name string, fromTime, untilTime int,
 	// The metadata cache answers only for state committed before the view
 	// opens, judged by the epoch captured first (see stateCache).
 	cache := s.stateCache
+	batch := s.digestReadBatch(ctx)
+	if batch != nil {
+		cache = nil
+	}
 	var stripe, epoch uint64
 	if cache != nil {
 		stripe = s.metricStripe(name)
@@ -134,10 +144,17 @@ func (s *Store) fetch(ctx context.Context, name string, fromTime, untilTime int,
 	// Opening a read view avoids the DB mutex used by registered snapshots.
 	// Its final release can still wait when it retires an old read state.
 	started := time.Now()
-	snapshot := s.db.NewReadView()
+	var snapshot *pebble.ReadView
+	if batch != nil {
+		snapshot = batch.view
+	} else {
+		snapshot = s.db.NewReadView()
+	}
 	defer func() {
 		closing := time.Now()
-		_ = snapshot.Close()
+		if batch == nil {
+			_ = snapshot.Close()
+		}
 		closed := time.Now()
 		s.fetchTimings.body.add(closing.Sub(started))
 		s.fetchTimings.readViewClose.add(closed.Sub(closing))
@@ -150,8 +167,15 @@ func (s *Store) fetch(ctx context.Context, name string, fromTime, untilTime int,
 	if state != nil {
 		m = state.meta
 		m.MetricConfig = cloneConfig(m.MetricConfig)
-	} else if m, err = metadataFrom(snapshot, name); err != nil {
-		return nil, err
+	} else {
+		if batch != nil {
+			m, err = batch.metadata(name)
+		} else {
+			m, err = metadataFrom(snapshot, name)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := s.checkFileOwnership(m); err != nil {
 		return nil, err

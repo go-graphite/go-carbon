@@ -47,6 +47,8 @@ type pendingWrites struct {
 	unpersisted map[*points.Points]int
 	// deferred holds the unpersisted items claimed with a spread deadline.
 	deferred map[*points.Points]struct{}
+	// scan holds only names absent from the validated read index.
+	scan map[*points.Points]struct{}
 }
 
 func (r *pendingRecovery) writesFor(p *points.Points) *pendingWrites {
@@ -60,17 +62,23 @@ func (r *pendingRecovery) writesFor(p *points.Points) *pendingWrites {
 const pendingWriteAttempts = 3
 
 func (r *pendingRecovery) track(p *points.Points) {
-	r.trackAs(p, false)
+	r.trackAs(p, false, true)
 }
 
 // trackAs tracks p, deferred if it waits for a spread writeout deadline.
-func (r *pendingRecovery) trackAs(p *points.Points, deferred bool) {
+func (r *pendingRecovery) trackAs(p *points.Points, deferred, scan bool) {
 	w := r.writesFor(p)
 	w.mu.Lock()
 	if w.unpersisted == nil {
 		w.unpersisted = make(map[*points.Points]int)
 	}
 	w.unpersisted[p] = 0
+	if scan {
+		if w.scan == nil {
+			w.scan = make(map[*points.Points]struct{})
+		}
+		w.scan[p] = struct{}{}
+	}
 	if deferred {
 		if w.deferred == nil {
 			w.deferred = make(map[*points.Points]struct{})
@@ -100,6 +108,7 @@ func (r *pendingRecovery) failed(p *points.Points) {
 		if n+1 >= pendingWriteAttempts {
 			delete(w.unpersisted, p)
 			delete(w.deferred, p)
+			delete(w.scan, p)
 		} else {
 			w.unpersisted[p] = n + 1
 		}
@@ -113,6 +122,7 @@ func (r *pendingRecovery) persisted(p *points.Points) {
 	w.mu.Lock()
 	delete(w.unpersisted, p)
 	delete(w.deferred, p)
+	delete(w.scan, p)
 	w.mu.Unlock()
 }
 
@@ -121,6 +131,10 @@ func (r *pendingRecovery) moved(from, to *points.Points) {
 	w.mu.Lock()
 	if n, ok := w.unpersisted[from]; ok {
 		_, fromDeferred := w.deferred[from]
+		if _, scan := w.scan[from]; scan {
+			delete(w.scan, from)
+			w.scan[to] = struct{}{}
+		}
 		delete(w.unpersisted, from)
 		delete(w.deferred, from)
 		_, toTracked := w.unpersisted[to]
@@ -358,12 +372,13 @@ func (c *Cache) claimLocked(r *pendingRecovery, shard *Shard, name string, slot 
 	shard.items.set(name, values)
 	s := c.settings.Load().(*cacheSettings)
 	c.addSizeLocked(shard, int64(values.count()), s.sizeSlack)
+	shard.recoveredPoints.Store(shard.recoveredPoints.Load() + uint64(values.count()))
 	// A metric the store already has keeps its saved points durable here
 	// until written (the source retires only then), so it may wait for a
 	// spread deadline and be written once with its first live points. A new
 	// one is written at once: the first scan waits for it.
 	deferred := s.writeoutRestoreSpread && s.batching() && !r.isNewSlot(slot)
-	r.trackAs(shard.itemIdentity(values), deferred)
+	r.trackAs(shard.itemIdentity(values), deferred, r.isNewSlot(slot))
 	shard.log.trackItem(values)
 	r.claim(slot)
 	c.syncMemoryLocked(shard)
@@ -372,7 +387,12 @@ func (c *Cache) claimLocked(r *pendingRecovery, shard *Shard, name string, slot 
 	}
 	if deferred {
 		now, held := s.writeoutTime(time.Now())
-		values.firstArrival = s.restoreArrival(values, now)
+		if at := r.bundle.FirstArrival(name); at != 0 {
+			values.firstArrival = time.Unix(0, at)
+		} else {
+			values.firstArrival = s.restoreArrival(values, now)
+		}
+		values.Arrival.Store(arrivalNanos(values.firstArrival))
 		if startup {
 			c.spreadStartup(values, s, now, held)
 		}
@@ -410,6 +430,50 @@ func (c *Cache) PendingUrgentOutstanding() uint64 {
 		return r.count(true)
 	}
 	return 0
+}
+
+// PendingScanOutstanding counts unclaimed history and claimed names absent from
+// the validated read index. Existing names already survive a storage scan, even
+// when their next write has no spread deadline. Source retirement still waits
+// for every confirmation through PendingOutstanding.
+func (c *Cache) PendingScanOutstanding() uint64 {
+	r := c.pending.Load()
+	if r == nil {
+		return 0
+	}
+	n := r.remaining.Load()
+	for i := range r.writes {
+		w := &r.writes[i]
+		w.mu.Lock()
+		n += uint64(len(w.scan))
+		w.mu.Unlock()
+	}
+	return n
+}
+
+// PendingRecoveryStats separates unread checkpoint names from cache batches
+// awaiting persistence. Urgent excludes batches allowed to wait for spread.
+// The scrape never waits for a confirmation or cache shard lock.
+type PendingRecoveryStats struct {
+	Unclaimed, Confirmations, Urgent uint64
+}
+
+func (c *Cache) PendingRecoveryStats() (s PendingRecoveryStats, ok bool) {
+	r := c.pending.Load()
+	if r == nil {
+		return s, true
+	}
+	s.Unclaimed = r.remaining.Load()
+	for i := range r.writes {
+		w := &r.writes[i]
+		if !w.mu.TryLock() {
+			return PendingRecoveryStats{}, false
+		}
+		s.Confirmations += uint64(len(w.unpersisted))
+		s.Urgent += uint64(len(w.unpersisted) - len(w.deferred))
+		w.mu.Unlock()
+	}
+	return s, true
 }
 
 // dumpPending writes saved metrics that were never claimed. Callers must have
@@ -465,6 +529,7 @@ func (c *Cache) DumpPendingRange(seg, parts int, out *recovery.Segment) error {
 		if !found {
 			continue
 		}
+		out.NoteArrival(name, r.bundle.FirstArrival(name))
 		if raw {
 			err = r.bundle.RawRecords(slot, func(raw []byte, count int) error { return out.WriteRaw(name, raw, count) })
 		} else {

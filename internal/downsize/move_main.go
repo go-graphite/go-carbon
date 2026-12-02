@@ -21,9 +21,12 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
+
+	"github.com/go-graphite/go-carbon/internal/storehttp"
 )
 
 type options struct {
+	stallNow func() time.Time // optional clock for resilient-copy stall accounting
 	// debtGuardOff drops the compaction-debt governor: the tuner's debt pause
 	// and baseline requirement, and (via chunkstore.TransferDebtGuardHeader) the
 	// target's transfer-max-compaction-debt 429. Hard limits stay.
@@ -32,7 +35,10 @@ type options struct {
 	nativeWindow                                                                     *chunkstore.NativeWindow
 	engine                                                                           string
 	bulkOnly                                                                         bool
+	mergeSession                                                                     string
 	bulkCombine                                                                      bool
+	nativeSourceBarrier                                                              bool
+	hostJWTSecret                                                                    string
 	deferredOnly                                                                     bool
 	deferredRange                                                                    string
 	maxBatches                                                                       int64
@@ -61,14 +67,16 @@ type apiError struct {
 func (e *apiError) Error() string { return e.Message }
 
 type mover struct {
-	hostToken        hostTokenCache
-	absentProofSlots sync.Map
-	warnedEstimate   atomic.Bool
-	batchesSent      atomic.Int64
-	backpressure     atomic.Int64 // 429 responses seen by request
-	localSources     map[string]*chunkstore.TransferSource
-	localTargets     map[string]string
-	binaryProofs     sync.Map
+	hostToken         hostTokenCache
+	absentProofSlots  sync.Map
+	warnedEstimate    atomic.Bool
+	batchesSent       atomic.Int64
+	backpressure      atomic.Int64 // 429 responses seen by request
+	backpressureMu    sync.Mutex
+	backpressureHosts map[string]copyBackpressure
+	localSources      map[string]*chunkstore.TransferSource
+	localTargets      map[string]string
+	binaryProofs      sync.Map
 	options
 	planData *manifest
 	client   *http.Client
@@ -97,6 +105,9 @@ func MoveMain(args []string) error {
 	flags.StringVar(&o.plan, "plan", "", "committed ds-ring plan directory")
 	flags.StringVar(&o.engine, "engine", "metric", "metric or bulk (native absent-name SST engine; existing plan/journal)")
 	flags.BoolVar(&o.bulkOnly, "bulk-only", false, "finish native absence pass and leave deferred combines in the same journal")
+	flags.StringVar(&o.mergeSession, "merge-session", "", "explicit pinned donor snapshot for absent-only pre-cutover merge; requires --engine bulk --bulk-only; records commit boundaries in journal")
+	flags.StringVar(&o.hostJWTSecret, "host-jwt-secret", hostJWTSecretPath, "host-local JWT signing key path when RESIZE_HOST_JWT_REFRESH=1")
+	flags.BoolVar(&o.nativeSourceBarrier, "native-source-barrier", false, "drain native ranges before each source change in committed plan order")
 	flags.BoolVar(&o.bulkCombine, "combine-existing", false, "combine present names natively with optimistic publication (requires --engine bulk)")
 	flags.BoolVar(&o.deferredOnly, "deferred-only", false, "combine only acknowledged native deferrals; never issue plan gaps")
 	flags.StringVar(&o.deferredRange, "deferred-range", "", "restrict deferred work to one existing STREAM:START:END journal range")
@@ -150,8 +161,14 @@ func MoveMain(args []string) error {
 	return nil
 }
 func run(ctx context.Context, o options) error {
+	if o.nativeSourceBarrier && o.engine != "bulk" {
+		return errors.New("--native-source-barrier requires --engine bulk")
+	}
 	if (o.from != "" || o.until != "") && (o.engine != "bulk" || !o.bulkOnly) {
 		return errors.New("time windows require --engine bulk --bulk-only")
+	}
+	if o.mergeSession != "" && (o.engine != "bulk" || !o.bulkOnly || o.bulkCombine || o.deferredOnly || o.deferredRange != "" || o.delete || o.reconcile || len(o.mergeSession) > 128 || strings.ContainsAny(o.mergeSession, "\r\n")) {
+		return errors.New("--merge-session requires --engine bulk --bulk-only without combine, deferred, delete or reconcile modes")
 	}
 	if (o.deferredOnly || o.deferredRange != "") && (o.engine != "bulk" || !o.bulkCombine || !o.bulkOnly) {
 		return errors.New("deferred scope requires --engine bulk --combine-existing --bulk-only")
@@ -224,7 +241,7 @@ func run(ctx context.Context, o options) error {
 	for h := range hosts {
 		origins = append(origins, h)
 	}
-	m := &mover{options: o, planData: p, helpers: map[string]string{}, client: &http.Client{Timeout: 10 * time.Minute, Transport: &http.Transport{MaxIdleConnsPerHost: 2 * o.streams, MaxIdleConns: 256, ResponseHeaderTimeout: 90 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	m := &mover{options: o, planData: p, helpers: map[string]string{}, client: &http.Client{Timeout: 10 * time.Minute, Transport: storehttp.NewTransport(&http.Transport{MaxIdleConnsPerHost: 2 * o.streams, MaxIdleConns: 256, ResponseHeaderTimeout: 90 * time.Second}), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	defer m.client.CloseIdleConnections()
 	if o.delete && len(p.Whole) == 0 {
 		if err := m.checkBarrier(); err != nil {
@@ -365,13 +382,13 @@ func run(ctx context.Context, o options) error {
 	}
 	if o.blockReads {
 		if err := m.readLeases(ctx, origins, false); err != nil {
-			cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			cleanup, cancel := context.WithTimeout(context.Background(), stopCleanupTimeout)
 			defer cancel()
 			_ = m.readLeases(cleanup, origins, true)
 			return err
 		}
 		defer func() {
-			cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			cleanup, cancel := context.WithTimeout(context.Background(), stopCleanupTimeout)
 			defer cancel()
 			_ = m.readLeases(cleanup, origins, true)
 		}()
@@ -497,8 +514,9 @@ func (m *mover) request(ctx context.Context, endpoint, path string, body any, ou
 		if maximumSpeed {
 			backoffHost = maximumSpeedBackpressureHost(endpoint, path, body, api)
 		}
-		m.backpressure.Add(1)
-		event("backpressure", map[string]any{"host": backoffHost, "via_endpoint": endpoint, "path": path, "attempt": attempt + 1})
+		rejectedHost := maximumSpeedBackpressureHost(endpoint, path, body, api)
+		reason := m.recordBackpressure(rejectedHost, api)
+		event("backpressure", map[string]any{"host": rejectedHost, "via_endpoint": endpoint, "path": path, "reason": reason, "attempt": attempt + 1})
 		if m.tuner != nil {
 			m.tuner.backoff(backoffHost)
 		}
@@ -510,13 +528,46 @@ func (m *mover) request(ctx context.Context, endpoint, path string, body any, ou
 		}
 	}
 }
+
+// Native pulls use requestOnce directly because their journal makes retries safe.
+// Readiness-lock rejection happens before import work starts.
 func (m *mover) requestOnce(ctx context.Context, endpoint, path string, body any, out any) (http.Header, error) {
+	if !strings.HasPrefix(path, "/v1/native/") {
+		return m.requestAttempt(ctx, endpoint, path, body, out)
+	}
+	timeout := m.stallTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		headers, err := m.requestAttempt(ctx, endpoint, path, body, out)
+		var api *apiError
+		if !strings.HasPrefix(path, "/v1/native/") || !errors.As(err, &api) || api.Status != http.StatusInternalServerError || !strings.HasSuffix(strings.TrimSpace(api.Message), "HTTP 500 application lifecycle is busy; retry native copy") {
+			return headers, err
+		}
+		if err := sleepContext(ctx, 100*time.Millisecond); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (m *mover) requestAttempt(ctx context.Context, endpoint, path string, body any, out any) (headers http.Header, err error) {
+	defer func(parent context.Context) {
+		if parent.Err() == nil && restartCopyError(err) && !storehttp.LocalError(err) {
+			// Run after response bodies close so a stopping daemon cannot
+			// return its connection to the idle pool for the next retry.
+			storehttp.CloseOriginConnections(m.client.Transport, endpoint)
+			m.binaryProofs.Delete(endpoint)
+		}
+	}(ctx)
 	if !m.idleBounded(path) {
 		return m.requestOnceWatched(ctx, endpoint, path, body, out, nil)
 	}
 	ctx, watch, stop := watchIdle(ctx, m.transferIdle)
 	defer stop()
-	headers, err := m.requestOnceWatched(ctx, endpoint, path, body, out, watch)
+	headers, err = m.requestOnceWatched(ctx, endpoint, path, body, out, watch)
 	if err != nil && errors.Is(context.Cause(ctx), errTransferIdleCause) {
 		return nil, &transferIdleError{endpoint: endpoint, path: path, idle: m.transferIdle}
 	}
@@ -601,7 +652,12 @@ func (m *mover) requestOnceWatched(ctx context.Context, endpoint, path string, b
 		return nil, &apiError{response.StatusCode, fmt.Sprintf("%s %s: HTTP %d %s", endpoint, path, response.StatusCode, message)}
 	}
 	if out != nil {
-		if proofs, ok := out.(*[]chunkstore.TransferProof); ok && response.Header.Get("Content-Type") == chunkstore.TransferProofContentType {
+		if records, ok := out.(*[]chunkstore.TransferMetric); ok {
+			*records, err = chunkstore.ReadTransferSize(response.Body, 160<<20, response.ContentLength)
+			if err != nil {
+				return nil, err
+			}
+		} else if proofs, ok := out.(*[]chunkstore.TransferProof); ok && response.Header.Get("Content-Type") == chunkstore.TransferProofContentType {
 			var err error
 			*proofs, err = chunkstore.ReadTransferProofs(response.Body)
 			if err != nil {

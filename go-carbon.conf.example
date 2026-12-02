@@ -62,13 +62,24 @@ store-dir = ""
 store-cache-size = 268435456
 store-memtable-size = 67108864
 # Native import preparation: 1..32 workers, capped by max-cpu and pending names.
-# One import per store; each worker (including its queued result) receives
-# total memory / configured workers, at least 1 GiB. These are conservative
+# Admission allows 1..8 imports per store (default 1). Each worker (including
+# its queued result) receives total memory / imports / workers, at least 1 GiB.
+# The total memory budget is shared across imports. These are conservative
 # scratch estimates, not an RSS cap: Pebble, SST writers, staging, GC and the
-# rest of the application need additional headroom. Both require a restart.
+# rest of the application need additional headroom. All require a restart.
 # Memory is bytes; increases above the 2 GiB default must fit within 25% of the
 # smaller of host RAM and Linux cgroup memory limit. Detection failure rejects
 # an increase. For example, 8 workers need at least 8589934592 bytes (8 GiB).
+# Four imports with 8 workers each need at least 34359738368 bytes (32 GiB).
+# Native export admission is independent: 0..8 streams per store. Zero (default)
+# selects GOMAXPROCS/8, bounded to 1..8, reduced to fit the RAM scratch budget.
+# Unknown or small RAM keeps one stream; explicit 1 restores serial export.
+# Queued exports allocate no history until admitted. Per-name history and range
+# limits remain fixed. Increases reserve a conservative 17 GiB per export plus
+# the import memory budget within 25% of available RAM; this plans scratch, not
+# total RSS. Observe RSS/cache headroom under load. Requires a restart.
+store-native-export-concurrency = 0
+store-native-import-concurrency = 1
 store-native-combine-workers = 2
 store-native-combine-memory = 2147483648
 # Background compaction budget. Zero selects CPUs/6 workers, from 4 to 64
@@ -81,6 +92,18 @@ store-native-combine-memory = 2147483648
 # flushes wait behind them and writes stall: fewer workers can raise write
 # throughput at the cost of slower debt reduction.
 store-compaction-workers = 0
+# Store-wide uncached SST block loads, shared by reads, writeout and compaction.
+# 0 uses GOMAXPROCS, clamped to 16..256; explicit values 1..1024 override it.
+# Slots cover disk reads, checksum, decompression and cache insertion.
+# SIGHUP recomputes the default; lowering lets active loads finish.
+# Tune using pebble_block_load_capacity/pebble_block_loads_in_progress and memory.
+store-block-load-concurrency = 0
+# Foreground store reads (render, metadata, digest and history fetch) share this
+# budget. 0 uses 4 * GOMAXPROCS, bounded to 32..1024; range 0..1024.
+# SIGHUP recomputes the automatic budget and resizes without interrupting reads.
+# Each admitted read can pin uncached SST buffers: raising this increases memory
+# pressure. Tune using store_read_capacity/store_reads_in_progress/store_reads_queued.
+store-read-concurrency = 0
 # Aggregate compaction SST output bytes per second: 0 off (default), positive
 # fixed budget, -1 automatic. Reloads on SIGHUP, including waiting writes.
 # Auto learns unpaced for the warm-up (default one hour), then targets headroom
@@ -135,7 +158,8 @@ store-l0-compaction-concurrency = 0
 # store-parallel-table-syncs = 0
 # Flush output table size only (deeper levels keep their sizes). Fewer, larger
 # L0 tables need fewer syncs but overlap more of the other L0 sublevels and of
-# the base level; 64 MiB once stalled writes on the L0 limit. Zero keeps 2 MiB.
+# the base level; 64 MiB once stalled writes on the L0 limit. Zero selects
+# the default: 2 MiB, raised to memtable-size/128 (at most 16 MiB) for exact stores.
 # store-l0-target-file-size = 0
 # Bloom filter bits per key in new tables (10 gives about 1% false positives).
 # Point reads then skip tables that cannot hold the key instead of searching
@@ -184,7 +208,7 @@ store-l0-compaction-concurrency = 0
 # iterator over the metric's keys instead of one lookup per read. Those reads
 # consult bloom filters; prefix walks, like any iterator's, cannot. Requires
 # restart.
-# store-fetch-shared-iterator = false
+# store-fetch-shared-iterator = true
 # Prune v9 sealed groups outside a fetch's time range using existing headers.
 # No format change; old blocks keep the full reader. Skipped payloads are not
 # decompressed or checked by the sealed CRC. Restart required.
@@ -380,6 +404,10 @@ store-max-open-files = 0
 # since the last successful sync; sync delays can extend the interval.
 # Requires restart. Ignored by the files backend.
 store-sync-interval = "1s"
+
+# Proof scopes idle longer than this expire on the next write. Repeated proof-v2
+# requests renew them. 0s disables expiry; changing this requires restart.
+mutation-proof-scope-ttl = "72h"
 # Ready metrics to combine in a shared-store commit (1..8). One retains the
 # normal path. Eight amortizes synchronous WAL commits; benchmark interval-
 # synced workloads before enabling it, as per-key work still dominates.
@@ -687,8 +715,17 @@ remove-empty-file = false
 # visits if scan scheduling overhead outweighs live-input latency. Default on;
 # SIGHUP applies to the next queue rebuild. Persistence and quotas are unchanged.
 writeout-scan-yield = true
-# Limit of in-memory stored points (not metrics)
-max-size = "1M"
+# Limit of in-memory stored points (not metrics). When omitted, startup and
+# SIGHUP derive it from total RAM (or the smaller cgroup limit):
+# floor(floor(total_bytes * memory-share) / bytes_per_point), at least 1 point.
+# An explicit max-size always wins, including 0 for unlimited.
+# max-size = "1M"
+# Fraction of total memory for the estimated write cache, independent of
+# common.memory-budget. Must be > 0 and <= 0.9; default 0.15. Not an RSS cap.
+# memory-share = 0.15
+# Fixed bytes per point for automatic sizing. 0 (default) uses 3.0 at startup,
+# then EstimatedBytes / Size on SIGHUP when at least 1M points are cached.
+# bytes-per-point = 0
 # Optional additional byte budget, using cache_estimated_bytes (0 disables).
 # Includes metric names, compact buffer capacity and input-log tracking. This is
 # an estimate, not an RSS limit; leave room for Go GC, Pebble and native memory.
@@ -956,9 +993,9 @@ auth-jwt-secret-file = ""
 # apply. Requires a secret path. Other initial errors remain fatal. Restart to
 # apply; the default preserves strict startup on missing secrets.
 wait-for-auth-secret = false
-# Native gap copy: store-copy run --engine bulk --bulk-only --bulk-combine
+# Native gap copy: storectl run --engine bulk --bulk-only --bulk-combine
 # --from UNIX_OR_RFC3339 --until UNIX_OR_RFC3339 (exclusive). No daemon option;
-# see tool/store-copy/README.md for archive boundaries and resume scope.
+# see tool/storectl/README.md for archive boundaries and resume scope.
 # Whole-store checkpoint/copy API: /admin/store-copy on this listener, protected
 # by the same JWT header with namespaces=["*"] and ops=["admin"] (or root "*").
 # Requires input-log.enabled; refuses incomplete conversion, tags, expiration
@@ -984,7 +1021,7 @@ replicas = 1
 pprof = ""
 pyroscope = ""
 # Bounds concurrent exports/imports and encoded/decoded import size.
-max_transfers = 0 # auto: max(128, CPUs); store-copy defaults its streams to the smaller of both ends; explicit positive values remain ceilings
+max_transfers = 0 # auto: max(128, CPUs); storectl defaults its streams to the smaller of both ends; explicit positive values remain ceilings
 max_body_bytes = 167772160
 # Archive-anchor maintenance (/v1/maintenance/archive-anchors) is admitted
 # separately from transfers: at most max-maintenance-requests requests at once
@@ -1127,11 +1164,13 @@ trie-index = false
 # Currently only trie-index is supported. (EXPERIMENTAL)
 concurrent-index = false
 
-# Set to larger than 0 to enable realtime indexing of new metrics,
-# The value controls how many new metrics could be buffered at once. Suitable to
-# adjust it higher if there are high number of new metrics being produced.
-# Currently only trie-index is supported. 
-# (EXPERIMENTAL)
+# Set to any positive value to enable realtime indexing (0 disables it).
+# Requires trie-index and concurrent-index. The value is no longer a capacity:
+# pending names grow with available memory and duplicate names coalesce.
+# cache.realtimeIndexPending (Prometheus: cache_realtime_index_pending) reports
+# outstanding names. Bloom filtering is unnecessary and is skipped in this mode. An independent consumer
+# inserts batches during scans; valid names are never dropped on queue overflow.
+# Discovery caches refresh affected namespaces within one second of insertion.
 realtime-index = 0
 
 # Maximum inflight requests allowed in go-carbon. Default is 0 which means no limit.
@@ -1366,7 +1405,8 @@ format = "legacy"
 # and one fdatasync per interval, into preallocated segment files that are
 # recycled once every point in them has been persisted. Each segment records
 # a metric name once and refers to it by a small id afterwards, and encodes
-# each point against the metric's previous point in that segment.
+# each point against the metric's previous point in that segment. If a shard's
+# staging buffer fills, live intake waits for space and requests an early sync.
 #
 # A graceful dump stop (USR2 with [dump] enabled, which is also what
 # systemctl stop sends with KillSignal=USR2) deletes the log after the dump
@@ -1374,7 +1414,8 @@ format = "legacy"
 # dump. If the dump fails or the stop is killed before that, the log stays and
 # the next start replays it. With [dump] disabled, USR2 stops input and syncs
 # the log; the next start replays it. SIGTERM and SIGKILL end the process at
-# once: the next start replays the log, losing at most one sync-interval.
+# once: the next start replays the log. Input since the last successful sync
+# can be lost, including time spent collecting, encoding and writing a cycle.
 #
 # Restart only: SIGHUP refuses a configuration that changes this section, or
 # that raises cache.writeout-max-delay to the running log's max-age.
@@ -1386,7 +1427,7 @@ enabled = false
 # 4.5M points/s; metrics sending less often than a segment lasts cost about
 # 30 bytes per point, since every segment records their names again.
 path = "/var/lib/graphite/input-log/"
-# Group commit period: the most input an unclean exit loses.
+# Group commit period. Input is durable only after its cycle successfully syncs.
 sync-interval = "1s"
 # Preallocated size of each segment file, in bytes (at least 16MB). Each
 # segment records every name it uses once, about 30 bytes per active metric,
@@ -1398,8 +1439,10 @@ sync-interval = "1s"
 segment-size = 4294967296
 # Points still unpersisted after max-age (a write that keeps failing, or a
 # persister that is far behind) are recorded again at the head of the log,
-# so they no longer keep older segments. Bounds the log to about max-age of
-# input. "0s" (default) uses twice cache.writeout-max-delay, at least 30m.
+# so they no longer keep older segments. A batch larger than a shard's staging
+# limit retains its original segments until persistence confirms it; max-age
+# does not bound retention for such a batch. "0s" (default) uses twice
+# cache.writeout-max-delay, at least 30m.
 # It must exceed cache.writeout-max-delay, or points waiting for their
 # writeout are logged twice, and be at least two sync intervals.
 max-age = "0s"

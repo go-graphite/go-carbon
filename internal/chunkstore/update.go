@@ -32,6 +32,23 @@ func (s *Store) UpdateManyMaintained(ctx context.Context, name string, input []P
 }
 
 func (s *Store) updateByNameMaintained(ctx context.Context, name string, input []Point, targetRetention int, maintenance *ContinuationMaintenance) error {
+	return s.updateByNameImportPolicy(ctx, name, input, targetRetention, maintenance, false)
+}
+
+// TryUpdateMany retains UpdateMany's atomic write semantics but asks the caller
+// to retry its unchanged input when an import is publishing this exact name.
+func (s *Store) TryUpdateMany(ctx context.Context, name string, input []Point) error {
+	return s.updateByNameImportPolicy(ctx, name, input, -1, nil, true)
+}
+
+func (s *Store) TryUpdateManyMaintained(ctx context.Context, name string, input []Point, maintenance ContinuationMaintenance) error {
+	return s.updateByNameImportPolicy(ctx, name, input, -1, &maintenance, true)
+}
+
+func (s *Store) updateByNameImportPolicy(ctx context.Context, name string, input []Point, targetRetention int, maintenance *ContinuationMaintenance, retryImport bool) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	if err := s.fileOwnershipError(); err != nil {
 		return err
 	}
@@ -43,23 +60,48 @@ func (s *Store) updateByNameMaintained(ctx context.Context, name string, input [
 		}
 		return ErrNotFound
 	}
+retryLock:
 	timer.Enter(stagetime.LockWait)
-	unlock := s.lockMetricMutation(name)
-	defer unlock()
+	var unlock func()
+	if retryImport {
+		mu := &s.metricMu[s.metricStripe(name)]
+		mu.Lock()
+		if pending := s.importPublishing[s.metricStripe(name)][name]; pending.done != nil {
+			mu.Unlock()
+			if pending.update {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-pending.done:
+				}
+				goto retryLock
+			}
+			return ErrImportPending
+		}
+		s.beginStateMutation(name)
+		unlock = s.mutationUnlock(name, mu.Unlock)
+	} else {
+		unlock = s.lockMetricMutation(name)
+	}
+	defer func() { unlock() }()
+
 	timer.Enter(stagetime.Route)
 	// The metadata cache holds the state the previous mutation committed,
 	// including the continuation keys this update starts by reading.
+	// Reserve only this name before decoding cached state, reading blocks,
+	// propagating, encoding or committing.
+	unlock = s.releaseUpdateStripes([]string{name})
 	state, m := s.lockedState(name)
 	var err error
 	if state == nil {
-		if m, err = s.metadataLockedOrAbsent(name); err != nil {
+		if m, err = metadataFrom(s.db, name); err != nil {
 			return err
 		}
 	}
 	if err := s.checkFileOwnership(m); err != nil {
 		return err
 	}
-	defer timer.Leave()
+	defer timer.Enter(stagetime.Publish)
 	if m.Continuation {
 		err = s.updateContinuationFrom(ctx, m, state, true, input, targetRetention, maintenance)
 	} else {
@@ -82,6 +124,7 @@ func (s *Store) update(ctx context.Context, m Metadata, input []Point, targetRet
 	defer b.Close()
 	w := newChunkWriter(s, m)
 	defer w.release()
+	w.protectFutureSlots = targetRetention >= 0
 	now, err := storageTimestamp(s.now().Unix())
 	if err != nil {
 		return fmt.Errorf("clock timestamp: %w", err)
@@ -176,6 +219,10 @@ func (s *Store) commitUpdateAt(b *pebble.Batch, w *chunkWriter, m Metadata, acti
 	if err := w.commit(b); err != nil {
 		return err
 	}
+	var expiry proofExpiry
+	if err := s.stageMutationHistory(b, m, w.mutationRanges, true, &expiry); err != nil {
+		return err
+	}
 	m.Revision++
 	m.LastUpdate = activity
 	if err := b.Set(revisionKey(m), revisionBytes(m), nil); err != nil {
@@ -184,6 +231,7 @@ func (s *Store) commitUpdateAt(b *pebble.Batch, w *chunkWriter, m Metadata, acti
 	if err := s.commit(b); err != nil {
 		return fmt.Errorf("commit update %s: %w", m.Name, err)
 	}
+	s.recordProofExpiry(expiry)
 	s.installState(nil, m)
 	s.materializations.Add(w.materialized)
 	s.operands.Add(w.operands)

@@ -1,6 +1,7 @@
 package carbonserver
 
 import (
+	"context"
 	"errors"
 	"math"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
+	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/points"
 	protov2 "github.com/go-graphite/protocol/carbonapi_v2_pb"
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
@@ -106,7 +108,7 @@ func (r response) proto3() *protov3.FetchResponse {
 	}
 }
 
-func (listener *CarbonserverListener) fetchSingleMetric(metric string, pathExpression string, fromTime, untilTime int32) (response, error) {
+func (listener *CarbonserverListener) fetchSingleMetric(ctx context.Context, metric string, pathExpression string, fromTime, untilTime int32) (response, error) {
 	// Encode the request fields only for messages that are logged: a With
 	// logger per fetched series is a measurable share of render allocations.
 	log := func(level zapcore.Level, msg string, fields ...zap.Field) {
@@ -118,7 +120,7 @@ func (listener *CarbonserverListener) fetchSingleMetric(metric string, pathExpre
 			}, fields...)...)
 		}
 	}
-	m, err := listener.fetchFromDisk(metric, fromTime, untilTime)
+	m, err := listener.fetchFromDisk(ctx, metric, fromTime, untilTime)
 	switch {
 	case err == nil:
 		// Should never happen, because we have a check for proper archive now
@@ -152,9 +154,9 @@ func (listener *CarbonserverListener) fetchSingleMetric(metric string, pathExpre
 		}
 
 		return resp, nil
-	case errors.Is(err, os.ErrNotExist) && (listener.cacheGetRecentMetrics != nil || listener.realtimeIndex > 0):
+	case (errors.Is(err, os.ErrNotExist) || errors.Is(err, store.ErrNotFound)) && (listener.cacheGetRecentMetrics != nil || listener.realtimeIndex > 0):
 		// No stored series (no Whisper file, or not in the shared store,
-		// which wraps os.ErrNotExist): answer from the cache as the series
+		// including a completed incremental store): answer from cache as the series
 		// created from it would.
 		resp := response{
 			Name:             metric,

@@ -5,6 +5,7 @@ package buckyd
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +69,7 @@ type Config struct {
 	Nodes            []string `toml:"nodes"`
 	// TransferSources lists hosts, besides the ring nodes, that /v1/transfer/pull
 	// may fetch from, e.g. the members of another ring during a resize.
+	// Reloadable with SIGHUP.
 	TransferSources []string `toml:"transfer-sources"`
 	ReadMTime       bool     `toml:"mtime"`
 	Sparse          bool     `toml:"sparse"`
@@ -112,21 +114,25 @@ type ACL struct {
 }
 
 type Service struct {
+	proofEpoch             string // service lifetime: metadata proofs never cross restarts
 	nativeRejectedRequests atomic.Uint64
+	nativePullOnce         sync.Once
+	nativePullAdmission    chan struct{}
+	nativeMu               sync.Mutex
+	nativeSources          map[string]*nativeSourceSession
+	nativeCreating         map[string]time.Time
+	nativeClosing          map[string]*nativeSourceSession
+	nativeSourceStopped    bool
 
-	nativePullOnce      sync.Once
-	nativePullAdmission chan struct{}
-	nativeMu            sync.Mutex
-	nativeSources       map[string]*nativeSourceSession
-
-	config       Config
-	transferDebt atomic.Int64
-	store        *chunkstore.Store
-	whisperIO    *whisperio.Adapter
-	secret       []byte
-	authPending  atomic.Bool // no handler runs until secret is set; readiness scrapes never enter mu
-	server       *http.Server
-	listener     net.Listener
+	config          Config
+	transferSources atomic.Pointer[[]string]
+	transferDebt    atomic.Int64
+	store           *chunkstore.Store
+	whisperIO       *whisperio.Adapter
+	secret          []byte
+	authPending     atomic.Bool // no handler runs until secret is set; readiness scrapes never enter mu
+	server          *http.Server
+	listener        net.Listener
 	// transferActive counts admitted transfers against transferLimit, which
 	// SetMaxTransfers changes live (SIGHUP) without a restart.
 	transferActive, transferLimit atomic.Int64
@@ -137,12 +143,15 @@ type Service struct {
 	serveErr                      chan error
 	nodes                         []Node
 	onChange                      func()
+	onNativeImport                func(string)
+	expirationPolicy              func(string) (string, time.Duration, bool)
 	flushTransfer                 func(context.Context, []string) error
-	finiteCacheFence              chunkstore.FiniteCacheFence
 	pyroscope                     *pyroscope.Profiler
 	pprofServer                   *http.Server
 	pprofListener                 net.Listener
 	pprofErr                      chan error
+	requestContext                context.Context
+	requestCancel                 context.CancelFunc
 	stopped                       bool
 	copyMu                        sync.RWMutex
 	storeCopy                     *storecopy.Manager
@@ -168,9 +177,10 @@ func New(config Config, metricStore *chunkstore.Store) (*Service, error) {
 	if err != nil && !waiting {
 		return nil, err
 	}
-	s := &Service{config: config, store: metricStore, whisperIO: whisperio.New(metricStore), secret: secret, maintenance: make(chan struct{}, config.MaxMaintenanceRequests), nodes: nodes}
+	s := &Service{proofEpoch: rand.Text(), config: config, store: metricStore, whisperIO: whisperio.New(metricStore), secret: secret, maintenance: make(chan struct{}, config.MaxMaintenanceRequests), nodes: nodes}
 	s.SetTransferMaxCompactionDebt(config.TransferMaxCompactionDebt)
 	s.SetMaxTransfers(config.MaxTransfers)
+	s.SetTransferSources(config.TransferSources)
 	s.authPending.Store(waiting)
 	return s, nil
 }
@@ -314,6 +324,7 @@ func (s *Service) Start() error {
 	}
 	s.listener = listener
 	s.stopped = false
+	s.requestContext, s.requestCancel = context.WithCancel(context.Background())
 	s.server = newHTTPServer(bind, s.Handler())
 	if s.config.Pprof != "" {
 		pprofListener, err := net.Listen("tcp", s.config.Pprof)
@@ -383,6 +394,15 @@ func (s *Service) SetOnChange(callback func()) {
 	s.onChange = callback
 }
 
+// SetOnNativeImport installs a callback for each committed name in a successful
+// native or legacy bulk import, including receipt retries. It queues names without
+// waiting for a catalog scan.
+func (s *Service) SetOnNativeImport(callback func(string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onNativeImport = callback
+}
+
 // SetStoreCopy attaches the App-owned checkpoint input boundary before Start.
 func (s *Service) SetStoreCopy(manager *storecopy.Manager) {
 	manager.SetMinimumFreeBytes(s.config.CopyMinFreeBytes)
@@ -432,10 +452,26 @@ func (s *Service) changed() {
 		callback()
 	}
 }
-func (s *Service) Stop() error {
+
+// CancelTransfers rejects new work and cancels admitted requests without waiting.
+// Call before input handoff; Stop later joins handlers before storage closes.
+func (s *Service) CancelTransfers() {
+	s.mu.Lock()
+	s.stopped = true
+	if s.server != nil {
+		s.server.SetKeepAlivesEnabled(false)
+	}
+	if s.requestCancel != nil {
+		s.requestCancel()
+	}
+	s.mu.Unlock()
 	if s.store != nil {
 		s.store.CancelNativeTransfers()
 	}
+}
+
+func (s *Service) Stop() error {
+	s.CancelTransfers()
 	resources := s.takeResources()
 	if resources.server == nil {
 		s.closeNativeSources()
@@ -532,22 +568,26 @@ func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", s.list)
 	mux.HandleFunc("/metrics/", s.metric)
+	mux.HandleFunc(deleteBatchEndpoint, s.deleteBatch)
 	mux.HandleFunc("/hashring", s.hashring)
 	mux.HandleFunc(storecopy.Endpoint, s.copyHandler)
 	mux.HandleFunc(storecopy.Endpoint+"/", s.copyHandler)
 	mux.HandleFunc("/v1/transfer/", s.bulk)
 	mux.HandleFunc("/v1/native/", s.native)
 	mux.HandleFunc("/v1/activity-backfill", s.activityBackfill)
+	mux.HandleFunc("/v1/expiration/evidence", s.expirationEvidence)
 	mux.HandleFunc("/v1/maintenance/archive-anchors", s.archiveAnchors)
-	mux.HandleFunc("/v1/maintenance/finite-point", s.finitePoint)
-	mux.HandleFunc("/v1/maintenance/missing-only", s.missingOnly)
+	mux.HandleFunc("/v1/maintenance/sidecars", s.sidecars)
+	mux.HandleFunc("/v1/maintenance/mutation-proofs", s.mutationProofs)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		phasecpu.Set(phasecpu.Buckyd)
 		defer phasecpu.Set(phasecpu.Other)
 		s.mu.Lock()
 		if s.stopped {
 			s.mu.Unlock()
-			http.Error(w, "buckyd is stopped", http.StatusServiceUnavailable)
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "buckyd is stopping; retry after restart", http.StatusServiceUnavailable)
 			return
 		}
 		// A missing secret must never select the legacy unauthenticated path.
@@ -564,10 +604,31 @@ func (s *Service) Handler() http.Handler {
 			s.secret = secret
 			s.authPending.Store(false)
 		}
+		if s.requestContext == nil {
+			s.requestContext, s.requestCancel = context.WithCancel(context.Background())
+		}
+		serviceCtx := s.requestContext
+		ctx, cancel := context.WithCancel(r.Context())
+		cancelDone := make(chan struct{})
+		stop := context.AfterFunc(serviceCtx, func() {
+			defer close(cancelDone)
+			cancel()
+			// Request cancellation alone cannot unblock an upload's Body.Read or a
+			// blocked socket write. Allow a short window for a retryable error reply.
+			controller := http.NewResponseController(w)
+			_ = controller.SetReadDeadline(time.Now())
+			_ = controller.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+		})
 		s.handlers.Add(1)
 		s.mu.Unlock()
 		defer s.handlers.Done()
-		mux.ServeHTTP(w, r)
+		defer cancel()
+		defer func() {
+			if !stop() {
+				<-cancelDone
+			}
+		}()
+		mux.ServeHTTP(&restartResponse{ResponseWriter: w, ctx: serviceCtx}, r.WithContext(ctx))
 	})
 }
 
@@ -585,6 +646,11 @@ func (s *Service) allowed(metric, op string, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	return claims.allows(metric, op)
+}
+
+// allows checks one metric against already verified claims.
+func (claims *ACL) allows(metric, op string) error {
 	ns := false
 	for _, pattern := range claims.Namespaces {
 		match, e := filepath.Match(pattern, metric)
@@ -660,13 +726,26 @@ func stat(m chunkstore.Metadata) MetricData {
 }
 func writeError(w http.ResponseWriter, err error, status int) { http.Error(w, err.Error(), status) }
 
+func bodyErrorStatus(err error) int {
+	var limit *http.MaxBytesError
+	if errors.As(err, &limit) || errors.Is(err, chunkstore.ErrTransferLimit) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
+}
+
 func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" && r.Method != "POST" {
-		writeError(w, errors.New("bad request method"), 400)
+		writeError(w, errors.New("bad request method"), http.StatusMethodNotAllowed)
 		return
 	}
 	if err := s.allowedRoot("read", r); err != nil {
 		writeError(w, err, 403)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, s.config.MaxBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		writeError(w, err, bodyErrorStatus(err))
 		return
 	}
 	filter, err := listFilter(r)
@@ -754,7 +833,7 @@ func (s *Service) metric(w http.ResponseWriter, r *http.Request) {
 	}
 	op := map[string]string{"HEAD": "read", "GET": "read", "POST": "update", "PUT": "replace", "DELETE": "delete"}[r.Method]
 	if op == "" {
-		writeError(w, errors.New("bad request method"), 400)
+		writeError(w, errors.New("bad request method"), http.StatusMethodNotAllowed)
 		return
 	}
 	if err := s.allowed(name, op, r); err != nil {
@@ -944,8 +1023,14 @@ func (s *Service) receiveFile(w http.ResponseWriter, r *http.Request) (string, f
 		return "", nil, false
 	}
 	n, copyErr := io.Copy(file, io.LimitReader(reader, s.config.MaxBodyBytes+1))
-	if copyErr != nil || n > s.config.MaxBodyBytes {
-		writeError(w, errors.New("request body exceeds limit or is invalid"), 400)
+	var limit *http.MaxBytesError
+	if n > s.config.MaxBodyBytes || errors.As(copyErr, &limit) {
+		writeError(w, errors.New("request body exceeds limit"), http.StatusRequestEntityTooLarge)
+		cleanup()
+		return "", nil, false
+	}
+	if copyErr != nil {
+		writeError(w, copyErr, http.StatusBadRequest)
 		cleanup()
 		return "", nil, false
 	}
@@ -1071,8 +1156,11 @@ func (s *Service) validateOffloadResponse(response *http.Response) (MetricData, 
 	if err := json.Unmarshal([]byte(response.Header.Get("X-Metric-Stat")), &remote); err != nil {
 		return MetricData{}, http.StatusBadGateway, errors.New("offload source missing metric stat")
 	}
-	if remote.Size < 0 || remote.Size > s.config.MaxBodyBytes {
-		return MetricData{}, http.StatusBadRequest, errors.New("offload source exceeds body limit")
+	if remote.Size < 0 {
+		return MetricData{}, http.StatusBadGateway, errors.New("offload source has a negative size")
+	}
+	if remote.Size > s.config.MaxBodyBytes {
+		return MetricData{}, http.StatusRequestEntityTooLarge, errors.New("offload source exceeds body limit")
 	}
 	return remote, http.StatusOK, nil
 }
@@ -1091,7 +1179,12 @@ func (s *Service) offloadFile(w http.ResponseWriter, response *http.Response, re
 	cleanup := func() { _ = file.Close(); _ = os.Remove(path) }
 	n, err := io.Copy(file, io.LimitReader(reader, s.config.MaxBodyBytes+1))
 	closeErr := file.Close()
-	if err != nil || closeErr != nil || n != remote.Size || n > s.config.MaxBodyBytes {
+	if n > s.config.MaxBodyBytes {
+		cleanup()
+		writeError(w, errors.New("offload body exceeds limit"), http.StatusRequestEntityTooLarge)
+		return "", nil, false
+	}
+	if err != nil || closeErr != nil || n != remote.Size {
 		cleanup()
 		writeError(w, errors.New("offload body does not match metric stat"), http.StatusBadRequest)
 		return "", nil, false
@@ -1147,7 +1240,7 @@ func (s *Service) delete(w http.ResponseWriter, r *http.Request, name string) {
 }
 func (s *Service) hashring(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" {
-		writeError(w, errors.New("bad request method"), 400)
+		writeError(w, errors.New("bad request method"), http.StatusMethodNotAllowed)
 		return
 	}
 	// Keep discovery unauthenticated for compatibility with standalone buckyd.
@@ -1164,4 +1257,37 @@ func (s *Service) hashring(w http.ResponseWriter, r *http.Request) {
 // through the app's existing persister before exporting committed raw bytes.
 func (s *Service) SetTransferFlush(flush func(context.Context, []string) error) {
 	s.flushTransfer = flush
+}
+
+// Preserve streaming and ResponseController support. Once a stream has started,
+// cancellation cuts it short; before headers, return an explicit retryable status.
+type restartResponse struct {
+	http.ResponseWriter
+	ctx   context.Context
+	wrote bool
+}
+
+func (w *restartResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *restartResponse) WriteHeader(code int) {
+	if w.wrote {
+		return
+	}
+	w.wrote = true
+	if w.ctx.Err() != nil {
+		code = http.StatusServiceUnavailable
+		w.Header().Set("Retry-After", "1")
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+func (w *restartResponse) Write(p []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+func (w *restartResponse) Flush() {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
 }

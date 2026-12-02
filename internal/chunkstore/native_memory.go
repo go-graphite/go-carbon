@@ -3,6 +3,7 @@ package chunkstore
 import (
 	"context"
 	"fmt"
+	"runtime"
 
 	"github.com/cockroachdb/pebble"
 )
@@ -13,7 +14,9 @@ import (
 // oversized legacy metadata fails closed rather than allocating without a limit.
 const (
 	// NativeMaxRangeNames bounds range metadata independently of history size.
-	NativeMaxRangeNames       = 4096
+	NativeMaxRangeNames = 4096
+	// NativeMaxRangeNameBytes bounds the sum of name bytes before import/export.
+	NativeMaxRangeNameBytes   = 1 << 20
 	nativeRangeMetadataBytes  = 16 << 20
 	nativeMetricBytes         = 128 << 20
 	nativeMetricPoints        = 32 << 20
@@ -26,9 +29,56 @@ const (
 )
 
 const (
-	DefaultNativeCombineWorkers = 2
-	DefaultNativeCombineMemory  = nativeCombineMemory
+	DefaultNativeImportConcurrency = 1
+	DefaultNativeExportConcurrency = 0
+	// Conservative planning charge for decoded points, source/output buffers,
+	// range metadata and iterators at the existing per-name limits. This is
+	// additional to import scratch and the store/cache baseline, not an RSS cap.
+	NativeExportMemoryPerStream int64 = 17 << 30
+	DefaultNativeCombineWorkers       = 2
+	DefaultNativeCombineMemory        = nativeCombineMemory
 )
+
+// ValidateNativeExportConcurrency bounds independent export scratch allocations.
+func ValidateNativeExportConcurrency(exports int) error {
+	if exports < 0 || exports > 8 {
+		return fmt.Errorf("native export concurrency must be 0..8")
+	}
+	return nil
+}
+
+// AutoNativeExportConcurrency scales independent export work with CPU capacity.
+// Keep the existing maximum scratch bound; the application also budgets RAM.
+func AutoNativeExportConcurrency() int {
+	return min(8, max(1, runtime.GOMAXPROCS(0)/8))
+}
+
+// NativeExportConcurrency is fixed at Open. Waiting exporters are admitted
+// before allocating range metadata, iterators or materialized history.
+func (s *Store) NativeExportConcurrency() int {
+	if s.nativeExportConcurrency == 0 {
+		return AutoNativeExportConcurrency()
+	}
+	return s.nativeExportConcurrency
+}
+
+// ValidateNativeImportBudget partitions one store-wide scratch allowance across
+// all admitted imports. Increasing admission must not multiply that allowance.
+func ValidateNativeImportBudget(imports, workers int, memory int64) error {
+	if imports < 1 || imports > 8 {
+		return fmt.Errorf("native import concurrency must be 1..8")
+	}
+	return ValidateNativeCombineBudget(workers, memory/int64(imports))
+}
+
+// NativeImportConcurrency is fixed at Open; Buckyd uses the same admission cap
+// before opening a donor so queued requests do not retain export responses.
+func (s *Store) NativeImportConcurrency() int {
+	if s.nativeImportConcurrency == 0 {
+		return DefaultNativeImportConcurrency
+	}
+	return s.nativeImportConcurrency
+}
 
 // ValidateNativeCombineBudget keeps at least the original 1 GiB allowance per
 // worker. The application additionally caps increases against available RAM.
@@ -58,7 +108,7 @@ func ValidateNativeNames(names []string) error {
 	var size int
 	for _, name := range names {
 		size += len(name)
-		if size > 1<<20 {
+		if size > NativeMaxRangeNameBytes {
 			return fmt.Errorf("native range names exceed 1 MiB: %w", ErrTransferLimit)
 		}
 	}
@@ -68,8 +118,8 @@ func ValidateNativeNames(names []string) error {
 func (s *Store) initNativeContext() {
 	s.nativeContextOnce.Do(func() {
 		s.nativeContext, s.nativeCancel = context.WithCancel(context.Background())
-		s.nativeAdmission = make(chan struct{}, 1)
-		s.nativeExportAdmission = make(chan struct{}, 1)
+		s.nativeAdmission = make(chan struct{}, s.NativeImportConcurrency())
+		s.nativeExportAdmission = make(chan struct{}, s.NativeExportConcurrency())
 	})
 }
 
@@ -114,7 +164,9 @@ func nativeMetadataSize(c MetricConfig) int64 {
 	return int64(512 + 2*len(c.Name) + 32*len(c.Retentions))
 }
 
-// NativeSkip records a name left uncopied by size admission. Sizes are measured
+// NativeSkip records a name left uncopied by admission, a pending target
+// creation fence, or a window conflict.
+// For size admission, sizes are measured
 // without decoding history. DeferredCount includes these ordinals; they must
 // never be mistaken for completed work or sent to the metric fallback silently.
 type NativeSkip struct {

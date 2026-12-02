@@ -44,6 +44,16 @@ func (s *pausedReadHandoffStore) UpdateManyMaintained(ctx context.Context, name 
 	return s.update(func() error { return s.Store.UpdateManyMaintained(ctx, name, input, maintenance) })
 }
 
+// Override retryable writes too: embedding Store otherwise promotes these
+// methods and lets the persister bypass the held-commit test boundary.
+func (s *pausedReadHandoffStore) TryUpdateMany(ctx context.Context, name string, input []store.Point) error {
+	return s.update(func() error { return s.Store.TryUpdateMany(ctx, name, input) })
+}
+
+func (s *pausedReadHandoffStore) TryUpdateManyMaintained(ctx context.Context, name string, input []store.Point, maintenance store.ContinuationMaintenance) error {
+	return s.update(func() error { return s.Store.TryUpdateManyMaintained(ctx, name, input, maintenance) })
+}
+
 // A slow commit must not prevent reads of accepted in-flight points. Compare
 // the actual public-read implementation against its pre-write result, including
 // an incoming correction after PopNotConfirmed and the failed-write requeue.
@@ -112,7 +122,7 @@ func checkReadDuringSlowSharedCommit(t *testing.T, phase string, maintained bool
 	addBatch := func() { c.Add(&points.Points{Metric: metric, Data: append([]points.Point(nil), input...)}) }
 	addBatch()
 	c.Add(points.OnePoint(metric, 66, now-10))
-	golden, err := listener.fetchSingleMetric(metric, "", int32(now-20), int32(now))
+	golden, err := listener.fetchSingleMetric(context.Background(), metric, "", int32(now-20), int32(now))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +168,7 @@ func checkReadDuringSlowSharedCommit(t *testing.T, phase string, maintained bool
 	}
 	read := make(chan readResult, 1)
 	go func() {
-		r, e := listener.fetchSingleMetric(metric, "", int32(now-20), int32(now))
+		r, e := listener.fetchSingleMetric(context.Background(), metric, "", int32(now-20), int32(now))
 		read <- readResult{r, e}
 	}()
 	select {
@@ -180,7 +190,7 @@ func checkReadDuringSlowSharedCommit(t *testing.T, phase string, maintained bool
 	case <-time.After(3 * time.Second):
 		t.Fatal("cache handoff did not finish")
 	}
-	after, err := listener.fetchSingleMetric(metric, "", int32(now-20), int32(now))
+	after, err := listener.fetchSingleMetric(context.Background(), metric, "", int32(now-20), int32(now))
 	if err != nil {
 		t.Fatal(err)
 	}

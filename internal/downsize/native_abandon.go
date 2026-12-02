@@ -10,12 +10,14 @@ import (
 	"net/http"
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
+
+	"github.com/go-graphite/go-carbon/internal/storehttp"
 )
 
 // Explicit reconciliation command: no donor, import, replan or journal rewrite.
 // The old identity is never recycled; a later copy needs a fresh reviewed plan.
 func nativeAbandonMain(ctx context.Context, args []string, out io.Writer) error {
-	flags := flag.NewFlagSet("store-copy native-abandon", flag.ContinueOnError)
+	flags := flag.NewFlagSet("storectl native-abandon", flag.ContinueOnError)
 	target := flags.String("target", "", "target Buckyd origin")
 	identity := flags.String("identity", "", "exact legacy native combine identity (64 hex characters)")
 	token := flags.String("token-env", "BUCKYD_TOKEN", "root read/update JWT environment variable")
@@ -36,7 +38,7 @@ func nativeAbandonMain(ctx context.Context, args []string, out io.Writer) error 
 	if !*apply {
 		return json.NewEncoder(out).Encode(map[string]any{"target": endpoint, "identity": *identity, "apply": false, "action": "abandon native combine without publishing"})
 	}
-	client := &http.Client{Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Transport: storehttp.NewTransport(&http.Transport{}), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
 	m := &mover{options: options{tokenEnv: *token}, client: client}
 	var receipt chunkstore.NativeAbandonReceipt

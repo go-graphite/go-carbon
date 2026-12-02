@@ -44,22 +44,16 @@ func (l *CarbonserverListener) updateMappedMetricStoreIndex(db *store.Store, pre
 	}
 	if rebuild {
 		defer l.observeMetricStoreIndexRebuild()()
+		// Catalogue sorting and snapshot I/O must not stop live notifications.
+		l.metricStoreIndexMu.Unlock()
 		next, err := l.loadMappedMetricStoreCatalog(db)
+		l.metricStoreIndexMu.Lock()
 		if err != nil {
 			return err
 		}
 		if previous != nil && previous.trieIdx != nil {
-			next.trieIdx.throughputs = previous.trieIdx.throughputs
-			if l.cacheGet != nil {
-				old := previous.trieIdx
-				names, nodes, _, _, _ := old.allMetricsNodeMutable(old.root, '.', "", int(^uint(0)>>1), false)
-				for i, name := range names {
-					if len(l.cacheGet(name)) != 0 {
-						if err := next.trieIdx.copyOverlayMetric(name, nodes[i]); err != nil {
-							return errors.Join(err, next.trieIdx.snapshot.close())
-						}
-					}
-				}
+			if err := l.mergeRealtimeOverlayLocked(previous.trieIdx, next.trieIdx); err != nil {
+				return errors.Join(err, next.trieIdx.snapshot.close())
 			}
 		}
 		if previous != nil && l.internalStatsDir != "" {
@@ -151,7 +145,7 @@ func (l *CarbonserverListener) loadMappedMetricStoreCatalog(db *store.Store) (_ 
 		return nil, err
 	}
 	defer cache.Abort()
-	writer, err := newIndexSnapshotWriter(l.fileListCache, l.whisperData)
+	writer, err := newIndexSnapshotWriter(l.fileListCache, l.storageFilesystemPath())
 	if err != nil {
 		return nil, err
 	}
@@ -178,13 +172,13 @@ func (l *CarbonserverListener) loadMappedMetricStoreCatalog(db *store.Store) (_ 
 	if err := writer.finish(); err != nil {
 		return nil, err
 	}
-	snapshot, err := openIndexSnapshot(l.fileListCache, l.whisperData)
+	snapshot, err := openIndexSnapshot(l.fileListCache, l.storageFilesystemPath())
 	if err != nil {
 		return nil, err
 	}
 	index.trieIdx = newTrie(".wsp", l.maxCreatesPerSecond, l.estimateSize)
 	index.trieIdx.snapshot = snapshot
-	if err := metricStoreFilesystemStats(l.whisperData, &index.freeSpace, &index.totalSpace); err != nil {
+	if err := metricStoreFilesystemStats(l.storageFilesystemPath(), &index.freeSpace, &index.totalSpace); err != nil {
 		return nil, errors.Join(err, snapshot.close())
 	}
 	l.prewarmNamespaceHashes(snapshot)

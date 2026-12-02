@@ -133,6 +133,10 @@ func (c *autoUpdateController) step(now time.Time, s cache.WriteoutState, floor,
 }
 
 type autoUpdateRate struct {
+	replayDemand            restartLiveDemand
+	replayRate              float64
+	liveDemand              restartLiveDemand
+	liveRate                atomic.Uint64 // float64 bits, shared with restart CPU observer
 	snapshot                cache.WriteoutState
 	mu                      sync.Mutex
 	controller              autoUpdateController
@@ -204,9 +208,27 @@ func (p *Whisper) autoUpdateState(state func() cache.WriteoutState) cache.Writeo
 // Caller holds autoUpdate.mu. Also used before publishing a new rate mode.
 func (p *Whisper) sampleAutoUpdateRateLocked(s cache.WriteoutState) {
 	a := &p.autoUpdate
+	p.sampleRestartLiveDemandLocked(time.Now(), s)
 	a.snapshot = s
 	a.draining.Store(s.Draining)
-	a.ordinary = a.controller.step(time.Now(), s, a.floor, a.ceiling)
+	// Live arrivals and capture replay are continuing input, even after restart
+	// CPU admission and checkpoint recovery have finished. Names/max-delay
+	// demand can be much smaller than the rate
+	// needed to persist the points already being admitted. Fund that demand
+	// from confirmed batch sizes, with catch-up headroom, within auto-max.
+	replay := s
+	replay.LivePoints = s.ReplayPoints
+	shared, original := p.WriteStats()
+	a.replayRate = a.replayDemand.step(time.Now(), replay, shared.Points+original.Points, shared.Updates+original.Updates) * (1.2 / autoUpdateMargin)
+	liveRate := p.restartLiveRate()
+	floor := max(a.floor, int(math.Ceil(min(max(liveRate, a.replayRate), float64(int(^uint(0)>>1)/2)))))
+	if a.ceiling > 0 {
+		floor = min(floor, a.ceiling)
+	}
+	a.ordinary = a.controller.step(time.Now(), s, floor, a.ceiling)
+	if a.replayRate > max(float64(a.floor), liveRate) && a.controller.reason == "floor" {
+		a.controller.reason = "recovery"
+	}
 	p.capacityLimitLocked(s)
 	p.applyAutoUpdateRateLocked()
 }

@@ -14,16 +14,23 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	hashing "github.com/go-graphite/go-carbon/internal/downsize/buckyhash"
+
+	"github.com/go-graphite/go-carbon/internal/storehttp"
 )
 
 // nativeRangeNames caps every native range at the receiver limit; tests lower it.
 var nativeRangeNames = int64(chunkstore.NativeMaxRangeNames)
 
+// Cleanup is best effort: native intents and receipts, rather than source-pin
+// release, protect resume. Keep remote cleanup inside the CLI stop budget.
+const stopCleanupTimeout = 2 * time.Second
+
 type nativeController struct {
 	*mover
-	mu       sync.Mutex
-	sessions map[string]*nativeRemoteSession
-	issued   atomic.Int64
+	mu              sync.Mutex
+	sessions        map[string]*nativeRemoteSession
+	issued          atomic.Int64
+	committedWindow bool
 }
 
 func runNative(ctx context.Context, o options) error {
@@ -40,7 +47,7 @@ func runNative(ctx context.Context, o options) error {
 	if err := resolveNativeWindow(&o, p); err != nil {
 		return err
 	}
-	if o.nativeWindow != nil && !o.bulkOnly {
+	if o.nativeWindow != nil && (!o.bulkOnly || o.mergeSession != "") {
 		return errors.New("windowed plans require --bulk-only; metric fallback cannot preserve a time window")
 	}
 	if len(p.Whole) > 0 {
@@ -66,6 +73,9 @@ func runNative(ctx context.Context, o options) error {
 	if o.nativeWindow != nil {
 		journalPlan += fmt.Sprintf(":window=%d,%d", o.nativeWindow.From, o.nativeWindow.Until)
 	}
+	if o.mergeSession != "" {
+		journalPlan += ":merge=" + o.mergeSession
+	}
 	j, err := openJournal(o.state, journalPlan)
 	if err != nil {
 		return err
@@ -85,7 +95,7 @@ func runNative(ctx context.Context, o options) error {
 			return errors.New("--deferred-range must identify an acknowledged native journal range")
 		}
 	}
-	client := &http.Client{Transport: &http.Transport{MaxIdleConns: runtime.NumCPU() * 4, MaxIdleConnsPerHost: runtime.NumCPU() * 2}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Transport: storehttp.NewTransport(&http.Transport{MaxIdleConns: runtime.NumCPU() * 4, MaxIdleConnsPerHost: runtime.NumCPU() * 2}), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
 	m := &mover{options: o, planData: p, journal: j, client: client}
 	c := &nativeController{mover: m, sessions: make(map[string]*nativeRemoteSession)}
@@ -105,6 +115,7 @@ func runNative(ctx context.Context, o options) error {
 			NativeExactCombine                    bool
 			NativeTimeWindow                      bool
 			NativeDeferredCombine                 bool
+			NativePinnedMerge                     bool
 			CPULimit                              int
 			Node                                  string
 		}
@@ -116,6 +127,9 @@ func runNative(ctx context.Context, o options) error {
 		}
 		if o.nativeWindow != nil && !capability.NativeTimeWindow {
 			return fmt.Errorf("native time-window build required on %s", host)
+		}
+		if o.mergeSession != "" && !capability.NativePinnedMerge {
+			return fmt.Errorf("pinned merge build required on %s; upgrade hosts before copying", host)
 		}
 		if o.bulkCombine && targets[host] && !capability.NativeExactCombine {
 			return fmt.Errorf("native exact combine build required on %s", host)
@@ -155,39 +169,8 @@ func runNative(ctx context.Context, o options) error {
 	if workers == 0 {
 		workers = runtime.NumCPU()
 	}
-	event("native_operation", map[string]any{"plan_id": p.PlanID, "operation": j.operation, "state": o.state, "workers": workers, "hardware_sized": o.streams == 0})
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	jobs := make(chan route)
-	var wg sync.WaitGroup
-	var first error
-	var once sync.Once
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for r := range jobs {
-				if err := c.route(ctx, r); err != nil {
-					once.Do(func() { first = err; cancel() })
-					return
-				}
-			}
-		}()
-	}
-enqueue:
-	for _, r := range p.Streams {
-		select {
-		case jobs <- r:
-		case <-ctx.Done():
-			break enqueue
-		}
-	}
-	close(jobs)
-	wg.Wait()
-	if first != nil {
-		return first
-	}
-	if err := ctx.Err(); err != nil {
+	event("native_operation", map[string]any{"plan_id": p.PlanID, "operation": j.operation, "state": o.state, "workers": workers, "hardware_sized": o.streams == 0, "source_barrier": o.nativeSourceBarrier})
+	if err := runNativeRoutes(ctx, p.Streams, workers, o.nativeSourceBarrier, c.route); err != nil {
 		return err
 	}
 	var deferred int64
@@ -216,8 +199,20 @@ enqueue:
 }
 
 type nativeRemoteSession struct {
-	mu sync.Mutex
-	id string
+	mu    sync.Mutex
+	id    string
+	ready bool
+}
+
+// These fsynced rows survive successful range completion and controller restarts.
+// Backfill uses the earliest boundary for each donor and also covers cache/late
+// points; SnapshotStartedAt is not an event-time lower bound.
+type nativeSourceCheckpoint struct {
+	ID, Source, MergeSession            string
+	SnapshotStartedAt, SnapshotPinnedAt time.Time
+	BackfillFromUnix                    int64
+	BackfillFullRetention               bool
+	CommittedWindow                     bool
 }
 
 func (c *nativeController) session(ctx context.Context, source string) (string, error) {
@@ -231,16 +226,41 @@ func (c *nativeController) session(ctx context.Context, source string) (string, 
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if entry.id != "" {
+		if !entry.ready {
+			return "", errors.New("native source snapshot boundary is not durable")
+		}
 		return entry.id, nil
 	}
-	var response struct{ ID string }
-	if _, err := c.requestOnce(ctx, source, "/v1/native/source", struct{}{}, &response); err != nil {
+	var response nativeSourceCheckpoint
+	if _, err := c.requestOnce(ctx, source, "/v1/native/source", struct {
+		MergeSession    string
+		CommittedWindow bool `json:",omitempty"`
+	}{c.mergeSession, c.committedWindow}, &response); err != nil {
 		return "", err
 	}
 	if len(response.ID) != 32 {
 		return "", errors.New("invalid native source session")
 	}
+	if c.committedWindow && !response.CommittedWindow {
+		// Close even an unsupported pin rather than retaining it on failure.
+		entry.id, entry.ready = response.ID, false
+		return "", errors.New("source does not support committed historical window snapshots")
+	}
 	entry.id = response.ID
+	if c.mergeSession != "" {
+		if response.MergeSession != c.mergeSession || response.SnapshotStartedAt.IsZero() || response.SnapshotPinnedAt.Before(response.SnapshotStartedAt) || response.BackfillFromUnix != 0 || !response.BackfillFullRetention {
+			return "", errors.New("invalid pinned merge snapshot boundary")
+		}
+		response.Source = source
+		c.stateMu.Lock()
+		err := c.journal.appendRow(journalRow{Operation: c.journal.operation, Plan: c.journal.plan, NativeSource: &response})
+		c.stateMu.Unlock()
+		if err != nil {
+			return "", err
+		}
+		event("native_merge_snapshot", map[string]any{"boundary": response, "state": c.state})
+	}
+	entry.ready = true
 	return response.ID, nil
 }
 func (c *nativeController) release() {
@@ -248,7 +268,7 @@ func (c *nativeController) release() {
 	sessions := c.sessions
 	c.sessions = make(map[string]*nativeRemoteSession)
 	c.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), stopCleanupTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
 	for source, entry := range sessions {
@@ -372,7 +392,7 @@ func (c *nativeController) route(ctx context.Context, r route) error {
 	return nil
 }
 func (c *nativeController) executeRange(ctx context.Context, t task, names []string) error {
-	request := chunkstore.NativeRange{Operation: c.journal.operation, Plan: c.planData.PlanID, Stream: t.Stream, Source: t.Source, Start: t.Start, End: t.End, Names: names, Combine: c.bulkCombine, Window: c.nativeWindow}
+	request := chunkstore.NativeRange{Operation: c.journal.operation, Plan: c.planData.PlanID, Stream: t.Stream, Source: t.Source, Start: t.Start, End: t.End, Names: names, Combine: c.bulkCombine, Window: c.nativeWindow, MergeSession: c.mergeSession}
 	if t.Native != nil && t.Native.Intent {
 		request.Combine = t.Native.Combine
 	}
@@ -397,6 +417,7 @@ func (c *nativeController) executeRange(ctx context.Context, t task, names []str
 		return err
 	}
 	var receipt chunkstore.NativeReceipt
+	transferStarted := time.Now()
 	event("native_transfer", map[string]any{"source": t.Source, "target": t.Target, "stream": t.Stream, "start": t.Start, "end": t.End})
 	if _, err := c.requestOnce(ctx, t.Target, "/v1/native/pull", struct {
 		Range   chunkstore.NativeRange
@@ -428,7 +449,7 @@ func (c *nativeController) executeRange(ctx context.Context, t task, names []str
 	for _, skip := range receipt.Skipped {
 		nativeSkipEvent(receipt.Identity, skip)
 	}
-	event("native_verified", map[string]any{"stream": t.Stream, "start": t.Start, "end": t.End, "bytes": receipt.Bytes, "copied_names": receipt.CopiedCount, "deferred_names": receipt.DeferredCount, "receipt": receipt.Identity, "window": c.nativeWindow, "boundary_skipped": receipt.WindowSkipped})
+	event("native_verified", map[string]any{"seconds": time.Since(transferStarted).Seconds(), "stream": t.Stream, "start": t.Start, "end": t.End, "bytes": receipt.Bytes, "copied_names": receipt.CopiedCount, "deferred_names": receipt.DeferredCount, "receipt": receipt.Identity, "window": c.nativeWindow, "boundary_skipped": receipt.WindowSkipped})
 	return nil
 }
 

@@ -23,6 +23,15 @@ import (
 // blocks. It deliberately preserves buffers, main/OOO precedence and physical
 // block ownership, which a flattened archive snapshot cannot reconstruct.
 type ContinuationCodec struct {
+	// keepReferenceRetirementReads retains repeated alias probes as a test oracle.
+	keepReferenceRetirementReads bool
+	// keepDenseSumReads retains the canonical window reader as a test oracle.
+	keepDenseSumReads bool
+	// keepSnapshotReadAllocations retains the previous reader as a test oracle.
+	keepSnapshotReadAllocations bool
+	// DigestSettle is retained for source compatibility. Digest cache validity
+	// follows revision fences and write invalidation, regardless of point age.
+	DigestSettle time.Duration
 	// RangeReadsEnabled prunes sealed groups using their existing time headers during
 	// Fetch. Skipped payloads are not decompressed or checked by the sealed CRC.
 	// Writes and verification retain complete decoding. Irregular timestamps
@@ -50,6 +59,8 @@ type ContinuationCodec struct {
 	// keepTailReads retains the previous read-per-propagation path as an
 	// oracle for tests and benchmarks.
 	keepTailReads bool
+	// keepClassicSnapshotReads retains the Whisper byte reader as a test oracle.
+	keepClassicSnapshotReads bool
 }
 
 // foldsImportedSidecars is disabled only by legacy-oracle tests.
@@ -635,7 +646,7 @@ var invalidContinuationPoints atomic.Uint64
 func InvalidContinuationPoints() uint64 { return invalidContinuationPoints.Load() }
 
 func (c *ContinuationCodec) Update(ctx context.Context, kv store.ContinuationIO, m store.Metadata, input []store.Point, retention int, clock func() time.Time, maintenance *store.ContinuationMaintenance) error {
-	return c.updateReanchoring(ctx, kv, m, input, retention, clock, maintenance)
+	return c.updateWithMutationProof(ctx, kv, m, input, retention, clock, maintenance)
 }
 
 // updateAttempt leaves compressed writes on their existing path. Classic writes
@@ -647,7 +658,10 @@ func (c *ContinuationCodec) updateAttempt(ctx context.Context, kv store.Continua
 	}
 	base := kv
 	var buffer *continuationPointBuffer
-	coalesce := coalescePointWrites && len(m.Retentions) > 1 && len(input) >= 2*(m.Retentions[1].Step/m.Retentions[0].Step)
+	// Even a batch shorter than one rollup interval can repeatedly update the
+	// same 128-point group. Flushing each intermediate value multiplies encode
+	// and commit work precisely when writeout batches are small.
+	coalesce := coalescePointWrites && len(m.Retentions) > 1 && len(input) > 1
 	if coalesce || !c.keepTailReads {
 		buffer = &continuationPointBuffer{ContinuationIO: kv, cacheReads: !c.keepTailReads, writeThrough: !coalesce}
 		kv = buffer
@@ -657,6 +671,8 @@ func (c *ContinuationCodec) updateAttempt(ctx context.Context, kv store.Continua
 	fs := newContinuationFiles(kv, false).withClock(clock)
 	fs.reuseBlockKeys = c.ReuseBlockKeys
 	fs.guardClassicWrites = true
+	fs.protectFutureSlots = retention >= 0
+	fs.reuseReferenceRetirements = !c.keepReferenceRetirementReads
 	// Whisper replaces propagation errors with a recovered panic string.
 	// Keep the typed conflict on this private filesystem so coarse-archive
 	// collisions take the same repair path without changing vendored code.
@@ -680,6 +696,7 @@ func (c *ContinuationCodec) updateAttempt(ctx context.Context, kv store.Continua
 	if !w.IsCompressed() {
 		*attempt = newContinuationOverlay(base)
 		if buffer != nil {
+			buffer.editDirty = true
 			buffer.ContinuationIO = *attempt
 		} else {
 			fs.kv, fs.prober = *attempt, *attempt
@@ -783,7 +800,22 @@ func compactContinuation(w *whisper.Whisper, fs *continuationFiles, policy *stor
 	return err
 }
 
-func (c *ContinuationCodec) Fetch(ctx context.Context, kv store.ContinuationIO, m store.Metadata, from, until int, clock func() time.Time) (*store.Series, error) {
+func (c *ContinuationCodec) Fetch(ctx context.Context, kv store.ContinuationIO, m store.Metadata, from, until int, clock func() time.Time) (result *store.Series, err error) {
+	// Classic Whisper turns a base-interval read error into a string panic.
+	// A render may be canceled after the initial context check or file open.
+	// Translate only that cancellation panic; preserve every other panic,
+	// including an unrelated read failure racing with cancellation.
+	defer func() {
+		if value := recover(); value != nil {
+			cause := ctx.Err()
+			message, ok := value.(string)
+			if cause != nil && ok && message == "Failed to read baseInterval: "+cause.Error() {
+				result, err = nil, cause
+				return
+			}
+			panic(value)
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -794,6 +826,9 @@ func (c *ContinuationCodec) Fetch(ctx context.Context, kv store.ContinuationIO, 
 		return nil, err
 	}
 	defer w.Close()
+	if !w.IsCompressed() {
+		return fetchClassic(ctx, w, m, int(clock().Unix()), from, until)
+	}
 	series, err := w.Fetch(from, until)
 	if err != nil || series == nil {
 		return nil, err
@@ -802,6 +837,10 @@ func (c *ContinuationCodec) Fetch(ctx context.Context, kv store.ContinuationIO, 
 }
 
 func (c *ContinuationCodec) Snapshot(ctx context.Context, kv store.ContinuationIO, m store.Metadata, clock func() time.Time) (store.Snapshot, error) {
+	return c.snapshot(ctx, kv, m, clock, nil)
+}
+
+func (c *ContinuationCodec) snapshot(ctx context.Context, kv store.ContinuationIO, m store.Metadata, clock func() time.Time, scratch *snapshotScratch) (store.Snapshot, error) {
 	// A private overlay permits canonical OOO folding for the transfer API.
 	// Ordinary Fetch never folds or mutates its database snapshot.
 	overlay := newContinuationOverlay(kv)
@@ -811,15 +850,27 @@ func (c *ContinuationCodec) Snapshot(ctx context.Context, kv store.ContinuationI
 		return store.Snapshot{}, err
 	}
 	defer w.Close()
+	if !w.IsCompressed() && !c.keepClassicSnapshotReads && reflect.DeepEqual(w.StorageLayout(), fs.files["main.wsp"].layout) {
+		return classicContinuationSnapshot(ctx, fs, m, scratch)
+	}
 	if w.IsCompressed() {
 		if err := w.MergeOutOfOrder(); err != nil {
 			return store.Snapshot{}, err
 		}
 	}
-	return continuationArchiveSnapshot(ctx, w, m)
+	fs.snapshotReads = !c.keepSnapshotReadAllocations
+	if scratch != nil {
+		fs.snapshotBlock = scratch.block
+		defer func() { scratch.block = fs.snapshotBlock }()
+	}
+	return continuationArchiveSnapshotInto(ctx, w, m, scratch)
 }
 
 func continuationArchiveSnapshot(ctx context.Context, w *whisper.Whisper, m store.Metadata) (store.Snapshot, error) {
+	return continuationArchiveSnapshotInto(ctx, w, m, nil)
+}
+
+func continuationArchiveSnapshotInto(ctx context.Context, w *whisper.Whisper, m store.Metadata, scratch *snapshotScratch) (store.Snapshot, error) {
 	result := store.Snapshot{Metadata: m, Archives: make([]store.Archive, len(m.Retentions))}
 	for i, r := range m.Retentions {
 		if err := ctx.Err(); err != nil {
@@ -829,7 +880,8 @@ func continuationArchiveSnapshot(ctx context.Context, w *whisper.Whisper, m stor
 		if err != nil {
 			return store.Snapshot{}, err
 		}
-		result.Archives[i] = store.Archive{Retention: r, Points: make([]store.Point, len(points))}
+		result.Archives[i] = store.Archive{Retention: r, Points: scratch.buffer(i, len(points))}
+		scratch.keep(i, result.Archives[i].Points)
 		for j, p := range points {
 			result.Archives[i].Points[j] = store.Point{Timestamp: int64(p.Time), Value: p.Value}
 		}

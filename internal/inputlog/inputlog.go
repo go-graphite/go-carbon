@@ -54,8 +54,9 @@ type Entry struct {
 // instead of looking the name up for every point. Only the log writes the
 // id, once per item and stream; the cache only reads it.
 type StreamRef struct {
-	Metric string
-	state  atomic.Uint64 // stream epoch << 32 | id
+	Metric  string
+	Arrival atomic.Int64  // cache residence origin, Unix nanoseconds
+	state   atomic.Uint64 // stream epoch << 32 | id
 }
 
 // NewStreamRef returns a reference to metric with no stream id.
@@ -191,10 +192,11 @@ type Log struct {
 	// Valid segments found by Open, and their frames from the replay start.
 	// The frames before it in the same segment define names the pending
 	// frames use.
-	recovered []*segment
-	prefix    []frameRef
-	pending   []frameRef
-	nextSeq   uint64
+	recovered          []*segment
+	prefix             []frameRef
+	pending            []frameRef
+	replayPendingBytes atomic.Int64
+	nextSeq            uint64
 
 	// Owned by the cycle goroutine after Start.
 	src          Source
@@ -351,6 +353,9 @@ func Open(dir string, opts Options) (*Log, error) {
 		l.closeFiles()
 		_ = unlock()
 		return nil, err
+	}
+	for _, f := range l.pending {
+		l.replayPendingBytes.Add(int64(frameHeaderSize) + int64(f.h.length))
 	}
 	return l, nil
 }
@@ -573,7 +578,7 @@ func (l *Log) Retire() error {
 	entries, err := os.ReadDir(l.dir)
 	for _, e := range entries {
 		if name := e.Name(); strings.HasSuffix(name, logSuffix) || strings.HasSuffix(name, spareSuffix) {
-			err = errors.Join(err, os.Remove(filepath.Join(l.dir, name)))
+			err = errors.Join(err, RetireSegment(filepath.Join(l.dir, name), os.Remove, syncDir))
 		}
 	}
 	return errors.Join(err, syncDir(l.dir), l.unlock())
@@ -700,6 +705,7 @@ func (l *Log) encodePartition(p int, gen, seq uint64, w *workerBuffer) int {
 func (l *Log) compress(part *partitionBuffer, p int, raw []byte, rows int) {
 	start := len(part.out)
 	part.out = l.enc.EncodeAll(raw, part.out)
+	part.out = appendArrivalFrame(part.out, part.enc.frameAges)
 	payload := part.out[start:]
 	part.frames = append(part.frames, frameMeta{start: start, h: frameHeader{
 		codec: codecStream, partition: uint16(p), length: uint32(len(payload)), rawLength: uint32(len(raw)),
@@ -994,10 +1000,13 @@ func (l *Log) Stat(send func(metric string, value float64)) {
 	send("liveSegments", float64(l.stat.liveSegments.Load()))
 	send("spareSegments", float64(l.stat.spareSegments.Load()))
 	send("pinnedCycles", float64(l.stat.pinned.Load()))
-	if l.src != nil {
-		// The log cycle already samples the source into this counter. Source
-		// callbacks may take every cache shard lock; statistics must not.
-		dropped := l.total.unlogged.Load()
-		send("dropped", float64(dropped-l.stat.lastDropped.Swap(dropped)))
-	}
+	// Start may still be publishing the source when the collector establishes
+	// its baseline. Read only the sampled atomic counter, which is zero before
+	// the first cycle; source callbacks may take every cache shard lock.
+	dropped := l.total.unlogged.Load()
+	send("dropped", float64(dropped-l.stat.lastDropped.Swap(dropped)))
 }
+
+// ReplayPendingBytes reports encoded journal frame bytes not yet applied by
+// startup replay. It excludes dictionary-only prefixes and live log traffic.
+func (l *Log) ReplayPendingBytes() int64 { return l.replayPendingBytes.Load() }

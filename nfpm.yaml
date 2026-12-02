@@ -45,3 +45,7 @@ contents:
   - src: "out/${NAME}-linux-${ARCH}"
     dst: /usr/bin/${NAME}
     expand: true
+
+  - src: "out/storectl-linux-${ARCH}"
+    dst: /usr/bin/storectl
+    expand: true

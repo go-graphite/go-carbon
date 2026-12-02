@@ -10,6 +10,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
 
 	"github.com/go-graphite/go-carbon/cache"
+	"github.com/go-graphite/go-carbon/helper"
 	"github.com/go-graphite/go-carbon/internal/recovery"
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"
@@ -23,8 +24,8 @@ func (app *App) pendingReadsCompatible() bool {
 		(c.Whisper.Compressed || c.Whisper.Schemas.AnyCompressed())
 }
 
-func (app *App) restoreWithPendingReads(core *cache.Cache, newMetrics chan string) (bool, error) {
-	if !app.pendingReadsCompatible() {
+func (app *App) restoreWithPendingReads(core *cache.Cache, newMetrics *helper.MetricQueue) (bool, error) {
+	if app.hasStartupResume() || !app.pendingReadsCompatible() {
 		return false, nil
 	}
 	cs := app.Carbonserver
@@ -101,13 +102,23 @@ func (app *App) restoreWithPendingReads(core *cache.Cache, newMetrics chan strin
 	// A handoff gets here before the store opens; startStorage starts it then.
 	app.startMetadataPrewarm("pending checkpoint", core.PendingNames())
 	app.setRestoredDump(bundle.Bytes())
-	// The first filesystem scan must not run before checkpoint-only metrics
-	// have Whisper files, or it would drop them from the index.
+	// Filesystem scans need checkpoint-only names to have Whisper files.
+	// Shared-catalog scans instead merge the prepared pending overlay before
+	// publication, including names still served from the immutable checkpoint.
+	// They can start as soon as that validated overlay is installed.
+	scanIndependent := cs.UsesSharedCatalogIndex()
 	gate, openGate, stopGateLimit := newScanGate(pendingScanGateLimit, func() {
 		logger.Warn("first scan no longer waits for pending recovery",
 			zap.Duration("limit", pendingScanGateLimit), zap.Uint64("outstanding", core.PendingOutstanding()))
 	})
 	cs.SetStartupScanGate(gate)
+	if scanIndependent {
+		stopGateLimit()
+		openGate()
+		logger.Info("startup scan gate opened", zap.Duration("runtime", time.Since(started)),
+			zap.String("reason", "shared catalog preserves pending names"),
+			zap.Uint64("pending_metrics", core.PendingOutstanding()))
+	}
 	defer func() {
 		if app.pendingDone == nil {
 			stopGateLimit()
@@ -151,7 +162,13 @@ func (app *App) restoreWithPendingReads(core *cache.Cache, newMetrics chan strin
 			}
 		}
 		if err := core.RecoverPending(stop, restoreRate); err != nil {
-			logger.Warn("pending recovery stopped", zap.Error(err))
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			app.pendingRecoveryFailures.Add(1)
+			logger.Error("pending recovery stopped", zap.Error(err))
 			return
 		}
 		// Every saved name is now in cache or persisted. Native publication
@@ -160,11 +177,11 @@ func (app *App) restoreWithPendingReads(core *cache.Cache, newMetrics chan strin
 		close(loadedDone)
 		loaded := time.Now()
 		app.setRestoreDuration(loaded.Sub(started))
-		// Metrics the saved read index held may wait for a spread writeout
-		// deadline (cache.writeout-restore-spread); the store already has
-		// them, so the first scan opens once the rest are on disk. The
-		// sources retire only when every saved metric is.
-		for core.PendingUrgentOutstanding() != 0 {
+		// Every saved name is now loaded. Only names absent from the saved
+		// read index must reach storage before a scan; existing names survive
+		// reconciliation regardless of their writeout deadline. Keep all point
+		// sources until every saved metric has been persisted below.
+		for !scanIndependent && core.PendingScanOutstanding() != 0 {
 			select {
 			case <-stop:
 				return
@@ -173,6 +190,12 @@ func (app *App) restoreWithPendingReads(core *cache.Cache, newMetrics chan strin
 		}
 		stopGateLimit()
 		openGate()
+		if !scanIndependent {
+			logger.Info("startup scan gate opened", zap.Duration("runtime", time.Since(started)),
+				zap.Duration("load_seconds", loaded.Sub(started)),
+				zap.Duration("new_names_drain_seconds", time.Since(loaded)),
+				zap.Uint64("pending_metrics", core.PendingOutstanding()))
+		}
 		for core.PendingOutstanding() != 0 {
 			select {
 			case <-stop:
@@ -185,11 +208,13 @@ func (app *App) restoreWithPendingReads(core *cache.Cache, newMetrics chan strin
 		// native mutation is durable, including points claimed from its tail.
 		if app.MetricStore != nil {
 			if err := app.MetricStore.Sync(); err != nil {
+				app.pendingRecoveryFailures.Add(1)
 				logger.Error("pending recovery not synced; checkpoint retained", zap.Error(err))
 				return
 			}
 		}
 		if err := core.FinishPendingRecovery(); err != nil {
+			app.pendingRecoveryFailures.Add(1)
 			logger.Error("pending recovery not retired", zap.Error(err))
 			return
 		}
@@ -247,7 +272,7 @@ func (app *App) pendingReadsConfigured() bool {
 // final state by now: a predecessor publishes it before it lets this
 // process start. Assumes we are holding app.Lock().
 func (app *App) startCheckpointOpen() {
-	if !app.pendingReadsConfigured() {
+	if app.hasStartupResume() || !app.pendingReadsConfigured() {
 		return
 	}
 	if w := app.Config.Whisper; app.handoffClaim != nil && w.StoreMirrorFiles && w.StoreLiveMigration {

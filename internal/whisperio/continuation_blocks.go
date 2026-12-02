@@ -33,14 +33,23 @@ func (f *continuationFile) archiveAt(offset int) (int, whisper.StorageArchiveLay
 // its points map to, which mostly hold nothing or late points written long
 // ago, so sidecar groups are probed; a main file's are rewritten as it fills.
 func (f *continuationFile) pointBlock(key []byte) (*store.PointBlock, error) {
+	return f.pointBlockAccess(key, true)
+}
+
+// Read-only callers may borrow a cached block until the next mutation in this
+// update. Mutable callers retain the owned-block contract of pointBlock.
+func (f *continuationFile) pointBlockAccess(key []byte, mutable bool) (*store.PointBlock, error) {
 	if buffer, ok := f.fs.kv.(*continuationPointBuffer); ok {
-		if block := buffer.point(key); block != nil {
+		if block := buffer.point(key, mutable); block != nil {
 			return block, nil
 		}
 	}
 	var block store.PointBlock
 	read := f.fs.kv.Get
-	if f.sidecar {
+	// Immutable history reads benefit from reusing open tables even for the
+	// main file. Writers keep fresh main-file lookups, which stop at the
+	// newest version instead of walking older versions in lower levels.
+	if f.sidecar || f.fs.readOnly {
 		read = f.fs.probe
 	}
 	start := f.fs.timer.Nested(stagetime.TailRead)
@@ -108,9 +117,9 @@ func (f *continuationFile) classicGroup(archive int, a whisper.StorageArchiveLay
 		return &emptyPointBlock, nil
 	}
 	if f.data.references {
-		return f.referencedClassicGroup(archive, groupIndex)
+		return f.referencedClassicGroup(archive, groupIndex, mutable)
 	}
-	return f.pointBlock(continuationBodyKey(f.data.id, 'p', archive, 0, groupIndex))
+	return f.pointBlockAccess(continuationBodyKey(f.data.id, 'p', archive, 0, groupIndex), mutable)
 }
 
 func (f *continuationFile) setPointBlock(key []byte, block *store.PointBlock) error {
@@ -282,14 +291,32 @@ func (f *continuationFile) ReadStorageBlockInto(block whisper.ContinuationBlock,
 // the full block when pruning is disabled or unavailable; Whisper clips it.
 // Only Fetch enables pruning; writer planning and verification keep full reads.
 func (f *continuationFile) ReadStorageBlockRange(block whisper.ContinuationBlock, from, until int) ([]whisper.TimeSeriesPoint, error) {
+	if f.fs.snapshotReads && !f.fs.rangeReads {
+		// Whisper's storedPoints immediately copies these values to its archive
+		// array. Reuse the last complete block when coarse rollup reads ask for
+		// it again, otherwise decode into the same operation-private buffer.
+		key := verifiedBlockKey{file: f.data.id, block: block}
+		if f.fs.snapshotBlockOK && f.fs.snapshotBlockKey == key {
+			return f.fs.snapshotBlock, nil
+		}
+		points, err := f.readStorageBlock(block, f.fs.snapshotBlock[:0], from, until, false)
+		f.fs.snapshotBlock, f.fs.snapshotBlockKey, f.fs.snapshotBlockOK = points, key, err == nil
+		return points, err
+	}
 	return f.readStorageBlock(block, nil, from, until, f.fs.rangeReads)
 }
 
 func (f *continuationFile) readStorageBlock(block whisper.ContinuationBlock, dst []whisper.TimeSeriesPoint, from, until int, partial bool) ([]whisper.TimeSeriesPoint, error) {
+	return f.walkStorageBlock(block, dst, from, until, partial, nil)
+}
+
+// walkStorageBlock can consume validated typed groups without building a second
+// per-block point array. The visitor is private to immutable digest reads.
+func (f *continuationFile) walkStorageBlock(block whisper.ContinuationBlock, dst []whisper.TimeSeriesPoint, from, until int, partial bool, consume func(store.Point) error) ([]whisper.TimeSeriesPoint, error) {
 	if err := f.validateBlock(block); err != nil {
 		return nil, err
 	}
-	if !partial && f.fs.verifiedBlocks != nil {
+	if consume == nil && !partial && f.fs.verifiedBlocks != nil {
 		if points, ok := f.fs.verifiedBlocks[verifiedBlockKey{file: f.data.id, block: block}]; ok {
 			return append(dst[:0], points...), nil
 		}
@@ -311,7 +338,7 @@ func (f *continuationFile) readStorageBlock(block whisper.ContinuationBlock, dst
 	if partial {
 		capacity = min(count, max(0, (until-from)/block.Step+1))
 	}
-	if cap(points) < capacity {
+	if consume == nil && cap(points) < capacity {
 		points = make([]whisper.TimeSeriesPoint, 0, capacity)
 	}
 	previous := int64(0)
@@ -377,7 +404,13 @@ func (f *continuationFile) readStorageBlock(block whisper.ContinuationBlock, dst
 				selected = decoded[lo:hi]
 			}
 			for _, point := range selected {
-				points = append(points, whisper.TimeSeriesPoint{Time: int(point.Timestamp), Value: point.Value})
+				if consume != nil {
+					if err := consume(point); err != nil {
+						return err
+					}
+				} else {
+					points = append(points, whisper.TimeSeriesPoint{Time: int(point.Timestamp), Value: point.Value})
+				}
 			}
 			previous = decoded[len(decoded)-1].Timestamp
 			if first == 0 {
@@ -412,7 +445,7 @@ func (f *continuationFile) readStorageBlock(block whisper.ContinuationBlock, dst
 		return nil, fmt.Errorf("continuation physical point bounds differ: file %d archive %d block %d: stored %d to %d, header %d to %d",
 			f.data.id, block.Archive, block.Index, firstTime, previous, block.First, block.Last)
 	}
-	if !partial && f.fs.verifiedBlocks != nil {
+	if consume == nil && !partial && f.fs.verifiedBlocks != nil {
 		f.fs.verifiedBlocks[verifiedBlockKey{file: f.data.id, block: block}] = append([]whisper.TimeSeriesPoint(nil), points...)
 	}
 	return points, nil
@@ -732,7 +765,13 @@ func (f *continuationFile) ReadAt(data []byte, offset int64) (int, error) {
 			position, written = position+count, written+count
 		} else {
 			groupIndex := (position - a.Offset) / (128 * 12)
-			group, err := f.classicGroup(archive, a, groupIndex, false)
+			var group *store.PointBlock
+			var err error
+			if f.fs.snapshotReads {
+				group, err = f.classicSnapshotGroup(archive, a, groupIndex)
+			} else {
+				group, err = f.classicGroup(archive, a, groupIndex, false)
+			}
 			if err != nil {
 				return written, err
 			}
@@ -867,6 +906,11 @@ func (f *continuationFile) writeAt(data []byte, offset int64) (int, error) {
 				timestamp := binary.BigEndian.Uint32(record[:4])
 				if f.fs.guardClassicWrites && timestamp != 0 && group.Present[slot/64]&(uint64(1)<<uint(slot%64)) != 0 {
 					old := group.Points[slot].Timestamp
+					now := f.fs.clock().Unix()
+					if f.fs.protectFutureSlots && int64(timestamp) > now && !store.PreferArchiveTimestamp(int64(timestamp), old, store.Retention{Step: a.Step, Count: a.Count}, now) {
+						position, used = position+count, used+count
+						continue
+					}
 					// A healthy circular slot can change its value or advance by
 					// whole archive retentions. Any other timestamp displacement
 					// means the physical image disagrees with Whisper's anchor.

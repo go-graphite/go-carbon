@@ -83,12 +83,12 @@ func TestSnapshotOverlayCheckpoint(t *testing.T) {
 	cache, root, _ := snapshotFixture(t)
 	first := overlayListener(t, cache, root)
 	first.insertRealtimeMetric(first.CurrentFileIndex().trieIdx, "new.persisted")
-	first.newMetricsChan <- "new.queued"
+	first.newMetricsQueue.Add("new.queued")
 	id, err := first.CheckpointReadIndex()
 	if err != nil || id == "" {
 		t.Fatal(id, err)
 	}
-	if len(first.newMetricsChan) != 0 {
+	if first.newMetricsQueue.Len() != 0 {
 		t.Fatal("queued notification not checkpointed")
 	}
 	next := overlayListener(t, cache, root)
@@ -315,7 +315,7 @@ func TestCompletedSnapshotInstallsWhenShutdownStarts(t *testing.T) {
 	}
 	// A notification handled during the first conversion must survive without
 	// walking the entire old trie again.
-	l.newMetricsChan <- "during.scan"
+	l.newMetricsQueue.Add("during.scan")
 	u.drainRealtimeMetrics()
 	u.pruneRealtimeMetrics()
 	u.closeFileListCaches()
@@ -340,6 +340,30 @@ func TestCompletedSnapshotInstallsWhenShutdownStarts(t *testing.T) {
 	if next.RecoveryIndexID() != id || !next.MetricExists("during.scan") {
 		t.Fatal("checkpoint differs from durable base")
 	}
+}
+
+func TestPendingNamePersistedAfterScanWalkSurvivesPruning(t *testing.T) {
+	t.Parallel()
+	l := savedIndex(t, "existing.metric")
+	l.WarmupIndexWithPending(func(_ string, visit, _ func(string) error) error {
+		return visit("wal.only")
+	})
+	l.WaitForWarmup()
+	if !l.MetricExists("wal.only") {
+		t.Fatal("pending name was not published")
+	}
+	u := newFileListUpdate(l, nil)
+	if !u.scanFiles(l.whisperData, nil) {
+		t.Fatal("scan failed")
+	}
+	// The walk missed this directory. Persistence then confirms the pending
+	// points and removes them from cache before reconciliation checks it.
+	writeScanFile(t, filepath.Join(l.whisperData, "wal", "only.wsp"), 0)
+	u.pruneRealtimeMetrics()
+	if !l.MetricExists("wal.only") {
+		t.Fatal("scan pruned a checkpoint name persisted after its walk")
+	}
+	u.closeFileListCaches()
 }
 
 func TestSavedMetricLookupUsesFrozenCatalogue(t *testing.T) {

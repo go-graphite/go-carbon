@@ -77,40 +77,45 @@ type Whisper struct {
 	metricStore              MetricStore
 	incrementalStore         IncrementalMetricStore
 	incrementalScratch       string
+	incrementalCapture       [incrementalCaptureShards]sync.Once
+	incrementalCaptureErrors [incrementalCaptureShards]error
 	incrementalArchive       string
 	incrementalPriority      atomic.Pointer[func(string)]
 	// incrementalComplete routes writes to the store without an ownership
 	// check once the migration has left no originals.
-	incrementalComplete atomic.Bool
-	mirrorImportMissing bool
-	mirrorFiles         bool
-	mirrorState         *MirrorState
-	tagsEnabled         bool
-	taggedFn            func(string, bool)
-	schemas             WhisperSchemas
-	aggregation         *WhisperAggregation
-	workersCount        int
-	rootPath            string
-	created             uint32 // counter
-	nameTooLong         uint32 // counter: points dropped for metric names the store refuses
-	nameTooLongLogged   atomic.Int64
-	nameTooLongTotal    atomic.Uint64
-	updateOperations    uint32 // counter
-	committedPoints     uint32 // counter
-	oooDiscardedPoints  uint32 // counter
-	oooDiverted         uint32 // counter
-	oooCompactions      uint32 // counter
-	oooCompactErrors    uint32 // counter
-	extended            uint32 // counter
-	sparse              bool
-	flock               bool
-	compressed          bool
-	hashFilenames       bool
-	removeEmptyFile     bool
-	maxUpdatesPerSecond int
-	autoUpdate          autoUpdateRate
-	updateTicker        *helper.ThrottleTicker
-	storeMutex          [storeMutexCount]sync.Mutex
+	incrementalComplete     atomic.Bool
+	mirrorImportMissing     bool
+	mirrorFiles             bool
+	mirrorState             *MirrorState
+	tagsEnabled             bool
+	taggedFn                func(string, bool)
+	schemas                 WhisperSchemas
+	aggregation             *WhisperAggregation
+	workersCount            int
+	rootPath                string
+	created                 uint32 // counter
+	nameTooLong             uint32 // counter: points dropped for metric names the store refuses
+	nameTooLongLogged       atomic.Int64
+	nameTooLongTotal        atomic.Uint64
+	updateOperations        uint32 // counter
+	committedPointsTotal    atomic.Uint64
+	committedPointsReported atomic.Uint64
+	writeDroppedPoints      atomic.Uint64
+	oooDiscardedPoints      uint32 // counter
+	oooDiverted             uint32 // counter
+	oooCompactions          uint32 // counter
+	oooCompactErrors        uint32 // counter
+	extended                uint32 // counter
+	sparse                  bool
+	flock                   bool
+	compressed              bool
+	hashFilenames           bool
+	removeEmptyFile         bool
+	maxUpdatesPerSecond     int
+	autoUpdate              autoUpdateRate
+	updateTicker            *helper.ThrottleTicker
+	storeMutex              [storeMutexCount]sync.Mutex
+	storePending            [storeMutexCount]map[string]chan struct{}
 	// converting names metrics whose original is being imported. Their
 	// writeouts are deferred instead of holding a store stripe for the import.
 	converting sync.Map
@@ -524,21 +529,21 @@ func storeMutexIndex(metric string) uint64 {
 	return (helper.HashString(metric) >> 32) & (storeMutexCount - 1)
 }
 
-func (p *Whisper) store(metric string) {
+func (p *Whisper) store(metric string) { p.storeTimed(metric, nil) }
+
+func (p *Whisper) storeTimed(metric string, scratch *stagetime.Update) {
 	// Every writeout's total time is recorded; one in stagetime.SampleEvery
 	// also times its stages and labels its goroutine for CPU profiles.
 	start := time.Now()
-	ctx, timer := stagetime.Start(phasecpu.Context(phasecpu.Persister))
+	ctx, timer := stagetime.StartReusable(phasecpu.Context(phasecpu.Persister), start, scratch)
 	defer func() {
-		timer.Finish()
-		stagetime.ObserveUpdate(time.Since(start))
+		timer.FinishUpdate(start)
 	}()
 	timer.Enter(stagetime.LockWait)
 	// avoid concurrent store same metric
 	// @TODO: may be flock?
-	mutexIndex := storeMutexIndex(metric)
-	p.storeMutex[mutexIndex].Lock()
-	defer p.storeMutex[mutexIndex].Unlock()
+	unlock := p.lockStoreMetrics([]string{metric})
+	defer unlock()
 	if _, converting := p.converting.Load(metric); converting {
 		// The points stay cached; a later writeout routes them to the new owner.
 		return
@@ -655,13 +660,15 @@ func (p *Whisper) prepareWhisperCreate(metric, path string, err error) bool {
 		if !settings.removeEmptyFile || err2 != nil || stat.Size() > 0 {
 			p.logger.Error("failed to open whisper file", zap.String("path", path), zap.Error(p.simplifyPathError(err)))
 			if errors.Is(err, syscall.ENAMETOOLONG) {
-				p.popConfirm(metric)
+				p.dropNameTooLong(metric)
 			}
 			return false
 		}
 		if err := os.Remove(path); err != nil {
 			p.logger.Error("failed to delete empty whisper file", zap.String("path", path), zap.Error(p.simplifyPathError(err)))
-			p.popConfirm(metric)
+			if values, ok := p.popConfirm(metric); ok {
+				p.writeDroppedPoints.Add(uint64(len(values.Data)))
+			}
 			return false
 		}
 		p.logger.Warn("deleted empty whisper file", zap.String("path", path))
@@ -786,8 +793,7 @@ func (p *Whisper) writeWhisper(w *whisper.Whisper, metric, path string) {
 
 		return
 	}
-
-	atomic.AddUint32(&p.committedPoints, uint32(len(values.Data)))
+	p.committedPointsTotal.Add(uint64(len(values.Data)))
 	p.recordUpdate()
 	if p.confirm != nil {
 		defer p.confirm(values)
@@ -813,7 +819,8 @@ func (p *Whisper) writeWhisper(w *whisper.Whisper, metric, path string) {
 func (p *Whisper) worker(exit chan bool) {
 	phasecpu.Set(phasecpu.Persister)
 	defer phasecpu.Set(phasecpu.Other)
-	storeFunc := p.store
+	var stageTimer stagetime.Update
+	storeFunc := func(metric string) { p.storeTimed(metric, &stageTimer) }
 	var doneCb func()
 	if p.mockStore != nil {
 		storeFunc, doneCb = p.mockStore()
@@ -895,7 +902,7 @@ LOOP:
 		if len(metrics) > 0 {
 			additional = metrics[1:]
 			if len(metrics) > 1 {
-				p.storeSharedBatch(metrics)
+				p.storeSharedBatchTimed(metrics, &stageTimer)
 			} else {
 				storeFunc(metric)
 			}
@@ -919,9 +926,8 @@ LOOP:
 func (p *Whisper) Stat(send helper.StatCallback) {
 	settings := p.settings()
 	updateOperations := atomic.LoadUint32(&p.updateOperations)
-	committedPoints := atomic.LoadUint32(&p.committedPoints)
+	committedPoints := p.committedPointsDelta()
 	atomic.AddUint32(&p.updateOperations, -updateOperations)
-	atomic.AddUint32(&p.committedPoints, -committedPoints)
 
 	created := atomic.LoadUint32(&p.created)
 	atomic.AddUint32(&p.created, -created)
@@ -946,6 +952,9 @@ func (p *Whisper) Stat(send helper.StatCallback) {
 
 	send("updateOperations", float64(updateOperations))
 	send("committedPoints", float64(committedPoints))
+	send("committed_points_total", float64(p.CommittedPoints()))
+	send("write_dropped_points_total", float64(p.WriteDroppedPoints()))
+	send("write_failed_points_total", float64(p.writeStats.shared.failedPoints.Load()+p.writeStats.original.failedPoints.Load()))
 	if updateOperations > 0 {
 		send("pointsPerUpdate", float64(committedPoints)/float64(updateOperations))
 	} else {
@@ -954,6 +963,7 @@ func (p *Whisper) Stat(send helper.StatCallback) {
 
 	send("created", float64(created))
 	send("nameTooLongDroppedPoints", float64(nameTooLong))
+	send("name_too_long_dropped_points_total", float64(p.NameTooLongDroppedPoints()))
 	send("oooDiscardedPoints", float64(oooDiscardedPoints))
 	if settings.outOfOrder.enabled {
 		// oooDiverted tracks how many of the oooDiscardedPoints above were

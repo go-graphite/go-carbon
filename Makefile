@@ -42,6 +42,7 @@ debug:
 # Retain dependency oracles; go mod vendor omits test files.
 WHISPER_VENDOR_TESTS := \
 	align_points_test.go \
+	classic_propagation_test.go \
 	compress_bits_test.go \
 	continuation_off_grid_test.go \
 	existing_open_test.go \
@@ -104,7 +105,16 @@ test-storage-clean:
 bench-storage-clean:
 	rm -rf -- "$(STORAGE_TMP_ROOT)/bench-storage"
 
-gox-build: out/$(NAME)-linux-386 out/$(NAME)-linux-amd64 out/$(NAME)-linux-arm64
+gox-build: out/$(NAME)-linux-386 out/$(NAME)-linux-amd64 out/$(NAME)-linux-arm64 storectl-build
+
+.PHONY: storectl storectl-build
+storectl:
+	$(GO) build -ldflags '-X main.BuildVersion=$(VERSION)' -o storectl ./tool/storectl
+
+storectl-build: out/storectl-linux-386 out/storectl-linux-amd64 out/storectl-linux-arm64
+
+out/storectl-linux-%: out $(SRCS)
+	GOOS=linux GOARCH=$* $(GO) build -ldflags '-X main.BuildVersion=$(VERSION)' -o $@ ./tool/storectl
 
 ARCH = 386 amd64 arm64
 out/$(NAME)-linux-%: out $(SRCS)

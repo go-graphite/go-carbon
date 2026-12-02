@@ -136,14 +136,11 @@ handoff workers. On 1202, local-time quiet windows cover the actual 01:00 and
 03:00 maintenance schedules. On 1201 they also cover its 06:00 OOO merge,
 from 05:55 to 08:10. Process detection extends a pause if jobs overrun.
 
-`tool/store-migration-control` renews the version-1 worker lease. `workers: 0`
-pauses admissions; raising the live operator cap resumes without losing progress
-or restarting go-carbon. Admission grows through 1/2/4/8/16/24/32/48/64 workers,
-checking end-to-end request tails, CPU/RSS, backlog, real storage stalls, physical
-I/O and free-space reserve. Internal disk-wait phases differ by backend and are
-diagnostic, not a cross-backend latency gate. Actual request regressions remain
-a gate. Lease expiry falls back to one worker. Pending cleanup remains eligible
-with zero workers or low admission headroom. Nineteen policy tests pass.
+The optional `store-migration-control-file` reads a version-1 worker lease.
+`workers: 0` pauses new admissions while existing imports finish; lease expiry
+falls back to one worker. Monitor end-to-end request latency, backlog, CPU/RSS,
+real storage stalls and free space while setting migration worker limits.
+The standalone adaptive campaign controller is retired.
 
 Status is available through `/admin/info?scopes=cache,storage` and
 `store-dir/INCREMENTAL-STORE-MIGRATION.json`. Counters describe the current migration run and can reset on config reload
@@ -155,7 +152,7 @@ space separately. Diagnostic reflinks retain old extents and must be cleaned up.
 With `store-ooo-direct-writes = true`, the final check waits in phase `sidecars`
 until the sidecar inventory is ready, logging its progress every ten seconds.
 An empty source tree does not prove that a legacy store has no sidecars. Complete
-an applied scan through `POST /admin/store/sidecars?action=scan&limit=1000`,
+an applied scan through `POST /v1/maintenance/sidecars?action=scan&limit=1000`,
 passing each returned `after` value to the next request until `done` is true.
 The scan must start without `after`; a dry run cannot establish readiness.
 Migration then resumes automatically. Remaining sidecars still fail the check;
@@ -175,14 +172,11 @@ originals again and resets its skipped counters and names; durable completed
 owners are retained. Do not clear completion by editing the receipt or deleting
 authoritative source files.
 
-Both pilots now install `tool/store-migration-control/volume_binding.py` as a
-systemd `ExecStartPre`. A root-owned proof records the actual XFS UUID and all
-source/store/archive root inodes while bindings are valid. A later device-number
-change can update only those binding fields, under the engine's fcntl record
-lock; changed UUIDs, paths or inodes fail. An unchanged same-boot start only
-validates, preserving handoff behavior. Thirty policy/helper tests and native XFS
-checks pass, including live-engine exclusion and interrupted repair. Installation
-restarted neither app. See the [controller README](../tool/store-migration-control/README.md#reboot-stable-volume-binding).
+Use `storectl maintain migration rebind -proof FILE` as systemd `ExecStartPre`
+to validate the recorded XFS UUID and all source/store/archive directory inodes.
+It updates legacy device numbers only under the engine's fcntl record lock;
+stable V2 source identities are read-only. Preserve the existing proof when
+switching the unit invocation. See [binding setup and replacement contract](../internal/storemaint/migration/README.md).
 
 V6 imports physical writer state; flattened replace/fill/window corrections are
 rejected. V4/V5 stores are never silently relabelled V6. Once originals are
@@ -195,23 +189,9 @@ expire converted metrics; matching their retention/activity rules is required
 before fleet acceptance. Conversion preserves source mtime as activity; later
 shared writes refresh it.
 
-## Reproduce the paired storage diagnostic
+## Storage validation
 
-```sh
-go build -mod=vendor -o /tmp/continuation-replay ./tool/continuation-replay
-/tmp/continuation-replay -plan /private/corpus/plan.json \
-  -operations /private/corpus/operations.jsonl \
-  -work-dir /private/new-paired-run -procs 4 -profile
-```
-
-Version-1 plans record the sampling population, allocated main/OOO bytes,
-inclusion probability, pre-trace capture time/hashes, engine budgets and warmup.
-JSONL preserves actual batches, arrival times, float bits and read windows.
-Missing/changed inputs fail without resampling. CPU includes background engine
-work; conversion and final forced-fold verification are outside measurement.
-Final read hashes, writer state, reopens and source hashes must match.
-
-`-prepare-ingress` generates diagnostic batches from recorded ingress using the
-8-point/2-s cache policy; these are not captured production flushes. `-unpaced`
-is a functional diagnostic. The single-writer tool always reports
-`performance_qualified=false` and does not replace full application/find testing.
+Storage correctness and performance checks live with the storage packages.
+Run `make test-storage` for correctness and `make bench-storage` for measurements.
+The former standalone paired replay was a research diagnostic, not an operator
+command or a production acceptance gate.

@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/go-graphite/go-carbon/internal/storehttp"
 )
 
 // A native capture is private proof input, never a replacement checkpoint.
@@ -28,7 +30,7 @@ type nativeCapture struct {
 }
 
 func NativeCaptureMain(ctx context.Context, args []string) error {
-	flags := flag.NewFlagSet("store-copy capture-native", flag.ContinueOnError)
+	flags := flag.NewFlagSet("storectl capture-native", flag.ContinueOnError)
 	source := flags.String("source", "", "donor Buckyd origin")
 	namesPath := flags.String("names", "", "JSON array of planned names")
 	out := flags.String("out", "", "new private capture metadata path; raw bytes use .transfer suffix")
@@ -54,7 +56,7 @@ func NativeCaptureMain(ctx context.Context, args []string) error {
 	if len(names) == 0 {
 		return errors.New("empty native capture")
 	}
-	client := &http.Client{Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Transport: storehttp.NewTransport(&http.Transport{}), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
 	m := &mover{options: options{tokenEnv: *tokenEnv}, client: client}
 	var pin struct {
@@ -65,7 +67,7 @@ func NativeCaptureMain(ctx context.Context, args []string) error {
 		return err
 	}
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cleanup, cancel := context.WithTimeout(context.Background(), stopCleanupTimeout)
 		defer cancel()
 		req, e := http.NewRequestWithContext(cleanup, http.MethodDelete, endpoint+"/v1/native/source/"+pin.ID, nil)
 		if e != nil {

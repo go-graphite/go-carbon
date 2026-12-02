@@ -18,6 +18,9 @@ type continuationPointBuffer struct {
 	// blocks, these must not be written by flush.
 	reads                    map[string]*store.PointBlock
 	cacheReads, writeThrough bool
+	// Classic updates are private attempts, discarded in full on any error.
+	// Their dirty groups can be edited again without a per-point copy.
+	editDirty bool
 }
 
 var coalescePointWrites = true
@@ -106,14 +109,22 @@ func (b *continuationPointBuffer) set(key []byte, block *store.PointBlock) error
 	return nil
 }
 
-// point returns an owned copy: callers may patch it before set succeeds.
-func (b *continuationPointBuffer) point(key []byte) *store.PointBlock {
+// point borrows read-only blocks until the next mutation. Writers copy clean
+// cached state once. Private classic attempts may reuse already dirty blocks: an
+// error discards their whole overlay, including sibling archive writes.
+func (b *continuationPointBuffer) point(key []byte, mutable bool) *store.PointBlock {
 	block := b.blocks[string(key)]
+	if block != nil && mutable && b.editDirty {
+		return block
+	}
 	if block == nil {
 		block = b.reads[string(key)]
 	}
 	if block == nil {
 		return nil
+	}
+	if !mutable {
+		return block
 	}
 	owned := *block
 	return &owned

@@ -31,6 +31,8 @@ type item struct {
 	throttle        any            // hot for every configured quota check
 	pending         *points.Points // allocated only when recovery needs a queued identity
 	indexGeneration uint64
+	// source is a hint only: recoverySources owns all confirmation references.
+	source *RecoverySource
 }
 
 const (
@@ -63,6 +65,7 @@ func (it *item) decode() *points.Points {
 	if p == nil {
 		p = &points.Points{Metric: it.Metric}
 	}
+	p.FirstArrival = arrivalNanos(it.firstArrival)
 	p.Data = it.compact.appendDecoded(nil)
 	it.compact = compactPoints{}
 	return p
@@ -254,3 +257,10 @@ func (m *itemMap) all(yield func(string, *item) bool) {
 }
 
 func itemTag(hash uint64) byte { return byte(hash>>57) | 0x80 }
+
+func arrivalNanos(at time.Time) int64 {
+	if at.IsZero() {
+		return 0
+	}
+	return at.UnixNano()
+}

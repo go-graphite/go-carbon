@@ -95,15 +95,31 @@ func (f *continuationFile) referencePoints(archive int, r pointReference) ([]sto
 	return points, nil
 }
 
-func (f *continuationFile) referencedClassicGroup(archive, index int) (*store.PointBlock, error) {
+func (f *continuationFile) referencedClassicGroup(archive, index int, mutable bool) (*store.PointBlock, error) {
 	key := continuationBodyKey(f.data.id, 'p', archive, 0, index)
-	if buffer, ok := f.fs.kv.(*continuationPointBuffer); ok {
-		if block := buffer.blocks[string(key)]; block != nil {
-			owned := *block
-			return &owned, nil
+	buffer, _ := f.fs.kv.(*continuationPointBuffer)
+	if buffer != nil {
+		if block := buffer.point(key, mutable); block != nil {
+			return block, nil
 		}
 	}
-	data, err := f.fs.kv.Get(key)
+	group, err := f.readReferencedClassicGroup(archive, index, key)
+	if err == nil && buffer != nil {
+		buffer.remember(key, group)
+	}
+	return group, err
+}
+
+func (f *continuationFile) readReferencedClassicGroup(archive, index int, key []byte) (*store.PointBlock, error) {
+	// Fetch owns an immutable view, so absent overrides and long-lived aliases
+	// can reuse its iterator just like ordinary classic groups. Keep newest-
+	// version point lookups for writable batches. Always resolve the override
+	// first: even an empty group shadows an alias, including a malformed one.
+	read := f.fs.kv.Get
+	if f.fs.readOnly {
+		read = f.fs.probe
+	}
+	data, err := read(key)
 	group := new(store.PointBlock)
 	if err == nil {
 		return group, store.DecodePointBlock(data, group)
@@ -111,7 +127,7 @@ func (f *continuationFile) referencedClassicGroup(archive, index int) (*store.Po
 	if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
-	data, err = f.fs.kv.Get(continuationBodyKey(f.data.id, 'a', archive, 0, index))
+	data, err = read(continuationBodyKey(f.data.id, 'a', archive, 0, index))
 	if errors.Is(err, store.ErrNotFound) {
 		return group, nil
 	}
@@ -149,10 +165,14 @@ func (f *continuationFile) retireReferences(key []byte) error {
 	if len(key) != 20 || key[9] != 'p' {
 		return store.ErrFormat
 	}
+	if f.data.retiredReferenceGroups[string(key)] {
+		return nil
+	}
 	alias := append([]byte(nil), key...)
 	alias[9] = 'a'
 	data, err := f.fs.probe(alias)
 	if errors.Is(err, store.ErrNotFound) {
+		f.rememberReferenceRetirement(key)
 		return nil
 	}
 	if err != nil {
@@ -195,5 +215,24 @@ func (f *continuationFile) retireReferences(key []byte) error {
 			}
 		}
 	}
-	return f.fs.kv.Delete(alias)
+	if err := f.fs.kv.Delete(alias); err != nil {
+		return err
+	}
+	f.rememberReferenceRetirement(key)
+	return nil
+}
+
+func (f *continuationFile) rememberReferenceRetirement(key []byte) {
+	if !f.fs.reuseReferenceRetirements {
+		return
+	}
+	if f.data.retiredReferenceGroups == nil {
+		f.data.retiredReferenceGroups = make(map[string]bool)
+	}
+	// Whole-file repairs may touch arbitrarily many groups. Forgetting old
+	// successes costs another probe, without changing their visible state.
+	if len(f.data.retiredReferenceGroups) >= 64 {
+		clear(f.data.retiredReferenceGroups)
+	}
+	f.data.retiredReferenceGroups[string(key)] = true
 }

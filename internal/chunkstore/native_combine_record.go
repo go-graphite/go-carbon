@@ -37,6 +37,10 @@ type ContinuationNativeCombiner interface {
 // authoritative, and cannot be recreated by replaying the finest archive.
 func (s *Store) nativeCombineRecord(ctx context.Context, source, target TransferMetric) (TransferMetric, NativeCombineClass, error) {
 	var class NativeCombineClass
+	now := int64(0)
+	if s.now != nil {
+		now = s.now().Unix()
+	}
 	if !samePolicy(source.Config, target.Config) || source.Continuation != target.Continuation {
 		return TransferMetric{}, class, ErrConflict
 	}
@@ -99,11 +103,15 @@ func (s *Store) nativeCombineRecord(ctx context.Context, source, target Transfer
 			}
 		}
 	}
-	a, err := s.nativeRecordSnapshot(ctx, source)
+	var leases transferSnapshotLeases
+	defer leases.close()
+	unionScratch := transferUnionPool.Get().(*transferUnionScratch)
+	defer unionScratch.release()
+	a, err := s.nativeRecordSnapshotLeased(ctx, source, &leases)
 	if err != nil {
 		return TransferMetric{}, class, fmt.Errorf("native donor view %s: %w", source.Config.Name, err)
 	}
-	b, err := s.nativeRecordSnapshot(ctx, target)
+	b, err := s.nativeRecordSnapshotLeased(ctx, target, &leases)
 	if err != nil {
 		return TransferMetric{}, class, fmt.Errorf("native survivor view %s: %w", target.Config.Name, err)
 	}
@@ -115,17 +123,18 @@ func (s *Store) nativeCombineRecord(ctx context.Context, source, target Transfer
 			return TransferMetric{}, class, err
 		}
 		class.Archives++
-		points, intersects, normalizes, err := nativeArchiveUnion(archive, b.Archives[i])
+		points, intersects, normalizes, err := nativeArchiveUnionInto(archive, b.Archives[i], unionScratch.buffer(i), true)
 		if err != nil {
 			return TransferMetric{}, class, err
 		}
+		unionScratch.archives[i] = points
 		if intersects {
 			class.IntersectingArchives++
 		}
 		if normalizes {
 			class.NormalizedArchives++
 		}
-		want.Archives[i] = Archive{archive.Retention, retainTransferSlots(points, archive.Retention)}
+		want.Archives[i] = Archive{archive.Retention, retainTransferSlotsAt(points, archive.Retention, now)}
 	}
 	result := TransferMetric{Config: source.Config, Version: source.Version, Continuation: source.Continuation}
 	if source.Continuation {
@@ -184,12 +193,38 @@ func (s *Store) nativeCombineRecord(ctx context.Context, source, target Transfer
 	return result, class, nil
 }
 
+func (s *Store) nativeRecordSnapshotLeased(ctx context.Context, record TransferMetric, leases *transferSnapshotLeases) (Snapshot, error) {
+	if !record.Continuation {
+		return s.nativeRecordSnapshot(ctx, record)
+	}
+	m := Metadata{MetricConfig: record.Config, ID: record.Version.ID, Generation: record.Version.Generation, Continuation: true}
+	return leases.snapshot(ctx, s.continuation, transferRecordIO(record), m, s.now)
+}
+
 func nativeClassicPointKey(key []byte) bool { return len(key) == 20 && key[0] == 'f' && key[9] == 'p' }
 
+// TransferSnapshot decodes a streamed record with the same archive semantics as
+// native combine. The returned snapshot must be consumed before the stream advances.
+func TransferSnapshot(ctx context.Context, record TransferMetric, codec ContinuationCodec, now func() time.Time) (Snapshot, error) {
+	if now == nil {
+		now = time.Now
+	}
+	if record.Continuation && codec == nil {
+		return Snapshot{}, ErrFormat
+	}
+	return nativeRecordSnapshot(ctx, record, codec, now)
+}
+
 func (s *Store) nativeRecordSnapshot(ctx context.Context, record TransferMetric) (Snapshot, error) {
+	return nativeRecordSnapshot(ctx, record, s.continuation, s.now)
+}
+
+// Record decoding needs only the codec and clock. In particular, streaming
+// callers must not allocate the store's lock and metadata-cache arrays per name.
+func nativeRecordSnapshot(ctx context.Context, record TransferMetric, codec ContinuationCodec, now func() time.Time) (Snapshot, error) {
 	m := Metadata{MetricConfig: record.Config, ID: record.Version.ID, Generation: record.Version.Generation, Continuation: record.Continuation}
 	if record.Continuation {
-		return s.continuation.Snapshot(ctx, transferRecordIO(record), m, s.now)
+		return codec.Snapshot(ctx, transferRecordIO(record), m, now)
 	}
 	result := Snapshot{Metadata: m, Archives: make([]Archive, len(m.Retentions))}
 	for i, r := range m.Retentions {
