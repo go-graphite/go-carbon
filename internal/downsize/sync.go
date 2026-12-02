@@ -256,32 +256,10 @@ func openSyncJournal(path, identity string, checkpointOptions ...string) (*syncJ
 		f.Close()
 		return nil, err
 	}
-	reader := bufio.NewReaderSize(f, 1<<20)
-	for {
-		line, err := reader.ReadBytes('\n')
-		if errors.Is(err, io.EOF) {
-			break // a torn final line is truncated below
-		}
-		if err != nil {
-			f.Close()
-			return nil, err
-		}
-		var row syncRow
-		if err := json.Unmarshal(line, &row); err != nil {
-			f.Close()
-			return nil, fmt.Errorf("journal %s: corrupt row at byte %d: %w", path, good, err)
-		}
-		good += int64(len(line))
-		if len(j.rows) == 0 && (row.Kind != "header" || row.Identity != identity) {
-			f.Close()
-			return nil, fmt.Errorf("journal %s: missing or invalid sync header; refusing fresh start", path)
-		}
-		if row.Kind == "header" && row.Identity != identity {
-			f.Close()
-			return nil, fmt.Errorf("journal %s belongs to another sync (%s); use a new --state", path, row.Identity)
-		}
-		j.rows = append(j.rows, row)
-		j.progress.apply(row)
+	good, err = replaySyncJournal(f, path, identity, good, j)
+	if err != nil {
+		f.Close()
+		return nil, err
 	}
 	if err := f.Truncate(good); err != nil {
 		f.Close()
@@ -876,7 +854,7 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 	if err != nil {
 		return syncCopyResult{}, err
 	}
-	if err := s.redoImport(ctx, source, names, phase); err != nil {
+	if err := s.redoImport(ctx, source, names, phase, round); err != nil {
 		return syncCopyResult{}, err
 	}
 	event("sync_copy", map[string]any{"phase": phase, "round": round, "source": source, "names": len(names), "journal": journal})

@@ -325,6 +325,9 @@ func SyncMain(ctx context.Context, args []string) error {
 		return err
 	}
 	defer owner.Close()
+	if err := c.adoptRateControl(); err != nil {
+		return err
+	}
 	if err := c.saveConfig(); err != nil {
 		return err
 	}
@@ -345,6 +348,7 @@ func SyncMain(ctx context.Context, args []string) error {
 	}
 	limiter := &syncRateLimit{bytesPerSecond: c.rate}
 	c.copy.rate, c.live.rate = limiter, limiter
+	defer watchRateControl(ctx, c.sync.state, limiter, syncRatePollInterval)()
 	backend := newSyncLiveBackend(c.live)
 	if !c.sync.noReleaseProofs {
 		if pending, cleanupErr := resumeProofCloseout(ctx, c.sync, backend); pending || cleanupErr != nil {

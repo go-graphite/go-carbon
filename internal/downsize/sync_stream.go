@@ -668,19 +668,20 @@ func (s *syncer) recoverMissingWaves(src int, missing []syncMissing) error {
 		return err
 	}
 	rows := s.j.find(func(r syncRow) bool { return r.Source == s.o.from[src] })
+	// One pass over the rows: a campaign has thousands of wave journals and
+	// hundreds of thousands of rows, and a scan per journal copies every row.
+	represented := map[int]bool{}
+	for i := range rows {
+		if rows[i].Kind == "missing-wave" {
+			represented[rows[i].Round] = true
+		}
+	}
 	for _, path := range paths {
 		var group, source int
 		if _, err := fmt.Sscanf(filepath.Base(path), "missing-batch-r%d-s%d", &group, &source); err != nil || source != src {
 			continue
 		}
-		represented := false
-		for _, r := range rows {
-			if r.Kind == "missing-wave" && r.Round == group {
-				represented = true
-				break
-			}
-		}
-		if represented {
+		if represented[group] {
 			continue
 		}
 		namesPath := strings.TrimSuffix(path, ".jsonl") + ".names"
@@ -743,6 +744,10 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if len(s.copied) == 0 {
+		// Growing a map of tens of millions of names rehashes it repeatedly.
+		s.copied = make(map[string]bool, s.j.copyReceiptNames())
+	}
 	done := map[string]syncRow{}
 	for _, r := range s.j.find(func(r syncRow) bool { return r.Kind == "copied" && !r.Forbidden && r.Phase == "missing" }) {
 		done[r.Source] = r
@@ -760,7 +765,9 @@ func (s *syncer) copyMissing(ctx context.Context) error {
 		replayBase := s.prog.done.Load()
 		var names []string
 		for _, m := range missing {
-			if !s.copied[m.name] && !short[m.name] && !s.failedCp[m.name] && firstSource(m.mask, s.forbid, s.o.from) == src {
+			// The source test is a few bit operations; test it before three
+			// lookups in maps that hold every copied name of a large campaign.
+			if firstSource(m.mask, s.forbid, s.o.from) == src && !s.copied[m.name] && !short[m.name] && !s.failedCp[m.name] {
 				names = append(names, m.name)
 			}
 		}
