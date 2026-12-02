@@ -93,7 +93,7 @@ before its first destructive step.
 For an existing job with small saved bounds, for example:
 
 ```sh
-storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
+storectl maintain reclaim-orphans -online -host http://localhost:4242 \
   -secret-file /path/to/secret -action resume -bytes-per-second 0 \
   -batch-ids 8589934592 -batch-bytes 1099511627776
 ```
