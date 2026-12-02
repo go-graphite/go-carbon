@@ -1377,6 +1377,12 @@ storectl inspect ids -store /path/to/shared > ids.json
 storectl inspect names -store /path/to/shared -sample-mod 1000 > names.jsonl
 storectl inspect bytes -input names.jsonl -limit 100 \
   -host http://localhost:4242 -secret-file /path/to/secret > bytes.jsonl
+storectl inspect disk -root /data -store /data/shared \
+  -metrics-url http://localhost:7007/metrics > disk.json
+storectl inspect compare-names first.jsonl second.jsonl third.jsonl
+storectl inspect compare-bytes first-bytes.jsonl second-bytes.jsonl third-bytes.jsonl
+storectl inspect ids -store /path/to/shared -format table
+storectl inspect disk -root /data -store /data/shared -format table
 ```
 
 - `ids`: SST endpoint histogram with estimated compressed bytes per 10 million
@@ -1402,6 +1408,46 @@ storectl inspect bytes -input names.jsonl -limit 100 \
   measure per-name compressed SST allocation. Any failed name has an `error`
   record and makes the command exit nonzero. `-pause` defaults to 100ms.
 
+- `disk`: one local filesystem traversal, without opening the database. Both
+  `-root` and `-store` are required; the resolved store must be inside root.
+  Reports logical lengths and physical allocation (`st_blocks * 512`) by store
+  component and top directory, counts hardlinks once in traversal order, and
+  skips symlink targets and other devices. Numeric `.log` files are WAL; regular
+  `.sst` files are SSTs; `metadata-cache-v1*` trees are separate. Sparse files and
+  preallocated WALs can have different logical and allocated sizes. Disappearing
+  entries increment `vanished_files`; permission and traversal errors fail.
+  Optional `-metrics-url` performs only a GET and reports `pebble_level_bytes`
+  by LSM level. Missing/duplicate level series, invalid values and responses over
+  16MiB fail. Without the URL, `levels` is empty and `lsm_bytes` is zero (unavailable,
+  not a measured zero). Filesystem usage and its residual include overhead,
+  open-unlinked files and scan drift; they are not per-store attribution.
+- `compare-names`: merge exactly three sorted `inspect names` JSONL files with
+  one current record per input. Count only live (`kind=1`) names. Membership
+  keys identify input positions (`12`, `123`, etc.); multiply sample counts by
+  the common nonzero `sample_mod` for population estimates. All inputs require
+  summaries with matching moduli; report each input's `missing_files`. Policy
+  differences count only names present in all three inputs. Duplicate or
+  unsorted names, even deleted records, fail. These estimates are not proof of
+  missing writes.
+- `compare-bytes`: merge exactly three sorted `inspect bytes` JSONL files and
+  report pairs `12`, `13`, `23`. Sum encoded KV bytes only for directly paired
+  successful names; count error records separately for each input. Compare
+  oldest points only when retentions match, and only for nonempty archives on
+  both sides. Retention mismatches are counted, without comparing history.
+  There is no population extrapolation; encoded bytes are not compressed SST
+  allocation. Unsorted/duplicate names and malformed records fail.
+- `-format table` works with `ids`, `disk`, `compare-names` and `compare-bytes`;
+  JSON is the default. Tables retain binary GiB/MiB, decimal KB per catalog SET,
+  and millions of estimated names. The ID table flags bytes/SET above ten times
+  the median of positive bins with catalog SETs. This is a heuristic based on
+  estimated bytes and physical catalog versions, not an orphan proof.
+
+Comparisons bound each JSONL record to 64KiB of text (including its newline).
+Disk traversal limits are ten million entries, one million hardlink identities
+and 100,000 top-directory groups; limit exhaustion fails explicitly. Traversal
+retains directory iterators along the current path, not the whole file list.
+No command starts a maintenance job or writes store data.
+
 SST observations are **not snapshots**: WAL/memtables are excluded, and concurrent
 compaction can omit or double-count records even with zero `missing_files`.
 Files disappearing before open increment `missing_files`; decode, iterator and
@@ -1421,3 +1467,17 @@ name list; `-limit` takes the first live input records.
 The fixture tests exercise the operator examples against an open store, including
 cross-SST point/range deletion and recreation, plus a real store export/decode.
 These are analysis commands; no repair or service lifecycle operation is added.
+
+The portable analysis differential fixtures can also be run against an external
+Python reference implementation (not required for ordinary Go tests):
+
+```sh
+go build -o /tmp/storectl ./tool/storectl
+python3 internal/storeinspect/testdata/differential.py \
+  --reference /path/to/analysis.py --binary /tmp/storectl
+STOREINSPECT_PYTHON_REFERENCE=/path/to/analysis.py \
+  go test ./internal/storeinspect -run TestTableReference
+```
+
+Disk differential checks freeze wall-clock and filesystem-wide usage readings;
+all per-file accounting, classifications, limits and output fields are compared.

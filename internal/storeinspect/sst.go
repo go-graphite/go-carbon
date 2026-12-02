@@ -112,6 +112,7 @@ func (f *pacedFile) ReadAt(p []byte, off int64) (int, error) {
 func nameHash(name []byte) uint64 { h := fnv.New64a(); _, _ = h.Write(name); return h.Sum64() }
 func scanMain(ctx context.Context, mode string, args []string, out io.Writer) error {
 	f := flag.NewFlagSet("storectl inspect "+mode, flag.ContinueOnError)
+	format := f.String("format", "json", "json or table (ids only)")
 	dir := f.String("store", "", "directory containing immutable SSTs")
 	width := f.Uint64("bin-width", 10000000, "IDs per histogram bin (estimates, not orphan proof)")
 	mod := f.Uint64("sample-mod", 1000, "select FNV-1a-64(name) % N == 0")
@@ -121,6 +122,12 @@ func scanMain(ctx context.Context, mode string, args []string, out io.Writer) er
 	}
 	if *dir == "" || f.NArg() != 0 || *width == 0 || *mod == 0 || *mb < 0 || *mb > 4096 {
 		return errors.New("set -store; bin-width/sample-mod must be positive, read-mib-s 0..4096; no positional arguments")
+	}
+	if err := checkFormat(*format); err != nil {
+		return err
+	}
+	if mode != "ids" && *format == "table" {
+		return errors.New("table expects disk, ids, replicas or paired_bytes JSON")
 	}
 	s := &scanner{ctx: ctx, width: *width, mod: *mod, sample: map[string]nameRecord{}, bins: map[uint64]*bin{}}
 	s.report = summary{Type: "summary", Mode: mode, Started: time.Now().UTC(), Caveat: "Non-pinned persisted SST observation: WAL/memtables excluded; concurrent compaction can omit or double-count records. Missing files are explicit; zero missing files does not establish a snapshot. Byte bins apportion whole SST bytes uniformly across matching endpoint ID ranges; mixed-keyspace SSTs are unattributed. Catalog sets count physical versions, not distinct live names. Never use these estimates to delete IDs; use reclaim-orphans dry run for fenced reference analysis."}
@@ -212,7 +219,7 @@ func scanMain(ctx context.Context, mode string, args []string, out io.Writer) er
 		sort.Slice(s.report.Bins, func(i, j int) bool { return s.report.Bins[i].From < s.report.Bins[j].From })
 	}
 	s.report.Seconds = time.Since(s.report.Started).Seconds()
-	return enc.Encode(s.report)
+	return writeResult(out, *format, s.report)
 }
 func (s *scanner) getBin(id uint64) (*bin, error) {
 	key := id / s.width

@@ -137,6 +137,12 @@ func TestSSTHistogram(t *testing.T) {
 	must(t, scanMain(context.Background(), "ids", []string{"-store", dir, "-bin-width", "10", "-read-mib-s", "0"}, &out))
 	var r summary
 	must(t, json.Unmarshal(out.Bytes(), &r))
+	out.Reset()
+	must(t, scanMain(context.Background(), "ids", []string{"-store", dir, "-bin-width", "10", "-read-mib-s", "0", "-format", "table"}, &out))
+	if !strings.Contains(out.String(), "| ID from | Catalog SET records | u GiB | t GiB | KB/SET | >10x median |") {
+		t.Fatalf("missing ids table: %s", out.String())
+	}
+
 	total := float64(r.OtherBytes)
 	for _, b := range r.Bins {
 		total += b.U + b.T
