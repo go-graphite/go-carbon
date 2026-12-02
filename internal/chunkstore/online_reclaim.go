@@ -18,8 +18,8 @@ import (
 // drives steps; losing the client leaves a durable cursor and no background job.
 type OnlineReclaimOptions struct {
 	UnreferencedOptions
-	MaxIDs         uint64 // maximum ID span per range deletion (default 65536)
-	MaxBytes       uint64 // estimated bytes per compaction span (default 64MiB)
+	MaxIDs         uint64 // maximum ID span per range deletion (default: entire fence)
+	MaxBytes       uint64 // estimated bytes per tombstone (default 1TiB)
 	BytesPerSecond uint64 // estimated input bytes; start defaults to 32MiB/s, set-rate accepts 0 (unpaced)
 	L0Threshold    int64  // pause at this many L0 sublevels (default 12)
 }
@@ -103,11 +103,12 @@ type OnlineReclaimStatus struct {
 }
 
 type onlineReclaimState struct {
-	run    sync.Mutex
-	mu     sync.Mutex
-	status *OnlineReclaimStatus
-	live   idBits
-	cancel context.CancelFunc
+	run     sync.Mutex
+	mu      sync.Mutex
+	status  *OnlineReclaimStatus
+	live    idBits
+	cancel  context.CancelFunc
+	flushed <-chan struct{} // pending flush, retained across request cancellation
 }
 
 var onlineReclaimKey = []byte("MAINTENANCE/unreferenced-v1")
@@ -195,10 +196,10 @@ func normalizeOnlineReclaim(opt OnlineReclaimOptions) (OnlineReclaimOptions, err
 		opt.MinRunIDs = 1
 	}
 	if opt.MaxIDs == 0 {
-		opt.MaxIDs = 65536
+		opt.MaxIDs = maxUnreferencedFence
 	}
 	if opt.MaxBytes == 0 {
-		opt.MaxBytes = 64 << 20
+		opt.MaxBytes = 1 << 40
 	}
 	if opt.BytesPerSecond == 0 {
 		opt.BytesPerSecond = 32 << 20
@@ -206,7 +207,7 @@ func normalizeOnlineReclaim(opt OnlineReclaimOptions) (OnlineReclaimOptions, err
 	if opt.L0Threshold == 0 {
 		opt.L0Threshold = 12
 	}
-	if opt.MaxIDs > 1<<20 || opt.MaxBytes > 1<<30 || opt.BytesPerSecond > 1<<40 || opt.L0Threshold < 1 || opt.L0Threshold > 1000 || opt.CountKeys {
+	if opt.MaxIDs > maxUnreferencedFence || opt.MaxBytes > 1<<40 || opt.BytesPerSecond > 1<<40 || opt.L0Threshold < 1 || opt.L0Threshold > 1000 || opt.CountKeys {
 		return opt, errors.New("invalid online limits (count-keys is offline only)")
 	}
 	return opt, nil
@@ -293,7 +294,7 @@ func (s *Store) StartOnlineReclaim(ctx context.Context, opt OnlineReclaimOptions
 }
 
 // CancelOnlineReclaim cancels an active rate wait or prevents the next step.
-// An already submitted Pebble compaction finishes before that step returns.
+// A pending flush wait is cancelable; Pebble owns any already submitted I/O.
 func (s *Store) CancelOnlineReclaim() (OnlineReclaimStatus, error) {
 	s.onlineReclaim.mu.Lock()
 	if s.onlineReclaim.cancel != nil {
@@ -317,12 +318,20 @@ func (s *Store) reclaimPressure(limit int64) bool {
 	s.stallMu.Lock()
 	stalled := !s.stallSince.IsZero()
 	s.stallMu.Unlock()
-	return stalled || int64(s.db.Metrics().Levels[0].Sublevels) >= limit
+	return stalled || onlineReclaimPressure(s.db.Metrics(), limit)
 }
 
-// OnlineReclaimStep performs at most one bounded range deletion and compaction.
-// The deletion and pending compaction span are one synced transaction. A crash
-// replays that compaction before advancing, even if no orphan keys remain.
+func onlineReclaimPressure(m *pebble.Metrics, limit int64) bool {
+	// Do not admit more tombstones while normal compaction is falling behind.
+	// Scale with the store, with a 1GiB floor and a 64GiB ceiling.
+	debtLimit := max(uint64(1<<30), min(uint64(64<<30), uint64(max(0, m.DiskSpaceUsage()))/20))
+	return int64(m.Levels[0].Sublevels) >= limit || m.Compact.EstimatedDebt >= debtLimit
+}
+
+// OnlineReclaimStep performs at most one bounded range deletion or flush.
+// Tombstone, cursor and pending flush span are one synced transaction. The next
+// step flushes it to expose delete-only hints, without forcing a manual rewrite.
+// Pending spans written by older versions have the same safe flush obligation.
 func (s *Store) OnlineReclaimStep(ctx context.Context, resume bool) (st OnlineReclaimStatus, err error) {
 	if !s.onlineReclaim.run.TryLock() {
 		return st, ErrConflict
@@ -350,6 +359,13 @@ func (s *Store) OnlineReclaimStep(ctx context.Context, resume bool) (st OnlineRe
 	}
 	st.State = "running"
 	st.Error = ""
+	// Physical cleanup is asynchronous. Refresh net disk observations on every
+	// request, including pending flush and pressure-pause checkpoints.
+	st.DiskAfter = uint64(s.db.Metrics().DiskSpaceUsage())
+	st.ReclaimedBytes = 0
+	if st.DiskBefore > st.DiskAfter {
+		st.ReclaimedBytes = st.DiskBefore - st.DiskAfter
+	}
 	defer func() {
 		if err != nil {
 			// Keep the last synced cursor on failure; a failed deletion must not
@@ -369,9 +385,18 @@ func (s *Store) OnlineReclaimStep(ctx context.Context, resume bool) (st OnlineRe
 		return st, s.saveOnlineReclaim(st, nil)
 	}
 	if len(st.PendingLower) > 0 {
-		if err = s.db.Compact(st.PendingLower, st.PendingUpper, false); err != nil {
-			return st, err
+		if s.onlineReclaim.flushed == nil {
+			s.onlineReclaim.flushed, err = s.db.AsyncFlush()
+			if err != nil {
+				return st, err
+			}
 		}
+		select {
+		case <-ctx.Done():
+			return st, ctx.Err()
+		case <-s.onlineReclaim.flushed:
+		}
+		s.onlineReclaim.flushed = nil
 		st.PendingLower = nil
 		st.PendingUpper = nil
 		return st, s.saveOnlineReclaim(st, nil)
@@ -442,7 +467,14 @@ func (s *Store) OnlineReclaimStep(ctx context.Context, resume bool) (st OnlineRe
 		if e != nil {
 			return st, e
 		}
-		for size > opt.MaxBytes && end > id+1 {
+		// Keep rate-limited requests short enough for set-rate to acquire run.
+		// Unpaced jobs use the full run/explicit bounds; pressure still gates
+		// both tombstone publication and the subsequent flush.
+		byteLimit := opt.MaxBytes
+		if opt.BytesPerSecond > 0 {
+			byteLimit = min(byteLimit, opt.BytesPerSecond)
+		}
+		for size > byteLimit && end > id+1 {
 			end = id + (end-id)/2
 			size, e = s.db.EstimateDiskUsage(key(id), key(end))
 			if e != nil {
@@ -485,11 +517,7 @@ func (s *Store) OnlineReclaimStep(ctx context.Context, resume bool) (st OnlineRe
 				return st, e
 			}
 			s.invalidateReadCache()
-			if err = s.db.Compact(st.PendingLower, st.PendingUpper, false); err != nil {
-				return st, err
-			}
-			st.PendingLower = nil
-			st.PendingUpper = nil
+			return st, nil
 		}
 		st.DiskAfter = uint64(s.db.Metrics().DiskSpaceUsage())
 		st.ReclaimedBytes = 0

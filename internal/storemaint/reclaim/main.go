@@ -36,8 +36,8 @@ func Main(args []string) error {
 	secret := flags.String("secret-file", "", "buckyd auth secret file")
 	action := flags.String("action", "start", "online: start, resume, set-rate, status or cancel")
 	var onlineOpt store.OnlineReclaimOptions
-	flags.Uint64Var(&onlineOpt.MaxIDs, "batch-ids", 65536, "online: maximum ID span per deletion")
-	flags.Uint64Var(&onlineOpt.MaxBytes, "batch-bytes", 64<<20, "online: maximum estimated bytes per compaction span (one ID minimum)")
+	flags.Uint64Var(&onlineOpt.MaxIDs, "batch-ids", 1<<33, "online: maximum ID span per deletion")
+	flags.Uint64Var(&onlineOpt.MaxBytes, "batch-bytes", 1<<40, "online: maximum estimated bytes per tombstone (one ID minimum)")
 	flags.Uint64Var(&onlineOpt.BytesPerSecond, "bytes-per-second", 32<<20, "online: estimated input byte rate (0 = unpaced)")
 	flags.Int64Var(&onlineOpt.L0Threshold, "l0-threshold", 12, "online: pause at this many L0 sublevels")
 	var opt store.UnreferencedOptions

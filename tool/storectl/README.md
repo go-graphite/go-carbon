@@ -1191,30 +1191,35 @@ storectl maintain reclaim-orphans -online -host http://127.0.0.1:4242 \
   -secret-file /path/to/buckyd-secret -action resume -bytes-per-second 0
 ```
 
-`-batch-ids` (default 65,536) bounds each range deletion. `-batch-bytes`
-(default 64MiB) splits ranges by estimated disk usage, down to one ID;
-a single oversized ID is the minimum unit. `-bytes-per-second` (default
-32MiB/s) paces estimated compaction input. Jobs pause during Pebble write
-stalls or at `-l0-threshold` (default 12 L0 sublevels), and resume when pressure
-clears. Cancellation interrupts rate waits; an already submitted bounded
-compaction finishes. Explicit compaction can read overlapping SST data beyond
-its estimated span, so these are admission limits rather than a hard device
-bandwidth guarantee. Existing store-wide compaction pacing still applies.
+`-batch-ids` (default 2^33) bounds each range deletion. `-batch-bytes`
+(default 1TiB) splits ranges by estimated disk usage, down to one ID.
+`-bytes-per-second` (default 32MiB/s) optionally caps estimated tombstone input;
+a positive rate additionally limits a range to about one second of input.
+A zero rate permits whole orphan runs, subject to the explicit bounds and store
+pressure. Each deletion checkpoints its cursor and pending span atomically;
+the next step flushes the tombstone so Pebble can form delete-only compaction
+hints. There is no synchronous manual compaction per range. Fully covered older
+SSTs can be dropped without rewriting their contents; partially covered files
+are left to normal background compaction. `done` means the tombstones are
+flushed, not that every physical byte has already been returned.
+
+Jobs pause during Pebble write stalls, at `-l0-threshold` (default 12 L0 sublevels),
+or when compaction debt reaches 5% of the disk footprint (bounded to 1..64GiB).
+Pressure guards remain active when unpaced. Existing store-wide I/O pacing applies.
 
 `resume` and `set-rate` accept `-bytes-per-second`, `-batch-ids`, `-batch-bytes`
 and `-l0-threshold`. Only explicitly supplied flags replace saved values, and
-the replacement is synced before another step. `-bytes-per-second 0` removes
-the rate wait, including on a new CLI start. Write stalls always pause immediately;
-there is no configurable stall grace period. L0 pauses remain active when unpaced.
-Step-size defaults are unchanged. `set-rate` prints status and exits without
-advancing or resuming; it can run alongside a client driving steps and takes
-effect between bounded requests. It also works on paused or canceled jobs.
-An in-flight rate wait or compaction finishes first; cancel interrupts the wait,
-after which `resume` can both change limits and continue. New limits survive
-client loss and daemon restart. Fence, cursor and apply/dry mode cannot be
-overridden; even explicit `-apply=false` or fence flags on resume/set-rate are
-rejected. Start a new job to change those options. Resume signs an update-capable
-token automatically; repeating `-apply` is unnecessary and rejected.
+the replacement is synced before another step. Existing jobs retain their old
+small bounds until explicitly widened, for example with `-batch-ids 8589934592
+-batch-bytes 1099511627776 -bytes-per-second 0`. `set-rate` prints status and exits
+without advancing or resuming; it takes effect between bounded requests and also
+works on paused or canceled jobs. Cancel interrupts a rate or flush wait; pending
+work remains durable. Pebble owns already submitted I/O, which can finish after
+cancel. New limits survive client loss and daemon restart. Fence, cursor and
+apply/dry mode cannot be overridden; even explicit `-apply=false` or fence flags
+on resume/set-rate are rejected. Start a new job to change those options. Resume
+signs an update-capable token automatically; repeating `-apply` is unnecessary
+and rejected.
 
 `GET /v1/maintenance/reclaim-orphans` returns status. POST accepts
 `{"Action":"start","Options":{"Below":300000000,"From":90000000,"Margin":16777216,"MinRunIDs":64,"Apply":false}}`,
@@ -1229,10 +1234,10 @@ retains its start default of 32MiB/s for omitted/zero `Options.BytesPerSecond`;
 use an explicit zero in `Rate` to remove pacing. Changing an apply job's rate
 requires root `update`, just like advancing it; dry-run rate changes need `read`.
 Only one job exists per store. Every POST step performs at most one range
-deletion and compaction; storectl drives those steps until done. Disconnecting
+deletion or pending flush; storectl drives those steps until done. Disconnecting
 leaves a durable cursor without an unattended background sweep. Resume retains
 stored options except explicitly patched rate limits; a completed or canceled job can be replaced with a new
-start. If a canceled job has pending compaction, resume it before starting a
+start. If a canceled job has a pending flush, resume it before starting a
 new job. No `-store` open occurs in online mode; offline mode remains available.
 
 The job captures the allocator watermark and one consistent snapshot of all
@@ -1247,7 +1252,7 @@ bitmap is built after restart; the original fence, bucket list and cursor stay
 fixed. The snapshot is released before deletion so it does not pin SST files.
 
 A synced transaction records each tombstone together with its pending
-compaction span and next cursor. Restart replays pending compaction before
+flush span and next cursor. Restart replays the pending flush before
 advancing, including when the deleted keys are already invisible. Status
 reports estimated orphan bytes and disk bytes before/after. Reclaimed bytes
 are the positive net disk reduction, affected by concurrent writes and delayed

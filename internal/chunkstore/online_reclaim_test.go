@@ -89,7 +89,7 @@ func TestOnlineReclaimDryRunBoundsAndCancel(t *testing.T) {
 			t.Fatalf("dry run changed %q", k)
 		}
 	}
-	for _, bad := range []OnlineReclaimOptions{{UnreferencedOptions: UnreferencedOptions{Below: 201}}, {UnreferencedOptions: UnreferencedOptions{Below: 100, Margin: 101}}, {UnreferencedOptions: UnreferencedOptions{Below: 100}, MaxIDs: 1 << 21}, {UnreferencedOptions: UnreferencedOptions{Below: 100, CountKeys: true}}} {
+	for _, bad := range []OnlineReclaimOptions{{UnreferencedOptions: UnreferencedOptions{Below: 201}}, {UnreferencedOptions: UnreferencedOptions{Below: 100, Margin: 101}}, {UnreferencedOptions: UnreferencedOptions{Below: 100}, MaxIDs: 1 << 34}, {UnreferencedOptions: UnreferencedOptions{Below: 100, CountKeys: true}}} {
 		if _, err = s.StartOnlineReclaim(ctx, bad); err == nil {
 			t.Fatalf("accepted %+v", bad)
 		}
@@ -451,7 +451,7 @@ func TestOnlineReclaimRateCheckpoint(t *testing.T) {
 			if err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("limits not durable: %+v %v", got, err)
 			}
-			zero, largeIDs, largeBytes, largeRate := uint64(0), uint64(1<<21), uint64(1<<31), uint64(1<<41)
+			zero, largeIDs, largeBytes, largeRate := uint64(0), uint64(1<<34), uint64(1<<41), uint64(1<<41)
 			badL0 := int64(-1)
 			for _, invalid := range []OnlineReclaimRateOptions{{MaxIDs: &zero}, {MaxIDs: &largeIDs}, {MaxBytes: &zero}, {MaxBytes: &largeBytes}, {BytesPerSecond: &largeRate}, {L0Threshold: &badL0}} {
 				if _, err = s.SetOnlineReclaimRate(ctx, invalid); err == nil {
@@ -463,5 +463,62 @@ func TestOnlineReclaimRateCheckpoint(t *testing.T) {
 				t.Fatalf("invalid patch changed checkpoint: %+v %v", got, err)
 			}
 		})
+	}
+}
+
+func TestOnlineReclaimWholeRunAndCancelableFlush(t *testing.T) {
+	s := onlineFixture(t)
+	ctx := context.Background()
+	opt := OnlineReclaimOptions{UnreferencedOptions: UnreferencedOptions{From: 1, Below: 100, Apply: true}}
+	if _, err := s.StartOnlineReclaim(ctx, opt); err != nil {
+		t.Fatal(err)
+	}
+	zero := uint64(0)
+	if _, err := s.SetOnlineReclaimRate(ctx, OnlineReclaimRateOptions{BytesPerSecond: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.OnlineReclaimStep(ctx, false)
+	if err != nil || st.NextID != 100 || st.RangesDeleted != 1 || len(st.PendingLower) == 0 || st.DiskAfter == 0 {
+		t.Fatalf("whole run: %+v %v", st, err)
+	}
+	// Model an in-flight Pebble flush. Cancel must retain the exact durable
+	// obligation and cursor, and resume must reuse that flush rather than submit
+	// another one. This also covers old checkpoints' pending compaction spans.
+	flushed := make(chan struct{})
+	s.onlineReclaim.flushed = flushed
+	limited, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	got, err := s.OnlineReclaimStep(limited, false)
+	if !errors.Is(err, context.DeadlineExceeded) || got.NextID != st.NextID || !bytes.Equal(got.PendingLower, st.PendingLower) || got.RangesDeleted != 1 {
+		t.Fatalf("lost flush on cancel: %+v %v", got, err)
+	}
+	close(flushed)
+	got, err = s.OnlineReclaimStep(ctx, true)
+	if err != nil || len(got.PendingLower) != 0 || got.NextID != st.NextID || got.RangesDeleted != 1 {
+		t.Fatalf("flush resume: %+v %v", got, err)
+	}
+	finishOnline(t, s)
+}
+
+func TestOnlineReclaimDebtPressure(t *testing.T) {
+	var m pebble.Metrics
+	m.Levels[6].Size = 100 << 30 // 5GiB of debt allowed on a 100GiB store.
+	m.Compact.EstimatedDebt = 5<<30 - 1
+	if onlineReclaimPressure(&m, 12) {
+		t.Fatal("paused below debt limit")
+	}
+	m.Compact.EstimatedDebt++
+	if !onlineReclaimPressure(&m, 12) {
+		t.Fatal("ignored compaction debt")
+	}
+	m.Levels[6].Size = 10 << 40
+	m.Compact.EstimatedDebt = 64 << 30
+	if !onlineReclaimPressure(&m, 12) {
+		t.Fatal("ignored 64GiB ceiling")
+	}
+	m.Levels[6].Size = 1 << 20
+	m.Compact.EstimatedDebt = 1<<30 - 1
+	if onlineReclaimPressure(&m, 12) {
+		t.Fatal("ignored 1GiB floor")
 	}
 }
