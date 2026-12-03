@@ -43,7 +43,7 @@ func TestExactCacheRetainsLargeRangeDeletionBlock(t *testing.T) {
 		var ranges *pebble.Cache
 		if bounded {
 			c.Unref()
-			c, ranges, _ = newExactBlockCaches(budget, 0)
+			c, ranges, _ = newExactBlockCaches(budget, 0, 0)
 		}
 		func() {
 			defer c.Unref()
