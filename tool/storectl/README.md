@@ -124,6 +124,37 @@ names already present, `--engine metric` for deferred names, then optionally
 | Location to location, ring-aware | one `sync --ring RING --to NODE` per target node, all source nodes as `--source` |
 | Rebalance/resize with source deletion | `plan` → `run --engine bulk` → `--reconcile` → `--delete` |
 | Rename metrics | not supported; native transfers keep names |
+| Move a cluster's writes to fewer or other stores (shrink, merge) | see below: copy, switch, window fill, READY |
+
+### Moving writes to fewer or other stores
+
+When relays move writes to fewer stores (a shrink) or onto another cluster (a merge), copy before the switch and
+verify after it:
+
+1. **Bulk copy once**, before the switch: `sync --block BULK --no-verify` (or `--ring RING --to NODE` with every donor
+   as `--source`). Names the target lacks take the native import path, which is the fast one. This is the only data
+   step that has to precede the switch.
+2. **Retry only the recorded copy failures**: `sync --resume STATE --no-verify` copies again just the names the copy
+   journal does not mark done (failed, or never reached by an interrupted run).
+3. **Switch the writes**, one site at a time. Keep the donors in the read path until READY so readers merge both.
+   Watch every target, not only the fullest cache: a target whose commit rate stays below its intake after its share
+   of names arrives is falling behind (writeout reads each name's existing data first, so a much wider working set can
+   overwhelm the block cache). Back the step out before its write cache fills.
+4. **Fill the cutover window**: `sync ... --window cutover:FROM:UNTIL --no-full-history --changed-since COPY_START`
+   with `FROM` a little before the copy started and `UNTIL` a little after the last switch. Only names a donor wrote
+   since the copy started are scoped.
+5. **Verify once as the READY proof** (`--ready`, or `--ready-block` for an exhaustive proof that keeps the copy
+   scope), then stop the donors. Every gap window has to be backfilled and verified before READY.
+
+Do not run verify/fill rounds between the copy and the switch. Verification compares each name up to now minus the
+settle time, and while the donors still receive the writes every name written after its copy has holes at its tail.
+In one shrink, a target's first round found holes in 28M names, about 740 missing points each, which is the time since
+each name was copied; a full-history fill then imports each such name again (about 190 KB per name there) to refresh a
+tail that is stale again by the time writes move. Such rounds cannot converge before the switch.
+
+The exception is names the target already held before the copy, for example stale leftovers from an earlier layout.
+The copy skips existing names, so their missing history only arrives through verify and fill. Run that after the
+switch, scoped to those names (`--names FILE`).
 
 ## Source and target addresses
 
