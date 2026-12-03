@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -184,9 +185,9 @@ func (g *syncRedoGuard) begin(ctx context.Context, phase, store string, names []
 		}
 	}
 	b.mu.Unlock()
+	k := redoKey(phase, store, from, until)
 	g.mu.Lock()
 	var repeated int
-	k := redoKey(phase, store, from, until)
 	for _, id := range groups[""] {
 		if redoContains(g.seen[k], id) {
 			repeated++
@@ -412,27 +413,54 @@ func (g *syncRedoGuard) reindexImports(source string, from int) {
 	}
 	g.importMax[source] = last
 }
+
+// redoWithout subtracts sorted IDs from normalized ranges. Unchanged slices
+// retain their backing array; the first intersection triggers copy-on-write.
 func redoWithout(r []syncRedoRange, ids []int64) []syncRedoRange {
-	out := append([]syncRedoRange(nil), r...)
-	for _, id := range ids {
-		at := sort.Search(len(out), func(i int) bool { return out[i].Last >= id })
-		if at == len(out) || out[at].First > id {
+	if len(r) == 0 || len(ids) == 0 {
+		return r
+	}
+	at := sort.Search(len(ids), func(i int) bool { return ids[i] >= r[0].First })
+	if at == len(ids) || ids[at] > r[len(r)-1].Last {
+		return r
+	}
+	var out []syncRedoRange
+	for i, span := range r {
+		for at < len(ids) && ids[at] < span.First {
+			at++
+		}
+		if at == len(ids) || ids[at] > span.Last {
+			if out != nil {
+				out = append(out, span)
+			}
 			continue
 		}
-		hit := out[at]
-		switch {
-		case hit.First == id && hit.Last == id:
-			out = append(out[:at], out[at+1:]...)
-		case hit.First == id:
-			out[at].First++
-		case hit.Last == id:
-			out[at].Last--
-		default:
-			out[at].Last = id - 1
-			out = append(out, syncRedoRange{})
-			copy(out[at+2:], out[at+1:])
-			out[at+1] = syncRedoRange{id + 1, hit.Last}
+		if out == nil {
+			out = make([]syncRedoRange, i, len(r)+1)
+			copy(out, r[:i])
 		}
+		first, exhausted := span.First, false
+		for at < len(ids) && ids[at] <= span.Last {
+			id := ids[at]
+			at++
+			if id < first { // Duplicate dirty IDs subtract only once.
+				continue
+			}
+			if first < id {
+				out = append(out, syncRedoRange{first, id - 1})
+			}
+			if id == span.Last {
+				exhausted = true
+				break
+			}
+			first = id + 1
+		}
+		if !exhausted {
+			out = append(out, syncRedoRange{first, span.Last})
+		}
+	}
+	if out == nil {
+		return r
 	}
 	return out
 }
@@ -469,11 +497,23 @@ func (g *syncRedoGuard) cleanWork(ctx context.Context, row syncRow) []syncRedoWo
 	for _, x := range row.Resolved {
 		add(x.Name)
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for k, r := range g.seen {
-		g.seen[k] = redoWithout(r, dirty)
+	// Most verified batches are clean. Their cost must not grow with all
+	// historical scopes. Dirty IDs still invalidate every affected older scope,
+	// including keys that are absent from this batch.
+	if len(dirty) > 0 {
+		slices.Sort(dirty)
+		g.mu.Lock()
+		for k, r := range g.seen {
+			next := redoWithout(r, dirty)
+			if len(next) == 0 {
+				delete(g.seen, k)
+			} else if &next[0] != &r[0] {
+				g.seen[k] = next
+			}
+		}
+		g.mu.Unlock()
 	}
+	// Receipt subtraction, coalescing and sorting need only the batch lock.
 	var work []syncRedoWork
 	for _, w := range b.work {
 		w.IDs = redoWithout(w.IDs, dirty)
