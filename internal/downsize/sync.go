@@ -85,6 +85,7 @@ type syncBackend interface {
 
 type syncOptions struct {
 	retryWindowSelections bool
+	retryQuarantine       bool
 
 	issues           *syncIssues
 	noCopy, noVerify bool
@@ -174,7 +175,19 @@ type syncInvalidation struct {
 	Windows syncRanges `json:"windows,omitempty"` // empty means the entire verified scope
 }
 
+// syncDonorStep records a deliberate per-donor comparison exclusion. It is
+// evidence, not a failed name or a proof of finer-resolution coverage.
+type syncDonorStep struct {
+	Name       string `json:"name"`
+	Source     string `json:"source"`
+	Window     string `json:"window"`
+	SourceStep int64  `json:"source_step"`
+	TargetStep int64  `json:"target_step"`
+	Reason     string `json:"reason"`
+}
+
 type syncRow struct {
+	DonorSteps            []syncDonorStep          `json:"donor_steps,omitempty"`
 	WindowEvidence        []syncWindowEvidence     `json:"window_evidence,omitempty"`
 	MutationObserved      bool                     `json:"mutation_observed,omitempty"`
 	LegacyExpiry          map[string]int64         `json:"legacy_expiration_receipts,omitempty"`
@@ -431,6 +444,9 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 	}
 
 	defer func() { result = errors.Join(result, o.issues.checkpoint()) }()
+	if err := retryQuarantinedWindows(ctx, o, b); err != nil {
+		return err
+	}
 	s := &syncer{o: o, b: b, j: j, forbid: map[string]bool{}, failedCp: map[string]bool{}, copied: map[string]bool{}, started: time.Now()}
 	// Read the previous progress file before any phase begins or rewrites it.
 	s.prog.bytes = newByteProgress(filepath.Join(o.state, "progress.json"))

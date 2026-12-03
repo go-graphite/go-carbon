@@ -1400,3 +1400,42 @@ This operational flag is not saved and does not change the data scope. It allows
 only original unresolved selection membership to be re-resolved; it does not
 waive copy failures or edit/delete the original terminal rows. Once their names
 have durable resolutions, those terminal rows no longer block a normal resume.
+
+### Rechecking window quarantine
+
+For a windows-only job, an explicit resume can retry verification quarantines:
+
+```sh
+storectl sync --resume /path/to/state --retry-quarantine --retry-window-selections --streams 32 --rate 0
+```
+
+`--retry-quarantine` defaults off and is never saved in the configuration. It
+requires copying and verification. It accepts only entries from the `verify`
+phase with reason `schema_step_mismatch`, `round_limit`, or
+`native window copy unconverged: window boundary: incomplete source boundary bucket`.
+Policy exclusions and other quarantine reasons remain excluded.
+
+Each explicit retry creates `quarantine-retry-*/` with the exact original entries
+in `original-quarantine.json`, the selected names, a fresh sync journal, and a
+`resolved.json` closeout. It compares and repairs only those names over the
+original windows, with the original donors in priority order. Root quarantine
+entries remain in force until fresh verification succeeds for each name.
+Cancellation and unresolved names retain their original exclusions and evidence;
+retrying again creates a new observation. Successful names are removed from the
+active quarantine, with their prior entries and proof retained in the child.
+The remaining root job must still pass its normal completion gates.
+
+Window verification compares donors at the target's serving step. When another
+donor matches that step, a coarser donor is skipped for that name and window;
+`donor_steps` in the verification journal records its source, both steps, and
+`coarser_donor_skipped`. Coarse data never certifies missing fine points. Without
+a matching donor the step mismatch still fails. Finite target values keep their
+original bits, including conflicts with donor values.
+
+Historical boundary exports end at the donor pin's snapshot, rounded down to the
+archive step. An expired pin gets one private refresh. HTTP failures report the
+donor, metric, status and at most 4096 response-body bytes. This fixes exports
+that previously extended past a committed snapshot; it does not waive an
+`incomplete source boundary bucket`. A missing target bucket still requires its
+source point and a later closed coarse bucket, even for the client's own metrics
+or a sparse daily archive.
