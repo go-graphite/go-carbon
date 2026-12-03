@@ -9,6 +9,10 @@ A stopped donor can instead use `serve-readonly` (below).
 
 ## Plugins
 
+Downstream builds may replace `site_commands.go` to compile site commands into storectl.
+Site commands run in the same executable; upstream built-ins win clashes with a warning.
+`storectl plugins` lists site commands separately; plugins cannot shadow them.
+
 `storectl example [args]` runs an executable named `storectl-example` when
 `example` is not a built-in command. Names must match `[a-z0-9][a-z0-9-]*`.
 Built-ins always take precedence. Search uses each directory in

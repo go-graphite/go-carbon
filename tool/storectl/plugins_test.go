@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,9 +13,18 @@ import (
 	"github.com/go-graphite/go-carbon/internal/downsize"
 )
 
-func TestPluginProcess(_ *testing.T) {
+func TestPluginProcess(t *testing.T) {
 	if os.Getenv("STORECTL_TEST_PROCESS") != "1" {
 		return
+	}
+	if os.Getenv("STORECTL_TEST_SITE_COMMANDS") == "1" {
+		overrideSiteCommands(t, map[string]func([]string) error{
+			"site-example": func(args []string) error {
+				fmt.Printf("site args=%q\n", args)
+				return nil
+			},
+			"another-site": func([]string) error { return nil },
+		})
 	}
 	for i, arg := range os.Args {
 		if arg == "--" {
