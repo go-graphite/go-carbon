@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"sort"
+	"sync"
 
 	"github.com/go-graphite/go-carbon/internal/downsize"
 	"github.com/go-graphite/go-carbon/internal/mergepass"
@@ -40,6 +42,7 @@ func version() string {
 }
 
 func main() {
+	mainCommands()
 	if len(os.Args) == 2 && os.Args[1] == "--version" {
 		fmt.Println("storectl", version())
 		return
@@ -60,8 +63,7 @@ func main() {
 	}
 }
 
-// mainCommands is also used to exclude built-ins from plugin discovery.
-func mainCommands() map[string]func([]string) error {
+func upstreamCommands() map[string]func([]string) error {
 	return map[string]func([]string) error{
 		"serve-readonly": serveReadOnly,
 		"maintain":       maintain,
@@ -74,14 +76,54 @@ func mainCommands() map[string]func([]string) error {
 	}
 }
 
+// commandSet resolves the compiled commands once, including clash warnings.
+// Tests replace the registry without changing the downstream replacement file.
+type commandSet struct {
+	once     sync.Once
+	loadSite func() map[string]func([]string) error
+	main     map[string]func([]string) error
+	site     map[string]func([]string) error
+}
+
+var commandRegistry = &commandSet{loadSite: siteCommands}
+
+// mainCommands is also used to exclude built-ins from plugin discovery.
+func mainCommands() map[string]func([]string) error {
+	commandRegistry.once.Do(func() {
+		commandRegistry.main = upstreamCommands()
+		commandRegistry.site = make(map[string]func([]string) error)
+		for name, handler := range commandRegistry.loadSite() {
+			_, builtin := commandRegistry.main[name]
+			if builtin || downsize.IsCommand(name) || name == "--version" {
+				fmt.Fprintf(os.Stderr, "warning: ignoring site command %q: reserved by a built-in\n", name)
+				continue
+			}
+			commandRegistry.main[name] = handler
+			commandRegistry.site[name] = handler
+		}
+	})
+	return commandRegistry.main
+}
+
+func siteCommandNames() []string {
+	mainCommands()
+	names := make([]string, 0, len(commandRegistry.site))
+	for name := range commandRegistry.site {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
 func isBuiltin(name string) bool {
 	_, ok := mainCommands()[name]
 	return ok || downsize.IsCommand(name) || name == "--version"
 }
 
 func run(args []string) error {
+	commands := mainCommands()
 	if len(args) > 0 {
-		if handler, ok := mainCommands()[args[0]]; ok {
+		if handler, ok := commands[args[0]]; ok {
 			return handler(args[1:])
 		}
 		if !downsize.IsCommand(args[0]) && validPluginName(args[0]) {

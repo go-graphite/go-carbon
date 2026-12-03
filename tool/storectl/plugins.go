@@ -58,6 +58,13 @@ func listPlugins(args []string) error {
 	if len(args) != 0 {
 		return fmt.Errorf("usage: storectl plugins")
 	}
+	if names := siteCommandNames(); len(names) != 0 {
+		fmt.Fprintln(os.Stdout, "Site commands (compiled in):")
+		for _, name := range names {
+			fmt.Fprintln(os.Stdout, name)
+		}
+		fmt.Fprintln(os.Stdout, "\nPlugins:")
+	}
 	seen := make(map[string]bool)
 	for _, dir := range pluginDirectories() {
 		entries, err := os.ReadDir(dir)
