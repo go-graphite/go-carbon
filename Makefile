@@ -58,6 +58,8 @@ WHISPER_VENDOR_TESTS := \
 # Regenerate dependencies and reapply the documented local dependency fixes.
 vendor:
 	$(GO) mod vendor
+	pebble_source="$$($(GO) list -mod=mod -m -f '{{with .Replace}}{{.Dir}}{{end}}' github.com/cockroachdb/pebble)"; \
+	cp "$$pebble_source/get_range_bound_test.go" vendor/github.com/cockroachdb/pebble/
 	whisper_version=$$($(GO) list -m -f '{{.Version}}' github.com/go-graphite/go-whisper); \
 	whisper_source="$$($(GO) env GOMODCACHE)/github.com/go-graphite/go-whisper@$$whisper_version"; \
 	for whisper_test in $(WHISPER_VENDOR_TESTS); do \
@@ -65,13 +67,7 @@ vendor:
 	done
 	patch --batch --fuzz=0 -p1 < patches/whisper-oracle-fixtures.patch
 	patch --batch --fuzz=0 -p1 < patches/vellum-builder-reuse.patch
-	patch --batch --fuzz=0 -p1 < patches/pebble-async-wal-rotation.patch
-	patch --batch --fuzz=0 -p1 < patches/pebble-explicit-cache-shards.patch
-	patch --batch --fuzz=0 -p1 < patches/pebble-range-delete-cache.patch
-	patch --batch --fuzz=0 -p1 < patches/pebble-provider-dir-sync.patch
 	patch --batch --fuzz=0 -p1 < patches/protobuf-json-stable-spacing.patch
-	patch --batch --fuzz=0 -p1 < patches/pebble-integration-delta.patch
-	patch --batch --fuzz=0 -p1 < patches/pebble-visible-sequence.patch
 
 GOLANGCI_LINT ?= golangci-lint
 .PHONY: lint

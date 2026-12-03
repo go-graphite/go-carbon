@@ -118,3 +118,5 @@ require (
 	google.golang.org/genproto/googleapis/api v0.0.0-20260715232425-e75dac1f907d // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261019180522-ce908d29299b // indirect
 )
+
+replace github.com/cockroachdb/pebble => github.com/go-graphite/pebble v1.1.6-0.20261203191019-e9bad9da5536
