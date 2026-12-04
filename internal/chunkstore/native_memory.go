@@ -20,13 +20,49 @@ const (
 	nativeRangeMetadataBytes  = 16 << 20
 	nativeMetricBytes         = 128 << 20
 	nativeMetricPoints        = 32 << 20
-	nativeTableBytes          = 8 << 20
 	nativeTableWriters        = 8
-	nativeIngestFiles         = 8
 	nativeCombineBatch        = 32
 	nativeCombineMemory       = 2 << 30
 	nativeCombineWorkerMemory = 1 << 30
 )
+
+// nativeTableLimits shapes an import's staged SSTs and Pebble ingest calls.
+// Every ingest call is sequenced through Pebble's commit pipeline: concurrent
+// commits wait for its target-level search (per table, under the DB mutex) and
+// its single MANIFEST sync (per call). Fewer, larger tables and fewer calls
+// shorten that total wait. Table bounds still never cross a key namespace, so
+// tables cover only reserved IDs and can be placed below foreground data.
+type nativeTableLimits struct {
+	// writers is the number of namespace tables open at once. The least
+	// recently written table is closed first, so the shared history bucket
+	// stays open while sparse hourly buckets come and go.
+	writers int
+	// tableBytes closes one table; openBytes closes all open tables, which
+	// bounds index/filter builder memory independently of range history.
+	tableBytes, openBytes uint64
+	// ingestFiles and ingestBytes bound one IngestWithStats call.
+	ingestFiles int
+	ingestBytes uint64
+	// buffer is the write buffer of each open table file.
+	buffer int
+	// closeAll closes every open table at the writer limit (previous shape).
+	closeAll bool
+}
+
+// 1,024 open tables cover the hourly buckets of a range written over weeks;
+// each holds a small write buffer and one data block (tens of KiB).
+var defaultNativeTableLimits = nativeTableLimits{writers: 1024, tableBytes: 128 << 20, openBytes: 256 << 20, ingestFiles: 32, ingestBytes: 512 << 20, buffer: 16 << 10}
+
+// legacyNativeTableLimits is the previous shape (8 open tables, 8 MiB, 8
+// tables per ingest call). Tests and benchmarks compare against it.
+var legacyNativeTableLimits = nativeTableLimits{writers: 8, tableBytes: 8 << 20, openBytes: 8 << 20, ingestFiles: 8, ingestBytes: 1 << 62, buffer: 256 << 10, closeAll: true}
+
+func (s *Store) nativeTableLimits() nativeTableLimits {
+	if s.nativeLimits.writers == 0 {
+		return defaultNativeTableLimits
+	}
+	return s.nativeLimits
+}
 
 const (
 	DefaultNativeImportConcurrency = 1
@@ -363,18 +399,34 @@ func (io *nativeRetireIO) DeletePrefix(prefix []byte) error { return io.remove(p
 
 // Pebble ingestion is synchronous and has no context API. Check cancellation
 // between bounded groups; never detach an ingest goroutine on cancellation.
+// Groups are bounded by table count and bytes, so one call's commit-pipeline
+// hold stays bounded while a range needs few calls.
 func (s *Store) ingestNativeFiles(ctx context.Context, paths []string) error {
+	limits := s.nativeTableLimits()
 	for len(paths) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n := min(nativeIngestFiles, len(paths))
+		n, size := 0, uint64(0)
+		for n < len(paths) && n < limits.ingestFiles {
+			info, err := s.fs.Stat(paths[n])
+			if err != nil {
+				return err
+			}
+			if n > 0 && size+uint64(info.Size()) > limits.ingestBytes {
+				break
+			}
+			size += uint64(info.Size())
+			n++
+		}
 		stats, err := s.db.IngestWithStats(paths[:n])
 		if err != nil {
 			s.nativeWriteFailed(err)
 			return err
 		}
 		s.nativeCounters.sst.Add(stats.Bytes)
+		s.nativeCounters.ingestCalls.Add(1)
+		s.nativeCounters.ingestTables.Add(uint64(n))
 		s.ingestStats.tables.Add(uint64(n))
 		s.ingestStats.bytes.Add(stats.Bytes)
 		s.ingestStats.l0Bytes.Add(stats.ApproxIngestedIntoL0Bytes)
