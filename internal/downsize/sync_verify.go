@@ -199,6 +199,7 @@ func (s *syncer) verifyBatch(ctx context.Context, round int, names []string) (sy
 		row.Short = append(row.Short, part.Short...)
 		row.Skipped = append(row.Skipped, part.Skipped...)
 		row.Resolved = append(row.Resolved, part.Resolved...)
+		row.DonorSteps = append(row.DonorSteps, part.DonorSteps...)
 	}
 	return row, nil
 }
@@ -321,6 +322,10 @@ func (s *syncer) verifyWindows(ctx context.Context, row *syncRow, names []string
 			row.Holes = append(row.Holes, hole)
 		}
 		row.Skipped = append(row.Skipped, verdict.Skipped...)
+		for _, evidence := range verdict.DonorSteps {
+			evidence.Window = w.Name
+			row.DonorSteps = append(row.DonorSteps, evidence)
+		}
 	}
 	return nil
 }
@@ -566,9 +571,34 @@ func (s *syncer) checkWindow(ctx context.Context, row *syncRow, names []string, 
 	}
 	compareStart := time.Now()
 	defer func() { s.prog.compareNanos.Add(int64(time.Since(compareStart))) }()
+	// A matching donor can be on the digest fast path, or in the detailed
+	// reads. Establish eligibility independently of donor order. Holes from a
+	// matching donor still fail normally; a coarse donor cannot fill them.
+	matched := map[string]bool{}
+	for _, c := range checks {
+		if c.fetchErr != nil {
+			continue
+		}
+		for _, n := range c.subset {
+			step := targetPoints[n].Step
+			if step <= 0 {
+				continue
+			}
+			if sv, ok := c.points[n]; ok {
+				if sv.Step == step {
+					matched[n] = true
+				}
+			} else if byDigest && c.err == nil {
+				if d := c.digest[n]; len(d) > 0 && d[0].Step == step {
+					if mismatch, _ := syncDigestMismatch(d, targetDigest[n]); !mismatch {
+						matched[n] = true
+					}
+				}
+			}
+		}
+	}
 	for _, c := range checks {
 		source, detail, got, err := c.source, c.detail, c.points, c.fetchErr
-		row.Holes = append(row.Holes, c.coarse...)
 		if errors.Is(err, errSyncStoreDown) {
 			for _, n := range detail {
 				row.Skipped = append(row.Skipped, syncSkip{n, "source down: " + source})
@@ -578,9 +608,23 @@ func (s *syncer) checkWindow(ctx context.Context, row *syncRow, names []string, 
 		if err != nil {
 			return fmt.Errorf("source %s fetch: %w", source, err)
 		}
+		skippedCoarse := map[string]bool{}
+		for _, n := range detail {
+			sv, tv := got[n], targetPoints[n]
+			skippedCoarse[n] = tv.Step > 0 && sv.Step > tv.Step && matched[n]
+		}
+		for _, h := range c.coarse {
+			if !skippedCoarse[h.Name] {
+				row.Holes = append(row.Holes, h)
+			}
+		}
 		for _, n := range detail {
 			sv, ok := got[n]
 			tv := targetPoints[n]
+			if skippedCoarse[n] {
+				row.DonorSteps = append(row.DonorSteps, syncDonorStep{Name: n, Source: source, Window: w.Name, SourceStep: sv.Step, TargetStep: tv.Step, Reason: "coarser_donor_skipped"})
+				continue
+			}
 			if !ok || sv.Step <= 0 || (tv.Step != 0 && tv.Step != sv.Step) {
 				if ok && sv.Step > 0 {
 					row.Skipped = append(row.Skipped, syncSkip{n, "schema_step_mismatch"})

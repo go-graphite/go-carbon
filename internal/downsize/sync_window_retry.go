@@ -16,7 +16,7 @@ import (
 )
 
 const syncWindowSelectionReason = "source window selection unresolved: missing metadata or pending snapshot"
-const syncWindowSelectionStall = 2 * time.Minute
+const syncWindowSelectionStall = 30 * time.Minute
 
 type syncWindowSelectionKey struct {
 	group  int
@@ -102,6 +102,9 @@ func (s *syncer) waitWindowSelections(ctx context.Context) error {
 			}
 		}
 		if pending == 0 {
+			s.j.mu.Lock()
+			s.j.progress.RepairFailedNames = 0
+			s.j.mu.Unlock()
 			return nil
 		}
 		if s.windowRetryCopyError != nil {
@@ -431,7 +434,12 @@ func (s *syncer) retryWindowRows(ctx context.Context, rows []syncRow, resolved m
 			prepareWindowSelection(context.Context, string, []string) error
 		}); ok && !s.o.noCopy && !selectionFailed && len(refresh) > 0 {
 			if err := b.prepareWindowSelection(ctx, r.Source, refresh); err != nil {
-				return stats, err
+				if ctx.Err() != nil {
+					return stats, ctx.Err()
+				}
+				event("sync_window_retry_failed", map[string]any{"source": r.Source, "stage": "flush", "error": err.Error(), "retained": true})
+				stats.remaining += len(names)
+				continue
 			}
 			for _, n := range refresh {
 				delete(unknown, n)
@@ -447,6 +455,43 @@ func (s *syncer) retryWindowRows(ctx context.Context, rows []syncRow, resolved m
 		if selectionFailed {
 			stats.remaining += len(names)
 			continue
+		}
+		var sourceProof []syncSkip
+		var windowProof []syncWindowEvidence
+		var evidenceNames []string
+		for _, n := range names {
+			if unknown[n] || !relevant[n] {
+				evidenceNames = append(evidenceNames, n)
+			}
+		}
+		if len(evidenceNames) > 0 {
+			proof, err := s.resolveWindowEvidence(ctx, r.Source, evidenceNames)
+			if err != nil {
+				if ctx.Err() != nil {
+					return stats, ctx.Err()
+				}
+				event("sync_window_retry_failed", map[string]any{"level": "warn", "source": r.Source, "stage": "window evidence", "error": err.Error(), "retained": true})
+				stats.remaining += len(names)
+				continue
+			}
+			for _, n := range evidenceNames {
+				p := proof[n]
+				if p.known && !p.positive && !p.empty {
+					unknown[n] = true
+				}
+				if p.positive || p.empty {
+					delete(unknown, n)
+					relevant[n] = p.positive
+					windowProof = append(windowProof, p.evidence...)
+					if p.empty {
+						reason := "source_window_empty"
+						if p.expected {
+							reason = "expected_absent_source_window"
+						}
+						sourceProof = append(sourceProof, syncSkip{Name: n, Reason: reason})
+					}
+				}
+			}
 		}
 		// Missing window metadata needs a fresh absence proof. A source-local
 		// proof resolves only this source's selection; peer selections and final
@@ -474,7 +519,6 @@ func (s *syncer) retryWindowRows(ctx context.Context, rows []syncRow, resolved m
 			}
 		}
 
-		var sourceProof []syncSkip
 		if len(uncertain) > 0 {
 			absent, err := s.windowSourceAbsent(ctx, r.Source, uncertain)
 			if err != nil {
@@ -562,7 +606,7 @@ func (s *syncer) retryWindowRows(ctx context.Context, rows []syncRow, resolved m
 			}
 		}
 		if len(done) > 0 {
-			if err := s.j.append(syncRow{Kind: "window-resolved", Round: r.Round, Source: r.Source, Selected: done, Copied: copied, Resolved: sourceProof}); err != nil {
+			if err := s.j.append(syncRow{Kind: "window-resolved", Round: r.Round, Source: r.Source, Selected: done, Copied: copied, Resolved: sourceProof, WindowEvidence: windowProof}); err != nil {
 				return stats, err
 			}
 			if resolved[k] == nil {

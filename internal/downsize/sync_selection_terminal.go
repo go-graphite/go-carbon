@@ -71,11 +71,37 @@ func (s *syncer) savedWindowSelectionFailure() error {
 	if len(rows) == 0 {
 		return nil
 	}
+	resolved := s.resolvedWindowSelections()
+	pending := map[syncKey]bool{}
+	for _, row := range s.j.find(func(r syncRow) bool { return r.Kind == "window-selected" }) {
+		for _, skip := range row.Skipped {
+			if !resolved[syncWindowSelectionKey{row.Round, row.Source}][skip.Name] {
+				pending[syncKey{skip.Name, row.Source}] = true
+			}
+		}
+	}
 	var residuals []syncResidual
 	for _, row := range rows {
 		for _, hole := range row.Holes {
-			residuals = append(residuals, syncResidual{hole, syncWindowSelectionReason})
+			key := syncKey{hole.Name, hole.Source}
+			if pending[key] {
+				if !s.o.retryWindowSelections {
+					residuals = append(residuals, syncResidual{hole, syncWindowSelectionReason})
+				}
+			} else {
+				// A terminal row without an original selection cannot be waived.
+				known := false
+				for k, names := range resolved {
+					known = known || k.source == hole.Source && names[hole.Name]
+				}
+				if !known {
+					residuals = append(residuals, syncResidual{hole, syncWindowSelectionReason})
+				}
+			}
 		}
+	}
+	if len(residuals) == 0 {
+		return nil
 	}
 	return s.windowSelectionFailure(residuals, false)
 }

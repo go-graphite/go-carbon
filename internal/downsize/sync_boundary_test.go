@@ -24,17 +24,18 @@ import (
 func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		existing, later, recent, gap bool
-		status, failures             int
+		existing, later, recent, gap, oldPin bool
+		status, failures                     int
 	}{
-		{later: true}, {existing: true, later: true}, {}, {existing: true},
+		{later: true}, {later: true, oldPin: true}, {existing: true, later: true}, {}, {existing: true},
 		{existing: true, later: true, recent: true}, {later: true, recent: true}, {later: true, gap: true},
 		{later: true, status: http.StatusGone, failures: 1},
+		{later: true, oldPin: true, status: http.StatusGone, failures: 1},
 		{later: true, status: http.StatusGone, failures: 2},
 		{later: true, status: http.StatusServiceUnavailable, failures: 1},
 	} {
 		existing := tc.existing
-		t.Run(map[bool]string{false: "hole", true: "target-wins"}[existing]+map[bool]string{false: "/trailing", true: "/historical"}[tc.later]+map[bool]string{false: "", true: "/recent"}[tc.recent]+map[bool]string{false: "", true: "/gap"}[tc.gap]+fmt.Sprintf("/status%d-failures%d", tc.status, tc.failures), func(t *testing.T) {
+		t.Run(map[bool]string{false: "hole", true: "target-wins"}[existing]+map[bool]string{false: "/trailing", true: "/historical"}[tc.later]+map[bool]string{false: "", true: "/recent"}[tc.recent]+map[bool]string{false: "", true: "/gap"}[tc.gap]+fmt.Sprintf("/oldPin%t/status%d-failures%d", tc.oldPin, tc.status, tc.failures), func(t *testing.T) {
 			ctx := context.Background()
 			// The repair path intentionally uses real time. Put the recent
 			// source clock beyond the test deadline so its incomplete bucket
@@ -104,7 +105,21 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 			var boundaryMu sync.Mutex
 			var expiredID string
 			var boundaryBody []byte
+			snapshotEnd := time.Now().Unix()/60*60 - 120
+			var pins atomic.Int64
 			donor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.oldPin && r.URL.Path == "/v1/native/source" && r.Method == http.MethodPost {
+					recorder := httptest.NewRecorder()
+					sourceHandler.ServeHTTP(recorder, r)
+					var pin map[string]any
+					if e := json.Unmarshal(recorder.Body.Bytes(), &pin); e != nil {
+						t.Error(e)
+						return
+					}
+					pin["SnapshotStartedAt"] = time.Unix(snapshotEnd+17+(pins.Add(1)-1)*60, 0).UTC()
+					_ = json.NewEncoder(w).Encode(pin)
+					return
+				}
 				if r.URL.Path == "/v1/native/export" {
 					exports.Add(1)
 					raw, e := io.ReadAll(r.Body)
@@ -120,6 +135,10 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 					}
 					if e := json.Unmarshal(raw, &request); e != nil {
 						t.Error(e)
+						return
+					}
+					if tc.oldPin && request.Window != nil && request.Window.Until > snapshotEnd+17+(pins.Load()-1)*60 {
+						http.Error(w, "committed window source requires a closed historical window", http.StatusBadRequest)
 						return
 					}
 					if request.Window != nil && request.Window.Until > base+20 {
@@ -139,6 +158,15 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 							_ = json.Unmarshal(raw, &next)
 							delete(first, "Session")
 							delete(next, "Session")
+							if tc.oldPin {
+								a := first["Window"].(map[string]any)
+								b := next["Window"].(map[string]any)
+								if b["Until"].(float64) != a["Until"].(float64)+60 {
+									t.Errorf("refreshed pin did not update boundary: %s / %s", boundaryBody, raw)
+								}
+								delete(a, "Until")
+								delete(b, "Until")
+							}
 							a, _ := json.Marshal(first)
 							b, _ := json.Marshal(next)
 							if !bytes.Equal(a, b) || request.Session == expiredID {
@@ -150,7 +178,7 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 								sourceHandler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodDelete, "/v1/native/source/"+request.Session, nil))
 								// Let the real donor return 410 for the vanished pin.
 							} else {
-								http.Error(w, "unavailable", tc.status)
+								http.Error(w, "unavailable: "+strings.Repeat("x", 10000), tc.status)
 								return
 							}
 						}
@@ -177,6 +205,11 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 				if tc.status != 0 && (tc.status != http.StatusGone || tc.failures > 1) {
 					if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("boundary export: HTTP %d", tc.status)) {
 						t.Fatalf("expected bounded export failure: %+v %v", res, err)
+					}
+					if !strings.Contains(err.Error(), donor.URL) || !strings.Contains(err.Error(), "sparse") || !strings.Contains(err.Error(), "unavailable") || len(err.Error()) > 4500 {
+						if tc.status != http.StatusGone {
+							t.Fatalf("missing bounded donor/name/body context: %.4600s", err)
+						}
 					}
 					wantCalls := 1
 					if tc.status == http.StatusGone {

@@ -99,7 +99,7 @@ type stalledSelectionBackend struct {
 }
 
 func (b stalledSelectionBackend) WindowPresence(context.Context, string, []string, syncRange) (map[string][]syncDigest, error) {
-	*b.now = b.now.Add(3 * time.Minute)
+	*b.now = b.now.Add(syncWindowSelectionStall + time.Minute)
 	return map[string][]syncDigest{"pending": {{Hash: syncWindowUnresolved}}}, nil
 }
 func TestSelectionWaitStalledFrontierFailsWithNames(t *testing.T) {
