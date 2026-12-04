@@ -172,7 +172,8 @@ type Options struct {
 	// CacheShards sets the primary block cache shard count (exact stores).
 	// Zero chooses up to four per execution thread, targeting 4 MiB per
 	// shard for primary budgets below 1 GiB and 256 MiB for larger budgets,
-	// with at least four shards. More shards reduce contention but can prevent
+	// after allowing for the memtable queue and one recycled memtable, with
+	// at least four shards. More shards reduce contention but can prevent
 	// large indexes from fitting in any individual shard.
 	CacheShards int
 	// TableCacheShards sets the table cache shard count; zero keeps Pebble's
@@ -676,7 +677,12 @@ func Open(dir string, options Options) (*Store, error) {
 	}
 	if options.CacheSize > 0 {
 		if options.ExactBlocks {
-			s.cache, s.rangeDelCache, s.cacheShards = newExactBlockCaches(options.CacheSize, options.CacheShards)
+			// Pebble charges both queued and recycled memtables to the primary
+			// cache. Size shards for the remaining block budget, not MaxSize.
+			// Read-only WAL replay also allocates charged memtables.
+			count := uint64(opts.MemTableStopWritesThreshold + 1)
+			reserved := int64(min(opts.MemTableSize, uint64(math.MaxInt64)/count) * count)
+			s.cache, s.rangeDelCache, s.cacheShards = newExactBlockCaches(options.CacheSize, options.CacheShards, reserved)
 			opts.RangeDelCache = s.rangeDelCache
 		} else {
 			s.cache = pebble.NewCache(options.CacheSize)
@@ -835,10 +841,10 @@ func Open(dir string, options Options) (*Store, error) {
 // Keep ordinary data/index concurrency while isolating the large range-deletion
 // blocks produced by reconciliation. Shared larger shards made eviction of a
 // large block hold up ordinary metadata reads. The combined budget is unchanged.
-func newExactBlockCaches(size int64, shards int) (*pebble.Cache, *pebble.Cache, int) {
+func newExactBlockCaches(size int64, shards int, reserved int64) (*pebble.Cache, *pebble.Cache, int) {
 	ranges := min(size/8, int64(1<<30))
 	if shards <= 0 {
-		shards = exactBlockCacheShards(size-ranges, runtime.GOMAXPROCS(0))
+		shards = exactBlockCacheShards(size-ranges, runtime.GOMAXPROCS(0), reserved)
 	}
 	return pebble.NewCacheWithShards(size-ranges, shards), pebble.NewCacheWithShards(ranges, 4), shards
 }
@@ -848,14 +854,28 @@ func newExactBlockCaches(size int64, shards int) (*pebble.Cache, *pebble.Cache, 
 // affordable count instead, preserving small-cache overhead and total capacity.
 // Large caches need room for the 158 MiB top-level indexes produced by large
 // ingests: a block larger than a shard is rejected on every read. Reserve at
-// least 256 MiB per shard when the total budget can support four such shards.
+// least 256 MiB per shard after memtable reservations when the remaining budget
+// can support four such shards. Otherwise preserve the four-shard floor.
 // Large range-deletion blocks keep their separate, less-partitioned cache.
-func exactBlockCacheShards(size int64, procs int) int {
+func exactBlockCacheShards(size int64, procs int, reserved int64) int {
 	minimumShard := int64(4 << 20)
 	if size >= 1<<30 {
 		minimumShard = 256 << 20
 	}
-	return max(4, int(min(int64(4*max(1, procs)), size/minimumShard)))
+	reserved = max(int64(0), reserved)
+	available := max(int64(0), size-reserved)
+	shards := max(4, int(min(int64(4*max(1, procs)), available/minimumShard)))
+	// Pebble divides capacity down and reservations up independently. At an
+	// exact budget boundary, this can leave a shard one byte below the floor.
+	for shards > 4 {
+		n := int64(shards)
+		shardReserve := reserved/n + min(int64(1), reserved%n)
+		if size/n-shardReserve >= minimumShard {
+			break
+		}
+		shards--
+	}
+	return shards
 }
 
 // ReadCacheEpoch identifies a process-local cache namespace. Ordinary ingestion
