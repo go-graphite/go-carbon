@@ -106,3 +106,20 @@ complete. The example below uses the same explicit bounds as the replay:
   -from 2026-11-10T12:00:00Z -until 2026-11-10T13:00:00Z \
   -names-file names.txt -lookback 0 -dry-run
 ```
+
+## Sharded replica rings
+
+For FNV-1a jump-hash rings, set `-replica-ring-size N` and list each ring's
+URLs in bucket order, first the preferred ring and then fallback rings. Each
+name is fetched only from its owning bucket in each ring, preserving ordered
+fallback and checkpoint confirmation. All rings must have N members. In this
+mode `-replica-rps` caps each host independently; concurrency remains global.
+
+```sh
+./replica-backfill -local http://127.0.0.1:8080 -ingest 127.0.0.1:2003 \
+  -from 2026-12-04T09:30:00Z -until 2026-12-04T09:48:00Z \
+  -names-file owned-names.txt -lookback 0 -replica-ring-size 2 \
+  -replica http://primary-0:8080,http://primary-1:8080 \
+  -replica http://fallback-0:8080,http://fallback-1:8080 \
+  -replica-rps 250 -concurrency 32 -checkpoint replay.json -dry-run
+```
