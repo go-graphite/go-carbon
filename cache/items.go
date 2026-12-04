@@ -119,6 +119,10 @@ type itemMap struct {
 	bytes      int64
 	pointBytes int64 // sum of queued compact buffer capacities, under the shard lock
 	deadlines  *queueDeadlines
+	// The current table remains authoritative until the replacement is complete.
+	// Mutations are mirrored; each insertion copies a bounded prefix.
+	rebuilding   *itemMap
+	rehashCursor int
 }
 
 func (m *itemMap) get(name string) *item {
@@ -174,24 +178,7 @@ func (m *itemMap) setHashed(hash uint64, it *item) int {
 		m.control = make([]byte, 8)
 		m.deadlines = nil
 	}
-	if (m.used+1)*itemMapLoadDenominator > len(m.slots)*itemMapLoadNumerator {
-		n := len(m.slots)
-		if (m.n+1)*itemMapLoadDenominator > n*itemMapLoadNumerator {
-			n *= 2
-		}
-		old := m.slots
-		m.deadlines = nil
-		m.slots, m.n, m.used, m.bytes = make([]itemSlot, n), 0, 0, 0
-		m.pointBytes = 0
-		m.control = make([]byte, n)
-		for _, slot := range old {
-			if slot.item != nil {
-				// Preserve numeric-hint invalidation at a table rebuild.
-				slot.item.unbindStreamItem()
-				m.setHashed(slot.item.hash, slot.item)
-			}
-		}
-	}
+	m.rehashStep()
 	tag := itemTag(hash)
 	mask := len(m.slots) - 1
 	free := -1
@@ -212,6 +199,9 @@ func (m *itemMap) setHashed(hash uint64, it *item) int {
 				m.n++
 				m.bytes += it.memoryBytes()
 				m.pointBytes += int64(cap(it.compact.buf))
+				if m.rebuilding != nil {
+					m.rebuilding.setHashed(hash, it)
+				}
 				return free
 			}
 		} else if m.control[i] == tag && slot.item.hash == hash && slot.item.Metric == it.Metric {
@@ -223,14 +213,93 @@ func (m *itemMap) setHashed(hash uint64, it *item) int {
 			}
 			slot.item = it
 			m.invalidateDeadline(i)
+			if m.rebuilding != nil {
+				m.rebuilding.setHashed(hash, it)
+			}
 			return i
 		}
+	}
+}
+
+// rehashSlots bounds the catalog work charged to any one admission. Keeping
+// the old table authoritative also keeps readers and queue snapshots on one
+// table: no two-table lookup or duplicate queue entries are needed.
+const rehashSlots = 64
+
+func newItemTable(n int) *itemMap {
+	return &itemMap{slots: make([]itemSlot, n), control: make([]byte, n)}
+}
+
+func (m *itemMap) rehashSize() int {
+	if m.rebuilding != nil || len(m.slots) == 0 || (m.used+1)*itemMapLoadDenominator <= len(m.slots)*itemMapLoadNumerator {
+		return 0
+	}
+	n := len(m.slots)
+	// Reserve one new name per step, including same-size compaction.
+	if (m.n+len(m.slots)/rehashSlots+2)*itemMapLoadDenominator > n*itemMapLoadNumerator {
+		n *= 2
+	}
+	return n
+}
+
+// lockForInsert prepares table storage outside the ingestion lock. Another
+// admission may win the race; only install a spare while it still fits the
+// current table's rebuild request. Returns with mu held and reports whether
+// the caller must publish newly owned table memory before checking admission.
+func (sh *Shard) lockForInsert(hash uint64, name string) bool {
+	sh.mu.Lock()
+	for {
+		n := sh.items.rehashSize()
+		if n == 0 || sh.items.getHashed(hash, name) != nil {
+			return false
+		}
+		sh.mu.Unlock()
+		spare := newItemTable(n)
+		sh.mu.Lock()
+		want := sh.items.rehashSize()
+		if want == 0 || sh.items.getHashed(hash, name) != nil {
+			return false
+		}
+		if want <= n {
+			sh.items.rebuilding = spare
+			return true
+		}
+	}
+}
+
+func (m *itemMap) rehashStep() {
+	if m.rebuilding == nil {
+		n := m.rehashSize()
+		if n == 0 {
+			return
+		}
+		m.rebuilding = newItemTable(n)
+	}
+	b := m.rebuilding
+	end := min(m.rehashCursor+rehashSlots, len(m.slots))
+	for _, slot := range m.slots[m.rehashCursor:end] {
+		if slot.item != nil {
+			b.setHashed(slot.item.hash, slot.item)
+		}
+	}
+	m.rehashCursor = end
+	if end == len(m.slots) {
+		// Warm appends mutate compact buffers in place; the authoritative totals
+		// include those changes even when their slots were copied earlier.
+		b.n, b.bytes, b.pointBytes = m.n, m.bytes, m.pointBytes
+		*m = *b
 	}
 }
 
 func (m *itemMap) remove(name string) { m.removeHashed(xxh3.HashString(name), name) }
 
 func (m *itemMap) removeHashed(hash uint64, name string) {
+	if m.rebuilding != nil {
+		m.rehashStep()
+	}
+	if m.rebuilding != nil {
+		m.rebuilding.removeHashed(hash, name)
+	}
 	if len(m.slots) == 0 {
 		return
 	}
