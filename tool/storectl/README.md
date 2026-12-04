@@ -1547,3 +1547,26 @@ target$ storectl clone verify -dir /data/clone/v1
 - A store with an incremental-migration binding keeps its recorded source
   path; rewrite that line to the clone's own empty original directory before
   starting a daemon on it.
+
+### Read-only bucket digest proof
+
+`storectl verify --to http://target:4242 --from http://donor:4242 --window FROM:UNTIL --sample-size 1024 --names-out sample.txt`
+compares a fixed name sample using the streaming bucket digest and the existing
+per-name digest/point comparison for names that the scan cannot prove. Use
+`--names sample.txt --no-scan-digest` for the reference run. JSON output reports
+the sorted dirty-name set (names with missing donor points), names/s and the
+scan's clean/dirty bucket counts. Residual names are data in the result; request
+errors, skipped comparisons and absent scan capability fail the command.
+
+This is a one-shot content audit: it does not create mutation scopes, copy,
+repair, quarantine, delete, or establish READY. Use a settled historical window;
+concurrent mutation can invalidate a comparison between two observations.
+Authentication uses `BUCKYD_TOKEN` or an explicit local `--jwt-secret` file.
+Catalog sampling selects the first sorted names of each donor, unions them, and
+keeps at most `--sample-size`; it is a reproducible prefix sample, not random.
+
+Run `tool/storectl/scan-digest-proof.sh --storectl /path/to/storectl --campaign window.json --sample-size 1024 --from FROM --until UNTIL --output /new/local/evidence`
+to freeze the sample, run both paths and fail unless their dirty sets are
+identical. A campaign input filters donors to the target cluster; a window block
+uses its explicit donor list. Explicit bounds override block periods. The output
+directory must be new and retains both results and a SHA-256 of the name sample.

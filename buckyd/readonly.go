@@ -19,7 +19,7 @@ func readOnlySourceRoute(r *http.Request) bool {
 		return r.URL.Path == "/v1/native/capabilities" || r.URL.Path == "/v1/transfer/status" || r.URL.Path == "/v1/transfer/list"
 	case http.MethodPost:
 		switch r.URL.Path {
-		case "/v1/native/source", "/v1/native/export", "/v1/transfer/export", "/v1/transfer/digest", "/info/", "/render/":
+		case "/v1/native/source", "/v1/native/export", "/v1/transfer/export", "/v1/transfer/digest", "/v1/transfer/scan-digest", "/info/", "/render/":
 			return true
 		}
 	case http.MethodDelete:

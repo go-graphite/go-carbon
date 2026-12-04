@@ -94,6 +94,12 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	flags.Var(&c.sync.windows, "window", "[label:]FROM:UNTIL in Unix seconds; repeat for ALL gap windows in this run; full history is also checked/copied unless --no-full-history")
 	flags.Var((*syncChangedSince)(&c.sync.changedSince), "changed-since", "with --window --no-full-history: scope only names a donor wrote at or after this time (Unix seconds or RFC3339); names no donor changed are counted as unchanged_since, not verified. Use a time at or before the horizon an earlier sync verified")
 	flags.IntVar(&c.sync.batch, "verify-batch", 500, "names per verification batch")
+	flags.BoolVar(&c.sync.noScanDigest, "no-scan-digest", false, "keep per-name window digests even when every store serves streaming bucket digests (scan-digest nsum-v1)")
+	flags.Func("verify-until", "cap the bulk verification horizon at this time (Unix seconds or RFC3339), e.g. the write-move time; later writes are the window phase's job", func(v string) error {
+		until, err := parseVerifyUntil(v)
+		c.sync.verifyUntil = until
+		return err
+	})
 	flags.IntVar(&c.sync.maxRounds, "max-rounds", 2, "verification round limit; default verifies once, fills, then verifies repairs; 0 uses two rounds unless --rescan-all")
 	flags.BoolVar(&c.sync.rescanAll, "rescan-all", false, "opt in to full-catalog convergence with mutation proofs; --max-rounds=0 converges while making progress")
 	flags.DurationVar(&c.sync.settle, "settle", 10*time.Minute, "ignore the newest points while replicas are writing")

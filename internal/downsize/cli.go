@@ -32,6 +32,7 @@ func Main(args []string) error {
 
 // commands is the single source of truth for dispatch and plugin exclusion.
 var commands = map[string]func(context.Context, []string) error{
+	"verify":         commandVerify,
 	"proof-reset":    commandProofReset,
 	"sync":           commandSync,
 	"rate":           commandRate,
