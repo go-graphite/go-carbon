@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -356,41 +355,9 @@ func (s *syncer) reopenChangedScope(ctx context.Context) (changed bool, err erro
 			s.frontier = nil
 		}
 	}()
-	source := s.unionSource()
-	defer source.close()
-	for {
-		var names []string
-		var ids []int64
-		for len(names) < s.o.batch {
-			name, mask, e := source.next()
-			if errors.Is(e, io.EOF) {
-				break
-			}
-			if e != nil {
-				return false, e
-			}
-			if !s.ownsSyncName(name, mask) {
-				continue
-			}
-			names = append(names, name)
-			ids = append(ids, source.id())
-		}
-		if len(names) == 0 {
-			break
-		}
-		stamps, e := s.proofStamps(ctx, names)
-		if e != nil {
-			return false, e
-		}
-		for i, name := range names {
-			var record [32]byte
-			if _, e := s.frontier.file.ReadAt(record[:], ids[i]*32); e != nil && !errors.Is(e, io.EOF) {
-				return false, e
-			}
-			if stamps[i] == (syncProof{}) || record != s.frontier.record(name, stamps[i]) {
-				s.newScope = append(s.newScope, name)
-			}
-		}
+	s.newScope, err = s.scanChangedScope(ctx)
+	if err != nil {
+		return false, err
 	}
 	if len(s.newScope) == 0 {
 		return false, nil
