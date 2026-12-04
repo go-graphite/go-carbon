@@ -74,6 +74,9 @@ func (h Handle) Release() {
 	h.value.release()
 }
 
+// coldScanLimit bounds unproductive cold-hand passes between reclamations.
+const coldScanLimit = 512
+
 type shard struct {
 	hits   atomic.Int64
 	misses atomic.Int64
@@ -92,6 +95,9 @@ type shard struct {
 	// set, all Value and entry objects are Go allocated and the entries map will
 	// contain a reference to every entry.
 	entries map[*entry]struct{}
+
+	// Consecutive hot/test entries passed by the cold hand. Protected by mu.
+	coldPasses int
 
 	handHot  *entry
 	handCold *entry
@@ -530,7 +536,38 @@ func (c *shard) runHandCold(countColdDebug, sizeColdDebug int64) {
 	}
 
 	e := c.handCold
-	if e.ptype == etCold {
+	if e.ptype != etCold && c.coldPasses >= coldScanLimit {
+		switch e.ptype {
+		case etHot:
+			// The test hand can call us while cleaning history, after enough
+			// resident bytes have already been freed. Do not select an extra
+			// hot victim in that case.
+			if c.sizeHot+c.sizeCold < c.targetSize() {
+				break
+			}
+			// A sparse cold population must not make every insertion walk the
+			// resident hot ring. Demote this entry in place, rather than scan for
+			// a different victim. The scan budget replaces its second chance.
+			e.ptype = etCold
+			e.referenced.Store(false)
+			c.sizeHot -= e.size
+			c.countHot--
+			c.sizeCold += e.size
+			c.countCold++
+		case etTest:
+			// Expire a ghost early instead of repeatedly passing it. metaDel
+			// backs handCold up before unlinking, so the advance below is safe.
+			// Keep the budget exhausted: each subsequent visit must reclaim
+			// a ghost or demote a hot entry, without another search.
+			c.expireTest(e)
+			e = nil
+		}
+	}
+	if e != nil && e.ptype != etCold && c.coldPasses < coldScanLimit {
+		c.coldPasses++
+	}
+	if e != nil && e.ptype == etCold {
+		c.coldPasses = 0
 		if e.referenced.Load() {
 			e.referenced.Store(false)
 			e.ptype = etHot
@@ -598,18 +635,24 @@ func (c *shard) runHandTest() {
 
 	e := c.handTest
 	if e.ptype == etTest {
-		c.sizeTest -= e.size
-		c.countTest--
-		c.coldTarget -= e.size
-		if c.coldTarget < 0 {
-			c.coldTarget = 0
-		}
-		c.metaDel(e).release()
-		c.metaCheck(e)
-		e.free()
+		c.expireTest(e)
 	}
 
 	c.handTest = c.handTest.next()
+}
+
+// expireTest removes a ghost with the same adaptation and ownership rules for
+// both hands. It never releases a resident value or changes resident size.
+func (c *shard) expireTest(e *entry) {
+	c.sizeTest -= e.size
+	c.countTest--
+	c.coldTarget -= e.size
+	if c.coldTarget < 0 {
+		c.coldTarget = 0
+	}
+	c.metaDel(e).release()
+	c.metaCheck(e)
+	e.free()
 }
 
 // Metrics holds metrics for the cache.
