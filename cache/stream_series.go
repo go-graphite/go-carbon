@@ -10,7 +10,7 @@ import (
 )
 
 // Wire-id slices own shared series identities. A direct item hint is valid only
-// under the shard lock and is cleared before removal, replacement or rehash.
+// under the shard lock and is cleared before removal or replacement.
 // The item holds a weak reverse edge, so neither removed batches nor abandoned
 // identities live longer because of this shortcut.
 type StreamSeries struct {
@@ -178,8 +178,8 @@ func (c *Cache) tryStreamPoint(series *StreamSeries, value float64, ts int64) bo
 
 // A cache item tracks at most one direct stream identity. Other identities keep
 // the generation-checked numeric hint. Removal clears both links under mu,
-// before the item can be decoded or handed to persistence. Rehash clears the
-// shortcut too, preserving the numeric hint's original refresh boundaries.
+// before the item can be decoded or handed to persistence. Rehash preserves
+// direct pointers; numeric hints always validate the generation at their slot.
 func bindStreamItem(series *StreamSeries, it *item) {
 	if series.hint.Load() == 0 {
 		return

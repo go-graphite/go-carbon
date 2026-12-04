@@ -20,7 +20,7 @@ func TestStreamDirectHintInvalidation(t *testing.T) {
 		t.Fatal("direct hint not published with cold admission")
 	}
 	original := s.item
-	// Growth must preserve the old numeric hint's cold-refresh boundaries.
+	// Rehashing preserves direct pointers; numeric hints still check generations.
 	oldCapacity := len(sh.items.slots)
 	for i := 0; len(sh.items.slots) == oldCapacity; i++ {
 		n := fmt.Appendf(nil, "stream.direct.growth.%d", i)
@@ -28,8 +28,8 @@ func TestStreamDirectHintInvalidation(t *testing.T) {
 			c.AddPoint(n, 1, 1)
 		}
 	}
-	if s.item != nil {
-		t.Fatal("rehash kept direct hint")
+	if s.item != original {
+		t.Fatal("rehash lost direct hint")
 	}
 	c.addStreamSeries(s, 2, 2)
 	if s.item != original {

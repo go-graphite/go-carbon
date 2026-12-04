@@ -38,7 +38,7 @@ func flightMemory(p *points.Points) int64 {
 // are not known here. Names shared by an in-flight and queued batch may overlap.
 func (s *Shard) memoryBytes() int64 {
 	return int64(unsafe.Sizeof(Shard{})) + s.items.bytes + s.inFlightBytes + s.writeout.memoryBytes() +
-		int64(cap(s.items.slots))*int64(unsafe.Sizeof(itemSlot{})) + int64(cap(s.items.control)) +
+		s.items.tableBytes() +
 		int64(cap(s.notConfirmed))*8 + int64(cap(s.sparseLast))*4 +
 		int64(cap(s.claimData))*int64(unsafe.Sizeof(points.Point{})) +
 		int64(cap(s.claimEncoded)) +
@@ -130,4 +130,13 @@ func (c *Cache) PointBytes() int64 {
 
 func (c *Cache) bytePressure(s *cacheSettings) bool {
 	return s.maxBytes > 0 && c.stat.bytes.Load()+c.queueMemory() > s.maxBytes/4*3
+}
+
+// Both tables belong to the cache while a bounded rebuild is in progress.
+func (m *itemMap) tableBytes() int64 {
+	n := int64(cap(m.slots))*int64(unsafe.Sizeof(itemSlot{})) + int64(cap(m.control))
+	if m.rebuilding != nil {
+		n += int64(unsafe.Sizeof(itemMap{})) + m.rebuilding.tableBytes()
+	}
+	return n
 }
