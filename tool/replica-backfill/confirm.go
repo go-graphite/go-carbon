@@ -53,7 +53,7 @@ func (e *engine) writeConfirmed(ctx context.Context, pts []point) (err error) {
 		}
 		missing := pts[:0]
 		for _, p := range pts {
-			v, ok := got[p.name].at(p.ts)
+			v, ok := got[p.name].At(p.ts)
 			if !ok || math.Float64bits(v) != math.Float64bits(p.value) {
 				missing = append(missing, p)
 			}

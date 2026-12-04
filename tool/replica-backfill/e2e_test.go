@@ -111,18 +111,18 @@ func TestConfirmationBypassesRealRenderCache(t *testing.T) {
 			c := &client{base: url, http: http.DefaultClient}
 			names := []string{"cached.metric"}
 			before, err := c.fetch(context.Background(), names, from-1, from+60)
-			v, ok := before[names[0]].at(from)
+			v, ok := before[names[0]].At(from)
 			if err != nil || !ok || !math.IsNaN(v) {
 				t.Fatalf("expected hole before write: %v %v %v", v, ok, err)
 			}
 			cache.add(names[0], from, 42.25)
 			cached, err := c.fetch(context.Background(), names, from-1, from+60)
-			v, ok = cached[names[0]].at(from)
+			v, ok = cached[names[0]].At(from)
 			if err != nil || !ok || !math.IsNaN(v) {
 				t.Fatalf("fixture did not cache pre-write response: %v %v %v", v, ok, err)
 			}
 			fresh, err := c.fetchFresh(context.Background(), names, from-1, from+60)
-			v, ok = fresh[names[0]].at(from)
+			v, ok = fresh[names[0]].At(from)
 			if err != nil || !ok || v != 42.25 {
 				t.Fatalf("confirmation reused stale response: %v %v %v", v, ok, err)
 			}
