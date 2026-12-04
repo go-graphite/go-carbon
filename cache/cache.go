@@ -848,7 +848,9 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 		hash = xxh3.HashString(p.Metric)
 	}
 	shard := c.data[hash&(shardCount-1)]
-	shard.lockForInsert(hash, p.Metric)
+	if shard.lockForInsert(hash, p.Metric) {
+		c.syncMemoryLocked(shard)
+	}
 	accepted := false
 	defer func() {
 		if wait == nil {

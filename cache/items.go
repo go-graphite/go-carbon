@@ -244,24 +244,25 @@ func (m *itemMap) rehashSize() int {
 
 // lockForInsert prepares table storage outside the ingestion lock. Another
 // admission may win the race; only install a spare while it still fits the
-// current table's rebuild request. Returns with mu held.
-func (sh *Shard) lockForInsert(hash uint64, name string) {
+// current table's rebuild request. Returns with mu held and reports whether
+// the caller must publish newly owned table memory before checking admission.
+func (sh *Shard) lockForInsert(hash uint64, name string) bool {
 	sh.mu.Lock()
 	for {
 		n := sh.items.rehashSize()
 		if n == 0 || sh.items.getHashed(hash, name) != nil {
-			return
+			return false
 		}
 		sh.mu.Unlock()
 		spare := newItemTable(n)
 		sh.mu.Lock()
 		want := sh.items.rehashSize()
 		if want == 0 || sh.items.getHashed(hash, name) != nil {
-			return
+			return false
 		}
 		if want <= n {
 			sh.items.rebuilding = spare
-			return
+			return true
 		}
 	}
 }

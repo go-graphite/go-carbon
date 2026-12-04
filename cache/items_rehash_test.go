@@ -195,3 +195,29 @@ func TestHourlyFullShardRehash(t *testing.T) {
 		t.Logf("legacy=%t existing=24000 new=16000 slots=%d max-hold=%s elapsed=%s", legacy, len(sh.items.slots), peak, time.Since(start))
 	}
 }
+
+func TestPreparedRehashAccountsRejectedAdmission(t *testing.T) {
+	c := New()
+	sh := c.data[0]
+	sh.items = *newItemTable(4096)
+	for i := range 2560 {
+		name := fmt.Sprintf("rejected.seed.%d", i)
+		sh.items.set(name, newItem(name, 0))
+	}
+	c.SetMaxBytes(1) // Every new point is refused; prepared storage still belongs here.
+	before := c.EstimatedBytes()
+	var name string
+	for i := 0; ; i++ {
+		name = fmt.Sprintf("rejected.new.%d", i)
+		if c.GetShard(name) == sh {
+			break
+		}
+	}
+	c.AddPoint([]byte(name), 1, 1)
+	if sh.items.rebuilding == nil || sh.items.get(name) != nil {
+		t.Fatal("expected prepared table and rejected point")
+	}
+	if got := c.EstimatedBytes(); got <= before {
+		t.Fatalf("prepared table not charged: %d <= %d", got, before)
+	}
+}
