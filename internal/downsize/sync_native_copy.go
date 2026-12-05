@@ -39,12 +39,9 @@ const (
 // lost acknowledgement is answered from the target's durable receipt.
 var syncNativeOperation = sha256Hex("storectl sync: native absent-name copy v1")
 
-// Donors are pinned plainly, never in merge mode. A plain pin defers names
-// with queued cache points or a newer revision, and the metric engine copies
-// them exactly. A merge-mode pin exports them, but on a production donor
-// still taking writes those copies held only part of the history (53k of 57k
-// names had holes reaching back years); merge-mode copies rely on a later
-// full-retention backfill that sync's copy phase does not run.
+// A fresh donor flushes the target's candidates before taking a range snapshot.
+// Older donors use a plain pin, which defers names with queued points or newer
+// revisions. Merge-mode pins require a full-retention delta backfill.
 
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
@@ -53,6 +50,7 @@ func sha256Hex(s string) string {
 
 type syncNativeCapability struct {
 	ok      bool
+	fresh   bool
 	imports int
 	reason  string
 }
@@ -67,6 +65,7 @@ func (b *syncLiveBackend) nativeCapability(ctx context.Context, host string) syn
 	var capability struct {
 		Protocol                              int
 		NativeAbsentOnly, DurableRangeReceipt bool
+		NativeFreshSource                     bool
 		NativeImportConcurrency               int
 		StoreFormat, AcceptStoreFormat        int
 	}
@@ -74,7 +73,7 @@ func (b *syncLiveBackend) nativeCapability(ctx context.Context, host string) syn
 	var api *apiError
 	switch {
 	case err == nil && capability.Protocol == 1 && capability.NativeAbsentOnly && capability.DurableRangeReceipt:
-		c := syncNativeCapability{ok: true, imports: max(1, capability.NativeImportConcurrency)}
+		c := syncNativeCapability{ok: true, fresh: capability.NativeFreshSource, imports: max(1, capability.NativeImportConcurrency)}
 		b.nativeCaps.Store(host, c)
 		return c
 	case err == nil:
@@ -154,15 +153,19 @@ func (b *syncLiveBackend) nativeCopy(ctx context.Context, source, target string,
 			}
 		}
 	}
-	session, release, err := b.nativeSession(ctx, source)
-	if err != nil {
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
+	session := chunkstore.NativeFreshSource
+	if !sourceCap.fresh {
+		var release func()
+		session, release, err = b.nativeSession(ctx, source)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			event("sync_native_fallback", map[string]any{"level": "warn", "source": source, "target": target, "reason": "source snapshot: " + err.Error(), "engine": "metric"})
+			return 0, nil
 		}
-		event("sync_native_fallback", map[string]any{"level": "warn", "source": source, "target": target, "reason": "source snapshot: " + err.Error(), "engine": "metric"})
-		return 0, nil
+		defer release()
 	}
-	defer release()
 	committed, _ := ctx.Value(syncCopyProgressKey{}).(func(int))
 	plan := sha256Hex(identity)
 	stream := sha256Hex(source + "\n" + target)

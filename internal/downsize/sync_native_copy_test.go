@@ -5,14 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-graphite/go-carbon/buckyd"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
@@ -161,6 +164,77 @@ func TestSyncNativeCopyMatchesMetricEngine(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("target point lost for %s: %v", present[0], series.Values)
+	}
+}
+
+func TestSyncNativeFreshCopyMatchesMetricEngine(t *testing.T) {
+	t.Parallel()
+	nativeDonor, metricDonor := nativeControllerStore(t), nativeControllerStore(t)
+	nativeTarget, metricTarget := nativeControllerStore(t), nativeControllerStore(t)
+	names, present := nativeCopyFixture(t, nativeDonor, nativeTarget, metricTarget)
+	nativeCopyFixture(t, metricDonor)
+	live := []string{names[1], names[2], names[4]}
+
+	run := func(donor, target *store.Store, engine string) {
+		t.Helper()
+		queued := map[string][]store.Point{}
+		for _, name := range live {
+			queued[name] = []store.Point{
+				{Timestamp: testMetricNow - 190, Value: math.Copysign(0, -1)},
+				{Timestamp: testMetricNow - 180, Value: 127.125},
+			}
+		}
+		var mu sync.Mutex
+		donor.SetNativePendingCheck(func(name string) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(queued[name]) != 0
+		})
+		service, err := buckyd.New(buckyd.Config{TmpDir: t.TempDir(), MaxTransfers: 2, MaxBodyBytes: 1 << 20}, donor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = service.Stop() })
+		service.SetTransferFlush(func(ctx context.Context, requested []string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, name := range requested {
+				if pending := queued[name]; len(pending) > 0 {
+					if err := donor.UpdateMany(ctx, name, pending); err != nil {
+						return err
+					}
+					delete(queued, name)
+				}
+			}
+			return nil
+		})
+		donorRequests := map[string]*atomic.Int64{"/v1/native/source": {}, "/v1/native/export": {}}
+		donorServer := httptest.NewServer(countingHandler(service.Handler(), donorRequests))
+		defer donorServer.Close()
+		targetServer := httptest.NewServer(nativeControllerService(t, target))
+		defer targetServer.Close()
+		b := newSyncLiveBackend(syncLiveOptions{copyStreams: 1, copyAttempts: 1, copyEngine: engine})
+		res, err := b.Copy(absentCopyContext(), donorServer.URL, targetServer.URL, names, filepath.Join(t.TempDir(), "copy.jsonl"))
+		if err != nil || res.Copied != len(names) || len(res.Failed) != 0 {
+			t.Fatalf("%s copy = %+v, %v", engine, res, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(queued) != 0 {
+			t.Fatalf("%s left queued donor points: %v", engine, queued)
+		}
+		if engine == syncCopyEngineNative && (donorRequests["/v1/native/source"].Load() != 0 || donorRequests["/v1/native/export"].Load() != 1) {
+			t.Fatal("fresh copy did not use a single sessionless export")
+		}
+	}
+
+	run(nativeDonor, nativeTarget, syncCopyEngineNative)
+	if got := nativeTarget.NativeStats(); got.CopiedNames != uint64(len(names)-len(present)) || got.DeferredNames != uint64(len(present)) {
+		t.Fatalf("native copy deferred active donor names: %+v", got)
+	}
+	run(metricDonor, metricTarget, syncCopyEngineMetric)
+	if got, want := comparableExport(t, nativeTarget, names), comparableExport(t, metricTarget, names); !bytes.Equal(got, want) {
+		t.Fatal("fresh native and metric exports differ")
 	}
 }
 

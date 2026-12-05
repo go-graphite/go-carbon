@@ -123,7 +123,7 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "/v1/native/capabilities" && r.Method == http.MethodGet {
-		writeNativeJSON(w, map[string]any{"NativeSourceCensus": true, "NativeSourceCensusProtocol": 1, "Protocol": 1, "Node": s.config.Node, "CPULimit": runtime.GOMAXPROCS(0), "NativeExportConcurrency": s.store.NativeExportConcurrency(), "NativeImportConcurrency": s.store.NativeImportConcurrency(), "StoreFormat": s.store.TransferFormat(), "AcceptStoreFormat": s.store.AcceptTransferFormat(), "NativeAbsentOnly": true, "NativeExactCombine": true, "NativeTimeWindow": true, "NativeCommittedWindowSource": true, "NativeDeferredCombine": true, "NativePinnedMerge": true, "DurableRangeReceipt": true})
+		writeNativeJSON(w, map[string]any{"NativeSourceCensus": true, "NativeSourceCensusProtocol": 1, "Protocol": 1, "Node": s.config.Node, "CPULimit": runtime.GOMAXPROCS(0), "NativeExportConcurrency": s.store.NativeExportConcurrency(), "NativeImportConcurrency": s.store.NativeImportConcurrency(), "StoreFormat": s.store.TransferFormat(), "AcceptStoreFormat": s.store.AcceptTransferFormat(), "NativeAbsentOnly": true, "NativeFreshSource": s.flushTransfer != nil, "NativeExactCombine": true, "NativeTimeWindow": true, "NativeCommittedWindowSource": true, "NativeDeferredCombine": true, "NativePinnedMerge": true, "DurableRangeReceipt": true})
 		return
 	}
 	if strings.HasPrefix(path, "/v1/native/source/") && r.Method == http.MethodDelete {
@@ -200,6 +200,16 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 		if !decode(&request) {
 			return
 		}
+		if request.Session == chunkstore.NativeFreshSource {
+			if request.Window != nil || s.flushTransfer == nil {
+				fail(chunkstore.ErrFormat)
+				return
+			}
+			s.writeNativeExport(r.Context(), w, nil, "", fail, func(out io.Writer) error {
+				return s.store.WriteFreshNativeSource(r.Context(), request.Names, out, s.flushTransfer)
+			})
+			return
+		}
 		s.nativeMu.Lock()
 		session := s.nativeSources[request.Session]
 		if session != nil {
@@ -213,9 +223,7 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, cancel := context.WithCancel(r.Context())
 		stopSession := context.AfterFunc(session.ctx, cancel)
-		stopWrite := context.AfterFunc(ctx, func() { _ = http.NewResponseController(w).SetWriteDeadline(time.Now()) })
 		defer func() {
-			stopWrite()
 			stopSession()
 			cancel()
 			s.nativeMu.Lock()
@@ -225,23 +233,9 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 			}
 			s.nativeMu.Unlock()
 		}()
-		contentType := "application/vnd.go-carbon.transfer-v2"
-		if request.Window != nil {
-			contentType = "application/vnd.go-carbon.transfer-v3"
-		}
-		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("X-Store-Format", strconv.Itoa(s.store.TransferFormat()))
-		if session.source.MergeSession != "" {
-			w.Header().Set(nativeMergeHeader, session.source.MergeSession)
-		}
-		out := &nativeResponseWriter{ResponseWriter: w}
-		if err := session.source.WriteWindow(ctx, request.Names, out, request.Window); err != nil {
-			if out.bytes == 0 {
-				fail(err)
-			} else {
-				s.recordNativeRejection(r.URL.Path, err)
-			}
-		}
+		s.writeNativeExport(ctx, w, request.Window, session.source.MergeSession, fail, func(out io.Writer) error {
+			return session.source.WriteWindow(ctx, request.Names, out, request.Window)
+		})
 	case "/v1/native/receipt":
 		var request chunkstore.NativeRange
 		if !decode(&request) {
@@ -355,6 +349,27 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Service) writeNativeExport(ctx context.Context, w http.ResponseWriter, window *chunkstore.NativeWindow, mergeSession string, fail func(error), write func(io.Writer) error) {
+	stopWrite := context.AfterFunc(ctx, func() { _ = http.NewResponseController(w).SetWriteDeadline(time.Now()) })
+	defer stopWrite()
+	contentType := "application/vnd.go-carbon.transfer-v2"
+	if window != nil {
+		contentType = "application/vnd.go-carbon.transfer-v3"
+	}
+	w.Header().Set("Content-Type", contentType)
+	if mergeSession != "" {
+		w.Header().Set(nativeMergeHeader, mergeSession)
+	}
+	out := &nativeResponseWriter{ResponseWriter: w, storeFormat: s.store.TransferFormat}
+	if err := write(out); err != nil {
+		if out.bytes == 0 {
+			fail(err)
+		} else {
+			s.recordNativeRejection("/v1/native/export", err)
+		}
+	}
+}
+
 func (s *Service) nativeImported(names []string, receipt chunkstore.NativeReceipt) {
 	s.mu.Lock()
 	callback := s.onNativeImport
@@ -371,10 +386,14 @@ func (s *Service) nativeImported(names []string, receipt chunkstore.NativeReceip
 
 type nativeResponseWriter struct {
 	http.ResponseWriter
-	bytes int64
+	storeFormat func() int
+	bytes       int64
 }
 
 func (w *nativeResponseWriter) Write(data []byte) (int, error) {
+	if w.bytes == 0 {
+		w.Header().Set("X-Store-Format", strconv.Itoa(w.storeFormat()))
+	}
 	n, err := w.ResponseWriter.Write(data)
 	w.bytes += int64(n)
 	return n, err
