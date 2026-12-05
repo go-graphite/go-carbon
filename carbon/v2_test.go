@@ -149,12 +149,16 @@ func TestV2TCPRenderFindInfoRestart(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	check := func() {
-		deadline := time.Now().Add(2200 * time.Millisecond)
+		// The maintenance worker publishes recovered names asynchronously.
+		// Check visibility here and let the test deadline bound startup.
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
 		for !slices.Contains(slices.Collect(app.v2.catalog.Snapshot().Names()), "wire.metric") {
-			if time.Now().After(deadline) {
-				t.Fatal("recovered catalog not published within 2.2s")
+			select {
+			case <-ticker.C:
+			case <-app.v2.server.Done():
+				t.Fatal("receiver stopped before the catalog published wire.metric")
 			}
-			time.Sleep(10 * time.Millisecond)
 		}
 		b := v2HTTP(t, app, "/metrics/find/?format=json&query=wire.*")
 		if !strings.Contains(string(b), "wire.metric") {

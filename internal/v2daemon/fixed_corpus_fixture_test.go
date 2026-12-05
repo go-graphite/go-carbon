@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/go-graphite/go-carbon/internal/partlog"
 	"github.com/go-graphite/go-carbon/internal/partsformat"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
@@ -28,6 +29,12 @@ import (
 type Fixture struct {
 	Names, Rounds, Producers, Shards, BatchSize, SampleNames int
 	coreMaxRows                                              int // optional private bound for small correctness fixtures
+}
+
+// fixedCorpusOracle is immutable across layer and geometry cases.
+type fixedCorpusOracle struct {
+	names     []string
+	templates fixtureArchiveTemplates
 }
 
 func fixtureName(id int) string {
@@ -85,17 +92,16 @@ func parallel(producers int, fn func(int) error) error {
 // snapshots. Read-back is outside timed intake/close and process CPU accounting.
 // It accepts the write-accounting sampler so portable correctness tests can
 // exercise the full fixture without Linux /proc.
-func runFixed(root string, layer int, f Fixture, out io.Writer, written func() (uint64, error)) (result map[string]any, err error) {
+func runFixed(root string, layer int, f Fixture, oracle fixedCorpusOracle, out io.Writer, written func() (uint64, error)) (result map[string]any, err error) {
 	if f.Names < 1 || f.Rounds < 4 || f.Rounds%4 != 0 || f.Producers < 1 || f.Shards < 1 || f.BatchSize < 1 || f.BatchSize > 32768 || f.SampleNames < 1 {
 		return nil, errors.New("invalid fixture")
 	}
-	// Name allocation and identical reusable generator buffers are outside timing.
-	names := make([]string, f.Names)
+	// Shared names and reusable generator buffers are outside timing.
+	names := oracle.names[:f.Names]
 	policies := make([][]byte, f.Names)
 	registered := make([]*v2core.ApplicationPolicy, f.Names)
 	registeredIDs := make([]uint64, f.Names)
 	for i := range names {
-		names[i] = fixtureName(i)
 		if layer == 3 {
 			p := v2core.RollupPolicy{Name: partsformat.ID(names[i]), Group: "bench", Config: fixturePolicy(i)}
 			policies[i], err = v2core.EncodeRollupPolicy(p)
@@ -283,10 +289,17 @@ func runFixed(root string, layer int, f Fixture, out io.Writer, written func() (
 	seen := make([]uint64, f.Names*words)
 	counts := make([]uint64, f.Shards)
 	dbs := reader.DBs()
+	snapshots := make([]*pebble.Snapshot, len(dbs))
+	for i, db := range dbs {
+		snapshots[i] = db.NewSnapshot()
+	}
+	defer func() {
+		for _, snap := range snapshots {
+			err = errors.Join(err, snap.Close())
+		}
+	}()
 	if e = parallel(f.Shards, func(shard int) error {
-		snapshot := dbs[shard].NewSnapshot()
-		defer snapshot.Close()
-		return v2core.ScanRaw(snapshot, func(r v2core.Row) error {
+		return v2core.ScanRaw(snapshots[shard], func(r v2core.Row) error {
 			if r.ID == 0 || r.ID > uint64(f.Names) || r.Seq == 0 || r.Seq > uint64(f.Rounds) {
 				return fmt.Errorf("invalid stored fixture row: %#v", r)
 			}
@@ -366,9 +379,7 @@ func runFixed(root string, layer int, f Fixture, out io.Writer, written func() (
 		if layer == 3 {
 			owner = int(partsformat.Route(partsformat.ID(names[id]))) % f.Shards
 		}
-		snap := reader.DBs()[owner].NewSnapshot()
-		rows, x := v2core.Read(snap, uint64(id+1))
-		x = errors.Join(x, snap.Close())
+		rows, x := v2core.Read(snapshots[owner], uint64(id+1))
 		if x != nil {
 			return result, x
 		}
@@ -384,7 +395,7 @@ func runFixed(root string, layer int, f Fixture, out io.Writer, written func() (
 		}
 	}
 	if layer == 3 {
-		checkedNames, checkedSlots, x := verifyFixedRollups(reader, f, names)
+		checkedNames, checkedSlots, x := verifyFixedRollups(snapshots, f, names, oracle.templates)
 		if x != nil {
 			return result, x
 		}

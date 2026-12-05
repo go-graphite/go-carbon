@@ -47,19 +47,24 @@ func TestRestartSIGKILL(t *testing.T) {
 	if root := os.Getenv("V2_REPLAY_CHILD_ROOT"); root != "" {
 		stage := os.Getenv("V2_REPLAY_CHILD_STAGE")
 		layer, _ := strconv.Atoi(os.Getenv("V2_REPLAY_CHILD_LAYER"))
+		cfg := restartConfig(layer)
+		cfg.SealInterval = time.Hour // the explicit seal below controls the cut
+		published := make(l0Publication, cfg.Shards)
 		var armed atomic.Bool
 		var once sync.Once
 		cut := func(s string) {
-			if armed.Load() && s == stage {
+			if !armed.Load() {
+				return
+			}
+			published.stage(s)
+			if s == stage {
 				once.Do(func() {
 					fmt.Println("CUT")
-					for {
-						time.Sleep(time.Second)
-					}
+					select {}
 				})
 			}
 		}
-		s, err := openWithHooks(root, restartConfig(layer), v2core.Hooks{Stage: cut})
+		s, err := openWithHooks(root, cfg, v2core.Hooks{Stage: cut})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,14 +81,10 @@ func TestRestartSIGKILL(t *testing.T) {
 		for _, app := range restartApps(t, 6, 12) {
 			owners[int(partsformat.Route(partsformat.ID(app.Name)))%s.cfg.Shards] = true
 		}
-		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			files, _ := filepath.Glob(filepath.Join(root, "placement-group-00000001", "core", "owner-*", "l0", "l0-*[0-9]"))
-			if len(files) >= len(owners) {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("no L0 run files")
-			}
+		published.wait(t, len(owners))
+		files, err := filepath.Glob(filepath.Join(root, "placement-group-00000001", "core", "owner-*", "l0", "l0-*[0-9]"))
+		if err != nil || len(files) < len(owners) {
+			t.Fatalf("L0 run files: got %d, want at least %d: %v", len(files), len(owners), err)
 		}
 		if err = s.Core.AppendBatches(0, nil, s.Producers[0].cursor, true); err != nil {
 			t.Fatal(err)

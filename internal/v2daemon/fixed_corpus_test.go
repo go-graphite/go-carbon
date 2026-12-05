@@ -10,9 +10,18 @@ import (
 
 func TestFixedCorpusAllLayers(t *testing.T) {
 	t.Parallel()
+	const large = 240
+	templates, err := fixedCorpusArchiveTemplates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oracle := fixedCorpusOracle{names: make([]string, large), templates: templates}
+	for i := range oracle.names {
+		oracle.names[i] = fixtureName(i)
+	}
 	for _, f := range []Fixture{
-		{Names: 29, Rounds: 8, Producers: 3, Shards: 2, BatchSize: 7, SampleNames: 29, coreMaxRows: 256},
-		{Names: 240, Rounds: 8, Producers: 48, Shards: 12, BatchSize: 7, SampleNames: 240, coreMaxRows: 256},
+		{Names: 29, Rounds: fixedCorpusRounds, Producers: 3, Shards: 2, BatchSize: 7, SampleNames: 29, coreMaxRows: 256},
+		{Names: large, Rounds: fixedCorpusRounds, Producers: 48, Shards: 12, BatchSize: 7, SampleNames: large, coreMaxRows: 256},
 	} {
 		for _, layer := range []int{0, 1, 3} {
 			t.Run(fmt.Sprintf("names%d/producers%d/shards%d/layer%d", f.Names, f.Producers, f.Shards, layer), func(t *testing.T) {
@@ -23,7 +32,7 @@ func TestFixedCorpusAllLayers(t *testing.T) {
 				if runtime.GOOS != "linux" {
 					written = func() (uint64, error) { return 0, nil }
 				}
-				r, err := runFixed(t.TempDir(), layer, f, io.Discard, written)
+				r, err := runFixed(t.TempDir(), layer, f, oracle, io.Discard, written)
 				if err != nil {
 					t.Fatal(layer, err)
 				}
@@ -45,11 +54,12 @@ func TestFixedCorpusAllLayers(t *testing.T) {
 func TestFixedCorpusWriteAccountingFailure(t *testing.T) {
 	t.Parallel()
 	failure := errors.New("counter unavailable")
+	oracle := fixedCorpusOracle{names: []string{fixtureName(0)}}
 	for _, failAt := range []int{1, 2} {
 		t.Run(fmt.Sprint(failAt), func(t *testing.T) {
 			t.Parallel()
 			calls := 0
-			_, err := runFixed(t.TempDir(), 0, Fixture{Names: 1, Rounds: 4, Producers: 1, Shards: 1, BatchSize: 1, SampleNames: 1, coreMaxRows: 256}, io.Discard, func() (uint64, error) {
+			_, err := runFixed(t.TempDir(), 0, Fixture{Names: 1, Rounds: 4, Producers: 1, Shards: 1, BatchSize: 1, SampleNames: 1, coreMaxRows: 256}, oracle, io.Discard, func() (uint64, error) {
 				calls++
 				if calls == failAt {
 					return 0, failure

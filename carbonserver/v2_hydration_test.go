@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -67,11 +68,16 @@ func TestV2RestartHydrationFindRenderDifferential(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// A dictionary store admits names, not caller-chosen numeric IDs.
+		h, err := engine.AdmitIdentity(name, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
 		rows := []v2core.Row{}
 		for j, bits := range []uint64{math.Float64bits(float64(i)), 1 << 63, 0x7ff8000000000042, math.Float64bits(13)} {
-			rows = append(rows, v2core.Row{ID: uint64(i + 1), Time: now - 60 + int64(j), Bits: bits, Seq: uint64(j + 1)})
+			rows = append(rows, v2core.Row{ID: h.ID(), Time: now - 60 + int64(j), Bits: bits, Seq: uint64(j + 1)})
 		}
-		if err = engine.AppendBatches(0, []v2core.Batch{{ID: uint64(i + 1), Order: uint64(i + 1), Clock: now, Policy: policy, Points: rows}}, uint64(i+1), true); err != nil {
+		if err = engine.AppendBatches(0, []v2core.Batch{{ID: h.ID(), Order: uint64(i + 1), Clock: now, Policy: policy, Points: rows}}, uint64(i+1), true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -97,6 +103,15 @@ func TestV2RestartHydrationFindRenderDifferential(t *testing.T) {
 	wantNames, err := reader.Names(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(wantNames) != len(names) {
+		t.Fatalf("names before restart: got %d, want %d", len(wantNames), len(names))
+	}
+	for _, name := range names {
+		// The minute average carries the written NaN payload; empty slots hold a different NaN.
+		if !slices.Contains(want[name+"/120"][3:], 0x7ff8000000000042) {
+			t.Fatalf("%s: written points not read back before restart", name)
+		}
 	}
 	var catalog v2index.Catalog
 	if err = catalog.Publish(1, wantNames); err != nil {

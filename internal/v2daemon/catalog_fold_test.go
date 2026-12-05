@@ -35,9 +35,7 @@ func TestCatalogFoldDictOnlyL0Kill(t *testing.T) {
 			if armed.Load() && s == "l0-renamed" {
 				once.Do(func() {
 					fmt.Println("CUT")
-					for {
-						time.Sleep(time.Second)
-					}
+					select {}
 				})
 			}
 		}

@@ -42,9 +42,7 @@ func TestL0SIGKILL(t *testing.T) {
 			if armed.Load() && s == stage {
 				once.Do(func() {
 					fmt.Println("CUT")
-					for {
-						time.Sleep(time.Second)
-					}
+					select {}
 				})
 			}
 		}
@@ -274,9 +272,7 @@ func testL0KillFences(t *testing.T, name string, shards int) {
 		cut := func(s string) {
 			if s == stage && hits.Add(1) == int64(k) {
 				fmt.Println("CUT")
-				for {
-					time.Sleep(time.Second)
-				}
+				select {}
 			}
 		}
 		hooks := v2core.Hooks{

@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/go-graphite/go-carbon/internal/partsformat"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2core"
@@ -19,13 +21,29 @@ import (
 type fixtureArchiveSlot struct {
 	archive int
 	slot    int64
-	stamp   int64
 }
+
+type fixtureArchiveTemplates [4]map[fixtureArchiveSlot]int64
+
+const fixedCorpusRounds = 8
+
+// The two layer-3 geometries and the fixture-shape check read the same oracle.
+var fixedCorpusArchiveTemplates = sync.OnceValues(func() (fixtureArchiveTemplates, error) {
+	var templates fixtureArchiveTemplates
+	for shape := range templates {
+		slots, err := classicFixtureSlots(fixedCorpusRounds, shape)
+		if err != nil {
+			return templates, err
+		}
+		templates[shape] = slots
+	}
+	return templates, nil
+})
 
 // The fixture oracle derives occupancy/timestamps from actual classic files,
 // using exactly the singleton groups and clocks written to the journal. Its
 // constant dyadic values make the expected Average bits identical for all names.
-func classicFixtureSlots(f Fixture, shape int) ([]fixtureArchiveSlot, error) {
+func classicFixtureSlots(rounds, shape int) (map[fixtureArchiveSlot]int64, error) {
 	cfg := fixturePolicy(shape)
 	var defs []string
 	for _, a := range cfg.Archives {
@@ -42,7 +60,7 @@ func classicFixtureSlots(f Fixture, shape int) ([]fixtureArchiveSlot, error) {
 	if err != nil {
 		return nil, err
 	}
-	for round := 0; round < f.Rounds; round++ {
+	for round := 0; round < rounds; round++ {
 		clock = 1794700800 + int64((round/4+1)*4)
 		point := fixturePoint(shape, round)
 		if err = classic.UpdateMany([]*whisper.TimeSeriesPoint{{Time: int(point.Timestamp), Value: point.Value}}); err != nil {
@@ -57,34 +75,29 @@ func classicFixtureSlots(f Fixture, shape int) ([]fixtureArchiveSlot, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []fixtureArchiveSlot
+	out := make(map[fixtureArchiveSlot]int64)
 	for ai, a := range cfg.Archives {
 		offset := int(binary.BigEndian.Uint32(data[16+12*ai:]))
 		raw := data[offset : offset+int(a.Count)*12]
 		for i := 0; i < len(raw); i += 12 {
 			stamp := int64(binary.BigEndian.Uint32(raw[i:]))
 			if stamp != 0 {
-				out = append(out, fixtureArchiveSlot{ai, (stamp / a.Step) % a.Count, stamp})
+				slot := fixtureArchiveSlot{ai, (stamp / a.Step) % a.Count}
+				if _, exists := out[slot]; exists {
+					return nil, fmt.Errorf("duplicate classic fixture slot: %+v", slot)
+				}
+				out[slot] = stamp
 			}
 		}
 	}
 	return out, nil
 }
 
-func verifyFixedRollups(reader *v2core.Engine, f Fixture, names []string) (int, uint64, error) {
-	var templates [4][]fixtureArchiveSlot
-	for i := range templates {
-		var err error
-		templates[i], err = classicFixtureSlots(f, i)
-		if err != nil {
-			return 0, 0, err
-		}
-	}
+func verifyFixedRollups(snapshots []*pebble.Snapshot, f Fixture, names []string, templates fixtureArchiveTemplates) (int, uint64, error) {
 	seen := make([]bool, f.Names)
 	count := 0
 	slots := uint64(0)
-	for _, db := range reader.DBs() {
-		snapshot := db.NewSnapshot()
+	for _, snapshot := range snapshots {
 		err := v2core.ScanRollups(snapshot, func(p v2core.RollupPolicy, m v2core.RollupMetadata, records []sealrollup.Record) error {
 			id := int(m.ID) - 1
 			if id < 0 || id >= f.Names || seen[id] || string(p.Name) != names[id] || p.Group != partsformat.Group("bench") {
@@ -103,12 +116,8 @@ func verifyFixedRollups(reader *v2core.Engine, f Fixture, names []string) (int, 
 			if len(records) != len(want) {
 				return fmt.Errorf("archive slot count id%d got%d want%d", id, len(records), len(want))
 			}
-			expected := make(map[[2]int64]int64, len(want))
-			for _, s := range want {
-				expected[[2]int64{int64(s.archive), s.slot}] = s.stamp
-			}
 			for _, record := range records {
-				stamp, ok := expected[[2]int64{int64(record.Archive), record.Slot}]
+				stamp, ok := want[fixtureArchiveSlot{record.Archive, record.Slot}]
 				lastRound := min(f.Rounds-1, int(stamp+p.Config.Archives[record.Archive].Step-1-1794700799))
 				order := uint64(lastRound*width + local + 1)
 				orderOK := record.Order == order
@@ -124,7 +133,6 @@ func verifyFixedRollups(reader *v2core.Engine, f Fixture, names []string) (int, 
 			slots += uint64(len(records))
 			return nil
 		})
-		_ = snapshot.Close()
 		if err != nil {
 			return count, slots, err
 		}
