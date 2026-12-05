@@ -22,11 +22,14 @@ const (
 	nativeMetricPoints        = 32 << 20
 	nativeTableBytes          = 8 << 20
 	nativeTableWriters        = 8
-	nativeIngestFiles         = 8
 	nativeCombineBatch        = 32
 	nativeCombineMemory       = 2 << 30
 	nativeCombineWorkerMemory = 1 << 30
 )
+
+// Amortize Pebble's serialized version edits over disjoint native SSTs.
+// Keep each synchronous ingest bounded so cancellation can be checked between groups.
+const nativeIngestFiles = 32
 
 const (
 	DefaultNativeImportConcurrency = 1
