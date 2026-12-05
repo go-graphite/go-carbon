@@ -37,6 +37,11 @@ const (
 	Restore
 	Backfill
 	ProfileWork
+	RuntimeGC
+	RuntimeScheduler
+	RuntimeScavenger
+	PebbleIngest
+	WriteoutWarmFirst
 	numPhases
 )
 
@@ -46,6 +51,7 @@ var names = [numPhases]string{
 	"persister", "pebble_flush", "pebble_compaction", "pebble_wal", "pebble_table_cache",
 	"pebble_gc", "input_log", "carbonserver_find", "carbonserver_render", "carbonserver_info",
 	"carbonserver_index", "quota", "buckyd", "reclaim", "metadata_cache", "restore", "backfill", "phase_profiler",
+	"runtime_gc", "runtime_scheduler", "runtime_scavenger", "pebble_ingest", "writeout_warm_first",
 }
 
 func (p Phase) String() string { return names[p] }
