@@ -129,8 +129,7 @@ func (s *syncer) openFrontier(ctx context.Context) error {
 	} else {
 		return err
 	}
-	data, _ = json.Marshal(f.scope)
-	f.key = string(data)
+	f.key = s.frontierKey(f)
 	frontierPath := filepath.Join(s.o.state, "verification-frontier.bin")
 	if s.o.readyFrontier {
 		if _, e := os.Stat(filepath.Join(s.o.state, "ready-frontier.bin")); e == nil {
@@ -145,6 +144,18 @@ func (s *syncer) openFrontier(ctx context.Context) error {
 	}
 	s.frontier = f
 	return nil
+}
+
+// Bind all window observations to the corrected slot contract, including
+// READY's metadata-only resume path, which need not open the scan journal.
+// Legacy window frontiers must revalidate before they can attest readiness.
+func (s *syncer) frontierKey(f *syncFrontier) string {
+	data, _ := json.Marshal(f.scope)
+	key := string(data)
+	if len(s.o.windows) > 0 {
+		key += "/scan-slot-rule/" + syncScanSlotRule
+	}
+	return key
 }
 
 func (s *syncer) verificationHorizon() int64 {
