@@ -13,9 +13,10 @@ import (
 // exactly, two stores never share one, and a new store at a wiped root drops
 // run files the old store left.
 func TestL0DirOutsideRoot(t *testing.T) {
+	t.Parallel()
 	root, shm := t.TempDir(), t.TempDir()
 	cfg := l0Config()
-	cfg.SealInterval = time.Hour
+	cfg.PublishInterval = time.Millisecond
 	published := make(l0Publication, cfg.Shards)
 	cfg.Hooks.Stage = published.stage
 	cfg.L0Dir = filepath.Join(shm, "go-carbon-v2-l0", "store")

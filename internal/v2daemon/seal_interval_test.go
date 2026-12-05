@@ -40,7 +40,10 @@ func (p l0Publication) wait(t *testing.T, owners int) {
 func TestSealIntervalSIGKILLUnsealedReplay(t *testing.T) {
 	cfg := restartConfig(3)
 	cfg.Shards = 1
-	cfg.SealInterval = 10 * time.Second
+	// This test kills after pending publication and before a seal. A seal
+	// deadline is a failure mode here, so leave it outside the test budget.
+	cfg.SealInterval = time.Hour
+	cfg.PublishInterval = time.Millisecond
 	if root := os.Getenv("V2_SEAL10_CRASH_ROOT"); root != "" {
 		published := make(l0Publication, cfg.Shards)
 		s, err := openWithHooks(root, cfg, v2core.Hooks{Stage: published.stage})

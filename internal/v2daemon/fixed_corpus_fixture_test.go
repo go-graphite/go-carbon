@@ -126,6 +126,7 @@ func runFixed(root string, layer int, f Fixture, oracle fixedCorpusOracle, out i
 	// Wall time must not close windows ahead of fixture points still to arrive.
 	// Live stores retain the default wall clock; only this benchmark pins idle time.
 	cfg := Config{Layer: layer, Producers: f.Producers, Shards: f.Shards, MaxCoreRows: f.coreMaxRows, KeepBaseRows: layer == 3,
+		GroupInterval: time.Hour, SealInterval: time.Hour, PublishInterval: time.Hour,
 		Hooks: v2core.Hooks{Now: func() time.Time { return time.Unix(fixturePoint(0, 0).Timestamp, 0) }}}
 	startCPU, e := processCPU()
 	if e != nil {
@@ -202,9 +203,12 @@ func runFixed(root string, layer int, f Fixture, oracle fixedCorpusOracle, out i
 			if x := flush(); x != nil {
 				return x
 			}
-			return producer.Seal()
+			return producer.Drain()
 		})
 		if e != nil {
+			return nil, e
+		}
+		if e = sealDrainedProducers(s); e != nil {
 			return nil, e
 		}
 		if seal%8 == 7 {

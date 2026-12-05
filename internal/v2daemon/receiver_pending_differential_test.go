@@ -24,7 +24,7 @@ import (
 )
 
 // Fix clocks so the direct and socket batching schedules use the same
-// correction windows. A zero sealAfter keeps the per-append seal.
+// correction windows. A nonzero sealAfter seals the initial prefix.
 type fixedReceiverClock struct {
 	*applicationOwner
 	sealAfter uint64
@@ -47,7 +47,7 @@ func (o fixedReceiverClock) AppendBytes(text []byte, ends []int, h []uint64, p [
 }
 
 func (o fixedReceiverClock) seal(before uint64) error {
-	if o.sealAfter != 0 && (before >= o.sealAfter || o.p.cursor < o.sealAfter) {
+	if o.sealAfter == 0 || before >= o.sealAfter || o.p.cursor < o.sealAfter {
 		return nil
 	}
 	if err := o.p.Drain(); err != nil {
@@ -88,6 +88,7 @@ func stopTestReceiver(srv *v2recv.Server) {
 }
 
 func TestReceiverStoredRecordsAndReadsDifferential(t *testing.T) {
+	t.Parallel()
 	type image struct {
 		Records map[string][]sealrollup.Record
 		Reads   map[string][]uint64
@@ -118,13 +119,14 @@ func TestReceiverStoredRecordsAndReadsDifferential(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer r.Close()
 			r.Identities = &v2core.PolicyCatalog{}
-			s, err := Open(filepath.Join(root, mode), Config{Layer: 3, Producers: producers, Shards: 2, MaxCoreRows: 4096, GroupInterval: time.Hour, SealInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishBatches: r.Publish}})
+			s, err := Open(filepath.Join(root, mode), Config{Layer: 3, Producers: producers, Shards: 2, MaxCoreRows: 4096, GroupInterval: time.Hour, SealInterval: time.Hour, PublishInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishBatches: r.Publish}})
 			if err != nil {
+				r.Close()
 				t.Fatal(err)
 			}
 			defer s.Close()
+			defer r.Close()
 			resolve := func(name string) ([]byte, error) {
 				return v2core.EncodeRollupPolicy(v2core.RollupPolicy{Name: partsformat.ID(name), Group: "test", Config: sealrollup.Config{Method: sealrollup.Sum, Archives: []sealrollup.Archive{{Step: 1, Count: 120}, {Step: 10, Count: 120}}}})
 			}
@@ -145,11 +147,14 @@ func TestReceiverStoredRecordsAndReadsDifferential(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer stopTestReceiver(srv)
-				c, err := net.Dial("tcp", l.Addr().String())
+				c, err := net.DialTimeout("tcp", l.Addr().String(), 5*time.Second)
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer c.Close()
+				if err := c.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
 				encoder, err := codec.NewEncoder(codec.Options{MaxRows: 19, MaxNames: 16})
 				if err != nil {
 					t.Fatal(err)
@@ -204,10 +209,8 @@ func TestReceiverStoredRecordsAndReadsDifferential(t *testing.T) {
 					}
 				}
 			}
-			for i, p := range s.Producers {
-				if err = s.Core.AppendBatches(i, nil, p.cursor, true); err != nil {
-					t.Fatal(err)
-				}
+			if err = sealDrainedProducers(s); err != nil {
+				t.Fatal(err)
 			}
 			im := image{Records: map[string][]sealrollup.Record{}, Reads: map[string][]uint64{}}
 			for _, db := range s.Core.DBs() {

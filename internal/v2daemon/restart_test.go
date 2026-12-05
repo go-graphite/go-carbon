@@ -27,6 +27,29 @@ import (
 func restartConfig(layer int) Config {
 	return Config{Layer: layer, Producers: 1, Shards: 2, GroupInterval: time.Hour, KeepBaseRows: layer == 3}
 }
+
+// Build the sealed prefix once. Each crash child gets private writable
+// metadata and catalog files, so it can mutate its copy at the crash fence.
+func restartFixture(t *testing.T, cfg Config, count int) string {
+	t.Helper()
+	root := t.TempDir()
+	s, err := Open(root, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = errors.Join(s.Producers[0].AppendApplications(restartApps(t, 0, count)), s.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func copyRestartFixture(t *testing.T, root, fixture string) {
+	t.Helper()
+	if err := os.CopyFS(root, os.DirFS(fixture)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func restartApps(t *testing.T, from, to int) []Application {
 	t.Helper()
 	var out []Application
@@ -49,6 +72,7 @@ func TestRestartSIGKILL(t *testing.T) {
 		layer, _ := strconv.Atoi(os.Getenv("V2_REPLAY_CHILD_LAYER"))
 		cfg := restartConfig(layer)
 		cfg.SealInterval = time.Hour // the explicit seal below controls the cut
+		cfg.PublishInterval = time.Millisecond
 		published := make(l0Publication, cfg.Shards)
 		var armed atomic.Bool
 		var once sync.Once
@@ -92,20 +116,13 @@ func TestRestartSIGKILL(t *testing.T) {
 		t.Fatal("missed crash stage", stage)
 	}
 	for _, layer := range []int{3} {
+		cfg := restartConfig(layer)
+		fixture := restartFixture(t, cfg, 6)
+		oracle := buildRestartOracle(t, restartApps(t, 0, 12))
 		for _, stage := range []string{"seal", "sort", "part-write", "ingest", "commit", "rollup"} {
 			t.Run(fmt.Sprintf("L%d/%s", layer, stage), func(t *testing.T) {
 				root := t.TempDir()
-				cfg := restartConfig(layer)
-				s, err := Open(root, cfg)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err = s.Producers[0].AppendApplications(restartApps(t, 0, 6)); err != nil {
-					t.Fatal(err)
-				}
-				if err = s.Close(); err != nil {
-					t.Fatal(err)
-				}
+				copyRestartFixture(t, root, fixture)
 				cmd := exec.Command(os.Args[0], "-test.run=^TestRestartSIGKILL$", "-test.timeout=30s")
 				cmd.Env = append(os.Environ(), "V2_REPLAY_CHILD_ROOT="+root, "V2_REPLAY_CHILD_STAGE="+stage, fmt.Sprintf("V2_REPLAY_CHILD_LAYER=%d", layer))
 				pipe, err := cmd.StdoutPipe()
@@ -117,7 +134,7 @@ func TestRestartSIGKILL(t *testing.T) {
 				if err = cmd.Start(); err != nil {
 					t.Fatal(err)
 				}
-				defer func() { _ = cmd.Process.Kill() }()
+				defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 				ready := make(chan bool, 1)
 				go func() {
 					scan := bufio.NewScanner(pipe)
@@ -143,27 +160,23 @@ func TestRestartSIGKILL(t *testing.T) {
 				if err = cmd.Process.Signal(syscall.SIGKILL); err != nil {
 					t.Fatal(err)
 				}
-				err = cmd.Wait()
-				exit := &exec.ExitError{}
-				ok := errors.As(err, &exit)
-				if !ok || !exit.Sys().(syscall.WaitStatus).Signaled() || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				if err = cmd.Wait(); !killedBySIGKILL(err) {
 					t.Fatalf("not SIGKILL: %v", err)
 				}
-				count := 12
-				if stage == "append" {
-					count = 6
-				}
+				// Launch and reap the children before overlapping writable
+				// reopens. A fork can briefly keep another case's flock alive.
+				t.Parallel()
 				// Reopen twice: first rebuilds the uncommitted suffix, second resubmits
 				// committed packets and must produce exactly the same rows and metadata.
 				for replay := 0; replay < 2; replay++ {
 					start := time.Now()
-					s, err = Open(root, cfg)
+					s, err := Open(root, cfg)
 					elapsed := time.Since(start)
 					if err != nil {
 						t.Fatal(err)
 					}
-					checkRestartOracle(t, s, restartApps(t, 0, count), layer)
-					t.Logf("restart=%d first_accept_ms=%.3f exact_points=%d", replay, float64(elapsed)/float64(time.Millisecond), count*2)
+					oracle.check(t, s, layer)
+					t.Logf("restart=%d first_accept_ms=%.3f exact_points=24", replay, float64(elapsed)/float64(time.Millisecond))
 					if err = s.Close(); err != nil {
 						t.Fatal(err)
 					}
@@ -171,6 +184,11 @@ func TestRestartSIGKILL(t *testing.T) {
 			})
 		}
 	}
+}
+
+func killedBySIGKILL(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.Sys().(syscall.WaitStatus).Signal() == syscall.SIGKILL
 }
 
 type synchronizedBuffer struct {
@@ -188,50 +206,120 @@ func (b *synchronizedBuffer) String() string { b.mu.Lock(); defer b.mu.Unlock();
 
 func checkRestartOracle(t *testing.T, s *Store, apps []Application, layer int) {
 	t.Helper()
+	buildRestartOracle(t, apps).check(t, s, layer)
+}
+
+type restartMetric struct {
+	rows                []v2core.Row
+	lastOrder, revision uint64
+	clock               int64
+	classic             []byte
+}
+
+type restartOracle map[uint64]restartMetric
+
+// Keep only the immutable image. The same classic result can be checked
+// against every restart and crash fence that retained this input prefix.
+func buildRestartOracle(t *testing.T, apps []Application) restartOracle {
+	t.Helper()
+	return buildRestartOraclePrefixes(t, apps, false).forApps(apps)
+}
+
+type restartOraclePrefixes map[uint64]restartMetric
+
+func restartMetricID(app Application) uint64 {
+	if app.Name == "replay.1" {
+		return 2
+	}
+	return 1
+}
+
+func (prefixes restartOraclePrefixes) forApps(apps []Application) restartOracle {
+	want := make(restartOracle)
+	for _, app := range apps {
+		id := restartMetricID(app)
+		if metric, ok := prefixes[app.Order]; ok {
+			want[id] = metric
+		}
+	}
+	return want
+}
+
+// One classic file per name serves every prefix. Capture the bytes as each
+// application lands so multi-owner cuts can compose different prefixes.
+func buildRestartOraclePrefixes(t *testing.T, apps []Application, allPrefixes bool) restartOraclePrefixes {
+	t.Helper()
+	prefixes := make(restartOraclePrefixes)
+	dir := t.TempDir()
+	for id := uint64(1); id <= 2; id++ {
+		var lastOrder uint64
+		for _, app := range apps {
+			if restartMetricID(app) == id {
+				lastOrder = app.Order
+			}
+		}
+		if lastOrder == 0 {
+			continue
+		}
+		func() {
+			path := filepath.Join(dir, fmt.Sprintf("classic-%d.wsp", id))
+			clock := int64(10020)
+			w, err := whisper.CreateWithOptions(path, whisper.MustParseRetentionDefs("1s:120s,10s:1200s"), whisper.Sum, .5, &whisper.Options{Sparse: true, Now: func() time.Time { return time.Unix(clock, 0) }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := w.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			info, err := w.File().Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var metric restartMetric
+			for _, app := range apps {
+				if restartMetricID(app) != id {
+					continue
+				}
+				clock = app.Clock
+				var ps []*whisper.TimeSeriesPoint
+				for i, p := range app.Points {
+					metric.rows = append(metric.rows, v2core.Row{ID: id, Time: p.Timestamp, Bits: math.Float64bits(p.Value), Seq: app.Sequence[i]})
+					ps = append(ps, &whisper.TimeSeriesPoint{Time: int(p.Timestamp), Value: p.Value})
+				}
+				if err := w.UpdateMany(ps); err != nil {
+					t.Fatal(err)
+				}
+				metric.lastOrder = app.Order
+				metric.revision++
+				metric.clock = max(metric.clock, app.Clock)
+				if allPrefixes || app.Order == lastOrder {
+					metric.classic = make([]byte, info.Size())
+					if _, err := w.File().ReadAt(metric.classic, 0); err != nil {
+						t.Fatal(err)
+					}
+					prefixes[app.Order] = metric
+				}
+			}
+		}()
+	}
+	return prefixes
+}
+
+func (want restartOracle) check(t *testing.T, s *Store, layer int) {
+	t.Helper()
 	if s.Producers[0].cursor > 0 {
 		if err := s.Core.AppendBatches(0, nil, s.Producers[0].cursor, true); err != nil {
 			t.Fatal(err)
 		}
 	}
-	want := map[uint64][]v2core.Row{}
-	lastOrder := map[uint64]uint64{}
-	revisions := map[uint64]uint64{}
-	clocks := map[uint64]int64{}
-	paths := map[uint64]string{}
-	for id := uint64(1); id <= 2; id++ {
-		path := filepath.Join(t.TempDir(), "classic.wsp")
-		paths[id] = path
-		clock := int64(10020)
-		w, err := whisper.CreateWithOptions(path, whisper.MustParseRetentionDefs("1s:120s,10s:1200s"), whisper.Sum, .5, &whisper.Options{Sparse: true, Now: func() time.Time { return time.Unix(clock, 0) }})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, app := range apps {
-			appID := uint64(1)
-			if app.Name == "replay.1" {
-				appID = 2
-			}
-			if appID != id {
-				continue
-			}
-			clock = app.Clock
-			var ps []*whisper.TimeSeriesPoint
-			for i, p := range app.Points {
-				want[id] = append(want[id], v2core.Row{ID: id, Time: p.Timestamp, Bits: math.Float64bits(p.Value), Seq: app.Sequence[i]})
-				ps = append(ps, &whisper.TimeSeriesPoint{Time: int(p.Timestamp), Value: p.Value})
-			}
-			if err = w.UpdateMany(ps); err != nil {
-				t.Fatal(err)
-			}
-			lastOrder[id] = app.Order
-			revisions[id]++
-			clocks[id] = max(clocks[id], app.Clock)
-		}
-		if err = w.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for id, rows := range want {
+	want.checkSealed(t, s, layer)
+}
+
+func (want restartOracle) checkSealed(t *testing.T, s *Store, layer int) {
+	t.Helper()
+	for id, metric := range want {
 		if layer == 3 && !s.cfg.KeepBaseRows {
 			break // archive records only, as in production
 		}
@@ -242,8 +330,8 @@ func checkRestartOracle(t *testing.T, s *Store, apps []Application, layer int) {
 		snap := s.Core.DBs()[owner].NewSnapshot()
 		got, err := v2core.Read(snap, id)
 		_ = snap.Close()
-		if err != nil || !slices.Equal(got, rows) {
-			t.Fatalf("raw id%d: got%+v want%+v err%v", id, got, rows, err)
+		if err != nil || !slices.Equal(got, metric.rows) {
+			t.Fatalf("raw id%d: got%+v want%+v err%v", id, got, metric.rows, err)
 		}
 	}
 	if layer != 3 {
@@ -255,13 +343,11 @@ func checkRestartOracle(t *testing.T, s *Store, apps []Application, layer int) {
 		err := v2core.ScanRollups(snap, func(p v2core.RollupPolicy, m v2core.RollupMetadata, records []sealrollup.Record) error {
 			seen++
 			id := m.ID
-			if m.Frontier.Order != lastOrder[id] || m.Revision != revisions[id]+1 || m.LastUpdate != clocks[id]*1e9 {
+			metric, ok := want[id]
+			if !ok || m.Frontier.Order != metric.lastOrder || m.Revision != metric.revision+1 || m.LastUpdate != metric.clock*1e9 {
 				t.Fatalf("metadata id%d: %+v", id, m)
 			}
-			data, err := os.ReadFile(paths[id])
-			if err != nil {
-				return err
-			}
+			data := metric.classic
 			type slot struct {
 				archive  int
 				physical int64
@@ -306,6 +392,7 @@ func checkRestartOracle(t *testing.T, s *Store, apps []Application, layer int) {
 }
 
 func TestRestartExclusionGeometryAndAppend(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	cfg := restartConfig(3)
 	s, err := Open(root, cfg)

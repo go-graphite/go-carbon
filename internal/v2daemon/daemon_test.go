@@ -19,7 +19,7 @@ func TestLayersPreserveExactCore(t *testing.T) {
 		t.Run(fmt.Sprint(layer), func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
-			cfg := Config{Layer: layer, Producers: 2, Shards: 2, MaxCoreRows: 256, GroupInterval: time.Hour}
+			cfg := Config{Layer: layer, Producers: 2, Shards: 2, MaxCoreRows: 256, GroupInterval: time.Hour, SealInterval: time.Hour}
 			s, err := Open(root, cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -55,7 +55,14 @@ func TestLayersPreserveExactCore(t *testing.T) {
 					clear(data)
 					clear(rows)
 					clear(names)
-					if err = producer.Seal(); err != nil {
+				}
+				if round == 3 || round == 7 {
+					for _, producer := range s.Producers {
+						if err = producer.Drain(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err = sealDrainedProducers(s); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -77,7 +84,7 @@ func TestLayersPreserveExactCore(t *testing.T) {
 					t.Fatal(e)
 				}
 			}
-			reader, err := v2core.Open(filepath.Join(root, "placement-group-00000001", "core"), coreConfig(cfg), v2core.Hooks{})
+			reader, err := v2core.OpenReadOnly(filepath.Join(root, "placement-group-00000001", "core"), coreConfig(cfg))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -151,7 +158,7 @@ func TestCatalogAdmissionAfterSeal(t *testing.T) {
 		t.Fatal(err)
 	}
 	closed = true
-	reader, err := v2core.Open(filepath.Join(root, "placement-group-00000001", "core"), coreConfig(cfg), v2core.Hooks{})
+	reader, err := v2core.OpenReadOnly(filepath.Join(root, "placement-group-00000001", "core"), coreConfig(cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
