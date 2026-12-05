@@ -179,18 +179,38 @@ func TestNamedSumBatchCountsOnlySlotsInsideWindow(t *testing.T) {
 		t.Fatalf("write inside the window not seen: %+v", got)
 	}
 
-	// From 9000 the serving archive is 60 s. Until 9950 cuts its slot
-	// [9900, 9960): that slot still takes newer points and never counts.
+	// From 9000 the serving archive is 60 s. Until 9950 cuts the slot
+	// [9900, 9960), whose timestamp is inside the per-name window.
 	writeNamedSum(t, s, "coarse", Point{Timestamp: 9000, Value: 1}, Point{Timestamp: 9840, Value: 2})
 	before = sum("coarse", 9000, 9950)
 	if before.Step != 60 || before.Count != 2 {
 		t.Fatalf("coarse fixture %+v", before)
 	}
-	writeNamedSum(t, s, "coarse", Point{Timestamp: 9900, Value: 5}, Point{Timestamp: 9945, Value: 6})
-	if got := sum("coarse", 9000, 9950); got != before {
-		t.Fatalf("slot straddling Until counted: %+v != %+v", got, before)
+	writeNamedSum(t, s, "coarse", Point{Timestamp: 9900, Value: 5})
+	if got := sum("coarse", 9000, 9950); got.Sum == before.Sum || got.Count != 3 {
+		t.Fatalf("slot straddling Until not counted: %+v", got)
 	}
-	if got := sum("coarse", 9000, 9960); got.Count != 3 {
-		t.Fatalf("aligned Until must count the slot: %+v", got)
+}
+
+// A missing edge slot must dirty both lanes even though its end lies outside
+// the window. Exercise every alignment of both bounds on the coarse archive.
+func TestNamedSumBatchCoarseWindowEdges(t *testing.T) {
+	source, target := openNamedSumStore(t), openNamedSumStore(t)
+	writeNamedSum(t, source, "coarse", Point{Timestamp: 9000, Value: 1}, Point{Timestamp: 9900, Value: 2})
+	writeNamedSum(t, target, "coarse")
+	for from := 8941; from <= 9060; from++ {
+		for until := 9841; until <= 9960; until++ {
+			a := namedSums(t, source, []string{"coarse"}, from, until, 42)[0]
+			b := namedSums(t, target, []string{"coarse"}, from, until, 42)[0]
+			var want uint64
+			for _, ts := range []int{9000, 9900} {
+				if from <= ts && ts < until {
+					want++
+				}
+			}
+			if a.Step != 60 || a.Count != want || b.Count != 0 || (a.Sum != b.Sum) != (want > 0) || (a.Sum2 != b.Sum2) != (want > 0) {
+				t.Fatalf("[%d,%d): source %+v target %+v, want %d points", from, until, a, b, want)
+			}
+		}
 	}
 }

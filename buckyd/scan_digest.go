@@ -32,9 +32,11 @@ const (
 // sums (nsum-v1) of the serving archive of each name over [From, Until).
 //
 // Names are sorted, unique and at most chunkstore.MaxScanNames; the body may
-// be gzip (Content-Encoding: gzip). Only archive slots lying wholly inside
-// [From, Until) count, so a coarse slot spanning Until never changes a sum:
-// callers pass a frozen horizon and the target may take live writes after it.
+// be gzip (Content-Encoding: gzip). Finite points count when From <= ts < Until,
+// exactly like the per-name window digest at every archive step. A coarse slot
+// spanning Until counts too: later writes rolling into it may dirty a bucket.
+// A frozen horizon fixes the bounds, not the contents; callers fence mutations
+// and drill dirty buckets down to per-name verification.
 //
 // Buckets > 0 returns one NDJSON line per bucket NameHash(Seed, name) %
 // Buckets; Buckets == 0 returns one line per name. Sums add up across names,

@@ -84,10 +84,12 @@ type NamedSum struct {
 // NamedSumBatch folds each name's serving archive over [from, until) into
 // nsum-v1 sums: the same Fetch(name, from-1, until) a render or the window
 // digest reads, from one read view with shared iterators and no cache writes.
-// Only slots lying wholly inside [from, until) count (ts >= from and
-// ts+step <= until): a coarse slot spanning until still takes newer points,
-// so writes after until never change the sum. visit gets the index into
-// names, in catalog ID order; absent names report Found false.
+// Like the per-name window digest, it counts finite points by timestamp:
+// from <= ts < until at every archive step, including a coarse slot spanning
+// until. Later writes rolling into that slot can change the sum; callers must
+// fence mutations rather than treating a frozen horizon as immutable data.
+// visit gets the index into names, in catalog ID order; absent names report
+// Found false.
 func (s *Store) NamedSumBatch(ctx context.Context, names []string, from, until int, seed uint64, lane2 bool, visit func(int, NamedSum) error) error {
 	if from <= 0 || until <= from {
 		return errors.New("named sum needs 0 < from < until")
@@ -114,7 +116,7 @@ func (s *Store) NamedSumBatch(ctx context.Context, names []string, from, until i
 			step := int64(series.Step)
 			ts := int64(series.FromTime)
 			for _, v := range series.Values {
-				if ts >= lo && ts+step <= hi {
+				if ts >= lo && ts < hi {
 					d1.AddNamed(r.Hash, ts, v)
 					if lane2 {
 						d2.AddNamedAlt(h2, ts, v)

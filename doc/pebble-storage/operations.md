@@ -24,8 +24,13 @@ one additive, name-bound sum per bucket (`NameHash(Seed, name) % Buckets`) or
 per name (`Buckets: 0`), then a trailer `{End, Names, Absent, Next,
 Truncated}`. Sums add up across names, donors and `Next` continuations, so a
 target bucket equals the sum of its donors' buckets when together they hold
-the same points. Only archive slots wholly inside `[From, Until)` count, so
-writes after `Until` never change a sum. It takes one transfer slot, and
+the same points. Like the per-name window digest, finite points count by
+`From <= timestamp < Until` in the serving archive, at every archive step.
+A slot starting before `From` is excluded; one starting inside the window
+and spanning `Until` is included. A frozen horizon fixes the window bounds,
+not the slot contents: later writes rolling into that edge slot can dirty a
+bucket, which must drill down to per-name verification. Use mutation fences
+when reusing comparisons; do not round away an unaligned edge. It takes one transfer slot, and
 `/v1/transfer/status` lists it under `ScanDigest`.
 
 Only a `copied` row carries the source's `TransferVersion`, for a fenced
