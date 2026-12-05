@@ -28,6 +28,7 @@ type syncCheckpointStamp struct {
 }
 
 type syncPhaseCheckpoint struct {
+	ScanSlotRule   string
 	Schema         int
 	Identity       string
 	Options        string
@@ -116,6 +117,11 @@ func readSyncCheckpoint(f *os.File, identity string, options ...string) (*syncPh
 	if err := json.Unmarshal(envelope.Payload, &cp); err != nil {
 		return nil, err
 	}
+	// Old caches dropped scan rows. Replay their original journal so unsafe
+	// preview receipts cannot hide behind an apparently clean checkpoint.
+	if cp.ScanSlotRule != syncScanSlotRule {
+		return nil, errors.New("checkpoint predates scan digest slot rule; replay required")
+	}
 	js, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -182,7 +188,7 @@ func keepVerificationRow(row syncRow) bool {
 		return true
 	}
 	switch row.Kind {
-	case "legacy-round-repair", "legacy-round-adoption", "verification-round-scope", "verification-invalidated", "ambiguous-receipt", "receipt-reverified", "receipt-contradiction", "redo", "phase-regression", "phase-scope", "phase-progress", "phase-position", "header", "verified", "verification-retry", "verification-incomplete", "verification-pass", "window-resolved", "window-retry-visited", "window-retry-floor", "window-retry-terminal", "window-policy":
+	case "scan_verified", "legacy-round-repair", "legacy-round-adoption", "verification-round-scope", "verification-invalidated", "ambiguous-receipt", "receipt-reverified", "receipt-contradiction", "redo", "phase-regression", "phase-scope", "phase-progress", "phase-position", "header", "verified", "verification-retry", "verification-incomplete", "verification-pass", "window-resolved", "window-retry-visited", "window-retry-floor", "window-retry-terminal", "window-policy":
 		return true
 	case "window-selected":
 		return len(row.Skipped) > 0
@@ -352,7 +358,7 @@ func (s *syncer) startVerificationCheckpoint() {
 	if err != nil {
 		return
 	}
-	cp := &syncPhaseCheckpoint{Schema: 1, Identity: identity, Options: syncCheckpointOptions(s.o), Legacy: s.legacyCopyReceipts,
+	cp := &syncPhaseCheckpoint{ScanSlotRule: syncScanSlotRule, Schema: 1, Identity: identity, Options: syncCheckpointOptions(s.o), Legacy: s.legacyCopyReceipts,
 		Summary: syncCheckpointSummary{s.sum.Discovered, s.sum.OnTarget, s.sum.Missing, s.sum.NotOwned, s.sum.Short, s.both, s.sum.Copied, s.sum.CopyFailed, append([]syncResidual(nil), s.sum.residual...)}}
 	cp.Union, err = checkpointStamp(s.unionPath())
 	if err == nil {
