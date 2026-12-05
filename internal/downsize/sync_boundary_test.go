@@ -24,9 +24,12 @@ import (
 func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		existing, later, recent, gap, oldPin bool
-		status, failures                     int
+		existing, later, recent, gap, oldPin                          bool
+		retired, lateRetirement, openBucket, targetFine, pendingDonor bool
+		status, failures                                              int
 	}{
+		{retired: true}, {retired: true, openBucket: true}, {retired: true, targetFine: true}, {retired: true, pendingDonor: true},
+		{retired: true, existing: true}, {retired: true, lateRetirement: true},
 		{later: true}, {later: true, oldPin: true}, {existing: true, later: true}, {}, {existing: true},
 		{existing: true, later: true, recent: true}, {later: true, recent: true}, {later: true, gap: true},
 		{later: true, status: http.StatusGone, failures: 1},
@@ -35,12 +38,15 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 		{later: true, status: http.StatusServiceUnavailable, failures: 1},
 	} {
 		existing := tc.existing
-		t.Run(map[bool]string{false: "hole", true: "target-wins"}[existing]+map[bool]string{false: "/trailing", true: "/historical"}[tc.later]+map[bool]string{false: "", true: "/recent"}[tc.recent]+map[bool]string{false: "", true: "/gap"}[tc.gap]+fmt.Sprintf("/oldPin%t/status%d-failures%d", tc.oldPin, tc.status, tc.failures), func(t *testing.T) {
+		t.Run(map[bool]string{false: "hole", true: "target-wins"}[existing]+map[bool]string{false: "/trailing", true: "/historical"}[tc.later]+map[bool]string{false: "", true: "/recent"}[tc.recent]+map[bool]string{false: "", true: "/gap"}[tc.gap]+map[bool]string{true: "/retired"}[tc.retired]+map[bool]string{true: "/late-retirement"}[tc.lateRetirement]+map[bool]string{true: "/open-bucket"}[tc.openBucket]+map[bool]string{true: "/target-fine"}[tc.targetFine]+map[bool]string{true: "/pending-donor"}[tc.pendingDonor]+fmt.Sprintf("/oldPin%t/status%d-failures%d", tc.oldPin, tc.status, tc.failures), func(t *testing.T) {
 			ctx := context.Background()
 			// The repair path intentionally uses real time. Put the recent
 			// source clock beyond the test deadline so its incomplete bucket
 			// cannot become historical while unrelated fixtures are running.
 			fixtureNow := time.Unix(testMetricNow, 0)
+			if tc.openBucket {
+				fixtureNow = time.Now()
+			}
 			if tc.recent {
 				fixtureNow = time.Now().Add(time.Hour)
 				if deadline, ok := t.Deadline(); ok {
@@ -78,9 +84,19 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 			if tc.recent {
 				base = clock().Unix()/60*60 - 60
 			}
-			ret := []store.Retention{{Step: 10, Count: 128}, {Step: 60, Count: 128}}
+			step := int64(60)
+			if tc.openBucket {
+				now := fixtureNow.Unix()
+				for step = 3600; ; step *= 2 {
+					base = now / step * step
+					if now-base > 40 {
+						break
+					}
+				}
+			}
+			ret := []store.Retention{{Step: 10, Count: max(128, int(step)*2/10)}, {Step: int(step), Count: 128}}
 			snap := store.Snapshot{Metadata: store.Metadata{MetricConfig: store.MetricConfig{Name: "sparse", AggregationMethod: store.Average, Retentions: ret, XFilesFactor: 0}}, Archives: []store.Archive{
-				{Retention: ret[0], Points: []store.Point{{Timestamp: base + 10, Value: 1}, {Timestamp: base + 70, Value: 2}}},
+				{Retention: ret[0], Points: []store.Point{{Timestamp: base + 10, Value: 1}, {Timestamp: base + 30, Value: 3}, {Timestamp: base + 70, Value: 2}}},
 				{Retention: ret[1], Points: []store.Point{{Timestamp: base, Value: math.Copysign(0, -1)}, {Timestamp: base + 60, Value: 7}}},
 			}}
 			if tc.gap {
@@ -93,7 +109,10 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 			want := snap
 			want.Archives = []store.Archive{
 				{Retention: ret[0], Points: []store.Point{{Timestamp: base - 10, Value: 9}, {Timestamp: base + 10, Value: 42}}},
-				{Retention: ret[1], Points: []store.Point{{Timestamp: base - 60, Value: 11}}},
+				{Retention: ret[1], Points: []store.Point{{Timestamp: base - step, Value: 11}}},
+			}
+			if existing || tc.targetFine {
+				want.Archives[0].Points = append(want.Archives[0].Points, store.Point{Timestamp: base + 40, Value: 45})
 			}
 			if existing {
 				want.Archives[1].Points = append(want.Archives[1].Points, store.Point{Timestamp: base, Value: 43})
@@ -142,13 +161,16 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 						return
 					}
 					if request.Window != nil && request.Window.Until > base+20 {
+						if tc.retired && !tc.lateRetirement && boundaryCalls.Load() == 1 && request.Window.Until != base+step {
+							t.Errorf("retired donor export escaped its bucket: %+v", request.Window)
+						}
 						boundaryMu.Lock()
 						defer boundaryMu.Unlock()
 						calls := int(boundaryCalls.Add(1))
 						if len(request.Names) != 1 || request.Names[0] != "sparse" {
 							t.Errorf("expanded boundary names: %s", raw)
 						}
-						if calls == 1 {
+						if calls == 1 || tc.retired && !tc.lateRetirement {
 							expiredID = request.Session
 							boundaryBody = raw
 						} else {
@@ -199,9 +221,29 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 			}))
 			defer survivor.Close()
 			path := filepath.Join(t.TempDir(), "copy")
+			windows := syncRanges{{From: base, Until: base + 20}}
+			var opts syncLiveOptions
+			if tc.retired {
+				opts.retiredDonorsAt = base + 15
+			}
+			if tc.lateRetirement {
+				opts.retiredDonorsAt = base + 21
+			}
+			final := tc.retired && !tc.lateRetirement
+			if final && !existing {
+				// Leave an incomplete boundary receipt as an older build would.
+				res, err := newSyncLiveBackend(syncLiveOptions{}).CopyWindow(ctx, donor.URL, survivor.URL, []string{"sparse"}, path, windows)
+				if err != nil || len(res.Failed) != 1 || imports.Load() != 0 {
+					t.Fatalf("ordinary copy did not leave the boundary unresolved: %+v %v", res, err)
+				}
+			}
+			if tc.pendingDonor {
+				source.SetNativePendingCheck(func(string) bool { return true })
+				final = false
+			}
 			for attempt := range 2 {
 				before := [3]int64{exports.Load(), imports.Load(), verifies.Load()}
-				res, err := newSyncLiveBackend(syncLiveOptions{}).CopyWindow(ctx, donor.URL, survivor.URL, []string{"sparse"}, path, syncRanges{{From: base, Until: base + 20}})
+				res, err := newSyncLiveBackend(opts).CopyWindow(ctx, donor.URL, survivor.URL, []string{"sparse"}, path, windows)
 				if tc.status != 0 && (tc.status != http.StatusGone || tc.failures > 1) {
 					if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("boundary export: HTTP %d", tc.status)) {
 						t.Fatalf("expected bounded export failure: %+v %v", res, err)
@@ -220,7 +262,7 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 					}
 					break
 				}
-				if !existing && (!tc.later || tc.recent) {
+				if !existing && (!(tc.later || final) || tc.recent) {
 					if err != nil || res.Copied != 0 || len(res.Failed) != 1 {
 						t.Fatalf("unproven trailing bucket accepted: %+v %v", res, err)
 					}
@@ -239,7 +281,7 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 			if tc.status == http.StatusGone && tc.failures == 1 && boundaryCalls.Load() != 2 {
 				t.Fatalf("boundary exports including lossless resume: %d", boundaryCalls.Load())
 			}
-			if !existing && tc.later && !tc.recent && (tc.status == 0 || tc.failures == 1 && tc.status == http.StatusGone) {
+			if !existing && (tc.later || final) && !tc.recent && (tc.status == 0 || tc.failures == 1 && tc.status == http.StatusGone) {
 				want.Archives[1].Points = append(want.Archives[1].Points, store.Point{Timestamp: base, Value: math.Copysign(0, -1)})
 			}
 			got, err := target.Snapshot(ctx, "sparse")

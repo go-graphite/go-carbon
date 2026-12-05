@@ -254,7 +254,7 @@ func (s *syncer) windowGroupReplayed(group int, masks []uint64, selections, comp
 			continue
 		}
 		k := syncWindowSelectionKey{group, source}
-		if completed[k].SelectionComplete {
+		if r := completed[k]; r.SelectionComplete && (s.o.retiredDonorsAt == 0 || len(r.Failed) == 0) {
 			continue
 		}
 		if r := selections[k]; !r.SelectionComplete || len(r.Selected) > 0 {
@@ -339,10 +339,14 @@ func (s *syncer) copyWindowGroup(ctx context.Context, group int, names []string,
 			return fmt.Errorf("window selection differs from catalog batch %d", group)
 		}
 		if r, ok := completed[k]; ok && r.SelectionComplete && !r.Forbidden {
-			s.applyCopy(r.Selected, nil, r.Copied, r.Failed, r.Forbidden)
-			continue
-		}
-		if r, ok := selections[k]; ok && r.SelectionComplete {
+			if s.o.retiredDonorsAt == 0 || len(r.Failed) == 0 {
+				s.applyCopy(r.Selected, nil, r.Copied, r.Failed, r.Forbidden)
+				continue
+			}
+			// Replay the original selection so the native journal reuses all
+			// completed work and exposes its saved skips to boundary repair.
+			selected = slices.Clone(r.Selected)
+		} else if r, ok := selections[k]; ok && r.SelectionComplete {
 			selected = r.Selected
 		} else {
 			relevant := map[string]bool{}
@@ -522,6 +526,13 @@ func (b *syncLiveBackend) copyWindowOnce(ctx context.Context, source, target str
 		}
 		copies = append(copies, windowCopy{w, id, path, measure, m})
 	}
+	var retiredSource *nativeController
+	if b.o.retiredDonorsAt > 0 {
+		// A regular pin checks pending writes and revision changes. Its
+		// export can end at the bucket boundary even before wall time does.
+		retiredSource = &nativeController{mover: b.m, sessions: map[string]*nativeRemoteSession{}}
+		defer retiredSource.release()
+	}
 	progress, _ := ctx.Value(syncWindowProgressKey{}).(func(string, int, bool))
 	// Each worker completes all windows of one disjoint name range. This
 	// exposes fully processed names without waiting for a whole donor/window.
@@ -648,7 +659,7 @@ func (b *syncLiveBackend) copyWindowOnce(ctx context.Context, source, target str
 				for _, skip := range skips {
 					if skip.Timestamp >= w.From && skip.Timestamp < w.Until && skip.Ordinal >= 0 && skip.Ordinal < end-start {
 						name := names[start+skip.Ordinal]
-						repaired, err := b.repairWindowBoundary(ctx, c, source, target, name, skip)
+						repaired, err := b.repairWindowBoundary(ctx, c, retiredSource, source, target, name, w, skip)
 						if err != nil {
 							return err
 						}

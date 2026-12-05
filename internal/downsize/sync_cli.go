@@ -80,6 +80,7 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	flags.BoolVar(&c.sync.retryQuarantine, "retry-quarantine", false, "reverify allowlisted windows-only verify quarantines in a fresh named proof; retain original entries and unresolved exclusions")
 	flags.BoolVar(&c.sync.retryWindowSelections, "retry-window-selections", false, "re-resolve only saved terminal window selections; never waive unresolved evidence or copy failures")
 	flags.BoolVar(&c.sync.noReleaseProofs, "no-release-proofs", false, "retain mutation-proof scopes after terminal closeout")
+	flags.Int64Var(&c.sync.retiredDonorsAt, "retired-donors-at", 0, "assert all input stores stopped receiving writes and drained by this Unix second; only for a single windows-only sync")
 	flags.Bool("ready", false, "run the final READY attestation (off by default)")
 	c.copy.streams, c.copy.progressInterval = defaultSyncStreams, defaultSyncProgress
 	flags.Lookup("streams").DefValue, flags.Lookup("progress-interval").DefValue = strconv.Itoa(defaultSyncStreams), defaultSyncProgress.String()
@@ -189,6 +190,11 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 		return c, errors.New("--verify-streams no longer sets an independent budget; use --streams (keep old copy-wave state settings or use a fresh state directory)")
 	}
 	native := len(c.sync.windows) > 0 && !c.sync.fullHistory
+	if c.explicit["retired-donors-at"] && (!native || len(c.sync.windows) != 1 || c.sync.retiredDonorsAt <= 0 ||
+		c.sync.retiredDonorsAt > c.sync.windows[0].Until || c.sync.retiredDonorsAt > c.sync.now().Unix() ||
+		c.ready.proofBlock != "") {
+		return c, errors.New("--retired-donors-at requires one windows-only range, a past Unix second at or before its end, and no separate READY block")
+	}
 	if native {
 		for _, f := range []string{"max-batch-bytes", "copy-streams", "max-batch-names", "debt-guard", "retry-interval", "max-backoff", "stall-timeout", "max-failures", "engine", "copy-attempts", "copy-engine"} {
 			if c.explicit[f] {
@@ -222,6 +228,7 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 		c.sync.state = c.copy.state + ".sync"
 	}
 	c.live.noCopy = c.sync.noCopy
+	c.live.retiredDonorsAt = c.sync.retiredDonorsAt
 	c.live.tokenEnv, c.live.copyBytes, c.live.copyIdle = c.copy.tokenEnv, c.copy.maxBytes, c.copy.transferIdle
 	if len(c.ready.gapSelection) > 0 && c.ready.proofBlock == "" {
 		return c, errors.New("--gapfill-window requires --ready-block")

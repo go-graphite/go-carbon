@@ -1584,6 +1584,24 @@ only original unresolved selection membership to be re-resolved; it does not
 waive copy failures or edit/delete the original terminal rows. Once their names
 have durable resolutions, those terminal rows no longer block a normal resume.
 
+### Recovering a retired donor's last coarse bucket
+
+For a single windows-only sync, after confirming that **every** input store
+stopped receiving writes and drained by the saved window end, supply that Unix
+second as `--retired-donors-at`. Use the original state directory and add
+`--retry-window-selections` if it has a terminal selection frontier:
+
+```sh
+storectl sync --resume /path/to/state --retired-donors-at "$retired_at" --retry-window-selections
+```
+
+The retirement attestation lasts for this invocation. For each skipped trailing
+coarse bucket, sync reads the persisted donor point through a fresh, pending-write
+checked snapshot and imports that one archive slot when the target has a hole.
+An existing target point wins. The initial copy can replay failed batches before
+verification and reuse completed native range receipts. Remaining errors still
+participate in the normal verification and residual checks.
+
 ### Rechecking window quarantine
 
 For a windows-only job, an explicit resume can retry verification quarantines:
