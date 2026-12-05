@@ -20,10 +20,11 @@ const maxStoreMigrationWorkers = 65536
 func (app *App) configureStoreCopy() error {
 	cfg := app.Config
 	app.MetricStore.SetNativeReady(func() error {
-		if !app.TryLock() {
+		// Native readiness can run alongside transfer flushes holding RLock.
+		if !app.TryRLock() {
 			return errors.New("application lifecycle is busy; retry native copy")
 		}
-		defer app.Unlock()
+		defer app.RUnlock()
 		current := app.Config
 		if app.copyInputSealed || current.Tags.Enabled || current.Whisper.StoreMirrorFiles || current.Whisper.StoreLiveMigration {
 			return errors.New("native copy requires unsealed completed shared storage without tags or rollback mirroring")
