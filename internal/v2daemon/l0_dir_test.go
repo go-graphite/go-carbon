@@ -15,6 +15,9 @@ import (
 func TestL0DirOutsideRoot(t *testing.T) {
 	root, shm := t.TempDir(), t.TempDir()
 	cfg := l0Config()
+	cfg.SealInterval = time.Hour
+	published := make(l0Publication, cfg.Shards)
+	cfg.Hooks.Stage = published.stage
 	cfg.L0Dir = filepath.Join(shm, "go-carbon-v2-l0", "store")
 	s, err := Open(root, cfg)
 	if err != nil {
@@ -27,13 +30,9 @@ func TestL0DirOutsideRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The owner writes the run file at its next publication, not in Drain.
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if files, _ := filepath.Glob(filepath.Join(cfg.L0Dir, "owner-000", "l0-*")); len(files) != 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("published rows wrote no L0 file under L0Dir")
-		}
+	published.wait(t, 1)
+	if files, err := filepath.Glob(filepath.Join(cfg.L0Dir, "owner-000", "l0-*")); err != nil || len(files) == 0 {
+		t.Fatalf("published rows wrote no L0 file under L0Dir: %v", err)
 	}
 	if files, _ := filepath.Glob(filepath.Join(root, "*", "core", "*", "l0", "*")); len(files) != 0 {
 		t.Fatalf("L0 files under root: %v", files)

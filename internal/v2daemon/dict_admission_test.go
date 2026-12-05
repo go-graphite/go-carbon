@@ -160,9 +160,7 @@ func TestAdmissionDictionaryKill(t *testing.T) {
 			fmt.Printf("ID %s %d\n", name, id)
 		}
 		fmt.Println("READY")
-		for {
-			time.Sleep(time.Second)
-		}
+		select {}
 	}
 	root := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestAdmissionDictionaryKill$", "-test.timeout=30s")

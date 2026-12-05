@@ -87,6 +87,7 @@ func TestReceiverRejectsBadNamesLocally(t *testing.T) {
 			if srv, e = v2recv.Start(l, owners, v2recv.Config{BatchSize: 7, SyncInterval: 5 * time.Millisecond}); e != nil {
 				t.Fatal(e)
 			}
+			defer stopTestReceiver(srv)
 		}
 		bits := []uint64{0, 1 << 63, 1, 0x7ff8000000000042, 0x7ff0000000000000, 0xfff0000000000000}
 		type sample struct {
@@ -144,6 +145,7 @@ func TestReceiverRejectsBadNamesLocally(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
+			defer c.Close()
 			for len(wire) > 0 {
 				n := min(137, len(wire))
 				if _, err = c.Write(wire[:n]); err != nil {
@@ -154,15 +156,7 @@ func TestReceiverRejectsBadNamesLocally(t *testing.T) {
 			c.Close()
 		}
 		if tcp {
-			deadline := time.Now().Add(5 * time.Second)
-			for srv.Stats().Accepted < want && time.Now().Before(deadline) {
-				time.Sleep(time.Millisecond)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err = srv.Wait(ctx); err != nil {
-				t.Fatal("receiver stopped:", err)
-			}
+			drainTestReceiver(t, srv, 2)
 			if got := srv.Stats(); got.Accepted != want || got.Connections != 2 || got.Rejected+got.ParseErrors+got.SinkErrors+got.TransportErrors != 0 {
 				t.Fatalf("receiver stats %+v, want %d accepted on 2 connections", got, want)
 			}

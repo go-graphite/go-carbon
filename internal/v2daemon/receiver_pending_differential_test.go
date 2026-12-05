@@ -45,6 +45,37 @@ func (o fixedReceiverClock) AppendBytes(text []byte, ends []int, h []uint64, p [
 	return o.p.engine.AppendBatches(o.p.index, nil, o.p.cursor, true)
 }
 
+// Wait drains accepted connections through EOF, including points left below
+// the worker batch threshold. Wait for the listener to take the connections
+// first so closing the listener cannot discard them from the TCP backlog.
+func drainTestReceiver(t *testing.T, srv *v2recv.Server, connections uint64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for srv.Stats().Connections < connections {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatalf("receiver accepted %d of %d connections: %v", srv.Stats().Connections, connections, ctx.Err())
+		}
+	}
+	if err := srv.Wait(ctx); err != nil {
+		t.Fatal("receiver stopped:", err)
+	}
+}
+
+// Stop workers before their store closes, including when a test fails early.
+func stopTestReceiver(srv *v2recv.Server) {
+	select {
+	case <-srv.Done():
+	default:
+		srv.Abort(fmt.Errorf("test ended before receiver drained"))
+		_ = srv.Wait(context.Background())
+	}
+}
+
 func TestReceiverStoredRecordsAndReadsDifferential(t *testing.T) {
 	type image struct {
 		Records map[string][]sealrollup.Record
@@ -89,10 +120,12 @@ func TestReceiverStoredRecordsAndReadsDifferential(t *testing.T) {
 				if e != nil {
 					t.Fatal(e)
 				}
+				defer stopTestReceiver(srv)
 				c, e = net.Dial("tcp", l.Addr().String())
 				if e != nil {
 					t.Fatal(e)
 				}
+				defer c.Close()
 			}
 			bits := []uint64{0, 1 << 63, 1, 0x7ff8000000000042, 0x7ff0000000000000, 0xfff0000000000000}
 			for i := range 210 {
@@ -133,15 +166,7 @@ func TestReceiverStoredRecordsAndReadsDifferential(t *testing.T) {
 					wire = wire[n:]
 				}
 				c.Close()
-				deadline := time.Now().Add(5 * time.Second)
-				for srv.Stats().Accepted < 210 && time.Now().Before(deadline) {
-					time.Sleep(time.Millisecond)
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				if err = srv.Wait(ctx); err != nil {
-					t.Fatal(err)
-				}
+				drainTestReceiver(t, srv, 1)
 				if got := srv.Stats(); got.Accepted != 210 || got.Rejected+got.ParseErrors+got.SinkErrors+got.TransportErrors != 0 {
 					t.Fatal(got)
 				}

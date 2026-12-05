@@ -8,14 +8,42 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/go-graphite/go-carbon/internal/v2core"
 )
+
+// l0Publication observes actual run-file renames without polling the directory.
+type l0Publication chan struct{}
+
+func (p l0Publication) stage(stage string) {
+	if stage == "l0-renamed" {
+		select {
+		case p <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (p l0Publication) wait(t *testing.T, owners int) {
+	t.Helper()
+	timeout := time.NewTimer(10 * time.Second)
+	defer timeout.Stop()
+	for range owners {
+		select {
+		case <-p:
+		case <-timeout.C:
+			t.Fatal("L0 run files were not published")
+		}
+	}
+}
 
 func TestSealIntervalSIGKILLUnsealedReplay(t *testing.T) {
 	cfg := restartConfig(3)
 	cfg.Shards = 1
 	cfg.SealInterval = 10 * time.Second
 	if root := os.Getenv("V2_SEAL10_CRASH_ROOT"); root != "" {
-		s, err := Open(root, cfg)
+		published := make(l0Publication, cfg.Shards)
+		s, err := openWithHooks(root, cfg, v2core.Hooks{Stage: published.stage})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -27,14 +55,10 @@ func TestSealIntervalSIGKILLUnsealedReplay(t *testing.T) {
 		if err = s.Producers[0].Drain(); err != nil {
 			t.Fatal(err)
 		}
-		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			files, _ := filepath.Glob(filepath.Join(root, "placement-group-00000001", "core", "owner-000", "l0", "l0-*[0-9]"))
-			if len(files) > 0 {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("no L0 run file")
-			}
+		published.wait(t, 1)
+		files, err := filepath.Glob(filepath.Join(root, "placement-group-00000001", "core", "owner-000", "l0", "l0-*[0-9]"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("no L0 run file: %v", err)
 		}
 		if s.Core.Observe().Seals != 0 {
 			t.Fatal("already sealed")
