@@ -29,7 +29,9 @@ import (
 // batch's mutation proofs are read before its run is scanned and again after
 // the batch, so a write between the two never reaches the frontier.
 const (
-	syncScanMode           = "nsum-v1"
+	syncScanMode = "nsum-v1"
+	// Receipt version: the preview implementation omitted slots spanning Until.
+	syncScanSlotRule       = "timestamp-v1"
 	syncScanMaxNames       = 65536
 	syncScanNamesPerBucket = 128
 	syncScanDirtyFallback  = 0.10 // dirty bucket fraction that switches the next run to per-name sums
@@ -306,6 +308,9 @@ func scanUnproven(ctx context.Context, key [2]int64, names []string) []string {
 }
 
 // scanWindows are the effective bulk windows, deduplicated like verifyWindows.
+// Keep the exact bounds: both paths count From <= ts < Until, including slots
+// spanning Until. Explicit-window proof-v2 fences cover those slots; the
+// contained proof-v3 used by full-history checks is not sufficient here.
 func (s *syncer) scanWindows() []syncRange {
 	horizon := s.verificationHorizon()
 	seen := map[[2]int64]bool{}
@@ -464,7 +469,7 @@ func (s *syncer) scanWindow(ctx context.Context, round int, names []string, w sy
 	}
 	residual := len(names) - len(clean)
 	s.scan.residual.Add(int64(residual))
-	row := syncRow{Kind: "scan_verified", Round: round, Window: w.Name, First: names[0], Last: names[len(names)-1], Names: len(names), Buckets: buckets,
+	row := syncRow{Kind: "scan_verified", Round: round, Window: w.Name, First: names[0], Last: names[len(names)-1], Names: len(names), Buckets: buckets, ScanSlotRule: syncScanSlotRule,
 		ScanSeed: strconv.FormatUint(seed, 16), ScanDirty: dirtyIDs, ScanClean: len(clean), ScanFrom: w.From, ScanUntil: w.Until}
 	if err := s.j.append(row); err != nil {
 		return nil, err

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -59,6 +60,12 @@ func TestVerifyAuditScriptTwoStores(t *testing.T) {
 			}
 		}
 	}
+	runAuditScript(t, target, donor, from, until, []string{"audit.0077"})
+}
+
+func runAuditScript(t *testing.T, target, donor *store.Store, from, until int64, wantDirty []string) {
+	t.Helper()
+	ctx := context.Background()
 	serve := func(s *store.Store) *httptest.Server {
 		service := localService(t, s)
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -150,7 +157,61 @@ func TestVerifyAuditScriptTwoStores(t *testing.T) {
 	if err := json.Unmarshal(body, &verdict); err != nil {
 		t.Fatal(err)
 	}
-	if !verdict.Equal || verdict.Dirty != 1 || verdict.Writes != "none" {
+	if !verdict.Equal || verdict.Dirty != len(wantDirty) || verdict.Writes != "none" {
 		t.Fatalf("verdict %s", body)
+	}
+	for _, label := range []string{"scan", "per-name"} {
+		body, err := os.ReadFile(filepath.Join(dir, "evidence", label+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result verifyAuditResult
+		if err := json.Unmarshal(body, &result); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(result.Dirty, wantDirty) {
+			t.Fatalf("%s dirty %v, want %v", label, result.Dirty, wantDirty)
+		}
+	}
+}
+
+// The production proof missed daily slots spanning Until. Run the delivered
+// script (scan and --no-scan-digest CLI processes) on both sides of each bound,
+// including equal/outside controls, for fine, medium and daily archives.
+func TestVerifyAuditScriptUnalignedWindows(t *testing.T) {
+	for _, step := range []int64{60, 600, 86400} {
+		t.Run(fmt.Sprint(step), func(t *testing.T) {
+			ctx := context.Background()
+			target, donor := localStore(t), localStore(t)
+			base := (testMetricNow/step - 5) * step
+			for i := range 6 {
+				name := fmt.Sprintf("edge.%d", i)
+				for _, s := range []*store.Store{target, donor} {
+					if _, err := s.Create(ctx, store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: int(step), Count: 1440}}, AggregationMethod: store.Average}); err != nil {
+						t.Fatal(err)
+					}
+					// Each name has one shared point, plus one distinct donor-only slot.
+					batch := []store.Point{{Timestamp: base + 4*step, Value: 10}}
+					if s == donor && i < 5 {
+						batch = append(batch, store.Point{Timestamp: base + int64(i-1)*step, Value: float64(i + 1)})
+					}
+					if err := s.UpdateMany(ctx, name, batch); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for _, startOffset := range []int64{-1, 1} {
+				for _, endOffset := range []int64{0, 1, step - 1} {
+					from, until := base+startOffset, base+2*step+endOffset
+					var want []string
+					for i := range 5 {
+						if ts := base + int64(i-1)*step; from <= ts && ts < until {
+							want = append(want, fmt.Sprintf("edge.%d", i))
+						}
+					}
+					t.Run(fmt.Sprintf("from%+d/until%+d", startOffset, endOffset), func(t *testing.T) { runAuditScript(t, target, donor, from, until, want) })
+				}
+			}
+		})
 	}
 }

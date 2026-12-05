@@ -221,13 +221,14 @@ type syncRow struct {
 	Unchanged             int                      `json:"unchanged_since,omitempty"` // discovered: names no donor wrote since --changed-since
 	Time                  string                   `json:"time"`
 	// scan_verified rows: one per scan request (run of names x window).
-	Window    string `json:"window,omitempty"`
-	Buckets   int    `json:"buckets,omitempty"`
-	ScanSeed  string `json:"seed,omitempty"`
-	ScanDirty []int  `json:"dirty,omitempty"`
-	ScanClean int    `json:"scan_clean,omitempty"`
-	ScanFrom  int64  `json:"from,omitempty"`
-	ScanUntil int64  `json:"until,omitempty"`
+	Window       string `json:"window,omitempty"`
+	Buckets      int    `json:"buckets,omitempty"`
+	ScanSeed     string `json:"seed,omitempty"`
+	ScanDirty    []int  `json:"dirty,omitempty"`
+	ScanClean    int    `json:"scan_clean,omitempty"`
+	ScanFrom     int64  `json:"from,omitempty"`
+	ScanUntil    int64  `json:"until,omitempty"`
+	ScanSlotRule string `json:"scan_slot_rule,omitempty"`
 }
 
 type syncJournal struct {
@@ -271,6 +272,14 @@ func openSyncJournal(path, identity string, checkpointOptions ...string) (*syncJ
 	if err != nil {
 		f.Close()
 		return nil, err
+	}
+	// Reject even completed rounds and --no-scan-digest resumes: their frontier
+	// and hole lists may have inherited a false-clean from the preview scan.
+	for _, row := range j.rows {
+		if row.Kind == "scan_verified" && row.ScanSlotRule != syncScanSlotRule {
+			f.Close()
+			return nil, errors.New("scan digest slot rule changed; use a new --state to reverify all names")
+		}
 	}
 	if err := f.Truncate(good); err != nil {
 		f.Close()

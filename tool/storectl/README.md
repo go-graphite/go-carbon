@@ -372,7 +372,15 @@ was cancelled is recovered on resume without applying the range twice. Source-pi
 cleanup is best effort with a shared 2s deadline; a stopped run never declares READY.
 Resume with the same state directory after replacing or restarting the client.
 
-Windows are half-open `[FROM, UNTIL)` in Unix seconds.
+Windows are half-open `[FROM, UNTIL)` in Unix seconds. Bucket scans and
+per-name verification both include finite points with `FROM <= timestamp < UNTIL`,
+including a coarse slot spanning `UNTIL`. A frozen horizon fixes these bounds;
+later writes rolling into the edge slot can still dirty it. Bulk windows use
+window mutation fences covering that slot, not the contained-slot history proof.
+Resume refuses journals containing scan receipts from the preview contained-slot
+rule (including completed rounds and `--no-scan-digest`); use a fresh `--state`
+to reverify the full catalog. Upgrade every holder before using bucket scans,
+because the preview and corrected stores both advertise `nsum-v1`.
 
 - Full-history copy/fill is enabled by default, including runs with windows. Every
   selected window is verified for every name; additional full histories are sampled

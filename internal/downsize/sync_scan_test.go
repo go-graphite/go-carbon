@@ -18,7 +18,7 @@ import (
 
 // scanFake serves nsum-v1 over fakeSync's points with buckyd's rules: the
 // serving archive is the first covering From, a point counts when
-// ts >= From && ts+step <= Until, NaN and Inf are skipped.
+// From <= ts < Until, NaN and Inf are skipped.
 type scanFake struct {
 	*proofFixture
 	incapable map[string]bool
@@ -69,7 +69,7 @@ func (f *scanFake) ScanDigest(_ context.Context, store string, r syncScanRequest
 		var one, two chunkstore.PointSum
 		h1, h2 := chunkstore.NameHash(r.Seed, n), chunkstore.NameHash2(r.Seed, n)
 		for ts, v := range s.points[n][step] {
-			if step > 0 && ts >= r.From && ts+step <= r.Until {
+			if step > 0 && ts >= r.From && ts < r.Until {
 				one.AddNamed(h1, ts, v)
 				two.AddNamedAlt(h2, ts, v)
 			}
@@ -184,7 +184,7 @@ func TestSyncScanOverlappingDonorsNoFalseHole(t *testing.T) {
 	}
 }
 
-func TestSyncScanWriteAfterUntilStaysClean(t *testing.T) {
+func TestSyncScanWritesAtWindowEdges(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name  string
@@ -192,7 +192,8 @@ func TestSyncScanWriteAfterUntilStaysClean(t *testing.T) {
 		dirty bool
 	}{
 		{"after until", scanWindowUntil + 3600, false},
-		{"slot spanning until", scanWindowUntil - 1800, false},
+		{"at until", scanWindowUntil - 1800, false},
+		{"slot spanning until", scanWindowUntil - 3600, true},
 		{"inside", scanWindowFrom + 7200, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -292,5 +293,86 @@ func TestDecodeScanDigestContinuation(t *testing.T) {
 	}
 	if v, _ := parseVerifyUntil("1800000000"); v != 1800000000 {
 		t.Fatal(v)
+	}
+}
+
+// Completed preview rounds must not be resumed, including via a cache that
+// previously discarded scan rows or when the operator disables new scans.
+func TestSyncScanRejectsPreviewReceipts(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprint(cached), func(t *testing.T) {
+			j, s := checkpointFixture(t)
+			if err := j.append(syncRow{Kind: "scan_verified", Round: 1, First: "a", Last: "b", Names: 2, ScanClean: 2}); err != nil {
+				t.Fatal(err)
+			}
+			path := j.file.Name()
+			identity, err := syncIdentity(s.o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cached {
+				s.startVerificationCheckpoint()
+				if j.checkpoint == nil {
+					t.Fatal("missing checkpoint")
+				}
+				// Reproduce the preview cache: no rule version, scan rows omitted.
+				j.checkpoint.ScanSlotRule = ""
+				kept := j.rows[:0]
+				for _, r := range j.rows {
+					if r.Kind != "scan_verified" {
+						kept = append(kept, r)
+					}
+				}
+				j.rows = kept
+			}
+			j.close()
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := openSyncJournal(path, identity)
+			if err == nil {
+				reopened.close()
+				t.Fatal("preview scan receipt reused")
+			}
+			if !strings.Contains(err.Error(), "use a new --state") {
+				t.Fatal(err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(after) != string(before) {
+				t.Fatal("rejected resume changed journal", err)
+			}
+		})
+	}
+}
+
+func TestSyncScanCheckpointRetainsSlotRule(t *testing.T) {
+	for _, budget := range []int{syncCheckpointLimit / 2, 1} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			j, s := checkpointFixture(t)
+			row := syncRow{Kind: "scan_verified", Round: 1, First: "a", Last: "b", Names: 2, ScanClean: 2, ScanSlotRule: syncScanSlotRule}
+			if err := j.append(row); err != nil {
+				t.Fatal(err)
+			}
+			s.startVerificationCheckpoint()
+			if j.checkpoint == nil {
+				t.Fatal("missing checkpoint")
+			}
+			if err := j.checkpointVerificationBudget(budget); err != nil {
+				t.Fatal(err)
+			}
+			path, identity := j.file.Name(), j.checkpoint.Identity
+			// Keep the requested inline/spilled checkpoint rather than close refreshing it.
+			j.file.Close()
+			j.lock.Close()
+			resumed, err := openSyncJournal(path, identity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resumed.close()
+			if resumed.checkpoint == nil || resumed.checkpoint.ScanSlotRule != syncScanSlotRule || len(resumed.rows) != 2 || resumed.rows[1].ScanSlotRule != syncScanSlotRule {
+				t.Fatalf("scan receipt lost from checkpoint: %+v", resumed.rows)
+			}
+		})
 	}
 }
