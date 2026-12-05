@@ -68,7 +68,7 @@ func TestIncrementalRehashWriteoutOracle(t *testing.T) {
 					synchronousItemRehash(&sh.items)
 				}
 				series := c.ResolveStreamName([]byte(name)).(*StreamSeries)
-				c.addStreamSeries(series, value, ts)
+				c.addStreamSeries(series, value, ts, nil)
 			}
 		}
 		// Queue membership and persisted point bits must match while

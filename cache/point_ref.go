@@ -78,7 +78,7 @@ func (c *Cache) AddPointRef(ref *PointRef, name []byte, value float64, timestamp
 func (c *Cache) AddStreamPoint(name []byte, value float64, timestamp int64, slot *any) {
 	if slot != nil {
 		if series, ok := (*slot).(*StreamSeries); ok {
-			c.addStreamSeries(series, value, timestamp)
+			c.addStreamSeries(series, value, timestamp, slot)
 			return
 		}
 	}

@@ -26,11 +26,11 @@ func BenchmarkStreamAdmissionResident(b *testing.B) {
 			for i := range series {
 				name := fmt.Appendf(nil, "example.application.region.zone.worker.%06d.requests.count", i)
 				series[i] = c.ResolveStreamName(name).(*StreamSeries)
-				c.addStreamSeries(series[i], 1, 1)
+				c.addStreamSeries(series[i], 1, 1, nil)
 			}
 			// Warm every hint after construction has finished rehashing.
 			for _, s := range series {
-				c.addStreamSeries(s, 1, 1)
+				c.addStreamSeries(s, 1, 1, nil)
 			}
 			runtime.GC()
 			runtime.ReadMemStats(&after)
@@ -42,7 +42,7 @@ func BenchmarkStreamAdmissionResident(b *testing.B) {
 			for i := range b.N {
 				state = state*6364136223846793005 + 1
 				s := series[(state>>32)%uint64(count)]
-				c.addStreamSeries(s, float64(i%29), int64(i/count))
+				c.addStreamSeries(s, float64(i%29), int64(i/count), nil)
 			}
 			cpu = compactCPUTime() - cpu
 			b.StopTimer()

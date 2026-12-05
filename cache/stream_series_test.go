@@ -154,7 +154,7 @@ func TestStreamSeriesRejectedFallbackRefreshesHint(t *testing.T) {
 			return !overflow && p.Data[0].Value < 0
 		})
 		s := c.ResolveStreamName([]byte("stream.rejected.hint")).(*StreamSeries)
-		c.addStreamSeries(s, 1, 1)
+		c.addStreamSeries(s, 1, 1, nil)
 		s.hint.Store(0)
 		// Model removal or a table rebuild by clearing both hints, so the
 		// rejected existing item must take the cold refresh path below.
@@ -165,11 +165,11 @@ func TestStreamSeriesRejectedFallbackRefreshesHint(t *testing.T) {
 		if overflow {
 			c.SetMaxBytes(1)
 		}
-		c.addStreamSeries(s, -1, 2)
+		c.addStreamSeries(s, -1, 2, nil)
 		if s.hint.Load() == 0 {
 			t.Fatal("rejected existing item did not refresh its hint")
 		}
-		c.addStreamSeries(s, -2, 3)
+		c.addStreamSeries(s, -2, 3, nil)
 		sh = c.data[s.hash&(shardCount-1)]
 		it := sh.items.get(s.name)
 		// The ordinary fallback uses scratch quota state, and the warm path uses

@@ -130,13 +130,13 @@ func (sh *Shard) putStreamSeries(slot seriesSlot) {
 	sh.streamSeries[home] = slot
 }
 
-func (c *Cache) addStreamSeries(series *StreamSeries, value float64, ts int64) {
+func (c *Cache) addStreamSeries(series *StreamSeries, value float64, ts int64, wireSlot *any) {
 	if series.cache != c {
 		c.AddPoint(series.StreamName(), value, ts)
 		return
 	}
-	if !c.tryStreamPoint(series, value, ts) {
-		c.refreshStreamPoint(series, value, ts)
+	if !c.tryStreamPoint(series, value, ts, wireSlot) {
+		c.refreshStreamPoint(series, value, ts, wireSlot)
 	}
 }
 
@@ -144,7 +144,7 @@ func (c *Cache) addStreamSeries(series *StreamSeries, value float64, ts int64) {
 // canonical name; a point reads its direct item hint under the shard lock.
 // Non-owning identities retain the numeric generation check. True means
 // the point was handled (including quota refusal); false needs cold admission.
-func (c *Cache) tryStreamPoint(series *StreamSeries, value float64, ts int64) bool {
+func (c *Cache) tryStreamPoint(series *StreamSeries, value float64, ts int64, wireSlot *any) bool {
 	h := series.hint.Load()
 	if h == 0 {
 		return false
@@ -153,16 +153,7 @@ func (c *Cache) tryStreamPoint(series *StreamSeries, value float64, ts int64) bo
 	sh.mu.Lock()
 	it := series.item
 	if it == nil {
-		slot := uint32(h&0xffffff) - 1
-		if h != 0 && int(slot) < len(sh.items.slots) {
-			candidate := sh.items.slots[slot].item
-			if candidate != nil && candidate.streamGeneration == h>>24 {
-				it = candidate
-				if it.streamSeries == (weak.Pointer[StreamSeries]{}) {
-					bindStreamItem(series, it)
-				}
-			}
-		}
+		it = sh.streamItemFromHint(series, h, wireSlot)
 	}
 	if it != nil {
 		s := c.settings.Load().(*cacheSettings)
@@ -176,27 +167,44 @@ func (c *Cache) tryStreamPoint(series *StreamSeries, value float64, ts int64) bo
 	return false
 }
 
-// A cache item tracks at most one direct stream identity. Other identities keep
-// the generation-checked numeric hint. Removal clears both links under mu,
-// before the item can be decoded or handed to persistence. Rehash preserves
-// direct pointers; numeric hints always validate the generation at their slot.
-func bindStreamItem(series *StreamSeries, it *item) {
-	if series.hint.Load() == 0 {
+// Each item has one direct stream identity. At capacity the weak name index
+// can resolve the same name to multiple identities. Once a lookup has proved
+// the name, share the item's identity with the connection's dictionary slot.
+func bindStreamItem(series *StreamSeries, it *item, wireSlot *any) {
+	if series.item == it || series.hint.Load() == 0 {
 		return
 	}
-	// Make reuses the weak handle already registered by ResolveStreamName.
+	if owner := it.streamSeries.Value(); owner != nil {
+		if wireSlot != nil {
+			*wireSlot = owner
+		}
+		return
+	}
 	// The reverse edge must remain weak: queued items must not extend a
 	// dictionary identity's lifetime after its final connection releases it.
-	ref := weak.Make(series)
-	if it.streamSeries == ref || it.streamSeries.Value() == nil {
-		it.streamSeries = ref
-		series.item = it
+	it.streamSeries = weak.Make(series)
+	series.item = it
+}
+
+// Removal clears the direct pointer under mu. A numeric hint left by an
+// alias can outlive removal or rehash, so validate its generation first.
+func (sh *Shard) streamItemFromHint(series *StreamSeries, hint uint64, wireSlot *any) *item {
+	slot := uint32(hint&0xffffff) - 1
+	if uint(slot) >= uint(len(sh.items.slots)) {
+		return nil
 	}
+	it := sh.items.slots[slot].item
+	if it == nil || it.streamGeneration != hint>>24 {
+		return nil
+	}
+	bindStreamItem(series, it, wireSlot)
+	return it
 }
 
 func (it *item) unbindStreamItem() {
 	if s := it.streamSeries.Value(); s != nil {
 		s.item = nil
+		s.hint.Store(0)
 	}
 	it.streamSeries = weak.Pointer[StreamSeries]{}
 }
@@ -208,12 +216,13 @@ type streamPointHint struct {
 	hash   uint64
 	hint   *atomic.Uint64
 	series *StreamSeries
+	slot   *any
 }
 
 // Keep cold admission outside the warm frame. Ordinary insertion claims recovery
 // and publishes the hint before unlocking, including for an existing rejected item.
-func (c *Cache) refreshStreamPoint(series *StreamSeries, value float64, ts int64) {
-	binding := streamPointHint{name: series.name, hash: series.hash, hint: &series.hint, series: series}
+func (c *Cache) refreshStreamPoint(series *StreamSeries, value float64, ts int64, wireSlot *any) {
+	binding := streamPointHint{name: series.name, hash: series.hash, hint: &series.hint, series: series, slot: wireSlot}
 	c.addWaiting(points.OnePoint(series.name, value, ts), false, false, &binding)
 }
 
