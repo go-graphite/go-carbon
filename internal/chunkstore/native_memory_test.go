@@ -146,7 +146,7 @@ func TestNativeIngestCancellationBetweenFileGroups(t *testing.T) {
 	}
 	defer tables.close()
 	defer s.fs.RemoveAll(tables.directory)
-	for bucket := uint32(0); bucket < 9; bucket++ {
+	for bucket := uint32(0); bucket <= nativeIngestFiles; bucket++ {
 		if err := tables.add(context.Background(), Metadata{ID: 1, Generation: 1, Continuation: true}, RelayoutKV{ContinuationBucketKey(bucket, []byte("x")), []byte("y")}); err != nil {
 			t.Fatal(err)
 		}
@@ -170,7 +170,7 @@ func TestNativeIngestCancellationBetweenFileGroups(t *testing.T) {
 	if ingests != 1 {
 		t.Fatal("ingest continued after cancellation", ingests)
 	}
-	key := appendContinuationKey(nil, continuationPrefix(1, 1), ContinuationBucketKey(8, []byte("x")))
+	key := appendContinuationKey(nil, continuationPrefix(1, 1), ContinuationBucketKey(nativeIngestFiles, []byte("x")))
 	if _, closer, err := s.db.Get(key); err == nil {
 		closer.Close()
 		t.Fatal("cancelled ingest imported later file")
