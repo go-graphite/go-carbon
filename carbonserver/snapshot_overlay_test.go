@@ -126,7 +126,7 @@ func TestSnapshotOverlayCheckpoint(t *testing.T) {
 
 func TestPendingNamesReconcileAcrossCatalogGenerations(t *testing.T) {
 	t.Parallel()
-	cache, root, _ := snapshotFixture(t)
+	cache, root, _ := mutableSnapshotFixture(t)
 	first := overlayListener(t, cache, root)
 	first.insertRealtimeMetric(first.CurrentFileIndex().trieIdx, "old.overlay")
 	id, err := first.CheckpointReadIndex()

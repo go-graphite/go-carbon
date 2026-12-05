@@ -257,7 +257,7 @@ func TestSnapshotMetricListParallel(t *testing.T) {
 
 func TestSnapshotMetricListParity(t *testing.T) {
 	t.Parallel()
-	hybrid, oracle, _, _ := snapshotTrieFixture(t)
+	hybrid, oracle := snapshotTrieFixture(t)
 	for _, sep := range []byte{'.', '/'} {
 		if got, want := hybrid.allMetrics(sep), oracle.allMetrics(sep); !reflect.DeepEqual(got, want) {
 			t.Fatalf("snapshot separator %q: got %v, want %v", sep, got, want)

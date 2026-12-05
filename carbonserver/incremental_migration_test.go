@@ -75,7 +75,7 @@ func incrementalWireReply(t *testing.T, l *CarbonserverListener, c incrementalWi
 
 func TestIncrementalMixedAPIAndMappedIndexSurviveReclamation(t *testing.T) {
 	t.Parallel()
-	cachePath, root, entries := snapshotFixture(t)
+	cachePath, root, entries := mutableSnapshotFixture(t)
 	now := time.Now().Unix()
 	var names []string
 	for _, entry := range entries {
