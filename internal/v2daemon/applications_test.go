@@ -83,7 +83,7 @@ func testOriginalApplicationsJournalCore(t *testing.T, useRegistered bool) {
 		t.Fatal(err)
 	}
 	closed = true
-	reader, err := v2core.Open(filepath.Join(root, "placement-group-00000001", "core"), coreConfig(cfg), v2core.Hooks{})
+	reader, err := v2core.OpenReadOnly(filepath.Join(root, "placement-group-00000001", "core"), coreConfig(cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,15 +119,17 @@ func testOriginalApplicationsJournalCore(t *testing.T, useRegistered bool) {
 
 func TestApplicationsRejectBeforeAdmission(t *testing.T) {
 	t.Parallel()
-	for _, apps := range [][]Application{
+	cases := [][]Application{
 		{{Name: "a", Order: 1, Points: []points.Point{{}}, Sequence: nil}},
 		{{Name: "a", Order: 2, Points: []points.Point{{}}, Sequence: []uint64{1}}, {Name: "a", Order: 1, Points: []points.Point{{}}, Sequence: []uint64{2}}},
-	} {
-		s, err := Open(t.TempDir(), Config{Layer: 3, Producers: 1, Shards: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := s.Producers[0]
+	}
+	s, err := Open(t.TempDir(), Config{Layer: 3, Producers: len(cases), Shards: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i, apps := range cases {
+		p := s.Producers[i] // failures are sticky per producer
 		if err = p.AppendApplications(apps); err == nil {
 			t.Fatal("invalid group accepted")
 		}
@@ -137,7 +139,6 @@ func TestApplicationsRejectBeforeAdmission(t *testing.T) {
 		if err = p.Drain(); err == nil {
 			t.Fatal("lost sticky failure")
 		}
-		_ = s.Close()
 	}
 }
 
@@ -155,20 +156,34 @@ func TestClassicFixtureShapes(t *testing.T) {
 }
 
 func TestRegisteredApplicationScope(t *testing.T) {
-	for _, mode := range []string{"producer", "zero", "name", "policy", "restart", "local-zero", "local-other", "detached"} {
+	t.Parallel()
+	modes := []string{"producer", "zero", "name", "policy", "local-zero", "local-other", "detached", "restart"}
+	cfg := Config{Layer: 3, Producers: len(modes), Shards: 1, MaxCoreRows: 16, GroupInterval: time.Hour}
+	shared, err := Open(t.TempDir(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = shared.Close() })
+	for i, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
-			root := t.TempDir()
-			cfg := Config{Layer: 3, Producers: 2, Shards: 1, MaxCoreRows: 16, GroupInterval: time.Hour}
-			s, err := Open(root, cfg)
-			if err != nil {
-				t.Fatal(err)
+			// Each invalid append gets a fresh producer. Only the restart
+			// case needs its own placement group so it can close and reopen.
+			s, p := shared, shared.Producers[i]
+			var root string
+			if mode == "restart" {
+				root = t.TempDir()
+				var err error
+				s, err = Open(root, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				p = s.Producers[i]
 			}
-			defer func() { _ = s.Close() }()
 			policy, err := v2core.EncodeRollupPolicy(v2core.RollupPolicy{Name: "scope", Group: "test", Config: sealrollup.Config{Method: sealrollup.Last, Archives: []sealrollup.Archive{{Step: 1, Count: 120}}}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			p := s.Producers[0]
 			registered, local, err := p.RegisterApplication("scope", policy)
 			if err != nil {
 				t.Fatal(err)
@@ -181,7 +196,7 @@ func TestRegisteredApplicationScope(t *testing.T) {
 			app := Application{Registered: registered, LocalID: local, Order: 1, Clock: 1000, Points: []points.Point{{Timestamp: 999, Value: 1}}, Sequence: []uint64{1}}
 			switch mode {
 			case "producer":
-				p = s.Producers[1]
+				p = s.Producers[len(modes)-1]
 				if _, _, err := p.RegisterApplication("scope", policy); err != nil {
 					t.Fatal(err)
 				}
@@ -200,7 +215,7 @@ func TestRegisteredApplicationScope(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer func() { _ = reopened.Close() }()
-				p = reopened.Producers[0]
+				p = reopened.Producers[i]
 				if _, _, err := p.RegisterApplication("scope", policy); err != nil {
 					t.Fatal(err)
 				}

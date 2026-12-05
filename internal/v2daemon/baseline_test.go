@@ -91,6 +91,7 @@ func copyBaselineTree(t *testing.T, source, target string) {
 }
 
 func TestBaselineInstallReplayAndExpiry(t *testing.T) {
+	t.Parallel()
 	directory, policy := convertedBaselineFixture(t)
 	root := t.TempDir()
 	replayRoot := t.TempDir()
@@ -175,17 +176,22 @@ func TestBaselineInstallReplayAndExpiry(t *testing.T) {
 	store = nil
 	cfg.Hooks.Expire = func(v2core.RollupPolicy, v2core.RollupMetadata, time.Time) bool { return true }
 	cfg.Hooks.ExpiryTTL = func(v2core.RollupPolicy, time.Time) (time.Duration, time.Time) { return time.Nanosecond, time.Time{} }
+	cfg.MaintenanceInterval = 10 * time.Millisecond
 	open()
-	deadline := time.Now().Add(5 * time.Second)
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
 	for {
 		_, _, err := reader.FetchWithMask(context.Background(), "baseline.metric", 1794700739, 1794700860)
 		if errors.Is(err, v2read.ErrNotFound) {
 			break
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-poll.C:
+		case <-timeout.C:
 			t.Fatal("idle baseline expiration did not publish")
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	if _, masked, err := reader.FetchWithMask(context.Background(), "baseline.metric", 1794700739, 1794700860); !errors.Is(err, v2read.ErrNotFound) || !masked {
 		t.Fatalf("expired baseline resurrected: mask=%t err=%v", masked, err)
@@ -325,6 +331,7 @@ func TestBaselineMissingPartNeverPublishes(t *testing.T) {
 // month, each with the metric envelope, exactly as a live seal lays it out.
 // Install must accept the repeated envelope and keep every stored sample.
 func TestBaselineInstallAcrossMonthPartitions(t *testing.T) {
+	t.Parallel()
 	const now, october = int64(1794700860), int64(1792454400) // 2026-11-15, 2026-10-20 UTC
 	retentions := []chunkstore.Retention{{Step: 60, Count: 120}, {Step: 3600, Count: 2400}}
 	snapshot := chunkstore.Snapshot{Metadata: chunkstore.Metadata{ID: 988, Revision: 1, LastUpdate: time.Unix(now, 0), MetricConfig: chunkstore.MetricConfig{Name: "baseline.months", Retentions: retentions, AggregationMethod: chunkstore.Average}}}

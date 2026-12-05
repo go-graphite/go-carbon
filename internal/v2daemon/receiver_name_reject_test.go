@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"reflect"
@@ -45,6 +46,7 @@ func TestCheckNameLimits(t *testing.T) {
 // (the bad points arrive on the first of two connections) and through direct
 // Append.
 func TestReceiverRejectsBadNamesLocally(t *testing.T) {
+	t.Parallel()
 	type image struct {
 		Records map[string][]sealrollup.Record
 		Reads   map[string][]uint64
@@ -58,13 +60,14 @@ func TestReceiverRejectsBadNamesLocally(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer r.Close()
 		r.Identities = &v2core.PolicyCatalog{}
-		s, err := Open(t.TempDir(), Config{Layer: 3, Producers: 2, Shards: 2, MaxCoreRows: 4096, GroupInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishBatches: r.Publish}})
+		s, err := Open(t.TempDir(), Config{Layer: 3, Producers: 2, Shards: 2, MaxCoreRows: 4096, GroupInterval: time.Hour, SealInterval: time.Hour, PublishInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishBatches: r.Publish}})
 		if err != nil {
+			r.Close()
 			t.Fatal(err)
 		}
 		defer s.Close()
+		defer r.Close()
 		resolve := func(name string) ([]byte, error) {
 			if name == noPolicy {
 				return nil, fmt.Errorf("no v2 schema for %q", name)
@@ -84,7 +87,8 @@ func TestReceiverRejectsBadNamesLocally(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if srv, e = v2recv.Start(l, owners, v2recv.Config{BatchSize: 7, SyncInterval: 5 * time.Millisecond}); e != nil {
+			defer l.Close()
+			if srv, e = v2recv.Start(l, owners, v2recv.Config{BatchSize: 7, SyncInterval: time.Hour}); e != nil {
 				t.Fatal(e)
 			}
 			defer stopTestReceiver(srv)
@@ -103,17 +107,7 @@ func TestReceiverRejectsBadNamesLocally(t *testing.T) {
 		}
 		split := len(stream) - 15 // the second connection starts after every bad point
 		want := uint64(len(stream))
-		sent := uint64(0)
 		for _, part := range [][]sample{stream[:split], stream[split:]} {
-			// Per-name order needs the first connection consumed before the
-			// second. The short sync tick appends pending points without the
-			// extra core seal a Fence (Flush) would add.
-			for deadline := time.Now().Add(30 * time.Second); tcp && srv.Stats().Accepted < sent; time.Sleep(time.Millisecond) {
-				if time.Now().After(deadline) {
-					t.Fatalf("first connection not consumed: %+v", srv.Stats())
-				}
-			}
-			sent += uint64(len(part))
 			if !tcp {
 				for _, x := range part {
 					if err = owners[v2recv.OwnerFor(x.name, 2)].Append([]string{x.name}, nil, []points.Point{x.p}, nil, 1010); err != nil {
@@ -141,11 +135,14 @@ func TestReceiverRejectsBadNamesLocally(t *testing.T) {
 				t.Fatal(err)
 			}
 			encoder.Close()
-			c, e := net.Dial("tcp", srv.Addr().String())
+			c, e := net.DialTimeout("tcp", srv.Addr().String(), 5*time.Second)
 			if e != nil {
 				t.Fatal(e)
 			}
 			defer c.Close()
+			if err = c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
 			for len(wire) > 0 {
 				n := min(137, len(wire))
 				if _, err = c.Write(wire[:n]); err != nil {
@@ -153,7 +150,15 @@ func TestReceiverRejectsBadNamesLocally(t *testing.T) {
 				}
 				wire = wire[n:]
 			}
-			c.Close()
+			// Server EOF follows handoff of every decoded point, so opening the
+			// next connection cannot reorder the stream within an owner inbox.
+			if err = c.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			var reply [1]byte
+			if _, err = c.Read(reply[:]); err != io.EOF {
+				t.Fatalf("waiting for receiver EOF: %v", err)
+			}
 		}
 		if tcp {
 			drainTestReceiver(t, srv, 2)
@@ -175,10 +180,8 @@ func TestReceiverRejectsBadNamesLocally(t *testing.T) {
 				invalid++
 			}
 		}
-		for i, p := range s.Producers {
-			if err = s.Core.AppendBatches(i, nil, p.cursor, true); err != nil {
-				t.Fatal(err)
-			}
+		if err = sealDrainedProducers(s); err != nil {
+			t.Fatal(err)
 		}
 		im := image{Records: map[string][]sealrollup.Record{}, Reads: map[string][]uint64{}}
 		for _, db := range s.Core.DBs() {
@@ -215,11 +218,11 @@ func TestReceiverRejectsBadNamesLocally(t *testing.T) {
 		t.Logf("tcp=%t bad=%t names=%d too-long=%d invalid=%d stored-records-reads-sha256=%x", tcp, withBad, len(im.Records), long, invalid, sha256.Sum256(b))
 		return im, long, invalid
 	}
+	clean, _, _ := run(false, false)
+	if len(clean.Records) != 2 {
+		t.Fatal("missing names", len(clean.Records))
+	}
 	for _, tcp := range []bool{false, true} {
-		clean, _, _ := run(tcp, false)
-		if len(clean.Records) != 2 {
-			t.Fatal("missing names", len(clean.Records))
-		}
 		got, long, invalid := run(tcp, true)
 		if long != 2 || invalid != 1 {
 			t.Fatalf("tcp=%t: too-long=%d invalid=%d, want 2 and 1", tcp, long, invalid)

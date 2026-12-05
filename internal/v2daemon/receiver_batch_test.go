@@ -21,6 +21,7 @@ import (
 // Compare the former per-producer seal path with the threshold-driven TCP
 // adapter, including duplicate timestamps, out-of-order points and IEEE bits.
 func TestApplicationOwnerThresholdDifferential(t *testing.T) {
+	t.Parallel()
 	type image struct {
 		records map[string][]sealrollup.Delta
 		reads   [][]uint64
@@ -34,7 +35,7 @@ func TestApplicationOwnerThresholdDifferential(t *testing.T) {
 			}
 			r.Identities = &v2core.PolicyCatalog{}
 			// Keep the historical seal-layout fixture independent of idle ticks.
-			s, err := Open(t.TempDir(), Config{Layer: 3, Producers: 3, Shards: 2, MaxCoreRows: 4096, GroupInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishBatches: r.Publish, Now: func() time.Time { return time.Unix(1, 0) }}})
+			s, err := Open(t.TempDir(), Config{Layer: 3, Producers: 3, Shards: 2, MaxCoreRows: 4096, GroupInterval: time.Hour, SealInterval: time.Hour, PublishInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishBatches: r.Publish, Now: func() time.Time { return time.Unix(1, 0) }}})
 			if err != nil {
 				r.Close()
 				t.Fatal(err)
@@ -57,31 +58,27 @@ func TestApplicationOwnerThresholdDifferential(t *testing.T) {
 					if err = o.Append([]string{name, name}, nil, data, nil, 1010); err != nil {
 						t.Fatal(err)
 					}
-					if eager {
-						err = o.p.Seal()
-					} else {
+					if !eager {
 						err = o.Seal()
-					}
-					if err != nil {
-						t.Fatal(err)
+						if err != nil {
+							t.Fatal(err)
+						}
 					}
 					if err = o.Drain(); err != nil {
 						t.Fatal(err)
 					}
-					if eager {
-						if err = s.Core.AppendBatches(i, nil, o.p.cursor, true); err != nil {
-							t.Fatal(err)
-						}
+				}
+				if eager {
+					if err = sealDrainedProducers(s); err != nil {
+						t.Fatal(err)
 					}
 				}
 			}
 			if !eager && s.Core.Observe().Seals != before {
 				t.Fatal("producer ticks forced small owner seals")
 			}
-			for i, o := range owners {
-				if err = s.Core.AppendBatches(i, nil, o.p.cursor, true); err != nil {
-					t.Fatal(err)
-				}
+			if err = sealDrainedProducers(s); err != nil {
+				t.Fatal(err)
 			}
 			im := image{records: make(map[string][]sealrollup.Delta)}
 			physical := make(map[string][]sealrollup.Record)

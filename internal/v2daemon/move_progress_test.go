@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -151,42 +152,45 @@ func TestMoveProgressDoneCleanupOnRestart(t *testing.T) {
 }
 
 func TestMoveProgressImportsLegacyCertificate(t *testing.T) {
+	t.Parallel()
+	cfg := Config{Layer: 3, Producers: 1, Shards: 1}
+	sourceRoot := t.TempDir()
+	source, e := Open(sourceRoot, cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = source.Close() })
+	if e = source.Producers[0].AppendApplications(restartApps(t, 0, 1)); e != nil {
+		t.Fatal(e)
+	}
+	if e = source.Producers[0].Flush(); e != nil {
+		t.Fatal(e)
+	}
+	snapshot := source.Core.DBs()[0].NewSnapshot()
+	files, e := (v2core.SealedSnapshotReader{Snapshot: snapshot, Directory: filepath.Join(sourceRoot, "placement-group-00000001", "core", "owner-000")}).ReadPartFiles(t.Context())
+	_ = snapshot.Close()
+	if e != nil {
+		t.Fatal(e)
+	}
+	var donorParts []v2core.MovePart
+	for _, file := range files {
+		if !strings.HasSuffix(file.Path, ".descriptor") {
+			continue
+		}
+		b, e := os.ReadFile(file.Path)
+		if e != nil {
+			t.Fatal(e)
+		}
+		d, e := v2part.ParseDescriptor(b)
+		if e != nil {
+			t.Fatal(e)
+		}
+		donorParts = append(donorParts, v2core.MovePart{Path: strings.TrimSuffix(file.Path, ".descriptor"), Descriptor: d})
+	}
 	for _, done := range []bool{false, true} {
 		t.Run(fmt.Sprint(done), func(t *testing.T) {
-			cfg := Config{Layer: 3, Producers: 1, Shards: 1}
-			sourceRoot := t.TempDir()
-			source, e := Open(sourceRoot, cfg)
-			if e != nil {
-				t.Fatal(e)
-			}
-			defer source.Close()
-			if e = source.Producers[0].AppendApplications(restartApps(t, 0, 1)); e != nil {
-				t.Fatal(e)
-			}
-			if e = source.Producers[0].Flush(); e != nil {
-				t.Fatal(e)
-			}
-			snapshot := source.Core.DBs()[0].NewSnapshot()
-			files, e := (v2core.SealedSnapshotReader{Snapshot: snapshot, Directory: filepath.Join(sourceRoot, "placement-group-00000001", "core", "owner-000")}).ReadPartFiles(t.Context())
-			_ = snapshot.Close()
-			if e != nil {
-				t.Fatal(e)
-			}
-			var parts []v2core.MovePart
-			for _, file := range files {
-				if !strings.HasSuffix(file.Path, ".descriptor") {
-					continue
-				}
-				b, e := os.ReadFile(file.Path)
-				if e != nil {
-					t.Fatal(e)
-				}
-				d, e := v2part.ParseDescriptor(b)
-				if e != nil {
-					t.Fatal(e)
-				}
-				parts = append(parts, v2core.MovePart{Path: strings.TrimSuffix(file.Path, ".descriptor"), Descriptor: d})
-			}
+			t.Parallel()
+			parts := slices.Clone(donorParts)
 			root := t.TempDir()
 			target, e := Open(root, cfg)
 			if e != nil {

@@ -26,7 +26,7 @@ import (
 func l0Config() Config {
 	// One owner: with several, a cut owner blocks its execution group, and the
 	// rows of owners that had not published are legitimately lost.
-	return Config{Layer: 3, Producers: 1, Shards: 1, GroupInterval: time.Hour}
+	return Config{Layer: 3, Producers: 1, Shards: 1, GroupInterval: time.Hour, SealInterval: time.Hour}
 }
 
 // TestL0SIGKILL kills a producer-journal-free store with a real SIGKILL at
@@ -64,6 +64,13 @@ func TestL0SIGKILL(t *testing.T) {
 		}
 		t.Fatal("missed crash stage", stage)
 	}
+	fixture := restartFixture(t, l0Config(), 6)
+	apps := restartApps(t, 0, 16)
+	prefixes := buildRestartOraclePrefixes(t, apps, true)
+	oracles := make(map[int]restartOracle)
+	for _, count := range []int{6, 12, 16} {
+		oracles[count] = prefixes.forApps(apps[:count])
+	}
 	for _, stage := range []string{"l0-written", "l0-renamed", "seal", "commit", "l0-renamed/moved", "commit/moved"} {
 		t.Run(stage, func(t *testing.T) {
 			root := t.TempDir()
@@ -73,16 +80,7 @@ func TestL0SIGKILL(t *testing.T) {
 				// L0 on its own directory, as v2.l0-dir puts it on tmpfs.
 				cfg.L0Dir = filepath.Join(t.TempDir(), "shm", "l0")
 			}
-			s, err := Open(root, cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = s.Producers[0].AppendApplications(restartApps(t, 0, 6)); err != nil {
-				t.Fatal(err)
-			}
-			if err = s.Close(); err != nil {
-				t.Fatal(err)
-			}
+			copyRestartFixture(t, root, fixture)
 			cmd := exec.Command(os.Args[0], "-test.run=^TestL0SIGKILL$", "-test.timeout=30s")
 			cmd.Env = append(os.Environ(), "V2_L0_CHILD_ROOT="+root, "V2_L0_CHILD_STAGE="+stage, "V2_L0_CHILD_L0DIR="+cfg.L0Dir)
 			pipe, err := cmd.StdoutPipe()
@@ -94,7 +92,7 @@ func TestL0SIGKILL(t *testing.T) {
 			if err = cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = cmd.Process.Kill() }()
+			defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 			ready := make(chan bool, 1)
 			go func() {
 				scan := bufio.NewScanner(pipe)
@@ -120,11 +118,10 @@ func TestL0SIGKILL(t *testing.T) {
 			if err = cmd.Process.Signal(syscall.SIGKILL); err != nil {
 				t.Fatal(err)
 			}
-			err = cmd.Wait()
-			exit := &exec.ExitError{}
-			if !errors.As(err, &exit) || !exit.Sys().(syscall.WaitStatus).Signaled() {
+			if err = cmd.Wait(); !killedBySIGKILL(err) {
 				t.Fatalf("not SIGKILL: %v", err)
 			}
+			t.Parallel()
 			count := 12
 			if stage == "l0-written" {
 				count = 6
@@ -138,14 +135,27 @@ func TestL0SIGKILL(t *testing.T) {
 				}
 			}
 			for restart := range 2 {
-				s, err = Open(root, cfg)
+				s, err := Open(root, cfg)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if order := s.Producers[0].applyOrder; order < uint64(count) {
 					t.Fatalf("restart %d continues at order %d, below loaded %d", restart, order, count)
 				}
-				checkRestartOracle(t, s, restartApps(t, 0, count), 3)
+				oracles[count].check(t, s, 3)
+				if restart == 1 {
+					// After checking the second recovery, keep accepting
+					// applications above the restored order.
+					if err = s.Producers[0].AppendApplications(restartApps(t, 12, 16)); err != nil {
+						t.Fatal(err)
+					}
+					if err = s.Producers[0].Drain(); err != nil {
+						t.Fatal(err)
+					}
+					if count == 12 {
+						oracles[16].check(t, s, 3)
+					}
+				}
 				if err = s.Close(); err != nil {
 					t.Fatal(err)
 				}
@@ -155,23 +165,6 @@ func TestL0SIGKILL(t *testing.T) {
 				if _, err := os.Stat(cfg.L0Dir); moved && !os.IsNotExist(err) {
 					t.Fatalf("restart %d: clean close kept L0 dir: %v", restart, err)
 				}
-			}
-			// The store keeps accepting input above the restored order.
-			s, err = Open(root, cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = s.Producers[0].AppendApplications(restartApps(t, 12, 16)); err != nil {
-				t.Fatal(err)
-			}
-			if err = s.Producers[0].Drain(); err != nil {
-				t.Fatal(err)
-			}
-			if count == 12 {
-				checkRestartOracle(t, s, restartApps(t, 0, 16), 3)
-			}
-			if err = s.Close(); err != nil {
-				t.Fatal(err)
 			}
 		})
 	}
@@ -311,7 +304,11 @@ func testL0KillFences(t *testing.T, name string, shards int) {
 	}
 	rounds := 3
 	if v := os.Getenv("V2_L0_KILL_ROUNDS"); v != "" {
-		rounds, _ = strconv.Atoi(v)
+		var err error
+		rounds, err = strconv.Atoi(v)
+		if err != nil || rounds < 0 {
+			t.Fatalf("invalid V2_L0_KILL_ROUNDS %q", v)
+		}
 	}
 	type kill struct {
 		stage string
@@ -323,128 +320,129 @@ func testL0KillFences(t *testing.T, name string, shards int) {
 			kills = append(kills, kill{stage, k})
 		}
 	}
-	exact := 0
-	parent := t.TempDir()
-	for i, c := range kills {
-		// One store per kill, removed after its check: 401 stores fill a disk.
-		root := filepath.Join(parent, strconv.Itoa(i))
-		base := 2
-		if c.stage == "empty" {
-			base = 0
-		} else {
-			s, err := Open(root, config())
+	fixture := restartFixture(t, config(), 2)
+	apps := restartApps(t, 0, 2+2*rounds)
+	prefixes := buildRestartOraclePrefixes(t, apps, true)
+	var exact atomic.Int64
+	t.Cleanup(func() {
+		if !t.Failed() {
+			t.Logf("exact %d/%d kills (rounds %d)", exact.Load(), len(kills), rounds)
+		}
+	})
+	for _, c := range kills {
+		t.Run(fmt.Sprintf("%s/%d", c.stage, c.k), func(t *testing.T) {
+			root := t.TempDir()
+			base := 2
+			if c.stage == "empty" {
+				base = 0
+			} else {
+				copyRestartFixture(t, root, fixture)
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^"+name+"$", "-test.timeout=60s")
+			cmd.Env = append(os.Environ(), "V2_L0_FENCE_ROOT="+root, "V2_L0_FENCE_STAGE="+c.stage, fmt.Sprintf("V2_L0_FENCE_K=%d", c.k), fmt.Sprintf("V2_L0_FENCE_ROUNDS=%d", rounds))
+			pipe, err := cmd.StdoutPipe()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = s.Producers[0].AppendApplications(restartApps(t, 0, base)); err != nil {
+			var stderr synchronizedBuffer
+			cmd.Stderr = &stderr
+			if err = cmd.Start(); err != nil {
 				t.Fatal(err)
+			}
+			defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+			// Order of the last application each owner showed a reader.
+			visible := make([]uint64, shards)
+			for _, app := range restartApps(t, 0, base) {
+				visible[owner(app)] = max(visible[owner(app)], app.Order)
+			}
+			var output synchronizedBuffer
+			ready := make(chan bool, 1)
+			go func() {
+				scan := bufio.NewScanner(pipe)
+				for scan.Scan() {
+					line := scan.Text()
+					if line == "CUT" {
+						ready <- true
+						return
+					}
+					if v, ok := strings.CutPrefix(line, "VIS "); ok {
+						var o int
+						var n uint64
+						if _, err := fmt.Sscan(v, &o, &n); err == nil && o < shards {
+							visible[o] = max(visible[o], n)
+						}
+					} else {
+						_, _ = output.Write([]byte(line + "\n"))
+					}
+				}
+				ready <- false
+			}()
+			select {
+			case ok := <-ready:
+				if !ok {
+					_ = cmd.Wait()
+					t.Fatalf("%v: no crash barrier: %s", c, output.String())
+				}
+			case <-time.After(30 * time.Second):
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatalf("%v: crash barrier timeout: %s", c, stderr.String())
+			}
+			if err = cmd.Process.Signal(syscall.SIGKILL); err != nil {
+				t.Fatal(err)
+			}
+			if err = cmd.Wait(); !killedBySIGKILL(err) {
+				t.Fatalf("%v: child did not die from SIGKILL: %v", c, err)
+			}
+			// Reap the children before overlapping writable reopens. Larger
+			// sweeps also keep at most one crashed store on disk.
+			if rounds <= 3 {
+				t.Parallel()
+			}
+			s, err := Open(root, config())
+			if err != nil {
+				t.Fatalf("%v: %v", c, err)
+			}
+			// Seal the loaded L0 rows, then each owner's last order per name
+			// tells which prefix of its own applications it holds.
+			if p := s.Producers[0]; p.cursor > 0 {
+				if err = s.Core.AppendBatches(0, nil, p.cursor, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			held := make([]uint64, shards)
+			for o, db := range s.Core.DBs() {
+				snap := db.NewSnapshot()
+				err := v2core.ScanRollups(snap, func(_ v2core.RollupPolicy, m v2core.RollupMetadata, _ []sealrollup.Record) error {
+					held[o] = max(held[o], m.Frontier.Order)
+					return nil
+				})
+				_ = snap.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var prefix []Application
+			for _, app := range apps[:base+2*rounds] {
+				if app.Order <= held[owner(app)] {
+					prefix = append(prefix, app)
+				}
+			}
+			for o := range shards {
+				if held[o] < visible[o] {
+					t.Fatalf("%v: owner %d holds order %d, below visible %d", c, o, held[o], visible[o])
+				}
+				if held[o] > uint64(base+2*rounds) {
+					t.Fatalf("%v: owner %d holds order %d beyond input", c, o, held[o])
+				}
+			}
+			if len(prefix) > 0 {
+				prefixes.forApps(prefix).checkSealed(t, s, 3)
 			}
 			if err = s.Close(); err != nil {
 				t.Fatal(err)
 			}
-		}
-		cmd := exec.Command(os.Args[0], "-test.run=^"+name+"$", "-test.timeout=60s")
-		cmd.Env = append(os.Environ(), "V2_L0_FENCE_ROOT="+root, "V2_L0_FENCE_STAGE="+c.stage, fmt.Sprintf("V2_L0_FENCE_K=%d", c.k), fmt.Sprintf("V2_L0_FENCE_ROUNDS=%d", rounds))
-		pipe, err := cmd.StdoutPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		var stderr synchronizedBuffer
-		cmd.Stderr = &stderr
-		if err = cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		// Order of the last application each owner showed a reader.
-		visible := make([]uint64, shards)
-		for _, app := range restartApps(t, 0, base) {
-			visible[owner(app)] = max(visible[owner(app)], app.Order)
-		}
-		var output synchronizedBuffer
-		ready := make(chan bool, 1)
-		go func() {
-			scan := bufio.NewScanner(pipe)
-			for scan.Scan() {
-				line := scan.Text()
-				if line == "CUT" {
-					ready <- true
-					return
-				}
-				if v, ok := strings.CutPrefix(line, "VIS "); ok {
-					var o int
-					var n uint64
-					if _, err := fmt.Sscan(v, &o, &n); err == nil && o < shards {
-						visible[o] = max(visible[o], n)
-					}
-				} else {
-					_, _ = output.Write([]byte(line + "\n"))
-				}
-			}
-			ready <- false
-		}()
-		select {
-		case ok := <-ready:
-			if !ok {
-				_ = cmd.Wait()
-				t.Fatalf("%v: no crash barrier: %s", c, output.String())
-			}
-		case <-time.After(30 * time.Second):
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			t.Fatalf("%v: crash barrier timeout: %s", c, stderr.String())
-		}
-		if err = cmd.Process.Signal(syscall.SIGKILL); err != nil {
-			t.Fatal(err)
-		}
-		if err = cmd.Wait(); err == nil {
-			t.Fatalf("%v: child exited cleanly", c)
-		}
-		s, err := Open(root, config())
-		if err != nil {
-			t.Fatalf("%v: %v", c, err)
-		}
-		// Seal the loaded L0 rows, then each owner's last order per name
-		// tells which prefix of its own applications it holds.
-		if p := s.Producers[0]; p.cursor > 0 {
-			if err = s.Core.AppendBatches(0, nil, p.cursor, true); err != nil {
-				t.Fatal(err)
-			}
-		}
-		held := make([]uint64, shards)
-		for o, db := range s.Core.DBs() {
-			snap := db.NewSnapshot()
-			err := v2core.ScanRollups(snap, func(_ v2core.RollupPolicy, m v2core.RollupMetadata, _ []sealrollup.Record) error {
-				held[o] = max(held[o], m.Frontier.Order)
-				return nil
-			})
-			_ = snap.Close()
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		var prefix []Application
-		for _, app := range restartApps(t, 0, base+2*rounds) {
-			if app.Order <= held[owner(app)] {
-				prefix = append(prefix, app)
-			}
-		}
-		for o := range shards {
-			if held[o] < visible[o] {
-				t.Fatalf("%v: owner %d holds order %d, below visible %d", c, o, held[o], visible[o])
-			}
-			if held[o] > uint64(base+2*rounds) {
-				t.Fatalf("%v: owner %d holds order %d beyond input", c, o, held[o])
-			}
-		}
-		if len(prefix) > 0 {
-			checkRestartOracle(t, s, prefix, 3)
-		}
-		if err = s.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err = os.RemoveAll(root); err != nil {
-			t.Fatal(err)
-		}
-		exact++
+			exact.Add(1)
+		})
 	}
-	t.Logf("exact %d/%d kills (rounds %d)", exact, len(kills), rounds)
 }

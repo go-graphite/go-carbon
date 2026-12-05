@@ -35,7 +35,9 @@ type coreConfig struct {
 	// SealInterval is a runtime threshold, independent of the persisted format.
 	SealInterval time.Duration `json:"-"`
 	// PublishInterval spaces head-only pending publications; zero is 500 ms.
-	PublishInterval            time.Duration `json:"-"`
+	PublishInterval time.Duration `json:"-"`
+	// MaintenanceInterval spaces idle expiry checks; zero is one second.
+	MaintenanceInterval        time.Duration `json:"-"`
 	SealMaxRows                int           `json:"-"`
 	Rollups                    bool
 	RollupRoutingVersion       uint8
@@ -366,7 +368,7 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 		}
 		streamBytes = n
 	}
-	if cfg.Shards < 1 || cfg.Producers < 1 || cfg.MaxRows < 1 || cfg.PartitionSeconds < 1 || cfg.Owners < 0 || cfg.SealInterval < 0 || cfg.PublishInterval < 0 || cfg.SealMaxRows < 0 {
+	if cfg.Shards < 1 || cfg.Producers < 1 || cfg.MaxRows < 1 || cfg.PartitionSeconds < 1 || cfg.Owners < 0 || cfg.SealInterval < 0 || cfg.PublishInterval < 0 || cfg.MaintenanceInterval < 0 || cfg.SealMaxRows < 0 {
 		return nil, os.ErrInvalid
 	}
 	if err := os.MkdirAll(root, 0750); err != nil {
@@ -375,6 +377,8 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 	diskConfig := cfg
 	diskConfig.Owners = 0 // execution geometry does not change routing or persisted bytes
 	diskConfig.SealInterval = 0
+	diskConfig.PublishInterval = 0
+	diskConfig.MaintenanceInterval = 0
 	diskConfig.SealMaxRows = 0
 	diskConfig.DeferMerges = false
 	diskConfig.KeepBaseRows = false
@@ -1020,7 +1024,11 @@ func (o *coreOwner) poller() func() (bool, bool) {
 	// from each seal, which keeps the spread. Row-triggered seals are unchanged.
 	deadline := time.Now().Add(sealInterval - sealInterval*time.Duration(o.index)/time.Duration(max(1, o.cfg.Shards)))
 	o.nextPoll = deadline
-	maintenanceDeadline := time.Now().Add(time.Second)
+	maintenanceInterval := o.cfg.MaintenanceInterval
+	if maintenanceInterval == 0 {
+		maintenanceInterval = time.Second
+	}
+	maintenanceDeadline := time.Now().Add(maintenanceInterval)
 	var headPublication, batchPublication time.Time
 	publishedBatches := 0
 	// L0: positions [0, l0Written) of pend are in the files l0Cover; l0Loaded
@@ -1560,7 +1568,7 @@ func (o *coreOwner) poller() func() (bool, bool) {
 					o.failure.CompareAndSwap(nil, &coreFailure{err: failure})
 				}
 			}
-			maintenanceDeadline = time.Now().Add(time.Second)
+			maintenanceDeadline = time.Now().Add(maintenanceInterval)
 		}
 		o.nextPoll = deadline
 		if o.maintenance && maintenanceDeadline.Before(o.nextPoll) {
