@@ -20,9 +20,10 @@ import (
 // immutable, and resolve only its exact archive/timestamp against fresh state.
 // A finite target point already satisfies target-wins coverage. Otherwise a
 // later persisted coarse bucket establishes that this is historical rollup
-// data, rather than the source's still-forming trailing bucket. Sparse finer
-// contributors do not invalidate an independently authoritative closed rollup.
-func (b *syncLiveBackend) repairWindowBoundary(ctx context.Context, c *nativeController, source, target, name string, skip chunkstore.NativeWindowSkip) (bool, error) {
+// data, rather than the source's still-forming trailing bucket. An explicit
+// donor retirement attestation can also establish finality for the trailing
+// bucket of the copy window. Neither proof reconstructs the coarse value.
+func (b *syncLiveBackend) repairWindowBoundary(ctx context.Context, c, retiredSource *nativeController, source, target, name string, copied syncRange, skip chunkstore.NativeWindowSkip) (bool, error) {
 	if skip.Reason != "incomplete source boundary bucket" || skip.Archive <= 0 {
 		return false, nil
 	}
@@ -57,11 +58,18 @@ func (b *syncLiveBackend) repairWindowBoundary(ctx context.Context, c *nativeCon
 	// Target coverage requires no write, even for a recent bucket. Only a
 	// missing point needs the conservative historical-source proof below.
 	now := time.Now().Unix()
-	if skip.Timestamp+2*step > now {
+	bucketEnd := skip.Timestamp + step
+	retired := retiredSource != nil && b.o.retiredDonorsAt <= copied.Until &&
+		copied.From <= skip.Timestamp && skip.Timestamp < copied.Until && copied.Until < bucketEnd
+	requiredUntil := bucketEnd + step
+	if !retired && requiredUntil > now {
 		return false, nil
 	}
 	window := chunkstore.NativeWindow{From: skip.Timestamp}
 	controller := c
+	if retired {
+		controller = retiredSource
+	}
 	// Only retry this read after a vanished donor pin. Use a private fresh
 	// controller: the original pin may still have concurrent borrowers, and
 	// neither its range journal nor any completed per-name proof may be reset.
@@ -80,11 +88,17 @@ func (b *syncLiveBackend) repairWindowBoundary(ctx context.Context, c *nativeCon
 		if snapshot.IsZero() {
 			return false, fmt.Errorf("boundary export donor=%s name=%s: missing snapshot boundary", source, name)
 		}
-		// A committed-window pin rejects any export beyond its MVCC snapshot.
-		// Recompute after a 410 refresh, without resetting the shared controller.
-		window.Until = min(now, snapshot.Unix()) / step * step
-		if skip.Timestamp+2*step > window.Until {
-			return false, nil
+		if retired {
+			if snapshot.Unix() < b.o.retiredDonorsAt {
+				return false, nil
+			}
+			window.Until = bucketEnd
+		} else {
+			// Committed-window pins reject exports beyond their MVCC snapshot.
+			window.Until = min(now, snapshot.Unix()) / step * step
+			if requiredUntil > window.Until {
+				return false, nil
+			}
 		}
 		body, err := json.Marshal(struct {
 			Session string
@@ -108,7 +122,7 @@ func (b *syncLiveBackend) repairWindowBoundary(ctx context.Context, c *nativeCon
 		}
 		if response.StatusCode == http.StatusGone && attempt == 0 {
 			response.Body.Close()
-			next := &nativeController{mover: c.mover, committedWindow: c.committedWindow, sessions: map[string]*nativeRemoteSession{}}
+			next := &nativeController{mover: c.mover, committedWindow: controller.committedWindow, sessions: map[string]*nativeRemoteSession{}}
 			defer next.release()
 			controller = next
 			continue
@@ -159,7 +173,7 @@ func (b *syncLiveBackend) repairWindowBoundary(ctx context.Context, c *nativeCon
 			later = true
 		}
 	}
-	if point == nil || !later {
+	if point == nil || !(retired || later) {
 		return false, nil
 	}
 	for ai := range snap.Archives {
@@ -192,6 +206,14 @@ func (b *syncLiveBackend) repairWindowBoundary(ctx context.Context, c *nativeCon
 	if err := chunkstore.WriteTransfer2(&wire, []chunkstore.TransferMetric{record}); err != nil {
 		return false, err
 	}
+	if retired {
+		if err := b.health.wait(ctx); err != nil {
+			return false, err
+		}
+		if err := b.o.rate.wait(ctx, int64(wire.Len())); err != nil {
+			return false, err
+		}
+	}
 	var proofs []chunkstore.TransferProof
 	if _, err := b.m.requestOnce(ctx, target, "/v1/transfer/import", transferBody(wire.Bytes()), &proofs); err != nil {
 		return false, err
@@ -205,7 +227,7 @@ func (b *syncLiveBackend) repairWindowBoundary(ctx context.Context, c *nativeCon
 	}
 	ok, err := covered()
 	if ok && err == nil {
-		event("sync_window_boundary_repaired", map[string]any{"metric": name, "timestamp": skip.Timestamp, "step": step, "target_wins": true})
+		event("sync_window_boundary_repaired", map[string]any{"metric": name, "timestamp": skip.Timestamp, "step": step, "target_wins": true, "retired_donor": retired})
 	}
 	return ok, err
 }
