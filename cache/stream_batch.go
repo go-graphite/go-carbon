@@ -1,8 +1,6 @@
 package cache
 
 import (
-	"weak"
-
 	"github.com/go-graphite/go-carbon/points"
 )
 
@@ -13,7 +11,7 @@ func (c *Cache) AddStreamPoints(name []byte, data []points.Point, slot *any) {
 		n := 0
 		if slot != nil {
 			if series, ok := (*slot).(*StreamSeries); ok && series.cache == c {
-				n = c.tryStreamPoints(series, data[:min(64, len(data))])
+				n = c.tryStreamPoints(series, data[:min(64, len(data))], slot)
 			}
 		}
 		if n == 0 {
@@ -27,7 +25,7 @@ func (c *Cache) AddStreamPoints(name []byte, data []points.Point, slot *any) {
 
 // A locked run cannot be removed or rehashed. Recheck settings/admission per row:
 // a quota callback may publish diversion or change its own state mid-run.
-func (c *Cache) tryStreamPoints(series *StreamSeries, data []points.Point) (n int) {
+func (c *Cache) tryStreamPoints(series *StreamSeries, data []points.Point, wireSlot *any) (n int) {
 	h := series.hint.Load()
 	if h == 0 {
 		return 0
@@ -37,16 +35,9 @@ func (c *Cache) tryStreamPoints(series *StreamSeries, data []points.Point) (n in
 	defer sh.mu.Unlock()
 	it := series.item
 	if it == nil {
-		slot := uint32(h&0xffffff) - 1
-		if h == 0 || int(slot) >= len(sh.items.slots) {
+		it = sh.streamItemFromHint(series, h, wireSlot)
+		if it == nil {
 			return 0
-		}
-		it = sh.items.slots[slot].item
-		if it == nil || it.streamGeneration != h>>24 {
-			return 0
-		}
-		if it.streamSeries == (weak.Pointer[StreamSeries]{}) {
-			bindStreamItem(series, it)
 		}
 	}
 	for _, p := range data {

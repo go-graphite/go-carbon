@@ -378,7 +378,8 @@ type NameReference interface{ StreamName() []byte }
 // SetNameResolver binds validated definitions to external series identities.
 // Call between frames. Existing ids are resolved once; no point is emitted.
 // Returned values must implement NameReference and live until their last slot
-// is released. Visit must preserve the bound reference in *slot.
+// is released. A visitor may replace *slot with another NameReference for
+// the same immutable name.
 // The resolver is never called for a rejected frame.
 func (d *Decoder) SetNameResolver(resolve func([]byte) any) {
 	if resolve == nil || d.resolve != nil {
