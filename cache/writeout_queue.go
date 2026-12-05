@@ -8,18 +8,23 @@ import (
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
 )
 
+// Both lanes are finite snapshots and can share names with a later plan.
+type queuePlan struct {
+	ordinary chan string
+	rich     chan string
+}
+
+func (p queuePlan) len() int { return len(p.ordinary) + len(p.rich) }
+func (p queuePlan) cap() int { return cap(p.ordinary) + cap(p.rich) }
+
 type WriteoutQueue struct {
 	sync.RWMutex
 	cache *Cache
 
-	// Writeout queue. Usage:
-	// q := <- queue
-	// p := cache.Pop(q.Metric)
-	queue chan string
+	queue queuePlan
 	// Retain one finite plan across refreshes so a busy warm prefix cannot
 	// indefinitely discard its tail, including name-ordered recovery drains.
-	// Consumers alternate both plans.
-	retained         chan string
+	retained         queuePlan
 	turn             atomic.Uint64
 	refreshAt        time.Time
 	refreshRemaining int
@@ -33,7 +38,6 @@ type WriteoutQueue struct {
 func NewWriteoutQueue(cache *Cache) *WriteoutQueue {
 	q := &WriteoutQueue{
 		cache: cache,
-		queue: nil,
 		wake:  make(chan struct{}, 1),
 		epoch: time.Now(),
 	}
@@ -140,31 +144,28 @@ func (q *WriteoutQueue) update() {
 	// Clear hints before scanning so concurrent arrivals cannot lose a wake-up.
 	q.wakeAt.Store(0)
 	started := time.Now()
-	queue, next, _ := q.cache.makeQueuePlan(started)
+	queue, next := q.cache.makeQueuePlan(started, true)
 	notBefore := time.Now().Add(100 * time.Millisecond)
-	if queue != nil || !q.cache.settings.Load().(*cacheSettings).batching() {
+	if queue.cap() != 0 || !q.cache.settings.Load().(*cacheSettings).batching() {
 		next = notBefore
 	}
 
 	q.Lock()
-	if len(q.retained) == 0 {
-		q.retained = nil
-		if q.queue != nil {
-			q.retained = q.queue
-		}
+	if q.retained.len() == 0 {
+		q.retained = q.queue
 	}
 	q.queue = queue
 	q.refreshAt = time.Time{}
 	q.refreshRemaining = 0
-	if queue != nil {
+	if queue.cap() != 0 {
 		// Begin the next scan while this whole plan can still feed workers.
 		// Waiting a scan duration or half a queue can exhaust a fast consumer
 		// before a catalog-sized replacement is ready. The 100ms debounce
 		// still bounds rebuild frequency, including tiny caches.
 		q.refreshAt = notBefore
-		q.refreshRemaining = cap(queue)
+		q.refreshRemaining = queue.cap()
 	}
-	q.cache.queueChannelBytes.Store(int64(cap(queue)+cap(q.retained)) * 16)
+	q.cache.queueChannelBytes.Store(int64(queue.cap()+q.retained.cap()) * 16)
 	q.rebuild = q.makeRebuildCallback(next, notBefore)
 	q.Unlock()
 }
@@ -184,7 +185,7 @@ QueueLoop:
 		refreshAt := q.refreshAt
 		refreshRemaining := q.refreshRemaining
 		q.RUnlock()
-		if !refreshAt.IsZero() && len(queue) <= refreshRemaining && !time.Now().Before(refreshAt) {
+		if !refreshAt.IsZero() && queue.len() <= refreshRemaining && !time.Now().Before(refreshAt) {
 			select {
 			case <-rebuild(abort):
 				continue QueueLoop
@@ -226,19 +227,41 @@ func (q *WriteoutQueue) TryGet() string {
 	return q.takeReady(queue, retained)
 }
 
-// At most two plans are held. Every other dequeue favors the retained plan,
-// regardless of refresh frequency. Both use the ordinary eligibility recheck;
-// neither owns or mutates the points it names.
-func (q *WriteoutQueue) takeReady(queue, retained chan string) string {
-	if len(retained) > 0 && q.turn.Add(1)&1 == 0 {
-		queue, retained = retained, queue
+// Choose the lane across both snapshots before falling back to the other
+// lane. Otherwise a retained plan full of thin batches can consume the rich
+// slots of a newer plan. Both lanes give the retained plan dedicated turns,
+// so refreshes cannot hide its tail.
+func (q *WriteoutQueue) takeReady(queue, retained queuePlan) string {
+	hasRich := len(queue.rich) != 0 || len(retained.rich) != 0
+	var turn uint64
+	if hasRich || len(retained.ordinary) != 0 {
+		turn = q.turn.Add(1)
+	}
+	if hasRich && turn%restartRichEvery == 0 {
+		if metric := q.takeReadyLane(queue.rich, retained.rich, turn/restartRichEvery, restartRichMinPoints); metric != "" {
+			return metric
+		}
+		hasRich = false // Both rich snapshots were exhausted.
+	}
+	if metric := q.takeReadyLane(queue.ordinary, retained.ordinary, turn, 0); metric != "" {
+		return metric
+	}
+	if hasRich {
+		return q.takeReadyLane(queue.rich, retained.rich, turn/restartRichEvery, restartRichMinPoints)
+	}
+	return ""
+}
+
+func (q *WriteoutQueue) takeReadyLane(active, retained chan string, turn uint64, minPoints int) string {
+	if len(retained) > 0 && turn&1 == 0 {
+		active, retained = retained, active
 	}
 NextPlan:
-	for _, plan := range [2]chan string{queue, retained} {
+	for _, plan := range [2]chan string{active, retained} {
 		for {
 			select {
 			case metric := <-plan:
-				if q.cache.WriteoutReady(metric) {
+				if q.cache.writeoutReady(metric, minPoints) {
 					return metric
 				}
 			default:

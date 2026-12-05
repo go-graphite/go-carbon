@@ -12,6 +12,13 @@ import (
 
 const queueRegionBits = 8
 
+// Restart dispatch reserves one attempt in four for eligible batches of at
+// least this size. The ordinary lane keeps draining older, smaller batches.
+const (
+	restartRichMinPoints = 384
+	restartRichEvery     = 4
+)
+
 // Each region summarizes the earliest deadline of 256 hash-table slots. A
 // zero deadline needs a scan. The shard lock protects summaries and items.
 type queueDeadlines struct {
@@ -117,8 +124,9 @@ func (c *Cache) SetWriteoutScanYield(on bool) {
 // Arrivals behind the cursor notify the next build, as with a visited shard.
 // WriteoutReady and the persister's metric lock still govern actual writes.
 type queueScan struct {
-	slots []itemSlot
-	start int
+	slots   []itemSlot
+	start   int
+	richCut *int
 }
 
 // appendRegion visits at most 256 slots, and grows the candidate buffer outside
@@ -167,6 +175,13 @@ func (scan *queueScan) appendRegion(shard *Shard, now time.Time, s *cacheSetting
 			key = p.compact.firstTimestamp()
 		}
 		q = append(q, queueItem{p.Metric, key})
+		if scan.richCut != nil && p.count() >= restartRichMinPoints {
+			// Partition as we scan, without widening the entry or keeping
+			// another catalog-sized candidate buffer.
+			cut := *scan.richCut
+			q[cut], q[len(q)-1] = q[len(q)-1], q[cut]
+			*scan.richCut = cut + 1
+		}
 	}
 	if batch && current {
 		for region := scan.start >> queueRegionBits; region<<queueRegionBits < end; region++ {
@@ -216,18 +231,35 @@ func (v byOrderKey) Len() int           { return len(v) }
 func (v byOrderKey) Swap(i, j int)      { v[i], v[j] = v[j], v[i] }
 func (v byOrderKey) Less(i, j int) bool { return v[i].orderKey < v[j].orderKey }
 
-func (c *Cache) makeQueue() chan string {
-	q, _ := c.makeQueueAt(time.Now())
-	return q
+// sortByAge keeps the existing warm-first preference within each lane.
+func (q queue) sortByAge(warmReady func(string) bool) {
+	cut := 0
+	if warmReady != nil {
+		// The store hint is called only after every shard lock is released.
+		for i := range q {
+			if warmReady(q[i].metric) {
+				q[cut], q[i] = q[i], q[cut]
+				cut++
+			}
+		}
+		sort.Sort(byOrderKey(q[:cut]))
+	}
+	sort.Sort(byOrderKey(q[cut:]))
+}
+
+func (q queue) channel() chan string {
+	if len(q) == 0 {
+		return nil
+	}
+	ch := make(chan string, len(q))
+	for _, item := range q {
+		ch <- item.metric
+	}
+	return ch
 }
 
 // The next deadline lets an empty queue sleep without rescanning deferred data.
-func (c *Cache) makeQueueAt(now time.Time) (chan string, time.Time) {
-	queue, next, _ := c.makeQueuePlan(now)
-	return queue, next
-}
-
-func (c *Cache) makeQueuePlan(now time.Time) (chan string, time.Time, bool) {
+func (c *Cache) makeQueuePlan(now time.Time, reserveRich bool) (queuePlan, time.Time) {
 	c.mu.Lock()
 	writeStrategy := c.writeStrategy
 	prevBuild := c.queueLastBuild
@@ -267,10 +299,11 @@ func (c *Cache) makeQueuePlan(now time.Time) (chan string, time.Time, bool) {
 	if n == 0 {
 		// Keep the previous scratch and avoid allocating from empty tombstone
 		// tables. An arrival during this check wakes the next rebuild.
-		return nil, time.Time{}, false
+		return queuePlan{}, time.Time{}
 	}
 	q, scratch := c.takeQueue(n, batch)
 	index := int32(0)
+	var richCut int
 	var next time.Time
 	yieldAt := time.Now().Add(2 * time.Millisecond)
 	var shardRanges [shardCount]struct{ next, end int32 }
@@ -280,6 +313,9 @@ func (c *Cache) makeQueuePlan(now time.Time) (chan string, time.Time, bool) {
 		shardRanges[i].next = index
 
 		var scan queueScan
+		if oldest && reserveRich {
+			scan.richCut = &richCut
+		}
 		for {
 			var at time.Time
 			var more bool
@@ -311,41 +347,31 @@ func (c *Cache) makeQueuePlan(now time.Time) (chan string, time.Time, bool) {
 		q = smaller
 	}
 
-	hasCold := false
 	switch writeStrategy {
 	case MaximumLength:
 		sort.Sort(sort.Reverse(byOrderKey(q)))
 	case TimestampOrder:
-		if oldest && warmReady != nil {
-			// Partition in place: do not retain another metric list or add per-item
-			// flags. Never call the store hint under a cache shard lock.
-			cut := 0
-			for i := range q {
-				if warmReady(q[i].metric) {
-					q[cut], q[i] = q[i], q[cut]
-					cut++
-				}
-			}
-			hasCold = cut < len(q)
-			sort.Sort(byOrderKey(q[:cut]))
-			sort.Sort(byOrderKey(q[cut:]))
-		} else {
-			sort.Sort(byOrderKey(q))
+		if !oldest {
+			warmReady = nil
 		}
+		if richCut != 0 {
+			q[:richCut].sortByAge(warmReady)
+		}
+		q[richCut:].sortByAge(warmReady)
 	case MetricNameOrder:
 		// Shared catalog and block keys benefit from nearby metric names.
 		// All shard locks are released before this optional ordering work.
 		sort.Slice(q, func(i, j int) bool { return q[i].metric < q[j].metric })
 	}
 
-	l := len(q)
-	if l == 0 {
+	if len(q) == 0 {
 		c.releaseQueue(scratch, q)
-		return nil, next, false
+		return queuePlan{}, next
 	}
 
-	ch := make(chan string, l)
+	var plan queuePlan
 	if writeStrategy == Noop {
+		ch := make(chan string, len(q))
 		// Adjacent entries used to share one cache lock, concentrating the
 		// entire persister pool on it. Noop has no cross-metric ordering
 		// contract: alternate nonempty shards without another per-entry copy.
@@ -370,15 +396,14 @@ func (c *Cache) makeQueuePlan(now time.Time) (chan string, time.Time, bool) {
 				}
 			}
 		}
-		c.releaseQueue(scratch, q)
-		return ch, next, hasCold
-	}
-	for _, i := range q {
-		ch <- i.metric
+		plan.ordinary = ch
+	} else {
+		plan.ordinary = q[richCut:].channel()
+		plan.rich = q[:richCut].channel()
 	}
 
 	c.releaseQueue(scratch, q)
-	return ch, next, hasCold
+	return plan, next
 }
 
 // takeQueue reuses the previous rebuild's buffer. Batched queues reserve only
