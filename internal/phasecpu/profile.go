@@ -183,6 +183,20 @@ func fields(data []byte, visit func(protowire.Number, protowire.Type, []byte, ui
 
 func decode(data []byte) ([numPhases]uint64, error) { return decodeStages(data, nil) }
 
+// Primary frames identify work that already has precedence over caller labels.
+// Fallback frames fill gaps when no existing attribution is available.
+type frameAttribution struct {
+	primary, fallback Phase
+}
+
+// take adds the next frame in leaf-to-root order, before a primary match.
+func (p *frameAttribution) take(next frameAttribution) {
+	p.primary = next.primary
+	if p.fallback == Other {
+		p.fallback = next.fallback
+	}
+}
+
 func decodeStages(data []byte, stages *[len(PersisterStageNames)]uint64) (out [numPhases]uint64, err error) {
 	zr, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
@@ -244,7 +258,7 @@ func decodeStages(data []byte, stages *[len(PersisterStageNames)]uint64) (out [n
 	}
 	// Cache operations run in several caller subsystems. Use their existing
 	// stack frames to isolate cache CPU without changing labels on every hit.
-	functionPhases := make(map[uint64]Phase)
+	functionPhases := make(map[uint64]frameAttribution)
 	for _, b := range functions {
 		var id, name uint64
 		if err = fields(b, func(n protowire.Number, t protowire.Type, b []byte, v uint64) {
@@ -258,13 +272,15 @@ func decodeStages(data []byte, stages *[len(PersisterStageNames)]uint64) (out [n
 			return out, err
 		}
 		if phase := framePhase(str(name)); phase != Other {
-			functionPhases[id] = phase
+			functionPhases[id] = frameAttribution{primary: phase}
+		} else if phase := fallbackFramePhase(str(name)); phase != Other {
+			functionPhases[id] = frameAttribution{fallback: phase}
 		}
 	}
-	locationPhases := make(map[uint64]Phase)
+	locationPhases := make(map[uint64]frameAttribution)
 	for _, b := range locations {
 		var id uint64
-		phase := Other
+		var phase frameAttribution
 		var nested error
 		if err = fields(b, func(n protowire.Number, t protowire.Type, b []byte, v uint64) {
 			if n == 1 {
@@ -272,8 +288,8 @@ func decodeStages(data []byte, stages *[len(PersisterStageNames)]uint64) (out [n
 			}
 			if n == 4 {
 				nested = fields(b, func(n protowire.Number, t protowire.Type, b []byte, v uint64) {
-					if n == 1 && phase == Other {
-						phase = functionPhases[v]
+					if n == 1 && phase.primary == Other {
+						phase.take(functionPhases[v])
 					}
 				})
 			}
@@ -283,7 +299,7 @@ func decodeStages(data []byte, stages *[len(PersisterStageNames)]uint64) (out [n
 		if nested != nil {
 			return out, nested
 		}
-		if phase != Other {
+		if phase != (frameAttribution{}) {
 			locationPhases[id] = phase
 		}
 	}
@@ -292,7 +308,7 @@ func decodeStages(data []byte, stages *[len(PersisterStageNames)]uint64) (out [n
 		pebble := Other
 		stage := false
 		stageIndex := 0
-		stackPhase := Other
+		var stackPhase frameAttribution
 		var sampleCPU uint64
 		valueCount := 0
 		takeValue := func(v uint64) {
@@ -308,8 +324,8 @@ func decodeStages(data []byte, stages *[len(PersisterStageNames)]uint64) (out [n
 			}
 			if n == 1 {
 				if t == protowire.VarintType {
-					if stackPhase == Other {
-						stackPhase = locationPhases[v]
+					if stackPhase.primary == Other {
+						stackPhase.take(locationPhases[v])
 					}
 				}
 				if t == protowire.BytesType {
@@ -319,8 +335,8 @@ func decodeStages(data []byte, stages *[len(PersisterStageNames)]uint64) (out [n
 							nested = protowire.ParseError(k)
 							return
 						}
-						if stackPhase == Other {
-							stackPhase = locationPhases[value]
+						if stackPhase.primary == Other {
+							stackPhase.take(locationPhases[value])
 						}
 						b = b[k:]
 					}
@@ -395,10 +411,12 @@ func decodeStages(data []byte, stages *[len(PersisterStageNames)]uint64) (out [n
 		switch {
 		case pebble != Other:
 			phase = pebble
-		case stackPhase != Other:
-			phase = stackPhase
+		case stackPhase.primary != Other:
+			phase = stackPhase.primary
 		case stage:
 			phase = Persister
+		case phase == Other:
+			phase = stackPhase.fallback
 		}
 		out[phase] += sampleCPU
 		// Pebble background workers can inherit a caller label; their own label wins.
@@ -439,6 +457,33 @@ func framePhase(name string) Phase {
 		return CacheInsert
 	case "(*WriteoutQueue).Get", "(*WriteoutQueue).get", "(*WriteoutQueue).update", "(*Cache).makeQueue", "(*Cache).makeQueueAt":
 		return WriteoutQueue
+	}
+	return Other
+}
+
+func fallbackFramePhase(name string) Phase {
+	switch name {
+	case "runtime.gcBgMarkWorker", "runtime.gcBgMarkWorker.func2",
+		"runtime.gcAssistAlloc", "runtime.gcAssistAlloc1", "runtime.gcMarkDone",
+		"runtime.bgsweep", "runtime.sweepone":
+		return RuntimeGC
+	case "runtime.schedule", "runtime.findRunnable", "runtime.sysmon", "runtime.park_m",
+		"runtime.goexit0", "runtime.gosched_m", "runtime.goyield_m":
+		return RuntimeScheduler
+	case "runtime.bgscavenge":
+		return RuntimeScavenger
+	// Pebble's table-load scope can clear the goroutine's previous labels.
+	// Recover the worker or operation from its entry frames when that happens.
+	case "github.com/cockroachdb/pebble.(*DB).compact", "github.com/cockroachdb/pebble.(*DB).compact1":
+		return PebbleCompaction
+	case "github.com/cockroachdb/pebble.(*DB).flush", "github.com/cockroachdb/pebble.(*DB).flush1":
+		return PebbleFlush
+	case "github.com/cockroachdb/pebble.(*DB).ingest", "github.com/cockroachdb/pebble.(*DB).ingestApply":
+		return PebbleIngest
+	case "github.com/go-graphite/go-carbon/persister.(*Whisper).worker":
+		return Persister
+	case "github.com/go-graphite/go-carbon/carbonserver.(*CarbonserverListener).fileListUpdater":
+		return Index
 	}
 	return Other
 }

@@ -56,6 +56,7 @@ func TestDecodePhasePrecedenceAndUnknown(t *testing.T) {
 	}{
 		{nil, Other},
 		{[][2]string{{"go_carbon_phase", "cache_insert"}}, CacheInsert},
+		{[][2]string{{"go_carbon_phase", "writeout_warm_first"}}, WriteoutWarmFirst},
 		{[][2]string{{"go_carbon_phase", "dynamic_metric_name"}}, Other},
 		{[][2]string{{"go_carbon_phase", "receiver_tcp"}, {"persister_stage", "route"}}, Persister},
 		{[][2]string{{"go_carbon_phase", "persister"}, {"persister_stage", "commit"}, {"pebble", "flush"}}, PebbleFlush},
@@ -175,37 +176,117 @@ func TestCaptureRealLabels(t *testing.T) {
 		}
 	}
 }
-func TestDecodeMetadataCacheFrames(t *testing.T) {
+func TestDecodePhaseFromStack(t *testing.T) {
+	const root = "github.com/go-graphite/go-carbon/"
+	const pebble = "github.com/cockroachdb/pebble."
+	const gc = "runtime.gcBgMarkWorker"
+	const index = root + "carbonserver.(*CarbonserverListener).fileListUpdater"
+	const persister = root + "persister.(*Whisper).worker"
+	const cacheInsert = root + "cache.(*Cache).AddPoint"
 	for _, tt := range []struct {
-		frame string
-		want  Phase
+		name   string
+		stack  [][]string
+		labels [][2]string
+		want   Phase
 	}{
-		{"github.com/go-graphite/go-carbon/internal/chunkstore.(*stateCache).locked", MetadataCache},
-		{"github.com/go-graphite/go-carbon/internal/chunkstore.decodeStateRecord", MetadataCache},
-		{"github.com/go-graphite/go-carbon/cache.(*Cache).AddPoint", CacheInsert},
-		{"github.com/go-graphite/go-carbon/cache.(*Cache).add", CacheInsert},
-		{"github.com/go-graphite/go-carbon/cache.(*WriteoutQueue).get", WriteoutQueue},
-		{"github.com/go-graphite/go-carbon/cache.(*Cache).makeQueueAt", WriteoutQueue},
-		{"unrelated.decodeStateRecord", Persister},
+		{name: "state cache", stack: [][]string{{root + "internal/chunkstore.(*stateCache).locked"}}, want: MetadataCache},
+		{name: "metadata decoding", stack: [][]string{{root + "internal/chunkstore.decodeStateRecord"}}, want: MetadataCache},
+		{name: "cache insert", stack: [][]string{{cacheInsert}}, want: CacheInsert},
+		{name: "internal cache insert", stack: [][]string{{root + "cache.(*Cache).add"}}, want: CacheInsert},
+		{name: "queue get", stack: [][]string{{root + "cache.(*WriteoutQueue).get"}}, want: WriteoutQueue},
+		{name: "queue scan", stack: [][]string{{root + "cache.(*Cache).makeQueueAt"}}, want: WriteoutQueue},
+		{name: "GC worker", stack: [][]string{{"runtime.scanSpan"}, {gc}}, want: RuntimeGC},
+		{name: "GC assist", stack: [][]string{{"runtime.gcAssistAlloc", "runtime.mallocgc"}, {persister}}, want: RuntimeGC},
+		{name: "GC sweep", stack: [][]string{{"runtime.sweepone"}}, want: RuntimeGC},
+		{name: "scheduler", stack: [][]string{{"runtime.runqgrab"}, {"runtime.findRunnable"}}, want: RuntimeScheduler},
+		{name: "scavenger", stack: [][]string{{"runtime.madvise"}, {"runtime.bgscavenge"}}, want: RuntimeScavenger},
+		{name: "Pebble ingest", stack: [][]string{{pebble + "(*DB).ingestApply"}}, want: PebbleIngest},
+		{name: "Pebble compaction without label", stack: [][]string{{pebble + "(*DB).compact1"}}, want: PebbleCompaction},
+		{name: "Pebble flush without label", stack: [][]string{{pebble + "(*DB).flush1"}}, want: PebbleFlush},
+		{name: "persister without label", stack: [][]string{{"runtime.mallocgc"}, {persister}}, want: Persister},
+		{name: "index without label", stack: [][]string{{index}}, want: Index},
+		{name: "unknown frame", stack: [][]string{{"unrelated.decodeStateRecord"}}, want: Other},
+		{name: "allocation alone stays other", stack: [][]string{{"runtime.mallocgc"}}, want: Other},
+		{
+			name:   "caller label before fallback",
+			stack:  [][]string{{"runtime.gcAssistAlloc"}, {persister}},
+			labels: [][2]string{{"go_carbon_phase", "carbonserver_render"}},
+			want:   Render,
+		},
+		{
+			name:  "explicit other permits fallback",
+			stack: [][]string{{gc}}, labels: [][2]string{{"go_carbon_phase", "other"}}, want: RuntimeGC,
+		},
+		{
+			name:  "stage label before fallback",
+			stack: [][]string{{gc}}, labels: [][2]string{{"persister_stage", "commit"}}, want: Persister,
+		},
+		{
+			name:  "Pebble label before frames",
+			stack: [][]string{{gc}, {cacheInsert}}, labels: [][2]string{{"pebble", "flush"}}, want: PebbleFlush,
+		},
+		{
+			name:  "existing frame after fallback in stack",
+			stack: [][]string{{gc}, {cacheInsert}}, labels: [][2]string{{"go_carbon_phase", "receiver_tcp"}},
+			want: CacheInsert,
+		},
+		{
+			name:  "existing frame after fallback in inline location",
+			stack: [][]string{{gc, cacheInsert}}, want: CacheInsert,
+		},
 	} {
-		frame := tt.frame
-		var raw []byte
-		raw = append(raw, msg(1, append(num(1, 1), num(2, 2)...))...)
-		sample := append(num(1, 1), num(2, 20000000)...)
-		sample = append(sample, msg(3, append(num(1, 4), num(2, 5)...))...)
-		raw = append(raw, msg(2, sample)...)
-		raw = append(raw, msg(5, append(num(1, 1), num(2, 3)...))...)
-		raw = append(raw, msg(4, append(num(1, 1), msg(4, num(1, 1))...))...)
-		for _, s := range []string{"", "cpu", "nanoseconds", frame, "go_carbon_phase", "persister"} {
-			raw = append(raw, msg(6, []byte(s))...)
-		}
-		got, err := decode(zipped(raw))
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := tt.want
-		if got[want] != 20000000 {
-			t.Fatalf("frame %s: %v", frame, got)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			for _, packed := range []bool{false, true} {
+				got, err := decode(stackFixture(tt.stack, tt.labels, packed))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var want [numPhases]uint64
+				want[tt.want] = 20000000
+				if got != want {
+					t.Fatalf("packed=%v: got %v, want %v", packed, got, want)
+				}
+			}
+		})
 	}
+}
+
+func stackFixture(stack [][]string, labels [][2]string, packed bool) []byte {
+	table := []string{"", "cpu", "nanoseconds"}
+	addString := func(s string) uint64 {
+		table = append(table, s)
+		return uint64(len(table) - 1)
+	}
+
+	raw := msg(1, append(num(1, 1), num(2, 2)...))
+	sample := num(2, 20000000)
+	var ids []byte
+	var function uint64
+	for i, frames := range stack {
+		loc := uint64(i + 1)
+		if packed {
+			ids = protowire.AppendVarint(ids, loc)
+		} else {
+			sample = append(sample, num(1, loc)...)
+		}
+
+		location := num(1, loc)
+		for _, name := range frames {
+			function++
+			raw = append(raw, msg(5, append(num(1, function), num(2, addString(name))...))...)
+			location = append(location, msg(4, num(1, function))...)
+		}
+		raw = append(raw, msg(4, location)...)
+	}
+	if packed {
+		sample = append(sample, msg(1, ids)...)
+	}
+	for _, label := range labels {
+		sample = append(sample, msg(3, append(num(1, addString(label[0])), num(2, addString(label[1]))...))...)
+	}
+	raw = append(raw, msg(2, sample)...)
+	for _, s := range table {
+		raw = append(raw, msg(6, []byte(s))...)
+	}
+	return zipped(raw)
 }

@@ -46,9 +46,9 @@ estimated CPU per accounted second with OS CPU per elapsed second.
 
 The first is actual profiling coverage (about 1/60 at a 60s interval); the last is
 CPU actually sampled, without extrapolation. Skipped windows do not fill their
-gaps with an old phase distribution. `other` retains unlabeled runtime work,
-GC, scheduler work, syscalls and any uninstrumented subsystem, so no sampled CPU
-is discarded. Background GC is not apportioned to the subsystem allocating it.
+gaps with an old phase distribution. `other` retains samples without a known
+label or stack attribution. Background GC is not apportioned to the subsystem
+allocating it.
 
 Phases have a fixed vocabulary. Receiver phases include transport/decompression
 and parsing per protocol. Cache insertion is recognized from its existing stack frames;
@@ -65,10 +65,23 @@ CPU inside its callers; those samples join `metadata_cache` without adding a hot
 label switch to every cache hit. The phase also covers prewarm and membership
 loading. Other metadata routing work retains its caller phase.
 
+For samples that would fall into `other`, known runtime frames identify
+`runtime_gc`, `runtime_scheduler` and `runtime_scavenger`. Pebble SST ingestion
+has the equivalent fallback `pebble_ingest`. Known worker and Pebble operation
+frames also recover persister, index, flush and compaction attribution when
+a nested profiling scope clears the original goroutine label. Runtime phase
+values therefore represent previously unattributed work. The runtime's own
+CPU-class metrics give a separate process-wide view.
+
+The warm-first writeout workers label queue staging and prefetch coordination
+as `writeout_warm_first`. Existing stack rules and metadata profiling scopes
+continue to attribute their own work.
+
 Labels are set at connection/worker/background entry points and are also useful
 in on-demand profiles while the estimator is off. Cache insertion and writeout
-queue CPU are resolved from fixed function frames in each sampled stack. The
-leafmost recognized frame wins, with Pebble's native labels taking precedence.
+queue CPU are resolved from fixed function frames in each sampled stack.
+Pebble's native labels take precedence, followed by existing stack rules and
+labels. The fallback uses the leafmost recognized frame of the remaining samples.
 No phase checks, clocks, atomics, callback wrappers, pprof.Do calls or context
 allocations are added to the per-point path. The existing 1-in-8 persister stage
 instrumentation remains shared with its wall-timing metrics. Profile decoding
