@@ -28,11 +28,13 @@ func TestMain(m *testing.M) {
 
 var snapshotFixtureTemplate struct {
 	sync.Once
+	root    string
 	cache   string
 	entries []FLCEntry
 }
 
-func snapshotFixture(t *testing.T) (string, string, []FLCEntry) {
+// readOnlySnapshotFixture shares both the source tree and the saved generation.
+func readOnlySnapshotFixture(t *testing.T) (string, string, []FLCEntry) {
 	t.Helper()
 	snapshotFixtureTemplate.Do(func() {
 		root := filepath.Join(fixtureDirectory, "snapshot-root")
@@ -43,15 +45,31 @@ func snapshotFixture(t *testing.T) (string, string, []FLCEntry) {
 			}
 		}
 		entries := buildSnapshotFixture(t, root, cache)
+		snapshotFixtureTemplate.root = root
 		snapshotFixtureTemplate.cache = cache
 		snapshotFixtureTemplate.entries = entries
 	})
 	if snapshotFixtureTemplate.cache == "" {
 		t.Fatal("snapshot fixture initialization failed")
 	}
+	return snapshotFixtureTemplate.cache, snapshotFixtureTemplate.root, append([]FLCEntry(nil), snapshotFixtureTemplate.entries...)
+}
 
-	root, cache := t.TempDir(), filepath.Join(t.TempDir(), "files.gzip")
-	entries := append([]FLCEntry(nil), snapshotFixtureTemplate.entries...)
+// snapshotFixture gives each writer a private generation beside the shared source tree.
+func snapshotFixture(t *testing.T) (string, string, []FLCEntry) {
+	t.Helper()
+	source, root, entries := readOnlySnapshotFixture(t)
+	cache := filepath.Join(t.TempDir(), filepath.Base(source))
+	copySnapshotFixture(t, source, cache, root)
+	return cache, root, entries
+}
+
+// mutableSnapshotFixture also copies the source tree for tests that edit metrics on disk.
+func mutableSnapshotFixture(t *testing.T) (string, string, []FLCEntry) {
+	t.Helper()
+	source, _, entries := readOnlySnapshotFixture(t)
+	root := t.TempDir()
+	cache := filepath.Join(t.TempDir(), filepath.Base(source))
 	for _, entry := range entries {
 		path := filepath.Join(root, entry.Path)
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -61,7 +79,7 @@ func snapshotFixture(t *testing.T) (string, string, []FLCEntry) {
 			t.Fatal(err)
 		}
 	}
-	copySnapshotFixture(t, snapshotFixtureTemplate.cache, cache, root)
+	copySnapshotFixture(t, source, cache, root)
 	return cache, root, entries
 }
 
@@ -71,7 +89,11 @@ func copySnapshotFixture(t *testing.T, source, cache, root string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manifestPath := snapshotManifestPath(source)
 	for _, file := range files {
+		if file.Name() == filepath.Base(manifestPath) {
+			continue
+		}
 		info, err := file.Info()
 		if err != nil {
 			t.Fatal(err)
@@ -84,7 +106,7 @@ func copySnapshotFixture(t *testing.T, source, cache, root string) {
 			t.Fatal(err)
 		}
 	}
-	manifest, err := readIndexSnapshotManifest(snapshotManifestPath(cache))
+	manifest, err := readIndexSnapshotManifest(manifestPath)
 	if err != nil {
 		t.Fatal(err)
 	}

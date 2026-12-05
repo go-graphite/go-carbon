@@ -62,7 +62,7 @@ func buildSnapshotFixture(t *testing.T, root, cache string) []FLCEntry {
 
 func TestIndexSnapshotRoundTrip(t *testing.T) {
 	t.Parallel()
-	cache, root, entries := snapshotFixture(t)
+	cache, root, entries := readOnlySnapshotFixture(t)
 	s, err := openIndexSnapshot(cache, root)
 	if err != nil {
 		t.Fatal(err)
@@ -280,7 +280,7 @@ func TestIndexSnapshotRejectsUnvalidatedGeneration(t *testing.T) {
 }
 
 func TestIndexSnapshotContainsMetricMatchesLookup(t *testing.T) {
-	cache, root, entries := snapshotFixture(t)
+	cache, root, entries := readOnlySnapshotFixture(t)
 	s, err := openIndexSnapshot(cache, root)
 	if err != nil {
 		t.Fatal(err)

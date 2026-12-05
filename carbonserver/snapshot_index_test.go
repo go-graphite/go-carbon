@@ -16,9 +16,9 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func snapshotTrieFixture(t *testing.T) (*trieIndex, *trieIndex, string, string) {
+func snapshotTrieFixture(t *testing.T) (*trieIndex, *trieIndex) {
 	t.Helper()
-	cache, root, entries := snapshotFixture(t)
+	cache, root, entries := readOnlySnapshotFixture(t)
 	snapshot, err := openIndexSnapshot(cache, root)
 	if err != nil {
 		t.Fatal(err)
@@ -31,7 +31,7 @@ func snapshotTrieFixture(t *testing.T) (*trieIndex, *trieIndex, string, string) 
 			t.Fatal(err)
 		}
 	}
-	return hybrid, oracle, cache, root
+	return hybrid, oracle
 }
 
 func canonicalIndexResult(names []string, leaves []bool) []string {
@@ -45,7 +45,7 @@ func canonicalIndexResult(names []string, leaves []bool) []string {
 
 func TestSnapshotOverlayMatchesTrie(t *testing.T) {
 	t.Parallel()
-	hybrid, oracle, _, _ := snapshotTrieFixture(t)
+	hybrid, oracle := snapshotTrieFixture(t)
 	for i, path := range []string{"/a/overlay.wsp", "/b/other.wsp", "/new/branch/value.wsp", "/new/branch.wsp", "/空间/new.wsp"} {
 		for _, index := range []*trieIndex{hybrid, oracle} {
 			if _, err := index.insert(path, int64(i+1), 17, 19, 12345); err != nil {
@@ -99,7 +99,7 @@ func TestSnapshotOverlayMatchesTrie(t *testing.T) {
 
 func TestSnapshotOverlayQuotaParity(t *testing.T) {
 	t.Parallel()
-	hybrid, oracle, _, _ := snapshotTrieFixture(t)
+	hybrid, oracle := snapshotTrieFixture(t)
 	quota := []*Quota{{Pattern: "/", Metrics: 100, Namespaces: 100}, {Pattern: "*", Metrics: 100, Namespaces: 100}, {Pattern: "*.*", Metrics: 100, Namespaces: 100}}
 	for _, index := range []*trieIndex{hybrid, oracle} {
 		index.estimateSize = func(string) (int64, int64, int64) { return 7, 11, 13 }
@@ -142,7 +142,7 @@ func TestSnapshotOverlayQuotaParity(t *testing.T) {
 
 func TestSnapshotNewMetricAncestorsMatchTrie(t *testing.T) {
 	t.Parallel()
-	hybrid, oracle, _, _ := snapshotTrieFixture(t)
+	hybrid, oracle := snapshotTrieFixture(t)
 	for _, index := range []*trieIndex{hybrid, oracle} {
 		for _, path := range []string{"/a/newdir/value.wsp", "/overlay/deep/value.wsp", "/空间/新/值.wsp"} {
 			if _, err := index.insert(path, 7, 11, 13, 12345); err != nil {
@@ -165,7 +165,7 @@ func TestSnapshotNewMetricAncestorsMatchTrie(t *testing.T) {
 
 func TestSnapshotAdmissionMatchesRangeChecks(t *testing.T) {
 	t.Parallel()
-	hybrid, _, _, _ := snapshotTrieFixture(t)
+	hybrid, _ := snapshotTrieFixture(t)
 	for _, metric := range []string{"", ".a", "a..value", "a/value.new", "/.new", "a.\x00.new", "a.missing.child", "空间.新.值"} {
 		got, gotNew := hybrid.metricPath(metric, make([]*trieNode, 0, 32))
 		want, wantNew := snapshotMetricPathWithRanges(hybrid, metric, make([]*trieNode, 0, 32))
@@ -218,7 +218,7 @@ func TestSnapshotAdmissionPrefixAllocations(t *testing.T) {
 
 func TestSnapshotQuotaReloadSeedsExistingUsage(t *testing.T) {
 	t.Parallel()
-	hybrid, oracle, _, _ := snapshotTrieFixture(t)
+	hybrid, oracle := snapshotTrieFixture(t)
 	for _, index := range []*trieIndex{hybrid, oracle} {
 		index.estimateSize = func(string) (int64, int64, int64) { return 7, 11, 13 }
 		for _, path := range []string{"/a/newdir/value.wsp", "/a/newdir/other.wsp", "/b/child/new.wsp", "/overlay/deep/value.wsp"} {
@@ -260,7 +260,7 @@ func TestSnapshotQuotaReloadSeedsExistingUsage(t *testing.T) {
 
 func TestSnapshotStartupReadinessAndReconciliation(t *testing.T) {
 	t.Parallel()
-	_, _, cache, root := snapshotTrieFixture(t)
+	cache, root, _ := mutableSnapshotFixture(t)
 	listener := NewCarbonserverListener(nil)
 	listener.SetWhisperData(root)
 	listener.SetTrieIndex(true)
@@ -364,7 +364,7 @@ func TestSnapshotStartupReadinessAndReconciliation(t *testing.T) {
 
 func TestRealtimeIndexSkipsUnstorableMetrics(t *testing.T) {
 	t.Parallel()
-	_, _, cache, root := snapshotTrieFixture(t)
+	cache, root, _ := snapshotFixture(t)
 	long := "flink.tsk." + strings.Repeat("operator-", 40) + ".numRecordsIn"
 	l := NewCarbonserverListener(func(name string) []points.Point {
 		if name == "pending.value" || name == long {
@@ -409,7 +409,7 @@ func TestRealtimeIndexSkipsUnstorableMetrics(t *testing.T) {
 
 func TestSnapshotScanPreservesUnpersistedMetric(t *testing.T) {
 	t.Parallel()
-	_, _, cache, root := snapshotTrieFixture(t)
+	cache, root, _ := snapshotFixture(t)
 	l := NewCarbonserverListener(func(name string) []points.Point {
 		if name == "pending.value" {
 			return []points.Point{{Value: 1, Timestamp: 1}}
