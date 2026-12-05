@@ -379,7 +379,9 @@ later writes rolling into the edge slot can still dirty it. Bulk windows use
 window mutation fences covering that slot, not the contained-slot history proof.
 Resume refuses journals containing scan receipts from the preview contained-slot
 rule (including completed rounds and `--no-scan-digest`); use a fresh `--state`
-to reverify the full catalog. Upgrade every holder before using bucket scans,
+to reverify the full catalog. Window frontier seals also bind this slot rule,
+so READY cannot reuse a preview frontier through its metadata-only resume path.
+Legacy window frontiers are revalidated once. Upgrade every holder before using bucket scans,
 because the preview and corrected stores both advertise `nsum-v1`.
 
 - Full-history copy/fill is enabled by default, including runs with windows. Every

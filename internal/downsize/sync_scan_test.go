@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -374,5 +375,52 @@ func TestSyncScanCheckpointRetainsSlotRule(t *testing.T) {
 				t.Fatalf("scan receipt lost from checkpoint: %+v", resumed.rows)
 			}
 		})
+	}
+}
+
+// READY can validate frontier metadata without opening the scan journal. Old
+// window observations must not attest clean names through that alternate path.
+func TestSyncScanLegacyFrontierCannotAttestReady(t *testing.T) {
+	ctx := context.Background()
+	f, o := scanFixture(t, 5, true)
+	if err := runSync(ctx, o, f); err != nil {
+		t.Fatal(err)
+	}
+	o.issues, _ = openSyncIssues(o.state)
+	legacy := &syncFrontier{}
+	if err := readReadyObservationJSON(filepath.Join(o.state, "verification-scope.json"), &legacy.scope); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(legacy.scope)
+	legacy.key = string(data) // the preview generation did not bind the slot rule
+	var err error
+	legacy.file, err = os.OpenFile(filepath.Join(o.state, "verification-frontier.bin"), os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.file.Close()
+	s := &syncer{o: o, b: f, frontier: legacy}
+	source := s.unionSource()
+	defer source.close()
+	for {
+		name, _, err := source.next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		stamps, err := s.proofStamps(ctx, []string{name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		record := legacy.record(name, stamps[0])
+		if _, err := legacy.file.WriteAt(record[:], source.id()*32); err != nil {
+			t.Fatal(err)
+		}
+	}
+	known, changed, err := readyFrontierChanges(ctx, o, f)
+	if err != nil || !known || len(changed) != 5 {
+		t.Fatalf("legacy READY frontier known=%v changed=%v err=%v", known, changed, err)
 	}
 }
