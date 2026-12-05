@@ -1242,8 +1242,8 @@ func (c *Cache) DivertToPointWriter(write func(*points.Points) error) {
 	go c.wakeLogAdmission()
 }
 
-// SetRestartOrder serves the oldest eligible queued points during restart.
-// The configured strategy resumes when active returns false.
+// SetRestartOrder serves eligible batches by age during restart, with a share
+// reserved for larger batches. The configured strategy resumes when inactive.
 func (c *Cache) SetRestartOrder(active func() bool) {
 	c.mu.Lock()
 	c.restartOrder = active

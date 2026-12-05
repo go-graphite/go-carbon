@@ -389,15 +389,20 @@ func writeoutDeadlineClock(values *item, s *cacheSettings) time.Time {
 // WriteoutReady must also be checked by the persister under its per-metric
 // store lock: a queue entry can outlive the batch that originally made it ready.
 func (c *Cache) WriteoutReady(metric string) bool {
+	return c.writeoutReady(metric, 0)
+}
+
+// A stale rich candidate may name a new thin batch after its original batch
+// is written. Only a currently rich batch can spend a reserved slot.
+func (c *Cache) writeoutReady(metric string, minPoints int) bool {
 	s := c.settings.Load().(*cacheSettings)
 	batch := c.batchWrites(s)
 	shard := c.GetShard(metric)
 	shard.mu.RLock()
 	p := shard.items.get(metric)
-	exists := p != nil
 	// Refreshes can retain the same name in two plans. Even without batching,
 	// a consumed name must not spend another mandatory writeout admission.
-	ready := exists && (!batch || !time.Now().Before(writeoutDeadline(p, s)))
+	ready := p != nil && p.count() >= minPoints && (!batch || !time.Now().Before(writeoutDeadline(p, s)))
 	shard.mu.RUnlock()
 	return ready
 }
