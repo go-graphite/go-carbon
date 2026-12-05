@@ -76,7 +76,7 @@ func TestReceiverRejectsBadNamesLocally(t *testing.T) {
 		reject := func(name string, err error) { counts <- errors.Is(err, ErrNameTooLong) }
 		owners := make([]v2recv.Owner, 2)
 		for i, p := range s.Producers {
-			owners[i] = fixedReceiverClock{&applicationOwner{p: p, resolve: resolve, reject: reject}}
+			owners[i] = fixedReceiverClock{applicationOwner: &applicationOwner{p: p, resolve: resolve, reject: reject}}
 		}
 		var srv *v2recv.Server
 		if tcp {

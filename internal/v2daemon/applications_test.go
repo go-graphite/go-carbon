@@ -143,11 +143,11 @@ func TestApplicationsRejectBeforeAdmission(t *testing.T) {
 
 func TestClassicFixtureShapes(t *testing.T) {
 	t.Parallel()
-	for shape := 0; shape < 4; shape++ {
-		slots, err := classicFixtureSlots(Fixture{Rounds: 8}, shape)
-		if err != nil {
-			t.Fatal(shape, err)
-		}
+	templates, err := fixedCorpusArchiveTemplates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for shape, slots := range templates {
 		if len(slots) == 0 {
 			t.Fatal("empty classic fixture shape", shape)
 		}
