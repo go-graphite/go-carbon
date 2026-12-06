@@ -204,7 +204,10 @@ func decodeFrameWith(dec *zstd.Decoder, f replayFrame, raw []byte, stream *strea
 		apply, borrow = nil, nil
 	}
 	raw, err := decompress(dec, f, raw)
-	ages, ageErr := arrivalFrame(f.payload)
+	ages, ageErr := arrivalFrame(f.payload, stream.ageScratch)
+	if ages != nil {
+		stream.ageScratch = ages
+	}
 	if err == nil {
 		err = ageErr
 	}

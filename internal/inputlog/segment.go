@@ -1,9 +1,11 @@
 package inputlog
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -21,15 +23,14 @@ import (
 // controls its ordering/retirement boundary. Append acknowledges only after the
 // ordinary journal write and data-sync barriers complete. It is single-owner.
 type SegmentWriter struct {
-	log       Log
-	scratch   workerBuffer
-	ref       StreamRef
-	decoder   points.FrameDecoder
-	names     map[string]string
-	nameBytes int
-	aliases   map[string]string
-	spellings map[string]bool
-	failed    error
+	log         Log
+	scratch     workerBuffer
+	decoder     points.FrameDecoder
+	taggedNames map[string]string
+	taggedBytes int
+	aliases     map[string]string
+	spellings   map[string]bool
+	failed      error
 }
 
 func NewSegmentWriter(file *os.File, sequence uint64) (*SegmentWriter, error) {
@@ -67,20 +68,21 @@ func (w *SegmentWriter) AppendBinary(raw []byte, count int, reserve func(int64) 
 	return w.append(nil, raw, count, reserve)
 }
 
-func (w *SegmentWriter) ownName(name []byte) string {
-	if owned, ok := w.names[string(name)]; ok {
+// Alias checks hold spellings across callbacks until a frame is flushed.
+func (w *SegmentWriter) ownTaggedName(name []byte) string {
+	if owned, ok := w.taggedNames[string(name)]; ok {
 		return owned
 	}
-	if w.names == nil {
-		w.names = make(map[string]string)
+	if w.taggedNames == nil {
+		w.taggedNames = make(map[string]string)
 	}
-	if len(w.names) >= 4096 || w.nameBytes+len(name) > 4<<20 {
-		clear(w.names)
-		w.nameBytes = 0
+	if len(w.taggedNames) >= 4096 || w.taggedBytes+len(name) > 4<<20 {
+		clear(w.taggedNames)
+		w.taggedBytes = 0
 	}
 	owned := string(name)
-	w.names[owned] = owned
-	w.nameBytes += len(name)
+	w.taggedNames[owned] = owned
+	w.taggedBytes += len(name)
 	return owned
 }
 
@@ -104,11 +106,12 @@ func (w *SegmentWriter) append(records []*points.Points, raw []byte, count int, 
 		clear(w.spellings)
 		w.scratch.raw = part.enc.flush(&w.scratch.streamScratch, w.scratch.raw, func(raw []byte, n int) []byte { l.compress(part, 0, raw, n); return raw })
 	}
-	add := func(name string, data []points.Point) {
+	add := func(name string, borrowed []byte, data []points.Point) {
+		tagged := strings.IndexByte(name, ';') >= 0
 		invalid := false
 		canonical := ""
 		var err error
-		if strings.Contains(name, ";") && !w.spellings[name] {
+		if tagged && !w.spellings[name] {
 			canonical, err = tags.Normalize(name)
 			previous, seen := w.aliases[canonical]
 			invalid = err != nil
@@ -124,16 +127,19 @@ func (w *SegmentWriter) append(records []*points.Points, raw []byte, count int, 
 				w.spellings[name] = true
 			}
 		}
-		w.ref.Metric = name
-		w.ref.state.Store(0)
-		ref := &w.ref
+		var id uint32
+		if borrowed != nil {
+			id = part.enc.lookupBytes(&w.scratch.streamScratch, borrowed)
+		} else if len(data) > 0 {
+			id = part.enc.lookupName(&w.scratch.streamScratch, name)
+		}
 		for _, v := range data {
-			part.enc.add(&w.scratch.streamScratch, ref.Entry(v.Value, v.Timestamp))
+			w.scratch.rows = append(w.scratch.rows, row{id: id, ts: v.Timestamp, bits: math.Float64bits(v.Value)})
 			if len(w.scratch.rows) >= maxSortRows || len(w.scratch.names) >= 2*maxFrameRaw {
 				flush()
 				// A record may continue after this bounded flush. Keep its spelling
 				// visible to the next record's alias check.
-				if strings.Contains(name, ";") && !invalid {
+				if tagged && !invalid {
 					if canonical == "" {
 						canonical, _ = tags.Normalize(name)
 					}
@@ -148,13 +154,17 @@ func (w *SegmentWriter) append(records []*points.Points, raw []byte, count int, 
 	}
 	if records != nil {
 		for _, p := range records {
-			add(p.Metric, p.Data)
+			add(p.Metric, nil, p.Data)
 		}
 	} else {
 		n := 0
 		err = w.decoder.Read(raw, func(name []byte, data []points.Point) {
 			n += len(data)
-			add(w.ownName(name), data)
+			if bytes.IndexByte(name, ';') >= 0 {
+				add(w.ownTaggedName(name), nil, data)
+			} else {
+				add("", name, data)
+			}
 		})
 		if err != nil {
 			return 0, err

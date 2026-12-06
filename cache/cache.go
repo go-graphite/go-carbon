@@ -843,8 +843,10 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 
 	// Get map shard.
 	var hash uint64
+	slotHint := -1
 	if metric != nil && metric.name == p.Metric {
 		hash = metric.hash
+		slotHint = metric.slotHint - 1
 	} else {
 		hash = xxh3.HashString(p.Metric)
 	}
@@ -888,7 +890,17 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 	// readers may wait for the cache to drain.
 	spreadRestore := restored && !recovered && !immediate && s.writeoutRestoreSpread && s.batching() && shard.log.first != nil
 
-	values, slot := shard.items.getHashedSlot(hash, p.Metric)
+	var values *item
+	slot := slotHint
+	if uint(slot) < uint(len(shard.items.slots)) {
+		it := shard.items.slots[slot].item
+		if it != nil && it.hash == hash && it.Metric == p.Metric {
+			values = it
+		}
+	}
+	if values == nil {
+		values, slot = shard.items.getHashedSlot(hash, p.Metric)
+	}
 	exists := values != nil
 	if !exists {
 		if r := c.pending.Load(); r != nil {
