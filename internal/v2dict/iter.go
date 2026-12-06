@@ -10,6 +10,8 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"github.com/go-graphite/go-carbon/internal/partsformat"
 )
 
 // Iter walks one vshard's names in sorted order over a fixed view: the
@@ -18,6 +20,8 @@ import (
 // not. Not safe for concurrent use.
 type Iter struct {
 	sk     []byte
+	key    []byte
+	upper  []byte
 	lv     []levelIter // oldest first
 	arena  []byte      // append-level records of the vshard, key order
 	recs   []uint32
@@ -32,7 +36,22 @@ type Iter struct {
 
 // NewIter returns an iterator over (group, vshard); position it with SeekGE.
 func (d *Dict) NewIter(group string, vshard uint16) *Iter {
-	it := &Iter{sk: scopeKey(nil, group, vshard)}
+	it := new(Iter)
+	it.reset(d, group, vshard, nil, nil)
+	return it
+}
+
+// reset pins a view of one scope. Copy only append-level records in its
+// requested name interval, keeping the previous scope's scratch for reuse.
+func (it *Iter) reset(d *Dict, group string, vshard uint16, lo, hi []byte) {
+	it.sk = scopeKey(it.sk[:0], group, vshard)
+	it.key = append(append(it.key[:0], it.sk...), lo...)
+	it.upper = it.upper[:0]
+	if hi != nil {
+		it.upper = append(append(it.upper, it.sk...), hi...)
+	}
+	it.arena, it.recs = it.arena[:0], it.recs[:0]
+	it.valid = false
 	sh := d.shard(vshard)
 	sh.mu.Lock()
 	s := d.snap.Load()
@@ -42,16 +61,10 @@ func (d *Dict) NewIter(group string, vshard uint16) *Iter {
 		frozen = ft.sortedRecs(it.sk)
 	}
 	buf := &sh.buf
-	order := buf.order()
-	lo := sort.Search(len(order), func(j int) bool { k, _ := buf.rec(order[j]); return bytes.Compare(k, it.sk) >= 0 })
-	hi := lo
-	for hi < len(order) {
-		if k, _ := buf.rec(order[hi]); !bytes.HasPrefix(k, it.sk) {
-			break
-		}
-		hi++
+	order := it.memRange(buf, buf.order())
+	if ft != nil {
+		frozen = it.memRange(ft, frozen)
 	}
-	order = order[lo:hi]
 	// The append level is newer than the frozen one: it wins on equal keys.
 	for len(order) > 0 || len(frozen) > 0 {
 		var k, v []byte
@@ -83,11 +96,28 @@ func (d *Dict) NewIter(group string, vshard uint16) *Iter {
 		it.arena = append(it.arena, v...)
 	}
 	sh.mu.Unlock()
-	it.lv = make([]levelIter, len(s.levels))
+	if len(it.lv) < len(s.levels) {
+		it.lv = append(it.lv, make([]levelIter, len(s.levels)-len(it.lv))...)
+	}
+	clear(it.lv[len(s.levels):])
+	it.lv = it.lv[:len(s.levels)]
 	for i, l := range s.levels {
 		it.lv[i].l = l
+		it.lv[i].data = nil
 	}
-	return it
+}
+
+func (it *Iter) memRange(t *memtable, order []uint32) []uint32 {
+	start := sort.Search(len(order), func(i int) bool {
+		k, _ := t.rec(order[i])
+		return bytes.Compare(k, it.key) >= 0
+	})
+	order = order[start:]
+	end := sort.Search(len(order), func(i int) bool {
+		k, _ := t.rec(order[i])
+		return !bytes.HasPrefix(k, it.sk) || (len(it.upper) > 0 && bytes.Compare(k, it.upper) >= 0)
+	})
+	return order[:end]
 }
 
 func (it *Iter) mrec(j int) (key, val []byte) {
@@ -104,11 +134,14 @@ func (it *Iter) loadMem() {
 
 // SeekGE positions the iterator on the first name >= name.
 func (it *Iter) SeekGE(name []byte) bool {
-	key := append(slices.Clip(it.sk), name...)
+	it.key = append(append(it.key[:0], it.sk...), name...)
 	for i := range it.lv {
-		it.lv[i].seekGE(key)
+		it.lv[i].seekGE(it.key, it.upper)
 	}
-	it.mi = sort.Search(len(it.recs), func(j int) bool { k, _ := it.mrec(j); return bytes.Compare(k, key) >= 0 })
+	it.mi = sort.Search(len(it.recs), func(j int) bool {
+		k, _ := it.mrec(j)
+		return bytes.Compare(k, it.key) >= 0
+	})
 	it.loadMem()
 	return it.pick()
 }
@@ -143,7 +176,7 @@ func (it *Iter) Next() bool {
 	}
 	for i := range it.lv {
 		if l := &it.lv[i]; l.valid && bytes.Equal(l.key, it.cur) {
-			l.next()
+			l.nextInScope(it.upper)
 		}
 	}
 	return it.pick()
@@ -420,17 +453,23 @@ func (d *Dict) Names(procs int, prefix []byte) (live [][]string, deleted []strin
 	dead := make([][]string, max(1, procs))
 	var next atomic.Int64
 	var wg sync.WaitGroup
+	var upper []byte
+	if len(prefix) > 0 {
+		upper = partsformat.PrefixEnd(prefix)
+	}
 	for p := range dead {
 		wg.Go(func() {
+			var it Iter
 			for i := int(next.Add(1) - 1); i < len(scopes); i = int(next.Add(1) - 1) {
-				d.Scan(scopes[i].group, scopes[i].vshard, prefix, func(name []byte, e Entry) bool {
-					if e.Deleted() {
+				it.reset(d, scopes[i].group, scopes[i].vshard, prefix, upper)
+				for ok := it.SeekGE(prefix); ok && bytes.HasPrefix(it.Name(), prefix); ok = it.Next() {
+					name := it.Name()
+					if it.Entry().Deleted() {
 						dead[p] = append(dead[p], string(name))
 					} else {
 						live[i] = append(live[i], string(name))
 					}
-					return true
-				})
+				}
 			}
 		})
 	}

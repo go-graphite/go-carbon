@@ -286,25 +286,26 @@ func (app *App) startV2() error {
 		dict = v.store.Core.DiscoveryDictionary()
 	}
 	// withClassic adds the classic names with prefix that masks do not hide.
-	// Owner names arrive sorted and unique; only classic names are sorted.
+	// Both inputs are sorted and unique.
 	withClassic := func(names []string, masks map[string]bool, prefix string) []string {
 		var classic []string
-		for _, name := range classicNames {
-			if strings.HasPrefix(name, prefix) && !masks[name] {
+		start, _ := slices.BinarySearch(classicNames, prefix)
+		for _, name := range classicNames[start:] {
+			if !strings.HasPrefix(name, prefix) {
+				break
+			}
+			if !masks[name] {
 				classic = append(classic, name)
 			}
 		}
-		slices.Sort(classic)
-		return v2read.MergeNames(names, slices.Compact(classic))
+		return v2read.MergeNames(names, classic)
 	}
 	// dictNames lists the visible names with prefix from the dictionary: its
 	// live entries are the visible v2 names (a name is admitted before its
 	// first point is durable and deleted once its expiry is), and a classic
 	// name needs a mask only when it is not visible, which is exactly a
 	// deleted entry. No part is read and owner hydration is not awaited.
-	// With prefix "" it is the startup publication; with a glob's literal
-	// prefix it answers find until that publication, the way an index seek
-	// does, so find does not wait for the listing.
+	// A glob's literal prefix answers find until the first publication.
 	dictNames := func(prefix string) []string {
 		live, deleted := dict.Names(runtime.GOMAXPROCS(0), []byte(prefix))
 		names := v2read.MergeNames(live...)
@@ -329,10 +330,8 @@ func (app *App) startV2() error {
 			quotaFence = v.quotas.Fence()
 		}
 		old := v.catalog.Snapshot()
-		if !initialized && dict != nil && len(classicNames) == 0 {
-			// Without classic names no mask is needed: stream the listing
-			// into the publication, no name is materialized.
-			if err := publishV2Dict(&v.catalog.Catalog, old.Revision()+1, dict); err != nil {
+		if !initialized && dict != nil {
+			if err := publishV2Dict(&v.catalog.Catalog, old.Revision()+1, dict, classicNames); err != nil {
 				return err
 			}
 			// Owners hydrate on demand (find fence, seal, publication) and
@@ -343,16 +342,11 @@ func (app *App) startV2() error {
 			return nil
 		}
 		if !initialized {
-			var names []string
-			if dict != nil {
-				names = dictNames("")
-			} else {
-				parts, masks, err := r.NamesWithMasks(ctx)
-				if err != nil {
-					return err
-				}
-				names = withClassic(parts, masks, "")
+			parts, masks, err := r.NamesWithMasks(ctx)
+			if err != nil {
+				return err
 			}
+			names := withClassic(parts, masks, "")
 			if err := publishV2QuotasContext(ctx, v.quotas, quotaFence, r, names, historicalQuota); err != nil {
 				return err
 			}
@@ -680,31 +674,33 @@ func (v *v2Runtime) forceMerge(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "{\"merges\":%d}\n", n)
 }
 
-// v2ListingRanges bounds the parallel ranges of the startup listing: each
-// range takes its own view of every scope (a copy of the append level).
-const v2ListingRanges = 16
-
 // publishV2Dict publishes the dictionary's live names as the startup
-// discovery view, streamed: ranges are merged in parallel straight into the
-// catalog's run, so the peak is about one run, not a copy of every name.
-func publishV2Dict(c *v2index.Catalog, revision uint64, dict *v2dict.Dict) error {
-	bounds := dict.Bounds(min(v2ListingRanges, runtime.GOMAXPROCS(0)), nil)
-	scans := make([]func(func([]byte, bool)), len(bounds)+1)
-	return c.PublishSorted(revision, len(scans), func(i int, add func([]byte)) {
-		if scans[i] == nil {
-			var lo, hi []byte
-			if i > 0 {
-				lo = bounds[i-1]
-			}
-			if i < len(bounds) {
-				hi = bounds[i]
-			}
-			scans[i] = dict.ScanRange(nil, lo, hi)
+// discovery view. The sizing and writing passes reuse one merge and one
+// set of dictionary cursors, including their block and append-level buffers.
+func publishV2Dict(c *v2index.Catalog, revision uint64, dict *v2dict.Dict, classic []string) error {
+	scan := dict.ScanSorted()
+	return c.PublishSorted(revision, func(add func([]byte)) {
+		i := 0
+		var scratch []byte
+		addClassic := func() {
+			scratch = append(scratch[:0], classic[i]...)
+			add(scratch)
+			i++
 		}
-		scans[i](func(name []byte, deleted bool) {
+		scan(func(name []byte, deleted bool) {
+			for i < len(classic) && classic[i] < string(name) {
+				addClassic()
+			}
+			// A dictionary entry replaces or masks the matching classic name.
+			if i < len(classic) && classic[i] == string(name) {
+				i++
+			}
 			if !deleted {
 				add(name)
 			}
 		})
+		for i < len(classic) {
+			addClassic()
+		}
 	})
 }
