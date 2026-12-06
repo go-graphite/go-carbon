@@ -354,7 +354,7 @@ func (c *nativeController) route(ctx context.Context, r route) error {
 			if c.maxBatches > 0 && c.issued.Add(1) > c.maxBatches {
 				return nil
 			}
-			if err := c.executeDeferred(ctx, pending, names[pending.Start:pending.End]); err != nil {
+			if err := c.executeDeferred(ctx, pending, names[pending.Start:pending.End], nil); err != nil {
 				return err
 			}
 		}

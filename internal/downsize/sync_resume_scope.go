@@ -157,6 +157,12 @@ func (s *syncer) windowResumeSet() ([]string, bool, error) {
 		if i <= proofBoundary {
 			continue
 		}
+		if s.resume.Phase == "fill" && s.resume.Round > s.verificationBase &&
+			row.Kind == "verification-round-scope" && row.Round == s.verificationBase+1 {
+			// Observations made after the generation began cannot enlarge
+			// its initial selection while replaying an entered fill.
+			break
+		}
 		if row.Kind == "verified" && row.Round > s.verificationBase {
 			// Older clients may already have begun a broad retry. Its new
 			// hole evidence remains dirty even though that pass never finished.
@@ -197,6 +203,12 @@ func (s *syncer) windowResumeSet() ([]string, bool, error) {
 // observation of that name or restart an entire data pass.
 func (s *syncer) prepareWindowRepairVerification() error {
 	if !s.windowOnly() {
+		return nil
+	}
+	// An entered fill already has its verification input and import identities.
+	// Replay that observation in the old generation. Only a terminal verdict
+	// or an independent repair should schedule verification before more copying.
+	if s.resume.Phase == "fill" && s.resume.Round > s.verificationBase {
 		return nil
 	}
 	boundary, retryBoundary := -1, -1

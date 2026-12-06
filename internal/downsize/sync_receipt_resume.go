@@ -22,6 +22,7 @@ import (
 func (s *syncer) replayVerifyRound(ctx context.Context, round int, set syncNameSource) (outHoles []syncHole, outUnindexed []string, outSkipped []syncSkip, retErr error) {
 	defer set.close()
 	var rows []syncRow
+	ownedScope := false
 	type recoveredName struct {
 		holes     []syncHole
 		skipped   []syncSkip
@@ -30,6 +31,9 @@ func (s *syncer) replayVerifyRound(ctx context.Context, round int, set syncNameS
 	repaired := map[string]*recoveredName{}
 	planned := map[string]bool{}
 	for _, r := range s.j.find(func(r syncRow) bool { return r.Round == round }) {
+		if r.Kind == "ownership-scope" {
+			ownedScope = true
+		}
 		if r.Kind == "ambiguous-receipt" {
 			for _, n := range r.Selected {
 				planned[n] = true
@@ -238,6 +242,9 @@ func (s *syncer) replayVerifyRound(ctx context.Context, round int, set syncNameS
 			}
 			if set.id != nil {
 				id = set.id()
+			}
+			if s.windowOnly() && ownedScope && !s.ownsSyncName(name, mask) {
+				continue
 			}
 			skip, err := s.excludePolicy(name, "verify")
 			if err != nil {
