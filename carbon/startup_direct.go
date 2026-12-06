@@ -25,7 +25,20 @@ func isStartupDirectFence(path string) bool { return strings.HasSuffix(path, sta
 func (s *startupInput) refuseDirect(now time.Time, reason string) bool {
 	if s.refusedAt.IsZero() || now.Sub(s.refusedAt) >= time.Minute {
 		s.refusedAt = now
-		zapwriter.Logger("app").Warn("startup capture direct switch deferred", zap.String("reason", reason), zap.Duration("since_start", now.Sub(s.started)))
+		var live, failed int
+		for _, sh := range s.shards {
+			if sh.live.Load() {
+				live++
+			}
+			if sh.err.Load() != nil {
+				failed++
+			}
+		}
+		zapwriter.Logger("app").Warn("startup capture direct switch deferred",
+			zap.String("reason", reason), zap.Duration("since_start", now.Sub(s.started)),
+			zap.Int("live_partitions", live), zap.Int("failed_partitions", failed),
+			zap.Int("partitions", len(s.shards)), zap.Int64("captured_points", s.points.Load()),
+			zap.Int64("replayed_points", s.replayedPoints.Load()))
 		return true
 	}
 	return false
@@ -72,6 +85,7 @@ func (s *startupInput) maybeDirect(now time.Time) {
 		// Recovery owns this pin for a previous direct epoch. Reusing it as
 		// the new switch's pin would move that earlier journal after newer
 		// captured corrections. Its history must retire first.
+		s.historyBlocksDirect.Store(true)
 		if sink.drain != nil {
 			sink.drain(true)
 		}
@@ -87,6 +101,7 @@ func (s *startupInput) maybeDirect(now time.Time) {
 		return
 	}
 	s.direct.Store(true)
+	s.historyBlocksDirect.Store(false)
 	if sink.drain != nil {
 		sink.drain(false)
 	}

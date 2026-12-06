@@ -292,6 +292,17 @@ func (d *streamDecoder) begin(seq uint64) {
 // unless visit is nil. It returns the number of points. A frame that fails
 // is not applied at all.
 func (d *streamDecoder) decode(raw []byte, visit func(*points.Points)) (int, error) {
+	if visit == nil {
+		return d.decodeBorrowed(raw, nil)
+	}
+	return d.decodeBorrowed(raw, func(p points.Points) {
+		p.Data = append([]points.Point(nil), p.Data...)
+		visit(&p)
+	})
+}
+
+// decodeBorrowed lends the verified points until the next decode.
+func (d *streamDecoder) decodeBorrowed(raw []byte, visit func(points.Points)) (int, error) {
 	r := reader{data: raw}
 	if r.uvarint() != d.frames || r.uvarint() != uint64(len(d.names)) || r.err != nil {
 		return 0, errStream
@@ -344,7 +355,7 @@ func (d *streamDecoder) decode(raw []byte, visit func(*points.Points)) (int, err
 			if d.arrivals != nil {
 				at = d.arrivals[i]
 			}
-			visit(&points.Points{FirstArrival: at, Metric: d.names[g.id], Data: append([]points.Point(nil), d.data[g.start:end]...)})
+			visit(points.Points{FirstArrival: at, Metric: d.names[g.id], Data: d.data[g.start:end:end]})
 		}
 	}
 	return int(count), nil

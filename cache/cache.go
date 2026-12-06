@@ -60,6 +60,7 @@ type Cache struct {
 	startupAt            atomic.Pointer[time.Time]
 	recoveryAdmission    atomic.Pointer[recoveryAdmission]
 	recoveryBlockedUntil atomic.Int64
+	recoveryCeilingUntil atomic.Int64
 	recoveryRejections   atomic.Uint64
 	recoveryDrain        atomic.Uint32
 

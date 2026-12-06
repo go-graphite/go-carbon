@@ -254,8 +254,15 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 		add, addPoint = receiverStoreHook(add, addPoint)
 	}
 	sink.directAdd = add
-	sink.drain = core.SetCaptureDrain
-	// Persist startup sources without waiting for steady-state batch deadlines.
+	sink.drain = func(on bool) {
+		if on && (s.overBudget.Load() || s.historyBlocksDirect.Load()) {
+			// Return disk space or release an earlier journal boundary.
+			// The hard filesystem reserve still guards appends.
+			core.SetRecoveryDrain(true)
+			return
+		}
+		core.SetCaptureDrain(on)
+	}
 	sink.drain(true)
 	if s.receiver != nil {
 		s.receiver.SetPointOut(addPoint)
@@ -288,6 +295,7 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 				_ = log.ReleaseCopy()
 				// These finite older sources gate a new journal boundary. At
 				// low input, metrics/max-delay would only decay toward zero.
+				s.historyBlocksDirect.Store(true)
 				sink.drain(true)
 				return nil, errors.New("earlier journal/history sources have not persisted")
 			}
