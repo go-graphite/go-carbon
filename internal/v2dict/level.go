@@ -118,7 +118,9 @@ func (l *level) readBlock(b int, dst []byte) []byte {
 		panic(errCorrupt)
 	}
 	if cap(dst) < int(raw) {
-		dst = make([]byte, int(raw))
+		// Adjacent blocks differ in size. Leave room for the next one
+		// without copying the contents of the old workspace.
+		dst = make([]byte, max(int(raw), cap(dst)+cap(dst)/2))
 	}
 	out, err := decompressBlock(dst[:int(raw)], l.m[off:end])
 	if err != nil || len(out) != int(raw) {
@@ -135,6 +137,7 @@ type levelIter struct {
 	l       *level
 	off     int // offset of entry i
 	i       int // entries consumed
+	end     int // exclusive entry position for a scoped seek
 	key     []byte
 	val     []byte
 	valid   bool
@@ -209,20 +212,30 @@ func (l *level) seekBlock(key []byte) (b, end int, ok bool) {
 
 // seekGE positions the iterator on the first key >= key of key's scope;
 // false when the scope has none.
-func (it *levelIter) seekGE(key []byte) bool {
+func (it *levelIter) seekGE(key, upper []byte) bool {
 	b, end, ok := it.l.seekBlock(key)
 	if !ok {
 		it.valid = false
 		return false
 	}
-	it.off, it.i, it.key = 0, b*it.l.blockN, it.key[:0]
-	for it.i < end && it.next() {
+	it.off, it.i, it.end, it.key = 0, b*it.l.blockN, end, it.key[:0]
+	for it.nextInScope(upper) {
 		if bytes.Compare(it.key, key) >= 0 {
 			return true
 		}
 	}
-	it.valid = false
 	return false
+}
+
+// nextInScope skips blocks whose first key is already past the prefix.
+// The previous block can straddle the lower bound, so it still needs a seek.
+func (it *levelIter) nextInScope(upper []byte) bool {
+	if it.i >= it.end || (len(upper) != 0 && it.i%it.l.blockN == 0 &&
+		bytes.Compare(it.l.first(it.i/it.l.blockN), upper) >= 0) {
+		it.valid = false
+		return false
+	}
+	return it.next()
 }
 
 // at returns entry pos's key, decoded onto buf[:0], and value: one block
