@@ -17,7 +17,7 @@ export and target-wins import as `/v1/transfer/pull`. The reply has one row
 per name: `equal`, `copied`, `merged` or `absent_on_source`. `From`/`Until`
 bound the comparison only; a differing name is merged whole.
 
-`POST /v1/transfer/scan-digest` with `{Mode: "nsum-v1", Names, From, Until,
+`POST /v1/transfer/scan-digest` with `{Mode: "nsum-v2", Names, From, Until,
 Buckets, Seed, Workers, BudgetMs, Lane2}` is the bulk verify read: up to
 65,536 sorted names (optionally gzip) in one request, answered as NDJSON with
 one additive, name-bound sum per bucket (`NameHash(Seed, name) % Buckets`) or
@@ -30,8 +30,12 @@ A slot starting before `From` is excluded; one starting inside the window
 and spanning `Until` is included. A frozen horizon fixes the window bounds,
 not the slot contents: later writes rolling into that edge slot can dirty a
 bucket, which must drill down to per-name verification. Use mutation fences
-when reusing comparisons; do not round away an unaligned edge. It takes one transfer slot, and
-`/v1/transfer/status` lists it under `ScanDigest`.
+when reusing comparisons; do not round away an unaligned edge.
+
+`nsum-v2` binds each point to the serving archive step so a schema difference
+cannot pass solely because finite values coincide. The step does not change the
+bucket index. Existing clients can still request `nsum-v1`. Each request takes
+one transfer slot. `/v1/transfer/status` lists the supported `ScanDigest` modes.
 
 Only a `copied` row carries the source's `TransferVersion`, for a fenced
 `/v1/transfer/delete`: the name was absent on the target and its keys were

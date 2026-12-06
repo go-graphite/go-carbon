@@ -94,7 +94,7 @@ func (s *Service) bulk(w http.ResponseWriter, r *http.Request) {
 			ScanDigest         []string `json:",omitempty"`
 			ScanDigestMaxNames int      `json:",omitempty"`
 			ScanDigestWorkers  int      `json:",omitempty"`
-		}{s.store.Stats(), s.store.ReadOnly(), s.MaxTransfers(), s.store.TransferL0StopWrites(), s.config.MaxBodyBytes, s.store.TransferFormat(), 1, hostname, runtime.GOMAXPROCS(0), true, true, true, true, true, []string{ScanDigestMode}, chunkstore.MaxScanNames, scanMaxWorkers()})
+		}{s.store.Stats(), s.store.ReadOnly(), s.MaxTransfers(), s.store.TransferL0StopWrites(), s.config.MaxBodyBytes, s.store.TransferFormat(), 1, hostname, runtime.GOMAXPROCS(0), true, true, true, true, true, []string{ScanDigestMode, ScanDigestStepMode}, chunkstore.MaxScanNames, scanMaxWorkers()})
 		return
 	}
 	if !s.acquireTransfer() {

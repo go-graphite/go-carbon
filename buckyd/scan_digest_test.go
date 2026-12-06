@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -328,7 +329,38 @@ func TestScanDigestBudgetNextAndSlot(t *testing.T) {
 		ScanDigestMaxNames int
 		ScanDigestWorkers  int
 	}
-	if err := json.Unmarshal(status.Body.Bytes(), &caps); err != nil || len(caps.ScanDigest) != 1 || caps.ScanDigest[0] != ScanDigestMode || caps.ScanDigestMaxNames != chunkstore.MaxScanNames || caps.ScanDigestWorkers != scanMaxWorkers() {
+	if err := json.Unmarshal(status.Body.Bytes(), &caps); err != nil || !slices.Equal(caps.ScanDigest, []string{ScanDigestMode, ScanDigestStepMode}) || caps.ScanDigestMaxNames != chunkstore.MaxScanNames || caps.ScanDigestWorkers != scanMaxWorkers() {
 		t.Fatalf("status %+v %v", caps, err)
+	}
+}
+
+func TestScanDigestStepBindsFinitePoints(t *testing.T) {
+	fine, coarse := newScanFixture(t), newScanFixture(t)
+	const name = "metric"
+	point := chunkstore.Point{Timestamp: 9960, Value: 7.5}
+	fine.write(name, point)
+	ctx := context.Background()
+	if _, err := coarse.db.Create(ctx, chunkstore.MetricConfig{
+		Name: name, Retentions: []chunkstore.Retention{{Step: 60, Count: 100}}, AggregationMethod: chunkstore.Average,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := coarse.db.UpdateMany(ctx, name, []chunkstore.Point{point}); err != nil {
+		t.Fatal(err)
+	}
+	r := ScanDigestRequest{Mode: ScanDigestMode, Names: []string{name}, From: 9959, Until: 9961, Seed: 17, Lane2: true, Buckets: 1}
+	a, b := fine.scan(r).buckets[0], coarse.scan(r).buckets[0]
+	if a.Cnt != 1 || a != b {
+		t.Fatalf("v1 changed for the same point: %+v / %+v", a, b)
+	}
+	r.Mode = ScanDigestStepMode
+	a, b = fine.scan(r).buckets[0], coarse.scan(r).buckets[0]
+	if a.Cnt != 1 || b.Cnt != 1 || a.Sum == b.Sum || a.Sum2 == b.Sum2 {
+		t.Fatalf("v2 did not distinguish serving steps: %+v / %+v", a, b)
+	}
+	r.Buckets = 0
+	pointReply := fine.scan(r).names[0]
+	if pointReply.Step != 10 || pointReply.Cnt != a.Cnt || pointReply.Sum != a.Sum || pointReply.Sum2 != a.Sum2 {
+		t.Fatalf("name and bucket disagree: %+v / %+v", pointReply, a)
 	}
 }

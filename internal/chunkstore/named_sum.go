@@ -8,7 +8,7 @@ import (
 	"math/bits"
 )
 
-// MaxScanNames bounds one nsum-v1 scan batch. A scan holds one read view and
+// MaxScanNames bounds one named sum batch. A scan holds one read view and
 // one small record per name, so it can cover more names than a transfer.
 const MaxScanNames = 65536
 
@@ -57,7 +57,7 @@ func (d *PointSum) AddNamed(nameHash uint64, timestamp int64, value float64) {
 	if math.IsNaN(value) || math.IsInf(value, 0) {
 		return
 	}
-	d.Sum += splitMix(splitMix((uint64(timestamp)+0x9e3779b97f4a7c15)^nameHash) ^ bits.RotateLeft64(math.Float64bits(value), 29))
+	d.Sum += namedTerm(nameHash, timestamp, math.Float64bits(value))
 	d.Count++
 }
 
@@ -67,11 +67,19 @@ func (d *PointSum) AddNamedAlt(nameHash uint64, timestamp int64, value float64) 
 	if math.IsNaN(value) || math.IsInf(value, 0) {
 		return
 	}
-	d.Sum += murmurMix(murmurMix((uint64(timestamp)+0xc2b2ae3d27d4eb4f)^nameHash) ^ bits.RotateLeft64(math.Float64bits(value), 47))
+	d.Sum += namedAltTerm(nameHash, timestamp, math.Float64bits(value))
 	d.Count++
 }
 
-// NamedSum is one name's nsum-v1 fold over its serving archive.
+func namedTerm(nameHash uint64, ts int64, valueBits uint64) uint64 {
+	return splitMix(splitMix((uint64(ts)+0x9e3779b97f4a7c15)^nameHash) ^ bits.RotateLeft64(valueBits, 29))
+}
+
+func namedAltTerm(nameHash uint64, ts int64, valueBits uint64) uint64 {
+	return murmurMix(murmurMix((uint64(ts)+0xc2b2ae3d27d4eb4f)^nameHash) ^ bits.RotateLeft64(valueBits, 47))
+}
+
+// NamedSum is one name's fold over its serving archive.
 type NamedSum struct {
 	Hash  uint64 // NameHash(seed, name)
 	Found bool
@@ -81,8 +89,19 @@ type NamedSum struct {
 	Count uint64
 }
 
-// NamedSumBatch folds each name's serving archive over [from, until) into
-// nsum-v1 sums: the same Fetch(name, from-1, until) a render or the window
+// NamedSumBatch computes nsum-v1 (the serving step is not fingerprinted).
+func (s *Store) NamedSumBatch(ctx context.Context, names []string, from, until int, seed uint64, lane2 bool, visit func(int, NamedSum) error) error {
+	return s.namedSumBatch(ctx, names, from, until, seed, lane2, false, visit)
+}
+
+// NamedStepSumBatch computes nsum-v2, binding each finite point to its archive
+// step while keeping the bucket index independent of the step.
+func (s *Store) NamedStepSumBatch(ctx context.Context, names []string, from, until int, seed uint64, lane2 bool, visit func(int, NamedSum) error) error {
+	return s.namedSumBatch(ctx, names, from, until, seed, lane2, true, visit)
+}
+
+// namedSumBatch folds each name's serving archive over [from, until) using
+// the same Fetch(name, from-1, until) a render or the window
 // digest reads, from one read view with shared iterators and no cache writes.
 // Like the per-name window digest, it counts finite points by timestamp:
 // from <= ts < until at every archive step, including a coarse slot spanning
@@ -90,7 +109,7 @@ type NamedSum struct {
 // fence mutations rather than treating a frozen horizon as immutable data.
 // visit gets the index into names, in catalog ID order; absent names report
 // Found false.
-func (s *Store) NamedSumBatch(ctx context.Context, names []string, from, until int, seed uint64, lane2 bool, visit func(int, NamedSum) error) error {
+func (s *Store) namedSumBatch(ctx context.Context, names []string, from, until int, seed uint64, lane2, bindStep bool, visit func(int, NamedSum) error) error {
 	if from <= 0 || until <= from {
 		return errors.New("named sum needs 0 < from < until")
 	}
@@ -108,23 +127,30 @@ func (s *Store) NamedSumBatch(ctx context.Context, names []string, from, until i
 		r.Found = true
 		if series != nil && series.Step > 0 {
 			r.Step = series.Step
-			var h2 uint64
+			h1, h2 := r.Hash, uint64(0)
+			step := int64(series.Step)
 			if lane2 {
 				h2 = NameHash2(seed, name)
 			}
-			var d1, d2 PointSum
-			step := int64(series.Step)
-			ts := int64(series.FromTime)
-			for _, v := range series.Values {
-				if ts >= lo && ts < hi {
-					d1.AddNamed(r.Hash, ts, v)
+			if bindStep {
+				h1 ^= splitMix(uint64(step))
+				h2 ^= murmurMix(uint64(step))
+			}
+			start := int64(series.FromTime)
+			first := min(int64(len(series.Values)), max(0, (lo-start+step-1)/step))
+			end := min(int64(len(series.Values)), max(first, (hi-start+step-1)/step))
+			ts := start + first*step
+			for _, v := range series.Values[first:end] {
+				if !math.IsNaN(v) && !math.IsInf(v, 0) {
+					b := math.Float64bits(v)
+					r.Sum += namedTerm(h1, ts, b)
 					if lane2 {
-						d2.AddNamedAlt(h2, ts, v)
+						r.Sum2 += namedAltTerm(h2, ts, b)
 					}
+					r.Count++
 				}
 				ts += step
 			}
-			r.Sum, r.Sum2, r.Count = d1.Sum, d2.Sum, d1.Count
 		}
 		return visit(i, r)
 	})

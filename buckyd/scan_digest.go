@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	// ScanDigestMode is the only scan digest mode (see ScanDigestRequest).
+	// ScanDigestMode is the original scan digest mode.
 	ScanDigestMode = "nsum-v1"
+	// ScanDigestStepMode also binds each term to its serving archive step.
+	ScanDigestStepMode = "nsum-v2"
 	// scanRunNames caps one contiguous run (one read view) so the time
 	// budget can stop a request between runs with a bounded overrun.
 	scanRunNames         = 4096
@@ -29,7 +31,8 @@ const (
 )
 
 // ScanDigestRequest asks /v1/transfer/scan-digest for name-bound additive
-// sums (nsum-v1) of the serving archive of each name over [From, Until).
+// sums of the serving archive of each name over [From, Until). nsum-v2
+// includes the archive step in each point term; nsum-v1 omits it.
 //
 // Names are sorted, unique and at most chunkstore.MaxScanNames; the body may
 // be gzip (Content-Encoding: gzip). Finite points count when From <= ts < Until,
@@ -96,8 +99,8 @@ type ScanDigestTrailer struct {
 func scanMaxWorkers() int { return max(1, runtime.GOMAXPROCS(0)/4) }
 
 func (r *ScanDigestRequest) validate() error {
-	if r.Mode != ScanDigestMode {
-		return fmt.Errorf("scan digest mode must be %s", ScanDigestMode)
+	if r.Mode != ScanDigestMode && r.Mode != ScanDigestStepMode {
+		return fmt.Errorf("scan digest mode must be %s or %s", ScanDigestMode, ScanDigestStepMode)
 	}
 	if r.Proofs {
 		return errors.New("scan digest proofs are not supported yet")
@@ -192,6 +195,10 @@ func (s *Service) scanDigest(w http.ResponseWriter, r *http.Request) {
 	}
 	runSize = max(1, min(runSize, (len(names)+request.Workers-1)/request.Workers))
 
+	digest := s.store.NamedSumBatch
+	if request.Mode == ScanDigestStepMode {
+		digest = s.store.NamedStepSumBatch
+	}
 	ctx, cancel := context.WithCancel(r.Context())
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
@@ -225,7 +232,7 @@ func (s *Service) scanDigest(w http.ResponseWriter, r *http.Request) {
 					s.scanBeforeRun(run.lo)
 				}
 				run.sums = make([]chunkstore.NamedSum, run.hi-run.lo)
-				run.err = s.store.NamedSumBatch(ctx, names[run.lo:run.hi], int(request.From), int(request.Until), request.Seed, request.Lane2, func(i int, sum chunkstore.NamedSum) error {
+				run.err = digest(ctx, names[run.lo:run.hi], int(request.From), int(request.Until), request.Seed, request.Lane2, func(i int, sum chunkstore.NamedSum) error {
 					run.sums[i] = sum
 					return nil
 				})
