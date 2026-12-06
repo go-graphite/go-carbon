@@ -8,15 +8,18 @@ import (
 	"go.uber.org/zap"
 )
 
-func (s *Store) nativeSidecarSummary(record TransferMetric) (summary SidecarSummary, err error) {
+func (s *Store) nativeSidecarSummary(record TransferMetric) (SidecarSummary, error) {
+	return s.nativeSidecarSummaryIO(record.Config.Name, transferRecordIO(record))
+}
+
+func (s *Store) nativeSidecarSummaryIO(name string, kv ContinuationIO) (summary SidecarSummary, err error) {
 	defer func() {
 		if err != nil {
-			err = fmt.Errorf("native sidecar summary metric %q key %q: %w", record.Config.Name, SidecarSummaryKey, err)
+			err = fmt.Errorf("native sidecar summary metric %q key %q: %w", name, SidecarSummaryKey, err)
 			// The import caller also increments the native errors counter.
-			zapwriter.Logger("storage").Error("native sidecar summary failed", zap.String("metric", record.Config.Name), zap.String("key", string(SidecarSummaryKey)), zap.Error(err))
+			zapwriter.Logger("storage").Error("native sidecar summary failed", zap.String("metric", name), zap.String("key", string(SidecarSummaryKey)), zap.Error(err))
 		}
 	}()
-	kv := transferRecordIO(record)
 	value, err := kv.Get(SidecarSummaryKey)
 	if err == nil {
 		return DecodeSidecarSummary(value)

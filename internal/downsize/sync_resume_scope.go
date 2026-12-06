@@ -199,6 +199,12 @@ func (s *syncer) prepareWindowRepairVerification() error {
 	if !s.windowOnly() {
 		return nil
 	}
+	// The sealed pass selected the work of this fill. Replay that pass and
+	// its copied receipts in the same round so unfinished native ranges
+	// keep their identities. Terminal window repairs still open a new pass.
+	if s.resume.Phase == "fill" && !s.resume.Complete {
+		return nil
+	}
 	boundary, retryBoundary := -1, -1
 	var pass syncRow
 	for i, row := range s.j.rows {

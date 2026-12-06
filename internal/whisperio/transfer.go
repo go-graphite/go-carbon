@@ -26,12 +26,16 @@ func (c *ContinuationCodec) RestoreArchives(ctx context.Context, kv store.Contin
 	if len(snapshot.Archives) != len(snapshot.Metadata.Retentions) {
 		return fmt.Errorf("restore archive count differs from metadata")
 	}
+	bases := make([]int64, len(snapshot.Archives))
+	ordered := make([]bool, len(snapshot.Archives))
 	for ai, archive := range snapshot.Archives {
 		r := archive.Retention
 		if r != snapshot.Metadata.Retentions[ai] || r.Step <= 0 || r.Count <= 0 {
 			return fmt.Errorf("restore archive %d invalid retention", ai)
 		}
-		if err := validateRestoreSlots(ai, archive); err != nil {
+		var err error
+		bases[ai], ordered[ai], err = validateRestoreSlots(ai, archive)
+		if err != nil {
 			return err
 		}
 	}
@@ -55,24 +59,19 @@ func (c *ContinuationCodec) RestoreArchives(ctx context.Context, kv store.Contin
 	f := file.(*continuationFile)
 	f.data.windowIndex = &classicWindowIndex{archives: make([]classicWindowArchive, len(snapshot.Archives)), revision: snapshot.Metadata.Revision}
 	f.data.windowLoaded, f.data.windowDirty = true, true
-	for ai, archive := range snapshot.Archives {
-		for _, p := range archive.Points {
-			a := &f.data.windowIndex.archives[ai]
-			if a.base == 0 || p.Timestamp < a.base {
-				a.base = p.Timestamp
-			}
-		}
+	for ai, base := range bases {
+		f.data.windowIndex.archives[ai].base = base
 	}
 	layout := w.StorageLayout()
 	for ai, archive := range snapshot.Archives {
 		// Classic Fetch uses physical slot zero as the ring's timestamp anchor.
 		// An absolute epoch slot can leave that slot empty in a sparse archive.
-		var base int64
-		if len(archive.Points) > 0 {
-			base = archive.Points[0].Timestamp
-			for _, p := range archive.Points[1:] {
-				base = min(base, p.Timestamp)
+		base := bases[ai]
+		if ordered[ai] {
+			if err := f.restoreOrderedArchive(ctx, ai, layout.Archives[ai].Offset, archive, base); err != nil {
+				return err
 			}
+			continue
 		}
 		groups := make(map[int]*store.PointBlock)
 		for _, p := range archive.Points {
@@ -102,10 +101,56 @@ func (c *ContinuationCodec) RestoreArchives(ctx context.Context, kv store.Contin
 	return fs.flush()
 }
 
+// A timestamp-ordered archive covering less than one ring visits each group
+// once, so it only needs one mutable block until that group is written.
+func (f *continuationFile) restoreOrderedArchive(ctx context.Context, ai, start int, archive store.Archive, base int64) error {
+	var block store.PointBlock
+	group := -1
+	for _, p := range archive.Points {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		slot := int((p.Timestamp - base) / int64(archive.Retention.Step))
+		if next := slot / 128; next != group {
+			if group >= 0 {
+				if err := f.setPointBlock(continuationBodyKey(f.data.id, 'p', ai, 0, group), &block); err != nil {
+					return err
+				}
+				block = store.PointBlock{}
+			}
+			group = next
+		}
+		i := slot % 128
+		block.Present[i/64] |= uint64(1) << uint(i%64)
+		block.Points[i] = p
+		f.allocateClassicPages(start+slot*12, start+slot*12+12)
+	}
+	if group >= 0 {
+		return f.setPointBlock(continuationBodyKey(f.data.id, 'p', ai, 0, group), &block)
+	}
+	return nil
+}
+
 var restoreSlotPool = sync.Pool{New: func() any { return make(map[int64]bool) }}
 
-func validateRestoreSlots(ai int, archive store.Archive) error {
+func validateRestoreSlots(ai int, archive store.Archive) (base int64, ordered bool, err error) {
 	r := archive.Retention
+	if len(archive.Points) == 0 {
+		return 0, true, nil
+	}
+	base, ordered = archive.Points[0].Timestamp, true
+	var previous int64
+	for _, p := range archive.Points {
+		if p.Timestamp <= 0 || p.Timestamp > math.MaxUint32 || p.Timestamp%int64(r.Step) != 0 {
+			return 0, false, fmt.Errorf("restore archive %d timestamp %d is not on its grid", ai, p.Timestamp)
+		}
+		base = min(base, p.Timestamp)
+		ordered = ordered && previous < p.Timestamp
+		previous = p.Timestamp
+	}
+	if ordered && (previous-base)/int64(r.Step) < int64(r.Count) {
+		return base, true, nil
+	}
 	seen := restoreSlotPool.Get().(map[int64]bool)
 	defer func() {
 		if len(seen) <= 1<<18 {
@@ -114,14 +159,11 @@ func validateRestoreSlots(ai int, archive store.Archive) error {
 		}
 	}()
 	for _, p := range archive.Points {
-		if p.Timestamp <= 0 || p.Timestamp > math.MaxUint32 || p.Timestamp%int64(r.Step) != 0 {
-			return fmt.Errorf("restore archive %d timestamp %d is not on its grid", ai, p.Timestamp)
-		}
 		slot := p.Timestamp / int64(r.Step) % int64(r.Count)
 		if seen[slot] {
-			return fmt.Errorf("restore archive %d has aliased ring slots", ai)
+			return 0, false, fmt.Errorf("restore archive %d has aliased ring slots", ai)
 		}
 		seen[slot] = true
 	}
-	return nil
+	return base, false, nil
 }

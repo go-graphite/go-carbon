@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/cockroachdb/pebble/vfs"
 	"math"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 // Mixed ranges must persist the same healthy points as the old single-name
@@ -96,7 +97,7 @@ func TestNativeWindowConflictBulkDifferentialResume(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result, _, err := oracle.nativeCombineWindowRecord(ctx, src[0], dst[0], *window)
+		result, _, err := oracle.nativeCombineWindowRecord(ctx, src[0], dst[0], *window, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
