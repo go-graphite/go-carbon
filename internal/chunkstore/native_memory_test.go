@@ -111,7 +111,7 @@ func TestNativeBucketReadersAndWritersBoundDeepHistory(t *testing.T) {
 	if err := tables.close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ingestNativeFiles(context.Background(), tables.paths); err != nil {
+	if err := tables.stage(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	walk := &transferReader{reader: s.db, native: true, ordered: true}
@@ -137,7 +137,7 @@ func TestNativeBucketReadersAndWritersBoundDeepHistory(t *testing.T) {
 	}
 }
 
-func TestNativeIngestCancellationBetweenFileGroups(t *testing.T) {
+func TestNativeStageCancellationBetweenBatches(t *testing.T) {
 	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, s)
 	tables, err := s.newNativeTables(strings.Repeat("c", 64), 1)
@@ -146,8 +146,10 @@ func TestNativeIngestCancellationBetweenFileGroups(t *testing.T) {
 	}
 	defer tables.close()
 	defer s.fs.RemoveAll(tables.directory)
-	for bucket := uint32(0); bucket < 9; bucket++ {
-		if err := tables.add(context.Background(), Metadata{ID: 1, Generation: 1, Continuation: true}, RelayoutKV{ContinuationBucketKey(bucket, []byte("x")), []byte("y")}); err != nil {
+	value := make([]byte, nativeStageBatchBytes)
+	for bucket := uint32(0); bucket < 2; bucket++ {
+		kv := RelayoutKV{ContinuationBucketKey(bucket, []byte("x")), value}
+		if err := tables.add(context.Background(), Metadata{ID: 1, Generation: 1, Continuation: true}, kv); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -156,24 +158,24 @@ func TestNativeIngestCancellationBetweenFileGroups(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ingests := 0
 	s.nativeTestHook = func(stage string) error {
-		if stage == "native-ingest-batch" {
-			ingests++
+		if stage == "native-stage-batch" {
 			cancel()
 		}
 		return nil
 	}
-	if err := s.ingestNativeFiles(ctx, tables.paths); !errors.Is(err, context.Canceled) {
+	if err := tables.stage(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if ingests != 1 {
-		t.Fatal("ingest continued after cancellation", ingests)
+	if got := s.NativeStats().StageBatches; got != 1 {
+		t.Fatal("wanted one committed batch before cancellation", got)
 	}
-	key := appendContinuationKey(nil, continuationPrefix(1, 1), ContinuationBucketKey(8, []byte("x")))
+	key := appendContinuationKey(nil, continuationPrefix(1, 1), ContinuationBucketKey(1, []byte("x")))
 	if _, closer, err := s.db.Get(key); err == nil {
 		closer.Close()
-		t.Fatal("cancelled ingest imported later file")
+		t.Fatal("cancelled staging committed a later batch")
+	} else if !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatal(err)
 	}
 }
 

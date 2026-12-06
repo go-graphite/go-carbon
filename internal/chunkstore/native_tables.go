@@ -13,7 +13,7 @@ import (
 )
 
 // Table identities bind the stream digest and reserved-ID mapping in the
-// same durable receipt. Pebble supplies on-disk block checksums; no re-read.
+// same durable receipt. The staging reader checks Pebble block checksums.
 type NativeSSTReceipt struct {
 	Namespace      string
 	Lower, Upper   []byte
