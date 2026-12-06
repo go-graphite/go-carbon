@@ -244,6 +244,7 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 			proof.state = c.sync.state
 			c.sync, c.ready = proof, ready
 			c.copy.froms = c.sync.from
+			c.config.Flags["carbonapi-url"] = c.ready.carbonAPI
 		}
 	}
 	return c, nil
