@@ -39,10 +39,7 @@ func referenceRedoWithout(r []syncRedoRange, ids []int64) []syncRedoRange {
 }
 
 // Unresolved names are pending, so their reads cannot become clean receipts.
-func referenceRedoCleanWork(g *syncRedoGuard, ctx context.Context, row syncRow) []syncRedoWork {
-	if g == nil {
-		return nil
-	}
+func referenceRedoCleanWork(seen map[uint64][]syncRedoRange, ctx context.Context, row syncRow) []syncRedoWork {
 	b, ok := ctx.Value(syncRedoContextKey{}).(*syncRedoBatch)
 	if !ok {
 		return nil
@@ -70,10 +67,8 @@ func referenceRedoCleanWork(g *syncRedoGuard, ctx context.Context, row syncRow) 
 	for _, x := range row.Resolved {
 		add(x.Name)
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for k, r := range g.seen {
-		g.seen[k] = referenceRedoWithout(r, dirty)
+	for k, r := range seen {
+		seen[k] = referenceRedoWithout(r, dirty)
 	}
 	var work []syncRedoWork
 	for _, w := range b.work {
@@ -132,17 +127,32 @@ func cloneCleanupBatch(ctx context.Context) context.Context {
 	return context.WithValue(context.Background(), syncRedoContextKey{}, copyBatch)
 }
 
-// Empty map entries in the baseline are semantically absent. The optimized
-// guard must drop them while preserving every membership and receipt byte.
-func compareCleanupState(t *testing.T, got, want *syncRedoGuard) {
-	t.Helper()
-	for k, r := range want.seen {
-		if len(r) == 0 {
-			delete(want.seen, k)
+// Compare the ordinal index with a flat, normalized view of the old history.
+func (h *syncRedoHistory) snapshot() map[uint64][]syncRedoRange {
+	out := make(map[uint64][]syncRedoRange)
+	for k, ranges := range h.wide {
+		out[k] = append(out[k], ranges...)
+	}
+	for _, block := range h.blocks {
+		for k, ranges := range block {
+			out[k] = append(out[k], ranges...)
 		}
 	}
-	if !reflect.DeepEqual(got.seen, want.seen) {
-		t.Fatalf("guard state differs: got %v, want %v", got.seen, want.seen)
+	for k, ranges := range out {
+		out[k] = redoNormalize(ranges)
+	}
+	return out
+}
+
+func compareCleanupState(t *testing.T, history *syncRedoHistory, want map[uint64][]syncRedoRange) {
+	t.Helper()
+	for k, r := range want {
+		if len(r) == 0 {
+			delete(want, k)
+		}
+	}
+	if got := history.snapshot(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("guard state differs: got %v, want %v", got, want)
 	}
 }
 
@@ -150,7 +160,7 @@ func TestRedoCleanupDifferential(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(17, 29))
 	fast := newSyncRedoGuard(&syncJournal{})
-	old := newSyncRedoGuard(&syncJournal{})
+	old := make(map[uint64][]syncRedoRange)
 	var fastRows, oldRows []syncRow
 	const cases = 10000
 	for step := range cases {
@@ -159,18 +169,19 @@ func TestRedoCleanupDifferential(t *testing.T) {
 		// Repeated scopes and overlapping ranges grow state across batches, so
 		// invalidations must also reach scopes absent from the current batch.
 		for range 1 + rng.IntN(5) {
-			first := rng.Int64N(128)
+			first := redoBlockSize - 64 + rng.Int64N(128)
 			w := syncRedoWork{Keys: []uint64{uint64(rng.IntN(64))},
 				IDs: []syncRedoRange{{first, first + rng.Int64N(16)}}, Reason: []string{"", "changed"}[rng.IntN(2)]}
 			fast.remember(w)
-			old.remember(w)
+			key := w.Keys[0]
+			old[key] = redoMerge(old[key], w.IDs[0])
 			b.work = append(b.work, w)
 		}
 		var row syncRow
 		if step%3 != 0 { // One third of batches are entirely clean.
 			for n := range 1 + rng.IntN(10) {
 				name := fmt.Sprintf("name-%d", n)
-				b.ids[name] = rng.Int64N(160)
+				b.ids[name] = redoBlockSize - 64 + rng.Int64N(160)
 				switch rng.IntN(5) {
 				case 0:
 					row.Holes = append(row.Holes, syncHole{Name: name})
@@ -200,7 +211,7 @@ func TestRedoCleanupDifferential(t *testing.T) {
 		if string(gotJSON) != string(wantJSON) {
 			t.Fatalf("batch %d receipts differ: got %s, want %s", step, gotJSON, wantJSON)
 		}
-		compareCleanupState(t, fast, old)
+		compareCleanupState(t, &fast.seen, old)
 		fastRows = append(fastRows, syncRow{Kind: "verified", Work: got})
 		oldRows = append(oldRows, syncRow{Kind: "verified", Work: want})
 		if step%100 == 99 {
@@ -215,11 +226,21 @@ func TestRedoCleanupDifferential(t *testing.T) {
 				t.Fatal(err)
 			}
 			fast = newSyncRedoGuard(&syncJournal{rows: replayed})
-			old = newSyncRedoGuard(&syncJournal{rows: oldRows})
-			compareCleanupState(t, fast, old)
+			clear(old)
+			for _, row := range oldRows {
+				for _, w := range row.Work {
+					for _, k := range w.Keys {
+						old[k] = append(old[k], w.IDs...)
+					}
+				}
+			}
+			for k, ranges := range old {
+				old[k] = redoNormalize(ranges)
+			}
+			compareCleanupState(t, &fast.seen, old)
 			// Keep the randomized replay fixture bounded without losing state.
 			fastRows, oldRows = nil, nil
-			for k, r := range fast.seen {
+			for k, r := range fast.seen.snapshot() {
 				w := syncRedoWork{Keys: []uint64{k}, IDs: append([]syncRedoRange(nil), r...)}
 				fastRows = append(fastRows, syncRow{Kind: "verified", Work: []syncRedoWork{w}})
 				oldRows = append(oldRows, syncRow{Kind: "verified", Work: []syncRedoWork{w}})
@@ -259,9 +280,7 @@ func TestRedoCleanupInvalidatesOlderScopes(t *testing.T) {
 		t.Fatal("dirty receipt survived", work)
 	}
 	want := map[uint64][]syncRedoRange{1: {{0, 0}, {2, 2}}, 2: {{0, 0}, {2, 2}}}
-	if !reflect.DeepEqual(g.seen, want) {
-		t.Fatal("older scopes not invalidated", g.seen)
-	}
+	compareCleanupState(t, &g.seen, want)
 }
 
 func TestRedoCleanupConcurrentBackendCompletion(t *testing.T) {
@@ -290,7 +309,7 @@ func TestRedoCleanupConcurrentBackendCompletion(t *testing.T) {
 	wg.Wait()
 	k := redoKey("verify", "store", 0, 100)
 	for id := int64(0); id < 800; id++ {
-		if got := redoContains(g.seen[k], id); got != (id%2 == 1) {
+		if got := g.seen.contains(k, id); got != (id%2 == 1) {
 			t.Fatalf("ID %d retained=%v", id, got)
 		}
 	}
@@ -305,10 +324,16 @@ func BenchmarkRedoCleanup(b *testing.B) {
 			for _, impl := range []string{"old", "new"} {
 				b.Run(fmt.Sprintf("seen=%d/%s/%s", size, mode, impl), func(b *testing.B) {
 					g := newSyncRedoGuard(&syncJournal{})
+					old := make(map[uint64][]syncRedoRange)
 					for k := range size {
-						g.seen[uint64(k)] = []syncRedoRange{{int64(k) * 128, int64(k)*128 + 99}}
+						span := syncRedoRange{int64(k) * 128, int64(k)*128 + 99}
+						if impl == "old" {
+							old[uint64(k)] = []syncRedoRange{span}
+						} else {
+							g.seen.add(uint64(k), span)
+						}
 					}
-					original := g.seen[0]
+					original := syncRedoRange{0, 99}
 					id := int64(50)
 					if mode == "dirty-miss" {
 						id = int64(size)*128 + 1
@@ -319,18 +344,37 @@ func BenchmarkRedoCleanup(b *testing.B) {
 					if mode != "clean" {
 						row.Short = []string{"name"}
 					}
-					cleanup := (*syncRedoGuard).cleanWork
-					if impl == "old" {
-						cleanup = referenceRedoCleanWork
-					}
+
 					b.ReportAllocs()
 					b.ResetTimer()
 					for range b.N {
-						g.seen[0] = original
-						cleanup(g, ctx, row)
+						if impl == "old" {
+							old[0] = []syncRedoRange{original}
+							referenceRedoCleanWork(old, ctx, row)
+						} else {
+							g.seen.add(0, original)
+							g.cleanWork(ctx, row)
+						}
 					}
 				})
 			}
 		}
 	}
+}
+
+func TestRedoCleanupWideJournalRange(t *testing.T) {
+	t.Parallel()
+	work := syncRedoWork{Keys: []uint64{1}, IDs: []syncRedoRange{{0, math.MaxInt64}}}
+	g := newSyncRedoGuard(&syncJournal{rows: []syncRow{{Work: []syncRedoWork{work}}}})
+	g.seen.add(1, syncRedoRange{redoBlockSize - 1, redoBlockSize + 1})
+	dirty := []int64{0, redoBlockSize - 1, redoBlockSize, math.MaxInt64}
+	g.seen.invalidate(dirty)
+	for _, id := range dirty {
+		if g.seen.contains(1, id) {
+			t.Fatalf("dirty ordinal %d survived", id)
+		}
+	}
+	compareCleanupState(t, &g.seen, map[uint64][]syncRedoRange{
+		1: {{1, redoBlockSize - 2}, {redoBlockSize + 1, math.MaxInt64 - 1}},
+	})
 }

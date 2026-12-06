@@ -55,7 +55,7 @@ func (r *syncRedoRange) UnmarshalJSON(b []byte) error {
 type syncRedoGuard struct {
 	mu        sync.Mutex
 	j         *syncJournal
-	seen      map[uint64][]syncRedoRange
+	seen      syncRedoHistory
 	imports   map[string][]syncRow
 	importMax map[string][]string
 }
@@ -68,18 +68,19 @@ type syncRedoBatch struct {
 type syncRedoContextKey struct{}
 
 func newSyncRedoGuard(j *syncJournal) *syncRedoGuard {
-	g := &syncRedoGuard{j: j, seen: map[uint64][]syncRedoRange{}, imports: map[string][]syncRow{}, importMax: map[string][]string{}}
+	g := &syncRedoGuard{j: j, imports: map[string][]syncRow{}, importMax: map[string][]string{}}
 	// Replay appends and merges each key in amortized batches. Inserting row by
 	// row moved the whole sorted slice per out-of-order range: quadratic in a
 	// key's disjoint ranges, so a long journal took hours to resume.
+	seen := map[uint64][]syncRedoRange{}
 	merged := map[uint64]int{}
 	for _, row := range j.rows {
 		for _, w := range row.Work {
 			for _, k := range w.Keys {
-				g.seen[k] = append(g.seen[k], w.IDs...)
-				if len(g.seen[k]) >= 2*merged[k]+redoReplayBatch {
-					g.seen[k] = redoNormalize(g.seen[k])
-					merged[k] = len(g.seen[k])
+				seen[k] = append(seen[k], w.IDs...)
+				if len(seen[k]) >= 2*merged[k]+redoReplayBatch {
+					seen[k] = redoNormalize(seen[k])
+					merged[k] = len(seen[k])
 				}
 			}
 		}
@@ -87,8 +88,10 @@ func newSyncRedoGuard(j *syncJournal) *syncRedoGuard {
 			g.imports[row.Source] = append(g.imports[row.Source], row)
 		}
 	}
-	for k, r := range g.seen {
-		g.seen[k] = redoNormalize(r)
+	for k, r := range seen {
+		for _, span := range redoNormalize(r) {
+			g.seen.add(k, span)
+		}
 	}
 	for source := range g.imports {
 		sort.SliceStable(g.imports[source], func(i, j int) bool { return g.imports[source][i].First < g.imports[source][j].First })
@@ -117,9 +120,9 @@ func redoContains(r []syncRedoRange, id int64) bool {
 	return i < len(r) && r[i].First <= id
 }
 func redoMerge(r []syncRedoRange, add syncRedoRange) []syncRedoRange {
-	i := sort.Search(len(r), func(i int) bool { return r[i].Last+1 >= add.First })
+	i := sort.Search(len(r), func(i int) bool { return r[i].Last >= add.First-1 })
 	end := i
-	for end < len(r) && r[end].First <= add.Last+1 {
+	for end < len(r) && r[end].First-1 <= add.Last {
 		add.First = min(add.First, r[end].First)
 		add.Last = max(add.Last, r[end].Last)
 		end++
@@ -144,7 +147,7 @@ func redoNormalize(r []syncRedoRange) []syncRedoRange {
 	sort.Slice(r, func(i, j int) bool { return r[i].First < r[j].First })
 	out := r[:0]
 	for _, x := range r {
-		if n := len(out); n > 0 && x.First <= out[n-1].Last+1 {
+		if n := len(out); n > 0 && x.First-1 <= out[n-1].Last {
 			out[n-1].Last = max(out[n-1].Last, x.Last)
 			continue
 		}
@@ -163,7 +166,7 @@ func redoRuns(ids []int64) []syncRedoRange {
 func (g *syncRedoGuard) remember(w syncRedoWork) {
 	for _, k := range w.Keys {
 		for _, r := range w.IDs {
-			g.seen[k] = redoMerge(g.seen[k], r)
+			g.seen.add(k, r)
 		}
 	}
 }
@@ -189,7 +192,7 @@ func (g *syncRedoGuard) begin(ctx context.Context, phase, store string, names []
 	g.mu.Lock()
 	var repeated int
 	for _, id := range groups[""] {
-		if redoContains(g.seen[k], id) {
+		if g.seen.contains(k, id) {
 			repeated++
 		}
 	}
@@ -503,14 +506,7 @@ func (g *syncRedoGuard) cleanWork(ctx context.Context, row syncRow) []syncRedoWo
 	if len(dirty) > 0 {
 		slices.Sort(dirty)
 		g.mu.Lock()
-		for k, r := range g.seen {
-			next := redoWithout(r, dirty)
-			if len(next) == 0 {
-				delete(g.seen, k)
-			} else if &next[0] != &r[0] {
-				g.seen[k] = next
-			}
-		}
+		g.seen.invalidate(dirty)
 		g.mu.Unlock()
 	}
 	// Receipt subtraction, coalescing and sorting need only the batch lock.
