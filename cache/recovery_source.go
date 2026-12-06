@@ -82,8 +82,8 @@ func (r recoverySourceRefs) each(visit func(*RecoverySource)) {
 	}
 }
 
-// AddCapturedFrom keeps the normal batching clock for an owner already at
-// its live frontier. Capacity is already reserved and its source stays durable;
+// AddCapturedFrom keeps the normal batching clock for current-epoch capture.
+// Capacity is already reserved and its source stays durable;
 // a raw capture source still checks creation quotas before entering the cache.
 func (c *Cache) AddCapturedFrom(p *points.Points, source *RecoverySource) {
 	c.addWithRestore(p, false, true, false, nil, source)

@@ -317,7 +317,19 @@ const (
 )
 
 func (c *Cache) batchWrites(s *cacheSettings) bool {
-	return s.batching() && c.recoveryDrain.Load() == noRecoveryDrain && !s.underPressure(c.approxSize()) && !c.bytePressure(s) && !c.RecoveryBlocked()
+	if !s.batching() || s.underPressure(c.approxSize()) || c.bytePressure(s) {
+		return false
+	}
+	switch c.recoveryDrain.Load() {
+	case finiteRecoveryDrain:
+		return false
+	case captureRecoveryDrain:
+		// Expiring reservation credit is replenished by the sampler. Only
+		// occupancy pressure can be relieved by writing a partial batch now.
+		return !c.recoveryCeilingBlocked()
+	default:
+		return !c.RecoveryBlocked()
+	}
 }
 
 // SetRecoveryDrain drains a finite prefix in metric name order.
@@ -326,7 +338,7 @@ func (c *Cache) SetRecoveryDrain(on bool) {
 }
 
 // SetCaptureDrain drains while startup replay and intake are both active.
-// Favor full writes to make room for replay, while still serving thin writes.
+// Give batches time to fill while replay and intake compete for capacity.
 func (c *Cache) SetCaptureDrain(on bool) {
 	c.setRecoveryDrain(on, captureRecoveryDrain)
 }

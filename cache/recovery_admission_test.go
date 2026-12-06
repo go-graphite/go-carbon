@@ -137,3 +137,33 @@ func TestBlockedRecoveryReleasesBatchEligibility(t *testing.T) {
 		t.Fatal("drain waited for a separate batching threshold")
 	}
 }
+
+func TestCapturePacesThroughReservationExhaustion(t *testing.T) {
+	c := New()
+	c.SetMaxSize(1000)
+	if err := c.SetWriteoutBatching(960, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	c.SetCaptureDrain(true)
+	var stream RecoveryStream
+	c.AddCapturedFrom(points.OnePoint("partial", 1, 1), stream.NextCaptured())
+	c.SetRecoveryMemory(func() (uint64, bool) { return 128 << 20, true })
+	a := c.recoveryAdmission.Load()
+	c.refreshRecoveryMemory(a, time.Now())
+	l := a.limits.Load()
+	if !c.HasRecoveryCapacityBatch(1, l.bytes-l.bytesPerPoint) {
+		t.Fatal("could not reserve the sample window")
+	}
+	if c.HasRecoveryCapacityBatch(1, 0) || !c.RecoveryBlocked() {
+		t.Fatal("fixture did not exhaust the reservation window")
+	}
+	if c.WriteoutReady("partial") || c.WriteoutState().Eligible != 0 {
+		t.Fatal("reservation exhaustion flushed an underfilled batch")
+	}
+	if c.HasRecoveryCapacityBatch(1000, 0) {
+		t.Fatal("fixture did not hit the occupancy ceiling")
+	}
+	if !c.WriteoutReady("partial") || c.WriteoutState().Eligible != 1 {
+		t.Fatal("occupancy ceiling did not open the drain")
+	}
+}

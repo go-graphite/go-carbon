@@ -43,7 +43,13 @@ func TestSegmentTaggedBatchOrder(t *testing.T) {
 				want[canonical] = append(want[canonical], p.Data...)
 				rawWant[name] = append(rawWant[name], p.Data...)
 			}
-			if _, err = w.Append(records, nil); err != nil {
+			var raw []byte
+			count := 0
+			for _, p := range records {
+				raw = p.AppendBinary(raw)
+				count += len(p.Data)
+			}
+			if _, err = w.AppendBinary(raw, count, nil); err != nil {
 				t.Fatal(err)
 			}
 			info, _ := f.Stat()
@@ -54,7 +60,7 @@ func TestSegmentTaggedBatchOrder(t *testing.T) {
 			defer r.Close()
 			got, rawGot := map[string][]points.Point{}, map[string][]points.Point{}
 			for {
-				records, _, _, err := r.Next(info.Size())
+				records, _, _, err := r.NextBorrowed(info.Size())
 				if err == io.EOF {
 					break
 				}

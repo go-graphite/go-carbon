@@ -220,7 +220,7 @@ func (c *Cache) attachPendingRecovery(bundle *recovery.Bundle, namesPrepared boo
 // recovery always has a way to make progress.
 func (c *Cache) HasRecoveryCapacity(count int) bool {
 	allowed := c.hasLegacyRecoveryCapacity(count)
-	c.recordRecoveryAdmission(allowed)
+	c.recordRecoveryAdmission(allowed, true)
 	return allowed
 }
 
