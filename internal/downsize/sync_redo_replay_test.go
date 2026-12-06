@@ -51,9 +51,12 @@ func TestRedoGuardReplayManyDisjointRanges(t *testing.T) {
 	}
 	started := time.Now()
 	g := newSyncRedoGuard(&syncJournal{rows: rows})
-	ranges := g.seen.snapshot()[7]
-	if len(ranges) != n || ranges[0].First != 0 || ranges[n-1].Last != 2*(n-1) {
-		t.Fatal("unexpected union", len(ranges))
+	var count int
+	for _, block := range g.seen.blocks {
+		count += len(block[7])
+	}
+	if count != n || !g.seen.contains(7, 0) || !g.seen.contains(7, 2*(n-1)) {
+		t.Fatal("unexpected union", count)
 	}
 	if elapsed := time.Since(started); elapsed > 5*time.Second {
 		t.Fatalf("replay of %d disjoint ranges took %s", n, elapsed)

@@ -161,9 +161,7 @@ func (c *syncCommand) captureConfig(flags *flag.FlagSet) {
 	if c.config.Flags["changed-since"] == "" {
 		delete(c.config.Flags, "changed-since")
 	}
-	if c.ready.proofOnly {
-		c.config.Flags["carbonapi-url"] = c.ready.carbonAPI
-	} else {
+	if !c.ready.proofOnly {
 		delete(c.config.Flags, "ready-proof-only")
 	}
 }

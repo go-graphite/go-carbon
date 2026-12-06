@@ -89,9 +89,7 @@ func newSyncRedoGuard(j *syncJournal) *syncRedoGuard {
 		}
 	}
 	for k, r := range seen {
-		for _, span := range redoNormalize(r) {
-			g.seen.add(k, span)
-		}
+		g.seen.load(k, redoNormalize(r))
 	}
 	for source := range g.imports {
 		sort.SliceStable(g.imports[source], func(i, j int) bool { return g.imports[source][i].First < g.imports[source][j].First })

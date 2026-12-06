@@ -17,6 +17,20 @@ type syncRedoHistory struct {
 }
 
 func (h *syncRedoHistory) add(key uint64, span syncRedoRange) {
+	h.update(key, span, redoMerge)
+}
+
+// Replay has already normalized the key. Its pieces arrive in order, even
+// after clipping to block boundaries, so no additional merge is needed.
+func (h *syncRedoHistory) load(key uint64, ranges []syncRedoRange) {
+	for _, span := range ranges {
+		h.update(key, span, func(r []syncRedoRange, piece syncRedoRange) []syncRedoRange {
+			return append(r, piece)
+		})
+	}
+}
+
+func (h *syncRedoHistory) update(key uint64, span syncRedoRange, insert func([]syncRedoRange, syncRedoRange) []syncRedoRange) {
 	first, last := span.First/redoBlockSize, span.Last/redoBlockSize
 	// Normal receipts cover at most a verification batch. Keep exceptionally
 	// wide legacy ranges compact even if they span the entire int64 domain.
@@ -24,7 +38,7 @@ func (h *syncRedoHistory) add(key uint64, span syncRedoRange) {
 		if h.wide == nil {
 			h.wide = make(map[uint64][]syncRedoRange)
 		}
-		h.wide[key] = redoMerge(h.wide[key], span)
+		h.wide[key] = insert(h.wide[key], span)
 		return
 	}
 	if h.blocks == nil {
@@ -38,7 +52,7 @@ func (h *syncRedoHistory) add(key uint64, span syncRedoRange) {
 		}
 		start := block * redoBlockSize
 		part := syncRedoRange{max(span.First, start), min(span.Last, start+(redoBlockSize-1))}
-		ranges[key] = redoMerge(ranges[key], part)
+		ranges[key] = insert(ranges[key], part)
 	}
 }
 

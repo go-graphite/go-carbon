@@ -74,6 +74,9 @@ func TestReadyStandaloneMatchesIndependentProof(t *testing.T) {
 					t.Fatalf("want %s, got %+v", tc.verdict, report)
 				}
 				state := report.ProofState
+				if !standalone {
+					report = readReadyReport(t, state)
+				}
 				if standalone {
 					state = o.state
 					resumed, err := parseSyncCommand([]string{"--resume", state, "--streams=2"})

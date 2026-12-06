@@ -230,6 +230,9 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	if c.ready.proofOnly && (c.ready.noReady || c.ready.proofBlock == "" || c.legacyJournal || len(c.ready.gapSelection) > 0) {
 		return c, errors.New("--ready-proof-only requires --ready, --ready-block, directory state and no --gapfill-window")
 	}
+	// The block changes flag-bound fields below. Preserve the actual inputs
+	// so resume can reload the same block and reconstruct that scope.
+	c.captureConfig(flags)
 	if c.ready.proofBlock != "" && !c.ready.noReady {
 		proof, ready, err := loadReadyProof(c.sync, c.ready)
 		if err != nil {
@@ -243,7 +246,6 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 			c.copy.froms = c.sync.from
 		}
 	}
-	c.captureConfig(flags)
 	return c, nil
 }
 

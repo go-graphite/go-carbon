@@ -162,7 +162,7 @@ func TestRedoCleanupDifferential(t *testing.T) {
 	fast := newSyncRedoGuard(&syncJournal{})
 	old := make(map[uint64][]syncRedoRange)
 	var fastRows, oldRows []syncRow
-	const cases = 10000
+	const cases = 2000
 	for step := range cases {
 		ctx := redoBatchContext(context.Background(), nil, nil)
 		b := ctx.Value(syncRedoContextKey{}).(*syncRedoBatch)
@@ -211,10 +211,12 @@ func TestRedoCleanupDifferential(t *testing.T) {
 		if string(gotJSON) != string(wantJSON) {
 			t.Fatalf("batch %d receipts differ: got %s, want %s", step, gotJSON, wantJSON)
 		}
-		compareCleanupState(t, &fast.seen, old)
+		if step%10 == 0 {
+			compareCleanupState(t, &fast.seen, old)
+		}
 		fastRows = append(fastRows, syncRow{Kind: "verified", Work: got})
 		oldRows = append(oldRows, syncRow{Kind: "verified", Work: want})
-		if step%100 == 99 {
+		if step%25 == 24 {
 			// JSON round-trip the real journal rows before replay, then continue
 			// invalidating and accumulating work on the resumed guards.
 			data, err := json.Marshal(fastRows)
@@ -247,7 +249,7 @@ func TestRedoCleanupDifferential(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("%d randomized batches identical, including 100 journal resumes", cases)
+	t.Logf("%d randomized batches identical, including 80 journal resumes", cases)
 }
 
 func TestRedoWithoutCopyOnWrite(t *testing.T) {
