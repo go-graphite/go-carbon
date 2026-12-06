@@ -311,8 +311,11 @@ func (s *syncer) verifyWindows(ctx context.Context, row *syncRow, names []string
 		key := [2]int64{w.From, w.Until}
 		verdict, ok := seen[key]
 		if !ok {
-			// Names a scan of this batch's run proved skip the per-name path.
-			if pending := scanUnproven(ctx, key, names); len(pending) > 0 {
+			pending := names
+			if fenced, _ := ctx.Value(syncFencedScanKey{}).(bool); fenced {
+				pending = s.scanWindowPending(ctx, row.Round, names, w)
+			}
+			if len(pending) > 0 {
 				if err := s.checkWindow(ctx, &verdict, pending, schemas, w); err != nil {
 					return err
 				}
@@ -478,6 +481,7 @@ func (s *syncer) checkWindow(ctx context.Context, row *syncRow, names []string, 
 		if byDigest {
 			switch err := c.err; {
 			case err == nil:
+				compareStart := time.Now()
 				detail = detail[:0:0]
 				for _, n := range subset {
 					if mismatch, coarse := syncDigestMismatch(c.digest[n], targetDigest[n]); mismatch {
@@ -489,6 +493,7 @@ func (s *syncer) checkWindow(ctx context.Context, row *syncRow, names []string, 
 						}
 					}
 				}
+				s.prog.compareNanos.Add(int64(time.Since(compareStart)))
 				s.prog.digests.Add(int64(len(subset)))
 			case errors.Is(err, errSyncNoDigest):
 			case errors.Is(err, errSyncStoreDown):
@@ -1103,7 +1108,7 @@ func (s *syncer) progressLine() {
 	}
 	if s.scan.enabled.Load() {
 		fields["scan_names"], fields["scan_buckets_clean"], fields["scan_buckets_dirty"] = s.scan.names.Load(), s.scan.clean.Load(), s.scan.dirty.Load()
-		fields["scan_drill_down_names"], fields["scan_to_point_path"], fields["scan_calls"] = s.scan.drilled.Load(), s.scan.residual.Load(), s.scan.calls.Load()
+		fields["scan_to_per_name"], fields["scan_calls"] = s.scan.residual.Load(), s.scan.calls.Load()
 		if elapsed > 0 {
 			fields["scan_names_per_second"] = float64(s.scan.names.Load()) / elapsed
 		}

@@ -142,7 +142,6 @@ func runVerifyAudit(ctx context.Context, b *syncLiveBackend, target string, dono
 	}
 	defer j.close()
 	s := &syncer{o: syncOptions{to: target, from: donors, noCopy: true}, b: b, j: j}
-	s.scan.perName = map[[2]int64]bool{}
 	for _, n := range names {
 		s.masks.Store(n, (uint64(1)<<uint(len(donors)))-1)
 	}

@@ -372,17 +372,7 @@ was cancelled is recovered on resume without applying the range twice. Source-pi
 cleanup is best effort with a shared 2s deadline; a stopped run never declares READY.
 Resume with the same state directory after replacing or restarting the client.
 
-Windows are half-open `[FROM, UNTIL)` in Unix seconds. Bucket scans and
-per-name verification both include finite points with `FROM <= timestamp < UNTIL`,
-including a coarse slot spanning `UNTIL`. A frozen horizon fixes these bounds;
-later writes rolling into the edge slot can still dirty it. Bulk windows use
-window mutation fences covering that slot, not the contained-slot history proof.
-Resume refuses journals containing scan receipts from the preview contained-slot
-rule (including completed rounds and `--no-scan-digest`); use a fresh `--state`
-to reverify the full catalog. Window frontier seals also bind this slot rule,
-so READY cannot reuse a preview frontier through its metadata-only resume path.
-Legacy window frontiers are revalidated once. Upgrade every holder before using bucket scans,
-because the preview and corrected stores both advertise `nsum-v1`.
+Windows are half-open `[FROM, UNTIL)` in Unix seconds.
 
 - Full-history copy/fill is enabled by default, including runs with windows. Every
   selected window is verified for every name; additional full histories are sampled
@@ -1110,6 +1100,44 @@ inputs select a named child scope as described under resume above.
 
 A catalogued source name whose native snapshot omits retention metadata is unresolved (for example, pending writer state). Window selection records that name as an unresolved residual and continues copying healthy peers in the batch. Skipped selections are retried on fresh native pins when resuming and again after the missing-name scan. Only a complete window selection, followed by a successful window-only copy when points exist, writes a durable resolution. Original selection and native copy intents stay unchanged. Unresolved source coverage still prevents a successful exit even if another replica or serving-archive verification finds no holes; it is never treated as empty history.
 
+### Bucket digest verification
+
+A window mutation fence brackets each verification batch. Stores that all
+advertise `nsum-v2` can return bucket digests for pending names in that batch.
+A clean bucket needs no per-name read. A dirty bucket uses the existing
+per-name digest and point comparison. A store without `nsum-v2` selects the
+per-name path for the run. `--no-scan-digest` forces that reference path.
+
+Both paths include finite points with `FROM <= timestamp < UNTIL`, including
+a coarse slot whose start lies inside the window and whose end crosses
+`UNTIL`. Writes into that slot can still change its contents. `nsum-v2` also
+binds each point to its serving archive step. Start with a fresh state
+directory if the old journal used a preview scan rule. Matching mutation
+proofs still permit reuse within the same rule.
+
+### Read-only bucket digest proof
+
+`storectl verify --to http://target:4242 --from http://donor:4242 --window FROM:UNTIL --sample-size 1024 --names-out sample.txt`
+compares a fixed name sample using the streaming bucket digest and the existing
+per-name digest/point comparison for names that the scan cannot prove. Use
+`--names sample.txt --no-scan-digest` for the reference run. JSON output reports
+the sorted dirty-name set (names with missing donor points), names/s and the
+scan's clean/dirty bucket counts. Residual names are data in the result; request
+errors, skipped comparisons and absent scan capability fail the command.
+
+This is a one-shot content audit: it does not create mutation scopes, copy,
+repair, quarantine, delete, or establish READY. Use a settled historical window;
+concurrent mutation can invalidate a comparison between two observations.
+Authentication uses `BUCKYD_TOKEN` or an explicit local `--jwt-secret` file.
+Catalog sampling selects the first sorted names of each donor, unions them, and
+keeps at most `--sample-size`; it is a reproducible prefix sample, not random.
+
+Run `tool/storectl/scan-digest-proof.sh --storectl /path/to/storectl --campaign window.json --sample-size 1024 --from FROM --until UNTIL --output /new/local/evidence`
+to freeze the sample, run both paths and fail unless their dirty sets are
+identical. A campaign input filters donors to the target cluster; a window block
+uses its explicit donor list. Explicit bounds override block periods. The output
+directory must be new and retains both results and a SHA-256 of the name sample.
+
 ### Durable discovery and progress snapshots
 
 Run `storectl sync --resume <state-dir>` after SIGINT, a deadline, or a crash.
@@ -1557,26 +1585,3 @@ target$ storectl clone verify -dir /data/clone/v1
 - A store with an incremental-migration binding keeps its recorded source
   path; rewrite that line to the clone's own empty original directory before
   starting a daemon on it.
-
-### Read-only bucket digest proof
-
-`storectl verify --to http://target:4242 --from http://donor:4242 --window FROM:UNTIL --sample-size 1024 --names-out sample.txt`
-compares a fixed name sample using the streaming bucket digest and the existing
-per-name digest/point comparison for names that the scan cannot prove. Use
-`--names sample.txt --no-scan-digest` for the reference run. JSON output reports
-the sorted dirty-name set (names with missing donor points), names/s and the
-scan's clean/dirty bucket counts. Residual names are data in the result; request
-errors, skipped comparisons and absent scan capability fail the command.
-
-This is a one-shot content audit: it does not create mutation scopes, copy,
-repair, quarantine, delete, or establish READY. Use a settled historical window;
-concurrent mutation can invalidate a comparison between two observations.
-Authentication uses `BUCKYD_TOKEN` or an explicit local `--jwt-secret` file.
-Catalog sampling selects the first sorted names of each donor, unions them, and
-keeps at most `--sample-size`; it is a reproducible prefix sample, not random.
-
-Run `tool/storectl/scan-digest-proof.sh --storectl /path/to/storectl --campaign window.json --sample-size 1024 --from FROM --until UNTIL --output /new/local/evidence`
-to freeze the sample, run both paths and fail unless their dirty sets are
-identical. A campaign input filters donors to the target cluster; a window block
-uses its explicit donor list. Explicit bounds override block periods. The output
-directory must be new and retains both results and a SHA-256 of the name sample.

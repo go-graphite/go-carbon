@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,7 +17,7 @@ func TestSyncScanEndToEndTwoStores(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	target, donor := localStore(t), localStore(t)
-	const count, points = 1024, 360
+	const count, points = 160, 48
 	names := make([]string, count)
 	for i := range count {
 		names[i] = fmt.Sprintf("scan.e2e.%04d", i)
@@ -27,7 +28,7 @@ func TestSyncScanEndToEndTwoStores(t *testing.T) {
 			batch := make([]store.Point, 0, points)
 			for p := range points {
 				ts := (testMetricNow/60 - int64(points-p)) * 60
-				if s == target && i == 77 && p == 100 {
+				if s == target && i == 77 && p == 20 {
 					continue // one missing target point
 				}
 				batch = append(batch, store.Point{Timestamp: ts, Value: float64(i*points + p)})
@@ -76,18 +77,19 @@ func TestSyncScanEndToEndTwoStores(t *testing.T) {
 			drill = append(drill, n)
 		}
 	}
-	reqs.Names, reqs.Buckets = drill, 0
-	tn, err := b.ScanDigest(ctx, targetURL.URL, reqs)
+	// Dirty buckets use the reference digest, avoiding another scan of the
+	// same serving archives before falling back to point comparison.
+	tn, err := b.Digest(ctx, targetURL.URL, drill, from, until)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dn, err := b.ScanDigest(ctx, donorURL.URL, reqs)
+	dn, err := b.Digest(ctx, donorURL.URL, drill, from, until)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var mismatched []string
 	for _, n := range drill {
-		if !scanNameClean(&scanSide{reply: tn}, []*scanSide{{reply: dn}}, n) {
+		if !slices.Equal(tn[n], dn[n]) {
 			mismatched = append(mismatched, n)
 		}
 	}

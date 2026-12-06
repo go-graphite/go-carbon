@@ -72,7 +72,7 @@ func runAuditScript(t *testing.T, target, donor *store.Store, from, until int64,
 			switch r.URL.Path {
 			case "/v1/transfer/status":
 				// Route the read-only carbon protocol adapter to this local server.
-				_ = json.NewEncoder(w).Encode(map[string]any{"ScanDigest": []string{"nsum-v1"}, "ReadOnlySource": true})
+				_ = json.NewEncoder(w).Encode(map[string]any{"ScanDigest": []string{syncScanMode}, "ReadOnlySource": true})
 			case "/v1/transfer/list", "/v1/transfer/scan-digest":
 				service.ServeHTTP(w, r)
 			case "/v1/transfer/digest":

@@ -336,16 +336,7 @@ func observationProof(names []string, ids []int64, stamps []syncProof) string {
 func (s *syncer) verifyFrontierBatch(ctx context.Context, round int, names []string, ids []int64, prior syncRow) (syncRow, error) {
 	var donorBefore []syncProof
 	var targetInfo map[string][]syncArchive
-	var before []syncProof
-	var v2 bool
-	var err error
-	if pre := preStampsFor(ctx, names); pre != nil {
-		// Fences read before the run's scan: the bracket covers the scan.
-		before, v2, donorBefore, targetInfo = pre.before, pre.v2, pre.donors, pre.info
-		ctx = withScanClean(ctx, pre.clean)
-	} else {
-		before, v2, err = s.proofStampsMetadata(ctx, names, &donorBefore, &targetInfo)
-	}
+	before, v2, err := s.proofStampsMetadata(ctx, names, &donorBefore, &targetInfo)
 	if !v2 {
 		donorBefore = nil
 	}
@@ -448,6 +439,11 @@ func (s *syncer) verifyFrontierBatch(ctx context.Context, round int, names []str
 				}
 			}
 			event("sync_verification_reopened", map[string]any{"round": round, "reason": reason, "names": len(selected), "first": selected[0], "last": selected[len(selected)-1], "windows": s.o.windows, "full_history": !s.windowOnly()})
+		}
+		if s.scan.enabled.Load() {
+			// Only comparisons inside this before/after fence may use scan
+			// evidence. Reused names never reach the scan.
+			ctx = context.WithValue(ctx, syncFencedScanKey{}, true)
 		}
 		row, err = s.verifyBatch(ctx, round, selected)
 		if err != nil {
