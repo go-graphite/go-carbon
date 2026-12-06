@@ -1,8 +1,10 @@
 package v2dict
 
 import (
+	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -98,4 +100,64 @@ func TestDictNames(t *testing.T) {
 	}
 	defer d.Close()
 	check("reopen")
+}
+
+// Each scope occupies exactly one compact block, so a decode counts a
+// scope visit by the dictionary path used before discovery is published.
+func TestDictFindPrefixScopeWork(t *testing.T) {
+	d, err := Open(t.TempDir(), Options{Shards: 4, NoMerge: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	const scopes = 64
+	var batch []NewName
+	for shard := range scopes {
+		namespace := "z"
+		if shard == 7 || shard == 61 {
+			namespace = "a"
+		}
+		for i := range blockEntries {
+			batch = append(batch, NewName{
+				Group: "placement", VShard: uint16(shard),
+				Name: fmt.Sprintf("%s.%02d.%02d", namespace, i, shard),
+			})
+		}
+	}
+	if err := d.AppendBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	d.Merge()
+	var visited atomic.Int32
+	testHook = func(point string) error {
+		if point == "block-decode" {
+			visited.Add(1)
+		}
+		return nil
+	}
+	defer func() { testHook = nil }()
+	for _, tc := range []struct {
+		glob, prefix  string
+		scopes, names int
+	}{
+		{"a/00/*", "a.00.", 2, 2},
+		{"0/*", "0.", 0, 0},
+		{"*", "", scopes, len(batch)},
+	} {
+		visited.Store(0)
+		live, deleted := d.Names(4, []byte(tc.prefix))
+		names := 0
+		for _, scope := range live {
+			names += len(scope)
+		}
+		if names != tc.names || len(deleted) != 0 {
+			t.Errorf("%s: %d live, %d deleted, want %d live", tc.glob, names, len(deleted), tc.names)
+		}
+		if got := int(visited.Load()); got != tc.scopes {
+			t.Errorf("%s: visited %d scopes, want %d", tc.glob, got, tc.scopes)
+		}
+	}
 }
