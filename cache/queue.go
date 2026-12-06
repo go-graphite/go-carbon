@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"cmp"
 	"runtime"
 	"slices"
 	"sort"
@@ -173,6 +174,10 @@ func (scan *queueScan) appendRegion(shard *Shard, now time.Time, s *cacheSetting
 			key = int64(p.count())
 		case TimestampOrder:
 			key = p.compact.firstTimestamp()
+		case MetricNameOrder:
+			if scan.richCut != nil {
+				key = int64(p.count())
+			}
 		}
 		q = append(q, queueItem{p.Metric, key})
 		if scan.richCut != nil && p.count() >= restartRichMinPoints {
@@ -270,7 +275,8 @@ func (c *Cache) makeQueuePlan(now time.Time, reserveRich bool) (queuePlan, time.
 	if oldest {
 		writeStrategy = TimestampOrder
 	}
-	if c.recoveryDrain.Load() {
+	drain := c.recoveryDrain.Load()
+	if drain != noRecoveryDrain {
 		// A finite restored prefix has no cross-metric age requirement. Visit
 		// nearby catalog keys together; per-metric order remains unchanged.
 		writeStrategy = MetricNameOrder
@@ -313,7 +319,7 @@ func (c *Cache) makeQueuePlan(now time.Time, reserveRich bool) (queuePlan, time.
 		shardRanges[i].next = index
 
 		var scan queueScan
-		if oldest && reserveRich {
+		if reserveRich && (oldest || drain == captureRecoveryDrain) {
 			scan.richCut = &richCut
 		}
 		for {
@@ -361,7 +367,16 @@ func (c *Cache) makeQueuePlan(now time.Time, reserveRich bool) (queuePlan, time.
 	case MetricNameOrder:
 		// Shared catalog and block keys benefit from nearby metric names.
 		// All shard locks are released before this optional ordering work.
-		sort.Slice(q, func(i, j int) bool { return q[i].metric < q[j].metric })
+		ordinary, rich := q[richCut:], q[:richCut]
+		slices.SortFunc(ordinary, func(a, b queueItem) int { return cmp.Compare(a.metric, b.metric) })
+		// A capture drain replenishes the queue as it runs. Spend its rich
+		// turns on the largest ready writes to release replay capacity.
+		slices.SortFunc(rich, func(a, b queueItem) int {
+			if a.orderKey != b.orderKey {
+				return cmp.Compare(b.orderKey, a.orderKey)
+			}
+			return cmp.Compare(a.metric, b.metric)
+		})
 	}
 
 	if len(q) == 0 {
@@ -369,7 +384,7 @@ func (c *Cache) makeQueuePlan(now time.Time, reserveRich bool) (queuePlan, time.
 		return queuePlan{}, next
 	}
 
-	var plan queuePlan
+	plan := queuePlan{richFirst: drain == captureRecoveryDrain}
 	if writeStrategy == Noop {
 		ch := make(chan string, len(q))
 		// Adjacent entries used to share one cache lock, concentrating the

@@ -10,8 +10,9 @@ import (
 
 // Both lanes are finite snapshots and can share names with a later plan.
 type queuePlan struct {
-	ordinary chan string
-	rich     chan string
+	ordinary  chan string
+	rich      chan string
+	richFirst bool
 }
 
 func (p queuePlan) len() int { return len(p.ordinary) + len(p.rich) }
@@ -237,17 +238,25 @@ func (q *WriteoutQueue) takeReady(queue, retained queuePlan) string {
 	if hasRich || len(retained.ordinary) != 0 {
 		turn = q.turn.Add(1)
 	}
-	if hasRich && turn%restartRichEvery == 0 {
-		if metric := q.takeReadyLane(queue.rich, retained.rich, turn/restartRichEvery, restartRichMinPoints); metric != "" {
+	richTurn, ordinaryTurn := turn/restartRichEvery, turn
+	preferRich := turn%restartRichEvery == 0
+	if hasRich && queue.richFirst {
+		// Capture needs more points per write even while thin work remains.
+		// Alternate the preferred snapshot on the reserved ordinary turns.
+		preferRich = !preferRich
+		richTurn, ordinaryTurn = turn, turn/restartRichEvery
+	}
+	if hasRich && preferRich {
+		if metric := q.takeReadyLane(queue.rich, retained.rich, richTurn, restartRichMinPoints); metric != "" {
 			return metric
 		}
 		hasRich = false // Both rich snapshots were exhausted.
 	}
-	if metric := q.takeReadyLane(queue.ordinary, retained.ordinary, turn, 0); metric != "" {
+	if metric := q.takeReadyLane(queue.ordinary, retained.ordinary, ordinaryTurn, 0); metric != "" {
 		return metric
 	}
 	if hasRich {
-		return q.takeReadyLane(queue.rich, retained.rich, turn/restartRichEvery, restartRichMinPoints)
+		return q.takeReadyLane(queue.rich, retained.rich, richTurn, restartRichMinPoints)
 	}
 	return ""
 }

@@ -310,16 +310,32 @@ func (c *Cache) recovering(s *cacheSettings) bool {
 	return recovery
 }
 
+const (
+	noRecoveryDrain uint32 = iota
+	finiteRecoveryDrain
+	captureRecoveryDrain
+)
+
 func (c *Cache) batchWrites(s *cacheSettings) bool {
-	return s.batching() && !c.recoveryDrain.Load() && !s.underPressure(c.approxSize()) && !c.bytePressure(s) && !c.RecoveryBlocked()
+	return s.batching() && c.recoveryDrain.Load() == noRecoveryDrain && !s.underPressure(c.approxSize()) && !c.bytePressure(s) && !c.RecoveryBlocked()
 }
 
-// SetRecoveryDrain requests completion of a finite recovery prefix instead of
-// steady-state buffering. The startup owner serializes its restore and capture
-// phases and clears the request once their durability gate opens. Rate tokens
-// and restart CPU admission still bound persistence; point order is unchanged.
+// SetRecoveryDrain drains a finite prefix in metric name order.
 func (c *Cache) SetRecoveryDrain(on bool) {
-	if c.recoveryDrain.Swap(on) != on {
+	c.setRecoveryDrain(on, finiteRecoveryDrain)
+}
+
+// SetCaptureDrain drains while startup replay and intake are both active.
+// Favor full writes to make room for replay, while still serving thin writes.
+func (c *Cache) SetCaptureDrain(on bool) {
+	c.setRecoveryDrain(on, captureRecoveryDrain)
+}
+
+func (c *Cache) setRecoveryDrain(on bool, mode uint32) {
+	if !on {
+		mode = noRecoveryDrain
+	}
+	if c.recoveryDrain.Swap(mode) != mode {
 		c.writeoutQueue.notifyAt(time.Now())
 	}
 }

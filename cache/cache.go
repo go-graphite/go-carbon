@@ -61,7 +61,7 @@ type Cache struct {
 	recoveryAdmission    atomic.Pointer[recoveryAdmission]
 	recoveryBlockedUntil atomic.Int64
 	recoveryRejections   atomic.Uint64
-	recoveryDrain        atomic.Bool
+	recoveryDrain        atomic.Uint32
 
 	writeoutEpoch   time.Time
 	writeoutStateMu sync.Mutex

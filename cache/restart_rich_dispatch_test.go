@@ -35,25 +35,32 @@ func restartFixturePoints(name string, count int, first time.Time, timestamp int
 // Live arrivals use the ordinary cache entry point after the real restore.
 func restartFixture(t *testing.T, thin, full int, oldestOnly bool) *Cache {
 	t.Helper()
+	return restartFixtureWithCheckpoint(t, oldestOnly, func(write func(*points.Points) error) {
+		old := time.Now().Add(-20 * time.Minute)
+		for i := range thin + full {
+			name, count := fmt.Sprintf("thin.%04d", i), 13
+			if i >= thin {
+				name, count = fmt.Sprintf("saved-full.%04d", i-thin), restartFixtureFullPoints
+			}
+			if err := write(restartFixturePoints(name, count, old, 60)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := write(restartFixturePoints("new.0", 1, old, 60)); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func restartFixtureWithCheckpoint(t *testing.T, oldestOnly bool, save func(func(*points.Points) error)) *Cache {
+	t.Helper()
 	dir, root := t.TempDir(), t.TempDir()
 	builder := recovery.NewBuilder(func(name string) bool { return name != "new.0" })
 	dump, err := recovery.NewWriterFormat(filepath.Join(dir, "cache-compact.1.2.bin"), 0, 64<<10, builder, recovery.FormatCompact)
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := time.Now().Add(-20 * time.Minute)
-	for i := range thin + full {
-		name, count := fmt.Sprintf("thin.%04d", i), 13
-		if i >= thin {
-			name, count = fmt.Sprintf("saved-full.%04d", i-thin), restartFixtureFullPoints
-		}
-		if err := dump.WritePoints(restartFixturePoints(name, count, old, 60)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := dump.WritePoints(restartFixturePoints("new.0", 1, old, 60)); err != nil {
-		t.Fatal(err)
-	}
+	save(dump.WritePoints)
 	cacheFile, err := dump.Close()
 	if err != nil {
 		t.Fatal(err)
