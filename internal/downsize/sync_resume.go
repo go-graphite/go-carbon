@@ -67,6 +67,11 @@ func (c *syncCommand) restoreConfig(flags *flag.FlagSet, resume string) error {
 		case "no-release-proofs", "target-health", "target-health-high", "target-health-low", "max-rounds", "rescan-all", "timeout", "streams", "copy-engine", "rate", "cache-threshold", "ready", "carbonapi-url", "period", "gap-ledger-complete", "ready-block", "gapfill-window", "source", "from", "to", "ring", "window", "names":
 			overrides[name] = flags.Lookup(name).Value.String()
 		default:
+			// A service can add --resume to its original ExecStart. A repeated
+			// fixed flag is an assertion, not a configuration override.
+			if value, ok := saved.Flags[name]; ok && value == flags.Lookup(name).Value.String() {
+				continue
+			}
 			return fmt.Errorf("--resume uses saved configuration: --%s cannot change scope or configuration; operational and READY inputs may override it; donor/target/ring/names/window changes select a preserved child scope", name)
 		}
 	}

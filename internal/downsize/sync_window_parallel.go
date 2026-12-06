@@ -101,13 +101,17 @@ func (b *syncLiveBackend) executeWindowRange(ctx context.Context, c *nativeContr
 		}
 		c.stateMu.Unlock()
 		var err error
-		if t.Native != nil && !t.Native.Intent && !t.Native.complete() {
+		if t.Native != nil && !t.Native.Intent {
+			selection := t.Native.windowDeferredSelection(names)
+			if selection == nil {
+				return nil
+			}
 			// The scan's borrowed pin can predate a source flush. Own a fresh
 			// pin for this attempt without closing any concurrent borrower's pin.
 			err = func() error {
 				next := &nativeController{mover: c.mover, committedWindow: c.committedWindow, sessions: map[string]*nativeRemoteSession{}}
 				defer next.release()
-				return next.executeDeferred(ctx, t, names)
+				return next.executeDeferred(ctx, t, names, selection)
 			}()
 		} else {
 			err = c.executeRange(ctx, t, names)
@@ -122,7 +126,7 @@ func (b *syncLiveBackend) executeWindowRange(ctx context.Context, c *nativeContr
 			}
 			exhausted := transfers >= max(1, b.o.copyAttempts) || time.Now().After(deadline)
 			reportWindowDeferred(t, names, transfers, exhausted)
-			if exhausted {
+			if exhausted || t.Native.windowDeferredSelection(names) == nil {
 				// The caller retains these exact names in Failed. A durable HTTP
 				// acknowledgement never completes an uncopied ordinal.
 				return nil

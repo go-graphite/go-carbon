@@ -1043,7 +1043,7 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 		}
 		// This is cumulative proof of this exact scope, including sparse repair
 		// rounds. A later window import invalidates only its named members.
-		if s.windowOnly() {
+		if s.windowOnly() && !s.phaseBeforeResume("verify", journalRound) {
 			dirty := map[string]bool{}
 			for n := range latest {
 				dirty[n] = true

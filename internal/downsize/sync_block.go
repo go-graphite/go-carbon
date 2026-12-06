@@ -3,9 +3,11 @@ package downsize
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -31,10 +33,15 @@ type syncBlock struct {
 }
 
 func expandSyncBlock(args []string) ([]string, error) {
-	path := ""
+	var path, resume string
 	var rest []string
 	for i := 0; i < len(args); i++ {
 		value := args[i]
+		if value == "--resume" && i+1 < len(args) {
+			resume = args[i+1]
+		} else if v, ok := strings.CutPrefix(value, "--resume="); ok {
+			resume = v
+		}
 		if value == "--block" {
 			if i+1 == len(args) {
 				return nil, fmt.Errorf("--block requires a file")
@@ -78,6 +85,24 @@ func expandSyncBlock(args []string) ([]string, error) {
 		switch key {
 		case "to", "from", "source", "ring", "period", "window", "names", "prefix", "state", "carbonapi-url", "gap-ledger-complete":
 			return nil, fmt.Errorf("--%s cannot override --block scope", key)
+		}
+	}
+	if resume != "" {
+		// With saved configuration, the original descriptor is an assertion.
+		// Use its frozen copy so expanded flags cannot select a new scope.
+		_, err := os.Stat(filepath.Join(resume, "config.json"))
+		if err == nil {
+			savedBlock, err := os.ReadFile(filepath.Join(resume, "config-block"))
+			if err != nil {
+				return nil, fmt.Errorf("--resume cannot verify --block: %w", err)
+			}
+			if !bytes.Equal(data, savedBlock) {
+				return nil, errors.New("--block differs from the saved resume descriptor")
+			}
+			return rest, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
 	}
 	out := []string{"--to", b.Target, "--state", b.State, "--carbonapi-url", b.CarbonAPIURL, "--period", fmt.Sprintf("%d:%d", b.Period.From, b.Period.Until)}
