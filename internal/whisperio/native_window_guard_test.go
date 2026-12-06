@@ -28,7 +28,7 @@ func TestNativeWindowPatchGuardAliases(t *testing.T) {
 		conflict          bool
 	}{
 		{"stale", store.Retention{Step: 10, Count: 10}, 1100, 1200, false},
-		{"newer", store.Retention{Step: 10, Count: 10}, 1300, 1200, true},
+		{"future", store.Retention{Step: 10, Count: 10}, clock().Unix() + 100, 1200, true},
 		{"fourteen-days", store.Retention{Step: 60, Count: 14 * 24 * 60}, old, old + 14*24*60*60, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

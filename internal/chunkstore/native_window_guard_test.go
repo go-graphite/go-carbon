@@ -68,9 +68,9 @@ func TestNativeWindowGuardAliases(t *testing.T) {
 	}
 }
 
-func TestNativeWindowGuardRejectsOutsideRingAliases(t *testing.T) {
+func TestNativeWindowGuardRejectsAmbiguousTarget(t *testing.T) {
 	ctx := context.Background()
-	s := &Store{exactBlocks: true}
+	s := &Store{exactBlocks: true, now: func() time.Time { return time.Unix(1400, 0) }}
 	r := Retention{Step: 10, Count: 10}
 	cfg := MetricConfig{Name: "outside.aliases", Retentions: []Retention{r}, AggregationMethod: Sum}
 	record := func(ts int64) TransferMetric {
@@ -90,6 +90,14 @@ func TestNativeWindowGuardRejectsOutsideRingAliases(t *testing.T) {
 		if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "has ring aliases") {
 			t.Fatal("outside/outside alias guard changed", err)
 		}
+	}
+	// An in-window survivor cell aliases a newer survivor cell as well
+	// as the donor cell. Expiry cannot discard either survivor cell.
+	target = record(1200)
+	target.Keys = append(target.Keys, record(1300).Keys...)
+	_, _, err := s.nativeCombineWindowRecord(ctx, record(1200), target, NativeWindow{From: 1200, Until: 1220})
+	if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "would evict newer out-of-window") {
+		t.Fatal("inside/outside alias guard changed", err)
 	}
 }
 
