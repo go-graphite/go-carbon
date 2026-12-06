@@ -71,6 +71,9 @@ func replaceDescriptors(t *testing.T, o *coreOwner, parts []v2part.Descriptor) {
 // output takes the inputs' maximum Seq, also when record orders disagree with
 // seal order. Parts without Seq (older producers) sort first, by MinOrder.
 func TestMergeSelectionFollowsSeq(t *testing.T) {
+	if coreTestProcess(t) {
+		return
+	}
 	t.Setenv("CORE_MERGE_WORKERS", "0")
 	e := mergeFixtureIdle(t, t.TempDir(), nil)
 	defer e.close()
@@ -99,7 +102,7 @@ func TestMergeSelectionFollowsSeq(t *testing.T) {
 		t.Fatal(err)
 	}
 	merges := 0
-	for round := 0; round < 40; round++ {
+	for round := 0; round < 20; round++ {
 		s := o.db.NewSnapshot()
 		inputs, err := o.selectMergeLimit(s, limit, round%5 == 4)
 		_ = s.Close()

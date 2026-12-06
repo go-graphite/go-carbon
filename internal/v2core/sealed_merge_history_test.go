@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 )
@@ -30,9 +31,12 @@ func TestSealedMergeHistoryDifferential(t *testing.T) {
 				cfg.Producers = 1
 				cfg.Rollups = true
 				cfg.MaxRows = 1024
+				cfg.MaintenanceInterval = time.Hour
 				roots := []string{t.TempDir(), t.TempDir()}
 				engines := make([]*coreEngine, 2)
+				var prior [2]*RollupSnapshot
 				reopen := func(i int) {
+					prior[i] = nil
 					if engines[i] != nil {
 						if err := engines[i].close(); err != nil {
 							t.Fatal(err)
@@ -53,13 +57,14 @@ func TestSealedMergeHistoryDifferential(t *testing.T) {
 				}()
 				compare := func(epoch int64) {
 					snapshots := []*RollupSnapshot{}
-					for _, e := range engines {
+					for i, e := range engines {
 						s := e.owners[0].db.NewSnapshot()
 						defer s.Close()
-						index, err := NewRollupSnapshot(context.Background(), s, nil, nil, nil, 0)
+						index, err := NewRollupSnapshot(context.Background(), s, prior[i], nil, nil, 0)
 						if err != nil {
 							t.Fatal(err)
 						}
+						prior[i] = index
 						snapshots = append(snapshots, index)
 					}
 					want, err := snapshots[0].Records(context.Background(), "history.metric")

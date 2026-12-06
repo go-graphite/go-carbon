@@ -3,6 +3,8 @@ package v2core
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +34,22 @@ type envelopeImage struct {
 type envelopeRun struct {
 	Stages []string
 	Images []envelopeImage
+}
+
+// Keep the full record comparison across processes without emitting a large
+// textual image at every stage. AppendRecord covers the value and order;
+// include coordinates, original sequence and kind-specific fields too.
+func envelopeRecordsDigest(records []sealrollup.Record) [32]byte {
+	encoded := make([]byte, 0, len(records)*(26+4*8+1))
+	for _, r := range records {
+		encoded = sealrollup.AppendRecord(encoded, r)
+		encoded = binary.BigEndian.AppendUint64(encoded, uint64(r.Archive))
+		encoded = binary.BigEndian.AppendUint64(encoded, uint64(r.Slot))
+		encoded = binary.BigEndian.AppendUint64(encoded, r.Sample.Sequence)
+		encoded = binary.BigEndian.AppendUint64(encoded, r.Upto)
+		encoded = append(encoded, byte(r.Kind))
+	}
+	return sha256.Sum256(encoded)
 }
 
 // Engines that store the definition and engines that do not, fed the same
@@ -112,6 +130,7 @@ func writeSlimEnvelopeImages(t *testing.T, full bool) {
 	cfg := coreTestConfig()
 	cfg.Shards, cfg.Producers, cfg.Rollups = 1, 1, true
 	cfg.MaxRows = 1024
+	cfg.SealInterval, cfg.MaintenanceInterval = time.Hour, time.Hour
 	rng := rand.New(rand.NewPCG(7, 11))
 	ladders := []string{"10s:3d", "10s:2d,1m:14d,30m:2y", "1m:30d,1h:1y,1d:10y", "1s:1d,1m:30d,1h:1y,1d:10y", "1s:1h,1m:1d,1h:1y"}
 	xffs := []float32{0, .1, .5, 1}
@@ -140,7 +159,9 @@ func writeSlimEnvelopeImages(t *testing.T, full bool) {
 	var now atomic.Int64 // batch clock
 	var engine *Engine
 	var root string
+	reader := testRollupReader{cache: testBlockCache(t)}
 	open := func(expire func(RollupPolicy, RollupMetadata, time.Time) bool) {
+		reader.reset()
 		if engine != nil {
 			if err := engine.Close(); err != nil {
 				t.Fatal(err)
@@ -198,16 +219,13 @@ func writeSlimEnvelopeImages(t *testing.T, full bool) {
 			t.Fatal(err)
 		}
 		if err = scanRollups(pin, nil, func(p RollupPolicy, m RollupMetadata, rs []sealrollup.Record) error {
-			out.Scanned = append(out.Scanned, fmt.Sprintf("%+v %+v %q %+v", p, m, m.Policy, rs))
+			out.Scanned = append(out.Scanned, fmt.Sprintf("%+v %+v %q %x", p, m, m.Policy, envelopeRecordsDigest(rs)))
 			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
 		slices.Sort(out.Scanned)
-		index, err := NewRollupSnapshot(ctx, pin, nil, nil, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
+		index := reader.index(t, pin, engine.owners[0])
 		index.Metadata(func(name string, p RollupPolicy, m RollupMetadata) {
 			out.Snapshot = append(out.Snapshot, fmt.Sprintf("meta %q %+v %+v %q", name, p, m, m.Policy))
 		})
@@ -229,7 +247,7 @@ func writeSlimEnvelopeImages(t *testing.T, full bool) {
 					}
 					return int(a.Slot - b.Slot)
 				})
-				lookups[i] = fmt.Sprintf("lookup %q %v %+v %+v %q %+v", m.name, ok, p, meta, meta.Policy, rs)
+				lookups[i] = fmt.Sprintf("lookup %q %v %+v %+v %q %x", m.name, ok, p, meta, meta.Policy, envelopeRecordsDigest(rs))
 			})
 		}
 		wg.Wait()
@@ -257,7 +275,10 @@ func writeSlimEnvelopeImages(t *testing.T, full bool) {
 		now.Store(1794700800)
 		rng := rand.New(rand.NewPCG(3, 5))
 		open(nil)
-		defer func() { _ = engine.Close(); engine = nil }()
+		defer func() {
+			reader.reset()
+			_ = engine.Close()
+		}()
 		snap := func(stage string) {
 			stages, images = append(stages, stage), append(images, image())
 		}

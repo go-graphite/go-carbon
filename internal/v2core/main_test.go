@@ -192,15 +192,16 @@ func TestPrepareAndRun(t *testing.T) {
 	if e != nil || c.Points != 10 {
 		t.Fatalf("%+v %v", c, e)
 	}
-	if e = runLayout(fixture, filepath.Join(dir, "out"), 16, 1, 64, 4, "", false); e != nil {
+	const shards = 8 // Five metrics exercise both populated and empty owners.
+	if e = runLayout(fixture, filepath.Join(dir, "out"), shards, 1, 64, 1, "", false); e != nil {
 		t.Fatal(e)
 	}
-	if e = runLayout(fixture, filepath.Join(dir, "out-private"), 16, 1, 64, 4, "1", true); e != nil {
+	if e = runLayout(fixture, filepath.Join(dir, "out-private"), shards, 1, 64, 1, "1", true); e != nil {
 		t.Fatal(e)
 	}
 	var recovered []row
-	for owner := range 16 {
-		db, err := pebble.Open(filepath.Join(dir, "out-private", fmt.Sprintf("db-%03d", owner)), &pebble.Options{})
+	for owner := range shards {
+		db, err := pebble.Open(filepath.Join(dir, "out-private", fmt.Sprintf("db-%03d", owner)), &pebble.Options{ReadOnly: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -209,7 +210,7 @@ func TestPrepareAndRun(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, r := range rs {
-			if r.ID%16 != uint64(owner) {
+			if r.ID%shards != uint64(owner) {
 				t.Fatal("wrong owner")
 			}
 		}

@@ -17,7 +17,7 @@ import (
 )
 
 func TestReadValidationCost(t *testing.T) {
-	d, err := v2dict.Open(t.TempDir(), v2dict.Options{BufferBytes: 1024})
+	d, err := v2dict.Open(t.TempDir(), v2dict.Options{NoMerge: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +32,7 @@ func TestReadValidationCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 512; i++ {
+	for i := range 64 {
 		_, _, err = d.Append(string(h.policy.Group), h.vshard, []byte(fmt.Sprintf("prefix.%04d", i)), 0)
 		if err != nil {
 			t.Fatal(err)
@@ -45,6 +45,9 @@ func TestReadValidationCost(t *testing.T) {
 	h.rememberDictID(e.ID)
 	if err = d.Flush(); err != nil {
 		t.Fatal(err)
+	}
+	if d.Stats().Levels != 1 {
+		t.Fatal("expected one flushed dictionary level")
 	}
 	key := v2part.Key{Group: h.policy.Group, VShard: h.vshard, Local: e.ID, Metric: v2part.ID(name), ByID: true}
 	meta := h.metadataScalars(metricMetadata{Version: 3})

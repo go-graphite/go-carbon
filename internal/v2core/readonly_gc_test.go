@@ -37,7 +37,11 @@ func TestReadOnlyRetiredPartsSurviveIdleGC(t *testing.T) {
 	}
 	g = e.owners[0].gc
 	gcAdvance(g)
-	time.Sleep(2100 * time.Millisecond) // cross two real maintenance ticks
+	select {
+	case <-e.gcDone:
+	case <-time.After(5 * time.Second):
+		t.Error("read-only engine kept a GC worker running")
+	}
 	closeErr := e.Close()
 	if closeErr != nil {
 		t.Errorf("read-only close after grace: %v", closeErr)

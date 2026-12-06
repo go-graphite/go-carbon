@@ -15,17 +15,10 @@ import (
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 )
 
-// This fixture deliberately uses only pre-history-cache APIs so it can also run
-// against an overlay of the unchanged reducer runtime.
-func TestClosedHistoryLogicalDifferential(t *testing.T) {
-	if coreTestProcess(t) {
-		return
-	}
-	closedHistoryLogicalDifferential(t)
-}
-
 // The eager reducer checks each epoch; the original fixed hashes independently
 // guard resolved timestamps and floating-point bits across restart cuts.
+// Both key-kind cases use the same pre-history-cache APIs so the fixture can
+// also run against an overlay of the unchanged reducer runtime.
 func closedHistoryLogicalDifferential(t *testing.T) {
 	t.Helper()
 	t.Setenv("CORE_MERGE_WORKERS", "0")
@@ -41,6 +34,7 @@ func closedHistoryLogicalDifferential(t *testing.T) {
 				cfg.Producers = 1
 				cfg.Rollups = true
 				cfg.MaxRows = 1024
+				cfg.SealInterval, cfg.MaintenanceInterval = time.Hour, time.Hour
 
 				root := t.TempDir()
 				e, err := Open(root, cfg, Hooks{Now: func() time.Time { return time.Unix(1, 0) }})
@@ -75,6 +69,7 @@ func closedHistoryLogicalDifferential(t *testing.T) {
 				put := func(v uint64) { binary.LittleEndian.PutUint64(scratch[:], v); h.Write(scratch[:]) }
 				now := int64(1794700800)
 				var order uint64
+				var prior *RollupSnapshot
 				bits := []uint64{0x7ff8000000000042, 1 << 63, 0, 0x7ff0000000000000, 0xfff0000000000000, 1, math.Float64bits(7)}
 				for epoch := int64(0); epoch < 40; epoch++ {
 					now += 600
@@ -92,10 +87,11 @@ func closedHistoryLogicalDifferential(t *testing.T) {
 					}
 					orderProofObserve(t, t.Name(), e)
 					snap := e.DBs()[0].NewSnapshot()
-					index, err := NewRollupSnapshot(context.Background(), snap, nil, nil, nil, 0)
+					index, err := NewRollupSnapshot(context.Background(), snap, prior, nil, nil, 0)
 					if err != nil {
 						t.Fatal(err)
 					}
+					prior = index
 					rs, err := index.Records(context.Background(), "history.metric")
 					if err != nil {
 						t.Fatal(err)
@@ -151,6 +147,7 @@ func closedHistoryLogicalDifferential(t *testing.T) {
 					}
 					snap.Close()
 					if epoch == 17 || epoch == 31 {
+						prior = nil
 						if err = e.Close(); err != nil {
 							t.Fatal(err)
 						}

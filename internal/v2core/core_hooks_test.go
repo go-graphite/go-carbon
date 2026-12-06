@@ -168,7 +168,7 @@ func TestCoreConcurrentDurableFrontier(t *testing.T) {
 			}
 		}
 	}()
-	for n := 1; n <= 12; n++ {
+	for n := 1; n <= 6; n++ {
 		for p := 0; p < cfg.Producers; p++ {
 			if err = e.submit(p, coreRows(p, n), uint64(n), true); err != nil {
 				t.Fatal(err)

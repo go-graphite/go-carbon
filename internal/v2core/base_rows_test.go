@@ -44,6 +44,7 @@ func TestOmitBaseRowsRenderDifferential(t *testing.T) {
 	}
 	cfg := adoptConfig()
 	cfg.SealInterval = time.Hour
+	cfg.MaintenanceInterval = time.Hour
 	roots := []string{t.TempDir(), t.TempDir()}
 	open := func(i int, omit bool) *coreEngine {
 		c := cfg
@@ -62,7 +63,8 @@ func TestOmitBaseRowsRenderDifferential(t *testing.T) {
 		}
 	}()
 	values := []uint64{0x7ff8000000000042, 1 << 63, 0, 0x7ff0000000000000, 0xfff0000000000000, math.Float64bits(-3.5)}
-	clock := int64(1801958400 - 2*3600) // 2027-02-01 00:00 UTC minus two hours
+	const monthBoundary int64 = 1801958400 // 2027-02-01 00:00 UTC
+	clock := monthBoundary - 90*60
 	order := uint64(0)
 	write := func(rounds int) {
 		for r := 0; r < rounds; r++ {
@@ -163,7 +165,7 @@ func TestOmitBaseRowsRenderDifferential(t *testing.T) {
 		}
 		return n
 	}
-	write(30)
+	write(sealedMergeFanIn)
 	compare("written")
 	oldRows := raw(0)
 	if oldRows == 0 || raw(1) != 0 {
@@ -176,11 +178,9 @@ func TestOmitBaseRowsRenderDifferential(t *testing.T) {
 	}
 	es = []*coreEngine{open(0, true), open(1, true)}
 	compare("reopened")
-	write(40) // crosses the month boundary
+	clock = monthBoundary // the next seal crosses the month boundary
+	write(sealedMergeFanIn + 2)
 	compare("after restart")
-	if clock <= 1801958400 {
-		t.Fatalf("writes ended at %d, before the month boundary", clock)
-	}
 	if raw(0) != oldRows || raw(1) != 0 {
 		t.Fatalf("raw rows after restart: old %d want %d, omitted %d", raw(0), oldRows, raw(1))
 	}

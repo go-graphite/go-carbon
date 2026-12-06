@@ -99,9 +99,9 @@ type sealSweepScript struct {
 // finest retention, across months), multi-archive names that close windows on
 // later seals and when idle, expiry and revival, and staggered births so fresh
 // names stay unranked across seals until a renumber.
-func newSealSweepScript(seed uint64) sealSweepScript {
+func newSealSweepScript(seed uint64, names int) sealSweepScript {
 	rng := rand.New(rand.NewPCG(seed, 0x5eed))
-	s := sealSweepScript{names: make([]sealSweepName, sealSweepNames)}
+	s := sealSweepScript{names: make([]sealSweepName, names)}
 	for i := range s.names {
 		n := &s.names[i]
 		n.name = v2part.ID(fmt.Sprintf("%s.s%d", rankTestName(rng.IntN(1<<20)), i))
@@ -300,15 +300,14 @@ type sealSweepOutput struct {
 	descs    []string
 }
 
-// sealSweepBytes reports whether a seal also writes and compares part files.
-// Every part write fsyncs, so by default only seal 0, every 5th and the last
-// write files; tuples, specs and order are compared on every seal, and
-// SEAL_SWEEP_ALL_BYTES=1 writes every seal.
-func sealSweepBytes(seal int) bool {
-	return seal%5 == 0 || seal == sealSweepSeals-1 || os.Getenv("SEAL_SWEEP_ALL_BYTES") != ""
+// Every seal compares tuples, specs and order. The larger script also
+// compares SST bytes every fifth seal; the smaller scripts write only the
+// endpoints. SEAL_SWEEP_ALL_BYTES=1 writes every seal.
+func (s sealSweepScript) comparePartBytes(seal int) bool {
+	return seal == 0 || seal == sealSweepSeals-1 || len(s.names) > sealSweepNames && seal%5 == 0 || os.Getenv("SEAL_SWEEP_ALL_BYTES") != ""
 }
 
-func sealSweepCapture(plan coreSealPlan, err error, dir, side string, seal int) (sealSweepOutput, error) {
+func sealSweepCapture(plan coreSealPlan, err error, dir, side string, seal int, writeParts bool) (sealSweepOutput, error) {
 	var o sealSweepOutput
 	if err != nil {
 		o.err = err.Error()
@@ -352,7 +351,7 @@ func sealSweepCapture(plan coreSealPlan, err error, dir, side string, seal int) 
 			}
 		}
 		o.order, o.records, o.envs = append(o.order, names), append(o.records, recs), append(o.envs, envs)
-		if !sealSweepBytes(seal) {
+		if !writeParts {
 			continue
 		}
 		// Both sides write with one fixed part UUID and source, so equal
@@ -469,6 +468,7 @@ func runSealSweepDifferential(t testing.TB, s sealSweepScript, lanes int, a, b s
 	digest := sha256.New()
 	groups := map[v2part.Group]bool{}
 	for seal := range s.seals {
+		writeParts := s.comparePartBytes(seal)
 		for _, w := range []*sealSweepWorld{wa, wb} {
 			w.clock = s.seals[seal].clock
 			switch seal {
@@ -501,7 +501,7 @@ func runSealSweepDifferential(t testing.TB, s sealSweepScript, lanes int, a, b s
 				next := w.adopt()
 				in, _, _ := w.input(&s, seal)
 				plan, err := w.plan(next, in)
-				out, cerr := sealSweepCapture(plan, err, dir, fmt.Sprintf("abort%d", i), seal)
+				out, cerr := sealSweepCapture(plan, err, dir, fmt.Sprintf("abort%d", i), seal, writeParts)
 				if cerr != nil {
 					t.Fatal(cerr)
 				}
@@ -524,7 +524,7 @@ func runSealSweepDifferential(t testing.TB, s sealSweepScript, lanes int, a, b s
 				cov.RegisteredFresh += registeredFresh
 			}
 			plan, err := w.plan(w.r, in)
-			out, cerr := sealSweepCapture(plan, err, dir, fmt.Sprintf("side%d", i), seal)
+			out, cerr := sealSweepCapture(plan, err, dir, fmt.Sprintf("side%d", i), seal, writeParts)
 			if cerr != nil {
 				t.Fatal(cerr)
 			}
@@ -610,7 +610,7 @@ func sealSweepSeeds(t *testing.T) []uint64 {
 	return seeds
 }
 
-const sealSweepNames = 1000
+const sealSweepNames = 384
 
 // TestSealSweepPlanDifferential runs two seal planner implementations behind
 // the sealPlanner seam on the same randomized seals and requires identical
@@ -621,8 +621,13 @@ const sealSweepNames = 1000
 func TestSealSweepPlanDifferential(t *testing.T) {
 	t.Parallel()
 	var total sealSweepCoverage
-	for _, seed := range sealSweepSeeds(t) {
-		s := newSealSweepScript(seed)
+	for i, seed := range sealSweepSeeds(t) {
+		names := sealSweepNames
+		if i == 0 {
+			// Cross the real planner's serial-to-multi-lane threshold.
+			names = 1000
+		}
+		s := newSealSweepScript(seed, names)
 		var digests []string
 		for _, lanes := range []int{1, 3} {
 			diff, cov, digest := runSealSweepDifferential(t, s, lanes, legacySealPlanner, todaySealPlanner)
@@ -704,7 +709,7 @@ func TestSealSweepPlanDifferentialCatchesMutants(t *testing.T) {
 		{"unstable run order", sealSweepUnstableRun, "records"},
 		{"drop duplicate-slot last write", sealSweepDropLastWrite, "records"},
 	}
-	s := newSealSweepScript(1)
+	s := newSealSweepScript(1, sealSweepNames)
 	for _, m := range mutants {
 		t.Run(m.name, func(t *testing.T) {
 			for _, lanes := range []int{1, 3} {

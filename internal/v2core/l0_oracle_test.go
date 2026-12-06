@@ -185,10 +185,8 @@ var errL0OracleKill = errors.New("killed at an L0 fence")
 // renamed), "renamed" (renamed, not yet visible); "stale" kills before
 // publication k+1 right after a seal's commit, before its unlink; "frontier"
 // is the mutation in which the restarted producer continues its order from
-// the seal frontier instead of above the loaded rows. It returns the store's
-// image and the classic image of the surviving applications.
-func (co *l0OracleCorpus) run(t *testing.T, k int, mode string) (got, want l0OracleImage, err error) {
-	dir := t.TempDir()
+// the seal frontier instead of above the loaded rows.
+func (co *l0OracleCorpus) run(t *testing.T, dir string, k int, mode string) (l0OracleImage, error) {
 	open := func() (*coreOwner, []string) {
 		o := &coreOwner{dir: dir}
 		files, next, err := o.openL0()
@@ -198,13 +196,23 @@ func (co *l0OracleCorpus) run(t *testing.T, k int, mode string) (got, want l0Ora
 		o.l0Next = next
 		return o, files
 	}
-	o, _ := open()
-	got, want = l0OracleImage{}, l0OracleImage{}
+	o, initial := open()
+	if len(initial) != 0 {
+		t.Fatalf("%s %s cut%d: fixture has %d initial L0 files", co.name, mode, k, len(initial))
+	}
+	got := l0OracleImage{}
 	var h pendingHead
 	written := 0
 	var head, deferred []string
 	var frontier uint64
 	restarted := false
+	// Earlier publications have already been sealed and unlinked. Rebuild
+	// their logical state, and write only the files that can reach this cut.
+	diskFrom := (k + 1) / 3 * 3
+	if mode == "stale" {
+		diskFrom = max(0, diskFrom-3)
+	}
+	o.l0Next += uint64(diskFrom)
 	seal := func(p int) error {
 		if err := co.reduce(got, h.rawView(co.find).Batches()); err != nil {
 			return err
@@ -232,28 +240,24 @@ func (co *l0OracleCorpus) run(t *testing.T, k int, mode string) (got, want l0Ora
 			}
 			h.add(packet, co.find)
 		}
-		path, err := o.writeL0(h.rawView(nil).Suffix(written))
-		if err != nil {
-			return err
+		// Only the prefix can be recovered from disk at this cut. The
+		// suffix still mutates and seals the replayed head as live input.
+		if !restarted && p >= diskFrom {
+			path, err := o.writeL0(h.rawView(nil).Suffix(written))
+			if err != nil {
+				return err
+			}
+			head, written = append(head, path), h.n
 		}
-		head, written = append(head, path), h.n
 		if p%3 == 2 {
 			return seal(p)
 		}
 		return nil
 	}
-	surviving := func(p int) {
-		for _, packet := range co.pubs[p] {
-			if err := co.reduce(want, packet); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
 	for p := 0; p <= k; p++ {
 		if err := publish(p, 0); err != nil {
 			t.Fatal(err)
 		}
-		surviving(p)
 	}
 	// Kill inside publication k+1's write at the mode's fence.
 	if p := k + 1; p < len(co.pubs) {
@@ -273,9 +277,6 @@ func (co *l0OracleCorpus) run(t *testing.T, k int, mode string) (got, want l0Ora
 				_ = publish(p, 0)
 			}()
 			o.stage = nil
-			if mode == "renamed" {
-				surviving(p)
-			}
 		}
 	}
 	// kill -9: memory is gone; restart loads every file present.
@@ -295,6 +296,11 @@ func (co *l0OracleCorpus) run(t *testing.T, k int, mode string) (got, want l0Ora
 	h = pendingHead{}
 	h.add(kept, co.find)
 	head, written = files, h.n
+	defer func() {
+		if err := unlinkL0(head); err != nil {
+			t.Fatal(err)
+		}
+	}()
 	var shift uint64
 	if mode == "frontier" && k+2 < len(co.pubs) {
 		if first := co.pubs[k+2][0][0].Order; first > frontier+1 {
@@ -303,23 +309,42 @@ func (co *l0OracleCorpus) run(t *testing.T, k int, mode string) (got, want l0Ora
 	}
 	for p := k + 2; p < len(co.pubs); p++ {
 		if err := publish(p, shift); err != nil {
-			return got, want, err
+			return got, err
 		}
-		surviving(p)
 	}
 	if err := co.reduce(got, h.rawView(co.find).Batches()); err != nil {
-		return got, want, err
+		return got, err
 	}
 	if err := unlinkL0(head); err != nil {
 		t.Fatal(err)
 	}
+	head = nil
 	if left, _ := filepath.Glob(filepath.Join(dir, "l0", "*")); len(left) != 0 {
 		t.Fatalf("%s %s cut%d: %d L0 files left after the final seal", co.name, mode, k, len(left))
 	}
-	return got, want, nil
+	return got, nil
+}
+
+// expected computes the classic image for the surviving publications. The
+// renamed cut keeps the whole corpus, and the other cuts omit one publication.
+func (co *l0OracleCorpus) expected(t *testing.T, omitted int) map[uint64]map[[2]int64][2]uint64 {
+	t.Helper()
+	want := l0OracleImage{}
+	for p, packets := range co.pubs {
+		if p == omitted {
+			continue
+		}
+		for _, packet := range packets {
+			if err := co.reduce(want, packet); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return l0OracleLogical(want)
 }
 
 func TestL0PublicationOracle(t *testing.T) {
+	t.Parallel()
 	seeds := uint64(2)
 	if testing.Short() {
 		seeds = 1
@@ -329,10 +354,17 @@ func TestL0PublicationOracle(t *testing.T) {
 	for seed := uint64(1); seed <= seeds; seed++ {
 		for _, shape := range []string{"apps", "tcp", "tcp-split"} {
 			co := newL0OracleCorpus(seed, shape)
+			dir := t.TempDir()
+			all := co.expected(t, -1)
 			for k := -1; k < len(co.pubs)-1; k++ {
+				withoutCut := co.expected(t, k+1)
 				for _, mode := range modes {
-					got, want, err := co.run(t, k, mode)
-					same := err == nil && reflect.DeepEqual(l0OracleLogical(got), l0OracleLogical(want))
+					want := withoutCut
+					if mode == "renamed" {
+						want = all
+					}
+					got, err := co.run(t, dir, k, mode)
+					same := err == nil && reflect.DeepEqual(l0OracleLogical(got), want)
 					r := totals[mode]
 					r[0]++
 					if !same {

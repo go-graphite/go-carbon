@@ -15,7 +15,7 @@ import (
 // explicit Seq, clock changes, packet splits and cold segments between rows.
 func TestSealKeysMatchBatches(t *testing.T) {
 	for _, seed := range []uint64{1, 2, 3} {
-		s := newPendingRowsScript(seed)
+		s := newPendingRowsScript(seed, seed == 1)
 		for _, narrow := range []bool{false, true} {
 			var head pendingHead
 			for pi, packet := range s.packets {
