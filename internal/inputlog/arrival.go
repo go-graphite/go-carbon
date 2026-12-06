@@ -18,7 +18,7 @@ func appendArrivalFrame(dst, ages []byte) []byte {
 	return append(dst, "AGE!"...)
 }
 
-func arrivalFrame(payload []byte) ([]int64, error) {
+func arrivalFrame(payload []byte, scratch []int64) ([]int64, error) {
 	if len(payload) < 20 || string(payload[len(payload)-4:]) != "AGE!" {
 		return nil, nil
 	}
@@ -31,7 +31,10 @@ func arrivalFrame(payload []byte) ([]int64, error) {
 		return nil, errors.New("invalid arrival frame")
 	}
 	raw := payload[start+12 : len(payload)-8]
-	var ages []int64
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	ages := scratch[:0]
 	for len(raw) > 0 {
 		at, k := binary.Varint(raw)
 		if k <= 0 {

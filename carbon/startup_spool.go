@@ -875,7 +875,7 @@ func (s *startupShard) replay(sink *startupSink) {
 	}()
 	var metrics []cache.RecoveryMetric
 	resolver, _ := sink.admission.(interface {
-		ResolveRecoveryMetric([]byte) cache.RecoveryMetric
+		ResolveRecoveryMetricString(string) cache.RecoveryMetric
 	})
 	add := sink.add
 	if sink.liveAdd != nil {
@@ -957,13 +957,13 @@ func (s *startupShard) replay(sink *startupSink) {
 		metrics = metrics[:0]
 		var cost int64
 		for i := range records {
-			name := []byte(records[i].Metric)
+			name := records[i].Metric
 			if resolver != nil && sink.groupedAdd != nil {
-				m := resolver.ResolveRecoveryMetric(name)
+				m := resolver.ResolveRecoveryMetricString(name)
 				metrics = append(metrics, m)
 				cost += m.OverheadBytes()
 			} else {
-				cost += sink.admission.RecoveryMetricBytes(name)
+				cost += sink.admission.RecoveryMetricBytes([]byte(name))
 			}
 		}
 

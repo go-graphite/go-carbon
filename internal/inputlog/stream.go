@@ -120,15 +120,33 @@ func (s *streamEncoder) add(w *streamScratch, e Entry) {
 // lookup returns ref's id in the stream, defining its name if new, and
 // remembers the id in ref.
 func (s *streamEncoder) lookup(w *streamScratch, ref *StreamRef) uint32 {
-	id, ok := s.ids[ref.Metric]
-	if !ok {
-		id = uint32(len(s.ids))
-		s.ids[ref.Metric] = id
-		w.names = binary.AppendUvarint(w.names, uint64(len(ref.Metric)))
-		w.names = append(w.names, ref.Metric...)
-		w.nameEnds = append(w.nameEnds, len(w.names))
-	}
+	id := s.lookupName(w, ref.Metric)
 	ref.state.Store(uint64(s.epoch)<<32 | uint64(id))
+	return id
+}
+
+func (s *streamEncoder) lookupName(w *streamScratch, name string) uint32 {
+	if id, ok := s.ids[name]; ok {
+		return id
+	}
+	return s.define(w, name)
+}
+
+// lookupBytes borrows the capture buffer for the lookup and owns bytes only
+// when this segment first defines the name.
+func (s *streamEncoder) lookupBytes(w *streamScratch, name []byte) uint32 {
+	if id, ok := s.ids[string(name)]; ok {
+		return id
+	}
+	return s.define(w, string(name))
+}
+
+func (s *streamEncoder) define(w *streamScratch, name string) uint32 {
+	id := uint32(len(s.ids))
+	s.ids[name] = id
+	w.names = binary.AppendUvarint(w.names, uint64(len(name)))
+	w.names = append(w.names, name...)
+	w.nameEnds = append(w.nameEnds, len(w.names))
 	return id
 }
 
@@ -264,14 +282,15 @@ var errStream = errors.New("input log frame does not continue its stream")
 
 // streamDecoder is a partition's decoding state for one segment.
 type streamDecoder struct {
-	seq      uint64
-	frames   uint64
-	broken   bool
-	names    []string
-	last     []lastPoint
-	data     []points.Point
-	groups   []group
-	arrivals []int64
+	seq        uint64
+	frames     uint64
+	broken     bool
+	names      []string
+	last       []lastPoint
+	data       []points.Point
+	groups     []group
+	arrivals   []int64
+	ageScratch []int64
 }
 
 // group is a run of rows of one name in a decoded frame.
