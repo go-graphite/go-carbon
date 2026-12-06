@@ -15,7 +15,7 @@ type WriteoutState struct {
 	MaxDelay, MeanDelay, OldestAge time.Duration
 	Pressure, Recovering           bool
 	// Draining requests completion at the automatic ceiling, within restart CPU
-	// admission, while a finite recovery prefix gates startup or direct input.
+	// admission, while recovery or capture is active.
 	Draining bool
 	// RecoveryBlocked is a short lease refreshed by actual denied admissions,
 	// not a second cache-fill threshold. It also covers legacy recovery callers.
@@ -39,12 +39,13 @@ func (c *Cache) writeoutStateAt(now time.Time) WriteoutState {
 	c.writeoutStateMu.Lock()
 	defer c.writeoutStateMu.Unlock()
 	s := c.settings.Load().(*cacheSettings)
+	drain := c.recoveryDrain.Load()
 	state := WriteoutState{
 		MaxPoints: s.maxSize, MaxDelay: s.writeoutMaxDelay,
 		MeanDelay: time.Duration(float64(s.writeoutMaxDelay) * (1 - s.writeoutSpread/2)),
 		Pressure:  c.bytePressure(s), Recovering: c.recovering(s),
 		RecoveryBlocked: c.RecoveryBlocked(),
-		Draining:        c.recoveryDrain.Load(),
+		Draining:        drain != noRecoveryDrain,
 	}
 	if pending := c.pending.Load(); pending != nil {
 		state.Restored = pending.remaining.Load() == 0
@@ -76,7 +77,8 @@ func (c *Cache) writeoutStateAt(now time.Time) WriteoutState {
 		}
 		shard.mu.RUnlock()
 	}
-	if state.RecoveryBlocked || state.Draining {
+	if (drain == captureRecoveryDrain && !c.batchWrites(s)) ||
+		(drain != captureRecoveryDrain && (state.RecoveryBlocked || state.Draining)) {
 		state.Eligible = state.Metrics
 	}
 	return state
