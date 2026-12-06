@@ -111,15 +111,6 @@ func (r *ScanDigestRequest) validate() error {
 	if r.From <= 0 || r.Until <= r.From || r.Until > math.MaxInt32 {
 		return errors.New("scan digest window needs 0 < From < Until (Unix seconds)")
 	}
-	if r.Buckets < 0 || r.Buckets > chunkstore.MaxScanNames {
-		return fmt.Errorf("scan digest needs 0..%d buckets", chunkstore.MaxScanNames)
-	}
-	if r.Workers == 0 {
-		r.Workers = 1
-	}
-	if r.Workers < 0 || r.Workers > scanMaxWorkers() {
-		return fmt.Errorf("scan digest needs 1..%d workers (CPUs/4)", scanMaxWorkers())
-	}
 	if r.BudgetMs < 0 || time.Duration(r.BudgetMs)*time.Millisecond > scanMaxBudget {
 		return fmt.Errorf("scan digest budget needs 0..%d ms", scanMaxBudget.Milliseconds())
 	}
@@ -187,13 +178,27 @@ func (s *Service) scanDigest(w http.ResponseWriter, r *http.Request) {
 	if request.BudgetMs > 0 {
 		budget = time.Duration(request.BudgetMs) * time.Millisecond
 	}
+	workers := request.Workers
+	if workers == 0 {
+		workers = 1
+	}
+	maxWorkers := scanMaxWorkers()
+	if workers < 1 || workers > maxWorkers {
+		writeError(w, fmt.Errorf("scan digest needs 1..%d workers (CPUs/4)", maxWorkers), http.StatusBadRequest)
+		return
+	}
+	bucketCount := request.Buckets
+	if bucketCount < 0 || bucketCount > chunkstore.MaxScanNames {
+		writeError(w, fmt.Errorf("scan digest needs 0..%d buckets", chunkstore.MaxScanNames), http.StatusBadRequest)
+		return
+	}
 	deadline := time.Now().Add(budget)
 	names := request.Names
 	runSize := scanRunNames
 	if s.scanRunNames > 0 {
 		runSize = s.scanRunNames
 	}
-	runSize = max(1, min(runSize, (len(names)+request.Workers-1)/request.Workers))
+	runSize = max(1, min(runSize, (len(names)+workers-1)/workers))
 
 	digest := s.store.NamedSumBatch
 	if request.Mode == ScanDigestStepMode {
@@ -202,8 +207,8 @@ func (s *Service) scanDigest(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
-	runs := make(chan *scanRun, request.Workers)
-	slots := make(chan struct{}, request.Workers)
+	runs := make(chan *scanRun, workers)
+	slots := make(chan struct{}, workers)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -263,10 +268,10 @@ func (s *Service) scanDigest(w http.ResponseWriter, r *http.Request) {
 	var buckets []chunkstore.PointSum
 	var lane2 []uint64
 	var found []int
-	if request.Buckets > 0 {
-		buckets, found = make([]chunkstore.PointSum, request.Buckets), make([]int, request.Buckets)
+	if bucketCount > 0 {
+		buckets, found = make([]chunkstore.PointSum, bucketCount), make([]int, bucketCount)
 		if request.Lane2 {
-			lane2 = make([]uint64, request.Buckets)
+			lane2 = make([]uint64, bucketCount)
 		}
 	}
 	trailer := ScanDigestTrailer{End: true}
@@ -295,7 +300,7 @@ func (s *Service) scanDigest(w http.ResponseWriter, r *http.Request) {
 			if !sum.Found {
 				trailer.Absent++
 			}
-			if request.Buckets == 0 {
+			if bucketCount == 0 {
 				line := ScanDigestName{Name: names[run.lo+i], Found: sum.Found, Sum: hex(sum.Sum), Cnt: sum.Count, Step: sum.Step}
 				if request.Lane2 {
 					line.Sum2 = hex(sum.Sum2)
@@ -308,14 +313,14 @@ func (s *Service) scanDigest(w http.ResponseWriter, r *http.Request) {
 			if !sum.Found {
 				continue
 			}
-			b := sum.Hash % uint64(request.Buckets)
+			b := sum.Hash % uint64(bucketCount)
 			found[b]++
 			buckets[b].Merge(chunkstore.PointSum{Sum: sum.Sum, Count: sum.Count})
 			if lane2 != nil {
 				lane2[b] += sum.Sum2
 			}
 		}
-		if request.Buckets == 0 {
+		if bucketCount == 0 {
 			flush()
 		}
 	}
