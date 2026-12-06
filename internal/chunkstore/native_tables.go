@@ -23,6 +23,7 @@ type NativeSSTReceipt struct {
 type nativeTable struct {
 	writer       *sstable.Writer
 	lower, upper []byte
+	bytes, used  uint64
 }
 type nativeTables struct {
 	store            *Store
@@ -37,6 +38,8 @@ type nativeTables struct {
 	closeErr         error
 	written, checked uint64
 	metadataBytes    int64
+	limits           nativeTableLimits
+	tick             uint64
 }
 
 func nativeDirectory(identity string, first uint64) string {
@@ -47,7 +50,7 @@ func (s *Store) newNativeTables(identity string, first uint64) (*nativeTables, e
 	if err := s.fs.MkdirAll(directory, 0700); err != nil {
 		return nil, err
 	}
-	return &nativeTables{store: s, directory: directory, writers: make(map[string]*nativeTable), namespaces: make(map[string]struct{})}, nil
+	return &nativeTables{store: s, directory: directory, writers: make(map[string]*nativeTable), namespaces: make(map[string]struct{}), limits: s.nativeTableLimits()}, nil
 }
 func (t *nativeTables) add(ctx context.Context, m Metadata, kv RelayoutKV) error {
 	if m.Continuation {
@@ -87,8 +90,12 @@ func (t *nativeTables) add(ctx context.Context, m Metadata, kv RelayoutKV) error
 		if err := t.retainMetadata(1024 + len(t.directory) + 2*len(key)); err != nil {
 			return err
 		}
-		if len(t.writers) == nativeTableWriters {
+		if len(t.writers) >= t.limits.writers && t.limits.closeAll {
 			if err := t.finishWriters(); err != nil {
+				return err
+			}
+		} else if len(t.writers) >= t.limits.writers {
+			if err := t.finishWriter(t.leastRecent()); err != nil {
 				return err
 			}
 		}
@@ -100,7 +107,7 @@ func (t *nativeTables) add(ctx context.Context, m Metadata, kv RelayoutKV) error
 		if err != nil {
 			return err
 		}
-		buffered := &transferWriteFile{File: file, buffer: bufio.NewWriterSize(file, 256<<10)}
+		buffered := &transferWriteFile{File: file, buffer: bufio.NewWriterSize(file, t.limits.buffer)}
 		writer := sstable.NewWriter(objstorageprovider.NewFileWritable(buffered), t.store.pebbleOptions.MakeWriterOptions(numLevels-1, t.store.db.FormatMajorVersion().MaxTableFormat()))
 		table = &nativeTable{writer: writer, lower: bytes.Clone(key)}
 		t.writers[group] = table
@@ -117,10 +124,17 @@ func (t *nativeTables) add(ctx context.Context, m Metadata, kv RelayoutKV) error
 	}
 	table.upper = append(table.upper[:0], key...)
 	size := uint64(len(key) + len(kv.Value))
+	t.tick++
+	table.used = t.tick
+	table.bytes += size
 	t.written += size
 	t.openBytes += size
-	if t.openBytes >= nativeTableBytes {
+	if t.openBytes >= t.limits.openBytes {
 		if err := t.finishWriters(); err != nil {
+			return err
+		}
+	} else if table.bytes >= t.limits.tableBytes {
+		if err := t.finishWriter(group); err != nil {
 			return err
 		}
 	}
@@ -141,24 +155,45 @@ func (t *nativeTables) retainMetadata(size int) error {
 	return nil
 }
 
+// leastRecent returns the open namespace written longest ago. Names arrive in
+// ID order and each name's keys in key order, so a namespace not written
+// recently is the least likely to receive the next keys.
+func (t *nativeTables) leastRecent() string {
+	var group string
+	oldest := ^uint64(0)
+	for namespace, table := range t.writers {
+		if table.used < oldest {
+			group, oldest = namespace, table.used
+		}
+	}
+	return group
+}
+
+// finishWriter closes one table and drops its writer reference. A later key in
+// the same namespace opens a new table above this one's upper bound.
+func (t *nativeTables) finishWriter(namespace string) error {
+	table := t.writers[namespace]
+	err := table.writer.Close()
+	if err == nil {
+		var meta *sstable.WriterMetadata
+		meta, err = table.writer.Metadata()
+		if err == nil {
+			t.completed = append(t.completed, NativeSSTReceipt{Namespace: hex.EncodeToString([]byte(namespace)), Lower: table.lower, Upper: prefixEnd(table.upper), Bytes: meta.Size, Entries: meta.Properties.NumEntries})
+		}
+	}
+	delete(t.writers, namespace)
+	t.openBytes -= table.bytes
+	t.closeErr = errors.Join(t.closeErr, err)
+	return t.closeErr
+}
+
 // Close a bounded group and drop every writer reference: the SST index and
 // filter builders must not retain a range's entire physical history.
 func (t *nativeTables) finishWriters() error {
-	var result error
-	for namespace, table := range t.writers {
-		err := table.writer.Close()
-		result = errors.Join(result, err)
-		if err == nil {
-			meta, err := table.writer.Metadata()
-			result = errors.Join(result, err)
-			if err == nil {
-				t.completed = append(t.completed, NativeSSTReceipt{Namespace: hex.EncodeToString([]byte(namespace)), Lower: table.lower, Upper: prefixEnd(table.upper), Bytes: meta.Size, Entries: meta.Properties.NumEntries})
-			}
-		}
-		delete(t.writers, namespace)
+	for namespace := range t.writers {
+		_ = t.finishWriter(namespace)
 	}
 	t.openBytes = 0
-	t.closeErr = errors.Join(t.closeErr, result)
 	return t.closeErr
 }
 func (t *nativeTables) close() error {

@@ -19,6 +19,9 @@ func TestNativeTablesBoundLargeSyntheticRange(t *testing.T) {
 	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	s.StopBackground()
 	defer closeTestStore(t, s)
+	// Scale the per-table cap so 128 MiB must split; open bytes stay default.
+	s.nativeLimits = defaultNativeTableLimits
+	s.nativeLimits.tableBytes = 8 << 20
 	tables, err := s.newNativeTables(strings.Repeat("a", 64), 1)
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +61,7 @@ func TestNativeTablesBoundLargeSyntheticRange(t *testing.T) {
 		t.Fatalf("entire range retained in %d SSTs", len(receipts))
 	}
 	for _, r := range receipts {
-		if r.Bytes > nativeTableBytes+1<<20 {
+		if r.Bytes > s.nativeLimits.tableBytes+1<<20 {
 			t.Fatalf("unbounded SST: %d bytes", r.Bytes)
 		}
 	}
@@ -104,7 +107,7 @@ func TestNativeBucketReadersAndWritersBoundDeepHistory(t *testing.T) {
 		if err := tables.add(context.Background(), Metadata{ID: 1, Generation: 1, Continuation: true}, kv); err != nil {
 			t.Fatal(err)
 		}
-		if len(tables.writers) > nativeTableWriters {
+		if len(tables.writers) > tables.limits.writers {
 			t.Fatal("bucket writer cache grew", len(tables.writers))
 		}
 	}
@@ -140,6 +143,9 @@ func TestNativeBucketReadersAndWritersBoundDeepHistory(t *testing.T) {
 func TestNativeIngestCancellationBetweenFileGroups(t *testing.T) {
 	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, s)
+	// Nine tables in groups of eight: cancellation lands between two calls.
+	s.nativeLimits = defaultNativeTableLimits
+	s.nativeLimits.ingestFiles = 8
 	tables, err := s.newNativeTables(strings.Repeat("c", 64), 1)
 	if err != nil {
 		t.Fatal(err)

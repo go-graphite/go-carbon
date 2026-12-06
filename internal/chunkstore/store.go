@@ -275,8 +275,10 @@ type Store struct {
 	maintenanceCtx        context.Context
 	maintenanceStop       context.CancelFunc
 
-	nativeExportConcurrency   int
-	nativeImportConcurrency   int
+	nativeExportConcurrency int
+	nativeImportConcurrency int
+	// nativeLimits overrides defaultNativeTableLimits in tests and benchmarks.
+	nativeLimits              nativeTableLimits
 	nativeCombineWorkers      int
 	nativeCombineWorkerMemory int64
 
