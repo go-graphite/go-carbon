@@ -44,7 +44,7 @@ func (c *Cache) writeoutStateAt(now time.Time) WriteoutState {
 		MeanDelay: time.Duration(float64(s.writeoutMaxDelay) * (1 - s.writeoutSpread/2)),
 		Pressure:  c.bytePressure(s), Recovering: c.recovering(s),
 		RecoveryBlocked: c.RecoveryBlocked(),
-		Draining:        c.recoveryDrain.Load(),
+		Draining:        c.recoveryDrain.Load() != noRecoveryDrain,
 	}
 	if pending := c.pending.Load(); pending != nil {
 		state.Restored = pending.remaining.Load() == 0
