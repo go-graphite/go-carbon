@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2dict"
@@ -54,6 +55,10 @@ func TestIDKeyedSealDifferential(t *testing.T) {
 				cfg.MaxRows = 4096
 				roots := []string{t.TempDir(), t.TempDir()}
 				hooks := []coreHooks{{}, {IDKeys: true}}
+				// Age retirement can invalidate an in-flight merge of the short
+				// retention fixture. Keep that clock behind the replay; the
+				// test still reclaims the inputs retired by its explicit merges.
+				beforeReplay := func() time.Time { return time.Unix(1, 0) }
 				engines := make([]*coreEngine, 2)
 				// Every reopen rebuilds owner scalars from durable envelopes.
 				reopen := func(i int) {
@@ -64,6 +69,7 @@ func TestIDKeyedSealDifferential(t *testing.T) {
 					}
 					h := hooks[i]
 					h.Identities = &PolicyCatalog{}
+					h.Now = beforeReplay
 					e, err := openCoreWithHooks(roots[i], cfg, h)
 					if err != nil {
 						t.Fatal(err)
@@ -251,9 +257,11 @@ func TestIDKeyedSealDifferential(t *testing.T) {
 						o := engines[1].owners[0]
 						priorGC := o.gc
 						removedBefore := priorGC.removedParts.Load()
+						partsBefore := idParts()
 						// Full merge: ratio-sized windows need more seals than short policies produce.
-						if changed, err := o.mergeSealedParts(nil, true); err != nil || !changed {
-							t.Fatal("no ID-keyed parts merged ", err)
+						changed, err := o.mergeSealedParts(nil, true)
+						if partsAfter := idParts(); err != nil || !changed || partsAfter >= partsBefore {
+							t.Fatalf("epoch %d: ID-keyed merge changed=%v, parts %d -> %d, err=%v", epoch, changed, partsBefore, partsAfter, err)
 						}
 						compare(epoch)
 						reopen(0)
