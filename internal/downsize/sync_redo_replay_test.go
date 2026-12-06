@@ -31,7 +31,7 @@ func TestRedoGuardReplayMatchesIncrementalMerge(t *testing.T) {
 		rows = append(rows, syncRow{Kind: "verified", Work: []syncRedoWork{w}})
 	}
 	g := newSyncRedoGuard(&syncJournal{rows: rows})
-	if !reflect.DeepEqual(g.seen, want) {
+	if !reflect.DeepEqual(g.seen.snapshot(), want) {
 		t.Fatal("batched replay differs from incremental merge")
 	}
 }
@@ -51,8 +51,12 @@ func TestRedoGuardReplayManyDisjointRanges(t *testing.T) {
 	}
 	started := time.Now()
 	g := newSyncRedoGuard(&syncJournal{rows: rows})
-	if len(g.seen[7]) != n || g.seen[7][0].First != 0 || g.seen[7][n-1].Last != 2*(n-1) {
-		t.Fatal("unexpected union", len(g.seen[7]))
+	var count int
+	for _, block := range g.seen.blocks {
+		count += len(block[7])
+	}
+	if count != n || !g.seen.contains(7, 0) || !g.seen.contains(7, 2*(n-1)) {
+		t.Fatal("unexpected union", count)
 	}
 	if elapsed := time.Since(started); elapsed > 5*time.Second {
 		t.Fatalf("replay of %d disjoint ranges took %s", n, elapsed)

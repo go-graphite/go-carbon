@@ -1415,6 +1415,25 @@ continues to mean incomplete readiness; process, scope and read-back gates still
 apply to every other name. Keep both lists with the unit's saved state; resume
 preserves the exceptions rather than repeatedly attempting their failed work.
 
+### Run a standalone full-history READY proof
+
+Use a fresh state directory after the campaign fills. The READY block supplies
+the complete donor and ownership scope, closed period and gap windows, and
+read-back endpoint. The primary journal records the exhaustive comparison,
+repairs and re-verification of residuals before the final policy and parity
+checks.
+
+```sh
+storectl sync --to http://target.example:4242 --source http://donor.example:4242 \
+  --state ./full-history-proof --ready --ready-proof-only --ready-block ./readiness.json
+```
+
+Include all donors and any required ring or selected names in the block. The
+target URL must match the block. Include all known gaps, enclose them in the
+period and close the ledger before launching. Resume with
+`storectl sync --resume ./full-history-proof`. Read the verdict from that
+directory's `ready.json`.
+
 ### Widen final readiness without changing a saved copy
 
 A legacy copy may have selected one donor or only restart windows. Attach an
