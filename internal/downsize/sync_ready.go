@@ -24,6 +24,7 @@ type syncReadyOptions struct {
 	gapSelection  []string
 	openGaps      []string
 	proofBlock    string
+	proofOnly     bool
 	proofInput    json.RawMessage
 	scope         string
 	noReady       bool
@@ -247,6 +248,12 @@ func runSyncReadyPrepared(ctx context.Context, o *syncOptions, r syncReadyOption
 		event("sync_ready", map[string]any{"verdict": report.Verdict, "reasons": report.Reasons, "path": path, "quarantined": report.Quarantined, "policy_skipped": report.PolicySkipped, "quarantine_path": report.QuarantinePath})
 	}()
 	report.Reasons = nil
+	if r.proofOnly {
+		if reasons := readyPrerequisites(*o, r); len(reasons) > 0 {
+			report.Reasons = reasons
+			return nil
+		}
+	}
 	previous := map[string]readyProcess{}
 	snapshotPath := filepath.Join(o.state, "ready-processes.json")
 	if data, e := os.ReadFile(snapshotPath); e == nil {
@@ -525,6 +532,9 @@ func runSyncReadyPrepared(ctx context.Context, o *syncOptions, r syncReadyOption
 
 func readyPrerequisites(o syncOptions, r syncReadyOptions) []string {
 	var out []string
+	for _, gap := range r.openGaps {
+		out = append(out, "READY gap still open: "+gap)
+	}
 	if o.noVerify {
 		out = append(out, "verification disabled")
 	}
@@ -640,39 +650,18 @@ func readyChecks(ctx context.Context, o syncOptions, r syncReadyOptions, b syncR
 		}
 		return selected
 	}
-	var batch []string
-	checkPolicy := func() error {
-		target, e := b.Policies(ctx, o.to, batch)
-		if e != nil {
-			return e
+	applyPolicy := func(batch readyPolicyBatch) {
+		report.ExpectedAbsent += len(batch.excluded)
+		if len(batch.excluded) > 0 {
+			event("sync_expected_absent", map[string]any{"phase": "ready policy", "names": len(batch.excluded), "reason": "target_expiration"})
 		}
-		var absent []string
-		for _, name := range batch {
-			if _, ok := target[name]; !ok {
-				absent = append(absent, name)
-			}
-		}
-		excluded, e := expectedAbsent(ctx, b, o, absent)
-		if e != nil {
-			return e
-		}
-		report.ExpectedAbsent += len(excluded)
-		if len(excluded) > 0 {
-			event("sync_expected_absent", map[string]any{"phase": "ready policy", "names": len(excluded), "reason": "target_expiration"})
-		}
-		for _, source := range o.from {
-			policies, e := b.Policies(ctx, source, batch)
-			if e != nil {
-				return e
-			}
-			for name, p := range policies {
-				if excluded[name] {
+		for i, source := range o.from {
+			for _, name := range batch.names {
+				p, ok := batch.sources[i][name]
+				if !ok || batch.excluded[name] || (!o.includeShort && readyShort(p.Archives)) {
 					continue
 				}
-				if !o.includeShort && readyShort(p.Archives) {
-					continue
-				}
-				q, ok := target[name]
+				q, ok := batch.target[name]
 				if ok && (o.includeShort || !readyShort(q.Archives)) {
 					cohorts[source] = selectName(cohorts[source], name)
 				}
@@ -684,47 +673,28 @@ func readyChecks(ctx context.Context, o syncOptions, r syncReadyOptions, b syncR
 				}
 			}
 		}
-		for _, name := range batch {
-			p, ok := target[name]
+		for _, name := range batch.names {
+			p, ok := batch.target[name]
 			if !ok || (!o.includeShort && readyShort(p.Archives)) {
 				continue
 			}
 			cohort = selectName(cohort, name)
 		}
-		report.PolicyNames += len(batch)
-		if report.PolicyNames%10000 < len(batch) {
+		report.PolicyNames += len(batch.names)
+		if report.PolicyNames%10000 < len(batch.names) {
 			event("sync_ready_progress", map[string]any{"phase": "ready policy", "names": report.PolicyNames, "policy_mismatches": report.PolicyMismatches})
 		}
-		batch = nil
-		return nil
 	}
 	recheck := map[string]bool{}
 	for _, name := range r.recheck {
 		recheck[name] = true
 	}
-	for scan.Scan() {
-		name, mask, _, e := parseUnionLine(scan.Text())
-		if e != nil {
-			return e
-		}
-		if !scope.ownsSyncName(name, mask) || mask == 0 && o.namesFile == "" || o.issues.excluded(name) || len(recheck) > 0 && !recheck[name] {
-			continue
-		}
-		batch = append(batch, name)
-
-		if len(batch) >= o.batch {
-			if e = checkPolicy(); e != nil {
-				return e
-			}
-		}
-	}
-	if err = scan.Err(); err != nil {
+	err = walkReadyPolicies(ctx, o, b, scan, func(name string, mask uint64) bool {
+		return scope.ownsSyncName(name, mask) && (mask != 0 || o.namesFile != "") &&
+			!o.issues.excluded(name) && (len(recheck) == 0 || recheck[name])
+	}, applyPolicy)
+	if err != nil {
 		return err
-	}
-	if len(batch) > 0 {
-		if err = checkPolicy(); err != nil {
-			return err
-		}
 	}
 	readbackSample := make([]string, 0, len(cohort))
 	selected := map[string]bool{}
