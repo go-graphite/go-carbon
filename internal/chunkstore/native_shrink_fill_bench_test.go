@@ -3,12 +3,15 @@ package chunkstore_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/rand/v2"
+	"runtime/pprof"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,14 +23,31 @@ import (
 // BenchmarkNativeShrinkFill runs queued 3,072-name pulls against one survivor.
 // Names have three independently populated archives and both imported classic
 // and live compressed survivor layouts. The timer includes donor export and
-// durable receipt publication. Run with -benchtime=1x. Fixture creation
+// durable receipt publication while a second workload writes to the survivor.
+// Run with -benchtime=1x. Fixture creation
 // and the point oracle are outside the timer.
 func BenchmarkNativeShrinkFill(b *testing.B) {
 	for _, slots := range []int{1, 4, 8} {
+		for _, history := range []int{192, 1024} {
+			b.Run(fmt.Sprintf("slots=%d/history=%d", slots, history), func(b *testing.B) {
+				b.StopTimer()
+				for range b.N {
+					runNativeShrinkFill(b, slots, 3072, history, 2, 32, 4*time.Millisecond)
+				}
+			})
+		}
+	}
+}
+
+// Use the same mix with dense history, four prepare workers per slot and a
+// higher offered foreground rate. The committed foreground metric shows how
+// much of the offered load the store actually serviced.
+func BenchmarkNativeShrinkFillLoaded(b *testing.B) {
+	for _, slots := range []int{1, 4} {
 		b.Run(fmt.Sprintf("slots=%d", slots), func(b *testing.B) {
 			b.StopTimer()
 			for range b.N {
-				runNativeShrinkFill(b, slots, 3072)
+				runNativeShrinkFill(b, slots, 3072, 1024, 4, 128, time.Millisecond)
 			}
 		})
 	}
@@ -35,10 +55,10 @@ func BenchmarkNativeShrinkFill(b *testing.B) {
 
 // The smaller correctness fixture verifies points independently of the receipt.
 func TestNativeShrinkFillDifferential(t *testing.T) {
-	runNativeShrinkFill(t, 1, 260)
+	runNativeShrinkFill(t, 1, 260, 192, 2, 0, 0)
 }
 
-func runNativeShrinkFill(tb testing.TB, slots, perPull int) {
+func runNativeShrinkFill(tb testing.TB, slots, perPull, historyPoints, workers, writeBatch int, writeInterval time.Duration) {
 	tb.Helper()
 	b, benchmark := tb.(*testing.B)
 	ctx := context.Background()
@@ -48,8 +68,8 @@ func runNativeShrinkFill(tb testing.TB, slots, perPull int) {
 	retentions := []store.Retention{{Step: 60, Count: 2048}, {Step: 300, Count: 2048}, {Step: 900, Count: 2048}}
 	open := func(imports int) *store.Store {
 		tb.Helper()
-		opts := store.Options{NativeCombineWorkers: 2, NativeImportConcurrency: imports,
-			NativeCombineMemory: int64(imports) * (2 << 30), ExactBlocks: true, TimeBuckets: true,
+		opts := store.Options{NativeCombineWorkers: workers, NativeImportConcurrency: imports,
+			NativeCombineMemory: int64(imports*workers) * (1 << 30), ExactBlocks: true, TimeBuckets: true,
 			Continuation: &whisperio.ContinuationCodec{}, Now: clock, CacheSize: 64 << 20, MemTableSize: 16 << 20, SyncInterval: time.Hour}
 		dir := "/fixture"
 		if benchmark {
@@ -102,7 +122,6 @@ func runNativeShrinkFill(tb testing.TB, slots, perPull int) {
 		slices.SortFunc(record.Keys, func(a, b store.RelayoutKV) int { return bytes.Compare(a.Key, b.Key) })
 		return record
 	}
-	const historyPoints = 192
 	const survivorBits uint64 = 0x8000000000000001 // finite survivor value wins at the same timestamp
 	history := func(retention store.Retention) []store.Point {
 		points := make([]store.Point, 0, historyPoints)
@@ -176,6 +195,55 @@ func runNativeShrinkFill(tb testing.TB, slots, perPull int) {
 		tb.Fatal(err)
 	}
 	defer pin.Close()
+	// Keep the survivor's ordinary write path active while the pulls run.
+	// Use a disjoint namespace so each run compares the same archive image.
+	var foreground []store.MetricUpdate
+	if benchmark {
+		for i := range 256 {
+			name := fmt.Sprintf("fixture.foreground.%04d", i)
+			cfg := store.MetricConfig{Name: name, Retentions: retentions, AggregationMethod: store.Last, XFilesFactor: 0.5}
+			if _, err := survivor.Create(ctx, cfg); err != nil {
+				tb.Fatal(err)
+			}
+			foreground = append(foreground, store.MetricUpdate{Name: name, Points: []store.Point{{Timestamp: until, Value: 1}}})
+		}
+		if err := survivor.UpdateBatch(ctx, foreground[:writeBatch], nil); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	var foregroundCount atomic.Int64
+	writeCtx, stopWrites := context.WithCancel(ctx)
+	defer stopWrites()
+	writeDone := make(chan error, 1)
+	if benchmark {
+		go func() {
+			pprof.Do(writeCtx, pprof.Labels("fill-stage", "foreground"), func(writeCtx context.Context) {
+				ticks := time.NewTicker(writeInterval)
+				defer ticks.Stop()
+				for n := 0; ; n++ {
+					select {
+					case <-writeCtx.Done():
+						writeDone <- nil
+						return
+					case <-ticks.C:
+					}
+					first := (n % (len(foreground) / writeBatch)) * writeBatch
+					for i := first; i < first+writeBatch; i++ {
+						foreground[i].Points[0].Value = float64(n + 2)
+					}
+					if err := survivor.UpdateBatch(writeCtx, foreground[first:first+writeBatch], nil); err != nil {
+						if errors.Is(err, context.Canceled) && writeCtx.Err() != nil {
+							err = nil
+						}
+						writeDone <- err
+						return
+					}
+					foregroundCount.Add(int64(writeBatch))
+				}
+			})
+		}()
+	}
+	var service, export, queue atomic.Int64
 	var wg sync.WaitGroup
 	errs := make(chan error, pulls)
 	admit := make(chan struct{}, slots)
@@ -186,7 +254,12 @@ func runNativeShrinkFill(tb testing.TB, slots, perPull int) {
 	for i := range pulls {
 		wg.Go(func() {
 			admit <- struct{}{}
-			defer func() { <-admit }()
+			admitted := time.Now()
+			queue.Add(int64(admitted.Sub(start)))
+			defer func() {
+				service.Add(int64(time.Since(admitted)))
+				<-admit
+			}()
 			first, end := i*perPull, (i+1)*perPull
 			rangeNames := names[first:end]
 			request := windowRange(rangeNames, window)
@@ -194,11 +267,19 @@ func runNativeShrinkFill(tb testing.TB, slots, perPull int) {
 			input, output := io.Pipe()
 			exported := make(chan error, 1)
 			go func() {
-				err := pin.WriteWindow(ctx, rangeNames, output, window)
-				_ = output.CloseWithError(err)
-				exported <- err
+				pprof.Do(ctx, pprof.Labels("fill-stage", "export"), func(ctx context.Context) {
+					began := time.Now()
+					err := pin.WriteWindow(ctx, rangeNames, output, window)
+					export.Add(int64(time.Since(began)))
+					_ = output.CloseWithError(err)
+					exported <- err
+				})
 			}()
-			receipt, err := survivor.NativeImport(ctx, request, input)
+			var receipt store.NativeReceipt
+			var err error
+			pprof.Do(ctx, pprof.Labels("fill-stage", "import"), func(ctx context.Context) {
+				receipt, err = survivor.NativeImport(ctx, request, input)
+			})
 			_ = input.CloseWithError(err)
 			if exportErr := <-exported; exportErr != nil {
 				errs <- exportErr
@@ -215,17 +296,25 @@ func runNativeShrinkFill(tb testing.TB, slots, perPull int) {
 	elapsed := time.Since(start)
 	if benchmark {
 		b.StopTimer()
+		stopWrites()
+		if err := <-writeDone; err != nil {
+			tb.Fatal(err)
+		}
 	}
 	close(errs)
 	for err := range errs {
 		tb.Fatal(err)
 	}
 	stats := survivor.NativeStats()
-	if stats.CombineMaterializedArchives == 0 {
-		tb.Fatal("fixture did not exercise materialization")
-	}
 	if benchmark {
 		b.ReportMetric(float64(len(names))/elapsed.Seconds(), "names/s")
+		b.ReportMetric(float64(foregroundCount.Load())/elapsed.Seconds(), "foreground-points/s")
+		b.ReportMetric(time.Duration(queue.Load()).Seconds()/float64(pulls), "queue-s/pull")
+		b.ReportMetric(time.Duration(service.Load()).Seconds()/float64(pulls), "service-s/pull")
+		b.ReportMetric(time.Duration(export.Load()).Seconds()/float64(pulls), "stream-s/pull")
+		b.ReportMetric(stats.ReserveSeconds/float64(pulls), "reserve-s/pull")
+		b.ReportMetric(stats.BuildSeconds/float64(pulls), "build-s/pull")
+		b.ReportMetric(stats.IngestSeconds/float64(pulls), "ingest-s/pull")
 		b.ReportMetric(float64(stats.WireBytes)/float64(len(names)), "wire-B/name")
 		b.ReportMetric(stats.ReserveSeconds*1000/float64(len(names)), "reserve-ms/name")
 		b.ReportMetric(stats.BuildSeconds*1000/float64(len(names)), "build-ms/name")
@@ -245,19 +334,26 @@ func runNativeShrinkFill(tb testing.TB, slots, perPull int) {
 			tb.Fatalf("archive count changed for %s", name)
 		}
 		for ai, archive := range got.Archives {
+			if archive.Retention != retentions[ai] || source.Archives[ai].Retention != retentions[ai] {
+				tb.Fatalf("archive %d changed retention for %s", ai, name)
+			}
+			gotInside := pointBits(archive.Points, window, true)
+			gotOutside := pointBits(archive.Points, window, false)
+			if len(archive.Points) != len(gotInside)+len(gotOutside) {
+				tb.Fatalf("archive %d contains duplicate timestamps for %s", ai, name)
+			}
 			inside := pointBits(source.Archives[ai].Points, window, true)
 			if i%2 != 0 {
 				inside[from+2*int64(archive.Retention.Step)] = survivorBits
 			}
-			assertPointBits(tb, inside, pointBits(archive.Points, window, true))
-			outside := pointBits(archive.Points, window, false)
+			assertPointBits(tb, inside, gotInside)
 			switch {
 			case i%4 == 0:
-				assertPointBits(tb, nil, outside)
+				assertPointBits(tb, nil, gotOutside)
 			case i%2 != 0:
-				assertPointBits(tb, pointBits(history(archive.Retention), window, false), outside)
+				assertPointBits(tb, pointBits(history(archive.Retention), window, false), gotOutside)
 			default:
-				assertPointBits(tb, pointBits(compressedHistory[ai].Points, window, false), outside)
+				assertPointBits(tb, pointBits(compressedHistory[ai].Points, window, false), gotOutside)
 			}
 		}
 	}

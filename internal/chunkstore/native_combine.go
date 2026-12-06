@@ -572,11 +572,12 @@ func (s *Store) ingestNativeCombineTables(ctx context.Context, intent *nativeCom
 
 // Window fills amortize synced range intent writes across more names.
 const (
-	nativeWindowCombineBatch    = 256
+	nativeWindowCombineBatch    = 1024
 	nativeWindowPatchBatchBytes = 64 << 20
+	nativeWindowSSTBatchBytes   = 128 << 20
 )
 
-var errNativeWindowPatchBatchFull = errors.New("native window patch batch full")
+var errNativeWindowCombineBatchFull = errors.New("native window combine batch full")
 
 func (s *Store) prepareNativeCombine(ctx context.Context, intent *nativeCombineIntent, pending []int) (prepared []nativeCombinePrepared, err error) {
 	first, err := s.reserveNativeCombineIDs(intent, len(pending))
@@ -592,19 +593,26 @@ func (s *Store) prepareNativeCombine(ctx context.Context, intent *nativeCombineI
 	view := s.db.NewSnapshot()
 	defer view.Close()
 	floatCodec := false
-	var retainedPatchBytes int
+	var retainedPatchBytes, replacementBytes int
 	err = s.prepareNativeCombineRecords(ctx, view, intent, first, pending, func(p nativeCombinePrepared, keys []RelayoutKV) error {
-		// Rewritten generations stream into bounded SST writers. In-place
-		// patches stay in memory until publication. Flush the prepared prefix
-		// at the byte limit, allowing one independently admitted large name.
-		patchBytes := 0
-		for _, kv := range p.Patch {
-			patchBytes += len(kv.Key) + len(kv.Value) + 56
+		if intent.Request.Window != nil {
+			// Bound both the in-memory patches and the total replacement SST
+			// payload staged in this pass. One independently admitted name
+			// can always make progress.
+			patchBytes, keyBytes := 0, 0
+			for _, kv := range p.Patch {
+				patchBytes += len(kv.Key) + len(kv.Value) + 56
+			}
+			for _, kv := range keys {
+				keyBytes += len(kv.Key) + len(kv.Value) + 56
+			}
+			if len(prepared) > 0 && (patchBytes > nativeWindowPatchBatchBytes-retainedPatchBytes ||
+				keyBytes > nativeWindowSSTBatchBytes-replacementBytes) {
+				return errNativeWindowCombineBatchFull
+			}
+			retainedPatchBytes += patchBytes
+			replacementBytes += keyBytes
 		}
-		if patchBytes > 0 && len(prepared) > 0 && patchBytes > nativeWindowPatchBatchBytes-retainedPatchBytes {
-			return errNativeWindowPatchBatchFull
-		}
-		retainedPatchBytes += patchBytes
 		for _, kv := range keys {
 			floatCodec = floatCodec || p.Meta.Continuation && newFloatGroup(kv.Key, kv.Value)
 			if err := tables.add(ctx, Metadata(p.Meta), kv); err != nil {
@@ -614,7 +622,7 @@ func (s *Store) prepareNativeCombine(ctx context.Context, intent *nativeCombineI
 		prepared = append(prepared, p)
 		return nil
 	})
-	if err != nil && !errors.Is(err, errNativeWindowPatchBatchFull) {
+	if err != nil && !errors.Is(err, errNativeWindowCombineBatchFull) {
 		return nil, err
 	}
 	if err := s.ingestNativeCombineTables(ctx, intent, tables, floatCodec, buildBegan); err != nil {

@@ -16,7 +16,7 @@ import (
 
 type windowOracleCodec struct{ *whisperio.ContinuationCodec }
 
-func (c windowOracleCodec) PlanNativeWindowPatch(context.Context, store.ContinuationIO, store.Snapshot, func() time.Time, store.NativeWindow) ([]store.RelayoutKV, store.NativeCombineClass, bool, error) {
+func (c windowOracleCodec) PlanNativeWindowPatch(context.Context, store.ContinuationIO, store.Metadata, func() (store.Snapshot, error), func() time.Time, store.NativeWindow) ([]store.RelayoutKV, store.NativeCombineClass, bool, error) {
 	return nil, store.NativeCombineClass{}, false, nil
 }
 
@@ -259,5 +259,52 @@ func TestNativeWindowStaleIndexImport(t *testing.T) {
 	got, err := target.Snapshot(ctx, cfg.Name)
 	if err != nil || len(got.Archives[0].Points) != 0 {
 		t.Fatal("stale bounds exported an expired owner", got, err)
+	}
+}
+
+func TestNativeWindowAbsentTargetCreationRetries(t *testing.T) {
+	ctx := context.Background()
+	clock := func() time.Time { return time.Unix(12000, 0) }
+	source, target, oracle := windowStore(t, true, clock), windowStore(t, true, clock), windowStore(t, true, clock)
+	windowSeekFixture(t, source, clock, true)
+	windowSeekFixture(t, oracle, clock, false)
+	pin, err := source.PinNativeWindowSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	w := &store.NativeWindow{From: 8005, Until: 8305}
+	r := windowRange([]string{"seek.patch"}, w)
+	var wire bytes.Buffer
+	if err := pin.WriteWindow(ctx, r.Names, &wire, w); err != nil {
+		t.Fatal(err)
+	}
+	created := false
+	target.NativeCombineHookForTest(func(stage string) error {
+		if stage == "combine-before-publish" && !created {
+			windowSeekFixture(t, target, clock, false)
+			created = true
+		}
+		return nil
+	})
+	for _, s := range []*store.Store{target, oracle} {
+		receipt, err := s.NativeImport(ctx, r, bytes.NewReader(wire.Bytes()))
+		if err != nil || receipt.CopiedCount != 1 {
+			t.Fatal(receipt, err)
+		}
+	}
+	got, err := target.Snapshot(ctx, r.Names[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := oracle.Snapshot(ctx, r.Names[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EqualSnapshots(want, got); err != nil {
+		t.Fatal(err)
+	}
+	if !created || target.NativeStats().CombineRetries != 1 {
+		t.Fatal("the absent-target preparation did not retry", target.NativeStats())
 	}
 }

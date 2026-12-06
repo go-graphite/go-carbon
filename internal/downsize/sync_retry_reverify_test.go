@@ -103,6 +103,66 @@ func testSyncLateWindowRepair(t *testing.T, legacy bool) {
 	}
 }
 
+type interruptedWindowFill struct {
+	*fakeSync
+	cancel context.CancelFunc
+}
+
+func (b interruptedWindowFill) CopyWindow(ctx context.Context, source, target string, names []string, journal string, windows syncRanges) (syncCopyResult, error) {
+	if source == syncP {
+		b.cancel()
+		return syncCopyResult{}, ctx.Err()
+	}
+	return b.fakeSync.CopyWindow(ctx, source, target, names, journal, windows)
+}
+
+func TestSyncInterruptedWindowFillKeepsRangeIdentities(t *testing.T) {
+	t.Parallel()
+	f := newFakeSync()
+	o := convergeOptions(t)
+	o.rescanAll = false
+	o.windows = syncRanges{{"gap", syncTestNow - 7200, syncTestNow - 3600}}
+	schema := []syncArchive{{60, 10000}}
+	first, second := int64(syncTestNow-6000), int64(syncTestNow-5940)
+	f.put(syncT, "repair", schema, int64(syncTestNow-7200))
+	f.put(syncD1, "repair", schema, first)
+	f.put(syncP, "repair", schema, second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := runSync(ctx, o, interruptedWindowFill{fakeSync: f, cancel: cancel}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want interruption in fill: %v", err)
+	}
+	if len(f.copies) != 1 || f.copies[0] != syncD1+" repair" {
+		t.Fatalf("expected one durable donor copy: %v", f.copies)
+	}
+	path := filepath.Join(o.state, "sync.jsonl")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(before), `"kind":"verification-pass"`) || !strings.Contains(string(before), `"phase":"fill"`) {
+		t.Fatal("fixture did not seal the pass and enter fill")
+	}
+	if err := runSync(context.Background(), o, f); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(f.copies, []string{syncD1 + " repair", syncP + " repair"}) {
+		t.Fatalf("resume did not reuse the completed donor receipt: %v", f.copies)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if suffix := strings.TrimPrefix(string(after), string(before)); suffix == string(after) || strings.Contains(suffix, `"kind":"verification-retry"`) {
+		t.Fatal("resume replaced the fill's sealed verification generation")
+	}
+	for _, ts := range []int64{first, second} {
+		if _, ok := f.store(syncT).points["repair"][60][ts]; !ok {
+			t.Fatalf("missing timestamp %d after resume", ts)
+		}
+	}
+}
+
 type retryShapeBackend struct {
 	*fakeSync
 	now        *time.Time
