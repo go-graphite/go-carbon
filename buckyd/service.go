@@ -156,6 +156,9 @@ type Service struct {
 	stopped                       bool
 	copyMu                        sync.RWMutex
 	storeCopy                     *storecopy.Manager
+	// Test hooks for scan-digest runs; zero in production.
+	scanRunNames  int
+	scanBeforeRun func(lo int)
 }
 
 func New(config Config, metricStore *chunkstore.Store) (*Service, error) {
