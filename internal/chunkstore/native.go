@@ -493,10 +493,9 @@ func (s *Store) NativeImport(ctx context.Context, request NativeRange, input io.
 				return receipt, err
 			}
 		}
-		if err := s.ingestNativeFiles(ctx, tables.paths); err != nil {
+		if err := tables.stage(ctx); err != nil {
 			return receipt, err
 		}
-		s.ingestStats.entries.Add(uint64(len(metas)))
 	}
 	s.nativeCounters.ingest.Add(uint64(time.Since(ingestBegan)))
 	if err := s.nativeStep("ingested"); err != nil {

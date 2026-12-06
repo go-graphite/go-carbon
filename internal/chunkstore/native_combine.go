@@ -549,7 +549,7 @@ func (s *Store) ingestNativeCombineTables(ctx context.Context, intent *nativeCom
 	}
 	if len(tables.paths) != 0 {
 		began := time.Now()
-		err := s.ingestNativeFiles(ctx, tables.paths)
+		err := tables.stage(ctx)
 		s.nativeCounters.ingest.Add(uint64(time.Since(began)))
 		if err != nil {
 			return err

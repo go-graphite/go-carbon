@@ -199,7 +199,7 @@ func (s *Store) ImportTransferSSTForTest(ctx context.Context, records []Transfer
 	}
 	remaining := paths
 	for len(remaining) > 0 {
-		n := min(nativeIngestFiles, len(remaining))
+		n := min(8, len(remaining))
 		if _, err := s.db.IngestWithStats(remaining[:n]); err != nil {
 			return nil, err
 		}
