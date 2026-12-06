@@ -664,6 +664,11 @@ func (m *mover) requestOnceWatched(ctx context.Context, endpoint, path string, b
 				return nil, err
 			}
 			m.binaryProofs.Store(endpoint, true)
+		} else if raw, ok := out.(*bytes.Buffer); ok {
+			// Streamed NDJSON (scan-digest): the caller parses every line.
+			if _, err := io.Copy(raw, io.LimitReader(response.Body, 256<<20)); err != nil {
+				return nil, err
+			}
 		} else if err := json.NewDecoder(io.LimitReader(response.Body, 32<<20)).Decode(out); err != nil {
 			return nil, err
 		}

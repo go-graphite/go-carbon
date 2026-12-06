@@ -112,6 +112,8 @@ type syncOptions struct {
 	sampleEvery      int
 	includeShort     bool
 	fullHistory      bool
+	noScanDigest     bool  // keep per-name digests even when every store serves scan-digest
+	verifyUntil      int64 // operator cap on the bulk verification horizon (write-move time)
 	progress         time.Duration
 	now              func() time.Time
 }
@@ -233,6 +235,15 @@ type syncRow struct {
 	NotOwned              int                      `json:"not_owned,omitempty"`
 	Unchanged             int                      `json:"unchanged_since,omitempty"` // discovered: names no donor wrote since --changed-since
 	Time                  string                   `json:"time"`
+	// scan_verified rows: one per scan request (run of names x window).
+	Window       string `json:"window,omitempty"`
+	Buckets      int    `json:"buckets,omitempty"`
+	ScanSeed     string `json:"seed,omitempty"`
+	ScanDirty    []int  `json:"dirty,omitempty"`
+	ScanClean    int    `json:"scan_clean,omitempty"`
+	ScanFrom     int64  `json:"from,omitempty"`
+	ScanUntil    int64  `json:"until,omitempty"`
+	ScanSlotRule string `json:"scan_slot_rule,omitempty"`
 }
 
 type syncJournal struct {
@@ -276,6 +287,14 @@ func openSyncJournal(path, identity string, checkpointOptions ...string) (*syncJ
 	if err != nil {
 		f.Close()
 		return nil, err
+	}
+	// Reject even completed rounds and --no-scan-digest resumes: their frontier
+	// and hole lists may have inherited a false-clean from the preview scan.
+	for _, row := range j.rows {
+		if row.Kind == "scan_verified" && row.ScanSlotRule != syncScanSlotRule {
+			f.Close()
+			return nil, errors.New("scan digest slot rule changed; use a new --state to reverify all names")
+		}
 	}
 	if err := f.Truncate(good); err != nil {
 		f.Close()
@@ -394,6 +413,7 @@ type syncer struct {
 	digests              sync.Map        // store -> bool: serves /v1/transfer/digest
 	changedFallback      sync.Map        // store -> true: lists no activity, full scope
 	prog                 syncProgress
+	scan                 syncScanState
 }
 
 func syncIdentity(o syncOptions) (string, error) {
@@ -417,6 +437,9 @@ func syncIdentity(o syncOptions) (string, error) {
 	}
 	if o.ringIdentity != "" {
 		identityFields["ring"] = o.ringIdentity
+	}
+	if o.verifyUntil > 0 {
+		identityFields["verify_until"] = o.verifyUntil
 	}
 	identity, err := json.Marshal(identityFields)
 	return string(identity), err
@@ -1459,6 +1482,7 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 	}
 	resumed, fed := 0, 0
 	var feedErr error
+	s.scanEnabled(ctx)
 feed:
 	for {
 		var chunk job
@@ -1512,12 +1536,14 @@ feed:
 			resumed += len(chunk.names)
 			continue
 		}
+
 		select {
 		case jobs <- chunk:
 		case <-ctx.Done():
 			break feed
 		}
 	}
+
 	close(jobs)
 	wg.Wait()
 	if cause := context.Cause(ctx); cause != nil {

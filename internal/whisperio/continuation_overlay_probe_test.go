@@ -41,13 +41,21 @@ type referencedProbeTemplate struct {
 
 var referencedProbeTemplates [2]referencedProbeTemplate
 
+// This tiny test fixture uses real SSTs, but does not need the production
+// native-import reserve of 10% of the entire developer/CI disk.
+type referencedProbeDiskFS struct{ vfs.FS }
+
+func (referencedProbeDiskFS) GetDiskUsage(string) (vfs.DiskUsage, error) {
+	return vfs.DiskUsage{}, vfs.ErrUnsupported
+}
+
 func buildReferencedProbeStore(root string, buckets bool) (int64, error) {
 	ctx := context.Background()
 	start := referencedProbeStart
 	stamp := start + referencedProbeHistory*10
 	clock := func() time.Time { return time.Unix(stamp+1, 0) }
 	dir, options := levelsBenchOptions(root, buckets, clock, false)
-	target, err := store.Open(dir, options)
+	target, err := store.Open(dir, options.WithFS(referencedProbeDiskFS{vfs.Default}))
 	if err != nil {
 		return 0, err
 	}
