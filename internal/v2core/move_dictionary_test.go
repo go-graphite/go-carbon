@@ -61,14 +61,21 @@ func idMovePart(t *testing.T, part MovePart) MovePart {
 }
 
 func TestMoveIDKeyedVersions(t *testing.T) {
+	if coreTestProcess(t) {
+		return
+	}
 	saved := v2part.IDKeys.Swap(true)
-	defer v2part.IDKeys.Store(saved)
+	t.Cleanup(func() { v2part.IDKeys.Store(saved) })
+	policy := adoptPolicy(t, sealrollup.Sum)
+	raw, materialized := moveVersionDonors(t, policy)
+	donors := [2][2]MovePart{{raw, materialized}, {idMovePart(t, raw), idMovePart(t, materialized)}}
 	for _, receiverID := range []bool{false, true} {
-		for _, donorID := range []bool{false, true} {
+		for donorKey, parts := range donors {
 			for _, before := range []bool{false, true} {
-				for _, mat := range []bool{false, true} {
-					t.Run(fmt.Sprintf("receiver-ID=%v/donor-ID=%v/merge-before=%v/mat=%v", receiverID, donorID, before, mat), func(t *testing.T) {
-						testMoveAdoptVersionsAcrossMerge(t, before, mat, true, receiverID, donorID)
+				for mat, part := range parts {
+					t.Run(fmt.Sprintf("receiver-ID=%v/donor-ID=%v/merge-before=%v/mat=%v", receiverID, donorKey == 1, before, mat == 1), func(t *testing.T) {
+						t.Parallel()
+						testMoveAdoptVersionsAcrossMerge(t, policy, part, before, true, receiverID)
 					})
 				}
 			}

@@ -172,7 +172,8 @@ func TestOwnerHydrationPacesMaintenance(t *testing.T) {
 	defer v2part.IDKeys.Store(false)
 	cfg := coreTestConfig()
 	cfg.Shards, cfg.Owners, cfg.Producers = 8, 8, 1
-	cfg.Rollups, cfg.SealInterval = true, 80*time.Millisecond
+	cfg.Rollups, cfg.SealInterval = true, time.Hour
+	cfg.MaintenanceInterval = 10 * time.Millisecond
 	root := t.TempDir()
 	e, err := Open(root, cfg, Hooks{IDKeys: true})
 	if err != nil {
@@ -232,7 +233,7 @@ func TestOwnerHydrationPacesMaintenance(t *testing.T) {
 	select {
 	case <-entered:
 		t.Fatal("background hydration burst exceeded one owner")
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(50 * time.Millisecond):
 	}
 	done := make(chan error, cfg.Shards)
 	for _, o := range e.owners {

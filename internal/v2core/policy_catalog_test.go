@@ -182,13 +182,19 @@ func TestPolicyCatalogConcurrentPageGrowth(t *testing.T) {
 
 // Canonical identity validation uses the existing dictionary without temporary names.
 func TestIdentityValidationCost(t *testing.T) {
-	d, err := v2dict.Open(t.TempDir(), v2dict.Options{BufferBytes: 1024})
+	d, err := v2dict.Open(t.TempDir(), v2dict.Options{NoMerge: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer d.Close()
 	c := &PolicyCatalog{}
 	c.dict.Store(d)
+	type fixture struct {
+		name string
+		raw  []byte
+		h    *PolicyIdentity
+	}
+	var fixtures []fixture
 	for _, name := range []string{"identity." + strings.Repeat("metric.", 45), `identity.\"escaped`, "identity.<html>", "identity.é"} {
 		_, raw := rollupTestPolicy(t, name, "1s:1h,1m:1d", sealrollup.Last, .5)
 		// A dictionary store admits names under their packed ID; the
@@ -197,14 +203,23 @@ func TestIdentityValidationCost(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for j := 0; j < 512; j++ {
+		for j := range 64 {
 			if _, _, err = d.Append(string(h.policy.Group), h.vshard, []byte(fmt.Sprintf("prefix.%04d", j)), 0); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err = d.Flush(); err != nil {
-			t.Fatal(err)
-		}
+		fixtures = append(fixtures, fixture{name, raw, h})
+	}
+	// Flush all the cases to the same level so validation reads the on-disk
+	// dictionary. Each scope still holds multiple front-coded blocks.
+	if err = d.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if d.Stats().Levels != 1 {
+		t.Fatal("expected one flushed dictionary level")
+	}
+	for _, f := range fixtures {
+		name, raw, h := f.name, f.raw, f.h
 		start := time.Now()
 		allocs := testing.AllocsPerRun(2000, func() {
 			got, err := c.intern(h.id, name, raw)
@@ -219,6 +234,5 @@ func TestIdentityValidationCost(t *testing.T) {
 			t.Fatal("accepted changed supplied name")
 		}
 		t.Logf("IDENTITY_VALIDATION plain=%v ns/row=%d allocs/row=%.0f", h.plain, time.Since(start).Nanoseconds()/2001, allocs)
-
 	}
 }

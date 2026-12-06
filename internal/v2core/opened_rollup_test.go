@@ -11,12 +11,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/sstable"
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -27,30 +26,17 @@ func (b *partTableBuffer) Write(p []byte) error { _, err := b.Buffer.Write(p); r
 func (b *partTableBuffer) Finish() error        { return nil }
 func (b *partTableBuffer) Abort()               {}
 
-// The fixture writes real SST originals and descriptors, without the writer's
-// durability fsyncs. It exercises read cost independently of laptop fsync speed.
+// A name lookup must open only the SST for its vshard, even when the
+// publication holds many other parts.
 func TestOpenedRollupTwentyThousandParts(t *testing.T) {
 	t.Parallel()
+	const backgroundParts = 20000
 	root := t.TempDir()
 	dir := filepath.Join(root, "parts")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	// Parallel unlink avoids turning the macOS fixture cleanup into the test's
-	// dominant cost. TempDir still owns and removes the rest of the fixture.
-	t.Cleanup(func() {
-		entries, _ := os.ReadDir(dir)
-		var cleaners sync.WaitGroup
-		for worker := range 8 {
-			cleaners.Go(func() {
-				for i := worker; i < len(entries); i += 8 {
-					_ = os.Remove(filepath.Join(dir, entries[i].Name()))
-				}
-			})
-		}
-		cleaners.Wait()
-	})
-	db, err := pebble.Open(filepath.Join(root, "manifest"), &pebble.Options{})
+	db, err := pebble.Open("manifest", &pebble.Options{FS: vfs.NewMem()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,98 +44,94 @@ func TestOpenedRollupTwentyThousandParts(t *testing.T) {
 	if err := db.Set(rollupDirectoryKey, []byte(root), pebble.NoSync); err != nil {
 		t.Fatal(err)
 	}
-	_, raw := rollupTestPolicy(t, "opened.background", "1s:1d", sealrollup.Last, .5)
-	planner := newCoreRollups()
-	plan, err := planner.plan(coreSealInput{Batches: []Batch{{ID: 1, Policy: raw, Order: 1, Clock: 1700000002, Points: []Row{{ID: 1, Time: 1700000000, Bits: 0x8000000000000000, Seq: 1}}}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer plan.Abort()
-	file := plan.Files[0]
-	template, err := WriteDenseRollupPart(filepath.Join(root, "template.sst"), file, v2part.Provenance{Incarnation: v2part.PartID{1}, Stream: "test"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	install := func(number int, rows []coreKV) {
+	part := func(id uint64, name string, bits uint64) (v2part.Descriptor, string) {
 		t.Helper()
-		var part v2part.PartID
-		binary.BigEndian.PutUint64(part[:], uint64(number+1))
-		b := &partTableBuffer{}
-		w := sstable.NewWriter(b, sstable.WriterOptions{Compression: sstable.NoCompression})
-		d := template
-		d.Scope.Part = part
-		for i, kv := range rows {
-			key, err := v2part.Decode(kv.Key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			key.Part = part
-			encoded, err := v2part.Encode(key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if i == 0 {
-				d.FirstKey = bytes.Clone(encoded)
-				d.Scope.Group = key.Group
-				d.Scope.VShard = key.VShard
-				d.VShards = []uint16{key.VShard}
-			}
-			d.LastKey = bytes.Clone(encoded)
-			if err := w.Set(encoded, kv.encodedValue()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := w.Close(); err != nil {
-			t.Fatal(err)
-		}
-		d.Bytes = uint64(b.Len())
-		d.SHA256 = sha256.Sum256(b.Bytes())
-		if err := os.WriteFile(filepath.Join(dir, hex.EncodeToString(d.SHA256[:])+".sst"), b.Bytes(), 0600); err != nil {
-			t.Fatal(err)
-		}
-		encoded, err := d.MarshalBinary()
+		_, policy := rollupTestPolicy(t, name, "1s:1d", sealrollup.Last, .5)
+		plan, err := newCoreRollups().plan(coreSealInput{Batches: []Batch{{ID: id, Policy: policy, Order: id, Clock: 1700000002, Points: []Row{{ID: id, Time: 1700000000, Bits: bits, Seq: id}}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Set(partBinding(sealedPartPrefix, d.SHA256), encoded, pebble.NoSync); err != nil {
+		defer plan.Abort()
+		path := filepath.Join(root, name+".sst")
+		d, err := WriteDenseRollupPart(path, plan.Files[0], v2part.Provenance{Incarnation: v2part.PartID{1}, Stream: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d, path
+	}
+	const background = "opened.background"
+	template, _ := part(1, background, 1<<63)
+	firstKey, err := v2part.Decode(template.FirstKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastKey, err := v2part.Decode(template.LastKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syntheticPart := func(number int) v2part.Descriptor {
+		t.Helper()
+		d, first, last := template, firstKey, lastKey
+		d.Scope.Part = v2part.PartID{0xff}
+		binary.BigEndian.PutUint64(d.Scope.Part[8:], uint64(number))
+		first.Part, last.Part = d.Scope.Part, d.Scope.Part
+		var err error
+		d.FirstKey, err = v2part.Encode(first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.LastKey, err = v2part.Encode(last)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.SHA256 = sha256.Sum256(d.FirstKey)
+		return d
+	}
+	bind := func(w pebble.Writer, d v2part.Descriptor) {
+		t.Helper()
+		value, err := d.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Set(partBinding(sealedPartPrefix, d.SHA256), value, pebble.NoSync); err != nil {
 			t.Fatal(err)
 		}
 	}
 	start := time.Now()
-	var writers sync.WaitGroup
-	for worker := range 8 {
-		writers.Go(func() {
-			for i := worker; i < 20000; i += 8 {
-				install(i, file)
-			}
-		})
+	batch := db.NewBatch()
+	defer batch.Close()
+	// A cold vshard needs only valid bindings. An attempted open of any
+	// background part will fail because only the target has an SST here.
+	for i := range backgroundParts {
+		bind(batch, syntheticPart(i))
 	}
-	writers.Wait()
-	t.Logf("prepared twenty thousand real parts in %s", time.Since(start))
-	// The target has a different vshard: all twenty thousand background files
-	// must remain unopened even during a cold target lookup.
 	name := "opened.target"
-	for v2part.Route(v2part.ID(name)) == v2part.Route("opened.background") {
+	for v2part.Route(v2part.ID(name)) == v2part.Route(background) {
 		name += "x"
 	}
-	_, targetPolicy := rollupTestPolicy(t, name, "1s:1d", sealrollup.Last, .5)
-	targetPlan, err := newCoreRollups().plan(coreSealInput{Batches: []Batch{{ID: 2, Policy: targetPolicy, Order: 2, Clock: 1700000002, Points: []Row{{ID: 2, Time: 1700000000, Bits: 0x7ff8000000000042, Seq: 2}}}}})
-	if err != nil {
+	target, path := part(2, name, 0x7ff8000000000042)
+	if err := os.Rename(path, filepath.Join(dir, hex.EncodeToString(target.SHA256[:])+".sst")); err != nil {
 		t.Fatal(err)
 	}
-	defer targetPlan.Abort()
-	install(20000, targetPlan.Files[0])
+	bind(batch, target)
+	if err := batch.Commit(pebble.NoSync); err != nil {
+		t.Fatal(err)
+	}
 	inventory, err := loadRollupInventory(db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	snap := db.NewSnapshot()
 	defer func() { _ = snap.Close() }()
-	parts, err := OpenRollupParts(context.Background(), snap, inventory, nil, testBlockCache(t), 4<<20)
+	blockCache := testBlockCache(t)
+	parts, err := OpenRollupParts(context.Background(), snap, inventory, nil, blockCache, 4<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { parts.Close() }()
+	if len(parts.parts) != backgroundParts+1 {
+		t.Fatalf("opened inventory has %d bindings, want %d", len(parts.parts), backgroundParts+1)
+	}
 	cache := NewRollupReadCache(1 << 20)
 	var samples []time.Duration
 	runtime.GC()
@@ -157,14 +139,14 @@ func TestOpenedRollupTwentyThousandParts(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	for i := range 200 {
 		if i%20 == 0 {
-			install(20001+i, file)
+			bind(db, syntheticPart(backgroundParts+i))
 			inv, err := loadRollupInventory(db)
 			if err != nil {
 				t.Fatal(err)
 			}
 			inv.registry = inventory.registry
 			nextSnap := db.NewSnapshot()
-			next, err := OpenRollupParts(context.Background(), nextSnap, inv, nil, testBlockCache(t), 4<<20)
+			next, err := OpenRollupParts(context.Background(), nextSnap, inv, nil, blockCache, 4<<20)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -194,7 +176,7 @@ func TestOpenedRollupTwentyThousandParts(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	opened := 0
 	for _, p := range parts.parts {
-		if p.reader != nil {
+		if p.opened {
 			opened++
 		}
 	}
@@ -231,4 +213,35 @@ func testBlockCache(t testing.TB) *pebble.Cache {
 	c := pebble.NewCacheWithShards(4<<20, 1)
 	t.Cleanup(c.Unref)
 	return c
+}
+
+// testRollupReader keeps immutable parts open between observations of one
+// owner. Reset it before closing or reopening that owner.
+type testRollupReader struct {
+	cache  *pebble.Cache
+	prior  *RollupSnapshot
+	opened *OpenedRollupParts
+}
+
+func (r *testRollupReader) index(t *testing.T, pin *pebble.Snapshot, owner *coreOwner) *RollupSnapshot {
+	t.Helper()
+	ctx := context.Background()
+	inv := gcInventory(owner)
+	parts, err := OpenRollupParts(ctx, pin, inv, nil, r.cache, 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.opened.Close()
+	r.opened = parts
+	index, err := NewRollupSnapshot(WithOpenedRollupParts(ctx, parts), pin, r.prior, nil, inv, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.prior = index
+	return index
+}
+
+func (r *testRollupReader) reset() {
+	r.opened.Close()
+	r.opened, r.prior = nil, nil
 }

@@ -3,7 +3,6 @@ package v2core
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -32,6 +31,9 @@ var sealRenderGolden = map[string]string{
 }
 
 func TestSealRenderDifferentialDigest(t *testing.T) {
+	if coreTestProcess(t) {
+		return
+	}
 	t.Setenv("CORE_MERGE_WORKERS", "0")
 	configs := []sealrollup.Config{
 		{Method: sealrollup.Last, Archives: []sealrollup.Archive{{Step: 1, Count: 86400}}},
@@ -40,12 +42,15 @@ func TestSealRenderDifferentialDigest(t *testing.T) {
 		{Method: sealrollup.Max, Archives: []sealrollup.Archive{{Step: 60, Count: 1440}, {Step: 3600, Count: 24 * 400}}},
 	}
 	groups := []v2part.Group{"g", "group-b", "ga"}
+	reader := testRollupReader{cache: testBlockCache(t)}
+	defer reader.reset()
 	for seed := int64(1); seed <= 6; seed++ {
 		for _, parallelism := range []int{1, 4} {
 			key := fmt.Sprintf("seed%d/p%d", seed, parallelism)
 			rng := rand.New(rand.NewSource(seed))
 			cfg := coreTestConfig()
 			cfg.Shards, cfg.Producers, cfg.Rollups, cfg.MaxRows = 1, 1, true, 1<<20
+			cfg.SealInterval, cfg.MaintenanceInterval = time.Hour, time.Hour
 			e, err := Open(t.TempDir(), cfg, Hooks{Now: func() time.Time { return time.Unix(1, 0) }})
 			if err != nil {
 				t.Fatal(err)
@@ -54,6 +59,7 @@ func TestSealRenderDifferentialDigest(t *testing.T) {
 			seen := map[uint64]bool{}
 			names := 300 + rng.Intn(700)
 			type metricSpec struct {
+				name   string
 				policy []byte
 				cfg    sealrollup.Config
 			}
@@ -76,7 +82,7 @@ func TestSealRenderDifferentialDigest(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				specs[i] = metricSpec{policy: raw, cfg: cfg}
+				specs[i] = metricSpec{name: name, policy: raw, cfg: cfg}
 			}
 			h := sha256.New()
 			order := uint64(1)
@@ -120,18 +126,11 @@ func TestSealRenderDifferentialDigest(t *testing.T) {
 				}
 				orderProofObserve(t, t.Name()+"/"+key, e)
 				snap := e.DBs()[0].NewSnapshot()
-				index, err := NewRollupSnapshot(context.Background(), snap, nil, nil, nil, 0)
-				if err != nil {
-					t.Fatal(err)
-				}
+				index := reader.index(t, snap, e.owners[0])
 				for i, spec := range specs {
-					var policy RollupPolicy
-					if err := json.Unmarshal(spec.policy, &policy); err != nil {
-						t.Fatal(err)
-					}
 					fmt.Fprintf(h, "seal %d metric %d\n", seal, i)
 					for archive, a := range spec.cfg.Archives {
-						err := index.ScanArchive(context.Background(), string(policy.Name), archive, 0, a.Count, func(r sealrollup.Record) error {
+						err := index.ScanArchive(context.Background(), spec.name, archive, 0, a.Count, func(r sealrollup.Record) error {
 							fmt.Fprintf(h, "%d %d %d %016x\n", archive, r.Slot, r.Sample.Time, r.Sample.Bits)
 							return nil
 						})
@@ -147,6 +146,7 @@ func TestSealRenderDifferentialDigest(t *testing.T) {
 				t.Errorf("%s: render digest %s, want %s", key, got, want)
 			}
 			t.Logf("render golden %q: %q,", key, got)
+			reader.reset()
 			if err := e.Close(); err != nil {
 				t.Fatal(err)
 			}

@@ -65,6 +65,7 @@ func TestCoreRollupClassicRestart(t *testing.T) {
 					cfg.Producers = 1
 					cfg.Rollups = true
 					cfg.MaxRows = 1024
+					cfg.SealInterval, cfg.MaintenanceInterval = time.Hour, time.Hour
 					core, err := Open(root, cfg, Hooks{})
 					if err != nil {
 						t.Fatal(err)
@@ -169,9 +170,11 @@ func TestCoreRollupClassicRestart(t *testing.T) {
 								t.Fatal(err)
 							}
 							core = nil
-							core, err = Open(root, cfg, Hooks{})
-							if err != nil {
-								t.Fatal(err)
+							if i < len(groups)-1 {
+								core, err = Open(root, cfg, Hooks{})
+								if err != nil {
+									t.Fatal(err)
+								}
 							}
 						}
 					}

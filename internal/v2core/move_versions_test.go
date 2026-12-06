@@ -16,19 +16,73 @@ import (
 // A pre-attach prefix merge has written only the receiver's partial window.
 // Attaching donor versions must still compute the union and survive later merges.
 func TestMoveAdoptVersionsAcrossMerge(t *testing.T) {
+	t.Parallel()
+	policy := adoptPolicy(t, sealrollup.Sum)
+	raw, materialized := moveVersionDonors(t, policy)
 	for _, mergeBefore := range []bool{false, true} {
-		for _, donorMat := range []bool{false, true} {
+		for _, donor := range []struct {
+			part MovePart
+			mat  bool
+		}{{raw, false}, {materialized, true}} {
 			for _, restart := range []bool{false, true} {
-				t.Run(fmt.Sprintf("merge-before=%v/donor-mat=%v/restart=%v", mergeBefore, donorMat, restart), func(t *testing.T) { testMoveAdoptVersionsAcrossMerge(t, mergeBefore, donorMat, restart) })
+				t.Run(fmt.Sprintf("merge-before=%v/donor-mat=%v/restart=%v", mergeBefore, donor.mat, restart), func(t *testing.T) {
+					t.Parallel()
+					testMoveAdoptVersionsAcrossMerge(t, policy, donor.part, mergeBefore, restart, false)
+				})
 			}
 		}
 	}
 }
 
-func testMoveAdoptVersionsAcrossMerge(t *testing.T, mergeBefore, donorMat, restart bool, modes ...bool) {
+// PrepareMove links the immutable donor SST into each case's private staging
+// directory. Build the two donor images once and close the writer before use.
+func moveVersionDonors(t *testing.T, policy []byte) (raw, materialized MovePart) {
+	t.Helper()
+	samples := []sealrollup.Sample{
+		moveSample(1000, 1), moveSample(1001, 2), moveSample(1002, 3), moveSample(1003, 4), moveSample(1004, 5),
+		moveSample(990, 3), moveSample(991, 3), moveSample(992, 3), moveSample(993, 3), moveSample(994, 3),
+	}
+	raw = adoptDonor(t, policy, samples...)
 	cfg := adoptConfig()
 	cfg.DeferMerges = true
-	hooks := Hooks{IDKeys: len(modes) > 0 && modes[0]}
+	donor, err := Open(t.TempDir(), cfg, Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := donor.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for order := uint64(1); order <= 2; order++ {
+		adoptLive(t, donor, policy, order, order, samples...)
+	}
+	if n, err := donor.ForceMerge(); err != nil || n != 1 {
+		t.Fatalf("materialize donor: %d merges, %v", n, err)
+	}
+	binding := gcInventory(donor.owners[0]).bindings
+	if len(binding) != 1 {
+		t.Fatalf("materialized donor has %d parts, want 1", len(binding))
+	}
+	for _, value := range binding {
+		d, err := v2part.ParseDescriptor(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "donor-mat.sst")
+		if err := os.Link(filepath.Join(donor.owners[0].dir, "parts", fmt.Sprintf("%x.sst", d.SHA256)), path); err != nil {
+			t.Fatal(err)
+		}
+		materialized = MovePart{Path: path, Descriptor: d}
+	}
+	return raw, materialized
+}
+
+func testMoveAdoptVersionsAcrossMerge(t *testing.T, policy []byte, part MovePart, mergeBefore, restart, receiverID bool) {
+	t.Helper()
+	cfg := adoptConfig()
+	cfg.DeferMerges = true
+	hooks := Hooks{IDKeys: receiverID}
 	root := t.TempDir()
 	e, err := Open(root, cfg, hooks)
 	if err != nil {
@@ -47,7 +101,6 @@ func testMoveAdoptVersionsAcrossMerge(t *testing.T, mergeBefore, donorMat, resta
 			t.Fatal(err)
 		}
 	}
-	policy := adoptPolicy(t, sealrollup.Sum)
 	for order := uint64(1); order <= 2; order++ {
 		adoptLive(t, e, policy, order, order, moveSample(1005, 6), moveSample(1006, 7), moveSample(1007, 8), moveSample(1008, 9), moveSample(1009, 10), moveSample(980, 4), moveSample(981, 4), moveSample(982, 4), moveSample(983, 4), moveSample(984, 4))
 	}
@@ -57,33 +110,6 @@ func testMoveAdoptVersionsAcrossMerge(t *testing.T, mergeBefore, donorMat, resta
 		}
 	}
 	reopen()
-	part := adoptDonor(t, policy, moveSample(1000, 1), moveSample(1001, 2), moveSample(1002, 3), moveSample(1003, 4), moveSample(1004, 5), moveSample(990, 3), moveSample(991, 3), moveSample(992, 3), moveSample(993, 3), moveSample(994, 3))
-	if donorMat {
-		donor, err := Open(t.TempDir(), cfg, Hooks{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer donor.Close()
-		for order := uint64(1); order <= 2; order++ {
-			adoptLive(t, donor, policy, order, order, moveSample(1000, 1), moveSample(1001, 2), moveSample(1002, 3), moveSample(1003, 4), moveSample(1004, 5), moveSample(990, 3), moveSample(991, 3), moveSample(992, 3), moveSample(993, 3), moveSample(994, 3))
-		}
-		if _, err = donor.ForceMerge(); err != nil {
-			t.Fatal(err)
-		}
-		for _, value := range donor.owners[0].gc.inventory.bindings {
-			d, err := v2part.ParseDescriptor(value)
-			if err != nil {
-				t.Fatal(err)
-			}
-			part = MovePart{Path: filepath.Join(t.TempDir(), "donor-mat.sst"), Descriptor: d}
-			if err = os.Link(filepath.Join(donor.owners[0].dir, "parts", fmt.Sprintf("%x.sst", d.SHA256)), part.Path); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if len(modes) > 1 && modes[1] {
-		part = idMovePart(t, part)
-	}
 	prepared, err := PrepareMove(context.Background(), t.TempDir(), []MovePart{part})
 	if err != nil {
 		t.Fatal(err)

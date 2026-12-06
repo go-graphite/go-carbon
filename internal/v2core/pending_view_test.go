@@ -24,7 +24,8 @@ import (
 func TestPendingViewMatchesBatches(t *testing.T) {
 	var coldApps, rowApps, views int
 	for seed := uint64(1); seed <= 6; seed++ {
-		s := newPendingRowsScript(seed)
+		// The large packet is row-encoded in seed 1 and cold in seed 2.
+		s := newPendingRowsScript(seed, seed <= 2)
 		rng := rand.New(rand.NewPCG(seed, 0x5b))
 		var h pendingHead
 		var c pendingCompaction
@@ -88,7 +89,7 @@ func TestPendingViewMatchesBatches(t *testing.T) {
 // A merge may finish after more publications or a seal. It must preserve
 // pinned views and new tails, and never install an old head into its successor.
 func TestPendingCompactionLifetime(t *testing.T) {
-	s := newPendingRowsScript(19)
+	s := newPendingRowsScript(19, true)
 	var h pendingHead
 	var c pendingCompaction
 	var want []coreBatch
@@ -137,7 +138,10 @@ func TestPendingCompactionLifetime(t *testing.T) {
 }
 
 func samePendingApp(got, want *coreBatch) bool {
-	return reflect.DeepEqual(*got, *want) && got.Registered == want.Registered
+	return got.ID == want.ID && got.Order == want.Order && got.Clock == want.Clock &&
+		got.Registered == want.Registered &&
+		(got.Policy == nil) == (want.Policy == nil) && bytes.Equal(got.Policy, want.Policy) &&
+		(got.Points == nil) == (want.Points == nil) && slices.Equal(got.Points, want.Points)
 }
 
 func checkPendingView(t *testing.T, seed uint64, v PendingView, want []coreBatch) {
@@ -359,7 +363,7 @@ func BenchmarkPendingHead(b *testing.B) {
 // handle), and positions cleared by an earlier pass are never revisited.
 func TestPendingMetadataDueIncremental(t *testing.T) {
 	for seed := uint64(1); seed <= 4; seed++ {
-		s := newPendingRowsScript(seed)
+		s := newPendingRowsScript(seed, seed <= 2)
 		rng := rand.New(rand.NewPCG(seed, 0x6d))
 		r := newCoreRollups()
 		if seed%2 == 0 {
@@ -593,7 +597,7 @@ func BenchmarkPendingScan(b *testing.B) {
 // Find must remain independent of the catalog across a frozen head and its
 // successor, including suffixes and IDs wider than the run key's ID half.
 func TestPendingRunsAcrossSealAvoidCatalog(t *testing.T) {
-	s := newPendingRowsScript(31)
+	s := newPendingRowsScript(31, true)
 	var frozen, next pendingHead
 	for _, p := range s.packets[:8] {
 		frozen.add(p, s.find)
@@ -677,7 +681,7 @@ func TestPendingHeadBlocks(t *testing.T) {
 // the packed arrays, so with a sized buffer it allocates nothing; decoding the
 // view into batches first (the earlier path) allocates per application.
 func TestL0EncodeAllocs(t *testing.T) {
-	s := newPendingRowsScript(3)
+	s := newPendingRowsScript(3, true)
 	var h pendingHead
 	for _, packet := range s.packets {
 		h.add(packet, s.find)

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -89,13 +90,13 @@ func TestDerivedStateOracle(t *testing.T) {
 			cfg.Shards, cfg.Producers, cfg.Rollups, cfg.MaxRows = 1, 1, true, 1024
 			root := t.TempDir()
 			now := int64(1794700800)
-			var clock atomic.Int64
+			var clock, expireAt atomic.Int64
 			clock.Store(1)
-			expireAt := int64(math.MaxInt64)
+			expireAt.Store(math.MaxInt64)
 			hooks := Hooks{Now: func() time.Time { return time.Unix(clock.Load(), 0) }}
 			if sc.moving {
 				hooks.Expire = func(p RollupPolicy, m RollupMetadata, at time.Time) bool {
-					return string(p.Name) == "oracle.two" && at.Unix() >= expireAt && !m.Expired
+					return string(p.Name) == "oracle.two" && at.Unix() >= expireAt.Load() && !m.Expired
 				}
 				hooks.ExpiryTTL = expiryWindow(time.Nanosecond) // every idle name is asked; Expire picks oracle.two
 			}
@@ -116,6 +117,7 @@ func TestDerivedStateOracle(t *testing.T) {
 				seen                bool
 			}
 			state := map[string]*derived{}
+			seenBindings := map[string]bool{}
 			seq := map[v2part.PartID]int{}
 			var order uint64
 			bits := []uint64{0x7ff8000000000042, 1 << 63, 0, 0x7ff0000000000000, 0xfff0000000000000, 1, math.Float64bits(7)}
@@ -167,7 +169,7 @@ func TestDerivedStateOracle(t *testing.T) {
 						add(2, now, []Row{{Time: now - 300, Bits: math.Float64bits(float64(epoch)), Seq: 1}, {Time: now - 10, Bits: 1, Seq: 2}})
 					}
 					if epoch == 18 {
-						expireAt = now + 1200
+						expireAt.Store(now + 1200)
 					}
 					// oracle.three: born from backfill older than archive 0 only.
 					if epoch == 12 {
@@ -190,7 +192,34 @@ func TestDerivedStateOracle(t *testing.T) {
 
 				// Group the new parts' KVs by name.
 				snap := e.DBs()[0].NewSnapshot()
-				it, err := newArchiveIter(context.Background(), snap, nil)
+				bindings, err := snap.NewIter(&pebble.IterOptions{LowerBound: sealedPartPrefix, UpperBound: v2part.PrefixEnd(sealedPartPrefix)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fresh []v2part.Descriptor
+				selected := map[archivePartIdentity]bool{}
+				for valid := bindings.First(); valid; valid = bindings.Next() {
+					key := string(bindings.Key())
+					if seenBindings[key] {
+						continue
+					}
+					d, err := v2part.ParseDescriptor(bindings.Value())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if key != string(partBinding(sealedPartPrefix, d.SHA256)) {
+						t.Fatal("archive descriptor binding mismatch")
+					}
+					seenBindings[key] = true
+					fresh = append(fresh, d)
+					selected[archivePartIdentity{d.Scope.Group, d.Scope.Part}] = true
+				}
+				if err := bindings.Close(); err != nil {
+					t.Fatal(err)
+				}
+				// Observed SSTs are immutable. Decode only newly bound ones;
+				// an empty selection can still check for legacy Pebble rows.
+				it, err := newArchiveIterSelected(context.Background(), snap, nil, selected, fresh...)
 				if err != nil {
 					t.Fatal(err)
 				}

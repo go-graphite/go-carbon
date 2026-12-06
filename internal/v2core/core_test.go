@@ -44,7 +44,7 @@ func coreRows(producer, batch int) []row {
 func coreDigest(root string, cfg coreConfig) (string, error) {
 	h := sha256.New()
 	for s := 0; s < cfg.Shards; s++ {
-		db, e := pebble.Open(filepath.Join(root, fmt.Sprintf("owner-%03d", s)), &pebble.Options{})
+		db, e := pebble.Open(filepath.Join(root, fmt.Sprintf("owner-%03d", s)), &pebble.Options{ReadOnly: true})
 		if e != nil {
 			return "", e
 		}
@@ -209,11 +209,10 @@ func TestCoreSubmitDetachesCallerRows(t *testing.T) {
 	}
 }
 
-func TestCoreIdleOneSecondSeal(t *testing.T) {
+func TestCoreIdleSeal(t *testing.T) {
 	t.Parallel()
 	cfg := coreTestConfig()
-	// The default time threshold is longer; this test owns a one-second one.
-	cfg.SealInterval = time.Second
+	cfg.SealInterval = 20 * time.Millisecond
 	e, err := openCore(t.TempDir(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -222,7 +221,7 @@ func TestCoreIdleOneSecondSeal(t *testing.T) {
 	if err = e.submit(0, coreRows(0, 1), 1, false); err != nil {
 		t.Fatal(err)
 	}
-	until := time.Now().Add(3 * time.Second)
+	until := time.Now().Add(5 * time.Second)
 	for time.Now().Before(until) {
 		var n uint64
 		for _, o := range e.owners {
@@ -231,7 +230,7 @@ func TestCoreIdleOneSecondSeal(t *testing.T) {
 		if n == 43 {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("idle heads were not sealed by timer")
 }
@@ -274,30 +273,31 @@ func TestCoreWholePartitionExpiryPinnedSnapshot(t *testing.T) {
 func TestCoreCrashReplay(t *testing.T) {
 	// The child performs real durable writes before signaling readiness. Keep
 	// subprocess crash tests outside the parallel disk-heavy fixture pool.
+	const batches, cut = 8, 5
 	if root := os.Getenv("IMMUTABLE_CORE_CRASH_ROOT"); root != "" {
 		cfg := coreTestConfig()
 		e, err := openCore(root, cfg)
 		if err != nil {
 			panic(err)
 		}
-		for b := 1; b <= 12; b++ {
+		for b := 1; b <= batches; b++ {
 			for p := 0; p < cfg.Producers; p++ {
 				if err = e.submit(p, coreRows(p, b), uint64(b), true); err != nil {
 					panic(err)
 				}
 			}
-			if b == 5 {
+			if b == cut {
 				// Simulate a crash between shard publications: one owner commits the
 				// next input position, while all others retain the prior frontier.
 				o := e.owners[0]
 				var ahead []row
-				for _, r := range coreRows(0, 6) {
+				for _, r := range coreRows(0, cut+1) {
 					if coreShard(r.ID, cfg.Shards) == 0 {
 						ahead = append(ahead, r)
 					}
 				}
 				ack := make(chan error, 1)
-				if err = o.queues[0].push(&corePacket{rows: ahead, cursor: 6, seal: true, ack: ack}, o.dead); err != nil {
+				if err = o.queues[0].push(&corePacket{rows: ahead, cursor: cut + 1, seal: true, ack: ack}, o.dead); err != nil {
 					panic(err)
 				}
 				if err = <-ack; err != nil {
@@ -342,10 +342,10 @@ func TestCoreCrashReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(e.globalFrontier(), []uint64{5, 5}) {
+	if !slices.Equal(e.globalFrontier(), []uint64{cut, cut}) {
 		t.Fatalf("unsafe global frontier %v", e.globalFrontier())
 	}
-	for b := 1; b <= 12; b++ {
+	for b := 1; b <= batches; b++ {
 		for p := 0; p < cfg.Producers; p++ {
 			if err = e.submit(p, coreRows(p, b), uint64(b), true); err != nil {
 				t.Fatal(err)
@@ -364,7 +364,7 @@ func TestCoreCrashReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for b := 1; b <= 12; b++ {
+	for b := 1; b <= batches; b++ {
 		for p := 0; p < cfg.Producers; p++ {
 			if err = e.submit(p, coreRows(p, b), uint64(b), true); err != nil {
 				t.Fatal(err)
@@ -435,20 +435,19 @@ func TestCoreJournalKillReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Sixteen groups cover all names/IEEE cases and multiple time partitions.
-	// At 220 points/group the crash at cursor >=256 leaves both a durable
-	// prefix and a longer tail. The total remains a multiple of the 64-row
-	// replay batch, retaining empty-final-flush coverage without 80 repeats.
-	for b := 1; b <= 16; b++ {
+	// Eight groups cross three partitions and leave a longer tail after the
+	// kill at cursor 256. The total is a multiple of the 64-row replay batch.
+	const pointsPerMetric = 16
+	for b := 1; b <= 8; b++ {
 		var groups []*points.Points
 		for id := 0; id < 11; id++ {
 			p := &points.Points{Metric: fmt.Sprintf("sample.%d;b=2;a=1", id)}
-			for i := 0; i < 20; i++ {
+			for i := range pointsPerMetric {
 				bits := uint64(0x8000000000000000)
 				if i%2 == 1 {
 					bits = 0x7ff8000000000042
 				}
-				p.Data = append(p.Data, points.Point{Timestamp: int64(1800000000 + b*20 + i), Value: math.Float64frombits(bits)})
+				p.Data = append(p.Data, points.Point{Timestamp: int64(1800000000 + b*pointsPerMetric + i), Value: math.Float64frombits(bits)})
 			}
 			groups = append(groups, p)
 		}

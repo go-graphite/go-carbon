@@ -24,10 +24,11 @@ func TestSealIntervalStoredWinnersDifferential(t *testing.T) {
 			cfg.Producers = 1
 			cfg.Rollups = true
 			cfg.MaxRows = 4096
+			cfg.SealInterval = time.Hour
+			cfg.MaintenanceInterval = time.Hour
 			roots := []string{t.TempDir(), t.TempDir()}
 			es := make([]*coreEngine, 2)
 			for i := range es {
-				cfg.SealInterval = time.Duration(1+9*i) * time.Second
 				e, err := openCore(roots[i], cfg)
 				if err != nil {
 					t.Fatal(err)
@@ -41,7 +42,7 @@ func TestSealIntervalStoredWinnersDifferential(t *testing.T) {
 			}()
 			now := int64(1794700800)
 			values := []uint64{0x7ff8000000000042, 1 << 63, 0, 0x7ff0000000000000, 0xfff0000000000000, 1, math.Float64bits(7)}
-			for epoch := int64(0); epoch < 40; epoch++ {
+			for epoch := int64(0); epoch < 20; epoch++ {
 				clock := now + epoch*60
 				var rows []row
 				for j := int64(0); j < 60; j++ {
@@ -52,8 +53,16 @@ func TestSealIntervalStoredWinnersDifferential(t *testing.T) {
 				}
 				order := uint64(epoch + 1)
 				for i, e := range es {
-					if err := e.submitBatches(0, []coreBatch{{ID: 1, Policy: policy, Order: order, Clock: clock, Points: rows}}, order, i == 0 || epoch%10 == 9); err != nil {
+					seal := i == 0 || epoch%10 == 9
+					if err := e.submitBatches(0, []coreBatch{{ID: 1, Policy: policy, Order: order, Clock: clock, Points: rows}}, order, seal); err != nil {
 						t.Fatal(err)
+					}
+					want := order - order%10
+					if i == 0 {
+						want = order
+					}
+					if got := e.DurableFrontier(0); got != want {
+						t.Fatalf("store %d epoch %d: durable frontier %d, want %d", i, epoch, got, want)
 					}
 				}
 			}

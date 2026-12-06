@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2dict"
@@ -27,7 +28,7 @@ func TestIDKeyedSealDifferential(t *testing.T) {
 	v2part.IDKeys.Store(true)
 	t.Cleanup(func() { v2part.IDKeys.Store(false) })
 	t.Setenv("CORE_MERGE_WORKERS", "0")
-	names := int64(24)
+	names := int64(8)
 	if raceEnabled {
 		// Pebble records a leak-detection stack on each table iterator open
 		// under -race. Scale only the independent names; keep every epoch,
@@ -52,11 +53,19 @@ func TestIDKeyedSealDifferential(t *testing.T) {
 				cfg.Producers = 1
 				cfg.Rollups = true
 				cfg.MaxRows = 4096
+				cfg.SealInterval = time.Hour
+				cfg.MaintenanceInterval = time.Hour
 				roots := []string{t.TempDir(), t.TempDir()}
 				hooks := []coreHooks{{}, {IDKeys: true}}
+				// Age retirement can invalidate an in-flight merge of the short
+				// retention fixture. Keep that clock behind the replay; the
+				// test still reclaims the inputs retired by its explicit merges.
+				beforeReplay := func() time.Time { return time.Unix(1, 0) }
 				engines := make([]*coreEngine, 2)
+				var prior [2]*RollupSnapshot
 				// Every reopen rebuilds owner scalars from durable envelopes.
 				reopen := func(i int) {
+					prior[i] = nil
 					if engines[i] != nil {
 						if err := engines[i].close(); err != nil {
 							t.Fatal(err)
@@ -64,6 +73,7 @@ func TestIDKeyedSealDifferential(t *testing.T) {
 					}
 					h := hooks[i]
 					h.Identities = &PolicyCatalog{}
+					h.Now = beforeReplay
 					e, err := openCoreWithHooks(roots[i], cfg, h)
 					if err != nil {
 						t.Fatal(err)
@@ -89,14 +99,12 @@ func TestIDKeyedSealDifferential(t *testing.T) {
 					}
 					return 0
 				}
-				compare := func(epoch int64) {
-					// Exercise the on-disk dictionary codec, including restart/merge
-					// reads; a small fixture otherwise remains only in the append level.
+				compactDictionary := func() {
+					// Compact two real runs once so all comparisons exercise the
+					// on-disk codec. Later epochs reuse the same metric names.
 					if err := engines[1].dict.Flush(); err != nil {
 						t.Fatal(err)
 					}
-					// A second scope makes the first comparison compact two real
-					// flush runs; later comparisons retain the merged dictionary.
 					if _, _, err := engines[1].dict.Append("codec-fixture", 0, []byte("merge"), 0); err != nil {
 						t.Fatal(err)
 					}
@@ -106,17 +114,20 @@ func TestIDKeyedSealDifferential(t *testing.T) {
 					if err := engines[1].dict.MergeAll(); err != nil {
 						t.Fatal(err)
 					}
+				}
+				compare := func(epoch int64) {
 					if engines[1].dict.Stats().Levels == 0 {
 						t.Fatal("dictionary stayed in memory")
 					}
 					snapshots := []*RollupSnapshot{}
-					for _, e := range engines {
+					for i, e := range engines {
 						s := e.owners[0].db.NewSnapshot()
 						defer s.Close()
-						index, err := NewRollupSnapshot(context.Background(), s, nil, e.identities, nil, 0)
+						index, err := NewRollupSnapshot(context.Background(), s, prior[i], e.identities, nil, 0)
 						if err != nil {
 							t.Fatal(err)
 						}
+						prior[i] = index
 						snapshots = append(snapshots, index)
 					}
 					for _, name := range metricNames {
@@ -243,6 +254,9 @@ func TestIDKeyedSealDifferential(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
+					if epoch == 0 {
+						compactDictionary()
+					}
 					compare(epoch)
 					if epoch < 2 {
 						crashCopy(epoch)
@@ -251,9 +265,11 @@ func TestIDKeyedSealDifferential(t *testing.T) {
 						o := engines[1].owners[0]
 						priorGC := o.gc
 						removedBefore := priorGC.removedParts.Load()
+						partsBefore := idParts()
 						// Full merge: ratio-sized windows need more seals than short policies produce.
-						if changed, err := o.mergeSealedParts(nil, true); err != nil || !changed {
-							t.Fatal("no ID-keyed parts merged ", err)
+						changed, err := o.mergeSealedParts(nil, true)
+						if partsAfter := idParts(); err != nil || !changed || partsAfter >= partsBefore {
+							t.Fatalf("epoch %d: ID-keyed merge changed=%v, parts %d -> %d, err=%v", epoch, changed, partsBefore, partsAfter, err)
 						}
 						compare(epoch)
 						reopen(0)

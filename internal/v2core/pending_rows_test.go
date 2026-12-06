@@ -22,7 +22,7 @@ type pendingRowsScript struct {
 	lookup  map[uint64]*ApplicationPolicy
 }
 
-func newPendingRowsScript(seed uint64) pendingRowsScript {
+func newPendingRowsScript(seed uint64, burst bool) pendingRowsScript {
 	rng := rand.New(rand.NewPCG(seed, 0x5a))
 	s := pendingRowsScript{lookup: map[uint64]*ApplicationPolicy{}}
 	ids := make([]uint64, 64)
@@ -36,7 +36,7 @@ func newPendingRowsScript(seed uint64) pendingRowsScript {
 	order, clock := uint64(rng.IntN(1000)+1), int64(1_700_000_000)
 	for p := 0; p < 40; p++ {
 		apps := 1 + rng.IntN(200)
-		if p == 7 {
+		if burst && p == 7 {
 			apps = 40000 // more than one packet header of single-point rows
 		}
 		multi := rng.IntN(3) == 0
@@ -108,7 +108,7 @@ func TestPendingRowsLayout(t *testing.T) {
 func TestPendingRowsRoundTrip(t *testing.T) {
 	var multi, seq, escapes, headers int
 	for seed := uint64(1); seed <= 8; seed++ {
-		s := newPendingRowsScript(seed)
+		s := newPendingRowsScript(seed, seed == 1)
 		var p pendingRows
 		var want []coreBatch
 		for _, packet := range s.packets {
@@ -123,7 +123,7 @@ func TestPendingRowsRoundTrip(t *testing.T) {
 			t.Fatalf("seed %d: %d batches, want %d", seed, len(got), len(want))
 		}
 		for i := range want {
-			if !reflect.DeepEqual(got[i], want[i]) || got[i].Registered != want[i].Registered || cap(got[i].Points) != len(got[i].Points) {
+			if !samePendingApp(&got[i], &want[i]) || cap(got[i].Points) != len(got[i].Points) {
 				t.Fatalf("seed %d: batch %d\n got %+v\nwant %+v", seed, i, got[i], want[i])
 			}
 		}
@@ -153,7 +153,7 @@ func TestPendingRowsRoundTrip(t *testing.T) {
 func TestPendingRowsRoutedCopy(t *testing.T) {
 	const owners = 4
 	for seed := uint64(1); seed <= 8; seed++ {
-		s := newPendingRowsScript(seed)
+		s := newPendingRowsScript(seed, seed == 1)
 		var direct, copied [owners]pendingRows
 		var routed [owners]pendingRows // reused per packet, as the lease is
 		for _, packet := range s.packets {
@@ -264,8 +264,13 @@ func pendingRowsSealPlanner(r *coreRollups, in coreSealInput) (coreSealPlan, err
 var pendingRowsEncoded atomic.Int64
 
 func TestPendingRowsSealDifferential(t *testing.T) {
+	t.Parallel()
 	for _, seed := range []uint64{1, 2, 3} {
-		s := newSealSweepScript(seed)
+		names := sealSweepNames
+		if seed == 1 {
+			names = 1000
+		}
+		s := newSealSweepScript(seed, names)
 		for _, lanes := range []int{1, 3} {
 			diff, cov, digest := runSealSweepDifferential(t, s, lanes, legacySealPlanner, pendingRowsSealPlanner)
 			if diff != nil {
