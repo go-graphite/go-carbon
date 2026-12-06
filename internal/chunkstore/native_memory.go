@@ -22,7 +22,6 @@ const (
 	nativeMetricPoints        = 32 << 20
 	nativeTableBytes          = 8 << 20
 	nativeTableWriters        = 8
-	nativeIngestFiles         = 8
 	nativeCombineBatch        = 32
 	nativeCombineMemory       = 2 << 30
 	nativeCombineWorkerMemory = 1 << 30
@@ -360,32 +359,6 @@ type nativeRetireIO struct {
 }
 
 func (io *nativeRetireIO) DeletePrefix(prefix []byte) error { return io.remove(prefix) }
-
-// Pebble ingestion is synchronous and has no context API. Check cancellation
-// between bounded groups; never detach an ingest goroutine on cancellation.
-func (s *Store) ingestNativeFiles(ctx context.Context, paths []string) error {
-	for len(paths) > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n := min(nativeIngestFiles, len(paths))
-		stats, err := s.db.IngestWithStats(paths[:n])
-		if err != nil {
-			s.nativeWriteFailed(err)
-			return err
-		}
-		s.nativeCounters.sst.Add(stats.Bytes)
-		s.ingestStats.tables.Add(uint64(n))
-		s.ingestStats.bytes.Add(stats.Bytes)
-		s.ingestStats.l0Bytes.Add(stats.ApproxIngestedIntoL0Bytes)
-		s.ingestStats.memtableOverlaps.Add(uint64(stats.MemtableOverlappingFiles))
-		if err := s.nativeStep("native-ingest-batch"); err != nil {
-			return err
-		}
-		paths = paths[n:]
-	}
-	return ctx.Err()
-}
 
 func validateNativeSkipRecord(r TransferMetric) error {
 	n := r.NativeSkip
