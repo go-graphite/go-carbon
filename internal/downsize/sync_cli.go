@@ -87,6 +87,7 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	flags.StringVar(&c.ready.carbonAPI, "carbonapi-url", "", "read API base URL for final READY read-back")
 	flags.Var((*originList)(&c.ready.gapSelection), "gapfill-window", "with --ready-block: fill only these gap IDs (repeat or comma-separate); other missing receipts still block READY")
 	flags.StringVar(&c.ready.proofBlock, "ready-block", "", "independent JSON block for exhaustive final READY proof; preserves the original copy scope")
+	flags.BoolVar(&c.ready.proofOnly, "ready-proof-only", false, "with --ready --ready-block: use the READY block for one full-history sync and attestation, including repairs")
 	flags.IntVar(&c.ready.metricsPort, "process-metrics-port", 7007, "metrics port for target cache health and READY process_start_time_seconds on every store")
 	flags.Var(&c.ready.period, "period", "FROM:UNTIL block copy/cutover period in Unix seconds")
 	flags.BoolVar(&c.ready.gapsComplete, "gap-ledger-complete", false, "attest that --window includes every known input gap")
@@ -226,12 +227,26 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	if len(c.ready.gapSelection) > 0 && c.ready.proofBlock == "" {
 		return c, errors.New("--gapfill-window requires --ready-block")
 	}
+	if c.ready.proofOnly && (c.ready.noReady || c.ready.proofBlock == "" || c.legacyJournal || len(c.ready.gapSelection) > 0) {
+		return c, errors.New("--ready-proof-only requires --ready, --ready-block, directory state and no --gapfill-window")
+	}
+	// The block changes flag-bound fields below. Preserve the actual inputs
+	// so resume can reload the same block and reconstruct that scope.
+	c.captureConfig(flags)
 	if c.ready.proofBlock != "" && !c.ready.noReady {
-		if _, _, err := loadReadyProof(c.sync, c.ready); err != nil {
+		proof, ready, err := loadReadyProof(c.sync, c.ready)
+		if err != nil {
 			return c, err
 		}
+		if c.ready.proofOnly {
+			// Bind the block directly to the primary journal. There is no
+			// earlier copy scope and every closed gap stays in verification.
+			proof.state = c.sync.state
+			c.sync, c.ready = proof, ready
+			c.copy.froms = c.sync.from
+			c.config.Flags["carbonapi-url"] = c.ready.carbonAPI
+		}
 	}
-	c.captureConfig(flags)
 	return c, nil
 }
 

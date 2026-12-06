@@ -161,6 +161,9 @@ func (c *syncCommand) captureConfig(flags *flag.FlagSet) {
 	if c.config.Flags["changed-since"] == "" {
 		delete(c.config.Flags, "changed-since")
 	}
+	if !c.ready.proofOnly {
+		delete(c.config.Flags, "ready-proof-only")
+	}
 }
 
 func (c *syncCommand) saveConfig() error {
@@ -213,7 +216,9 @@ func (c *syncCommand) saveConfig() error {
 		case "names":
 			c.sync.namesFile, c.copy.names = dest, dest
 		case "ready-block":
-			c.ready.proofBlock = dest
+			if !c.ready.proofOnly {
+				c.ready.proofBlock = dest
+			}
 		}
 	}
 	if c.config.CopyState != "" {
