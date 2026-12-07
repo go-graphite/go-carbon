@@ -194,6 +194,10 @@ type ContinuationWindowPatcher interface {
 	PlanNativeWindowPatch(context.Context, ContinuationIO, Metadata, func() (Snapshot, error), func() time.Time, NativeWindow) ([]RelayoutKV, NativeCombineClass, bool, error)
 }
 
+type continuationWindowDirectPatcher interface {
+	PlanNativeWindowDirectPatch(context.Context, ContinuationIO, Metadata, func() (Snapshot, error), func() time.Time, NativeWindow) ([]RelayoutKV, NativeCombineClass, bool, error)
+}
+
 // Optional indexes are bound to the owning revision. An older writer may
 // preserve unknown keys, but its revision advance makes their bounds unusable.
 type ContinuationIndexBinder interface {
@@ -230,9 +234,24 @@ func ExpiredNativeWindowAlias(donor, survivor int64, r Retention, now int64) boo
 	return donor > 0 && survivor <= now && delta >= span && delta%span == 0
 }
 
+// A direct name retains the already validated donor cells and shares its
+// admission allowance with the accumulator for the whole range.
+type nativeWindowDecoded struct {
+	snapshot *Snapshot
+	memory   int64
+	direct   bool
+}
+
+func (d *nativeWindowDecoded) limit() int64 {
+	if d != nil {
+		return d.memory
+	}
+	return 0
+}
+
 // Window combine preserves survivor points outside the window, including NaN
 // payloads, except stale ring owners displaced by newer in-window points.
-func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target TransferMetric, w NativeWindow, sourceSnapshot *Snapshot) (TransferMetric, NativeCombineClass, error) {
+func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target TransferMetric, w NativeWindow, decoded *nativeWindowDecoded) (TransferMetric, NativeCombineClass, error) {
 	now := int64(0)
 	if s.now != nil {
 		now = s.now().Unix()
@@ -241,7 +260,7 @@ func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target Tr
 	if !samePolicy(source.Config, target.Config) || source.Continuation != target.Continuation {
 		return TransferMetric{}, class, ErrConflict
 	}
-	if err := s.admitNativeCombineRecords(source, target, false); err != nil {
+	if err := s.admitNativeCombineRecordsWithin(source, target, false, decoded.limit()); err != nil {
 		return TransferMetric{}, class, err
 	}
 	if source.Continuation {
@@ -252,14 +271,14 @@ func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target Tr
 			}
 		}
 	}
-	if err := s.admitNativeCombineRecords(source, target, true); err != nil {
+	if err := s.admitNativeCombineRecordsWithin(source, target, true, decoded.limit()); err != nil {
 		return TransferMetric{}, class, err
 	}
 	var leases transferSnapshotLeases
 	defer leases.close()
 	var a Snapshot
-	if sourceSnapshot != nil {
-		a = *sourceSnapshot
+	if decoded != nil && decoded.snapshot != nil {
+		a = *decoded.snapshot
 	} else {
 		var err error
 		a, err = s.nativeRecordSnapshotLeased(ctx, source, &leases)
@@ -381,31 +400,43 @@ func (s *Store) validateNativeWindowRecord(ctx context.Context, record TransferM
 	}
 	var leases transferSnapshotLeases
 	defer leases.close()
-	snap, err := s.nativeRecordSnapshotLeased(ctx, record, &leases)
+	_, err := s.decodeNativeWindowRecord(ctx, record, *w, &leases)
+	return err
+}
+
+func (s *Store) decodeNativeWindowRecord(ctx context.Context, record TransferMetric, w NativeWindow, leases *transferSnapshotLeases) (Snapshot, error) {
+	snap, err := s.nativeRecordSnapshotLeased(ctx, record, leases)
 	if err != nil {
-		return err
+		return Snapshot{}, err
 	}
 	for _, archive := range snap.Archives {
 		for _, p := range archive.Points {
 			if !w.Contains(p.Timestamp) {
-				return fmt.Errorf("native payload point outside window: %w", ErrFormat)
+				return Snapshot{}, fmt.Errorf("native payload point outside window: %w", ErrFormat)
 			}
 		}
 	}
-	return nil
+	return snap, nil
 }
 
 // Charge only the target groups the patch can read, alongside the bounded
 // donor snapshot. Keep the existing worker budget without measuring history.
-func (s *Store) admitNativeWindowPatch(source TransferMetric, target MetricConfig, w NativeWindow) error {
+func (s *Store) admitNativeWindowPatchWithin(source TransferMetric, target MetricConfig, w NativeWindow, limit int64, patch bool) error {
 	n, err := nativeRecordSize(source)
 	if err != nil {
 		return err
 	}
 	memory := 4*n.Bytes + 512*n.PhysicalPoints + (16 << 20)
-	for _, r := range target.Retentions {
-		slots := min(int64(r.Count), (w.Until-w.From+int64(r.Step)-1)/int64(r.Step)+1)
-		memory += ((slots+127)/128 + 1) * 32768
+	if patch {
+		for _, r := range target.Retentions {
+			slots := min(int64(r.Count), (w.Until-w.From+int64(r.Step)-1)/int64(r.Step)+1)
+			memory += ((slots+127)/128 + 1) * 32768
+		}
+	}
+	// A smaller range allowance can be retried by the controller. Preserve
+	// an ordinary worker-budget skip when the stock planner would produce one.
+	if limit > 0 && memory > limit && (!patch || memory <= s.nativeWorkerMemory()) {
+		return fmt.Errorf("native window exceeds %d per-name scratch bytes: %w", limit, ErrTransferLimit)
 	}
 	if memory > s.nativeWorkerMemory() {
 		n.MemoryBytes, n.Reason = memory, "window patch worker memory"

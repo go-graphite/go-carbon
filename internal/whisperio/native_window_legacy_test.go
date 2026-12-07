@@ -12,8 +12,8 @@ import (
 // Frozen pre-fix oracle from upstream bfe8cd566. Keep independent of the production guard
 // so non-aliasing behavior is compared byte-for-byte on identical inputs.
 func (c *ContinuationCodec) legacyPlanNativeWindowPatch(ctx context.Context, kv store.ContinuationIO, source store.Snapshot, clock func() time.Time, window store.NativeWindow) ([]store.RelayoutKV, bool, error) {
-	f, ok, err := openWindowClassic(kv, source.Metadata, clock)
-	if err != nil || !ok {
+	f, reason, err := openWindowClassic(kv, source.Metadata, clock)
+	if err != nil || reason != "" {
 		return nil, false, err
 	}
 	if len(f.data.layout.Archives) != len(source.Archives) {

@@ -17,6 +17,10 @@ func (s *Store) encodeCatalog(m Metadata) ([]byte, error) {
 	// This precedes every catalog publication, including snapshot replacement
 	// and migration staging. Encoding errors merely leave extra positive bits.
 	s.catalogMembership.add(m.Name)
+	return s.encodeCatalogValue(m)
+}
+
+func (s *Store) encodeCatalogValue(m Metadata) ([]byte, error) {
 	if m.Continuation && s.continuation == nil {
 		return nil, ErrFormat
 	}

@@ -259,6 +259,7 @@ type Store struct {
 	readParents           [32]context.Context
 	readParentNext        atomic.Uint64
 	nativeCounters        nativeCounters
+	nativeWindowStats     nativeWindowCounters
 	proofCounters         proofCounters
 	nativeReady           func() error // installed before listeners; native/shared ownership only
 	nativePendingSnapshot func() (map[string]struct{}, error)

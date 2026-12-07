@@ -120,7 +120,11 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "/v1/native/stats" && r.Method == http.MethodGet {
-		writeNativeJSON(w, s.store.NativeStats())
+		writeNativeJSON(w, struct {
+			chunkstore.NativeStats
+			WindowDirect chunkstore.NativeWindowStats
+			WindowCanary NativeWindowCanaryStatus
+		}{s.store.NativeStats(), s.store.NativeWindowStats(), s.NativeWindowCanaryStatus()})
 		return
 	}
 	if path == "/v1/native/capabilities" && r.Method == http.MethodGet {
@@ -342,13 +346,7 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 				names = append(names, name)
 			}
 		}
-		response, err := s.nativeExport(r.Context(), request.Range.Source, request.Session, names, request.Range.Window, request.Range.MergeSession, request.Range.Combine)
-		if err != nil {
-			fail(err)
-			return
-		}
-		defer response.Body.Close()
-		receipt, err := s.store.NativeImport(r.Context(), request.Range, response.Body)
+		receipt, err := s.importNativePull(r.Context(), request, names)
 		if err != nil {
 			fail(err)
 			return

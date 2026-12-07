@@ -32,7 +32,7 @@ func BenchmarkNativeShrinkFill(b *testing.B) {
 			b.Run(fmt.Sprintf("slots=%d/history=%d", slots, history), func(b *testing.B) {
 				b.StopTimer()
 				for range b.N {
-					runNativeShrinkFill(b, slots, 3072, history, 2, 32, 4*time.Millisecond)
+					runNativeShrinkFill(b, slots, 3072, history, 2, 32, 4*time.Millisecond, false)
 				}
 			})
 		}
@@ -47,7 +47,7 @@ func BenchmarkNativeShrinkFillLoaded(b *testing.B) {
 		b.Run(fmt.Sprintf("slots=%d", slots), func(b *testing.B) {
 			b.StopTimer()
 			for range b.N {
-				runNativeShrinkFill(b, slots, 3072, 1024, 4, 128, time.Millisecond)
+				runNativeShrinkFill(b, slots, 3072, 1024, 4, 128, time.Millisecond, false)
 			}
 		})
 	}
@@ -55,10 +55,28 @@ func BenchmarkNativeShrinkFillLoaded(b *testing.B) {
 
 // The smaller correctness fixture verifies points independently of the receipt.
 func TestNativeShrinkFillDifferential(t *testing.T) {
-	runNativeShrinkFill(t, 1, 260, 192, 2, 0, 0)
+	runNativeShrinkFill(t, 1, 260, 192, 2, 0, 0, false)
 }
 
-func runNativeShrinkFill(tb testing.TB, slots, perPull, historyPoints, workers, writeBatch int, writeInterval time.Duration) {
+// BenchmarkNativeShrinkFillPublication compares the two receiver executors at
+// one slot. The timed interval includes any oversized direct range retries.
+func BenchmarkNativeShrinkFillPublication(b *testing.B) {
+	for _, execution := range []struct {
+		name   string
+		direct bool
+	}{{"stock", false}, {"direct", true}} {
+		for _, history := range []int{192, 1024} {
+			b.Run(fmt.Sprintf("%s/history=%d", execution.name, history), func(b *testing.B) {
+				b.StopTimer()
+				for range b.N {
+					runNativeShrinkFill(b, 1, 3072, history, 2, 32, 4*time.Millisecond, execution.direct)
+				}
+			})
+		}
+	}
+}
+
+func runNativeShrinkFill(tb testing.TB, slots, perPull, historyPoints, workers, writeBatch int, writeInterval time.Duration, direct bool) {
 	tb.Helper()
 	b, benchmark := tb.(*testing.B)
 	ctx := context.Background()
@@ -251,6 +269,56 @@ func runNativeShrinkFill(tb testing.TB, slots, perPull, historyPoints, workers, 
 		b.StartTimer()
 	}
 	start := time.Now()
+	var splits atomic.Int64
+	var pull func(int, int) error
+	pull = func(first, end int) error {
+		rangeNames := names[first:end]
+		request := windowRange(rangeNames, window)
+		request.Start, request.End = int64(first), int64(end)
+		input, output := io.Pipe()
+		exported := make(chan error, 1)
+		go func() {
+			pprof.Do(ctx, pprof.Labels("fill-stage", "export"), func(ctx context.Context) {
+				began := time.Now()
+				err := pin.WriteWindow(ctx, rangeNames, output, window)
+				export.Add(int64(time.Since(began)))
+				_ = output.CloseWithError(err)
+				exported <- err
+			})
+		}()
+		var receipt store.NativeReceipt
+		var err error
+		pprof.Do(ctx, pprof.Labels("fill-stage", "import"), func(ctx context.Context) {
+			if direct {
+				receipt, err = survivor.NativeWindowDirectImport(ctx, request, input)
+			} else {
+				receipt, err = survivor.NativeImport(ctx, request, input)
+			}
+		})
+		_ = input.CloseWithError(err)
+		exportErr := <-exported
+		if direct && errors.Is(err, store.ErrTransferLimit) && end-first > 1 {
+			splits.Add(1)
+			mid := first + (end-first)/2
+			if err := pull(first, mid); err != nil {
+				return err
+			}
+			return pull(mid, end)
+		}
+		if err != nil {
+			return err
+		}
+		if exportErr != nil {
+			return exportErr
+		}
+		if err := receipt.Validate(); err != nil {
+			return err
+		}
+		if receipt.CopiedCount != len(rangeNames) {
+			return fmt.Errorf("copied %d of %d names", receipt.CopiedCount, len(rangeNames))
+		}
+		return nil
+	}
 	for i := range pulls {
 		wg.Go(func() {
 			admit <- struct{}{}
@@ -260,35 +328,8 @@ func runNativeShrinkFill(tb testing.TB, slots, perPull, historyPoints, workers, 
 				service.Add(int64(time.Since(admitted)))
 				<-admit
 			}()
-			first, end := i*perPull, (i+1)*perPull
-			rangeNames := names[first:end]
-			request := windowRange(rangeNames, window)
-			request.Start, request.End = int64(first), int64(end)
-			input, output := io.Pipe()
-			exported := make(chan error, 1)
-			go func() {
-				pprof.Do(ctx, pprof.Labels("fill-stage", "export"), func(ctx context.Context) {
-					began := time.Now()
-					err := pin.WriteWindow(ctx, rangeNames, output, window)
-					export.Add(int64(time.Since(began)))
-					_ = output.CloseWithError(err)
-					exported <- err
-				})
-			}()
-			var receipt store.NativeReceipt
-			var err error
-			pprof.Do(ctx, pprof.Labels("fill-stage", "import"), func(ctx context.Context) {
-				receipt, err = survivor.NativeImport(ctx, request, input)
-			})
-			_ = input.CloseWithError(err)
-			if exportErr := <-exported; exportErr != nil {
-				errs <- exportErr
-			} else if err != nil {
+			if err := pull(i*perPull, (i+1)*perPull); err != nil {
 				errs <- err
-			} else if err := receipt.Validate(); err != nil {
-				errs <- err
-			} else if receipt.CopiedCount != len(rangeNames) {
-				errs <- fmt.Errorf("copied %d of %d names", receipt.CopiedCount, len(rangeNames))
 			}
 		})
 	}
@@ -320,6 +361,12 @@ func runNativeShrinkFill(tb testing.TB, slots, perPull, historyPoints, workers, 
 		b.ReportMetric(stats.BuildSeconds*1000/float64(len(names)), "build-ms/name")
 		b.ReportMetric(stats.IngestSeconds*1000/float64(len(names)), "stage-ms/name")
 		b.ReportMetric(float64(stats.CombineMaterializedArchives)/float64(len(names)), "materialized/name")
+		if direct {
+			windowStats := survivor.NativeWindowStats()
+			b.ReportMetric(100*float64(windowStats.StockNames)/float64(len(names)), "fallback-pct")
+			b.ReportMetric(float64(windowStats.CommitBytes)/float64(len(names)), "mutation-B/name")
+			b.ReportMetric(float64(splits.Load()), "splits")
+		}
 	}
 	for i, name := range names {
 		source, err := donor.Snapshot(ctx, name)

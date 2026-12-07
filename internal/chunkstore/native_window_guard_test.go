@@ -95,7 +95,7 @@ func TestNativeWindowGuardRejectsAmbiguousTarget(t *testing.T) {
 	// as the donor cell. Expiry cannot discard either survivor cell.
 	target = record(1200)
 	target.Keys = append(target.Keys, record(1300).Keys...)
-	_, _, err := s.nativeCombineWindowRecord(ctx, record(1200), target, NativeWindow{From: 1200, Until: 1220})
+	_, _, err := s.nativeCombineWindowRecord(ctx, record(1200), target, NativeWindow{From: 1200, Until: 1220}, nil)
 	if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "would evict newer out-of-window") {
 		t.Fatal("inside/outside alias guard changed", err)
 	}

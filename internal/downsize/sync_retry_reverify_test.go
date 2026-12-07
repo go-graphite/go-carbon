@@ -103,12 +103,12 @@ func testSyncLateWindowRepair(t *testing.T, legacy bool) {
 	}
 }
 
-type interruptedWindowFill struct {
+type retryReverifyInterruptedFill struct {
 	*fakeSync
 	cancel context.CancelFunc
 }
 
-func (b interruptedWindowFill) CopyWindow(ctx context.Context, source, target string, names []string, journal string, windows syncRanges) (syncCopyResult, error) {
+func (b retryReverifyInterruptedFill) CopyWindow(ctx context.Context, source, target string, names []string, journal string, windows syncRanges) (syncCopyResult, error) {
 	if source == syncP {
 		b.cancel()
 		return syncCopyResult{}, ctx.Err()
@@ -129,7 +129,7 @@ func TestSyncInterruptedWindowFillKeepsRangeIdentities(t *testing.T) {
 	f.put(syncP, "repair", schema, second)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := runSync(ctx, o, interruptedWindowFill{fakeSync: f, cancel: cancel}); !errors.Is(err, context.Canceled) {
+	if err := runSync(ctx, o, retryReverifyInterruptedFill{fakeSync: f, cancel: cancel}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("want interruption in fill: %v", err)
 	}
 	if len(f.copies) != 1 || f.copies[0] != syncD1+" repair" {

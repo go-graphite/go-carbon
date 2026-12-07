@@ -123,65 +123,80 @@ func (f *continuationFile) trackClassicWindow(key []byte, block *store.PointBloc
 	return nil
 }
 
-func openWindowClassic(kv store.ContinuationIO, m store.Metadata, clock func() time.Time) (*continuationFile, bool, error) {
+func openWindowClassic(kv store.ContinuationIO, m store.Metadata, clock func() time.Time) (*continuationFile, string, error) {
 	fs := newContinuationFiles(kv, true).withClock(clock)
 	if err := fs.prefetchNames(); err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 	if len(fs.names) != 1 || fs.names[filepath.Base(fs.main())] == 0 {
-		return nil, false, nil
+		return nil, store.NativeWindowFallbackOwnership, nil
 	}
 	w, err := whisper.OpenWithOptions(fs.main(), continuationOptions(fs, clock))
 	if err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 	defer w.Close()
 	if err := continuationPolicy(w, m); err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 	f := w.StorageFile().(*continuationFile)
 	if f.data.layout.Compressed {
-		return nil, false, nil
+		return nil, store.NativeWindowFallbackCompressed, nil
 	}
 	if err := f.loadClassicWindow(); err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
-	return f, f.data.windowIndex != nil, nil
+	if f.data.windowIndex == nil {
+		return nil, store.NativeWindowFallbackIndex, nil
+	}
+	return f, "", nil
 }
 
-// Read at most the circular groups covering the requested time interval. The
-// index certifies the mapping for every stored cell, including referenced ones.
-func classicWindowPoints(ctx context.Context, f *continuationFile, ai int, from, until int64) ([]store.Point, error) {
-	a := f.data.layout.Archives[ai]
-	base := f.data.windowIndex.archives[ai].base
+// Visit at most the distinct circular groups covering the requested interval.
+// The index certifies the mapping for every stored cell, including references.
+func visitClassicWindowGroups(ctx context.Context, a whisper.StorageArchiveLayout, base, from, until int64, visit func(int) error) error {
 	if base == 0 {
-		return nil, nil
+		return nil
 	}
 	step, count := int64(a.Step), int64(a.Count)
 	first := (from + step - 1) / step * step
-	groups := make(map[int]bool)
-	var points []store.Point
+	visited := make(map[int]bool)
 	for ts, n := first, int64(0); ts < until && n < count; {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		slot := int(((ts-base)/step%count + count) % count)
 		group := slot / 128
-		if !groups[group] {
-			groups[group] = true
-			block, err := f.classicGroup(ai, a, group, false)
-			if err != nil {
-				return nil, err
-			}
-			for i, p := range block.Points {
-				if block.Present[i/64]&(1<<uint(i%64)) != 0 && p.Timestamp >= from && p.Timestamp < until {
-					points = append(points, p)
-				}
+		if !visited[group] {
+			visited[group] = true
+			if err := visit(group); err != nil {
+				return err
 			}
 		}
 		advance := min(int64(128-slot%128), count-int64(slot), count-n)
 		ts += advance * step
 		n += advance
+	}
+	return nil
+}
+
+func classicWindowPoints(ctx context.Context, f *continuationFile, ai int, from, until int64) ([]store.Point, error) {
+	a := f.data.layout.Archives[ai]
+	var points []store.Point
+	err := visitClassicWindowGroups(ctx, a, f.data.windowIndex.archives[ai].base, from, until, func(group int) error {
+		block, err := f.classicGroup(ai, a, group, false)
+		if err != nil {
+			return err
+		}
+		for i, p := range block.Points {
+			if block.Present[i/64]&(1<<uint(i%64)) != 0 && p.Timestamp >= from && p.Timestamp < until {
+				points = append(points, p)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	slices.SortFunc(points, func(a, b store.Point) int {
 		if a.Timestamp < b.Timestamp {
@@ -196,8 +211,8 @@ func classicWindowPoints(ctx context.Context, f *continuationFile, ai int, from,
 }
 
 func (c *ContinuationCodec) seekNativeWindow(ctx context.Context, kv store.ContinuationIO, m store.Metadata, clock func() time.Time, window store.NativeWindow) (store.Snapshot, []store.NativeWindowSkip, bool, error) {
-	f, ok, err := openWindowClassic(kv, m, clock)
-	if err != nil || !ok {
+	f, reason, err := openWindowClassic(kv, m, clock)
+	if err != nil || reason != "" {
 		return store.Snapshot{}, nil, false, err
 	}
 	if len(f.data.layout.Archives) != len(m.Retentions) {
@@ -229,9 +244,19 @@ func (c *ContinuationCodec) seekNativeWindow(ctx context.Context, kv store.Conti
 // The store applies these private writes together with a revision-checked piece.
 // The donor snapshot is decoded only for a survivor that supports seek patches.
 func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.ContinuationIO, target store.Metadata, loadSource func() (store.Snapshot, error), clock func() time.Time, window store.NativeWindow) ([]store.RelayoutKV, store.NativeCombineClass, bool, error) {
+	return planNativeWindowPatch(ctx, kv, target, loadSource, clock, window, false)
+}
+
+// PlanNativeWindowDirectPatch omits unchanged groups from the atomic batch.
+func (c *ContinuationCodec) PlanNativeWindowDirectPatch(ctx context.Context, kv store.ContinuationIO, target store.Metadata, loadSource func() (store.Snapshot, error), clock func() time.Time, window store.NativeWindow) ([]store.RelayoutKV, store.NativeCombineClass, bool, error) {
+	return planNativeWindowPatch(ctx, kv, target, loadSource, clock, window, true)
+}
+
+func planNativeWindowPatch(ctx context.Context, kv store.ContinuationIO, target store.Metadata, loadSource func() (store.Snapshot, error), clock func() time.Time, window store.NativeWindow, changedOnly bool) ([]store.RelayoutKV, store.NativeCombineClass, bool, error) {
 	class := store.NativeCombineClass{Archives: len(target.Retentions)}
-	f, ok, err := openWindowClassic(kv, target, clock)
-	if err != nil || !ok {
+	f, reason, err := openWindowClassic(kv, target, clock)
+	if err != nil || reason != "" {
+		class.WindowFallback = reason
 		return nil, class, false, err
 	}
 	source, err := loadSource()
@@ -243,7 +268,7 @@ func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.
 	}
 	now := clock().Unix()
 	overlay := newContinuationOverlay(kv)
-	f.fs.kv, f.fs.readOnly = overlay, false
+	f.fs.kv = overlay
 	for ai, archive := range source.Archives {
 		a := f.data.layout.Archives[ai]
 		if a.Step != archive.Retention.Step || a.Count != archive.Retention.Count {
@@ -257,51 +282,67 @@ func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.
 			base = archive.Points[0].Timestamp
 			f.data.windowIndex.archives[ai].base = base
 		}
-		groups := make(map[int]*store.PointBlock)
+		type windowGroup struct {
+			block *store.PointBlock
+			dirty bool
+		}
+		groups := make(map[int]windowGroup)
+		groupFor := func(index int) (windowGroup, error) {
+			group, ok := groups[index]
+			if ok {
+				return group, nil
+			}
+			var err error
+			group.block, err = f.classicGroup(ai, a, index, true)
+			groups[index] = group
+			return group, err
+		}
 		// The reference union removes target NaNs inside the window, including
 		// timestamps absent from the donor. Outside NaN payloads remain exact.
-		targetPoints, err := classicWindowPoints(ctx, f, ai, window.From, window.Until)
+		err := visitClassicWindowGroups(ctx, a, base, window.From, window.Until, func(index int) error {
+			group, err := groupFor(index)
+			if err != nil {
+				return err
+			}
+			for i, p := range group.block.Points {
+				if group.block.Present[i/64]&(1<<uint(i%64)) == 0 || !window.Contains(p.Timestamp) || !math.IsNaN(p.Value) {
+					continue
+				}
+				group.block.Present[i/64] &^= 1 << uint(i%64)
+				group.block.Points[i] = store.Point{}
+				group.dirty = true
+			}
+			groups[index] = group
+			return nil
+		})
 		if err != nil {
 			return nil, class, false, err
-		}
-		for _, p := range targetPoints {
-			if !math.IsNaN(p.Value) {
-				continue
-			}
-			slot := int(((p.Timestamp-base)/int64(a.Step)%int64(a.Count) + int64(a.Count)) % int64(a.Count))
-			block := groups[slot/128]
-			if block == nil {
-				block, err = f.classicGroup(ai, a, slot/128, true)
-				if err != nil {
-					return nil, class, false, err
-				}
-				groups[slot/128] = block
-			}
-			block.Present[slot%128/64] &^= 1 << uint(slot%64)
-			block.Points[slot%128] = store.Point{}
 		}
 		for _, p := range archive.Points {
 			if err := ctx.Err(); err != nil {
 				return nil, class, false, err
 			}
 			if !window.Contains(p.Timestamp) || p.Timestamp%int64(a.Step) != 0 || math.IsNaN(p.Value) {
+				class.WindowFallback = store.NativeWindowFallbackCells
 				return nil, class, false, nil
 			}
 			slot := int(((p.Timestamp-base)/int64(a.Step)%int64(a.Count) + int64(a.Count)) % int64(a.Count))
-			block := groups[slot/128]
-			if block == nil {
-				block, err = f.classicGroup(ai, a, slot/128, true)
-				if err != nil {
-					return nil, class, false, err
-				}
-				groups[slot/128] = block
+			group, err := groupFor(slot / 128)
+			if err != nil {
+				return nil, class, false, err
 			}
+			if !changedOnly {
+				group.dirty = true
+				groups[slot/128] = group
+			}
+			block := group.block
 			i := slot % 128
 			if block.Present[i/64]&(1<<uint(i%64)) != 0 {
 				old := block.Points[i]
 				if !window.Contains(old.Timestamp) {
 					if !store.PreferArchiveTimestamp(p.Timestamp, old.Timestamp, archive.Retention, now) {
 						if store.ExpiredNativeWindowAlias(p.Timestamp, old.Timestamp, archive.Retention, now) {
+							class.WindowExpiredPoints++
 							continue
 						}
 						return nil, class, false, fmt.Errorf("window would evict newer out-of-window archive %d point %d: %w", ai, old.Timestamp, store.ErrConflict)
@@ -317,19 +358,27 @@ func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.
 			}
 			block.Present[i/64] |= 1 << uint(i%64)
 			block.Points[i] = p
+			group.dirty = true
+			groups[slot/128] = group
+			class.WindowCopiedPoints++
 			f.allocateClassicPages(a.Offset+slot*12, a.Offset+slot*12+12)
 		}
-		for group, block := range groups {
-			if err := f.setPointBlock(continuationBodyKey(f.data.id, 'p', ai, 0, group), block); err != nil {
+		for index, group := range groups {
+			if !group.dirty {
+				continue
+			}
+			if err := f.setPointBlock(continuationBodyKey(f.data.id, 'p', ai, 0, index), group.block); err != nil {
 				return nil, class, false, err
 			}
 		}
 	}
+	f.fs.readOnly = false
 	f.data.windowDirty = true // Publication advances the owning revision even for an empty patch.
 	if err := f.fs.flush(); err != nil {
 		return nil, class, false, err
 	}
 	if len(overlay.prefixes) != 0 {
+		class.WindowFallback = store.NativeWindowFallbackOwnership
 		return nil, class, false, nil
 	}
 	writes := make([]store.RelayoutKV, 0, len(overlay.values))

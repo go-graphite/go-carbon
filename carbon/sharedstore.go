@@ -496,6 +496,23 @@ func (app *App) configureTransferCache() {
 	core := app.Cache
 	app.MetricStore.SetTransferPending(core.Has, func() bool { return !core.IsEmpty() })
 	app.MetricStore.SetNativePendingCheck(core.Has)
+	app.Buckyd.SetNativeWindowCache(func() (float64, bool) {
+		info := core.GetInfo()
+		size, sizeOK := info["size"].(int64)
+		limit, limitOK := info["limit"].(int64)
+		if !sizeOK || !limitOK || limit <= 0 {
+			return 0, false
+		}
+		fraction := float64(size) / float64(limit)
+		if byteLimit, ok := info["byte_limit"].(int64); ok && byteLimit > 0 {
+			estimated, ok := info["estimated_bytes"].(int64)
+			if !ok {
+				return 0, false
+			}
+			fraction = max(fraction, float64(estimated)/float64(byteLimit))
+		}
+		return fraction, true
+	})
 	app.Buckyd.SetTransferFlush(func(ctx context.Context, names []string) error {
 		// Stop can hold App's lock while waiting for Buckyd handlers.
 		if !app.TryRLock() {

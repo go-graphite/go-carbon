@@ -1919,6 +1919,7 @@ func (app *App) startBuckyd() (err error) {
 		}
 		if conf.Prometheus.Enabled {
 			service := app.Buckyd
+			app.PromRegisterer.MustRegister(nativeWindowCollector{store: app.MetricStore, service: service})
 			app.PromRegisterer.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 				Name: "buckyd_transfer_max_compaction_debt_bytes",
 				Help: "Effective live transfer compaction debt cap in bytes; zero or negative means no debt check.",
