@@ -32,7 +32,9 @@ func TestFLCv2MembersReadAsOneStream(t *testing.T) {
 			if c.n > count {
 				t.Skip("multi-member file list cache round trip")
 			}
-			t.Parallel()
+			if c.n == total {
+				t.Parallel()
+			}
 			n, workers := c.n, c.workers
 			path := filepath.Join(t.TempDir(), "flc")
 			f, err := os.Create(path)

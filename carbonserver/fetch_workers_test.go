@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 	"github.com/go-graphite/go-carbon/points"
@@ -17,12 +18,18 @@ import (
 
 func fetchWorkersFixture(t testing.TB, count int) (*CarbonserverListener, []string, []bool) {
 	t.Helper()
+	return fetchWorkersFixtureOnFS(t, count, t.TempDir(), vfs.Default)
+}
+
+func fetchWorkersFixtureOnFS(t testing.TB, count int, dir string, fs vfs.FS) (*CarbonserverListener, []string, []bool) {
+	t.Helper()
 	const now = 1790000000
-	db, err := store.Open(t.TempDir(), store.Options{
+	opts := store.Options{
 		ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{},
 		SyncInterval: time.Hour, CacheSize: 4 << 20, MemTableSize: 1 << 20,
 		Now: func() time.Time { return time.Unix(now, 0) },
-	})
+	}
+	db, err := store.Open(dir, opts.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +62,7 @@ func fetchWorkersFixture(t testing.TB, count int) (*CarbonserverListener, []stri
 
 func TestFetchWorkersMatchSerial(t *testing.T) {
 	t.Parallel()
-	l, files, leafs := fetchWorkersFixture(t, 17)
+	l, files, leafs := fetchWorkersFixtureOnFS(t, 17, "/store", vfs.NewMem())
 	files = append(files, "missing", "directory", files[0])
 	leafs = append(leafs, true, false, true)
 	var want [][]byte
@@ -103,7 +110,7 @@ func TestFetchWorkersMatchSerial(t *testing.T) {
 
 func TestFetchWorkersBoundConcurrency(t *testing.T) {
 	t.Parallel()
-	l, files, leafs := fetchWorkersFixture(t, 12)
+	l, files, leafs := fetchWorkersFixtureOnFS(t, 12, "/store", vfs.NewMem())
 	l.maxFetchDataGoroutines = 3
 	var mu sync.Mutex
 	var active, peak, calls int
