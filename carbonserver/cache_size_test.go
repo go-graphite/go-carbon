@@ -39,6 +39,11 @@ func TestQueryCacheSizeMB(t *testing.T) {
 					t.Fatalf("%s: a 1 MB cache did not keep the response", compression)
 				}
 			}
+			// Once a unique response displaces an entry, this arm has
+			// reached its byte budget. More misses only refill it.
+			if listener.queryCache.ec.Items() < i+1 {
+				break
+			}
 		}
 		ec := listener.queryCache.ec
 		items[compression] = ec.Items()
@@ -55,9 +60,10 @@ func TestFindAndGlobCacheSizeMB(t *testing.T) {
 	t.Parallel()
 	listener := newDiscoveryCacheTestListener(t)
 	trie := listener.CurrentFileIndex().trieIdx
-	// 300 directories of 50 metrics with long names: 10-20 KB per result.
+	// Each directory produces a 10-20 KB response, enough to fill 1 MB.
+	const directories = 160
 	long := strings.Repeat("x", 200)
-	for dir := range 300 {
+	for dir := range directories {
 		for m := range 50 {
 			if listener.insertRealtimeMetric(trie, fmt.Sprintf("sized.d%03d.%s%02d", dir, long, m)) == nil {
 				t.Fatal("insert failed")
@@ -93,12 +99,12 @@ func TestFindAndGlobCacheSizeMB(t *testing.T) {
 			if tt.query("sized.d000.*") || !tt.query("sized.d000.*") {
 				t.Fatal("a 1 MB cache did not keep the result")
 			}
-			for dir := range 300 {
+			for dir := range directories {
 				tt.query(fmt.Sprintf("sized.d%03d.*", dir))
 			}
 			ec := tt.cache.ec
-			if ec.Size() > 1<<20 || ec.Items() >= 300 || ec.Items() < 20 {
-				t.Fatalf("%d entries take %d bytes after 300 results; want at least 20 within 1 MB", ec.Items(), ec.Size())
+			if ec.Size() > 1<<20 || ec.Items() >= directories || ec.Items() < 20 {
+				t.Fatalf("%d entries take %d bytes after %d results; want at least 20 within 1 MB", ec.Items(), ec.Size(), directories)
 			}
 		})
 	}

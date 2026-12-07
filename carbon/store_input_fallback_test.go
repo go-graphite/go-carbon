@@ -359,12 +359,12 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 			defer zapwriter.Test()()
 			saved := inputHandoffTimeout
 			// Keep the slow flush beyond the fallback no-request window.
-			inputHandoffTimeout = 2 * time.Second
+			inputHandoffTimeout = 300 * time.Millisecond
 			// The capable case checks uninterrupted ownership transfer, not
 			// the duration of opening a real store on a busy test machine.
 			// Only fallback cases need the short no-request deadline. Keep
 			// their slow-flush regression independent of that startup budget.
-			const slowFlush = 2500 * time.Millisecond
+			const slowFlush = 450 * time.Millisecond
 			if tc.successor == "handoff" {
 				inputHandoffTimeout = time.Minute
 			}

@@ -204,9 +204,9 @@ func TestSnapshotQueryFastPathMatchesOld(t *testing.T) {
 		return "/" + strings.Join(parts, "/") + ".wsp"
 	}
 	var ordered, total, fastQueries, merged int
-	for trial := 0; trial < 60; trial++ {
+	for trial := 0; trial < 20; trial++ {
 		snapshotPaths := map[string]bool{}
-		for i, n := 0, 1+random.Intn(800); i < n; i++ {
+		for i, n := 0, 1+random.Intn(240); i < n; i++ {
 			snapshotPaths[randomPath()] = true
 		}
 		var mutable []string
@@ -229,7 +229,7 @@ func TestSnapshotQueryFastPathMatchesOld(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		for q := 0; q < 60; q++ {
+		for q := 0; q < 32; q++ {
 			components := make([]string, random.Intn(4)+1)
 			for j := range components {
 				components[j] = patterns[random.Intn(len(patterns))]

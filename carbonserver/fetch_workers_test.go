@@ -54,6 +54,7 @@ func fetchWorkersFixture(t testing.TB, count int) (*CarbonserverListener, []stri
 }
 
 func TestFetchWorkersMatchSerial(t *testing.T) {
+	t.Parallel()
 	l, files, leafs := fetchWorkersFixture(t, 17)
 	files = append(files, "missing", "directory", files[0])
 	leafs = append(leafs, true, false, true)
@@ -101,6 +102,7 @@ func TestFetchWorkersMatchSerial(t *testing.T) {
 }
 
 func TestFetchWorkersBoundConcurrency(t *testing.T) {
+	t.Parallel()
 	l, files, leafs := fetchWorkersFixture(t, 12)
 	l.maxFetchDataGoroutines = 3
 	var mu sync.Mutex

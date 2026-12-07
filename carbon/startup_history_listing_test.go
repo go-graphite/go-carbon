@@ -4,7 +4,6 @@ package carbon
 
 import (
 	"fmt"
-	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
 	"math"
 	"os"
 	"sync"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/cache"
 	"github.com/go-graphite/go-carbon/internal/handoff"
+	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/klauspost/compress/zstd"
 	"github.com/lomik/zapwriter"
@@ -29,7 +29,7 @@ func TestStartupHistoryListsEveryLockedOlderPartition(t *testing.T) {
 	app := New("")
 	app.Config = NewConfig()
 	app.startupInput = s
-	encoder, err := zstd.NewWriter(nil)
+	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
 	if err != nil {
 		t.Fatal(err)
 	}

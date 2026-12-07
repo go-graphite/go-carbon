@@ -24,22 +24,36 @@ import (
 
 // newSealedRenderFixture packs and verifies a small deterministic v9 render fixture.
 func newSealedRenderFixture(b testing.TB) (*CarbonserverListener, *store.Store, *whisperio.ContinuationCodec, int, int) {
-	const now, count, metrics = 1700100000, 16384, 8
-	const first = now - count - 3600
-	ctx := context.Background()
-	codec := &whisperio.ContinuationCodec{}
-	db, err := store.Open(b.TempDir(), store.Options{ExactBlocks: true, TimeBuckets: true,
+	b.Helper()
+	return sealedRenderFixture(b, 8)
+}
+
+const sealedRenderNow = 1700100000
+
+func openSealedRenderStore(t testing.TB, dir string, codec *whisperio.ContinuationCodec) *store.Store {
+	t.Helper()
+	db, err := store.Open(dir, store.Options{ExactBlocks: true, TimeBuckets: true,
 		Continuation: codec, CacheSize: 16 << 20,
 		MetadataCacheSize: 4 << 20, MemTableSize: 4 << 20,
-		Now: func() time.Time { return time.Unix(now, 0) }})
+		Now: func() time.Time { return time.Unix(sealedRenderNow, 0) }})
 	if err != nil {
-		b.Fatal(err)
+		t.Fatal(err)
 	}
-	b.Cleanup(func() {
+	t.Cleanup(func() {
 		if err := db.Close(); err != nil {
-			b.Error(err)
+			t.Error(err)
 		}
 	})
+	return db
+}
+
+func sealedRenderFixture(b testing.TB, metrics int) (*CarbonserverListener, *store.Store, *whisperio.ContinuationCodec, int, int) {
+	b.Helper()
+	const count = 16384
+	const first = sealedRenderNow - count - 3600
+	ctx := context.Background()
+	codec := &whisperio.ContinuationCodec{}
+	db := openSealedRenderStore(b, b.TempDir(), codec)
 	rng := rand.New(rand.NewSource(73))
 	want := make(map[string][]float64)
 	for m := range metrics {

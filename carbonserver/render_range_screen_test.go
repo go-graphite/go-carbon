@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"runtime"
 	"sort"
 	"sync/atomic"
 	"syscall"
@@ -67,6 +66,11 @@ const rangeScreenNow = 1790000000
 
 func newRangeScreenFixture(t testing.TB, step int, cacheBytes int64) (*CarbonserverListener, *store.Store, *rangeScreenCodec, []string, *atomic.Int64) {
 	t.Helper()
+	return newRangeScreenFixtureWithSeries(t, step, cacheBytes, 16)
+}
+
+func newRangeScreenFixtureWithSeries(t testing.TB, step int, cacheBytes int64, series int) (*CarbonserverListener, *store.Store, *rangeScreenCodec, []string, *atomic.Int64) {
+	t.Helper()
 	stamp := &atomic.Int64{}
 	stamp.Store(rangeScreenNow)
 	codec := &rangeScreenCodec{ContinuationCodec: &whisperio.ContinuationCodec{ReuseBlockKeys: true}}
@@ -86,7 +90,7 @@ func newRangeScreenFixture(t testing.TB, step int, cacheBytes int64) (*Carbonser
 	l.logger, l.accessLogger = zap.NewNop(), zap.NewNop()
 	l.SetMetricStore(db)
 	rng := rand.New(rand.NewSource(17))
-	names := make([]string, 16)
+	names := make([]string, series)
 	for i := range names {
 		name := fmt.Sprintf("dashboard.service.requests.by_host.app-%03d.count", i)
 		names[i] = name
@@ -246,85 +250,68 @@ func BenchmarkRenderRangeScreen(b *testing.B) {
 // independent runs must emit identical protobufs, including recent-write
 // invalidation at minute 16 and a historical correction at minute 24.
 func TestRenderRangeMovingWindowScreen(t *testing.T) {
+	t.Parallel()
 	for _, step := range []int{1, 60} {
 		for _, cacheBytes := range []int64{8 << 20, 32 << 10} {
-			var oracle [][]byte
-			for _, cached := range []bool{false, true} {
-				t.Run(fmt.Sprintf("step%d/cache%d/cached%v", step, cacheBytes, cached), func(t *testing.T) {
-					l, db, codec, names, stamp := newRangeScreenFixture(t, step, cacheBytes)
-					if err := l.SetQueryRangeCache(cached, 1, 30*time.Minute); err != nil {
-						t.Fatal(err)
-					}
-					if c := l.queryRangeCache.Load(); c != nil {
-						c.now = func() time.Time { return time.Unix(stamp.Load(), 0) }
-					}
-					var got [][]byte
-					var latency []int64
-					var cpuTotal int64
-					var allocated, allocs, tableBytes uint64
-					codec.bytes, codec.calls, codec.count = 0, 0, true
-					for refresh := range 31 {
-						until := int32(rangeScreenNow - 1800 + refresh*60)
-						from := until - 3600
-						stamp.Store(int64(until))
-						if refresh == 16 || refresh == 24 {
-							age := 300
-							if refresh == 24 {
-								age = 2700
-							}
-							for _, name := range names {
-								if err := db.UpdateMany(context.Background(), name, []store.Point{{Timestamp: int64(until) - int64(age), Value: 12345 + float64(refresh)}}); err != nil {
-									t.Fatal(err)
+			t.Run(fmt.Sprintf("step%d/cache%d", step, cacheBytes), func(t *testing.T) {
+				t.Parallel()
+				var oracle [][]byte
+				for _, cached := range []bool{false, true} {
+					t.Run(fmt.Sprintf("cached%v", cached), func(t *testing.T) {
+						// One series per input shape: counters, decimals, noise and gaps.
+						l, db, _, names, stamp := newRangeScreenFixtureWithSeries(t, step, cacheBytes, 4)
+						if err := l.SetQueryRangeCache(cached, 1, 30*time.Minute); err != nil {
+							t.Fatal(err)
+						}
+						if c := l.queryRangeCache.Load(); c != nil {
+							c.now = func() time.Time { return time.Unix(stamp.Load(), 0) }
+						}
+						var got [][]byte
+						for refresh := range 31 {
+							until := int32(rangeScreenNow - 1800 + refresh*60)
+							from := until - 3600
+							stamp.Store(int64(until))
+							if refresh == 16 || refresh == 24 {
+								age := 300
+								if refresh == 24 {
+									age = 2700
+								}
+								for _, name := range names {
+									if err := db.UpdateMany(context.Background(), name, []store.Point{{Timestamp: int64(until) - int64(age), Value: 12345 + float64(refresh)}}); err != nil {
+										t.Fatal(err)
+									}
 								}
 							}
-						}
-						beforeFS := db.Stats().FS
-						var beforeMem, afterMem runtime.MemStats
-						runtime.ReadMemStats(&beforeMem)
-						var before, after syscall.Rusage
-						_ = syscall.Getrusage(syscall.RUSAGE_SELF, &before)
-						for _, name := range names {
-							start := time.Now()
-							r, err := l.fetchSingleMetric(context.Background(), name, "alias", from, until)
-							if err != nil {
-								t.Fatal(err)
-							}
-							wire, err := r.proto3().MarshalVT()
-							if err != nil {
-								t.Fatal(err)
-							}
-							latency = append(latency, time.Since(start).Nanoseconds())
-							got = append(got, wire)
-						}
-						_ = syscall.Getrusage(syscall.RUSAGE_SELF, &after)
-						cpuTotal += after.Utime.Nano() + after.Stime.Nano() - before.Utime.Nano() - before.Stime.Nano()
-						runtime.ReadMemStats(&afterMem)
-						allocated += afterMem.TotalAlloc - beforeMem.TotalAlloc
-						allocs += afterMem.Mallocs - beforeMem.Mallocs
-						afterFS := db.Stats().FS
-						tableBytes += afterFS.Bytes[store.FSRead][store.FSTable] - beforeFS.Bytes[store.FSRead][store.FSTable]
-					}
-					codec.count = false
-					if cached {
-						if len(got) != len(oracle) {
-							t.Fatal("response count differs")
-						}
-						for i, wire := range got {
-							if !bytes.Equal(wire, oracle[i]) {
-								t.Fatalf("response differs at refresh=%d series=%d", i/len(names), i%len(names))
+							for _, name := range names {
+								r, err := l.fetchSingleMetric(context.Background(), name, "alias", from, until)
+								if err != nil {
+									t.Fatal(err)
+								}
+								wire, err := r.proto3().MarshalVT()
+								if err != nil {
+									t.Fatal(err)
+								}
+								got = append(got, wire)
 							}
 						}
-						if l.metrics.RangeCacheHit != 416 || l.metrics.RangeCacheMiss != 80 {
-							t.Fatalf("hits=%d misses=%d", l.metrics.RangeCacheHit, l.metrics.RangeCacheMiss)
+						if cached {
+							if len(got) != len(oracle) {
+								t.Fatal("response count differs")
+							}
+							for i, wire := range got {
+								if !bytes.Equal(wire, oracle[i]) {
+									t.Fatalf("response differs at refresh=%d series=%d", i/len(names), i%len(names))
+								}
+							}
+							if l.metrics.RangeCacheHit != uint64(26*len(names)) || l.metrics.RangeCacheMiss != uint64(5*len(names)) {
+								t.Fatalf("hits=%d misses=%d", l.metrics.RangeCacheHit, l.metrics.RangeCacheMiss)
+							}
+						} else {
+							oracle = got
 						}
-					} else {
-						oracle = got
-					}
-					sort.Slice(latency, func(i, j int) bool { return latency[i] < latency[j] })
-					n := float64(len(got))
-					t.Logf("requests=%d hits=%d misses=%d cpu_ns/series=%.0f B/series=%.0f allocs/series=%.1f encoded_B/series=%.1f KV/series=%.1f table_B/series=%.1f p50_ns=%d p99_ns=%d", len(got), l.metrics.RangeCacheHit, l.metrics.RangeCacheMiss, float64(cpuTotal)/n, float64(allocated)/n, float64(allocs)/n, float64(codec.bytes)/n, float64(codec.calls)/n, float64(tableBytes)/n, latency[len(latency)/2], latency[len(latency)*99/100])
-				})
-			}
+					})
+				}
+			})
 		}
 	}
 }

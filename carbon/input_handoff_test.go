@@ -203,6 +203,20 @@ func startHandoffTestApp(t *testing.T, app *App) *Config {
 	return &cfg
 }
 
+func awaitHandoffSnapshot(t *testing.T, app *App) {
+	t.Helper()
+	cs := app.Carbonserver
+	awaitTestProgress(t, "initial handoff index", func() bool {
+		return cs.CurrentFileIndex() != nil
+	}, testLogProgress)
+	if !cs.HasMappedIndex() {
+		// The first scan may publish a heap trie. Request the ordinary
+		// follow-up scan instead of restarting the whole app to map it.
+		cs.RequestFileScan()
+		awaitTestProgress(t, "mapped handoff index", cs.HasMappedIndex, testLogProgress)
+	}
+}
+
 // handoffSuccessor selects capabilities for the shared successor stub.
 func handoffSuccessor(t *testing.T, input bool) string {
 	t.Helper()
@@ -342,6 +356,16 @@ func testRestartHandsInputOver(t *testing.T) {
 						lastMu.Unlock()
 						time.Sleep(2 * time.Millisecond)
 					}
+					if tc.input {
+						// Wait for the successor to consume the last writes.
+						if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+							failed.Store(c, err)
+						} else if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+							failed.Store(c, err)
+						} else if _, err := io.Copy(io.Discard, conn); err != nil {
+							failed.Store(c, err)
+						}
+					}
 				})
 			}
 			deadline = time.Now().Add(5 * time.Second)
@@ -446,7 +470,7 @@ func testRestartHandsInputOver(t *testing.T) {
 				t.Fatal("legacy owner did not exercise socket takeover before opening storage")
 			}
 			if tc.input {
-				failed.Range(func(c, err any) bool { t.Fatalf("client %v write failed: %v", c, err); return false })
+				failed.Range(func(c, err any) bool { t.Fatalf("client %v input failed: %v", c, err); return false })
 				for _, want := range []string{"input handed over", "took over input from stopping instance", "input tail loaded"} {
 					if !strings.Contains(logs, want) {
 						t.Fatalf("missing %q: %s", want, logs)
@@ -465,6 +489,11 @@ func testRestartHandsInputOver(t *testing.T) {
 				}
 				return
 			}
+			// Check final parity after pending writes have reached disk. The
+			// freshness checks above still run during socket takeover.
+			awaitTestProgress(t, "successor persisted handed-off input", next.Cache.IsEmpty, func() any {
+				return next.Cache.Size()
+			})
 			read := func(target string, from, until int64) map[int64]float64 {
 				url := fmt.Sprintf("http://%s/render/?target=%s&from=%d&until=%d&format=json", cfg.Carbonserver.Listen, target, from, until)
 				resp, err := http.Get(url)

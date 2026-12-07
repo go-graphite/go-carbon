@@ -14,6 +14,7 @@ import (
 )
 
 func TestMetricStoreCheckpointPreservesCatalogAndPendingNames(t *testing.T) {
+	t.Parallel()
 	for _, mapped := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mapped=%v", mapped), func(t *testing.T) {
 			db, err := store.Open(t.TempDir(), store.Options{SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
@@ -115,6 +116,7 @@ func TestMetricStoreCheckpointPreservesCatalogAndPendingNames(t *testing.T) {
 // Upgrading from a Whisper-root catalog must reuse its base and overlay even
 // when source completion selects the store directory for filesystem accounting.
 func TestCompletedStoreReusesWhisperRootCheckpoint(t *testing.T) {
+	t.Parallel()
 	cache, root, entries := snapshotFixture(t)
 	first := overlayListener(t, cache, root)
 	first.insertRealtimeMetric(first.CurrentFileIndex().trieIdx, "pending.only")
@@ -157,6 +159,7 @@ func TestCompletedStoreReusesWhisperRootCheckpoint(t *testing.T) {
 }
 
 func TestWhisperRootCheckpointStillValidatesIdentityAndContents(t *testing.T) {
+	t.Parallel()
 	cache, root, _ := snapshotFixture(t)
 	db, err := store.Open(t.TempDir(), store.Options{CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {

@@ -3,6 +3,7 @@ package carbonserver
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
+	"github.com/go-graphite/go-carbon/internal/whisperio"
 	"go.uber.org/zap"
 )
 
@@ -116,11 +118,25 @@ func benchmarkRenderRangeLatency(b *testing.B, mix string, readers int, enabled 
 // Count actual LSM point lookups and prefix walks, including validation, rather
 // than counting Store.Fetch calls or in-memory continuation/state-cache hits.
 func TestRenderRangeStorageReads(t *testing.T) {
+	if isolatedCarbonserverTest(t) {
+		return
+	}
+	// All four arms start with the same packed data. Checkpoint shares
+	// immutable tables, while each arm gets its own updates and caches.
+	const metrics = 3
+	_, seed, _, first, count := sealedRenderFixture(t, metrics)
 	for _, memo := range []bool{true, false} {
 		results := map[bool][]uint64{}
 		for _, enabled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("memo%v/cache%v", memo, enabled), func(t *testing.T) {
-				l, db, _, first, count := newSealedRenderFixture(t)
+				dir := filepath.Join(t.TempDir(), "checkpoint")
+				if err := seed.Checkpoint(dir); err != nil {
+					t.Fatal(err)
+				}
+				db := openSealedRenderStore(t, dir, &whisperio.ContinuationCodec{})
+				l := NewCarbonserverListener(nil)
+				l.logger = zap.NewNop()
+				l.SetMetricStore(db)
 				if !memo {
 					restore := db.DisableMetadataCacheForTest()
 					defer restore()
@@ -134,7 +150,7 @@ func TestRenderRangeStorageReads(t *testing.T) {
 				fetch := func(from, until int) uint64 {
 					done := store.CountStoreReadsForTest()
 					defer done()
-					for m := range 8 {
+					for m := range metrics {
 						if _, err := l.fetchMetricStoreSeries(context.Background(), db, fmt.Sprintf("sealed.render.m%d", m), from, until); err != nil {
 							t.Fatal(err)
 						}
@@ -142,7 +158,7 @@ func TestRenderRangeStorageReads(t *testing.T) {
 					return done()
 				}
 				counts := []uint64{fetch(first, first+count), fetch(first+1, first+count+1), fetch(first+2, first+count/2)}
-				for m := range 8 {
+				for m := range metrics {
 					if err := db.UpdateMany(context.Background(), fmt.Sprintf("sealed.render.m%d", m), []store.Point{{Timestamp: 1700099990, Value: 9}}); err != nil {
 						t.Fatal(err)
 					}
@@ -151,6 +167,9 @@ func TestRenderRangeStorageReads(t *testing.T) {
 				results[enabled] = counts
 				t.Logf("reads/render cold=%d moving_hit=%d historical_hit=%d revised=%d repeated=%d", counts[0], counts[1], counts[2], counts[3], counts[4])
 			})
+		}
+		if len(results) != 2 {
+			continue
 		}
 		for i, label := range []string{"cold", "moving_hit", "historical_hit", "revised", "repeated"} {
 			off, on := results[false][i], results[true][i]

@@ -10,9 +10,9 @@ import (
 	"time"
 )
 
-// Tests that change the scan planner's global hooks own a process, so the
-// other index tests can run alongside them. Coverage stays in-process.
-func isolatedScanTest(t *testing.T) bool {
+// Tests that change global hooks or measure process-wide allocation and read
+// counters own a process. Coverage stays in-process.
+func isolatedCarbonserverTest(t *testing.T) bool {
 	t.Helper()
 	const key = "GO_CARBONSERVER_ISOLATED_TEST"
 	if os.Getenv(key) == t.Name() || testing.CoverMode() != "" {
@@ -33,11 +33,11 @@ func isolatedScanTest(t *testing.T) bool {
 	if deadline, ok := t.Deadline(); ok {
 		args = append(args, "-test.timeout="+time.Until(deadline).String())
 	}
-	cmd := exec.Command(path, args...)
+	cmd := exec.CommandContext(t.Context(), path, args...)
 	cmd.Env = append(os.Environ(), key+"="+t.Name())
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("isolated scan: %v\n%s", err, output)
+		t.Fatalf("isolated test: %v\n%s", err, output)
 	}
 	if testing.Verbose() {
 		t.Logf("%s", output)

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
@@ -317,43 +318,45 @@ func TestIncrementalPendingCleanupRunsWithZeroWorkersAndNoAdmissionSpace(t *test
 }
 
 func TestIncrementalDiskReservationsDoNotOvercommitOrDeadlock(t *testing.T) {
-	directory := t.TempDir()
-	const reservation = 600
-	m := &incrementalStoreMigration{diskFree: func(string) (uint64, error) { return 1000, nil }}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	first, err := m.waitDisk(ctx, directory, reservation, reservation)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Reserve arithmetic only; these test jobs allocate no actual disk blocks.
-	second := make(chan func(), 1)
-	failure := make(chan error, 1)
-	go func() {
-		release, err := m.waitDisk(ctx, directory, reservation, reservation)
+	synctest.Test(t, func(t *testing.T) {
+		directory := t.TempDir()
+		const reservation = 600
+		m := &incrementalStoreMigration{diskFree: func(string) (uint64, error) { return 1000, nil }}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		first, err := m.waitDisk(ctx, directory, reservation, reservation)
 		if err != nil {
-			failure <- err
-		} else {
-			second <- release
+			t.Fatal(err)
 		}
-	}()
-	waitMigration(t, func() bool { return m.spaceWaiting.Load() == 1 })
-	select {
-	case release := <-second:
-		release()
-		t.Fatal("both workers reserved the same free disk space")
-	default:
-	}
-	first()
-	select {
-	case release := <-second:
-		release()
-	case err := <-failure:
-		t.Fatal(err)
-	case <-ctx.Done():
-		t.Fatal("headroom release did not allow another metric to progress")
-	}
-	checkMigrationDiskReleased(t, m)
+		// Reserve arithmetic only; these test jobs allocate no actual disk blocks.
+		second := make(chan func(), 1)
+		failure := make(chan error, 1)
+		go func() {
+			release, err := m.waitDisk(ctx, directory, reservation, reservation)
+			if err != nil {
+				failure <- err
+			} else {
+				second <- release
+			}
+		}()
+		waitMigration(t, func() bool { return m.spaceWaiting.Load() == 1 })
+		select {
+		case release := <-second:
+			release()
+			t.Fatal("both workers reserved the same free disk space")
+		default:
+		}
+		first()
+		select {
+		case release := <-second:
+			release()
+		case err := <-failure:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal("headroom release did not allow another metric to progress")
+		}
+		checkMigrationDiskReleased(t, m)
+	})
 }
 
 func TestIncrementalMigrationSkipsRejectedSourceAndKeepsIt(t *testing.T) {

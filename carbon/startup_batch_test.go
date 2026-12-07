@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
 	"math"
 	"os"
 	"os/exec"
@@ -15,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	store "github.com/go-graphite/go-carbon/internal/chunkstore"
-
 	"github.com/go-graphite/go-carbon/cache"
+	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/recovery"
+	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/klauspost/compress/zstd"
 )
@@ -119,9 +118,7 @@ func captureStoredDifferential(t *testing.T, newFormat bool) {
 			t.Fatal(err)
 		}
 	}
-	for name, want := range wants {
-		assertDirectStoreDifferential(t, fast, ref, name, want)
-	}
+	assertDirectStoreDifferentials(t, fast, ref, wants)
 }
 
 func TestCaptureBatchTagAliasOrder(t *testing.T) {

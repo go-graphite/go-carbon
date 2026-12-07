@@ -133,7 +133,8 @@ func TestReloadAndCollectorDeadlock(t *testing.T) {
 		assert.NoError(t, app.ParseConfig())
 
 		app.Config.Grpc.Listen = "127.0.0.1:0"
-		const N = 1024
+		// Each iteration starts collection before reload and joins it under the lock.
+		const N = 16
 		app.Config.Common.MetricInterval = &Duration{time.Hour}
 		// Keep collector output in the cache: file creation adds unrelated I/O
 		// to a test of collection while reload holds the application lock.

@@ -10,6 +10,7 @@ import (
 )
 
 func TestMetricStoreRefreshOnlyNewNames(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := store.Open(t.TempDir(), store.Options{SyncInterval: time.Hour})
 	if err != nil {
@@ -59,6 +60,7 @@ func TestMetricStoreRefreshOnlyNewNames(t *testing.T) {
 }
 
 func TestMetricStoreRefreshRebuildsChangedPolicy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := store.Open(t.TempDir(), store.Options{SyncInterval: time.Hour})
 	if err != nil {

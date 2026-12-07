@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/persister"
@@ -18,9 +19,11 @@ import (
 
 func expirationTestDB(t *testing.T, now *time.Time) *store.Store {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "store"), store.Options{
+	// Policy tests exercise the real store without depending on disk durability.
+	opts := store.Options{
 		Now: func() time.Time { return *now }, SyncInterval: time.Hour,
-	})
+	}
+	db, err := store.Open("store", opts.WithFS(vfs.NewMem()))
 	if err != nil {
 		t.Fatal(err)
 	}

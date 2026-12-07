@@ -18,6 +18,7 @@ import (
 )
 
 func TestRenderRangeCacheResponseFormats(t *testing.T) {
+	t.Parallel()
 	l, server := newQueryCacheTestServer(t, queryCacheTestMetrics, 3600, renderSampleMixed)
 	l.initializeCaches()
 	l.SetQueryCacheEnabled(false)
@@ -57,7 +58,8 @@ func TestRenderRangeCacheResponseFormats(t *testing.T) {
 }
 
 func TestRenderRangeCacheInvalidationAndOverlay(t *testing.T) {
-	l, db, _, names, stamp := newRangeScreenFixture(t, 1, 8<<20)
+	t.Parallel()
+	l, db, _, names, stamp := newRangeScreenFixtureWithSeries(t, 1, 8<<20, 1)
 	var overlay []points.Point
 	l.cacheGet = func(string) []points.Point { return overlay }
 	oracle := NewCarbonserverListener(l.cacheGet)
@@ -167,6 +169,7 @@ func TestRenderRangeCacheInvalidationAndOverlay(t *testing.T) {
 }
 
 func TestRenderRangeCacheImportEpoch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, Now: func() time.Time { return time.Unix(rangeScreenNow, 0) }})
 	if err != nil {
@@ -212,7 +215,8 @@ func TestRenderRangeCacheImportEpoch(t *testing.T) {
 }
 
 func TestRenderRangeCacheConcurrentRevision(t *testing.T) {
-	l, db, _, names, stamp := newRangeScreenFixture(t, 1, 8<<20)
+	t.Parallel()
+	l, db, _, names, stamp := newRangeScreenFixtureWithSeries(t, 1, 8<<20, 1)
 	name := names[0]
 	if err := l.SetQueryRangeCache(true, 1, 30*time.Minute); err != nil {
 		t.Fatal(err)
@@ -250,7 +254,8 @@ func TestRenderRangeCacheConcurrentRevision(t *testing.T) {
 }
 
 func TestRenderRangeCacheRetentionBoundary(t *testing.T) {
-	l, db, _, names, stamp := newRangeScreenFixture(t, 1, 8<<20)
+	t.Parallel()
+	l, db, _, names, stamp := newRangeScreenFixtureWithSeries(t, 1, 8<<20, 1)
 	if err := l.SetQueryRangeCache(true, 1, 30*time.Minute); err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +284,8 @@ func TestRenderRangeCacheRetentionBoundary(t *testing.T) {
 }
 
 func TestRenderRangeCacheBudgetAndConcurrentReaders(t *testing.T) {
-	l, _, _, names, stamp := newRangeScreenFixture(t, 1, 8<<20)
+	t.Parallel()
+	l, _, _, names, stamp := newRangeScreenFixtureWithSeries(t, 1, 8<<20, 4)
 	if err := l.SetQueryRangeCache(true, 1, 30*time.Minute); err != nil {
 		t.Fatal(err)
 	}

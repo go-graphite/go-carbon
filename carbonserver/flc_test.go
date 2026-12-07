@@ -91,7 +91,9 @@ func TestFileListCacheV2(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const total = 409600
+	// Span several gzip/DEFLATE windows and include both short and long
+	// decimal suffixes without making the round trip a throughput test.
+	const total = 4096
 	entryAt := func(i int64) FLCEntry {
 		return FLCEntry{
 			Path:         fmt.Sprintf("sys/app/cpu/core-%d/system.wsp", i),

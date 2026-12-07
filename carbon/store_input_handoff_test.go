@@ -405,26 +405,25 @@ func testDumpStopStopsPersisterAlongsideWarmup(t *testing.T) {
 			t.Cleanup(func() { earlyPersisterStop = saved; checkpointWarmHook = nil })
 			root := t.TempDir()
 			cfg := handoffTestConfig(t, root)
+			cfg.Carbonserver.ScanFrequency = &Duration{time.Hour}
 			app := New(filepath.Join(root, "go-carbon.conf"))
 			app.Config = cfg
 			if err := app.Start(); err != nil {
 				t.Fatal(err)
 			}
 			defer app.Stop()
-			deadline := time.Now().Add(5 * time.Second)
-			for !app.Carbonserver.HasMappedIndex() {
-				if time.Now().After(deadline) {
-					t.Fatal("snapshot did not complete")
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			awaitHandoffSnapshot(t, app)
 			var stoppedDuringWarmup bool
 			checkpointWarmHook = func() {
-				// Hold the warmup until the persister stop is logged, or 2 s.
+				// Only the concurrent case needs to hold warmup until the
+				// stop arrives. The serial case checks the actual log order.
 				end := time.Now().Add(2 * time.Second)
-				for time.Now().Before(end) {
+				for {
 					if strings.Contains(zapwriter.TestString(), "persister stopped with input active") {
 						stoppedDuringWarmup = true
+						return
+					}
+					if !early || time.Now().After(end) {
 						return
 					}
 					time.Sleep(5 * time.Millisecond)
@@ -442,6 +441,9 @@ func testDumpStopStopsPersisterAlongsideWarmup(t *testing.T) {
 				if !strings.Contains(logs, want) {
 					t.Fatalf("missing %q: %s", want, logs)
 				}
+			}
+			if !early && strings.Index(logs, "persister stopped with input active") < strings.Index(logs, "pending checkpoint names warmed with input active") {
+				t.Fatal("persister stopped before warmup completed", logs)
 			}
 			app.ReleaseForHandoff()
 		})

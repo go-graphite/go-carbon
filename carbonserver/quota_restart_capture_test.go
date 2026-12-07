@@ -14,6 +14,7 @@ import (
 )
 
 func TestRestartCaptureEnforcesCreationQuota(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"tail", "capture", "grouped-history", "grouped-live", "diversion", "captured-diversion"} {
 		t.Run(mode, func(t *testing.T) {
 			l := NewCarbonserverListener(nil)
@@ -87,6 +88,7 @@ func TestRestartCaptureEnforcesCreationQuota(t *testing.T) {
 }
 
 func TestNativeRestartCaptureQuotaAndThroughput(t *testing.T) {
+	t.Parallel()
 	for _, mapped := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mapped=%t", mapped), func(t *testing.T) {
 			storePath := t.TempDir()
@@ -197,6 +199,7 @@ func TestNativeRestartCaptureQuotaAndThroughput(t *testing.T) {
 }
 
 func TestQuotaIndexReadiness(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, testQuotaIndexReadiness)
 }
 

@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
 	"math"
 	"os"
 	"os/exec"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/cache"
+	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-carbon/receiver/tcp"
 	"github.com/klauspost/compress/zstd"
@@ -169,7 +169,7 @@ func startupResumeGracefulPartialHistory(t *testing.T, newFormat bool) {
 	assertReleaseReplayBits(t, final.Get(want.Metric), want.Data)
 	db := releaseCrashStore(t, filepath.Join(t.TempDir(), "resumed"))
 	defer db.Close()
-	ref := releaseCrashStore(t, filepath.Join(t.TempDir(), "reference"))
+	ref := releaseCrashReference(t)
 	defer ref.Close()
 	batch, ok := final.PopNotConfirmed(want.Metric)
 	if !ok {
@@ -392,7 +392,7 @@ func TestStartupHistoryDurabilityCrashBitDifferential(t *testing.T) {
 			if err = db.Sync(); err != nil {
 				t.Fatal(err)
 			}
-			ref := releaseCrashStore(t, filepath.Join(t.TempDir(), "reference"))
+			ref := releaseCrashReference(t)
 			defer ref.Close()
 			if err = ref.UpdateMany(ctx, want.Metric, want.Data); err != nil {
 				t.Fatal(err)
