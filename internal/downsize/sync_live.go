@@ -189,6 +189,10 @@ func newSyncLiveBackend(o syncLiveOptions) *syncLiveBackend {
 func (b *syncLiveBackend) readContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	// A canceled wait leaves ctx canceled; callers observe it through the read.
 	_ = b.health.wait(ctx)
+	return b.readDeadline(ctx)
+}
+
+func (b *syncLiveBackend) readDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
 	budget := b.readTimeout
 	if budget <= 0 {
 		budget = 10 * time.Minute

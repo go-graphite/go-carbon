@@ -27,6 +27,8 @@ func (b *syncLiveBackend) Process(ctx context.Context, store string, port int) (
 	}
 	u.Host = net.JoinHostPort(u.Hostname(), strconv.Itoa(port))
 	u.Path = "/metrics"
+	ctx, cancel := b.readDeadline(ctx)
+	defer cancel()
 	var start float64
 	err = b.wait(ctx, "ready process", store, func() error {
 		req, e := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
@@ -94,6 +96,9 @@ func (b *syncLiveBackend) Policies(ctx context.Context, store string, names []st
 			limit = min(limit, int(n))
 		}
 	}
+	// Info's read budget ends before the full policy requests begin.
+	ctx, cancel := b.readDeadline(ctx)
+	defer cancel()
 	for cursor := 0; cursor < len(present); cursor += limit {
 		subset := present[cursor:min(cursor+limit, len(present))]
 		body, e := (&protov3.MultiGlobRequest{Metrics: subset}).MarshalVT()
@@ -103,7 +108,7 @@ func (b *syncLiveBackend) Policies(ctx context.Context, store string, names []st
 		var data []byte
 		e = b.wait(ctx, "ready policy", store, func() error { var e error; data, e = b.postInfo(ctx, base, body); return e })
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("READY policy %s: %w", store, e)
 		}
 		var response protov3.MultiMetricsInfoResponse
 		if e = response.UnmarshalVT(data); e != nil {
@@ -134,11 +139,16 @@ func (b *syncLiveBackend) Policies(ctx context.Context, store string, names []st
 	return out, nil
 }
 func (b *syncLiveBackend) Readback(ctx context.Context, base, name string, from, until int64) (out syncSeries, err error) {
+	ctx, cancel := b.readDeadline(ctx)
+	defer cancel()
 	err = b.wait(ctx, "ready readback", base, func() error {
 		var e error
 		out, e = b.readbackOnce(ctx, base, name, from, until)
 		return e
 	})
+	if err != nil {
+		return out, fmt.Errorf("READY readback %s: %w", base, err)
+	}
 	return out, err
 }
 
