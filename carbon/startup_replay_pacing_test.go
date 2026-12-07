@@ -19,6 +19,9 @@ func TestStartupReplayLiveFirstCapacityModel(t *testing.T) {
 	// Each tick has five shared work slots and offers two live appends. An
 	// unpaced reader can take all the slots while it has a replay backlog.
 	const live, capacity, initial = 2, 5, 80
+	// The model runs at an 8-append queue scale; production uses a larger bound.
+	defer func(bound int64) { startupAppendBacklog = bound }(startupAppendBacklog)
+	startupAppendBacklog = 8
 	run := func(paced bool) (maxPending, backlog, yields int) {
 		sh := &startupShard{}
 		backlog = initial
@@ -46,7 +49,7 @@ func TestStartupReplayLiveFirstCapacityModel(t *testing.T) {
 	}
 	unpaced, _, _ := run(false)
 	bounded, backlog, yields := run(true)
-	if unpaced <= bounded || bounded > startupAppendBacklog+live || yields == 0 || backlog > live {
+	if unpaced <= bounded || bounded > int(startupAppendBacklog)+live || yields == 0 || backlog > live {
 		t.Fatalf("peak pending unpaced=%d paced=%d, remaining=%d, yield ticks=%d", unpaced, bounded, backlog, yields)
 	}
 	if eta := captureTimeLimit(50, 0); eta >= 0 {
@@ -125,11 +128,11 @@ func TestStartupReplayLiveFirstDrainAndHandoff(t *testing.T) {
 			defer unblock()
 			once := sync.OnceFunc(func() { close(entered); <-release })
 			s.observe = func(*points.Points) { once() }
-			const burst = startupAppendBacklog + 1
-			done := make(chan error, burst)
+			burst := startupAppendBacklog + 1
+			done := make(chan error, int(burst))
 			hot.SubmitCapture(record(1), 1, done)
 			<-entered
-			for i := 2; i <= burst; i++ {
+			for i := 2; i <= int(burst); i++ {
 				hot.SubmitCapture(record(i), 1, done)
 			}
 			app.finishStartupInput(core)
@@ -193,4 +196,30 @@ func TestStartupReplayLiveFirstDrainAndHandoff(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStartupReplayHealthySyncQueueDoesNotPace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Measured on a production store whose capture disk syncs in ~28 ms:
+		// about 70 appends per shard waited on the same sync while capture kept
+		// up with input. Replay must run in that state and yield once the queue
+		// nears its 256-request capacity or one append is stuck.
+		s := &startupInput{started: time.Now()}
+		sh := &startupShard{owner: s}
+		sh.pending.Store(70)
+		sh.appendDue.Store(int64(startupAppendLatency))
+		time.Sleep(28 * time.Millisecond)
+		if sh.appendPressure() {
+			t.Fatal("a healthy sync-bound queue paused replay")
+		}
+		sh.pending.Store(startupAppendBacklog + 1)
+		if !sh.appendPressure() {
+			t.Fatal("a half-full request queue did not pause replay")
+		}
+		sh.pending.Store(1)
+		time.Sleep(startupAppendLatency)
+		if !sh.appendPressure() {
+			t.Fatal("a stuck append did not pause replay")
+		}
+	})
 }

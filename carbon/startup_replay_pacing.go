@@ -1,12 +1,38 @@
 package carbon
 
-import "time"
-
-const (
-	startupAppendBacklog = 8
-	startupAppendLatency = 5 * time.Millisecond
-	startupReplayRetry   = 250 * time.Microsecond
+import (
+	"os"
+	"strconv"
+	"time"
 )
+
+// Live capture is behind when a shard's request queue (capacity 256) is half
+// full or one append has been in flight far longer than a normal fdatasync.
+// A steady queue of a few dozen appends that wait for the same sync is healthy:
+// on stores whose capture disk syncs in ~30 ms the earlier 8 appends / 5 ms
+// bound paused replay almost all the time while live capture kept up, so the
+// startup backlog grew without bound. Both bounds can be overridden at restart
+// with GO_CARBON_STARTUP_APPEND_BACKLOG and GO_CARBON_STARTUP_APPEND_LATENCY.
+var (
+	startupAppendBacklog = envInt64("GO_CARBON_STARTUP_APPEND_BACKLOG", 128)
+	startupAppendLatency = envDuration("GO_CARBON_STARTUP_APPEND_LATENCY", 250*time.Millisecond)
+)
+
+const startupReplayRetry = 250 * time.Microsecond
+
+func envInt64(key string, def int64) int64 {
+	if v, err := strconv.ParseInt(os.Getenv(key), 10, 64); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+
+func envDuration(key string, def time.Duration) time.Duration {
+	if v, err := time.ParseDuration(os.Getenv(key)); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
 
 func (s *startupShard) appendPressure() bool {
 	if s.pending.Load() > startupAppendBacklog {
