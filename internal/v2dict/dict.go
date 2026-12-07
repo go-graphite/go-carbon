@@ -2,12 +2,12 @@
 // policy index, flags), the VictoriaMetrics indexdb/mergeset analogue scoped
 // to the vshard.
 //
-// IDs are dense per (group, vshard), assigned at append and never reused: a
-// deleted name keeps its entry with FlagDeleted, and appending it again
-// assigns a new ID (revival). The name -> entry mapping is the only truth:
+// IDs are dense per (group, vshard), assigned at append, and an ID is reused
+// only by the same name in the same scope: a deleted name keeps its entry
+// and ID with FlagDeleted, and appending it again clears the flag (revival)
+// under the same ID and policy. The name -> entry mapping is the only truth:
 // the newest entry of a key wins, so a deletion or a revival is a newer
-// entry of the same key. ID -> name is an index of that mapping; an ID that
-// is no longer any name's newest entry (revived) is reported as unknown.
+// entry of the same key. ID -> name is an index of that mapping.
 //
 // Storage is an LSM of name-sorted, front-coded, mmapped level files plus a
 // bounded in-memory append level with a write-ahead log. The append level
@@ -43,7 +43,8 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-// FlagDeleted marks a deleted (expired) name. The ID is never reused.
+// FlagDeleted marks a deleted (expired) name. Its ID stays the name's: no
+// other name gets it, and a revival clears the flag.
 const FlagDeleted = 1
 
 // NoID marks a name Rekey maps to nothing (deleted in the donor).
@@ -433,8 +434,8 @@ func (d *Dict) Lookup(group string, vshard uint16, name []byte) (Entry, bool) {
 }
 
 // LookupID appends the name of (group, vshard, id) to dst and returns its
-// entry. It reports false for an ID never assigned or no longer any name's
-// newest entry (a revived name's old ID, which is always deleted).
+// entry, deleted or not. It reports false for an ID never assigned (or, in
+// a store written before revivals kept their ID, a revived name's old ID).
 func (d *Dict) LookupID(group string, vshard uint16, id uint32, dst []byte) ([]byte, Entry, bool) {
 	var ab [256]byte
 	var kb [keyBuf]byte
@@ -494,8 +495,9 @@ func (d *Dict) LookupID(group string, vshard uint16, id uint32, dst []byte) ([]b
 }
 
 // Append returns the live entry of (group, vshard, name), assigning the
-// next ID of the vshard with policy when the name is new or deleted. The
-// entry is durable after the next successful Sync.
+// next ID of the vshard with policy when the name is new, and clearing
+// FlagDeleted of a deleted name (revival: same ID; policy only when the entry
+// has none). The entry is durable after the next successful Sync.
 func (d *Dict) Append(group string, vshard uint16, name []byte, policy uint16) (Entry, bool, error) {
 	// AppendBatch copies a name and keeps no reference, so it reads name in place.
 	n := [1]NewName{{Group: group, VShard: vshard, Name: unsafe.String(unsafe.SliceData(name), len(name)), Policy: policy}}
@@ -504,7 +506,7 @@ func (d *Dict) Append(group string, vshard uint16, name []byte, policy uint16) (
 }
 
 // NewName is one name of AppendBatch: the request, then the name's live
-// entry and whether the batch assigned it.
+// entry and whether the batch assigned or revived it.
 type NewName struct {
 	Group   string
 	VShard  uint16
@@ -595,6 +597,16 @@ func (d *Dict) appendRun(sh *shard, names []NewName) error {
 			n.Created = n.Entry.Deleted()
 		}
 		if !n.Created {
+			continue
+		}
+		if n.Entry.Deleted() {
+			// Revival: the name keeps its ID, so every holder of the ID
+			// (producer bindings, L0, parts) stays valid.
+			n.Entry.Flags &^= FlagDeleted
+			if n.Entry.Policy == 0 {
+				n.Entry.Policy = n.Policy
+			}
+			d.put(sh, key, n.Entry)
 			continue
 		}
 		sk := key[:len(key)-len(n.Name)]
@@ -769,8 +781,23 @@ func (d *Dict) writePending() error {
 	return nil
 }
 
-// Sync makes every earlier append and delete durable: the point admission
-// waits on before it writes a journal record that uses a new ID. The fsync
+// Write hands every earlier append and delete, including the records the
+// shards still keep, to the log file without an fsync. Like an L0 run file it then survives a kill -9 (the page cache
+// holds it); the next Sync makes it durable against power loss too.
+func (d *Dict) Write() error {
+	if err := d.logShards(); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.writable(); err != nil {
+		return err
+	}
+	return d.writePending()
+}
+
+// Sync makes every earlier append and delete durable: a seal syncs before a
+// part carries an ID, so every ID a part names is durable first. The fsync
 // runs without the lock, so appends and lookups go on meanwhile; a frozen
 // append level's log is synced too until its level file is installed.
 func (d *Dict) Sync() error {
@@ -788,8 +815,8 @@ func (d *Dict) Sync() error {
 	}
 	log, frozenLog, gen := d.log, d.frozenLog, d.logSeq<<32|uint64(d.logRecs)
 	if gen <= d.synced {
-		// An earlier Sync, flush or open already covers every record: the
-		// producers' drains sync once per new-name batch, not per call.
+		// An earlier Sync, flush or open already covers every record: a
+		// seal with no new name since the last one costs no fsync.
 		d.mu.Unlock()
 		return nil
 	}

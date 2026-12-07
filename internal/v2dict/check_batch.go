@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"github.com/zeebo/xxh3"
 	"slices"
+
+	"github.com/zeebo/xxh3"
 )
 
-// NameID is an exact live-name assertion during catalog recovery.
+// NameID is an exact name/ID binding assertion during catalog recovery. A
+// deleted name still holds its ID.
 type NameID struct {
 	Group  string
 	VShard uint16
@@ -49,7 +51,7 @@ func (d *Dict) CheckNames(names []NameID) error {
 		}
 		if v != nil {
 			e := decode(v)
-			if e.Deleted() || e.ID != n.ID {
+			if e.ID != n.ID {
 				return fmt.Errorf("v2dict: name/ID mismatch")
 			}
 			checks[i].done = true
@@ -66,7 +68,7 @@ func (d *Dict) CheckNames(names []NameID) error {
 					want := append(scopeKey(key[:0], c.n.Group, c.n.VShard), c.n.Name...)
 					h := binary.LittleEndian.Uint64(l.m[l.hashOff+8*c.pos:])
 					if h != 0 && h == xxh3.Hash(want) {
-						if newer, ok := getLevels(s.levels[li+1:], want); ok && (newer.ID != c.n.ID || newer.Deleted()) {
+						if newer, ok := getLevels(s.levels[li+1:], want); ok && newer.ID != c.n.ID {
 							return fmt.Errorf("v2dict: name/ID mismatch")
 						}
 						c.done, c.pos = true, -1
@@ -95,11 +97,11 @@ func (d *Dict) CheckNames(names []NameID) error {
 			want := append(scopeKey(key[:0], n.Group, n.VShard), n.Name...)
 			e := decode(it.val)
 			// The reverse column is an index, not an authority. Validate its exact
-			// scope/name/ID and check newer name entries for deletion or revival.
-			if !it.valid || !bytes.Equal(it.key, want) || e.ID != n.ID || e.Deleted() {
+			// scope/name/ID and check newer name entries for another ID.
+			if !it.valid || !bytes.Equal(it.key, want) || e.ID != n.ID {
 				return fmt.Errorf("v2dict: name/ID mismatch")
 			}
-			if newer, ok := getLevels(s.levels[li+1:], want); ok && (newer.ID != n.ID || newer.Deleted()) {
+			if newer, ok := getLevels(s.levels[li+1:], want); ok && newer.ID != n.ID {
 				return fmt.Errorf("v2dict: name/ID mismatch")
 			}
 			c.done = true

@@ -46,7 +46,7 @@ func TestCompressedBlocks(t *testing.T) {
 					t.Fatalf("reverse %d", i)
 				}
 				it := levelIter{l: l}
-				if !it.seekGE(k) || !bytes.Equal(it.key, k) || decode(it.val) != want {
+				if !it.seekGE(k, nil) || !bytes.Equal(it.key, k) || decode(it.val) != want {
 					t.Fatalf("seek %d", i)
 				}
 				missing := bytes.Clone(k)
@@ -56,7 +56,7 @@ func TestCompressedBlocks(t *testing.T) {
 				}
 				if i%257 != 256 {
 					it = levelIter{l: l}
-					if !it.seekGE(missing) || !bytes.Equal(it.key, keys[i+1]) {
+					if !it.seekGE(missing, nil) || !bytes.Equal(it.key, keys[i+1]) {
 						t.Fatalf("gap seek %d", i)
 					}
 				}

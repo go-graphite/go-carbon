@@ -28,7 +28,8 @@ import (
 // are assigned in shuffled order, so ID order differs from name order. Every
 // ID-keyed merge output must be ID-keyed, carry the newest input generation,
 // and hold exactly the name-keyed output's records and envelopes, re-keyed.
-// A deleted name's records drop; an ID the dictionary never assigned fails.
+// A deleted name keeps its records until it revives, then its old ID's
+// records drop; an ID the dictionary never assigned fails.
 func TestIDKeyedMergeMatchesNameKeyed(t *testing.T) {
 	if coreTestProcess(t) {
 		return
@@ -300,32 +301,37 @@ func TestIDKeyedMergeMatchesNameKeyed(t *testing.T) {
 	if _, err = mergeParts(context.Background(), idDir, filepath.Join(idDir, "mixed.sst"), []v2part.Descriptor{m3, s6i}, 0, 0, true, nil, dict, nil); err == nil {
 		t.Fatal("merge of mixed key generations succeeded")
 	}
-	// A deleted name drops with all its records; the rest is unchanged.
+	// A deleted name keeps all its records: its expiry envelope masks older
+	// and classic data until the name revives.
 	dropped := names[0]
 	if ok, err := dict.Delete(string(group), v2part.Route(dropped), []byte(dropped)); err != nil || !ok {
 		t.Fatal("delete", ok, err)
 	}
 	next = v2part.PartID{0xA5, 3} // m3i's part, so rows compare byte for byte
-	path := filepath.Join(idDir, "dropped.sst")
+	path := filepath.Join(idDir, "deleted.sst")
 	dd, err := mergeParts(context.Background(), idDir, path, []v2part.Descriptor{m1i, m2i, latei}, 0, 0, true, nil, dict, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix := idKey(v2part.Key{Group: group, VShard: v2part.Route(dropped), Partition: m3i.Scope.Partition, Part: next, Metric: dropped})
-	prefix = prefix[:len(prefix)-5]
-	var want []KV
-	for _, kv := range expanded(partPath(idDir, m3i), m3i) {
-		if !bytes.HasPrefix(kv.Key, prefix) {
-			want = append(want, kv)
-		}
+	if got, want := expanded(path, dd), expanded(partPath(idDir, m3i), m3i); len(got) != len(want) {
+		t.Fatalf("deleted name: %d rows, want all %d", len(got), len(want))
 	}
-	got := expanded(path, dd)
-	if len(want) == len(expanded(partPath(idDir, m3i), m3i)) || len(got) != len(want) {
-		t.Fatalf("deleted name: %d rows, want %d", len(got), len(want))
+	// A revived name keeps its ID, so the merge keeps every record.
+	if e, _, err := dict.Append(string(group), v2part.Route(dropped), []byte(dropped), 0); err != nil || e.Deleted() {
+		t.Fatal("revive", e, err)
+	}
+	path = filepath.Join(idDir, "revived.sst")
+	dd, err = mergeParts(context.Background(), idDir, path, []v2part.Descriptor{m1i, m2i, latei}, 0, 0, true, nil, dict, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, want := expanded(path, dd), expanded(partPath(idDir, m3i), m3i)
+	if len(got) != len(want) {
+		t.Fatalf("revived name: %d rows, want all %d", len(got), len(want))
 	}
 	for i := range want {
 		if !bytes.Equal(got[i].Key, want[i].Key) || !bytes.Equal(got[i].Value, want[i].Value) {
-			t.Fatalf("deleted name: row %d differs", i)
+			t.Fatalf("revived name: row %d differs", i)
 		}
 	}
 	// A dictionary that never assigned the parts' IDs fails the merge.
@@ -341,8 +347,8 @@ func TestIDKeyedMergeMatchesNameKeyed(t *testing.T) {
 
 // TestMergeNamesCatalogLive: a merge keeps an ID-keyed metric without a
 // dictionary read when the catalog identity holds that ID as the name's
-// current one; any other ID (a revived name's old one, an identity that has
-// not resolved its ID) is decided by the dictionary.
+// current one; any other (an identity that has not resolved its ID) is
+// decided by the dictionary, which keeps a revived name's ID.
 func TestMergeNamesCatalogLive(t *testing.T) {
 	dict, err := v2dict.Open(t.TempDir(), v2dict.Options{})
 	if err != nil {
@@ -365,8 +371,8 @@ func TestMergeNamesCatalogLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	cur, _, err := dict.Append(group, vshard, []byte(name), 0)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || cur.ID != old.ID {
+		t.Fatalf("revival: ID %d -> %d, %v", old.ID, cur.ID, err)
 	}
 	key := func(id uint32) v2part.Key {
 		return v2part.Key{Group: h.policy.Group, VShard: vshard, ByID: true, Local: id}
@@ -377,13 +383,17 @@ func TestMergeNamesCatalogLive(t *testing.T) {
 		id   uint32
 		want bool
 	}{
-		{0, cur.ID, true}, {0, old.ID, false}, // no hint: the dictionary decides
-		{cur.ID + 1, cur.ID, true}, {cur.ID + 1, old.ID, false}, // the current ID only
+		{0, cur.ID, true},          // no hint: the dictionary decides
+		{cur.ID + 1, cur.ID, true}, // the current ID
 	} {
 		h.dictID.Store(c.hint)
 		if live, err := n.live(key(c.id), 7); err != nil || live != c.want {
 			t.Fatalf("hint %d, ID %d: live %v %v, want %v", c.hint, c.id, live, err, c.want)
 		}
+	}
+	h.dictID.Store(0)
+	if _, err := n.live(key(cur.ID+1), 7); err == nil || !strings.Contains(err.Error(), "never assigned") {
+		t.Fatalf("an ID never assigned: %v, want an error", err)
 	}
 	// The hint answers without the dictionary: a dictionary that never
 	// assigned the ID would fail the read.

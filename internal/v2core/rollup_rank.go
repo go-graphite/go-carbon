@@ -39,14 +39,20 @@ func (r *coreRollups) stageKey(s *rollupStage, m *PolicyIdentity, dict *v2dict.D
 // dictionary shard, so a first seal of many new names allocates nothing per
 // name; the seal syncs the dictionary before it writes a part.
 func (r *coreRollups) dictKeys(dict *v2dict.Dict) error {
-	// Admission (AdmitNames) resolved every name a producer drained; this
-	// appends only names that reached the seal by another route (L0 replay,
-	// moves, baselines) and orders the stages by ID.
+	// Admission resolved every name a producer drained; this appends only
+	// names that reached the seal by another route (L0 replay, moves,
+	// baselines), revives expired names that got points, and orders the
+	// stages by ID.
 	if err := r.identities.dictAppend(dict, r.stageMetrics); err != nil {
 		return err
 	}
 	for i := range r.stages {
 		s, m := &r.stages[i], r.stageMetrics[i]
+		if s.revive {
+			if err := m.dictRevive(dict); err != nil {
+				return err
+			}
+		}
 		s.sortKey = uint64(m.vshard)<<32 | uint64(m.dictID.Load()-1)
 	}
 	return nil

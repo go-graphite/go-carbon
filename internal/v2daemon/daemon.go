@@ -136,7 +136,7 @@ func openWithRecoveryWorkers(root string, c Config, hooks v2core.Hooks, workers 
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}
-	lock, existed, err := lockRoot(root, c)
+	lock, existed, upgrade, err := lockRoot(root, c)
 	if err != nil {
 		return nil, err
 	}
@@ -231,6 +231,12 @@ func openWithRecoveryWorkers(root string, c Config, hooks v2core.Hooks, workers 
 		if err != nil {
 			_ = s.Close()
 			return nil, fmt.Errorf("load L0 run files: %w", err)
+		}
+	}
+	if upgrade {
+		if err := upgradeRestartVersion(root, c, e.ReconcileDictionary); err != nil {
+			_ = s.Close()
+			return nil, err
 		}
 	}
 	e.ResumeMerges()
@@ -383,7 +389,7 @@ func (p *Producer) AppendNumeric(rows []v2core.Row) error {
 
 // appendNamed resolves every name through the durable catalog. Returned
 // success only accepts memory. Inputs are borrowed for this call only. Sequence is the exact per-name input order supplied by caller.
-func (p *Producer) appendNamed(names []string, data []points.Point, sequence []uint64, clock int64) error {
+func (p *Producer) appendNamed(names []string, data []points.Point, sequence []uint64) error {
 	if p.failed != nil {
 		return p.failed
 	}
@@ -412,8 +418,8 @@ func (p *Producer) appendNamed(names []string, data []points.Point, sequence []u
 }
 
 // Append is the named layer's intake (raw TCP owners on layer 1).
-func (p *Producer) Append(names []string, _ []uint64, data []points.Point, sequence []uint64, clock int64) error {
-	return p.appendNamed(names, data, sequence, clock)
+func (p *Producer) Append(names []string, _ []uint64, data []points.Point, sequence []uint64, _ int64) error {
+	return p.appendNamed(names, data, sequence)
 }
 
 // Seal queues a core barrier. L1 syncs new catalog entries then submits it;
@@ -435,7 +441,7 @@ func (p *Producer) Seal() error {
 	return nil
 }
 
-// Drain syncs the catalog and the dictionary IDs of new names, then sends the exact queued order to core. On
+// Drain syncs the catalog, writes the dictionary IDs of new names, then sends the exact queued order to core. On
 // layer 3 core writes it to L0 run files at its next publication.
 func (p *Producer) Drain() error {
 	if p.failed != nil {
@@ -453,10 +459,12 @@ func (p *Producer) Drain() error {
 			return p.fail(err)
 		}
 	}
-	// New names got their packed dictionary IDs at admission; they are
-	// durable before core sees their points: at most one fsync per drain.
+	// New names got their packed dictionary IDs at admission; the drain
+	// writes their records to the dictionary log before core sees their
+	// points, without an fsync (the next seal syncs them, before a part
+	// names an ID).
 	if d := p.engine.Dictionary(); d != nil {
-		if err := d.Sync(); err != nil {
+		if err := d.Write(); err != nil {
 			return p.fail(err)
 		}
 	}

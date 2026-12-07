@@ -41,6 +41,11 @@ func ExportMoveDictionary(d v2part.Descriptor, dict *v2dict.Dict) (*MoveDictiona
 	if dict == nil {
 		return nil, errNoPartDict
 	}
+	// Admission writes names without an fsync: sync so every exported
+	// entry is durable on the donor (moves are rare; usually free).
+	if err := dict.Sync(); err != nil {
+		return nil, err
+	}
 	out := &MoveDictionary{Generation: dict.Generation()}
 	if out.Generation < d.DictGeneration {
 		return nil, errors.New("donor dictionary precedes part")

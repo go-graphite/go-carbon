@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -20,6 +21,7 @@ import (
 	"github.com/go-graphite/go-carbon/carbonserver"
 	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2daemon"
+	"github.com/go-graphite/go-carbon/internal/v2dict"
 	"github.com/go-graphite/go-carbon/internal/v2index"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/internal/v2read"
@@ -266,13 +268,60 @@ func (app *App) startV2() error {
 	// never call discovery, take a refresh mutex, or wait for this work.
 	// Without quotas (whose projection needs every name at once) a backlog is
 	// published in bounded chunks, back to back, so no publication is long.
-	// The base level of the discovery index lives in files (page cache).
-	if err := v.catalog.SetDir(filepath.Join(c.V2.Path, "index")); err != nil {
+	// Discovery is a projection, not a durable name copy: the startup refresh
+	// below derives it from the owners' canonical catalogs (the dictionary
+	// stays the existence authority), so nothing of it is kept at rest. Remove
+	// the startup projection files (base + name logs) an earlier build kept.
+	if err := os.RemoveAll(filepath.Join(c.V2.Path, "index")); err != nil {
 		return err
 	}
 	chunk := v2CatalogChunk
 	if v.quotas != nil {
 		chunk = 0
+	}
+	// With quotas the startup projection reads every name's parts anyway
+	// (publishV2QuotasContext), so it keeps the part-derived path.
+	var dict *v2dict.Dict
+	if v.quotas == nil {
+		dict = v.store.Core.DiscoveryDictionary()
+	}
+	// withClassic adds the classic names with prefix that masks do not hide.
+	// Both inputs are sorted and unique.
+	withClassic := func(names []string, masks map[string]bool, prefix string) []string {
+		var classic []string
+		start, _ := slices.BinarySearch(classicNames, prefix)
+		for _, name := range classicNames[start:] {
+			if !strings.HasPrefix(name, prefix) {
+				break
+			}
+			if !masks[name] {
+				classic = append(classic, name)
+			}
+		}
+		return v2read.MergeNames(names, classic)
+	}
+	// dictNames lists the visible names with prefix from the dictionary: its
+	// live entries are the visible v2 names (a name is admitted before its
+	// first point is durable and deleted once its expiry is), and a classic
+	// name needs a mask only when it is not visible, which is exactly a
+	// deleted entry. No part is read and owner hydration is not awaited.
+	// A glob's literal prefix answers find until the first publication.
+	dictNames := func(prefix string) []string {
+		live, deleted := dict.Names(runtime.GOMAXPROCS(0), []byte(prefix))
+		names := v2read.MergeNames(live...)
+		if len(classicNames) == 0 {
+			return names
+		}
+		masks := make(map[string]bool, len(deleted))
+		for _, name := range deleted {
+			if _, visible := slices.BinarySearch(names, name); !visible {
+				masks[name] = true
+			}
+		}
+		return withClassic(names, masks, prefix)
+	}
+	if dict != nil {
+		v.catalog.early = dictNames
 	}
 	var moreQueued bool
 	refreshOnce := func() (refreshErr error) {
@@ -281,20 +330,23 @@ func (app *App) startV2() error {
 			quotaFence = v.quotas.Fence()
 		}
 		old := v.catalog.Snapshot()
+		if !initialized && dict != nil {
+			if err := publishV2Dict(&v.catalog.Catalog, old.Revision()+1, dict, classicNames); err != nil {
+				return err
+			}
+			// Owners hydrate on demand (find fence, seal, publication) and
+			// one per maintenance tick, as without a dictionary: hydrating
+			// them all here held every owner's rollups and their recovery
+			// garbage at once (kill -9 at 2M names: +430 MB peak heap).
+			initialized = true
+			return nil
+		}
 		if !initialized {
-			names, masks, err := r.NamesWithMasks(ctx)
+			parts, masks, err := r.NamesWithMasks(ctx)
 			if err != nil {
 				return err
 			}
-			// Owner names arrive sorted and unique; only classic names are sorted.
-			var classic []string
-			for _, name := range classicNames {
-				if !masks[name] {
-					classic = append(classic, name)
-				}
-			}
-			slices.Sort(classic)
-			names = v2read.MergeNames(names, slices.Compact(classic))
+			names := withClassic(parts, masks, "")
 			if err := publishV2QuotasContext(ctx, v.quotas, quotaFence, r, names, historicalQuota); err != nil {
 				return err
 			}
@@ -388,7 +440,13 @@ func (app *App) startV2() error {
 		v.metrics.unregister = func() { app.PromRegisterer.Unregister(v.metrics) }
 	}
 	if mode != v2Shadow {
-		if err = app.Carbonserver.SetV2Catalog(&v.catalog, r.AwaitHydration); err != nil {
+		// Dictionary-derived names need no owner fence: find serves them
+		// while hydration continues; renders and info keep their own rules.
+		fence := r.AwaitHydration
+		if dict != nil {
+			fence = nil
+		}
+		if err = app.Carbonserver.SetV2Catalog(&v.catalog, fence); err != nil {
 			return err
 		}
 	}
@@ -450,6 +508,17 @@ func (app *App) startV2() error {
 	v.wg.Add(1)
 	go func() {
 		defer v.wg.Done()
+		failed := func(err error) bool {
+			if err != nil && ctx.Err() == nil {
+				zapwriter.Logger("v2").Error("v2 discovery publication failed", zap.Error(err))
+				v.server.Abort(err)
+			}
+			return err != nil
+		}
+		// The first publication runs at once, not at the first tick.
+		if failed(refresh()) {
+			return
+		}
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -490,12 +559,7 @@ func (app *App) startV2() error {
 
 					return refresh()
 				}
-				if err := maintain(); err != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					zapwriter.Logger("v2").Error("v2 discovery publication failed", zap.Error(err))
-					v.server.Abort(err)
+				if failed(maintain()) {
 					return
 				}
 			}
@@ -569,9 +633,29 @@ func (v *v2Runtime) close() {
 	}
 }
 
-// v2PublishedCatalog exposes only the latest immutable publication to HTTP.
+// v2PublishedCatalog exposes only the latest immutable publication to HTTP
+// and, until the first one, the dictionary's answer for a find prefix.
 // Its single background owner performs refresh and quota fencing.
-type v2PublishedCatalog struct{ v2index.Catalog }
+type v2PublishedCatalog struct {
+	v2index.Catalog
+	early   func(prefix string) []string // set before HTTP serves; nil without a dictionary
+	earlyMu sync.Mutex                   // one early listing at a time bounds its memory
+}
+
+// PrefixNames answers find before the first publication: the names with
+// prefix that publication holds, listed from the dictionary. A broad prefix
+// costs a listing, so concurrent early finds take turns.
+func (c *v2PublishedCatalog) PrefixNames(prefix string) ([]string, bool) {
+	if c.early == nil {
+		return nil, false
+	}
+	c.earlyMu.Lock()
+	defer c.earlyMu.Unlock()
+	if c.Snapshot().Revision() != 0 {
+		return nil, false
+	}
+	return c.early(prefix), true
+}
 
 // forceMerge (POST /admin/v2/merge) merges every owner's parts down to one per
 // group and time partition and replies {"merges": n}. Repeat until n is 0.
@@ -588,4 +672,35 @@ func (v *v2Runtime) forceMerge(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	fmt.Fprintf(w, "{\"merges\":%d}\n", n)
+}
+
+// publishV2Dict publishes the dictionary's live names as the startup
+// discovery view. The sizing and writing passes reuse one merge and one
+// set of dictionary cursors, including their block and append-level buffers.
+func publishV2Dict(c *v2index.Catalog, revision uint64, dict *v2dict.Dict, classic []string) error {
+	scan := dict.ScanSorted()
+	return c.PublishSorted(revision, func(add func([]byte)) {
+		i := 0
+		var scratch []byte
+		addClassic := func() {
+			scratch = append(scratch[:0], classic[i]...)
+			add(scratch)
+			i++
+		}
+		scan(func(name []byte, deleted bool) {
+			for i < len(classic) && classic[i] < string(name) {
+				addClassic()
+			}
+			// A dictionary entry replaces or masks the matching classic name.
+			if i < len(classic) && classic[i] == string(name) {
+				i++
+			}
+			if !deleted {
+				add(name)
+			}
+		})
+		for i < len(classic) {
+			addClassic()
+		}
+	})
 }

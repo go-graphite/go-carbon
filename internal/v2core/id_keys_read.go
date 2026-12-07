@@ -77,7 +77,7 @@ type metricIDs struct {
 	group  v2part.Group
 	vshard uint16
 	id     uint32
-	state  uint8 // 0 not looked up, 1 found, 2 no live ID
+	state  uint8 // 0 not looked up, 1 found, 2 no ID
 }
 
 // key is metricKey with the lookup cached. The identity's own (group,
@@ -147,7 +147,7 @@ type keyNames struct {
 	group  v2part.Group
 	vshard uint16
 	loaded bool
-	names  []v2part.ID // by ID: the live name, "" for unknown or deleted IDs
+	names  []v2part.ID // by ID: the name (deleted ones too), "" for unknown IDs
 }
 
 // resolve sets k.Metric for an ID-keyed key; name keys pass unchanged.
@@ -162,9 +162,6 @@ func (c *keyNames) resolve(k *v2part.Key) error {
 		clear(c.names)
 		c.names = c.names[:0]
 		for name, e := range c.dict.Entries(string(k.Group), k.VShard) {
-			if e.Deleted() {
-				continue
-			}
 			if n := int(e.ID) + 1; n > len(c.names) {
 				c.names = append(c.names, make([]v2part.ID, n-len(c.names))...)
 			}

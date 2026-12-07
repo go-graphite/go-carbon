@@ -184,14 +184,13 @@ func TestUpgradeRetiresCatalog(t *testing.T) {
 		t.Fatalf("interrupted upgrade changed find/render:\n%s\nwant\n%s", got, want)
 	}
 
-	// An expired name (deleted from the dictionary) is new again after the
-	// upgrade: it resolves today's policy once and revives under a new ID.
+	// An expired name (deleted from the dictionary) keeps its stored policy
+	// and ID: admission finds it without resolving today's policy and
+	// revives it under its own ID.
 	const gone = "up.c"
-	if ok, err := s.Core.Dictionary().Delete("test", v2part.Route(v2part.ID(gone)), []byte(gone)); !ok || err != nil {
+	vshard := v2part.Route(v2part.ID(gone))
+	if ok, err := s.Core.Dictionary().Delete("test", vshard, []byte(gone)); !ok || err != nil {
 		t.Fatalf("expire %s: ok=%v err=%v", gone, ok, err)
-	}
-	if h, err := s.Core.FindIdentity(gone); h != nil || err != nil {
-		t.Fatalf("an expired name was found: %v", err)
 	}
 	calls := 0
 	o = &applicationOwner{p: s.Producers[0], resolve: func(name string) ([]byte, error) {
@@ -205,8 +204,11 @@ func TestUpgradeRetiresCatalog(t *testing.T) {
 	if err != nil || h == nil {
 		t.Fatalf("revived name not found: %v", err)
 	}
-	if id, ok := h.DictID(); calls != 1 || !ok || id == ids[gone] {
-		t.Fatalf("revival: resolver calls=%d ID %d ok=%v, old ID %d", calls, id, ok, ids[gone])
+	if id, ok := h.DictID(); calls != 0 || !ok || id != ids[gone] {
+		t.Fatalf("revival: resolver calls=%d ID %d ok=%v, want its ID %d", calls, id, ok, ids[gone])
+	}
+	if e, ok := s.Core.Dictionary().Lookup("test", vshard, []byte(gone)); !ok || e.Deleted() || e.ID != ids[gone] {
+		t.Fatalf("revived entry %+v ok=%v", e, ok)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -326,12 +327,56 @@ func (e *coreEngine) RetireMovedParts(owner int, ids []v2part.Digest, old, next 
 	if err := old.ValidateTransition(next, []v2placement.Activation{activation}); err != nil {
 		return err
 	}
-	return e.RetireSealedParts(owner, ids, func(d v2part.Descriptor) error {
+	var vshards []uint16
+	err := e.RetireSealedParts(owner, ids, func(d v2part.Descriptor) error {
 		if string(d.Scope.Group) != activation.Fence.Group {
 			return errors.New("part outside fenced group")
 		}
+		if len(d.VShards) == 0 {
+			vshards = append(vshards, d.Scope.VShard)
+		}
+		vshards = append(vshards, d.VShards...)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return e.dictDeleteMoved(activation.Fence.Group, vshards)
+}
+
+// dictDeleteMoved deletes every live name of the moved-out vshards of group
+// from the store dictionary, after their parts' retirement is durable, and
+// syncs once: the receiver owns the names now, and one moved back in is
+// admitted again under its old ID.
+func (e *coreEngine) dictDeleteMoved(group string, vshards []uint16) error {
+	d := e.identities.partDict()
+	if d == nil || len(vshards) == 0 {
+		return nil
+	}
+	slices.Sort(vshards)
+	var names [][]byte
+	deleted := 0
+	for i, vs := range vshards {
+		if i > 0 && vshards[i-1] == vs {
+			continue
+		}
+		names = names[:0]
+		for name, entry := range d.Entries(group, vs) {
+			if !entry.Deleted() {
+				names = append(names, bytes.Clone(name))
+			}
+		}
+		for _, name := range names {
+			if _, err := d.Delete(group, vs, name); err != nil {
+				return err
+			}
+			deleted++
+		}
+	}
+	if deleted == 0 {
+		return nil
+	}
+	return d.Sync()
 }
 
 func (e *coreEngine) runPartGC() {

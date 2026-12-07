@@ -200,8 +200,10 @@ func (h *PolicyIdentity) matchesNameBytes(name []byte) bool {
 	if p := h.name.Load(); p != nil {
 		return bytes.Equal(name, unsafe.Slice(p, int(h.nameLen)))
 	}
+	// The entry may be deleted (an expired name): its ID still names these
+	// bytes.
 	e, ok := h.catalog.partDict().Lookup(string(h.policy.Group), h.vshard, name)
-	return ok && !e.Deleted() && e.ID+1 == h.dictID.Load()
+	return ok && e.ID+1 == h.dictID.Load()
 }
 
 func detachedPolicy(id uint64, p RollupPolicy, raw []byte, prepared *sealrollup.Prepared) *PolicyIdentity {

@@ -13,11 +13,14 @@ import (
 )
 
 // AdmitNames gives every identity in hs that has no dictionary ID yet its
-// ID now, with its durable policy suffix, then syncs the dictionary once:
-// the producer's drain calls it where it syncs its catalog, so a name is
-// durable in the dictionary before any L0 run or seal carries its points,
-// and a seal finds the ID already present. Identities may repeat. It is a
-// no-op without a store dictionary (name-keyed parts). hs is reordered.
+// ID now, with its durable policy suffix, and writes the records to the
+// dictionary log without an fsync. The producer's drain calls it before
+// core sees the points, so a name's record reaches the log before any L0
+// run carries its points and survives a kill -9 as that run does (both sit
+// in the page cache); the seal's Sync (seal plan) makes it durable against
+// power loss before a part names its ID, and the seal finds the ID already
+// present. Syncing here cost one fsync per drain. Identities may repeat. It is a no-op without a store dictionary
+// (name-keyed parts). hs is reordered.
 func (e *coreEngine) AdmitNames(hs []*ApplicationPolicy) error {
 	d := e.identities.partDict()
 	if d == nil || len(hs) == 0 {
@@ -35,7 +38,7 @@ func (e *coreEngine) AdmitNames(hs []*ApplicationPolicy) error {
 	if err := e.identities.dictAppend(d, hs); err != nil {
 		return err
 	}
-	return d.Sync() // no fsync when an earlier Sync covers every append
+	return d.Write() // the seal syncs: one fsync per seal, not per drain
 }
 
 // dictAppend appends the names of ms that have no dictionary ID yet, each
@@ -73,6 +76,21 @@ func (c *PolicyCatalog) dictAppend(d *v2dict.Dict, ms []*PolicyIdentity) error {
 		return appendNames()
 	}
 	return nil
+}
+
+// dictRevive clears FlagDeleted of h's expired entry (a no-op when admission
+// revived it already). The entry keeps its ID, which h holds, so producer
+// bindings, L0 runs and the expired rows' reset barrier stay h's.
+func (h *PolicyIdentity) dictRevive(d *v2dict.Dict) error {
+	policy, err := h.dictPolicy(d)
+	if err != nil {
+		return err
+	}
+	e, _, err := d.Append(string(h.policy.Group), h.vshard, []byte(h.Name()), policy)
+	if err == nil && e.ID+1 != h.dictID.Load() {
+		err = errors.New("revived name changed dictionary ID")
+	}
+	return err
 }
 
 // dictPolicy returns the dictionary's index of h's policy suffix, interning
@@ -116,7 +134,9 @@ func (h *PolicyIdentity) DictionaryDefinition() ([]byte, bool) {
 }
 
 // DictionaryDefinition is the canonical definition of (group, vshard, id)
-// from dictionary d alone, encoded exactly as PolicyIdentity.Definition.
+// from dictionary d alone, encoded exactly as PolicyIdentity.Definition. A
+// deleted (expired) entry still defines its ID: an L0 run or a revival
+// written under it keeps the name's identity.
 func DictionaryDefinition(d *v2dict.Dict, group string, vshard uint16, id uint32) ([]byte, bool) {
 	if d == nil {
 		return nil, false
@@ -124,7 +144,7 @@ func DictionaryDefinition(d *v2dict.Dict, group string, vshard uint16, id uint32
 	out := append(make([]byte, 0, 256), `{"Name":"`...)
 	start := len(out)
 	out, e, ok := d.LookupID(group, vshard, id, out)
-	if !ok || e.Deleted() {
+	if !ok {
 		return nil, false
 	}
 	suffix, ok := d.Policy(e.Policy)
@@ -147,7 +167,8 @@ func (e *coreEngine) Dictionary() *v2dict.Dict { return e.identities.partDict() 
 // comes from definition, the vshard from the name, and the dictionary entry
 // is looked up or appended (no fsync; the producer's drain syncs before core
 // sees the points). It returns nil without a store dictionary; the caller
-// keeps its catalog-derived ID. A deleted name revives under a new ID.
+// keeps its catalog-derived ID. A deleted name revives under its own ID
+// and policy.
 func (e *coreEngine) AdmitIdentity(name string, definition []byte) (*ApplicationPolicy, error) {
 	return e.identities.admit(name, definition)
 }
@@ -226,8 +247,9 @@ func (h *PolicyIdentity) ID() uint64 { return h.id }
 
 // FindIdentity admits a name the store dictionary already holds, under the
 // policy it was first admitted with and in the group that holds it, so a
-// restart never repeats schema matching for a known name. It returns nil when
-// no live entry exists (or the entry predates the policy table): the caller
+// restart never repeats schema matching for a known name. A deleted (expired)
+// name is found too and revives under its own ID and policy. It returns nil
+// when no entry exists (or the entry predates the policy table): the caller
 // then resolves today's policy and calls AdmitIdentity.
 func (e *coreEngine) FindIdentity(name string) (*ApplicationPolicy, error) {
 	d := e.identities.partDict()
@@ -242,7 +264,7 @@ func (e *coreEngine) FindIdentity(name string) (*ApplicationPolicy, error) {
 			return nil, nil
 		}
 		ent, ok := d.Lookup(group, vshard, key)
-		if !ok || ent.Deleted() {
+		if !ok {
 			continue
 		}
 		if def, ok := DictionaryDefinition(d, group, vshard, ent.ID); ok {

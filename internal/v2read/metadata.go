@@ -179,20 +179,68 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 }
 
 // MergeNames merges sorted, duplicate-free lists into one sorted list, keeping
-// a name present in several lists once. Pairs of lists merge in parallel
-// rounds, so 10M names from 96 owners take 7 linear rounds, not a sort.
+// a name present in several lists once. The name range is cut into one span
+// per processor at quantiles of the longest list; each span merges its slice
+// of every list in pairwise rounds, so all rounds run in parallel, including
+// the last ones, which one tree merges serially.
 func MergeNames(lists ...[]string) []string {
-	for len(lists) > 1 {
-		next := make([][]string, (len(lists)+1)/2)
-		var wg sync.WaitGroup
-		for i := range next {
-			if 2*i+1 == len(lists) {
-				next[i] = lists[2*i]
-				continue
-			}
-			wg.Go(func() { next[i] = mergeTwo(lists[2*i], lists[2*i+1]) })
+	if len(lists) < 2 {
+		return mergeRounds(slices.Clone(lists))
+	}
+	longest, total := lists[0], 0
+	for _, l := range lists {
+		total += len(l)
+		if len(l) > len(longest) {
+			longest = l
 		}
-		wg.Wait()
+	}
+	var bounds []string
+	for k, parts := 1, min(runtime.GOMAXPROCS(0), total/mergeSpanMin+1); k < parts; k++ {
+		if b := longest[k*len(longest)/parts]; len(bounds) == 0 || b > bounds[len(bounds)-1] {
+			bounds = append(bounds, b)
+		}
+	}
+	if len(bounds) == 0 {
+		return mergeRounds(slices.Clone(lists))
+	}
+	spans := make([][]string, len(bounds)+1)
+	var wg sync.WaitGroup
+	for k := range spans {
+		wg.Go(func() {
+			sub := make([][]string, 0, len(lists))
+			for _, l := range lists {
+				lo, hi := 0, len(l)
+				if k > 0 {
+					lo, _ = slices.BinarySearch(l, bounds[k-1])
+				}
+				if k < len(bounds) {
+					hi, _ = slices.BinarySearch(l, bounds[k])
+				}
+				if lo < hi {
+					sub = append(sub, l[lo:hi])
+				}
+			}
+			spans[k] = mergeRounds(sub)
+		})
+	}
+	wg.Wait()
+	return slices.Concat(spans...)
+}
+
+// mergeSpanMin is the fewest names worth a parallel span.
+const mergeSpanMin = 1 << 16
+
+// mergeRounds merges lists (which it reuses) in pairwise rounds.
+func mergeRounds(lists [][]string) []string {
+	for len(lists) > 1 {
+		next := lists[:0]
+		for i := 0; i < len(lists); i += 2 {
+			if i+1 == len(lists) {
+				next = append(next, lists[i])
+			} else {
+				next = append(next, mergeTwo(lists[i], lists[i+1]))
+			}
+		}
 		lists = next
 	}
 	if len(lists) == 0 {

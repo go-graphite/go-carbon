@@ -53,8 +53,9 @@ func descriptorByID(d v2part.Descriptor) bool { return d.DictGeneration != 0 }
 
 // metricKey sets the metric of scope key k (Group, VShard, Partition, Part
 // and ByID set) to name: the name for a GCP3 part, the name's dictionary ID
-// for a GCI2 part. ok is false when the dictionary has no live ID for the
-// name, so no GCI2 part holds it.
+// for a GCI2 part. ok is false when the dictionary has no ID for the name,
+// so no GCI2 part holds it. A deleted (expired) name keeps its ID for life:
+// its rows carry the expiry, which masks older and classic data.
 func metricKey(k v2part.Key, name v2part.ID, dict *v2dict.Dict) (v2part.Key, bool, error) {
 	if !k.ByID {
 		k.Metric, k.Local = name, 0
@@ -64,7 +65,7 @@ func metricKey(k v2part.Key, name v2part.ID, dict *v2dict.Dict) (v2part.Key, boo
 		return k, false, errNoPartDict
 	}
 	e, ok := dict.Lookup(string(k.Group), k.VShard, []byte(name))
-	if !ok || e.Deleted() {
+	if !ok {
 		return k, false, nil
 	}
 	k.Metric, k.Local = "", e.ID
@@ -72,8 +73,9 @@ func metricKey(k v2part.Key, name v2part.ID, dict *v2dict.Dict) (v2part.Key, boo
 }
 
 // keyName returns the name of decoded key k: k.Metric for a GCP3 key, the
-// dictionary name of k.Local for a GCI2 key. An unknown or deleted ID is an
-// error: a published part only holds IDs synced before it.
+// dictionary name of k.Local for a GCI2 key. A deleted name (expired or
+// moved out) still resolves; an unknown ID is an error: a published part
+// only holds IDs synced before it.
 func keyName(k v2part.Key, dict *v2dict.Dict, dst []byte) (v2part.ID, error) {
 	if !k.ByID {
 		return k.Metric, nil
@@ -81,11 +83,11 @@ func keyName(k v2part.Key, dict *v2dict.Dict, dst []byte) (v2part.ID, error) {
 	if dict == nil {
 		return "", errNoPartDict
 	}
-	name, e, ok := dict.LookupID(string(k.Group), k.VShard, k.Local, dst[:0])
-	if !ok || e.Deleted() {
+	name, _, ok := dict.LookupID(string(k.Group), k.VShard, k.Local, dst[:0])
+	if !ok {
 		return "", errUnknownPartID
 	}
 	return v2part.ID(name), nil
 }
 
-var errUnknownPartID = errors.New("ID-keyed part holds an unknown or deleted dictionary ID")
+var errUnknownPartID = errors.New("ID-keyed part holds an unknown dictionary ID")

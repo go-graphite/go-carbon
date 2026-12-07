@@ -170,26 +170,30 @@ func TestReadIdentityDictionaryValidation(t *testing.T) {
 				t.Fatal("accepted changed first name")
 			}
 			h.rememberDictID(e.ID)
-			// Real call sites resolve dictionary keys before the slim shortcut: old IDs
-			// remain invalid after deletion and revival, even if a stale handle exists.
+			// Real call sites resolve dictionary keys before the slim shortcut. A
+			// deleted (expired) name's rows stay readable, since their envelope
+			// records the expiry, and its revival keeps the same ID.
 			if _, err = d.Delete(string(key.Group), key.VShard, []byte(name)); err != nil {
 				t.Fatal(err)
 			}
-			if h.matchesName(name) {
-				t.Fatal("accepted deleted name")
+			if !h.matchesName(name) {
+				t.Fatal("rejected the deleted name's own ID")
 			}
-			if err := (&keyNames{dict: d}).resolve(&key); err == nil {
-				t.Fatal("resolved deleted ID")
+			if deleted := key; (&keyNames{dict: d}).resolve(&deleted) != nil || string(deleted.Metric) != name {
+				t.Fatal("deleted name's rows unreadable")
 			}
 			next, _, err := d.Append(string(key.Group), key.VShard, []byte(name), 0)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if next.ID == e.ID || h.matchesName(name) {
-				t.Fatal("revived name reused stale ID")
+			if next.ID != e.ID || next.Deleted() || !h.matchesName(name) {
+				t.Fatalf("revival changed the name's ID: %d -> %d", e.ID, next.ID)
 			}
-			if err := (&keyNames{dict: d}).resolve(&key); err == nil {
-				t.Fatal("resolved old revived ID")
+			if revived := key; (&keyNames{dict: d}).resolve(&revived) != nil || string(revived.Metric) != name {
+				t.Fatal("revived name's rows unreadable")
+			}
+			if got, err := c.readIdentity(meta, true, key, &definition); err != nil || got != h {
+				t.Fatalf("revived identity: %v", err)
 			}
 		})
 	}
