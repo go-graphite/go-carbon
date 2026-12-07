@@ -48,6 +48,8 @@ type syncLiveOptions struct {
 	copyAttempts int
 	copyBytes    int64
 	copyIdle     time.Duration
+
+	retiredDonorsAt int64 // operator attestation in Unix seconds
 }
 
 type syncLiveBackend struct {

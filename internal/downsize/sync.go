@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -114,6 +115,8 @@ type syncOptions struct {
 	fullHistory      bool
 	progress         time.Duration
 	now              func() time.Time
+
+	retiredDonorsAt int64
 }
 
 func (o *syncOptions) normalize() error {
@@ -467,6 +470,9 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 	// Authorization is live configuration. A source rejected by a previous
 	// invocation must be probed again after its allowlist has been repaired.
 	event("sync_start", map[string]any{"to": o.to, "from": o.from, "ring": o.ring, "prefix": o.prefix, "state": o.state, "streams": o.streams, "verify_batch": o.batch, "max_rounds": o.maxRounds, "round_limit": o.roundLimit(), "rescan_all": o.rescanAll, "windows": o.windows.String(), "sample_every": o.sampleEvery, "resumed_rows": len(j.rows) - 1, "effective": o.policy})
+	if o.retiredDonorsAt > 0 {
+		event("sync_retired_donors", map[string]any{"donors": o.from, "retired_at": o.retiredDonorsAt})
+	}
 	ctx, cancelFile := context.WithCancelCause(ctx)
 	defer cancelFile(nil)
 	// Nested copies report committed batch bytes; a resume continues the count.
@@ -661,6 +667,18 @@ func (s *syncer) run(ctx context.Context) error {
 	if !restored {
 		if err := s.discover(ctx); err != nil {
 			return fmt.Errorf("discover: %w", err)
+		}
+		if s.o.retiredDonorsAt > 0 && !s.o.noCopy && s.sum.CopyFailed > 0 &&
+			s.phaseBeforeResume("copy", 0) && phaseOrder(s.resume.Phase, s.resume.Round) <= phaseOrder("window retry", 0) {
+			// Recount from the original group receipts. Their completed range
+			// imports still stand, including across another process restart.
+			s.sum.Copied, s.sum.CopyFailed = 0, 0
+			s.sum.residual = slices.DeleteFunc(s.sum.residual, func(r syncResidual) bool {
+				return r.Reason == "copy_failed" || r.Reason == syncWindowSelectionReason
+			})
+			if err := s.startPhaseScope(syncPhasePosition{Phase: "window missing"}, "retry window copies after donor retirement"); err != nil {
+				return err
+			}
 		}
 		if !s.o.noCopy && !s.phaseBeforeResume("copy", 0) {
 			if err := s.copyMissing(ctx); err != nil {
