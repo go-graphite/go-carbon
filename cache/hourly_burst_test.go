@@ -71,7 +71,7 @@ func TestHourlyBurst(t *testing.T) {
 		it.firstArrival = time.Now().Add(-time.Duration(i%960) * time.Second)
 		sh.writeout.add(it, 1)
 		series := c.ResolveStreamName([]byte(name)).(*StreamSeries)
-		c.addStreamSeries(series, 1, 1790001000)
+		c.addStreamSeries(series, 1, 1790001000, nil)
 		existingSeries = append(existingSeries, series)
 		i++
 	}
@@ -81,7 +81,7 @@ func TestHourlyBurst(t *testing.T) {
 		warm[w] = make([]*StreamSeries, min(256, existing/writers))
 		for j := range warm[w] {
 			warm[w][j] = c.ResolveStreamName([]byte(warmNames[w+j*writers])).(*StreamSeries)
-			c.addStreamSeries(warm[w][j], 1, 1790001000)
+			c.addStreamSeries(warm[w][j], 1, 1790001000, nil)
 		}
 	}
 	// Optional production-size shard fixture: retain the configured 1,024
@@ -160,11 +160,11 @@ func TestHourlyBurst(t *testing.T) {
 			for i := w; i < incoming; i += writers {
 				// Mix a warm point with every cold admission, like long-lived streams.
 				then := time.Now()
-				c.addStreamSeries(warm[w][(i/writers)%len(warm[w])], 2, 1790001001)
+				c.addStreamSeries(warm[w][(i/writers)%len(warm[w])], 2, 1790001001, nil)
 				name := []byte(coldNames[i])
 				series := c.ResolveStreamName(name).(*StreamSeries)
 				identities = append(identities, series)
-				c.addStreamSeries(series, math.Float64frombits(uint64(i)|0x3ff0000000000000), 1790001001)
+				c.addStreamSeries(series, math.Float64frombits(uint64(i)|0x3ff0000000000000), 1790001001, nil)
 				local = append(local, time.Since(then).Nanoseconds())
 			}
 			runtime.KeepAlive(identities)

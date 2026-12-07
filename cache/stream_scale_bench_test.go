@@ -26,7 +26,7 @@ var streamScaleFixture = sync.OnceValue(func() *streamScaleData {
 		n = strconv.AppendInt(n, int64(i), 10)
 		s := f.c.ResolveStreamName(n).(*StreamSeries)
 		f.series[i] = s
-		f.c.addStreamSeries(s, 1, 1)
+		f.c.addStreamSeries(s, 1, 1, nil)
 	}
 	for _, sh := range f.c.data {
 		// Let a pending baseline rebuild finish before capturing resident
@@ -124,7 +124,7 @@ func BenchmarkStreamScale(b *testing.B) {
 							}
 							rand = rand*6364136223846793005 + 1442695040888963407
 							s := f.series[(rand>>16)%uint64(len(f.series))]
-							f.c.addStreamSeries(s, float64(w), n+2)
+							f.c.addStreamSeries(s, float64(w), n+2, nil)
 							n++
 						}
 					})
@@ -154,7 +154,7 @@ func BenchmarkStreamScale(b *testing.B) {
 					n = strconv.AppendInt(n, int64(i), 10)
 					s := f.c.ResolveStreamName(n).(*StreamSeries)
 					if kind == "HourlyBurst" {
-						f.c.addStreamSeries(s, 3, int64(i))
+						f.c.addStreamSeries(s, 3, int64(i), nil)
 						burst[i] = s
 					}
 				}
@@ -184,7 +184,7 @@ func BenchmarkStreamScale(b *testing.B) {
 				// restore one point per original name, outside the timer.
 				for _, s := range f.series {
 					f.c.Pop(s.name)
-					f.c.addStreamSeries(s, 1, 1)
+					f.c.addStreamSeries(s, 1, 1, nil)
 				}
 				runtime.GC()
 			}

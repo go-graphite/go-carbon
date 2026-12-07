@@ -14,7 +14,7 @@ func TestStreamDirectHintInvalidation(t *testing.T) {
 	c.SetMaxSize(0)
 	name := []byte("stream.direct.lifecycle")
 	s := c.ResolveStreamName(name).(*StreamSeries)
-	c.addStreamSeries(s, 1, 1)
+	c.addStreamSeries(s, 1, 1, nil)
 	sh := c.data[s.hash&(shardCount-1)]
 	if s.item == nil {
 		t.Fatal("direct hint not published with cold admission")
@@ -31,7 +31,7 @@ func TestStreamDirectHintInvalidation(t *testing.T) {
 	if s.item != original {
 		t.Fatal("rehash lost direct hint")
 	}
-	c.addStreamSeries(s, 2, 2)
+	c.addStreamSeries(s, 2, 2, nil)
 	if s.item != original {
 		t.Fatal("rehash did not rebind original item")
 	}
@@ -43,7 +43,7 @@ func TestStreamDirectHintInvalidation(t *testing.T) {
 	if s.item != nil {
 		t.Fatal("replacement retained old item")
 	}
-	c.addStreamSeries(s, 3, 3)
+	c.addStreamSeries(s, 3, 3, nil)
 	if s.item != replacement {
 		t.Fatal("replacement not rebound")
 	}
@@ -52,7 +52,7 @@ func TestStreamDirectHintInvalidation(t *testing.T) {
 		t.Fatal("writeout retained direct item")
 	}
 	c.Requeue(p)
-	c.addStreamSeries(s, 4, 4)
+	c.addStreamSeries(s, 4, 4, nil)
 	got := c.Get(string(name))
 	if len(got) != 2 || got[0].Value != 3 || got[1].Value != 4 {
 		t.Fatalf("replacement/requeue order changed: %v", got)
@@ -69,7 +69,7 @@ func TestStreamDirectHintDoesNotRetainIdentity(t *testing.T) {
 	name := []byte("stream.direct.abandoned")
 	dropped := func() weak.Pointer[StreamSeries] {
 		s := c.ResolveStreamName(name).(*StreamSeries)
-		c.addStreamSeries(s, 1, 1)
+		c.addStreamSeries(s, 1, 1, nil)
 		return weak.Make(s)
 	}()
 	for range 10 {
@@ -82,7 +82,7 @@ func TestStreamDirectHintDoesNotRetainIdentity(t *testing.T) {
 		t.Fatal("resident item retained abandoned stream identity")
 	}
 	s := c.ResolveStreamName(name).(*StreamSeries)
-	c.addStreamSeries(s, 2, 2)
+	c.addStreamSeries(s, 2, 2, nil)
 	if s.item == nil || len(c.Get(string(name))) != 2 {
 		t.Fatal("dead reverse hint prevented rebinding")
 	}
@@ -95,12 +95,12 @@ func TestStreamDirectHintMultipleIdentities(t *testing.T) {
 	c.SetMaxSize(0)
 	name := []byte("stream.direct.alias")
 	owner := c.ResolveStreamName(name).(*StreamSeries)
-	c.addStreamSeries(owner, 1, 1)
+	c.addStreamSeries(owner, 1, 1, nil)
 	// A bounded weak-index replacement can create another live identity for
 	// the same name. It must retain the existing numeric fallback safely.
 	other := &StreamSeries{name: string(name), cache: c, hash: owner.hash}
 	for i := range 20 {
-		c.addStreamSeries(other, float64(i+2), int64(i+2))
+		c.addStreamSeries(other, float64(i+2), int64(i+2), nil)
 	}
 	if other.item != nil || owner.item == nil {
 		t.Fatal("multiple direct owners")
@@ -112,7 +112,7 @@ func TestStreamDirectHintMultipleIdentities(t *testing.T) {
 	if owner.item != nil {
 		t.Fatal("removal did not clear owner")
 	}
-	c.addStreamSeries(other, 99, 99)
+	c.addStreamSeries(other, 99, 99, nil)
 	if other.item == nil {
 		t.Fatal("alias could not own replacement")
 	}

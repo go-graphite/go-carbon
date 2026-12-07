@@ -66,7 +66,7 @@ func BenchmarkStackPipeline(b *testing.B) {
 					switch mode {
 					case "stream":
 						for _, p := range tail {
-							c.addStreamSeries(identities[i], p.Value, p.Timestamp)
+							c.addStreamSeries(identities[i], p.Value, p.Timestamp, nil)
 						}
 					case "single":
 						for _, p := range tail {
