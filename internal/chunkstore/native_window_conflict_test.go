@@ -98,7 +98,7 @@ func TestNativeWindowConflictBulkDifferentialResume(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result, _, err := oracle.nativeCombineWindowRecord(ctx, src[0], dst[0], *window)
+		result, _, err := oracle.nativeCombineWindowRecord(ctx, src[0], dst[0], *window, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -227,7 +227,7 @@ func (c *ContinuationCodec) seekNativeWindow(ctx context.Context, kv store.Conti
 // PlanNativeWindowPatch keeps the existing generation and writes only groups
 // that contain incoming timestamps. It does not propagate across archives.
 // The store applies these private writes together with a revision-checked piece.
-func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.ContinuationIO, source store.Snapshot, clock func() time.Time, window store.NativeWindow) ([]store.RelayoutKV, store.NativeCombineClass, bool, error) {
+func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.ContinuationIO, source store.Snapshot, clock func() time.Time, window store.NativeWindow, skipArchives int) ([]store.RelayoutKV, store.NativeCombineClass, bool, error) {
 	class := store.NativeCombineClass{Archives: len(source.Archives)}
 	f, ok, err := openWindowClassic(kv, source.Metadata, clock)
 	if err != nil || !ok {
@@ -239,7 +239,8 @@ func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.
 	now := clock().Unix()
 	overlay := newContinuationOverlay(kv)
 	f.fs.kv, f.fs.readOnly = overlay, false
-	for ai, archive := range source.Archives {
+	for ai := skipArchives; ai < len(source.Archives); ai++ {
+		archive := source.Archives[ai]
 		a := f.data.layout.Archives[ai]
 		if a.Step != archive.Retention.Step || a.Count != archive.Retention.Count {
 			return nil, class, false, store.ErrFormat

@@ -841,6 +841,14 @@ func (c *ContinuationCodec) Snapshot(ctx context.Context, kv store.ContinuationI
 }
 
 func (c *ContinuationCodec) snapshot(ctx context.Context, kv store.ContinuationIO, m store.Metadata, clock func() time.Time, scratch *snapshotScratch) (store.Snapshot, error) {
+	return c.snapshotArchives(ctx, kv, m, clock, scratch, 0)
+}
+
+func (c *ContinuationCodec) SnapshotWindowArchives(ctx context.Context, kv store.ContinuationIO, m store.Metadata, clock func() time.Time, firstArchive int) (store.Snapshot, error) {
+	return c.snapshotArchives(ctx, kv, m, clock, nil, firstArchive)
+}
+
+func (c *ContinuationCodec) snapshotArchives(ctx context.Context, kv store.ContinuationIO, m store.Metadata, clock func() time.Time, scratch *snapshotScratch, firstArchive int) (store.Snapshot, error) {
 	// A private overlay permits canonical OOO folding for the transfer API.
 	// Ordinary Fetch never folds or mutates its database snapshot.
 	overlay := newContinuationOverlay(kv)
@@ -851,7 +859,7 @@ func (c *ContinuationCodec) snapshot(ctx context.Context, kv store.ContinuationI
 	}
 	defer w.Close()
 	if !w.IsCompressed() && !c.keepClassicSnapshotReads && reflect.DeepEqual(w.StorageLayout(), fs.files["main.wsp"].layout) {
-		return classicContinuationSnapshot(ctx, fs, m, scratch)
+		return classicContinuationSnapshot(ctx, fs, m, scratch, firstArchive)
 	}
 	if w.IsCompressed() {
 		if err := w.MergeOutOfOrder(); err != nil {
@@ -863,16 +871,20 @@ func (c *ContinuationCodec) snapshot(ctx context.Context, kv store.ContinuationI
 		fs.snapshotBlock = scratch.block
 		defer func() { scratch.block = fs.snapshotBlock }()
 	}
-	return continuationArchiveSnapshotInto(ctx, w, m, scratch)
+	return continuationArchiveSnapshotInto(ctx, w, m, scratch, firstArchive)
 }
 
 func continuationArchiveSnapshot(ctx context.Context, w *whisper.Whisper, m store.Metadata) (store.Snapshot, error) {
-	return continuationArchiveSnapshotInto(ctx, w, m, nil)
+	return continuationArchiveSnapshotInto(ctx, w, m, nil, 0)
 }
 
-func continuationArchiveSnapshotInto(ctx context.Context, w *whisper.Whisper, m store.Metadata, scratch *snapshotScratch) (store.Snapshot, error) {
+func continuationArchiveSnapshotInto(ctx context.Context, w *whisper.Whisper, m store.Metadata, scratch *snapshotScratch, firstArchive int) (store.Snapshot, error) {
 	result := store.Snapshot{Metadata: m, Archives: make([]store.Archive, len(m.Retentions))}
 	for i, r := range m.Retentions {
+		result.Archives[i].Retention = r
+		if i < firstArchive {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return store.Snapshot{}, err
 		}

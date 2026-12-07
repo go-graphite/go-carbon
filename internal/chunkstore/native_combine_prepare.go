@@ -67,7 +67,7 @@ func (s *Store) prepareNativeCombineRecords(ctx context.Context, view *pebble.Sn
 				}
 				sourceWalk.arena.free = sourceWalk.arena.slab
 				targetWalk.arena.free = targetWalk.arena.slab
-				p, keys, err := s.prepareNativeCombineRecord(workctx, view, Metadata(intent.Raw[task.input]), intent.Positions[task.input], first+uint64(task.index), sourceWalk, targetWalk, intent.Request.Window)
+				p, keys, err := s.prepareNativeCombineRecord(workctx, view, Metadata(intent.Raw[task.input]), intent.Positions[task.input], first+uint64(task.index), sourceWalk, targetWalk, intent.Request.Window, intent.SkipRetention)
 				// A window conflict belongs to this name, not the transport range.
 				// Sparse compressed survivors can retain several timestamps for a
 				// circular slot. Rebuilding them would discard outside history;
@@ -79,6 +79,7 @@ func (s *Store) prepareNativeCombineRecords(ctx context.Context, view *pebble.Sn
 				if errors.As(err, &skip) {
 					skip.Ordinal = p.Position
 					p.Deferred, p.Skipped, p.Old = true, skip, nativeCombineMetadata{}
+					p.ShortRetentionSkipped = 0
 					keys, err = nil, nil
 				}
 				result := nativePreparedRecord{task.index, p, keys, err, release}
@@ -129,7 +130,7 @@ func (s *Store) prepareNativeCombineRecords(ctx context.Context, view *pebble.Sn
 	return nil
 }
 
-func (s *Store) prepareNativeCombineRecord(ctx context.Context, view *pebble.Snapshot, raw Metadata, position int, destination uint64, sourceWalk, targetWalk *transferReader, window *NativeWindow) (nativeCombinePrepared, []RelayoutKV, error) {
+func (s *Store) prepareNativeCombineRecord(ctx context.Context, view *pebble.Snapshot, raw Metadata, position int, destination uint64, sourceWalk, targetWalk *transferReader, window *NativeWindow, skipRetention uint32) (nativeCombinePrepared, []RelayoutKV, error) {
 	p := nativeCombinePrepared{nativeCombinePiece: nativeCombinePiece{Position: position, Meta: nativeCombineMetadata(raw)}}
 	source, err := s.nativeTransferRecord(ctx, view, raw, sourceWalk)
 	if err != nil {
@@ -144,17 +145,23 @@ func (s *Store) prepareNativeCombineRecord(ctx context.Context, view *pebble.Sna
 		if err := nativeCompatibleTarget(s, old, source); err != nil {
 			return p, nil, err
 		}
+		p.ShortRetentionSkipped = nativeShortArchiveCount(old.Retentions, skipRetention)
+		if p.ShortRetentionSkipped == len(old.Retentions) {
+			p.Old, p.Meta = nativeCombineMetadata(old), nativeCombineMetadata(old)
+			p.InPlace = true
+			return p, nil, nil
+		}
 		if window != nil && source.Continuation {
 			if codec, ok := s.continuation.(ContinuationWindowPatcher); ok {
-				if err := s.admitNativeWindowPatch(source, old.MetricConfig, *window); err != nil {
+				if err := s.admitNativeWindowPatch(source, old.Retentions[p.ShortRetentionSkipped:], *window); err != nil {
 					return p, nil, err
 				}
-				snap, err := s.nativeRecordSnapshot(ctx, source)
+				snap, err := s.nativeWindowSnapshotFrom(ctx, source, p.ShortRetentionSkipped)
 				if err != nil {
 					return p, nil, err
 				}
 				kv := s.newContinuationIO(ctx, view, nil, old).withIterator()
-				writes, class, handled, err := codec.PlanNativeWindowPatch(ctx, kv, snap, s.now, *window)
+				writes, class, handled, err := codec.PlanNativeWindowPatch(ctx, kv, snap, s.now, *window, p.ShortRetentionSkipped)
 				err = errors.Join(err, kv.Close())
 				if err != nil {
 					return p, nil, err
@@ -187,7 +194,7 @@ func (s *Store) prepareNativeCombineRecord(ctx context.Context, view *pebble.Sna
 		if window == nil {
 			result, class, err = s.nativeCombineRecord(ctx, source, target)
 		} else {
-			result, class, err = s.nativeCombineWindowRecord(ctx, source, target, *window)
+			result, class, err = s.nativeCombineWindowRecord(ctx, source, target, *window, p.ShortRetentionSkipped)
 		}
 		if err != nil {
 			return p, nil, err

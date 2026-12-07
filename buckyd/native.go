@@ -348,7 +348,7 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer response.Body.Close()
-		receipt, err := s.store.NativeImport(r.Context(), request.Range, response.Body)
+		receipt, err := s.store.NativePullImport(r.Context(), request.Range, response.Body, s.config.NativeWindowSkipRetention)
 		if err != nil {
 			fail(err)
 			return

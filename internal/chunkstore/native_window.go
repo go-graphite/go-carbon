@@ -191,7 +191,44 @@ type ContinuationWindowCombiner interface {
 // A patch is prepared against an immutable view and published atomically with
 // the name's piece, after checking that its generation and revision still match.
 type ContinuationWindowPatcher interface {
-	PlanNativeWindowPatch(context.Context, ContinuationIO, Snapshot, func() time.Time, NativeWindow) ([]RelayoutKV, NativeCombineClass, bool, error)
+	PlanNativeWindowPatch(context.Context, ContinuationIO, Snapshot, func() time.Time, NativeWindow, int) ([]RelayoutKV, NativeCombineClass, bool, error)
+}
+
+// ContinuationWindowSnapshotter can omit the archives below firstArchive
+// while decoding a window-combine record.
+type ContinuationWindowSnapshotter interface {
+	SnapshotWindowArchives(context.Context, ContinuationIO, Metadata, func() time.Time, int) (Snapshot, error)
+}
+
+func (s *Store) nativeWindowSnapshotFrom(ctx context.Context, record TransferMetric, firstArchive int) (Snapshot, error) {
+	if firstArchive != 0 && record.Continuation {
+		if codec, ok := s.continuation.(ContinuationWindowSnapshotter); ok {
+			m := Metadata{MetricConfig: record.Config, Continuation: true, Revision: record.Version.Revision}
+			return codec.SnapshotWindowArchives(ctx, transferRecordIO(record), m, s.now, firstArchive)
+		}
+	}
+	return s.nativeRecordSnapshot(ctx, record)
+}
+
+// ContinuationWindowRestorer may preserve exact archived blocks when the
+// indexed window patch falls back to materializing the longer archives.
+type ContinuationWindowRestorer interface {
+	RestoreNativeWindow(context.Context, ContinuationIO, ContinuationIO, Snapshot, func() time.Time, int) error
+}
+
+// The reference path carries classic indexes through transfer records only
+// when the source catalog revision certifies them.
+type nativeWindowTransferIO struct{ transferRecordIO }
+
+func (r nativeWindowTransferIO) ContinuationRevision() uint64 { return r.Version.Revision }
+
+func nativeShortArchiveCount(retentions []Retention, threshold uint32) int {
+	for ai, r := range retentions {
+		if uint64(r.Step)*uint64(r.Count) > uint64(threshold) {
+			return ai
+		}
+	}
+	return len(retentions)
 }
 
 // Optional indexes are bound to the owning revision. An older writer may
@@ -232,7 +269,7 @@ func ExpiredNativeWindowAlias(donor, survivor int64, r Retention, now int64) boo
 
 // Window combine preserves survivor points outside the window, including NaN
 // payloads, except stale ring owners displaced by newer in-window points.
-func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target TransferMetric, w NativeWindow) (TransferMetric, NativeCombineClass, error) {
+func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target TransferMetric, w NativeWindow, skipArchives int) (TransferMetric, NativeCombineClass, error) {
 	now := int64(0)
 	if s.now != nil {
 		now = s.now().Unix()
@@ -244,7 +281,7 @@ func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target Tr
 	if err := s.admitNativeCombineRecords(source, target, false); err != nil {
 		return TransferMetric{}, class, err
 	}
-	if source.Continuation {
+	if source.Continuation && skipArchives == 0 {
 		if codec, ok := s.continuation.(ContinuationWindowCombiner); ok {
 			keys, c, handled, err := codec.CombineNativeWindow(ctx, transferRecordIO(source), transferRecordIO(target), Metadata{MetricConfig: source.Config}, s.now, w)
 			if err != nil || handled {
@@ -255,15 +292,28 @@ func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target Tr
 	if err := s.admitNativeCombineRecords(source, target, true); err != nil {
 		return TransferMetric{}, class, err
 	}
-	a, err := s.nativeRecordSnapshot(ctx, source)
+	var retainedKeys []RelayoutKV
+	if !source.Continuation && skipArchives != 0 {
+		split := func(keys []RelayoutKV) int {
+			pos, _ := slices.BinarySearchFunc(keys, skipArchives, func(kv RelayoutKV, archive int) int {
+				return int(binary.BigEndian.Uint16(kv.Key)) - archive
+			})
+			// BinarySearchFunc returns the first matching archive group.
+			return pos
+		}
+		source.Keys = source.Keys[split(source.Keys):]
+		firstLong := split(target.Keys)
+		retainedKeys, target.Keys = target.Keys[:firstLong], target.Keys[firstLong:]
+	}
+	a, err := s.nativeWindowSnapshotFrom(ctx, source, skipArchives)
 	if err != nil {
 		return TransferMetric{}, class, err
 	}
-	b, err := s.nativeRecordSnapshot(ctx, target)
+	b, err := s.nativeWindowSnapshotFrom(ctx, target, skipArchives)
 	if err != nil {
 		return TransferMetric{}, class, err
 	}
-	for ai := range a.Archives {
+	for ai := skipArchives; ai < len(a.Archives); ai++ {
 		r := a.Archives[ai].Retention
 		var inside []Point
 		outside := make([]Point, 0)
@@ -331,8 +381,26 @@ func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target Tr
 			return 0
 		})
 	}
-	class.Archives, class.MaterializedArchives = len(a.Archives), len(a.Archives)
+	class.Archives, class.MaterializedArchives = len(a.Archives), len(a.Archives)-skipArchives
+	if source.Continuation && skipArchives != 0 {
+		codec, ok := s.continuation.(ContinuationWindowRestorer)
+		if !ok {
+			return TransferMetric{}, class, ErrConflict
+		}
+		memory := &nativeRecordMemory{values: make(map[string][]byte)}
+		if err := codec.RestoreNativeWindow(ctx, nativeWindowTransferIO{transferRecordIO(target)}, memory, a, s.now, skipArchives); err != nil {
+			return TransferMetric{}, class, err
+		}
+		result := TransferMetric{Config: source.Config, Version: source.Version, Continuation: true}
+		err := memory.Visit(nil, func(k, v []byte) error {
+			result.Keys = append(result.Keys, RelayoutKV{bytes.Clone(k), v})
+			return nil
+		})
+		return result, class, err
+	}
+
 	result, err := s.nativeSnapshotRecord(ctx, a, source.Version, source.Continuation)
+	result.Keys = append(slices.Clone(retainedKeys), result.Keys...)
 	return result, class, err
 }
 
@@ -357,13 +425,13 @@ func (s *Store) validateNativeWindowRecord(ctx context.Context, record TransferM
 
 // Charge only the target groups the patch can read, alongside the bounded
 // donor snapshot. Keep the existing worker budget without measuring history.
-func (s *Store) admitNativeWindowPatch(source TransferMetric, target MetricConfig, w NativeWindow) error {
+func (s *Store) admitNativeWindowPatch(source TransferMetric, retentions []Retention, w NativeWindow) error {
 	n, err := nativeRecordSize(source)
 	if err != nil {
 		return err
 	}
 	memory := 4*n.Bytes + 512*n.PhysicalPoints + (16 << 20)
-	for _, r := range target.Retentions {
+	for _, r := range retentions {
 		slots := min(int64(r.Count), (w.Until-w.From+int64(r.Step)-1)/int64(r.Step)+1)
 		memory += ((slots+127)/128 + 1) * 32768
 	}

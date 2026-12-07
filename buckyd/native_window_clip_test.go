@@ -66,15 +66,19 @@ func TestNativeWindowHTTPRetentionClip(t *testing.T) {
 		Window  *chunkstore.NativeWindow
 	}
 	untrimmed := post(source.Handler(), "/v1/native/export", oldExportRequest{session.ID, names, window}).Body.Len()
-	for _, oldDonor := range []bool{false, true} {
+	for _, tc := range []struct {
+		oldDonor      bool
+		skipRetention uint32
+	}{{false, 0}, {true, 0}, {false, 100}, {true, 100}} {
 		destination, target := newNativeTestService(t)
+		destination.config.NativeWindowSkipRetention = tc.skipRetention
 		snap := makeSnapshot(append([]chunkstore.Point{equal}, owners...), []chunkstore.Point{targetCoarse})
 		if _, err := target.CreateFromSnapshot(ctx, snap); err != nil {
 			t.Fatal(err)
 		}
 		handler := source.Handler()
 		remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if oldDonor && r.URL.Path == "/v1/native/export" {
+			if tc.oldDonor && r.URL.Path == "/v1/native/export" {
 				// Old donors decode JSON into this shape and ignore unknown fields.
 				var old oldExportRequest
 				if err := json.NewDecoder(r.Body).Decode(&old); err != nil {
@@ -100,11 +104,11 @@ func TestNativeWindowHTTPRetentionClip(t *testing.T) {
 		if err := json.Unmarshal(response.Body.Bytes(), &receipt); err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("old donor=%t: copied=%d deferred=%d wire bytes=%d", oldDonor, receipt.CopiedCount, receipt.DeferredCount, receipt.Bytes)
+		t.Logf("old donor=%t skip retention=%d: copied=%d deferred=%d wire bytes=%d", tc.oldDonor, tc.skipRetention, receipt.CopiedCount, receipt.DeferredCount, receipt.Bytes)
 		if err := receipt.Validate(); err != nil || receipt.CopiedCount != 1 || receipt.DeferredCount != 0 {
 			t.Fatal(receipt, err)
 		}
-		if oldDonor && receipt.Bytes != int64(untrimmed) || !oldDonor && receipt.Bytes >= int64(untrimmed) {
+		if tc.oldDonor && receipt.Bytes != int64(untrimmed) || !tc.oldDonor && receipt.Bytes >= int64(untrimmed) {
 			t.Fatalf("unexpected wire length %d versus old request's %d", receipt.Bytes, untrimmed)
 		}
 		got, err := target.Snapshot(ctx, cfg.Name)
@@ -112,9 +116,18 @@ func TestNativeWindowHTTPRetentionClip(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := makeSnapshot(append([]chunkstore.Point{edge, equal}, owners...), []chunkstore.Point{donorCoarse, targetCoarse})
+		if tc.skipRetention != 0 {
+			want.Archives[0] = snap.Archives[0]
+			if len(receipt.ShortRetentionSkipped) != 1 || receipt.ShortRetentionSkipped[0] != 1 {
+				t.Fatal(receipt)
+			}
+		} else if len(receipt.ShortRetentionSkipped) != 0 {
+			t.Fatal(receipt)
+		}
 		if err := chunkstore.EqualSnapshots(want, got); err != nil {
 			t.Fatal(err)
 		}
+		destination.config.NativeWindowSkipRetention ^= 100
 		request.Session = "expired"
 		replay := post(destination.Handler(), "/v1/native/pull", request)
 		if !bytes.Equal(response.Body.Bytes(), replay.Body.Bytes()) {
