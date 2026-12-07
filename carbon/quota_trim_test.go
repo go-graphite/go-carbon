@@ -445,6 +445,9 @@ func TestQuotaTrimBudgetSplit(t *testing.T) {
 }
 
 func TestQuotaTrimPlanSurvivesSamplingAndMatchesLive(t *testing.T) {
+	if isolatedTestProcess(t) {
+		return
+	}
 	defer zapwriter.Test()()
 	logPath := filepath.Join(t.TempDir(), "quota.json")
 	cfg := zapwriter.NewConfig()
