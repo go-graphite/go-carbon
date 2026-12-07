@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -221,5 +222,34 @@ func TestStartupReplayHealthySyncQueueDoesNotPace(t *testing.T) {
 		if !sh.appendPressure() {
 			t.Fatal("a stuck append did not pause replay")
 		}
+	})
+}
+
+func TestStartupReplayYieldsOnReceiveQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Replay can starve receivers through CPU and GC pressure while the
+		// append queue stays short; the unread kernel queue shows it.
+		s := &startupInput{started: time.Now(), stop: make(chan struct{}), replayStop: make(chan struct{})}
+		s.shards = []*startupShard{{owner: s}}
+		var queued atomic.Uint64
+		done := make(chan struct{})
+		go s.watchReceiveQueue(func() (uint64, bool) { return queued.Load(), true }, done)
+		queued.Store(uint64(startupQueueHigh))
+		time.Sleep(startupQueueSample + time.Millisecond)
+		if !s.livePressure.Load() {
+			t.Fatal("unread live input above the mark did not pause replay")
+		}
+		queued.Store(uint64(startupQueueHigh) / 2)
+		time.Sleep(startupQueueSample)
+		if !s.livePressure.Load() {
+			t.Fatal("pressure cleared before the queue fell below the low mark")
+		}
+		queued.Store(uint64(startupQueueHigh) / 8)
+		time.Sleep(startupQueueSample)
+		if s.livePressure.Load() {
+			t.Fatal("pressure stayed set after the queue drained")
+		}
+		close(done)
+		synctest.Wait()
 	})
 }

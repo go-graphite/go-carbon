@@ -188,3 +188,16 @@ func addSocket(q *queues, data []byte, addr *net.TCPAddr) error {
 	}
 	return nil
 }
+
+// ReceiveQueueBytes sums unread bytes in live connections on addr. It costs one
+// filtered sock_diag dump, so callers can sample it a few times per second.
+func ReceiveQueueBytes(addr *net.TCPAddr) (uint64, bool) {
+	if addr == nil {
+		return 0, false
+	}
+	q, err := readQueues(addr)
+	if err != nil {
+		return 0, false
+	}
+	return q.bytes, true
+}

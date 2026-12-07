@@ -18,7 +18,43 @@ var (
 	startupAppendLatency = envDuration("GO_CARBON_STARTUP_APPEND_LATENCY", 250*time.Millisecond)
 )
 
+// Replay also yields while the kernel holds unread live input: the receive
+// queue is the direct sign that receivers fall behind (CPU or GC pressure from
+// replay), which the append queue does not show. Pause above the high mark and
+// resume below a quarter of it. GO_CARBON_STARTUP_RECEIVE_QUEUE_HIGH overrides
+// the mark in bytes.
+var (
+	startupQueueHigh   = envInt64("GO_CARBON_STARTUP_RECEIVE_QUEUE_HIGH", 64<<20)
+	startupQueueSample = 250 * time.Millisecond
+)
+
 const startupReplayRetry = 250 * time.Microsecond
+
+// watchReceiveQueue samples the live listener's unread bytes until done closes.
+func (s *startupInput) watchReceiveQueue(read func() (uint64, bool), done <-chan struct{}) {
+	tick := time.NewTicker(startupQueueSample)
+	defer tick.Stop()
+	defer s.livePressure.Store(false)
+	for {
+		select {
+		case <-done:
+			return
+		case <-s.stop:
+			return
+		case <-tick.C:
+		}
+		queued, ok := read()
+		switch {
+		case !ok:
+			s.livePressure.Store(false)
+		case queued >= uint64(startupQueueHigh):
+			s.livePressure.Store(true)
+		case queued <= uint64(startupQueueHigh)/4:
+			s.livePressure.Store(false)
+		}
+		s.liveQueueBytes.Store(int64(queued))
+	}
+}
 
 func envInt64(key string, def int64) int64 {
 	if v, err := strconv.ParseInt(os.Getenv(key), 10, 64); err == nil && v > 0 {
@@ -56,7 +92,7 @@ func (p *startupReplayPacer) wait(shards ...*startupShard) error {
 		}
 		// A writer at the hard disk reserve needs replay to release space.
 		// The exported pause indicator is sticky, so use the active waiters.
-		if !captureAppendPressure(shards) || p.owner.diskWaiters.Load() != 0 {
+		if !p.owner.livePressure.Load() && !captureAppendPressure(shards) || p.owner.diskWaiters.Load() != 0 {
 			return nil
 		}
 		p.owner.replayYields.Add(1)

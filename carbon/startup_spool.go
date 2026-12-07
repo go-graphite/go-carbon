@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime/metrics"
@@ -16,6 +17,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/handoff"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/points"
+	"github.com/go-graphite/go-carbon/receiver/socketstats"
 	"github.com/go-graphite/go-carbon/receiver/tcp"
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"
@@ -103,6 +105,8 @@ type startupInput struct {
 	diskWritten                                                         atomic.Int64 // Physical appends only; opening older sources consumes no new disk.
 	diskSample                                                          atomic.Pointer[startupDiskSample]
 	diskWaiters                                                         atomic.Int64 // appenders currently blocked by the hard disk reserve
+	livePressure                                                        atomic.Bool  // unread live input above the receive-queue mark
+	liveQueueBytes                                                      atomic.Int64 // last sampled unread live input
 	overBudget                                                          atomic.Bool
 	file                                                                *os.File
 	path                                                                string
@@ -841,8 +845,15 @@ func (s *startupInput) startReplay(sink *startupSink, legacy func() error) {
 	s.replayOnce.Do(func() {
 		s.replayStarted.Store(true)
 		s.sink.Store(sink)
+		watched := make(chan struct{})
+		if s.receiver != nil {
+			if addr, ok := s.receiver.Addr().(*net.TCPAddr); ok && addr != nil {
+				go s.watchReceiveQueue(func() (uint64, bool) { return socketstats.ReceiveQueueBytes(addr) }, watched)
+			}
+		}
 		go func() {
 			defer close(s.replayDone)
+			defer close(watched)
 			if err := legacy(); err != nil {
 				select {
 				case <-s.replayStop:
