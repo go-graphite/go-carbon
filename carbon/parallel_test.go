@@ -19,6 +19,13 @@ var isolatedHandoffSlots = make(chan struct{}, 3)
 
 const isolatedTestCase = "GRAPHITE_TEST_ISOLATED_CASE"
 
+func requireFullCarbonTest(t *testing.T) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("requires the full carbon integration suite")
+	}
+}
+
 // These integration cases capture process-global logs and hooks. Isolate each
 // case so they can run together, using the same binary and race instrumentation.
 // Coverage and selective subtest runs stay in process, retaining their profiles
@@ -37,6 +44,7 @@ func isolatedHandoffTestProcess(t *testing.T) bool {
 // Selective subtest and coverage runs retain serial access to process globals.
 func parallelTestMatrix(t *testing.T) {
 	t.Helper()
+	requireFullCarbonTest(t)
 	if os.Getenv(isolatedTestCase) == "" && testing.CoverMode() == "" &&
 		!strings.Contains(flag.Lookup("test.run").Value.String(), "/") {
 		t.Parallel()
@@ -52,6 +60,7 @@ func isolatedTestProcessSerial(t *testing.T) bool {
 
 func isolatedTestProcessMode(t *testing.T, parallel bool, slots chan struct{}) bool {
 	t.Helper()
+	requireFullCarbonTest(t)
 	name := os.Getenv(isolatedTestCase)
 	if name == t.Name() || strings.HasPrefix(name, t.Name()+"/") || (name != "" && strings.HasPrefix(t.Name(), name+"/")) || testing.CoverMode() != "" ||
 		strings.Contains(flag.Lookup("test.run").Value.String(), "/") {

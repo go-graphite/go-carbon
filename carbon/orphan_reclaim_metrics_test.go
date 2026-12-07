@@ -10,6 +10,7 @@ import (
 )
 
 func TestOnlineReclaimMetrics(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, CacheSize: 1 << 20, SyncInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
