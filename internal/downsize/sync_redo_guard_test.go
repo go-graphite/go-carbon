@@ -79,7 +79,7 @@ func TestRedoGuardFailedAndDirtyWorkNeverBecomesClean(t *testing.T) {
 		t.Fatal(err)
 	}
 	finish(false)
-	if len(g.seen) != 0 {
+	if len(g.seen.snapshot()) != 0 {
 		t.Fatal("failed call became done")
 	}
 	finish, err = g.begin(ctx, "fetch", syncD1, []string{"a", "b"}, 100, 200)

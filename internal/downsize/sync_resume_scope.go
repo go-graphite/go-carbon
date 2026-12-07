@@ -157,6 +157,12 @@ func (s *syncer) windowResumeSet() ([]string, bool, error) {
 		if i <= proofBoundary {
 			continue
 		}
+		if s.resume.Phase == "fill" && s.resume.Round > s.verificationBase &&
+			row.Kind == "verification-round-scope" && row.Round == s.verificationBase+1 {
+			// Observations made after the generation began cannot enlarge
+			// its initial selection while replaying an entered fill.
+			break
+		}
 		if row.Kind == "verified" && row.Round > s.verificationBase {
 			// Older clients may already have begun a broad retry. Its new
 			// hole evidence remains dirty even though that pass never finished.

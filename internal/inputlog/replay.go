@@ -181,10 +181,17 @@ var errFrame = errors.New("input log frame does not verify")
 // decodeFrame verifies and decodes a frame, applying its points unless it
 // precedes the replay start. It returns the number of points applied.
 func decodeFrame(dec *zstd.Decoder, f replayFrame, raw []byte, stream *streamDecoder, apply func(*points.Points)) ([]byte, int, error) {
+	return decodeFrameWith(dec, f, raw, stream, apply, nil)
+}
+
+func decodeFrameWith(dec *zstd.Decoder, f replayFrame, raw []byte, stream *streamDecoder, apply func(*points.Points), borrow func(points.Points)) ([]byte, int, error) {
 	if f.h.codec == codecRecords {
 		raw, err := decompress(dec, f, raw)
 		if err != nil {
 			return raw, 0, err
+		}
+		if borrow != nil {
+			apply = func(p *points.Points) { borrow(*p) }
 		}
 		n, err := decodeRecords(raw, apply)
 		return raw, n, err
@@ -193,12 +200,14 @@ func decodeFrame(dec *zstd.Decoder, f replayFrame, raw []byte, stream *streamDec
 	if stream.broken {
 		return raw, 0, errStream
 	}
-	visit := apply
 	if !f.apply {
-		visit = nil
+		apply, borrow = nil, nil
 	}
 	raw, err := decompress(dec, f, raw)
-	ages, ageErr := arrivalFrame(f.payload)
+	ages, ageErr := arrivalFrame(f.payload, stream.ageScratch)
+	if ages != nil {
+		stream.ageScratch = ages
+	}
 	if err == nil {
 		err = ageErr
 	}
@@ -206,7 +215,11 @@ func decodeFrame(dec *zstd.Decoder, f replayFrame, raw []byte, stream *streamDec
 
 	n := 0
 	if err == nil {
-		n, err = stream.decode(raw, visit)
+		if borrow != nil {
+			n, err = stream.decodeBorrowed(raw, borrow)
+		} else {
+			n, err = stream.decode(raw, apply)
+		}
 	}
 	if err != nil {
 		stream.broken = true

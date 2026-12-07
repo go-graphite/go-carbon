@@ -113,7 +113,7 @@ func completeNativeBucket(finer Archive, from, until, now int64) bool {
 	return true
 }
 
-func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m Metadata, w NativeWindow) (TransferMetric, error) {
+func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m Metadata, w NativeWindow, clipAt int64) (TransferMetric, error) {
 	var snap Snapshot
 	var skips []NativeWindowSkip
 	var err error
@@ -137,6 +137,15 @@ func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m 
 	}
 	if err != nil {
 		return TransferMetric{}, err
+	}
+	if clipAt > 0 {
+		// Select boundary buckets before clipping, since an expired finer
+		// point may still be evidence for a retained coarser bucket.
+		for i, archive := range snap.Archives {
+			cutoff := clipAt - int64(archive.Retention.Step)*int64(archive.Retention.Count)
+			first := sort.Search(len(archive.Points), func(i int) bool { return archive.Points[i].Timestamp >= cutoff })
+			snap.Archives[i].Points = archive.Points[first:]
+		}
 	}
 	record, err := s.nativeSnapshotRecord(ctx, snap, transferVersion(m), m.Continuation)
 	record.WindowSkipped = skips
@@ -213,6 +222,14 @@ func (s *Store) bindContinuationIndex(key, value []byte, revision uint64) []byte
 	return value
 }
 
+// ExpiredNativeWindowAlias reports whether a non-future survivor timestamp
+// proves that the donor is at least one ring span older in the same slot.
+func ExpiredNativeWindowAlias(donor, survivor int64, r Retention, now int64) bool {
+	span := int64(r.Step) * int64(r.Count)
+	delta := survivor - donor
+	return donor > 0 && survivor <= now && delta >= span && delta%span == 0
+}
+
 // Window combine preserves survivor points outside the window, including NaN
 // payloads, except stale ring owners displaced by newer in-window points.
 func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target TransferMetric, w NativeWindow, sourceSnapshot *Snapshot) (TransferMetric, NativeCombineClass, error) {
@@ -276,6 +293,7 @@ func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target Tr
 			slots[p.Timestamp/int64(r.Step)%int64(r.Count)] = p
 		}
 		outsideSlots := borrowTransferSlots()
+		var insideSlots map[int64]bool
 		keptOutside := outside[:0]
 		for _, p := range outside {
 			slot := p.Timestamp / int64(r.Step) % int64(r.Count)
@@ -285,18 +303,33 @@ func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target Tr
 			}
 			outsideSlots[slot] = struct{}{}
 			if incoming, ok := slots[slot]; ok {
-				if !PreferArchiveTimestamp(incoming.Timestamp, p.Timestamp, r, now) {
+				if PreferArchiveTimestamp(incoming.Timestamp, p.Timestamp, r, now) {
+					// This owner is either stale by a whole ring, or a future
+					// epoch hiding a currently retained incoming point.
+					class.StaleEvictedPoints++
+					continue
+				}
+				expired := ExpiredNativeWindowAlias(incoming.Timestamp, p.Timestamp, r, now)
+				// Only a donor-only slot may be discarded here. A second
+				// survivor owner makes the apparent expiry ambiguous.
+				if expired && insideSlots == nil {
+					insideSlots = make(map[int64]bool)
+					for _, targetPoint := range b.Archives[ai].Points {
+						if w.Contains(targetPoint.Timestamp) {
+							insideSlots[targetPoint.Timestamp/int64(r.Step)%int64(r.Count)] = true
+						}
+					}
+				}
+				if !expired || insideSlots[slot] {
 					releaseTransferSlots(outsideSlots)
 					return TransferMetric{}, class, fmt.Errorf("window would evict newer out-of-window archive %d point %d: %w", ai, p.Timestamp, ErrConflict)
 				}
-				// This owner is either stale by a whole ring, or a future
-				// epoch hiding a currently retained incoming point.
-				class.StaleEvictedPoints++
-				continue
 			}
+			slots[slot] = p
 			keptOutside = append(keptOutside, p)
 		}
 		releaseTransferSlots(outsideSlots)
+		union = slices.DeleteFunc(union, func(p Point) bool { return slots[p.Timestamp/int64(r.Step)%int64(r.Count)].Timestamp != p.Timestamp })
 		union = append(union, keptOutside...)
 		a.Archives[ai].Points = union
 		slices.SortFunc(a.Archives[ai].Points, func(a, b Point) int {

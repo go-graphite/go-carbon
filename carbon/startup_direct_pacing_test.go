@@ -23,6 +23,10 @@ func TestStartupDirectDrainsEarlierSourcesAtZeroInput(t *testing.T) {
 	}
 	defer zapwriter.Test()()
 	s, app, core, _ := directCaptureFixture(t)
+	core.SetWriteoutPacing(true)
+	if err := core.SetWriteoutBatching(960, 1800*time.Second); err != nil {
+		t.Fatal(err)
+	}
 	const metrics = 128
 	bits := []uint64{0, 1 << 63, 0x7ff8000000000042, 0x3ff0000000000001}
 	for i := range metrics {
@@ -75,12 +79,16 @@ func TestStartupDirectDrainsEarlierSourcesAtZeroInput(t *testing.T) {
 	app.Persister = p
 	started := time.Now()
 	app.finishStartupInput(core)
+	awaitCapture(t, func() bool { return allCaptureLive(s) })
+	// Prime the first stable-live sample without spending five seconds on
+	// the hysteresis period. The monitor still retries the blocked handoff.
+	s.maybeDirect(time.Now().Add(-startupDirectDelay))
 	s.startMonitor(1 << 30)
-	for !s.direct.Load() && time.Since(started) < 25*time.Second {
+	for !s.direct.Load() && time.Since(started) < 8*time.Second {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if !s.direct.Load() {
-		t.Fatal("zero-input direct switch did not finish within 25s", zapwriter.TestString())
+		t.Fatal("zero-input direct switch did not finish within 8s", zapwriter.TestString())
 	}
 	mu.Lock()
 	defer mu.Unlock()

@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
@@ -58,16 +60,32 @@ func (b *syncLiveBackend) repairWindowBoundary(ctx context.Context, c *nativeCon
 	if skip.Timestamp+2*step > now {
 		return false, nil
 	}
-	id, err := c.session(ctx, source)
-	if err != nil {
-		return false, err
-	}
-	window := chunkstore.NativeWindow{From: skip.Timestamp, Until: now / step * step}
+	window := chunkstore.NativeWindow{From: skip.Timestamp}
+	controller := c
 	// Only retry this read after a vanished donor pin. Use a private fresh
 	// controller: the original pin may still have concurrent borrowers, and
 	// neither its range journal nor any completed per-name proof may be reset.
 	var response *http.Response
 	for attempt := 0; attempt < 2; attempt++ {
+		id, err := controller.session(ctx, source)
+		if err != nil {
+			return false, err
+		}
+		controller.mu.Lock()
+		pin := controller.sessions[source]
+		controller.mu.Unlock()
+		pin.mu.Lock()
+		snapshot := pin.snapshotStartedAt
+		pin.mu.Unlock()
+		if snapshot.IsZero() {
+			return false, fmt.Errorf("boundary export donor=%s name=%s: missing snapshot boundary", source, name)
+		}
+		// A committed-window pin rejects any export beyond its MVCC snapshot.
+		// Recompute after a 410 refresh, without resetting the shared controller.
+		window.Until = min(now, snapshot.Unix()) / step * step
+		if skip.Timestamp+2*step > window.Until {
+			return false, nil
+		}
 		body, err := json.Marshal(struct {
 			Session string
 			Names   []string
@@ -92,15 +110,13 @@ func (b *syncLiveBackend) repairWindowBoundary(ctx context.Context, c *nativeCon
 			response.Body.Close()
 			next := &nativeController{mover: c.mover, committedWindow: c.committedWindow, sessions: map[string]*nativeRemoteSession{}}
 			defer next.release()
-			id, err = next.session(ctx, source)
-			if err != nil {
-				return false, err
-			}
+			controller = next
 			continue
 		}
 		defer response.Body.Close()
 		if response.StatusCode != http.StatusOK {
-			return false, fmt.Errorf("boundary export: HTTP %d", response.StatusCode)
+			body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+			return false, fmt.Errorf("boundary export: HTTP %d donor=%s name=%s: %s", response.StatusCode, source, name, strings.TrimSpace(string(body)))
 		}
 		break
 	}

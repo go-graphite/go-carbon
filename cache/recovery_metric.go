@@ -5,12 +5,13 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-// RecoveryMetric owns a name and its hash, never a cache item or slot. It stays
-// valid across eviction/rehash while a bounded replay batch waits for admission.
+// RecoveryMetric owns a name and its hash. A slot hint is revalidated under
+// the write lock after admission, so it remains safe across eviction or rehash.
 type RecoveryMetric struct {
 	name     string
 	hash     uint64
 	overhead int64
+	slotHint int // one plus the observed slot; zero means no hint
 }
 
 func (m RecoveryMetric) Name() string         { return m.name }
@@ -31,6 +32,24 @@ func (c *Cache) ResolveRecoveryMetric(name []byte) RecoveryMetric {
 	}
 	sh.mu.RUnlock()
 	return RecoveryMetric{name: string(name), hash: hash, overhead: int64(len(name)) + 1024}
+}
+
+// ResolveRecoveryMetricString prices a replay group whose name is already
+// owned by the segment dictionary. Remember its active slot for the add.
+func (c *Cache) ResolveRecoveryMetricString(name string) RecoveryMetric {
+	hash := xxh3.HashString(name)
+	sh := c.data[hash&(shardCount-1)]
+	sh.mu.RLock()
+	it, slot := sh.items.getHashedSlot(hash, name)
+	if it != nil {
+		name = it.Metric
+	}
+	sh.mu.RUnlock()
+	m := RecoveryMetric{name: name, hash: hash, slotHint: slot + 1}
+	if it == nil {
+		m.overhead = int64(len(name)) + 1024
+	}
+	return m
 }
 
 // AddRecoveryMetric applies an admitted group through ordinary recovery/source

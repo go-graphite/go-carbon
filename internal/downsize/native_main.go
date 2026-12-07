@@ -199,9 +199,10 @@ func runNative(ctx context.Context, o options) error {
 }
 
 type nativeRemoteSession struct {
-	mu    sync.Mutex
-	id    string
-	ready bool
+	mu                sync.Mutex
+	id                string
+	ready             bool
+	snapshotStartedAt time.Time
 }
 
 // These fsynced rows survive successful range completion and controller restarts.
@@ -247,6 +248,7 @@ func (c *nativeController) session(ctx context.Context, source string) (string, 
 		return "", errors.New("source does not support committed historical window snapshots")
 	}
 	entry.id = response.ID
+	entry.snapshotStartedAt = response.SnapshotStartedAt
 	if c.mergeSession != "" {
 		if response.MergeSession != c.mergeSession || response.SnapshotStartedAt.IsZero() || response.SnapshotPinnedAt.Before(response.SnapshotStartedAt) || response.BackfillFromUnix != 0 || !response.BackfillFullRetention {
 			return "", errors.New("invalid pinned merge snapshot boundary")
@@ -352,7 +354,7 @@ func (c *nativeController) route(ctx context.Context, r route) error {
 			if c.maxBatches > 0 && c.issued.Add(1) > c.maxBatches {
 				return nil
 			}
-			if err := c.executeDeferred(ctx, pending, names[pending.Start:pending.End]); err != nil {
+			if err := c.executeDeferred(ctx, pending, names[pending.Start:pending.End], nil); err != nil {
 				return err
 			}
 		}

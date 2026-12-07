@@ -310,16 +310,44 @@ func (c *Cache) recovering(s *cacheSettings) bool {
 	return recovery
 }
 
+const (
+	noRecoveryDrain uint32 = iota
+	finiteRecoveryDrain
+	captureRecoveryDrain
+)
+
 func (c *Cache) batchWrites(s *cacheSettings) bool {
-	return s.batching() && !c.recoveryDrain.Load() && !s.underPressure(c.approxSize()) && !c.bytePressure(s) && !c.RecoveryBlocked()
+	if !s.batching() || s.underPressure(c.approxSize()) || c.bytePressure(s) {
+		return false
+	}
+	switch c.recoveryDrain.Load() {
+	case finiteRecoveryDrain:
+		return false
+	case captureRecoveryDrain:
+		// Expiring reservation credit is replenished by the sampler. Only
+		// occupancy pressure can be relieved by writing a partial batch now.
+		return !c.recoveryCeilingBlocked()
+	default:
+		return !c.RecoveryBlocked()
+	}
 }
 
-// SetRecoveryDrain requests completion of a finite recovery prefix instead of
-// steady-state buffering. The startup owner serializes its restore and capture
-// phases and clears the request once their durability gate opens. Rate tokens
-// and restart CPU admission still bound persistence; point order is unchanged.
+// SetRecoveryDrain drains a finite prefix in metric name order.
 func (c *Cache) SetRecoveryDrain(on bool) {
-	if c.recoveryDrain.Swap(on) != on {
+	c.setRecoveryDrain(on, finiteRecoveryDrain)
+}
+
+// SetCaptureDrain drains while startup replay and intake are both active.
+// Give batches time to fill while replay and intake compete for capacity.
+func (c *Cache) SetCaptureDrain(on bool) {
+	c.setRecoveryDrain(on, captureRecoveryDrain)
+}
+
+func (c *Cache) setRecoveryDrain(on bool, mode uint32) {
+	if !on {
+		mode = noRecoveryDrain
+	}
+	if c.recoveryDrain.Swap(mode) != mode {
 		c.writeoutQueue.notifyAt(time.Now())
 	}
 }
@@ -389,15 +417,20 @@ func writeoutDeadlineClock(values *item, s *cacheSettings) time.Time {
 // WriteoutReady must also be checked by the persister under its per-metric
 // store lock: a queue entry can outlive the batch that originally made it ready.
 func (c *Cache) WriteoutReady(metric string) bool {
+	return c.writeoutReady(metric, 0)
+}
+
+// A stale rich candidate may name a new thin batch after its original batch
+// is written. Only a currently rich batch can spend a reserved slot.
+func (c *Cache) writeoutReady(metric string, minPoints int) bool {
 	s := c.settings.Load().(*cacheSettings)
 	batch := c.batchWrites(s)
 	shard := c.GetShard(metric)
 	shard.mu.RLock()
 	p := shard.items.get(metric)
-	exists := p != nil
 	// Refreshes can retain the same name in two plans. Even without batching,
 	// a consumed name must not spend another mandatory writeout admission.
-	ready := exists && (!batch || !time.Now().Before(writeoutDeadline(p, s)))
+	ready := p != nil && p.count() >= minPoints && (!batch || !time.Now().Before(writeoutDeadline(p, s)))
 	shard.mu.RUnlock()
 	return ready
 }

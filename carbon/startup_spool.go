@@ -133,6 +133,7 @@ type startupInput struct {
 	replayOnce                                                          sync.Once
 	replayStarted                                                       atomic.Bool
 	historyReady                                                        atomic.Bool
+	historyBlocksDirect                                                 atomic.Bool
 	historyLog                                                          atomic.Pointer[startupSegment]
 	journalReset                                                        bool // owned by the direct-transition lock
 	journalMu                                                           sync.Mutex
@@ -314,10 +315,6 @@ func (s *startupShard) appendLoop() {
 			s.writer.Close()
 		}
 	}()
-	var batch captureBatch
-	var records []*points.Points
-	names := &captureWriteNames{}
-	writeSink := &startupSink{admission: names}
 	// Requests are acknowledged only after the coalesced frame is written. The
 	// bounded linger adds no newly acknowledged, memory-only crash window.
 	linger := time.NewTimer(time.Hour)
@@ -433,12 +430,8 @@ func (s *startupShard) appendLoop() {
 			err = failure.err
 		} else {
 			encodedAt := time.Now()
-			err = batch.prepare(buf, writeSink)
-			if err == nil {
-				err = batch.checkCount(count)
-			}
 			cur := s.current.Load()
-			if err == nil && cur.size.Load() > 0 && cur.size.Load()+int64(len(buf)) > s.owner.policy.segmentBytes {
+			if cur.size.Load() > 0 && cur.size.Load()+int64(len(buf)) > s.owner.policy.segmentBytes {
 				if s.writer != nil {
 					s.writer.Close()
 					s.writer = nil
@@ -449,16 +442,9 @@ func (s *startupShard) appendLoop() {
 				s.writer, err = inputlog.NewSegmentWriter(cur.file, index+1)
 			}
 			if err == nil {
-				clear(records)
-				records = records[:0]
-				for i := range batch.used {
-					g := &batch.groups[i]
-					g.point.Metric, g.point.Data = g.name, g.data
-					records = append(records, &g.point)
-				}
 				before := s.writer.Metrics()
 				var n int64
-				n, err = s.writer.Append(records, func(n int64) error {
+				n, err = s.writer.AppendBinary(buf, count, func(n int64) error {
 					s.timings[captureEncode].observe(encodedAt)
 					for s.owner.diskDanger(n) {
 						s.owner.notePause()
@@ -755,9 +741,8 @@ func (s *startupInput) reclaimWith(remove func(string) error, syncDirectory func
 	if sink == nil {
 		return
 	}
-	// Capture is a finite recovery obligation even when some partitions are
-	// already live. Waiting for all partitions to switch to direct input lets
-	// ordinary batching keep source references (and disk space) pinned.
+	// Keep the capture write budget until its sources retire. The sink uses
+	// ordinary batching unless recovery needs to return memory or disk space.
 	if sink.drain != nil {
 		sink.drain(!s.direct.Load() || s.size.Load() != s.retiredBytes.Load())
 	}
@@ -888,7 +873,14 @@ func (s *startupShard) replay(sink *startupSink) {
 			replay.Close()
 		}
 	}()
-	var batch captureBatch
+	var metrics []cache.RecoveryMetric
+	resolver, _ := sink.admission.(interface {
+		ResolveRecoveryMetricString(string) cache.RecoveryMetric
+	})
+	add := sink.add
+	if sink.liveAdd != nil {
+		add = sink.liveAdd
+	}
 	for {
 		select {
 		case <-s.owner.replayStop:
@@ -948,7 +940,7 @@ func (s *startupShard) replay(sink *startupSink) {
 			}
 			replaySegment = seg
 		}
-		records, end, count, err := replay.Next(seg.size.Load())
+		records, end, count, err := replay.NextBorrowed(seg.size.Load())
 		if errors.Is(err, io.EOF) {
 			s.commit(seg, end, 0, end-pos.offset)
 			continue
@@ -960,10 +952,22 @@ func (s *startupShard) replay(sink *startupSink) {
 		if err = s.owner.waitCapture(); err != nil {
 			return
 		}
-		batch.prepareRecords(records, sink)
-		size := end - pos.offset
+		// The capture writer already groups a name's rows and separates tag
+		// aliases with frame boundaries. Price the borrowed groups in place.
+		metrics = metrics[:0]
+		var cost int64
+		for i := range records {
+			name := records[i].Metric
+			if resolver != nil && sink.groupedAdd != nil {
+				m := resolver.ResolveRecoveryMetricString(name)
+				metrics = append(metrics, m)
+				cost += m.OverheadBytes()
+			} else {
+				cost += sink.admission.RecoveryMetricBytes([]byte(name))
+			}
+		}
 
-		for !sink.admission.HasRecoveryCapacityBatch(count, batch.cost) {
+		for !sink.admission.HasRecoveryCapacityBatch(count, cost) {
 			s.live.Store(false)
 			select {
 			case <-s.owner.replayStop:
@@ -973,12 +977,17 @@ func (s *startupShard) replay(sink *startupSink) {
 			case <-time.After(time.Millisecond):
 			}
 		}
-		applySink := *sink
-		if s.live.Load() && sink.liveAdd != nil {
-			applySink.add = sink.liveAdd
+		// Current capture keeps the normal batching clock even if this
+		// reader is behind. Historical sources still replay as urgent work.
+		for i := range records {
+			if len(metrics) != 0 {
+				sink.groupedAdd(metrics[i], &records[i], seg.source, sink.liveAdd != nil)
+			} else {
+				add(&records[i], seg.source)
+			}
 		}
-		batch.apply(seg.source, &applySink, s.live.Load() && sink.liveAdd != nil)
-		s.commit(seg, pos.offset+int64(size), count, int64(size))
+		clear(metrics)
+		s.commit(seg, end, count, end-pos.offset)
 	}
 }
 func (s *startupInput) pauseReplay() {

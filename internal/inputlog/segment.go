@@ -1,8 +1,11 @@
 package inputlog
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -20,12 +23,14 @@ import (
 // controls its ordering/retirement boundary. Append acknowledges only after the
 // ordinary journal write and data-sync barriers complete. It is single-owner.
 type SegmentWriter struct {
-	log       Log
-	scratch   workerBuffer
-	ref       StreamRef
-	aliases   map[string]string
-	spellings map[string]bool
-	failed    error
+	log         Log
+	scratch     workerBuffer
+	decoder     points.FrameDecoder
+	taggedNames map[string]string
+	taggedBytes int
+	aliases     map[string]string
+	spellings   map[string]bool
+	failed      error
 }
 
 func NewSegmentWriter(file *os.File, sequence uint64) (*SegmentWriter, error) {
@@ -52,7 +57,36 @@ func (w *SegmentWriter) Metrics() Metrics { return w.log.Metrics() }
 // normalization: only conflicting spellings need frame barriers. Independent
 // tagged metrics retain the same batching as ordinary metric names.
 // reserve runs before disk mutation, with the exact bytes to be appended.
-func (w *SegmentWriter) Append(records []*points.Points, reserve func(int64) error) (written int64, err error) {
+func (w *SegmentWriter) Append(records []*points.Points, reserve func(int64) error) (int64, error) {
+	return w.append(records, nil, 0, reserve)
+}
+
+// AppendBinary reads coalesced receiver records directly into the stream
+// encoder. Its stable sort already groups rows by metric and preserves each
+// name's FIFO, so staging a second set of grouped point buffers is unnecessary.
+func (w *SegmentWriter) AppendBinary(raw []byte, count int, reserve func(int64) error) (int64, error) {
+	return w.append(nil, raw, count, reserve)
+}
+
+// Alias checks hold spellings across callbacks until a frame is flushed.
+func (w *SegmentWriter) ownTaggedName(name []byte) string {
+	if owned, ok := w.taggedNames[string(name)]; ok {
+		return owned
+	}
+	if w.taggedNames == nil {
+		w.taggedNames = make(map[string]string)
+	}
+	if len(w.taggedNames) >= 4096 || w.taggedBytes+len(name) > 4<<20 {
+		clear(w.taggedNames)
+		w.taggedBytes = 0
+	}
+	owned := string(name)
+	w.taggedNames[owned] = owned
+	w.taggedBytes += len(name)
+	return owned
+}
+
+func (w *SegmentWriter) append(records []*points.Points, raw []byte, count int, reserve func(int64) error) (written int64, err error) {
 	if w.failed != nil {
 		return 0, w.failed
 	}
@@ -72,15 +106,16 @@ func (w *SegmentWriter) Append(records []*points.Points, reserve func(int64) err
 		clear(w.spellings)
 		w.scratch.raw = part.enc.flush(&w.scratch.streamScratch, w.scratch.raw, func(raw []byte, n int) []byte { l.compress(part, 0, raw, n); return raw })
 	}
-	for _, p := range records {
+	add := func(name string, borrowed []byte, data []points.Point) {
+		tagged := strings.IndexByte(name, ';') >= 0
 		invalid := false
 		canonical := ""
 		var err error
-		if strings.Contains(p.Metric, ";") && !w.spellings[p.Metric] {
-			canonical, err = tags.Normalize(p.Metric)
+		if tagged && !w.spellings[name] {
+			canonical, err = tags.Normalize(name)
 			previous, seen := w.aliases[canonical]
 			invalid = err != nil
-			if invalid || seen && previous != p.Metric {
+			if invalid || seen && previous != name {
 				flush()
 			}
 			if !invalid {
@@ -88,30 +123,54 @@ func (w *SegmentWriter) Append(records []*points.Points, reserve func(int64) err
 					w.aliases = make(map[string]string)
 					w.spellings = make(map[string]bool)
 				}
-				w.aliases[canonical] = p.Metric
-				w.spellings[p.Metric] = true
+				w.aliases[canonical] = name
+				w.spellings[name] = true
 			}
 		}
-		w.ref.Metric = p.Metric
-		w.ref.state.Store(0)
-		ref := &w.ref
-		for _, v := range p.Data {
-			part.enc.add(&w.scratch.streamScratch, ref.Entry(v.Value, v.Timestamp))
+		var id uint32
+		if borrowed != nil {
+			id = part.enc.lookupBytes(&w.scratch.streamScratch, borrowed)
+		} else if len(data) > 0 {
+			id = part.enc.lookupName(&w.scratch.streamScratch, name)
+		}
+		for _, v := range data {
+			w.scratch.rows = append(w.scratch.rows, row{id: id, ts: v.Timestamp, bits: math.Float64bits(v.Value)})
 			if len(w.scratch.rows) >= maxSortRows || len(w.scratch.names) >= 2*maxFrameRaw {
 				flush()
 				// A record may continue after this bounded flush. Keep its spelling
 				// visible to the next record's alias check.
-				if strings.Contains(p.Metric, ";") && !invalid {
+				if tagged && !invalid {
 					if canonical == "" {
-						canonical, _ = tags.Normalize(p.Metric)
+						canonical, _ = tags.Normalize(name)
 					}
-					w.aliases[canonical] = p.Metric
-					w.spellings[p.Metric] = true
+					w.aliases[canonical] = name
+					w.spellings[name] = true
 				}
 			}
 		}
 		if invalid {
 			flush()
+		}
+	}
+	if records != nil {
+		for _, p := range records {
+			add(p.Metric, nil, p.Data)
+		}
+	} else {
+		n := 0
+		err = w.decoder.Read(raw, func(name []byte, data []points.Point) {
+			n += len(data)
+			if bytes.IndexByte(name, ';') >= 0 {
+				add(w.ownTaggedName(name), nil, data)
+			} else {
+				add("", name, data)
+			}
+		})
+		if err != nil {
+			return 0, err
+		}
+		if n != count {
+			return 0, fmt.Errorf("capture batch point count: got %d want %d", n, count)
 		}
 	}
 	flush()
@@ -154,6 +213,7 @@ type SegmentReplay struct {
 	streams      [partitions]streamDecoder
 	raw, payload []byte
 	records      []*points.Points
+	borrowed     []points.Points
 }
 
 func NewSegmentReplay(reader io.ReaderAt) (*SegmentReplay, error) {
@@ -173,23 +233,45 @@ func NewSegmentReplay(reader io.ReaderAt) (*SegmentReplay, error) {
 }
 func (r *SegmentReplay) Close() { r.dec.Close() }
 func (r *SegmentReplay) Next(frontier int64) ([]*points.Points, int64, int, error) {
+	clear(r.records)
+	r.records = r.records[:0]
+	end, n, err := r.next(frontier, func(p *points.Points) { r.records = append(r.records, p) }, nil)
+	if err != nil {
+		return nil, end, n, err
+	}
+	return r.records, end, n, nil
+}
+
+// NextBorrowed lends records and their points until the next read. The live
+// capture reader applies a verified whole frame before advancing its cursor.
+func (r *SegmentReplay) NextBorrowed(frontier int64) ([]points.Points, int64, int, error) {
+	clear(r.borrowed)
+	r.borrowed = r.borrowed[:0]
+	end, n, err := r.next(frontier, nil, func(p points.Points) { r.borrowed = append(r.borrowed, p) })
+	if err != nil {
+		return nil, end, n, err
+	}
+	return r.borrowed, end, n, nil
+}
+
+func (r *SegmentReplay) next(frontier int64, visit func(*points.Points), borrow func(points.Points)) (int64, int, error) {
 	if r.offset == frontier {
-		return nil, r.offset, 0, io.EOF
+		return r.offset, 0, io.EOF
 	}
 	if frontier-r.offset < frameHeaderSize {
-		return nil, r.offset, 0, io.ErrUnexpectedEOF
+		return r.offset, 0, io.ErrUnexpectedEOF
 	}
 	var b [frameHeaderSize]byte
 	if _, err := r.reader.ReadAt(b[:], r.offset); err != nil {
-		return nil, r.offset, 0, err
+		return r.offset, 0, err
 	}
 	h, ok := parseFrameHeader(b[:])
 	if !ok || h.salt != r.seg.salt || h.partition >= partitions || h.rawLength > 2*maxFrameRaw || (h.codec != codecStream && h.codec != codecRecords) {
-		return nil, r.offset, 0, errFrame
+		return r.offset, 0, errFrame
 	}
 	end := r.offset + frameHeaderSize + int64(h.length)
 	if end > frontier {
-		return nil, r.offset, 0, io.ErrUnexpectedEOF
+		return r.offset, 0, io.ErrUnexpectedEOF
 	}
 	if cap(r.payload) < int(h.length) {
 		r.payload = make([]byte, h.length)
@@ -197,21 +279,19 @@ func (r *SegmentReplay) Next(frontier int64) ([]*points.Points, int64, int, erro
 		r.payload = r.payload[:h.length]
 	}
 	if _, err := r.reader.ReadAt(r.payload, r.offset+frameHeaderSize); err != nil {
-		return nil, r.offset, 0, err
+		return r.offset, 0, err
 	}
-	clear(r.records)
-	r.records = r.records[:0]
 	var n int
 	var err error
-	r.raw, n, err = decodeFrame(r.dec, replayFrame{payload: r.payload, h: h, seq: r.seg.seq, off: r.offset, apply: true}, r.raw[:0], &r.streams[h.partition], func(p *points.Points) { r.records = append(r.records, p) })
+	r.raw, n, err = decodeFrameWith(r.dec, replayFrame{payload: r.payload, h: h, seq: r.seg.seq, off: r.offset, apply: true}, r.raw[:0], &r.streams[h.partition], visit, borrow)
 	if err != nil {
-		return nil, r.offset, 0, err
+		return r.offset, 0, err
 	}
 	if n != int(h.points) {
-		return nil, r.offset, 0, errFrame
+		return r.offset, 0, errFrame
 	}
 	r.offset = end
-	return r.records, end, n, nil
+	return end, n, nil
 }
 
 // RetireSegment removes a durably protected segment and syncs its directory.

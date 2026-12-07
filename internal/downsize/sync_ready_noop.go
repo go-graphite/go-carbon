@@ -36,7 +36,12 @@ func readyScopeKey(o syncOptions, r syncReadyOptions) (string, error) {
 			return "", err
 		}
 	}
-	return gapfillKey([]any{identity, ring, r.scope, r.period, r.carbonAPI, r.gapsComplete, o.settle, o.noCopy, o.noVerify})
+	key := []any{identity, ring, r.scope, r.period, r.carbonAPI, r.gapsComplete, o.settle, o.noCopy, o.noVerify}
+	// A newly declared open gap blocks reuse of a completed standalone proof.
+	if len(r.openGaps) != 0 {
+		key = append(key, r.openGaps)
+	}
+	return gapfillKey(key)
 }
 
 func inspectReadyResume(ctx context.Context, o syncOptions, r syncReadyOptions, b syncReadyBackend) (out readyResume, err error) {

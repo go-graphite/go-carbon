@@ -24,7 +24,7 @@ import (
 func TestRealtimeBurstDuringScan(t *testing.T) {
 	for _, workers := range []int{1, 2, 4} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
-			cachePath, root, _ := snapshotFixture(t)
+			cachePath, root, _ := mutableSnapshotFixture(t)
 			c := cache.New()
 			l := NewCarbonserverListener(c.Get)
 			l.SetWhisperData(root)

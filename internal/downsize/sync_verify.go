@@ -199,6 +199,7 @@ func (s *syncer) verifyBatch(ctx context.Context, round int, names []string) (sy
 		row.Short = append(row.Short, part.Short...)
 		row.Skipped = append(row.Skipped, part.Skipped...)
 		row.Resolved = append(row.Resolved, part.Resolved...)
+		row.DonorSteps = append(row.DonorSteps, part.DonorSteps...)
 	}
 	return row, nil
 }
@@ -321,6 +322,10 @@ func (s *syncer) verifyWindows(ctx context.Context, row *syncRow, names []string
 			row.Holes = append(row.Holes, hole)
 		}
 		row.Skipped = append(row.Skipped, verdict.Skipped...)
+		for _, evidence := range verdict.DonorSteps {
+			evidence.Window = w.Name
+			row.DonorSteps = append(row.DonorSteps, evidence)
+		}
 	}
 	return nil
 }
@@ -566,9 +571,34 @@ func (s *syncer) checkWindow(ctx context.Context, row *syncRow, names []string, 
 	}
 	compareStart := time.Now()
 	defer func() { s.prog.compareNanos.Add(int64(time.Since(compareStart))) }()
+	// A matching donor can be on the digest fast path, or in the detailed
+	// reads. Establish eligibility independently of donor order. Holes from a
+	// matching donor still fail normally; a coarse donor cannot fill them.
+	matched := map[string]bool{}
+	for _, c := range checks {
+		if c.fetchErr != nil {
+			continue
+		}
+		for _, n := range c.subset {
+			step := targetPoints[n].Step
+			if step <= 0 {
+				continue
+			}
+			if sv, ok := c.points[n]; ok {
+				if sv.Step == step {
+					matched[n] = true
+				}
+			} else if byDigest && c.err == nil {
+				if d := c.digest[n]; len(d) > 0 && d[0].Step == step {
+					if mismatch, _ := syncDigestMismatch(d, targetDigest[n]); !mismatch {
+						matched[n] = true
+					}
+				}
+			}
+		}
+	}
 	for _, c := range checks {
 		source, detail, got, err := c.source, c.detail, c.points, c.fetchErr
-		row.Holes = append(row.Holes, c.coarse...)
 		if errors.Is(err, errSyncStoreDown) {
 			for _, n := range detail {
 				row.Skipped = append(row.Skipped, syncSkip{n, "source down: " + source})
@@ -578,9 +608,23 @@ func (s *syncer) checkWindow(ctx context.Context, row *syncRow, names []string, 
 		if err != nil {
 			return fmt.Errorf("source %s fetch: %w", source, err)
 		}
+		skippedCoarse := map[string]bool{}
+		for _, n := range detail {
+			sv, tv := got[n], targetPoints[n]
+			skippedCoarse[n] = tv.Step > 0 && sv.Step > tv.Step && matched[n]
+		}
+		for _, h := range c.coarse {
+			if !skippedCoarse[h.Name] {
+				row.Holes = append(row.Holes, h)
+			}
+		}
 		for _, n := range detail {
 			sv, ok := got[n]
 			tv := targetPoints[n]
+			if skippedCoarse[n] {
+				row.DonorSteps = append(row.DonorSteps, syncDonorStep{Name: n, Source: source, Window: w.Name, SourceStep: sv.Step, TargetStep: tv.Step, Reason: "coarser_donor_skipped"})
+				continue
+			}
 			if !ok || sv.Step <= 0 || (tv.Step != 0 && tv.Step != sv.Step) {
 				if ok && sv.Step > 0 {
 					row.Skipped = append(row.Skipped, syncSkip{n, "schema_step_mismatch"})
@@ -738,7 +782,16 @@ func (s *syncer) fullArchiveDigests(ctx context.Context, names []string, step, f
 	stores := append([]string{s.o.to}, s.o.from...)
 	results := make([]fullArchiveDigest, len(stores))
 	var wg sync.WaitGroup
+	window := syncRange{Name: "full", From: from, Until: until}
+	// With a large target-only population, start with the one donor so its
+	// omissions can reduce the target's digest work. Discovery is a scheduling
+	// hint: the current digest and serving reads still decide every verdict.
+	donorFirst := len(stores) == 2 && s.frontier != nil && s.sum.Discovered > 0 &&
+		s.sum.OnTarget-s.both >= (s.sum.Discovered+3)/4
 	for i, store := range stores {
+		if i == 0 && donorFirst {
+			continue
+		}
 		subset := names
 		if i > 0 {
 			subset = s.holders(i-1, names)
@@ -754,10 +807,28 @@ func (s *syncer) fullArchiveDigests(ctx context.Context, names []string, step, f
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i].digests, results[i].sum, results[i].err = s.fullDigest(ctx, store, subset, step, syncRange{Name: "full", From: from, Until: until})
+			results[i].digests, results[i].sum, results[i].err = s.fullDigest(ctx, store, subset, step, window)
 		}()
 	}
 	wg.Wait()
+	if donorFirst && len(names) > 0 {
+		if legacy, known := s.digests.Load("sum-v1:" + stores[0]); !known || legacy.(bool) {
+			subset := names
+			donor := results[1]
+			if donor.sum && donor.err == nil {
+				subset = make([]string, 0, len(names))
+				for _, n := range names {
+					if len(donor.digests[n]) > 0 {
+						subset = append(subset, n)
+					}
+				}
+				if len(subset) == 0 {
+					subset = names[:1] // retain protocol negotiation on an empty donor batch
+				}
+			}
+			results[0].digests, results[0].sum, results[0].err = s.fullDigest(ctx, stores[0], subset, step, window)
+		}
+	}
 	// Older holders speak the serving-archive SHA protocol. Compare them with
 	// the target's SHA for this exact window before materializing any points;
 	// fingerprints from different algorithms must never be compared directly.
@@ -793,6 +864,15 @@ func (s *syncer) checkFullArchive(ctx context.Context, row *syncRow, names []str
 	if batch >= len(names) {
 		return s.checkFullArchiveBatch(ctx, row, names, step, from, until, digests)
 	}
+	// The requested names bound digest work, but only unresolved comparisons
+	// consume the point response budget. Pack those names before splitting.
+	names = s.fullArchivePending(names, step, from, until, digests)
+	if batch >= len(names) {
+		if len(names) == 0 {
+			return nil
+		}
+		return s.checkFullArchiveBatch(ctx, row, names, step, from, until, digests)
+	}
 	var result syncRow
 	for start := 0; start < len(names); start += batch {
 		end := min(start+batch, len(names))
@@ -821,6 +901,63 @@ func (s *syncer) checkFullArchive(ctx context.Context, row *syncRow, names []str
 	return nil
 }
 
+// fullArchivePending removes names proven by every holder. Mixed-protocol or
+// failed digest reads retain the original layout, including its legacy fetches
+// and per-store failure handling.
+func (s *syncer) fullArchivePending(names []string, step, from, until int64, digests map[string]fullArchiveDigest) []string {
+	target := digests[s.o.to]
+	if !target.sum || target.err != nil {
+		return names
+	}
+	pending := make(map[string]bool)
+	for src, source := range s.o.from {
+		subset := s.holders(src, names)
+		if len(subset) == 0 {
+			continue
+		}
+		donor := digests[source]
+		if !donor.sum || donor.err != nil || s.isDown(source) {
+			return names
+		}
+		for _, name := range subset {
+			if !fullArchiveDigestMatch(donor.digests[name], target.digests[name], step, from, until, true, false) {
+				pending[name] = true
+			}
+		}
+	}
+	if len(pending) == len(names) {
+		return names
+	}
+	remaining := make([]string, 0, len(pending))
+	for _, name := range names {
+		if pending[name] {
+			remaining = append(remaining, name)
+		}
+	}
+	for i := range s.o.from {
+		s.prog.digests.Add(int64(len(s.holders(i, names)) - len(s.holders(i, remaining))))
+	}
+	return remaining
+}
+
+func fullArchiveDigestMatch(source, target []syncDigest, step, from, until int64, sameMode, localTarget bool) bool {
+	for _, sd := range source {
+		if sd.Step != step {
+			continue
+		}
+		// A finite-empty source cannot contain a directional hole.
+		if sd.Count == 0 && ((sd.From == from && sd.Until == until) || (sd.From == 0 && sd.Until == 0)) {
+			return true
+		}
+		for _, td := range target {
+			if sameMode && td.Step == step && (localTarget || sd.Points == td.Points) && sd.From == td.From && sd.Until == td.Until && sd.Count == td.Count && sd.Hash == td.Hash {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func fullVerifyBatchNames(names, stores int, step, from, until, budget int64) int {
 	if names == 0 || step <= 0 || until <= from {
 		return names
@@ -840,6 +977,7 @@ func (s *syncer) checkFullArchiveBatch(ctx context.Context, row *syncRow, names 
 		sum     bool
 		err     error
 		detail  []string
+		probe   bool
 		points  map[string]syncSeries
 	}
 	target := &check{store: s.o.to, names: names}
@@ -941,38 +1079,40 @@ func (s *syncer) checkFullArchiveBatch(ctx context.Context, row *syncRow, names 
 		wg.Wait()
 	}
 
-	needed := map[string]bool{}
 	for _, c := range checks[1:] {
 		for _, n := range c.names {
-			match := false
-			if target.err == nil && c.err == nil {
-				for _, sd := range c.digests[n] {
-					if sd.Step != step {
-						continue
-					}
-					// A finite-empty source cannot contain a directional hole.
-					if sd.Count == 0 && ((sd.From == from && sd.Until == until) || (sd.From == 0 && sd.Until == 0)) {
-						match = true
-					}
-					for _, td := range target.digests[n] {
-						if c.sum == target.sum && td.Step == step && (localTarget || sd.Points == td.Points) && sd.From == td.From && sd.Until == td.Until && sd.Count == td.Count && sd.Hash == td.Hash {
-							match = true
-						}
-					}
-				}
-			}
+			match := target.err == nil && c.err == nil &&
+				fullArchiveDigestMatch(c.digests[n], target.digests[n], step, from, until, c.sum == target.sum, localTarget)
 			if !match && c.points != nil && c.err == nil {
 				// A successful source fetch that omitted this name has no
-				// directional holes. The point comparison below also skips it;
-				// do not materialize a target archive just to reach that verdict.
+				// directional holes. The point comparison below also skips it.
 				series, found := c.points[n]
 				match = !found || syncSumCovered(series, target.digests[n], step, from, until)
 			}
-
 			if match {
 				s.prog.digests.Add(1)
-			} else {
-				c.detail = append(c.detail, n)
+				continue
+			}
+			c.detail = append(c.detail, n)
+			// A missing native digest is only a hint. Carbonserver may still
+			// serve the donor's points from another backend or the cache. Read
+			// the donor first and retain its response for the point comparison.
+			if target.sum && target.err == nil && c.sum && c.err == nil && c.points == nil && len(c.digests[n]) == 0 {
+				c.probe = true
+			}
+		}
+		if c.probe {
+			wg.Go(func() {
+				c.points, c.err = s.fetch(ctx, c.store, c.detail, from, until)
+				s.prog.reads.Add(int64(len(c.detail)))
+			})
+		}
+	}
+	wg.Wait()
+	needed := map[string]bool{}
+	for _, c := range checks[1:] {
+		for _, n := range c.detail {
+			if _, found := c.points[n]; !c.probe || c.err != nil || found {
 				needed[n] = true
 			}
 		}
@@ -983,17 +1123,15 @@ func (s *syncer) checkFullArchiveBatch(ctx context.Context, row *syncRow, names 
 		}
 	}
 	for _, c := range checks {
-		if len(c.detail) == 0 || c.points != nil {
+		if len(c.detail) == 0 || c.points != nil || c.probe {
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			c.points, c.err = s.fetch(ctx, c.store, c.detail, from, until)
 			if c != target {
 				s.prog.reads.Add(int64(len(c.detail)))
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if len(target.detail) > 0 && target.err != nil {

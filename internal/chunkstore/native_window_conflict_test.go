@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/pebble/vfs"
 )
@@ -17,7 +18,7 @@ import (
 func TestNativeWindowConflictBulkDifferentialResume(t *testing.T) {
 	ctx := context.Background()
 	open := func(path string) *Store {
-		s, _ := openTestStore(t, path, Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+		s, _ := openTestStore(t, path, Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, Now: func() time.Time { return time.Unix(1400, 0) }})
 		t.Cleanup(func() { closeTestStore(t, s) })
 		return s
 	}
@@ -34,7 +35,7 @@ func TestNativeWindowConflictBulkDifferentialResume(t *testing.T) {
 		}
 		seed(source, Point{Timestamp: 1200, Value: math.Copysign(0, -1)}, Point{Timestamp: 1210, Value: math.SmallestNonzeroFloat64})
 		if name == names[1] {
-			seed(target, Point{Timestamp: 1300, Value: math.Float64frombits(0x7ff8000000000042)})
+			seed(target, Point{Timestamp: 1500, Value: math.Float64frombits(0x7ff8000000000042)})
 		} else {
 			seed(target, Point{Timestamp: 1210, Value: math.Inf(-1)})
 			seed(oracle, Point{Timestamp: 1210, Value: math.Inf(-1)})

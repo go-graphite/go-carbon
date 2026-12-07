@@ -102,7 +102,7 @@ func TestNativeWindowConflictDoesNotPublishStaleEviction(t *testing.T) {
 				return store.Snapshot{Metadata: store.Metadata{MetricConfig: cfg}, Archives: []store.Archive{{Retention: cfg.Retentions[0], Points: points}}}
 			}
 			seedWindowSnapshot(t, source, snap(store.Point{Timestamp: 1200, Value: 1}, store.Point{Timestamp: 1210, Value: 2}), continuation, clock)
-			seedWindowSnapshot(t, target, snap(store.Point{Timestamp: 1100, Value: 3}, store.Point{Timestamp: 1310, Value: 4}), continuation, clock)
+			seedWindowSnapshot(t, target, snap(store.Point{Timestamp: 1100, Value: 3}, store.Point{Timestamp: 1510, Value: 4}), continuation, clock)
 			before, err := target.Snapshot(ctx, cfg.Name)
 			if err != nil {
 				t.Fatal(err)
@@ -119,7 +119,7 @@ func TestNativeWindowConflictDoesNotPublishStaleEviction(t *testing.T) {
 			}
 			receipt, err := target.NativeImport(ctx, windowRange([]string{cfg.Name}, w), &wire)
 			if err != nil || receipt.CopiedCount != 0 || receipt.DeferredCount != 1 || len(receipt.Skipped) != 1 || receipt.Skipped[0].Name != cfg.Name {
-				t.Fatal("newer outside owner must remain a named residual", receipt, err)
+				t.Fatal("future outside owner must remain a named residual", receipt, err)
 			}
 			after, err := target.Snapshot(ctx, cfg.Name)
 			if err != nil {

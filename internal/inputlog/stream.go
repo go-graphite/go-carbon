@@ -120,15 +120,33 @@ func (s *streamEncoder) add(w *streamScratch, e Entry) {
 // lookup returns ref's id in the stream, defining its name if new, and
 // remembers the id in ref.
 func (s *streamEncoder) lookup(w *streamScratch, ref *StreamRef) uint32 {
-	id, ok := s.ids[ref.Metric]
-	if !ok {
-		id = uint32(len(s.ids))
-		s.ids[ref.Metric] = id
-		w.names = binary.AppendUvarint(w.names, uint64(len(ref.Metric)))
-		w.names = append(w.names, ref.Metric...)
-		w.nameEnds = append(w.nameEnds, len(w.names))
-	}
+	id := s.lookupName(w, ref.Metric)
 	ref.state.Store(uint64(s.epoch)<<32 | uint64(id))
+	return id
+}
+
+func (s *streamEncoder) lookupName(w *streamScratch, name string) uint32 {
+	if id, ok := s.ids[name]; ok {
+		return id
+	}
+	return s.define(w, name)
+}
+
+// lookupBytes borrows the capture buffer for the lookup and owns bytes only
+// when this segment first defines the name.
+func (s *streamEncoder) lookupBytes(w *streamScratch, name []byte) uint32 {
+	if id, ok := s.ids[string(name)]; ok {
+		return id
+	}
+	return s.define(w, string(name))
+}
+
+func (s *streamEncoder) define(w *streamScratch, name string) uint32 {
+	id := uint32(len(s.ids))
+	s.ids[name] = id
+	w.names = binary.AppendUvarint(w.names, uint64(len(name)))
+	w.names = append(w.names, name...)
+	w.nameEnds = append(w.nameEnds, len(w.names))
 	return id
 }
 
@@ -264,14 +282,15 @@ var errStream = errors.New("input log frame does not continue its stream")
 
 // streamDecoder is a partition's decoding state for one segment.
 type streamDecoder struct {
-	seq      uint64
-	frames   uint64
-	broken   bool
-	names    []string
-	last     []lastPoint
-	data     []points.Point
-	groups   []group
-	arrivals []int64
+	seq        uint64
+	frames     uint64
+	broken     bool
+	names      []string
+	last       []lastPoint
+	data       []points.Point
+	groups     []group
+	arrivals   []int64
+	ageScratch []int64
 }
 
 // group is a run of rows of one name in a decoded frame.
@@ -292,6 +311,17 @@ func (d *streamDecoder) begin(seq uint64) {
 // unless visit is nil. It returns the number of points. A frame that fails
 // is not applied at all.
 func (d *streamDecoder) decode(raw []byte, visit func(*points.Points)) (int, error) {
+	if visit == nil {
+		return d.decodeBorrowed(raw, nil)
+	}
+	return d.decodeBorrowed(raw, func(p points.Points) {
+		p.Data = append([]points.Point(nil), p.Data...)
+		visit(&p)
+	})
+}
+
+// decodeBorrowed lends the verified points until the next decode.
+func (d *streamDecoder) decodeBorrowed(raw []byte, visit func(points.Points)) (int, error) {
 	r := reader{data: raw}
 	if r.uvarint() != d.frames || r.uvarint() != uint64(len(d.names)) || r.err != nil {
 		return 0, errStream
@@ -344,7 +374,7 @@ func (d *streamDecoder) decode(raw []byte, visit func(*points.Points)) (int, err
 			if d.arrivals != nil {
 				at = d.arrivals[i]
 			}
-			visit(&points.Points{FirstArrival: at, Metric: d.names[g.id], Data: append([]points.Point(nil), d.data[g.start:end]...)})
+			visit(points.Points{FirstArrival: at, Metric: d.names[g.id], Data: d.data[g.start:end:end]})
 		}
 	}
 	return int(count), nil

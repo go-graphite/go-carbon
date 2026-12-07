@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,7 +55,7 @@ func (r *syncRedoRange) UnmarshalJSON(b []byte) error {
 type syncRedoGuard struct {
 	mu        sync.Mutex
 	j         *syncJournal
-	seen      map[uint64][]syncRedoRange
+	seen      syncRedoHistory
 	imports   map[string][]syncRow
 	importMax map[string][]string
 }
@@ -67,18 +68,19 @@ type syncRedoBatch struct {
 type syncRedoContextKey struct{}
 
 func newSyncRedoGuard(j *syncJournal) *syncRedoGuard {
-	g := &syncRedoGuard{j: j, seen: map[uint64][]syncRedoRange{}, imports: map[string][]syncRow{}, importMax: map[string][]string{}}
+	g := &syncRedoGuard{j: j, imports: map[string][]syncRow{}, importMax: map[string][]string{}}
 	// Replay appends and merges each key in amortized batches. Inserting row by
 	// row moved the whole sorted slice per out-of-order range: quadratic in a
 	// key's disjoint ranges, so a long journal took hours to resume.
+	seen := map[uint64][]syncRedoRange{}
 	merged := map[uint64]int{}
 	for _, row := range j.rows {
 		for _, w := range row.Work {
 			for _, k := range w.Keys {
-				g.seen[k] = append(g.seen[k], w.IDs...)
-				if len(g.seen[k]) >= 2*merged[k]+redoReplayBatch {
-					g.seen[k] = redoNormalize(g.seen[k])
-					merged[k] = len(g.seen[k])
+				seen[k] = append(seen[k], w.IDs...)
+				if len(seen[k]) >= 2*merged[k]+redoReplayBatch {
+					seen[k] = redoNormalize(seen[k])
+					merged[k] = len(seen[k])
 				}
 			}
 		}
@@ -86,8 +88,8 @@ func newSyncRedoGuard(j *syncJournal) *syncRedoGuard {
 			g.imports[row.Source] = append(g.imports[row.Source], row)
 		}
 	}
-	for k, r := range g.seen {
-		g.seen[k] = redoNormalize(r)
+	for k, r := range seen {
+		g.seen.load(k, redoNormalize(r))
 	}
 	for source := range g.imports {
 		sort.SliceStable(g.imports[source], func(i, j int) bool { return g.imports[source][i].First < g.imports[source][j].First })
@@ -116,9 +118,9 @@ func redoContains(r []syncRedoRange, id int64) bool {
 	return i < len(r) && r[i].First <= id
 }
 func redoMerge(r []syncRedoRange, add syncRedoRange) []syncRedoRange {
-	i := sort.Search(len(r), func(i int) bool { return r[i].Last+1 >= add.First })
+	i := sort.Search(len(r), func(i int) bool { return r[i].Last >= add.First-1 })
 	end := i
-	for end < len(r) && r[end].First <= add.Last+1 {
+	for end < len(r) && r[end].First-1 <= add.Last {
 		add.First = min(add.First, r[end].First)
 		add.Last = max(add.Last, r[end].Last)
 		end++
@@ -143,7 +145,7 @@ func redoNormalize(r []syncRedoRange) []syncRedoRange {
 	sort.Slice(r, func(i, j int) bool { return r[i].First < r[j].First })
 	out := r[:0]
 	for _, x := range r {
-		if n := len(out); n > 0 && x.First <= out[n-1].Last+1 {
+		if n := len(out); n > 0 && x.First-1 <= out[n-1].Last {
 			out[n-1].Last = max(out[n-1].Last, x.Last)
 			continue
 		}
@@ -162,7 +164,7 @@ func redoRuns(ids []int64) []syncRedoRange {
 func (g *syncRedoGuard) remember(w syncRedoWork) {
 	for _, k := range w.Keys {
 		for _, r := range w.IDs {
-			g.seen[k] = redoMerge(g.seen[k], r)
+			g.seen.add(k, r)
 		}
 	}
 }
@@ -184,11 +186,11 @@ func (g *syncRedoGuard) begin(ctx context.Context, phase, store string, names []
 		}
 	}
 	b.mu.Unlock()
+	k := redoKey(phase, store, from, until)
 	g.mu.Lock()
 	var repeated int
-	k := redoKey(phase, store, from, until)
 	for _, id := range groups[""] {
-		if redoContains(g.seen[k], id) {
+		if g.seen.contains(k, id) {
 			repeated++
 		}
 	}
@@ -412,27 +414,54 @@ func (g *syncRedoGuard) reindexImports(source string, from int) {
 	}
 	g.importMax[source] = last
 }
+
+// redoWithout subtracts sorted IDs from normalized ranges. Unchanged slices
+// retain their backing array; the first intersection triggers copy-on-write.
 func redoWithout(r []syncRedoRange, ids []int64) []syncRedoRange {
-	out := append([]syncRedoRange(nil), r...)
-	for _, id := range ids {
-		at := sort.Search(len(out), func(i int) bool { return out[i].Last >= id })
-		if at == len(out) || out[at].First > id {
+	if len(r) == 0 || len(ids) == 0 {
+		return r
+	}
+	at := sort.Search(len(ids), func(i int) bool { return ids[i] >= r[0].First })
+	if at == len(ids) || ids[at] > r[len(r)-1].Last {
+		return r
+	}
+	var out []syncRedoRange
+	for i, span := range r {
+		for at < len(ids) && ids[at] < span.First {
+			at++
+		}
+		if at == len(ids) || ids[at] > span.Last {
+			if out != nil {
+				out = append(out, span)
+			}
 			continue
 		}
-		hit := out[at]
-		switch {
-		case hit.First == id && hit.Last == id:
-			out = append(out[:at], out[at+1:]...)
-		case hit.First == id:
-			out[at].First++
-		case hit.Last == id:
-			out[at].Last--
-		default:
-			out[at].Last = id - 1
-			out = append(out, syncRedoRange{})
-			copy(out[at+2:], out[at+1:])
-			out[at+1] = syncRedoRange{id + 1, hit.Last}
+		if out == nil {
+			out = make([]syncRedoRange, i, len(r)+1)
+			copy(out, r[:i])
 		}
+		first, exhausted := span.First, false
+		for at < len(ids) && ids[at] <= span.Last {
+			id := ids[at]
+			at++
+			if id < first { // Duplicate dirty IDs subtract only once.
+				continue
+			}
+			if first < id {
+				out = append(out, syncRedoRange{first, id - 1})
+			}
+			if id == span.Last {
+				exhausted = true
+				break
+			}
+			first = id + 1
+		}
+		if !exhausted {
+			out = append(out, syncRedoRange{first, span.Last})
+		}
+	}
+	if out == nil {
+		return r
 	}
 	return out
 }
@@ -469,11 +498,16 @@ func (g *syncRedoGuard) cleanWork(ctx context.Context, row syncRow) []syncRedoWo
 	for _, x := range row.Resolved {
 		add(x.Name)
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for k, r := range g.seen {
-		g.seen[k] = redoWithout(r, dirty)
+	// Most verified batches are clean. Their cost must not grow with all
+	// historical scopes. Dirty IDs still invalidate every affected older scope,
+	// including keys that are absent from this batch.
+	if len(dirty) > 0 {
+		slices.Sort(dirty)
+		g.mu.Lock()
+		g.seen.invalidate(dirty)
+		g.mu.Unlock()
 	}
+	// Receipt subtraction, coalescing and sorting need only the batch lock.
 	var work []syncRedoWork
 	for _, w := range b.work {
 		w.IDs = redoWithout(w.IDs, dirty)

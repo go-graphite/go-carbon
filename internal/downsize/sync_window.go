@@ -600,7 +600,7 @@ func (b *syncLiveBackend) copyWindowOnce(ctx context.Context, source, target str
 						}
 						return finishCount()
 					}
-				} else if t.Native == nil || !t.Native.complete() {
+				} else if t.Native == nil || t.Native.Intent || t.Native.windowDeferredSelection(names[start:end]) != nil {
 					err := b.executeWindowRange(ctx, c, t, names[start:end])
 					if err != nil {
 						// A recursive split must release its borrowed source

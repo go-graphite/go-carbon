@@ -213,6 +213,14 @@ func (s *syncer) adoptLegacyObservation(ctx context.Context, round int, names []
 	row.Short = nil
 	row.Skipped = nil
 	row.Resolved = nil
+	row.DonorSteps = nil
+	for _, evidence := range prior.DonorSteps {
+		// Selected names get fresh donor-step evidence. The original observation
+		// remains in the journal even when only some of its windows are rechecked.
+		if selected[evidence.Name] == nil {
+			row.DonorSteps = append(row.DonorSteps, evidence)
+		}
+	}
 	for _, h := range prior.Holes {
 		p := selected[h.Name]
 		if p == nil {
@@ -305,6 +313,7 @@ func (s *syncer) adoptLegacyObservation(ctx context.Context, round int, names []
 		row.Short = append(row.Short, fresh.Short...)
 		row.Skipped = append(row.Skipped, fresh.Skipped...)
 		row.Resolved = append(row.Resolved, fresh.Resolved...)
+		row.DonorSteps = append(row.DonorSteps, fresh.DonorSteps...)
 	}
 	for _, b := range batches {
 		fresh := syncRow{}
@@ -316,6 +325,7 @@ func (s *syncer) adoptLegacyObservation(ctx context.Context, round int, names []
 			row.Holes = append(row.Holes, h)
 		}
 		row.Skipped = append(row.Skipped, fresh.Skipped...)
+		row.DonorSteps = append(row.DonorSteps, fresh.DonorSteps...)
 	}
 	after := before
 	if s.frontier != nil {

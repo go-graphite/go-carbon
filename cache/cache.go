@@ -60,8 +60,9 @@ type Cache struct {
 	startupAt            atomic.Pointer[time.Time]
 	recoveryAdmission    atomic.Pointer[recoveryAdmission]
 	recoveryBlockedUntil atomic.Int64
+	recoveryCeilingUntil atomic.Int64
 	recoveryRejections   atomic.Uint64
-	recoveryDrain        atomic.Bool
+	recoveryDrain        atomic.Uint32
 
 	writeoutEpoch   time.Time
 	writeoutStateMu sync.Mutex
@@ -842,8 +843,10 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 
 	// Get map shard.
 	var hash uint64
+	slotHint := -1
 	if metric != nil && metric.name == p.Metric {
 		hash = metric.hash
+		slotHint = metric.slotHint - 1
 	} else {
 		hash = xxh3.HashString(p.Metric)
 	}
@@ -887,7 +890,17 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 	// readers may wait for the cache to drain.
 	spreadRestore := restored && !recovered && !immediate && s.writeoutRestoreSpread && s.batching() && shard.log.first != nil
 
-	values, slot := shard.items.getHashedSlot(hash, p.Metric)
+	var values *item
+	slot := slotHint
+	if uint(slot) < uint(len(shard.items.slots)) {
+		it := shard.items.slots[slot].item
+		if it != nil && it.hash == hash && it.Metric == p.Metric {
+			values = it
+		}
+	}
+	if values == nil {
+		values, slot = shard.items.getHashedSlot(hash, p.Metric)
+	}
 	exists := values != nil
 	if !exists {
 		if r := c.pending.Load(); r != nil {
@@ -1242,8 +1255,8 @@ func (c *Cache) DivertToPointWriter(write func(*points.Points) error) {
 	go c.wakeLogAdmission()
 }
 
-// SetRestartOrder serves the oldest eligible queued points during restart.
-// The configured strategy resumes when active returns false.
+// SetRestartOrder serves eligible batches by age during restart, with a share
+// reserved for larger batches. The configured strategy resumes when inactive.
 func (c *Cache) SetRestartOrder(active func() bool) {
 	c.mu.Lock()
 	c.restartOrder = active

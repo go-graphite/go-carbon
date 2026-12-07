@@ -2,7 +2,9 @@ package downsize
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -278,5 +280,95 @@ func TestWindowResumePreservesHolesFromInterruptedBroadRetry(t *testing.T) {
 		if err != nil || !scoped || !reflect.DeepEqual(got, []string{"b"}) {
 			t.Fatalf("lost interrupted hole: %v %v %v", got, scoped, err)
 		}
+	}
+}
+
+type interruptedWindowFill struct {
+	*fakeSync
+	copiesByDonor map[string]int
+	secondJournal string
+	readCount     atomic.Int64
+	stop          error
+}
+
+func (b *interruptedWindowFill) Digest(ctx context.Context, host string, names []string, from, until int64) (map[string][]syncDigest, error) {
+	b.readCount.Add(1)
+	return b.fakeSync.Digest(ctx, host, names, from, until)
+}
+
+func (b *interruptedWindowFill) CopyWindow(ctx context.Context, source, target string, names []string, journal string, windows syncRanges) (syncCopyResult, error) {
+	if source == syncP {
+		b.secondJournal = journal
+		return syncCopyResult{Failed: names}, b.stop
+	}
+	b.copiesByDonor[source]++
+	return b.fakeSync.CopyWindow(ctx, source, target, names, journal, windows)
+}
+
+func TestSyncWindowResumeEnteredFill(t *testing.T) {
+	t.Parallel()
+	o := convergeOptions(t)
+	o.rescanAll = false
+	o.windows = syncRanges{{"gap", syncTestNow - 7200, syncTestNow - 3600}}
+	f := newFakeSync()
+	schema := []syncArchive{{60, 10000}}
+	ring, owns := ownedTestRing(t, o.state)
+	o.ring = ring
+	// Include a non-owned catalog name between two owned names so replay
+	// must use the same membership as the original scoped verifier.
+	var first, outside, second string
+	for i := 0; second == ""; i++ {
+		name := fmt.Sprintf("metric.%04d", i)
+		switch {
+		case first == "" && owns(name):
+			first = name
+		case first != "" && outside == "" && !owns(name):
+			outside = name
+		case outside != "" && owns(name):
+			second = name
+		}
+	}
+	f.put(syncD1, outside, schema)
+	f.put(syncT, outside, schema)
+	for donor, name := range map[string]string{syncD1: first, syncP: second} {
+		f.put(donor, name, schema)
+		f.put(syncT, name, schema)
+		delete(f.store(syncT).points[name][60], int64(syncTestNow-6000))
+	}
+	b := &interruptedWindowFill{fakeSync: f, copiesByDonor: map[string]int{}, stop: errors.New("stop mid fill")}
+	if err := runSync(t.Context(), o, b); !errors.Is(err, b.stop) {
+		t.Fatal(err)
+	}
+	prior := redoProgress(t, o.state)
+	if prior.Phase != "fill" || prior.Round != 1 || prior.Done != 1 || prior.Total != 2 || b.secondJournal == "" {
+		t.Fatalf("fixture did not stop in b486-style fill: %+v", prior)
+	}
+	originalJournal := b.secondJournal
+	b.secondJournal = ""
+	b.readCount.Store(0)
+	if err := runSync(t.Context(), o, b); !errors.Is(err, b.stop) {
+		t.Fatal(err)
+	}
+	current := redoProgress(t, o.state)
+	t.Logf("resume phase=%s round=%d verification reads=%d completed donor copies=%d", current.Phase, current.Round, b.readCount.Load(), b.copiesByDonor[syncD1])
+	if current.Phase != "fill" || current.Round != prior.Round || current.Done != prior.Done || current.Total != prior.Total ||
+		b.readCount.Load() != 0 || b.copiesByDonor[syncD1] != 1 || b.secondJournal != originalJournal {
+		t.Fatalf("resume replaced saved fill: %+v, second journal %q", current, b.secondJournal)
+	}
+	b.stop = nil
+	if err := runSync(t.Context(), o, b); !errors.Is(err, ErrSyncQuarantined) {
+		t.Fatalf("uncopied name must keep the existing residual verdict: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(o.state, "residual.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var residual []syncResidual
+	if err := json.Unmarshal(data, &residual); err != nil || len(residual) != 1 || residual[0].Name != second {
+		t.Fatalf("residuals = %+v, %v", residual, err)
+	}
+	issues, err := openSyncIssues(o.state)
+	if err != nil || !issues.excluded(second) || issues.excluded(first) || issues.excluded(outside) {
+		t.Fatalf("READY exception membership changed: %v", err)
 	}
 }

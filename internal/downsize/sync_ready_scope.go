@@ -111,7 +111,7 @@ func (c *syncCommand) selectReadyScope() (bool, error) {
 		currentRing, f := os.ReadFile(c.sync.ring)
 		ringUnchanged = (c.sync.ring == "" && saved.Flags["ring"] == "") || (e == nil && f == nil && bytes.Equal(priorRing, currentRing))
 	}
-	if terminal && reflect.DeepEqual(old, requested) && ringUnchanged {
+	if terminal && !c.ready.proofOnly && reflect.DeepEqual(old, requested) && ringUnchanged {
 		delta := uncoveredReadyWindows(c.sync.windows, prior)
 		if len(delta) == 0 {
 			original, e := parseSyncCommand([]string{"--resume", parent})

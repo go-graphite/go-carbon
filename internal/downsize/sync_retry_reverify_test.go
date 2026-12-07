@@ -172,7 +172,7 @@ type retryShapeBackend struct {
 
 func (b *retryShapeBackend) WindowPresence(_ context.Context, _ string, names []string, _ syncRange) (map[string][]syncDigest, error) {
 	b.selections++
-	*b.now = b.now.Add(3 * time.Minute)
+	*b.now = b.now.Add(syncWindowSelectionStall + time.Minute)
 	out := map[string][]syncDigest{}
 	for _, name := range names {
 		var ordinal int

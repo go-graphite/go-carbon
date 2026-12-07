@@ -50,3 +50,18 @@ func TestArrivalMetadataIsReadableByLegacyStreamDecoder(t *testing.T) {
 		return nil
 	})
 }
+
+func TestArrivalFrameReusesScratch(t *testing.T) {
+	scratch := make([]int64, 4)
+	ages := appendArrivalFrame(nil, []byte{2, 4})
+	got, err := arrivalFrame(ages, scratch)
+	if err != nil || len(got) != 2 || got[0] != 1 || got[1] != 2 || &got[0] != &scratch[0] {
+		t.Fatalf("arrival frame returned %v, %v", got, err)
+	}
+	for _, frame := range [][]byte{nil, appendArrivalFrame(nil, nil)} {
+		absent, err := arrivalFrame(frame, scratch)
+		if err != nil || absent != nil {
+			t.Fatalf("frame without ages returned %v, %v", absent, err)
+		}
+	}
+}
