@@ -301,6 +301,9 @@ func ageScanGeneration(t *testing.T, cache, root string) map[string]int64 {
 }
 
 func TestParallelScanMatchesSequential(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real filesystem generations for the serial and parallel scans")
+	}
 	t.Parallel()
 	rng := rand.New(rand.NewSource(2))
 	root := t.TempDir()

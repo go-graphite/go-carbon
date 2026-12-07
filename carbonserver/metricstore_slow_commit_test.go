@@ -68,7 +68,6 @@ func TestSharedReadDoesNotWaitForCommit(t *testing.T) {
 				label += "/maintained"
 			}
 			t.Run(label, func(t *testing.T) {
-				t.Parallel()
 				checkReadDuringSlowSharedCommit(t, root, seed, now, phase, maintained)
 			})
 		}
