@@ -1025,6 +1025,8 @@ func rollupScanBounds() *pebble.IterOptions {
 // recoverCoreRollups rebuilds identity and scalars from durable part envelopes.
 // Samples remain in parts; unsealed applications are replayed from L0. The bool
 // reports copied bindings already checked during recovery, for the merge fence.
+//
+//nolint:unparam // Keep the copied-binding result in the existing recovery signature.
 func recoverCoreRollups(db *pebble.DB, catalogs ...*PolicyCatalog) (*coreRollups, bool, error) {
 	r := newCoreRollups()
 	r.db = db

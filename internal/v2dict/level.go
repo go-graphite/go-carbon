@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/zeebo/xxh3"
 	"hash/crc32"
 	"math/bits"
 	"os"
@@ -16,6 +15,8 @@ import (
 	"sort"
 	"sync"
 	"syscall"
+
+	"github.com/zeebo/xxh3"
 )
 
 // A level is an immutable sorted run, published by fsync + rename + directory
@@ -124,7 +125,7 @@ func (l *level) readBlock(b int, dst []byte) []byte {
 	}
 	out, err := decompressBlock(dst[:int(raw)], l.m[off:end])
 	if err != nil || len(out) != int(raw) {
-		panic(fmt.Errorf("%w: block %d: %v", errCorrupt, b, err))
+		panic(fmt.Errorf("%w: block %d: %s", errCorrupt, b, fmt.Sprint(err)))
 	}
 	return out
 }
@@ -519,6 +520,8 @@ func hook(point string) error {
 }
 
 // writeLevel writes the entries fill adds to a new level file and maps it.
+//
+//nolint:unparam // Keep the explicit sequence range used by the level fixtures.
 func writeLevel(path string, minSeq, maxSeq uint64, fill func(*levelWriter)) (*level, error) {
 	return writeLevelKind(path, minSeq, maxSeq, true, fill)
 }

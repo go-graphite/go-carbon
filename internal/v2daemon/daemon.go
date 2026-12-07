@@ -389,7 +389,7 @@ func (p *Producer) AppendNumeric(rows []v2core.Row) error {
 
 // appendNamed resolves every name through the durable catalog. Returned
 // success only accepts memory. Inputs are borrowed for this call only. Sequence is the exact per-name input order supplied by caller.
-func (p *Producer) appendNamed(names []string, data []points.Point, sequence []uint64, clock int64) error {
+func (p *Producer) appendNamed(names []string, data []points.Point, sequence []uint64) error {
 	if p.failed != nil {
 		return p.failed
 	}
@@ -418,8 +418,8 @@ func (p *Producer) appendNamed(names []string, data []points.Point, sequence []u
 }
 
 // Append is the named layer's intake (raw TCP owners on layer 1).
-func (p *Producer) Append(names []string, _ []uint64, data []points.Point, sequence []uint64, clock int64) error {
-	return p.appendNamed(names, data, sequence, clock)
+func (p *Producer) Append(names []string, _ []uint64, data []points.Point, sequence []uint64, _ int64) error {
+	return p.appendNamed(names, data, sequence)
 }
 
 // Seal queues a core barrier. L1 syncs new catalog entries then submits it;
