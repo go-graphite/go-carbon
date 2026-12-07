@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/helper"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
+	"github.com/go-graphite/go-carbon/internal/phasecpu"
 )
 
 type writeoutWarmer interface {
@@ -80,6 +81,7 @@ func (p *Whisper) startWarmFirst() {
 	// especially once restart ordering gives way to the normal queue order.
 	for range max(1, p.workersCount) {
 		p.Go(func(exit chan bool) {
+			phasecpu.Set(phasecpu.WriteoutWarmFirst)
 			for {
 				name := recv(exit)
 				if name == "" {
@@ -104,6 +106,7 @@ func (p *Whisper) startWarmFirst() {
 		}
 	})
 	p.Go(func(exit chan bool) {
+		phasecpu.Set(phasecpu.WriteoutWarmFirst)
 		defer close(finished)
 		defer cancel()
 		send := func(name string) bool {
@@ -155,7 +158,10 @@ func (p *Whisper) startWarmFirst() {
 				if p.restartBudget != nil {
 					options.Wait = p.restartBudget.WaitCheckpoint
 				}
-				if _, err := validator.ValidateMetadataCheckpoint(ctx, slices.Values(cold), options); err != nil && ctx.Err() != nil {
+				_, err := validator.ValidateMetadataCheckpoint(ctx, slices.Values(cold), options)
+				// The metadata operation manages its own goroutine label.
+				phasecpu.Set(phasecpu.WriteoutWarmFirst)
+				if err != nil && ctx.Err() != nil {
 					return
 				}
 			}
@@ -171,6 +177,7 @@ func (p *Whisper) startWarmFirst() {
 				}
 			}
 			warmer.PrewarmWriteout(ctx, cold)
+			phasecpu.Set(phasecpu.WriteoutWarmFirst)
 			if p.restartBudget != nil {
 				p.restartBudget.EndPrefetch()
 			}
