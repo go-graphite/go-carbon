@@ -110,7 +110,7 @@ const scanLargeNamespaceMetrics = 24
 
 // writeScanTree creates a skewed tree: a few large namespaces, deep chains,
 // sidecars with plain and hashed names, lock files, symlinks and empty dirs.
-func writeScanTree(t *testing.T, root string, rng *rand.Rand) []string {
+func writeScanTree(t *testing.T, root string, rng *rand.Rand, namespaces int) []string {
 	t.Helper()
 	dirs := map[string]bool{root: true}
 	var mkdir func(string)
@@ -132,7 +132,7 @@ func writeScanTree(t *testing.T, root string, rng *rand.Rand) []string {
 		}
 	}
 	var metrics []string
-	for ns := 0; ns < 12; ns++ {
+	for ns := range namespaces {
 		n := 4 + rng.Intn(6)
 		if ns%5 == 0 {
 			n = scanLargeNamespaceMetrics
@@ -304,7 +304,9 @@ func TestParallelScanMatchesSequential(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewSource(2))
 	root := t.TempDir()
-	metrics := writeScanTree(t, root, rng)
+	// Eight namespaces cover the removed subtree, both hot namespaces and
+	// every special file type. Replay below uses more directories to age.
+	metrics := writeScanTree(t, root, rng, 8)
 	baseCache := filepath.Join(t.TempDir(), "flc.bin")
 	base, _ := newScanTestListener(root, baseCache, 1)
 	base.updateFileList(root, nil, nil)
@@ -703,7 +705,7 @@ func TestParallelScanReplaysUnchangedDirectories(t *testing.T) {
 	scanReplayMargin = 0
 	rng := rand.New(rand.NewSource(11))
 	root := t.TempDir()
-	metrics := writeScanTree(t, root, rng)
+	metrics := writeScanTree(t, root, rng, 12)
 	writeLockedTree(t, root, metrics)
 	time.Sleep(20 * time.Millisecond)
 	baseCache := filepath.Join(t.TempDir(), "flc.bin")
