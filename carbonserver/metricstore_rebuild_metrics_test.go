@@ -12,6 +12,7 @@ import (
 )
 
 func TestMetricStoreRebuildMetricsExcludeIncrementalUpdates(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"trie", "mapped", "trigram"} {
 		t.Run(mode, func(t *testing.T) {
 			db, err := store.Open(t.TempDir(), store.Options{SyncInterval: time.Hour})

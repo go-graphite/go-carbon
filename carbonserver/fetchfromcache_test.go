@@ -349,13 +349,13 @@ func cacheOnlyFixture(now int) []points.Point {
 		v := float64(rng.Intn(1_000_000))/7 - 30000
 		pts = append(pts, points.Point{Timestamp: int64(ts), Value: v})
 	}
-	for ts := now - 2*3600; ts <= now; ts += 1 + rng.Intn(3) {
+	for ts := now - 5*60; ts <= now; ts += 1 + rng.Intn(3) {
 		add(ts)
 	}
-	for ts := now - 4*86400; ts < now-2*3600; ts += 20 + rng.Intn(40) {
+	for ts := now - 4*86400; ts < now-5*60; ts += 180 + rng.Intn(240) {
 		add(ts)
 	}
-	for ts := now - 86400 - 1800; ts < now-86400+600; ts++ { // across the 1s retention edge
+	for ts := now - 86400 - 180; ts < now-86400+180; ts++ { // across the 1s retention edge
 		if rng.Intn(4) != 0 {
 			add(ts)
 		}

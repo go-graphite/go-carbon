@@ -311,7 +311,7 @@ func TestIncrementalIndexMergesMoreRunsThanOpenReaderBudget(t *testing.T) {
 	t.Parallel()
 	directory := t.TempDir()
 	var runs []string
-	const count = 75
+	const count = incrementalIndexFanIn + 1
 	for i := count - 1; i >= 0; i-- {
 		path := filepath.Join(directory, fmt.Sprintf("run-%d.flc", i))
 		writer, err := NewFileListCache(path, FLCVersion2, 'w')

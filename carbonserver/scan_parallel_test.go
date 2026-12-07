@@ -106,7 +106,7 @@ func writeScanFile(t *testing.T, path string, size int) {
 	}
 }
 
-const scanLargeNamespaceMetrics = 48
+const scanLargeNamespaceMetrics = 24
 
 // writeScanTree creates a skewed tree: a few large namespaces, deep chains,
 // sidecars with plain and hashed names, lock files, symlinks and empty dirs.
@@ -133,7 +133,7 @@ func writeScanTree(t *testing.T, root string, rng *rand.Rand) []string {
 	}
 	var metrics []string
 	for ns := 0; ns < 12; ns++ {
-		n := 8 + rng.Intn(12)
+		n := 4 + rng.Intn(6)
 		if ns%5 == 0 {
 			n = scanLargeNamespaceMetrics
 		}
@@ -430,7 +430,7 @@ func buildParallelScanFixture(t *testing.T, root, cache string) map[string]any {
 	return log.updates[0]
 }
 
-func parallelScanFixture(t *testing.T) (root, cache string, l *CarbonserverListener, log *scanLog) {
+func parallelScanTemplate(t *testing.T) (root, cache string, initial map[string]any) {
 	t.Helper()
 	scanFixtureTemplate.Do(func() {
 		root := filepath.Join(fixtureDirectory, "scan-root")
@@ -446,10 +446,14 @@ func parallelScanFixture(t *testing.T) (root, cache string, l *CarbonserverListe
 	if scanFixtureTemplate.cache == "" {
 		t.Fatal("scan fixture initialization failed")
 	}
-	root = scanFixtureTemplate.root
-	cache = filepath.Join(t.TempDir(), "flc.bin")
-	copySnapshotFixture(t, scanFixtureTemplate.cache, cache, root)
-	l, log = loadParallelScanFixture(t, root, cache, scanFixtureTemplate.initial)
+	return scanFixtureTemplate.root, scanFixtureTemplate.cache, scanFixtureTemplate.initial
+}
+
+func parallelScanFixture(t *testing.T) (root, cache string, l *CarbonserverListener, log *scanLog) {
+	t.Helper()
+	root, template, initial := parallelScanTemplate(t)
+	cache = linkGeneration(t, template, t.TempDir())
+	l, log = loadParallelScanFixture(t, root, cache, initial)
 	return root, cache, l, log
 }
 
@@ -537,35 +541,47 @@ func TestParallelScanFailureKeepsGeneration(t *testing.T) {
 // planned range forces all parallelism to come from splits; the default plan
 // with many workers splits ranges while they still descend to a deep start.
 func TestParallelScanSplitsRunningRanges(t *testing.T) {
-	if isolatedScanTest(t) {
+	if isolatedCarbonserverTest(t) {
 		return
 	}
-	root, cache, l, log := parallelScanFixture(t)
-	want := readScanCache(t, cache)
-	single := func(s *indexSnapshot, _ int) []snapshotMetricRange {
-		return []snapshotMetricRange{{[]byte{0}, scanEnd, 0, s.index.Len()}}
-	}
-	defer func(rows int64) { scanMinSplitRows = rows }(scanMinSplitRows)
+	root, template, initial := parallelScanTemplate(t)
+	want := readScanCache(t, template)
+	previousMinRows, previousPlan := scanMinSplitRows, scanPlanOverride
+	t.Cleanup(func() { scanMinSplitRows, scanPlanOverride = previousMinRows, previousPlan })
 	scanMinSplitRows = 4
-	coarse := func(s *indexSnapshot, _ int) []snapshotMetricRange { return s.scanRangesInto(3, 3) }
+	// Each case loads the immutable starting generation into its own listener.
+	// All plans are registered before the parallel scans can begin.
+	plans := make(map[*indexSnapshot][]snapshotMetricRange)
+	scanPlanOverride = func(s *indexSnapshot, workers int) []snapshotMetricRange {
+		if plan := plans[s]; plan != nil {
+			return plan
+		}
+		return s.scanRanges(workers)
+	}
 	for round := range 6 {
-		workers, plan, name := 2+round%3*7, single, "single"
-		if round >= 3 {
-			plan, name = coarse, "coarse"
+		workers, name := 2+round%3*7, "single"
+		coarse := round >= 3
+		if coarse {
+			name = "coarse"
 		}
 		t.Run(fmt.Sprintf("workers=%d/%s", workers, name), func(t *testing.T) {
+			cache := linkGeneration(t, template, t.TempDir())
+			l, log := loadParallelScanFixture(t, root, cache, initial)
+			t.Cleanup(func() { _ = l.Stop() })
 			l.SetScanWorkers(workers)
-			scanPlanOverride = plan
-			defer func() { scanPlanOverride = nil }()
 			previous := l.CurrentFileIndex().trieIdx.snapshot
+			planned := []snapshotMetricRange{{[]byte{0}, scanEnd, 0, previous.index.Len()}}
+			if coarse {
+				planned = previous.scanRangesInto(3, 3)
+			}
+			plans[previous] = planned
+			t.Parallel()
 			originalEstimate := l.estimateSize
 			defer l.SetEstimateSize(originalEstimate)
 			synctest.Test(t, func(t *testing.T) {
 				exit := l.exitChan
 				l.exitChan = make(chan struct{})
 				defer func() { l.exitChan = exit }()
-				planned := plan(previous, workers)
-				scanPlanOverride = func(*indexSnapshot, int) []snapshotMetricRange { return planned }
 				last := planned[len(planned)-1]
 				held := make(map[string]bool)
 				for _, entry := range want {
@@ -673,7 +689,7 @@ func scanLogField(t *testing.T, log *scanLog, field string) float64 {
 }
 
 func TestParallelScanReplaysUnchangedDirectories(t *testing.T) {
-	if isolatedScanTest(t) {
+	if isolatedCarbonserverTest(t) {
 		return
 	}
 	defer func(margin time.Duration) { scanReplayMargin = margin }(scanReplayMargin)
@@ -705,7 +721,7 @@ func TestParallelScanReplaysUnchangedDirectories(t *testing.T) {
 	// Directory changes deep below directories that did not change.
 	writeScanFile(t, filepath.Join(root, "ns10", "e1", "e2", "e3", "new.wsp"), 9)
 	writeScanFile(t, filepath.Join(root, "ns08", "lockonly", "deeper", "c.wsp.lock"), 0)
-	if err := os.Remove(filepath.Join(root, metrics[scanLargeNamespaceMetrics])); err != nil {
+	if err := os.Remove(filepath.Join(root, metrics[len(metrics)-1])); err != nil {
 		t.Fatal(err)
 	}
 

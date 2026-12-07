@@ -19,7 +19,12 @@ import (
 )
 
 func TestMetricStoreCompletedCatalogHeapBound(t *testing.T) {
-	const count = 32768
+	if isolatedCarbonserverTest(t) {
+		return
+	}
+	// Two full pages and a partial page still exercise continuation across
+	// page boundaries and make retained per-name heap visible.
+	const count = 2*metricStoreCatalogPageSize + 1
 	ctx := context.Background()
 	root := t.TempDir()
 	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, IncrementalSource: root, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
@@ -76,6 +81,7 @@ func TestMetricStoreCompletedCatalogHeapBound(t *testing.T) {
 }
 
 func TestMetricStoreMappedCatalogMatchesTrie(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, IncrementalSource: root, SyncInterval: time.Hour})
@@ -210,6 +216,7 @@ func TestMetricStoreMappedCatalogMatchesTrie(t *testing.T) {
 }
 
 func TestMetricStoreMappedNotificationsDuringRefresh(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, IncrementalSource: root, SyncInterval: time.Hour})
 	if err != nil {

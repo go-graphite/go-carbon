@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -14,11 +15,15 @@ import (
 // ordinary reader exactly as a single-stream cache does.
 func TestFLCv2MembersReadAsOneStream(t *testing.T) {
 	t.Parallel()
-	const total = 300000
-	entry := func(i int, e *FLCEntry) {
-		*e = FLCEntry{Path: fmt.Sprintf("/a/b%d/m%d.wsp", i%97, i), LogicalSize: int64(i), PhysicalSize: int64(2 * i), DataPoints: int64(3 * i), FirstSeenAt: int64(4 * i)}
+	// Three members are enough to cross both a first and a later boundary.
+	// Asking for eight workers also exercises the worker limit.
+	const total = 2 * 65536
+	entries := make([]FLCEntry, total)
+	for i := range entries {
+		entries[i] = FLCEntry{Path: "/a/b" + strconv.Itoa(i%97) + "/m" + strconv.Itoa(i) + ".wsp", LogicalSize: int64(i), PhysicalSize: int64(2 * i), DataPoints: int64(3 * i), FirstSeenAt: int64(4 * i)}
 	}
-	for _, c := range []struct{ n, workers int }{{0, 1}, {1, 1}, {total, 1}, {total, 3}, {total, 8}} {
+	entry := func(i int, e *FLCEntry) { *e = entries[i] }
+	for _, c := range []struct{ n, workers int }{{0, 1}, {1, 1}, {4096, 1}, {total, 3}, {total, 8}} {
 		t.Run(fmt.Sprintf("entries=%d/workers=%d", c.n, c.workers), func(t *testing.T) {
 			t.Parallel()
 			n, workers := c.n, c.workers
@@ -38,7 +43,6 @@ func TestFLCv2MembersReadAsOneStream(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var want FLCEntry
 			for i := 0; ; i++ {
 				got, err := r.Read()
 				if errors.Is(err, io.EOF) {
@@ -50,7 +54,7 @@ func TestFLCv2MembersReadAsOneStream(t *testing.T) {
 				if err != nil {
 					t.Fatal(workers, i, err)
 				}
-				entry(i, &want)
+				want := entries[i]
 				if *got != want {
 					t.Fatal("entry differs", workers, i, *got, want)
 				}

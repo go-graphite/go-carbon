@@ -13,6 +13,7 @@ import (
 )
 
 func TestQuotaTrimGlobReloadAndStats(t *testing.T) {
+	t.Parallel()
 	for _, mapped := range []bool{false, true} {
 		t.Run(fmt.Sprint(mapped), func(t *testing.T) {
 			ctx := context.Background()

@@ -19,6 +19,7 @@ import (
 )
 
 func TestMetricStoreExpirationPreservesCacheUntilTTL(t *testing.T) {
+	t.Parallel()
 	for _, trie := range []bool{false, true} {
 		for _, clear := range []bool{false, true} {
 			t.Run(fmt.Sprintf("trie=%v/clear=%v", trie, clear), func(t *testing.T) {

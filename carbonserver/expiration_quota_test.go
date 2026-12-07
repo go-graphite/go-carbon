@@ -13,6 +13,7 @@ import (
 )
 
 func TestExpirationBatchRefreshesIndexAndQuotaUsage(t *testing.T) {
+	t.Parallel()
 	for _, mapped := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mapped=%v", mapped), func(t *testing.T) {
 			checkExpirationBatchRefreshesIndexAndQuotaUsage(t, mapped)

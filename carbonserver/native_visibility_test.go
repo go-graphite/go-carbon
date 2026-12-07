@@ -22,6 +22,7 @@ import (
 // Bulk transfers bypass the ingestion cache. Their committed names must reach
 // normal reads even while startup recovery blocks every catalog scan.
 func TestTransferImportVisibleWhileScansGated(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"native", "native-combine", "pull", "import"} {
 		t.Run(mode, func(t *testing.T) {
 			combine := mode == "native-combine"

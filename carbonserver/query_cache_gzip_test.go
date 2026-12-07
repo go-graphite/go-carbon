@@ -67,6 +67,9 @@ func newQueryCacheTestServer(t testing.TB, metrics []string, points, kind int) (
 	}
 	listener.SetQueryCacheEnabled(true)
 	server := httptest.NewServer(gziphandler.GzipHandler(listener.newHTTPMux()))
+	// Preserve wire bytes for gzip assertions and reuse the test server's
+	// connections instead of creating a transport for each request.
+	server.Client().Transport.(*http.Transport).DisableCompression = true
 	t.Cleanup(server.Close)
 	return listener, server
 }
@@ -107,8 +110,7 @@ func queryCacheRequest(t testing.TB, server *httptest.Server, method, format, ta
 	if acceptGzip {
 		req.Header.Set("Accept-Encoding", "gzip")
 	}
-	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
-	resp, err := client.Do(req)
+	resp, err := server.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

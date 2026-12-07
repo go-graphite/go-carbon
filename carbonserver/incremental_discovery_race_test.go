@@ -18,6 +18,7 @@ import (
 // Its points then leave cache after the catalog view was read but before prune.
 // Neither cache emptiness nor absence from that older view proves deletion.
 func TestIncrementalScanKeepsNameCommittedAfterCatalogRead(t *testing.T) {
+	t.Parallel()
 	for _, cacheMode := range []string{"without-cache", "with-cache"} {
 		t.Run(cacheMode, func(t *testing.T) {
 			cachePath, root, _ := snapshotFixture(t)

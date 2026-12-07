@@ -43,6 +43,7 @@ func quotaRecoveryListener(t *testing.T, shared bool) *CarbonserverListener {
 }
 
 func TestRecoveryFirstPublicationEnforcesQuotas(t *testing.T) {
+	t.Parallel()
 	for _, shared := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shared=%t", shared), func(t *testing.T) {
 			l := quotaRecoveryListener(t, shared)
@@ -64,6 +65,7 @@ func TestRecoveryFirstPublicationEnforcesQuotas(t *testing.T) {
 }
 
 func TestRecoveryGateServicesQuotaReloadAndStats(t *testing.T) {
+	t.Parallel()
 	for _, shared := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shared=%t", shared), func(t *testing.T) {
 			l := quotaRecoveryListener(t, shared)
