@@ -3,6 +3,7 @@ package chunkstore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"math"
 	"testing"
 
@@ -102,5 +103,49 @@ func TestNativePendingCheckDifferentialAndFlushRace(t *testing.T) {
 	wire.Reset()
 	if err := merge.Write(ctx, names, &wire); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFreshNativeSourceKeepsPendingFence(t *testing.T) {
+	ctx := context.Background()
+	source, now := openTestStore(t, "/source", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	defer closeTestStore(t, source)
+	names := []string{"fresh.committed", "fresh.requeued"}
+	for _, name := range names {
+		createTestMetric(t, source, name)
+	}
+	source.SetNativePendingCheck(func(name string) bool { return name == names[1] })
+	var wire bytes.Buffer
+	flushError := errors.New("flush failed")
+	if err := source.WriteFreshNativeSource(ctx, names, &wire, func(context.Context, []string) error {
+		return flushError
+	}); !errors.Is(err, flushError) || wire.Len() != 0 {
+		t.Fatalf("failed flush produced %d bytes and error %v", wire.Len(), err)
+	}
+	if err := source.WriteFreshNativeSource(ctx, names, &wire, func(ctx context.Context, names []string) error {
+		return source.UpdateMany(ctx, names[0], []Point{{Timestamp: int64(now - 30), Value: 42}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := NewTransferStream(&wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for range stream.Count {
+		record, err := stream.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[record.Config.Name] = record.Version.ID != 0
+		if record.Config.Name == names[0] && len(record.Keys) == 0 {
+			t.Fatal("snapshot omitted points persisted during the flush")
+		}
+	}
+	if _, _, err := stream.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 || !seen[names[0]] || seen[names[1]] {
+		t.Fatalf("unexpected fresh snapshot records: %v", seen)
 	}
 }

@@ -103,6 +103,48 @@ func (s *NativeSource) Close() error {
 	s.closed = true
 	return s.view.Close()
 }
+
+// NativeFreshSource selects a flush-and-snapshot export instead of a pinned
+// session. Pin identifiers are 32 hexadecimal characters.
+const NativeFreshSource = "fresh"
+
+func (s *Store) WriteFreshNativeSource(ctx context.Context, names []string, out io.Writer, flush func(context.Context, []string) error) (err error) {
+	if err := ValidateNativeNames(names); err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if err := validateName(name); err != nil {
+			return err
+		}
+		if _, ok := seen[name]; ok {
+			return errors.New("duplicate native name")
+		}
+		seen[name] = struct{}{}
+	}
+	ctx, cancel := s.NativeTransferContext(ctx)
+	defer cancel()
+	release, err := s.admitNativeExport(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := s.checkNativeReady(); err != nil {
+		return err
+	}
+	if len(names) != 0 {
+		if err := flush(ctx, names); err != nil {
+			return err
+		}
+	}
+	source, err := s.PinNativeSource()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, source.Close()) }()
+	return source.writeWindow(ctx, names, out, nil)
+}
+
 func (s *NativeSource) Write(ctx context.Context, names []string, out io.Writer) error {
 	return s.WriteWindow(ctx, names, out, nil)
 }
@@ -121,13 +163,17 @@ func (s *NativeSource) WriteWindow(ctx context.Context, names []string, out io.W
 		return err
 	}
 	defer release()
+	if err := ValidateNativeNames(names); err != nil {
+		return err
+	}
+	return s.writeWindow(ctx, names, out, window)
+}
+
+func (s *NativeSource) writeWindow(ctx context.Context, names []string, out io.Writer, window *NativeWindow) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
 		return errors.New("native source session is closed")
-	}
-	if err := ValidateNativeNames(names); err != nil {
-		return err
 	}
 	walk := &transferReader{reader: s.view, ordered: true, native: true, export: &s.store.transferExport}
 	defer walk.close()
