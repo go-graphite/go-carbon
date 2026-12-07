@@ -122,9 +122,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 		{"successor never asks", true, true, false, "silent", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Capability probes and connected clients have wall-clock bounds.
-			// Keep unrelated storage startups outside this handoff interval.
-			if isolatedTestProcessSerial(t) {
+			if isolatedHandoffTestProcess(t) {
 				return
 			}
 			defer zapwriter.Test()()
@@ -134,25 +132,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 				t.Cleanup(func() { inputHandoffTimeout = saved })
 			}
 			root := t.TempDir()
-			cfg := handoffTestConfig(t, root)
-			// A converted store as in production: incremental migration over
-			// an exact shared store, conversion paused.
-			cfg.Whisper.StorageBackend = "pebble-chunk"
-			cfg.Whisper.StoreEncoding = "exact"
-			cfg.Whisper.StoreIncrementalMigration = true
-			cfg.Whisper.FLock = true
-			cfg.Whisper.StoreDir = t.TempDir()
-			cfg.Whisper.StoreCacheSize = 8 << 20
-			cfg.Whisper.StoreMemTableSize = 8 << 20
-			cfg.Whisper.StoreMigrationWorkers = 1
-			cfg.Whisper.StoreMigrationMinFreeBytes = 0
-			cfg.Whisper.StoreMigrationBytesInFlight = 8 << 20
-			cfg.Whisper.StoreMigrationControlFile = filepath.Join(root, "migration-control.json")
-			cfg.Buckyd.Enabled = false
-			if err := os.MkdirAll(cfg.Whisper.DataDir, 0750); err != nil {
-				t.Fatal(err)
-			}
-			incrementalLease(t, cfg, 1, 0)
+			cfg := incrementalHandoffTestConfig(t, root, "1s:1h")
 			cfg.Dump.StoreInputHandoff = tc.enabled
 			if tc.direct {
 				cfg.InputLog.Enabled = true

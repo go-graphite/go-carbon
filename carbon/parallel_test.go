@@ -15,6 +15,7 @@ import (
 // when the test binary inherits a large GOMAXPROCS or -test.parallel setting.
 var isolatedTestSlots = make(chan struct{}, 8)
 var isolatedTestStorage sync.RWMutex
+var isolatedHandoffSlots = make(chan struct{}, 3)
 
 const isolatedTestCase = "GRAPHITE_TEST_ISOLATED_CASE"
 
@@ -23,10 +24,16 @@ const isolatedTestCase = "GRAPHITE_TEST_ISOLATED_CASE"
 // Coverage and selective subtest runs stay in process, retaining their profiles
 // and Go's complete subtest filter semantics.
 func isolatedTestProcess(t *testing.T) bool {
-	return isolatedTestProcessMode(t, true)
+	return isolatedTestProcessMode(t, true, nil)
 }
 
-// A matrix may overlap only when its cases will run in separate processes.
+// Each handoff case owns ports, files and process-global hooks. Bound their
+// overlap because the sender's finite buffer still runs on a real clock.
+func isolatedHandoffTestProcess(t *testing.T) bool {
+	return isolatedTestProcessMode(t, true, isolatedHandoffSlots)
+}
+
+// A matrix may overlap when its cases isolate their process-global state.
 // Selective subtest and coverage runs retain serial access to process globals.
 func parallelTestMatrix(t *testing.T) {
 	t.Helper()
@@ -40,10 +47,10 @@ func parallelTestMatrix(t *testing.T) {
 // exclusively so competing storage startups do not consume the simulated outage
 // budget before the handoff itself can run.
 func isolatedTestProcessSerial(t *testing.T) bool {
-	return isolatedTestProcessMode(t, false)
+	return isolatedTestProcessMode(t, false, nil)
 }
 
-func isolatedTestProcessMode(t *testing.T, parallel bool) bool {
+func isolatedTestProcessMode(t *testing.T, parallel bool, slots chan struct{}) bool {
 	t.Helper()
 	name := os.Getenv(isolatedTestCase)
 	if name == t.Name() || strings.HasPrefix(name, t.Name()+"/") || (name != "" && strings.HasPrefix(t.Name(), name+"/")) || testing.CoverMode() != "" ||
@@ -53,8 +60,11 @@ func isolatedTestProcessMode(t *testing.T, parallel bool) bool {
 	if parallel {
 		t.Parallel()
 	}
-	// Serial matrices overlap the other tests, but still count against the
-	// storage limit. Acquire only after Parallel releases the parent runner.
+	if slots != nil {
+		slots <- struct{}{}
+		defer func() { <-slots }()
+	}
+	// Acquire only after Parallel releases the parent runner.
 	if parallel {
 		isolatedTestStorage.RLock()
 		defer isolatedTestStorage.RUnlock()
