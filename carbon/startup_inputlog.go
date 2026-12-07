@@ -11,20 +11,22 @@ import (
 
 // A durable byte cursor skips application only: decoding the prefix reconstructs
 // dictionary and delta/XOR state before the unprotected suffix is replayed.
-func (s *startupInput) replayInputSegment(seg *startupSegment, sink *startupSink, from int64, advance func(int64, int)) (int, error) {
+func (s *startupInput) replayInputSegment(seg *startupSegment, sink *startupSink, from int64, advance func(int64, int), appenders ...*startupShard) (int, error) {
 	replay, err := inputlog.NewSegmentReplay(seg.file)
 	if err != nil {
 		return 0, err
 	}
 	defer replay.Close()
+	pacer := startupReplayPacer{owner: s}
+	defer pacer.close()
 	var batch captureBatch
 	total := 0
 	previous := int64(64)
 	for {
-		if err := s.waitCapture(); err != nil {
+		if err := pacer.wait(appenders...); err != nil {
 			return total, err
 		}
-		records, end, n, err := replay.Next(seg.size.Load())
+		records, end, n, err := replay.NextBorrowed(seg.size.Load())
 		if errors.Is(err, io.EOF) {
 			return total, nil
 		}
@@ -49,14 +51,17 @@ func (s *startupInput) replayInputSegment(seg *startupSegment, sink *startupSink
 			}
 			for start := 0; start < len(g.data); {
 				count := len(g.data) - start
-				for !sink.admission.HasRecoveryCapacityBatch(count, cost) {
-					if err := s.waitCapture(); err != nil {
+				for {
+					if err := pacer.wait(appenders...); err != nil {
 						return total, err
+					}
+					if sink.admission.HasRecoveryCapacityBatch(count, cost) {
+						break
 					}
 					if count > 1 {
 						count = max(1, count/2)
-					} else {
-						time.Sleep(time.Millisecond)
+					} else if err := pacer.pause(time.Millisecond); err != nil {
+						return total, err
 					}
 				}
 				if err := s.waitCapture(); err != nil {

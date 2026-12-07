@@ -13,9 +13,11 @@ import (
 // segment/epoch. The decode pipeline keeps its two-buffer ownership contract.
 // Only completed windows publish a physical cursor; partial application retains
 // its source and is replayed safely after interruption.
-func (s *startupInput) replayCaptureBatches(reader io.Reader, source *cache.RecoverySource, sink *startupSink, advance func(int64, int)) (int, error) {
+func (s *startupInput) replayCaptureBatches(reader io.Reader, source *cache.RecoverySource, sink *startupSink, advance func(int64, int), appenders ...*startupShard) (int, error) {
 	var raw []byte
 	var groups captureBatch
+	pacer := startupReplayPacer{owner: s}
+	defer pacer.close()
 	count, frames := 0, 0
 	var end int64
 	applied := 0
@@ -31,6 +33,9 @@ func (s *startupInput) replayCaptureBatches(reader io.Reader, source *cache.Reco
 		if count == 0 {
 			return nil
 		}
+		if err := pacer.wait(appenders...); err != nil {
+			return err
+		}
 		if err := groups.prepare(raw, sink); err != nil {
 			return err
 		}
@@ -43,10 +48,12 @@ func (s *startupInput) replayCaptureBatches(reader io.Reader, source *cache.Reco
 		// that boundary: a partial frame can otherwise fill the cache while its
 		// durable cursor still waits for the rest of the frame.
 		for legacyAdmission && !reserved {
-			if err := s.waitCapture(); err != nil {
+			if err := pacer.wait(appenders...); err != nil {
 				return err
 			}
-			time.Sleep(time.Millisecond)
+			if err := pacer.pause(time.Millisecond); err != nil {
+				return err
+			}
 			reserved = sink.admission.HasRecoveryCapacityBatch(count, groups.cost)
 		}
 		for i := range groups.used {
@@ -66,15 +73,20 @@ func (s *startupInput) replayCaptureBatches(reader io.Reader, source *cache.Reco
 			}
 			for start := 0; start < len(g.data); {
 				count := len(g.data) - start
-				for !sink.admission.HasRecoveryCapacityBatch(count, cost) {
-					if err := s.waitCapture(); err != nil {
+				for {
+					if err := pacer.wait(appenders...); err != nil {
 						return err
+					}
+					if sink.admission.HasRecoveryCapacityBatch(count, cost) {
+						break
 					}
 					if count > 1 {
 						count = max(1, count/2)
 						continue
 					}
-					time.Sleep(time.Millisecond)
+					if err := pacer.pause(time.Millisecond); err != nil {
+						return err
+					}
 				}
 				if err := s.waitCapture(); err != nil {
 					return err

@@ -12,6 +12,8 @@ import (
 	"go.uber.org/zap"
 )
 
+const startupMaxShards = 64
+
 // Ceilings are failure containment, not normal capacity targets. Shard count
 // stays fixed for a capture epoch so metric ordering survives CPU changes.
 type startupCapturePolicy struct {
@@ -62,7 +64,7 @@ func chooseStartupPolicy(cpus int, available, free int64) startupCapturePolicy {
 	// ordinary flushes into tiny compression frames and delay acknowledgements.
 	// 64 leaves parallel capacity for both append and replay while coalescing
 	// enough input per frame. Smaller hosts retain one FIFO per runnable core.
-	for shards < min(cpus, 64) {
+	for shards < min(cpus, startupMaxShards) {
 		shards *= 2
 	}
 	// Reserve most available memory for the restored cache and normal runtime.

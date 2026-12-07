@@ -43,9 +43,10 @@ func (b *captureBatch) prepare(raw []byte, sink *startupSink) error {
 	b.reset()
 	return b.decoder.Read(raw, func(name []byte, data []points.Point) { b.add(name, data, sink) })
 }
-func (b *captureBatch) prepareRecords(records []*points.Points, sink *startupSink) {
+func (b *captureBatch) prepareRecords(records []points.Points, sink *startupSink) {
 	b.reset()
-	for _, p := range records {
+	for i := range records {
+		p := &records[i]
 		b.add([]byte(p.Metric), p.Data, sink)
 	}
 }

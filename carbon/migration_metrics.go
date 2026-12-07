@@ -497,7 +497,7 @@ var captureStreamDescs = []*prometheus.Desc{
 	prometheus.NewDesc("startup_capture_expected_pause_seconds", "Expected disk safety pause; -1 means no defensible drain estimate.", nil, nil),
 	prometheus.NewDesc("startup_capture_continued", "1 when replay has no positive convergence margin and intake continues durably.", nil, nil),
 	prometheus.NewDesc("startup_capture_pending_appends", "Capture requests queued, submitting, encoding or writing across partitions.", nil, nil),
-	prometheus.NewDesc("startup_capture_replay_yields_total", "Replay waits for capture append pressure to clear.", nil, nil),
+	prometheus.NewDesc("startup_capture_replay_yields_total", "Replay retry waits caused by capture append pressure.", nil, nil),
 	prometheus.NewDesc("startup_capture_history_replayed_points_total", "Captured frame points replayed from older startup epochs.", nil, nil),
 	prometheus.NewDesc("startup_capture_direct", "1 after startup capture permanently switches to ordinary cache admission and input logging; spool files may still await persistence.", nil, nil),
 	prometheus.NewDesc("startup_capture_spool_over_budget", "1 when retained startup spool bytes exceed the soft budget; intake continues unless disk safety requires a pause.", nil, nil),
