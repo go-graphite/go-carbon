@@ -382,6 +382,9 @@ func cacheOnlyRequests(now int) []cacheOnlyRequest {
 // Write the same points into each stored backend and require the cache-only
 // answer to equal the stored one value for value, bit for bit.
 func TestCacheOnlyMatchesStoredWhisper(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real compressed and uncompressed Whisper files for each aggregation")
+	}
 	t.Parallel()
 	for _, compressed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("compressed=%v", compressed), func(t *testing.T) {

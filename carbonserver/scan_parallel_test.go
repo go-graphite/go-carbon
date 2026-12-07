@@ -351,7 +351,6 @@ func TestParallelScanMatchesSequential(t *testing.T) {
 	}
 	for _, workers := range []int{2, 3, 8} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
-			t.Parallel()
 			par := scan(t, workers)
 			to := time.Now().Unix()
 			if fields := par.fields; fields["scan_workers"] != float64(workers) || fields["scan_ranges"].(float64) < 2 {
