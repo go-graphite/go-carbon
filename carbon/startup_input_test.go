@@ -31,7 +31,7 @@ import (
 )
 
 // Delay all storage/index work after the real input-only offer. More than the
-// default RAM read-ahead budget must still drain durably on each connection.
+// configured RAM read-ahead budget must still drain durably on each connection.
 func TestStartupInputDrainsBeforeCheckpoint(t *testing.T) {
 	if isolatedTestProcess(t) {
 		return
@@ -45,13 +45,12 @@ func TestStartupInputDrainsBeforeCheckpoint(t *testing.T) {
 	defer os.RemoveAll(short)
 	cfg.Dump.Enabled, cfg.Dump.Path, cfg.Dump.Format, cfg.Dump.StoreInputHandoff = true, short, "compact", true
 	cfg.Tcp.Enabled, cfg.Tcp.Listen = true, "127.0.0.1:0"
+	const readBlock = 64 << 10
+	cfg.Tcp.HandoffReadAheadBytes = readBlock
 	cfg.Common.MaxCPU = 4
 	writeSharedConfig(t, path, cfg)
 	old := startIncrementalApp(t, path)
-	if !old.Carbonserver.HasMappedIndex() {
-		old.Stop()
-		old = startIncrementalApp(t, path)
-	}
+	awaitHandoffSnapshot(t, old)
 	address := old.Receivers[0].Receiver.(*tcp.TCP).Addr().String()
 	next := New(path)
 	if err := next.ParseConfig(); err != nil {
@@ -99,20 +98,19 @@ func TestStartupInputDrainsBeforeCheckpoint(t *testing.T) {
 	if spool == nil || next.Cache != nil || next.MetricStore != nil {
 		t.Fatal("capture waited for storage")
 	}
-	// At least 171 bytes per line: each stream still exceeds 8MiB.
-	const clients, records = 2, 50000
+	const clients, records = 2, 1024
 	stamp := time.Now().Unix() - 5
 	// Drive the actual plaintext receiver in process. The socket transfer is
 	// exercised above; kernel loopback throughput must not decide whether the
-	// capture sink drains before storage opens. Each reader still supplies more
-	// than the default 8MiB read-ahead allowance, in bounded reusable batches.
+	// capture sink drains before storage opens. Each reader exceeds the
+	// configured allowance plus the extra in-flight block.
 	var writers sync.WaitGroup
 	for client := range clients {
 		writers.Go(func() {
 			name := fmt.Sprintf("client%d.%svalue", client, strings.Repeat("longsegment.", 12))
 			reader := &startupPointReader{name: name, stamp: stamp, records: records}
 			next.startupInput.receiver.HandleConnection(&startupReaderConn{Reader: reader})
-			if reader.bytes <= 8<<20 {
+			if reader.bytes <= cfg.Tcp.HandoffReadAheadBytes+readBlock {
 				t.Error("fixture must exceed per-connection RAM budget", reader.bytes)
 			}
 		})
@@ -503,10 +501,7 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 			}
 			writeSharedConfig(t, path, cfg)
 			old := startIncrementalApp(t, path)
-			if !old.Carbonserver.HasMappedIndex() {
-				old.Stop()
-				old = startIncrementalApp(t, path)
-			}
+			awaitHandoffSnapshot(t, old)
 			if strings.HasPrefix(stage, "direct_") {
 				convertStartupDirectIndex(t, old)
 			}

@@ -1,6 +1,7 @@
 package carbon
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -20,30 +21,21 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func writeSharedConfig(t *testing.T, path string, cfg *Config) {
+func writeSharedConfig(t testing.TB, path string, cfg *Config) {
 	t.Helper()
-	f, err := os.Create(path)
-	if err != nil {
+	var data bytes.Buffer
+	if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
 		t.Fatal(err)
 	}
-	err = toml.NewEncoder(f).Encode(cfg)
-	closeErr := f.Close()
-	if err != nil {
+	if err := os.WriteFile(path, data.Bytes(), 0600); err != nil {
 		t.Fatal(err)
-	}
-	if closeErr != nil {
-		t.Fatal(closeErr)
 	}
 }
 
 func sharedAppConfig(t *testing.T) (string, *Config) {
 	t.Helper()
 	root := t.TempDir()
-	path := testConfig(t, root)
-	cfg, err := ReadConfig(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	path, cfg := readTestConfig(t, root)
 	cfg.Udp.Enabled, cfg.Tcp.Enabled, cfg.Pickle.Enabled = false, false, false
 	cfg.Grpc.Enabled, cfg.Carbonlink.Enabled = false, false
 	cfg.Pprof.Enabled, cfg.Prometheus.Enabled = false, false

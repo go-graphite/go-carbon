@@ -1,6 +1,7 @@
 package carbon
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ func tailFixture(t testing.TB, metrics, rounds int) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	w := bufio.NewWriterSize(f, 64<<10)
 	var raw []byte
 	for round := range rounds {
 		for i := range metrics {
@@ -31,12 +33,12 @@ func tailFixture(t testing.TB, metrics, rounds int) string {
 			p := points.OnePoint(fmt.Sprintf("tail.metric.%d", i), float64(round), 1700000000)
 			p.Add(float64(i), 1699999999)
 			raw = p.AppendBinary(raw[:0])
-			if _, err := f.Write(raw); err != nil {
+			if _, err := w.Write(raw); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	if err := f.Close(); err != nil {
+	if err := errors.Join(w.Flush(), f.Close()); err != nil {
 		t.Fatal(err)
 	}
 	return path

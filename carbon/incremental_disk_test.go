@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/persister"
@@ -204,34 +205,36 @@ func TestIncrementalDiskReleaseDuringRefresh(t *testing.T) {
 }
 
 func TestIncrementalDiskWaitResumesAfterReclaim(t *testing.T) {
-	var available atomic.Uint64
-	available.Store(1000)
-	m := &incrementalStoreMigration{diskFree: func(string) (uint64, error) {
-		return available.Load(), nil
-	}}
-	release, err := m.waitDisk(t.Context(), "", 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	release()
-	available.Store(200)
-	expireMigrationDisk(m)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		release, err := m.waitDisk(ctx, "", 500, 400)
-		if release != nil {
-			release()
+	synctest.Test(t, func(t *testing.T) {
+		var available atomic.Uint64
+		available.Store(1000)
+		m := &incrementalStoreMigration{diskFree: func(string) (uint64, error) {
+			return available.Load(), nil
+		}}
+		release, err := m.waitDisk(t.Context(), "", 0, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
-		done <- err
-	}()
-	waitMigration(t, func() bool { return m.spaceWaiting.Load() == 1 })
-	available.Store(1000)
-	if err := <-done; err != nil {
-		t.Fatalf("reclaimed space did not wake the waiter: %v", err)
-	}
-	checkMigrationDiskReleased(t, m)
+		release()
+		available.Store(200)
+		expireMigrationDisk(m)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			release, err := m.waitDisk(ctx, "", 500, 400)
+			if release != nil {
+				release()
+			}
+			done <- err
+		}()
+		waitMigration(t, func() bool { return m.spaceWaiting.Load() == 1 })
+		available.Store(1000)
+		if err := <-done; err != nil {
+			t.Fatalf("reclaimed space did not wake the waiter: %v", err)
+		}
+		checkMigrationDiskReleased(t, m)
+	})
 }
 
 func TestIncrementalDiskRefreshFailureAndCancellation(t *testing.T) {

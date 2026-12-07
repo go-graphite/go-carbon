@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/recovery"
@@ -251,7 +252,18 @@ func releaseCrashPoints() *points.Points {
 
 func releaseCrashStore(t *testing.T, dir string) *store.Store {
 	t.Helper()
-	db, err := store.Open(dir, store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, Now: func() time.Time { return time.Unix(1700001000, 0) }})
+	return openReleaseCrashStore(t, dir, vfs.Default)
+}
+
+func releaseCrashReference(t *testing.T) *store.Store {
+	t.Helper()
+	return openReleaseCrashStore(t, "reference", vfs.NewMem())
+}
+
+func openReleaseCrashStore(t *testing.T, dir string, fs vfs.FS) *store.Store {
+	t.Helper()
+	opts := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, Now: func() time.Time { return time.Unix(1700001000, 0) }}
+	db, err := store.Open(dir, opts.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}

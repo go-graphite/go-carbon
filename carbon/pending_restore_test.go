@@ -168,8 +168,7 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 	next.Config = cfg
 	cfg.Tcp.Enabled = true
 	cfg.Tcp.Listen = reserve()
-	cfg.Dump.RestorePerSecond = 1
-	cfg.Whisper.MaxUpdatesPerSecond = 1
+	cfg.Dump.RestorePerSecond = 0
 	done := make(chan error, 1)
 	go func() { done <- next.Start() }()
 	defer next.Stop()
@@ -248,20 +247,24 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 			t.Fatal("pending history changed float bits or order", i)
 		}
 	}
-	// The old worker still owns the tail lock. Unrelated checkpoint metrics
-	// must remain in the immutable source, without starting persistence while
-	// foreground intake waits. Reads continue to see their complete history.
-	gateDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(gateDeadline) {
-		if _, err := os.Stat(filepath.Join(cfg.Whisper.DataDir, "cache", "only.wsp")); !os.IsNotExist(err) {
-			t.Fatal("background persistence started before the input tail was ready", err)
-		}
-		select {
-		case err := <-done:
-			t.Fatal("startup passed the locked input tail", err)
-		default:
-		}
-		time.Sleep(10 * time.Millisecond)
+	// The old worker still owns the tail lock. The loader must leave unrelated
+	// names in the checkpoint until input is ready. Then hold its admission
+	// closed until the live writes have claimed their own saved histories.
+	admissionAttempted := make(chan struct{})
+	markAdmission := sync.OnceFunc(func() { close(admissionAttempted) })
+	next.Cache.SetRecoveryMemory(func() (uint64, bool) {
+		markAdmission()
+		return 0, true
+	})
+	if _, err := os.Stat(filepath.Join(cfg.Whisper.DataDir, "cache", "only.wsp")); !os.IsNotExist(err) {
+		t.Fatal("background persistence started before the input tail was ready", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatal("startup passed the locked input tail", err)
+	case <-admissionAttempted:
+		t.Fatal("background recovery started before the input tail was ready")
+	default:
 	}
 	releaseTail()
 	// Input opens with reads, while saved metrics are still outstanding.
@@ -272,6 +275,11 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("startup did not return after pending reads opened")
+	}
+	select {
+	case <-admissionAttempted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pending recovery did not reach admission")
 	}
 	if next.Cache.PendingOutstanding() == 0 {
 		t.Fatal("recovery finished before input could overlap it")
@@ -302,9 +310,10 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 		time.Sleep(10 * time.Millisecond)
 	}
 	check(map[string]float64{fmt.Sprintf("existing.metric/%d", stamp+2): 6, fmt.Sprintf("wal.only/%d", stamp+2): 7})
+	next.Cache.SetRecoveryMemory(func() (uint64, bool) { return 1 << 30, true })
 	// Filesystem reconciliation also drains new metric names. Its startup
 	// gate opens after pending recovery, so wait for that event before checking
-	// discovery of the new live-only metric, rather than racing its 5 s drain.
+	// discovery of the new live-only metric.
 	select {
 	case <-next.pendingDone:
 	case <-time.After(20 * time.Second):

@@ -58,8 +58,9 @@ func testNativeCopyAfterRestoreBeforeSavedWriteout(t *testing.T, liveClaims bool
 	first.Persister.Stop()
 	first.Persister = nil
 	// Admission and readiness depend on pending names, not points per name.
-	// Keep 128 names and cycle every special value bit pattern repeatedly.
-	const metrics, perMetric = 128, 16
+	// Keep three full transfer groups, plus an absent name in a separate
+	// bitmap byte, and cycle every special value bit pattern repeatedly.
+	const metrics, perMetric = 24, 16
 	names := make([]string, metrics+1)
 	valueBits := []uint64{0x8000000000000000, 0x3ff0000000000001, 0x7ff8000000000012, 1, 0x7ff0000000000000}
 	saved := make([]points.Point, perMetric)

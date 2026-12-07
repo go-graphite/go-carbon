@@ -8,11 +8,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/cache"
@@ -30,6 +33,12 @@ import (
 func directCaptureFixture(t testing.TB) (*startupInput, *App, *cache.Cache, string) {
 	t.Helper()
 	s, address := captureFixture(t)
+	app, core := directCaptureApp(t, s)
+	return s, app, core, address
+}
+
+func directCaptureApp(t testing.TB, s *startupInput) (*App, *cache.Cache) {
+	t.Helper()
 	core := cache.New()
 	core.SetMaxSize(0)
 	core.SetRecoveryMemory(func() (uint64, bool) { return 24 << 30, true })
@@ -43,7 +52,22 @@ func directCaptureFixture(t testing.TB) (*startupInput, *App, *cache.Cache, stri
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { app.closeInputLog() })
-	return s, app, core, address
+	return app, core
+}
+
+func directMonitorFixture(t *testing.T) (*startupInput, *App, *cache.Cache) {
+	t.Helper()
+	s, err := openStartupInput(filepath.Join(t.TempDir(), "input.1.2.tail.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The monitor still performs the real submission fence and journal
+	// switch. These cases send no input, so no TCP accept loop needs to run
+	// inside the fake clock bubble.
+	s.receiver = &tcp.TCP{}
+	app, core := directCaptureApp(t, s)
+	t.Cleanup(func() { _ = s.close() })
+	return s, app, core
 }
 
 func allCaptureLive(s *startupInput) bool {
@@ -81,9 +105,15 @@ func goDirect(t testing.TB, s *startupInput) {
 // archive snapshots alone cannot reveal duplicate corrections at one timestamp.
 func assertDirectStoreDifferential(t *testing.T, captured, ordinary *cache.Cache, name string, want []points.Point) {
 	t.Helper()
+	assertDirectStoreDifferentials(t, captured, ordinary, map[string][]points.Point{name: want})
+}
+
+func assertDirectStoreDifferentials(t *testing.T, captured, ordinary *cache.Cache, wants map[string][]points.Point) {
+	t.Helper()
+	names := slices.Sorted(maps.Keys(wants))
 	ctx := context.Background()
-	options := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, Now: func() time.Time { return time.Unix(1700001000, 0) }}
-	write := func(core *cache.Cache) store.Snapshot {
+	options := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour, Now: func() time.Time { return time.Unix(1700001000, 0) }}
+	write := func(core *cache.Cache) map[string]store.Snapshot {
 		path := t.TempDir()
 		db, err := store.Open(path, options)
 		if err != nil {
@@ -94,27 +124,30 @@ func assertDirectStoreDifferential(t *testing.T, captured, ordinary *cache.Cache
 				_ = db.Close()
 			}
 		}()
-		if _, err := db.Create(ctx, store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: 1, Count: 4096}}, AggregationMethod: store.Average}); err != nil {
-			t.Fatal(err)
-		}
-		batch, ok := core.PopNotConfirmed(name)
-		if !ok || len(batch.Data) != len(want) {
-			t.Fatal("missing/duplicate store receipt", ok)
-		}
-		for i, p := range batch.Data {
-			if p.Timestamp != want[i].Timestamp || math.Float64bits(p.Value) != math.Float64bits(want[i].Value) {
-				t.Fatal("store receipt bit/order mismatch", i)
+		for _, name := range names {
+			want := wants[name]
+			if _, err := db.Create(ctx, store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: 1, Count: 4096}}, AggregationMethod: store.Average}); err != nil {
+				t.Fatal(err)
 			}
-		}
-		if err := db.UpdateMany(ctx, name, batch.Data); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Sync(); err != nil {
-			t.Fatal(err)
-		}
-		core.Confirm(batch)
-		if _, ok := core.PopNotConfirmed(name); ok {
-			t.Fatal("duplicate store batch")
+			batch, ok := core.PopNotConfirmed(name)
+			if !ok || len(batch.Data) != len(want) {
+				t.Fatal("missing/duplicate store receipt", name, ok)
+			}
+			for i, p := range batch.Data {
+				if p.Timestamp != want[i].Timestamp || math.Float64bits(p.Value) != math.Float64bits(want[i].Value) {
+					t.Fatal("store receipt bit/order mismatch", name, i)
+				}
+			}
+			if err := db.UpdateMany(ctx, name, batch.Data); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			core.Confirm(batch)
+			if _, ok := core.PopNotConfirmed(name); ok {
+				t.Fatal("duplicate store batch", name)
+			}
 		}
 		err = db.Close()
 		db = nil
@@ -126,21 +159,27 @@ func assertDirectStoreDifferential(t *testing.T, captured, ordinary *cache.Cache
 			t.Fatal(err)
 		}
 		defer reopened.Close()
-		snapshot, err := reopened.Snapshot(ctx, name)
-		if err != nil || len(snapshot.Archives) != 1 || len(snapshot.Archives[0].Points) == 0 {
-			t.Fatal("missing stored archive", err)
+		snapshots := make(map[string]store.Snapshot, len(names))
+		for _, name := range names {
+			snapshot, err := reopened.Snapshot(ctx, name)
+			if err != nil || len(snapshot.Archives) != 1 || len(snapshot.Archives[0].Points) == 0 {
+				t.Fatal("missing stored archive", name, err)
+			}
+			snapshots[name] = snapshot
 		}
-		return snapshot
+		return snapshots
 	}
 	got, reference := write(captured), write(ordinary)
-	for i, archive := range got.Archives {
-		other := reference.Archives[i]
-		if archive.Retention != other.Retention || len(archive.Points) != len(other.Points) {
-			t.Fatal("stored archive shape differs")
-		}
-		for j, p := range archive.Points {
-			if p.Timestamp != other.Points[j].Timestamp || math.Float64bits(p.Value) != math.Float64bits(other.Points[j].Value) {
-				t.Fatal("reopened store bits differ", i, j)
+	for _, name := range names {
+		for i, archive := range got[name].Archives {
+			other := reference[name].Archives[i]
+			if archive.Retention != other.Retention || len(archive.Points) != len(other.Points) {
+				t.Fatal("stored archive shape differs", name)
+			}
+			for j, p := range archive.Points {
+				if p.Timestamp != other.Points[j].Timestamp || math.Float64bits(p.Value) != math.Float64bits(other.Points[j].Value) {
+					t.Fatal("reopened store bits differ", name, i, j)
+				}
 			}
 		}
 	}
@@ -708,14 +747,15 @@ func TestStartupDirectMonitorSwitchesWithoutManualControl(t *testing.T) {
 		return
 	}
 	defer zapwriter.Test()()
-	s, app, core, _ := directCaptureFixture(t)
-	app.finishStartupInput(core)
-	s.startMonitor(1 << 30)
-	t.Cleanup(func() { s.receiver.Stop(); _ = s.close() })
-	awaitCapture(t, func() bool { return s.direct.Load() })
-	if time.Since(s.started) < startupDirectDelay {
-		t.Fatal("monitor skipped hysteresis")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		s, app, core := directMonitorFixture(t)
+		app.finishStartupInput(core)
+		s.startMonitor(1 << 30)
+		awaitCapture(t, func() bool { return s.direct.Load() })
+		if time.Since(s.started) < startupDirectDelay {
+			t.Fatal("monitor skipped hysteresis")
+		}
+	})
 }
 
 func TestStartupDirectFenceRefusesUnsupportedRecovery(t *testing.T) {

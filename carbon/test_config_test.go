@@ -1,15 +1,18 @@
 package carbon
 
 import (
-	"bytes"
-	"os"
 	"runtime"
 	"testing"
-
-	"github.com/BurntSushi/toml"
 )
 
 func testConfig(t testing.TB, root string) string {
+	t.Helper()
+	path, cfg := readTestConfig(t, root)
+	writeSharedConfig(t, path, cfg)
+	return path
+}
+
+func readTestConfig(t testing.TB, root string) (string, *Config) {
 	t.Helper()
 	// App.Start and ReloadConfig apply common.max-cpu process-wide. A serial
 	// fixture must not leave the rest of the package on its one-CPU setting.
@@ -28,12 +31,5 @@ func testConfig(t testing.TB, root string) string {
 	cfg.Carbonserver.Listen = "127.0.0.1:0"
 	cfg.Pprof.Listen = "127.0.0.1:0"
 	cfg.Buckyd.Bind = "127.0.0.1:0"
-	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, buf.Bytes(), 0600); err != nil {
-		t.Fatal(err)
-	}
-	return path
+	return path, cfg
 }
