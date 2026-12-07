@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/points"
@@ -190,7 +191,10 @@ func TestMetricStoreFetchKeepsSchemaAndSeriesTogether(t *testing.T) {
 	t.Parallel()
 	const now = 1_700_000_000
 	ctx := context.Background()
-	metricStore, err := store.Open(t.TempDir(), store.Options{Now: func() time.Time { return time.Unix(now, 0) }})
+	// Exercise the real read/write transaction path without syncing every
+	// schema replacement to disk. This test checks atomic visibility.
+	opts := store.Options{Now: func() time.Time { return time.Unix(now, 0) }, CacheSize: 1 << 20, MemTableSize: 1 << 20}
+	metricStore, err := store.Open("/store", opts.WithFS(vfs.NewMem()))
 	if err != nil {
 		t.Fatal(err)
 	}

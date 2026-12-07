@@ -118,6 +118,9 @@ func benchmarkRenderRangeLatency(b *testing.B, mix string, readers int, enabled 
 // Count actual LSM point lookups and prefix walks, including validation, rather
 // than counting Store.Fetch calls or in-memory continuation/state-cache hits.
 func TestRenderRangeStorageReads(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires packed blocks and independent on-disk checkpoints")
+	}
 	if isolatedCarbonserverTest(t) {
 		return
 	}

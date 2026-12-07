@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 	"github.com/go-graphite/go-carbon/points"
@@ -393,12 +394,14 @@ func TestCacheOnlyMatchesStoredWhisper(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				empty, dir := t.TempDir(), t.TempDir()
+				path := cacheOnlyWhisperPath(t, dir)
+				requests := cacheOnlyRequests(now)
 				for _, method := range cacheOnlyMethods {
 					for _, xff := range []float64{0, 0.02, 0.5} {
 						label := fmt.Sprintf("%s xff=%v", method, xff)
-						cacheOnly := newCacheOnlyListener(t, t.TempDir(), cached, method, xff)
-						dir := t.TempDir()
-						w, err := whisper.CreateWithOptions(cacheOnlyWhisperPath(t, dir), retentions, method, float32(xff),
+						cacheOnly := newCacheOnlyListener(t, empty, cached, method, xff)
+						w, err := whisper.CreateWithOptions(path, retentions, method, float32(xff),
 							&whisper.Options{Compressed: compressed, OutOfOrder: compressed, Sparse: true})
 						if err != nil {
 							t.Fatal(err)
@@ -414,7 +417,7 @@ func TestCacheOnlyMatchesStoredWhisper(t *testing.T) {
 							t.Fatal(err)
 						}
 						stored := newCacheOnlyListener(t, dir, nil, method, xff)
-						for _, req := range cacheOnlyRequests(now) {
+						for _, req := range requests {
 							want, err := stored.fetchSingleMetric(context.Background(), cacheOnlyMetric, "", int32(req.from), int32(req.until))
 							if err != nil {
 								t.Fatal(label, err)
@@ -425,6 +428,11 @@ func TestCacheOnlyMatchesStoredWhisper(t *testing.T) {
 							}
 							if n := sameSeries(t, fmt.Sprintf("%s %+v", label, req), got, want); n == 0 && xff == 0 {
 								t.Fatalf("%s %+v: no values compared", label, req)
+							}
+						}
+						for _, file := range []string{path, whisper.OutOfOrderSidecarPath(path)} {
+							if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+								t.Fatal(err)
 							}
 						}
 					}
@@ -441,14 +449,14 @@ func TestCacheOnlyMatchesSharedStore(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
-			options := store.Options{Now: func() time.Time { return time.Unix(now, 0) }}
+			options := store.Options{Now: func() time.Time { return time.Unix(now, 0) }, CacheSize: 1 << 20, MemTableSize: 1 << 20}
 			switch mode {
 			case "exact":
 				options.ExactBlocks = true
 			case "continuation":
 				options.ExactBlocks, options.TimeBuckets, options.Continuation = true, true, &whisperio.ContinuationCodec{}
 			}
-			db, err := store.Open(t.TempDir(), options)
+			db, err := store.Open("/store", options.WithFS(vfs.NewMem()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -470,6 +478,8 @@ func TestCacheOnlyMatchesSharedStore(t *testing.T) {
 			for i, p := range cached {
 				input[i] = store.Point{Timestamp: p.Timestamp, Value: p.Value}
 			}
+			empty := t.TempDir()
+			requests := cacheOnlyRequests(now)
 			for _, method := range cacheOnlyMethods {
 				for _, xff := range []float64{0, 0.02, 0.5} {
 					label := fmt.Sprintf("%s xff=%v", method, xff)
@@ -477,7 +487,7 @@ func TestCacheOnlyMatchesSharedStore(t *testing.T) {
 					cache := []points.Point(nil)
 					l := NewCarbonserverListener(func(string) []points.Point { return cache })
 					l.logger, l.accessLogger = zap.NewNop(), zap.NewNop()
-					l.SetWhisperData(t.TempDir())
+					l.SetWhisperData(empty)
 					l.SetCacheGetMetricsFunc(func() []map[string]struct{} { return nil })
 					l.SetConfigRetriever(fixedConfigRetriever(t, cacheOnlySchema, method, xff))
 					l.SetMetricStore(db)
@@ -485,7 +495,7 @@ func TestCacheOnlyMatchesSharedStore(t *testing.T) {
 					// Not in the store yet: answered from the cache.
 					cache = cached
 					var cacheOnly []response
-					for _, req := range cacheOnlyRequests(now) {
+					for _, req := range requests {
 						r, err := l.fetchSingleMetric(context.Background(), name, "", int32(req.from), int32(req.until))
 						if err != nil {
 							t.Fatal(label, err)
@@ -500,7 +510,7 @@ func TestCacheOnlyMatchesSharedStore(t *testing.T) {
 					if err := db.UpdateMany(ctx, name, input); err != nil {
 						t.Fatal(err)
 					}
-					for i, req := range cacheOnlyRequests(now) {
+					for i, req := range requests {
 						want, err := l.fetchSingleMetric(context.Background(), name, "", int32(req.from), int32(req.until))
 						if err != nil {
 							t.Fatal(label, err)

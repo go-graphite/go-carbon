@@ -24,6 +24,7 @@ import (
 )
 
 func TestLegacyWhisperCompletionRefusesFallbackAndFilesystemGlob(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	path := filepath.Join(root, "unexpected.wsp")
 	w, err := whisper.Create(path, whisper.MustParseRetentionDefs("1s:1h"), whisper.Average, .5)
@@ -145,6 +146,7 @@ func TestLegacyWhisperCompletionDrainsReaders(t *testing.T) {
 // A checkpoint or new metric can still exist only in cache after all source
 // files have been converted. A store miss must preserve that read path.
 func TestLegacyWhisperCompletionPreservesCacheOnlyReads(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, IncrementalSource: root, Continuation: &whisperio.ContinuationCodec{}})
 	if err != nil {

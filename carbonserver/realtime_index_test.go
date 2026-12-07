@@ -22,8 +22,10 @@ import (
 )
 
 func TestRealtimeBurstDuringScan(t *testing.T) {
+	t.Parallel()
 	for _, workers := range []int{1, 2, 4} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			t.Parallel()
 			cachePath, root, _ := mutableSnapshotFixture(t)
 			c := cache.New()
 			l := NewCarbonserverListener(c.Get)
@@ -312,6 +314,7 @@ func TestRealtimeIndexDisabled(t *testing.T) {
 }
 
 func TestRealtimeCursorSurvivesSplitsAndPrune(t *testing.T) {
+	t.Parallel()
 	l := NewCarbonserverListener(nil)
 	l.SetWhisperData("/tmp")
 	got, want := newTrie(".wsp", 0, nil), newTrie(".wsp", 0, nil)

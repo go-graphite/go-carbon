@@ -9,6 +9,7 @@ import (
 )
 
 func TestCapacityReadLatencyWithoutPrometheus(t *testing.T) {
+	t.Parallel()
 	l := NewCarbonserverListener(nil)
 	l.SetBuckets(10)
 	l.timeBuckets = make([]uint64, 11)
@@ -21,7 +22,7 @@ func TestCapacityReadLatencyWithoutPrometheus(t *testing.T) {
 		t.Fatal("request wall time became storage pressure", count)
 	}
 	// Drive the real storage fetch path without enabling Prometheus.
-	fixture, db, _, names, _ := newRangeScreenFixture(t, 60, 1<<20)
+	fixture, db, _, names, _ := newRangeScreenFixtureWithSeries(t, 60, 1<<20, 1)
 	fixture.SetCapacityReadLatency(&reads)
 	if _, err := fixture.fetchMetricStoreSeries(context.Background(), db, names[0], rangeScreenNow-3600, rangeScreenNow); err != nil {
 		t.Fatal(err)

@@ -19,6 +19,9 @@ import (
 )
 
 func TestMetricStoreCompletedCatalogHeapBound(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires a complete on-disk catalog spanning multiple pages")
+	}
 	if isolatedCarbonserverTest(t) {
 		return
 	}

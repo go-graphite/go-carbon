@@ -25,6 +25,7 @@ import (
 // Compare actual encoded render results during startup with a complete, freshly
 // rebuilt catalog. Both missing names and cache-over-disk values must agree.
 func TestNativeStartupRenderDifferential(t *testing.T) {
+	t.Parallel()
 	const now = 1700000000
 	for _, trie := range []bool{false, true} {
 		t.Run(fmt.Sprint(trie), func(t *testing.T) {

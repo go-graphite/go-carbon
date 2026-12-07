@@ -65,7 +65,10 @@ func TestSharedReadDoesNotWaitForCommit(t *testing.T) {
 			if maintained {
 				label += "/maintained"
 			}
-			t.Run(label, func(t *testing.T) { checkReadDuringSlowSharedCommit(t, phase, maintained) })
+			t.Run(label, func(t *testing.T) {
+				t.Parallel()
+				checkReadDuringSlowSharedCommit(t, phase, maintained)
+			})
 		}
 	}
 }
@@ -89,7 +92,10 @@ func checkReadDuringSlowSharedCommit(t *testing.T, phase string, maintained bool
 	if err = w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := store.Open(destination, store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: root})
+	db, err := store.Open(destination, store.Options{
+		ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: root,
+		CacheSize: 1 << 20, MemTableSize: 1 << 20,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
