@@ -3,6 +3,7 @@ package carbon
 import (
 	"bytes"
 	"fmt"
+	"strings"
 
 	"github.com/go-graphite/go-carbon/cache"
 	"github.com/go-graphite/go-carbon/points"
@@ -43,21 +44,35 @@ func (b *captureBatch) prepare(raw []byte, sink *startupSink) error {
 	b.reset()
 	return b.decoder.Read(raw, func(name []byte, data []points.Point) { b.add(name, data, sink) })
 }
-func (b *captureBatch) prepareRecords(records []*points.Points, sink *startupSink) {
+
+// prepareRecords groups decoded records using their owned dictionary names.
+func (b *captureBatch) prepareRecords(records []points.Points, sink *startupSink) {
 	b.reset()
-	for _, p := range records {
-		b.add([]byte(p.Metric), p.Data, sink)
+	for i := range records {
+		p := &records[i]
+		b.addName(nil, p.Metric, p.Data, sink)
 	}
 }
 func (b *captureBatch) add(name []byte, data []points.Point, sink *startupSink) {
-	resolver, _ := sink.admission.(interface {
-		ResolveRecoveryMetric([]byte) cache.RecoveryMetric
-	})
+	b.addName(name, "", data, sink)
+}
+
+// addName groups points by an owned name or a borrowed byte slice.
+func (b *captureBatch) addName(name []byte, owned string, data []points.Point, sink *startupSink) {
 	tagged := bytes.IndexByte(name, ';') >= 0
+	if name == nil {
+		tagged = strings.IndexByte(owned, ';') >= 0
+	}
 	if tagged {
 		clear(b.index)
 	}
-	i, exists := b.index[string(name)]
+	var i int
+	var exists bool
+	if name == nil {
+		i, exists = b.index[owned]
+	} else {
+		i, exists = b.index[string(name)]
+	}
 	if !exists {
 		i = b.used
 		b.used++
@@ -65,17 +80,28 @@ func (b *captureBatch) add(name []byte, data []points.Point, sink *startupSink) 
 			b.groups = append(b.groups, captureGroup{})
 		}
 		g := &b.groups[i]
-		if resolver != nil {
-			g.metric = resolver.ResolveRecoveryMetric(name)
+		if resolver, ok := sink.admission.(ownedRecoveryResolver); ok && name == nil {
+			g.metric = resolver.ResolveRecoveryMetricString(owned)
 			g.name = g.metric.Name()
 			b.cost += g.metric.OverheadBytes()
 		} else {
-			if namer, ok := sink.admission.(interface{ RecoveryMetricName([]byte) string }); ok {
-				g.name = namer.RecoveryMetricName(name)
-			} else {
-				g.name = string(name)
+			if name == nil {
+				name = []byte(owned)
 			}
-			b.cost += sink.admission.RecoveryMetricBytes(name)
+			if resolver, ok := sink.admission.(recoveryResolver); ok {
+				g.metric = resolver.ResolveRecoveryMetric(name)
+				g.name = g.metric.Name()
+				b.cost += g.metric.OverheadBytes()
+			} else {
+				if owned != "" {
+					g.name = owned
+				} else if namer, ok := sink.admission.(interface{ RecoveryMetricName([]byte) string }); ok {
+					g.name = namer.RecoveryMetricName(name)
+				} else {
+					g.name = string(name)
+				}
+				b.cost += sink.admission.RecoveryMetricBytes(name)
+			}
 		}
 		if !tagged {
 			b.index[g.name] = i
@@ -107,6 +133,13 @@ func (b *captureBatch) checkCount(n int) error {
 		return fmt.Errorf("capture batch point count: got %d want %d", b.count, n)
 	}
 	return nil
+}
+
+type recoveryResolver interface {
+	ResolveRecoveryMetric([]byte) cache.RecoveryMetric
+}
+type ownedRecoveryResolver interface {
+	ResolveRecoveryMetricString(string) cache.RecoveryMetric
 }
 
 // Capture append uses a bounded owned-name memo, independent of the replay

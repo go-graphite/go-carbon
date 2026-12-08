@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime/metrics"
@@ -16,6 +17,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/handoff"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/points"
+	"github.com/go-graphite/go-carbon/receiver/socketstats"
 	"github.com/go-graphite/go-carbon/receiver/tcp"
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"
@@ -31,6 +33,7 @@ type startupShard struct {
 	requests     chan startupAppend
 	written      chan struct{}
 	pending      atomic.Int64 // queued, blocked submitters and the batch being encoded/written
+	appendDue    atomic.Int64 // monotonic deadline relative to owner.started, or zero when idle
 	err          atomic.Pointer[startupWriteError]
 	size, offset atomic.Int64
 	first        atomic.Pointer[startupSegment]
@@ -101,6 +104,9 @@ type startupInput struct {
 	journalOnly                                                         bool         // No checkpoint/legacy dump; the continuous journal precedes capture.
 	diskWritten                                                         atomic.Int64 // Physical appends only; opening older sources consumes no new disk.
 	diskSample                                                          atomic.Pointer[startupDiskSample]
+	diskWaiters                                                         atomic.Int64 // appenders currently blocked by the hard disk reserve
+	livePressure                                                        atomic.Bool  // unread live input above the receive-queue mark
+	liveQueueBytes                                                      atomic.Int64 // last sampled unread live input
 	overBudget                                                          atomic.Bool
 	file                                                                *os.File
 	path                                                                string
@@ -277,15 +283,11 @@ func (s *startupShard) fail(err error) {
 	}
 }
 
-// Replay waits only for cancellation here; memory admission governs capacity.
 func (s *startupInput) waitCapture() error {
 	return s.waitCaptureUntil(nil)
 }
 
 func (s *startupInput) waitCaptureUntil(cancel <-chan struct{}) error {
-	// Capture append queues already bound input buffering. Recovery admission
-	// bounds replay memory; pending appends are not a replay capacity signal.
-	// A global append threshold can park every reader behind one busy writer.
 	// These channels only close. Separate nonblocking receives avoid select's
 	// shared channel locks on the per-group replay path; every closed case has
 	// the same result, so there is no choice among distinct cancellation actions.
@@ -399,6 +401,7 @@ func (s *startupShard) appendLoop() {
 			continue
 		}
 		pending = append(pending[:0], first)
+		s.appendDue.Store(int64(time.Since(s.owner.started) + startupAppendLatency))
 		buf = append(buf[:0], first.data...)
 		count := first.count
 		linger.Reset(200 * time.Microsecond)
@@ -446,6 +449,11 @@ func (s *startupShard) appendLoop() {
 				var n int64
 				n, err = s.writer.AppendBinary(buf, count, func(n int64) error {
 					s.timings[captureEncode].observe(encodedAt)
+					if !s.owner.diskDanger(n) {
+						return nil
+					}
+					s.owner.diskWaiters.Add(1)
+					defer s.owner.diskWaiters.Add(-1)
 					for s.owner.diskDanger(n) {
 						s.owner.notePause()
 						select {
@@ -473,6 +481,7 @@ func (s *startupShard) appendLoop() {
 			}
 			s.fail(err)
 		}
+		s.appendDue.Store(0)
 		s.pending.Add(-int64(len(pending)))
 		for i := range pending {
 			pending[i].done <- err
@@ -836,8 +845,15 @@ func (s *startupInput) startReplay(sink *startupSink, legacy func() error) {
 	s.replayOnce.Do(func() {
 		s.replayStarted.Store(true)
 		s.sink.Store(sink)
+		watched := make(chan struct{})
+		if s.receiver != nil {
+			if addr, ok := s.receiver.Addr().(*net.TCPAddr); ok && addr != nil {
+				go s.watchReceiveQueue(func() (uint64, bool) { return socketstats.ReceiveQueueBytes(addr) }, watched)
+			}
+		}
 		go func() {
 			defer close(s.replayDone)
+			defer close(watched)
 			if err := legacy(); err != nil {
 				select {
 				case <-s.replayStop:
@@ -866,6 +882,8 @@ func (s *startupInput) startReplay(sink *startupSink, legacy func() error) {
 	})
 }
 func (s *startupShard) replay(sink *startupSink) {
+	pacer := startupReplayPacer{owner: s.owner}
+	defer pacer.close()
 	var replay *inputlog.SegmentReplay
 	var replaySegment *startupSegment
 	defer func() {
@@ -928,6 +946,9 @@ func (s *startupShard) replay(sink *startupSink) {
 			time.Sleep(time.Millisecond)
 			continue
 		}
+		if pacer.wait(s) != nil {
+			return
+		}
 		if replaySegment != seg {
 			if replay != nil {
 				replay.Close()
@@ -949,7 +970,7 @@ func (s *startupShard) replay(sink *startupSink) {
 			s.fail(err)
 			return
 		}
-		if err = s.owner.waitCapture(); err != nil {
+		if pacer.wait(s) != nil {
 			return
 		}
 		// The capture writer already groups a name's rows and separates tag
@@ -967,14 +988,16 @@ func (s *startupShard) replay(sink *startupSink) {
 			}
 		}
 
-		for !sink.admission.HasRecoveryCapacityBatch(count, cost) {
+		for {
+			if pacer.wait(s) != nil {
+				return
+			}
+			if sink.admission.HasRecoveryCapacityBatch(count, cost) {
+				break
+			}
 			s.live.Store(false)
-			select {
-			case <-s.owner.replayStop:
+			if pacer.pause(time.Millisecond) != nil {
 				return
-			case <-s.owner.stop:
-				return
-			case <-time.After(time.Millisecond):
 			}
 		}
 		// Current capture keeps the normal batching clock even if this

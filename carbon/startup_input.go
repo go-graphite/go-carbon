@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -380,17 +381,19 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 		if tail.source == nil {
 			tail.source = s.legacy.stream.NextCaptured()
 		}
-		add := func(source *cache.RecoverySource) func(*points.Points) {
-			return func(p *points.Points) {
+		add := func(source *cache.RecoverySource) func(*points.Points) bool {
+			return func(p *points.Points) bool {
 				for !core.HasRecoveryCapacityFor(p.Metric, len(p.Data)) {
 					if cancelled() {
-						return
+						return false
 					}
 					time.Sleep(time.Millisecond)
 				}
-				if !cancelled() {
-					core.AddRecoveredFrom(p, source)
+				if cancelled() {
+					return false
 				}
+				core.AddRecoveredFrom(p, source)
+				return true
 			}
 		}
 		replayLog := func() error {
@@ -449,7 +452,7 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 			tail = seg
 			return seg, nil
 		}
-		replaySegment := func(seg *startupSegment, framed bool) error {
+		replaySegment := func(seg *startupSegment, framed bool, appenders ...*startupShard) error {
 			offset := int64(0)
 			if s.resume != nil {
 				offset = s.resume.Offsets[filepath.Base(seg.path)]
@@ -477,24 +480,20 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 			var loaded int
 			var e error
 			if framed && inputlog.IsSegment(seg.file) {
-				loaded, e = s.replayInputSegment(seg, sink, offset, func(end int64, n int) { s.historyPoints.Add(int64(n)); advance(end) })
+				loaded, e = s.replayInputSegment(seg, sink, offset, func(end int64, n int) { s.historyPoints.Add(int64(n)); advance(end) }, appenders...)
 			} else if framed {
 				loaded, e = s.replayCaptureBatches(reader, seg.source, sink, func(end int64, n int) {
 					s.historyPoints.Add(int64(n))
 					advance(offset + end)
-				})
+				}, appenders...)
 			} else {
 				// Keep the reader's consumed record frontier separate from read-ahead.
 				buffer := bufio.NewReaderSize(reader, 1<<20)
-				apply := add(seg.source)
-				e = points.ReadBinary(buffer, func(p *points.Points) {
-					apply(p)
-					if !cancelled() {
-						loaded += len(p.Data)
-						pos, _ := section.Seek(0, io.SeekCurrent)
-						advance(offset + pos - int64(buffer.Buffered()))
-					}
-				})
+				consumed := func() int64 {
+					pos, _ := section.Seek(0, io.SeekCurrent)
+					return offset + pos - int64(buffer.Buffered())
+				}
+				loaded, e = replayLegacyParallel(buffer, legacyReplayWorkers(), 64<<20, consumed, add(seg.source), cancelled, advance)
 			}
 			if e != nil && !errors.Is(e, io.EOF) && !errors.Is(e, io.ErrUnexpectedEOF) {
 				return e
@@ -559,7 +558,8 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 				return prefix + ".capture-epoch-" + epoch
 			}
 			epoch := epochKey(paths[i])
-			groups := make(map[string][]*startupSegment)
+			groups := make(map[int][]*startupSegment)
+			historyShards := 1
 			for i < len(paths) && recovery.IsCaptureSegment(filepath.Base(paths[i])) && epochKey(paths[i]) == epoch {
 				seg, e := openSegment(paths[i])
 				if e != nil {
@@ -567,12 +567,22 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 				}
 				_, suffix, _ := strings.Cut(paths[i], ".capture-epoch-")
 				fields := strings.Split(suffix, ".")
-				groups[fields[1]] = append(groups[fields[1]], seg)
+				partition, _ := strconv.Atoi(fields[1]) // IsCaptureSegment verified six decimal digits.
+				groups[partition] = append(groups[partition], seg)
+				if partition < startupMaxShards {
+					for historyShards <= partition {
+						historyShards *= 2
+					}
+				}
 				i++
 			}
-			jobs := make(chan []*startupSegment, len(groups))
-			for _, segments := range groups {
-				jobs <- segments
+			type historyJob struct {
+				segments  []*startupSegment
+				appenders []*startupShard
+			}
+			jobs := make(chan historyJob, len(groups))
+			for partition, segments := range groups {
+				jobs <- historyJob{segments, s.historyAppenders(partition, historyShards)}
 			}
 			close(jobs)
 			failures := make(chan error, len(groups))
@@ -581,9 +591,9 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 			// old epochs are backlogged. Queue feedback handles transient bursts.
 			for range min(len(groups), max(1, runtime.GOMAXPROCS(0)/2)) {
 				wg.Go(func() {
-					for segments := range jobs {
-						for _, seg := range segments {
-							if e := replaySegment(seg, true); e != nil {
+					for job := range jobs {
+						for _, seg := range job.segments {
+							if e := replaySegment(seg, true, job.appenders...); e != nil {
 								failures <- e
 								break
 							}
