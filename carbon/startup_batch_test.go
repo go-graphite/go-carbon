@@ -199,7 +199,7 @@ func TestCaptureBatchCrashMidFrameStoredDifferential(t *testing.T) {
 	t.Run("inputlog", func(t *testing.T) { captureCrashMidFrame(t, true) })
 }
 func captureCrashMidFrame(t *testing.T, newFormat bool) {
-	if isolatedTestProcess(t) {
+	if isolatedCrashTestProcess(t) {
 		return
 	}
 	root := t.TempDir()

@@ -4,7 +4,6 @@ package carbon
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/cache"
+	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/handoff"
 	"github.com/go-graphite/go-carbon/internal/recovery"
 	"github.com/go-graphite/go-carbon/points"
@@ -381,7 +382,7 @@ func TestPredecessorCrashKeepsLoggedInput(t *testing.T) {
 	parallelTestMatrix(t) // Crash stages own independent stores and process globals.
 	for _, stage := range []string{"before_dump", "during_warm", "during_dump", "after_dump"} {
 		t.Run(stage, func(t *testing.T) {
-			if isolatedTestProcess(t) {
+			if isolatedCrashTestProcess(t) {
 				return
 			}
 			defer zapwriter.Test()()
@@ -470,49 +471,175 @@ func TestPredecessorCrashKeepsLoggedInput(t *testing.T) {
 	}
 }
 
+var startupCrashStages = []string{
+	"before_append", "during_append", "after_write", "after_sync", "during_replay", "after_seal",
+	"after_live", "after_pending_retirement", "direct_before_switch", "direct_during_seal",
+	"direct_after_fence", "direct_after_switch", "direct_partial_retirement",
+	"direct_full_retirement", "direct_next_epoch",
+}
+
+var startupCrashNames = []string{"handoff.metric", "tail.only"}
+
+type startupCrashAnswer struct {
+	archives []store.Archive
+	readback map[int64]float64
+}
+
+// Several crash points should produce the same answer. The torn frame has
+// only its first metric, and the next epoch adds writes after the old journal.
+func startupCrashOracleCase(stage string) string {
+	switch stage {
+	case "before_append", "during_append", "direct_next_epoch":
+		return stage
+	}
+	if strings.HasPrefix(stage, "direct_") {
+		return "direct"
+	}
+	return "legacy"
+}
+
+func startupCrashAppFixture(t *testing.T, direct bool) (string, *Config) {
+	t.Helper()
+	path, cfg := incrementalAppFixture(t)
+	// App.Start sets GOMAXPROCS process-wide. Use the same value for each
+	// concurrent recovery and for the setup apps that run before them.
+	cfg.Common.MaxCPU = runtime.GOMAXPROCS(0)
+	cfg.Whisper.OutOfOrder = true
+	if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte("[all]\npattern = .*\nretentions = 1s:2m,5s:10m,30s:1h\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if direct {
+		primeStartupDirectIndex(t, cfg)
+	}
+	return path, cfg
+}
+
+func startupCrashSeed(t *testing.T, stamp int64, direct bool) string {
+	t.Helper()
+	path, cfg := startupCrashAppFixture(t, direct)
+	root := filepath.Dir(path)
+	// A store records the identity of its incremental source. All crash
+	// copies read that source with migration paused and write to private
+	// stores, checkpoint directories and journals.
+	source := filepath.Join(t.TempDir(), "source")
+	if err := os.Rename(cfg.Whisper.DataDir, source); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Whisper.DataDir = source
+	cfg.Dump.Enabled, cfg.Dump.Path, cfg.Dump.Format = true, filepath.Join(root, "dump"), "compact"
+	if err := os.Mkdir(cfg.Dump.Path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg.InputLog.Enabled, cfg.InputLog.Path = true, filepath.Join(root, "input-log")
+	cfg.InputLog.SegmentSize = 16 << 20
+	if direct {
+		cfg.Tcp.Enabled, cfg.Tcp.Listen = true, "127.0.0.1:0"
+		cfg.Dump.StoreInputHandoff = true
+		cfg.InputLog.TruncateLag = Duration{0}
+	}
+	writeSharedConfig(t, path, cfg)
+	old := startIncrementalApp(t, path)
+	awaitHandoffSnapshot(t, old)
+	if direct {
+		convertStartupDirectIndex(t, old)
+	}
+	old.Persister.Stop()
+	old.Persister = nil
+	for _, p := range startupPoints(stamp, 0) {
+		old.Cache.Add(p)
+	}
+	if err := old.DumpStop(); err != nil {
+		t.Fatal(err)
+	}
+	old.Stop()
+	return root
+}
+
+func startupCrashOracle(t *testing.T, stamp int64, variant string) map[string]startupCrashAnswer {
+	t.Helper()
+	direct := strings.HasPrefix(variant, "direct")
+	path, cfg := startupCrashAppFixture(t, direct)
+	writeSharedConfig(t, path, cfg)
+	ref := startIncrementalApp(t, path)
+	defer ref.Stop()
+	if direct {
+		convertStartupDirectIndex(t, ref)
+	}
+	for phase := range 3 {
+		if phase == 1 && variant == "before_append" {
+			continue
+		}
+		for _, p := range startupPoints(stamp, phase) {
+			if phase == 1 && variant == "during_append" && p.Metric == "tail.only" {
+				continue
+			}
+			ref.Cache.Add(p)
+		}
+	}
+	if variant == "direct_next_epoch" {
+		for _, p := range directNextEpochPoints(stamp) {
+			ref.Cache.Add(p)
+		}
+	}
+	awaitStartupCrashDrain(t, ref)
+	answers := make(map[string]startupCrashAnswer)
+	for _, name := range startupCrashNames {
+		awaitCapture(t, func() bool { return ref.Carbonserver.MetricExists(name) })
+		answers[name] = readStartupCrashAnswer(t, ref, name, stamp)
+	}
+	return answers
+}
+
+func awaitStartupCrashDrain(t *testing.T, app *App) {
+	t.Helper()
+	awaitTestProgress(t, "crash recovery drain", func() bool {
+		return app.Cache.IsEmpty() && app.Cache.PendingOutstanding() == 0
+	}, func() any {
+		cycles := int64(0)
+		if log := app.inputLog.Load(); log != nil {
+			cycles = log.Metrics().Cycles
+		}
+		return [3]int64{app.Cache.Size(), int64(app.Cache.PendingOutstanding()), cycles}
+	})
+}
+
+func readStartupCrashAnswer(t *testing.T, app *App, name string, stamp int64) startupCrashAnswer {
+	t.Helper()
+	snapshot, err := app.MetricStore.Snapshot(t.Context(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen := app.Carbonserver.HTTPListener().Addr().String()
+	return startupCrashAnswer{snapshot.Archives, readSeries(t, listen, name, stamp-4, stamp+1)}
+}
+
 func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
-	parallelTestMatrix(t) // Crash stages own independent stores and process globals.
-	// Isolate stages individually so their store I/O can overlap within the
-	// shared process limit, including the subprocess that actually crashes.
-	for _, stage := range []string{"before_append", "during_append", "after_write", "after_sync", "during_replay", "after_seal", "after_live", "after_pending_retirement", "direct_before_switch", "direct_during_seal", "direct_after_fence", "direct_after_switch", "direct_partial_retirement", "direct_full_retirement", "direct_next_epoch"} {
+	parallelTestMatrix(t)
+	// Prepare both closed predecessor stores and the uninterrupted results
+	// once. Each stage clones its seed and opens ephemeral listener ports.
+	stamp := time.Now().Unix() - 10
+	legacy := startupCrashSeed(t, stamp, false)
+	direct := startupCrashSeed(t, stamp, true)
+	answers := make(map[string]map[string]startupCrashAnswer)
+	for _, stage := range startupCrashStages {
+		variant := startupCrashOracleCase(stage)
+		if answers[variant] == nil {
+			answers[variant] = startupCrashOracle(t, stamp, variant)
+		}
+	}
+	for _, stage := range startupCrashStages {
 		t.Run(stage, func(t *testing.T) {
-			if isolatedTestProcess(t) {
-				return
+			parallelTestMatrix(t)
+			limitCrashTest(t)
+			seed := legacy
+			if strings.HasPrefix(stage, "direct_") {
+				seed = direct
 			}
-			defer zapwriter.Test()()
-			path, cfg := incrementalAppFixture(t)
-			cfg.Dump.Enabled, cfg.Dump.Path, cfg.Dump.Format = true, t.TempDir(), "compact"
-			cfg.Whisper.OutOfOrder = true
-			if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte("[all]\npattern = .*\nretentions = 1s:2m,5s:10m,30s:1h\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			cfg.InputLog.Enabled, cfg.InputLog.Path = true, filepath.Join(t.TempDir(), "log")
-			cfg.InputLog.SegmentSize = 16 << 20
+			path, cfg := cloneStartupCrashSeed(t, seed)
 			if stage == "after_pending_retirement" {
 				cfg.Whisper.StoreSyncInterval = &Duration{time.Hour}
+				writeSharedConfig(t, path, cfg)
 			}
-			if strings.HasPrefix(stage, "direct_") {
-				cfg.Tcp.Enabled, cfg.Tcp.Listen = true, "127.0.0.1:0"
-				cfg.Dump.StoreInputHandoff = true
-				cfg.InputLog.TruncateLag = Duration{0}
-				primeStartupDirectIndex(t, cfg)
-			}
-			writeSharedConfig(t, path, cfg)
-			old := startIncrementalApp(t, path)
-			awaitHandoffSnapshot(t, old)
-			if strings.HasPrefix(stage, "direct_") {
-				convertStartupDirectIndex(t, old)
-			}
-			old.Persister.Stop()
-			old.Persister = nil
-			stamp := time.Now().Unix() - 10
-			for _, p := range startupPoints(stamp, 0) {
-				old.Cache.Add(p)
-			}
-			if err := old.DumpStop(); err != nil {
-				t.Fatal(err)
-			}
-			old.Stop()
 			raw, err := os.ReadFile(filepath.Join(cfg.Dump.Path, recovery.ManifestName))
 			if err != nil {
 				t.Fatal(err)
@@ -525,67 +652,19 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 			if err := os.WriteFile(tail, nil, 0600); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupInputCrashProcess$")
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestStartupInputCrashProcess$")
 			cmd.Env = append(os.Environ(), "HANDOFF_CRASH_STAGE="+stage, "HANDOFF_CRASH_STAMP="+strconv.FormatInt(stamp, 10), "HANDOFF_CRASH_TAIL="+tail, "HANDOFF_CRASH_CONFIG="+path)
-			var out bytes.Buffer
-			cmd.Stdout, cmd.Stderr = &out, &out
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			waited := false
-			defer func() {
-				if !waited {
-					cancel()
-					_ = cmd.Wait()
-				}
-			}()
-			// The oracle writes the same logical sequence without any restart.
-			// Its files are independent of the crash child's, so prepare it
-			// while the child is running.
-			refPath, refCfg := incrementalAppFixture(t)
-			refCfg.Whisper.OutOfOrder = true
-			if err := os.WriteFile(refCfg.Whisper.SchemasFilename, []byte("[all]\npattern = .*\nretentions = 1s:2m,5s:10m,30s:1h\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if strings.HasPrefix(stage, "direct_") {
-				primeStartupDirectIndex(t, refCfg)
-			}
-			writeSharedConfig(t, refPath, refCfg)
-			ref := startIncrementalApp(t, refPath)
-			defer ref.Stop()
-			if strings.HasPrefix(stage, "direct_") {
-				convertStartupDirectIndex(t, ref)
-			}
-			for phase := range 3 {
-				if phase == 1 && stage == "before_append" {
-					continue
-				}
-				for _, p := range startupPoints(stamp, phase) {
-					if phase == 1 && stage == "during_append" && p.Metric == "tail.only" {
-						continue
-					}
-					ref.Cache.Add(p)
-				}
-			}
-			if stage == "direct_next_epoch" {
-				for _, p := range directNextEpochPoints(stamp) {
-					ref.Cache.Add(p)
-				}
-			}
-			err = cmd.Wait()
-			waited = true
+			out, err := cmd.CombinedOutput()
 			var processExit *exec.ExitError
 			if !errors.As(err, &processExit) || processExit.ExitCode() != 99 {
-				t.Fatalf("crash child: %v\n%s", err, &out)
+				t.Fatalf("crash child: %v\n%s", err, out)
 			}
 			actual := New(path)
 			if err := actual.ParseConfig(); err != nil {
 				t.Fatal(err)
 			}
 			if err := actual.Start(); err != nil {
-				t.Fatal(err, zapwriter.TestString())
+				t.Fatal(err)
 			}
 			defer actual.Stop()
 			if strings.HasPrefix(stage, "direct_") && actual.startupInput != nil {
@@ -596,44 +675,43 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 					actual.Cache.Add(p)
 				}
 			}
-			for _, app := range []*App{actual, ref} {
-				awaitTestProgress(t, "crash recovery drain", func() bool {
-					return app.Cache.IsEmpty() && app.Cache.PendingOutstanding() == 0
-				}, func() any {
-					cycles := int64(0)
-					if log := app.inputLog.Load(); log != nil {
-						cycles = log.Metrics().Cycles
-					}
-					return [3]int64{app.Cache.Size(), int64(app.Cache.PendingOutstanding()), cycles}
-				})
-			}
-			for _, name := range []string{"handoff.metric", "tail.only"} {
-				// Store confirmation can precede asynchronous publication of a
-				// newly created name to the read index. Join that boundary before
-				// comparing HTTP readback, especially under race-suite load.
-				awaitCapture(t, func() bool {
-					return actual.Carbonserver.MetricExists(name) && ref.Carbonserver.MetricExists(name)
-				})
-				want, err := ref.MetricStore.Snapshot(context.Background(), name)
-				if err != nil {
-					t.Fatal(err)
+			awaitStartupCrashDrain(t, actual)
+			for _, name := range startupCrashNames {
+				// Confirmation can precede asynchronous read index publication.
+				awaitCapture(t, func() bool { return actual.Carbonserver.MetricExists(name) })
+				want := answers[startupCrashOracleCase(stage)][name]
+				got := readStartupCrashAnswer(t, actual, name, stamp)
+				if !reflect.DeepEqual(got.archives, want.archives) {
+					t.Fatalf("%s archives differ after %s:\ngot %+v\nwant %+v", name, stage, got.archives, want.archives)
 				}
-				got, err := actual.MetricStore.Snapshot(context.Background(), name)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !reflect.DeepEqual(got.Archives, want.Archives) {
-					t.Fatalf("%s archives differ after %s:\ngot %+v\nwant %+v", name, stage, got.Archives, want.Archives)
-				}
-				listen := actual.Carbonserver.HTTPListener().Addr().String()
-				values := readSeries(t, listen, name, stamp-4, stamp+1)
-				refValues := readSeries(t, ref.Carbonserver.HTTPListener().Addr().String(), name, stamp-4, stamp+1)
-				if !reflect.DeepEqual(values, refValues) {
-					t.Fatal("read oracle differs", values, refValues)
+				if !reflect.DeepEqual(got.readback, want.readback) {
+					t.Fatal("read oracle differs", got.readback, want.readback)
 				}
 			}
 		})
 	}
+}
+
+func cloneStartupCrashSeed(t *testing.T, seed string) (string, *Config) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "seed")
+	if err := cloneCrashFixture(seed, root); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ReadConfig(filepath.Join(root, "go-carbon.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Whisper.SchemasFilename = filepath.Join(root, filepath.Base(cfg.Whisper.SchemasFilename))
+	cfg.Whisper.StoreDir = filepath.Join(root, filepath.Base(cfg.Whisper.StoreDir))
+	cfg.Whisper.StoreMigrationControlFile = filepath.Join(root, filepath.Base(cfg.Whisper.StoreMigrationControlFile))
+	cfg.Carbonserver.FileListCache = filepath.Join(root, filepath.Base(cfg.Carbonserver.FileListCache))
+	cfg.Dump.Path = filepath.Join(root, filepath.Base(cfg.Dump.Path))
+	cfg.InputLog.Path = filepath.Join(root, filepath.Base(cfg.InputLog.Path))
+	incrementalLease(t, cfg, 2, 0)
+	path := filepath.Join(root, "go-carbon.conf")
+	writeSharedConfig(t, path, cfg)
+	return path, cfg
 }
 
 // startupReaderConn lets the real receiver consume deterministic input without

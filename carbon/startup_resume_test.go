@@ -77,10 +77,8 @@ func TestStartupResumeGracefulPartialHistoryBitExact(t *testing.T) {
 	t.Run("inputlog", func(t *testing.T) { startupResumeGracefulPartialHistory(t, true) })
 }
 func startupResumeGracefulPartialHistory(t *testing.T, newFormat bool) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, _ := captureFixture(t)
 	want := releaseCrashPoints()
 	enc, err := zstd.NewWriter(nil)
@@ -345,8 +343,7 @@ func TestStartupHistoryDurabilityCrashBitDifferential(t *testing.T) {
 	for _, stage := range []string{"before_replay", "after_replay", "after_confirm", "before_store_sync", "after_store_sync", "after_unlink", "after_directory_sync", "after_unlock", "after_prefix_advance", "snapshot_synced", "cursor_synced", "cursor_renamed", "cursor_committed"} {
 		t.Run(stage, func(t *testing.T) {
 			parallelTestMatrix(t)
-			isolatedTestSlots <- struct{}{}
-			t.Cleanup(func() { <-isolatedTestSlots })
+			limitCrashTest(t)
 			root := t.TempDir()
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -410,10 +407,8 @@ func TestStartupHistoryDurabilityCrashBitDifferential(t *testing.T) {
 }
 
 func TestStartupResumeGracefulLiveShard(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, _ := captureFixture(t)
 	core := cache.New()
 	core.SetMaxSize(2)
@@ -497,10 +492,8 @@ func TestStartupResumeSelectsCursorWithoutOriginalManifest(t *testing.T) {
 }
 
 func TestStartupResumeGracefulLegacyRecords(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, _ := captureFixture(t)
 	want := releaseCrashPoints()
 	var raw []byte
@@ -580,10 +573,8 @@ func TestStartupResumeGracefulLegacyRecords(t *testing.T) {
 }
 
 func TestStartupResumePartialJournalSnapshot(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	cfg := NewConfig()
 	cfg.InputLog.Enabled = true
 	cfg.InputLog.Path = filepath.Join(t.TempDir(), "journal")

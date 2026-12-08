@@ -50,7 +50,7 @@ func TestColdCaptureCrashProcess(t *testing.T) {
 }
 
 func TestColdStartupAdoptsCaptureBeforeStorage(t *testing.T) {
-	if isolatedTestProcess(t) {
+	if isolatedCrashTestProcess(t) {
 		return
 	}
 	defer zapwriter.Test()()
