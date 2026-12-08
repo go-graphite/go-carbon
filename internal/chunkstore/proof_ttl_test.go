@@ -151,7 +151,7 @@ func TestProofTTLContinuationNoop(t *testing.T) {
 		t.Run(fmt.Sprint(grouped), func(t *testing.T) {
 			now := time.Unix(10000, 0)
 			ttl := time.Hour
-			s, _ := openTestStore(t, t.TempDir(), Options{ExactBlocks: true, Continuation: noopTTLCodec{}, MutationProofScopeTTL: &ttl, Now: func() time.Time { return now }})
+			s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: noopTTLCodec{}, MutationProofScopeTTL: &ttl, Now: func() time.Time { return now }})
 			defer closeTestStore(t, s)
 			createTestMetric(t, s, "proof")
 			windowProof(t, s)
@@ -262,7 +262,7 @@ func TestProofTTLConcurrentSameNameBatches(t *testing.T) {
 
 func TestProofTTLDecoderAndConfiguration(t *testing.T) {
 	{
-		s := proofTestStore(t, t.TempDir())
+		s := proofTestStore(t)
 		if s.mutationProofScopeTTL != 72*time.Hour {
 			t.Fatal(s.mutationProofScopeTTL)
 		}
@@ -370,7 +370,7 @@ func TestProofTTLLegacyStampPersistsAcrossRestart(t *testing.T) {
 }
 
 func TestProofTTLCorruptMetadataFailsClosed(t *testing.T) {
-	s := proofTestStore(t, t.TempDir())
+	s := proofTestStore(t)
 	defer s.Close()
 	seedProof(t, s)
 	windowProof(t, s)

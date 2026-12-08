@@ -7,6 +7,8 @@ import (
 	"math"
 	"sync"
 	"testing"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func TestConcurrentSnapshotImportsAllocateUniqueIDs(t *testing.T) {
@@ -192,8 +194,9 @@ func TestConditionalDeleteConflictsAfterUpdateAndRecreate(t *testing.T) {
 
 func TestConcurrentReplaceSnapshotIsOneCompleteGeneration(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	s, now := openTestStore(t, dir, Options{})
+	const dir = "/store"
+	opts := Options{fs: vfs.NewMem()}
+	s, now := openTestStore(t, dir, opts)
 	name := "generation.metric"
 	a := Snapshot{Metadata: Metadata{MetricConfig: MetricConfig{Name: name, Retentions: []Retention{{Step: 60, Count: 256}}, AggregationMethod: Average}}, Archives: []Archive{{Retention: Retention{Step: 60, Count: 256}, Points: []Point{{Timestamp: int64(now - 160), Value: 11}}}}}
 	b := Snapshot{Metadata: Metadata{MetricConfig: MetricConfig{Name: name, Retentions: []Retention{{Step: 120, Count: 128}}, AggregationMethod: Sum, XFilesFactor: 0.5}}, Archives: []Archive{{Retention: Retention{Step: 120, Count: 128}, Points: []Point{{Timestamp: int64(now - 160), Value: 22}}}}}
@@ -211,7 +214,7 @@ func TestConcurrentReplaceSnapshotIsOneCompleteGeneration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	assertGenerationAfterReopen(t, s, dir, name, a, b)
+	assertGenerationAfterReopen(t, s, dir, opts, name, a, b)
 }
 
 func startGenerationReaders(s *Store, name string, a, b Snapshot) (chan struct{}, chan error, *sync.WaitGroup) {
@@ -257,7 +260,7 @@ func replaceGenerations(t *testing.T, s *Store, a, b Snapshot) {
 	}
 }
 
-func assertGenerationAfterReopen(t *testing.T, s *Store, dir, name string, a, b Snapshot) {
+func assertGenerationAfterReopen(t *testing.T, s *Store, dir string, opts Options, name string, a, b Snapshot) {
 	t.Helper()
 	if err := s.Compact(); err != nil {
 		t.Fatal(err)
@@ -265,7 +268,7 @@ func assertGenerationAfterReopen(t *testing.T, s *Store, dir, name string, a, b 
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, _ := openTestStore(t, dir, Options{})
+	reopened, _ := openTestStore(t, dir, opts)
 	defer closeTestStore(t, reopened)
 	snapshot, err := reopened.Snapshot(context.Background(), name)
 	if err != nil {

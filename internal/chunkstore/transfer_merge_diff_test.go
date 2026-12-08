@@ -305,6 +305,7 @@ func TestTransferMergeAppendMatchesRestore(t *testing.T) {
 	const names, group = 64, 16
 	for round := range rounds {
 		t.Run(fmt.Sprintf("round%d", round), func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
 			base := int64(1763000000)
 			base -= base % 3600

@@ -50,7 +50,7 @@ func proofPointBytes(t *testing.T, s *Store, name string) []byte {
 	return b.Bytes()
 }
 func TestProofReleasePartialFreshAndIdempotent(t *testing.T) {
-	s, oracle := proofTestStore(t, t.TempDir()), proofTestStore(t, t.TempDir())
+	s, oracle := proofTestStore(t), proofTestStore(t)
 	defer s.Close()
 	defer oracle.Close()
 	for _, db := range []*Store{s, oracle} {
@@ -198,9 +198,9 @@ func TestProofReleaseDrainsStagedSameNameUpdates(t *testing.T) {
 	for _, reset := range []bool{false, true} {
 		t.Run(fmt.Sprint(reset), func(t *testing.T) {
 			codec := &pausedUpdateCodec{name: "held", entered: make(chan struct{}), release: make(chan struct{})}
-			s, _ := openTestStore(t, t.TempDir(), Options{ExactBlocks: true, Continuation: codec, MetadataCacheSize: 8 << 20})
+			s, _ := openTestStore(t, "/target", Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: codec, MetadataCacheSize: 8 << 20})
 			defer closeTestStore(t, s)
-			oracle, _ := openTestStore(t, t.TempDir(), Options{ExactBlocks: true, Continuation: batchTestCodec{}, MetadataCacheSize: 8 << 20})
+			oracle, _ := openTestStore(t, "/oracle", Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: batchTestCodec{}, MetadataCacheSize: 8 << 20})
 			defer closeTestStore(t, oracle)
 			createTestMetric(t, oracle, "held")
 			if _, _, err := oracle.MutationProof(t.Context(), "held", 1, 100); err != nil {

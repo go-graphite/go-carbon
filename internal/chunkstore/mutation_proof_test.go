@@ -15,9 +15,14 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-func proofTestStore(t *testing.T, dir string) *Store {
+func proofTestStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(dir, Options{fs: noSyncFS{vfs.Default}, MemTableSize: 1 << 20, ExactBlocks: true, Now: func() time.Time { return time.Unix(10000, 0) }})
+	return openProofTestStore(t, "/proof", vfs.NewMem())
+}
+
+func openProofTestStore(t *testing.T, dir string, fs vfs.FS) *Store {
+	t.Helper()
+	s, err := Open(dir, Options{fs: fs, MemTableSize: 1 << 20, ExactBlocks: true, Now: func() time.Time { return time.Unix(10000, 0) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +47,7 @@ func seedProof(t *testing.T, s *Store) {
 	}
 }
 func TestMutationProofExactWindowAndFutureAlias(t *testing.T) {
-	s := proofTestStore(t, t.TempDir())
+	s := proofTestStore(t)
 	defer s.Close()
 	seedProof(t, s)
 	before, _ := windowProof(t, s)
@@ -63,14 +68,15 @@ func TestMutationProofExactWindowAndFutureAlias(t *testing.T) {
 }
 func TestMutationProofCleanRepeatedRestart(t *testing.T) {
 	dir := t.TempDir()
-	s := proofTestStore(t, dir)
+	fs := noSyncFS{vfs.Default}
+	s := openProofTestStore(t, dir, fs)
 	seedProof(t, s)
 	before, _ := windowProof(t, s)
 	for i := 0; i < 3; i++ {
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
 		}
-		s = proofTestStore(t, dir)
+		s = openProofTestStore(t, dir, fs)
 		after, _ := windowProof(t, s)
 		if before != after {
 			t.Fatalf("clean restart %d reopened proof (%s)", i, s.proofLineage.Reason)
@@ -79,10 +85,13 @@ func TestMutationProofCleanRepeatedRestart(t *testing.T) {
 	defer s.Close()
 }
 func TestMutationProofBrokenLineageFailsClosed(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"unclean", "missing_link", "unknown_version", "rollback", "interrupted_publish", "storage_reset", "post_seal_change"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
-			s := proofTestStore(t, dir)
+			fs := noSyncFS{vfs.Default}
+			s := openProofTestStore(t, dir, fs)
 			seedProof(t, s)
 			before, _ := windowProof(t, s)
 			old := s.proofLineage
@@ -130,7 +139,7 @@ func TestMutationProofBrokenLineageFailsClosed(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			s = proofTestStore(t, dir)
+			s = openProofTestStore(t, dir, fs)
 			if kind == "storage_reset" {
 				seedProof(t, s)
 			}
@@ -142,7 +151,7 @@ func TestMutationProofBrokenLineageFailsClosed(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, proofLineageFile), data, 0600); err != nil {
 					t.Fatal(err)
 				}
-				s = proofTestStore(t, dir)
+				s = openProofTestStore(t, dir, fs)
 			}
 			defer s.Close()
 			after, _ := windowProof(t, s)
@@ -153,7 +162,7 @@ func TestMutationProofBrokenLineageFailsClosed(t *testing.T) {
 	}
 }
 func TestMutationProofUnknownPathAndHistoryBound(t *testing.T) {
-	s := proofTestStore(t, t.TempDir())
+	s := proofTestStore(t)
 	defer s.Close()
 	seedProof(t, s)
 	before, _ := windowProof(t, s)
@@ -185,7 +194,7 @@ func TestMutationProofUnknownPathAndHistoryBound(t *testing.T) {
 }
 
 func TestMutationProofDeleteRecreateAndNonfinite(t *testing.T) {
-	s := proofTestStore(t, t.TempDir())
+	s := proofTestStore(t)
 	defer s.Close()
 	seedProof(t, s)
 	before, _ := windowProof(t, s)
@@ -211,7 +220,7 @@ func TestMutationProofDeleteRecreateAndNonfinite(t *testing.T) {
 }
 
 func TestMutationProofNewScopeAfterUnknownWrite(t *testing.T) {
-	s := proofTestStore(t, t.TempDir())
+	s := proofTestStore(t)
 	defer s.Close()
 	seedProof(t, s)
 	old, _ := windowProof(t, s)
@@ -241,7 +250,7 @@ func TestMutationProofNewScopeAfterUnknownWrite(t *testing.T) {
 func TestMutationProofDeletionReclaimsScope(t *testing.T) {
 	for _, batch := range []bool{false, true} {
 		t.Run(fmt.Sprint(batch), func(t *testing.T) {
-			s := proofTestStore(t, t.TempDir())
+			s := proofTestStore(t)
 			defer s.Close()
 			seedProof(t, s)
 			windowProof(t, s)
@@ -272,7 +281,7 @@ func TestMutationProofDeletionReclaimsScope(t *testing.T) {
 // after Until roll into that slot without moving the token. A changed slot
 // wholly inside the scope still moves it. Intersecting scopes keep both fences.
 func TestContainedMutationProofIgnoresRollupSpanningUntil(t *testing.T) {
-	s := proofTestStore(t, t.TempDir())
+	s := proofTestStore(t)
 	defer s.Close()
 	ctx := context.Background()
 	if _, err := s.Create(ctx, MetricConfig{Name: "proof", Retentions: []Retention{{Step: 10, Count: 1200}, {Step: 1000, Count: 100}}, AggregationMethod: Average}); err != nil {

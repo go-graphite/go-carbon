@@ -20,7 +20,9 @@ func TestNativeAbandonOversizedIntentThenFreshPlan(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTestStore(t, "/target", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, s)
-	request := combineTestRange(make([]string, 100000))
+	// This still encodes above the 16 MiB legacy metadata budget and
+	// spans multiple new-request ranges.
+	request := combineTestRange(make([]string, 70000))
 	for i := range request.Names {
 		request.Names[i] = fmt.Sprintf("legacy.metric.%06d", i)
 	}
@@ -121,8 +123,10 @@ func TestNativeAbandonOversizedIntentThenFreshPlan(t *testing.T) {
 }
 
 func TestNativeAbandonCrashPreservesPublishedName(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"abandon-fenced", "abandon-delete-batch", "abandon-cleaned"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
 			fs := vfs.NewStrictMem()
 			opts := Options{fs: fs, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
@@ -166,15 +170,18 @@ func TestNativeAbandonCrashPreservesPublishedName(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Make enough hidden keys to require several bounded WAL batches.
+			// Span the 1 MiB deletion limit with longer hidden keys so
+			// recovery has to resume part way through the range.
+			const hiddenKeys = 2400
 			intent, err := s.readNativeCombineIntent(id)
 			if err != nil {
 				t.Fatal(err)
 			}
 			hidden := chunkPrefix(10000000, 1)
 			b := s.db.NewBatch()
-			for i := 0; i < 60000; i++ {
-				key := binary.BigEndian.AppendUint32(bytes.Clone(hidden), uint32(i))
+			key := append(bytes.Clone(hidden), make([]byte, 512)...)
+			for i := range hiddenKeys {
+				binary.BigEndian.PutUint32(key[len(key)-4:], uint32(i))
 				if err := b.Set(key, []byte("v"), nil); err != nil {
 					t.Fatal(err)
 				}
@@ -206,7 +213,7 @@ func TestNativeAbandonCrashPreservesPublishedName(t *testing.T) {
 				t.Fatal("cleanup resumed publication", err)
 			}
 			out, err := s.AbandonNativeCombine(ctx, id)
-			if err != nil || out.State != "abandoned" || out.DeletedKeys < 60000 || out.PublishedNames != 1 {
+			if err != nil || out.State != "abandoned" || out.DeletedKeys < hiddenKeys || out.PublishedNames != 1 {
 				t.Fatal(out, err)
 			}
 			after, err := s.Snapshot(ctx, names[0])
@@ -217,7 +224,8 @@ func TestNativeAbandonCrashPreservesPublishedName(t *testing.T) {
 			if afterMeta.ID != published.ID || !bytes.Equal(mustJSON(t, before), mustJSON(t, after)) {
 				t.Fatal("published history changed")
 			}
-			if _, c, err := s.db.Get(binary.BigEndian.AppendUint32(bytes.Clone(hidden), 0)); !errors.Is(err, pebble.ErrNotFound) {
+			binary.BigEndian.PutUint32(key[len(key)-4:], 0)
+			if _, c, err := s.db.Get(key); !errors.Is(err, pebble.ErrNotFound) {
 				if c != nil {
 					_ = c.Close()
 				}

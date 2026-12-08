@@ -25,20 +25,22 @@ func TestNativeTablesBoundLargeSyntheticRange(t *testing.T) {
 	}
 	defer tables.close()
 	defer s.fs.RemoveAll(tables.directory)
-	value := make([]byte, 1024)
-	// Reuse input memory while streaming 128 MiB through real SST writers.
+	// Keep the full 128 MiB stream and its table rotations, using one
+	// value per 4 KiB block to spend less time on per-record setup.
+	const streamBytes = 128 << 20
+	value := make([]byte, 4<<10)
 	for i := range value {
 		value[i] = byte(i*31 + i/7)
 	}
 	runtime.GC()
 	var before, peak runtime.MemStats
 	runtime.ReadMemStats(&before)
-	for i := 0; i < 128*1024; i++ {
+	for i := 0; i < streamBytes/len(value); i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
 		if err := tables.add(context.Background(), Metadata{ID: 1, Generation: 1}, RelayoutKV{key, value}); err != nil {
 			t.Fatal(err)
 		}
-		if i%8192 == 0 {
+		if i%(nativeTableBytes/len(value)) == 0 || i == streamBytes/len(value)-1 {
 			runtime.GC()
 			var mem runtime.MemStats
 			runtime.ReadMemStats(&mem)
@@ -69,7 +71,7 @@ func TestNativeTablesBoundLargeSyntheticRange(t *testing.T) {
 }
 
 func TestNativeTablesRejectMetadataBeforeOpeningAnotherFile(t *testing.T) {
-	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{vfs.Default}})
+	s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem()})
 	defer closeTestStore(t, s)
 	tables, err := s.newNativeTables(strings.Repeat("e", 64), 1)
 	if err != nil {
@@ -139,7 +141,7 @@ func TestNativeBucketReadersAndWritersBoundDeepHistory(t *testing.T) {
 }
 
 func TestNativeStageCancellationBetweenBatches(t *testing.T) {
-	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, s)
 	tables, err := s.newNativeTables(strings.Repeat("c", 64), 1)
 	if err != nil {
@@ -242,9 +244,9 @@ func TestNativeCancellationWhileWaitingForAdmissionOrReceipt(t *testing.T) {
 }
 
 func TestNativeOldOversizedRangeIsRejectedWithoutReading(t *testing.T) {
-	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, s)
-	names := make([]string, 10000)
+	names := make([]string, NativeMaxRangeNames+1)
 	for i := range names {
 		names[i] = fmt.Sprintf("old.%05d", i)
 	}
@@ -258,9 +260,11 @@ func TestNativeOldOversizedRangeIsRejectedWithoutReading(t *testing.T) {
 }
 
 func TestNativeLegacyReadyRangeUsesMetadataBudget(t *testing.T) {
-	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{noSyncFS{vfs.Default}}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, s)
-	names := make([]string, 100000)
+	// A ready legacy request crosses today's name limit while its ordinal
+	// metadata fits. The oversized values below still cross the byte limit.
+	names := make([]string, NativeMaxRangeNames+1)
 	for i := range names {
 		names[i] = fmt.Sprintf("legacy.%06d", i)
 	}
@@ -290,7 +294,7 @@ func TestNativeLegacyReadyRangeUsesMetadataBudget(t *testing.T) {
 	if err != nil || !ready || got.Identity != id || got.DeferredCount != len(names) {
 		t.Fatal("legacy identity did not resume", ready, got.Count, err)
 	}
-	if peak.HeapAlloc > before.HeapAlloc+128<<20 {
+	if peak.HeapAlloc > before.HeapAlloc+16<<20 {
 		t.Fatal("legacy ordinal metadata exceeded fixed heap budget", peak.HeapAlloc-before.HeapAlloc)
 	}
 	// Legacy intent values are checked before JSON decoding, even when the
@@ -343,16 +347,16 @@ func TestNativeRetirementCommitsBoundedDeletesAndResumes(t *testing.T) {
 	defer closeTestStore(t, s)
 	old := createTestMetric(t, s, "retired")
 	other := createTestMetric(t, s, "live")
-	var last []byte
-	for batch := 0; batch < 100; batch++ {
+	// The production batch limit is in bytes. Longer keys still drive
+	// at least ten delete commits with fewer records to seed and scan.
+	last := append(chunkPrefix(old.ID, old.Generation), make([]byte, 1024)...)
+	for batch := range 11 {
 		b := s.db.NewBatch()
-		for i := 0; i < 1000; i++ {
-			key := append(chunkPrefix(old.ID, old.Generation), make([]byte, 100)...)
-			binary.BigEndian.PutUint32(key[len(key)-4:], uint32(batch*1000+i))
-			if err := b.Set(key, []byte("history"), nil); err != nil {
+		for i := range 1000 {
+			binary.BigEndian.PutUint32(last[len(last)-4:], uint32(batch*1000+i))
+			if err := b.Set(last, []byte("history"), nil); err != nil {
 				t.Fatal(err)
 			}
-			last = key
 		}
 		if err := b.Commit(pebble.NoSync); err != nil {
 			t.Fatal(err)

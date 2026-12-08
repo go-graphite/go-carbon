@@ -14,6 +14,7 @@ import (
 // Native copying must preserve independently authoritative archive values for
 // every aggregation policy, rather than recomputing coarse values from fine.
 func TestNativeWindowHistoricalRetentionDifferential(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	clock := func() time.Time { return time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC) }
 	const day = 86400

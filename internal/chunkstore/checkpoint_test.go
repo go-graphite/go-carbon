@@ -27,8 +27,9 @@ func TestCheckpointHardLinksAndIncludesWAL(t *testing.T) {
 	t.Parallel()
 	for _, separate := range []bool{false, true} {
 		t.Run(map[bool]string{false: "local-wal", true: "separate-wal"}[separate], func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
-			opts := Options{ExactBlocks: true, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20}
+			opts := Options{fs: noSyncFS{vfs.Default}, ExactBlocks: true, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20}
 			if separate {
 				opts.WALDir = filepath.Join(root, "wal")
 				if err := os.Mkdir(opts.WALDir, 0700); err != nil {

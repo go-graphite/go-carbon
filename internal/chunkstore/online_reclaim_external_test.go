@@ -4,13 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-
+	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,9 +22,9 @@ import (
 // Exercise the real continuation codec and render path, with a second store
 // receiving exactly the same ordered writes, creations and deletions.
 func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
-	controlDir := t.TempDir()
 	now := time.Unix(100000, 0)
 	opts := func() store.Options {
 		return store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, TimeBuckets: true, Now: func() time.Time { return now }, CacheSize: 4 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
@@ -38,20 +37,27 @@ func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
 		return s
 	}
 	s := open(dir)
-	control := open(controlDir)
+	control, e := store.Open("/control", opts().WithFS(vfs.NewMem()))
+	if e != nil {
+		t.Fatal(e)
+	}
 	defer control.Close()
 	config := func(name string) store.MetricConfig {
 		return store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: 1, Count: 3600}}, AggregationMethod: store.Average}
 	}
 	var names []string
 	var orphanIDs []uint64
-	for i := 0; i < 320; i++ {
+	// Keep live IDs on both sides of 8 MiB of physical orphan values.
+	// The hole still crosses the initial 32-ID and resumed 16-ID step limits.
+	const liveEdge, orphans = 16, 128
+	const metrics = 2*liveEdge + orphans
+	for i := range metrics {
 		name := fmt.Sprintf("seed.%03d", i)
 		m, e := s.Create(ctx, config(name))
 		if e != nil {
 			t.Fatal(e)
 		}
-		if i >= 32 && i < 288 {
+		if i >= liveEdge && i < liveEdge+orphans {
 			orphanIDs = append(orphanIDs, m.ID)
 			continue
 		}
@@ -75,7 +81,7 @@ func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
 		}
 	}()
 	before := s.Stats().DiskBytes
-	opt := store.OnlineReclaimOptions{UnreferencedOptions: store.UnreferencedOptions{From: 1, Below: 320, MinRunIDs: 4, Apply: true}, MaxIDs: 32, MaxBytes: 4 << 20, BytesPerSecond: 1 << 40, L0Threshold: 100}
+	opt := store.OnlineReclaimOptions{UnreferencedOptions: store.UnreferencedOptions{From: 1, Below: metrics, MinRunIDs: 4, Apply: true}, MaxIDs: 32, MaxBytes: 4 << 20, BytesPerSecond: 1 << 40, L0Threshold: 100}
 	st, e := s.StartOnlineReclaim(ctx, opt)
 	if e != nil {
 		t.Fatal(e)
@@ -120,79 +126,65 @@ func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
 		err = json.NewDecoder(resp.Body).Decode(&status)
 		return status, err
 	}
-	var writes, reads atomic.Uint64
-	done := make(chan struct{})
-	errs := make(chan error, 2)
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for n := 0; ; n++ {
-			select {
-			case <-done:
-				if n >= 100 {
-					return
-				}
-			default:
-			}
+	// Spread bounded traffic across the resumed sweep. Each wave runs
+	// alongside a request and finishes before the next request can advance.
+	const trafficSteps, operationsPerStep = 5, 20
+	update := func(first int) error {
+		for n := first; n < first+operationsPerStep; n++ {
 			name := names[n%len(names)]
 			points := []store.Point{{Timestamp: 99902 + int64(n%90), Value: math.Float64frombits(0x3ff0000000000000 + uint64(n))}}
 			for _, db := range []*store.Store{s, control} {
 				if err := db.UpdateMany(ctx, name, points); err != nil {
-					errs <- err
-					return
+					return err
 				}
 			}
 			if n%10 == 0 {
 				name = fmt.Sprintf("new.%d", n)
 				for _, db := range []*store.Store{s, control} {
 					if _, err := db.Create(ctx, config(name)); err != nil {
-						errs <- err
-						return
+						return err
 					}
 					if err := db.UpdateMany(ctx, name, points); err != nil {
-						errs <- err
-						return
+						return err
 					}
 				}
 				if n%20 == 0 {
 					for _, db := range []*store.Store{s, control} {
 						if err := db.Delete(ctx, name); err != nil {
-							errs <- err
-							return
+							return err
 						}
 					}
 				}
 			}
-			writes.Add(1)
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		for n := 0; ; n++ {
-			select {
-			case <-done:
-				return
-			default:
-			}
+		return nil
+	}
+	read := func(first int) error {
+		for n := first; n < first+operationsPerStep; n++ {
 			if _, err := s.Fetch(ctx, names[n%len(names)], 99800, 100000); err != nil {
-				errs <- err
-				return
+				return err
 			}
-			reads.Add(1)
 		}
-	}()
+		return nil
+	}
+	trafficCompleted := 0
 	for steps := 0; st.State != "done" && steps < 1000; steps++ {
+		var wg sync.WaitGroup
+		var writeErr, readErr error
+		if steps < trafficSteps {
+			first := steps * operationsPerStep
+			wg.Go(func() { writeErr = update(first) })
+			wg.Go(func() { readErr = read(first) })
+			trafficCompleted += operationsPerStep
+		}
 		st, e = stepHTTP()
+		wg.Wait()
+		if err := errors.Join(writeErr, readErr); err != nil {
+			t.Fatal(err)
+		}
 		if e != nil {
 			break
 		}
-	}
-	close(done)
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Error(err)
 	}
 	if e != nil || st.State != "done" {
 		t.Fatalf("sweep: %+v %v", st, e)
@@ -200,8 +192,8 @@ func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
 	if st.Options.BytesPerSecond != 0 {
 		t.Fatal("oracle was paced")
 	}
-	if writes.Load() == 0 || reads.Load() == 0 {
-		t.Fatal("no concurrent traffic")
+	if trafficCompleted != trafficSteps*operationsPerStep {
+		t.Fatalf("incomplete concurrent traffic: %d writes and reads", trafficCompleted)
 	}
 	// Include every surviving new name, not just the original live names.
 	listed, e := control.List(ctx, "")
@@ -252,5 +244,5 @@ func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
 	if st.EstimatedBytes != 0 {
 		t.Fatalf("orphan bytes remain: %+v", st)
 	}
-	t.Logf("BIT_IDENTICAL names=%d writes=%d renders=%d disk_before=%d disk_after=%d space_back=%.2f%%", len(listed), writes.Load(), reads.Load(), before, after, 100*(1-float64(after)/float64(before)))
+	t.Logf("BIT_IDENTICAL names=%d writes=%d renders=%d disk_before=%d disk_after=%d space_back=%.2f%%", len(listed), trafficCompleted, trafficCompleted, before, after, 100*(1-float64(after)/float64(before)))
 }
