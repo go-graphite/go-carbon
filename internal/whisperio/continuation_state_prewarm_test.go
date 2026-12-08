@@ -589,11 +589,12 @@ func BenchmarkPrewarmStateDecode(b *testing.B) {
 // A clean v2 checkpoint restores the same continuation names/manifests/headers
 // as a live cache under its authoritative fence, without revision validation.
 func TestMetadataCheckpointContinuation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	now := time.Unix(1790000000, 0)
 	opts := store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, TimeBuckets: true, MetadataCacheSize: 4 << 20, MetadataCacheCheckpoint: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour, Now: func() time.Time { return now }}
-	db, err := store.Open(dir, opts)
+	db, err := openMemoryTestStore(t, dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +610,7 @@ func TestMetadataCheckpointContinuation(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = store.Open(dir, opts)
+	db, err = openMemoryTestStore(t, dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}

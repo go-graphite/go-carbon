@@ -141,6 +141,7 @@ func tailRelayout(t *testing.T, db *store.Store, path string, opts *store.Option
 	return db
 }
 func TestColdPackTailsOracle(t *testing.T) {
+	t.Parallel()
 	for _, direct := range []bool{false, true} {
 		t.Run(fmt.Sprint(direct), func(t *testing.T) {
 			ctx := context.Background()
@@ -279,6 +280,7 @@ func TestColdPackTailsOracle(t *testing.T) {
 	}
 }
 func TestColdPackTailsProtectBufferedHead(t *testing.T) {
+	t.Parallel()
 	for _, bucketed := range []bool{false, true} {
 		t.Run(fmt.Sprint(bucketed), func(t *testing.T) {
 			now := time.Unix(1793700000, 0)
@@ -357,6 +359,7 @@ func TestColdPackTailsProtectBufferedHead(t *testing.T) {
 }
 
 func TestColdPackTailsWindowAndShortRange(t *testing.T) {
+	t.Parallel()
 	for _, age := range []time.Duration{0, 24 * time.Hour, 24*time.Hour + time.Minute} {
 		t.Run(age.String(), func(t *testing.T) {
 			now := time.Unix(1793700000, 0)

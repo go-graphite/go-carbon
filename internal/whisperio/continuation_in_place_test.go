@@ -2,16 +2,13 @@ package whisperio
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -34,9 +31,13 @@ func inPlaceScenarios(short bool) []oracleScenario {
 	return out
 }
 
-// inPlaceBatches is runOracleScenario's stream: history up to start, a day of
+// inPlaceBatches is runOracleScenario's stream: history up to start, a span of
 // the emitter, and a future point in the fourth batch that seeds a replay.
 func inPlaceBatches(sc oracleScenario, seed int64) (at []int, batches [][]store.Point) {
+	return inPlaceBatchesFor(sc, seed, 24*3600)
+}
+
+func inPlaceBatchesFor(sc oracleScenario, seed int64, duration int) (at []int, batches [][]store.Point) {
 	start := 1_700_000_000
 	step := sc.rets[0].Step
 	history := min(step*sc.rets[0].Count+2*step, 35*86400)
@@ -52,7 +53,7 @@ func inPlaceBatches(sc oracleScenario, seed int64) (at []int, batches [][]store.
 		}
 		at, batches = append(at, min(ts+chunk, start)), append(batches, pts)
 	}
-	flushAt, stream := sc.e.batches(rand.New(rand.NewSource(seed)), start)
+	flushAt, stream := sc.e.batchesFor(rand.New(rand.NewSource(seed)), start, duration)
 	for i, b := range stream {
 		if i == 3 {
 			b = append(b, store.Point{Timestamp: int64(flushAt[i] + 30), Value: 5})
@@ -102,273 +103,187 @@ func TestInPlaceMatchesRewriteV7EarlyGroup1(t *testing.T) {
 	testInPlaceMatchesRewrite(t, true, true, 1)
 }
 
-const inPlaceResultFile = "GO_CARBON_INPLACE_RESULT_FILE"
+// A group shares one process so its assertions own the codec switches and
+// Whisper counters without starting a new Go runtime for each scenario.
+const inPlaceChild = "GO_CARBON_TEST_INPLACE_CHILD"
 
-type inPlaceCaseResult struct{ Updates, Rollups, Merges, Folds, Closer, Replays int }
+var inPlaceGroupSlots = make(chan struct{}, 4)
 
-// Each process owns the package hooks and counters. Its matrix owner still
-// checks every case's combined path coverage after collecting the results.
-func runInPlaceProcess(t *testing.T) *inPlaceCaseResult {
-	t.Helper()
-	if os.Getenv(inPlaceResultFile) != "" || testing.CoverMode() != "" {
-		return nil
-	}
-	resultFile := filepath.Join(t.TempDir(), "result.json")
-	parts := strings.Split(t.Name(), "/")
-	for i := range parts {
-		parts[i] = "^" + regexp.QuoteMeta(parts[i]) + "$"
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	args := []string{"-test.run=" + strings.Join(parts, "/"), "-test.count=1", "-test.timeout=55s", "-test.v",
-		fmt.Sprintf("-test.short=%v", testing.Short())}
-	cmd := exec.CommandContext(ctx, os.Args[0], args...)
-	// Cleanup closes both stores before exit; each child needs no extra
-	// race-detector exit delay after its test has finished.
-	cmd.Env = append(os.Environ(), inPlaceResultFile+"="+resultFile,
-		"GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("in-place case: %v\n%s", err, output)
-	}
-	if testing.Verbose() {
-		t.Logf("%s", output)
-	}
-	data, err := os.ReadFile(resultFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var result inPlaceCaseResult
-	if err := json.Unmarshal(data, &result); err != nil {
-		t.Fatal(err)
-	}
-	return &result
-}
-
-// All matrices share the process limit; each subprocess owns its mutable hooks.
-var inPlaceProcessSlots = make(chan struct{}, 4)
-
-func testInPlaceMatchesRewrite(t *testing.T, selectedBuckets, selectedEarly bool, selectedGroup int) {
-	if testing.CoverMode() == "" {
+func testInPlaceMatchesRewrite(t *testing.T, buckets, early bool, group int) {
+	if os.Getenv(inPlaceChild) != t.Name() && testing.CoverMode() == "" {
 		t.Parallel()
-	} // Each case owns its hooks in a subprocess.
-	var updateMu sync.Mutex
-	// Bound simultaneous instrumented runtimes; each case owns two stores.
-	slots := inPlaceProcessSlots
-	for _, mode := range []struct{ buckets, early bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
-		if mode.buckets != selectedBuckets || mode.early != selectedEarly {
-			continue
+		inPlaceGroupSlots <- struct{}{}
+		defer func() { <-inPlaceGroupSlots }()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$",
+			fmt.Sprintf("-test.short=%v", testing.Short()))
+		cmd.Env = append(os.Environ(), inPlaceChild+"="+t.Name(),
+			"GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("in-place group: %v\n%s", err, out)
 		}
-		buckets := mode.buckets
-		t.Run(fmt.Sprintf("v7=%v/early-folds=%v", buckets, mode.early), func(t *testing.T) {
-			t.Parallel()
-			for group := 0; group < 2; group++ {
-				if group != selectedGroup {
-					continue
-				}
-				t.Run(fmt.Sprintf("group=%d", group), func(t *testing.T) {
-					t.Parallel()
-
-					replaysBefore := whisper.OverlapUpdates(whisper.OverlapSidecarSlot)
-					var updates, rollups, merges, folds, closer, replays int
-					results := make([]inPlaceCaseResult, len(inPlaceScenarios(testing.Short())))
-					t.Run("scenarios", func(t *testing.T) {
-						var cases sync.WaitGroup
-						defer cases.Wait()
-						for i, sc := range inPlaceScenarios(testing.Short()) {
-							if i%2 != group {
-								continue
-							}
-							cases.Add(1)
-							go func() {
-								defer cases.Done()
-								slots <- struct{}{}
-								defer func() { <-slots }()
-								t.Run(fmt.Sprintf("scenario=%02d", i), func(t *testing.T) {
-									if result := runInPlaceProcess(t); result != nil {
-										results[i] = *result
-										return
-									}
-
-									caseReplaysBefore := whisper.OverlapUpdates(whisper.OverlapSidecarSlot)
-									clockNow := 1_700_000_000
-									open := func() *store.Store {
-										db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, TimeBuckets: buckets, Continuation: &ContinuationCodec{ReuseBlockKeys: true},
-											Now: func() time.Time { return time.Unix(int64(clockNow), 0) }, SyncInterval: time.Hour, CacheSize: 64 << 20, MemTableSize: 16 << 20})
-										if err != nil {
-											t.Fatal(err)
-										}
-										t.Cleanup(func() { db.Close(); db = nil })
-										return db
-									}
-									inPlace, rewrite := open(), open()
-									var updates, rollups, merges, folds, closer int
-
-									name := fmt.Sprintf("inplace.%d", i)
-									for _, db := range []*store.Store{inPlace, rewrite} {
-										if _, err := db.Create(context.Background(), store.MetricConfig{Name: name, Retentions: sc.rets, AggregationMethod: sc.method, XFilesFactor: sc.xff}); err != nil {
-											t.Fatal(err)
-										}
-									}
-									rngs := []*rand.Rand{rand.New(rand.NewSource(int64(i))), rand.New(rand.NewSource(int64(i)))}
-									at, batches := inPlaceBatches(sc, int64(i))
-									classic := newClassicFile(t, sc)
-									for u, b := range batches {
-										clockNow = at[u]
-										for k, db := range []*store.Store{inPlace, rewrite} {
-											func() {
-												updateMu.Lock()
-												defer updateMu.Unlock()
-												defer func(v bool) { inPlaceRollupPatches = v }(inPlaceRollupPatches)
-												defer func(v bool) { earlySidecarFolds = v }(earlySidecarFolds)
-
-												inPlaceRollupPatches = k == 0
-												earlySidecarFolds = mode.early
-												rng := rngs[k]
-												r, m, f := whisper.RollupCorrections(whisper.InPlaced), whisper.SidecarSlotMerges(whisper.InPlaced), whisper.SidecarFolds(whisper.InPlaced)
-												maintenance := store.ContinuationMaintenance{MinBytes: 65536, MaxPointAge: 5 * time.Minute, RetentionMargin: time.Minute, Allow: func() bool { return rng.Intn(4) == 0 }}
-												if err := db.UpdateManyMaintained(context.Background(), name, b, maintenance); err != nil {
-													t.Fatalf("%s update %d (in place %v): %v", name, u, k == 0, err)
-												}
-												if k == 0 {
-													rollups += int(whisper.RollupCorrections(whisper.InPlaced) - r)
-													merges += int(whisper.SidecarSlotMerges(whisper.InPlaced) - m)
-													folds += int(whisper.SidecarFolds(whisper.InPlaced) - f)
-												} else if whisper.RollupCorrections(whisper.InPlaced) != r || whisper.SidecarSlotMerges(whisper.InPlaced) != m || whisper.SidecarFolds(whisper.InPlaced) != f {
-													t.Fatalf("%s update %d: the rewriting store patched in place", name, u)
-												}
-											}()
-										}
-										updates++
-										classic.update(at[u], b)
-										for _, r := range sc.rets {
-											from := clockNow - r.Step*r.Count + r.Step
-											got, err := inPlace.Fetch(context.Background(), name, from, clockNow)
-											if err != nil {
-												t.Fatal(err)
-											}
-											want, err := rewrite.Fetch(context.Background(), name, from, clockNow)
-											if err != nil {
-												t.Fatal(err)
-											}
-											if sameSeries(got, want) {
-												continue
-											}
-											series := classic.series(from)
-											ref := series.Values()
-											if got.FromTime != want.FromTime || got.Step != want.Step || len(got.Values) != len(want.Values) || len(ref) != len(got.Values) || series.FromTime() != got.FromTime {
-												t.Fatalf("%s (%s) update %d step %d: in-place fetch shape differs", name, sc.schema, u, r.Step)
-											}
-											for j := range got.Values {
-												x, y, c := got.Values[j], want.Values[j], ref[j]
-												if sameValue(x, y) {
-													continue
-												}
-												if !sameValue(x, c) {
-													t.Fatalf("%s (%s) update %d step %d slot %d: in place %v, rewrite %v, classic %v", name, sc.schema, u, r.Step, got.FromTime+j*got.Step, x, y, c)
-												}
-												closer++
-											}
-										}
-									}
-									if closer > 0 {
-										t.Logf("%s (%s): %d slots differ from the rewrite, all matching classic whisper", name, sc.schema, closer)
-									}
-									a, err := inPlace.Snapshot(context.Background(), name)
-									if err != nil {
-										t.Fatal(err)
-									}
-									b, err := rewrite.Snapshot(context.Background(), name)
-									if err != nil {
-										t.Fatal(err)
-									}
-									// Block boundaries differ between the two, so the ring can recycle
-									// different blocks: physical points past an archive's retention,
-									// which no read serves, may differ. Within retention a point may
-									// differ only where it matches classic whisper.
-									ra, rb := retained(a.Archives, clockNow), retained(b.Archives, clockNow)
-									for ai := range ra {
-										r := sc.rets[ai]
-										from := clockNow - r.Step*r.Count + r.Step
-										ref := map[int64]float64{}
-										series := classic.series(from)
-										for j, v := range series.Values() {
-											ref[int64(series.FromTime()+j*series.Step())] = v
-										}
-										pa, pb := map[int64]float64{}, map[int64]float64{}
-										for _, p := range ra[ai].Points {
-											pa[p.Timestamp] = p.Value
-										}
-										for _, p := range rb[ai].Points {
-											pb[p.Timestamp] = p.Value
-										}
-										for ts := range pb {
-											if _, ok := pa[ts]; !ok {
-												pa[ts] = math.NaN()
-											}
-										}
-										for ts, x := range pa {
-											y, ok := pb[ts]
-											if !ok {
-												y = math.NaN()
-											}
-											if sameValue(x, y) {
-												continue
-											}
-											c, ok := ref[ts]
-											if !ok {
-												c = math.NaN()
-											}
-											if !sameValue(x, c) {
-												t.Fatalf("%s (%s): snapshot archive %d at %d: in place %v, rewrite %v, classic %v", name, sc.schema, ai, ts, x, y, c)
-											}
-										}
-									}
-
-									results[i] = inPlaceCaseResult{updates, rollups, merges, folds, closer, int(whisper.OverlapUpdates(whisper.OverlapSidecarSlot) - caseReplaysBefore)}
-									if path := os.Getenv(inPlaceResultFile); path != "" {
-										data, err := json.Marshal(results[i])
-										if err != nil {
-											t.Fatal(err)
-										}
-										if err := os.WriteFile(path, data, 0600); err != nil {
-											t.Fatal(err)
-										}
-									}
-								})
-							}()
-						}
-					})
-					for _, r := range results {
-						updates += r.Updates
-						rollups += r.Rollups
-						merges += r.Merges
-						folds += r.Folds
-						closer += r.Closer
-						replays += r.Replays
-					}
-					// The owner checks the combined results; a child only supplies its case.
-					if os.Getenv(inPlaceResultFile) != "" {
-						for _, k := range whisper.InPlaceResults() {
-							t.Logf("results %s: rollups %d, sidecar merges %d, sidecar folds %d", k, whisper.RollupCorrections(k), whisper.SidecarSlotMerges(k), whisper.SidecarFolds(k))
-						}
-						return
-					}
-					if testing.CoverMode() != "" {
-						replays = int(whisper.OverlapUpdates(whisper.OverlapSidecarSlot) - replaysBefore)
-					}
-					// Early folds remove small sidecars before they collide, so each
-					// mode must exercise its own path.
-					if rollups == 0 || !mode.early && merges == 0 || mode.early && folds == 0 {
-						t.Fatalf("in-place paths not exercised: %d rollup corrections, %d sidecar merges, %d early sidecar folds", rollups, merges, folds)
-					}
-					t.Logf("early in-place sidecar folds: %d", folds)
-					t.Logf("%d updates; %d slots differ from the rewrite, all matching classic; in place: %d rollup corrections, %d sidecar merges; %d sidecar_slot replays left", updates, closer, rollups, merges, replays)
-
-				})
-			}
-		})
+		return
 	}
+	t.Run(fmt.Sprintf("v7=%v/early-folds=%v", buckets, early), func(t *testing.T) {
+		t.Run(fmt.Sprintf("group=%d", group), func(t *testing.T) {
+			replaysBefore := whisper.OverlapUpdates(whisper.OverlapSidecarSlot)
+			var totalUpdates, totalRollups, totalMerges, totalFolds, totalCloser int
+			t.Run("scenarios", func(t *testing.T) {
+				for i, sc := range inPlaceScenarios(testing.Short()) {
+					if i%2 != group {
+						continue
+					}
+					t.Run(fmt.Sprintf("scenario=%02d", i), func(t *testing.T) {
+						clockNow := 1_700_000_000
+						open := func() *store.Store {
+							db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, TimeBuckets: buckets, Continuation: &ContinuationCodec{ReuseBlockKeys: true},
+								Now: func() time.Time { return time.Unix(int64(clockNow), 0) }, SyncInterval: time.Hour, CacheSize: 64 << 20, MemTableSize: 16 << 20})
+							if err != nil {
+								t.Fatal(err)
+							}
+							t.Cleanup(func() { db.Close(); db = nil })
+							return db
+						}
+						inPlace, rewrite := open(), open()
+						var updates, rollups, merges, folds, closer int
+
+						name := fmt.Sprintf("inplace.%d", i)
+						for _, db := range []*store.Store{inPlace, rewrite} {
+							if _, err := db.Create(context.Background(), store.MetricConfig{Name: name, Retentions: sc.rets, AggregationMethod: sc.method, XFilesFactor: sc.xff}); err != nil {
+								t.Fatal(err)
+							}
+						}
+						rngs := []*rand.Rand{rand.New(rand.NewSource(int64(i))), rand.New(rand.NewSource(int64(i)))}
+						at, batches := inPlaceBatchesFor(sc, int64(i), oracleReplayDuration)
+						classic := newClassicFile(t, sc)
+						for u, b := range batches {
+							clockNow = at[u]
+							for k, db := range []*store.Store{inPlace, rewrite} {
+								func() {
+									defer func(v bool) { inPlaceRollupPatches = v }(inPlaceRollupPatches)
+									defer func(v bool) { earlySidecarFolds = v }(earlySidecarFolds)
+
+									inPlaceRollupPatches = k == 0
+									earlySidecarFolds = early
+									rng := rngs[k]
+									r, m, f := whisper.RollupCorrections(whisper.InPlaced), whisper.SidecarSlotMerges(whisper.InPlaced), whisper.SidecarFolds(whisper.InPlaced)
+									maintenance := store.ContinuationMaintenance{MinBytes: 65536, MaxPointAge: 5 * time.Minute, RetentionMargin: time.Minute, Allow: func() bool { return rng.Intn(4) == 0 }}
+									if err := db.UpdateManyMaintained(context.Background(), name, b, maintenance); err != nil {
+										t.Fatalf("%s update %d (in place %v): %v", name, u, k == 0, err)
+									}
+									if k == 0 {
+										rollups += int(whisper.RollupCorrections(whisper.InPlaced) - r)
+										merges += int(whisper.SidecarSlotMerges(whisper.InPlaced) - m)
+										folds += int(whisper.SidecarFolds(whisper.InPlaced) - f)
+									} else if whisper.RollupCorrections(whisper.InPlaced) != r || whisper.SidecarSlotMerges(whisper.InPlaced) != m || whisper.SidecarFolds(whisper.InPlaced) != f {
+										t.Fatalf("%s update %d: the rewriting store patched in place", name, u)
+									}
+								}()
+							}
+							updates++
+							classic.update(at[u], b)
+							for _, r := range sc.rets {
+								from := clockNow - r.Step*r.Count + r.Step
+								got, err := inPlace.Fetch(context.Background(), name, from, clockNow)
+								if err != nil {
+									t.Fatal(err)
+								}
+								want, err := rewrite.Fetch(context.Background(), name, from, clockNow)
+								if err != nil {
+									t.Fatal(err)
+								}
+								if sameSeries(got, want) {
+									continue
+								}
+								series := classic.series(from)
+								ref := series.Values()
+								if got.FromTime != want.FromTime || got.Step != want.Step || len(got.Values) != len(want.Values) || len(ref) != len(got.Values) || series.FromTime() != got.FromTime {
+									t.Fatalf("%s (%s) update %d step %d: in-place fetch shape differs", name, sc.schema, u, r.Step)
+								}
+								for j := range got.Values {
+									x, y, c := got.Values[j], want.Values[j], ref[j]
+									if sameValue(x, y) {
+										continue
+									}
+									if !sameValue(x, c) {
+										t.Fatalf("%s (%s) update %d step %d slot %d: in place %v, rewrite %v, classic %v", name, sc.schema, u, r.Step, got.FromTime+j*got.Step, x, y, c)
+									}
+									closer++
+								}
+							}
+						}
+						if closer > 0 {
+							t.Logf("%s (%s): %d slots differ from the rewrite, all matching classic whisper", name, sc.schema, closer)
+						}
+						a, err := inPlace.Snapshot(context.Background(), name)
+						if err != nil {
+							t.Fatal(err)
+						}
+						b, err := rewrite.Snapshot(context.Background(), name)
+						if err != nil {
+							t.Fatal(err)
+						}
+						// Block boundaries differ between the two, so the ring can recycle
+						// different blocks: physical points past an archive's retention,
+						// which no read serves, may differ. Within retention a point may
+						// differ only where it matches classic whisper.
+						ra, rb := retained(a.Archives, clockNow), retained(b.Archives, clockNow)
+						for ai := range ra {
+							r := sc.rets[ai]
+							from := clockNow - r.Step*r.Count + r.Step
+							ref := map[int64]float64{}
+							series := classic.series(from)
+							for j, v := range series.Values() {
+								ref[int64(series.FromTime()+j*series.Step())] = v
+							}
+							pa, pb := map[int64]float64{}, map[int64]float64{}
+							for _, p := range ra[ai].Points {
+								pa[p.Timestamp] = p.Value
+							}
+							for _, p := range rb[ai].Points {
+								pb[p.Timestamp] = p.Value
+							}
+							for ts := range pb {
+								if _, ok := pa[ts]; !ok {
+									pa[ts] = math.NaN()
+								}
+							}
+							for ts, x := range pa {
+								y, ok := pb[ts]
+								if !ok {
+									y = math.NaN()
+								}
+								if sameValue(x, y) {
+									continue
+								}
+								c, ok := ref[ts]
+								if !ok {
+									c = math.NaN()
+								}
+								if !sameValue(x, c) {
+									t.Fatalf("%s (%s): snapshot archive %d at %d: in place %v, rewrite %v, classic %v", name, sc.schema, ai, ts, x, y, c)
+								}
+							}
+						}
+						totalUpdates += updates
+						totalRollups += rollups
+						totalMerges += merges
+						totalFolds += folds
+						totalCloser += closer
+					})
+				}
+			})
+			// Early folds remove small sidecars before they collide, so each
+			// mode must exercise its own path.
+			if totalRollups == 0 || !early && totalMerges == 0 || early && totalFolds == 0 {
+				t.Fatalf("in-place paths not exercised: %d rollup corrections, %d sidecar merges, %d early sidecar folds", totalRollups, totalMerges, totalFolds)
+			}
+			t.Logf("early in-place sidecar folds: %d", totalFolds)
+			replays := whisper.OverlapUpdates(whisper.OverlapSidecarSlot) - replaysBefore
+			t.Logf("%d updates; %d slots differ from the rewrite, all matching classic; in place: %d rollup corrections, %d sidecar merges; %d sidecar_slot replays left", totalUpdates, totalCloser, totalRollups, totalMerges, replays)
+		})
+	})
 }
 
 // retained drops snapshot points older than their archive's retention.

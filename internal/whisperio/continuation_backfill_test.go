@@ -41,7 +41,7 @@ func checkContinuationBackfill(t *testing.T, buckets, fold bool) {
 	if err := os.Mkdir(source, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	db, err := openTestStore(filepath.Join(root, "shared"), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{},
+	db, err := openMemoryTestStore(t, filepath.Join(root, "shared"), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{},
 		IncrementalSource: source, TimeBuckets: buckets, Now: clock, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)

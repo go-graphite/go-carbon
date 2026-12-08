@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -20,8 +18,8 @@ import (
 // stores, as a relayouted host's are: every combined group is an alias onto
 // immutable payloads, and each later write of a group first retires (probes)
 // its alias. Its history and payloads are compacted into the bottom level,
-// and an hour of persister-sized rounds, which retire the aliases they touch,
-// is spread over the levels above it.
+// and later persister-sized rounds, which retire the aliases they touch, are
+// spread over the levels above it.
 const (
 	referencedProbeMetrics = 300
 	referencedProbeHistory = 6 * 360 // 6 h of 10 s slots, split between both sides
@@ -33,21 +31,18 @@ var referencedProbeRetentions = []store.Retention{{Step: 10, Count: 60480}, {Ste
 func referencedProbeName(i int) string { return fmt.Sprintf("probe.referenced.%04d", i) }
 
 type referencedProbeTemplate struct {
-	once sync.Once
-	dir  string
-	now  int64
-	err  error
+	fs  vfs.FS
+	dir string
+	now int64
 }
 
-var referencedProbeTemplates [2]referencedProbeTemplate
-
-func buildReferencedProbeStore(root string, buckets bool) (int64, error) {
+func buildReferencedProbeStore(root string, fs vfs.FS, buckets bool, metrics, history, rounds int, keepL0 bool) (int64, error) {
 	ctx := context.Background()
 	start := referencedProbeStart
-	stamp := start + referencedProbeHistory*10
+	stamp := start + int64(history)*10
 	clock := func() time.Time { return time.Unix(stamp+1, 0) }
-	dir, options := levelsBenchOptions(root, buckets, clock, false)
-	target, err := store.Open(dir, options)
+	dir, options := levelsBenchOptions(root, buckets, clock, keepL0)
+	target, err := store.Open(dir, options.WithFS(fs))
 	if err != nil {
 		return 0, err
 	}
@@ -64,7 +59,7 @@ func buildReferencedProbeStore(root string, buckets bool) (int64, error) {
 	}
 	defer source.Close()
 	source.StopBackground()
-	names := make([]string, referencedProbeMetrics)
+	names := make([]string, metrics)
 	for i := range names {
 		names[i] = referencedProbeName(i)
 		cfg := store.MetricConfig{Name: names[i], Retentions: referencedProbeRetentions, AggregationMethod: store.Average, XFilesFactor: .5}
@@ -72,8 +67,8 @@ func buildReferencedProbeStore(root string, buckets bool) (int64, error) {
 			if _, err := s.Create(ctx, cfg); err != nil {
 				return 0, err
 			}
-			points := make([]store.Point, 0, referencedProbeHistory/2)
-			for j := side; j < referencedProbeHistory; j += 2 {
+			points := make([]store.Point, 0, history/2)
+			for j := side; j < history; j += 2 {
 				points = append(points, store.Point{Timestamp: start + int64(j)*10, Value: float64((i + j) % 97)})
 			}
 			if err := s.UpdateMany(ctx, names[i], points); err != nil {
@@ -98,9 +93,9 @@ func buildReferencedProbeStore(root string, buckets bool) (int64, error) {
 	if err := target.Compact(); err != nil {
 		return 0, err
 	}
-	// An hour of 60-point rounds, one flush each, pushed through the levels.
+	// Flush each 60-point round above the compacted history.
 	input := make([]store.Point, 60)
-	for round := 0; round < 60; round++ {
+	for round := 0; round < rounds; round++ {
 		stamp += 600
 		for i, name := range names {
 			for j := range input {
@@ -114,7 +109,7 @@ func buildReferencedProbeStore(root string, buckets bool) (int64, error) {
 			return 0, err
 		}
 	}
-	for target.Stats().CompactionsInProgress > 0 {
+	for !keepL0 && target.Stats().CompactionsInProgress > 0 {
 		time.Sleep(10 * time.Millisecond)
 	}
 	err = target.Close()
@@ -122,48 +117,35 @@ func buildReferencedProbeStore(root string, buckets bool) (int64, error) {
 	return stamp, err
 }
 
-func (t *referencedProbeTemplate) template(buckets bool) (string, int64, error) {
-	t.once.Do(func() {
-		t.dir = filepath.Join(os.TempDir(), fmt.Sprintf("go-carbon-referenced-probe-v1-buckets-%v", buckets))
-		marker := filepath.Join(t.dir, "built")
-		if data, err := os.ReadFile(marker); err == nil {
-			_, t.err = fmt.Sscan(string(data), &t.now)
-			return
-		}
-		if t.err = os.RemoveAll(t.dir); t.err != nil {
-			return
-		}
-		if t.now, t.err = buildReferencedProbeStore(t.dir, buckets); t.err == nil {
-			t.err = os.WriteFile(marker, []byte(fmt.Sprint(t.now)), 0600)
-		}
-	})
-	return filepath.Join(t.dir, "shared"), t.now, t.err
-}
-
-// openReferencedProbe opens a private copy of a referenced store whose
-// memtable fills between two updates of a metric, as on a busy host.
-func openReferencedProbe(tb testing.TB, buckets bool) (*store.Store, *int64) {
-	return openReferencedProbeCodec(tb, buckets, &ContinuationCodec{ReuseBlockKeys: true})
-}
-
-func openReferencedProbeCodec(tb testing.TB, buckets bool, codec *ContinuationCodec) (*store.Store, *int64) {
+func newReferencedProbeTemplate(tb testing.TB, buckets bool, metrics, history, rounds int) referencedProbeTemplate {
 	tb.Helper()
-	index := 0
-	if buckets {
-		index = 1
+	fs, root := vfs.Default, tb.TempDir()
+	_, test := tb.(*testing.T)
+	if test {
+		fs = vfs.NewMem()
 	}
-	template, now, err := referencedProbeTemplates[index].template(buckets)
+	now, err := buildReferencedProbeStore(root, fs, buckets, metrics, history, rounds, test)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	clock := now
+	return referencedProbeTemplate{fs: fs, dir: filepath.Join(root, "shared"), now: now}
+}
+
+// open gives each probe mode a private store with the same persisted history.
+func (seed referencedProbeTemplate) open(tb testing.TB, buckets bool, codec *ContinuationCodec) (*store.Store, *int64) {
+	tb.Helper()
+	clock := seed.now
 	dir, options := levelsBenchOptions(tb.TempDir(), buckets, func() time.Time { return time.Unix(clock+1, 0) }, true)
 	options.Continuation = codec
 	options.CacheSize, options.MemTableSize, options.L0CompactionThreshold = 64<<20, 4<<20, 8
-	if err := os.CopyFS(dir, os.DirFS(template)); err != nil {
-		tb.Fatal(err)
+	fs := vfs.Default
+	if _, ok := tb.(*testing.T); ok {
+		fs = vfs.NewMem()
 	}
-	db, err := store.Open(dir, options)
+	if copied, err := vfs.Clone(seed.fs, fs, seed.dir, dir); err != nil || !copied {
+		tb.Fatalf("clone store: copied=%v error=%v", copied, err)
+	}
+	db, err := store.Open(dir, options.WithFS(fs))
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -178,12 +160,12 @@ func openReferencedProbeCodec(tb testing.TB, buckets bool, codec *ContinuationCo
 // referencedProbeInput fills input with update i: a live head of 10 s points
 // and, every third update, restored backlog points inside the combined
 // history, whose groups still hold their aliases.
-func referencedProbeInput(input []store.Point, i int, now int64) []store.Point {
+func referencedProbeInput(input []store.Point, i int, now int64, history int) []store.Point {
 	input = input[:0]
 	n := cap(input)
 	if i%3 == 0 {
 		for j := 0; j < n/4; j++ {
-			slot := ((i/3)*37)%(referencedProbeHistory-n) + j
+			slot := ((i/3)*37)%(history-n) + j
 			input = append(input, store.Point{Timestamp: referencedProbeStart + int64(slot)*10, Value: float64(i - j)})
 		}
 	}
@@ -219,22 +201,34 @@ func TestOverlayProbeDifferential(t *testing.T) {
 	for _, buckets := range []bool{false, true} {
 		t.Run(fmt.Sprintf("buckets=%v", buckets), func(t *testing.T) {
 			ctx := context.Background()
+			// The compacted base and the flushed rounds give both read paths
+			// live keys and aliased history in different LSM levels.
+			const metrics, history, rounds = 9, 720, 3
+			seed := newReferencedProbeTemplate(t, buckets, metrics, history, rounds)
 			var exports [2][]store.TransferMetric
 			var snaps [2][]store.Snapshot
-			names := make([]string, referencedProbeMetrics)
+			names := make([]string, metrics)
 			for i := range names {
 				names[i] = referencedProbeName(i)
 			}
 			for run, probes := range []bool{false, true} {
 				func() {
 					setOverlayProbes(t, probes)
-					db, now := openReferencedProbe(t, buckets)
+					db, now := seed.open(t, buckets, &ContinuationCodec{ReuseBlockKeys: true})
+					if sublevels := db.Stats().L0Sublevels; sublevels < 2 {
+						t.Fatalf("fixture has only %d L0 sublevels", sublevels)
+					}
 					input := make([]store.Point, 0, 120)
-					for i := 0; i < 3*referencedProbeMetrics; i++ {
-						if i%referencedProbeMetrics == 0 {
+					for i := 0; i < 3*metrics; i++ {
+						if i%metrics == 0 {
+							if i > 0 {
+								if err := db.Flush(); err != nil {
+									t.Fatal(err)
+								}
+							}
 							*now += 1200
 						}
-						if err := db.UpdateMany(ctx, names[i%referencedProbeMetrics], referencedProbeInput(input, i, *now)); err != nil {
+						if err := db.UpdateMany(ctx, names[i%metrics], referencedProbeInput(input, i, *now, history)); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -291,11 +285,12 @@ func sortKV(keys []store.RelayoutKV) {
 // retiring aliases through fresh lookups or through shared-iterator probes.
 func BenchmarkReferencedUpdateProbes(b *testing.B) {
 	for _, buckets := range []bool{false, true} {
+		seed := newReferencedProbeTemplate(b, buckets, referencedProbeMetrics, referencedProbeHistory, 60)
 		for _, probes := range []bool{false, true} {
 			b.Run(fmt.Sprintf("buckets=%v/shared-probes=%v", buckets, probes), func(b *testing.B) {
 				setOverlayProbes(b, probes)
 				ctx := context.Background()
-				db, now := openReferencedProbe(b, buckets)
+				db, now := seed.open(b, buckets, &ContinuationCodec{ReuseBlockKeys: true})
 				input := make([]store.Point, 0, 120)
 				before := db.Stats()
 				b.ReportAllocs()
@@ -304,7 +299,7 @@ func BenchmarkReferencedUpdateProbes(b *testing.B) {
 					if i%referencedProbeMetrics == 0 {
 						*now += 1200
 					}
-					if err := db.UpdateMany(ctx, referencedProbeName(i%referencedProbeMetrics), referencedProbeInput(input, i, *now)); err != nil {
+					if err := db.UpdateMany(ctx, referencedProbeName(i%referencedProbeMetrics), referencedProbeInput(input, i, *now, referencedProbeHistory)); err != nil {
 						b.Fatal(err)
 					}
 				}

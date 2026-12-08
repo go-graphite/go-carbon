@@ -85,6 +85,7 @@ func (c *recordingCodec) Update(ctx context.Context, kv store.ContinuationIO, m 
 // write the same keys through the shared update iterator as through a lookup
 // per read.
 func TestContinuationSharedUpdateIteratorMatchesPointLookups(t *testing.T) {
+	t.Parallel()
 	for _, buckets := range []bool{false, true} {
 		t.Run(fmt.Sprintf("buckets=%v", buckets), func(t *testing.T) {
 			t.Parallel()
@@ -116,7 +117,7 @@ func TestContinuationSharedUpdateIteratorMatchesPointLookups(t *testing.T) {
 			var dbs [2]*store.Store
 			for side := range dbs {
 				codecs[side] = &recordingCodec{ContinuationCodec: &ContinuationCodec{ReuseBlockKeys: true}}
-				db, err := openTestStore(filepath.Join(root, fmt.Sprintf("shared%d", side)), store.Options{ExactBlocks: true, Continuation: codecs[side], IncrementalSource: sourceDir,
+				db, err := openMemoryTestStore(t, filepath.Join(root, fmt.Sprintf("shared%d", side)), store.Options{ExactBlocks: true, Continuation: codecs[side], IncrementalSource: sourceDir,
 					TimeBuckets: buckets, Now: clock, SyncInterval: time.Hour, MemTableSize: 1 << 20, BloomFilterBits: 10, L0TargetFileSize: 4 << 10,
 					L0CompactionThreshold: 8, UpdatePointLookups: side == 1})
 				if err != nil {

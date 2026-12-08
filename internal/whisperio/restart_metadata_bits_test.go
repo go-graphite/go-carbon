@@ -27,7 +27,7 @@ func TestRestartMetadataCheckpointPreservesFloatBits(t *testing.T) {
 				dir := filepath.Join(t.TempDir(), "store")
 				opts := store.Options{ExactBlocks: true, TimeBuckets: buckets, Continuation: &ContinuationCodec{}, Now: func() time.Time { return now },
 					CacheSize: 4 << 20, MemTableSize: 1 << 20, MetadataCacheSize: 8 << 20, MetadataCacheCheckpoint: true}
-				db, err := store.Open(dir, opts)
+				db, err := openMemoryTestStore(t, dir, opts)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -40,7 +40,7 @@ func TestRestartMetadataCheckpointPreservesFloatBits(t *testing.T) {
 				if err := db.Close(); err != nil || db.MetadataCheckpointError() != nil {
 					t.Fatal(err, db.MetadataCheckpointError())
 				}
-				db, err = store.Open(dir, opts)
+				db, err = openMemoryTestStore(t, dir, opts)
 				if err != nil {
 					t.Fatal(err)
 				}

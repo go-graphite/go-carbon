@@ -57,7 +57,7 @@ func TestLateReplayMasterDifferential(t *testing.T) {
 	// Identical correction batches make the expected serial result independent
 	// of scheduling, while 192 writers contend on this same classic metric.
 	m, seed, base := tailClassicSeed(t, store.Average, .5)
-	db, err := store.Open(filepath.Join(t.TempDir(), "same-metric"), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, TimeBuckets: true, SyncInterval: time.Hour, Now: func() time.Time { return time.Unix(base+1, 0) }})
+	db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "same-metric"), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, TimeBuckets: true, SyncInterval: time.Hour, Now: func() time.Time { return time.Unix(base+1, 0) }})
 	if err != nil {
 		t.Fatal(err)
 	}

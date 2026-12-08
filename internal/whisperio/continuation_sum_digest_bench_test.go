@@ -117,8 +117,12 @@ func benchmarkFullHistoryDigest(b *testing.B, kind string) {
 }
 
 func TestSumDigestFixtureDiskOverhead(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"float", "integer", "integer-long-retentions"} {
-		t.Run(kind, func(t *testing.T) { sumFixtureDiskOverhead(t, kind) })
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			sumFixtureDiskOverhead(t, kind)
+		})
 	}
 }
 

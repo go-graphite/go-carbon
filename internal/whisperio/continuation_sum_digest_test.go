@@ -369,7 +369,7 @@ func TestSumDigestStoreReopenAndWrites(t *testing.T) {
 	codec := &ContinuationCodec{DirectLateWrites: true}
 	dir := t.TempDir()
 	options := store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: codec, Now: clock, CacheSize: 2 << 20, MetadataCacheSize: 2 << 20, MemTableSize: 1 << 20}
-	db, err := store.Open(dir, options)
+	db, err := openMemoryTestStore(t, dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +418,7 @@ func TestSumDigestStoreReopenAndWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = nil
-	db, err = store.Open(dir, options)
+	db, err = openMemoryTestStore(t, dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}

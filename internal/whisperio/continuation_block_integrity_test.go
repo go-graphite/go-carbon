@@ -193,6 +193,14 @@ func miscStream(rng *rand.Rand, start, duration, retention int, lateRate float64
 	}
 	var arrivals []arrival
 	for ts := start; ts < start+duration; ts += 60 {
+		// Keep dense runs on both sides of the wrap. In between, a
+		// point per hour advances through the archive geometry while
+		// the late arrivals keep their original delay distribution.
+		age := ts - start
+		if duration > retention && retention > 3*86400 &&
+			age >= 2*86400 && age < retention-86400 && age%3600 != 0 {
+			continue
+		}
 		stamp := ts + rng.Intn(60)
 		v := 0.0
 		if rng.Intn(20) == 0 {
@@ -332,6 +340,11 @@ func testRandomInterleavingsKeepBlocksEncodable(t *testing.T, selectedSeed int) 
 // error.
 func TestRandomInterleavingsThroughStore(t *testing.T) {
 	t.Parallel()
+	const start = 1_792_400_400 + 7*60
+	const importedAt = start + 3*86400
+	sourceDir := t.TempDir()
+	path := filepath.Join(sourceDir, "m.wsp")
+	unalignedCWhisper(t, path, func() time.Time { return time.Unix(importedAt, 0) })
 	seeds := 2
 	if testing.Short() {
 		seeds = 1
@@ -343,16 +356,9 @@ func TestRandomInterleavingsThroughStore(t *testing.T) {
 					t.Parallel()
 					rng := rand.New(rand.NewSource(int64(seed)))
 					ctx := context.Background()
-					start := 1_792_400_400 + 7*60
-					now := start + 60*3*1440
+					now := importedAt
 					clock := func() time.Time { return time.Unix(int64(now), 0) }
 					root := t.TempDir()
-					sourceDir := filepath.Join(root, "source")
-					if err := os.Mkdir(sourceDir, 0700); err != nil {
-						t.Fatal(err)
-					}
-					path := filepath.Join(sourceDir, "m.wsp")
-					unalignedCWhisper(t, path, clock)
 					db, err := openMemoryTestStore(t, filepath.Join(root, "shared"), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{ReuseBlockKeys: true},
 						IncrementalSource: sourceDir, Now: clock, TimeBuckets: buckets, MetadataCacheSize: cache,
 						CacheSize: 8 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})

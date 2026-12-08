@@ -64,7 +64,7 @@ func TestClassicWriteReanchorsStoreTransaction(t *testing.T) {
 				kv, snapshot := mixedClassicFixture(t)
 				opts := coldOptions(codec)
 				opts.Now, opts.MetadataCacheSize = classicTestClock, cacheSize
-				db, err := store.Open(t.TempDir(), opts)
+				db, err := openMemoryTestStore(t, t.TempDir(), opts)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -198,7 +198,7 @@ func TestClassicConcurrentReanchor(t *testing.T) {
 			codec := &ContinuationCodec{}
 			opts := coldOptions(codec)
 			opts.Now, opts.MetadataCacheSize = classicTestClock, cacheSize
-			db, err := store.Open(t.TempDir(), opts)
+			db, err := openMemoryTestStore(t, t.TempDir(), opts)
 			if err != nil {
 				t.Fatal(err)
 			}

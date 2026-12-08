@@ -8,11 +8,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	whisper "github.com/go-graphite/go-whisper"
 )
 
 func TestColdPackTailsFloatLifecycle(t *testing.T) {
+	now := time.Unix(1793700000, 0)
+	cfg := store.MetricConfig{Name: "tails.float", Retentions: []store.Retention{{Step: 60, Count: 43200}}, AggregationMethod: store.Average}
+	seed := tailSeed(t, &tailSeedCodec{}, cfg, now, 48*time.Hour, 5000, false, 3)
 	for _, policyCase := range []struct {
 		mode  string
 		tails bool
@@ -21,11 +25,8 @@ func TestColdPackTailsFloatLifecycle(t *testing.T) {
 		for _, exhaustive := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/tails=%t/exhaustive=%t", mode, policyCase.tails, exhaustive), func(t *testing.T) {
 				ctx := context.Background()
-				now := time.Unix(1793700000, 0)
-				cfg := store.MetricConfig{Name: "tails.float", Retentions: []store.Retention{{Step: 60, Count: 43200}}, AggregationMethod: store.Average}
-				codec := &tailSeedCodec{seeds: map[string]mapContinuationIO{}}
-				codec.seeds[cfg.Name] = tailSeed(t, codec, cfg, now, 48*time.Hour, 5000, false, 3)
-				opts := coldOptions(codec)
+				codec := &tailSeedCodec{seeds: map[string]mapContinuationIO{cfg.Name: seed}}
+				opts := coldOptions(codec).WithFS(vfs.NewMem())
 				opts.TimeBuckets, opts.RelayoutMinFreeBytes = false, 1
 				opts.Now = func() time.Time { return now }
 				path := t.TempDir()
@@ -190,7 +191,7 @@ func TestFloatRepackProtectsBufferedHead(t *testing.T) {
 			seed[string(groupKey)] = legacy
 			seed[string(continuationBlockPrefix(id, 'b', 1, head.Index))] = desc.encode()
 			codec.seeds[cfg.Name] = seed
-			opts := coldOptions(codec)
+			opts := coldOptions(codec).WithFS(vfs.NewMem())
 			opts.TimeBuckets, opts.RelayoutMinFreeBytes = false, 1
 			opts.Now = func() time.Time { return now }
 			path := t.TempDir()

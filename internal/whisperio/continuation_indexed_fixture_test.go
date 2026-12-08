@@ -19,23 +19,32 @@ type indexedIntegrityIO struct {
 }
 
 func (c *indexedIntegrityIO) Set(key, value []byte) error {
-	if _, ok := c.mapContinuationIO[string(key)]; !ok {
-		c.keys = nil
+	if c.keys != nil {
+		if i, ok := slices.BinarySearch(c.keys, string(key)); !ok {
+			c.keys = slices.Insert(c.keys, i, string(key))
+		}
 	}
 	return c.countingIO.Set(key, value)
 }
 
 func (c *indexedIntegrityIO) Delete(key []byte) error {
-	c.keys = nil
+	if i, ok := slices.BinarySearch(c.keys, string(key)); ok {
+		c.keys = slices.Delete(c.keys, i, i+1)
+	}
 	return c.countingIO.Delete(key)
 }
 
 func (c *indexedIntegrityIO) DeletePrefix(prefix []byte) error {
-	c.keys = nil
-	return c.countingIO.DeletePrefix(prefix)
+	start, end := c.prefixRange(string(prefix))
+	for _, key := range c.keys[start:end] {
+		delete(c.mapContinuationIO, key)
+		c.prefixes++
+	}
+	c.keys = slices.Delete(c.keys, start, end)
+	return nil
 }
 
-func (c *indexedIntegrityIO) Visit(prefix []byte, fn func([]byte, []byte) error) error {
+func (c *indexedIntegrityIO) prefixRange(prefix string) (start, end int) {
 	if c.keys == nil {
 		c.keys = make([]string, 0, len(c.mapContinuationIO))
 		for key := range c.mapContinuationIO {
@@ -43,11 +52,16 @@ func (c *indexedIntegrityIO) Visit(prefix []byte, fn func([]byte, []byte) error)
 		}
 		slices.Sort(c.keys)
 	}
-	start, _ := slices.BinarySearch(c.keys, string(prefix))
-	end := start
-	for end < len(c.keys) && strings.HasPrefix(c.keys[end], string(prefix)) {
+	start, _ = slices.BinarySearch(c.keys, prefix)
+	end = start
+	for end < len(c.keys) && strings.HasPrefix(c.keys[end], prefix) {
 		end++
 	}
+	return start, end
+}
+
+func (c *indexedIntegrityIO) Visit(prefix []byte, fn func([]byte, []byte) error) error {
+	start, end := c.prefixRange(string(prefix))
 	// Like mapContinuationIO, snapshot the matching keys before callbacks can
 	// mutate the fixture, and read each value when its callback runs.
 	keys := slices.Clone(c.keys[start:end])

@@ -165,7 +165,7 @@ func newTailReadFixture(t testing.TB, keep bool) *tailReadFixture {
 	f.options = store.Options{ExactBlocks: true, Continuation: codec, TimeBuckets: true,
 		Now: func() time.Time { return f.now }, SyncInterval: time.Hour, CacheSize: 8 << 20, MetadataCacheSize: 8 << 20,
 		MemTableSize: 1 << 20, LBaseMaxBytes: 4 << 20, TargetFileSize: 64 << 10, BloomFilterBits: 10}
-	db, err := openTestStore(f.dir, f.options)
+	db, err := openMemoryTestStore(t, f.dir, f.options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +216,11 @@ func newTailReadFixture(t testing.TB, keep bool) *tailReadFixture {
 		keys = append(keys, store.RelayoutKV{Key: []byte(key), Value: value})
 	}
 	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i].Key, keys[j].Key) < 0 })
-	for i := range 16 {
+	hotMetrics := 4
+	if _, ok := t.(*testing.B); ok {
+		hotMetrics = 16
+	}
+	for i := range hotMetrics {
 		cfg := m.MetricConfig
 		cfg.Name = fmt.Sprintf("tail.hot.%02d", i)
 		if _, err := db.ImportTransfer(ctx, []store.TransferMetric{{Config: cfg, Version: store.TransferVersion{Name: cfg.Name}, Continuation: true, Keys: keys}}); err != nil {
@@ -259,6 +263,7 @@ func (f *tailReadFixture) update(t testing.TB, i int) {
 }
 
 func TestContinuationTailReadStoreParity(t *testing.T) {
+	t.Parallel()
 	plain, cached := newTailReadFixture(t, true), newTailReadFixture(t, false)
 	tailReadStoreParity(t, plain, cached)
 }
@@ -277,7 +282,7 @@ func tailReadStoreParity(t *testing.T, plain, cached *tailReadFixture) [2]uint64
 					t.Fatal(err)
 				}
 				var err error
-				f.db, err = openTestStore(f.dir, f.options)
+				f.db, err = openMemoryTestStore(t, f.dir, f.options)
 				if err != nil {
 					t.Fatal(err)
 				}

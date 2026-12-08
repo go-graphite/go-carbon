@@ -60,7 +60,7 @@ func TestColdPackParallelSerialOracle(t *testing.T) {
 		open := func(dir string, codec *parallelOracleCodec) *store.Store {
 			opts := coldOptions(codec).WithFS(fs)
 			opts.Now = func() time.Time { return time.Unix(coldBase+14*86400, 0) }
-			db, err := store.Open(dir, opts)
+			db, err := openMemoryTestStore(t, dir, opts)
 			if err != nil {
 				t.Fatal(err)
 			}

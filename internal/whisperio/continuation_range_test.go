@@ -160,7 +160,8 @@ func TestContinuationRangeReadValidation(t *testing.T) {
 }
 
 func TestContinuationRangeFetchOracle(t *testing.T) {
-	db, codec, now := rangeFetchFixture(t)
+	t.Parallel()
+	db, codec, now := buildRangeFetchFixture(t, nil, false, true)
 	for _, phase := range []string{"sealed", "late-sidecar", "late-direct"} {
 		if phase != "sealed" {
 			codec.DirectLateWrites = phase == "late-direct"
