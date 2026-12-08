@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -116,12 +117,16 @@ func sourceJWT(t *testing.T, secret string, namespaces, ops []string) string {
 }
 func sourceRequest(t *testing.T, method, url, token, body string) *http.Response {
 	t.Helper()
+	return sourceRequestWithClient(t, &http.Client{Timeout: 20 * time.Second}, method, url, token, body)
+}
+
+func sourceRequestWithClient(t *testing.T, client *http.Client, method, url, token, body string) *http.Response {
+	t.Helper()
 	request, err := http.NewRequest(method, url, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
 	request.Header.Set("X-Buckyd-Authorization", token)
-	client := &http.Client{Timeout: 20 * time.Second}
 	response, err := client.Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -166,22 +171,44 @@ func sourceFixture(t *testing.T, continuation bool) (string, []string) {
 	}
 	return root, names
 }
-func sourceService(t *testing.T, db *chunkstore.Store, secret string) *httptest.Server {
+func sourceService(t *testing.T, db *chunkstore.Store, cfg buckyd.Config) (*httptest.Server, func()) {
 	t.Helper()
-	svc, err := buckyd.New(buckyd.Config{JWTSecretFile: secret, TmpDir: t.TempDir(), TransferSources: []string{"127.0.0.1"}, MaxTransfers: 2}, db)
+	svc, err := buckyd.New(cfg, db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(svc.Handler())
-	t.Cleanup(func() {
+	return srv, func() {
 		srv.Close()
 		if err := svc.Stop(); err != nil {
 			t.Error(err)
 		}
-	})
-	return srv
+	}
 }
-func sourceCarbon(t *testing.T, db *chunkstore.Store, address string) *carbonserver.CarbonserverListener {
+
+// Sync accepts one carbonserver port for both hosts. Bind both sockets before
+// serving requests so parallel cases cannot take each other's ports.
+func sourceCarbonPair(t *testing.T) (*net.TCPListener, *net.TCPListener) {
+	t.Helper()
+	for range 10 {
+		target, err := net.ListenTCP("tcp6", &net.TCPAddr{IP: net.IPv6loopback})
+		if err != nil {
+			t.Fatal(err)
+		}
+		source, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: target.Addr().(*net.TCPAddr).Port})
+		if err == nil {
+			return source, target
+		}
+		_ = target.Close()
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("could not bind a shared carbonserver port on IPv4 and IPv6 loopback")
+	return nil, nil
+}
+
+func sourceCarbon(t *testing.T, db *chunkstore.Store, socket *net.TCPListener) *carbonserver.CarbonserverListener {
 	t.Helper()
 	listener := carbonserver.NewCarbonserverListener(cache.New().Get)
 	listener.SetMetricStore(db)
@@ -194,10 +221,13 @@ func sourceCarbon(t *testing.T, db *chunkstore.Store, address string) *carbonser
 	if err := listener.RefreshMetricStoreIndex(); err != nil {
 		t.Fatal(err)
 	}
-	if err := listener.Listen(address); err != nil {
+	listener.SetListenerInheritor(func(*net.TCPAddr) (net.Listener, func() error, error) {
+		return socket, nil, nil
+	})
+	if err := listener.Listen(socket.Addr().String()); err != nil {
+		_ = listener.Stop()
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = listener.Stop() })
 	return listener
 }
 func sourceCounts(t *testing.T, state string) map[string]int {
@@ -240,6 +270,8 @@ func TestServeReadOnlySyncDifferential(t *testing.T) {
 	for _, continuation := range []bool{false, true} {
 		for _, window := range []bool{false, true} {
 			t.Run(fmt.Sprintf("continuation=%v/window=%v", continuation, window), func(t *testing.T) {
+				t.Parallel()
+
 				root, names := sourceFixture(t, continuation)
 				_, secret := sourceConfig(t, root)
 				copied := filepath.Join(t.TempDir(), "copy")
@@ -253,18 +285,18 @@ func TestServeReadOnlySyncDifferential(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer db.Close()
-				normal := sourceService(t, db, secret)
-				normalCarbon := sourceCarbon(t, db, "127.0.0.1:0")
-				carbonPort := normalCarbon.HTTPListener().Addr().(*net.TCPAddr).Port
-				// Bind target reads to IPv6 so the existing one-port-per-host CLI can
-				// address independent live source and target carbonservers on loopback.
 				var oracle map[string]chunkstore.Snapshot
 				var counts map[string]int
-				for _, readonly := range []bool{false, true} {
+				syncFrom := func(readonly bool) {
 					target, err := chunkstore.Open(filepath.Join(t.TempDir(), "target"), sourceOptions(continuation))
 					if err != nil {
 						t.Fatal(err)
 					}
+					defer func() {
+						if err := target.Close(); err != nil {
+							t.Error(err)
+						}
+					}()
 					if window {
 						original, err := db.Snapshot(context.Background(), names[1])
 						if err != nil {
@@ -276,31 +308,45 @@ func TestServeReadOnlySyncDifferential(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					defer func() { _ = targetService.Stop() }()
 					listener, err := net.Listen("tcp6", "[::1]:0")
 					if err != nil {
 						t.Fatal(err)
 					}
-					targetHTTP := httptest.NewUnstartedServer(targetService.Handler())
-					targetHTTP.Listener = listener
+					targetHTTP := &httptest.Server{
+						Listener: listener,
+						Config:   &http.Server{Handler: targetService.Handler()},
+					}
 					targetHTTP.Start()
-					targetCarbon := sourceCarbon(t, target, fmt.Sprintf("[::1]:%d", carbonPort))
-					origin := normal.URL
-					var stop context.CancelFunc
-					var done chan error
+					defer targetHTTP.Close()
+
+					sourceSocket, targetSocket := sourceCarbonPair(t)
+					defer sourceSocket.Close()
+					defer targetSocket.Close()
+					targetCarbon := sourceCarbon(t, target, targetSocket)
+					defer targetCarbon.Stop()
+					carbonPort := targetSocket.Addr().(*net.TCPAddr).Port
+					source := db
+					var sourceCfg buckyd.Config
 					if readonly {
-						_ = normalCarbon.Stop()
-						addrListener, err := net.Listen("tcp", "127.0.0.1:0")
+						source, sourceCfg, err = openReadOnlySource(rocfg)
 						if err != nil {
 							t.Fatal(err)
 						}
-						address := addrListener.Addr().String()
-						addrListener.Close()
-						ctx, cancel := context.WithCancel(context.Background())
-						stop = cancel
-						done = make(chan error, 1)
-						go func() { done <- runReadOnlySource(ctx, rocfg, address) }()
-						origin = "http://" + address
-						waitSource(t, origin, sourceJWT(t, secret, []string{"*"}, []string{"read"}))
+						defer func() {
+							if err := source.Close(); err != nil {
+								t.Error(err)
+							}
+							sourceUnchanged(t, copied, before)
+						}()
+					} else {
+						sourceCfg = buckyd.Config{JWTSecretFile: secret, TmpDir: t.TempDir(), TransferSources: []string{"127.0.0.1"}, MaxTransfers: 2}
+						normalCarbon := sourceCarbon(t, source, sourceSocket)
+						defer normalCarbon.Stop()
+					}
+					sourceHTTP, stopSource := sourceService(t, source, sourceCfg)
+					defer stopSource()
+					if readonly {
 						sourceUnchanged(t, copied, before)
 					}
 					state := filepath.Join(t.TempDir(), "sync")
@@ -309,19 +355,12 @@ func TestServeReadOnlySyncDifferential(t *testing.T) {
 						t.Fatal(err)
 					}
 					ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-					args := []string{"--names", namesFile, "--source", origin, "--to", targetHTTP.URL, "--state", state, "--jwt-secret", secret, "--carbonserver-port", fmt.Sprint(carbonPort), "--streams=1", "--target-health=false", "--settle=0s", "--no-release-proofs"}
+					args := []string{"--names", namesFile, "--source", sourceHTTP.URL, "--to", targetHTTP.URL, "--state", state, "--jwt-secret", secret, "--carbonserver-port", fmt.Sprint(carbonPort), "--streams=1", "--target-health=false", "--settle=0s", "--no-release-proofs"}
 					if window {
 						args = append(args, "--window", fmt.Sprintf("past:%d:%d", time.Now().Unix()-7200, time.Now().Unix()-600), "--no-full-history")
 					}
 					err = downsize.SyncMain(ctx, args)
 					cancel()
-					if readonly {
-						stop()
-						if e := <-done; e != nil {
-							t.Error(e)
-						}
-						sourceUnchanged(t, copied, before)
-					}
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -367,13 +406,9 @@ func TestServeReadOnlySyncDifferential(t *testing.T) {
 					} else {
 						oracle, counts = got, currentCounts
 					}
-					targetHTTP.Close()
-					_ = targetService.Stop()
-					_ = targetCarbon.Stop()
-					if err := target.Close(); err != nil {
-						t.Fatal(err)
-					}
 				}
+				syncFrom(false)
+				syncFrom(true)
 			})
 		}
 	}
@@ -506,9 +541,15 @@ func TestServeReadOnlyAuthAndRoutes(t *testing.T) {
 }
 
 func TestServeReadOnlyFailsClosed(t *testing.T) {
+	seed, _ := sourceFixture(t, false)
 	for _, failure := range []string{"missing-store", "missing-lock", "bad-format", "bad-binding", "missing-secret", "active-writer"} {
 		t.Run(failure, func(t *testing.T) {
-			root, _ := sourceFixture(t, false)
+			root := filepath.Join(t.TempDir(), "store")
+			if failure != "missing-store" {
+				if err := os.CopyFS(root, os.DirFS(seed)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			config, secret := sourceConfig(t, root)
 			switch failure {
 			case "active-writer":
@@ -517,9 +558,6 @@ func TestServeReadOnlyFailsClosed(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer writer.Close()
-			case "missing-store":
-				root = filepath.Join(t.TempDir(), "missing")
-				config, _ = sourceConfig(t, root)
 			case "missing-lock":
 				if err := os.Remove(filepath.Join(root, "LOCK")); err != nil {
 					t.Fatal(err)
@@ -572,8 +610,8 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Incompressible values keep the stream larger than the socket buffers.
-	const count = 1500000
+	// Incompressible values fill the export client's small receive buffer.
+	const count = 1 << 18
 	points := make([]chunkstore.Point, count)
 	now := time.Now().Unix() - 3600
 	value := uint64(1)
@@ -607,11 +645,13 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
 	waited := false
 	defer func() {
 		if !waited {
 			_ = command.Process.Kill()
-			_ = command.Wait()
+			<-done
 		}
 	}()
 	origin := "http://" + address
@@ -627,10 +667,28 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	if session.ID == "" {
 		t.Fatal("missing source session")
 	}
-	response := sourceRequest(t, "POST", origin+"/v1/native/export", token, fmt.Sprintf(`{"Session":%q,"Names":["large.export"]}`, session.ID))
+	// Stop reading after the first chunk. Bound the receive window so a small
+	// fixture still applies backpressure to the real export handler.
+	dialer := &net.Dialer{}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			if err := conn.(*net.TCPConn).SetReadBuffer(16 << 10); err != nil {
+				conn.Close()
+				return nil, err
+			}
+			return conn, nil
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 20 * time.Second}
+	response := sourceRequestWithClient(t, client, "POST", origin+"/v1/native/export", token, fmt.Sprintf(`{"Session":%q,"Names":["large.export"]}`, session.ID))
+	defer response.Body.Close()
 	if response.StatusCode != 200 {
 		raw, _ := io.ReadAll(response.Body)
-		response.Body.Close()
 		t.Fatalf("export: %d %s", response.StatusCode, raw)
 	}
 	first := make([]byte, 1024)
@@ -640,8 +698,6 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	if err := command.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
 	select {
 	case err := <-done:
 		waited = true
@@ -652,7 +708,6 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 		t.Fatal("SIGTERM did not stop active export")
 	}
 	_, readErr := io.Copy(io.Discard, response.Body)
-	response.Body.Close()
 	if readErr == nil {
 		t.Fatal("expected SIGTERM to interrupt the active export stream")
 	}
