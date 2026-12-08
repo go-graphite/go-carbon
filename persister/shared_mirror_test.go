@@ -159,7 +159,7 @@ func TestMirrorFailureRepairSurvivesPersisterReplacement(t *testing.T) {
 }
 
 func TestMirrorKeepsRollbackCurrent(t *testing.T) {
-	if storageClockMatrix(t) {
+	if isolatedStorageTest(t) {
 		return
 	}
 	now := time.Unix(time.Now().Unix()/60*60, 0)

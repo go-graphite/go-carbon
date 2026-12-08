@@ -30,7 +30,7 @@ func TestIncrementalRejectedNameMatchesOriginalPolicy(t *testing.T) {
 			}
 			if incremental {
 				destination := filepath.Join(root, "shared")
-				db, err := store.Open(destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath}))
+				db, err := openTestStore(t, destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath}))
 				if err != nil {
 					t.Fatal(err)
 				}

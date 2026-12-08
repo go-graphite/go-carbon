@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,11 +62,17 @@ func newStorageBackend(tb testing.TB, kind string, now *atomic.Int64) *storageBa
 
 func (s *storageBackend) open() (err error) {
 	if s.kind == "pebble-chunk" || s.kind == "pebble-exact" {
-		s.db, err = chunkstore.Open(filepath.Join(s.dir, "db"), chunkstore.Options{
+		opts := chunkstore.Options{
 			ExactBlocks: s.kind == "pebble-exact",
 			CacheSize:   8 << 20, MemTableSize: 4 << 20,
 			Now: func() time.Time { return time.Unix(s.now.Load(), 0) },
-		}.WithFS(s.fs))
+		}
+		if s.fs != nil {
+			opts.MemTableSize = 256 << 10
+			opts.CacheSize = 1 << 20
+			opts.CacheShards = 4
+		}
+		s.db, err = chunkstore.Open(filepath.Join(s.dir, "db"), opts.WithFS(s.fs))
 		return err
 	}
 	return err
@@ -297,7 +304,8 @@ func storagePoints(start, count, step int) []whisper.TimeSeriesPoint {
 	return points
 }
 
-func storageTraces() []storageTrace {
+// Test cases share these immutable traces. Each update clones its input.
+var storageTraces = sync.OnceValue(func() []storageTrace {
 	dense := storagePoints(storageEpoch-180, 180, 1)
 	ordered := storageTrace{name: "ordered", retentions: "1s:5m,10s:1h,60s:6h"}
 	for i := 0; i < len(dense); i += 30 {
@@ -377,7 +385,7 @@ func storageTraces() []storageTrace {
 			{Time: storageEpoch - 4, Value: math.Nextafter(1, 2)},
 		}}}},
 	}
-}
+})
 
 // TestStorageParity is deliberately strict for OOO and Pebble. A difference is
 // a regression to investigate, not an automatically accepted engine exception.
@@ -392,15 +400,20 @@ func TestStorageParity(t *testing.T) {
 						parallelStorageCase(t)
 						now := new(atomic.Int64)
 						now.Store(storageEpoch)
+						oracle := newStorageMemoryBackend(t, "classic", now)
+						candidate := newStorageMemoryBackend(t, kind, now)
+						type populatedTrace struct {
+							config storageMetricConfig
+							at     int64
+						}
+						var populated []populatedTrace
 						for _, trace := range storageTraces() {
 							t.Run(trace.name, func(t *testing.T) {
 								if kind == "cwhisper" && trace.late {
 									t.Skip("plain cwhisper does not support late writes; covered by TestStorageCWhisperLateLimitation")
 								}
 								now.Store(storageEpoch)
-								oracle := newStorageMemoryBackend(t, "classic", now)
-								candidate := newStorageMemoryBackend(t, kind, now)
-								c := storageConfig("metric", trace.retentions, method, xff)
+								c := storageConfig(trace.name, trace.retentions, method, xff)
 								storageMust(t, oracle.create(c))
 								storageMust(t, candidate.create(c))
 								storageCompareStage(t, oracle, candidate, c, "empty")
@@ -410,12 +423,33 @@ func TestStorageParity(t *testing.T) {
 									storageMust(t, candidate.update(c.Name, w.points))
 									storageCompareStage(t, oracle, candidate, c, fmt.Sprintf("write=%d", i))
 								}
-								storageMust(t, candidate.reopen())
-								storageCompareStage(t, oracle, candidate, c, "reopened")
-								storageMust(t, candidate.compact([]string{c.Name}))
-								storageMust(t, candidate.reopen())
-								storageCompareStage(t, oracle, candidate, c, "compacted-and-reopened")
+								populated = append(populated, populatedTrace{config: c, at: now.Load()})
 							})
+						}
+						if len(populated) == 0 {
+							return
+						}
+
+						// Pebble reopens and compacts the entire database. Each trace
+						// owns a metric and retains its final clock for comparisons
+						// and for the per-file CWhisper compaction.
+						storageMust(t, candidate.reopen())
+						for _, trace := range populated {
+							now.Store(trace.at)
+							storageCompareStage(t, oracle, candidate, trace.config, trace.config.Name+"/reopened")
+						}
+						if candidate.db != nil {
+							storageMust(t, candidate.compact(nil))
+						} else {
+							for _, trace := range populated {
+								now.Store(trace.at)
+								storageMust(t, candidate.compact([]string{trace.config.Name}))
+							}
+						}
+						storageMust(t, candidate.reopen())
+						for _, trace := range populated {
+							now.Store(trace.at)
+							storageCompareStage(t, oracle, candidate, trace.config, trace.config.Name+"/compacted-and-reopened")
 						}
 					})
 				}

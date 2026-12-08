@@ -54,9 +54,7 @@ func (c *transferLocalCodec) Update(ctx context.Context, io store.ContinuationIO
 // boundary are exercised without sleeps. The absent cached name reproduces the
 // same eight-failure symptom without any request cancellation.
 func TestTransferFlushLocalInterleavings(t *testing.T) {
-	if isolatedStorageTest(t) {
-		return
-	}
+	t.Parallel()
 	stages := []string{"before_request", "before_update", "after_commit", "absent_cached", "absent_unqueued", "success"}
 	for i := 1; i <= 8; i++ {
 		stages = append(stages, fmt.Sprintf("pop_%d", i), fmt.Sprintf("prepare_%d", i), fmt.Sprintf("confirm_%d", i))
@@ -64,6 +62,7 @@ func TestTransferFlushLocalInterleavings(t *testing.T) {
 	for _, deadline := range []bool{false, true} {
 		for _, stage := range stages {
 			t.Run(fmt.Sprintf("deadline=%v/%s", deadline, stage), func(t *testing.T) {
+				parallelStorageCase(t)
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				if deadline {
@@ -72,24 +71,25 @@ func TestTransferFlushLocalInterleavings(t *testing.T) {
 				codec := &transferLocalCodec{}
 				now := time.Unix(1_790_000_000, 0)
 				opts := store.Options{ExactBlocks: true, Continuation: codec, Now: func() time.Time { return now }, CacheSize: 1 << 20, MemTableSize: 1 << 20}
-				db, err := store.Open(t.TempDir(), opts.WithFS(vfs.NewMem()))
+				db, err := store.Open("/fixture", opts.WithFS(vfs.NewMem()))
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer db.Close()
 				controlOpts := opts
 				controlOpts.Continuation = &whisperio.ContinuationCodec{}
-				control, err := store.Open(t.TempDir(), controlOpts.WithFS(vfs.NewMem()))
+				control, err := store.Open("/fixture", controlOpts.WithFS(vfs.NewMem()))
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer control.Close()
 				core, oracle := cache.New(), cache.New()
-				p := newOOOTestPersister(t, t.TempDir(), &fakeCache{})
+				root := t.TempDir()
+				p := newOOOTestPersister(t, root, &fakeCache{})
 				p.pop = core.PopNotConfirmed
 				p.confirm = core.Confirm
 				p.SetRequeue(core.Requeue)
-				cp := newOOOTestPersister(t, t.TempDir(), &fakeCache{})
+				cp := newOOOTestPersister(t, root, &fakeCache{})
 				cp.pop = oracle.PopNotConfirmed
 				cp.confirm = oracle.Confirm
 				cp.SetRequeue(oracle.Requeue)
@@ -157,7 +157,7 @@ func TestTransferFlushLocalInterleavings(t *testing.T) {
 						cancel()
 					}
 				}
-				service, err := buckyd.New(buckyd.Config{TmpDir: t.TempDir()}, db)
+				service, err := buckyd.New(buckyd.Config{TmpDir: root}, db)
 				if err != nil {
 					t.Fatal(err)
 				}

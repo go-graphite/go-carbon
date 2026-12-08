@@ -19,6 +19,9 @@ func openTestStore(t testing.TB, dir string, opts store.Options) (*store.Store, 
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
+	if opts.MemTableSize == 0 {
+		opts.MemTableSize = 1 << 20
+	}
 	fs, loaded := testStoreFiles.LoadOrStore(dir, vfs.NewMem())
 	if !loaded {
 		t.Cleanup(func() { testStoreFiles.Delete(dir) })

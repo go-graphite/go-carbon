@@ -23,7 +23,7 @@ func TestLongNamesPersistAndReopen(t *testing.T) {
 			c := &fakeCache{}
 			p := newOOOTestPersister(t, filepath.Join(root, "unused"), c)
 			opts := store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, CacheSize: 1 << 20, MemTableSize: 1 << 20}
-			db, err := store.Open(filepath.Join(root, "db"), opts)
+			db, err := openTestStore(t, filepath.Join(root, "db"), opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -42,7 +42,7 @@ func TestLongNamesPersistAndReopen(t *testing.T) {
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			db, err = store.Open(filepath.Join(root, "db"), opts)
+			db, err = openTestStore(t, filepath.Join(root, "db"), opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,7 +90,7 @@ func TestSharedStoreDropsNamesOverLimit(t *testing.T) {
 	root := t.TempDir()
 	c := &fakeCache{}
 	p := newOOOTestPersister(t, filepath.Join(root, "unused"), c)
-	db, err := store.Open(filepath.Join(root, "db"), store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	db, err := openTestStore(t, filepath.Join(root, "db"), store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}

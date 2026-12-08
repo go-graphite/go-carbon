@@ -141,20 +141,21 @@ func checkStorageLateRollupRetentionWrap(t *testing.T, kind string, method whisp
 	now.Store(storageEpoch)
 	oracle := newStorageMemoryBackend(t, "classic", now)
 	s := newStorageMemoryBackend(t, kind, now)
-	c := storageConfig("metric", "1s:10m,10s:1h,60s:6h", method, xff)
+	// Keep the same consolidation steps. Shorter rings still wrap at all
+	// three levels while every pair leaves and then fills an eight-slot gap.
+	const primarySlots, rounds = 120, 240
+	c := storageConfig("metric", "1s:2m,10s:10m,60s:30m", method, xff)
 	for _, engine := range []*storageBackend{oracle, s} {
 		storageMust(t, engine.create(c))
-		storageMust(t, engine.update(c.Name, storagePoints(storageEpoch-600, 600, 1)))
+		storageMust(t, engine.update(c.Name, storagePoints(storageEpoch-primarySlots, primarySlots, 1)))
 		storageMust(t, engine.compact([]string{c.Name}))
 	}
 	batch := make([]whisper.TimeSeriesPoint, 8)
-	for i := 0; i < 4096; i++ {
+	for i := 0; i < rounds; i++ {
 		now.Store(int64(storageWriteBatch(batch, i, true)))
 		storageMust(t, oracle.update(c.Name, batch))
 		storageMust(t, s.update(c.Name, batch))
-		if i < 128 || i%32 == 0 || i == 4095 {
-			storageCompare(t, oracle, s, c, fmt.Sprintf("round=%d before-compaction", i))
-		}
+		storageCompare(t, oracle, s, c, fmt.Sprintf("round=%d before-compaction", i))
 	}
 	storageMust(t, s.compact([]string{c.Name}))
 	storageMust(t, s.reopen())

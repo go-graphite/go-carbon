@@ -14,6 +14,7 @@ import (
 )
 
 func TestIncrementalArchiveRetainsOriginalBytesAndSharedWrites(t *testing.T) {
+	t.Parallel()
 	p, cache, db, destination := incrementalPersisterFixture(t)
 	defer db.Close()
 	archive := filepath.Join(filepath.Dir(destination), "archive")
@@ -55,6 +56,7 @@ func TestIncrementalArchiveCrashBoundariesResume(t *testing.T) {
 	t.Parallel()
 	for _, boundary := range []string{"owned", "archived-2", "unlink-2", "directory-synced"} {
 		t.Run(boundary, func(t *testing.T) {
+			t.Parallel()
 			p, _, db, destination := incrementalPersisterFixture(t)
 			defer func() { _ = db.Close() }()
 			archive := filepath.Join(filepath.Dir(destination), "new", "archive")
@@ -75,7 +77,7 @@ func TestIncrementalArchiveCrashBoundariesResume(t *testing.T) {
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			db, err = store.Open(destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath, SyncInterval: time.Hour}))
+			db, err = openTestStore(t, destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath, SyncInterval: time.Hour}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -99,6 +101,7 @@ func TestIncrementalArchiveCrashBoundariesResume(t *testing.T) {
 }
 
 func TestIncrementalArchiveRejectsForeignTargetAndChangedRoot(t *testing.T) {
+	t.Parallel()
 	p, _, db, destination := incrementalPersisterFixture(t)
 	defer db.Close()
 	archive := filepath.Join(filepath.Dir(destination), "archive")
@@ -135,6 +138,7 @@ func TestIncrementalArchiveRejectsForeignTargetAndChangedRoot(t *testing.T) {
 }
 
 func TestIncrementalArchiveNestedNamespaceRejectsSymlink(t *testing.T) {
+	t.Parallel()
 	p, _, db, destination := incrementalPersisterFixture(t)
 	defer db.Close()
 	// Move an existing original into a nested namespace before conversion.

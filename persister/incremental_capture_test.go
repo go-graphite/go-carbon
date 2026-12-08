@@ -10,15 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-graphite/go-carbon/helper"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 	whisper "github.com/go-graphite/go-whisper"
 )
 
 func TestIncrementalCaptureShardsKeepRootIdleDuringConcurrentConversions(t *testing.T) {
-	if isolatedStorageTest(t) {
-		return
-	}
+	t.Parallel()
 	p, _, db, _ := incrementalPersisterFixture(t)
 	defer db.Close()
 	ctx := context.Background()
@@ -35,18 +34,29 @@ func TestIncrementalCaptureShardsKeepRootIdleDuringConcurrentConversions(t *test
 	if err != nil {
 		t.Fatal("fixture has no OOO sidecar: ", err)
 	}
-	const metrics = 16
+	if incrementalCaptureShards != 256 {
+		t.Fatalf("capture layout has %d shards, want 256", incrementalCaptureShards)
+	}
 	names := []string{"metric"}
-	for i := 1; i < metrics; i++ {
-		name := fmt.Sprintf("metric%d", i)
-		path := filepath.Join(p.rootPath, name+".wsp")
-		if err := os.WriteFile(path, main, 0600); err != nil {
-			t.Fatal(err)
+	firstShard := helper.HashString(names[0]) % incrementalCaptureShards
+	// Exercise both ends of the on-disk shard layout and two conversions
+	// that must share the same parent.
+	for index, shard := range []uint64{0, incrementalCaptureShards - 1, firstShard} {
+		for i := 0; ; i++ {
+			name := fmt.Sprintf("metric-%d-%d", index, i)
+			if helper.HashString(name)%incrementalCaptureShards != shard {
+				continue
+			}
+			path := filepath.Join(p.rootPath, name+".wsp")
+			if err := os.WriteFile(path, main, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(whisper.OutOfOrderSidecarPath(path), sidecar, 0600); err != nil {
+				t.Fatal(err)
+			}
+			names = append(names, name)
+			break
 		}
-		if err := os.WriteFile(whisper.OutOfOrderSidecarPath(path), sidecar, 0600); err != nil {
-			t.Fatal(err)
-		}
-		names = append(names, name)
 	}
 	// Empty/read-only startup pays for no capture shards. The first real
 	// conversion prepares just its shard before taking its snapshot. Once
@@ -62,8 +72,13 @@ func TestIncrementalCaptureShardsKeepRootIdleDuringConcurrentConversions(t *test
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("first conversion prepared unused shards: %v %v", entries, err)
 	}
-	// Warm all parents to measure their stability across further conversions.
-	for shard := range uint64(incrementalCaptureShards) {
+	// Warm only the parents the concurrent conversions will use.
+	usedShards := make(map[uint64]bool)
+	for _, name := range names {
+		shard := helper.HashString(name) % incrementalCaptureShards
+		usedShards[shard] = true
+	}
+	for shard := range usedShards {
 		if _, err := p.incrementalCaptureDir(shard); err != nil {
 			t.Fatal(err)
 		}
@@ -72,8 +87,8 @@ func TestIncrementalCaptureShardsKeepRootIdleDuringConcurrentConversions(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 256 {
-		t.Fatalf("capture root has %d entries, want 256 shard parents", len(entries))
+	if len(entries) != len(usedShards) {
+		t.Fatalf("capture root has %d entries, want %d shard parents", len(entries), len(usedShards))
 	}
 	// A fixed old mtime detects even transient mkdir/rmdir entries that a
 	// before/after directory listing would miss, without polling or sleeps.
@@ -101,7 +116,7 @@ func TestIncrementalCaptureShardsKeepRootIdleDuringConcurrentConversions(t *test
 	}
 	var group sync.WaitGroup
 	start := make(chan struct{})
-	errs := make(chan error, metrics)
+	errs := make(chan error, len(names))
 	for _, name := range names {
 		group.Go(func() {
 			<-start
@@ -151,19 +166,18 @@ func TestIncrementalCaptureShardsKeepRootIdleDuringConcurrentConversions(t *test
 		}
 		assertOriginalsReclaimed(t, p, name)
 	}
-	t.Logf("%d OOO conversions used %d shard parents; capture root unchanged", metrics, used)
+	t.Logf("%d OOO conversions used %d shard parents; capture root unchanged", len(names), used)
 }
 
 // The shared store uses the same store-open cleanup: recursively remove the reserved root,
 // without interpreting its entries. Flat and sharded leftovers are therefore
 // disposable in both versions, regardless of the durable ownership boundary.
 func TestIncrementalCaptureScratchRecoveryAndR21Layout(t *testing.T) {
-	if isolatedStorageTest(t) {
-		return
-	}
+	t.Parallel()
 	for _, boundary := range []string{"staged", "owned"} {
 		t.Run(boundary, func(t *testing.T) {
-			p, _, db, destination := incrementalPersisterFixture(t)
+			t.Parallel()
+			p, _, db, destination := incrementalDiskFixture(t, &whisperio.ContinuationCodec{})
 			t.Cleanup(func() {
 				if db != nil {
 					_ = db.Close()

@@ -16,16 +16,15 @@ import (
 )
 
 func TestMirrorOOOCompactionWindows(t *testing.T) {
-	t.Parallel()
+	if isolatedStorageTest(t) {
+		return
+	}
 	for _, expired := range []bool{false, true} {
 		name := "live"
 		if expired {
 			name = "expired"
 		}
 		t.Run(name, func(t *testing.T) {
-			if storageClockMatrix(t) {
-				return
-			}
 			for _, method := range []whisper.AggregationMethod{whisper.Average, whisper.Sum, whisper.First, whisper.Last, whisper.Min, whisper.Max} {
 				for _, xff := range []float32{0, 0.5, 1} {
 					t.Run(method.String()+"/"+fmtFloat(xff), func(t *testing.T) { testMirrorOOOCompactionWindows(t, method, xff, expired) })

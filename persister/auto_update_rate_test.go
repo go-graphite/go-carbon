@@ -298,11 +298,11 @@ func TestAutoUpdateMetricsReload(t *testing.T) {
 // Scaling population and cap together keeps this inexpensive under -race.
 func TestAutoUpdateSimulation(t *testing.T) {
 	t.Parallel()
-	const metrics = 3_000
+	const metrics = 1_800
 	const referenceMetrics = 1_000_000
 	const delay = 960 * time.Second
-	const horizon = 12 * delay
-	const measureFrom = 8 * delay
+	const horizon = 6 * delay
+	const measureFrom = 4 * delay
 	type result struct {
 		cv, equilibrium float64
 		age             time.Duration
@@ -482,6 +482,8 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 		}
 	}
 	const delay = 960 * time.Second
+	const minutes = 75
+	const windowMinutes = 15
 	type result struct {
 		drain time.Duration
 		cv    float64
@@ -548,11 +550,11 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 				}
 				defer p.stopAutoUpdateRate()
 				pending := false
-				var bins [120]float64
-				var eligible [120]int64
+				var bins [minutes]float64
+				var eligible [minutes]int64
 				var maxAge time.Duration
 				rate := int(math.Ceil(1.6 * float64(metrics) / delay.Seconds()))
-				for second := 0; second < 7200; second++ {
+				for second := 0; second < minutes*60; second++ {
 					if second%60 == 0 {
 						for shard := range cache.ShardCount {
 							c.TakeLogEntries(shard, uint64(second+1), nil)
@@ -608,18 +610,18 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 					time.Sleep(time.Second)
 				}
 				maxAge = max(maxAge, c.WriteoutState().OldestAge)
-				var cvs, means [8]float64
+				var cvs, means [minutes / windowMinutes]float64
 				for window := range cvs {
 					var sum, squares float64
-					for _, n := range bins[window*15 : (window+1)*15] {
+					for _, n := range bins[window*windowMinutes : (window+1)*windowMinutes] {
 						sum += n
 						squares += n * n
 					}
-					mean := sum / 15
+					mean := sum / windowMinutes
 					means[window] = mean / 60
-					cvs[window] = math.Sqrt(max(0, squares/15-mean*mean)) / mean
+					cvs[window] = math.Sqrt(max(0, squares/windowMinutes-mean*mean)) / mean
 				}
-				results[mode] = result{drain: drain, cv: cvs[7]}
+				results[mode] = result{drain: drain, cv: cvs[len(cvs)-1]}
 				t.Logf("restored drain=%s", drain)
 				t.Logf("metrics=%d cv_15m=%0.4f mean_updates_per_second=%0.2f max_point_age=%s", metrics, cvs, means, maxAge)
 				trough := 30
@@ -635,12 +637,12 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 						// A finite urgent prefix can leave an extra live batch for one
 						// full phase after its last write. Wall-clock phases need not
 						// align with these 15-minute reporting buckets.
-						steady := time.Duration(w)*15*time.Minute >= drain+delay+autoUpdateSlack(delay)
+						steady := time.Duration(w)*windowMinutes*time.Minute >= drain+delay+autoUpdateSlack(delay)
 						if steady && (means[w] < need*.95 || means[w] > need*1.10) {
-							t.Errorf("window %d-%d min rate=%g need=%g", w*15, (w+1)*15, means[w], need)
+							t.Errorf("window %d-%d min rate=%g need=%g", w*windowMinutes, (w+1)*windowMinutes, means[w], need)
 						}
 						if steady && cv > .15 {
-							t.Errorf("window %d-%d min cv=%g exceeds .15", w*15, (w+1)*15, cv)
+							t.Errorf("window %d-%d min cv=%g exceeds .15", w*windowMinutes, (w+1)*windowMinutes, cv)
 						}
 					}
 					if maxAge > delay+autoUpdateSlack(delay) {

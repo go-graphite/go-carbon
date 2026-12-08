@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	whisper "github.com/go-graphite/go-whisper"
 )
 
@@ -26,10 +27,9 @@ func parallelStorageCase(t *testing.T) {
 }
 
 func newStorageMemoryBackend(t *testing.T, kind string, now *atomic.Int64) *storageBackend {
-	s := newStorageBackend(t, kind, now)
-	if s.db == nil {
-		s.files = make(storageMemoryFS)
-	}
+	s := &storageBackend{kind: kind, dir: "/fixture", now: now, fs: vfs.NewMem(), files: make(storageMemoryFS)}
+	storageMust(t, s.open())
+	t.Cleanup(func() { storageMust(t, s.close()) })
 	return s
 }
 

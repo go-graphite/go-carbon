@@ -12,26 +12,28 @@ import (
 )
 
 func TestRestartLiveInputAdmissionWithYoungCache(t *testing.T) {
-	for _, mode := range []int{-1, 1000} {
-		t.Run(map[int]string{-1: "automatic", 1000: "fixed"}[mode], func(t *testing.T) {
+	const scale = 10
+	for _, mode := range []int{-1, 1000 / scale} {
+		t.Run(map[int]string{-1: "automatic", 1000 / scale: "fixed"}[mode], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				const input = 340000
+				// Keep the modeled update cost and admission ratios at one-tenth load.
+				const input = 340000 / scale
 				const batch = 10
 				started := time.Now()
 				var writes atomic.Uint64
 				budget := restartcpu.NewWithCPU(20, func() float64 {
-					return 2*time.Since(started).Seconds() + float64(writes.Load())*.00001
+					return 2*time.Since(started).Seconds() + float64(writes.Load())*(.00001*scale)
 				})
-				budget.SetSteadyRate(1000) // The predecessor's smaller load cannot fund current input.
+				budget.SetSteadyRate(1000 / scale) // The predecessor's smaller load cannot fund current input.
 				p := &Whisper{recv: func(chan bool) string { return "live.metric" }}
-				p.SetWorkers(96)
+				p.SetWorkers(12)
 				p.SetMaxUpdatesPerSecond(mode)
-				p.SetRestartBudget(budget, func() float64 { return 100000. / 1800 })
+				p.SetRestartBudget(budget, func() float64 { return 100000. / scale / 1800 })
 				p.SetAutoUpdateRate(func() cache.WriteoutState {
 					return cache.WriteoutState{LivePoints: uint64(time.Since(started).Seconds() * input),
-						Metrics: 100000, Points: 1000000, Eligible: 100000,
+						Metrics: 100000 / scale, Points: 1000000 / scale, Eligible: 100000 / scale,
 						MaxDelay: 30 * time.Minute, MeanDelay: 30 * time.Minute, OldestAge: time.Since(started)}
-				}, 1, 5000)
+				}, 1, 5000/scale)
 				p.SetMockStore(func() (StoreFunc, func()) {
 					return func(string) {
 						time.Sleep(time.Millisecond)

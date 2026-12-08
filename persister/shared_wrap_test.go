@@ -15,7 +15,7 @@ import (
 // Drive the actual compressed file writer through multiple circular wraps. The
 // late duplicate stays in the finest retention but changes a buffered rollup.
 func TestMirrorRetentionWrapVisibleRollups(t *testing.T) {
-	if storageClockMatrix(t) {
+	if isolatedStorageTest(t) {
 		return
 	}
 	now := time.Unix(1792432631, 0)
@@ -30,7 +30,7 @@ func TestMirrorRetentionWrapVisibleRollups(t *testing.T) {
 				root := t.TempDir()
 				cache := &fakeCache{}
 				p := newOOOTestPersister(t, filepath.Join(root, "original"), cache)
-				p.schemas[0].Retentions = whisper.MustParseRetentionDefs("1s:20s,5s:2m,30s:10m")
+				p.schemas[0].Retentions = whisper.MustParseRetentionDefs("1s:20s,5s:1m,30s:10m")
 				p.aggregation.Default.aggregationMethod = method
 				p.aggregation.Default.xFilesFactor = float64(xff)
 				db, err := openTestStore(t, filepath.Join(root, "exact"), store.Options{ExactBlocks: true, Now: func() time.Time { return now }})
@@ -45,7 +45,8 @@ func TestMirrorRetentionWrapVisibleRollups(t *testing.T) {
 					cache.add(metric, base-int64(age), float64(age)+0.1)
 				}
 				p.store(metric)
-				for seq := 0; seq < 40; seq++ {
+				// Cover multiple 20s wraps and expire the oldest 5s rollups.
+				for seq := 0; seq < 24; seq++ {
 					stamp := base + int64(3*(seq+1))
 					now = time.Unix(stamp+2, 0)
 					for _, age := range []int64{3, 2, 1} {
@@ -61,7 +62,7 @@ func TestMirrorRetentionWrapVisibleRollups(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					for _, age := range []int{8, 20, 100, 240} {
+					for _, age := range []int{8, 20, 50, 240} {
 						from, until := int(now.Unix())-age, int(now.Unix())-1
 						want, err := w.Fetch(from, until)
 						if err != nil {

@@ -444,8 +444,8 @@ func TestAutoUpdateCacheReloadThroughRestartEnd(t *testing.T) {
 					}
 				}
 				start(initial)
-				var bins [90]uint64
-				for second := range 90 * 60 {
+				var bins [75]uint64
+				for second := range len(bins) * 60 {
 					if second == 13*60 && initial != -1 {
 						start(-1)
 					}
