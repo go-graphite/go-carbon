@@ -89,14 +89,17 @@ func sourceUnchanged(t *testing.T, root string, before map[string]sourceFileStat
 }
 func sourceConfig(t *testing.T, root string, existingSecret ...string) (string, string) {
 	t.Helper()
-	secret := filepath.Join(t.TempDir(), "jwt")
-	if err := os.WriteFile(secret, []byte("source-test-secret"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	dir := t.TempDir()
+	var secret string
 	if len(existingSecret) != 0 {
 		secret = existingSecret[0]
+	} else {
+		secret = filepath.Join(dir, "jwt")
+		if err := os.WriteFile(secret, []byte("source-test-secret"), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	cfg := filepath.Join(t.TempDir(), "carbon.conf")
+	cfg := filepath.Join(dir, "carbon.conf")
 	body := fmt.Sprintf("[whisper]\nstorage-backend = 'pebble-chunk'\nstore-dir = %q\n[buckyd]\nauth-jwt-secret-file = %q\ntmpdir = %q\nmax_transfers = 2\n", root, secret, filepath.Join(root, "must-not-create"))
 	if err := os.WriteFile(cfg, []byte(body), 0600); err != nil {
 		t.Fatal(err)
@@ -267,20 +270,31 @@ func sourceCounts(t *testing.T, state string) map[string]int {
 }
 
 func TestServeReadOnlySyncDifferential(t *testing.T) {
+	t.Parallel()
 	for _, continuation := range []bool{false, true} {
+		// Build one stopped store per format. The windowed case uses a copy
+		// because independently opened readers each require the store lock.
+		seed, names := sourceFixture(t, continuation)
+		config, secret := sourceConfig(t, seed)
 		for _, window := range []bool{false, true} {
 			t.Run(fmt.Sprintf("continuation=%v/window=%v", continuation, window), func(t *testing.T) {
 				t.Parallel()
 
-				root, names := sourceFixture(t, continuation)
-				_, secret := sourceConfig(t, root)
-				copied := filepath.Join(t.TempDir(), "copy")
-				if err := os.CopyFS(copied, os.DirFS(root)); err != nil {
-					t.Fatal(err)
+				root, rocfg := seed, config
+				if window {
+					root = filepath.Join(t.TempDir(), "copy")
+					if err := os.CopyFS(root, os.DirFS(seed)); err != nil {
+						t.Fatal(err)
+					}
+					rocfg, _ = sourceConfig(t, root, secret)
 				}
-				rocfg, _ := sourceConfig(t, copied, secret)
-				before := sourceTree(t, copied)
-				db, err := chunkstore.Open(root, sourceOptions(continuation))
+				before := sourceTree(t, root)
+				// Reopen the same saved bytes for the writable source.
+				memory := sourceFixtureFS{vfs.NewMem()}
+				if copied, err := vfs.Clone(vfs.Default, memory, seed, "/source"); err != nil || !copied {
+					t.Fatalf("clone writable source: copied=%t, err=%v", copied, err)
+				}
+				db, err := chunkstore.Open("/source", sourceOptions(continuation).WithFS(memory))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -288,7 +302,7 @@ func TestServeReadOnlySyncDifferential(t *testing.T) {
 				var oracle map[string]chunkstore.Snapshot
 				var counts map[string]int
 				syncFrom := func(readonly bool) {
-					target, err := chunkstore.Open(filepath.Join(t.TempDir(), "target"), sourceOptions(continuation))
+					target, err := chunkstore.Open("/target", sourceOptions(continuation).WithFS(sourceFixtureFS{vfs.NewMem()}))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -337,7 +351,7 @@ func TestServeReadOnlySyncDifferential(t *testing.T) {
 							if err := source.Close(); err != nil {
 								t.Error(err)
 							}
-							sourceUnchanged(t, copied, before)
+							sourceUnchanged(t, root, before)
 						}()
 					} else {
 						sourceCfg = buckyd.Config{JWTSecretFile: secret, TmpDir: t.TempDir(), TransferSources: []string{"127.0.0.1"}, MaxTransfers: 2}
@@ -347,7 +361,7 @@ func TestServeReadOnlySyncDifferential(t *testing.T) {
 					sourceHTTP, stopSource := sourceService(t, source, sourceCfg)
 					defer stopSource()
 					if readonly {
-						sourceUnchanged(t, copied, before)
+						sourceUnchanged(t, root, before)
 					}
 					state := filepath.Join(t.TempDir(), "sync")
 					namesFile := filepath.Join(t.TempDir(), "names")
@@ -413,27 +427,8 @@ func TestServeReadOnlySyncDifferential(t *testing.T) {
 		}
 	}
 }
-func waitSource(t *testing.T, origin, token string) {
-	t.Helper()
-	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		req, _ := http.NewRequest("GET", origin+"/v1/transfer/status", nil)
-		req.Header.Set("X-Buckyd-Authorization", token)
-		resp, err := client.Do(req)
-		if err == nil {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode == 200 {
-				return
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("read-only source did not become ready")
-}
-
 func TestServeReadOnlyAuthAndRoutes(t *testing.T) {
+	t.Parallel()
 	root, _ := sourceFixture(t, true)
 	config, secret := sourceConfig(t, root)
 	before := sourceTree(t, root)
@@ -541,9 +536,11 @@ func TestServeReadOnlyAuthAndRoutes(t *testing.T) {
 }
 
 func TestServeReadOnlyFailsClosed(t *testing.T) {
+	t.Parallel()
 	seed, _ := sourceFixture(t, false)
 	for _, failure := range []string{"missing-store", "missing-lock", "bad-format", "bad-binding", "missing-secret", "active-writer"} {
 		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
 			root := filepath.Join(t.TempDir(), "store")
 			if failure != "missing-store" {
 				if err := os.CopyFS(root, os.DirFS(seed)); err != nil {
@@ -604,7 +601,23 @@ func TestServeReadOnlyProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type sourceProcessLog struct {
+	output bytes.Buffer
+	ready  chan struct{}
+}
+
+func (log *sourceProcessLog) Write(p []byte) (int, error) {
+	n, err := log.output.Write(p)
+	if log.ready != nil && bytes.Contains(log.output.Bytes(), []byte("storectl read-only source listening on ")) {
+		close(log.ready)
+		log.ready = nil
+	}
+	return n, err
+}
+
 func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "store")
 	db, err := chunkstore.Open(root, sourceOptions(false))
 	if err != nil {
@@ -639,7 +652,8 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	}
 	command := exec.Command(executable, "-test.run=^TestServeReadOnlyProcess$", "-test.v")
 	command.Env = append(os.Environ(), "STORECTL_READONLY_TEST_CONFIG="+config, "STORECTL_READONLY_TEST_LISTEN="+address)
-	var log bytes.Buffer
+	ready := make(chan struct{})
+	log := sourceProcessLog{ready: ready}
 	command.Stdout = &log
 	command.Stderr = &log
 	if err := command.Start(); err != nil {
@@ -656,7 +670,19 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	}()
 	origin := "http://" + address
 	token := sourceJWT(t, secret, []string{"*"}, []string{"read"})
-	waitSource(t, origin, token)
+	select {
+	case <-ready:
+	case err := <-done:
+		waited = true
+		t.Fatalf("read-only source exited before listening: %v\n%s", err, log.output.String())
+	case <-time.After(15 * time.Second):
+		t.Fatal("read-only source did not become ready")
+	}
+	status := sourceRequest(t, "GET", origin+"/v1/transfer/status", token, "")
+	_ = status.Body.Close()
+	if status.StatusCode != http.StatusOK {
+		t.Fatalf("read-only source status: %d", status.StatusCode)
+	}
 	sourceUnchanged(t, root, before)
 	pin := sourceRequest(t, "POST", origin+"/v1/native/source", token, "{}")
 	var session struct{ ID string }
@@ -702,7 +728,7 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	case err := <-done:
 		waited = true
 		if err != nil {
-			t.Fatalf("SIGTERM shutdown: %v\n%s", err, log.String())
+			t.Fatalf("SIGTERM shutdown: %v\n%s", err, log.output.String())
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("SIGTERM did not stop active export")
@@ -716,6 +742,7 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 }
 
 func TestServeReadOnlyRetainsMigrationBinding(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "store")
 	original := t.TempDir()
 	options := sourceOptions(true)
