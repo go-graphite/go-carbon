@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 )
@@ -27,7 +28,10 @@ func TestColdPackOfflineUnpackDowngrade(t *testing.T) {
 		return
 	}
 	for _, mode := range []string{"unpack", "float-downgrade"} {
-		t.Run(mode, func(t *testing.T) { testColdPackOfflineDowngrade(t, mode) })
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			testColdPackOfflineDowngrade(t, mode)
+		})
 	}
 }
 
@@ -173,9 +177,11 @@ func testColdPackDowngradeRetries(t *testing.T, mode string) {
 				codec.err = errors.New("injected metric failure")
 			}
 
-			db, err := store.Open(filepath.Join(t.TempDir(), "store"), store.Options{
+			// Keep the real Pebble passes, checkpoints and reader fence, with
+			// an independent in-memory store for each injected failure.
+			db, err := store.Open("/store", (store.Options{
 				ExactBlocks: true, TimeBuckets: true, Continuation: codec, CacheSize: 2 << 20, MemTableSize: 1 << 20,
-			})
+			}).WithFS(vfs.NewMem()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -209,7 +215,7 @@ func testColdPackDowngradeRetries(t *testing.T, mode string) {
 			// Use the valid state after physical unpacking but before lowering
 			// the reader fence. The retry subject then exercises real Store pass,
 			// checkpoint and fence state without depending on an uncontended
-			// physical publication finishing within2ms on a shared CI runner.
+			// physical publication finishing within 2ms on a shared CI runner.
 			// TestColdPackOfflineUnpackDowngrade covers the actual rewrite and
 			// exact snapshots through the CLI, including close/reopen.
 			prepareRetryFixture(t, ctx, db, mode, packedFormat)
