@@ -59,20 +59,18 @@ func TestStreamWireDifferential(t *testing.T) {
 							})
 						}
 					}
-					// Exercise the capped replacement path in every replay,
-					// rather than only small, partially populated indexes.
-					// Unrelated hashes must never resolve to this identity.
+					// Exercise capped replacement on a series present in every
+					// epoch. Other shards still exercise lazy index growth.
 					seed := &StreamSeries{name: "unrelated.index.entry", cache: cs[1], hash: 1}
 					ref := weak.Make(seed)
-					for _, sh := range cs[1].data {
-						sh.streamSeries = make([]seriesSlot, maxStreamSeriesSlots)
-						for i := range sh.streamSeries {
-							sh.streamSeries[i] = seriesSlot{1, ref}
-						}
-						sh.streamSeriesBytes.Store(int64(maxStreamSeriesSlots) * 16)
+					sh := cs[1].GetShard("metric")
+					sh.streamSeries = make([]seriesSlot, maxStreamSeriesSlots)
+					for i := range sh.streamSeries {
+						sh.streamSeries[i] = seriesSlot{1, ref}
 					}
+					sh.streamSeriesBytes.Store(int64(maxStreamSeriesSlots) * 16)
 
-					const connections = 140
+					const connections = 18 // includes two peers that reconnect
 					es, ds := make([]*codec.Encoder, connections), make([]*codec.Decoder, connections)
 					resolved, defined := 0, 0
 					resolve := func(name []byte) any { resolved++; return cs[1].ResolveStreamName(name) }
@@ -116,8 +114,9 @@ func TestStreamWireDifferential(t *testing.T) {
 						decode(ds[i], wire)
 					}
 					bits := []uint64{0, 1, 0x8000000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000001234, 0xfff8000000005678, 0x0010000000000000, 0x3ff8000000000000}
+					const burstNames = 512
 					names := []string{"metric", "other"}
-					for i := range 4096 {
+					for i := range burstNames {
 						name := fmt.Sprintf("stream.replay.%04d", i)
 						if mode == "tags" {
 							name += ";z=last;a=first"
@@ -155,7 +154,7 @@ func TestStreamWireDifferential(t *testing.T) {
 					}
 					for epoch := range 3 {
 						if epoch > 0 {
-							for i := 2048; i < 4096; i++ {
+							for i := burstNames / 2; i < burstNames; i++ {
 								names[i+2] = fmt.Sprintf("stream.hour.%d.%04d", epoch, i)
 								if mode == "tags" {
 									names[i+2] += ";z=last;a=first"

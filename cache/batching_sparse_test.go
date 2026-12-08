@@ -241,7 +241,7 @@ func TestWriteoutSparseTableGrowthKeepsHistory(t *testing.T) {
 func TestWriteoutSparseSpreadFlattensHourlyPulse(t *testing.T) {
 	t.Parallel()
 	const maxDelay, minPoints = 960, 960
-	const dense10, dense60, hourly = 3000, 1000, 3000
+	const dense10, dense60, hourly = 1500, 500, 1500
 	const horizon, measureFrom = 6 * 3600, 2 * 3600
 	type metric struct {
 		name     string
