@@ -168,6 +168,7 @@ func TestMigrationCollectorReportsStoreAndMigration(t *testing.T) {
 }
 
 func TestCollectorReportsStoredPoints(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1700120040, 0)
 	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: &whisperio.ContinuationCodec{}, Now: func() time.Time { return now }})
 	if err != nil {
@@ -272,6 +273,7 @@ func TestCollectorReportsPersisterTimingsAndMemory(t *testing.T) {
 }
 
 func TestMigrationCollectorRelayoutPauseReasons(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: &whisperio.ContinuationCodec{}, RelayoutMinFreeBytes: ^uint64(0), RelayoutWorkers: 4, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)

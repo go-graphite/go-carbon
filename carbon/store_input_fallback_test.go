@@ -16,7 +16,6 @@ import (
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/handoff"
-	"github.com/go-graphite/go-carbon/persister"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/lomik/zapwriter"
 )
@@ -353,7 +352,7 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 		{"capable successor never asks", "silent", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if isolatedTestProcessSerial(t) {
+			if isolatedHandoffTestProcess(t) {
 				return
 			}
 			defer zapwriter.Test()()
@@ -373,33 +372,9 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 			accepted.install(t)
 
 			root := t.TempDir()
-			cfg := handoffTestConfig(t, root)
 			// Every second the clients write stays within retention and in
 			// the past, however long the restart takes.
-			if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte("[all]\npattern = .*\nretentions = 1s:6h\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			schemas, err := persister.ReadWhisperSchemas(cfg.Whisper.SchemasFilename)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg.Whisper.Schemas = schemas
-			cfg.Whisper.StorageBackend = "pebble-chunk"
-			cfg.Whisper.StoreEncoding = "exact"
-			cfg.Whisper.StoreIncrementalMigration = true
-			cfg.Whisper.FLock = true
-			cfg.Whisper.StoreDir = t.TempDir()
-			cfg.Whisper.StoreCacheSize = 8 << 20
-			cfg.Whisper.StoreMemTableSize = 8 << 20
-			cfg.Whisper.StoreMigrationWorkers = 1
-			cfg.Whisper.StoreMigrationMinFreeBytes = 0
-			cfg.Whisper.StoreMigrationBytesInFlight = 8 << 20
-			cfg.Whisper.StoreMigrationControlFile = filepath.Join(root, "migration-control.json")
-			cfg.Buckyd.Enabled = false
-			if err := os.MkdirAll(cfg.Whisper.DataDir, 0750); err != nil {
-				t.Fatal(err)
-			}
-			incrementalLease(t, cfg, 1, 0)
+			cfg := incrementalHandoffTestConfig(t, root, "1s:6h")
 			cfg.Dump.StoreInputHandoff = true
 
 			first := New(filepath.Join(root, "go-carbon.conf"))

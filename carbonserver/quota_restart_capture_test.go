@@ -88,6 +88,9 @@ func TestRestartCaptureEnforcesCreationQuota(t *testing.T) {
 }
 
 func TestNativeRestartCaptureQuotaAndThroughput(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires reopening the persistent store and restoring its quota checkpoint")
+	}
 	t.Parallel()
 	for _, mapped := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mapped=%t", mapped), func(t *testing.T) {

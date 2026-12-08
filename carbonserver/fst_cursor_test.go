@@ -58,9 +58,11 @@ func TestFSTCursorMatchesVellum(t *testing.T) {
 		cuts = slices.Compact(cuts)
 		for _, joined := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%d/joined=%t", iter, joined), func(t *testing.T) {
-				data := buildTestFST(t, shaped)
+				var data []byte
 				if joined {
 					data = joinTestFST(t, shaped, cuts)
+				} else {
+					data = buildTestFST(t, shaped)
 				}
 				c, err := newFSTCursor(data)
 				if err != nil {

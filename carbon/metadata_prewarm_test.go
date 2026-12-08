@@ -570,14 +570,15 @@ func testMetadataPrewarmCheckpointMatchesReads(t *testing.T, legacy bool) {
 }
 
 func TestMetadataPrewarmCheckpointSavePressure(t *testing.T) {
-	_, cfg := sharedAppConfig(t)
+	t.Parallel()
+	cfg := NewConfig()
 	cfg.Whisper.StoreMetadataCachePrewarm = true
 	cfg.Whisper.StoreMetadataCacheWarmFirst = new(bool)
 	checkpoint := true
 	cfg.Whisper.StoreMetadataCacheCheckpoint = &checkpoint
 	cfg.Whisper.StoreMetadataCacheSize = 4 << 20
 	cfg.Cache.MaxSize = 2
-	db, err := store.Open(cfg.Whisper.StoreDir, store.Options{MetadataCacheSize: 4 << 20, MetadataCacheCheckpoint: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	db, err := store.Open(t.TempDir(), store.Options{MetadataCacheSize: 4 << 20, MetadataCacheCheckpoint: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}

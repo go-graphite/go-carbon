@@ -57,7 +57,10 @@ func joinTestFSTValues(t testing.TB, keys [][]byte, values []uint64, cuts []int)
 		t.Fatal(err)
 	}
 	var shardData bytes.Buffer
-	b, err := vellum.New(&shardData, nil)
+	// These small fixtures still have shared suffixes. Size the registry to
+	// the fixture so resetting it for each shard touches fewer empty slots.
+	opts := &vellum.BuilderOpts{Encoder: 1, RegistryTableSize: max(256, len(keys)), RegistryMRUSize: 2}
+	b, err := vellum.New(&shardData, opts)
 	if err != nil {
 		t.Fatal(err)
 	}

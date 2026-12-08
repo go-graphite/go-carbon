@@ -344,10 +344,7 @@ func TestPredecessorCrashProcess(t *testing.T) {
 	}
 	stamp, _ := strconv.ParseInt(os.Getenv("HANDOFF_CRASH_STAMP"), 10, 64)
 	app := startIncrementalApp(t, os.Getenv("HANDOFF_CRASH_CONFIG"))
-	if !app.Carbonserver.HasMappedIndex() {
-		app.Stop()
-		app = startIncrementalApp(t, os.Getenv("HANDOFF_CRASH_CONFIG"))
-	}
+	awaitHandoffSnapshot(t, app)
 	app.Persister.Stop()
 	app.Persister = nil
 	for phase := range 2 {

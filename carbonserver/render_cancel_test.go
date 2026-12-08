@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 // A slow storage reader must not keep a canceled render's entire worker pool
@@ -14,8 +16,7 @@ func TestRenderCancellationReleasesQueuedWorkers(t *testing.T) {
 	t.Parallel()
 	for _, count := range []int{1, 12} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			t.Parallel()
-			l, files, leafs := fetchWorkersFixture(t, count)
+			l, files, leafs := fetchWorkersFixtureOnFS(t, count, "/store", vfs.NewMem())
 			l.maxFetchDataGoroutines = 3
 			l.maxMetricsRendered = count
 			db := l.getMetricStore()

@@ -260,6 +260,24 @@ func releaseCrashReference(t *testing.T) *store.Store {
 	return openReleaseCrashStore(t, "reference", vfs.NewMem())
 }
 
+func releaseCrashOracle(t *testing.T) store.Snapshot {
+	t.Helper()
+	ref := releaseCrashReference(t)
+	defer ref.Close()
+	want := releaseCrashPoints()
+	if err := ref.UpdateMany(t.Context(), want.Metric, want.Data); err != nil {
+		t.Fatal(err)
+	}
+	if err := ref.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := ref.Snapshot(t.Context(), want.Metric)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
 func openReleaseCrashStore(t *testing.T, dir string, fs vfs.FS) *store.Store {
 	t.Helper()
 	opts := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, Now: func() time.Time { return time.Unix(1700001000, 0) }}
@@ -287,8 +305,11 @@ func TestStartupSpoolReleaseCrashProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := releaseCrashPoints()
-	for _, point := range want.Data {
-		if err := s.shards[0].Write(points.OnePoint(want.Metric, point.Value, point.Timestamp).AppendBinary(nil), 1); err != nil {
+	// Retire the same one-point prefix and retain two later segments. The
+	// crash windows do not depend on one file per point in the retained tail.
+	for _, data := range [][]points.Point{want.Data[:1], want.Data[1:32], want.Data[32:]} {
+		p := &points.Points{Metric: want.Metric, Data: data}
+		if err := s.shards[0].Write(p.AppendBinary(nil), len(data)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -349,11 +370,12 @@ func TestStartupSpoolReleaseCrashProcess(t *testing.T) {
 
 func TestStartupSpoolReleaseCrashBitDifferential(t *testing.T) {
 	parallelTestMatrix(t) // Each crash stage owns independent files and globals.
+	oracle := releaseCrashOracle(t)
 	for _, stage := range []string{"before_replay", "after_replay_before_persist", "after_confirm_before_sync", "after_persist", "after_unlink", "after_directory_sync", "after_release"} {
 		t.Run(stage, func(t *testing.T) {
-			if isolatedTestProcess(t) {
-				return
-			}
+			parallelTestMatrix(t)
+			isolatedTestSlots <- struct{}{}
+			t.Cleanup(func() { <-isolatedTestSlots })
 			root := t.TempDir()
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -392,19 +414,6 @@ func TestStartupSpoolReleaseCrashBitDifferential(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := db.Snapshot(ctx, "release.crash")
-			if err != nil {
-				t.Fatal(err)
-			}
-			ref := releaseCrashStore(t, filepath.Join(t.TempDir(), "reference"))
-			defer ref.Close()
-			want := releaseCrashPoints()
-			if err := ref.UpdateMany(ctx, want.Metric, want.Data); err != nil {
-				t.Fatal(err)
-			}
-			if err := ref.Sync(); err != nil {
-				t.Fatal(err)
-			}
-			oracle, err := ref.Snapshot(ctx, want.Metric)
 			if err != nil {
 				t.Fatal(err)
 			}

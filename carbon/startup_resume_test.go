@@ -341,11 +341,12 @@ func TestStartupHistoryDurabilityCrashProcess(t *testing.T) {
 
 func TestStartupHistoryDurabilityCrashBitDifferential(t *testing.T) {
 	parallelTestMatrix(t) // Each crash stage owns independent files and globals.
+	oracle := releaseCrashOracle(t)
 	for _, stage := range []string{"before_replay", "after_replay", "after_confirm", "before_store_sync", "after_store_sync", "after_unlink", "after_directory_sync", "after_unlock", "after_prefix_advance", "snapshot_synced", "cursor_synced", "cursor_renamed", "cursor_committed"} {
 		t.Run(stage, func(t *testing.T) {
-			if isolatedTestProcess(t) {
-				return
-			}
+			parallelTestMatrix(t)
+			isolatedTestSlots <- struct{}{}
+			t.Cleanup(func() { <-isolatedTestSlots })
 			root := t.TempDir()
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -392,22 +393,13 @@ func TestStartupHistoryDurabilityCrashBitDifferential(t *testing.T) {
 			if err = db.Sync(); err != nil {
 				t.Fatal(err)
 			}
-			ref := releaseCrashReference(t)
-			defer ref.Close()
-			if err = ref.UpdateMany(ctx, want.Metric, want.Data); err != nil {
-				t.Fatal(err)
-			}
 			a, err := db.Snapshot(ctx, want.Metric)
-			if err != nil {
-				t.Fatal(err)
-			}
-			b, err := ref.Snapshot(ctx, want.Metric)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for i, archive := range a.Archives {
 				for j, p := range archive.Points {
-					q := b.Archives[i].Points[j]
+					q := oracle.Archives[i].Points[j]
 					if p.Timestamp != q.Timestamp || math.Float64bits(p.Value) != math.Float64bits(q.Value) {
 						t.Fatal("crash changed stored bits", i, j)
 					}

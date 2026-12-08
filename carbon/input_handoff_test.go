@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -136,15 +137,42 @@ const handoffRecoveryCacheSize = 16 << 20
 // handoffTestConfig is a compressed, checkpointing store with plaintext input.
 func handoffTestConfig(t *testing.T, root string) *Config {
 	t.Helper()
-	config := testConfig(t, root)
-	if err := os.WriteFile(filepath.Join(root, "schemas.conf"), []byte("[all]\npattern = .*\nretentions = 1s:1h\n"), 0600); err != nil {
+	return handoffTestConfigWithRetention(t, root, "1s:1h")
+}
+
+// incrementalHandoffTestConfig sets up an exact shared store with conversion paused.
+func incrementalHandoffTestConfig(t *testing.T, root, retention string) *Config {
+	t.Helper()
+	cfg := handoffTestConfigWithRetention(t, root, retention)
+	cfg.Whisper.StorageBackend = "pebble-chunk"
+	cfg.Whisper.StoreEncoding = "exact"
+	cfg.Whisper.StoreIncrementalMigration = true
+	cfg.Whisper.FLock = true
+	cfg.Whisper.StoreDir = t.TempDir()
+	cfg.Whisper.StoreCacheSize = 8 << 20
+	cfg.Whisper.StoreMemTableSize = 8 << 20
+	cfg.Whisper.StoreMigrationWorkers = 1
+	cfg.Whisper.StoreMigrationMinFreeBytes = 0
+	cfg.Whisper.StoreMigrationBytesInFlight = 8 << 20
+	cfg.Whisper.StoreMigrationControlFile = filepath.Join(root, "migration-control.json")
+	cfg.Buckyd.Enabled = false
+	incrementalLease(t, cfg, 1, 0)
+	return cfg
+}
+
+func handoffTestConfigWithRetention(t *testing.T, root, retention string) *Config {
+	t.Helper()
+	cpus := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() { runtime.GOMAXPROCS(cpus) })
+	cfg := NewConfig()
+	cfg.Whisper.DataDir = root
+	cfg.Whisper.SchemasFilename = filepath.Join(root, "schemas.conf")
+	if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte("[all]\npattern = .*\nretentions = "+retention+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	app := New(config)
-	if err := app.ParseConfig(); err != nil {
+	if err := loadWhisperConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
-	cfg := app.Config
 	cfg.Whisper.Compressed = true
 	// Repeated corrections to an already persisted compressed point need
 	// the existing out-of-order policy, independently of restart handoff.
@@ -180,7 +208,7 @@ func handoffTestConfig(t *testing.T, root string) *Config {
 	// Repeated full index snapshots are incidental to input handoff. Keep them
 	// active without letting snapshot I/O starve the paced TCP writers.
 	cfg.Carbonserver.ScanFrequency = &Duration{200 * time.Millisecond}
-	cfg.Carbonserver.FileListCache = filepath.Join(t.TempDir(), "flc")
+	cfg.Carbonserver.FileListCache = filepath.Join(root, "flc")
 	cfg.Carbonserver.FileListCacheVersion = 2
 	cfg.Carbonserver.QueryCacheEnabled = false
 	cfg.Carbonserver.FindCacheEnabled = false
@@ -248,7 +276,7 @@ func testRestartHandsInputOver(t *testing.T) {
 		{"legacy shared owner reads only", false, true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if isolatedTestProcess(t) {
+			if isolatedHandoffTestProcess(t) {
 				return
 			}
 			defer zapwriter.Test()()
@@ -259,18 +287,14 @@ func testRestartHandsInputOver(t *testing.T) {
 				cfg.Whisper.StoreEncoding = "exact"
 				cfg.Whisper.StoreMirrorFiles = true
 				cfg.Whisper.StoreDir = t.TempDir()
+				cfg.Whisper.StoreCacheSize = 8 << 20
+				cfg.Whisper.StoreMemTableSize = 8 << 20
 			}
 			first := New(filepath.Join(root, "go-carbon.conf"))
 			first.Config = cfg
 			cfg = startHandoffTestApp(t, first)
 			defer first.Stop()
-			deadline := time.Now().Add(5 * time.Second)
-			for !first.Carbonserver.HasMappedIndex() {
-				if time.Now().After(deadline) {
-					t.Fatal("first snapshot did not complete", zapwriter.TestString())
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			awaitHandoffSnapshot(t, first)
 
 			next := New(filepath.Join(root, "go-carbon.conf"))
 			nextConfig := *cfg
@@ -368,7 +392,7 @@ func testRestartHandsInputOver(t *testing.T) {
 					}
 				})
 			}
-			deadline = time.Now().Add(5 * time.Second)
+			deadline := time.Now().Add(5 * time.Second)
 			created := 0.0
 			for {
 				// Realtime names can precede their Whisper headers. A restart

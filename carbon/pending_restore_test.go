@@ -320,9 +320,16 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 		t.Fatal("pending recovery stalled", zapwriter.TestString())
 	}
 	deadline = time.Now().Add(5 * time.Second)
-	for !next.Carbonserver.MetricExists("live.only") {
+	for {
+		// The name can be indexed before its Whisper file or cached value
+		// becomes visible to a render. Wait for the value to be present;
+		// the assertions below still check its exact value.
+		values, _, err := read()
+		if _, ok := values[liveKey]; ok && err == nil && next.Carbonserver.MetricExists("live.only") {
+			break
+		}
 		if time.Now().After(deadline) {
-			t.Fatal("live metric was not indexed", zapwriter.TestString())
+			t.Fatal("live metric was not indexed and readable", zapwriter.TestString())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

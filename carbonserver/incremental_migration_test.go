@@ -74,6 +74,9 @@ func incrementalWireReply(t *testing.T, l *CarbonserverListener, c incrementalWi
 }
 
 func TestIncrementalMixedAPIAndMappedIndexSurviveReclamation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires converting and reclaiming Whisper files across an index rebuild")
+	}
 	t.Parallel()
 	cachePath, root, entries := mutableSnapshotFixture(t)
 	now := time.Now().Unix()

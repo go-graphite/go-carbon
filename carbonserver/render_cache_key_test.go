@@ -179,6 +179,7 @@ func renderKeyMix(seed int64) []map[timeRange][]target {
 }
 
 func TestRenderKeyMix(t *testing.T) {
+	t.Parallel()
 	requests := renderKeyMix(1)
 	for _, canonical := range []bool{false, true} {
 		l := NewCarbonserverListener(nil)

@@ -18,14 +18,23 @@ func TestFLCv2MembersReadAsOneStream(t *testing.T) {
 	// Three members are enough to cross both a first and a later boundary.
 	// Asking for eight workers also exercises the worker limit.
 	const total = 2 * 65536
-	entries := make([]FLCEntry, total)
+	count := total
+	if testing.Short() {
+		count = 4096
+	}
+	entries := make([]FLCEntry, count)
 	for i := range entries {
 		entries[i] = FLCEntry{Path: "/a/b" + strconv.Itoa(i%97) + "/m" + strconv.Itoa(i) + ".wsp", LogicalSize: int64(i), PhysicalSize: int64(2 * i), DataPoints: int64(3 * i), FirstSeenAt: int64(4 * i)}
 	}
 	entry := func(i int, e *FLCEntry) { *e = entries[i] }
 	for _, c := range []struct{ n, workers int }{{0, 1}, {1, 1}, {4096, 1}, {total, 3}, {total, 8}} {
 		t.Run(fmt.Sprintf("entries=%d/workers=%d", c.n, c.workers), func(t *testing.T) {
-			t.Parallel()
+			if c.n > count {
+				t.Skip("multi-member file list cache round trip")
+			}
+			if c.n == total {
+				t.Parallel()
+			}
 			n, workers := c.n, c.workers
 			path := filepath.Join(t.TempDir(), "flc")
 			f, err := os.Create(path)

@@ -59,21 +59,26 @@ func (s *pausedReadHandoffStore) TryUpdateManyMaintained(ctx context.Context, na
 // an incoming correction after PopNotConfirmed and the failed-write requeue.
 func TestSharedReadDoesNotWaitForCommit(t *testing.T) {
 	t.Parallel()
+	now := time.Now().Unix()
+	root, seed := slowCommitFixture(t, now)
 	for _, maintained := range []bool{false, true} {
 		for _, phase := range []string{"before-commit", "after-commit", "failed-commit"} {
 			label := phase
 			if maintained {
 				label += "/maintained"
 			}
-			t.Run(label, func(t *testing.T) { checkReadDuringSlowSharedCommit(t, phase, maintained) })
+			t.Run(label, func(t *testing.T) {
+				checkReadDuringSlowSharedCommit(t, root, seed, now, phase, maintained)
+			})
 		}
 	}
 }
 
-func checkReadDuringSlowSharedCommit(t *testing.T, phase string, maintained bool) {
+const slowCommitMetric = "slow.commit.handoff"
+
+func slowCommitFixture(t *testing.T, now int64) (string, *store.Store) {
+	t.Helper()
 	root, destination := t.TempDir(), t.TempDir()
-	const metric = "slow.commit.handoff"
-	now := time.Now().Unix()
 	path := filepath.Join(root, "slow", "commit", "handoff.wsp")
 	// Keep source creation independent of the change being tested.
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -89,11 +94,44 @@ func checkReadDuringSlowSharedCommit(t *testing.T, phase string, maintained bool
 	if err = w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := store.Open(destination, store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: root})
+	seed := openSlowCommitStore(t, root, destination)
+	p := persister.NewWhisper(root, nil, persister.NewWhisperAggregation(), nil, nil, nil, nil)
+	p.SetMetricStore(seed)
+	if err := p.SetIncrementalMigration(seed, destination); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.ConvertFile(t.Context(), slowCommitMetric); err != nil {
+		t.Fatal(err)
+	}
+	return root, seed
+}
+
+func openSlowCommitStore(t *testing.T, root, destination string) *store.Store {
+	t.Helper()
+	db, err := store.Open(destination, store.Options{
+		ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: root,
+		CacheSize: 1 << 20, MemTableSize: 1 << 20,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return db
+}
+
+func checkReadDuringSlowSharedCommit(t *testing.T, root string, seed *store.Store, now int64, phase string, maintained bool) {
+	// Each writer starts from the same owned metric. The source is shared
+	// read-only, and every commit touches a separate on-disk database.
+	destination := filepath.Join(t.TempDir(), "checkpoint")
+	if err := seed.Checkpoint(destination); err != nil {
+		t.Fatal(err)
+	}
+	db := openSlowCommitStore(t, root, destination)
+	const metric = slowCommitMetric
 	c := cache.New()
 	queue := make(chan string, 1)
 	finished := make(chan struct{})
@@ -108,10 +146,7 @@ func checkReadDuringSlowSharedCommit(t *testing.T, phase string, maintained bool
 	p := persister.NewWhisper(root, nil, persister.NewWhisperAggregation(), recv, c.PopNotConfirmed, func(batch *points.Points) { c.Confirm(batch); close(finished) }, c.Pop)
 	p.SetRequeue(func(batch *points.Points) { c.Requeue(batch); close(finished) })
 	p.SetMetricStore(db)
-	if err = p.SetIncrementalMigration(db, destination); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = p.ConvertFile(context.Background(), metric); err != nil {
+	if err := p.SetIncrementalMigration(db, destination); err != nil {
 		t.Fatal(err)
 	}
 	if maintained {

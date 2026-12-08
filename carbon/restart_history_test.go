@@ -179,6 +179,7 @@ func TestMetadataCheckpointLoadsAlongsideWriteout(t *testing.T) {
 }
 
 func TestMetadataPrewarmCompletesRestartBudget(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir(), store.Options{MetadataCacheSize: 1 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)

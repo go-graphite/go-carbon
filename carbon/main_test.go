@@ -1,7 +1,7 @@
 package carbon
 
 import (
-	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -38,6 +38,7 @@ func TestMain(m *testing.M) {
 		// exit grace period: the real daemon's capability response has no such delay.
 		syscall.Exit(0)
 	}
+	flag.Parse()
 
 	// Integration fixtures write only a few MiB. Production's percentage-based
 	// reserve can exceed all remaining space on a shared development machine,
@@ -78,13 +79,12 @@ func TestMain(m *testing.M) {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
-			for _, flag := range []string{"-handoff-protocol", "-input-handoff-protocol", "-shared-store-handoff-protocol", "-store-input-handoff-protocol"} {
-				if err := exec.Command(path, flag).Run(); err != nil {
-					var exit *exec.ExitError
-					if !errors.As(err, &exit) || exit.ExitCode() != 2 {
-						fmt.Fprintln(os.Stderr, err)
-						os.Exit(1)
-					}
+			// Warm each executable path once. Every protocol uses this same
+			// binary and the individual cases still exercise the real probes.
+			if !testing.Short() {
+				if err := exec.Command(path, "-handoff-protocol").Run(); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
 				}
 			}
 		}

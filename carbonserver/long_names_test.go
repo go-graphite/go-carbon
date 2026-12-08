@@ -14,6 +14,7 @@ import (
 )
 
 func TestLongNamesReadFindAndGlob(t *testing.T) {
+	t.Parallel()
 	const now = 1700000000
 	for _, trie := range []bool{false, true} {
 		t.Run(map[bool]string{false: "trigram", true: "trie"}[trie], func(t *testing.T) {
