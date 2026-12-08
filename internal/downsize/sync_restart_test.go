@@ -50,6 +50,7 @@ func TestSyncRestartWindowDifferential(t *testing.T) {
 	t.Parallel()
 	for _, stage := range []string{"capabilities", "source-pin", "selection-stream", "pull-before", "pull-lost-ack", "expired-pin", "handover", "source-export-503"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			source, target, oracle := nativeControllerStore(t), nativeControllerStore(t), nativeControllerStore(t)

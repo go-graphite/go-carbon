@@ -35,8 +35,10 @@ func (f *legacyExpiryFixture) ExpirationEvidence(_ context.Context, host string,
 // The first invocation writes actual legacy rows with no frontier or seals.
 // Resume has modern endpoints; only recorded destructive events reopen data.
 func TestSyncLegacyObservationSelectiveAdoption(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"none", "target_write", "expiry", "delete", "donor", "gap", "gap_checkpoint", "outside_gap", "older_event"} {
 		t.Run(change, func(t *testing.T) {
+			t.Parallel()
 			f, o := newRedoHarness(t)
 			o.noCopy = true
 			f.unsupported = true
@@ -142,6 +144,7 @@ func TestSyncLegacyObservationSelectiveAdoption(t *testing.T) {
 }
 
 func TestSyncAdoptedLegacyWritesAndDonorChanges(t *testing.T) {
+	t.Parallel()
 	f, o := newRedoHarness(t)
 	o.noCopy = true
 	f.unsupported = true

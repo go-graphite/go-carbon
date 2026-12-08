@@ -3,6 +3,7 @@ package downsize
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -40,25 +42,42 @@ func (f *proofFixture) Proofs(_ context.Context, store string, names []string) (
 		}
 		h := sha256.New()
 		fmt.Fprintln(h, f.epoch, store, n, f.store(store).archives[n])
-		var steps []int64
-		for step := range f.store(store).points[n] {
-			steps = append(steps, step)
-		}
-		sort.Slice(steps, func(i, j int) bool { return steps[i] < steps[j] })
-		for _, step := range steps {
-			var times []int64
-			for ts := range f.store(store).points[n][step] {
-				times = append(times, ts)
-			}
-			sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
-			for _, ts := range times {
-				fmt.Fprintln(h, step, ts, math.Float64bits(f.store(store).points[n][step][ts]))
-			}
-		}
+		_, _ = h.Write(proofFixturePoints(f.store(store).points[n], math.MinInt64, math.MaxInt64))
 		out[i] = hex.EncodeToString(h.Sum(nil))
 	}
 	return out, nil
 }
+
+// proofFixturePoints encodes each timestamp and exact value in a stable order.
+func proofFixturePoints(points map[int64]map[int64]float64, from, until int64) []byte {
+	steps := make([]int64, 0, len(points))
+	for step := range points {
+		steps = append(steps, step)
+	}
+	slices.Sort(steps)
+	var data []byte
+	var times []int64
+	for _, step := range steps {
+		times = times[:0]
+		for ts := range points[step] {
+			if ts >= from && ts < until {
+				times = append(times, ts)
+			}
+		}
+		if len(times) == 0 {
+			continue
+		}
+		slices.Sort(times)
+		data = binary.LittleEndian.AppendUint64(data, uint64(step))
+		data = binary.LittleEndian.AppendUint64(data, uint64(len(times)))
+		for _, ts := range times {
+			data = binary.LittleEndian.AppendUint64(data, uint64(ts))
+			data = binary.LittleEndian.AppendUint64(data, math.Float64bits(points[step][ts]))
+		}
+	}
+	return data
+}
+
 func (f *proofFixture) Digest(ctx context.Context, store string, names []string, from, until int64) (map[string][]syncDigest, error) {
 	f.seenMu.Lock()
 	for _, n := range names {
@@ -116,6 +135,7 @@ func TestSyncTerminalRetryMutationFrontier(t *testing.T) {
 		{name: "old endpoint", change: func(f *proofFixture) { f.unsupported = true }, all: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f, o := frontierFixture(t)
 			if err := runSync(context.Background(), o, f); !errors.Is(err, ErrSyncResidual) {
 				t.Fatal(err)
@@ -208,27 +228,30 @@ func TestSyncFrontierReadyVerdicts(t *testing.T) {
 	t.Parallel()
 	for _, hole := range []bool{false, true} {
 		for _, copy := range []bool{false, true} {
-			var verdicts []string
-			for _, proof := range []bool{false, true} {
-				f, o, r := newReadyFixture(t, 100)
-				o.noCopy = !copy
-				if hole {
-					delete(f.store(syncT).points["metric.002"][3600], syncTestNow-5*3600)
+			t.Run(fmt.Sprintf("hole=%t/copy=%t", hole, copy), func(t *testing.T) {
+				t.Parallel()
+				var verdicts []string
+				for _, proof := range []bool{false, true} {
+					f, o, r := newReadyFixture(t, 100)
+					o.noCopy = !copy
+					if hole {
+						delete(f.store(syncT).points["metric.002"][3600], syncTestNow-5*3600)
+					}
+					var b syncReadyBackend = f
+					if proof {
+						b = readyProofFixture{f, &proofFixture{fakeSync: f.fakeSync, epoch: "one"}}
+					}
+					_ = runSyncReady(context.Background(), &o, r, b, func() error { return runSync(context.Background(), o, b) })
+					verdicts = append(verdicts, readReadyReport(t, o.state).Verdict)
 				}
-				var b syncReadyBackend = f
-				if proof {
-					b = readyProofFixture{f, &proofFixture{fakeSync: f.fakeSync, epoch: "one"}}
+				want := "READY"
+				if hole && !copy {
+					want = "NOT_READY"
 				}
-				_ = runSyncReady(context.Background(), &o, r, b, func() error { return runSync(context.Background(), o, b) })
-				verdicts = append(verdicts, readReadyReport(t, o.state).Verdict)
-			}
-			want := "READY"
-			if hole && !copy {
-				want = "NOT_READY"
-			}
-			if verdicts[0] != verdicts[1] || verdicts[0] != want {
-				t.Fatalf("hole=%v copy=%v verdicts=%v", hole, copy, verdicts)
-			}
+				if verdicts[0] != verdicts[1] || verdicts[0] != want {
+					t.Fatalf("hole=%v copy=%v verdicts=%v", hole, copy, verdicts)
+				}
+			})
 		}
 	}
 }

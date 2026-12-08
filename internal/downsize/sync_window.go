@@ -525,7 +525,11 @@ func (b *syncLiveBackend) copyWindowOnce(ctx context.Context, source, target str
 	progress, _ := ctx.Value(syncWindowProgressKey{}).(func(string, int, bool))
 	// Each worker completes all windows of one disjoint name range. This
 	// exposes fully processed names without waiting for a whole donor/window.
-	err := runSyncWindowRanges(ctx, len(names), b.o.copyStreams, func(ctx context.Context, start, end int) error {
+	rangeNames := b.windowRangeNames
+	if rangeNames == 0 {
+		rangeNames = int(nativeRangeNames)
+	}
+	err := runSyncWindowRanges(ctx, len(names), b.o.copyStreams, rangeNames, func(ctx context.Context, start, end int) error {
 		fresh := false
 		var retry error
 		for _, copy := range copies {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,8 @@ type pipedFakeSync struct {
 	active, peak, calls atomic.Int64
 	cancelAt            int64
 	cancel              context.CancelFunc
+	overlap             chan struct{}
+	overlapOnce         sync.Once
 }
 
 func (p *pipedFakeSync) copyPipelineDepth(string) int { return 4 }
@@ -26,10 +29,15 @@ func (p *pipedFakeSync) Copy(ctx context.Context, source, target string, names [
 	defer p.active.Add(-1)
 	for peak := p.peak.Load(); n > peak && !p.peak.CompareAndSwap(peak, n); peak = p.peak.Load() {
 	}
-	// Hold the first waves until another one arrives (or 2 s pass), so the
-	// test sees overlap however slowly the journal fsyncs on a loaded host.
-	for deadline := time.Now().Add(2 * time.Second); p.peak.Load() < 2 && time.Now().Before(deadline); {
-		time.Sleep(time.Millisecond)
+	// The first wave waits for a second wave to enter, regardless of how
+	// long journal writes take.
+	if n >= 2 {
+		p.overlapOnce.Do(func() { close(p.overlap) })
+	}
+	select {
+	case <-p.overlap:
+	case <-ctx.Done():
+		return syncCopyResult{}, ctx.Err()
 	}
 	if p.calls.Add(1) == p.cancelAt && p.cancel != nil {
 		p.cancel()
@@ -46,20 +54,32 @@ func pipedSyncFixture(t *testing.T, names int) (*pipedFakeSync, syncOptions, []s
 	var missing []string
 	for i := range names {
 		n := fmt.Sprintf("m.%03d", i)
-		f.put(syncD1, n, syncTestSchema)
+		putPipedSeries(f, syncD1, n)
 		missing = append(missing, n)
 	}
-	f.put(syncD1, "a.clean", syncTestSchema)
-	f.put(syncT, "a.clean", syncTestSchema)
+	putPipedSeries(f, syncD1, "a.clean")
+	putPipedSeries(f, syncT, "a.clean")
 	o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), streams: 2, batch: 2, maxRounds: 4,
 		now: func() time.Time { return time.Unix(syncTestNow, 0) }}
-	return &pipedFakeSync{fakeSync: f}, o, missing
+	return &pipedFakeSync{fakeSync: f, overlap: make(chan struct{})}, o, missing
+}
+
+func putPipedSeries(f *fakeSync, host, name string) {
+	s := f.store(host)
+	s.archives[name] = syncTestSchema
+	s.points[name] = map[int64]map[int64]float64{}
+	for _, a := range syncTestSchema {
+		_, until := syncWindow(syncTestNow, a, 0)
+		s.points[name][a.Step] = map[int64]float64{until - a.Step: 42}
+	}
 }
 
 func TestSyncCopyWavesOverlap(t *testing.T) {
 	t.Parallel()
-	p, o, missing := pipedSyncFixture(t, 60) // 15 waves of 4 names
-	if err := runSync(context.Background(), o, p); err != nil {
+	p, o, missing := pipedSyncFixture(t, 33) // eight full waves and a tail
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if err := runSync(ctx, o, p); err != nil {
 		t.Fatal(err)
 	}
 	if p.peak.Load() < 2 {
@@ -90,8 +110,11 @@ func TestSyncCopyWavesOverlap(t *testing.T) {
 // wave that has a receipt and copies every name the first run did not finish.
 func TestSyncCopyWavesResumeAfterCancel(t *testing.T) {
 	t.Parallel()
-	p, o, missing := pipedSyncFixture(t, 60)
-	ctx, cancel := context.WithCancel(context.Background())
+	p, o, missing := pipedSyncFixture(t, 33)
+	resumeCtx, stop := context.WithTimeout(t.Context(), 30*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancel(resumeCtx)
+	defer cancel()
 	p.cancel, p.cancelAt = cancel, 6
 	if err := runSync(ctx, o, p); err == nil {
 		t.Fatal("interrupted run must fail")
@@ -108,7 +131,7 @@ func TestSyncCopyWavesResumeAfterCancel(t *testing.T) {
 	}
 	before := len(p.copies)
 	p.cancel, p.cancelAt = nil, 0
-	if err := runSync(context.Background(), o, p); err != nil {
+	if err := runSync(resumeCtx, o, p); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range p.copies[before:] {

@@ -180,6 +180,7 @@ func newRestartFixture(t *testing.T, catalogs ...[]string) (*restartFixture, []s
 // finishes with every name copied, no failure and no abort; a rerun resumes.
 // Network and journal scheduling must not consume the synthetic stall budget.
 func TestPlanFreeCopyRidesThroughSourceAndTargetRestarts(t *testing.T) {
+	t.Parallel()
 	a, b := copyNames("a.", 1500), copyNames("b.", 1500)
 	f, froms, dst := newRestartFixture(t, a, b)
 	var wg sync.WaitGroup

@@ -21,6 +21,7 @@ import (
 
 // A gated native receiver proves overlap without racing wall-clock delays.
 func TestSyncWindowRangeTiming(t *testing.T) {
+	t.Parallel()
 	source := nativeControllerStore(t)
 	donor := httptest.NewServer(nativeControllerService(t, source))
 	defer donor.Close()
@@ -72,16 +73,18 @@ func TestSyncWindowRangeTiming(t *testing.T) {
 	defer dst.Close()
 	testCtx, cancel := context.WithCancel(t.Context())
 	defer cancel() // release gated handlers before closing either server on failure
-	names := copyNames("metric.", store.NativeMaxRangeNames*8)
+	const rangeNames = 4
+	names := copyNames("metric.", rangeNames*8)
 	for _, streams := range []int{1, 4} {
 		b := newSyncLiveBackend(syncLiveOptions{copyStreams: streams, hostWait: time.Nanosecond})
+		b.windowRangeNames = rangeNames
 		stop := b.beginWindowCopy()
 		peak.Store(0)
 		pulls.Store(0)
 		progressedBeforeLastPull.Store(false)
 		started := time.Now()
 		ctx := context.WithValue(testCtx, syncWindowProgressKey{}, func(_ string, n int, replayed bool) {
-			if n > 0 && !replayed && pulls.Load() < int64(len(names)/store.NativeMaxRangeNames) {
+			if n > 0 && !replayed && pulls.Load() < int64(len(names)/rangeNames) {
 				progressedBeforeLastPull.Store(true)
 			}
 		})
@@ -143,14 +146,14 @@ func TestSyncWindowProgressRetryDeduplicates(t *testing.T) {
 // Resume a serial journal with a parallel driver. Native identities, target
 // precedence and all float bits must match a clean serial reference.
 func TestSyncWindowParallelDifferentialResume(t *testing.T) {
-	previousLimit := nativeRangeNames
-	nativeRangeNames = 4
-	defer func() { nativeRangeNames = previousLimit }()
+	t.Parallel()
+	const rangeNames = 4
 	for _, status := range []int{0, http.StatusConflict, http.StatusRequestEntityTooLarge} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
 			source, target, oracle := nativeControllerStore(t), nativeControllerStore(t), nativeControllerStore(t)
-			names := copyNames("metric.", int(nativeRangeNames)*2+1)
+			names := copyNames("metric.", rangeNames*2+1)
 			for _, n := range names {
 				addPoints(t, source, n, math.Copysign(0, -1))
 			}
@@ -172,11 +175,11 @@ func TestSyncWindowParallelDifferentialResume(t *testing.T) {
 					r.Body = io.NopCloser(bytes.NewReader(raw))
 					var req struct{ Range store.NativeRange }
 					_ = json.Unmarshal(raw, &req)
-					if req.Range.Start >= nativeRangeNames && fail.Load() {
+					if req.Range.Start >= rangeNames && fail.Load() {
 						http.Error(w, "interrupted fill", 503)
 						return
 					}
-					reject := status == http.StatusConflict && slices.Contains(req.Range.Names, names[int(nativeRangeNames)+1]) || status == http.StatusRequestEntityTooLarge && len(req.Range.Names) > int(nativeRangeNames)/2
+					reject := status == http.StatusConflict && slices.Contains(req.Range.Names, names[rangeNames+1]) || status == http.StatusRequestEntityTooLarge && len(req.Range.Names) > rangeNames/2
 					if reject {
 						http.Error(w, "isolate rejected range", status)
 						return
@@ -193,22 +196,24 @@ func TestSyncWindowParallelDifferentialResume(t *testing.T) {
 			windows := syncRanges{{Name: "early", From: testMetricNow - 20, Until: testMetricNow - 10}, {Name: "late", From: testMetricNow - 10, Until: testMetricNow}}
 			good := slices.Clone(names)
 			if status == http.StatusConflict {
-				good = slices.Delete(good, int(nativeRangeNames)+1, int(nativeRangeNames)+2)
+				good = slices.Delete(good, rangeNames+1, rangeNames+2)
 			}
 			serial := newSyncLiveBackend(syncLiveOptions{copyStreams: 1})
+			serial.windowRangeNames = rangeNames
 			stop := serial.beginWindowCopy()
-			if res, err := serial.serialCopyWindowOracle(ctx, donor.URL, ref.URL, good, t.TempDir()+"/ref", windows); err != nil || res.Copied != len(good) {
+			if res, err := serial.serialCopyWindowOracle(ctx, donor.URL, ref.URL, good, t.TempDir()+"/ref", windows, rangeNames); err != nil || res.Copied != len(good) {
 				t.Fatal(res, err)
 			}
 			stop()
 			journal := t.TempDir() + "/copy"
 			stop = serial.beginWindowCopy()
-			if _, err := serial.serialCopyWindowOracle(ctx, donor.URL, dst.URL, names, journal, windows); err == nil {
+			if _, err := serial.serialCopyWindowOracle(ctx, donor.URL, dst.URL, names, journal, windows, rangeNames); err == nil {
 				t.Fatal("interrupted fill succeeded")
 			}
 			stop()
 			fail.Store(false)
 			parallel := newSyncLiveBackend(syncLiveOptions{copyStreams: 3})
+			parallel.windowRangeNames = rangeNames
 			var fresh, replayed atomic.Int64
 			progressCtx := context.WithValue(ctx, syncWindowProgressKey{}, func(_ string, n int, replay bool) {
 				if replay {
@@ -273,7 +278,7 @@ func TestSyncWindowRangeBudgetAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- runSyncWindowRanges(ctx, store.NativeMaxRangeNames*streams*2, streams, func(ctx context.Context, start, end int) error {
+		done <- runSyncWindowRanges(ctx, store.NativeMaxRangeNames*streams*2, streams, store.NativeMaxRangeNames, func(ctx context.Context, start, end int) error {
 			if end-start > store.NativeMaxRangeNames {
 				t.Error("unbounded range")
 			}

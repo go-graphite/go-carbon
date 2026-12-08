@@ -111,14 +111,14 @@ func TestSyncSourceAliasAndNamesFormat(t *testing.T) {
 
 // Several windows in one run must produce exactly the same target float bits
 // as the retained single-window orchestration, including target corrections.
-func TestSyncRepeatedWindowsDifferential2000(t *testing.T) {
+func TestSyncRepeatedWindowsDifferential(t *testing.T) {
 	t.Parallel()
 	windows := syncRanges{{Name: "closed", From: syncTestNow - 600, Until: syncTestNow - 480}, {Name: "shard", From: syncTestNow - 360, Until: syncTestNow - 240}, {Name: "dump", From: syncTestNow - 120, Until: syncTestNow}}
 	makeBackend := func() *fakeSync {
 		b := newFakeSync()
-		b.listPageSize = 397 // mismatched pages still cross every 500-name batch
+		b.listPageSize = 19 // discovery and 25-name verification batches cross boundaries
 		schema := []syncArchive{{Step: 60, Points: 10000}}
-		for i := range 2000 {
+		for i := range 103 {
 			n := fmt.Sprintf("metric.%04d", i)
 			for _, host := range []string{syncD1, syncT} {
 				st := b.store(host)
@@ -136,7 +136,7 @@ func TestSyncRepeatedWindowsDifferential2000(t *testing.T) {
 		return b
 	}
 	combined, separate := makeBackend(), makeBackend()
-	base := syncOptions{to: syncT, from: []string{syncD1}, batch: 500, streams: 4, maxRounds: 3, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	base := syncOptions{to: syncT, from: []string{syncD1}, batch: 25, streams: 4, maxRounds: 3, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	o := base
 	o.state = t.TempDir()
 	o.windows = windows

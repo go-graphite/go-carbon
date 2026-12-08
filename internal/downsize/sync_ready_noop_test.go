@@ -10,12 +10,15 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestReadyNoopPreservesFinishedVerdict(t *testing.T) {
+	t.Parallel()
 	for _, except := range []bool{false, true} {
 		t.Run(map[bool]string{false: "READY", true: "READY_EXCEPT"}[except], func(t *testing.T) {
+			t.Parallel()
 			f, o, r := redoReadyFixture(t)
 			if except {
 				o.issues, _ = openSyncIssues(o.state)
@@ -64,6 +67,7 @@ func TestReadyNoopPreservesFinishedVerdict(t *testing.T) {
 }
 
 func TestReadyCompletedVerifyResumesAtReady(t *testing.T) {
+	t.Parallel()
 	f, o, r := redoReadyFixture(t)
 	ctx := context.Background()
 	r.carbonAPI = ""
@@ -80,6 +84,7 @@ func TestReadyCompletedVerifyResumesAtReady(t *testing.T) {
 }
 
 func TestReadyChangedNameDoesNotReopenOtherNames(t *testing.T) {
+	t.Parallel()
 	f, o, r := redoReadyFixture(t)
 	ctx := context.Background()
 	if err := runSyncReady(ctx, &o, r, f, func() error { return runSync(ctx, o, f) }); err != nil {
@@ -102,35 +107,39 @@ func TestReadyChangedNameDoesNotReopenOtherNames(t *testing.T) {
 }
 
 func TestReadyRestartAttestationIsThenNoop(t *testing.T) {
-	f, o, r := redoReadyFixture(t)
-	ctx := context.Background()
-	if err := runSyncReady(ctx, &o, r, f, func() error { return runSync(ctx, o, f) }); err != nil {
-		t.Fatal(err)
-	}
-	before := f.snapshot()
-	f.ready.starts[syncT] += 7200
-	f.epoch = "new-process"
-	var clock atomic.Int64
-	clock.Store(syncTestNow + 7200)
-	o.now = func() time.Time { return time.Unix(clock.Add(1), 0) }
-	if err := runSyncReady(ctx, &o, r, f, func() error { t.Fatal("restarted old history"); return nil }); err != nil {
-		t.Fatal(err)
-	}
-	for call, n := range f.snapshot() {
-		if n > before[call] && call.From < syncTestNow-1 {
-			t.Fatalf("replayed original history: %+v", call)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f, o, r := redoReadyFixture(t)
+		ctx := context.Background()
+		if err := runSyncReady(ctx, &o, r, f, func() error { return runSync(ctx, o, f) }); err != nil {
+			t.Fatal(err)
 		}
-	}
-	settled := f.snapshot()
-	if err := runSyncReady(ctx, &o, r, f, func() error { t.Fatal("replayed finished recovery"); return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(settled, f.snapshot()) {
-		t.Fatal("data work after finished restart")
-	}
+		before := f.snapshot()
+		f.ready.starts[syncT] += 7200
+		f.epoch = "new-process"
+		var clock atomic.Int64
+		clock.Store(syncTestNow + 7200)
+		o.now = func() time.Time { return time.Unix(clock.Add(1), 0) }
+		if err := runSyncReady(ctx, &o, r, f, func() error { t.Fatal("restarted old history"); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		for call, n := range f.snapshot() {
+			if n > before[call] && call.From < syncTestNow-1 {
+				t.Fatalf("replayed original history: %+v", call)
+			}
+		}
+		settled := f.snapshot()
+		if err := runSyncReady(ctx, &o, r, f, func() error { t.Fatal("replayed finished recovery"); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(settled, f.snapshot()) {
+			t.Fatal("data work after finished restart")
+		}
+	})
 }
 
 func TestReadyNoopFailsClosedWithoutFrontier(t *testing.T) {
+	t.Parallel()
 	f, o, r := redoReadyFixture(t)
 	ctx := context.Background()
 	if err := runSyncReady(ctx, &o, r, f, func() error { return runSync(ctx, o, f) }); err != nil {
@@ -150,8 +159,10 @@ func TestReadyNoopFailsClosedWithoutFrontier(t *testing.T) {
 }
 
 func TestReadyNoopRepeatedBlock(t *testing.T) {
+	t.Parallel()
 	for _, except := range []bool{false, true} {
 		t.Run(fmt.Sprint(except), func(t *testing.T) {
+			t.Parallel()
 			f, o, r := redoReadyFixture(t)
 			block := filepath.Join(t.TempDir(), "block.json")
 			data := fmt.Sprintf(`{"target":%q,"donors":[%q,%q],"peers":[%q],"state":%q,"period":{"from":%d,"until":%d},"carbonapi_url":%q,"gap_ledger_complete":true}`, syncT, syncD1, syncD2, syncP, o.state, r.period[0].From, r.period[0].Until, r.carbonAPI)
@@ -204,6 +215,7 @@ func TestReadyNoopRepeatedBlock(t *testing.T) {
 }
 
 func TestReadyNoopUnavailableFenceDoesNotReplay(t *testing.T) {
+	t.Parallel()
 	f, o, r := redoReadyFixture(t)
 	ctx := context.Background()
 	if err := runSyncReady(ctx, &o, r, f, func() error { return runSync(ctx, o, f) }); err != nil {

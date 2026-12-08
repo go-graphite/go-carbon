@@ -17,6 +17,7 @@ func TestSyncRetryQuarantineFreshWindowProof(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"complete", "repaired", "still-mismatched", "cancelled", "cancelled-during-read"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			cancelled := strings.HasPrefix(mode, "cancelled")
 			f := newFakeSync()
 			args := syncCLIArgs(t, "--window", fmt.Sprintf("gap:%d:%d", syncTestNow-7200, syncTestNow-3600), "--no-full-history", "--include-short-retention", "--settle", "0s", "--max-rounds", "2", "--streams", "1")
@@ -38,7 +39,7 @@ func TestSyncRetryQuarantineFreshWindowProof(t *testing.T) {
 					continue
 				}
 				for _, host := range []string{syncD1, syncT} {
-					f.put(host, name, []syncArchive{{60, 10000}})
+					f.put(host, name, []syncArchive{{60, 180}})
 				}
 				f.store(syncT).points[name][60][syncTestNow-7200] = math.Copysign(0, -1)
 				delete(f.store(syncT).points[name][60], syncTestNow-7140)
@@ -72,7 +73,7 @@ func TestSyncRetryQuarantineFreshWindowProof(t *testing.T) {
 			retry.sync.now = c.sync.now
 			ctx := context.Background()
 			if mode == "still-mismatched" {
-				f.put(syncD1, "schema", []syncArchive{{1800, 10000}})
+				f.put(syncD1, "schema", []syncArchive{{1800, 6}})
 			}
 			if cancelled {
 				var cancel context.CancelFunc

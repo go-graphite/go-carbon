@@ -847,6 +847,8 @@ func (s *syncer) fullArchiveDigests(ctx context.Context, names []string, step, f
 	return out
 }
 
+const defaultFullVerifyBudget = int64(64 << 20)
+
 // checkFullArchive uses exactly the same serving-archive window and hole
 // comparison as full point reads. Equal count+hash at the expected step proves
 // there are no holes; every other result takes the original point comparison.
@@ -859,7 +861,10 @@ func (s *syncer) checkFullArchive(ctx context.Context, row *syncRow, names []str
 	// Four copies allow for the wire body, decoded values and decoder growth.
 	// This is a working-set budget, not a hard process limit: one name is the
 	// minimum request, and callers still need a process memory limit.
-	const budget = int64(64 << 20)
+	budget := s.fullVerifyBudget
+	if budget == 0 {
+		budget = defaultFullVerifyBudget
+	}
 	batch := fullVerifyBatchNames(len(names), len(s.o.from)+1, step, from, until, budget)
 	if batch >= len(names) {
 		return s.checkFullArchiveBatch(ctx, row, names, step, from, until, digests)

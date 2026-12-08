@@ -127,7 +127,9 @@ func (b *retryShapeBackend) WindowPresence(_ context.Context, _ string, names []
 }
 func TestSyncRetryRealShapeStopsBeforeCatalogVerification(t *testing.T) {
 	t.Parallel()
-	const verified, retried, unknown = 161068460, 22247, 19517
+	// Only the pending group is materialized. Keep a large prior pass and a
+	// mixed group of unresolved and resolved names to exercise terminal replay.
+	const verified, retried, unknown = 161068460, 47, 37
 	state := t.TempDir()
 	j, err := openSyncJournal(filepath.Join(state, "sync.jsonl"), "real-shape")
 	if err != nil {

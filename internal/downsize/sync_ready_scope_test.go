@@ -9,8 +9,10 @@ import (
 )
 
 func TestReadyScopeSelectionPreservesPriorJournal(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"window", "target", "donor", "ring", "covered", "block"} {
 		t.Run(change, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			state := filepath.Join(root, "state")
 			ring := filepath.Join(root, "ring.json")

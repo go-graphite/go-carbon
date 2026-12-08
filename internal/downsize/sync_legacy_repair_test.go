@@ -12,10 +12,12 @@ import (
 )
 
 func TestSyncLegacyUnionToRepair(t *testing.T) {
+	t.Parallel()
 	for _, round := range []int{2, 4} {
 		for _, rescan := range []bool{false, true} {
 			for _, restart := range []bool{false, true} {
 				t.Run(fmt.Sprintf("round%d/rescan=%v/restart=%v", round, rescan, restart), func(t *testing.T) {
+					t.Parallel()
 					s, j := phaseResumeFixture(t)
 					s.o.rescanAll = rescan
 					s.o.noCopy = false
@@ -145,6 +147,7 @@ func TestSyncLegacyUnionToRepair(t *testing.T) {
 // A completed sparse batch must never claim an adopted dirty name between its
 // endpoints. Reopening after that batch must retain the dirty observation.
 func TestSyncLegacyRepairSparseReceiptRestart(t *testing.T) {
+	t.Parallel()
 	s, j := phaseResumeFixture(t)
 	for _, r := range []syncRow{
 		{Kind: "verified", Round: 2, First: "b", Last: "b", Names: 1, Skipped: []syncSkip{{"b", "unavailable"}}},
@@ -170,6 +173,7 @@ func TestSyncLegacyRepairSparseReceiptRestart(t *testing.T) {
 }
 
 func TestSyncLegacyRepairPartialRestart(t *testing.T) {
+	t.Parallel()
 	s, j := phaseResumeFixture(t)
 	s.o.rescanAll = false
 	s.resume = syncPhasePosition{Phase: "verify", Round: 2}

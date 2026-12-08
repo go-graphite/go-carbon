@@ -15,7 +15,7 @@ import (
 
 // Frozen pre-parallel CopyWindow from 1c5cf3ebf. Keep this serial oracle
 // independent of the worker scheduler when comparing stored point bits.
-func (b *syncLiveBackend) serialCopyWindowOracle(ctx context.Context, source, target string, names []string, journalPath string, windows syncRanges) (syncCopyResult, error) {
+func (b *syncLiveBackend) serialCopyWindowOracle(ctx context.Context, source, target string, names []string, journalPath string, windows syncRanges, rangeNames int) (syncCopyResult, error) {
 	if b.o.noCopy {
 		return syncCopyResult{Failed: append([]string(nil), names...)}, nil
 	}
@@ -66,8 +66,8 @@ func (b *syncLiveBackend) serialCopyWindowOracle(ctx context.Context, source, ta
 		err = func() error {
 			defer func() { release() }()
 			defer j.close()
-			for start := 0; start < len(names); start += int(nativeRangeNames) {
-				end := min(start+int(nativeRangeNames), len(names))
+			for start := 0; start < len(names); start += rangeNames {
+				end := min(start+rangeNames, len(names))
 				t := task{Stream: id, Source: source, Target: target, Start: int64(start), End: int64(end)}
 				if saved, ok := j.tasks[taskKey(t)]; ok {
 					t = saved

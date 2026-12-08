@@ -65,6 +65,7 @@ type syncLiveBackend struct {
 	waitLog              time.Time
 	readTimeout          time.Duration // tests may shorten the verification read budget
 	retryTick            time.Duration // tests may shorten restart waits
+	windowRangeNames     int           // zero uses the native range limit
 	waits                atomic.Int64  // retries while a store was unavailable
 	busy                 atomic.Int64  // retries after 429 (all transfer slots taken)
 	timings              sync.Map      // phase + store -> *syncIOTime

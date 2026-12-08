@@ -54,6 +54,7 @@ func seedReceiptResume(t *testing.T, s *syncer, large bool) {
 }
 
 func TestSyncReceiptResumeLegacySpill(t *testing.T) {
+	t.Parallel()
 	large := os.Getenv("STORECTL_RECEIPT_SCALE") == "1"
 	s, j := phaseResumeFixture(t)
 	s.o.batch = 2

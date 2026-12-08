@@ -118,7 +118,7 @@ func resumeFixtureOptions(state string, streams, batch int) syncOptions {
 // run, each once, and the resume repeats no completed wave.
 func TestSyncResumeFixtureMatchesUninterrupted(t *testing.T) {
 	t.Parallel()
-	const names, streams, batch = 3000, 4, 25
+	const names, streams, batch = 251, 4, 3
 	whole := newResumeFixture([]string{"http://s0:4242", "http://s1:4242"}, names)
 	if err := runSync(context.Background(), resumeFixtureOptions(t.TempDir(), streams, batch), whole); err != nil {
 		t.Fatal(err)

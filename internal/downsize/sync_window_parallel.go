@@ -26,14 +26,14 @@ func syncWindowProgressContext(ctx context.Context, report func(int, bool)) cont
 
 // Fixed workers and an unbuffered queue bound live range data by streams, not
 // catalog size. Every exit joins workers before journals or source pins close.
-func runSyncWindowRanges(ctx context.Context, names, streams int, run func(context.Context, int, int) error) error {
+func runSyncWindowRanges(ctx context.Context, names, streams, rangeNames int, run func(context.Context, int, int) error) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	// The outer CopyWindow owns restart retries. Nested splits and optional
 	// accounting must return unavailable ranges to this pass, releasing their
 	// pins and worker slots so unrelated ranges can finish first.
 	ctx = context.WithValue(ctx, syncWindowAttemptKey{}, true)
-	rangeNames := min(chunkstore.NativeMaxRangeNames, max(1, int(nativeRangeNames)))
+	rangeNames = min(chunkstore.NativeMaxRangeNames, max(1, rangeNames))
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	var retryMu sync.Mutex

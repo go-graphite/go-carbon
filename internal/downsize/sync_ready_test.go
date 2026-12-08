@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -50,6 +51,7 @@ func (f *readyFixture) Readback(ctx context.Context, _, name string, from, until
 	}
 	return v, e
 }
+
 func newReadyFixture(t *testing.T, n int) (*readyFixture, syncOptions, syncReadyOptions) {
 	t.Helper()
 	f := &readyFixture{fakeSync: newFakeSync(), starts: map[string]float64{}}
@@ -145,6 +147,7 @@ func TestReadyGates(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			f, o, r := newReadyFixture(t, 100)
 			tt.change(f, &o, &r)
 			err := runSyncReady(context.Background(), &o, r, f, func() error { return runSync(context.Background(), o, f) })
@@ -162,70 +165,74 @@ func TestReadyGates(t *testing.T) {
 }
 func TestReadyRestartDuringRunFillsAndAccepts(t *testing.T) {
 	t.Parallel()
-	f, o, r := newReadyFixture(t, 100)
-	// Model a target restart in the initial sync: new input points are absent on
-	// target even though the pre-restart journal says verification is complete.
-	timestamp := syncTestNow - 3600
-	clock := syncTestNow - 7200
-	o.now = func() time.Time { return time.Unix(clock, 0) }
-	r.period[0].Until = syncTestNow - 10800
-	err := runSyncReady(context.Background(), &o, r, f, func() error {
-		if err := runSync(context.Background(), o, f); err != nil {
-			return err
+	synctest.Test(t, func(t *testing.T) {
+		f, o, r := newReadyFixture(t, 100)
+		// Model a target restart in the initial sync: new input points are absent on
+		// target even though the pre-restart journal says verification is complete.
+		timestamp := syncTestNow - 3600
+		clock := syncTestNow - 7200
+		o.now = func() time.Time { return time.Unix(clock, 0) }
+		r.period[0].Until = syncTestNow - 10800
+		err := runSyncReady(context.Background(), &o, r, f, func() error {
+			if err := runSync(context.Background(), o, f); err != nil {
+				return err
+			}
+			clock = syncTestNow
+			f.starts[syncT]++
+			delete(f.store(syncT).points["metric.001"][3600], timestamp)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		clock = syncTestNow
-		f.starts[syncT]++
-		delete(f.store(syncT).points["metric.001"][3600], timestamp)
-		return nil
+		report := readReadyReport(t, o.state)
+		if report.Restarts[0].From > timestamp || report.Restarts[0].Until <= timestamp {
+			t.Fatal("restart input gap was not covered", report.Restarts)
+		}
+		if report.Verdict != "READY" || len(report.Restarts) != 1 || len(f.copies) == 0 {
+			t.Fatalf("missing recovery: %+v copies=%v", report, f.copies)
+		}
+		if _, ok := f.store(syncT).points["metric.001"][3600][timestamp]; !ok {
+			t.Fatal("restart hole not filled")
+		}
+		paths, _ := filepath.Glob(filepath.Join(o.state, "ready-recovery-*", "sync.jsonl"))
+		if len(paths) != 1 {
+			t.Fatal("no fresh recovery journal", paths)
+		}
+		data, err := os.ReadFile(paths[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var header syncRow
+		if err := json.Unmarshal([]byte(strings.SplitN(string(data), "\n", 2)[0]), &header); err != nil {
+			t.Fatal(err)
+		}
+		var scope map[string]any
+		if err := json.Unmarshal([]byte(header.Identity), &scope); err != nil {
+			t.Fatal(err)
+		}
+		if scope["full_history"] == true || scope["windows"] != report.Restarts.String() {
+			t.Fatalf("bound restart repeated original full-history proof: %s", header.Identity)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	report := readReadyReport(t, o.state)
-	if report.Restarts[0].From > timestamp || report.Restarts[0].Until <= timestamp {
-		t.Fatal("restart input gap was not covered", report.Restarts)
-	}
-	if report.Verdict != "READY" || len(report.Restarts) != 1 || len(f.copies) == 0 {
-		t.Fatalf("missing recovery: %+v copies=%v", report, f.copies)
-	}
-	if _, ok := f.store(syncT).points["metric.001"][3600][timestamp]; !ok {
-		t.Fatal("restart hole not filled")
-	}
-	paths, _ := filepath.Glob(filepath.Join(o.state, "ready-recovery-*", "sync.jsonl"))
-	if len(paths) != 1 {
-		t.Fatal("no fresh recovery journal", paths)
-	}
-	data, err := os.ReadFile(paths[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	var header syncRow
-	if err := json.Unmarshal([]byte(strings.SplitN(string(data), "\n", 2)[0]), &header); err != nil {
-		t.Fatal(err)
-	}
-	var scope map[string]any
-	if err := json.Unmarshal([]byte(header.Identity), &scope); err != nil {
-		t.Fatal(err)
-	}
-	if scope["full_history"] == true || scope["windows"] != report.Restarts.String() {
-		t.Fatalf("bound restart repeated original full-history proof: %s", header.Identity)
-	}
 }
 func TestReadyRestartSourceAndResumedProof(t *testing.T) {
 	t.Parallel()
-	f, o, r := newReadyFixture(t, 100)
-	if err := runSyncReady(context.Background(), &o, r, f, func() error { return runSync(context.Background(), o, f) }); err != nil {
-		t.Fatal(err)
-	}
-	f.starts[syncP]++
-	ts := syncTestNow - 7200
-	delete(f.store(syncT).points["metric.001"][3600], ts)
-	if err := runSyncReady(context.Background(), &o, r, f, func() error { return runSync(context.Background(), o, f) }); err != nil {
-		t.Fatal(err)
-	}
-	if len(readReadyReport(t, o.state).Restarts) != 1 {
-		t.Fatal("source restart missed")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f, o, r := newReadyFixture(t, 100)
+		if err := runSyncReady(context.Background(), &o, r, f, func() error { return runSync(context.Background(), o, f) }); err != nil {
+			t.Fatal(err)
+		}
+		f.starts[syncP]++
+		ts := syncTestNow - 7200
+		delete(f.store(syncT).points["metric.001"][3600], ts)
+		if err := runSyncReady(context.Background(), &o, r, f, func() error { return runSync(context.Background(), o, f) }); err != nil {
+			t.Fatal(err)
+		}
+		if len(readReadyReport(t, o.state).Restarts) != 1 {
+			t.Fatal("source restart missed")
+		}
+	})
 }
 func TestReadyNoReadyAndFailureInvalidate(t *testing.T) {
 	t.Parallel()

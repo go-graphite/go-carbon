@@ -32,9 +32,11 @@ func phaseResumeFixture(t *testing.T) (*syncer, *syncJournal) {
 }
 
 func TestSyncPhaseResumeEveryPosition(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"discover", "copy", "window missing", "window retry", "verify", "fill", "complete"} {
 		for _, complete := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/complete=%v", phase, complete), func(t *testing.T) {
+				t.Parallel()
 				s, j := phaseResumeFixture(t)
 				round := 0
 				if phase == "verify" || phase == "fill" {
@@ -99,8 +101,10 @@ func restartPhaseFixture(t *testing.T, prior *syncer) *syncer {
 }
 
 func TestSyncPhaseResumeLegacyProgressFloor(t *testing.T) {
+	t.Parallel()
 	for _, label := range []string{"copy", "window missing", "window retry", "verify round 16", "fill"} {
 		t.Run(label, func(t *testing.T) {
+			t.Parallel()
 			s, j := phaseResumeFixture(t)
 			if err := j.append(syncRow{Kind: "discovered", Names: 271248522, Missing: 137041866}); err != nil {
 				t.Fatal(err)
@@ -156,6 +160,7 @@ func (b *phaseResumeRetryBackend) Info(context.Context, string, []string) (map[s
 }
 
 func TestSyncPhaseResumePendingWindowSkipsMissing(t *testing.T) {
+	t.Parallel()
 	s, j := phaseResumeFixture(t)
 	s.o.windows = syncRanges{{Name: "gap", From: syncTestNow - 600, Until: syncTestNow - 120}}
 	s.o.fullHistory = false
@@ -201,8 +206,10 @@ func TestSyncPhaseResumePendingWindowSkipsMissing(t *testing.T) {
 }
 
 func TestSyncPhaseResumeCompletedRoundsUseOnlyReceipts(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"verify", "fill"} {
 		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
 			s, j := phaseResumeFixture(t)
 			if err := os.WriteFile(s.unionPath(), []byte("a\t1\t1\n"), 0600); err != nil {
 				t.Fatal(err)
@@ -298,8 +305,10 @@ func TestSyncPhaseResumeJournalProgressSurvivesLostJSON(t *testing.T) {
 }
 
 func TestSyncPhaseResumeLegacyReceiptsWithoutProgress(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"verify", "fill", "window retry"} {
 		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
 			s, j := phaseResumeFixture(t)
 			r := syncRow{Kind: "verified", Round: 16, First: "a", Last: "z", Names: 2840000}
 			if phase == "fill" {

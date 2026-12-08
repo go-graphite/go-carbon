@@ -24,9 +24,7 @@ import (
 // pass: the run ends with the deferred and failing names in Failed, and the
 // clean name bit-identical to an independent copy.
 func TestSyncWindowRangeBudgetEndsRetryLoop(t *testing.T) {
-	// Not parallel: one name per native range isolates each failure mode.
-	defer func(limit int64) { nativeRangeNames = limit }(nativeRangeNames)
-	nativeRangeNames = 1
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	source, target, oracle := nativeControllerStore(t), nativeControllerStore(t), nativeControllerStore(t)
@@ -70,6 +68,7 @@ func TestSyncWindowRangeBudgetEndsRetryLoop(t *testing.T) {
 
 	const attempts = 3
 	b := newSyncLiveBackend(syncLiveOptions{copyAttempts: attempts})
+	b.windowRangeNames = 1 // isolate the three independent range outcomes
 	b.retryTick = time.Millisecond
 	path := filepath.Join(t.TempDir(), "copy")
 	res, err := b.CopyWindow(ctx, donor.URL, dst.URL, names, path, windows)

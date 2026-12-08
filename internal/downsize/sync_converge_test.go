@@ -71,15 +71,15 @@ func (f partialSync) Copy(_ context.Context, source, target string, names []stri
 	}
 	return syncCopyResult{Copied: len(names)}, nil
 }
-func TestSyncConvergeBitExact2000(t *testing.T) {
+func TestSyncConvergeBitExact(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()
-	f.listPageSize = 197 // mismatched pages still cross every 250-name batch
+	f.listPageSize = 19 // discovery and 25-name verification batches cross boundaries
 	o := convergeOptions(t)
-	o.batch = 250
+	o.batch = 25
 	schema := []syncArchive{{Step: 3600, Points: 100}}
 	expected := map[string]map[int64]float64{}
-	for i := 0; i < 2000; i++ {
+	for i := range 203 {
 		n := fmt.Sprintf("metric.%04d", i)
 		expected[n] = map[int64]float64{}
 		for _, store := range []string{syncT, syncP} {
@@ -400,6 +400,7 @@ func (f *partialWindowSync) CopyWindow(ctx context.Context, source, target strin
 	return f.partialSync.Copy(ctx, source, target, names, path)
 }
 func TestSyncWindowSuccessfulPartialRepairIsNotRepeated(t *testing.T) {
+	t.Parallel()
 	f := newFakeSync()
 	o := convergeOptions(t)
 	o.from = []string{syncP}
