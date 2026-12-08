@@ -488,6 +488,7 @@ func writeHeartbeat(t *testing.T, path string, s heartbeat.State) {
 }
 
 func TestCacheGatePausesWrites(t *testing.T) {
+	t.Parallel()
 	hb := filepath.Join(t.TempDir(), "hb.json")
 	writeHeartbeat(t, hb, heartbeat.State{Updated: time.Now(), IntervalSeconds: 10, CacheSize: 90, CacheMaxSize: 100})
 	in := newIngest(t, nil)

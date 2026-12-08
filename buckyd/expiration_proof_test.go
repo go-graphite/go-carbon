@@ -15,6 +15,7 @@ import (
 )
 
 func TestExpirationEvidenceReadAuthorizationPolicyAndPending(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1790000000, 0)
 	db, err := chunkstore.Open(filepath.Join(t.TempDir(), "store"), chunkstore.Options{Now: func() time.Time { return now }})
 	if err != nil {

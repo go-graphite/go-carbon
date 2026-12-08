@@ -70,7 +70,8 @@ func startCarbonserver(t *testing.T, root string, cacheGet func(string) []points
 	l.SetWhisperData(root)
 	l.SetTrieIndex(true)
 	l.SetScanWorkers(1)
-	l.SetScanFrequency(50 * time.Millisecond)
+	// Listen queues the initial scan of the immutable Whisper fixtures.
+	l.SetScanFrequency(time.Hour)
 	l.SetMaxGlobs(100)
 	l.SetMaxMetricsGlobbed(30000)
 	l.SetMaxMetricsRendered(1000)
@@ -85,17 +86,21 @@ func startCarbonserver(t *testing.T, root string, cacheGet func(string) []points
 	}
 	t.Cleanup(func() { _ = l.Stop() })
 	url := "http://" + l.HTTPListener().Addr().String()
-	c := &client{base: url, http: http.DefaultClient}
-	deadline := time.Now().Add(10 * time.Second)
+	c := newClient(url, &options{timeout: time.Second, disableKeepAlives: true}, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
 	for {
-		names, err := c.list(context.Background())
+		names, err := c.list(ctx)
 		if err == nil && len(names) == want {
 			return url
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ctx.Done():
 			t.Fatalf("carbonserver index not ready: %v %v", names, err)
+		case <-ticker.C:
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -168,6 +173,7 @@ func TestEndToEndRealCarbonserver(t *testing.T) {
 			lookback: 30 * time.Minute, batch: 2, workers: 2, replicaRPS: 100,
 			timeout: 10 * time.Second, retries: 2, backoff: 10 * time.Millisecond, maxBack: 100 * time.Millisecond,
 			flushPt: 1000, writeRetries: 3, confirmRetries: 5, confirmDelay: 10 * time.Millisecond, checkpoint: filepath.Join(t.TempDir(), "ckpt.json"),
+			disableKeepAlives: true,
 		}
 	}
 	r, err := run(context.Background(), opts(), time.Unix(now, 0))

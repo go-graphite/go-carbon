@@ -36,11 +36,8 @@ type mergeCase struct {
 func startStoreApp(t *testing.T, c mergeCase) *carbon.App {
 	t.Helper()
 	root := t.TempDir()
-	path := carbon.TestConfig(root)
-	cfg, err := carbon.ReadConfig(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	path := filepath.Join(root, "go-carbon.conf")
+	cfg := carbon.NewConfig()
 	cfg.Common.MetricInterval = &carbon.Duration{Duration: time.Hour} // keep persister counters for the test
 	cfg.Udp.Enabled, cfg.Pickle.Enabled, cfg.Grpc.Enabled, cfg.Carbonlink.Enabled = false, false, false, false
 	cfg.Pprof.Enabled, cfg.Prometheus.Enabled, cfg.Buckyd.Enabled = false, false, false
@@ -48,6 +45,7 @@ func startStoreApp(t *testing.T, c mergeCase) *carbon.App {
 	cfg.Whisper.StorageBackend = "pebble-chunk"
 	cfg.Whisper.StoreDir = filepath.Join(root, "shared")
 	cfg.Whisper.DataDir = filepath.Join(root, "whisper")
+	cfg.Whisper.SchemasFilename = filepath.Join(root, "schemas.conf")
 	cfg.Whisper.StoreCacheSize, cfg.Whisper.StoreMemTableSize = 1<<20, 1<<20
 	cfg.Whisper.StoreEncoding = "exact"
 	cfg.Whisper.StoreIncrementalMigration = true
@@ -72,7 +70,7 @@ func startStoreApp(t *testing.T, c mergeCase) *carbon.App {
 	cfg.Carbonserver.ScanWorkers = 1
 	cfg.Carbonserver.FileListCache = filepath.Join(root, "files.flc")
 	cfg.Carbonserver.FileListCacheVersion = 2
-	cfg.Carbonserver.ScanFrequency = &carbon.Duration{Duration: 100 * time.Millisecond}
+	cfg.Carbonserver.ScanFrequency = &carbon.Duration{Duration: time.Hour}
 	cfg.Carbonserver.QueryCacheEnabled, cfg.Carbonserver.FindCacheEnabled = false, false
 	if err := os.MkdirAll(cfg.Whisper.DataDir, 0o750); err != nil {
 		t.Fatal(err)
@@ -231,10 +229,13 @@ func checkStoreMerge(t *testing.T, c mergeCase, newerCached bool) {
 			lookback: 30 * time.Minute, batch: 100, workers: 1, replicaRPS: 100,
 			timeout: 10 * time.Second, retries: 2, backoff: 10 * time.Millisecond, maxBack: 100 * time.Millisecond,
 			flushPt: 1000, writeRetries: 3, dryRun: dry, confirmRetries: 5, confirmDelay: 10 * time.Millisecond,
+			disableKeepAlives: true,
 		}
 	}
+	app.Carbonserver.RequestFileScan()
+	indexClient := newClient(local, opts(true), nil)
 	waitFor(t, "metric indexed", func() bool {
-		names, err := newClient(local, opts(true), nil).list(context.Background())
+		names, err := indexClient.list(t.Context())
 		return err == nil && len(names) == 1
 	})
 	r, err := run(context.Background(), opts(false), time.Unix(now, 0))

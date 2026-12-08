@@ -3,12 +3,13 @@ package storeclone
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/cockroachdb/pebble"
@@ -31,10 +32,11 @@ func openSource(t *testing.T, dir string) *pebble.DB {
 	return db
 }
 
-func churn(t *testing.T, db *pebble.DB, tag string) {
+func churn(t *testing.T, db *pebble.DB, generation byte) {
 	t.Helper()
-	for i := 0; i < 2000; i++ {
-		if err := db.Set([]byte(fmt.Sprintf("h/%s/%06d", tag, i)), bytes.Repeat([]byte{byte(i)}, 64), pebble.NoSync); err != nil {
+	// Rewrite the same span so compaction must replace the preceding table.
+	for i := range 64 {
+		if err := db.Set([]byte(fmt.Sprintf("h/%06d", i)), bytes.Repeat([]byte{byte(i) ^ generation}, 64), pebble.NoSync); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -44,6 +46,17 @@ func churn(t *testing.T, db *pebble.DB, tag string) {
 	if err := db.Compact([]byte("a"), []byte("z"), true); err != nil {
 		t.Fatal(err)
 	}
+	db.TestOnlyWaitForCleaning()
+}
+
+func writePrefix(db *pebble.DB, from, until int) error {
+	for i := from; i < until; i++ {
+		// One key per batch in order, so every flushed state is a prefix.
+		if err := db.Set([]byte(fmt.Sprintf("k/%09d", i)), []byte(strconv.Itoa(i)), pebble.NoSync); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func transfer(t *testing.T, staging string, files []File, target string) {
@@ -93,53 +106,59 @@ func cloneUnderLoad(t *testing.T, skipClosure bool) error {
 	root := t.TempDir()
 	source := filepath.Join(root, "source")
 	db := openSource(t, source)
-	var written atomic.Int64
-	stop := make(chan struct{})
+	const flushedBefore = 512
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { // writer: one key per batch in order, so any flushed state is a prefix
-		defer wg.Done()
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			if err := db.Set([]byte(fmt.Sprintf("k/%09d", i)), []byte(strconv.Itoa(i)), pebble.NoSync); err != nil {
-				return
-			}
-			written.Store(int64(i + 1))
-		}
-	}()
-	var once sync.Once
-	stopAll := func() { once.Do(func() { close(stop); wg.Wait() }) }
-	t.Cleanup(func() { stopAll(); _ = db.Close() })
-	go func() { // forced compactions
-		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			_ = db.Flush()
-			_ = db.Compact([]byte("k/"), []byte("k0"), true)
-		}
-	}()
-	for written.Load() < 20000 {
+	t.Cleanup(func() { wg.Wait(); _ = db.Close() })
+	if err := writePrefix(db, 0, flushedBefore); err != nil {
+		t.Fatal(err)
 	}
 	if err := db.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	flushedBefore := written.Load()
 	staging := filepath.Join(root, "staging")
+	var unstaged []string
+	var writerErr error
 	files, err := stage(source, staging, stageHooks{
-		afterLink:     func() { churn(t, db, "a") },
-		beforeClosure: func() { churn(t, db, "b") },
-		skipClosure:   skipClosure,
+		afterLink: func() {
+			wg.Go(func() { writerErr = writePrefix(db, flushedBefore, 2*flushedBefore) })
+			churn(t, db, 1)
+			levels, err := db.SSTables()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, level := range levels {
+				for _, table := range level {
+					name := fmt.Sprintf("%06d.sst", uint64(table.BackingSSTNum))
+					if _, err := os.Stat(filepath.Join(staging, name)); errors.Is(err, os.ErrNotExist) {
+						unstaged = append(unstaged, name)
+					} else if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if len(unstaged) == 0 {
+				t.Fatal("compaction after linking did not create an unstaged table")
+			}
+		},
+		beforeClosure: func() {
+			churn(t, db, 2)
+			for _, name := range unstaged {
+				if _, err := os.Stat(filepath.Join(source, name)); errors.Is(err, os.ErrNotExist) {
+					return
+				} else if err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Fatal("compaction after the manifest copy did not remove an unstaged table")
+		},
+		skipClosure: skipClosure,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	wg.Wait()
+	if writerErr != nil {
+		t.Fatal(writerErr)
 	}
 	target := filepath.Join(root, "clone")
 	transfer(t, staging, files, target)
@@ -171,7 +190,6 @@ func cloneUnderLoad(t *testing.T, skipClosure bool) error {
 	t.Logf("clone under load: %d files, prefix %d keys (flushed before %d)", len(files), n, flushedBefore)
 
 	// Quiescent: the clone equals a Pebble checkpoint of the same flushed state.
-	stopAll()
 	if err := db.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -200,6 +218,7 @@ func cloneUnderLoad(t *testing.T, skipClosure bool) error {
 }
 
 func TestCloneUnderLoadEqualsCheckpoint(t *testing.T) {
+	t.Parallel()
 	if err := cloneUnderLoad(t, false); err != nil {
 		t.Fatal(err)
 	}
@@ -208,6 +227,7 @@ func TestCloneUnderLoadEqualsCheckpoint(t *testing.T) {
 // Without the closure loop the tables created after the link pass are
 // missing, and verification must catch it.
 func TestCloneWithoutClosureFails(t *testing.T) {
+	t.Parallel()
 	err := cloneUnderLoad(t, true)
 	if err == nil {
 		t.Fatal("clone without the closure loop verified")
