@@ -77,10 +77,8 @@ func TestStartupResumeGracefulPartialHistoryBitExact(t *testing.T) {
 	t.Run("inputlog", func(t *testing.T) { startupResumeGracefulPartialHistory(t, true) })
 }
 func startupResumeGracefulPartialHistory(t *testing.T, newFormat bool) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, _ := captureFixture(t)
 	want := releaseCrashPoints()
 	enc, err := zstd.NewWriter(nil)
@@ -409,10 +407,8 @@ func TestStartupHistoryDurabilityCrashBitDifferential(t *testing.T) {
 }
 
 func TestStartupResumeGracefulLiveShard(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, _ := captureFixture(t)
 	core := cache.New()
 	core.SetMaxSize(2)
@@ -496,10 +492,8 @@ func TestStartupResumeSelectsCursorWithoutOriginalManifest(t *testing.T) {
 }
 
 func TestStartupResumeGracefulLegacyRecords(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, _ := captureFixture(t)
 	want := releaseCrashPoints()
 	var raw []byte
@@ -579,10 +573,8 @@ func TestStartupResumeGracefulLegacyRecords(t *testing.T) {
 }
 
 func TestStartupResumePartialJournalSnapshot(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	cfg := NewConfig()
 	cfg.InputLog.Enabled = true
 	cfg.InputLog.Path = filepath.Join(t.TempDir(), "journal")

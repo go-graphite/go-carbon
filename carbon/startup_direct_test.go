@@ -98,7 +98,7 @@ func goDirect(t testing.TB, s *startupInput) {
 	}
 	s.maybeDirect(now.Add(startupDirectDelay))
 	if !s.direct.Load() {
-		t.Fatal("capture did not switch", zapwriter.TestString())
+		t.Fatal("capture did not switch after the stable-live delay")
 	}
 }
 
@@ -190,10 +190,8 @@ func assertDirectStoreDifferentials(t *testing.T, captured, ordinary *cache.Cach
 }
 
 func TestStartupDirectBitDifferential(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, app, core, address := directCaptureFixture(t)
 	ordinary := cache.New()
 	ordinary.SetMaxSize(0)
@@ -282,10 +280,8 @@ func TestStartupDirectBitDifferential(t *testing.T) {
 }
 
 func TestStartupDirectDisabledAndAdmission(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, app, core, address := directCaptureFixture(t)
 	app.Config.InputLog.Enabled = false
 	app.finishStartupInput(core)
@@ -348,10 +344,8 @@ func TestStartupDirectDisabledAndAdmission(t *testing.T) {
 }
 
 func TestStartupDirectRefusesUnappliedFrontier(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, app, core, _ := directCaptureFixture(t)
 	app.finishStartupInput(core)
 	awaitCapture(t, func() bool { return allCaptureLive(s) })
@@ -603,10 +597,8 @@ func installDirectCaptureForTest(t *testing.T, app *App) *startupInput {
 }
 
 func TestStartupDirectBinaryBitDifferential(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, app, core, _ := directCaptureFixture(t)
 	app.finishStartupInput(core)
 	awaitCapture(t, func() bool { return allCaptureLive(s) })
@@ -647,10 +639,8 @@ func TestStartupDirectBinaryBitDifferential(t *testing.T) {
 }
 
 func TestStartupDirectStreamBitDifferential(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, app, core, address := directCaptureFixture(t)
 	app.finishStartupInput(core)
 	awaitCapture(t, func() bool { return allCaptureLive(s) })
@@ -704,10 +694,8 @@ func TestStartupDirectStreamBitDifferential(t *testing.T) {
 }
 
 func TestStartupDirectKeepsPendingHistory(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, app, core, _ := directCaptureFixture(t)
 	const name = "pending.history.straddles"
 	if err := s.Write(points.OnePoint(name, 0, 1).AppendBinary(nil), 1); err != nil {
@@ -747,10 +735,8 @@ func TestStartupDirectKeepsPendingHistory(t *testing.T) {
 }
 
 func TestStartupDirectMonitorSwitchesWithoutManualControl(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s, app, core := directMonitorFixture(t)
 		app.finishStartupInput(core)
@@ -816,10 +802,8 @@ func TestStartupDirectEmptyFenceAdoptsLegacyTail(t *testing.T) {
 }
 
 func TestStartupDirectResetsEarlierJournalBeforeNextBoundary(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	first, app, core, _ := directCaptureFixture(t)
 	app.Config.InputLog.TruncateLag = Duration{time.Hour}
 	app.finishStartupInput(core)
@@ -891,10 +875,8 @@ func TestStartupDirectResetsEarlierJournalBeforeNextBoundary(t *testing.T) {
 }
 
 func TestStartupDirectDoesNotReuseEarlierEpochPin(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	first, app, core, _ := directCaptureFixture(t)
 	app.finishStartupInput(core)
 	awaitCapture(t, func() bool { return allCaptureLive(first) })
@@ -972,10 +954,8 @@ func TestStartupDirectDoesNotReuseEarlierEpochPin(t *testing.T) {
 }
 
 func TestStartupDirectHysteresisDetectsPromotionBetweenSamples(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, app, core, _ := directCaptureFixture(t)
 	app.finishStartupInput(core)
 	awaitCapture(t, func() bool { return allCaptureLive(s) })

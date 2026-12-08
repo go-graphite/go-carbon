@@ -25,9 +25,8 @@ func TestRestartHandsInputOver(t *testing.T) {
 }
 
 func TestShutdownWaitsForActiveRead(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	testShutdownWaitsForActiveRead(t)
 }
 
