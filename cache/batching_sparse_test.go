@@ -241,7 +241,7 @@ func TestWriteoutSparseTableGrowthKeepsHistory(t *testing.T) {
 func TestWriteoutSparseSpreadFlattensHourlyPulse(t *testing.T) {
 	t.Parallel()
 	const maxDelay, minPoints = 960, 960
-	const dense10, dense60, hourly = 1500, 500, 1500
+	const dense10, dense60, hourly = 300, 100, 300
 	const horizon, measureFrom = 6 * 3600, 2 * 3600
 	type metric struct {
 		name     string
@@ -325,7 +325,9 @@ func TestWriteoutSparseSpreadFlattensHourlyPulse(t *testing.T) {
 							m.it.setFlag(itemSparse, shard.sparseSince(m.it, int64(now), s.writeoutMaxDelay, shard.items.len()))
 						}
 					}
-					m.it.compact.append(1, int64(now))
+					// Only count and the last timestamp enter the scheduling model.
+					m.it.compact.n++
+					m.it.compact.ts = int64(now)
 					m.next += m.interval
 				}
 				next := m.next

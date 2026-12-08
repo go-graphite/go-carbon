@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -34,7 +35,23 @@ func synchronousItemRehash(m *itemMap) {
 	*m = *b
 }
 
+// namesOnShard keeps the accepted names while reusing the hash input for
+// candidates that map to other shards.
+func namesOnShard(prefix string, count int, shard uint64) []string {
+	names := make([]string, 0, count)
+	buf := make([]byte, len(prefix), len(prefix)+20)
+	copy(buf, prefix)
+	for i := 0; len(names) < count; i++ {
+		candidate := strconv.AppendInt(buf, int64(i), 10)
+		if xxh3.Hash(candidate)&(shardCount-1) == shard {
+			names = append(names, string(candidate))
+		}
+	}
+	return names
+}
+
 func TestIncrementalRehashWriteoutOracle(t *testing.T) {
+	t.Parallel()
 	caches := [2]*Cache{New(), New()}
 	for _, c := range caches {
 		c.SetMaxSize(0)
@@ -49,13 +66,7 @@ func TestIncrementalRehashWriteoutOracle(t *testing.T) {
 	}
 	// Real names concentrated on one shard force multi-step growth and tombstone
 	// compaction in an ordinary unit test, including updates behind the cursor.
-	names := make([]string, 0, 1800)
-	for i := 0; len(names) < cap(names); i++ {
-		n := fmt.Sprintf("rehash.oracle.%d", i)
-		if caches[0].GetShard(n) == caches[0].data[0] {
-			names = append(names, n)
-		}
-	}
+	names := namesOnShard("rehash.oracle.", 1800, 0)
 	rng := rand.New(rand.NewPCG(123, 456))
 	bits := []uint64{0, 1 << 63, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000012, 0x3ff0000000000001}
 	for round := range 5 {

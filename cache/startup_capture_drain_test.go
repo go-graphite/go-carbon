@@ -12,6 +12,7 @@ import (
 )
 
 func TestStartupCaptureDrainConvergence(t *testing.T) {
+	t.Parallel()
 	// Scale points/s, updates/s and name count by 20,000, preserving batch
 	// sizes. The two lanes model sparse and dense names in a 4.13B checkpoint.
 	const thinNames, fullNames = 510, 98
@@ -178,6 +179,7 @@ func TestStartupCaptureDrainConvergence(t *testing.T) {
 // The eager arm is the capture policy before eligibility was restored: its rich
 // split and dispatch preference are still enabled, but all batches are ready.
 func TestStartupCapturePacingUnderSustainedIntake(t *testing.T) {
+	t.Parallel()
 	const names, denseNames, scale = 146, 29, 80_000
 	const intake, slots = 6_375, 15 // per 30s: 17M/s and 40k updates/s
 	const ticks, initialLag = 20, 5 // initial durable backlog of 2.55B points

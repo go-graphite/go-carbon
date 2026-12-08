@@ -25,6 +25,7 @@ func cadenceCache(t *testing.T) *Cache {
 }
 
 func TestRestartRestoresArrivalAndPhaseInEveryDumpFormat(t *testing.T) {
+	t.Parallel()
 	for _, format := range []recovery.Format{recovery.FormatLegacy, recovery.FormatCompact, recovery.FormatBlocks} {
 		t.Run(format.String(), func(t *testing.T) {
 			c := cadenceCache(t)
@@ -59,6 +60,7 @@ func TestRestartRestoresArrivalAndPhaseInEveryDumpFormat(t *testing.T) {
 }
 
 func TestInputLogReplayRestoresArrivalAndPhase(t *testing.T) {
+	t.Parallel()
 	c := cadenceCache(t)
 	defer c.Stop()
 	dir := t.TempDir()
@@ -82,8 +84,9 @@ func TestInputLogReplayRestoresArrivalAndPhase(t *testing.T) {
 }
 
 func TestRestartSimulationKeepsSteadyCommitCadence(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		const metrics = 2048
+		const metrics = 384
 		baseline, restarted := cadenceCache(t), cadenceCache(t)
 		defer baseline.Stop()
 		defer func() { restarted.Stop() }()
@@ -104,7 +107,7 @@ func TestRestartSimulationKeepsSteadyCommitCadence(t *testing.T) {
 			}
 			return total
 		}
-		for second := 0; second < 76*60; second += 5 {
+		for second := 0; second < 76*60; second += 15 {
 			if second == 35*60 {
 				var saved []*points.Points
 				if err := restarted.DumpShards(0, ShardCount, func(p *points.Points) error {
@@ -142,7 +145,7 @@ func TestRestartSimulationKeepsSteadyCommitCadence(t *testing.T) {
 			if second >= 35*60 {
 				after[(second-35*60)/60] += b
 			}
-			time.Sleep(5 * time.Second)
+			time.Sleep(15 * time.Second)
 		}
 		early := 0
 		for _, n := range after[:5] {

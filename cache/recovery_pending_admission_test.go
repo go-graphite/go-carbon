@@ -11,6 +11,7 @@ import (
 )
 
 func TestPendingRecoveryUsesMemoryAdmissionAboveHalfCache(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		c := New()
 		c.SetMaxSize(6) // Five saved points fit the full limit, but not half.
@@ -55,6 +56,7 @@ func TestPendingRecoveryUsesMemoryAdmissionAboveHalfCache(t *testing.T) {
 }
 
 func TestPendingRecoverySkipsLiveClaimsUnderPressure(t *testing.T) {
+	t.Parallel()
 	for _, memory := range []bool{false, true} {
 		for _, preclaimed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("memory=%t/preclaimed=%t", memory, preclaimed), func(t *testing.T) {
@@ -114,6 +116,7 @@ func TestPendingRecoverySkipsLiveClaimsUnderPressure(t *testing.T) {
 }
 
 func TestPendingRecoveryPreservesAdmissionLimitsAndCancellation(t *testing.T) {
+	t.Parallel()
 	for _, limit := range []string{"points", "bytes", "headroom", "legacy"} {
 		t.Run(limit, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

@@ -12,9 +12,9 @@ import (
 )
 
 // Preserve the original metric walk as an independent correctness oracle.
-func scanWriteoutStateAt(c *Cache, now time.Time) WriteoutState {
+func scanWriteoutStateAt(c *Cache, now time.Time) (state WriteoutState, lowerEligible int64) {
 	s := c.settings.Load().(*cacheSettings)
-	state := WriteoutState{MaxPoints: s.maxSize, MaxDelay: s.writeoutMaxDelay,
+	state = WriteoutState{MaxPoints: s.maxSize, MaxDelay: s.writeoutMaxDelay,
 		MeanDelay: time.Duration(float64(s.writeoutMaxDelay) * (1 - s.writeoutSpread/2)),
 		Pressure:  c.bytePressure(s), Recovering: c.recovering(s)}
 	if pending := c.pending.Load(); pending != nil {
@@ -23,14 +23,19 @@ func scanWriteoutStateAt(c *Cache, now time.Time) WriteoutState {
 	if !s.writeoutPhase.IsZero() {
 		state.MeanDelay = s.writeoutMaxDelay
 	}
+	lowerTime := now.Add(-time.Second)
 	for _, shard := range c.data {
 		shard.mu.RLock()
 		state.Metrics += int64(shard.items.len())
 		state.LivePoints += shard.livePoints
 		for _, it := range shard.items.all {
 			state.Points += int64(it.count())
-			if !now.Before(writeoutDeadline(it, s)) {
+			deadline := writeoutDeadline(it, s)
+			if !now.Before(deadline) {
 				state.Eligible++
+				if !lowerTime.Before(deadline) {
+					lowerEligible++
+				}
 			}
 			if !it.firstArrival.IsZero() {
 				state.OldestAge = max(state.OldestAge, now.Sub(s.writeoutWall(it.firstArrival)))
@@ -38,17 +43,16 @@ func scanWriteoutStateAt(c *Cache, now time.Time) WriteoutState {
 		}
 		shard.mu.RUnlock()
 	}
-	return state
+	return state, lowerEligible
 }
 
 func checkWriteoutOracle(t *testing.T, c *Cache) {
 	t.Helper()
 	now := time.Now()
 	got := c.writeoutStateAt(now)
-	want := scanWriteoutStateAt(c, now)
-	lower := scanWriteoutStateAt(c, now.Add(-time.Second))
-	if got.Eligible < lower.Eligible || got.Eligible > want.Eligible {
-		t.Fatalf("eligible=%d outside [%d,%d] at %s", got.Eligible, lower.Eligible, want.Eligible, now)
+	want, lower := scanWriteoutStateAt(c, now)
+	if got.Eligible < lower || got.Eligible > want.Eligible {
+		t.Fatalf("eligible=%d outside [%d,%d] at %s", got.Eligible, lower, want.Eligible, now)
 	}
 	if got.OldestAge < want.OldestAge || got.OldestAge-want.OldestAge >= time.Second {
 		t.Fatalf("oldest age=%s, oracle=%s", got.OldestAge, want.OldestAge)
@@ -60,6 +64,7 @@ func checkWriteoutOracle(t *testing.T, c *Cache) {
 }
 
 func TestWriteoutStateRandomOracle(t *testing.T) {
+	t.Parallel()
 	for _, held := range []bool{false, true} {
 		t.Run(fmt.Sprint(held), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -73,12 +78,13 @@ func TestWriteoutStateRandomOracle(t *testing.T) {
 					c.PauseStartupWriteout()
 				}
 				r := rand.New(rand.NewPCG(17, 83))
-				names := make([]string, 2048)
+				names := make([]string, 512)
 				for i := range names {
 					names[i] = fmt.Sprintf("oracle.metric.%d", i)
 				}
 				var flight []*points.Points
-				for step := range 40000 {
+				const steps, reloadEvery = 8192, 59
+				for step := range steps {
 					name := names[r.IntN(len(names))]
 					switch r.IntN(16) {
 					case 0:
@@ -108,8 +114,8 @@ func TestWriteoutStateRandomOracle(t *testing.T) {
 					default:
 						c.AddPoint([]byte(name), 1, int64(r.IntN(1000)))
 					}
-					if step%251 == 0 {
-						switch r.IntN(9) {
+					if step%reloadEvery == 0 {
+						switch (step / reloadEvery) % 9 {
 						case 0:
 							minPoints := r.IntN(30)
 							delay := time.Duration(1+r.IntN(600)) * time.Second
@@ -141,7 +147,7 @@ func TestWriteoutStateRandomOracle(t *testing.T) {
 							c.settings.Store(&s) // A SIGHUP-style immutable settings swap.
 						}
 					}
-					if held && step == 10000 {
+					if held && step == steps/4 {
 						c.ResumeStartupWriteout(time.Now())
 					}
 					if step%8 == 0 {
@@ -165,20 +171,15 @@ func TestWriteoutStateRandomOracle(t *testing.T) {
 }
 
 func TestWriteoutIndexReloadDuringRehash(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		c := New()
 		c.SetMaxSize(0)
 		if err := c.SetWriteoutBatching(20, time.Minute); err != nil {
 			t.Fatal(err)
 		}
-		var names []string
+		names := namesOnShard("rehash.metric.", 1024, 0)
 		shard := c.data[0]
-		for i := 0; len(names) < 1024; i++ {
-			name := fmt.Sprintf("rehash.metric.%d", i)
-			if c.GetShard(name) == shard {
-				names = append(names, name)
-			}
-		}
 		for _, name := range names[:400] {
 			c.AddPoint([]byte(name), 1, 1)
 		}

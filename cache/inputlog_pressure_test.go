@@ -91,6 +91,7 @@ func TestRestoredCapacityAllowsGracefulDiversion(t *testing.T) {
 // commit. Exercise the real journal with its timer deliberately an hour away.
 // Pressure must make progress, retain the bounded buffers, and survive reopen.
 func TestRestoredLogPressureCommitsAndReopens(t *testing.T) {
+	t.Parallel()
 	c := New()
 	c.SetMaxSize(0)
 	dir := t.TempDir()
@@ -146,6 +147,7 @@ func TestRestoredLogPressureCommitsAndReopens(t *testing.T) {
 
 // Many blocked producers share a single wake and must all retry admission.
 func TestRestoredLogPressureConcurrentWaiters(t *testing.T) {
+	t.Parallel()
 	c := New()
 	c.SetMaxSize(0)
 	l, _ := startInputLog(t, t.TempDir(), c, inputlog.Options{SyncInterval: time.Hour, SegmentSize: 1 << 20})
