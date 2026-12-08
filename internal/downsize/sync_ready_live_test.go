@@ -63,3 +63,19 @@ func TestReadyLiveReadBoundsRestartRetries(t *testing.T) {
 		})
 	}
 }
+
+func TestReadyReadbackEmptyRenderIsMissingCoverage(t *testing.T) {
+	b := newSyncLiveBackend(syncLiveOptions{})
+	b.client.Transport = syncInfoRoundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("[]"))}, nil
+	})
+	w := syncRange{"gap", 60, 120}
+	series, err := b.Readback(t.Context(), "http://store:4242", "metric", w.From, w.Until)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, failure := readyCompareSeries(syncSeries{60, 60, []float64{1}}, series, w, 0, true)
+	if row.Missing != 1 || failure.FirstDifferingTimestamp != 60 {
+		t.Fatalf("counts=%+v failure=%+v", row, failure)
+	}
+}

@@ -639,15 +639,21 @@ window enclosing the period. Future/open windows block READY. Default full-histo
 verification checks all names; sampled full-history verification cannot certify READY.
 
 The final checks compare aggregation, retention and xFilesFactor on every eligible
-discovered source name. Deterministic cohorts of up to 100 names per source are independently read
-over the whole period, every gap and all retained archives;
-require at least 50 names with data per source over full history and the period.
-Sparse gap windows have no artificial sample floor. A separate 100-name target
-cohort drives carbonapi read-back, which checks
-24h and 7d windows ending one hour ago, requiring 50 target-data names and matching
-steps, finite coverage and values. Historical parity keeps existing target values;
-read-back compares values with 1e-9 relative tolerance. Normal short-retention
-exclusions and the 2400s archive-expiration margin remain in effect.
+discovered source name. Sampling starts with the 100 lowest stable name hashes
+per donor and on the target. Donor samples check the period, every gap and all
+retained archives. Full-history READY requires 50 names with data per donor in
+both history and the period. CarbonAPI read-back checks 24h and 7d windows ending
+one hour before sampling begins. Each window requires 50 names with target data,
+matching steps, finite coverage and values. When a minimum is short, the sampler
+continues in stable hash order through at most 2,000 ranked candidates per donor
+or on the target. Sparse gap windows have no sample floor of their own.
+
+The sample checkpoint records the ranked candidates, time bounds and completed
+names. Resume uses that checkpoint while the proof scope and store process fence
+still match. `ready.json` lists the sampled names, counts and every sampled parity
+failure. Its reasons show the first 20 failure details. Historical parity keeps
+existing target values. Read-back compares values with 1e-9 relative tolerance.
+Short-retention exclusions and the 2400s archive-expiration margin apply.
 
 Process snapshots use `process_start_time_seconds` at each store's metrics endpoint
 (port 7007; change with `--process-metrics-port`). Target or source restarts add

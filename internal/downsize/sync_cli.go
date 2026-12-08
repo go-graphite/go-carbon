@@ -480,7 +480,7 @@ func SyncMain(ctx context.Context, args []string) error {
 	terminal := err == nil
 	if errors.Is(err, ErrSyncQuarantined) {
 		var report readyReport
-		terminal = readReadyObservationJSON(filepath.Join(c.sync.state, "ready.json"), &report) == nil && report.Verdict == "READY_EXCEPT"
+		terminal = readReadyReportJSON(filepath.Join(c.sync.state, "ready.json"), &report) == nil && report.Verdict == "READY_EXCEPT"
 	}
 	if terminal && !c.sync.noVerify && !c.sync.noReleaseProofs {
 		if e := beginProofCloseout(c.sync, errors.Is(err, ErrSyncQuarantined)); e != nil {

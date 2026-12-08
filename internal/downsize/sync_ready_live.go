@@ -185,6 +185,9 @@ func (b *syncLiveBackend) readbackOnce(ctx context.Context, base, name string, f
 	if err = json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&rows); err != nil {
 		return syncSeries{}, err
 	}
+	if len(rows) == 0 {
+		return syncSeries{}, nil
+	}
 	if len(rows) != 1 || rows[0].Target != name {
 		return syncSeries{}, fmt.Errorf("readback expected one literal series for %s", name)
 	}
