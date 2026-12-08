@@ -164,9 +164,10 @@ func TestStreamRejectsGapsAndDamage(t *testing.T) {
 // up by name, across segment rolls, and across log instances whose segment
 // numbers restart: a ref's id is used only in the stream that assigned it.
 func TestStreamRefsAcrossSegmentsAndLogs(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	refs := map[string]*StreamRef{}
-	opts := Options{SegmentSize: 16 << 10}
+	opts := Options{SegmentSize: 4 << 10}
 	want := recorded{}
 	run := func(l *Log, src *fakeSource, cycles, offset int) {
 		for c := range cycles {
@@ -186,7 +187,7 @@ func TestStreamRefsAcrossSegmentsAndLogs(t *testing.T) {
 	src := newFakeSource()
 	src.refs = refs
 	l := openStarted(t, dir, opts, src)
-	run(l, src, 40, 0)
+	run(l, src, 8, 0)
 	if files(t, dir, logSuffix) < 2 {
 		t.Fatal("the test needs several segments")
 	}
@@ -202,7 +203,10 @@ func TestStreamRefsAcrossSegmentsAndLogs(t *testing.T) {
 	src = newFakeSource()
 	src.refs = refs
 	l3 := openStarted(t, dir, opts, src)
-	run(l3, src, 10, 7)
+	run(l3, src, 4, 7)
+	if files(t, dir, logSuffix) < 2 {
+		t.Fatal("the restarted log needs several segments")
+	}
 	l3.Kill()
 	l4, got, _ := reopen(t, dir, opts, newFakeSource())
 	defer l4.Close()

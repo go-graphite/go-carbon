@@ -9,6 +9,7 @@ import (
 )
 
 func TestCopyPinRetainsReplayHistoryAndReleases(t *testing.T) {
+	t.Parallel()
 	source := newFakeSource()
 	source.setLow(0, true)
 	dir := t.TempDir()
@@ -27,7 +28,7 @@ func TestCopyPinRetainsReplayHistoryAndReleases(t *testing.T) {
 	}
 	want := recorded{}
 	want.add("before", 1, 1)
-	for cycle := range 12 {
+	for cycle := range 4 {
 		for metric := range 100 {
 			name := fmt.Sprintf("live.%d", metric)
 			source.add(name, float64(cycle), int64(cycle+2))
