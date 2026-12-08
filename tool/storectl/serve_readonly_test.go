@@ -541,9 +541,15 @@ func TestServeReadOnlyAuthAndRoutes(t *testing.T) {
 }
 
 func TestServeReadOnlyFailsClosed(t *testing.T) {
+	seed, _ := sourceFixture(t, false)
 	for _, failure := range []string{"missing-store", "missing-lock", "bad-format", "bad-binding", "missing-secret", "active-writer"} {
 		t.Run(failure, func(t *testing.T) {
-			root, _ := sourceFixture(t, false)
+			root := filepath.Join(t.TempDir(), "store")
+			if failure != "missing-store" {
+				if err := os.CopyFS(root, os.DirFS(seed)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			config, secret := sourceConfig(t, root)
 			switch failure {
 			case "active-writer":
@@ -552,9 +558,6 @@ func TestServeReadOnlyFailsClosed(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer writer.Close()
-			case "missing-store":
-				root = filepath.Join(t.TempDir(), "missing")
-				config, _ = sourceConfig(t, root)
 			case "missing-lock":
 				if err := os.Remove(filepath.Join(root, "LOCK")); err != nil {
 					t.Fatal(err)
