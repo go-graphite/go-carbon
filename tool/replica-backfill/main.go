@@ -76,6 +76,7 @@ type options struct {
 	otlpInterval       time.Duration
 	carbonConfig       string
 	otlpLabels         labelList
+	disableKeepAlives  bool // tests can avoid speculative idle dials during listener teardown
 }
 
 // labelList collects repeated -otlp-label k=v flags.
@@ -338,6 +339,7 @@ func newClient(base string, o *options, lim *rate.Limiter) *client {
 		base: base,
 		http: &http.Client{Timeout: o.timeout, Transport: &http.Transport{
 			Proxy:               http.ProxyFromEnvironment,
+			DisableKeepAlives:   o.disableKeepAlives,
 			MaxIdleConnsPerHost: o.workers,
 			IdleConnTimeout:     90 * time.Second,
 		}},
