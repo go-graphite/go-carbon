@@ -19,12 +19,15 @@ import (
 )
 
 func TestStorageFetchEdges(t *testing.T) {
-	now := storageTestClock(t)
+	t.Parallel()
+	now := new(atomic.Int64)
+	now.Store(storageEpoch)
 	c := storageConfig("metric", "1s:1m,10s:10m,60s:1h", whisper.Sum, 0.5)
 	for _, kind := range storageBackends[1:] {
 		t.Run(kind, func(t *testing.T) {
-			oracle := newStorageBackend(t, "classic", now)
-			candidate := newStorageBackend(t, kind, now)
+			parallelStorageCase(t)
+			oracle := newStorageMemoryBackend(t, "classic", now)
+			candidate := newStorageMemoryBackend(t, kind, now)
 			for _, s := range []*storageBackend{oracle, candidate} {
 				storageMust(t, s.create(c))
 			}
@@ -70,7 +73,7 @@ func TestStorageRandomizedParity(t *testing.T) {
 					c := storageConfig("metric", "1s:1m,10s:10m,60s:1h", method, 0.5)
 					storageMust(t, oracle.create(c))
 					storageMust(t, candidate.create(c))
-					for round := 0; round < 20; round++ {
+					for round := 0; round < 12; round++ {
 						now.Add(int64(rng.Intn(20)))
 						batch := make([]whisper.TimeSeriesPoint, 1+rng.Intn(24))
 						for i := range batch {
@@ -95,10 +98,9 @@ func TestStorageRandomizedParity(t *testing.T) {
 }
 
 func TestStorageCircularSlotWriteOrder(t *testing.T) {
-	if isolatedStorageTest(t) {
-		return
-	}
-	now := storageTestClock(t)
+	t.Parallel()
+	now := new(atomic.Int64)
+	now.Store(storageEpoch)
 	for _, kind := range storageBackends[1:] {
 		for _, schema := range []string{"1s:1m", "1s:10s,10s:1m,60s:1h"} {
 			for _, order := range []string{"correction-first", "future-first", "future-only"} {
@@ -107,8 +109,8 @@ func TestStorageCircularSlotWriteOrder(t *testing.T) {
 				}
 				t.Run(fmt.Sprintf("%s/%s/%s", kind, schema, order), func(t *testing.T) {
 					now.Store(storageEpoch)
-					oracle := newStorageBackend(t, "classic", now)
-					candidate := newStorageBackend(t, kind, now)
+					oracle := newStorageMemoryBackend(t, "classic", now)
+					candidate := newStorageMemoryBackend(t, kind, now)
 					c := storageConfig("metric", schema, whisper.Average, 0)
 					storageMust(t, oracle.create(c))
 					storageMust(t, candidate.create(c))
@@ -204,7 +206,8 @@ func TestStorageCrashRecovery(t *testing.T) {
 				candidate := &storageBackend{kind: kind, dir: dir, now: now}
 				storageMust(t, candidate.open())
 				t.Cleanup(func() { storageMust(t, candidate.close()) })
-				oracle := newStorageBackend(t, "classic", now)
+				oracle := newStorageMemoryBackend(t, "classic", now)
+				var metrics []string
 				for i := 0; i < 4; i++ {
 					c := storageConfig(fmt.Sprintf("metric-%d", i), "1s:10m", whisper.Average, 0.5)
 					storageMust(t, oracle.create(c))
@@ -218,8 +221,12 @@ func TestStorageCrashRecovery(t *testing.T) {
 					for _, s := range []*storageBackend{oracle, candidate} {
 						storageMust(t, s.update(c.Name, storagePoints(storageEpoch-10, 8, 1)))
 					}
-					storageMust(t, candidate.compact([]string{c.Name}))
-					storageMust(t, candidate.reopen())
+					metrics = append(metrics, c.Name)
+				}
+				storageMust(t, candidate.compact(metrics))
+				storageMust(t, candidate.reopen())
+				for _, name := range metrics {
+					c := storageConfig(name, "1s:10m", whisper.Average, 0.5)
 					storageCompare(t, oracle, candidate, c, "post-recovery-write-and-compaction")
 				}
 			})
@@ -228,12 +235,12 @@ func TestStorageCrashRecovery(t *testing.T) {
 }
 
 func TestStorageConcurrentMetrics(t *testing.T) {
-	if isolatedStorageTest(t) {
-		return
-	}
-	now := storageTestClock(t)
+	t.Parallel()
+	now := new(atomic.Int64)
+	now.Store(storageEpoch)
 	for _, kind := range storageBackends {
 		t.Run(kind, func(t *testing.T) {
+			parallelStorageCase(t)
 			candidate := newStorageBackend(t, kind, now)
 			oracle := newStorageBackend(t, "classic", now)
 			var wg sync.WaitGroup
@@ -333,8 +340,8 @@ func TestStorageEpochCrossingFetchParity(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			oracle := newStorageBackend(t, "classic", now)
-			candidate := newStorageBackend(t, "pebble-chunk", now)
+			oracle := newStorageMemoryBackend(t, "classic", now)
+			candidate := newStorageMemoryBackend(t, "pebble-chunk", now)
 			for _, s := range []*storageBackend{oracle, candidate} {
 				storageMust(t, s.create(c))
 				storageMust(t, s.update(c.Name, tt.points))

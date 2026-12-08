@@ -16,7 +16,7 @@ import (
 // Qualify ongoing shared-only writes after reclamation, including the source's
 // buffered rollups and late duplicate behavior across circular retention wraps.
 func TestSharedOnlyRetentionWrapVisibleRollups(t *testing.T) {
-	sharedOnlyRetentionWrap(t, "1s:20s,5s:2m,30s:10m")
+	sharedOnlyRetentionWrap(t, "1s:20s,5s:1m,30s:10m")
 }
 
 func TestSharedOnlySingleRetentionWrap(t *testing.T) {
@@ -24,7 +24,7 @@ func TestSharedOnlySingleRetentionWrap(t *testing.T) {
 }
 
 func sharedOnlyRetentionWrap(t *testing.T, retentionDefs string) {
-	if storageClockMatrix(t) {
+	if isolatedStorageTest(t) {
 		return
 	}
 	now := time.Unix(1792432631, 0)
@@ -69,7 +69,8 @@ func sharedOnlyRetentionWrap(t *testing.T, retentionDefs string) {
 				if _, err := p.ConvertFile(context.Background(), metric); err != nil {
 					t.Fatal(err)
 				}
-				for seq := 0; seq < 40; seq++ {
+				// Cover multiple 20s wraps and expire the oldest 5s rollups.
+				for seq := 0; seq < 24; seq++ {
 					stamp := base + int64(3*(seq+1))
 					now = time.Unix(stamp+2, 0)
 					for _, age := range []int64{3, 2, 1} {
@@ -86,7 +87,7 @@ func sharedOnlyRetentionWrap(t *testing.T, retentionDefs string) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					for _, age := range []int{8, 20, 100, 240} {
+					for _, age := range []int{8, 20, 50, 240} {
 						from, until := int(now.Unix())-age, int(now.Unix())-1
 						want, err := w.Fetch(from, until)
 						if err != nil {

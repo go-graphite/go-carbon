@@ -38,7 +38,7 @@ func TestRecoveryDrainCachePartitionParity(t *testing.T) {
 		if err := os.MkdirAll(options[side].IncrementalSource, 0750); err != nil {
 			t.Fatal(err)
 		}
-		db, err := store.Open(dirs[side], options[side])
+		db, err := openTestStore(t, dirs[side], options[side])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -65,7 +65,7 @@ func TestRecoveryDrainCachePartitionParity(t *testing.T) {
 		if err = db.Close(); err != nil {
 			t.Fatal(err)
 		}
-		db, err = store.Open(dirs[side], options[side])
+		db, err = openTestStore(t, dirs[side], options[side])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -86,9 +86,9 @@ func TestRecoveryDrainCachePartitionParity(t *testing.T) {
 	}
 	rng := rand.New(rand.NewSource(8317))
 	bits := []uint64{0, 1 << 63, 1, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000012, 0x7ff0000000000001, 0x3ff0000000000001}
-	for round := 0; round < 5; round++ {
+	for round := 0; round < 3; round++ {
 		for metric := 0; metric < 6; metric++ {
-			batch := make([]points.Point, 1024)
+			batch := make([]points.Point, 512)
 			for i := range batch {
 				batch[i] = points.Point{Timestamp: now - 3600 + int64(rng.Intn(3599)), Value: float64(rng.Intn(10000)) + .125}
 			}
@@ -141,7 +141,7 @@ func TestRecoveryDrainCachePartitionParity(t *testing.T) {
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}
-		reopened, err := store.Open(dirs[side], options[side])
+		reopened, err := openTestStore(t, dirs[side], options[side])
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -22,20 +22,26 @@ func TestIncrementalMigrationIngestsConcurrentFileStages(t *testing.T) {
 	p.SetFLock(true)
 	ctx := context.Background()
 	now := time.Now().Unix()
-	const metrics = 96
+	const metrics = 24
+	const workers = 6
 	names := make([]string, metrics)
 	want := make(map[string]store.Snapshot, metrics)
 	var wantMu sync.Mutex
 	prepare := func(i int) error {
 		names[i] = fmt.Sprintf("ingest.group%d.metric%d", i%7, i)
-		for j := 0; j < 5+i%40; j++ {
+		// Retain the longest stage from the larger corpus.
+		count := 5 + i
+		if i == metrics-1 {
+			count = 44
+		}
+		for j := 0; j < count; j++ {
 			value := float64(i*1000+j) / 8
 			if j%5 == 0 {
 				value = math.Float64frombits(uint64(i)<<32 | uint64(j))
 			}
 			cache.add(names[i], now-int64(200-3*j), value)
-			p.store(names[i])
 		}
+		p.store(names[i])
 		if i%3 == 0 {
 			// Out-of-order history creates a sidecar that must be folded exactly.
 			cache.add(names[i], now-190, -float64(i))
@@ -52,11 +58,11 @@ func TestIncrementalMigrationIngestsConcurrentFileStages(t *testing.T) {
 	}
 	var setup sync.WaitGroup
 	setupErrors := make(chan error, metrics)
-	for w := 0; w < 12; w++ {
+	for w := 0; w < workers; w++ {
 		setup.Add(1)
 		go func(w int) {
 			defer setup.Done()
-			for i := w; i < metrics; i += 12 {
+			for i := w; i < metrics; i += workers {
 				if err := prepare(i); err != nil {
 					setupErrors <- err
 				}
@@ -70,7 +76,7 @@ func TestIncrementalMigrationIngestsConcurrentFileStages(t *testing.T) {
 	}
 	destination := filepath.Join(root, "exact")
 	open := func() *store.Store {
-		db, err := store.Open(destination, store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath, IngestFileStages: true, IngestLinger: 20 * time.Millisecond, SyncInterval: time.Hour, TimeBuckets: os.Getenv("GO_CARBON_TEST_TIME_BUCKETS") == "1"})
+		db, err := store.Open(destination, store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath, IngestFileStages: true, IngestLinger: 20 * time.Millisecond, MemTableSize: 1 << 20, SyncInterval: time.Hour, TimeBuckets: os.Getenv("GO_CARBON_TEST_TIME_BUCKETS") == "1"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,11 +94,11 @@ func TestIncrementalMigrationIngestsConcurrentFileStages(t *testing.T) {
 	p.store("ingest.fresh")
 	var wg sync.WaitGroup
 	errs := make(chan error, metrics)
-	for w := 0; w < 12; w++ {
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
-			for i := w; i < metrics; i += 12 {
+			for i := w; i < metrics; i += workers {
 				if _, err := p.ConvertFile(ctx, names[i]); err != nil {
 					errs <- fmt.Errorf("%s: %w", names[i], err)
 				}

@@ -20,14 +20,36 @@ import (
 
 func incrementalPersisterFixture(t *testing.T) (*Whisper, *fakeCache, *store.Store, string) {
 	t.Helper()
-	return incrementalPersisterFixtureWith(t, &whisperio.ContinuationCodec{})
+	return newIncrementalPersisterFixture(t, &whisperio.ContinuationCodec{}, func(dir string, opts store.Options) (*store.Store, error) {
+		return openTestStore(t, dir, opts)
+	})
 }
 
-// incrementalPersisterFixtureWith is incrementalPersisterFixture with codec;
-// its metric has an out-of-order sidecar.
-func incrementalPersisterFixtureWith(t *testing.T, codec *whisperio.ContinuationCodec) (*Whisper, *fakeCache, *store.Store, string) {
+func incrementalDiskFixture(t *testing.T, codec *whisperio.ContinuationCodec) (*Whisper, *fakeCache, *store.Store, string) {
+	t.Helper()
+	return newIncrementalPersisterFixture(t, codec, store.Open)
+}
+
+// Both fixtures keep the original file and its out-of-order sidecar on disk.
+// The disk fixture also persists the destination database on disk.
+func newIncrementalPersisterFixture(t *testing.T, codec *whisperio.ContinuationCodec, open func(string, store.Options) (*store.Store, error)) (*Whisper, *fakeCache, *store.Store, string) {
 	t.Helper()
 	root := t.TempDir()
+	p, cache := incrementalTestSource(t, root)
+	destination := filepath.Join(root, "exact")
+	db, err := open(destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: codec, IncrementalSource: p.rootPath, SyncInterval: time.Hour}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SetMetricStore(db)
+	if err := p.SetIncrementalMigration(db, destination); err != nil {
+		t.Fatal(err)
+	}
+	return p, cache, db, destination
+}
+
+func incrementalTestSource(t *testing.T, root string) (*Whisper, *fakeCache) {
+	t.Helper()
 	cache := &fakeCache{}
 	p := newOOOTestPersister(t, filepath.Join(root, "original"), cache)
 	p.SetFLock(true)
@@ -41,32 +63,24 @@ func incrementalPersisterFixtureWith(t *testing.T, codec *whisperio.Continuation
 	}
 	cache.add("metric", now-20, 9.25)
 	p.store("metric")
-	destination := filepath.Join(root, "exact")
-	db, err := store.Open(destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: codec, IncrementalSource: p.rootPath, SyncInterval: time.Hour}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.SetMetricStore(db)
-	if err := p.SetIncrementalMigration(db, destination); err != nil {
-		t.Fatal(err)
-	}
-	return p, cache, db, destination
+	return p, cache
 }
 
 // TestIncrementalMigrationFoldsSidecarAcrossCrashBoundaries converts a metric
 // with an out-of-order sidecar under direct late writes, whose import folds
 // the sidecar into the converted blocks, interrupting it at each durable
-// boundary and resuming it in a new process. The resumed conversion must
+// boundary and reopening the database. The resumed conversion must
 // publish (verifying the folded physical state against the source) and keep
 // every value, and a later write must land as on the original file.
 func TestIncrementalMigrationFoldsSidecarAcrossCrashBoundaries(t *testing.T) {
-	if isolatedStorageTest(t) {
-		return
-	}
+	t.Parallel()
 	codec := func() *whisperio.ContinuationCodec { return &whisperio.ContinuationCodec{DirectLateWrites: true} }
 	for _, boundary := range []string{"staged", "owned", "unlink-0", "directory-synced"} {
 		t.Run(boundary, func(t *testing.T) {
-			p, cache, db, destination := incrementalPersisterFixtureWith(t, codec())
+			t.Parallel()
+			p, cache, db, destination := newIncrementalPersisterFixture(t, codec(), func(dir string, opts store.Options) (*store.Store, error) {
+				return openTestStore(t, dir, opts)
+			})
 			ctx := context.Background()
 			path := filepath.Join(p.rootPath, "metric.wsp")
 			if _, err := os.Stat(whisper.OutOfOrderSidecarPath(path)); err != nil {
@@ -89,7 +103,7 @@ func TestIncrementalMigrationFoldsSidecarAcrossCrashBoundaries(t *testing.T) {
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			db, err = store.Open(destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: codec(), IncrementalSource: p.rootPath, SyncInterval: time.Hour}))
+			db, err = openTestStore(t, destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: codec(), IncrementalSource: p.rootPath, SyncInterval: time.Hour}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -140,6 +154,7 @@ func assertOriginalsReclaimed(t *testing.T, p *Whisper, metric string) {
 }
 
 func TestIncrementalMigrationPreservesFileActivityAcrossStagedRestart(t *testing.T) {
+	t.Parallel()
 	p, cache, db, destination := incrementalPersisterFixture(t)
 	ctx := context.Background()
 	path := filepath.Join(p.rootPath, "metric.wsp")
@@ -165,7 +180,7 @@ func TestIncrementalMigrationPreservesFileActivityAcrossStagedRestart(t *testing
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = store.Open(destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath, SyncInterval: time.Hour}))
+	db, err = openTestStore(t, destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath, SyncInterval: time.Hour}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,6 +210,7 @@ func TestIncrementalMigrationCrashBoundariesResumeWithoutReimport(t *testing.T) 
 	t.Parallel()
 	for _, boundary := range []string{"staged", "owned", "unlink-0", "unlink-1", "unlink-2", "unlink-3", "directory-synced"} {
 		t.Run(boundary, func(t *testing.T) {
+			t.Parallel()
 			p, _, db, destination := incrementalPersisterFixture(t)
 			ctx := context.Background()
 			want, err := whisperio.ReadSnapshot(ctx, "metric", filepath.Join(p.rootPath, "metric.wsp"))
@@ -222,7 +238,7 @@ func TestIncrementalMigrationCrashBoundariesResumeWithoutReimport(t *testing.T) 
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			db, err = store.Open(destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath, SyncInterval: time.Hour}))
+			db, err = openTestStore(t, destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath, SyncInterval: time.Hour}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -306,12 +322,23 @@ func TestIncrementalMigrationWritesAfterReclamationMatchCWhisper(t *testing.T) {
 		left.store("metric")
 		right.store("metric")
 	}
-	for i := int64(1); i <= 300; i++ {
-		write(now.Load()-600+i, float64(i))
+	// Seed both originals in complete rollup windows. Keep individual
+	// updates for the corrections and for writes after ownership changes.
+	for _, writer := range []*Whisper{left, right} {
+		c := leftCache
+		if writer == right {
+			c = rightCache
+		}
+		for window := int64(0); window < 5; window++ {
+			for i := window*60 + 1; i <= (window+1)*60; i++ {
+				c.add("metric", now.Load()-600+i, float64(i))
+			}
+			writer.store("metric")
+		}
 	}
 	write(now.Load()-500, .1)
 	destination := filepath.Join(root, "exact")
-	db, err := store.Open(destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: left.rootPath, Now: whisper.Now, SyncInterval: time.Hour}))
+	db, err := openTestStore(t, destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: left.rootPath, Now: whisper.Now, SyncInterval: time.Hour}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,15 +437,18 @@ func TestIncrementalMigrationRecoversAfterAbruptProcessExit(t *testing.T) {
 	}
 	for _, boundary := range []string{"staged", "owned", "unlink-0", "unlink-1", "unlink-2", "unlink-3", "directory-synced"} {
 		t.Run(boundary, func(t *testing.T) {
-			p, _, db, destination := incrementalPersisterFixture(t)
+			t.Parallel()
+			processes := storageClockProcesses()
+			processes <- struct{}{}
+			defer func() { <-processes }()
+			root := t.TempDir()
+			p, _ := incrementalTestSource(t, root)
+			destination := filepath.Join(root, "exact")
 			want, err := whisperio.ReadSnapshot(context.Background(), "metric", filepath.Join(p.rootPath, "metric.wsp"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			cmd := exec.Command(executable, "-test.run=^TestIncrementalMigrationAbruptExitHelper$", "-test.count=1")
+			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestIncrementalMigrationAbruptExitHelper$", "-test.count=1")
 			cmd.Env = append(os.Environ(), "GO_CARBON_INCREMENTAL_CRASH_ORIGINAL="+p.rootPath,
 				"GO_CARBON_INCREMENTAL_CRASH_DESTINATION="+destination, "GO_CARBON_INCREMENTAL_CRASH_BOUNDARY="+boundary)
 			output, err := cmd.CombinedOutput()
@@ -426,7 +456,7 @@ func TestIncrementalMigrationRecoversAfterAbruptProcessExit(t *testing.T) {
 			if !errors.As(err, &exit) || exit.ExitCode() != 79 {
 				t.Fatalf("unexpected child result: %v\n%s", err, output)
 			}
-			db, err = store.Open(destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath, SyncInterval: time.Hour}))
+			db, err := store.Open(destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath, SyncInterval: time.Hour}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -530,6 +560,9 @@ func TestIncrementalUnlinkFailureKeepsSharedOwnerAndPendingCleanup(t *testing.T)
 // ingested file stages instead of memtable batches; GO_CARBON_TEST_TIME_BUCKETS=1
 // through the time-partitioned (v7) block layout.
 func withStageIngest(o store.Options) store.Options {
+	if o.MemTableSize == 0 {
+		o.MemTableSize = 1 << 20
+	}
 	o.IngestFileStages = os.Getenv("GO_CARBON_TEST_STORE_INGEST") == "1"
 	o.TimeBuckets = os.Getenv("GO_CARBON_TEST_TIME_BUCKETS") == "1"
 	return o
