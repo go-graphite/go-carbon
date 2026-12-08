@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -311,6 +312,25 @@ func TestStartupInputCrashProcess(t *testing.T) {
 	if stage == "after_seal" {
 		os.Exit(99)
 	}
+	if stage == "during_pending_retirement" {
+		// The checkpoint has been validated and its tails loaded when the
+		// receiver sinks are wired. Its background retirement cannot start
+		// until the receivers are ready. Interrupt the actual unlink sequence
+		// at the index, after removing the cache/WAL and before the tails.
+		receiverStoreHook = func(add func(*points.Points), addPoint func([]byte, float64, int64)) (func(*points.Points), func([]byte, float64, int64)) {
+			index := os.Getenv("HANDOFF_CRASH_INDEX")
+			if err := os.Remove(index); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(index, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(index, "block-unlink"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			return add, addPoint
+		}
+	}
 	app := New(os.Getenv("HANDOFF_CRASH_CONFIG"))
 	if err := app.ParseConfig(); err != nil {
 		t.Fatal(err)
@@ -318,15 +338,20 @@ func TestStartupInputCrashProcess(t *testing.T) {
 	if err := app.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if stage == "after_pending_retirement" {
-		// Force the handoff source to retire while periodic WAL sync is
-		// deliberately far away. A real crash must still preserve its points.
-		deadline := time.Now().Add(5 * time.Second)
-		for app.Cache.HasPendingRecovery() {
-			if time.Now().After(deadline) {
-				t.Fatal("pending checkpoint did not retire")
-			}
-			time.Sleep(time.Millisecond)
+	if stage == "after_pending_retirement" || stage == "during_pending_retirement" {
+		// Periodic WAL sync is deliberately far away. Recovery must keep
+		// both the previously persisted points and the following corrections.
+		if app.pendingDone == nil {
+			t.Fatal("expected a pending checkpoint")
+		}
+		select {
+		case <-app.pendingDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("pending checkpoint retirement did not finish")
+		}
+		wantFailure := stage == "during_pending_retirement"
+		if failed := app.pendingRecoveryFailures.Load() != 0; failed != wantFailure {
+			t.Fatalf("checkpoint retirement failed = %t, want %t", failed, wantFailure)
 		}
 	}
 	app.Persister.Stop()
@@ -473,7 +498,7 @@ func TestPredecessorCrashKeepsLoggedInput(t *testing.T) {
 
 var startupCrashStages = []string{
 	"before_append", "during_append", "after_write", "after_sync", "during_replay", "after_seal",
-	"after_live", "after_pending_retirement", "direct_before_switch", "direct_during_seal",
+	"after_live", "during_pending_retirement", "after_pending_retirement", "direct_before_switch", "direct_during_seal",
 	"direct_after_fence", "direct_after_switch", "direct_partial_retirement",
 	"direct_full_retirement", "direct_next_epoch",
 }
@@ -482,7 +507,7 @@ var startupCrashNames = []string{"handoff.metric", "tail.only"}
 
 type startupCrashAnswer struct {
 	archives []store.Archive
-	readback map[int64]float64
+	render   string
 }
 
 // Several crash points should produce the same answer. The torn frame has
@@ -610,7 +635,20 @@ func readStartupCrashAnswer(t *testing.T, app *App, name string, stamp int64) st
 		t.Fatal(err)
 	}
 	listen := app.Carbonserver.HTTPListener().Addr().String()
-	return startupCrashAnswer{snapshot.Archives, readSeries(t, listen, name, stamp-4, stamp+1)}
+	url := fmt.Sprintf("http://%s/render/?target=%s&from=%d&until=%d&format=json", listen, name, stamp-4, stamp+1)
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("render status %d: %s", resp.StatusCode, body)
+	}
+	return startupCrashAnswer{snapshot.Archives, string(body)}
 }
 
 func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
@@ -636,7 +674,7 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 				seed = direct
 			}
 			path, cfg := cloneStartupCrashSeed(t, seed)
-			if stage == "after_pending_retirement" {
+			if stage == "after_pending_retirement" || stage == "during_pending_retirement" {
 				cfg.Whisper.StoreSyncInterval = &Duration{time.Hour}
 				writeSharedConfig(t, path, cfg)
 			}
@@ -653,11 +691,34 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 				t.Fatal(err)
 			}
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestStartupInputCrashProcess$")
-			cmd.Env = append(os.Environ(), "HANDOFF_CRASH_STAGE="+stage, "HANDOFF_CRASH_STAMP="+strconv.FormatInt(stamp, 10), "HANDOFF_CRASH_TAIL="+tail, "HANDOFF_CRASH_CONFIG="+path)
+			cmd.Env = append(os.Environ(), "HANDOFF_CRASH_STAGE="+stage, "HANDOFF_CRASH_STAMP="+strconv.FormatInt(stamp, 10), "HANDOFF_CRASH_TAIL="+tail, "HANDOFF_CRASH_CONFIG="+path,
+				"HANDOFF_CRASH_INDEX="+filepath.Join(cfg.Dump.Path, manifest.Index.Name))
 			out, err := cmd.CombinedOutput()
 			var processExit *exec.ExitError
 			if !errors.As(err, &processExit) || processExit.ExitCode() != 99 {
 				t.Fatalf("crash child: %v\n%s", err, out)
+			}
+			if stage == "during_pending_retirement" {
+				index := filepath.Join(cfg.Dump.Path, manifest.Index.Name)
+				if err := os.Remove(filepath.Join(index, "block-unlink")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(index); err != nil {
+					t.Fatal(err)
+				}
+				for _, source := range []recovery.File{manifest.Cache, manifest.WAL} {
+					if _, err := os.Stat(filepath.Join(cfg.Dump.Path, source.Name)); !os.IsNotExist(err) {
+						t.Fatalf("expected retirement to have unlinked %s: %v", source.Name, err)
+					}
+				}
+			}
+			sources, err := os.ReadDir(cfg.Dump.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sourceNames []string
+			for _, source := range sources {
+				sourceNames = append(sourceNames, source.Name())
 			}
 			actual := New(path)
 			if err := actual.ParseConfig(); err != nil {
@@ -670,7 +731,7 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 			if strings.HasPrefix(stage, "direct_") && actual.startupInput != nil {
 				awaitCapture(t, func() bool { return allCaptureLive(actual.startupInput) })
 			}
-			if stage != "after_live" && stage != "after_pending_retirement" && !directCrashHasInput(stage) {
+			if stage != "after_live" && stage != "during_pending_retirement" && stage != "after_pending_retirement" && !directCrashHasInput(stage) {
 				for _, p := range startupPoints(stamp, 2) {
 					actual.Cache.Add(p)
 				}
@@ -682,10 +743,11 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 				want := answers[startupCrashOracleCase(stage)][name]
 				got := readStartupCrashAnswer(t, actual, name, stamp)
 				if !reflect.DeepEqual(got.archives, want.archives) {
-					t.Fatalf("%s archives differ after %s:\ngot %+v\nwant %+v", name, stage, got.archives, want.archives)
+					t.Fatalf("%s archives differ after %s (checkpoint attached: %t, sources before restart: %v):\ngot %+v\nwant %+v",
+						name, stage, actual.pendingDone != nil, sourceNames, got.archives, want.archives)
 				}
-				if !reflect.DeepEqual(got.readback, want.readback) {
-					t.Fatal("read oracle differs", got.readback, want.readback)
+				if got.render != want.render {
+					t.Fatalf("render body differs after %s:\ngot %s\nwant %s", stage, got.render, want.render)
 				}
 			}
 		})

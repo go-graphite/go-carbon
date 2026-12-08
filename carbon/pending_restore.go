@@ -142,7 +142,11 @@ func (app *App) restoreWithPendingReads(core *cache.Cache, newMetrics *helper.Me
 	loadedDone := make(chan struct{})
 	app.storeRestoreLoaded = loadedDone
 	captureInput := app.startupInput
+	if captureInput == nil && app.Config.Whisper.StorageBackend == "pebble-chunk" && app.Config.InputLog.Enabled {
+		core.RetainPendingInputLog()
+	}
 	restoreRate := app.Config.Dump.RestorePerSecond
+	storeRoot := sharedStorePath(app.Config)
 	inputReady := make(chan struct{})
 	app.pendingInputReady = inputReady
 	go func() {
@@ -196,7 +200,8 @@ func (app *App) restoreWithPendingReads(core *cache.Cache, newMetrics *helper.Me
 				zap.Duration("new_names_drain_seconds", time.Since(loaded)),
 				zap.Uint64("pending_metrics", core.PendingOutstanding()))
 		}
-		for core.PendingOutstanding() != 0 {
+		tails := app.pendingInputTailSource
+		for core.PendingOutstanding() != 0 || tails != nil && tails.Pending() != 0 {
 			select {
 			case <-stop:
 				return
@@ -213,9 +218,15 @@ func (app *App) restoreWithPendingReads(core *cache.Cache, newMetrics *helper.Me
 				return
 			}
 		}
-		if err := core.FinishPendingRecovery(); err != nil {
+		var retireErr error
+		if app.MetricStore != nil {
+			retireErr = core.FinishPersistedPendingRecovery(storeRoot, app.pendingInputTails)
+		} else {
+			retireErr = core.FinishPendingRecovery()
+		}
+		if retireErr != nil {
 			app.pendingRecoveryFailures.Add(1)
-			logger.Error("pending recovery not retired", zap.Error(err))
+			logger.Error("pending recovery not retired", zap.Error(retireErr))
 			return
 		}
 		stats := make(map[string]float64)
@@ -335,5 +346,6 @@ func (app *App) stopPendingRecovery() {
 		close(app.pendingStop)
 		<-app.pendingDone
 		app.pendingStop, app.pendingDone = nil, nil
+		app.pendingInputTails, app.pendingInputTailSource = nil, nil
 	}
 }

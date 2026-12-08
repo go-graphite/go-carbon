@@ -29,6 +29,9 @@ type pendingRecovery struct {
 	bundle    *recovery.Bundle
 	claimed   []atomic.Uint64
 	remaining atomic.Uint64
+	// Newer journal records must remain replayable until this older recovery
+	// generation has been durably retired.
+	retainJournal atomic.Bool
 	// The owner matched the saved read-index generation and prepared every
 	// pending name with the ordinary storable-name policy before input opens.
 	namesPrepared bool
@@ -556,10 +559,26 @@ func (c *Cache) RetirePendingSources() error {
 }
 
 // FinishPendingRecovery is called after every saved metric has been written (or
-// handled by the existing invalid-metric policy). A crash before retirement can
-// safely replay the unchanged legacy sources: a metric's live values only reach
-// disk in the same write as its saved history, so replay merely repeats points.
+// handled by the existing invalid-metric policy).
 func (c *Cache) FinishPendingRecovery() error {
+	return c.finishPendingRecovery((*recovery.Bundle).Retire)
+}
+
+// FinishPersistedPendingRecovery retires a synced checkpoint and its synced
+// tails with a durable record of the retirement.
+func (c *Cache) FinishPersistedPendingRecovery(storeRoot string, tails []string) error {
+	return c.finishPendingRecovery(func(b *recovery.Bundle) error { return b.RetirePersisted(storeRoot, tails) })
+}
+
+// RetainPendingInputLog keeps newer corrections replayable while this
+// checkpoint or its tails could still be read on restart.
+func (c *Cache) RetainPendingInputLog() {
+	if r := c.pending.Load(); r != nil {
+		r.retainJournal.Store(true)
+	}
+}
+
+func (c *Cache) finishPendingRecovery(retire func(*recovery.Bundle) error) error {
 	r := c.pending.Load()
 	if r == nil {
 		return nil
@@ -567,7 +586,7 @@ func (c *Cache) FinishPendingRecovery() error {
 	if r.outstanding() != 0 {
 		return errors.New("pending recovery has not drained")
 	}
-	if err := r.bundle.Retire(); err != nil {
+	if err := retire(r.bundle); err != nil {
 		return err
 	}
 	c.pending.CompareAndSwap(r, nil)

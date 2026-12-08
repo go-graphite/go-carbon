@@ -30,6 +30,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/hostcapacity"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
+	"github.com/go-graphite/go-carbon/internal/recovery"
 	"github.com/go-graphite/go-carbon/internal/restartcpu"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 	"github.com/go-graphite/go-carbon/persister"
@@ -133,6 +134,10 @@ type App struct {
 	// over, if it offers input (see startReceivers).
 	inputClaim        *handoff.Claim
 	pendingInputReady chan struct{}
+	// Input tails loaded before the receiver gate opens may include metrics
+	// absent from the checkpoint. Their confirmations gate its retirement.
+	pendingInputTails      []string
+	pendingInputTailSource *cache.RecoverySource
 	// checkpointOpen opens the pending checkpoint while the start opens
 	// storage; restoreWithPendingReads takes it.
 	checkpointOpen        *checkpointOpen
@@ -937,6 +942,15 @@ func (app *App) Start() (err error) {
 	conf.applyMemoryBudget()
 	app.applyRuntimeProfiling()
 	app.applyMallocTrim()
+	if conf.Dump.Enabled && conf.Dump.Path != "" {
+		storeRoot := ""
+		if conf.Whisper.Enabled && conf.Whisper.StorageBackend == "pebble-chunk" {
+			storeRoot = sharedStorePath(conf)
+		}
+		if err = recovery.FinishRetirement(conf.Dump.Path, storeRoot); err != nil {
+			return fmt.Errorf("finish checkpoint retirement: %w", err)
+		}
+	}
 	app.beginRestart()
 	app.inputTailOffsets = nil
 	app.startupCapturedPoints = 0
