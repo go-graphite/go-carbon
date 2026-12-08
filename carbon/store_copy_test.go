@@ -17,6 +17,7 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/storecopy"
 	"github.com/go-graphite/go-carbon/points"
+	"github.com/go-graphite/go-carbon/receiver/tcp"
 )
 
 func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
@@ -26,14 +27,18 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			if isolatedTestProcess(t) {
 				return
 			}
-			path, cfg := sharedAppConfig(t)
+			var path string
+			var cfg *Config
 			if incremental {
 				path, cfg = incrementalAppFixture(t)
 				cfg.Buckyd.Enabled = true
 				cfg.Whisper.StoreTimeBuckets = true
 				incrementalLease(t, cfg, 2, 4)
+			} else {
+				path, cfg = sharedAppConfig(t)
 			}
 			cfg.Whisper.StoreEncoding = "exact"
+			cfg.Whisper.StoreSyncInterval = &Duration{time.Hour}
 			cfg.Buckyd.CopyMinFreeBytes = 1
 			cfg.Common.MetricInterval = &Duration{time.Hour}
 			cfg.InputLog.Enabled = true
@@ -41,12 +46,6 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			cfg.InputLog.SyncInterval = Duration{10 * time.Millisecond}
 			cfg.InputLog.SegmentSize = 16 << 20
 			cfg.Tcp.Enabled = true
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg.Tcp.Listen = listener.Addr().String()
-			listener.Close()
 			if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte("[all]\npattern = .*\nretentions = 1s:1h\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -64,27 +63,30 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			}
 			now := time.Now().Unix()
 			const metrics, rounds = 64, 20
+			ctx := t.Context()
 			for i := range metrics {
 				if incremental {
 					source.Cache.Add(points.OnePoint(fmt.Sprintf("copy.%d", i), float64(i), now-180))
 					continue
 				}
-				ret := store.Retention{Step: 1, Count: 3600}
-				_, err := source.MetricStore.CreateFromSnapshot(context.Background(), store.Snapshot{Metadata: store.Metadata{MetricConfig: store.MetricConfig{Name: fmt.Sprintf("copy.%d", i), AggregationMethod: store.Average, Retentions: []store.Retention{ret}}}, Archives: []store.Archive{{Retention: ret, Points: []store.Point{{Timestamp: now - 180, Value: float64(i)}}}}})
-				if err != nil {
+				name := fmt.Sprintf("copy.%d", i)
+				if _, err := source.MetricStore.Create(ctx, store.MetricConfig{
+					Name: name, AggregationMethod: store.Average, Retentions: []store.Retention{{Step: 1, Count: 3600}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := source.MetricStore.UpdateMany(ctx, name, []store.Point{{Timestamp: now - 180, Value: float64(i)}}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if incremental {
-				waitCopy(t, func() bool {
-					for i := range metrics {
-						snap, err := source.MetricStore.Snapshot(context.Background(), fmt.Sprintf("copy.%d", i))
-						if err != nil || len(snap.Archives[0].Points) != 1 {
-							return false
-						}
+				waitCopy(t, source.Cache.IsEmpty)
+				for i := range metrics {
+					snap, err := source.MetricStore.Snapshot(ctx, fmt.Sprintf("copy.%d", i))
+					if err != nil || len(snap.Archives[0].Points) != 1 {
+						t.Fatalf("baseline metric %d was not persisted: %v", i, err)
 					}
-					return true
-				})
+				}
 			}
 			if err := source.MetricStore.Flush(); err != nil {
 				t.Fatal(err)
@@ -100,6 +102,8 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 				handler.ServeHTTP(w, r)
 			}))
 			defer server.Close()
+			resumeCopy := sync.OnceFunc(func() { close(continueCopy) })
+			defer resumeCopy()
 			client := &storecopy.Client{URL: server.URL}
 			manifest, err := client.Manifest(context.Background(), "begin", "")
 			if err != nil {
@@ -117,7 +121,7 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			copied := make(chan error, 1)
 			go func() { copied <- client.Pull(context.Background(), destination, manifest.ID, options) }()
 			<-ranges
-			conn, err := net.Dial("tcp", cfg.Tcp.Listen)
+			conn, err := net.Dial("tcp", source.Receivers[0].Receiver.(*tcp.TCP).Addr().String())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -138,7 +142,7 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			waitCopy(t, func() bool {
 				return source.inputLog.Load().Metrics().PointsWritten >= (metrics+1)*rounds+baselineLogged
 			})
-			close(continueCopy)
+			resumeCopy()
 			if err := <-copied; err != nil {
 				t.Fatal(err)
 			}
@@ -191,26 +195,18 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer clone.Stop()
-			waitCopy(t, func() bool {
-				for i := range metrics + 1 {
-					snap, err := clone.MetricStore.Snapshot(context.Background(), fmt.Sprintf("copy.%d", i))
-					if err != nil {
-						return false
-					}
-					expected := rounds
-					if i < metrics {
-						expected++
-					}
-					if len(snap.Archives[0].Points) != expected {
-						return false
-					}
-				}
-				return true
-			})
+			waitCopy(t, clone.Cache.IsEmpty)
 			for i := range metrics + 1 {
-				snap, err := clone.MetricStore.Snapshot(context.Background(), fmt.Sprintf("copy.%d", i))
+				snap, err := clone.MetricStore.Snapshot(ctx, fmt.Sprintf("copy.%d", i))
 				if err != nil {
 					t.Fatal(err)
+				}
+				expected := rounds
+				if i < metrics {
+					expected++
+				}
+				if len(snap.Archives[0].Points) != expected {
+					t.Fatalf("copy.%d has %d points, want %d", i, len(snap.Archives[0].Points), expected)
 				}
 				got := map[int64]float64{}
 				for _, point := range snap.Archives[0].Points {
