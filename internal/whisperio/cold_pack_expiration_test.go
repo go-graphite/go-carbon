@@ -16,6 +16,7 @@ import (
 // Use an actual imported file: a raw catalog record intentionally exists
 // before ownership publication, with a complete namespace and manifest.
 func TestColdPackUnpublishedWhisperCandidate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	source := filepath.Join(root, "source")
@@ -41,7 +42,7 @@ func TestColdPackUnpublishedWhisperCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openTestStore(filepath.Join(root, "store"), o)
+	db, err := openMemoryTestStore(t, filepath.Join(root, "store"), o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,10 +78,12 @@ func TestColdPackUnpublishedWhisperCandidate(t *testing.T) {
 // A saved descriptor cursor names only a position. Expiration removes its
 // entire generation atomically; recreation gets a fresh ID and complete state.
 func TestColdPackExpirationRecreation(t *testing.T) {
+	t.Parallel()
 	for _, recreate := range []bool{false, true} {
 		t.Run(fmt.Sprint(recreate), func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
-			db, err := openTestStore(t.TempDir(), coldOptions(&ContinuationCodec{ReuseBlockKeys: true}))
+			db, err := openMemoryTestStore(t, t.TempDir(), coldOptions(&ContinuationCodec{ReuseBlockKeys: true}))
 			if err != nil {
 				t.Fatal(err)
 			}

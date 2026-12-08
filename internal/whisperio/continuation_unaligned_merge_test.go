@@ -214,9 +214,10 @@ func TestUnalignedBlockSurvivesMerge(t *testing.T) {
 	const base = 1_792_400_400 + 7*60 + 3*86400
 	const residue = 17
 	type sourceFixture struct {
-		path  string
-		block []whisper.TimeSeriesPoint
-		late  int
+		path    string
+		block   []whisper.TimeSeriesPoint
+		late    int
+		capture store.Snapshot
 	}
 	sources := make(map[bool]sourceFixture)
 	for _, sidecar := range []bool{false, true} {
@@ -243,7 +244,11 @@ func TestUnalignedBlockSurvivesMerge(t *testing.T) {
 				t.Fatal("the source's late point did not go to a sidecar")
 			}
 		}
-		sources[sidecar] = sourceFixture{path, block, sourceLate}
+		capture, err := ReadSnapshotIn(t.Context(), "m", path, sourceDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sources[sidecar] = sourceFixture{path, block, sourceLate, capture}
 	}
 	type variant struct{ buckets, direct, sidecar bool }
 	var variants []variant
@@ -277,17 +282,7 @@ func TestUnalignedBlockSurvivesMerge(t *testing.T) {
 				if cache == 0 {
 					defer db.DisableMetadataCacheForTest()()
 				}
-				capture, err := ReadSnapshotIn(ctx, "m", path, root)
-				if err != nil {
-					t.Fatal(err)
-				}
-				staged, err := db.StageFileSnapshot(ctx, capture)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := db.PublishFileOwnership(ctx, capture, staged); err != nil {
-					t.Fatal(err)
-				}
+				publishSourceSnapshot(t, db, source.capture)
 				// What reads serve: each stored point at the start of its
 				// interval, and every later write of an interval in its place.
 				want := map[int]float64{}

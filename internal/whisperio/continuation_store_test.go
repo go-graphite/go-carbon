@@ -103,22 +103,30 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 							t.Error("no block rewrite reused its keys")
 						}
 					}()
-					// Even the 300-slot two-block ring wraps: 100 seeded
-					// points plus three new points per round.
-					const rounds = 77
+					// The larger batches rotate the 300-slot two-block ring:
+					// 100 seed points plus 40 batches of six new points.
+					const rounds = 40
+					batchSize := 3
+					if config.block == 150 {
+						batchSize = 6
+					}
 					for seq := 0; seq < rounds; seq++ {
-						stamp := base + int64(3*(seq+1))
+						stamp := base + int64(batchSize*(seq+1))
 						now = time.Unix(stamp+2, 0)
-						var input []store.Point
-						for _, age := range []int64{3, 2, 1} {
-							v := float64(seq)*4 + float64(age)
+						input := make([]store.Point, 0, batchSize+2)
+						for age := int64(batchSize); age > 0; age-- {
+							v := float64(seq)*8 + float64(age)
 							if !config.integers {
-								v = float64(seq) + float64(age)/4 + .1
+								v = float64(seq)*2 + float64(age)/4 + .1
 							}
 							input = append(input, store.Point{Timestamp: stamp - age, Value: v})
 						}
 						if seq >= 3 {
 							age := int64(17)
+							if config.block == 150 {
+								// Keep the correction outside the live rollup buffer.
+								age = 67
+							}
 							if config.seed > 128 {
 								age = int64(config.seed / 2)
 							}
@@ -139,7 +147,7 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 						if err := w.UpdateMany(points); err != nil {
 							t.Fatal(err)
 						}
-						compact := seq%19 == 18
+						compact := seq%9 == 8
 						if compact {
 							if err := w.MergeOutOfOrder(); err != nil {
 								t.Fatal(err)
@@ -188,12 +196,12 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 						if db == nil {
 							continue
 						}
-						if seq%23 == 22 {
+						if seq%11 == 10 {
 							if err := db.Compact(); err != nil {
 								t.Fatal(err)
 							}
 						}
-						if seq%29 == 28 {
+						if seq%17 == 16 {
 							if err := db.Close(); err != nil {
 								t.Fatal(err)
 							}
@@ -209,7 +217,7 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 						// per side. Check it at every rewrite/reopen boundary and
 						// both ends of the trace; keep bounded live-window reads
 						// after every write, including every late duplicate.
-						if seq == 3 || compact || seq%29 == 28 || seq == rounds-1 {
+						if seq == 3 || compact || seq%17 == 16 || seq == rounds-1 {
 							ages = append(ages, 172800, 2419200)
 							if w != nil {
 								closeSource()

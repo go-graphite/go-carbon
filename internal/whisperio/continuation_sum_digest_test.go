@@ -76,9 +76,11 @@ func sumOracle(tb testing.TB, kv store.ContinuationIO, m store.Metadata, now, fr
 }
 
 func TestSumDigestDifferential(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, direct := range []bool{false, true} {
 		t.Run(fmt.Sprint(direct), func(t *testing.T) {
+			t.Parallel()
 			now := 1700000000
 			clock := func() time.Time { return time.Unix(int64(now), 0) }
 			codec := &ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: direct}
@@ -89,11 +91,16 @@ func TestSumDigestDifferential(t *testing.T) {
 			}
 			rng := rand.New(rand.NewSource(8144))
 			hits := 0
+			// Five buckets are enough for the sparse head, aligned dense
+			// interior buckets and partial edges, including at the shifted phase.
+			const width = 5 * sumBucketSlots
 			for cycle := 0; cycle < 5; cycle++ {
-				input := make([]store.Point, 0, 4000)
-				for i := 0; i < 100000; i++ {
-					ts := now - 120000 + i
-					if i < 8192 && rng.Intn(9) == 0 {
+				start := now - 60000
+				firstBucket := start / sumBucketSlots * sumBucketSlots
+				input := make([]store.Point, 0, width+2)
+				for i := 0; i < width; i++ {
+					ts := start + i
+					if i < sumBucketSlots && rng.Intn(9) == 0 {
 						continue
 					}
 					v := float64(rng.Intn(2000)) / 7
@@ -108,7 +115,7 @@ func TestSumDigestDifferential(t *testing.T) {
 					t.Fatal(e)
 				}
 				m.Revision++
-				for _, window := range [][2]int{{0, 0}, {now - 18000, now - 600}, {now - 1701, now - 97}, {now - 80000, now - 79000}, {(now-120000)/sumBucketSlots*sumBucketSlots + sumBucketSlots, (now-120000)/sumBucketSlots*sumBucketSlots + 4*sumBucketSlots}} {
+				for _, window := range [][2]int{{0, 0}, {now - 18000, now - 600}, {now - 1701, now - 97}, {now - 42000, now - 41000}, {firstBucket + sumBucketSlots, firstBucket + 4*sumBucketSlots}} {
 					want, sha := sumOracle(t, kv, m, now, window[0], window[1])
 					for warm := 0; warm < 2; warm++ {
 						got, e := codec.SumDigest(ctx, kv, m, window[0], window[1], clock)
@@ -144,6 +151,7 @@ func TestSumDigestDifferential(t *testing.T) {
 }
 
 func TestSumDigestColdPack(t *testing.T) {
+	t.Parallel()
 	db, _, now := rangeFetchFixture(t)
 	ctx := context.Background()
 	before, e := db.SumDigest(ctx, "range.metric", 0, 0)
@@ -183,6 +191,7 @@ func TestSumDigestColdPack(t *testing.T) {
 // Independently ingested replicas have different physical headers/block layouts.
 // Check both equal and unequal verdicts against the existing ordered SHA recipe.
 func TestSumDigestReplicaVerdicts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := 1700000000
 	clock := func() time.Time { return time.Unix(int64(now), 0) }

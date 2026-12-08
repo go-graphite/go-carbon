@@ -348,8 +348,10 @@ func (c *corruptConversionImport) Import(ctx context.Context, kv store.Continuat
 }
 
 func TestConversionSourceRejectsCorruptPebbleReadback(t *testing.T) {
+	t.Parallel()
 	for _, ingest := range []bool{false, true} {
 		t.Run(fmt.Sprint(ingest), func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			source := filepath.Join(root, "source")
 			if err := os.Mkdir(source, 0700); err != nil {

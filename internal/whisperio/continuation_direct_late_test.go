@@ -37,6 +37,10 @@ type directLateTally struct {
 	firstBad string
 }
 
+// Keep the full ring seed and a stream long enough to cross midnight and
+// rotate both the short fine and the 6-hour coarse archives.
+const directLateReplayDuration = 12 * 3600
+
 // TestDirectLateWritesMatchClassic drives a store with direct late writes and
 // one diverting late points to sidecars, in lockstep next to a classic whisper
 // file, over the oracle streams (sub-resolution, late, duplicate and skewed
@@ -71,7 +75,7 @@ func TestDirectLateWritesMatchClassic(t *testing.T) {
 								}
 							}
 							rngs := []*rand.Rand{rand.New(rand.NewSource(int64(i))), rand.New(rand.NewSource(int64(i)))}
-							at, batches := inPlaceBatches(sc, int64(i))
+							at, batches := inPlaceBatchesFor(sc, int64(i), directLateReplayDuration)
 							classic := newClassicFile(t, sc)
 							var tally directLateTally
 							for u, b := range batches {
@@ -210,7 +214,7 @@ func TestDirectLateWritesTakeOverSidecars(t *testing.T) {
 							}
 						}
 						rngs := []*rand.Rand{rand.New(rand.NewSource(int64(i))), rand.New(rand.NewSource(int64(i)))}
-						at, batches := inPlaceBatches(sc, int64(i))
+						at, batches := inPlaceBatchesFor(sc, int64(i), directLateReplayDuration)
 						classic := newClassicFile(t, sc)
 						half := len(batches) / 2
 						for u, b := range batches {

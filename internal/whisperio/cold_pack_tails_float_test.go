@@ -14,6 +14,7 @@ import (
 )
 
 func TestColdPackTailsFloatLifecycle(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1793700000, 0)
 	cfg := store.MetricConfig{Name: "tails.float", Retentions: []store.Retention{{Step: 60, Count: 43200}}, AggregationMethod: store.Average}
 	seed := tailSeed(t, &tailSeedCodec{}, cfg, now, 48*time.Hour, 5000, false, 3)
@@ -114,6 +115,7 @@ func TestColdPackTailsFloatLifecycle(t *testing.T) {
 }
 
 func TestFloatRepackProtectsBufferedHead(t *testing.T) {
+	t.Parallel()
 	for _, tails := range []bool{false, true} {
 		t.Run(fmt.Sprintf("tails=%t", tails), func(t *testing.T) {
 			ctx := context.Background()

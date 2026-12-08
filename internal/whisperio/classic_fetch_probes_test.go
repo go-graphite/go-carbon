@@ -10,7 +10,7 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-func classicProbeStore(tb testing.TB) (*store.Store, []string, int) {
+func classicProbeStore(tb testing.TB, metrics int) (*store.Store, []string, int) {
 	tb.Helper()
 	m, kv, now := tailClassicSeed(tb, store.Last, 0)
 	db, err := openTestStore(tb.TempDir(), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, Now: func() time.Time { return time.Unix(now, 0) }, CacheSize: 16 << 20, MemTableSize: 1 << 20, L0CompactionThreshold: 100, L0StopWritesThreshold: 200})
@@ -19,7 +19,7 @@ func classicProbeStore(tb testing.TB) (*store.Store, []string, int) {
 	}
 	tb.Cleanup(func() { db.Close() })
 	db.StopBackground()
-	names := make([]string, 16)
+	names := make([]string, metrics)
 	for i := range names {
 		m.Name = fmt.Sprintf("classic.probe.%02d", i)
 		names[i] = m.Name
@@ -36,7 +36,9 @@ func classicProbeStore(tb testing.TB) (*store.Store, []string, int) {
 }
 
 func TestClassicFetchProbeVerdicts(t *testing.T) {
-	db, names, now := classicProbeStore(t)
+	t.Parallel()
+	// Four flushed layers still leave both touched and untouched metrics.
+	db, names, now := classicProbeStore(t, 8)
 	ctx := context.Background()
 	read := func(shared bool) [][32]byte {
 		restore := db.SetFetchSharedIteratorForTest(shared)
@@ -80,7 +82,7 @@ func TestClassicFetchProbeVerdicts(t *testing.T) {
 }
 
 func BenchmarkClassicFetchProbes(b *testing.B) {
-	db, names, now := classicProbeStore(b)
+	db, names, now := classicProbeStore(b, 16)
 	for _, shared := range []bool{false, true} {
 		b.Run(fmt.Sprintf("shared=%v", shared), func(b *testing.B) {
 			restore := db.SetFetchSharedIteratorForTest(shared)

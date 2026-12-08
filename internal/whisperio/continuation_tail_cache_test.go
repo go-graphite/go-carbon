@@ -46,9 +46,11 @@ func tailClassicSeed(t testing.TB, method store.AggregationMethod, xff float32) 
 // treating NaNs or signed zeros as equivalent. Both coalesced and write-through
 // batches cross circular slots, late corrections and maintenance boundaries.
 func TestContinuationTailReadReuseParity(t *testing.T) {
+	t.Parallel()
 	for _, method := range []store.AggregationMethod{store.Average, store.Sum, store.Min, store.Max, store.Last, store.First} {
 		for _, xff := range []float32{0, .5, 1} {
 			t.Run(fmt.Sprintf("%d/%g", method, xff), func(t *testing.T) {
+				t.Parallel()
 				m, seed, base := tailClassicSeed(t, method, xff)
 				plain, cached := copyIO(seed), copyIO(seed)
 				codecs := []*ContinuationCodec{{keepTailReads: true}, {}}

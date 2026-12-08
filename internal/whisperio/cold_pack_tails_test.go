@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
+	"github.com/go-graphite/go-carbon/internal/testutil"
 	whisper "github.com/go-graphite/go-whisper"
 )
 
@@ -144,12 +146,13 @@ func TestColdPackTailsOracle(t *testing.T) {
 	t.Parallel()
 	for _, direct := range []bool{false, true} {
 		t.Run(fmt.Sprint(direct), func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
 			now := time.Unix(1793700000, 0)
 			codec := &tailSeedCodec{ContinuationCodec: ContinuationCodec{DirectLateWrites: direct, ReuseBlockKeys: true}, seeds: map[string]mapContinuationIO{}}
 			cfg := store.MetricConfig{Name: "tails.stopped", Retentions: []store.Retention{{Step: 60, Count: 43200}, {Step: 1800, Count: 35040}}, AggregationMethod: store.Average, XFilesFactor: .5}
 			codec.seeds[cfg.Name] = tailSeed(t, codec, cfg, now, 48*time.Hour, 5000, false, 0)
-			opts := coldOptions(codec)
+			opts := coldOptions(codec).WithFS(testutil.NoSyncFS{FS: vfs.Default})
 			opts.TimeBuckets = false
 			opts.Now = func() time.Time { return now }
 			opts.RelayoutMinFreeBytes = 1
@@ -283,6 +286,7 @@ func TestColdPackTailsProtectBufferedHead(t *testing.T) {
 	t.Parallel()
 	for _, bucketed := range []bool{false, true} {
 		t.Run(fmt.Sprint(bucketed), func(t *testing.T) {
+			t.Parallel()
 			now := time.Unix(1793700000, 0)
 			codec := &tailSeedCodec{seeds: map[string]mapContinuationIO{}}
 			cfg := store.MetricConfig{Name: "tails.buffer", Retentions: []store.Retention{{Step: 60, Count: 43200}, {Step: 1800, Count: 35040}}, AggregationMethod: store.Average, XFilesFactor: .5}
@@ -336,7 +340,7 @@ func TestColdPackTailsProtectBufferedHead(t *testing.T) {
 			if int64(last) >= now.Add(-24*time.Hour).Unix() || int64(until) < now.Add(-24*time.Hour).Unix() {
 				t.Fatalf("fixture lacks cold native tail behind hot buffer: last=%d until=%d", last, until)
 			}
-			opts := coldOptions(codec)
+			opts := coldOptions(codec).WithFS(testutil.NoSyncFS{FS: vfs.Default})
 			opts.TimeBuckets = false
 			opts.Now = func() time.Time { return now }
 			opts.RelayoutMinFreeBytes = 1
@@ -362,12 +366,13 @@ func TestColdPackTailsWindowAndShortRange(t *testing.T) {
 	t.Parallel()
 	for _, age := range []time.Duration{0, 24 * time.Hour, 24*time.Hour + time.Minute} {
 		t.Run(age.String(), func(t *testing.T) {
+			t.Parallel()
 			now := time.Unix(1793700000, 0)
 			ctx := context.Background()
 			cfg := store.MetricConfig{Name: "tails.short", Retentions: []store.Retention{{Step: 60, Count: 43200}}, AggregationMethod: store.Average}
 			codec := &tailSeedCodec{seeds: map[string]mapContinuationIO{}}
 			codec.seeds[cfg.Name] = tailSeed(t, codec, cfg, now, age, 64, false, 2)
-			opts := coldOptions(codec)
+			opts := coldOptions(codec).WithFS(testutil.NoSyncFS{FS: vfs.Default})
 			opts.TimeBuckets = false
 			opts.Now = func() time.Time { return now }
 			opts.RelayoutMinFreeBytes = 1

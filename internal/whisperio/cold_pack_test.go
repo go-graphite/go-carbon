@@ -92,9 +92,11 @@ func coldEqual(t *testing.T, want, got store.Snapshot, decimal bool) {
 }
 
 func TestColdPackOracleCorrectionsTransferDowngrade(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"exact", "decimal"} {
 		for _, direct := range []bool{false, true} {
 			t.Run(mode+map[bool]string{false: "/sidecar", true: "/direct"}[direct], func(t *testing.T) {
+				t.Parallel()
 				ctx := context.Background()
 				options := coldOptions(&ContinuationCodec{DirectLateWrites: direct})
 				dir := t.TempDir()
@@ -113,7 +115,7 @@ func TestColdPackOracleCorrectionsTransferDowngrade(t *testing.T) {
 				if db.TransferFormat() != 7 {
 					t.Fatal("default changed format")
 				}
-				if err := db.ConfigureColdPack(store.ColdPackOptions{Mode: mode, WriteWindow: 7 * 24 * time.Hour}); err != nil {
+				if err := db.ConfigureColdPack(store.ColdPackOptions{Mode: mode, WriteWindow: 7 * 24 * time.Hour, CPUFraction: 1, BytesPerSecond: 1 << 40}); err != nil {
 					t.Fatal(err)
 				}
 				for n := 0; n < 100; n++ {
@@ -350,6 +352,7 @@ func TestColdPackCrashRestart(t *testing.T) {
 		}
 		os.Exit(74)
 	}
+	t.Parallel()
 	for _, phase := range []string{"prepared", "published"} {
 		t.Run(phase, func(t *testing.T) {
 			t.Parallel()

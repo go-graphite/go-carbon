@@ -193,12 +193,14 @@ func miscStream(rng *rand.Rand, start, duration, retention int, lateRate float64
 	}
 	var arrivals []arrival
 	for ts := start; ts < start+duration; ts += 60 {
-		// Keep dense runs on both sides of the wrap. In between, a
-		// point per hour advances through the archive geometry while
-		// the late arrivals keep their original delay distribution.
+		// In the long trace keep minute arrivals on the first and last
+		// days and on both sides of the wrap. Hourly arrivals connect
+		// those periods without changing retention or the late delay range.
+		const day = 86400
 		age := ts - start
-		if duration > retention && retention > 3*86400 &&
-			age >= 2*86400 && age < retention-86400 && age%3600 != 0 {
+		nearWrap := age >= retention-day && age < retention+day
+		if duration > retention && retention > 3*day &&
+			age >= day && age < duration-day && !nearWrap && age%3600 != 0 {
 			continue
 		}
 		stamp := ts + rng.Intn(60)
