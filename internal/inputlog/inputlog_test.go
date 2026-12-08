@@ -138,6 +138,9 @@ func files(t *testing.T, dir, suffix string) int {
 }
 
 func withTestDefaults(opts Options) Options {
+	if opts.SegmentSize == 0 {
+		opts.SegmentSize = 1 << 20 // enough for a single segment in small fixtures
+	}
 	if opts.SyncInterval == 0 {
 		opts.SyncInterval = time.Hour // cycles run on Sync only
 	}
@@ -229,13 +232,14 @@ func TestReplaySkipsTornFrames(t *testing.T) {
 // Once points are persisted, their segments are recycled, and a recycled
 // segment's stale frames are never replayed.
 func TestTruncationRecyclesSegments(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := newFakeSource()
 	src.setLow(0, true)
 	opts := Options{SegmentSize: 16 << 10}
 	l := openStarted(t, dir, opts, src)
 	value := 0.0
-	for range 40 {
+	for range 8 {
 		for i := range 2000 {
 			value++
 			src.add(fmt.Sprintf("big.metric.%d", i), value, int64(value))

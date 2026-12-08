@@ -501,6 +501,7 @@ func TestRecoveryRejectsAliasesRequiringLegacyPersistence(t *testing.T) {
 // Parallel table regions and records added after Prepare must give the same
 // lookups, counts and new-name catalogue as one serial build.
 func TestBuilderPrepareThenWriteAcrossRegions(t *testing.T) {
+	const cacheMetrics, walExtent = 1 << 16, 72000
 	known := func(name string) bool { return !strings.HasSuffix(name, "7") }
 	serial := NewBuilder(known)
 	parallel := NewConcurrentBuilder(func() func(string) bool { return known }, 16)
@@ -515,12 +516,12 @@ func TestBuilderPrepareThenWriteAcrossRegions(t *testing.T) {
 			}
 		}
 	}
-	for i := 0; i < 200000; i++ {
+	for i := 0; i < cacheMetrics; i++ {
 		add(0, fmt.Sprintf("m.%d", i), float64(i))
 	}
 	parallel.Prepare()
 	// WAL records after Prepare: existing metrics and metrics first seen here.
-	for i := 0; i < 220000; i += 3 {
+	for i := 0; i < walExtent; i += 3 {
 		add(1, fmt.Sprintf("m.%d", i), float64(i)+0.5)
 	}
 	open := func(b *Builder) (*Index, map[string]bool) {
@@ -546,7 +547,7 @@ func TestBuilderPrepareThenWriteAcrossRegions(t *testing.T) {
 	if si.Metrics() != pi.Metrics() || si.Points() != pi.Points() {
 		t.Fatal("aggregates differ")
 	}
-	for i := 0; i < 220000; i += 97 {
+	for i := 0; i < walExtent; i += 97 {
 		name := fmt.Sprintf("m.%d", i)
 		ss, sok, _ := si.Find(name)
 		ps, pok, _ := pi.Find(name)

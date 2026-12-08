@@ -66,17 +66,17 @@ func TestHistoryRespectsConfiguredFloor(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cpu.json")
 			synctest.Test(t, func(t *testing.T) {
+				h := history{Host: tc.host, Steady: sample{time.Now().Add(-tc.age), tc.cores}, Updates: 14000}
+				data, err := json.Marshal(h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
 				for _, headroom := range []float64{1, DefaultHeadroom, 1.5, 4} {
 					for _, configured := range []float64{0, 8, 48, 120} {
-						h := history{Host: tc.host, Steady: sample{time.Now().Add(-tc.age), tc.cores}, Updates: 14000}
-						data, err := json.Marshal(h)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if err := os.WriteFile(path, data, 0600); err != nil {
-							t.Fatal(err)
-						}
-						b := startHistory(context.Background(), path, configured, headroom, func() float64 { return 0 })
+						b := startHistoryWithSave(context.Background(), path, configured, headroom, func() float64 { return 0 }, discardHistorySave)
 						want, source, rate := configured, "fallback", 0.0
 						if want == 0 {
 							want = fallbackCores()
@@ -100,17 +100,21 @@ func TestHistoryRespectsConfiguredFloor(t *testing.T) {
 	}
 }
 
+// Allow selection cases to share their read-only input. Shutdown and durable
+// replacement are exercised separately by the tests that inspect saved history.
+func discardHistorySave(string, []byte) error { return nil }
+
 func TestConfiguredFallbackWithoutHistory(t *testing.T) {
-	for _, headroom := range []float64{DefaultHeadroom, 2, 4} {
-		for _, configured := range []float64{0, 48} {
-			for _, contents := range []string{"", "{", "{}"} {
-				path := filepath.Join(t.TempDir(), "cpu.json")
-				if contents != "" {
-					if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				b := Start(context.Background(), path, configured, headroom)
+	for _, contents := range []string{"", "{", "{}"} {
+		path := filepath.Join(t.TempDir(), "cpu.json")
+		if contents != "" {
+			if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, headroom := range []float64{DefaultHeadroom, 2, 4} {
+			for _, configured := range []float64{0, 48} {
+				b := startHistoryWithSave(context.Background(), path, configured, headroom, CPU, discardHistorySave)
 				want := configured
 				if want == 0 {
 					want = fallbackCores()

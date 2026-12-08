@@ -41,17 +41,7 @@ func bundleFixture(t *testing.T) (string, string) {
 			data = sources[i]
 		}
 		path := filepath.Join(dir, name)
-		file, err := os.Create(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = file.Write(data); err != nil {
-			t.Fatal(err)
-		}
-		if err = file.Sync(); err != nil {
-			t.Fatal(err)
-		}
-		if err = file.Close(); err != nil {
+		if err := os.WriteFile(path, data, 0600); err != nil {
 			t.Fatal(err)
 		}
 		described, err := Describe(path)
@@ -109,6 +99,7 @@ func TestBundleRoundtripAndRetiredReader(t *testing.T) {
 }
 
 func TestBundleRejectsCorruptStaleOrPartialState(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"extra input", "extra cache", "wrong root", "replaced root", "version", "unsafe path", "truncated cache", "changed wal", "truncated index", "corrupt manifest"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir, root := bundleFixture(t)

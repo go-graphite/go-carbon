@@ -544,7 +544,10 @@ func OpenFormat(index, cache, wal []byte, f Format) (*Index, error) {
 // tables. Every range verifies its boundary against the preceding record, so
 // parallelism does not weaken the complete contiguous-source requirement.
 func (in *Index) validateRecords() error {
-	const recordsPerRange = 256 * 1024
+	return in.validateRecordsWithRangeSize(256 * 1024)
+}
+
+func (in *Index) validateRecordsWithRangeSize(recordsPerRange uint64) error {
 	type recordRange struct {
 		file        int
 		first, last uint64
@@ -595,6 +598,10 @@ func (in *Index) validateRecords() error {
 func (in *Index) validateSlots() error {
 	const slotsPerWorker = 1 << 20
 	workers := min(32, runtime.GOMAXPROCS(0), int((in.slots+slotsPerWorker-1)/slotsPerWorker))
+	return in.validateSlotsWithWorkers(workers)
+}
+
+func (in *Index) validateSlotsWithWorkers(workers int) error {
 	type totals struct {
 		metrics, points uint64
 		err             error
