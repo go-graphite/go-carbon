@@ -129,8 +129,7 @@ func (s *syncer) openFrontier(ctx context.Context) error {
 	} else {
 		return err
 	}
-	data, _ = json.Marshal(f.scope)
-	f.key = string(data)
+	f.key = s.frontierKey(f)
 	frontierPath := filepath.Join(s.o.state, "verification-frontier.bin")
 	if s.o.readyFrontier {
 		if _, e := os.Stat(filepath.Join(s.o.state, "ready-frontier.bin")); e == nil {
@@ -147,12 +146,30 @@ func (s *syncer) openFrontier(ctx context.Context) error {
 	return nil
 }
 
+// Bind all window observations to the corrected slot contract, including
+// READY's metadata-only resume path, which need not open the scan journal.
+// Legacy window frontiers must revalidate before they can attest readiness.
+func (s *syncer) frontierKey(f *syncFrontier) string {
+	data, _ := json.Marshal(f.scope)
+	key := string(data)
+	if len(s.o.windows) > 0 {
+		key += "/scan-slot-rule/" + syncScanSlotRule
+	}
+	return key
+}
+
 func (s *syncer) verificationHorizon() int64 {
 	now := s.o.now().Unix()
 	if s.frontier != nil {
 		now = min(now, s.frontier.scope.Now)
 	}
-	return now - int64(s.o.settle.Seconds())
+	horizon := now - int64(s.o.settle.Seconds())
+	if s.o.verifyUntil > 0 {
+		// Operator cap: the write-move time. Later writes are the window
+		// phase's job (--changed-since), never the bulk verify's.
+		horizon = min(horizon, s.o.verifyUntil)
+	}
+	return horizon
 }
 
 // proofStamps reads only metadata. The serving-index schema participates too:
@@ -422,6 +439,11 @@ func (s *syncer) verifyFrontierBatch(ctx context.Context, round int, names []str
 				}
 			}
 			event("sync_verification_reopened", map[string]any{"round": round, "reason": reason, "names": len(selected), "first": selected[0], "last": selected[len(selected)-1], "windows": s.o.windows, "full_history": !s.windowOnly()})
+		}
+		if s.scan.enabled.Load() {
+			// Only comparisons inside this before/after fence may use scan
+			// evidence. Reused names never reach the scan.
+			ctx = context.WithValue(ctx, syncFencedScanKey{}, true)
 		}
 		row, err = s.verifyBatch(ctx, round, selected)
 		if err != nil {

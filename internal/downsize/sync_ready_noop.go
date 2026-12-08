@@ -219,8 +219,7 @@ func readyFrontier(ctx context.Context, o syncOptions, b syncBackend, seal bool)
 	if f.scope.Identity != identity || f.scope.Settle != o.settle {
 		return false, nil, fmt.Errorf("%s: verification scope changed; prior receipts retained", path)
 	}
-	data, _ := json.Marshal(f.scope)
-	f.key = string(data)
+	f.key = s.frontierKey(f)
 	frontierPath := filepath.Join(o.state, "verification-frontier.bin")
 	if _, e := os.Stat(filepath.Join(o.state, "ready-frontier.bin")); e == nil {
 		frontierPath = filepath.Join(o.state, "ready-frontier.bin")

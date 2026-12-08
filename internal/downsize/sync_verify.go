@@ -312,8 +312,14 @@ func (s *syncer) verifyWindows(ctx context.Context, row *syncRow, names []string
 		key := [2]int64{w.From, w.Until}
 		verdict, ok := seen[key]
 		if !ok {
-			if err := s.checkWindow(ctx, &verdict, names, schemas, w); err != nil {
-				return err
+			pending := names
+			if fenced, _ := ctx.Value(syncFencedScanKey{}).(bool); fenced {
+				pending = s.scanWindowPending(ctx, row.Round, names, w)
+			}
+			if len(pending) > 0 {
+				if err := s.checkWindow(ctx, &verdict, pending, schemas, w); err != nil {
+					return err
+				}
 			}
 			seen[key] = verdict
 		}
@@ -480,6 +486,7 @@ func (s *syncer) checkWindow(ctx context.Context, row *syncRow, names []string, 
 		if byDigest {
 			switch err := c.err; {
 			case err == nil:
+				compareStart := time.Now()
 				detail = detail[:0:0]
 				for _, n := range subset {
 					if mismatch, coarse := syncDigestMismatch(c.digest[n], targetDigest[n]); mismatch {
@@ -491,6 +498,7 @@ func (s *syncer) checkWindow(ctx context.Context, row *syncRow, names []string, 
 						}
 					}
 				}
+				s.prog.compareNanos.Add(int64(time.Since(compareStart)))
 				s.prog.digests.Add(int64(len(subset)))
 			case errors.Is(err, errSyncNoDigest):
 			case errors.Is(err, errSyncStoreDown):
@@ -1235,6 +1243,13 @@ func (s *syncer) progressLine() {
 		"compared_by_digest": p.digests.Load(), "read_point_by_point": p.reads.Load(), "limiter": fmt.Sprintf("streams=%d verify_streams=%d", s.o.streams, s.o.verifyConcurrency())}
 	if live, ok := s.b.(*syncLiveBackend); ok {
 		fields["waiting_for_target_health"], fields["target_health_pause_seconds"] = live.health.snapshot()
+	}
+	if s.scan.enabled.Load() {
+		fields["scan_names"], fields["scan_buckets_clean"], fields["scan_buckets_dirty"] = s.scan.names.Load(), s.scan.clean.Load(), s.scan.dirty.Load()
+		fields["scan_to_per_name"], fields["scan_calls"] = s.scan.residual.Load(), s.scan.calls.Load()
+		if elapsed > 0 {
+			fields["scan_names_per_second"] = float64(s.scan.names.Load()) / elapsed
+		}
 	}
 	fields["verify_batches"] = p.batches.Load()
 	fields["batch_seconds"] = float64(p.batchNanos.Load()) / float64(time.Second)
