@@ -32,12 +32,12 @@ func fixtureKey(kind byte, block int) []byte {
 	return k
 }
 func (fixtureCodec) Create(_ context.Context, kv chunkstore.ContinuationIO, _ chunkstore.Metadata, _ func() time.Time) error {
-	for i := 0; i < 128; i++ {
-		n := 4096
-		if i%4 == 0 {
-			n = 257
-		}
-		points := make([]chunkstore.Point, n)
+	// Each row uses one of three deterministic point sequences. Encode each
+	// sequence once and keep the original keys, descriptors and SST payloads.
+	sizes := [3]int{257, 4096, 4096}
+	var encoded [3][]byte
+	for shape, size := range sizes {
+		points := make([]chunkstore.Point, size)
 		state := uint64(19)
 		for j := range points {
 			state ^= state << 13
@@ -45,7 +45,7 @@ func (fixtureCodec) Create(_ context.Context, kv chunkstore.ContinuationIO, _ ch
 			state ^= state << 17
 			points[j] = chunkstore.Point{Timestamp: 1700000000 + int64(j*60), Value: float64(state%16) / 3}
 		}
-		if i%2 == 1 {
+		if shape == 1 {
 			for j := range points {
 				points[j].Value = math.Trunc(points[j].Value)
 			}
@@ -54,14 +54,19 @@ func (fixtureCodec) Create(_ context.Context, kv chunkstore.ContinuationIO, _ ch
 		if err != nil {
 			return err
 		}
+		encoded[shape] = value
+	}
+	blockShapes := [...]int{0, 1, 2, 1}
+	for i := 0; i < 128; i++ {
+		shape := blockShapes[i%len(blockShapes)]
 		key := fixtureKey('c', i)
 		if i%3 != 0 {
 			key = chunkstore.ContinuationBucketKey(23, key)
 		}
-		if err = kv.Set(key, value); err != nil {
+		if err := kv.Set(key, encoded[shape]); err != nil {
 			return err
 		}
-		if err = kv.Set(fixtureKey('b', i), binary.BigEndian.AppendUint32(nil, uint32(n))); err != nil {
+		if err := kv.Set(fixtureKey('b', i), binary.BigEndian.AppendUint32(nil, uint32(sizes[shape]))); err != nil {
 			return err
 		}
 	}
@@ -109,6 +114,7 @@ func loadReport(t *testing.T, path string) report {
 	return out
 }
 func TestInventory(t *testing.T) {
+	t.Parallel()
 	dir := fixture(t)
 	root := t.TempDir()
 	inv := filepath.Join(root, "inventory.json")
