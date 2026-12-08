@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/points"
@@ -30,7 +31,14 @@ func TestMetricStoreCompletedCatalogHeapBound(t *testing.T) {
 	const count = 2*metricStoreCatalogPageSize + 1
 	ctx := context.Background()
 	root := t.TempDir()
-	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, IncrementalSource: root, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	// The catalog we measure is a real mapped index. Its source Pebble
+	// fixture also exercises pagination, with no disk durability assertion.
+	fs := vfs.NewMem()
+	if err := fs.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	options := store.Options{ExactBlocks: true, IncrementalSource: root, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20}
+	db, err := store.Open(t.TempDir(), options.WithFS(slowCommitFS{FS: fs, source: root}))
 	if err != nil {
 		t.Fatal(err)
 	}

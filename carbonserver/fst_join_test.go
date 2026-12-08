@@ -19,12 +19,17 @@ func buildTestFST(t testing.TB, keys [][]byte) []byte {
 func buildTestFSTValues(t testing.TB, keys [][]byte, values []uint64) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	b, err := vellum.New(&buf, nil)
+	b, err := vellum.New(&buf, testFSTBuilderOptions(len(keys)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	insertTestFST(t, b, keys, values)
 	return buf.Bytes()
+}
+
+// Size the registry to the fixture while retaining shared suffixes.
+func testFSTBuilderOptions(keys int) *vellum.BuilderOpts {
+	return &vellum.BuilderOpts{Encoder: 1, RegistryTableSize: max(256, keys), RegistryMRUSize: 2}
 }
 
 func insertTestFST(t testing.TB, b *vellum.Builder, keys [][]byte, values []uint64) {
@@ -57,10 +62,7 @@ func joinTestFSTValues(t testing.TB, keys [][]byte, values []uint64, cuts []int)
 		t.Fatal(err)
 	}
 	var shardData bytes.Buffer
-	// These small fixtures still have shared suffixes. Size the registry to
-	// the fixture so resetting it for each shard touches fewer empty slots.
-	opts := &vellum.BuilderOpts{Encoder: 1, RegistryTableSize: max(256, len(keys)), RegistryMRUSize: 2}
-	b, err := vellum.New(&shardData, opts)
+	b, err := vellum.New(&shardData, testFSTBuilderOptions(len(keys)))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -389,60 +389,68 @@ func TestCacheOnlyMatchesStoredWhisper(t *testing.T) {
 	for _, compressed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("compressed=%v", compressed), func(t *testing.T) {
 			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				time.Sleep(cacheOnlyClockShift)
-				now := int(time.Now().Unix())
-				cached := cacheOnlyFixture(now)
-				retentions, err := whisper.ParseRetentionDefs(cacheOnlySchema)
-				if err != nil {
-					t.Fatal(err)
-				}
-				empty, dir := t.TempDir(), t.TempDir()
-				path := cacheOnlyWhisperPath(t, dir)
-				requests := cacheOnlyRequests(now)
-				for _, method := range cacheOnlyMethods {
-					for _, xff := range []float64{0, 0.02, 0.5} {
-						label := fmt.Sprintf("%s xff=%v", method, xff)
-						cacheOnly := newCacheOnlyListener(t, empty, cached, method, xff)
-						w, err := whisper.CreateWithOptions(path, retentions, method, float32(xff),
-							&whisper.Options{Compressed: compressed, OutOfOrder: compressed, Sparse: true})
-						if err != nil {
-							t.Fatal(err)
-						}
-						batch := make([]*whisper.TimeSeriesPoint, len(cached))
-						for i, p := range cached {
-							batch[i] = &whisper.TimeSeriesPoint{Time: int(p.Timestamp), Value: p.Value}
-						}
-						if err := w.UpdateMany(batch); err != nil {
-							t.Fatal(err)
-						}
-						if err := w.Close(); err != nil {
-							t.Fatal(err)
-						}
-						stored := newCacheOnlyListener(t, dir, nil, method, xff)
-						for _, req := range requests {
-							want, err := stored.fetchSingleMetric(context.Background(), cacheOnlyMetric, "", int32(req.from), int32(req.until))
-							if err != nil {
-								t.Fatal(label, err)
-							}
-							got, err := cacheOnly.fetchSingleMetric(context.Background(), cacheOnlyMetric, "", int32(req.from), int32(req.until))
-							if err != nil {
-								t.Fatal(label, err)
-							}
-							if n := sameSeries(t, fmt.Sprintf("%s %+v", label, req), got, want); n == 0 && xff == 0 {
-								t.Fatalf("%s %+v: no values compared", label, req)
-							}
-						}
-						for _, file := range []string{path, whisper.OutOfOrderSidecarPath(path)} {
-							if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
-								t.Fatal(err)
-							}
-						}
-					}
-				}
-			})
+			for _, method := range cacheOnlyMethods {
+				t.Run(fmt.Sprint(method), func(t *testing.T) {
+					t.Parallel()
+					checkCacheOnlyAgainstWhisper(t, compressed, method)
+				})
+			}
 		})
 	}
+}
+
+func checkCacheOnlyAgainstWhisper(t *testing.T, compressed bool, method whisper.AggregationMethod) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(cacheOnlyClockShift)
+		now := int(time.Now().Unix())
+		cached := cacheOnlyFixture(now)
+		retentions, err := whisper.ParseRetentionDefs(cacheOnlySchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		empty, dir := t.TempDir(), t.TempDir()
+		path := cacheOnlyWhisperPath(t, dir)
+		requests := cacheOnlyRequests(now)
+		for _, xff := range []float64{0, 0.02, 0.5} {
+			label := fmt.Sprintf("%s xff=%v", method, xff)
+			cacheOnly := newCacheOnlyListener(t, empty, cached, method, xff)
+			w, err := whisper.CreateWithOptions(path, retentions, method, float32(xff),
+				&whisper.Options{Compressed: compressed, OutOfOrder: compressed, Sparse: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch := make([]*whisper.TimeSeriesPoint, len(cached))
+			for i, p := range cached {
+				batch[i] = &whisper.TimeSeriesPoint{Time: int(p.Timestamp), Value: p.Value}
+			}
+			if err := w.UpdateMany(batch); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			stored := newCacheOnlyListener(t, dir, nil, method, xff)
+			for _, req := range requests {
+				want, err := stored.fetchSingleMetric(context.Background(), cacheOnlyMetric, "", int32(req.from), int32(req.until))
+				if err != nil {
+					t.Fatal(label, err)
+				}
+				got, err := cacheOnly.fetchSingleMetric(context.Background(), cacheOnlyMetric, "", int32(req.from), int32(req.until))
+				if err != nil {
+					t.Fatal(label, err)
+				}
+				if n := sameSeries(t, fmt.Sprintf("%s %+v", label, req), got, want); n == 0 && xff == 0 {
+					t.Fatalf("%s %+v: no values compared", label, req)
+				}
+			}
+			for _, file := range []string{path, whisper.OutOfOrderSidecarPath(path)} {
+				if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+			}
+		}
+	})
 }
 
 func TestCacheOnlyMatchesSharedStore(t *testing.T) {

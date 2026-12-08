@@ -10,13 +10,13 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"path/filepath"
 	"sort"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 	"github.com/go-graphite/go-carbon/points"
@@ -72,7 +72,12 @@ func newRangeScreenFixture(t testing.TB, step int, cacheBytes int64) (*Carbonser
 
 func newRangeScreenFixtureWithSeries(t testing.TB, step int, cacheBytes int64, series int) (*CarbonserverListener, *store.Store, *rangeScreenCodec, []string, *atomic.Int64) {
 	t.Helper()
-	l, db, codec, stamp := openRangeScreenStore(t, t.TempDir(), cacheBytes)
+	l, db, codec, stamp := openRangeScreenStore(t, vfs.Default, t.TempDir(), cacheBytes)
+	return l, db, codec, seedRangeScreenStore(t, db, step, series), stamp
+}
+
+func seedRangeScreenStore(t testing.TB, db *store.Store, step, series int) []string {
+	t.Helper()
 	rng := rand.New(rand.NewSource(17))
 	names := make([]string, series)
 	for i := range names {
@@ -116,18 +121,19 @@ func newRangeScreenFixtureWithSeries(t testing.TB, step int, cacheBytes int64, s
 	if err := db.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	return l, db, codec, names, stamp
+	return names
 }
 
-func openRangeScreenStore(t testing.TB, dir string, cacheBytes int64) (*CarbonserverListener, *store.Store, *rangeScreenCodec, *atomic.Int64) {
+func openRangeScreenStore(t testing.TB, fs vfs.FS, dir string, cacheBytes int64) (*CarbonserverListener, *store.Store, *rangeScreenCodec, *atomic.Int64) {
 	t.Helper()
 	stamp := &atomic.Int64{}
 	stamp.Store(rangeScreenNow)
 	codec := &rangeScreenCodec{ContinuationCodec: &whisperio.ContinuationCodec{ReuseBlockKeys: true}}
-	db, err := store.Open(dir, store.Options{
+	options := store.Options{
 		ExactBlocks: true, Continuation: codec, Now: func() time.Time { return time.Unix(stamp.Load(), 0) },
 		SyncInterval: time.Hour, CacheSize: cacheBytes, MetadataCacheSize: 4 << 20, MemTableSize: 2 << 20,
-	})
+	}
+	db, err := store.Open(dir, options.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,18 +272,21 @@ func TestRenderRangeMovingWindowScreen(t *testing.T) {
 			t.Parallel()
 			// Both cache budgets start from the same packed data. Checkpoints
 			// share the immutable tables and keep each run's updates private.
-			_, seed, _, names, _ := newRangeScreenFixtureWithSeries(t, step, 8<<20, 4)
+			// This compares render bytes and invalidation through Pebble.
+			fs := vfs.NewMem()
+			_, seed, _, _ := openRangeScreenStore(t, fs, "seed", 8<<20)
+			names := seedRangeScreenStore(t, seed, step, 4)
 			for _, cacheBytes := range []int64{8 << 20, 32 << 10} {
 				t.Run(fmt.Sprintf("cache%d", cacheBytes), func(t *testing.T) {
 					t.Parallel()
 					var oracle [][]byte
 					for _, cached := range []bool{false, true} {
 						t.Run(fmt.Sprintf("cached%v", cached), func(t *testing.T) {
-							dir := filepath.Join(t.TempDir(), "checkpoint")
+							dir := fmt.Sprintf("cache%d-%t", cacheBytes, cached)
 							if err := seed.Checkpoint(dir); err != nil {
 								t.Fatal(err)
 							}
-							l, db, _, stamp := openRangeScreenStore(t, dir, cacheBytes)
+							l, db, _, stamp := openRangeScreenStore(t, fs, dir, cacheBytes)
 							if err := l.SetQueryRangeCache(cached, 1, 30*time.Minute); err != nil {
 								t.Fatal(err)
 							}

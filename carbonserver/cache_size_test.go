@@ -99,8 +99,12 @@ func TestFindAndGlobCacheSizeMB(t *testing.T) {
 			if tt.query("sized.d000.*") || !tt.query("sized.d000.*") {
 				t.Fatal("a 1 MB cache did not keep the result")
 			}
-			for dir := range directories {
+			// Stop at the first eviction, as in the render cache test.
+			for dir := 1; dir < directories; dir++ {
 				tt.query(fmt.Sprintf("sized.d%03d.*", dir))
+				if tt.cache.ec.Items() < dir+1 {
+					break
+				}
 			}
 			ec := tt.cache.ec
 			if ec.Size() > 1<<20 || ec.Items() >= directories || ec.Items() < 20 {

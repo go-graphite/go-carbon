@@ -94,6 +94,7 @@ func TestNativeRestartCaptureQuotaAndThroughput(t *testing.T) {
 	t.Parallel()
 	for _, mapped := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mapped=%t", mapped), func(t *testing.T) {
+			t.Parallel()
 			storePath := t.TempDir()
 			options := store.Options{CacheSize: 1 << 20, MemTableSize: 1 << 20}
 			db, err := store.Open(storePath, options)

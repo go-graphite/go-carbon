@@ -356,6 +356,9 @@ func TestParallelScanMatchesSequential(t *testing.T) {
 	}
 	for _, workers := range []int{2, 3, 8} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			// Each scan publishes its own generation from the same
+			// read-only source tree and baseline.
+			t.Parallel()
 			par := scan(t, workers)
 			to := time.Now().Unix()
 			if fields := par.fields; fields["scan_workers"] != float64(workers) || fields["scan_ranges"].(float64) < 2 {
@@ -407,6 +410,7 @@ var scanFixtureTemplate struct {
 func seedParallelScanGeneration(t *testing.T, root, cache string) map[string]any {
 	t.Helper()
 	l, log := newScanTestListener(root, cache, 4)
+	defer l.Stop()
 	l.updateFileList(root, nil, nil)
 	// Bootstrap from the first file list without walking and rewriting it.
 	// This generation has no directory catalogue, so later scans list the tree.
