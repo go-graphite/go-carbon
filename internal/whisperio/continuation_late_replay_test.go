@@ -23,6 +23,7 @@ import (
 // This fixture also runs unmodified against the pre-change master binary.
 // It hashes every stored byte after every correction, including all archives.
 func TestLateReplayMasterDifferential(t *testing.T) {
+	t.Parallel()
 	h := sha256.New()
 	for _, method := range []store.AggregationMethod{store.Average, store.Sum, store.Min, store.Max, store.Last, store.First} {
 		for _, xff := range []float32{0, .5, 1} {

@@ -58,6 +58,7 @@ func floatGroups(t *testing.T, db *store.Store, name string) (old, new int) {
 }
 
 func TestColdPackFloatLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	options := coldOptions(&ContinuationCodec{})
 	dir := t.TempDir()

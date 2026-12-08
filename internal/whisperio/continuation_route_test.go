@@ -16,8 +16,10 @@ import (
 // Both stores start from the same clean seal, so the proof tokens (including
 // lineage) can be compared exactly. The uncached store is the baseline oracle.
 func TestRouteBaselineBitExact(t *testing.T) {
+	t.Parallel()
 	for _, layout := range []string{"classic", "referenced", "compressed"} {
 		t.Run(layout, func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
 			now := int64(1700000000)
 			clock := func() time.Time { return time.Unix(now, 0) }
@@ -25,7 +27,7 @@ func TestRouteBaselineBitExact(t *testing.T) {
 			root := t.TempDir()
 			seedDir := filepath.Join(root, "seed")
 			opts := store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, Now: clock, SyncInterval: time.Hour, MetadataCacheSize: 64 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20}
-			seed, err := store.Open(seedDir, opts)
+			seed, err := openTestStore(seedDir, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -54,7 +56,7 @@ func TestRouteBaselineBitExact(t *testing.T) {
 				if err = os.CopyFS(dir, os.DirFS(seedDir)); err != nil {
 					t.Fatal(err)
 				}
-				dbs[i], err = store.Open(dir, opts)
+				dbs[i], err = openTestStore(dir, opts)
 				if err != nil {
 					t.Fatal(err)
 				}

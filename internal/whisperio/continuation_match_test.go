@@ -20,7 +20,7 @@ import (
 func TestStoredPointMatchNeedsExactValuesAndPresence(t *testing.T) {
 	for _, sparse := range []bool{false, true} {
 		t.Run(fmt.Sprint(sparse), func(t *testing.T) {
-			kv := appendTailSeed(t, 0)
+			kv := appendTailSeed(t, 0, false)
 			f := appendTailFile(kv)
 			original := appendTailPoints(0, 12000)
 			if sparse {
@@ -66,7 +66,7 @@ func TestStoredPointMatchNeedsExactValuesAndPresence(t *testing.T) {
 func TestStoredPointMatchAcrossSealedGroups(t *testing.T) {
 	for _, sparse := range []bool{false, true} {
 		t.Run(fmt.Sprint(sparse), func(t *testing.T) {
-			kv := appendTailSeed(t, 0)
+			kv := appendTailSeed(t, 0, false)
 			f := appendTailFile(kv)
 			input := appendTailPoints(0, 2300)
 			if sparse {
@@ -108,7 +108,7 @@ func TestStoredPointMatchAcrossSealedGroups(t *testing.T) {
 func TestStoredPointMatchRejectsUnalignedNeighbors(t *testing.T) {
 	for _, at := range []int{63, 127} {
 		t.Run(fmt.Sprint(at), func(t *testing.T) {
-			kv := appendTailSeed(t, 0)
+			kv := appendTailSeed(t, 0, false)
 			f := appendTailFile(kv)
 			f.data.layout.Archives[0].Step = 60
 			input := appendTailPoints(0, 256)

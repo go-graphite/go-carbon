@@ -14,7 +14,7 @@ func TestContinuationSingleGroupRead(t *testing.T) {
 	for _, buckets := range []bool{false, true} {
 		for _, count := range []int{1, 35, 127, 128, 129, 240} {
 			t.Run(fmt.Sprintf("buckets=%v/points=%d", buckets, count), func(t *testing.T) {
-				kv := appendTailSeed(t, 0)
+				kv := appendTailSeed(t, 0, false)
 				f := appendTailFile(kv)
 				f.fs.buckets = buckets
 				want := appendTailPoints(0, count)
@@ -47,7 +47,7 @@ func TestContinuationSingleGroupRead(t *testing.T) {
 }
 
 func TestContinuationSingleGroupReadError(t *testing.T) {
-	kv := appendTailSeed(t, 35)
+	kv := appendTailSeed(t, 35, false)
 	f := appendTailFile(kv)
 	errRead := errors.New("read failed")
 	// Descriptor reads happen first; an error must never become an empty block.

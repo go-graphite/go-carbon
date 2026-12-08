@@ -17,6 +17,7 @@ import (
 
 type appendTailKV struct {
 	data      map[string][]byte
+	buckets   bool
 	gets      int
 	readError error
 }
@@ -61,19 +62,16 @@ func (k *appendTailKV) Visit(prefix []byte, visit func([]byte, []byte) error) er
 	return nil
 }
 func (k *appendTailKV) clone() *appendTailKV {
-	result := &appendTailKV{data: make(map[string][]byte)}
+	result := &appendTailKV{data: make(map[string][]byte), buckets: k.buckets}
 	for key, value := range k.data {
 		result.data[key] = bytes.Clone(value)
 	}
 	return result
 }
 
-// appendTailBuckets runs the parity tests against v7 time-bucketed groups.
-var appendTailBuckets bool
-
 func appendTailFile(k *appendTailKV) *continuationFile {
 	clock := func() time.Time { return time.Unix(1_800_000_000, 0) }
-	return &continuationFile{fs: &continuationFiles{kv: k, buckets: appendTailBuckets, clock: clock}, data: &continuationFileData{id: 1, layout: whisper.StorageFileLayout{Compressed: true, Size: 4096 + 8*65536, Archives: []whisper.StorageArchiveLayout{{Offset: 4096, Count: 16384, Step: 1, BlockSize: 65536, BlockCount: 8}}}}}
+	return &continuationFile{fs: &continuationFiles{kv: k, buckets: k.buckets, clock: clock}, data: &continuationFileData{id: 1, layout: whisper.StorageFileLayout{Compressed: true, Size: 4096 + 8*65536, Archives: []whisper.StorageArchiveLayout{{Offset: 4096, Count: 16384, Step: 1, BlockSize: 65536, BlockCount: 8}}}}}
 }
 func appendTailPoints(first, count int) []whisper.TimeSeriesPoint {
 	values := []float64{.1, math.Nextafter(1, 2), math.Copysign(0, -1), 1e-300, 1e100, 9007199254740991, -99}
@@ -98,9 +96,9 @@ func appendTailGroupKey(t testing.TB, k *appendTailKV) []byte {
 	return desc.groupKey(1, 0, 0, 0)
 }
 
-func appendTailSeed(t testing.TB, previous int) *appendTailKV {
+func appendTailSeed(t testing.TB, previous int, buckets bool) *appendTailKV {
 	t.Helper()
-	k := &appendTailKV{data: make(map[string][]byte)}
+	k := &appendTailKV{data: make(map[string][]byte), buckets: buckets}
 	if previous > 0 {
 		if err := appendTailFile(k).appendStorageBlockLegacyOracle(appendTailBlock(previous), 0, appendTailPoints(0, previous)); err != nil {
 			t.Fatal(err)
@@ -110,10 +108,15 @@ func appendTailSeed(t testing.TB, previous int) *appendTailKV {
 }
 
 func TestContinuationAppendTailMatchesLegacy(t *testing.T) {
+	t.Parallel()
+	testContinuationAppendTailMatchesLegacy(t, false)
+}
+
+func testContinuationAppendTailMatchesLegacy(t *testing.T, buckets bool) {
 	for _, previous := range []int{0, 1, 31, 32, 63, 64, 95, 96, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024} {
+		seed := appendTailSeed(t, previous, buckets)
 		for _, count := range []int{1, 2, 31, 32, 63, 64, 127, 128, 129, 257} {
 			t.Run(fmt.Sprintf("%d+%d", previous, count), func(t *testing.T) {
-				seed := appendTailSeed(t, previous)
 				oldKV, newKV := seed.clone(), seed.clone()
 				oldFile, newFile := appendTailFile(oldKV), appendTailFile(newKV)
 				block := appendTailBlock(previous + count)
@@ -155,9 +158,15 @@ func TestContinuationAppendTailMatchesLegacy(t *testing.T) {
 // The fleet codec permits strictly increasing unaligned physical timestamps.
 // Keep this reuse optimization byte-identical on that accepted input too.
 func TestContinuationAppendTailUnalignedParity(t *testing.T) {
+	t.Parallel()
+	testContinuationAppendTailUnalignedParity(t, false)
+}
+
+func testContinuationAppendTailUnalignedParity(t *testing.T, buckets bool) {
 	for _, previous := range []int{1, 127, 128, 129, 255} {
+		seed := appendTailSeed(t, previous, buckets)
 		for _, count := range []int{1, 128, 257} {
-			a, b := appendTailSeed(t, previous), appendTailSeed(t, previous)
+			a, b := seed.clone(), seed.clone()
 			oldFile, newFile := appendTailFile(a), appendTailFile(b)
 			oldFile.data.layout.Archives[0].Step = 600
 			newFile.data.layout.Archives[0].Step = 600
@@ -174,10 +183,15 @@ func TestContinuationAppendTailUnalignedParity(t *testing.T) {
 }
 
 func TestContinuationAppendTailErrorParity(t *testing.T) {
+	t.Parallel()
+	testContinuationAppendTailErrorParity(t, false)
+}
+
+func testContinuationAppendTailErrorParity(t *testing.T, buckets bool) {
 	for _, kind := range []string{"duplicate", "descending", "wrong-count", "missing-tail", "corrupt-tail", "read-error", "readonly", "zero-added", "wrong-layout"} {
 		t.Run(kind, func(t *testing.T) {
 			previous := 95
-			seed := appendTailSeed(t, previous)
+			seed := appendTailSeed(t, previous, buckets)
 			added := appendTailPoints(previous, 257)
 			block := appendTailBlock(previous + len(added))
 			switch kind {
@@ -224,7 +238,7 @@ func BenchmarkContinuationAppendTail(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			previous := 96
-			seed := appendTailSeed(b, previous)
+			seed := appendTailSeed(b, previous, false)
 			k := seed.clone()
 			f := appendTailFile(k)
 			added := appendTailPoints(previous, 32)
@@ -322,12 +336,11 @@ func (f *continuationFile) appendStorageBlockLegacyOracle(block whisper.Continua
 }
 
 func TestContinuationAppendTailParityWithTimeBuckets(t *testing.T) {
-	appendTailBuckets = true
-	defer func() { appendTailBuckets = false }()
-	if bytes.Equal(appendTailGroupKey(t, appendTailSeed(t, 95)), continuationBodyKey(1, 'c', 0, 0, 0)) {
+	t.Parallel()
+	if bytes.Equal(appendTailGroupKey(t, appendTailSeed(t, 95, true)), continuationBodyKey(1, 'c', 0, 0, 0)) {
 		t.Fatal("time-bucket mode wrote v6 group keys")
 	}
-	t.Run("matches", TestContinuationAppendTailMatchesLegacy)
-	t.Run("unaligned", TestContinuationAppendTailUnalignedParity)
-	t.Run("errors", TestContinuationAppendTailErrorParity)
+	t.Run("matches", func(t *testing.T) { testContinuationAppendTailMatchesLegacy(t, true) })
+	t.Run("unaligned", func(t *testing.T) { testContinuationAppendTailUnalignedParity(t, true) })
+	t.Run("errors", func(t *testing.T) { testContinuationAppendTailErrorParity(t, true) })
 }

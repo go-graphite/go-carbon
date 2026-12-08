@@ -17,6 +17,7 @@ import (
 // Compare actual compressed/classic Whisper images with the complete Snapshot
 // oracle, including legacy images without the optional classic seek index.
 func TestNativeWindowHistoricalWhisperDifferential(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	clock := func() time.Time { return time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC) }
 	const day = 86400
@@ -24,6 +25,7 @@ func TestNativeWindowHistoricalWhisperDifferential(t *testing.T) {
 		for _, method := range []whisper.AggregationMethod{whisper.Average, whisper.Sum, whisper.First, whisper.Last, whisper.Min, whisper.Max} {
 			for _, xff := range []float32{0, .5, 1} {
 				t.Run(fmt.Sprintf("compressed=%v/method=%d/xff=%g", compressed, method, xff), func(t *testing.T) {
+					t.Parallel()
 					path := filepath.Join(t.TempDir(), "historical.wsp")
 					w, err := whisper.CreateWithOptions(path, whisper.MustParseRetentionDefs("1m:30d,1h:1y,1d:10y"), method, xff, &whisper.Options{Compressed: compressed, Now: clock, PointsPerBlock: 16})
 					if err != nil {
