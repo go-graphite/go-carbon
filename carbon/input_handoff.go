@@ -334,6 +334,8 @@ func (app *App) loadInputTails(core *cache.Cache) error {
 		}
 	}
 	slices.Sort(names)
+	var stream cache.RecoveryStream
+	source := stream.NextCaptured()
 	logger := zapwriter.Logger("restore")
 	for _, name := range names {
 		path := filepath.Join(dir, name)
@@ -361,8 +363,6 @@ func (app *App) loadInputTails(core *cache.Cache) error {
 				return err
 			}
 		}
-		var stream cache.RecoveryStream
-		source := stream.NextCaptured()
 		admit := func(p *points.Points) {
 			// Tails contain input received after the checkpoint, including raw
 			// input from older writers that diverted before quota admission.
@@ -395,8 +395,6 @@ func (app *App) loadInputTails(core *cache.Cache) error {
 			return fmt.Errorf("read input tail %s: %w", path, err)
 		}
 		if app.pendingDone != nil {
-			// The checkpoint owns this generation's tail too. Its confirmation
-			// tracking retires both only once every recovered point is on disk.
 			continue
 		}
 		for !core.IsEmpty() {
@@ -405,6 +403,12 @@ func (app *App) loadInputTails(core *cache.Cache) error {
 		if err = os.Remove(path); err != nil {
 			return err
 		}
+	}
+	if app.pendingDone != nil {
+		// Track the generation as one unit, including metrics found solely
+		// in its tails. The receiver-ready gate publishes these to recovery.
+		app.pendingInputTails = names
+		app.pendingInputTailSource = source
 	}
 	if len(names) > 0 {
 		return syncDir(dir)
