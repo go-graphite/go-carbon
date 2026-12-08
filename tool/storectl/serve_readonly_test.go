@@ -116,12 +116,16 @@ func sourceJWT(t *testing.T, secret string, namespaces, ops []string) string {
 }
 func sourceRequest(t *testing.T, method, url, token, body string) *http.Response {
 	t.Helper()
+	return sourceRequestWithClient(t, &http.Client{Timeout: 20 * time.Second}, method, url, token, body)
+}
+
+func sourceRequestWithClient(t *testing.T, client *http.Client, method, url, token, body string) *http.Response {
+	t.Helper()
 	request, err := http.NewRequest(method, url, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
 	request.Header.Set("X-Buckyd-Authorization", token)
-	client := &http.Client{Timeout: 20 * time.Second}
 	response, err := client.Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -572,8 +576,8 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Incompressible values keep the stream larger than the socket buffers.
-	const count = 1500000
+	// Incompressible values fill the export client's small receive buffer.
+	const count = 1 << 18
 	points := make([]chunkstore.Point, count)
 	now := time.Now().Unix() - 3600
 	value := uint64(1)
@@ -607,11 +611,13 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
 	waited := false
 	defer func() {
 		if !waited {
 			_ = command.Process.Kill()
-			_ = command.Wait()
+			<-done
 		}
 	}()
 	origin := "http://" + address
@@ -627,10 +633,28 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	if session.ID == "" {
 		t.Fatal("missing source session")
 	}
-	response := sourceRequest(t, "POST", origin+"/v1/native/export", token, fmt.Sprintf(`{"Session":%q,"Names":["large.export"]}`, session.ID))
+	// Stop reading after the first chunk. Bound the receive window so a small
+	// fixture still applies backpressure to the real export handler.
+	dialer := &net.Dialer{}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			if err := conn.(*net.TCPConn).SetReadBuffer(16 << 10); err != nil {
+				conn.Close()
+				return nil, err
+			}
+			return conn, nil
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 20 * time.Second}
+	response := sourceRequestWithClient(t, client, "POST", origin+"/v1/native/export", token, fmt.Sprintf(`{"Session":%q,"Names":["large.export"]}`, session.ID))
+	defer response.Body.Close()
 	if response.StatusCode != 200 {
 		raw, _ := io.ReadAll(response.Body)
-		response.Body.Close()
 		t.Fatalf("export: %d %s", response.StatusCode, raw)
 	}
 	first := make([]byte, 1024)
@@ -640,8 +664,6 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	if err := command.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
 	select {
 	case err := <-done:
 		waited = true
@@ -652,7 +674,6 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 		t.Fatal("SIGTERM did not stop active export")
 	}
 	_, readErr := io.Copy(io.Discard, response.Body)
-	response.Body.Close()
 	if readErr == nil {
 		t.Fatal("expected SIGTERM to interrupt the active export stream")
 	}
