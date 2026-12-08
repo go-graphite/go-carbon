@@ -33,8 +33,10 @@ func (io switchableBucketsIO) TimeBuckets() bool { return *io.buckets }
 // must belong to a live block that its descriptor places in that bucket. The
 // store starts in v6 and switches to v7 halfway, as an upgraded store does.
 func TestContinuationTimeBucketsMatchSource(t *testing.T) {
+	t.Parallel()
 	for _, upgrade := range []bool{false, true} {
 		t.Run(fmt.Sprintf("upgrade=%v", upgrade), func(t *testing.T) {
+			t.Parallel()
 			const base = int64(1792432800)
 			now := time.Unix(base, 0)
 			clock := func() time.Time { return now }

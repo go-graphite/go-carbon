@@ -330,6 +330,7 @@ func TestClassicReanchorCrashAtomicity(t *testing.T) {
 	}
 	for _, phase := range []string{"reanchored", "staging", "acknowledged"} {
 		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			opts := coldOptions(&ContinuationCodec{})
 			opts.Now = classicTestClock

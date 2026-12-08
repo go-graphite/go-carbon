@@ -79,7 +79,15 @@ func TestWalkMetricsParallelMatchesSerial(t *testing.T) {
 func TestWalkMetricsParallelErrors(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	writeWalkTree(t, root)
+	for _, rel := range []string{"a0/m.wsp", "a1/m.wsp"} {
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	boom := errors.New("boom")
 	if err := WalkMetricsParallel(ctx, root, true, 8, func(MetricPath) error { return boom }); !errors.Is(err, boom) {
 		t.Fatalf("callback error %v, want %v", err, boom)
@@ -93,12 +101,10 @@ func TestWalkMetricsParallelErrors(t *testing.T) {
 		t.Fatalf("missing root returned %v", err)
 	}
 
-	link := t.TempDir()
-	writeWalkTree(t, link)
-	if err := os.Symlink(filepath.Join(link, "a0"), filepath.Join(link, "a1", "link")); err != nil {
+	if err := os.Symlink(filepath.Join(root, "a0"), filepath.Join(root, "a1", "link")); err != nil {
 		t.Fatal(err)
 	}
-	if err := WalkMetricsParallel(ctx, link, true, 8, func(MetricPath) error { return nil }); err == nil {
+	if err := WalkMetricsParallel(ctx, root, true, 8, func(MetricPath) error { return nil }); err == nil {
 		t.Fatal("symlink in the tree was accepted")
 	}
 

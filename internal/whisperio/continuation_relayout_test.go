@@ -24,7 +24,7 @@ func TestRelayoutMatchesV6Control(t *testing.T) {
 	now := time.Unix(base, 0)
 	clock := func() time.Time { return now }
 	root := t.TempDir()
-	const metrics = 12
+	const metrics = 6 // More metrics than workers so workers take another task.
 	for _, dir := range []string{"a", "b"} {
 		if err := os.MkdirAll(filepath.Join(root, dir, "source"), 0o755); err != nil {
 			t.Fatal(err)
@@ -38,8 +38,15 @@ func TestRelayoutMatchesV6Control(t *testing.T) {
 			t.Fatal(err)
 		}
 		var points []*whisper.TimeSeriesPoint
-		for ts := base - 600*86400; ts < base; ts += 3600 {
+		for ts := base - 600*86400; ts < base; {
+			// Seed old daily blocks without submitting 24 points for
+			// every day outside the hourly archive's retention.
+			step := int64(86400)
+			if ts >= base-40*86400 {
+				step = 3600
+			}
 			points = append(points, &whisper.TimeSeriesPoint{Time: int(ts), Value: math.Sin(float64(ts)/977+float64(i)) * 1e5})
+			ts += step
 		}
 		if err := w.UpdateMany(points); err != nil {
 			t.Fatal(err)
@@ -146,7 +153,7 @@ func TestRelayoutMatchesV6Control(t *testing.T) {
 		t.Fatalf("relayout stats %+v", stats)
 	}
 	same("after relayout")
-	update(24 * 12)
+	update(48) // Rotate eight six-slot blocks and exercise the late rewrite.
 	same("after further updates")
 	if err := b.Close(); err != nil {
 		t.Fatal(err)

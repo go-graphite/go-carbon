@@ -43,7 +43,7 @@ func TestSidecarInventoryAndFoldAll(t *testing.T) {
 			codec := &ContinuationCodec{}
 			options := store.Options{ExactBlocks: true, TimeBuckets: buckets, Continuation: codec, Now: func() time.Time { return time.Unix(now, 0) }, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
 			dir := filepath.Join(t.TempDir(), "shared")
-			db, err := store.Open(dir, options)
+			db, err := openMemoryTestStore(t, dir, options)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -99,7 +99,7 @@ func TestSidecarInventoryAndFoldAll(t *testing.T) {
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			db, err = store.Open(dir, options)
+			db, err = openMemoryTestStore(t, dir, options)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -173,7 +173,7 @@ func TestSidecarFoldAtomicWithLiveWrites(t *testing.T) {
 	ctx := context.Background()
 	now := int64(1792432631)
 	codec := &blockingSidecarCodec{ContinuationCodec: &ContinuationCodec{}}
-	db, err := store.Open(filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: codec, Now: func() time.Time { return time.Unix(now, 0) }, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
+	db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: codec, Now: func() time.Time { return time.Unix(now, 0) }, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,6 +245,7 @@ func TestSidecarFoldAtomicWithLiveWrites(t *testing.T) {
 }
 
 func TestConversionFoldsAggregationMethods(t *testing.T) {
+	t.Parallel()
 	for _, method := range []store.AggregationMethod{store.Average, store.Sum, store.First, store.Last, store.Min, store.Max} {
 		t.Run(fmt.Sprint(method), func(t *testing.T) {
 			sc := oracleScenario{rets: []store.Retention{{Step: 1, Count: 120}, {Step: 5, Count: 120}}, method: method, xff: .5}
@@ -341,7 +342,7 @@ func TestConversionFoldsIngestedSidecar(t *testing.T) {
 	if !src.hasSidecar() {
 		t.Fatal("fixture has no sidecar")
 	}
-	db, err := store.Open(filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: &ContinuationCodec{DirectLateWrites: true}, IncrementalSource: filepath.Dir(src.path), IngestFileStages: true, IngestGroupBytes: 1, IngestLinger: time.Millisecond, Now: src.clock.time, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
+	db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: &ContinuationCodec{DirectLateWrites: true}, IncrementalSource: filepath.Dir(src.path), IngestFileStages: true, IngestGroupBytes: 1, IngestLinger: time.Millisecond, Now: src.clock.time, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -75,7 +75,7 @@ func TestClassicMutationDifferential(t *testing.T) {
 			kv, m := mutationClassicFixture(t, referenced, r, archives, clock)
 			var dbs [2]*store.Store
 			for i, codec := range []store.ContinuationCodec{&legacyMutationCodec{}, &ContinuationCodec{}} {
-				db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, Continuation: codec, Now: clock, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+				db, err := openMemoryTestStore(t, t.TempDir(), store.Options{ExactBlocks: true, Continuation: codec, Now: clock, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -216,7 +216,7 @@ func TestClassicMutationRollupTarget(t *testing.T) {
 		fine = append(fine, store.Point{Timestamp: ts, Value: 1})
 	}
 	kv, m := mutationClassicFixture(t, false, []store.Retention{{Step: 1, Count: 512}, {Step: 8, Count: 256}}, [][]store.Point{fine, {{Timestamp: now - 1024, Value: 8}, {Timestamp: now - 8, Value: 8}}}, clock)
-	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, Now: clock})
+	db, err := openMemoryTestStore(t, t.TempDir(), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, Now: clock})
 	if err != nil {
 		t.Fatal(err)
 	}

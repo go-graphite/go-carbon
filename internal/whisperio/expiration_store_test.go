@@ -37,7 +37,7 @@ func TestExpirationPreservesConcurrentWhisperWrite(t *testing.T) {
 	var now atomic.Int64
 	now.Store(base)
 	codec := &pausedExpirationDrop{ContinuationCodec: &ContinuationCodec{ReuseBlockKeys: true}, entered: make(chan struct{}), release: make(chan struct{})}
-	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: codec, Now: func() time.Time { return time.Unix(now.Load(), 0) }, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
+	db, err := openMemoryTestStore(t, t.TempDir(), store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: codec, Now: func() time.Time { return time.Unix(now.Load(), 0) }, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}

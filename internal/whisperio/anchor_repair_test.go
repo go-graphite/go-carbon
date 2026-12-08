@@ -170,7 +170,7 @@ func (c anchorHeaderOnlyCodec) PlanArchiveAnchors(ctx context.Context, kv store.
 func TestAnchorCensusSkipsCompressedHistory(t *testing.T) {
 	ctx := context.Background()
 	codec := anchorHeaderOnlyCodec{&ContinuationCodec{}}
-	db, err := store.Open(t.TempDir(), coldOptions(codec))
+	db, err := openMemoryTestStore(t, t.TempDir(), coldOptions(codec))
 	if err != nil {
 		t.Fatal(err)
 	}

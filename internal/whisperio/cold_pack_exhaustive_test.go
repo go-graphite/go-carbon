@@ -16,7 +16,7 @@ func TestColdPackExhaustive(t *testing.T) {
 	ctx := context.Background()
 	var results [][]store.RelayoutKV
 	for _, exhaustive := range []bool{false, true} {
-		db, err := store.Open(t.TempDir(), coldOptions(&ContinuationCodec{}))
+		db, err := openMemoryTestStore(t, t.TempDir(), coldOptions(&ContinuationCodec{}))
 		if err != nil {
 			t.Fatal(err)
 		}

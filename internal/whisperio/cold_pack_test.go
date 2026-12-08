@@ -98,7 +98,7 @@ func TestColdPackOracleCorrectionsTransferDowngrade(t *testing.T) {
 				ctx := context.Background()
 				options := coldOptions(&ContinuationCodec{DirectLateWrites: direct})
 				dir := t.TempDir()
-				db, err := store.Open(dir, options)
+				db, err := openTestStore(dir, options)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -150,7 +150,7 @@ func TestColdPackOracleCorrectionsTransferDowngrade(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				target, err := store.Open(filepath.Join(t.TempDir(), "target"), options)
+				target, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "target"), options)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -174,7 +174,7 @@ func TestColdPackOracleCorrectionsTransferDowngrade(t *testing.T) {
 					t.Fatal(err)
 				}
 				db = nil
-				db, err = store.Open(dir, options)
+				db, err = openTestStore(dir, options)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -185,7 +185,7 @@ func TestColdPackOracleCorrectionsTransferDowngrade(t *testing.T) {
 				}
 				coldEqual(t, packed, got, false)
 				// Independent exact ordinary writer sees the same corrections and rollups.
-				control, err := store.Open(filepath.Join(t.TempDir(), "control"), options)
+				control, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "control"), options)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -263,7 +263,7 @@ func (c *coldBarrierCodec) Repack(ctx context.Context, io store.ContinuationIO, 
 }
 func TestColdPackConcurrentRevisionFence(t *testing.T) {
 	codec := &coldBarrierCodec{planned: make(chan struct{}), resume: make(chan struct{})}
-	db, err := store.Open(t.TempDir(), coldOptions(codec))
+	db, err := openMemoryTestStore(t, t.TempDir(), coldOptions(codec))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +312,7 @@ func TestColdPackConcurrentRevisionFence(t *testing.T) {
 }
 func TestColdPackPlanFailureIsAtomic(t *testing.T) {
 	codec := &coldBarrierCodec{fail: true}
-	db, err := store.Open(t.TempDir(), coldOptions(codec))
+	db, err := openMemoryTestStore(t, t.TempDir(), coldOptions(codec))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,6 +352,7 @@ func TestColdPackCrashRestart(t *testing.T) {
 	}
 	for _, phase := range []string{"prepared", "published"} {
 		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			opts := coldOptions(&ContinuationCodec{})
 			db, err := store.Open(dir, opts)
@@ -396,14 +397,14 @@ func TestColdPackCrashRestart(t *testing.T) {
 func TestColdPackConcurrentIngestionAndReads(t *testing.T) {
 	ctx := context.Background()
 	opts := coldOptions(&ContinuationCodec{DirectLateWrites: true})
-	db, err := store.Open(t.TempDir(), opts)
+	db, err := openMemoryTestStore(t, t.TempDir(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	db.StopBackground()
 	coldFixture(t, db)
-	control, err := store.Open(t.TempDir(), opts)
+	control, err := openMemoryTestStore(t, t.TempDir(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,7 +465,7 @@ func TestColdPackLargeNativeRange(t *testing.T) {
 	ctx := context.Background()
 	opts := coldOptions(&ContinuationCodec{})
 	opts.Now = func() time.Time { return time.Unix(coldBase+30000, 0) }
-	db, err := store.Open(t.TempDir(), opts)
+	db, err := openMemoryTestStore(t, t.TempDir(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}

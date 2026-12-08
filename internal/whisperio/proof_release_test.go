@@ -25,7 +25,7 @@ func TestContinuationProofReleaseDifferential(t *testing.T) {
 					d := time.Second
 					ttl = &d
 				}
-				db, err := store.Open(t.TempDir(), store.Options{MutationProofScopeTTL: ttl, ExactBlocks: true, Continuation: &ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: true}, Now: clock, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+				db, err := openMemoryTestStore(t, t.TempDir(), store.Options{MutationProofScopeTTL: ttl, ExactBlocks: true, Continuation: &ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: true}, Now: clock, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -64,9 +64,24 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 					if err := w.UpdateMany(seed); err != nil {
 						t.Fatal(err)
 					}
-					if err := w.Close(); err != nil {
-						t.Fatal(err)
+					closeSource := func() {
+						if err := w.Close(); err != nil {
+							t.Fatal(err)
+						}
+						w = nil
 					}
+					openSource := func() {
+						var err error
+						w, err = whisper.OpenWithOptions(path, &whisper.Options{OutOfOrder: true, Now: clock})
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					defer func() {
+						if w != nil {
+							closeSource()
+						}
+					}()
 					dir := filepath.Join(root, "shared")
 					// The shared fetch iterator is opt-in; cover both read paths.
 					options := store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{ReuseBlockKeys: config.reuse}, IncrementalSource: sourceDir, Now: clock,
@@ -88,7 +103,10 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 							t.Error("no block rewrite reused its keys")
 						}
 					}()
-					for seq := 0; seq < 140; seq++ {
+					// Even the 300-slot two-block ring wraps: 100 seeded
+					// points plus three new points per round.
+					const rounds = 77
+					for seq := 0; seq < rounds; seq++ {
 						stamp := base + int64(3*(seq+1))
 						now = time.Unix(stamp+2, 0)
 						var input []store.Point
@@ -111,9 +129,8 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 								input = append(input, store.Point{Timestamp: stamp - age, Value: v + float64(seq)})
 							}
 						}
-						w, err := whisper.OpenWithOptions(path, &whisper.Options{OutOfOrder: true, Now: clock})
-						if err != nil {
-							t.Fatal(err)
+						if w == nil {
+							openSource()
 						}
 						points := make([]*whisper.TimeSeriesPoint, len(input))
 						for i, p := range input {
@@ -128,10 +145,8 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 								t.Fatal(err)
 							}
 						}
-						if err := w.Close(); err != nil {
-							t.Fatal(err)
-						}
 						if seq == 3 {
+							closeSource()
 							db, err = openMemoryTestStore(t, dir, options)
 							if err != nil {
 								t.Fatal(err)
@@ -178,7 +193,7 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 								t.Fatal(err)
 							}
 						}
-						if seq%47 == 46 {
+						if seq%29 == 28 {
 							if err := db.Close(); err != nil {
 								t.Fatal(err)
 							}
@@ -189,20 +204,22 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 							}
 						}
 						now = time.Unix(stamp+3, 0)
-						w, err = whisper.OpenWithOptions(path, &whisper.Options{OutOfOrder: true, Now: clock})
-						if err != nil {
-							t.Fatal(err)
-						}
 						ages := []int{8, 20, 100, 240, 4000}
 						// The full fine-retention window allocates 172,800 values
 						// per side. Check it at every rewrite/reopen boundary and
 						// both ends of the trace; keep bounded live-window reads
 						// after every write, including every late duplicate.
-						if seq == 3 || compact || seq%47 == 46 || seq == 139 {
+						if seq == 3 || compact || seq%29 == 28 || seq == rounds-1 {
 							ages = append(ages, 172800, 2419200)
+							if w != nil {
+								closeSource()
+							}
 							if err := db.VerifyContinuationSource(ctx, "metric", path); err != nil {
 								t.Fatalf("physical state round%d: %v", seq, err)
 							}
+						}
+						if w == nil {
+							openSource()
 						}
 						for _, age := range ages {
 							from, until := int(now.Unix())-age, int(now.Unix())-1
@@ -231,9 +248,6 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 									t.Fatalf("round%d age%d timestamp%d: source=%g shared=%g", seq, age, got.FromTime+i*got.Step, v, got.Values[i])
 								}
 							}
-						}
-						if err := w.Close(); err != nil {
-							t.Fatal(err)
 						}
 					}
 					if merges == 0 {

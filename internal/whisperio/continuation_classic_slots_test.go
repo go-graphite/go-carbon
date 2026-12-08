@@ -35,7 +35,7 @@ func classicSlotFixture(t testing.TB, slots bool) *tailReadFixture {
 		f.options.Continuation = noClassicSlotCodec{f.options.Continuation.(*ContinuationCodec)}
 	}
 	var err error
-	f.db, err = openTestStore(f.dir, f.options)
+	f.db, err = openMemoryTestStore(t, f.dir, f.options)
 	if err != nil {
 		t.Fatal(err)
 	}

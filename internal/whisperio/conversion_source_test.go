@@ -107,6 +107,8 @@ func conversionSourceFixture(t testing.TB, path string, compressed, sparse, side
 // publication, in addition to the visible values and physical verifier. Both
 // fresh ingestion and a restage after an unowned candidate exercise real DBs.
 func TestConversionSourceByteIdentical(t *testing.T) {
+	t.Parallel()
+	slots := make(chan struct{}, 4)
 	for _, shape := range []struct {
 		name                        string
 		compressed, sparse, sidecar bool
@@ -114,17 +116,17 @@ func TestConversionSourceByteIdentical(t *testing.T) {
 		{"dense-rollups", true, false, false}, {"sparse", true, true, false},
 		{"classic", false, false, false}, {"ooo", true, false, true},
 	} {
+		source := t.TempDir()
+		path := filepath.Join(source, "metric.wsp")
+		conversionSourceFixture(t, path, shape.compressed, shape.sparse, shape.sidecar)
 		for _, buckets := range []bool{false, true} {
 			for _, ingest := range []bool{false, true} {
 				for _, fold := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/v7=%v/ingest=%v/fold=%v", shape.name, buckets, ingest, fold), func(t *testing.T) {
+						t.Parallel()
+						slots <- struct{}{}
+						defer func() { <-slots }()
 						root := t.TempDir()
-						source := filepath.Join(root, "source")
-						if err := os.Mkdir(source, 0700); err != nil {
-							t.Fatal(err)
-						}
-						path := filepath.Join(source, "metric.wsp")
-						conversionSourceFixture(t, path, shape.compressed, shape.sparse, shape.sidecar)
 						var want map[string][]byte
 						var wantSnapshot store.Snapshot
 						for _, cached := range []bool{false, true} {
@@ -135,7 +137,7 @@ func TestConversionSourceByteIdentical(t *testing.T) {
 								codec = readback
 								ctx = WithConversionSource(ctx)
 							}
-							db, err := store.Open(filepath.Join(root, fmt.Sprint(cached)), store.Options{ExactBlocks: true, Continuation: codec, IncrementalSource: source, TimeBuckets: buckets,
+							db, err := openMemoryTestStore(t, filepath.Join(root, fmt.Sprint(cached)), store.Options{ExactBlocks: true, Continuation: codec, IncrementalSource: source, TimeBuckets: buckets,
 								Now: func() time.Time { return time.Unix(1793200000, 0) }, IngestFileStages: ingest, IngestLinger: time.Nanosecond, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 							if err != nil {
 								t.Fatal(err)
@@ -360,7 +362,7 @@ func TestConversionSourceRejectsCorruptPebbleReadback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			db, err := store.Open(filepath.Join(root, "shared"), store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: &corruptConversionImport{&ContinuationCodec{}}, IncrementalSource: source,
+			db, err := openMemoryTestStore(t, filepath.Join(root, "shared"), store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: &corruptConversionImport{&ContinuationCodec{}}, IncrementalSource: source,
 				Now: func() time.Time { return time.Unix(1793200000, 0) }, IngestFileStages: ingest, IngestLinger: time.Nanosecond, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 			if err != nil {
 				t.Fatal(err)

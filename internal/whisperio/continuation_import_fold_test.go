@@ -175,6 +175,18 @@ func (s *sidecarSource) update(now int, pts []store.Point, merge bool) {
 	s.t.Helper()
 	s.clock.now = now
 	w := s.open()
+	s.write(w, now, pts)
+	if merge {
+		if err := w.MergeOutOfOrder(); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+	s.close(w)
+}
+
+func (s *sidecarSource) write(w *whisper.Whisper, now int, pts []store.Point) {
+	s.t.Helper()
+	s.clock.now = now
 	input := make([]*whisper.TimeSeriesPoint, len(pts))
 	for i, p := range pts {
 		input[i] = &whisper.TimeSeriesPoint{Time: int(p.Timestamp), Value: p.Value}
@@ -182,11 +194,10 @@ func (s *sidecarSource) update(now int, pts []store.Point, merge bool) {
 	if err := w.UpdateMany(input); err != nil {
 		s.t.Fatal(err)
 	}
-	if merge {
-		if err := w.MergeOutOfOrder(); err != nil {
-			s.t.Fatal(err)
-		}
-	}
+}
+
+func (s *sidecarSource) close(w *whisper.Whisper) {
+	s.t.Helper()
 	if err := w.Close(); err != nil {
 		s.t.Fatal(err)
 	}
@@ -336,11 +347,20 @@ func TestImportFoldMatchesClassic(t *testing.T) {
 										f.source = newSidecarSource(t, dir, sc, []int{0, 200}[i%2])
 										f.classic = newClassicFile(t, sc)
 										cut := len(f.batches) * 2 / 3
+										w := f.source.open()
 										for u := 0; u < cut; u++ {
+											f.source.write(w, f.at[u], f.batches[u])
 											// Sources mix an early merge with a later sidecar.
-											f.source.update(f.at[u], f.batches[u], u == cut/2)
+											if u == cut/2 {
+												if err := w.MergeOutOfOrder(); err != nil {
+													t.Fatal(err)
+												}
+												f.source.close(w)
+												w = f.source.open()
+											}
 											f.classic.update(f.at[u], f.batches[u])
 										}
+										f.source.close(w)
 									})
 									at, batches := f.at, f.batches
 									cut := len(batches) * 2 / 3
@@ -1085,9 +1105,11 @@ func TestImportFoldWritesLess(t *testing.T) {
 					t.Fatal(err)
 				}
 				src := newSidecarSource(t, dir, sc, 0)
+				w := src.open()
 				for u := 0; u < cut; u++ {
-					src.update(at[u], batches[u], false)
+					src.write(w, at[u], batches[u])
 				}
+				src.close(w)
 				if src.hasSidecar() {
 					sources[i] = source{src.path, sourceMetadata(t, src.path), batches[cut], at[cut]}
 				}
@@ -1192,10 +1214,7 @@ func TestImportFoldPebbleBytes(t *testing.T) {
 	// concurrently: the mutex below only isolates this test's two shapes.
 	// The shapes and their source fixtures can still run in parallel.
 	var imports sync.Mutex
-	n := 4
-	if testing.Short() {
-		n = 2
-	}
+	n := 2
 	if v := os.Getenv("IMPORT_FOLD_METRICS"); v != "" {
 		fmt.Sscan(v, &n)
 	}

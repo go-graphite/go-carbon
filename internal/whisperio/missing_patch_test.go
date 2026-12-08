@@ -24,7 +24,8 @@ func missingRequest(p store.FinitePatch) store.MissingPatch {
 	return r
 }
 func TestMissingOnlyWholeArchiveAndDurableReceipt(t *testing.T) {
-	db, before, p := finiteFixture(t)
+	t.Parallel()
+	db, before, p := finiteDiskFixture(t)
 	r := missingRequest(p)
 	ctx := context.Background()
 	core := cache.New()
@@ -274,7 +275,8 @@ func TestMissingOnlyEmptyExistingArchiveAndMaxBatch(t *testing.T) {
 }
 
 func TestMissingOnlyInfinitiesBitExactAndDurable(t *testing.T) {
-	db, before, p := finiteFixture(t)
+	t.Parallel()
+	db, before, p := finiteDiskFixture(t)
 	r := missingRequest(p)
 	// Exercise an exact NaN replacement, an absent slot and a coarse archive.
 	r.Points[0].DonorBits = "7ff0000000000000"

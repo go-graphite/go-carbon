@@ -74,7 +74,8 @@ func TestStateCacheMatchesUncachedStore(t *testing.T) {
 				}
 			}
 			rng := rand.New(rand.NewSource(int64(len(metrics)) + map[bool]int64{false: 1, true: 2}[buckets]))
-			for round := range 300 {
+			const rounds = 144 // Cross the fine retention and keep compactions around the reopen.
+			for round := range rounds {
 				now = time.Unix(base+int64(round)*7, 0)
 				name := metrics[rng.Intn(len(metrics))]
 				var input []store.Point
@@ -99,7 +100,7 @@ func TestStateCacheMatchesUncachedStore(t *testing.T) {
 						}
 					}
 				}
-				if round == 150 {
+				if round == rounds/2 {
 					if err := cached.Close(); err != nil {
 						t.Fatal(err)
 					}

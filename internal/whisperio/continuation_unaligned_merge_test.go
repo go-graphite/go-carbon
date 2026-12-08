@@ -211,6 +211,40 @@ func TestUnalignedFixtureBlockSizePreservesPoints(t *testing.T) {
 // block through planBlock, which leaves it to the rewrite (sidecar), and the
 // source may arrive with a sidecar of its own holding a point in that block.
 func TestUnalignedBlockSurvivesMerge(t *testing.T) {
+	const base = 1_792_400_400 + 7*60 + 3*86400
+	const residue = 17
+	type sourceFixture struct {
+		path  string
+		block []whisper.TimeSeriesPoint
+		late  int
+	}
+	sources := make(map[bool]sourceFixture)
+	for _, sidecar := range []bool{false, true} {
+		clock := func() time.Time { return time.Unix(base, 0) }
+		sourceDir := t.TempDir()
+		path := filepath.Join(sourceDir, "m.wsp")
+		block := unalignedCWhisper(t, path, clock)
+		// An aligned slot inside the off-grid block that the source's
+		// sidecar holds, as a late point the original file kept there.
+		sourceLate := block[len(block)/4].Time - residue
+		if sidecar {
+			w, err := whisper.OpenWithOptions(path, &whisper.Options{OutOfOrder: true, Now: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.UpdateMany([]*whisper.TimeSeriesPoint{{Time: sourceLate, Value: 777}}); err != nil {
+				t.Fatal(err)
+			}
+			hasSidecar := w.OutOfOrderPath() != ""
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !hasSidecar {
+				t.Fatal("the source's late point did not go to a sidecar")
+			}
+		}
+		sources[sidecar] = sourceFixture{path, block, sourceLate}
+	}
 	type variant struct{ buckets, direct, sidecar bool }
 	var variants []variant
 	for _, buckets := range []bool{false, true} {
@@ -225,36 +259,12 @@ func TestUnalignedBlockSurvivesMerge(t *testing.T) {
 		for _, cache := range []int64{0, 64 << 20} {
 			t.Run(fmt.Sprintf("v7=%v/direct=%v/sidecar=%v/cache=%v", buckets, direct, sidecar, cache > 0), func(t *testing.T) {
 				ctx := context.Background()
-				start := 1_792_400_400 + 7*60 // on the minute grid, off the 30-minute grid
-				const minutes, residue = 3 * 1440, 17
-				now := time.Unix(int64(start+60*minutes), 0)
+				now := time.Unix(base, 0)
 				clock := func() time.Time { return now }
 				root := t.TempDir()
-				sourceDir := filepath.Join(root, "source")
-				if err := os.Mkdir(sourceDir, 0700); err != nil {
-					t.Fatal(err)
-				}
-				path := filepath.Join(sourceDir, "m.wsp")
-				block := unalignedCWhisper(t, path, clock)
-				// An aligned slot inside the off-grid block that the source's
-				// sidecar holds, as a late point the original file kept there.
-				sourceLate := block[len(block)/4].Time - residue
-				if sidecar {
-					w, err := whisper.OpenWithOptions(path, &whisper.Options{OutOfOrder: true, Now: clock})
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := w.UpdateMany([]*whisper.TimeSeriesPoint{{Time: sourceLate, Value: 777}}); err != nil {
-						t.Fatal(err)
-					}
-					hasSidecar := w.OutOfOrderPath() != ""
-					if err := w.Close(); err != nil {
-						t.Fatal(err)
-					}
-					if !hasSidecar {
-						t.Fatal("the source's late point did not go to a sidecar")
-					}
-				}
+				source := sources[sidecar]
+				path, block, sourceLate := source.path, source.block, source.late
+				sourceDir := filepath.Dir(path)
 				folds := importFoldCounts()
 				aligned := whisper.RewriteBlockFallbackCount(whisper.RewriteBlockAligned)
 				db, err := openMemoryTestStore(t, filepath.Join(root, "shared"), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: direct},

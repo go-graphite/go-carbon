@@ -61,7 +61,7 @@ func TestColdPackFloatLifecycle(t *testing.T) {
 	ctx := context.Background()
 	options := coldOptions(&ContinuationCodec{})
 	dir := t.TempDir()
-	db, err := store.Open(dir, options)
+	db, err := openTestStore(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestColdPackFloatLifecycle(t *testing.T) {
 			t.Fatalf("old reader %s did not reject the marker: %v %s", tool, err, output)
 		}
 	}
-	db, err = store.Open(dir, options)
+	db, err = openTestStore(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestColdPackFloatLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := store.Open(filepath.Join(t.TempDir(), "target"), options)
+	target, err := openTestStore(filepath.Join(t.TempDir(), "target"), options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestColdPackFloatLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = nil
-	db, err = store.Open(dir, options)
+	db, err = openTestStore(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestColdPackFloatLifecycle(t *testing.T) {
 
 func TestColdPackFloatWriterGate(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
-		db, err := store.Open(t.TempDir(), coldOptions(&ContinuationCodec{}))
+		db, err := openMemoryTestStore(t, t.TempDir(), coldOptions(&ContinuationCodec{}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -251,7 +251,7 @@ func TestColdPackFloatWriterGate(t *testing.T) {
 }
 
 func TestColdPackFloatIntegerDoesNotFence(t *testing.T) {
-	db, err := store.Open(t.TempDir(), coldOptions(&ContinuationCodec{}))
+	db, err := openMemoryTestStore(t, t.TempDir(), coldOptions(&ContinuationCodec{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +280,7 @@ func TestColdPackFloatCheckpointResume(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	options := coldOptions(&ContinuationCodec{})
-	db, err := store.Open(dir, options)
+	db, err := openMemoryTestStore(t, dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +319,7 @@ func TestColdPackFloatCheckpointResume(t *testing.T) {
 		}
 		db = nil
 		options.ColdPack = o
-		db, err = store.Open(dir, options)
+		db, err = openMemoryTestStore(t, dir, options)
 		if err != nil {
 			t.Fatal(err)
 		}

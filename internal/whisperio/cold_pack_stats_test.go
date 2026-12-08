@@ -12,7 +12,7 @@ func TestColdPackLifecycleCounters(t *testing.T) {
 	ctx := context.Background()
 	opts := coldOptions(&ContinuationCodec{DirectLateWrites: true, ReuseBlockKeys: true})
 	dir := t.TempDir()
-	db, err := store.Open(dir, opts)
+	db, err := openMemoryTestStore(t, dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func TestColdPackLifecycleCounters(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = store.Open(dir, opts)
+	db, err = openMemoryTestStore(t, dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestColdPackLifecycleCounters(t *testing.T) {
 
 func TestColdPackRepackFailureCounters(t *testing.T) {
 	codec := &coldBarrierCodec{}
-	db, err := store.Open(t.TempDir(), coldOptions(codec))
+	db, err := openMemoryTestStore(t, t.TempDir(), coldOptions(codec))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestColdPackRepackFailureCounters(t *testing.T) {
 func TestThawedBucketTransferAndDowngrade(t *testing.T) {
 	ctx := context.Background()
 	opts := coldOptions(&ContinuationCodec{})
-	db, err := store.Open(t.TempDir(), opts)
+	db, err := openMemoryTestStore(t, t.TempDir(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestThawedBucketTransferAndDowngrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := store.Open(t.TempDir(), opts)
+	target, err := openMemoryTestStore(t, t.TempDir(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
