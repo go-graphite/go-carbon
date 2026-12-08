@@ -24,11 +24,7 @@ func TestMetricStoreRenderCacheInvalidation(t *testing.T) {
 func testMetricStoreRenderCacheInvalidation(t *testing.T, canonical bool) {
 	const now = 1700000000
 	ctx := context.Background()
-	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, Now: func() time.Time { return time.Unix(now, 0) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := openMemoryMetricStore(t, store.Options{ExactBlocks: true, Now: func() time.Time { return time.Unix(now, 0) }})
 	populateMetricStoreCatalog(ctx, t, db, now)
 	listener := newMetricStoreTestListener(t, cache.New(), db, false)
 	listener.SetQueryCacheCanonicalKeys(canonical)

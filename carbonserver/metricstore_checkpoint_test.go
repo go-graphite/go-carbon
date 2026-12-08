@@ -17,11 +17,7 @@ func TestMetricStoreCheckpointPreservesCatalogAndPendingNames(t *testing.T) {
 	t.Parallel()
 	for _, mapped := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mapped=%v", mapped), func(t *testing.T) {
-			db, err := store.Open(t.TempDir(), store.Options{SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
+			db := openMemoryMetricStore(t, store.Options{SyncInterval: time.Hour})
 			if _, err := db.Create(context.Background(), store.MetricConfig{Name: "stored.metric", Retentions: []store.Retention{{Step: 1, Count: 60}}, AggregationMethod: store.Average}); err != nil {
 				t.Fatal(err)
 			}
@@ -125,11 +121,7 @@ func TestCompletedStoreReusesWhisperRootCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	generation := first.CurrentFileIndex().trieIdx.snapshot.manifest.Index.Name
-	db, err := store.Open(t.TempDir(), store.Options{CacheSize: 1 << 20, MemTableSize: 1 << 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := openMemoryMetricStore(t, store.Options{})
 	next := unstartedOverlayListener(t, cache, root)
 	next.SetMetricStore(db)
 	next.SetLegacyWhisperDisabled(true)
@@ -161,11 +153,7 @@ func TestCompletedStoreReusesWhisperRootCheckpoint(t *testing.T) {
 func TestWhisperRootCheckpointStillValidatesIdentityAndContents(t *testing.T) {
 	t.Parallel()
 	cache, root, _ := snapshotFixture(t)
-	db, err := store.Open(t.TempDir(), store.Options{CacheSize: 1 << 20, MemTableSize: 1 << 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := openMemoryMetricStore(t, store.Options{})
 	l := unstartedOverlayListener(t, cache, root)
 	l.SetMetricStore(db)
 	l.SetLegacyWhisperDisabled(true)

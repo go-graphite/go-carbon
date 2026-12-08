@@ -7,7 +7,33 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/cockroachdb/pebble/vfs"
+	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
+
+// Keep catalog and query fixtures on the real Pebble paths without device I/O.
+// Tests that exercise files or crash recovery open their own on-disk stores.
+func openMemoryMetricStore(t *testing.T, options store.Options) *store.Store {
+	t.Helper()
+	options.CacheSize = 1 << 20
+	options.MemTableSize = 1 << 20
+	var fs vfs.FS = vfs.NewMem()
+	if options.IncrementalSource != "" {
+		fs = slowCommitFS{FS: fs, source: options.IncrementalSource}
+	}
+	// Mapped-index tests also resolve the store directory in the OS filesystem.
+	db, err := store.Open(t.TempDir(), options.WithFS(fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return db
+}
 
 var fixtureDirectory string
 

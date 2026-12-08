@@ -18,11 +18,7 @@ func TestLongNamesReadFindAndGlob(t *testing.T) {
 	const now = 1700000000
 	for _, trie := range []bool{false, true} {
 		t.Run(map[bool]string{false: "trigram", true: "trie"}[trie], func(t *testing.T) {
-			db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, Now: func() time.Time { return time.Unix(now, 0) }})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
+			db := openMemoryMetricStore(t, store.Options{ExactBlocks: true, Now: func() time.Time { return time.Unix(now, 0) }})
 			var names []string
 			for _, size := range []int{300, 4000} {
 				name := "long." + strings.Repeat("x", size) + ".value"

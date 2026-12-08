@@ -39,11 +39,7 @@ func checkMetricStoreCatalogAndReadPaths(t *testing.T, exact bool) {
 	t.Helper()
 	const now = 1_700_000_000
 	ctx := context.Background()
-	metricStore, err := store.Open(t.TempDir(), store.Options{ExactBlocks: exact, Now: func() time.Time { return time.Unix(now, 0) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer metricStore.Close()
+	metricStore := openMemoryMetricStore(t, store.Options{ExactBlocks: exact, Now: func() time.Time { return time.Unix(now, 0) }})
 
 	populateMetricStoreCatalog(ctx, t, metricStore, now)
 	t.Run("trigram", func(t *testing.T) { testMetricStoreCatalogPath(ctx, t, metricStore, now, false) })
@@ -165,11 +161,7 @@ func assertMetricStoreRestart(t *testing.T, metricCache *cache.Cache, metricStor
 
 func TestMetricStoreListenerStopsCatalogScanner(t *testing.T) {
 	t.Parallel()
-	metricStore, err := store.Open(t.TempDir(), store.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer metricStore.Close()
+	metricStore := openMemoryMetricStore(t, store.Options{})
 
 	listener := NewCarbonserverListener(cache.New().Get)
 	listener.logger = zap.NewNop()
@@ -255,11 +247,7 @@ func TestMetricStoreFetchKeepsSchemaAndSeriesTogether(t *testing.T) {
 func TestMetricStoreConcurrentRefreshDoesNotResurrectDeletedMetric(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	metricStore, err := store.Open(t.TempDir(), store.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer metricStore.Close()
+	metricStore := openMemoryMetricStore(t, store.Options{})
 	config := store.MetricConfig{
 		Name:              "deleted.metric",
 		Retentions:        []store.Retention{{Step: 1, Count: 60}},
@@ -296,11 +284,7 @@ func TestMetricStoreConcurrentRefreshDoesNotResurrectDeletedMetric(t *testing.T)
 
 func TestMetricStoreRejectsLateRequests(t *testing.T) {
 	t.Parallel()
-	metricStore, err := store.Open(t.TempDir(), store.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer metricStore.Close()
+	metricStore := openMemoryMetricStore(t, store.Options{})
 	listener := NewCarbonserverListener(cache.New().Get)
 	listener.SetMetricStore(metricStore)
 	listener.sharedRequestMu.Lock()
@@ -316,7 +300,7 @@ func TestMetricStoreRejectsLateRequests(t *testing.T) {
 	}
 
 	grpcCalled := false
-	_, err = listener.UnaryServerRatelimitHandler()(context.Background(), nil, &grpc.UnaryServerInfo{}, func(context.Context, interface{}) (interface{}, error) {
+	_, err := listener.UnaryServerRatelimitHandler()(context.Background(), nil, &grpc.UnaryServerInfo{}, func(context.Context, interface{}) (interface{}, error) {
 		grpcCalled = true
 		return nil, nil
 	})
@@ -363,11 +347,7 @@ func assertMetricStoreHTTPMetadata(t *testing.T, listener *CarbonserverListener)
 
 func TestMetricStoreStopDoesNotWaitForeverOnStuckRequest(t *testing.T) {
 	t.Parallel()
-	metricStore, err := store.Open(t.TempDir(), store.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer metricStore.Close()
+	metricStore := openMemoryMetricStore(t, store.Options{})
 	listener := NewCarbonserverListener(cache.New().Get)
 	listener.SetMetricStore(metricStore)
 	accepted, locked := listener.beginSharedStoreRequest()
@@ -394,11 +374,7 @@ func TestMetricStoreCatalogClearsFilesystemSidecarGauges(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"trigram", "trie", "mapped"} {
 		t.Run(mode, func(t *testing.T) {
-			db, err := store.Open(t.TempDir(), store.Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
+			db := openMemoryMetricStore(t, store.Options{})
 			listener := NewCarbonserverListener(nil)
 			listener.timeBuckets = make([]uint64, listener.buckets+1)
 			listener.SetWhisperData(t.TempDir())
