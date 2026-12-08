@@ -116,8 +116,10 @@ func lines(t *testing.T, path string) []string {
 }
 
 func TestMergeTargetWinsAndSkipsFailingName(t *testing.T) {
+	t.Parallel()
 	for _, noDigest := range []bool{false, true} {
 		t.Run(fmt.Sprintf("noDigest=%v", noDigest), func(t *testing.T) {
+			t.Parallel()
 			target, donor1, donor2 := newStore(t), newStore(t), newStore(t)
 			put(t, target, "a", 10, map[int64]float64{30: 1, 20: 2})
 			put(t, target, "c", 10, map[int64]float64{20: 5})
@@ -175,6 +177,7 @@ func TestMergeTargetWinsAndSkipsFailingName(t *testing.T) {
 }
 
 func TestMergeKillAndResumeSkipsDoneNames(t *testing.T) {
+	t.Parallel()
 	target, donor := newStore(t), newStore(t)
 	for i := range 6 {
 		put(t, donor, fmt.Sprintf("n%d", i), 10, map[int64]float64{20: float64(i)})
@@ -208,6 +211,7 @@ func TestMergeKillAndResumeSkipsDoneNames(t *testing.T) {
 }
 
 func TestMergeRetriesTransientAndFailedBatches(t *testing.T) {
+	t.Parallel()
 	target, donor := newStore(t), newStore(t)
 	for _, name := range []string{"ok.1", "flaky", "ok.2"} {
 		put(t, donor, name, 10, map[int64]float64{20: 1})
@@ -245,6 +249,7 @@ func TestMergeRetriesTransientAndFailedBatches(t *testing.T) {
 }
 
 func TestMergeFallsBackWhenSourceLacksSumDigest(t *testing.T) {
+	t.Parallel()
 	target, donor := newStore(t), newStore(t)
 	put(t, target, "a", 10, map[int64]float64{30: 1})
 	put(t, donor, "a", 10, map[int64]float64{40: 4, 30: 3})

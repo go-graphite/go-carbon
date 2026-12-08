@@ -13,17 +13,16 @@ import (
 )
 
 func TestPluginExecReplacesProcess(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	pluginScript(t, dir, "signal", `printf '%s\n' "$$"
 kill -TERM "$$"`)
-	t.Setenv("STORECTL_PLUGIN_PATH", dir)
-	t.Setenv("PATH", "")
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(exe, "-test.run=^TestPluginProcess$", "--", "signal")
-	cmd.Env = append(os.Environ(), "STORECTL_TEST_PROCESS=1")
+	cmd.Env = append(os.Environ(), "STORECTL_TEST_PROCESS=1", "STORECTL_PLUGIN_PATH="+dir, "PATH=")
 	out, err := cmd.Output()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) {

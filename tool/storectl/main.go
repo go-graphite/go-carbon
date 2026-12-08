@@ -42,25 +42,32 @@ func version() string {
 }
 
 func main() {
-	mainCommands()
-	if len(os.Args) == 2 && os.Args[1] == "--version" {
-		fmt.Println("storectl", version())
-		return
+	if code := runCLI(os.Args[1:]); code != 0 {
+		os.Exit(code)
 	}
-	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
+}
+
+func runCLI(args []string) int {
+	mainCommands()
+	if len(args) == 1 && args[0] == "--version" {
+		fmt.Println("storectl", version())
+		return 0
+	}
+	if err := run(args); err != nil && !errors.Is(err, flag.ErrHelp) {
 		var exit *pluginExitError
 		if errors.As(err, &exit) {
-			os.Exit(exit.code)
+			return exit.code
 		}
 		fmt.Fprintln(os.Stderr, err)
 		if errors.Is(err, downsize.ErrSyncQuarantined) {
-			os.Exit(3)
+			return 3
 		}
 		if errors.Is(err, downsize.ErrSyncNotReady) {
-			os.Exit(2)
+			return 2
 		}
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func upstreamCommands() map[string]func([]string) error {

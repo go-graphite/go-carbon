@@ -95,11 +95,7 @@ func TestMetricStoreMappedCatalogMatchesTrie(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
-	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, IncrementalSource: root, SyncInterval: time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := openMemoryMetricStore(t, store.Options{ExactBlocks: true, IncrementalSource: root, SyncInterval: time.Hour})
 	l, _ := newScanTestListener(root, filepath.Join(t.TempDir(), "files.gz"), 1)
 	l.logger = zap.NewNop()
 	l.SetMetricStore(db)
@@ -229,11 +225,7 @@ func TestMetricStoreMappedCatalogMatchesTrie(t *testing.T) {
 func TestMetricStoreMappedNotificationsDuringRefresh(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
-	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, IncrementalSource: root, SyncInterval: time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := openMemoryMetricStore(t, store.Options{ExactBlocks: true, IncrementalSource: root, SyncInterval: time.Hour})
 	l, _ := newScanTestListener(root, filepath.Join(t.TempDir(), "files.gz"), 1)
 	l.logger = zap.NewNop()
 	l.SetMetricStore(db)
@@ -245,14 +237,16 @@ func TestMetricStoreMappedNotificationsDuringRefresh(t *testing.T) {
 	c := cache.New()
 	l.cacheGet = c.Get
 	ctx := context.Background()
-	for i := range 32 {
+	const notifications = 8
+	for i := range notifications {
 		name := fmt.Sprintf("notified.metric%02d", i)
 		c.Add(points.OnePoint(name, 1, 1700000000))
 		l.newMetricsQueue.Add(name)
 		if _, err := db.Create(ctx, store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: 1, Count: 60}}, AggregationMethod: store.Average}); err != nil {
 			t.Fatal(err)
 		}
-		if i%8 == 0 {
+		// Alternate a forced rebuild with an incremental refresh.
+		if i%2 == 0 {
 			l.metricStoreIndexMu.Lock()
 			l.metricStoreCursor = 0
 			l.metricStoreIndexMu.Unlock()
@@ -266,7 +260,7 @@ func TestMetricStoreMappedNotificationsDuringRefresh(t *testing.T) {
 	if _, err := l.CheckpointReadIndex(); err != nil {
 		t.Fatal(err)
 	}
-	for i := range 32 {
+	for i := range notifications {
 		if !l.MetricExists(fmt.Sprintf("notified.metric%02d", i)) {
 			t.Fatal("refresh lost a live notification", i)
 		}

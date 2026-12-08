@@ -93,6 +93,8 @@ func listPlugins(args []string) error {
 	return nil
 }
 
+var launchPlugin = execPlugin
+
 func runPlugin(path string, args []string) error {
 	self, err := os.Executable()
 	if err != nil {
@@ -108,7 +110,7 @@ func runPlugin(path string, args []string) error {
 		}
 	}
 	env = append(env, "STORECTL="+self)
-	return execPlugin(path, args, env)
+	return launchPlugin(path, args, env)
 }
 
 // Used by the subprocess fallback on platforms without exec(2).

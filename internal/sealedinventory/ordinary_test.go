@@ -19,6 +19,7 @@ import (
 )
 
 func TestOrdinaryReasonsAcrossSample(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dir := filepath.Join(root, "sst")
 	if err := os.Mkdir(dir, 0700); err != nil {
@@ -169,11 +170,17 @@ func TestOrdinaryReasonsAcrossSample(t *testing.T) {
 		t.Fatal("-files truncated metadata scope")
 	}
 	// Exercise reader eviction with more store files than the open-reader cap.
+	write("extra-000.sst", nil)
+	empty := filepath.Join(dir, "extra-000.sst")
 	paths := []string{}
 	for i := range 35 {
-		name := fmt.Sprintf("extra-%03d.sst", i)
-		write(name, map[string][]byte{})
-		paths = append(paths, filepath.Join(dir, name))
+		path := filepath.Join(dir, fmt.Sprintf("extra-%03d.sst", i))
+		if i != 0 {
+			if err := os.Link(empty, path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		paths = append(paths, path)
 	}
 	x, err := (&runner{ctx: context.Background()}).openOrdinaryIndex([]string{filepath.Join(dir, "000002.sst")})
 	if err != nil {

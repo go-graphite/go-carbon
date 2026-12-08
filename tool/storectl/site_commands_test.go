@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -20,12 +21,13 @@ func overrideSiteCommands(t *testing.T, commands map[string]func([]string) error
 
 func captureCommandOutput(t *testing.T, run func()) (string, string) {
 	t.Helper()
-	stdout, err := os.CreateTemp(t.TempDir(), "stdout")
+	dir := t.TempDir()
+	stdout, err := os.CreateTemp(dir, "stdout")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stdout.Close()
-	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
+	stderr, err := os.CreateTemp(dir, "stderr")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,16 +104,23 @@ func TestSiteCommandClashes(t *testing.T) {
 }
 
 func TestPluginCannotShadowSiteCommand(t *testing.T) {
+	rejectPluginExecution(t)
 	dir := t.TempDir()
 	path := pluginScript(t, dir, "site-example", "echo PLUGIN_SHADOWED_SITE; exit 97")
 	t.Setenv("STORECTL_PLUGIN_PATH", dir)
 	t.Setenv("PATH", "")
-	t.Setenv("STORECTL_TEST_SITE_COMMANDS", "1")
-	out, code := storectlProcess(t, "site-example", "two words", "", "--flag=x")
+	overrideSiteCommands(t, map[string]func([]string) error{
+		"site-example": func(args []string) error {
+			fmt.Printf("site args=%q\n", args)
+			return nil
+		},
+		"another-site": func([]string) error { return nil },
+	})
+	out, code := storectlInProcess(t, "site-example", "two words", "", "--flag=x")
 	if code != 0 || out != "site args=[\"two words\" \"\" \"--flag=x\"]\n" {
 		t.Fatalf("site dispatch: code=%d output=%q", code, out)
 	}
-	out, code = storectlProcess(t, "plugins")
+	out, code = storectlInProcess(t, "plugins")
 	want := "Site commands (compiled in):\nanother-site\nsite-example\n\nPlugins:\nsite-example\t" + path + "\t(shadowed by built-in)\n"
 	if code != 0 || out != want {
 		t.Fatalf("listing: code=%d output=%q; want %q", code, out, want)

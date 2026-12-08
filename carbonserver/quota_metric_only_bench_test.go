@@ -96,7 +96,7 @@ func BenchmarkQuotaMetricOnly(b *testing.B) {
 							if !inCache {
 								// A newly admitted cache item has no saved route.
 								states[j] = nil
-								}
+							}
 							throttled = listener.ShouldThrottleMetricWithHash(ps, inCache, hashes[j], &states[j])
 						} else {
 							throttled = listener.ShouldThrottleMetric(ps, inCache)

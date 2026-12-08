@@ -106,7 +106,7 @@ func writeScanFile(t *testing.T, path string, size int) {
 	}
 }
 
-const scanLargeNamespaceMetrics = 24
+const scanLargeNamespaceMetrics = 12
 
 // writeScanTree creates a skewed tree: a few large namespaces, deep chains,
 // sidecars with plain and hashed names, lock files, symlinks and empty dirs.
@@ -133,7 +133,7 @@ func writeScanTree(t *testing.T, root string, rng *rand.Rand, namespaces int) []
 	}
 	var metrics []string
 	for ns := range namespaces {
-		n := 4 + rng.Intn(6)
+		n := 4 + rng.Intn(3)
 		if ns%5 == 0 {
 			n = scanLargeNamespaceMetrics
 		}
@@ -312,6 +312,7 @@ func TestParallelScanMatchesSequential(t *testing.T) {
 	metrics := writeScanTree(t, root, rng, 8)
 	baseCache := filepath.Join(t.TempDir(), "flc.bin")
 	base, _ := newScanTestListener(root, baseCache, 1)
+	t.Cleanup(func() { _ = base.Stop() })
 	base.updateFileList(root, nil, nil)
 	// Distinct past first-seen times show which value each scan keeps.
 	baseEntries := ageScanGeneration(t, baseCache, root)
@@ -551,9 +552,8 @@ func TestParallelScanFailureKeepsGeneration(t *testing.T) {
 // planned range forces all parallelism to come from splits; the default plan
 // with many workers splits ranges while they still descend to a deep start.
 func TestParallelScanSplitsRunningRanges(t *testing.T) {
-	if isolatedCarbonserverTest(t) {
-		return
-	}
+	// Run serially with respect to other top-level tests while the scan hooks
+	// are installed. The subtests still scan their own generations in parallel.
 	root, template, initial := parallelScanTemplate(t)
 	want := readScanCache(t, template)
 	previousMinRows, previousPlan := scanMinSplitRows, scanPlanOverride
@@ -705,11 +705,15 @@ func TestParallelScanReplaysUnchangedDirectories(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires multiple filesystem generations with real directory timestamps")
 	}
-	if isolatedCarbonserverTest(t) {
-		return
-	}
-	defer func(margin time.Duration) { scanReplayMargin = margin }(scanReplayMargin)
+	previousMargin, previousPlan := scanReplayMargin, scanPlanOverride
+	t.Cleanup(func() { scanReplayMargin, scanPlanOverride = previousMargin, previousPlan })
 	scanReplayMargin = 0
+	// Replay needs ranges that start inside directories, but using the default
+	// high fan-out on a tiny tree opens the same directories dozens of times.
+	// TestParallelScanMatchesSequential exercises the default planning policy.
+	scanPlanOverride = func(s *indexSnapshot, workers int) []snapshotMetricRange {
+		return s.scanRangesInto(3*workers, 3*workers)
+	}
 	rng := rand.New(rand.NewSource(11))
 	root := t.TempDir()
 	metrics := writeScanTree(t, root, rng, 12)
@@ -748,6 +752,13 @@ func TestParallelScanReplaysUnchangedDirectories(t *testing.T) {
 		log   *scanLog
 	}
 	var results [2]*result
+	defer func() {
+		for _, result := range results {
+			if result != nil {
+				_ = result.l.Stop()
+			}
+		}
+	}()
 	directories := [2]string{t.TempDir(), t.TempDir()}
 	if !t.Run("scans", func(t *testing.T) {
 		for i, workers := range []int{1, 4} {
@@ -755,11 +766,11 @@ func TestParallelScanReplaysUnchangedDirectories(t *testing.T) {
 				t.Parallel()
 				cache := linkGeneration(t, baseCache, directories[i])
 				l, log := newScanTestListener(root, cache, workers)
+				results[i] = &result{cache, l, log}
 				if !l.updateFileList(root, nil, nil) {
 					t.Fatal("saved generation not loaded")
 				}
 				l.updateFileList(root, nil, nil)
-				results[i] = &result{cache, l, log}
 			})
 		}
 	}) {

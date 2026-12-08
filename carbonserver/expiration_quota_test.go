@@ -24,11 +24,7 @@ func TestExpirationBatchRefreshesIndexAndQuotaUsage(t *testing.T) {
 func checkExpirationBatchRefreshesIndexAndQuotaUsage(t *testing.T, mapped bool) {
 	t.Helper()
 	ctx := context.Background()
-	db, err := store.Open(t.TempDir(), store.Options{SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := openMemoryMetricStore(t, store.Options{SyncInterval: time.Hour})
 	var metrics []store.Metadata
 	for _, name := range []string{"jobs.a", "jobs.b"} {
 		m, err := db.Create(ctx, store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: 1, Count: 60}}, AggregationMethod: store.Average})
