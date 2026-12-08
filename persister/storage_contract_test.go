@@ -71,6 +71,8 @@ func (s *storageBackend) open() (err error) {
 			opts.MemTableSize = 256 << 10
 			opts.CacheSize = 1 << 20
 			opts.CacheShards = 4
+			// Small fixtures do not need a cache worker per CPU on every open.
+			opts.TableCacheShards = 1
 		}
 		s.db, err = chunkstore.Open(filepath.Join(s.dir, "db"), opts.WithFS(s.fs))
 		return err
@@ -171,8 +173,12 @@ func (s *storageBackend) fetch(name string, from, until int) (*storageSeries, er
 	if err != nil {
 		return nil, err
 	}
+	v, err := fetchWhisperSeries(w, from, until)
+	return v, errors.Join(err, w.Close())
+}
+
+func fetchWhisperSeries(w *whisper.Whisper, from, until int) (*storageSeries, error) {
 	v, err := w.Fetch(from, until)
-	err = errors.Join(err, w.Close())
 	if err != nil || v == nil {
 		return nil, err
 	}
@@ -242,6 +248,21 @@ func storageSeriesDiff(want, got *storageSeries) string {
 	return ""
 }
 
+// The classic oracle can serve all windows in one comparison stage from a
+// single handle. Keep independent opens for compressed reads, which carry
+// per-handle archive and sidecar state.
+func storageStageFetch(tb testing.TB, s *storageBackend, name string) (func(int, int) (*storageSeries, error), func()) {
+	tb.Helper()
+	if s.kind != "classic" {
+		return func(from, until int) (*storageSeries, error) { return s.fetch(name, from, until) }, func() {}
+	}
+	w, err := whisper.OpenWithOptions(s.path(name), s.options())
+	storageMust(tb, err)
+	return func(from, until int) (*storageSeries, error) {
+		return fetchWhisperSeries(w, from, until)
+	}, func() { storageMust(tb, w.Close()) }
+}
+
 func storageCompare(tb testing.TB, oracle, candidate *storageBackend, c storageMetricConfig, stage string) {
 	tb.Helper()
 	now := int(oracle.now.Load())
@@ -253,23 +274,30 @@ func storageCompare(tb testing.TB, oracle, candidate *storageBackend, c storageM
 			[2]int{now - age - 1, now},
 			[2]int{now - age, now + step})
 	}
-	for _, q := range queries {
-		want, wantErr := oracle.fetch(c.Name, q[0], q[1])
-		got, gotErr := candidate.fetch(c.Name, q[0], q[1])
-		if (wantErr == nil) != (gotErr == nil) {
-			tb.Fatalf("%s %s query=%v: classic error=%v candidate error=%v", candidate.kind, stage, q, wantErr, gotErr)
-		}
-		if wantErr != nil {
-			// Only deliberately invalid intervals may fail on both engines.
-			if q[0] <= q[1] {
-				tb.Fatalf("%s query=%v: classic=%v candidate=%v", stage, q, wantErr, gotErr)
+	compareWindows := func() {
+		fetchWant, closeWant := storageStageFetch(tb, oracle, c.Name)
+		defer closeWant()
+		fetchGot, closeGot := storageStageFetch(tb, candidate, c.Name)
+		defer closeGot()
+		for _, q := range queries {
+			want, wantErr := fetchWant(q[0], q[1])
+			got, gotErr := fetchGot(q[0], q[1])
+			if (wantErr == nil) != (gotErr == nil) {
+				tb.Fatalf("%s %s query=%v: classic error=%v candidate error=%v", candidate.kind, stage, q, wantErr, gotErr)
 			}
-			continue
-		}
-		if diff := storageSeriesDiff(want, got); diff != "" {
-			tb.Fatalf("%s %s metric=%s query=%v: %s", candidate.kind, stage, c.Name, q, diff)
+			if wantErr != nil {
+				// Only deliberately invalid intervals may fail on both engines.
+				if q[0] <= q[1] {
+					tb.Fatalf("%s query=%v: classic=%v candidate=%v", stage, q, wantErr, gotErr)
+				}
+				continue
+			}
+			if diff := storageSeriesDiff(want, got); diff != "" {
+				tb.Fatalf("%s %s metric=%s query=%v: %s", candidate.kind, stage, c.Name, q, diff)
+			}
 		}
 	}
+	compareWindows()
 	m, err := candidate.metadata(c.Name)
 	storageMust(tb, err)
 	if m.Name != c.Name || m.AggregationMethod != c.AggregationMethod || m.XFilesFactor != c.XFilesFactor || !whisper.NewRetentionsNoPointer(m.Retentions).Equal(whisper.NewRetentionsNoPointer(c.Retentions)) {
@@ -307,7 +335,9 @@ func storagePoints(start, count, step int) []whisper.TimeSeriesPoint {
 // Test cases share these immutable traces. Each update clones its input.
 var storageTraces = sync.OnceValue(func() []storageTrace {
 	dense := storagePoints(storageEpoch-180, 180, 1)
-	ordered := storageTrace{name: "ordered", retentions: "1s:5m,10s:1h,60s:6h"}
+	// Keep the full 180s primary trace and both rollups while limiting the
+	// empty slots read by the retention-boundary queries after each write.
+	ordered := storageTrace{name: "ordered", retentions: "1s:4m,10s:10m,60s:20m"}
 	for i := 0; i < len(dense); i += 30 {
 		ordered.writes = append(ordered.writes, storageWrite{points: dense[i : i+30]})
 	}

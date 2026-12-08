@@ -19,6 +19,7 @@ import (
 // must not stop every writer behind one warm-first queue reader. Reproduce the
 // contention after replacing a fixed persister and retiring restart ordering.
 func TestAutoUpdateReloadRestartEndContendedShard(t *testing.T) {
+	t.Parallel()
 	core := cache.New()
 	defer core.Stop()
 	core.SetMaxSize(0)
@@ -170,6 +171,7 @@ func (s *autoReloadStore) UpdateBatch(_ context.Context, updates []store.MetricU
 // against the same restart CPU budget. Keep queue supply unlimited here so a
 // shortfall can only come from admission, not eligibility or storage latency.
 func TestAutoUpdateLiveReload(t *testing.T) {
+	t.Parallel()
 	// Preserve CPU per simulated second and admission ratios with fewer writes.
 	const scale = 10
 	for _, tc := range []struct {
@@ -283,6 +285,7 @@ func TestAutoUpdateLiveReload(t *testing.T) {
 // The same persister must keep its automatic admission when the shared budget
 // ends, including when that persister replaced a fixed-rate one during restart.
 func TestAutoUpdateReloadThroughRestartEnd(t *testing.T) {
+	t.Parallel()
 	// Keep the high-rate token path (>1000/s), worker counts and all ratios.
 	const scale = 10
 	for _, tc := range []struct{ initial, workers int }{{50000 / scale, 1}, {50000 / scale, 96}, {-1, 1}, {-1, 96}} {

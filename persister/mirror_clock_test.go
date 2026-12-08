@@ -16,9 +16,7 @@ import (
 // its input windows. The shared result must reflect the actual source write,
 // including a point that moves into or out of the finest archive.
 func TestMirrorArchiveCorrectionsAcrossSourceClockBoundary(t *testing.T) {
-	if isolatedStorageTest(t) {
-		return
-	}
+	t.Parallel()
 	for _, compressed := range []bool{false, true} {
 		for _, rollup := range []bool{false, true} {
 			for _, tc := range []struct {
@@ -33,11 +31,11 @@ func TestMirrorArchiveCorrectionsAcrossSourceClockBoundary(t *testing.T) {
 				{"future-rejected-backward", -1, 0},
 			} {
 				t.Run(fmt.Sprintf("compressed=%t/rollup=%t/%s", compressed, rollup, tc.name), func(t *testing.T) {
+					parallelStorageCase(t)
 					now := time.Unix(time.Now().Unix()/60*60, 0)
 					base := now.Unix()
-					previous := whisper.Now
 					armed, calls := false, 0
-					whisper.Now = func() time.Time {
+					clock := func() time.Time {
 						if armed {
 							calls++
 							if calls == 2 {
@@ -46,10 +44,10 @@ func TestMirrorArchiveCorrectionsAcrossSourceClockBoundary(t *testing.T) {
 						}
 						return now
 					}
-					defer func() { whisper.Now = previous }()
 					root := t.TempDir()
 					cache := &fakeCache{}
 					p := newOOOTestPersister(t, filepath.Join(root, "original"), cache)
+					p.whisperNow = clock
 					p.outOfOrder.ticker.Stop()
 					p.outOfOrder.ticker = nil
 					p.SetCompressed(compressed)

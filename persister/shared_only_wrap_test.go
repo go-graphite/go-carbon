@@ -16,32 +16,29 @@ import (
 // Qualify ongoing shared-only writes after reclamation, including the source's
 // buffered rollups and late duplicate behavior across circular retention wraps.
 func TestSharedOnlyRetentionWrapVisibleRollups(t *testing.T) {
-	sharedOnlyRetentionWrap(t, "1s:20s,5s:1m,30s:10m")
+	sharedOnlyRetentionWrap(t, "1s:20s,5s:1m,30s:10m", 24)
 }
 
 func TestSharedOnlySingleRetentionWrap(t *testing.T) {
-	sharedOnlyRetentionWrap(t, "1s:20s")
+	sharedOnlyRetentionWrap(t, "1s:20s", 15)
 }
 
-func sharedOnlyRetentionWrap(t *testing.T, retentionDefs string) {
-	if isolatedStorageTest(t) {
-		return
-	}
-	now := time.Unix(1792432631, 0)
-	previous := whisper.Now
-	whisper.Now = func() time.Time { return now }
-	defer func() { whisper.Now = previous }()
+func sharedOnlyRetentionWrap(t *testing.T, retentionDefs string, rounds int) {
+	t.Parallel()
 	for _, method := range []whisper.AggregationMethod{whisper.Average, whisper.Sum, whisper.First, whisper.Last, whisper.Min, whisper.Max} {
 		for _, xff := range []float32{0, .5, 1} {
 			t.Run(fmt.Sprintf("%s/xff%g", method, xff), func(t *testing.T) {
+				parallelStorageCase(t)
 				base := int64(1792432631)
-				now = time.Unix(base+2, 0)
+				now := time.Unix(base+2, 0)
+				clock := func() time.Time { return now }
 				root := t.TempDir()
 				cache, referenceCache := &fakeCache{}, &fakeCache{}
 				p := newOOOTestPersister(t, filepath.Join(root, "original"), cache)
 				reference := newOOOTestPersister(t, filepath.Join(root, "reference"), referenceCache)
 				p.SetFLock(true)
 				for _, writer := range []*Whisper{p, reference} {
+					writer.whisperNow = clock
 					writer.schemas[0].Retentions = whisper.MustParseRetentionDefs(retentionDefs)
 					writer.aggregation.Default.aggregationMethod = method
 					writer.aggregation.Default.xFilesFactor = float64(xff)
@@ -57,7 +54,7 @@ func sharedOnlyRetentionWrap(t *testing.T, retentionDefs string) {
 				p.store(metric)
 				reference.store(metric)
 				destination := filepath.Join(root, "exact")
-				db, err := openTestStore(t, destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath, Now: func() time.Time { return now }}))
+				db, err := openTestStore(t, destination, withStageIngest(store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: p.rootPath, Now: clock}))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -69,8 +66,9 @@ func sharedOnlyRetentionWrap(t *testing.T, retentionDefs string) {
 				if _, err := p.ConvertFile(context.Background(), metric); err != nil {
 					t.Fatal(err)
 				}
-				// Cover multiple 20s wraps and expire the oldest 5s rollups.
-				for seq := 0; seq < 24; seq++ {
+				// Both traces span multiple 20s wraps. The longer trace
+				// also expires the oldest 5s rollups.
+				for seq := range rounds {
 					stamp := base + int64(3*(seq+1))
 					now = time.Unix(stamp+2, 0)
 					for _, age := range []int64{3, 2, 1} {
@@ -83,7 +81,7 @@ func sharedOnlyRetentionWrap(t *testing.T, retentionDefs string) {
 					p.store(metric)
 					reference.store(metric)
 					now = time.Unix(stamp+3, 0)
-					w, err := whisper.OpenWithOptions(filepath.Join(reference.rootPath, "edge.wsp"), &whisper.Options{OutOfOrder: true})
+					w, err := whisper.OpenWithOptions(filepath.Join(reference.rootPath, "edge.wsp"), &whisper.Options{OutOfOrder: true, Now: clock})
 					if err != nil {
 						t.Fatal(err)
 					}

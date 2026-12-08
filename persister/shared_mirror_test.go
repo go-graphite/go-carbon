@@ -159,20 +159,18 @@ func TestMirrorFailureRepairSurvivesPersisterReplacement(t *testing.T) {
 }
 
 func TestMirrorKeepsRollbackCurrent(t *testing.T) {
-	if isolatedStorageTest(t) {
-		return
-	}
+	t.Parallel()
 	now := time.Unix(time.Now().Unix()/60*60, 0)
-	previous := whisper.Now
-	whisper.Now = func() time.Time { return now }
-	defer func() { whisper.Now = previous }()
+	clock := func() time.Time { return now }
 	ctx := context.Background()
 	for _, method := range []whisper.AggregationMethod{whisper.Average, whisper.Sum, whisper.First, whisper.Last, whisper.Min, whisper.Max} {
 		for _, xff := range []float32{0, 0.5, 1} {
 			t.Run(method.String()+"/"+fmtFloat(xff), func(t *testing.T) {
+				parallelStorageCase(t)
 				root := t.TempDir()
 				cache := &fakeCache{}
 				p := newOOOTestPersister(t, filepath.Join(root, "original"), cache)
+				p.whisperNow = clock
 				p.schemas[0].Retentions = whisper.MustParseRetentionDefs("1s:2m,5s:10m,60s:1h")
 				p.aggregation.Default.aggregationMethod = method
 				p.aggregation.Default.xFilesFactor = float64(xff)
@@ -254,7 +252,7 @@ func TestMirrorKeepsRollbackCurrent(t *testing.T) {
 				p.SetMetricStore(nil)
 				cache.add(metric, now.Unix()-68, 333.5)
 				p.store(metric)
-				w, err := whisper.Open(path)
+				w, err := whisper.OpenWithOptions(path, &whisper.Options{Now: clock})
 				if err != nil {
 					t.Fatal(err)
 				}

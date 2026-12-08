@@ -16,18 +16,20 @@ import (
 )
 
 func TestMirrorOOOCompactionWindows(t *testing.T) {
-	if isolatedStorageTest(t) {
-		return
-	}
+	t.Parallel()
 	for _, expired := range []bool{false, true} {
 		name := "live"
 		if expired {
 			name = "expired"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			for _, method := range []whisper.AggregationMethod{whisper.Average, whisper.Sum, whisper.First, whisper.Last, whisper.Min, whisper.Max} {
 				for _, xff := range []float32{0, 0.5, 1} {
-					t.Run(method.String()+"/"+fmtFloat(xff), func(t *testing.T) { testMirrorOOOCompactionWindows(t, method, xff, expired) })
+					t.Run(method.String()+"/"+fmtFloat(xff), func(t *testing.T) {
+						parallelStorageCase(t)
+						testMirrorOOOCompactionWindows(t, method, xff, expired)
+					})
 				}
 			}
 		})
@@ -43,11 +45,9 @@ func testMirrorOOOCompactionWindows(t *testing.T, method whisper.AggregationMeth
 		t.Fatal(err)
 	}
 	now := time.Unix(time.Now().Unix()/4096*4096, 0)
-	previousNow := whisper.Now
-	whisper.Now = func() time.Time { return now }
-	defer func() { whisper.Now = previousNow }()
+	clock := func() time.Time { return now }
 	retentions := whisper.MustParseRetentionDefs("1s:65536s,256s:262144s,4096s:1048576s")
-	w, err := whisper.CreateWithOptions(path, retentions, method, xff, &whisper.Options{Compressed: true, FLock: true, OutOfOrder: true, PointsPerBlock: 64})
+	w, err := whisper.CreateWithOptions(path, retentions, method, xff, &whisper.Options{Compressed: true, FLock: true, OutOfOrder: true, PointsPerBlock: 64, Now: clock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func testMirrorOOOCompactionWindows(t *testing.T, method whisper.AggregationMeth
 		t.Fatal(err)
 	}
 	dir := filepath.Join(root, "exact")
-	opts := store.Options{ExactBlocks: true, Now: whisper.Now, CacheSize: 8 << 20, MemTableSize: 1 << 20}
+	opts := store.Options{ExactBlocks: true, Now: clock, CacheSize: 8 << 20, MemTableSize: 1 << 20}
 	db, err := openTestStore(t, dir, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -90,6 +90,7 @@ func testMirrorOOOCompactionWindows(t *testing.T, method whisper.AggregationMeth
 	}
 	cache := &fakeCache{}
 	p := newOOOTestPersister(t, original, cache)
+	p.whisperNow = clock
 	p.schemas[0].Retentions = retentions
 	p.aggregation.Default.aggregationMethod = method
 	p.aggregation.Default.xFilesFactor = float64(xff)

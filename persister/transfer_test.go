@@ -57,6 +57,8 @@ func (s *transferFallbackStore) UpdateMany(context.Context, string, []points.Poi
 	return nil
 }
 func TestTransferFlushFallbackOwnershipAndAccounting(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
 	for _, failure := range []error{context.Canceled, context.DeadlineExceeded, errors.New("disk failure"), errors.Join(context.Canceled, errors.New("disk failure"))} {
 		for failAt := 0; failAt <= 8; failAt++ {
 			t.Run(fmt.Sprintf("%v/%d", failure, failAt), func(t *testing.T) {
@@ -64,7 +66,7 @@ func TestTransferFlushFallbackOwnershipAndAccounting(t *testing.T) {
 				wrapped := &transferFallbackStore{transferBatchStore: transferBatchStore{failedSharedStore{&calls, store.ErrFormat}}, failAt: failAt, failure: failure}
 				names := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
 				confirmed, requeued := map[string]int{}, map[string]int{}
-				p := NewWhisper(t.TempDir(), nil, NewWhisperAggregation(), nil, func(name string) (*points.Points, bool) { return points.OnePoint(name, 1, 100), true }, func(v *points.Points) { confirmed[v.Metric]++ }, nil)
+				p := NewWhisper(root, nil, NewWhisperAggregation(), nil, func(name string) (*points.Points, bool) { return points.OnePoint(name, 1, 100), true }, func(v *points.Points) { confirmed[v.Metric]++ }, nil)
 				p.SetRequeue(func(v *points.Points) { requeued[v.Metric]++ })
 				p.SetMetricStore(wrapped)
 				err := p.FlushForTransfer(context.Background(), names)

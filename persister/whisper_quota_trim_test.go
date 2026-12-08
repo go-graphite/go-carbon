@@ -8,6 +8,7 @@ import (
 )
 
 func TestReadQuotaTrim(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name, body   string
 		valid        bool

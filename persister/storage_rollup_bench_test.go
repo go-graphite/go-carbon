@@ -143,8 +143,8 @@ func checkStorageLateRollupRetentionWrap(t *testing.T, kind string, method whisp
 	s := newStorageMemoryBackend(t, kind, now)
 	// Keep the same consolidation steps. Shorter rings still wrap at all
 	// three levels while every pair leaves and then fills an eight-slot gap.
-	const primarySlots, rounds = 120, 240
-	c := storageConfig("metric", "1s:2m,10s:10m,60s:30m", method, xff)
+	const primarySlots, rounds = 40, 32
+	c := storageConfig("metric", "1s:40s,10s:2m,60s:4m", method, xff)
 	for _, engine := range []*storageBackend{oracle, s} {
 		storageMust(t, engine.create(c))
 		storageMust(t, engine.update(c.Name, storagePoints(storageEpoch-primarySlots, primarySlots, 1)))

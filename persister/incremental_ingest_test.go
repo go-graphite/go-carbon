@@ -22,8 +22,9 @@ func TestIncrementalMigrationIngestsConcurrentFileStages(t *testing.T) {
 	p.SetFLock(true)
 	ctx := context.Background()
 	now := time.Now().Unix()
-	const metrics = 24
-	const workers = 6
+	// Visit all seven source directories and give workers multiple rounds.
+	const metrics = 8
+	const workers = 4
 	names := make([]string, metrics)
 	want := make(map[string]store.Snapshot, metrics)
 	var wantMu sync.Mutex
@@ -176,6 +177,7 @@ func TestIncrementalMigrationIngestsConcurrentFileStages(t *testing.T) {
 }
 
 func TestIncrementalConversionDefersOnlyItsOwnWriteouts(t *testing.T) {
+	t.Parallel()
 	p, cache, db, _ := incrementalPersisterFixture(t)
 	defer db.Close()
 	ctx := context.Background()

@@ -274,6 +274,7 @@ func TestIncrementalMigrationCrashBoundariesResumeWithoutReimport(t *testing.T) 
 }
 
 func TestIncrementalMigrationKeepsLegacyWritesUntilPublication(t *testing.T) {
+	t.Parallel()
 	p, cache, db, _ := incrementalPersisterFixture(t)
 	defer db.Close()
 	now := time.Now().Unix()
@@ -379,6 +380,7 @@ func TestIncrementalMigrationWritesAfterReclamationMatchCWhisper(t *testing.T) {
 }
 
 func TestIncrementalPublicationWaitsForOriginalReadersAndCanCancel(t *testing.T) {
+	t.Parallel()
 	p, _, db, _ := incrementalPersisterFixture(t)
 	defer db.Close()
 	release := db.OriginalReadGuard("metric")
@@ -438,9 +440,6 @@ func TestIncrementalMigrationRecoversAfterAbruptProcessExit(t *testing.T) {
 	for _, boundary := range []string{"staged", "owned", "unlink-0", "unlink-1", "unlink-2", "unlink-3", "directory-synced"} {
 		t.Run(boundary, func(t *testing.T) {
 			t.Parallel()
-			processes := storageClockProcesses()
-			processes <- struct{}{}
-			defer func() { <-processes }()
 			root := t.TempDir()
 			p, _ := incrementalTestSource(t, root)
 			destination := filepath.Join(root, "exact")
@@ -451,7 +450,10 @@ func TestIncrementalMigrationRecoversAfterAbruptProcessExit(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestIncrementalMigrationAbruptExitHelper$", "-test.count=1")
 			cmd.Env = append(os.Environ(), "GO_CARBON_INCREMENTAL_CRASH_ORIGINAL="+p.rootPath,
 				"GO_CARBON_INCREMENTAL_CRASH_DESTINATION="+destination, "GO_CARBON_INCREMENTAL_CRASH_BOUNDARY="+boundary)
+			processes := storageClockProcesses()
+			processes <- struct{}{}
 			output, err := cmd.CombinedOutput()
+			<-processes
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.ExitCode() != 79 {
 				t.Fatalf("unexpected child result: %v\n%s", err, output)
@@ -485,6 +487,7 @@ func TestIncrementalMigrationRecoversAfterAbruptProcessExit(t *testing.T) {
 }
 
 func TestIncrementalCleanupResumesWhenEmptyParentWasReaped(t *testing.T) {
+	t.Parallel()
 	p, cache, db, _ := incrementalPersisterFixture(t)
 	defer db.Close()
 	p.SetMetricStore(nil) // Existing source created before incremental activation.
@@ -515,6 +518,7 @@ func TestIncrementalCleanupResumesWhenEmptyParentWasReaped(t *testing.T) {
 }
 
 func TestIncrementalUnlinkFailureKeepsSharedOwnerAndPendingCleanup(t *testing.T) {
+	t.Parallel()
 	p, _, db, _ := incrementalPersisterFixture(t)
 	defer db.Close()
 	ctx := context.Background()
@@ -569,6 +573,7 @@ func withStageIngest(o store.Options) store.Options {
 }
 
 func TestIncrementalConversionSkipsMetricAlreadyConverting(t *testing.T) {
+	t.Parallel()
 	p, _, db, _ := incrementalPersisterFixture(t)
 	defer db.Close()
 	ctx := context.Background()
@@ -591,6 +596,7 @@ func TestIncrementalConversionSkipsMetricAlreadyConverting(t *testing.T) {
 // import whose original was removed before publication must not block a new
 // metric of that name, and converted metrics keep receiving writes.
 func TestIncrementalMigrationCompleteRoutesWritesToStore(t *testing.T) {
+	t.Parallel()
 	p, cache, db, _ := incrementalPersisterFixture(t)
 	defer db.Close()
 	ctx := context.Background()
