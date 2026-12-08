@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -41,46 +42,48 @@ func fixedRestartFixture(t *testing.T) (*restartCatalogWatch, syncOptions, syncR
 
 func TestReadyFixedRestartReusesCatalog(t *testing.T) {
 	t.Parallel()
-	f, o, r := fixedRestartFixture(t)
-	clock := syncTestNow - 7200
-	wall := time.Now()
-	o.now = func() time.Time { return time.Unix(clock, 0).Add(time.Since(wall)) }
-	r.period[0].Until = syncTestNow - 10800
-	err := runSyncReady(context.Background(), &o, r, f, func() error {
-		if err := runSync(context.Background(), o, f); err != nil {
-			return err
-		}
-		f.disallowList = true
-		clock = syncTestNow
-		f.starts[syncT]++
-		// A donor can gain a previously absent explicit name. Old source masks
-		// must not hide its points in the restart window.
-		f.put(syncD1, "new.during.restart", []syncArchive{{Step: 3600, Points: 240}})
-		for ts := range f.store(syncD1).points["new.during.restart"][3600] {
-			if ts < clock-7200 || ts >= clock+1 {
-				delete(f.store(syncD1).points["new.during.restart"][3600], ts)
+	synctest.Test(t, func(t *testing.T) {
+		f, o, r := fixedRestartFixture(t)
+		clock := syncTestNow - 7200
+		wall := time.Now()
+		o.now = func() time.Time { return time.Unix(clock, 0).Add(time.Since(wall)) }
+		r.period[0].Until = syncTestNow - 10800
+		err := runSyncReady(context.Background(), &o, r, f, func() error {
+			if err := runSync(context.Background(), o, f); err != nil {
+				return err
 			}
+			f.disallowList = true
+			clock = syncTestNow
+			f.starts[syncT]++
+			// A donor can gain a previously absent explicit name. Old source masks
+			// must not hide its points in the restart window.
+			f.put(syncD1, "new.during.restart", []syncArchive{{Step: 3600, Points: 240}})
+			for ts := range f.store(syncD1).points["new.during.restart"][3600] {
+				if ts < clock-7200 || ts >= clock+1 {
+					delete(f.store(syncD1).points["new.during.restart"][3600], ts)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		return nil
+		paths, err := filepath.Glob(filepath.Join(o.state, "ready-recovery-*", "union.tsv"))
+		if err != nil || len(paths) != 1 {
+			t.Fatalf("recovery catalogs: %v %v", paths, err)
+		}
+		a, err := os.Stat(filepath.Join(o.state, "union.tsv"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.Stat(paths[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(a, b) {
+			t.Fatal("catalog bytes copied instead of reused")
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	paths, err := filepath.Glob(filepath.Join(o.state, "ready-recovery-*", "union.tsv"))
-	if err != nil || len(paths) != 1 {
-		t.Fatalf("recovery catalogs: %v %v", paths, err)
-	}
-	a, err := os.Stat(filepath.Join(o.state, "union.tsv"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.Stat(paths[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !os.SameFile(a, b) {
-		t.Fatal("catalog bytes copied instead of reused")
-	}
 }
 
 func TestReadyRestartCatalogRejectsUnprovenState(t *testing.T) {
@@ -174,54 +177,57 @@ func TestReadyFixedRestartMidVerify(t *testing.T) {
 	t.Parallel()
 	for _, restartAgain := range []bool{false, true} {
 		t.Run(map[bool]string{false: "same-process", true: "another-store-restart"}[restartAgain], func(t *testing.T) {
-			f, o, r := fixedRestartFixture(t)
-			o.batch, o.streams, o.verifyStreams = 10, 1, 1
-			clock := syncTestNow - 7200
-			wall := time.Now()
-			o.now = func() time.Time { return time.Unix(clock, 0).Add(time.Since(wall)) }
-			r.period[0].Until = syncTestNow - 10800
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			b := &fixedRecoveryDigestWatch{recoveryDigestWatch: &recoveryDigestWatch{readyFixture: f.readyFixture, cancel: cancel}}
-			err := runSyncReady(ctx, &o, r, b, func() error {
-				if err := runSync(ctx, o, b); err != nil {
-					return err
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f, o, r := fixedRestartFixture(t)
+				o.batch, o.streams, o.verifyStreams = 10, 1, 1
+				clock := syncTestNow - 7200
+				wall := time.Now()
+				o.now = func() time.Time { return time.Unix(clock, 0).Add(time.Since(wall)) }
+				r.period[0].Until = syncTestNow - 10800
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				b := &fixedRecoveryDigestWatch{recoveryDigestWatch: &recoveryDigestWatch{readyFixture: f.readyFixture, cancel: cancel}}
+				err := runSyncReady(ctx, &o, r, b, func() error {
+					if err := runSync(ctx, o, b); err != nil {
+						return err
+					}
+					clock = syncTestNow
+					f.starts[syncT]++
+					b.armed, b.disallowList = true, true
+					return nil
+				})
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("interruption: %v", err)
 				}
-				clock = syncTestNow
-				f.starts[syncT]++
-				b.armed, b.disallowList = true, true
-				return nil
-			})
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("interruption: %v", err)
-			}
-			if len(b.names) != 10 {
-				t.Fatalf("verified prefix = %v", b.names)
-			}
-			prefix := append([]string(nil), b.names...)
-			b.names, b.calls, b.cancel = nil, 0, nil
-			clock += 60
-			if restartAgain {
-				clock += 3600
-				f.starts[syncT]++
-			}
-			if err := runSyncReady(context.Background(), &o, r, b, func() error { return errors.New("reentered initial copy") }); err != nil {
-				t.Fatal(err)
-			}
-			want := 91
-			if restartAgain {
-				want += 101
-			}
-			if len(b.names) != want {
-				t.Fatalf("got %d gap comparisons, want %d", len(b.names), want)
-			}
-			for _, n := range b.names[:91] {
-				for _, done := range prefix {
-					if n == done {
-						t.Fatalf("repeated verified prefix %s", n)
+				if len(b.names) != 10 {
+					t.Fatalf("verified prefix = %v", b.names)
+				}
+				prefix := append([]string(nil), b.names...)
+				b.names, b.calls, b.cancel = nil, 0, nil
+				clock += 60
+				if restartAgain {
+					clock += 3600
+					f.starts[syncT]++
+				}
+				if err := runSyncReady(context.Background(), &o, r, b, func() error { return errors.New("reentered initial copy") }); err != nil {
+					t.Fatal(err)
+				}
+				want := 91
+				if restartAgain {
+					want += 101
+				}
+				if len(b.names) != want {
+					t.Fatalf("got %d gap comparisons, want %d", len(b.names), want)
+				}
+				for _, n := range b.names[:91] {
+					for _, done := range prefix {
+						if n == done {
+							t.Fatalf("repeated verified prefix %s", n)
+						}
 					}
 				}
-			}
+			})
 		})
 	}
 }

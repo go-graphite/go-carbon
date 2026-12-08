@@ -22,6 +22,7 @@ func TestSyncWindowSelectionCapacityDifferential(t *testing.T) {
 	t.Parallel()
 	for _, advertised := range []int{0, 1, 2, 8, 16, 1000} {
 		t.Run(fmt.Sprint(advertised), func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			source := nativeControllerStore(t)

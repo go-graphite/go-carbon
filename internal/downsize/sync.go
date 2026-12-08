@@ -377,6 +377,7 @@ type syncer struct {
 	frontier             *syncFrontier
 	windowRetryCopyError error // selection waits must not hide rejected repairs
 	legacyCopyReceipts   bool  // keep the selection and transport of old window campaigns
+	fullVerifyBudget     int64 // optional working-set budget for full-history fallback
 	verificationBase     int   // append fresh rounds after a terminal residual verdict
 	o                    syncOptions
 	b                    syncBackend

@@ -25,6 +25,7 @@ func TestReadyStandaloneMatchesIndependentProof(t *testing.T) {
 		{name: "residual", dirty: true, noCopy: true, verdict: "NOT_READY"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			type outcome struct {
 				report             readyReport
 				residual, receipts []byte

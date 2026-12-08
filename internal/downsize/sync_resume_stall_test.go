@@ -51,9 +51,11 @@ func (b *resumeParallelBackend) Digest(ctx context.Context, store string, names 
 }
 
 func TestSyncLegacyResumeParallelAndStuckRead(t *testing.T) {
+	t.Parallel()
 	for _, round := range []int{2, 4} {
 		for _, verifyStreams := range []int{0, 2} {
 			t.Run(fmt.Sprintf("round%d/verify%d", round, verifyStreams), func(t *testing.T) {
+				t.Parallel()
 				s, j := phaseResumeFixture(t)
 				s.o.streams, s.o.verifyStreams, s.o.batch = 3, verifyStreams, 1
 				s.o.rescanAll, s.o.maxRounds = false, 0
@@ -132,8 +134,10 @@ func TestSyncLegacyResumeParallelAndStuckRead(t *testing.T) {
 }
 
 func TestSyncReadOperationBoundsRestartRetries(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"stuck_headers", "stuck_body", "restart"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			var calls atomic.Int64
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)

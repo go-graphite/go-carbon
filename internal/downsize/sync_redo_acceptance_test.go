@@ -137,6 +137,7 @@ func TestRedoAcceptanceDurablePhaseBoundaries(t *testing.T) {
 	t.Parallel()
 	for _, stage := range []string{"before_discovery", "discovery_committed", "copy_committed", "verify_batch_committed"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			f, o := newRedoHarness(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()

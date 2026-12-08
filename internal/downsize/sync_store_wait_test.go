@@ -19,7 +19,7 @@ func TestSyncWindowUnavailableRangeDrainsHealthyWork(t *testing.T) {
 	b := newSyncLiveBackend(syncLiveOptions{})
 	unavailable := &apiError{503, "stopping"}
 	var healthy atomic.Int64
-	err := runSyncWindowRanges(t.Context(), 5*int(nativeRangeNames), 1, func(ctx context.Context, start, end int) error {
+	err := runSyncWindowRanges(t.Context(), 5*int(nativeRangeNames), 1, int(nativeRangeNames), func(ctx context.Context, start, end int) error {
 		// A nested split uses the same outer retry owner. It must release this
 		// worker on unavailability rather than wait before the next healthy range.
 		if start == 0 {
@@ -45,7 +45,7 @@ func TestSyncWindowFatalRangeStillCancels(t *testing.T) {
 	t.Parallel()
 	fatal := errors.New("receipt identity mismatch")
 	calls := 0
-	err := runSyncWindowRanges(t.Context(), 5*int(nativeRangeNames), 1, func(context.Context, int, int) error { calls++; return fatal })
+	err := runSyncWindowRanges(t.Context(), 5*int(nativeRangeNames), 1, int(nativeRangeNames), func(context.Context, int, int) error { calls++; return fatal })
 	if !errors.Is(err, fatal) || calls != 1 {
 		t.Fatal(calls, err)
 	}

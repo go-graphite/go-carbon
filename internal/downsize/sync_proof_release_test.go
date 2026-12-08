@@ -50,6 +50,7 @@ func seedProofCloseoutCatalog(t *testing.T, o syncOptions, names string) {
 	}
 }
 func TestProofCloseoutAllHoldersInterruptedResume(t *testing.T) {
+	t.Parallel()
 	o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: t.TempDir()}
 	seedProofCloseoutCatalog(t, o, "a\t3\t1\nb\t3\t1\n")
 	child := o
@@ -145,6 +146,7 @@ func TestProofResetDryRunAndApply(t *testing.T) {
 }
 
 func TestProofCloseoutDoesNotResealChangedFrontier(t *testing.T) {
+	t.Parallel()
 	f, o, r := redoReadyFixture(t)
 	ctx := t.Context()
 	if err := runSyncReady(ctx, &o, r, f, func() error { return runSync(ctx, o, f) }); err != nil {

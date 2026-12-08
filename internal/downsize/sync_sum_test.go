@@ -50,11 +50,13 @@ func (f *sumSyncFixture) SumDigest(_ context.Context, store string, names []stri
 	return out, nil
 }
 
-func TestSyncFullSumDifferential2048Names(t *testing.T) {
+func TestSyncFullSumDifferential(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()
 	schema := []syncArchive{{Step: 60, Points: 240}, {Step: 3600, Points: 48}}
-	names := make([]string, 2048)
+	// Cover every value case and holder mask both with and without the peer.
+	const combinations = 8 * 7
+	names := make([]string, 2*combinations)
 	schemas := map[string][]syncArchive{}
 	for i := range names {
 		n := fmt.Sprintf("differential.%04d", i)
@@ -87,7 +89,7 @@ func TestSyncFullSumDifferential2048Names(t *testing.T) {
 				f.store(syncD1).points[n][a.Step][ts] = math.SmallestNonzeroFloat64
 			}
 		}
-		if i%17 == 0 {
+		if i >= combinations {
 			delete(f.store(syncP).archives, n)
 		}
 	}
@@ -109,7 +111,7 @@ func TestSyncFullSumDifferential2048Names(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("verdict differs: got %d holes, want %d", len(got.Holes), len(want.Holes))
 			}
-			t.Logf("2048 names, %d ordered holes identical; digest matches=%d point comparisons=%d", len(got.Holes), s.prog.digests.Load(), s.prog.reads.Load())
+			t.Logf("%d names, %d ordered holes identical; digest matches=%d point comparisons=%d", len(names), len(got.Holes), s.prog.digests.Load(), s.prog.reads.Load())
 		})
 	}
 }

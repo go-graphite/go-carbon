@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,23 +57,31 @@ func (f *fakeSync) store(origin string) *fakeSyncStore {
 	return s
 }
 
+var fakeArchiveTemplates sync.Map // syncArchive -> immutable map[int64]float64
+
+func fakeArchiveTemplate(a syncArchive) map[int64]float64 {
+	if cached, ok := fakeArchiveTemplates.Load(a); ok {
+		return cached.(map[int64]float64)
+	}
+	from, until := syncWindow(syncTestNow, a, 0)
+	pts := make(map[int64]float64, (until-from)/a.Step+2)
+	for ts := from - a.Step; ts < until+a.Step; ts += a.Step {
+		pts[ts] = float64(ts % 997)
+	}
+	cached, _ := fakeArchiveTemplates.LoadOrStore(a, pts)
+	return cached.(map[int64]float64)
+}
+
 // put writes a full series for name on store: every step of every archive
 // over its window, except timestamps in skip (holes).
 func (f *fakeSync) put(origin, name string, schema []syncArchive, skip ...int64) {
 	s := f.store(origin)
 	s.archives[name] = schema
 	s.points[name] = map[int64]map[int64]float64{}
-	gaps := map[int64]bool{}
-	for _, ts := range skip {
-		gaps[ts] = true
-	}
 	for _, a := range schema {
-		from, until := syncWindow(syncTestNow, a, 0)
-		pts := make(map[int64]float64, (until-from)/a.Step+2)
-		for ts := from - a.Step; ts < until+a.Step; ts += a.Step {
-			if !gaps[ts] {
-				pts[ts] = float64(ts % 997)
-			}
+		pts := maps.Clone(fakeArchiveTemplate(a))
+		for _, ts := range skip {
+			delete(pts, ts)
 		}
 		s.points[name][a.Step] = pts
 	}
@@ -173,7 +183,7 @@ func (f *fakeSync) Digest(_ context.Context, store string, names []string, from,
 					ts = append(ts, t)
 				}
 			}
-			sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
+			slices.Sort(ts)
 			hash := uint64(14695981039346656037)
 			for _, t := range ts {
 				hash = (hash ^ uint64(t)) * 1099511628211

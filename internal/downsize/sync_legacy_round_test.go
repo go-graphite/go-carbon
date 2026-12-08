@@ -43,9 +43,11 @@ func (b *legacyRoundBackend) Proofs(c context.Context, h string, n []string) ([]
 }
 
 func TestSyncLegacyEnteredRoundAdoption(t *testing.T) {
+	t.Parallel()
 	for _, round := range []int{1, 2, 4} {
 		for _, upgraded := range []bool{false, true} {
 			t.Run(fmt.Sprintf("round%d/upgraded=%v", round, upgraded), func(t *testing.T) {
+				t.Parallel()
 				s, j := phaseResumeFixture(t)
 				s.o.rescanAll = false
 				s.o.maxRounds = 0
@@ -212,6 +214,7 @@ func TestSyncLegacyEnteredRoundAdoption(t *testing.T) {
 }
 
 func TestSyncLegacyRoundAdoptionBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"legacy", "modern", "sparse", "rescan", "ready", "window"} {
 		t.Run(mode, func(t *testing.T) {
 			s, j := phaseResumeFixture(t)
@@ -270,6 +273,7 @@ func TestSyncLegacyRoundAdoptionBoundaries(t *testing.T) {
 // The near-complete round-1 shape is deliberately larger than a worker wave:
 // 1725/1788 models 172.5M/178.8M without reading any of its completed prefix.
 func TestSyncLegacyRoundOneNearComplete(t *testing.T) {
+	t.Parallel()
 	s, j := phaseResumeFixture(t)
 	s.o.rescanAll = false
 	s.o.sourceScope = true

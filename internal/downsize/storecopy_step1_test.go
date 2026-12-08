@@ -276,6 +276,7 @@ func idleOptions(root string) options {
 }
 
 func TestTransferIdleTimeoutRetriesSingleNameAndSplitsBatches(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	names := []string{"idle.00", "idle.01", "idle.02", "idle.03", "idle.04", "idle.05"}
 	var hungSingle, hungBatch atomic.Bool
@@ -329,6 +330,7 @@ func TestTransferIdleTimeoutRetriesSingleNameAndSplitsBatches(t *testing.T) {
 }
 
 func TestTransferIdleTimeoutAbortsLoudlyAndKeepsJournal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	names := []string{"stuck.00", "stuck.01", "stuck.02", "stuck.03"}
 	var stuck atomic.Bool
@@ -368,6 +370,7 @@ func TestTransferIdleTimeoutAbortsLoudlyAndKeepsJournal(t *testing.T) {
 // A native-deferred child records a bulk intent before its pull. An idle pull
 // leaves that intent uncertain, so it is never retried or imported twice.
 func TestTransferIdleTimeoutKeepsNativeChildFailClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	source, target := nativeControllerStore(t), nativeControllerStore(t)
 	names := []string{"child.00", "child.01", "child.02"}

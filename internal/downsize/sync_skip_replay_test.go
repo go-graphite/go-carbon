@@ -42,6 +42,7 @@ func (b *skipReplayBackend) Digest(ctx context.Context, store string, names []st
 }
 
 func TestSyncResumeSkipCompletedReplay(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		round, limit   int
@@ -57,6 +58,7 @@ func TestSyncResumeSkipCompletedReplay(t *testing.T) {
 		{name: "fill-at-limit", round: 2, fill: true, replay: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			s, j := phaseResumeFixture(t)
 			s.o.rescanAll, s.o.maxRounds, s.o.noCopy = tc.rescan, tc.limit, false
 			f, _ := frontierFixture(t)

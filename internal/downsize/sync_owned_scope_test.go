@@ -30,6 +30,7 @@ func ownedTestRing(t *testing.T, state string) (string, func(string) bool) {
 // Compare with the former broad scope: every owned series must end with the
 // same points; non-owned series must receive neither reads nor repairs.
 func TestSyncOwnedScopeDifferential(t *testing.T) {
+	t.Parallel()
 	f, o, _ := newReadyFixture(t, 64)
 	broad := &scopeRecorder{readyFixture: f, read: map[string]bool{}}
 	gap := (syncTestNow - 2*86400) / 3600 * 3600
@@ -77,8 +78,10 @@ func TestSyncOwnedScopeDifferential(t *testing.T) {
 }
 
 func TestSyncOwnedScopeOldJournalResume(t *testing.T) {
+	t.Parallel()
 	for _, modern := range []bool{false, true} {
 		t.Run(fmt.Sprint(modern), func(t *testing.T) {
+			t.Parallel()
 			s, j := phaseResumeFixture(t)
 			s.o.rescanAll = false
 			s.o.batch = 3
@@ -197,6 +200,7 @@ func TestSyncOwnedScopeOldJournalResume(t *testing.T) {
 }
 
 func TestSyncOwnedScopeRefusesProgressRegression(t *testing.T) {
+	t.Parallel()
 	s, _ := phaseResumeFixture(t)
 	s.owner = func(string) bool { return false }
 	s.sum.Discovered = 2
@@ -215,6 +219,7 @@ func TestSyncOwnedScopeRefusesProgressRegression(t *testing.T) {
 }
 
 func TestSyncOwnedScopePartialFillKeepsCompletedImports(t *testing.T) {
+	t.Parallel()
 	s, _ := phaseResumeFixture(t)
 	s.owner = func(n string) bool { return n != "b" }
 	f := newFakeSync()
@@ -260,6 +265,7 @@ func TestSyncOwnedScopePartialFillKeepsCompletedImports(t *testing.T) {
 // The first upgrade must also survive another restart without republishing
 // the original, broader legacy catalog total.
 func TestSyncOwnedScopeNarrowedTotalSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	s, j := phaseResumeFixture(t)
 	s.sum.Discovered = 20
 	s.owner = func(string) bool { return true }
@@ -285,6 +291,7 @@ func TestSyncOwnedScopeNarrowedTotalSurvivesRestart(t *testing.T) {
 }
 
 func TestSyncOwnedScopeReadyIgnoresLegacyNonOwnedCatalog(t *testing.T) {
+	t.Parallel()
 	f, o, r := newReadyFixture(t, 20)
 	var owner func(string) bool
 	o.ring, owner = ownedTestRing(t, o.state)
@@ -337,6 +344,7 @@ func TestSyncOwnedScopeReadyIgnoresLegacyNonOwnedCatalog(t *testing.T) {
 }
 
 func TestSyncOwnedScopeSparseResumePreservesDirtyObservation(t *testing.T) {
+	t.Parallel()
 	s, j := phaseResumeFixture(t)
 	s.o.batch = 3
 	s.o.rescanAll = false
@@ -392,6 +400,7 @@ func TestSyncOwnedScopeSparseResumePreservesDirtyObservation(t *testing.T) {
 }
 
 func TestSyncOwnedScopeAmbiguousRecoveryReadsOnlyOwner(t *testing.T) {
+	t.Parallel()
 	s, _ := phaseResumeFixture(t)
 	s.owner = func(n string) bool { return (n[len(n)-1]-'0')%2 == 0 }
 	s.sum.Discovered = 20

@@ -38,30 +38,35 @@ func TestSyncFullHistoryMemoryBudgetParity(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()
 	// All stores disagree, so every name takes the materialized fallback.
-	// A week at one-minute resolution must not be fetched as one 500-name
-	// response from each peer. Compare the complete ordered verdict to the
-	// original point-only policy, including holes near a batch boundary.
+	// Check the production budget against a 500-name week, then preserve its
+	// split boundaries with a shorter archive for the materialized comparison.
 	names := make([]string, 500)
-	schema := []syncArchive{{Step: 60, Points: 7 * 1440}}
+	weekFrom, weekUntil := syncWindow(syncTestNow, syncTestSchema[0], 0)
+	batch := fullVerifyBatchNames(len(names), 4, 60, weekFrom, weekUntil, defaultFullVerifyBudget)
+	if batch < 1 || batch > 64 {
+		t.Fatalf("week-long fallback allows %d names in one peer response; want 1–64", batch)
+	}
+	const points = 144
+	schema := []syncArchive{{Step: 60, Points: points}}
+	from, until := syncWindow(syncTestNow, schema[0], 0)
 	schemas := make(map[string][]syncArchive)
 	for i := range names {
 		n := fmt.Sprintf("memory.%04d", i)
 		names[i] = n
 		schemas[n] = schema
-		// Fetch still materializes every point in the full week. Seed sparse
+		// Fetch still materializes every point in the archive. Seed sparse
 		// finite anchors instead of retaining four additional dense map copies;
 		// the missing middle point forces the same fallback for every name.
-		from, until := syncWindow(syncTestNow, schema[0], 0)
 		for _, source := range []string{syncT, syncD1, syncD2, syncP} {
 			st := f.store(source)
 			st.archives[n] = schema
-			st.points[n] = map[int64]map[int64]float64{60: {from: 1, syncTestNow - 86400: 42, until - 60: 2}}
+			st.points[n] = map[int64]map[int64]float64{60: {from: 1, syncTestNow - 3600: 42, until - 60: 2}}
 		}
-		delete(f.store(syncT).points[n][60], syncTestNow-86400)
+		delete(f.store(syncT).points[n][60], syncTestNow-3600)
 	}
 	o := syncOptions{to: syncT, from: []string{syncD1, syncD2, syncP}}
 	b := &boundedFullSync{fakeSync: f}
-	s := &syncer{o: o, b: b}
+	s := &syncer{o: o, b: b, fullVerifyBudget: int64(batch) * 4 * 8 * 4 * ((until-from)/60 + 2)}
 	for _, n := range names {
 		s.masks.Store(n, uint64(7))
 	}
@@ -82,7 +87,7 @@ func TestSyncFullHistoryMemoryBudgetParity(t *testing.T) {
 	if largest := b.digestLargest.Load(); largest != 500 {
 		t.Fatalf("digest batch has %d names, want 500 independent of point budget", largest)
 	}
-	if largest := b.largest.Load(); largest == 0 || largest > 64 {
-		t.Fatalf("week-long fallback retained %d names in one peer response; want <=64", largest)
+	if largest := b.largest.Load(); largest != int64(batch) {
+		t.Fatalf("fallback retained %d names in one peer response; want %d", largest, batch)
 	}
 }

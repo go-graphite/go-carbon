@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
@@ -42,12 +43,12 @@ func TestStorectlSignalHelperProcess(t *testing.T) {
 
 // Keep process launches outside parallel in-process journal tests: a fork can
 // briefly inherit an open flock until exec closes close-on-exec descriptors.
+// The subtests can overlap because their locks are held in separate children.
 func TestStorectlSignalStopAndResume(t *testing.T) {
 	for _, stage := range []string{"copy", "lost-ack", "verify", "backoff"} {
 		for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 			t.Run(fmt.Sprintf("%s/%s", stage, sig), func(t *testing.T) {
-				// Sibling subprocesses also own live journal locks: launch one
-				// signal/resume scenario at a time.
+				t.Parallel()
 				source, target := nativeControllerStore(t), nativeControllerStore(t)
 				// Terminal closeout uses the authenticated maintenance API.
 				secret := filepath.Join(t.TempDir(), "secret")
@@ -241,27 +242,28 @@ func TestStorectlSignalStopAndResume(t *testing.T) {
 // An unresponsive source must not consume the old 15s cleanup timeout after
 // all transfer goroutines have already joined.
 func TestNativeSourceCleanupStopBudget(t *testing.T) {
-	requested := make(chan struct{}, 1)
-	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodDelete {
-			t.Error("expected DELETE", r.Method)
+	synctest.Test(t, func(t *testing.T) {
+		requested := make(chan struct{}, 1)
+		client := &http.Client{Transport: syncInfoRoundTrip(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodDelete {
+				t.Error("expected DELETE", r.Method)
+			}
+			requested <- struct{}{}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})}
+		c := &nativeController{mover: &mover{client: client}, sessions: map[string]*nativeRemoteSession{
+			"http://source.example": {id: strings.Repeat("a", 32)},
+		}}
+		started := time.Now()
+		c.release()
+		if elapsed := time.Since(started); elapsed > 4*time.Second {
+			t.Fatal("cleanup exceeded stop budget", elapsed)
 		}
-		_, _ = io.Copy(io.Discard, r.Body)
-		requested <- struct{}{}
-		<-r.Context().Done()
-	}))
-	defer source.Close()
-	client := &http.Client{}
-	defer client.CloseIdleConnections()
-	c := &nativeController{mover: &mover{client: client}, sessions: map[string]*nativeRemoteSession{source.URL: {id: strings.Repeat("a", 32)}}}
-	started := time.Now()
-	c.release()
-	if elapsed := time.Since(started); elapsed > 4*time.Second {
-		t.Fatal("cleanup exceeded stop budget", elapsed)
-	}
-	select {
-	case <-requested:
-	default:
-		t.Fatal("source release not attempted")
-	}
+		select {
+		case <-requested:
+		default:
+			t.Fatal("source release not attempted")
+		}
+	})
 }

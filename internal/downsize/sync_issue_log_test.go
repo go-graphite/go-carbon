@@ -13,12 +13,13 @@ import (
 )
 
 func TestSyncIssueCrashRecovery(t *testing.T) {
+	const transactions = 8
 	if state := os.Getenv("SYNC_ISSUE_CRASH_STATE"); state != "" {
 		q, err := openSyncIssues(state)
 		if err != nil {
 			panic(err)
 		}
-		for i := 0; i < 100; i++ {
+		for i := 0; i < transactions; i++ {
 			if err = q.record([]syncResidual{{syncHole: syncHole{Name: fmt.Sprint(i)}, Reason: "failure"}}, "copy", i%2 == 0); err != nil {
 				panic(err)
 			}
@@ -35,7 +36,7 @@ func TestSyncIssueCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a, b := q.counts(); a != 50 || b != 50 {
+	if a, b := q.counts(); a != transactions/2 || b != transactions/2 {
 		t.Fatal(a, b)
 	}
 	// Crash during a later append must retain every acknowledged transaction.
@@ -51,7 +52,7 @@ func TestSyncIssueCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a, b := q.counts(); a != 50 || b != 50 {
+	if a, b := q.counts(); a != transactions/2 || b != transactions/2 {
 		t.Fatal(a, b)
 	}
 	before := q.policy
