@@ -25,7 +25,6 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/go-graphite/go-carbon/buckyd"
-	"github.com/go-graphite/go-carbon/carbon"
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	hashing "github.com/go-graphite/go-carbon/internal/downsize/buckyhash"
 )
@@ -93,18 +92,22 @@ func testOptions(out string) options {
 }
 
 func TestPlanShrinkResumeAndIntegrity(t *testing.T) {
-	path := writeFixture(t, t.TempDir(), 3000)
+	t.Parallel()
+	const names = 210
+	path := writeFixture(t, t.TempDir(), names)
 	s, old, next, id, err := loadSpec(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := filepath.Join(t.TempDir(), "plan")
 	opt := testOptions(out)
+	// Each source spans at least two full segments and a short tail.
+	opt.SegmentMetrics = 13
 	m, err := plan(context.Background(), s, old, next, id, opt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Summary.Metrics != 3000 || m.Summary.MovedFraction < .45 || m.Summary.MovedFraction > .55 || m.Summary.Copies != m.Summary.MovedMetrics {
+	if m.Summary.Metrics != names || m.Summary.MovedFraction < .45 || m.Summary.MovedFraction > .55 || m.Summary.Copies != m.Summary.MovedMetrics {
 		t.Fatalf("bad summary: %+v", m.Summary)
 	}
 	if m.Summary.EstimatedBytes != 600*m.Summary.Copies {
@@ -169,13 +172,15 @@ func TestPlanShrinkResumeAndIntegrity(t *testing.T) {
 }
 
 func TestPlanInterruptedSegmentResume(t *testing.T) {
-	path := writeFixture(t, t.TempDir(), 1000)
+	t.Parallel()
+	path := writeFixture(t, t.TempDir(), 210)
 	s, old, next, id, err := loadSpec(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := t.TempDir()
 	opt := testOptions(out)
+	opt.SegmentMetrics = 13
 	full, err := plan(context.Background(), s, old, next, id, opt)
 	if err != nil {
 		t.Fatal(err)
@@ -194,6 +199,9 @@ func TestPlanInterruptedSegmentResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(string(inputData), "\n")
+	if count := len(lines) - 1; count <= 2*opt.SegmentMetrics || count%opt.SegmentMetrics == 0 {
+		t.Fatal("fixture must leave both a full orphan segment and a short tail")
+	}
 	for _, line := range lines[:opt.SegmentMetrics] {
 		state.Offset += int64(len(line) + 1)
 		state.Previous = line
@@ -226,6 +234,7 @@ func TestPlanInterruptedSegmentResume(t *testing.T) {
 }
 
 func TestPlanDryRunGrowAndReplace(t *testing.T) {
+	t.Parallel()
 	path := writeFixture(t, t.TempDir(), 1200)
 	s, old, _, id, err := loadSpec(path)
 	if err != nil {
@@ -269,6 +278,7 @@ func TestPlanDryRunGrowAndReplace(t *testing.T) {
 }
 
 func TestInputFormatsAndErrors(t *testing.T) {
+	t.Parallel()
 	for _, format := range []string{"lines", "tsv", "jsonl"} {
 		t.Run(format, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "names")
@@ -321,6 +331,7 @@ func TestInputFormatsAndErrors(t *testing.T) {
 }
 
 func TestCommittedSample(t *testing.T) {
+	t.Parallel()
 	data, err := os.ReadFile("testdata/sample-plan/manifest.json")
 	if err != nil {
 		t.Fatal(err)
@@ -404,6 +415,7 @@ func TestHTTPInventoryAuthRedirectAndTruncation(t *testing.T) {
 }
 
 func TestHTTPInventoryArrayTermination(t *testing.T) {
+	t.Parallel()
 	for _, body := range []string{`[`, `["a"`, `["a",`, `["a", `, `["a", "b"`, `["a", "b" `} {
 		t.Run(body, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -429,6 +441,7 @@ func TestHTTPInventoryArrayTermination(t *testing.T) {
 }
 
 func TestRejectUnownedAndIncompleteCoverage(t *testing.T) {
+	t.Parallel()
 	path := writeFixture(t, t.TempDir(), 100)
 	s, old, next, id, err := loadSpec(path)
 	if err != nil {
@@ -452,6 +465,7 @@ func TestRejectUnownedAndIncompleteCoverage(t *testing.T) {
 }
 
 func TestCompareAndConfig(t *testing.T) {
+	t.Parallel()
 	s := fixtureSpec(t.TempDir(), 6)
 	old, _ := newRing(&s.Old)
 	next, _ := newRing(&s.New)
@@ -520,6 +534,7 @@ func TestCompareAndConfig(t *testing.T) {
 }
 
 func TestBuckydBuckytoolsAndRelayAgree(t *testing.T) {
+	t.Parallel()
 	var vectors []struct {
 		Metric  string         `json:"metric"`
 		FNV64   uint64         `json:"fnv64"`
@@ -578,45 +593,34 @@ func TestBuckydBuckytoolsAndRelayAgree(t *testing.T) {
 	}
 }
 
-func startLocalApp(t *testing.T, rawNodes []string) (*carbon.App, *httptest.Server) {
+func startLocalBuckyd(t *testing.T, rawNodes []string) (*chunkstore.Store, *httptest.Server) {
 	t.Helper()
 	root := t.TempDir()
-	path := carbon.TestConfig(root)
-	cfg, err := carbon.ReadConfig(path)
+	db, err := chunkstore.Open(filepath.Join(root, "store"), chunkstore.Options{
+		ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Common.MaxCPU = 0
-	cfg.Udp.Enabled, cfg.Tcp.Enabled, cfg.Pickle.Enabled = false, false, false
-	cfg.Grpc.Enabled, cfg.Carbonlink.Enabled = false, false
-	cfg.Pprof.Enabled, cfg.Prometheus.Enabled = false, false
-	cfg.Carbonserver.Enabled = false
-	cfg.Whisper.StorageBackend, cfg.Whisper.StoreEncoding = "pebble-chunk", "exact"
-	cfg.Whisper.StoreDir, cfg.Whisper.DataDir = filepath.Join(root, "store"), filepath.Join(root, "files")
-	cfg.Whisper.StoreCacheSize, cfg.Whisper.StoreMemTableSize = 1<<20, 1<<20
-	cfg.Buckyd.Enabled, cfg.Buckyd.Bind, cfg.Buckyd.TmpDir = true, "127.0.0.1:0", filepath.Join(root, "tmp")
-	cfg.Buckyd.Hash, cfg.Buckyd.Nodes, cfg.Buckyd.Replicas = "jump_fnv1a", rawNodes, 1
-	var b bytes.Buffer
-	if err := toml.NewEncoder(&b).Encode(cfg); err != nil {
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	service, err := buckyd.New(buckyd.Config{
+		Hash: "jump_fnv1a", Nodes: rawNodes, Replicas: 1, TmpDir: filepath.Join(root, "tmp"),
+	}, db)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, b.Bytes(), 0600); err != nil {
-		t.Fatal(err)
-	}
-	app := carbon.New(path)
-	if err := app.ParseConfig(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(app.Stop)
-	server := httptest.NewServer(app.Buckyd.Handler())
+	server := httptest.NewServer(service.Handler())
 	t.Cleanup(server.Close)
-	return app, server
+	return db, server
 }
 
 func TestLocalPebbleBuckydPlanAndCopy(t *testing.T) {
+	t.Parallel()
+	const names = 25
 	s := fixtureSpec(t.TempDir(), 2)
 	old, err := newRing(&s.Old)
 	if err != nil {
@@ -624,32 +628,34 @@ func TestLocalPebbleBuckydPlanAndCopy(t *testing.T) {
 	}
 	next, _ := newRing(&s.New)
 	raw := []string{s.Old.Nodes[0].Node, s.Old.Nodes[1].Node}
-	apps := make([]*carbon.App, 2)
-	for i := range apps {
-		app, server := startLocalApp(t, raw)
-		apps[i] = app
-		s.Inputs[i] = input{Source: s.Old.Nodes[i].ID, URL: server.URL + "/metrics", Format: "buckyd", EstimatedBytes: 600}
+	stores := make([]*chunkstore.Store, 2)
+	servers := make([]*httptest.Server, 2)
+	for i := range stores {
+		stores[i], servers[i] = startLocalBuckyd(t, raw)
+		s.Inputs[i] = input{Source: s.Old.Nodes[i].ID, URL: servers[i].URL + "/metrics", Format: "buckyd", EstimatedBytes: 600}
 	}
 	var scratch [1]int
 	ctx := context.Background()
 	now := time.Now().Unix()/60*60 - 120
-	for i := 0; i < 100; i++ {
+	for i := range names {
 		name := fmt.Sprintf("aggregations.minutely.metric.%03d", i)
 		owner := old.compiled.Lookup(name, scratch[:0])[0]
-		_, err := apps[owner].MetricStore.Create(ctx, chunkstore.MetricConfig{Name: name, Retentions: []chunkstore.Retention{{Step: 60, Count: 60}}, AggregationMethod: chunkstore.Sum})
+		_, err := stores[owner].Create(ctx, chunkstore.MetricConfig{Name: name, Retentions: []chunkstore.Retention{{Step: 60, Count: 60}}, AggregationMethod: chunkstore.Sum})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := apps[owner].MetricStore.UpdateMany(ctx, name, []chunkstore.Point{{Timestamp: now, Value: float64(i)}}); err != nil {
+		if err := stores[owner].UpdateMany(ctx, name, []chunkstore.Point{{Timestamp: now, Value: float64(i)}}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	out := t.TempDir()
-	m, err := plan(ctx, s, old, next, "local-e2e", testOptions(out))
+	opt := testOptions(out)
+	opt.SegmentMetrics = 7
+	m, err := plan(ctx, s, old, next, "local-e2e", opt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Summary.Metrics != 100 || m.Summary.Copies == 0 {
+	if m.Summary.Metrics != names || m.Summary.Copies == 0 {
 		t.Fatal(m.Summary)
 	}
 	// Exercise the published move stream against the real embedded buckyd API.
@@ -676,17 +682,20 @@ func TestLocalPebbleBuckydPlanAndCopy(t *testing.T) {
 			if err != nil || resp.StatusCode != 200 {
 				t.Fatal(resp.Status, err)
 			}
-			r := httptest.NewRequest("POST", "/metrics/"+rec.Metric, bytes.NewReader(data))
-			result := httptest.NewRecorder()
-			apps[0].Buckyd.Handler().ServeHTTP(result, r)
-			if result.Code != 200 && result.Code != 201 && result.Code != 204 {
-				t.Fatal(result.Code, result.Body.String())
-			}
-			src, err := apps[1].MetricStore.Snapshot(ctx, rec.Metric)
+			result, err := servers[0].Client().Post(s.Inputs[0].URL+"/"+rec.Metric, "application/octet-stream", bytes.NewReader(data))
 			if err != nil {
 				t.Fatal(err)
 			}
-			dst, err := apps[0].MetricStore.Snapshot(ctx, rec.Metric)
+			body, err := io.ReadAll(result.Body)
+			result.Body.Close()
+			if err != nil || result.StatusCode != 200 && result.StatusCode != 201 && result.StatusCode != 204 {
+				t.Fatal(result.Status, string(body), err)
+			}
+			src, err := stores[1].Snapshot(ctx, rec.Metric)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst, err := stores[0].Snapshot(ctx, rec.Metric)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -697,18 +706,19 @@ func TestLocalPebbleBuckydPlanAndCopy(t *testing.T) {
 		}
 		f.Close()
 	}
-	all, err := apps[0].MetricStore.List(ctx, "")
-	if err != nil || len(all) != 100 {
+	all, err := stores[0].List(ctx, "")
+	if err != nil || len(all) != names {
 		t.Fatal(len(all), err)
 	}
-	resumed, err := plan(ctx, s, old, next, "local-e2e", testOptions(out))
+	resumed, err := plan(ctx, s, old, next, "local-e2e", opt)
 	if err != nil || !reflect.DeepEqual(m, resumed) {
 		t.Fatalf("completed HTTP inventory was not reused: %v", err)
 	}
 	// A final live re-list sees the deliberately copied duplicates on survivors.
 	// They must be explicitly accounted for, not silently treated as old owners.
 	s.AllowUnowned = true
-	final, err := plan(ctx, s, old, next, "local-e2e-final", testOptions(t.TempDir()))
+	opt.Out = t.TempDir()
+	final, err := plan(ctx, s, old, next, "local-e2e-final", opt)
 	if err != nil || final.Summary.Unowned != m.Summary.Copies || final.Summary.Copies != m.Summary.Copies {
 		t.Fatalf("final duplicate reconciliation: %+v, %v", final.Summary, err)
 	}
@@ -757,6 +767,7 @@ func BenchmarkPlanMillion(b *testing.B) {
 
 // Keep the name ordering constraint explicit: JSON or TSV bytes are irrelevant.
 func TestLexicalNameOrder(t *testing.T) {
+	t.Parallel()
 	for _, text := range []string{"b\na\n", "a\na\n"} {
 		path := filepath.Join(t.TempDir(), "bad")
 		_ = os.WriteFile(path, []byte(text), 0600)
