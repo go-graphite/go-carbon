@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 )
@@ -43,7 +44,8 @@ func TestTransferSourceDifferentialAndReplay(t *testing.T) {
 	}{{"exact", false, false}, {"v6", true, false}, {"v7", true, true}} {
 		t.Run(mode.name, func(t *testing.T) {
 			ctx := context.Background()
-			donor := transferStore(t, mode.continuation, mode.buckets)
+			fs := store.NoSyncFSForTest{FS: vfs.Default}
+			donor := openTransferFixture(t, fs, t.TempDir(), mode.continuation, mode.buckets, 0, time.Unix(1000000, 0))
 			var names []string
 			for i := range 129 {
 				name := fmt.Sprintf("checkpoint.oracle.%03d", i)

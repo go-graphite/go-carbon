@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/buckyd"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
@@ -30,7 +31,7 @@ func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
 		return store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, TimeBuckets: true, Now: func() time.Time { return now }, CacheSize: 4 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
 	}
 	open := func(dir string) *store.Store {
-		s, e := store.Open(dir, opts())
+		s, e := store.Open(dir, opts().WithFS(store.NoSyncFSForTest{FS: vfs.Default}))
 		if e != nil {
 			t.Fatal(e)
 		}

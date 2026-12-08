@@ -48,7 +48,7 @@ func TestExpirationReceiptAtomicConflictAndRecreation(t *testing.T) {
 func TestExpirationReceiptSurvivesReopen(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "store")
-	options := Options{ExactBlocks: true}
+	options := Options{fs: noSyncFS{vfs.Default}, MemTableSize: 1 << 20, ExactBlocks: true}
 	s, err := Open(path, options)
 	if err != nil {
 		t.Fatal(err)

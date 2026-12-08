@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 )
@@ -62,7 +63,7 @@ func TestReadOnlyZeroWrites(t *testing.T) {
 				opts.Continuation = &whisperio.ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: true}
 				opts.TimeBuckets = format >= 7
 			}
-			s, err := chunkstore.Open(dir, opts)
+			s, err := chunkstore.Open(dir, opts.WithFS(chunkstore.NoSyncFSForTest{FS: vfs.Default}))
 			if err != nil {
 				t.Fatal(err)
 			}

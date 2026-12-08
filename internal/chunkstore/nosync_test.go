@@ -6,6 +6,9 @@ import "github.com/cockroachdb/pebble/vfs"
 // Durability and crash tests supply their own filesystem instead.
 type noSyncFS struct{ vfs.FS }
 
+// NoSyncFSForTest exposes the disk fixture to external chunkstore tests.
+type NoSyncFSForTest = noSyncFS
+
 func noSyncFile(f vfs.File, err error) (vfs.File, error) {
 	if err != nil {
 		return f, err

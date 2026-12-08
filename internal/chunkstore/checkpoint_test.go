@@ -24,6 +24,7 @@ func TestCheckpointRefusesUnownedFileImports(t *testing.T) {
 }
 
 func TestCheckpointHardLinksAndIncludesWAL(t *testing.T) {
+	t.Parallel()
 	for _, separate := range []bool{false, true} {
 		t.Run(map[bool]string{false: "local-wal", true: "separate-wal"}[separate], func(t *testing.T) {
 			root := t.TempDir()

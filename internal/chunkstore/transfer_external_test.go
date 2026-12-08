@@ -5,11 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 )
@@ -24,18 +23,22 @@ func transferStoreCached(t *testing.T, continuation, buckets bool, metadataBytes
 
 func transferStoreCachedAt(t *testing.T, continuation, buckets bool, metadataBytes int64, now time.Time, direct ...bool) *store.Store {
 	t.Helper()
-	root := t.TempDir()
-	source := filepath.Join(root, "originals")
-	if err := os.MkdirAll(source, 0750); err != nil {
-		t.Fatal(err)
-	}
+	return openTransferFixture(t, vfs.NewMem(), "/", continuation, buckets, metadataBytes, now, direct...)
+}
+
+func openTransferFixture(t *testing.T, fs vfs.FS, root string, continuation, buckets bool, metadataBytes int64, now time.Time, direct ...bool) *store.Store {
+	t.Helper()
 	options := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MetadataCacheSize: metadataBytes, MemTableSize: 1 << 20, SyncInterval: time.Hour, Now: func() time.Time { return now }}
 	if continuation {
+		source := fs.PathJoin(root, "originals")
+		if err := fs.MkdirAll(source, 0750); err != nil {
+			t.Fatal(err)
+		}
 		options.Continuation = &whisperio.ContinuationCodec{DirectLateWrites: len(direct) == 0 || direct[0]}
 		options.IncrementalSource = source
 		options.TimeBuckets = buckets
 	}
-	s, err := store.Open(filepath.Join(root, "pool-slow"), options)
+	s, err := store.Open(fs.PathJoin(root, "pool-slow"), options.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}

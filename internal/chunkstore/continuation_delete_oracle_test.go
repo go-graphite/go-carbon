@@ -19,6 +19,9 @@ import (
 
 const continuationOracleRounds, continuationOracleSteps = 9, 120
 
+// Exercise the exact branch thresholds without building four million-key batches.
+const continuationTestPointDeleteLimit = 1024
+
 type continuationOracleOperation struct {
 	Key, Value, Prefix string
 	Delete             bool
@@ -68,17 +71,10 @@ func TestContinuationPrefixDeletionMatchesRangeOracle(t *testing.T) {
 
 func checkContinuationPrefixDeletionMatchesRangeOracle(t *testing.T, selectedRound int, fixture continuationOracleFixture, final map[string]string) {
 	ctx := context.Background()
-	dirs := []string{t.TempDir(), t.TempDir()}
+	dirs := []string{"/store", "/store"}
 	stores := make([]*Store, 2)
 	// Each logical store retains its own files across reopen, without disk I/O.
 	options := []Options{{ExactBlocks: true, fs: vfs.NewMem()}, {ExactBlocks: true, fs: vfs.NewMem()}}
-	if selectedRound < 3 {
-		// Spill the million-key WAL/table images to real files without
-		// device syncs; all reopen/flush assertions still read those files.
-		for i := range options {
-			options[i].fs = noSyncFS{FS: vfs.Default}
-		}
-	}
 	for i := range stores {
 		stores[i], _ = openTestStore(t, dirs[i], options[i])
 	}
@@ -128,7 +124,7 @@ func checkContinuationPrefixDeletionMatchesRangeOracle(t *testing.T, selectedRou
 	}
 	firstRound, endRound := selectedRound, selectedRound+1
 	const stepsPerRound = continuationOracleSteps
-	boundarySizes := [...]int{continuationPointDeleteLimit - 1, continuationPointDeleteLimit, continuationPointDeleteLimit + 1}
+	boundarySizes := [...]int{continuationTestPointDeleteLimit - 1, continuationTestPointDeleteLimit, continuationTestPointDeleteLimit + 1}
 	var boundaryCoverage [len(boundarySizes)]int
 	var laterDeleteRecreates, randomizedSteps, checkedSteps, boundaryDeleteRecreates int
 	for round := firstRound; round < endRound; round++ {
@@ -150,7 +146,7 @@ func checkContinuationPrefixDeletionMatchesRangeOracle(t *testing.T, selectedRou
 				keyBytes := len(continuationPrefix(m.ID, m.Generation)) + len("large/") + max(5, digits)
 				// Each record has a kind and one-byte key/value lengths.
 				capacity = size*(3+keyBytes+len(strconv.Itoa(round))+1+digits) + (64 << 10)
-				if i == 0 && size <= continuationPointDeleteLimit {
+				if i == 0 && size <= continuationTestPointDeleteLimit {
 					capacity += size * (2 + keyBytes)
 				}
 			}
@@ -168,7 +164,7 @@ func checkContinuationPrefixDeletionMatchesRangeOracle(t *testing.T, selectedRou
 		}
 		remove := func(prefix string) {
 			t.Helper()
-			if err := ios[0].DeletePrefix([]byte(prefix)); err != nil {
+			if err := ios[0].deletePrefixWithLimit([]byte(prefix), continuationTestPointDeleteLimit); err != nil {
 				t.Fatal(err)
 			}
 			start := ios[1].key([]byte(prefix))
@@ -194,11 +190,8 @@ func checkContinuationPrefixDeletionMatchesRangeOracle(t *testing.T, selectedRou
 				}
 			})
 		}
-		// Exercise every boundary of the actual key limit once.
-		// Repeating the large indexed batch in all nine rounds makes every
-		// later oracle read scan the same mass of pending tombstones under -race.
-		// The remaining rounds retain the same randomized operations and
-		// held-snapshot/flush/compaction/reopen checks on a small batch.
+		// Exercise each boundary before the randomized operations. The later
+		// rounds still check held snapshots, flush, compaction and reopen.
 		if round < len(boundarySizes) {
 			key := make([]byte, len("large/"), 32)
 			copy(key, "large/")
@@ -217,15 +210,18 @@ func checkContinuationPrefixDeletionMatchesRangeOracle(t *testing.T, selectedRou
 			if err := batches[1].SetRepr(bytes.Clone(batches[0].Repr())); err != nil {
 				t.Fatal(err)
 			}
-			// Every generated key starts with large/ and is deleted before
-			// the first readback. Its oracle contribution is therefore empty;
-			// avoid building a million-entry map only to erase it immediately.
-
 			boundaryCoverage[round]++
 		} else {
 			set("large/recreated", fmt.Sprint("before-deletion-", round))
 		}
 		remove("large/")
+		wantRanges := 0
+		if round < len(boundarySizes) && boundarySizes[round] > continuationTestPointDeleteLimit {
+			wantRanges = 1
+		}
+		if got := batchRangeDeletes(t, batches[0]); got != wantRanges {
+			t.Fatalf("round%d: %d range tombstones, want %d", round, got, wantRanges)
+		}
 		checkLater("prefix deletion")
 		set("large/recreated", "after-deletion")
 		checkLater("recreation")

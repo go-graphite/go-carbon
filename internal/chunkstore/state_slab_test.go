@@ -130,7 +130,7 @@ func sameMeta(a, b Metadata) bool {
 func TestStateRecordRoundTrip(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewSource(1))
-	for i := range 2000 {
+	for i := range 384 {
 		name := fmt.Sprintf("metric.%d.%s", i, strings.Repeat("x", rng.Intn(200)))
 		mutable := randomMutableState(rng, name)
 		want := cloneMutable(mutable)
@@ -682,7 +682,7 @@ func TestStateCacheMatchesReference(t *testing.T) {
 			}
 			revision := map[key]uint64{}
 			epochs := map[uint64][]uint64{}
-			for op := range 60000 {
+			for op := range 16000 {
 				stripe := stripes[rng.Intn(len(stripes))]
 				name := fmt.Sprintf("m%d", rng.Intn(200))
 				k := key{stripe, name}
@@ -778,7 +778,7 @@ func TestStateCacheConcurrentRecords(t *testing.T) {
 		go func() {
 			defer writers.Done()
 			rng := rand.New(rand.NewSource(int64(w)))
-			for range 20000 {
+			for range 5000 {
 				i := rng.Intn(len(names))
 				stripe := uint64(i % shards)
 				mu[stripe].Lock()

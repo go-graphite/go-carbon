@@ -12,11 +12,12 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func proofTestStore(t *testing.T, dir string) *Store {
 	t.Helper()
-	s, err := Open(dir, Options{ExactBlocks: true, Now: func() time.Time { return time.Unix(10000, 0) }})
+	s, err := Open(dir, Options{fs: noSyncFS{vfs.Default}, MemTableSize: 1 << 20, ExactBlocks: true, Now: func() time.Time { return time.Unix(10000, 0) }})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,6 +11,7 @@ import (
 )
 
 func TestNativeArchiveUnionDifferential(t *testing.T) {
+	t.Parallel()
 	random := rand.New(rand.NewPCG(42, 17))
 	values := []float64{0, math.Copysign(0, -1), math.Inf(1), math.Inf(-1), math.Float64frombits(0x7ff8000000000042), math.Float64frombits(0x7ff0000000000043), 1.5, -17}
 	for trial := range 512 {

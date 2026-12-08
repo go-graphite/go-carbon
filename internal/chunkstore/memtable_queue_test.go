@@ -1,6 +1,10 @@
 package chunkstore
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/cockroachdb/pebble/vfs"
+)
 
 // Every queued memtable is replayed from the WAL before a restarted store
 // serves, so large memtables get a shallower queue.
@@ -10,7 +14,7 @@ func TestMemTableQueueIsBoundedByBytes(t *testing.T) {
 		size uint64
 		want int
 	}{{256 << 20, 16}, {1 << 30, 8}, {2 << 30, 4}, {3 << 30, 4}} {
-		s, err := Open(t.TempDir(), Options{ExactBlocks: true, MemTableSize: c.size})
+		s, err := Open("/store", Options{fs: vfs.NewMem(), ExactBlocks: true, MemTableSize: c.size})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -26,7 +30,7 @@ func TestMemTableQueueIsBoundedByBytes(t *testing.T) {
 
 func TestL0AndBaseLevelOptionsReachPebble(t *testing.T) {
 	t.Parallel()
-	s, err := Open(t.TempDir(), Options{ExactBlocks: true, L0CompactionThreshold: 8, L0StopWritesThreshold: 32, LBaseMaxBytes: 1 << 30})
+	s, err := Open("/store", Options{fs: vfs.NewMem(), ExactBlocks: true, L0CompactionThreshold: 8, L0StopWritesThreshold: 32, LBaseMaxBytes: 1 << 30})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +46,7 @@ func TestL0AndBaseLevelOptionsReachPebble(t *testing.T) {
 
 func TestMemTableQueueBudgetIsConfigurable(t *testing.T) {
 	t.Parallel()
-	s, err := Open(t.TempDir(), Options{ExactBlocks: true, MemTableSize: 2 << 30, MaxUnflushedMemTableBytes: 16 << 30})
+	s, err := Open("/store", Options{fs: vfs.NewMem(), ExactBlocks: true, MemTableSize: 2 << 30, MaxUnflushedMemTableBytes: 16 << 30})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -29,6 +29,7 @@ func retainTransferSlotsMapOracle(points []Point, retention Retention) []Point {
 }
 
 func TestRetainTransferSlotsBitmapDifferential(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(7944))
 	special := []uint64{0, 1, 0x8000000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000042, 0x7ff0000000000001, 0x0010000000000000, 0x7fefffffffffffff}
 	for trial := 0; trial < 600; trial++ {

@@ -123,7 +123,7 @@ func TestReconcileSnapshotMatchesReplacementAndSkipsEqualChunks(t *testing.T) {
 
 func TestReconcileSnapshotCancellationPreservesImage(t *testing.T) {
 	t.Parallel()
-	db, err := Open(t.TempDir(), Options{ExactBlocks: true})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), ExactBlocks: true, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestReconcileSnapshotCancellationPreservesImage(t *testing.T) {
 
 func TestReconcileSnapshotRepairsUndecodableExistingChunk(t *testing.T) {
 	t.Parallel()
-	db, err := Open(t.TempDir(), Options{ExactBlocks: true})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), ExactBlocks: true, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}

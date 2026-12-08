@@ -14,13 +14,14 @@ import (
 // now save, and the successor must never trust a record mutated after the
 // save fence.
 func TestMetadataCheckpointSavesWhileStoreChanges(t *testing.T) {
-	dir := t.TempDir()
+	const dir = "/store"
+	opts := memoryCheckpointOptions()
 	names := make([]string, 300)
 	for i := range names {
 		names[i] = fmt.Sprintf("fence.metric.%03d", i)
 	}
 	during, concurrent, after := names[:20], names[20:40], names[40:50]
-	db, err := Open(dir, checkpointOptions())
+	db, err := Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +98,7 @@ func TestMetadataCheckpointSavesWhileStoreChanges(t *testing.T) {
 		t.Fatal("save failed with writes after the save:", err)
 	}
 
-	db, err = Open(dir, checkpointOptions())
+	db, err = Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +153,7 @@ func TestMetadataCheckpointSavesWhileStoreChanges(t *testing.T) {
 	if err := db.CloseForExit(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = Open(dir, checkpointOptions())
+	db, err = Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,9 +166,10 @@ func TestMetadataCheckpointSavesWhileStoreChanges(t *testing.T) {
 
 // A fence names the base sequence of the very file it completes.
 func TestMetadataCheckpointFenceRejectsOtherSave(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	db, err := Open(dir, checkpointOptions())
+	const dir = "/store"
+	opts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, opts)
+	db, err := Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +188,7 @@ func TestMetadataCheckpointFenceRejectsOtherSave(t *testing.T) {
 	if err := db.Close(); err != nil || db.MetadataCheckpointError() != nil {
 		t.Fatal(err, db.MetadataCheckpointError())
 	}
-	db, err = Open(dir, checkpointOptions())
+	db, err = Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
