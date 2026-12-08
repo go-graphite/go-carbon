@@ -11,8 +11,8 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,6 +29,29 @@ func TestMain(m *testing.M) {
 			fmt.Fprintln(os.Stderr, "flag provided but not defined")
 			os.Exit(2)
 		}
+	}
+	if len(os.Args) == 2 && os.Args[1] == "-store-input-handoff-protocol" {
+		switch filepath.Base(os.Args[0]) {
+		case "store":
+			fmt.Println(StoreInputProtocol)
+			os.Exit(0)
+		case "input":
+			fmt.Println(InputProtocol)
+			os.Exit(0)
+		case "unsupported":
+			fmt.Fprintln(os.Stderr, "flag provided but not defined")
+			os.Exit(2)
+		case "stalled":
+			time.Sleep(5 * time.Second)
+			os.Exit(2)
+		}
+	}
+	// Protocol probes use short deadlines. The race runtime's exit delay in
+	// child processes would otherwise be included in the probe time.
+	raceOptions := strings.TrimSpace(os.Getenv("GORACE") + " atexit_sleep_ms=0")
+	if err := os.Setenv("GORACE", raceOptions); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 	os.Exit(m.Run())
 }
@@ -449,7 +472,7 @@ func TestInputRequestAbandoned(t *testing.T) {
 func TestStoreInputHandoff(t *testing.T) {
 	// The registered successor is this test binary, which knows no
 	// handoff flags: stand in a capable binary for it.
-	peerIs(t, protocolScript(t, StoreInputProtocol))
+	peerIs(t, protocolPeer(t, "store"))
 	path := socketPath(t)
 	input, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -527,7 +550,7 @@ func TestStoreInputHandoff(t *testing.T) {
 // TestStoreInputAbandoned covers a successor that dies before taking input
 // and one that never asks: the stopping instance keeps its input either way.
 func TestStoreInputAbandoned(t *testing.T) {
-	peerIs(t, protocolScript(t, StoreInputProtocol))
+	peerIs(t, protocolPeer(t, "store"))
 	for _, abandonAfterTake := range []bool{false, true} {
 		path := socketPath(t)
 		offer, err := NewOffer(path)
@@ -562,21 +585,18 @@ func TestStoreInputAbandoned(t *testing.T) {
 	}
 }
 
-// protocolScript is a binary printing protocol for any flag, or rejecting
-// every flag as a binary without it does when protocol is empty.
-func protocolScript(t *testing.T, protocol string) string {
+// protocolPeer runs the already-loaded test executable under a name that
+// selects its protocol response. Each probe still uses a real subprocess.
+func protocolPeer(t *testing.T, name string) string {
 	t.Helper()
-	body := "#!/bin/sh\nexit 2\n"
-	if protocol != "" {
-		body = "#!/bin/sh\necho " + protocol + "\n"
-	}
-	path := filepath.Join(t.TempDir(), "next")
-	if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+	binary, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
-	// The first run of a new executable can stall for seconds on macOS
-	// while it is assessed: run it once outside the timed checks.
-	_ = exec.Command(path, "-store-input-handoff-protocol").Run()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.Symlink(binary, path); err != nil {
+		t.Fatal(err)
+	}
 	return path
 }
 
@@ -594,14 +614,15 @@ func peerIs(t *testing.T, binary string) {
 // waiting for a request that never comes. A binary that cannot be run says
 // nothing about support, so the offer waits as before.
 func TestStoreInputChecksRegisteredBinary(t *testing.T) {
+	const requestTimeout = 100 * time.Millisecond
 	for _, tc := range []struct {
 		name    string
 		binary  string
 		refused bool
 	}{
-		{"binary without support", protocolScript(t, ""), true},
-		{"older protocol", protocolScript(t, InputProtocol), true},
-		{"capable binary", protocolScript(t, StoreInputProtocol), false},
+		{"binary without support", protocolPeer(t, "unsupported"), true},
+		{"older protocol", protocolPeer(t, "input"), true},
+		{"capable binary", protocolPeer(t, "store"), false},
 		{"binary not executable", filepath.Join(t.TempDir(), "missing"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -619,7 +640,7 @@ func TestStoreInputChecksRegisteredBinary(t *testing.T) {
 			}
 			result := make(chan served, 1)
 			go func() {
-				stats, taken, err := offer.ServeInputStats(inputFunc(func() (*Input, error) { detached = true; return nil, nil }), 2*time.Second)
+				stats, taken, err := offer.ServeInputStats(inputFunc(func() (*Input, error) { detached = true; return nil, nil }), requestTimeout)
 				result <- served{stats, taken, err}
 			}()
 			// The server starts its request deadline when it accepts the registration,
@@ -644,8 +665,11 @@ func TestStoreInputChecksRegisteredBinary(t *testing.T) {
 			if tc.refused && elapsed > time.Second {
 				t.Fatalf("refusal waited %v for a request", elapsed)
 			}
-			if !tc.refused && elapsed < 2*time.Second {
-				t.Fatalf("gave input up after %v without a request: %v", elapsed, got.err)
+			if !tc.refused {
+				var timeout net.Error
+				if elapsed < requestTimeout || !errors.As(got.err, &timeout) || !timeout.Timeout() {
+					t.Fatalf("did not wait for the request deadline: elapsed %v, error %v", elapsed, got.err)
+				}
 			}
 		})
 	}
@@ -670,7 +694,7 @@ func (s *retainedSource) RetainInput(*Input) {
 func (s *retainedSource) RetryInput() bool { return s.retry.Load() }
 
 func TestFailedTransferRetainsUnreadInput(t *testing.T) {
-	peerIs(t, protocolScript(t, StoreInputProtocol))
+	peerIs(t, protocolPeer(t, "store"))
 	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -746,7 +770,7 @@ func TestFailedTransferRetainsUnreadInput(t *testing.T) {
 }
 
 func TestClaimRetriesInterruptedStoreTransfer(t *testing.T) {
-	peerIs(t, protocolScript(t, StoreInputProtocol))
+	peerIs(t, protocolPeer(t, "store"))
 	offer, err := NewOffer(socketPath(t))
 	if err != nil {
 		t.Fatal(err)
@@ -792,7 +816,7 @@ func TestClaimRetriesInterruptedStoreTransfer(t *testing.T) {
 }
 
 func TestTransferBudgetStartsAfterDetach(t *testing.T) {
-	peerIs(t, protocolScript(t, StoreInputProtocol))
+	peerIs(t, protocolPeer(t, "store"))
 	offer, err := NewOffer(socketPath(t))
 	if err != nil {
 		t.Fatal(err)
