@@ -8,13 +8,15 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/cache"
+	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/storecopy"
 )
 
 func TestStoreCopyFencesBulkMutations(t *testing.T) {
-	s, db := testService(t)
+	t.Parallel()
 	root := t.TempDir()
+	s, db := newTestService(t, filepath.Join(root, "store"), chunkstore.Options{})
 	logDir := filepath.Join(root, "log")
 	log, err := inputlog.Open(logDir, inputlog.Options{SyncInterval: time.Hour, SegmentSize: 16 << 20})
 	if err != nil {

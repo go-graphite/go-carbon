@@ -94,7 +94,7 @@ func runAnchorCensus(b *testing.B, c anchorBenchCase, request func(int)) {
 // A real store with a heavy-tailed mix per 32-name dry-run request: 26 small
 // classic files (half misplaced), 4 medium and 2 large dense archives.
 func BenchmarkArchiveAnchorCensusFixture(b *testing.B) {
-	db := anchorStore(b)
+	db := openAnchorStore(b, b.TempDir(), nil)
 	var metrics []anchorMetric
 	for i := range maxAnchorNames {
 		m := anchorMetric{name: fmt.Sprintf("census.b%02d", i), layout: []string{"relative", "absolute"}[i%2], shift: int64(i % 30)}

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	whisper "github.com/go-graphite/go-whisper"
 	"github.com/golang/snappy"
@@ -26,7 +27,13 @@ func testService(t *testing.T) (*Service, *chunkstore.Store) {
 
 func testServiceWithSyncInterval(t *testing.T, interval time.Duration) (*Service, *chunkstore.Store) {
 	t.Helper()
-	db, err := chunkstore.Open(t.TempDir(), chunkstore.Options{SyncInterval: interval, Now: func() time.Time { return time.Unix(10000, 0) }})
+	return newTestService(t, "/db", chunkstore.Options{SyncInterval: interval}.WithFS(vfs.NewMem()))
+}
+
+func newTestService(t *testing.T, path string, opts chunkstore.Options) (*Service, *chunkstore.Store) {
+	t.Helper()
+	opts.Now = func() time.Time { return time.Unix(10000, 0) }
+	db, err := chunkstore.Open(path, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,11 +46,7 @@ func testServiceWithSyncInterval(t *testing.T, interval time.Duration) (*Service
 }
 
 func TestNewCreatesConfiguredTemporaryDirectory(t *testing.T) {
-	db, err := chunkstore.Open(filepath.Join(t.TempDir(), "store"), chunkstore.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	_, db := testService(t)
 	dir := filepath.Join(t.TempDir(), "missing", "transfer")
 	if _, err := New(Config{TmpDir: dir}, db); err != nil {
 		t.Fatal(err)

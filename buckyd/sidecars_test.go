@@ -3,14 +3,15 @@ package buckyd
 import (
 	"context"
 	"encoding/json"
-	"github.com/golang-jwt/jwt/v5"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 func TestSidecarsAdmin(t *testing.T) {
@@ -22,7 +23,7 @@ func TestSidecarsAdmin(t *testing.T) {
 		return w
 	}
 	now := time.Unix(1792432631, 0)
-	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, Now: func() time.Time { return now }, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
+	db, err := store.Open("/db", store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, Now: func() time.Time { return now }, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}.WithFS(vfs.NewMem()))
 	if err != nil {
 		t.Fatal(err)
 	}

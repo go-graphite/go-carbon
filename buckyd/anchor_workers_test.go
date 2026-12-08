@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 )
@@ -59,9 +60,14 @@ func (m anchorMapIO) Visit(p []byte, fn func([]byte, []byte) error) error {
 	return nil
 }
 
-func anchorStore(t testing.TB) *chunkstore.Store {
+func anchorStore(t *testing.T) *chunkstore.Store {
 	t.Helper()
-	db, err := chunkstore.Open(t.TempDir(), chunkstore.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, CacheSize: 8 << 20, MemTableSize: 4 << 20, MetadataCacheSize: 4 << 20, Now: func() time.Time { return time.Unix(anchorNow, 0) }})
+	return openAnchorStore(t, "/db", vfs.NewMem())
+}
+
+func openAnchorStore(t testing.TB, path string, fs vfs.FS) *chunkstore.Store {
+	t.Helper()
+	db, err := chunkstore.Open(path, chunkstore.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, CacheSize: 8 << 20, MemTableSize: 4 << 20, MetadataCacheSize: 4 << 20, Now: func() time.Time { return time.Unix(anchorNow, 0) }}.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,11 +478,8 @@ func TestAnchorRowsReraisePanicOnCaller(t *testing.T) {
 }
 
 func TestMaintenanceConcurrencyConfig(t *testing.T) {
-	db, err := chunkstore.Open(t.TempDir(), chunkstore.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	_, db := testService(t)
+	tmpDir := t.TempDir()
 	for _, test := range []struct {
 		requests, workers         int
 		wantRequests, wantWorkers int
@@ -491,7 +494,7 @@ func TestMaintenanceConcurrencyConfig(t *testing.T) {
 		{0, -1, 0, 0, "maintenance-workers"},
 		{0, maxAnchorNames + 1, 0, 0, "maintenance-workers"},
 	} {
-		s, err := New(Config{TmpDir: t.TempDir(), MaxMaintenanceRequests: test.requests, MaintenanceWorkers: test.workers}, db)
+		s, err := New(Config{TmpDir: tmpDir, MaxMaintenanceRequests: test.requests, MaintenanceWorkers: test.workers}, db)
 		if test.err != "" {
 			if err == nil || !strings.Contains(err.Error(), test.err) {
 				t.Fatalf("%+v accepted or wrong error: %v", test, err)

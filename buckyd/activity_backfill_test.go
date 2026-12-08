@@ -16,6 +16,7 @@ import (
 )
 
 func TestActivityBackfillAuthorizationPagingAndWriteFence(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	source := filepath.Join(root, "source")
 	if err := os.Mkdir(source, 0700); err != nil {
