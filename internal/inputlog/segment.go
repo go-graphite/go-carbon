@@ -47,11 +47,15 @@ func NewSegmentWriter(file *os.File, sequence uint64) (*SegmentWriter, error) {
 	}
 	seg := &segment{file: file, path: file.Name(), seq: sequence, salt: rand.Uint64(), end: segmentHeaderSize}
 	w := &SegmentWriter{log: Log{enc: enc, logger: zap.NewNop(), active: seg, wseg: seg}}
+	w.log.parts[0].enc.keepNames = true
 	w.log.wbuf = segmentHeader{seq: sequence, salt: seg.salt, created: time.Now().UnixNano()}.append(nil)
 	return w, nil
 }
 func (w *SegmentWriter) Close()           { w.log.enc.Close() }
 func (w *SegmentWriter) Metrics() Metrics { return w.log.Metrics() }
+
+// Name returns the owned spelling in the current segment dictionary.
+func (w *SegmentWriter) Name(name []byte) (string, bool) { return w.log.parts[0].enc.name(name) }
 
 // Append preserves each name's order. Tagged spellings may alias after cache
 // normalization: only conflicting spellings need frame barriers. Independent
@@ -70,6 +74,9 @@ func (w *SegmentWriter) AppendBinary(raw []byte, count int, reserve func(int64) 
 
 // Alias checks hold spellings across callbacks until a frame is flushed.
 func (w *SegmentWriter) ownTaggedName(name []byte) string {
+	if owned, ok := w.Name(name); ok {
+		return owned
+	}
 	if owned, ok := w.taggedNames[string(name)]; ok {
 		return owned
 	}

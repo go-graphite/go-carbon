@@ -66,6 +66,9 @@ type streamEncoder struct {
 	epoch uint32
 	ids   map[string]uint32
 	last  []lastPoint // by id, for every name a written frame defined
+	// Only the single-owner segment writer needs to recover names by id.
+	keepNames bool
+	names     []string
 }
 
 // streamEpochs numbers streams; zero is never used, as unset refs hold it.
@@ -89,7 +92,17 @@ func (s *streamEncoder) begin(seq uint64) {
 		s.seq, s.frames, s.last = seq, 0, s.last[:0]
 		s.epoch = nextEpoch()
 		clear(s.ids)
+		clear(s.names)
+		s.names = s.names[:0]
 	}
+}
+
+func (s *streamEncoder) name(name []byte) (string, bool) {
+	id, ok := s.ids[string(name)]
+	if !ok || int(id) >= len(s.names) {
+		return "", false
+	}
+	return s.names[id], true
 }
 
 // streamScratch is a worker's memory for encoding one partition at a time.
@@ -144,6 +157,9 @@ func (s *streamEncoder) lookupBytes(w *streamScratch, name []byte) uint32 {
 func (s *streamEncoder) define(w *streamScratch, name string) uint32 {
 	id := uint32(len(s.ids))
 	s.ids[name] = id
+	if s.keepNames {
+		s.names = append(s.names, name)
+	}
 	w.names = binary.AppendUvarint(w.names, uint64(len(name)))
 	w.names = append(w.names, name...)
 	w.nameEnds = append(w.nameEnds, len(w.names))
