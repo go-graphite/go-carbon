@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -205,9 +207,9 @@ func handoffTestConfigWithRetention(t *testing.T, root, retention string) *Confi
 	cfg.Carbonserver.TrieIndex = true
 	cfg.Carbonserver.ConcurrentIndex = true
 	cfg.Carbonserver.RealtimeIndex = 100
-	// Repeated full index snapshots are incidental to input handoff. Keep them
-	// active without letting snapshot I/O starve the paced TCP writers.
-	cfg.Carbonserver.ScanFrequency = &Duration{200 * time.Millisecond}
+	// Startup and explicit requests publish the snapshots these tests need.
+	// Realtime indexing covers new input between those scans.
+	cfg.Carbonserver.ScanFrequency = &Duration{time.Hour}
 	cfg.Carbonserver.FileListCache = filepath.Join(root, "flc")
 	cfg.Carbonserver.FileListCacheVersion = 2
 	cfg.Carbonserver.QueryCacheEnabled = false
@@ -234,10 +236,11 @@ func startHandoffTestApp(t *testing.T, app *App) *Config {
 func awaitHandoffSnapshot(t *testing.T, app *App) {
 	t.Helper()
 	cs := app.Carbonserver
+	cs.WaitForWarmup()
 	awaitTestProgress(t, "initial handoff index", func() bool {
 		return cs.CurrentFileIndex() != nil
 	}, testLogProgress)
-	if !cs.HasMappedIndex() {
+	if !cs.UsesSharedCatalogIndex() && !cs.HasMappedIndex() {
 		// The first scan may publish a heap trie. Request the ordinary
 		// follow-up scan instead of restarting the whole app to map it.
 		cs.RequestFileScan()
@@ -253,6 +256,25 @@ func handoffSuccessor(t *testing.T, input bool) string {
 		capabilities += ",input"
 	}
 	return filepath.Join(os.Getenv(testHandoffSuccessorDir), capabilities)
+}
+
+// A small suffix can fit in the socket buffer. For a handoff, send EOF so
+// the successor can finish reading the suffix. Otherwise wait for the
+// predecessor to close the connection without a signal from the client.
+func finishHandoffClient(conn net.Conn, handedOver bool) error {
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	if handedOver {
+		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			return err
+		}
+		_, err := io.Copy(io.Discard, conn)
+		return err
+	}
+	var data [1]byte
+	_, err := conn.Read(data[:])
+	return err
 }
 
 // TestRestartHandsInputOver restarts a store while clients keep writing on the
@@ -276,7 +298,7 @@ func testRestartHandsInputOver(t *testing.T) {
 		{"legacy shared owner reads only", false, true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if isolatedHandoffTestProcess(t) {
+			if isolatedTestProcess(t) {
 				return
 			}
 			defer zapwriter.Test()()
@@ -356,7 +378,10 @@ func testRestartHandsInputOver(t *testing.T) {
 			last := map[int]int{}
 			finishWriting := make(chan struct{})
 			finishClients := sync.OnceFunc(func() { close(finishWriting) })
-			t.Cleanup(finishClients)
+			t.Cleanup(func() {
+				finishClients()
+				wg.Wait()
+			})
 			for c := range clients {
 				conn, err := net.Dial("tcp", cfg.Tcp.Listen)
 				if err != nil {
@@ -378,18 +403,11 @@ func testRestartHandsInputOver(t *testing.T) {
 						lastMu.Lock()
 						last[c] = seq
 						lastMu.Unlock()
-						time.Sleep(2 * time.Millisecond)
-					}
-					if tc.input {
-						// Wait for the successor to consume the last writes.
-						if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
-							failed.Store(c, err)
-						} else if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
-							failed.Store(c, err)
-						} else if _, err := io.Copy(io.Discard, conn); err != nil {
-							failed.Store(c, err)
+						if seq < perClient-32 {
+							time.Sleep(2 * time.Millisecond)
 						}
 					}
+					recordHandoffClose(t, &failed, c, finishHandoffClient(conn, tc.input), tc.input)
 				})
 			}
 			deadline := time.Now().Add(5 * time.Second)
@@ -584,4 +602,19 @@ func testRestartHandsInputOver(t *testing.T) {
 			}
 		})
 	}
+}
+
+func recordHandoffClose(t *testing.T, failed *sync.Map, client int, err error, handedOver bool) {
+	t.Helper()
+	if handedOver {
+		if err != nil {
+			failed.Store(client, err)
+		}
+		return
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) {
+		failed.Store(client, err)
+		return
+	}
+	t.Errorf("client %d never saw input close: %v", client, err)
 }

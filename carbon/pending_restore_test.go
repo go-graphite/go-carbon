@@ -72,7 +72,7 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 	cfg.Carbonserver.TrieIndex = true
 	cfg.Carbonserver.ConcurrentIndex = true
 	cfg.Carbonserver.RealtimeIndex = 100
-	cfg.Carbonserver.ScanFrequency = &Duration{200 * time.Millisecond}
+	cfg.Carbonserver.ScanFrequency = &Duration{time.Hour}
 	cfg.Carbonserver.FileListCache = filepath.Join(t.TempDir(), "flc")
 	cfg.Carbonserver.FileListCacheVersion = 2
 	cfg.Carbonserver.QueryCacheEnabled = false
@@ -84,13 +84,8 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 	defer first.Stop()
 	stamp := time.Now().Unix() - 60
 	first.Cache.Add(points.OnePoint("existing.metric", 1, stamp))
-	deadline := time.Now().Add(5 * time.Second)
-	for !first.Cache.IsEmpty() || !first.Carbonserver.HasMappedIndex() {
-		if time.Now().After(deadline) {
-			t.Fatal("first live snapshot did not complete", zapwriter.TestString())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	awaitTestProgress(t, "first writeout", first.Cache.IsEmpty, func() any { return first.Cache.Size() })
+	awaitHandoffSnapshot(t, first)
 	first.Lock()
 	first.Persister.Stop()
 	first.Persister = nil
@@ -173,7 +168,7 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 	go func() { done <- next.Start() }()
 	defer next.Stop()
 	defer releaseTail()
-	deadline = time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(zapwriter.TestString(), "serving reads from pending checkpoint") {
 		select {
 		case err := <-done:

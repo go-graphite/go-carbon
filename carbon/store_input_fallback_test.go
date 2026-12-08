@@ -352,18 +352,19 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 		{"capable successor never asks", "silent", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if isolatedHandoffTestProcess(t) {
+			if isolatedFallbackTestProcess(t) {
 				return
 			}
 			defer zapwriter.Test()()
 			saved := inputHandoffTimeout
 			// Keep the slow flush beyond the fallback no-request window.
-			inputHandoffTimeout = 300 * time.Millisecond
+			const fallbackTimeout = time.Second
+			inputHandoffTimeout = fallbackTimeout
 			// The capable case checks uninterrupted ownership transfer, not
 			// the duration of opening a real store on a busy test machine.
 			// Only fallback cases need the short no-request deadline. Keep
 			// their slow-flush regression independent of that startup budget.
-			const slowFlush = 450 * time.Millisecond
+			const slowFlush = fallbackTimeout + 50*time.Millisecond
 			if tc.successor == "handoff" {
 				inputHandoffTimeout = time.Minute
 			}
@@ -381,15 +382,7 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 			first.Config = cfg
 			cfg = startHandoffTestApp(t, first)
 			defer first.Stop()
-			deadline := time.Now().Add(5 * time.Second)
-			// Completed conversion uses the catalog index; input-only handoff
-			// does not require a memory-mapped filesystem snapshot.
-			for first.Carbonserver.CurrentFileIndex() == nil {
-				if time.Now().After(deadline) {
-					t.Fatal("initial index did not complete")
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			awaitHandoffSnapshot(t, first)
 			// The flush exceeds the fallback no-request deadline. A capable
 			// successor has a separate startup budget and must keep input live.
 			flusher := &slowFlusher{db: first.MetricStore, delay: slowFlush}
@@ -500,8 +493,6 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 				if err != nil {
 					t.Fatal("next start", err, zapwriter.TestString())
 				}
-			// Under the race detector a successor replays a 3 s tail
-			// (185k points) in about 40 s.
 			case <-time.After(120 * time.Second):
 				t.Fatal("next did not start", zapwriter.TestString())
 			}
@@ -523,13 +514,13 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 			// else can change: what clients meant to write but no receiver
 			// accepted never arrives.
 			var result fallbackCheck
-			deadline = time.Now().Add(30 * time.Second)
+			deadline := time.Now().Add(30 * time.Second)
 			for {
 				result = checkFallback(t, cfg.Carbonserver.Listen, &accepted, clients)
 				if result.missing+result.zeroed+result.other == 0 || time.Now().After(deadline) {
 					break
 				}
-				time.Sleep(200 * time.Millisecond)
+				time.Sleep(20 * time.Millisecond)
 			}
 			var reconnects, dropped int64
 			for _, c := range clients {

@@ -28,14 +28,13 @@ func batchReplayOwner() *startupInput {
 }
 
 func TestCaptureBatchStoredDifferential(t *testing.T) {
-	t.Parallel() // Children own isolated processes in the bounded storage pool.
+	t.Parallel()
 	t.Run("legacy", func(t *testing.T) { captureStoredDifferential(t, false) })
 	t.Run("inputlog", func(t *testing.T) { captureStoredDifferential(t, true) })
 }
 func captureStoredDifferential(t *testing.T, newFormat bool) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	enc, _ := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
 	defer enc.Close()
 	bits := []uint64{0, 1 << 63, 1, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000042, 0x3ff0000000000001}

@@ -4,6 +4,7 @@ package carbon
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -528,28 +529,21 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupInputCrashProcess$")
 			cmd.Env = append(os.Environ(), "HANDOFF_CRASH_STAGE="+stage, "HANDOFF_CRASH_STAMP="+strconv.FormatInt(stamp, 10), "HANDOFF_CRASH_TAIL="+tail, "HANDOFF_CRASH_CONFIG="+path)
-			out, err := cmd.CombinedOutput()
-			var processExit *exec.ExitError
-			if !errors.As(err, &processExit) || processExit.ExitCode() != 99 {
-				t.Fatalf("crash child: %v\n%s", err, out)
-			}
-			actual := New(path)
-			if err := actual.ParseConfig(); err != nil {
+			var out bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &out
+			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
-			if err := actual.Start(); err != nil {
-				t.Fatal(err, zapwriter.TestString())
-			}
-			defer actual.Stop()
-			if strings.HasPrefix(stage, "direct_") && actual.startupInput != nil {
-				awaitCapture(t, func() bool { return allCaptureLive(actual.startupInput) })
-			}
-			if stage != "after_live" && stage != "after_pending_retirement" && !directCrashHasInput(stage) {
-				for _, p := range startupPoints(stamp, 2) {
-					actual.Cache.Add(p)
+			waited := false
+			defer func() {
+				if !waited {
+					cancel()
+					_ = cmd.Wait()
 				}
-			}
+			}()
 			// The oracle writes the same logical sequence without any restart.
+			// Its files are independent of the crash child's, so prepare it
+			// while the child is running.
 			refPath, refCfg := incrementalAppFixture(t)
 			refCfg.Whisper.OutOfOrder = true
 			if err := os.WriteFile(refCfg.Whisper.SchemasFilename, []byte("[all]\npattern = .*\nretentions = 1s:2m,5s:10m,30s:1h\n"), 0600); err != nil {
@@ -578,6 +572,28 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 			if stage == "direct_next_epoch" {
 				for _, p := range directNextEpochPoints(stamp) {
 					ref.Cache.Add(p)
+				}
+			}
+			err = cmd.Wait()
+			waited = true
+			var processExit *exec.ExitError
+			if !errors.As(err, &processExit) || processExit.ExitCode() != 99 {
+				t.Fatalf("crash child: %v\n%s", err, &out)
+			}
+			actual := New(path)
+			if err := actual.ParseConfig(); err != nil {
+				t.Fatal(err)
+			}
+			if err := actual.Start(); err != nil {
+				t.Fatal(err, zapwriter.TestString())
+			}
+			defer actual.Stop()
+			if strings.HasPrefix(stage, "direct_") && actual.startupInput != nil {
+				awaitCapture(t, func() bool { return allCaptureLive(actual.startupInput) })
+			}
+			if stage != "after_live" && stage != "after_pending_retirement" && !directCrashHasInput(stage) {
+				for _, p := range startupPoints(stamp, 2) {
+					actual.Cache.Add(p)
 				}
 			}
 			for _, app := range []*App{actual, ref} {

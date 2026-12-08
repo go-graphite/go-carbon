@@ -48,10 +48,7 @@ func TestOrderedRestoreWithRetainedCapturePressure(t *testing.T) {
 	cfg.Cache.MaxSize = 0
 	writeSharedConfig(t, path, cfg)
 	old := startIncrementalApp(t, path)
-	if !old.Carbonserver.HasMappedIndex() {
-		old.Stop()
-		old = startIncrementalApp(t, path)
-	}
+	awaitHandoffSnapshot(t, old)
 	defer old.Stop()
 	old.Persister.Stop()
 	old.Persister = nil

@@ -44,6 +44,7 @@ func testNativeCopyAfterRestoreBeforeSavedWriteout(t *testing.T, liveClaims bool
 	cfg.Whisper.StorageBackend, cfg.Whisper.StoreDir = "pebble-chunk", t.TempDir()
 	cfg.Whisper.StoreEncoding = "exact"
 	cfg.Whisper.StoreCacheSize, cfg.Whisper.StoreMemTableSize = 1<<20, 1<<20
+	cfg.Carbonserver.ScanFrequency = &Duration{time.Hour}
 	cfg.Buckyd.Enabled, cfg.Buckyd.Bind = true, "127.0.0.1:0"
 	cfg.Cache.MaxSize = 2_000_000
 	first := New(path)
@@ -54,7 +55,12 @@ func testNativeCopyAfterRestoreBeforeSavedWriteout(t *testing.T, liveClaims bool
 	t.Cleanup(first.Stop)
 	stamp := time.Now().Unix() - 1100
 	first.Cache.Add(points.OnePoint("anchor", 1, stamp))
-	waitExpiration(t, func() bool { return first.Cache.IsEmpty() && first.Carbonserver.HasMappedIndex() })
+	waitExpiration(t, first.Cache.IsEmpty)
+	first.Carbonserver.WaitForWarmup()
+	if !first.Carbonserver.HasMappedIndex() {
+		first.Carbonserver.RequestFileScan()
+		waitExpiration(t, first.Carbonserver.HasMappedIndex)
+	}
 	first.Persister.Stop()
 	first.Persister = nil
 	// Admission and readiness depend on pending names, not points per name.
@@ -164,12 +170,15 @@ func testNativeCopyAfterRestoreBeforeSavedWriteout(t *testing.T, liveClaims bool
 	default:
 	}
 	ctx := context.Background()
-	donor, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	// Donor and oracle stay open through the comparison. Syncing each
+	// mutation adds disk latency without exercising the restart of next.
+	options := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
+	donor, err := store.Open(t.TempDir(), options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer donor.Close()
-	reference, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	reference, err := store.Open(t.TempDir(), options)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,7 +8,6 @@ import (
 	"os"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/go-graphite/go-carbon/cache"
 	"github.com/go-graphite/go-carbon/internal/handoff"
@@ -44,16 +43,20 @@ func TestStartupHistoryListsEveryLockedOlderPartition(t *testing.T) {
 	})
 	defer release()
 	const partitions = 256
-	var historyBytes int64
+	const firstLockedPartition = 52
+	var historyBytes, beforeFirstLock int64
 	for i := range partitions {
 		path := fmt.Sprintf("%s.capture-epoch-%020d.%06d.%012d.tail.bin", s.path, s.epoch-1, i, 2)
 		p := points.OnePoint(fmt.Sprintf("history.%d", i), math.Float64frombits(0x8000000000000000+uint64(i)), int64(1700000000+i))
 		frame := capturetest.Encode(encoder, p.AppendBinary(nil), nil, 1)
 		historyBytes += int64(len(frame))
+		if i < firstLockedPartition {
+			beforeFirstLock += int64(len(frame))
+		}
 		if err := os.WriteFile(path, frame, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if i == 52 || i == 133 || i == 160 {
+		if i == firstLockedPartition || i == 133 || i == 160 {
 			unlock, err := handoff.LockExclusive(path)
 			if err != nil {
 				t.Fatal(err)
@@ -62,12 +65,17 @@ func TestStartupHistoryListsEveryLockedOlderPartition(t *testing.T) {
 		}
 	}
 	app.finishStartupInput(core)
-	awaitCapture(t, func() bool { return s.size.Load() > 0 || s.historyReady.Load() })
+	// All earlier partitions must be open before replay tries the first
+	// held lock. Join that point in the discovery loop before releasing it.
+	awaitCapture(t, func() bool { return s.size.Load() >= beforeFirstLock || s.historyReady.Load() })
+	if got := s.size.Load(); got != beforeFirstLock {
+		t.Errorf("opened %d bytes while the first lock was held, want %d", got, beforeFirstLock)
+	}
 	early := false
 	select {
 	case <-s.legacyDone:
 		early = true
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 	if got := s.historyPendingBytes.Load(); got != historyBytes {
 		t.Errorf("pending history bytes %d, want %d", got, historyBytes)

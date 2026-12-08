@@ -3,7 +3,6 @@ package carbonserver
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"sync"
@@ -11,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 	"go.uber.org/zap"
@@ -119,24 +119,26 @@ func benchmarkRenderRangeLatency(b *testing.B, mix string, readers int, enabled 
 // than counting Store.Fetch calls or in-memory continuation/state-cache hits.
 func TestRenderRangeStorageReads(t *testing.T) {
 	if testing.Short() {
-		t.Skip("requires packed blocks and independent on-disk checkpoints")
+		t.Skip("requires packed blocks and independent checkpoints")
 	}
 	if isolatedCarbonserverTest(t) {
 		return
 	}
 	// All four arms start with the same packed data. Checkpoint shares
 	// immutable tables, while each arm gets its own updates and caches.
+	// Count Pebble reads on a memory filesystem to avoid device latency.
 	const metrics = 3
-	_, seed, _, first, count := sealedRenderFixture(t, metrics)
+	fs := vfs.NewMem()
+	_, seed, _, first, count := sealedRenderFixture(t, fs, "seed", metrics)
 	for _, memo := range []bool{true, false} {
 		results := map[bool][]uint64{}
 		for _, enabled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("memo%v/cache%v", memo, enabled), func(t *testing.T) {
-				dir := filepath.Join(t.TempDir(), "checkpoint")
+				dir := fmt.Sprintf("memo%v-cache%v", memo, enabled)
 				if err := seed.Checkpoint(dir); err != nil {
 					t.Fatal(err)
 				}
-				db := openSealedRenderStore(t, dir, &whisperio.ContinuationCodec{})
+				db := openSealedRenderStore(t, fs, dir, &whisperio.ContinuationCodec{})
 				l := NewCarbonserverListener(nil)
 				l.logger = zap.NewNop()
 				l.SetMetricStore(db)

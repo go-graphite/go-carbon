@@ -29,9 +29,8 @@ func writeMigrationLease(t *testing.T, path string, workers int, generation uint
 }
 
 func TestMigrationBudgetResizesAndExpires(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	now := time.Now()
 	path := filepath.Join(t.TempDir(), "control.json")
 	b := newMigrationBudget(4)

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
@@ -60,7 +61,8 @@ func (s *pausedReadHandoffStore) TryUpdateManyMaintained(ctx context.Context, na
 func TestSharedReadDoesNotWaitForCommit(t *testing.T) {
 	t.Parallel()
 	now := time.Now().Unix()
-	root, seed := slowCommitFixture(t, now)
+	fs := vfs.NewMem()
+	root, seed := slowCommitFixture(t, fs, now)
 	for _, maintained := range []bool{false, true} {
 		for _, phase := range []string{"before-commit", "after-commit", "failed-commit"} {
 			label := phase
@@ -68,7 +70,7 @@ func TestSharedReadDoesNotWaitForCommit(t *testing.T) {
 				label += "/maintained"
 			}
 			t.Run(label, func(t *testing.T) {
-				checkReadDuringSlowSharedCommit(t, root, seed, now, phase, maintained)
+				checkReadDuringSlowSharedCommit(t, fs, root, seed, now, phase, maintained)
 			})
 		}
 	}
@@ -76,7 +78,19 @@ func TestSharedReadDoesNotWaitForCommit(t *testing.T) {
 
 const slowCommitMetric = "slow.commit.handoff"
 
-func slowCommitFixture(t *testing.T, now int64) (string, *store.Store) {
+type slowCommitFS struct {
+	vfs.FS
+	source string
+}
+
+func (fs slowCommitFS) Stat(name string) (os.FileInfo, error) {
+	if name == fs.source {
+		return os.Stat(name)
+	}
+	return fs.FS.Stat(name)
+}
+
+func slowCommitFixture(t *testing.T, fs vfs.FS, now int64) (string, *store.Store) {
 	t.Helper()
 	root, destination := t.TempDir(), t.TempDir()
 	path := filepath.Join(root, "slow", "commit", "handoff.wsp")
@@ -94,7 +108,7 @@ func slowCommitFixture(t *testing.T, now int64) (string, *store.Store) {
 	if err = w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	seed := openSlowCommitStore(t, root, destination)
+	seed := openSlowCommitStore(t, fs, root, destination)
 	p := persister.NewWhisper(root, nil, persister.NewWhisperAggregation(), nil, nil, nil, nil)
 	p.SetMetricStore(seed)
 	if err := p.SetIncrementalMigration(seed, destination); err != nil {
@@ -106,12 +120,13 @@ func slowCommitFixture(t *testing.T, now int64) (string, *store.Store) {
 	return root, seed
 }
 
-func openSlowCommitStore(t *testing.T, root, destination string) *store.Store {
+func openSlowCommitStore(t *testing.T, fs vfs.FS, root, destination string) *store.Store {
 	t.Helper()
-	db, err := store.Open(destination, store.Options{
+	options := store.Options{
 		ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: root,
 		CacheSize: 1 << 20, MemTableSize: 1 << 20,
-	})
+	}
+	db, err := store.Open(destination, options.WithFS(slowCommitFS{FS: fs, source: root}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,14 +138,15 @@ func openSlowCommitStore(t *testing.T, root, destination string) *store.Store {
 	return db
 }
 
-func checkReadDuringSlowSharedCommit(t *testing.T, root string, seed *store.Store, now int64, phase string, maintained bool) {
+func checkReadDuringSlowSharedCommit(t *testing.T, fs vfs.FS, root string, seed *store.Store, now int64, phase string, maintained bool) {
 	// Each writer starts from the same owned metric. The source is shared
-	// read-only, and every commit touches a separate on-disk database.
+	// read-only, and every commit touches a separate Pebble checkpoint.
+	// The gate controls commit ordering, so these copies need no device I/O.
 	destination := filepath.Join(t.TempDir(), "checkpoint")
 	if err := seed.Checkpoint(destination); err != nil {
 		t.Fatal(err)
 	}
-	db := openSlowCommitStore(t, root, destination)
+	db := openSlowCommitStore(t, fs, root, destination)
 	const metric = slowCommitMetric
 	c := cache.New()
 	queue := make(chan string, 1)

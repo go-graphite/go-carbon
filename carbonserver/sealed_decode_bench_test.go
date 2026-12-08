@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
@@ -25,17 +26,18 @@ import (
 // newSealedRenderFixture packs and verifies a small deterministic v9 render fixture.
 func newSealedRenderFixture(b testing.TB) (*CarbonserverListener, *store.Store, *whisperio.ContinuationCodec, int, int) {
 	b.Helper()
-	return sealedRenderFixture(b, 8)
+	return sealedRenderFixture(b, vfs.Default, b.TempDir(), 8)
 }
 
 const sealedRenderNow = 1700100000
 
-func openSealedRenderStore(t testing.TB, dir string, codec *whisperio.ContinuationCodec) *store.Store {
+func openSealedRenderStore(t testing.TB, fs vfs.FS, dir string, codec *whisperio.ContinuationCodec) *store.Store {
 	t.Helper()
-	db, err := store.Open(dir, store.Options{ExactBlocks: true, TimeBuckets: true,
+	options := store.Options{ExactBlocks: true, TimeBuckets: true,
 		Continuation: codec, CacheSize: 16 << 20,
 		MetadataCacheSize: 4 << 20, MemTableSize: 4 << 20,
-		Now: func() time.Time { return time.Unix(sealedRenderNow, 0) }})
+		Now: func() time.Time { return time.Unix(sealedRenderNow, 0) }}
+	db, err := store.Open(dir, options.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,13 +49,13 @@ func openSealedRenderStore(t testing.TB, dir string, codec *whisperio.Continuati
 	return db
 }
 
-func sealedRenderFixture(b testing.TB, metrics int) (*CarbonserverListener, *store.Store, *whisperio.ContinuationCodec, int, int) {
+func sealedRenderFixture(b testing.TB, fs vfs.FS, dir string, metrics int) (*CarbonserverListener, *store.Store, *whisperio.ContinuationCodec, int, int) {
 	b.Helper()
 	const count = 16384
 	const first = sealedRenderNow - count - 3600
 	ctx := context.Background()
 	codec := &whisperio.ContinuationCodec{}
-	db := openSealedRenderStore(b, b.TempDir(), codec)
+	db := openSealedRenderStore(b, fs, dir, codec)
 	rng := rand.New(rand.NewSource(73))
 	want := make(map[string][]float64)
 	for m := range metrics {

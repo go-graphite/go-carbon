@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"go.uber.org/zap"
 )
 
@@ -17,7 +18,7 @@ import (
 // unpruned, uncached render is the byte oracle; no durable data changes on toggle.
 func TestReadPathPackedV9RenderOracle(t *testing.T) {
 	t.Parallel()
-	l, _, codec, first, count := sealedRenderFixture(t, 3)
+	l, _, codec, first, count := sealedRenderFixture(t, vfs.NewMem(), "store", 3)
 	var pruning atomic.Bool
 	codec.RangeReadsEnabled = pruning.Load
 	l.initializeCaches()
@@ -77,7 +78,7 @@ func TestReadPathPackedV9RenderOracle(t *testing.T) {
 // Publish policy while readers build keys and use the old/new prefix namespaces.
 func TestReadPathConcurrentPolicyToggle(t *testing.T) {
 	t.Parallel()
-	l, _, codec, first, count := sealedRenderFixture(t, 2)
+	l, _, codec, first, count := sealedRenderFixture(t, vfs.NewMem(), "store", 2)
 	var pruning atomic.Bool
 	codec.RangeReadsEnabled = pruning.Load
 	targets := map[timeRange][]target{{int32(first + count/2), int32(first + count)}: {{"sealed.render.m1", "sealed.render.m1"}}}
