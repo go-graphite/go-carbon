@@ -381,17 +381,19 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 		if tail.source == nil {
 			tail.source = s.legacy.stream.NextCaptured()
 		}
-		add := func(source *cache.RecoverySource) func(*points.Points) {
-			return func(p *points.Points) {
+		add := func(source *cache.RecoverySource) func(*points.Points) bool {
+			return func(p *points.Points) bool {
 				for !core.HasRecoveryCapacityFor(p.Metric, len(p.Data)) {
 					if cancelled() {
-						return
+						return false
 					}
 					time.Sleep(time.Millisecond)
 				}
-				if !cancelled() {
-					core.AddRecoveredFrom(p, source)
+				if cancelled() {
+					return false
 				}
+				core.AddRecoveredFrom(p, source)
+				return true
 			}
 		}
 		replayLog := func() error {
@@ -487,15 +489,11 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 			} else {
 				// Keep the reader's consumed record frontier separate from read-ahead.
 				buffer := bufio.NewReaderSize(reader, 1<<20)
-				apply := add(seg.source)
-				e = points.ReadBinary(buffer, func(p *points.Points) {
-					apply(p)
-					if !cancelled() {
-						loaded += len(p.Data)
-						pos, _ := section.Seek(0, io.SeekCurrent)
-						advance(offset + pos - int64(buffer.Buffered()))
-					}
-				})
+				consumed := func() int64 {
+					pos, _ := section.Seek(0, io.SeekCurrent)
+					return offset + pos - int64(buffer.Buffered())
+				}
+				loaded, e = replayLegacyParallel(buffer, legacyReplayWorkers(), 64<<20, consumed, add(seg.source), cancelled, advance)
 			}
 			if e != nil && !errors.Is(e, io.EOF) && !errors.Is(e, io.ErrUnexpectedEOF) {
 				return e
