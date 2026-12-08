@@ -239,6 +239,10 @@ func (m *mover) runCopyWorkers(ctx context.Context, report func(error)) error {
 // failures bisect the task to isolate and durably record the offending name;
 // siblings continue without accepting a bad proof as a verified copy.
 func (m *mover) executeMaximumSpeed(ctx context.Context, t task) error {
+	delay := m.maxSpeedRetryInterval
+	if delay == 0 {
+		delay = min(m.tick, 5*time.Second)
+	}
 	for {
 		t = m.pendingNative(t)
 		err := m.execute(ctx, t)
@@ -248,7 +252,7 @@ func (m *mover) executeMaximumSpeed(ctx context.Context, t task) error {
 		retry, integrity := maximumSpeedErrorKind(err)
 		if retry {
 			event("maximum_speed_retry", map[string]any{"source": t.Source, "target": t.Target, "stream": t.Stream, "start": t.Start, "end": t.End, "error": err.Error()})
-			if err := sleepContext(ctx, min(m.tick, 5*time.Second)); err != nil {
+			if err := sleepContext(ctx, delay); err != nil {
 				return err
 			}
 			continue

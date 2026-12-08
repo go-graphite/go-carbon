@@ -42,7 +42,9 @@ type fakeSync struct {
 
 const syncTestNow = int64(1_800_000_000)
 
-var syncTestSchema = []syncArchive{{Step: 60, Points: 7 * 1440}, {Step: 3600, Points: 24 * 365}}
+// The fine archive covers both minute repairs. The coarse archive reaches the
+// 30-day repair outside the fine archive, and both are beyond the short tier.
+var syncTestSchema = []syncArchive{{Step: 60, Points: 4 * 1440}, {Step: 3600, Points: 24 * 32}}
 
 func newFakeSync() *fakeSync {
 	return &fakeSync{stores: map[string]*fakeSyncStore{}, forbidden: map[string]bool{}, hide: map[string]bool{}, noDigest: map[string]bool{}}
@@ -644,28 +646,36 @@ func (f *fakeSync) CopyWindow(ctx context.Context, source, target string, names 
 
 func TestSyncVerifyConcurrencyBitExact(t *testing.T) {
 	t.Parallel()
-	var want map[string]uint64
-	for _, workers := range []int{0, 8} {
-		f, o, holes := threeSources(t)
-		o.verifyStreams = workers
-		for i, v := range []float64{0, math.Copysign(0, -1), math.SmallestNonzeroFloat64, math.MaxFloat64} {
-			f.store(syncT).points["a.clean"][60][holes[0]+int64(i)*60] = v
-		}
-		if err := runSync(context.Background(), o, f); err != nil {
-			t.Fatal(err)
-		}
-		got := map[string]uint64{}
-		for name, steps := range f.store(syncT).points {
-			for step, points := range steps {
-				for timestamp, value := range points {
-					got[fmt.Sprintf("%s/%d/%d", name, step, timestamp)] = math.Float64bits(value)
+	workerCounts := []int{0, 8}
+	results := make([]map[string]map[int64]map[int64]uint64, len(workerCounts))
+	t.Run("compare", func(t *testing.T) {
+		for i, workers := range workerCounts {
+			t.Run(fmt.Sprint(workers), func(t *testing.T) {
+				t.Parallel()
+				f, o, holes := threeSources(t)
+				o.verifyStreams = workers
+				for offset, value := range []float64{0, math.Copysign(0, -1), math.SmallestNonzeroFloat64, math.MaxFloat64} {
+					f.store(syncT).points["a.clean"][60][holes[0]+int64(offset)*60] = value
 				}
-			}
+				if err := runSync(context.Background(), o, f); err != nil {
+					t.Fatal(err)
+				}
+				got := make(map[string]map[int64]map[int64]uint64)
+				for name, steps := range f.store(syncT).points {
+					got[name] = make(map[int64]map[int64]uint64)
+					for step, points := range steps {
+						bits := make(map[int64]uint64, len(points))
+						for timestamp, value := range points {
+							bits[timestamp] = math.Float64bits(value)
+						}
+						got[name][step] = bits
+					}
+				}
+				results[i] = got
+			})
 		}
-		if want == nil {
-			want = got
-		} else if !reflect.DeepEqual(got, want) {
-			t.Fatal("verification worker count changed target point bits")
-		}
+	})
+	if !reflect.DeepEqual(results[0], results[1]) {
+		t.Fatal("verification worker count changed target point bits")
 	}
 }

@@ -157,6 +157,7 @@ func TestSyncReceiptResumeLegacySpill(t *testing.T) {
 }
 
 func TestSyncReceiptResumeChangedBatchAndDuplicate(t *testing.T) {
+	t.Parallel()
 	s, j := phaseResumeFixture(t)
 	s.sum.Discovered = 4
 	s.o.batch = 3
@@ -178,6 +179,7 @@ func TestSyncReceiptResumeChangedBatchAndDuplicate(t *testing.T) {
 }
 
 func TestSyncReceiptResumeContradiction(t *testing.T) {
+	t.Parallel()
 	for _, verify := range []bool{false, true} {
 		t.Run(fmt.Sprint(verify), func(t *testing.T) {
 			s, j := phaseResumeFixture(t)
@@ -204,6 +206,7 @@ func TestSyncReceiptResumeContradiction(t *testing.T) {
 }
 
 func TestSyncReceiptSpillCorruptionFallsBack(t *testing.T) {
+	t.Parallel()
 	j, s := checkpointFixture(t)
 	defer j.close()
 	s.startVerificationCheckpoint()

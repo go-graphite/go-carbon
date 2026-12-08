@@ -128,13 +128,15 @@ func TestSyncVerifyResumeDifferential(t *testing.T) {
 	wantRows := semanticSyncRows(t, o.state)
 	rng := rand.New(rand.NewSource(1212))
 	for trial := 0; trial < 4; trial++ {
+		cut := 1 + int64(rng.Intn(7))
 		t.Run(fmt.Sprint(trial), func(t *testing.T) {
+			t.Parallel()
 			f, o, _ := threeSources(t)
 			o.streams = 1
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			f.cancel = cancel
-			f.failAfter = 1 + int64(rng.Intn(7))
+			f.failAfter = cut
 			err := runSync(ctx, o, f)
 			if err == nil {
 				t.Fatal("expected mid-verify interruption")

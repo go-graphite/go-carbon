@@ -127,7 +127,10 @@ func (f *interruptedGapfill) CopyWindow(ctx context.Context, source, target stri
 
 func TestReadyGapfillInterruptedWindowKeepsReceipts(t *testing.T) {
 	t.Parallel()
-	base, o, r := newGapfillFixture(t)
+	// This case needs a complete first receipt and an interrupted second
+	// window. The other gapfill cases exercise longer discovery and copy runs.
+	base, o, r := newReadyFixture(t, 3)
+	base.listPageSize, o.batch = 2, 2
 	first, second := syncTestNow-8*3600, syncTestNow-4*3600
 	delete(base.store(syncT).points["metric.000"][3600], first)
 	delete(base.store(syncT).points["metric.000"][3600], second)

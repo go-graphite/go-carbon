@@ -26,7 +26,9 @@ import (
 )
 
 type options struct {
-	stallNow func() time.Time // optional clock for resilient-copy stall accounting
+	stallNow              func() time.Time // optional clock for resilient-copy stall accounting
+	wholePollInterval     time.Duration    // zero uses the normal worker status interval
+	maxSpeedRetryInterval time.Duration    // zero uses the normal maximum-speed retry interval
 	// debtGuardOff drops the compaction-debt governor: the tuner's debt pause
 	// and baseline requirement, and (via chunkstore.TransferDebtGuardHeader) the
 	// target's transfer-max-compaction-debt 429. Hard limits stay.

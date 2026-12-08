@@ -92,6 +92,7 @@ func TestTargetHealthCacheHysteresisAndOverflow(t *testing.T) {
 }
 
 func TestTargetHealthMonitorFailureReleasesWaiters(t *testing.T) {
+	t.Parallel()
 	var unavailable atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if unavailable.Load() {
@@ -159,6 +160,7 @@ func TestTargetHealthReadLabelledMetrics(t *testing.T) {
 }
 
 func TestTargetHealthReadRejectsInvalidMetrics(t *testing.T) {
+	t.Parallel()
 	for _, body := range []string{
 		"cache_points 75\ncache_limit_points 100\n",
 		"cache_points 75\ncache_limit_points 0\ncache_overflow_dropped_points_total 0\n",
@@ -252,6 +254,7 @@ func TestTargetHealthCopyAndNativeBatchCancellation(t *testing.T) {
 }
 
 func TestTargetHealthProgressFile(t *testing.T) {
+	t.Parallel()
 	g := newTargetHealthGate("target", .75, .60)
 	g.update(targetHealthSample{points: 80, limit: 100}, nil)
 	path := filepath.Join(t.TempDir(), "progress.json")
@@ -275,6 +278,7 @@ func TestTargetHealthProgressFile(t *testing.T) {
 }
 
 func TestTargetHealthCopyResumesWithoutSkipping(t *testing.T) {
+	t.Parallel()
 	f, from, to := newFakeCopy(t, []string{"kept.a", "kept.b"})
 	o := copyTestOptions(t, from, to)
 	o.streams, o.maxNames = 1, 1
@@ -325,6 +329,7 @@ func TestTargetHealthCopyResumesWithoutSkipping(t *testing.T) {
 }
 
 func TestTargetHealthFlagsAndResume(t *testing.T) {
+	t.Parallel()
 	c, err := parseSyncCommand(syncCLIArgs(t))
 	if err != nil {
 		t.Fatal(err)

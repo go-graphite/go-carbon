@@ -98,6 +98,7 @@ func TestProofCloseoutAllHoldersInterruptedResume(t *testing.T) {
 	}
 }
 func TestProofCloseoutRetainsChangedCatalog(t *testing.T) {
+	t.Parallel()
 	o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir()}
 	seedProofCloseoutCatalog(t, o, "a\t1\t1\n")
 	if err := beginProofCloseout(o, false); err != nil {
@@ -185,6 +186,7 @@ func TestProofCloseoutDoesNotResealChangedFrontier(t *testing.T) {
 }
 
 func TestProofCloseoutAuthenticatesPriorHolder(t *testing.T) {
+	t.Parallel()
 	secret := []byte("prior-holder-secret")
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, err := jwt.Parse(r.Header.Get("X-Buckyd-Authorization"), func(*jwt.Token) (any, error) { return secret, nil })
@@ -207,6 +209,7 @@ func TestProofCloseoutAuthenticatesPriorHolder(t *testing.T) {
 }
 
 func TestProofCloseoutLargeReceipt(t *testing.T) {
+	t.Parallel()
 	o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir()}
 	identity, err := syncIdentity(o)
 	if err != nil {

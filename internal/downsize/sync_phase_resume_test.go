@@ -240,6 +240,7 @@ func TestSyncPhaseResumeCompletedRoundsUseOnlyReceipts(t *testing.T) {
 }
 
 func TestSyncPhaseResumeMissingReceiptIsSparse(t *testing.T) {
+	t.Parallel()
 	s, j := phaseResumeFixture(t)
 	s.sum.Discovered = 2
 	if err := os.WriteFile(s.unionPath(), []byte("a\t1\t1\nb\t1\t1\n"), 0600); err != nil {
@@ -258,6 +259,7 @@ func TestSyncPhaseResumeMissingReceiptIsSparse(t *testing.T) {
 }
 
 func TestSyncPhaseResumeScopeChangeFails(t *testing.T) {
+	t.Parallel()
 	s, j := phaseResumeFixture(t)
 	if err := s.savePhase("fill", 16, 7, 11); err != nil {
 		t.Fatal(err)
@@ -272,6 +274,7 @@ func TestSyncPhaseResumeScopeChangeFails(t *testing.T) {
 }
 
 func TestSyncPhaseResumeJournalProgressSurvivesLostJSON(t *testing.T) {
+	t.Parallel()
 	s, j := phaseResumeFixture(t)
 	if err := s.savePhase("fill", 16, 0, 43830096); err != nil {
 		t.Fatal(err)
@@ -332,6 +335,7 @@ func TestSyncPhaseResumeLegacyReceiptsWithoutProgress(t *testing.T) {
 }
 
 func TestSyncPhaseResumeRejectsDurableRegression(t *testing.T) {
+	t.Parallel()
 	for _, next := range []syncPhasePosition{{Phase: "copy", Done: 7}, {Phase: "fill", Round: 16, Done: 6}, {Phase: "verify", Round: 15, Done: 99}} {
 		t.Run(fmt.Sprintf("%s/%d/%d", next.Phase, next.Round, next.Done), func(t *testing.T) {
 			s, j := phaseResumeFixture(t)
@@ -361,6 +365,7 @@ func TestSyncPhaseResumeRejectsDurableRegression(t *testing.T) {
 // window clipped at that run's horizon. A resume after the window settled
 // recomputes the full window; that is the same scope, not a changed one.
 func TestSyncPhaseResumeAfterWindowSettled(t *testing.T) {
+	t.Parallel()
 	const until = int64(1_795_861_440)
 	launched := time.Unix(until+5*60, 0) // 5 min after the window ends, inside the 10 min settle
 	prelaunch := syncRanges{{Name: "prelaunch", From: until - 3600, Until: until}}
@@ -419,6 +424,7 @@ func TestSyncPhaseResumeAfterWindowSettled(t *testing.T) {
 
 // Only the requested windows clipped at an older horizon are compatible.
 func TestSyncSettledWindowsCompatible(t *testing.T) {
+	t.Parallel()
 	s, _ := phaseResumeFixture(t)
 	s.o.windows = syncRanges{{Name: "w", From: 1000, Until: 5000}}
 	s.o.settle = 0
@@ -445,6 +451,7 @@ func TestSyncSettledWindowsCompatible(t *testing.T) {
 // was still settling (Until 1795861178 of 1795861440). Every later resume
 // refused this state before the fix.
 func TestSyncPhaseOptionsAcceptReleaseStateSavedWhileSettling(t *testing.T) {
+	t.Parallel()
 	s, _ := phaseResumeFixture(t)
 	s.o.windows = syncRanges{{Name: "prelaunch", From: 1795857840, Until: 1795861440}}
 	s.o.fullHistory, s.o.settle, s.o.batch = true, 10*time.Minute, 500

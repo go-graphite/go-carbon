@@ -35,6 +35,7 @@ func TestReadyCompletedObservationMissingInputsDoesNoWork(t *testing.T) {
 	t.Parallel()
 	for _, recovery := range []bool{false, true} {
 		t.Run(map[bool]string{false: "root", true: "recovery"}[recovery], func(t *testing.T) {
+			t.Parallel()
 			f, o, r := newReadyFixture(t, 100)
 			b := &blockedReadyBackend{readyFixture: f}
 			ctx := context.Background()

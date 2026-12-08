@@ -254,6 +254,7 @@ func TestByteProgressOldStatesStartFromZero(t *testing.T) {
 
 // The copy command's done bytes come from its journal, so a resume is exact.
 func TestCopyJournalBytesSurviveResume(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "journal")
 	j, err := openCopyJournal(path, "identity")
 	if err != nil {
@@ -320,6 +321,7 @@ func (b *bytesSync) Copy(ctx context.Context, source, target string, names []str
 }
 
 func TestSyncProgressFileCountsCopiedBytes(t *testing.T) {
+	t.Parallel()
 	f := newFakeSync()
 	for _, n := range []string{"a.one", "a.two", "a.three", "a.four"} {
 		f.put(syncD1, n, syncTestSchema)
@@ -361,6 +363,7 @@ func TestSyncProgressFileCountsCopiedBytes(t *testing.T) {
 }
 
 func TestProgressMetricsPublishesBytes(t *testing.T) {
+	t.Parallel()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

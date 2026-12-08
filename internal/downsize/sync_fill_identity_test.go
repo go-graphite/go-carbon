@@ -54,6 +54,7 @@ func TestSyncFillNewFrontierHoleGetsNewImport(t *testing.T) {
 	t.Parallel()
 	for _, sameName := range []bool{false, true} {
 		t.Run(map[bool]string{false: "different name", true: "same name new mutation"}[sameName], func(t *testing.T) {
+			t.Parallel()
 			f, o := frontierFixture(t)
 			o.noCopy = false
 			o.maxRounds = 0

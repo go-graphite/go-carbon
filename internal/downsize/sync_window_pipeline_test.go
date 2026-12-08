@@ -20,6 +20,8 @@ type pipelineWindowBackend struct {
 	once         sync.Once
 }
 
+const compactPipelineNames = 11
+
 func (b *pipelineWindowBackend) WindowPresenceRanges(ctx context.Context, source string, names []string, windows syncRanges) (map[string][]syncDigest, error) {
 	return b.Digest(ctx, source, names, windows[0].From, windows[0].Until)
 }
@@ -44,10 +46,16 @@ func (b *pipelineWindowBackend) CopyWindow(ctx context.Context, source, target s
 
 func pipelineFixture(t *testing.T, streams int) (*pipelineWindowBackend, syncOptions) {
 	t.Helper()
+	return newPipelineFixture(t, streams, 24, 2)
+}
+
+func newPipelineFixture(t *testing.T, streams, names, pageSize int) (*pipelineWindowBackend, syncOptions) {
+	t.Helper()
 	b := &pipelineWindowBackend{fakeSync: newFakeSync()}
+	b.listPageSize = pageSize
 	w := syncRange{From: syncTestNow - 600, Until: syncTestNow - 120}
 	values := []float64{math.Copysign(0, -1), math.SmallestNonzeroFloat64, math.MaxFloat64, -3.125}
-	for i := 0; i < 24; i++ {
+	for i := 0; i < names; i++ {
 		name := fmt.Sprintf("metric.%03d", i)
 		for src, host := range []string{syncD1, syncD2} {
 			b.store(host).archives[name] = []syncArchive{{Step: 60, Points: 10000}}
@@ -61,7 +69,7 @@ func TestSyncWindowPipelineDifferentialAndResume(t *testing.T) {
 	t.Parallel()
 	var oracle map[string]map[int64]map[int64]uint64
 	for _, streams := range []int{1, 8} {
-		b, o := pipelineFixture(t, streams)
+		b, o := newPipelineFixture(t, streams, compactPipelineNames, 5)
 		if err := runSync(context.Background(), o, b); err != nil {
 			t.Fatal(err)
 		}
@@ -92,7 +100,7 @@ func TestSyncWindowPipelineDifferentialAndResume(t *testing.T) {
 
 func TestSyncWindowPipelineOverlapAndCancel(t *testing.T) {
 	t.Parallel()
-	b, o := pipelineFixture(t, 4) // two disjoint groups, each with two donor requests
+	b, o := newPipelineFixture(t, 4, compactPipelineNames, 5) // two disjoint groups, each with two donor requests
 	b.arrived = make(chan string, 64)
 	b.release = make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -129,7 +137,7 @@ func TestSyncWindowPipelineOverlapAndCancel(t *testing.T) {
 	if err := runSync(context.Background(), o, b); err != nil {
 		t.Fatal("resume after cancellation", err)
 	}
-	if len(b.store(syncT).points) != 24 {
+	if len(b.store(syncT).points) != compactPipelineNames {
 		t.Fatal("resume lost undispatched groups")
 	}
 }
