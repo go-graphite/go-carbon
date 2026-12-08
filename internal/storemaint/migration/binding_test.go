@@ -114,6 +114,7 @@ func snap(t *testing.T, dir string) map[string]string {
 func TestRecordAndRenumber(t *testing.T) {
 	for _, archive := range []bool{false, true} {
 		t.Run(fmt.Sprint(archive), func(t *testing.T) {
+			t.Parallel()
 			f := setup(t, archive)
 			f.record(t)
 			before := snap(t, f.dir)
@@ -173,6 +174,7 @@ func (f fixture) recorded(t *testing.T) proof {
 func TestRejectedIdentityDoesNotMutate(t *testing.T) {
 	for _, kind := range []string{"uuid", "inode", "foreign", "symlink", "archive"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			f := setup(t, false)
 			f.record(t)
 			p := f.renumber(t)
@@ -206,6 +208,7 @@ func TestRejectedIdentityDoesNotMutate(t *testing.T) {
 func TestInterruptedRepairResumes(t *testing.T) {
 	for failAt := 1; failAt <= 4; failAt++ {
 		t.Run(fmt.Sprint(failAt), func(t *testing.T) {
+			t.Parallel()
 			f := setup(t, true)
 			f.record(t)
 			f.renumber(t)
@@ -235,6 +238,7 @@ func TestStableBindingsAreReadOnly(t *testing.T) {
 	for _, format := range []int{6, 7, 9, 11, 12} {
 		for _, kind := range []string{"token", "birth"} {
 			t.Run(fmt.Sprint(format)+kind, func(t *testing.T) {
+				t.Parallel()
 				f := setup(t, false)
 				os.WriteFile(filepath.Join(f.store, "CHUNKSTORE"), []byte(fmt.Sprintf("go-carbon-chunks-v%d\n", format)), 0640)
 				os.Remove(filepath.Join(f.source, ".go-carbon-incremental-source-root.keep"))
