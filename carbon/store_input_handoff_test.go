@@ -122,7 +122,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 		{"successor never asks", true, true, false, "silent", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if isolatedHandoffTestProcess(t) {
+			if isolatedTestProcess(t) {
 				return
 			}
 			defer zapwriter.Test()()
@@ -146,17 +146,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 			if first.MetricStore == nil || first.Config.Whisper.StoreMirrorFiles {
 				t.Fatal("not a shared store")
 			}
-			deadline := time.Now().Add(5 * time.Second)
-			// A catalog index can checkpoint its heap overlay, but a file
-			// index needs a mapped generation. The initial heap trie can be
-			// published before that generation is ready under a busy scan.
-			for first.Carbonserver.CurrentFileIndex() == nil ||
-				!first.Carbonserver.UsesSharedCatalogIndex() && !first.Carbonserver.HasMappedIndex() {
-				if time.Now().After(deadline) {
-					t.Fatal("initial index did not complete", zapwriter.TestString())
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			awaitHandoffSnapshot(t, first)
 			var directCapture *startupInput
 			if tc.direct {
 				directCapture = installDirectCaptureForTest(t, first)
@@ -229,7 +219,10 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 			last := map[int]int{}
 			finishWriting := make(chan struct{})
 			finishClients := sync.OnceFunc(func() { close(finishWriting) })
-			t.Cleanup(finishClients)
+			t.Cleanup(func() {
+				finishClients()
+				wg.Wait()
+			})
 			for c := range clients {
 				conn, err := net.Dial("tcp", cfg.Tcp.Listen)
 				if err != nil {
@@ -249,11 +242,14 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 						lastMu.Lock()
 						last[c] = seq
 						lastMu.Unlock()
-						time.Sleep(2 * time.Millisecond)
+						if seq < perClient-32 {
+							time.Sleep(2 * time.Millisecond)
+						}
 					}
+					recordHandoffClose(t, &failed, c, finishHandoffClient(conn, tc.handedOver), tc.handedOver)
 				})
 			}
-			deadline = time.Now().Add(5 * time.Second)
+			deadline := time.Now().Add(5 * time.Second)
 			for {
 				indexed := true
 				for c := range clients {

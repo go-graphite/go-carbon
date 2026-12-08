@@ -34,8 +34,23 @@ func writeSharedConfig(t testing.TB, path string, cfg *Config) {
 
 func sharedAppConfig(t *testing.T) (string, *Config) {
 	t.Helper()
+	path, cfg := newSharedAppConfig(t)
+	writeSharedConfig(t, path, cfg)
+	return path, cfg
+}
+
+func newSharedAppConfig(t *testing.T) (string, *Config) {
+	t.Helper()
 	root := t.TempDir()
-	path, cfg := readTestConfig(t, root)
+	restoreTestMaxCPU(t)
+	cfg, err := ReadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The fixture writes cache.max-size explicitly when it is serialized.
+	cfg.Cache.autoMaxSize = false
+	setTestListenerPorts(cfg)
+	cfg.Whisper.SchemasFilename = filepath.Join(root, "schemas.conf")
 	cfg.Udp.Enabled, cfg.Tcp.Enabled, cfg.Pickle.Enabled = false, false, false
 	cfg.Grpc.Enabled, cfg.Carbonlink.Enabled = false, false
 	cfg.Pprof.Enabled, cfg.Prometheus.Enabled = false, false
@@ -44,14 +59,13 @@ func sharedAppConfig(t *testing.T) (string, *Config) {
 	cfg.Whisper.DataDir = filepath.Join(root, "unused-file-directory")
 	cfg.Whisper.StoreCacheSize = 1 << 20
 	cfg.Whisper.StoreMemTableSize = 1 << 20
-	cfg.Buckyd.Enabled, cfg.Buckyd.Bind = true, "127.0.0.1:0"
-	cfg.Carbonserver.Enabled, cfg.Carbonserver.Listen = true, "127.0.0.1:0"
+	cfg.Buckyd.Enabled = true
+	cfg.Carbonserver.Enabled = true
 	cfg.Carbonserver.ScanFrequency = &Duration{100 * time.Millisecond}
 	if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte("[default]\npattern = .*\nretentions = 1s:2m\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	writeSharedConfig(t, path, cfg)
-	return path, cfg
+	return filepath.Join(root, "go-carbon.conf"), cfg
 }
 
 func TestSharedAppPersistsReloadsAndReopens(t *testing.T) {

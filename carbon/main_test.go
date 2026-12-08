@@ -79,13 +79,13 @@ func TestMain(m *testing.M) {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
-			// Warm each executable path once. Every protocol uses this same
-			// binary and the individual cases still exercise the real probes.
-			if !testing.Short() {
-				if err := exec.Command(path, "-handoff-protocol").Run(); err != nil {
-					fmt.Fprintln(os.Stderr, err)
-					os.Exit(1)
-				}
+		}
+		// All capability paths execute the same binary. Warm it once before
+		// the timed capability checks.
+		if !testing.Short() {
+			if err := exec.Command(filepath.Join(probeDir, "read,shared"), "-handoff-protocol").Run(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
 			}
 		}
 		_ = os.Setenv(testHandoffSuccessorDir, probeDir)

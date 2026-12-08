@@ -18,9 +18,8 @@ import (
 // Compare the old serial reader and ordered pipeline at the persistence boundary,
 // including corrections repeated across separate historical epochs and live input.
 func TestStartupHistoryPipelineStoredDifferential(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
 	if err != nil {
 		t.Fatal(err)

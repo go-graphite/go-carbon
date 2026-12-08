@@ -21,7 +21,7 @@ import (
 
 func incrementalAppFixture(t *testing.T) (string, *Config) {
 	t.Helper()
-	path, cfg := sharedAppConfig(t)
+	path, cfg := newSharedAppConfig(t)
 	cfg.Whisper.StoreEncoding = "exact"
 	cfg.Whisper.StoreIncrementalMigration = true
 	cfg.Whisper.FLock = true

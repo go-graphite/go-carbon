@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
@@ -114,8 +115,11 @@ func assertDirectStoreDifferentials(t *testing.T, captured, ordinary *cache.Cach
 	ctx := context.Background()
 	options := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour, Now: func() time.Time { return time.Unix(1700001000, 0) }}
 	write := func(core *cache.Cache) map[string]store.Snapshot {
-		path := t.TempDir()
-		db, err := store.Open(path, options)
+		// Reopen Pebble to compare encoded archives. Crash tests exercise
+		// physical durability separately; this oracle needs no device I/O.
+		const path = "store"
+		opts := options.WithFS(vfs.NewMem())
+		db, err := store.Open(path, opts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -154,7 +158,7 @@ func assertDirectStoreDifferentials(t *testing.T, captured, ordinary *cache.Cach
 		if err != nil {
 			t.Fatal(err)
 		}
-		reopened, err := store.Open(path, options)
+		reopened, err := store.Open(path, opts)
 		if err != nil {
 			t.Fatal(err)
 		}

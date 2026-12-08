@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/cache"
@@ -31,48 +32,52 @@ func testShutdownWaitsForActiveRead(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			app, started, unblock, readDone := startBlockedShutdownRead(t)
-			releaseInputCleanup := func() {}
-			if tc.slowInput {
-				releaseInput := make(chan struct{})
-				var once sync.Once
-				releaseInputCleanup = func() { once.Do(func() { close(releaseInput) }) }
-				app.FlushTraces = func() { <-releaseInput }
-				t.Cleanup(releaseInputCleanup)
-			}
 			select {
 			case <-started:
 			case <-time.After(5 * time.Second):
 				t.Fatal("read did not start")
 			}
-			stopped := make(chan error, 1)
-			go func() {
-				if tc.dump {
-					stopped <- app.DumpStop()
-				} else {
-					app.Stop()
-					stopped <- nil
+			// Keep the real HTTP handler outside the bubble. Drive the stop
+			// timers with fake time while that request is held by the test.
+			synctest.Test(t, func(t *testing.T) {
+				releaseInputCleanup := func() {}
+				if tc.slowInput {
+					releaseInput := make(chan struct{})
+					var once sync.Once
+					releaseInputCleanup = func() { once.Do(func() { close(releaseInput) }) }
+					app.FlushTraces = func() { <-releaseInput }
+					t.Cleanup(releaseInputCleanup)
 				}
-			}()
-			select {
-			case err := <-stopped:
+				stopped := make(chan error, 1)
+				go func() {
+					if tc.dump {
+						stopped <- app.DumpStop()
+					} else {
+						app.Stop()
+						stopped <- nil
+					}
+				}()
+				select {
+				case err := <-stopped:
+					unblock()
+					<-readDone
+					t.Fatalf("shutdown returned with an active read: %v", err)
+				case <-time.After(tc.hold):
+				}
+				releaseInputCleanup()
 				unblock()
-				<-readDone
-				t.Fatalf("shutdown returned with an active read: %v", err)
-			case <-time.After(tc.hold):
-			}
-			releaseInputCleanup()
-			unblock()
-			if err := <-readDone; err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case err := <-stopped:
-				if err != nil {
+				if err := <-readDone; err != nil {
 					t.Fatal(err)
 				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("shutdown did not finish after the read")
-			}
+				select {
+				case err := <-stopped:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("shutdown did not finish after the read")
+				}
+			})
 		})
 	}
 }

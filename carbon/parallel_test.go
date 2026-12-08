@@ -15,7 +15,7 @@ import (
 // when the test binary inherits a large GOMAXPROCS or -test.parallel setting.
 var isolatedTestSlots = make(chan struct{}, 8)
 var isolatedTestStorage sync.RWMutex
-var isolatedHandoffSlots = make(chan struct{}, 3)
+var isolatedFallbackSlots = make(chan struct{}, 3)
 
 const isolatedTestCase = "GRAPHITE_TEST_ISOLATED_CASE"
 
@@ -34,10 +34,10 @@ func isolatedTestProcess(t *testing.T) bool {
 	return isolatedTestProcessMode(t, true, nil)
 }
 
-// Each handoff case owns ports, files and process-global hooks. Bound their
-// overlap because the sender's finite buffer still runs on a real clock.
-func isolatedHandoffTestProcess(t *testing.T) bool {
-	return isolatedTestProcessMode(t, true, isolatedHandoffSlots)
+// Spare the paced fallback senders from competing with too many other paced
+// senders. The other handoff matrices use the ordinary storage process limit.
+func isolatedFallbackTestProcess(t *testing.T) bool {
+	return isolatedTestProcessMode(t, true, isolatedFallbackSlots)
 }
 
 // A matrix may overlap when its cases isolate their process-global state.
@@ -100,17 +100,10 @@ func isolatedTestProcessMode(t *testing.T, parallel bool, slots chan struct{}) b
 	cmd.Env = append(os.Environ(), isolatedTestCase+"="+t.Name())
 	// Stream phase and failure output while the child is alive. Buffering it
 	// until Wait returns loses the child's diagnostics if the package expires.
-	cmd.Stdout = testProcessOutput{t}
+	cmd.Stdout = t.Output()
 	cmd.Stderr = cmd.Stdout
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("isolated case: %v", err)
 	}
 	return true
-}
-
-type testProcessOutput struct{ t *testing.T }
-
-func (out testProcessOutput) Write(p []byte) (int, error) {
-	out.t.Logf("%s", p)
-	return len(p), nil
 }
