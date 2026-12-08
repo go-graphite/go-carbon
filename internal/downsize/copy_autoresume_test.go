@@ -295,6 +295,7 @@ func TestOriginListRepeatsAndSplits(t *testing.T) {
 // split down to per-name failures and aborted above --max-failures). The
 // copy re-pulls the whole batch until the window closes; nothing fails.
 func TestPlanFreeCopySettlesThroughSourceRestartConflicts(t *testing.T) {
+	t.Parallel()
 	f, froms, dst := newRestartFixture(t, copyNames("a.", 400))
 	// Anchor the restart window to actual pulls; catalogue fsyncs and a busy
 	// test host must not consume the whole window before the first request.

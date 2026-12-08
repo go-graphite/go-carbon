@@ -44,8 +44,9 @@ func TestReadyInterruptedRecoveryResumesVerifiedPrefix(t *testing.T) {
 		t.Run(map[bool]string{false: "same processes", true: "another restart"}[restarted], func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				f, o, r := newReadyFixture(t, 100)
-				o.batch, o.streams, o.verifyStreams = 10, 1, 1
+				const batch, catalog = 40, 100
+				f, o, r := newReadyFixture(t, catalog)
+				o.batch, o.streams, o.verifyStreams = batch, 1, 1
 				clock := syncTestNow - 7200
 				wall := time.Now()
 				o.now = func() time.Time { return time.Unix(clock, 0).Add(time.Since(wall)) }
@@ -78,7 +79,7 @@ func TestReadyInterruptedRecoveryResumesVerifiedPrefix(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(b.names) != 10 {
+				if len(b.names) != batch {
 					t.Fatalf("completed prefix: %v", b.names)
 				}
 				prefix := append([]string(nil), b.names...)
@@ -92,14 +93,15 @@ func TestReadyInterruptedRecoveryResumesVerifiedPrefix(t *testing.T) {
 				if err = runSyncReady(context.Background(), &o, r, b, func() error { return runSync(context.Background(), o, b) }); err != nil {
 					t.Fatal(err)
 				}
-				wantNames, wantStates := 90, 1
+				remaining := catalog - batch
+				wantNames, wantStates := remaining, 1
 				if restarted {
-					wantNames, wantStates = 190, 2
+					wantNames, wantStates = remaining+catalog, 2
 				}
 				if len(b.names) != wantNames {
 					t.Fatalf("repeated completed digest work: got %d names, want %d; prefix=%v", len(b.names), wantNames, prefix)
 				}
-				for _, n := range b.names[:90] {
+				for _, n := range b.names[:remaining] {
 					for _, done := range prefix {
 						if n == done {
 							t.Fatalf("reverified %s", n)

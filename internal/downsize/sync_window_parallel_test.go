@@ -273,6 +273,7 @@ func TestSyncWindowParallelDifferentialResume(t *testing.T) {
 }
 
 func TestSyncWindowRangeBudgetAndCancellation(t *testing.T) {
+	t.Parallel()
 	const streams = 192
 	entered := make(chan struct{}, streams)
 	ctx, cancel := context.WithCancel(context.Background())

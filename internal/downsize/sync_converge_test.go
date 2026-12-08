@@ -124,7 +124,7 @@ func TestSyncConvergeStalledEvidence(t *testing.T) {
 		t.Run(fmt.Sprint(stuck), func(t *testing.T) {
 			f := newFakeSync()
 			o := convergeOptions(t)
-			schema := []syncArchive{{60, 10000}}
+			schema := []syncArchive{{60, 4 * 1440}}
 			for _, host := range []string{syncT, syncP, syncD1} {
 				f.put(host, "hole", schema)
 			}

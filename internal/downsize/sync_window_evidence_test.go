@@ -251,6 +251,7 @@ func (b *peerPendingWindowFixture) prepareWindowSelection(ctx context.Context, s
 	return ctx.Err()
 }
 func TestWindowEvidenceRefreshesPendingPeers(t *testing.T) {
+	t.Parallel()
 	f := newFakeSync()
 	b := &peerPendingWindowFixture{windowEvidenceFixture: &windowEvidenceFixture{retrySelectionBackend: &retrySelectionBackend{f, true}}, flushed: map[string]bool{syncD1: true}}
 	s := &syncer{o: syncOptions{now: func() time.Time { return time.Unix(syncTestNow, 0) }, from: []string{syncD1, syncD2}, windows: syncRanges{{From: syncTestNow - 600, Until: syncTestNow - 120}}}, b: b}

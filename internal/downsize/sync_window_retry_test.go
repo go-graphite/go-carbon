@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
@@ -37,6 +38,10 @@ func (b *retrySelectionBackend) WindowPresence(ctx context.Context, source strin
 }
 func TestSyncWindowRetryResumeAndOtherReplica(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, checkSyncWindowRetryResumeAndOtherReplica)
+}
+
+func checkSyncWindowRetryResumeAndOtherReplica(t *testing.T) {
 	b := &retrySelectionBackend{newFakeSync(), true}
 	w := syncRange{Name: "gap", From: syncTestNow - 600, Until: syncTestNow - 120}
 	for _, source := range []string{syncD1, syncD2} {

@@ -105,6 +105,7 @@ func TestNativeControllerSubRangesLongStreams(t *testing.T) {
 }
 
 func TestPlanNamesMatchesConfigPlanForSameList(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	names := []string{"a.one", "a.two", "b.x", "c.y", "c.z", "d.last", "e.more"}
 	list := filepath.Join(root, "names.txt")
@@ -421,6 +422,7 @@ func TestTransferIdleTimeoutKeepsNativeChildFailClosed(t *testing.T) {
 }
 
 func TestPlanRejectsInventoryTotalAsPerNameEstimate(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	list := filepath.Join(root, "names.txt")
 	if err := os.WriteFile(list, []byte("a\nb\n"), 0600); err != nil {
@@ -450,6 +452,7 @@ func TestPlanRejectsInventoryTotalAsPerNameEstimate(t *testing.T) {
 // Existing plans that carry an inventory total per name still batch many
 // names per transfer instead of one; the import result is unchanged.
 func TestImporterBatchesPlansWithImpossiblePerNameEstimates(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	source, target := localStore(t), localStore(t)
 	names := make([]string, 12)

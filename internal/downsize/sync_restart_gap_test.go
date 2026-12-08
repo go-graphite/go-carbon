@@ -88,11 +88,27 @@ func TestReadyFixedRestartReusesCatalog(t *testing.T) {
 
 func TestReadyRestartCatalogRejectsUnprovenState(t *testing.T) {
 	t.Parallel()
+	f, seed, _ := fixedRestartFixture(t)
+	if err := runSync(context.Background(), seed, f); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{}
+	for _, name := range []string{"sync.jsonl", "union.tsv"} {
+		data, err := os.ReadFile(filepath.Join(seed.state, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[name] = data
+	}
 	for _, mode := range []string{"scope", "truncated", "missing-catalog", "truncated-catalog", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
-			f, o, _ := fixedRestartFixture(t)
-			if err := runSync(context.Background(), o, f); err != nil {
-				t.Fatal(err)
+			t.Parallel()
+			o := seed
+			o.state = t.TempDir()
+			for name, data := range files {
+				if err := os.WriteFile(filepath.Join(o.state, name), data, 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			recovery := o
 			recovery.restartWindow = true
@@ -180,7 +196,8 @@ func TestReadyFixedRestartMidVerify(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				f, o, r := fixedRestartFixture(t)
-				o.batch, o.streams, o.verifyStreams = 10, 1, 1
+				const batch, catalog = 40, 101
+				o.batch, o.streams, o.verifyStreams = batch, 1, 1
 				clock := syncTestNow - 7200
 				wall := time.Now()
 				o.now = func() time.Time { return time.Unix(clock, 0).Add(time.Since(wall)) }
@@ -200,7 +217,7 @@ func TestReadyFixedRestartMidVerify(t *testing.T) {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("interruption: %v", err)
 				}
-				if len(b.names) != 10 {
+				if len(b.names) != batch {
 					t.Fatalf("verified prefix = %v", b.names)
 				}
 				prefix := append([]string(nil), b.names...)
@@ -213,14 +230,15 @@ func TestReadyFixedRestartMidVerify(t *testing.T) {
 				if err := runSyncReady(context.Background(), &o, r, b, func() error { return errors.New("reentered initial copy") }); err != nil {
 					t.Fatal(err)
 				}
-				want := 91
+				remaining := catalog - batch
+				want := remaining
 				if restartAgain {
-					want += 101
+					want += catalog
 				}
 				if len(b.names) != want {
 					t.Fatalf("got %d gap comparisons, want %d", len(b.names), want)
 				}
-				for _, n := range b.names[:91] {
+				for _, n := range b.names[:remaining] {
 					for _, done := range prefix {
 						if n == done {
 							t.Fatalf("repeated verified prefix %s", n)

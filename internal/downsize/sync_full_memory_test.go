@@ -41,7 +41,7 @@ func TestSyncFullHistoryMemoryBudgetParity(t *testing.T) {
 	// Check the production budget against a 500-name week, then preserve its
 	// split boundaries with a shorter archive for the materialized comparison.
 	names := make([]string, 500)
-	weekFrom, weekUntil := syncWindow(syncTestNow, syncTestSchema[0], 0)
+	weekFrom, weekUntil := syncWindow(syncTestNow, syncArchive{Step: 60, Points: 7 * 1440}, 0)
 	batch := fullVerifyBatchNames(len(names), 4, 60, weekFrom, weekUntil, defaultFullVerifyBudget)
 	if batch < 1 || batch > 64 {
 		t.Fatalf("week-long fallback allows %d names in one peer response; want 1–64", batch)

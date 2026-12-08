@@ -196,7 +196,7 @@ func TestNativeMixedMAXOnlyDeferredPreservesNormalsAndUnknownAudit(t *testing.T)
 	nativeMaximumApproval(t, plan)
 	o.engine = "metric"
 	o.bulkOnly = false
-	o.tick = time.Second
+	o.maxSpeedRetryInterval = time.Millisecond
 	if err := run(ctx, o); err != nil {
 		t.Fatal("MAX native handoff", err)
 	}
@@ -327,6 +327,7 @@ func TestNativeMAXUncertainMetricChildNeverReimportsOnRetryOrResume(t *testing.T
 	nativeMaximumApproval(t, plan)
 	o.engine = "metric"
 	o.bulkOnly = false
+	o.maxSpeedRetryInterval = time.Millisecond
 	for attempt := range 2 {
 		err := run(ctx, o)
 		if err == nil || !strings.Contains(err.Error(), "uncertain bulk import") {
@@ -383,6 +384,7 @@ func TestNativeMAXDefinitive429RetriesWithoutHoldingAdmission(t *testing.T) {
 	nativeMaximumApproval(t, plan)
 	o.engine = "metric"
 	o.bulkOnly = false
+	o.maxSpeedRetryInterval = time.Millisecond
 	if err := run(ctx, o); err != nil {
 		t.Fatal("definitively declined child stopped instead of retrying", err)
 	}
@@ -398,6 +400,7 @@ func TestNativeMAXDefinitive429RetriesWithoutHoldingAdmission(t *testing.T) {
 }
 
 func TestNativeDeclinedPullRequiresPreImportEvidence(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		code    int
 		message string

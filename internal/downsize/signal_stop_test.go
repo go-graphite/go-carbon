@@ -55,7 +55,8 @@ func TestStorectlSignalStopAndResume(t *testing.T) {
 				if err := os.WriteFile(secret, []byte(strings.Repeat("s", 32)), 0600); err != nil {
 					t.Fatal(err)
 				}
-				names := []string{"stop.a", "stop.b", "stop.c", "stop.d"}
+				// One committed and one interrupted batch exercise every stage.
+				names := []string{"stop.a", "stop.b"}
 				for i, name := range names {
 					addPoints(t, source, name, math.Copysign(float64(i), -1))
 				}
@@ -131,7 +132,7 @@ func TestStorectlSignalStopAndResume(t *testing.T) {
 				state := filepath.Join(t.TempDir(), "state")
 				args := []string{"sync", "--source", donor.URL, "--to", survivor.URL, "--state", state,
 					"--window", fmt.Sprintf("gap:%d:%d", testMetricNow-20, testMetricNow), "--no-full-history", "--settle=0s",
-					"--include-short-retention", "--streams=1", "--verify-batch=2", "--jwt-secret", secret,
+					"--include-short-retention", "--streams=1", "--verify-batch=1", "--jwt-secret", secret,
 					"--carbonserver-port", u.Port(), "--transfer-idle-timeout=1m"}
 				start := func(args []string) (*exec.Cmd, <-chan error, string) {
 					t.Helper()

@@ -44,6 +44,7 @@ func TestSyncObservationResumeInvalidation(t *testing.T) {
 	t.Parallel()
 	for _, change := range []string{"none", "epoch", "target_write", "donor_write", "unknown", "legacy"} {
 		t.Run(change, func(t *testing.T) {
+			t.Parallel()
 			f, o := newRedoHarness(t)
 			o.noCopy = true
 			delete(f.store(syncT).points["metric.00"][3600], syncTestNow-7200)
