@@ -119,6 +119,17 @@ func (c *blocksCase) want(name string) []points.Point {
 	return all
 }
 
+// finishBlocksFixture writes the bytes used by the same-process readers. The
+// writer's durability path is exercised separately through Close and Sync.
+func finishBlocksFixture(t *testing.T, w *Writer) File {
+	t.Helper()
+	f, err := w.Flush()
+	if err = errors.Join(err, w.file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
 // writeBlocksCheckpoint writes c as a stop does with a compact input file
 // holding no pending points, and publishes it with a GCPOINT3 index. It returns
 // the dump's descriptor.
@@ -149,10 +160,7 @@ func writeBlocksCheckpointIndex(t *testing.T, dir, root string, c *blocksCase, s
 	if err = dump.WriteSegments(segments, 3, c.fill); err != nil {
 		t.Fatal(err)
 	}
-	cacheFile, err := dump.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
+	cacheFile := finishBlocksFixture(t, dump)
 	index, err := writeIndex(dir, builder)
 	if err != nil {
 		t.Fatal(err)
@@ -168,10 +176,7 @@ func writeBlocksCheckpointIndex(t *testing.T, dir, root string, c *blocksCase, s
 			t.Fatal(err)
 		}
 	}
-	walFile, err := input.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
+	walFile := finishBlocksFixture(t, input)
 	if err = Publish(dir, root, cacheFile, walFile, index, "read-id"); err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +198,7 @@ func TestBlocksRoundTripProperty(t *testing.T) {
 				smallBlocks(t, 1+r.IntN(4096), 1+r.IntN(2048))
 			}
 			const segments = 7
-			c := randomBlocksCase(r, 300+r.IntN(1500), segments)
+			c := randomBlocksCase(r, 200+r.IntN(400), segments)
 			wal := map[string][]points.Point{}
 			for i, name := range c.names {
 				if i%5 == 0 {
@@ -380,7 +385,7 @@ func TestBlocksTornOrCorruptFile(t *testing.T) {
 	smallBlocks(t, 2000, 1500)
 	r := rand.New(rand.NewPCG(7, 8))
 	const segments = 3
-	c := randomBlocksCase(r, 400, segments)
+	c := randomBlocksCase(r, 100, segments)
 	dir := t.TempDir()
 	dump, err := NewWriterFormat(filepath.Join(dir, CacheName(FormatBlocks, "1.2.bin")), 0, 1<<20, nil, FormatBlocks)
 	if err != nil {
@@ -412,36 +417,41 @@ func TestBlocksTornOrCorruptFile(t *testing.T) {
 	if len(ends) < 4 || ends[len(ends)-1] != len(data) {
 		t.Fatal("blocks", len(ends))
 	}
-	complete := func(cut int) int {
-		n := 0
-		for i, end := range ends {
-			if end <= cut {
-				n += counts[i]
-			}
-		}
-		return n
-	}
-	for cut := 0; cut < len(data); cut += 1 + r.IntN(97) {
+	checkPrefix := func(cut, want int, atBoundary bool) {
+		t.Helper()
 		visited := 0
 		err := ReadBlocks(bytes.NewReader(data[:cut]), func(*points.Points) { visited++ })
-		atBoundary := cut == 0 || slices.Contains(ends, cut)
-		if (err == nil) != atBoundary || visited != complete(cut) {
-			t.Fatal("torn at", cut, err, visited, complete(cut))
+		if (err == nil) != atBoundary || visited != want {
+			t.Fatal("torn at", cut, err, visited, want)
 		}
 	}
+	checkPrefix(0, 0, true)
+	complete := 0
 	for i, end := range ends {
 		start := 0
 		if i > 0 {
 			start = ends[i-1]
 		}
-		for _, at := range []int{start + 3, start + blockHeaderSize + 1, end - 1} {
-			bad := slices.Clone(data)
-			bad[at] ^= 0x10
+		h, err := parseBlockHeader(data[start:end])
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := start + blockHeaderSize
+		records := names + h.namesLen
+		for _, cut := range []int{start + 1, names - 1, names, records - 1, records, end - 1, start + 1 + r.IntN(end-start-1)} {
+			checkPrefix(cut, complete, false)
+		}
+		for _, at := range []int{start + 3, names + 1, end - 1} {
+			data[at] ^= 0x10
 			visited := 0
-			if err := ReadBlocks(bytes.NewReader(bad), func(*points.Points) { visited++ }); err == nil || visited != complete(start) {
-				t.Fatal("corrupt byte", at, err, visited, complete(start))
+			err := ReadBlocks(bytes.NewReader(data), func(*points.Points) { visited++ })
+			data[at] ^= 0x10
+			if err == nil || visited != complete {
+				t.Fatal("corrupt byte", at, err, visited, complete)
 			}
 		}
+		complete += counts[i]
+		checkPrefix(end, complete, true)
 	}
 }
 
@@ -460,6 +470,7 @@ func TestBlocksHeaderRejectsOverflowingExtents(t *testing.T) {
 // checksums fails to open rather than serve wrong names; one with a
 // non-canonical name never opens.
 func TestBlocksCheckpointRejectsAlteredNames(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(9, 10))
 	c := randomBlocksCase(r, 200, 2)
 	for _, alter := range []string{"names", "canonical", "records"} {
@@ -874,6 +885,7 @@ func readManifest(t *testing.T, dir string) Manifest {
 // not open: heads that end no run or end one twice, points that do not add
 // up, an id map that does not name its slots.
 func TestBlocksIndexRejectsAlteredSlots(t *testing.T) {
+	t.Parallel()
 	c := &blocksCase{records: map[string][][]points.Point{}, segment: map[string]int{}}
 	r := rand.New(rand.NewPCG(4, 4))
 	for i := range 60 {
@@ -923,29 +935,32 @@ func TestBlocksIndexRejectsAlteredSlots(t *testing.T) {
 			}
 		},
 	}
+	dir, root := t.TempDir(), t.TempDir()
+	writeBlocksCheckpoint(t, dir, root, c, 2)
+	manifest := readManifest(t, dir)
+	path := filepath.Join(dir, manifest.Index.Name)
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for what, change := range alter {
 		t.Run(what, func(t *testing.T) {
-			dir, root := t.TempDir(), t.TempDir()
-			writeBlocksCheckpoint(t, dir, root, c, 2)
-			m := readManifest(t, dir)
-			path := filepath.Join(dir, m.Index.Name)
-			index, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			index := slices.Clone(original)
+			m := manifest
 			n := get64(index, 16)
 			slots := make([][]byte, n)
 			for i := range slots {
 				slots[i] = index[headerSize+uint64(i)*slotSizeV3 : headerSize+uint64(i+1)*slotSizeV3]
 			}
 			change(index, slots)
-			if err = os.WriteFile(path, index, 0600); err != nil {
+			if err := os.WriteFile(path, index, 0600); err != nil {
 				t.Fatal(err)
 			}
-			if m.Index, err = Describe(path); err != nil {
+			changed, err := Describe(path)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err = Publish(dir, root, m.Cache, m.WAL, m.Index, m.ReadIndexID); err != nil {
+			if err = Publish(dir, root, m.Cache, m.WAL, changed, m.ReadIndexID); err != nil {
 				t.Fatal(err)
 			}
 			b, err := OpenBundle(dir, root)

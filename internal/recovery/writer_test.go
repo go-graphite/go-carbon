@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/points"
@@ -163,21 +164,30 @@ func (f failAt) WriteAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
+// sinkMemory accepts concurrent writes to the sink's disjoint byte ranges.
+type sinkMemory []byte
+
+func (m sinkMemory) WriteAt(p []byte, off int64) (int, error) {
+	n := copy(m[off:], p)
+	if n != len(p) {
+		return n, io.ErrShortWrite
+	}
+	return n, nil
+}
+
 // Out-of-order parallel writes and per-chunk hashing must still produce the
 // exact bytes and the chunk digests a serial hash gives.
 func TestSinkMatchesSerialDigest(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "s.bin")
-	f, err := os.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	s := newSink(f, 4096)
+	const minimum = 3*checksumChunkSize + 12345
+	const maxWrite = 3 << 20
+	storage := make(sinkMemory, minimum+maxWrite)
+	s := newSink(storage, 64<<10)
+	var err error
 	var want []byte
 	var released atomic.Int32
 	rng := rand.New(rand.NewSource(1))
-	for len(want) < 3*checksumChunkSize+12345 {
-		data := make([]byte, 1+rng.Intn(3<<20))
+	for len(want) < minimum {
+		data := make([]byte, 1+rng.Intn(maxWrite))
 		rng.Read(data)
 		want = append(want, data...)
 		if rng.Intn(2) == 0 {
@@ -191,10 +201,10 @@ func TestSinkMatchesSerialDigest(t *testing.T) {
 	if err = s.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.ReadFile(path)
-	if err != nil || !bytes.Equal(got, want) {
-		t.Fatal("sink bytes differ", err)
+	if s.offset != int64(len(want)) || !bytes.Equal(storage[:len(want)], want) {
+		t.Fatal("sink bytes differ")
 	}
+	got := storage[:len(want)]
 	d := newFileDigester()
 	_, _ = d.Write(want)
 	serial := d.descriptor("s.bin", int64(len(want)))
@@ -305,40 +315,47 @@ func TestWriteSegmentsMatchesSerial(t *testing.T) {
 // A failing segment stops the bounded workers without deadlock; no worker may
 // run more than the window ahead of the ordered append.
 func TestWriteSegmentsFailureAndWindow(t *testing.T) {
-	w, err := NewWriter(filepath.Join(t.TempDir(), "d.bin"), 0, 1<<20, NewBuilder(nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	var started, maxAhead atomic.Int64
-	var appended atomic.Int64
-	boom := errors.New("boom")
-	done := make(chan error, 1)
-	go func() {
-		done <- w.WriteSegments(5000, 4, func(i int, out *Segment) error {
-			started.Add(1)
-			if ahead := int64(i) - appended.Load(); ahead > maxAhead.Load() {
-				maxAhead.Store(ahead)
-			}
-			if i == 3000 {
-				return boom
-			}
-			appended.Store(int64(i)) // segments finish roughly in order here
-			return out.WritePoints(points.OnePoint(fmt.Sprintf("m%d", i), 1, 1))
-		})
-	}()
-	select {
-	case err = <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("WriteSegments deadlocked after a failure")
-	}
-	if !errors.Is(err, boom) {
-		t.Fatal("error not returned", err)
-	}
-	if started.Load() > 3000+2*4+4 {
-		t.Fatal("workers kept running after failure", started.Load())
-	}
-	if maxAhead.Load() > 2*4+4 {
-		t.Fatal("workers ran beyond the window", maxAhead.Load())
-	}
+	path := filepath.Join(t.TempDir(), "d.bin")
+	synctest.Test(t, func(t *testing.T) {
+		const workers, failAt, segments = 4, 32, 64
+		w, err := NewWriter(path, 0, 1<<20, NewBuilder(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		var started atomic.Int64
+		first := make(chan struct{})
+		boom := errors.New("boom")
+		done := make(chan error, 1)
+		go func() {
+			done <- w.WriteSegments(segments, workers, func(i int, out *Segment) error {
+				started.Add(1)
+				if i == 0 {
+					<-first
+				}
+				if i == failAt {
+					return boom
+				}
+				return out.WritePoints(points.OnePoint(fmt.Sprintf("m%d", i), 1, 1))
+			})
+		}()
+		// With the first append held back, the workers must stop at a full
+		// window even though the other segments can finish encoding.
+		synctest.Wait()
+		if got := started.Load(); got != 2*workers {
+			t.Errorf("workers started %d segments with the first append held, want %d", got, 2*workers)
+		}
+		close(first)
+		select {
+		case err = <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("WriteSegments deadlocked after a failure")
+		}
+		if !errors.Is(err, boom) {
+			t.Fatal("error not returned", err)
+		}
+		if started.Load() > failAt+2*workers+workers {
+			t.Fatal("workers kept running after failure", started.Load())
+		}
+	})
 }

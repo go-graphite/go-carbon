@@ -159,24 +159,24 @@ func TestFilteredNamesErrorKeepsSerialPrefixAndJoinsWorkers(t *testing.T) {
 
 func TestParallelSlotTotalsRejectCorruptionAndOverflow(t *testing.T) {
 	// Two validation ranges suffice to exercise cross-worker reduction.
-	const slots = 1<<20 + 4
+	const slots = 256 + 4
 	in := &Index{data: make([]byte, headerSize+slots*slotSize), slots: slots, metrics: 4, points: 10, recordCounts: [2]uint64{1, 0}}
 	positions := []uint64{0, slots/2 - 1, slots / 2, slots - 1}
 	for i, slot := range positions {
 		put64(in.data[headerSize+slot*slotSize:], 0, 1, 0, uint64(i+1))
 	}
-	if err := in.validateSlots(); err != nil {
+	if err := in.validateSlotsWithWorkers(2); err != nil {
 		t.Fatal(err)
 	}
 	for _, slot := range []uint64{slots / 4, slots * 3 / 4} {
 		put64(in.data[headerSize+slot*slotSize:], 0, 0, 0, 1)
-		if err := in.validateSlots(); err == nil {
+		if err := in.validateSlotsWithWorkers(2); err == nil {
 			t.Fatal("accepted nonempty points in an empty slot")
 		}
 		put64(in.data[headerSize+slot*slotSize:], 0, 0, 0, 0)
 	}
 	in.points--
-	if err := in.validateSlots(); err == nil {
+	if err := in.validateSlotsWithWorkers(2); err == nil {
 		t.Fatal("accepted incorrect cross-worker total")
 	}
 	in.points = math.MaxUint64
@@ -186,7 +186,7 @@ func TestParallelSlotTotalsRejectCorruptionAndOverflow(t *testing.T) {
 	}
 	put64(in.data[headerSize:], 0, 1, 0, math.MaxUint64-1)
 	put64(in.data[headerSize+(slots-1)*slotSize:], 0, 1, 0, 2)
-	if err := in.validateSlots(); err == nil {
+	if err := in.validateSlotsWithWorkers(2); err == nil {
 		t.Fatal("accepted overflowing cross-worker total")
 	}
 }
