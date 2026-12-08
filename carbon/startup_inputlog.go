@@ -41,9 +41,21 @@ func (s *startupInput) replayInputSegment(seg *startupSegment, sink *startupSink
 			continue
 		}
 		batch.prepareRecords(records, sink)
+		// Reserve the whole frame once, as capture batches do: every replay worker
+		// shares one admission counter, and a reservation per metric group kept
+		// most replay CPU in its compare-and-swap. Split per group only when the
+		// frame is refused.
+		reserved := batch.count > 0 && sink.admission.HasRecoveryCapacityBatch(batch.count, batch.cost)
 		// Journal replay already groups points per metric. The same resolver/pricer
 		// used by capture batching supplies one identity to the ordinary cache insert.
 		for i := range batch.used {
+			if reserved {
+				if err := s.waitCapture(); err != nil {
+					return total, err
+				}
+				batch.applyGroup(i, seg.source, sink, false)
+				continue
+			}
 			g := &batch.groups[i]
 			cost := g.metric.OverheadBytes()
 			if sink.groupedAdd == nil {

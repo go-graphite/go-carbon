@@ -13,10 +13,14 @@ import (
 const recoveryMemoryInterval = 5 * time.Second
 
 type recoveryAdmission struct {
-	read      func() (uint64, bool)
-	sampling  atomic.Bool
-	limits    atomic.Pointer[recoveryLimits]
+	read     func() (uint64, bool)
+	sampling atomic.Bool
+	limits   atomic.Pointer[recoveryLimits]
+	// Every admission reads limits and compare-and-swaps remaining. On one cache
+	// line, each swap invalidated the line the other replay workers read.
+	_         [64]byte
 	remaining atomic.Int64
+	_         [56]byte
 }
 
 type recoveryLimits struct {
