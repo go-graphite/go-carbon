@@ -75,12 +75,37 @@ func TestStartupGateSpreadStartsAtRelease(t *testing.T) {
 	}
 }
 
+const startupGateWindow = 960 * time.Second
+
+// One name every five seconds keeps the minute and rolling-minute checks
+// meaningful without rebuilding the full queue at thousands of deadlines.
+func startupGateNames(t *testing.T) []string {
+	t.Helper()
+	const seconds = int(startupGateWindow / time.Second)
+	names := make([]string, seconds/5)
+	remaining := len(names)
+	for i := 0; i < 100_000 && remaining > 0; i++ {
+		name := fmt.Sprintf("held.%d", i)
+		second := int(sparseSlot(writeoutHash(name))>>16) * seconds / (1 << 16)
+		if second%5 == 2 && names[second/5] == "" {
+			names[second/5] = name
+			remaining--
+		}
+	}
+	if remaining != 0 {
+		t.Fatalf("no startup-gate name for %d slots", remaining)
+	}
+	return names
+}
+
 func TestStartupGateBacklogDrainsAcrossFullWindow(t *testing.T) {
+	t.Parallel()
+	names := startupGateNames(t)
 	for _, startupSpread := range []bool{false, true} {
 		t.Run(fmt.Sprint(startupSpread), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				const metrics = 3072
-				const window = 960 * time.Second
+				metrics := len(names)
+				const window = startupGateWindow
 				c := batchingCache(t, 2000, window)
 				c.SetMaxSize(0)
 				c.SetWriteoutStartupSpread(startupSpread)
@@ -90,8 +115,8 @@ func TestStartupGateBacklogDrainsAcrossFullWindow(t *testing.T) {
 				}
 				c.PauseStartupWriteout()
 				want := []points.Point{{Value: 1, Timestamp: 1}, {Value: 2, Timestamp: 1}}
-				for i := range metrics {
-					c.Add(&points.Points{Metric: fmt.Sprintf("held.%d", i), Data: want})
+				for _, name := range names {
+					c.Add(&points.Points{Metric: name, Data: want})
 				}
 				// Populate a paused region summary, then hold longer than a window.
 				c.makeQueueAt(time.Now())

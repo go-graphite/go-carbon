@@ -22,31 +22,46 @@ import (
 // makes sequential oracle calls observe exactly the same arrival times.
 func comparePointRefCaches(t *testing.T, want, got *Cache) {
 	t.Helper()
+	// Stream generations are hints, not cache data. Compare fields by
+	// reference so the input log's atomic state is never copied.
+	semantic := func(it *item) []any {
+		return []any{it.Metric, it.pending, &it.compact, &it.StreamRef, it.spread, it.has(itemSparse), it.has(itemStartup), it.slot, it.firstArrival, it.throttleState(), it.indexGeneration, it.logFirst, it.has(itemLogTracked)}
+	}
+	sameBatch := func(a, b *points.Points) bool {
+		return a == b || reflect.DeepEqual(a, b)
+	}
+	am, bm := map[string]*item{}, map[string]*item{}
 	for i, a := range want.data {
 		b := got.data[i]
-		// Stream generations are hints, not cache data. Compare fields by
-		// reference so the input log's atomic state is never copied.
-		semantic := func(it *item) []any {
-			return []any{it.Metric, it.pending, &it.compact, &it.StreamRef, it.spread, it.has(itemSparse), it.has(itemStartup), it.slot, it.firstArrival, it.throttleState(), it.indexGeneration, it.logFirst, it.has(itemLogTracked)}
-		}
-		am, bm := map[string][]any{}, map[string][]any{}
+		clear(am)
+		clear(bm)
 		for name, it := range a.items.all {
-			am[name] = semantic(it)
+			am[name] = it
 		}
 		for name, it := range b.items.all {
-			bm[name] = semantic(it)
+			bm[name] = it
 		}
-		if !reflect.DeepEqual(am, bm) {
+		if len(am) != len(bm) {
 			t.Fatalf("shard %d queued items differ", i)
 		}
-		if !reflect.DeepEqual(a.notConfirmed, b.notConfirmed) || a.notConfirmedUsed != b.notConfirmedUsed {
+		for name, it := range am {
+			other, exists := bm[name]
+			if !exists || !reflect.DeepEqual(semantic(it), semantic(other)) {
+				t.Fatalf("shard %d queued items differ for %q", i, name)
+			}
+		}
+		if a.notConfirmedUsed != b.notConfirmedUsed || (a.notConfirmed == nil) != (b.notConfirmed == nil) ||
+			!slices.EqualFunc(a.notConfirmed, b.notConfirmed, sameBatch) {
 			t.Fatalf("shard %d in-flight items differ", i)
 		}
 		if a.sizeDelta != b.sizeDelta || a.byteSize != b.byteSize || a.byteDelta != b.byteDelta || a.inFlightBytes != b.inFlightBytes || a.items.bytes != b.items.bytes || a.bytesQuarters != b.bytesQuarters || !reflect.DeepEqual(a.sparseLast, b.sparseLast) || !reflect.DeepEqual(a.adds, b.adds) {
 			t.Fatalf("shard %d accounting/history differ", i)
 		}
 		arrivals := func(sh *Shard) map[string]time.Time {
-			out := map[string]time.Time{}
+			if len(sh.firstArrival) == 0 {
+				return nil
+			}
+			out := make(map[string]time.Time, len(sh.firstArrival))
 			for p, at := range sh.firstArrival {
 				out[p.Metric] = at
 			}
@@ -66,6 +81,9 @@ func comparePointRefCaches(t *testing.T, want, got *Cache) {
 			}
 		}
 		tracked := func(sh *Shard) map[string][]uint64 {
+			if len(sh.items.slots) == 0 && len(sh.log.first) == 0 {
+				return nil
+			}
 			out := map[string][]uint64{}
 			for name, it := range sh.items.all {
 				if it.has(itemLogTracked) {
@@ -74,6 +92,9 @@ func comparePointRefCaches(t *testing.T, want, got *Cache) {
 			}
 			for p, gen := range sh.log.first {
 				out[p.Metric] = append(out[p.Metric], gen)
+			}
+			if len(out) == 0 {
+				return nil
 			}
 			for _, gens := range out {
 				slices.Sort(gens)
@@ -103,6 +124,7 @@ func comparePointRefCaches(t *testing.T, want, got *Cache) {
 func TestPointRefMatchesAddPoint(t *testing.T)     { testPointRefMatchesAddPoint(t, false) }
 func TestStreamSeriesMatchesAddPoint(t *testing.T) { testPointRefMatchesAddPoint(t, true) }
 func testPointRefMatchesAddPoint(t *testing.T, series bool) {
+	t.Parallel()
 	for _, mode := range []string{"plain", "bloom", "throttle", "stateful", "hashed", "recovery", "tags"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -375,6 +397,7 @@ func TestPointRefConcurrentDumpDiversion(t *testing.T) {
 }
 
 func TestPointRefConcurrentPops(t *testing.T) {
+	t.Parallel()
 	c := New()
 	c.SetMaxSize(0)
 	c.EnableInputLog()

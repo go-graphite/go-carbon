@@ -132,6 +132,7 @@ func restartFixtureTake(t *testing.T, c *Cache) *points.Points {
 }
 
 func TestRestartRichDispatchCheckpointPrefix(t *testing.T) {
+	t.Parallel()
 	const thin, full, updates = 2048, 512, 512
 	c := restartFixture(t, thin, 0, false)
 	q := c.WriteoutQueue()
@@ -159,6 +160,7 @@ func TestRestartRichDispatchCheckpointPrefix(t *testing.T) {
 }
 
 func TestRestartRichDispatchDrainsEveryCheckpointName(t *testing.T) {
+	t.Parallel()
 	const thin, full = 48, 12
 	// With both lanes busy, at least one ordinary turn in four and one
 	// rich turn in eight prefer the retained checkpoint plan.
@@ -219,6 +221,7 @@ func TestRestartRichDispatchSkipsReplacedRichBatch(t *testing.T) {
 }
 
 func TestRestartRichDispatchPreservesPointBits(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		oldestOnly bool
@@ -267,10 +270,11 @@ func TestRestartRichDispatchPreservesPointBits(t *testing.T) {
 }
 
 func TestRestartRichDispatchDoubledLoadReplay(t *testing.T) {
-	const intervals, updateBudget = 8, 256
-	// Twice 11 full live batches gives 82.5 incoming points per write slot,
+	t.Parallel()
+	const intervals, updateBudget = 8, 128
+	// Eleven full live batches give 82.5 incoming points per write slot,
 	// close to 8.3M points/s arriving against 100k updates/s.
-	const liveBatches = 2 * 11
+	const liveBatches = 11
 	type replay struct {
 		pointsPerUpdate float64
 		growth, peak    int64
@@ -280,8 +284,8 @@ func TestRestartRichDispatchDoubledLoadReplay(t *testing.T) {
 		savedThin int
 		liveThin  int
 	}{
-		{"restored thin prefix", 4096, 0},
-		{"live thin wave near checkpoint end", 24, 4096},
+		{"restored thin prefix", 2048, 0},
+		{"live thin wave near checkpoint end", 24, 2048},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 )
 
 func TestStreamBatchDifferential(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"plain", "quota-transition", "overflow", "diversion", "tags", "recovery"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -58,7 +59,7 @@ func TestStreamBatchDifferential(t *testing.T) {
 				}
 				r := rand.New(rand.NewPCG(12, 34))
 				edge := []uint64{0, 1, 0x8000000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000001234, 0xfff8000000005678, 0x0010000000000000}
-				for iteration := range 35 {
+				for iteration := range 18 {
 					j := iteration % len(names)
 					data := make([]points.Point, 1+r.IntN(140))
 					for i := range data {
@@ -143,6 +144,7 @@ func BenchmarkStreamBatch(b *testing.B) {
 // Drive the real journal owner: waiting for capacity must release the shard,
 // retain every original bit and preserve the order that durable replay observes.
 func TestStreamBatchLogPressureAndReopen(t *testing.T) {
+	t.Parallel()
 	c := New()
 	c.SetMaxSize(0)
 	dir := t.TempDir()

@@ -15,19 +15,22 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// Only the immutable record and index bytes are shared. Every caller still
-// publishes and opens its own files, so claims and retirement stay isolated.
-var pendingFixtureData = sync.OnceValues(func() ([3][]byte, error) {
+var pendingFixtureNames = [...]string{
+	"cache.1.2.bin", "input.1.2.bin", ".pending-index-2.bin", recovery.ManifestName,
+}
+
+// Reuse the published bytes. Each test opens and retires its own files.
+var pendingFixtureData = sync.OnceValues(func() ([4][]byte, error) {
 	return encodePendingFixture(nil)
 })
 
-var knownPendingFixtureData = sync.OnceValues(func() ([3][]byte, error) {
+var knownPendingFixtureData = sync.OnceValues(func() ([4][]byte, error) {
 	return encodePendingFixture(func(name string) bool { return name == "metric" })
 })
 
-func encodePendingFixture(known func(string) bool) ([3][]byte, error) {
+func encodePendingFixture(known func(string) bool) ([4][]byte, error) {
 	builder := recovery.NewBuilder(known)
-	var source [3][]byte
+	var source [4][]byte
 	for file, values := range [][]*points.Points{
 		{points.OnePoint("metric", 1, 1), points.OnePoint("other", 5, 1), points.OnePoint("metric", 2, 2)},
 		{points.OnePoint("metric", 3, 1), points.OnePoint("other", 6, 2)},
@@ -45,7 +48,29 @@ func encodePendingFixture(known func(string) bool) ([3][]byte, error) {
 		return source, err
 	}
 	source[2] = index.Bytes()
-	return source, nil
+
+	// Publish binds the manifest to the package directory's identity.
+	dir, err := os.MkdirTemp("", "cache-pending-fixture-")
+	if err != nil {
+		return source, err
+	}
+	defer os.RemoveAll(dir)
+	var files [3]recovery.File
+	for i := range files {
+		path := filepath.Join(dir, pendingFixtureNames[i])
+		if err := os.WriteFile(path, source[i], 0600); err != nil {
+			return source, err
+		}
+		files[i], err = recovery.Describe(path)
+		if err != nil {
+			return source, err
+		}
+	}
+	if err := recovery.Publish(dir, ".", files[0], files[1], files[2], "test-read-index"); err != nil {
+		return source, err
+	}
+	source[3], err = os.ReadFile(filepath.Join(dir, recovery.ManifestName))
+	return source, err
 }
 
 func pendingFixture(t testing.TB) *recovery.Bundle {
@@ -63,23 +88,13 @@ func pendingFixtureWithKnown(t testing.TB, known bool) *recovery.Bundle {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir, root := t.TempDir(), t.TempDir()
-	var files []recovery.File
-	for i, name := range []string{"cache.1.2.bin", "input.1.2.bin", ".pending-index-2.bin"} {
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, source[i], 0600); err != nil {
+	dir := t.TempDir()
+	for i, name := range pendingFixtureNames {
+		if err := os.WriteFile(filepath.Join(dir, name), source[i], 0600); err != nil {
 			t.Fatal(err)
 		}
-		info, err := recovery.Describe(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		files = append(files, info)
 	}
-	if err := recovery.Publish(dir, root, files[0], files[1], files[2], "test-read-index"); err != nil {
-		t.Fatal(err)
-	}
-	bundle, err := recovery.OpenBundle(dir, root)
+	bundle, err := recovery.OpenBundle(dir, ".")
 	if err != nil {
 		t.Fatal(err)
 	}

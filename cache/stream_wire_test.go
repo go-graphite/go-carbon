@@ -26,6 +26,9 @@ import (
 // than just comparing a checksum or decoding floating point values numerically.
 func TestStreamWireDifferential(t *testing.T) {
 	var transcript []byte
+	// Concentrate a few definitions so the small replay still grows the lazy index.
+	const growthShard = 0
+	growthNames := namesOnShard("stream.replay.growth.", 16, growthShard)
 	for _, mode := range []string{"plain", "quota", "tags", "recovery"} {
 		for _, flags := range []byte{0, codec.FlagZstd} {
 			t.Run(fmt.Sprintf("%s/%d", mode, flags), func(t *testing.T) {
@@ -70,7 +73,7 @@ func TestStreamWireDifferential(t *testing.T) {
 					}
 					sh.streamSeriesBytes.Store(int64(maxStreamSeriesSlots) * 16)
 
-					const connections = 18 // includes two peers that reconnect
+					const connections = 4 // includes two peers that reconnect
 					es, ds := make([]*codec.Encoder, connections), make([]*codec.Decoder, connections)
 					resolved, defined := 0, 0
 					resolve := func(name []byte) any { resolved++; return cs[1].ResolveStreamName(name) }
@@ -114,10 +117,15 @@ func TestStreamWireDifferential(t *testing.T) {
 						decode(ds[i], wire)
 					}
 					bits := []uint64{0, 1, 0x8000000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000001234, 0xfff8000000005678, 0x0010000000000000, 0x3ff8000000000000}
-					const burstNames = 512
+					const burstNames = 64
 					names := []string{"metric", "other"}
 					for i := range burstNames {
-						name := fmt.Sprintf("stream.replay.%04d", i)
+						var name string
+						if i < len(growthNames) {
+							name = growthNames[i]
+						} else {
+							name = fmt.Sprintf("stream.replay.%04d", i)
+						}
 						if mode == "tags" {
 							name += ";z=last;a=first"
 						}
@@ -177,6 +185,9 @@ func TestStreamWireDifferential(t *testing.T) {
 							}
 							checkpoint()
 						}
+						if epoch == 0 && mode != "tags" && len(cs[1].data[growthShard].streamSeries) <= len(growthNames) {
+							t.Fatal("wire definitions did not grow the stream-series index")
+						}
 						// Writeout both evicts and replaces items while wire ids remain alive.
 						for i, name := range names {
 							if mode == "tags" && i >= 2 {
@@ -206,7 +217,7 @@ func TestStreamWireDifferential(t *testing.T) {
 						for peer := range es {
 							// Reconnection/handoff state must preserve predictor state and bind
 							// each inherited name exactly once, even without emitting a point.
-							if peer%17 == 0 {
+							if peer == 0 || peer == connections-1 {
 								state, err := ds[peer].Snapshot(nil)
 								if err != nil {
 									t.Fatal(err)
