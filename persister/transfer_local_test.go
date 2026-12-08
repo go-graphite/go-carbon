@@ -70,7 +70,10 @@ func TestTransferFlushLocalInterleavings(t *testing.T) {
 				}
 				codec := &transferLocalCodec{}
 				now := time.Unix(1_790_000_000, 0)
-				opts := store.Options{ExactBlocks: true, Continuation: codec, Now: func() time.Time { return now }, CacheSize: 1 << 20, MemTableSize: 1 << 20}
+				opts := store.Options{
+					ExactBlocks: true, Continuation: codec, Now: func() time.Time { return now },
+					CacheSize: 1 << 20, MemTableSize: 256 << 10, TableCacheShards: 1,
+				}
 				db, err := store.Open("/fixture", opts.WithFS(vfs.NewMem()))
 				if err != nil {
 					t.Fatal(err)

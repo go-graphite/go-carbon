@@ -148,6 +148,10 @@ func storageRecoveryBatches(kind string) [][]whisper.TimeSeriesPoint {
 	return result
 }
 
+// Crash recovery needs at least two metrics to verify that replay and
+// compaction recover unrelated keys, including one with no post-flush write.
+const storageCrashMetrics = 2
+
 // This helper exits after acknowledged writes without running any defer or
 // cleanup. In particular Pebble never receives Close; recovery must replay WAL.
 // It models process loss, not a power failure or a torn device write.
@@ -159,7 +163,7 @@ func TestStorageCrashWriter(t *testing.T) {
 	now := storageTestClock(t)
 	s := &storageBackend{kind: os.Getenv("GO_CARBON_STORAGE_CRASH_BACKEND"), dir: dir, now: now}
 	storageMust(t, s.open())
-	for i := 0; i < 4; i++ {
+	for i := range storageCrashMetrics {
 		name := fmt.Sprintf("metric-%d", i)
 		storageMust(t, s.create(storageConfig(name, "1s:10m", whisper.Average, 0.5)))
 		for _, batch := range storageRecoveryBatches(s.kind) {
@@ -208,7 +212,7 @@ func TestStorageCrashRecovery(t *testing.T) {
 				t.Cleanup(func() { storageMust(t, candidate.close()) })
 				oracle := newStorageMemoryBackend(t, "classic", now)
 				var metrics []string
-				for i := 0; i < 4; i++ {
+				for i := range storageCrashMetrics {
 					c := storageConfig(fmt.Sprintf("metric-%d", i), "1s:10m", whisper.Average, 0.5)
 					storageMust(t, oracle.create(c))
 					for _, batch := range storageRecoveryBatches(kind) {
@@ -281,15 +285,19 @@ func TestStorageConcurrentMetrics(t *testing.T) {
 // Drive the real persister path too: direct library parity alone cannot catch
 // configuration wiring or an acknowledgement that drops an uncommitted batch.
 func TestStoragePersisterRoundTrip(t *testing.T) {
-	now := storageTestClock(t)
+	t.Parallel()
+	now := new(atomic.Int64)
+	now.Store(storageEpoch)
 	for _, kind := range storageBackends {
 		t.Run(kind, func(t *testing.T) {
+			parallelStorageCase(t)
 			candidate := newStorageBackend(t, kind, now)
 			oracle := newStorageBackend(t, "classic", now)
 			c := storageConfig("metric", "1s:10m", whisper.Average, 0.5)
 			storageMust(t, oracle.create(c))
 			cache := &fakeCache{}
 			p := NewWhisper(candidate.dir, WhisperSchemas{{Name: "all", Pattern: regexp.MustCompile(".*"), Retentions: whisper.NewRetentionsNoPointer(c.Retentions)}}, NewWhisperAggregation(), nil, cache.pop, cache.confirm, cache.pop)
+			p.whisperNow = func() time.Time { return time.Unix(now.Load(), 0) }
 			p.SetRequeue(cache.requeue)
 			p.SetFLock(true)
 			p.SetCompressed(kind == "cwhisper" || kind == "cwhisper-ooo")

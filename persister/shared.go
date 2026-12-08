@@ -140,7 +140,7 @@ func (p *Whisper) storeShared(ctx context.Context, metric string) {
 		return
 	}
 	if mirror != nil {
-		mirrorSecond = whisper.Now().Unix()
+		mirrorSecond = p.sourceTime().Unix()
 		input := make([]*whisper.TimeSeriesPoint, len(values.Data))
 		for i, point := range values.Data {
 			input[i] = &whisper.TimeSeriesPoint{Time: int(point.Timestamp), Value: point.Value}
@@ -169,7 +169,7 @@ func (p *Whisper) storeShared(ctx context.Context, metric string) {
 		}
 		windows = append(windows, compactionWindows...)
 		if err == nil && mirror != nil {
-			sourceSecond := whisper.Now().Unix()
+			sourceSecond := p.sourceTime().Unix()
 			if monotonic && len(compactionWindows) == 0 && sourceSecond == mirrorSecond && mirror.OutOfOrderPoints == 0 && mirror.GetDiscardedPointsSinceOpen() == 0 && len(mirror.NonFatalErrors) == 0 {
 				step := mirror.Retentions()[0].SecondsPerPoint()
 				archiveValues = make([]store.ArchiveValue, len(input))

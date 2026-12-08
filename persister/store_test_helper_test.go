@@ -22,6 +22,9 @@ func openTestStore(t testing.TB, dir string, opts store.Options) (*store.Store, 
 	if opts.MemTableSize == 0 {
 		opts.MemTableSize = 1 << 20
 	}
+	if opts.TableCacheShards == 0 {
+		opts.TableCacheShards = 1
+	}
 	fs, loaded := testStoreFiles.LoadOrStore(dir, vfs.NewMem())
 	if !loaded {
 		t.Cleanup(func() { testStoreFiles.Delete(dir) })

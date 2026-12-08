@@ -57,6 +57,7 @@ func TestSharedWriteAcknowledgesOnlySuccessfulCommit(t *testing.T) {
 }
 
 func TestSharedWriterCreatesAndPersistsWithoutMetricFiles(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "db")
 	db, err := store.Open(dbPath, store.Options{})

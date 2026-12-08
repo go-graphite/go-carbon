@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
@@ -17,10 +18,13 @@ import (
 // Migration is also persistence: imports must include an OOO sidecar, preserve
 // the source, and produce classic-readable exports after restarting Pebble.
 func TestStorageTransferRoundTrip(t *testing.T) {
-	now := storageTestClock(t)
+	t.Parallel()
+	now := new(atomic.Int64)
+	now.Store(storageEpoch)
 	ctx := context.Background()
 	for _, kind := range storageBackends[:3] {
 		t.Run(kind, func(t *testing.T) {
+			parallelStorageCase(t)
 			source := newStorageBackend(t, kind, now)
 			oracle := newStorageBackend(t, "classic", now)
 			candidate := newStorageBackend(t, "pebble-chunk", now)
@@ -60,7 +64,9 @@ func TestStorageTransferRoundTrip(t *testing.T) {
 }
 
 func TestStoragePebbleArchivePersistence(t *testing.T) {
-	now := storageTestClock(t)
+	t.Parallel()
+	now := new(atomic.Int64)
+	now.Store(storageEpoch)
 	ctx := context.Background()
 	s := newStorageBackend(t, "pebble-chunk", now)
 	c := storageConfig("metric", "1s:1m,10s:10m,60s:1h", whisper.Sum, 0.5)

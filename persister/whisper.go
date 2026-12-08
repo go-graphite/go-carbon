@@ -93,6 +93,7 @@ type Whisper struct {
 	aggregation             *WhisperAggregation
 	workersCount            int
 	rootPath                string
+	whisperNow              func() time.Time
 	created                 uint32 // counter
 	nameTooLong             uint32 // counter: points dropped for metric names the store refuses
 	nameTooLongLogged       atomic.Int64
@@ -513,6 +514,7 @@ func (p *Whisper) compactOutOfOrderResult(w *whisper.Whisper, metric, path strin
 		FLock:      settings.flock,
 		Compressed: settings.compressed,
 		OutOfOrder: settings.outOfOrder.enabled,
+		Now:        p.whisperNow,
 	})
 	if err != nil {
 		p.logger.Error("failed to reopen whisper file after out-of-order merge failure",
@@ -623,6 +625,13 @@ func (p *Whisper) whisperPath(metric string) (string, bool) {
 	return path, true
 }
 
+func (p *Whisper) sourceTime() time.Time {
+	if p.whisperNow != nil {
+		return p.whisperNow()
+	}
+	return whisper.Now()
+}
+
 func (p *Whisper) openWhisper(path string, existingOnly bool) (*whisper.Whisper, error) {
 	settings := p.settings()
 	return whisper.OpenWithOptions(path, &whisper.Options{
@@ -631,6 +640,7 @@ func (p *Whisper) openWhisper(path string, existingOnly bool) (*whisper.Whisper,
 		Compressed:   settings.compressed,
 		OutOfOrder:   settings.outOfOrder.enabled,
 		ExistingOnly: existingOnly,
+		Now:          p.whisperNow,
 	})
 }
 
@@ -701,6 +711,7 @@ func (p *Whisper) createWhisper(metric, path string) *whisper.Whisper {
 			FLock:      settings.flock,
 			Compressed: compressed,
 			OutOfOrder: settings.outOfOrder.enabled,
+			Now:        p.whisperNow,
 		})
 	})
 	if err != nil {
