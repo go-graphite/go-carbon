@@ -9,11 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	whisper "github.com/go-graphite/go-whisper"
 )
 
 func TestConvertResumesAndRejectsChangedSource(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	source := filepath.Join(root, "source")
 	if err := os.Mkdir(source, 0750); err != nil {
@@ -92,8 +94,10 @@ func TestPhysicalPathDetectsSourceAliases(t *testing.T) {
 }
 
 func TestLiveConverterDiscardsOnlyConfirmedMissingSource(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
-	db, err := chunkstore.Open(filepath.Join(root, "store"), chunkstore.Options{ExactBlocks: true})
+	opts := chunkstore.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}
+	db, err := chunkstore.Open("/store", opts.WithFS(vfs.NewMem()))
 	if err != nil {
 		t.Fatal(err)
 	}

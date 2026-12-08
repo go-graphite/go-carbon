@@ -15,6 +15,7 @@ import (
 )
 
 func TestReconcileRefreshesLiveCopyAndDeletes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	source, copyRoot, dest := filepath.Join(root, "source"), filepath.Join(root, "copy"), filepath.Join(root, "exact")
