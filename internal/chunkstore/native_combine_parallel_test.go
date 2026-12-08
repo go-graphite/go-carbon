@@ -46,7 +46,9 @@ func (c *parallelCombineCodec) CombineNative(ctx context.Context, a, b store.Con
 }
 
 func TestNativeCombinePreparesIndependentNamesConcurrently(t *testing.T) {
-	oldProcs := runtime.GOMAXPROCS(192)
+	// Keep the runtime cap above the eight pending names so the configured
+	// worker count or the number of pending names determines admission.
+	oldProcs := runtime.GOMAXPROCS(9)
 	defer runtime.GOMAXPROCS(oldProcs)
 	for _, workers := range []int{0, 1, 2, 4, 8, 32} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {

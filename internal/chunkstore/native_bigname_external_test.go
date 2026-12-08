@@ -7,8 +7,10 @@ import (
 	"io"
 	"math"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -74,6 +76,11 @@ func testNativeContinuationLargeHistoryBoundedHeap(t *testing.T, count int) {
 		t.Fatal(err)
 	}
 	defer pin.Close()
+	// Reduce the garbage allowance while this test samples process-wide
+	// heap. The GC target also counts other fixtures waiting in t.Parallel.
+	gcPercent := debug.SetGCPercent(50)
+	restoreGC := sync.OnceFunc(func() { debug.SetGCPercent(gcPercent) })
+	defer restoreGC()
 	runtime.GC()
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -118,6 +125,7 @@ func testNativeContinuationLargeHistoryBoundedHeap(t *testing.T, count int) {
 	}
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
+	restoreGC()
 	retained := int64(max(peak.Load(), after.HeapAlloc)) - int64(before.HeapAlloc)
 	// Use a tighter ceiling with these smaller inputs. The million-point
 	// case would exceed it if the combiner materialized whole histories.

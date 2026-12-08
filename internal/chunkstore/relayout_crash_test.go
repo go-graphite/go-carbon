@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 // The relayout crash and overlap tests come from an independent review of the
@@ -36,7 +37,7 @@ func testRelayoutResumesAfterCrash(t *testing.T, workers int) {
 	t.Parallel()
 	const crashExit = 74
 	ctx := context.Background()
-	opts := Options{ExactBlocks: true, Continuation: relayoutCodec{}, TimeBuckets: true, RelayoutWorkers: workers, CacheSize: 8 << 20, MemTableSize: 4 << 20}
+	opts := Options{ExactBlocks: true, Continuation: relayoutCodec{}, TimeBuckets: true, RelayoutWorkers: workers, CacheSize: 1 << 20, MemTableSize: 1 << 20}
 	// Two metrics per parallel chunk exercise interruption within one group
 	// while later chunks finish independently.
 	names := []string{"m.first", "m.second", "m.third", "m.fourth", "m.fifth", "m.sixth"}
@@ -49,14 +50,24 @@ func testRelayoutResumesAfterCrash(t *testing.T, workers int) {
 		crashRelayoutAt(t, phase, os.Getenv("GO_CARBON_TEST_RELAYOUT_CRASH_DIR"), opts, crashExit)
 		return
 	}
+	// Each child gets a distinct real directory with the same closed seed.
+	// Keep the template immutable, since every crash phase mutates its copy.
+	const seedDir = "/seed"
+	seedOpts := opts
+	seedOpts.fs = vfs.NewMem()
+	seed, _ := openTestStore(t, seedDir, seedOpts)
+	for _, name := range names {
+		createTestMetric(t, seed, name)
+	}
+	closeTestStore(t, seed)
+
 	for _, phase := range []string{"after-ingest", "after-first-switch", "after-cursor"} {
 		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
-			s, _ := openTestStore(t, dir, opts)
-			for _, name := range names {
-				createTestMetric(t, s, name)
+			if copied, err := vfs.Clone(seedOpts.fs, vfs.Default, seedDir, dir); err != nil || !copied {
+				t.Fatalf("clone relayout seed: copied=%v err=%v", copied, err)
 			}
-			closeTestStore(t, s)
 			childCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(childCtx, os.Args[0], "-test.run=^"+strings.SplitN(t.Name(), "/", 2)[0]+"$")
@@ -66,7 +77,7 @@ func testRelayoutResumesAfterCrash(t *testing.T, workers int) {
 			if !errors.As(err, &exit) || exit.ExitCode() != crashExit {
 				t.Fatalf("unexpected child termination: %v\n%s", err, output)
 			}
-			s, _ = openTestStore(t, dir, opts)
+			s, _ := openTestStore(t, dir, opts)
 			if err := s.RelayoutContinuation(ctx, 0); err != nil {
 				t.Fatal(err)
 			}

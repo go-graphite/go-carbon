@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func BenchmarkDecodeExactFloatChunk(b *testing.B) {
@@ -125,7 +127,7 @@ func TestExactChunkCorruptionDoesNotPublish(t *testing.T) {
 func TestExactStoreFormatIsolationAndRecovery(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	opts := Options{ExactBlocks: true, CacheSize: 8 << 20, MemTableSize: 4 << 20, Now: func() time.Time { return time.Unix(1700000000, 0) }}
+	opts := Options{fs: noSyncFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, Now: func() time.Time { return time.Unix(1700000000, 0) }}
 	s, err := Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +176,7 @@ func TestExactStoreFormatIsolationAndRecovery(t *testing.T) {
 		t.Fatalf("lost OOO/correction after compaction/reopen: %+v", got)
 	}
 	legacy := t.TempDir()
-	old, err := Open(legacy, Options{})
+	old, err := Open(legacy, Options{fs: opts.fs, CacheSize: opts.CacheSize, MemTableSize: opts.MemTableSize})
 	if err != nil {
 		t.Fatal(err)
 	}

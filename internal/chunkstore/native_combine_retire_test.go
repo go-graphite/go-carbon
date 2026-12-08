@@ -58,7 +58,7 @@ func newRetireFixture(t *testing.T, names []string) *retireFixture {
 	t.Helper()
 	publish := len(names) - 1
 	ctx := context.Background()
-	f := &retireFixture{fs: vfs.NewStrictMem(), names: names, old: map[string]Metadata{}, before: map[string][]byte{}, padding: 60000}
+	f := &retireFixture{fs: vfs.NewStrictMem(), names: names, old: map[string]Metadata{}, before: map[string][]byte{}, padding: 2400}
 	f.opts = Options{fs: f.fs, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
 	var now int
 	f.s, now = openTestStore(t, "/target", f.opts)
@@ -120,12 +120,14 @@ func newRetireFixture(t *testing.T, names []string) *retireFixture {
 		}
 		f.before[name] = mustJSON(t, snap)
 		if i < publish {
-			// Unreadable extra rows of the replaced generation: only
-			// retirement removes them.
+			// Use longer keys to keep the 1 MiB delete-batch boundary
+			// and a trailing batch with fewer synthetic rows.
 			b := f.s.db.NewBatch()
-			prefix := chunkPrefixArchive(f.old[name].ID, f.old[name].Generation, 0xfff0)
+			key := append(chunkPrefixArchive(f.old[name].ID, f.old[name].Generation, 0xfff0), make([]byte, 512)...)
+			value := bytes.Repeat([]byte("v"), 16)
 			for k := 0; k < f.padding; k++ {
-				if err := b.Set(binary.BigEndian.AppendUint32(bytes.Clone(prefix), uint32(k)), bytes.Repeat([]byte("v"), 16), nil); err != nil {
+				binary.BigEndian.PutUint32(key[len(key)-4:], uint32(k))
+				if err := b.Set(key, value, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -171,6 +173,7 @@ func (f *retireFixture) verify(t *testing.T) {
 }
 
 func TestNativeAbandonRetiresPublishedOldGenerations(t *testing.T) {
+	t.Parallel()
 	names := []string{"retire.a", "retire.b", "retire.c"}
 	const publish = 2
 	f := newRetireFixture(t, names)
@@ -201,8 +204,10 @@ func TestNativeAbandonRetiresPublishedOldGenerations(t *testing.T) {
 }
 
 func TestNativeAbandonInterruptedRetireResumes(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"combine-retire-batch", "combine-name-retired", "combine-retire-pieces", "abandon-retired", "abandon-delete-batch"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			names := []string{"resume.a", "resume.b", "resume.c"}
 			const publish = 2
 			f := newRetireFixture(t, names)
@@ -265,9 +270,11 @@ func padNativeCombineIntent(t *testing.T, s *Store, id string) {
 }
 
 func TestNativeRetainedOversizedIntentRetiresPublished(t *testing.T) {
+	t.Parallel()
 	names := []string{"retained.a", "retained.b", "retained.c"}
 	const publish = 2
 	t.Run("batches", func(t *testing.T) {
+		t.Parallel()
 		f := newRetireFixture(t, names)
 		defer func() { closeTestStore(t, f.s) }()
 		padNativeCombineIntent(t, f.s, f.id)
@@ -307,6 +314,7 @@ func TestNativeRetainedOversizedIntentRetiresPublished(t *testing.T) {
 		f.verify(t)
 	})
 	t.Run("crash-then-open", func(t *testing.T) {
+		t.Parallel()
 		f := newRetireFixture(t, names)
 		defer func() { closeTestStore(t, f.s) }()
 		padNativeCombineIntent(t, f.s, f.id)

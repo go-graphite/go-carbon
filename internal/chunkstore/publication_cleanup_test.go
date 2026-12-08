@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 // Slow publication to one metadata cache shard must not retain any sibling
@@ -47,7 +49,7 @@ func TestPublicationCleanupDoesNotHoldMetricStripes(t *testing.T) {
 func TestUpdateDecodesStateWithoutMetricStripe(t *testing.T) {
 	for _, batch := range []bool{false, true} {
 		t.Run(fmt.Sprint(batch), func(t *testing.T) {
-			db, _ := openTestStore(t, t.TempDir(), Options{ExactBlocks: true, Continuation: batchTestCodec{}, MetadataCacheSize: 8 << 20})
+			db, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: batchTestCodec{}, MetadataCacheSize: 8 << 20})
 			defer closeTestStore(t, db)
 			const name = "decode.unlocked"
 			createTestMetric(t, db, name)

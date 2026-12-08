@@ -76,6 +76,7 @@ func cursorTestSteps(t *testing.T, s *Store, n int) bool {
 }
 
 func TestColdPackCheckpointCrashResume(t *testing.T) {
+	t.Parallel()
 	pebbleSynctest(t, func(t *testing.T) {
 		strict := vfs.NewStrictMem()
 		codec := &cursorTestCodec{}
@@ -189,6 +190,7 @@ func TestColdPackCheckpointBackgroundStop(t *testing.T) {
 }
 
 func TestColdPackCheckpointInvalidation(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"decimal", "unpack", "off", "window", "format", "budgets", "workers", "tails", "float-codec", "float-exhaustive"} {
 		t.Run(change, func(t *testing.T) {
 			pebbleSynctest(t, func(t *testing.T) {
@@ -261,6 +263,7 @@ func TestColdPackCheckpointInvalidation(t *testing.T) {
 }
 
 func TestColdPackCheckpointCorrupt(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"checksum", "truncated", "json", "version", "position", "missing"} {
 		t.Run(kind, func(t *testing.T) {
 			pebbleSynctest(t, func(t *testing.T) {
