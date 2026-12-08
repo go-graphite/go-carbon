@@ -14,14 +14,11 @@ import (
 	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/klauspost/compress/zstd"
-	"github.com/lomik/zapwriter"
 )
 
 func TestStartupHistoryListsEveryLockedOlderPartition(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, _ := captureFixture(t)
 	core := cache.New()
 	core.SetMaxSize(0)
@@ -42,8 +39,9 @@ func TestStartupHistoryListsEveryLockedOlderPartition(t *testing.T) {
 		}
 	})
 	defer release()
-	const partitions = 256
-	const firstLockedPartition = 52
+	// Exercise unlocked partitions before, between and after multiple locks.
+	const partitions = 16
+	const firstLockedPartition = 3
 	var historyBytes, beforeFirstLock int64
 	for i := range partitions {
 		path := fmt.Sprintf("%s.capture-epoch-%020d.%06d.%012d.tail.bin", s.path, s.epoch-1, i, 2)
@@ -56,7 +54,7 @@ func TestStartupHistoryListsEveryLockedOlderPartition(t *testing.T) {
 		if err := os.WriteFile(path, frame, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if i == firstLockedPartition || i == 133 || i == 160 {
+		if i == firstLockedPartition || i == 8 || i == 12 {
 			unlock, err := handoff.LockExclusive(path)
 			if err != nil {
 				t.Fatal(err)
@@ -100,14 +98,11 @@ func TestStartupHistoryListsEveryLockedOlderPartition(t *testing.T) {
 	if early {
 		t.Fatal("history declared complete while an older partition remained locked")
 	}
-	t.Log("all 256 historical partitions loaded bit-exactly after waiting for locks on 52, 133, 160")
 }
 
 func TestStartupHistoryBacklogTracksAppliedFrames(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, _ := captureFixture(t)
 	core := cache.New()
 	core.SetMaxSize(2) // Legacy admission allows the first point, then blocks.

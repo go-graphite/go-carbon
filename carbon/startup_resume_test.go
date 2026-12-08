@@ -345,8 +345,7 @@ func TestStartupHistoryDurabilityCrashBitDifferential(t *testing.T) {
 	for _, stage := range []string{"before_replay", "after_replay", "after_confirm", "before_store_sync", "after_store_sync", "after_unlink", "after_directory_sync", "after_unlock", "after_prefix_advance", "snapshot_synced", "cursor_synced", "cursor_renamed", "cursor_committed"} {
 		t.Run(stage, func(t *testing.T) {
 			parallelTestMatrix(t)
-			isolatedTestSlots <- struct{}{}
-			t.Cleanup(func() { <-isolatedTestSlots })
+			limitCrashTest(t)
 			root := t.TempDir()
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()

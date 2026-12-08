@@ -32,9 +32,7 @@ func TestShutdownWaitsForActiveRead(t *testing.T) {
 }
 
 func TestDumpStopStopsPersisterAlongsideWarmup(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	parallelTestMatrix(t)
 	testDumpStopStopsPersisterAlongsideWarmup(t)
 }
 

@@ -17,6 +17,21 @@ var isolatedTestSlots = make(chan struct{}, 8)
 var isolatedTestStorage sync.RWMutex
 var isolatedFallbackSlots = make(chan struct{}, 3)
 
+// Crash children can start a real store before exiting. Keep their I/O fanout
+// bounded across matrices, separately from the other isolated cases.
+var crashTestSlots = make(chan struct{}, 4)
+
+func isolatedCrashTestProcess(t *testing.T) bool {
+	t.Helper()
+	return isolatedTestProcessMode(t, true, crashTestSlots)
+}
+
+func limitCrashTest(t *testing.T) {
+	t.Helper()
+	crashTestSlots <- struct{}{}
+	t.Cleanup(func() { <-crashTestSlots })
+}
+
 const isolatedTestCase = "GRAPHITE_TEST_ISOLATED_CASE"
 
 func requireFullCarbonTest(t *testing.T) {
