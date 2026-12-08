@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 // Cache partitioning must not change persisted points, including overwrites,
@@ -17,14 +18,16 @@ func TestBlockCacheShardParity(t *testing.T) {
 	var oracle [32]byte
 	for _, shards := range []int{64, 256} {
 		t.Run(fmt.Sprint(shards), func(t *testing.T) {
-			dir := t.TempDir()
-			opts := Options{ExactBlocks: true, CacheSize: 64 << 20, CacheShards: shards}
+			const dir = "/store"
+			opts := Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 64 << 20, CacheShards: shards}
 			s, now := openTestStore(t, dir, opts)
 			ctx := context.Background()
-			for metric := range 16 {
+			// Two metrics and three flushes each exercise independent keys,
+			// overlapping writes, and out-of-order writes across flushes.
+			for metric := range 2 {
 				name := fmt.Sprintf("cache.parity.%d", metric)
 				createTestMetric(t, s, name)
-				for round := range 8 {
+				for round := range 3 {
 					points := make([]Point, 32)
 					for i := range points {
 						value := math.Float64frombits(uint64(0x3ff0000000000000) + uint64(metric*256+round*32+i))

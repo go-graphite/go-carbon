@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func ttlHistory(t *testing.T, s *Store) mutationHistory {
@@ -34,7 +35,7 @@ func TestProofTTLIdleRenewalLegacyAndDisabled(t *testing.T) {
 			if mode == "disabled" {
 				ttl = 0
 			}
-			s, err := Open(t.TempDir(), Options{ExactBlocks: true, MutationProofScopeTTL: &ttl, Now: func() time.Time { return now }})
+			s, err := Open("/store", Options{fs: vfs.NewMem(), MemTableSize: 1 << 20, ExactBlocks: true, MutationProofScopeTTL: &ttl, Now: func() time.Time { return now }})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,7 +101,7 @@ func TestProofTTLPartialAndRestart(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Unix(10000, 0)
 	ttl := time.Hour
-	options := Options{ExactBlocks: true, MutationProofScopeTTL: &ttl, Now: func() time.Time { return now }}
+	options := Options{fs: noSyncFS{vfs.Default}, MemTableSize: 1 << 20, ExactBlocks: true, MutationProofScopeTTL: &ttl, Now: func() time.Time { return now }}
 	s, err := Open(dir, options)
 	if err != nil {
 		t.Fatal(err)
@@ -324,7 +325,7 @@ func TestProofTTLLegacyStampPersistsAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Unix(10000, 0)
 	ttl := time.Hour
-	o := Options{ExactBlocks: true, Continuation: noopTTLCodec{}, MutationProofScopeTTL: &ttl, Now: func() time.Time { return now }}
+	o := Options{fs: noSyncFS{vfs.Default}, MemTableSize: 1 << 20, ExactBlocks: true, Continuation: noopTTLCodec{}, MutationProofScopeTTL: &ttl, Now: func() time.Time { return now }}
 	s, err := Open(dir, o)
 	if err != nil {
 		t.Fatal(err)

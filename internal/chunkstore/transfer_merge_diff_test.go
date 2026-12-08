@@ -6,13 +6,14 @@ import (
 	"math"
 	"math/rand"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble/vfs"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
@@ -171,11 +172,13 @@ func mergeDiffAfter(r *rand.Rand, now int64) [][]store.Point {
 
 func openMergeDiffStore(t *testing.T, clock func() time.Time) *store.Store {
 	t.Helper()
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "originals"), 0750); err != nil {
+	fs := vfs.NewMem()
+	const originals = "/originals"
+	if err := fs.MkdirAll(originals, 0750); err != nil {
 		t.Fatal(err)
 	}
-	s, err := store.Open(filepath.Join(root, "pool"), store.Options{ExactBlocks: true, CacheSize: 16 << 20, MemTableSize: 16 << 20, SyncInterval: time.Hour, Now: clock, Continuation: &whisperio.ContinuationCodec{DirectLateWrites: true}, IncrementalSource: filepath.Join(root, "originals"), TimeBuckets: true})
+	opts := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour, Now: clock, Continuation: &whisperio.ContinuationCodec{DirectLateWrites: true}, IncrementalSource: originals, TimeBuckets: true}
+	s, err := store.Open("/pool", opts.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,6 +294,7 @@ func diffSnapshots(a, b store.Snapshot) string {
 //
 // CHUNKSTORE_MERGE_DIFF_ROUNDS raises the number of 64-name rounds (default 2).
 func TestTransferMergeAppendMatchesRestore(t *testing.T) {
+	t.Parallel()
 	rounds := 2
 	if v, err := strconv.Atoi(os.Getenv("CHUNKSTORE_MERGE_DIFF_ROUNDS")); err == nil && v > 0 {
 		rounds = v

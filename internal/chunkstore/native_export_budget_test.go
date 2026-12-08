@@ -92,7 +92,7 @@ func TestNativeExportConcurrentBytesAndAdmission(t *testing.T) {
 
 func TestNativeExportBudgetOptions(t *testing.T) {
 	for _, n := range []int{-1, 0, 1, 2, 8, 16, 17} {
-		s, err := Open(t.TempDir(), Options{NativeExportConcurrency: n, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+		s, err := Open("/store", Options{fs: vfs.NewMem(), NativeExportConcurrency: n, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 		if n < 0 || n > MaxNativeExportConcurrency {
 			if err == nil {
 				s.Close()

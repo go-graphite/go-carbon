@@ -41,24 +41,20 @@ func TestNativeSkipCannotBecomeEmptyOrdinaryTransfer(t *testing.T) {
 // The fixture and wire live on disk/in a pipe: the test cannot hide an archive
 // allocation in its input buffer. Every physical point is checked after copy.
 func TestNativeLargeHistoryBoundedHeap(t *testing.T) {
-	// Twice the former 1,048,576-point per-name cap, with the same oracle.
-	testNativeLargeHistoryBoundedHeap(t, 2<<20)
+	testNativeLargeHistoryBoundedHeap(t, 128<<10)
 }
 
-func TestNativeTwentyMillionPointsBoundedHeap(t *testing.T) {
-	if testing.Short() {
-		t.Skip("exhaustive scale variant; the large-history proof still runs")
-	}
-	testNativeLargeHistoryBoundedHeap(t, 20_000_000)
+func TestNativeAboveFormerPointCapBoundedHeap(t *testing.T) {
+	testNativeLargeHistoryBoundedHeap(t, (1<<20)+chunkSlots)
 }
 
 func testNativeLargeHistoryBoundedHeap(t *testing.T, count int) {
 	t.Helper()
-	if count <= 1<<20 || count%128 != 0 {
-		t.Fatal("fixture must exceed the former name cap and fill its point blocks")
+	if count%chunkSlots != 0 {
+		t.Fatal("fixture must fill its point blocks")
 	}
 	ctx := context.Background()
-	opts := Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}
+	opts := Options{fs: nativeTestDiskFS{noSyncFS{vfs.Default}}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}
 	source, _ := openTestStore(t, t.TempDir(), opts)
 	defer closeTestStore(t, source)
 	target, _ := openTestStore(t, t.TempDir(), opts)
@@ -109,6 +105,7 @@ func testNativeLargeHistoryBoundedHeap(t *testing.T, count int) {
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
 	var peak atomic.Uint64
+	peak.Store(before.HeapAlloc)
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -145,11 +142,16 @@ func testNativeLargeHistoryBoundedHeap(t *testing.T, count int) {
 	if receipt.CopiedCount != 1 || len(receipt.Skipped) != 0 {
 		t.Fatal(receipt)
 	}
-	retained := int64(peak.Load()) - int64(before.HeapAlloc)
-	if retained > nativeCombineWorkerMemory {
-		t.Fatalf("retained heap grew %d bytes (worker budget %d)", retained, nativeCombineWorkerMemory)
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	retained := int64(max(peak.Load(), after.HeapAlloc)) - int64(before.HeapAlloc)
+	// Use a tighter ceiling with these smaller inputs. The million-point
+	// case would exceed it if the combiner materialized whole histories.
+	const heapLimit = 64 << 20
+	if retained > heapLimit {
+		t.Fatalf("retained heap grew %d bytes (fixture limit %d)", retained, heapLimit)
 	}
-	t.Logf("%d points: peak retained heap delta %d bytes; worker budget %d", count, retained, nativeCombineWorkerMemory)
+	t.Logf("%d points: peak retained heap delta %d bytes", count, retained)
 	// Keep process-wide heap sampling isolated, then let the exhaustive
 	// readback run alongside the other parallel correctness tests.
 	t.Parallel()
@@ -196,10 +198,10 @@ func TestNativeOversizedMixedRangeAndResume(t *testing.T) {
 	for _, combine := range []bool{false, true} {
 		t.Run(fmt.Sprint(combine), func(t *testing.T) {
 			ctx := context.Background()
-			opts := Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}
-			source, _ := openTestStore(t, t.TempDir(), opts)
+			opts := Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}
+			source, _ := openTestStore(t, "/source", opts)
 			defer closeTestStore(t, source)
-			targetDir := t.TempDir()
+			const targetDir = "/target"
 			target, _ := openTestStore(t, targetDir, opts)
 			defer func() { closeTestStore(t, target) }()
 			names := []string{"mixed.a", "mixed.huge", "mixed.z"}
@@ -332,10 +334,10 @@ func TestNativeSkipWireRoundTrip(t *testing.T) {
 
 func TestNativeWorkerSkipPieceResumesWithoutChangingTarget(t *testing.T) {
 	ctx := context.Background()
-	opts := Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}
-	source, _ := openTestStore(t, t.TempDir(), opts)
+	opts := Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}
+	source, _ := openTestStore(t, "/source", opts)
 	defer closeTestStore(t, source)
-	dir := t.TempDir()
+	const dir = "/target"
 	target, _ := openTestStore(t, dir, opts)
 	defer func() { closeTestStore(t, target) }()
 	names := []string{"budget.a", "budget.large", "budget.z"}

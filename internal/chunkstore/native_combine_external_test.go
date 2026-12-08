@@ -17,6 +17,7 @@ import (
 )
 
 func TestNativeCombineDifferential(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []struct {
 		name                  string
 		continuation, buckets bool
@@ -372,6 +373,7 @@ func TestNativeCombineSeveralBucketedHistories(t *testing.T) {
 }
 
 func TestNativeCombineLargeRangePublishesBeforePreparingNextBatch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	source, target := nativeMemoryStore(t, true, true), nativeMemoryStore(t, true, true)
 	names := make([]string, 1024)

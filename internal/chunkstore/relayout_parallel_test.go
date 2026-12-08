@@ -71,9 +71,9 @@ func TestRelayoutParallelResume(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			codec := &controlledRelayoutCodec{}
-			opts := Options{ExactBlocks: true, Continuation: codec, TimeBuckets: true, RelayoutWorkers: 3,
+			opts := Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: codec, TimeBuckets: true, RelayoutWorkers: 3,
 				CacheSize: 8 << 20, MemTableSize: 4 << 20, SyncInterval: time.Hour}
-			dir := t.TempDir()
+			const dir = "/store"
 			s, _ := openTestStore(t, dir, opts)
 			const metrics = 49 // K=3 gives two candidates per chunk, then one.
 			chunkSize := relayoutChunkSize(metrics, 3)

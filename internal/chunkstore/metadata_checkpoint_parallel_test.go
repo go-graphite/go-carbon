@@ -59,8 +59,8 @@ func TestParallelCheckpointCompatibilityAndContents(t *testing.T) {
 	for _, magic := range []string{checkpointLegacyMagic, checkpointMagic} {
 		for _, workers := range []int{1, 2, 8} {
 			t.Run(fmt.Sprintf("%s/%d", magic, workers), func(t *testing.T) {
-				dir := t.TempDir()
-				opts := checkpointOptions()
+				const dir = "/store"
+				opts := memoryCheckpointOptions()
 				opts.MetadataCacheSize = 512 << 20
 				db, err := Open(dir, opts)
 				if err != nil {
@@ -68,7 +68,9 @@ func TestParallelCheckpointCompatibilityAndContents(t *testing.T) {
 				}
 				want := make(map[string][]byte)
 				rng := rand.New(rand.NewSource(17))
-				for i := range 1025 {
+				// Include packed and unpacked records and cross a 4 MiB
+				// checkpoint block at the real record size.
+				for i := range 320 {
 					name := fmt.Sprintf("parallel.%04d", i)
 					m, err := db.Create(context.Background(), MetricConfig{Name: name, Retentions: []Retention{{Step: 1, Count: 100}}, AggregationMethod: Average})
 					if err != nil {
@@ -95,9 +97,9 @@ func TestParallelCheckpointCompatibilityAndContents(t *testing.T) {
 				if err := db.PrepareMetadataCheckpointWithOptions(context.Background(), PrewarmOptions{Workers: workers}); err != nil {
 					t.Fatal(err)
 				}
-				data, err := os.ReadFile(filepath.Join(dir, checkpointFile))
-				if err != nil {
-					t.Fatal(err)
+				data := readCheckpointFixture(t, opts.fs, dir)
+				if len(data) <= checkpointBlockSize {
+					t.Fatal("fixture did not cross a checkpoint block")
 				}
 				if got := serialCheckpointRecords(t, data); !reflect.DeepEqual(got, want) {
 					t.Fatal("parallel prepare differs from serial predecessor")
@@ -106,7 +108,7 @@ func TestParallelCheckpointCompatibilityAndContents(t *testing.T) {
 					t.Fatal(err)
 				}
 				if magic == checkpointLegacyMagic {
-					legacyCheckpoint(t, dir)
+					legacyCheckpointOnFS(t, opts.fs, dir)
 				}
 				db, err = Open(dir, opts)
 				if err != nil {
@@ -170,9 +172,10 @@ func TestCheckpointBlockBoundariesAndErrors(t *testing.T) {
 }
 
 func TestParallelCheckpointSaveErrorJoinsWorkers(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	db, err := Open(dir, checkpointOptions())
+	const dir = "/store"
+	opts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, opts)
+	db, err := Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,9 +214,10 @@ type checkpointErrorReader struct{ err error }
 func (r checkpointErrorReader) Read([]byte) (int, error) { return 0, r.err }
 
 func TestCheckpointPipelineIOErrors(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	db, err := Open(dir, checkpointOptions())
+	const dir = "/store"
+	opts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, opts)
+	db, err := Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,9 +243,10 @@ func TestCheckpointPipelineIOErrors(t *testing.T) {
 func TestParallelCheckpointWorkerStop(t *testing.T) {
 	for _, prepare := range []bool{false, true} {
 		t.Run(fmt.Sprint(prepare), func(t *testing.T) {
-			dir := t.TempDir()
-			seedCheckpoint(t, dir)
-			db, err := Open(dir, checkpointOptions())
+			const dir = "/store"
+			opts := memoryCheckpointOptions()
+			seedCheckpointWithOptions(t, dir, opts)
+			db, err := Open(dir, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -282,7 +287,7 @@ func TestParallelCheckpointWorkerStop(t *testing.T) {
 			case <-time.After(time.Minute):
 				t.Fatal("stop left a checkpoint worker running")
 			}
-			if _, err := os.Stat(filepath.Join(dir, checkpointFile+".tmp")); !os.IsNotExist(err) {
+			if _, err := opts.fs.Stat(opts.fs.PathJoin(dir, checkpointFile+".tmp")); !os.IsNotExist(err) {
 				t.Fatal("temporary checkpoint survived cancellation", err)
 			}
 		})

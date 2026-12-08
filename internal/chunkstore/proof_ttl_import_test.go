@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 )
@@ -25,7 +26,7 @@ func TestProofTTLConcurrentImport(t *testing.T) {
 					o.Continuation = &whisperio.ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: true}
 					o.TimeBuckets = true
 				}
-				db, err := store.Open(t.TempDir(), o)
+				db, err := store.Open("/store", o.WithFS(vfs.NewMem()))
 				if err != nil {
 					t.Fatal(err)
 				}

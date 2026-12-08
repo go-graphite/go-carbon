@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"testing"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func TestFutureSlotTimestampPrecedence(t *testing.T) {
@@ -36,7 +38,7 @@ func TestFutureSlotTimestampPrecedence(t *testing.T) {
 }
 
 func TestFutureSlotOrdinaryChunkWrites(t *testing.T) {
-	s, now := openTestStore(t, t.TempDir(), Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	s, now := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20})
 	defer closeTestStore(t, s)
 	ctx := context.Background()
 	cfg := MetricConfig{Name: "future.write", Retentions: []Retention{{Step: 60, Count: 120}}, AggregationMethod: Average}
@@ -65,7 +67,7 @@ func TestFutureSlotOrdinaryChunkWrites(t *testing.T) {
 func TestFutureSlotAutomaticChunkWrites(t *testing.T) {
 	for _, exact := range []bool{false, true} {
 		t.Run(fmt.Sprintf("exact=%t", exact), func(t *testing.T) {
-			s, now := openTestStore(t, t.TempDir(), Options{ExactBlocks: exact, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+			s, now := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: exact, CacheSize: 1 << 20})
 			defer closeTestStore(t, s)
 			ctx := context.Background()
 			cfg := MetricConfig{Name: "future.automatic", Retentions: []Retention{{Step: 1, Count: 60}}, AggregationMethod: Average}

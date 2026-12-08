@@ -16,7 +16,7 @@ import (
 )
 
 func TestNativeTablesBoundLargeSyntheticRange(t *testing.T) {
-	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{noSyncFS{vfs.Default}}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	s.StopBackground()
 	defer closeTestStore(t, s)
 	tables, err := s.newNativeTables(strings.Repeat("a", 64), 1)
@@ -91,7 +91,7 @@ func TestNativeTablesRejectMetadataBeforeOpeningAnotherFile(t *testing.T) {
 }
 
 func TestNativeBucketReadersAndWritersBoundDeepHistory(t *testing.T) {
-	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20})
 	defer closeTestStore(t, s)
 	tables, err := s.newNativeTables(strings.Repeat("b", 64), 1)
 	if err != nil {
@@ -99,7 +99,8 @@ func TestNativeBucketReadersAndWritersBoundDeepHistory(t *testing.T) {
 	}
 	defer tables.close()
 	defer s.fs.RemoveAll(tables.directory)
-	for bucket := uint32(0); bucket < 100; bucket++ {
+	const buckets = 2*nativeTableWriters + 1
+	for bucket := uint32(0); bucket < buckets; bucket++ {
 		kv := RelayoutKV{ContinuationBucketKey(bucket, []byte("payload")), []byte("value")}
 		if err := tables.add(context.Background(), Metadata{ID: 1, Generation: 1, Continuation: true}, kv); err != nil {
 			t.Fatal(err)
@@ -116,7 +117,7 @@ func TestNativeBucketReadersAndWritersBoundDeepHistory(t *testing.T) {
 	}
 	walk := &transferReader{reader: s.db, native: true, ordered: true}
 	defer walk.close()
-	for bucket := uint32(0); bucket < 100; bucket++ {
+	for bucket := uint32(0); bucket < buckets; bucket++ {
 		prefix := appendContinuationKey(nil, continuationPrefix(1, 1), ContinuationBucketKey(bucket, nil))
 		count := 0
 		if err := walk.visitBucket(context.Background(), prefix, func(_, value []byte) error {
@@ -338,7 +339,7 @@ func (nativeTestDiskFS) GetDiskUsage(string) (vfs.DiskUsage, error) {
 }
 
 func TestNativeRetirementCommitsBoundedDeletesAndResumes(t *testing.T) {
-	s, _ := openTestStore(t, t.TempDir(), Options{fs: nativeTestDiskFS{vfs.Default}, ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, s)
 	old := createTestMetric(t, s, "retired")
 	other := createTestMetric(t, s, "live")

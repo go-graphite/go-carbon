@@ -128,13 +128,13 @@ func (c *anchorLockCodec) PlanArchiveAnchors(ctx context.Context, kv store.Conti
 	return p, err
 }
 
-func anchorLockStore(t testing.TB, c *anchorLockCodec, cached bool) *store.Store {
+func anchorLockStore(t testing.TB, c *anchorLockCodec, cached bool, fs vfs.FS, dir string) *store.Store {
 	t.Helper()
 	o := store.Options{ExactBlocks: true, Continuation: c, CacheSize: 1 << 20, MemTableSize: 1 << 20, Now: func() time.Time { return time.Unix(anchorLockBase+600*60, 0) }}
 	if cached {
 		o.MetadataCacheSize = 4 << 20
 	}
-	s, err := store.Open(t.TempDir(), o)
+	s, err := store.Open(dir, o.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestAnchorLock581Oracle(t *testing.T) {
 				var outputs [][]store.TransferMetric
 				for _, oracle := range []bool{true, false} {
 					c := &anchorLockCodec{ContinuationCodec: &whisperio.ContinuationCodec{}}
-					s := anchorLockStore(t, c, cached)
+					s := anchorLockStore(t, c, cached, vfs.NewMem(), "/store")
 					r := anchorLockFixture(t, "anchor.fixture")
 					if _, err := s.ImportTransfer(ctx, []store.TransferMetric{r}); err != nil {
 						t.Fatal(err)
@@ -216,7 +216,7 @@ func TestAnchorLock581Oracle(t *testing.T) {
 func BenchmarkAnchorLock581(b *testing.B) {
 	ctx := context.Background()
 	c := &anchorLockCodec{ContinuationCodec: &whisperio.ContinuationCodec{}}
-	s := anchorLockStore(b, c, false)
+	s := anchorLockStore(b, c, false, vfs.Default, b.TempDir())
 	r := anchorLockFixture(b, "anchor.bench")
 	var maxLock int64
 	var totalLock int64
@@ -313,7 +313,7 @@ func TestAnchorLockColdMetadata(t *testing.T) {
 func TestAnchorLockRetryCapNeverPublishesStalePlan(t *testing.T) {
 	ctx := context.Background()
 	c := &anchorLockCodec{ContinuationCodec: &whisperio.ContinuationCodec{}}
-	s := anchorLockStore(t, c, false)
+	s := anchorLockStore(t, c, false, vfs.NewMem(), "/store")
 	r := anchorLockFixture(t, "anchor.contended")
 	if _, err := s.ImportTransfer(ctx, []store.TransferMetric{r}); err != nil {
 		t.Fatal(err)
@@ -347,7 +347,7 @@ func TestAnchorLockRetryCapNeverPublishesStalePlan(t *testing.T) {
 func TestAnchorLockRetriesDeleteRecreate(t *testing.T) {
 	ctx := context.Background()
 	c := &anchorLockCodec{ContinuationCodec: &whisperio.ContinuationCodec{}}
-	s := anchorLockStore(t, c, false)
+	s := anchorLockStore(t, c, false, vfs.NewMem(), "/store")
 	r := anchorLockFixture(t, "anchor.recreated")
 	if _, err := s.ImportTransfer(ctx, []store.TransferMetric{r}); err != nil {
 		t.Fatal(err)
@@ -374,7 +374,7 @@ func TestAnchorLockRetriesDeleteRecreate(t *testing.T) {
 func TestAnchorLockWriterActiveBeforePreparation(t *testing.T) {
 	ctx := context.Background()
 	c := &anchorLockCodec{ContinuationCodec: &whisperio.ContinuationCodec{}}
-	s := anchorLockStore(t, c, false)
+	s := anchorLockStore(t, c, false, vfs.NewMem(), "/store")
 	r := anchorLockFixture(t, "anchor.active")
 	if _, err := s.ImportTransfer(ctx, []store.TransferMetric{r}); err != nil {
 		t.Fatal(err)

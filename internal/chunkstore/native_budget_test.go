@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/cockroachdb/pebble/vfs"
 	"time"
 )
 
@@ -19,7 +21,7 @@ func TestNativeImportConcurrencyBudgetAndCancellation(t *testing.T) {
 			t.Fatalf("%+v: %v", tc, err)
 		}
 	}
-	s, err := Open(t.TempDir(), Options{NativeImportConcurrency: 2, NativeCombineWorkers: 4, NativeCombineMemory: 8 << 30, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	s, err := Open("/store", Options{fs: vfs.NewMem(), NativeImportConcurrency: 2, NativeCombineWorkers: 4, NativeCombineMemory: 8 << 30, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +63,7 @@ func TestNativeCombineOptions(t *testing.T) {
 		memory  int64
 		invalid bool
 	}{{0, 0, false}, {1, 1 << 30, false}, {8, 8 << 30, false}, {32, 32 << 30, false}, {-1, 0, true}, {33, 64 << 30, true}, {4, 2 << 30, true}, {1, -1, true}} {
-		s, err := Open(t.TempDir(), Options{NativeCombineWorkers: tc.workers, NativeCombineMemory: tc.memory, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+		s, err := Open("/store", Options{fs: vfs.NewMem(), NativeCombineWorkers: tc.workers, NativeCombineMemory: tc.memory, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 		if s != nil {
 			defer s.Close()
 		}

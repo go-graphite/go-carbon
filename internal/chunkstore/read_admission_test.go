@@ -11,11 +11,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func TestReadConcurrency(t *testing.T) {
 	for _, limit := range []int{0, 1, 64} {
-		s, err := Open(t.TempDir(), Options{ReadConcurrency: limit})
+		s, err := Open("/store", Options{fs: vfs.NewMem(), MemTableSize: 1 << 20, ReadConcurrency: limit})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,7 +82,7 @@ func TestReadConcurrency(t *testing.T) {
 		}
 	}
 	for _, bad := range []int{-1, 1025} {
-		if _, err := Open(t.TempDir(), Options{ReadConcurrency: bad}); err == nil {
+		if _, err := Open("/store", Options{fs: vfs.NewMem(), MemTableSize: 1 << 20, ReadConcurrency: bad}); err == nil {
 			t.Fatal("invalid initial capacity accepted")
 		}
 	}
@@ -89,7 +91,7 @@ func TestReadConcurrency(t *testing.T) {
 // Exercise the same admission paths as renders and digest/fetch requests,
 // including reuse, cancellation and shrink while readers still own their slots.
 func TestReadAdmissionResizeAndQueue(t *testing.T) {
-	s, now := openTestStore(t, t.TempDir(), Options{ReadConcurrency: 1})
+	s, now := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ReadConcurrency: 1})
 	defer s.Close()
 	m := createTestMetric(t, s, "admission.metric")
 	ctx, release, err := s.AdmitRead(context.Background(), m.Name)
@@ -164,7 +166,7 @@ func TestAutomaticReadConcurrency(t *testing.T) {
 // Changing the shared gate must leave digest wire bytes and every fetched float
 // bit unchanged, including sparse histories, signed zero and non-finite values.
 func TestReadConcurrencyDifferential(t *testing.T) {
-	s, now := openTestStore(t, t.TempDir(), Options{ReadConcurrency: 32})
+	s, now := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ReadConcurrency: 32})
 	defer closeTestStore(t, s)
 	ctx := context.Background()
 	const names = 128

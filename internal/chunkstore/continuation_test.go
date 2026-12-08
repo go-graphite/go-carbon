@@ -12,6 +12,10 @@ import (
 	whisper "github.com/go-graphite/go-whisper"
 )
 
+// Include three out-of-order merges and resume writes after each. At three
+// seconds per update this also crosses multiple minute boundaries.
+const continuationRounds = 3*19 + 1
+
 // This is a continuation-format proof, not a production backend or a performance
 // qualification. Preserve source buffers/watermarks while transcoding physical
 // block points through the existing shared exact integer/float codec. The resumed
@@ -70,12 +74,9 @@ func exerciseCWhisperContinuationMethods(t *testing.T, external, typed bool, ret
 	for _, method := range methods {
 		for _, xff := range []float32{0, .5, 1} {
 			t.Run(fmt.Sprintf("%s/xff%g", method, xff), func(t *testing.T) {
-				var fixture *continuationFixture
-				if seedCount <= 128 {
-					fixture = prepareContinuationFixture(t, continuationFixtureKey{retentionDefs, seedCount, blockPoints, integers, method, xff})
-				}
 				t.Parallel()
-				if fixture != nil {
+				if seedCount <= 128 {
+					fixture := prepareContinuationFixture(t, continuationFixtureKey{retentionDefs, seedCount, blockPoints, integers, method, xff})
 					exerciseSharedCWhisperContinuation(t, external, typed, seedCount, integers, fixture)
 					return
 				}
@@ -88,12 +89,12 @@ func exerciseCWhisperContinuationMethods(t *testing.T, external, typed bool, ret
 					t.Fatal(err)
 				}
 				var paths = []string{source}
-				var externalFS whisper.StorageFileSystem
-				for seq := 0; seq < 140; seq++ {
+				var sourceFS, externalFS whisper.StorageFileSystem
+				for seq := 0; seq < continuationRounds; seq++ {
 					stamp := base + int64(3*(seq+1))
 					now = time.Unix(stamp+2, 0)
 					for _, path := range paths {
-						var fs whisper.StorageFileSystem
+						fs := sourceFS
 						if path == resumed {
 							fs = externalFS
 						}
@@ -108,13 +109,18 @@ func exerciseCWhisperContinuationMethods(t *testing.T, external, typed bool, ret
 							t.Fatal(err)
 						}
 						if external {
+							var err error
+							sourceFS, err = moveContinuationFilesToMemory(source, false)
+							if err != nil {
+								t.Fatal(err)
+							}
 							externalFS = externalContinuationFiles(t, resumed, typed)
 						}
 						paths = append(paths, resumed)
 					}
 					if len(paths) == 2 {
 						now = time.Unix(stamp+3, 0)
-						compareContinuationForTest(t, source, resumed, int(now.Unix()), seq, clock, externalFS)
+						compareContinuationForTest(t, source, resumed, int(now.Unix()), seq, clock, sourceFS, externalFS)
 						if external {
 							if _, e := os.Stat(resumed); !os.IsNotExist(e) {
 								t.Fatal("external state machine recreated a physical metric file")
@@ -212,9 +218,9 @@ func transcodeContinuationForTest(source, destination string, clock func() time.
 	return nil
 }
 
-func compareContinuationForTest(t *testing.T, source, resumed string, now, seq int, clock func() time.Time, fs whisper.StorageFileSystem) {
+func compareContinuationForTest(t *testing.T, source, resumed string, now, seq int, clock func() time.Time, sourceFS, resumedFS whisper.StorageFileSystem) {
 	t.Helper()
-	left, right := openContinuationWhisperForRead(t, source, clock, nil), openContinuationWhisperForRead(t, resumed, clock, fs)
+	left, right := openContinuationWhisperForRead(t, source, clock, sourceFS), openContinuationWhisperForRead(t, resumed, clock, resumedFS)
 	defer left.Close()
 	defer right.Close()
 	ll, err := left.ContinuationLayout()
@@ -307,6 +313,14 @@ func updateContinuationWhisper(path string, clock func() time.Time, fs whisper.S
 
 func externalContinuationFiles(t *testing.T, resumed string, typed bool) whisper.StorageFileSystem {
 	t.Helper()
+	fs, err := moveContinuationFilesToMemory(resumed, typed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fs
+}
+
+func moveContinuationFilesToMemory(resumed string, typed bool) (*continuationMemoryFiles, error) {
 	virtual := &continuationMemoryFiles{files: make(map[string]*continuationMemoryData), typed: typed}
 	for _, name := range []string{resumed, whisper.OutOfOrderSidecarPath(resumed)} {
 		data, e := os.ReadFile(name)
@@ -314,14 +328,14 @@ func externalContinuationFiles(t *testing.T, resumed string, typed bool) whisper
 			continue
 		}
 		if e != nil {
-			t.Fatal(e)
+			return nil, e
 		}
 		virtual.files[name] = continuationMemoryImage(data)
-		if e := os.Remove(name); e != nil {
-			t.Fatal(e)
+		if err := os.Remove(name); err != nil {
+			return nil, err
 		}
 	}
-	return virtual
+	return virtual, nil
 }
 
 func openContinuationWhisperForRead(t *testing.T, path string, clock func() time.Time, fs whisper.StorageFileSystem) *whisper.Whisper {
