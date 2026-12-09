@@ -13,7 +13,10 @@ func TestCopyPinRetainsReplayHistoryAndReleases(t *testing.T) {
 	source := newFakeSource()
 	source.setLow(0, true)
 	dir := t.TempDir()
-	log := openStarted(t, dir, Options{SegmentSize: 1024}, source)
+	// Each nonempty frame extends past this capacity, forcing a roll even
+	// when its payload compresses to only a few bytes.
+	opts := Options{SegmentSize: segmentHeaderSize + frameHeaderSize}
+	log := openStarted(t, dir, opts, source)
 	defer log.Close()
 	if _, err := log.CaptureCopy(); err == nil {
 		t.Fatal("capture without retention accepted")
@@ -95,7 +98,7 @@ func TestCopyPinRetainsReplayHistoryAndReleases(t *testing.T) {
 	if files(t, dir, logSuffix) > 1 {
 		t.Fatal("retention was not released")
 	}
-	cloned, got, stats := reopen(t, target, Options{SegmentSize: 1024}, newFakeSource())
+	cloned, got, stats := reopen(t, target, opts, newFakeSource())
 	defer cloned.Close()
 	if stats.Corrupt != 0 {
 		t.Fatal(stats)

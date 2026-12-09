@@ -139,6 +139,7 @@ var ErrClosed = errors.New("input log closed")
 
 type segment struct {
 	seq, salt uint64
+	version   byte
 	path      string
 	file      *os.File
 	size      int64
@@ -203,6 +204,7 @@ type Log struct {
 	shardsPer    int
 	gen          uint64
 	active       *segment
+	guardSynced  bool       // downgrade guard synced before writing version 2
 	live         []*segment // oldest first; active is last
 	spares       []string
 	ticks        []tick // first frame of every cycle that wrote, oldest first
@@ -369,7 +371,7 @@ func (l *Log) scan() error {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || (!strings.HasSuffix(name, logSuffix) && !strings.HasSuffix(name, spareSuffix)) {
+		if e.IsDir() || name == downgradeGuard || (!strings.HasSuffix(name, logSuffix) && !strings.HasSuffix(name, spareSuffix)) {
 			continue
 		}
 		path := filepath.Join(l.dir, name)
@@ -386,6 +388,12 @@ func (l *Log) scan() error {
 		}
 		l.recovered = append(l.recovered, seg)
 		l.nextSeq = max(l.nextSeq, seg.seq+1)
+		// Store-copy recovery installs the segment prefixes without the guard.
+		if seg.version == segmentV2 {
+			if err := l.syncDowngradeGuard(); err != nil {
+				return err
+			}
+		}
 	}
 	slices.SortFunc(l.recovered, func(a, b *segment) int { return compareSeq(a.seq, b.seq) })
 	var frames []frameRef
@@ -446,7 +454,11 @@ func openSegment(path string) (*segment, error) {
 		_ = f.Close()
 		return nil, nil
 	}
-	return &segment{seq: h.seq, salt: h.salt, path: path, file: f, size: info.Size(), end: segmentHeaderSize, synced: info.Size()}, nil
+	if !h.supported() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s: %w %q", path, errSegmentVersion, h.version)
+	}
+	return &segment{seq: h.seq, salt: h.salt, version: h.version, path: path, file: f, size: info.Size(), end: segmentHeaderSize, synced: info.Size()}, nil
 }
 
 // scanFrames appends the segment's valid frames, stopping at the first frame
@@ -577,8 +589,14 @@ func (l *Log) Retire() error {
 	l.shutdown()
 	entries, err := os.ReadDir(l.dir)
 	for _, e := range entries {
-		if name := e.Name(); strings.HasSuffix(name, logSuffix) || strings.HasSuffix(name, spareSuffix) {
+		if name := e.Name(); name != downgradeGuard && (strings.HasSuffix(name, logSuffix) || strings.HasSuffix(name, spareSuffix)) {
 			err = errors.Join(err, RetireSegment(filepath.Join(l.dir, name), os.Remove, syncDir))
+		}
+	}
+	if err == nil {
+		path := filepath.Join(l.dir, downgradeGuard)
+		if target, readErr := os.Readlink(path); readErr == nil && target == "." {
+			err = os.Remove(path)
 		}
 	}
 	return errors.Join(err, syncDir(l.dir), l.unlock())
@@ -705,7 +723,7 @@ func (l *Log) encodePartition(p int, gen, seq uint64, w *workerBuffer) int {
 func (l *Log) compress(part *partitionBuffer, p int, raw []byte, rows int) {
 	start := len(part.out)
 	part.out = l.enc.EncodeAll(raw, part.out)
-	part.out = appendArrivalFrame(part.out, part.enc.frameAges)
+	part.out = appendArrivalDeltas(part.out, part.enc.frameAges)
 	payload := part.out[start:]
 	part.frames = append(part.frames, frameMeta{start: start, h: frameHeader{
 		codec: codecStream, partition: uint16(p), length: uint32(len(payload)), rawLength: uint32(len(raw)),
@@ -837,7 +855,30 @@ func (l *Log) roll() error {
 	}
 	l.live = append(l.live, seg)
 	l.active, l.wseg, l.woff = seg, seg, 0
-	l.wbuf = segmentHeader{seq: seg.seq, salt: seg.salt, created: time.Now().UnixNano()}.append(l.wbuf[:0])
+	l.wbuf = segmentHeader{version: seg.version, seq: seg.seq, salt: seg.salt, created: time.Now().UnixNano()}.append(l.wbuf[:0])
+	return nil
+}
+
+// Old directory readers try to open all .spare files read-write before
+// recycling them. A symlink to the directory makes that open fail before
+// they can classify a version 2 segment as reusable space. Sync the guard
+// before any version 2 write, including a roll that reuses a spare.
+const downgradeGuard = "input-log-requires-v2.spare"
+
+func (l *Log) syncDowngradeGuard() error {
+	if l.guardSynced {
+		return nil
+	}
+	path := filepath.Join(l.dir, downgradeGuard)
+	if err := os.Symlink(".", path); err != nil {
+		if target, readErr := os.Readlink(path); !errors.Is(err, os.ErrExist) || readErr != nil || target != "." {
+			return err
+		}
+	}
+	if err := syncDir(l.dir); err != nil {
+		return err
+	}
+	l.guardSynced = true
 	return nil
 }
 
@@ -847,8 +888,11 @@ func (l *Log) roll() error {
 func (l *Log) newSegment(size int64) (*segment, error) {
 	seq := l.nextSeq
 	l.nextSeq++
+	if err := l.syncDowngradeGuard(); err != nil {
+		return nil, err
+	}
 	path := filepath.Join(l.dir, fmt.Sprintf("%016x%s", seq, logSuffix))
-	seg := &segment{seq: seq, salt: rand.Uint64(), path: path, end: segmentHeaderSize}
+	seg := &segment{seq: seq, salt: rand.Uint64(), version: segmentV2, path: path, end: segmentHeaderSize}
 	for len(l.spares) > 0 {
 		spare := l.spares[len(l.spares)-1]
 		l.spares = l.spares[:len(l.spares)-1]

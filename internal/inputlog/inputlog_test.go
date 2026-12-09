@@ -130,7 +130,7 @@ func files(t *testing.T, dir, suffix string) int {
 	}
 	n := 0
 	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), suffix) {
+		if e.Name() != downgradeGuard && strings.HasSuffix(e.Name(), suffix) {
 			n++
 		}
 	}
@@ -294,6 +294,9 @@ func TestRetireRemovesSegments(t *testing.T) {
 	}
 	if n := files(t, dir, logSuffix) + files(t, dir, spareSuffix); n != 0 {
 		t.Fatalf("%d segment files after retire", n)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, downgradeGuard)); !os.IsNotExist(err) {
+		t.Fatalf("downgrade guard after retire: %v", err)
 	}
 	l, err := Open(dir, Options{})
 	if err != nil {
@@ -486,7 +489,7 @@ func TestReplayStopsDamagedStreamOnly(t *testing.T) {
 // payload for its codec.
 func writeTestSegment(t *testing.T, path string, seq, salt uint64, frames ...frameHeader) {
 	t.Helper()
-	buf := segmentHeader{seq: seq, salt: salt}.append(nil)
+	buf := segmentHeader{version: segmentV1, seq: seq, salt: salt}.append(nil)
 	for _, h := range frames {
 		buf = h.append(buf)
 		buf = append(buf, testPayloads[h.crc]...)

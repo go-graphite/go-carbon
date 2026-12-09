@@ -34,7 +34,7 @@ func decodeStream(t *testing.T, d *streamDecoder, seq uint64, frames [][]byte) m
 	got := map[string][]points.Point{}
 	d.begin(seq)
 	for i, raw := range frames {
-		if _, err := d.decode(raw, func(p *points.Points) { got[p.Metric] = append(got[p.Metric], p.Data...) }); err != nil {
+		if _, err := d.decode(raw, nil, nil, func(p points.Points) { got[p.Metric] = append(got[p.Metric], p.Data...) }); err != nil {
 			t.Fatalf("frame %d: %v", i, err)
 		}
 	}
@@ -133,25 +133,25 @@ func TestStreamRejectsGapsAndDamage(t *testing.T) {
 		t.Fatalf("%d frames", len(frames))
 	}
 	applied := 0
-	visit := func(*points.Points) { applied++ }
+	visit := func(points.Points) { applied++ }
 
 	var d streamDecoder
 	d.begin(1)
-	if _, err := d.decode(frames[1], visit); err == nil {
+	if _, err := d.decode(frames[1], nil, nil, visit); err == nil {
 		t.Fatal("a stream's second frame decoded without its first")
 	}
 	d = streamDecoder{}
 	d.begin(1)
-	if _, err := d.decode(frames[0], nil); err != nil {
+	if _, err := d.decode(frames[0], nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.decode(frames[2], visit); err == nil {
+	if _, err := d.decode(frames[2], nil, nil, visit); err == nil {
 		t.Fatal("a frame decoded after a missing one")
 	}
 	for n := range len(frames[0]) {
 		d = streamDecoder{}
 		d.begin(1)
-		if _, err := d.decode(frames[0][:n], visit); err == nil {
+		if _, err := d.decode(frames[0][:n], nil, nil, visit); err == nil {
 			t.Fatalf("frame truncated to %d bytes decoded", n)
 		}
 	}

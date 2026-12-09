@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"slices"
 	"sync/atomic"
 
 	"github.com/go-graphite/go-carbon/points"
@@ -52,8 +53,9 @@ type row struct {
 }
 
 type lastPoint struct {
-	ts   int64
-	bits uint64
+	ts      int64
+	bits    uint64
+	arrival int64
 }
 
 // streamEncoder is a partition's encoding state for the segment seq.
@@ -167,19 +169,27 @@ func (s *streamEncoder) flush(w *streamScratch, raw []byte, emit func(raw []byte
 		return w.nameEnds[i-1]
 	}
 	for rows := w.rows; len(rows) > 0; {
-		// Cut a frame at maxFrameRaw, counting each row at its largest. Rows
-		// are sorted, so a name's first row is the next undefined id.
 		base := len(s.last)
-		n, size, defined := 0, 0, 0
-		for ; n < len(rows) && size < maxFrameRaw; n++ {
-			size += maxRowBytes
-			if int(rows[n].id) == base+defined {
-				size += w.nameEnds[base-firstNew+defined] - offset(base-firstNew+defined)
-				defined++
+		start := offset(base - firstNew)
+		defined := max(0, int(rows[len(rows)-1].id)+1-base)
+		end := offset(base - firstNew + defined)
+		n := len(rows)
+		// Test the bound once for batches that fit. Larger batches cut at
+		// maxFrameRaw, including a name definition when its first row enters.
+		spaceForRows := maxFrameRaw - (end - start)
+		if n > spaceForRows/maxRowBytes {
+			var size int
+			n, defined = 0, 0
+			for ; n < len(rows) && size < maxFrameRaw; n++ {
+				size += maxRowBytes
+				if int(rows[n].id) == base+defined {
+					size += w.nameEnds[base-firstNew+defined] - offset(base-firstNew+defined)
+					defined++
+				}
 			}
+			end = offset(base - firstNew + defined)
 		}
-		names := w.names[offset(base-firstNew):offset(base-firstNew+defined)]
-		raw = emit(s.encodeFrame(w, rows[:n], defined, names, raw[:0]), n)
+		raw = emit(s.encodeFrame(w, rows[:n], defined, w.names[start:end], raw[:0]), n)
 		rows = rows[n:]
 	}
 	w.rows, w.names, w.nameEnds = w.rows[:0], w.names[:0], w.nameEnds[:0]
@@ -187,44 +197,57 @@ func (s *streamEncoder) flush(w *streamScratch, raw []byte, emit func(raw []byte
 }
 
 func (s *streamEncoder) encodeFrame(w *streamScratch, rows []row, defined int, names, dst []byte) []byte {
+	firstNew := len(s.last)
 	dst = binary.AppendUvarint(dst, s.frames)
-	dst = binary.AppendUvarint(dst, uint64(len(s.last)))
+	dst = binary.AppendUvarint(dst, uint64(firstNew))
 	dst = binary.AppendUvarint(dst, uint64(defined))
 	dst = append(dst, names...)
+	s.last = slices.Grow(s.last, defined)[:firstNew+defined]
 	ids, stamps, values := w.cols[0][:0], w.cols[1][:0], w.cols[2][:0]
-	prev := row{}
-	s.frameAges = s.frameAges[:0]
-	for start := 0; start < len(rows); {
-		end := start + 1
-		at := rows[start].arrival
-		for end < len(rows) && rows[end].id == rows[start].id {
-			other := rows[end].arrival
-			if other == 0 || at != 0 && other < at {
-				at = other
+	var prevID uint32
+	var prevTS, prevArrival int64
+	ages := s.frameAges[:0]
+	var skipped uint64
+	for i := 0; i < len(rows); {
+		r := rows[i]
+		id, at := r.id, r.arrival
+		want := lastPoint{ts: prevTS, arrival: prevArrival}
+		if int(id) < firstNew {
+			want = s.last[id]
+		}
+		ids = binary.AppendUvarint(ids, uint64(id-prevID))
+		for {
+			stamps = binary.AppendVarint(stamps, r.ts-want.ts)
+			values = appendXor(values, r.bits^want.bits)
+			want.ts, want.bits = r.ts, r.bits
+			i++
+			if i == len(rows) || rows[i].id != id {
+				break
 			}
-			end++
+			ids = append(ids, 0) // another point of the same metric
+			r = rows[i]
+			// A zero means the group has no reliable arrival age.
+			if r.arrival == 0 || at != 0 && r.arrival < at {
+				at = r.arrival
+			}
 		}
-		s.frameAges = binary.AppendVarint(s.frameAges, at)
-		start = end
-	}
-	for _, r := range rows {
-		ids = binary.AppendUvarint(ids, uint64(r.id-prev.id))
-		want := lastPoint{ts: prev.ts}
-		if int(r.id) < len(s.last) {
-			want = s.last[r.id]
+		if at == want.arrival {
+			skipped++
 		} else {
-			s.last = append(s.last, lastPoint{})
+			ages = binary.AppendUvarint(ages, skipped)
+			ages = binary.AppendVarint(ages, at-want.arrival)
+			skipped = 0
 		}
-		stamps = binary.AppendVarint(stamps, r.ts-want.ts)
-		values = appendXor(values, r.bits^want.bits)
-		s.last[r.id] = lastPoint{ts: r.ts, bits: r.bits}
-		prev = r
+		want.arrival = at
+		s.last[id] = want
+		prevID, prevTS, prevArrival = id, want.ts, at
 	}
 	dst = binary.AppendUvarint(dst, uint64(len(rows)))
 	dst = binary.AppendUvarint(dst, uint64(len(ids)))
 	dst = binary.AppendUvarint(dst, uint64(len(stamps)))
 	dst = append(append(append(dst, ids...), stamps...), values...)
 	w.cols[0], w.cols[1], w.cols[2] = ids, stamps, values
+	s.frameAges = ages
 	s.frames++
 	return dst
 }
@@ -289,14 +312,14 @@ type streamDecoder struct {
 	last       []lastPoint
 	data       []points.Point
 	groups     []group
-	arrivals   []int64
 	ageScratch []int64
 }
 
 // group is a run of rows of one name in a decoded frame.
 type group struct {
-	id    uint32
-	start int
+	id      uint32
+	start   int
+	arrival int64
 }
 
 // begin switches to the stream of segment seq.
@@ -307,21 +330,19 @@ func (d *streamDecoder) begin(seq uint64) {
 	}
 }
 
-// decode reads a codec 2 payload, and passes each name's points to visit
-// unless visit is nil. It returns the number of points. A frame that fails
-// is not applied at all.
-func (d *streamDecoder) decode(raw []byte, visit func(*points.Points)) (int, error) {
+func ownRecords(visit func(*points.Points)) func(points.Points) {
 	if visit == nil {
-		return d.decodeBorrowed(raw, nil)
+		return nil
 	}
-	return d.decodeBorrowed(raw, func(p points.Points) {
+	return func(p points.Points) {
 		p.Data = append([]points.Point(nil), p.Data...)
 		visit(&p)
-	})
+	}
 }
 
-// decodeBorrowed lends the verified points until the next decode.
-func (d *streamDecoder) decodeBorrowed(raw []byte, visit func(points.Points)) (int, error) {
+// decode lends each verified metric group's points until the next decode.
+// A frame that fails is not applied at all.
+func (d *streamDecoder) decode(raw, deltas []byte, legacyAges []int64, visit func(points.Points)) (int, error) {
 	r := reader{data: raw}
 	if r.uvarint() != d.frames || r.uvarint() != uint64(len(d.names)) || r.err != nil {
 		return 0, errStream
@@ -337,6 +358,7 @@ func (d *streamDecoder) decodeBorrowed(raw []byte, visit func(points.Points)) (i
 		return 0, errFrame
 	}
 	d.data, d.groups = d.data[:0], d.groups[:0]
+	firstNew := len(d.last)
 	id, prev := uint64(0), lastPoint{}
 	for i := range int(count) {
 		next := id + ids.uvarint()
@@ -354,14 +376,23 @@ func (d *streamDecoder) decodeBorrowed(raw []byte, visit func(points.Points)) (i
 			d.last = append(d.last, lastPoint{})
 		}
 		prev = lastPoint{ts: want.ts + stamps.varint(), bits: want.bits ^ values.xor()}
-		d.last[id] = prev
+		d.last[id].ts, d.last[id].bits = prev.ts, prev.bits
 		d.data = append(d.data, points.Point{Value: math.Float64frombits(prev.bits), Timestamp: prev.ts})
 	}
 	if ids.err != nil || stamps.err != nil || values.err != nil || len(ids.data)+len(stamps.data)+len(values.data) > 0 {
 		return 0, errFrame
 	}
-	if d.arrivals != nil && len(d.arrivals) != len(d.groups) {
-		return 0, errFrame
+	if deltas != nil {
+		if err := d.decodeArrivalDeltas(deltas, firstNew); err != nil {
+			return 0, err
+		}
+	} else if legacyAges != nil {
+		if len(legacyAges) != len(d.groups) {
+			return 0, errFrame
+		}
+		for i, at := range legacyAges {
+			d.groups[i].arrival = at
+		}
 	}
 	d.frames++
 	if visit != nil {
@@ -370,14 +401,36 @@ func (d *streamDecoder) decodeBorrowed(raw []byte, visit func(points.Points)) (i
 			if i+1 < len(d.groups) {
 				end = d.groups[i+1].start
 			}
-			at := int64(0)
-			if d.arrivals != nil {
-				at = d.arrivals[i]
-			}
-			visit(points.Points{FirstArrival: at, Metric: d.names[g.id], Data: d.data[g.start:end:end]})
+			visit(points.Points{FirstArrival: g.arrival, Metric: d.names[g.id], Data: d.data[g.start:end:end]})
 		}
 	}
 	return int(count), nil
+}
+
+func (d *streamDecoder) decodeArrivalDeltas(deltas []byte, firstNew int) error {
+	r := reader{data: deltas}
+	for i := 0; len(r.data) > 0; i++ {
+		skip := r.uvarint()
+		if skip >= uint64(len(d.groups)-i) {
+			return errFrame
+		}
+		i += int(skip)
+		d.groups[i].arrival = r.varint()
+	}
+	if r.err != nil {
+		return r.err
+	}
+	var prev int64
+	for i := range d.groups {
+		g := &d.groups[i]
+		prediction := prev
+		if int(g.id) < firstNew {
+			prediction = d.last[g.id].arrival
+		}
+		g.arrival += prediction
+		d.last[g.id].arrival, prev = g.arrival, g.arrival
+	}
+	return nil
 }
 
 // reader decodes a payload, remembering the first error.
