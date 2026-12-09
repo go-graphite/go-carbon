@@ -1430,6 +1430,19 @@ format = "legacy"
 # Restart only: SIGHUP refuses a configuration that changes this section, or
 # that raises cache.writeout-max-delay to the running log's max-age.
 enabled = false
+# Store arrivals as deltas in v2 segments of the continuous log. The default
+# writes v1. Both settings replay both formats. Startup capture writes v1.
+# Rollback to a binary that only reads v1 takes three steps.
+#   1. Set compact-arrival = false and restart with this binary and the same
+#      enabled input log and path.
+#   2. Wait for replay and for this instance to report write version 1 and
+#      zero v2 segments. Replayed v2 points must persist and pass truncate-lag
+#      before their segments are recycled and the downgrade guard is removed.
+#      Prometheus reports input_log_write_version and input_log_v2_segments.
+#      Graphite reports inputLog.writeVersion and inputLog.v2Segments.
+#   3. Remove compact-arrival from the config, switch the unit to the previous
+#      binary, then restart it with the same input-log path.
+compact-arrival = false
 # Directory of the log segments. It must not be dump.path; a subdirectory is
 # fine. Disk use is the log's write rate times the age of the oldest
 # unpersisted point (up to cache.writeout-max-delay) plus truncate-lag. Metrics

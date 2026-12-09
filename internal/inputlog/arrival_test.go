@@ -16,17 +16,6 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// The version 1 writer appended one absolute signed varint per group in this
-// skippable frame. Keep that wire format here for compatibility fixtures.
-func appendArrivalFrame(dst, ages []byte) []byte {
-	dst = binary.LittleEndian.AppendUint32(dst, arrivalMagic)
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(ages)+12))
-	dst = append(dst, "AGE1"...)
-	dst = append(dst, ages...)
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(ages)+12))
-	return append(dst, "AGE!"...)
-}
-
 func TestArrivalMetadataIsReadableByLegacyStreamDecoder(t *testing.T) {
 	enc, _ := zstd.NewWriter(nil)
 	defer enc.Close()
@@ -115,7 +104,7 @@ func TestArrivalReplayAcrossSegmentVersions(t *testing.T) {
 	}
 	checkSegmentArrivals(t, bytes.NewReader(legacy), int64(len(legacy)), segmentV1, want)
 
-	l, err := Open(dir, withTestDefaults(Options{}))
+	l, err := Open(dir, withTestDefaults(Options{CompactArrival: true}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,6 +184,111 @@ func TestArrivalReplayAcrossSegmentVersions(t *testing.T) {
 		t.Fatalf("corrupt-tail replay %+v, %v", stats, err)
 	}
 	checkArrivalRecords(t, got, slices.Concat(slices.Concat(want, want[:2])...))
+}
+
+func TestCompactArrivalRollback(t *testing.T) {
+	dir := t.TempDir()
+	src := newFakeSource()
+	compact, err := Open(dir, withTestDefaults(Options{CompactArrival: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(compact.Kill)
+	// Leave room for a retired v1 spare whose obsolete value predates the
+	// current v2 replay boundary.
+	compact.nextSeq = 2
+	compact.Start(src, testShards)
+	want := []*points.Points{
+		{Metric: "a", FirstArrival: 1_790_000_000_812_345_678, Data: []points.Point{{Timestamp: 81, Value: math.Copysign(0, -1)}}},
+		{Metric: "b", Data: []points.Point{{Timestamp: 93, Value: math.Float64frombits(0x7ff8000000000042)}}},
+	}
+	appendJournalGroups(t, compact, src, want...)
+	if m := compact.Metrics(); m.WriteVersion != 2 || m.V2Segments != 1 {
+		t.Fatalf("compact writer gauges: version=%d segments=%d", m.WriteVersion, m.V2Segments)
+	}
+	path := compact.active.path
+	compact.Kill()
+	if err := os.Rename(path, filepath.Join(dir, "0000000000000002.spare")); err != nil {
+		t.Fatal(err)
+	}
+	old := points.OnePoint("a", 1, 81)
+	stale := writeLegacyArrivalSegment(t, [][]Entry{{NewStreamRef("a").Entry(1, 81)}}, [][]*points.Points{{old}})
+	if err := os.WriteFile(filepath.Join(dir, "0000000000000001.spare"), stale, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	openOff := func() *Log {
+		t.Helper()
+		l, err := Open(dir, withTestDefaults(Options{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(l.Kill)
+		return l
+	}
+	src = newFakeSource()
+	draining := openOff()
+	checkJournalArrivals(t, draining, [][]*points.Points{want})
+	draining.Start(src, testShards)
+	if err := draining.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if m := draining.Metrics(); m.WriteVersion != 1 || m.V2Segments != 1 {
+		t.Fatalf("unpersisted replay gauges: version=%d segments=%d", m.WriteVersion, m.V2Segments)
+	}
+	draining.Kill()
+
+	// A second interruption before persistence still replays identical bits
+	// and arrival origins. With persistence confirmed, no new input is needed
+	// to retire the compact journal and the guard.
+	draining = openOff()
+	checkJournalArrivals(t, draining, [][]*points.Points{want})
+	draining.Start(src, testShards)
+	guard := filepath.Join(dir, downgradeGuard)
+	if err := os.Remove(guard); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(guard, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	src.setLow(1, false)
+	if err := draining.Sync(); err == nil || draining.Metrics().V2Segments != 1 {
+		t.Fatalf("guard failure should block rollback, sync error %v, segments %d", err, draining.Metrics().V2Segments)
+	}
+	if err := os.Remove(guard); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".", guard); err != nil {
+		t.Fatal(err)
+	}
+	if err := draining.Sync(); err != nil || draining.Metrics().V2Segments != 0 {
+		t.Fatalf("guard retry: sync error %v, segments %d", err, draining.Metrics().V2Segments)
+	}
+	draining.Kill()
+
+	if _, err := os.Lstat(guard); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("guard remains after drain: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) == ".log" || filepath.Ext(e.Name()) == ".spare" {
+			wire, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err != nil || bytes.HasPrefix(wire, []byte("GCINLOG2")) {
+				t.Fatalf("retired segment %s: v2 header or read failure, %v", e.Name(), err)
+			}
+		}
+	}
+	// An interruption after clearing the last header can leave the guard.
+	if err := os.Symlink(".", guard); err != nil {
+		t.Fatal(err)
+	}
+	checkJournalArrivals(t, openOff(), nil)
+	if _, err := os.Lstat(guard); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphaned guard remains after restart: %v", err)
+	}
 }
 
 func writeLegacyArrivalSegment(t *testing.T, batches [][]Entry, want [][]*points.Points) []byte {

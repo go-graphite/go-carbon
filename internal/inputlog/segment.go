@@ -45,7 +45,9 @@ func NewSegmentWriter(file *os.File, sequence uint64) (*SegmentWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	seg := &segment{file: file, path: file.Name(), seq: sequence, salt: rand.Uint64(), version: segmentV2, end: segmentHeaderSize}
+	// Startup capture files live outside the continuous log's downgrade
+	// lifecycle. Keep them readable by the previous binary across a restart.
+	seg := &segment{file: file, path: file.Name(), seq: sequence, salt: rand.Uint64(), version: segmentV1, end: segmentHeaderSize}
 	w := &SegmentWriter{log: Log{enc: enc, logger: zap.NewNop(), active: seg, wseg: seg}}
 	w.log.wbuf = segmentHeader{version: seg.version, seq: sequence, salt: seg.salt, created: time.Now().UnixNano()}.append(nil)
 	return w, nil

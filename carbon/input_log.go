@@ -22,12 +22,13 @@ import (
 // exit lose about one sync interval of input instead of the whole cache. Its
 // settings take effect on restart only.
 type inputLogConfig struct {
-	Enabled      bool     `toml:"enabled"`
-	Path         string   `toml:"path"`
-	SyncInterval Duration `toml:"sync-interval"`
-	SegmentSize  int64    `toml:"segment-size"`
-	MaxAge       Duration `toml:"max-age"`
-	TruncateLag  Duration `toml:"truncate-lag"`
+	Enabled        bool     `toml:"enabled"`
+	CompactArrival bool     `toml:"compact-arrival"`
+	Path           string   `toml:"path"`
+	SyncInterval   Duration `toml:"sync-interval"`
+	SegmentSize    int64    `toml:"segment-size"`
+	MaxAge         Duration `toml:"max-age"`
+	TruncateLag    Duration `toml:"truncate-lag"`
 }
 
 func newInputLogConfig() inputLogConfig {
@@ -122,12 +123,13 @@ func (app *App) openInputLog(core *cache.Cache) error {
 		observeCycle = func(d time.Duration) { m.cycles.Observe(d.Seconds()) }
 	}
 	l, err := inputlog.Open(conf.Path, inputlog.Options{
-		SyncInterval: conf.SyncInterval.Value(),
-		SegmentSize:  conf.SegmentSize,
-		MaxAge:       inputLogMaxAge(app.Config),
-		TruncateLag:  conf.TruncateLag.Value(),
-		Logger:       zapwriter.Logger("input-log"),
-		ObserveCycle: observeCycle,
+		CompactArrival: conf.CompactArrival,
+		SyncInterval:   conf.SyncInterval.Value(),
+		SegmentSize:    conf.SegmentSize,
+		MaxAge:         inputLogMaxAge(app.Config),
+		TruncateLag:    conf.TruncateLag.Value(),
+		Logger:         zapwriter.Logger("input-log"),
+		ObserveCycle:   observeCycle,
 	})
 	if err != nil {
 		return fmt.Errorf("open input log: %w", err)
@@ -327,26 +329,29 @@ type inputLogCollector struct {
 
 var inputLogDescs = struct {
 	bytes, points, syncCount, segments, disk, oldest, relogged, unlogged, errors, replayed, replay, cycleCount, stages *prometheus.Desc
+	v2Segments, writeVersion                                                                                           *prometheus.Desc
 }{
 	cycleCount: prometheus.NewDesc("input_log_cycles_total", "Input log group commit cycles, one per sync interval or forced sync.", nil, nil),
 	stages: prometheus.NewDesc("input_log_stage_seconds_total", "Seconds input log cycles spent in each stage; collect, encode and compress are summed across encoding workers.",
 		[]string{"stage"}, nil),
-	bytes:     prometheus.NewDesc("input_log_bytes_written_total", "Bytes the input log wrote, frames and segment headers.", nil, nil),
-	points:    prometheus.NewDesc("input_log_points_written_total", "Points in frames the input log wrote.", nil, nil),
-	syncCount: prometheus.NewDesc("input_log_syncs_total", "Data syncs of input log segments.", nil, nil),
-	segments:  prometheus.NewDesc("input_log_segments", "Input log segments in use.", nil, nil),
-	disk:      prometheus.NewDesc("input_log_disk_bytes", "Size of the input log's segment and spare files.", nil, nil),
-	oldest:    prometheus.NewDesc("input_log_oldest_unpersisted_age_seconds", "Age of the oldest logged cycle that still holds a point not yet persisted.", nil, nil),
-	relogged:  prometheus.NewDesc("input_log_relogged_points_total", "Points logged again because they stayed unpersisted longer than max-age.", nil, nil),
-	unlogged:  prometheus.NewDesc("input_log_unlogged_points_total", "Points cached but not logged because a shard's log buffer was full.", nil, nil),
-	errors:    prometheus.NewDesc("input_log_write_errors_total", "Input log cycles whose points could not be made durable.", nil, nil),
-	replayed:  prometheus.NewDesc("input_log_replayed_points_total", "Points replayed from the input log at start.", nil, nil),
-	replay:    prometheus.NewDesc("input_log_replay_seconds", "Duration of the last input log replay.", nil, nil),
+	bytes:        prometheus.NewDesc("input_log_bytes_written_total", "Bytes the input log wrote, frames and segment headers.", nil, nil),
+	points:       prometheus.NewDesc("input_log_points_written_total", "Points in frames the input log wrote.", nil, nil),
+	syncCount:    prometheus.NewDesc("input_log_syncs_total", "Data syncs of input log segments.", nil, nil),
+	segments:     prometheus.NewDesc("input_log_segments", "Input log segments in use.", nil, nil),
+	v2Segments:   prometheus.NewDesc("input_log_v2_segments", "Version 2 input log segments still on disk or awaiting durable retirement.", nil, nil),
+	writeVersion: prometheus.NewDesc("input_log_write_version", "Format version selected for new input log segments (1 or 2).", nil, nil),
+	disk:         prometheus.NewDesc("input_log_disk_bytes", "Size of the input log's segment and spare files.", nil, nil),
+	oldest:       prometheus.NewDesc("input_log_oldest_unpersisted_age_seconds", "Age of the oldest logged cycle that still holds a point not yet persisted.", nil, nil),
+	relogged:     prometheus.NewDesc("input_log_relogged_points_total", "Points logged again because they stayed unpersisted longer than max-age.", nil, nil),
+	unlogged:     prometheus.NewDesc("input_log_unlogged_points_total", "Points cached but not logged because a shard's log buffer was full.", nil, nil),
+	errors:       prometheus.NewDesc("input_log_write_errors_total", "Input log cycles whose points could not be made durable.", nil, nil),
+	replayed:     prometheus.NewDesc("input_log_replayed_points_total", "Points replayed from the input log at start.", nil, nil),
+	replay:       prometheus.NewDesc("input_log_replay_seconds", "Duration of the last input log replay.", nil, nil),
 }
 
 func (c *inputLogCollector) Describe(ch chan<- *prometheus.Desc) {
 	d := inputLogDescs
-	for _, desc := range []*prometheus.Desc{d.bytes, d.points, d.syncCount, d.segments, d.disk, d.oldest, d.relogged, d.unlogged, d.errors, d.replayed, d.replay, d.cycleCount, d.stages} {
+	for _, desc := range []*prometheus.Desc{d.bytes, d.points, d.syncCount, d.segments, d.v2Segments, d.writeVersion, d.disk, d.oldest, d.relogged, d.unlogged, d.errors, d.replayed, d.replay, d.cycleCount, d.stages} {
 		ch <- desc
 	}
 }
@@ -371,6 +376,8 @@ func (c *inputLogCollector) Collect(ch chan<- prometheus.Metric) {
 	counter(d.errors, m.WriteErrors)
 	counter(d.replayed, m.ReplayedPoints)
 	gauge(d.segments, float64(m.Segments))
+	gauge(d.v2Segments, float64(m.V2Segments))
+	gauge(d.writeVersion, float64(m.WriteVersion))
 	gauge(d.disk, float64(m.DiskBytes))
 	gauge(d.oldest, m.OldestUnpersisted.Seconds())
 	gauge(d.replay, m.ReplayDuration.Seconds())

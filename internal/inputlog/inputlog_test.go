@@ -282,7 +282,7 @@ func TestTruncationRecyclesSegments(t *testing.T) {
 func TestRetireRemovesSegments(t *testing.T) {
 	dir := t.TempDir()
 	src := newFakeSource()
-	l := openStarted(t, dir, Options{SegmentSize: 16 << 10}, src)
+	l := openStarted(t, dir, Options{CompactArrival: true, SegmentSize: 16 << 10}, src)
 	for i := range 3000 {
 		src.add(fmt.Sprintf("metric.%d", i), 1, 1)
 	}

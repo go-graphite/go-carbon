@@ -11,6 +11,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/go-graphite/go-carbon/cache"
 	"github.com/go-graphite/go-carbon/internal/recovery"
 	"github.com/go-graphite/go-carbon/points"
 )
@@ -217,7 +218,9 @@ func TestInputLogReplayReleasedOncePersisted(t *testing.T) {
 	}
 	root := t.TempDir()
 	// The crashed instance persisted nothing.
-	app := startApp(t, inputLogTestConfig(t, root, nil))
+	app := startApp(t, inputLogTestConfig(t, root, func(cfg *Config) {
+		cfg.InputLog.CompactArrival = true
+	}))
 	now := time.Now().Unix()
 	app.Cache.Add(points.OnePoint("replayed.metric", 1, now-120).Add(2, now-60))
 	if err := app.inputLog.Load().Sync(); err != nil {
@@ -247,6 +250,9 @@ func TestInputLogReplayReleasedOncePersisted(t *testing.T) {
 		if err := l.Sync(); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if m := l.Metrics(); m.WriteVersion != 1 || m.V2Segments != 0 {
+		t.Fatalf("after persistence: version=%d segments=%d", m.WriteVersion, m.V2Segments)
 	}
 	segments, _ := filepath.Glob(filepath.Join(root, "input-log", "*.log"))
 	if len(segments) != 0 {
@@ -384,5 +390,64 @@ func TestInputLogMetrics(t *testing.T) {
 			t.Fatal("encode stage not timed")
 		}
 		app.Stop()
+	}
+}
+
+func TestInputLogFormatGauges(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		version, v2  float64
+	}{
+		{name: "default", version: 1},
+		{name: "compact", config: "compact-arrival = true\n", version: 2, v2: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			config := filepath.Join(root, "go-carbon.conf")
+			if err := os.WriteFile(config, []byte("[input-log]\nenabled = true\n"+tc.config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := ReadConfig(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.InputLog.Path = filepath.Join(root, "journal")
+			cfg.InputLog.SegmentSize = minInputLogSegment
+			cfg.InputLog.SyncInterval = Duration{time.Hour}
+			cfg.Prometheus.Enabled = true
+			app := New(config)
+			app.Config, app.Cache = cfg, cache.New()
+			t.Cleanup(app.Cache.Stop)
+			app.PromRegisterer = app.PromRegistry
+			if err := app.openInputLog(app.Cache); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(app.closeInputLog)
+			app.Cache.Add(points.OnePoint("test.journal", 1, 81))
+			if err := app.syncInputLog(); err != nil {
+				t.Fatal(err)
+			}
+			graphite := make(map[string]float64)
+			inputLogStats{app.inputLog.Load()}.Stat(func(name string, value float64) { graphite[name] = value })
+			if graphite["writeVersion"] != tc.version || graphite["v2Segments"] != tc.v2 {
+				t.Fatalf("Graphite writeVersion=%v v2Segments=%v", graphite["writeVersion"], graphite["v2Segments"])
+			}
+			families, err := app.PromRegistry.Gather()
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]float64{"input_log_write_version": tc.version, "input_log_v2_segments": tc.v2}
+			for _, f := range families {
+				if value, ok := want[f.GetName()]; ok {
+					if g := f.Metric[0].GetGauge(); g == nil || g.GetValue() != value {
+						t.Fatalf("%s: got %v, want gauge %v", f.GetName(), f.Metric, value)
+					}
+					delete(want, f.GetName())
+				}
+			}
+			if len(want) != 0 {
+				t.Fatalf("missing Prometheus gauges: %v", want)
+			}
+		})
 	}
 }

@@ -23,6 +23,7 @@ func BenchmarkJournalEncode(b *testing.B) {
 			defer enc.Close()
 			l := Log{enc: enc}
 			var part partitionBuffer
+			part.enc.compactArrival = true
 			var scratch workerBuffer
 			part.enc.begin(1)
 			encode := func(batch *Batch, emit func([]byte, int) []byte) {

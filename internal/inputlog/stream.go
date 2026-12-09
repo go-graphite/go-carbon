@@ -60,9 +60,10 @@ type lastPoint struct {
 
 // streamEncoder is a partition's encoding state for the segment seq.
 type streamEncoder struct {
-	seq       uint64
-	frames    uint64
-	frameAges []byte
+	seq            uint64
+	frames         uint64
+	frameAges      []byte
+	compactArrival bool
 	// epoch identifies this stream among every stream encoded by the
 	// process, so a StreamRef's id never outlives its stream.
 	epoch uint32
@@ -231,7 +232,9 @@ func (s *streamEncoder) encodeFrame(w *streamScratch, rows []row, defined int, n
 				at = r.arrival
 			}
 		}
-		if at == want.arrival {
+		if !s.compactArrival {
+			ages = binary.AppendVarint(ages, at)
+		} else if at == want.arrival {
 			skipped++
 		} else {
 			ages = binary.AppendUvarint(ages, skipped)

@@ -9,6 +9,15 @@ import (
 // input-log payload CRC covers the metadata in both versions.
 const arrivalMagic = 0x184d2a50
 
+func appendArrivalFrame(dst, ages []byte) []byte {
+	dst = binary.LittleEndian.AppendUint32(dst, arrivalMagic)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(ages)+12))
+	dst = append(dst, "AGE1"...)
+	dst = append(dst, ages...)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(ages)+12))
+	return append(dst, "AGE!"...)
+}
+
 func arrivalFrame(payload []byte, scratch []int64) ([]int64, error) {
 	if len(payload) < 20 || string(payload[len(payload)-4:]) != "AGE!" {
 		return nil, nil
