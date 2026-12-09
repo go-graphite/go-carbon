@@ -3,6 +3,7 @@ package chunkstore_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"math"
 	"slices"
@@ -18,6 +19,71 @@ type windowOracleCodec struct{ *whisperio.ContinuationCodec }
 
 func (c windowOracleCodec) PlanNativeWindowPatch(context.Context, store.ContinuationIO, store.Snapshot, func() time.Time, store.NativeWindow) ([]store.RelayoutKV, store.NativeCombineClass, bool, error) {
 	return nil, store.NativeCombineClass{}, false, nil
+}
+
+func TestNativeWindowImportInvalidatedIndex(t *testing.T) {
+	ctx := context.Background()
+	clock := func() time.Time { return time.Unix(1200, 0) }
+	source, target := windowStore(t, true, clock), windowStore(t, true, clock)
+	fine, coarse := store.Retention{Step: 10, Count: 64}, store.Retention{Step: 60, Count: 64}
+	cfg := store.MetricConfig{Name: "import.invalid.index", Retentions: []store.Retention{fine, coarse}, AggregationMethod: store.Sum}
+	makeSnapshot := func(ts int64, value float64) store.Snapshot {
+		return store.Snapshot{Metadata: store.Metadata{MetricConfig: cfg, Revision: 1}, Archives: []store.Archive{
+			{Retention: fine, Points: []store.Point{{Timestamp: ts, Value: value}}},
+			{Retention: coarse, Points: []store.Point{{Timestamp: ts, Value: -value}}},
+		}}
+	}
+	donor, survivor := makeSnapshot(1020, 3), makeSnapshot(960, 1)
+	seedWindowSnapshot(t, source, donor, true, clock)
+	kv := largeContinuationMemory{}
+	if err := (&whisperio.ContinuationCodec{}).RestoreArchives(ctx, kv, survivor, clock); err != nil {
+		t.Fatal(err)
+	}
+	record := store.TransferMetric{Config: cfg, Version: store.TransferVersion{Name: cfg.Name, ID: 1, Generation: 1, Revision: 1}, Continuation: true}
+	for key, value := range kv {
+		if len(key) == 10 && key[9] == 'w' {
+			// Shift the first archive's certified base without moving its data.
+			binary.BigEndian.PutUint32(value[9:], 950)
+		}
+		record.Keys = append(record.Keys, store.RelayoutKV{Key: []byte(key), Value: value})
+	}
+	slices.SortFunc(record.Keys, func(a, b store.RelayoutKV) int { return bytes.Compare(a.Key, b.Key) })
+	if _, err := target.ImportTransfer(ctx, []store.TransferMetric{record}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := target.Snapshot(ctx, cfg.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := source.PinNativeSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	window := &store.NativeWindow{From: 1020, Until: 1080}
+	request := windowRange([]string{cfg.Name}, window)
+	var wire bytes.Buffer
+	if err := pin.WriteWindow(ctx, request.Names, &wire, window); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := target.NativeImport(ctx, request, &wire)
+	if err != nil || receipt.CopiedCount != 1 || receipt.DeferredCount != 0 {
+		t.Fatal(receipt, err)
+	}
+	got, err := target.Snapshot(ctx, cfg.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Metadata.ID == before.Metadata.ID {
+		t.Fatal("fallback did not replace the target generation")
+	}
+	if count := target.NativeStats().CombineWindowPatchIndexFallbacks; count != 1 {
+		t.Fatalf("want one window index fallback, got %d", count)
+	}
+	for ai, archive := range got.Archives {
+		assertPointBits(t, pointBits(survivor.Archives[ai].Points, window, false), pointBits(archive.Points, window, false))
+		assertPointBits(t, pointBits(donor.Archives[ai].Points, window, true), pointBits(archive.Points, window, true))
+	}
 }
 
 func windowSeekFixture(t testing.TB, s *store.Store, clock func() time.Time, donor bool) {

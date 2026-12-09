@@ -1,6 +1,8 @@
 package whisperio
 
 import (
+	"context"
+	"encoding/binary"
 	"math"
 	"os"
 	"path/filepath"
@@ -50,6 +52,50 @@ func (m mapContinuationIO) Visit(p []byte, fn func([]byte, []byte) error) error 
 		}
 	}
 	return nil
+}
+
+func TestClassicImportInvalidatedWindowIndex(t *testing.T) {
+	ctx := context.Background()
+	clock := func() time.Time { return time.Unix(1200, 0) }
+	path := filepath.Join(t.TempDir(), "classic.wsp")
+	w, err := whisper.CreateWithOptions(path, whisper.MustParseRetentionDefs("10s:640s,60s:3840s"), whisper.Sum, 0, &whisper.Options{Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout := w.StorageLayout()
+	// A classic file can contain raw timestamps that violate the optional
+	// index's grid. The importer must still copy later archives.
+	for ai, ts := range []uint32{961, 960} {
+		raw := binary.BigEndian.AppendUint32(nil, ts)
+		raw = binary.BigEndian.AppendUint64(raw, math.Float64bits(float64(ai+1)))
+		if _, err := w.StorageFile().WriteAt(raw, int64(layout.Archives[ai].Offset)); err != nil {
+			w.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	meta := store.Metadata{MetricConfig: store.MetricConfig{Name: "classic.import", AggregationMethod: store.Sum,
+		Retentions: []store.Retention{{Step: 10, Count: 64}, {Step: 60, Count: 64}},
+	}}
+	codec, kv := &ContinuationCodec{}, mapContinuationIO{}
+	if err := codec.Import(ctx, kv, path, meta, clock); err != nil {
+		t.Fatal(err)
+	}
+	f, indexed, err := openWindowClassic(kv, meta, clock)
+	if err != nil || indexed {
+		t.Fatal("expected an unindexed classic file", indexed, err)
+	}
+	for ai, ts := range []int64{961, 960} {
+		block, err := f.classicGroup(ai, f.data.layout.Archives[ai], 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if block.Present[0]&1 == 0 || block.Points[0] != (store.Point{Timestamp: ts, Value: float64(ai + 1)}) {
+			t.Fatalf("archive %d lost its slot-zero point: %+v", ai, block.Points[0])
+		}
+	}
 }
 
 // Production CWhisper files hold blocks ending in corrupt, unaligned far-future
