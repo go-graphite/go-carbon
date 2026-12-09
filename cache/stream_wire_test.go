@@ -77,14 +77,21 @@ func TestStreamWireDifferential(t *testing.T) {
 					es, ds := make([]*codec.Encoder, connections), make([]*codec.Decoder, connections)
 					resolved, defined := 0, 0
 					resolve := func(name []byte) any { resolved++; return cs[1].ResolveStreamName(name) }
+					// The replay defines only a few dozen names on each connection.
+					const dictionaryBytes = 1 << 20
+					options := codec.Options{
+						Flags:               flags,
+						MaxRows:             1024,
+						DictionaryBytes:     dictionaryBytes,
+						PeerDictionaryBytes: dictionaryBytes,
+					}
 					for i := range es {
-						o := codec.Options{Flags: flags, MaxRows: 1024}
 						var err error
-						es[i], err = codec.NewEncoder(o)
+						es[i], err = codec.NewEncoder(options)
 						if err != nil {
 							t.Fatal(err)
 						}
-						ds[i], err = codec.NewDecoder(o)
+						ds[i], err = codec.NewDecoder(options)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -223,7 +230,7 @@ func TestStreamWireDifferential(t *testing.T) {
 									t.Fatal(err)
 								}
 								ds[peer].Close()
-								ds[peer], err = codec.NewDecoder(codec.Options{Flags: flags})
+								ds[peer], err = codec.NewDecoder(options)
 								if err != nil {
 									t.Fatal(err)
 								}

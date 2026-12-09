@@ -31,8 +31,12 @@ func writeMemoryCheckpointData(t *testing.T, dir, root string, names int, data [
 		t.Fatal(err)
 	}
 	prefix := strings.Repeat("long_prefix.", 30)
-	if err := writer.WriteSegments(1024, 4, func(part int, segment *recovery.Segment) error {
-		for i := part; i < names; i += 1024 {
+	// Each segment acquires a 1 MiB scratch buffer. Keep four writers busy
+	// without opening hundreds of segments for the small fixtures.
+	const workers, namesPerSegment, maxSegments = 4, 128, 1024
+	segments := min(names, maxSegments, max(workers, (names+namesPerSegment-1)/namesPerSegment))
+	if err := writer.WriteSegments(segments, workers, func(part int, segment *recovery.Segment) error {
+		for i := part; i < names; i += segments {
 			name := fmt.Sprintf("synthetic.restore.%s%012d", prefix, i)
 			if err := segment.WritePoints(&points.Points{Metric: name, Data: data}); err != nil {
 				return err

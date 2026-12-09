@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/inputlog"
@@ -148,31 +149,47 @@ func TestRestoredLogPressureCommitsAndReopens(t *testing.T) {
 // Many blocked producers share a single wake and must all retry admission.
 func TestRestoredLogPressureConcurrentWaiters(t *testing.T) {
 	t.Parallel()
-	c := New()
-	c.SetMaxSize(0)
-	l, _ := startInputLog(t, t.TempDir(), c, inputlog.Options{SyncInterval: time.Hour, SegmentSize: 1 << 20})
-	defer c.DisableInputLog()
-	defer l.Kill()
-	const writers, count = 8, 3 * maxShardRestoredLogEntries
-	var wg sync.WaitGroup
-	for range writers {
-		wg.Go(func() {
-			c.AddRestoredBeforeInput(&points.Points{Metric: "same.shard", Data: make([]points.Point, count)})
-		})
-	}
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		c.DisableInputLog()
-		<-done
-		t.Fatal("coalesced pressure stranded a waiter")
-	}
-	if err := l.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	if c.Size() != writers*count || l.Metrics().Unlogged != 0 {
-		t.Fatal("concurrent restore lost points", c.Size(), l.Metrics())
-	}
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		c := New()
+		c.SetMaxSize(0)
+		c.EnableInputLog()
+		defer c.DisableInputLog()
+		const name, writers = "same.shard", 8
+		const staged = maxShardRestoredLogEntries
+		// Fill the real restore allowance once. Start the journal owner only
+		// after all writers are blocked on the same drain notification.
+		c.AddRestoredBeforeInput(&points.Points{Metric: name, Data: make([]points.Point, staged)})
+		var wg sync.WaitGroup
+		for i := range writers {
+			wg.Go(func() {
+				c.AddRestoredBeforeInput(points.OnePoint(name, float64(i), int64(i)))
+			})
+		}
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		synctest.Wait()
+		if c.Size() != staged {
+			t.Fatal("a writer bypassed the full restore buffer", c.Size())
+		}
+		select {
+		case <-done:
+			t.Fatal("writers completed before group commit started")
+		default:
+		}
+
+		l, _ := startInputLog(t, dir, c, inputlog.Options{SyncInterval: time.Hour, SegmentSize: 1 << 20})
+		defer l.Kill()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			c.DisableInputLog()
+			<-done
+			t.Fatal("coalesced pressure stranded a waiter")
+		}
+		syncLog(t, l)
+		if c.Size() != staged+writers || l.Metrics().Unlogged != 0 {
+			t.Fatal("concurrent restore lost points", c.Size(), l.Metrics())
+		}
+	})
 }
