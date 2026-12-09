@@ -357,7 +357,7 @@ func BenchmarkNativeWindowHeavy(b *testing.B) {
 	}
 }
 
-func TestNativeWindowRejectsRingEviction(t *testing.T) {
+func TestNativeWindowRejectsFutureRingOwner(t *testing.T) {
 	ctx := context.Background()
 	clock := func() time.Time { return time.Unix(3000, 0) }
 	for _, continuation := range []bool{false, true} {
@@ -368,7 +368,7 @@ func TestNativeWindowRejectsRingEviction(t *testing.T) {
 				return store.Snapshot{Metadata: store.Metadata{MetricConfig: cfg}, Archives: []store.Archive{{Retention: cfg.Retentions[0], Points: []store.Point{{Timestamp: ts, Value: 42}}}}}
 			}
 			seedWindowSnapshot(t, source, makeSnap(1200), continuation, clock)
-			seedWindowSnapshot(t, target, makeSnap(1300), continuation, clock)
+			seedWindowSnapshot(t, target, makeSnap(3100), continuation, clock)
 			before, err := target.Snapshot(ctx, cfg.Name)
 			if err != nil {
 				t.Fatal(err)
@@ -385,7 +385,7 @@ func TestNativeWindowRejectsRingEviction(t *testing.T) {
 			}
 			receipt, err := target.NativeImport(ctx, windowRange([]string{cfg.Name}, w), &wire)
 			if err != nil || receipt.CopiedCount != 0 || receipt.DeferredCount != 1 || len(receipt.Skipped) != 1 || receipt.Skipped[0].Name != cfg.Name {
-				t.Fatal("newer outside owner must remain a named residual", receipt, err)
+				t.Fatal("future outside owner must remain a named residual", receipt, err)
 			}
 			after, err := target.Snapshot(ctx, cfg.Name)
 			if err != nil {
