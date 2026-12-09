@@ -44,10 +44,13 @@ func TestStorectlSignalHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 
-// Keep process launches outside parallel in-process journal tests: a fork can
-// briefly inherit an open flock until exec closes close-on-exec descriptors.
-// The subtests can overlap because their locks are held in separate children.
 func TestStorectlSignalStopAndResume(t *testing.T) {
+	// Launch the driver before parallel journal tests open their locks, so
+	// neither the driver nor the clients it starts can inherit those locks.
+	runInTestProcess(t, func() { storectlSignalStopAndResume(t) })
+}
+
+func storectlSignalStopAndResume(t *testing.T) {
 	for _, stage := range []string{"copy", "lost-ack", "verify", "backoff"} {
 		for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 			t.Run(fmt.Sprintf("%s/%s", stage, sig), func(t *testing.T) {

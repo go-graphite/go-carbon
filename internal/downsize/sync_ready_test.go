@@ -58,7 +58,9 @@ func newReadyFixture(t *testing.T, n int) (*readyFixture, syncOptions, syncReady
 	// Keep discovery pages distinct from the 50-name verification batches,
 	// without repeating tiny-page journal coverage for every readiness gate.
 	f.listPageSize = 37
-	schema := []syncArchive{{Step: 3600, Points: 24 * 10}}
+	// Eight days cover the day and week readbacks, including their
+	// one-hour lag and the clocks used by restart cases.
+	schema := []syncArchive{{Step: 3600, Points: 24 * 8}}
 	for _, host := range []string{syncT, syncD1, syncD2, syncP} {
 		f.starts[host] = float64(syncTestNow - 86400)
 		for i := 0; i < n; i++ {

@@ -651,9 +651,10 @@ func TestSyncVerifyConcurrencyBitExact(t *testing.T) {
 	workerCounts := []int{0, 8}
 	results := make([]map[string]map[int64]map[int64]uint64, len(workerCounts))
 	t.Run("compare", func(t *testing.T) {
+		// Both runs are short. Keep them on the parent's parallel slot so
+		// the comparison can finish without rejoining the package queue.
 		for i, workers := range workerCounts {
 			t.Run(fmt.Sprint(workers), func(t *testing.T) {
-				t.Parallel()
 				f, o, holes := threeSources(t)
 				o.verifyStreams = workers
 				for offset, value := range []float64{0, math.Copysign(0, -1), math.SmallestNonzeroFloat64, math.MaxFloat64} {

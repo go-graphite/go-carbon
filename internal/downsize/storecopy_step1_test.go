@@ -274,6 +274,7 @@ func idleOptions(root string) options {
 	o.delete = false
 	o.deleteMode = "auto"
 	o.transferIdle = 200 * time.Millisecond
+	o.idleRetryInterval = time.Millisecond
 	return o
 }
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/buckyd"
@@ -210,28 +211,30 @@ func (b *loadedWindowDonor) WindowPresence(ctx context.Context, source string, n
 }
 func TestWindowSelectionWaitLoadedDonor(t *testing.T) {
 	t.Parallel()
-	f := newFakeSync()
-	f.put(syncD1, "pending", syncTestSchema)
-	now := time.Unix(syncTestNow, 0)
-	b := &loadedWindowDonor{fakeSync: f, now: &now}
-	state := unsyncedStateDir(t)
-	j, err := openSyncJournal(filepath.Join(state, "sync.jsonl"), "loaded-donor")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer j.close()
-	if err = j.append(syncRow{Kind: "window-selected", Round: 1, Source: syncD1, Skipped: []syncSkip{{"pending", syncWindowSelectionReason}}, SelectionComplete: true}); err != nil {
-		t.Fatal(err)
-	}
-	s := &syncer{o: syncOptions{to: syncT, from: []string{syncD1}, state: state, windows: syncRanges{{From: syncTestNow - 600, Until: syncTestNow - 120}}, includeShort: true, now: func() time.Time { return now }}, b: b, j: j, forbid: map[string]bool{}}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err = s.waitWindowSelections(ctx); err != nil {
-		t.Fatal("loaded donor terminated before resolving", err)
-	}
-	if b.calls != 3 || len(s.sum.residual) != 0 {
-		t.Fatal(b.calls, s.sum.residual)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeSync()
+		f.put(syncD1, "pending", syncTestSchema)
+		now := time.Unix(syncTestNow, 0)
+		b := &loadedWindowDonor{fakeSync: f, now: &now}
+		state := unsyncedStateDir(t)
+		j, err := openSyncJournal(filepath.Join(state, "sync.jsonl"), "loaded-donor")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer j.close()
+		if err = j.append(syncRow{Kind: "window-selected", Round: 1, Source: syncD1, Skipped: []syncSkip{{"pending", syncWindowSelectionReason}}, SelectionComplete: true}); err != nil {
+			t.Fatal(err)
+		}
+		s := &syncer{o: syncOptions{to: syncT, from: []string{syncD1}, state: state, windows: syncRanges{{From: syncTestNow - 600, Until: syncTestNow - 120}}, includeShort: true, now: func() time.Time { return now }}, b: b, j: j, forbid: map[string]bool{}}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err = s.waitWindowSelections(ctx); err != nil {
+			t.Fatal("loaded donor terminated before resolving", err)
+		}
+		if b.calls != 3 || len(s.sum.residual) != 0 {
+			t.Fatal(b.calls, s.sum.residual)
+		}
+	})
 }
 
 type peerPendingWindowFixture struct {

@@ -36,6 +36,7 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 	} {
 		existing := tc.existing
 		t.Run(map[bool]string{false: "hole", true: "target-wins"}[existing]+map[bool]string{false: "/trailing", true: "/historical"}[tc.later]+map[bool]string{false: "", true: "/recent"}[tc.recent]+map[bool]string{false: "", true: "/gap"}[tc.gap]+fmt.Sprintf("/oldPin%t/status%d-failures%d", tc.oldPin, tc.status, tc.failures), func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
 			// The repair path intentionally uses real time. Put the recent
 			// source clock beyond the test deadline so its incomplete bucket
