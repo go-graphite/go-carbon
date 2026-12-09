@@ -101,7 +101,7 @@ func frontierFixture(t *testing.T) (*proofFixture, syncOptions) {
 	}
 	delete(f.store(syncT).points["metric.19"][3600], syncTestNow-5*3600)
 	// Frontier fixtures exercise the opt-in continuous convergence behavior.
-	o := syncOptions{rescanAll: true, to: syncT, from: []string{syncD1, syncD2}, state: t.TempDir(), batch: 7, streams: 2, maxRounds: 1, noCopy: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{rescanAll: true, to: syncT, from: []string{syncD1, syncD2}, state: unsyncedStateDir(t), batch: 7, streams: 2, maxRounds: 1, noCopy: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	return f, o
 }
 func seenProofNames(f *proofFixture) []string {
@@ -114,6 +114,10 @@ func seenProofNames(f *proofFixture) []string {
 }
 func TestSyncTerminalRetryMutationFrontier(t *testing.T) {
 	t.Parallel()
+	f, seed := frontierFixture(t)
+	if err := runSync(t.Context(), seed, f); !errors.Is(err, ErrSyncResidual) {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name   string
 		change func(*proofFixture)
@@ -137,10 +141,11 @@ func TestSyncTerminalRetryMutationFrontier(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			f, o := frontierFixture(t)
-			if err := runSync(context.Background(), o, f); !errors.Is(err, ErrSyncResidual) {
+			// Each mutation resumes from the same unmodified stores. Copy
+			// the initial journal and frontier so each case owns its writes.
+			if err := os.CopyFS(o.state, os.DirFS(seed.state)); err != nil {
 				t.Fatal(err)
 			}
-			f.seen = map[string]bool{}
 			if tc.change != nil {
 				tc.change(f)
 			}

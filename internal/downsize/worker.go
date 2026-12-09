@@ -110,7 +110,7 @@ func atomicState(path string, value any) error {
 		return err
 	}
 	_, err = f.Write(append(data, '\n'))
-	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
+	if err := errors.Join(err, syncStateFile(f), f.Close()); err != nil {
 		return err
 	}
 	if err := os.Rename(path+".next", path); err != nil {

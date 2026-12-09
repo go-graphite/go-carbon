@@ -123,7 +123,7 @@ func TestSyncNativeCopyMatchesMetricEngine(t *testing.T) {
 
 	run := func(target, engine string) syncCopyResult {
 		b := newSyncLiveBackend(syncLiveOptions{copyStreams: 2, copyAttempts: 2, copyEngine: engine})
-		journal := filepath.Join(t.TempDir(), "copy.jsonl")
+		journal := filepath.Join(unsyncedStateDir(t), "copy.jsonl")
 		res, err := b.Copy(absentCopyContext(), donorServer.URL, target, names, journal)
 		if err != nil {
 			t.Fatal(err)
@@ -175,7 +175,7 @@ func TestSyncNativeCopyResumeRedoesNothing(t *testing.T) {
 	counts := map[string]*atomic.Int64{"/v1/native/pull": {}, "/v1/transfer/pull": {}, "/v1/native/source": {}}
 	targetServer := httptest.NewServer(countingHandler(nativeControllerService(t, target), counts))
 	defer targetServer.Close()
-	journal := filepath.Join(t.TempDir(), "copy.jsonl")
+	journal := filepath.Join(unsyncedStateDir(t), "copy.jsonl")
 	for range 2 {
 		b := newSyncLiveBackend(syncLiveOptions{copyStreams: 2, copyAttempts: 1, copyEngine: syncCopyEngineNative})
 		res, err := b.Copy(absentCopyContext(), donorServer.URL, targetServer.URL, names, journal)
@@ -204,7 +204,7 @@ func TestSyncNativeCopyOnlyForAbsentPhase(t *testing.T) {
 	targetServer := httptest.NewServer(nativeControllerService(t, target))
 	defer targetServer.Close()
 	b := newSyncLiveBackend(syncLiveOptions{copyStreams: 2, copyAttempts: 1, copyEngine: syncCopyEngineNative})
-	if _, err := b.Copy(context.Background(), donorServer.URL, targetServer.URL, names, filepath.Join(t.TempDir(), "fill.jsonl")); err != nil {
+	if _, err := b.Copy(context.Background(), donorServer.URL, targetServer.URL, names, filepath.Join(unsyncedStateDir(t), "fill.jsonl")); err != nil {
 		t.Fatal(err)
 	}
 	if target.NativeStats().CopiedNames != 0 {
@@ -234,7 +234,7 @@ func TestSyncNativeCopyFallsBackWithoutEndpoint(t *testing.T) {
 	targetServer := httptest.NewServer(nativeControllerService(t, target))
 	defer targetServer.Close()
 	b := newSyncLiveBackend(syncLiveOptions{copyStreams: 2, copyAttempts: 1, copyEngine: syncCopyEngineNative})
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	for i, wave := range [][]string{names[:20], names[20:]} {
 		res, err := b.Copy(absentCopyContext(), donorServer.URL, targetServer.URL, wave, filepath.Join(dir, fmt.Sprintf("w%d.jsonl", i)))
 		if err != nil {
@@ -283,7 +283,7 @@ func TestSyncCopyWavePerSource(t *testing.T) {
 // The engine is operational: a running copy may switch on --resume, it is
 // never saved, and a resume without it uses the metric engine.
 func TestSyncCopyEngineFlagAndResume(t *testing.T) {
-	state := filepath.Join(t.TempDir(), "state")
+	state := filepath.Join(unsyncedStateDir(t), "state")
 	secret := syncTestJWTSecret(t)
 	if _, err := parseSyncCommand([]string{"--source", "host-a", "--to", "host-t", "--state", state, "--jwt-secret", secret, "--copy-engine", "bulk"}); err == nil {
 		t.Fatal("unknown --copy-engine accepted")

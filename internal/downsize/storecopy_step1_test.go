@@ -77,6 +77,7 @@ func TestNativeControllerSubRangesLongStreams(t *testing.T) {
 	}))
 	defer destination.Close()
 	plan := fixturePlan(t, donor.URL, destination.URL, names)
+	registerUnsyncedStateDir(t, plan)
 	o := testOptions(plan)
 	o.delete = false
 	o.deleteMode = "auto"
@@ -287,6 +288,7 @@ func TestTransferIdleTimeoutRetriesSingleNameAndSplitsBatches(t *testing.T) {
 		}
 		return request[0] == "idle.03" && !hungSingle.Swap(true)
 	})
+	registerUnsyncedStateDir(t, root)
 	o := idleOptions(root)
 	if err := run(ctx, o); err != nil {
 		t.Fatal(err)

@@ -316,6 +316,7 @@ func TestNativeMAXUncertainMetricChildNeverReimportsOnRetryOrResume(t *testing.T
 	}))
 	defer destination.Close()
 	plan := fixturePlan(t, donor.URL, destination.URL, names)
+	registerUnsyncedStateDir(t, plan)
 	o := testOptions(plan)
 	o.engine = "bulk"
 	o.bulkOnly = true

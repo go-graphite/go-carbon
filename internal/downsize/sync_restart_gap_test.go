@@ -104,7 +104,7 @@ func TestReadyRestartCatalogRejectsUnprovenState(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			o := seed
-			o.state = t.TempDir()
+			o.state = unsyncedStateDir(t)
 			for name, data := range files {
 				if err := os.WriteFile(filepath.Join(o.state, name), data, 0600); err != nil {
 					t.Fatal(err)

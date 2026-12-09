@@ -65,7 +65,7 @@ func newReadyFixture(t *testing.T, n int) (*readyFixture, syncOptions, syncReady
 			f.put(host, fmt.Sprintf("metric.%03d", i), schema)
 		}
 	}
-	o := syncOptions{to: syncT, from: []string{syncD1, syncD2, syncP}, state: t.TempDir(), streams: 2, batch: 50, fullHistory: true, sampleEvery: 1, maxRounds: 4, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1, syncD2, syncP}, state: unsyncedStateDir(t), streams: 2, batch: 50, fullHistory: true, sampleEvery: 1, maxRounds: 4, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	r := syncReadyOptions{carbonAPI: "http://read.example", metricsPort: 7007, period: syncRanges{{"period", syncTestNow - 86400, syncTestNow - 3600}}, gapsComplete: true}
 	return f, o, r
 }
@@ -280,7 +280,7 @@ func TestReadyProcessAndReadbackHTTP(t *testing.T) {
 }
 func TestSyncBlockExpandsScope(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "block.json")
+	path := filepath.Join(unsyncedStateDir(t), "block.json")
 	data := `{"target":"http://target:4242","donors":["http://donor:4242"],"peers":["http://peer:4242"],"state":"state","period":{"from":100,"until":200},"gaps":[{"name":"gap","from":110,"until":120}],"carbonapi_url":"https://read.example","gap_ledger_complete":true}`
 	if e := os.WriteFile(path, []byte(data), 0600); e != nil {
 		t.Fatal(e)
@@ -497,7 +497,7 @@ func TestSyncReadyBlockResumeWithoutOriginalDescriptor(t *testing.T) {
 	t.Parallel()
 	for _, noReady := range []bool{false, true} {
 		t.Run(fmt.Sprint(noReady), func(t *testing.T) {
-			root := t.TempDir()
+			root := unsyncedStateDir(t)
 			state, block := filepath.Join(root, "state"), filepath.Join(root, "block.json")
 			data := fmt.Sprintf(`{"target":%q,"donors":[%q],"peers":[%q],"state":%q,"period":{"from":100,"until":200},"gaps":[{"name":"gap","from":110,"until":120}],"carbonapi_url":"https://read.example","gap_ledger_complete":true}`, syncT, syncD1, syncP, state)
 			if err := os.WriteFile(block, []byte(data), 0600); err != nil {

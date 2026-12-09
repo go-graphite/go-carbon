@@ -46,7 +46,7 @@ func TestSyncWindowNameBytesPlanDifferentialResume(t *testing.T) {
 	b := newSyncLiveBackend(syncLiveOptions{copyStreams: 2})
 	stop := b.beginWindowCopy()
 	defer stop()
-	state := filepath.Join(t.TempDir(), "copy")
+	state := filepath.Join(unsyncedStateDir(t), "copy")
 	for range 2 {
 		res, err := b.CopyWindow(ctx, donor.URL, receiver.URL, names, state, windows)
 		if err != nil || len(res.Failed) > 0 || res.Copied != len(names) {
@@ -134,7 +134,7 @@ func TestSyncWindowFutureSlotRecoveredOnResume(t *testing.T) {
 	b := newSyncLiveBackend(syncLiveOptions{copyStreams: 1})
 	stop := b.beginWindowCopy()
 	defer stop()
-	state := filepath.Join(t.TempDir(), "copy")
+	state := filepath.Join(unsyncedStateDir(t), "copy")
 	// A future owner of the same circular slot cannot hide retained history.
 	// The server already reclaims that slot; the client must credit the receipt
 	// and leave no residual or repeated pull when the same journal is resumed.

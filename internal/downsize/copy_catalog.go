@@ -94,7 +94,7 @@ func (c *copyCatalog) ensure(ctx context.Context, offset int64) (bool, error) {
 		c.failed = err
 		return false, err
 	}
-	if err = c.file.Sync(); err != nil {
+	if err = syncStateFile(c.file); err != nil {
 		c.failed = err
 		return false, err
 	}

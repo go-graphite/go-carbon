@@ -34,6 +34,9 @@ func TestStorectlSignalHelperProcess(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &args); err != nil {
 		panic(err)
 	}
+	if dir := os.Getenv("STORECTL_SIGNAL_TEST_UNSYNCED_STATE"); dir != "" {
+		registerUnsyncedStateDir(t, dir)
+	}
 	if err := MainWithMetrics(args, "signal-test"); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -144,6 +147,10 @@ func TestStorectlSignalStopAndResume(t *testing.T) {
 					}
 					cmd := exec.Command(os.Args[0], "-test.run=^TestStorectlSignalHelperProcess$")
 					cmd.Env = append(os.Environ(), "STORECTL_SIGNAL_TEST_ARGS="+string(data), "STORECTL_GRAPHITE_ADDR=127.0.0.1:0")
+					// Keep the full flush path in one case at every stop point.
+					if sig == syscall.SIGTERM {
+						cmd.Env = append(cmd.Env, "STORECTL_SIGNAL_TEST_UNSYNCED_STATE="+state)
+					}
 					cmd.Stdout, cmd.Stderr = log, log
 					if err := cmd.Start(); err != nil {
 						t.Fatal(err)

@@ -125,7 +125,7 @@ func (b *syncLiveBackend) executeWindowRange(ctx context.Context, c *nativeContr
 				return nil
 			}
 			exhausted := transfers >= max(1, b.o.copyAttempts) || time.Now().After(deadline)
-			reportWindowDeferred(t, names, transfers, exhausted)
+			b.reportWindowDeferred(t, names, transfers, exhausted)
 			if exhausted || t.Native.windowDeferredSelection(names) == nil {
 				// The caller retains these exact names in Failed. A durable HTTP
 				// acknowledgement never completes an uncopied ordinal.
@@ -142,7 +142,7 @@ func (b *syncLiveBackend) executeWindowRange(ctx context.Context, c *nativeContr
 				if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 					// This is exhausted deferral work, not a transport timeout
 					// for the outer restart waiter to retry indefinitely.
-					reportWindowDeferred(t, names, transfers, true)
+					b.reportWindowDeferred(t, names, transfers, true)
 					return nil
 				}
 				return err
@@ -166,7 +166,11 @@ func (b *syncLiveBackend) executeWindowRange(ctx context.Context, c *nativeContr
 	}
 }
 
-func reportWindowDeferred(t task, names []string, attempt int, exhausted bool) {
+func (b *syncLiveBackend) reportWindowDeferred(t task, names []string, attempt int, exhausted bool) {
+	emit := b.windowDeferredEvent
+	if emit == nil {
+		emit = event
+	}
 	level := "warn"
 	if exhausted {
 		level = "ERROR"
@@ -174,7 +178,7 @@ func reportWindowDeferred(t task, names []string, attempt int, exhausted bool) {
 	receipt, reasons := windowDeferredReasons(t, names)
 	for i, name := range names {
 		if reason, ok := reasons[i]; ok {
-			event("sync_window_deferred", map[string]any{"level": level, "metric": name, "source": t.Source, "target": t.Target, "receipt": receipt.Identity, "attempt": attempt, "reason": reason, "exhausted": exhausted})
+			emit("sync_window_deferred", map[string]any{"level": level, "metric": name, "source": t.Source, "target": t.Target, "receipt": receipt.Identity, "attempt": attempt, "reason": reason, "exhausted": exhausted})
 		}
 	}
 }

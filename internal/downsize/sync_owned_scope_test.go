@@ -82,7 +82,7 @@ func TestSyncOwnedScopeOldJournalResume(t *testing.T) {
 	for _, modern := range []bool{false, true} {
 		t.Run(fmt.Sprint(modern), func(t *testing.T) {
 			t.Parallel()
-			s, j := phaseResumeFixture(t)
+			s, j := phaseResumeFixture(t, unsyncedStateDir(t))
 			s.o.rescanAll = false
 			s.o.batch = 3
 			s.o.sourceScope = true
@@ -201,7 +201,7 @@ func TestSyncOwnedScopeOldJournalResume(t *testing.T) {
 
 func TestSyncOwnedScopeRefusesProgressRegression(t *testing.T) {
 	t.Parallel()
-	s, _ := phaseResumeFixture(t)
+	s, _ := phaseResumeFixture(t, unsyncedStateDir(t))
 	s.owner = func(string) bool { return false }
 	s.sum.Discovered = 2
 	if err := os.WriteFile(s.unionPath(), []byte("a\t1\t1\nb\t1\t1\n"), 0600); err != nil {
@@ -220,7 +220,7 @@ func TestSyncOwnedScopeRefusesProgressRegression(t *testing.T) {
 
 func TestSyncOwnedScopePartialFillKeepsCompletedImports(t *testing.T) {
 	t.Parallel()
-	s, _ := phaseResumeFixture(t)
+	s, _ := phaseResumeFixture(t, unsyncedStateDir(t))
 	s.owner = func(n string) bool { return n != "b" }
 	f := newFakeSync()
 	s.b = f
@@ -266,7 +266,7 @@ func TestSyncOwnedScopePartialFillKeepsCompletedImports(t *testing.T) {
 // the original, broader legacy catalog total.
 func TestSyncOwnedScopeNarrowedTotalSurvivesRestart(t *testing.T) {
 	t.Parallel()
-	s, j := phaseResumeFixture(t)
+	s, j := phaseResumeFixture(t, unsyncedStateDir(t))
 	s.sum.Discovered = 20
 	s.owner = func(string) bool { return true }
 	if err := j.append(syncRow{Kind: "verified", Round: 1, First: "a", Last: "m", Names: 12}); err != nil {
@@ -345,7 +345,7 @@ func TestSyncOwnedScopeReadyIgnoresLegacyNonOwnedCatalog(t *testing.T) {
 
 func TestSyncOwnedScopeSparseResumePreservesDirtyObservation(t *testing.T) {
 	t.Parallel()
-	s, j := phaseResumeFixture(t)
+	s, j := phaseResumeFixture(t, unsyncedStateDir(t))
 	s.o.batch = 3
 	s.o.rescanAll = false
 	s.o.sourceScope = true
@@ -401,7 +401,7 @@ func TestSyncOwnedScopeSparseResumePreservesDirtyObservation(t *testing.T) {
 
 func TestSyncOwnedScopeAmbiguousRecoveryReadsOnlyOwner(t *testing.T) {
 	t.Parallel()
-	s, _ := phaseResumeFixture(t)
+	s, _ := phaseResumeFixture(t, unsyncedStateDir(t))
 	s.owner = func(n string) bool { return (n[len(n)-1]-'0')%2 == 0 }
 	s.sum.Discovered = 20
 	s.sum.OnTarget = 20

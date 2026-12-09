@@ -424,7 +424,7 @@ func (s *syncer) adoptLegacyObservation(ctx context.Context, round int, names []
 	}
 	// Persist proof bytes before the observation which claims their adoption.
 	if s.frontier != nil && changedRecords {
-		if err := s.frontier.file.Sync(); err != nil {
+		if err := syncStateFile(s.frontier.file); err != nil {
 			return row, true, err
 		}
 	}

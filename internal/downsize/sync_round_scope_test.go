@@ -103,7 +103,7 @@ func TestSyncRoundScopeResumeKeepsEnteredUnion(t *testing.T) {
 	t.Parallel()
 	for _, phase := range []string{"verify", "fill"} {
 		t.Run(phase, func(t *testing.T) {
-			s, _ := phaseResumeFixture(t)
+			s, _ := phaseResumeFixture(t, unsyncedStateDir(t))
 			s.o.rescanAll = false
 			s.frontier = &syncFrontier{}
 			s.resume = syncPhasePosition{Phase: phase, Round: 4}
@@ -153,7 +153,7 @@ func TestSyncFinishFirstSavedLegacyDefault(t *testing.T) {
 
 func TestSyncFinishFirstTerminalRetryScope(t *testing.T) {
 	t.Parallel()
-	s, j := phaseResumeFixture(t)
+	s, j := phaseResumeFixture(t, unsyncedStateDir(t))
 	s.o.rescanAll = false
 	s.verificationBase = 2
 	want := []string{"metric.a", "metric.z"}

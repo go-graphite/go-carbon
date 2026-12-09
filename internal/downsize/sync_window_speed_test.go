@@ -149,7 +149,7 @@ func TestSyncWindowEnvelopeSelectionDifferential(t *testing.T) {
 	}
 	for i, dst := range targets {
 		server := httptest.NewServer(nativeControllerService(t, dst))
-		path := filepath.Join(t.TempDir(), "copy.jsonl")
+		path := filepath.Join(unsyncedStateDir(t), "copy.jsonl")
 		for range 2 {
 			res, err := b.CopyWindow(ctx, donor.URL, server.URL, selected, path, windows)
 			if err != nil || res.Copied+len(res.Failed) != len(selected) {
@@ -208,7 +208,7 @@ func TestSyncWindowDriverConcurrentSelectionOrderedCopy(t *testing.T) {
 		b.store(source).archives["metric"] = []syncArchive{{Step: 60, Points: 10000}}
 		b.store(source).points["metric"] = map[int64]map[int64]float64{60: {w.From: float64(i + 1)}}
 	}
-	o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: t.TempDir(), batch: 2, streams: 2, maxRounds: 1, windows: syncRanges{w}, includeShort: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: unsyncedStateDir(t), batch: 2, streams: 2, maxRounds: 1, windows: syncRanges{w}, includeShort: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	done := make(chan error, 1)
 	go func() { done <- runSync(ctx, o, b) }()
 	for range 2 {

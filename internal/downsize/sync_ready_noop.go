@@ -289,7 +289,7 @@ func readyFrontier(ctx context.Context, o syncOptions, b syncBackend, seal bool)
 		}
 	}
 	if seal {
-		if err = f.file.Sync(); err != nil {
+		if err = syncStateFile(f.file); err != nil {
 			return false, nil, err
 		}
 		if err = f.file.Close(); err != nil {

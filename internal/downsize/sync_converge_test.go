@@ -23,7 +23,11 @@ func (f staleSync) List(ctx context.Context, store, prefix, after string, limit 
 }
 func convergeOptions(t *testing.T) syncOptions {
 	// These fixtures explicitly exercise convergence beyond one repair pass.
-	return syncOptions{rescanAll: true, to: syncT, from: []string{syncD1, syncP}, state: t.TempDir(), streams: 2, batch: 64, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	return convergeOptionsForState(unsyncedStateDir(t))
+}
+
+func convergeOptionsForState(state string) syncOptions {
+	return syncOptions{rescanAll: true, to: syncT, from: []string{syncD1, syncP}, state: state, streams: 2, batch: 64, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 }
 func TestSyncConvergeAbsentAllSources(t *testing.T) {
 	t.Parallel()

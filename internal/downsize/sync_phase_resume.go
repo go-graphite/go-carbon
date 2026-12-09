@@ -460,7 +460,7 @@ func (j *syncJournal) guardPhase(r syncRow) error {
 	if writeErr == nil {
 		j.rows = append(j.rows, denied)
 		j.progress.apply(denied)
-		writeErr = j.file.Sync()
+		writeErr = syncStateFile(j.file)
 	}
 	event("sync_phase_regression_refused", map[string]any{"level": "ERROR", "error": err.Error(), "record": j.phaseGuardRow, "phase_regressions": j.progress.PhaseRegressions})
 	return errors.Join(err, writeErr)

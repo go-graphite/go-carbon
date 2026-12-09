@@ -158,14 +158,14 @@ func TestSyncRestartWindowDifferential(t *testing.T) {
 				injected.Store(true)
 			}
 			copying.Store(true)
-			journal := filepath.Join(t.TempDir(), "copy")
+			journal := filepath.Join(unsyncedStateDir(t), "copy")
 			if res, err := b.CopyWindow(ctx, donor.URL, dst.URL, names, journal, windows); err != nil || res.Copied != len(names) {
 				t.Fatal(res, err)
 			}
 			if !injected.Load() {
 				t.Fatal("restart injection missed")
 			}
-			if res, err := b.CopyWindow(ctx, donor.URL, ref.URL, names, filepath.Join(t.TempDir(), "oracle"), windows); err != nil || res.Copied != len(names) {
+			if res, err := b.CopyWindow(ctx, donor.URL, ref.URL, names, filepath.Join(unsyncedStateDir(t), "oracle"), windows); err != nil || res.Copied != len(names) {
 				t.Fatal(res, err)
 			}
 			for _, n := range names {

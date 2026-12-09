@@ -62,7 +62,7 @@ func TestSyncWindowRangeBudgetEndsRetryLoop(t *testing.T) {
 	reference := httptest.NewServer(nativeControllerService(t, oracle))
 	defer reference.Close()
 	windows := syncRanges{{From: testMetricNow - 20, Until: testMetricNow}}
-	if res, err := newSyncLiveBackend(syncLiveOptions{}).CopyWindow(ctx, donor.URL, reference.URL, names[:1], filepath.Join(t.TempDir(), "oracle"), windows); err != nil || res.Copied != 1 {
+	if res, err := newSyncLiveBackend(syncLiveOptions{}).CopyWindow(ctx, donor.URL, reference.URL, names[:1], filepath.Join(unsyncedStateDir(t), "oracle"), windows); err != nil || res.Copied != 1 {
 		t.Fatal(res, err)
 	}
 
@@ -70,7 +70,7 @@ func TestSyncWindowRangeBudgetEndsRetryLoop(t *testing.T) {
 	b := newSyncLiveBackend(syncLiveOptions{copyAttempts: attempts})
 	b.windowRangeNames = 1 // isolate the three independent range outcomes
 	b.retryTick = time.Millisecond
-	path := filepath.Join(t.TempDir(), "copy")
+	path := filepath.Join(unsyncedStateDir(t), "copy")
 	res, err := b.CopyWindow(ctx, donor.URL, dst.URL, names, path, windows)
 	if err != nil {
 		t.Fatalf("copy did not terminate: %v (fenced pulls %d, timed-out pulls %d)", err, fenced.Load(), timeouts.Load())

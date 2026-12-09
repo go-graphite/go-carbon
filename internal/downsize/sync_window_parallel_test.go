@@ -73,7 +73,9 @@ func TestSyncWindowRangeTiming(t *testing.T) {
 	defer dst.Close()
 	testCtx, cancel := context.WithCancel(t.Context())
 	defer cancel() // release gated handlers before closing either server on failure
-	const rangeNames = 4
+	// Two full ranges and a tail let the second range fail after one commit.
+	// A rejected two-name range still splits into its two singletons.
+	const rangeNames = 2
 	names := copyNames("metric.", rangeNames*8)
 	for _, streams := range []int{1, 4} {
 		b := newSyncLiveBackend(syncLiveOptions{copyStreams: streams, hostWait: time.Nanosecond})
@@ -88,7 +90,7 @@ func TestSyncWindowRangeTiming(t *testing.T) {
 				progressedBeforeLastPull.Store(true)
 			}
 		})
-		path := t.TempDir() + "/copy"
+		path := unsyncedStateDir(t) + "/copy"
 		done := make(chan struct{})
 		var res syncCopyResult
 		var err error
@@ -201,11 +203,11 @@ func TestSyncWindowParallelDifferentialResume(t *testing.T) {
 			serial := newSyncLiveBackend(syncLiveOptions{copyStreams: 1})
 			serial.windowRangeNames = rangeNames
 			stop := serial.beginWindowCopy()
-			if res, err := serial.serialCopyWindowOracle(ctx, donor.URL, ref.URL, good, t.TempDir()+"/ref", windows, rangeNames); err != nil || res.Copied != len(good) {
+			if res, err := serial.serialCopyWindowOracle(ctx, donor.URL, ref.URL, good, unsyncedStateDir(t)+"/ref", windows, rangeNames); err != nil || res.Copied != len(good) {
 				t.Fatal(res, err)
 			}
 			stop()
-			journal := t.TempDir() + "/copy"
+			journal := unsyncedStateDir(t) + "/copy"
 			stop = serial.beginWindowCopy()
 			if _, err := serial.serialCopyWindowOracle(ctx, donor.URL, dst.URL, names, journal, windows, rangeNames); err == nil {
 				t.Fatal("interrupted fill succeeded")

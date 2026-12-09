@@ -168,6 +168,7 @@ func (f *fakeSync) Digest(_ context.Context, store string, names []string, from,
 	f.digested.Add(int64(len(names)))
 	s := f.store(store)
 	out := map[string][]syncDigest{}
+	var timestamps []int64
 	for _, n := range names {
 		// The production digest reads the same series as Fetch, so a corrupt
 		// name must fail both paths rather than yielding an apparently equal hash.
@@ -179,19 +180,20 @@ func (f *fakeSync) Digest(_ context.Context, store string, names []string, from,
 			continue
 		}
 		for _, a := range schema {
-			ts := make([]int64, 0, len(s.points[n][a.Step]))
-			for t := range s.points[n][a.Step] {
+			points := s.points[n][a.Step]
+			timestamps = timestamps[:0]
+			for t := range points {
 				if t >= from && t < until {
-					ts = append(ts, t)
+					timestamps = append(timestamps, t)
 				}
 			}
-			slices.Sort(ts)
+			slices.Sort(timestamps)
 			hash := uint64(14695981039346656037)
-			for _, t := range ts {
+			for _, t := range timestamps {
 				hash = (hash ^ uint64(t)) * 1099511628211
-				hash = (hash ^ math.Float64bits(s.points[n][a.Step][t])) * 1099511628211
+				hash = (hash ^ math.Float64bits(points[t])) * 1099511628211
 			}
-			out[n] = append(out[n], syncDigest{Step: a.Step, Points: a.Points, Count: int64(len(ts)), Hash: strconv.FormatUint(hash, 16)})
+			out[n] = append(out[n], syncDigest{Step: a.Step, Points: a.Points, Count: int64(len(timestamps)), Hash: strconv.FormatUint(hash, 16)})
 		}
 	}
 	return out, nil
@@ -258,7 +260,7 @@ func threeSources(t *testing.T) (*fakeSync, syncOptions, []int64) {
 	f.put(syncP, "a.clean", syncTestSchema)
 	f.put(syncP, "c.peerhole", syncTestSchema)
 	f.put(syncP, "e.peeronly", syncTestSchema)
-	o := syncOptions{to: syncT, from: []string{syncD1, syncD2, syncP}, state: t.TempDir(), streams: 2, batch: 2, maxRounds: 4,
+	o := syncOptions{to: syncT, from: []string{syncD1, syncD2, syncP}, state: unsyncedStateDir(t), streams: 2, batch: 2, maxRounds: 4,
 		now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	return f, o, []int64{hole1, hole2, hourHole}
 }
@@ -503,7 +505,7 @@ func TestSyncShortRetentionRecovery(t *testing.T) {
 			f.put(syncD1, "missing", schema)
 			// Copying a peer must preserve a finite target value.
 			f.store(syncT).points["existing"][60][hole-60] = 12345
-			o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), streams: 2, batch: 2, maxRounds: 4,
+			o := syncOptions{to: syncT, from: []string{syncD1}, state: unsyncedStateDir(t), streams: 2, batch: 2, maxRounds: 4,
 				includeShort: include, windows: syncRanges{{Name: "gap", From: hole - 120, Until: hole + 120}},
 				now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 			if err := runSync(context.Background(), o, f); err != nil {
@@ -519,7 +521,7 @@ func TestSyncShortRetentionRecovery(t *testing.T) {
 			}
 			if include {
 				f.copies = nil
-				o.state = t.TempDir()
+				o.state = unsyncedStateDir(t)
 				if err := runSync(context.Background(), o, f); err != nil {
 					t.Fatal(err)
 				}

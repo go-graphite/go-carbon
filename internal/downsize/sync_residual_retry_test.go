@@ -46,7 +46,7 @@ func TestSyncResumeTerminalResidualKeepsQuarantine(t *testing.T) {
 
 func TestSyncLegacyResidualRetryKeepsInterruptedGeneration(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	j, err := openSyncJournal(filepath.Join(dir, "sync.jsonl"), "test")
 	if err != nil {
 		t.Fatal(err)

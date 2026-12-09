@@ -33,7 +33,7 @@ func TestSelectionWaitNarrowRetiresSuperseded(t *testing.T) {
 		for _, n := range []string{"pending", "clean"} {
 			b.put(syncD1, n, syncTestSchema)
 		}
-		path := t.TempDir()
+		path := unsyncedStateDir(t)
 		j, err := openSyncJournal(filepath.Join(path, "sync.jsonl"), "selection-wait")
 		if err != nil {
 			t.Fatal(err)
@@ -74,7 +74,7 @@ func (b rejectedSelectionRepair) CopyWindow(context.Context, string, string, []s
 }
 func TestSelectionWaitRejectedRepairFailsLoudly(t *testing.T) {
 	t.Parallel()
-	path := t.TempDir()
+	path := unsyncedStateDir(t)
 	j, err := openSyncJournal(filepath.Join(path, "sync.jsonl"), "rejected")
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +108,7 @@ func (b stalledSelectionBackend) WindowPresence(context.Context, string, []strin
 func TestSelectionWaitStalledFrontierFailsWithNames(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		path := t.TempDir()
+		path := unsyncedStateDir(t)
 		j, err := openSyncJournal(filepath.Join(path, "sync.jsonl"), "stalled")
 		if err != nil {
 			t.Fatal(err)

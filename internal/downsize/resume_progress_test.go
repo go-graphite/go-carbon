@@ -73,7 +73,7 @@ func TestSyncDiscoveryResumeDifferential(t *testing.T) {
 		}
 		return s, s.discover(ctx)
 	}
-	baseline := t.TempDir()
+	baseline := unsyncedStateDir(t)
 	want, err := discover(baseline, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +81,7 @@ func TestSyncDiscoveryResumeDifferential(t *testing.T) {
 	rng := rand.New(rand.NewSource(8144))
 	for trial := 0; trial < 5; trial++ {
 		t.Run(fmt.Sprint(trial), func(t *testing.T) {
-			state := t.TempDir()
+			state := unsyncedStateDir(t)
 			cut := 1 + rng.Intn(10000)
 			if _, err := discover(state, cut); !errors.Is(err, context.Canceled) {
 				t.Fatalf("cut %d: %v", cut, err)
@@ -210,7 +210,7 @@ func TestCopyCatalogResumeDifferential(t *testing.T) {
 		}
 		return names[i:min(i+1777, len(names))], nil
 	}
-	path := filepath.Join(t.TempDir(), "catalog")
+	path := filepath.Join(unsyncedStateDir(t), "catalog")
 	c, err := openCopyCatalog(path, fetch, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +266,7 @@ func TestCopyCatalogResumeDifferential(t *testing.T) {
 
 func TestProgressFileUpdatesWithoutJournalWrites(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "progress.json")
+	path := filepath.Join(unsyncedStateDir(t), "progress.json")
 	stop := startProgressFile(context.Background(), path, func() progressSnapshot {
 		return progressSnapshot{Phase: "discover", Discovered: 123, Cursors: map[string]string{"source": "last.name"}}
 	}, nil)

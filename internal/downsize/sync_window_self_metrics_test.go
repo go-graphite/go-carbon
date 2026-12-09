@@ -39,7 +39,7 @@ func TestWindowSelectionSelfMetricsAreNotPrefixExcluded(t *testing.T) {
 	for _, failed := range []string{"tools.storectl.source.sync.client.active", "stats.flog.secondly.event_counts.sum"} {
 		t.Run(failed, func(t *testing.T) {
 			b := &selfMetricRetryBackend{fakeSync: newFakeSync(), failed: failed}
-			path := t.TempDir()
+			path := unsyncedStateDir(t)
 			q, err := openSyncIssues(path)
 			if err != nil {
 				t.Fatal(err)

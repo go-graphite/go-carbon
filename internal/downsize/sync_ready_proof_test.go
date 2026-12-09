@@ -18,7 +18,7 @@ func writeReadyBlock(t *testing.T, o syncOptions, r syncReadyOptions, complete b
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := filepath.Join(t.TempDir(), "ready.json")
+	p := filepath.Join(unsyncedStateDir(t), "ready.json")
 	if err = os.WriteFile(p, data, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestIndependentReadyScopeIsSavedAndBound(t *testing.T) {
 }
 
 func TestIndependentReadyProofPublishesNestedProgress(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "state")
+	root := filepath.Join(unsyncedStateDir(t), "state")
 	p := &progressMetrics{paths: map[string]bool{filepath.Join(root, "progress.json"): true}}
 	proof := filepath.Join(root, "ready-proof-abc")
 	p.observe(filepath.Join(proof, "progress.json"), progressSnapshot{Phase: "verify", Done: 20, Total: 100, Status: "running"})

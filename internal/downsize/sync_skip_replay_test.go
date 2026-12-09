@@ -59,7 +59,7 @@ func TestSyncResumeSkipCompletedReplay(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			s, j := phaseResumeFixture(t)
+			s, j := phaseResumeFixture(t, unsyncedStateDir(t))
 			s.o.rescanAll, s.o.maxRounds, s.o.noCopy = tc.rescan, tc.limit, false
 			f, _ := frontierFixture(t)
 			if tc.replay {

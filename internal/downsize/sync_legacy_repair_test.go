@@ -18,7 +18,7 @@ func TestSyncLegacyUnionToRepair(t *testing.T) {
 			for _, restart := range []bool{false, true} {
 				t.Run(fmt.Sprintf("round%d/rescan=%v/restart=%v", round, rescan, restart), func(t *testing.T) {
 					t.Parallel()
-					s, j := phaseResumeFixture(t)
+					s, j := phaseResumeFixture(t, unsyncedStateDir(t))
 					s.o.rescanAll = rescan
 					s.o.noCopy = false
 					s.o.maxRounds = 2
@@ -148,7 +148,7 @@ func TestSyncLegacyUnionToRepair(t *testing.T) {
 // endpoints. Reopening after that batch must retain the dirty observation.
 func TestSyncLegacyRepairSparseReceiptRestart(t *testing.T) {
 	t.Parallel()
-	s, j := phaseResumeFixture(t)
+	s, j := phaseResumeFixture(t, unsyncedStateDir(t))
 	for _, r := range []syncRow{
 		{Kind: "verified", Round: 2, First: "b", Last: "b", Names: 1, Skipped: []syncSkip{{"b", "unavailable"}}},
 		{Kind: "verification-round-scope", Round: 2, Phase: "union"},
@@ -174,7 +174,7 @@ func TestSyncLegacyRepairSparseReceiptRestart(t *testing.T) {
 
 func TestSyncLegacyRepairPartialRestart(t *testing.T) {
 	t.Parallel()
-	s, j := phaseResumeFixture(t)
+	s, j := phaseResumeFixture(t, unsyncedStateDir(t))
 	s.o.rescanAll = false
 	s.resume = syncPhasePosition{Phase: "verify", Round: 2}
 	p := syncPhasePosition{Phase: "verify", Round: 2, Total: 3, Options: syncCheckpointOptions(s.o)}

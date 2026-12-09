@@ -90,7 +90,7 @@ func TestSyncChangedSinceSkipsUnchangedFillsChangedIdentically(t *testing.T) {
 		return f
 	}
 	options := func(changedSince int64) syncOptions {
-		return syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: t.TempDir(), batch: 2, streams: 2, maxRounds: 3, windows: syncRanges{w}, sampleEvery: 1, changedSince: changedSince, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+		return syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: unsyncedStateDir(t), batch: 2, streams: 2, maxRounds: 3, windows: syncRanges{w}, sampleEvery: 1, changedSince: changedSince, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	}
 
 	scoped, full := build(), build()
@@ -180,7 +180,7 @@ func TestSyncChangedSinceFallsBackToFullScope(t *testing.T) {
 		s.archives[name] = schema
 		s.points[name] = map[int64]map[int64]float64{60: {w.From: 7}}
 	}
-	o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: t.TempDir(), batch: 2, streams: 2, maxRounds: 3, windows: syncRanges{w}, sampleEvery: 1, changedSince: w.From, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: unsyncedStateDir(t), batch: 2, streams: 2, maxRounds: 3, windows: syncRanges{w}, sampleEvery: 1, changedSince: w.From, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	if err := runSync(context.Background(), o, f); err != nil {
 		t.Fatal(err)
 	}

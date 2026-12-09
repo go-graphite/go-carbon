@@ -133,7 +133,7 @@ func (q *syncIssues) record(rows []syncResidual, phase string, policy bool) erro
 		return err
 	}
 	_, werr := f.Write(append(data, '\n'))
-	err = errors.Join(werr, f.Sync(), f.Close())
+	err = errors.Join(werr, syncStateFile(f), f.Close())
 	if err == nil && !q.dirty[file] {
 		err = syncDirectory(q.state)
 	}
@@ -172,7 +172,7 @@ func (q *syncIssues) replay(file string, dst map[string]syncIssue) error {
 				if err := f.Truncate(offset); err != nil {
 					return err
 				}
-				return f.Sync()
+				return syncStateFile(f)
 			}
 			return nil
 		}

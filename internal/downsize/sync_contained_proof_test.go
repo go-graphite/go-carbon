@@ -147,7 +147,7 @@ func (f *containedRedoHarness) WindowProofs(_ context.Context, host string, name
 // backend comparison repeats and done does not fall back.
 func TestSyncContainedProofResumeAfterLiveWritesRepeatsNothing(t *testing.T) {
 	t.Parallel()
-	h, o := newRedoHarness(t)
+	h, o := newRedoHarness(t, unsyncedStateDir(t))
 	f := &containedRedoHarness{redoHarness: h, incarnation: "durable"}
 	for _, host := range []string{syncT, syncD1} {
 		for i := range 6 {
@@ -194,7 +194,7 @@ func TestSyncContainedProofResumeAfterLiveWritesRepeatsNothing(t *testing.T) {
 // those ending by the horizon, never a slot spanning it.
 func TestSyncResumedHistoryStopsAtLastSlotBeforeHorizon(t *testing.T) {
 	t.Parallel()
-	f, o := newRedoHarness(t)
+	f, o := newRedoHarness(t, unsyncedStateDir(t))
 	o.noCopy = true
 	o.settle = 30 * time.Minute // horizon syncTestNow-1800 splits an hourly slot
 	ctx, cancel := context.WithCancel(context.Background())

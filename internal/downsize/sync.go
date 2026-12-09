@@ -320,7 +320,7 @@ func (j *syncJournal) append(row syncRow) error {
 	j.rows = append(j.rows, row)
 	j.progress.apply(row)
 	j.observePhase(row, len(j.rows))
-	return j.file.Sync()
+	return syncStateFile(j.file)
 }
 
 func (j *syncJournal) find(match func(syncRow) bool) []syncRow {
@@ -969,7 +969,7 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 	}
 	defer func() {
 		if s.frontier != nil {
-			err = errors.Join(err, s.frontier.file.Sync(), s.frontier.file.Close())
+			err = errors.Join(err, syncStateFile(s.frontier.file), s.frontier.file.Close())
 		}
 	}()
 	filledBefore := map[syncKey]bool{}

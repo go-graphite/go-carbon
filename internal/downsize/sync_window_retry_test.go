@@ -48,7 +48,7 @@ func checkSyncWindowRetryResumeAndOtherReplica(t *testing.T) {
 		b.store(source).archives["metric"] = []syncArchive{{Step: 60, Points: 10000}}
 		b.store(source).points["metric"] = map[int64]map[int64]float64{60: {w.From: math.Copysign(0, -1), w.From - 60: 77}}
 	}
-	o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: t.TempDir(), batch: 2, streams: 1, maxRounds: 1, windows: syncRanges{w}, includeShort: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: unsyncedStateDir(t), batch: 2, streams: 1, maxRounds: 1, windows: syncRanges{w}, includeShort: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := runSync(ctx, o, b); !errors.Is(err, context.DeadlineExceeded) {
@@ -90,7 +90,9 @@ func TestSyncWindowRetryDifferentialBatches(t *testing.T) {
 	ctx := context.Background()
 	source := nativeControllerStore(t)
 	targets := []*store.Store{nativeControllerStore(t), nativeControllerStore(t)}
-	const batchSize = 4
+	// Each of the four batches has a pending name and a resolved sibling
+	// at the partial stage. The oversized request still splits the pair.
+	const batchSize = 2
 	names := make([]string, 4*batchSize)
 	base := testMetricNow/60*60 - 120
 	for i := range names {
@@ -154,7 +156,7 @@ func TestSyncWindowRetryDifferentialBatches(t *testing.T) {
 	for _, server := range servers {
 		defer server.Close()
 	}
-	path := t.TempDir()
+	path := unsyncedStateDir(t)
 	jpath := filepath.Join(path, "sync.jsonl")
 	j, err := openSyncJournal(jpath, "retry-proof")
 	if err != nil {
@@ -233,7 +235,7 @@ func TestSyncWindowRetryDifferentialBatches(t *testing.T) {
 	stage.Store(3) // The independent oracle does not use the selection transport.
 	oracle := newSyncLiveBackend(syncLiveOptions{})
 	for start := 0; start < len(names); start += batchSize {
-		result, err := oracle.CopyWindow(ctx, donor.URL, servers[1].URL, names[start:start+batchSize], filepath.Join(t.TempDir(), "copy"), o.windows)
+		result, err := oracle.CopyWindow(ctx, donor.URL, servers[1].URL, names[start:start+batchSize], filepath.Join(unsyncedStateDir(t), "copy"), o.windows)
 		if err != nil || result.Copied != batchSize {
 			t.Fatal(result, err)
 		}
@@ -276,7 +278,7 @@ func TestSyncWindowRetryRetainsFailedBoundary(t *testing.T) {
 	defer donor.Close()
 	dst := httptest.NewServer(nativeControllerService(t, target))
 	defer dst.Close()
-	path := t.TempDir()
+	path := unsyncedStateDir(t)
 	j, err := openSyncJournal(filepath.Join(path, "sync.jsonl"), "boundary")
 	if err != nil {
 		t.Fatal(err)
@@ -313,7 +315,7 @@ func TestSyncWindowRetrySelectionErrorKeepsResidualAndContinues(t *testing.T) {
 	ctx := context.Background()
 	b := &failedWindowRetryBackend{newFakeSync(), true}
 	w := syncRange{From: syncTestNow - 600, Until: syncTestNow - 120}
-	path := t.TempDir()
+	path := unsyncedStateDir(t)
 	j, err := openSyncJournal(filepath.Join(path, "sync.jsonl"), "errors")
 	if err != nil {
 		t.Fatal(err)

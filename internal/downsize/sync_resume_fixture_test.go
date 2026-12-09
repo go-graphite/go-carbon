@@ -120,13 +120,13 @@ func TestSyncResumeFixtureMatchesUninterrupted(t *testing.T) {
 	t.Parallel()
 	const names, streams, batch = 251, 4, 3
 	whole := newResumeFixture([]string{"http://s0:4242", "http://s1:4242"}, names)
-	if err := runSync(context.Background(), resumeFixtureOptions(t.TempDir(), streams, batch), whole); err != nil {
+	if err := runSync(context.Background(), resumeFixtureOptions(unsyncedStateDir(t), streams, batch), whole); err != nil {
 		t.Fatal(err)
 	}
 	for _, stop := range []int64{1, 7, 19} {
 		t.Run(strconv.FormatInt(stop, 10), func(t *testing.T) {
 			t.Parallel()
-			state := t.TempDir()
+			state := unsyncedStateDir(t)
 			f := newResumeFixture([]string{"http://s0:4242", "http://s1:4242"}, names)
 			ctx, cancel := context.WithCancel(context.Background())
 			f.stopAfter, f.cancel = stop, cancel

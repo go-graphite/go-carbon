@@ -37,7 +37,7 @@ func TestSyncWindowMissingSelectionAndResume(t *testing.T) {
 	put(syncD2, "later", map[int64]float64{w.From: 9})
 	put(syncD2, "new", map[int64]float64{w.From: 99, w.From + 60: math.SmallestNonzeroFloat64})
 	put(syncT, "overlap", map[int64]float64{w.From: 42, w.From - 60: 7})
-	o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: t.TempDir(), batch: 2, streams: 2, maxRounds: 3, windows: syncRanges{w}, sampleEvery: 1, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: unsyncedStateDir(t), batch: 2, streams: 2, maxRounds: 3, windows: syncRanges{w}, sampleEvery: 1, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	if err := runSync(context.Background(), o, f); err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestSyncWindowNativeDifferential(t *testing.T) {
 	if err != nil || presence["new"][0].Count == 0 {
 		t.Fatal(presence, err)
 	}
-	path := filepath.Join(t.TempDir(), "copy.jsonl")
+	path := filepath.Join(unsyncedStateDir(t), "copy.jsonl")
 	var added int64
 	for range 2 {
 		res, err := backend.CopyWindow(ctx, donor.URL, survivor.URL, []string{"new", "overlap"}, path, syncRanges{w})
@@ -196,7 +196,7 @@ func TestSyncWindowIncompleteCoarseBoundaryIsResidual(t *testing.T) {
 	survivor := httptest.NewServer(nativeControllerService(t, target))
 	defer survivor.Close()
 	backend := newSyncLiveBackend(syncLiveOptions{})
-	res, err := backend.CopyWindow(ctx, donor.URL, survivor.URL, []string{"boundary"}, filepath.Join(t.TempDir(), "copy.jsonl"), syncRanges{{Name: "gap", From: base, Until: base + 20}})
+	res, err := backend.CopyWindow(ctx, donor.URL, survivor.URL, []string{"boundary"}, filepath.Join(unsyncedStateDir(t), "copy.jsonl"), syncRanges{{Name: "gap", From: base, Until: base + 20}})
 	if err != nil || res.Copied != 0 || len(res.Failed) != 1 {
 		t.Fatal("incomplete coarse bucket reported as success", res, err)
 	}
@@ -281,7 +281,7 @@ func TestSyncWindowSelectionResidualContinuesAndResumes(t *testing.T) {
 		f.store(syncD1).archives[n] = []syncArchive{{Step: 60, Points: 10000}}
 		f.store(syncD1).points[n] = map[int64]map[int64]float64{60: {w.From: 42}}
 	}
-	o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), batch: 2, streams: 1, maxRounds: 1, windows: syncRanges{w}, includeShort: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1}, state: unsyncedStateDir(t), batch: 2, streams: 1, maxRounds: 1, windows: syncRanges{w}, includeShort: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	for range 2 {
 		ctx, cancel := context.WithCancelCause(context.Background())
 		defer cancel(nil)
@@ -339,7 +339,7 @@ func TestSyncWindowSharedPinDifferentialBatches(t *testing.T) {
 		if mode == 1 {
 			finish = backend.beginWindowCopy()
 		}
-		path := t.TempDir()
+		path := unsyncedStateDir(t)
 		before := pins.Load()
 		for start := 0; start < len(names); start += 32 {
 			batch := names[start : start+32]
@@ -467,7 +467,7 @@ func TestSyncCopyWindowsUnionNativeDifferential(t *testing.T) {
 			endpoint = actual.URL
 		}
 		b := newSyncLiveBackend(syncLiveOptions{})
-		path := filepath.Join(t.TempDir(), "copy.jsonl")
+		path := filepath.Join(unsyncedStateDir(t), "copy.jsonl")
 		for range 2 { // A second run must reuse the same native receipts.
 			result, err := b.CopyWindow(ctx, donor.URL, endpoint, names, path, windows)
 			if err != nil || result.Copied != len(names) {

@@ -20,15 +20,22 @@ func TestSyncCacheGovernor(t *testing.T) {
 		fmt.Fprintf(w, `{"cache":{"size":%d,"limit":100,"estimated_bytes":1,"byte_limit":0}}`, size.Load())
 	}))
 	defer server.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
-	if ratio, bounded, err := cacheFill(ctx, server.Client(), server.URL); err != nil || !bounded || ratio != 0 {
+	if ratio, bounded, err := cacheFill(t.Context(), server.Client(), server.URL); err != nil || !bounded || ratio != 0 {
 		t.Fatalf("cacheFill = %v, %v, %v", ratio, bounded, err)
 	}
 
 	r := &syncRateLimit{}
-	go r.govern(ctx, server.Client(), map[string]string{"target": server.URL}, 0.75, 5*time.Millisecond)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.govern(ctx, server.Client(), map[string]string{"target": server.URL}, 0.75, 5*time.Millisecond)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
 	state := func() (throttled int64, paused bool) {
 		r.mu.Lock()
 		defer r.mu.Unlock()

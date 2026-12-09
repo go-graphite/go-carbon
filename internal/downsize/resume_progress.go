@@ -13,6 +13,10 @@ import (
 	"time"
 )
 
+// Tests may replace this once at startup to elide device flushes for their own
+// state directories. The writes, renames, and locking still use real files.
+var syncStateFile = (*os.File).Sync
+
 func lockResumeState(path string) (*os.File, error) {
 	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -68,7 +72,7 @@ func (t *syncTSV) durableOffset() (int64, error) {
 	if err := t.w.Flush(); err != nil {
 		return 0, err
 	}
-	if err := t.file.Sync(); err != nil {
+	if err := syncStateFile(t.file); err != nil {
 		return 0, err
 	}
 	return t.file.Seek(0, 1)
@@ -90,7 +94,7 @@ func atomicStateJSON(path string, value any) error {
 		return err
 	}
 	_, werr := f.Write(append(data, '\n'))
-	err = errors.Join(werr, f.Sync(), f.Close())
+	err = errors.Join(werr, syncStateFile(f), f.Close())
 	if err != nil {
 		return err
 	}

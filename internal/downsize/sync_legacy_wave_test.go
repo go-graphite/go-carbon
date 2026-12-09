@@ -22,7 +22,7 @@ func TestLegacyWaveMembership(t *testing.T) {
 	t.Parallel()
 	for _, variant := range []string{"format", "enlarged", "replaced", "selected", "unknown", "wrong-source", "wrong-target", "extra-identity", "absent-input"} {
 		t.Run(variant, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := unsyncedStateDir(t)
 			path := filepath.Join(dir, "missing-batch-r1-s0.names")
 			original := []string{"a", "b", "d"}
 			identity := map[string]string{"from": syncD1, "to": syncT, "prefix": "", "ring_sha256": "", "names_sha256": fmt.Sprintf("%x", sha256.Sum256(syncNamesBytes(original)))}
@@ -78,7 +78,7 @@ func TestLegacyWaveMembership(t *testing.T) {
 func TestLegacyRecoveredPartialWaveKeepsReceipts(t *testing.T) {
 	t.Parallel()
 	f, source, target := newFakeCopy(t, []string{"a", "b", "c"})
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	journal := filepath.Join(dir, "missing-batch-r1-s0.jsonl")
 	input := strings.TrimSuffix(journal, ".jsonl") + ".names"
 	original := []string{"a", "b", "c"}
@@ -369,7 +369,7 @@ func TestLegacyResumeAbsentSourceRetainsFailures(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(evidence)
 			}))
 			defer source.Close()
-			dir := t.TempDir()
+			dir := unsyncedStateDir(t)
 			path := filepath.Join(dir, "missing-batch-r1-s0.jsonl")
 			input := strings.TrimSuffix(path, ".jsonl") + ".names"
 			names := []string{"a", "b", "c", "d"}

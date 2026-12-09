@@ -98,7 +98,7 @@ func mustAtoi(t *testing.T, s string) int {
 // running the full list.
 func TestSyncLiveCopyForbiddenProbe(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	journal := filepath.Join(dir, "fill-r1-s0.jsonl")
 	if err := os.WriteFile(filepath.Join(dir, "fill-r1-s0.names"), []byte("a\nb\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -181,7 +181,7 @@ func TestSyncListTruncatedPage(t *testing.T) {
 func TestSyncCopyTransferControls(t *testing.T) {
 	t.Parallel()
 	b := newSyncLiveBackend(syncLiveOptions{copyBytes: 16 << 20, copyIdle: 80 * time.Second})
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	journal := filepath.Join(dir, "fill-r1-s0.jsonl")
 	if err := os.WriteFile(filepath.Join(dir, "fill-r1-s0.names"), []byte("a\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -216,7 +216,7 @@ func TestSyncCopyRealEngine(t *testing.T) {
 	t.Parallel()
 	_, src, dst := newFakeCopy(t, []string{"a", "b"})
 	b := newSyncLiveBackend(syncLiveOptions{copyBytes: 16 << 20, copyIdle: 80 * time.Second, copyAttempts: 1, copyStreams: 1})
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	journal := filepath.Join(dir, "fill-r1-s0.jsonl")
 	if err := os.WriteFile(filepath.Join(dir, "fill-r1-s0.names"), []byte("a\nb\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -229,7 +229,7 @@ func TestSyncCopyRealEngine(t *testing.T) {
 
 func TestSyncLiveCopyFinalSkipsAreNotEngineAborts(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	journal := filepath.Join(dir, "copy.jsonl")
 	if err := os.WriteFile(filepath.Join(dir, "copy.names"), []byte("a\nb\n"), 0600); err != nil {
 		t.Fatal(err)

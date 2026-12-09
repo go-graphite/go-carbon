@@ -149,7 +149,7 @@ func TestByteProgressDonorRatioWindow(t *testing.T) {
 }
 
 func TestByteProgressResumeCarriesOver(t *testing.T) {
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	path := filepath.Join(dir, "progress.json")
 	saved := progressSnapshot{Phase: "copy", Done: 85_100_000, Total: 98_660_000, BytesDone: 1_278_000_000_000, BytesPerName: 146_000, Status: "interrupted"}
 	if err := atomicStateJSON(path, saved); err != nil {
@@ -211,7 +211,7 @@ func TestByteProgressResumeCarriesOver(t *testing.T) {
 // Progress files written by older releases have no byte fields; corrupt or
 // missing files must not fail the run either. All start from zero.
 func TestByteProgressOldStatesStartFromZero(t *testing.T) {
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	old := `{"waiting_for_target_health":false,"legacy_observation_adopted":0,"quarantined":0,"policy_skipped":0,"waiting_for_store":false,` +
 		`"fresh_done_available":true,"fresh_done":5,"done":40,"total":100,"phase":"copy","round":0,"cursors":{},"names_discovered":0,` +
 		`"names_verified":0,"names_filled":0,"names_copied":40,"holes":0,"names_per_second":2.5,"last_update":"2026-11-29T14:00:00Z","status":"interrupted"}`
@@ -326,7 +326,7 @@ func TestSyncProgressFileCountsCopiedBytes(t *testing.T) {
 	for _, n := range []string{"a.one", "a.two", "a.three", "a.four"} {
 		f.put(syncD1, n, syncTestSchema)
 	}
-	o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), streams: 1, batch: 1, maxRounds: 2, noVerify: true,
+	o := syncOptions{to: syncT, from: []string{syncD1}, state: unsyncedStateDir(t), streams: 1, batch: 1, maxRounds: 2, noVerify: true,
 		now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

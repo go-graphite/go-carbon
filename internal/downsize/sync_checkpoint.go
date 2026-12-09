@@ -243,7 +243,7 @@ func (j *syncJournal) spillCheckpointRows(cp *syncPhaseCheckpoint, budget int) e
 			return err
 		}
 	}
-	err = errors.Join(writer.Flush(), f.Sync(), f.Close())
+	err = errors.Join(writer.Flush(), syncStateFile(f), f.Close())
 	if err != nil {
 		return err
 	}
@@ -290,7 +290,7 @@ func (j *syncJournal) checkpointVerificationBudget(budget int) error {
 	if err != nil {
 		return err
 	}
-	if err := j.file.Sync(); err != nil {
+	if err := syncStateFile(j.file); err != nil {
 		return err
 	}
 	if err := j.spillCheckpointRows(&cp, budget); err != nil {

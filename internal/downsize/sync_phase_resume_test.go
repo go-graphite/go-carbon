@@ -12,9 +12,9 @@ import (
 	"time"
 )
 
-func phaseResumeFixture(t *testing.T) (*syncer, *syncJournal) {
+func phaseResumeFixture(t *testing.T, state string) (*syncer, *syncJournal) {
 	t.Helper()
-	o := convergeOptions(t)
+	o := convergeOptionsForState(state)
 	o.from = []string{syncD1}
 	o.batch = 1
 	identity, err := syncIdentity(o)
@@ -37,7 +37,7 @@ func TestSyncPhaseResumeEveryPosition(t *testing.T) {
 		for _, complete := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/complete=%v", phase, complete), func(t *testing.T) {
 				t.Parallel()
-				s, j := phaseResumeFixture(t)
+				s, j := phaseResumeFixture(t, t.TempDir())
 				round := 0
 				if phase == "verify" || phase == "fill" {
 					round = 16
@@ -105,7 +105,7 @@ func TestSyncPhaseResumeLegacyProgressFloor(t *testing.T) {
 	for _, label := range []string{"copy", "window missing", "window retry", "verify round 16", "fill"} {
 		t.Run(label, func(t *testing.T) {
 			t.Parallel()
-			s, j := phaseResumeFixture(t)
+			s, j := phaseResumeFixture(t, t.TempDir())
 			if err := j.append(syncRow{Kind: "discovered", Names: 271248522, Missing: 137041866}); err != nil {
 				t.Fatal(err)
 			}
@@ -161,7 +161,7 @@ func (b *phaseResumeRetryBackend) Info(context.Context, string, []string) (map[s
 
 func TestSyncPhaseResumePendingWindowSkipsMissing(t *testing.T) {
 	t.Parallel()
-	s, j := phaseResumeFixture(t)
+	s, j := phaseResumeFixture(t, t.TempDir())
 	s.o.windows = syncRanges{{Name: "gap", From: syncTestNow - 600, Until: syncTestNow - 120}}
 	s.o.fullHistory = false
 	// Recreate header with the real window identity before adding any work.
@@ -210,7 +210,7 @@ func TestSyncPhaseResumeCompletedRoundsUseOnlyReceipts(t *testing.T) {
 	for _, phase := range []string{"verify", "fill"} {
 		t.Run(phase, func(t *testing.T) {
 			t.Parallel()
-			s, j := phaseResumeFixture(t)
+			s, j := phaseResumeFixture(t, t.TempDir())
 			if err := os.WriteFile(s.unionPath(), []byte("a\t1\t1\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -241,7 +241,7 @@ func TestSyncPhaseResumeCompletedRoundsUseOnlyReceipts(t *testing.T) {
 
 func TestSyncPhaseResumeMissingReceiptIsSparse(t *testing.T) {
 	t.Parallel()
-	s, j := phaseResumeFixture(t)
+	s, j := phaseResumeFixture(t, t.TempDir())
 	s.sum.Discovered = 2
 	if err := os.WriteFile(s.unionPath(), []byte("a\t1\t1\nb\t1\t1\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -260,7 +260,7 @@ func TestSyncPhaseResumeMissingReceiptIsSparse(t *testing.T) {
 
 func TestSyncPhaseResumeScopeChangeFails(t *testing.T) {
 	t.Parallel()
-	s, j := phaseResumeFixture(t)
+	s, j := phaseResumeFixture(t, t.TempDir())
 	if err := s.savePhase("fill", 16, 7, 11); err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +275,7 @@ func TestSyncPhaseResumeScopeChangeFails(t *testing.T) {
 
 func TestSyncPhaseResumeJournalProgressSurvivesLostJSON(t *testing.T) {
 	t.Parallel()
-	s, j := phaseResumeFixture(t)
+	s, j := phaseResumeFixture(t, t.TempDir())
 	if err := s.savePhase("fill", 16, 0, 43830096); err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +312,7 @@ func TestSyncPhaseResumeLegacyReceiptsWithoutProgress(t *testing.T) {
 	for _, phase := range []string{"verify", "fill", "window retry"} {
 		t.Run(phase, func(t *testing.T) {
 			t.Parallel()
-			s, j := phaseResumeFixture(t)
+			s, j := phaseResumeFixture(t, t.TempDir())
 			r := syncRow{Kind: "verified", Round: 16, First: "a", Last: "z", Names: 2840000}
 			if phase == "fill" {
 				r.Kind, r.Phase = "copied", "fill"
@@ -338,7 +338,7 @@ func TestSyncPhaseResumeRejectsDurableRegression(t *testing.T) {
 	t.Parallel()
 	for _, next := range []syncPhasePosition{{Phase: "copy", Done: 7}, {Phase: "fill", Round: 16, Done: 6}, {Phase: "verify", Round: 15, Done: 99}} {
 		t.Run(fmt.Sprintf("%s/%d/%d", next.Phase, next.Round, next.Done), func(t *testing.T) {
-			s, j := phaseResumeFixture(t)
+			s, j := phaseResumeFixture(t, t.TempDir())
 			if err := s.savePhase("fill", 16, 7, 11); err != nil {
 				t.Fatal(err)
 			}
@@ -425,7 +425,7 @@ func TestSyncPhaseResumeAfterWindowSettled(t *testing.T) {
 // Only the requested windows clipped at an older horizon are compatible.
 func TestSyncSettledWindowsCompatible(t *testing.T) {
 	t.Parallel()
-	s, _ := phaseResumeFixture(t)
+	s, _ := phaseResumeFixture(t, t.TempDir())
 	s.o.windows = syncRanges{{Name: "w", From: 1000, Until: 5000}}
 	s.o.settle = 0
 	s.o.now = func() time.Time { return time.Unix(3000, 0) }
@@ -452,7 +452,7 @@ func TestSyncSettledWindowsCompatible(t *testing.T) {
 // refused this state before the fix.
 func TestSyncPhaseOptionsAcceptReleaseStateSavedWhileSettling(t *testing.T) {
 	t.Parallel()
-	s, _ := phaseResumeFixture(t)
+	s, _ := phaseResumeFixture(t, t.TempDir())
 	s.o.windows = syncRanges{{Name: "prelaunch", From: 1795857840, Until: 1795861440}}
 	s.o.fullHistory, s.o.settle, s.o.batch = true, 10*time.Minute, 500
 	s.o.now = func() time.Time { return time.Unix(1795869600, 0) }
