@@ -376,9 +376,7 @@ func TestInputLogDisableReleasesRestoredAdmission(t *testing.T) {
 		c.EnableInputLog()
 		defer c.DisableInputLog()
 		const name = "restore.waiting.metric"
-		for i := range maxShardLogEntries {
-			c.AddPoint([]byte(name), float64(i), int64(i))
-		}
+		c.Add(&points.Points{Metric: name, Data: fullInputLogData()})
 		done := make(chan struct{})
 		go func() {
 			c.AddRestored(points.OnePoint(name, 42, 1800000000))
@@ -614,15 +612,15 @@ func TestInputLogRelogOverflowCrashReplay(t *testing.T) {
 // pressure and wait rather than silently accepting an unjournalled suffix.
 func TestInputLogIntakeCrashDifferential(t *testing.T) {
 	t.Parallel()
+	const name = "intake.same.shard"
+	want := make([]points.Point, maxShardLogEntries+17)
+	bits := []uint64{0, 1 << 63, 0x7ff8000000000042, 0x7ff0000000000000, 0xfff0000000000000, 1, 0x7fefffffffffffff}
+	for i := range want {
+		want[i] = points.Point{Value: math.Float64frombits(bits[i%len(bits)]), Timestamp: 1700000000 + int64(i/3-i%5)}
+	}
 	for _, mode := range []string{"Add", "AddPoint", "AddPoints", "AddPointBatch", "AddPointRef", "AddStreamPointRef", "AddStreamSeries"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
-			const name = "intake.same.shard"
-			want := make([]points.Point, maxShardLogEntries+17)
-			bits := []uint64{0, 1 << 63, 0x7ff8000000000042, 0x7ff0000000000000, 0xfff0000000000000, 1, 0x7fefffffffffffff}
-			for i := range want {
-				want[i] = points.Point{Value: math.Float64frombits(bits[i%len(bits)]), Timestamp: 1700000000 + int64(i/3-i%5)}
-			}
 			c := New()
 			c.SetMaxSize(0)
 			dir := t.TempDir()
@@ -647,7 +645,7 @@ func TestInputLogIntakeCrashDifferential(t *testing.T) {
 				if mode == "AddStreamSeries" {
 					slot = c.ResolveStreamName(n)
 				}
-				for _, p := range want {
+				add := func(p points.Point) {
 					switch mode {
 					case "AddPoint":
 						c.AddPoint(n, p.Value, p.Timestamp)
@@ -656,6 +654,13 @@ func TestInputLogIntakeCrashDifferential(t *testing.T) {
 					default:
 						c.AddStreamPoint(n, p.Value, p.Timestamp, &slot)
 					}
+				}
+				// Exercise the cold path, then use a batch to fill the
+				// buffer. The warm scalar path still crosses the real limit.
+				add(want[0])
+				c.Add(&points.Points{Metric: name, Data: want[1 : maxShardLogEntries-1]})
+				for _, p := range want[maxShardLogEntries-1:] {
+					add(p)
 				}
 			}
 			syncLog(t, l)
@@ -688,8 +693,17 @@ func TestInputLogIntakeCrashDifferential(t *testing.T) {
 	}
 }
 
+func fullInputLogData() []points.Point {
+	data := make([]points.Point, maxShardLogEntries)
+	for i := range data {
+		data[i] = points.Point{Value: float64(i), Timestamp: int64(i)}
+	}
+	return data
+}
+
 func TestInputLogWaitingLiveDiversion(t *testing.T) {
 	t.Parallel()
+	data := fullInputLogData()
 	for _, mode := range []string{"point", "text", "binary", "disable"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -697,9 +711,7 @@ func TestInputLogWaitingLiveDiversion(t *testing.T) {
 				c.SetMaxSize(0)
 				c.EnableInputLog()
 				const name = "waiting.live"
-				for i := range maxShardLogEntries {
-					c.AddPoint([]byte(name), float64(i), int64(i))
-				}
+				c.Add(&points.Points{Metric: name, Data: data})
 				done := make(chan struct{})
 				go func() { c.AddPoint([]byte(name), 42, 1800000000); close(done) }()
 				synctest.Wait()

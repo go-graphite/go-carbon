@@ -317,8 +317,12 @@ func TestStreamSeriesConcurrentEviction(t *testing.T) {
 	c := New()
 	c.SetMaxSize(0)
 	const writers, names, perWriter = 8, 64, 4000
-	var wg sync.WaitGroup
-	done := make(chan struct{})
+	var keys [names]string
+	var wireNames [names][]byte
+	for i := range keys {
+		keys[i] = fmt.Sprintf("stream.concurrent.%d", i)
+		wireNames[i] = []byte(keys[i])
+	}
 	var persisted int
 	seen := make([]bool, writers*perWriter)
 	collect := func(p *points.Points) {
@@ -328,7 +332,7 @@ func TestStreamSeriesConcurrentEviction(t *testing.T) {
 				t.Errorf("unexpected point %+v", point)
 				continue
 			}
-			if p.Metric != fmt.Sprintf("stream.concurrent.%d", (i+w)%names) {
+			if p.Metric != keys[(i+w)%names] {
 				t.Errorf("point routed to %s", p.Metric)
 			}
 			key := w*perWriter + i
@@ -339,41 +343,42 @@ func TestStreamSeriesConcurrentEviction(t *testing.T) {
 			persisted++
 		}
 	}
-	wg.Go(func() {
-		cycles := 0
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			cycles++
-			if cycles%16 == 0 {
+	// Each round overlaps one eviction pass with all writers. This bounds
+	// the scans and collections independently of how the scheduler runs them.
+	const batch = 250
+	for first := 0; first < perWriter; first += batch {
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Go(func() {
+			<-start
+			if first%(4*batch) == 0 {
 				runtime.GC()
 			}
-			for i := range names {
-				if p, ok := c.PopNotConfirmed(fmt.Sprintf("stream.concurrent.%d", i)); ok {
+			for _, name := range keys {
+				if p, ok := c.PopNotConfirmed(name); ok {
 					collect(p)
 					c.Confirm(p)
 				}
 			}
-		}
-	})
-	var producers sync.WaitGroup
-	for w := range writers {
-		producers.Go(func() {
-			for i := range perWriter {
-				name := fmt.Appendf(nil, "stream.concurrent.%d", (i+w)%names)
-				slot := c.ResolveStreamName(name)
-				c.AddStreamPoint(name, float64(w), int64(i), &slot)
-			}
 		})
+		for w := range writers {
+			wg.Go(func() {
+				<-start
+				for i := first; i < min(first+batch, perWriter); i++ {
+					name := wireNames[(i+w)%names]
+					slot := c.ResolveStreamName(name)
+					c.AddStreamPoint(name, float64(w), int64(i), &slot)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
 	}
-	producers.Wait()
-	close(done)
-	wg.Wait()
-	for i := range names {
-		if p, ok := c.Pop(fmt.Sprintf("stream.concurrent.%d", i)); ok {
+	if persisted == 0 {
+		t.Fatal("no points evicted during the writer rounds")
+	}
+	for _, name := range keys {
+		if p, ok := c.Pop(name); ok {
 			collect(p)
 		}
 	}
