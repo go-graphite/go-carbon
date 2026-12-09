@@ -80,8 +80,13 @@ func replacementStart(t *testing.T, path string, cfg *carbon.Config) *carbon.App
 	t.Cleanup(app.Stop)
 	return app
 }
-func TestWholeReplacementResumeReplayAndLostResponses(t *testing.T) { replacementHandoff(t, false) }
-func TestMixedResizeUsesSameEngine(t *testing.T)                    { replacementHandoff(t, true) }
+func TestWholeReplacementResumeReplayAndLostResponses(t *testing.T) {
+	runInTestProcess(t, func() { replacementHandoff(t, false) })
+}
+func TestMixedResizeUsesSameEngine(t *testing.T) {
+	runInTestProcess(t, func() { replacementHandoff(t, true) })
+}
+
 func replacementHandoff(t *testing.T, mixed bool) {
 	t.Setenv("RESIZE_TEST_CONTROL", "test-secret")
 	sourcePath, cfg := replacementConfig(t)
@@ -221,7 +226,9 @@ func replacementHandoff(t *testing.T, mixed bool) {
 	if len(planned.Whole) != 1 || (!mixed && len(planned.Streams) != 0) || (mixed && len(planned.Streams) == 0) {
 		t.Fatal("replacement should not inventory metrics", planned)
 	}
-	o := options{plan: planPath, state: filepath.Join(root, "state.jsonl"), apply: true, localLab: true, streams: 2, batch: 32, maxBytes: 1 << 20, deleteRate: 1000, tick: time.Second, mbps: 1000, read: defaultReadPolicy(), controlTokenEnv: "RESIZE_TEST_CONTROL", wholePollInterval: 25 * time.Millisecond}
+	// Give the tiny checkpoint enough parallel file slots to avoid the
+	// saturated-admission backoff. Each status poll also syncs a new lease.
+	o := options{plan: planPath, state: filepath.Join(root, "state.jsonl"), apply: true, localLab: true, streams: 8, batch: 32, maxBytes: 1 << 20, deleteRate: 1000, tick: time.Second, mbps: 1000, read: defaultReadPolicy(), controlTokenEnv: "RESIZE_TEST_CONTROL", wholePollInterval: 100 * time.Millisecond}
 	if err := run(ctx, o); err == nil || errors.Is(err, errInputFence) {
 		t.Fatal("lost begin response must stop before worker", err)
 	}

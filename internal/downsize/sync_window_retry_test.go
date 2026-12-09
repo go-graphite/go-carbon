@@ -90,7 +90,9 @@ func TestSyncWindowRetryDifferentialBatches(t *testing.T) {
 	ctx := context.Background()
 	source := nativeControllerStore(t)
 	targets := []*store.Store{nativeControllerStore(t), nativeControllerStore(t)}
-	const batchSize = 4
+	// Each of the four batches has a pending name and a resolved sibling
+	// at the partial stage. The oversized request still splits the pair.
+	const batchSize = 2
 	names := make([]string, 4*batchSize)
 	base := testMetricNow/60*60 - 120
 	for i := range names {

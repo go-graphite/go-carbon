@@ -63,15 +63,16 @@ type syncLiveBackend struct {
 	waiting              atomic.Int64
 	waitLogMu            sync.Mutex
 	waitLog              time.Time
-	readTimeout          time.Duration // tests may shorten the verification read budget
-	retryTick            time.Duration // tests may shorten restart waits
-	windowRangeNames     int           // zero uses the native range limit
-	waits                atomic.Int64  // retries while a store was unavailable
-	busy                 atomic.Int64  // retries after 429 (all transfer slots taken)
-	timings              sync.Map      // phase + store -> *syncIOTime
-	noContainedProofs    sync.Map      // store -> struct{}, rejected proof-v3 in this process
-	windowSelectionSlots sync.Map      // source -> *windowSelectionCapacity
-	windowBudget         windowBudgets // per-process native window range retry budgets
+	readTimeout          time.Duration                // tests may shorten the verification read budget
+	retryTick            time.Duration                // tests may shorten restart waits
+	windowDeferredEvent  func(string, map[string]any) // nil uses event
+	windowRangeNames     int                          // zero uses the native range limit
+	waits                atomic.Int64                 // retries while a store was unavailable
+	busy                 atomic.Int64                 // retries after 429 (all transfer slots taken)
+	timings              sync.Map                     // phase + store -> *syncIOTime
+	noContainedProofs    sync.Map                     // store -> struct{}, rejected proof-v3 in this process
+	windowSelectionSlots sync.Map                     // source -> *windowSelectionCapacity
+	windowBudget         windowBudgets                // per-process native window range retry budgets
 	evidenceOnce         sync.Once
 	evidenceSlots        chan struct{} // expiration-evidence requests in flight, all stores
 	windowMu             sync.RWMutex

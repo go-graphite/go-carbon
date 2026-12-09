@@ -73,7 +73,9 @@ func TestSyncWindowRangeTiming(t *testing.T) {
 	defer dst.Close()
 	testCtx, cancel := context.WithCancel(t.Context())
 	defer cancel() // release gated handlers before closing either server on failure
-	const rangeNames = 4
+	// Two full ranges and a tail let the second range fail after one commit.
+	// A rejected two-name range still splits into its two singletons.
+	const rangeNames = 2
 	names := copyNames("metric.", rangeNames*8)
 	for _, streams := range []int{1, 4} {
 		b := newSyncLiveBackend(syncLiveOptions{copyStreams: streams, hostWait: time.Nanosecond})

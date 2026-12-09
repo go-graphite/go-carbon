@@ -184,6 +184,7 @@ func (b *deadlineMetadataBackend) Info(ctx context.Context, store string, names 
 }
 
 func TestSyncFinishFirstMetadataTimeoutResidual(t *testing.T) {
+	t.Parallel()
 	s, _ := phaseResumeFixture(t)
 	s.o.streams, s.o.batch = 3, 1
 	s.o.rescanAll = false

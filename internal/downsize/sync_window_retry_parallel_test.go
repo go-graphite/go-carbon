@@ -60,12 +60,12 @@ func retryPointBits(b *pipelineWindowBackend) map[string]map[int64]map[int64]uin
 
 func TestWindowRetryParallelExactResume(t *testing.T) {
 	t.Parallel()
-	serial, so := pipelineFixture(t, 1)
+	serial, so := newPipelineFixture(t, 1, compactPipelineNames, 5)
 	oracle := pendingRetryPipeline(t, serial, so)
 	if err := oracle.retryWindowSelections(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	b, o := pipelineFixture(t, 8)
+	b, o := newPipelineFixture(t, 8, compactPipelineNames, 5)
 	s := pendingRetryPipeline(t, b, o)
 	b.arrived = make(chan string, 64)
 	b.release = make(chan struct{})
@@ -103,7 +103,7 @@ func TestWindowRetryParallelExactResume(t *testing.T) {
 	if err := s.retryWindowSelections(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(b.copies) != copies || s.prog.done.Load() != before || before != 48 {
+	if len(b.copies) != copies || s.prog.done.Load() != before || before != 2*compactPipelineNames {
 		t.Fatal("resume repeated work or lost progress", before, s.prog.done.Load(), len(b.copies), copies)
 	}
 }

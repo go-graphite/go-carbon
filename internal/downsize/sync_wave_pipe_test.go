@@ -76,7 +76,7 @@ func putPipedSeries(f *fakeSync, host, name string) {
 
 func TestSyncCopyWavesOverlap(t *testing.T) {
 	t.Parallel()
-	p, o, missing := pipedSyncFixture(t, 33) // eight full waves and a tail
+	p, o, missing := pipedSyncFixture(t, 17) // four full waves and a tail
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	if err := runSync(ctx, o, p); err != nil {
@@ -110,7 +110,7 @@ func TestSyncCopyWavesOverlap(t *testing.T) {
 // wave that has a receipt and copies every name the first run did not finish.
 func TestSyncCopyWavesResumeAfterCancel(t *testing.T) {
 	t.Parallel()
-	p, o, missing := pipedSyncFixture(t, 33)
+	p, o, missing := pipedSyncFixture(t, 25) // six full waves and a tail beyond the cut
 	resumeCtx, stop := context.WithTimeout(t.Context(), 30*time.Second)
 	defer stop()
 	ctx, cancel := context.WithCancel(resumeCtx)

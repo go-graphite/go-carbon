@@ -39,18 +39,25 @@ func (r *scopeRecorder) Digest(ctx context.Context, store string, names []string
 	return r.readyFixture.Digest(ctx, store, names, from, until)
 }
 
-// sourceScopeFixture: the target holds 200 names no source has, 50 names
-// donor1 also holds (one with a hole), and lacks 10 names donor2 holds.
+const (
+	scopeTargetOnly = 11
+	scopeShared     = 9
+	scopeMissing    = 3
+)
+
+// Each ownership category spans the same discovery and verification run.
+// The target-only and shared catalogs each have full pages and a tail.
 func sourceScopeFixture(t *testing.T) (*scopeRecorder, syncOptions, syncReadyOptions, int64) {
 	t.Helper()
 	base, o, r := newReadyFixture(t, 0)
+	base.listPageSize, o.batch = 4, 5
 	o.from = []string{syncD1, syncD2}
 	hole := (syncTestNow - 2*86400) / 3600 * 3600
 	schema := []syncArchive{{Step: 3600, Points: 24 * 10}}
-	for i := range 200 {
+	for i := range scopeTargetOnly {
 		base.put(syncT, fmt.Sprintf("t.only.%03d", i), schema)
 	}
-	for i := range 50 {
+	for i := range scopeShared {
 		n := fmt.Sprintf("s.both.%03d", i)
 		if i == 7 {
 			base.put(syncT, n, schema, hole)
@@ -59,7 +66,7 @@ func sourceScopeFixture(t *testing.T) (*scopeRecorder, syncOptions, syncReadyOpt
 		}
 		base.put(syncD1, n, schema)
 	}
-	for i := range 10 {
+	for i := range scopeMissing {
 		base.put(syncD2, fmt.Sprintf("m.missing.%03d", i), schema)
 	}
 	r.noReady = true
@@ -102,15 +109,14 @@ func TestSyncWithoutReadyVerifiesOnlySourceHeldNames(t *testing.T) {
 			t.Fatalf("target-only name %s was read during verification", n)
 		}
 	}
-	// Scope = union of source names: 50 shared + 10 copied.
-	if got := round1Verified(t, o.state); got != 60 {
-		t.Fatalf("round 1 verified %d names, want 60 (union of source names)", got)
+	if got, want := round1Verified(t, o.state), scopeShared+scopeMissing; got != want {
+		t.Fatalf("round 1 verified %d names, want %d (union of source names)", got, want)
 	}
 	dst := b.store(syncT)
 	if _, ok := dst.points["s.both.007"][3600][hole]; !ok {
 		t.Fatal("hole on a source-held name was not filled")
 	}
-	for i := range 10 {
+	for i := range scopeMissing {
 		if _, ok := dst.archives[fmt.Sprintf("m.missing.%03d", i)]; !ok {
 			t.Fatalf("m.missing.%03d not copied", i)
 		}
@@ -133,8 +139,8 @@ func TestSyncDefaultScopeKeepsTargetOnlyNames(t *testing.T) {
 	if err := runSync(context.Background(), o, b); err != nil {
 		t.Fatal(err)
 	}
-	if got := round1Verified(t, o.state); got != 260 {
-		t.Fatalf("round 1 verified %d names, want 260 (full union)", got)
+	if got, want := round1Verified(t, o.state), scopeTargetOnly+scopeShared+scopeMissing; got != want {
+		t.Fatalf("round 1 verified %d names, want %d (full union)", got, want)
 	}
 	if !b.read["t.only.000"] {
 		t.Fatal("default scope skipped a target-only name")
@@ -163,26 +169,30 @@ func TestSyncSourceScopeCounts(t *testing.T) {
 func TestSyncScopeFollowsReadyFlag(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
+		name        string
 		args        []string
 		sourceScope bool
 		verified    int
-	}{{nil, true, 60}, {[]string{"--ready"}, false, 260}} {
-		c, err := parseSyncCommand(syncCLIArgs(t, append([]string{"--jwt-secret", "/test/secret"}, tc.args...)...))
-		if err != nil {
-			t.Fatal(err)
-		}
-		b, o, r, _ := sourceScopeFixture(t)
-		r.noReady = c.ready.noReady
-		// READY may report NOT_READY on this fixture; only the verify scope matters.
-		_ = runSyncReady(context.Background(), &o, r, b, func() error { return runSync(context.Background(), o, b) })
-		if o.sourceScope != tc.sourceScope {
-			t.Fatalf("%v: sourceScope=%v, want %v", tc.args, o.sourceScope, tc.sourceScope)
-		}
-		if got := round1Verified(t, o.state); got != tc.verified {
-			t.Fatalf("%v: round 1 verified %d names, want %d", tc.args, got, tc.verified)
-		}
-		if b.read["t.only.000"] == tc.sourceScope {
-			t.Fatalf("%v: target-only name read=%v", tc.args, b.read["t.only.000"])
-		}
+	}{{"source-only", nil, true, scopeShared + scopeMissing}, {"full-union", []string{"--ready"}, false, scopeTargetOnly + scopeShared + scopeMissing}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, err := parseSyncCommand(syncCLIArgs(t, append([]string{"--jwt-secret", "/test/secret"}, tc.args...)...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, o, r, _ := sourceScopeFixture(t)
+			r.noReady = c.ready.noReady
+			// READY may report NOT_READY on this fixture; only the verify scope matters.
+			_ = runSyncReady(context.Background(), &o, r, b, func() error { return runSync(context.Background(), o, b) })
+			if o.sourceScope != tc.sourceScope {
+				t.Fatalf("%v: sourceScope=%v, want %v", tc.args, o.sourceScope, tc.sourceScope)
+			}
+			if got := round1Verified(t, o.state); got != tc.verified {
+				t.Fatalf("%v: round 1 verified %d names, want %d", tc.args, got, tc.verified)
+			}
+			if b.read["t.only.000"] == tc.sourceScope {
+				t.Fatalf("%v: target-only name read=%v", tc.args, b.read["t.only.000"])
+			}
+		})
 	}
 }

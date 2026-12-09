@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
@@ -18,10 +19,12 @@ func TestLocalSourceCrashAndSharedJournal(t *testing.T) {
 	t.Parallel()
 	for _, lost := range []string{"import", "verify", "none"} {
 		t.Run(lost, func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
 			root := t.TempDir()
-			open := func(name string) *chunkstore.Store {
-				s, err := chunkstore.Open(filepath.Join(root, name), chunkstore.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+			open := func(name string, fs vfs.FS) *chunkstore.Store {
+				o := chunkstore.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}
+				s, err := chunkstore.Open(filepath.Join(root, name), o.WithFS(fs))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -32,7 +35,9 @@ func TestLocalSourceCrashAndSharedJournal(t *testing.T) {
 				})
 				return s
 			}
-			donor, target := open("donor"), open("target")
+			// The source checkpoint and shared controller journal are reopened.
+			// The target stays up across the controller's interrupted request.
+			donor, target := open("donor", vfs.Default), open("target", vfs.NewMem())
 			config := chunkstore.MetricConfig{Name: "journal.metric", AggregationMethod: chunkstore.Average, Retentions: []chunkstore.Retention{{Step: 1, Count: 3600}}}
 			if _, err := donor.Create(ctx, config); err != nil {
 				t.Fatal(err)

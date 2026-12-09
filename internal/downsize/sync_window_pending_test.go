@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,8 +17,10 @@ import (
 )
 
 func TestSyncWindowRetriesDeferredWithinCall(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"target", "source", "lost-ack", "stuck", "deadline"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			source, target := nativeControllerStore(t), nativeControllerStore(t)
@@ -77,6 +80,14 @@ func TestSyncWindowRetriesDeferredWithinCall(t *testing.T) {
 			defer dst.Close()
 			b := newSyncLiveBackend(syncLiveOptions{copyAttempts: 3})
 			b.retryTick = time.Microsecond
+			var eventsMu sync.Mutex
+			var events []map[string]any
+			b.windowDeferredEvent = func(kind string, fields map[string]any) {
+				fields["event"] = kind
+				eventsMu.Lock()
+				events = append(events, fields)
+				eventsMu.Unlock()
+			}
 			if mode == "deadline" {
 				b.o.hostWait, b.retryTick = 50*time.Millisecond, time.Second
 			}
@@ -84,12 +95,7 @@ func TestSyncWindowRetriesDeferredWithinCall(t *testing.T) {
 			defer finish()
 			path := filepath.Join(t.TempDir(), "copy")
 			windows := syncRanges{{From: testMetricNow - 10, Until: testMetricNow}}
-			var result syncCopyResult
-			events, err := captureCopyEvents(t, func() error {
-				var err error
-				result, err = b.CopyWindow(ctx, donor.URL, dst.URL, names, path, windows)
-				return err
-			})
+			result, err := b.CopyWindow(ctx, donor.URL, dst.URL, names, path, windows)
 			if err != nil {
 				t.Fatal(err)
 			}

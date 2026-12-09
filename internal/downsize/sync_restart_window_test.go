@@ -39,13 +39,19 @@ func TestRestartWindowProofBoundsAndEmptyNames(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		for _, hole := range []bool{false, true} {
 			t.Run(fmt.Sprintf("legacy=%v/hole=%v", legacy, hole), func(t *testing.T) {
+				t.Parallel()
 				f := newFakeSync()
 				w := syncRange{"restart", syncTestNow - 600, syncTestNow - 120}
 				schema := []syncArchive{{60, 10000}}
 				for _, host := range []string{syncT, syncD1, syncD2} {
-					f.put(host, "active", schema)
-					f.put(host, "inactive", schema)
-					f.store(host).points["inactive"][60] = map[int64]float64{w.From - 600: 1}
+					s := f.store(host)
+					s.archives["active"], s.archives["inactive"] = schema, schema
+					active := map[int64]float64{w.From - 60: 1, w.Until: 2}
+					for ts := w.From; ts < w.Until; ts += 60 {
+						active[ts] = float64(ts % 997)
+					}
+					s.points["active"] = map[int64]map[int64]float64{60: active}
+					s.points["inactive"] = map[int64]map[int64]float64{60: {w.From - 600: 1}}
 					f.noDigest[host] = legacy
 				}
 				// An absent target with no donor data in the gap is already proven for

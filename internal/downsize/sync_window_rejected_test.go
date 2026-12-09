@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -26,12 +25,9 @@ func TestSyncWindowRejectedBatchResume(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
 			source, target, oracle := nativeControllerStore(t), nativeControllerStore(t), nativeControllerStore(t)
-			// Eight names still force two recursive split levels and retain
-			// overlap, signed zero, a rejected singleton, and clean siblings.
-			names := []string{"a.new", "b.overlap", "c.conflict", "d.new"}
-			for i := 0; i < 4; i++ {
-				names = append(names, fmt.Sprintf("extra.%02d", i))
-			}
+			// Five names split into two and three, so the three-name child
+			// still splits. The conflict descends to a rejected singleton.
+			names := []string{"a.new", "b.overlap", "c.conflict", "d.new", "e.new"}
 			for _, n := range names {
 				addPoints(t, source, n, math.Copysign(0, -1))
 			}
