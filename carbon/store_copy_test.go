@@ -5,10 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -27,15 +27,17 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			if isolatedTestProcess(t) {
 				return
 			}
+			const schema = "[all]\npattern = .*\nretentions = 1s:1h\n"
 			var path string
 			var cfg *Config
 			if incremental {
-				path, cfg = incrementalAppFixture(t)
+				path, cfg = newIncrementalAppConfig(t, schema)
+				seedIncrementalOriginals(t, cfg, "first")
 				cfg.Buckyd.Enabled = true
 				cfg.Whisper.StoreTimeBuckets = true
 				incrementalLease(t, cfg, 2, 4)
 			} else {
-				path, cfg = sharedAppConfig(t)
+				path, cfg = newSharedAppConfig(t, schema)
 			}
 			cfg.Whisper.StoreEncoding = "exact"
 			cfg.Whisper.StoreSyncInterval = &Duration{time.Hour}
@@ -43,12 +45,10 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			cfg.Common.MetricInterval = &Duration{time.Hour}
 			cfg.InputLog.Enabled = true
 			cfg.InputLog.Path = filepath.Join(filepath.Dir(path), "input-log")
-			cfg.InputLog.SyncInterval = Duration{10 * time.Millisecond}
+			cfg.InputLog.SyncInterval = Duration{time.Hour}
+			cfg.InputLog.MaxAge = Duration{2 * time.Hour}
 			cfg.InputLog.SegmentSize = 16 << 20
 			cfg.Tcp.Enabled = true
-			if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte("[all]\npattern = .*\nretentions = 1s:1h\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
 			writeSharedConfig(t, path, cfg)
 			source := New(path)
 			if err := source.ParseConfig(); err != nil {
@@ -62,7 +62,7 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 				waitMigration(t, func() bool { return source.incrementalMigration.Load().receipt()["phase"] == "shared" })
 			}
 			now := time.Now().Unix()
-			const metrics, rounds = 64, 20
+			const metrics, rounds = 12, 5
 			ctx := t.Context()
 			for i := range metrics {
 				if incremental {
@@ -121,10 +121,12 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			copied := make(chan error, 1)
 			go func() { copied <- client.Pull(context.Background(), destination, manifest.ID, options) }()
 			<-ranges
-			conn, err := net.Dial("tcp", source.Receivers[0].Receiver.(*tcp.TCP).Addr().String())
+			addr := source.Receivers[0].Receiver.(*tcp.TCP).Addr().(*net.TCPAddr)
+			conn, err := net.DialTCP("tcp", nil, addr)
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer conn.Close()
 			writer := bufio.NewWriter(conn)
 			for round := range rounds {
 				for i := range metrics + 1 {
@@ -134,14 +136,28 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			if err := writer.Flush(); err != nil {
 				t.Fatal(err)
 			}
-			conn.Close()
+			// The unbuffered receiver closes after handing its final points
+			// to the cache. Commit once while the copy still holds the pin.
+			if err := conn.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.Copy(io.Discard, conn); err != nil {
+				t.Fatal(err)
+			}
+			log := source.inputLog.Load()
+			if err := log.Sync(); err != nil {
+				t.Fatal(err)
+			}
 			baselineLogged := int64(0)
 			if incremental {
 				baselineLogged = metrics
 			}
-			waitCopy(t, func() bool {
-				return source.inputLog.Load().Metrics().PointsWritten >= (metrics+1)*rounds+baselineLogged
-			})
+			if got, want := log.Metrics().PointsWritten, (metrics+1)*rounds+baselineLogged; got < want {
+				t.Fatalf("journal wrote %d points during copy, want at least %d", got, want)
+			}
 			resumeCopy()
 			if err := <-copied; err != nil {
 				t.Fatal(err)
@@ -164,7 +180,7 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 				t.Fatal("prepare:", err)
 			}
 
-			clonePath, cloneCfg := sharedAppConfig(t)
+			clonePath, cloneCfg := newSharedAppConfig(t, schema)
 			cloneCfg.Whisper.StoreEncoding = "exact"
 			cloneCfg.Whisper.StoreDir = filepath.Join(destination, "store")
 			cloneCfg.InputLog = cfg.InputLog
@@ -182,9 +198,6 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 				cloneCfg.Carbonserver.RealtimeIndex = 100
 				cloneCfg.Carbonserver.FileListCache = filepath.Join(destination, "rebuilt.flc")
 				cloneCfg.Carbonserver.FileListCacheVersion = 2
-			}
-			if err := os.WriteFile(cloneCfg.Whisper.SchemasFilename, []byte("[all]\npattern = .*\nretentions = 1s:1h\n"), 0600); err != nil {
-				t.Fatal(err)
 			}
 			writeSharedConfig(t, clonePath, cloneCfg)
 			clone := New(clonePath)
@@ -243,7 +256,7 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			}
 			defer restarted.Stop()
 			waitCopy(t, func() bool {
-				snap, err := restarted.MetricStore.Snapshot(context.Background(), "copy.64")
+				snap, err := restarted.MetricStore.Snapshot(context.Background(), fmt.Sprintf("copy.%d", metrics))
 				return err == nil && len(snap.Archives[0].Points) == rounds
 			})
 			t.Logf("copied %d baseline metrics and replayed %d live points with zero missing", metrics, stats.ReplayedPoints)

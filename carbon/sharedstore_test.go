@@ -34,12 +34,14 @@ func writeSharedConfig(t testing.TB, path string, cfg *Config) {
 
 func sharedAppConfig(t *testing.T) (string, *Config) {
 	t.Helper()
-	path, cfg := newSharedAppConfig(t)
+	path, cfg := newSharedAppConfig(t, defaultSharedTestSchema)
 	writeSharedConfig(t, path, cfg)
 	return path, cfg
 }
 
-func newSharedAppConfig(t *testing.T) (string, *Config) {
+const defaultSharedTestSchema = "[default]\npattern = .*\nretentions = 1s:2m\n"
+
+func newSharedAppConfig(t *testing.T, schema string) (string, *Config) {
 	t.Helper()
 	root := t.TempDir()
 	restoreTestMaxCPU(t)
@@ -62,7 +64,7 @@ func newSharedAppConfig(t *testing.T) (string, *Config) {
 	cfg.Buckyd.Enabled = true
 	cfg.Carbonserver.Enabled = true
 	cfg.Carbonserver.ScanFrequency = &Duration{100 * time.Millisecond}
-	if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte("[default]\npattern = .*\nretentions = 1s:2m\n"), 0600); err != nil {
+	if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte(schema), 0600); err != nil {
 		t.Fatal(err)
 	}
 	return filepath.Join(root, "go-carbon.conf"), cfg

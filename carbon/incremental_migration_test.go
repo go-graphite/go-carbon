@@ -21,7 +21,16 @@ import (
 
 func incrementalAppFixture(t *testing.T) (string, *Config) {
 	t.Helper()
-	path, cfg := newSharedAppConfig(t)
+	path, cfg := newIncrementalAppConfig(t, defaultSharedTestSchema)
+	seedIncrementalOriginals(t, cfg, "first", "second", "third")
+	writeSharedConfig(t, path, cfg)
+	incrementalLease(t, cfg, 1, 0)
+	return path, cfg
+}
+
+func newIncrementalAppConfig(t *testing.T, schema string) (string, *Config) {
+	t.Helper()
+	path, cfg := newSharedAppConfig(t, schema)
 	cfg.Whisper.StoreEncoding = "exact"
 	cfg.Whisper.StoreIncrementalMigration = true
 	cfg.Whisper.FLock = true
@@ -41,18 +50,20 @@ func incrementalAppFixture(t *testing.T) (string, *Config) {
 	if err := os.MkdirAll(cfg.Whisper.DataDir, 0750); err != nil {
 		t.Fatal(err)
 	}
+	return path, cfg
+}
+
+func seedIncrementalOriginals(t *testing.T, cfg *Config, names ...string) {
+	t.Helper()
 	seed, err := incrementalSeedBytes()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"first", "second", "third"} {
+	for _, name := range names {
 		if err := os.WriteFile(filepath.Join(cfg.Whisper.DataDir, name+".wsp"), seed, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	writeSharedConfig(t, path, cfg)
-	incrementalLease(t, cfg, 1, 0)
-	return path, cfg
 }
 
 func incrementalLease(t *testing.T, cfg *Config, generation uint64, workers int) {

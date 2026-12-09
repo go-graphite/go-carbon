@@ -55,6 +55,12 @@ func restartFixture(t *testing.T, thin, full int, oldestOnly bool) *Cache {
 func restartFixtureWithCheckpoint(t *testing.T, oldestOnly bool, save func(func(*points.Points) error)) *Cache {
 	t.Helper()
 	dir, root := t.TempDir(), t.TempDir()
+	writeRestartCheckpoint(t, dir, root, save)
+	return restoreRestartCheckpoint(t, dir, root, oldestOnly)
+}
+
+func writeRestartCheckpoint(t *testing.T, dir, root string, save func(func(*points.Points) error)) {
+	t.Helper()
 	builder := recovery.NewBuilder(func(name string) bool { return name != "new.0" })
 	dump, err := recovery.NewWriterFormat(filepath.Join(dir, "cache-compact.1.2.bin"), 0, 64<<10, builder, recovery.FormatCompact)
 	if err != nil {
@@ -80,6 +86,10 @@ func restartFixtureWithCheckpoint(t *testing.T, oldestOnly bool, save func(func(
 	if err := recovery.Publish(dir, root, cacheFile, inputFile, indexFile, "test-read-index"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func restoreRestartCheckpoint(t *testing.T, dir, root string, oldestOnly bool) *Cache {
+	t.Helper()
 	bundle, err := recovery.OpenBundle(dir, root)
 	if err != nil {
 		t.Fatal(err)
