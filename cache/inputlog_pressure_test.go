@@ -15,8 +15,13 @@ import (
 // Previously the second chunk of an oversized restored record could take the
 // live overflow/drop branch. Restore must wait for persistence and keep bits.
 func TestRestoredCapacityWaitsWithoutDropping(t *testing.T) {
+	synctest.Test(t, testRestoredCapacityWaitsWithoutDropping)
+}
+
+func testRestoredCapacityWaitsWithoutDropping(t *testing.T) {
 	c := New()
 	c.SetMaxSize(4)
+	defer c.SetMaxSize(0)
 	var quotaCalls atomic.Int64
 	c.SetThrottleWithHash(func(*points.Points, bool, uint64, *any) bool {
 		quotaCalls.Add(1)
@@ -32,6 +37,10 @@ func TestRestoredCapacityWaitsWithoutDropping(t *testing.T) {
 		c.AddRestoredBeforeInput(&points.Points{Metric: "accepted.restore", Data: data})
 		close(done)
 	}()
+	synctest.Wait()
+	if !c.RecoveryBlocked() || c.Size() != maxShardRestoredLogEntries {
+		t.Fatal("oversized restore did not wait for capacity", c.Size())
+	}
 	got := 0
 	deadline := time.Now().Add(5 * time.Second)
 	for got < total && time.Now().Before(deadline) {
@@ -44,7 +53,7 @@ func TestRestoredCapacityWaitsWithoutDropping(t *testing.T) {
 			}
 			c.Confirm(batch)
 		} else {
-			time.Sleep(time.Millisecond)
+			time.Sleep(time.Millisecond) // Advance the restore retry timer.
 		}
 	}
 	select {
@@ -58,17 +67,22 @@ func TestRestoredCapacityWaitsWithoutDropping(t *testing.T) {
 }
 
 func TestRestoredCapacityAllowsGracefulDiversion(t *testing.T) {
+	synctest.Test(t, testRestoredCapacityAllowsGracefulDiversion)
+}
+
+func testRestoredCapacityAllowsGracefulDiversion(t *testing.T) {
 	c := New()
 	c.SetMaxSize(4)
+	defer c.SetMaxSize(0)
 	c.AddRecovered(&points.Points{Metric: "full", Data: make([]points.Point, 4)})
 	done := make(chan struct{})
 	go func() {
 		c.AddRestoredBeforeInput(points.OnePoint("accepted", 42, 7))
 		close(done)
 	}()
-	deadline := time.Now().Add(time.Second)
-	for !c.RecoveryBlocked() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	synctest.Wait()
+	if !c.RecoveryBlocked() {
+		t.Fatal("restore did not wait for capacity before diversion")
 	}
 	var diverted atomic.Int64
 	c.DivertToPointWriter(func(p *points.Points) error {

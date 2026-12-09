@@ -133,6 +133,7 @@ func TestStoreMaintenanceSIGHUPKeepsStartupGate(t *testing.T) {
 	if isolatedTestProcess(t) {
 		return
 	}
+	defer zapwriter.Test()()
 	path, cfg := incrementalAppFixture(t)
 	cfg.Whisper.StoreTimeBuckets = true
 	cfg.Whisper.StoreMetadataCacheSize = 2 << 20
@@ -155,7 +156,16 @@ func TestStoreMaintenanceSIGHUPKeepsStartupGate(t *testing.T) {
 	if app.storeMaintenance != original || app.expirer == nil || app.MetricStore.ColdPackStats().Mode != "exact" {
 		t.Fatal("reload replaced gate or lost policies")
 	}
-	time.Sleep(50 * time.Millisecond)
+	awaitTestProgress(t, "reloaded maintenance reached startup gate", func() bool {
+		expiration, coldPack := false, false
+		for line := range strings.Lines(zapwriter.TestString()) {
+			if strings.Contains(line, "store maintenance waiting for restart warm-up") {
+				expiration = expiration || strings.Contains(line, "expiration")
+				coldPack = coldPack || strings.Contains(line, "cold-pack")
+			}
+		}
+		return expiration && coldPack
+	}, testLogProgress)
 	select {
 	case <-original.done:
 		t.Fatal("SIGHUP bypassed restart pacing")
