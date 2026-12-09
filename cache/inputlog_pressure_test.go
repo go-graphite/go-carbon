@@ -171,13 +171,17 @@ func TestRestoredLogPressureConcurrentWaiters(t *testing.T) {
 		defer c.DisableInputLog()
 		const name, writers = "same.shard", 8
 		const staged = maxShardRestoredLogEntries
+		// Fewer than half the writers can fit after each drain, so writers
+		// that wake and still cannot fit must request another commit.
+		const perWriter = staged/(writers/2) + 1
+		data := make([]points.Point, perWriter)
 		// Fill the real restore allowance once. Start the journal owner only
 		// after all writers are blocked on the same drain notification.
 		c.AddRestoredBeforeInput(&points.Points{Metric: name, Data: make([]points.Point, staged)})
 		var wg sync.WaitGroup
-		for i := range writers {
+		for range writers {
 			wg.Go(func() {
-				c.AddRestoredBeforeInput(points.OnePoint(name, float64(i), int64(i)))
+				c.AddRestoredBeforeInput(&points.Points{Metric: name, Data: data})
 			})
 		}
 		done := make(chan struct{})
@@ -192,8 +196,12 @@ func TestRestoredLogPressureConcurrentWaiters(t *testing.T) {
 		default:
 		}
 
-		l, _ := startInputLog(t, dir, c, inputlog.Options{SyncInterval: time.Hour, SegmentSize: 1 << 20})
+		l, err := inputlog.Open(dir, inputlog.Options{SyncInterval: time.Hour, SegmentSize: 1 << 20, MaxAge: 1000 * time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer l.Kill()
+		l.Start(c, ShardCount)
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
@@ -202,8 +210,9 @@ func TestRestoredLogPressureConcurrentWaiters(t *testing.T) {
 			t.Fatal("coalesced pressure stranded a waiter")
 		}
 		syncLog(t, l)
-		if c.Size() != staged+writers || l.Metrics().Unlogged != 0 {
-			t.Fatal("concurrent restore lost points", c.Size(), l.Metrics())
+		const want = staged + writers*perWriter
+		if m := l.Metrics(); c.Size() != want || m.PointsWritten != want || m.Unlogged != 0 {
+			t.Fatal("concurrent restore lost points", c.Size(), m)
 		}
 	})
 }

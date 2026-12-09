@@ -323,6 +323,14 @@ func TestStreamSeriesConcurrentEviction(t *testing.T) {
 		keys[i] = fmt.Sprintf("stream.concurrent.%d", i)
 		wireNames[i] = []byte(keys[i])
 	}
+	// Keep one popped batch in flight while writers recreate its item.
+	// The bounded scans below continue to evict the other names.
+	firstSlot := c.ResolveStreamName(wireNames[0])
+	c.AddStreamPoint(wireNames[0], 0, 0, &firstSlot)
+	held, ok := c.PopNotConfirmed(keys[0])
+	if !ok {
+		t.Fatal("missing initial stream batch")
+	}
 	var persisted int
 	seen := make([]bool, writers*perWriter)
 	collect := func(p *points.Points) {
@@ -343,8 +351,8 @@ func TestStreamSeriesConcurrentEviction(t *testing.T) {
 			persisted++
 		}
 	}
-	// Each round overlaps one eviction pass with all writers. This bounds
-	// the scans and collections independently of how the scheduler runs them.
+	// Start one eviction pass and all writers together in each round.
+	// This bounds the scans independently of how the scheduler runs them.
 	const batch = 250
 	for first := 0; first < perWriter; first += batch {
 		var wg sync.WaitGroup
@@ -354,7 +362,7 @@ func TestStreamSeriesConcurrentEviction(t *testing.T) {
 			if first%(4*batch) == 0 {
 				runtime.GC()
 			}
-			for _, name := range keys {
+			for _, name := range keys[1:] {
 				if p, ok := c.PopNotConfirmed(name); ok {
 					collect(p)
 					c.Confirm(p)
@@ -364,7 +372,11 @@ func TestStreamSeriesConcurrentEviction(t *testing.T) {
 		for w := range writers {
 			wg.Go(func() {
 				<-start
-				for i := first; i < min(first+batch, perWriter); i++ {
+				begin := first
+				if first == 0 && w == 0 {
+					begin++ // The held batch contains this writer's first point.
+				}
+				for i := begin; i < min(first+batch, perWriter); i++ {
 					name := wireNames[(i+w)%names]
 					slot := c.ResolveStreamName(name)
 					c.AddStreamPoint(name, float64(w), int64(i), &slot)
@@ -377,6 +389,8 @@ func TestStreamSeriesConcurrentEviction(t *testing.T) {
 	if persisted == 0 {
 		t.Fatal("no points evicted during the writer rounds")
 	}
+	collect(held)
+	c.Confirm(held)
 	for _, name := range keys {
 		if p, ok := c.Pop(name); ok {
 			collect(p)
