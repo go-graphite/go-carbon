@@ -1004,8 +1004,17 @@ auth-jwt-secret-file = ""
 # apply; the default preserves strict startup on missing secrets.
 wait-for-auth-secret = false
 # Native gap copy: storectl run --engine bulk --bulk-only --bulk-combine
-# --from UNIX_OR_RFC3339 --until UNIX_OR_RFC3339 (exclusive). No daemon option;
-# see tool/storectl/README.md for archive boundaries and resume scope.
+# --from UNIX_OR_RFC3339 --until UNIX_OR_RFC3339 (exclusive).
+# See tool/storectl/README.md for archive boundaries and resume scope.
+# A startup-only receiver canary for a single source and the exact same bounds.
+# Shadow compares the direct plan and uses the ordinary staged publication.
+# Direct puts archive changes and the receipt in one bounded synced batch.
+native-window-commit = "off" # off, shadow, direct
+native-window-source = "" # exact HTTP or HTTPS source origin used by the controller
+native-window-from = 0 # Unix seconds, inclusive
+native-window-until = 0 # Unix seconds, exclusive
+native-window-max-ranges = 0 # mode default: 64 shadow, 4096 direct
+native-window-max-seconds = 3600
 # Whole-store checkpoint/copy API: /admin/store-copy on this listener, protected
 # by the same JWT header with namespaces=["*"] and ops=["admin"] (or root "*").
 # Requires input-log.enabled; refuses incomplete conversion, tags, expiration

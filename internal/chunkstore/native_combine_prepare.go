@@ -1,10 +1,12 @@
 package chunkstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/cockroachdb/pebble"
@@ -68,18 +70,9 @@ func (s *Store) prepareNativeCombineRecords(ctx context.Context, view *pebble.Sn
 				sourceWalk.arena.free = sourceWalk.arena.slab
 				targetWalk.arena.free = targetWalk.arena.slab
 				p, keys, err := s.prepareNativeCombineRecord(workctx, view, Metadata(intent.Raw[task.input]), intent.Positions[task.input], first+uint64(task.index), sourceWalk, targetWalk, intent.Request.Window)
-				// A window conflict belongs to this name, not the transport range.
-				// Sparse compressed survivors can retain several timestamps for a
-				// circular slot. Rebuilding them would discard outside history;
-				// retain the name unchanged and durably defer it for exact checking.
-				if intent.Request.Window != nil && errors.Is(err, ErrConflict) {
-					err = &NativeSkip{Name: p.Meta.Name, Reason: "window combine conflict: " + err.Error()}
-				}
-				var skip *NativeSkip
-				if errors.As(err, &skip) {
-					skip.Ordinal = p.Position
-					p.Deferred, p.Skipped, p.Old = true, skip, nativeCombineMetadata{}
-					keys, err = nil, nil
+				err = nativeCombineSkip(&p, intent.Request.Window, err)
+				if p.Deferred {
+					keys = nil
 				}
 				result := nativePreparedRecord{task.index, p, keys, err, release}
 				select {
@@ -131,35 +124,73 @@ func (s *Store) prepareNativeCombineRecords(ctx context.Context, view *pebble.Sn
 
 func (s *Store) prepareNativeCombineRecord(ctx context.Context, view *pebble.Snapshot, raw Metadata, position int, destination uint64, sourceWalk, targetWalk *transferReader, window *NativeWindow) (nativeCombinePrepared, []RelayoutKV, error) {
 	p := nativeCombinePrepared{nativeCombinePiece: nativeCombinePiece{Position: position, Meta: nativeCombineMetadata(raw)}}
+	old, targetErr := targetWalk.metadata(raw.Name)
+	if targetErr != nil && !errors.Is(targetErr, ErrNotFound) {
+		return p, nil, targetErr
+	}
+	if window != nil && errors.Is(targetErr, ErrNotFound) {
+		// The ready intent owns the already validated, staged donor image.
+		// Publication checks absence again under the name's writer stripe.
+		if !raw.Continuation {
+			return p, nil, nil
+		}
+		if _, ok := s.continuation.(ContinuationSidecarReader); ok {
+			kv := s.newContinuationIO(ctx, view, nil, raw)
+			summary, err := s.nativeSidecarSummaryIO(raw.Name, kv)
+			p.Summary = summary
+			return p, nil, errors.Join(err, kv.Close())
+		}
+	}
 	source, err := s.nativeTransferRecord(ctx, view, raw, sourceWalk)
 	if err != nil {
 		return p, nil, err
 	}
-	if err := validateNativeMemory(source); err != nil {
-		return p, nil, err
-	}
-	old, err := targetWalk.metadata(raw.Name)
+	return s.prepareNativeCombineSource(ctx, view, p, source, old, destination, targetWalk, window, nil)
+}
+
+// Both publication paths use the same winner and fallback rules. The direct
+// caller supplies the donor snapshot it already decoded to validate the wire.
+func (s *Store) prepareNativeCombineSource(ctx context.Context, view pebble.Reader, p nativeCombinePrepared, source TransferMetric, old Metadata, destination uint64, targetWalk *transferReader, window *NativeWindow, decoded *nativeWindowDecoded) (nativeCombinePrepared, []RelayoutKV, error) {
 	var keys []RelayoutKV
-	if err == nil {
+	if old.ID != 0 {
 		if err := nativeCompatibleTarget(s, old, source); err != nil {
+			p.Fallback = windowStockPolicy
 			return p, nil, err
 		}
+		var leases transferSnapshotLeases
+		defer leases.close()
 		if window != nil && source.Continuation {
 			if codec, ok := s.continuation.(ContinuationWindowPatcher); ok {
-				if err := s.admitNativeWindowPatch(source, old.MetricConfig, *window); err != nil {
+				if err := s.admitNativeWindowPatchWithin(source, old.MetricConfig, *window, decoded.limit(), true); err != nil {
 					return p, nil, err
 				}
-				snap, err := s.nativeRecordSnapshot(ctx, source)
+				loadSource := func() (Snapshot, error) {
+					if decoded != nil && decoded.snapshot != nil {
+						return *decoded.snapshot, nil
+					}
+					snap, err := s.nativeRecordSnapshotLeased(ctx, source, &leases)
+					if err == nil {
+						decoded = &nativeWindowDecoded{snapshot: &snap, memory: decoded.limit()}
+					}
+					return snap, err
+				}
+				iter, err := targetWalk.iterator(&targetWalk.continuation, continuationLower, continuationUpper)
 				if err != nil {
 					return p, nil, err
 				}
-				kv := s.newContinuationIO(ctx, view, nil, old).withIterator()
-				writes, class, handled, err := codec.PlanNativeWindowPatch(ctx, kv, snap, s.now, *window)
+				kv := s.newContinuationIO(ctx, view, nil, old).withBorrowedIterator(iter)
+				patch := codec.PlanNativeWindowPatch
+				if direct, ok := codec.(continuationWindowDirectPatcher); ok && decoded != nil && decoded.direct {
+					patch = direct.PlanNativeWindowDirectPatch
+				}
+				writes, class, handled, err := patch(ctx, kv, old, loadSource, s.now, *window)
 				err = errors.Join(err, kv.Close())
+				p.Fallback = class.WindowFallback
 				if err != nil {
 					return p, nil, err
 				}
 				if handled {
+					p.Fallback = ""
 					if old.Revision == math.MaxUint64 {
 						return p, nil, ErrConflict
 					}
@@ -175,11 +206,14 @@ func (s *Store) prepareNativeCombineRecord(ctx context.Context, view *pebble.Sna
 				}
 			}
 		}
+		if window != nil && p.Fallback == "" {
+			p.Fallback = windowStockChunk
+			if source.Continuation {
+				p.Fallback = windowStockCodec
+			}
+		}
 		target, err := s.nativeTransferRecord(ctx, view, old, targetWalk)
 		if err != nil {
-			return p, nil, err
-		}
-		if err := validateNativeMemory(target); err != nil {
 			return p, nil, err
 		}
 		var result TransferMetric
@@ -187,7 +221,7 @@ func (s *Store) prepareNativeCombineRecord(ctx context.Context, view *pebble.Sna
 		if window == nil {
 			result, class, err = s.nativeCombineRecord(ctx, source, target)
 		} else {
-			result, class, err = s.nativeCombineWindowRecord(ctx, source, target, *window)
+			result, class, err = s.nativeCombineWindowRecord(ctx, source, target, *window, decoded)
 		}
 		if err != nil {
 			return p, nil, err
@@ -199,28 +233,52 @@ func (s *Store) prepareNativeCombineRecord(ctx context.Context, view *pebble.Sna
 		p.Meta.ID = destination
 		p.Meta.LastUpdate = s.nextActivity(old.LastUpdate)
 		keys, source = result.Keys, result
-	} else if !errors.Is(err, ErrNotFound) {
-		return p, nil, err
 	}
 	if source.Continuation {
-		p.Summary, err = s.nativeSidecarSummary(source)
-		if err != nil {
-			return p, nil, err
-		}
+		summary, err := s.nativeSidecarSummary(source)
+		p.Summary = summary
+		return p, keys, err
 	}
 	return p, keys, nil
 }
 
-func (s *Store) nativeTransferRecord(ctx context.Context, view *pebble.Snapshot, m Metadata, walk *transferReader) (TransferMetric, error) {
+func nativeCombineSkip(p *nativeCombinePrepared, window *NativeWindow, err error) error {
+	// A protected window conflict belongs to the name, not the range.
+	if window != nil && errors.Is(err, ErrConflict) {
+		err = &NativeSkip{Name: p.Meta.Name, Reason: "window combine conflict: " + err.Error()}
+	}
+	var skip *NativeSkip
+	if errors.As(err, &skip) {
+		skip.Ordinal = p.Position
+		p.Deferred, p.Skipped, p.Old = true, skip, nativeCombineMetadata{}
+		return nil
+	}
+	return err
+}
+
+// Measure and collect history in the same cursor walk. Once the name exceeds
+// admission, stop retaining bytes and finish counting for the deferred receipt.
+func (s *Store) nativeTransferRecord(ctx context.Context, view pebble.Reader, m Metadata, walk *transferReader) (TransferMetric, error) {
 	n := nativeSize(m.MetricConfig)
-	measure := &transferReader{reader: view, native: true}
-	defer measure.close()
-	if err := s.visitTransferKeys(ctx, view, m, n.add, measure); err != nil {
+	record := TransferMetric{Config: m.MetricConfig, Version: transferVersion(m), Continuation: m.Continuation}
+	if err := s.visitTransferKeys(ctx, view, m, func(k, v []byte) error {
+		if err := n.add(k, v); err != nil {
+			return err
+		}
+		if !n.exceedsLimit() {
+			data := walk.arena.alloc(len(k) + len(v))
+			copy(data, k)
+			copy(data[len(k):], v)
+			record.Keys = append(record.Keys, RelayoutKV{data[:len(k):len(k)], data[len(k):]})
+		}
+		return nil
+	}, walk); err != nil {
 		return TransferMetric{}, err
 	}
 	if n.exceedsLimit() {
 		n.Reason = "name limit"
 		return TransferMetric{}, &n
 	}
-	return s.transferFromLimit(ctx, view, m, nativeMetricBytes, walk)
+	slices.SortFunc(record.Keys, func(a, b RelayoutKV) int { return bytes.Compare(a.Key, b.Key) })
+	return record, nil
 }

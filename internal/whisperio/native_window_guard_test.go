@@ -28,7 +28,7 @@ func TestNativeWindowPatchGuardAliases(t *testing.T) {
 		conflict          bool
 	}{
 		{"stale", store.Retention{Step: 10, Count: 10}, 1100, 1200, false},
-		{"newer", store.Retention{Step: 10, Count: 10}, 1300, 1200, true},
+		{"future", store.Retention{Step: 10, Count: 10}, clock().Unix() + 100, 1200, true},
 		{"fourteen-days", store.Retention{Step: 60, Count: 14 * 24 * 60}, old, old + 14*24*60*60, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -50,7 +50,7 @@ func TestNativeWindowPatchGuardAliases(t *testing.T) {
 			if errors.Is(beforeErr, store.ErrConflict) == tc.conflict {
 				t.Fatalf("fixture did not exercise the old guard: %v", beforeErr)
 			}
-			writes, class, handled, err := codec.PlanNativeWindowPatch(ctx, kv, source, clock, w)
+			writes, class, handled, err := codec.PlanNativeWindowPatch(ctx, kv, source.Metadata, func() (store.Snapshot, error) { return source, nil }, clock, w)
 			if !reflect.DeepEqual(before, kv) {
 				t.Fatal("planning mutated the target")
 			}
@@ -141,7 +141,7 @@ func TestNativeWindowPatchGuardLegacyDifferential(t *testing.T) {
 				t.Fatal(err)
 			}
 			want, wh, we := codec.legacyPlanNativeWindowPatch(ctx, oracleKV, source, clock, w)
-			got, class, gh, ge := codec.PlanNativeWindowPatch(ctx, kv, source, clock, w)
+			got, class, gh, ge := codec.PlanNativeWindowPatch(ctx, kv, source.Metadata, func() (store.Snapshot, error) { return source, nil }, clock, w)
 			sortWrites := func(writes []store.RelayoutKV) {
 				slices.SortFunc(writes, func(a, b store.RelayoutKV) int { return bytes.Compare(a.Key, b.Key) })
 			}

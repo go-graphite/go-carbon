@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -112,7 +113,7 @@ func completeNativeBucket(finer Archive, from, until, now int64) bool {
 	return true
 }
 
-func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m Metadata, w NativeWindow) (TransferMetric, error) {
+func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m Metadata, w NativeWindow, clipAt int64) (TransferMetric, error) {
 	var snap Snapshot
 	var skips []NativeWindowSkip
 	var err error
@@ -136,6 +137,15 @@ func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m 
 	}
 	if err != nil {
 		return TransferMetric{}, err
+	}
+	if clipAt > 0 {
+		// Select boundary buckets before clipping, since an expired finer
+		// point may still be evidence for a retained coarser bucket.
+		for i, archive := range snap.Archives {
+			cutoff := clipAt - int64(archive.Retention.Step)*int64(archive.Retention.Count)
+			first := sort.Search(len(archive.Points), func(i int) bool { return archive.Points[i].Timestamp >= cutoff })
+			snap.Archives[i].Points = archive.Points[first:]
+		}
 	}
 	record, err := s.nativeSnapshotRecord(ctx, snap, transferVersion(m), m.Continuation)
 	record.WindowSkipped = skips
@@ -181,7 +191,11 @@ type ContinuationWindowCombiner interface {
 // A patch is prepared against an immutable view and published atomically with
 // the name's piece, after checking that its generation and revision still match.
 type ContinuationWindowPatcher interface {
-	PlanNativeWindowPatch(context.Context, ContinuationIO, Snapshot, func() time.Time, NativeWindow) ([]RelayoutKV, NativeCombineClass, bool, error)
+	PlanNativeWindowPatch(context.Context, ContinuationIO, Metadata, func() (Snapshot, error), func() time.Time, NativeWindow) ([]RelayoutKV, NativeCombineClass, bool, error)
+}
+
+type continuationWindowDirectPatcher interface {
+	PlanNativeWindowDirectPatch(context.Context, ContinuationIO, Metadata, func() (Snapshot, error), func() time.Time, NativeWindow) ([]RelayoutKV, NativeCombineClass, bool, error)
 }
 
 // Optional indexes are bound to the owning revision. An older writer may
@@ -212,9 +226,32 @@ func (s *Store) bindContinuationIndex(key, value []byte, revision uint64) []byte
 	return value
 }
 
+// ExpiredNativeWindowAlias reports whether a non-future survivor timestamp
+// proves that the donor is at least one ring span older in the same slot.
+func ExpiredNativeWindowAlias(donor, survivor int64, r Retention, now int64) bool {
+	span := int64(r.Step) * int64(r.Count)
+	delta := survivor - donor
+	return donor > 0 && survivor <= now && delta >= span && delta%span == 0
+}
+
+// A direct name retains the already validated donor cells and shares its
+// admission allowance with the accumulator for the whole range.
+type nativeWindowDecoded struct {
+	snapshot *Snapshot
+	memory   int64
+	direct   bool
+}
+
+func (d *nativeWindowDecoded) limit() int64 {
+	if d != nil {
+		return d.memory
+	}
+	return 0
+}
+
 // Window combine preserves survivor points outside the window, including NaN
 // payloads, except stale ring owners displaced by newer in-window points.
-func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target TransferMetric, w NativeWindow) (TransferMetric, NativeCombineClass, error) {
+func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target TransferMetric, w NativeWindow, decoded *nativeWindowDecoded) (TransferMetric, NativeCombineClass, error) {
 	now := int64(0)
 	if s.now != nil {
 		now = s.now().Unix()
@@ -223,7 +260,7 @@ func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target Tr
 	if !samePolicy(source.Config, target.Config) || source.Continuation != target.Continuation {
 		return TransferMetric{}, class, ErrConflict
 	}
-	if err := s.admitNativeCombineRecords(source, target, false); err != nil {
+	if err := s.admitNativeCombineRecordsWithin(source, target, false, decoded.limit()); err != nil {
 		return TransferMetric{}, class, err
 	}
 	if source.Continuation {
@@ -234,58 +271,83 @@ func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target Tr
 			}
 		}
 	}
-	if err := s.admitNativeCombineRecords(source, target, true); err != nil {
+	if err := s.admitNativeCombineRecordsWithin(source, target, true, decoded.limit()); err != nil {
 		return TransferMetric{}, class, err
 	}
-	a, err := s.nativeRecordSnapshot(ctx, source)
-	if err != nil {
-		return TransferMetric{}, class, err
+	var leases transferSnapshotLeases
+	defer leases.close()
+	var a Snapshot
+	if decoded != nil && decoded.snapshot != nil {
+		a = *decoded.snapshot
+	} else {
+		var err error
+		a, err = s.nativeRecordSnapshotLeased(ctx, source, &leases)
+		if err != nil {
+			return TransferMetric{}, class, err
+		}
 	}
-	b, err := s.nativeRecordSnapshot(ctx, target)
+	b, err := s.nativeRecordSnapshotLeased(ctx, target, &leases)
 	if err != nil {
 		return TransferMetric{}, class, err
 	}
 	for ai := range a.Archives {
 		r := a.Archives[ai].Retention
-		var inside []Point
-		outside := make([]Point, 0)
-		for _, p := range b.Archives[ai].Points {
-			if w.Contains(p.Timestamp) {
-				inside = append(inside, p)
-			} else {
-				outside = append(outside, p)
-			}
-		}
-		union, _, _, err := nativeArchiveUnion(a.Archives[ai], Archive{r, inside})
+		points := b.Archives[ai].Points
+		first := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= w.From })
+		last := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= w.Until })
+		before, inside, after := points[:first], points[first:last], points[last:]
+		union, _, _, err := nativeArchiveUnionInto(a.Archives[ai], Archive{r, inside}, nil, false)
 		if err != nil {
 			return TransferMetric{}, class, err
 		}
 		union = retainTransferSlotsAt(union, r, now)
 		union = slices.DeleteFunc(union, func(p Point) bool { return !w.Contains(p.Timestamp) })
-		slots := make(map[int64]Point, len(union)+len(outside))
+		if nativeWindowFitsRing(before, union, after, r) {
+			a.Archives[ai].Points = slices.Concat(before, union, after)
+			continue
+		}
+		outside := slices.Concat(before, after)
+		slots := make(map[int64]Point, len(union))
 		for _, p := range union {
 			slots[p.Timestamp/int64(r.Step)%int64(r.Count)] = p
 		}
-		outsideSlots := make(map[int64]bool, len(outside))
+		outsideSlots := borrowTransferSlots()
+		var insideSlots map[int64]bool
 		keptOutside := outside[:0]
 		for _, p := range outside {
 			slot := p.Timestamp / int64(r.Step) % int64(r.Count)
-			if outsideSlots[slot] {
+			if _, exists := outsideSlots[slot]; exists {
+				releaseTransferSlots(outsideSlots)
 				return TransferMetric{}, class, fmt.Errorf("out-of-window archive %d has ring aliases: %w", ai, ErrConflict)
 			}
-			outsideSlots[slot] = true
+			outsideSlots[slot] = struct{}{}
 			if incoming, ok := slots[slot]; ok {
-				if !PreferArchiveTimestamp(incoming.Timestamp, p.Timestamp, r, now) {
+				if PreferArchiveTimestamp(incoming.Timestamp, p.Timestamp, r, now) {
+					// This owner is either stale by a whole ring, or a future
+					// epoch hiding a currently retained incoming point.
+					class.StaleEvictedPoints++
+					continue
+				}
+				expired := ExpiredNativeWindowAlias(incoming.Timestamp, p.Timestamp, r, now)
+				// Only a donor-only slot may be discarded here. A second
+				// survivor owner makes the apparent expiry ambiguous.
+				if expired && insideSlots == nil {
+					insideSlots = make(map[int64]bool)
+					for _, targetPoint := range b.Archives[ai].Points {
+						if w.Contains(targetPoint.Timestamp) {
+							insideSlots[targetPoint.Timestamp/int64(r.Step)%int64(r.Count)] = true
+						}
+					}
+				}
+				if !expired || insideSlots[slot] {
+					releaseTransferSlots(outsideSlots)
 					return TransferMetric{}, class, fmt.Errorf("window would evict newer out-of-window archive %d point %d: %w", ai, p.Timestamp, ErrConflict)
 				}
-				// This owner is either stale by a whole ring, or a future
-				// epoch hiding a currently retained incoming point.
-				class.StaleEvictedPoints++
-				continue
 			}
 			slots[slot] = p
 			keptOutside = append(keptOutside, p)
 		}
+		releaseTransferSlots(outsideSlots)
 		union = slices.DeleteFunc(union, func(p Point) bool { return slots[p.Timestamp/int64(r.Step)%int64(r.Count)].Timestamp != p.Timestamp })
 		union = append(union, keptOutside...)
 		a.Archives[ai].Points = union
@@ -304,36 +366,77 @@ func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target Tr
 	return result, class, err
 }
 
+// Within one ring, sorted and aligned timestamps have distinct owners and
+// the three lists are already in time order. Noncanonical or wider images
+// still need the exact outside-owner conflict check.
+func nativeWindowFitsRing(before, inside, after []Point, retention Retention) bool {
+	step := int64(retention.Step)
+	low, high := int64(math.MaxInt64), int64(0)
+	for _, points := range [...][]Point{before, inside, after} {
+		if len(points) != 0 {
+			low = min(low, points[0].Timestamp)
+			high = max(high, points[len(points)-1].Timestamp)
+		}
+	}
+	if high-low >= step*int64(retention.Count) {
+		return false
+	}
+	for _, points := range [...][]Point{before, after} {
+		previous := int64(-1)
+		for _, p := range points {
+			if p.Timestamp <= previous || p.Timestamp%step != 0 {
+				return false
+			}
+			previous = p.Timestamp
+		}
+	}
+	return true
+}
+
 // Reject a full-retention or mis-scoped record before staging any visible data.
 func (s *Store) validateNativeWindowRecord(ctx context.Context, record TransferMetric, w *NativeWindow) error {
 	if w == nil || record.NativeSkip != nil || record.Version.ID == 0 {
 		return nil
 	}
-	snap, err := s.nativeRecordSnapshot(ctx, record)
+	var leases transferSnapshotLeases
+	defer leases.close()
+	_, err := s.decodeNativeWindowRecord(ctx, record, *w, &leases)
+	return err
+}
+
+func (s *Store) decodeNativeWindowRecord(ctx context.Context, record TransferMetric, w NativeWindow, leases *transferSnapshotLeases) (Snapshot, error) {
+	snap, err := s.nativeRecordSnapshotLeased(ctx, record, leases)
 	if err != nil {
-		return err
+		return Snapshot{}, err
 	}
 	for _, archive := range snap.Archives {
 		for _, p := range archive.Points {
 			if !w.Contains(p.Timestamp) {
-				return fmt.Errorf("native payload point outside window: %w", ErrFormat)
+				return Snapshot{}, fmt.Errorf("native payload point outside window: %w", ErrFormat)
 			}
 		}
 	}
-	return nil
+	return snap, nil
 }
 
 // Charge only the target groups the patch can read, alongside the bounded
 // donor snapshot. Keep the existing worker budget without measuring history.
-func (s *Store) admitNativeWindowPatch(source TransferMetric, target MetricConfig, w NativeWindow) error {
+func (s *Store) admitNativeWindowPatchWithin(source TransferMetric, target MetricConfig, w NativeWindow, limit int64, patch bool) error {
 	n, err := nativeRecordSize(source)
 	if err != nil {
 		return err
 	}
 	memory := 4*n.Bytes + 512*n.PhysicalPoints + (16 << 20)
-	for _, r := range target.Retentions {
-		slots := min(int64(r.Count), (w.Until-w.From+int64(r.Step)-1)/int64(r.Step)+1)
-		memory += ((slots+127)/128 + 1) * 32768
+	if patch {
+		for _, r := range target.Retentions {
+			slots := min(int64(r.Count), (w.Until-w.From+int64(r.Step)-1)/int64(r.Step)+1)
+			memory += ((slots+127)/128 + 1) * 32768
+		}
+	}
+	// A smaller range allowance can be retried by the controller. Preserve
+	// an ordinary worker-budget skip when the stock planner would produce one.
+	if limit > 0 && memory > limit && (!patch || memory <= s.nativeWorkerMemory()) {
+		return fmt.Errorf("native window exceeds %d per-name scratch bytes: %w", limit, ErrTransferLimit)
 	}
 	if memory > s.nativeWorkerMemory() {
 		n.MemoryBytes, n.Reason = memory, "window patch worker memory"

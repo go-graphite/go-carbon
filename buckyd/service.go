@@ -58,8 +58,16 @@ type Config struct {
 	// Zero (the default) or negative disables the debt check: compaction debt
 	// alone is not a throttle signal. Write stalls and L0 close to Pebble's
 	// stop-writes threshold always pause. Reloadable with SIGHUP.
-	TransferMaxCompactionDebt int64  `toml:"transfer-max-compaction-debt"`
-	JWTSecretFile             string `toml:"auth-jwt-secret-file"`
+	TransferMaxCompactionDebt int64 `toml:"transfer-max-compaction-debt"`
+	// Native window publication is scoped to one donor and one exact window.
+	// These startup options are for a bounded receiver canary.
+	NativeWindowCommit     string `toml:"native-window-commit"`
+	NativeWindowSource     string `toml:"native-window-source"`
+	NativeWindowFrom       int64  `toml:"native-window-from"`
+	NativeWindowUntil      int64  `toml:"native-window-until"`
+	NativeWindowMaxRanges  int    `toml:"native-window-max-ranges"`
+	NativeWindowMaxSeconds int    `toml:"native-window-max-seconds"`
+	JWTSecretFile          string `toml:"auth-jwt-secret-file"`
 	// WaitForJWTSecret keeps ingestion running when boot-time secret delivery
 	// is late. Management requests return 503 until the file can be loaded.
 	WaitForJWTSecret bool     `toml:"wait-for-auth-secret"`
@@ -123,6 +131,7 @@ type Service struct {
 	nativeCreating         map[string]time.Time
 	nativeClosing          map[string]*nativeSourceSession
 	nativeSourceStopped    bool
+	nativeWindow           nativeWindowCanary
 
 	config          Config
 	transferSources atomic.Pointer[[]string]
@@ -166,6 +175,9 @@ func New(config Config, metricStore *chunkstore.Store) (*Service, error) {
 		return nil, err
 	}
 	normalizeConfig(&config)
+	if err := configureNativeWindow(&config); err != nil {
+		return nil, err
+	}
 	nodes, err := parseNodes(config.Nodes)
 	if err != nil {
 		return nil, err
@@ -183,6 +195,7 @@ func New(config Config, metricStore *chunkstore.Store) (*Service, error) {
 		return nil, err
 	}
 	s := &Service{proofEpoch: rand.Text(), config: config, store: metricStore, whisperIO: whisperio.New(metricStore), secret: secret, maintenance: make(chan struct{}, config.MaxMaintenanceRequests), nodes: nodes}
+	s.nativeWindow.deadline = time.Now().Add(time.Duration(config.NativeWindowMaxSeconds) * time.Second)
 	s.SetTransferMaxCompactionDebt(config.TransferMaxCompactionDebt)
 	s.SetMaxTransfers(config.MaxTransfers)
 	s.SetTransferSources(config.TransferSources)

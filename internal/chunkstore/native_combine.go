@@ -45,8 +45,9 @@ type nativeCombinePiece struct {
 
 type nativeCombinePrepared struct {
 	nativeCombinePiece
-	Summary SidecarSummary
-	Patch   []RelayoutKV
+	Summary  SidecarSummary
+	Patch    []RelayoutKV
+	Fallback string
 }
 
 func nativeCombineIntentKey(identity string) []byte { return []byte("COMBINE/intent/" + identity) }
@@ -142,17 +143,24 @@ func (s *Store) nativeCombineImport(ctx context.Context, request NativeRange, in
 	if err != nil {
 		return receipt, err
 	}
+	batchNames := nativeCombineBatch
+	if request.Window != nil {
+		batchNames = nativeWindowCombineBatch
+	}
+	pending := make([]int, 0, min(len(intent.Raw), batchNames))
 	for {
-		pending := make([]int, 0, len(intent.Raw))
+		pending = pending[:0]
 		for i, m := range intent.Raw {
 			if m.ID != 0 && pieces[intent.Positions[i]] == nil {
 				pending = append(pending, i)
+				if len(pending) == batchNames {
+					break
+				}
 			}
 		}
 		if len(pending) == 0 {
 			break
 		}
-		pending = pending[:min(len(pending), nativeCombineBatch)]
 		if err := errors.Join(ctx.Err(), s.nativeDiskCheck()); err != nil {
 			return receipt, err
 		}
@@ -368,30 +376,12 @@ func (s *Store) reserveNativeCombineIDs(intent *nativeCombineIntent, count int) 
 }
 
 func (s *Store) stageNativeCombine(ctx context.Context, intent *nativeCombineIntent, input io.Reader) (err error) {
-	stream, err := NewTransferStream(input)
+	request := intent.Request
+	stream, err := s.newNativeCombineStream(input, request)
 	if err != nil {
 		return err
 	}
-	if !SameNativeWindow(stream.Window, intent.Request.Window) {
-		return ErrFormat
-	}
-	stream.metricLimit = nativeMetricBytes
-	request := intent.Request
-	expected := len(request.Names)
-	if request.Candidates != nil {
-		if len(request.Candidates) != (expected+7)/8 {
-			return ErrFormat
-		}
-		expected = 0
-		for i := range request.Names {
-			if nativeBit(request.Candidates, i) {
-				expected++
-			}
-		}
-	}
-	if stream.Count != expected {
-		return errors.New("native combine stream differs from plan range")
-	}
+	expected := stream.Count
 	intent.Raw, intent.Positions, intent.Origins = make([]nativeCombineMetadata, expected), make([]int, expected), make([]nativeCombineOrigin, expected)
 	if expected == 0 {
 		intent.Receipt.Digest, intent.Receipt.Bytes, err = stream.Finish()
@@ -414,51 +404,14 @@ func (s *Store) stageNativeCombine(ctx context.Context, intent *nativeCombineInt
 		return err
 	}
 	defer func() { err = errors.Join(err, tables.close()); _ = s.fs.RemoveAll(tables.directory) }()
-	positions := make(map[string]int, len(request.Names))
-	for i, name := range request.Names {
-		positions[name] = i
-	}
-	seen := make([]bool, len(request.Names))
-	metadataBytes := int64(0)
 	floatCodec := false
 	for i := range expected {
-		record, err := stream.Next()
+		record, position, ready, err := stream.next(&intent.Receipt)
 		if err != nil {
 			return err
 		}
-		metadataBytes += nativeMetadataSize(record.Config)
-		if metadataBytes > nativeRangeMetadataBytes {
-			return ErrTransferLimit
-		}
-
-		position, ok := positions[record.Config.Name]
-		if !ok || seen[position] || record.Version.Name != record.Config.Name || request.Candidates != nil && !nativeBit(request.Candidates, position) {
-			return ErrFormat
-		}
-		for _, skip := range record.WindowSkipped {
-			skip.Ordinal = position
-			intent.Receipt.WindowSkipped = append(intent.Receipt.WindowSkipped, skip)
-		}
-		seen[position], intent.Positions[i] = true, position
-		if record.Version.ID == 0 && record.Version.Generation == 0 && record.Version.Revision == 0 && len(record.Keys) == 0 && len(record.Config.Retentions) == 0 {
-			continue
-		}
-		if record.NativeSkip != nil {
-			if err := validateNativeSkipRecord(record); err != nil {
-				return err
-			}
-			skip := *record.NativeSkip
-			skip.Ordinal = position
-			intent.Receipt.Skipped = append(intent.Receipt.Skipped, skip)
-			continue
-		}
-		if err := s.validateNativeCombineRecord(record); err != nil {
-			var skip *NativeSkip
-			if !errors.As(err, &skip) {
-				return err
-			}
-			skip.Ordinal = position
-			intent.Receipt.Skipped = append(intent.Receipt.Skipped, *skip)
+		intent.Positions[i] = position
+		if !ready {
 			continue
 		}
 		if err := s.validateNativeWindowRecord(ctx, record, request.Window); err != nil {
@@ -563,6 +516,15 @@ func (s *Store) ingestNativeCombineTables(ctx context.Context, intent *nativeCom
 	return nil
 }
 
+// Window fills amortize synced range intent writes across more names.
+const (
+	nativeWindowCombineBatch    = 1024
+	nativeWindowPatchBatchBytes = 64 << 20
+	nativeWindowSSTBatchBytes   = 128 << 20
+)
+
+var errNativeWindowCombineBatchFull = errors.New("native window combine batch full")
+
 func (s *Store) prepareNativeCombine(ctx context.Context, intent *nativeCombineIntent, pending []int) (prepared []nativeCombinePrepared, err error) {
 	first, err := s.reserveNativeCombineIDs(intent, len(pending))
 	if err != nil {
@@ -577,7 +539,26 @@ func (s *Store) prepareNativeCombine(ctx context.Context, intent *nativeCombineI
 	view := s.db.NewSnapshot()
 	defer view.Close()
 	floatCodec := false
+	var retainedPatchBytes, replacementBytes int
 	err = s.prepareNativeCombineRecords(ctx, view, intent, first, pending, func(p nativeCombinePrepared, keys []RelayoutKV) error {
+		if intent.Request.Window != nil {
+			// Bound both the in-memory patches and the total replacement SST
+			// payload staged in this pass. One independently admitted name
+			// can always make progress.
+			patchBytes, keyBytes := 0, 0
+			for _, kv := range p.Patch {
+				patchBytes += len(kv.Key) + len(kv.Value) + 56
+			}
+			for _, kv := range keys {
+				keyBytes += len(kv.Key) + len(kv.Value) + 56
+			}
+			if len(prepared) > 0 && (patchBytes > nativeWindowPatchBatchBytes-retainedPatchBytes ||
+				keyBytes > nativeWindowSSTBatchBytes-replacementBytes) {
+				return errNativeWindowCombineBatchFull
+			}
+			retainedPatchBytes += patchBytes
+			replacementBytes += keyBytes
+		}
 		for _, kv := range keys {
 			floatCodec = floatCodec || p.Meta.Continuation && newFloatGroup(kv.Key, kv.Value)
 			if err := tables.add(ctx, Metadata(p.Meta), kv); err != nil {
@@ -587,7 +568,7 @@ func (s *Store) prepareNativeCombine(ctx context.Context, intent *nativeCombineI
 		prepared = append(prepared, p)
 		return nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, errNativeWindowCombineBatchFull) {
 		return nil, err
 	}
 	if err := s.ingestNativeCombineTables(ctx, intent, tables, floatCodec, buildBegan); err != nil {

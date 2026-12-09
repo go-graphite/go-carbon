@@ -236,6 +236,10 @@ type ContinuationNativeMemory interface {
 }
 
 func (s *Store) admitNativeCombineRecords(source, target TransferMetric, materialize bool) error {
+	return s.admitNativeCombineRecordsWithin(source, target, materialize, 0)
+}
+
+func (s *Store) admitNativeCombineRecordsWithin(source, target TransferMetric, materialize bool, limit int64) error {
 	a, err := nativeRecordSize(source)
 	if err != nil {
 		return err
@@ -250,7 +254,7 @@ func (s *Store) admitNativeCombineRecords(source, target TransferMetric, materia
 	} else if source.Continuation {
 		codec, ok := s.continuation.(ContinuationNativeMemory)
 		if !ok {
-			return s.admitNativeCombineRecords(source, target, true)
+			return s.admitNativeCombineRecordsWithin(source, target, true, limit)
 		}
 		scratch, err := codec.NativeCombineMemory(source, target)
 		if err != nil {
@@ -263,6 +267,9 @@ func (s *Store) admitNativeCombineRecords(source, target TransferMetric, materia
 		a.PhysicalPoints += b.PhysicalPoints
 		a.MemoryBytes, a.Reason = memory, "worker memory budget"
 		return &a
+	}
+	if limit > 0 && memory > limit {
+		return fmt.Errorf("native window exceeds %d per-name scratch bytes: %w", limit, ErrTransferLimit)
 	}
 	return nil
 }
@@ -303,8 +310,27 @@ func (s *Store) retireNativeCombine(ctx context.Context, old Metadata) error {
 		b = s.db.NewBatch()
 		return s.nativeStep("combine-retire-batch")
 	}
+	if err := s.visitNativeCombineRetirement(ctx, s.db, old, func(key []byte) error {
+		if err := b.Delete(key, nil); err != nil {
+			return err
+		}
+		if b.Len() >= 1<<20 {
+			return flush()
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	return s.nativeStep("combine-name-retired")
+}
+
+// Retirement walks the same old-generation keys for staged and direct fills.
+func (s *Store) visitNativeCombineRetirement(ctx context.Context, reader pebble.Reader, old Metadata, visit func([]byte) error) error {
 	remove := func(prefix []byte) error {
-		it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: prefixEnd(prefix)})
+		it, err := reader.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: prefixEnd(prefix)})
 		if err != nil {
 			return err
 		}
@@ -313,19 +339,14 @@ func (s *Store) retireNativeCombine(ctx context.Context, old Metadata) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := b.Delete(it.Key(), nil); err != nil {
+			if err := visit(it.Key()); err != nil {
 				return err
-			}
-			if b.Len() >= 1<<20 {
-				if err := flush(); err != nil {
-					return err
-				}
 			}
 		}
 		return it.Error()
 	}
 	if old.Continuation {
-		kv := s.newContinuationIO(ctx, s.db, nil, old).withIterator()
+		kv := s.newContinuationIO(ctx, reader, nil, old).withIterator()
 		defer kv.Close()
 		if dropper, ok := s.continuation.(ContinuationDropper); ok {
 			io := &nativeRetireIO{ContinuationIO: kv, remove: func(prefix []byte) error { return remove(kv.key(prefix)) }}
@@ -341,16 +362,10 @@ func (s *Store) retireNativeCombine(ctx context.Context, old Metadata) error {
 	} else if err := remove(chunkPrefix(old.ID, 0)[:9]); err != nil {
 		return err
 	}
-	if err := b.Delete(transferReceiptKey(old), nil); err != nil {
+	if err := visit(transferReceiptKey(old)); err != nil {
 		return err
 	}
-	if err := b.Delete(revisionKey(old), nil); err != nil {
-		return err
-	}
-	if err := flush(); err != nil {
-		return err
-	}
-	return s.nativeStep("combine-name-retired")
+	return visit(revisionKey(old))
 }
 
 type nativeRetireIO struct {

@@ -32,9 +32,10 @@ type nativeSourceSession struct {
 	closeError string
 }
 type nativeExportRequest struct {
-	Window  *chunkstore.NativeWindow `json:",omitempty"`
-	Session string
-	Names   []string
+	Window      *chunkstore.NativeWindow `json:",omitempty"`
+	ClipExpired bool                     `json:",omitempty"`
+	Session     string
+	Names       []string
 }
 type nativePullRequest struct {
 	Range   chunkstore.NativeRange
@@ -119,7 +120,11 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "/v1/native/stats" && r.Method == http.MethodGet {
-		writeNativeJSON(w, s.store.NativeStats())
+		writeNativeJSON(w, struct {
+			chunkstore.NativeStats
+			WindowDirect chunkstore.NativeWindowStats
+			WindowCanary NativeWindowCanaryStatus
+		}{s.store.NativeStats(), s.store.NativeWindowStats(), s.NativeWindowCanaryStatus()})
 		return
 	}
 	if path == "/v1/native/capabilities" && r.Method == http.MethodGet {
@@ -235,7 +240,11 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(nativeMergeHeader, session.source.MergeSession)
 		}
 		out := &nativeResponseWriter{ResponseWriter: w}
-		if err := session.source.WriteWindow(ctx, request.Names, out, request.Window); err != nil {
+		export := session.source.WriteWindow
+		if request.ClipExpired {
+			export = session.source.WriteWindowClipped
+		}
+		if err := export(ctx, request.Names, out, request.Window); err != nil {
 			if out.bytes == 0 {
 				fail(err)
 			} else {
@@ -337,13 +346,7 @@ func (s *Service) native(w http.ResponseWriter, r *http.Request) {
 				names = append(names, name)
 			}
 		}
-		response, err := s.nativeExport(r.Context(), request.Range.Source, request.Session, names, request.Range.Window, request.Range.MergeSession, request.Range.Combine)
-		if err != nil {
-			fail(err)
-			return
-		}
-		defer response.Body.Close()
-		receipt, err := s.store.NativeImport(r.Context(), request.Range, response.Body)
+		receipt, err := s.importNativePull(r.Context(), request, names)
 		if err != nil {
 			fail(err)
 			return
@@ -390,7 +393,7 @@ func (s *Service) nativeExport(ctx context.Context, source, session string, name
 		return nil, err
 	}
 	u.Path = "/v1/native/export"
-	data, err := json.Marshal(nativeExportRequest{Session: session, Names: names, Window: window})
+	data, err := json.Marshal(nativeExportRequest{Session: session, Names: names, Window: window, ClipExpired: combine && window != nil})
 	if err != nil {
 		return nil, err
 	}

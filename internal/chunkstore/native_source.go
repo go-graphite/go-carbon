@@ -108,6 +108,16 @@ func (s *NativeSource) Write(ctx context.Context, names []string, out io.Writer)
 }
 
 func (s *NativeSource) WriteWindow(ctx context.Context, names []string, out io.Writer, window *NativeWindow) error {
+	return s.writeWindow(ctx, names, out, window, false)
+}
+
+// WriteWindowClipped applies the donor's current retention to each archive
+// within the requested window. The stream still describes the original window.
+func (s *NativeSource) WriteWindowClipped(ctx context.Context, names []string, out io.Writer, window *NativeWindow) error {
+	return s.writeWindow(ctx, names, out, window, true)
+}
+
+func (s *NativeSource) writeWindow(ctx context.Context, names []string, out io.Writer, window *NativeWindow, clipExpired bool) error {
 	if err := window.Validate(); err != nil {
 		return err
 	}
@@ -214,6 +224,10 @@ func (s *NativeSource) WriteWindow(ctx context.Context, names []string, out io.W
 			}
 		}
 	}
+	var clipAt int64
+	if clipExpired && window != nil {
+		clipAt = s.store.now().Unix()
+	}
 	s.store.transferExport.requests.Add(1)
 	s.store.transferExport.metrics.Add(uint64(len(names)))
 	return writeTransferStreamWindow(out, len(metas), window, func(i int) (TransferMetric, error) {
@@ -223,7 +237,7 @@ func (s *NativeSource) WriteWindow(ctx context.Context, names []string, out io.W
 		m := metas[i]
 		size := nativeSize(m.MetricConfig)
 		if window != nil && !size.exceedsLimit() {
-			return s.store.nativeWindowTransfer(ctx, s.view, m, *window)
+			return s.store.nativeWindowTransfer(ctx, s.view, m, *window, clipAt)
 		}
 		if err := s.store.visitTransferKeys(ctx, s.view, m, size.add, measure); err != nil {
 			return TransferMetric{}, err

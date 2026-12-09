@@ -20,6 +20,8 @@ type NativeCombineClass struct {
 	MaterializedArchives                               int
 	CopiedBlocks, CombinedBlocks                       int
 	CopiedBytes, CombinedBytes                         uint64
+	WindowCopiedPoints, WindowExpiredPoints            int
+	WindowFallback                                     string
 	StaleEvictedPoints                                 int // Older out-of-window ring owners displaced by a window copy.
 }
 
