@@ -261,6 +261,20 @@ also be overridden with `--resume`. `progress.json` exposes
 elapsed pause seconds once per target, including any active pause, for the current
 invocation. Pause and resume events include cache occupancy when available.
 
+For verification on Linux targets with Prometheus metrics enabled, add
+`--verify-ingest-guard` to protect live TCP ingest when socket receive queues
+grow. The guard samples unread bytes across the target's TCP and pickle
+receivers on the process metrics port every 10 seconds during verification.
+At `--verify-ingest-high-bytes` (16 MiB by default), the scheduler admits
+one verify batch at a time after the in-flight batches finish. At or below
+`--verify-ingest-low-bytes` (4 MiB), each sample restores a quarter of the
+configured streams, rounded up, up to the configured limit. Between thresholds
+the current limit holds. If a valid sample is unavailable, the scheduler uses
+the configured stream count. Copy and fill batches use their usual budgets.
+The guard defaults to off and its three options may be overridden with
+`--resume`. Verify limit changes are logged, and `verify_ingest_held_seconds`
+reports time spent below the configured verify concurrency in this invocation.
+
 Every `storectl` command with a `--state` sends Graphite plaintext to `127.0.0.1:2003`
 by default. Set `STORECTL_GRAPHITE_ADDR=receiver:2003` when the controller
 runs elsewhere. The receiver must accept and route this namespace. No daemon

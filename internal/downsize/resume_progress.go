@@ -107,6 +107,7 @@ func atomicStateJSON(path string, value any) error {
 type progressSnapshot struct {
 	WaitingForTargetHealth   bool                 `json:"waiting_for_target_health"`
 	TargetHealthPauseSeconds float64              `json:"target_health_pause_seconds"`
+	VerifyIngestHeldSeconds  float64              `json:"verify_ingest_held_seconds,omitempty"`
 	LegacyAdopted            int64                `json:"legacy_observation_adopted"`
 	LegacyReverified         int64                `json:"legacy_observation_reverified"`
 	AmbiguousReceiptNames    int64                `json:"ambiguous_receipt_names"`

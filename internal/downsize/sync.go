@@ -92,6 +92,7 @@ type syncOptions struct {
 	noReleaseProofs  bool
 	restartWindow    bool // known restart: prior history is already proven
 	verifyStreams    int
+	verifyIngest     *verifyIngestGuard
 	policy           *effectiveSyncPolicy
 	namesHash        string
 	namesFile        string
@@ -507,6 +508,7 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 			snap.WaitingForStore = live.waiting.Load() > 0
 			snap.WaitingForTargetHealth, snap.TargetHealthPauseSeconds = live.health.snapshot()
 		}
+		snap.VerifyIngestHeldSeconds = o.verifyIngest.heldSeconds()
 		snap.Quarantined, snap.PolicySkipped = o.issues.counts()
 		snap.Effective = o.policy
 		phase, round := parseSyncPhase(snap.Phase, snap.Round)
@@ -1393,6 +1395,8 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 	jobs := make(chan job)
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	ingest := s.o.verifyIngest
+	defer ingest.start(ctx, s.o.verifyConcurrency())()
 	var wg sync.WaitGroup
 	verified := 0
 	for range s.o.verifyConcurrency() {
@@ -1446,6 +1450,7 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 				}
 				if err != nil {
 					cancel(err)
+					ingest.release()
 					continue
 				}
 				collect(row)
@@ -1455,6 +1460,7 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 				if len(row.Holes) > 0 {
 					event("sync_holes", map[string]any{"round": round, "first": row.First, "last": row.Last, "names": len(jb.names), "holes": len(row.Holes)})
 				}
+				ingest.release()
 			}
 		}()
 	}
@@ -1513,9 +1519,7 @@ feed:
 			resumed += len(chunk.names)
 			continue
 		}
-		select {
-		case jobs <- chunk:
-		case <-ctx.Done():
+		if err := dispatchVerifyBatch(ctx, ingest, jobs, chunk); err != nil {
 			break feed
 		}
 	}
@@ -1650,6 +1654,9 @@ func (s *syncer) summary(err error) {
 	}
 	if live, ok := s.b.(*syncLiveBackend); ok {
 		_, fields["target_health_pause_seconds"] = live.health.snapshot()
+	}
+	if s.o.verifyIngest != nil {
+		fields["verify_ingest_held_seconds"] = s.o.verifyIngest.heldSeconds()
 	}
 	fields["quarantined"], fields["policy_skipped"] = s.o.issues.counts()
 	if err != nil {

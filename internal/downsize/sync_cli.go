@@ -40,6 +40,7 @@ type effectiveSyncPolicy struct {
 
 type syncCommand struct {
 	health         targetHealthOptions
+	verifyIngest   verifyIngestOptions
 	freshReason    string
 	ready          syncReadyOptions
 	sync           syncOptions
@@ -70,6 +71,9 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	flags.BoolVar(&c.health.enabled, "target-health", true, "pause new sync batches while the target ingest cache is overloaded; monitoring failures log and continue")
 	flags.Float64Var(&c.health.high, "target-health-high", 0.75, "pause at or above this fraction of the target cache limit")
 	flags.Float64Var(&c.health.low, "target-health-low", 0.60, "resume below this fraction of the target cache limit")
+	flags.BoolVar(&c.verifyIngest.enabled, "verify-ingest-guard", false, "reduce verify concurrency when the target TCP receive queue fills (at least one stream continues)")
+	flags.Int64Var(&c.verifyIngest.high, "verify-ingest-high-bytes", verifyIngestHighBytes, "reduce verify to one stream at or above this many TCP receive queue bytes")
+	flags.Int64Var(&c.verifyIngest.low, "verify-ingest-low-bytes", verifyIngestLowBytes, "restore verify streams in steps at or below this many TCP receive queue bytes")
 	flags.DurationVar(&c.timeout, "timeout", 0, "overall sync deadline including store restart waits; 0 waits without limit")
 	flags.Int64Var(&c.rate, "rate", 0, "aggregate copied bytes per second, paced between completed batches; 0 unlimited")
 	flags.Float64Var(&c.cacheGuard, "cache-threshold", 0.75, "slow the copy while any source or target write cache is at least this full (0..1), and pause it at 95%; 0 disables")
@@ -88,7 +92,7 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	flags.Var((*originList)(&c.ready.gapSelection), "gapfill-window", "with --ready-block: fill only these gap IDs (repeat or comma-separate); other missing receipts still block READY")
 	flags.StringVar(&c.ready.proofBlock, "ready-block", "", "independent JSON block for exhaustive final READY proof; preserves the original copy scope")
 	flags.BoolVar(&c.ready.proofOnly, "ready-proof-only", false, "with --ready --ready-block: use the READY block for one full-history sync and attestation, including repairs")
-	flags.IntVar(&c.ready.metricsPort, "process-metrics-port", 7007, "metrics port for target cache health and READY process_start_time_seconds on every store")
+	flags.IntVar(&c.ready.metricsPort, "process-metrics-port", 7007, "metrics port for target health, verify ingest protection and READY process_start_time_seconds on every store")
 	flags.Var(&c.ready.period, "period", "FROM:UNTIL block copy/cutover period in Unix seconds")
 	flags.BoolVar(&c.ready.gapsComplete, "gap-ledger-complete", false, "attest that --window includes every known input gap")
 	flags.String("block", "", "generic JSON block file containing target, donors, peers, period, gaps and read-back URL")
@@ -129,6 +133,9 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	}
 	if math.IsNaN(c.health.low) || math.IsNaN(c.health.high) || c.health.low <= 0 || c.health.low >= c.health.high || c.health.high > 1 {
 		return c, errors.New("target health thresholds must satisfy 0 < --target-health-low < --target-health-high <= 1")
+	}
+	if c.verifyIngest.low < 0 || c.verifyIngest.low >= c.verifyIngest.high {
+		return c, errors.New("verify ingest thresholds must satisfy 0 <= --verify-ingest-low-bytes < --verify-ingest-high-bytes")
 	}
 	if c.timeout < 0 {
 		return c, errors.New("--timeout must be nonnegative")
@@ -376,6 +383,9 @@ func SyncMain(ctx context.Context, args []string) error {
 		backend.health = newTargetHealthGate(c.sync.to, c.health.high, c.health.low)
 		c.copy.health = backend.health
 		defer backend.health.monitor(ctx, targetHealthURL(c.sync.to, c.ready.metricsPort), 10*time.Second)()
+	}
+	if c.verifyIngest.enabled {
+		c.sync.verifyIngest = newVerifyIngestGuard(c.sync.to, c.ready.metricsPort, c.verifyIngest)
 	}
 	defer backend.client.CloseIdleConnections()
 	defer backend.m.client.CloseIdleConnections()
