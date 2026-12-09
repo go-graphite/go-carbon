@@ -21,6 +21,7 @@ import (
 // observation. Recovery is a subtask of the saved phase, never a phase rewind.
 func (s *syncer) replayVerifyRound(ctx context.Context, round int, set syncNameSource) (outHoles []syncHole, outUnindexed []string, outSkipped []syncSkip, retErr error) {
 	defer set.close()
+	requireStable := s.readySkipScope(round) != nil
 	var rows []syncRow
 	ownedScope := false
 	type recoveredName struct {
@@ -131,7 +132,13 @@ func (s *syncer) replayVerifyRound(ctx context.Context, round int, set syncNameS
 				}
 				workCtx := redoBatchContext(work, jb.names, jb.ids)
 				// Old seals cannot prove membership of this ambiguous set.
-				r, err := s.verifyBatch(workCtx, max(round, s.resume.Round), jb.names)
+				var r syncRow
+				var err error
+				if requireStable {
+					r, err = s.verifyFrontierBatch(workCtx, round, jb.names, jb.ids, syncRow{}, true)
+				} else {
+					r, err = s.verifyBatch(workCtx, max(round, s.resume.Round), jb.names)
+				}
 				for _, n := range jb.names {
 					s.masks.Delete(n)
 				}
