@@ -118,7 +118,7 @@ func TestSyncPolicySkipAloneAllowsReady(t *testing.T) {
 
 func TestSyncIssueLedgerRecovery(t *testing.T) {
 	t.Parallel()
-	state := t.TempDir()
+	state := unsyncedStateDir(t)
 	q, err := openSyncIssues(state)
 	if err != nil {
 		t.Fatal(err)
@@ -152,7 +152,7 @@ func TestSyncIssueLedgerRecovery(t *testing.T) {
 
 func TestSyncWindowSelectionStallIsTerminalOnResume(t *testing.T) {
 	t.Parallel()
-	state := t.TempDir()
+	state := unsyncedStateDir(t)
 	q, err := openSyncIssues(state)
 	if err != nil {
 		t.Fatal(err)

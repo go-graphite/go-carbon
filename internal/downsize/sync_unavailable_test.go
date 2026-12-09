@@ -89,7 +89,7 @@ func TestSyncOverallTimeoutDuringRestart(t *testing.T) {
 	var calls atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); http.Error(w, "store starting", 503) }))
 	defer server.Close()
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	secret := filepath.Join(dir, "secret")
 	if err := os.WriteFile(secret, []byte("test-secret"), 0600); err != nil {
 		t.Fatal(err)

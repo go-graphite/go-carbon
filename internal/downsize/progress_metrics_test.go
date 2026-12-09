@@ -127,7 +127,7 @@ func TestProgressMetricsTokens(t *testing.T) {
 }
 
 func TestProgressMetricsUsesProgressFileSnapshot(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "progress.json")
+	path := filepath.Join(unsyncedStateDir(t), "progress.json")
 	var observed progressSnapshot
 	outputMu.Lock()
 	progressObserver = func(gotPath string, p progressSnapshot) {
@@ -165,7 +165,7 @@ func TestProgressMetricsUsesProgressFileSnapshot(t *testing.T) {
 }
 
 func TestProgressMetricsSourceBatchPreservesControllerPhase(t *testing.T) {
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	j, err := openSyncJournal(filepath.Join(dir, "sync.jsonl"), "phase")
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestProgressMetricsSourceBatchPreservesControllerPhase(t *testing.T) {
 // previous client, even though its journal has grown and concurrency changes.
 func TestProgressMetricsLegacyResumeKeepsIdentity(t *testing.T) {
 	f, src, dst := newFakeCopy(t, []string{"a", "b", "c"})
-	state := filepath.Join(t.TempDir(), "copy.jsonl")
+	state := filepath.Join(unsyncedStateDir(t), "copy.jsonl")
 	fixture, err := os.ReadFile("testdata/legacy-copy.jsonl")
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +266,7 @@ func TestProgressMetricsLegacyResumeKeepsIdentity(t *testing.T) {
 }
 
 func TestProgressMetricsStateIdentityAndParentTransition(t *testing.T) {
-	state := filepath.Join(t.TempDir(), "state")
+	state := filepath.Join(unsyncedStateDir(t), "state")
 	prefix, canonical := progressMetricIdentity("runner", []string{"sync", "--state", state})
 	for _, args := range [][]string{
 		{"sync", "--state=" + filepath.Join(filepath.Dir(state), ".", "state")},
@@ -408,7 +408,7 @@ func TestProgressMetricsETAPhaseSwitch(t *testing.T) {
 }
 
 func TestProgressMetricsReadyObserved(t *testing.T) {
-	state := t.TempDir()
+	state := unsyncedStateDir(t)
 	if err := atomicStateJSON(filepath.Join(state, "progress.json"), progressSnapshot{Phase: "verify round 1"}); err != nil {
 		t.Fatal(err)
 	}

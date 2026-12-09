@@ -189,6 +189,9 @@ func replacementHandoff(t *testing.T, mixed bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if mixed {
+		registerUnsyncedStateDir(t, root)
+	}
 	stage := filepath.Join(root, "clone")
 	wo := workerOptions{Directory: stage, Target: "new", ControlEnv: "RESIZE_TEST_CONTROL", LocalLab: true}
 	workerOne, err := newWorker(wo)

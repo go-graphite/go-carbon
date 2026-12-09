@@ -19,7 +19,7 @@ func TestWindowRetryReconcilesCompletedCopyReceipts(t *testing.T) {
 				b.put(syncD1, name, syncTestSchema)
 			}
 			b.put(syncT, "completed", syncTestSchema)
-			state := t.TempDir()
+			state := unsyncedStateDir(t)
 			path := filepath.Join(state, "sync.jsonl")
 			j, err := openSyncJournal(path, "receipt-retry")
 			if err != nil {

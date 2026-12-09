@@ -64,7 +64,7 @@ func TestRestartWindowProofBoundsAndEmptyNames(t *testing.T) {
 					delete(f.store(syncT).points["active"][60], w.From)
 				}
 				b := &restartWindowWatch{fakeSync: f, window: w}
-				o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: t.TempDir(), batch: 10, streams: 1, maxRounds: 1, windows: syncRanges{w}, restartWindow: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+				o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: unsyncedStateDir(t), batch: 10, streams: 1, maxRounds: 1, windows: syncRanges{w}, restartWindow: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 				err := runSync(context.Background(), o, b)
 				if errors.Is(err, ErrSyncResidual) != hole || err != nil && !errors.Is(err, ErrSyncResidual) {
 					t.Fatalf("hole=%v verdict: %v", hole, err)
@@ -117,7 +117,7 @@ func TestRestartWindowChecksHolderCreatedAfterDiscovery(t *testing.T) {
 		f.store(host).points["inactive"] = map[int64]map[int64]float64{60: {}}
 	}
 	b := &restartNewHolder{fakeSync: f, window: w}
-	o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: t.TempDir(), batch: 10, streams: 1, noCopy: true, windows: syncRanges{w}, restartWindow: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: unsyncedStateDir(t), batch: 10, streams: 1, noCopy: true, windows: syncRanges{w}, restartWindow: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	if err := runSync(context.Background(), o, b); !errors.Is(err, ErrSyncResidual) {
 		t.Fatalf("new donor hole was missed: %v", err)
 	}

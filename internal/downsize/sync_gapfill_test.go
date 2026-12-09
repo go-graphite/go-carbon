@@ -214,7 +214,7 @@ func TestGapfillSamplesAllRetentionsAndResume(t *testing.T) {
 
 func TestGapfillDistinctSampleCandidates(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "union.tsv")
+	path := filepath.Join(unsyncedStateDir(t), "union.tsv")
 	var lines strings.Builder
 	for i := range 110 {
 		name := fmt.Sprintf("m%03d", i)
@@ -349,7 +349,7 @@ func TestGapfillNativePointBitsAndResume(t *testing.T) {
 	defer donor.Close()
 	survivor := httptest.NewServer(nativeControllerService(t, target))
 	defer survivor.Close()
-	o := syncOptions{state: t.TempDir(), to: survivor.URL, from: []string{donor.URL}, batch: 1, streams: 1,
+	o := syncOptions{state: unsyncedStateDir(t), to: survivor.URL, from: []string{donor.URL}, batch: 1, streams: 1,
 		windows: syncRanges{{Name: "gap", From: testMetricNow - 10, Until: testMetricNow}}, now: func() time.Time { return time.Unix(testMetricNow, 0) }}
 	j, err := openSyncJournal(filepath.Join(o.state, "sync.jsonl"), mustGapfillSyncIdentity(o), syncCheckpointOptions(o))
 	if err != nil {

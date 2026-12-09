@@ -100,7 +100,7 @@ func TestSyncWindowSelectionCapacityDifferential(t *testing.T) {
 				addPoints(t, target, "negative", 99) // existing target values must win
 				server := httptest.NewServer(nativeControllerService(t, target))
 				defer server.Close()
-				res, err := client.CopyWindow(ctx, donor.URL, server.URL, names, filepath.Join(t.TempDir(), "copy.jsonl"), windows)
+				res, err := client.CopyWindow(ctx, donor.URL, server.URL, names, filepath.Join(unsyncedStateDir(t), "copy.jsonl"), windows)
 				if err != nil || res.Copied != len(names) || len(res.Failed) != 0 {
 					t.Fatal(res, err)
 				}

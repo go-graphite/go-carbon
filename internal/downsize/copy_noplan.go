@@ -907,7 +907,7 @@ func (j *copyJournal) appendRows(rows []copyRow) error {
 	if _, err := j.file.Write(data); err != nil {
 		return err
 	}
-	if err := j.file.Sync(); err != nil {
+	if err := syncStateFile(j.file); err != nil {
 		return err
 	}
 	for _, row := range rows {

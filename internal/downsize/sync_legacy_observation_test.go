@@ -39,7 +39,7 @@ func TestSyncLegacyObservationSelectiveAdoption(t *testing.T) {
 	for _, change := range []string{"none", "target_write", "expiry", "delete", "donor", "gap", "gap_checkpoint", "outside_gap", "older_event"} {
 		t.Run(change, func(t *testing.T) {
 			t.Parallel()
-			f, o := newRedoHarness(t)
+			f, o := newRedoHarness(t, unsyncedStateDir(t))
 			o.noCopy = true
 			f.unsupported = true
 			ctx, cancel := context.WithCancel(context.Background())
@@ -145,7 +145,7 @@ func TestSyncLegacyObservationSelectiveAdoption(t *testing.T) {
 
 func TestSyncAdoptedLegacyWritesAndDonorChanges(t *testing.T) {
 	t.Parallel()
-	f, o := newRedoHarness(t)
+	f, o := newRedoHarness(t, unsyncedStateDir(t))
 	o.noCopy = true
 	f.unsupported = true
 	b := &legacyExpiryFixture{redoHarness: f}

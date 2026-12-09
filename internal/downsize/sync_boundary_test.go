@@ -198,7 +198,7 @@ func TestSyncClosedSparseBoundaryRepair(t *testing.T) {
 				targetHandler.ServeHTTP(w, r)
 			}))
 			defer survivor.Close()
-			path := filepath.Join(t.TempDir(), "copy")
+			path := filepath.Join(unsyncedStateDir(t), "copy")
 			for attempt := range 2 {
 				before := [3]int64{exports.Load(), imports.Load(), verifies.Load()}
 				res, err := newSyncLiveBackend(syncLiveOptions{}).CopyWindow(ctx, donor.URL, survivor.URL, []string{"sparse"}, path, syncRanges{{From: base, Until: base + 20}})

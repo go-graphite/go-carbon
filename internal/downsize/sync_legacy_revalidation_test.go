@@ -21,7 +21,7 @@ func (f *legacyRevalidationFixture) WindowProofs(ctx context.Context, host strin
 // then receives a modern seal for future resumes.
 func TestSyncLegacyAdoptionSealsOnceAcrossStoreRestart(t *testing.T) {
 	t.Parallel()
-	f, o := newRedoHarness(t)
+	f, o := newRedoHarness(t, unsyncedStateDir(t))
 	o.noCopy = true
 	delete(f.store(syncT).points["metric.00"][3600], syncTestNow-7200)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -113,7 +113,7 @@ func TestLegacyRevalidationProgressIsDurableAndSeparate(t *testing.T) {
 // One unknown holder must not reopen an unrelated completed hole observation.
 func TestSyncMixedKnownAndUnknownHoleProofs(t *testing.T) {
 	t.Parallel()
-	f, o := newRedoHarness(t)
+	f, o := newRedoHarness(t, unsyncedStateDir(t))
 	o.noCopy = true
 	f.unknown["metric.01"] = true
 	delete(f.store(syncT).points["metric.00"][3600], syncTestNow-7200)

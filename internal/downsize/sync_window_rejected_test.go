@@ -64,10 +64,10 @@ func TestSyncWindowRejectedBatchResume(t *testing.T) {
 			if status == http.StatusConflict {
 				good = slices.Delete(good, 2, 3)
 			}
-			if res, err := backend.CopyWindow(ctx, donor.URL, reference.URL, good, filepath.Join(t.TempDir(), "oracle"), windows); err != nil || res.Copied != len(good) {
+			if res, err := backend.CopyWindow(ctx, donor.URL, reference.URL, good, filepath.Join(unsyncedStateDir(t), "oracle"), windows); err != nil || res.Copied != len(good) {
 				t.Fatal(res, err)
 			}
-			path := filepath.Join(t.TempDir(), "copy")
+			path := filepath.Join(unsyncedStateDir(t), "copy")
 			for run := range 2 {
 				before := accepted.Load()
 				res, err := backend.CopyWindow(ctx, donor.URL, dst.URL, names, path, windows)
@@ -145,7 +145,7 @@ func TestSyncWindowRejectedBatchDoesNotSplitTransportFailure(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := backend.CopyWindow(ctx, donor.URL, dst.URL, []string{"one", "two"}, filepath.Join(t.TempDir(), "copy"), syncRanges{{From: testMetricNow - 10, Until: testMetricNow}})
+		_, err := backend.CopyWindow(ctx, donor.URL, dst.URL, []string{"one", "two"}, filepath.Join(unsyncedStateDir(t), "copy"), syncRanges{{From: testMetricNow - 10, Until: testMetricNow}})
 		done <- err
 	}()
 	for backend.waiting.Load() == 0 && ctx.Err() == nil {

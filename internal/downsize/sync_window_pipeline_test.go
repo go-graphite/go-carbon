@@ -62,7 +62,7 @@ func newPipelineFixture(t *testing.T, streams, names, pageSize int) (*pipelineWi
 			b.store(host).points[name] = map[int64]map[int64]float64{60: {w.From: values[(i+src)%len(values)], w.From + int64(60*(src+1)): float64(i + src + 1)}}
 		}
 	}
-	return b, syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: t.TempDir(), batch: 2, streams: streams, maxRounds: 1, windows: syncRanges{w}, includeShort: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	return b, syncOptions{to: syncT, from: []string{syncD1, syncD2}, state: unsyncedStateDir(t), batch: 2, streams: streams, maxRounds: 1, windows: syncRanges{w}, includeShort: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 }
 
 func TestSyncWindowPipelineDifferentialAndResume(t *testing.T) {

@@ -164,7 +164,7 @@ func TestReadyNoopRepeatedBlock(t *testing.T) {
 		t.Run(fmt.Sprint(except), func(t *testing.T) {
 			t.Parallel()
 			f, o, r := redoReadyFixture(t)
-			block := filepath.Join(t.TempDir(), "block.json")
+			block := filepath.Join(unsyncedStateDir(t), "block.json")
 			data := fmt.Sprintf(`{"target":%q,"donors":[%q,%q],"peers":[%q],"state":%q,"period":{"from":%d,"until":%d},"carbonapi_url":%q,"gap_ledger_complete":true}`, syncT, syncD1, syncD2, syncP, o.state, r.period[0].From, r.period[0].Until, r.carbonAPI)
 			if err := os.WriteFile(block, []byte(data), 0600); err != nil {
 				t.Fatal(err)

@@ -52,7 +52,7 @@ func TestSyncWindowDeferredResume(t *testing.T) {
 				handler.ServeHTTP(w, r)
 			}))
 			defer survivor.Close()
-			path := filepath.Join(t.TempDir(), "copy")
+			path := filepath.Join(unsyncedStateDir(t), "copy")
 			windows := syncRanges{{From: testMetricNow - 10, Until: testMetricNow}}
 			copy := func() (syncCopyResult, error) {
 				return newSyncLiveBackend(syncLiveOptions{}).CopyWindow(ctx, donor.URL, survivor.URL, names, path, windows)
@@ -131,7 +131,7 @@ func TestSyncWindowDeferredBoundaryRemainsResidual(t *testing.T) {
 	defer donor.Close()
 	survivor := httptest.NewServer(nativeControllerService(t, target))
 	defer survivor.Close()
-	path := filepath.Join(t.TempDir(), "copy")
+	path := filepath.Join(unsyncedStateDir(t), "copy")
 	for range 3 {
 		res, err := newSyncLiveBackend(syncLiveOptions{}).CopyWindow(ctx, donor.URL, survivor.URL, []string{"boundary"}, path, syncRanges{{From: base, Until: base + 20}})
 		if err != nil || res.Copied != 0 || len(res.Failed) != 1 || res.Failed[0] != "boundary" {
@@ -196,7 +196,7 @@ func TestSyncWindowArchiveConflictSkipsDeferredPulls(t *testing.T) {
 		_, _ = w.Write(response.Body.Bytes())
 	}))
 	defer survivor.Close()
-	path := filepath.Join(t.TempDir(), "copy")
+	path := filepath.Join(unsyncedStateDir(t), "copy")
 	for run := range 2 {
 		b := newSyncLiveBackend(syncLiveOptions{copyAttempts: 3})
 		b.retryTick = time.Nanosecond

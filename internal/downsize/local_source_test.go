@@ -13,6 +13,7 @@ import (
 
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
+	"github.com/go-graphite/go-carbon/internal/testutil"
 )
 
 func TestLocalSourceCrashAndSharedJournal(t *testing.T) {
@@ -37,7 +38,12 @@ func TestLocalSourceCrashAndSharedJournal(t *testing.T) {
 			}
 			// The source checkpoint and shared controller journal are reopened.
 			// The target stays up across the controller's interrupted request.
-			donor, target := open("donor", vfs.Default), open("target", vfs.NewMem())
+			donorFS := vfs.Default
+			if lost != "verify" {
+				donorFS = testutil.NoSyncFS{FS: donorFS}
+				registerUnsyncedStateDir(t, root)
+			}
+			donor, target := open("donor", donorFS), open("target", vfs.NewMem())
 			config := chunkstore.MetricConfig{Name: "journal.metric", AggregationMethod: chunkstore.Average, Retentions: []chunkstore.Retention{{Step: 1, Count: 3600}}}
 			if _, err := donor.Create(ctx, config); err != nil {
 				t.Fatal(err)

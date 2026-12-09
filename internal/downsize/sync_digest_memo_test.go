@@ -42,7 +42,7 @@ func (f *mixedDigestHarness) SumDigest(ctx context.Context, store string, names 
 // holder is legacy) and from the legacy holder. Those reads must happen once.
 func TestSyncVerifyReusesAbsenceProbeDigests(t *testing.T) {
 	t.Parallel()
-	f, o := newRedoHarness(t)
+	f, o := newRedoHarness(t, unsyncedStateDir(t))
 	o.from = []string{syncD1, syncD2, syncP}
 	o.batch, o.streams = 50, 2
 	// The two finer archives lie wholly inside the stale span, so the absence

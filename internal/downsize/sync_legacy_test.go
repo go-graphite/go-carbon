@@ -18,7 +18,7 @@ func TestSyncAdoptsLegacyJournalAndFills(t *testing.T) {
 	for _, noCopy := range []bool{false, true} {
 		t.Run(map[bool]string{false: "resume", true: "read-only"}[noCopy], func(t *testing.T) {
 			f, src, dst := newFakeCopy(t, []string{"a", "b", "c"})
-			state := filepath.Join(t.TempDir(), "legacy-journal") // Detect files, not just suffixes.
+			state := filepath.Join(unsyncedStateDir(t), "legacy-journal") // Detect files, not just suffixes.
 			fixture, err := os.ReadFile("testdata/legacy-copy.jsonl")
 			if err != nil {
 				t.Fatal(err)
@@ -132,7 +132,7 @@ func TestSyncMissingNamesTransferBeforeCompare(t *testing.T) {
 			t.Error("comparison ran before missing-name transfer")
 		}
 	}
-	o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), streams: 2, batch: 500, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1}, state: unsyncedStateDir(t), streams: 2, batch: 500, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	if err := runSync(context.Background(), o, b); err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestSyncMissingNamesTransferBeforeCompare(t *testing.T) {
 func TestSyncLegacyJournalOptOutAndWindows(t *testing.T) {
 	t.Parallel()
 	_, src, dst := newFakeCopy(t, []string{"a", "b", "c"})
-	state := filepath.Join(t.TempDir(), "copy.jsonl")
+	state := filepath.Join(unsyncedStateDir(t), "copy.jsonl")
 	fixture, err := os.ReadFile("testdata/legacy-copy.jsonl")
 	if err != nil {
 		t.Fatal(err)
@@ -167,7 +167,7 @@ func TestSyncLegacyJournalOptOutAndWindows(t *testing.T) {
 	if _, err := parseSyncCommand(append(args, "--window", "100:200", "--no-full-history")); err == nil {
 		t.Fatal("legacy history journal accepted window-only copy")
 	}
-	dir := filepath.Join(t.TempDir(), "state.jsonl")
+	dir := filepath.Join(unsyncedStateDir(t), "state.jsonl")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}

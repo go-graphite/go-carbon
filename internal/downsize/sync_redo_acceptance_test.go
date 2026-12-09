@@ -98,7 +98,7 @@ func (f *redoHarness) snapshot() map[redoCall]int {
 	}
 	return out
 }
-func newRedoHarness(t *testing.T) (*redoHarness, syncOptions) {
+func newRedoHarness(t *testing.T, state string) (*redoHarness, syncOptions) {
 	t.Helper()
 	p := &proofFixture{fakeSync: newFakeSync(), epoch: "stable", unknown: map[string]bool{}, seen: map[string]bool{}}
 	p.listPageSize = 3
@@ -110,7 +110,7 @@ func newRedoHarness(t *testing.T) (*redoHarness, syncOptions) {
 	delete(p.store(syncT).archives, "metric.05")
 	delete(p.store(syncT).points, "metric.05")
 	f := &redoHarness{proofFixture: p, calls: map[redoCall]int{}}
-	o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), batch: 2, streams: 1, maxRounds: 2, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1}, state: state, batch: 2, streams: 1, maxRounds: 2, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	return f, o
 }
 func redoProgress(t *testing.T, state string) progressSnapshot {
@@ -138,7 +138,7 @@ func TestRedoAcceptanceDurablePhaseBoundaries(t *testing.T) {
 	for _, stage := range []string{"before_discovery", "discovery_committed", "copy_committed", "verify_batch_committed"} {
 		t.Run(stage, func(t *testing.T) {
 			t.Parallel()
-			f, o := newRedoHarness(t)
+			f, o := newRedoHarness(t, t.TempDir())
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			f.cancel = cancel
@@ -179,7 +179,7 @@ func TestRedoAcceptanceDurablePhaseBoundaries(t *testing.T) {
 }
 func TestRedoAcceptanceClientVersionAndBatchBudget(t *testing.T) {
 	t.Parallel()
-	f, o := newRedoHarness(t)
+	f, o := newRedoHarness(t, unsyncedStateDir(t))
 	if err := runSync(context.Background(), o, f); err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestRedoAcceptanceClientVersionAndBatchBudget(t *testing.T) {
 }
 func TestRedoAcceptanceCorruptJournalFailsClosed(t *testing.T) {
 	t.Parallel()
-	f, o := newRedoHarness(t)
+	f, o := newRedoHarness(t, t.TempDir())
 	if err := runSync(context.Background(), o, f); err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,7 @@ func TestRedoAcceptancePendingContracts(t *testing.T) {
 			}
 			switch tc.name {
 			case "kill_mid_batch":
-				f, o := newRedoHarness(t)
+				f, o := newRedoHarness(t, unsyncedStateDir(t))
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				f.cancel = cancel
@@ -261,7 +261,7 @@ func TestRedoAcceptancePendingContracts(t *testing.T) {
 				}
 				assertNoRedoCalls(t, before, f.snapshot())
 			case "all_mutation_state_missing":
-				f, o := newRedoHarness(t)
+				f, o := newRedoHarness(t, unsyncedStateDir(t))
 				if err := runSync(context.Background(), o, f); err != nil {
 					t.Fatal(err)
 				}

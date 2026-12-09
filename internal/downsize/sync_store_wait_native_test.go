@@ -60,7 +60,7 @@ func TestSyncWindowUnavailableSplitDoesNotBlockSiblings(t *testing.T) {
 	b.retryTick = time.Microsecond
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	path := filepath.Join(t.TempDir(), "copy")
+	path := filepath.Join(unsyncedStateDir(t), "copy")
 	windows := syncRanges{{From: testMetricNow - 20, Until: testMetricNow}}
 	for range 2 {
 		result, err := b.CopyWindow(ctx, donor.URL, receiver.URL, names, path, windows)
@@ -133,7 +133,7 @@ func TestSyncWindowUnavailableWindowDoesNotBlockOtherWindow(t *testing.T) {
 	b.retryTick = time.Microsecond
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	path := filepath.Join(t.TempDir(), "copy")
+	path := filepath.Join(unsyncedStateDir(t), "copy")
 	for range 2 {
 		result, err := b.CopyWindow(ctx, donor.URL, receiver.URL, []string{"window.metric"}, path, windows)
 		if err != nil || result.Copied != 1 {

@@ -260,7 +260,7 @@ func threeSources(t *testing.T) (*fakeSync, syncOptions, []int64) {
 	f.put(syncP, "a.clean", syncTestSchema)
 	f.put(syncP, "c.peerhole", syncTestSchema)
 	f.put(syncP, "e.peeronly", syncTestSchema)
-	o := syncOptions{to: syncT, from: []string{syncD1, syncD2, syncP}, state: t.TempDir(), streams: 2, batch: 2, maxRounds: 4,
+	o := syncOptions{to: syncT, from: []string{syncD1, syncD2, syncP}, state: unsyncedStateDir(t), streams: 2, batch: 2, maxRounds: 4,
 		now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	return f, o, []int64{hole1, hole2, hourHole}
 }
@@ -505,7 +505,7 @@ func TestSyncShortRetentionRecovery(t *testing.T) {
 			f.put(syncD1, "missing", schema)
 			// Copying a peer must preserve a finite target value.
 			f.store(syncT).points["existing"][60][hole-60] = 12345
-			o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), streams: 2, batch: 2, maxRounds: 4,
+			o := syncOptions{to: syncT, from: []string{syncD1}, state: unsyncedStateDir(t), streams: 2, batch: 2, maxRounds: 4,
 				includeShort: include, windows: syncRanges{{Name: "gap", From: hole - 120, Until: hole + 120}},
 				now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 			if err := runSync(context.Background(), o, f); err != nil {
@@ -521,7 +521,7 @@ func TestSyncShortRetentionRecovery(t *testing.T) {
 			}
 			if include {
 				f.copies = nil
-				o.state = t.TempDir()
+				o.state = unsyncedStateDir(t)
 				if err := runSync(context.Background(), o, f); err != nil {
 					t.Fatal(err)
 				}

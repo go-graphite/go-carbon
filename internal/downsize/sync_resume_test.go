@@ -112,7 +112,7 @@ func TestSyncResumeLegacyUpgradeAndRejectsWrongArgv(t *testing.T) {
 
 func TestSyncResumeRetainsRingAndNamesWithoutOriginalFiles(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := unsyncedStateDir(t)
 	ring, names, state := filepath.Join(root, "ring.json"), filepath.Join(root, "names"), filepath.Join(root, "state")
 	if err := os.WriteFile(ring, []byte(`{"hash":"jump_fnv1a","nodes":[{"id":"target","node":"target","endpoint":"`+syncT+`"}]}`), 0600); err != nil {
 		t.Fatal(err)
@@ -225,7 +225,7 @@ func TestSyncResumeAcceptsBatchCaps(t *testing.T) {
 
 func TestSyncResumeAcceptsOriginalWindowBlockFlags(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	block, state := filepath.Join(dir, "block.json"), filepath.Join(dir, "state")
 	b := syncBlock{
 		Target: syncT, Donors: []string{syncD1, syncD2}, State: state,

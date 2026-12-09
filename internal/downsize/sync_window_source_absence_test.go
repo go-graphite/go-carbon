@@ -64,7 +64,7 @@ func TestSyncWindowRetrySourceAbsentWithUnrelatedPeerHistory(t *testing.T) {
 			w := syncRange{From: syncTestNow - 600, Until: syncTestNow - 120}
 			b.store(syncD2).archives["old.metric"] = []syncArchive{{Step: 60, Points: 10000}}
 			b.store(syncD2).points["old.metric"] = map[int64]map[int64]float64{60: {w.From - 86400: 42}}
-			path := t.TempDir()
+			path := unsyncedStateDir(t)
 			j, err := openSyncJournal(filepath.Join(path, "sync.jsonl"), "source-absent")
 			if err != nil {
 				t.Fatal(err)

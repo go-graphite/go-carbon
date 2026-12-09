@@ -56,7 +56,7 @@ func TestSyncLegacyResumeParallelAndStuckRead(t *testing.T) {
 		for _, verifyStreams := range []int{0, 2} {
 			t.Run(fmt.Sprintf("round%d/verify%d", round, verifyStreams), func(t *testing.T) {
 				t.Parallel()
-				s, j := phaseResumeFixture(t)
+				s, j := phaseResumeFixture(t, unsyncedStateDir(t))
 				s.o.streams, s.o.verifyStreams, s.o.batch = 3, verifyStreams, 1
 				s.o.rescanAll, s.o.maxRounds = false, 0
 				b := &resumeParallelBackend{fakeSync: newFakeSync(), budget: int64(s.o.verifyConcurrency()), gate: make(chan struct{})}
@@ -185,7 +185,7 @@ func (b *deadlineMetadataBackend) Info(ctx context.Context, store string, names 
 
 func TestSyncFinishFirstMetadataTimeoutResidual(t *testing.T) {
 	t.Parallel()
-	s, _ := phaseResumeFixture(t)
+	s, _ := phaseResumeFixture(t, unsyncedStateDir(t))
 	s.o.streams, s.o.batch = 3, 1
 	s.o.rescanAll = false
 	f := &proofFixture{fakeSync: newFakeSync(), epoch: "one", unknown: map[string]bool{}, seen: map[string]bool{}}

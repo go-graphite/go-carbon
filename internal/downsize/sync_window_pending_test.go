@@ -93,7 +93,7 @@ func TestSyncWindowRetriesDeferredWithinCall(t *testing.T) {
 			}
 			finish := b.beginWindowCopy()
 			defer finish()
-			path := filepath.Join(t.TempDir(), "copy")
+			path := filepath.Join(unsyncedStateDir(t), "copy")
 			windows := syncRanges{{From: testMetricNow - 10, Until: testMetricNow}}
 			result, err := b.CopyWindow(ctx, donor.URL, dst.URL, names, path, windows)
 			if err != nil {

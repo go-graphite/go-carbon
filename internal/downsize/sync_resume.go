@@ -260,7 +260,7 @@ func atomicSyncConfigFrom(path string, data io.Reader) error {
 	}
 	defer os.Remove(f.Name())
 	if _, err = io.Copy(f, data); err == nil {
-		err = f.Sync()
+		err = syncStateFile(f)
 	}
 	closeErr := f.Close()
 	if err != nil {
@@ -277,7 +277,7 @@ func atomicSyncConfigFrom(path string, data io.Reader) error {
 		return err
 	}
 	defer dir.Close()
-	return dir.Sync()
+	return syncStateFile(dir)
 }
 
 // Check legacy argv against its durable scope before adopting it as config.

@@ -53,7 +53,7 @@ func TestWindowEvidenceRetry(t *testing.T) {
 				b.pendingPolls = 2
 			}
 			b.transient = mode == "transient"
-			state := t.TempDir()
+			state := unsyncedStateDir(t)
 			j, err := openSyncJournal(filepath.Join(state, "sync.jsonl"), "window-evidence")
 			if err != nil {
 				t.Fatal(err)
@@ -111,7 +111,7 @@ func TestWindowTerminalReResolution(t *testing.T) {
 		t.Run(map[bool]string{false: "default fails", true: "explicit retry"}[allow], func(t *testing.T) {
 			f := newFakeSync()
 			f.put(syncD1, "pending", syncTestSchema)
-			state := t.TempDir()
+			state := unsyncedStateDir(t)
 			j, err := openSyncJournal(filepath.Join(state, "sync.jsonl"), "terminal-retry")
 			if err != nil {
 				t.Fatal(err)
@@ -165,7 +165,7 @@ func TestWindowRetryLivePendingPositiveCopiesCommittedBits(t *testing.T) {
 	defer donor.Close()
 	dst := httptest.NewServer(nativeControllerService(t, target))
 	defer dst.Close()
-	state := t.TempDir()
+	state := unsyncedStateDir(t)
 	j, err := openSyncJournal(filepath.Join(state, "sync.jsonl"), "live-positive")
 	if err != nil {
 		t.Fatal(err)
@@ -214,7 +214,7 @@ func TestWindowSelectionWaitLoadedDonor(t *testing.T) {
 	f.put(syncD1, "pending", syncTestSchema)
 	now := time.Unix(syncTestNow, 0)
 	b := &loadedWindowDonor{fakeSync: f, now: &now}
-	state := t.TempDir()
+	state := unsyncedStateDir(t)
 	j, err := openSyncJournal(filepath.Join(state, "sync.jsonl"), "loaded-donor")
 	if err != nil {
 		t.Fatal(err)

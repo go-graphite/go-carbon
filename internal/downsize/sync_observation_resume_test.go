@@ -11,7 +11,7 @@ import (
 // later batches finish must retain both the observation and the repair intent.
 func TestSyncInterruptedObservationWithHolesResumes(t *testing.T) {
 	t.Parallel()
-	f, o := newRedoHarness(t)
+	f, o := newRedoHarness(t, unsyncedStateDir(t))
 	o.noCopy = true
 	delete(f.store(syncT).points["metric.00"][3600], syncTestNow-7200)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -45,7 +45,7 @@ func TestSyncObservationResumeInvalidation(t *testing.T) {
 	for _, change := range []string{"none", "epoch", "target_write", "donor_write", "unknown", "legacy"} {
 		t.Run(change, func(t *testing.T) {
 			t.Parallel()
-			f, o := newRedoHarness(t)
+			f, o := newRedoHarness(t, unsyncedStateDir(t))
 			o.noCopy = true
 			delete(f.store(syncT).points["metric.00"][3600], syncTestNow-7200)
 			ctx, cancel := context.WithCancel(context.Background())

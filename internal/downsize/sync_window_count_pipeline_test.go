@@ -71,7 +71,7 @@ func TestSyncWindowCountsPipelineAndResume(t *testing.T) {
 	}))
 	defer dst.Close()
 	b := newSyncLiveBackend(syncLiveOptions{copyStreams: 1})
-	state := t.TempDir()
+	state := unsyncedStateDir(t)
 	for range 2 {
 		stop := b.beginWindowCopy()
 		res, err := b.CopyWindow(context.Background(), donor.URL, dst.URL, names, state+"/copy", syncRanges{{From: testMetricNow - 10, Until: testMetricNow}})
@@ -93,7 +93,7 @@ func TestWindowRangeCountsLegacyTotals(t *testing.T) {
 	t.Parallel()
 	for _, complete := range []bool{false, true} {
 		t.Run(fmt.Sprint(complete), func(t *testing.T) {
-			state := t.TempDir()
+			state := unsyncedStateDir(t)
 			path := state + "/copy.window-points.json"
 			before, after := int64(10), int64(17)
 			c := windowPointCount{Before: &before}
@@ -131,7 +131,7 @@ func TestWindowRangeCountsAmbiguousReceipt(t *testing.T) {
 	}))
 	defer dst.Close()
 	b := newSyncLiveBackend(syncLiveOptions{})
-	state := t.TempDir()
+	state := unsyncedStateDir(t)
 	path := state + "/range.window-points.json"
 	window := syncRange{From: testMetricNow - 10, Until: testMetricNow}
 	measurement, err := b.beginWindowRangeCount(context.Background(), dst.URL, []string{"metric"}, window, path, true, "source")

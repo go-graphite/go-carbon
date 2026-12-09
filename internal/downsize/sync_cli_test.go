@@ -19,7 +19,7 @@ import (
 
 func syncCLIArgs(t *testing.T, extra ...string) []string {
 	t.Helper()
-	return append([]string{"--source", syncD1, "--to", syncT, "--state", filepath.Join(t.TempDir(), "state")}, extra...)
+	return append([]string{"--source", syncD1, "--to", syncT, "--state", filepath.Join(unsyncedStateDir(t), "state")}, extra...)
 }
 
 func TestSyncCommandModesAndFlags(t *testing.T) {
@@ -74,7 +74,7 @@ func TestSyncCommandModesAndFlags(t *testing.T) {
 
 func TestSyncSourceAliasAndNamesFormat(t *testing.T) {
 	t.Parallel()
-	state := filepath.Join(t.TempDir(), "state")
+	state := filepath.Join(unsyncedStateDir(t), "state")
 	canonical := []string{"--source", syncD1 + "," + syncD2, "--to", syncT, "--state", state}
 	compat := []string{"--from", syncD1, "--source", syncD2, "--to", syncT, "--state", state}
 	a, err := parseSyncCommand(canonical)
@@ -138,7 +138,7 @@ func TestSyncRepeatedWindowsDifferential(t *testing.T) {
 	combined, separate := makeBackend(), makeBackend()
 	base := syncOptions{to: syncT, from: []string{syncD1}, batch: 5, streams: 4, maxRounds: 3, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	o := base
-	o.state = t.TempDir()
+	o.state = unsyncedStateDir(t)
 	o.windows = windows
 	if err := runSync(context.Background(), o, combined); err != nil {
 		t.Fatal(err)
@@ -152,7 +152,7 @@ func TestSyncRepeatedWindowsDifferential(t *testing.T) {
 	}
 	for _, w := range windows {
 		o := base
-		o.state = t.TempDir()
+		o.state = unsyncedStateDir(t)
 		o.windows = syncRanges{w}
 		if err := runSync(context.Background(), o, separate); err != nil {
 			t.Fatal(err)
@@ -191,7 +191,7 @@ func TestSyncNamesDiscoveryStreamingAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), namesFile: file, namesHash: hash, batch: 2, streams: 2, maxRounds: 2, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1}, state: unsyncedStateDir(t), namesFile: file, namesHash: hash, batch: 2, streams: 2, maxRounds: 2, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	if err := runSync(context.Background(), o, b); err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestSyncEndToEndAndLegacyTransition(t *testing.T) {
 	defer target.Close()
 	for _, legacy := range []bool{false, true} {
 		t.Run(fmt.Sprint(legacy), func(t *testing.T) {
-			state := filepath.Join(t.TempDir(), "state")
+			state := filepath.Join(unsyncedStateDir(t), "state")
 			if legacy {
 				state += ".jsonl"
 				o := copyTestOptions(t, source.URL, target.URL)
@@ -330,7 +330,7 @@ func TestSyncOptOuts(t *testing.T) {
 	// Copy-only orchestration must not call verification endpoints.
 	f := newFakeSync()
 	f.put(syncD1, "a", syncTestSchema)
-	o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), streams: 2, batch: 2, maxRounds: 4, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1}, state: unsyncedStateDir(t), streams: 2, batch: 2, maxRounds: 4, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	o.noVerify = true
 	if err := runSync(context.Background(), o, f); err != nil {
 		t.Fatal(err)
@@ -344,7 +344,7 @@ func TestSyncNoCopyMissingIsResidual(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()
 	f.put(syncD1, "missing", syncTestSchema)
-	o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), streams: 2, batch: 2, maxRounds: 4, noCopy: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1}, state: unsyncedStateDir(t), streams: 2, batch: 2, maxRounds: 4, noCopy: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	if err := runSync(context.Background(), o, f); !errors.Is(err, ErrSyncResidual) {
 		t.Fatalf("missing copy must remain residual: %v", err)
 	}

@@ -123,7 +123,7 @@ func seedReadyRecoveryCatalog(ctx context.Context, original, recovery syncOption
 	if err == nil && st.Size() != 0 {
 		err = errors.New("restart catalog has unexpected missing-name work")
 	}
-	err = errors.Join(err, missing.Sync(), missing.Close())
+	err = errors.Join(err, syncStateFile(missing), missing.Close())
 	if err != nil {
 		return err
 	}
@@ -145,7 +145,7 @@ func seedReadyRecoveryCatalog(ctx context.Context, original, recovery syncOption
 	if err == nil {
 		err = encode.Encode(discovered)
 	}
-	err = errors.Join(err, tmp.Sync(), tmp.Close())
+	err = errors.Join(err, syncStateFile(tmp), tmp.Close())
 	if err != nil {
 		return err
 	}

@@ -26,7 +26,7 @@ func TestVerifySplitRetriesOnlyFailedBackendRead(t *testing.T) {
 	for _, permanent := range []bool{false, true} {
 		t.Run(map[bool]string{false: "transient", true: "bad_name"}[permanent], func(t *testing.T) {
 			t.Parallel()
-			f, o := newRedoHarness(t)
+			f, o := newRedoHarness(t, unsyncedStateDir(t))
 			o.windows = syncRanges{{Name: "gap", From: syncTestNow - 7200, Until: syncTestNow - 3600}}
 			o.includeShort = true
 			o.sampleEvery = 0

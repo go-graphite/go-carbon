@@ -40,7 +40,7 @@ func TestSyncMissingRetryRetainsPrecheckAndPartialTransfers(t *testing.T) {
 func testSyncMissingRetry(t *testing.T, legacy, failure bool) {
 	names := []string{"a", "b", "c", "d", "e", "f"}
 	f, source, target := newFakeCopy(t, names)
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	var input strings.Builder
 	for _, n := range names {
 		fmt.Fprintf(&input, "%s\t1\n", n)
@@ -231,7 +231,7 @@ func TestCopyRetryDurableProgressNeverDecreases(t *testing.T) {
 
 func TestSyncPrecheckErrorRetainsCompletedNames(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	checked := map[string]int{}
 	fail := true
 	b := &precheckBackend{fakeSync: newFakeSync()}

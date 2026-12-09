@@ -12,7 +12,7 @@ import (
 
 func TestSyncRateControlLiveAndResume(t *testing.T) {
 	t.Parallel()
-	state := t.TempDir()
+	state := unsyncedStateDir(t)
 	if err := SyncRateMain([]string{"--state", state, "100"}, &bytes.Buffer{}); err == nil {
 		t.Fatal("rate accepted a directory without a sync config")
 	}

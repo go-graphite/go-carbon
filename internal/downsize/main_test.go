@@ -6,14 +6,48 @@ import (
 	"flag"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"sync"
 	"testing"
 )
 
 func TestMain(m *testing.M) {
 	// Fixtures use made-up host names; they must not hit real DNS.
 	lookupHost = func(_ context.Context, host string) ([]string, error) { return []string{host}, nil }
+	syncStateFile = syncTestStateFile
 	os.Exit(m.Run())
+}
+
+var unsyncedStateDirs sync.Map
+
+// Use a real local filesystem for replay and rename tests that only need
+// written data to survive a process exit. Plain t.TempDir keeps real syncs.
+func unsyncedStateDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	registerUnsyncedStateDir(t, dir)
+	return dir
+}
+
+func registerUnsyncedStateDir(t *testing.T, dir string) {
+	t.Helper()
+	dir = filepath.Clean(dir)
+	unsyncedStateDirs.Store(dir, struct{}{})
+	t.Cleanup(func() { unsyncedStateDirs.Delete(dir) })
+}
+
+func syncTestStateFile(f *os.File) error {
+	for path := filepath.Clean(f.Name()); ; {
+		if _, ok := unsyncedStateDirs.Load(path); ok {
+			return nil
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return f.Sync()
+		}
+		path = parent
+	}
 }
 
 // The child isolates process-wide state. Start it before parallel journal
