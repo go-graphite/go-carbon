@@ -64,6 +64,8 @@ func (c *syncCommand) restoreConfig(flags *flag.FlagSet, resume string) error {
 		// names or windows are copied: receipts are exact name sets and ranges.
 		case "max-batch-bytes", "max-batch-names":
 			overrides[name] = flags.Lookup(name).Value.String()
+		case "verify-ingest-guard", "verify-ingest-high-bytes", "verify-ingest-low-bytes":
+			overrides[name] = flags.Lookup(name).Value.String()
 		case "no-release-proofs", "target-health", "target-health-high", "target-health-low", "max-rounds", "rescan-all", "timeout", "streams", "copy-engine", "rate", "cache-threshold", "ready", "carbonapi-url", "period", "gap-ledger-complete", "ready-block", "gapfill-window", "source", "from", "to", "ring", "window", "names":
 			overrides[name] = flags.Lookup(name).Value.String()
 		default:
@@ -168,6 +170,13 @@ func (c *syncCommand) captureConfig(flags *flag.FlagSet) {
 	}
 	if !c.ready.proofOnly {
 		delete(c.config.Flags, "ready-proof-only")
+	}
+	if !c.verifyIngest.enabled && c.verifyIngest.high == verifyIngestHighBytes && c.verifyIngest.low == verifyIngestLowBytes {
+		// Default-off states also remain readable by older binaries.
+		for _, name := range []string{"verify-ingest-guard", "verify-ingest-high-bytes", "verify-ingest-low-bytes"} {
+			delete(c.config.Flags, name)
+			delete(c.config.Explicit, name)
+		}
 	}
 }
 
