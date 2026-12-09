@@ -46,6 +46,9 @@ type Config struct {
 	MaxBodyBytes     int64  `toml:"max_body_bytes"`
 	MaxTransfers     int    `toml:"max_transfers"`
 	CopyMinFreeBytes int64  `toml:"copy-min-free-bytes"`
+	// NativeWindowSkipRetention skips existing-name archive fills at or below
+	// this retention in seconds. Zero fills every archive.
+	NativeWindowSkipRetention uint32 `toml:"native-window-skip-retention"`
 	// MaxMaintenanceRequests bounds concurrent maintenance requests (archive
 	// anchor census and repair), admitted independently of MaxTransfers.
 	// Zero selects 2.

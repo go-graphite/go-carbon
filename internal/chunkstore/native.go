@@ -37,7 +37,10 @@ type NativeRange struct {
 }
 
 type NativeReceipt struct {
-	WindowSkipped                     []NativeWindowSkip `json:",omitempty"`
+	WindowSkipped []NativeWindowSkip `json:",omitempty"`
+	// ShortRetentionSkipped counts successfully combined names per archive
+	// ordinal. It records whole-archive omissions, separate from bucket skips.
+	ShortRetentionSkipped             []int `json:",omitempty"`
 	Identity                          string
 	NamesSHA256                       string
 	Count, CopiedCount, DeferredCount int
@@ -233,6 +236,13 @@ func (r NativeReceipt) Validate() error {
 			return ErrFormat
 		}
 	}
+	previous = r.CopiedCount
+	for _, count := range r.ShortRetentionSkipped {
+		if count <= 0 || count > previous {
+			return ErrFormat
+		}
+		previous = count
+	}
 	if len(r.Mappings) != 0 {
 		if len(r.Mappings) != r.CopiedCount {
 			return ErrFormat
@@ -252,14 +262,23 @@ func (r NativeReceipt) Validate() error {
 // slots, tuner, compaction-debt/read/cache gates. IDs and hidden SSTs are
 // prepared before the short creation lock.
 // Only names still absent at that atomic publication become visible.
-func (s *Store) NativeImport(ctx context.Context, request NativeRange, input io.Reader) (receipt NativeReceipt, err error) {
+func (s *Store) NativeImport(ctx context.Context, request NativeRange, input io.Reader) (NativeReceipt, error) {
+	return s.NativePullImport(ctx, request, input, 0)
+}
+
+// NativePullImport applies the receiving daemon's retention policy to a new
+// window-combine intent. The persisted intent controls replays and retries.
+func (s *Store) NativePullImport(ctx context.Context, request NativeRange, input io.Reader, skipRetention uint32) (receipt NativeReceipt, err error) {
 	ctx, cancel := s.NativeTransferContext(ctx)
 	defer cancel()
 	if request.MergeSession != "" && request.Combine {
 		return receipt, ErrFormat
 	}
 	if request.Combine {
-		return s.nativeCombineImport(ctx, request, input)
+		if request.Window == nil {
+			skipRetention = 0
+		}
+		return s.nativeCombineImport(ctx, request, input, skipRetention)
 	}
 	release, err := s.admitNative(ctx)
 	if err != nil {

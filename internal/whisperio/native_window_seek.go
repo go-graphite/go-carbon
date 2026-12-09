@@ -227,7 +227,7 @@ func (c *ContinuationCodec) seekNativeWindow(ctx context.Context, kv store.Conti
 // PlanNativeWindowPatch keeps the existing generation and writes only groups
 // that contain incoming timestamps. It does not propagate across archives.
 // The store applies these private writes together with a revision-checked piece.
-func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.ContinuationIO, source store.Snapshot, clock func() time.Time, window store.NativeWindow) ([]store.RelayoutKV, store.NativeCombineClass, bool, error) {
+func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.ContinuationIO, source store.Snapshot, clock func() time.Time, window store.NativeWindow, skipArchives int) ([]store.RelayoutKV, store.NativeCombineClass, bool, error) {
 	class := store.NativeCombineClass{Archives: len(source.Archives)}
 	f, ok, err := openWindowClassic(kv, source.Metadata, clock)
 	if err != nil || !ok {
@@ -236,9 +236,11 @@ func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.
 	if len(f.data.layout.Archives) != len(source.Archives) {
 		return nil, class, false, store.ErrFormat
 	}
+	now := clock().Unix()
 	overlay := newContinuationOverlay(kv)
 	f.fs.kv, f.fs.readOnly = overlay, false
-	for ai, archive := range source.Archives {
+	for ai := skipArchives; ai < len(source.Archives); ai++ {
+		archive := source.Archives[ai]
 		a := f.data.layout.Archives[ai]
 		if a.Step != archive.Retention.Step || a.Count != archive.Retention.Count {
 			return nil, class, false, store.ErrFormat
@@ -294,7 +296,10 @@ func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.
 			if block.Present[i/64]&(1<<uint(i%64)) != 0 {
 				old := block.Points[i]
 				if !window.Contains(old.Timestamp) {
-					if !store.PreferArchiveTimestamp(p.Timestamp, old.Timestamp, archive.Retention, clock().Unix()) {
+					if !store.PreferArchiveTimestamp(p.Timestamp, old.Timestamp, archive.Retention, now) {
+						if store.ExpiredNativeWindowAlias(p.Timestamp, old.Timestamp, archive.Retention, now) {
+							continue
+						}
 						return nil, class, false, fmt.Errorf("window would evict newer out-of-window archive %d point %d: %w", ai, old.Timestamp, store.ErrConflict)
 					}
 					class.StaleEvictedPoints++
@@ -302,7 +307,7 @@ func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.
 				// Only this explicit import may repair an equal-time Inf. Normal
 				// live writes and ring-owner ordering retain their precedence.
 				keepEqual := old.Timestamp == p.Timestamp && !math.IsNaN(old.Value) && !store.PreferFiniteFill(p.Value, old.Value)
-				if !store.PreferArchiveTimestamp(p.Timestamp, old.Timestamp, archive.Retention, clock().Unix()) || keepEqual {
+				if !store.PreferArchiveTimestamp(p.Timestamp, old.Timestamp, archive.Retention, now) || keepEqual {
 					continue
 				}
 			}

@@ -45,7 +45,7 @@ func TestNativeWindowGuardAliases(t *testing.T) {
 			if errors.Is(beforeErr, ErrConflict) == tc.conflict {
 				t.Fatalf("fixture did not exercise the old guard: %v", beforeErr)
 			}
-			got, class, err := s.nativeCombineWindowRecord(ctx, source, target, w)
+			got, class, err := s.nativeCombineWindowRecord(ctx, source, target, w, 0)
 			if tc.conflict {
 				if !errors.Is(err, ErrConflict) || class.StaleEvictedPoints != 0 {
 					t.Fatal(class, err)
@@ -68,9 +68,9 @@ func TestNativeWindowGuardAliases(t *testing.T) {
 	}
 }
 
-func TestNativeWindowGuardRejectsOutsideRingAliases(t *testing.T) {
+func TestNativeWindowGuardRejectsAmbiguousTarget(t *testing.T) {
 	ctx := context.Background()
-	s := &Store{exactBlocks: true}
+	s := &Store{exactBlocks: true, now: func() time.Time { return time.Unix(1400, 0) }}
 	r := Retention{Step: 10, Count: 10}
 	cfg := MetricConfig{Name: "outside.aliases", Retentions: []Retention{r}, AggregationMethod: Sum}
 	record := func(ts int64) TransferMetric {
@@ -86,10 +86,18 @@ func TestNativeWindowGuardRejectsOutsideRingAliases(t *testing.T) {
 	target := record(1000)
 	target.Keys = append(target.Keys, record(1100).Keys...)
 	for _, source := range []TransferMetric{record(1200), record(1210)} {
-		_, _, err := s.nativeCombineWindowRecord(ctx, source, target, NativeWindow{From: 1200, Until: 1220})
+		_, _, err := s.nativeCombineWindowRecord(ctx, source, target, NativeWindow{From: 1200, Until: 1220}, 0)
 		if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "has ring aliases") {
 			t.Fatal("outside/outside alias guard changed", err)
 		}
+	}
+	// An in-window survivor cell aliases a newer survivor cell as well
+	// as the donor cell. Expiry cannot discard either survivor cell.
+	target = record(1200)
+	target.Keys = append(target.Keys, record(1300).Keys...)
+	_, _, err := s.nativeCombineWindowRecord(ctx, record(1200), target, NativeWindow{From: 1200, Until: 1220}, 0)
+	if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "would evict newer out-of-window") {
+		t.Fatal("inside/outside alias guard changed", err)
 	}
 }
 
@@ -124,7 +132,7 @@ func TestNativeWindowGuardLegacyDifferential(t *testing.T) {
 			}
 			source, target := makeRecord(true), makeRecord(false)
 			want, wc, we := s.legacyNativeCombineWindowRecord(ctx, source, target, w)
-			got, gc, ge := s.nativeCombineWindowRecord(ctx, source, target, w)
+			got, gc, ge := s.nativeCombineWindowRecord(ctx, source, target, w, 0)
 			if we != nil || ge != nil || !reflect.DeepEqual(want, got) || wc != gc {
 				t.Fatalf("legacy bytes/classes differ: errors %v/%v, classes %+v/%+v", we, ge, wc, gc)
 			}

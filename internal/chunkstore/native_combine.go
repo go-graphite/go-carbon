@@ -18,26 +18,28 @@ import (
 // ordinal is decided. A restart never needs a newer donor snapshot to resume a
 // partially published range. Pieces and catalogs commit atomically.
 type nativeCombineIntent struct {
-	Request     NativeRange
-	Receipt     NativeReceipt
-	Raw         []nativeCombineMetadata
-	Positions   []int
-	Origins     []nativeCombineOrigin
-	Spans       []nativeSpan
-	Directories []string
-	Ready       bool
+	Request       NativeRange
+	Receipt       NativeReceipt
+	Raw           []nativeCombineMetadata
+	Positions     []int
+	Origins       []nativeCombineOrigin
+	Spans         []nativeSpan
+	Directories   []string
+	Ready         bool
+	SkipRetention uint32 `json:",omitempty"`
 }
 
 type nativeCombineOrigin struct{ ID, Generation, Revision uint64 }
 
 type nativeCombinePiece struct {
-	Position int
-	Meta     nativeCombineMetadata
-	Old      nativeCombineMetadata
-	Class    NativeCombineClass
-	Deferred bool
-	Skipped  *NativeSkip `json:",omitempty"`
-	InPlace  bool        `json:",omitempty"`
+	Position              int
+	Meta                  nativeCombineMetadata
+	Old                   nativeCombineMetadata
+	Class                 NativeCombineClass
+	Deferred              bool
+	Skipped               *NativeSkip `json:",omitempty"`
+	InPlace               bool        `json:",omitempty"`
+	ShortRetentionSkipped int         `json:",omitempty"`
 	// Retired records that Old was retired before the final receipt, by an
 	// abandoned or retained oversized combine. Retiring it again is a no-op.
 	Retired bool `json:",omitempty"`
@@ -75,11 +77,11 @@ func (s *Store) ResumeNativeCombine(ctx context.Context, request NativeRange) (N
 	if err != nil || !intent.Ready {
 		return NativeReceipt{}, false, err
 	}
-	receipt, err := s.nativeCombineImport(ctx, request, nil)
+	receipt, err := s.nativeCombineImport(ctx, request, nil, 0)
 	return receipt, true, err
 }
 
-func (s *Store) nativeCombineImport(ctx context.Context, request NativeRange, input io.Reader) (receipt NativeReceipt, err error) {
+func (s *Store) nativeCombineImport(ctx context.Context, request NativeRange, input io.Reader, skipRetention uint32) (receipt NativeReceipt, err error) {
 	ctx, cancel := s.NativeTransferContext(ctx)
 	defer cancel()
 	if request.Selection != nil {
@@ -125,7 +127,7 @@ func (s *Store) nativeCombineImport(ctx context.Context, request NativeRange, in
 				return receipt, err
 			}
 		}
-		intent = nativeCombineIntent{Request: request, Receipt: NativeReceipt{Identity: identity, NamesSHA256: namesHash, Count: len(request.Names), Copied: make([]byte, (len(request.Names)+7)/8)}}
+		intent = nativeCombineIntent{Request: request, SkipRetention: skipRetention, Receipt: NativeReceipt{Identity: identity, NamesSHA256: namesHash, Count: len(request.Names), Copied: make([]byte, (len(request.Names)+7)/8)}}
 		if err := s.stageNativeCombine(ctx, &intent, input); err != nil {
 			return receipt, err
 		}
@@ -222,6 +224,12 @@ func (s *Store) nativeCombineImport(ctx context.Context, request NativeRange, in
 			receipt.Skipped = append(receipt.Skipped, *piece.Skipped)
 		}
 		if piece != nil && !piece.Deferred {
+			for ai := range piece.ShortRetentionSkipped {
+				if ai == len(receipt.ShortRetentionSkipped) {
+					receipt.ShortRetentionSkipped = append(receipt.ShortRetentionSkipped, 0)
+				}
+				receipt.ShortRetentionSkipped[ai]++
+			}
 			receipt.Copied[i/8] |= 1 << uint(i%8)
 			receipt.CopiedCount++
 			origin := origins[i]
@@ -229,6 +237,15 @@ func (s *Store) nativeCombineImport(ctx context.Context, request NativeRange, in
 		}
 	}
 	slices.SortFunc(receipt.Skipped, func(a, b NativeSkip) int { return a.Ordinal - b.Ordinal })
+	if intent.SkipRetention != 0 {
+		receipt.WindowSkipped = slices.DeleteFunc(receipt.WindowSkipped, func(skip NativeWindowSkip) bool {
+			if skip.Ordinal < 0 || skip.Ordinal >= len(pieces) {
+				return false
+			}
+			piece := pieces[skip.Ordinal]
+			return piece != nil && !piece.Deferred && skip.Archive < piece.ShortRetentionSkipped
+		})
+	}
 	receipt.DeferredCount = receipt.Count - receipt.CopiedCount
 	data, err := json.Marshal(receipt)
 	if err != nil {
@@ -661,6 +678,17 @@ func (s *Store) publishNativeCombineName(ctx context.Context, identity string, p
 		s.pendingSync.Store(true)
 		return true, nil
 	}
+	if p.InPlace && p.Meta.Revision == p.Old.Revision {
+		// All archives were skipped. Record the checked piece without changing
+		// the catalog, compressed buffers, indexes, or sidecar bookkeeping.
+		err := s.db.Set(nativeCombinePieceKey(identity, p.Position), data, pebble.NoSync)
+		if err != nil {
+			s.nativeWriteFailed(err)
+			return false, err
+		}
+		s.pendingSync.Store(true)
+		return true, nil
+	}
 	b := s.db.NewBatch()
 	defer b.Close()
 	if p.InPlace {
@@ -713,6 +741,9 @@ func (s *Store) readNativeCombinePieces(intent nativeCombineIntent) ([]*nativeCo
 			return nil, err
 		}
 		if p.Position < 0 || p.Position >= len(pieces) || p.Meta.ID == 0 || p.Meta.Name != intent.Request.Names[p.Position] || p.Deferred && p.Old.ID != 0 || !bytes.Equal(it.Key(), nativeCombinePieceKey(intent.Receipt.Identity, p.Position)) {
+			return nil, ErrFormat
+		}
+		if p.ShortRetentionSkipped < 0 || p.ShortRetentionSkipped > nativeShortArchiveCount(p.Meta.Retentions, intent.SkipRetention) {
 			return nil, ErrFormat
 		}
 		if p.Skipped != nil && (!p.Deferred || p.Skipped.Ordinal != p.Position || p.Skipped.Name != p.Meta.Name || p.Skipped.MemoryBytes < 0) {

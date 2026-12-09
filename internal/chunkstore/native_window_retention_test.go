@@ -66,7 +66,7 @@ func TestNativeWindowHistoricalLegacyImporter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _, err := s.nativeCombineWindowRecord(ctx, source, target, w)
+	got, _, err := s.nativeCombineWindowRecord(ctx, source, target, w, 0)
 	if err != nil || !reflect.DeepEqual(want, got) {
 		t.Fatal("legacy importer differs", err)
 	}

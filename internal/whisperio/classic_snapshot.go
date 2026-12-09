@@ -12,7 +12,7 @@ import (
 // classicContinuationSnapshot reads physical classic slots directly. The byte
 // reader otherwise serializes these same groups to Whisper records, decodes
 // them, then copies the points twice before producing a store snapshot.
-func classicContinuationSnapshot(ctx context.Context, fs *continuationFiles, m store.Metadata, buffers *snapshotScratch) (store.Snapshot, error) {
+func classicContinuationSnapshot(ctx context.Context, fs *continuationFiles, m store.Metadata, buffers *snapshotScratch, firstArchive int) (store.Snapshot, error) {
 	d, err := fs.load("main.wsp")
 	if err != nil {
 		return store.Snapshot{}, err
@@ -21,6 +21,10 @@ func classicContinuationSnapshot(ctx context.Context, fs *continuationFiles, m s
 	result := store.Snapshot{Metadata: m, Archives: make([]store.Archive, len(m.Retentions))}
 	var scratch store.PointBlock
 	for i, r := range m.Retentions {
+		result.Archives[i].Retention = r
+		if i < firstArchive {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return store.Snapshot{}, err
 		}
