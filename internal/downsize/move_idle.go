@@ -74,6 +74,14 @@ func idleEvent(t task, path, action string, attempt int, err error) {
 	event("transfer_idle_timeout", map[string]any{"level": "error", "path": path, "action": action, "attempt": attempt, "stream": t.Stream, "start": t.Start, "end": t.End, "source": t.Source, "target": t.Target, "metrics": len(t.Names), "error": err.Error()})
 }
 
+func (m *mover) waitIdleRetry(ctx context.Context) error {
+	delay := m.idleRetryInterval
+	if delay == 0 {
+		delay = m.tick
+	}
+	return sleepContext(ctx, delay)
+}
+
 // verify repeats a read-only verification that went idle.
 func (m *mover) verify(ctx context.Context, t task, proofs any) error {
 	for attempt := 1; ; attempt++ {
@@ -87,7 +95,7 @@ func (m *mover) verify(ctx context.Context, t task, proofs any) error {
 			return err
 		}
 		idleEvent(t, "/v1/transfer/verify", "retry", attempt, err)
-		if err := sleepContext(ctx, m.tick); err != nil {
+		if err := m.waitIdleRetry(ctx); err != nil {
 			return err
 		}
 	}

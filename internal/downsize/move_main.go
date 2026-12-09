@@ -29,6 +29,7 @@ type options struct {
 	stallNow              func() time.Time // optional clock for resilient-copy stall accounting
 	wholePollInterval     time.Duration    // zero uses the normal worker status interval
 	maxSpeedRetryInterval time.Duration    // zero uses the normal maximum-speed retry interval
+	idleRetryInterval     time.Duration    // zero uses the configured tick
 	// debtGuardOff drops the compaction-debt governor: the tuner's debt pause
 	// and baseline requirement, and (via chunkstore.TransferDebtGuardHeader) the
 	// target's transfer-max-compaction-debt 429. Hard limits stay.
@@ -900,7 +901,7 @@ func (m *mover) executeBatch(ctx context.Context, t, batch task) error {
 				return err
 			}
 			idleEvent(t, "/v1/transfer/pull", "retry", t.idleAttempts, err)
-			if err := sleepContext(ctx, m.tick); err != nil {
+			if err := m.waitIdleRetry(ctx); err != nil {
 				return err
 			}
 			return m.executeBatch(ctx, t, batch)

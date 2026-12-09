@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -56,6 +57,12 @@ func runInTestProcess(t *testing.T, run func()) {
 	t.Helper()
 	const child = "DOWNSIZE_TEST_CHILD"
 	if os.Getenv(child) == t.Name() {
+		run()
+		return
+	}
+	// Keep Go's subtest selection when the caller supplied a subtest filter.
+	if strings.Contains(flag.Lookup("test.run").Value.String(), "/") ||
+		strings.Contains(flag.Lookup("test.skip").Value.String(), "/") {
 		run()
 		return
 	}

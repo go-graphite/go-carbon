@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -152,45 +153,47 @@ func TestSyncIssueLedgerRecovery(t *testing.T) {
 
 func TestSyncWindowSelectionStallIsTerminalOnResume(t *testing.T) {
 	t.Parallel()
-	state := unsyncedStateDir(t)
-	q, err := openSyncIssues(state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	j, err := openSyncJournal(filepath.Join(state, "sync.jsonl"), "quarantine-selection")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer j.close()
-	if err = j.append(syncRow{Kind: "window-selected", Round: 1, Source: syncD1, Skipped: []syncSkip{{"pending", syncWindowSelectionReason}}, SelectionComplete: true}); err != nil {
-		t.Fatal(err)
-	}
-	f := newFakeSync()
-	f.put(syncD1, "pending", syncTestSchema)
-	now := time.Unix(syncTestNow, 0)
-	s := &syncer{o: syncOptions{issues: q, to: syncT, from: []string{syncD1}, state: state, windows: syncRanges{{From: syncTestNow - 600, Until: syncTestNow - 120}}, includeShort: true, now: func() time.Time { return now }}, b: stalledSelectionBackend{f, &now}, j: j, forbid: map[string]bool{}}
-	if err = s.waitWindowSelections(context.Background()); !errors.Is(err, ErrSyncResidual) || errors.Is(err, ErrSyncQuarantined) {
-		t.Fatal(err)
-	}
-	if a, b := q.counts(); a != 0 || b != 0 || q.excluded("pending") || q.excluded("healthy") {
-		t.Fatal(a, b)
-	}
-	// Resume retains the terminal frontier without any new backend attempt.
-	reopened, err := openSyncIssues(state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.o.issues = reopened
-	before := now
-	if err = s.waitWindowSelections(context.Background()); !errors.Is(err, ErrSyncResidual) || errors.Is(err, ErrSyncQuarantined) {
-		t.Fatal(err)
-	}
-	if !now.Equal(before) {
-		t.Fatal("resume retried quarantined selection")
-	}
-	if len(j.find(func(r syncRow) bool { return r.Kind == "window-resolved" })) != 0 {
-		t.Fatal("quarantine manufactured a resolution")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		state := unsyncedStateDir(t)
+		q, err := openSyncIssues(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err := openSyncJournal(filepath.Join(state, "sync.jsonl"), "quarantine-selection")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer j.close()
+		if err = j.append(syncRow{Kind: "window-selected", Round: 1, Source: syncD1, Skipped: []syncSkip{{"pending", syncWindowSelectionReason}}, SelectionComplete: true}); err != nil {
+			t.Fatal(err)
+		}
+		f := newFakeSync()
+		f.put(syncD1, "pending", syncTestSchema)
+		now := time.Unix(syncTestNow, 0)
+		s := &syncer{o: syncOptions{issues: q, to: syncT, from: []string{syncD1}, state: state, windows: syncRanges{{From: syncTestNow - 600, Until: syncTestNow - 120}}, includeShort: true, now: func() time.Time { return now }}, b: stalledSelectionBackend{f, &now}, j: j, forbid: map[string]bool{}}
+		if err = s.waitWindowSelections(context.Background()); !errors.Is(err, ErrSyncResidual) || errors.Is(err, ErrSyncQuarantined) {
+			t.Fatal(err)
+		}
+		if a, b := q.counts(); a != 0 || b != 0 || q.excluded("pending") || q.excluded("healthy") {
+			t.Fatal(a, b)
+		}
+		// Resume retains the terminal frontier without any new backend attempt.
+		reopened, err := openSyncIssues(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.o.issues = reopened
+		before := now
+		if err = s.waitWindowSelections(context.Background()); !errors.Is(err, ErrSyncResidual) || errors.Is(err, ErrSyncQuarantined) {
+			t.Fatal(err)
+		}
+		if !now.Equal(before) {
+			t.Fatal("resume retried quarantined selection")
+		}
+		if len(j.find(func(r syncRow) bool { return r.Kind == "window-resolved" })) != 0 {
+			t.Fatal("quarantine manufactured a resolution")
+		}
+	})
 }
 
 func TestSyncReadOnlyResidualDoesNotQuarantine(t *testing.T) {

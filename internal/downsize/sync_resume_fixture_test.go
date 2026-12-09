@@ -118,7 +118,9 @@ func resumeFixtureOptions(state string, streams, batch int) syncOptions {
 // run, each once, and the resume repeats no completed wave.
 func TestSyncResumeFixtureMatchesUninterrupted(t *testing.T) {
 	t.Parallel()
-	const names, streams, batch = 251, 4, 3
+	// With four names per wave the two donors still produce 13 and 9
+	// waves, including a short tail on each. All three cuts leave work.
+	const names, streams, batch = 83, 4, 1
 	whole := newResumeFixture([]string{"http://s0:4242", "http://s1:4242"}, names)
 	if err := runSync(context.Background(), resumeFixtureOptions(unsyncedStateDir(t), streams, batch), whole); err != nil {
 		t.Fatal(err)

@@ -19,19 +19,20 @@ func TestSyncDigestAllowsDelayedHeaders(t *testing.T) {
 	// Exercise the real transport clock before parallel fixture I/O can
 	// consume the unchanged one-second parent request budget.
 	var calls atomic.Int64
+	const headerTimeout = 15 * time.Millisecond
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/legacy" {
 			calls.Add(1)
 		}
 		select {
-		case <-time.After(180 * time.Millisecond):
+		case <-time.After(4 * headerTimeout):
 			fmt.Fprint(w, `[{"Name":"a","Found":true,"Archives":[{"Step":60,"Count":2,"Hash":"0123456789abcdef"}]}]`)
 		case <-r.Context().Done():
 		}
 	}))
 	defer server.Close()
 	// Scale the old two-minute deadline to reproduce discarded work quickly.
-	old := &http.Client{Timeout: time.Second, Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Millisecond}}
+	old := &http.Client{Timeout: time.Second, Transport: &http.Transport{ResponseHeaderTimeout: headerTimeout}}
 	defer old.CloseIdleConnections()
 	if resp, err := old.Get(server.URL + "/legacy"); err == nil {
 		resp.Body.Close()

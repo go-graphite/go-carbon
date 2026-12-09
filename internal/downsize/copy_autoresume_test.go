@@ -181,6 +181,8 @@ func newRestartFixture(t *testing.T, catalogs ...[]string) (*restartFixture, []s
 // Network and journal scheduling must not consume the synthetic stall budget.
 func TestPlanFreeCopyRidesThroughSourceAndTargetRestarts(t *testing.T) {
 	t.Parallel()
+	const stall = 200 * time.Millisecond
+	const outage = stall + 50*time.Millisecond
 	a, b := copyNames("a.", 1500), copyNames("b.", 1500)
 	f, froms, dst := newRestartFixture(t, a, b)
 	var wg sync.WaitGroup
@@ -191,13 +193,13 @@ func TestPlanFreeCopyRidesThroughSourceAndTargetRestarts(t *testing.T) {
 			targetRestarted.Store(true)
 			wg.Add(1)
 			stopped := make(chan struct{})
-			go func() { defer wg.Done(); dst.restart(600*time.Millisecond, stopped) }()
+			go func() { defer wg.Done(); dst.restart(outage, stopped) }()
 			<-stopped // the restart has cut this in-flight pull
 		case 15:
 			sourceRestarted.Store(true)
 			wg.Add(1)
 			stopped := make(chan struct{})
-			go func() { defer wg.Done(); f.sources[froms[0]].restart(600*time.Millisecond, stopped) }()
+			go func() { defer wg.Done(); f.sources[froms[0]].restart(outage, stopped) }()
 			<-stopped
 		}
 	}
@@ -206,7 +208,7 @@ func TestPlanFreeCopyRidesThroughSourceAndTargetRestarts(t *testing.T) {
 	o.maxNames = 100
 	o.tick, o.maxBackoff = 10*time.Millisecond, 50*time.Millisecond
 	o.stallNow = newStallClock().now           // only explicit clock advances count as stalls
-	o.stallTimeout = 200 * time.Millisecond    // shorter than each outage: down hosts mean wait
+	o.stallTimeout = stall                     // shorter than each outage: down hosts mean wait
 	o.progressInterval = 20 * time.Millisecond // the watchdog runs through both outages
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

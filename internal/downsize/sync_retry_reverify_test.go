@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -127,6 +128,10 @@ func (b *retryShapeBackend) WindowPresence(_ context.Context, _ string, names []
 }
 func TestSyncRetryRealShapeStopsBeforeCatalogVerification(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testSyncRetryRealShape)
+}
+
+func testSyncRetryRealShape(t *testing.T) {
 	// Only the pending group is materialized. Keep a large prior pass and a
 	// mixed group of unresolved and resolved names to exercise terminal replay.
 	const verified, retried, unknown = 161068460, 47, 37

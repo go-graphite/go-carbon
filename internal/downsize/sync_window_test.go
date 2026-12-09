@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
@@ -275,30 +276,32 @@ func (b *cancelUnresolvedWindowBackend) WindowPresence(ctx context.Context, sour
 
 func TestSyncWindowSelectionResidualContinuesAndResumes(t *testing.T) {
 	t.Parallel()
-	f := newFakeSync()
-	w := syncRange{Name: "gap", From: syncTestNow - 600, Until: syncTestNow - 120}
-	for _, n := range []string{"healthy", "pending"} {
-		f.store(syncD1).archives[n] = []syncArchive{{Step: 60, Points: 10000}}
-		f.store(syncD1).points[n] = map[int64]map[int64]float64{60: {w.From: 42}}
-	}
-	o := syncOptions{to: syncT, from: []string{syncD1}, state: unsyncedStateDir(t), batch: 2, streams: 1, maxRounds: 1, windows: syncRanges{w}, includeShort: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
-	for range 2 {
-		ctx, cancel := context.WithCancelCause(context.Background())
-		defer cancel(nil)
-		if err := runSync(ctx, o, &cancelUnresolvedWindowBackend{unresolvedWindowBackend: unresolvedWindowBackend{f}, cancel: cancel}); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal("unresolved coverage reported success", err)
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeSync()
+		w := syncRange{Name: "gap", From: syncTestNow - 600, Until: syncTestNow - 120}
+		for _, n := range []string{"healthy", "pending"} {
+			f.store(syncD1).archives[n] = []syncArchive{{Step: 60, Points: 10000}}
+			f.store(syncD1).points[n] = map[int64]map[int64]float64{60: {w.From: 42}}
 		}
-		if f.store(syncT).points["healthy"][60][w.From] != 42 {
-			t.Fatal("healthy peer was not copied")
+		o := syncOptions{to: syncT, from: []string{syncD1}, state: unsyncedStateDir(t), batch: 2, streams: 1, maxRounds: 1, windows: syncRanges{w}, includeShort: true, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+		for range 2 {
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			if err := runSync(ctx, o, &cancelUnresolvedWindowBackend{unresolvedWindowBackend: unresolvedWindowBackend{f}, cancel: cancel}); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("unresolved coverage reported success", err)
+			}
+			if f.store(syncT).points["healthy"][60][w.From] != 42 {
+				t.Fatal("healthy peer was not copied")
+			}
+			data, err := os.ReadFile(filepath.Join(o.state, "pending-selections.json"))
+			if err != nil || !bytes.Contains(data, []byte("source window selection unresolved")) {
+				t.Fatal("selection residual lost on resume", string(data), err)
+			}
 		}
-		data, err := os.ReadFile(filepath.Join(o.state, "pending-selections.json"))
-		if err != nil || !bytes.Contains(data, []byte("source window selection unresolved")) {
-			t.Fatal("selection residual lost on resume", string(data), err)
+		if _, ok := f.store(syncT).archives["pending"]; ok {
+			t.Fatal("unresolved name was copied")
 		}
-	}
-	if _, ok := f.store(syncT).archives["pending"]; ok {
-		t.Fatal("unresolved name was copied")
-	}
+	})
 }
 
 // Compare fresh-pin selection/copy with the scoped-pin path on the same

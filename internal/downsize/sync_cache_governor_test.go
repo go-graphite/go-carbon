@@ -11,6 +11,7 @@ import (
 )
 
 func TestSyncCacheGovernor(t *testing.T) {
+	t.Parallel()
 	var size, down atomic.Int64 // cache points out of a 100-point limit
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if down.Load() != 0 {

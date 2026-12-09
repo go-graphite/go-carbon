@@ -78,12 +78,12 @@ func (f partialSync) Copy(_ context.Context, source, target string, names []stri
 func TestSyncConvergeBitExact(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()
-	f.listPageSize = 19 // discovery and 25-name verification batches cross boundaries
+	f.listPageSize = 6 // discovery and seven-name verification batches cross boundaries
 	o := convergeOptions(t)
-	o.batch = 25
+	o.batch = 7
 	schema := []syncArchive{{Step: 3600, Points: 100}}
 	expected := map[string]map[int64]float64{}
-	for i := range 203 {
+	for i := range 43 { // six full verification batches and one short tail
 		n := fmt.Sprintf("metric.%04d", i)
 		expected[n] = map[int64]float64{}
 		for _, store := range []string{syncT, syncP} {
