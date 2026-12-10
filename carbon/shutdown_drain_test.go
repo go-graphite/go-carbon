@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/cache"
@@ -34,50 +33,60 @@ func testShutdownWaitsForActiveRead(t *testing.T) {
 			app, started, unblock, readDone := startBlockedShutdownRead(t)
 			select {
 			case <-started:
+			case err := <-readDone:
+				t.Fatalf("read returned before reaching the handler: %v", err)
 			case <-time.After(5 * time.Second):
 				t.Fatal("read did not start")
 			}
-			// Keep the real HTTP handler outside the bubble. Drive the stop
-			// timers with fake time while that request is held by the test.
-			synctest.Test(t, func(t *testing.T) {
-				releaseInputCleanup := func() {}
-				if tc.slowInput {
-					releaseInput := make(chan struct{})
-					var once sync.Once
-					releaseInputCleanup = func() { once.Do(func() { close(releaseInput) }) }
-					app.FlushTraces = func() { <-releaseInput }
-					t.Cleanup(releaseInputCleanup)
+			var inputStarted <-chan struct{}
+			releaseInputCleanup := func() {}
+			if tc.slowInput {
+				entered, release := make(chan struct{}), make(chan struct{})
+				releaseInputCleanup = sync.OnceFunc(func() { close(release) })
+				inputStarted = entered
+				app.FlushTraces = func() { close(entered); <-release }
+				defer releaseInputCleanup()
+			}
+			stopped := make(chan error, 1)
+			go func() {
+				if tc.dump {
+					stopped <- app.DumpStop()
+				} else {
+					app.Stop()
+					stopped <- nil
 				}
-				stopped := make(chan error, 1)
-				go func() {
-					if tc.dump {
-						stopped <- app.DumpStop()
-					} else {
-						app.Stop()
-						stopped <- nil
-					}
-				}()
+			}()
+			if tc.slowInput {
 				select {
+				case <-inputStarted:
 				case err := <-stopped:
-					unblock()
-					<-readDone
-					t.Fatalf("shutdown returned with an active read: %v", err)
-				case <-time.After(tc.hold):
+					t.Fatalf("shutdown returned before input cleanup: %v", err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("input cleanup did not start")
 				}
-				releaseInputCleanup()
-				unblock()
-				if err := <-readDone; err != nil {
+			}
+			// The grace period is measured on the same clock as the live HTTP
+			// server. A synctest bubble cannot track its connection state.
+			select {
+			case err := <-stopped:
+				t.Fatalf("shutdown returned with an active read: %v", err)
+			case err := <-readDone:
+				t.Fatalf("read returned before release: %v", err)
+			case <-time.After(tc.hold):
+			}
+			releaseInputCleanup()
+			unblock()
+			if err := <-readDone; err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-stopped:
+				if err != nil {
 					t.Fatal(err)
 				}
-				select {
-				case err := <-stopped:
-					if err != nil {
-						t.Fatal(err)
-					}
-				case <-time.After(5 * time.Second):
-					t.Fatal("shutdown did not finish after the read")
-				}
-			})
+			case <-time.After(5 * time.Second):
+				t.Fatal("shutdown did not finish after the read")
+			}
 		})
 	}
 }
