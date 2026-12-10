@@ -1588,7 +1588,18 @@ func (app *App) restoreBeforeReceivers(core *cache.Cache) {
 	// Its per-metric recovery sources retain journal-before-capture order;
 	// persistence need not close the read/copy listeners for hours.
 	if app.startupInput == nil || !app.startupInput.journalOnly {
+		diagnosticAt := time.Now().Add(5 * time.Second)
 		for !core.IsEmpty() {
+			if !diagnosticAt.IsZero() && time.Now().After(diagnosticAt) {
+				// An empty queue can still have unconfirmed writes holding the drain.
+				pebbleWrites, whisperWrites := app.Persister.WriteStats()
+				logger.Warn("waiting for dump replay drain",
+					zap.Int64("cache-points", core.Size()), zap.Int32("unconfirmed", core.NotConfirmedLength()),
+					zap.Any("writeout", core.WriteoutState()), zap.String("queue", core.WriteoutQueue().DebugState()),
+					zap.Any("pebble-writes", pebbleWrites), zap.Any("whisper-writes", whisperWrites),
+					zap.Uint64("committed-points", app.Persister.CommittedPoints()))
+				diagnosticAt = time.Time{}
+			}
 			time.Sleep(10 * time.Millisecond)
 		}
 	}

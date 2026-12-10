@@ -230,8 +230,8 @@ func (app *App) replayInputLogWith(core *cache.Cache, stop <-chan struct{}, logP
 		}
 	}
 	stats, err := l.ReplayStoppedFrom(func(p *points.Points) bool {
-		// Like tail replay: these points were accepted already, so no live
-		// quota applies, but recovery must leave room for persistence.
+		// Journal records have passed admission and bypass quotas. Recovery
+		// still leaves room for persistence.
 		for draining && !core.HasRecoveryCapacityFor(p.Metric, len(p.Data)) {
 			select {
 			case <-stop:
