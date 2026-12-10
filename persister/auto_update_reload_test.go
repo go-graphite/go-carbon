@@ -385,11 +385,11 @@ func TestAutoUpdateCacheReloadThroughRestartEnd(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				// Keep the number of writes per minute stable so a smaller
 				// cache does not make the sparse spread comparison noisier.
-				const delayMinutes = 10
+				const delayMinutes = 4
 				const delay = delayMinutes * time.Minute
 				const writesPerMinute = 495
 				const metrics = writesPerMinute * delayMinutes
-				const restartEndMinute = 15
+				const restartEndMinute = 2 * delayMinutes
 				budget := restartcpu.NewWithCPU(20.46, func() float64 { return 0 })
 				budget.SetSteadyRate(15.575)
 				budget.Warmed()
@@ -456,8 +456,9 @@ func TestAutoUpdateCacheReloadThroughRestartEnd(t *testing.T) {
 				start(initial)
 				var bins [restartEndMinute + delayMinutes]uint64
 				var logDrain simulationLogDrain
+				previousWrites := db.written.Load()
 				for second := range len(bins) * 60 {
-					if second == 5*60 && initial != -1 {
+					if second == delayMinutes*60 && initial != -1 {
 						start(-1)
 					}
 					if second == restartEndMinute*60 {
@@ -472,10 +473,15 @@ func TestAutoUpdateCacheReloadThroughRestartEnd(t *testing.T) {
 					for _, name := range names[second%60] {
 						core.AddPoint(name, 1, time.Now().Unix())
 					}
-					before := db.written.Load()
 					time.Sleep(time.Second)
-					synctest.Wait()
-					bins[second/60] += db.written.Load() - before
+					if (second+1)%60 == 0 {
+						// Check the full cumulative minute. The real workers
+						// run continuously between those observations.
+						synctest.Wait()
+						written := db.written.Load()
+						bins[second/60] = written - previousWrites
+						previousWrites = written
+					}
 				}
 				t.Logf("minute writes: %v", bins)
 				if budget.Active() {

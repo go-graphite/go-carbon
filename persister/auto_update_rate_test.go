@@ -483,8 +483,11 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 	// Match the original write demand with a smaller resident population.
 	// The last 15-minute window still follows restart admission release.
 	metrics, delay, minutes := 600, 8*time.Minute, 45
+	// Spend the existing rate credit on the controller's sampling cadence.
+	// The cache still receives the same one-second arrivals.
+	writeInterval := autoUpdateInterval
 	if v := os.Getenv("AUTO_CAP_SIM_METRICS"); v != "" {
-		delay, minutes = 16*time.Minute, 75
+		delay, minutes, writeInterval = 16*time.Minute, 75, time.Second
 		var err error
 		metrics, err = strconv.Atoi(v)
 		if err != nil || metrics < 1000 {
@@ -492,6 +495,7 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 		}
 	}
 	const windowMinutes = 15
+	writeEvery := int(writeInterval / time.Second)
 	// Keep the original cap-to-demand ratios in either fixture geometry.
 	capacityScale := float64(metrics) * (16 * time.Minute).Seconds() / (11_500_000 * delay.Seconds())
 	type result struct {
@@ -580,38 +584,40 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 							rate = controller.step(time.Now(), c.WriteoutState(), 1, int(math.Ceil(23000*capacityScale)))
 						}
 					}
-					if !pending {
-						request <- struct{}{}
-						pending = true
-					}
-					synctest.Wait()
-					write := func(name string) {
-						p, ok := c.PopNotConfirmed(name)
-						if !ok {
-							t.Fatal("queued absent metric")
+					if second%writeEvery == 0 {
+						if !pending {
+							request <- struct{}{}
+							pending = true
 						}
-						for _, point := range p.Data {
-							maxAge = max(maxAge, time.Since(time.Unix(point.Timestamp, 0)))
-						}
-						c.Confirm(p)
-						delete(remaining, name)
-						if len(remaining) == 0 && drain == 0 {
-							drain = time.Since(start)
-						}
-						bins[second/60]++
-					}
-					select {
-					case name := <-next:
-						pending = false
-						write(name)
-						for i := 1; i < rate; i++ {
-							name := c.WriteoutQueue().TryGet()
-							if name == "" {
-								break
+						synctest.Wait()
+						write := func(name string) {
+							p, ok := c.PopNotConfirmed(name)
+							if !ok {
+								t.Fatal("queued absent metric")
 							}
-							write(name)
+							for _, point := range p.Data {
+								maxAge = max(maxAge, time.Since(time.Unix(point.Timestamp, 0)))
+							}
+							c.Confirm(p)
+							delete(remaining, name)
+							if len(remaining) == 0 && drain == 0 {
+								drain = time.Since(start)
+							}
+							bins[second/60]++
 						}
-					default:
+						select {
+						case name := <-next:
+							pending = false
+							write(name)
+							for i := 1; i < rate*writeEvery; i++ {
+								name := c.WriteoutQueue().TryGet()
+								if name == "" {
+									break
+								}
+								write(name)
+							}
+						default:
+						}
 					}
 					if second%60 == 59 {
 						eligible[second/60] = c.WriteoutState().Eligible
