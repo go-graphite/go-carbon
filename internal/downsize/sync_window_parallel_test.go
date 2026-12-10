@@ -154,11 +154,15 @@ func TestSyncWindowParallelDifferentialResume(t *testing.T) {
 	// of the second window before interruption. Leave another full range
 	// and a short tail for the parallel driver.
 	const rangeNames = 2
+	const streams = 3
+	statuses := [...]int{0, http.StatusConflict, http.StatusRequestEntityTooLarge}
 	ctx := t.Context()
 	names := copyNames("metric.", rangeNames*2+1)
 	windows := syncRanges{{Name: "early", From: testMetricNow - 20, Until: testMetricNow - 10}, {Name: "late", From: testMetricNow - 10, Until: testMetricNow}}
 	state := unsyncedStateDir(t)
-	source, oracle := nativeControllerStore(t), nativeControllerStore(t)
+	// Each case can export all of its disjoint ranges at once from the shared donor.
+	source := nativeControllerStoreWithOptions(t, store.Options{NativeExportConcurrency: streams * len(statuses)})
+	oracle := nativeControllerStore(t)
 	for _, n := range names {
 		addPoints(t, source, n, math.Copysign(0, -1))
 	}
@@ -178,12 +182,17 @@ func TestSyncWindowParallelDifferentialResume(t *testing.T) {
 		t.Fatal(res, err)
 	}
 
-	for _, status := range []int{0, http.StatusConflict, http.StatusRequestEntityTooLarge} {
+	for _, status := range statuses {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			t.Parallel()
-			target := nativeControllerStore(t)
+			// Give each stream an import slot and enough digest capacity to
+			// check its range independently of the other streams.
+			target := nativeControllerStoreWithOptions(t, store.Options{
+				NativeImportConcurrency: streams,
+				NativeCombineMemory:     streams * store.DefaultNativeCombineMemory,
+			})
 			addPoints(t, target, names[0], 42)
-			handler := nativeControllerService(t, target)
+			handler := localService(t, target)
 			var fail atomic.Bool
 			fail.Store(true)
 			var rejected atomic.Bool
@@ -238,7 +247,7 @@ func TestSyncWindowParallelDifferentialResume(t *testing.T) {
 				t.Fatal("interrupted fill did not commit the first range of both windows")
 			}
 			fail.Store(false)
-			parallel := newSyncLiveBackend(syncLiveOptions{copyStreams: 3})
+			parallel := newSyncLiveBackend(syncLiveOptions{copyStreams: streams})
 			parallel.windowRangeNames = rangeNames
 			var fresh, replayed atomic.Int64
 			progressCtx := context.WithValue(ctx, syncWindowProgressKey{}, func(_ string, n int, replay bool) {
