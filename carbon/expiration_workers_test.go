@@ -51,8 +51,11 @@ func (s *partitionedExpirationStore) DeleteBatchIfUnchanged(ctx context.Context,
 }
 
 func TestExpirationPartitionedLimitsAndTails(t *testing.T) {
-	requireFullCarbonTest(t)
-	t.Parallel()
+	// Both sweeps share a deadline. Use the same exclusive storage admission
+	// as other bounded integration fixtures so concurrent tests do not spend it.
+	if isolatedTestProcessSerial(t) {
+		return
+	}
 	for _, workers := range []int{1, 8, 32} {
 		t.Run(fmt.Sprint(workers), func(t *testing.T) {
 			now := time.Unix(100000, 0)
