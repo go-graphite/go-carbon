@@ -24,7 +24,10 @@ func parallelStorageCase(t *testing.T) {
 }
 
 func newStorageMemoryBackend(t *testing.T, kind string, now *atomic.Int64) *storageBackend {
-	s := &storageBackend{kind: kind, dir: "/fixture", now: now, fs: vfs.NewMem(), files: make(storageMemoryFS)}
+	// Whisper's overlapping-batch scratch is process-wide and keyed by the
+	// file path. Distinct in-memory filesystems still need distinct paths.
+	dir := filepath.Join("/fixture", t.Name(), kind)
+	s := &storageBackend{kind: kind, dir: dir, now: now, fs: vfs.NewMem(), files: make(storageMemoryFS)}
 	storageMust(t, s.open())
 	t.Cleanup(func() { storageMust(t, s.close()) })
 	return s

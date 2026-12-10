@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -80,7 +82,36 @@ func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
 			_ = s.Close()
 		}
 	}()
-	before := s.Stats().DiskBytes
+	// Measure the actual store files. Pebble's estimated disk usage can
+	// wrap while accounting for in-flight compaction and obsolete tables.
+	diskBytes := func() int64 {
+		var total int64
+		err := filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil // Obsolete file removed since the directory read.
+			}
+			if err != nil {
+				return err
+			}
+			if !entry.Type().IsRegular() {
+				return nil
+			}
+			info, err := entry.Info()
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			total += info.Size()
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return total
+	}
+	before := diskBytes()
 	opt := store.OnlineReclaimOptions{UnreferencedOptions: store.UnreferencedOptions{From: 1, Below: metrics, MinRunIDs: 4, Apply: true}, MaxIDs: 32, MaxBytes: 4 << 20, BytesPerSecond: 1 << 40, L0Threshold: 100}
 	st, e := s.StartOnlineReclaim(ctx, opt)
 	if e != nil {
@@ -220,10 +251,11 @@ func TestOnlineReclaimConcurrentBitIdentical(t *testing.T) {
 	}
 	// Let obsolete-table removal finish; net disk includes concurrent live writes.
 	deadline := time.Now().Add(time.Second)
-	for s.Stats().DiskBytes >= before/2 && time.Now().Before(deadline) {
+	after := diskBytes()
+	for after >= before/2 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
+		after = diskBytes()
 	}
-	after := s.Stats().DiskBytes
 	if after >= before/2 {
 		t.Fatalf("space not returned: %d -> %d", before, after)
 	}

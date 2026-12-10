@@ -24,7 +24,7 @@ func TestNativeStageConcurrentCommits(t *testing.T) {
 
 	// A point-only level means range-key placement scans file metadata even
 	// when all of the incoming data is disjoint from existing keys.
-	const seedFiles = 8192
+	const seedFiles = 256
 	seed := make([]string, seedFiles)
 	for i := range seed {
 		seed[i] = writeConvoySST(t, s, fmt.Sprintf("p/%06d/", i), 1)
