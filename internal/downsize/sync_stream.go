@@ -58,15 +58,14 @@ func (s *syncer) startList(ctx context.Context, store, after string) *syncLister
 		// one name in memory, even for multi-million-name copy inventories.
 		var scope *bufio.Scanner
 		var wanted string
-		advanceScope := func() bool {
+		advanceScope := func() {
 			for scope.Scan() {
 				wanted = strings.TrimSpace(scope.Text())
 				if wanted != "" {
-					return true
+					return
 				}
 			}
 			wanted = ""
-			return false
 		}
 		if s.o.namesFile != "" {
 			file, err := os.Open(s.o.namesFile)
@@ -279,14 +278,15 @@ func (s *syncer) discover(ctx context.Context) error {
 			}
 		}
 		owned := s.owner == nil || mask != 0 && s.owner(head)
-		if !owned {
+		switch {
+		case !owned:
 			notOwned++
-		} else if s.o.changedSince > 0 && mask != 0 && changed == 0 {
+		case s.o.changedSince > 0 && mask != 0 && changed == 0:
 			// No donor wrote it since --changed-since: its window points are
 			// what the earlier verified copy proved. Counted, never in scope.
 			unchanged++
 			s.prog.done.Add(1)
-		} else {
+		default:
 			names++
 			s.prog.done.Add(1)
 			t := 0

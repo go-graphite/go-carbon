@@ -5,8 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/cockroachdb/pebble/vfs"
 	"time"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func TestNativeImportConcurrencyBudgetAndCancellation(t *testing.T) {

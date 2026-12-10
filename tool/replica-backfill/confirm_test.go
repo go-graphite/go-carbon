@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"os"
@@ -238,8 +239,8 @@ func TestReplayExitCode(t *testing.T) {
 			t.Fatalf("decode report: %v; stdout=%s stderr=%s", decodeErr, stdout, stderr.String())
 		}
 		if dropping {
-			exit, ok := err.(*exec.ExitError)
-			if !ok || exit.ExitCode() != 1 || r.Error == "" || r.Write["points_sent"] != 0 || !strings.Contains(stderr.String(), "ERROR:") {
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 || r.Error == "" || r.Write["points_sent"] != 0 || !strings.Contains(stderr.String(), "ERROR:") {
 				t.Fatalf("quota loss did not fail loudly: report=%+v err=%v stderr=%s", r, err, stderr.String())
 			}
 		} else if err != nil || r.Error != "" || r.Write["points_sent"] != 9 {

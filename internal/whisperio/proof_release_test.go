@@ -57,13 +57,14 @@ func TestContinuationProofReleaseDifferential(t *testing.T) {
 			}
 			old := proof(stores[0])
 			proof(stores[1])
-			if mode == "ttl" {
+			switch mode {
+			case "ttl":
 				now += 2
-			} else if mode == "reset" {
+			case "reset":
 				if _, err := stores[0].ResetMutationProofs(t.Context()); err != nil {
 					t.Fatal(err)
 				}
-			} else {
+			default:
 				if r := stores[0].ReleaseMutationProofs(t.Context(), []store.ProofRelease{{Name: "proof"}}); r[0].Released != 1 {
 					t.Fatal(r)
 				}
