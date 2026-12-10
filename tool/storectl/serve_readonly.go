@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -84,6 +85,10 @@ func openReadOnlySource(config string) (*chunkstore.Store, buckyd.Config, error)
 }
 
 func serveReadOnly(args []string) error {
+	return serveReadOnlyWithListener(args, net.Listen)
+}
+
+func serveReadOnlyWithListener(args []string, bind func(string, string) (net.Listener, error)) error {
 	flags := flag.NewFlagSet("storectl serve-readonly", flag.ContinueOnError)
 	config := flags.String("config", "", "go-carbon configuration for the stopped store (required)")
 	listen := flags.String("listen", "127.0.0.1:4243", "source API listen address")
@@ -95,10 +100,10 @@ func serveReadOnly(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runReadOnlySource(ctx, *config, *listen)
+	return runReadOnlySource(ctx, *config, *listen, bind)
 }
 
-func runReadOnlySource(ctx context.Context, config, listen string) (err error) {
+func runReadOnlySource(ctx context.Context, config, listen string, bind func(string, string) (net.Listener, error)) (err error) {
 	db, cfg, err := openReadOnlySource(config)
 	if err != nil {
 		return err
@@ -113,7 +118,13 @@ func runReadOnlySource(ctx context.Context, config, listen string) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, service.Stop()) }()
-	if err := service.Start(); err != nil {
+	if err := service.StartWithListener(func(network, address string) (net.Listener, error) {
+		listener, err := bind(network, address)
+		if err == nil {
+			listen = listener.Addr().String()
+		}
+		return listener, err
+	}); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "storectl read-only source listening on %s\n", listen)
