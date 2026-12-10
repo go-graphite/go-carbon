@@ -345,14 +345,19 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 		// bridged is whether the aggregator's buffer must bridge the gap.
 		bridged bool
 	}{
+		{"rollback seen in the service manager", "old", true, true, true},
 		{"store input handoff", "handoff", true, false, true},
 		{"rollback to a release without store input handoff", "old", true, false, true},
-		{"rollback seen in the service manager", "old", true, true, true},
 		{"release without store input handoff", "old", false, false, true},
 		{"capable successor never asks", "silent", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if isolatedFallbackTestProcess(t) {
+			if tc.serviceManager {
+				// The legacy successor needs the sender's bounded outage window.
+				if isolatedTestProcessSerial(t) {
+					return
+				}
+			} else if isolatedFallbackTestProcess(t) {
 				return
 			}
 			defer zapwriter.Test()()

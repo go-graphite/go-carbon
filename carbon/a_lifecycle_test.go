@@ -2,15 +2,15 @@ package carbon
 
 import "testing"
 
+// Register the exclusive rollback before other matrices submit storage work.
+func TestStoreInputFallbackKeepsEveryPoint(t *testing.T) {
+	runLifecycleMatrix(t, "store and input handoff fallback", testStoreInputFallbackKeepsEveryPoint)
+}
+
 // Schedule the longest independent matrices first so their waits overlap the
 // shorter application tests. Their cases have private processes and fixtures.
 func TestPendingReadsBeforePersistenceAndInput(t *testing.T) {
 	runLifecycleMatrix(t, "pending reads across checkpoint formats", testPendingReadFormats)
-}
-
-func TestStoreInputFallbackKeepsEveryPoint(t *testing.T) {
-	parallelTestMatrix(t)
-	testStoreInputFallbackKeepsEveryPoint(t)
 }
 
 func TestSharedStoreRestartHandsInputOver(t *testing.T) {

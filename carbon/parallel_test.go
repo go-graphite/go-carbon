@@ -66,7 +66,7 @@ func isolatedTestProcess(t *testing.T) bool {
 // senders. The other handoff matrices use the ordinary storage process limit.
 func isolatedFallbackTestProcess(t *testing.T) bool {
 	t.Helper()
-	return isolatedTestProcessMode(t, parallelTestProcess, isolatedFallbackSlots)
+	return isolatedTestProcessMode(t, lifecycleTestProcess, isolatedFallbackSlots)
 }
 
 // A matrix may overlap when its cases isolate their process-global state.
