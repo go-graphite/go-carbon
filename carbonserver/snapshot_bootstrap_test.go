@@ -71,13 +71,19 @@ func TestSnapshotBootstrapFromSavedCatalogue(t *testing.T) {
 
 func TestSnapshotBootstrapFallback(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"old-format", "unordered", "cancelled", "truncated"} {
+	cache, root, _ := snapshotFixture(t)
+	before, err := os.ReadFile(snapshotManifestPath(cache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordered, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cancellation uses the intact source. Each later case writes its own
+	// input at the same path and checks that the original manifest survives.
+	for _, kind := range []string{"cancelled", "old-format", "unordered", "truncated"} {
 		t.Run(kind, func(t *testing.T) {
-			cache, root, _ := snapshotFixture(t)
-			before, err := os.ReadFile(snapshotManifestPath(cache))
-			if err != nil {
-				t.Fatal(err)
-			}
 			var stop chan struct{}
 			switch kind {
 			case "old-format":
@@ -99,11 +105,7 @@ func TestSnapshotBootstrapFallback(t *testing.T) {
 				stop = make(chan struct{})
 				close(stop)
 			case "truncated":
-				info, err := os.Stat(cache)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err = os.Truncate(cache, info.Size()/2); err != nil {
+				if err := os.WriteFile(cache, ordered[:len(ordered)/2], 0600); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -229,26 +229,31 @@ func TestIndexSnapshotReplacementKeepsActiveMappings(t *testing.T) {
 
 func TestIndexSnapshotRejectsUnvalidatedGeneration(t *testing.T) {
 	t.Parallel()
-	for _, mutation := range []string{"checksum", "truncate", "source", "root", "version", "count", "path"} {
+	cache, root, _ := snapshotFixture(t)
+	path := snapshotManifestPath(cache)
+	saved, err := readIndexSnapshotManifest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mutate the manifest or point it at a damaged file. Replace the shared
+	// source cache last, after all checks that need its original identity.
+	for _, mutation := range []string{"checksum", "truncate", "root", "version", "count", "path", "source"} {
 		t.Run(mutation, func(t *testing.T) {
-			cache, root, _ := snapshotFixture(t)
-			path := snapshotManifestPath(cache)
-			manifest, err := readIndexSnapshotManifest(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			manifest, root := *saved, root
 			switch mutation {
 			case "checksum":
-				f, err := os.OpenFile(filepath.Join(filepath.Dir(cache), manifest.Metadata.Name), os.O_WRONLY, 0)
+				data, err := os.ReadFile(filepath.Join(filepath.Dir(cache), manifest.Metadata.Name))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err = f.WriteAt([]byte{255}, 0); err != nil {
+				data[0] ^= 0xff
+				manifest.Metadata.Name = ".carbon-index-corrupt.meta"
+				if err := os.WriteFile(filepath.Join(filepath.Dir(cache), manifest.Metadata.Name), data, 0600); err != nil {
 					t.Fatal(err)
 				}
-				f.Close()
 			case "truncate":
-				if err := os.Truncate(filepath.Join(filepath.Dir(cache), manifest.Index.Name), 1); err != nil {
+				manifest.Index.Name = ".carbon-index-truncated.fst"
+				if err := os.WriteFile(filepath.Join(filepath.Dir(cache), manifest.Index.Name), []byte{0}, 0600); err != nil {
 					t.Fatal(err)
 				}
 			case "source":
