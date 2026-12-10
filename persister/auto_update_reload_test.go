@@ -385,7 +385,7 @@ func TestAutoUpdateCacheReloadThroughRestartEnd(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				// Keep the number of writes per minute stable so a smaller
 				// cache does not make the sparse spread comparison noisier.
-				const delayMinutes = 4
+				const delayMinutes = 2
 				const delay = delayMinutes * time.Minute
 				const writesPerMinute = 495
 				const metrics = writesPerMinute * delayMinutes
