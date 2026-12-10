@@ -352,8 +352,9 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 		{"capable successor never asks", "silent", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.serviceManager {
-				// The legacy successor needs the sender's bounded outage window.
+			if tc.successor == "old" {
+				// Legacy successors must reopen input within the sender's
+				// bounded outage window. Keep other storage starts out of it.
 				if isolatedTestProcessSerial(t) {
 					return
 				}
