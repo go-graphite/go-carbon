@@ -435,7 +435,11 @@ func startupDirectCrashChild(t *testing.T, stage string, stamp int64) {
 			t.Fatal(err)
 		}
 	}
-	awaitCapture(t, func() bool { return app.Cache.Size() == 3 && allCaptureLive(s) })
+	// Applying the points changes the cache before publishing the shard's
+	// applied position. A crash during sealing requires the latter as well.
+	awaitCapture(t, func() bool {
+		return app.Cache.Size() == 3 && s.replayedPoints.Load() == 3 && allCaptureLive(s)
+	})
 	for _, sh := range s.shards {
 		if err := sh.sync(); err != nil {
 			t.Fatal(err)
