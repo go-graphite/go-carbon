@@ -23,18 +23,23 @@ import (
 
 func testPendingReadFormats(t *testing.T) {
 	for _, format := range []string{"legacy", "compact", "blocks"} {
-		t.Run(format, func(t *testing.T) { testPendingReadsBeforePersistenceAndInput(t, format, false) })
+		t.Run(format, func(t *testing.T) {
+			if isolatedLifecycleCase(t) {
+				return
+			}
+			testPendingReadsBeforePersistenceAndInput(t, format, false)
+		})
 	}
 }
 
 func TestPendingReadsAfterSavedIndexAdvance(t *testing.T) {
+	if isolatedTestProcess(t) {
+		return
+	}
 	testPendingReadsBeforePersistenceAndInput(t, "blocks", true)
 }
 
 func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, advanceIndex bool) {
-	if isolatedTestProcess(t) {
-		return
-	}
 	defer zapwriter.Test()()
 	root := t.TempDir()
 	config := testConfig(t, root)
