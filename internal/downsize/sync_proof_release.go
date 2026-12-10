@@ -213,8 +213,11 @@ func releaseProofCatalog(ctx context.Context, f *os.File, task *proofCleanupTask
 				break
 			}
 			name, _, _, parseErr := parseUnionLine(line[:len(line)-1])
-			if parseErr != nil || line[len(line)-1] != '\n' {
-				return fmt.Errorf("invalid cleanup catalog at %d: %v", offset, parseErr)
+			if parseErr != nil {
+				return fmt.Errorf("invalid cleanup catalog at %d: %w", offset, parseErr)
+			}
+			if line[len(line)-1] != '\n' {
+				return fmt.Errorf("invalid cleanup catalog at %d: <nil>", offset)
 			}
 			names = append(names, name)
 			offset += int64(len(line))

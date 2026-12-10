@@ -54,8 +54,11 @@ func resolveEndpoint(ctx context.Context, raw string) (string, error) {
 		return raw, nil
 	}
 	addrs, err := lookupHost(ctx, host)
-	if err != nil || len(addrs) == 0 {
-		return "", fmt.Errorf("cannot resolve host %q: %v", host, err)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve host %q: %w", host, err)
+	}
+	if len(addrs) == 0 {
+		return "", fmt.Errorf("cannot resolve host %q: <nil>", host)
 	}
 	pick := addrs[0]
 	for _, a := range addrs {

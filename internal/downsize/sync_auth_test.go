@@ -101,7 +101,8 @@ func TestSyncJWTDoesNotEscapeStoreOriginsAndFailsClosed(t *testing.T) {
 	}
 	resp.Body.Close()
 	withSyncJWT(client, auth, server.URL)
-	if _, err := client.Get(server.URL); err == nil {
+	if resp, err := client.Get(server.URL); err == nil {
+		resp.Body.Close()
 		t.Fatal("missing secret allowed request")
 	} else if errors.Is(err, context.Canceled) || err.Error() == "private secret material" {
 		t.Fatal("secret reader error leaked")
