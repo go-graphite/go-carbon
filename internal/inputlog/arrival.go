@@ -5,8 +5,8 @@ import (
 	"errors"
 )
 
-// Arrival metadata uses a zstd skippable frame: older readers ignore it and
-// decode identical point bytes. The ordinary input-log payload CRC covers it.
+// Version 1 stores absolute arrivals in a zstd skippable frame. The ordinary
+// input-log payload CRC covers the metadata in both versions.
 const arrivalMagic = 0x184d2a50
 
 func appendArrivalFrame(dst, ages []byte) []byte {
@@ -44,4 +44,28 @@ func arrivalFrame(payload []byte, scratch []int64) ([]int64, error) {
 		raw = raw[k:]
 	}
 	return ages, nil
+}
+
+// Version 2 appends a sparse column after the zstd point frame, followed by
+// its uint32 little-endian length. Each entry is a uvarint count of skipped
+// metric groups followed by a signed varint delta in nanoseconds. An omitted
+// group has a zero delta. Predict from the metric's previous arrival in this
+// segment, or the preceding group's arrival in this frame for a new metric
+// (zero for the first group). Addition and subtraction wrap at 64 bits.
+func appendArrivalDeltas(dst, deltas []byte) []byte {
+	dst = append(dst, deltas...)
+	return binary.LittleEndian.AppendUint32(dst, uint32(len(deltas)))
+}
+
+func splitArrivalDeltas(payload []byte) (compressed, deltas []byte, err error) {
+	if len(payload) < 4 {
+		return nil, nil, errFrame
+	}
+	end := len(payload) - 4
+	n := binary.LittleEndian.Uint32(payload[end:])
+	if uint64(n) > uint64(end) {
+		return nil, nil, errFrame
+	}
+	start := end - int(n)
+	return payload[:start], payload[start:end], nil
 }

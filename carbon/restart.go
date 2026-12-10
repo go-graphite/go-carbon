@@ -207,7 +207,7 @@ func (app *App) lastAlive() time.Time {
 			if e.IsDir() || !keep(e.Name()) {
 				continue
 			}
-			if info, err := e.Info(); err == nil && info.ModTime().After(newest) {
+			if info, err := e.Info(); err == nil && info.Mode().IsRegular() && info.ModTime().After(newest) {
 				newest = info.ModTime()
 			}
 		}

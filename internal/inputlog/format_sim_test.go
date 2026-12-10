@@ -112,7 +112,7 @@ func simVariants() []func() simVariant {
 					bits := math.Float64bits(e.Value)
 					dst = binary.AppendUvarint(dst, zigzag(e.Timestamp-prev.ts))
 					dst = appendXor(dst, bits^prev.bits)
-					prev = lastPoint{e.Timestamp, bits}
+					prev = lastPoint{ts: e.Timestamp, bits: bits}
 				}
 			}
 			return dst
@@ -131,7 +131,7 @@ func simVariants() []func() simVariant {
 				rows = binary.AppendUvarint(rows, uint64(id))
 				rows = binary.AppendUvarint(rows, zigzag(e.Timestamp-s.last[id].ts))
 				rows = appendXor(rows, bits^s.last[id].bits)
-				s.last[id] = lastPoint{e.Timestamp, bits}
+				s.last[id] = lastPoint{ts: e.Timestamp, bits: bits}
 			}
 			return append(append(dst, names...), rows...)
 		}), reset: s.reset}

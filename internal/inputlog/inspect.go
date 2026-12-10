@@ -41,6 +41,9 @@ func Inspect(ctx context.Context, input io.Reader, limits InspectLimits, visit f
 	if !ok || segment.seq == 0 {
 		return stats, errors.New("invalid snapshot segment header")
 	}
+	if !segment.supported() {
+		return stats, fmt.Errorf("%w %q", errSegmentVersion, segment.version)
+	}
 	stats.Bytes, stats.Segment = segmentHeaderSize, segment.seq
 	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(2*maxFrameRaw))
 	if err != nil {
@@ -83,7 +86,7 @@ func Inspect(ctx context.Context, input io.Reader, limits InspectLimits, visit f
 		before := len(stream.names)
 		var count int
 		var visitErr error
-		raw, count, err = decodeFrame(decoder, replayFrame{payload: payload, h: frame, seq: segment.seq, apply: true}, raw[:0], stream, func(p *points.Points) {
+		raw, count, err = decodeFrame(decoder, replayFrame{payload: payload, h: frame, version: segment.version, seq: segment.seq, apply: true}, raw[:0], stream, func(p *points.Points) {
 			if visit != nil && visitErr == nil {
 				visitErr = visit(p)
 			}

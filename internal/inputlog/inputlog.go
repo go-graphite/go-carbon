@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -95,6 +96,8 @@ type PressureSource interface {
 }
 
 type Options struct {
+	// CompactArrival writes v2 segments. Replay supports v1 and v2 regardless.
+	CompactArrival bool
 	// SyncInterval is the group commit period. A crash loses at most the
 	// input of one interval plus one cycle's encode and write time.
 	SyncInterval time.Duration
@@ -139,6 +142,7 @@ var ErrClosed = errors.New("input log closed")
 
 type segment struct {
 	seq, salt uint64
+	version   byte
 	path      string
 	file      *os.File
 	size      int64
@@ -203,6 +207,10 @@ type Log struct {
 	shardsPer    int
 	gen          uint64
 	active       *segment
+	guardPresent bool
+	guardSynced  bool // downgrade guard synced before writing version 2
+	clearHeaders bool // durably clear retired headers when the log contains v2
+	retireErr    error
 	live         []*segment // oldest first; active is last
 	spares       []string
 	ticks        []tick // first frame of every cycle that wrote, oldest first
@@ -287,6 +295,9 @@ type Metrics struct {
 	// Segments counts segments in use; DiskBytes, the bytes of every
 	// segment and spare file.
 	Segments, DiskBytes int64
+	// V2Segments counts v2 segments until their headers are durably cleared.
+	// WriteVersion is the format (1 or 2) selected for new segments.
+	V2Segments, WriteVersion int64
 	// OldestUnpersisted is the age of the oldest cycle still holding a
 	// point not yet persisted, zero when none.
 	OldestUnpersisted time.Duration
@@ -304,6 +315,7 @@ func (l *Log) Metrics() Metrics {
 		WriteErrors: l.total.writeErrors.Load(), Relogged: l.total.relogged.Load(), Unlogged: l.total.unlogged.Load(),
 		ReplayedPoints: l.total.replayed.Load(), ReplayDuration: time.Duration(l.total.replayNanos.Load()),
 		Segments: l.stat.liveSegments.Load(), DiskBytes: l.total.diskBytes.Load(),
+		V2Segments: l.stat.v2Segments.Load(), WriteVersion: int64(l.writeVersion() - '0'),
 		OldestUnpersisted: time.Duration(l.total.oldestNanos.Load()),
 	}
 }
@@ -312,6 +324,14 @@ type stats struct {
 	bytes, frames, writes, syncs, syncNanos, points  atomic.Int64
 	created, recycled, removed, errors, relogged     atomic.Int64
 	liveSegments, spareSegments, pinned, lastDropped atomic.Int64
+	v2Segments                                       atomic.Int64
+}
+
+func (l *Log) writeVersion() byte {
+	if l.opts.CompactArrival {
+		return segmentV2
+	}
+	return segmentV1
 }
 
 // Open locks dir, waiting while a predecessor holds it, and finds the points
@@ -348,7 +368,7 @@ func Open(dir string, opts Options) (*Log, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &Log{dir: dir, opts: opts, logger: opts.Logger, unlock: unlock, nextSeq: 1}
+	l := &Log{dir: dir, opts: opts, logger: opts.Logger, unlock: unlock, nextSeq: 1, clearHeaders: opts.CompactArrival}
 	if err = l.scan(); err != nil {
 		l.closeFiles()
 		_ = unlock()
@@ -369,8 +389,19 @@ func (l *Log) scan() error {
 	}
 	for _, e := range entries {
 		name := e.Name()
+		if name == downgradeGuard {
+			l.guardPresent = true
+			continue
+		}
 		if e.IsDir() || (!strings.HasSuffix(name, logSuffix) && !strings.HasSuffix(name, spareSuffix)) {
 			continue
+		}
+		// A crash can leave a cleared or unwritten .log file. Reserve its
+		// filename as well as the sequence numbers in valid headers.
+		if stem, _, _ := strings.Cut(name, "."); len(stem) == 16 {
+			if seq, err := strconv.ParseUint(stem, 16, 64); err == nil {
+				l.nextSeq = max(l.nextSeq, seq+1)
+			}
 		}
 		path := filepath.Join(l.dir, name)
 		seg, err := openSegment(path)
@@ -386,6 +417,32 @@ func (l *Log) scan() error {
 		}
 		l.recovered = append(l.recovered, seg)
 		l.nextSeq = max(l.nextSeq, seg.seq+1)
+		// Store-copy recovery installs the segment prefixes without the guard.
+		if seg.version == segmentV2 {
+			l.clearHeaders = true
+			l.stat.v2Segments.Add(1)
+			if err := l.syncDowngradeGuard(); err != nil {
+				return err
+			}
+		}
+	}
+	if l.guardPresent && !l.opts.CompactArrival {
+		// A predecessor may have stopped between clearing a header and
+		// syncing it. Make those clears durable before removing the guard.
+		for _, path := range l.spares {
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				return err
+			}
+			if err := errors.Join(datasync(f), f.Close()); err != nil {
+				return err
+			}
+		}
+	}
+	if l.stat.v2Segments.Load() == 0 {
+		if err := l.clearDowngradeGuard(); err != nil {
+			return err
+		}
 	}
 	slices.SortFunc(l.recovered, func(a, b *segment) int { return compareSeq(a.seq, b.seq) })
 	var frames []frameRef
@@ -446,7 +503,11 @@ func openSegment(path string) (*segment, error) {
 		_ = f.Close()
 		return nil, nil
 	}
-	return &segment{seq: h.seq, salt: h.salt, path: path, file: f, size: info.Size(), end: segmentHeaderSize, synced: info.Size()}, nil
+	if !h.supported() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s: %w %q", path, errSegmentVersion, h.version)
+	}
+	return &segment{seq: h.seq, salt: h.salt, version: h.version, path: path, file: f, size: info.Size(), end: segmentHeaderSize, synced: info.Size()}, nil
 }
 
 // scanFrames appends the segment's valid frames, stopping at the first frame
@@ -487,6 +548,9 @@ func (l *Log) Start(src Source, shards int) {
 		l.spare = make([][]Entry, l.shardsPer*partitions)
 	}
 	l.workers = make([]workerBuffer, l.opts.Workers)
+	for i := range l.parts {
+		l.parts[i].enc.compactArrival = l.opts.CompactArrival
+	}
 	l.enc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest),
 		zstd.WithEncoderConcurrency(l.opts.Workers), zstd.WithEncoderCRC(false))
 	l.adoptRecovered()
@@ -505,10 +569,8 @@ func (l *Log) adoptRecovered() {
 		l.ticks = append(l.ticks, tick{gen: 0, pos: position{first, l.pending[0].off}, at: time.Now()})
 	}
 	for _, seg := range l.recovered {
-		if len(l.pending) > 0 && seg.seq >= first {
+		if len(l.live) > 0 || (len(l.pending) > 0 && seg.seq >= first) || !l.free(seg) {
 			l.live = append(l.live, seg)
-		} else {
-			l.free(seg)
 		}
 	}
 	l.recovered, l.prefix, l.pending = nil, nil, nil
@@ -577,8 +639,14 @@ func (l *Log) Retire() error {
 	l.shutdown()
 	entries, err := os.ReadDir(l.dir)
 	for _, e := range entries {
-		if name := e.Name(); strings.HasSuffix(name, logSuffix) || strings.HasSuffix(name, spareSuffix) {
+		if name := e.Name(); name != downgradeGuard && (strings.HasSuffix(name, logSuffix) || strings.HasSuffix(name, spareSuffix)) {
 			err = errors.Join(err, RetireSegment(filepath.Join(l.dir, name), os.Remove, syncDir))
+		}
+	}
+	if err == nil {
+		path := filepath.Join(l.dir, downgradeGuard)
+		if target, readErr := os.Readlink(path); readErr == nil && target == "." {
+			err = os.Remove(path)
 		}
 	}
 	return errors.Join(err, syncDir(l.dir), l.unlock())
@@ -628,7 +696,7 @@ func (l *Log) cycle() error {
 	l.stage(StageRelog, relog)
 	l.stage(StageTruncate, time.Since(truncated)-relog)
 	l.total.cycles.Add(1)
-	return err
+	return errors.Join(err, l.retireErr)
 }
 
 // target returns the segment for the next cycle's frames: the active one
@@ -705,7 +773,11 @@ func (l *Log) encodePartition(p int, gen, seq uint64, w *workerBuffer) int {
 func (l *Log) compress(part *partitionBuffer, p int, raw []byte, rows int) {
 	start := len(part.out)
 	part.out = l.enc.EncodeAll(raw, part.out)
-	part.out = appendArrivalFrame(part.out, part.enc.frameAges)
+	if part.enc.compactArrival {
+		part.out = appendArrivalDeltas(part.out, part.enc.frameAges)
+	} else {
+		part.out = appendArrivalFrame(part.out, part.enc.frameAges)
+	}
 	payload := part.out[start:]
 	part.frames = append(part.frames, frameMeta{start: start, h: frameHeader{
 		codec: codecStream, partition: uint16(p), length: uint32(len(payload)), rawLength: uint32(len(raw)),
@@ -836,8 +908,54 @@ func (l *Log) roll() error {
 		return err
 	}
 	l.live = append(l.live, seg)
+	if seg.version == segmentV2 {
+		l.stat.v2Segments.Add(1)
+	}
 	l.active, l.wseg, l.woff = seg, seg, 0
-	l.wbuf = segmentHeader{seq: seg.seq, salt: seg.salt, created: time.Now().UnixNano()}.append(l.wbuf[:0])
+	l.wbuf = segmentHeader{version: seg.version, seq: seg.seq, salt: seg.salt, created: time.Now().UnixNano()}.append(l.wbuf[:0])
+	return nil
+}
+
+// Old directory readers try to open all .spare files read-write before
+// recycling them. A symlink to the directory makes that open fail before
+// they can classify a version 2 segment as reusable space. Sync the guard
+// before any version 2 write, including a roll that reuses a spare.
+const downgradeGuard = "input-log-requires-v2.spare"
+
+func (l *Log) syncDowngradeGuard() error {
+	if l.guardSynced {
+		return nil
+	}
+	path := filepath.Join(l.dir, downgradeGuard)
+	if err := os.Symlink(".", path); err != nil {
+		if target, readErr := os.Readlink(path); !errors.Is(err, os.ErrExist) || readErr != nil || target != "." {
+			return err
+		}
+	}
+	l.guardPresent = true
+	if err := syncDir(l.dir); err != nil {
+		return err
+	}
+	l.guardSynced = true
+	return nil
+}
+
+func (l *Log) clearDowngradeGuard() error {
+	if !l.guardPresent || l.opts.CompactArrival {
+		return nil
+	}
+	path := filepath.Join(l.dir, downgradeGuard)
+	target, err := os.Readlink(path)
+	if err == nil && target != "." {
+		return fmt.Errorf("unexpected input log downgrade guard target %q", target)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := RetireSegment(path, os.Remove, syncDir); err != nil {
+		return err
+	}
+	l.guardPresent, l.guardSynced = false, false
 	return nil
 }
 
@@ -847,8 +965,14 @@ func (l *Log) roll() error {
 func (l *Log) newSegment(size int64) (*segment, error) {
 	seq := l.nextSeq
 	l.nextSeq++
+	version := l.writeVersion()
+	if version == segmentV2 {
+		if err := l.syncDowngradeGuard(); err != nil {
+			return nil, err
+		}
+	}
 	path := filepath.Join(l.dir, fmt.Sprintf("%016x%s", seq, logSuffix))
-	seg := &segment{seq: seq, salt: rand.Uint64(), path: path, end: segmentHeaderSize}
+	seg := &segment{seq: seq, salt: rand.Uint64(), version: version, path: path, end: segmentHeaderSize}
 	for len(l.spares) > 0 {
 		spare := l.spares[len(l.spares)-1]
 		l.spares = l.spares[:len(l.spares)-1]
@@ -913,10 +1037,15 @@ func (l *Log) truncate() (relog time.Duration) {
 		l.ticks = l.ticks[1:]
 	}
 	for l.copyPin == nil && len(l.live) > 0 && l.live[0] != l.active && l.live[0].maxGen < l.durable {
-		l.free(l.live[0])
+		if !l.free(l.live[0]) {
+			break
+		}
 		l.live = l.live[1:]
 	}
-	if age := max(uint64(l.opts.MaxAge/l.opts.SyncInterval), 2); l.gen > age && low < l.gen-age {
+	// During downgrade, wait for the persister to confirm the recovered
+	// points before releasing their original v2 segments.
+	drainingV2 := !l.opts.CompactArrival && l.stat.v2Segments.Load() > 0
+	if age := max(uint64(l.opts.MaxAge/l.opts.SyncInterval), 2); !drainingV2 && l.gen > age && low < l.gen-age {
 		at := time.Now()
 		n := int64(l.src.RelogBefore(l.gen-age, relogBudget))
 		relog = time.Since(at)
@@ -930,20 +1059,47 @@ func (l *Log) truncate() (relog time.Duration) {
 	return relog
 }
 
-// free keeps a segment for reuse, or removes it beyond maxSpares. Its old
-// frames are behind every replay start, so neither step needs to be durable.
-func (l *Log) free(seg *segment) {
+// free keeps a segment for reuse, or removes it beyond maxSpares. In a log
+// with v2 segments, clear headers in sequence order so spares neither block
+// rollback nor replay stale v1 frames after later v2 headers are cleared.
+func (l *Log) free(seg *segment) bool {
+	if l.clearHeaders {
+		var blank [segmentHeaderSize]byte
+		_, err := seg.file.WriteAt(blank[:], 0)
+		if err == nil {
+			err = datasync(seg.file)
+		}
+		if err != nil {
+			l.retireErr = err
+			l.logger.Warn("failed to clear retired input log header", zap.String("path", seg.path), zap.Error(err))
+			return false
+		}
+	}
+	if seg.version == segmentV2 {
+		// Keep the gauge positive until the previous reader can open the
+		// directory. A failed unlink or directory sync is retried in order.
+		if l.stat.v2Segments.Load() == 1 {
+			if err := l.clearDowngradeGuard(); err != nil {
+				l.retireErr = err
+				l.logger.Warn("failed to retire input log downgrade guard", zap.Error(err))
+				return false
+			}
+		}
+		l.stat.v2Segments.Add(-1)
+	}
+	l.retireErr = nil
 	_ = seg.file.Close()
 	if len(l.spares) < maxSpares {
 		spare := filepath.Join(l.dir, fmt.Sprintf("%016x%s", seg.seq, spareSuffix))
 		if os.Rename(seg.path, spare) == nil {
 			l.spares = append(l.spares, spare)
 			l.spareSize(spare, max(seg.size, seg.end))
-			return
+			return true
 		}
 	}
 	_ = os.Remove(seg.path)
 	l.stat.removed.Add(1)
+	return true
 }
 
 func (l *Log) spareSize(path string, size int64) {
@@ -999,6 +1155,8 @@ func (l *Log) Stat(send func(metric string, value float64)) {
 	send("syncTimeMs", float64(l.stat.syncNanos.Swap(0))/float64(time.Millisecond))
 	send("liveSegments", float64(l.stat.liveSegments.Load()))
 	send("spareSegments", float64(l.stat.spareSegments.Load()))
+	send("v2Segments", float64(l.stat.v2Segments.Load()))
+	send("writeVersion", float64(l.writeVersion()-'0'))
 	send("pinnedCycles", float64(l.stat.pinned.Load()))
 	// Start may still be publishing the source when the collector establishes
 	// its baseline. Read only the sampled atomic counter, which is zero before

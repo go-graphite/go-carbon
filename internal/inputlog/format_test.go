@@ -81,16 +81,18 @@ func TestDecodeRejectsTruncatedRecords(t *testing.T) {
 }
 
 func TestHeadersRoundTrip(t *testing.T) {
-	sh := segmentHeader{seq: 7, salt: 0xdeadbeef, created: 123}
-	raw := sh.append(nil)
-	if len(raw) != segmentHeaderSize {
-		t.Fatalf("segment header of %d bytes", len(raw))
-	}
-	if got, ok := parseSegmentHeader(raw); !ok || got != sh {
-		t.Fatalf("segment header %+v %v", got, ok)
+	for _, version := range []byte{segmentV1, segmentV2} {
+		sh := segmentHeader{version: version, seq: 7, salt: 0xdeadbeef, created: 123}
+		raw := sh.append(nil)
+		if len(raw) != segmentHeaderSize {
+			t.Fatalf("segment header of %d bytes", len(raw))
+		}
+		if got, ok := parseSegmentHeader(raw); !ok || got != sh {
+			t.Fatalf("segment header %+v %v", got, ok)
+		}
 	}
 	fh := frameHeader{codec: codecStream, partition: 3, salt: 9, length: 10, rawLength: 20, points: 30, replayFrom: position{4, 5}, crc: 6}
-	raw = fh.append(nil)
+	raw := fh.append(nil)
 	if len(raw) != frameHeaderSize {
 		t.Fatalf("frame header of %d bytes", len(raw))
 	}

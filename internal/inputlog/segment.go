@@ -45,9 +45,11 @@ func NewSegmentWriter(file *os.File, sequence uint64) (*SegmentWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	seg := &segment{file: file, path: file.Name(), seq: sequence, salt: rand.Uint64(), end: segmentHeaderSize}
+	// Startup capture files live outside the continuous log's downgrade
+	// lifecycle. Keep them readable by the previous binary across a restart.
+	seg := &segment{file: file, path: file.Name(), seq: sequence, salt: rand.Uint64(), version: segmentV1, end: segmentHeaderSize}
 	w := &SegmentWriter{log: Log{enc: enc, logger: zap.NewNop(), active: seg, wseg: seg}}
-	w.log.wbuf = segmentHeader{seq: sequence, salt: seg.salt, created: time.Now().UnixNano()}.append(nil)
+	w.log.wbuf = segmentHeader{version: seg.version, seq: sequence, salt: seg.salt, created: time.Now().UnixNano()}.append(nil)
 	return w, nil
 }
 func (w *SegmentWriter) Close()           { w.log.enc.Close() }
@@ -225,6 +227,9 @@ func NewSegmentReplay(reader io.ReaderAt) (*SegmentReplay, error) {
 	if !ok {
 		return nil, errFrame
 	}
+	if !seg.supported() {
+		return nil, fmt.Errorf("%w %q", errSegmentVersion, seg.version)
+	}
 	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
 	if err != nil {
 		return nil, err
@@ -283,7 +288,7 @@ func (r *SegmentReplay) next(frontier int64, visit func(*points.Points), borrow 
 	}
 	var n int
 	var err error
-	r.raw, n, err = decodeFrameWith(r.dec, replayFrame{payload: r.payload, h: h, seq: r.seg.seq, off: r.offset, apply: true}, r.raw[:0], &r.streams[h.partition], visit, borrow)
+	r.raw, n, err = decodeFrameWith(r.dec, replayFrame{payload: r.payload, h: h, version: r.seg.version, seq: r.seg.seq, off: r.offset, apply: true}, r.raw[:0], &r.streams[h.partition], visit, borrow)
 	if err != nil {
 		return r.offset, 0, err
 	}
