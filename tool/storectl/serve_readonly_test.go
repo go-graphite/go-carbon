@@ -542,7 +542,9 @@ func TestServeReadOnlyFailsClosed(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			t.Parallel()
 			root := filepath.Join(t.TempDir(), "store")
-			if failure != "missing-store" {
+			// A newly opened writer holds the real store lock without
+			// scheduling deletion of obsolete files from a previous open.
+			if failure != "missing-store" && failure != "active-writer" {
 				if err := os.CopyFS(root, os.DirFS(seed)); err != nil {
 					t.Fatal(err)
 				}
@@ -580,6 +582,8 @@ func TestServeReadOnlyFailsClosed(t *testing.T) {
 			defer cancel()
 			if err := runReadOnlySource(ctx, config, "127.0.0.1:0"); err == nil {
 				t.Fatal("invalid source started")
+			} else if failure == "active-writer" && !strings.Contains(err.Error(), "store lock already held") {
+				t.Fatalf("read-only source failed to reject the writer's lock: %v", err)
 			}
 			if before != nil {
 				sourceUnchanged(t, root, before)
