@@ -232,11 +232,12 @@ func (s *streamEncoder) encodeFrame(w *streamScratch, rows []row, defined int, n
 				at = r.arrival
 			}
 		}
-		if !s.compactArrival {
+		switch {
+		case !s.compactArrival:
 			ages = binary.AppendVarint(ages, at)
-		} else if at == want.arrival {
+		case at == want.arrival:
 			skipped++
-		} else {
+		default:
 			ages = binary.AppendUvarint(ages, skipped)
 			ages = binary.AppendVarint(ages, at-want.arrival)
 			skipped = 0

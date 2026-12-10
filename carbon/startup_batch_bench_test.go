@@ -88,23 +88,24 @@ func BenchmarkCaptureBatchReplay(b *testing.B) {
 			for range b.N {
 				source := stream.Next()
 				var err error
-				if mode == "inputlog" {
+				switch mode {
+				case "inputlog":
 					seg := &startupSegment{file: file, source: source}
 					seg.size.Store(int64(len(inputWire)))
 					_, err = s.replayInputSegment(seg, sink, 0, func(int64, int) {})
-				} else if mode != "original" {
-					wire := encoded
-					if mode == "grouped-capture" {
-						wire = groupedEncoded
-					}
-					_, err = s.replayCaptureBatches(bytes.NewReader(wire), source, sink, func(int64, int) {})
-				} else {
+				case "original":
 					_, err = recovery.ReadCaptureFramesPipeline(bytes.NewReader(encoded), 4<<20, func(raw []byte, _ int, _ <-chan struct{}) (int64, error) { return captureMetricBytes(raw, core) }, func(raw []byte, n int, _, cost int64) error {
 						if !core.HasRecoveryCapacityBatch(n, cost) {
 							b.Fatal("admission")
 						}
 						return sh.apply(raw, source, sink)
 					})
+				default:
+					wire := encoded
+					if mode == "grouped-capture" {
+						wire = groupedEncoded
+					}
+					_, err = s.replayCaptureBatches(bytes.NewReader(wire), source, sink, func(int64, int) {})
 				}
 				if err != nil {
 					b.Fatal(err)

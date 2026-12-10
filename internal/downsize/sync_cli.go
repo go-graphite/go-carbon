@@ -497,7 +497,7 @@ func SyncMain(ctx context.Context, args []string) error {
 	}
 	if errors.Is(err, ErrSyncResidual) {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(exitSyncResidual)
+		os.Exit(exitSyncResidual) //nolint:gocritic // Preserve the immediate CLI exit with the residual-specific status.
 	}
 	return err
 }

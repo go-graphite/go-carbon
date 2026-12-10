@@ -279,14 +279,15 @@ func (s *syncer) discover(ctx context.Context) error {
 			}
 		}
 		owned := s.owner == nil || mask != 0 && s.owner(head)
-		if !owned {
+		switch {
+		case !owned:
 			notOwned++
-		} else if s.o.changedSince > 0 && mask != 0 && changed == 0 {
+		case s.o.changedSince > 0 && mask != 0 && changed == 0:
 			// No donor wrote it since --changed-since: its window points are
 			// what the earlier verified copy proved. Counted, never in scope.
 			unchanged++
 			s.prog.done.Add(1)
-		} else {
+		default:
 			names++
 			s.prog.done.Add(1)
 			t := 0

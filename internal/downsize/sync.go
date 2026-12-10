@@ -838,11 +838,12 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 		if e != nil {
 			return syncCopyResult{}, e
 		}
-		if skip {
+		switch {
+		case skip:
 			resolved = append(resolved, syncSkip{n, "quarantined_or_policy_skipped"})
-		} else if excluded[n] {
+		case excluded[n]:
 			resolved = append(resolved, syncSkip{n, "expected_absent_target_expiration"})
-		} else {
+		default:
 			selected = append(selected, n)
 		}
 	}
