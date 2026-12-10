@@ -41,7 +41,7 @@ func TestCreateAtomicPublishesCompleteFile(t *testing.T) {
 			observed <- err
 		}()
 		if err := <-observed; !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("reader during archive allocation: got %v, want file absent", err)
+			return nil, fmt.Errorf("reader during archive allocation: got %w, want file absent", err)
 		}
 		if err := os.WriteFile(tmp, want, 0600); err != nil {
 			return nil, err
