@@ -4,26 +4,32 @@ package carbon
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
+	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-carbon/receiver/tcp"
+	"github.com/klauspost/compress/zstd"
 	"github.com/lomik/zapwriter"
 )
 
@@ -102,6 +108,73 @@ func TestEarlyHandoffInputFits(t *testing.T) {
 				t.Fatalf("fits = %v, want %v", got, tc.expect)
 			}
 		})
+	}
+}
+
+func TestLoadInputTailsPreservesCreationAdmission(t *testing.T) {
+	app := New("")
+	app.Config = NewConfig()
+	app.Config.Dump.Enabled = true
+	app.Config.Dump.Path = t.TempDir()
+	app.pendingDone = make(chan struct{}) // The checkpoint owns source retirement.
+
+	core := cache.New()
+	defer core.Stop()
+	core.SetCreationThrottle(func(p *points.Points, exists bool) bool {
+		return !exists && strings.HasPrefix(p.Metric, "full.")
+	})
+	core.SetThrottleWithHash(func(*points.Points, bool, uint64, *any) bool { return true })
+
+	checkpoint := points.OnePoint("full.checkpoint", 1, 1)
+	journal := points.OnePoint("full.journal", 2, 1)
+	legacy := points.OnePoint("open.metric", math.Copysign(0, -1), 3)
+	correction := points.OnePoint(legacy.Metric, math.Float64frombits(0x7ff8000000000012), 3)
+	existing := points.OnePoint("full.existing", 4, 1)
+	appendExisting := points.OnePoint(existing.Metric, 5, 2)
+	core.AddRestoredBeforeInput(checkpoint.Copy())
+	core.AddRestoredBeforeInput(existing.Copy())
+	var accepted cache.RecoveryStream
+	core.AddRecoveredFrom(journal.Copy(), accepted.NextJournal())
+
+	const tail = "input.1.tail.bin"
+	const segment = tail + ".capture-epoch-00000000000000000001.000000.000000000000.tail.bin"
+	raw := points.OnePoint("full.legacy", 1, 1).AppendBinary(nil)
+	if err := os.WriteFile(filepath.Join(app.Config.Dump.Path, tail), legacy.AppendBinary(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw = points.OnePoint("full.capture", 1, 1).AppendBinary(raw[:0])
+	raw = appendExisting.AppendBinary(correction.AppendBinary(raw))
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	if err := os.WriteFile(filepath.Join(app.Config.Dump.Path, segment), capturetest.Encode(enc, raw, nil, 3), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.loadInputTails(core); err != nil {
+		t.Fatal(err)
+	}
+	if core.Has("full.legacy") || core.Has("full.capture") || core.AdmissionStats().Throttled != 2 {
+		t.Fatal("raw new names bypassed creation admission")
+	}
+	source := app.pendingInputTailSource
+	if !slices.Equal(app.pendingInputTails, []string{tail, segment}) || source == nil || source.Pending() != 2 {
+		t.Fatalf("wrong retained tail generation: %v, source %v", app.pendingInputTails, source)
+	}
+	for _, want := range []*points.Points{
+		checkpoint, journal,
+		existing.Add(appendExisting.Data[0].Value, 2),
+		legacy.Add(correction.Data[0].Value, 3),
+	} {
+		got, ok := core.PopNotConfirmed(want.Metric)
+		if !ok || !bytes.Equal(got.AppendBinary(nil), want.AppendBinary(nil)) {
+			t.Fatalf("replay changed accepted point bytes for %s", want.Metric)
+		}
+		core.Confirm(got)
+	}
+	if !core.IsEmpty() || source.Pending() != 0 {
+		t.Fatalf("replay drain left a retained source with %d batches", source.Pending())
 	}
 }
 
