@@ -298,7 +298,7 @@ func testRestartHandsInputOver(t *testing.T) {
 		{"legacy shared owner reads only", false, true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if isolatedTestProcess(t) {
+			if isolatedLifecycleCase(t) {
 				return
 			}
 			defer zapwriter.Test()()

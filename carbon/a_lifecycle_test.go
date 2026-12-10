@@ -5,8 +5,7 @@ import "testing"
 // Schedule the longest independent matrices first so their waits overlap the
 // shorter application tests. Their cases have private processes and fixtures.
 func TestPendingReadsBeforePersistenceAndInput(t *testing.T) {
-	t.Parallel() // Children own isolated processes in the bounded storage pool.
-	testPendingReadFormats(t)
+	runLifecycleMatrix(t, "pending reads across checkpoint formats", testPendingReadFormats)
 }
 
 func TestStoreInputFallbackKeepsEveryPoint(t *testing.T) {
@@ -15,13 +14,11 @@ func TestStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 }
 
 func TestSharedStoreRestartHandsInputOver(t *testing.T) {
-	parallelTestMatrix(t)
-	testSharedStoreRestartHandsInputOver(t)
+	runLifecycleMatrix(t, "shared-store input handoff", testSharedStoreRestartHandsInputOver)
 }
 
 func TestRestartHandsInputOver(t *testing.T) {
-	parallelTestMatrix(t)
-	testRestartHandsInputOver(t)
+	runLifecycleMatrix(t, "restart and input handoff", testRestartHandsInputOver)
 }
 
 func TestShutdownWaitsForActiveRead(t *testing.T) {
@@ -31,8 +28,7 @@ func TestShutdownWaitsForActiveRead(t *testing.T) {
 }
 
 func TestDumpStopStopsPersisterAlongsideWarmup(t *testing.T) {
-	parallelTestMatrix(t)
-	testDumpStopStopsPersisterAlongsideWarmup(t)
+	runLifecycleMatrix(t, "persister stop during checkpoint warmup", testDumpStopStopsPersisterAlongsideWarmup)
 }
 
 func TestIncrementalBuckydPreservesOwnershipAndMixedIndex(t *testing.T) {

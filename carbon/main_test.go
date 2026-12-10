@@ -17,6 +17,8 @@ import (
 
 const testHandoffSuccessorDir = "GRAPHITE_TEST_HANDOFF_SUCCESSOR_DIR"
 
+var startStorageTestsEarly bool
+
 // Capability probes execute the already running test binary. This avoids shell
 // startup/assessment consuming a handoff deadline on a busy host.
 func TestMain(m *testing.M) {
@@ -39,6 +41,15 @@ func TestMain(m *testing.M) {
 		syscall.Exit(0)
 	}
 	flag.Parse()
+	// Honor the Go runner's admission order when parallelism or shuffling is set.
+	explicitParallel := false
+	flag.Visit(func(f *flag.Flag) {
+		explicitParallel = explicitParallel || f.Name == "test.parallel"
+	})
+	startStorageTestsEarly = !explicitParallel && flag.Lookup("test.shuffle").Value.String() == "off"
+	if !explicitParallel {
+		_ = flag.Set("test.parallel", strconv.Itoa(cap(isolatedTestSlots)))
+	}
 
 	// Integration fixtures write only a few MiB. Production's percentage-based
 	// reserve can exceed all remaining space on a shared development machine,

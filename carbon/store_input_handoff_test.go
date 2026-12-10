@@ -122,7 +122,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 		{"successor never asks", true, true, false, "silent", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if isolatedTestProcess(t) {
+			if isolatedLifecycleCase(t) {
 				return
 			}
 			defer zapwriter.Test()()
@@ -372,7 +372,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 func testDumpStopStopsPersisterAlongsideWarmup(t *testing.T) {
 	for _, early := range []bool{true, false} {
 		t.Run(fmt.Sprintf("early=%v", early), func(t *testing.T) {
-			if isolatedTestProcess(t) {
+			if isolatedLifecycleCase(t) {
 				return
 			}
 			defer zapwriter.Test()()
