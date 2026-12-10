@@ -481,20 +481,19 @@ func TestAutoUpdateExpiredRestartLimiter(t *testing.T) {
 func TestAutoUpdateRestartSimulation(t *testing.T) {
 	t.Parallel()
 	// Match the original write demand with a smaller resident population.
-	// The last 15-minute window still follows restart admission release.
-	metrics, delay, minutes := 600, 8*time.Minute, 45
+	// The last window starts at the 30-minute restart admission release.
+	metrics, delay, minutes, windowMinutes := 360, 288*time.Second, 40, 10
 	// Spend the existing rate credit on the controller's sampling cadence.
 	// The cache still receives the same one-second arrivals.
 	writeInterval := autoUpdateInterval
 	if v := os.Getenv("AUTO_CAP_SIM_METRICS"); v != "" {
-		delay, minutes, writeInterval = 16*time.Minute, 75, time.Second
+		delay, minutes, windowMinutes, writeInterval = 16*time.Minute, 75, 15, time.Second
 		var err error
 		metrics, err = strconv.Atoi(v)
 		if err != nil || metrics < 1000 {
 			t.Fatal("invalid AUTO_CAP_SIM_METRICS")
 		}
 	}
-	const windowMinutes = 15
 	writeEvery := int(writeInterval / time.Second)
 	// Keep the original cap-to-demand ratios in either fixture geometry.
 	capacityScale := float64(metrics) * (16 * time.Minute).Seconds() / (11_500_000 * delay.Seconds())
@@ -566,7 +565,6 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 				pending := false
 				bins := make([]float64, minutes)
 				var logDrain simulationLogDrain
-				eligible := make([]int64, minutes)
 				var maxAge time.Duration
 				rate := int(math.Ceil(1.6 * float64(metrics) / delay.Seconds()))
 				for second := 0; second < minutes*60; second++ {
@@ -619,14 +617,12 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 						default:
 						}
 					}
-					if second%60 == 59 {
-						eligible[second/60] = c.WriteoutState().Eligible
-					}
 					time.Sleep(time.Second)
 				}
 				maxAge = max(maxAge, c.WriteoutState().OldestAge)
 				cvs := make([]float64, minutes/windowMinutes)
 				means := make([]float64, len(cvs))
+				windowSize := float64(windowMinutes)
 				for window := range cvs {
 					var sum, squares float64
 					for _, n := range bins[window*windowMinutes : (window+1)*windowMinutes] {
@@ -636,27 +632,27 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 					if sum == 0 {
 						t.Fatalf("no restart writeout in window %d-%d min", window*windowMinutes, (window+1)*windowMinutes)
 					}
-					mean := sum / windowMinutes
+					mean := sum / windowSize
 					means[window] = mean / 60
-					cvs[window] = math.Sqrt(max(0, squares/windowMinutes-mean*mean)) / mean
+					cvs[window] = math.Sqrt(max(0, squares/windowSize-mean*mean)) / mean
 				}
 				results[mode] = result{drain: drain, cv: cvs[len(cvs)-1]}
 				t.Logf("restored drain=%s", drain)
-				t.Logf("metrics=%d cv_15m=%0.4f mean_updates_per_second=%0.2f max_point_age=%s", metrics, cvs, means, maxAge)
+				t.Logf("metrics=%d cv_%dm=%0.4f mean_updates_per_second=%0.2f max_point_age=%s", metrics, windowMinutes, cvs, means, maxAge)
 				trough := 30
 				for i := 31; i < len(bins); i++ {
 					if bins[i] < bins[trough] {
 						trough = i
 					}
 				}
-				t.Logf("lowest minute after 30m: minute=%d updates=%.0f eligible_at_end=%d", trough, bins[trough], eligible[trough])
+				t.Logf("lowest minute after 30m: minute=%d updates=%.0f", trough, bins[trough])
 				if auto && os.Getenv("AUTO_CAP_SIM_BASELINE") == "" {
 					for w, cv := range cvs {
 						need := float64(metrics) / delay.Seconds()
 						// A finite urgent prefix can leave an extra live batch for one
 						// full phase after its last write. Wall-clock phases need not
-						// align with these 15-minute reporting buckets.
-						steady := time.Duration(w)*windowMinutes*time.Minute >= drain+delay+autoUpdateSlack(delay)
+						// align with reporting buckets.
+						steady := time.Duration(w*windowMinutes)*time.Minute >= drain+delay+autoUpdateSlack(delay)
 						if steady && (means[w] < need*.95 || means[w] > need*1.10) {
 							t.Errorf("window %d-%d min rate=%g need=%g", w*windowMinutes, (w+1)*windowMinutes, means[w], need)
 						}
