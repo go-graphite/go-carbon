@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/inputlog"
@@ -14,8 +15,13 @@ import (
 // Previously the second chunk of an oversized restored record could take the
 // live overflow/drop branch. Restore must wait for persistence and keep bits.
 func TestRestoredCapacityWaitsWithoutDropping(t *testing.T) {
+	synctest.Test(t, testRestoredCapacityWaitsWithoutDropping)
+}
+
+func testRestoredCapacityWaitsWithoutDropping(t *testing.T) {
 	c := New()
 	c.SetMaxSize(4)
+	defer c.SetMaxSize(0)
 	var quotaCalls atomic.Int64
 	c.SetThrottleWithHash(func(*points.Points, bool, uint64, *any) bool {
 		quotaCalls.Add(1)
@@ -31,6 +37,10 @@ func TestRestoredCapacityWaitsWithoutDropping(t *testing.T) {
 		c.AddRestoredBeforeInput(&points.Points{Metric: "accepted.restore", Data: data})
 		close(done)
 	}()
+	synctest.Wait()
+	if !c.RecoveryBlocked() || c.Size() != maxShardRestoredLogEntries {
+		t.Fatal("oversized restore did not wait for capacity", c.Size())
+	}
 	got := 0
 	deadline := time.Now().Add(5 * time.Second)
 	for got < total && time.Now().Before(deadline) {
@@ -43,7 +53,7 @@ func TestRestoredCapacityWaitsWithoutDropping(t *testing.T) {
 			}
 			c.Confirm(batch)
 		} else {
-			time.Sleep(time.Millisecond)
+			time.Sleep(time.Millisecond) // Advance the restore retry timer.
 		}
 	}
 	select {
@@ -57,17 +67,22 @@ func TestRestoredCapacityWaitsWithoutDropping(t *testing.T) {
 }
 
 func TestRestoredCapacityAllowsGracefulDiversion(t *testing.T) {
+	synctest.Test(t, testRestoredCapacityAllowsGracefulDiversion)
+}
+
+func testRestoredCapacityAllowsGracefulDiversion(t *testing.T) {
 	c := New()
 	c.SetMaxSize(4)
+	defer c.SetMaxSize(0)
 	c.AddRecovered(&points.Points{Metric: "full", Data: make([]points.Point, 4)})
 	done := make(chan struct{})
 	go func() {
 		c.AddRestoredBeforeInput(points.OnePoint("accepted", 42, 7))
 		close(done)
 	}()
-	deadline := time.Now().Add(time.Second)
-	for !c.RecoveryBlocked() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	synctest.Wait()
+	if !c.RecoveryBlocked() {
+		t.Fatal("restore did not wait for capacity before diversion")
 	}
 	var diverted atomic.Int64
 	c.DivertToPointWriter(func(p *points.Points) error {
@@ -148,31 +163,56 @@ func TestRestoredLogPressureCommitsAndReopens(t *testing.T) {
 // Many blocked producers share a single wake and must all retry admission.
 func TestRestoredLogPressureConcurrentWaiters(t *testing.T) {
 	t.Parallel()
-	c := New()
-	c.SetMaxSize(0)
-	l, _ := startInputLog(t, t.TempDir(), c, inputlog.Options{SyncInterval: time.Hour, SegmentSize: 1 << 20})
-	defer c.DisableInputLog()
-	defer l.Kill()
-	const writers, count = 8, 3 * maxShardRestoredLogEntries
-	var wg sync.WaitGroup
-	for range writers {
-		wg.Go(func() {
-			c.AddRestoredBeforeInput(&points.Points{Metric: "same.shard", Data: make([]points.Point, count)})
-		})
-	}
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		c.DisableInputLog()
-		<-done
-		t.Fatal("coalesced pressure stranded a waiter")
-	}
-	if err := l.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	if c.Size() != writers*count || l.Metrics().Unlogged != 0 {
-		t.Fatal("concurrent restore lost points", c.Size(), l.Metrics())
-	}
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		c := New()
+		c.SetMaxSize(0)
+		c.EnableInputLog()
+		defer c.DisableInputLog()
+		const name, writers = "same.shard", 8
+		const staged = maxShardRestoredLogEntries
+		// Fewer than half the writers can fit after each drain, so writers
+		// that wake and still cannot fit must request another commit.
+		const perWriter = staged/(writers/2) + 1
+		data := make([]points.Point, perWriter)
+		// Fill the real restore allowance once. Start the journal owner only
+		// after all writers are blocked on the same drain notification.
+		c.AddRestoredBeforeInput(&points.Points{Metric: name, Data: make([]points.Point, staged)})
+		var wg sync.WaitGroup
+		for range writers {
+			wg.Go(func() {
+				c.AddRestoredBeforeInput(&points.Points{Metric: name, Data: data})
+			})
+		}
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		synctest.Wait()
+		if c.Size() != staged {
+			t.Fatal("a writer bypassed the full restore buffer", c.Size())
+		}
+		select {
+		case <-done:
+			t.Fatal("writers completed before group commit started")
+		default:
+		}
+
+		l, err := inputlog.Open(dir, inputlog.Options{SyncInterval: time.Hour, SegmentSize: 1 << 20, MaxAge: 1000 * time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Kill()
+		l.Start(c, ShardCount)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			c.DisableInputLog()
+			<-done
+			t.Fatal("coalesced pressure stranded a waiter")
+		}
+		syncLog(t, l)
+		const want = staged + writers*perWriter
+		if m := l.Metrics(); c.Size() != want || m.PointsWritten != want || m.Unlogged != 0 {
+			t.Fatal("concurrent restore lost points", c.Size(), m)
+		}
+	})
 }

@@ -407,21 +407,30 @@ func TestPointRefConcurrentPops(t *testing.T) {
 	c.SetMetricExists(func(string) bool { return true })
 	const writers, perWriter, series = 8, 3000, 16
 	names := make([][]byte, series)
-	for i := range names {
-		names[i] = []byte(fmt.Sprintf("shared.metric.%d", i))
+	keys := make([]string, series)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("shared.metric.%d", i)
+		names[i] = []byte(keys[i])
+	}
+	// Retain the first two batches until writers have added successors for
+	// both names. The first writer also keeps its refs across the pops.
+	firstRefs := make([]PointRef, series)
+	var held [2]*points.Points
+	for i := range held {
+		c.AddPointRef(&firstRefs[i], names[i], 0, int64(i))
+		p, ok := c.PopNotConfirmed(keys[i])
+		if !ok {
+			t.Fatal("missing initial batch", keys[i])
+		}
+		held[i] = p
 	}
 	var counted atomic.Int64
 	var wg sync.WaitGroup
-	done := make(chan struct{})
+	ready := make(chan struct{}, 1)
 	wg.Go(func() {
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			for i, name := range names {
-				p, ok := c.PopNotConfirmed(string(name))
+		for range ready {
+			for i := len(held); i < len(keys); i++ {
+				p, ok := c.PopNotConfirmed(keys[i])
 				if !ok {
 					continue
 				}
@@ -437,18 +446,38 @@ func TestPointRefConcurrentPops(t *testing.T) {
 	var producers sync.WaitGroup
 	for w := range writers {
 		producers.Go(func() {
-			refs := make([]PointRef, series)
-			for i := range perWriter {
+			var first int
+			var refs []PointRef
+			if w == 0 {
+				refs, first = firstRefs, len(held)
+			} else {
+				refs = make([]PointRef, series)
+			}
+			for i := first; i < perWriter; i++ {
 				id := (i + w) % series
 				c.AddPointRef(&refs[id], names[id], float64(w), int64(i))
+				// Each writer visits every series once per pass. Coalesce
+				// their progress without continuously rescanning idle shards.
+				if i%series == series-1 {
+					select {
+					case ready <- struct{}{}:
+					default:
+					}
+				}
 			}
 		})
 	}
 	producers.Wait()
-	close(done)
+	close(ready)
 	wg.Wait()
-	for _, name := range names {
-		if p, ok := c.Pop(string(name)); ok {
+	if counted.Load() == 0 {
+		t.Fatal("no points confirmed by the popper")
+	}
+	c.Requeue(held[0])
+	c.Confirm(held[1])
+	counted.Add(int64(len(held[1].Data)))
+	for _, name := range keys {
+		if p, ok := c.Pop(name); ok {
 			counted.Add(int64(len(p.Data)))
 		}
 	}

@@ -20,6 +20,34 @@ func TestStartupCaptureDrainConvergence(t *testing.T) {
 	const updates, intake, replayBudget = 45, 25_500, 30_000 // per 30s
 	const windows, initialLag = 20, 3
 
+	names := make([]string, thinNames+fullNames)
+	for i := range names {
+		names[i] = fmt.Sprintf("metric.%04d", i)
+	}
+	checkpointDir, checkpointRoot := t.TempDir(), t.TempDir()
+	// Generate the immutable checkpoint on the first arm's clock and keep
+	// it for both arms. Each cache gets an independent open and restore.
+	checkpointWritten := false
+	prepareCheckpoint := func(t *testing.T) {
+		t.Helper()
+		if checkpointWritten {
+			return
+		}
+		old := time.Now().Add(-20 * time.Minute)
+		writeRestartCheckpoint(t, checkpointDir, checkpointRoot, func(write func(*points.Points) error) {
+			for i, name := range names {
+				count := 220
+				if i >= thinNames {
+					count = 960
+				}
+				if err := write(restartFixturePoints(name, count, old, 60)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+		checkpointWritten = true
+	}
+
 	type result struct {
 		firstMinute   int
 		lagAtFiveMin  int
@@ -30,22 +58,8 @@ func TestStartupCaptureDrainConvergence(t *testing.T) {
 		t.Helper()
 		var res result
 		synctest.Test(t, func(t *testing.T) {
-			names := make([]string, thinNames+fullNames)
-			for i := range names {
-				names[i] = fmt.Sprintf("metric.%04d", i)
-			}
-			old := time.Now().Add(-20 * time.Minute)
-			c := restartFixtureWithCheckpoint(t, false, func(write func(*points.Points) error) {
-				for i, name := range names {
-					count := 220
-					if i >= thinNames {
-						count = 960
-					}
-					if err := write(restartFixturePoints(name, count, old, 60)); err != nil {
-						t.Fatal(err)
-					}
-				}
-			})
+			prepareCheckpoint(t)
+			c := restoreRestartCheckpoint(t, checkpointDir, checkpointRoot, false)
 			if c.Size() != checkpointPoints {
 				t.Fatalf("checkpoint has %d points, want %d", c.Size(), checkpointPoints)
 			}

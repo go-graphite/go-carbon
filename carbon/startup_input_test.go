@@ -525,14 +525,16 @@ func startupCrashOracleCase(stage string) string {
 
 func startupCrashAppFixture(t *testing.T, direct bool) (string, *Config) {
 	t.Helper()
-	path, cfg := incrementalAppFixture(t)
+	const schema = "[all]\npattern = .*\nretentions = 1s:2m,5s:10m,30s:1h\n"
+	path, cfg := newIncrementalAppConfig(t, schema)
 	// App.Start sets GOMAXPROCS process-wide. Use the same value for each
 	// concurrent recovery and for the setup apps that run before them.
 	cfg.Common.MaxCPU = runtime.GOMAXPROCS(0)
 	cfg.Whisper.OutOfOrder = true
-	if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte("[all]\npattern = .*\nretentions = 1s:2m,5s:10m,30s:1h\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	// Keep migration paused with an unconverted source outside the test
+	// metrics. Only the direct cases need originals for those metrics.
+	seedIncrementalOriginals(t, cfg, "first")
+	incrementalLease(t, cfg, 1, 0)
 	if direct {
 		primeStartupDirectIndex(t, cfg)
 	}
@@ -542,20 +544,19 @@ func startupCrashAppFixture(t *testing.T, direct bool) (string, *Config) {
 func startupCrashSeed(t *testing.T, stamp int64, direct bool) string {
 	t.Helper()
 	path, cfg := startupCrashAppFixture(t, direct)
-	root := filepath.Dir(path)
-	// A store records the identity of its incremental source. All crash
-	// copies read that source with migration paused and write to private
-	// stores, checkpoint directories and journals.
-	source := filepath.Join(t.TempDir(), "source")
-	if err := os.Rename(cfg.Whisper.DataDir, source); err != nil {
+	// Clone only the mutable recovery state. The schema and the paused
+	// migration source stay at their original paths for every crash stage.
+	state := filepath.Join(filepath.Dir(path), "state")
+	if err := os.Mkdir(state, 0700); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Whisper.DataDir = source
-	cfg.Dump.Enabled, cfg.Dump.Path, cfg.Dump.Format = true, filepath.Join(root, "dump"), "compact"
+	cfg.Whisper.StoreDir = filepath.Join(state, filepath.Base(cfg.Whisper.StoreDir))
+	cfg.Carbonserver.FileListCache = filepath.Join(state, filepath.Base(cfg.Carbonserver.FileListCache))
+	cfg.Dump.Enabled, cfg.Dump.Path, cfg.Dump.Format = true, filepath.Join(state, "dump"), "compact"
 	if err := os.Mkdir(cfg.Dump.Path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	cfg.InputLog.Enabled, cfg.InputLog.Path = true, filepath.Join(root, "input-log")
+	cfg.InputLog.Enabled, cfg.InputLog.Path = true, filepath.Join(state, "input-log")
 	cfg.InputLog.SegmentSize = 16 << 20
 	if direct {
 		cfg.Tcp.Enabled, cfg.Tcp.Listen = true, "127.0.0.1:0"
@@ -577,7 +578,7 @@ func startupCrashSeed(t *testing.T, stamp int64, direct bool) string {
 		t.Fatal(err)
 	}
 	old.Stop()
-	return root
+	return path
 }
 
 func startupCrashOracle(t *testing.T, stamp int64, variant string) map[string]startupCrashAnswer {
@@ -673,11 +674,7 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 			if strings.HasPrefix(stage, "direct_") {
 				seed = direct
 			}
-			path, cfg := cloneStartupCrashSeed(t, seed)
-			if stage == "after_pending_retirement" || stage == "during_pending_retirement" {
-				cfg.Whisper.StoreSyncInterval = &Duration{time.Hour}
-				writeSharedConfig(t, path, cfg)
-			}
+			path, cfg := cloneStartupCrashSeed(t, seed, stage)
 			raw, err := os.ReadFile(filepath.Join(cfg.Dump.Path, recovery.ManifestName))
 			if err != nil {
 				t.Fatal(err)
@@ -754,22 +751,25 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 	}
 }
 
-func cloneStartupCrashSeed(t *testing.T, seed string) (string, *Config) {
+func cloneStartupCrashSeed(t *testing.T, seedPath, stage string) (string, *Config) {
 	t.Helper()
-	root := filepath.Join(t.TempDir(), "seed")
-	if err := cloneCrashFixture(seed, root); err != nil {
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	if err := cloneCrashFixture(filepath.Join(filepath.Dir(seedPath), "state"), state); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := ReadConfig(filepath.Join(root, "go-carbon.conf"))
+	cfg, err := ReadConfig(seedPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Whisper.SchemasFilename = filepath.Join(root, filepath.Base(cfg.Whisper.SchemasFilename))
-	cfg.Whisper.StoreDir = filepath.Join(root, filepath.Base(cfg.Whisper.StoreDir))
+	cfg.Whisper.StoreDir = filepath.Join(state, filepath.Base(cfg.Whisper.StoreDir))
 	cfg.Whisper.StoreMigrationControlFile = filepath.Join(root, filepath.Base(cfg.Whisper.StoreMigrationControlFile))
-	cfg.Carbonserver.FileListCache = filepath.Join(root, filepath.Base(cfg.Carbonserver.FileListCache))
-	cfg.Dump.Path = filepath.Join(root, filepath.Base(cfg.Dump.Path))
-	cfg.InputLog.Path = filepath.Join(root, filepath.Base(cfg.InputLog.Path))
+	cfg.Carbonserver.FileListCache = filepath.Join(state, filepath.Base(cfg.Carbonserver.FileListCache))
+	cfg.Dump.Path = filepath.Join(state, filepath.Base(cfg.Dump.Path))
+	cfg.InputLog.Path = filepath.Join(state, filepath.Base(cfg.InputLog.Path))
+	if stage == "after_pending_retirement" || stage == "during_pending_retirement" {
+		cfg.Whisper.StoreSyncInterval = &Duration{time.Hour}
+	}
 	incrementalLease(t, cfg, 2, 0)
 	path := filepath.Join(root, "go-carbon.conf")
 	writeSharedConfig(t, path, cfg)
