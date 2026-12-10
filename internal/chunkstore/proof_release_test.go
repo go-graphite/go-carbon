@@ -35,9 +35,9 @@ func assertNoProofHistory(t *testing.T, s *Store, name string) {
 		t.Fatalf("history survived: %v", err)
 	}
 }
-func proofPointBytes(t *testing.T, s *Store, name string) []byte {
+func proofPointBytes(t *testing.T, s *Store) []byte {
 	t.Helper()
-	snapshot, err := s.Snapshot(t.Context(), name)
+	snapshot, err := s.Snapshot(t.Context(), "proof")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestProofReleasePartialFreshAndIdempotent(t *testing.T) {
 	if fresh == old {
 		t.Fatal("released token survived intervening in-window write")
 	}
-	if !bytes.Equal(proofPointBytes(t, s, "proof"), proofPointBytes(t, oracle, "proof")) {
+	if !bytes.Equal(proofPointBytes(t, s), proofPointBytes(t, oracle)) {
 		t.Fatal("point bytes differ from unreleased oracle")
 	}
 	// A second scope released in the same indexed page sees preceding removals.
@@ -143,7 +143,7 @@ func TestProofResetDurableNamespace(t *testing.T) {
 				t.Fatal(err)
 			}
 			m, _ := s.Metadata(t.Context(), "proof")
-			before := proofPointBytes(t, s, "proof")
+			before := proofPointBytes(t, s)
 			lineage := s.proofLineage
 			for _, key := range []string{"proof/ranges", "proof/ranges0", "proof/identity-sentinel", "receipt/proof-test", "lineage/proof-test"} {
 				if err := s.db.Set([]byte(key), []byte("untouched"), pebble.Sync); err != nil {
@@ -176,7 +176,7 @@ func TestProofResetDurableNamespace(t *testing.T) {
 			defer closeTestStore(t, s)
 			assertNoProofHistory(t, s, "proof")
 			after, _ := s.Metadata(t.Context(), "proof")
-			if after.ID != m.ID || after.Generation != m.Generation || after.Revision != m.Revision || !bytes.Equal(before, proofPointBytes(t, s, "proof")) {
+			if after.ID != m.ID || after.Generation != m.Generation || after.Revision != m.Revision || !bytes.Equal(before, proofPointBytes(t, s)) {
 				t.Fatal("reset changed metric")
 			}
 			for _, key := range []string{"proof/ranges", "proof/ranges0", "proof/identity-sentinel", "receipt/proof-test", "lineage/proof-test"} {

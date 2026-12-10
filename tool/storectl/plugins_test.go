@@ -12,7 +12,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/downsize"
 )
 
-func TestPluginProcess(t *testing.T) {
+func TestPluginProcess(_ *testing.T) {
 	if os.Getenv("STORECTL_TEST_PROCESS") != "1" {
 		return
 	}

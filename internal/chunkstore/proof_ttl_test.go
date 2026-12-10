@@ -375,7 +375,7 @@ func TestProofTTLCorruptMetadataFailsClosed(t *testing.T) {
 	seedProof(t, s)
 	windowProof(t, s)
 	m, _ := s.Metadata(t.Context(), "proof")
-	before := proofPointBytes(t, s, "proof")
+	before := proofPointBytes(t, s)
 	h := ttlHistory(t, s)
 	h.Scopes[0].LastRegistered = -1
 	data, _ := json.Marshal(h)
@@ -388,7 +388,7 @@ func TestProofTTLCorruptMetadataFailsClosed(t *testing.T) {
 	if err := s.UpdateMany(t.Context(), "proof", []Point{{Timestamp: 9900, Value: 42}}); err == nil {
 		t.Fatal("corrupt metadata was silently skipped")
 	}
-	if !bytes.Equal(before, proofPointBytes(t, s, "proof")) {
+	if !bytes.Equal(before, proofPointBytes(t, s)) {
 		t.Fatal("failed write modified points")
 	}
 }

@@ -58,8 +58,9 @@ func seedCheckpointWithOptions(t *testing.T, dir string, opts Options) {
 }
 
 // The old format makes no claim that saved records were authoritative.
-func legacyCheckpointOnFS(t *testing.T, fs vfs.FS, dir string) {
+func legacyCheckpointOnFS(t *testing.T, fs vfs.FS) {
 	t.Helper()
+	const dir = "/store"
 	data := readCheckpointFixture(t, fs, dir)
 	copy(data[:8], checkpointLegacyMagic)
 	binary.LittleEndian.PutUint32(data[48:52], crc32.ChecksumIEEE(data[:48]))
@@ -96,7 +97,7 @@ func TestMetadataCheckpointValidation(t *testing.T) {
 	const dir = "/store"
 	baseOpts := memoryCheckpointOptions()
 	seedCheckpointWithOptions(t, dir, baseOpts)
-	legacyCheckpointOnFS(t, baseOpts.fs, dir)
+	legacyCheckpointOnFS(t, baseOpts.fs)
 	opts := baseOpts
 	opts.MetadataCacheCheckpointLazy = true
 	db, err := Open(dir, opts)
@@ -529,7 +530,7 @@ func TestMetadataCheckpointParallelMatchesLazy(t *testing.T) {
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			legacyCheckpointOnFS(t, baseOpts.fs, dir)
+			legacyCheckpointOnFS(t, baseOpts.fs)
 			opts.MetadataCacheCheckpointLazy = lazy
 			db, err = Open(dir, opts)
 			if err != nil {
@@ -584,7 +585,7 @@ func TestMetadataCheckpointCannotCertifyProvisionalOrPending(t *testing.T) {
 			const dir = "/store"
 			baseOpts := memoryCheckpointOptions()
 			seedCheckpointWithOptions(t, dir, baseOpts)
-			legacyCheckpointOnFS(t, baseOpts.fs, dir)
+			legacyCheckpointOnFS(t, baseOpts.fs)
 			opts := baseOpts
 			opts.MetadataCacheCheckpointLazy = true
 			db, err := Open(dir, opts)
@@ -632,7 +633,7 @@ func TestMetadataCheckpointValidateNextAdmissionAndStop(t *testing.T) {
 	const dir = "/store"
 	baseOpts := memoryCheckpointOptions()
 	seedCheckpointWithOptions(t, dir, baseOpts)
-	legacyCheckpointOnFS(t, baseOpts.fs, dir)
+	legacyCheckpointOnFS(t, baseOpts.fs)
 	opts := baseOpts
 	opts.MetadataCacheCheckpointLazy = true
 	db, err := Open(dir, opts)
@@ -684,7 +685,7 @@ func TestMetadataCheckpointValidateNextConcurrent(t *testing.T) {
 	const dir = "/store"
 	baseOpts := memoryCheckpointOptions()
 	seedCheckpointWithOptions(t, dir, baseOpts)
-	legacyCheckpointOnFS(t, baseOpts.fs, dir)
+	legacyCheckpointOnFS(t, baseOpts.fs)
 	opts := baseOpts
 	opts.MetadataCacheCheckpointLazy = true
 	db, err := Open(dir, opts)
@@ -780,7 +781,7 @@ func TestMetadataCheckpointValidateNextMutationDuringAdmission(t *testing.T) {
 	const dir = "/store"
 	baseOpts := memoryCheckpointOptions()
 	seedCheckpointWithOptions(t, dir, baseOpts)
-	legacyCheckpointOnFS(t, baseOpts.fs, dir)
+	legacyCheckpointOnFS(t, baseOpts.fs)
 	opts := baseOpts
 	opts.MetadataCacheCheckpointLazy = true
 	db, err := Open(dir, opts)
@@ -850,7 +851,7 @@ func TestMetadataCheckpointConcurrentProgress(t *testing.T) {
 	const dir = "/store"
 	baseOpts := memoryCheckpointOptions()
 	seedCheckpointWithOptions(t, dir, baseOpts)
-	legacyCheckpointOnFS(t, baseOpts.fs, dir)
+	legacyCheckpointOnFS(t, baseOpts.fs)
 	opts := baseOpts
 	opts.MetadataCacheCheckpointLazy = true
 	db, err := Open(dir, opts)
@@ -916,7 +917,7 @@ func TestWriteoutWindowValidatesLegacyCheckpoint(t *testing.T) {
 			const dir = "/store"
 			baseOpts := memoryCheckpointOptions()
 			seedCheckpointWithOptions(t, dir, baseOpts)
-			legacyCheckpointOnFS(t, baseOpts.fs, dir)
+			legacyCheckpointOnFS(t, baseOpts.fs)
 			opts := baseOpts
 			opts.MetadataCacheCheckpointLazy = true
 			db, err := Open(dir, opts)

@@ -108,7 +108,7 @@ func TestParallelCheckpointCompatibilityAndContents(t *testing.T) {
 					t.Fatal(err)
 				}
 				if magic == checkpointLegacyMagic {
-					legacyCheckpointOnFS(t, opts.fs, dir)
+					legacyCheckpointOnFS(t, opts.fs)
 				}
 				db, err = Open(dir, opts)
 				if err != nil {
