@@ -43,6 +43,10 @@ func testIncrementalBuckydPreservesOwnershipAndMixedIndex(t *testing.T) {
 			}
 			writeSharedConfig(t, path, cfg)
 			app := startIncrementalApp(t, path)
+			// This fixture drives conversion itself. The startup cleanup sweep
+			// ignores the zero-worker lease and could reclaim the newly published
+			// original inline if it sees it as pending work from a previous run.
+			app.stopIncrementalStoreMigration()
 			if !tc.buckets && !pending {
 				fastFileIndexRefresher(t, app)
 			}
@@ -54,10 +58,13 @@ func testIncrementalBuckydPreservesOwnershipAndMixedIndex(t *testing.T) {
 			if pending {
 				wantPhase = store.FileCleanupPending
 			}
-			waitMigration(t, func() bool {
-				m, err := app.MetricStore.Metadata(ctx, "first")
-				return err == nil && m.FileMigration == wantPhase
-			})
+			m, err := app.MetricStore.Metadata(ctx, "first")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.FileMigration != wantPhase {
+				t.Fatalf("conversion phase = %v, want %v", m.FileMigration, wantPhase)
+			}
 			sign := func(metric, op string) string {
 				t.Helper()
 				token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, buckyd.ACL{
