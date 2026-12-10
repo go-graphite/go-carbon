@@ -314,6 +314,12 @@ func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.
 			if err := f.setPointBlock(continuationBodyKey(f.data.id, 'p', ai, 0, group), block); err != nil {
 				return nil, class, false, err
 			}
+			// The write observer can invalidate the slot mapping. Discard
+			// the entire overlay and let the caller rebuild from the data.
+			if f.data.windowIndex == nil {
+				class.WindowPatchIndexInvalidated = true
+				return nil, class, false, nil
+			}
 		}
 	}
 	f.data.windowDirty = true // Publication advances the owning revision even for an empty patch.

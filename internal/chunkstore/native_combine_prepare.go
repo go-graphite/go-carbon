@@ -173,6 +173,9 @@ func (s *Store) prepareNativeCombineRecord(ctx context.Context, view *pebble.Sna
 					p.Class = class
 					return p, nil, nil
 				}
+				if class.WindowPatchIndexInvalidated {
+					s.nativeCounters.combineWindowPatchIndexFallbacks.Add(1)
+				}
 			}
 		}
 		target, err := s.nativeTransferRecord(ctx, view, old, targetWalk)

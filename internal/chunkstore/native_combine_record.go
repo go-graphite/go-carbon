@@ -20,7 +20,8 @@ type NativeCombineClass struct {
 	MaterializedArchives                               int
 	CopiedBlocks, CombinedBlocks                       int
 	CopiedBytes, CombinedBytes                         uint64
-	StaleEvictedPoints                                 int // Older out-of-window ring owners displaced by a window copy.
+	StaleEvictedPoints                                 int  // Older out-of-window ring owners displaced by a window copy.
+	WindowPatchIndexInvalidated                        bool `json:"-"` // Preparation-only fallback reason.
 }
 
 type ContinuationNativeClassic interface {

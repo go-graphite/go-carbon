@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"reflect"
@@ -25,6 +26,50 @@ func (m *windowCountingIO) Get(k []byte) ([]byte, error) {
 		m.groups++
 	}
 	return m.mapContinuationIO.Get(k)
+}
+
+func TestNativeWindowPatchInvalidatedIndex(t *testing.T) {
+	ctx := context.Background()
+	clock := func() time.Time { return time.Unix(1200, 0) }
+	codec := &ContinuationCodec{}
+	fine, coarse := store.Retention{Step: 10, Count: 64}, store.Retention{Step: 60, Count: 64}
+	meta := store.Metadata{MetricConfig: store.MetricConfig{
+		Name: "patch.invalid.index", Retentions: []store.Retention{fine, coarse}, AggregationMethod: store.Sum,
+	}}
+	target := store.Snapshot{Metadata: meta, Archives: []store.Archive{
+		{Retention: fine, Points: []store.Point{{Timestamp: 960, Value: 1}}},
+		{Retention: coarse, Points: []store.Point{{Timestamp: 960, Value: 2}}},
+	}}
+	source := store.Snapshot{Metadata: meta, Archives: []store.Archive{
+		{Retention: fine, Points: []store.Point{{Timestamp: 1020, Value: 3}}},
+		{Retention: coarse, Points: []store.Point{{Timestamp: 1020, Value: 4}}},
+	}}
+	window := store.NativeWindow{From: 1020, Until: 1080}
+	for ai, name := range []string{"first-archive", "last-archive"} {
+		t.Run(name, func(t *testing.T) {
+			kv := mapContinuationIO{}
+			if err := codec.RestoreArchives(ctx, kv, target, clock); err != nil {
+				t.Fatal(err)
+			}
+			f, ok, err := openWindowClassic(kv, meta, clock)
+			if err != nil || !ok {
+				t.Fatal("expected a classic window index", ok, err)
+			}
+			// Shift the certified base by one slot, leaving the physical
+			// group intact. Its retained point invalidates this index when
+			// the incoming point causes the group to be rewritten.
+			f.data.windowIndex.archives[ai].base -= int64(meta.Retentions[ai].Step)
+			kv[string(classicWindowKey(f.data.id))] = encodeClassicWindowIndex(f.data.windowIndex)
+			before := maps.Clone(kv)
+			writes, class, handled, err := codec.PlanNativeWindowPatch(ctx, kv, source, clock, window)
+			if err != nil || handled || len(writes) != 0 || !class.WindowPatchIndexInvalidated {
+				t.Fatalf("want index fallback without writes, got %d writes, handled=%v, class=%+v, err=%v", len(writes), handled, class, err)
+			}
+			if !reflect.DeepEqual(before, kv) {
+				t.Fatal("planning mutated the target")
+			}
+		})
+	}
 }
 
 func TestNativeWindowSeekDifferential(t *testing.T) {
