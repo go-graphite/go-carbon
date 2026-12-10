@@ -78,7 +78,10 @@ type Options struct {
 	// gate. Nil keeps offline tools' immediate maintenance behavior.
 	MaintenanceWait func(context.Context, string) error
 	ColdPack        ColdPackOptions
-	Continuation    ContinuationCodec
+	// ColdPackPublicationNow measures elapsed time under the publication stripe.
+	// Tests can supply a clock independent of scheduling. Nil uses time.Now.
+	ColdPackPublicationNow func() time.Time
+	Continuation           ContinuationCodec
 	// TimeBuckets writes new continuation blocks to a time-partitioned key
 	// space (format v7), so compactions of recent writes stop rewriting each
 	// metric's cold history. It upgrades a v6 store's marker in place; older
@@ -283,6 +286,7 @@ type Store struct {
 	// Owner-driven maintenance lives until close, independently of StopBackground.
 	explicitMaintenance    operationState
 	coldPack               coldPackState
+	coldPackPublicationNow func() time.Time
 	transferPendingAny     func() bool
 	transferPending        func(string) bool
 	transferExport         transferExportCounters
@@ -560,6 +564,10 @@ func Open(dir string, options Options) (*Store, error) {
 	s.readDone = make(chan struct{})
 	s.maintenanceWait = options.MaintenanceWait
 	s.maintenanceCtx, s.maintenanceStop = context.WithCancel(context.Background())
+	s.coldPackPublicationNow = options.ColdPackPublicationNow
+	if s.coldPackPublicationNow == nil {
+		s.coldPackPublicationNow = time.Now
+	}
 	// Flush pacing starts once the store is open: WAL recovery and WAL moves
 	// flush at full speed.
 	s.flushPacing = options.ExactBlocks
