@@ -259,21 +259,24 @@ func TestWarmCheckpointNamesSurviveWithoutPendingPoints(t *testing.T) {
 
 func TestSnapshotOverlayRejectsCorruptOrStaleCheckpoint(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"checksum", "count", "base", "version", "path"} {
+	cache, root, _ := snapshotFixture(t)
+	first := overlayListener(t, cache, root)
+	first.insertRealtimeMetric(first.CurrentFileIndex().trieIdx, "overlay.metric")
+	if _, err := first.CheckpointReadIndex(); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := readOverlayManifest(overlayManifestPath(cache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each case starts with the valid manifest. The checksum case runs last
+	// because it also changes the shared checkpoint file.
+	for _, kind := range []string{"count", "base", "version", "path", "checksum"} {
 		t.Run(kind, func(t *testing.T) {
-			cache, root, _ := snapshotFixture(t)
-			first := overlayListener(t, cache, root)
-			first.insertRealtimeMetric(first.CurrentFileIndex().trieIdx, "overlay.metric")
-			if _, err := first.CheckpointReadIndex(); err != nil {
-				t.Fatal(err)
-			}
-			m, err := readOverlayManifest(overlayManifestPath(cache))
-			if err != nil {
-				t.Fatal(err)
-			}
+			m := saved
 			switch kind {
 			case "checksum":
-				if err = os.WriteFile(filepath.Join(filepath.Dir(cache), m.File.Name), []byte("broken"), 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(filepath.Dir(cache), m.File.Name), []byte("broken"), 0600); err != nil {
 					t.Fatal(err)
 				}
 			case "count":

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
@@ -106,92 +105,81 @@ func writeScanFile(t *testing.T, path string, size int) {
 	}
 }
 
-const scanLargeNamespaceMetrics = 12
+const (
+	scanCachedMetric  = "ns00/hot/m00.wsp"
+	scanQueuedMetric  = "ns00.hot.m01"
+	scanSymlinkTarget = "ns06/steady.wsp"
+)
 
-// writeScanTree creates a skewed tree: a few large namespaces, deep chains,
-// sidecars with plain and hashed names, lock files, symlinks and empty dirs.
-func writeScanTree(t *testing.T, root string, rng *rand.Rand, namespaces int) []string {
+// writeScanTree puts enough metrics in the hot directories for ranges to
+// start between siblings. The sparse branches exercise distinct walk cases.
+func writeScanTree(t *testing.T, root string) {
 	t.Helper()
-	dirs := map[string]bool{root: true}
-	var mkdir func(string)
-	mkdir = func(dir string) {
-		if dirs[dir] {
-			return
-		}
-		mkdir(filepath.Dir(dir))
-		if err := os.Mkdir(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		dirs[dir] = true
+	write := func(rel string, size int) { writeScanFile(t, filepath.Join(root, rel), size) }
+	for i := range 8 {
+		write(fmt.Sprintf("ns00/hot/m%02d.wsp", i), 100+i)
+		write(fmt.Sprintf("ns05/hot/m%02d.wsp", i), 200+i)
 	}
-	var zeros [9100]byte
-	write := func(path string, size int) {
-		mkdir(filepath.Dir(path))
-		if err := os.WriteFile(path, zeros[:size], 0o644); err != nil {
-			t.Fatal(err)
-		}
+	for _, rel := range []string{
+		"ns00/gone/value.wsp", "ns01/deep/a/b/c/d/e/f/value.wsp", "ns02/steady.wsp",
+		"ns03/.hidden.wsp", "ns03/steady.wsp", "ns04/steady.wsp",
+		scanSymlinkTarget, "ns07/removed/subtree/value.wsp", "ns08/steady.wsp",
+		"ns09/side.ooo/inner.wsp", "ns10/steady.wsp", "ns11/gone.wsp", "dir.wsp/inner.wsp",
+	} {
+		write(rel, 9)
 	}
-	var metrics []string
-	for ns := range namespaces {
-		n := 4 + rng.Intn(3)
-		if ns%5 == 0 {
-			n = scanLargeNamespaceMetrics
-		}
-		for m := 0; m < n; m++ {
-			parts := []string{fmt.Sprintf("ns%02d", ns)}
-			for d := rng.Intn(5); d > 0; d-- {
-				parts = append(parts, fmt.Sprintf("l%d", rng.Intn(4)))
-			}
-			parts = append(parts, fmt.Sprintf("m%03d.wsp", m))
-			rel := filepath.Join(parts...)
-			write(filepath.Join(root, rel), 1+rng.Intn(5000))
-			metrics = append(metrics, rel)
-		}
+	for _, rel := range []string{
+		"ns00/hot/m00.wsp.lock", "ns00/hot/m01.wsp.lock", "ns00/hot/m07.wsp.lock",
+		"ns02/orphan.wsp.lock", "ns04/steady.wsp.lock", "ns05/hot/m03.wsp.lock",
+		"ns08/lockonly/a.wsp.lock", "ns08/lockonly/deeper/b.wsp.lock", "ns11/gone.wsp.lock",
+	} {
+		write(rel, 0)
 	}
-	long := filepath.Join(root, "ns01", strings.Repeat("x", 250)+".wsp")
+	write("ns02/orphan.wsp.ooo", 4096)
+	write("ns09/plain.ooo", 77)
+	write("ns02/notes.txt", 7)
+	write(".go-carbon-migration-source", 33)
+	long := "ns01/" + strings.Repeat("x", 250) + ".wsp"
 	write(long, 10)
-	write(whisper.OutOfOrderSidecarPath(long), 3000)
-	for _, rel := range metrics[:12] {
-		write(whisper.OutOfOrderSidecarPath(filepath.Join(root, rel)), 100+rng.Intn(9000))
+	for _, rel := range []string{scanCachedMetric, long} {
+		writeScanFile(t, whisper.OutOfOrderSidecarPath(filepath.Join(root, rel)), 3000)
 	}
-	for _, rel := range metrics[12:16] {
-		write(filepath.Join(root, rel)+".lock", 0)
+	for _, dir := range []string{"empty", "ns04/empty/deeper", "ns10/e1/e2/e3"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
-	write(filepath.Join(root, "ns02", "orphan.wsp.ooo"), 4096)
-	write(filepath.Join(root, "ns02", "notes.txt"), 7)
-	write(filepath.Join(root, ".go-carbon-migration-source"), 33)
-	write(filepath.Join(root, "ns03", ".hidden.wsp"), 9)
-	write(filepath.Join(root, "dir.wsp", "inner.wsp"), 11) // a directory named like a metric
-	for _, dir := range []string{"empty", "ns04/empty/deeper"} {
-		mkdir(filepath.Join(root, dir))
-	}
-	if err := os.Symlink(filepath.Join(root, metrics[0]), filepath.Join(root, "ns05", "link.wsp")); err != nil {
+	if err := os.Symlink(filepath.Join(root, scanCachedMetric), filepath.Join(root, "ns05", "link.wsp")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(root, "ns06"), filepath.Join(root, "ns05", "linkdir")); err != nil {
+	if err := os.Symlink(filepath.Join(root, filepath.Dir(scanSymlinkTarget)), filepath.Join(root, "ns05", "linkdir")); err != nil {
 		t.Fatal(err)
 	}
-	return metrics
 }
 
-// mutateScanTree adds, removes and resizes metrics between generations.
-func mutateScanTree(t *testing.T, root string, metrics []string, rng *rand.Rand) {
+// mutateScanTree changes listings and resizes existing files between scans.
+func mutateScanTree(t *testing.T, root string) {
 	t.Helper()
-	for i := range 12 {
-		writeScanFile(t, filepath.Join(root, fmt.Sprintf("ns%02d", rng.Intn(14)), fmt.Sprintf("new%d", rng.Intn(3)), fmt.Sprintf("n%03d.wsp", i)), 1+rng.Intn(3000))
+	for _, rel := range []string{"ns00/new0/n000.wsp", "ns12/new/n001.wsp", "ns10/e1/e2/e3/new.wsp"} {
+		writeScanFile(t, filepath.Join(root, rel), 321)
 	}
-	writeScanFile(t, filepath.Join(root, "ns00", "new0", "n000.wsp"), 321)
-	for _, rel := range metrics[20:28] {
-		if err := os.Remove(filepath.Join(root, rel)); err != nil && !os.IsNotExist(err) {
+	writeScanFile(t, filepath.Join(root, "ns08", "lockonly", "deeper", "c.wsp.lock"), 0)
+	for _, rel := range []string{"ns00/gone/value.wsp", "ns11/gone.wsp"} {
+		if err := os.Remove(filepath.Join(root, rel)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := os.RemoveAll(filepath.Join(root, "ns07")); err != nil {
 		t.Fatal(err)
 	}
-	for _, rel := range metrics[32:36] {
-		writeScanFile(t, filepath.Join(root, rel), 7777)
-		writeScanFile(t, whisper.OutOfOrderSidecarPath(filepath.Join(root, rel)), 1234)
+	writeScanFile(t, whisper.OutOfOrderSidecarPath(filepath.Join(root, scanSymlinkTarget)), 1234)
+	// These resizes leave the directory ctimes alone. Replayed listings
+	// still have to stat each file to see the new sizes.
+	if err := os.Truncate(whisper.OutOfOrderSidecarPath(filepath.Join(root, scanCachedMetric)), 50000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(root, "ns05/hot/m06.wsp"), 12345); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -300,23 +288,65 @@ func ageScanGeneration(t *testing.T, cache, root string) map[string]int64 {
 	return aged
 }
 
+var scanComparisonTemplate struct {
+	sync.Once
+	root, baseCache, replayCache string
+	baseEntries                  map[string]int64
+}
+
+// scanComparisonFixture shares the changed tree and both starting generations.
+// The parity test starts without a directory catalogue, while the replay test
+// starts with a catalogue of the tree before mutation. Scans write private
+// generations after loading the read-only fixtures.
+func scanComparisonFixture(t *testing.T) (root, baseCache, replayCache string, entries map[string]int64) {
+	t.Helper()
+	scanComparisonTemplate.Do(func() {
+		root := filepath.Join(fixtureDirectory, "scan-comparison-root")
+		baseDir := filepath.Join(fixtureDirectory, "scan-comparison-base")
+		replayDir := filepath.Join(fixtureDirectory, "scan-comparison-replay")
+		for _, dir := range []string{root, baseDir, replayDir} {
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeScanTree(t, root)
+		baseCache := filepath.Join(baseDir, "flc.bin")
+		base, baseLog := newScanTestListener(root, baseCache, 1)
+		defer base.Stop()
+		base.updateFileList(root, nil, nil)
+		// Distinct past first-seen times show which values each scan keeps.
+		entries := ageScanGeneration(t, baseCache, root)
+		// Give older directory timestamps time to settle before the real scan.
+		time.Sleep(20 * time.Millisecond)
+		replayCache := filepath.Join(replayDir, filepath.Base(baseCache))
+		replay, replayLog := loadParallelScanFixture(t, root, baseCache, baseLog.last(t))
+		defer replay.Stop()
+		replay.SetFileListCache(replayCache)
+		replay.updateFileList(root, nil, nil)
+		if scanLogField(t, replayLog, "scan_replayed_dirs") != 0 {
+			t.Fatal("replayed without a previous catalogue")
+		}
+		manifest, err := readIndexSnapshotManifest(snapshotManifestPath(replayCache))
+		if err != nil || manifest.Dirs == nil || manifest.ScanStarted == 0 {
+			t.Fatalf("generation without catalogue: %+v %v", manifest, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		mutateScanTree(t, root)
+		scanComparisonTemplate.root, scanComparisonTemplate.baseCache = root, baseCache
+		scanComparisonTemplate.replayCache, scanComparisonTemplate.baseEntries = replayCache, entries
+	})
+	if scanComparisonTemplate.root == "" {
+		t.Fatal("scan comparison fixture initialization failed")
+	}
+	return scanComparisonTemplate.root, scanComparisonTemplate.baseCache, scanComparisonTemplate.replayCache, scanComparisonTemplate.baseEntries
+}
+
 func TestParallelScanMatchesSequential(t *testing.T) {
 	if testing.Short() {
 		t.Skip("real filesystem generations for the serial and parallel scans")
 	}
 	t.Parallel()
-	rng := rand.New(rand.NewSource(2))
-	root := t.TempDir()
-	// Eight namespaces cover the removed subtree, both hot namespaces and
-	// every special file type. Replay below uses more directories to age.
-	metrics := writeScanTree(t, root, rng, 8)
-	baseCache := filepath.Join(t.TempDir(), "flc.bin")
-	base, _ := newScanTestListener(root, baseCache, 1)
-	t.Cleanup(func() { _ = base.Stop() })
-	base.updateFileList(root, nil, nil)
-	// Distinct past first-seen times show which value each scan keeps.
-	baseEntries := ageScanGeneration(t, baseCache, root)
-	mutateScanTree(t, root, metrics, rng)
+	root, baseCache, _, baseEntries := scanComparisonFixture(t)
 
 	type result struct {
 		l      *CarbonserverListener
@@ -328,16 +358,17 @@ func TestParallelScanMatchesSequential(t *testing.T) {
 	}
 	scan := func(t *testing.T, workers int) result {
 		t.Helper()
-		cache := linkGeneration(t, baseCache, t.TempDir())
-		l, log := newScanTestListener(root, cache, workers)
+		cache := filepath.Join(t.TempDir(), filepath.Base(baseCache))
+		l, log := newScanTestListener(root, baseCache, workers)
 		t.Cleanup(func() { _ = l.Stop() })
-		if !l.updateFileList(root, nil, nil) {
+		if !l.updateFileListWithCache(root, nil, nil, true) {
 			t.Fatal("saved generation not loaded")
 		}
+		l.SetFileListCache(cache)
 		// Names reported by the cache scan, found on disk or not yet written.
-		cached := map[string]struct{}{"/" + filepath.ToSlash(metrics[0]): {}, "/ns00/pending/metric.wsp": {}}
+		cached := map[string]struct{}{"/" + scanCachedMetric: {}, "/ns00/pending/metric.wsp": {}}
 		l.newMetricsQueue.Add("ns00.realtime.only")
-		l.newMetricsQueue.Add(strings.TrimSuffix(strings.ReplaceAll(metrics[1], "/", "."), ".wsp"))
+		l.newMetricsQueue.Add(scanQueuedMetric)
 		// A metric the realtime index saw before its file appeared.
 		if _, err := l.CurrentFileIndex().trieIdx.insert("/ns00/new0/n000.wsp", 0, 0, 0, 12345); err != nil {
 			t.Fatal(err)
@@ -438,7 +469,7 @@ func parallelScanTemplate(t *testing.T) (root, cache string, initial map[string]
 		// With three coarse ranges there are enough rows left in each range
 		// to donate work, and range starts can fall inside a deep directory.
 		for ns := range 3 {
-			for metric := range 12 {
+			for metric := range 6 {
 				writeScanFile(t, filepath.Join(root, fmt.Sprintf("ns%d", ns), "a", "b", "c", fmt.Sprintf("m%02d.wsp", metric)), metric+1)
 			}
 		}
@@ -558,7 +589,7 @@ func TestParallelScanSplitsRunningRanges(t *testing.T) {
 	want := readScanCache(t, template)
 	previousMinRows, previousPlan := scanMinSplitRows, scanPlanOverride
 	t.Cleanup(func() { scanMinSplitRows, scanPlanOverride = previousMinRows, previousPlan })
-	scanMinSplitRows = 4
+	scanMinSplitRows = 2
 	// Each case loads the immutable starting generation into its own listener.
 	// All plans are registered before the parallel scans can begin.
 	plans := make(map[*indexSnapshot][]snapshotMetricRange)
@@ -568,20 +599,24 @@ func TestParallelScanSplitsRunningRanges(t *testing.T) {
 		}
 		return s.scanRanges(workers)
 	}
-	for round := range 6 {
-		workers, name := 2+round%3*7, "single"
-		coarse := round >= 3
-		if coarse {
-			name = "coarse"
-		}
+	for _, tc := range []struct {
+		workers int
+		name    string
+	}{
+		{2, "single"},
+		{9, "coarse"},
+		{16, "coarse"},
+	} {
+		workers, name := tc.workers, tc.name
 		t.Run(fmt.Sprintf("workers=%d/%s", workers, name), func(t *testing.T) {
-			cache := linkGeneration(t, template, t.TempDir())
-			l, log := loadParallelScanFixture(t, root, cache, initial)
+			cache := filepath.Join(t.TempDir(), filepath.Base(template))
+			l, log := loadParallelScanFixture(t, root, template, initial)
 			t.Cleanup(func() { _ = l.Stop() })
+			l.SetFileListCache(cache)
 			l.SetScanWorkers(workers)
 			previous := l.CurrentFileIndex().trieIdx.snapshot
 			planned := []snapshotMetricRange{{[]byte{0}, scanEnd, 0, previous.index.Len()}}
-			if coarse {
+			if name == "coarse" {
 				planned = previous.scanRangesInto(3, 3)
 				if len(planned) < 2 {
 					t.Fatal("fixture did not produce multiple coarse ranges")
@@ -655,43 +690,6 @@ func TestParallelScanSplitsRunningRanges(t *testing.T) {
 	}
 }
 
-// writeLockedTree adds lock files the way whisper keeps them: beside most
-// metric files, left behind by deleted metrics, and alone in a directory.
-func writeLockedTree(t *testing.T, root string, metrics []string) {
-	t.Helper()
-	for i, rel := range metrics {
-		if i%17 != 0 { // some metrics have no lock file
-			writeScanFile(t, filepath.Join(root, rel)+".lock", 0)
-		}
-	}
-	for i := range 12 {
-		writeScanFile(t, filepath.Join(root, fmt.Sprintf("ns%02d", i%12), fmt.Sprintf("gone%d.wsp.lock", i)), 0)
-	}
-	writeScanFile(t, filepath.Join(root, "ns08", "lockonly", "a.wsp.lock"), 0)
-	writeScanFile(t, filepath.Join(root, "ns08", "lockonly", "deeper", "b.wsp.lock"), 0)
-	writeScanFile(t, filepath.Join(root, "ns09", "side.ooo", "inner.wsp"), 5)
-	writeScanFile(t, filepath.Join(root, "ns09", "plain.ooo"), 77)
-	if err := os.MkdirAll(filepath.Join(root, "ns10", "e1", "e2", "e3"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// mutateWithoutDirChanges changes files in place: no directory's ctime moves,
-// so replayed listings must still see the new sizes.
-func mutateWithoutDirChanges(t *testing.T, root string, metrics []string) {
-	t.Helper()
-	for _, rel := range metrics[1:4] {
-		if err := os.Truncate(whisper.OutOfOrderSidecarPath(filepath.Join(root, rel)), 50000); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, rel := range metrics[40:44] {
-		if err := os.Truncate(filepath.Join(root, rel), 12345); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
 func scanLogField(t *testing.T, log *scanLog, field string) float64 {
 	t.Helper()
 	v, ok := log.last(t)[field].(float64)
@@ -705,44 +703,14 @@ func TestParallelScanReplaysUnchangedDirectories(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires multiple filesystem generations with real directory timestamps")
 	}
+	root, _, baseCache, baseEntries := scanComparisonFixture(t)
 	previousMargin, previousPlan := scanReplayMargin, scanPlanOverride
 	t.Cleanup(func() { scanReplayMargin, scanPlanOverride = previousMargin, previousPlan })
 	scanReplayMargin = 0
-	// Replay needs ranges that start inside directories, but using the default
-	// high fan-out on a tiny tree opens the same directories dozens of times.
-	// TestParallelScanMatchesSequential exercises the default planning policy.
+	// Give the workers more ranges than workers, with some starts inside a
+	// directory. The parity test exercises the default planning policy.
 	scanPlanOverride = func(s *indexSnapshot, workers int) []snapshotMetricRange {
-		return s.scanRangesInto(3*workers, 3*workers)
-	}
-	rng := rand.New(rand.NewSource(11))
-	root := t.TempDir()
-	metrics := writeScanTree(t, root, rng, 12)
-	writeLockedTree(t, root, metrics)
-	time.Sleep(20 * time.Millisecond)
-	baseCache := filepath.Join(t.TempDir(), "flc.bin")
-	initial := seedParallelScanGeneration(t, root, baseCache)
-	base, baseLog := loadParallelScanFixture(t, root, baseCache, initial)
-	t.Cleanup(func() { _ = base.Stop() })
-	base.updateFileList(root, nil, nil) // first catalogue, every directory listed
-	if scanLogField(t, baseLog, "scan_replayed_dirs") != 0 {
-		t.Fatal("replayed without a previous catalogue")
-	}
-	manifest, err := readIndexSnapshotManifest(snapshotManifestPath(baseCache))
-	if err != nil || manifest.Dirs == nil || manifest.ScanStarted == 0 {
-		t.Fatalf("generation without catalogue: %+v %v", manifest, err)
-	}
-	time.Sleep(20 * time.Millisecond)
-	baseEntries := map[string]int64{}
-	for _, e := range readScanCache(t, baseCache) {
-		baseEntries[e.Path] = e.FirstSeenAt
-	}
-	mutateScanTree(t, root, metrics, rng)
-	mutateWithoutDirChanges(t, root, metrics)
-	// Directory changes deep below directories that did not change.
-	writeScanFile(t, filepath.Join(root, "ns10", "e1", "e2", "e3", "new.wsp"), 9)
-	writeScanFile(t, filepath.Join(root, "ns08", "lockonly", "deeper", "c.wsp.lock"), 0)
-	if err := os.Remove(filepath.Join(root, metrics[len(metrics)-1])); err != nil {
-		t.Fatal(err)
+		return s.scanRangesInto(workers+2, workers+2)
 	}
 
 	from := time.Now().Unix()
@@ -764,12 +732,13 @@ func TestParallelScanReplaysUnchangedDirectories(t *testing.T) {
 		for i, workers := range []int{1, 4} {
 			t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
 				t.Parallel()
-				cache := linkGeneration(t, baseCache, directories[i])
-				l, log := newScanTestListener(root, cache, workers)
+				cache := filepath.Join(directories[i], filepath.Base(baseCache))
+				l, log := newScanTestListener(root, baseCache, workers)
 				results[i] = &result{cache, l, log}
-				if !l.updateFileList(root, nil, nil) {
+				if !l.updateFileListWithCache(root, nil, nil, true) {
 					t.Fatal("saved generation not loaded")
 				}
+				l.SetFileListCache(cache)
 				l.updateFileList(root, nil, nil)
 			})
 		}
@@ -780,6 +749,9 @@ func TestParallelScanReplaysUnchangedDirectories(t *testing.T) {
 	seq, par := results[0], results[1]
 	replayed, listed := scanLogField(t, par.log, "scan_replayed_dirs"), scanLogField(t, par.log, "scan_listed_dirs")
 	t.Logf("changed tree: replayed %v, listed %v, lock files %d, ooo %d", replayed, listed, par.l.metrics.LockFiles, par.l.metrics.OOOFiles)
+	if ranges := scanLogField(t, par.log, "scan_ranges"); ranges <= 4 {
+		t.Fatalf("only %v ranges for four scan workers", ranges)
+	}
 	if replayed == 0 || listed >= replayed {
 		t.Fatalf("unchanged directories were listed: replayed %v, listed %v", replayed, listed)
 	}

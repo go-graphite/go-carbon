@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -149,26 +150,43 @@ func TestSyncWindowProgressRetryDeduplicates(t *testing.T) {
 // precedence and all float bits must match a clean serial reference.
 func TestSyncWindowParallelDifferentialResume(t *testing.T) {
 	t.Parallel()
-	const rangeNames = 4
+	// The serial fill completes one window, then commits the first range
+	// of the second window before interruption. Leave another full range
+	// and a short tail for the parallel driver.
+	const rangeNames = 2
+	ctx := t.Context()
+	names := copyNames("metric.", rangeNames*2+1)
+	windows := syncRanges{{Name: "early", From: testMetricNow - 20, Until: testMetricNow - 10}, {Name: "late", From: testMetricNow - 10, Until: testMetricNow}}
+	state := unsyncedStateDir(t)
+	source, oracle := nativeControllerStore(t), nativeControllerStore(t)
+	for _, n := range names {
+		addPoints(t, source, n, math.Copysign(0, -1))
+	}
+	addPoints(t, oracle, names[0], 42)
+	donor := httptest.NewServer(nativeControllerService(t, source))
+	t.Cleanup(donor.Close)
+	ref := httptest.NewServer(nativeControllerService(t, oracle))
+	serial := newSyncLiveBackend(syncLiveOptions{copyStreams: 1})
+	serial.windowRangeNames = rangeNames
+	stop := serial.beginWindowCopy()
+	// One clean serial copy supplies reference points for every successful
+	// metric in each case.
+	res, err := serial.serialCopyWindowOracle(ctx, donor.URL, ref.URL, names, filepath.Join(state, "ref"), windows, rangeNames)
+	stop()
+	ref.Close()
+	if err != nil || res.Copied != len(names) {
+		t.Fatal(res, err)
+	}
+
 	for _, status := range []int{0, http.StatusConflict, http.StatusRequestEntityTooLarge} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			t.Parallel()
-			ctx := context.Background()
-			source, target, oracle := nativeControllerStore(t), nativeControllerStore(t), nativeControllerStore(t)
-			names := copyNames("metric.", rangeNames*2+1)
-			for _, n := range names {
-				addPoints(t, source, n, math.Copysign(0, -1))
-			}
-			for _, s := range []*store.Store{target, oracle} {
-				addPoints(t, s, names[0], 42)
-			}
-			donor := httptest.NewServer(nativeControllerService(t, source))
-			defer donor.Close()
-			ref := httptest.NewServer(nativeControllerService(t, oracle))
-			defer ref.Close()
+			target := nativeControllerStore(t)
+			addPoints(t, target, names[0], 42)
 			handler := nativeControllerService(t, target)
 			var fail atomic.Bool
 			fail.Store(true)
+			var rejected atomic.Bool
 			var mu sync.Mutex
 			imported := map[string]int{}
 			dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,12 +195,17 @@ func TestSyncWindowParallelDifferentialResume(t *testing.T) {
 					r.Body = io.NopCloser(bytes.NewReader(raw))
 					var req struct{ Range store.NativeRange }
 					_ = json.Unmarshal(raw, &req)
-					if req.Range.Start >= rangeNames && fail.Load() {
+					laterWindow := req.Range.Window != nil && req.Range.Window.From == windows[1].From
+					if laterWindow && req.Range.Start >= rangeNames && fail.Load() {
 						http.Error(w, "interrupted fill", 503)
 						return
 					}
-					reject := status == http.StatusConflict && slices.Contains(req.Range.Names, names[rangeNames+1]) || status == http.StatusRequestEntityTooLarge && len(req.Range.Names) > rangeNames/2
-					if reject {
+					conflict := status == http.StatusConflict && slices.Contains(req.Range.Names, names[rangeNames+1])
+					// The serial fill writes singleton receipts before its
+					// interruption so parallel resume must reuse them.
+					oversize := status == http.StatusRequestEntityTooLarge && req.Range.Start == 0 && len(req.Range.Names) > 1
+					if laterWindow && (conflict || oversize) {
+						rejected.Store(true)
 						http.Error(w, "isolate rejected range", status)
 						return
 					}
@@ -195,24 +218,25 @@ func TestSyncWindowParallelDifferentialResume(t *testing.T) {
 				handler.ServeHTTP(w, r)
 			}))
 			defer dst.Close()
-			windows := syncRanges{{Name: "early", From: testMetricNow - 20, Until: testMetricNow - 10}, {Name: "late", From: testMetricNow - 10, Until: testMetricNow}}
-			good := slices.Clone(names)
+			good := names
 			if status == http.StatusConflict {
-				good = slices.Delete(good, rangeNames+1, rangeNames+2)
+				good = slices.Delete(slices.Clone(names), rangeNames+1, rangeNames+2)
 			}
 			serial := newSyncLiveBackend(syncLiveOptions{copyStreams: 1})
 			serial.windowRangeNames = rangeNames
+			journal := filepath.Join(state, fmt.Sprintf("copy-%d", status))
 			stop := serial.beginWindowCopy()
-			if res, err := serial.serialCopyWindowOracle(ctx, donor.URL, ref.URL, good, unsyncedStateDir(t)+"/ref", windows, rangeNames); err != nil || res.Copied != len(good) {
-				t.Fatal(res, err)
-			}
+			_, err := serial.serialCopyWindowOracle(ctx, donor.URL, dst.URL, names, journal, windows, rangeNames)
 			stop()
-			journal := unsyncedStateDir(t) + "/copy"
-			stop = serial.beginWindowCopy()
-			if _, err := serial.serialCopyWindowOracle(ctx, donor.URL, dst.URL, names, journal, windows, rangeNames); err == nil {
+			if err == nil {
 				t.Fatal("interrupted fill succeeded")
 			}
-			stop()
+			mu.Lock()
+			firstImports := imported[names[0]]
+			mu.Unlock()
+			if firstImports != len(windows) {
+				t.Fatal("interrupted fill did not commit the first range of both windows")
+			}
 			fail.Store(false)
 			parallel := newSyncLiveBackend(syncLiveOptions{copyStreams: 3})
 			parallel.windowRangeNames = rangeNames
@@ -240,8 +264,14 @@ func TestSyncWindowParallelDifferentialResume(t *testing.T) {
 					t.Fatal("progress differs", fresh.Load(), replayed.Load())
 				}
 			}
+			if status != 0 && !rejected.Load() {
+				t.Fatalf("copy did not exercise HTTP %d", status)
+			}
 			mu.Lock()
 			defer mu.Unlock()
+			if status == http.StatusConflict && imported[names[rangeNames+1]] != 1 {
+				t.Fatal("conflicting metric should have one import from the completed window")
+			}
 			for _, n := range good {
 				if imported[n] != len(windows) {
 					t.Fatal("duplicate import", n, imported[n])
