@@ -128,13 +128,21 @@ func TestSyncWindowRejectedBatchDoesNotSplitTransportFailure(t *testing.T) {
 	dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/native/pull" {
 			var req struct{ Range store.NativeRange }
-			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
-				pulls.Add(1)
-				if !slices.Equal(req.Range.Names, []string{"one", "two"}) {
-					split.Store(true)
-				}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				http.Error(w, "invalid pull", http.StatusBadRequest)
+				return
 			}
-			http.Error(w, "lost acknowledgement", 503)
+			if !slices.Equal(req.Range.Names, []string{"one", "two"}) {
+				split.Store(true)
+			}
+			if pulls.Add(1) > 1 {
+				// An immediate retry may start before the test observes the
+				// wait state. Keep it in flight until cancellation.
+				<-r.Context().Done()
+				return
+			}
+			http.Error(w, "lost acknowledgement", http.StatusServiceUnavailable)
 			return
 		}
 		handler.ServeHTTP(w, r)
