@@ -43,8 +43,11 @@ func TestTableSizeDefaultsAndOverrides(t *testing.T) {
 // compare every stored byte before and after compaction. Random point bits
 // keep compression from hiding the file-count difference.
 func TestLargeMemtableTablesPreserveEncodedPoints(t *testing.T) {
+	// The defaults are checked above. A smaller explicit target exercises
+	// the same flush split with fewer blocks to encode and read back.
+	const smallTarget = 256 << 10
 	var stores []*Store
-	for _, target := range []int64{2 << 20, 0} {
+	for _, target := range []int64{smallTarget, 0} {
 		s, err := Open("store", Options{fs: vfs.NewMem(), ExactBlocks: true, MemTableSize: 1 << 30, L0TargetFileSize: target, LBaseMaxBytes: 1 << 30, L0CompactionThreshold: 100, L0StopWritesThreshold: 200})
 		if err != nil {
 			t.Fatal(err)
@@ -53,7 +56,7 @@ func TestLargeMemtableTablesPreserveEncodedPoints(t *testing.T) {
 		defer s.Close()
 	}
 	rng := rand.New(rand.NewSource(7))
-	const count = 8192
+	const count = 1024
 	expected := make([][]byte, count)
 	key := make([]byte, 9)
 	key[0] = 'x'
@@ -81,10 +84,10 @@ func TestLargeMemtableTablesPreserveEncodedPoints(t *testing.T) {
 		}
 		files[i] = len(tables[0])
 	}
-	if files[1]*2 > files[0] {
+	if files[1] == 0 || files[1]*2 > files[0] {
 		t.Fatalf("larger tables did not reduce flush files: %v", files)
 	}
-	t.Logf("flush files: default 2MiB=%d, scaled=%d", files[0], files[1])
+	t.Logf("flush files: small target=%d, scaled=%d", files[0], files[1])
 	check := func() {
 		for i, want := range expected {
 			binary.BigEndian.PutUint64(key[1:], uint64(i))

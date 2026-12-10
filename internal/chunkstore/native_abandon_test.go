@@ -20,11 +20,12 @@ func TestNativeAbandonOversizedIntentThenFreshPlan(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTestStore(t, "/target", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, s)
-	// This still encodes above the 16 MiB legacy metadata budget and
-	// spans multiple new-request ranges.
-	request := combineTestRange(make([]string, 70000))
+	// Long names in both the request and metadata put this legacy intent
+	// above the byte limit with just over one new request's name count.
+	request := combineTestRange(make([]string, NativeMaxRangeNames+2))
+	prefix := "legacy.metric." + strings.Repeat("x", 2048)
 	for i := range request.Names {
-		request.Names[i] = fmt.Sprintf("legacy.metric.%06d", i)
+		request.Names[i] = fmt.Sprintf("%s.%06d", prefix, i)
 	}
 	id, hash, err := request.Identity()
 	if err != nil {
@@ -32,8 +33,11 @@ func TestNativeAbandonOversizedIntentThenFreshPlan(t *testing.T) {
 	}
 	intent := nativeCombineIntent{Request: request, Receipt: NativeReceipt{Identity: id, NamesSHA256: hash, Count: len(request.Names), Copied: make([]byte, (len(request.Names)+7)/8), Digest: strings.Repeat("0", 64)}, Ready: true,
 		Raw: make([]nativeCombineMetadata, len(request.Names)), Positions: make([]int, len(request.Names)), Origins: make([]nativeCombineOrigin, len(request.Names))}
-	for i := range intent.Positions {
+	for i, name := range request.Names {
 		intent.Positions[i] = i
+		id := uint64(i + 1)
+		intent.Raw[i] = nativeCombineMetadata{MetricConfig: MetricConfig{Name: name}, ID: id, Generation: 1, Revision: 1}
+		intent.Origins[i] = nativeCombineOrigin{ID: id, Generation: 1, Revision: 1}
 	}
 	if err := validateNativeCombineIntent(id, intent); err != nil {
 		t.Fatal(err)
@@ -106,8 +110,9 @@ func TestNativeAbandonOversizedIntentThenFreshPlan(t *testing.T) {
 	// Every old name can subsequently be considered in bounded new ranges.
 	// The donor has only the first two names; absent names are acknowledged as
 	// deferred rather than being silently excluded from the new plan.
-	for first := 2; first < len(request.Names); first += NativeMaxRangeNames {
-		next := combineTestRange(request.Names[first:min(first+NativeMaxRangeNames, len(request.Names))])
+	maxNames := min(NativeMaxRangeNames, NativeMaxRangeNameBytes/len(request.Names[0]))
+	for first := 2; first < len(request.Names); first += maxNames {
+		next := combineTestRange(request.Names[first:min(first+maxNames, len(request.Names))])
 		next.Operation = fresh.Operation
 		next.Start = int64(first)
 		next.End = next.Start + int64(len(next.Names))
@@ -119,7 +124,6 @@ func TestNativeAbandonOversizedIntentThenFreshPlan(t *testing.T) {
 			t.Fatal("remaining fresh range", first, r, err)
 		}
 	}
-
 }
 
 func TestNativeAbandonCrashPreservesPublishedName(t *testing.T) {

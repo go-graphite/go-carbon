@@ -239,7 +239,12 @@ func TestSealedIntegerRunsExact(t *testing.T) {
 func TestSealedDeltaSelectionSizes(t *testing.T) {
 	for _, n := range []int{1, 2, 3, 4, 127, 128, 129, 256, 4096, 8192} {
 		for _, kind := range []string{"constant", "linear", "counter", "reset", "gauge", "smooth", "integer", "fractional", "rounded", "float"} {
-			for seed := range 20 {
+			seeds := 20
+			if kind == "constant" || kind == "linear" || kind == "smooth" {
+				// These fixtures produce identical points for every seed.
+				seeds = 1
+			}
+			for seed := range seeds {
 				points := sealedEncodeFixture(kind, n, int64(seed))
 				before, err := legacyEncodeSealedPoints(points, 60)
 				if err != nil {
