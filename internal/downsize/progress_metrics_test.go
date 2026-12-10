@@ -291,9 +291,11 @@ func TestProgressMetricsStateIdentityAndParentTransition(t *testing.T) {
 }
 
 func TestProgressMetricHumanLabels(t *testing.T) {
-	host := "runner-" + metricToken(t.TempDir())
-	cache, _ := os.UserCacheDir()
-	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(cache, "storectl", "metric-labels", host)) })
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("HOME", cache)
+	t.Setenv("LocalAppData", cache)
+	const host = "runner"
 	dir := t.TempDir()
 	state := filepath.Join(dir, "Night Copy")
 	prefix, _ := progressMetricIdentity(host, []string{"sync", "--state", state})

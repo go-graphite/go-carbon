@@ -149,23 +149,48 @@ func TestStreamBatchLogPressureAndReopen(t *testing.T) {
 	c := New()
 	c.SetMaxSize(0)
 	dir := t.TempDir()
-	l, _ := startInputLog(t, dir, c, inputlog.Options{SyncInterval: time.Hour, SegmentSize: 1 << 20})
-	defer c.DisableInputLog()
+	l, err := inputlog.Open(dir, inputlog.Options{SyncInterval: time.Hour, SegmentSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer l.Kill()
+	c.EnableInputLog()
 	name := []byte("stream.batch.pressure")
-	slot := c.ResolveStreamName(name)
-	data := make([]points.Point, 2*maxShardLogEntries+17)
+	const prefill = maxShardLogEntries - 8
+	data := make([]points.Point, maxShardLogEntries+17)
 	for i := range data {
 		data[i] = points.Point{Value: math.Float64frombits(uint64(i) * 0x9e3779b97f4a7c15), Timestamp: int64(i/3 - i%5)}
 	}
+	// Fill most of the shard in bulk before timing the stream batch. Leave
+	// the log idle until the stream hits capacity so the test observes it.
+	c.Add(&points.Points{Metric: string(name), Data: data[:prefill]})
+	slot := c.ResolveStreamName(name)
 	done := make(chan struct{})
-	go func() { c.AddStreamPoints(name, data, &slot); close(done) }()
+	go func() {
+		c.AddStreamPoints(name, data[prefill:], &slot)
+		close(done)
+	}()
+	select {
+	case <-c.LogPressure():
+	case <-done:
+		t.Fatal("stream batch bypassed log capacity")
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream batch did not signal log capacity pressure")
+	}
+	shard := c.GetShard(string(name))
+	if !shard.mu.TryLock() {
+		t.Fatal("batch held shard while awaiting log capacity")
+	}
+	shard.mu.Unlock()
+	defer c.DisableInputLog()
+	l.Start(c, ShardCount)
+	if err := l.Sync(); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		c.DisableInputLog()
-		<-done
-		t.Fatal("batch held shard while awaiting log capacity")
+		t.Fatal("stream batch did not resume after draining the log")
 	}
 	if err := l.Sync(); err != nil {
 		t.Fatal(err)

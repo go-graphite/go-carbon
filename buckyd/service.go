@@ -314,6 +314,12 @@ func parseNode(raw string) (Node, error) {
 }
 
 func (s *Service) Start() error {
+	return s.StartWithListener(net.Listen)
+}
+
+// StartWithListener starts the service using the supplied TCP listener factory.
+// The service owns the listener after the factory returns it.
+func (s *Service) StartWithListener(listen func(network, address string) (net.Listener, error)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.server != nil {
@@ -323,7 +329,7 @@ func (s *Service) Start() error {
 	if bind == "" {
 		bind = ":4242"
 	}
-	listener, err := net.Listen("tcp", bind)
+	listener, err := listen("tcp", bind)
 	if err != nil {
 		return fmt.Errorf("listen buckyd %s: %w", bind, err)
 	}

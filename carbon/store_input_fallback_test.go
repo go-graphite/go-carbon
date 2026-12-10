@@ -352,8 +352,9 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 		{"capable successor never asks", "silent", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.serviceManager {
-				// The legacy successor needs the sender's bounded outage window.
+			if tc.successor == "old" {
+				// Legacy successors must reopen input within the sender's
+				// bounded outage window. Keep other storage starts out of it.
 				if isolatedTestProcessSerial(t) {
 					return
 				}
@@ -513,6 +514,16 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 					t.Fatal("client", err)
 				}
 			}
+			capture := next.startupCaptureState.Load()
+			if capture != nil && capture.replayStarted.Load() {
+				// Start can return while the predecessor's tail is still
+				// replaying. Its final count is logged before legacyDone.
+				select {
+				case <-capture.legacyDone:
+				case <-time.After(5 * time.Second):
+					t.Fatal("tail replay did not complete", zapwriter.TestString())
+				}
+			}
 			logs := zapwriter.TestString()
 
 			// Once every accepted point reads back as accepted, nothing
@@ -548,7 +559,7 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 				captured, _ = strconv.ParseInt(m[1], 10, 64)
 				prefix, _ = strconv.ParseInt(m[2], 10, 64)
 			}
-			if capture := next.startupCaptureState.Load(); capture != nil && capture.replayStarted.Load() {
+			if capture != nil && capture.replayStarted.Load() {
 				// The predecessor tail is finite; the new epoch stays open.
 				// The point/archive oracle above checks all accepted live data.
 				if tailFor >= 0 && (tailPoints != loaded || tailLost != 0) {

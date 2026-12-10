@@ -542,7 +542,9 @@ func TestServeReadOnlyFailsClosed(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			t.Parallel()
 			root := filepath.Join(t.TempDir(), "store")
-			if failure != "missing-store" {
+			// A newly opened writer holds the real store lock without
+			// scheduling deletion of obsolete files from a previous open.
+			if failure != "missing-store" && failure != "active-writer" {
 				if err := os.CopyFS(root, os.DirFS(seed)); err != nil {
 					t.Fatal(err)
 				}
@@ -578,8 +580,10 @@ func TestServeReadOnlyFailsClosed(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			if err := runReadOnlySource(ctx, config, "127.0.0.1:0"); err == nil {
+			if err := runReadOnlySource(ctx, config, "127.0.0.1:0", net.Listen); err == nil {
 				t.Fatal("invalid source started")
+			} else if failure == "active-writer" && !strings.Contains(err.Error(), "store lock already held") {
+				t.Fatalf("read-only source failed to reject the writer's lock: %v", err)
 			}
 			if before != nil {
 				sourceUnchanged(t, root, before)
@@ -597,21 +601,47 @@ func TestServeReadOnlyProcess(t *testing.T) {
 	if config == "" {
 		return
 	}
-	if err := serveReadOnly([]string{"--config", config, "--listen", os.Getenv("STORECTL_READONLY_TEST_LISTEN")}); err != nil {
+	args := []string{"--config", config, "--listen", "127.0.0.1:0"}
+	if err := serveReadOnlyWithListener(args, func(network, address string) (net.Listener, error) {
+		l, err := net.Listen(network, address)
+		if err != nil {
+			return nil, err
+		}
+		return sourceExportListener{l.(*net.TCPListener)}, nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 }
 
+const sourceExportBuffer = 16 << 10
+
+type sourceExportListener struct{ *net.TCPListener }
+
+func (l sourceExportListener) Accept() (net.Conn, error) {
+	conn, err := l.AcceptTCP()
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetWriteBuffer(sourceExportBuffer); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
 type sourceProcessLog struct {
 	output bytes.Buffer
-	ready  chan struct{}
+	ready  chan string
 }
 
 func (log *sourceProcessLog) Write(p []byte) (int, error) {
 	n, err := log.output.Write(p)
-	if log.ready != nil && bytes.Contains(log.output.Bytes(), []byte("storectl read-only source listening on ")) {
-		close(log.ready)
-		log.ready = nil
+	if log.ready != nil {
+		_, after, _ := bytes.Cut(log.output.Bytes(), []byte("storectl read-only source listening on "))
+		if address, _, complete := bytes.Cut(after, []byte("\n")); complete {
+			log.ready <- string(address)
+			log.ready = nil
+		}
 	}
 	return n, err
 }
@@ -623,8 +653,8 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Incompressible values fill the export client's small receive buffer.
-	const count = 1 << 18
+	// The stream exceeds the combined, explicitly bounded TCP buffers.
+	const count = 1 << 15
 	points := make([]chunkstore.Point, count)
 	now := time.Now().Unix() - 3600
 	value := uint64(1)
@@ -640,19 +670,13 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	}
 	config, secret := sourceConfig(t, root)
 	before := sourceTree(t, root)
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := l.Addr().String()
-	l.Close()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	command := exec.Command(executable, "-test.run=^TestServeReadOnlyProcess$", "-test.v")
-	command.Env = append(os.Environ(), "STORECTL_READONLY_TEST_CONFIG="+config, "STORECTL_READONLY_TEST_LISTEN="+address)
-	ready := make(chan struct{})
+	command.Env = append(os.Environ(), "STORECTL_READONLY_TEST_CONFIG="+config)
+	ready := make(chan string, 1)
 	log := sourceProcessLog{ready: ready}
 	command.Stdout = &log
 	command.Stderr = &log
@@ -668,16 +692,17 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 			<-done
 		}
 	}()
-	origin := "http://" + address
 	token := sourceJWT(t, secret, []string{"*"}, []string{"read"})
+	var address string
 	select {
-	case <-ready:
+	case address = <-ready:
 	case err := <-done:
 		waited = true
 		t.Fatalf("read-only source exited before listening: %v\n%s", err, log.output.String())
 	case <-time.After(15 * time.Second):
 		t.Fatal("read-only source did not become ready")
 	}
+	origin := "http://" + address
 	status := sourceRequest(t, "GET", origin+"/v1/transfer/status", token, "")
 	_ = status.Body.Close()
 	if status.StatusCode != http.StatusOK {
@@ -693,8 +718,8 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 	if session.ID == "" {
 		t.Fatal("missing source session")
 	}
-	// Stop reading after the first chunk. Bound the receive window so a small
-	// fixture still applies backpressure to the real export handler.
+	// Read just enough to prove the handler is streaming, then signal while
+	// the remaining response cannot fit in the socket queues.
 	dialer := &net.Dialer{}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -702,7 +727,7 @@ func TestServeReadOnlySIGTERMMidExport(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			if err := conn.(*net.TCPConn).SetReadBuffer(16 << 10); err != nil {
+			if err := conn.(*net.TCPConn).SetReadBuffer(sourceExportBuffer); err != nil {
 				conn.Close()
 				return nil, err
 			}

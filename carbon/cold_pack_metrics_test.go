@@ -127,7 +127,14 @@ func TestCollectorColdPackLifecycle(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	now := time.Unix(1700120040, 0)
-	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: &whisperio.ContinuationCodec{}, Now: func() time.Time { return now }})
+	fixtureNow := func() time.Time { return now }
+	db, err := store.Open(t.TempDir(), store.Options{
+		ExactBlocks:            true,
+		TimeBuckets:            true,
+		Continuation:           &whisperio.ContinuationCodec{},
+		Now:                    fixtureNow,
+		ColdPackPublicationNow: fixtureNow,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

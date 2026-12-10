@@ -107,6 +107,30 @@ func TestColdPackPagesAndBusyStripe(t *testing.T) {
 	})
 }
 func TestColdPackBudgetsAndFailures(t *testing.T) {
+	t.Run("publication time", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		clock := func() time.Time {
+			current := now
+			now = now.Add(2*time.Millisecond + time.Nanosecond)
+			return current
+		}
+		s, _ := openTestStore(t, "/store", Options{
+			fs: vfs.NewMem(), ExactBlocks: true, TimeBuckets: true, Continuation: testColdCodec{},
+			CacheSize: 1 << 20, MemTableSize: 1 << 20, ColdPackPublicationNow: clock,
+		})
+		defer closeTestStore(t, s)
+		s.stopColdPack()
+		createTestMetric(t, s, "budget")
+		if err := s.ConfigureColdPack(ColdPackOptions{Mode: "exact"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RunColdPack(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if st := s.ColdPackStats(); st.Conflicts != 1 || st.Blocks != 0 || st.WriteBytes != 0 || !strings.Contains(st.LastIncomplete, "publication validation exceeded 2ms") {
+			t.Fatalf("publication budget did not reject the repack: %+v", st)
+		}
+	})
 	for _, tc := range []struct {
 		name  string
 		codec testColdCodec
