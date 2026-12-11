@@ -126,6 +126,15 @@ func TestProgressMetricsTokens(t *testing.T) {
 	}
 }
 
+func TestProgressMetricsSkipsSyncFillPlan(t *testing.T) {
+	for _, option := range []string{"--plan-only", "--plan-only=true", "-plan-only"} {
+		prefix, state := progressMetricIdentity("test-runner", []string{"sync", "--state=/tmp/fill-plan", option})
+		if prefix != "" || state != "" {
+			t.Fatalf("%s selected progress metrics: %q, %q", option, prefix, state)
+		}
+	}
+}
+
 func TestProgressMetricsUsesProgressFileSnapshot(t *testing.T) {
 	path := filepath.Join(unsyncedStateDir(t), "progress.json")
 	var observed progressSnapshot
