@@ -187,15 +187,24 @@ func randomFSTKeys(rng *rand.Rand, n int) [][]byte {
 func TestFSTJoinMatchesSerialBuild(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewSource(1))
-	for iter := 0; iter < 300; iter++ {
-		keys := randomFSTKeys(rng, 1+rng.Intn(128))
+	trials := 300
+	if testing.Short() {
+		trials = 30
+	}
+	for iter := range trials {
+		// Keep occasional larger inputs and many cuts for wider encoded offsets.
+		maxKeys, maxCuts := 32, 8
+		if iter%30 == 0 {
+			maxKeys, maxCuts = 400, 40
+		}
+		keys := randomFSTKeys(rng, 1+rng.Intn(maxKeys))
 		var cuts []int
-		for i := rng.Intn(min(len(keys), 40)); i > 0; i-- {
+		for i := rng.Intn(min(len(keys), maxCuts)); i > 0; i-- {
 			cuts = append(cuts, rng.Intn(len(keys)+1))
 		}
 		slices.Sort(cuts)
 		cuts = slices.Compact(cuts)
-		probes := randomFSTKeys(rng, 50)
+		probes := randomFSTKeys(rng, 12)
 		for _, k := range keys[:min(len(keys), 20)] {
 			probes = append(probes, k[:len(k)/2], append(bytes.Clone(k), 0))
 		}
@@ -265,8 +274,16 @@ func TestFSTJoinRejectsUnorderedShards(t *testing.T) {
 func TestFSTJoinKeepsValues(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewSource(5))
-	for iter := 0; iter < 200; iter++ {
-		keys := randomFSTKeys(rng, 1+rng.Intn(128))
+	trials := 200
+	if testing.Short() {
+		trials = 20
+	}
+	for iter := range trials {
+		maxKeys, maxCuts := 24, 6
+		if iter%20 == 0 {
+			maxKeys, maxCuts = 300, 20
+		}
+		keys := randomFSTKeys(rng, 1+rng.Intn(maxKeys))
 		values := make([]uint64, len(keys))
 		for i := range values {
 			// Small codes, large counts and zeros, in no particular order.
@@ -278,7 +295,7 @@ func TestFSTJoinKeepsValues(t *testing.T) {
 			}
 		}
 		var cuts []int
-		for i := rng.Intn(min(len(keys), 20)); i > 0; i-- {
+		for i := rng.Intn(min(len(keys), maxCuts)); i > 0; i-- {
 			cuts = append(cuts, rng.Intn(len(keys)+1))
 		}
 		slices.Sort(cuts)

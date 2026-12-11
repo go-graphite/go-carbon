@@ -76,6 +76,12 @@ func newRangeScreenFixtureWithSeries(t testing.TB, step int, cacheBytes int64, s
 	return l, db, codec, seedRangeScreenStore(t, db, step, series), stamp
 }
 
+func newRangeScreenTestFixture(t *testing.T, step int, cacheBytes int64, series int) (*CarbonserverListener, *store.Store, *rangeScreenCodec, []string, *atomic.Int64) {
+	t.Helper()
+	l, db, codec, stamp := openRangeScreenStore(t, vfs.NewMem(), "store", cacheBytes)
+	return l, db, codec, seedRangeScreenStore(t, db, step, series), stamp
+}
+
 func seedRangeScreenStore(t testing.TB, db *store.Store, step, series int) []string {
 	t.Helper()
 	rng := rand.New(rand.NewSource(17))
@@ -263,11 +269,11 @@ func BenchmarkRenderRangeScreen(b *testing.B) {
 // independent runs must emit identical protobufs, including recent-write
 // invalidation at minute 16 and a historical correction at minute 24.
 func TestRenderRangeMovingWindowScreen(t *testing.T) {
-	if testing.Short() {
-		t.Skip("moving-window replay over packed checkpoints")
-	}
 	t.Parallel()
 	for _, step := range []int{1, 60} {
+		if testing.Short() && step != 60 {
+			continue
+		}
 		t.Run(fmt.Sprintf("step%d", step), func(t *testing.T) {
 			t.Parallel()
 			// Both cache budgets start from the same packed data. Checkpoints
@@ -277,6 +283,9 @@ func TestRenderRangeMovingWindowScreen(t *testing.T) {
 			_, seed, _, _ := openRangeScreenStore(t, fs, "seed", 8<<20)
 			names := seedRangeScreenStore(t, seed, step, 4)
 			for _, cacheBytes := range []int64{8 << 20, 32 << 10} {
+				if testing.Short() && cacheBytes != 32<<10 {
+					continue
+				}
 				t.Run(fmt.Sprintf("cache%d", cacheBytes), func(t *testing.T) {
 					t.Parallel()
 					var oracle [][]byte

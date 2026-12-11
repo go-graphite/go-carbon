@@ -49,7 +49,7 @@ func benchmarkRenderRangeLatency(b *testing.B, mix string, readers int, enabled 
 		b.Fatal(err)
 	}
 	if enabled {
-		l.queryRangeCache.Load().now = func() time.Time { return time.Unix(1700100000, 0) }
+		l.queryRangeCache.Load().now = func() time.Time { return time.Unix(sealedRenderNow, 0) }
 	}
 	render := func(i int) error {
 		offset := i % 300
@@ -129,7 +129,7 @@ func TestRenderRangeStorageReads(t *testing.T) {
 	// Count Pebble reads on a memory filesystem to avoid device latency.
 	const metrics = 3
 	fs := vfs.NewMem()
-	_, seed, _, first, count := sealedRenderFixture(t, fs, "seed", metrics)
+	_, seed, _, first, count := sealedRenderFixture(t, fs, "seed", 16384, metrics)
 	for _, memo := range []bool{true, false} {
 		results := map[bool][]uint64{}
 		for _, enabled := range []bool{false, true} {
@@ -150,7 +150,7 @@ func TestRenderRangeStorageReads(t *testing.T) {
 					t.Fatal(err)
 				}
 				if enabled {
-					l.queryRangeCache.Load().now = func() time.Time { return time.Unix(1700100000, 0) }
+					l.queryRangeCache.Load().now = func() time.Time { return time.Unix(sealedRenderNow, 0) }
 				}
 				fetch := func(from, until int) uint64 {
 					done := store.CountStoreReadsForTest()

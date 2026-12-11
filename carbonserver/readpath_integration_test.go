@@ -18,7 +18,7 @@ import (
 // unpruned, uncached render is the byte oracle; no durable data changes on toggle.
 func TestReadPathPackedV9RenderOracle(t *testing.T) {
 	t.Parallel()
-	l, _, codec, first, count := sealedRenderFixture(t, vfs.NewMem(), "store", 3)
+	l, _, codec, first, count := newSealedRenderTestFixture(t, vfs.NewMem(), "store", 3)
 	var pruning atomic.Bool
 	codec.RangeReadsEnabled = pruning.Load
 	l.initializeCaches()
@@ -46,11 +46,12 @@ func TestReadPathPackedV9RenderOracle(t *testing.T) {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			pruning.Store(mode.prune)
 			l.SetQueryCacheCanonicalKeys(mode.canonical)
-			if err := l.SetQueryRangeCache(mode.prefix, 1, 2*time.Hour); err != nil {
+			// Leave enough of the compact fixture on both sides of the cutoff.
+			if err := l.SetQueryRangeCache(mode.prefix, 1, 90*time.Minute); err != nil {
 				t.Fatal(err)
 			}
 			if mode.prefix {
-				l.queryRangeCache.Load().now = func() time.Time { return time.Unix(1700100000, 0) }
+				l.queryRangeCache.Load().now = func() time.Time { return time.Unix(sealedRenderNow, 0) }
 			}
 			for range 2 {
 				if !bytes.Equal(want, render()) {
@@ -78,7 +79,7 @@ func TestReadPathPackedV9RenderOracle(t *testing.T) {
 // Publish policy while readers build keys and use the old/new prefix namespaces.
 func TestReadPathConcurrentPolicyToggle(t *testing.T) {
 	t.Parallel()
-	l, _, codec, first, count := sealedRenderFixture(t, vfs.NewMem(), "store", 2)
+	l, _, codec, first, count := newSealedRenderTestFixture(t, vfs.NewMem(), "store", 2)
 	var pruning atomic.Bool
 	codec.RangeReadsEnabled = pruning.Load
 	targets := map[timeRange][]target{{int32(first + count/2), int32(first + count)}: {{"sealed.render.m1", "sealed.render.m1"}}}
@@ -89,7 +90,7 @@ func TestReadPathConcurrentPolicyToggle(t *testing.T) {
 		t.Fatal(err)
 	}
 	warmed := l.queryRangeCache.Load()
-	warmed.now = func() time.Time { return time.Unix(1700100000, 0) }
+	warmed.now = func() time.Time { return time.Unix(sealedRenderNow, 0) }
 	for range 2 {
 		if _, _, err := l.fetchWithCache(context.Background(), zap.NewNop(), protoV3Format, targets, &traceLogEntries{}); err != nil {
 			t.Fatal(err)

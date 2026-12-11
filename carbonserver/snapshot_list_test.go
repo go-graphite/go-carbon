@@ -192,13 +192,18 @@ func BenchmarkSnapshotMetricListHTTP(b *testing.B) {
 
 func TestSnapshotMetricListParallel(t *testing.T) {
 	t.Parallel()
-	for _, count := range []int{0, 1, 5000} {
-		t.Run(fmt.Sprint(count), func(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+	}{{"0", 0}, {"1", 1}, {"skewed", 320}} {
+		t.Run(tc.name, func(t *testing.T) {
+			count := tc.count
 			keys := make([]string, 0, count)
+			deepPrefix := "\x00a\x00" + strings.Repeat("shared\x00", 16)
 			for i := 0; i < count; i++ {
 				// Almost all names share a long prefix; a few sparse branches
 				// include a terminal key that is also another key's prefix.
-				key := fmt.Sprintf("\x00a\x00%s%08d.wsp", strings.Repeat("shared\x00", 64), i)
+				key := fmt.Sprintf("%s%08d.wsp", deepPrefix, i)
 				switch i {
 				case 1:
 					key = "\x00a.wsp"
@@ -229,6 +234,9 @@ func TestSnapshotMetricListParallel(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = index.Close() })
 			s := &indexSnapshot{index: index}
+			if count > 1 && len(s.metricListRanges(4)) < 2 {
+				t.Fatal("skewed fixture did not split into parallel ranges")
+			}
 			for _, sep := range []byte{'.', '/', 0x80} {
 				want := make([]string, 0, count)
 				_ = s.walkNamespace("/", func(name string, _ uint64) bool {

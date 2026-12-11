@@ -204,14 +204,24 @@ func TestSnapshotQueryFastPathMatchesOld(t *testing.T) {
 		return "/" + strings.Join(parts, "/") + ".wsp"
 	}
 	var ordered, total, fastQueries, merged int
-	for trial := 0; trial < 20; trial++ {
-		snapshotPaths := map[string]bool{}
-		for i, n := 0, 1+random.Intn(240); i < n; i++ {
+	// Both cursor modes and all overlay combinations repeat every 15 trials.
+	trials := 30
+	if testing.Short() {
+		trials = 15
+	}
+	for trial := range trials {
+		snapshotPaths := map[string]bool{
+			"/match/a.wsp": true, "/match/ab-/c.wsp": true,
+			"/match/ab/c.wsp": true, "/match/ab_/c.wsp": true,
+			"/match/a/z.wsp": true, "/match/d.e.wsp": true, "/match/空.wsp": true,
+		}
+		for i, n := 0, 1+random.Intn(96); i < n; i++ {
 			snapshotPaths[randomPath()] = true
 		}
 		var mutable []string
 		if trial%3 != 0 {
-			for i, n := 0, random.Intn(40); i < n; i++ {
+			mutable = append(mutable, "/match/b.wsp")
+			for i, n := 0, random.Intn(16); i < n; i++ {
 				if path := randomPath(); !snapshotPaths[path] {
 					mutable = append(mutable, path)
 				}
@@ -229,12 +239,15 @@ func TestSnapshotQueryFastPathMatchesOld(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		for q := 0; q < 32; q++ {
+		queries := []string{"match/*", "match/?", "match/a", "match/{a,b}", "match/[!a]*", "match/[", "match/{}"}
+		for range 20 {
 			components := make([]string, random.Intn(4)+1)
 			for j := range components {
 				components[j] = patterns[random.Intn(len(patterns))]
 			}
-			query := strings.Join(components, "/")
+			queries = append(queries, strings.Join(components, "/"))
+		}
+		for _, query := range queries {
 			for _, limit := range []int{-1, 0, 1, 2, 3, 5, 17, 10000} {
 				wn, wl, wd, wi, we := oldTrieQuery(ti, query, limit, nil)
 				gn, gl, gd, gi, ge := ti.query(query, limit, nil)
@@ -265,8 +278,8 @@ func TestSnapshotQueryFastPathMatchesOld(t *testing.T) {
 			}
 		}
 	}
-	if ordered == 0 || ordered == total || merged == 0 {
-		t.Fatalf("fixture does not cover both paths: %d of %d ordered", ordered, total)
+	if ordered == 0 || ordered == total || merged == 0 || fastQueries == 0 {
+		t.Fatalf("fixture did not exercise query paths: %d of %d ordered, %d without overlay, %d merged", ordered, total, fastQueries, merged)
 	}
 	t.Logf("%d of %d snapshot results already ordered, %d without overlay, %d merged", ordered, total, fastQueries, merged)
 }

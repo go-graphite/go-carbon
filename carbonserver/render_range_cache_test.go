@@ -59,7 +59,7 @@ func TestRenderRangeCacheResponseFormats(t *testing.T) {
 
 func TestRenderRangeCacheInvalidationAndOverlay(t *testing.T) {
 	t.Parallel()
-	l, db, _, names, stamp := newRangeScreenFixtureWithSeries(t, 1, 8<<20, 1)
+	l, db, _, names, stamp := newRangeScreenTestFixture(t, 1, 8<<20, 1)
 	var overlay []points.Point
 	l.cacheGet = func(string) []points.Point { return overlay }
 	oracle := NewCarbonserverListener(l.cacheGet)
@@ -216,7 +216,7 @@ func TestRenderRangeCacheImportEpoch(t *testing.T) {
 
 func TestRenderRangeCacheConcurrentRevision(t *testing.T) {
 	t.Parallel()
-	l, db, _, names, stamp := newRangeScreenFixtureWithSeries(t, 1, 8<<20, 1)
+	l, db, _, names, stamp := newRangeScreenTestFixture(t, 1, 8<<20, 1)
 	name := names[0]
 	if err := l.SetQueryRangeCache(true, 1, 30*time.Minute); err != nil {
 		t.Fatal(err)
@@ -255,7 +255,7 @@ func TestRenderRangeCacheConcurrentRevision(t *testing.T) {
 
 func TestRenderRangeCacheRetentionBoundary(t *testing.T) {
 	t.Parallel()
-	l, db, _, names, stamp := newRangeScreenFixtureWithSeries(t, 1, 8<<20, 1)
+	l, db, _, names, stamp := newRangeScreenTestFixture(t, 1, 8<<20, 1)
 	if err := l.SetQueryRangeCache(true, 1, 30*time.Minute); err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +285,7 @@ func TestRenderRangeCacheRetentionBoundary(t *testing.T) {
 
 func TestRenderRangeCacheBudgetAndConcurrentReaders(t *testing.T) {
 	t.Parallel()
-	l, _, _, names, stamp := newRangeScreenFixtureWithSeries(t, 1, 8<<20, 4)
+	l, _, _, names, stamp := newRangeScreenTestFixture(t, 1, 8<<20, 4)
 	if err := l.SetQueryRangeCache(true, 1, 30*time.Minute); err != nil {
 		t.Fatal(err)
 	}

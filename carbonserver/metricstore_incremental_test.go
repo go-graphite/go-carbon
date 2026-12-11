@@ -12,11 +12,7 @@ import (
 func TestMetricStoreRefreshOnlyNewNames(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	db, err := store.Open(t.TempDir(), store.Options{SyncInterval: time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := openMemoryMetricStore(t, store.Options{SyncInterval: time.Hour})
 	l := NewCarbonserverListener(nil)
 	l.logger = zap.NewNop()
 	l.SetTrieIndex(true)
@@ -62,11 +58,7 @@ func TestMetricStoreRefreshOnlyNewNames(t *testing.T) {
 func TestMetricStoreRefreshRebuildsChangedPolicy(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	db, err := store.Open(t.TempDir(), store.Options{SyncInterval: time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := openMemoryMetricStore(t, store.Options{SyncInterval: time.Hour})
 	l := NewCarbonserverListener(nil)
 	l.logger = zap.NewNop()
 	l.SetTrieIndex(true)
