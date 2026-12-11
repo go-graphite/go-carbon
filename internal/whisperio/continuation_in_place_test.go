@@ -110,6 +110,10 @@ const inPlaceChild = "GO_CARBON_TEST_INPLACE_CHILD"
 var inPlaceGroupSlots = make(chan struct{}, 4)
 
 func testInPlaceMatchesRewrite(t *testing.T, buckets, early bool, group int) {
+	if testing.Short() && group != 0 {
+		// The short matrix is too small to give every group each in-place path.
+		t.Skip("short mode runs every scenario in group 0")
+	}
 	if os.Getenv(inPlaceChild) != t.Name() && testing.CoverMode() == "" {
 		t.Parallel()
 		inPlaceGroupSlots <- struct{}{}
@@ -131,7 +135,7 @@ func testInPlaceMatchesRewrite(t *testing.T, buckets, early bool, group int) {
 			var totalUpdates, totalRollups, totalMerges, totalFolds, totalCloser int
 			t.Run("scenarios", func(t *testing.T) {
 				for i, sc := range inPlaceScenarios(testing.Short()) {
-					if i%2 != group {
+					if !testing.Short() && i%2 != group {
 						continue
 					}
 					t.Run(fmt.Sprintf("scenario=%02d", i), func(t *testing.T) {

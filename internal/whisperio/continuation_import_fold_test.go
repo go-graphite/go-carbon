@@ -309,9 +309,13 @@ func importFoldDelta(before map[string]uint64) map[string]uint64 {
 // a later merge or rewrite cannot re-encode.
 func TestImportFoldMatchesClassic(t *testing.T) {
 	t.Parallel() // All stores, source files and clocks belong to this matrix.
-	const groups, workers = 4, 2
+	const workers = 2
+	// Groups share the worker slots, so they only split the assertions. The
+	// short matrix is too small for every group to read a stored block.
+	groups := 1
 	scenarios := inPlaceScenarios(true)
 	if !testing.Short() {
+		groups = 4
 		scenarios = inPlaceScenarios(false)
 	}
 	// Both layouts import the same immutable source and resume the same classic
