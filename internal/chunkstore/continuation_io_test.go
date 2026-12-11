@@ -343,13 +343,17 @@ func TestContinuationDeletePrefixFallsBackToRangeTombstone(t *testing.T) {
 	s, _ := openTestStore(t, "/store", Options{ExactBlocks: true, fs: vfs.NewMem()})
 	defer closeTestStore(t, s)
 	m := Metadata{ID: 9, Generation: 1}
-	seed := s.db.NewBatchWithSize((continuationTestPointDeleteLimit + 1) * 48)
+	limit := continuationTestPointDeleteLimit
+	if testing.Short() {
+		limit = 256
+	}
+	seed := s.db.NewBatchWithSize((limit + 1) * 48)
 	io := newContinuationIO(ctx, seed, seed, m)
 	key := make([]byte, len("big/"), 32)
 	copy(key, "big/")
 	var decimal [20]byte
 	value := []byte("x")
-	for i := 0; i <= continuationTestPointDeleteLimit; i++ {
+	for i := 0; i <= limit; i++ {
 		digits := strconv.AppendInt(decimal[:0], int64(i), 10)
 		key = append(key[:len("big/")], "00000"[:max(0, 5-len(digits))]...)
 		key = append(key, digits...)
@@ -373,7 +377,7 @@ func TestContinuationDeletePrefixFallsBackToRangeTombstone(t *testing.T) {
 			if err := current.DeletePrefix([]byte("small/")); err != nil {
 				t.Fatal(err)
 			}
-		} else if current = newContinuationIO(ctx, batch, batch, m); current.deletePrefixWithLimit([]byte("big/"), continuationTestPointDeleteLimit) != nil {
+		} else if current = newContinuationIO(ctx, batch, batch, m); current.deletePrefixWithLimit([]byte("big/"), limit) != nil {
 			t.Fatal("delete failed")
 		}
 		if n := batchRangeDeletes(t, batch); n != 1 {

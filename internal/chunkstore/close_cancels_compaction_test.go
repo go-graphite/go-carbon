@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
@@ -15,17 +15,33 @@ import (
 // running compaction rather than wait for it, and the store must reopen intact.
 func TestPebbleCloseCancelsRunningCompaction(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	opts := &pebble.Options{FS: vfs.NewMem(), DisableAutomaticCompactions: true, MemTableSize: 8 << 20}
-	opts.EnsureDefaults()
-	opts.Levels[0].TargetFileSize = 1 << 20
+	pebbleSynctest(t, testPebbleCloseCancelsRunningCompaction)
+}
+
+func testPebbleCloseCancelsRunningCompaction(t *testing.T) {
+	const dir = "/db"
+	started, release := make(chan struct{}), make(chan struct{})
+	firstOutput := true
+	opts := (&pebble.Options{
+		FS: vfs.NewMem(), DisableAutomaticCompactions: true, MemTableSize: 1 << 20,
+		Levels: []pebble.LevelOptions{{TargetFileSize: 64 << 10}},
+		EventListener: &pebble.EventListener{TableCreated: func(info pebble.TableCreateInfo) {
+			if info.Reason == "compacting" && firstOutput {
+				firstOutput = false
+				close(started)
+				<-release
+			}
+		}},
+	}).EnsureDefaults()
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := rand.New(rand.NewSource(1))
 	value := make([]byte, 4096)
-	const keys = 24000
+	// Interleave three flushes and force multiple output tables, so the
+	// compaction must check for cancellation again after the first output.
+	const keys = 3072
 	for round := 0; round < 3; round++ {
 		b := db.NewBatch()
 		for i := round; i < keys; i += 3 {
@@ -46,23 +62,18 @@ func TestPebbleCloseCancelsRunningCompaction(t *testing.T) {
 	}
 	compacted := make(chan error, 1)
 	go func() { compacted <- db.Compact([]byte("k"), []byte("l"), false) }()
-	deadline := time.Now().Add(10 * time.Second)
-	for db.Metrics().Compact.NumInProgress == 0 {
-		select {
-		case err := <-compacted:
-			t.Skipf("compaction finished before Close could race it: %v", err)
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("compaction never started")
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-started:
+	case err := <-compacted:
+		t.Fatalf("compaction finished without producing a table: %v", err)
 	}
-	closeStart := time.Now()
-	if err := db.Close(); err != nil {
+	closed := make(chan error, 1)
+	go func() { closed <- db.Close() }()
+	synctest.Wait() // Close has reached the wait for the in-flight compaction.
+	close(release)
+	if err := <-closed; err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("Close took %v", time.Since(closeStart))
 	if err := <-compacted; err == nil {
 		t.Fatal("Close waited for the compaction to finish instead of cancelling it")
 	} else if !errors.Is(err, pebble.ErrCancelledCompaction) && !errors.Is(err, pebble.ErrClosed) {
@@ -73,7 +84,7 @@ func TestPebbleCloseCancelsRunningCompaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for i := 0; i < keys; i += 997 {
+	for i := 0; i < keys; i += 127 {
 		v, closer, err := db.Get([]byte(fmt.Sprintf("k%08d", i)))
 		if err != nil || len(v) != len(value) {
 			t.Fatalf("key %d after reopen: %d %v", i, len(v), err)

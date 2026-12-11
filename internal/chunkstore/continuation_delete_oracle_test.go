@@ -36,7 +36,10 @@ type continuationOracleFixture struct {
 // old reader snapshots, flush/compaction and reopen. The map is independent of
 // both implementations and includes keys outside each deleted prefix.
 func TestContinuationPrefixDeletionMatchesRangeOracle(t *testing.T) {
-	t.Parallel()
+	// Run short rounds before the package's parallel tests contend for slots.
+	if !testing.Short() {
+		t.Parallel()
+	}
 	rng := rand.New(rand.NewSource(202610240058))
 	want := map[string]string{}
 	for round := 0; round < continuationOracleRounds; round++ {
@@ -124,7 +127,11 @@ func checkContinuationPrefixDeletionMatchesRangeOracle(t *testing.T, selectedRou
 	}
 	firstRound, endRound := selectedRound, selectedRound+1
 	const stepsPerRound = continuationOracleSteps
-	boundarySizes := [...]int{continuationTestPointDeleteLimit - 1, continuationTestPointDeleteLimit, continuationTestPointDeleteLimit + 1}
+	pointDeleteLimit := continuationTestPointDeleteLimit
+	if testing.Short() {
+		pointDeleteLimit = 256
+	}
+	boundarySizes := [...]int{pointDeleteLimit - 1, pointDeleteLimit, pointDeleteLimit + 1}
 	var boundaryCoverage [len(boundarySizes)]int
 	var laterDeleteRecreates, randomizedSteps, checkedSteps, boundaryDeleteRecreates int
 	for round := firstRound; round < endRound; round++ {
@@ -146,7 +153,7 @@ func checkContinuationPrefixDeletionMatchesRangeOracle(t *testing.T, selectedRou
 				keyBytes := len(continuationPrefix(m.ID, m.Generation)) + len("large/") + max(5, digits)
 				// Each record has a kind and one-byte key/value lengths.
 				capacity = size*(3+keyBytes+len(strconv.Itoa(round))+1+digits) + (64 << 10)
-				if i == 0 && size <= continuationTestPointDeleteLimit {
+				if size <= pointDeleteLimit {
 					capacity += size * (2 + keyBytes)
 				}
 			}
@@ -164,7 +171,7 @@ func checkContinuationPrefixDeletionMatchesRangeOracle(t *testing.T, selectedRou
 		}
 		remove := func(prefix string) {
 			t.Helper()
-			if err := ios[0].deletePrefixWithLimit([]byte(prefix), continuationTestPointDeleteLimit); err != nil {
+			if err := ios[0].deletePrefixWithLimit([]byte(prefix), pointDeleteLimit); err != nil {
 				t.Fatal(err)
 			}
 			start := ios[1].key([]byte(prefix))
@@ -216,7 +223,7 @@ func checkContinuationPrefixDeletionMatchesRangeOracle(t *testing.T, selectedRou
 		}
 		remove("large/")
 		wantRanges := 0
-		if round < len(boundarySizes) && boundarySizes[round] > continuationTestPointDeleteLimit {
+		if round < len(boundarySizes) && boundarySizes[round] > pointDeleteLimit {
 			wantRanges = 1
 		}
 		if got := batchRangeDeletes(t, batches[0]); got != wantRanges {

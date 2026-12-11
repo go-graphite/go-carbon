@@ -666,6 +666,10 @@ func sameServedState(a, b *metricState) bool {
 // shard's bytes.
 func TestStateCacheMatchesReference(t *testing.T) {
 	t.Parallel()
+	operations := 16000
+	if testing.Short() {
+		operations = 12000
+	}
 	for _, seed := range []int64{1, 2, 3, 4} {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
@@ -682,7 +686,7 @@ func TestStateCacheMatchesReference(t *testing.T) {
 			}
 			revision := map[key]uint64{}
 			epochs := map[uint64][]uint64{}
-			for op := range 16000 {
+			for op := range operations {
 				stripe := stripes[rng.Intn(len(stripes))]
 				name := fmt.Sprintf("m%d", rng.Intn(200))
 				k := key{stripe, name}

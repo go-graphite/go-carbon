@@ -85,6 +85,7 @@ func snapshotBits(s Snapshot) any {
 }
 
 func TestTransferSnapshotDifferential(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := func() time.Time { return time.Unix(1800000000, 0) }
 	rng := rand.New(rand.NewPCG(3, 7))
