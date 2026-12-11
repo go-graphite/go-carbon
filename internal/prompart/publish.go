@@ -58,6 +58,10 @@ func stagePart(ctx context.Context, root *os.Root, d partDescriptor, src sourceB
 		return report, err
 	}
 	defer stage.Close()
+	if err := src.openPartChunks(); err != nil {
+		return report, err
+	}
+	defer func() { err = errors.Join(err, src.closePartChunks()) }()
 
 	d, digest, size, n, err := buildPart(ctx, stage, d, src, limit)
 	if err != nil {
@@ -67,8 +71,13 @@ func stagePart(ctx context.Context, root *os.Root, d partDescriptor, src sourceB
 		src.refs = src.refs[:n]
 	}
 	report, err = verifySealedPart(ctx, stage, digest, src, d, size)
-	if err != nil {
+	if err = errors.Join(err, src.closePartChunks()); err != nil {
 		return report, err
+	}
+	if src.indexFile != nil {
+		// Readback is complete. Other workers can fault immutable index
+		// pages back in while this worker prepares its output image.
+		dropSourceIndexPages(src.indexFile.Bytes())
 	}
 	if err := indexes.prepare(ctx, stage, digest); err != nil {
 		return report, err

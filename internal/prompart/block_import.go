@@ -85,7 +85,7 @@ func ImportBatch(ctx context.Context, o BatchImportOptions) (report BatchImportR
 		return report, err
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
-	src, err := openSource(srcPath)
+	src, err := openSource(srcPath, true)
 	if err != nil {
 		return report, err
 	}
@@ -195,6 +195,10 @@ func importBatches(parent context.Context, root *os.Root, src sourceBlock, desc 
 	if err != nil {
 		return importBatchResult{}, err
 	}
+
+	// Index validation touches large auxiliary tables that the import will
+	// not scan again. Drop their mapped pages before the first batch.
+	dropSourceIndexPages(src.indexFile.Bytes())
 
 	workers, ctx := errgroup.WithContext(parent)
 	workers.SetLimit(min(maxBatchWorkers, runtime.GOMAXPROCS(0)))
