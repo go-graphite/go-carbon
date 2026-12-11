@@ -4,12 +4,14 @@ package prompart
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
@@ -154,7 +156,14 @@ func TestVerifyImportedIndexesReadOnly(t *testing.T) {
 
 func TestImportBatchResumesVerifiedImages(t *testing.T) {
 	src := importFixture(t)
-	clean := runBatchFixture(t, src, 1, DefaultPartBytes)
+	options := BatchImportOptions{
+		Source: src, Root: t.TempDir(), Tenant: testTenant, BatchSeries: 1,
+		PartBytes: DefaultPartBytes, PrepareIndexImages: true,
+	}
+	clean, err := ImportBatch(t.Context(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := t.TempDir()
 	inventory := filepath.Join(ImportedRoot(root), filepath.Base(src))
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestImportBatchResume$")
@@ -179,10 +188,8 @@ func TestImportBatchResumesVerifiedImages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, err := ImportBatch(t.Context(), BatchImportOptions{
-		Source: src, Root: root, Tenant: testTenant, BatchSeries: 1,
-		PartBytes: DefaultPartBytes, PrepareIndexImages: true,
-	})
+	options.Root = root
+	report, err := ImportBatch(t.Context(), options)
 	if err != nil || report.ReusedParts != 1 || report.Parts != 3 || report.ManifestSHA256 != clean.ManifestSHA256 {
 		t.Fatalf("resumed import = %+v, %v; clean %+v", report, err, clean)
 	}
@@ -192,6 +199,20 @@ func TestImportBatchResumesVerifiedImages(t *testing.T) {
 			t.Fatalf("verified derivative was prepared again: %s (%v)", filepath.Base(name), err)
 		}
 	}
+	want, got := sealedObjectHashes(t, clean.Inventory), sealedObjectHashes(t, inventory)
+	// Receipts describe local inode identities. The data, canonical index,
+	// manifest and mmap images must have identical bytes after resume.
+	for _, hashes := range []map[string][sha256.Size]byte{want, got} {
+		for path := range hashes {
+			if strings.HasSuffix(path, indexReceiptSuffix) {
+				delete(hashes, path)
+			}
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("resumed and uninterrupted imports differ")
+	}
+
 	if report, err := VerifyImportedIndexes(t.Context(), inventory, ReaderOptions{
 		UseImportedIndexes: true, IndexReceiptDir: t.TempDir(),
 	}); err != nil || report != (IndexVerificationReport{Parts: 3, ReceiptHits: 3}) {

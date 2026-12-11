@@ -17,6 +17,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/fileutil"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
@@ -133,6 +134,8 @@ func VerifySourceBlock(ctx context.Context, dir, tenant string) (report SourceRe
 
 type sourceBlock struct {
 	index     *index.Reader
+	indexFile *fileutil.MmapFile
+	chunkDir  string // nonempty when parts own their chunk readers
 	chunks    *chunks.Reader
 	deletions tombstones.Reader
 	refs      []storage.SeriesRef // nil scans the complete block
@@ -147,11 +150,11 @@ func readSourceBlock(dir string) (sourceBlock, ulid.ULID, blockBounds, error) {
 	if err != nil {
 		return sourceBlock{}, ulid.ULID{}, blockBounds{}, fmt.Errorf("read meta.json: %w", err)
 	}
-	src, err := openSource(dir)
+	src, err := openSource(dir, false)
 	return src, id, bounds, err
 }
 
-func openSource(dir string) (src sourceBlock, err error) {
+func openSource(dir string, batch bool) (src sourceBlock, err error) {
 	// Some Prometheus readers assume their inputs came from a TSDB writer.
 	defer func() {
 		if p := recover(); p != nil {
@@ -161,19 +164,58 @@ func openSource(dir string) (src sourceBlock, err error) {
 			src.close()
 		}
 	}()
-	src.index, err = index.NewFileReader(filepath.Join(dir, "index"), index.DecodePostingsRaw)
+	if batch {
+		src.indexFile, err = fileutil.OpenMmapFile(filepath.Join(dir, "index"))
+		if err == nil {
+			src.index, err = index.NewReader(sourceIndexBytes(src.indexFile.Bytes()), index.DecodePostingsRaw)
+		}
+	} else {
+		src.index, err = index.NewFileReader(filepath.Join(dir, "index"), index.DecodePostingsRaw)
+	}
 	if err != nil {
 		return src, fmt.Errorf("open index: %w", err)
 	}
-	src.chunks, err = chunks.NewDirReader(filepath.Join(dir, "chunks"), nil)
+	chunkDir := filepath.Join(dir, "chunks")
+	src.chunks, err = chunks.NewDirReader(chunkDir, nil)
 	if err != nil {
 		return src, fmt.Errorf("open chunks: %w", err)
+	}
+	if batch && batchChunkReadersFit(chunkDir) {
+		src.chunkDir = chunkDir
+		err = src.chunks.Close()
+		src.chunks = nil
+		if err != nil {
+			return src, fmt.Errorf("close chunks: %w", err)
+		}
 	}
 	src.deletions, _, err = tombstones.ReadTombstones(dir)
 	if err != nil {
 		return src, fmt.Errorf("read tombstones: %w", err)
 	}
 	return src, nil
+}
+
+// Each part retains the source segment mappings through readback. Image
+// preparation only reads the sealed part, so it can release those mappings.
+func (src *sourceBlock) openPartChunks() error {
+	if src.chunkDir == "" {
+		return nil
+	}
+	var err error
+	src.chunks, err = chunks.NewDirReader(src.chunkDir, nil)
+	if err != nil {
+		return fmt.Errorf("open part source chunks: %w", err)
+	}
+	return nil
+}
+
+func (src *sourceBlock) closePartChunks() error {
+	if src.chunkDir == "" || src.chunks == nil {
+		return nil
+	}
+	err := src.chunks.Close()
+	src.chunks = nil
+	return err
 }
 
 func (src sourceBlock) close() {
@@ -185,6 +227,9 @@ func (src sourceBlock) close() {
 	}
 	if src.index != nil {
 		src.index.Close()
+	}
+	if src.indexFile != nil {
+		src.indexFile.Close()
 	}
 }
 
