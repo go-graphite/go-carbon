@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
+	"strings"
 
 	publicprom "github.com/go-graphite/go-carbon/prom"
 
@@ -31,6 +33,13 @@ var (
 
 // DecodeSelectRequest accepts the scalar v1 request and negotiated v4 windows.
 func DecodeSelectRequest(b []byte) (SelectRequest, error) {
+	// The encoder writes the version first. Try the common window framing
+	// directly and retain the full scan for reordered fields or errors.
+	if len(b) >= 2 && b[0] == 8 && b[1] == publicprom.SelectWindowVersion {
+		if req, err := decodeSelectRequest(b, true, false); err == nil {
+			return req, nil
+		}
+	}
 	req, err := decodeSelectRequest(b, false, false)
 	if err == nil {
 		return req, nil
@@ -55,6 +64,8 @@ func DecodeSelectOfferFallback(b []byte) (SelectRequest, error) {
 
 func decodeSelectRequest(b []byte, windows, fallback bool) (SelectRequest, error) {
 	var req SelectRequest
+	var firstMatchers [4]Matcher
+	matcherCount := 0
 	var version uint64
 	err := walkSelectWire(b, func(n protowire.Number, typ protowire.Type, data []byte, v uint64) error {
 		if fallback && (n > 8 && n != 16 || n == 6) {
@@ -90,27 +101,20 @@ func decodeSelectRequest(b []byte, windows, fallback bool) (SelectRequest, error
 				req.Tenant = string(data)
 				break
 			}
-			var matcher Matcher
-			err := walkSelectWire(data, func(n protowire.Number, typ protowire.Type, value []byte, _ uint64) error {
-				if typ != protowire.BytesType {
-					return errSelectType
-				}
-				switch n {
-				case 1:
-					matcher.Name = string(value)
-				case 2:
-					matcher.Value = string(value)
-				case 3:
-					matcher.Type = string(value)
-				default:
-					return errors.New("unsupported select matcher field")
-				}
-				return nil
-			})
+			matcher, err := decodeSelectMatcher(data)
 			if err != nil {
 				return err
 			}
-			req.Matchers = append(req.Matchers, matcher)
+			if matcherCount < len(firstMatchers) {
+				firstMatchers[matcherCount] = matcher
+			} else {
+				if matcherCount == len(firstMatchers) {
+					req.Matchers = make([]Matcher, matcherCount, 2*matcherCount)
+					copy(req.Matchers, firstMatchers[:])
+				}
+				req.Matchers = append(req.Matchers, matcher)
+			}
+			matcherCount++
 		case 6, 9, 10, 12, 13, 14, 15:
 			if !windows {
 				return errors.New("unsupported select request field")
@@ -221,7 +225,41 @@ func decodeSelectRequest(b []byte, windows, fallback bool) (SelectRequest, error
 	} else if version != selectVersion && !(fallback && version == publicprom.SelectWindowVersion) {
 		return SelectRequest{}, errors.New("unsupported select version")
 	}
+	if matcherCount > 0 && matcherCount <= len(firstMatchers) {
+		req.Matchers = slices.Clone(firstMatchers[:matcherCount])
+	}
 	return req, nil
+}
+
+func decodeSelectMatcher(data []byte) (Matcher, error) {
+	var name, value, kind []byte
+	err := walkSelectWire(data, func(n protowire.Number, typ protowire.Type, data []byte, _ uint64) error {
+		if typ != protowire.BytesType {
+			return errSelectType
+		}
+		switch n {
+		case 1:
+			name = data
+		case 2:
+			value = data
+		case 3:
+			kind = data
+		default:
+			return errors.New("unsupported select matcher field")
+		}
+		return nil
+	})
+	if err != nil {
+		return Matcher{}, err
+	}
+	// The strings share one owned allocation and outlive the wire buffer.
+	var text strings.Builder
+	text.Grow(len(name) + len(value) + len(kind))
+	text.Write(name)
+	text.Write(value)
+	text.Write(kind)
+	owned := text.String()
+	return Matcher{Name: owned[:len(name)], Value: owned[len(name) : len(name)+len(value)], Type: owned[len(name)+len(value):]}, nil
 }
 
 func walkSelectWire(b []byte, visit func(protowire.Number, protowire.Type, []byte, uint64) error) error {

@@ -12,6 +12,8 @@ import (
 // source chunks in the requested window, and fetched samples before the merge.
 type queryAccounting struct {
 	limits        prom.QueryLimits
+	uniqueRows    bool
+	seriesCount   int64
 	series        map[string]struct{}
 	key           []byte
 	chunks        int64
@@ -23,6 +25,9 @@ type queryAccounting struct {
 func (a *queryAccounting) addSeries(key labels.Labels) error {
 	if a.limits.MaxFetchedSeries == 0 {
 		return nil
+	}
+	if a.uniqueRows {
+		return chargeQueryLimit(&a.seriesCount, 1, a.limits.MaxFetchedSeries, prom.FetchedSeriesLimit)
 	}
 	if a.series == nil {
 		a.series = make(map[string]struct{})

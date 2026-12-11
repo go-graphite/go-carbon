@@ -102,3 +102,39 @@ func TestSelectSourceChunkByteLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectQueryLimitsSingleBlockMatchesUnlimited(t *testing.T) {
+	reader, _ := discoveryFixture(t)
+	for _, end := range []int64{6, 14} {
+		req := prom.SelectRequest{Tenant: testTenant, Start: 0, End: end}
+		want, err := reader.Select(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(want) < 2 {
+			t.Fatalf("expected several populated series, got %d", len(want))
+		}
+		limits := prom.QueryLimits{MaxFetchedSeries: int64(len(want))}
+		got, err := reader.SelectWithLimits(t.Context(), req, limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var expected, actual bytes.Buffer
+		if err := prom.WriteSelectResponse(t.Context(), &expected, want); err != nil {
+			t.Fatal(err)
+		}
+		if err := prom.WriteSelectResponse(t.Context(), &actual, got); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(actual.Bytes(), expected.Bytes()) {
+			t.Fatalf("limits changed accepted Select at end %d", end)
+		}
+
+		limits.MaxFetchedSeries--
+		_, err = reader.SelectWithLimits(t.Context(), req, limits)
+		var limitErr *prom.QueryLimitError
+		if !errors.As(err, &limitErr) || limitErr.Reason != prom.FetchedSeriesLimit || limitErr.Limit != limits.MaxFetchedSeries {
+			t.Fatalf("unexpected limit error at end %d: %v", end, err)
+		}
+	}
+}

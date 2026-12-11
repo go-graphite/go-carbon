@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
 	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/labels"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // These are the v1 request and packed response bytes exercised by the
@@ -76,5 +78,48 @@ func TestSelectRequestWindowVersion(t *testing.T) {
 		if _, err := DecodeSelectRequest(bad); err == nil {
 			t.Errorf("accepted invalid request %x", bad)
 		}
+	}
+}
+
+func TestDecodeSelectRequestFieldOrderAndOwnership(t *testing.T) {
+	for _, size := range []int{0, 1, 4, 5, 12} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			want := SelectRequest{
+				Tenant: "demo", Start: -900, End: 315, Mode: publicprom.SelectWindow,
+				EvalStart: -200, EvalEnd: 310, Range: 301, Step: 37, Func: "count_over_time",
+				Aggregate: publicprom.AggregateRequest{Op: publicprom.AggregateSum, Grouping: []string{"zone", "room"}},
+			}
+			for i := range size {
+				want.Matchers = append(want.Matchers, Matcher{Name: "room", Value: fmt.Sprint(i), Type: "!="})
+			}
+			canonical := publicprom.EncodeSelectRequest(want)
+			// A repeated field can be interleaved with other fields. The
+			// version can also appear after the first window field.
+			body := protowire.AppendVarint(protowire.AppendTag(nil, 9, protowire.VarintType), 1)
+			fields := 0
+			err := walkSelectWire(canonical, func(n protowire.Number, typ protowire.Type, data []byte, v uint64) error {
+				body = protowire.AppendTag(body, n, typ)
+				if typ == protowire.BytesType {
+					body = protowire.AppendBytes(body, data)
+				} else {
+					body = protowire.AppendVarint(body, v)
+				}
+				if n == 3 {
+					fields++
+					body = protowire.AppendVarint(protowire.AppendTag(body, 7, protowire.VarintType), 0)
+				}
+				return nil
+			})
+			if err != nil || fields != size {
+				t.Fatalf("reorder %d fields: %v", fields, err)
+			}
+			for _, wire := range [][]byte{canonical, body} {
+				got, err := DecodeSelectRequest(wire)
+				clear(wire)
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("decoded = %+v, %v, want %+v", got, err, want)
+				}
+			}
+		})
 	}
 }
