@@ -50,6 +50,14 @@ type SelectRequest struct {
 	Lookback           int64
 	EvalStart, EvalEnd int64
 	Func               string
+
+	// Aggregate and join hints are optional. A response acknowledges only
+	// the operation it applied.
+	Aggregate       AggregateRequest
+	JoinLabels      []string
+	JoinKeys        []string
+	JoinSeriesLimit uint32
+	JoinPeer        bool
 }
 
 func (r SelectRequest) CompileMatchers() ([]*labels.Matcher, error) {
@@ -84,8 +92,10 @@ type SelectSample struct {
 // SelectResponse owns its samples and holds immutable labels. The response is
 // valid after the request returns and after the reader closes.
 type SelectResponse struct {
-	Series []SelectSeries
-	Range  *RangeResult
+	Series    []SelectSeries
+	Range     *RangeResult
+	Aggregate *AggregateResult
+	Join      SelectJoinStats
 }
 
 // SelectSampleBlock holds zigzag timestamp deltas (starting from zero) and
@@ -96,15 +106,22 @@ type SelectSampleBlock struct {
 }
 
 const (
-	SelectPath                  = "/prom/v1/select"
-	SelectCapabilitiesPath      = SelectPath + "/capabilities"
-	SelectChunksHeader          = "X-Prom-Select-Chunks"     // "xor" accepts v5 float chunks.
-	SelectHistogramsHeader      = "X-Prom-Select-Histograms" // "1" accepts v3 native histograms.
-	SelectAggregateHeader       = "X-Prom-Select-Aggregate"
-	SelectAggregateCountsHeader = "X-Prom-Select-Aggregate-Counts"
-	SelectRangePushdownMode     = "3"
-	SelectRangeSignatureHeader  = "X-Prom-Select-Range-Signature"
-	SelectSamplesHeader         = "X-Prom-Select-Samples" // "packed" accepts local packed floats.
+	SelectPath                     = "/prom/v1/select"
+	SelectCapabilitiesPath         = SelectPath + "/capabilities"
+	SelectChunksHeader             = "X-Prom-Select-Chunks"     // "xor" accepts v5 float chunks.
+	SelectHistogramsHeader         = "X-Prom-Select-Histograms" // "1" accepts v3 native histograms.
+	SelectAggregateHeader          = "X-Prom-Select-Aggregate"
+	SelectAggregateCountsHeader    = "X-Prom-Select-Aggregate-Counts"
+	SelectAggregateMode            = "2"
+	SelectRangePushdownMode        = "3"
+	SelectMetadataHeader           = "X-Prom-Select-Metadata" // "chunks" keeps source-series metadata.
+	SelectDemandCapabilitiesHeader = "X-Prom-Select-Capabilities"
+	SelectSourceSeriesCapability   = "source-series"
+	SelectJoinPeerHeader           = "X-Prom-Join-Peer"
+	SelectJoinMatchedHeader        = "X-Prom-Join-Matched-Tuples"
+	SelectJoinSkippedHeader        = "X-Prom-Join-Skipped-Series"
+	SelectRangeSignatureHeader     = "X-Prom-Select-Range-Signature"
+	SelectSamplesHeader            = "X-Prom-Select-Samples" // "packed" accepts local packed floats.
 )
 
 // SelectCapabilities describes the optional response representations. An older
@@ -116,6 +133,8 @@ type SelectCapabilities struct {
 	NativeHistograms bool   `json:"native_histograms"`
 	XORChunks        bool   `json:"xor_chunks"`
 	Zstd             bool   `json:"zstd"`
+	AggregateDemand  bool   `json:"aggregate_demand,omitempty"`
+	JoinKeyDemand    bool   `json:"join_key_demand,omitempty"`
 	ReadWindows      bool   `json:"read_windows"`
 	RangePushdown    bool   `json:"range_pushdown"`
 	RangePublicKey   string `json:"range_public_key,omitempty"` // Hex-encoded Ed25519 public key.

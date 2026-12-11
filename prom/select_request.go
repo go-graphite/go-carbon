@@ -37,5 +37,31 @@ func EncodeSelectRequest(r SelectRequest) []byte {
 		b = integer(integer(b, 12, r.Lookback), 13, int64(r.Mode))
 		b = integer(integer(b, 14, r.EvalStart), 15, r.EvalEnd)
 	}
+	for _, name := range r.JoinLabels {
+		b = str(b, 17, name)
+	}
+	for _, key := range r.JoinKeys {
+		b = str(b, 18, key)
+	}
+	if r.JoinSeriesLimit != 0 {
+		b = integer(b, 19, int64(r.JoinSeriesLimit))
+	}
+	if r.JoinPeer {
+		b = integer(b, 20, 1)
+	}
+	if a := r.Aggregate; a.Op != AggregateNone {
+		b = integer(b, 21, int64(a.Op))
+		for _, name := range a.Grouping {
+			b = str(b, 22, name)
+		}
+		if a.Without {
+			b = integer(b, 23, 1)
+		}
+		b = integer(integer(b, 24, a.Start), 25, a.End)
+		b = integer(integer(b, 26, a.Step), 27, a.Lookback)
+		if a.MQEOrder {
+			b = integer(b, 28, 1)
+		}
+	}
 	return b
 }

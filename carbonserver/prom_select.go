@@ -123,6 +123,9 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	}
 	var series []prom.SelectSeries
 	var rangeResult *prom.RangeResult
+	var aggregate *prom.AggregateResult
+	var join prom.SelectJoinStats
+	var sourceSeries bool
 	var values []string
 	var version byte
 	limits := listener.promQueryLimits.ForTenant(req.Tenant)
@@ -130,13 +133,28 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	if isSelect {
 		xor := r.Header.Get(prom.SelectChunksHeader) == "xor"
 		pack := local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed"
-		if !xor && listener.promRangeKey != nil && limits == (promwire.QueryLimits{}) &&
-			r.Header.Get(prom.SelectAggregateHeader) == prom.SelectRangePushdownMode && prom.CanPushSelectRange(req) {
+		parts, imported := source.(*prompart.Reader)
+		aggregateMode := r.Header.Get(prom.SelectAggregateHeader)
+		sourceSeries = imported && !xor && !req.LabelsOnly && req.Mode == 0 &&
+			r.Header.Get(prom.SelectMetadataHeader) == "chunks"
+		demand := imported && !xor && !req.LabelsOnly && req.Mode == 0 && limits == (promwire.QueryLimits{})
+		joinHint := req.JoinPeer || len(req.JoinKeys) != 0
+		switch {
+		case !xor && listener.promRangeKey != nil && limits == (promwire.QueryLimits{}) &&
+			aggregateMode == prom.SelectRangePushdownMode && prom.CanPushSelectRange(req):
 			series, rangeResult, err = listener.selectPromRange(ctx, source, req)
-		} else if pack {
-			series, err = source.SelectPackedWithLimits(ctx, req, limits)
-		} else {
-			series, err = source.SelectWithLimits(ctx, req, limits)
+		case demand && !joinHint && aggregateMode == prom.SelectAggregateMode && req.Aggregate.Op != prom.AggregateNone:
+			series, aggregate, err = parts.SelectAggregate(ctx, req)
+			if errors.Is(err, prom.ErrAggregateDecline) {
+				series, err = selectPromSamples(ctx, source, req, limits, pack)
+			}
+		case demand && sourceSeries && joinHint && req.Aggregate.Op == prom.AggregateNone:
+			series, err = selectPromSamples(ctx, source, req, limits, false)
+			if err == nil {
+				join, err = prompart.ApplyJoinKeys(ctx, req, series)
+			}
+		default:
+			series, err = selectPromSamples(ctx, source, req, limits, pack)
 		}
 		if err == nil {
 			histograms := local != nil || r.Header.Get(prom.SelectHistogramsHeader) == "1"
@@ -170,13 +188,27 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		return
 	}
 	w.Header().Set("Content-Type", promwire.SelectContentType)
+	if sourceSeries {
+		w.Header().Set(prom.SelectDemandCapabilitiesHeader, prom.SelectSourceSeriesCapability)
+	}
+	if aggregate != nil {
+		w.Header().Set(prom.SelectAggregateHeader, "1")
+		w.Header().Set(prom.SelectAggregateCountsHeader, strconv.FormatInt(aggregate.Series, 10)+" "+strconv.FormatInt(aggregate.Samples, 10))
+	}
+	if join.Peer {
+		w.Header().Set(prom.SelectJoinPeerHeader, "1")
+	}
+	if join.MatchedTuples != 0 || join.SkippedSeries != 0 {
+		w.Header().Set(prom.SelectJoinMatchedHeader, strconv.Itoa(join.MatchedTuples))
+		w.Header().Set(prom.SelectJoinSkippedHeader, strconv.Itoa(join.SkippedSeries))
+	}
 	if rangeResult != nil {
 		w.Header().Set(prom.SelectAggregateHeader, prom.SelectRangePushdownMode)
 		w.Header().Set(prom.SelectAggregateCountsHeader, strconv.FormatInt(rangeResult.Series, 10)+" "+strconv.FormatInt(rangeResult.Samples, 10))
 		w.Header().Set(prom.SelectRangeSignatureHeader, rangeResult.Signature)
 	}
 	if local != nil {
-		local.response = &prom.SelectResponse{Series: series, Range: rangeResult}
+		local.response = &prom.SelectResponse{Series: series, Range: rangeResult, Aggregate: aggregate, Join: join}
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -193,6 +225,13 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		// masquerade as a successful select with fewer series.
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func selectPromSamples(ctx context.Context, source promReadSource, req prom.SelectRequest, limits promwire.QueryLimits, pack bool) ([]prom.SelectSeries, error) {
+	if pack {
+		return source.SelectPackedWithLimits(ctx, req, limits)
+	}
+	return source.SelectWithLimits(ctx, req, limits)
 }
 
 // Decide the representation only after the common reader has merged and
