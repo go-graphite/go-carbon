@@ -136,8 +136,12 @@ func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, win
 	if cacheable {
 		maxRanges = int(min(int64(p.rowCount()), (postings.budget-cacheEntryOverhead)/rowRangeBytes))
 	}
+	matches := func(row int) bool { return p.index.matches(row, plan.matchers) }
+	if p.mapped != nil && len(candidates) != 0 && len(plan.matchers) != 0 {
+		matches = p.mapped.rowMatcher(plan.matchers)
+	}
 	err = visitPostings(ctx, candidates, func(row int) error {
-		if !p.index.matches(row, plan.matchers) {
+		if !matches(row) {
 			return nil
 		}
 		if cacheable {
