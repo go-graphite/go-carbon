@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -24,20 +26,20 @@ const testS3Shard = "sealed-fixture"
 const testS3Bucket = "fixture-bucket"
 
 type s3Fixture struct {
-	inventory string
-	pin       string
-	objects   map[string][]byte
-	keys      map[string]string
+	shard   string
+	pin     string
+	objects map[string][]byte
+	keys    map[string]string
 }
 
-func publishS3Fixture(t *testing.T, inventory string) s3Fixture {
+func publishS3Fixture(t *testing.T, shard, inventory string) s3Fixture {
 	t.Helper()
-	f := s3Fixture{inventory: inventory, objects: make(map[string][]byte), keys: make(map[string]string)}
+	f := s3Fixture{shard: shard, objects: make(map[string][]byte), keys: make(map[string]string)}
 	manifest := mustRead(t, filepath.Join(inventory, manifestName))
 	m := readBatchFixture(t, inventory)
 	add := func(kind, name string, b []byte) {
 		pin := sha256.Sum256(b)
-		key := s3ObjectKey(testS3Shard, kind, pin)
+		key := s3ObjectKey(shard, kind, pin)
 		f.objects[key] = b
 		if f.keys[name] == "" {
 			f.keys[name] = key
@@ -80,7 +82,7 @@ func (f s3Fixture) endpoint(t *testing.T, override func(http.ResponseWriter, *ht
 	}))
 	t.Cleanup(srv.Close)
 	return S3ReadConfig{
-		Bucket: testS3Bucket, Manifests: map[string]string{testS3Shard: f.pin}, ConcurrentGets: 2,
+		Bucket: testS3Bucket, Manifests: map[string]string{f.shard: f.pin}, ConcurrentGets: 2,
 		Client: s3store.Config{
 			Region: "us-east-1", Endpoint: srv.URL, PathStyle: true, HTTPClient: srv.Client(),
 			Credentials: credentials.NewStaticCredentialsProvider("fixture", "fixture-secret", ""),
@@ -90,7 +92,7 @@ func (f s3Fixture) endpoint(t *testing.T, override func(http.ResponseWriter, *ht
 
 func TestS3InventorySelectMatchesLocal(t *testing.T) {
 	inventory := runBatchFixture(t, frameSpanningSource(t), 3, DefaultPartBytes).Inventory
-	fixture := publishS3Fixture(t, inventory)
+	fixture := publishS3Fixture(t, testS3Shard, inventory)
 	cfg := fixture.endpoint(t, nil)
 	local := openTestReader(t, inventory, ReaderOptions{})
 	remote, err := OpenS3Reader(t.Context(), cfg, ReaderOptions{PostingsCacheBytes: 32 << 10, BlocksCacheBytes: 1 << 20})
@@ -98,6 +100,9 @@ func TestS3InventorySelectMatchesLocal(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = remote.Close() })
+	if local.CacheVersion(testTenant, 0) == "" || remote.CacheVersion(testTenant, 0) == "" {
+		t.Fatal("both verified snapshots should have cache versions")
+	}
 	if !reflect.DeepEqual(local.blocks[0].manifest, remote.blocks[0].manifest) {
 		t.Fatal("mounted S3 manifest differs from the canonical local inventory")
 	}
@@ -118,8 +123,68 @@ func TestS3InventorySelectMatchesLocal(t *testing.T) {
 	}
 }
 
+func TestS3InventoryCacheVersionTracksTenantPins(t *testing.T) {
+	const otherShard, otherTenant = "other-inventory", "other-tenant"
+	source := importFixture(t)
+	inventory := runBatchFixture(t, source, 1, DefaultPartBytes).Inventory
+	fixture := publishS3Fixture(t, testS3Shard, inventory)
+	other, err := ImportBatch(t.Context(), BatchImportOptions{
+		Source: source, Root: t.TempDir(), Tenant: otherTenant, BatchSeries: 1, PartBytes: DefaultPartBytes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherFixture := publishS3Fixture(t, otherShard, other.Inventory)
+	maps.Copy(fixture.objects, otherFixture.objects)
+
+	// A different canonical manifest can pin the same parts. Vary only the
+	// size cap so changes to the descriptors cannot explain a new version.
+	manifest := readBatchFixture(t, inventory)
+	manifest.PartBytes++
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := sha256.Sum256(raw)
+	fixture.objects[s3ObjectKey(testS3Shard, "manifest", changed)] = raw
+
+	cfg := fixture.endpoint(t, nil)
+	cfg.Manifests[otherShard] = otherFixture.pin
+	open := func() *Reader {
+		r, err := OpenS3Reader(t.Context(), cfg, ReaderOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = r.Close() })
+		return r
+	}
+	initial := open()
+	version, otherVersion := initial.CacheVersion(testTenant, 0), initial.CacheVersion(otherTenant, 0)
+	if version == "" || otherVersion == "" || version == otherVersion {
+		t.Fatal("expected distinct versions for both tenants")
+	}
+	same := open()
+	if same.CacheVersion(testTenant, 0) != version || same.CacheVersion(otherTenant, 0) != otherVersion {
+		t.Fatal("reopening the same pins changed a version")
+	}
+	cfg.Manifests[testS3Shard] = hex.EncodeToString(changed[:])
+	repinned := open()
+	if got := repinned.CacheVersion(testTenant, 0); got == "" || got == version {
+		t.Fatal("a new pin must yield a new version")
+	}
+	if repinned.CacheVersion(otherTenant, 0) != otherVersion {
+		t.Fatal("repinning one tenant changed another tenant's version")
+	}
+	if err := repinned.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if repinned.CacheVersion(testTenant, 0) != "" {
+		t.Fatal("closed S3 reader returned a version")
+	}
+}
+
 func TestS3InventoryRejectsInvalidObjects(t *testing.T) {
-	fixture := publishS3Fixture(t, runBatchFixture(t, importFixture(t), 1, DefaultPartBytes).Inventory)
+	fixture := publishS3Fixture(t, testS3Shard, runBatchFixture(t, importFixture(t), 1, DefaultPartBytes).Inventory)
 	for _, name := range []string{manifestName, descriptorName, indexName, dataName} {
 		for _, fault := range []string{"missing", "digest", "truncated", "wrong length"} {
 			t.Run(name+"/"+fault, func(t *testing.T) {
@@ -157,7 +222,7 @@ func TestS3InventoryRejectsInvalidObjects(t *testing.T) {
 }
 
 func TestS3SelectRejectsCorruptRange(t *testing.T) {
-	fixture := publishS3Fixture(t, runBatchFixture(t, importFixture(t), 1, DefaultPartBytes).Inventory)
+	fixture := publishS3Fixture(t, testS3Shard, runBatchFixture(t, importFixture(t), 1, DefaultPartBytes).Inventory)
 	for _, fault := range []string{"changed bytes", "ignored range"} {
 		t.Run(fault, func(t *testing.T) {
 			cfg := fixture.endpoint(t, func(w http.ResponseWriter, r *http.Request, key string, b []byte) bool {
@@ -187,7 +252,7 @@ func TestS3SelectRejectsCorruptRange(t *testing.T) {
 }
 
 func TestS3CanceledOpenAndSelect(t *testing.T) {
-	fixture := publishS3Fixture(t, runBatchFixture(t, importFixture(t), 1, DefaultPartBytes).Inventory)
+	fixture := publishS3Fixture(t, testS3Shard, runBatchFixture(t, importFixture(t), 1, DefaultPartBytes).Inventory)
 	for _, opening := range []bool{true, false} {
 		started := make(chan struct{})
 		ended := make(chan struct{})

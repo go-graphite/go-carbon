@@ -358,3 +358,35 @@ memory cache. `concurrent-gets` bounds open response bodies across queries.
 `request-timeout` covers admission, retries, and response transfer for each
 GET. `startup-timeout` covers verification of the full inventory. Restart
 the listener after changing the manifest pins.
+
+## Validate cached query results
+
+A frontend can send `X-Prom-Cache-Read: 1` on a Select that belongs to a
+cacheable query extent. Use `2` when fetch limits make the part layout
+part of the result. A successful Select from a verified local or pinned S3
+inventory can return `X-Prom-Cache-Version: <version>~<series limit>/<chunk limit>`.
+Keep the full value opaque, along with the Select's inclusive millisecond
+bounds and matchers. A pinned S3 inventory contributes its verified manifest
+digest to its tenant's version. Cache validation uses the opened snapshot and
+issues no S3 requests. File-bucket tenants bypass cache versioning.
+
+Before reusing an extent, send `POST /prom/v1/cache-validate` to the same
+backend with the tenant in `X-Scope-OrgID`. The JSON body contains 1–128
+reads and fits within 128 KiB.
+
+```json
+[
+  {
+    "Start": 1000,
+    "End": 2000,
+    "Matchers": [{"Name": "__name__", "Type": "=", "Value": "http_requests_total"}],
+    "Version": "<value from X-Prom-Cache-Version>"
+  }
+]
+```
+
+A `204` confirms all reads. A `409` means the backend, data or effective
+limits changed. Invalid requests return `400`, and other methods return
+`405`. Validation responses carry `Cache-Control: no-store`. Treat a
+missing version or any failed validation as a cache miss. Restarting the
+sealed listener in a new process invalidates every previously issued version.

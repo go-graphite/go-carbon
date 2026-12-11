@@ -30,11 +30,13 @@ type Reader struct {
 	indexCache localIndexCache
 	workers    selectWorkers
 	fastRows   bool
+	versions   cacheVersions
 }
 
 type sealedBlock struct {
-	manifest importedInventory
-	parts    []sealedPart
+	manifest    importedInventory
+	manifestPin v2part.Digest // Nonzero for an inventory verified from S3.
+	parts       []sealedPart
 }
 
 type sealedPart struct {
@@ -153,6 +155,7 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 		return nil, err
 	}
 	reader.sortBlocks()
+	reader.versions.enabled = true
 	return reader, nil
 }
 
