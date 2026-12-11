@@ -19,11 +19,13 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
+	syncfixture "github.com/go-graphite/go-carbon/internal/filesync/fixture"
 )
 
 var offlineSnapshot func() (string, error)
 
 func TestMain(m *testing.M) {
+	fixtureSyncs = syncfixture.Install()
 	root, err := os.MkdirTemp("", "storecopy-test-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -87,6 +89,7 @@ func TestPullDryRunResumeRepairAndLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	dest := filepath.Join(root, "copy")
+	fixtureSyncs.Skip(t, dest)
 	options := PullOptions{Workers: 4, Chunk: 1 << 20}
 	if err := client.Pull(context.Background(), dest, manifest.ID, options); err != nil {
 		t.Fatal(err)
