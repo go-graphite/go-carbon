@@ -162,17 +162,23 @@ func (p *sealedPart) visitSparseViews(ctx context.Context, metric *labels.Matche
 						return err
 					}
 					if filter {
-						if err := scratch.read(reader); err != nil {
+						if err := scratch.readBuffered(reader); err != nil {
 							return err
+						}
+						wrongMetric := exactMetric(metric) && scratch.value(prom.NameLabel) != metric.Value
+						match := !wrongMetric && scratch.matches(plan.matchers)
+						var key labels.Labels
+						if match {
+							key = scratch.labels(&builder)
 						}
 						record, err := readSparseRun(reader, s.desc, &offset)
 						if err != nil {
 							return err
 						}
-						if exactMetric(metric) && scratch.value(prom.NameLabel) != metric.Value {
+						if wrongMetric {
 							return errSparseIndex
 						}
-						if !scratch.matches(plan.matchers) {
+						if !match {
 							continue
 						}
 						if len(view.keys) == maxSparseRows {
@@ -182,7 +188,7 @@ func (p *sealedPart) visitSparseViews(ctx context.Context, metric *labels.Matche
 							view = empty
 							cache = nil
 						}
-						view.keys = append(view.keys, scratch.labels(&builder))
+						view.keys = append(view.keys, key)
 						view.runs = append(view.runs, record)
 						continue
 					}
