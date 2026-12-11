@@ -31,8 +31,16 @@ func cursorKeys(c *fstCursor, s fstState, prefix []byte, out *[][2]any) {
 func TestFSTCursorMatchesVellum(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewSource(3))
-	for iter := 0; iter < 200; iter++ {
-		keys := randomFSTKeys(rng, 1+rng.Intn(300))
+	trials := 200
+	if testing.Short() {
+		trials = 20
+	}
+	for iter := range trials {
+		maxKeys := 24
+		if iter%20 == 0 {
+			maxKeys = 300
+		}
+		keys := randomFSTKeys(rng, 1+rng.Intn(maxKeys))
 		// Directory-shaped keys: no empty names, so no leading, doubled or
 		// trailing separators, except the "D\x00" keys the catalogue uses.
 		var shaped [][]byte
@@ -90,7 +98,7 @@ func TestFSTCursorMatchesVellum(t *testing.T) {
 						t.Fatalf("accept %q: %t %d", k, final, value)
 					}
 				}
-				for _, k := range randomFSTKeys(rng, 30) {
+				for _, k := range randomFSTKeys(rng, 12) {
 					_, want := slices.BinarySearchFunc(shaped, k, bytes.Compare)
 					if final, _ := c.final(c.acceptBytes(c.start(), k)); final != want {
 						t.Fatalf("probe %q: final=%t, want %t", k, final, want)

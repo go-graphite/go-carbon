@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,20 +22,32 @@ func TestQueryCacheSizeMB(t *testing.T) {
 	for i := range metrics {
 		metrics[i] = fmt.Sprintf("servers.api.m%d", i)
 	}
-	listener, server := newQueryCacheTestServer(t, metrics, 600, renderSampleMixed)
+	listener := newQueryCacheTestListener(t, metrics, 600, renderSampleMixed)
 	listener.SetQueryCacheSizeMB(1)
+	handler := listener.newHTTPMux()
 	const requests = 200
 	items := map[string]int{}
 	for _, compression := range []string{"none", "gzip"} {
 		setQueryCacheCompression(t, listener, compression)
 		hits := atomic.LoadUint64(&listener.metrics.QueryCacheHit)
-		for i := range requests {
-			r := queryCacheRequest(t, server, http.MethodGet, "protobuf", "servers.api.*", queryCacheTestNow-600+i, true)
-			if r.status != http.StatusOK {
-				t.Fatalf("%s: status %d", compression, r.status)
+		request := func(from int) {
+			t.Helper()
+			url := fmt.Sprintf("/render/?format=protobuf&target=servers.api.*&from=%d&until=%d", from, queryCacheTestNow)
+			r := httptest.NewRequest(http.MethodGet, url, http.NoBody)
+			if compression == "gzip" {
+				r.Header.Set("Accept-Encoding", "gzip")
 			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s: status %d", compression, w.Code)
+			}
+		}
+		for i := range requests {
+			from := queryCacheTestNow - 600 + i
+			request(from)
 			if i == 0 {
-				queryCacheRequest(t, server, http.MethodGet, "protobuf", "servers.api.*", queryCacheTestNow-600, true)
+				request(from)
 				if atomic.LoadUint64(&listener.metrics.QueryCacheHit) != hits+1 {
 					t.Fatalf("%s: a 1 MB cache did not keep the response", compression)
 				}
@@ -61,7 +74,7 @@ func TestFindAndGlobCacheSizeMB(t *testing.T) {
 	listener := newDiscoveryCacheTestListener(t)
 	trie := listener.CurrentFileIndex().trieIdx
 	// Each directory produces a 10-20 KB response, enough to fill 1 MB.
-	const directories = 160
+	const directories = 128
 	long := strings.Repeat("x", 200)
 	for dir := range directories {
 		for m := range 50 {

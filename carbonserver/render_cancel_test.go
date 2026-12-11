@@ -10,7 +10,7 @@ import (
 )
 
 // A slow storage reader must not keep a canceled render's entire worker pool
-// queued for store admission. Leave every slot occupied until after the render
+// queued for store admission. Leave the single slot occupied until after the render
 // has returned, so completing a storage read cannot hide lost cancellation.
 func TestRenderCancellationReleasesQueuedWorkers(t *testing.T) {
 	t.Parallel()
@@ -20,15 +20,10 @@ func TestRenderCancellationReleasesQueuedWorkers(t *testing.T) {
 			l.maxFetchDataGoroutines = 3
 			l.maxMetricsRendered = count
 			db := l.getMetricStore()
-			held := fillReadSlots(t, db, files[0])
-			if len(held) == 0 {
-				t.Fatal("fixture did not occupy store read slots")
-			}
+			_, release := holdOnlyReadSlot(t, db, files[0])
 			done := make(chan struct{})
 			defer func() {
-				for _, release := range held {
-					release()
-				}
+				release()
 				select {
 				case <-done:
 				case <-time.After(5 * time.Second):
@@ -43,12 +38,12 @@ func TestRenderCancellationReleasesQueuedWorkers(t *testing.T) {
 					map[string]globs{"fetch.*": {Files: files, Leafs: leafs}}, func(response) { t.Error("canceled render emitted data") })
 				close(done)
 			}()
-			awaitQueuedRead(t, db)
+			waitForQueuedReads(t, db)
 			cancel()
 			select {
 			case <-done:
 			case <-time.After(time.Second):
-				t.Error("canceled render still waiting for occupied read slots")
+				t.Error("canceled render still waiting for the occupied read slot")
 			}
 		})
 	}

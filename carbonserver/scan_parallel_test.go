@@ -602,11 +602,15 @@ func TestParallelScanSplitsRunningRanges(t *testing.T) {
 	for _, tc := range []struct {
 		workers int
 		name    string
+		full    bool
 	}{
-		{2, "single"},
-		{9, "coarse"},
-		{16, "coarse"},
+		{2, "single", false}, {2, "coarse", true},
+		{9, "single", true}, {9, "coarse", false},
+		{16, "single", true}, {16, "coarse", false},
 	} {
+		if tc.full && testing.Short() {
+			continue
+		}
 		workers, name := tc.workers, tc.name
 		t.Run(fmt.Sprintf("workers=%d/%s", workers, name), func(t *testing.T) {
 			cache := filepath.Join(t.TempDir(), filepath.Base(template))

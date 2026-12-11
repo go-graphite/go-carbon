@@ -15,24 +15,22 @@ import (
 // ordinary reader exactly as a single-stream cache does.
 func TestFLCv2MembersReadAsOneStream(t *testing.T) {
 	t.Parallel()
-	// Three members are enough to cross both a first and a later boundary.
-	// Asking for eight workers also exercises the worker limit.
-	const total = 2 * 65536
-	count := total
-	if testing.Short() {
-		count = 4096
+	entry := func(i int, e *FLCEntry) {
+		*e = FLCEntry{
+			Path:        "/a/b" + strconv.Itoa(i%97) + "/m" + strconv.Itoa(i) + ".wsp",
+			LogicalSize: int64(i), PhysicalSize: int64(2 * i),
+			DataPoints: int64(3 * i), FirstSeenAt: int64(4 * i),
+		}
 	}
-	entries := make([]FLCEntry, count)
-	for i := range entries {
-		entries[i] = FLCEntry{Path: "/a/b" + strconv.Itoa(i%97) + "/m" + strconv.Itoa(i) + ".wsp", LogicalSize: int64(i), PhysicalSize: int64(2 * i), DataPoints: int64(3 * i), FirstSeenAt: int64(4 * i)}
-	}
-	entry := func(i int, e *FLCEntry) { *e = entries[i] }
-	for _, c := range []struct{ n, workers int }{{0, 1}, {1, 1}, {4096, 1}, {total, 3}, {total, 8}} {
+	// The writer allows another member per 64 K entries. The larger cases
+	// have uneven chunk sizes, and the request for eight workers is capped at four.
+	const memberRows = 1 << 16
+	for _, c := range []struct{ n, workers int }{{0, 1}, {1, 1}, {4096, 1}, {2*memberRows + 1, 3}, {3*memberRows + 1, 8}} {
 		t.Run(fmt.Sprintf("entries=%d/workers=%d", c.n, c.workers), func(t *testing.T) {
-			if c.n > count {
+			if testing.Short() && c.workers > 1 {
 				t.Skip("multi-member file list cache round trip")
 			}
-			if c.n == total {
+			if c.workers > 1 {
 				t.Parallel()
 			}
 			n, workers := c.n, c.workers
@@ -52,6 +50,8 @@ func TestFLCv2MembersReadAsOneStream(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer r.Close()
+			var want FLCEntry
 			for i := 0; ; i++ {
 				got, err := r.Read()
 				if errors.Is(err, io.EOF) {
@@ -63,12 +63,11 @@ func TestFLCv2MembersReadAsOneStream(t *testing.T) {
 				if err != nil {
 					t.Fatal(workers, i, err)
 				}
-				want := entries[i]
+				entry(i, &want)
 				if *got != want {
 					t.Fatal("entry differs", workers, i, *got, want)
 				}
 			}
-			_ = r.Close()
 		})
 	}
 }

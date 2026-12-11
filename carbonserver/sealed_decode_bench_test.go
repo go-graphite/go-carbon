@@ -26,10 +26,17 @@ import (
 // newSealedRenderFixture packs and verifies a small deterministic v9 render fixture.
 func newSealedRenderFixture(b testing.TB) (*CarbonserverListener, *store.Store, *whisperio.ContinuationCodec, int, int) {
 	b.Helper()
-	return sealedRenderFixture(b, vfs.Default, b.TempDir(), 8)
+	return sealedRenderFixture(b, vfs.Default, b.TempDir(), 16384, 8)
 }
 
 const sealedRenderNow = 1700100000
+
+func newSealedRenderTestFixture(t *testing.T, fs vfs.FS, dir string, metrics int) (*CarbonserverListener, *store.Store, *whisperio.ContinuationCodec, int, int) {
+	t.Helper()
+	// Retain enough points to exercise reads within a multi-group v9 block.
+	const pointCount = 2*store.ColdPackPoints + 1024
+	return sealedRenderFixture(t, fs, dir, pointCount, metrics)
+}
 
 func openSealedRenderStore(t testing.TB, fs vfs.FS, dir string, codec *whisperio.ContinuationCodec) *store.Store {
 	t.Helper()
@@ -49,10 +56,9 @@ func openSealedRenderStore(t testing.TB, fs vfs.FS, dir string, codec *whisperio
 	return db
 }
 
-func sealedRenderFixture(b testing.TB, fs vfs.FS, dir string, metrics int) (*CarbonserverListener, *store.Store, *whisperio.ContinuationCodec, int, int) {
+func sealedRenderFixture(b testing.TB, fs vfs.FS, dir string, count, metrics int) (*CarbonserverListener, *store.Store, *whisperio.ContinuationCodec, int, int) {
 	b.Helper()
-	const count = 16384
-	const first = sealedRenderNow - count - 3600
+	first := sealedRenderNow - count - 3600
 	ctx := context.Background()
 	codec := &whisperio.ContinuationCodec{}
 	db := openSealedRenderStore(b, fs, dir, codec)
@@ -74,7 +80,7 @@ func sealedRenderFixture(b testing.TB, fs vfs.FS, dir string, metrics int) (*Car
 			case 2:
 				v = math.Float64frombits(0x3ff0000000000000 | rng.Uint64()>>12)
 			}
-			points[i] = store.Point{Timestamp: first + 1 + int64(i), Value: v}
+			points[i] = store.Point{Timestamp: int64(first + 1 + i), Value: v}
 			values[i] = v
 		}
 		want[name] = values
@@ -98,10 +104,11 @@ func sealedRenderFixture(b testing.TB, fs vfs.FS, dir string, metrics int) (*Car
 			b.Fatal("cold pack failed to finish")
 		}
 	}
-	if db.ColdPackStats().Points == 0 {
-		b.Fatal("fixture has no sealed points")
+	packed := db.ColdPackStats()
+	if packed.Points <= packed.Blocks*store.ColdPackPoints {
+		b.Fatalf("fixture has no multi-group sealed block: %+v", packed)
 	}
-	b.Logf("packed: %+v", db.ColdPackStats())
+	b.Logf("packed: %+v", packed)
 	if err := db.ConfigureColdPack(store.ColdPackOptions{Mode: "off"}); err != nil {
 		b.Fatal(err)
 	}
@@ -139,7 +146,7 @@ func sealedRenderFixture(b testing.TB, fs vfs.FS, dir string, metrics int) (*Car
 	}
 	for _, metric := range response.Metrics {
 		values := want[metric.Name]
-		if len(metric.Values) != count || metric.StartTime != first+1 || len(values) != count {
+		if len(metric.Values) != count || metric.StartTime != int32(first+1) || len(values) != count {
 			b.Fatalf("bad range for %s: start %d count %d", metric.Name, metric.StartTime, len(metric.Values))
 		}
 		for i, v := range metric.Values {
