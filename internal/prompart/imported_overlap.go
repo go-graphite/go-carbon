@@ -18,7 +18,6 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
-	"github.com/prometheus/prometheus/tsdb/tombstones"
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
@@ -184,20 +183,7 @@ func matchLabels(ls labels.Labels, matchers []*labels.Matcher) bool {
 }
 
 func sourceRunOverlaps(r sourceRun, start, end int64) bool {
-	return countSourceChunks(r, start, end) != 0
-}
-
-func countSourceChunks(r sourceRun, start, end int64) int64 {
-	// A chunk may span the window without containing any sample in it.
-	// The empty iterator must still occupy its place in the merge's series heap.
-	var count int64
-	for _, c := range r.chunks {
-		if c.MaxTime >= start && c.MinTime <= end &&
-			!(tombstones.Interval{Mint: c.MinTime, Maxt: c.MaxTime}).IsSubrange(r.deleted) {
-			count++
-		}
-	}
-	return count
+	return (sourceWindow{start, end}).countChunks(r) != 0
 }
 
 // Use the query-time merge used by Prometheus TSDB. At an equal timestamp

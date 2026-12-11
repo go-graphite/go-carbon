@@ -1,25 +1,21 @@
 package prompart
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"sync"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -251,28 +247,17 @@ func (r *Reader) Close() error {
 	return err
 }
 
-func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]sealedBlock, []*labels.Matcher, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	matchers, err := req.CompileMatchers()
+func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]sealedBlock, selectPlan, error) {
+	plan, err := planSelect(ctx, req)
 	if err != nil {
-		return nil, nil, err
-	}
-	if err := validateSelect(req.Tenant, req.Start, req.End, matchers); err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", prom.ErrInvalidSelect, err)
+		return nil, selectPlan{}, err
 	}
 	r.mu.RLock()
 	if r.blocks == nil {
 		r.mu.RUnlock()
-		return nil, nil, os.ErrClosed
+		return nil, selectPlan{}, os.ErrClosed
 	}
-	return r.blocks, matchers, nil
-}
-
-func (b sealedBlock) matches(req prom.SelectRequest) bool {
-	m := b.manifest
-	return m.Tenant == req.Tenant && m.SourceBounds.MinTime <= req.End && m.SourceBounds.MaxTime > req.Start
+	return r.blocks, plan, nil
 }
 
 func (r *Reader) Select(ctx context.Context, req prom.SelectRequest) ([]prom.SelectSeries, error) {
@@ -281,7 +266,7 @@ func (r *Reader) Select(ctx context.Context, req prom.SelectRequest) ([]prom.Sel
 
 // SelectWithLimits applies request-local tenant bounds before publishing any result.
 func (r *Reader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]prom.SelectSeries, error) {
-	blocks, matchers, err := r.pinSelect(ctx, req)
+	blocks, plan, err := r.pinSelect(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -295,13 +280,13 @@ func (r *Reader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, l
 	}
 	var sets []storage.SeriesSet
 	for _, b := range blocks {
-		if !b.matches(req) {
+		if !plan.matchesBlock(b) {
 			continue
 		}
 		var rows []storage.Series
 		for _, part := range b.parts {
 			var err error
-			rows, err = part.selectRows(ctx, req, matchers, &accounting, rows)
+			rows, err = part.selectRows(ctx, plan, &accounting, rows)
 			if err != nil {
 				return nil, err
 			}
@@ -336,68 +321,4 @@ func (r *Reader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, l
 		return nil, err
 	}
 	return out, nil
-}
-
-func (p sealedPart) selectRows(ctx context.Context, req prom.SelectRequest, matchers []*labels.Matcher, accounting *queryAccounting, rows []storage.Series) ([]storage.Series, error) {
-	data := partFrameCursor{ctx: ctx, part: p}
-	defer data.close()
-	var runData bytes.Buffer
-	var sealed sourceRun
-	var source sourceChunkReader
-	var decoder sampleDecoder
-	for _, row := range p.rows {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if row.MaxMS < req.Start || row.MinMS > req.End || !matchLabels(row.key, matchers) {
-			continue
-		}
-		if err := data.seek(row.Offset); err != nil {
-			return nil, err
-		}
-		runData.Reset()
-		if _, err := runData.ReadFrom(io.LimitReader(&data, int64(row.Bytes))); err != nil {
-			return nil, err
-		}
-		if uint64(runData.Len()) != row.Bytes {
-			return nil, io.ErrUnexpectedEOF
-		}
-		if err := source.readRun(runData.Bytes(), p.desc.blockBounds(), &sealed, !req.LabelsOnly); err != nil {
-			return nil, err
-		}
-		if sealed.chunks[0].MinTime != row.MinMS || sealed.chunks[len(sealed.chunks)-1].MaxTime != row.MaxMS {
-			return nil, errors.New("source chunks do not cover run bounds")
-		}
-		count := countSourceChunks(sealed, req.Start, req.End)
-		if count == 0 {
-			continue
-		}
-		if err := accounting.addSeries(row.key); err != nil {
-			return nil, err
-		}
-		if req.LabelsOnly {
-			rows = append(rows, &storage.SeriesEntry{Lset: row.key})
-			continue
-		}
-		if err := accounting.addChunks(count); err != nil {
-			return nil, err
-		}
-		points, err := decoder.decode(ctx, sealed)
-		if err != nil {
-			return nil, err
-		}
-		first := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= req.Start })
-		last := sort.Search(len(points), func(i int) bool { return points[i].Timestamp > req.End })
-		if err := accounting.addSamples(int64(last - first)); err != nil {
-			return nil, err
-		}
-		selected := importedSamples(slices.Clone(points[first:last]))
-		rows = append(rows, &storage.SeriesEntry{
-			Lset: row.key,
-			SampleIteratorFn: func(chunkenc.Iterator) chunkenc.Iterator {
-				return storage.NewListSeriesIterator(selected)
-			},
-		})
-	}
-	return rows, nil
 }

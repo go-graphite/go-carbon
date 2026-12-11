@@ -13,7 +13,7 @@ import (
 // or values from whole overlapping TSDB blocks. As with the TSDB label
 // APIs, the bounds select blocks and the matchers select their index rows.
 func (r *Reader) DiscoverLabels(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]string, error) {
-	blocks, matchers, err := r.pinSelect(ctx, req)
+	blocks, plan, err := r.pinSelect(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -22,13 +22,13 @@ func (r *Reader) DiscoverLabels(ctx context.Context, req prom.SelectRequest, lim
 	// Filtered label names charge each source block's matching index rows.
 	// Unfiltered names and label values use the index without a series cap.
 	var limit int64
-	if req.Label == "" && len(matchers) != 0 {
+	if req.Label == "" && len(plan.matchers) != 0 {
 		limit = limits.MaxFetchedSeries
 	}
 	values := make(map[string]struct{})
 	var count int64
 	for _, block := range blocks {
-		if !block.matches(req) {
+		if !plan.matchesBlock(block) {
 			continue
 		}
 		for _, part := range block.parts {
@@ -36,7 +36,7 @@ func (r *Reader) DiscoverLabels(ctx context.Context, req prom.SelectRequest, lim
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				if !matchLabels(row.key, matchers) {
+				if !matchLabels(row.key, plan.matchers) {
 					continue
 				}
 				if err := chargeQueryLimit(&count, 1, limit, prom.FetchedSeriesLimit); err != nil {
