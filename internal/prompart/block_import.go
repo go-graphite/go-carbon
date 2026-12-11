@@ -317,7 +317,7 @@ func prepareImportIndex(ctx context.Context, part *os.Root, digest v2part.Digest
 	mapped, receipt, hit, err := verifyMappedIndex(ctx, part, digest, p, part)
 	if err != nil {
 		var pending sealedPart
-		pending, err = decodeSealedRows(ctx, p, true)
+		pending, err = decodeSealedRows(ctx, p, p.data.f, true)
 		if err != nil {
 			return err
 		}

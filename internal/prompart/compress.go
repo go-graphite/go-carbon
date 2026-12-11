@@ -93,7 +93,11 @@ func readFrameHeader(r io.Reader) (stored, raw uint32, err error) {
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return 0, 0, err
 	}
-	stored, raw = binary.LittleEndian.Uint32(header[:]), binary.LittleEndian.Uint32(header[4:])
+	return decodeFrameHeader(header[:])
+}
+
+func decodeFrameHeader(header []byte) (stored, raw uint32, err error) {
+	stored, raw = binary.LittleEndian.Uint32(header), binary.LittleEndian.Uint32(header[4:])
 	if stored == 0 || stored > maxStoredBlockSize || raw == 0 || raw > dataBlockSize {
 		return 0, 0, errCompressedFrame
 	}

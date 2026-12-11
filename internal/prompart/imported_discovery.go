@@ -75,11 +75,15 @@ func (p inventoryPart) digest() (v2part.Digest, error) {
 }
 
 func readInventory(root *os.Root) (importedInventory, error) {
-	var m importedInventory
 	raw, err := readInventoryFile(root, manifestName, maxInventoryBytes)
 	if err != nil {
-		return m, err
+		return importedInventory{}, err
 	}
+	return parseInventory(raw)
+}
+
+func parseInventory(raw []byte) (importedInventory, error) {
+	var m importedInventory
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return m, fmt.Errorf("decode inventory: %w", err)
 	}
@@ -164,7 +168,11 @@ func validateInventoryPart(root *os.Root, m importedInventory, entry inventoryPa
 	if err != nil {
 		return err
 	}
-	id := ulid.MustParse(m.Block) // readInventory already checked the ID.
+	return validateInventoryDescriptor(m, entry, d, size)
+}
+
+func validateInventoryDescriptor(m importedInventory, entry inventoryPart, d partDescriptor, size uint64) error {
+	id := ulid.MustParse(m.Block) // parseInventory already checked the ID.
 	if d.Version != localSourceVersion || d.Tenant != m.Tenant ||
 		d.Source.Incarnation != v2part.PartID(id) || d.SourceBounds != m.SourceBounds ||
 		d.SourceRows > entry.End-entry.First || d.Series != entry.Series || d.Samples != entry.Samples ||

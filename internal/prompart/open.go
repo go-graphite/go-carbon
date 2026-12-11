@@ -39,7 +39,13 @@ func openLocalParts(ctx context.Context, count int, open func(context.Context, i
 	return ctx.Err()
 }
 
-func openSealedBlock(ctx context.Context, root *os.Root, m importedInventory, indexed bool, cache localIndexCache) (_ sealedBlock, err error) {
+func openSealedBlock(ctx context.Context, root *os.Root, m importedInventory, indexed bool, cache localIndexCache) (sealedBlock, error) {
+	return openInventoryParts(ctx, m, func(ctx context.Context, entry inventoryPart) (sealedPart, error) {
+		return openSealedPart(ctx, root, m, entry, indexed, cache)
+	})
+}
+
+func openInventoryParts(ctx context.Context, m importedInventory, open func(context.Context, inventoryPart) (sealedPart, error)) (_ sealedBlock, err error) {
 	b := sealedBlock{manifest: m, parts: make([]sealedPart, len(m.Parts))}
 	defer func() {
 		if err != nil {
@@ -48,7 +54,7 @@ func openSealedBlock(ctx context.Context, root *os.Root, m importedInventory, in
 	}()
 	err = openLocalParts(ctx, len(m.Parts), func(ctx context.Context, i int) error {
 		entry := m.Parts[i]
-		part, err := openSealedPart(ctx, root, m, entry, indexed, cache)
+		part, err := open(ctx, entry)
 		if err != nil {
 			return fmt.Errorf("open part %s: %w", entry.name(), err)
 		}

@@ -20,7 +20,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 )
 
-// Reader owns a fixed snapshot of verified local TSDB inventories. Imported
+// Reader owns a fixed snapshot of verified sealed TSDB inventories. Imported
 // part files must remain immutable while open. A new inventory requires a
 // new Reader.
 type Reader struct {
@@ -45,6 +45,7 @@ type sealedPart struct {
 	mapped  *mappedIndex
 	sparse  *sparsePart
 	data    *os.File
+	s3Data  *s3PartData
 	matched bool    // Sparse rows already passed the complete matcher set.
 	frames  []int64 // Stored offset of each fixed-size raw data frame.
 }
@@ -91,6 +92,28 @@ func (o ReaderOptions) Validate() error {
 	return nil
 }
 
+func newReader(options ReaderOptions) *Reader {
+	reader := &Reader{
+		blocks:   make([]sealedBlock, 0),
+		fastRows: options.RowReadBytes > 0 || options.LabelResidentBytes > 0,
+	}
+	reader.workers.max = options.SelectWorkers
+	if options.PostingsCacheBytes > 0 || options.BlocksCacheBytes > 0 {
+		reader.caches = &readCaches{
+			postings: byteCache[postingsKey, []rowRange]{budget: options.PostingsCacheBytes},
+			blocks:   byteCache[blockKey, []byte]{budget: options.BlocksCacheBytes},
+		}
+	}
+	return reader
+}
+
+func (r *Reader) sortBlocks() {
+	slices.SortFunc(r.blocks, func(a, b sealedBlock) int {
+		return cmp.Or(cmp.Compare(a.manifest.SourceBounds.MinTime, b.manifest.SourceBounds.MinTime),
+			cmp.Compare(a.manifest.Block, b.manifest.Block))
+	})
+}
+
 // OpenReader accepts a committed block inventory directory or the import
 // root passed to prom-blockimport. Every block and part must verify before
 // the snapshot is published.
@@ -102,16 +125,11 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 	if err := options.Validate(); err != nil {
 		return nil, err
 	}
-	indexed := options.PostingsCacheBytes > 0 || options.BlocksCacheBytes > 0
 	cache, err := openLocalIndexCache(options)
 	if err != nil {
 		return nil, err
 	}
-	reader := &Reader{
-		blocks:   make([]sealedBlock, 0),
-		fastRows: options.RowReadBytes > 0 || options.LabelResidentBytes > 0,
-	}
-	reader.workers.max = options.SelectWorkers
+	reader := newReader(options)
 	if options.SparseIndexMinAge > 0 {
 		cache.sparseCutoff = time.Now().Add(-options.SparseIndexMinAge)
 		cache.sparseFrames = &byteCache[blockKey, []byte]{budget: sparseFrameCacheBytes}
@@ -119,19 +137,13 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 	} else {
 		defer cache.close()
 	}
-	if indexed {
-		reader.caches = &readCaches{
-			postings: byteCache[postingsKey, []rowRange]{budget: options.PostingsCacheBytes},
-			blocks:   byteCache[blockKey, []byte]{budget: options.BlocksCacheBytes},
-		}
-	}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, reader.Close())
 		}
 	}()
 	err = visitSealedInventories(ctx, dir, func(root *os.Root, m importedInventory) error {
-		b, err := openSealedBlock(ctx, root, m, indexed, cache)
+		b, err := openSealedBlock(ctx, root, m, reader.caches != nil, cache)
 		if err == nil {
 			reader.blocks = append(reader.blocks, b)
 		}
@@ -140,10 +152,7 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 	if err != nil {
 		return nil, err
 	}
-	slices.SortFunc(reader.blocks, func(a, b sealedBlock) int {
-		return cmp.Or(cmp.Compare(a.manifest.SourceBounds.MinTime, b.manifest.SourceBounds.MinTime),
-			cmp.Compare(a.manifest.Block, b.manifest.Block))
-	})
+	reader.sortBlocks()
 	return reader, nil
 }
 
@@ -284,13 +293,13 @@ func openFullIndex(ctx context.Context, part *os.Root, p *partReader, digest v2p
 	if mapped != nil {
 		return sealedPart{desc: p.desc, data: p.data.f, mapped: mapped, index: mapped}, nil
 	}
-	return decodeSealedRows(ctx, p, indexed)
+	return decodeSealedRows(ctx, p, p.data.f, indexed)
 }
 
-func decodeSealedRows(ctx context.Context, p *partReader, indexed bool) (sealedPart, error) {
+func decodeSealedRows(ctx context.Context, p *partReader, data *os.File, indexed bool) (sealedPart, error) {
 	// Do not allocate based on the untrusted row count alone. Read from the
 	// checked index, and grow only for rows that are actually present.
-	out := sealedPart{desc: p.desc, data: p.data.f}
+	out := sealedPart{desc: p.desc, data: data}
 	var index queryIndexBuilder
 	if indexed {
 		index = newQueryIndexBuilder()
