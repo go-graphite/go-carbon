@@ -103,6 +103,7 @@ type s3ReadSource struct {
 	namespace          string
 	cache              *s3Cache
 	startupBytesHashed atomic.Uint64
+	indexCache         localIndexCache
 }
 
 type s3PartData struct {
@@ -138,6 +139,8 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 	s := s3ReadSource{client: client, bucket: cfg.Bucket, slots: make(chan struct{}, cfg.ConcurrentGets), timeout: cfg.RequestTimeout}
 	r := newReader(options)
 	r.s3QueryWorkers = min(cfg.QueryReadWorkers, cfg.ConcurrentGets)
+	r.indexCache.sparseFrames = &byteCache[blockKey, []byte]{budget: sparseFrameCacheBytes}
+	s.indexCache = r.indexCache
 	if cfg.CacheBytes > 0 {
 		cache, err := openS3Cache(cfg.CachePath, cfg.CacheBytes)
 		if err != nil {
@@ -197,12 +200,27 @@ func (s *s3ReadSource) openPart(ctx context.Context, shard string, publication v
 	if err != nil {
 		return sealedPart{}, fmt.Errorf("%w: parse %q: %w", ErrS3Corrupt, key, err)
 	}
+	// The separate publication export preserves the original import's
+	// sealed byte accounting and its part-size cap.
+	canonicalSize := len(raw)
+	if d.FrameTable != nil {
+		canonical := d
+		canonical.FrameTable = nil
+		sealed, err := canonical.seal()
+		if err != nil {
+			return sealedPart{}, fmt.Errorf("%w: %w", ErrS3Corrupt, err)
+		}
+		canonicalSize = len(sealed)
+	}
 	size := d.Files[0].Bytes + d.Files[1].Bytes
-	if size > math.MaxUint64-uint64(len(raw)) {
+	if size > math.MaxUint64-uint64(canonicalSize) {
 		return sealedPart{}, fmt.Errorf("%w: sealed part size overflows", ErrS3Corrupt)
 	}
-	if err := validateInventoryDescriptor(m, entry, d, size+uint64(len(raw))); err != nil {
+	if err := validateInventoryDescriptor(m, entry, d, size+uint64(canonicalSize)); err != nil {
 		return sealedPart{}, fmt.Errorf("%w: %w", ErrS3Corrupt, err)
+	}
+	if d.FrameTable != nil {
+		return s.openFrameTable(ctx, shard, publication, d)
 	}
 	out, err := s.openIndex(ctx, shard, publication, d)
 	if err != nil {
@@ -235,14 +253,19 @@ func (s *s3ReadSource) openIndex(ctx context.Context, shard string, publication 
 	return part, nil
 }
 
-func (s *s3ReadSource) openData(ctx context.Context, shard string, publication v2part.Digest, out *sealedPart) error {
-	ref := out.desc.Files[0]
+func (s *s3ReadSource) partData(shard string, publication v2part.Digest, ref blob) *s3PartData {
 	remote := &s3PartData{
 		source: s, key: s3ObjectKey(shard, "data", ref.SHA256), size: int64(ref.Bytes), publication: publication,
 	}
 	if s.cache != nil {
 		remote.cacheKey = s3CacheDigest(s, publication, remote.key, ref.SHA256, 0, 0)
 	}
+	return remote
+}
+
+func (s *s3ReadSource) openData(ctx context.Context, shard string, publication v2part.Digest, out *sealedPart) error {
+	ref := out.desc.Files[0]
+	remote := s.partData(shard, publication, ref)
 	count := (out.desc.DataRawBytes-1)/dataBlockSize + 1
 	// Parts with too many frames still open normally, without a disk entry.
 	records := int(min(count, maxS3FrameRecords+1))

@@ -76,7 +76,8 @@ type partFrameReader struct {
 	dec      *zstd.Decoder
 	buf, raw []byte
 	at       int
-	onFrame  func([]byte, uint32) error
+	onFrame  func(header, payload []byte, rawSize uint32) error
+	header   [8]byte
 }
 
 func newPartFrameReader(r io.Reader) (*partFrameReader, error) {
@@ -86,14 +87,6 @@ func newPartFrameReader(r io.Reader) (*partFrameReader, error) {
 		return nil, err
 	}
 	return &partFrameReader{r: r, dec: dec, buf: make([]byte, maxStoredBlockSize), raw: make([]byte, 0, dataBlockSize)}, nil
-}
-
-func readFrameHeader(r io.Reader) (stored, raw uint32, err error) {
-	var header [8]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return 0, 0, err
-	}
-	return decodeFrameHeader(header[:])
 }
 
 func decodeFrameHeader(header []byte) (stored, raw uint32, err error) {
@@ -119,7 +112,10 @@ func (r *partFrameReader) Read(b []byte) (int, error) {
 }
 
 func (r *partFrameReader) nextFrame() error {
-	n, size, err := readFrameHeader(r.r)
+	if _, err := io.ReadFull(r.r, r.header[:]); err != nil {
+		return err
+	}
+	n, size, err := decodeFrameHeader(r.header[:])
 	if err != nil {
 		return err
 	}
@@ -135,7 +131,7 @@ func (r *partFrameReader) nextFrame() error {
 		return errCompressedFrame
 	}
 	if r.onFrame != nil {
-		if err := r.onFrame(r.buf[:n], size); err != nil {
+		if err := r.onFrame(r.header[:], r.buf[:n], size); err != nil {
 			return err
 		}
 	}

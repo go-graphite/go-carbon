@@ -33,6 +33,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "       prom-blockimport prepare-indexes -inventory INVENTORY_DIR -output IMAGE_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport verify-indexes -inventory INVENTORY_DIR -receipt-dir RECEIPT_DIR [-image-dir IMAGE_DIR]")
 		fmt.Fprintln(stderr, "       prom-blockimport prepare-sparse-indexes -inventory INVENTORY_DIR")
+		fmt.Fprintln(stderr, "       prom-blockimport export-s3 -inventory INVENTORY_DIR -dest OUTPUT_DIR -shard NAME")
 		fmt.Fprintln(stderr, "       prom-blockimport -version")
 	}
 	if len(args) == 1 {
@@ -55,6 +56,8 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 			return runPrepareIndexes(ctx, args[1:], out, stderr)
 		case "verify-indexes":
 			return runVerifyIndexes(ctx, args[1:], out, stderr)
+		case "export-s3":
+			return runExportS3(ctx, args[1:], out, stderr)
 		}
 	}
 	if len(args) == 0 || (args[0] != "verify" && args[0] != "import") {
@@ -211,6 +214,34 @@ func runPrepareSparseIndexes(ctx context.Context, args []string, out, stderr io.
 	}
 	if _, err := fmt.Fprintf(out, "Prepared %d sparse indexes\n", n); err != nil {
 		fmt.Fprintf(stderr, "write prepare-sparse-indexes report: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runExportS3(ctx context.Context, args []string, out, stderr io.Writer) int {
+	flags := flag.NewFlagSet("export-s3", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	inventory := flags.String("inventory", "", "Completed block inventory directory (required)")
+	dest := flags.String("dest", "", "New directory for the publication tree (required)")
+	shard := flags.String("shard", "", "Publication name to use in S3 keys (required)")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 || *inventory == "" || *dest == "" || *shard == "" {
+		flags.Usage()
+		return 2
+	}
+	pin, err := prompart.ExportS3Publication(ctx, *inventory, *dest, *shard)
+	if err != nil {
+		fmt.Fprintf(stderr, "export-s3: %v\n", err)
+		return 1
+	}
+	if _, err := fmt.Fprintln(out, pin); err != nil {
+		fmt.Fprintf(stderr, "write manifest pin: %v\n", err)
 		return 1
 	}
 	return 0

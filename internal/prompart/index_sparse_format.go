@@ -39,6 +39,7 @@ type sparseAnchor struct {
 type sparseSpan struct {
 	sparseAnchor
 	rows uint32
+	end  uint64 // End of this span in the raw index.
 }
 
 type sparseDirectory struct {
@@ -90,6 +91,7 @@ func readSparseDirectory(raw []byte, digest v2part.Digest, desc partDescriptor) 
 	d.postings = make(map[string][]sparseSpan)
 	var total uint64
 	var prev sparseAnchor
+	var previousMetric string
 	for i := range count {
 		a := sparseAnchor{in.u(), in.u()}
 		rows, n := in.u(), in.u()
@@ -111,8 +113,16 @@ func readSparseDirectory(raw []byte, digest v2part.Digest, desc partDescriptor) 
 			return d, errSparseIndex
 		}
 		metric := string(b)
-		d.postings[metric] = append(d.postings[metric], sparseSpan{a, uint32(rows)})
-		total, prev = total+rows, a
+		if i != 0 {
+			previous := d.postings[previousMetric]
+			previous[len(previous)-1].end = a.index
+		}
+		d.postings[metric] = append(d.postings[metric], sparseSpan{sparseAnchor: a, rows: uint32(rows)})
+		total, prev, previousMetric = total+rows, a, metric
+	}
+	if total != 0 {
+		previous := d.postings[previousMetric]
+		previous[len(previous)-1].end = d.rawBytes
 	}
 	if in.err != nil || in.Len() != 0 || total != desc.SourceRows {
 		return d, errSparseIndex
@@ -145,22 +155,44 @@ func (r *sparseDirectoryReader) u() uint64 {
 // Build the directory from the checked canonical stream. Each contiguous run
 // of one metric records a row count and two anchors. Frames retain the donor
 // format's per-range hashes, so queries can authenticate only what they read.
-func buildSparseDirectory(ctx context.Context, part *os.Root, digest v2part.Digest, desc partDescriptor) (_ []byte, err error) {
+func buildSparseDirectory(ctx context.Context, part *os.Root, digest v2part.Digest, desc partDescriptor) ([]byte, error) {
+	built, err := deriveSparseDirectory(ctx, digest, desc, false, func(observe func([]byte, []byte, uint32) error) (*partInput, error) {
+		return openPartInputWithFrames(part, desc.Files[1], floatIndexMagic, true, observe)
+	})
+	return built.data, err
+}
+
+type builtSparseDirectory struct {
+	data        []byte
+	first, last labels.Labels
+}
+
+func deriveSparseDirectory(ctx context.Context, digest v2part.Digest, desc partDescriptor, fullFrames bool,
+	open func(func([]byte, []byte, uint32) error) (*partInput, error),
+) (_ builtSparseDirectory, err error) {
+	var built builtSparseDirectory
 	var frames, spans []byte
 	var rawBytes uint64
-	recordFrame := func(stored []byte, size uint32) error {
+	recordFrame := func(header, stored []byte, size uint32) error {
 		if rawBytes%dataBlockSize != 0 || len(frames) > maxSparseIndexBytes-sparseFrameBytes {
 			return errSparseIndex
 		}
 		rawBytes += uint64(size)
-		sum := sha256.Sum256(stored)
 		frames = binary.LittleEndian.AppendUint32(frames, uint32(len(stored)))
-		frames = append(frames, sum[:]...)
+		if fullFrames {
+			h := sha256.New()
+			_, _ = h.Write(header)
+			_, _ = h.Write(stored)
+			frames = h.Sum(frames)
+		} else {
+			sum := sha256.Sum256(stored)
+			frames = append(frames, sum[:]...)
+		}
 		return nil
 	}
-	p, err := openPartInputWithFrames(part, desc.Files[1], floatIndexMagic, true, recordFrame)
+	p, err := open(recordFrame)
 	if err != nil {
-		return nil, err
+		return builtSparseDirectory{}, err
 	}
 	defer func() { err = errors.Join(err, p.close()) }()
 
@@ -180,7 +212,7 @@ func buildSparseDirectory(ctx context.Context, part *os.Root, digest v2part.Dige
 	var order sourceRowOrder
 	for range desc.SourceRows {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return builtSparseDirectory{}, err
 		}
 		last = sparseAnchor{
 			index: rawBytes - uint64(len(p.frames.raw)-p.frames.at+p.Buffered()),
@@ -188,24 +220,27 @@ func buildSparseDirectory(ctx context.Context, part *os.Root, digest v2part.Dige
 		}
 		key, err := readSourceRowKey(p)
 		if err != nil {
-			return nil, err
+			return builtSparseDirectory{}, err
 		}
 		if order.seen && labels.Compare(order.previous, key) >= 0 {
-			return nil, errors.New("unordered source row keys")
+			return builtSparseDirectory{}, errors.New("unordered source row keys")
+		}
+		if !order.seen {
+			built.first = key
 		}
 		order.previous, order.seen = key, true
 		run, err := readRunIndex(p, &dataOffset, desc.DataRawBytes)
 		if err != nil {
-			return nil, err
+			return builtSparseDirectory{}, err
 		}
 		if run.MinMS < desc.SourceBounds.MinTime || run.MaxMS >= desc.SourceBounds.MaxTime {
-			return nil, errSparseIndex
+			return builtSparseDirectory{}, errSparseIndex
 		}
 		next := key.Get(prom.NameLabel)
 		if spanRows == 0 || next != metric {
 			flush()
 			if len(spans)+len(frames) > maxSparseIndexBytes {
-				return nil, errSparseIndex
+				return builtSparseDirectory{}, errSparseIndex
 			}
 			anchor, metric, spanRows = last, next, 0
 		}
@@ -213,10 +248,10 @@ func buildSparseDirectory(ctx context.Context, part *os.Root, digest v2part.Dige
 	}
 	flush()
 	if dataOffset != desc.DataRawBytes {
-		return nil, errSparseIndex
+		return builtSparseDirectory{}, errSparseIndex
 	}
 	if err := p.finish(); err != nil {
-		return nil, err
+		return builtSparseDirectory{}, err
 	}
 	out := append([]byte(sparseIndexMagic), digest[:]...)
 	out = binary.AppendUvarint(out, rawBytes)
@@ -226,7 +261,8 @@ func buildSparseDirectory(ctx context.Context, part *os.Root, digest v2part.Dige
 	out = binary.AppendUvarint(out, count)
 	out = append(out, spans...)
 	if len(out) > maxSparseIndexBytes {
-		return nil, fmt.Errorf("sparse directory exceeds %d bytes", maxSparseIndexBytes)
+		return builtSparseDirectory{}, fmt.Errorf("sparse directory exceeds %d bytes", maxSparseIndexBytes)
 	}
-	return out, ctx.Err()
+	built.data, built.last = out, order.previous
+	return built, ctx.Err()
 }

@@ -378,9 +378,24 @@ key is `<kind>/<lowercase hex SHA-256 of the file>`.
 | `data` | Each part's `data.part`, using the digest from `descriptor.json` |
 | `manifest` | The unmodified `block.json`, published after its referenced files |
 
-Use the manifest digest from the completed import as the commit pin. Keep
-published objects immutable and allow the daemon to GET objects under the
-publication prefix. Provide `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+To open an inventory without reading the full index and data objects,
+export the completed import to a new directory:
+
+```sh
+prom-blockimport export-s3 -inventory INVENTORY_DIR -dest OUTPUT_DIR -shard example
+```
+
+Upload the files under `OUTPUT_DIR` with their relative paths as object
+keys. Upload the manifest last. The command prints its new SHA-256 pin.
+The export preserves the canonical index and data bytes. It writes one
+`frames` object per part, with compressed frame lengths and SHA-256
+digests, index row anchors, and the part's first and last row keys. Each
+exported descriptor pins its frame table. Use a reader that supports
+frame tables with the exported pin. Keep the original publication and
+pin available when an older reader may need to open the inventory.
+
+Keep published objects immutable and allow the daemon to GET objects
+under the publication prefix. Provide `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 and, for session credentials, `AWS_SESSION_TOKEN` in the daemon environment.
 Use `[v2.prom-parts-s3]` as the sealed source in the normal read-only listener
 configuration. Omit `prom-parts-path` and the local index settings.
@@ -401,13 +416,19 @@ request-timeout = "30s"
 example = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
 
-Replace the example digest with the import's manifest digest. Add one entry
-per publication. Set `endpoint` to use an S3-compatible service and enable
-`path-style` if that endpoint requires path-style addressing. The reader
-streams and verifies the canonical files before opening the listener. It
-keeps the query index and authenticated frame offsets in memory. Select
-reads fetch verified ranges for frames outside the optional decoded-block
-memory cache. `concurrent-gets` bounds open response bodies across queries.
+Replace the example digest with the import or export's manifest digest. Add
+one entry per publication. Set `endpoint` to use an S3-compatible service
+and enable `path-style` if that endpoint requires path-style addressing.
+
+When a descriptor pins a frame table, the reader verifies the manifest,
+descriptors and tables before opening the listener. Exact metric lookups
+use the sparse row anchors and verify compressed index and data ranges
+before decoding them. Other matchers and lookups that exceed the sparse
+row budget can load a part's verified full index on demand. A missing or
+invalid pinned table fails the open. Publications with no frame table
+still stream and verify the canonical index and data files on open.
+
+`concurrent-gets` bounds open response bodies across queries.
 `request-timeout` covers admission, retries, and response transfer for each
 GET. `startup-timeout` covers verification of the full inventory. Restart
 the listener after changing the manifest pins.
@@ -429,9 +450,11 @@ finish. An object larger than the budget is streamed from S3.
 
 Receipts bind verified bytes to the pinned publication, object key,
 SHA-256 and local file identity. A restart can reuse matching files and
-the verified frame locations without hashing the canonical objects
-again. The reader rebuilds query indexes from the canonical index bytes.
-Missing or invalid cache entries are fetched and verified against S3.
+the verified metadata without hashing the canonical objects again. An
+exported publication can reuse its cached frame tables and verified
+ranges. A legacy publication rebuilds query indexes from the canonical
+index bytes. Missing or invalid cache entries are fetched and verified
+against S3.
 Changing the budget or disabling the disk cache takes effect on restart.
 Omit both settings to stream directly from S3. To reclaim the cache
 directory manually, stop its reader first.

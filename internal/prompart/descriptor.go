@@ -47,6 +47,7 @@ type partDescriptor struct {
 	DataRawBytes uint64 `json:",omitempty"`
 	SourceRows   uint64 `json:",omitempty"`
 	SourceChunks uint64 `json:",omitempty"`
+	FrameTable   *blob  `json:",omitempty"`
 }
 
 type sourceBounds struct {
@@ -168,6 +169,11 @@ func (d partDescriptor) validate() error {
 			f.SHA256 == (v2part.Digest{}) {
 			return fmt.Errorf("invalid sealed %s reference", name)
 		}
+	}
+	if f := d.FrameTable; f != nil &&
+		(d.Version != localSourceVersion || f.Name != s3FrameTableName ||
+			f.Bytes == 0 || f.Bytes > maxS3FrameTableBytes || f.SHA256 == (v2part.Digest{})) {
+		return errors.New("invalid sealed frame table reference")
 	}
 	return nil
 }
