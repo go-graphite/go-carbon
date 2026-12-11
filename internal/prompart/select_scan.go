@@ -11,7 +11,7 @@ import (
 )
 
 func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *readCaches, accounting *queryAccounting, rows []storage.Series) ([]storage.Series, error) {
-	data := partFrameCursor{ctx: ctx, part: p}
+	data := partFrameCursor{ctx: ctx, part: p, s3Reads: plan.s3Reads}
 	var chunkPlan *sourceChunkPlan
 	if caches != nil {
 		data.cache = &caches.blocks
@@ -26,10 +26,7 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 	var source sourceChunkReader
 	var decoder sampleDecoder
 	builder := labels.NewScratchBuilder(16)
-	err := p.visitMatchingRows(ctx, plan, &plan.window, caches, func(ordinal int, row run) error {
-		if p.mapped != nil && (plan.labelsOnly || chunkPlan != nil) && !p.mapped.hasChunk(ordinal, plan.window) {
-			return nil
-		}
+	consume := func(ordinal int, row run) error {
 		if plan.fastRows {
 			payload, err := data.runBytes(row, &scratch)
 			if err != nil {
@@ -90,7 +87,40 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		}
 		rows = append(rows, newHistoricalSeries(key, points, sealed.chunks))
 		return nil
+	}
+	var pending []s3SelectRow
+	if p.s3Data != nil && plan.s3Reads != nil {
+		pending = make([]s3SelectRow, 0, s3BatchRows)
+	}
+	flush := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		data.prefetchRows(pending)
+		for _, row := range pending {
+			if err := consume(row.ordinal, row.run); err != nil {
+				return err
+			}
+		}
+		pending = pending[:0]
+		return nil
+	}
+	err := p.visitMatchingRows(ctx, plan, &plan.window, caches, func(ordinal int, row run) error {
+		if p.mapped != nil && (plan.labelsOnly || chunkPlan != nil) && !p.mapped.hasChunk(ordinal, plan.window) {
+			return nil
+		}
+		if pending == nil {
+			return consume(ordinal, row)
+		}
+		pending = append(pending, s3SelectRow{ordinal, row})
+		if len(pending) == cap(pending) {
+			return flush()
+		}
+		return nil
 	})
+	if err == nil {
+		err = flush()
+	}
 	if err != nil {
 		return nil, err
 	}

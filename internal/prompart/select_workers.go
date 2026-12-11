@@ -102,7 +102,7 @@ func (r *Reader) selectBlock(ctx context.Context, parts []sealedPart, plan selec
 	}
 	// Charge limits and check errors in the same order as the serial reader.
 	// Request-local accounting cannot be shared across lanes.
-	if r.workers.max > 1 && len(parts) > 1 && accounting.limits == (prom.QueryLimits{}) && accounting.maxChunkBytes == 0 && hasParallelSelectWork(parts, plan) {
+	if r.s3QueryWorkers != 1 && r.workers.max > 1 && len(parts) > 1 && accounting.limits == (prom.QueryLimits{}) && accounting.maxChunkBytes == 0 && hasParallelSelectWork(parts, plan) {
 		lanes := r.workers.acquire(len(parts))
 		if lanes > 1 {
 			defer r.workers.release(lanes)

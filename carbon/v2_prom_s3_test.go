@@ -48,6 +48,8 @@ sample = "` + strings.Repeat("12", 32) + `"
 		{"local indexes unsupported", settings + "prom-use-imported-indexes = true\n", base, "local index options"},
 		{"invalid endpoint", settings, strings.Replace(base, "https://objects.example.net", "file:///store", 1), "HTTP(S) URL"},
 		{"invalid concurrency", settings, strings.Replace(base, "concurrent-gets = 4", "concurrent-gets = 33", 1), "between 0 and 32"},
+		{"parallel ranges", settings, strings.Replace(base, "path-style = true", "path-style = true\nquery-read-workers = 4", 1), ""},
+		{"invalid query workers", settings, strings.Replace(base, "path-style = true", "path-style = true\nquery-read-workers = 33", 1), "query-read-workers must be"},
 		{"invalid timeout", settings, strings.Replace(base, `"20s"`, `"-1s"`, 1), "non-negative"},
 		{"disk cache enabled", settings, strings.Replace(base, "path-style = true", "path-style = true\ncache-path = '/var/cache/go-carbon'\ncache-bytes = 1048576", 1), ""},
 		{"disk cache budget required", settings, strings.Replace(base, "path-style = true", "path-style = true\ncache-path = '/var/cache/go-carbon'", 1), "positive cache-bytes"},
@@ -77,6 +79,12 @@ sample = "` + strings.Repeat("12", 32) + `"
 			}
 			if tc.name == "disk cache enabled" && (options.CachePath != "/var/cache/go-carbon" || options.CacheBytes != 1048576) {
 				t.Fatalf("unexpected S3 cache config: %+v", options)
+			}
+			if tc.name == "parallel ranges" && options.QueryReadWorkers != 4 {
+				t.Fatalf("unexpected S3 range config: %+v", options)
+			}
+			if tc.name == "valid" && options.QueryReadWorkers != 0 {
+				t.Fatalf("S3 range optimizations enabled by default: %+v", options)
 			}
 			t.Setenv("AWS_ACCESS_KEY_ID", "")
 			t.Setenv("AWS_SECRET_ACCESS_KEY", "")

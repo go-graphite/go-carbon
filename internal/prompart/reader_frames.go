@@ -73,16 +73,18 @@ func scanDataFrames(ctx context.Context, src io.Reader, d partDescriptor, observ
 // partFrameCursor is per select, so concurrent selects have independent
 // offsets and decoder scratch even while sharing the same file descriptor.
 type partFrameCursor struct {
-	ctx     context.Context
-	part    *sealedPart
-	cache   *byteCache[blockKey, []byte]
-	reader  *partFrameReader
-	section io.SectionReader
-	remote  bytes.Reader
-	stored  []byte
-	raw     []byte
-	offset  uint64
-	frame   uint64
+	ctx        context.Context
+	part       *sealedPart
+	cache      *byteCache[blockKey, []byte]
+	reader     *partFrameReader
+	section    io.SectionReader
+	remote     bytes.Reader
+	stored     []byte
+	raw        []byte
+	offset     uint64
+	frame      uint64
+	s3Reads    s3QueryBudget
+	prefetched map[uint64]s3FrameResult
 }
 
 func (c *partFrameCursor) seek(offset uint64) error {
@@ -162,9 +164,17 @@ func (c *partFrameCursor) runBytes(row run, scratch *[]byte) ([]byte, error) {
 }
 
 func (c *partFrameCursor) loadFrame(frame uint64) error {
+	result, prefetched := c.prefetched[frame]
+	if prefetched && result.err != nil {
+		return result.err
+	}
+	if result.raw != nil {
+		c.raw, c.frame = result.raw, frame
+		return nil
+	}
 	cache := c.cache
 	key := blockKey{c.part.desc.Files[0].SHA256, frame}
-	if cache != nil && cache.budget > 0 {
+	if !prefetched && cache != nil && cache.budget > 0 {
 		if raw, ok := cache.get(key); ok {
 			c.raw, c.frame = raw, frame
 			return nil
@@ -177,12 +187,23 @@ func (c *partFrameCursor) loadFrame(frame uint64) error {
 	}
 	var input io.Reader = &c.section
 	if remote := c.part.s3Data; remote != nil {
-		var err error
-		c.stored, err = remote.readFrame(c.ctx, frame, begin, end-begin, c.stored)
-		if err != nil {
-			return err
+		if !prefetched {
+			if c.s3Reads != nil {
+				object := remote.frameObject(c.part.frames)
+				result = object.readFrames(c.ctx, c.s3Reads, []uint64{frame})[0]
+				if result.err != nil {
+					return result.err
+				}
+			} else {
+				var err error
+				c.stored, err = remote.readFrame(c.ctx, frame, begin, end-begin, c.stored)
+				if err != nil {
+					return err
+				}
+				result.data = c.stored
+			}
 		}
-		c.remote.Reset(c.stored)
+		c.remote.Reset(result.data)
 		input = &c.remote
 	} else {
 		c.section = *io.NewSectionReader(c.part.data, begin, end-begin)
