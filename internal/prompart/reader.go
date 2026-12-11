@@ -24,13 +24,15 @@ import (
 // part files must remain immutable while open. A new inventory requires a
 // new Reader.
 type Reader struct {
-	mu         sync.RWMutex // Each request pins the snapshot until it finishes.
-	blocks     []sealedBlock
-	caches     *readCaches
-	indexCache localIndexCache
-	workers    selectWorkers
-	fastRows   bool
-	versions   cacheVersions
+	mu                   sync.RWMutex // Each request pins the snapshot until it finishes.
+	blocks               []sealedBlock
+	caches               *readCaches
+	indexCache           localIndexCache
+	workers              selectWorkers
+	fastRows             bool
+	s3Cache              *s3Cache
+	s3StartupBytesHashed uint64
+	versions             cacheVersions
 }
 
 type sealedBlock struct {
@@ -394,6 +396,10 @@ func (r *Reader) Close() error {
 	r.caches = nil
 	r.indexCache.close()
 	r.indexCache = localIndexCache{}
+	if r.s3Cache != nil {
+		err = errors.Join(err, r.s3Cache.close())
+		r.s3Cache = nil
+	}
 	return err
 }
 

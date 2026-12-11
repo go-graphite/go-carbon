@@ -49,6 +49,9 @@ sample = "` + strings.Repeat("12", 32) + `"
 		{"invalid endpoint", settings, strings.Replace(base, "https://objects.example.net", "file:///store", 1), "HTTP(S) URL"},
 		{"invalid concurrency", settings, strings.Replace(base, "concurrent-gets = 4", "concurrent-gets = 33", 1), "between 0 and 32"},
 		{"invalid timeout", settings, strings.Replace(base, `"20s"`, `"-1s"`, 1), "non-negative"},
+		{"disk cache enabled", settings, strings.Replace(base, "path-style = true", "path-style = true\ncache-path = '/var/cache/go-carbon'\ncache-bytes = 1048576", 1), ""},
+		{"disk cache budget required", settings, strings.Replace(base, "path-style = true", "path-style = true\ncache-path = '/var/cache/go-carbon'", 1), "positive cache-bytes"},
+		{"disk cache path required", settings, strings.Replace(base, "path-style = true", "path-style = true\ncache-bytes = 1048576", 1), "absolute cache-path"},
 		{"invalid pin", settings, base + `second = "` + strings.Repeat("12", 33) + "\"\n", "invalid committed manifest pin"},
 		{"unknown writer option", settings, strings.Replace(base, "path-style = true", "path-style = true\nwrite-prefix = 'draft'", 1), "unsupported v2.prom-read-only setting"},
 	} {
@@ -71,6 +74,9 @@ sample = "` + strings.Repeat("12", 32) + `"
 				!options.Client.PathStyle || options.ConcurrentGets != 4 || options.StartupTimeout != 4*time.Minute ||
 				options.RequestTimeout != 20*time.Second || options.Manifests["sample"] != strings.Repeat("12", 32) {
 				t.Fatalf("unexpected S3 config: %+v", options)
+			}
+			if tc.name == "disk cache enabled" && (options.CachePath != "/var/cache/go-carbon" || options.CacheBytes != 1048576) {
+				t.Fatalf("unexpected S3 cache config: %+v", options)
 			}
 			t.Setenv("AWS_ACCESS_KEY_ID", "")
 			t.Setenv("AWS_SECRET_ACCESS_KEY", "")

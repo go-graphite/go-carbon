@@ -96,14 +96,19 @@ func (d *partDescriptor) seal() ([]byte, error) {
 }
 
 func readPartDescriptor(r io.Reader, want v2part.Digest) (partDescriptor, error) {
-	var d partDescriptor
 	b, err := io.ReadAll(io.LimitReader(r, maxDescriptorBytes+1))
 	if err != nil {
-		return d, err
+		return partDescriptor{}, err
 	}
 	if len(b) > maxDescriptorBytes || sha256.Sum256(b) != want {
-		return d, errors.New("sealed descriptor digest mismatch")
+		return partDescriptor{}, errors.New("sealed descriptor digest mismatch")
 	}
+	return parsePartDescriptor(b)
+}
+
+// parsePartDescriptor parses bytes whose digest was already verified.
+func parsePartDescriptor(b []byte) (partDescriptor, error) {
+	var d partDescriptor
 	if err := json.Unmarshal(b, &d); err != nil {
 		return d, err
 	}

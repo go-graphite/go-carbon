@@ -18,7 +18,7 @@ func s3ObjectKey(shard, kind string, digest v2part.Digest) string {
 }
 
 func (s *s3ReadSource) readManifest(ctx context.Context, shard string, pin v2part.Digest) (importedInventory, error) {
-	b, err := s.readPinned(ctx, s3ObjectKey(shard, "manifest", pin), pin, maxInventoryBytes)
+	b, err := s.readPinned(ctx, pin, s3ObjectKey(shard, "manifest", pin), pin, maxInventoryBytes)
 	if err != nil {
 		return importedInventory{}, err
 	}
@@ -29,18 +29,19 @@ func (s *s3ReadSource) readManifest(ctx context.Context, shard string, pin v2par
 	return m, nil
 }
 
-func (s *s3ReadSource) readPinned(ctx context.Context, key string, digest v2part.Digest, limit int64) (_ []byte, err error) {
-	body, err := s.get(ctx, key, 0, 0, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = closeS3Body(body, err) }()
-	b, err := io.ReadAll(io.LimitReader(body, limit+1))
-	if err != nil {
-		return nil, fmt.Errorf("%w: read %q: %w", ErrS3Corrupt, key, err)
-	}
-	if int64(len(b)) > limit || body.length != nil && int64(len(b)) != *body.length || sha256.Sum256(b) != digest {
-		return nil, fmt.Errorf("%w: digest or length mismatch for %q", ErrS3Corrupt, key)
-	}
-	return b, nil
+func (s *s3ReadSource) readPinned(ctx context.Context, publication v2part.Digest, key string, digest v2part.Digest, limit int64) ([]byte, error) {
+	var b []byte
+	err := s.readStartupObject(ctx, publication, key, digest, 0, limit, 0,
+		func(src io.Reader, cached *s3CacheFile) ([]s3FrameRecordData, error) {
+			raw, err := io.ReadAll(io.LimitReader(src, limit+1))
+			if err != nil {
+				return nil, err
+			}
+			if int64(len(raw)) > limit || cached == nil && sha256.Sum256(raw) != digest {
+				return nil, fmt.Errorf("digest or length mismatch for %q", key)
+			}
+			b = raw
+			return nil, nil
+		})
+	return b, err
 }
