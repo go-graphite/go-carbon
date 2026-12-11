@@ -1,25 +1,21 @@
 package prompart
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"sync"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -29,6 +25,7 @@ import (
 type Reader struct {
 	mu     sync.RWMutex // Each request pins the snapshot until it finishes.
 	blocks []sealedBlock
+	caches *readCaches
 }
 
 type sealedBlock struct {
@@ -38,20 +35,40 @@ type sealedBlock struct {
 
 type sealedPart struct {
 	desc   partDescriptor
-	rows   []sealedRow
+	runs   []run
+	keys   []labels.Labels // Used by the scan when caches are disabled.
+	index  *queryIndex
 	data   *os.File
 	frames []int64 // Stored offset of each fixed-size raw data frame.
 }
 
-type sealedRow struct {
-	key labels.Labels
-	run
+// ReaderOptions sets the memory budgets for the sealed reader's two LRUs.
+// A zero budget disables that cache. Either positive budget enables the
+// in-memory query index and source-window scan.
+type ReaderOptions struct {
+	PostingsCacheBytes int64
+	BlocksCacheBytes   int64
+}
+
+func (o ReaderOptions) Validate() error {
+	if o.PostingsCacheBytes < 0 || o.BlocksCacheBytes < 0 {
+		return errors.New("Prometheus read cache budgets must be non-negative")
+	}
+	return nil
 }
 
 // OpenReader accepts a committed block inventory directory or the import
 // root passed to prom-blockimport. Every block and part must verify before
 // the snapshot is published.
-func OpenReader(ctx context.Context, dir string) (_ *Reader, err error) {
+func OpenReader(ctx context.Context, dir string) (*Reader, error) {
+	return OpenReaderWithOptions(ctx, dir, ReaderOptions{})
+}
+
+func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOptions) (_ *Reader, err error) {
+	if err := options.Validate(); err != nil {
+		return nil, err
+	}
+	indexed := options.PostingsCacheBytes > 0 || options.BlocksCacheBytes > 0
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -61,6 +78,12 @@ func OpenReader(ctx context.Context, dir string) (_ *Reader, err error) {
 	}
 	defer root.Close()
 	reader := &Reader{blocks: make([]sealedBlock, 0)}
+	if indexed {
+		reader.caches = &readCaches{
+			postings: byteCache[postingsKey, []rowRange]{budget: options.PostingsCacheBytes},
+			blocks:   byteCache[blockKey, []byte]{budget: options.BlocksCacheBytes},
+		}
+	}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, reader.Close())
@@ -68,7 +91,7 @@ func OpenReader(ctx context.Context, dir string) (_ *Reader, err error) {
 	}()
 	_, err = root.Lstat(manifestName)
 	if err == nil {
-		b, err := openSealedBlock(ctx, root)
+		b, err := openSealedBlock(ctx, root, indexed)
 		if err != nil {
 			return nil, err
 		}
@@ -96,7 +119,7 @@ func OpenReader(ctx context.Context, dir string) (_ *Reader, err error) {
 		if err != nil {
 			return nil, err
 		}
-		b, err := openSealedBlock(ctx, block)
+		b, err := openSealedBlock(ctx, block, indexed)
 		block.Close()
 		if err != nil {
 			return nil, fmt.Errorf("open inventory %s: %w", entry.Name(), err)
@@ -116,7 +139,7 @@ func OpenReader(ctx context.Context, dir string) (_ *Reader, err error) {
 	return reader, nil
 }
 
-func openSealedBlock(ctx context.Context, root *os.Root) (_ sealedBlock, err error) {
+func openSealedBlock(ctx context.Context, root *os.Root, indexed bool) (_ sealedBlock, err error) {
 	m, err := readInventory(root)
 	if err != nil {
 		return sealedBlock{}, fmt.Errorf("read committed inventory: %w", err)
@@ -134,7 +157,7 @@ func openSealedBlock(ctx context.Context, root *os.Root) (_ sealedBlock, err err
 	group.SetLimit(min(4, runtime.GOMAXPROCS(0)))
 	for i, entry := range m.Parts {
 		group.Go(func() error {
-			part, err := openSealedPart(openCtx, root, m, entry)
+			part, err := openSealedPart(openCtx, root, m, entry, indexed)
 			if err != nil {
 				return fmt.Errorf("open part %s: %w", entry.name(), err)
 			}
@@ -149,19 +172,20 @@ func openSealedBlock(ctx context.Context, root *os.Root) (_ sealedBlock, err err
 		return sealedBlock{}, err
 	}
 	var order sourceRowOrder
+	builder := labels.NewScratchBuilder(16)
 	for _, part := range b.parts {
-		if len(part.rows) == 0 {
+		if len(part.runs) == 0 {
 			continue
 		}
-		if order.seen && labels.Compare(order.previous, part.rows[0].key) >= 0 {
+		if order.seen && labels.Compare(order.previous, part.labelsAt(0, &builder)) >= 0 {
 			return sealedBlock{}, errors.New("unordered source row keys across parts")
 		}
-		order.previous, order.seen = part.rows[len(part.rows)-1].key, true
+		order.previous, order.seen = part.labelsAt(len(part.runs)-1, &builder), true
 	}
 	return b, nil
 }
 
-func openSealedPart(ctx context.Context, root *os.Root, m importedInventory, entry inventoryPart) (_ sealedPart, err error) {
+func openSealedPart(ctx context.Context, root *os.Root, m importedInventory, entry inventoryPart, indexed bool) (_ sealedPart, err error) {
 	if err := ctx.Err(); err != nil {
 		return sealedPart{}, err
 	}
@@ -193,6 +217,10 @@ func openSealedPart(ctx context.Context, root *os.Root, m importedInventory, ent
 	// Do not allocate based on the untrusted row count alone. Read from the
 	// checked index, and grow only for rows that are actually present.
 	out := sealedPart{desc: p.desc, data: p.data.f}
+	var index queryIndexBuilder
+	if indexed {
+		index = newQueryIndexBuilder()
+	}
 	var order sourceRowOrder
 	for range p.desc.SourceRows {
 		if err := ctx.Err(); err != nil {
@@ -213,13 +241,24 @@ func openSealedPart(ctx context.Context, root *os.Root, m importedInventory, ent
 		if row.MinMS < m.SourceBounds.MinTime || row.MaxMS >= m.SourceBounds.MaxTime {
 			return sealedPart{}, errors.New("source row outside block bounds")
 		}
-		out.rows = append(out.rows, sealedRow{key: key, run: row})
+		out.runs = append(out.runs, row)
+		if indexed {
+			if err := index.add(key); err != nil {
+				return sealedPart{}, err
+			}
+		} else {
+			out.keys = append(out.keys, key)
+		}
 	}
 	if p.offset != p.rawBytes {
 		return sealedPart{}, errors.New("sealed data length differs from sample runs")
 	}
 	if err := p.index.finish(); err != nil {
 		return sealedPart{}, err
+	}
+	if indexed {
+		built := index.index
+		out.index = &built
 	}
 	out.frames, err = verifyDataFrames(ctx, out.data, out.desc)
 	if err != nil {
@@ -248,31 +287,24 @@ func (r *Reader) Close() error {
 		err = errors.Join(err, block.close())
 	}
 	r.blocks = nil
+	r.caches = nil
 	return err
 }
 
-func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]sealedBlock, []*labels.Matcher, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	matchers, err := req.CompileMatchers()
+func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]sealedBlock, selectPlan, error) {
+	plan, err := planSelect(ctx, req)
 	if err != nil {
-		return nil, nil, err
-	}
-	if err := validateSelect(req.Tenant, req.Start, req.End, matchers); err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", prom.ErrInvalidSelect, err)
+		return nil, selectPlan{}, err
 	}
 	r.mu.RLock()
 	if r.blocks == nil {
 		r.mu.RUnlock()
-		return nil, nil, os.ErrClosed
+		return nil, selectPlan{}, os.ErrClosed
 	}
-	return r.blocks, matchers, nil
-}
-
-func (b sealedBlock) matches(req prom.SelectRequest) bool {
-	m := b.manifest
-	return m.Tenant == req.Tenant && m.SourceBounds.MinTime <= req.End && m.SourceBounds.MaxTime > req.Start
+	if r.caches != nil && r.caches.postings.budget > 0 {
+		plan.postingsID = matcherKey(plan.matchers)
+	}
+	return r.blocks, plan, nil
 }
 
 func (r *Reader) Select(ctx context.Context, req prom.SelectRequest) ([]prom.SelectSeries, error) {
@@ -281,7 +313,7 @@ func (r *Reader) Select(ctx context.Context, req prom.SelectRequest) ([]prom.Sel
 
 // SelectWithLimits applies request-local tenant bounds before publishing any result.
 func (r *Reader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]prom.SelectSeries, error) {
-	blocks, matchers, err := r.pinSelect(ctx, req)
+	blocks, plan, err := r.pinSelect(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -295,13 +327,13 @@ func (r *Reader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, l
 	}
 	var sets []storage.SeriesSet
 	for _, b := range blocks {
-		if !b.matches(req) {
+		if !plan.matchesBlock(b) {
 			continue
 		}
 		var rows []storage.Series
-		for _, part := range b.parts {
+		for i := range b.parts {
 			var err error
-			rows, err = part.selectRows(ctx, req, matchers, &accounting, rows)
+			rows, err = b.parts[i].selectRows(ctx, plan, r.caches, &accounting, rows)
 			if err != nil {
 				return nil, err
 			}
@@ -336,68 +368,4 @@ func (r *Reader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, l
 		return nil, err
 	}
 	return out, nil
-}
-
-func (p sealedPart) selectRows(ctx context.Context, req prom.SelectRequest, matchers []*labels.Matcher, accounting *queryAccounting, rows []storage.Series) ([]storage.Series, error) {
-	data := partFrameCursor{ctx: ctx, part: p}
-	defer data.close()
-	var runData bytes.Buffer
-	var sealed sourceRun
-	var source sourceChunkReader
-	var decoder sampleDecoder
-	for _, row := range p.rows {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if row.MaxMS < req.Start || row.MinMS > req.End || !matchLabels(row.key, matchers) {
-			continue
-		}
-		if err := data.seek(row.Offset); err != nil {
-			return nil, err
-		}
-		runData.Reset()
-		if _, err := runData.ReadFrom(io.LimitReader(&data, int64(row.Bytes))); err != nil {
-			return nil, err
-		}
-		if uint64(runData.Len()) != row.Bytes {
-			return nil, io.ErrUnexpectedEOF
-		}
-		if err := source.readRun(runData.Bytes(), p.desc.blockBounds(), &sealed, !req.LabelsOnly); err != nil {
-			return nil, err
-		}
-		if sealed.chunks[0].MinTime != row.MinMS || sealed.chunks[len(sealed.chunks)-1].MaxTime != row.MaxMS {
-			return nil, errors.New("source chunks do not cover run bounds")
-		}
-		count := countSourceChunks(sealed, req.Start, req.End)
-		if count == 0 {
-			continue
-		}
-		if err := accounting.addSeries(row.key); err != nil {
-			return nil, err
-		}
-		if req.LabelsOnly {
-			rows = append(rows, &storage.SeriesEntry{Lset: row.key})
-			continue
-		}
-		if err := accounting.addChunks(count); err != nil {
-			return nil, err
-		}
-		points, err := decoder.decode(ctx, sealed)
-		if err != nil {
-			return nil, err
-		}
-		first := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= req.Start })
-		last := sort.Search(len(points), func(i int) bool { return points[i].Timestamp > req.End })
-		if err := accounting.addSamples(int64(last - first)); err != nil {
-			return nil, err
-		}
-		selected := importedSamples(slices.Clone(points[first:last]))
-		rows = append(rows, &storage.SeriesEntry{
-			Lset: row.key,
-			SampleIteratorFn: func(chunkenc.Iterator) chunkenc.Iterator {
-				return storage.NewListSeriesIterator(selected)
-			},
-		})
-	}
-	return rows, nil
 }

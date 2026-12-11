@@ -13,10 +13,12 @@ import (
 )
 
 type v2Config struct {
-	Enabled       bool             `toml:"enabled"`
-	PromReadOnly  bool             `toml:"prom-read-only"`
-	PromPartsPath string           `toml:"prom-parts-path"`
-	PromQuery     *promQueryConfig `toml:"prom-query"`
+	Enabled                bool             `toml:"enabled"`
+	PromReadOnly           bool             `toml:"prom-read-only"`
+	PromPartsPath          string           `toml:"prom-parts-path"`
+	PromPostingsCacheBytes int64            `toml:"prom-postings-cache-bytes"`
+	PromBlocksCacheBytes   int64            `toml:"prom-blocks-cache-bytes"`
+	PromQuery              *promQueryConfig `toml:"prom-query"`
 }
 
 type promQueryConfig struct {
@@ -28,12 +30,23 @@ func (cfg *Config) promReadOnly() bool {
 	return cfg.V2 != nil && cfg.V2.Enabled && cfg.V2.PromReadOnly
 }
 
+func (v *v2Config) promReaderOptions() prompart.ReaderOptions {
+	return prompart.ReaderOptions{
+		PostingsCacheBytes: v.PromPostingsCacheBytes,
+		BlocksCacheBytes:   v.PromBlocksCacheBytes,
+	}
+}
+
 func validateV2Config(cfg *Config) error {
 	v := cfg.V2
 	if v == nil {
 		return nil
 	}
-	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromQuery == nil {
+	if err := v.promReaderOptions().Validate(); err != nil {
+		return err
+	}
+	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromQuery == nil &&
+		v.PromPostingsCacheBytes == 0 && v.PromBlocksCacheBytes == 0 {
 		return nil
 	}
 	if !cfg.promReadOnly() {
@@ -76,7 +89,7 @@ func (app *App) startV2PromReadOnly() error {
 			return fmt.Errorf("v2.prom-query: %w", err)
 		}
 	}
-	parts, err := prompart.OpenReader(context.Background(), config.PromPartsPath)
+	parts, err := prompart.OpenReaderWithOptions(context.Background(), config.PromPartsPath, config.promReaderOptions())
 	if err != nil {
 		return fmt.Errorf("open sealed Prometheus inventory: %w", err)
 	}

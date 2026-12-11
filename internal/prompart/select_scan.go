@@ -1,0 +1,91 @@
+package prompart
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"slices"
+
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
+)
+
+func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *readCaches, accounting *queryAccounting, rows []storage.Series) ([]storage.Series, error) {
+	data := partFrameCursor{ctx: ctx, part: p}
+	var chunkPlan *sourceChunkPlan
+	if caches != nil {
+		data.cache = &caches.blocks
+		if !plan.labelsOnly {
+			chunkPlan = &sourceChunkPlan{window: plan.window}
+		}
+	}
+	defer data.close()
+	var runData bytes.Buffer
+	var sealed sourceRun
+	var source sourceChunkReader
+	var decoder sampleDecoder
+	builder := labels.NewScratchBuilder(16)
+	err := p.visitMatchingRows(ctx, plan, &plan.window, caches, func(ordinal int) error {
+		row := p.runs[ordinal]
+		if err := data.seek(row.Offset); err != nil {
+			return err
+		}
+		runData.Reset()
+		if _, err := runData.ReadFrom(io.LimitReader(&data, int64(row.Bytes))); err != nil {
+			return err
+		}
+		if uint64(runData.Len()) != row.Bytes {
+			return io.ErrUnexpectedEOF
+		}
+		if err := source.readRunPlan(runData.Bytes(), p.desc.blockBounds(), &sealed, !plan.labelsOnly, chunkPlan); err != nil {
+			return err
+		}
+		if sealed.chunks[0].MinTime != row.MinMS || sealed.chunks[len(sealed.chunks)-1].MaxTime != row.MaxMS {
+			return errors.New("source chunks do not cover run bounds")
+		}
+		var count int64
+		if chunkPlan == nil {
+			count = plan.window.countChunks(sealed)
+		} else {
+			count = int64(len(chunkPlan.chunks))
+		}
+		if count == 0 {
+			return nil
+		}
+		key := p.labelsAt(ordinal, &builder)
+		if err := accounting.addSourceRun(key, count); err != nil {
+			return err
+		}
+		if plan.labelsOnly {
+			rows = append(rows, &storage.SeriesEntry{Lset: key})
+			return nil
+		}
+		if chunkPlan != nil {
+			if err := chunkPlan.load(ctx, &source, &sealed); err != nil {
+				return err
+			}
+		}
+		points, err := decoder.decode(ctx, sealed)
+		if err != nil {
+			return err
+		}
+		points = plan.window.samples(points)
+		if err := accounting.addSamples(int64(len(points))); err != nil {
+			return err
+		}
+		selected := importedSamples(slices.Clone(points))
+		rows = append(rows, &storage.SeriesEntry{
+			Lset: key,
+			SampleIteratorFn: func(chunkenc.Iterator) chunkenc.Iterator {
+				return storage.NewListSeriesIterator(selected)
+			},
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
