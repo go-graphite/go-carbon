@@ -18,7 +18,7 @@ func TestJoinDemandKeepsSourceRows(t *testing.T) {
 		{Labels: first, Samples: []prom.SelectSample{{Timestamp: 12, Value: negativeZero}}},
 		{Labels: second, Samples: []prom.SelectSample{{Timestamp: 15, Value: 7}}},
 	}
-	want := prom.SelectJoinStats{MatchedTuples: 1, SkippedSeries: 1}
+	want := prom.SelectJoinStats{MatchedTuples: 1, SkippedSeries: 1, SourceSamples: 2}
 	if got, err := ApplyJoinKeys(t.Context(), req, rows); err != nil || got != want {
 		t.Fatalf("join stats %+v, error %v", got, err)
 	}

@@ -2,6 +2,7 @@ package prompart
 
 import (
 	"context"
+	"math"
 
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/prom"
@@ -37,6 +38,10 @@ func ApplyJoinKeys(ctx context.Context, req prom.SelectRequest, rows []prom.Sele
 		if peer {
 			continue
 		}
+		if int64(len(row.Samples)) > math.MaxInt64-stats.SourceSamples {
+			return prom.SelectJoinStats{}, nil
+		}
+		stats.SourceSamples += int64(len(row.Samples))
 		tuple = appendSourceLabelKey(tuple[:0], row.Labels, req.JoinLabels)
 		if matched, wanted := keys[string(tuple)]; wanted {
 			if !matched {
@@ -64,5 +69,8 @@ func ApplyJoinKeys(ctx context.Context, req prom.SelectRequest, rows []prom.Sele
 		rows[i].Samples = nil
 	}
 	stats.SkippedSeries = len(skip)
+	if stats.SkippedSeries == 0 {
+		stats.SourceSamples = 0
+	}
 	return stats, ctx.Err()
 }
