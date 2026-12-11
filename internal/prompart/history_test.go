@@ -6,7 +6,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"testing"
 
@@ -74,9 +73,7 @@ func TestHistorySelectMatchesTSDB(t *testing.T) {
 			}
 			want := readMergedOracle(t, tc.start, tc.end, matchers, sources...)
 			rows, err := history.SelectWithLimits(t.Context(), req, prom.QueryLimits{})
-			if err != nil || !slices.EqualFunc(rawTestRows(rows), want, func(got, want RawSeries) bool {
-				return labels.Equal(got.Labels, want.Labels) && reflect.DeepEqual(got.Samples, want.Samples)
-			}) {
+			if err != nil || !equalRawTestRows(rawTestRows(rows), want) {
 				t.Fatalf("Select = %+v, %v, TSDB = %+v", rawTestRows(rows), err, want)
 			}
 			packed, err := history.SelectPackedWithLimits(t.Context(), req, prom.QueryLimits{})
