@@ -47,8 +47,8 @@ func (m *mappedIndex) validateSymbols(ctx context.Context) error {
 
 func (m *mappedIndex) labelsAt(row int, builder *labels.ScratchBuilder) labels.Labels {
 	return handoffLabels(builder, func(builder *labels.ScratchBuilder) {
-		for b := m.tuple(row); len(b) != 0; b = b[8:] {
-			builder.Add(m.symbol(imageOrder.Uint32(b)), m.symbol(imageOrder.Uint32(b[4:])))
+		for b := m.tuple(row); len(b) != 0; b = b[m.tuplePairBytes:] {
+			builder.Add(m.symbol(m.tupleNameID(b)), m.symbol(m.tupleValueID(b)))
 		}
 	})
 }
@@ -86,21 +86,21 @@ func (m *mappedIndex) rowLabelValue(tuple []byte, name string, pos *mappedLabelP
 	// Consecutive rows often share a label schema. The name ID verifies the
 	// hint before we use the tuple position.
 	if pos.end != 0 && pos.end <= len(tuple) {
-		pair := tuple[pos.end-8 : pos.end]
-		if imageOrder.Uint32(pair) == pos.nameID {
-			return m.symbol(imageOrder.Uint32(pair[4:]))
+		pair := tuple[pos.end-m.tuplePairBytes : pos.end]
+		if m.tupleNameID(pair) == pos.nameID {
+			return m.symbol(m.tupleValueID(pair))
 		}
 	}
 	offset := m.labelOffset(tuple, name)
 	if offset == len(tuple) {
 		return ""
 	}
-	nameID := imageOrder.Uint32(tuple[offset:])
+	nameID := m.tupleNameID(tuple[offset:])
 	if m.symbol(nameID) != name {
 		return ""
 	}
-	*pos = mappedLabelPosition{end: offset + 8, nameID: nameID}
-	return m.symbol(imageOrder.Uint32(tuple[offset+4:]))
+	*pos = mappedLabelPosition{end: offset + m.tuplePairBytes, nameID: nameID}
+	return m.symbol(m.tupleValueID(tuple[offset:]))
 }
 
 func (m *mappedIndex) collectLabels(row int, name string, values map[string]struct{}) {
@@ -112,8 +112,8 @@ func (m *mappedIndex) collectLabels(row int, name string, values map[string]stru
 		return
 	}
 	for len(tuple) != 0 {
-		copyMappedLabel(m.symbol(imageOrder.Uint32(tuple)), values)
-		tuple = tuple[8:]
+		copyMappedLabel(m.symbol(m.tupleNameID(tuple)), values)
+		tuple = tuple[m.tuplePairBytes:]
 	}
 }
 

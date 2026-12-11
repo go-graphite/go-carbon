@@ -15,8 +15,43 @@ import (
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/oklog/ulid/v2"
 )
+
+func expandTestImageTuples(t *testing.T, raw []byte) ([]byte, int) {
+	t.Helper()
+	digest := v2part.Digest(raw[len(indexCompactImageMagic) : indexImageHeader-sha256.Size])
+	sections, err := parseIndexSections(raw, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wider := slices.Clone(raw[:indexImageHeader+imageDirectorySize])
+	imageOrder.PutUint64(wider[indexImageHeader+imageTupleIDs*8:], uint64(len(sections[imageTupleIDs])/3)*4)
+	for i, section := range sections[:imagePairNames] {
+		switch i {
+		case imageTupleIDs:
+			for len(section) > 0 {
+				id := uint32(section[0]) | uint32(section[1])<<8 | uint32(section[2])<<16
+				wider = imageOrder.AppendUint32(wider, id)
+				section = section[3:]
+			}
+		case imageTupleEnds:
+			for len(section) > 0 {
+				wider = imageOrder.AppendUint32(wider, imageOrder.Uint32(section)/3*4)
+				section = section[4:]
+			}
+		default:
+			wider = append(wider, section...)
+		}
+	}
+	end := len(wider)
+	tail := len(raw) - imagePairDirectorySize
+	for _, section := range sections[imagePairNames:] {
+		tail -= len(section)
+	}
+	return append(wider, raw[tail:]...), end
+}
 
 func TestMappedIndexSelectParity(t *testing.T) {
 	root := t.TempDir()
@@ -54,17 +89,21 @@ func TestMappedIndexSelectParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(raw[:len(indexPairImageMagic)]) == indexPairImageMagic {
+		if string(raw[:len(indexCompactImageMagic)]) != indexCompactImageMagic {
+			t.Fatal("small dictionary used full-width IDs")
+		}
+		// Recreate a pre-compact image for the compatibility check below.
+		// Leave one legacy image with pair postings and omit them in the other.
+		var end int
+		raw, end = expandTestImageTuples(t, raw)
+		if end+imagePairDirectorySize < len(raw) {
 			withPairs++
-			// A version 1 image ends at the original final section.
-			end := indexImageHeader + imageDirectorySize
-			for i := range imagePairNames {
-				end += int(imageOrder.Uint64(raw[indexImageHeader+i*8:]))
-			}
+			copy(raw, indexPairImageMagic)
+		} else {
 			raw = raw[:end]
 			copy(raw, indexImageMagic)
-			raw = rehashTestImage(raw)
 		}
+		raw = rehashTestImage(raw)
 		if err := os.WriteFile(filepath.Join(legacyImages, filepath.Base(path)), raw, 0400); err != nil {
 			t.Fatal(err)
 		}
@@ -248,7 +287,7 @@ func TestMappedIndexRejectsInvalidImages(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			imageOrder.PutUint32(sections[imageTupleIDs], ^uint32(0))
+			copy(sections[imageTupleIDs], []byte{0xff, 0xff, 0xff})
 			return rehashTestImage(b)
 		}},
 		{"out of bounds pair posting offset", func(b []byte) []byte {

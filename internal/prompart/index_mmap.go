@@ -9,6 +9,7 @@ type mappedIndex struct {
 	runs, tupleEnds, tupleIDs, symbolEnds, symbols []byte
 	metrics, postings, chunkEnds, chunkBounds      []byte
 	pairNames, pairs, pairPostings                 []byte
+	tupleIDBytes, tuplePairBytes                   int
 	release                                        func() error
 	releaseLabels                                  func() error
 	rowReader                                      *indexRowReader
@@ -23,8 +24,13 @@ func (m *mappedIndex) close() error {
 	return err
 }
 
-func indexFromSections(sections [imageSections][]byte) *mappedIndex {
+func indexFromSections(sections [imageSections][]byte, compact bool) *mappedIndex {
+	idBytes := 4
+	if compact {
+		idBytes = 3
+	}
 	return &mappedIndex{
+		tupleIDBytes: idBytes, tuplePairBytes: 2 * idBytes,
 		runs: sections[imageRuns], tupleEnds: sections[imageTupleEnds], tupleIDs: sections[imageTupleIDs],
 		symbolEnds: sections[imageSymbolEnds], symbols: sections[imageSymbols], metrics: sections[imageMetrics],
 		postings: sections[imagePostings], chunkEnds: sections[imageChunkEnds], chunkBounds: sections[imageChunkBounds],
@@ -64,7 +70,7 @@ func (m *mappedIndex) validate(ctx context.Context, desc partDescriptor) error {
 		}
 		offset += r.Bytes
 		nextTuple := imageOrder.Uint32(m.tupleEnds[i*4:])
-		if nextTuple < tupleEnd || nextTuple%8 != 0 || uint64(nextTuple) > uint64(len(m.tupleIDs)) || nextTuple-tupleEnd > maxTupleImageBytes {
+		if nextTuple < tupleEnd || nextTuple%uint32(m.tuplePairBytes) != 0 || uint64(nextTuple) > uint64(len(m.tupleIDs)) || nextTuple-tupleEnd > uint32(maxTupleImagePairs*m.tuplePairBytes) {
 			return errIndexImage
 		}
 		tuple := m.tupleIDs[tupleEnd:nextTuple]
