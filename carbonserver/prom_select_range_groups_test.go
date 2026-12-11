@@ -47,13 +47,14 @@ func TestPromSelectRangeGroupsWire(t *testing.T) {
 		!slices.Equal(row.RangeOrder, []uint32{1, 81}) {
 		t.Fatalf("source counts or runs: %+v %+v", stamp, row.RangeOrder)
 	}
-	selectMust(t, prom.ValidateSelectRangeResult(t.Context(), req, typed.Series, *stamp, advertised.RangePublicKey))
+	if stamp.Signature != "" || local.Header().Get(prom.SelectRangeSignatureHeader) != "" {
+		t.Fatal("typed grouped result was signed")
+	}
 
 	wire := httptest.NewRecorder()
 	listener.InProcessHandler().ServeHTTP(wire, windowSelectRequest(t.Context(), req, headers))
 	if wire.Code != http.StatusOK || wire.Header().Get(prom.SelectAggregateHeader) != prom.SelectRangePushdownMode ||
-		wire.Header().Get(prom.SelectAggregateCountsHeader) != "1 3" ||
-		wire.Header().Get(prom.SelectRangeSignatureHeader) != stamp.Signature {
+		wire.Header().Get(prom.SelectAggregateCountsHeader) != "1 3" {
 		t.Fatalf("grouped wire response %d %v", wire.Code, wire.Header())
 	}
 	payload := wire.Body.Bytes()
@@ -106,7 +107,9 @@ func TestPromSelectRangeGroupsWire(t *testing.T) {
 		t.Fatalf("wire runs %v, typed runs %v", order, row.RangeOrder)
 	}
 	row.Samples, row.RangeOrder = points, order
-	selectMust(t, prom.ValidateSelectRangeResult(t.Context(), req, []prom.SelectSeries{row}, *stamp, advertised.RangePublicKey))
+	signed := *stamp
+	signed.Signature = wire.Header().Get(prom.SelectRangeSignatureHeader)
+	selectMust(t, prom.ValidateSelectRangeResult(t.Context(), req, []prom.SelectSeries{row}, signed, advertised.RangePublicKey))
 }
 
 func TestPromSelectRangeOffersDecline(t *testing.T) {
@@ -183,8 +186,18 @@ func TestPromSelectRangeRateInfoWire(t *testing.T) {
 	typed, limit := listener.SelectInProcess(w, windowSelectRequest(t.Context(), req, headers))
 	if w.Code != http.StatusOK || limit != nil || typed == nil || typed.Range == nil ||
 		!slices.Equal(typed.Range.RateInfoNames, []string{"demo_scalar"}) ||
-		w.Header().Get(prom.SelectRangeRateInfoHeader) != "ZGVtb19zY2FsYXI" {
+		w.Header().Get(prom.SelectRangeRateInfoHeader) != "" {
 		t.Fatalf("hinted response: %d %v %+v %v", w.Code, w.Header(), typed, limit)
 	}
-	selectMust(t, prom.ValidateSelectRangeResult(t.Context(), req, typed.Series, *typed.Range, publicKey))
+	if typed.Range.Signature != "" {
+		t.Fatalf("typed rate info was signed: %+v", typed.Range)
+	}
+	wire := httptest.NewRecorder()
+	listener.InProcessHandler().ServeHTTP(wire, windowSelectRequest(t.Context(), req, headers))
+	if wire.Code != http.StatusOK || wire.Header().Get(prom.SelectRangeRateInfoHeader) != "ZGVtb19zY2FsYXI" {
+		t.Fatalf("wire rate info: %d %v", wire.Code, wire.Header())
+	}
+	stamp := *typed.Range
+	stamp.Signature = wire.Header().Get(prom.SelectRangeSignatureHeader)
+	selectMust(t, prom.ValidateSelectRangeResult(t.Context(), req, typed.Series, stamp, publicKey))
 }

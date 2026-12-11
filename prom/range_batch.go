@@ -5,14 +5,15 @@ import (
 	"context"
 	"math"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
 // RangeResult describes the raw series and samples replaced by a range result.
-// Callers use the source counts for fetch accounting and verify the signature
-// against the request and decoded response before accepting the result.
+// Callers use the source counts for fetch accounting. On the wire, the
+// signature binds these counts and the decoded rows to the request.
 type RangeResult struct {
 	Series, Samples int64
 	Signature       string
@@ -86,7 +87,7 @@ func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 		}
 		if req.RangeRateInfo && len(scratch) != 0 {
 			name := row.Labels.Get(labels.MetricName)
-			if name == "" {
+			if name == "" || !utf8.ValidString(name) {
 				return nil, nil, nil
 			}
 			if _, seen := infoNames[name]; !seen && counterNeedsAnnotation(name) {

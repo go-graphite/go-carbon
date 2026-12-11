@@ -54,7 +54,9 @@ func (listener *CarbonserverListener) promSelectCapabilitiesHandler(w http.Respo
 }
 
 // SelectInProcess runs the request through the listener's HTTP handler. On a
-// typed success it writes the status and headers and returns the owned rows.
+// typed success it writes the status and returns the owned rows. Range
+// results include source counts, contributor runs and rate info and are
+// unsigned. Read range metadata from the result instead of wire headers.
 // A tenant limit failure writes its status and diagnostic and also returns the
 // typed error. All other results, including wire fallbacks, use w alone.
 // Call after a successful Listen, with a server-shaped request.

@@ -149,7 +149,9 @@ func TestPromHistorySelectWindow(t *testing.T) {
 	if pushed.Range.Series != 1 || pushed.Range.Samples != 3 {
 		t.Fatalf("range pushdown source counts: %+v", pushed.Range)
 	}
-	selectMust(t, prom.ValidateSelectRangeResult(t.Context(), req, pushed.Series, *pushed.Range, caps.RangePublicKey))
+	if pushed.Range.Signature != "" {
+		t.Fatalf("typed history result was signed: %+v", pushed.Range)
+	}
 
 	req.Aggregate = prom.AggregateRequest{Op: prom.AggregateSum, Start: 10, End: 85, Step: 25}
 	headers.Del(prom.SelectSamplesHeader)
