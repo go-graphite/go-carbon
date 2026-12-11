@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -14,6 +15,8 @@ import (
 type localIndexCache struct {
 	images, receipts *os.Root
 	useImported      bool
+	sparseCutoff     time.Time
+	sparseFrames     *byteCache[blockKey, []byte]
 }
 
 func openLocalIndexCache(options ReaderOptions) (localIndexCache, error) {

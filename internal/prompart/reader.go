@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -22,9 +23,10 @@ import (
 // part files must remain immutable while open. A new inventory requires a
 // new Reader.
 type Reader struct {
-	mu     sync.RWMutex // Each request pins the snapshot until it finishes.
-	blocks []sealedBlock
-	caches *readCaches
+	mu         sync.RWMutex // Each request pins the snapshot until it finishes.
+	blocks     []sealedBlock
+	caches     *readCaches
+	indexCache localIndexCache
 }
 
 type sealedBlock struct {
@@ -38,6 +40,7 @@ type sealedPart struct {
 	keys   []labels.Labels // Used by the scan when caches are disabled.
 	index  partQueryIndex
 	mapped *mappedIndex
+	sparse *sparsePart
 	data   *os.File
 	frames []int64 // Stored offset of each fixed-size raw data frame.
 }
@@ -54,9 +57,13 @@ type ReaderOptions struct {
 	MmapIndexDir       string
 	UseImportedIndexes bool
 	IndexReceiptDir    string
+	SparseIndexMinAge  time.Duration // Zero disables sparse reads.
 }
 
 func (o ReaderOptions) Validate() error {
+	if o.SparseIndexMinAge < 0 {
+		return errors.New("Prometheus sparse index minimum age must be non-negative")
+	}
 	if o.PostingsCacheBytes < 0 || o.BlocksCacheBytes < 0 {
 		return errors.New("Prometheus read cache budgets must be non-negative")
 	}
@@ -90,8 +97,14 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 	if err != nil {
 		return nil, err
 	}
-	defer cache.close()
 	reader := &Reader{blocks: make([]sealedBlock, 0)}
+	if options.SparseIndexMinAge > 0 {
+		cache.sparseCutoff = time.Now().Add(-options.SparseIndexMinAge)
+		cache.sparseFrames = &byteCache[blockKey, []byte]{budget: sparseFrameCacheBytes}
+		reader.indexCache = cache
+	} else {
+		defer cache.close()
+	}
 	if indexed {
 		reader.caches = &readCaches{
 			postings: byteCache[postingsKey, []rowRange]{budget: options.PostingsCacheBytes},
@@ -193,16 +206,24 @@ func openSealedPart(ctx context.Context, root *os.Root, m importedInventory, ent
 	if err != nil {
 		return sealedPart{}, err
 	}
-	defer part.Close()
+	keepPart := false
+	defer func() {
+		if !keepPart {
+			_ = part.Close()
+		}
+	}()
 	p, err := openPart(part, digest)
 	if err != nil {
 		return sealedPart{}, err
 	}
-	var mapped *mappedIndex
 	defer func() {
-		err = errors.Join(err, p.index.close())
+		if keepPart {
+			p.index.frames.dec.Close()
+		} else {
+			err = errors.Join(err, p.index.close())
+		}
 		if err != nil {
-			err = errors.Join(err, p.data.close(), mapped.close())
+			err = errors.Join(err, p.data.close(), out.mapped.close())
 			out = sealedPart{}
 		} else {
 			p.data.frames.dec.Close() // Transfer only the pinned data file.
@@ -211,24 +232,45 @@ func openSealedPart(ctx context.Context, root *os.Root, m importedInventory, ent
 	if err := validateInventoryPart(root, m, entry, p.desc); err != nil {
 		return sealedPart{}, err
 	}
-	// Missing or invalid derivatives leave the canonical decoded path.
-	mapped, _, _, _ = cache.lookup(ctx, part, p, digest)
-	if err := ctx.Err(); err != nil {
-		return sealedPart{}, err
+	if !cache.sparseCutoff.IsZero() && p.desc.MaxMS < cache.sparseCutoff.UnixMilli() {
+		if dir, dirErr := openSparseDirectory(ctx, part, p, digest); dirErr == nil {
+			sparse := &sparsePart{
+				directory: dir, part: part, canonical: p.index.f, desc: p.desc,
+				digest: digest, cache: cache, indexed: indexed, openGate: make(chan struct{}, 1),
+			}
+			if err := sparse.readBoundaries(ctx); err != nil {
+				return sealedPart{}, err
+			}
+			out = sealedPart{desc: p.desc, data: p.data.f, sparse: sparse}
+		}
 	}
-	if mapped != nil {
-		out = sealedPart{desc: p.desc, data: p.data.f, mapped: mapped, index: mapped}
-	} else {
-		out, err = decodeSealedRows(ctx, p, indexed)
+	if out.sparse == nil {
+		out, err = openFullIndex(ctx, part, p, digest, indexed, cache)
 		if err != nil {
-			return sealedPart{}, err
+			return out, err
 		}
 	}
 	out.frames, err = verifyDataFrames(ctx, out.data, out.desc)
 	if err != nil {
+		return out, err
+	}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	keepPart = out.sparse != nil
+	return out, nil
+}
+
+func openFullIndex(ctx context.Context, part *os.Root, p *partReader, digest v2part.Digest, indexed bool, cache localIndexCache) (sealedPart, error) {
+	if err := ctx.Err(); err != nil {
 		return sealedPart{}, err
 	}
-	return out, ctx.Err()
+	// Missing or invalid derivatives leave the canonical decoded path.
+	mapped, _, _, _ := cache.lookup(ctx, part, p, digest)
+	if mapped != nil {
+		return sealedPart{desc: p.desc, data: p.data.f, mapped: mapped, index: mapped}, nil
+	}
+	return decodeSealedRows(ctx, p, indexed)
 }
 
 func decodeSealedRows(ctx context.Context, p *partReader, indexed bool) (sealedPart, error) {
@@ -303,6 +345,9 @@ func (b sealedBlock) close() error {
 	var err error
 	for _, part := range b.parts {
 		err = errors.Join(err, part.mapped.close())
+		if part.sparse != nil {
+			err = errors.Join(err, part.sparse.close())
+		}
 		if part.data != nil {
 			err = errors.Join(err, part.data.Close())
 		}
@@ -321,6 +366,8 @@ func (r *Reader) Close() error {
 	}
 	r.blocks = nil
 	r.caches = nil
+	r.indexCache.close()
+	r.indexCache = localIndexCache{}
 	return err
 }
 
@@ -365,8 +412,11 @@ func (r *Reader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, l
 		}
 		var rows []storage.Series
 		for i := range b.parts {
-			var err error
-			rows, err = b.parts[i].selectRows(ctx, plan, r.caches, &accounting, rows)
+			part, err := b.parts[i].queryPart(ctx, plan)
+			if err != nil {
+				return nil, err
+			}
+			rows, err = part.selectRows(ctx, plan, r.caches, &accounting, rows)
 			if err != nil {
 				return nil, err
 			}

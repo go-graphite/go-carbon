@@ -35,6 +35,7 @@ type BatchImportOptions struct {
 	BatchSeries          int
 	PartBytes            uint64
 	PrepareIndexImages   bool // Seal a mmap image and receipt alongside each part.
+	BuildSparseIndex     bool // Seal a sparse directory and receipt alongside each part.
 }
 
 // BatchImportReport describes the completed inventory. Part and sample counts
@@ -113,7 +114,7 @@ func ImportBatch(ctx context.Context, o BatchImportOptions) (report BatchImportR
 	if err != nil {
 		return report, err
 	}
-	result, err := importBatches(ctx, root, src, sourceDescriptor(o.Tenant, id, bounds), spec, parts, complete, o.PrepareIndexImages)
+	result, err := importBatches(ctx, root, src, sourceDescriptor(o.Tenant, id, bounds), spec, parts, complete, importIndexes{image: o.PrepareIndexImages, sparse: o.BuildSparseIndex})
 	if err != nil {
 		return report, err
 	}
@@ -188,7 +189,7 @@ type importBatchResult struct {
 	reused   int
 }
 
-func importBatches(parent context.Context, root *os.Root, src sourceBlock, desc partDescriptor, spec importSpec, saved map[uint64]inventorySpan, complete, prepareIndexes bool) (importBatchResult, error) {
+func importBatches(parent context.Context, root *os.Root, src sourceBlock, desc partDescriptor, spec importSpec, saved map[uint64]inventorySpan, complete bool, indexes importIndexes) (importBatchResult, error) {
 	name, val := index.AllPostingsKey()
 	postings, err := src.index.Postings(parent, name, val)
 	if err != nil {
@@ -212,7 +213,7 @@ func importBatches(parent context.Context, root *os.Root, src sourceBlock, desc 
 		batches = append(batches, out)
 		workers.Go(func() error {
 			var err error
-			out.parts, out.reused, err = importBatchParts(ctx, root, src, desc, refs, first, spec.PartBytes, saved, complete, prepareIndexes)
+			out.parts, out.reused, err = importBatchParts(ctx, root, src, desc, refs, first, spec.PartBytes, saved, complete, indexes)
 			return err
 		})
 	}
@@ -241,7 +242,7 @@ func importBatches(parent context.Context, root *os.Root, src sourceBlock, desc 
 	return out, nil
 }
 
-func importBatchParts(ctx context.Context, root *os.Root, src sourceBlock, desc partDescriptor, refs []storage.SeriesRef, first, limit uint64, saved map[uint64]inventorySpan, complete, prepareIndexes bool) ([]inventoryPart, int, error) {
+func importBatchParts(ctx context.Context, root *os.Root, src sourceBlock, desc partDescriptor, refs []storage.SeriesRef, first, limit uint64, saved map[uint64]inventorySpan, complete bool, indexes importIndexes) ([]inventoryPart, int, error) {
 	var parts []inventoryPart
 	var reused int
 	for len(refs) > 0 {
@@ -256,14 +257,14 @@ func importBatchParts(ctx context.Context, root *os.Root, src sourceBlock, desc 
 				return nil, 0, errors.New("sealed checkpoint crosses a source batch boundary")
 			}
 			src.refs = refs[:int(span.End-first)]
-			report, err = reuseImportedPart(ctx, root, src, desc, span, limit, prepareIndexes)
+			report, err = reuseImportedPart(ctx, root, src, desc, span, limit, indexes)
 			reused++
 		} else if complete {
 			return nil, 0, errors.New("completed inventory is missing a source range")
 		} else {
 			src.refs = refs
 			span.First = first
-			report, err = stagePart(ctx, root, desc, src, limit, prepareIndexes, func(n int) string {
+			report, err = stagePart(ctx, root, desc, src, limit, indexes, func(n int) string {
 				span.End = first + uint64(n)
 				return span.name()
 			})
@@ -280,6 +281,24 @@ func importBatchParts(ctx context.Context, root *os.Root, src sourceBlock, desc 
 		first = span.End
 	}
 	return parts, reused, nil
+}
+
+type importIndexes struct {
+	image, sparse bool
+}
+
+func (i importIndexes) prepare(ctx context.Context, part *os.Root, digest v2part.Digest) error {
+	if i.image {
+		if err := prepareImportIndex(ctx, part, digest); err != nil {
+			return fmt.Errorf("prepare imported index: %w", err)
+		}
+	}
+	if i.sparse {
+		if err := prepareImportSparseIndex(ctx, part, digest); err != nil {
+			return fmt.Errorf("prepare imported sparse index: %w", err)
+		}
+	}
+	return nil
 }
 
 // prepareImportIndex reuses verified derivatives after a checkpoint or copy.

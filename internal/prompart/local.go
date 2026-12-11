@@ -78,25 +78,29 @@ func (p *partReader) next(labels []prom.Label) (run, error) {
 }
 
 func (p *partReader) readRunIndex() (run, error) {
+	return readRunIndex(p.index, &p.offset, p.rawBytes)
+}
+
+func readRunIndex(index io.ByteReader, offset *uint64, rawBytes uint64) (run, error) {
 	var r run
 	var err error
-	if r.Offset, err = binary.ReadUvarint(p.index); err != nil {
+	if r.Offset, err = binary.ReadUvarint(index); err != nil {
 		return run{}, err
 	}
-	if r.Bytes, err = binary.ReadUvarint(p.index); err != nil {
+	if r.Bytes, err = binary.ReadUvarint(index); err != nil {
 		return run{}, err
 	}
-	if r.MinMS, err = binary.ReadVarint(p.index); err != nil {
+	if r.MinMS, err = binary.ReadVarint(index); err != nil {
 		return run{}, err
 	}
-	if r.MaxMS, err = binary.ReadVarint(p.index); err != nil {
+	if r.MaxMS, err = binary.ReadVarint(index); err != nil {
 		return run{}, err
 	}
-	if r.Offset != p.offset || r.Bytes == 0 || p.offset > p.rawBytes ||
-		r.Bytes > p.rawBytes-p.offset || r.Bytes > math.MaxInt || r.MinMS > r.MaxMS {
+	if r.Offset != *offset || r.Bytes == 0 || *offset > rawBytes ||
+		r.Bytes > rawBytes-*offset || r.Bytes > math.MaxInt || r.MinMS > r.MaxMS {
 		return run{}, errors.New("invalid sealed sample run")
 	}
-	p.offset += r.Bytes
+	*offset += r.Bytes
 	return r, nil
 }
 
@@ -192,6 +196,10 @@ type partInput struct {
 }
 
 func openPartInput(root *os.Root, ref blob, magic string, compressed bool) (*partInput, error) {
+	return openPartInputWithFrames(root, ref, magic, compressed, nil)
+}
+
+func openPartInputWithFrames(root *os.Root, ref blob, magic string, compressed bool, onFrame func([]byte, uint32) error) (*partInput, error) {
 	f, err := root.Open(ref.Name)
 	if err != nil {
 		return nil, err
@@ -216,6 +224,7 @@ func openPartInput(root *os.Root, ref blob, magic string, compressed bool) (*par
 		if err != nil {
 			return nil, errors.Join(err, p.close())
 		}
+		p.frames.onFrame = onFrame
 		raw = p.frames
 	}
 	p.Reader = bufio.NewReaderSize(raw, partIOBuffer)

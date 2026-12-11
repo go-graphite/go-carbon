@@ -24,7 +24,16 @@ func appendSourceRowKey(b []byte, labels []prom.Label) []byte {
 }
 
 func (p *partReader) readSourceRowKey() (labels.Labels, error) {
-	n, err := binary.ReadUvarint(p.index)
+	return readSourceRowKey(p.index)
+}
+
+type rowKeyReader interface {
+	io.Reader
+	io.ByteReader
+}
+
+func readSourceRowKey(index rowKeyReader) (labels.Labels, error) {
+	n, err := binary.ReadUvarint(index)
 	if err != nil {
 		return labels.EmptyLabels(), err
 	}
@@ -34,7 +43,7 @@ func (p *partReader) readSourceRowKey() (labels.Labels, error) {
 	}
 	builder := labels.NewScratchBuilder(32)
 	readText := func() (string, error) {
-		n, err := binary.ReadUvarint(p.index)
+		n, err := binary.ReadUvarint(index)
 		if err != nil {
 			return "", err
 		}
@@ -43,7 +52,7 @@ func (p *partReader) readSourceRowKey() (labels.Labels, error) {
 		}
 		remaining -= n + 1
 		b := make([]byte, n)
-		if _, err := io.ReadFull(p.index, b); err != nil {
+		if _, err := io.ReadFull(index, b); err != nil {
 			return "", err
 		}
 		if !utf8.Valid(b) {
