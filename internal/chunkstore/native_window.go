@@ -72,6 +72,9 @@ func SelectNativeWindow(snapshot Snapshot, w NativeWindow, now int64) (Snapshot,
 	var skipped []NativeWindowSkip
 	for ai, a := range normalized {
 		result.Archives[ai].Retention = a.Retention
+		// Keep the original owner and boundary decisions. An expired finer
+		// contributor can still prove a retained trailing coarse bucket.
+		cutoff := nativeRetentionCutoff(a.Retention, now)
 		for _, p := range a.Points {
 			end := p.Timestamp + int64(a.Retention.Step)
 			if p.Timestamp < w.From && end > w.From {
@@ -85,11 +88,18 @@ func SelectNativeWindow(snapshot Snapshot, w NativeWindow, now int64) (Snapshot,
 				skipped = append(skipped, NativeWindowSkip{Archive: ai, Timestamp: p.Timestamp, Reason: "incomplete source boundary bucket"})
 				continue
 			}
-			result.Archives[ai].Points = append(result.Archives[ai].Points, p)
+			if p.Timestamp > cutoff {
+				result.Archives[ai].Points = append(result.Archives[ai].Points, p)
+			}
 		}
 	}
 	return result, skipped, nil
 }
+
+func nativeRetentionCutoff(r Retention, now int64) int64 {
+	return now - int64(r.Step)*int64(r.Count)
+}
+
 func completeNativeBucket(finer Archive, from, until, now int64) bool {
 	if until > now || (until-from)%int64(finer.Retention.Step) != 0 {
 		return false
@@ -116,11 +126,12 @@ func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m 
 	var snap Snapshot
 	var skips []NativeWindowSkip
 	var err error
+	now := s.now()
 	if m.Continuation {
 		kv := s.newContinuationIO(ctx, view, nil, m).withIterator()
 		defer kv.Close()
 		if codec, ok := s.continuation.(ContinuationWindowReader); ok {
-			snap, skips, err = codec.NativeWindowSnapshot(ctx, kv, m, s.now, w)
+			snap, skips, err = codec.NativeWindowSnapshot(ctx, kv, m, func() time.Time { return now }, w)
 		} else {
 			return TransferMetric{}, ErrFormat
 		}
@@ -131,7 +142,7 @@ func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m 
 		}
 		snap, err = s.nativeRecordSnapshot(ctx, raw)
 		if err == nil {
-			snap, skips, err = SelectNativeWindow(snap, w, s.now().Unix())
+			snap, skips, err = SelectNativeWindow(snap, w, now.Unix())
 		}
 	}
 	if err != nil {
@@ -304,23 +315,42 @@ func (s *Store) nativeCombineWindowRecord(ctx context.Context, source, target Tr
 	return result, class, err
 }
 
-// Reject a full-retention or mis-scoped record before staging any visible data.
-func (s *Store) validateNativeWindowRecord(ctx context.Context, record TransferMetric, w *NativeWindow) error {
+// Validate the full incoming scope before clipping cells on the target clock.
+// The stream still accounts for the original bytes and boundary skip records.
+func (s *Store) clipNativeWindowRecord(ctx context.Context, record TransferMetric, w *NativeWindow) (TransferMetric, error) {
 	if w == nil || record.NativeSkip != nil || record.Version.ID == 0 {
-		return nil
+		return record, nil
 	}
 	snap, err := s.nativeRecordSnapshot(ctx, record)
 	if err != nil {
-		return err
+		return TransferMetric{}, err
 	}
-	for _, archive := range snap.Archives {
-		for _, p := range archive.Points {
+	now := s.now().Unix()
+	clipped := false
+	for i := range snap.Archives {
+		a := &snap.Archives[i]
+		cutoff := nativeRetentionCutoff(a.Retention, now)
+		kept := a.Points[:0]
+		for _, p := range a.Points {
 			if !w.Contains(p.Timestamp) {
-				return fmt.Errorf("native payload point outside window: %w", ErrFormat)
+				return TransferMetric{}, fmt.Errorf("native payload point outside window: %w", ErrFormat)
+			}
+			if p.Timestamp > cutoff {
+				kept = append(kept, p)
 			}
 		}
+		clipped = clipped || len(kept) != len(a.Points)
+		a.Points = kept
 	}
-	return nil
+	if !clipped {
+		return record, nil
+	}
+	trimmed, err := s.nativeSnapshotRecord(ctx, snap, record.Version, record.Continuation)
+	if err != nil {
+		return TransferMetric{}, err
+	}
+	record.Keys = trimmed.Keys
+	return record, nil
 }
 
 // Charge only the target groups the patch can read, alongside the bounded

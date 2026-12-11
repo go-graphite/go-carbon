@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/pebble/vfs"
 )
@@ -17,7 +18,7 @@ import (
 func TestNativeWindowConflictBulkDifferentialResume(t *testing.T) {
 	ctx := context.Background()
 	open := func(path string) *Store {
-		s, _ := openTestStore(t, path, Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+		s, _ := openTestStore(t, path, Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, Now: func() time.Time { return time.Unix(1199, 0) }})
 		t.Cleanup(func() { closeTestStore(t, s) })
 		return s
 	}

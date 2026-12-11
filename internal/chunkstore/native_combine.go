@@ -461,10 +461,11 @@ func (s *Store) stageNativeCombine(ctx context.Context, intent *nativeCombineInt
 			intent.Receipt.Skipped = append(intent.Receipt.Skipped, *skip)
 			continue
 		}
-		if err := s.validateNativeWindowRecord(ctx, record, request.Window); err != nil {
+		s.checkContinuationIndexes(&record)
+		record, err = s.clipNativeWindowRecord(ctx, record, request.Window)
+		if err != nil {
 			return err
 		}
-		s.checkContinuationIndexes(&record)
 		m := Metadata{MetricConfig: record.Config, ID: first + uint64(i), Generation: 1, Revision: 1, LastUpdate: s.nextActivity(time.Time{}), Continuation: record.Continuation}
 		if s.incrementalSource != "" {
 			m.FileMigration = FileReclaimed
@@ -502,6 +503,10 @@ func (s *Store) validateNativeCombineRecord(r TransferMetric) error {
 	if err := validate(r.Config); err != nil {
 		return err
 	}
+	return s.validateNativeRecordKeys(r)
+}
+
+func (s *Store) validateNativeRecordKeys(r TransferMetric) error {
 	if r.Continuation != (s.continuation != nil) {
 		return ErrFormat
 	}
