@@ -1,0 +1,321 @@
+package prompart
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"math"
+	"os"
+	"slices"
+
+	"github.com/go-graphite/go-carbon/internal/filesync"
+
+	"github.com/go-graphite/go-carbon/internal/v2part"
+)
+
+// The image is a local derivative of a sealed source part. The descriptor
+// digest binds both canonical files. The payload hash includes the section
+// directory. All integers use little endian, including on 32-bit hosts.
+const (
+	indexImageMagic  = "GCPMAPS1"
+	indexImageHeader = len(indexImageMagic) + 2*sha256.Size
+)
+
+const (
+	imageRuns = iota
+	imageTupleIDs
+	imageMetrics
+	imagePostings
+	imageChunkBounds
+	imageTupleEnds
+	imageSymbolEnds
+	imageChunkEnds
+	imageSymbols
+	imageSections
+)
+
+const imageDirectorySize = imageSections * 8
+
+var (
+	imageOrder    = binary.LittleEndian
+	errIndexImage = errors.New("invalid sealed index image")
+	imageStrides  = [imageSections]uint64{imageRunSize, 8, 8, rowRangeBytes, imageChunkSize, 4, 4, 4, 1}
+)
+
+func parseIndexSections(raw []byte, digest v2part.Digest) ([imageSections][]byte, error) {
+	var sections [imageSections][]byte
+	if len(raw) < indexImageHeader+imageDirectorySize ||
+		string(raw[:len(indexImageMagic)]) != indexImageMagic ||
+		v2part.Digest(raw[len(indexImageMagic):indexImageHeader-sha256.Size]) != digest {
+		return sections, errIndexImage
+	}
+	directory := raw[indexImageHeader : indexImageHeader+imageDirectorySize]
+	body := raw[indexImageHeader+imageDirectorySize:]
+	for i, stride := range imageStrides {
+		n := imageOrder.Uint64(directory[8*i:])
+		if n > uint64(len(body)) || n > math.MaxUint32 || n%stride != 0 {
+			return sections, errIndexImage
+		}
+		sections[i], body = body[:n:n], body[n:]
+	}
+	if len(body) != 0 {
+		return sections, errIndexImage
+	}
+	return sections, nil
+}
+
+// Read through the pinned descriptor so hashing need not fault the serving
+// mapping into this process. Callers independently check the expected size.
+func hashIndexBytes(ctx context.Context, r io.Reader) (v2part.Digest, int64, error) {
+	h := sha256.New()
+	n, err := io.CopyBuffer(h, indexContextReader{ctx, r}, make([]byte, partIOBuffer))
+	return v2part.Digest(h.Sum(nil)), n, err
+}
+
+type indexContextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r indexContextReader) Read(b []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(b)
+}
+
+func verifyCanonicalIndex(ctx context.Context, p *partInput) error {
+	sum, n, err := hashIndexBytes(ctx, io.NewSectionReader(p.f, 0, int64(p.ref.Bytes)+1))
+	if err != nil {
+		return err
+	}
+	if n != int64(p.ref.Bytes) || sum != p.ref.SHA256 {
+		return fmt.Errorf("sealed %s digest or length mismatch", p.ref.Name)
+	}
+	return nil
+}
+
+func verifyImageHash(ctx context.Context, f *os.File, size int64, want v2part.Digest) error {
+	const start = int64(indexImageHeader)
+	sum, n, err := hashIndexBytes(ctx, io.NewSectionReader(f, start, size-start+1))
+	if err != nil {
+		return err
+	}
+	if n != size-start || sum != want {
+		return errIndexImage
+	}
+	return nil
+}
+
+// PrepareIndexImages writes optional index images alongside one another in
+// an existing output directory. It accepts a sealed inventory or import
+// root and processes one verified part at a time.
+func PrepareIndexImages(ctx context.Context, inventory, output string) (int, error) {
+	images, err := os.OpenRoot(output)
+	if err != nil {
+		return 0, err
+	}
+	defer images.Close()
+	var count int
+	err = visitSealedInventories(ctx, inventory, func(root *os.Root, m importedInventory) error {
+		for _, entry := range m.Parts {
+			if err := prepareIndexImage(ctx, root, m, entry, images); err != nil {
+				return fmt.Errorf("prepare index image for %s: %w", entry.name(), err)
+			}
+			count++
+		}
+		return nil
+	})
+	return count, err
+}
+
+func prepareIndexImage(ctx context.Context, root *os.Root, m importedInventory, entry inventoryPart, images *os.Root) (err error) {
+	digest, err := entry.digest()
+	if err != nil {
+		return err
+	}
+	p, err := openSealedPart(ctx, root, m, entry, true, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, p.data.Close()) }()
+	var chunks imageSection
+	defer func() { err = errors.Join(err, chunks.close()) }()
+	ends, err := buildImageChunkBounds(ctx, &p, images, &chunks)
+	if err != nil {
+		return err
+	}
+	q := p.index.(*queryIndex) // This open uses the decoded compact index.
+	return writeIndexImage(ctx, images, digest, p.runs, q, ends, &chunks)
+}
+
+func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, runs []run, q *queryIndex, chunkEnds []uint32, chunks *imageSection) (err error) {
+	metricNames := slices.Sorted(maps.Keys(q.metrics))
+	metricIDs := make(map[string]uint32, len(q.metrics))
+	var symbolsBytes, postingsCount uint64
+	for id, text := range q.symbols {
+		symbolsBytes += uint64(len(text))
+		if _, ok := q.metrics[text]; ok {
+			metricIDs[text] = uint32(id)
+		}
+	}
+	symbols := q.symbols
+	// A tuple can omit __name__. The decoded index keeps a posting for
+	// these rows under the empty metric name even if it wasn't interned.
+	if _, missingName := q.metrics[""]; missingName {
+		if _, interned := metricIDs[""]; !interned {
+			metricIDs[""] = uint32(len(symbols))
+			symbols = append(symbols, "")
+		}
+	}
+	for _, spans := range q.metrics {
+		postingsCount += uint64(len(spans))
+	}
+	sizes := [imageSections]uint64{
+		imageRuns:        uint64(len(runs)) * imageRunSize,
+		imageTupleIDs:    uint64(len(q.pairs)) * 4,
+		imageMetrics:     uint64(len(metricNames)) * 8,
+		imagePostings:    postingsCount * rowRangeBytes,
+		imageChunkBounds: uint64(chunks.size),
+		imageTupleEnds:   uint64(len(runs)) * 4,
+		imageSymbolEnds:  uint64(len(symbols)) * 4,
+		imageChunkEnds:   uint64(len(chunkEnds)) * 4,
+		imageSymbols:     symbolsBytes,
+	}
+	var directory [imageDirectorySize]byte
+	for i, n := range sizes {
+		if n > math.MaxUint32 {
+			return errIndexImage
+		}
+		imageOrder.PutUint64(directory[i*8:], n)
+	}
+
+	name := ".index-image-" + rand.Text()
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(name)
+	defer func() {
+		if f != nil {
+			err = errors.Join(err, f.Close())
+		}
+	}()
+	if _, err := f.Seek(int64(indexImageHeader), io.SeekStart); err != nil {
+		return err
+	}
+	h := sha256.New()
+	w := indexImageWriter{out: bufio.NewWriterSize(io.MultiWriter(indexContextWriter{ctx, f}, h), partIOBuffer)}
+	w.write(directory[:])
+	for _, r := range runs {
+		w.u64(r.Offset)
+		w.u64(r.Bytes)
+		w.u64(uint64(r.MinMS))
+		w.u64(uint64(r.MaxMS))
+	}
+	for _, id := range q.pairs {
+		w.u32(id)
+	}
+	var offset uint32
+	for _, name := range metricNames {
+		offset += uint32(len(q.metrics[name])) * rowRangeBytes
+		w.u32(metricIDs[name])
+		w.u32(offset)
+	}
+	for _, name := range metricNames {
+		for _, span := range q.metrics[name] {
+			w.u32(span.start)
+			w.u32(span.end)
+		}
+	}
+	if w.err != nil {
+		return w.err
+	}
+	if _, err := io.Copy(w.out, chunks.read()); err != nil {
+		return err
+	}
+	for _, ends := range q.offsets[1:] {
+		w.u32(ends * 4)
+	}
+	offset = 0
+	for _, symbol := range symbols {
+		offset += uint32(len(symbol))
+		w.u32(offset)
+	}
+	for _, end := range chunkEnds {
+		w.u32(end)
+	}
+	if w.err != nil {
+		return w.err
+	}
+	for _, text := range symbols {
+		if _, err := w.out.WriteString(text); err != nil {
+			return err
+		}
+	}
+	if err := w.out.Flush(); err != nil {
+		return err
+	}
+	header := h.Sum(append([]byte(indexImageMagic), digest[:]...))
+	if _, err := f.WriteAt(header, 0); err != nil {
+		return err
+	}
+	if err := f.Chmod(0400); err != nil {
+		return err
+	}
+	if err := filesync.File(f); err != nil {
+		return err
+	}
+	err = f.Close()
+	f = nil
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := root.Rename(name, indexImageName(digest)); err != nil {
+		return err
+	}
+	return syncDirectory(root)
+}
+
+type indexImageWriter struct {
+	out     *bufio.Writer
+	scratch [8]byte
+	err     error
+}
+
+func (w *indexImageWriter) write(b []byte) {
+	if w.err == nil {
+		_, w.err = w.out.Write(b)
+	}
+}
+
+func (w *indexImageWriter) u32(v uint32) {
+	imageOrder.PutUint32(w.scratch[:], v)
+	w.write(w.scratch[:4])
+}
+
+func (w *indexImageWriter) u64(v uint64) {
+	imageOrder.PutUint64(w.scratch[:], v)
+	w.write(w.scratch[:])
+}
+
+type indexContextWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (w indexContextWriter) Write(b []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return w.w.Write(b)
+}

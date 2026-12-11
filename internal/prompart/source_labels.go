@@ -52,21 +52,25 @@ func (r *Reader) DiscoverLabels(ctx context.Context, req prom.SelectRequest, lim
 }
 
 func (p *sealedPart) collectLabels(row int, name string, values map[string]struct{}) {
-	if q := p.index; q != nil {
-		pairs := q.labelPairs(row)
-		if name == "" {
-			for i := 0; i < len(pairs); i += 2 {
-				values[q.symbols[pairs[i]]] = struct{}{}
-			}
-		} else if value, ok := q.labelValue(pairs, name); ok {
-			values[value] = struct{}{}
-		}
+	if p.index != nil {
+		p.index.collectLabels(row, name, values)
 		return
 	}
 	key := p.keys[row]
 	if name == "" {
 		key.Range(func(l labels.Label) { values[l.Name] = struct{}{} })
 	} else if value := key.Get(name); value != "" || key.Has(name) {
+		values[value] = struct{}{}
+	}
+}
+
+func (q *queryIndex) collectLabels(row int, name string, values map[string]struct{}) {
+	pairs := q.labelPairs(row)
+	if name == "" {
+		for i := 0; i < len(pairs); i += 2 {
+			values[q.symbols[pairs[i]]] = struct{}{}
+		}
+	} else if value, ok := q.labelValue(pairs, name); ok {
 		values[value] = struct{}{}
 	}
 }

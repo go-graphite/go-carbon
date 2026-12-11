@@ -1,0 +1,85 @@
+package prompart
+
+import (
+	"context"
+	"strings"
+	"unicode/utf8"
+	"unsafe"
+
+	"github.com/prometheus/prometheus/model/labels"
+)
+
+func sectionRecord(ends, data []byte, i int, mask uint32) []byte {
+	var start uint32
+	if i > 0 {
+		start = imageOrder.Uint32(ends[(i-1)*4:]) & mask
+	}
+	end := imageOrder.Uint32(ends[i*4:]) & mask
+	return data[start:end]
+}
+
+// Only use borrowed strings while the snapshot is pinned. Labels and label
+// discovery values copied to the caller must outlive the snapshot.
+func (m *mappedIndex) symbol(id uint32) string {
+	b := sectionRecord(m.symbolEnds, m.symbols, int(id), ^uint32(0))
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
+func (m *mappedIndex) validateSymbols(ctx context.Context) error {
+	var previous uint32
+	for i := 0; i < len(m.symbolEnds); i += 4 {
+		if i%(4096*4) == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		end := imageOrder.Uint32(m.symbolEnds[i:])
+		if end < previous || uint64(end) > uint64(len(m.symbols)) || !utf8.Valid(m.symbols[previous:end]) {
+			return errIndexImage
+		}
+		previous = end
+	}
+	if uint64(previous) != uint64(len(m.symbols)) {
+		return errIndexImage
+	}
+	return nil
+}
+
+func (m *mappedIndex) labelsAt(row int, builder *labels.ScratchBuilder) labels.Labels {
+	builder.Reset()
+	for b := m.tuple(row); len(b) != 0; b = b[8:] {
+		builder.Add(strings.Clone(m.symbol(imageOrder.Uint32(b))), strings.Clone(m.symbol(imageOrder.Uint32(b[4:]))))
+	}
+	return builder.Labels()
+}
+
+func (m *mappedIndex) matches(row int, matchers []*labels.Matcher) bool {
+	tuple := m.tuple(row)
+	for _, matcher := range matchers {
+		value, _ := m.labelValue(tuple, matcher.Name)
+		if !matcher.Matches(value) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *mappedIndex) collectLabels(row int, name string, values map[string]struct{}) {
+	tuple := m.tuple(row)
+	if name != "" {
+		if value, ok := m.labelValue(tuple, name); ok {
+			copyMappedLabel(value, values)
+		}
+		return
+	}
+	for len(tuple) != 0 {
+		copyMappedLabel(m.symbol(imageOrder.Uint32(tuple)), values)
+		tuple = tuple[8:]
+	}
+}
+
+func copyMappedLabel(value string, out map[string]struct{}) {
+	if _, ok := out[value]; !ok {
+		out[strings.Clone(value)] = struct{}{}
+	}
+}

@@ -28,22 +28,12 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 	var decoder sampleDecoder
 	builder := labels.NewScratchBuilder(16)
 	err := p.visitMatchingRows(ctx, plan, &plan.window, caches, func(ordinal int) error {
-		row := p.runs[ordinal]
-		if err := data.seek(row.Offset); err != nil {
+		row := p.runAt(ordinal)
+		if p.mapped != nil && (plan.labelsOnly || chunkPlan != nil) && !p.mapped.hasChunk(ordinal, plan.window) {
+			return nil
+		}
+		if err := readSealedSourceRun(&data, row, &runData, &source, &sealed, !plan.labelsOnly, chunkPlan); err != nil {
 			return err
-		}
-		runData.Reset()
-		if _, err := runData.ReadFrom(io.LimitReader(&data, int64(row.Bytes))); err != nil {
-			return err
-		}
-		if uint64(runData.Len()) != row.Bytes {
-			return io.ErrUnexpectedEOF
-		}
-		if err := source.readRunPlan(runData.Bytes(), p.desc.blockBounds(), &sealed, !plan.labelsOnly, chunkPlan); err != nil {
-			return err
-		}
-		if sealed.chunks[0].MinTime != row.MinMS || sealed.chunks[len(sealed.chunks)-1].MaxTime != row.MaxMS {
-			return errors.New("source chunks do not cover run bounds")
 		}
 		var count int64
 		if chunkPlan == nil {
@@ -88,4 +78,24 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		return nil, err
 	}
 	return rows, nil
+}
+
+func readSealedSourceRun(data *partFrameCursor, row run, buf *bytes.Buffer, source *sourceChunkReader, sealed *sourceRun, load bool, plan *sourceChunkPlan) error {
+	if err := data.seek(row.Offset); err != nil {
+		return err
+	}
+	buf.Reset()
+	if _, err := buf.ReadFrom(io.LimitReader(data, int64(row.Bytes))); err != nil {
+		return err
+	}
+	if uint64(buf.Len()) != row.Bytes {
+		return io.ErrUnexpectedEOF
+	}
+	if err := source.readRunPlan(buf.Bytes(), data.part.desc.blockBounds(), sealed, load, plan); err != nil {
+		return err
+	}
+	if sealed.chunks[0].MinTime != row.MinMS || sealed.chunks[len(sealed.chunks)-1].MaxTime != row.MaxMS {
+		return errors.New("source chunks do not cover run bounds")
+	}
+	return nil
 }

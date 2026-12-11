@@ -13,7 +13,7 @@ import (
 const cacheEntryOverhead = 320
 
 type postingsKey struct {
-	part     *queryIndex
+	part     partQueryIndex
 	matchers [sha256.Size]byte
 }
 

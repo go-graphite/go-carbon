@@ -30,6 +30,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -dest PART_DIR BLOCK_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] PART_DIR DESCRIPTOR_SHA256 [...]")
 		fmt.Fprintln(stderr, "       prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] -inventory INVENTORY_DIR")
+		fmt.Fprintln(stderr, "       prom-blockimport prepare-indexes -inventory INVENTORY_DIR -output IMAGE_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport -version")
 	}
 	if len(args) == 1 {
@@ -42,8 +43,13 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 			return 0
 		}
 	}
-	if len(args) > 0 && args[0] == "select" {
-		return runSelect(ctx, args[1:], out, stderr)
+	if len(args) > 0 {
+		switch args[0] {
+		case "select":
+			return runSelect(ctx, args[1:], out, stderr)
+		case "prepare-indexes":
+			return runPrepareIndexes(ctx, args[1:], out, stderr)
+		}
 	}
 	if len(args) == 0 || (args[0] != "verify" && args[0] != "import") {
 		usage()
@@ -103,6 +109,33 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	}
 	if err := json.NewEncoder(out).Encode(report); err != nil {
 		fmt.Fprintf(stderr, "write %s report: %v\n", command, err)
+		return 1
+	}
+	return 0
+}
+
+func runPrepareIndexes(ctx context.Context, args []string, out, stderr io.Writer) int {
+	flags := flag.NewFlagSet("prepare-indexes", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	inventory := flags.String("inventory", "", "Sealed inventory directory or import root (required)")
+	output := flags.String("output", "", "Existing directory for local index images (required)")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 || *inventory == "" || *output == "" {
+		flags.Usage()
+		return 2
+	}
+	n, err := prompart.PrepareIndexImages(ctx, *inventory, *output)
+	if err != nil {
+		fmt.Fprintf(stderr, "prepare-indexes after %d parts: %v\n", n, err)
+		return 1
+	}
+	if _, err := fmt.Fprintf(out, "Prepared %d index images\n", n); err != nil {
+		fmt.Fprintf(stderr, "write prepare-indexes report: %v\n", err)
 		return 1
 	}
 	return 0
