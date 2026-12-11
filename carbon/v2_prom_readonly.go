@@ -1,0 +1,72 @@
+package carbon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/go-graphite/go-carbon/carbonserver"
+	"github.com/go-graphite/go-carbon/internal/prompart"
+)
+
+type v2Config struct {
+	Enabled       bool   `toml:"enabled"`
+	PromReadOnly  bool   `toml:"prom-read-only"`
+	PromPartsPath string `toml:"prom-parts-path"`
+}
+
+func (cfg *Config) promReadOnly() bool {
+	return cfg.V2 != nil && cfg.V2.Enabled && cfg.V2.PromReadOnly
+}
+
+func validateV2Config(cfg *Config) error {
+	v := cfg.V2
+	if v == nil {
+		return nil
+	}
+	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" {
+		return nil
+	}
+	if !cfg.promReadOnly() {
+		return errors.New("v2 requires both enabled and prom-read-only")
+	}
+	if !filepath.IsAbs(v.PromPartsPath) {
+		return errors.New("v2.prom-parts-path must be absolute")
+	}
+	if !cfg.Carbonserver.Enabled {
+		return errors.New("v2.prom-read-only requires carbonserver")
+	}
+	if cfg.Whisper.Enabled || cfg.Whisper.StorageBackend == "pebble-chunk" ||
+		cfg.Tcp != nil && cfg.Tcp.Enabled || cfg.Udp != nil && cfg.Udp.Enabled ||
+		cfg.Pickle != nil && cfg.Pickle.Enabled || len(cfg.Receiver) != 0 ||
+		cfg.Grpc.Enabled || cfg.Carbonserver.Grpc.Enabled || cfg.Carbonlink.Enabled ||
+		cfg.Tags.Enabled || cfg.Buckyd.Enabled || cfg.Dump.Enabled || cfg.Dump.HandoffSupervisor ||
+		cfg.Dump.StoreInputHandoff || cfg.InputLog.Enabled {
+		return errors.New("v2.prom-read-only requires disabling classic storage, receivers, tags, buckyd, dump, and input-log")
+	}
+	for _, key := range cfg.unknownKeys {
+		if strings.EqualFold(key[0], "v2") {
+			return fmt.Errorf("unsupported v2.prom-read-only setting %q", key.String())
+		}
+	}
+	return nil
+}
+
+func (app *App) startV2PromReadOnly() error {
+	parts, err := prompart.OpenReader(context.Background(), app.Config.V2.PromPartsPath)
+	if err != nil {
+		return fmt.Errorf("open sealed Prometheus inventory: %w", err)
+	}
+
+	conf := app.Config.Carbonserver
+	listener := carbonserver.NewCarbonserverListener(nil)
+	listener.SetPromParts(parts)
+	listener.SetReadTimeout(conf.ReadTimeout.Value())
+	listener.SetIdleTimeout(conf.IdleTimeout.Value())
+	listener.SetWriteTimeout(conf.WriteTimeout.Value())
+	listener.SetRequestTimeout(conf.RequestTimeout.Value())
+	app.Carbonserver = listener // Start's failure cleanup owns it from here.
+	return listener.Listen(conf.Listen)
+}

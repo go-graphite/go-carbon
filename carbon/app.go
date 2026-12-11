@@ -222,6 +222,9 @@ func (app *App) configure() error {
 	if err := validatePhaseCPU(cfg); err != nil {
 		return err
 	}
+	if app.Cache != nil && cfg.promReadOnly() {
+		return errors.New("prom-read-only startup requires a restart")
+	}
 	if app.Cache != nil && storageSettingsChanged(app.Config, cfg) {
 		return errors.New("storage and buckyd settings require a restart")
 	}
@@ -459,6 +462,9 @@ func (app *App) ReloadConfig() error {
 	app.Lock()
 	defer app.Unlock()
 	defer app.startLiveStoreMigration()
+	if app.Config.promReadOnly() {
+		return errors.New("prom-read-only configuration requires a restart")
+	}
 	if app.copyInputSealed || app.Buckyd != nil && app.Buckyd.StoreCopyActive() {
 		return errors.New("configuration reload is fenced by whole-store copy; sealed input requires a restart")
 	}
@@ -661,7 +667,9 @@ func (app *App) stopReadListeners() <-chan struct{} {
 		carbonserver := app.Carbonserver
 		go func() {
 			defer close(readsStopped)
-			carbonserver.Stop()
+			if err := carbonserver.Stop(); err != nil {
+				logger.Error("stop carbonserver", zap.Error(err))
+			}
 			logger.Debug("carbonserver stopped")
 		}()
 		app.Carbonserver = nil
@@ -915,6 +923,9 @@ func (app *App) Start() (err error) {
 	}()
 
 	conf := app.Config
+	if err = validateV2Config(conf); err != nil {
+		return err
+	}
 	// ParseConfig already took this snapshot. Embedded callers may supply or
 	// clone Config directly; snapshot their receipt before source validation.
 	if app.completionConfig != conf {
@@ -942,6 +953,9 @@ func (app *App) Start() (err error) {
 	conf.applyMemoryBudget()
 	app.applyRuntimeProfiling()
 	app.applyMallocTrim()
+	if conf.promReadOnly() {
+		return app.startV2PromReadOnly()
+	}
 	if conf.Dump.Enabled && conf.Dump.Path != "" {
 		storeRoot := ""
 		if conf.Whisper.Enabled && conf.Whisper.StorageBackend == "pebble-chunk" {

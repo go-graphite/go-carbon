@@ -58,6 +58,7 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/hostcapacity"
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
+	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/whisperpath"
 	"github.com/go-graphite/go-carbon/points"
 	whisper "github.com/go-graphite/go-whisper"
@@ -316,6 +317,8 @@ type CarbonserverListener struct {
 	stoppedAccepting  atomic.Bool
 	connStates        sync.Map // net.Conn -> http.ConnState, while open
 	grpcListener      *net.TCPListener
+	promParts         *prompart.Reader
+	promCloseErr      error
 	httpServer        *http.Server
 	grpcServer        *grpc.Server
 	serverWG          sync.WaitGroup
@@ -2567,6 +2570,9 @@ func (listener *CarbonserverListener) Stop() error {
 			}
 		}
 		listener.serverWG.Wait()
+		if listener.promParts != nil {
+			listener.promCloseErr = listener.promParts.Close()
+		}
 		if listener.getMetricStore() != nil {
 			listener.stopSharedStoreRequests(30 * time.Second)
 		}
@@ -2580,7 +2586,7 @@ func (listener *CarbonserverListener) Stop() error {
 			listener.grpcListener.Close()
 		}
 	})
-	return nil
+	return listener.promCloseErr
 }
 
 func removeDirectory(dir string) error {
@@ -2756,8 +2762,10 @@ func (listener *CarbonserverListener) Listen(listen string) error {
 		zap.String("scanFrequency", listener.scanFrequency.String()),
 	)
 
-	listener.startIndexUpdater()
-	listener.initializeCaches()
+	if listener.promParts == nil {
+		listener.startIndexUpdater()
+		listener.initializeCaches()
+	}
 
 	carbonserverMux := listener.newHTTPMux()
 
@@ -2817,13 +2825,15 @@ func (listener *CarbonserverListener) Listen(listen string) error {
 		}
 	}
 
-	// cache cleaners
-	go listener.queryCache.ec.StoppableApproximateCleaner(10*time.Second, listener.exitChan)
-	if listener.findCacheEnabled {
-		go listener.findCache.ec.StoppableApproximateCleaner(60*time.Second, listener.exitChan)
-	}
-	if listener.globCacheEnabled {
-		go listener.globCache.ec.StoppableApproximateCleaner(60*time.Second, listener.exitChan)
+	if listener.promParts == nil {
+		// cache cleaners
+		go listener.queryCache.ec.StoppableApproximateCleaner(10*time.Second, listener.exitChan)
+		if listener.findCacheEnabled {
+			go listener.findCache.ec.StoppableApproximateCleaner(60*time.Second, listener.exitChan)
+		}
+		if listener.globCacheEnabled {
+			go listener.globCache.ec.StoppableApproximateCleaner(60*time.Second, listener.exitChan)
+		}
 	}
 
 	srv := &http.Server{
@@ -2922,6 +2932,11 @@ func (listener *CarbonserverListener) startIndexUpdater() {
 
 func (listener *CarbonserverListener) newHTTPMux() *http.ServeMux {
 	mux := http.NewServeMux()
+	if listener.promParts != nil {
+		mux.HandleFunc(promSelectPath, listener.promSelectHandler)
+		mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+		return mux
+	}
 	wrap := func(handler http.HandlerFunc, codes []uint64) http.HandlerFunc {
 		return httputil.TrackConnections(httputil.TimeHandler(TraceHandler(listener.rateLimitRequest(handler), statusCodes["combined"], codes, listener.prometheus.request), listener.bucketRequestTimesHTTP))
 	}

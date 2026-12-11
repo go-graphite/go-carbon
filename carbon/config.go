@@ -442,6 +442,7 @@ type Config struct {
 	Pprof        pprofConfig                         `toml:"pprof"`
 	Logging      []zapwriter.Config                  `toml:"logging"`
 	Prometheus   prometheusConfig                    `toml:"prometheus"`
+	V2           *v2Config                           `toml:"v2,omitempty"`
 	Tracing      tracingConfig                       `toml:"tracing"`
 }
 
@@ -683,6 +684,9 @@ func ReadConfig(filename string) (*Config, error) {
 			// deprecation warnings below, use stderr so these cannot be lost.
 			log.Print(message)
 		}
+	}
+	if err := validateV2Config(cfg); err != nil {
+		return nil, err
 	}
 	if err := cfg.resolveMemoryBudget(defined, availableMemory, os.Getenv("GOMEMLIMIT")); err != nil {
 		return nil, err

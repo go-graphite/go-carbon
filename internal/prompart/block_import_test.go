@@ -201,6 +201,21 @@ func TestSelectRejectsInvalidInventory(t *testing.T) {
 		}
 		return b
 	}
+	assertOpenFails := func(t *testing.T) {
+		t.Helper()
+		if reader, err := OpenReader(t.Context(), got.Inventory); err == nil || reader != nil {
+			if reader != nil {
+				defer reader.Close()
+			}
+			t.Fatalf("invalid inventory yielded a reader: %v", err)
+		}
+	}
+	t.Run("missing manifest", func(t *testing.T) {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		assertOpenFails(t)
+	})
 	for _, tc := range []struct {
 		name string
 		data []byte
@@ -217,6 +232,7 @@ func TestSelectRejectsInvalidInventory(t *testing.T) {
 			if err := os.WriteFile(path, tc.data, 0600); err != nil {
 				t.Fatal(err)
 			}
+			assertOpenFails(t)
 			// A nonmatching selector must still check every part.
 			rows, err := SelectInventory(t.Context(), got.Inventory, testTenant, 0, 2,
 				labels.MustNewMatcher(labels.MatchEqual, prom.NameLabel, "missing"))
@@ -234,12 +250,14 @@ func TestSelectRejectsInvalidInventory(t *testing.T) {
 	if err := os.WriteFile(dataPath, data, 0600); err != nil {
 		t.Fatal(err)
 	}
+	assertOpenFails(t)
 	if rows, err := SelectInventory(t.Context(), got.Inventory, testTenant, -10, -9); err == nil || rows != nil {
 		t.Fatalf("corrupted out-of-window part yielded rows %v, error %v", rows, err)
 	}
 	if err := os.Remove(dataPath); err != nil {
 		t.Fatal(err)
 	}
+	assertOpenFails(t)
 	if rows, err := SelectInventory(t.Context(), got.Inventory, testTenant, -10, 10); err == nil || rows != nil {
 		t.Fatalf("missing part data yielded rows %v, error %v", rows, err)
 	}

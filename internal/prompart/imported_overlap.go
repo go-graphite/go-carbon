@@ -171,11 +171,19 @@ func selectPart(ctx context.Context, root *os.Root, digest v2part.Digest, tenant
 }
 
 func sourceRunMatches(r sourceRun, start, end int64, ls labels.Labels, matchers []*labels.Matcher) bool {
+	return matchLabels(ls, matchers) && sourceRunOverlaps(r, start, end)
+}
+
+func matchLabels(ls labels.Labels, matchers []*labels.Matcher) bool {
 	for _, m := range matchers {
 		if !m.Matches(ls.Get(m.Name)) {
 			return false
 		}
 	}
+	return true
+}
+
+func sourceRunOverlaps(r sourceRun, start, end int64) bool {
 	// Match the TSDB block querier's series admission. A chunk may span
 	// the window without containing any sample in it. The empty iterator
 	// must still occupy its place in the merge's series heap.
@@ -192,17 +200,10 @@ func sourceRunMatches(r sourceRun, start, end int64, ls labels.Labels, matchers 
 // the chain keeps the heap winner for this iterator order and skips the rest.
 // Unequal duplicate values have no newest-block or largest-value guarantee.
 func mergeImportedSeries(ctx context.Context, sets []storage.SeriesSet) ([]RawSeries, error) {
-	merged := storage.NewMergeSeriesSet(sets, 0, storage.ChainedSeriesMerge)
 	result := make([]RawSeries, 0)
-	for merged.Next() {
-		series := merged.At()
-		out := RawSeries{Labels: series.Labels()}
-		it := series.Iterator(nil)
-		for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			point := sampleFromIterator(it, typ)
+	err := visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample) error {
+		out := RawSeries{Labels: ls, Samples: make([]RawSample, 0, len(points))}
+		for _, point := range points {
 			raw := RawSample{Timestamp: point.Timestamp, StartTimestamp: point.StartTimestamp}
 			if point.Histogram == nil {
 				raw.FloatBits = strconv.FormatUint(math.Float64bits(point.Value), 16)
@@ -210,22 +211,47 @@ func mergeImportedSeries(ctx context.Context, sets []storage.SeriesSet) ([]RawSe
 				var err error
 				raw.Histogram, err = point.Histogram.Marshal()
 				if err != nil {
-					return nil, err
+					return err
 				}
 			}
 			out.Samples = append(out.Samples, raw)
 		}
-		if err := it.Err(); err != nil {
-			return nil, err
-		}
-		if len(out.Samples) != 0 {
-			result = append(result, out)
-		}
-	}
-	if err := errors.Join(ctx.Err(), merged.Err()); err != nil {
+		result = append(result, out)
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return result, nil
+}
+
+func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, visit func(labels.Labels, []sample) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	merged := storage.NewMergeSeriesSet(sets, 0, storage.ChainedSeriesMerge)
+	var points []sample
+	for merged.Next() {
+		series := merged.At()
+		it := series.Iterator(nil)
+		clear(points)
+		points = points[:0]
+		for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			points = append(points, sampleFromIterator(it, typ))
+		}
+		if err := it.Err(); err != nil {
+			return err
+		}
+		if len(points) != 0 {
+			if err := visit(series.Labels(), points); err != nil {
+				return err
+			}
+		}
+	}
+	return errors.Join(ctx.Err(), merged.Err())
 }
 
 type importedSeriesSet struct {

@@ -133,10 +133,6 @@ func SelectInventory(ctx context.Context, dir, tenant string, start, end int64, 
 	if err := validateInventoryFiles(root, m); err != nil {
 		return nil, err
 	}
-	id, err := ulid.ParseStrict(m.Block)
-	if err != nil {
-		return nil, err
-	}
 	var rows []storage.Series
 	var order sourceRowOrder
 	for _, entry := range m.Parts {
@@ -155,18 +151,27 @@ func SelectInventory(ctx context.Context, dir, tenant string, start, end int64, 
 		if err = errors.Join(err, part.Close()); err != nil {
 			return nil, fmt.Errorf("select %s: %w", entry.name(), err)
 		}
-		size, err := sealedSize(root, entry.name(), d)
-		if err != nil {
+		if err := validateInventoryPart(root, m, entry, d); err != nil {
 			return nil, err
-		}
-		if d.Source.Incarnation != v2part.PartID(id) || d.SourceBounds != m.SourceBounds ||
-			d.SourceRows > entry.End-entry.First || d.Series != entry.Series || d.Samples != entry.Samples ||
-			d.Stale != entry.Stale || d.SourceChunks != entry.SourceChunks || size != entry.Bytes {
-			return nil, fmt.Errorf("part %s differs from inventory", entry.name())
 		}
 		rows = append(rows, selected...)
 	}
 	return mergeImportedSeries(ctx, []storage.SeriesSet{&importedSeriesSet{remaining: rows}})
+}
+
+func validateInventoryPart(root *os.Root, m importedInventory, entry inventoryPart, d partDescriptor) error {
+	size, err := sealedSize(root, entry.name(), d)
+	if err != nil {
+		return err
+	}
+	id := ulid.MustParse(m.Block) // readInventory already checked the ID.
+	if d.Version != localSourceVersion || d.Tenant != m.Tenant ||
+		d.Source.Incarnation != v2part.PartID(id) || d.SourceBounds != m.SourceBounds ||
+		d.SourceRows > entry.End-entry.First || d.Series != entry.Series || d.Samples != entry.Samples ||
+		d.Stale != entry.Stale || d.SourceChunks != entry.SourceChunks || size != entry.Bytes {
+		return fmt.Errorf("part %s differs from inventory", entry.name())
+	}
+	return nil
 }
 
 func validateInventoryFiles(root *os.Root, m importedInventory) error {
