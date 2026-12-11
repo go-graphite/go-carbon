@@ -23,7 +23,7 @@ const (
 )
 
 // MaxSelectFrame is the largest supported series payload.
-const MaxSelectFrame = 256 << 20
+const MaxSelectFrame = publicprom.MaxSelectFrame
 
 var (
 	errSelectType       = errors.New("invalid select wire type")

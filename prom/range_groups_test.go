@@ -1,7 +1,9 @@
 package prom
 
 import (
+	"bytes"
 	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"math"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 )
 
 func TestRangeGroupsDifferential(t *testing.T) {
@@ -171,6 +174,7 @@ func TestRangeGroupsCompactExtremaMatchesDense(t *testing.T) {
 		makeRow("g", "nan", points(20, 44, 12, nan)...),
 		makeRow("h", "empty", SelectSample{Timestamp: 26, Value: stale}),
 		makeRow("i", "solo", SelectSample{Timestamp: 30, Value: stale}), // Moves the group without contributing.
+		makeRow("j", "full", points(-7, 155, 12, 4)...),
 	}
 	ctx := t.Context()
 	for _, fn := range []string{"min_over_time", "max_over_time"} {
@@ -216,11 +220,42 @@ func TestRangeGroupsCompactExtremaMatchesDense(t *testing.T) {
 					t.Fatalf("group %d: compact %+v, dense %+v", i, got[i], row)
 				}
 			}
+			typed, typedCounts, err := EvaluateSelectRangeInProcess(ctx, req, raw)
+			if err != nil || typedCounts == nil || typedCounts.Series != counts.Series || typedCounts.Samples != counts.Samples || len(typed) != len(want) {
+				t.Fatalf("typed path returned %d groups, counts %+v, error %v", len(typed), typedCounts, err)
+			}
+			for i, row := range typed {
+				ref := want[i]
+				if !labels.Equal(row.Labels, ref.Labels) || !slices.Equal(row.RangeOrder, ref.RangeOrder) {
+					t.Fatalf("group %d: typed labels or runs differ from dense result", i)
+				}
+				if row.Labels.Get("room") != "full" {
+					if len(row.XORChunks) != 0 || !slices.EqualFunc(row.Samples, ref.Samples, sameRangePoint) {
+						t.Fatalf("group %d: expected the ordinary samples", i)
+					}
+					continue
+				}
+				if len(row.Samples) != 0 {
+					t.Fatal("full group contains both sample representations")
+				}
+				chunk := chunkenc.NewXORChunk()
+				app, err := chunk.Appender()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, sample := range ref.Samples {
+					app.Append(0, sample.Timestamp, sample.Value)
+				}
+				size, n := binary.Uvarint(row.XORChunks)
+				if n <= 0 || size != uint64(len(row.XORChunks)-n) || !bytes.Equal(row.XORChunks[n:], chunk.Bytes()) {
+					t.Fatal("constant frame differs from encoding every reference point")
+				}
+			}
 			eval.compactExtrema = true
 			for i, row := range raw {
 				_, ok := eval.add(ctx, row.Labels, row.Samples, nil)
 				span := eval.constant
-				if !ok || (span.start < span.end) != (i < 4) {
+				if !ok || (span.start < span.end) != (i < 4 || i == len(raw)-1) {
 					t.Fatalf("row %d: compact span %+v, accepted %t", i, span, ok)
 				}
 			}

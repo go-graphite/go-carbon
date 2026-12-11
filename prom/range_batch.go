@@ -3,6 +3,7 @@ package prom
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"math"
 	"slices"
 	"unicode/utf8"
@@ -41,6 +42,16 @@ func canGroupRange(spec AggregateRequest, w ReadWindows) bool {
 // result with a nil error asks the caller to use the original rows for PromQL.
 // Empty evaluated series keep their labels for the caller's metadata phase.
 func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSeries) ([]SelectSeries, *RangeResult, error) {
+	return evaluateSelectRange(ctx, req, raw, false)
+}
+
+// EvaluateSelectRangeInProcess is the unsigned form of EvaluateSelectRange.
+// Long, constant grouped rows can use XORChunks instead of decoded samples.
+func EvaluateSelectRangeInProcess(ctx context.Context, req SelectRequest, raw []SelectSeries) ([]SelectSeries, *RangeResult, error) {
+	return evaluateSelectRange(ctx, req, raw, true)
+}
+
+func evaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSeries, compact bool) ([]SelectSeries, *RangeResult, error) {
 	w, ok := rangeWindows(req)
 	if !ok || len(raw) > maxRangeCells {
 		return nil, nil, nil
@@ -63,6 +74,7 @@ func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 			(req.Func == "min_over_time" || req.Func == "max_over_time")
 		group = &rangeGroups{
 			agg:          agg,
+			compact:      compact,
 			keepMetadata: req.Func == "first_over_time" || req.Func == "last_over_time",
 			builder:      labels.NewScratchBuilder(0),
 			seenCapacity: min(len(raw), 4096),
@@ -137,6 +149,7 @@ type rangeGroups struct {
 	builder      labels.ScratchBuilder
 	filtered     labels.Labels
 	keepMetadata bool
+	compact      bool
 	seenCapacity int
 }
 
@@ -238,12 +251,18 @@ func (r *rangeGroups) result(ctx context.Context) ([]SelectSeries, bool) {
 			if cells > maxRangeCells {
 				return nil, false
 			}
-			row := SelectSeries{Labels: g.labels, Samples: make([]SelectSample, points),
-				RangeOrder: []uint32{span.source, points}}
 			// Match the compensation added for a single dense sum cell.
 			f := span.value + 0.0
+			row := SelectSeries{Labels: g.labels, RangeOrder: []uint32{span.source, points}}
+			start := a.req.Start + int64(span.start)*a.req.Step
+			if r.compact && compactRangeFits(row.Labels, int(points)) {
+				row.XORChunks = constantRangeXOR(start, a.req.Step, f, points)
+				out = append(out, row)
+				continue
+			}
+			row.Samples = make([]SelectSample, points)
 			for i := range row.Samples {
-				row.Samples[i] = SelectSample{Timestamp: a.req.Start + (int64(span.start)+int64(i))*a.req.Step, Value: f}
+				row.Samples[i] = SelectSample{Timestamp: start + int64(i)*a.req.Step, Value: f}
 			}
 			out = append(out, row)
 			continue
@@ -295,6 +314,33 @@ func (r *rangeGroups) result(ctx context.Context) ([]SelectSeries, bool) {
 		out = append(out, row)
 	}
 	return out, true
+}
+
+// Check a conservative upper bound on the ordinary float frame so that a
+// compact row cannot bypass the legacy frame limit. Near the limit the caller
+// sends decoded samples through the ordinary size check.
+func compactRangeFits(ls labels.Labels, points int) bool {
+	if points < 64 {
+		return false
+	}
+	size := uint64(64) + 18*uint64(points) // Frame headers, one contributor run, and float columns.
+	ls.Range(func(l labels.Label) { size += 33 + uint64(len(l.Name)) + uint64(len(l.Value)) })
+	return size <= MaxSelectFrame
+}
+
+// After the first timestamp, value and time delta, a constant XOR grid uses
+// one zero bit for the second value and two zero bits per remaining point.
+func constantRangeXOR(start, step int64, value float64, count uint32) []byte {
+	var header [2 + 2*binary.MaxVarintLen64 + 8]byte
+	binary.BigEndian.PutUint16(header[:], uint16(count))
+	prefix := binary.AppendVarint(header[:2], start)
+	prefix = binary.BigEndian.AppendUint64(prefix, math.Float64bits(value))
+	prefix = binary.AppendUvarint(prefix, uint64(step))
+	zeroBytes := int((2*(count-2) + 1 + 7) / 8)
+	size := len(prefix) + zeroBytes
+	frame := binary.AppendUvarint(make([]byte, 0, size+binary.MaxVarintLen64), uint64(size))
+	frame = append(frame, prefix...)
+	return frame[:len(frame)+zeroBytes]
 }
 
 // RangeOrder is valid only on grouped range responses. Its run lengths

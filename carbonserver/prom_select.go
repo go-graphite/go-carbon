@@ -332,7 +332,11 @@ func (listener *CarbonserverListener) selectPromRange(ctx context.Context, sourc
 	if err != nil {
 		return nil, nil, err
 	}
-	out, result, err := prom.EvaluateSelectRange(ctx, req, series)
+	evaluate := prom.EvaluateSelectRange
+	if !sign {
+		evaluate = prom.EvaluateSelectRangeInProcess
+	}
+	out, result, err := evaluate(ctx, req, series)
 	if result == nil {
 		return series, nil, err
 	}
