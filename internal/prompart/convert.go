@@ -46,14 +46,17 @@ func ImportBlock(ctx context.Context, dir, tenant, dest string) (report ImportRe
 		return report, err
 	}
 	defer src.close()
-	desc := partDescriptor{
+	return publishPart(ctx, dest, sourceDescriptor(tenant, id, bounds), src)
+}
+
+func sourceDescriptor(tenant string, id ulid.ULID, bounds blockBounds) partDescriptor {
+	return partDescriptor{
 		Version: localSourceVersion, TimeUnit: "ms", Tenant: tenant, Group: intakeGroup,
 		Source: v2part.Provenance{
 			Incarnation: v2part.PartID(id), Stream: importStream, MinOrder: 1, MaxOrder: 1, Seq: 1,
 		},
 		SourceBounds: sourceBounds{MinTime: bounds.min, MaxTime: bounds.max},
 	}
-	return publishPart(ctx, dest, desc, src)
 }
 
 type sampleDecoder struct {

@@ -45,16 +45,11 @@ type RawSample struct {
 // SelectImported scans pinned source parts for an inclusive time window.
 // Complete file verification precedes returning any samples.
 func SelectImported(ctx context.Context, parts []ImportedPart, tenant string, start, end int64, matchers ...*labels.Matcher) ([]RawSeries, error) {
-	if err := validateSourceTenant(tenant); err != nil {
+	if err := validateSelect(tenant, start, end, matchers); err != nil {
 		return nil, err
 	}
-	if len(parts) == 0 || start > end {
-		return nil, errors.New("select requires parts and a valid time window")
-	}
-	for _, m := range matchers {
-		if m == nil {
-			return nil, errors.New("nil matcher")
-		}
+	if len(parts) == 0 {
+		return nil, errors.New("select requires parts")
 	}
 	type block struct {
 		desc partDescriptor
@@ -66,7 +61,12 @@ func SelectImported(ctx context.Context, parts []ImportedPart, tenant string, st
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		desc, rows, err := selectPart(ctx, ref, tenant, start, end, matchers)
+		root, err := os.OpenRoot(ref.Dir)
+		if err != nil {
+			return nil, fmt.Errorf("select part %q: %w", ref.Dir, err)
+		}
+		desc, rows, err := selectPart(ctx, root, ref.Digest, tenant, start, end, matchers, &sourceRowOrder{})
+		err = errors.Join(err, root.Close())
 		if err != nil {
 			return nil, fmt.Errorf("select part %q: %w", ref.Dir, err)
 		}
@@ -89,15 +89,30 @@ func SelectImported(ctx context.Context, parts []ImportedPart, tenant string, st
 	return mergeImportedSeries(ctx, sets)
 }
 
-func selectPart(ctx context.Context, ref ImportedPart, tenant string, start, end int64, matchers []*labels.Matcher) (
+func validateSelect(tenant string, start, end int64, matchers []*labels.Matcher) error {
+	if err := validateSourceTenant(tenant); err != nil {
+		return err
+	}
+	if start > end {
+		return errors.New("select requires a valid time window")
+	}
+	for _, m := range matchers {
+		if m == nil {
+			return errors.New("nil matcher")
+		}
+	}
+	return nil
+}
+
+type sourceRowOrder struct {
+	previous labels.Labels
+	seen     bool
+}
+
+func selectPart(ctx context.Context, root *os.Root, digest v2part.Digest, tenant string, start, end int64, matchers []*labels.Matcher, order *sourceRowOrder) (
 	desc partDescriptor, rows []storage.Series, err error,
 ) {
-	root, err := os.OpenRoot(ref.Dir)
-	if err != nil {
-		return desc, nil, err
-	}
-	defer root.Close()
-	p, err := openPart(root, ref.Digest)
+	p, err := openPart(root, digest)
 	if err != nil {
 		return desc, nil, err
 	}
@@ -107,7 +122,6 @@ func selectPart(ctx context.Context, ref ImportedPart, tenant string, start, end
 		return desc, nil, errors.New("select requires source parts from the requested tenant")
 	}
 
-	var previous labels.Labels
 	var sealed sourceRun
 	var decoder sampleDecoder
 	var counts sampleCounts
@@ -119,10 +133,10 @@ func selectPart(ctx context.Context, ref ImportedPart, tenant string, start, end
 		if err != nil {
 			return desc, nil, err
 		}
-		if counts.sourceRows > 0 && labels.Compare(previous, ls) >= 0 {
+		if order.seen && labels.Compare(order.previous, ls) >= 0 {
 			return desc, nil, errors.New("unordered source row keys")
 		}
-		previous = ls
+		order.previous, order.seen = ls, true
 		r, err := p.readRunIndex()
 		if err != nil {
 			return desc, nil, err

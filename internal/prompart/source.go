@@ -54,6 +54,10 @@ func readSourceMeta(dir string) (ulid.ULID, blockBounds, error) {
 	if err != nil {
 		return ulid.ULID{}, blockBounds{}, err
 	}
+	return decodeSourceMeta(dir, data)
+}
+
+func decodeSourceMeta(dir string, data []byte) (ulid.ULID, blockBounds, error) {
 	var meta struct {
 		ULID    string `json:"ulid"`
 		Version int    `json:"version"`
@@ -131,6 +135,7 @@ type sourceBlock struct {
 	index     *index.Reader
 	chunks    *chunks.Reader
 	deletions tombstones.Reader
+	refs      []storage.SeriesRef // nil scans the complete block
 }
 
 func readSourceBlock(dir string) (sourceBlock, ulid.ULID, blockBounds, error) {
@@ -189,7 +194,10 @@ func (src sourceBlock) scan(ctx context.Context, tenant string, bounds blockBoun
 			err = fmt.Errorf("invalid TSDB data: %v", p)
 		}
 	}()
-	return scanSourceIndex(ctx, src.index, tenant, bounds, visit)
+	if src.refs == nil {
+		return scanSourceIndex(ctx, src.index, tenant, bounds, visit)
+	}
+	return scanSourcePostings(ctx, src.index, index.NewListPostings(src.refs), tenant, bounds, visit)
 }
 
 type sourceSeries struct {
@@ -207,6 +215,10 @@ func scanSourceIndex(ctx context.Context, ir *index.Reader, tenant string, bound
 	if err != nil {
 		return fmt.Errorf("read all-series postings: %w", err)
 	}
+	return scanSourcePostings(ctx, ir, postings, tenant, bounds, visit)
+}
+
+func scanSourcePostings(ctx context.Context, ir *index.Reader, postings index.Postings, tenant string, bounds blockBounds, visit func(sourceSeries) error) error {
 	builder := labels.NewScratchBuilder(32)
 	var ls labels.Labels
 	var metas []chunks.Meta

@@ -63,12 +63,50 @@ coverage in milliseconds, series and sample counts (including stale markers),
 source and verified chunk counts, and total bytes across the three files.
 Import uses exits 1 and 2 for operational and usage errors, respectively.
 
+## Import a batch and publish an inventory
+
+```sh
+./prom-blockimport import -tenant example.team -root ./import-store "$BLOCK_DIR"
+```
+
+The importer walks the source series in index order and builds independent
+batches of at most `-batch-series` series (default 1,048,576). Within each
+batch it starts a new part at a series boundary as needed. Each sealed part
+occupies at most `-part-bytes` across its data, index and descriptor files
+(default 805,306,368). A series that cannot fit by itself fails the import.
+
+Use a separate offline store root. The command takes its exclusive
+`restart.lock` and refuses a root held by another writer or containing writable
+restart geometry. Each part uses the same format as a single-part import and
+passes the same bitwise readback. The command publishes the block inventory at
+`prometheus/imported/<block-id>/block.json` only after all of the source ranges
+have verified. The receipt includes the inventory directory, manifest SHA-256,
+total and reused part counts, and verified
+series, samples, stale markers, source chunks and part bytes.
+
+To resume, run the same command against the same immutable source and root
+with the same tenant and caps. The importer removes any interrupted staging
+directories, reads the already sealed ranges back against the source, and
+writes the missing ranges. The manifest is deterministic across interruption
+and worker scheduling.
+
 ## Select raw samples from sealed source parts
 
 ```sh
 ./prom-blockimport select -tenant example.team -start 0 -end 100 \
   -match '__name__=request_total' ./sealed-part "$DESCRIPTOR_SHA256"
 ```
+
+To read a batch, supply the inventory directory from the import receipt.
+
+```sh
+./prom-blockimport select -tenant example.team -start 0 -end 100 \
+  -match '__name__=request_total' -inventory "$INVENTORY_DIR"
+```
+
+The selector requires the committed manifest and checks the complete set of
+part ranges, pinned descriptor hashes, object contents and row order before
+emitting any result. An interrupted import is unreadable until it completes.
 
 Use the descriptor digest from each part's import receipt. Pass additional
 directory and digest pairs to read several blocks for the same tenant. The
