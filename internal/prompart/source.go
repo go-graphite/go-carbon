@@ -83,58 +83,37 @@ func readSourceMeta(dir string) (ulid.ULID, blockBounds, error) {
 	return id, b, nil
 }
 
+func validateSourceTenant(tenant string) error {
+	if strings.TrimSpace(tenant) == "" || !utf8.ValidString(tenant) {
+		return errors.New("tenant must be nonempty UTF-8")
+	}
+	return nil
+}
+
 // VerifySourceBlock checks a closed Prometheus TSDB block in place. It
 // validates the source metadata, index labels and chunk bounds and checks the
 // referenced chunk checksums and tombstone file. It leaves sample decoding and
 // tombstone application to the importer.
 func VerifySourceBlock(ctx context.Context, dir, tenant string) (report SourceReport, err error) {
-	if strings.TrimSpace(tenant) == "" || !utf8.ValidString(tenant) {
-		return SourceReport{}, errors.New("tenant must be nonempty UTF-8")
+	if err := validateSourceTenant(tenant); err != nil {
+		return SourceReport{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return SourceReport{}, err
 	}
-	dir, err = filepath.Abs(dir)
+	src, id, bounds, err := readSourceBlock(dir)
 	if err != nil {
-		return SourceReport{}, fmt.Errorf("resolve block directory: %w", err)
+		return SourceReport{}, err
 	}
-	id, bounds, err := readSourceMeta(dir)
-	if err != nil {
-		return SourceReport{}, fmt.Errorf("read meta.json: %w", err)
-	}
-
-	// Some Prometheus readers assume their inputs came from a TSDB writer.
-	// Report a decoder panic as a verification failure for this block.
-	defer func() {
-		if p := recover(); p != nil {
-			report = SourceReport{}
-			err = fmt.Errorf("invalid TSDB data: %v", p)
-		}
-	}()
-
-	ir, err := index.NewFileReader(filepath.Join(dir, "index"), index.DecodePostingsRaw)
-	if err != nil {
-		return SourceReport{}, fmt.Errorf("open index: %w", err)
-	}
-	defer ir.Close()
-	cr, err := chunks.NewDirReader(filepath.Join(dir, "chunks"), nil)
-	if err != nil {
-		return SourceReport{}, fmt.Errorf("open chunks: %w", err)
-	}
-	defer cr.Close()
-	deletions, _, err := tombstones.ReadTombstones(dir)
-	if err != nil {
-		return SourceReport{}, fmt.Errorf("read tombstones: %w", err)
-	}
-	defer deletions.Close()
+	defer src.close()
 
 	report = SourceReport{Tenant: tenant, Block: id, MinTime: bounds.min, MaxTime: bounds.max}
-	err = scanSourceIndex(ctx, ir, tenant, bounds, func(s sourceSeries) error {
+	err = src.scan(ctx, tenant, bounds, func(s sourceSeries) error {
 		for _, meta := range s.chunks {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if _, _, err := cr.ChunkOrIterable(meta); err != nil {
+			if _, _, err := src.chunks.ChunkOrIterable(meta); err != nil {
 				return fmt.Errorf("read chunk %d: %w", meta.Ref, err)
 			}
 		}
@@ -146,6 +125,71 @@ func VerifySourceBlock(ctx context.Context, dir, tenant string) (report SourceRe
 		return SourceReport{}, err
 	}
 	return report, nil
+}
+
+type sourceBlock struct {
+	index     *index.Reader
+	chunks    *chunks.Reader
+	deletions tombstones.Reader
+}
+
+func readSourceBlock(dir string) (sourceBlock, ulid.ULID, blockBounds, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return sourceBlock{}, ulid.ULID{}, blockBounds{}, fmt.Errorf("resolve block directory: %w", err)
+	}
+	id, bounds, err := readSourceMeta(dir)
+	if err != nil {
+		return sourceBlock{}, ulid.ULID{}, blockBounds{}, fmt.Errorf("read meta.json: %w", err)
+	}
+	src, err := openSource(dir)
+	return src, id, bounds, err
+}
+
+func openSource(dir string) (src sourceBlock, err error) {
+	// Some Prometheus readers assume their inputs came from a TSDB writer.
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("invalid TSDB data: %v", p)
+		}
+		if err != nil {
+			src.close()
+		}
+	}()
+	src.index, err = index.NewFileReader(filepath.Join(dir, "index"), index.DecodePostingsRaw)
+	if err != nil {
+		return src, fmt.Errorf("open index: %w", err)
+	}
+	src.chunks, err = chunks.NewDirReader(filepath.Join(dir, "chunks"), nil)
+	if err != nil {
+		return src, fmt.Errorf("open chunks: %w", err)
+	}
+	src.deletions, _, err = tombstones.ReadTombstones(dir)
+	if err != nil {
+		return src, fmt.Errorf("read tombstones: %w", err)
+	}
+	return src, nil
+}
+
+func (src sourceBlock) close() {
+	if src.deletions != nil {
+		src.deletions.Close()
+	}
+	if src.chunks != nil {
+		src.chunks.Close()
+	}
+	if src.index != nil {
+		src.index.Close()
+	}
+}
+
+func (src sourceBlock) scan(ctx context.Context, tenant string, bounds blockBounds, visit func(sourceSeries) error) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("invalid TSDB data: %v", p)
+		}
+	}()
+	return scanSourceIndex(ctx, src.index, tenant, bounds, visit)
 }
 
 type sourceSeries struct {

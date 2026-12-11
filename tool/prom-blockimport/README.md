@@ -23,3 +23,35 @@ and writes a diagnostic to stderr. Invalid command usage exits with status 2.
 
 Run this command on an immutable snapshot. The command opens source files
 read-only and works offline.
+
+## Import a local part
+
+```sh
+./prom-blockimport import -tenant example.team -dest ./sealed-part /path/to/blocks/00000000000000000000000001
+```
+
+Choose a new destination directory under an existing writable parent. Keep the
+source block immutable until the command exits. The importer accepts float
+chunks, applies each series' TSDB tombstones, and preserves every surviving
+timestamp and IEEE 754 bit pattern, including stale markers. Other encodings
+return a diagnostic. Zero surviving samples produce an empty sealed part.
+
+A successful command publishes one directory containing `data.part`,
+`index.bin`, and `descriptor.json`. The descriptor records the format, tenant,
+source block identity and bounds, sample coverage, and the length and SHA-256
+of each object. This format stores one run per surviving series in source index
+order using 16 bytes per sample.
+
+The importer builds and syncs files in a private sibling directory. It opens
+that seal with the expected descriptor digest and checks its labels, timestamps
+and sample bits against another pass over the source. It then renames the
+complete directory into place and syncs the parent. Failures before rename
+remove the temporary directory. If the process is forcibly terminated before
+rename, a hidden `.prom-part-*` directory can be removed once the importer has
+exited. If the parent sync fails after rename, the diagnostic identifies the
+complete part whose durability could not be confirmed.
+
+On success the JSON report includes the sealed part ID and descriptor SHA-256,
+coverage in milliseconds, series and sample counts (including stale markers),
+verified counts and total bytes across the three files. Import uses exits 1 and
+2 for operational and usage errors, respectively.
