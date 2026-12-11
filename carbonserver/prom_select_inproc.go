@@ -1,0 +1,56 @@
+package carbonserver
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+
+	"github.com/go-graphite/go-carbon/prom"
+)
+
+type localSelectKey struct{}
+type localSelectResult struct {
+	response *prom.SelectResponse
+	limit    *prom.LimitError
+}
+
+// InProcessHandler returns the listener's HTTP handler after a successful Listen.
+// A direct caller owns the request context and its cancellation.
+func (listener *CarbonserverListener) InProcessHandler() http.Handler {
+	if listener.httpServer == nil {
+		return http.NotFoundHandler()
+	}
+	return listener.httpServer.Handler
+}
+
+// SelectCapabilities reports the optional representations of a sealed listener.
+// Call this after configuring the listener, before sharing it with callers.
+func (listener *CarbonserverListener) SelectCapabilities() prom.SelectCapabilities {
+	if listener.promParts == nil {
+		return prom.SelectCapabilities{}
+	}
+	return prom.SelectCapabilities{
+		InProcess:        true,
+		PackedFloats:     true,
+		NativeHistograms: true,
+		XORChunks:        true,
+		Zstd:             true,
+	}
+}
+
+func (listener *CarbonserverListener) promSelectCapabilitiesHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(listener.SelectCapabilities())
+}
+
+// SelectInProcess runs the request through the listener's HTTP handler. On a
+// typed success it writes the status and headers and returns the owned rows.
+// A tenant limit failure writes its status and diagnostic and also returns the
+// typed error. All other results, including wire fallbacks, use w alone.
+// Call after a successful Listen, with a server-shaped request.
+func (listener *CarbonserverListener) SelectInProcess(w http.ResponseWriter, r *http.Request) (*prom.SelectResponse, *prom.LimitError) {
+	var result localSelectResult
+	ctx := context.WithValue(r.Context(), localSelectKey{}, &result)
+	listener.InProcessHandler().ServeHTTP(w, r.WithContext(ctx))
+	return result.response, result.limit
+}

@@ -407,6 +407,16 @@ func (r *Reader) Select(ctx context.Context, req prom.SelectRequest) ([]prom.Sel
 
 // SelectWithLimits applies request-local tenant bounds before publishing any result.
 func (r *Reader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]prom.SelectSeries, error) {
+	return r.selectWithLimits(ctx, req, limits, false)
+}
+
+// SelectPackedWithLimits uses the same query and merge as SelectWithLimits,
+// returning response-owned columns for eligible float rows.
+func (r *Reader) SelectPackedWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]prom.SelectSeries, error) {
+	return r.selectWithLimits(ctx, req, limits, true)
+}
+
+func (r *Reader) selectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, packFloats bool) ([]prom.SelectSeries, error) {
 	blocks, plan, err := r.pinSelect(ctx, req)
 	if err != nil {
 		return nil, err
@@ -451,6 +461,16 @@ func (r *Reader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, l
 		return out, nil
 	}
 	err = visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample) error {
+		if packFloats {
+			block, err := packSelectFloats(ctx, points)
+			if err != nil {
+				return err
+			}
+			if block != nil {
+				out = append(out, prom.SelectSeries{Labels: ls, Packed: block})
+				return nil
+			}
+		}
 		samples := make([]prom.SelectSample, len(points))
 		for i, p := range points {
 			samples[i] = prom.SelectSample(p)

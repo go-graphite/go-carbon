@@ -8,13 +8,14 @@ import (
 
 	"github.com/prometheus/common/model"
 
-	"github.com/go-graphite/go-carbon/internal/prom"
+	promwire "github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
+	"github.com/go-graphite/go-carbon/prom"
 	"go.uber.org/zap"
 )
 
 const (
-	promSelectPath      = "/prom/v1/select"
+	promSelectPath      = prom.SelectPath
 	promLabelsPath      = "/prom/v1/labels"
 	promLabelValuesPath = "/prom/v1/label_values"
 )
@@ -26,7 +27,7 @@ func (listener *CarbonserverListener) SetPromParts(reader *prompart.Reader) {
 }
 
 // SetPromQueryLimits binds the limit policy before the listener starts.
-func (listener *CarbonserverListener) SetPromQueryLimits(policy prom.QueryLimitPolicy) {
+func (listener *CarbonserverListener) SetPromQueryLimits(policy promwire.QueryLimitPolicy) {
 	listener.promQueryLimits = policy
 }
 
@@ -41,7 +42,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		http.Error(w, "invalid select request body", http.StatusBadRequest)
 		return
 	}
-	req, err := prom.DecodeSelectRequest(body)
+	req, err := promwire.DecodeSelectRequest(body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -72,13 +73,25 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		ctx, cancel = context.WithTimeout(ctx, listener.requestTimeout)
 		defer cancel()
 	}
+	local, _ := ctx.Value(localSelectKey{}).(*localSelectResult)
+	zstd := isSelect && acceptsSelectZstd(r.Header.Values("Accept-Encoding"))
+	if !isSelect || zstd {
+		local = nil
+	}
 	var series []prom.SelectSeries
 	var values []string
+	var version byte
 	limits := listener.promQueryLimits.ForTenant(req.Tenant)
 	if isSelect {
-		series, err = listener.promParts.SelectWithLimits(ctx, req, limits)
+		xor := r.Header.Get(prom.SelectChunksHeader) == "xor"
+		if local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed" {
+			series, err = listener.promParts.SelectPackedWithLimits(ctx, req, limits)
+		} else {
+			series, err = listener.promParts.SelectWithLimits(ctx, req, limits)
+		}
 		if err == nil {
-			err = prom.ValidateSelectResponse(ctx, series)
+			histograms := local != nil || r.Header.Get(prom.SelectHistogramsHeader) == "1"
+			series, version, err = preparePromSelect(ctx, series, xor, histograms)
 		}
 	} else {
 		values, err = listener.promParts.DiscoverLabels(ctx, req, limits)
@@ -86,7 +99,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	if err == nil {
 		err = ctx.Err()
 	}
-	var limitError *prom.QueryLimitError
+	var limitError *prom.LimitError
 	switch {
 	case errors.Is(err, context.Canceled):
 		return
@@ -94,9 +107,12 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		http.Error(w, "per-tenant limit exceeded: query_timeout (limit: request deadline)", http.StatusGatewayTimeout)
 		return
 	case errors.As(err, &limitError), errors.Is(err, prom.ErrInvalidSelect):
+		if local != nil {
+			local.limit = limitError
+		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
-	case errors.Is(err, prom.ErrUnsupportedValue), errors.Is(err, prom.ErrSelectFrameSize):
+	case errors.Is(err, promwire.ErrUnsupportedValue), errors.Is(err, promwire.ErrSelectFrameSize):
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	case err != nil:
@@ -104,15 +120,42 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		http.Error(w, "sealed Prometheus data unavailable", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", prom.SelectContentType)
+	w.Header().Set("Content-Type", promwire.SelectContentType)
+	if local != nil {
+		local.response = &prom.SelectResponse{Series: series}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	if isSelect {
-		err = prom.WriteSelectResponse(ctx, w, series)
+		if zstd {
+			w.Header().Add("Vary", "Accept-Encoding")
+		}
+		err = writePromSelectResponse(ctx, w, series, version, zstd)
 	} else {
-		err = prom.WriteLabelResponse(ctx, w, values)
+		err = promwire.WriteLabelResponse(ctx, w, values)
 	}
 	if err != nil {
 		// Abort a partial response. A truncated series stream must never
 		// masquerade as a successful select with fewer series.
 		panic(http.ErrAbortHandler)
 	}
+}
+
+// Decide the representation only after the common reader has merged and
+// charged the result. Fallback uses those same rows and never repeats a query.
+func preparePromSelect(ctx context.Context, rows []prom.SelectSeries, xor, histograms bool) ([]prom.SelectSeries, byte, error) {
+	if xor {
+		packed, err := prompart.SelectXOR(ctx, rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		if packed != nil {
+			version, err := promwire.ValidateSelectEncoding(ctx, packed, false)
+			if !errors.Is(err, promwire.ErrSelectFrameSize) {
+				return packed, version, err
+			}
+		}
+	}
+	version, err := promwire.ValidateSelectEncoding(ctx, rows, histograms)
+	return rows, version, err
 }

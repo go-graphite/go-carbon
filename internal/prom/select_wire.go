@@ -12,8 +12,14 @@ import (
 )
 
 const SelectContentType = "application/x-carbon-prometheus-protobuf"
-const selectVersion = 1
-const maxSelectFrame = 256 << 20
+const (
+	selectVersion          = 1
+	selectHistogramVersion = 3
+	selectXORVersion       = 5
+)
+
+// MaxSelectFrame is the largest supported series payload.
+const MaxSelectFrame = 256 << 20
 
 var (
 	errSelectType       = errors.New("invalid select wire type")
@@ -136,60 +142,104 @@ func wireMessage(b []byte, n protowire.Number, v []byte) []byte {
 	return protowire.AppendBytes(protowire.AppendTag(b, n, protowire.BytesType), v)
 }
 
-// ValidateSelectResponse runs before HTTP headers are sent, including for
-// unsupported typed values and frames the v1 client cannot read.
+// ValidateSelectResponse checks the classic v1 representation before headers are sent.
 func ValidateSelectResponse(ctx context.Context, series []SelectSeries) error {
+	_, err := ValidateSelectEncoding(ctx, series, false)
+	return err
+}
+
+// ValidateSelectEncoding checks the frame limit and finds the wire version that
+// the selected representations require. Histogram support must be negotiated.
+func ValidateSelectEncoding(ctx context.Context, series []SelectSeries, histograms bool) (byte, error) {
+	version := byte(selectVersion)
 	for _, row := range series {
 		if err := ctx.Err(); err != nil {
-			return err
+			return 0, err
 		}
-		if len(row.Samples) > maxSelectFrame/8 {
-			return ErrSelectFrameSize
+		if len(row.Samples) > MaxSelectFrame/8 {
+			return 0, ErrSelectFrameSize
 		}
-		var size, deltas int
+		var size, deltas, values int
 		row.Labels.Range(func(l labels.Label) {
 			n := protowire.SizeTag(1) + protowire.SizeBytes(len(l.Name)) +
 				protowire.SizeTag(2) + protowire.SizeBytes(len(l.Value))
 			size += protowire.SizeTag(1) + protowire.SizeBytes(n)
 		})
+		if len(row.XORChunks) != 0 {
+			version = selectXORVersion
+			if len(row.XORChunks) > MaxSelectFrame || size+protowire.SizeTag(6)+protowire.SizeBytes(len(row.XORChunks)) > MaxSelectFrame {
+				return 0, ErrSelectFrameSize
+			}
+			continue
+		}
+		if block := row.Packed; block != nil {
+			size += protowire.SizeTag(3) + protowire.SizeBytes(len(block.TimestampDeltas)) +
+				protowire.SizeTag(4) + protowire.SizeBytes(len(block.Values))
+			if size > MaxSelectFrame {
+				return 0, ErrSelectFrameSize
+			}
+			continue
+		}
 		var previous int64
 		for i, point := range row.Samples {
 			if i%4096 == 0 {
 				if err := ctx.Err(); err != nil {
-					return err
+					return 0, err
 				}
 			}
 			if point.Histogram != nil {
-				return ErrUnsupportedValue
+				if !histograms {
+					return 0, ErrUnsupportedValue
+				}
+				version = selectHistogramVersion
+				data, err := selectHistogram(point)
+				if err != nil {
+					return 0, err
+				}
+				size += protowire.SizeTag(5) + protowire.SizeBytes(len(data))
+			} else {
+				deltas += protowire.SizeVarint(protowire.EncodeZigZag(point.Timestamp - previous))
+				previous = point.Timestamp
+				values += 8
 			}
-			deltas += protowire.SizeVarint(protowire.EncodeZigZag(point.Timestamp - previous))
-			previous = point.Timestamp
-			if size+deltas+8*(i+1) > maxSelectFrame {
-				return ErrSelectFrameSize
+			if size+deltas+values > MaxSelectFrame {
+				return 0, ErrSelectFrameSize
 			}
 		}
 		size += protowire.SizeTag(3) + protowire.SizeBytes(deltas) +
-			protowire.SizeTag(4) + protowire.SizeBytes(8*len(row.Samples))
-		if size > maxSelectFrame {
-			return ErrSelectFrameSize
+			protowire.SizeTag(4) + protowire.SizeBytes(values)
+		if size > MaxSelectFrame {
+			return 0, ErrSelectFrameSize
 		}
 	}
-	return ctx.Err()
+	return version, ctx.Err()
+}
+
+func selectHistogram(point SelectSample) ([]byte, error) {
+	h := *point.Histogram
+	h.Timestamp = point.Timestamp
+	return h.Marshal()
 }
 
 // WriteSelectResponse streams one prevalidated v1 series frame at a time.
 // Its float column uses fixed64 bits and its timestamps use zigzag deltas.
 func WriteSelectResponse(ctx context.Context, dst io.Writer, series []SelectSeries) error {
+	return WriteSelectEncoding(ctx, dst, series, selectVersion)
+}
+
+// WriteSelectEncoding streams the representation selected by ValidateSelectEncoding.
+func WriteSelectEncoding(ctx context.Context, dst io.Writer, series []SelectSeries, version byte) error {
 	w := bufio.NewWriterSize(dst, 64<<10)
-	if _, err := w.Write([]byte{0x08, selectVersion}); err != nil {
+	if _, err := w.Write([]byte{0x08, version}); err != nil {
 		return err
 	}
-	var frame, label, deltas, values []byte
+	var frame, label, deltaBuffer, valueBuffer []byte
 	for _, row := range series {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		frame, deltas, values = frame[:0], deltas[:0], values[:0]
+		frame = frame[:0]
+		deltas, values := deltaBuffer[:0], valueBuffer[:0]
 		row.Labels.Range(func(l labels.Label) {
 			label = wireString(label[:0], 1, l.Name)
 			label = wireString(label, 2, l.Value)
@@ -202,9 +252,24 @@ func WriteSelectResponse(ctx context.Context, dst io.Writer, series []SelectSeri
 					return err
 				}
 			}
+			if point.Histogram != nil {
+				data, err := selectHistogram(point)
+				if err != nil {
+					return err
+				}
+				frame = wireMessage(frame, 5, data)
+				continue
+			}
 			deltas = protowire.AppendVarint(deltas, protowire.EncodeZigZag(point.Timestamp-previous))
 			values = protowire.AppendFixed64(values, math.Float64bits(point.Value))
 			previous = point.Timestamp
+		}
+		if len(row.XORChunks) != 0 {
+			frame = wireMessage(frame, 6, row.XORChunks)
+		}
+		deltaBuffer, valueBuffer = deltas, values
+		if block := row.Packed; block != nil {
+			deltas, values = block.TimestampDeltas, block.Values
 		}
 		if len(values) != 0 {
 			frame = wireMessage(frame, 3, deltas)
@@ -217,6 +282,11 @@ func WriteSelectResponse(ctx context.Context, dst io.Writer, series []SelectSeri
 			return err
 		}
 		if _, err := w.Write(frame); err != nil {
+			return err
+		}
+	}
+	if version == selectXORVersion {
+		if _, err := w.Write([]byte{0x20, 1}); err != nil {
 			return err
 		}
 	}
