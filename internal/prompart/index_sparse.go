@@ -134,26 +134,29 @@ func (p *sealedPart) visitSparseViews(ctx context.Context, metric *labels.Matche
 		reader := bufio.NewReaderSize(&stream, 4096)
 		var scratch sourceRowKeyScratch
 		builder := labels.NewScratchBuilder(16)
-		var terms []sparseFilterTerm
+		var terms, prefixes []sparseFilterTerm
 		if s.directory.filtered {
-			terms = sparseFilterTerms(plan.matchers)
+			terms = sparseFilterTerms(plan.matchers, false)
+		}
+		if s.directory.prefixes {
+			prefixes = sparseFilterTerms(plan.matchers, true)
 		}
 		i := 0
 		for i < len(spans) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if !spans[i].filter.matches(terms) {
+			if !spans[i].matches(terms, prefixes) {
 				i++
 				continue
 			}
 			// Adjacent surviving groups can be read through one coalesced window.
 			end := i + 1
-			for end < len(spans) && spans[end-1].end == spans[end].index && spans[end].filter.matches(terms) {
+			for end < len(spans) && spans[end-1].end == spans[end].index && spans[end].matches(terms, prefixes) {
 				end++
 			}
 			stream.pos, stream.end = spans[i].index, spans[end-1].end
-			stream.ahead, stream.terms = spans[end:], terms
+			stream.ahead, stream.terms, stream.prefixes = spans[end:], terms, prefixes
 			reader.Reset(&stream)
 			offset := spans[i].data
 			for ; i < end; i++ {
@@ -217,6 +220,10 @@ func (p *sealedPart) visitSparseViews(ctx context.Context, metric *labels.Matche
 		cache.put(cacheKey, postingsResult{view: &view}, bytes)
 	}
 	return visit(&view)
+}
+
+func (s *sparseSpan) matches(terms, prefixes []sparseFilterTerm) bool {
+	return s.filter.matches(terms) && s.prefix.matches(prefixes)
 }
 
 func exactMetric(metric *labels.Matcher) bool {
@@ -297,6 +304,7 @@ type sparseStream struct {
 	budget     s3QueryBudget
 	ahead      []sparseSpan
 	terms      []sparseFilterTerm
+	prefixes   []sparseFilterTerm
 	fetched    []s3FrameResult
 	fetchedIDs [s3BatchFrames]uint64
 	next       int
@@ -384,10 +392,10 @@ func (s *sparseStream) fetchRemoteFrames(first uint64) {
 		span := &s.ahead[i]
 		last := ids[len(ids)-1]
 		start := span.index / dataBlockSize
-		if start > last && s.part.remote.frame(start).offset-s.part.remote.frame(last).end > s3RangeGap {
+		if s.budget == nil && start > last && s.part.remote.frame(start).offset-s.part.remote.frame(last).end > s3RangeGap {
 			break
 		}
-		if span.filter.matches(s.terms) {
+		if span.matches(s.terms, s.prefixes) {
 			ids = appendSparseFrameIDs(ids, max(start, last+1), span.end)
 		}
 	}

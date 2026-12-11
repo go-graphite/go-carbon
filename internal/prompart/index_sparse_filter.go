@@ -10,6 +10,13 @@ import (
 
 const spanFilterBytes = 4 * dataBlockSize
 
+const (
+	spanFilterMinValues = 4
+	spanFilterMaxValues = 12
+	spanFilterMaxPairs  = 80
+	spanFilterPrefix    = 8
+)
+
 // Each range starts at a complete row. A positive matcher can rule out
 // the range without opening its frames when all of its values are absent.
 type spanFilter struct {
@@ -19,7 +26,7 @@ type spanFilter struct {
 }
 
 type spanLabelValues struct {
-	pairs [4]uint64
+	pairs [spanFilterMaxValues]uint64
 	count int
 }
 
@@ -49,8 +56,28 @@ func (b spanFilterBuilder) add(l labels.Label) {
 
 func (b spanFilterBuilder) flush() spanFilter {
 	var f spanFilter
+	var names [spanFilterMaxValues + 1]int
+	for _, values := range b {
+		if values.count <= spanFilterMaxValues {
+			names[values.count]++
+		}
+	}
+	// Retain the original low-cardinality terms. Use spare capacity for
+	// more selective labels before marking their names as omitted.
+	used := 0
+	for n := 1; n <= spanFilterMinValues; n++ {
+		used += n * names[n]
+	}
+	maxValues := spanFilterMinValues
+	for n := maxValues + 1; n <= spanFilterMaxValues; n++ {
+		used += n * names[n]
+		if used > spanFilterMaxPairs {
+			break
+		}
+		maxValues = n
+	}
 	for name, values := range b {
-		if values.count > len(values.pairs) {
+		if values.count > maxValues {
 			addSpanFilterBits(f.omitted[:], name)
 			continue
 		}
@@ -88,7 +115,7 @@ type sparseFilterTerm struct {
 	pairs []uint64
 }
 
-func sparseFilterTerms(matchers []*labels.Matcher) []sparseFilterTerm {
+func sparseFilterTerms(matchers []*labels.Matcher, prefix bool) []sparseFilterTerm {
 	var terms []sparseFilterTerm
 	for _, m := range matchers {
 		if m.Name == prom.NameLabel || m.Matches("") {
@@ -101,13 +128,26 @@ func sparseFilterTerms(matchers []*labels.Matcher) []sparseFilterTerm {
 			values = []string{m.Value}
 		case labels.MatchRegexp:
 			values = m.SetMatches()
+			if prefix && len(values) == 0 && len(m.Prefix()) >= spanFilterPrefix {
+				values = []string{m.Prefix()}
+			}
 		}
 		if len(values) != 0 {
 			term := sparseFilterTerm{name: xxhash.Sum64String(m.Name), pairs: make([]uint64, len(values))}
 			for i, value := range values {
+				if prefix {
+					if len(value) < spanFilterPrefix {
+						// An alternative shorter than the prefix is unrepresented.
+						term.pairs = nil
+						break
+					}
+					value = value[:spanFilterPrefix]
+				}
 				term.pairs[i] = spanFilterHash(term.name, value)
 			}
-			terms = append(terms, term)
+			if len(term.pairs) != 0 {
+				terms = append(terms, term)
+			}
 		}
 	}
 	return terms

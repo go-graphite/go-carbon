@@ -219,7 +219,8 @@ func TestS3FrameTablePrunesAndCachesMatchingRows(t *testing.T) {
 			labels: []prom.Label{
 				{Name: prom.NameLabel, Value: "metric"},
 				{Name: "group", Value: group},
-				{Name: "row", Value: fmt.Sprintf("%04d-%s", i, strings.Repeat("x", 384))},
+				{Name: "row", Value: fmt.Sprintf("exported-%04d-%s", i, strings.Repeat("x", 384))},
+				{Name: "zone", Value: fmt.Sprintf("zone-%d", i%8)},
 			},
 			times: [][]int64{{0, 7}},
 		}
@@ -250,9 +251,21 @@ func TestS3FrameTablePrunesAndCachesMatchingRows(t *testing.T) {
 	if indexReads.Load() != 0 {
 		t.Fatal("a group that cannot match fetched an index range")
 	}
+	for _, matcher := range []prom.Matcher{
+		{Name: "row", Value: "excluded-.*", Type: "=~"},
+		{Name: "zone", Value: "zone-9", Type: "="},
+	} {
+		req.Matchers[1] = matcher
+		checkSparseParity(t, r, local, req)
+		if indexReads.Load() != 0 {
+			t.Fatalf("an absent %s value fetched an index range", matcher.Name)
+		}
+	}
 	// The label-only and discovery routes reuse the same row postings.
-	req.Matchers[1].Value = "left|right"
-	req.Matchers[1].Type = "=~"
+	req.Matchers[1] = prom.Matcher{Name: "group", Value: "left|right", Type: "=~"}
+	req.Matchers = append(req.Matchers, prom.Matcher{Name: "row", Value: "exported-000[01].*", Type: "=~"})
+	checkSparseParity(t, r, local, req)
+	req.Matchers = req.Matchers[:2]
 	req.Matchers = append(req.Matchers, prom.Matcher{Name: "row", Value: series[0].labels[2].Value, Type: "="})
 	checkSparseParity(t, r, local, req)
 	if indexReads.Load() == 0 {
