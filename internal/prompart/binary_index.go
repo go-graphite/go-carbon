@@ -23,9 +23,10 @@ import (
 // digest binds both canonical files. The payload hash includes the section
 // directory. All integers use little endian, including on 32-bit hosts.
 const (
-	indexImageMagic     = "GCPMAPS1"
-	indexPairImageMagic = "GCPMAPS2"
-	indexImageHeader    = len(indexImageMagic) + 2*sha256.Size
+	indexImageMagic        = "GCPMAPS1"
+	indexPairImageMagic    = "GCPMAPS2"
+	indexCompactImageMagic = "GCPMAPS3"
+	indexImageHeader       = len(indexImageMagic) + 2*sha256.Size
 )
 
 const (
@@ -62,12 +63,15 @@ func parseIndexSections(raw []byte, digest v2part.Digest) ([imageSections][]byte
 		return sections, errIndexImage
 	}
 	magic := string(raw[:len(indexImageMagic)])
-	if magic != indexImageMagic && magic != indexPairImageMagic {
+	if magic != indexImageMagic && magic != indexPairImageMagic && magic != indexCompactImageMagic {
 		return sections, errIndexImage
 	}
 	directory := raw[indexImageHeader : indexImageHeader+imageDirectorySize]
 	body := raw[indexImageHeader+imageDirectorySize:]
 	for i, stride := range imageStrides {
+		if i == imageTupleIDs && magic == indexCompactImageMagic {
+			stride = 6
+		}
 		if i == imagePairNames {
 			if magic == indexImageMagic {
 				break
@@ -205,9 +209,15 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 	for _, spans := range q.metrics {
 		postingsCount += uint64(len(spans))
 	}
+	// All tuple entries are symbol IDs. Most parts fit two IDs in six bytes.
+	// Keep the full-width form available for unusually large dictionaries.
+	idBytes := uint32(4)
+	if len(symbols) <= 1<<24 {
+		idBytes = 3
+	}
 	sizes := [imageSections]uint64{
 		imageRuns:        uint64(len(runs)) * imageRunSize,
-		imageTupleIDs:    uint64(len(q.pairs)) * 4,
+		imageTupleIDs:    uint64(len(q.pairs)) * uint64(idBytes),
 		imageMetrics:     uint64(len(metricNames)) * 8,
 		imagePostings:    postingsCount * rowRangeBytes,
 		imageChunkBounds: uint64(chunks.size),
@@ -248,7 +258,11 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 		w.u64(uint64(r.MaxMS))
 	}
 	for _, id := range q.pairs {
-		w.u32(id)
+		if idBytes == 3 {
+			w.u24(id)
+		} else {
+			w.u32(id)
+		}
 	}
 	var offset uint32
 	for _, name := range metricNames {
@@ -269,7 +283,7 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 		return err
 	}
 	for _, ends := range q.offsets[1:] {
-		w.u32(ends * 4)
+		w.u32(ends * idBytes)
 	}
 	offset = 0
 	for _, symbol := range symbols {
@@ -288,7 +302,10 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 		}
 	}
 	magic := indexImageMagic
-	if len(pairs.entries) != 0 {
+	if idBytes == 3 {
+		magic = indexCompactImageMagic
+		pairs.write(&w)
+	} else if len(pairs.entries) != 0 {
 		magic = indexPairImageMagic
 		pairs.write(&w)
 	}
@@ -354,4 +371,9 @@ func (w indexContextWriter) Write(b []byte) (int, error) {
 		return 0, err
 	}
 	return w.w.Write(b)
+}
+
+func (w *indexImageWriter) u24(v uint32) {
+	imageOrder.PutUint32(w.scratch[:], v)
+	w.write(w.scratch[:3])
 }
