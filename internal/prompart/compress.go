@@ -87,33 +87,48 @@ func newPartFrameReader(r io.Reader) (*partFrameReader, error) {
 	return &partFrameReader{r: r, dec: dec, buf: make([]byte, maxStoredBlockSize), raw: make([]byte, 0, dataBlockSize)}, nil
 }
 
+func readFrameHeader(r io.Reader) (stored, raw uint32, err error) {
+	var header [8]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return 0, 0, err
+	}
+	stored, raw = binary.LittleEndian.Uint32(header[:]), binary.LittleEndian.Uint32(header[4:])
+	if stored == 0 || stored > maxStoredBlockSize || raw == 0 || raw > dataBlockSize {
+		return 0, 0, errCompressedFrame
+	}
+	return stored, raw, nil
+}
+
 func (r *partFrameReader) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
 	if r.at == len(r.raw) {
-		var header [8]byte
-		if _, err := io.ReadFull(r.r, header[:]); err != nil {
+		if err := r.nextFrame(); err != nil {
 			return 0, err
 		}
-		n, size := binary.LittleEndian.Uint32(header[:]), binary.LittleEndian.Uint32(header[4:])
-		if n == 0 || n > uint32(len(r.buf)) || size == 0 || size > dataBlockSize {
-			return 0, errCompressedFrame
-		}
-		if _, err := io.ReadFull(r.r, r.buf[:n]); err != nil {
-			return 0, io.ErrUnexpectedEOF
-		}
-		var frame zstd.Header
-		if err := frame.Decode(r.buf[:n]); err != nil || frame.Skippable || !frame.HasCheckSum {
-			return 0, errCompressedFrame
-		}
-		raw, err := r.dec.DecodeAll(r.buf[:n], r.raw[:0:size])
-		if err != nil || len(raw) != int(size) {
-			return 0, errCompressedFrame
-		}
-		r.raw, r.at = r.raw[:size], 0
 	}
 	n := copy(b, r.raw[r.at:])
 	r.at += n
 	return n, nil
+}
+
+func (r *partFrameReader) nextFrame() error {
+	n, size, err := readFrameHeader(r.r)
+	if err != nil {
+		return err
+	}
+	if _, err := io.ReadFull(r.r, r.buf[:n]); err != nil {
+		return io.ErrUnexpectedEOF
+	}
+	var frame zstd.Header
+	if err := frame.Decode(r.buf[:n]); err != nil || frame.Skippable || !frame.HasCheckSum {
+		return errCompressedFrame
+	}
+	raw, err := r.dec.DecodeAll(r.buf[:n], r.raw[:0:size])
+	if err != nil || len(raw) != int(size) {
+		return errCompressedFrame
+	}
+	r.raw, r.at = r.raw[:size], 0
+	return nil
 }

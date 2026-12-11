@@ -1,0 +1,104 @@
+package carbon
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/BurntSushi/toml"
+)
+
+func TestClassicConfigWithoutPromReadOnly(t *testing.T) {
+	// Match the existing no-[v2] default output and exercise explicit opt-out.
+	var rendered bytes.Buffer
+	if err := toml.NewEncoder(&rendered).Encode(NewConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rendered.String(), "[v2]") {
+		t.Fatal("classic default exposes an enabled-mode section")
+	}
+	path := filepath.Join(t.TempDir(), "carbon.conf")
+	cfg, err := ReadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("[v2]\nenabled = false\nprom-read-only = false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	optOut, err := ReadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if optOut.promReadOnly() || len(optOut.unknownKeys) != 0 {
+		t.Fatalf("explicit opt-out selected v2 or had unknown keys (%v)", optOut.unknownKeys)
+	}
+	optOut.V2 = nil
+	var classic, explicit bytes.Buffer
+	if err := toml.NewEncoder(&classic).Encode(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := toml.NewEncoder(&explicit).Encode(optOut); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(classic.Bytes(), explicit.Bytes()) {
+		t.Fatal("explicit opt-out changed classic settings")
+	}
+}
+
+func TestPromReadOnlyWriterSettings(t *testing.T) {
+	root := t.TempDir()
+	newReadConfig := func() *Config {
+		cfg := NewConfig()
+		cfg.V2 = &v2Config{Enabled: true, PromReadOnly: true, PromPartsPath: root}
+		cfg.Carbonserver.Enabled = true
+		cfg.Whisper.Enabled = false
+		cfg.Tcp.Enabled, cfg.Udp.Enabled, cfg.Pickle.Enabled = false, false, false
+		cfg.Grpc.Enabled, cfg.Carbonlink.Enabled = false, false
+		return cfg
+	}
+
+	if err := validateV2Config(newReadConfig()); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+	}{
+		{"enabled required", func(c *Config) { c.V2.Enabled = false }},
+		{"read-only required", func(c *Config) { c.V2.PromReadOnly = false }},
+		{"path required", func(c *Config) { c.V2.PromPartsPath = "" }},
+		{"absolute path required", func(c *Config) { c.V2.PromPartsPath = "parts" }},
+		{"http required", func(c *Config) { c.Carbonserver.Enabled = false }},
+		{"persister", func(c *Config) { c.Whisper.Enabled = true }},
+		{"pebble", func(c *Config) { c.Whisper.StorageBackend = "pebble-chunk" }},
+		{"handoff supervisor", func(c *Config) { c.Dump.HandoffSupervisor = true }},
+		{"input handoff", func(c *Config) { c.Dump.StoreInputHandoff = true }},
+		{"tcp", func(c *Config) { c.Tcp.Enabled = true }},
+		{"udp", func(c *Config) { c.Udp.Enabled = true }},
+		{"pickle", func(c *Config) { c.Pickle.Enabled = true }},
+		{"grpc", func(c *Config) { c.Grpc.Enabled = true }},
+		{"carbonserver grpc", func(c *Config) { c.Carbonserver.Grpc.Enabled = true }},
+		{"carbonlink", func(c *Config) { c.Carbonlink.Enabled = true }},
+		{"receiver", func(c *Config) { c.Receiver = map[string]map[string]interface{}{"tcp": nil} }},
+		{"tags", func(c *Config) { c.Tags.Enabled = true }},
+		{"buckyd", func(c *Config) { c.Buckyd.Enabled = true }},
+		{"dump", func(c *Config) { c.Dump.Enabled = true }},
+		{"input log", func(c *Config) { c.InputLog.Enabled = true }},
+		{"v2 writer mode", func(c *Config) { c.unknownKeys = []toml.Key{{"v2", "mode"}} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newReadConfig()
+			tc.edit(cfg)
+			if err := validateV2Config(cfg); err == nil {
+				t.Fatal("incompatible config passed validation")
+			}
+		})
+	}
+	app := New("")
+	app.Config = newReadConfig()
+	if err := app.startV2PromReadOnly(); err == nil || app.Carbonserver != nil {
+		t.Fatalf("missing inventory reached listener startup: %v", err)
+	}
+}

@@ -1,0 +1,53 @@
+package prom
+
+import (
+	"bytes"
+	"encoding/hex"
+	"errors"
+	"reflect"
+	"testing"
+
+	"github.com/go-graphite/go-carbon/histogramwire"
+	"github.com/prometheus/prometheus/model/labels"
+)
+
+// These are the v1 request and packed response bytes exercised by the
+// CarbonAPI client.
+func TestSelectV1Wire(t *testing.T) {
+	in, err := hex.DecodeString("0801120464656d6f1a270a085f5f6e616d655f5f121864656d6f5f74656d70657261747572655f63656c736975731a013d20d9dd2a28b8853d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := SelectRequest{
+		Tenant: "demo", Start: 700121, End: 1000120,
+		Matchers: []Matcher{{Name: NameLabel, Value: "demo_temperature_celsius", Type: "="}},
+	}
+	if req, err := DecodeSelectRequest(in); err != nil || !reflect.DeepEqual(req, want) {
+		t.Fatalf("request = %+v, %v, want %+v", req, err, want)
+	}
+	for _, bad := range [][]byte{nil, {8, 2}, {8, 1, 18, 3}, {8, 1, 48, 1}, {8, 1, 26, 2, 8, 1}} {
+		if _, err := DecodeSelectRequest(bad); err == nil {
+			t.Errorf("accepted malformed select request %x", bad)
+		}
+	}
+
+	rows := []SelectSeries{{
+		Labels:  labels.FromStrings(NameLabel, "demo_temperature_celsius"),
+		Samples: []SelectSample{{Timestamp: 0, Value: 1.25}, {Timestamp: 1, Value: 3.5}},
+	}}
+	if err := ValidateSelectResponse(t.Context(), rows); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := WriteSelectResponse(t.Context(), &out, rows); err != nil {
+		t.Fatal(err)
+	}
+	const wantHex = "0801123c0a240a085f5f6e616d655f5f121864656d6f5f74656d70657261747572655f63656c736975731a0200022210000000000000f43f0000000000000c40"
+	if got := hex.EncodeToString(out.Bytes()); got != wantHex {
+		t.Fatalf("response %s, want %s", got, wantHex)
+	}
+	rows[0].Samples[1].Histogram = new(histogramwire.Histogram)
+	if err := ValidateSelectResponse(t.Context(), rows); !errors.Is(err, ErrUnsupportedValue) {
+		t.Fatalf("validation with native histogram = %v", err)
+	}
+}

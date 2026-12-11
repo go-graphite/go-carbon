@@ -30,12 +30,7 @@ const (
 	histogramFrame = 1
 )
 
-type sample struct {
-	Timestamp      int64
-	StartTimestamp int64
-	Value          float64
-	Histogram      *histogramwire.Histogram
-}
+type sample prom.SelectSample
 
 func (s sample) stale() bool {
 	if s.Histogram == nil {
