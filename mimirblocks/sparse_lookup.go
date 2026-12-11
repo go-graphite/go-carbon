@@ -213,24 +213,41 @@ type rangedPostings struct {
 }
 
 func newRangedPostings(ctx context.Context, o *remoteObject, off, length int64) (*rangedPostings, error) {
+	span := postingsSpan{pageKey{o, off}, length}
+	if o.pages.disk == nil || !o.pages.hasVerified(span) {
+		if err := verifyPostings(ctx, o, off, length); err != nil {
+			return nil, err
+		}
+		if o.pages.disk != nil {
+			o.pages.markVerified(span)
+		}
+	}
+	start := off + 4
+	return &rangedPostings{ctx: ctx, object: o, start: start, next: start, end: off + length}, nil
+}
+
+func verifyPostings(ctx context.Context, o *remoteObject, off, length int64) error {
+	read := o.get
+	if o.pages.disk != nil {
+		read = o.read
+	}
 	var crc uint32
 	for pos := off; pos < off+length; {
-		data, err := o.get(ctx, pos, min(scanBytes, off+length-pos))
+		data, err := read(ctx, pos, min(scanBytes, off+length-pos))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		crc = crc32.Update(crc, crcTable, data)
 		pos += int64(len(data))
 	}
-	stored, err := o.get(ctx, off+length, crc32.Size)
+	stored, err := read(ctx, off+length, crc32.Size)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if binary.BigEndian.Uint32(stored) != crc {
-		return nil, errors.New("TSDB postings checksum mismatch")
+		return errors.New("TSDB postings checksum mismatch")
 	}
-	start := off + 4
-	return &rangedPostings{ctx: ctx, object: o, start: start, next: start, end: off + length}, nil
+	return nil
 }
 
 func (p *rangedPostings) at(pos int64) storage.SeriesRef {
@@ -240,8 +257,20 @@ func (p *rangedPostings) at(pos int64) storage.SeriesRef {
 	if off := pos - p.windowStart; off >= 0 && off+4 <= int64(len(p.data)) {
 		return storage.SeriesRef(binary.BigEndian.Uint32(p.data[off:]))
 	}
-	p.windowStart = p.start + (pos-p.start)/scanBytes*scanBytes
-	p.data, p.err = p.object.get(p.ctx, p.windowStart, min(scanBytes, p.end-p.windowStart))
+	if p.object.pages.disk != nil {
+		p.windowStart = pos / pageBytes * pageBytes
+		p.data, p.err = p.object.page(p.ctx, p.windowStart)
+		if p.err == nil && pos-p.windowStart+4 > int64(len(p.data)) {
+			var word []byte
+			word, p.err = p.object.read(p.ctx, pos, 4)
+			if p.err == nil {
+				return storage.SeriesRef(binary.BigEndian.Uint32(word))
+			}
+		}
+	} else {
+		p.windowStart = p.start + (pos-p.start)/scanBytes*scanBytes
+		p.data, p.err = p.object.get(p.ctx, p.windowStart, min(scanBytes, p.end-p.windowStart))
+	}
 	if p.err != nil {
 		return 0
 	}
@@ -269,6 +298,21 @@ func (p *rangedPostings) Seek(ref storage.SeriesRef) bool {
 		return true
 	}
 	lo, hi := int64(0), (p.end-p.next)/4
+	if p.object.pages.disk != nil && hi > 0 {
+		// Intersections usually advance a little at a time. Find a nearby
+		// upper bound before binary search so these seeks stay on nearby pages.
+		if p.at(p.next) >= ref {
+			return p.Next()
+		}
+		lo = 1
+		for step := int64(1); step < hi && p.err == nil; step *= 2 {
+			if p.at(p.next+step*4) >= ref {
+				hi = step + 1
+				break
+			}
+			lo = step + 1
+		}
+	}
 	for lo < hi && p.err == nil {
 		mid := lo + (hi-lo)/2
 		if p.at(p.next+mid*4) < ref {

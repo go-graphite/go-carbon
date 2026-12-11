@@ -10,15 +10,16 @@ import (
 )
 
 type promHistoryS3Config struct {
-	Bucket           string    `toml:"bucket"`
-	Prefix           string    `toml:"prefix"`
-	Region           string    `toml:"region"`
-	Endpoint         string    `toml:"endpoint"`
-	PathStyle        bool      `toml:"path-style"`
-	CacheDir         string    `toml:"cache-dir"`
-	HeaderCacheBytes int64     `toml:"header-cache-bytes"`
-	PageCacheBytes   int64     `toml:"page-cache-bytes"`
-	StartupTimeout   *Duration `toml:"startup-timeout"`
+	Bucket             string    `toml:"bucket"`
+	Prefix             string    `toml:"prefix"`
+	Region             string    `toml:"region"`
+	Endpoint           string    `toml:"endpoint"`
+	PathStyle          bool      `toml:"path-style"`
+	CacheDir           string    `toml:"cache-dir"`
+	HeaderCacheBytes   int64     `toml:"header-cache-bytes"`
+	PageCacheBytes     int64     `toml:"page-cache-bytes"`
+	DiskPageCacheBytes int64     `toml:"disk-page-cache-bytes"`
+	StartupTimeout     *Duration `toml:"startup-timeout"`
 }
 
 func (c promHistoryTenantConfig) validate() error {
@@ -45,7 +46,7 @@ func (c promHistoryTenantConfig) source() prompart.HistorySource {
 	cfg := &mimirblocks.S3Config{
 		Client: s3store.Config{Region: s.Region, Endpoint: s.Endpoint, PathStyle: s.PathStyle},
 		Bucket: s.Bucket, Prefix: s.Prefix, CacheDir: s.CacheDir,
-		HeaderCacheBytes: s.HeaderCacheBytes, PageCacheBytes: s.PageCacheBytes,
+		HeaderCacheBytes: s.HeaderCacheBytes, PageCacheBytes: s.PageCacheBytes, DiskPageCacheBytes: s.DiskPageCacheBytes,
 	}
 	if s.StartupTimeout != nil {
 		cfg.StartupTimeout = s.StartupTimeout.Value()

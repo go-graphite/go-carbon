@@ -19,13 +19,14 @@ import (
 )
 
 type S3Config struct {
-	Client           s3store.Config
-	Bucket           string
-	Prefix           string
-	CacheDir         string
-	HeaderCacheBytes int64
-	PageCacheBytes   int64
-	StartupTimeout   time.Duration
+	Client             s3store.Config
+	Bucket             string
+	Prefix             string
+	CacheDir           string
+	HeaderCacheBytes   int64
+	PageCacheBytes     int64
+	DiskPageCacheBytes int64
+	StartupTimeout     time.Duration
 }
 
 func (cfg S3Config) Validate() error {
@@ -43,6 +44,9 @@ func (cfg S3Config) Validate() error {
 	}
 	if cfg.PageCacheBytes < 0 || cfg.PageCacheBytes > 1<<30 {
 		return errors.New("S3 page-cache-bytes must be between 0 and 1 GiB")
+	}
+	if cfg.DiskPageCacheBytes < 0 || cfg.DiskPageCacheBytes > 1<<40 {
+		return errors.New("S3 disk-page-cache-bytes must be between 0 and 1 TiB")
 	}
 	if cfg.StartupTimeout < 0 {
 		return errors.New("S3 startup-timeout must be positive")
@@ -90,8 +94,7 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 		if err != nil {
 			return nil, err
 		}
-		obj := indexes[i]
-		ids[i] = sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%d\x00%s", bucket.namespace, obj.key, obj.size, obj.etag))
+		ids[i] = indexes[i].id
 		keep[cacheName(ids[i])] = true
 	}
 	if err := cache.prune(keep); err != nil {
@@ -104,9 +107,17 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 			err = errors.Join(err, closeBlocks(opened))
 		}
 	}()
-	for i, meta := range files {
-		b := &Block{min: meta.min, max: meta.max, remoteSegments: make([]*remoteObject, 0, len(meta.segments))}
-		opened = append(opened, b)
+	if cfg.DiskPageCacheBytes > 0 && len(files) > 0 {
+		pages.disk, err = openDiskPages(cfg.CacheDir, cfg.DiskPageCacheBytes, len(files))
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, meta := range files {
+		opened = append(opened, &Block{min: meta.min, max: meta.max, diskPages: pages.disk,
+			remoteSegments: make([]*remoteObject, 0, len(meta.segments))})
+	}
+	for i, b := range opened {
 		name := filepath.Join(cache.dir, cacheName(ids[i]))
 		h, err := cache.load(name, indexes[i].size, ids[i])
 		switch {
@@ -162,7 +173,8 @@ func openRemoteObject(ctx context.Context, bucket *S3Bucket, key string, pages *
 	if info.etag == "" {
 		return nil, fmt.Errorf("%s: missing S3 ETag", key)
 	}
-	return &remoteObject{bucket: bucket, key: key, objectInfo: info, pages: pages}, nil
+	id := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%d\x00%s", bucket.namespace, key, info.size, info.etag))
+	return &remoteObject{bucket: bucket, key: key, objectInfo: info, id: id, pages: pages}, nil
 }
 
 func (b *Block) remoteChunk(ctx context.Context, segment uint64, offset int64, ref chunks.ChunkRef) (chunkenc.Chunk, error) {

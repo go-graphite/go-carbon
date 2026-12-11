@@ -292,6 +292,7 @@ region = "us-east-1"
 path-style = true
 header-cache-bytes = 131072
 page-cache-bytes = 65536
+disk-page-cache-bytes = 1048576
 cache-dir = ` + strconv.Quote(root) + "\n"
 	for _, tc := range []struct {
 		name, options, wantErr string
@@ -301,6 +302,7 @@ cache-dir = ` + strconv.Quote(root) + "\n"
 		{name: "missing region", options: strings.Replace(s3, `region = "us-east-1"`, "", 1), wantErr: "bucket and region"},
 		{name: "invalid prefix", options: strings.Replace(s3, "archive/example.team", "archive/../example.team", 1), wantErr: "invalid object key"},
 		{name: "missing header budget", options: strings.Replace(s3, "header-cache-bytes = 131072", "", 1), wantErr: "header-cache-bytes"},
+		{name: "invalid disk budget", options: strings.Replace(s3, "disk-page-cache-bytes = 1048576", "disk-page-cache-bytes = -1", 1), wantErr: "disk-page-cache-bytes"},
 		{name: "invalid timeout", options: s3 + "startup-timeout = \"0s\"\n", wantErr: "startup-timeout"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -320,7 +322,8 @@ cache-dir = ` + strconv.Quote(root) + "\n"
 			}
 			mount := app.Config.V2.PromHistory.Tenants["example.team"].source().S3Bucket
 			if mount == nil || mount.Prefix != "archive/example.team" || mount.CacheDir != root ||
-				mount.HeaderCacheBytes != 131072 || mount.PageCacheBytes != 65536 || !mount.Client.PathStyle {
+				mount.HeaderCacheBytes != 131072 || mount.PageCacheBytes != 65536 ||
+				mount.DiskPageCacheBytes != 1048576 || !mount.Client.PathStyle {
 				t.Fatalf("S3 mount = %+v", mount)
 			}
 		})

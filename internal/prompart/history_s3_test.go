@@ -33,7 +33,7 @@ func TestHistoryS3Differential(t *testing.T) {
 		"example.file": {FileBucket: dir},
 		"example.s3": {S3Bucket: &mimirblocks.S3Config{
 			Client: endpoint.Client, Bucket: "examples", Prefix: "archive/team",
-			CacheDir: t.TempDir(), HeaderCacheBytes: 1 << 20, PageCacheBytes: 1 << 20,
+			CacheDir: t.TempDir(), HeaderCacheBytes: 1 << 20, PageCacheBytes: 128, DiskPageCacheBytes: 1 << 20,
 		}},
 	})
 	if err != nil {

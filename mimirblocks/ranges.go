@@ -56,6 +56,7 @@ type Block struct {
 	segments       []mmap.MMap
 	remoteSegments []*remoteObject
 	stones         tombstones.Reader
+	diskPages      *diskPages
 }
 
 func openBlock(ctx context.Context, bucket *FileBucket, files blockFiles) (_ *Block, err error) {
@@ -180,5 +181,9 @@ func (b *Block) Close() error {
 		err = errors.Join(err, b.segments[i].Unmap())
 	}
 	b.segments = nil
+	if b.diskPages != nil {
+		err = errors.Join(err, b.diskPages.release())
+		b.diskPages = nil
+	}
 	return err
 }
