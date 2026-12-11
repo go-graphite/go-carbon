@@ -43,12 +43,42 @@ func TestMappedIndexSelectParity(t *testing.T) {
 	if !reflect.DeepEqual(firstImages, sealedObjectHashes(t, images)) {
 		t.Fatal("repeated preparation changed image bytes")
 	}
+	legacyImages := t.TempDir()
+	files, err := filepath.Glob(filepath.Join(images, "*.mmap"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withPairs := 0
+	for _, path := range files {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(raw[:len(indexPairImageMagic)]) == indexPairImageMagic {
+			withPairs++
+			// A version 1 image ends at the original final section.
+			end := indexImageHeader + imageDirectorySize
+			for i := range imagePairNames {
+				end += int(imageOrder.Uint64(raw[indexImageHeader+i*8:]))
+			}
+			raw = raw[:end]
+			copy(raw, indexImageMagic)
+			raw = rehashTestImage(raw)
+		}
+		if err := os.WriteFile(filepath.Join(legacyImages, filepath.Base(path)), raw, 0400); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if withPairs != 1 {
+		t.Fatalf("wrote %d pair images, want one", withPairs)
+	}
 	options := ReaderOptions{PostingsCacheBytes: 32 << 10, BlocksCacheBytes: 1 << 20}
 	decoded := openTestReader(t, root, options)
 	options.MmapIndexDir = images
 	mapped := openTestReader(t, root, options)
 	uncached := openTestReader(t, root, ReaderOptions{MmapIndexDir: images})
-	for _, reader := range []*Reader{mapped, uncached} {
+	legacy := openTestReader(t, root, ReaderOptions{MmapIndexDir: legacyImages})
+	for _, reader := range []*Reader{mapped, uncached, legacy} {
 		for _, block := range reader.blocks {
 			for _, part := range block.parts {
 				if part.mapped == nil || part.runs != nil || part.keys != nil {
@@ -71,6 +101,22 @@ func TestMappedIndexSelectParity(t *testing.T) {
 		{name: "label changes position between rows", start: -10, end: 19, matchers: []prom.Matcher{
 			{Name: prom.NameLabel, Type: "=", Value: "alpha"}, {Name: "optional", Type: "=~", Value: "east|west"},
 		}},
+		{name: "pair equality and finite set intersect", start: -10, end: 19, matchers: []prom.Matcher{
+			{Name: "Area", Type: "=~", Value: "a|c"}, {Name: "optional", Type: "=", Value: "west"},
+			{Name: "group", Type: "!=", Value: "y"},
+		}},
+		{name: "pair intersection is empty", start: -10, end: 19, matchers: []prom.Matcher{
+			{Name: "Area", Type: "=", Value: "a"}, {Name: "optional", Type: "=", Value: "west"},
+		}},
+		{name: "absent label equality is empty", start: -10, end: 19, matchers: []prom.Matcher{
+			{Name: "absent", Type: "=", Value: "east"},
+		}},
+		{name: "empty alternative includes absent and explicit empty", start: -10, end: 19, matchers: []prom.Matcher{
+			{Name: "optional", Type: "=~", Value: "east|"},
+		}},
+		{name: "general regexp checks candidate rows", start: -10, end: 19, matchers: []prom.Matcher{
+			{Name: "Area", Type: "=~", Value: "a|b|c"}, {Name: "optional", Type: "=~", Value: ".+st"},
+		}},
 		{name: "negative matcher includes absent and empty labels", start: -10, end: 19, matchers: []prom.Matcher{
 			{Name: prom.NameLabel, Type: "=", Value: "alpha"}, {Name: "optional", Type: "!=", Value: "east"},
 		}},
@@ -83,7 +129,7 @@ func TestMappedIndexSelectParity(t *testing.T) {
 			for _, labelsOnly := range []bool{false, true} {
 				req.LabelsOnly = labelsOnly
 				want := selectImageResponse(t, decoded, req)
-				for _, reader := range []*Reader{mapped, uncached, mapped} {
+				for _, reader := range []*Reader{legacy, mapped, uncached, mapped} {
 					if got := selectImageResponse(t, reader, req); !bytes.Equal(got, want) {
 						t.Fatalf("labels-only=%t: mapped and decoded response bytes differ", labelsOnly)
 					}
@@ -112,6 +158,15 @@ func TestMappedIndexSelectParity(t *testing.T) {
 			t.Fatalf("limits %+v: mapped %v; decoded %v", limit, got, want)
 		}
 	}
+	narrow := req
+	narrow.Matchers = []prom.Matcher{{Name: "optional", Type: "=~", Value: "east|west"}}
+	for _, limit := range limits {
+		_, want := legacy.SelectWithLimits(t.Context(), narrow, limit)
+		_, got := mapped.SelectWithLimits(t.Context(), narrow, limit)
+		if got == nil || want == nil || got.Error() != want.Error() {
+			t.Fatalf("pair postings limits %+v: mapped %v; legacy %v", limit, got, want)
+		}
+	}
 	rows, err := mapped.Select(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -133,7 +188,10 @@ func TestMappedIndexSelectParity(t *testing.T) {
 }
 
 func TestMappedIndexRejectsInvalidImages(t *testing.T) {
-	inventory := runBatchFixture(t, importFixture(t), 8, DefaultPartBytes).Inventory
+	source := writeSourceBlock(t, blockBounds{0, 20}, []testSeries{
+		{labels: []prom.Label{{Name: prom.NameLabel, Value: "alpha"}, {Name: "optional", Value: "east"}}, times: [][]int64{{0, 19}}},
+	}, nil)
+	inventory := runBatchFixture(t, source, 8, DefaultPartBytes).Inventory
 	images := t.TempDir()
 	prepareTestImages(t, inventory, images, 1)
 	entry := readBatchFixture(t, inventory).Parts[0]
@@ -191,6 +249,22 @@ func TestMappedIndexRejectsInvalidImages(t *testing.T) {
 				t.Fatal(err)
 			}
 			imageOrder.PutUint32(sections[imageTupleIDs], ^uint32(0))
+			return rehashTestImage(b)
+		}},
+		{"out of bounds pair posting offset", func(b []byte) []byte {
+			sections, err := parseIndexSections(b, digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			imageOrder.PutUint32(sections[imagePairs][8:], ^uint32(0))
+			return rehashTestImage(b)
+		}},
+		{"out of bounds pair row", func(b []byte) []byte {
+			sections, err := parseIndexSections(b, digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			imageOrder.PutUint32(sections[imagePairPostings], 1)
 			return rehashTestImage(b)
 		}},
 	} {

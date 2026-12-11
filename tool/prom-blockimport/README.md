@@ -151,13 +151,21 @@ an open reader retain its existing mapping until it closes.
 ./prom-blockimport import -tenant example.team -root ./import-store -prepare-index-images "$BLOCK_DIR"
 ```
 
-This opt-in prepares a GCPMAPS1 image before each part is published. The
-importer stores the image and a verification receipt beside its canonical
-files. The image is derived from the verified source part and adds local
-disk usage beyond the sealed part byte cap. The descriptor and manifest
-remain the same. A resumed import reuses verified images and prepares any
-missing or invalid ones. Use `-skip-index-images` to suppress the work
-when an import script supplies `-prepare-index-images`.
+This opt-in prepares an image before each part is published. The importer
+stores the image and a verification receipt beside its canonical files.
+Images with label-pair postings use GCPMAPS2 and append a directory and
+ordered row runs for nonempty label values. The reader intersects those
+runs for equality and finite-set regular expressions before checking the
+selected rows against the full selector. Matchers that accept a missing
+label still use the ordinary label checks. Existing GCPMAPS1 images keep
+using the metric postings and row matcher.
+
+The image is derived from the verified source part and adds local disk
+usage beyond the sealed part byte cap. The descriptor and manifest remain
+the same. A resumed import reuses verified images and prepares any
+missing or invalid ones. Use `prepare-indexes` to generate fresh images
+from an existing inventory, or `-skip-index-images` to suppress image
+preparation in an import script.
 
 Set `prom-use-imported-indexes = true` in the enabled `[v2]` read-only
 configuration to use these images. The reader tries an imported image,

@@ -23,8 +23,9 @@ import (
 // digest binds both canonical files. The payload hash includes the section
 // directory. All integers use little endian, including on 32-bit hosts.
 const (
-	indexImageMagic  = "GCPMAPS1"
-	indexImageHeader = len(indexImageMagic) + 2*sha256.Size
+	indexImageMagic     = "GCPMAPS1"
+	indexPairImageMagic = "GCPMAPS2"
+	indexImageHeader    = len(indexImageMagic) + 2*sha256.Size
 )
 
 const (
@@ -37,32 +38,51 @@ const (
 	imageSymbolEnds
 	imageChunkEnds
 	imageSymbols
+	imagePairNames
+	imagePairs
+	imagePairPostings
 	imageSections
 )
 
-const imageDirectorySize = imageSections * 8
+const (
+	imageDirectorySize     = imagePairNames * 8
+	imagePairDirectorySize = (imageSections - imagePairNames) * 8
+)
 
 var (
 	imageOrder    = binary.LittleEndian
 	errIndexImage = errors.New("invalid sealed index image")
-	imageStrides  = [imageSections]uint64{imageRunSize, 8, 8, rowRangeBytes, imageChunkSize, 4, 4, 4, 1}
+	imageStrides  = [imageSections]uint64{imageRunSize, 8, 8, rowRangeBytes, imageChunkSize, 4, 4, 4, 1, imagePairNameBytes, imagePairBytes, 4}
 )
 
 func parseIndexSections(raw []byte, digest v2part.Digest) ([imageSections][]byte, error) {
 	var sections [imageSections][]byte
 	if len(raw) < indexImageHeader+imageDirectorySize ||
-		string(raw[:len(indexImageMagic)]) != indexImageMagic ||
 		v2part.Digest(raw[len(indexImageMagic):indexImageHeader-sha256.Size]) != digest {
+		return sections, errIndexImage
+	}
+	magic := string(raw[:len(indexImageMagic)])
+	if magic != indexImageMagic && magic != indexPairImageMagic {
 		return sections, errIndexImage
 	}
 	directory := raw[indexImageHeader : indexImageHeader+imageDirectorySize]
 	body := raw[indexImageHeader+imageDirectorySize:]
 	for i, stride := range imageStrides {
-		n := imageOrder.Uint64(directory[8*i:])
+		if i == imagePairNames {
+			if magic == indexImageMagic {
+				break
+			}
+			if len(body) < imagePairDirectorySize {
+				return sections, errIndexImage
+			}
+			directory, body = body[:imagePairDirectorySize], body[imagePairDirectorySize:]
+		}
+		n := imageOrder.Uint64(directory)
 		if n > uint64(len(body)) || n > math.MaxUint32 || n%stride != 0 {
 			return sections, errIndexImage
 		}
 		sections[i], body = body[:n:n], body[n:]
+		directory = directory[8:]
 	}
 	if len(body) != 0 {
 		return sections, errIndexImage
@@ -160,6 +180,10 @@ func buildPartIndexImage(ctx context.Context, images *os.Root, digest v2part.Dig
 }
 
 func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, runs []run, q *queryIndex, chunkEnds []uint32, chunks *imageSection) (err error) {
+	pairs, err := buildImagePairs(ctx, q)
+	if err != nil {
+		return err
+	}
 	metricNames := slices.Sorted(maps.Keys(q.metrics))
 	metricIDs := make(map[string]uint32, len(q.metrics))
 	var symbolsBytes, postingsCount uint64
@@ -193,7 +217,7 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 		imageSymbols:     symbolsBytes,
 	}
 	var directory [imageDirectorySize]byte
-	for i, n := range sizes {
+	for i, n := range sizes[:imagePairNames] {
 		if n > math.MaxUint32 {
 			return errIndexImage
 		}
@@ -263,10 +287,18 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 			return err
 		}
 	}
+	magic := indexImageMagic
+	if len(pairs.entries) != 0 {
+		magic = indexPairImageMagic
+		pairs.write(&w)
+	}
+	if w.err != nil {
+		return w.err
+	}
 	if err := w.out.Flush(); err != nil {
 		return err
 	}
-	header := h.Sum(append([]byte(indexImageMagic), digest[:]...))
+	header := h.Sum(append([]byte(magic), digest[:]...))
 	if _, err := f.WriteAt(header, 0); err != nil {
 		return err
 	}

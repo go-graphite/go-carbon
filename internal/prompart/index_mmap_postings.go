@@ -65,6 +65,22 @@ func (m *mappedIndex) validatePostings(ctx context.Context) error {
 }
 
 func (m *mappedIndex) candidates(ctx context.Context, matchers []*labels.Matcher) ([]rowRange, error) {
+	if len(m.pairNames) != 0 {
+		return m.pairCandidates(ctx, matchers)
+	}
+	return m.metricCandidates(ctx, matchers)
+}
+
+func (m *mappedIndex) metricEquality(value string) []byte {
+	n := len(m.metrics) / 8
+	i := sort.Search(n, func(i int) bool { return m.metricName(i) >= value })
+	if i == n || m.metricName(i) != value {
+		return nil
+	}
+	return m.metricPostings(i)
+}
+
+func (m *mappedIndex) metricCandidates(ctx context.Context, matchers []*labels.Matcher) ([]rowRange, error) {
 	all := []rowRange{{0, uint32(m.rowCount())}}
 	metric := metricMatcher(matchers)
 	if metric == nil {
@@ -72,11 +88,10 @@ func (m *mappedIndex) candidates(ctx context.Context, matchers []*labels.Matcher
 	}
 	n := len(m.metrics) / 8
 	if metric.Type == labels.MatchEqual {
-		i := sort.Search(n, func(i int) bool { return m.metricName(i) >= metric.Value })
-		if i == n || m.metricName(i) != metric.Value {
+		data := m.metricEquality(metric.Value)
+		if len(data) == 0 {
 			return nil, nil
 		}
-		data := m.metricPostings(i)
 		out := make([]rowRange, 0, len(data)/rowRangeBytes)
 		for len(data) != 0 {
 			out = append(out, imagePosting(data))
