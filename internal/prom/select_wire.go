@@ -131,6 +131,51 @@ func decodeSelectRequest(b []byte, windows bool) (SelectRequest, error) {
 			case 15:
 				req.EvalEnd = int64(v)
 			}
+		case 17, 18, 22:
+			if typ != protowire.BytesType {
+				return errSelectType
+			}
+			switch n {
+			case 17:
+				req.JoinLabels = append(req.JoinLabels, string(data))
+			case 18:
+				req.JoinKeys = append(req.JoinKeys, string(data))
+			case 22:
+				req.Aggregate.Grouping = append(req.Aggregate.Grouping, string(data))
+			}
+		case 19, 20, 21, 23, 24, 25, 26, 27, 28:
+			if typ != protowire.VarintType {
+				return errSelectType
+			}
+			switch n {
+			case 19:
+				if v > math.MaxUint32 {
+					return errors.New("invalid select join series limit")
+				}
+				req.JoinSeriesLimit = uint32(v)
+			case 20, 23, 28:
+				if v > 1 {
+					return errors.New("invalid select boolean")
+				}
+				switch n {
+				case 20:
+					req.JoinPeer = v == 1
+				case 23:
+					req.Aggregate.Without = v == 1
+				case 28:
+					req.Aggregate.MQEOrder = v == 1
+				}
+			case 21:
+				req.Aggregate.Op = publicprom.AggregateOp(v)
+			case 24:
+				req.Aggregate.Start = int64(v)
+			case 25:
+				req.Aggregate.End = int64(v)
+			case 26:
+				req.Aggregate.Step = int64(v)
+			case 27:
+				req.Aggregate.Lookback = int64(v)
+			}
 		case 8, 11:
 			if typ != protowire.BytesType {
 				return errSelectType

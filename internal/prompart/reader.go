@@ -418,9 +418,20 @@ func (r *Reader) SelectPackedWithLimits(ctx context.Context, req prom.SelectRequ
 }
 
 func (r *Reader) selectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, packFloats bool) ([]prom.SelectSeries, error) {
+	var result []prom.SelectSeries
+	err := r.visitSelect(ctx, req, limits, func(sets []storage.SeriesSet, plan selectPlan, windows *publicprom.ReadWindows) error {
+		var err error
+		result, err = collectSelectRows(ctx, sets, plan.labelsOnly, packFloats, windows)
+		return err
+	})
+	return result, err
+}
+
+// Keep the ordinary Select snapshot and merge order for negotiated readers.
+func (r *Reader) visitSelect(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, visit func([]storage.SeriesSet, selectPlan, *publicprom.ReadWindows) error) error {
 	blocks, plan, err := r.pinSelect(ctx, req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer r.mu.RUnlock()
 
@@ -448,13 +459,13 @@ func (r *Reader) selectWithLimits(ctx context.Context, req prom.SelectRequest, l
 		}
 		rows, err := r.selectBlock(ctx, b.parts, plan, &accounting)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		// Batch ranges are disjoint and ordered within the source block. One
 		// set per source block retains the provenance used for duplicate samples.
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
-	return collectSelectRows(ctx, sets, plan.labelsOnly, packFloats, windows)
+	return visit(sets, plan, windows)
 }
 
 func selectReadWindows(req prom.SelectRequest) *publicprom.ReadWindows {

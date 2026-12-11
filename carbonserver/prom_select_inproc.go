@@ -38,6 +38,8 @@ func (listener *CarbonserverListener) SelectCapabilities() prom.SelectCapabiliti
 		XORChunks:        true,
 		Zstd:             true,
 		ReadWindows:      true,
+		AggregateDemand:  listener.promParts != nil,
+		JoinKeyDemand:    listener.promParts != nil,
 	}
 	if listener.promRangeKey != nil {
 		caps.RangePushdown = true
