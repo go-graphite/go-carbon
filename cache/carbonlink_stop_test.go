@@ -10,9 +10,7 @@ import (
 func TestStopCarbonLink(t *testing.T) {
 	assert := assert.New(t)
 
-	addr, err := net.ResolveTCPAddr("tcp", ":0")
-	assert.NoError(err)
-
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}
 	cache := New()
 
 	for i := 0; i < 10; i++ {

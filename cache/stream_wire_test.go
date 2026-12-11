@@ -25,10 +25,22 @@ import (
 // STREAM_REPLAY_OUTPUT records the complete canonical transcript for cmp, rather
 // than just comparing a checksum or decoding floating point values numerically.
 func TestStreamWireDifferential(t *testing.T) {
-	var transcript []byte
-	// Concentrate a few definitions so the small replay still grows the lazy index.
+	transcriptPath := os.Getenv("STREAM_REPLAY_OUTPUT")
+	connections, burstNames := 4, 64
 	const growthShard = 0
-	growthNames := namesOnShard("stream.replay.growth.", 16, growthShard)
+	var growthNames []string
+	switch {
+	case transcriptPath != "":
+		// Preserve the full trace for comparisons across revisions.
+		connections, burstNames = 140, 4096
+	default:
+		if testing.Short() {
+			burstNames = 24
+		}
+		// Concentrate definitions so the smaller replays still grow the index.
+		growthNames = namesOnShard("stream.replay.growth.", 16, growthShard)
+	}
+	var transcript []byte
 	for _, mode := range []string{"plain", "quota", "tags", "recovery"} {
 		for _, flags := range []byte{0, codec.FlagZstd} {
 			t.Run(fmt.Sprintf("%s/%d", mode, flags), func(t *testing.T) {
@@ -62,22 +74,24 @@ func TestStreamWireDifferential(t *testing.T) {
 							})
 						}
 					}
-					// Exercise capped replacement on a series present in every
-					// epoch. Other shards still exercise lazy index growth.
+					// Exercise replacement at capacity on the two names present in
+					// every epoch. Other shards still exercise lazy index growth.
 					seed := &StreamSeries{name: "unrelated.index.entry", cache: cs[1], hash: 1}
 					ref := weak.Make(seed)
-					sh := cs[1].GetShard("metric")
-					sh.streamSeries = make([]seriesSlot, maxStreamSeriesSlots)
-					for i := range sh.streamSeries {
-						sh.streamSeries[i] = seriesSlot{1, ref}
+					for _, name := range []string{"metric", "other"} {
+						sh := cs[1].GetShard(name)
+						sh.streamSeries = make([]seriesSlot, maxStreamSeriesSlots)
+						for i := range sh.streamSeries {
+							sh.streamSeries[i] = seriesSlot{1, ref}
+						}
+						sh.streamSeriesUsed = len(sh.streamSeries)
+						sh.streamSeriesBytes.Store(int64(maxStreamSeriesSlots) * 16)
 					}
-					sh.streamSeriesBytes.Store(int64(maxStreamSeriesSlots) * 16)
 
-					const connections = 4 // includes two peers that reconnect
 					es, ds := make([]*codec.Encoder, connections), make([]*codec.Decoder, connections)
 					resolved, defined := 0, 0
 					resolve := func(name []byte) any { resolved++; return cs[1].ResolveStreamName(name) }
-					// The replay defines only a few dozen names on each connection.
+					// Each peer defines only a fraction of the generated names.
 					const dictionaryBytes = 1 << 20
 					options := codec.Options{
 						Flags:               flags,
@@ -124,7 +138,6 @@ func TestStreamWireDifferential(t *testing.T) {
 						decode(ds[i], wire)
 					}
 					bits := []uint64{0, 1, 0x8000000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000001234, 0xfff8000000005678, 0x0010000000000000, 0x3ff8000000000000}
-					const burstNames = 64
 					names := []string{"metric", "other"}
 					for i := range burstNames {
 						var name string
@@ -192,7 +205,8 @@ func TestStreamWireDifferential(t *testing.T) {
 							}
 							checkpoint()
 						}
-						if epoch == 0 && mode != "tags" && len(cs[1].data[growthShard].streamSeries) <= len(growthNames) {
+						if epoch == 0 && len(growthNames) != 0 && mode != "tags" &&
+							len(cs[1].data[growthShard].streamSeries) <= len(growthNames) {
 							t.Fatal("wire definitions did not grow the stream-series index")
 						}
 						// Writeout both evicts and replaces items while wire ids remain alive.
@@ -224,7 +238,11 @@ func TestStreamWireDifferential(t *testing.T) {
 						for peer := range es {
 							// Reconnection/handoff state must preserve predictor state and bind
 							// each inherited name exactly once, even without emitting a point.
-							if peer == 0 || peer == connections-1 {
+							reconnect := peer == 0 || peer == connections-1
+							if transcriptPath != "" {
+								reconnect = peer%17 == 0
+							}
+							if reconnect {
 								state, err := ds[peer].Snapshot(nil)
 								if err != nil {
 									t.Fatal(err)
@@ -282,8 +300,8 @@ func TestStreamWireDifferential(t *testing.T) {
 		}
 	}
 	t.Logf("transcript %d bytes sha256 %x", len(transcript), sha256.Sum256(transcript))
-	if path := os.Getenv("STREAM_REPLAY_OUTPUT"); path != "" {
-		if err := os.WriteFile(path, transcript, 0600); err != nil {
+	if transcriptPath != "" {
+		if err := os.WriteFile(transcriptPath, transcript, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
