@@ -211,19 +211,29 @@ func openPartInputWithFrames(root *os.Root, ref blob, magic string, compressed b
 	if !info.Mode().IsRegular() || uint64(info.Size()) != ref.Bytes {
 		return nil, errors.Join(fmt.Errorf("sealed %s length or type mismatch", ref.Name), f.Close())
 	}
+	p, err := newPartInput(f, ref, magic, compressed, onFrame)
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	p.f = f
+	return p, nil
+}
+
+func newPartInput(src io.Reader, ref blob, magic string, compressed bool, onFrame func([]byte, uint32) error) (*partInput, error) {
 	h := sha256.New()
-	read := &io.LimitedReader{R: f, N: int64(ref.Bytes) + 1}
+	read := &io.LimitedReader{R: src, N: int64(ref.Bytes) + 1}
 	var raw io.Reader = io.TeeReader(read, h)
-	p := &partInput{ref: ref, f: f, read: read, hash: h}
+	p := &partInput{ref: ref, read: read, hash: h}
 	if compressed {
 		var header [len(compressedMagic)]byte
 		if _, err := io.ReadFull(raw, header[:]); err != nil || string(header[:]) != compressedMagic {
 			return nil, errors.Join(fmt.Errorf("invalid %s compression header", ref.Name), err, p.close())
 		}
-		p.frames, err = newPartFrameReader(raw)
+		frames, err := newPartFrameReader(raw)
 		if err != nil {
-			return nil, errors.Join(err, p.close())
+			return nil, err
 		}
+		p.frames = frames
 		p.frames.onFrame = onFrame
 		raw = p.frames
 	}
@@ -240,7 +250,10 @@ func (p *partInput) close() error {
 	if p.frames != nil {
 		p.frames.dec.Close()
 	}
-	return p.f.Close()
+	if p.f != nil {
+		return p.f.Close()
+	}
+	return nil
 }
 
 func (p *partInput) finish() error {

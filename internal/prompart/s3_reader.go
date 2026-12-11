@@ -1,0 +1,319 @@
+package prompart
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"math"
+	"net/http"
+	"net/url"
+	"slices"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/go-graphite/go-carbon/internal/s3store"
+	"github.com/go-graphite/go-carbon/internal/v2part"
+)
+
+const (
+	defaultS3ConcurrentGets = 8
+	maxS3ConcurrentGets     = 32
+	defaultS3StartupTimeout = 10 * time.Minute
+	defaultS3RequestTimeout = 30 * time.Second
+)
+
+var (
+	ErrS3Incomplete = errors.New("committed Prometheus S3 object missing")
+	ErrS3Corrupt    = errors.New("invalid committed Prometheus S3 object")
+)
+
+// S3ReadConfig pins one or more immutable sealed block inventories. It exposes
+// only reads. StartupTimeout bounds the entire open and RequestTimeout bounds
+// each GET, including slot admission, SDK retries and reading the response.
+type S3ReadConfig struct {
+	Client         s3store.Config
+	Bucket         string
+	Manifests      map[string]string // Publication shard to manifest SHA-256.
+	ConcurrentGets int
+	StartupTimeout time.Duration
+	RequestTimeout time.Duration
+}
+
+func (c S3ReadConfig) Validate(options ReaderOptions) error {
+	if err := options.Validate(); err != nil {
+		return err
+	}
+	if options.MmapIndexDir != "" || options.UseImportedIndexes || options.IndexReceiptDir != "" ||
+		options.SparseIndexMinAge != 0 || options.RowReadBytes != 0 || options.LabelResidentBytes != 0 {
+		return errors.New("Prometheus S3 inventory does not support local index options")
+	}
+	if c.Bucket == "" || c.Client.Region == "" || len(c.Manifests) == 0 {
+		return errors.New("Prometheus S3 inventory requires a bucket, region and manifest pins")
+	}
+	if c.Client.Endpoint != "" {
+		u, err := url.Parse(c.Client.Endpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+			u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("Prometheus S3 endpoint must be an HTTP(S) URL without credentials, query or fragment")
+		}
+	}
+	if c.ConcurrentGets < 0 || c.ConcurrentGets > maxS3ConcurrentGets {
+		return fmt.Errorf("Prometheus S3 concurrent-gets must be between 0 and %d", maxS3ConcurrentGets)
+	}
+	if c.StartupTimeout < 0 || c.RequestTimeout < 0 {
+		return errors.New("Prometheus S3 timeouts must be non-negative")
+	}
+	for _, shard := range slices.Sorted(maps.Keys(c.Manifests)) {
+		if shard == "" || len(shard) > 160 || len(c.Manifests[shard]) != 2*sha256.Size {
+			return fmt.Errorf("invalid committed manifest pin for shard %q", shard)
+		}
+		var pin v2part.Digest
+		if _, err := hex.Decode(pin[:], []byte(c.Manifests[shard])); err != nil || pin == (v2part.Digest{}) {
+			return fmt.Errorf("invalid committed manifest pin for shard %q", shard)
+		}
+	}
+	return nil
+}
+
+type s3ReadSource struct {
+	client  *s3.Client
+	bucket  string
+	slots   chan struct{}
+	timeout time.Duration
+}
+
+type s3PartData struct {
+	source  *s3ReadSource
+	key     string
+	size    int64
+	digests []v2part.Digest
+}
+
+// OpenS3Reader verifies and pins a snapshot. Only the canonical query indexes
+// and frame locations and digests are retained. Data reads use verified ranges.
+func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) (_ *Reader, err error) {
+	if err := cfg.Validate(options); err != nil {
+		return nil, err
+	}
+	if cfg.ConcurrentGets == 0 {
+		cfg.ConcurrentGets = defaultS3ConcurrentGets
+	}
+	if cfg.StartupTimeout == 0 {
+		cfg.StartupTimeout = defaultS3StartupTimeout
+	}
+	if cfg.RequestTimeout == 0 {
+		cfg.RequestTimeout = defaultS3RequestTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, cfg.StartupTimeout)
+	defer cancel()
+	client, err := s3store.NewClient(cfg.Client)
+	if err != nil {
+		return nil, err
+	}
+	s := s3ReadSource{client: client, bucket: cfg.Bucket, slots: make(chan struct{}, cfg.ConcurrentGets), timeout: cfg.RequestTimeout}
+	r := newReader(options)
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, r.Close())
+		}
+	}()
+	type blockID struct{ tenant, block string }
+	seen := make(map[blockID]struct{}, len(cfg.Manifests))
+	for _, shard := range slices.Sorted(maps.Keys(cfg.Manifests)) {
+		var pin v2part.Digest
+		_, _ = hex.Decode(pin[:], []byte(cfg.Manifests[shard])) // Validated above.
+		m, err := s.readManifest(ctx, shard, pin)
+		if err != nil {
+			return nil, fmt.Errorf("open S3 inventory %q: %w", shard, err)
+		}
+		id := blockID{m.Tenant, m.Block}
+		if _, ok := seen[id]; ok {
+			return nil, fmt.Errorf("%w: duplicate block %q for tenant %q", ErrS3Corrupt, id.block, id.tenant)
+		}
+		seen[id] = struct{}{}
+		block, err := openInventoryParts(ctx, m, func(ctx context.Context, entry inventoryPart) (sealedPart, error) {
+			return s.openPart(ctx, shard, m, entry)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("open S3 inventory %q: %w", shard, err)
+		}
+		r.blocks = append(r.blocks, block)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.sortBlocks()
+	return r, nil
+}
+
+func (s *s3ReadSource) openPart(ctx context.Context, shard string, m importedInventory, entry inventoryPart) (sealedPart, error) {
+	pin, err := entry.digest()
+	if err != nil {
+		return sealedPart{}, err
+	}
+	key := s3ObjectKey(shard, "descriptor", pin)
+	raw, err := s.readPinned(ctx, key, pin, maxDescriptorBytes)
+	if err != nil {
+		return sealedPart{}, err
+	}
+	d, err := readPartDescriptor(bytes.NewReader(raw), pin)
+	if err != nil {
+		return sealedPart{}, fmt.Errorf("%w: parse %q: %w", ErrS3Corrupt, key, err)
+	}
+	size := d.Files[0].Bytes + d.Files[1].Bytes
+	if size > math.MaxUint64-uint64(len(raw)) {
+		return sealedPart{}, fmt.Errorf("%w: sealed part size overflows", ErrS3Corrupt)
+	}
+	if err := validateInventoryDescriptor(m, entry, d, size+uint64(len(raw))); err != nil {
+		return sealedPart{}, fmt.Errorf("%w: %w", ErrS3Corrupt, err)
+	}
+	out, err := s.openIndex(ctx, shard, d)
+	if err != nil {
+		return sealedPart{}, err
+	}
+	if err := s.openData(ctx, shard, &out); err != nil {
+		return sealedPart{}, err
+	}
+	return out, nil
+}
+
+func (s *s3ReadSource) openIndex(ctx context.Context, shard string, d partDescriptor) (_ sealedPart, err error) {
+	ref := d.Files[1]
+	key := s3ObjectKey(shard, "index", ref.SHA256)
+	body, err := s.get(ctx, key, 0, 0, int64(ref.Bytes))
+	if err != nil {
+		return sealedPart{}, err
+	}
+	defer func() { err = closeS3Body(body, err) }()
+	index, err := newPartInput(body, ref, floatIndexMagic, true, nil)
+	if err == nil {
+		defer index.close()
+		p := &partReader{desc: d, index: index, offset: uint64(len(d.dataMagic())), rawBytes: d.DataRawBytes}
+		var part sealedPart
+		part, err = decodeSealedRows(ctx, p, nil, true)
+		if err == nil {
+			return part, nil
+		}
+	}
+	return sealedPart{}, fmt.Errorf("%w: verify %q: %w", ErrS3Corrupt, key, err)
+}
+
+func (s *s3ReadSource) openData(ctx context.Context, shard string, out *sealedPart) (err error) {
+	ref := out.desc.Files[0]
+	remote := &s3PartData{source: s, key: s3ObjectKey(shard, "data", ref.SHA256), size: int64(ref.Bytes)}
+	body, err := s.get(ctx, remote.key, 0, 0, remote.size)
+	if err != nil {
+		return err
+	}
+	defer func() { err = closeS3Body(body, err) }()
+	out.frames, err = scanDataFrames(ctx, body, out.desc, func(frame []byte) error {
+		if len(remote.digests) == 0 {
+			reader, err := newPartFrameReader(bytes.NewReader(frame))
+			if err != nil {
+				return err
+			}
+			defer reader.dec.Close()
+			if err := reader.nextFrame(); err != nil {
+				return err
+			}
+			if !bytes.HasPrefix(reader.raw, []byte(out.desc.dataMagic())) {
+				return errors.New("invalid sealed data header")
+			}
+		}
+		remote.digests = append(remote.digests, sha256.Sum256(frame))
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("%w: verify %q: %w", ErrS3Corrupt, remote.key, err)
+	}
+	out.s3Data = remote
+	return nil
+}
+
+func (p *s3PartData) readFrame(ctx context.Context, id uint64, off, size int64, dst []byte) (_ []byte, err error) {
+	body, err := p.source.get(ctx, p.key, off, size, p.size)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = closeS3Body(body, err) }()
+	if cap(dst) < int(size) {
+		dst = make([]byte, size)
+	}
+	dst = dst[:size]
+	if _, err := io.ReadFull(body, dst); err != nil {
+		return nil, fmt.Errorf("%w: read %q at offset %d: %w", ErrS3Corrupt, p.key, off, err)
+	}
+	var extra [1]byte
+	if _, err := io.ReadFull(body, extra[:]); err != io.EOF {
+		if err == nil {
+			err = errors.New("unexpected trailing frame bytes")
+		}
+		return nil, fmt.Errorf("%w: read %q at offset %d: %w", ErrS3Corrupt, p.key, off, err)
+	}
+	if sha256.Sum256(dst) != p.digests[id] {
+		return nil, fmt.Errorf("%w: frame digest mismatch for %q at offset %d", ErrS3Corrupt, p.key, off)
+	}
+	return dst, nil
+}
+
+func (s *s3ReadSource) get(ctx context.Context, key string, off, size, total int64) (_ *s3ObjectBody, err error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
+	select {
+	case s.slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	input := &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)}
+	wantRange, wantLength := "", total
+	if size > 0 {
+		input.Range = aws.String(fmt.Sprintf("bytes=%d-%d", off, off+size-1))
+		wantRange = fmt.Sprintf("bytes %d-%d/%d", off, off+size-1, total)
+		wantLength = size
+	}
+	out, err := s.client.GetObject(ctx, input, func(o *s3.Options) {
+		// Validate the pinned object or frame ourselves, including endpoints
+		// that report a whole-object checksum on byte-range responses.
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+	})
+	if err != nil {
+		<-s.slots
+		var api smithy.APIError
+		var response *smithyhttp.ResponseError
+		if (errors.As(err, &response) && response.HTTPStatusCode() == http.StatusNotFound) ||
+			(errors.As(err, &api) && (api.ErrorCode() == "NoSuchBucket" || api.ErrorCode() == "NoSuchKey")) {
+			err = errors.Join(ErrS3Incomplete, err)
+		}
+		return nil, fmt.Errorf("GET %q: %w", key, err)
+	}
+	body := &s3ObjectBody{ReadCloser: out.Body, slots: s.slots, cancel: cancel, length: out.ContentLength}
+	if aws.ToString(out.ContentRange) != wantRange || wantLength > 0 && body.length != nil && *body.length != wantLength {
+		return nil, closeS3Body(body, fmt.Errorf("%w: invalid length or Content-Range for %q", ErrS3Corrupt, key))
+	}
+	return body, nil
+}
+
+type s3ObjectBody struct {
+	io.ReadCloser
+	slots  chan struct{}
+	cancel context.CancelFunc
+	length *int64
+}
+
+func closeS3Body(body *s3ObjectBody, err error) error {
+	defer body.cancel()
+	defer func() { <-body.slots }()
+	return errors.Join(err, body.Close())
+}

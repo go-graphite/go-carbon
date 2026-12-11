@@ -19,6 +19,7 @@ type v2Config struct {
 	Enabled                bool               `toml:"enabled"`
 	PromReadOnly           bool               `toml:"prom-read-only"`
 	PromPartsPath          string             `toml:"prom-parts-path"`
+	PromPartsS3            *promPartsS3Config `toml:"prom-parts-s3"`
 	PromMmapIndexDir       string             `toml:"prom-mmap-index-dir"`
 	PromUseImportedIndexes bool               `toml:"prom-use-imported-indexes"`
 	PromSelectWorkers      int                `toml:"prom-select-workers"`
@@ -76,7 +77,7 @@ func validateV2Config(cfg *Config) error {
 	if err := options.Validate(); err != nil {
 		return err
 	}
-	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromQuery == nil && v.PromHistory == nil &&
+	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromPartsS3 == nil && v.PromQuery == nil && v.PromHistory == nil &&
 		v.PromPostingsCacheBytes == 0 && v.PromBlocksCacheBytes == 0 && v.PromMmapIndexDir == "" &&
 		!v.PromUseImportedIndexes && v.PromIndexReceiptDir == "" && options.SparseIndexMinAge == 0 &&
 		options.SelectWorkers == 0 && options.RowReadBytes == 0 && options.LabelResidentBytes == 0 {
@@ -86,7 +87,14 @@ func validateV2Config(cfg *Config) error {
 		return errors.New("v2 requires both enabled and prom-read-only")
 	}
 	hasHistory := v.PromHistory != nil && len(v.PromHistory.Tenants) != 0
-	if (v.PromPartsPath != "" || !hasHistory) && !filepath.IsAbs(v.PromPartsPath) {
+	if s3 := v.PromPartsS3; s3 != nil {
+		if v.PromPartsPath != "" {
+			return errors.New("v2.prom-parts-s3 and v2.prom-parts-path are mutually exclusive")
+		}
+		if err := s3.readerConfig().Validate(options); err != nil {
+			return fmt.Errorf("v2.prom-parts-s3: %w", err)
+		}
+	} else if (v.PromPartsPath != "" || !hasHistory) && !filepath.IsAbs(v.PromPartsPath) {
 		return errors.New("v2.prom-parts-path must be absolute")
 	}
 	if hasHistory {
@@ -134,13 +142,9 @@ func (app *App) startV2PromReadOnly() error {
 		}
 	}
 	ctx := context.Background()
-	var parts *prompart.Reader
-	if config.PromPartsPath != "" {
-		var err error
-		parts, err = prompart.OpenReaderWithOptions(ctx, config.PromPartsPath, config.promReaderOptions())
-		if err != nil {
-			return fmt.Errorf("open sealed Prometheus inventory: %w", err)
-		}
+	parts, err := config.openPromParts(ctx)
+	if err != nil {
+		return fmt.Errorf("open sealed Prometheus inventory: %w", err)
 	}
 	var history *prompart.HistoryReader
 	if h := config.PromHistory; h != nil && len(h.Tenants) != 0 {

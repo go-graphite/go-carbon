@@ -121,7 +121,8 @@ func rawTestRows(rows []prom.SelectSeries) []RawSeries {
 	return out
 }
 
-func TestSelectAcrossDataFrames(t *testing.T) {
+func frameSpanningSource(t *testing.T) string {
+	t.Helper()
 	rng := rand.New(rand.NewPCG(1, 2))
 	series := make([]testSeries, 3)
 	for i, name := range []string{"alpha", "beta", "gamma"} {
@@ -136,7 +137,12 @@ func TestSelectAcrossDataFrames(t *testing.T) {
 		series[i] = row
 	}
 	src := writeSourceBlock(t, blockBounds{0, 6000}, series, nil)
-	report := runBatchFixture(t, src, len(series), DefaultPartBytes)
+	return src
+}
+
+func TestSelectAcrossDataFrames(t *testing.T) {
+	src := frameSpanningSource(t)
+	report := runBatchFixture(t, src, 3, DefaultPartBytes)
 	m := prom.Matcher{Name: prom.NameLabel, Value: "beta", Type: "="}
 	compiled, err := m.Compile()
 	if err != nil {

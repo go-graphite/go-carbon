@@ -15,36 +15,57 @@ import (
 // The sealed stream's frame boundaries allow independent readers to seek
 // without mapping the data file or retaining decoded blocks.
 func verifyDataFrames(ctx context.Context, f *os.File, d partDescriptor) ([]int64, error) {
+	return scanDataFrames(ctx, io.NewSectionReader(f, 0, int64(d.Files[0].Bytes)), d, nil)
+}
+
+func scanDataFrames(ctx context.Context, src io.Reader, d partDescriptor, observe func([]byte) error) ([]int64, error) {
 	ref := d.Files[0]
 	h := sha256.New()
-	in := bufio.NewReaderSize(io.TeeReader(io.NewSectionReader(f, 0, int64(ref.Bytes)), h), partIOBuffer)
+	in := bufio.NewReaderSize(io.TeeReader(io.LimitReader(src, int64(ref.Bytes)+1), h), partIOBuffer)
 	var magic [len(compressedMagic)]byte
 	if _, err := io.ReadFull(in, magic[:]); err != nil || string(magic[:]) != compressedMagic {
 		return nil, errors.New("invalid data compression header")
 	}
 	var frames []int64
-	var buf [maxStoredBlockSize]byte
+	var buf [8 + maxStoredBlockSize]byte
 	at := int64(len(magic))
 	for left := d.DataRawBytes; left != 0; {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		stored, raw, err := readFrameHeader(in)
+		if _, err := io.ReadFull(in, buf[:8]); err != nil {
+			return nil, err
+		}
+		stored, raw, err := decodeFrameHeader(buf[:8])
 		if err != nil {
 			return nil, err
 		}
 		if uint64(raw) != min(left, dataBlockSize) {
 			return nil, errors.New("unexpected sealed data frame size")
 		}
-		if _, err := io.ReadFull(in, buf[:stored]); err != nil {
+		if _, err := io.ReadFull(in, buf[8:8+stored]); err != nil {
 			return nil, err
+		}
+		if observe != nil {
+			if err := observe(buf[:8+stored]); err != nil {
+				return nil, err
+			}
 		}
 		frames = append(frames, at)
 		at += 8 + int64(stored)
 		left -= uint64(raw)
 	}
-	if at != int64(ref.Bytes) || !bytes.Equal(h.Sum(nil), ref.SHA256[:]) {
-		return nil, errors.New("sealed data digest or length mismatch")
+	if at != int64(ref.Bytes) {
+		return nil, errors.New("sealed data length mismatch")
+	}
+	if _, err := in.ReadByte(); err != io.EOF {
+		if err == nil {
+			err = errors.New("unexpected trailing sealed data")
+		}
+		return nil, err
+	}
+	if !bytes.Equal(h.Sum(nil), ref.SHA256[:]) {
+		return nil, errors.New("sealed data digest mismatch")
 	}
 	return frames, nil
 }
@@ -57,6 +78,8 @@ type partFrameCursor struct {
 	cache   *byteCache[blockKey, []byte]
 	reader  *partFrameReader
 	section io.SectionReader
+	remote  bytes.Reader
+	stored  []byte
 	raw     []byte
 	offset  uint64
 	frame   uint64
@@ -152,9 +175,20 @@ func (c *partFrameCursor) loadFrame(frame uint64) error {
 	if frame+1 < uint64(len(c.part.frames)) {
 		end = c.part.frames[frame+1]
 	}
-	c.section = *io.NewSectionReader(c.part.data, begin, end-begin)
+	var input io.Reader = &c.section
+	if remote := c.part.s3Data; remote != nil {
+		var err error
+		c.stored, err = remote.readFrame(c.ctx, frame, begin, end-begin, c.stored)
+		if err != nil {
+			return err
+		}
+		c.remote.Reset(c.stored)
+		input = &c.remote
+	} else {
+		c.section = *io.NewSectionReader(c.part.data, begin, end-begin)
+	}
 	if c.reader == nil {
-		reader, err := newPartFrameReader(&c.section)
+		reader, err := newPartFrameReader(input)
 		if err != nil {
 			return err
 		}

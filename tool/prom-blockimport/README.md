@@ -310,3 +310,51 @@ Unix milliseconds. The source series budget counts matching rows across
 parts or blocks before deduplication. Use `limit` to lower the tenant's
 budget for a request. A census requires a positive tenant source series
 budget and request timeout. A scan that exceeds either returns an error.
+
+## Read a sealed inventory from S3
+
+Publish the files of a completed `import` with a separate writer. Choose a
+publication name, then use `prom-pub-v1/<hex publication name>/` as the
+object key prefix. Hex-encode the UTF-8 bytes of the name. The rest of each
+key is `<kind>/<lowercase hex SHA-256 of the file>`.
+
+| Kind | Exact file to publish |
+| --- | --- |
+| `descriptor` | Each part's `descriptor.json`, using the digest from `block.json` |
+| `index` | Each part's `index.bin`, using the digest from `descriptor.json` |
+| `data` | Each part's `data.part`, using the digest from `descriptor.json` |
+| `manifest` | The unmodified `block.json`, published after its referenced files |
+
+Use the manifest digest from the completed import as the commit pin. Keep
+published objects immutable and allow the daemon to GET objects under the
+publication prefix. Provide `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+and, for session credentials, `AWS_SESSION_TOKEN` in the daemon environment.
+Use `[v2.prom-parts-s3]` as the sealed source in the normal read-only listener
+configuration. Omit `prom-parts-path` and the local index settings.
+
+```toml
+[v2]
+enabled = true
+prom-read-only = true
+
+[v2.prom-parts-s3]
+bucket = "example-metrics"
+region = "us-east-1"
+concurrent-gets = 8
+startup-timeout = "10m"
+request-timeout = "30s"
+
+[v2.prom-parts-s3.manifests]
+example = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+```
+
+Replace the example digest with the import's manifest digest. Add one entry
+per publication. Set `endpoint` to use an S3-compatible service and enable
+`path-style` if that endpoint requires path-style addressing. The reader
+streams and verifies the canonical files before opening the listener. It
+keeps the query index and authenticated frame offsets in memory. Select
+reads fetch verified ranges for frames outside the optional decoded-block
+memory cache. `concurrent-gets` bounds open response bodies across queries.
+`request-timeout` covers admission, retries, and response transfer for each
+GET. `startup-timeout` covers verification of the full inventory. Restart
+the listener after changing the manifest pins.
