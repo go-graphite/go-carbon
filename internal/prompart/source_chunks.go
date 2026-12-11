@@ -263,7 +263,7 @@ func (r *sourceChunkReader) readRunPlan(data []byte, bounds blockBounds, dst *so
 			return fmt.Errorf("overlapping or unordered source chunk %d", meta.Ref)
 		}
 		if plan != nil {
-			if plan.window.includes(meta, dst.deleted) {
+			if plan.includes(meta, dst.deleted) {
 				plan.chunks = append(plan.chunks, plannedSourceChunk{len(dst.chunks), encoding, int(count), payload})
 			}
 		} else if loadChunks {

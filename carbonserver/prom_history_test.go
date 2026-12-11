@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
@@ -12,7 +13,7 @@ import (
 )
 
 func TestPromHistoryMountedTenant(t *testing.T) {
-	listener, scalars, histograms, bucket := newSelectFixtureSources(t)
+	listener, scalars, histograms, bucket := newSelectFixtureSources(t, promwire.QueryLimits{MaxSamples: 4})
 	const historical, unrelated = "example.history", "example.other"
 	baseline := NewCarbonserverListener(nil)
 	baseline.SetPromParts(listener.promParts)
@@ -83,4 +84,70 @@ func TestPromHistoryMountedTenant(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPromHistorySelectWindow(t *testing.T) {
+	source, _, _ := newSelectFixtureBlock(t)
+	const tenant = "example.history"
+	history, err := prompart.OpenHistoryReader(t.Context(), map[string]string{tenant: filepath.Dir(source)})
+	selectMust(t, err)
+	listener := NewCarbonserverListener(nil)
+	listener.SetPromHistory(history)
+	t.Cleanup(func() { selectMust(t, listener.Stop()) })
+	selectMust(t, listener.Listen("127.0.0.1:0"))
+
+	caps := listener.SelectCapabilities()
+	if !caps.ReadWindows || !caps.RangePushdown {
+		t.Fatalf("history listener capabilities: %+v", caps)
+	}
+	req := prom.SelectRequest{
+		Tenant: tenant, Start: 1, End: 100,
+		Matchers: []prom.Matcher{{Name: "__name__", Value: "demo_scalar", Type: "="}},
+	}
+	raw := httptest.NewRecorder()
+	original, limit := listener.SelectInProcess(raw, windowSelectRequest(t.Context(), req, nil))
+	if raw.Code != http.StatusOK || limit != nil || original == nil || len(original.Series) != 1 || len(original.Series[0].Samples) != 3 {
+		t.Fatalf("raw history response: %d %+v %v", raw.Code, original, limit)
+	}
+	row := original.Series[0]
+	req.Mode, req.EvalStart, req.EvalEnd, req.Range, req.Step = prom.SelectWindow, 10, 89, 6, 25
+	req.Func = "last_over_time"
+
+	// Only the first and last samples fall within the requested grid.
+	var want bytes.Buffer
+	samples := []prom.SelectSample{row.Samples[0], row.Samples[2]}
+	selectMust(t, promwire.WriteSelectResponse(t.Context(), &want, []prom.SelectSeries{{Labels: row.Labels, Samples: samples}}))
+	wire := httptest.NewRecorder()
+	listener.InProcessHandler().ServeHTTP(wire, windowSelectRequest(t.Context(), req, nil))
+	if wire.Code != http.StatusOK || !bytes.Equal(wire.Body.Bytes(), want.Bytes()) {
+		t.Fatalf("windowed history response: %d %x, want %x", wire.Code, wire.Body.Bytes(), want.Bytes())
+	}
+
+	headers := http.Header{}
+	headers.Set(prom.SelectSamplesHeader, "packed")
+	local := httptest.NewRecorder()
+	packed, limit := listener.SelectInProcess(local, windowSelectRequest(t.Context(), req, headers))
+	if local.Code != http.StatusOK || limit != nil || packed == nil || len(packed.Series) != 1 || packed.Series[0].Packed == nil {
+		t.Fatalf("packed history response: %d %+v %v", local.Code, packed, limit)
+	}
+	var encoded bytes.Buffer
+	selectMust(t, promwire.WriteSelectResponse(t.Context(), &encoded, packed.Series))
+	if !bytes.Equal(encoded.Bytes(), want.Bytes()) {
+		t.Fatalf("packed history response: %x, want %x", encoded.Bytes(), want.Bytes())
+	}
+
+	headers.Set(prom.SelectAggregateHeader, prom.SelectRangePushdownMode)
+	local = httptest.NewRecorder()
+	pushed, limit := listener.SelectInProcess(local, windowSelectRequest(t.Context(), req, headers))
+	if local.Code != http.StatusOK || limit != nil || pushed == nil || len(pushed.Series) != 1 || pushed.Range == nil {
+		t.Fatalf("pushed history response: %d %+v %v", local.Code, pushed, limit)
+	}
+	checkSelectSamples(t, pushed.Series[0].Samples, []prom.SelectSample{
+		{Timestamp: 10, Value: samples[0].Value},
+		{Timestamp: 85, Value: samples[1].Value},
+	})
+	if pushed.Range.Series != 1 || pushed.Range.Samples != 3 {
+		t.Fatalf("range pushdown source counts: %+v", pushed.Range)
+	}
+	selectMust(t, prom.ValidateSelectRangeResult(t.Context(), req, pushed.Series, *pushed.Range, caps.RangePublicKey))
 }

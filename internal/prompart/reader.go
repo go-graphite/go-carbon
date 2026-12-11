@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -423,6 +424,13 @@ func (r *Reader) selectWithLimits(ctx context.Context, req prom.SelectRequest, l
 	}
 	defer r.mu.RUnlock()
 
+	windows := selectReadWindows(req)
+	// Limited queries account for the full fetch and clip the merged rows.
+	if limits == (prom.QueryLimits{}) {
+		plan.windows = windows
+		windows = nil
+	}
+
 	accounting := queryAccounting{limits: limits}
 	if req.LabelsOnly {
 		// Series discovery accounts for matching series without reading samples.
@@ -446,10 +454,18 @@ func (r *Reader) selectWithLimits(ctx context.Context, req prom.SelectRequest, l
 		// set per source block preserves the tie-breaking across blocks.
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
-	return collectSelectRows(ctx, sets, plan.labelsOnly, packFloats)
+	return collectSelectRows(ctx, sets, plan.labelsOnly, packFloats, windows)
 }
 
-func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, labelsOnly, packFloats bool) ([]prom.SelectSeries, error) {
+func selectReadWindows(req prom.SelectRequest) *publicprom.ReadWindows {
+	windows, ok := req.ReadWindows()
+	if !ok || req.LabelsOnly || windows.Covers(req.Start, req.End) {
+		return nil
+	}
+	return &windows
+}
+
+func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, labelsOnly, packFloats bool, windows *publicprom.ReadWindows) ([]prom.SelectSeries, error) {
 	var out []prom.SelectSeries
 	if labelsOnly {
 		merged := storage.NewMergeSeriesSet(sets, 0, storage.ChainedSeriesMerge)
@@ -465,6 +481,12 @@ func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, labelsOnly
 		return out, nil
 	}
 	err := visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample) error {
+		if windows != nil {
+			points = clipReadWindows(points, *windows)
+			if len(points) == 0 {
+				return nil
+			}
+		}
 		if packFloats {
 			block, err := packSelectFloats(ctx, points)
 			if err != nil {

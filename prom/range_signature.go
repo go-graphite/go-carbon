@@ -1,0 +1,103 @@
+package prom
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"math"
+
+	"github.com/prometheus/prometheus/model/labels"
+)
+
+var ErrSelectRangeSignature = errors.New("invalid select range result signature")
+
+// SignSelectRangeResult binds the checked request, source counts and exact
+// result floats to the key the backend advertises in its capabilities.
+func SignSelectRangeResult(ctx context.Context, req SelectRequest, rows []SelectSeries, result RangeResult, key ed25519.PrivateKey) (string, error) {
+	if len(key) != ed25519.PrivateKeySize {
+		return "", ErrSelectRangeSignature
+	}
+	digest, err := selectRangeDigest(ctx, req, rows, result)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(ed25519.Sign(key, digest)), nil
+}
+
+// ValidateSelectRangeResult verifies a signed result against the request,
+// counts and decoded range rows. Use the key negotiated with that backend.
+func ValidateSelectRangeResult(ctx context.Context, req SelectRequest, rows []SelectSeries, result RangeResult, publicKey string) error {
+	if len(publicKey) != 2*ed25519.PublicKeySize || len(result.Signature) != 2*ed25519.SignatureSize {
+		return ErrSelectRangeSignature
+	}
+	key, keyErr := hex.DecodeString(publicKey)
+	signature, sigErr := hex.DecodeString(result.Signature)
+	if keyErr != nil || sigErr != nil {
+		return ErrSelectRangeSignature
+	}
+	digest, err := selectRangeDigest(ctx, req, rows, result)
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(key, digest, signature) {
+		return ErrSelectRangeSignature
+	}
+	return nil
+}
+
+func selectRangeDigest(ctx context.Context, req SelectRequest, rows []SelectSeries, result RangeResult) ([]byte, error) {
+	w, ok := req.ReadWindows()
+	if !ok || !CanPushSelectRange(req) || result.Series != int64(len(rows)) || result.Samples < result.Series {
+		return nil, ErrSelectRangeSignature
+	}
+	h := sha256.New()
+	h.Write([]byte("carbon-select-range-v1"))
+	var buf [16]byte
+	writeInt := func(v int64) {
+		binary.LittleEndian.PutUint64(buf[:8], uint64(v))
+		h.Write(buf[:8])
+	}
+	request := EncodeSelectRequest(req)
+	writeInt(int64(len(request)))
+	h.Write(request)
+	writeInt(result.Series)
+	writeInt(result.Samples)
+	cells := 0
+	for i, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if row.Packed != nil || len(row.XORChunks) != 0 || len(row.Samples) > maxRangeSteps ||
+			i != 0 && labels.Compare(rows[i-1].Labels, row.Labels) >= 0 {
+			return nil, ErrSelectRangeSignature
+		}
+		cells += 1 + len(row.Samples)
+		if cells > maxRangeCells {
+			return nil, ErrSelectRangeSignature
+		}
+		writeInt(int64(row.Labels.Len()))
+		row.Labels.Range(func(label labels.Label) {
+			writeInt(int64(len(label.Name)))
+			h.Write([]byte(label.Name))
+			writeInt(int64(len(label.Value)))
+			h.Write([]byte(label.Value))
+		})
+		writeInt(int64(len(row.Samples)))
+		var last int64
+		for j, p := range row.Samples {
+			t := p.Timestamp
+			if t < w.start || t > w.end || w.step > 0 && (t-w.start)%w.step != 0 ||
+				j != 0 && t <= last || p.Histogram != nil || p.StartTimestamp != 0 {
+				return nil, ErrSelectRangeSignature
+			}
+			binary.LittleEndian.PutUint64(buf[:8], uint64(t))
+			binary.LittleEndian.PutUint64(buf[8:], math.Float64bits(p.Value))
+			h.Write(buf[:])
+			last = t
+		}
+	}
+	return h.Sum(nil), ctx.Err()
+}

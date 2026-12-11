@@ -42,6 +42,14 @@ type SelectRequest struct {
 	Start, End int64
 	LabelsOnly bool
 	Label      string
+
+	// Mode opts into a windowed Select. With zero Mode the request is a
+	// legacy raw Select. All times and durations are in milliseconds.
+	Mode               uint32
+	Step, Range        int64
+	Lookback           int64
+	EvalStart, EvalEnd int64
+	Func               string
 }
 
 func (r SelectRequest) CompileMatchers() ([]*labels.Matcher, error) {
@@ -77,6 +85,7 @@ type SelectSample struct {
 // valid after the request returns and after the reader closes.
 type SelectResponse struct {
 	Series []SelectSeries
+	Range  *RangeResult
 }
 
 // SelectSampleBlock holds zigzag timestamp deltas (starting from zero) and
@@ -87,22 +96,29 @@ type SelectSampleBlock struct {
 }
 
 const (
-	SelectPath             = "/prom/v1/select"
-	SelectCapabilitiesPath = SelectPath + "/capabilities"
-	SelectChunksHeader     = "X-Prom-Select-Chunks"     // "xor" accepts v5 float chunks.
-	SelectHistogramsHeader = "X-Prom-Select-Histograms" // "1" accepts v3 native histograms.
-	SelectSamplesHeader    = "X-Prom-Select-Samples"    // "packed" accepts local packed floats.
+	SelectPath                  = "/prom/v1/select"
+	SelectCapabilitiesPath      = SelectPath + "/capabilities"
+	SelectChunksHeader          = "X-Prom-Select-Chunks"     // "xor" accepts v5 float chunks.
+	SelectHistogramsHeader      = "X-Prom-Select-Histograms" // "1" accepts v3 native histograms.
+	SelectAggregateHeader       = "X-Prom-Select-Aggregate"
+	SelectAggregateCountsHeader = "X-Prom-Select-Aggregate-Counts"
+	SelectRangePushdownMode     = "3"
+	SelectRangeSignatureHeader  = "X-Prom-Select-Range-Signature"
+	SelectSamplesHeader         = "X-Prom-Select-Samples" // "packed" accepts local packed floats.
 )
 
 // SelectCapabilities describes the optional response representations. An older
 // peer returns 404 for SelectCapabilitiesPath and supports ordinary v1 Select.
 // Local-only capabilities are omitted from the HTTP representation.
 type SelectCapabilities struct {
-	InProcess        bool `json:"-"`
-	PackedFloats     bool `json:"-"`
-	NativeHistograms bool `json:"native_histograms"`
-	XORChunks        bool `json:"xor_chunks"`
-	Zstd             bool `json:"zstd"`
+	InProcess        bool   `json:"-"`
+	PackedFloats     bool   `json:"-"`
+	NativeHistograms bool   `json:"native_histograms"`
+	XORChunks        bool   `json:"xor_chunks"`
+	Zstd             bool   `json:"zstd"`
+	ReadWindows      bool   `json:"read_windows"`
+	RangePushdown    bool   `json:"range_pushdown"`
+	RangePublicKey   string `json:"range_public_key,omitempty"` // Hex-encoded Ed25519 public key.
 }
 
 // LimitError is the v1 Select protocol's HTTP 400 diagnostic.

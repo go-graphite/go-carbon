@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/go-graphite/go-carbon/prom"
+
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
@@ -49,8 +51,14 @@ type plannedSourceChunk struct {
 }
 
 type sourceChunkPlan struct {
-	window sourceWindow
-	chunks []plannedSourceChunk
+	window  sourceWindow
+	windows *prom.ReadWindows
+	chunks  []plannedSourceChunk
+}
+
+func (p *sourceChunkPlan) includes(chunk chunks.Meta, deleted tombstones.Intervals) bool {
+	return p.window.includes(chunk, deleted) &&
+		(p.windows == nil || p.windows.Overlaps(chunk.MinTime, chunk.MaxTime))
 }
 
 // load materializes only the live chunks after the metadata-based limits
