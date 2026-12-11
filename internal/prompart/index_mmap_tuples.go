@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
@@ -29,21 +30,25 @@ func (m *mappedIndex) labelOffset(tuple []byte, name string) int {
 	})
 }
 
-func (m *mappedIndex) validTuple(tuple []byte) bool {
+func (m *mappedIndex) validateTuple(tuple []byte) (uint64, bool) {
+	var count uint64
 	end := uint32(len(m.symbolEnds) / 4)
 	var previous string
 	for ; len(tuple) != 0; tuple = tuple[8:] {
 		id, value := imageOrder.Uint32(tuple), imageOrder.Uint32(tuple[4:])
 		if id >= end || value >= end {
-			return false
+			return 0, false
 		}
 		name := m.symbol(id)
 		if name <= previous {
-			return false
+			return 0, false
+		}
+		if len(m.pairNames) != 0 && name != prom.NameLabel && m.symbol(value) != "" {
+			count++
 		}
 		previous = name
 	}
-	return true
+	return count, true
 }
 
 func (m *mappedIndex) compareTuples(a, b []byte) int {
