@@ -451,7 +451,7 @@ func (r *Reader) selectWithLimits(ctx context.Context, req prom.SelectRequest, l
 			return nil, err
 		}
 		// Batch ranges are disjoint and ordered within the source block. One
-		// set per source block preserves the tie-breaking across blocks.
+		// set per source block retains the provenance used for duplicate samples.
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
 	return collectSelectRows(ctx, sets, plan.labelsOnly, packFloats, windows)

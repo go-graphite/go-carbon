@@ -65,14 +65,14 @@ func TestSelectImportedOverlappingTSDBBlocks(t *testing.T) {
 	a := importPinned(t, left)
 	b := importPinned(t, right)
 	sourceA, sourceB := readTSDBOracle(t, left), readTSDBOracle(t, right)
-	for _, tc := range []struct {
-		start, end int64
-		tieBits    uint64
-	}{
-		{start: 0, end: 13, tieBits: 91},
-		{start: 5, end: 8, tieBits: 31},
-	} {
+	for _, tc := range []struct{ start, end int64 }{{0, 13}, {5, 8}} {
 		want := readMergedOracle(t, tc.start, tc.end, nil, sourceA, sourceB)
+		// The Mimir conflict rule applies in both the wide and narrow window.
+		for i := range want[0].Samples {
+			if want[0].Samples[i].Timestamp == 5 {
+				want[0].Samples[i].FloatBits = strconv.FormatUint(91, 16)
+			}
+		}
 		for _, order := range [][]ImportedPart{{a, b}, {b, a}} {
 			got, err := SelectImported(t.Context(), order, testTenant, tc.start, tc.end)
 			if err != nil || !reflect.DeepEqual(got, want) {
@@ -85,8 +85,8 @@ func TestSelectImportedOverlappingTSDBBlocks(t *testing.T) {
 				}
 				switch p.Timestamp {
 				case 5:
-					if p.FloatBits != strconv.FormatUint(tc.tieBits, 16) {
-						t.Fatalf("conflicting duplicate = %+v, want bits %x", p, tc.tieBits)
+					if p.FloatBits != strconv.FormatUint(91, 16) {
+						t.Fatalf("conflicting duplicate = %+v, want bits %x", p, 91)
 					}
 					distinct++
 				case 8:

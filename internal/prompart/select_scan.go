@@ -5,11 +5,9 @@ import (
 	"context"
 	"errors"
 	"io"
-	"slices"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/tsdb/chunkenc"
 )
 
 func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *readCaches, accounting *queryAccounting, rows []storage.Series) ([]storage.Series, error) {
@@ -81,13 +79,7 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		if err := accounting.addSamples(int64(len(points))); err != nil {
 			return err
 		}
-		selected := importedSamples(slices.Clone(points))
-		rows = append(rows, &storage.SeriesEntry{
-			Lset: key,
-			SampleIteratorFn: func(chunkenc.Iterator) chunkenc.Iterator {
-				return storage.NewListSeriesIterator(selected)
-			},
-		})
+		rows = append(rows, newHistoricalSeries(key, points, sealed.chunks))
 		return nil
 	})
 	if err != nil {
