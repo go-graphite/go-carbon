@@ -51,6 +51,10 @@ type SelectRequest struct {
 	EvalStart, EvalEnd int64
 	Func               string
 
+	// RangeRateInfo lets the caller place possible-non-counter annotations.
+	// Use it only with a rate or increase offer and an explicit name matcher.
+	RangeRateInfo bool
+
 	// Aggregate and join hints are optional. A response acknowledges only
 	// the operation it applied.
 	Aggregate       AggregateRequest
@@ -123,6 +127,9 @@ const (
 	SelectSourceSeriesCapability   = "source-series"
 	SelectRangePushdownCapability  = "range-pushdown"
 	SelectRangeGroupsCapability    = "range-groups"
+	SelectRangeRateInfoCapability  = "range-rate-info"
+	SelectRangePublicKeyHeader     = "X-Prom-Select-Range-Public-Key"
+	SelectRangeRateInfoHeader      = "X-Prom-Select-Range-Rate-Info"
 	SelectJoinPeerHeader           = "X-Prom-Join-Peer"
 	SelectJoinMatchedHeader        = "X-Prom-Join-Matched-Tuples"
 	SelectJoinSkippedHeader        = "X-Prom-Join-Skipped-Series"
@@ -144,6 +151,7 @@ type SelectCapabilities struct {
 	ReadWindows      bool   `json:"read_windows"`
 	RangePushdown    bool   `json:"range_pushdown"`
 	RangeGroups      bool   `json:"range_groups"`
+	RangeRateInfo    bool   `json:"range_rate_info,omitempty"`
 	RangePublicKey   string `json:"range_public_key,omitempty"` // Hex-encoded Ed25519 public key.
 }
 

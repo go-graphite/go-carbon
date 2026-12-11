@@ -288,9 +288,10 @@ func (q *expireCache) getQueryItem(k string, size uint64, expire int32, versions
 }
 
 type CarbonserverListener struct {
-	indexStopOnce   sync.Once
-	indexPaused     atomic.Bool
-	startupScanGate <-chan struct{}
+	indexStopOnce      sync.Once
+	indexPaused        atomic.Bool
+	startupScanGate    <-chan struct{}
+	promRangePublicKey string
 	grpcv2.UnimplementedCarbonV2Server
 	helper.Stoppable
 	cacheGet          func(key string) []points.Point

@@ -15,6 +15,7 @@ import (
 type RangeResult struct {
 	Series, Samples int64
 	Signature       string
+	RateInfoNames   []string // Sorted distinct names with at least one evaluated float point.
 }
 
 // CanPushSelectRange reports whether the function and grid are eligible.
@@ -42,7 +43,7 @@ func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 	if !ok || len(raw) > maxRangeCells {
 		return nil, nil, nil
 	}
-	eval := newRangeEvaluator(w, req.Func)
+	eval := rangeEvaluator{windows: w, fn: req.Func, simple: rangeFunction(req.Func), rateInfo: req.RangeRateInfo}
 	var counts RangeResult
 	var group *rangeGroups
 	if spec := req.Aggregate; spec.Op != AggregateNone {
@@ -66,7 +67,8 @@ func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 
 	var out []SelectSeries
 	var scratch []SelectSample
-	var cells int
+	var cells, infoBytes int
+	var infoNames map[string]struct{}
 	for i, row := range raw {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -78,6 +80,23 @@ func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 		scratch, ok = eval.add(ctx, row.Labels, row.Samples, scratch[:0])
 		if !ok {
 			return nil, nil, ctx.Err()
+		}
+		if req.RangeRateInfo && len(scratch) != 0 {
+			name := row.Labels.Get(labels.MetricName)
+			if name == "" {
+				return nil, nil, nil
+			}
+			if _, seen := infoNames[name]; !seen && counterNeedsAnnotation(name) {
+				infoBytes += rangeInfoNameSize(name)
+				if infoBytes > maxRangeInfoBytes {
+					return nil, nil, nil
+				}
+				if infoNames == nil {
+					infoNames = make(map[string]struct{})
+				}
+				infoNames[name] = struct{}{}
+				counts.RateInfoNames = append(counts.RateInfoNames, name)
+			}
 		}
 		counts.Series++
 		counts.Samples += int64(len(row.Samples))
@@ -103,6 +122,7 @@ func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	slices.Sort(counts.RateInfoNames)
 	return out, &counts, nil
 }
 

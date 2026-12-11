@@ -126,7 +126,7 @@ func TestPromSelectDemandJoinAndHistory(t *testing.T) {
 	typed := httptest.NewRecorder()
 	out, limit := listener.SelectInProcess(typed, windowSelectRequest(t.Context(), legacy, headers))
 	if typed.Code != http.StatusOK || limit != nil || out == nil || !out.Join.Peer ||
-		typed.Header().Get(prom.SelectDemandCapabilitiesHeader) != "source-series, range-pushdown, range-groups" ||
+		typed.Header().Get(prom.SelectDemandCapabilitiesHeader) != "source-series, range-pushdown, range-groups, range-rate-info" ||
 		typed.Header().Get(prom.SelectJoinPeerHeader) != "1" || len(out.Series) != 1 || len(out.Series[0].Samples) != 3 {
 		t.Fatalf("typed peer: %d %v %+v %v", typed.Code, typed.Header(), out, limit)
 	}

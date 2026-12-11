@@ -159,7 +159,9 @@ func TestPromHistorySelectWindow(t *testing.T) {
 	selectMust(t, promwire.WriteSelectResponse(t.Context(), &rawWire, original.Series))
 	if wire.Code != http.StatusOK || wire.Header().Get(prom.SelectAggregateHeader) != "" ||
 		wire.Header().Get(prom.SelectRangeSignatureHeader) != "" ||
-		wire.Header().Get(prom.SelectDemandCapabilitiesHeader) != "range-pushdown" ||
+		wire.Header().Get(prom.SelectDemandCapabilitiesHeader) != "range-pushdown, range-rate-info" ||
+		wire.Header().Get(prom.SelectRangePublicKeyHeader) != caps.RangePublicKey ||
+		wire.Header().Get(prom.SelectRangeRateInfoHeader) != "" ||
 		!bytes.Equal(wire.Body.Bytes(), rawWire.Bytes()) {
 		t.Fatalf("history grouped decline: %d %v %x, want %x", wire.Code, wire.Header(), wire.Body.Bytes(), rawWire.Bytes())
 	}

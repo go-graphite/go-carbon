@@ -26,7 +26,7 @@ func TestPromSelectRangeGroupsWire(t *testing.T) {
 	raw := httptest.NewRecorder()
 	listener.InProcessHandler().ServeHTTP(raw, selectFixtureRequest(t.Context(), "demo_scalar"))
 	if raw.Code != http.StatusOK ||
-		raw.Header().Get(prom.SelectDemandCapabilitiesHeader) != "range-pushdown, range-groups" ||
+		raw.Header().Get(prom.SelectDemandCapabilitiesHeader) != "range-pushdown, range-groups, range-rate-info" ||
 		raw.Header().Get(prom.SelectAggregateHeader) != "" {
 		t.Fatalf("ordinary select %d %v", raw.Code, raw.Header())
 	}
@@ -153,4 +153,38 @@ func TestPromSelectRangeOffersDecline(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPromSelectRangeRateInfoWire(t *testing.T) {
+	listener, _, _ := newSelectFixtureWithLimits(t, promwire.QueryLimits{})
+	req := prom.SelectRequest{Tenant: selectFixtureTenant, Start: 1, End: 100, Mode: prom.SelectWindow,
+		EvalStart: 90, EvalEnd: 90, Range: 100, Func: "rate",
+		Matchers:  []prom.Matcher{{Name: "__name__", Value: "demo_scalar", Type: "="}},
+		Aggregate: prom.AggregateRequest{Op: prom.AggregateMax, Start: 90, End: 90, Lookback: 5},
+	}
+	headers := http.Header{}
+	headers.Set(prom.SelectAggregateHeader, prom.SelectRangePushdownMode)
+
+	raw := httptest.NewRecorder()
+	listener.InProcessHandler().ServeHTTP(raw, selectFixtureRequest(t.Context(), "demo_scalar"))
+	declined := httptest.NewRecorder()
+	listener.InProcessHandler().ServeHTTP(declined, windowSelectRequest(t.Context(), req, headers))
+	if declined.Code != raw.Code || !bytes.Equal(declined.Body.Bytes(), raw.Body.Bytes()) ||
+		declined.Header().Get(prom.SelectAggregateHeader) != "" ||
+		declined.Header().Get(prom.SelectRangeRateInfoHeader) != "" {
+		t.Fatalf("unexpected unhinted response: %d %v", declined.Code, declined.Header())
+	}
+	publicKey := listener.SelectCapabilities().RangePublicKey
+	if raw.Header().Get(prom.SelectRangePublicKeyHeader) != publicKey || len(publicKey) != 64 {
+		t.Fatalf("ordinary response did not advertise the range key: %v", raw.Header())
+	}
+	req.RangeRateInfo = true
+	w := httptest.NewRecorder()
+	typed, limit := listener.SelectInProcess(w, windowSelectRequest(t.Context(), req, headers))
+	if w.Code != http.StatusOK || limit != nil || typed == nil || typed.Range == nil ||
+		!slices.Equal(typed.Range.RateInfoNames, []string{"demo_scalar"}) ||
+		w.Header().Get(prom.SelectRangeRateInfoHeader) != "ZGVtb19zY2FsYXI" {
+		t.Fatalf("hinted response: %d %v %+v %v", w.Code, w.Header(), typed, limit)
+	}
+	selectMust(t, prom.ValidateSelectRangeResult(t.Context(), req, typed.Series, *typed.Range, publicKey))
 }

@@ -63,5 +63,8 @@ func EncodeSelectRequest(r SelectRequest) []byte {
 			b = integer(b, 28, 1)
 		}
 	}
+	if r.RangeRateInfo {
+		b = integer(b, 29, 1)
+	}
 	return b
 }
