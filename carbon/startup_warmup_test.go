@@ -89,7 +89,7 @@ func TestIndexWarmupOverlapsRestoreWithoutOpeningReceivers(t *testing.T) {
 		t.Fatalf("startup returned while the dump was open: %v", err)
 	default:
 	}
-	if strings.Contains(zapwriter.TestString(), `"message":"restore finished"`) {
+	if strings.Contains(zapwriter.TestString(), " restore finished ") {
 		t.Fatal("index warmup waited for dump loading to finish")
 	}
 	for _, addr := range []string{cfg.Tcp.Listen, cfg.Carbonserver.Listen} {
@@ -118,8 +118,11 @@ func TestIndexWarmupOverlapsRestoreWithoutOpeningReceivers(t *testing.T) {
 		t.Fatal("receivers started before restore drained")
 	}
 	logs := zapwriter.TestString()
-	if strings.Index(logs, "file list updated") > strings.Index(logs, "dump restored, starting receivers") {
-		t.Fatal("index load was serialized after restore")
+	indexReady := strings.Index(logs, "file list updated")
+	restoreDone := strings.Index(logs, " restore finished ")
+	receiversStarting := strings.Index(logs, "dump restored, starting receivers")
+	if indexReady < 0 || restoreDone < indexReady || receiversStarting < restoreDone {
+		t.Fatal("expected index warmup, restore, then listeners", logs)
 	}
 	deadline = time.Now().Add(5 * time.Second)
 	for !app.Carbonserver.MetricExists("restore.two") {

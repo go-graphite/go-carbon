@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/helper/qa"
@@ -60,7 +61,8 @@ func TestRestoreStartupOrdering(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			qa.Root(t, func(root string) {
+			synctest.Test(t, func(t *testing.T) {
+				root := t.TempDir()
 				app := New(testConfig(t, root))
 				assert.NoError(t, app.ParseConfig())
 

@@ -406,8 +406,10 @@ func testEarlyCheckpointOpenFallsBackOnCorruptIndex(t *testing.T, gated bool) {
 	}
 	defer zapwriter.Test()()
 	path, cfg := pendingCheckpointConfig(t)
+	cfg.Carbonserver.ScanFrequency = &Duration{time.Hour}
 	if gated {
 		cfg.Whisper.StorageBackend, cfg.Whisper.StoreDir = "pebble-chunk", t.TempDir()
+		cfg.Whisper.StoreSyncInterval = &Duration{10 * time.Millisecond}
 		cfg.Whisper.StoreMirrorFiles = true
 		cfg.Whisper.StoreEncoding = "exact"
 		cfg.Whisper.StoreMetadataCacheSize = 4 << 20
@@ -421,12 +423,13 @@ func testEarlyCheckpointOpenFallsBackOnCorruptIndex(t *testing.T, gated bool) {
 	stamp := time.Now().Unix() - 60
 	first.Cache.Add(points.OnePoint("existing.metric", 1, stamp))
 	deadline := time.Now().Add(5 * time.Second)
-	for !first.Cache.IsEmpty() || !first.Carbonserver.HasMappedIndex() {
+	for !first.Cache.IsEmpty() {
 		if time.Now().After(deadline) {
-			t.Fatal("first live snapshot did not complete", zapwriter.TestString())
+			t.Fatal("fixture writes did not persist", zapwriter.TestString())
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
+	awaitHandoffSnapshot(t, first)
 	first.Lock()
 	first.Persister.Stop()
 	first.Persister = nil
@@ -464,6 +467,7 @@ func testEarlyCheckpointOpenFallsBackOnCorruptIndex(t *testing.T, gated bool) {
 		// restored dump points still pass through the durable input log.
 		cfg.InputLog.Enabled, cfg.InputLog.Path = true, filepath.Join(t.TempDir(), "input-log")
 		cfg.InputLog.SegmentSize = 16 << 20
+		cfg.InputLog.SyncInterval = Duration{10 * time.Millisecond}
 		cfg.Cache.WriteoutMinPoints = 1
 		cfg.Cache.WriteoutMaxDelay = Duration{time.Hour}
 		cfg.Cache.WriteoutRestoreSpread, cfg.Cache.WriteoutStartupSpread = true, true
@@ -472,7 +476,8 @@ func testEarlyCheckpointOpenFallsBackOnCorruptIndex(t *testing.T, gated bool) {
 	}
 	next := New(path)
 	next.Config = cfg
-	cfg.Whisper.MaxUpdatesPerSecond = 1 // keep restored points in the cache
+	// The ordered fallback drains restored points before Start returns.
+	cfg.Whisper.MaxUpdatesPerSecond = 0
 	if err := next.Start(); err != nil {
 		t.Fatal(err)
 	}
