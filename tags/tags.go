@@ -28,7 +28,7 @@ type Tags struct {
 	qErr          error // queue initialization error
 	logger        *zap.Logger
 	options       *Options
-	updateCounter uint64
+	updateCounter atomic.Uint64
 }
 
 func New(options *Options) *Tags {
@@ -86,7 +86,7 @@ func (t *Tags) Add(value string, now bool) {
 		t.logger.Error("queue database not initialized", zap.Error(t.qErr))
 		return
 	}
-	if now || (atomic.AddUint64(&t.updateCounter, 1)%t.options.TagDBUpdateInterval == 0) {
+	if now || (t.updateCounter.Add(1)%t.options.TagDBUpdateInterval == 0) {
 		t.q.Add(value)
 	}
 }

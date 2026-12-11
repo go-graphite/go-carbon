@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/storage"
 
 	"github.com/go-graphite/go-carbon/helper/qa"
 )
@@ -54,4 +56,30 @@ func TestQueueLag(t *testing.T) {
 		assert.True(q.Lag() < time.Second)
 		close(exit)
 	})
+}
+
+func TestAddRespectsUpdateInterval(t *testing.T) {
+	db, err := leveldb.Open(storage.NewMemStorage(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tags := &Tags{q: &Queue{db: db}, options: &Options{TagDBUpdateInterval: 2}}
+	tags.Add("skipped;key=value", false)
+	tags.Add("sampled;key=value", false)
+	tags.Add("immediate;key=value", true)
+
+	got := make(map[string]bool)
+	iter := db.NewIterator(nil, nil)
+	defer iter.Release()
+	for iter.Next() {
+		got[string(iter.Key()[8:])] = true
+	}
+	if err := iter.Error(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || !got["sampled;key=value"] || !got["immediate;key=value"] {
+		t.Fatalf("queued series = %v", got)
+	}
 }

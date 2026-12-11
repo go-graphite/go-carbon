@@ -116,9 +116,16 @@ type pass struct {
 	done    map[uint64]struct{}
 	doneMu  sync.Mutex
 	report  Report
-	lastErr sync.Map // name -> Failure
-	noSum   sync.Map // source -> true when it cannot serve sum-v1 digests
-	limit   *gate
+	// Workers update these counters. Report is populated after they finish.
+	doneCount atomic.Int64
+	pulled    atomic.Int64
+	identical atomic.Int64
+	absent    atomic.Int64
+	retried   atomic.Int64
+	pullBytes atomic.Int64
+	lastErr   sync.Map // name -> Failure
+	noSum     sync.Map // source -> true when it cannot serve sum-v1 digests
+	limit     *gate
 }
 
 // Run executes or resumes the pass. It returns an error only for
@@ -173,6 +180,12 @@ func Run(ctx context.Context, o Options) (*Report, error) {
 		p.logf("merge_retry_pass names=%d", len(retry))
 		p.run(ctx, retry, 1)
 	}
+	p.report.Done = p.doneCount.Load()
+	p.report.Pulled = p.pulled.Load()
+	p.report.Identical = p.identical.Load()
+	p.report.Absent = p.absent.Load()
+	p.report.Retried = p.retried.Load()
+	p.report.PullBytes = p.pullBytes.Load()
 	if ctx.Err() != nil {
 		return &p.report, ctx.Err()
 	}
@@ -252,7 +265,7 @@ func (p *pass) run(ctx context.Context, entries []entry, batch int) {
 				return
 			case <-ticker.C:
 			}
-			p.logf("merge_progress done=%d pulled=%d identical=%d retried=%d streams=%d", atomic.LoadInt64(&p.report.Done), atomic.LoadInt64(&p.report.Pulled), atomic.LoadInt64(&p.report.Identical), atomic.LoadInt64(&p.report.Retried), p.limit.size())
+			p.logf("merge_progress done=%d pulled=%d identical=%d retried=%d streams=%d", p.doneCount.Load(), p.pulled.Load(), p.identical.Load(), p.retried.Load(), p.limit.size())
 		}
 	}()
 	for start := 0; start < len(entries) && ctx.Err() == nil; start += batch {
@@ -337,7 +350,7 @@ func (p *pass) batch(ctx context.Context, work []entry) {
 		}
 	}
 	p.doneMu.Unlock()
-	total := atomic.AddInt64(&p.report.Done, n)
+	total := p.doneCount.Add(n)
 	if p.o.afterBatch != nil {
 		p.o.afterBatch(total)
 	}
@@ -606,7 +619,7 @@ func (p *pass) retry(ctx context.Context, attempts int, fn func() error) error {
 		} else if tries++; tries >= attempts {
 			return err
 		}
-		atomic.AddInt64(&p.report.Retried, 1)
+		p.retried.Add(1)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -659,12 +672,12 @@ func (p *pass) pull(ctx context.Context, source string, names []string) map[stri
 		header, err := p.do(ctx, http.MethodPost, p.o.To+"/v1/transfer/pull", map[string]any{"Source": source, "Names": part, "MaxBytes": p.o.MaxBytes}, nil)
 		if err == nil {
 			n, _ := strconv.ParseInt(header.Get("X-Transfer-Bytes"), 10, 64)
-			atomic.AddInt64(&p.report.PullBytes, n)
-			atomic.AddInt64(&p.report.Pulled, int64(len(part)))
+			p.pullBytes.Add(n)
+			p.pulled.Add(int64(len(part)))
 			return nil
 		}
 		if len(part) == 1 && statusOf(err) == 404 {
-			atomic.AddInt64(&p.report.Absent, 1)
+			p.absent.Add(1)
 			return nil
 		}
 		return err
@@ -773,9 +786,9 @@ func (p *pass) differing(ctx context.Context, source string, names []string) ([]
 		for _, name := range part {
 			switch compare(src[name], dst[name]) {
 			case "absent":
-				atomic.AddInt64(&p.report.Absent, 1)
+				p.absent.Add(1)
 			case "equal":
-				atomic.AddInt64(&p.report.Identical, 1)
+				p.identical.Add(1)
 			default:
 				need = append(need, name)
 			}

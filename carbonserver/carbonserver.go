@@ -1332,8 +1332,8 @@ func (listener *CarbonserverListener) statKnownMetrics(knownMetricsStatTicker <-
 	atomic.StoreUint64(&listener.metrics.TrieNodes, uint64(count))
 	atomic.StoreUint64(&listener.metrics.TrieFiles, uint64(files))
 	atomic.StoreUint64(&listener.metrics.TrieDirs, uint64(dirs))
-	atomic.StoreUint64(&listener.metrics.ThrottledCreates, fidx.trieIdx.throttledCreates) // throttled per minute
-	atomic.AddUint64(&fidx.trieIdx.throttledCreates, -fidx.trieIdx.throttledCreates)
+	atomic.StoreUint64(&listener.metrics.ThrottledCreates, fidx.trieIdx.throttledCreates.Load()) // throttled per minute
+	fidx.trieIdx.throttledCreates.Add(-fidx.trieIdx.throttledCreates.Load())
 	atomic.StoreUint64(&listener.metrics.MaxCreatesPerSecond, uint64(listener.maxCreatesPerSecond))
 	// set using the indexed files, instead of returning on-disk files.
 	//
@@ -1390,8 +1390,8 @@ func (listener *CarbonserverListener) refreshIndexQuotaAndUsageLocked(fidx *file
 
 	quotaTime := uint64(time.Since(quotaStart))
 	atomic.StoreUint64(&listener.metrics.QuotaApplyTimeNs, quotaTime)
-	atomic.StoreUint64(&listener.metrics.ThrottledCreates, fidx.trieIdx.throttledCreates) // throttled per minute
-	atomic.AddUint64(&fidx.trieIdx.throttledCreates, -fidx.trieIdx.throttledCreates)
+	atomic.StoreUint64(&listener.metrics.ThrottledCreates, fidx.trieIdx.throttledCreates.Load()) // throttled per minute
+	fidx.trieIdx.throttledCreates.Add(-fidx.trieIdx.throttledCreates.Load())
 	atomic.StoreUint64(&listener.metrics.MaxCreatesPerSecond, uint64(listener.maxCreatesPerSecond))
 
 	usageStart := time.Now()

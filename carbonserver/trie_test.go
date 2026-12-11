@@ -1185,14 +1185,14 @@ func TestTrieCreateThrottle(t *testing.T) {
 		for _, m := range input1 {
 			insertAndThrottle(tindex, m, false)
 		}
-		if tindex.throttledCreates > 0 {
-			t.Errorf("throttledCreates metrics counter is %d, wants %d", tindex.throttledCreates, 0)
+		if tindex.throttledCreates.Load() > 0 {
+			t.Errorf("throttledCreates metrics counter is %d, wants %d", tindex.throttledCreates.Load(), 0)
 		}
 		for _, m := range input2 {
 			insertAndThrottle(tindex, m, true)
 		}
-		if tindex.throttledCreates != uint64(len(input2)) {
-			t.Errorf("throttledCreates metrics counter is %d, wants %d", tindex.throttledCreates, len(input2))
+		if tindex.throttledCreates.Load() != uint64(len(input2)) {
+			t.Errorf("throttledCreates metrics counter is %d, wants %d", tindex.throttledCreates.Load(), len(input2))
 		}
 		time.Sleep(time.Second)
 		synctest.Wait()
@@ -1222,8 +1222,8 @@ func TestTrieCreateThrottle(t *testing.T) {
 		for _, m := range input3 {
 			insertAndThrottle(tindexNoThrottling, m, false)
 		}
-		if tindexNoThrottling.throttledCreates != 0 {
-			t.Errorf("throttledCreates metrics counter is %d, wants %d", tindex.throttledCreates, 0)
+		if tindexNoThrottling.throttledCreates.Load() != 0 {
+			t.Errorf("throttledCreates metrics counter is %d, wants %d", tindex.throttledCreates.Load(), 0)
 		}
 
 	})

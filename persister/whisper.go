@@ -163,8 +163,8 @@ type Whisper struct {
 			schema              uint32
 			xff                 uint32
 			aggregationMethod   uint32
-			physicalSizeChanges int64
-			logicalSizeChanges  int64
+			physicalSizeChanges atomic.Int64
+			logicalSizeChanges  atomic.Int64
 		}
 	}
 	prometheus whisperPrometheus
@@ -1035,12 +1035,12 @@ func (p *Whisper) Stat(send helper.StatCallback) {
 		atomic.AddUint32(&stat.aggregationMethod, -aggregationMethod)
 		send("onlineMigration.aggregationMethod", float64(aggregationMethod))
 
-		physicalSizeChanges := atomic.LoadInt64(&stat.physicalSizeChanges)
-		atomic.AddInt64(&stat.physicalSizeChanges, -physicalSizeChanges)
+		physicalSizeChanges := stat.physicalSizeChanges.Load()
+		stat.physicalSizeChanges.Add(-physicalSizeChanges)
 		send("onlineMigration.physicalSizeChanges", float64(physicalSizeChanges))
 
-		logicalSizeChanges := atomic.LoadInt64(&stat.logicalSizeChanges)
-		atomic.AddInt64(&stat.logicalSizeChanges, -logicalSizeChanges)
+		logicalSizeChanges := stat.logicalSizeChanges.Load()
+		stat.logicalSizeChanges.Add(-logicalSizeChanges)
 		send("onlineMigration.logicalSizeChanges", float64(logicalSizeChanges))
 	}
 
@@ -1251,8 +1251,8 @@ func (p *Whisper) checkAndUpdateSchemaAndAggregation(w *whisper.Whisper, metric 
 			physicalSizeNew = stat.Blocks * 512
 		}
 
-		atomic.AddInt64(&p.onlineMigration.stat.logicalSizeChanges, virtualSizeNew-virtualSize)
-		atomic.AddInt64(&p.onlineMigration.stat.physicalSizeChanges, physicalSizeNew-physicalSize)
+		p.onlineMigration.stat.logicalSizeChanges.Add(virtualSizeNew - virtualSize)
+		p.onlineMigration.stat.physicalSizeChanges.Add(physicalSizeNew - physicalSize)
 	}
 
 	return nw, true, err
