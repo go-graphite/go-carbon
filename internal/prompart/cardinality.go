@@ -1,0 +1,106 @@
+package prompart
+
+import (
+	"context"
+	"errors"
+	"os"
+	"slices"
+
+	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/tombstones"
+)
+
+var errMissingCardinalityBudget = errors.New("sealed cardinality requires a positive source series budget")
+
+// CardinalityLabels returns the unique label sets of matching series in the
+// overlapping source blocks. The budget counts rows before deduplication,
+// including repeated series in different blocks.
+func (r *Reader) CardinalityLabels(ctx context.Context, req prom.SelectRequest, maxRows int64) ([]labels.Labels, error) {
+	if maxRows <= 0 {
+		return nil, errMissingCardinalityBudget
+	}
+	blocks, plan, err := r.pinSelect(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+
+	var rows []labels.Labels
+	var count int64
+	builder := labels.NewScratchBuilder(16)
+	for _, block := range blocks {
+		if !plan.matchesBlock(block) {
+			continue
+		}
+		for i := range block.parts {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			part, err := block.parts[i].queryPart(ctx, plan)
+			if err != nil {
+				return nil, err
+			}
+			err = part.visitMatchingRows(ctx, plan, nil, r.caches, func(row int, _ run) error {
+				if err := chargeQueryLimit(&count, 1, maxRows, prom.FetchedSeriesLimit); err != nil {
+					return err
+				}
+				if part.mapped != nil {
+					rows = append(rows, part.mapped.ownedLabelsAt(row, &builder))
+				} else {
+					rows = append(rows, part.labelsAt(row, &builder))
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return sortedCardinalityLabels(ctx, rows)
+}
+
+// CardinalityLabels uses native TSDB postings for a tenant mounted through a
+// file bucket. Like imported parts, it counts each matching source row once.
+func (r *HistoryReader) CardinalityLabels(ctx context.Context, req prom.SelectRequest, maxRows int64) ([]labels.Labels, error) {
+	if maxRows <= 0 {
+		return nil, errMissingCardinalityBudget
+	}
+	plan, err := planSelect(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.tenants == nil {
+		return nil, os.ErrClosed
+	}
+	var rows []labels.Labels
+	var count int64
+	for _, block := range r.tenants[plan.tenant] {
+		if !block.Overlaps(plan.window.start, plan.window.end) {
+			continue
+		}
+		err := block.Visit(ctx, plan.matchers, false, func(key labels.Labels, _ []chunks.Meta, _ tombstones.Intervals) error {
+			if err := chargeQueryLimit(&count, 1, maxRows, prom.FetchedSeriesLimit); err != nil {
+				return err
+			}
+			rows = append(rows, key)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return sortedCardinalityLabels(ctx, rows)
+}
+
+func sortedCardinalityLabels(ctx context.Context, rows []labels.Labels) ([]labels.Labels, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortFunc(rows, labels.Compare)
+	rows = slices.CompactFunc(rows, labels.Equal)
+	return rows, ctx.Err()
+}
