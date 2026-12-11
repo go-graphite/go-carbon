@@ -182,3 +182,41 @@ A missing or stale receipt triggers full index verification. The reader
 always verifies the data frames and leaves the inventory and receipt
 directories read-only. Keep image and receipt directories under the control
 of the same operator as the sealed inventory.
+
+## Sparse indexes for older parts
+
+Create sparse directories during batch import alongside the full images:
+
+```sh
+./prom-blockimport import -tenant example.team -root ./import-store \
+    -prepare-index-images -build-sparse-index "$BLOCK_DIR"
+```
+
+For a writable offline inventory, including a copy on a new filesystem,
+use `./prom-blockimport prepare-sparse-indexes -inventory ./import-store`.
+Both commands verify the canonical index and publish the directory and
+its local verification receipt beside each sealed part. Keep the
+directory and receipt under the inventory operator's control. They are
+derived files, so the part descriptor and inventory stay compatible with
+existing readers.
+
+Enable the sparse reader in the read-only configuration:
+
+```toml
+[v2]
+enabled = true
+prom-read-only = true
+prom-parts-path = "/var/lib/go-carbon/import-store"
+prom-use-imported-indexes = true
+prom-sparse-index-min-age = "168h"
+```
+
+A positive age opts in parts whose latest sample is older than that age
+at startup. Zero takes the existing full-index path. An eligible reader
+checks the local receipt and directory, then authenticates compressed
+index frames as exact, nonempty metric lookups need them. All other
+matchers still apply to the selected rows. Selectors without a usable
+metric equality, or that exceed the sparse read budget, open the full
+index on demand. A missing, invalid or copied directory follows the
+existing mmap and decoded fallback chain. The reader verifies the sealed
+data at startup in either mode.

@@ -76,6 +76,7 @@ type partFrameReader struct {
 	dec      *zstd.Decoder
 	buf, raw []byte
 	at       int
+	onFrame  func([]byte, uint32) error
 }
 
 func newPartFrameReader(r io.Reader) (*partFrameReader, error) {
@@ -128,6 +129,11 @@ func (r *partFrameReader) nextFrame() error {
 	raw, err := r.dec.DecodeAll(r.buf[:n], r.raw[:0:size])
 	if err != nil || len(raw) != int(size) {
 		return errCompressedFrame
+	}
+	if r.onFrame != nil {
+		if err := r.onFrame(r.buf[:n], size); err != nil {
+			return err
+		}
 	}
 	r.raw, r.at = r.raw[:size], 0
 	return nil

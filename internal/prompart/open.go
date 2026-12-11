@@ -61,13 +61,20 @@ func openSealedBlock(ctx context.Context, root *os.Root, m importedInventory, in
 	var order sourceRowOrder
 	builder := labels.NewScratchBuilder(16)
 	for _, part := range b.parts {
-		if part.rowCount() == 0 {
+		if part.desc.SourceRows == 0 {
 			continue
 		}
-		if order.seen && labels.Compare(order.previous, part.labelsAt(0, &builder)) >= 0 {
+		var first, last labels.Labels
+		if part.sparse != nil {
+			first, last = part.sparse.first, part.sparse.last
+		} else {
+			first = part.labelsAt(0, &builder)
+			last = part.labelsAt(part.rowCount()-1, &builder)
+		}
+		if order.seen && labels.Compare(order.previous, first) >= 0 {
 			return sealedBlock{}, errors.New("unordered source row keys across parts")
 		}
-		order.previous, order.seen = part.labelsAt(part.rowCount()-1, &builder), true
+		order.previous, order.seen = last, true
 	}
 	return b, nil
 }

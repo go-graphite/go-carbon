@@ -132,6 +132,8 @@ func TestRunVerifyErrors(t *testing.T) {
 		{"batch cap needs a root", []string{"import", "-tenant", "example", "-dest", "part", "-batch-series", "1", dir}, 2, "Usage:"},
 		{"zero batch cap", []string{"import", "-tenant", "example", "-root", "store", "-part-bytes", "0", dir}, 2, "Usage:"},
 		{"images require batch import", []string{"import", "-tenant", "example", "-dest", "part", "-prepare-index-images", dir}, 2, "Usage:"},
+		{"sparse requires batch import", []string{"import", "-tenant", "example", "-dest", "part", "-build-sparse-index", dir}, 2, "Usage:"},
+		{"sparse inventory required", []string{"prepare-sparse-indexes"}, 2, "-inventory"},
 		{"verify receipt output required", []string{"verify-indexes", "-inventory", dir}, 2, "-receipt-dir"},
 		{"relative receipt output", []string{"verify-indexes", "-inventory", dir, "-receipt-dir", "receipts"}, 2, "must be absolute"},
 		{"image output required", []string{"prepare-indexes", "-inventory", dir}, 2, "-output"},
@@ -153,7 +155,7 @@ func TestRunVerifyErrors(t *testing.T) {
 	}
 }
 
-func TestRunImportImageOptions(t *testing.T) {
+func TestRunImportIndexOptions(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("mmap serving is unavailable")
 	}
@@ -202,13 +204,15 @@ func TestRunImportImageOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name  string
-		flags []string
-		want  int
+		name       string
+		flags      []string
+		wantImage  int
+		wantSparse int
 	}{
 		{name: "default"},
-		{name: "prepare", flags: []string{"-prepare-index-images"}, want: 1},
-		{name: "skip", flags: []string{"-skip-index-images", "-prepare-index-images"}},
+		{name: "prepare", flags: []string{"-prepare-index-images"}, wantImage: 1},
+		{name: "both", flags: []string{"-prepare-index-images", "-build-sparse-index"}, wantImage: 1, wantSparse: 1},
+		{name: "skip image only", flags: []string{"-skip-index-images", "-prepare-index-images", "-build-sparse-index"}, wantSparse: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -223,8 +227,24 @@ func TestRunImportImageOptions(t *testing.T) {
 				t.Fatalf("import = %+v, %v", report, err)
 			}
 			files, err := filepath.Glob(filepath.Join(report.Inventory, "part-*", "*.mmap"))
-			if err != nil || len(files) != tc.want {
-				t.Fatalf("mmap files = %v, %v; want %d", files, err, tc.want)
+			if err != nil || len(files) != tc.wantImage {
+				t.Fatalf("mmap files = %v, %v; want %d", files, err, tc.wantImage)
+			}
+			pattern := filepath.Join(report.Inventory, "part-*", "index.sparse.verified")
+			files, err = filepath.Glob(pattern)
+			if err != nil || len(files) != tc.wantSparse {
+				t.Fatalf("sparse receipts = %v, %v; want %d", files, err, tc.wantSparse)
+			}
+			if tc.name == "default" {
+				out.Reset()
+				args := []string{"prepare-sparse-indexes", "-inventory", report.Inventory}
+				if code := run(t.Context(), args, &out, &stderr); code != 0 || out.String() != "Prepared 1 sparse indexes\n" {
+					t.Fatalf("offline prepare exit %d: %s (%s)", code, &stderr, &out)
+				}
+				files, err = filepath.Glob(pattern)
+				if err != nil || len(files) != 1 {
+					t.Fatalf("offline sparse receipt = %v, %v", files, err)
+				}
 			}
 		})
 	}

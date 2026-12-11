@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -68,6 +69,9 @@ func TestPromReadOnlyWriterSettings(t *testing.T) {
 	}{
 		{"enabled required", func(c *Config) { c.V2.Enabled = false }},
 		{"read-only required", func(c *Config) { c.V2.PromReadOnly = false }},
+		{"sparse requires read-only", func(c *Config) {
+			c.V2 = &v2Config{PromSparseIndexMinAge: &Duration{time.Hour}}
+		}},
 		{"path required", func(c *Config) { c.V2.PromPartsPath = "" }},
 		{"absolute path required", func(c *Config) { c.V2.PromPartsPath = "parts" }},
 		{"http required", func(c *Config) { c.Carbonserver.Enabled = false }},
@@ -130,11 +134,15 @@ prom-read-only = true
 		imageDir, receiptDir string
 		useImported          bool
 		postings, blocks     int64
+		sparseAge            time.Duration
 	}{
 		{name: "absent"},
 		{name: "both cache budgets", extra: "prom-postings-cache-bytes = 1024\nprom-blocks-cache-bytes = 2048\n", postings: 1024, blocks: 2048},
 		{name: "explicit zero budget", extra: "prom-postings-cache-bytes = 0\n"},
 		{name: "mmap directory", extra: "prom-mmap-index-dir = '" + root + "'\n", imageDir: root},
+		{name: "sparse age", extra: "prom-sparse-index-min-age = '72h'\n", sparseAge: 72 * time.Hour},
+		{name: "negative sparse age", extra: "prom-sparse-index-min-age = '-1h'\n", wantErr: "minimum age must be non-negative"},
+		{name: "invalid sparse age", extra: "prom-sparse-index-min-age = 'seven days'\n", wantErr: "invalid duration"},
 		{name: "relative mmap directory", extra: "prom-mmap-index-dir = 'images'\n", wantErr: "mmap index directory must be absolute"},
 		{name: "imported and external receipts", extra: "prom-use-imported-indexes = true\nprom-index-receipt-dir = '" + root + "'\n", useImported: true, receiptDir: root},
 		{name: "relative receipt directory", extra: "prom-use-imported-indexes = true\nprom-index-receipt-dir = 'receipts'\n", wantErr: "index receipt directory must be absolute"},
@@ -161,7 +169,7 @@ prom-read-only = true
 			options := cfg.V2.promReaderOptions()
 			if options.PostingsCacheBytes != tc.postings || options.BlocksCacheBytes != tc.blocks ||
 				options.MmapIndexDir != tc.imageDir || options.UseImportedIndexes != tc.useImported ||
-				options.IndexReceiptDir != tc.receiptDir {
+				options.IndexReceiptDir != tc.receiptDir || options.SparseIndexMinAge != tc.sparseAge {
 				t.Fatalf("unexpected reader options: %+v", options)
 			}
 			q := cfg.V2.PromQuery

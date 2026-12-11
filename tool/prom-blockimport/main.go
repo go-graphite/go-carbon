@@ -26,12 +26,13 @@ func main() {
 func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	usage := func() {
 		fmt.Fprintln(stderr, "Usage: prom-blockimport verify -tenant TENANT BLOCK_DIR")
-		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -root STORE_ROOT [-batch-series N] [-part-bytes N] [-prepare-index-images] [-skip-index-images] BLOCK_DIR")
+		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -root STORE_ROOT [-batch-series N] [-part-bytes N] [-prepare-index-images] [-skip-index-images] [-build-sparse-index] BLOCK_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -dest PART_DIR BLOCK_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] PART_DIR DESCRIPTOR_SHA256 [...]")
 		fmt.Fprintln(stderr, "       prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] -inventory INVENTORY_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport prepare-indexes -inventory INVENTORY_DIR -output IMAGE_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport verify-indexes -inventory INVENTORY_DIR -receipt-dir RECEIPT_DIR [-image-dir IMAGE_DIR]")
+		fmt.Fprintln(stderr, "       prom-blockimport prepare-sparse-indexes -inventory INVENTORY_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport -version")
 	}
 	if len(args) == 1 {
@@ -48,6 +49,8 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 		switch args[0] {
 		case "select":
 			return runSelect(ctx, args[1:], out, stderr)
+		case "prepare-sparse-indexes":
+			return runPrepareSparseIndexes(ctx, args[1:], out, stderr)
 		case "prepare-indexes":
 			return runPrepareIndexes(ctx, args[1:], out, stderr)
 		case "verify-indexes":
@@ -69,13 +72,14 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	var dest, root string
 	var batchSeries int
 	var partBytes uint64
-	var prepareIndexes, skipIndexes bool
+	var prepareIndexes, skipIndexes, buildSparse bool
 	if command == "import" {
 		flags.StringVar(&dest, "dest", "", "New single-part directory")
 		flags.StringVar(&root, "root", "", "Store root for a resumable batch import")
 		flags.IntVar(&batchSeries, "batch-series", prompart.DefaultBatchSeries, "Maximum source series per batch")
 		flags.Uint64Var(&partBytes, "part-bytes", prompart.DefaultPartBytes, "Maximum sealed bytes per part")
 		flags.BoolVar(&prepareIndexes, "prepare-index-images", false, "Prepare mmap images and verification receipts before publishing parts")
+		flags.BoolVar(&buildSparse, "build-sparse-index", false, "Prepare authenticated sparse directories before publishing parts")
 		flags.BoolVar(&skipIndexes, "skip-index-images", false, "Skip preparation even when -prepare-index-images was set")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
@@ -88,7 +92,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	var batchOptionSet bool
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "batch-series", "part-bytes", "prepare-index-images", "skip-index-images":
+		case "batch-series", "part-bytes", "prepare-index-images", "skip-index-images", "build-sparse-index":
 			batchOptionSet = true
 		}
 	})
@@ -110,6 +114,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 			report, err = prompart.ImportBatch(ctx, prompart.BatchImportOptions{
 				Source: dir, Tenant: *tenant, Root: root, BatchSeries: batchSeries, PartBytes: partBytes,
 				PrepareIndexImages: prepareIndexes && !skipIndexes,
+				BuildSparseIndex:   buildSparse,
 			})
 		}
 	}
@@ -180,6 +185,32 @@ func runVerifyIndexes(ctx context.Context, args []string, out, stderr io.Writer)
 	}
 	if err := json.NewEncoder(out).Encode(report); err != nil {
 		fmt.Fprintf(stderr, "write verify-indexes report: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runPrepareSparseIndexes(ctx context.Context, args []string, out, stderr io.Writer) int {
+	flags := flag.NewFlagSet("prepare-sparse-indexes", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	inventory := flags.String("inventory", "", "Writable offline sealed inventory directory or import root (required)")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 || *inventory == "" {
+		flags.Usage()
+		return 2
+	}
+	n, err := prompart.PrepareSparseIndexes(ctx, *inventory)
+	if err != nil {
+		fmt.Fprintf(stderr, "prepare-sparse-indexes after %d parts: %v\n", n, err)
+		return 1
+	}
+	if _, err := fmt.Fprintf(out, "Prepared %d sparse indexes\n", n); err != nil {
+		fmt.Fprintf(stderr, "write prepare-sparse-indexes report: %v\n", err)
 		return 1
 	}
 	return 0
