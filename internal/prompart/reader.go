@@ -477,9 +477,9 @@ func (r *Reader) visitSelect(ctx context.Context, req prom.SelectRequest, accoun
 		accounting.limits.MaxFetchedChunks = 0
 		accounting.limits.MaxSamples = 0
 	}
-	if accounting.limits.MaxFetchedSeries > 0 {
-		// Part row keys are strictly ordered and disjoint within each
-		// source block. Only a second block can repeat a series.
+	if accounting.limits.MaxFetchedSeries > 0 && accounting.series == nil {
+		// Parts in a single block have disjoint row keys. Use the counter
+		// only if a cutover read has not already recorded history keys.
 		matching := 0
 		for _, b := range blocks {
 			if plan.matchesBlock(b) {

@@ -40,8 +40,10 @@ type promHistoryConfig struct {
 }
 
 type promHistoryTenantConfig struct {
-	FileBucket string               `toml:"file-bucket"`
-	S3         *promHistoryS3Config `toml:"s3"`
+	FileBucket                  string               `toml:"file-bucket"`
+	S3                          *promHistoryS3Config `toml:"s3"`
+	CutoverMS                   *int64               `toml:"cutover-ms"`
+	StartupHeaderPrepareTimeout *Duration            `toml:"startup-header-prepare-timeout"`
 }
 
 type promQueryConfig struct {
@@ -105,7 +107,11 @@ func validateV2Config(cfg *Config) error {
 			if strings.TrimSpace(tenant) == "" || !utf8.ValidString(tenant) {
 				return errors.New("v2.prom-history tenant must be nonempty UTF-8")
 			}
-			if err := v.PromHistory.Tenants[tenant].validate(); err != nil {
+			mount := v.PromHistory.Tenants[tenant]
+			if mount.CutoverMS != nil && v.PromPartsPath == "" && v.PromPartsS3 == nil {
+				return fmt.Errorf("v2.prom-history tenant %q: cutover-ms requires a native Prometheus inventory", tenant)
+			}
+			if err := mount.validate(); err != nil {
 				return fmt.Errorf("v2.prom-history tenant %q: %w", tenant, err)
 			}
 		}

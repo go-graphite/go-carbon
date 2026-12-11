@@ -98,6 +98,9 @@ func OpenBlocks(ctx context.Context, dir string) (blocks []*Block, err error) {
 		}
 		blocks = append(blocks, block)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, closeBlocks(blocks))
+	}
 	return blocks, nil
 }
 
