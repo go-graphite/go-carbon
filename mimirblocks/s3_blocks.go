@@ -1,0 +1,190 @@
+package mimirblocks
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"time"
+
+	"github.com/go-graphite/go-carbon/internal/s3store"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/fileutil"
+	"github.com/prometheus/prometheus/tsdb/tombstones"
+)
+
+type S3Config struct {
+	Client           s3store.Config
+	Bucket           string
+	Prefix           string
+	CacheDir         string
+	HeaderCacheBytes int64
+	PageCacheBytes   int64
+	StartupTimeout   time.Duration
+}
+
+func (cfg S3Config) Validate() error {
+	if cfg.Bucket == "" || cfg.Client.Region == "" {
+		return errors.New("S3 bucket and region are required")
+	}
+	if _, err := objectName(cfg.Prefix); err != nil {
+		return fmt.Errorf("S3 tenant prefix: %w", err)
+	}
+	if !filepath.IsAbs(cfg.CacheDir) {
+		return errors.New("S3 cache-dir must be absolute")
+	}
+	if cfg.HeaderCacheBytes <= 0 || cfg.HeaderCacheBytes > 1<<30 {
+		return errors.New("S3 header-cache-bytes must be between 1 byte and 1 GiB")
+	}
+	if cfg.PageCacheBytes < 0 || cfg.PageCacheBytes > 1<<30 {
+		return errors.New("S3 page-cache-bytes must be between 0 and 1 GiB")
+	}
+	if cfg.StartupTimeout < 0 {
+		return errors.New("S3 startup-timeout must be positive")
+	}
+	return nil
+}
+
+// OpenS3Blocks opens a startup snapshot. Each index ETag binds its cached
+// header and subsequent range reads to the same immutable object.
+func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	timeout := cfg.StartupTimeout
+	if timeout == 0 {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	bucket, err := NewS3Bucket(ctx, cfg.Client, cfg.Bucket, cfg.Prefix)
+	if err != nil {
+		return nil, err
+	}
+	files, err := inventory(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	cache := headerCache{dir: filepath.Join(cfg.CacheDir, "mimirblocks-v1"), remaining: cfg.HeaderCacheBytes}
+	if err := os.MkdirAll(cache.dir, 0700); err != nil {
+		return nil, err
+	}
+	lock, _, err := fileutil.Flock(filepath.Join(cache.dir, "lock"))
+	if err != nil {
+		return nil, fmt.Errorf("lock sparse header cache: %w", err)
+	}
+	defer lock.Release()
+
+	pages := newPageCache(cfg.PageCacheBytes)
+	ids := make([][sha256.Size]byte, len(files))
+	indexes := make([]*remoteObject, len(files))
+	keep := make(map[string]bool, len(files))
+	for i, meta := range files {
+		indexes[i], err = openRemoteObject(ctx, bucket, path.Join(meta.id, "index"), pages)
+		if err != nil {
+			return nil, err
+		}
+		obj := indexes[i]
+		ids[i] = sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%d\x00%s", bucket.namespace, obj.key, obj.size, obj.etag))
+		keep[cacheName(ids[i])] = true
+	}
+	if err := cache.prune(keep); err != nil {
+		return nil, err
+	}
+
+	opened := make([]*Block, 0, len(files))
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, closeBlocks(opened))
+		}
+	}()
+	for i, meta := range files {
+		b := &Block{min: meta.min, max: meta.max, remoteSegments: make([]*remoteObject, 0, len(meta.segments))}
+		opened = append(opened, b)
+		name := filepath.Join(cache.dir, cacheName(ids[i]))
+		h, err := cache.load(name, indexes[i].size, ids[i])
+		switch {
+		case err == nil:
+			b.index = &sparseIndex{object: indexes[i], mappedHeader: h}
+		case errors.Is(err, errSparseHeader):
+			if err := os.Remove(name); err != nil {
+				return nil, err
+			}
+		case !errors.Is(err, os.ErrNotExist):
+			return nil, err
+		}
+	}
+	for i, meta := range files {
+		b := opened[i]
+		if b.index == nil {
+			h, err := cache.build(ctx, indexes[i], ids[i])
+			if err != nil {
+				return nil, fmt.Errorf("block %s: %w", meta.id, err)
+			}
+			b.index = &sparseIndex{object: indexes[i], mappedHeader: h}
+		}
+		for _, name := range meta.segments {
+			obj, err := openRemoteObject(ctx, bucket, path.Join(meta.id, "chunks", name), pages)
+			if err != nil {
+				return nil, err
+			}
+			header, err := obj.get(ctx, 0, chunks.SegmentHeaderSize)
+			if err != nil {
+				return nil, err
+			}
+			if !validSegmentHeader(header) {
+				return nil, fmt.Errorf("invalid TSDB chunk segment %q", obj.key)
+			}
+			b.remoteSegments = append(b.remoteSegments, obj)
+		}
+		b.stones, err = readTombstones(ctx, bucket, path.Join(meta.id, tombstones.TombstonesFilename))
+		if err != nil {
+			return nil, fmt.Errorf("block %s: %w", meta.id, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return opened, nil
+}
+
+func openRemoteObject(ctx context.Context, bucket *S3Bucket, key string, pages *pageCache) (*remoteObject, error) {
+	info, err := bucket.head(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", key, err)
+	}
+	if info.etag == "" {
+		return nil, fmt.Errorf("%s: missing S3 ETag", key)
+	}
+	return &remoteObject{bucket: bucket, key: key, objectInfo: info, pages: pages}, nil
+}
+
+func (b *Block) remoteChunk(ctx context.Context, segment uint64, offset int64, ref chunks.ChunkRef) (chunkenc.Chunk, error) {
+	if segment >= uint64(len(b.remoteSegments)) {
+		return nil, fmt.Errorf("TSDB chunk reference %d is out of bounds", ref)
+	}
+	obj := b.remoteSegments[segment]
+	if offset < chunks.SegmentHeaderSize || offset >= obj.size {
+		return nil, fmt.Errorf("TSDB chunk reference %d is out of bounds", ref)
+	}
+	prefix, err := obj.read(ctx, offset, min(binary.MaxVarintLen64, obj.size-offset))
+	if err != nil {
+		return nil, err
+	}
+	n, k := binary.Uvarint(prefix)
+	left := obj.size - offset - int64(k) - chunkOverhead
+	if k <= 0 || left < 0 || n > uint64(left) || n > maxObjectRead-binary.MaxVarintLen64-chunkOverhead {
+		return nil, fmt.Errorf("TSDB chunk reference %d has invalid length", ref)
+	}
+	data, err := obj.read(ctx, offset, int64(k)+int64(n)+chunkOverhead)
+	if err != nil {
+		return nil, err
+	}
+	return decodeChunk(data, ref)
+}

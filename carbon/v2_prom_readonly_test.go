@@ -260,3 +260,69 @@ prom-read-only = true
 		})
 	}
 }
+
+func TestPromHistoryS3Config(t *testing.T) {
+	const settings = `
+[whisper]
+enabled = false
+[tcp]
+enabled = false
+[udp]
+enabled = false
+[pickle]
+enabled = false
+[grpc]
+enabled = false
+[carbonlink]
+enabled = false
+[carbonserver]
+enabled = true
+listen = "127.0.0.1:0"
+[v2]
+enabled = true
+prom-read-only = true
+[v2.prom-history.tenants."example.team"]
+`
+	root := t.TempDir()
+	name := filepath.Join(root, "carbon.conf")
+	s3 := `[v2.prom-history.tenants."example.team".s3]
+bucket = "example-history"
+prefix = "archive/example.team"
+region = "us-east-1"
+path-style = true
+header-cache-bytes = 131072
+page-cache-bytes = 65536
+cache-dir = ` + strconv.Quote(root) + "\n"
+	for _, tc := range []struct {
+		name, options, wantErr string
+	}{
+		{name: "explicit S3", options: s3},
+		{name: "ambiguous source", options: "file-bucket = " + strconv.Quote(root) + "\n" + s3, wantErr: "mutually exclusive"},
+		{name: "missing region", options: strings.Replace(s3, `region = "us-east-1"`, "", 1), wantErr: "bucket and region"},
+		{name: "invalid prefix", options: strings.Replace(s3, "archive/example.team", "archive/../example.team", 1), wantErr: "invalid object key"},
+		{name: "missing header budget", options: strings.Replace(s3, "header-cache-bytes = 131072", "", 1), wantErr: "header-cache-bytes"},
+		{name: "invalid timeout", options: s3 + "startup-timeout = \"0s\"\n", wantErr: "startup-timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(name, []byte(settings+tc.options), 0600); err != nil {
+				t.Fatal(err)
+			}
+			app := New(name)
+			err := app.ParseConfig()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("config error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			mount := app.Config.V2.PromHistory.Tenants["example.team"].source().S3Bucket
+			if mount == nil || mount.Prefix != "archive/example.team" || mount.CacheDir != root ||
+				mount.HeaderCacheBytes != 131072 || mount.PageCacheBytes != 65536 || !mount.Client.PathStyle {
+				t.Fatalf("S3 mount = %+v", mount)
+			}
+		})
+	}
+}

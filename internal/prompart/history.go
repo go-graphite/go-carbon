@@ -18,16 +18,37 @@ import (
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
 
-// HistoryReader pins a file-bucket snapshot for each explicitly mounted tenant.
+// HistoryReader pins a bucket snapshot for each explicitly mounted tenant.
 type HistoryReader struct {
 	mu      sync.RWMutex
 	tenants map[string][]*mimirblocks.Block
 }
 
 func OpenHistoryReader(ctx context.Context, dirs map[string]string) (*HistoryReader, error) {
-	r := &HistoryReader{tenants: make(map[string][]*mimirblocks.Block, len(dirs))}
-	for _, tenant := range slices.Sorted(maps.Keys(dirs)) {
-		blocks, err := mimirblocks.OpenBlocks(ctx, dirs[tenant])
+	sources := make(map[string]HistorySource, len(dirs))
+	for tenant, dir := range dirs {
+		sources[tenant] = HistorySource{FileBucket: dir}
+	}
+	return OpenHistorySources(ctx, sources)
+}
+
+// HistorySource opens one startup snapshot for a mounted tenant.
+type HistorySource struct {
+	FileBucket string
+	S3Bucket   *mimirblocks.S3Config
+}
+
+func (s HistorySource) open(ctx context.Context) ([]*mimirblocks.Block, error) {
+	if s.S3Bucket != nil {
+		return mimirblocks.OpenS3Blocks(ctx, *s.S3Bucket)
+	}
+	return mimirblocks.OpenBlocks(ctx, s.FileBucket)
+}
+
+func OpenHistorySources(ctx context.Context, sources map[string]HistorySource) (*HistoryReader, error) {
+	r := &HistoryReader{tenants: make(map[string][]*mimirblocks.Block, len(sources))}
+	for _, tenant := range slices.Sorted(maps.Keys(sources)) {
+		blocks, err := sources[tenant].open(ctx)
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("tenant %q: %w", tenant, err), r.Close())
 		}
@@ -136,7 +157,7 @@ func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan sele
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			chunk, err := block.Chunk(meta.Ref)
+			chunk, err := block.ChunkContext(ctx, meta.Ref)
 			if err != nil {
 				return err
 			}

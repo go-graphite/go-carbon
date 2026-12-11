@@ -40,7 +40,8 @@ type promHistoryConfig struct {
 }
 
 type promHistoryTenantConfig struct {
-	FileBucket string `toml:"file-bucket"`
+	FileBucket string               `toml:"file-bucket"`
+	S3         *promHistoryS3Config `toml:"s3"`
 }
 
 type promQueryConfig struct {
@@ -104,8 +105,8 @@ func validateV2Config(cfg *Config) error {
 			if strings.TrimSpace(tenant) == "" || !utf8.ValidString(tenant) {
 				return errors.New("v2.prom-history tenant must be nonempty UTF-8")
 			}
-			if !filepath.IsAbs(v.PromHistory.Tenants[tenant].FileBucket) {
-				return fmt.Errorf("v2.prom-history tenant %q file-bucket must be absolute", tenant)
+			if err := v.PromHistory.Tenants[tenant].validate(); err != nil {
+				return fmt.Errorf("v2.prom-history tenant %q: %w", tenant, err)
 			}
 		}
 	}
@@ -153,12 +154,11 @@ func (app *App) startV2PromReadOnly() error {
 	}
 	var history *prompart.HistoryReader
 	if h := config.PromHistory; h != nil && len(h.Tenants) != 0 {
-		dirs := make(map[string]string, len(h.Tenants))
+		sources := make(map[string]prompart.HistorySource, len(h.Tenants))
 		for tenant, mount := range h.Tenants {
-			dirs[tenant] = mount.FileBucket
+			sources[tenant] = mount.source()
 		}
-		var err error
-		history, err = prompart.OpenHistoryReader(ctx, dirs)
+		history, err = prompart.OpenHistorySources(ctx, sources)
 		if err != nil {
 			if parts != nil {
 				err = errors.Join(err, parts.Close())
