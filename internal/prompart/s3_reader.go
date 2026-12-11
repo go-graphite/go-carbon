@@ -12,7 +12,9 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -45,6 +47,8 @@ type S3ReadConfig struct {
 	ConcurrentGets int
 	StartupTimeout time.Duration
 	RequestTimeout time.Duration
+	CachePath      string // Absolute directory. An empty path and zero budget disable disk caching.
+	CacheBytes     int64
 }
 
 func (c S3ReadConfig) Validate(options ReaderOptions) error {
@@ -71,6 +75,10 @@ func (c S3ReadConfig) Validate(options ReaderOptions) error {
 	if c.StartupTimeout < 0 || c.RequestTimeout < 0 {
 		return errors.New("Prometheus S3 timeouts must be non-negative")
 	}
+	if c.CacheBytes < 0 || (c.CachePath == "") != (c.CacheBytes == 0) ||
+		c.CachePath != "" && !filepath.IsAbs(c.CachePath) {
+		return errors.New("Prometheus S3 cache requires an absolute cache-path and a positive cache-bytes budget")
+	}
 	for _, shard := range slices.Sorted(maps.Keys(c.Manifests)) {
 		if shard == "" || len(shard) > 160 || len(c.Manifests[shard]) != 2*sha256.Size {
 			return fmt.Errorf("invalid committed manifest pin for shard %q", shard)
@@ -84,17 +92,22 @@ func (c S3ReadConfig) Validate(options ReaderOptions) error {
 }
 
 type s3ReadSource struct {
-	client  *s3.Client
-	bucket  string
-	slots   chan struct{}
-	timeout time.Duration
+	client             *s3.Client
+	bucket             string
+	slots              chan struct{}
+	timeout            time.Duration
+	namespace          string
+	cache              *s3Cache
+	startupBytesHashed atomic.Uint64
 }
 
 type s3PartData struct {
-	source  *s3ReadSource
-	key     string
-	size    int64
-	digests []v2part.Digest
+	source      *s3ReadSource
+	key         string
+	size        int64
+	digests     []v2part.Digest
+	cacheKey    v2part.Digest
+	publication v2part.Digest
 }
 
 // OpenS3Reader verifies and pins a snapshot. Only the canonical query indexes
@@ -120,6 +133,14 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 	}
 	s := s3ReadSource{client: client, bucket: cfg.Bucket, slots: make(chan struct{}, cfg.ConcurrentGets), timeout: cfg.RequestTimeout}
 	r := newReader(options)
+	if cfg.CacheBytes > 0 {
+		cache, err := openS3Cache(cfg.CachePath, cfg.CacheBytes)
+		if err != nil {
+			return nil, fmt.Errorf("open Prometheus S3 cache %q: %w", cfg.CachePath, err)
+		}
+		s.cache, r.s3Cache = cache, cache
+		s.namespace = fmt.Sprintf("%q %q %q %t", cfg.Client.Endpoint, cfg.Client.Region, cfg.Bucket, cfg.Client.PathStyle)
+	}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, r.Close())
@@ -140,7 +161,7 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 		}
 		seen[id] = struct{}{}
 		block, err := openInventoryParts(ctx, m, func(ctx context.Context, entry inventoryPart) (sealedPart, error) {
-			return s.openPart(ctx, shard, m, entry)
+			return s.openPart(ctx, shard, pin, m, entry)
 		})
 		if err != nil {
 			return nil, fmt.Errorf("open S3 inventory %q: %w", shard, err)
@@ -153,20 +174,21 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 	}
 	r.sortBlocks()
 	r.versions.enabled = true
+	r.s3StartupBytesHashed = s.startupBytesHashed.Load()
 	return r, nil
 }
 
-func (s *s3ReadSource) openPart(ctx context.Context, shard string, m importedInventory, entry inventoryPart) (sealedPart, error) {
+func (s *s3ReadSource) openPart(ctx context.Context, shard string, publication v2part.Digest, m importedInventory, entry inventoryPart) (sealedPart, error) {
 	pin, err := entry.digest()
 	if err != nil {
 		return sealedPart{}, err
 	}
 	key := s3ObjectKey(shard, "descriptor", pin)
-	raw, err := s.readPinned(ctx, key, pin, maxDescriptorBytes)
+	raw, err := s.readPinned(ctx, publication, key, pin, maxDescriptorBytes)
 	if err != nil {
 		return sealedPart{}, err
 	}
-	d, err := readPartDescriptor(bytes.NewReader(raw), pin)
+	d, err := parsePartDescriptor(raw)
 	if err != nil {
 		return sealedPart{}, fmt.Errorf("%w: parse %q: %w", ErrS3Corrupt, key, err)
 	}
@@ -177,93 +199,175 @@ func (s *s3ReadSource) openPart(ctx context.Context, shard string, m importedInv
 	if err := validateInventoryDescriptor(m, entry, d, size+uint64(len(raw))); err != nil {
 		return sealedPart{}, fmt.Errorf("%w: %w", ErrS3Corrupt, err)
 	}
-	out, err := s.openIndex(ctx, shard, d)
+	out, err := s.openIndex(ctx, shard, publication, d)
 	if err != nil {
 		return sealedPart{}, err
 	}
-	if err := s.openData(ctx, shard, &out); err != nil {
+	if err := s.openData(ctx, shard, publication, &out); err != nil {
 		return sealedPart{}, err
 	}
 	return out, nil
 }
 
-func (s *s3ReadSource) openIndex(ctx context.Context, shard string, d partDescriptor) (_ sealedPart, err error) {
+func (s *s3ReadSource) openIndex(ctx context.Context, shard string, publication v2part.Digest, d partDescriptor) (sealedPart, error) {
 	ref := d.Files[1]
 	key := s3ObjectKey(shard, "index", ref.SHA256)
-	body, err := s.get(ctx, key, 0, 0, int64(ref.Bytes))
+	var part sealedPart
+	err := s.readStartupObject(ctx, publication, key, ref.SHA256, int64(ref.Bytes), 0, 0,
+		func(src io.Reader, cached *s3CacheFile) ([]s3FrameRecordData, error) {
+			index, err := newPartInputWithVerification(src, ref, floatIndexMagic, true, nil, cached == nil)
+			if err != nil {
+				return nil, err
+			}
+			defer index.close()
+			p := &partReader{desc: d, index: index, offset: uint64(len(d.dataMagic())), rawBytes: d.DataRawBytes}
+			part, err = decodeSealedRows(ctx, p, nil, true)
+			return nil, err
+		})
 	if err != nil {
 		return sealedPart{}, err
 	}
-	defer func() { err = closeS3Body(body, err) }()
-	index, err := newPartInput(body, ref, floatIndexMagic, true, nil)
-	if err == nil {
-		defer index.close()
-		p := &partReader{desc: d, index: index, offset: uint64(len(d.dataMagic())), rawBytes: d.DataRawBytes}
-		var part sealedPart
-		part, err = decodeSealedRows(ctx, p, nil, true)
-		if err == nil {
-			return part, nil
-		}
-	}
-	return sealedPart{}, fmt.Errorf("%w: verify %q: %w", ErrS3Corrupt, key, err)
+	return part, nil
 }
 
-func (s *s3ReadSource) openData(ctx context.Context, shard string, out *sealedPart) (err error) {
+func (s *s3ReadSource) openData(ctx context.Context, shard string, publication v2part.Digest, out *sealedPart) error {
 	ref := out.desc.Files[0]
-	remote := &s3PartData{source: s, key: s3ObjectKey(shard, "data", ref.SHA256), size: int64(ref.Bytes)}
-	body, err := s.get(ctx, remote.key, 0, 0, remote.size)
+	remote := &s3PartData{
+		source: s, key: s3ObjectKey(shard, "data", ref.SHA256), size: int64(ref.Bytes), publication: publication,
+	}
+	if s.cache != nil {
+		remote.cacheKey = s3CacheDigest(s, publication, remote.key, ref.SHA256, 0, 0)
+	}
+	count := (out.desc.DataRawBytes-1)/dataBlockSize + 1
+	// Parts with too many frames still open normally, without a disk entry.
+	records := int(min(count, maxS3FrameRecords+1))
+	err := s.readStartupObject(ctx, publication, remote.key, ref.SHA256, remote.size, 0, records,
+		func(src io.Reader, cached *s3CacheFile) ([]s3FrameRecordData, error) {
+			if cached != nil {
+				if err := remote.loadFrameTable(out, count, cached.frames); err != nil {
+					return nil, err
+				}
+				return nil, nil
+			}
+			var digests []v2part.Digest
+			frames, err := scanDataFrames(ctx, src, out.desc, func(frame []byte) error {
+				if len(digests) == 0 {
+					if err := checkS3DataHeader(frame, out.desc.dataMagic()); err != nil {
+						return err
+					}
+				}
+				digests = append(digests, sha256.Sum256(frame))
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			out.frames, remote.digests = frames, digests
+			if s.cache == nil || records > maxS3FrameRecords {
+				return nil, nil
+			}
+			table := make([]s3FrameRecordData, len(frames))
+			for i := range frames {
+				table[i] = s3FrameRecordData{offset: frames[i], digest: digests[i]}
+			}
+			return table, nil
+		})
+	if err == nil {
+		out.s3Data = remote
+	}
+	return err
+}
+
+func checkS3DataHeader(frame []byte, magic string) error {
+	reader, err := newPartFrameReader(bytes.NewReader(frame))
 	if err != nil {
 		return err
 	}
-	defer func() { err = closeS3Body(body, err) }()
-	out.frames, err = scanDataFrames(ctx, body, out.desc, func(frame []byte) error {
-		if len(remote.digests) == 0 {
-			reader, err := newPartFrameReader(bytes.NewReader(frame))
-			if err != nil {
-				return err
-			}
-			defer reader.dec.Close()
-			if err := reader.nextFrame(); err != nil {
-				return err
-			}
-			if !bytes.HasPrefix(reader.raw, []byte(out.desc.dataMagic())) {
-				return errors.New("invalid sealed data header")
-			}
-		}
-		remote.digests = append(remote.digests, sha256.Sum256(frame))
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("%w: verify %q: %w", ErrS3Corrupt, remote.key, err)
+	defer reader.dec.Close()
+	if err := reader.nextFrame(); err != nil {
+		return err
 	}
-	out.s3Data = remote
+	if !bytes.HasPrefix(reader.raw, []byte(magic)) {
+		return errors.New("invalid sealed data header")
+	}
 	return nil
 }
 
-func (p *s3PartData) readFrame(ctx context.Context, id uint64, off, size int64, dst []byte) (_ []byte, err error) {
-	body, err := p.source.get(ctx, p.key, off, size, p.size)
-	if err != nil {
-		return nil, err
+func (p *s3PartData) loadFrameTable(out *sealedPart, count uint64, table []s3FrameRecordData) error {
+	if uint64(len(table)) != count || len(table) == 0 || table[0].offset != int64(len(compressedMagic)) {
+		return errors.New("invalid cached frame count or first offset")
 	}
-	defer func() { err = closeS3Body(body, err) }()
+	for i, frame := range table {
+		end := p.size
+		if i+1 < len(table) {
+			end = table[i+1].offset
+		}
+		if end <= frame.offset || end > p.size || end-frame.offset > 8+maxStoredBlockSize {
+			return errors.New("invalid cached frame offset")
+		}
+	}
+	out.frames = make([]int64, len(table))
+	p.digests = make([]v2part.Digest, len(table))
+	for i, frame := range table {
+		out.frames[i], p.digests[i] = frame.offset, frame.digest
+	}
+	return nil
+}
+
+// S3StartupBytesHashed reports canonical object bytes verified on this open.
+// Receipt checksums and derived per-frame digests are accounted separately
+// from this count of S3 inventory bytes.
+func (r *Reader) S3StartupBytesHashed() uint64 {
+	return r.s3StartupBytesHashed
+}
+
+func (p *s3PartData) readFrame(ctx context.Context, id uint64, off, size int64, dst []byte) ([]byte, error) {
 	if cap(dst) < int(size) {
 		dst = make([]byte, size)
 	}
 	dst = dst[:size]
+	s := p.source
+	var rangeKey v2part.Digest
+	if s.cache != nil {
+		if ok, err := s.cache.readAt(p.cacheKey, dst, off); err != nil || ok {
+			return dst, err
+		}
+		rangeKey = s3CacheDigest(s, p.publication, p.key, p.digests[id], off, size)
+		if ok, err := s.cache.readAt(rangeKey, dst, 0); err != nil || ok {
+			return dst, err
+		}
+	}
+	if err := p.fetchFrame(ctx, id, off, dst); err != nil {
+		return nil, err
+	}
+	if s.cache != nil {
+		if err := s.cache.saveRange(ctx, rangeKey, dst); err != nil {
+			return nil, fmt.Errorf("cache S3 frame for %q: %w", p.key, err)
+		}
+	}
+	return dst, nil
+}
+
+func (p *s3PartData) fetchFrame(ctx context.Context, id uint64, off int64, dst []byte) (err error) {
+	body, err := p.source.get(ctx, p.key, off, int64(len(dst)), p.size)
+	if err != nil {
+		return err
+	}
+	defer func() { err = closeS3Body(body, err) }()
 	if _, err := io.ReadFull(body, dst); err != nil {
-		return nil, fmt.Errorf("%w: read %q at offset %d: %w", ErrS3Corrupt, p.key, off, err)
+		return fmt.Errorf("%w: read %q at offset %d: %w", ErrS3Corrupt, p.key, off, err)
 	}
 	var extra [1]byte
 	if _, err := io.ReadFull(body, extra[:]); err != io.EOF {
 		if err == nil {
 			err = errors.New("unexpected trailing frame bytes")
 		}
-		return nil, fmt.Errorf("%w: read %q at offset %d: %w", ErrS3Corrupt, p.key, off, err)
+		return fmt.Errorf("%w: read %q at offset %d: %w", ErrS3Corrupt, p.key, off, err)
 	}
 	if sha256.Sum256(dst) != p.digests[id] {
-		return nil, fmt.Errorf("%w: frame digest mismatch for %q at offset %d", ErrS3Corrupt, p.key, off)
+		return fmt.Errorf("%w: frame digest mismatch for %q at offset %d", ErrS3Corrupt, p.key, off)
 	}
-	return dst, nil
+	return nil
 }
 
 func (s *s3ReadSource) get(ctx context.Context, key string, off, size, total int64) (_ *s3ObjectBody, err error) {

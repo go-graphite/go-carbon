@@ -220,10 +220,17 @@ func openPartInputWithFrames(root *os.Root, ref blob, magic string, compressed b
 }
 
 func newPartInput(src io.Reader, ref blob, magic string, compressed bool, onFrame func([]byte, uint32) error) (*partInput, error) {
-	h := sha256.New()
+	return newPartInputWithVerification(src, ref, magic, compressed, onFrame, true)
+}
+
+func newPartInputWithVerification(src io.Reader, ref blob, magic string, compressed bool, onFrame func([]byte, uint32) error, verify bool) (*partInput, error) {
 	read := &io.LimitedReader{R: src, N: int64(ref.Bytes) + 1}
-	var raw io.Reader = io.TeeReader(read, h)
-	p := &partInput{ref: ref, read: read, hash: h}
+	var raw io.Reader = read
+	p := &partInput{ref: ref, read: read}
+	if verify {
+		p.hash = sha256.New()
+		raw = io.TeeReader(read, p.hash)
+	}
 	if compressed {
 		var header [len(compressedMagic)]byte
 		if _, err := io.ReadFull(raw, header[:]); err != nil || string(header[:]) != compressedMagic {
@@ -263,7 +270,7 @@ func (p *partInput) finish() error {
 		}
 		return fmt.Errorf("readback %s: %w", p.ref.Name, err)
 	}
-	if p.read.N != 1 || !bytes.Equal(p.hash.Sum(nil), p.ref.SHA256[:]) {
+	if p.read.N != 1 || p.hash != nil && !bytes.Equal(p.hash.Sum(nil), p.ref.SHA256[:]) {
 		return fmt.Errorf("sealed %s digest or length mismatch", p.ref.Name)
 	}
 	return nil

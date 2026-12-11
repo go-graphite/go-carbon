@@ -359,6 +359,30 @@ memory cache. `concurrent-gets` bounds open response bodies across queries.
 GET. `startup-timeout` covers verification of the full inventory. Restart
 the listener after changing the manifest pins.
 
+### Cache the sealed inventory on local disk
+
+Add both settings under `[v2.prom-parts-s3]` to enable the disk cache.
+
+```toml
+cache-path = "/var/cache/go-carbon/prom-inventory"
+cache-bytes = 10737418240
+```
+
+Use a private local directory writable by one go-carbon process. The
+budget covers cached objects, frame ranges, their verification receipts,
+and writes in progress. The reader evicts the least recently used
+entries it can release. Files in use stay charged until their readers
+finish. An object larger than the budget is streamed from S3.
+
+Receipts bind verified bytes to the pinned publication, object key,
+SHA-256 and local file identity. A restart can reuse matching files and
+the verified frame locations without hashing the canonical objects
+again. The reader rebuilds query indexes from the canonical index bytes.
+Missing or invalid cache entries are fetched and verified against S3.
+Changing the budget or disabling the disk cache takes effect on restart.
+Omit both settings to stream directly from S3. To reclaim the cache
+directory manually, stop its reader first.
+
 ## Validate cached query results
 
 A frontend can send `X-Prom-Cache-Read: 1` on a Select that belongs to a

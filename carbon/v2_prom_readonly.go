@@ -13,6 +13,8 @@ import (
 	"github.com/go-graphite/go-carbon/carbonserver"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
+	"github.com/lomik/zapwriter"
+	"go.uber.org/zap"
 )
 
 type v2Config struct {
@@ -145,6 +147,9 @@ func (app *App) startV2PromReadOnly() error {
 	parts, err := config.openPromParts(ctx)
 	if err != nil {
 		return fmt.Errorf("open sealed Prometheus inventory: %w", err)
+	}
+	if config.PromPartsS3 != nil && config.PromPartsS3.CacheBytes > 0 {
+		zapwriter.Logger("app").Info("Opened cached Prometheus S3 inventory", zap.Uint64("inventory_bytes_hashed", parts.S3StartupBytesHashed()))
 	}
 	var history *prompart.HistoryReader
 	if h := config.PromHistory; h != nil && len(h.Tenants) != 0 {

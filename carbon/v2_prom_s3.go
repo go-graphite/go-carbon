@@ -19,11 +19,14 @@ type promPartsS3Config struct {
 	ConcurrentGets int               `toml:"concurrent-gets"`
 	StartupTimeout *Duration         `toml:"startup-timeout"`
 	RequestTimeout *Duration         `toml:"request-timeout"`
+	CachePath      string            `toml:"cache-path"`
+	CacheBytes     int64             `toml:"cache-bytes"`
 }
 
 func (s *promPartsS3Config) readerConfig() prompart.S3ReadConfig {
 	cfg := prompart.S3ReadConfig{
 		Bucket: s.Bucket, Manifests: s.Manifests, ConcurrentGets: s.ConcurrentGets,
+		CachePath: s.CachePath, CacheBytes: s.CacheBytes,
 		Client: s3store.Config{Region: s.Region, Endpoint: s.Endpoint, PathStyle: s.PathStyle},
 	}
 	if s.StartupTimeout != nil {
