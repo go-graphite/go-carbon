@@ -17,24 +17,34 @@ import (
 	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
-func TestG06PartReadback(t *testing.T) {
-	// Sealed by the G06 importer from importFixture, before native writes existed.
-	dir := filepath.Join("testdata", "g06")
-	digest := sha256.Sum256(mustRead(t, filepath.Join(dir, descriptorName)))
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		t.Fatal(err)
+func TestPredecessorPartReadback(t *testing.T) {
+	// Each part was sealed by the corresponding released writer.
+	oracle := readTSDBOracle(t, importFixture(t))
+	for _, tc := range []struct {
+		dir, version string
+	}{
+		{dir: "g06", version: localFloatVersion},
+		{dir: "g07", version: localNativeVersion},
+	} {
+		t.Run(tc.dir, func(t *testing.T) {
+			dir := filepath.Join("testdata", tc.dir)
+			digest := sha256.Sum256(mustRead(t, filepath.Join(dir, descriptorName)))
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			p, err := openPart(root, digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.close()
+			if p.desc.Version != tc.version {
+				t.Fatalf("wrong predecessor version: %+v", p.desc)
+			}
+			checkOracle(t, p, oracle)
+		})
 	}
-	defer root.Close()
-	p, err := openPart(root, digest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.close()
-	if p.desc.Version != localFloatVersion || p.desc.DataRawBytes != 0 {
-		t.Fatalf("wrong predecessor version: %+v", p.desc)
-	}
-	checkOracle(t, p, readTSDBOracle(t, importFixture(t)))
 }
 
 func TestPartVersionSelectsReader(t *testing.T) {
@@ -149,7 +159,12 @@ func TestImportNativeHistogramChunks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := p.readRun(r, len(want), runByteLimit(want))
+	var sealed sourceRun
+	if err := p.readSourceRun(r, &sealed); err != nil {
+		t.Fatal(err)
+	}
+	var decoder sampleDecoder
+	got, err := decoder.decode(t.Context(), sealed)
 	if err != nil {
 		t.Fatal(err)
 	}

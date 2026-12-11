@@ -109,6 +109,7 @@ func testImportBlockReadback(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	if report.Block != testBlockID || report.Tenant != testTenant || report.MinTime != -10 || report.MaxTime != 10 ||
+		report.SourceChunks != 4 || report.VerifiedSourceChunks != 4 ||
 		report.Series != 2 || report.Samples != 6 || report.Stale != 1 ||
 		report.VerifiedSeries != 2 || report.VerifiedSamples != 6 || report.VerifiedStale != 1 {
 		t.Fatalf("unexpected import report %+v", report)
@@ -151,7 +152,7 @@ func testImportBlockReadback(t *testing.T, dir string) {
 	}
 	defer p.close()
 	wantSource := v2part.Provenance{Incarnation: v2part.PartID(testBlockID), Stream: "tsdb-block", MinOrder: 1, MaxOrder: 1, Seq: 1}
-	if p.desc.Version != localNativeVersion || p.desc.Group != "prometheus" || p.desc.Source != wantSource ||
+	if p.desc.Version != localSourceVersion || p.desc.Group != "prometheus" || p.desc.Source != wantSource ||
 		p.desc.SourceBounds != (sourceBounds{MinTime: -10, MaxTime: 11}) ||
 		report.Part != hex.EncodeToString(p.desc.Part[:]) {
 		t.Fatalf("unexpected descriptor identity or provenance: %+v", p.desc)
@@ -173,7 +174,14 @@ func testImportBlockReadback(t *testing.T, dir string) {
 	if !reflect.DeepEqual(oracle[0].points, []pointBits{{-10, 1 << 63}, {0, 0x7ff800000000003a}, {3, value.StaleNaN}, {10, 0}}) {
 		t.Fatalf("fixture did not preserve the intended TSDB bits: %+v", oracle[0].points)
 	}
-	checkOracle(t, p, oracle)
+	src, _, _, err := readSourceBlock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.close()
+	if _, err := verifyPart(t.Context(), p, src); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := ImportBlock(t.Context(), dir, testTenant, first); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("reimport to occupied directory: %v", err)
 	}
@@ -310,7 +318,7 @@ func TestImportBlockSourceErrors(t *testing.T) {
 			if tc.corrupt {
 				path := filepath.Join(dir, "chunks", "000001")
 				data := mustRead(t, path)
-				data[len(data)-1] ^= 0x1
+				data[len(data)-5] ^= 0x1
 				if err := os.WriteFile(path, data, 0600); err != nil {
 					t.Fatal(err)
 				}

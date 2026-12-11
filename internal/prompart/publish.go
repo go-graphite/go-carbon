@@ -85,6 +85,7 @@ func publishPart(ctx context.Context, dest string, d partDescriptor, src sourceB
 		Descriptor: hex.EncodeToString(digest[:]),
 		MinTime:    d.MinMS, MaxTime: d.MaxMS, Series: d.Series, Samples: d.Samples, Stale: d.Stale,
 		VerifiedSeries: counts.series, VerifiedSamples: counts.samples, VerifiedStale: counts.stale, PartBytes: size,
+		SourceChunks: d.SourceChunks, VerifiedSourceChunks: counts.sourceChunks,
 	}, nil
 }
 
@@ -127,13 +128,13 @@ func buildPart(ctx context.Context, stage *os.Root, d partDescriptor, src source
 		return d, v2part.Digest{}, 0, err
 	}
 	defer indexFrames.enc.Close()
-	if _, err := io.WriteString(dataFrames, rawDataMagic); err != nil {
+	if _, err := io.WriteString(dataFrames, d.dataMagic()); err != nil {
 		return d, v2part.Digest{}, 0, err
 	}
 	if _, err := io.WriteString(indexFrames, floatIndexMagic); err != nil {
 		return d, v2part.Digest{}, 0, err
 	}
-	d.DataRawBytes = uint64(len(rawDataMagic))
+	d.DataRawBytes = uint64(len(d.dataMagic()))
 	b := partBuilder{data: dataFrames, index: indexFrames, desc: d}
 	decoder := sampleDecoder{source: src}
 	err = src.scan(ctx, d.Tenant, d.blockBounds(), func(s sourceSeries) error {
@@ -141,7 +142,7 @@ func buildPart(ctx context.Context, stage *os.Root, d partDescriptor, src source
 		if err != nil {
 			return err
 		}
-		return b.addRow(s.labels, points)
+		return b.addSourceRow(s.labels, decoder.prepared, points)
 	})
 	if err != nil {
 		return d, v2part.Digest{}, 0, err

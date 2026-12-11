@@ -10,23 +10,26 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
 
 // ImportReport describes the sealed part and its completed readback.
 type ImportReport struct {
-	Tenant          string    `json:"tenant"`
-	Block           ulid.ULID `json:"block"`
-	Part            string    `json:"part"`
-	Descriptor      string    `json:"descriptorSHA256"`
-	MinTime         int64     `json:"minTime"`
-	MaxTime         int64     `json:"maxTime"`
-	Series          uint64    `json:"series"`
-	Samples         uint64    `json:"samples"`
-	Stale           uint64    `json:"stale"`
-	VerifiedSeries  uint64    `json:"verifiedSeries"`
-	VerifiedSamples uint64    `json:"verifiedSamples"`
-	VerifiedStale   uint64    `json:"verifiedStale"`
-	PartBytes       uint64    `json:"partBytes"`
+	Tenant               string    `json:"tenant"`
+	Block                ulid.ULID `json:"block"`
+	Part                 string    `json:"part"`
+	Descriptor           string    `json:"descriptorSHA256"`
+	MinTime              int64     `json:"minTime"`
+	MaxTime              int64     `json:"maxTime"`
+	Series               uint64    `json:"series"`
+	Samples              uint64    `json:"samples"`
+	Stale                uint64    `json:"stale"`
+	VerifiedSeries       uint64    `json:"verifiedSeries"`
+	VerifiedSamples      uint64    `json:"verifiedSamples"`
+	VerifiedStale        uint64    `json:"verifiedStale"`
+	SourceChunks         uint64    `json:"sourceChunks,omitempty"`
+	VerifiedSourceChunks uint64    `json:"verifiedSourceChunks,omitempty"`
+	PartBytes            uint64    `json:"partBytes"`
 }
 
 // ImportBlock reads a closed TSDB block and publishes exactly one verified
@@ -44,7 +47,7 @@ func ImportBlock(ctx context.Context, dir, tenant, dest string) (report ImportRe
 	}
 	defer src.close()
 	desc := partDescriptor{
-		Version: localNativeVersion, TimeUnit: "ms", Tenant: tenant, Group: intakeGroup,
+		Version: localSourceVersion, TimeUnit: "ms", Tenant: tenant, Group: intakeGroup,
 		Source: v2part.Provenance{
 			Incarnation: v2part.PartID(id), Stream: importStream, MinOrder: 1, MaxOrder: 1, Seq: 1,
 		},
@@ -55,70 +58,96 @@ func ImportBlock(ctx context.Context, dir, tenant, dest string) (report ImportRe
 
 type sampleDecoder struct {
 	source   sourceBlock
-	iterator chunkenc.Iterator
+	prepared sourceRun
 	samples  []sample
 }
 
 func (d *sampleDecoder) read(ctx context.Context, s sourceSeries) ([]sample, error) {
-	clear(d.samples)
-	d.samples = d.samples[:0]
-	deleted, err := d.source.deletions.Get(s.ref)
-	if err != nil {
+	if err := d.source.prepareSourceRun(ctx, s, &d.prepared); err != nil {
 		return nil, err
 	}
-	for _, meta := range s.chunks {
+	return d.decode(ctx, d.prepared)
+}
+
+func (d *sampleDecoder) decode(ctx context.Context, run sourceRun) ([]sample, error) {
+	clear(d.samples)
+	d.samples = d.samples[:0]
+	deleted := run.deleted
+	var it chunkenc.Iterator
+	for _, chunk := range run.chunks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		chunk, iterable, err := d.source.chunks.ChunkOrIterable(meta)
+		var err error
+		it, deleted, err = d.appendChunk(chunk, it, deleted)
 		if err != nil {
-			return nil, fmt.Errorf("read chunk %d: %w", meta.Ref, err)
-		}
-		if iterable != nil || chunk == nil {
-			return nil, fmt.Errorf("unsupported TSDB iterable chunk %d", meta.Ref)
-		}
-		d.iterator = chunk.Iterator(d.iterator)
-		var count int
-		var prev int64
-		for typ := d.iterator.Next(); typ != chunkenc.ValNone; typ = d.iterator.Next() {
-			t := d.iterator.AtT()
-			if t < meta.MinTime || t > meta.MaxTime {
-				return nil, fmt.Errorf("sample %d outside indexed chunk bounds [%d, %d]", t, meta.MinTime, meta.MaxTime)
-			}
-			if count > 0 && t <= prev {
-				return nil, errors.New("unordered TSDB samples")
-			}
-			count++
-			prev = t
-			for len(deleted) != 0 && t > deleted[0].Maxt {
-				deleted = deleted[1:]
-			}
-			if len(deleted) != 0 && deleted[0].InBounds(t) {
-				continue
-			}
-			point := sample{Timestamp: t}
-			switch typ {
-			case chunkenc.ValFloat:
-				_, point.Value = d.iterator.At()
-			case chunkenc.ValHistogram:
-				_, h := d.iterator.AtHistogram(nil)
-				point.Histogram = &histogramwire.Histogram{Timestamp: t, Int: h}
-			case chunkenc.ValFloatHistogram:
-				_, h := d.iterator.AtFloatHistogram(nil)
-				point.Histogram = &histogramwire.Histogram{Timestamp: t, Float: h}
-			default:
-				return nil, fmt.Errorf("unsupported TSDB sample type %v in chunk %d", typ, meta.Ref)
-			}
-			d.samples = append(d.samples, point)
-		}
-		if err := d.iterator.Err(); err != nil {
-			return nil, fmt.Errorf("decode chunk %d: %w", meta.Ref, err)
-		}
-		if count == 0 || count != chunk.NumSamples() {
-			return nil, fmt.Errorf("invalid sample count in chunk %d", meta.Ref)
+			return nil, fmt.Errorf("decode source chunk %d: %w", chunk.Ref, err)
 		}
 	}
 	return d.samples, nil
+}
+
+func (d *sampleDecoder) appendChunk(chunk sourceChunk, it chunkenc.Iterator, deleted tombstones.Intervals) (
+	result chunkenc.Iterator, remainder tombstones.Intervals, err error,
+) {
+	// Some chunk decoders assume a valid encoding header.
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("invalid encoded TSDB chunk: %v", p)
+		}
+	}()
+
+	it = chunk.Chunk.Iterator(it)
+	var count int
+	var prev int64
+	for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
+		t := it.AtT()
+		if t < chunk.MinTime || t > chunk.MaxTime {
+			return nil, nil, fmt.Errorf("sample %d outside indexed chunk bounds [%d, %d]", t, chunk.MinTime, chunk.MaxTime)
+		}
+		if count == 0 && t != chunk.MinTime {
+			return nil, nil, errors.New("first sample does not match indexed chunk bounds")
+		}
+		if count > 0 && t <= prev {
+			return nil, nil, errors.New("unordered TSDB samples")
+		}
+		count++
+		prev = t
+		for len(deleted) != 0 && t > deleted[0].Maxt {
+			deleted = deleted[1:]
+		}
+		if len(deleted) != 0 && deleted[0].InBounds(t) {
+			continue
+		}
+		d.samples = append(d.samples, sampleFromIterator(it, typ))
+	}
+	if err := it.Err(); err != nil {
+		return nil, nil, err
+	}
+	if count == 0 || count != chunk.Chunk.NumSamples() {
+		return nil, nil, errors.New("invalid sample count")
+	}
+	if prev != chunk.MaxTime {
+		return nil, nil, errors.New("last sample does not match indexed chunk bounds")
+	}
+	return it, deleted, nil
+}
+
+func sampleFromIterator(it chunkenc.Iterator, typ chunkenc.ValueType) sample {
+	point := sample{Timestamp: it.AtT(), StartTimestamp: it.AtST()}
+	switch typ {
+	case chunkenc.ValFloat:
+		_, point.Value = it.At()
+	case chunkenc.ValHistogram:
+		_, h := it.AtHistogram(nil)
+		point.Histogram = &histogramwire.Histogram{Timestamp: point.Timestamp, Int: h}
+	case chunkenc.ValFloatHistogram:
+		_, h := it.AtFloatHistogram(nil)
+		point.Histogram = &histogramwire.Histogram{Timestamp: point.Timestamp, Float: h}
+	default:
+		panic(fmt.Sprintf("unsupported TSDB sample type %v", typ))
+	}
+	return point
 }
 
 // runByteLimit bounds the native wire size using the original TSDB samples.
@@ -147,36 +176,54 @@ func runByteLimit(points []sample) uint64 {
 // source. Float and histogram equality compare the raw bits.
 func verifyPart(ctx context.Context, p *partReader, src sourceBlock) (counts sampleCounts, err error) {
 	decoder := sampleDecoder{source: src}
+	var readback sampleDecoder
+	var sealed sourceRun
 	err = src.scan(ctx, p.desc.Tenant, p.desc.blockBounds(), func(s sourceSeries) error {
 		want, err := decoder.read(ctx, s)
-		if err != nil || len(want) == 0 {
+		if err != nil {
 			return err
+		}
+		sourceFormat := p.desc.Version == localSourceVersion
+		if sourceFormat && len(s.chunks) == 0 || !sourceFormat && len(want) == 0 {
+			return nil
 		}
 		r, err := p.next(s.labels)
 		if err != nil {
 			return err
 		}
-		got, err := p.readRun(r, len(want), runByteLimit(want))
+		var got []sample
+		if sourceFormat {
+			if err := p.readSourceRun(r, &sealed); err != nil {
+				return err
+			}
+			if !equalSourceRun(decoder.prepared, sealed) {
+				return errors.New("readback source chunk provenance differs from TSDB")
+			}
+			got, err = readback.decode(ctx, sealed)
+			counts.sourceRows++
+			counts.sourceChunks += uint64(len(sealed.chunks))
+		} else {
+			got, err = p.readRun(r, len(want), runByteLimit(want))
+		}
 		if err != nil {
 			return err
 		}
+		if len(got) != len(want) {
+			return errors.New("readback sample count differs from TSDB")
+		}
 		for i, expected := range want {
 			point := got[i]
-			if point.Timestamp != expected.Timestamp || !equalSampleValue(point, expected) {
+			if point.Timestamp != expected.Timestamp || sourceFormat && point.StartTimestamp != expected.StartTimestamp || !equalSampleValue(point, expected) {
 				return fmt.Errorf("readback sample differs at time %d", expected.Timestamp)
 			}
-			if point.stale() {
-				counts.stale++
-			}
 		}
-		counts.series++
-		counts.samples += uint64(len(want))
+		counts.addSamples(got)
 		return nil
 	})
 	if err != nil {
 		return counts, err
 	}
-	if counts != (sampleCounts{p.desc.Series, p.desc.Samples, p.desc.Stale}) {
+	if !counts.match(p.desc) {
 		return counts, errors.New("readback counts differ from descriptor")
 	}
 	return counts, p.finish()
@@ -190,5 +237,26 @@ func equalSampleValue(a, b sample) bool {
 }
 
 type sampleCounts struct {
-	series, samples, stale uint64
+	series, samples, stale   uint64
+	sourceRows, sourceChunks uint64
+}
+
+func (c *sampleCounts) addSamples(points []sample) {
+	if len(points) == 0 {
+		return
+	}
+	c.series++
+	c.samples += uint64(len(points))
+	for _, p := range points {
+		if p.stale() {
+			c.stale++
+		}
+	}
+}
+
+func (c sampleCounts) match(d partDescriptor) bool {
+	return c == (sampleCounts{
+		series: d.Series, samples: d.Samples, stale: d.Stale,
+		sourceRows: d.SourceRows, sourceChunks: d.SourceChunks,
+	})
 }

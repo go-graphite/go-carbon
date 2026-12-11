@@ -27,6 +27,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	usage := func() {
 		fmt.Fprintln(stderr, "Usage: prom-blockimport verify -tenant TENANT BLOCK_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -dest PART_DIR BLOCK_DIR")
+		fmt.Fprintln(stderr, "       prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] PART_DIR DESCRIPTOR_SHA256 [...]")
 		fmt.Fprintln(stderr, "       prom-blockimport -version")
 	}
 	if len(args) == 1 {
@@ -38,6 +39,9 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 			usage()
 			return 0
 		}
+	}
+	if len(args) > 0 && args[0] == "select" {
+		return runSelect(ctx, args[1:], out, stderr)
 	}
 	if len(args) == 0 || (args[0] != "verify" && args[0] != "import") {
 		usage()

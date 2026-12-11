@@ -34,21 +34,24 @@ Choose a new destination directory under an existing writable parent. Keep the
 source block immutable until the command exits. The importer accepts float,
 integer histogram, and float histogram chunks and applies each series' TSDB
 tombstones. It preserves surviving sample timestamps, float bits and native
-histogram fields, including stale markers. Zero surviving samples produce an
-empty sealed part.
+histogram fields, including stale markers. Source provenance is retained for
+fully deleted series, too.
 
 A successful command publishes one directory containing `data.part`,
 `index.bin`, and `descriptor.json`. The descriptor records the format, tenant,
 source block identity and bounds, sample coverage, and the length and SHA-256
-of each object. New parts use `prom-part-local-native-v1`. They store one run
-per surviving series in source index order. Runs contain packed scalar or
-native histogram frames, and both files use checksummed Zstandard blocks.
-The local reader uses the descriptor version to open the corresponding layout,
-including fixed-width `prom-part-local-float-v1` parts.
+of each object. New parts use `prom-part-local-source-v1` and store one row per
+source series. The row key is the ordered label tuple. Each chunk carries its
+original reference, encoding, indexed bounds and SHA-256. The importer packs
+XOR chunks when it can reconstruct the exact source bytes in less space. It
+keeps the original payload for other chunks. Both files use checksummed
+Zstandard blocks. The local reader can also open `prom-part-local-native-v1`
+and `prom-part-local-float-v1` parts by descriptor version.
 
 The importer builds and syncs files in a private sibling directory. It opens
-that seal with the expected descriptor digest and checks labels, timestamps,
-float bits and histogram fields against another pass over the source. It then renames the
+that seal with the expected descriptor digest and checks row keys, chunk
+references, bounds, digests and surviving samples against another pass over
+the source. It then renames the
 complete directory into place and syncs the parent. Failures before rename
 remove the temporary directory. If the process is forcibly terminated before
 rename, a hidden `.prom-part-*` directory can be removed once the importer has
@@ -57,5 +60,25 @@ complete part whose durability could not be confirmed.
 
 On success the JSON report includes the sealed part ID and descriptor SHA-256,
 coverage in milliseconds, series and sample counts (including stale markers),
-verified counts and total bytes across the three files. Import uses exits 1 and
-2 for operational and usage errors, respectively.
+source and verified chunk counts, and total bytes across the three files.
+Import uses exits 1 and 2 for operational and usage errors, respectively.
+
+## Select raw samples from sealed source parts
+
+```sh
+./prom-blockimport select -tenant example.team -start 0 -end 100 \
+  -match '__name__=request_total' ./sealed-part "$DESCRIPTOR_SHA256"
+```
+
+Use the descriptor digest from each part's import receipt. Pass additional
+directory and digest pairs to read several blocks for the same tenant. The
+selector scans and verifies all supplied source parts before writing a JSON
+array of series. Both time bounds are inclusive. Repeat `-match` to require
+several exact label matches. Samples carry their timestamp and exact float
+bits in hexadecimal or their typed histogram payload in base64.
+
+Within an overlapping window the selector uses Prometheus's chained storage
+merge. Blocks enter the merge ordered by their original minimum time and ULID.
+For conflicting samples at the same timestamp, the first iterator selected by
+that merge supplies the value and the other samples at that timestamp are
+skipped. A different window can change which iterator wins.

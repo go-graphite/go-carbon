@@ -14,6 +14,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/filesync"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart/internal/promcodec"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/prometheus/prometheus/model/value"
 )
 
@@ -30,9 +31,10 @@ const (
 )
 
 type sample struct {
-	Timestamp int64
-	Value     float64
-	Histogram *histogramwire.Histogram
+	Timestamp      int64
+	StartTimestamp int64
+	Value          float64
+	Histogram      *histogramwire.Histogram
 }
 
 func (s sample) stale() bool {
@@ -56,27 +58,31 @@ type partBuilder struct {
 	data, index  io.Writer
 	desc         partDescriptor
 	dataRow, row []byte
+	sourceWriter sourceChunkWriter
 }
 
-func (b *partBuilder) addRow(labels []prom.Label, samples []sample) error {
-	if len(samples) == 0 {
+func (b *partBuilder) addSourceRow(labels []prom.Label, src sourceRun, points []sample) error {
+	if len(src.chunks) == 0 {
 		return nil
 	}
-	var err error
-	b.dataRow, err = appendSeriesRun(b.dataRow[:0], samples)
-	if err != nil {
-		return err
+	b.dataRow = b.sourceWriter.appendRun(b.dataRow[:0], src)
+	r := run{b.desc.DataRawBytes, uint64(len(b.dataRow)), src.chunks[0].MinTime, src.chunks[len(src.chunks)-1].MaxTime}
+	b.desc.SourceRows++
+	b.desc.SourceChunks += uint64(len(src.chunks))
+	b.recordSamples(points)
+	return b.writeRun(labels, r)
+}
+
+func (b *partBuilder) recordSamples(samples []sample) {
+	if len(samples) == 0 {
+		return
 	}
-	r := run{b.desc.DataRawBytes, uint64(len(b.dataRow)), samples[0].Timestamp, samples[len(samples)-1].Timestamp}
-	if _, err := b.data.Write(b.dataRow); err != nil {
-		return err
-	}
-	b.desc.DataRawBytes += r.Bytes
+	first, last := samples[0].Timestamp, samples[len(samples)-1].Timestamp
 	if b.desc.Series == 0 {
-		b.desc.MinMS, b.desc.MaxMS = r.MinMS, r.MaxMS
+		b.desc.MinMS, b.desc.MaxMS = first, last
 	} else {
-		b.desc.MinMS = min(b.desc.MinMS, r.MinMS)
-		b.desc.MaxMS = max(b.desc.MaxMS, r.MaxMS)
+		b.desc.MinMS = min(b.desc.MinMS, first)
+		b.desc.MaxMS = max(b.desc.MaxMS, last)
 	}
 	for _, s := range samples {
 		if s.stale() {
@@ -85,8 +91,19 @@ func (b *partBuilder) addRow(labels []prom.Label, samples []sample) error {
 	}
 	b.desc.Series++
 	b.desc.Samples += uint64(len(samples))
-	b.row = appendRow(b.row[:0], labels, r)
-	_, err = b.index.Write(b.row)
+}
+
+func (b *partBuilder) writeRun(labels []prom.Label, r run) error {
+	if _, err := b.data.Write(b.dataRow); err != nil {
+		return err
+	}
+	b.desc.DataRawBytes += r.Bytes
+	b.row = appendSourceRowKey(b.row[:0], labels)
+	if b.desc.Version == localSourceVersion && len(b.row) > v2part.MaxNameBytes {
+		return errors.New("source row key exceeds limit")
+	}
+	b.row = appendRunIndex(b.row, r)
+	_, err := b.index.Write(b.row)
 	return err
 }
 
@@ -183,12 +200,7 @@ func appendText(b []byte, s string) []byte {
 	return append(b, s...)
 }
 
-func appendRow(b []byte, labels []prom.Label, r run) []byte {
-	b = binary.AppendUvarint(b, uint64(len(labels)))
-	for _, label := range labels {
-		b = appendText(b, label.Name)
-		b = appendText(b, label.Value)
-	}
+func appendRunIndex(b []byte, r run) []byte {
 	b = binary.AppendUvarint(b, r.Offset)
 	b = binary.AppendUvarint(b, r.Bytes)
 	b = binary.AppendVarint(b, r.MinMS)

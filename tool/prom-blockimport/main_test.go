@@ -65,6 +65,19 @@ func TestRunVerify(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dest, "descriptor.json")); err != nil {
 		t.Fatal(err)
 	}
+	out.Reset()
+	stderr.Reset()
+	selectArgs := []string{"select", "-tenant", "example", "-start", "10", "-end", "10", dest, imported.Descriptor}
+	if code := run(t.Context(), selectArgs, &out, &stderr); code != 0 || stderr.Len() != 0 || out.String() != "[]\n" {
+		t.Fatalf("select code = %d, stdout = %q, stderr = %q", code, &out, &stderr)
+	}
+	out.Reset()
+	selectArgs[len(selectArgs)-1] = strings.Repeat("0", 64)
+	if code := run(t.Context(), selectArgs, &out, &stderr); code != 1 || out.Len() != 0 ||
+		!strings.Contains(stderr.String(), "descriptor digest mismatch") {
+		t.Fatalf("select with wrong seal: code = %d, stdout = %q, stderr = %q", code, &out, &stderr)
+	}
+
 }
 
 func TestRunVerifyErrors(t *testing.T) {
