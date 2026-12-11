@@ -2,14 +2,21 @@ package carbon
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/oklog/ulid/v2"
 )
 
 func TestClassicConfigWithoutPromReadOnly(t *testing.T) {
@@ -229,7 +236,8 @@ prom-read-only = true
 		{name: "absolute bucket", options: "file-bucket = " + strconv.Quote(root)},
 		{name: "directory absent", options: "file-bucket = " + strconv.Quote(filepath.Join(root, "missing")), wantErr: "open Prometheus history"},
 		{name: "relative bucket", options: "file-bucket = \"relative\"", wantErr: "file-bucket must be absolute"},
-		{name: "unsupported cutover", options: "file-bucket = " + strconv.Quote(root) + "\ncutover-ms = 1", wantErr: "unsupported v2.prom-read-only setting"},
+		{name: "cutover without native inventory", options: "file-bucket = " + strconv.Quote(root) + "\ncutover-ms = 1", wantErr: "cutover-ms requires a native Prometheus inventory"},
+		{name: "zero history timeout", options: "file-bucket = " + strconv.Quote(root) + "\nstartup-header-prepare-timeout = \"0s\"", wantErr: "startup-header-prepare-timeout must be positive"},
 		{name: "missing bucket", wantErr: "file-bucket must be absolute"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -327,5 +335,64 @@ cache-dir = ` + strconv.Quote(root) + "\n"
 				t.Fatalf("S3 mount = %+v", mount)
 			}
 		})
+	}
+}
+
+func TestPromHistoryHeaderStartupTimeout(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "example")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "example")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	block := ulid.ULID{15: 1}.String()
+	prefix := "/example-history/archive/example.team/" + block
+	var requestedHeader atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/example-history":
+			fmt.Fprintf(w, `<ListBucketResult><Contents><Key>archive/example.team/%s/meta.json</Key></Contents></ListBucketResult>`, block)
+		case prefix + "/meta.json":
+			fmt.Fprintf(w, `{"ulid":%q,"version":1,"minTime":1,"maxTime":10}`, block)
+		case prefix + "/index":
+			if r.Method == http.MethodHead {
+				w.Header().Set("ETag", `"index-v1"`)
+				w.Header().Set("Content-Length", "1000")
+				return
+			}
+			requestedHeader.Store(true)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+				http.Error(w, "startup cancellation did not reach the object read", http.StatusInternalServerError)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	app := New("")
+	app.Config = NewConfig()
+	app.Config.V2 = &v2Config{PromHistory: &promHistoryConfig{Tenants: map[string]promHistoryTenantConfig{
+		"example.team": {
+			StartupHeaderPrepareTimeout: &Duration{150 * time.Millisecond},
+			S3: &promHistoryS3Config{
+				Bucket: "example-history", Prefix: "archive/example.team", Region: "us-east-1",
+				Endpoint: server.URL, PathStyle: true, CacheDir: t.TempDir(), HeaderCacheBytes: 64 << 10,
+			},
+		},
+	}}}
+	app.Config.Carbonserver.Listen = "127.0.0.1:0"
+	start := time.Now()
+	err := app.startV2PromReadOnly()
+	if app.Carbonserver != nil {
+		t.Cleanup(func() { _ = app.Carbonserver.Stop() })
+		t.Error("listener started with an incomplete history snapshot")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "example.team") {
+		t.Fatalf("startup = %v, want tenant history deadline", err)
+	}
+	if !requestedHeader.Load() {
+		t.Error("startup timed out before fetching the sparse header")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("150ms startup timer returned after %v", elapsed)
 	}
 }

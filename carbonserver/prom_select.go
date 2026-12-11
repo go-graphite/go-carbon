@@ -38,7 +38,7 @@ func (listener *CarbonserverListener) SetPromQueryLimits(policy promwire.QueryLi
 	listener.promQueryLimits = policy
 }
 
-// SetPromHistory mounts read-only file buckets for specific tenants. Call
+// SetPromHistory mounts read-only history buckets for specific tenants. Call
 // it before Listen. The listener closes the history after draining queries.
 func (listener *CarbonserverListener) SetPromHistory(history *prompart.HistoryReader) {
 	listener.promHistory = history
@@ -71,6 +71,10 @@ type promReadSource interface {
 }
 
 func (listener *CarbonserverListener) promSource(tenant string) promReadSource {
+	if source, ok := listener.promHistory.CutoverReader(tenant, listener.promParts); ok {
+		// A native-only inventory version cannot validate a cutover read.
+		return source
+	}
 	if listener.promParts == nil || listener.promHistory.HasTenant(tenant) {
 		return listener.promHistory
 	}

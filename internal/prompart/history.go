@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/mimirblocks"
@@ -21,7 +22,13 @@ import (
 // HistoryReader pins a bucket snapshot for each explicitly mounted tenant.
 type HistoryReader struct {
 	mu      sync.RWMutex
-	tenants map[string][]*mimirblocks.Block
+	tenants map[string]historyMount
+}
+
+type historyMount struct {
+	blocks     []*mimirblocks.Block
+	cutoverMS  int64
+	hasCutover bool
 }
 
 func OpenHistoryReader(ctx context.Context, dirs map[string]string) (*HistoryReader, error) {
@@ -34,25 +41,40 @@ func OpenHistoryReader(ctx context.Context, dirs map[string]string) (*HistoryRea
 
 // HistorySource opens one startup snapshot for a mounted tenant.
 type HistorySource struct {
-	FileBucket string
-	S3Bucket   *mimirblocks.S3Config
+	FileBucket     string
+	S3Bucket       *mimirblocks.S3Config
+	CutoverMS      *int64
+	StartupTimeout time.Duration
 }
 
-func (s HistorySource) open(ctx context.Context) ([]*mimirblocks.Block, error) {
-	if s.S3Bucket != nil {
-		return mimirblocks.OpenS3Blocks(ctx, *s.S3Bucket)
+func (s HistorySource) open(ctx context.Context) (mount historyMount, err error) {
+	if s.StartupTimeout < 0 {
+		return mount, errors.New("history startup timeout must be nonnegative")
 	}
-	return mimirblocks.OpenBlocks(ctx, s.FileBucket)
+	if s.StartupTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.StartupTimeout)
+		defer cancel()
+	}
+	if s.S3Bucket != nil {
+		mount.blocks, err = mimirblocks.OpenS3Blocks(ctx, *s.S3Bucket)
+	} else {
+		mount.blocks, err = mimirblocks.OpenBlocks(ctx, s.FileBucket)
+	}
+	if s.CutoverMS != nil {
+		mount.cutoverMS, mount.hasCutover = *s.CutoverMS, true
+	}
+	return mount, err
 }
 
 func OpenHistorySources(ctx context.Context, sources map[string]HistorySource) (*HistoryReader, error) {
-	r := &HistoryReader{tenants: make(map[string][]*mimirblocks.Block, len(sources))}
+	r := &HistoryReader{tenants: make(map[string]historyMount, len(sources))}
 	for _, tenant := range slices.Sorted(maps.Keys(sources)) {
-		blocks, err := sources[tenant].open(ctx)
+		mount, err := sources[tenant].open(ctx)
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("tenant %q: %w", tenant, err), r.Close())
 		}
-		r.tenants[tenant] = blocks
+		r.tenants[tenant] = mount
 	}
 	return r, nil
 }
@@ -71,8 +93,8 @@ func (r *HistoryReader) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var err error
-	for _, blocks := range r.tenants {
-		for _, block := range blocks {
+	for _, mount := range r.tenants {
+		for _, block := range mount.blocks {
 			err = errors.Join(err, block.Close())
 		}
 	}
@@ -96,34 +118,42 @@ func (r *HistoryReader) SelectWithChunkBytes(ctx context.Context, req prom.Selec
 }
 
 func (r *HistoryReader) selectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, packFloats bool, maxChunkBytes int64) ([]prom.SelectSeries, int64, error) {
+	var rows []prom.SelectSeries
+	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
+	err := r.visitSelect(ctx, req, &accounting, func(sets []storage.SeriesSet) error {
+		var err error
+		rows, err = collectSelectRows(ctx, sets, req.LabelsOnly, packFloats, selectReadWindows(req))
+		return err
+	})
+	return rows, accounting.chunkBytes, err
+}
+
+func (r *HistoryReader) visitSelect(ctx context.Context, req prom.SelectRequest, accounting *queryAccounting, visit func([]storage.SeriesSet) error) error {
 	plan, err := planSelect(ctx, req)
 	if err != nil {
-		return nil, 0, err
+		return err
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.tenants == nil {
-		return nil, 0, os.ErrClosed
+		return os.ErrClosed
 	}
-	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
 	if plan.labelsOnly {
 		accounting.limits.MaxFetchedChunks = 0
 		accounting.limits.MaxSamples = 0
 	}
 	var sets []storage.SeriesSet
-	for _, block := range r.tenants[plan.tenant] {
+	for _, block := range r.tenants[plan.tenant].blocks {
 		if !block.Overlaps(plan.window.start, plan.window.end) {
 			continue
 		}
-		rows, err := selectHistoryBlock(ctx, block, plan, &accounting)
+		rows, err := selectHistoryBlock(ctx, block, plan, accounting)
 		if err != nil {
-			return nil, 0, err
+			return err
 		}
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
-	// Apply the requested windows after full-fetch accounting and merging.
-	rows, err := collectSelectRows(ctx, sets, plan.labelsOnly, packFloats, selectReadWindows(req))
-	return rows, accounting.chunkBytes, err
+	return visit(sets)
 }
 
 func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {
@@ -184,25 +214,32 @@ func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan sele
 }
 
 func (r *HistoryReader) DiscoverLabels(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]string, error) {
+	values := make(map[string]struct{})
+	var count int64
+	if err := r.discoverLabels(ctx, req, limits, &count, values); err != nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(values)), ctx.Err()
+}
+
+func (r *HistoryReader) discoverLabels(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, count *int64, values map[string]struct{}) error {
 	plan, err := planSelect(ctx, req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.tenants == nil {
-		return nil, os.ErrClosed
+		return os.ErrClosed
 	}
-	values := make(map[string]struct{})
-	var count int64
-	for _, block := range r.tenants[plan.tenant] {
+	for _, block := range r.tenants[plan.tenant].blocks {
 		if !block.Overlaps(plan.window.start, plan.window.end) {
 			continue
 		}
 		if len(plan.matchers) == 0 {
 			found, err := block.Labels(ctx, req.Label)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			for _, value := range found {
 				values[strings.Clone(value)] = struct{}{}
@@ -216,15 +253,15 @@ func (r *HistoryReader) DiscoverLabels(ctx context.Context, req prom.SelectReque
 				}
 				return nil
 			}
-			if err := chargeQueryLimit(&count, 1, limits.MaxFetchedSeries, prom.FetchedSeriesLimit); err != nil {
+			if err := chargeQueryLimit(count, 1, limits.MaxFetchedSeries, prom.FetchedSeriesLimit); err != nil {
 				return err
 			}
 			key.Range(func(l labels.Label) { values[l.Name] = struct{}{} })
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return slices.Sorted(maps.Keys(values)), ctx.Err()
+	return ctx.Err()
 }

@@ -268,10 +268,55 @@ file-bucket = "/var/lib/tsdb/example.team"
 
 Apply the receiver and storage settings for read-only mode as usual. Add
 `prom-parts-path` under `[v2]` when other tenants use an imported inventory.
-A mounted tenant uses its file bucket for the full query window. At the
-frontend cutover, send that tenant's requests to this listener after checking
+A mount without a cutover serves the tenant's full query window. At the
+frontend switch, send that tenant's requests to this listener after checking
 the mounted block inventory. Select, series, label names and label values use
 the same read-only API as imported inventories.
+
+### Cut over a tenant to the native inventory
+
+Configure `cutover-ms` as a signed Unix timestamp in milliseconds on the
+tenant mount. Set `prom-parts-path` or `prom-parts-s3` to a verified native
+inventory containing the tenant's data from that instant onward. Before
+switching traffic, check both inventories against the chosen boundary.
+
+```toml
+[v2]
+enabled = true
+prom-read-only = true
+prom-parts-path = "/var/lib/go-carbon/prometheus-parts"
+
+[v2.prom-history.tenants."example.team"]
+cutover-ms = 1735689600000
+startup-header-prepare-timeout = "2m"
+
+[v2.prom-history.tenants."example.team".s3]
+bucket = "example-metrics-history"
+prefix = "archive/example.team"
+region = "us-east-1"
+cache-dir = "/var/cache/go-carbon/example-team-history"
+header-cache-bytes = 268435456
+disk-page-cache-bytes = 34359738368
+page-cache-bytes = 33554432
+```
+
+History owns sample timestamps strictly below the cutover. Native parts
+own timestamps at and above it. A Select spanning the boundary merges
+both sides by series and timestamp before evaluating a window or returning
+samples to the frontend. The fetch bounds include the selector's lookback
+or range, so an evaluation after cutover can use older history samples.
+Source series are counted once per label set. Chunk and byte limits count
+physical chunks fetched on either side against one request budget.
+Discovery uses the index of each source's overlapping blocks and unions
+the results. Cutover tenants bypass result cache versions until both
+sources can be included in the version.
+
+The listener opens only after the history snapshot and its headers are
+ready. The optional positive `startup-header-prepare-timeout` caps each
+mount's preparation. S3 mounts also retain their `startup-timeout` cap
+(five minutes by default). The earlier deadline applies. An expired
+history deadline fails startup so the listener cannot serve partial
+answers. Restart the listener after changing the mount or boundary.
 
 ## Enable sealed query metadata
 

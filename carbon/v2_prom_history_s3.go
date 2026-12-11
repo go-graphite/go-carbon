@@ -23,6 +23,9 @@ type promHistoryS3Config struct {
 }
 
 func (c promHistoryTenantConfig) validate() error {
+	if c.StartupHeaderPrepareTimeout != nil && c.StartupHeaderPrepareTimeout.Value() <= 0 {
+		return errors.New("startup-header-prepare-timeout must be positive")
+	}
 	if c.S3 == nil {
 		if !filepath.IsAbs(c.FileBucket) {
 			return errors.New("file-bucket must be absolute")
@@ -39,8 +42,12 @@ func (c promHistoryTenantConfig) validate() error {
 }
 
 func (c promHistoryTenantConfig) source() prompart.HistorySource {
+	source := prompart.HistorySource{FileBucket: c.FileBucket, CutoverMS: c.CutoverMS}
+	if c.StartupHeaderPrepareTimeout != nil {
+		source.StartupTimeout = c.StartupHeaderPrepareTimeout.Value()
+	}
 	if c.S3 == nil {
-		return prompart.HistorySource{FileBucket: c.FileBucket}
+		return source
 	}
 	s := c.S3
 	cfg := &mimirblocks.S3Config{
@@ -51,5 +58,6 @@ func (c promHistoryTenantConfig) source() prompart.HistorySource {
 	if s.StartupTimeout != nil {
 		cfg.StartupTimeout = s.StartupTimeout.Value()
 	}
-	return prompart.HistorySource{S3Bucket: cfg}
+	source.S3Bucket = cfg
+	return source
 }

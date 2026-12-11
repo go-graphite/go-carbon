@@ -166,3 +166,39 @@ func TestPromHistorySelectWindow(t *testing.T) {
 		t.Fatalf("history grouped decline: %d %v %x, want %x", wire.Code, wire.Header(), wire.Body.Bytes(), rawWire.Bytes())
 	}
 }
+
+func TestPromHistoryCutoverWire(t *testing.T) {
+	listener, _, _, bucket := newSelectFixtureSources(t, promwire.QueryLimits{})
+	// Keep a native-only baseline against the same immutable parts.
+	original := NewCarbonserverListener(nil)
+	original.SetPromParts(listener.promParts)
+	baseline := original.newHTTPMux()
+	cutover := int64(50)
+	history, err := prompart.OpenHistorySources(t.Context(), map[string]prompart.HistorySource{
+		selectFixtureTenant: {FileBucket: bucket, CutoverMS: &cutover},
+	})
+	selectMust(t, err)
+	listener.SetPromHistory(history)
+	with := listener.newHTTPMux()
+	for _, metric := range []string{"demo_scalar", "demo_native"} {
+		t.Run(metric, func(t *testing.T) {
+			fetch := func(mux *http.ServeMux) *httptest.ResponseRecorder {
+				res := httptest.NewRecorder()
+				req := prom.SelectRequest{Tenant: selectFixtureTenant, Start: 1, End: 100,
+					Matchers: []prom.Matcher{{Name: promwire.NameLabel, Value: metric, Type: "="}}}
+				headers := http.Header{}
+				headers.Set(prom.SelectHistogramsHeader, "1")
+				headers.Set(promCacheReadHeader, "1")
+				mux.ServeHTTP(res, windowSelectRequest(t.Context(), req, headers))
+				return res
+			}
+			want, got := fetch(baseline), fetch(with)
+			if want.Code != http.StatusOK || got.Code != want.Code || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) {
+				t.Fatalf("cutover response %d %x differs from baseline %d %x", got.Code, got.Body.Bytes(), want.Code, want.Body.Bytes())
+			}
+			if want.Header().Get(promCacheVersionHeader) == "" || got.Header().Get(promCacheVersionHeader) != "" {
+				t.Fatalf("inventory cache versions: baseline=%q cutover=%q", want.Header().Get(promCacheVersionHeader), got.Header().Get(promCacheVersionHeader))
+			}
+		})
+	}
+}
