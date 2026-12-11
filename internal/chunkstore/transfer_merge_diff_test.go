@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -334,13 +335,17 @@ func TestTransferMergeAppendMatchesRestore(t *testing.T) {
 				cases[i].after = mergeDiffAfter(r, base)
 			}
 			if !t.Run("seed", func(t *testing.T) {
-				t.Run("source", func(t *testing.T) {
-					t.Parallel()
-					seedMergeDiff(t, cases, sourceNow, func(c mergeDiffCase) ([][]store.Point, int) { return c.source, c.sourceClassic },
-						func(c mergeDiffCase, k int) { sourceClock.Store(c.at(false, k, base)) }, source)
+				// The stores and clocks are independent. Join the two seeds
+				// here so they can run together within this test's slot.
+				var seed sync.WaitGroup
+				defer seed.Wait()
+				seed.Go(func() {
+					t.Run("source", func(t *testing.T) {
+						seedMergeDiff(t, cases, sourceNow, func(c mergeDiffCase) ([][]store.Point, int) { return c.source, c.sourceClassic },
+							func(c mergeDiffCase, k int) { sourceClock.Store(c.at(false, k, base)) }, source)
+					})
 				})
 				t.Run("targets", func(t *testing.T) {
-					t.Parallel()
 					seedMergeDiff(t, cases, targetNow, func(c mergeDiffCase) ([][]store.Point, int) { return c.target, c.targetClassic },
 						func(c mergeDiffCase, k int) { targetClock.Store(c.at(true, k, base)) }, oldPath, newPath)
 				})

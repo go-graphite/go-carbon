@@ -44,7 +44,11 @@ func pebbleSynctest(t *testing.T, f func(*testing.T)) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run="+strings.Join(parts, "/"),
 			"-test.count=1", "-test.timeout=1m", fmt.Sprintf("-test.short=%t", testing.Short()))
-		cmd.Env = append(os.Environ(), childEnv+"="+t.Name())
+		// synctest joins the bubble's goroutines before returning. The race
+		// detector's default one-second exit grace period has no work to wait
+		// for in these children. Keep race detection and its exit status.
+		cmd.Env = append(os.Environ(), childEnv+"="+t.Name(),
+			"GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
 		output, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("Pebble bubble subprocess: %v\n%s", err, output)

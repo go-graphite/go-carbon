@@ -18,6 +18,7 @@ import (
 )
 
 func TestNativeStageConcurrentCommits(t *testing.T) {
+	t.Parallel()
 	s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), CacheSize: 1 << 20, MemTableSize: 16 << 20})
 	s.StopBackground()
 	defer closeTestStore(t, s)

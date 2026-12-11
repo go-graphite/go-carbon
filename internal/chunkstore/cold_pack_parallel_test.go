@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"os"
-	"os/exec"
 	"sync"
 	"testing"
 	"time"
@@ -125,19 +123,8 @@ func TestColdPackParallelWatermarkAndJoin(t *testing.T) {
 }
 
 func TestColdPackParallelCrashResume(t *testing.T) {
-	// Pebble pools SST write tasks containing channels. All strict-memory
-	// recovery trials share one virtual-clock bubble in a fresh process so those
-	// channels cannot escape into other tests (including repeated test runs).
-	if os.Getenv("COLD_PACK_PARALLEL_CRASH_CHILD") != "1" {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestColdPackParallelCrashResume$", "-test.timeout=2m")
-		cmd.Env = append(os.Environ(), "COLD_PACK_PARALLEL_CRASH_CHILD=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("recovery subprocess: %v\n%s", err, out)
-		}
-		return
-	}
+	t.Parallel()
+	// All strict-memory recovery trials share one isolated Pebble bubble.
 	pebbleSynctest(t, func(t *testing.T) {
 		for seed := int64(0); seed < 12; seed++ {
 			func() {

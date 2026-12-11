@@ -43,6 +43,7 @@ func TestTableSizeDefaultsAndOverrides(t *testing.T) {
 // compare every stored byte before and after compaction. Random point bits
 // keep compression from hiding the file-count difference.
 func TestLargeMemtableTablesPreserveEncodedPoints(t *testing.T) {
+	t.Parallel()
 	// The defaults are checked above. A smaller explicit target exercises
 	// the same flush split with fewer blocks to encode and read back.
 	const smallTarget = 256 << 10

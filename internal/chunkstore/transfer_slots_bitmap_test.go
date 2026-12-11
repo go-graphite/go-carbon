@@ -32,8 +32,14 @@ func TestRetainTransferSlotsBitmapDifferential(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewSource(7944))
 	special := []uint64{0, 1, 0x8000000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000042, 0x7ff0000000000001, 0x0010000000000000, 0x7fefffffffffffff}
-	for trial := 0; trial < 600; trial++ {
-		counts := []int{1, 2, 63, 64, 65, 2160, 8640, 10080, 65535, 65536, 65537, 1 << 30}
+	counts := []int{1, 2, 63, 64, 65, 2160, 8640, 10080, 65535, 65536, 65537, 1 << 30}
+	trials := 600
+	if testing.Short() {
+		// Each 24-trial configuration cycle runs with every offset of the
+		// seven-trial negative timestamp cadence.
+		trials = 24 * 7
+	}
+	for trial := range trials {
 		r := Retention{Step: []int{1, 10, 60, 3600}[trial%4], Count: counts[trial%len(counts)]}
 		n := []int{0, 1, 2, 127, 128, 129, 512, 8192}[trial%8]
 		p := make([]Point, n)

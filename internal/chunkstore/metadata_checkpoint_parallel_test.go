@@ -56,9 +56,11 @@ func serialCheckpointRecords(t *testing.T, data []byte) map[string][]byte {
 }
 
 func TestParallelCheckpointCompatibilityAndContents(t *testing.T) {
+	t.Parallel()
 	for _, magic := range []string{checkpointLegacyMagic, checkpointMagic} {
 		for _, workers := range []int{1, 2, 8} {
 			t.Run(fmt.Sprintf("%s/%d", magic, workers), func(t *testing.T) {
+				t.Parallel()
 				const dir = "/store"
 				opts := memoryCheckpointOptions()
 				opts.MetadataCacheSize = 512 << 20
