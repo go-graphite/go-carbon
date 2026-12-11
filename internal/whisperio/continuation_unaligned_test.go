@@ -98,6 +98,9 @@ func TestClassicImportInvalidatedWindowIndex(t *testing.T) {
 	}
 }
 
+// Keep the fixture in the far future and representable by Whisper's int timestamps.
+const unalignedFutureTimestamp = 0xF0000000 & math.MaxInt
+
 // Production CWhisper files hold blocks ending in corrupt, unaligned far-future
 // points. CWhisper reads and appends to them; the continuation must store them
 // exactly instead of rejecting the conversion.
@@ -138,7 +141,7 @@ func TestContinuationKeepsUnalignedSourcePoints(t *testing.T) {
 	if len(points) == 0 {
 		t.Fatal("no populated archive-1 block")
 	}
-	corrupt := whisper.TimeSeriesPoint{Time: 0xF0000000, Value: 3.5}
+	corrupt := whisper.TimeSeriesPoint{Time: unalignedFutureTimestamp, Value: 3.5}
 	if corrupt.Time%block.Step == 0 {
 		t.Fatal("fixture point must be unaligned")
 	}
@@ -218,7 +221,7 @@ func TestUnalignedStoredPointReadsWholeBlock(t *testing.T) {
 	if len(points) == 0 {
 		t.Fatal("no populated archive-0 block")
 	}
-	points = append(points, whisper.TimeSeriesPoint{Time: 0xF0000000 + 7, Value: 3.5})
+	points = append(points, whisper.TimeSeriesPoint{Time: unalignedFutureTimestamp + 7, Value: 3.5})
 	block.Count, block.Last = len(points), points[len(points)-1].Time
 	fs := newContinuationFiles(mapContinuationIO{}, false)
 	out, err := fs.OpenFile(fs.main(), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)

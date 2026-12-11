@@ -41,7 +41,7 @@ func tailCPU(t *testing.T) int64 {
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
 		t.Fatal(err)
 	}
-	return (u.Utime.Sec+u.Stime.Sec)*1e9 + int64(u.Utime.Usec+u.Stime.Usec)*1000
+	return u.Utime.Nano() + u.Stime.Nano()
 }
 func TestColdPackTailsMeasurement(t *testing.T) {
 	familyName := os.Getenv("COLD_TAILS_MEASURE")

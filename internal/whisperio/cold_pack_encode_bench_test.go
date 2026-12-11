@@ -26,7 +26,7 @@ func TestColdPackEncodeThroughput(t *testing.T) {
 		if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
 			t.Fatal(err)
 		}
-		return (u.Utime.Sec+u.Stime.Sec)*1e9 + int64(u.Utime.Usec+u.Stime.Usec)*1000
+		return u.Utime.Nano() + u.Stime.Nano()
 	}
 	for _, mode := range []string{"exact", "decimal"} {
 		for trial := range 3 {

@@ -93,7 +93,7 @@ func TestSyncConvergeBitExact(t *testing.T) {
 		}
 		for j := int64(0); j < 7; j++ {
 			ts := syncTestNow - 20*3600 + j*3600
-			v := math.Float64frombits(uint64(0x3ff0000000000000+i*17) + uint64(j))
+			v := math.Float64frombits(0x3ff0000000000000 + uint64(i)*17 + uint64(j))
 			f.store(syncP).points[n][3600][ts] = v
 			expected[n][ts] = v
 		}
