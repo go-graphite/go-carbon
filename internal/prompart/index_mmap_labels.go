@@ -64,6 +64,45 @@ func (m *mappedIndex) matches(row int, matchers []*labels.Matcher) bool {
 	return true
 }
 
+type mappedLabelPosition struct {
+	end    int
+	nameID uint32
+}
+
+func (m *mappedIndex) rowMatcher(matchers []*labels.Matcher) func(int) bool {
+	positions := make([]mappedLabelPosition, len(matchers))
+	return func(row int) bool {
+		tuple := m.tuple(row)
+		for i, matcher := range matchers {
+			if !matcher.Matches(m.rowLabelValue(tuple, matcher.Name, &positions[i])) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+func (m *mappedIndex) rowLabelValue(tuple []byte, name string, pos *mappedLabelPosition) string {
+	// Consecutive rows often share a label schema. The name ID verifies the
+	// hint before we use the tuple position.
+	if pos.end != 0 && pos.end <= len(tuple) {
+		pair := tuple[pos.end-8 : pos.end]
+		if imageOrder.Uint32(pair) == pos.nameID {
+			return m.symbol(imageOrder.Uint32(pair[4:]))
+		}
+	}
+	offset := m.labelOffset(tuple, name)
+	if offset == len(tuple) {
+		return ""
+	}
+	nameID := imageOrder.Uint32(tuple[offset:])
+	if m.symbol(nameID) != name {
+		return ""
+	}
+	*pos = mappedLabelPosition{end: offset + 8, nameID: nameID}
+	return m.symbol(imageOrder.Uint32(tuple[offset+4:]))
+}
+
 func (m *mappedIndex) collectLabels(row int, name string, values map[string]struct{}) {
 	tuple := m.tuple(row)
 	if name != "" {

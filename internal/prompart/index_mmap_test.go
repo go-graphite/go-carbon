@@ -22,9 +22,10 @@ func TestMappedIndexSelectParity(t *testing.T) {
 	root := t.TempDir()
 	left := importFixture(t)
 	right := writeSourceBlockID(t, ulid.ULID{15: 2}, blockBounds{0, 20}, []testSeries{
-		{labels: []prom.Label{{Name: "Area", Value: "a"}, {Name: prom.NameLabel, Value: "alpha"}}, times: [][]int64{{0, 19}}},
+		{labels: []prom.Label{{Name: "Area", Value: "a"}, {Name: prom.NameLabel, Value: "alpha"}, {Name: "optional", Value: "east"}}, times: [][]int64{{0, 19}}},
 		{labels: []prom.Label{{Name: "Area", Value: "b"}, {Name: prom.NameLabel, Value: "delta"}}, times: [][]int64{{0, 19}}},
-		{labels: []prom.Label{{Name: "Area", Value: "c"}, {Name: prom.NameLabel, Value: "alpha"}}, times: [][]int64{{0, 19}}},
+		{labels: []prom.Label{{Name: "Area", Value: "c"}, {Name: prom.NameLabel, Value: "alpha"}, {Name: "group", Value: "x"}, {Name: "optional", Value: "west"}}, times: [][]int64{{0, 19}}},
+		{labels: []prom.Label{{Name: "Area", Value: "d"}, {Name: prom.NameLabel, Value: "alpha"}, {Name: "optional", Value: ""}}, times: [][]int64{{0, 19}}},
 		{labels: []prom.Label{{Name: prom.NameLabel, Value: "alpha"}}, times: [][]int64{{0, 10}, {14, 19}}},
 	}, nil)
 	for _, src := range []string{left, right} {
@@ -66,6 +67,12 @@ func TestMappedIndexSelectParity(t *testing.T) {
 		{name: "source-ordered metric postings", start: -10, end: 19, matchers: []prom.Matcher{{Name: prom.NameLabel, Type: "=", Value: "alpha"}}},
 		{name: "metric and missing label", start: -10, end: 19, matchers: []prom.Matcher{
 			{Name: prom.NameLabel, Type: "=~", Value: "alpha|gamma"}, {Name: "optional", Type: "=", Value: ""},
+		}},
+		{name: "label changes position between rows", start: -10, end: 19, matchers: []prom.Matcher{
+			{Name: prom.NameLabel, Type: "=", Value: "alpha"}, {Name: "optional", Type: "=~", Value: "east|west"},
+		}},
+		{name: "negative matcher includes absent and empty labels", start: -10, end: 19, matchers: []prom.Matcher{
+			{Name: prom.NameLabel, Type: "=", Value: "alpha"}, {Name: "optional", Type: "!=", Value: "east"},
 		}},
 		{name: "inclusive chunk edge", start: 14, end: 14},
 		{name: "between chunks", start: 11, end: 13},

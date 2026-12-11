@@ -16,13 +16,17 @@ func (m *mappedIndex) tuple(i int) []byte {
 }
 
 func (m *mappedIndex) labelValue(tuple []byte, name string) (string, bool) {
-	i := sort.Search(len(tuple)/8, func(i int) bool {
-		return m.symbol(imageOrder.Uint32(tuple[i*8:])) >= name
-	})
-	if i < len(tuple)/8 && m.symbol(imageOrder.Uint32(tuple[i*8:])) == name {
-		return m.symbol(imageOrder.Uint32(tuple[i*8+4:])), true
+	offset := m.labelOffset(tuple, name)
+	if offset < len(tuple) && m.symbol(imageOrder.Uint32(tuple[offset:])) == name {
+		return m.symbol(imageOrder.Uint32(tuple[offset+4:])), true
 	}
 	return "", false
+}
+
+func (m *mappedIndex) labelOffset(tuple []byte, name string) int {
+	return 8 * sort.Search(len(tuple)/8, func(i int) bool {
+		return m.symbol(imageOrder.Uint32(tuple[i*8:])) >= name
+	})
 }
 
 func (m *mappedIndex) validTuple(tuple []byte) bool {
