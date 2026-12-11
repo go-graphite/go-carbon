@@ -43,6 +43,7 @@ func (listener *CarbonserverListener) SelectCapabilities() prom.SelectCapabiliti
 	}
 	if listener.promRangeKey != nil {
 		caps.RangePushdown = true
+		caps.RangeGroups = listener.promParts != nil
 		caps.RangePublicKey = hex.EncodeToString(listener.promRangeKey.Public().(ed25519.PublicKey))
 	}
 	return caps

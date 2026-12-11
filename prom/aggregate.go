@@ -47,6 +47,7 @@ const maxAggregateCells = 4 << 20
 
 type aggregateCell struct {
 	value, correction float64
+	lastSource        uint32
 	occupied          bool
 }
 

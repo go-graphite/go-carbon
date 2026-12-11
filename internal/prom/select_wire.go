@@ -31,7 +31,7 @@ var (
 
 // DecodeSelectRequest accepts the scalar v1 request and negotiated v4 windows.
 func DecodeSelectRequest(b []byte) (SelectRequest, error) {
-	req, err := decodeSelectRequest(b, false)
+	req, err := decodeSelectRequest(b, false, false)
 	if err == nil {
 		return req, nil
 	}
@@ -42,15 +42,24 @@ func DecodeSelectRequest(b []byte) (SelectRequest, error) {
 		}
 		return nil
 	}) == nil && version == publicprom.SelectWindowVersion {
-		return decodeSelectRequest(b, true)
+		return decodeSelectRequest(b, true, false)
 	}
 	return SelectRequest{}, err
 }
 
-func decodeSelectRequest(b []byte, windows bool) (SelectRequest, error) {
+// DecodeSelectOfferFallback keeps only the ordinary Select fields. Use it
+// when an optional mode cannot be decoded. Malformed base fields still fail.
+func DecodeSelectOfferFallback(b []byte) (SelectRequest, error) {
+	return decodeSelectRequest(b, false, true)
+}
+
+func decodeSelectRequest(b []byte, windows, fallback bool) (SelectRequest, error) {
 	var req SelectRequest
 	var version uint64
 	err := walkSelectWire(b, func(n protowire.Number, typ protowire.Type, data []byte, v uint64) error {
+		if fallback && (n > 8 && n != 16 || n == 6) {
+			return nil
+		}
 		switch n {
 		case 1, 4, 5, 7, 16:
 			if typ != protowire.VarintType {
@@ -204,7 +213,7 @@ func decodeSelectRequest(b []byte, windows bool) (SelectRequest, error) {
 		if _, ok := check.ReadWindows(); !ok || req.LabelsOnly || req.Label != "" {
 			return SelectRequest{}, errors.New("invalid sample window selection")
 		}
-	} else if version != selectVersion {
+	} else if version != selectVersion && !(fallback && version == publicprom.SelectWindowVersion) {
 		return SelectRequest{}, errors.New("unsupported select version")
 	}
 	return req, nil
@@ -224,6 +233,10 @@ func walkSelectWire(b []byte, visit func(protowire.Number, protowire.Type, []byt
 			data, size = protowire.ConsumeBytes(b)
 		case protowire.VarintType:
 			value, size = protowire.ConsumeVarint(b)
+		case protowire.Fixed32Type:
+			_, size = protowire.ConsumeFixed32(b)
+		case protowire.Fixed64Type:
+			_, size = protowire.ConsumeFixed64(b)
 		default:
 			return errSelectType
 		}
@@ -269,6 +282,16 @@ func ValidateSelectEncoding(ctx context.Context, series []SelectSeries, histogra
 				protowire.SizeTag(2) + protowire.SizeBytes(len(l.Value))
 			size += protowire.SizeTag(1) + protowire.SizeBytes(n)
 		})
+		if len(row.RangeOrder) > MaxSelectFrame {
+			return 0, ErrSelectFrameSize
+		}
+		if len(row.RangeOrder) != 0 {
+			var orderSize int
+			for _, entry := range row.RangeOrder {
+				orderSize += protowire.SizeVarint(uint64(entry))
+			}
+			size += protowire.SizeTag(8) + protowire.SizeBytes(orderSize)
+		}
 		if len(row.XORChunks) != 0 {
 			version = selectXORVersion
 			if len(row.XORChunks) > MaxSelectFrame || size+protowire.SizeTag(6)+protowire.SizeBytes(len(row.XORChunks)) > MaxSelectFrame {
@@ -337,7 +360,7 @@ func WriteSelectEncoding(ctx context.Context, dst io.Writer, series []SelectSeri
 	if _, err := w.Write([]byte{0x08, version}); err != nil {
 		return err
 	}
-	var frame, label, deltaBuffer, valueBuffer []byte
+	var frame, label, deltaBuffer, valueBuffer, orderBuffer []byte
 	for _, row := range series {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -370,6 +393,13 @@ func WriteSelectEncoding(ctx context.Context, dst io.Writer, series []SelectSeri
 		}
 		if len(row.XORChunks) != 0 {
 			frame = wireMessage(frame, 6, row.XORChunks)
+		}
+		if len(row.RangeOrder) != 0 {
+			orderBuffer = orderBuffer[:0]
+			for _, entry := range row.RangeOrder {
+				orderBuffer = protowire.AppendVarint(orderBuffer, uint64(entry))
+			}
+			frame = wireMessage(frame, 8, orderBuffer)
 		}
 		deltaBuffer, valueBuffer = deltas, values
 		if block := row.Packed; block != nil {

@@ -79,6 +79,10 @@ type SelectSeries struct {
 	Samples   []SelectSample
 	Packed    *SelectSampleBlock
 	XORChunks []byte
+
+	// RangeOrder is present only for grouped range results. Each pair is
+	// the one-based last contributing input row ordinal and its run length.
+	RangeOrder []uint32
 }
 
 // SelectSample preserves the decoded TSDB value and its start timestamp.
@@ -117,6 +121,8 @@ const (
 	SelectMetadataHeader           = "X-Prom-Select-Metadata" // "chunks" keeps source-series metadata.
 	SelectDemandCapabilitiesHeader = "X-Prom-Select-Capabilities"
 	SelectSourceSeriesCapability   = "source-series"
+	SelectRangePushdownCapability  = "range-pushdown"
+	SelectRangeGroupsCapability    = "range-groups"
 	SelectJoinPeerHeader           = "X-Prom-Join-Peer"
 	SelectJoinMatchedHeader        = "X-Prom-Join-Matched-Tuples"
 	SelectJoinSkippedHeader        = "X-Prom-Join-Skipped-Series"
@@ -137,6 +143,7 @@ type SelectCapabilities struct {
 	JoinKeyDemand    bool   `json:"join_key_demand,omitempty"`
 	ReadWindows      bool   `json:"read_windows"`
 	RangePushdown    bool   `json:"range_pushdown"`
+	RangeGroups      bool   `json:"range_groups"`
 	RangePublicKey   string `json:"range_public_key,omitempty"` // Hex-encoded Ed25519 public key.
 }
 

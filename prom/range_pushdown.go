@@ -3,7 +3,12 @@ package prom
 import (
 	"context"
 	"math"
+	"math/bits"
+	"slices"
+	"strings"
+	"time"
 
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/util/kahansum"
 )
@@ -14,35 +19,67 @@ const (
 	maxRangeWork  = 16 << 20
 )
 
-// rangeEvaluator walks two cursors over one row. The same checked grid is
-// used for every row in the batch.
+// rangeEvaluator reuses its float buffer and window state across ordered rows.
+// Windows and result timestamps are in selector time, after offset and @.
 type rangeEvaluator struct {
 	windows ReadWindows
-	eval    func([]SelectSample) float64
+	fn      string
+	simple  func([]SelectSample) float64
 	points  []SelectSample
+	values  []float64
 	work    int
 }
 
-func newRangeEvaluator(req SelectRequest) (rangeEvaluator, bool) {
+func rangeWindows(req SelectRequest) (ReadWindows, bool) {
 	w, ok := req.ReadWindows()
-	if !ok || req.Mode != SelectWindow || w.start < math.MinInt64+w.width ||
+	if !ok || req.Mode != SelectWindow || req.LabelsOnly || req.Label != "" ||
+		w.start < math.MinInt64+w.width || w.width > math.MaxInt64/int64(time.Millisecond) ||
 		w.step > 0 && (w.end-w.start)/w.step >= maxRangeSteps {
-		return rangeEvaluator{}, false
+		return ReadWindows{}, false
 	}
-	fn := rangeFunction(req.Func)
-	return rangeEvaluator{windows: w, eval: fn}, fn != nil
+	if req.Func == "rate" || req.Func == "increase" {
+		for _, matcher := range req.Matchers {
+			if matcher.Name == labels.MetricName && matcher.Type == "=" && counterNeedsAnnotation(matcher.Value) {
+				return ReadWindows{}, false
+			}
+		}
+	}
+	return w, supportedRangeFunction(req.Func)
 }
 
-// add returns false if the caller needs to evaluate this row. PromQL matrix
-// selectors discard stale markers while retaining ordinary NaN payloads.
-func (e *rangeEvaluator) add(ctx context.Context, samples []SelectSample, dst []SelectSample) ([]SelectSample, bool) {
-	if len(samples) > maxRangeWork-e.work {
+func newRangeEvaluator(w ReadWindows, fn string) rangeEvaluator {
+	return rangeEvaluator{windows: w, fn: fn, simple: rangeFunction(fn)}
+}
+
+func supportedRangeFunction(fn string) bool {
+	switch fn {
+	case "rate", "increase", "irate", "delta", "idelta", "avg_over_time", "mad_over_time":
+		return true
+	default:
+		return rangeFunction(fn) != nil
+	}
+}
+
+func counterNeedsAnnotation(name string) bool {
+	return name != "" && !strings.HasSuffix(name, "_total") && !strings.HasSuffix(name, "_sum") &&
+		!strings.HasSuffix(name, "_count") && !strings.HasSuffix(name, "_bucket")
+}
+
+func (e *rangeEvaluator) charge(n int) bool {
+	if n > maxRangeWork-e.work {
+		return false
+	}
+	e.work += n
+	return true
+}
+
+// add returns false if the caller needs to evaluate the original row. PromQL
+// matrix selectors discard stale markers while retaining ordinary NaN payloads.
+func (e *rangeEvaluator) add(ctx context.Context, ls labels.Labels, samples []SelectSample, dst []SelectSample) ([]SelectSample, bool) {
+	if !e.charge(len(samples)) {
 		return dst, false
 	}
-	e.work += len(samples)
 	e.points = e.points[:0]
-	points := samples
-	filtered := false
 	for i, p := range samples {
 		if i%4096 == 0 && ctx.Err() != nil {
 			return dst, false
@@ -50,43 +87,134 @@ func (e *rangeEvaluator) add(ctx context.Context, samples []SelectSample, dst []
 		if p.Histogram != nil || p.StartTimestamp != 0 || i > 0 && p.Timestamp <= samples[i-1].Timestamp {
 			return dst, false
 		}
-		if value.IsStaleNaN(p.Value) {
-			if !filtered {
-				e.points = append(e.points[:0], samples[:i]...)
-				filtered = true
-			}
-		} else if filtered {
+		if !value.IsStaleNaN(p.Value) {
 			e.points = append(e.points, p)
 		}
 	}
-	if filtered {
-		points = e.points
+	// The engine attaches a query-positioned annotation to these counter
+	// names. Leave it to the caller, which has the original expression.
+	if len(e.points) >= 2 && (e.fn == "rate" || e.fn == "increase") &&
+		counterNeedsAnnotation(ls.Get(labels.MetricName)) {
+		return dst, false
 	}
 	w := e.windows
+	if len(e.points) == 0 {
+		return dst, true
+	}
+	steps := w.steps()
+	if !e.charge(steps) {
+		return dst, false
+	}
+	if steps > 1 && w.step < w.width && (e.fn == "min_over_time" || e.fn == "max_over_time") {
+		return e.extrema(ctx, dst, e.fn == "max_over_time")
+	}
 	first, last := 0, 0
-	for ts := w.start; len(points) != 0; ts += w.step {
+	flatIncrease := e.fn == "increase" && e.flat()
+	var flatValue float64
+	flatReady := false
+	for ts := w.start; ; ts += w.step {
 		if ctx.Err() != nil {
 			return dst, false
 		}
-		for last < len(points) && points[last].Timestamp <= ts {
+		for last < len(e.points) && e.points[last].Timestamp <= ts {
 			last++
 		}
-		for first < last && points[first].Timestamp <= ts-w.width {
+		for first < last && e.points[first].Timestamp <= ts-w.width {
 			first++
 		}
-		if first < last {
-			n := last - first
-			if n > maxRangeWork-e.work {
-				return dst, false
+		if n := last - first; n != 0 {
+			switch {
+			case flatReady && n >= 2:
+				dst = append(dst, SelectSample{Timestamp: ts, Value: flatValue})
+			default:
+				if !e.charge(n) {
+					return dst, false
+				}
+				f, present, exact := e.evaluate(e.points[first:last], ts)
+				if !exact {
+					return dst, false
+				}
+				if present {
+					dst = append(dst, SelectSample{Timestamp: ts, Value: f})
+					if flatIncrease && n >= 2 {
+						flatValue, flatReady = f, true
+					}
+				}
 			}
-			e.work += n
-			dst = append(dst, SelectSample{Timestamp: ts, Value: e.eval(points[first:last])})
 		}
-		if first == len(points) || ts == w.end {
-			break
+		if first == len(e.points) || ts == w.end {
+			return dst, true
 		}
 	}
-	return dst, true
+}
+
+func (w ReadWindows) steps() int {
+	if w.step == 0 {
+		return 1
+	}
+	return 1 + int((w.end-w.start)/w.step)
+}
+
+func (e *rangeEvaluator) flat() bool {
+	f := e.points[0].Value
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+		return false
+	}
+	bits := math.Float64bits(f)
+	for _, p := range e.points[1:] {
+		if math.Float64bits(p.Value) != bits {
+			return false
+		}
+	}
+	return true
+}
+
+// extrema keeps the remaining candidates in best-first order as the
+// window advances. Each point enters and leaves the queue at most once.
+func (e *rangeEvaluator) extrema(ctx context.Context, dst []SelectSample, wantMax bool) ([]SelectSample, bool) {
+	w := e.windows
+	var small [32]int
+	queue := small[:0]
+	head, next := 0, 0
+	for ts := w.start; ; ts += w.step {
+		if ctx.Err() != nil {
+			return dst, false
+		}
+		left := ts - w.width
+		for head < len(queue) && e.points[queue[head]].Timestamp <= left {
+			head++
+		}
+		if head == len(queue) {
+			queue, head = queue[:0], 0
+		}
+		for ; next < len(e.points) && e.points[next].Timestamp <= ts; next++ {
+			if e.points[next].Timestamp <= left {
+				continue
+			}
+			f := e.points[next].Value
+			for len(queue) > head {
+				tail := e.points[queue[len(queue)-1]].Value
+				// Numbers win over NaNs, all-NaN windows keep the last NaN,
+				// and equal numbers keep the first value's bits.
+				if !math.IsNaN(tail) && math.Float64bits(f) != math.Float64bits(tail) &&
+					!(wantMax && f > tail || !wantMax && f < tail) {
+					break
+				}
+				queue = queue[:len(queue)-1]
+			}
+			if len(queue) == cap(queue) && head >= len(queue)/2 {
+				queue = queue[:copy(queue, queue[head:])]
+				head = 0
+			}
+			queue = append(queue, next)
+		}
+		if head < len(queue) {
+			dst = append(dst, SelectSample{Timestamp: ts, Value: e.points[queue[head]].Value})
+		}
+		if ts == w.end || next == len(e.points) && head == len(queue) {
+			return dst, true
+		}
+	}
 }
 
 func rangeFunction(fn string) func([]SelectSample) float64 {
@@ -109,6 +237,36 @@ func rangeFunction(fn string) func([]SelectSample) float64 {
 				}
 			}
 			return best
+		}
+	case "ts_of_first_over_time":
+		return func(p []SelectSample) float64 { return float64(p[0].Timestamp) / 1000 }
+	case "ts_of_last_over_time":
+		return func(p []SelectSample) float64 { return float64(max(0, p[len(p)-1].Timestamp)) / 1000 }
+	case "ts_of_min_over_time", "ts_of_max_over_time":
+		return func(p []SelectSample) float64 {
+			best := p[0]
+			for _, point := range p[1:] {
+				v := point.Value
+				if math.IsNaN(best.Value) || fn == "ts_of_min_over_time" && v <= best.Value ||
+					fn == "ts_of_max_over_time" && v >= best.Value {
+					best = point
+				}
+			}
+			return float64(best.Timestamp) / 1000
+		}
+	case "stddev_over_time", "stdvar_over_time":
+		return func(p []SelectSample) float64 {
+			var mean, meanCorrection, squares, squaresCorrection float64
+			for i, point := range p {
+				delta := point.Value - (mean + meanCorrection)
+				mean, meanCorrection = kahansum.Inc(delta/float64(i+1), mean, meanCorrection)
+				squares, squaresCorrection = kahansum.Inc(delta*(point.Value-(mean+meanCorrection)), squares, squaresCorrection)
+			}
+			variance := (squares + squaresCorrection) / float64(len(p))
+			if fn == "stddev_over_time" {
+				return math.Sqrt(variance)
+			}
+			return variance
 		}
 	case "sum_over_time":
 		return func(p []SelectSample) float64 {
@@ -135,4 +293,114 @@ func rangeFunction(fn string) func([]SelectSample) float64 {
 		}
 	}
 	return nil
+}
+
+// evaluate covers the float-only operations used by pushed range selects.
+// The engine handles exceptional values that need a different algorithm.
+func (e *rangeEvaluator) evaluate(window []SelectSample, ts int64) (f float64, present, exact bool) {
+	if e.simple != nil {
+		return e.simple(window), true, true
+	}
+	switch e.fn {
+	case "rate", "increase", "delta", "irate", "idelta":
+		if len(window) < 2 {
+			return 0, false, true
+		}
+		switch e.fn {
+		case "rate", "increase", "delta":
+			return extrapolatedFloatRange(window, ts, e.windows.width, e.fn != "delta", e.fn == "rate"), true, true
+		default:
+			a, b := window[len(window)-2], window[len(window)-1]
+			if e.fn == "idelta" {
+				return b.Value - a.Value, true, true
+			}
+			change := b.Value
+			if !(b.Value < a.Value) { // NaN is a difference, not a reset.
+				change -= a.Value
+			}
+			return change / (float64(b.Timestamp-a.Timestamp) / 1000), true, true
+		}
+	case "avg_over_time":
+		sum, correction := window[0].Value, 0.0
+		for _, point := range window[1:] {
+			sum, correction = kahansum.Inc(point.Value, sum, correction)
+			if math.IsInf(sum, 0) {
+				// Leave the overflow-safe incremental mean to PromQL.
+				return 0, false, false
+			}
+		}
+		n := float64(len(window))
+		return sum/n + correction/n, true, true
+	case "mad_over_time":
+		// The two median sorts also count against the work budget.
+		perSample := 2 * bits.Len(uint(len(window)))
+		if len(window) > (maxRangeWork-e.work)/perSample {
+			return 0, false, false
+		}
+		e.work += len(window) * perSample
+		e.values = e.values[:0]
+		for _, point := range window {
+			if math.IsNaN(point.Value) {
+				return math.NaN(), true, true
+			}
+			if math.IsInf(point.Value, 0) {
+				return 0, false, false
+			}
+			e.values = append(e.values, point.Value)
+		}
+		center := rangeMedian(e.values)
+		for i, v := range e.values {
+			e.values[i] = math.Abs(v - center)
+			if math.IsInf(e.values[i], 0) {
+				return 0, false, false
+			}
+		}
+		return rangeMedian(e.values), true, true
+	default:
+		return 0, false, false
+	}
+}
+
+// PromQL interpolates with both neighbors even for an integral rank.
+func rangeMedian(values []float64) float64 {
+	slices.Sort(values)
+	lower := (len(values) - 1) / 2
+	weight := float64((len(values)-1)%2) / 2
+	return values[lower]*(1-weight) + values[min(lower+1, len(values)-1)]*weight
+}
+
+// extrapolatedFloatRange computes the unanchored, no-start-timestamp PromQL
+// change. Preserve the order of the seconds conversions and extrapolation
+// operations so the caller receives the same float bits.
+func extrapolatedFloatRange(window []SelectSample, end, width int64, counter, perSecond bool) float64 {
+	first, last := window[0], window[len(window)-1]
+	change := last.Value - first.Value
+	if counter {
+		for i, point := range window[1:] {
+			if before := window[i].Value; point.Value < before {
+				change += before
+			}
+		}
+	}
+	span := float64(last.Timestamp-first.Timestamp) / 1000
+	gap := span / float64(len(window)-1)
+	before := float64(first.Timestamp-(end-width)) / 1000
+	after := float64(end-last.Timestamp) / 1000
+	if before >= gap*1.1 {
+		before = gap / 2
+	}
+	if counter && change > 0 && first.Value >= 0 {
+		zero := span * (first.Value / change)
+		if zero < before {
+			before = zero
+		}
+	}
+	if after >= gap*1.1 {
+		after = gap / 2
+	}
+	factor := (span + before + after) / span
+	if perSecond {
+		factor /= (time.Duration(width) * time.Millisecond).Seconds()
+	}
+	return change * factor
 }
