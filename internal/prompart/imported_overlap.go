@@ -182,7 +182,7 @@ func sourceRunOverlaps(r sourceRun, start, end int64) bool {
 
 func mergeImportedSeries(ctx context.Context, sets []storage.SeriesSet) ([]RawSeries, error) {
 	result := make([]RawSeries, 0)
-	err := visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample) error {
+	err := visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample, _ bool) error {
 		out := RawSeries{Labels: ls, Samples: make([]RawSample, 0, len(points))}
 		for _, point := range points {
 			raw := RawSample{Timestamp: point.Timestamp, StartTimestamp: point.StartTimestamp}
@@ -206,7 +206,9 @@ func mergeImportedSeries(ctx context.Context, sets []storage.SeriesSet) ([]RawSe
 	return result, nil
 }
 
-func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, visit func(labels.Labels, []sample) error) error {
+// visitImportedSeries reports whether the sample slice belongs to this row
+// and can be retained. Overlaps and generic iterators borrow merge scratch.
+func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, visit func(labels.Labels, []sample, bool) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -223,7 +225,9 @@ func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, visit fu
 		overlap = nil
 		series := merged.At()
 		var points []sample
-		if row, ok := series.(*historicalSeries); ok && overlap == nil {
+		row, historical := series.(*historicalSeries)
+		owned := historical && overlap == nil
+		if owned {
 			points = row.points
 		} else {
 			clear(scratch)
@@ -249,7 +253,7 @@ func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, visit fu
 			points = scratch
 		}
 		if len(points) != 0 {
-			if err := visit(series.Labels(), points); err != nil {
+			if err := visit(series.Labels(), points, owned); err != nil {
 				return err
 			}
 		}
@@ -277,28 +281,30 @@ func (*importedSeriesSet) Warnings() annotations.Annotations { return nil }
 
 type importedSamples []sample
 
-func (s importedSamples) Get(i int) chunks.Sample { return s[i] }
+func (s importedSamples) Get(i int) chunks.Sample { return importedSample(s[i]) }
 func (s importedSamples) Len() int                { return len(s) }
 
-func (s sample) T() int64   { return s.Timestamp }
-func (s sample) ST() int64  { return s.StartTimestamp }
-func (s sample) F() float64 { return s.Value }
+type importedSample sample
 
-func (s sample) H() *histogram.Histogram {
+func (s importedSample) T() int64   { return s.Timestamp }
+func (s importedSample) ST() int64  { return s.StartTimestamp }
+func (s importedSample) F() float64 { return s.Value }
+
+func (s importedSample) H() *histogram.Histogram {
 	if s.Histogram != nil {
 		return s.Histogram.Int
 	}
 	return nil
 }
 
-func (s sample) FH() *histogram.FloatHistogram {
+func (s importedSample) FH() *histogram.FloatHistogram {
 	if s.Histogram != nil {
 		return s.Histogram.Float
 	}
 	return nil
 }
 
-func (s sample) Type() chunkenc.ValueType {
+func (s importedSample) Type() chunkenc.ValueType {
 	switch {
 	case s.H() != nil:
 		return chunkenc.ValHistogram
@@ -309,7 +315,7 @@ func (s sample) Type() chunkenc.ValueType {
 	}
 }
 
-func (s sample) Copy() chunks.Sample {
+func (s importedSample) Copy() chunks.Sample {
 	if s.Histogram != nil {
 		h := *s.Histogram
 		if h.Int != nil {

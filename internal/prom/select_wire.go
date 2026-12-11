@@ -286,11 +286,7 @@ func ValidateSelectEncoding(ctx context.Context, series []SelectSeries, histogra
 			return 0, ErrSelectFrameSize
 		}
 		if len(row.RangeOrder) != 0 {
-			var orderSize int
-			for _, entry := range row.RangeOrder {
-				orderSize += protowire.SizeVarint(uint64(entry))
-			}
-			size += protowire.SizeTag(8) + protowire.SizeBytes(orderSize)
+			size += protowire.SizeTag(8) + protowire.SizeBytes(rangeOrderSize(row.RangeOrder))
 		}
 		if len(row.XORChunks) != 0 {
 			version = selectXORVersion
@@ -342,6 +338,14 @@ func ValidateSelectEncoding(ctx context.Context, series []SelectSeries, histogra
 	return version, ctx.Err()
 }
 
+func rangeOrderSize(order []uint32) int {
+	var size int
+	for _, entry := range order {
+		size += protowire.SizeVarint(uint64(entry))
+	}
+	return size
+}
+
 func selectHistogram(point SelectSample) ([]byte, error) {
 	h := *point.Histogram
 	h.Timestamp = point.Timestamp
@@ -360,7 +364,7 @@ func WriteSelectEncoding(ctx context.Context, dst io.Writer, series []SelectSeri
 	if _, err := w.Write([]byte{0x08, version}); err != nil {
 		return err
 	}
-	var frame, label, deltaBuffer, valueBuffer, orderBuffer []byte
+	var frame, label, deltaBuffer, valueBuffer []byte
 	for _, row := range series {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -395,11 +399,11 @@ func WriteSelectEncoding(ctx context.Context, dst io.Writer, series []SelectSeri
 			frame = wireMessage(frame, 6, row.XORChunks)
 		}
 		if len(row.RangeOrder) != 0 {
-			orderBuffer = orderBuffer[:0]
+			frame = protowire.AppendTag(frame, 8, protowire.BytesType)
+			frame = protowire.AppendVarint(frame, uint64(rangeOrderSize(row.RangeOrder)))
 			for _, entry := range row.RangeOrder {
-				orderBuffer = protowire.AppendVarint(orderBuffer, uint64(entry))
+				frame = protowire.AppendVarint(frame, uint64(entry))
 			}
-			frame = wireMessage(frame, 8, orderBuffer)
 		}
 		deltaBuffer, valueBuffer = deltas, values
 		if block := row.Packed; block != nil {

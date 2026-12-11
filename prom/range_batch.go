@@ -56,7 +56,12 @@ func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 		if err != nil {
 			return nil, nil, nil
 		}
-		group = &rangeGroups{agg: agg, seen: make(map[string]struct{})}
+		group = &rangeGroups{
+			agg:          agg,
+			keepMetadata: req.Func == "first_over_time" || req.Func == "last_over_time",
+			builder:      labels.NewScratchBuilder(0),
+			seenCapacity: min(len(raw), 4096),
+		}
 	}
 
 	var out []SelectSeries
@@ -77,7 +82,7 @@ func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 		counts.Series++
 		counts.Samples += int64(len(row.Samples))
 		if group != nil {
-			if !group.add(row.Labels, scratch, uint32(counts.Series), req.Func) {
+			if !group.add(row.Labels, scratch, uint32(counts.Series)) {
 				return nil, nil, nil
 			}
 			continue
@@ -102,34 +107,41 @@ func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 }
 
 type rangeGroups struct {
-	agg  *Aggregator
-	seen map[string]struct{}
-	key  []byte
+	agg          *Aggregator
+	seen         map[string]struct{}
+	key          []byte
+	builder      labels.ScratchBuilder
+	filtered     labels.Labels
+	keepMetadata bool
+	seenCapacity int
 }
 
-func (r *rangeGroups) add(ls labels.Labels, samples []SelectSample, ordinal uint32, fn string) bool {
+func (r *rangeGroups) add(ls labels.Labels, samples []SelectSample, ordinal uint32) bool {
 	// Match the range function's output label identity before grouping. An
 	// output collision has to reach the engine so it can produce its error.
-	b := labels.NewScratchBuilder(ls.Len())
-	keepMetadata := fn == "first_over_time" || fn == "last_over_time"
+	r.builder.Reset()
 	ls.Range(func(l labels.Label) {
 		metadata := l.Name == model.MetricNameLabel || l.Name == model.MetricTypeLabel || l.Name == model.MetricUnitLabel
-		if l.Value != "" && (keepMetadata || !metadata) {
-			b.Add(l.Name, l.Value)
+		if l.Value != "" && (r.keepMetadata || !metadata) {
+			r.builder.Add(l.Name, l.Value)
 		}
 	})
-	filtered := b.Labels()
+	// Neither grouping nor collision detection retains these temporary
+	// labels. Both copy the keys they store, and the group owns its labels.
+	r.builder.Overwrite(&r.filtered)
 	if len(samples) != 0 {
-		r.key = filtered.Bytes(r.key)
-		key := string(r.key)
-		if _, duplicate := r.seen[key]; duplicate {
+		r.key = r.filtered.Bytes(r.key)
+		if r.seen == nil {
+			r.seen = make(map[string]struct{}, r.seenCapacity)
+		}
+		if _, duplicate := r.seen[string(r.key)]; duplicate {
 			return false
 		}
-		r.seen[key] = struct{}{}
+		r.seen[string(r.key)] = struct{}{}
 	}
 
 	a := r.agg
-	g, err := a.group(filtered)
+	g, err := a.group(r.filtered)
 	if err != nil {
 		return false
 	}
@@ -165,7 +177,26 @@ func (r *rangeGroups) result(ctx context.Context) ([]SelectSeries, bool) {
 		if ctx.Err() != nil {
 			return nil, false
 		}
+		var points, runs int
+		var previous uint32
+		for _, cell := range g.cells {
+			if cell.occupied {
+				points++
+				if cell.lastSource != previous {
+					runs++
+					previous = cell.lastSource
+				}
+			}
+		}
+		cells += 1 + points
+		if cells > maxRangeCells {
+			return nil, false
+		}
 		row := SelectSeries{Labels: g.labels}
+		if points != 0 {
+			row.Samples = make([]SelectSample, 0, points)
+			row.RangeOrder = make([]uint32, 0, 2*runs)
+		}
 		for i, cell := range g.cells {
 			if !cell.occupied {
 				continue
@@ -183,10 +214,6 @@ func (r *rangeGroups) result(ctx context.Context) ([]SelectSeries, bool) {
 			} else {
 				row.RangeOrder = append(row.RangeOrder, cell.lastSource, 1)
 			}
-		}
-		cells += 1 + len(row.Samples)
-		if cells > maxRangeCells {
-			return nil, false
 		}
 		out = append(out, row)
 	}

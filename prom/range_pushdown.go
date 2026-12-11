@@ -22,12 +22,13 @@ const (
 // rangeEvaluator reuses its float buffer and window state across ordered rows.
 // Windows and result timestamps are in selector time, after offset and @.
 type rangeEvaluator struct {
-	windows ReadWindows
-	fn      string
-	simple  func([]SelectSample) float64
-	points  []SelectSample
-	values  []float64
-	work    int
+	windows  ReadWindows
+	fn       string
+	simple   func([]SelectSample) float64
+	points   []SelectSample
+	filtered []SelectSample
+	values   []float64
+	work     int
 }
 
 func rangeWindows(req SelectRequest) (ReadWindows, bool) {
@@ -79,7 +80,7 @@ func (e *rangeEvaluator) add(ctx context.Context, ls labels.Labels, samples []Se
 	if !e.charge(len(samples)) {
 		return dst, false
 	}
-	e.points = e.points[:0]
+	firstStale := len(samples)
 	for i, p := range samples {
 		if i%4096 == 0 && ctx.Err() != nil {
 			return dst, false
@@ -87,9 +88,24 @@ func (e *rangeEvaluator) add(ctx context.Context, ls labels.Labels, samples []Se
 		if p.Histogram != nil || p.StartTimestamp != 0 || i > 0 && p.Timestamp <= samples[i-1].Timestamp {
 			return dst, false
 		}
-		if !value.IsStaleNaN(p.Value) {
-			e.points = append(e.points, p)
+		if value.IsStaleNaN(p.Value) {
+			firstStale = min(firstStale, i)
 		}
+	}
+	e.points = samples
+	if firstStale != len(samples) {
+		// Rows without stale markers can use the original samples. Only
+		// copy when the evaluator needs to skip an interior sample.
+		kept := append(e.filtered[:0], samples[:firstStale]...)
+		for i, p := range samples[firstStale+1:] {
+			if i%4096 == 0 && ctx.Err() != nil {
+				return dst, false
+			}
+			if !value.IsStaleNaN(p.Value) {
+				kept = append(kept, p)
+			}
+		}
+		e.filtered, e.points = kept, kept
 	}
 	// The engine attaches a query-positioned annotation to these counter
 	// names. Leave it to the caller, which has the original expression.
