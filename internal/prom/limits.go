@@ -2,7 +2,7 @@ package prom
 
 import (
 	"fmt"
-	"strconv"
+	"github.com/go-graphite/go-carbon/prom"
 
 	"github.com/BurntSushi/toml"
 )
@@ -32,15 +32,7 @@ func (l QueryLimits) Validate() error {
 	return nil
 }
 
-// QueryLimitError is the v1 select protocol's HTTP 400 diagnostic.
-type QueryLimitError struct {
-	Reason string
-	Limit  int64
-}
-
-func (e *QueryLimitError) Error() string {
-	return "per-tenant limit exceeded: " + e.Reason + " (limit: " + strconv.FormatInt(e.Limit, 10) + ")"
-}
+type QueryLimitError = prom.LimitError
 
 // QueryLimitPolicy holds the defaults and immutable per-tenant overrides.
 type QueryLimitPolicy struct {

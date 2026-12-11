@@ -62,6 +62,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/whisperpath"
 	"github.com/go-graphite/go-carbon/points"
+	promapi "github.com/go-graphite/go-carbon/prom"
 	whisper "github.com/go-graphite/go-whisper"
 	grpcv2 "github.com/go-graphite/protocol/carbonapi_v2_grpc"
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
@@ -2936,6 +2937,7 @@ func (listener *CarbonserverListener) newHTTPMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	if listener.promParts != nil {
 		mux.HandleFunc(promSelectPath, listener.promSelectHandler)
+		mux.HandleFunc("GET "+promapi.SelectCapabilitiesPath, listener.promSelectCapabilitiesHandler)
 		mux.HandleFunc(promLabelsPath, listener.promSelectHandler)
 		mux.HandleFunc(promLabelValuesPath, listener.promSelectHandler)
 		mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
