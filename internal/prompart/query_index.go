@@ -22,6 +22,7 @@ type selectPlan struct {
 	labelsOnly bool
 	fastRows   bool
 	postingsID [sha256.Size]byte
+	s3Reads    s3QueryBudget
 }
 
 func planSelect(ctx context.Context, req prom.SelectRequest) (selectPlan, error) {

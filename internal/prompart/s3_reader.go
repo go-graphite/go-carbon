@@ -41,14 +41,15 @@ var (
 // only reads. StartupTimeout bounds the entire open and RequestTimeout bounds
 // each GET, including slot admission, SDK retries and reading the response.
 type S3ReadConfig struct {
-	Client         s3store.Config
-	Bucket         string
-	Manifests      map[string]string // Publication shard to manifest SHA-256.
-	ConcurrentGets int
-	StartupTimeout time.Duration
-	RequestTimeout time.Duration
-	CachePath      string // Absolute directory. An empty path and zero budget disable disk caching.
-	CacheBytes     int64
+	Client           s3store.Config
+	Bucket           string
+	Manifests        map[string]string // Publication shard to manifest SHA-256.
+	ConcurrentGets   int
+	QueryReadWorkers int // Zero and one retain the original serial range path.
+	StartupTimeout   time.Duration
+	RequestTimeout   time.Duration
+	CachePath        string // Absolute directory. An empty path and zero budget disable disk caching.
+	CacheBytes       int64
 }
 
 func (c S3ReadConfig) Validate(options ReaderOptions) error {
@@ -71,6 +72,9 @@ func (c S3ReadConfig) Validate(options ReaderOptions) error {
 	}
 	if c.ConcurrentGets < 0 || c.ConcurrentGets > maxS3ConcurrentGets {
 		return fmt.Errorf("Prometheus S3 concurrent-gets must be between 0 and %d", maxS3ConcurrentGets)
+	}
+	if c.QueryReadWorkers < 0 || c.QueryReadWorkers > maxS3ConcurrentGets {
+		return fmt.Errorf("Prometheus S3 query-read-workers must be between 0 and %d", maxS3ConcurrentGets)
 	}
 	if c.StartupTimeout < 0 || c.RequestTimeout < 0 {
 		return errors.New("Prometheus S3 timeouts must be non-negative")
@@ -133,6 +137,7 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 	}
 	s := s3ReadSource{client: client, bucket: cfg.Bucket, slots: make(chan struct{}, cfg.ConcurrentGets), timeout: cfg.RequestTimeout}
 	r := newReader(options)
+	r.s3QueryWorkers = min(cfg.QueryReadWorkers, cfg.ConcurrentGets)
 	if cfg.CacheBytes > 0 {
 		cache, err := openS3Cache(cfg.CachePath, cfg.CacheBytes)
 		if err != nil {

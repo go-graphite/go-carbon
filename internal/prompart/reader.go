@@ -31,6 +31,7 @@ type Reader struct {
 	workers              selectWorkers
 	fastRows             bool
 	s3Cache              *s3Cache
+	s3QueryWorkers       int
 	s3StartupBytesHashed uint64
 	versions             cacheVersions
 }
@@ -417,6 +418,9 @@ func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]seale
 		plan.postingsID = matcherKey(plan.matchers)
 	}
 	plan.fastRows = r.fastRows
+	if r.s3QueryWorkers > 1 {
+		plan.s3Reads = make(s3QueryBudget, r.s3QueryWorkers)
+	}
 	return r.blocks, plan, nil
 }
 
