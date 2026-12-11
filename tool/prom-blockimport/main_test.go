@@ -46,6 +46,25 @@ func TestRunVerify(t *testing.T) {
 	if report != want {
 		t.Fatalf("report = %+v, want %+v", report, want)
 	}
+
+	// Use the same empty, well-formed TSDB fixture for the import entry point.
+	out.Reset()
+	stderr.Reset()
+	dest := filepath.Join(filepath.Dir(dir), "sealed")
+	if code := run(t.Context(), []string{"import", "-tenant", "example", "-dest", dest, dir}, &out, &stderr); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("import code = %d, stderr = %q", code, &stderr)
+	}
+	var imported prompart.ImportReport
+	if err := json.Unmarshal(out.Bytes(), &imported); err != nil {
+		t.Fatal(err)
+	}
+	if imported.Block != id || imported.Tenant != "example" || imported.Part == "" ||
+		imported.Descriptor == "" || imported.PartBytes == 0 || imported.Series != 0 || imported.Samples != 0 {
+		t.Fatalf("unexpected empty block import report: %+v", imported)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "descriptor.json")); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRunVerifyErrors(t *testing.T) {
@@ -58,6 +77,9 @@ func TestRunVerifyErrors(t *testing.T) {
 	}{
 		{"explicit mode required", []string{"-tenant", "example", dir}, 2, "Usage:"},
 		{"tenant required", []string{"verify", dir}, 2, "Usage:"},
+		{"import destination required", []string{"import", "-tenant", "example", dir}, 2, "Usage:"},
+		{"import tenant required", []string{"import", "-dest", "part", dir}, 2, "Usage:"},
+		{"import validation error", []string{"import", "-tenant", "example", "-dest", "part", dir}, 1, "read meta.json"},
 		{"single block", []string{"verify", "-tenant", "example", dir, dir}, 2, "Usage:"},
 		{"empty directory argument", []string{"verify", "-tenant", "example", ""}, 2, "Usage:"},
 		{"validation error", []string{"verify", "-tenant", "example", dir}, 1, "read meta.json"},

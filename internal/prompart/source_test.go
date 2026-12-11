@@ -31,6 +31,7 @@ const testTenant = "example.team"
 type testSeries struct {
 	labels []prom.Label
 	times  [][]int64
+	chunks []chunks.Meta
 }
 
 func writeSourceBlock(t *testing.T, bounds blockBounds, series []testSeries, badRef *chunks.ChunkRef) string {
@@ -73,7 +74,7 @@ func writeSourceBlock(t *testing.T, bounds blockBounds, series []testSeries, bad
 
 	builder := labels.NewScratchBuilder(8)
 	for i, s := range series {
-		var metas []chunks.Meta
+		metas := slices.Clone(s.chunks)
 		for _, ts := range s.times {
 			c := chunkenc.NewXORChunk()
 			app, err := c.Appender()
