@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/blevesearch/mmap-go"
+	"github.com/go-graphite/go-carbon/internal/filesync"
 	"github.com/go-graphite/go-carbon/internal/handoff"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/lomik/zapwriter"
@@ -194,7 +195,7 @@ func publishRecord(dir, name string, record any) error {
 	if _, err = file.Write(data); err != nil {
 		return err
 	}
-	if err = file.Sync(); err != nil {
+	if err = filesync.File(file); err != nil {
 		return err
 	}
 	if err = file.Close(); err != nil {
@@ -212,7 +213,7 @@ func syncDirectory(path string) error {
 		return err
 	}
 	defer dir.Close()
-	return dir.Sync()
+	return filesync.File(dir)
 }
 
 type mappings []mmap.MMap

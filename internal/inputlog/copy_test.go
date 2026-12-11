@@ -13,6 +13,7 @@ func TestCopyPinRetainsReplayHistoryAndReleases(t *testing.T) {
 	source := newFakeSource()
 	source.setLow(0, true)
 	dir := t.TempDir()
+	fixtureSyncs.Skip(t, dir)
 	// Each nonempty frame extends past this capacity, forcing a roll even
 	// when its payload compresses to only a few bytes.
 	opts := Options{SegmentSize: segmentHeaderSize + frameHeaderSize}
@@ -49,6 +50,7 @@ func TestCopyPinRetainsReplayHistoryAndReleases(t *testing.T) {
 		t.Fatalf("retention did not span segments: %+v", final)
 	}
 	target := t.TempDir()
+	fixtureSyncs.Skip(t, target)
 	for _, file := range final.Files {
 		src, err := os.Open(filepath.Join(dir, file.Name))
 		if err != nil {

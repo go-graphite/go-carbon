@@ -16,6 +16,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/go-graphite/go-carbon/internal/filesync"
 	"github.com/go-graphite/go-carbon/points"
 )
 
@@ -695,9 +696,9 @@ func (w *Writer) Sync() error {
 			}
 			return
 		}
-		w.syncErr = errors.Join(w.file.Sync(), w.file.Close())
+		w.syncErr = errors.Join(filesync.File(w.file), w.file.Close())
 		if w.arrivals != nil {
-			w.syncErr = errors.Join(w.syncErr, w.arrivals.Sync(), w.arrivals.Close())
+			w.syncErr = errors.Join(w.syncErr, filesync.File(w.arrivals), w.arrivals.Close())
 		}
 	})
 	return w.syncErr

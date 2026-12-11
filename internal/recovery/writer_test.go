@@ -20,6 +20,7 @@ import (
 
 func TestWriterProducesLegacyAndIndexedRecovery(t *testing.T) {
 	dir, root := t.TempDir(), t.TempDir()
+	fixtureSyncs.Skip(t, dir)
 	builder := NewBuilder(func(name string) bool { return name == "known" })
 	dump, err := NewWriter(filepath.Join(dir, "cache.1.2.bin"), 0, 1<<20, builder)
 	if err != nil {

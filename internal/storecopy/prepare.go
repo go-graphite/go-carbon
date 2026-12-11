@@ -16,6 +16,8 @@ import (
 	"syscall"
 
 	"github.com/cockroachdb/pebble/vfs"
+
+	"github.com/go-graphite/go-carbon/internal/filesync"
 )
 
 // Prepare verifies a sealed copy before installing its replay/startup guards.
@@ -177,7 +179,7 @@ func Prepare(directory string, reuse bool) error {
 		if err != nil {
 			return err
 		}
-		if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		if err := errors.Join(filesync.File(f), f.Close()); err != nil {
 			return err
 		}
 	}
@@ -192,7 +194,7 @@ func writePreparedBytes(root *os.Root, path string, data []byte) error {
 		return err
 	}
 	_, err = f.Write(data)
-	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
+	if err := errors.Join(err, filesync.File(f), f.Close()); err != nil {
 		return err
 	}
 	if err := root.Rename(path+".next", path); err != nil {
@@ -202,5 +204,5 @@ func writePreparedBytes(root *os.Root, path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(directory.Sync(), directory.Close())
+	return errors.Join(filesync.File(directory), directory.Close())
 }
