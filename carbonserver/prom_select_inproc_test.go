@@ -40,6 +40,13 @@ func selectMust(t *testing.T, err error) {
 
 func newSelectFixture(t *testing.T) (*CarbonserverListener, []prom.SelectSample, []prom.SelectSample) {
 	t.Helper()
+	listener, scalars, histograms, _ := newSelectFixtureSources(t)
+	selectMust(t, listener.Listen("127.0.0.1:0"))
+	return listener, scalars, histograms
+}
+
+func newSelectFixtureSources(t *testing.T) (*CarbonserverListener, []prom.SelectSample, []prom.SelectSample, string) {
+	t.Helper()
 	const id = "00000000000000000000000002"
 	source := filepath.Join(t.TempDir(), id)
 	selectMust(t, os.Mkdir(source, 0700))
@@ -121,8 +128,7 @@ func newSelectFixture(t *testing.T) (*CarbonserverListener, []prom.SelectSample,
 	policy, err := promwire.LoadQueryLimitPolicy(promwire.QueryLimits{MaxSamples: 4}, "")
 	selectMust(t, err)
 	listener.SetPromQueryLimits(policy)
-	selectMust(t, listener.Listen("127.0.0.1:0"))
-	return listener, scalars, histograms
+	return listener, scalars, histograms, filepath.Dir(source)
 }
 
 func selectFixtureLabels(metric string) labels.Labels {

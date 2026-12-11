@@ -31,6 +31,29 @@ func (listener *CarbonserverListener) SetPromQueryLimits(policy promwire.QueryLi
 	listener.promQueryLimits = policy
 }
 
+// SetPromHistory mounts read-only file buckets for specific tenants. Call
+// it before Listen. The listener closes the history after draining queries.
+func (listener *CarbonserverListener) SetPromHistory(history *prompart.HistoryReader) {
+	listener.promHistory = history
+}
+
+func (listener *CarbonserverListener) hasPromSource() bool {
+	return listener.promParts != nil || listener.promHistory != nil
+}
+
+type promReadSource interface {
+	SelectWithLimits(context.Context, prom.SelectRequest, promwire.QueryLimits) ([]prom.SelectSeries, error)
+	SelectPackedWithLimits(context.Context, prom.SelectRequest, promwire.QueryLimits) ([]prom.SelectSeries, error)
+	DiscoverLabels(context.Context, prom.SelectRequest, promwire.QueryLimits) ([]string, error)
+}
+
+func (listener *CarbonserverListener) promSource(tenant string) promReadSource {
+	if listener.promParts == nil || listener.promHistory.HasTenant(tenant) {
+		return listener.promHistory
+	}
+	return listener.promParts
+}
+
 func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -82,19 +105,20 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	var values []string
 	var version byte
 	limits := listener.promQueryLimits.ForTenant(req.Tenant)
+	source := listener.promSource(req.Tenant)
 	if isSelect {
 		xor := r.Header.Get(prom.SelectChunksHeader) == "xor"
 		if local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed" {
-			series, err = listener.promParts.SelectPackedWithLimits(ctx, req, limits)
+			series, err = source.SelectPackedWithLimits(ctx, req, limits)
 		} else {
-			series, err = listener.promParts.SelectWithLimits(ctx, req, limits)
+			series, err = source.SelectWithLimits(ctx, req, limits)
 		}
 		if err == nil {
 			histograms := local != nil || r.Header.Get(prom.SelectHistogramsHeader) == "1"
 			series, version, err = preparePromSelect(ctx, series, xor, histograms)
 		}
 	} else {
-		values, err = listener.promParts.DiscoverLabels(ctx, req, limits)
+		values, err = source.DiscoverLabels(ctx, req, limits)
 	}
 	if err == nil {
 		err = ctx.Err()

@@ -320,6 +320,7 @@ type CarbonserverListener struct {
 	connStates        sync.Map // net.Conn -> http.ConnState, while open
 	grpcListener      *net.TCPListener
 	promParts         *prompart.Reader
+	promHistory       *prompart.HistoryReader
 	promQueryLimits   promwire.QueryLimitPolicy
 	promCloseErr      error
 	httpServer        *http.Server
@@ -2576,6 +2577,9 @@ func (listener *CarbonserverListener) Stop() error {
 		if listener.promParts != nil {
 			listener.promCloseErr = listener.promParts.Close()
 		}
+		if listener.promHistory != nil {
+			listener.promCloseErr = errors.Join(listener.promCloseErr, listener.promHistory.Close())
+		}
 		if listener.getMetricStore() != nil {
 			listener.stopSharedStoreRequests(30 * time.Second)
 		}
@@ -2765,7 +2769,7 @@ func (listener *CarbonserverListener) Listen(listen string) error {
 		zap.String("scanFrequency", listener.scanFrequency.String()),
 	)
 
-	if listener.promParts == nil {
+	if !listener.hasPromSource() {
 		listener.startIndexUpdater()
 		listener.initializeCaches()
 	}
@@ -2828,7 +2832,7 @@ func (listener *CarbonserverListener) Listen(listen string) error {
 		}
 	}
 
-	if listener.promParts == nil {
+	if !listener.hasPromSource() {
 		// cache cleaners
 		go listener.queryCache.ec.StoppableApproximateCleaner(10*time.Second, listener.exitChan)
 		if listener.findCacheEnabled {
@@ -2935,7 +2939,7 @@ func (listener *CarbonserverListener) startIndexUpdater() {
 
 func (listener *CarbonserverListener) newHTTPMux() *http.ServeMux {
 	mux := http.NewServeMux()
-	if listener.promParts != nil {
+	if listener.hasPromSource() {
 		mux.HandleFunc(promSelectPath, listener.promSelectHandler)
 		mux.HandleFunc("GET "+promapi.SelectCapabilitiesPath, listener.promSelectCapabilitiesHandler)
 		mux.HandleFunc(promLabelsPath, listener.promSelectHandler)

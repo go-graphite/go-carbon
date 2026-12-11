@@ -26,7 +26,7 @@ func (listener *CarbonserverListener) InProcessHandler() http.Handler {
 // SelectCapabilities reports the optional representations of a sealed listener.
 // Call this after configuring the listener, before sharing it with callers.
 func (listener *CarbonserverListener) SelectCapabilities() prom.SelectCapabilities {
-	if listener.promParts == nil {
+	if !listener.hasPromSource() {
 		return prom.SelectCapabilities{}
 	}
 	return prom.SelectCapabilities{
