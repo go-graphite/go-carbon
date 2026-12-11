@@ -94,7 +94,7 @@ func BenchmarkRouteMutationUpdate(b *testing.B) {
 			end := db.Stats()
 			endStages := stagetime.Snapshot()
 			cpu := func(r syscall.Rusage) int64 {
-				return r.Utime.Sec*1e9 + int64(r.Utime.Usec)*1000 + r.Stime.Sec*1e9 + int64(r.Stime.Usec)*1000
+				return r.Utime.Nano() + r.Stime.Nano()
 			}
 			b.ReportMetric(float64(cpu(endCPU)-cpu(startCPU))/float64(b.N), "cpu-ns/write")
 			b.ReportMetric(float64(reads())/float64(b.N), "continuation-reads/write")

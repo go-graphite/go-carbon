@@ -304,7 +304,7 @@ func TestAutoUpdateSimulation(t *testing.T) {
 	const metrics = 480
 	const referenceMetrics = 1_000_000
 	const delay = 4 * time.Minute
-	const fixedRate = 23000 * metrics * 960 / (referenceMetrics * int(delay/time.Second))
+	const fixedRate = int(23000 * metrics * 960 / (referenceMetrics * int64(delay/time.Second)))
 	const horizon = 6 * delay
 	const measureFrom = 4 * delay
 	type result struct {

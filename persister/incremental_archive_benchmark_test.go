@@ -66,7 +66,7 @@ func BenchmarkIncrementalArchiveCapturedCorpus(b *testing.B) {
 		if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
 			b.Fatal(err)
 		}
-		return usage.Utime.Sec*1e6 + int64(usage.Utime.Usec) + usage.Stime.Sec*1e6 + int64(usage.Stime.Usec)
+		return int64(usage.Utime.Sec)*1e6 + int64(usage.Utime.Usec) + int64(usage.Stime.Sec)*1e6 + int64(usage.Stime.Usec)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()

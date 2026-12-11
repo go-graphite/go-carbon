@@ -110,7 +110,7 @@ func sealedCPU() int64 {
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
 		panic(err)
 	}
-	return (u.Utime.Sec+u.Stime.Sec)*1e9 + int64(u.Utime.Usec+u.Stime.Usec)*1000
+	return u.Utime.Nano() + u.Stime.Nano()
 }
 func BenchmarkSealedEncode(b *testing.B) {
 	for _, n := range []int{128, 4096} {
