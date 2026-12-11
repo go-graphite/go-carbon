@@ -17,9 +17,13 @@ func (b *Block) matching(ctx context.Context, matchers []*labels.Matcher) (index
 	var include, exclude []index.Postings
 	for _, matcher := range matchers {
 		if matcher.Matches("") {
-			exclude = append(exclude, b.index.PostingsForLabelMatching(ctx, matcher.Name, func(value string) bool {
+			p := b.index.PostingsForLabelMatching(ctx, matcher.Name, func(value string) bool {
 				return !matcher.Matches(value)
-			}))
+			})
+			if err := p.Err(); err != nil {
+				return nil, err
+			}
+			exclude = append(exclude, p)
 			continue
 		}
 		switch matcher.Type {
@@ -40,7 +44,11 @@ func (b *Block) matching(ctx context.Context, matchers []*labels.Matcher) (index
 				continue
 			}
 		}
-		include = append(include, b.index.PostingsForLabelMatching(ctx, matcher.Name, matcher.Matches))
+		p := b.index.PostingsForLabelMatching(ctx, matcher.Name, matcher.Matches)
+		if err := p.Err(); err != nil {
+			return nil, err
+		}
+		include = append(include, p)
 	}
 	if len(include) == 0 {
 		name, value := index.AllPostingsKey()
@@ -82,7 +90,7 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 		}
 		ref := postings.At()
 		metas = metas[:0]
-		if err := b.index.Series(ref, &builder, dst); err != nil {
+		if err := b.index.Series(ctx, ref, &builder, dst); err != nil {
 			return err
 		}
 		var deleted tombstones.Intervals
@@ -109,8 +117,5 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 }
 
 func (b *Block) Labels(ctx context.Context, name string) ([]string, error) {
-	if name == "" {
-		return b.index.LabelNames(ctx)
-	}
-	return b.index.LabelValues(ctx, name, nil)
+	return b.index.Labels(ctx, name)
 }

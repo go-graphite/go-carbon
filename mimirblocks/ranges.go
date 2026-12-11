@@ -11,6 +11,8 @@ import (
 	"strconv"
 
 	"github.com/blevesearch/mmap-go"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/index"
@@ -24,14 +26,37 @@ type mappedBytes []byte
 func (b mappedBytes) Len() int                    { return len(b) }
 func (b mappedBytes) Range(start, end int) []byte { return b[start:end] }
 
-// Block owns the mappings for one immutable TSDB block. Its metadata and
-// index can be shared by concurrent queries until it is closed.
+type blockIndex interface {
+	Postings(context.Context, string, ...string) (index.Postings, error)
+	PostingsForLabelMatching(context.Context, string, func(string) bool) index.Postings
+	Series(context.Context, storage.SeriesRef, *labels.ScratchBuilder, *[]chunks.Meta) error
+	Labels(context.Context, string) ([]string, error)
+	Close() error
+}
+
+type fileIndex struct{ *index.Reader }
+
+func (f fileIndex) Series(_ context.Context, ref storage.SeriesRef, builder *labels.ScratchBuilder, metas *[]chunks.Meta) error {
+	return f.Reader.Series(ref, builder, metas)
+}
+
+func (f fileIndex) Labels(ctx context.Context, name string) ([]string, error) {
+	if name == "" {
+		return f.LabelNames(ctx)
+	}
+	return f.LabelValues(ctx, name, nil)
+}
+
+// Block owns the index and segment handles for one immutable TSDB block.
+// Its metadata and index can be shared by concurrent queries until it closes.
 type Block struct {
-	min, max int64
-	index    *index.Reader
-	indexMap mmap.MMap
-	segments []mmap.MMap
-	stones   tombstones.Reader
+	min, max       int64
+	index          blockIndex
+	indexMap       mmap.MMap
+	segments       []mmap.MMap
+	remoteSegments []*remoteObject
+	stones         tombstones.Reader
+	diskPages      *diskPages
 }
 
 func openBlock(ctx context.Context, bucket *FileBucket, files blockFiles) (_ *Block, err error) {
@@ -48,18 +73,18 @@ func openBlock(ctx context.Context, bucket *FileBucket, files blockFiles) (_ *Bl
 	if err != nil {
 		return nil, err
 	}
-	b.index, err = index.NewReader(mappedBytes(b.indexMap), index.DecodePostingsRaw)
+	reader, err := index.NewReader(mappedBytes(b.indexMap), index.DecodePostingsRaw)
 	if err != nil {
 		return nil, err
 	}
+	b.index = fileIndex{reader}
 	for _, name := range files.segments {
 		segment, err := bucket.mapObject(ctx, path.Join(files.id, "chunks", name))
 		if err != nil {
 			return nil, err
 		}
 		b.segments = append(b.segments, segment)
-		if len(segment) < chunks.SegmentHeaderSize || binary.BigEndian.Uint32(segment) != chunks.MagicChunks ||
-			segment[chunks.MagicChunksSize] != 1 {
+		if !validSegmentHeader(segment) {
 			return nil, fmt.Errorf("invalid TSDB chunk segment %q", name)
 		}
 	}
@@ -68,6 +93,11 @@ func openBlock(ctx context.Context, bucket *FileBucket, files blockFiles) (_ *Bl
 		return nil, err
 	}
 	return b, nil
+}
+
+func validSegmentHeader(data []byte) bool {
+	return len(data) >= chunks.SegmentHeaderSize && binary.BigEndian.Uint32(data) == chunks.MagicChunks &&
+		data[chunks.MagicChunksSize] == 1
 }
 
 func isChunkSegment(name string) bool {
@@ -99,20 +129,31 @@ func (b *Block) Overlaps(start, end int64) bool {
 	return b.min <= end && start < b.max
 }
 
-// Chunk returns the raw, checksum-verified TSDB chunk at ref. Its payload is
-// borrowed from the mapping and is valid until the block closes.
+// Chunk returns the raw, checksum-verified TSDB chunk at ref.
 func (b *Block) Chunk(ref chunks.ChunkRef) (chunkenc.Chunk, error) {
+	return b.ChunkContext(context.Background(), ref)
+}
+
+// ChunkContext retrieves the same chunk with cancellation for remote reads.
+func (b *Block) ChunkContext(ctx context.Context, ref chunks.ChunkRef) (chunkenc.Chunk, error) {
 	// Decode as unsigned offsets so invalid refs also fail safely on 32-bit.
 	raw := uint64(ref)
 	segment, offset := raw>>32, raw&0xffffffff
+	if b.remoteSegments != nil {
+		return b.remoteChunk(ctx, segment, int64(offset), ref)
+	}
 	if segment >= uint64(len(b.segments)) || offset < chunks.SegmentHeaderSize ||
 		offset >= uint64(len(b.segments[segment])) {
 		return nil, fmt.Errorf("TSDB chunk reference %d is out of bounds", ref)
 	}
-	data := b.segments[segment][offset:]
+	return decodeChunk(b.segments[segment][offset:], ref)
+}
+
+const chunkOverhead = chunks.ChunkEncodingSize + crc32.Size
+
+func decodeChunk(data []byte, ref chunks.ChunkRef) (chunkenc.Chunk, error) {
 	length, n := binary.Uvarint(data)
-	const overhead = chunks.ChunkEncodingSize + crc32.Size
-	if n <= 0 || len(data)-n < overhead || length > uint64(len(data)-n-overhead) {
+	if n <= 0 || len(data)-n < chunkOverhead || length > uint64(len(data)-n-chunkOverhead) {
 		return nil, fmt.Errorf("TSDB chunk reference %d has invalid length", ref)
 	}
 	payload := data[n : n+chunks.ChunkEncodingSize+int(length)]
@@ -134,10 +175,15 @@ func (b *Block) Close() error {
 	}
 	if b.indexMap != nil {
 		err = errors.Join(err, b.indexMap.Unmap())
+		b.indexMap = nil
 	}
 	for i := range b.segments {
 		err = errors.Join(err, b.segments[i].Unmap())
 	}
 	b.segments = nil
+	if b.diskPages != nil {
+		err = errors.Join(err, b.diskPages.release())
+		b.diskPages = nil
+	}
 	return err
 }
