@@ -38,12 +38,12 @@ func publishPart(ctx context.Context, dest string, d partDescriptor, src sourceB
 		return report, err
 	}
 
-	return stagePart(ctx, root, d, src, 0, func(int) string { return name })
+	return stagePart(ctx, root, d, src, 0, false, func(int) string { return name })
 }
 
 // stagePart verifies the exact source prefix consumed by the writer before
 // publishing it. The batch caller uses the prefix length in the final name.
-func stagePart(ctx context.Context, root *os.Root, d partDescriptor, src sourceBlock, limit uint64, nameFor func(int) string) (report ImportReport, err error) {
+func stagePart(ctx context.Context, root *os.Root, d partDescriptor, src sourceBlock, limit uint64, prepareIndexes bool, nameFor func(int) string) (report ImportReport, err error) {
 	staging := stagingPrefix + rand.Text()
 	if err := root.Mkdir(staging, 0700); err != nil {
 		return report, fmt.Errorf("create part staging directory: %w", err)
@@ -69,6 +69,11 @@ func stagePart(ctx context.Context, root *os.Root, d partDescriptor, src sourceB
 	report, err = verifySealedPart(ctx, stage, digest, src, d, size)
 	if err != nil {
 		return report, err
+	}
+	if prepareIndexes {
+		if err := prepareImportIndex(ctx, stage, digest); err != nil {
+			return report, fmt.Errorf("prepare imported index: %w", err)
+		}
 	}
 	if err := syncDirectory(stage); err != nil {
 		return report, fmt.Errorf("sync sealed part: %w", err)

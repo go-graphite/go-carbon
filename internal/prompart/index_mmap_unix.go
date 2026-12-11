@@ -34,3 +34,21 @@ func mapIndexFile(root *os.Root, name string) (_ *os.File, _ []byte, _ func() er
 	}
 	return f, raw, func() error { return unix.Munmap(raw) }, nil
 }
+
+func identifyIndexFile(f *os.File) (indexFileIdentity, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return indexFileIdentity{}, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return indexFileIdentity{}, errIndexImage
+	}
+	return indexFileIdentity{
+		Device: uint64(st.Dev), Inode: uint64(st.Ino), Size: st.Size,
+		Mtime: st.Mtim.Nano(), Ctime: st.Ctim.Nano(),
+	}, nil
+}
+
+func openIndexReceipt(root *os.Root, name string) (*os.File, error) {
+	return root.OpenFile(name, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+}

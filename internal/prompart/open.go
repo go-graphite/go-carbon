@@ -1,0 +1,73 @@
+package prompart
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"sync/atomic"
+
+	"github.com/prometheus/prometheus/model/labels"
+	"golang.org/x/sync/errgroup"
+)
+
+const maxPartOpenWorkers = 4
+
+// Open and verify all parts before publishing a reader. Workers claim an item
+// at a time so cancellation stops admission without abandoning a live open.
+func openLocalParts(ctx context.Context, count int, open func(context.Context, int) error) error {
+	group, workCtx := errgroup.WithContext(ctx)
+	var next atomic.Int64
+	for range min(count, maxPartOpenWorkers, runtime.GOMAXPROCS(0)) {
+		group.Go(func() error {
+			for workCtx.Err() == nil {
+				i := next.Add(1) - 1
+				if i >= int64(count) {
+					break
+				}
+				if err := open(workCtx, int(i)); err != nil {
+					return err
+				}
+			}
+			return workCtx.Err()
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func openSealedBlock(ctx context.Context, root *os.Root, m importedInventory, indexed bool, cache localIndexCache) (_ sealedBlock, err error) {
+	b := sealedBlock{manifest: m, parts: make([]sealedPart, len(m.Parts))}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, b.close())
+		}
+	}()
+	err = openLocalParts(ctx, len(m.Parts), func(ctx context.Context, i int) error {
+		entry := m.Parts[i]
+		part, err := openSealedPart(ctx, root, m, entry, indexed, cache)
+		if err != nil {
+			return fmt.Errorf("open part %s: %w", entry.name(), err)
+		}
+		b.parts[i] = part
+		return nil
+	})
+	if err != nil {
+		return sealedBlock{}, err
+	}
+	var order sourceRowOrder
+	builder := labels.NewScratchBuilder(16)
+	for _, part := range b.parts {
+		if part.rowCount() == 0 {
+			continue
+		}
+		if order.seen && labels.Compare(order.previous, part.labelsAt(0, &builder)) >= 0 {
+			return sealedBlock{}, errors.New("unordered source row keys across parts")
+		}
+		order.previous, order.seen = part.labelsAt(part.rowCount()-1, &builder), true
+	}
+	return b, nil
+}

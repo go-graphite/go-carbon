@@ -141,7 +141,16 @@ func TestMappedIndexRejectsInvalidImages(t *testing.T) {
 		t.Fatal(err)
 	}
 	decoded := openTestReader(t, inventory, ReaderOptions{})
-	desc := decoded.blocks[0].parts[0].desc
+	partRoot, err := os.OpenRoot(filepath.Join(inventory, entry.name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer partRoot.Close()
+	canonicalPart, err := openPart(partRoot, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer canonicalPart.close()
 	req := prom.SelectRequest{Tenant: testTenant, Start: -10, End: 10}
 	want := selectImageResponse(t, decoded, req)
 	imageRoot, err := os.OpenRoot(images)
@@ -180,7 +189,7 @@ func TestMappedIndexRejectsInvalidImages(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			replaceTestImage(t, path, tc.mutate(bytes.Clone(original)))
-			m, err := openMappedIndex(t.Context(), imageRoot, digest, desc)
+			m, _, _, err := verifyMappedIndex(t.Context(), imageRoot, digest, canonicalPart)
 			if m != nil || !errors.Is(err, errIndexImage) {
 				t.Fatalf("invalid image mapped or returned wrong error: %v", err)
 			}

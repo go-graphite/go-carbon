@@ -2,12 +2,7 @@ package prompart
 
 import (
 	"context"
-	"crypto/sha256"
-	"errors"
 	"math"
-	"os"
-
-	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 const imageRunSize = 32
@@ -27,37 +22,12 @@ func (m *mappedIndex) close() error {
 	return err
 }
 
-func openMappedIndex(ctx context.Context, images *os.Root, digest v2part.Digest, desc partDescriptor) (*mappedIndex, error) {
-	file, raw, release, err := mapIndexFile(images, indexImageName(digest))
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	m, err := checkMappedIndex(ctx, file, raw, digest, desc)
-	if err != nil {
-		return nil, errors.Join(err, release())
-	}
-	m.release = release
-	return m, nil
-}
-
-func checkMappedIndex(ctx context.Context, file *os.File, raw []byte, digest v2part.Digest, desc partDescriptor) (*mappedIndex, error) {
-	sections, err := parseIndexSections(raw, digest)
-	if err != nil {
-		return nil, err
-	}
-	if err := verifyImageHash(ctx, file, int64(len(raw)), v2part.Digest(raw[indexImageHeader-sha256.Size:indexImageHeader])); err != nil {
-		return nil, err
-	}
-	m := mappedIndex{
+func indexFromSections(sections [imageSections][]byte) *mappedIndex {
+	return &mappedIndex{
 		runs: sections[imageRuns], tupleEnds: sections[imageTupleEnds], tupleIDs: sections[imageTupleIDs],
 		symbolEnds: sections[imageSymbolEnds], symbols: sections[imageSymbols], metrics: sections[imageMetrics],
 		postings: sections[imagePostings], chunkEnds: sections[imageChunkEnds], chunkBounds: sections[imageChunkBounds],
 	}
-	if err := m.validate(ctx, desc); err != nil {
-		return nil, err
-	}
-	return &m, nil
 }
 
 func (m *mappedIndex) runAt(i int) run {
