@@ -19,13 +19,14 @@ import (
 // partReader holds the opened objects for one exact descriptor. Every byte
 // read is covered by the descriptor's size and digest checks at finish.
 type partReader struct {
-	desc        partDescriptor
-	data, index *partInput
-	offset      uint64
-	rawBytes    uint64
-	text        []byte
-	runData     bytes.Buffer
-	samples     []sample
+	desc         partDescriptor
+	data, index  *partInput
+	offset       uint64
+	rawBytes     uint64
+	text         []byte
+	runData      bytes.Buffer
+	samples      []sample
+	sourceReader sourceChunkReader
 }
 
 func openPart(root *os.Root, digest v2part.Digest) (*partReader, error) {
@@ -37,16 +38,16 @@ func openPart(root *os.Root, digest v2part.Digest) (*partReader, error) {
 	if err = errors.Join(err, f.Close()); err != nil {
 		return nil, err
 	}
-	native := d.Version == localNativeVersion
-	magic, rawBytes := floatDataMagic, d.Files[0].Bytes
-	if native {
-		magic, rawBytes = rawDataMagic, d.DataRawBytes
+	compressed := d.Version != localFloatVersion
+	magic, rawBytes := d.dataMagic(), d.DataRawBytes
+	if !compressed {
+		rawBytes = d.Files[0].Bytes
 	}
-	data, err := openPartInput(root, d.Files[0], magic, native)
+	data, err := openPartInput(root, d.Files[0], magic, compressed)
 	if err != nil {
 		return nil, err
 	}
-	index, err := openPartInput(root, d.Files[1], floatIndexMagic, native)
+	index, err := openPartInput(root, d.Files[1], floatIndexMagic, compressed)
 	if err != nil {
 		return nil, errors.Join(err, data.close())
 	}
@@ -73,7 +74,12 @@ func (p *partReader) next(labels []prom.Label) (run, error) {
 			return run{}, err
 		}
 	}
+	return p.readRunIndex()
+}
+
+func (p *partReader) readRunIndex() (run, error) {
 	var r run
+	var err error
 	if r.Offset, err = binary.ReadUvarint(p.index); err != nil {
 		return run{}, err
 	}
@@ -87,7 +93,7 @@ func (p *partReader) next(labels []prom.Label) (run, error) {
 		return run{}, err
 	}
 	if r.Offset != p.offset || r.Bytes == 0 || p.offset > p.rawBytes ||
-		r.Bytes > p.rawBytes-p.offset || r.MinMS > r.MaxMS {
+		r.Bytes > p.rawBytes-p.offset || r.Bytes > math.MaxInt || r.MinMS > r.MaxMS {
 		return run{}, errors.New("invalid sealed sample run")
 	}
 	p.offset += r.Bytes
@@ -111,6 +117,22 @@ func (p *partReader) matchText(want string) error {
 	}
 	if string(p.text) != want {
 		return errors.New("readback label differs from TSDB")
+	}
+	return nil
+}
+
+// readSourceRun verifies the full row before making its chunks available.
+// The returned chunk payloads borrow p.runData until the next read.
+func (p *partReader) readSourceRun(r run, dst *sourceRun) error {
+	p.runData.Reset()
+	if _, err := io.CopyN(&p.runData, p.data, int64(r.Bytes)); err != nil {
+		return err
+	}
+	if err := p.sourceReader.decodeRun(p.runData.Bytes(), p.desc.blockBounds(), dst); err != nil {
+		return err
+	}
+	if dst.chunks[0].MinTime != r.MinMS || dst.chunks[len(dst.chunks)-1].MaxTime != r.MaxMS {
+		return errors.New("source chunks do not cover run bounds")
 	}
 	return nil
 }

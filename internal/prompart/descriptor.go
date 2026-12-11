@@ -16,6 +16,7 @@ import (
 const (
 	localFloatVersion  = "prom-part-local-float-v1"
 	localNativeVersion = "prom-part-local-native-v1"
+	localSourceVersion = "prom-part-local-source-v1"
 	intakeGroup        = "prometheus"
 	importStream       = "tsdb-block"
 	descriptorName     = "descriptor.json"
@@ -44,11 +45,24 @@ type partDescriptor struct {
 	Stale        uint64
 	Files        [2]blob
 	DataRawBytes uint64 `json:",omitempty"`
+	SourceRows   uint64 `json:",omitempty"`
+	SourceChunks uint64 `json:",omitempty"`
 }
 
 type sourceBounds struct {
 	MinTime int64
 	MaxTime int64 // Exclusive.
+}
+
+func (d partDescriptor) dataMagic() string {
+	switch d.Version {
+	case localSourceVersion:
+		return sourceDataMagic
+	case localNativeVersion:
+		return rawDataMagic
+	default:
+		return floatDataMagic
+	}
 }
 
 func (d partDescriptor) blockBounds() blockBounds {
@@ -115,12 +129,19 @@ func (d partDescriptor) validate() error {
 		d.Samples < d.Series || d.Stale > d.Samples {
 		return errors.New("invalid sealed Prometheus part descriptor")
 	}
+	if d.Version == localSourceVersion {
+		if d.Series > d.SourceRows || d.SourceRows > d.SourceChunks {
+			return errors.New("invalid sealed source row and chunk counts")
+		}
+	} else if d.SourceRows != 0 || d.SourceChunks != 0 {
+		return errors.New("unexpected source row or chunk counts")
+	}
 	switch d.Version {
 	case localFloatVersion:
 		if d.DataRawBytes != 0 {
 			return errors.New("unexpected raw data length for fixed-width part")
 		}
-	case localNativeVersion:
+	case localNativeVersion, localSourceVersion:
 		if d.DataRawBytes < uint64(len(rawDataMagic)) || d.DataRawBytes >= math.MaxInt64 {
 			return errors.New("invalid raw data length for native part")
 		}

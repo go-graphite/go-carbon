@@ -36,12 +36,17 @@ type testSeries struct {
 
 func writeSourceBlock(t *testing.T, bounds blockBounds, series []testSeries, badRef *chunks.ChunkRef) string {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), testBlockID.String())
+	return writeSourceBlockID(t, testBlockID, bounds, series, badRef)
+}
+
+func writeSourceBlockID(t *testing.T, id ulid.ULID, bounds blockBounds, series []testSeries, badRef *chunks.ChunkRef) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), id.String())
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	writeTestMeta(t, dir, map[string]any{
-		"ulid": testBlockID, "version": 1, "minTime": bounds.min, "maxTime": bounds.max,
+		"ulid": id, "version": 1, "minTime": bounds.min, "maxTime": bounds.max,
 	})
 
 	cw, err := chunks.NewWriter(filepath.Join(dir, "chunks"), chunks.WithSegmentSize(4096))
