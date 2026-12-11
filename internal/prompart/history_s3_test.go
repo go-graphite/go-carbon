@@ -33,7 +33,7 @@ func TestHistoryS3Differential(t *testing.T) {
 		"example.file": {FileBucket: dir},
 		"example.s3": {S3Bucket: &mimirblocks.S3Config{
 			Client: endpoint.Client, Bucket: "examples", Prefix: "archive/team",
-			CacheDir: t.TempDir(), HeaderCacheBytes: 1 << 20, PageCacheBytes: 128, DiskPageCacheBytes: 1 << 20,
+			CacheDir: t.TempDir(), HeaderCacheBytes: 1 << 20, PageCacheBytes: 1 << 20, DiskPageCacheBytes: 1 << 20,
 		}},
 	})
 	if err != nil {
@@ -51,6 +51,7 @@ func TestHistoryS3Differential(t *testing.T) {
 		{name: "finite set", start: -10, end: 15, matchers: []prom.Matcher{{Name: prom.NameLabel, Type: "=~", Value: "alpha|beta"}}},
 		{name: "nonfinite regex", start: -10, end: 15, matchers: []prom.Matcher{{Name: prom.NameLabel, Type: "=~", Value: "a.*"}}},
 		{name: "complement", start: -10, end: 15, matchers: []prom.Matcher{{Name: "optional", Type: "!=", Value: "east"}}},
+		{name: "finite complement", start: -10, end: 15, matchers: []prom.Matcher{{Name: "optional", Type: "!~", Value: "east|west"}}},
 		{name: "missing label", start: -10, end: 15, matchers: []prom.Matcher{{Name: "optional", Type: "=", Value: ""}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

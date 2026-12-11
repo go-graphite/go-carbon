@@ -133,6 +133,15 @@ func (s *sparseIndex) symbol(ctx context.Context, ref uint32) (string, error) {
 	if ref >= s.SymbolCount {
 		return "", fmt.Errorf("unknown TSDB symbol %d", ref)
 	}
+	cache := s.object.pages.symbols
+	if cache != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if value, ok := cache.get(s.object, ref); ok {
+			return value, nil
+		}
+	}
 	group := ref / symbolStride
 	c := indexCursor{ctx: ctx, object: s.object, pos: s.symbolOffset(group), end: s.SymbolEnd}
 	for i := group * symbolStride; i < ref; i++ {
@@ -141,7 +150,14 @@ func (s *sparseIndex) symbol(ctx context.Context, ref uint32) (string, error) {
 		}
 	}
 	v, err := c.str()
-	return string(v), err
+	if err != nil {
+		return "", err
+	}
+	value := string(v)
+	if cache != nil {
+		cache.put(s.object, ref, value)
+	}
+	return value, nil
 }
 
 func (s *sparseIndex) Series(ctx context.Context, ref storage.SeriesRef, builder *labels.ScratchBuilder, metas *[]chunks.Meta) error {
