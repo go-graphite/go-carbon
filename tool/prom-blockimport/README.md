@@ -115,11 +115,13 @@ array of series. Both time bounds are inclusive. Repeat `-match` to require
 several exact label matches. Samples carry their timestamp and exact float
 bits in hexadecimal or their typed histogram payload in base64.
 
-Within an overlapping window the selector uses Prometheus's chained storage
-merge. Blocks enter the merge ordered by their original minimum time and ULID.
-For conflicting samples at the same timestamp, the first iterator selected by
-that merge supplies the value and the other samples at that timestamp are
-skipped. A different window can change which iterator wins.
+Within an overlapping window, the selector groups identical label sets and
+returns one sample per timestamp. It applies the same duplicate preference as
+the file-bucket reader. It prefers a floating-point histogram over an integer
+histogram over a scalar, a higher count then sum within one histogram type,
+and a greater ordered scalar value. When a comparison is equal or unordered,
+the selector keeps the current candidate in chunk order. Mimir can return
+different winners for some NaN and stale-marker conflicts.
 
 ## Prepare optional memory-mapped indexes
 

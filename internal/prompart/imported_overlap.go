@@ -155,13 +155,7 @@ func selectPart(ctx context.Context, root *os.Root, digest v2part.Digest, tenant
 		}
 		first := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= start })
 		last := sort.Search(len(points), func(i int) bool { return points[i].Timestamp > end })
-		selected := importedSamples(slices.Clone(points[first:last]))
-		rows = append(rows, &storage.SeriesEntry{
-			Lset: ls,
-			SampleIteratorFn: func(chunkenc.Iterator) chunkenc.Iterator {
-				return storage.NewListSeriesIterator(selected)
-			},
-		})
+		rows = append(rows, newHistoricalSeries(ls, points[first:last], sealed.chunks))
 	}
 	if !counts.match(desc) {
 		return desc, nil, errors.New("selected part counts differ from descriptor")
@@ -186,9 +180,6 @@ func sourceRunOverlaps(r sourceRun, start, end int64) bool {
 	return (sourceWindow{start, end}).countChunks(r) != 0
 }
 
-// Use the query-time merge used by Prometheus TSDB. At an equal timestamp
-// the chain keeps the heap winner for this iterator order and skips the rest.
-// Unequal duplicate values have no newest-block or largest-value guarantee.
 func mergeImportedSeries(ctx context.Context, sets []storage.SeriesSet) ([]RawSeries, error) {
 	result := make([]RawSeries, 0)
 	err := visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample) error {
@@ -219,21 +210,43 @@ func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, visit fu
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	merged := storage.NewMergeSeriesSet(sets, 0, storage.ChainedSeriesMerge)
-	var points []sample
+	var overlap []storage.Series
+	merged := storage.NewMergeSeriesSet(sets, 0, func(rows ...storage.Series) storage.Series {
+		overlap = rows
+		return rows[0]
+	})
+	var scratch []sample
 	for merged.Next() {
-		series := merged.At()
-		it := series.Iterator(nil)
-		clear(points)
-		points = points[:0]
-		for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			points = append(points, sampleFromIterator(it, typ))
-		}
-		if err := it.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
+		}
+		overlap = nil
+		series := merged.At()
+		var points []sample
+		if row, ok := series.(*historicalSeries); ok && overlap == nil {
+			points = row.points
+		} else {
+			clear(scratch)
+			scratch = scratch[:0]
+			if overlap != nil {
+				var err error
+				scratch, err = appendHistoricalSamples(ctx, scratch, overlap)
+				if err != nil {
+					return err
+				}
+			} else {
+				it := series.Iterator(nil)
+				for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					scratch = append(scratch, sampleFromIterator(it, typ))
+				}
+				if err := it.Err(); err != nil {
+					return err
+				}
+			}
+			points = scratch
 		}
 		if len(points) != 0 {
 			if err := visit(series.Labels(), points); err != nil {

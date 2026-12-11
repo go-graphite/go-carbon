@@ -14,7 +14,6 @@ import (
 	"github.com/go-graphite/go-carbon/mimirblocks"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
@@ -115,9 +114,8 @@ func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan sele
 		if err := accounting.addSourceRun(key, count); err != nil {
 			return err
 		}
-		row := &storage.SeriesEntry{Lset: key}
-		rows = append(rows, row)
 		if plan.labelsOnly {
+			rows = append(rows, &storage.SeriesEntry{Lset: key})
 			return nil
 		}
 		clear(run.chunks)
@@ -145,10 +143,7 @@ func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan sele
 		if err := accounting.addSamples(int64(len(points))); err != nil {
 			return err
 		}
-		selected := importedSamples(slices.Clone(points))
-		row.SampleIteratorFn = func(chunkenc.Iterator) chunkenc.Iterator {
-			return storage.NewListSeriesIterator(selected)
-		}
+		rows = append(rows, newHistoricalSeries(key, points, run.chunks))
 		return nil
 	})
 	return rows, err
