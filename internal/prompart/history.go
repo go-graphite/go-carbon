@@ -60,24 +60,31 @@ func (r *HistoryReader) Close() error {
 }
 
 func (r *HistoryReader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]prom.SelectSeries, error) {
-	return r.selectWithLimits(ctx, req, limits, false)
+	rows, _, err := r.selectWithLimits(ctx, req, limits, false, 0)
+	return rows, err
 }
 
 func (r *HistoryReader) SelectPackedWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]prom.SelectSeries, error) {
-	return r.selectWithLimits(ctx, req, limits, true)
+	rows, _, err := r.selectWithLimits(ctx, req, limits, true, 0)
+	return rows, err
 }
 
-func (r *HistoryReader) selectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, packFloats bool) ([]prom.SelectSeries, error) {
+// SelectWithChunkBytes caps and reports the original chunk bytes for one select.
+func (r *HistoryReader) SelectWithChunkBytes(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, cap int64) ([]prom.SelectSeries, int64, error) {
+	return r.selectWithLimits(ctx, req, limits, false, cap)
+}
+
+func (r *HistoryReader) selectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, packFloats bool, maxChunkBytes int64) ([]prom.SelectSeries, int64, error) {
 	plan, err := planSelect(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.tenants == nil {
-		return nil, os.ErrClosed
+		return nil, 0, os.ErrClosed
 	}
-	accounting := queryAccounting{limits: limits}
+	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
 	if plan.labelsOnly {
 		accounting.limits.MaxFetchedChunks = 0
 		accounting.limits.MaxSamples = 0
@@ -89,12 +96,13 @@ func (r *HistoryReader) selectWithLimits(ctx context.Context, req prom.SelectReq
 		}
 		rows, err := selectHistoryBlock(ctx, block, plan, &accounting)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
 	// Apply the requested windows after full-fetch accounting and merging.
-	return collectSelectRows(ctx, sets, plan.labelsOnly, packFloats, selectReadWindows(req))
+	rows, err := collectSelectRows(ctx, sets, plan.labelsOnly, packFloats, selectReadWindows(req))
+	return rows, accounting.chunkBytes, err
 }
 
 func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {
@@ -133,6 +141,11 @@ func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan sele
 				return err
 			}
 			meta.Chunk = chunk
+			if accounting.maxChunkBytes > 0 {
+				if err := accounting.addChunkBytes(meta); err != nil {
+					return err
+				}
+			}
 			run.chunks = append(run.chunks, sourceChunk{Meta: meta})
 		}
 		points, err := decoder.decode(ctx, run)

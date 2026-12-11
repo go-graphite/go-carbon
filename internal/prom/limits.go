@@ -8,9 +8,10 @@ import (
 )
 
 const (
-	FetchedSeriesLimit  = "max_fetched_series_per_query"
-	FetchedChunksLimit  = "max_fetched_chunks_per_query"
-	FetchedSamplesLimit = "max_samples_per_query"
+	FetchedSeriesLimit     = "max_fetched_series_per_query"
+	FetchedChunksLimit     = "max_fetched_chunks_per_query"
+	FetchedChunkBytesLimit = "max_fetched_chunk_bytes_per_query"
+	FetchedSamplesLimit    = "max_samples_per_query"
 )
 
 // QueryLimits cap one backend request. A zero value disables the corresponding limit.
