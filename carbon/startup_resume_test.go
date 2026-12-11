@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/cache"
+	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-carbon/receiver/tcp"
@@ -73,15 +73,17 @@ func TestStartupHistoryReleaseWhileReplayIncomplete(t *testing.T) {
 }
 
 func TestStartupResumeGracefulPartialHistoryBitExact(t *testing.T) {
-	t.Run("legacy", func(t *testing.T) { startupResumeGracefulPartialHistory(t, false) })
-	t.Run("inputlog", func(t *testing.T) { startupResumeGracefulPartialHistory(t, true) })
+	requireFullCarbonTest(t, "graceful restart from partial legacy and input-log history")
+	oracle := releaseCrashOracle(t)
+	t.Run("legacy", func(t *testing.T) { startupResumeGracefulPartialHistory(t, false, oracle) })
+	t.Run("inputlog", func(t *testing.T) { startupResumeGracefulPartialHistory(t, true, oracle) })
 }
-func startupResumeGracefulPartialHistory(t *testing.T, newFormat bool) {
-	requireFullCarbonTest(t)
+func startupResumeGracefulPartialHistory(t *testing.T, newFormat bool, oracle store.Snapshot) {
 	t.Parallel()
 	s, _ := captureFixture(t)
+	root := filepath.Dir(s.path)
 	want := releaseCrashPoints()
-	enc, err := zstd.NewWriter(nil)
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,37 +167,22 @@ func startupResumeGracefulPartialHistory(t *testing.T, newFormat bool) {
 		t.Fatal("second graceful restart re-replayed history", last.historyPoints.Load())
 	}
 	assertReleaseReplayBits(t, final.Get(want.Metric), want.Data)
-	db := releaseCrashStore(t, filepath.Join(t.TempDir(), "resumed"))
+	dbDir := filepath.Join(root, "resumed")
+	db := releaseCrashStore(t, dbDir)
 	defer db.Close()
-	ref := releaseCrashReference(t)
-	defer ref.Close()
 	batch, ok := final.PopNotConfirmed(want.Metric)
 	if !ok {
 		t.Fatal("missing restored batch")
 	}
-	ctx := context.Background()
+	ctx := t.Context()
 	if err = db.UpdateMany(ctx, want.Metric, batch.Data); err != nil {
 		t.Fatal(err)
 	}
-	if err = ref.UpdateMany(ctx, want.Metric, want.Data); err != nil {
-		t.Fatal(err)
-	}
-	a, err := db.Snapshot(ctx, want.Metric)
+	got, err := db.Snapshot(ctx, want.Metric)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := ref.Snapshot(ctx, want.Metric)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, archive := range a.Archives {
-		for j, p := range archive.Points {
-			q := b.Archives[i].Points[j]
-			if p.Timestamp != q.Timestamp || math.Float64bits(p.Value) != math.Float64bits(q.Value) {
-				t.Fatal("stored values differ after resume", i, j)
-			}
-		}
-	}
+	assertReleaseArchiveBits(t, got, oracle)
 }
 
 func resumeTestReceiver(t *testing.T, s *startupInput) {
@@ -394,14 +381,7 @@ func TestStartupHistoryDurabilityCrashBitDifferential(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for i, archive := range a.Archives {
-				for j, p := range archive.Points {
-					q := oracle.Archives[i].Points[j]
-					if p.Timestamp != q.Timestamp || math.Float64bits(p.Value) != math.Float64bits(q.Value) {
-						t.Fatal("crash changed stored bits", i, j)
-					}
-				}
-			}
+			assertReleaseArchiveBits(t, a, oracle)
 		})
 	}
 }

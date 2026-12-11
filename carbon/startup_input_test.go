@@ -40,7 +40,9 @@ func TestStartupInputDrainsBeforeCheckpoint(t *testing.T) {
 		return
 	}
 	defer zapwriter.Test()()
-	path, cfg := incrementalAppFixture(t)
+	path, cfg := newIncrementalAppConfig(t, defaultSharedTestSchema)
+	seedIncrementalOriginals(t, cfg, "first")
+	incrementalLease(t, cfg, 1, 0)
 	short, err := os.MkdirTemp(os.TempDir(), "h-")
 	if err != nil {
 		t.Fatal(err)
@@ -48,9 +50,9 @@ func TestStartupInputDrainsBeforeCheckpoint(t *testing.T) {
 	defer os.RemoveAll(short)
 	cfg.Dump.Enabled, cfg.Dump.Path, cfg.Dump.Format, cfg.Dump.StoreInputHandoff = true, short, "compact", true
 	cfg.Tcp.Enabled, cfg.Tcp.Listen = true, "127.0.0.1:0"
+	cfg.Common.MaxCPU = 4
 	const readBlock = 64 << 10
 	cfg.Tcp.HandoffReadAheadBytes = readBlock
-	cfg.Common.MaxCPU = 4
 	writeSharedConfig(t, path, cfg)
 	old := startIncrementalApp(t, path)
 	awaitHandoffSnapshot(t, old)
@@ -62,6 +64,7 @@ func TestStartupInputDrainsBeforeCheckpoint(t *testing.T) {
 	nextCfg := *next.Config
 	// This test measures capture, leaving room for unpublished shards.
 	nextCfg.Cache.MaxSize = handoffRecoveryCacheSize
+	nextCfg.Whisper.StoreSyncInterval = &Duration{10 * time.Millisecond}
 	nextTCP := *next.Config.Tcp
 	nextTCP.Listen = address
 	nextCfg.Tcp = &nextTCP
@@ -95,22 +98,23 @@ func TestStartupInputDrainsBeforeCheckpoint(t *testing.T) {
 	case spool = <-captured:
 	case err := <-started:
 		t.Fatal(err)
-	case <-t.Context().Done():
-		t.Fatal("early capture cancelled")
+	case <-time.After(5 * time.Second):
+		t.Fatal("early capture did not start", zapwriter.TestString())
 	}
 	if spool == nil || next.Cache != nil || next.MetricStore != nil {
 		t.Fatal("capture waited for storage")
 	}
 	const clients, records = 2, 1024
+	metricPath := strings.Repeat("longsegment.", 12)
 	stamp := time.Now().Unix() - 5
 	// Drive the actual plaintext receiver in process. The socket transfer is
 	// exercised above; kernel loopback throughput must not decide whether the
-	// capture sink drains before storage opens. Each reader exceeds the
-	// configured allowance plus the extra in-flight block.
+	// capture sink drains before storage opens. Each reader still supplies more
+	// than the configured allowance plus the extra in-flight block.
 	var writers sync.WaitGroup
 	for client := range clients {
 		writers.Go(func() {
-			name := fmt.Sprintf("client%d.%svalue", client, strings.Repeat("longsegment.", 12))
+			name := fmt.Sprintf("client%d.%svalue", client, metricPath)
 			reader := &startupPointReader{name: name, stamp: stamp, records: records}
 			next.startupInput.receiver.HandleConnection(&startupReaderConn{Reader: reader})
 			if reader.bytes <= cfg.Tcp.HandoffReadAheadBytes+readBlock {
@@ -142,6 +146,9 @@ func TestStartupInputDrainsBeforeCheckpoint(t *testing.T) {
 	if len(counts) != clients {
 		t.Fatal(counts)
 	}
+	// This case restarts the continuous queue, even when replay finishes
+	// quickly. Keep the automatic direct switch from changing that path.
+	spool.stopDirectSwitch()
 	release()
 	if err := awaitTestResult(t, "startup", started, testLogProgress); err != nil {
 		t.Fatal(err, zapwriter.TestString())
@@ -160,7 +167,9 @@ func TestStartupInputDrainsBeforeCheckpoint(t *testing.T) {
 	thirdRelease := sync.OnceFunc(func() { close(thirdStart) })
 	defer thirdRelease()
 	thirdReady := make(chan error, 1)
+	thirdReleased := make(chan struct{})
 	next.SetReadHandoff(storeHandoffSuccessor(t, true), func() {
+		close(thirdReleased)
 		go func() {
 			third.RegisterReadHandoff()
 			third.beginRestart()
@@ -174,19 +183,35 @@ func TestStartupInputDrainsBeforeCheckpoint(t *testing.T) {
 		}()
 	})
 	stoppedAgain := make(chan error, 1)
-	go func() { stoppedAgain <- next.DumpStop() }()
+	stopFailed := make(chan error, 1)
+	go func() {
+		err := next.DumpStop()
+		if err == nil {
+			select {
+			case <-thirdReleased:
+			default:
+				err = fmt.Errorf("second stop did not request input handoff")
+			}
+		}
+		if err != nil {
+			stopFailed <- err
+		}
+		stoppedAgain <- err
+	}()
 	var thirdSpool *startupInput
 	select {
 	case thirdSpool = <-thirdCaptured:
+	case err := <-stopFailed:
+		t.Fatal("second stop failed", err, zapwriter.TestString())
 	case err := <-thirdReady:
 		t.Fatal(err)
-	case <-t.Context().Done():
-		t.Fatal("streaming successor cancelled", zapwriter.TestString())
+	case <-time.After(5 * time.Second):
+		t.Fatal("streaming successor did not start capture", zapwriter.TestString())
 	}
 	if thirdSpool == nil {
 		t.Fatal("streaming restart fell back to closed input")
 	}
-	name := "client0." + strings.Repeat("longsegment.", 12) + "value"
+	name := "client0." + metricPath + "value"
 	thirdSpool.receiver.HandleConnection(&startupReaderConn{Reader: strings.NewReader(fmt.Sprintf("%s 100001 %d\n", name, stamp))})
 	if thirdSpool.points.Load() != 1 {
 		t.Fatal("correction did not drain before checkpoint")

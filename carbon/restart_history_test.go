@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/recovery"
@@ -44,7 +45,8 @@ func TestRestartCPUHeadroomConfig(t *testing.T) {
 			name = "default"
 		}
 		t.Run(name, func(t *testing.T) {
-			_, cfg := sharedAppConfig(t)
+			cfg := NewConfig()
+			cfg.Whisper.StorageBackend = "pebble-chunk"
 			body := "[whisper]\n"
 			if tc.value != "" {
 				body += "store-restart-cpu-headroom = " + tc.value + "\n"
@@ -124,30 +126,40 @@ func TestMetadataCheckpointLoadsAlongsideWriteout(t *testing.T) {
 	if isolatedTestProcess(t) {
 		return
 	}
+	const dir, name = "/checkpoint", "checkpoint.priority"
+	opts := store.Options{MetadataCacheSize: 1 << 20, MetadataCacheCheckpoint: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}
+	seed := vfs.NewStrictMem()
+	seedDB, err := store.Open(dir, opts.WithFS(seed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if seedDB != nil {
+			_ = seedDB.Close()
+		}
+	}()
+	if _, err := seedDB.Create(context.Background(), store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: 1, Count: 100}}, AggregationMethod: store.Average}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seedDB.Metadata(context.Background(), name); err != nil {
+		t.Fatal(err)
+	}
+	closeErr := seedDB.Close()
+	checkpointErr := seedDB.MetadataCheckpointError()
+	seedDB = nil
+	if closeErr != nil || checkpointErr != nil {
+		t.Fatal(closeErr, checkpointErr)
+	}
+
 	// The checkpoint accelerates the cold writes that keep writeout below its
 	// floor; deferring it behind them kept a production restart below the floor.
 	for _, pressure := range []string{"writer", "prefetch", "floor"} {
 		t.Run(pressure, func(t *testing.T) {
-			dir := t.TempDir()
-			opts := store.Options{MetadataCacheSize: 1 << 20, MetadataCacheCheckpoint: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}
-			db, err := store.Open(dir, opts)
-			if err != nil {
-				t.Fatal(err)
+			fs := vfs.NewStrictMem()
+			if ok, err := vfs.Clone(seed, fs, dir, dir, vfs.CloneSync); !ok || err != nil {
+				t.Fatalf("clone checkpoint fixture: %v", err)
 			}
-			const name = "checkpoint.priority"
-			if _, err := db.Create(context.Background(), store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: 1, Count: 100}}, AggregationMethod: store.Average}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.Metadata(context.Background(), name); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.MetadataCheckpointError(); err != nil {
-				t.Fatal(err)
-			}
-			db, err = store.Open(dir, opts)
+			db, err := store.Open(dir, opts.WithFS(fs))
 			if err != nil {
 				t.Fatal(err)
 			}

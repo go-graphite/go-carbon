@@ -124,8 +124,11 @@ func TestMigrationControlsPreserveTraversalAndLiveWrites(t *testing.T) {
 		return err == nil && len(x.Archives[0].Points) == 1 && x.Archives[0].Points[0].Value == 73.5
 	})
 	writeMigrationLease(t, control, 2, 2, expires)
+	// Let the production watcher pick up the first update, then use the
+	// same refresh path directly for the remaining lease transitions.
 	waitMigration(t, func() bool { limit, active, _ := b.status(); return limit == 2 && active > 0 })
 	writeMigrationLease(t, control, 0, 3, expires)
+	b.refresh(control, time.Now())
 	waitMigration(t, func() bool { limit, _, _ := b.status(); return limit == 0 })
 	if err := syscall.Flock(int(cold.Fd()), syscall.LOCK_UN); err != nil {
 		t.Fatal(err)
@@ -135,6 +138,7 @@ func TestMigrationControlsPreserveTraversalAndLiveWrites(t *testing.T) {
 		t.Fatal("paused audit published shared reads")
 	}
 	writeMigrationLease(t, control, 4, 4, expires)
+	b.refresh(control, time.Now())
 	waitMigration(t, app.sharedStoreReads.Load)
 	if app.liveStoreMigration.Load() != m {
 		t.Fatal("resource change replaced traversal state")

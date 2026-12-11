@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/handoff"
@@ -185,9 +186,18 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 		}
 		time.Sleep(time.Millisecond)
 	}
+	// Hold the named background loader until live intake has claimed its
+	// saved history. Tail replay uses the independent count-only admission.
+	recoveryStarted := make(chan struct{})
+	signalRecovery := sync.OnceFunc(func() { close(recoveryStarted) })
+	next.Cache.SetRecoveryMemory(func() (uint64, bool) {
+		signalRecovery()
+		return 0, true
+	})
+	client := &http.Client{Timeout: time.Second}
 	read := func() (map[string]float64, []byte, error) {
 		url := fmt.Sprintf("http://%s/render/?target=existing.metric&target=cache.only&target=wal.only&target=live.only&from=%d&until=%d&format=json", cfg.Carbonserver.Listen, stamp-1, stamp+3)
-		resp, err := http.Get(url)
+		resp, err := client.Get(url)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -247,24 +257,18 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 			t.Fatal("pending history changed float bits or order", i)
 		}
 	}
-	// The old worker still owns the tail lock. The loader must leave unrelated
-	// names in the checkpoint until input is ready. Then hold its admission
-	// closed until the live writes have claimed their own saved histories.
-	admissionAttempted := make(chan struct{})
-	markAdmission := sync.OnceFunc(func() { close(admissionAttempted) })
-	next.Cache.SetRecoveryMemory(func() (uint64, bool) {
-		markAdmission()
-		return 0, true
-	})
-	if _, err := os.Stat(filepath.Join(cfg.Whisper.DataDir, "cache", "only.wsp")); !os.IsNotExist(err) {
-		t.Fatal("background persistence started before the input tail was ready", err)
-	}
+	// The old worker still owns the tail lock. Unrelated checkpoint metrics
+	// must remain in the immutable source, without starting persistence while
+	// foreground intake waits. Reads continue to see their complete history.
 	select {
+	case <-recoveryStarted:
+		t.Fatal("background recovery started before the input tail was ready")
 	case err := <-done:
 		t.Fatal("startup passed the locked input tail", err)
-	case <-admissionAttempted:
-		t.Fatal("background recovery started before the input tail was ready")
-	default:
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := os.Stat(filepath.Join(cfg.Whisper.DataDir, "cache", "only.wsp")); !os.IsNotExist(err) {
+		t.Fatal("background persistence started before the input tail was ready", err)
 	}
 	releaseTail()
 	// Input opens with reads, while saved metrics are still outstanding.
@@ -277,9 +281,9 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 		t.Fatal("startup did not return after pending reads opened")
 	}
 	select {
-	case <-admissionAttempted:
+	case <-recoveryStarted:
 	case <-time.After(5 * time.Second):
-		t.Fatal("pending recovery did not reach admission")
+		t.Fatal("background recovery did not start after tail release")
 	}
 	if next.Cache.PendingOutstanding() == 0 {
 		t.Fatal("recovery finished before input could overlap it")
@@ -312,8 +316,8 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 	check(map[string]float64{fmt.Sprintf("existing.metric/%d", stamp+2): 6, fmt.Sprintf("wal.only/%d", stamp+2): 7})
 	next.Cache.SetRecoveryMemory(func() (uint64, bool) { return 1 << 30, true })
 	// Filesystem reconciliation also drains new metric names. Its startup
-	// gate opens after pending recovery, so wait for that event before checking
-	// discovery of the new live-only metric.
+	// gate opens after pending recovery. Wait for it before checking discovery
+	// of the new live-only metric.
 	select {
 	case <-next.pendingDone:
 	case <-time.After(20 * time.Second):
@@ -321,9 +325,8 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 	}
 	deadline = time.Now().Add(5 * time.Second)
 	for {
-		// The name can be indexed before its Whisper file or cached value
-		// becomes visible to a render. Wait for the value to be present;
-		// the assertions below still check its exact value.
+		// Discovery can precede render visibility. Wait for the point, then
+		// check its exact value together with the recovered history.
 		values, _, err := read()
 		if _, ok := values[liveKey]; ok && err == nil && next.Carbonserver.MetricExists("live.only") {
 			break
@@ -361,26 +364,29 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 }
 
 func TestScanGateOpensAtLimit(t *testing.T) {
-	var limited atomic.Bool
-	gate, _, stop := newScanGate(20*time.Millisecond, func() { limited.Store(true) })
-	defer stop()
-	select {
-	case <-gate:
-	case <-time.After(5 * time.Second):
-		t.Fatal("gate did not open at its limit")
-	}
-	if !limited.Load() {
-		t.Fatal("limit callback did not run before the gate opened")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var limited atomic.Bool
+		gate, _, stop := newScanGate(20*time.Millisecond, func() { limited.Store(true) })
+		defer stop()
+		select {
+		case <-gate:
+		case <-time.After(5 * time.Second):
+			t.Fatal("gate did not open at its limit")
+		}
+		if !limited.Load() {
+			t.Fatal("limit callback did not run before the gate opened")
+		}
 
-	limited.Store(false)
-	gate, open, stop := newScanGate(50*time.Millisecond, func() { limited.Store(true) })
-	stop()
-	open()
-	open()
-	<-gate
-	time.Sleep(100 * time.Millisecond)
-	if limited.Load() {
-		t.Fatal("stopped limit still fired")
-	}
+		limited.Store(false)
+		gate, open, stop := newScanGate(50*time.Millisecond, func() { limited.Store(true) })
+		stop()
+		open()
+		open()
+		<-gate
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		if limited.Load() {
+			t.Fatal("stopped limit still fired")
+		}
+	})
 }

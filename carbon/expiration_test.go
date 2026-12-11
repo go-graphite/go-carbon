@@ -20,10 +20,15 @@ import (
 func expirationTestDB(t *testing.T, now *time.Time) *store.Store {
 	t.Helper()
 	// Policy tests exercise the real store without depending on disk durability.
+	return openExpirationTestDB(t, vfs.NewMem(), "store", now)
+}
+
+func openExpirationTestDB(t *testing.T, fs vfs.FS, path string, now *time.Time) *store.Store {
+	t.Helper()
 	opts := store.Options{
 		Now: func() time.Time { return *now }, SyncInterval: time.Hour,
 	}
-	db, err := store.Open("store", opts.WithFS(vfs.NewMem()))
+	db, err := store.Open(path, opts.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}

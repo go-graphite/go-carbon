@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/points"
@@ -51,20 +52,27 @@ func (s *partitionedExpirationStore) DeleteBatchIfUnchanged(ctx context.Context,
 }
 
 func TestExpirationPartitionedLimitsAndTails(t *testing.T) {
-	// Both sweeps share a deadline. Use the same exclusive storage admission
-	// as other bounded integration fixtures so concurrent tests do not spend it.
-	if isolatedTestProcessSerial(t) {
-		return
+	requireFullCarbonTest(t)
+	t.Parallel()
+	const count = 2301
+	createdAt := time.Unix(100000, 0)
+	now := createdAt.Add(2 * time.Hour)
+	fs := vfs.NewMem()
+	seed := openExpirationTestDB(t, fs, "/seed", &createdAt)
+	for i := range count {
+		createExpirationMetric(t, seed, fmt.Sprintf("pods.%05d", i))
+	}
+	if err := seed.Flush(); err != nil {
+		t.Fatal(err)
 	}
 	for _, workers := range []int{1, 8, 32} {
 		t.Run(fmt.Sprint(workers), func(t *testing.T) {
-			now := time.Unix(100000, 0)
-			db := expirationTestDB(t, &now)
-			const count = 2301
-			for i := range count {
-				createExpirationMetric(t, db, fmt.Sprintf("pods.%05d", i))
+			// Each worker count deletes from an independent checkpoint.
+			path := fmt.Sprintf("/workers-%d", workers)
+			if err := seed.Checkpoint(path); err != nil {
+				t.Fatal(err)
 			}
-			now = now.Add(2 * time.Hour)
+			db := openExpirationTestDB(t, fs, path, &now)
 			hooks := &partitionedExpirationStore{Store: db, active: make(map[uint64]bool)}
 			r := &metricExpirer{db: hooks, now: func() time.Time { return now }, expiration: time.Hour, deleteWorkers: workers, maxDeletes: 1057, stats: &expirationStats{}}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
