@@ -13,6 +13,9 @@ import (
 
 var ErrInvalidSelect = errors.New("invalid raw select")
 
+// MaxSelectFrame is the largest supported series payload.
+const MaxSelectFrame = 256 << 20
+
 type Matcher struct{ Name, Value, Type string }
 
 func (m Matcher) Compile() (*labels.Matcher, error) {
