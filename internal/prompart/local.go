@@ -22,7 +22,10 @@ type partReader struct {
 	desc        partDescriptor
 	data, index *partInput
 	offset      uint64
+	rawBytes    uint64
 	text        []byte
+	runData     bytes.Buffer
+	samples     []sample
 }
 
 func openPart(root *os.Root, digest v2part.Digest) (*partReader, error) {
@@ -34,19 +37,24 @@ func openPart(root *os.Root, digest v2part.Digest) (*partReader, error) {
 	if err = errors.Join(err, f.Close()); err != nil {
 		return nil, err
 	}
-	data, err := openPartInput(root, d.Files[0], floatDataMagic)
+	native := d.Version == localNativeVersion
+	magic, rawBytes := floatDataMagic, d.Files[0].Bytes
+	if native {
+		magic, rawBytes = rawDataMagic, d.DataRawBytes
+	}
+	data, err := openPartInput(root, d.Files[0], magic, native)
 	if err != nil {
 		return nil, err
 	}
-	index, err := openPartInput(root, d.Files[1], floatIndexMagic)
+	index, err := openPartInput(root, d.Files[1], floatIndexMagic, native)
 	if err != nil {
-		return nil, errors.Join(err, data.f.Close())
+		return nil, errors.Join(err, data.close())
 	}
-	return &partReader{desc: d, data: data, index: index, offset: uint64(len(floatDataMagic))}, nil
+	return &partReader{desc: d, data: data, index: index, offset: uint64(len(magic)), rawBytes: rawBytes}, nil
 }
 
 func (p *partReader) close() error {
-	return errors.Join(p.data.f.Close(), p.index.f.Close())
+	return errors.Join(p.data.close(), p.index.close())
 }
 
 func (p *partReader) next(labels []prom.Label) (run, error) {
@@ -78,8 +86,8 @@ func (p *partReader) next(labels []prom.Label) (run, error) {
 	if r.MaxMS, err = binary.ReadVarint(p.index); err != nil {
 		return run{}, err
 	}
-	if r.Offset != p.offset || r.Bytes == 0 || r.Bytes%sampleBytes != 0 ||
-		p.offset > p.data.ref.Bytes || r.Bytes > p.data.ref.Bytes-p.offset || r.MinMS > r.MaxMS {
+	if r.Offset != p.offset || r.Bytes == 0 || p.offset > p.rawBytes ||
+		r.Bytes > p.rawBytes-p.offset || r.MinMS > r.MaxMS {
 		return run{}, errors.New("invalid sealed sample run")
 	}
 	p.offset += r.Bytes
@@ -107,27 +115,46 @@ func (p *partReader) matchText(want string) error {
 	return nil
 }
 
-type pointBits struct {
-	Timestamp int64
-	Bits      uint64
-}
-
-func expectedBits(s sample) pointBits {
-	return pointBits{s.Timestamp, math.Float64bits(s.Value)}
-}
-
-func (p *partReader) point() (pointBits, error) {
-	raw, err := p.data.Peek(sampleBytes)
-	if err != nil {
-		return pointBits{}, err
+// readRun returns a complete run only after its frames, count and time bounds
+// have been checked. The verifier derives the allocation bound from the source
+// series, so a damaged index cannot request an arbitrary amount of memory.
+func (p *partReader) readRun(r run, count int, byteLimit uint64) ([]sample, error) {
+	fixed := p.desc.Version == localFloatVersion
+	if r.Bytes > byteLimit || fixed && r.Bytes != uint64(count)*sampleBytes {
+		return nil, errors.New("sealed sample run length differs from TSDB")
 	}
-	point := pointBits{int64(binary.LittleEndian.Uint64(raw[:8])), binary.LittleEndian.Uint64(raw[8:])}
-	_, err = p.data.Discard(sampleBytes)
-	return point, err
+	p.runData.Reset()
+	if _, err := io.CopyN(&p.runData, p.data, int64(r.Bytes)); err != nil {
+		return nil, err
+	}
+	clear(p.samples)
+	dst, data := p.samples[:0], p.runData.Bytes()
+	if fixed {
+		for len(data) != 0 {
+			dst = append(dst, sample{Timestamp: int64(binary.LittleEndian.Uint64(data[:8])), Value: math.Float64frombits(binary.LittleEndian.Uint64(data[8:]))})
+			data = data[sampleBytes:]
+		}
+	} else {
+		var err error
+		dst, err = decodeNativeRun(data, count, dst)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(dst) != count || count == 0 || dst[0].Timestamp != r.MinMS || dst[count-1].Timestamp != r.MaxMS {
+		return nil, errors.New("decoded samples do not cover run bounds")
+	}
+	for i := 1; i < len(dst); i++ {
+		if dst[i].Timestamp <= dst[i-1].Timestamp {
+			return nil, errors.New("unordered sealed samples")
+		}
+	}
+	p.samples = dst
+	return dst, nil
 }
 
 func (p *partReader) finish() error {
-	if p.offset != p.data.ref.Bytes {
+	if p.offset != p.rawBytes {
 		return errors.New("sealed data length differs from sample runs")
 	}
 	return errors.Join(p.data.finish(), p.index.finish())
@@ -135,13 +162,14 @@ func (p *partReader) finish() error {
 
 type partInput struct {
 	*bufio.Reader
-	ref  blob
-	f    *os.File
-	read *io.LimitedReader
-	hash hash.Hash
+	ref    blob
+	f      *os.File
+	read   *io.LimitedReader
+	hash   hash.Hash
+	frames *partFrameReader
 }
 
-func openPartInput(root *os.Root, ref blob, magic string) (*partInput, error) {
+func openPartInput(root *os.Root, ref blob, magic string, compressed bool) (*partInput, error) {
 	f, err := root.Open(ref.Name)
 	if err != nil {
 		return nil, err
@@ -155,16 +183,33 @@ func openPartInput(root *os.Root, ref blob, magic string) (*partInput, error) {
 	}
 	h := sha256.New()
 	read := &io.LimitedReader{R: f, N: int64(ref.Bytes) + 1}
-	r := bufio.NewReaderSize(io.TeeReader(read, h), partIOBuffer)
-	got, err := r.Peek(len(magic))
-	if err != nil {
-		return nil, errors.Join(err, f.Close())
+	var raw io.Reader = io.TeeReader(read, h)
+	p := &partInput{ref: ref, f: f, read: read, hash: h}
+	if compressed {
+		var header [len(compressedMagic)]byte
+		if _, err := io.ReadFull(raw, header[:]); err != nil || string(header[:]) != compressedMagic {
+			return nil, errors.Join(fmt.Errorf("invalid %s compression header", ref.Name), err, p.close())
+		}
+		p.frames, err = newPartFrameReader(raw)
+		if err != nil {
+			return nil, errors.Join(err, p.close())
+		}
+		raw = p.frames
 	}
-	if string(got) != magic {
-		return nil, errors.Join(fmt.Errorf("invalid %s header", ref.Name), f.Close())
+	p.Reader = bufio.NewReaderSize(raw, partIOBuffer)
+	got, err := p.Peek(len(magic))
+	if err != nil || string(got) != magic {
+		return nil, errors.Join(fmt.Errorf("invalid %s header", ref.Name), err, p.close())
 	}
-	_, _ = r.Discard(len(magic))
-	return &partInput{Reader: r, ref: ref, f: f, read: read, hash: h}, nil
+	_, _ = p.Discard(len(magic))
+	return p, nil
+}
+
+func (p *partInput) close() error {
+	if p.frames != nil {
+		p.frames.dec.Close()
+	}
+	return p.f.Close()
 }
 
 func (p *partInput) finish() error {

@@ -20,7 +20,6 @@ import (
 	"github.com/go-graphite/go-carbon/internal/filesync"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
-	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -28,6 +27,11 @@ import (
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
+
+type pointBits struct {
+	Timestamp int64
+	Bits      uint64
+}
 
 func floatChunk(t *testing.T, c chunkenc.Chunk, points ...pointBits) chunks.Meta {
 	t.Helper()
@@ -147,7 +151,7 @@ func testImportBlockReadback(t *testing.T, dir string) {
 	}
 	defer p.close()
 	wantSource := v2part.Provenance{Incarnation: v2part.PartID(testBlockID), Stream: "tsdb-block", MinOrder: 1, MaxOrder: 1, Seq: 1}
-	if p.desc.Group != "prometheus" || p.desc.Source != wantSource ||
+	if p.desc.Version != localNativeVersion || p.desc.Group != "prometheus" || p.desc.Source != wantSource ||
 		p.desc.SourceBounds != (sourceBounds{MinTime: -10, MaxTime: 11}) ||
 		report.Part != hex.EncodeToString(p.desc.Part[:]) {
 		t.Fatalf("unexpected descriptor identity or provenance: %+v", p.desc)
@@ -174,18 +178,13 @@ func testImportBlockReadback(t *testing.T, dir string) {
 		t.Fatalf("reimport to occupied directory: %v", err)
 	}
 
-	p, err = openPart(root, digest)
-	if err != nil {
-		t.Fatal(err)
+	broken, err := openPart(root, digest)
+	if err == nil {
+		broken.close()
+		t.Fatal("opened corrupted data")
 	}
-	defer p.close()
-	for range report.Samples {
-		if _, err := p.point(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := p.data.finish(); err == nil || !strings.Contains(err.Error(), "digest") {
-		t.Fatalf("expected data digest failure on new open, got %v", err)
+	if !errors.Is(err, errCompressedFrame) {
+		t.Fatalf("expected compressed frame checksum failure, got %v", err)
 	}
 }
 
@@ -261,15 +260,18 @@ func readTSDBOracle(t *testing.T, dir string) []oracleSeries {
 func checkOracle(t *testing.T, p *partReader, oracle []oracleSeries) {
 	t.Helper()
 	for _, s := range oracle {
-		run, err := p.next(s.labels)
-		if err != nil || run.Bytes != uint64(len(s.points))*sampleBytes ||
-			run.MinMS != s.points[0].Timestamp || run.MaxMS != s.points[len(s.points)-1].Timestamp {
-			t.Fatalf("run metadata %+v, error %v, want %+v", run, err, s)
+		r, err := p.next(s.labels)
+		if err != nil || r.MinMS != s.points[0].Timestamp || r.MaxMS != s.points[len(s.points)-1].Timestamp {
+			t.Fatalf("run metadata %+v, error %v, want %+v", r, err, s)
 		}
-		for _, want := range s.points {
-			got, err := p.point()
-			if err != nil || got != want {
-				t.Fatalf("point %+v, error %v, want %+v", got, err, want)
+		points, err := p.readRun(r, len(s.points), uint64(len(s.points))*32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, want := range s.points {
+			got := points[i]
+			if got.Histogram != nil || (pointBits{got.Timestamp, math.Float64bits(got.Value)}) != want {
+				t.Fatalf("point %+v, want %+v", got, want)
 			}
 		}
 	}
@@ -297,20 +299,6 @@ func TestImportBlockSourceErrors(t *testing.T) {
 				m := floatChunk(t, chunkenc.NewXORChunk(), pointBits{10, 0}, pointBits{11, 0})
 				m.MaxTime = 10
 				return m
-			},
-		},
-		{
-			name: "native histogram", diagnostic: "unsupported TSDB chunk encoding",
-			chunk: func() chunks.Meta {
-				h := chunkenc.NewHistogramChunk()
-				app, err := h.Appender()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, _, _, err := app.AppendHistogram(nil, 0, 10, &histogram.Histogram{Count: 1, ZeroCount: 1}, true); err != nil {
-					t.Fatal(err)
-				}
-				return chunks.Meta{Chunk: h, MinTime: 10, MaxTime: 10}
 			},
 		},
 	} {
@@ -389,8 +377,8 @@ func testImportBlockPublishFailures(t *testing.T, dir string) {
 			return originalSync(path, f)
 		}
 		_, err := ImportBlock(t.Context(), dir, testTenant, dest)
-		if err == nil || !strings.Contains(err.Error(), "readback sample bits differ") {
-			t.Fatalf("import error = %v, want bit mismatch", err)
+		if !errors.Is(err, errCompressedFrame) {
+			t.Fatalf("import error = %v, want compressed frame checksum failure", err)
 		}
 		requireEmptyDir(t, parent)
 	})

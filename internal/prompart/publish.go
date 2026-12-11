@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -105,19 +106,36 @@ func syncDirectory(root *os.Root) error {
 }
 
 func buildPart(ctx context.Context, stage *os.Root, d partDescriptor, src sourceBlock) (_ partDescriptor, _ v2part.Digest, _ uint64, err error) {
-	data, err := createPartObject(stage, dataName, floatDataMagic)
+	data, err := createPartObject(stage, dataName, compressedMagic)
 	if err != nil {
 		return d, v2part.Digest{}, 0, err
 	}
 	defer func() { err = errors.Join(err, data.f.Close()) }()
-	index, err := createPartObject(stage, indexName, floatIndexMagic)
+	index, err := createPartObject(stage, indexName, compressedMagic)
 	if err != nil {
 		return d, v2part.Digest{}, 0, err
 	}
 	defer func() { err = errors.Join(err, index.f.Close()) }()
 
-	b := partBuilder{data: data, index: index, desc: d}
-	decoder := floatDecoder{source: src}
+	dataFrames, err := newPartFrameWriter(data)
+	if err != nil {
+		return d, v2part.Digest{}, 0, err
+	}
+	defer dataFrames.enc.Close()
+	indexFrames, err := newPartFrameWriter(index)
+	if err != nil {
+		return d, v2part.Digest{}, 0, err
+	}
+	defer indexFrames.enc.Close()
+	if _, err := io.WriteString(dataFrames, rawDataMagic); err != nil {
+		return d, v2part.Digest{}, 0, err
+	}
+	if _, err := io.WriteString(indexFrames, floatIndexMagic); err != nil {
+		return d, v2part.Digest{}, 0, err
+	}
+	d.DataRawBytes = uint64(len(rawDataMagic))
+	b := partBuilder{data: dataFrames, index: indexFrames, desc: d}
+	decoder := sampleDecoder{source: src}
 	err = src.scan(ctx, d.Tenant, d.blockBounds(), func(s sourceSeries) error {
 		points, err := decoder.read(ctx, s)
 		if err != nil {
@@ -126,6 +144,9 @@ func buildPart(ctx context.Context, stage *os.Root, d partDescriptor, src source
 		return b.addRow(s.labels, points)
 	})
 	if err != nil {
+		return d, v2part.Digest{}, 0, err
+	}
+	if err := errors.Join(dataFrames.flush(), indexFrames.flush()); err != nil {
 		return d, v2part.Digest{}, 0, err
 	}
 	b.desc.Files[0], err = data.seal(dataName)

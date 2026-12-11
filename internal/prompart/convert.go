@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
+	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/oklog/ulid/v2"
-	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 )
 
@@ -43,7 +44,7 @@ func ImportBlock(ctx context.Context, dir, tenant, dest string) (report ImportRe
 	}
 	defer src.close()
 	desc := partDescriptor{
-		Version: localFloatVersion, TimeUnit: "ms", Tenant: tenant, Group: intakeGroup,
+		Version: localNativeVersion, TimeUnit: "ms", Tenant: tenant, Group: intakeGroup,
 		Source: v2part.Provenance{
 			Incarnation: v2part.PartID(id), Stream: importStream, MinOrder: 1, MaxOrder: 1, Seq: 1,
 		},
@@ -52,13 +53,14 @@ func ImportBlock(ctx context.Context, dir, tenant, dest string) (report ImportRe
 	return publishPart(ctx, dest, desc, src)
 }
 
-type floatDecoder struct {
+type sampleDecoder struct {
 	source   sourceBlock
 	iterator chunkenc.Iterator
 	samples  []sample
 }
 
-func (d *floatDecoder) read(ctx context.Context, s sourceSeries) ([]sample, error) {
+func (d *sampleDecoder) read(ctx context.Context, s sourceSeries) ([]sample, error) {
+	clear(d.samples)
 	d.samples = d.samples[:0]
 	deleted, err := d.source.deletions.Get(s.ref)
 	if err != nil {
@@ -75,17 +77,11 @@ func (d *floatDecoder) read(ctx context.Context, s sourceSeries) ([]sample, erro
 		if iterable != nil || chunk == nil {
 			return nil, fmt.Errorf("unsupported TSDB iterable chunk %d", meta.Ref)
 		}
-		if enc := chunk.Encoding(); enc != chunkenc.EncXOR && enc != chunkenc.EncXOR2 {
-			return nil, fmt.Errorf("unsupported TSDB chunk encoding %v in chunk %d (only float samples are supported)", enc, meta.Ref)
-		}
 		d.iterator = chunk.Iterator(d.iterator)
 		var count int
 		var prev int64
 		for typ := d.iterator.Next(); typ != chunkenc.ValNone; typ = d.iterator.Next() {
-			if typ != chunkenc.ValFloat {
-				return nil, fmt.Errorf("unsupported TSDB sample type %v in chunk %d", typ, meta.Ref)
-			}
-			t, v := d.iterator.At()
+			t := d.iterator.AtT()
 			if t < meta.MinTime || t > meta.MaxTime {
 				return nil, fmt.Errorf("sample %d outside indexed chunk bounds [%d, %d]", t, meta.MinTime, meta.MaxTime)
 			}
@@ -97,9 +93,23 @@ func (d *floatDecoder) read(ctx context.Context, s sourceSeries) ([]sample, erro
 			for len(deleted) != 0 && t > deleted[0].Maxt {
 				deleted = deleted[1:]
 			}
-			if len(deleted) == 0 || !deleted[0].InBounds(t) {
-				d.samples = append(d.samples, sample{Timestamp: t, Value: v})
+			if len(deleted) != 0 && deleted[0].InBounds(t) {
+				continue
 			}
+			point := sample{Timestamp: t}
+			switch typ {
+			case chunkenc.ValFloat:
+				_, point.Value = d.iterator.At()
+			case chunkenc.ValHistogram:
+				_, h := d.iterator.AtHistogram(nil)
+				point.Histogram = &histogramwire.Histogram{Timestamp: t, Int: h}
+			case chunkenc.ValFloatHistogram:
+				_, h := d.iterator.AtFloatHistogram(nil)
+				point.Histogram = &histogramwire.Histogram{Timestamp: t, Float: h}
+			default:
+				return nil, fmt.Errorf("unsupported TSDB sample type %v in chunk %d", typ, meta.Ref)
+			}
+			d.samples = append(d.samples, point)
 		}
 		if err := d.iterator.Err(); err != nil {
 			return nil, fmt.Errorf("decode chunk %d: %w", meta.Ref, err)
@@ -111,32 +121,51 @@ func (d *floatDecoder) read(ctx context.Context, s sourceSeries) ([]sample, erro
 	return d.samples, nil
 }
 
-// verifyPart reads every run back from the pinned files and scans the same
-// immutable source again. Float equality compares the raw bits.
+// runByteLimit bounds the native wire size using the original TSDB samples.
+// A scalar fits in 32 bytes including its frame overhead. A histogram adds
+// at most 14 bytes per span and 10 bytes per bucket or custom bound.
+func runByteLimit(points []sample) uint64 {
+	limit := uint64(len(points)) * 32
+	for _, p := range points {
+		if p.Histogram == nil {
+			continue
+		}
+		limit += 96
+		if h := p.Histogram.Int; h != nil {
+			limit += 14*(uint64(len(h.PositiveSpans))+uint64(len(h.NegativeSpans))) +
+				10*(uint64(len(h.PositiveBuckets))+uint64(len(h.NegativeBuckets))+uint64(len(h.CustomValues)))
+		} else {
+			h := p.Histogram.Float
+			limit += 14*(uint64(len(h.PositiveSpans))+uint64(len(h.NegativeSpans))) +
+				10*(uint64(len(h.PositiveBuckets))+uint64(len(h.NegativeBuckets))+uint64(len(h.CustomValues)))
+		}
+	}
+	return limit
+}
+
+// verifyPart compares the complete readback to a second scan of the immutable
+// source. Float and histogram equality compare the raw bits.
 func verifyPart(ctx context.Context, p *partReader, src sourceBlock) (counts sampleCounts, err error) {
-	decoder := floatDecoder{source: src}
+	decoder := sampleDecoder{source: src}
 	err = src.scan(ctx, p.desc.Tenant, p.desc.blockBounds(), func(s sourceSeries) error {
 		want, err := decoder.read(ctx, s)
 		if err != nil || len(want) == 0 {
 			return err
 		}
-		got, err := p.next(s.labels)
+		r, err := p.next(s.labels)
 		if err != nil {
 			return err
 		}
-		if got.Bytes != uint64(len(want))*sampleBytes ||
-			got.MinMS != want[0].Timestamp || got.MaxMS != want[len(want)-1].Timestamp {
-			return errors.New("readback sample run differs from TSDB")
+		got, err := p.readRun(r, len(want), runByteLimit(want))
+		if err != nil {
+			return err
 		}
-		for _, expected := range want {
-			point, err := p.point()
-			if err != nil {
-				return err
+		for i, expected := range want {
+			point := got[i]
+			if point.Timestamp != expected.Timestamp || !equalSampleValue(point, expected) {
+				return fmt.Errorf("readback sample differs at time %d", expected.Timestamp)
 			}
-			if point != expectedBits(expected) {
-				return fmt.Errorf("readback sample bits differ at time %d", expected.Timestamp)
-			}
-			if point.Bits == value.StaleNaN {
+			if point.stale() {
 				counts.stale++
 			}
 		}
@@ -151,6 +180,13 @@ func verifyPart(ctx context.Context, p *partReader, src sourceBlock) (counts sam
 		return counts, errors.New("readback counts differ from descriptor")
 	}
 	return counts, p.finish()
+}
+
+func equalSampleValue(a, b sample) bool {
+	if a.Histogram == nil || b.Histogram == nil {
+		return a.Histogram == nil && b.Histogram == nil && math.Float64bits(a.Value) == math.Float64bits(b.Value)
+	}
+	return a.Histogram.Equal(*b.Histogram)
 }
 
 type sampleCounts struct {

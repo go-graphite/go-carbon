@@ -1,0 +1,107 @@
+package prompart
+
+import (
+	"encoding/binary"
+	"errors"
+	"io"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+const (
+	dataBlockSize      = 32 << 10
+	maxStoredBlockSize = 2 * dataBlockSize
+	compressedMagic    = "GCPZ\x01"
+)
+
+var errCompressedFrame = errors.New("invalid compressed part frame")
+
+// The GCPZ envelope stores independent, checksummed Zstandard frames. Both
+// objects use the same envelope so they can be streamed with bounded scratch.
+type partFrameWriter struct {
+	w          io.Writer
+	enc        *zstd.Encoder
+	raw, frame []byte
+}
+
+func newPartFrameWriter(w io.Writer) (*partFrameWriter, error) {
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderCRC(true))
+	if err != nil {
+		return nil, err
+	}
+	return &partFrameWriter{w: w, enc: enc, raw: make([]byte, 0, dataBlockSize)}, nil
+}
+
+func (w *partFrameWriter) Write(b []byte) (int, error) {
+	size := len(b)
+	for len(b) != 0 {
+		n := min(len(b), dataBlockSize-len(w.raw))
+		w.raw = append(w.raw, b[:n]...)
+		b = b[n:]
+		if len(w.raw) == dataBlockSize {
+			if err := w.flush(); err != nil {
+				return size - len(b), err
+			}
+		}
+	}
+	return size, nil
+}
+
+func (w *partFrameWriter) flush() error {
+	if len(w.raw) == 0 {
+		return nil
+	}
+	w.frame = w.enc.EncodeAll(w.raw, append(w.frame[:0], make([]byte, 8)...))
+	binary.LittleEndian.PutUint32(w.frame, uint32(len(w.frame)-8))
+	binary.LittleEndian.PutUint32(w.frame[4:], uint32(len(w.raw)))
+	w.raw = w.raw[:0]
+	_, err := w.w.Write(w.frame)
+	return err
+}
+
+type partFrameReader struct {
+	r        io.Reader
+	dec      *zstd.Decoder
+	buf, raw []byte
+	at       int
+}
+
+func newPartFrameReader(r io.Reader) (*partFrameReader, error) {
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(1<<20),
+		zstd.WithDecoderMaxWindow(1<<20), zstd.WithDecodeAllCapLimit(true))
+	if err != nil {
+		return nil, err
+	}
+	return &partFrameReader{r: r, dec: dec, buf: make([]byte, maxStoredBlockSize), raw: make([]byte, 0, dataBlockSize)}, nil
+}
+
+func (r *partFrameReader) Read(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if r.at == len(r.raw) {
+		var header [8]byte
+		if _, err := io.ReadFull(r.r, header[:]); err != nil {
+			return 0, err
+		}
+		n, size := binary.LittleEndian.Uint32(header[:]), binary.LittleEndian.Uint32(header[4:])
+		if n == 0 || n > uint32(len(r.buf)) || size == 0 || size > dataBlockSize {
+			return 0, errCompressedFrame
+		}
+		if _, err := io.ReadFull(r.r, r.buf[:n]); err != nil {
+			return 0, io.ErrUnexpectedEOF
+		}
+		var frame zstd.Header
+		if err := frame.Decode(r.buf[:n]); err != nil || frame.Skippable || !frame.HasCheckSum {
+			return 0, errCompressedFrame
+		}
+		raw, err := r.dec.DecodeAll(r.buf[:n], r.raw[:0:size])
+		if err != nil || len(raw) != int(size) {
+			return 0, errCompressedFrame
+		}
+		r.raw, r.at = r.raw[:size], 0
+	}
+	n := copy(b, r.raw[r.at:])
+	r.at += n
+	return n, nil
+}
