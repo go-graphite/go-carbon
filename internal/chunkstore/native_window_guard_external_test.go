@@ -93,7 +93,9 @@ func TestNativeWindowStaleEvictionPublication(t *testing.T) {
 
 func TestNativeWindowConflictDoesNotPublishStaleEviction(t *testing.T) {
 	ctx := context.Background()
-	clock := func() time.Time { return time.Unix(1400, 0) }
+	// The first incoming point is retained. The second and its aliased
+	// survivor are both ahead of the clock and still hit the conflict guard.
+	clock := func() time.Time { return time.Unix(1205, 0) }
 	for _, continuation := range []bool{false, true} {
 		t.Run(fmt.Sprint(continuation), func(t *testing.T) {
 			source, target := windowStore(t, continuation, clock), windowStore(t, continuation, clock)

@@ -424,36 +424,22 @@ func (s *Store) NativeImport(ctx context.Context, request NativeRange, input io.
 			skipped = append(skipped, *skip)
 			continue
 		}
-		if err := s.validateNativeWindowRecord(ctx, record, request.Window); err != nil {
+		s.checkContinuationIndexes(&record)
+		if err := s.validateNativeRecordKeys(record); err != nil {
 			return receipt, err
 		}
-		s.checkContinuationIndexes(&record)
-		if record.Continuation != (s.continuation != nil) {
-			return receipt, ErrFormat
+		record, err = s.clipNativeWindowRecord(ctx, record, request.Window)
+		if err != nil {
+			return receipt, err
 		}
 		m := Metadata{MetricConfig: record.Config, ID: intent.First + uint64(i), Generation: 1, Revision: 1, LastUpdate: s.nextActivity(time.Time{}), Continuation: record.Continuation}
 		if s.incrementalSource != "" {
 			m.FileMigration = FileReclaimed
 		}
 		metas[i] = m
-		for j, kv := range record.Keys {
-			if len(kv.Key) == 0 || len(kv.Key) > 4096 || len(kv.Value) > 16<<20 || (j > 0 && bytes.Compare(record.Keys[j-1].Key, kv.Key) >= 0) {
-				return receipt, ErrFormat
-			}
-			if !record.Continuation && len(kv.Key) != 6 {
-				return receipt, ErrFormat
-			}
-			if record.Continuation && newFloatGroup(kv.Key, kv.Value) && !s.acceptsFloatCodec() {
-				return receipt, ErrFormat
-			}
+		for _, kv := range record.Keys {
 			if record.Continuation && newFloatGroup(kv.Key, kv.Value) {
 				needsFloatFormat = true
-			}
-			if record.Continuation && !s.coldPack.format.Load() && sealedTransferKey(kv) {
-				return receipt, ErrFormat
-			}
-			if isContinuationBucketSuffix(kv.Key) && !s.timeBuckets {
-				return receipt, ErrFormat
 			}
 			if err := tables.add(ctx, m, kv); err != nil {
 				return receipt, err

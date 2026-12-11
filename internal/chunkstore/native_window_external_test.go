@@ -93,7 +93,7 @@ func assertPointBits(t testing.TB, want, got map[int64]uint64) {
 
 func TestNativeWindowDifferential(t *testing.T) {
 	ctx := context.Background()
-	clock := func() time.Time { return time.Unix(1_100_000, 0) }
+	clock := func() time.Time { return time.Unix(1_000_000, 0) }
 	for _, continuation := range []bool{false, true} {
 		t.Run(fmt.Sprint(continuation), func(t *testing.T) {
 			source, target, full := windowStore(t, continuation, clock), windowStore(t, continuation, clock), windowStore(t, continuation, clock)
@@ -247,9 +247,10 @@ func TestNativeWindowBoundaryAndWireScope(t *testing.T) {
 
 func TestNativeWindowPayloadScalesWithWindow(t *testing.T) {
 	ctx := context.Background()
-	clock := func() time.Time { return time.Unix(4_000_000, 0) }
 	var sizes []int
 	for _, count := range []int{128_000, 2_000_000} {
+		window := &store.NativeWindow{From: int64(count + 128), Until: int64(count + 128 + 3600)}
+		clock := func() time.Time { return time.Unix(window.Until, 0) }
 		s := windowStore(t, true, clock)
 		cfg := store.MetricConfig{Name: "size", Retentions: []store.Retention{{Step: 1, Count: count}}, AggregationMethod: store.Sum}
 		if err := seedLargeContinuation(s, cfg, clock); err != nil {
@@ -260,7 +261,6 @@ func TestNativeWindowPayloadScalesWithWindow(t *testing.T) {
 			t.Fatal(err)
 		}
 		var part bytes.Buffer
-		window := &store.NativeWindow{From: int64(count + 128), Until: int64(count + 128 + 3600)}
 		if err := pin.WriteWindow(ctx, []string{cfg.Name}, &part, window); err != nil {
 			t.Fatal(err)
 		}
@@ -359,7 +359,8 @@ func BenchmarkNativeWindowHeavy(b *testing.B) {
 
 func TestNativeWindowRejectsRingEviction(t *testing.T) {
 	ctx := context.Background()
-	clock := func() time.Time { return time.Unix(3000, 0) }
+	// Two future timestamps can still conflict on the same slot.
+	clock := func() time.Time { return time.Unix(1199, 0) }
 	for _, continuation := range []bool{false, true} {
 		t.Run(fmt.Sprint(continuation), func(t *testing.T) {
 			source, target := windowStore(t, continuation, clock), windowStore(t, continuation, clock)

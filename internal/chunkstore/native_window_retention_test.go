@@ -14,26 +14,38 @@ func TestNativeWindowSparseRetentionCutoff(t *testing.T) {
 		{Timestamp: 1010, Value: 1}, {Timestamp: 1100, Value: 2}, {Timestamp: 1110, Value: math.Copysign(0, -1)},
 		{Timestamp: 1190, Value: 3}, {Timestamp: 1200, Value: 4}, {Timestamp: 1300, Value: math.NaN()},
 	}}}}
-	for _, w := range []NativeWindow{{From: 1000, Until: 1100}, {From: 1000, Until: 1150}, {From: 1110, Until: 1201}} {
-		got, _, err := SelectNativeWindow(snap, w, 1400)
-		if err != nil {
-			t.Fatal(err)
+	w := NativeWindow{From: 1000, Until: 1201}
+	for _, tc := range []struct {
+		now  int64
+		want []int64
+	}{
+		{1200, []int64{1110, 1190, 1200}},
+		{1210, []int64{1190, 1200}}, // Equality at the cutoff is expired.
+		{1300, nil},                 // Latest archive timestamp is still 1200.
+	} {
+		got, _, err := SelectNativeWindow(snap, w, tc.now)
+		if err != nil || len(got.Archives[0].Points) != len(tc.want) {
+			t.Fatal(tc.now, got, tc.want, err)
 		}
-		var want []Point
-		for _, p := range snap.Archives[0].Points {
-			if p.Timestamp > 1100 && p.Timestamp < 1300 && w.Contains(p.Timestamp) {
-				want = append(want, p)
+		for i, p := range got.Archives[0].Points {
+			if p.Timestamp != tc.want[i] {
+				t.Fatal(tc.now, p, tc.want)
 			}
 		}
-		if len(got.Archives[0].Points) != len(want) {
-			t.Fatal(w, got, want)
-		}
-		for i, p := range want {
-			g := got.Archives[0].Points[i]
-			if p.Timestamp != g.Timestamp || math.Float64bits(p.Value) != math.Float64bits(g.Value) {
-				t.Fatal(p, g)
-			}
-		}
+	}
+}
+
+func TestNativeWindowExpiredBoundaryContributor(t *testing.T) {
+	w := NativeWindow{From: 100, Until: 111}
+	snap := Snapshot{Archives: []Archive{
+		{Retention: Retention{Step: 10, Count: 3}, Points: []Point{{Timestamp: 100, Value: 1}, {Timestamp: 110, Value: 2}}},
+		{Retention: Retention{Step: 20, Count: 10}, Points: []Point{{Timestamp: 100, Value: 42}}},
+	}}
+	got, skips, err := SelectNativeWindow(snap, w, 130)
+	if err != nil || len(skips) != 0 || len(got.Archives[0].Points) != 1 ||
+		got.Archives[0].Points[0].Timestamp != 110 || len(got.Archives[1].Points) != 1 ||
+		got.Archives[1].Points[0] != (Point{Timestamp: 100, Value: 42}) {
+		t.Fatal(got, skips, err)
 	}
 }
 

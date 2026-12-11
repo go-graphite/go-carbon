@@ -283,7 +283,7 @@ func TestNativeWindowSeekPatchCrashResume(t *testing.T) {
 
 func TestNativeWindowStaleIndexImport(t *testing.T) {
 	ctx := context.Background()
-	clock := func() time.Time { return time.Unix(2000, 0) }
+	clock := func() time.Time { return time.Unix(1050, 0) }
 	cfg := store.MetricConfig{Name: "old.writer", Retentions: []store.Retention{{Step: 10, Count: 10}}, AggregationMethod: store.Sum}
 	snap := store.Snapshot{Metadata: store.Metadata{MetricConfig: cfg, Revision: 1}, Archives: []store.Archive{{Retention: cfg.Retentions[0], Points: []store.Point{{Timestamp: 1000, Value: 1}}}}}
 	memory := largeContinuationMemory{}
