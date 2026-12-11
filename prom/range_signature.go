@@ -4,13 +4,22 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"math"
+	"unicode/utf8"
 
 	"github.com/prometheus/prometheus/model/labels"
 )
+
+// Include the header name and delimiters in the metadata budget.
+const maxRangeInfoBytes = 8192
+
+func rangeInfoNameSize(name string) int {
+	return len(SelectRangeRateInfoHeader) + 4 + base64.RawURLEncoding.EncodedLen(len(name))
+}
 
 var ErrSelectRangeSignature = errors.New("invalid select range result signature")
 
@@ -77,6 +86,24 @@ func selectRangeDigest(ctx context.Context, req SelectRequest, rows []SelectSeri
 	h.Write(request)
 	writeInt(result.Series)
 	writeInt(result.Samples)
+	if req.RangeRateInfo {
+		if int64(len(result.RateInfoNames)) > result.Series {
+			return nil, ErrSelectRangeSignature
+		}
+		writeInt(int64(len(result.RateInfoNames)))
+		var bytes int
+		for i, name := range result.RateInfoNames {
+			bytes += rangeInfoNameSize(name)
+			if bytes > maxRangeInfoBytes || !utf8.ValidString(name) || !counterNeedsAnnotation(name) ||
+				i > 0 && result.RateInfoNames[i-1] >= name {
+				return nil, ErrSelectRangeSignature
+			}
+			writeInt(int64(len(name)))
+			h.Write([]byte(name))
+		}
+	} else if len(result.RateInfoNames) != 0 {
+		return nil, ErrSelectRangeSignature
+	}
 	cells := 0
 	for i, row := range rows {
 		if err := ctx.Err(); err != nil {

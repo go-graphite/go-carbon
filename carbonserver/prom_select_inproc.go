@@ -2,8 +2,6 @@ package carbonserver
 
 import (
 	"context"
-	"crypto/ed25519"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
 
@@ -44,7 +42,8 @@ func (listener *CarbonserverListener) SelectCapabilities() prom.SelectCapabiliti
 	if listener.promRangeKey != nil {
 		caps.RangePushdown = true
 		caps.RangeGroups = listener.promParts != nil
-		caps.RangePublicKey = hex.EncodeToString(listener.promRangeKey.Public().(ed25519.PublicKey))
+		caps.RangeRateInfo = true
+		caps.RangePublicKey = listener.promRangePublicKey
 	}
 	return caps
 }

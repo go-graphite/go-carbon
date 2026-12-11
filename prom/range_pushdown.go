@@ -29,6 +29,7 @@ type rangeEvaluator struct {
 	filtered []SelectSample
 	values   []float64
 	work     int
+	rateInfo bool
 }
 
 func rangeWindows(req SelectRequest) (ReadWindows, bool) {
@@ -38,19 +39,28 @@ func rangeWindows(req SelectRequest) (ReadWindows, bool) {
 		w.step > 0 && (w.end-w.start)/w.step >= maxRangeSteps {
 		return ReadWindows{}, false
 	}
-	if req.Func == "rate" || req.Func == "increase" {
+	if req.RangeRateInfo && !isRangeCounter(req.Func) {
+		return ReadWindows{}, false
+	}
+	if isRangeCounter(req.Func) {
+		named := false
 		for _, matcher := range req.Matchers {
-			if matcher.Name == labels.MetricName && matcher.Type == "=" && counterNeedsAnnotation(matcher.Value) {
+			if matcher.Name != labels.MetricName {
+				continue
+			}
+			named = named || (matcher.Type == "=" && matcher.Value != "" || matcher.Type == "=~")
+			if !req.RangeRateInfo && matcher.Type == "=" && counterNeedsAnnotation(matcher.Value) {
 				return ReadWindows{}, false
 			}
+		}
+		if req.RangeRateInfo && !named {
+			return ReadWindows{}, false
 		}
 	}
 	return w, supportedRangeFunction(req.Func)
 }
 
-func newRangeEvaluator(w ReadWindows, fn string) rangeEvaluator {
-	return rangeEvaluator{windows: w, fn: fn, simple: rangeFunction(fn)}
-}
+func isRangeCounter(fn string) bool { return fn == "rate" || fn == "increase" }
 
 func supportedRangeFunction(fn string) bool {
 	switch fn {
@@ -109,7 +119,7 @@ func (e *rangeEvaluator) add(ctx context.Context, ls labels.Labels, samples []Se
 	}
 	// The engine attaches a query-positioned annotation to these counter
 	// names. Leave it to the caller, which has the original expression.
-	if len(e.points) >= 2 && (e.fn == "rate" || e.fn == "increase") &&
+	if !e.rateInfo && len(e.points) >= 2 && isRangeCounter(e.fn) &&
 		counterNeedsAnnotation(ls.Get(labels.MetricName)) {
 		return dst, false
 	}

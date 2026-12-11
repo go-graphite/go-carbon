@@ -152,6 +152,11 @@ func decodeSelectRequest(b []byte, windows, fallback bool) (SelectRequest, error
 			case 22:
 				req.Aggregate.Grouping = append(req.Aggregate.Grouping, string(data))
 			}
+		case 29:
+			if typ != protowire.VarintType || !windows || v != 1 {
+				return errors.New("invalid select range rate info hint")
+			}
+			req.RangeRateInfo = true
 		case 19, 20, 21, 23, 24, 25, 26, 27, 28:
 			if typ != protowire.VarintType {
 				return errSelectType

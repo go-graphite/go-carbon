@@ -3,6 +3,8 @@ package carbonserver
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -46,10 +48,12 @@ func (listener *CarbonserverListener) SetPromHistory(history *prompart.HistoryRe
 func (listener *CarbonserverListener) updatePromRangeKey() {
 	if !listener.hasPromSource() {
 		listener.promRangeKey = nil
+		listener.promRangePublicKey = ""
 	} else if listener.promRangeKey == nil {
 		_, key, err := ed25519.GenerateKey(nil)
 		if err == nil {
 			listener.promRangeKey = key
+			listener.promRangePublicKey = hex.EncodeToString(key.Public().(ed25519.PublicKey))
 		}
 	}
 }
@@ -161,6 +165,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		case optionalMode:
 			// A declined offer returns the ordinary fetch and its limits.
 			req.Mode = 0
+			req.RangeRateInfo = false
 			series, err = selectPromSamples(ctx, source, req, limits, pack)
 		case demand && !joinHint && aggregateMode == prom.SelectAggregateMode && req.Aggregate.Op != prom.AggregateNone:
 			series, aggregate, err = parts.SelectAggregate(ctx, req)
@@ -211,7 +216,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		w.Header().Set(promCacheVersionHeader, cacheVersion)
 	}
 	if isSelect {
-		var capabilities [3]string
+		var capabilities [4]string
 		tokens := capabilities[:0]
 		if sourceSeries {
 			tokens = append(tokens, prom.SelectSourceSeriesCapability)
@@ -221,6 +226,8 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			if listener.promParts != nil {
 				tokens = append(tokens, prom.SelectRangeGroupsCapability)
 			}
+			tokens = append(tokens, prom.SelectRangeRateInfoCapability)
+			w.Header().Set(prom.SelectRangePublicKeyHeader, listener.promRangePublicKey)
 		}
 		if len(tokens) != 0 {
 			w.Header().Set(prom.SelectDemandCapabilitiesHeader, strings.Join(tokens, ", "))
@@ -241,6 +248,9 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		w.Header().Set(prom.SelectAggregateHeader, prom.SelectRangePushdownMode)
 		w.Header().Set(prom.SelectAggregateCountsHeader, strconv.FormatInt(rangeResult.Series, 10)+" "+strconv.FormatInt(rangeResult.Samples, 10))
 		w.Header().Set(prom.SelectRangeSignatureHeader, rangeResult.Signature)
+		for _, name := range rangeResult.RateInfoNames {
+			w.Header().Add(prom.SelectRangeRateInfoHeader, base64.RawURLEncoding.EncodeToString([]byte(name)))
+		}
 	}
 	if local != nil {
 		local.response = &prom.SelectResponse{Series: series, Range: rangeResult, Aggregate: aggregate, Join: join}
@@ -293,6 +303,7 @@ func preparePromSelect(ctx context.Context, rows []prom.SelectSeries, xor, histo
 func (listener *CarbonserverListener) selectPromRange(ctx context.Context, source promReadSource, req prom.SelectRequest) ([]prom.SelectSeries, *prom.RangeResult, error) {
 	raw := req
 	raw.Mode = 0
+	raw.RangeRateInfo = false
 	series, err := source.SelectWithLimits(ctx, raw, promwire.QueryLimits{})
 	if err != nil {
 		return nil, nil, err
