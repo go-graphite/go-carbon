@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -91,7 +92,7 @@ func TestSelectImportedRunUnion(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if got := rawTestRows(rows); !reflect.DeepEqual(got, want) {
+					if got := rawTestRows(rows); !equalRawTestRows(got, want) {
 						t.Fatalf("reader %d select = %+v, TSDB = %+v", i, got, want)
 					}
 				}
@@ -119,6 +120,12 @@ func rawTestRows(rows []prom.SelectSeries) []RawSeries {
 		out = append(out, raw)
 	}
 	return out
+}
+
+func equalRawTestRows(got, want []RawSeries) bool {
+	return slices.EqualFunc(got, want, func(got, want RawSeries) bool {
+		return labels.Equal(got.Labels, want.Labels) && reflect.DeepEqual(got.Samples, want.Samples)
+	})
 }
 
 func frameSpanningSource(t *testing.T) string {
@@ -166,7 +173,7 @@ func TestSelectAcrossDataFrames(t *testing.T) {
 			rows, err := reader.Select(t.Context(), prom.SelectRequest{
 				Tenant: testTenant, Start: 11, End: 5888, Matchers: []prom.Matcher{m},
 			})
-			if err != nil || !reflect.DeepEqual(rawTestRows(rows), want) {
+			if err != nil || !equalRawTestRows(rawTestRows(rows), want) {
 				t.Fatalf("frame-spanning select differs from source TSDB: %v", err)
 			}
 		})

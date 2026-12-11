@@ -60,14 +60,15 @@ type aggregateGroup struct {
 // Aggregator consumes the same label-ordered rows as an ordinary Select.
 // Per-step results depend on contributor order, including for equal extrema.
 type Aggregator struct {
-	req    AggregateRequest
-	steps  int
-	groups []*aggregateGroup
-	byKey  map[string]*aggregateGroup
-	key    []byte
-	counts AggregateResult
-	cells  int
-	work   int
+	req     AggregateRequest
+	steps   int
+	groups  []*aggregateGroup
+	byKey   map[string]*aggregateGroup
+	key     []byte
+	builder labels.ScratchBuilder
+	counts  AggregateResult
+	cells   int
+	work    int
 }
 
 func NewAggregator(req AggregateRequest) (*Aggregator, error) {
@@ -116,13 +117,20 @@ func (a *Aggregator) group(ls labels.Labels) (*aggregateGroup, error) {
 	if len(a.groups) == maxAggregateCells {
 		return nil, ErrAggregateDecline
 	}
-	builder := labels.NewScratchBuilder(ls.Len())
+	if len(a.groups) == 0 {
+		size := ls.Len()
+		if !a.req.Without {
+			size = min(size, len(a.req.Grouping))
+		}
+		a.builder = labels.NewScratchBuilder(size)
+	}
+	a.builder.Reset()
 	ls.Range(func(l labels.Label) {
 		if l.Name != labels.MetricName && l.Value != "" && slices.Contains(a.req.Grouping, l.Name) != a.req.Without {
-			builder.Add(l.Name, l.Value)
+			a.builder.Add(l.Name, l.Value)
 		}
 	})
-	group := &aggregateGroup{labels: builder.Labels()}
+	group := &aggregateGroup{labels: a.builder.Labels()}
 	a.groups = append(a.groups, group)
 	a.byKey[string(a.key)] = group
 	return group, nil

@@ -477,6 +477,20 @@ func (r *Reader) visitSelect(ctx context.Context, req prom.SelectRequest, accoun
 		accounting.limits.MaxFetchedChunks = 0
 		accounting.limits.MaxSamples = 0
 	}
+	if accounting.limits.MaxFetchedSeries > 0 {
+		// Part row keys are strictly ordered and disjoint within each
+		// source block. Only a second block can repeat a series.
+		matching := 0
+		for _, b := range blocks {
+			if plan.matchesBlock(b) {
+				matching++
+				if matching == 2 {
+					break
+				}
+			}
+		}
+		accounting.uniqueRows = matching == 1
+	}
 	if r.workers.max > 1 {
 		r.workers.active.Add(1)
 		defer r.workers.active.Add(-1)

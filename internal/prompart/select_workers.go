@@ -49,18 +49,19 @@ type selectPartResult struct {
 // Assign source ordinals in order and publish in that same order. Once a
 // lane fails, earlier ordinals have already been assigned and can still
 // report an earlier error. Wait for every lane before releasing the snapshot.
-func scanSelectParts(ctx context.Context, count, lanes int, scan func(int) ([]storage.Series, error)) ([]storage.Series, error) {
+func scanSelectParts(ctx context.Context, count, lanes int, scan func(int, *labels.ScratchBuilder) ([]storage.Series, error)) ([]storage.Series, error) {
 	results := make([]selectPartResult, count)
 	var next atomic.Int64
 	var failed atomic.Bool
 	var group sync.WaitGroup
 	work := func() {
+		builder := labels.NewScratchBuilder(16)
 		for ctx.Err() == nil && !failed.Load() {
 			i := next.Add(1) - 1
 			if i >= int64(count) {
 				return
 			}
-			rows, err := scan(int(i))
+			rows, err := scan(int(i), &builder)
 			results[i] = selectPartResult{rows, err}
 			if err != nil {
 				failed.Store(true)
@@ -93,37 +94,39 @@ func scanSelectParts(ctx context.Context, count, lanes int, scan func(int) ([]st
 }
 
 func (r *Reader) selectBlock(ctx context.Context, parts []sealedPart, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {
-	scan := func(i int, accounting *queryAccounting, rows []storage.Series) ([]storage.Series, error) {
-		part, err := parts[i].queryPart(ctx, plan)
-		if err != nil {
-			return nil, err
-		}
-		return part.selectRows(ctx, plan, r.caches, accounting, rows)
-	}
 	// Charge limits and check errors in the same order as the serial reader.
 	// Request-local accounting cannot be shared across lanes.
 	if r.s3QueryWorkers != 1 && r.workers.max > 1 && len(parts) > 1 && accounting.limits == (prom.QueryLimits{}) && accounting.maxChunkBytes == 0 && hasParallelSelectWork(parts, plan) {
 		lanes := r.workers.acquire(len(parts))
 		if lanes > 1 {
 			defer r.workers.release(lanes)
-			return scanSelectParts(ctx, len(parts), lanes, func(i int) ([]storage.Series, error) {
+			return scanSelectParts(ctx, len(parts), lanes, func(i int, builder *labels.ScratchBuilder) ([]storage.Series, error) {
 				var local queryAccounting
-				return scan(i, &local, nil)
+				return r.selectPart(ctx, &parts[i], plan, &local, builder, nil)
 			})
 		}
 	}
 	var rows []storage.Series
+	builder := labels.NewScratchBuilder(16)
 	for i := range parts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		var err error
-		rows, err = scan(i, accounting, rows)
+		rows, err = r.selectPart(ctx, &parts[i], plan, accounting, &builder, rows)
 		if err != nil {
 			return nil, err
 		}
 	}
 	return rows, nil
+}
+
+func (r *Reader) selectPart(ctx context.Context, part *sealedPart, plan selectPlan, accounting *queryAccounting, builder *labels.ScratchBuilder, rows []storage.Series) ([]storage.Series, error) {
+	part, err := part.queryPart(ctx, plan)
+	if err != nil {
+		return nil, err
+	}
+	return part.selectRows(ctx, plan, r.caches, accounting, builder, rows)
 }
 
 func hasParallelSelectWork(parts []sealedPart, plan selectPlan) bool {

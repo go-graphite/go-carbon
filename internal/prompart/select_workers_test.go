@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 )
 
@@ -47,7 +48,7 @@ func TestSelectWorkersCancelAndDrain(t *testing.T) {
 	done := make(chan error, 1)
 	var active atomic.Int64
 	go func() {
-		_, err := scanSelectParts(ctx, 32, lanes, func(int) ([]storage.Series, error) {
+		_, err := scanSelectParts(ctx, 32, lanes, func(int, *labels.ScratchBuilder) ([]storage.Series, error) {
 			active.Add(1)
 			defer active.Add(-1)
 			started <- struct{}{}
@@ -78,7 +79,7 @@ func TestSelectWorkersCancelAndDrain(t *testing.T) {
 func TestSelectWorkersFirstSourceError(t *testing.T) {
 	early, late := errors.New("earlier part"), errors.New("later part")
 	lateStarted := make(chan struct{})
-	rows, err := scanSelectParts(t.Context(), 2, 2, func(i int) ([]storage.Series, error) {
+	rows, err := scanSelectParts(t.Context(), 2, 2, func(i int, _ *labels.ScratchBuilder) ([]storage.Series, error) {
 		if i == 0 {
 			<-lateStarted
 			return nil, early

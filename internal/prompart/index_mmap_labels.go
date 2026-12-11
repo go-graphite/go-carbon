@@ -46,14 +46,6 @@ func (m *mappedIndex) validateSymbols(ctx context.Context) error {
 }
 
 func (m *mappedIndex) labelsAt(row int, builder *labels.ScratchBuilder) labels.Labels {
-	builder.Reset()
-	for b := m.tuple(row); len(b) != 0; b = b[8:] {
-		builder.Add(strings.Clone(m.symbol(imageOrder.Uint32(b))), strings.Clone(m.symbol(imageOrder.Uint32(b[4:]))))
-	}
-	return builder.Labels()
-}
-
-func (m *mappedIndex) ownedLabelsAt(row int, builder *labels.ScratchBuilder) labels.Labels {
 	return handoffLabels(builder, func(builder *labels.ScratchBuilder) {
 		for b := m.tuple(row); len(b) != 0; b = b[8:] {
 			builder.Add(m.symbol(imageOrder.Uint32(b)), m.symbol(imageOrder.Uint32(b[4:])))

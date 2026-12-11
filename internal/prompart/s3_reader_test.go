@@ -117,7 +117,7 @@ func TestS3InventorySelectMatchesLocal(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := remote.Select(t.Context(), req)
-		if err != nil || !reflect.DeepEqual(rawTestRows(got), rawTestRows(want)) {
+		if err != nil || !equalRawTestRows(rawTestRows(got), rawTestRows(want)) {
 			t.Fatalf("S3 Select differs from local for %+v: %v", req, err)
 		}
 	}

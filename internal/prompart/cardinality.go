@@ -46,11 +46,7 @@ func (r *Reader) CardinalityLabels(ctx context.Context, req prom.SelectRequest, 
 				if err := chargeQueryLimit(&count, 1, maxRows, prom.FetchedSeriesLimit); err != nil {
 					return err
 				}
-				if part.mapped != nil {
-					rows = append(rows, part.mapped.ownedLabelsAt(row, &builder))
-				} else {
-					rows = append(rows, part.labelsAt(row, &builder))
-				}
+				rows = append(rows, part.labelsAt(row, &builder))
 				return nil
 			})
 			if err != nil {

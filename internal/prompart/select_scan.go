@@ -10,7 +10,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 )
 
-func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *readCaches, accounting *queryAccounting, rows []storage.Series) ([]storage.Series, error) {
+func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *readCaches, accounting *queryAccounting, builder *labels.ScratchBuilder, rows []storage.Series) ([]storage.Series, error) {
 	data := partFrameCursor{ctx: ctx, part: p, s3Reads: plan.s3Reads}
 	var chunkPlan *sourceChunkPlan
 	if caches != nil {
@@ -25,7 +25,6 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 	var sealed sourceRun
 	var source sourceChunkReader
 	var decoder sampleDecoder
-	builder := labels.NewScratchBuilder(16)
 	consume := func(ordinal int, row run) error {
 		if plan.fastRows {
 			payload, err := data.runBytes(row, &scratch)
@@ -47,12 +46,7 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		if count == 0 {
 			return nil
 		}
-		var key labels.Labels
-		if plan.fastRows && p.mapped != nil {
-			key = p.mapped.ownedLabelsAt(ordinal, &builder)
-		} else {
-			key = p.labelsAt(ordinal, &builder)
-		}
+		key := p.labelsAt(ordinal, builder)
 		if err := accounting.addSourceRun(key, count); err != nil {
 			return err
 		}
