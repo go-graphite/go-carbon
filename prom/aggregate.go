@@ -54,6 +54,7 @@ type aggregateCell struct {
 type aggregateGroup struct {
 	labels                          labels.Labels
 	cells                           []aggregateCell
+	constant                        constantRangeSpan
 	last, firstSampled, lastSampled int
 }
 
