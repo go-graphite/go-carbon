@@ -201,22 +201,30 @@ func writeMergeDiff(t *testing.T, s *store.Store, config store.MetricConfig, cal
 	}
 }
 
-// storeMergeDiffClassic writes each case's first n calls (n from pick) to a
-// scratch store and imports them into every dst, where the name exists but is
-// empty, with the append merge off: RestoreArchives stores them classic. The
-// remaining calls are written live on top.
-func storeMergeDiffClassic(t *testing.T, cases []mergeDiffCase, list []string, now func() time.Time, pick func(mergeDiffCase) ([][]store.Point, int), set func(c mergeDiffCase, call int), dsts ...*store.Store) {
+// seedMergeDiff writes compressed names directly to each destination. It
+// stages each classic name's first n calls in a scratch store, imports them
+// with RestoreArchives, and writes the remaining live calls on top.
+func seedMergeDiff(t *testing.T, cases []mergeDiffCase, now func() time.Time, pick func(mergeDiffCase) ([][]store.Point, int), set func(c mergeDiffCase, call int), dsts ...*store.Store) {
 	t.Helper()
+	for _, c := range cases {
+		calls, n := pick(c)
+		if n == 0 {
+			for _, dst := range dsts {
+				writeMergeDiffAt(t, dst, c.config, calls, func(i int) { set(c, i) })
+			}
+		}
+	}
+
 	ctx := context.Background()
 	scratch := openMergeDiffStore(t, now)
 	var names []string
-	for i, c := range cases {
+	for _, c := range cases {
 		calls, n := pick(c)
 		if n == 0 {
 			continue
 		}
 		writeMergeDiffAt(t, scratch, c.config, calls[:n], func(i int) { set(c, i) })
-		names = append(names, list[i])
+		names = append(names, c.config.Name)
 		for _, dst := range dsts {
 			if _, err := dst.Create(ctx, c.config); err != nil {
 				t.Fatal(err)
@@ -309,33 +317,38 @@ func TestTransferMergeAppendMatchesRestore(t *testing.T) {
 			ctx := context.Background()
 			base := int64(1763000000)
 			base -= base % 3600
-			var clock atomic.Int64
-			clock.Store(base)
-			now := func() time.Time { return time.Unix(clock.Load(), 0) }
+			var sourceClock, targetClock atomic.Int64
+			sourceClock.Store(base)
+			targetClock.Store(base)
+			sourceNow := func() time.Time { return time.Unix(sourceClock.Load(), 0) }
+			targetNow := func() time.Time { return time.Unix(targetClock.Load(), 0) }
 			r := rand.New(rand.NewSource(int64(round) + 1))
 			cases := make([]mergeDiffCase, names)
 			list := make([]string, names)
-			source := openMergeDiffStore(t, now)
-			oldPath, newPath := openMergeDiffStore(t, now), openMergeDiffStore(t, now)
+			source := openMergeDiffStore(t, sourceNow)
+			oldPath, newPath := openMergeDiffStore(t, targetNow), openMergeDiffStore(t, targetNow)
 			oldPath.SetTransferMergeAppendForTest(false)
 			for i := range cases {
 				list[i] = fmt.Sprintf("merge.diff.r%d.n%03d", round, i)
 				cases[i] = newMergeDiffCase(r, list[i], base)
 				cases[i].after = mergeDiffAfter(r, base)
-				c := cases[i]
-				if c.sourceClassic == 0 {
-					writeMergeDiffAt(t, source, c.config, c.source, func(k int) { clock.Store(c.at(false, k, base)) })
-				}
-				if c.target != nil && c.targetClassic == 0 {
-					writeMergeDiffAt(t, oldPath, c.config, c.target, func(k int) { clock.Store(c.at(true, k, base)) })
-					writeMergeDiffAt(t, newPath, c.config, c.target, func(k int) { clock.Store(c.at(true, k, base)) })
-				}
 			}
-			storeMergeDiffClassic(t, cases, list, now, func(c mergeDiffCase) ([][]store.Point, int) { return c.source, c.sourceClassic },
-				func(c mergeDiffCase, k int) { clock.Store(c.at(false, k, base)) }, source)
-			storeMergeDiffClassic(t, cases, list, now, func(c mergeDiffCase) ([][]store.Point, int) { return c.target, c.targetClassic },
-				func(c mergeDiffCase, k int) { clock.Store(c.at(true, k, base)) }, oldPath, newPath)
-			clock.Store(base)
+			if !t.Run("seed", func(t *testing.T) {
+				t.Run("source", func(t *testing.T) {
+					t.Parallel()
+					seedMergeDiff(t, cases, sourceNow, func(c mergeDiffCase) ([][]store.Point, int) { return c.source, c.sourceClassic },
+						func(c mergeDiffCase, k int) { sourceClock.Store(c.at(false, k, base)) }, source)
+				})
+				t.Run("targets", func(t *testing.T) {
+					t.Parallel()
+					seedMergeDiff(t, cases, targetNow, func(c mergeDiffCase) ([][]store.Point, int) { return c.target, c.targetClassic },
+						func(c mergeDiffCase, k int) { targetClock.Store(c.at(true, k, base)) }, oldPath, newPath)
+				})
+			}) {
+				return
+			}
+			sourceClock.Store(base)
+			targetClock.Store(base)
 			newPath.SetTransferMergeAppendForTest(true)
 			ns0, os0 := newPath.Stats(), oldPath.Stats()
 			records, err := source.ExportTransfer(ctx, list)
@@ -384,7 +397,7 @@ func TestTransferMergeAppendMatchesRestore(t *testing.T) {
 			}
 			compare("import")
 			// One more hour of live input must land the same way on both.
-			clock.Store(base + 3600)
+			targetClock.Store(base + 3600)
 			for i := range cases {
 				writeMergeDiff(t, oldPath, cases[i].config, cases[i].after)
 				writeMergeDiff(t, newPath, cases[i].config, cases[i].after)
