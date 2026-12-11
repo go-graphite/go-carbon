@@ -14,6 +14,7 @@ import (
 	"runtime"
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/internal/v2root"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/index"
@@ -33,6 +34,7 @@ type BatchImportOptions struct {
 	Source, Tenant, Root string
 	BatchSeries          int
 	PartBytes            uint64
+	PrepareIndexImages   bool // Seal a mmap image and receipt alongside each part.
 }
 
 // BatchImportReport describes the completed inventory. Part and sample counts
@@ -111,7 +113,7 @@ func ImportBatch(ctx context.Context, o BatchImportOptions) (report BatchImportR
 	if err != nil {
 		return report, err
 	}
-	result, err := importBatches(ctx, root, src, sourceDescriptor(o.Tenant, id, bounds), spec, parts, complete)
+	result, err := importBatches(ctx, root, src, sourceDescriptor(o.Tenant, id, bounds), spec, parts, complete, o.PrepareIndexImages)
 	if err != nil {
 		return report, err
 	}
@@ -186,7 +188,7 @@ type importBatchResult struct {
 	reused   int
 }
 
-func importBatches(parent context.Context, root *os.Root, src sourceBlock, desc partDescriptor, spec importSpec, saved map[uint64]inventorySpan, complete bool) (importBatchResult, error) {
+func importBatches(parent context.Context, root *os.Root, src sourceBlock, desc partDescriptor, spec importSpec, saved map[uint64]inventorySpan, complete, prepareIndexes bool) (importBatchResult, error) {
 	name, val := index.AllPostingsKey()
 	postings, err := src.index.Postings(parent, name, val)
 	if err != nil {
@@ -210,7 +212,7 @@ func importBatches(parent context.Context, root *os.Root, src sourceBlock, desc 
 		batches = append(batches, out)
 		workers.Go(func() error {
 			var err error
-			out.parts, out.reused, err = importBatchParts(ctx, root, src, desc, refs, first, spec.PartBytes, saved, complete)
+			out.parts, out.reused, err = importBatchParts(ctx, root, src, desc, refs, first, spec.PartBytes, saved, complete, prepareIndexes)
 			return err
 		})
 	}
@@ -239,7 +241,7 @@ func importBatches(parent context.Context, root *os.Root, src sourceBlock, desc 
 	return out, nil
 }
 
-func importBatchParts(ctx context.Context, root *os.Root, src sourceBlock, desc partDescriptor, refs []storage.SeriesRef, first, limit uint64, saved map[uint64]inventorySpan, complete bool) ([]inventoryPart, int, error) {
+func importBatchParts(ctx context.Context, root *os.Root, src sourceBlock, desc partDescriptor, refs []storage.SeriesRef, first, limit uint64, saved map[uint64]inventorySpan, complete, prepareIndexes bool) ([]inventoryPart, int, error) {
 	var parts []inventoryPart
 	var reused int
 	for len(refs) > 0 {
@@ -254,14 +256,14 @@ func importBatchParts(ctx context.Context, root *os.Root, src sourceBlock, desc 
 				return nil, 0, errors.New("sealed checkpoint crosses a source batch boundary")
 			}
 			src.refs = refs[:int(span.End-first)]
-			report, err = reuseImportedPart(ctx, root, src, desc, span, limit)
+			report, err = reuseImportedPart(ctx, root, src, desc, span, limit, prepareIndexes)
 			reused++
 		} else if complete {
 			return nil, 0, errors.New("completed inventory is missing a source range")
 		} else {
 			src.refs = refs
 			span.First = first
-			report, err = stagePart(ctx, root, desc, src, limit, func(n int) string {
+			report, err = stagePart(ctx, root, desc, src, limit, prepareIndexes, func(n int) string {
 				span.End = first + uint64(n)
 				return span.name()
 			})
@@ -278,4 +280,41 @@ func importBatchParts(ctx context.Context, root *os.Root, src sourceBlock, desc 
 		first = span.End
 	}
 	return parts, reused, nil
+}
+
+// prepareImportIndex reuses verified derivatives after a checkpoint or copy.
+// A missing or invalid derivative is rebuilt from the checked sealed files.
+func prepareImportIndex(ctx context.Context, part *os.Root, digest v2part.Digest) (err error) {
+	p, err := openPart(part, digest)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, p.close()) }()
+
+	mapped, receipt, hit, err := verifyMappedIndex(ctx, part, digest, p, part)
+	if err != nil {
+		var pending sealedPart
+		pending, err = decodeSealedRows(ctx, p, true)
+		if err != nil {
+			return err
+		}
+		pending.frames, err = verifyDataFrames(ctx, pending.data, pending.desc)
+		if err != nil {
+			return err
+		}
+		if err := buildPartIndexImage(ctx, part, digest, &pending); err != nil {
+			return err
+		}
+		mapped, receipt, hit, err = verifyMappedIndex(ctx, part, digest, p)
+		if err != nil {
+			return err
+		}
+	}
+	if err := mapped.close(); err != nil {
+		return err
+	}
+	if hit {
+		return nil
+	}
+	return writeIndexReceipt(part, indexImageName(digest)+indexReceiptSuffix, receipt)
 }

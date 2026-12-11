@@ -26,11 +26,12 @@ func main() {
 func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	usage := func() {
 		fmt.Fprintln(stderr, "Usage: prom-blockimport verify -tenant TENANT BLOCK_DIR")
-		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -root STORE_ROOT [-batch-series N] [-part-bytes N] BLOCK_DIR")
+		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -root STORE_ROOT [-batch-series N] [-part-bytes N] [-prepare-index-images] [-skip-index-images] BLOCK_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -dest PART_DIR BLOCK_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] PART_DIR DESCRIPTOR_SHA256 [...]")
 		fmt.Fprintln(stderr, "       prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] -inventory INVENTORY_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport prepare-indexes -inventory INVENTORY_DIR -output IMAGE_DIR")
+		fmt.Fprintln(stderr, "       prom-blockimport verify-indexes -inventory INVENTORY_DIR -receipt-dir RECEIPT_DIR [-image-dir IMAGE_DIR]")
 		fmt.Fprintln(stderr, "       prom-blockimport -version")
 	}
 	if len(args) == 1 {
@@ -49,6 +50,8 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 			return runSelect(ctx, args[1:], out, stderr)
 		case "prepare-indexes":
 			return runPrepareIndexes(ctx, args[1:], out, stderr)
+		case "verify-indexes":
+			return runVerifyIndexes(ctx, args[1:], out, stderr)
 		}
 	}
 	if len(args) == 0 || (args[0] != "verify" && args[0] != "import") {
@@ -66,11 +69,14 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	var dest, root string
 	var batchSeries int
 	var partBytes uint64
+	var prepareIndexes, skipIndexes bool
 	if command == "import" {
 		flags.StringVar(&dest, "dest", "", "New single-part directory")
 		flags.StringVar(&root, "root", "", "Store root for a resumable batch import")
 		flags.IntVar(&batchSeries, "batch-series", prompart.DefaultBatchSeries, "Maximum source series per batch")
 		flags.Uint64Var(&partBytes, "part-bytes", prompart.DefaultPartBytes, "Maximum sealed bytes per part")
+		flags.BoolVar(&prepareIndexes, "prepare-index-images", false, "Prepare mmap images and verification receipts before publishing parts")
+		flags.BoolVar(&skipIndexes, "skip-index-images", false, "Skip preparation even when -prepare-index-images was set")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -79,12 +85,15 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 		return 2
 	}
 	dir := flags.Arg(0)
-	var capsSet bool
+	var batchOptionSet bool
 	flags.Visit(func(f *flag.Flag) {
-		capsSet = capsSet || f.Name == "batch-series" || f.Name == "part-bytes"
+		switch f.Name {
+		case "batch-series", "part-bytes", "prepare-index-images", "skip-index-images":
+			batchOptionSet = true
+		}
 	})
 	badImport := command == "import" && ((root == "") == (dest == "") ||
-		root == "" && capsSet || batchSeries <= 0 || partBytes == 0)
+		root == "" && batchOptionSet || batchSeries <= 0 || partBytes == 0)
 	if *tenant == "" || flags.NArg() != 1 || dir == "" || badImport {
 		flags.Usage()
 		return 2
@@ -100,6 +109,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 		} else {
 			report, err = prompart.ImportBatch(ctx, prompart.BatchImportOptions{
 				Source: dir, Tenant: *tenant, Root: root, BatchSeries: batchSeries, PartBytes: partBytes,
+				PrepareIndexImages: prepareIndexes && !skipIndexes,
 			})
 		}
 	}
@@ -136,6 +146,40 @@ func runPrepareIndexes(ctx context.Context, args []string, out, stderr io.Writer
 	}
 	if _, err := fmt.Fprintf(out, "Prepared %d index images\n", n); err != nil {
 		fmt.Fprintf(stderr, "write prepare-indexes report: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runVerifyIndexes(ctx context.Context, args []string, out, stderr io.Writer) int {
+	flags := flag.NewFlagSet("verify-indexes", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	inventory := flags.String("inventory", "", "Sealed inventory directory or import root (required)")
+	var options prompart.ReaderOptions
+	options.UseImportedIndexes = true
+	flags.StringVar(&options.IndexReceiptDir, "receipt-dir", "", "Existing absolute directory outside the inventory (required)")
+	flags.StringVar(&options.MmapIndexDir, "image-dir", "", "Absolute fallback directory for separately prepared images")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 || *inventory == "" || options.IndexReceiptDir == "" {
+		flags.Usage()
+		return 2
+	}
+	if err := options.Validate(); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	report, err := prompart.VerifyImportedIndexes(ctx, *inventory, options)
+	if err != nil {
+		fmt.Fprintf(stderr, "verify-indexes after %d parts: %v\n", report.Parts, err)
+		return 1
+	}
+	if err := json.NewEncoder(out).Encode(report); err != nil {
+		fmt.Fprintf(stderr, "write verify-indexes report: %v\n", err)
 		return 1
 	}
 	return 0

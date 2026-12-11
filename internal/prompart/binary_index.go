@@ -140,14 +140,18 @@ func prepareIndexImage(ctx context.Context, root *os.Root, m importedInventory, 
 	if err != nil {
 		return err
 	}
-	p, err := openSealedPart(ctx, root, m, entry, true, nil)
+	p, err := openSealedPart(ctx, root, m, entry, true, localIndexCache{})
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, p.data.Close()) }()
+	return buildPartIndexImage(ctx, images, digest, &p)
+}
+
+func buildPartIndexImage(ctx context.Context, images *os.Root, digest v2part.Digest, p *sealedPart) (err error) {
 	var chunks imageSection
 	defer func() { err = errors.Join(err, chunks.close()) }()
-	ends, err := buildImageChunkBounds(ctx, &p, images, &chunks)
+	ends, err := buildImageChunkBounds(ctx, p, images, &chunks)
 	if err != nil {
 		return err
 	}

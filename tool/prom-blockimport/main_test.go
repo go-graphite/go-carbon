@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/oklog/ulid/v2"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/index"
 )
 
@@ -105,6 +109,11 @@ func TestRunVerify(t *testing.T) {
 	if code := run(t.Context(), prepareArgs, &out, &stderr); code != 0 || stderr.Len() != 0 || out.String() != "Prepared 0 index images\n" {
 		t.Fatalf("prepare-indexes code = %d, stdout = %q, stderr = %q", code, &out, &stderr)
 	}
+	out.Reset()
+	verifyIndexes := []string{"verify-indexes", "-inventory", batch.Inventory, "-image-dir", images, "-receipt-dir", t.TempDir()}
+	if code := run(t.Context(), verifyIndexes, &out, &stderr); code != 0 || stderr.Len() != 0 || out.String() != "{\"parts\":0,\"receiptHits\":0}\n" {
+		t.Fatalf("verify-indexes code = %d, stdout = %q, stderr = %q", code, &out, &stderr)
+	}
 
 }
 
@@ -122,6 +131,9 @@ func TestRunVerifyErrors(t *testing.T) {
 		{"ambiguous import destination", []string{"import", "-tenant", "example", "-dest", "part", "-root", "store", dir}, 2, "Usage:"},
 		{"batch cap needs a root", []string{"import", "-tenant", "example", "-dest", "part", "-batch-series", "1", dir}, 2, "Usage:"},
 		{"zero batch cap", []string{"import", "-tenant", "example", "-root", "store", "-part-bytes", "0", dir}, 2, "Usage:"},
+		{"images require batch import", []string{"import", "-tenant", "example", "-dest", "part", "-prepare-index-images", dir}, 2, "Usage:"},
+		{"verify receipt output required", []string{"verify-indexes", "-inventory", dir}, 2, "-receipt-dir"},
+		{"relative receipt output", []string{"verify-indexes", "-inventory", dir, "-receipt-dir", "receipts"}, 2, "must be absolute"},
 		{"image output required", []string{"prepare-indexes", "-inventory", dir}, 2, "-output"},
 		{"ambiguous select input", []string{"select", "-tenant", "example", "-start", "1", "-end", "1", "-inventory", "store", "part", "digest"}, 2, "Usage:"},
 		{"import tenant required", []string{"import", "-dest", "part", dir}, 2, "Usage:"},
@@ -136,6 +148,83 @@ func TestRunVerifyErrors(t *testing.T) {
 			code := run(t.Context(), tc.args, &out, &stderr)
 			if code != tc.code || out.Len() != 0 || !strings.Contains(stderr.String(), tc.want) {
 				t.Fatalf("code = %d, stdout = %q, stderr = %q", code, &out, &stderr)
+			}
+		})
+	}
+}
+
+func TestRunImportImageOptions(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("mmap serving is unavailable")
+	}
+	id := ulid.ULID{15: 1}
+	dir := filepath.Join(t.TempDir(), id.String())
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := json.Marshal(map[string]any{"ulid": id, "version": 1, "minTime": 10, "maxTime": 11})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), meta, 0600); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := chunks.NewWriter(filepath.Join(dir, "chunks"), chunks.WithSegmentSize(4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := chunkenc.NewXORChunk()
+	appender, err := chunk.Appender()
+	if err != nil {
+		t.Fatal(err)
+	}
+	appender.Append(0, 10, 1)
+	chunkMetas := []chunks.Meta{{Chunk: chunk, MinTime: 10, MaxTime: 10}}
+	if err := writer.WriteChunks(chunkMetas...); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.NewWriter(t.Context(), filepath.Join(dir, "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sym := range []string{"__name__", "example_total"} {
+		if err := idx.AddSymbol(sym); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := idx.AddSeries(0, labels.FromStrings("__name__", "example_total"), chunkMetas...); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		want  int
+	}{
+		{name: "default"},
+		{name: "prepare", flags: []string{"-prepare-index-images"}, want: 1},
+		{name: "skip", flags: []string{"-skip-index-images", "-prepare-index-images"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			args := []string{"import", "-tenant", "example", "-root", root}
+			args = append(append(args, tc.flags...), dir)
+			var out, stderr bytes.Buffer
+			if code := run(t.Context(), args, &out, &stderr); code != 0 {
+				t.Fatalf("import exit %d: %s", code, &stderr)
+			}
+			var report prompart.BatchImportReport
+			if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.Parts != 1 {
+				t.Fatalf("import = %+v, %v", report, err)
+			}
+			files, err := filepath.Glob(filepath.Join(report.Inventory, "part-*", "*.mmap"))
+			if err != nil || len(files) != tc.want {
+				t.Fatalf("mmap files = %v, %v; want %d", files, err, tc.want)
 			}
 		})
 	}

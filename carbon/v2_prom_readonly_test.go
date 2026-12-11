@@ -127,7 +127,8 @@ prom-read-only = true
 	path := filepath.Join(root, "carbon.conf")
 	for _, tc := range []struct {
 		name, extra, wantErr string
-		imageDir             string
+		imageDir, receiptDir string
+		useImported          bool
 		postings, blocks     int64
 	}{
 		{name: "absent"},
@@ -135,6 +136,9 @@ prom-read-only = true
 		{name: "explicit zero budget", extra: "prom-postings-cache-bytes = 0\n"},
 		{name: "mmap directory", extra: "prom-mmap-index-dir = '" + root + "'\n", imageDir: root},
 		{name: "relative mmap directory", extra: "prom-mmap-index-dir = 'images'\n", wantErr: "mmap index directory must be absolute"},
+		{name: "imported and external receipts", extra: "prom-use-imported-indexes = true\nprom-index-receipt-dir = '" + root + "'\n", useImported: true, receiptDir: root},
+		{name: "relative receipt directory", extra: "prom-use-imported-indexes = true\nprom-index-receipt-dir = 'receipts'\n", wantErr: "index receipt directory must be absolute"},
+		{name: "receipt directory without images", extra: "prom-index-receipt-dir = '" + root + "'\n", wantErr: "index receipt directory requires mmap images"},
 		{name: "negative budget", extra: "prom-blocks-cache-bytes = -1\n", wantErr: "cache budgets must be non-negative"},
 		{name: "present", extra: "[v2.prom-query]\nmax_fetched_series_per_query = 3\nmax_fetched_chunks_per_query = 4\nmax_samples_per_query = 5\n"},
 		{name: "negative", extra: "[v2.prom-query]\nmax_fetched_chunks_per_query = -1\n", wantErr: "max_fetched_chunks_per_query must be non-negative"},
@@ -155,8 +159,10 @@ prom-read-only = true
 				t.Fatal(err)
 			}
 			options := cfg.V2.promReaderOptions()
-			if options.PostingsCacheBytes != tc.postings || options.BlocksCacheBytes != tc.blocks || options.MmapIndexDir != tc.imageDir {
-				t.Fatalf("reader options = %+v, want cache budgets %d/%d and image directory %q", options, tc.postings, tc.blocks, tc.imageDir)
+			if options.PostingsCacheBytes != tc.postings || options.BlocksCacheBytes != tc.blocks ||
+				options.MmapIndexDir != tc.imageDir || options.UseImportedIndexes != tc.useImported ||
+				options.IndexReceiptDir != tc.receiptDir {
+				t.Fatalf("unexpected reader options: %+v", options)
 			}
 			q := cfg.V2.PromQuery
 			if !strings.HasPrefix(tc.extra, "[v2.prom-query]") {

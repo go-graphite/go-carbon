@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sync"
 
@@ -17,7 +16,6 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
-	"golang.org/x/sync/errgroup"
 )
 
 // Reader owns a fixed snapshot of verified local TSDB inventories. Imported
@@ -47,11 +45,15 @@ type sealedPart struct {
 // ReaderOptions sets the memory budgets for the sealed reader's two LRUs.
 // A zero budget disables that cache. Either positive budget enables the
 // compact query index and source-window scan. MmapIndexDir enables checked
-// images from an operator-managed directory.
+// images from an operator-managed directory. UseImportedIndexes also enables
+// images beside each sealed part. IndexReceiptDir caches verification for
+// either kind of image in an operator-managed directory.
 type ReaderOptions struct {
 	PostingsCacheBytes int64
 	BlocksCacheBytes   int64
 	MmapIndexDir       string
+	UseImportedIndexes bool
+	IndexReceiptDir    string
 }
 
 func (o ReaderOptions) Validate() error {
@@ -60,6 +62,14 @@ func (o ReaderOptions) Validate() error {
 	}
 	if o.MmapIndexDir != "" && !filepath.IsAbs(o.MmapIndexDir) {
 		return errors.New("Prometheus mmap index directory must be absolute")
+	}
+	if o.IndexReceiptDir != "" {
+		if !filepath.IsAbs(o.IndexReceiptDir) {
+			return errors.New("Prometheus index receipt directory must be absolute")
+		}
+		if o.MmapIndexDir == "" && !o.UseImportedIndexes {
+			return errors.New("Prometheus index receipt directory requires mmap images")
+		}
 	}
 	return nil
 }
@@ -76,17 +86,11 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 		return nil, err
 	}
 	indexed := options.PostingsCacheBytes > 0 || options.BlocksCacheBytes > 0
-	var images *os.Root
-	if options.MmapIndexDir != "" {
-		var err error
-		images, err = os.OpenRoot(options.MmapIndexDir)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("open mmap index directory: %w", err)
-		}
-		if images != nil {
-			defer images.Close()
-		}
+	cache, err := openLocalIndexCache(options)
+	if err != nil {
+		return nil, err
 	}
+	defer cache.close()
 	reader := &Reader{blocks: make([]sealedBlock, 0)}
 	if indexed {
 		reader.caches = &readCaches{
@@ -100,7 +104,7 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 		}
 	}()
 	err = visitSealedInventories(ctx, dir, func(root *os.Root, m importedInventory) error {
-		b, err := openSealedBlock(ctx, root, m, indexed, images)
+		b, err := openSealedBlock(ctx, root, m, indexed, cache)
 		if err == nil {
 			reader.blocks = append(reader.blocks, b)
 		}
@@ -177,46 +181,7 @@ func visitSealedInventories(ctx context.Context, dir string, visit func(*os.Root
 	return nil
 }
 
-func openSealedBlock(ctx context.Context, root *os.Root, m importedInventory, indexed bool, images *os.Root) (_ sealedBlock, err error) {
-	b := sealedBlock{manifest: m, parts: make([]sealedPart, len(m.Parts))}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, b.close())
-		}
-	}()
-	group, openCtx := errgroup.WithContext(ctx)
-	group.SetLimit(min(4, runtime.GOMAXPROCS(0)))
-	for i, entry := range m.Parts {
-		group.Go(func() error {
-			part, err := openSealedPart(openCtx, root, m, entry, indexed, images)
-			if err != nil {
-				return fmt.Errorf("open part %s: %w", entry.name(), err)
-			}
-			b.parts[i] = part
-			return nil
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return sealedBlock{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return sealedBlock{}, err
-	}
-	var order sourceRowOrder
-	builder := labels.NewScratchBuilder(16)
-	for _, part := range b.parts {
-		if part.rowCount() == 0 {
-			continue
-		}
-		if order.seen && labels.Compare(order.previous, part.labelsAt(0, &builder)) >= 0 {
-			return sealedBlock{}, errors.New("unordered source row keys across parts")
-		}
-		order.previous, order.seen = part.labelsAt(part.rowCount()-1, &builder), true
-	}
-	return b, nil
-}
-
-func openSealedPart(ctx context.Context, root *os.Root, m importedInventory, entry inventoryPart, indexed bool, images *os.Root) (out sealedPart, err error) {
+func openSealedPart(ctx context.Context, root *os.Root, m importedInventory, entry inventoryPart, indexed bool, cache localIndexCache) (out sealedPart, err error) {
 	if err := ctx.Err(); err != nil {
 		return sealedPart{}, err
 	}
@@ -246,23 +211,15 @@ func openSealedPart(ctx context.Context, root *os.Root, m importedInventory, ent
 	if err := validateInventoryPart(root, m, entry, p.desc); err != nil {
 		return sealedPart{}, err
 	}
-	if images != nil {
-		// An absent, unsupported or invalid image leaves the decoded
-		// index as the serving path.
-		mapped, _ = openMappedIndex(ctx, images, digest, p.desc)
-		if ctx.Err() != nil {
-			return sealedPart{}, ctx.Err()
-		}
+	// Missing or invalid derivatives leave the canonical decoded path.
+	mapped, _, _, _ = cache.lookup(ctx, part, p, digest)
+	if err := ctx.Err(); err != nil {
+		return sealedPart{}, err
 	}
 	if mapped != nil {
-		// The derivative is optional. The canonical objects still have to
-		// match the hashes covered by the pinned descriptor.
-		if err := verifyCanonicalIndex(ctx, p.index); err != nil {
-			return sealedPart{}, err
-		}
 		out = sealedPart{desc: p.desc, data: p.data.f, mapped: mapped, index: mapped}
 	} else {
-		out, err = decodeSealedRows(ctx, p, m, indexed)
+		out, err = decodeSealedRows(ctx, p, indexed)
 		if err != nil {
 			return sealedPart{}, err
 		}
@@ -274,7 +231,7 @@ func openSealedPart(ctx context.Context, root *os.Root, m importedInventory, ent
 	return out, ctx.Err()
 }
 
-func decodeSealedRows(ctx context.Context, p *partReader, m importedInventory, indexed bool) (sealedPart, error) {
+func decodeSealedRows(ctx context.Context, p *partReader, indexed bool) (sealedPart, error) {
 	// Do not allocate based on the untrusted row count alone. Read from the
 	// checked index, and grow only for rows that are actually present.
 	out := sealedPart{desc: p.desc, data: p.data.f}
@@ -299,7 +256,7 @@ func decodeSealedRows(ctx context.Context, p *partReader, m importedInventory, i
 		if err != nil {
 			return sealedPart{}, err
 		}
-		if row.MinMS < m.SourceBounds.MinTime || row.MaxMS >= m.SourceBounds.MaxTime {
+		if row.MinMS < p.desc.SourceBounds.MinTime || row.MaxMS >= p.desc.SourceBounds.MaxTime {
 			return sealedPart{}, errors.New("source row outside block bounds")
 		}
 		out.runs = append(out.runs, row)

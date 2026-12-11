@@ -17,6 +17,8 @@ type v2Config struct {
 	PromReadOnly           bool             `toml:"prom-read-only"`
 	PromPartsPath          string           `toml:"prom-parts-path"`
 	PromMmapIndexDir       string           `toml:"prom-mmap-index-dir"`
+	PromUseImportedIndexes bool             `toml:"prom-use-imported-indexes"`
+	PromIndexReceiptDir    string           `toml:"prom-index-receipt-dir"`
 	PromPostingsCacheBytes int64            `toml:"prom-postings-cache-bytes"`
 	PromBlocksCacheBytes   int64            `toml:"prom-blocks-cache-bytes"`
 	PromQuery              *promQueryConfig `toml:"prom-query"`
@@ -36,6 +38,8 @@ func (v *v2Config) promReaderOptions() prompart.ReaderOptions {
 		PostingsCacheBytes: v.PromPostingsCacheBytes,
 		BlocksCacheBytes:   v.PromBlocksCacheBytes,
 		MmapIndexDir:       v.PromMmapIndexDir,
+		UseImportedIndexes: v.PromUseImportedIndexes,
+		IndexReceiptDir:    v.PromIndexReceiptDir,
 	}
 }
 
@@ -48,7 +52,8 @@ func validateV2Config(cfg *Config) error {
 		return err
 	}
 	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromQuery == nil &&
-		v.PromPostingsCacheBytes == 0 && v.PromBlocksCacheBytes == 0 && v.PromMmapIndexDir == "" {
+		v.PromPostingsCacheBytes == 0 && v.PromBlocksCacheBytes == 0 && v.PromMmapIndexDir == "" &&
+		!v.PromUseImportedIndexes && v.PromIndexReceiptDir == "" {
 		return nil
 	}
 	if !cfg.promReadOnly() {

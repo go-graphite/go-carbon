@@ -142,3 +142,43 @@ platforms without mapping support. The default configuration uses the
 existing decoded reader. Keep image files immutable while a reader has
 them open. The preparation command replaces images by rename, which lets
 an open reader retain its existing mapping until it closes.
+
+### Prepare during batch import
+
+```sh
+./prom-blockimport import -tenant example.team -root ./import-store -prepare-index-images "$BLOCK_DIR"
+```
+
+This opt-in prepares a GCPMAPS1 image before each part is published. The
+importer stores the image and a verification receipt beside its canonical
+files. The image is derived from the verified source part and adds local
+disk usage beyond the sealed part byte cap. The descriptor and manifest
+remain the same. A resumed import reuses verified images and prepares any
+missing or invalid ones. Use `-skip-index-images` to suppress the work
+when an import script supplies `-prepare-index-images`.
+
+Set `prom-use-imported-indexes = true` in the enabled `[v2]` read-only
+configuration to use these images. The reader tries an imported image,
+then the configured separate image directory, then its decoded index.
+Startup verifies every sealed part before the listener becomes ready.
+
+### Verify a copied or read-only inventory
+
+```sh
+mkdir -p ./index-receipts
+./prom-blockimport verify-indexes -inventory ./import-store -receipt-dir "$PWD/index-receipts"
+```
+
+Use `-image-dir` to also look in an existing separate image directory.
+The command checks every part's descriptor, canonical index and prepared
+image and writes receipts only to the separate directory. It reports the
+number of verified parts and the number with a matching receipt. Copying an
+inventory changes its file identities, so verification runs on the destination.
+
+Set `prom-index-receipt-dir` to that absolute directory on the reader
+when using either image source. A matching receipt checks file identity,
+including inode and change time, along with the descriptor and image header.
+A missing or stale receipt triggers full index verification. The reader
+always verifies the data frames and leaves the inventory and receipt
+directories read-only. Keep image and receipt directories under the control
+of the same operator as the sealed inventory.

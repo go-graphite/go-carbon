@@ -254,7 +254,7 @@ func resumeImport(root *os.Root, spec importSpec, complete bool) (map[uint64]inv
 	return parts, nil
 }
 
-func reuseImportedPart(ctx context.Context, root *os.Root, src sourceBlock, want partDescriptor, span inventorySpan, limit uint64) (ImportReport, error) {
+func reuseImportedPart(ctx context.Context, root *os.Root, src sourceBlock, want partDescriptor, span inventorySpan, limit uint64, prepareIndexes bool) (ImportReport, error) {
 	part, err := root.OpenRoot(span.name())
 	if err != nil {
 		return ImportReport{}, err
@@ -273,7 +273,13 @@ func reuseImportedPart(ctx context.Context, root *os.Root, src sourceBlock, want
 	if size > limit {
 		return ImportReport{}, errors.New("sealed checkpoint part exceeds byte cap")
 	}
-	return verifySealedPart(ctx, part, digest, src, want, size)
+	report, err := verifySealedPart(ctx, part, digest, src, want, size)
+	if err == nil && prepareIndexes {
+		if err = prepareImportIndex(ctx, part, digest); err != nil {
+			err = fmt.Errorf("prepare imported index: %w", err)
+		}
+	}
+	return report, err
 }
 
 func sealedSize(root *os.Root, name string, d partDescriptor) (uint64, error) {

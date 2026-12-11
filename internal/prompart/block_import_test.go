@@ -179,6 +179,7 @@ func crashImport(t *testing.T, root string) {
 	}
 	_, err := ImportBatch(t.Context(), BatchImportOptions{
 		Source: src, Root: root, Tenant: testTenant, BatchSeries: 1, PartBytes: DefaultPartBytes,
+		PrepareIndexImages: os.Getenv("PROMPART_TEST_CRASH_IMAGES") == "1",
 	})
 	t.Fatalf("import did not reach crash point: %v", err)
 }
