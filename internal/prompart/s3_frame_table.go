@@ -104,6 +104,7 @@ func (s *s3ReadSource) openFrameTable(ctx context.Context, shard string, publica
 	indexKey := s3ObjectKey(shard, "index", index.SHA256)
 	object := &s3FrameObject{
 		source: s, key: indexKey, size: int64(index.Bytes), publication: publication,
+		rangeDigest: index.SHA256,
 		frame: func(id uint64) s3FrameRange {
 			f := dir.frames[id]
 			return s3FrameRange{offset: f.offset - 8, end: f.offset + int64(f.size), digest: f.digest}
@@ -114,10 +115,7 @@ func (s *s3ReadSource) openFrameTable(ctx context.Context, shard string, publica
 	}
 	out.sparse = &sparsePart{
 		desc: d, directory: dir, first: built.first, last: built.last,
-		openGate: make(chan struct{}, 1), cache: s.indexCache, remote: object,
-		openRemoteFull: func(ctx context.Context) (sealedPart, error) {
-			return s.openIndex(ctx, shard, publication, d)
-		},
+		cache: s.indexCache, remote: object,
 	}
 	return out, nil
 }

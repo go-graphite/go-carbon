@@ -2,13 +2,15 @@ package prompart
 
 import (
 	"bufio"
-	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"unsafe"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -37,8 +39,7 @@ type sparsePart struct {
 	indexed     bool
 	first, last labels.Labels
 
-	remote         *s3FrameObject
-	openRemoteFull func(context.Context) (sealedPart, error)
+	remote *s3FrameObject
 
 	openGate chan struct{}
 	full     *sealedPart
@@ -63,18 +64,12 @@ func (s *sparsePart) fullIndex(ctx context.Context, source *sealedPart) (*sealed
 		return nil, ctx.Err()
 	}
 	if s.full == nil {
-		var full sealedPart
-		var err error
-		if s.remote != nil {
-			full, err = s.openRemoteFull(ctx)
-		} else {
-			p, openErr := openPart(s.part, s.digest)
-			if openErr != nil {
-				return nil, openErr
-			}
-			full, err = openFullIndex(ctx, s.part, p, s.digest, s.indexed, s.cache)
-			err = errors.Join(err, p.close())
+		p, err := openPart(s.part, s.digest)
+		if err != nil {
+			return nil, err
 		}
+		full, err := openFullIndex(ctx, s.part, p, s.digest, s.indexed, s.cache)
+		err = errors.Join(err, p.close())
 		if err != nil {
 			return nil, errors.Join(err, full.mapped.close())
 		}
@@ -84,84 +79,157 @@ func (s *sparsePart) fullIndex(ctx context.Context, source *sealedPart) (*sealed
 	return s.full, ctx.Err()
 }
 
-// queryPart resolves the sparse view before any result or limit accounting
-// is published. Only the budget and unsupported matcher shape fall back.
-func (p *sealedPart) queryPart(ctx context.Context, plan selectPlan) (*sealedPart, error) {
+// A remote selector only scans authenticated spans. Large matches are
+// delivered in bounded batches under the same query accounting.
+func (p *sealedPart) visitQueryParts(ctx context.Context, plan selectPlan, visit func(*sealedPart) error) error {
 	if p.sparse == nil {
-		return p, nil
+		return visit(p)
 	}
 	metric := metricMatcher(plan.matchers)
-	if metric != nil && metric.Type == labels.MatchEqual && metric.Value != "" {
-		view, err := p.sparseView(ctx, metric.Value, plan)
+	if p.sparse.remote != nil {
+		return p.visitSparseViews(ctx, metric, plan, visit)
+	}
+	if exactMetric(metric) {
+		err := p.visitSparseViews(ctx, metric, plan, visit)
 		if !errors.Is(err, errSparseFallback) {
-			return view, err
+			return err
 		}
 	}
-	return p.sparse.fullIndex(ctx, p)
+	full, err := p.sparse.fullIndex(ctx, p)
+	if err != nil {
+		return err
+	}
+	return visit(full)
 }
 
-func (p *sealedPart) sparseView(ctx context.Context, metric string, plan selectPlan) (*sealedPart, error) {
+func (p *sealedPart) visitSparseViews(ctx context.Context, metric *labels.Matcher, plan selectPlan, visit func(*sealedPart) error) error {
 	s := p.sparse
+	cache := s.cache.sparsePostings
+	cacheKey := postingsKey{s, plan.postingsID}
+	if cache != nil {
+		if hit, ok := cache.get(cacheKey); ok {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return visit(hit.view)
+		}
+	}
+
 	filter := plan.fastRows || s.remote != nil
-	view := &sealedPart{desc: p.desc, data: p.data, s3Data: p.s3Data, frames: p.frames, matched: filter}
-	spans := s.directory.postings[metric]
+	empty := sealedPart{desc: p.desc, data: p.data, s3Data: p.s3Data, frames: p.frames, matched: filter}
+	view := empty
+	spans := s.directory.spans(metric)
 	if s.remote == nil {
 		var rows uint64
-		for _, span := range spans {
-			rows += uint64(span.rows)
+		for i := range spans {
+			rows += uint64(spans[i].rows)
 			if rows > maxSparseRows {
-				return nil, errSparseFallback
+				return errSparseFallback
 			}
 		}
 	}
-	stream := sparseStream{ctx: ctx, part: s, cache: s.cache.sparseFrames, budget: plan.s3Reads}
-	defer stream.close()
-	reader := bufio.NewReaderSize(&stream, 4096)
-	var scratch sourceRowKeyScratch
-	var builder labels.ScratchBuilder
-	if filter {
-		builder = labels.NewScratchBuilder(16)
-	}
-	for _, span := range spans {
-		stream.pos, stream.end = span.index, span.end
-		reader.Reset(&stream)
-		offset := span.data
-		for range span.rows {
+	if len(spans) != 0 {
+		stream := sparseStream{ctx: ctx, part: s, cache: s.cache.sparseFrames, budget: plan.s3Reads}
+		defer stream.close()
+		reader := bufio.NewReaderSize(&stream, 4096)
+		var scratch sourceRowKeyScratch
+		builder := labels.NewScratchBuilder(16)
+		var terms [][]uint64
+		if s.directory.filtered {
+			terms = sparseFilterTerms(plan.matchers)
+		}
+		i := 0
+		for i < len(spans) {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return err
 			}
-			if filter {
-				if err := scratch.read(reader); err != nil {
-					return nil, err
-				}
-				record, err := readSparseRun(reader, s.desc, &offset)
-				if err != nil {
-					return nil, err
-				}
-				if scratch.value(prom.NameLabel) != metric {
-					return nil, errSparseIndex
-				}
-				if scratch.matches(plan.matchers) {
-					if len(view.keys) == maxSparseRows {
-						return nil, errSparseFallback
-					}
-					view.keys = append(view.keys, scratch.labels(&builder))
-					view.runs = append(view.runs, record)
-				}
+			if !spans[i].filter.matches(terms) {
+				i++
 				continue
 			}
-			key, run, err := readSparseRow(reader, s.desc, &offset)
-			if err != nil {
-				return nil, err
+			// Adjacent surviving groups can be read through one coalesced window.
+			end := i + 1
+			for end < len(spans) && spans[end-1].end == spans[end].index && spans[end].filter.matches(terms) {
+				end++
 			}
-			if key.Get(prom.NameLabel) != metric {
-				return nil, errSparseIndex
+			stream.pos, stream.end = spans[i].index, spans[end-1].end
+			reader.Reset(&stream)
+			offset := spans[i].data
+			for ; i < end; i++ {
+				for range spans[i].rows {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if filter {
+						if err := scratch.read(reader); err != nil {
+							return err
+						}
+						record, err := readSparseRun(reader, s.desc, &offset)
+						if err != nil {
+							return err
+						}
+						if exactMetric(metric) && scratch.value(prom.NameLabel) != metric.Value {
+							return errSparseIndex
+						}
+						if !scratch.matches(plan.matchers) {
+							continue
+						}
+						if len(view.keys) == maxSparseRows {
+							if err := visit(&view); err != nil {
+								return err
+							}
+							view = empty
+							cache = nil
+						}
+						view.keys = append(view.keys, scratch.labels(&builder))
+						view.runs = append(view.runs, record)
+						continue
+					}
+					key, run, err := readSparseRow(reader, s.desc, &offset)
+					if err != nil {
+						return err
+					}
+					if key.Get(prom.NameLabel) != metric.Value {
+						return errSparseIndex
+					}
+					view.keys = append(view.keys, key)
+					view.runs = append(view.runs, run)
+				}
 			}
-			view.keys = append(view.keys, key)
-			view.runs = append(view.runs, run)
 		}
 	}
-	return view, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cache != nil {
+		bytes := int64(unsafe.Sizeof(view)) + int64(cap(view.keys))*int64(unsafe.Sizeof(labels.Labels{})) +
+			int64(cap(view.runs))*int64(unsafe.Sizeof(run{}))
+		for _, key := range view.keys {
+			bytes += int64(key.ByteSize()) + 16 // Account for backing storage and rounding.
+		}
+		cache.put(cacheKey, postingsResult{view: &view}, bytes)
+	}
+	return visit(&view)
+}
+
+func exactMetric(metric *labels.Matcher) bool {
+	return metric != nil && metric.Type == labels.MatchEqual && metric.Value != ""
+}
+
+func (d *sparseDirectory) spans(metric *labels.Matcher) []sparseSpan {
+	if exactMetric(metric) {
+		return d.postings[metric.Value]
+	}
+	var spans []sparseSpan
+	for name, matched := range d.postings {
+		if metric == nil || metric.Matches(name) {
+			spans = append(spans, matched...)
+		}
+	}
+	slices.SortFunc(spans, func(a, b sparseSpan) int {
+		return cmp.Compare(a.index, b.index)
+	})
+	return spans
 }
 
 func readSparseRow(reader rowKeyReader, desc partDescriptor, offset *uint64) (labels.Labels, run, error) {
@@ -319,12 +387,18 @@ func (s *sparseStream) readRemoteFrame(i uint64, key blockKey) ([]byte, error) {
 			return nil, err
 		}
 	}
-	s.decoder.r = bytes.NewReader(result.data)
 	size := min(uint64(dataBlockSize), s.part.directory.rawBytes-i*dataBlockSize)
-	if err := s.decoder.nextFrame(); err != nil || uint64(len(s.decoder.raw)) != size {
+	if len(result.data) < 8 {
 		return nil, fmt.Errorf("%w: %w", ErrS3Corrupt, errSparseIndex)
 	}
-	raw := bytes.Clone(s.decoder.raw)
+	stored, declared, err := decodeFrameHeader(result.data[:8])
+	if err != nil || int(stored) != len(result.data)-8 || uint64(declared) != size {
+		return nil, fmt.Errorf("%w: %w", ErrS3Corrupt, errSparseIndex)
+	}
+	raw, err := s.decoder.dec.DecodeAll(result.data[8:], make([]byte, 0, size))
+	if err != nil || uint64(len(raw)) != size {
+		return nil, fmt.Errorf("%w: %w", ErrS3Corrupt, errSparseIndex)
+	}
 	if s.cache != nil {
 		s.cache.put(key, raw, int64(len(raw)))
 	}

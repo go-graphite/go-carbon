@@ -39,16 +39,14 @@ func (r *Reader) discoverLabels(ctx context.Context, req prom.SelectRequest, lim
 			continue
 		}
 		for i := range block.parts {
-			part, err := block.parts[i].queryPart(ctx, plan)
-			if err != nil {
-				return err
-			}
-			err = part.visitMatchingRows(ctx, plan, nil, r.caches, func(row int, _ run) error {
-				if err := chargeQueryLimit(count, 1, limit, prom.FetchedSeriesLimit); err != nil {
-					return err
-				}
-				part.collectLabels(row, req.Label, values)
-				return nil
+			err := block.parts[i].visitQueryParts(ctx, plan, func(part *sealedPart) error {
+				return part.visitMatchingRows(ctx, plan, nil, r.caches, func(row int, _ run) error {
+					if err := chargeQueryLimit(count, 1, limit, prom.FetchedSeriesLimit); err != nil {
+						return err
+					}
+					part.collectLabels(row, req.Label, values)
+					return nil
+				})
 			})
 			if err != nil {
 				return err

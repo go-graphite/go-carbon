@@ -140,6 +140,9 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 	r := newReader(options)
 	r.s3QueryWorkers = min(cfg.QueryReadWorkers, cfg.ConcurrentGets)
 	r.indexCache.sparseFrames = &byteCache[blockKey, []byte]{budget: sparseFrameCacheBytes}
+	if r.caches != nil && options.PostingsCacheBytes > 0 {
+		r.indexCache.sparsePostings = &r.caches.postings
+	}
 	s.indexCache = r.indexCache
 	if cfg.CacheBytes > 0 {
 		cache, err := openS3Cache(cfg.CachePath, cfg.CacheBytes)

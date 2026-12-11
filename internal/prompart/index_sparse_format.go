@@ -19,6 +19,7 @@ import (
 
 const (
 	sparseIndexMagic    = "GCPSIDR1"
+	sparseFilterMagic   = "GCPSIDR2"
 	sparseIndexName     = "index.sparse"
 	maxSparseIndexBytes = 64 << 20
 	sparseFrameBytes    = 4 + sha256.Size
@@ -38,22 +39,30 @@ type sparseAnchor struct {
 
 type sparseSpan struct {
 	sparseAnchor
-	rows uint32
-	end  uint64 // End of this span in the raw index.
+	rows   uint32
+	end    uint64 // End of this span in the raw index.
+	filter spanFilter
 }
 
 type sparseDirectory struct {
 	frames      []sparseFrame
 	postings    map[string][]sparseSpan
 	first, last sparseAnchor
+	filtered    bool
 	rawBytes    uint64
 }
 
 func readSparseDirectory(raw []byte, digest v2part.Digest, desc partDescriptor) (sparseDirectory, error) {
 	var d sparseDirectory
 	const header = len(sparseIndexMagic) + sha256.Size
-	if len(raw) < header || string(raw[:len(sparseIndexMagic)]) != sparseIndexMagic ||
-		v2part.Digest(raw[len(sparseIndexMagic):header]) != digest {
+	if len(raw) < header || v2part.Digest(raw[len(sparseIndexMagic):header]) != digest {
+		return d, errSparseIndex
+	}
+	switch string(raw[:len(sparseIndexMagic)]) {
+	case sparseIndexMagic:
+	case sparseFilterMagic:
+		d.filtered = true
+	default:
 		return d, errSparseIndex
 	}
 	in := &sparseDirectoryReader{Reader: bytes.NewReader(raw[header:])}
@@ -117,7 +126,13 @@ func readSparseDirectory(raw []byte, digest v2part.Digest, desc partDescriptor) 
 			previous := d.postings[previousMetric]
 			previous[len(previous)-1].end = a.index
 		}
-		d.postings[metric] = append(d.postings[metric], sparseSpan{sparseAnchor: a, rows: uint32(rows)})
+		span := sparseSpan{sparseAnchor: a, rows: uint32(rows)}
+		if d.filtered {
+			if _, err := io.ReadFull(in, span.filter[:]); err != nil {
+				return d, errSparseIndex
+			}
+		}
+		d.postings[metric] = append(d.postings[metric], span)
 		total, prev, previousMetric = total+rows, a, metric
 	}
 	if total != 0 {
@@ -199,12 +214,17 @@ func deriveSparseDirectory(ctx context.Context, digest v2part.Digest, desc partD
 	var anchor, last sparseAnchor
 	var count, spanRows uint64
 	var metric string
+	var filter spanFilter
 	flush := func() {
 		if spanRows != 0 {
 			spans = binary.AppendUvarint(spans, anchor.index)
 			spans = binary.AppendUvarint(spans, anchor.data)
 			spans = binary.AppendUvarint(spans, spanRows)
 			spans = appendText(spans, metric)
+			if fullFrames {
+				spans = append(spans, filter[:]...)
+				clear(filter[:])
+			}
 			count++
 		}
 	}
@@ -237,12 +257,19 @@ func deriveSparseDirectory(ctx context.Context, digest v2part.Digest, desc partD
 			return builtSparseDirectory{}, errSparseIndex
 		}
 		next := key.Get(prom.NameLabel)
-		if spanRows == 0 || next != metric {
+		if spanRows == 0 || next != metric || fullFrames && last.index/spanFilterBytes != anchor.index/spanFilterBytes {
 			flush()
 			if len(spans)+len(frames) > maxSparseIndexBytes {
 				return builtSparseDirectory{}, errSparseIndex
 			}
 			anchor, metric, spanRows = last, next, 0
+		}
+		if fullFrames {
+			key.Range(func(l labels.Label) {
+				if l.Name != prom.NameLabel {
+					filter.add(spanFilterHash(l.Name, l.Value))
+				}
+			})
 		}
 		spanRows++
 	}
@@ -253,7 +280,11 @@ func deriveSparseDirectory(ctx context.Context, digest v2part.Digest, desc partD
 	if err := p.finish(); err != nil {
 		return builtSparseDirectory{}, err
 	}
-	out := append([]byte(sparseIndexMagic), digest[:]...)
+	magic := sparseIndexMagic
+	if fullFrames {
+		magic = sparseFilterMagic
+	}
+	out := append([]byte(magic), digest[:]...)
 	out = binary.AppendUvarint(out, rawBytes)
 	out = append(out, frames...)
 	out = binary.AppendUvarint(out, last.index)

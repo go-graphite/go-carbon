@@ -100,8 +100,8 @@ func TestS3FrameTableOpenAndSelectParity(t *testing.T) {
 			checkSparseParity(t, r, local, req)
 			req.Matchers = nil
 			checkSparseParity(t, r, local, req)
-			if name == "table" && (fullIndex.Load() == 0 || fullData.Load() != 0) {
-				t.Fatal("matcher fallback should verify and open the full index alone")
+			if name == "table" && (fullIndex.Load() != 0 || fullData.Load() != 0) {
+				t.Fatal("non-exact matchers should still use verified ranges")
 			}
 		})
 	}
@@ -205,5 +205,74 @@ func TestExportS3CanonicalBytesUnchanged(t *testing.T) {
 	}
 	if dataObjects == 0 {
 		t.Fatal("fixture has no canonical objects")
+	}
+}
+
+func TestS3FrameTablePrunesAndCachesMatchingRows(t *testing.T) {
+	series := make([]testSeries, 512)
+	for i := range series {
+		group := "left"
+		if i >= len(series)/2 {
+			group = "right"
+		}
+		series[i] = testSeries{
+			labels: []prom.Label{
+				{Name: prom.NameLabel, Value: "metric"},
+				{Name: "group", Value: group},
+				{Name: "row", Value: fmt.Sprintf("%04d-%s", i, strings.Repeat("x", 384))},
+			},
+			times: [][]int64{{0, 7}},
+		}
+	}
+	inventory := runBatchFixture(t, writeSourceBlock(t, blockBounds{0, 8}, series, nil), len(series), DefaultPartBytes).Inventory
+	fixture := exportS3Fixture(t, inventory)
+	var indexReads atomic.Int64
+	cfg := fixture.endpoint(t, func(_ http.ResponseWriter, _ *http.Request, key string, _ []byte) bool {
+		if strings.Contains(key, "/index/") {
+			indexReads.Add(1)
+		}
+		return false
+	})
+	const budget = 32 << 10
+	r, err := OpenS3Reader(t.Context(), cfg, ReaderOptions{PostingsCacheBytes: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	local := openTestReader(t, inventory, ReaderOptions{})
+	if dir := r.blocks[0].parts[0].sparse.directory; !dir.filtered || len(dir.postings["metric"]) < 2 {
+		t.Fatal("expected more than one authenticated group")
+	}
+	req := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 7,
+		Matchers: []prom.Matcher{{Name: prom.NameLabel, Value: "metric", Type: "="},
+			{Name: "group", Value: "missing", Type: "="}}}
+	checkSparseParity(t, r, local, req)
+	if indexReads.Load() != 0 {
+		t.Fatal("a group that cannot match fetched an index range")
+	}
+	// The label-only and discovery routes reuse the same row postings.
+	req.Matchers[1].Value = "left|right"
+	req.Matchers[1].Type = "=~"
+	req.Matchers = append(req.Matchers, prom.Matcher{Name: "row", Value: series[0].labels[2].Value, Type: "="})
+	checkSparseParity(t, r, local, req)
+	if indexReads.Load() == 0 {
+		t.Fatal("the matching row was not fetched")
+	}
+	beforeFrames := r.indexCache.sparseFrames.snapshot()
+	beforePostings := r.caches.postings.snapshot()
+	req.Matchers[0], req.Matchers[2] = req.Matchers[2], req.Matchers[0]
+	checkSparseParity(t, r, local, req)
+	if got := r.indexCache.sparseFrames.snapshot(); got != beforeFrames {
+		t.Fatalf("warm selector revisited the decoded index frames: %+v → %+v", beforeFrames, got)
+	}
+	if got := r.caches.postings.snapshot(); got.hits <= beforePostings.hits || got.bytes > budget {
+		t.Fatalf("warm sparse postings did not reuse the bounded cache: %+v → %+v", beforePostings, got)
+	}
+	for i := range 64 {
+		req.Matchers[0].Value = series[i].labels[2].Value
+		checkSparseParity(t, r, local, req)
+	}
+	if got := r.caches.postings.snapshot().bytes; got > budget {
+		t.Fatalf("postings retain %d bytes, over budget %d", got, budget)
 	}
 }

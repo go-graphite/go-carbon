@@ -13,8 +13,13 @@ import (
 const cacheEntryOverhead = 320
 
 type postingsKey struct {
-	part     partQueryIndex
+	part     any // partQueryIndex or *sparsePart
 	matchers [sha256.Size]byte
+}
+
+type postingsResult struct {
+	ranges []rowRange
+	view   *sealedPart
 }
 
 type blockKey struct {
@@ -23,7 +28,7 @@ type blockKey struct {
 }
 
 type readCaches struct {
-	postings byteCache[postingsKey, []rowRange]
+	postings byteCache[postingsKey, postingsResult]
 	blocks   byteCache[blockKey, []byte]
 }
 

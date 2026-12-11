@@ -62,6 +62,7 @@ type s3FrameObject struct {
 	size        int64
 	publication v2part.Digest
 	cacheKey    v2part.Digest
+	rangeDigest v2part.Digest // Nonzero for indexes cached as verified coalesced ranges.
 	frame       func(uint64) s3FrameRange
 }
 
@@ -85,7 +86,9 @@ func (o s3FrameObject) readFrames(ctx context.Context, budget s3QueryBudget, ids
 	if len(ids) == 0 {
 		return results
 	}
-	o.readCached(ctx, ids, results)
+	if o.rangeDigest == (v2part.Digest{}) {
+		o.readCached(ctx, ids, results)
+	}
 	misses := make([]int, 0, len(ids))
 	for i, result := range results {
 		if result.data == nil && result.err == nil {
@@ -203,25 +206,54 @@ func (f s3FrameRange) readCached(entry *s3CacheFile, offset int64) []byte {
 func (o s3FrameObject) readRange(ctx context.Context, budget s3QueryBudget, ids []uint64, request []int, results []s3FrameResult) error {
 	firstID, lastID := ids[request[0]], ids[request[len(request)-1]]
 	start, end := o.frame(firstID).offset, o.frame(lastID).end
-	raw, err := o.fetchRange(ctx, budget, start, end-start)
-	if err != nil {
-		return err
+	c := o.source.cache
+	grouped := c != nil && o.rangeDigest != (v2part.Digest{})
+	var key v2part.Digest
+	var raw []byte
+	if grouped {
+		key = s3CacheDigest(o.source, o.publication, o.key, o.rangeDigest, start, end-start)
+		entry, err := c.open(key)
+		if err != nil {
+			return err
+		}
+		if entry != nil {
+			raw = make([]byte, end-start)
+			_, err := entry.file.ReadAt(raw, 0)
+			ok, err := entry.release(err == nil)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				raw = nil
+			}
+		}
 	}
 	payload := func(f s3FrameRange) []byte {
 		return raw[f.offset-start : f.end-start : f.end-start]
 	}
-	// Authenticate the whole span, including intervening compressed frames
-	// that this query did not select. Only verified wanted frames are cached.
-	for id := firstID; id <= lastID; id++ {
-		f := o.frame(id)
-		if !f.verifies(payload(f)) {
-			return fmt.Errorf("%w: frame digest mismatch for %q at offset %d", ErrS3Corrupt, o.key, f.offset)
+	if raw == nil {
+		var err error
+		raw, err = o.fetchRange(ctx, budget, start, end-start)
+		if err != nil {
+			return err
+		}
+		// Authenticate the whole span before the cache can issue a receipt.
+		for id := firstID; id <= lastID; id++ {
+			f := o.frame(id)
+			if !f.verifies(payload(f)) {
+				return fmt.Errorf("%w: frame digest mismatch for %q at offset %d", ErrS3Corrupt, o.key, f.offset)
+			}
+		}
+		if grouped {
+			if err := c.saveRange(ctx, key, raw); err != nil {
+				return err
+			}
 		}
 	}
 	for _, i := range request {
 		f := o.frame(ids[i])
 		data := payload(f)
-		if c := o.source.cache; c != nil {
+		if c != nil && !grouped {
 			if err := c.saveRange(ctx, o.rangeCacheKey(f), data); err != nil {
 				results[i].err = err
 				continue

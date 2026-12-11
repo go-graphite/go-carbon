@@ -17,6 +17,7 @@ type localIndexCache struct {
 	useImported      bool
 	sparseCutoff     time.Time
 	sparseFrames     *byteCache[blockKey, []byte]
+	sparsePostings   *byteCache[postingsKey, postingsResult]
 	rowReadBytes     int
 	residentLabels   *labelResidency
 }

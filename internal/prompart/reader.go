@@ -105,7 +105,7 @@ func newReader(options ReaderOptions) *Reader {
 	reader.workers.max = options.SelectWorkers
 	if options.PostingsCacheBytes > 0 || options.BlocksCacheBytes > 0 {
 		reader.caches = &readCaches{
-			postings: byteCache[postingsKey, []rowRange]{budget: options.PostingsCacheBytes},
+			postings: byteCache[postingsKey, postingsResult]{budget: options.PostingsCacheBytes},
 			blocks:   byteCache[blockKey, []byte]{budget: options.BlocksCacheBytes},
 		}
 	}
