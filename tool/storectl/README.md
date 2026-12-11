@@ -1340,6 +1340,58 @@ inspects archive anchors through buckyd. Applying requires `-apply -plan PLAN
 `storectl inventory sealed -sst-dir SNAPSHOT -out inventory.json` inspects
 immutable SST classes and ordinary eligibility; see [limits and interpretation](../../internal/sealedinventory/README.md).
 
+## Offline part identities and digests
+
+```sh
+storectl inventory parts -dir ./snapshot/parts
+storectl inventory parts -dir ./legacy-ssts -allow-legacy
+storectl inventory parts -format prom-import -dir ./imported-block
+```
+
+Run against a stable offline copy. The command opens files read-only, writes
+one JSON object to stdout, and exits nonzero after reporting any inventory
+issue. It opens only the directory and its files. `-dir` and `-format`
+errors are command usage errors.
+
+The default `gcp3` format pairs `NAME.sst` with `NAME.sst.descriptor` in a
+single directory. It supports canonical GCP3 descriptor schemas 1 and 2,
+including group-wide schema-2 SSTs. The verifier checks the SST size and
+SHA-256, first and last encoded keys, and table record count. The complete
+identity is the group, virtual shard, signed time partition and 16-byte part
+ID. A virtual shard of `65535` represents a group-wide part. The directory
+scan can detect a missing member of a pair. It needs an independent inventory
+to establish whether an entire pair is absent.
+
+`-allow-legacy` accepts a single-scope GCP3 SST with no sidecar. It scans its
+keys for scope and order and reports its computed SHA-256. An operator needs
+an independent fingerprint to verify those bytes and a sidecar to recover
+provenance. `prom-import` audits the active parts in one committed `block.json`
+directory using its manifest-bound descriptors and their `data.part` and
+`index.bin` fingerprints. Parts outside the manifest and optional index images
+are outside this audit.
+
+### JSON version 1
+
+| Field | Type and meaning |
+| --- | --- |
+| `version`, `format` | Integer `1` and string `gcp3` or `prom-import`. |
+| `bytes` | Total bytes of the files listed in `parts[].files`. |
+| `parts` | Array, in filename order for GCP3 or postings-span order for a Prometheus import. |
+| `parts[].name`, `identity` | Relative part name and an object with `group`, `id` (32 lowercase hex digits), and GCP3 `vshard` and `partition` integers. `identity` is `null` when unavailable. |
+| `parts[].provenance` | Producer `incarnation` (32 lowercase hex digits), `stream`, inclusive `minOrder` and `maxOrder`, and optional nonzero `sequence`. `null` when unavailable. |
+| `parts[].encoding`, `tableFormat` | Descriptor value encoding and the SST container format, when available. |
+| `parts[].descriptorDigest` | When available, 64 lowercase hex digits. GCP3 uses SHA-256 of `go-carbon-v2part-descriptor-v1` followed by a zero byte and the canonical descriptor. `prom-import` uses the raw descriptor hash from `block.json`. |
+| `parts[].digestStatus` | `verified` when declared checks passed, `computed` for a legacy SST without an expected digest, `mismatch` when size or hash differs, or `unavailable` when verification could not complete. |
+| `parts[].files` | Array of observed fingerprints with part-relative `name`, integer `bytes` and 64 lowercase hex digits in `sha256`. |
+| `issues` | Array with stable `code`, human-readable `message` and, where applicable, the relative part `name`. For `duplicate_part`, `other` is the first part with that identity. |
+
+Issue codes are `missing_part`, `missing_descriptor`, `invalid_descriptor`,
+`invalid_part`, `duplicate_part`, `digest_mismatch`, `empty_inventory`,
+`invalid_inventory` and `inventory_unavailable`. The report records producer
+provenance as stored. Its integrity checks cover physical files and SST key
+boundaries. Use an independent source to establish authenticity, logical
+sample coverage, or the completeness of a snapshot.
+
 `storectl maintain fold-ooo -secret-file /path/to/secret -dry-run` inspects
 sidecars through authenticated buckyd maintenance. Omit `-dry-run` and supply
 `-checkpoint cursor.json` to fold with resumable progress. See [sidecar maintenance](../../doc/store-ooo-fold.md).

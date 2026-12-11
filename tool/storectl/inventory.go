@@ -1,22 +1,27 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/go-graphite/go-carbon/internal/inputlog/inventory"
 	"github.com/go-graphite/go-carbon/internal/sealedinventory"
 )
 
 func inventoryMain(args []string) error {
-	if len(args) < 1 {
-		return errors.New("usage: storectl inventory inputlog|sealed [flags]")
+	if len(args) == 0 {
+		return errors.New("usage: storectl inventory inputlog|sealed|parts [flags]")
 	}
-	if args[0] == "sealed" {
+	switch args[0] {
+	case "inputlog":
+		return inventory.Main(args[1:])
+	case "sealed":
 		return sealedinventory.Main(args[1:])
+	case "parts":
+		return inventoryParts(context.Background(), args[1:], os.Stdout)
+	default:
+		return fmt.Errorf("unknown inventory action %q; use inputlog, sealed or parts", args[0])
 	}
-	if args[0] != "inputlog" {
-		return fmt.Errorf("unknown inventory action %q; use inputlog or sealed", args[0])
-	}
-	return inventory.Main(args[1:])
 }
