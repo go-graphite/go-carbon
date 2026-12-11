@@ -64,6 +64,7 @@ func (listener *CarbonserverListener) hasPromSource() bool {
 
 type promReadSource interface {
 	SelectWithLimits(context.Context, prom.SelectRequest, promwire.QueryLimits) ([]prom.SelectSeries, error)
+	SelectWithChunkBytes(context.Context, prom.SelectRequest, promwire.QueryLimits, int64) ([]prom.SelectSeries, int64, error)
 	SelectPackedWithLimits(context.Context, prom.SelectRequest, promwire.QueryLimits) ([]prom.SelectSeries, error)
 	DiscoverLabels(context.Context, prom.SelectRequest, promwire.QueryLimits) ([]string, error)
 	CardinalityLabels(context.Context, prom.SelectRequest, int64) ([]labels.Labels, error)
@@ -141,6 +142,14 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	var values []string
 	var version byte
 	var cacheVersion string
+	var maxChunkBytes, chunkBytes int64
+	if values := r.Header.Values(prom.SelectChunkBytesHeader); len(values) != 0 {
+		maxChunkBytes, err = strconv.ParseInt(values[0], 10, 64)
+		if len(values) != 1 || err != nil || maxChunkBytes <= 0 || !isSelect || req.LabelsOnly || req.Mode != 0 || aggregateMode != "" {
+			http.Error(w, "invalid source chunk byte limit", http.StatusBadRequest)
+			return
+		}
+	}
 	limits := listener.promQueryLimits.ForTenant(req.Tenant)
 	source := listener.promSource(req.Tenant)
 	if isSelect {
@@ -155,6 +164,8 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		demand := imported && !xor && !req.LabelsOnly && req.Mode == 0 && limits == (promwire.QueryLimits{})
 		joinHint := req.JoinPeer || len(req.JoinKeys) != 0
 		switch {
+		case maxChunkBytes > 0:
+			series, chunkBytes, err = source.SelectWithChunkBytes(ctx, req, limits, maxChunkBytes)
 		case !xor && listener.promRangeKey != nil && limits == (promwire.QueryLimits{}) &&
 			aggregateMode == prom.SelectRangePushdownMode &&
 			(imported || req.Aggregate.Op == prom.AggregateNone) && prom.CanPushSelectRange(req):
@@ -212,6 +223,9 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		return
 	}
 	w.Header().Set("Content-Type", promwire.SelectContentType)
+	if maxChunkBytes > 0 {
+		w.Header().Set(prom.SelectChunkBytesHeader, strconv.FormatInt(chunkBytes, 10))
+	}
 	if cacheVersion != "" {
 		w.Header().Set(promCacheVersionHeader, cacheVersion)
 	}

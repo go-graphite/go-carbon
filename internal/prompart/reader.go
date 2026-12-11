@@ -426,27 +426,35 @@ func (r *Reader) Select(ctx context.Context, req prom.SelectRequest) ([]prom.Sel
 
 // SelectWithLimits applies request-local tenant bounds before publishing any result.
 func (r *Reader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]prom.SelectSeries, error) {
-	return r.selectWithLimits(ctx, req, limits, false)
+	rows, _, err := r.selectWithLimits(ctx, req, limits, false, 0)
+	return rows, err
 }
 
 // SelectPackedWithLimits uses the same query and merge as SelectWithLimits,
 // returning response-owned columns for eligible float rows.
 func (r *Reader) SelectPackedWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]prom.SelectSeries, error) {
-	return r.selectWithLimits(ctx, req, limits, true)
+	rows, _, err := r.selectWithLimits(ctx, req, limits, true, 0)
+	return rows, err
 }
 
-func (r *Reader) selectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, packFloats bool) ([]prom.SelectSeries, error) {
+// SelectWithChunkBytes caps and reports the original chunk bytes for one select.
+func (r *Reader) SelectWithChunkBytes(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, cap int64) ([]prom.SelectSeries, int64, error) {
+	return r.selectWithLimits(ctx, req, limits, false, cap)
+}
+
+func (r *Reader) selectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, packFloats bool, maxChunkBytes int64) ([]prom.SelectSeries, int64, error) {
 	var result []prom.SelectSeries
-	err := r.visitSelect(ctx, req, limits, func(sets []storage.SeriesSet, plan selectPlan, windows *publicprom.ReadWindows) error {
+	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
+	err := r.visitSelect(ctx, req, &accounting, func(sets []storage.SeriesSet, plan selectPlan, windows *publicprom.ReadWindows) error {
 		var err error
 		result, err = collectSelectRows(ctx, sets, plan.labelsOnly, packFloats, windows)
 		return err
 	})
-	return result, err
+	return result, accounting.chunkBytes, err
 }
 
 // Keep the ordinary Select snapshot and merge order for negotiated readers.
-func (r *Reader) visitSelect(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, visit func([]storage.SeriesSet, selectPlan, *publicprom.ReadWindows) error) error {
+func (r *Reader) visitSelect(ctx context.Context, req prom.SelectRequest, accounting *queryAccounting, visit func([]storage.SeriesSet, selectPlan, *publicprom.ReadWindows) error) error {
 	blocks, plan, err := r.pinSelect(ctx, req)
 	if err != nil {
 		return err
@@ -455,12 +463,11 @@ func (r *Reader) visitSelect(ctx context.Context, req prom.SelectRequest, limits
 
 	windows := selectReadWindows(req)
 	// Limited queries account for the full fetch and clip the merged rows.
-	if limits == (prom.QueryLimits{}) {
+	if accounting.limits == (prom.QueryLimits{}) && accounting.maxChunkBytes == 0 {
 		plan.windows = windows
 		windows = nil
 	}
 
-	accounting := queryAccounting{limits: limits}
 	if req.LabelsOnly {
 		// Series discovery accounts for matching series without reading samples.
 		accounting.limits.MaxFetchedChunks = 0
@@ -475,7 +482,7 @@ func (r *Reader) visitSelect(ctx context.Context, req prom.SelectRequest, limits
 		if !plan.matchesBlock(b) {
 			continue
 		}
-		rows, err := r.selectBlock(ctx, b.parts, plan, &accounting)
+		rows, err := r.selectBlock(ctx, b.parts, plan, accounting)
 		if err != nil {
 			return err
 		}

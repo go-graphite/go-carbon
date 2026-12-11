@@ -68,6 +68,15 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 				return err
 			}
 		}
+		if accounting.maxChunkBytes > 0 {
+			for _, chunk := range sealed.chunks {
+				if plan.window.includes(chunk.Meta, sealed.deleted) {
+					if err := accounting.addChunkBytes(chunk.Meta); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		points, err := decoder.decode(ctx, sealed)
 		if err != nil {
 			return err

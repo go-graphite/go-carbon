@@ -68,3 +68,37 @@ func TestSelectQueryLimits(t *testing.T) {
 		}
 	})
 }
+
+func TestSelectSourceChunkByteLimit(t *testing.T) {
+	reader, _ := discoveryFixture(t)
+	req := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 14,
+		Matchers: []prom.Matcher{{Name: prom.NameLabel, Value: "temperature", Type: "="}}}
+	rows, limit, err := reader.SelectWithChunkBytes(t.Context(), req, prom.QueryLimits{}, 1<<20)
+	if err != nil || len(rows) != 3 || limit <= 1 {
+		t.Fatalf("Select returned %d rows, %d source bytes, error %v", len(rows), limit, err)
+	}
+
+	for _, cap := range []int64{limit - 1, limit, limit + 1} {
+		got, count, err := reader.SelectWithChunkBytes(t.Context(), req, prom.QueryLimits{}, cap)
+		if cap < limit {
+			var limitErr *prom.QueryLimitError
+			if got != nil || !errors.As(err, &limitErr) || limitErr.Reason != prom.FetchedChunkBytesLimit || limitErr.Limit != cap {
+				t.Fatalf("cap %d: Select returned %v, %v", cap, got, err)
+			}
+			continue
+		}
+		if err != nil || count != limit {
+			t.Fatalf("cap %d: Select returned %d source bytes, error %v", cap, count, err)
+		}
+		var expected, actual bytes.Buffer
+		if err := prom.WriteSelectResponse(t.Context(), &expected, rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := prom.WriteSelectResponse(t.Context(), &actual, got); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(expected.Bytes(), actual.Bytes()) {
+			t.Fatal("accounting changed an accepted select")
+		}
+	}
+}

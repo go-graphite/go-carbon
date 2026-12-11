@@ -116,8 +116,9 @@ type SelectSampleBlock struct {
 const (
 	SelectPath                     = "/prom/v1/select"
 	SelectCapabilitiesPath         = SelectPath + "/capabilities"
-	SelectChunksHeader             = "X-Prom-Select-Chunks"     // "xor" accepts v5 float chunks.
-	SelectHistogramsHeader         = "X-Prom-Select-Histograms" // "1" accepts v3 native histograms.
+	SelectChunkBytesHeader         = "X-Prom-Select-Chunk-Bytes" // positive request cap and response count
+	SelectChunksHeader             = "X-Prom-Select-Chunks"      // "xor" accepts v5 float chunks.
+	SelectHistogramsHeader         = "X-Prom-Select-Histograms"  // "1" accepts v3 native histograms.
 	SelectAggregateHeader          = "X-Prom-Select-Aggregate"
 	SelectAggregateCountsHeader    = "X-Prom-Select-Aggregate-Counts"
 	SelectAggregateMode            = "2"
