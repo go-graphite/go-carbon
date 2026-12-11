@@ -2,6 +2,8 @@ package carbonserver
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 
@@ -29,13 +31,19 @@ func (listener *CarbonserverListener) SelectCapabilities() prom.SelectCapabiliti
 	if !listener.hasPromSource() {
 		return prom.SelectCapabilities{}
 	}
-	return prom.SelectCapabilities{
+	caps := prom.SelectCapabilities{
 		InProcess:        true,
 		PackedFloats:     true,
 		NativeHistograms: true,
 		XORChunks:        true,
 		Zstd:             true,
+		ReadWindows:      true,
 	}
+	if listener.promRangeKey != nil {
+		caps.RangePushdown = true
+		caps.RangePublicKey = hex.EncodeToString(listener.promRangeKey.Public().(ed25519.PublicKey))
+	}
+	return caps
 }
 
 func (listener *CarbonserverListener) promSelectCapabilitiesHandler(w http.ResponseWriter, _ *http.Request) {

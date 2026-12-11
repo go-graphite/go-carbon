@@ -2,9 +2,11 @@ package carbonserver
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/prometheus/common/model"
 
@@ -24,6 +26,7 @@ const (
 // Listen. The listener owns the reader and closes it after draining requests.
 func (listener *CarbonserverListener) SetPromParts(reader *prompart.Reader) {
 	listener.promParts = reader
+	listener.updatePromRangeKey()
 }
 
 // SetPromQueryLimits binds the limit policy before the listener starts.
@@ -35,6 +38,18 @@ func (listener *CarbonserverListener) SetPromQueryLimits(policy promwire.QueryLi
 // it before Listen. The listener closes the history after draining queries.
 func (listener *CarbonserverListener) SetPromHistory(history *prompart.HistoryReader) {
 	listener.promHistory = history
+	listener.updatePromRangeKey()
+}
+
+func (listener *CarbonserverListener) updatePromRangeKey() {
+	if !listener.hasPromSource() {
+		listener.promRangeKey = nil
+	} else if listener.promRangeKey == nil {
+		_, key, err := ed25519.GenerateKey(nil)
+		if err == nil {
+			listener.promRangeKey = key
+		}
+	}
 }
 
 func (listener *CarbonserverListener) hasPromSource() bool {
@@ -90,6 +105,11 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		return
 	}
 
+	if req.Mode != 0 && !isSelect {
+		http.Error(w, "window selection requires the sample route", http.StatusBadRequest)
+		return
+	}
+
 	ctx := r.Context()
 	if listener.requestTimeout > 0 {
 		var cancel context.CancelFunc
@@ -102,13 +122,18 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		local = nil
 	}
 	var series []prom.SelectSeries
+	var rangeResult *prom.RangeResult
 	var values []string
 	var version byte
 	limits := listener.promQueryLimits.ForTenant(req.Tenant)
 	source := listener.promSource(req.Tenant)
 	if isSelect {
 		xor := r.Header.Get(prom.SelectChunksHeader) == "xor"
-		if local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed" {
+		pack := local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed"
+		if !xor && listener.promRangeKey != nil && limits == (promwire.QueryLimits{}) &&
+			r.Header.Get(prom.SelectAggregateHeader) == prom.SelectRangePushdownMode && prom.CanPushSelectRange(req) {
+			series, rangeResult, err = listener.selectPromRange(ctx, source, req)
+		} else if pack {
 			series, err = source.SelectPackedWithLimits(ctx, req, limits)
 		} else {
 			series, err = source.SelectWithLimits(ctx, req, limits)
@@ -145,8 +170,13 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		return
 	}
 	w.Header().Set("Content-Type", promwire.SelectContentType)
+	if rangeResult != nil {
+		w.Header().Set(prom.SelectAggregateHeader, prom.SelectRangePushdownMode)
+		w.Header().Set(prom.SelectAggregateCountsHeader, strconv.FormatInt(rangeResult.Series, 10)+" "+strconv.FormatInt(rangeResult.Samples, 10))
+		w.Header().Set(prom.SelectRangeSignatureHeader, rangeResult.Signature)
+	}
 	if local != nil {
-		local.response = &prom.SelectResponse{Series: series}
+		local.response = &prom.SelectResponse{Series: series, Range: rangeResult}
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -182,4 +212,21 @@ func preparePromSelect(ctx context.Context, rows []prom.SelectSeries, xor, histo
 	}
 	version, err := promwire.ValidateSelectEncoding(ctx, rows, histograms)
 	return rows, version, err
+}
+
+// The source counts and the caller's fallback both use the same raw fetch.
+// A declined operation returns those rows through the ordinary sample codec.
+func (listener *CarbonserverListener) selectPromRange(ctx context.Context, source promReadSource, req prom.SelectRequest) ([]prom.SelectSeries, *prom.RangeResult, error) {
+	raw := req
+	raw.Mode = 0
+	series, err := source.SelectWithLimits(ctx, raw, promwire.QueryLimits{})
+	if err != nil {
+		return nil, nil, err
+	}
+	out, result, err := prom.EvaluateSelectRange(ctx, req, series)
+	if result == nil {
+		return series, nil, err
+	}
+	result.Signature, err = prom.SignSelectRangeResult(ctx, req, out, *result, listener.promRangeKey)
+	return out, result, err
 }

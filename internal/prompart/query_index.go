@@ -10,12 +10,14 @@ import (
 	"strings"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
 type selectPlan struct {
 	tenant     string
 	window     sourceWindow
+	windows    *publicprom.ReadWindows
 	matchers   []*labels.Matcher
 	labelsOnly bool
 	fastRows   bool

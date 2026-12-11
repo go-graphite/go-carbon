@@ -17,9 +17,9 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 	var chunkPlan *sourceChunkPlan
 	if caches != nil {
 		data.cache = &caches.blocks
-		if !plan.labelsOnly {
-			chunkPlan = &sourceChunkPlan{window: plan.window}
-		}
+	}
+	if !plan.labelsOnly && (caches != nil || plan.windows != nil) {
+		chunkPlan = &sourceChunkPlan{window: plan.window, windows: plan.windows}
 	}
 	defer data.close()
 	var runData bytes.Buffer
@@ -75,6 +75,9 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 			return err
 		}
 		points = plan.window.samples(points)
+		if plan.windows != nil {
+			points = clipReadWindows(points, *plan.windows)
+		}
 		if err := accounting.addSamples(int64(len(points))); err != nil {
 			return err
 		}

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
+	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -49,5 +50,31 @@ func TestSelectV1Wire(t *testing.T) {
 	rows[0].Samples[1].Histogram = new(histogramwire.Histogram)
 	if err := ValidateSelectResponse(t.Context(), rows); !errors.Is(err, ErrUnsupportedValue) {
 		t.Fatalf("validation with native histogram = %v", err)
+	}
+}
+
+func TestSelectRequestWindowVersion(t *testing.T) {
+	want := SelectRequest{
+		Tenant: "demo", Start: -900, End: 315, Mode: publicprom.SelectWindow,
+		EvalStart: -200, EvalEnd: 310, Range: 301, Step: 37, Func: "count_over_time",
+		Matchers: []Matcher{{Name: NameLabel, Value: "demo_temperature_celsius", Type: "="}},
+	}
+	body := publicprom.EncodeSelectRequest(want)
+	if got, err := DecodeSelectRequest(body); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("window request = %+v, %v, want %+v", got, err, want)
+	}
+	historical := append(bytes.Clone(body), 48, 0)
+	if got, err := DecodeSelectRequest(historical); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("zero reserved limit: %+v, %v", got, err)
+	}
+	legacy := bytes.Clone(body)
+	legacy[1] = 1
+	invalidBounds := want
+	invalidBounds.EvalEnd = want.End + 1
+	for _, bad := range [][]byte{legacy, {8, 4}, publicprom.EncodeSelectRequest(invalidBounds),
+		append(bytes.Clone(body), 48, 1), {8, 1, 90, 0}} {
+		if _, err := DecodeSelectRequest(bad); err == nil {
+			t.Errorf("accepted invalid request %x", bad)
+		}
 	}
 }

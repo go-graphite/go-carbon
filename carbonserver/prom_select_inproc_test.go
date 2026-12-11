@@ -40,12 +40,17 @@ func selectMust(t *testing.T, err error) {
 
 func newSelectFixture(t *testing.T) (*CarbonserverListener, []prom.SelectSample, []prom.SelectSample) {
 	t.Helper()
-	listener, scalars, histograms, _ := newSelectFixtureSources(t)
+	return newSelectFixtureWithLimits(t, promwire.QueryLimits{MaxSamples: 4})
+}
+
+func newSelectFixtureWithLimits(t *testing.T, limits promwire.QueryLimits) (*CarbonserverListener, []prom.SelectSample, []prom.SelectSample) {
+	t.Helper()
+	listener, scalars, histograms, _ := newSelectFixtureSources(t, limits)
 	selectMust(t, listener.Listen("127.0.0.1:0"))
 	return listener, scalars, histograms
 }
 
-func newSelectFixtureSources(t *testing.T) (*CarbonserverListener, []prom.SelectSample, []prom.SelectSample, string) {
+func newSelectFixtureBlock(t *testing.T) (string, []prom.SelectSample, []prom.SelectSample) {
 	t.Helper()
 	const id = "00000000000000000000000002"
 	source := filepath.Join(t.TempDir(), id)
@@ -111,9 +116,14 @@ func newSelectFixtureSources(t *testing.T) (*CarbonserverListener, []prom.Select
 	selectMust(t, iw.AddSeries(storage.SeriesRef(2), selectFixtureLabels("demo_scalar"), floatMeta...))
 	selectMust(t, iw.Close())
 	selectMust(t, cw.Close())
+	return source, scalars, histograms
+}
 
+func newSelectFixtureSources(t *testing.T, limits promwire.QueryLimits) (*CarbonserverListener, []prom.SelectSample, []prom.SelectSample, string) {
+	t.Helper()
+	source, scalars, histograms := newSelectFixtureBlock(t)
 	root := t.TempDir()
-	_, err = prompart.ImportBatch(t.Context(), prompart.BatchImportOptions{
+	_, err := prompart.ImportBatch(t.Context(), prompart.BatchImportOptions{
 		Source: source, Tenant: selectFixtureTenant, Root: root,
 		BatchSeries: 1, PartBytes: prompart.DefaultPartBytes, PrepareIndexImages: true,
 	})
@@ -125,7 +135,7 @@ func newSelectFixtureSources(t *testing.T) (*CarbonserverListener, []prom.Select
 	listener := NewCarbonserverListener(nil)
 	listener.SetPromParts(reader)
 	t.Cleanup(func() { selectMust(t, listener.Stop()) })
-	policy, err := promwire.LoadQueryLimitPolicy(promwire.QueryLimits{MaxSamples: 4}, "")
+	policy, err := promwire.LoadQueryLimitPolicy(limits, "")
 	selectMust(t, err)
 	listener.SetPromQueryLimits(policy)
 	return listener, scalars, histograms, filepath.Dir(source)

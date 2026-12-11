@@ -18,6 +18,7 @@ package carbonserver
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -321,6 +322,7 @@ type CarbonserverListener struct {
 	grpcListener      *net.TCPListener
 	promParts         *prompart.Reader
 	promHistory       *prompart.HistoryReader
+	promRangeKey      ed25519.PrivateKey
 	promQueryLimits   promwire.QueryLimitPolicy
 	promCloseErr      error
 	httpServer        *http.Server

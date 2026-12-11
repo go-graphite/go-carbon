@@ -94,7 +94,8 @@ func (r *HistoryReader) selectWithLimits(ctx context.Context, req prom.SelectReq
 		}
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
-	return collectSelectRows(ctx, sets, plan.labelsOnly, packFloats)
+	// Apply the requested windows after full-fetch accounting and merging.
+	return collectSelectRows(ctx, sets, plan.labelsOnly, packFloats, selectReadWindows(req))
 }
 
 func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {

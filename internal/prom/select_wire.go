@@ -7,6 +7,8 @@ import (
 	"io"
 	"math"
 
+	publicprom "github.com/go-graphite/go-carbon/prom"
+
 	"github.com/prometheus/prometheus/model/labels"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -27,8 +29,25 @@ var (
 	ErrSelectFrameSize  = errors.New("select series frame too large")
 )
 
-// DecodeSelectRequest accepts the scalar v1 request used by CarbonAPI.
+// DecodeSelectRequest accepts the scalar v1 request and negotiated v4 windows.
 func DecodeSelectRequest(b []byte) (SelectRequest, error) {
+	req, err := decodeSelectRequest(b, false)
+	if err == nil {
+		return req, nil
+	}
+	var version uint64
+	if walkSelectWire(b, func(n protowire.Number, typ protowire.Type, _ []byte, v uint64) error {
+		if n == 1 && typ == protowire.VarintType {
+			version = v
+		}
+		return nil
+	}) == nil && version == publicprom.SelectWindowVersion {
+		return decodeSelectRequest(b, true)
+	}
+	return SelectRequest{}, err
+}
+
+func decodeSelectRequest(b []byte, windows bool) (SelectRequest, error) {
 	var req SelectRequest
 	var version uint64
 	err := walkSelectWire(b, func(n protowire.Number, typ protowire.Type, data []byte, v uint64) error {
@@ -83,12 +102,43 @@ func DecodeSelectRequest(b []byte) (SelectRequest, error) {
 				return err
 			}
 			req.Matchers = append(req.Matchers, matcher)
+		case 6, 9, 10, 12, 13, 14, 15:
+			if !windows {
+				return errors.New("unsupported select request field")
+			}
+			if typ != protowire.VarintType {
+				return errSelectType
+			}
+			switch n {
+			case 6:
+				// The range request format reserves this field for discovery limits.
+				if v != 0 {
+					return errors.New("unsupported select limit")
+				}
+			case 9:
+				req.Step = int64(v)
+			case 10:
+				req.Range = int64(v)
+			case 12:
+				req.Lookback = int64(v)
+			case 13:
+				if v > math.MaxUint32 {
+					return errors.New("invalid select window mode")
+				}
+				req.Mode = uint32(v)
+			case 14:
+				req.EvalStart = int64(v)
+			case 15:
+				req.EvalEnd = int64(v)
+			}
 		case 8, 11:
 			if typ != protowire.BytesType {
 				return errSelectType
 			}
 			if n == 8 {
 				req.Label = string(data)
+			} else if windows {
+				req.Func = string(data)
 			} else if string(data) != "series" {
 				return errors.New("unsupported select function")
 			}
@@ -100,7 +150,16 @@ func DecodeSelectRequest(b []byte) (SelectRequest, error) {
 	if err != nil {
 		return SelectRequest{}, err
 	}
-	if version != selectVersion {
+	if windows {
+		if version != publicprom.SelectWindowVersion {
+			return SelectRequest{}, errors.New("unsupported select version")
+		}
+		check := req
+		check.Func = ""
+		if _, ok := check.ReadWindows(); !ok || req.LabelsOnly || req.Label != "" {
+			return SelectRequest{}, errors.New("invalid sample window selection")
+		}
+	} else if version != selectVersion {
 		return SelectRequest{}, errors.New("unsupported select version")
 	}
 	return req, nil
