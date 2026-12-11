@@ -122,11 +122,12 @@ func (r *Reader) selectBlock(ctx context.Context, parts []sealedPart, plan selec
 }
 
 func (r *Reader) selectPart(ctx context.Context, part *sealedPart, plan selectPlan, accounting *queryAccounting, builder *labels.ScratchBuilder, rows []storage.Series) ([]storage.Series, error) {
-	part, err := part.queryPart(ctx, plan)
-	if err != nil {
-		return nil, err
-	}
-	return part.selectRows(ctx, plan, r.caches, accounting, builder, rows)
+	err := part.visitQueryParts(ctx, plan, func(view *sealedPart) error {
+		var err error
+		rows, err = view.selectRows(ctx, plan, r.caches, accounting, builder, rows)
+		return err
+	})
+	return rows, err
 }
 
 func hasParallelSelectWork(parts []sealedPart, plan selectPlan) bool {

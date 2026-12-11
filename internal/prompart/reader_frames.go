@@ -188,7 +188,7 @@ func (c *partFrameCursor) loadFrame(frame uint64) error {
 	var input io.Reader = &c.section
 	if remote := c.part.s3Data; remote != nil {
 		if !prefetched {
-			if c.s3Reads != nil {
+			if c.s3Reads != nil || c.part.desc.FrameTable != nil {
 				object := remote.frameObject(c.part.frames)
 				result = object.readFrames(c.ctx, c.s3Reads, []uint64{frame})[0]
 				if result.err != nil {

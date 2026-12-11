@@ -257,3 +257,61 @@ func TestS3CachePathAndExclusiveOwner(t *testing.T) {
 		t.Fatalf("second reader acquired cache directory: %v", err)
 	}
 }
+
+func TestS3FrameTableCacheRestartAndRepair(t *testing.T) {
+	inventory := runBatchFixture(t, frameSpanningSource(t), 1, DefaultPartBytes).Inventory
+	f := exportS3Fixture(t, inventory)
+	var gets atomic.Int64
+	cfg := f.endpoint(t, func(http.ResponseWriter, *http.Request, string, []byte) bool {
+		gets.Add(1)
+		return false
+	})
+	cfg.CachePath, cfg.CacheBytes, cfg.QueryReadWorkers = t.TempDir(), 8<<20, 2
+	local := openTestReader(t, inventory, ReaderOptions{})
+	req := prom.SelectRequest{Tenant: testTenant, Start: 11, End: 5888,
+		Matchers: []prom.Matcher{{Name: prom.NameLabel, Value: "beta", Type: "="}}}
+	reopen := func() (*Reader, int64) {
+		t.Helper()
+		gets.Store(0)
+		r, err := OpenS3Reader(t.Context(), cfg, ReaderOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = r.Close() })
+		return r, gets.Load()
+	}
+	first, count := reopen()
+	if count != int64(1+2*len(first.blocks[0].parts)) {
+		t.Fatalf("initial open read %d objects", count)
+	}
+	checkSparseParity(t, first, local, req)
+	if gets.Load() <= count {
+		t.Fatal("first select never fetched a range")
+	}
+	source := first.blocks[0].parts[0].s3Data.source
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	second, count := reopen()
+	checkSparseParity(t, second, local, req)
+	if count != 0 || gets.Load() != 0 || second.S3StartupBytesHashed() != 0 {
+		t.Fatalf("restart missed verified metadata or ranges, got %d open GETs and %d total GETs", count, gets.Load())
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	key := f.keys[s3FrameTableName]
+	digest := sha256.Sum256(f.objects[key])
+	cacheKey := s3CacheDigest(source, sha256.Sum256(f.objects[f.keys[manifestName]]), key, digest, 0, 0)
+	diskPath := filepath.Join(cfg.CachePath, s3CacheObjects, hex.EncodeToString(cacheKey[:]))
+	if err := os.Truncate(diskPath, 1); err != nil {
+		t.Fatal(err)
+	}
+	repaired, count := reopen()
+	checkSparseParity(t, repaired, local, req)
+	if count != 1 || gets.Load() != 1 || repaired.S3StartupBytesHashed() != uint64(len(f.objects[key])) {
+		t.Fatalf("restart failed to repair only the damaged table, got %d open GETs and %d total GETs", count, gets.Load())
+	}
+}

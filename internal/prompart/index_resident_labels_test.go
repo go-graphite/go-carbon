@@ -3,6 +3,7 @@
 package prompart
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -188,6 +189,47 @@ func TestSparseIndexCompactLabelScratchOwnership(t *testing.T) {
 		}
 		if err := scratch.read(bytes.NewReader(key)); err == nil {
 			t.Fatal("compact reader accepted invalid input")
+		}
+	}
+}
+
+func TestSparseIndexBufferedLabelKeys(t *testing.T) {
+	var scratch sourceRowKeyScratch
+	builder := labels.NewScratchBuilder(2)
+	for _, size := range []int{8, 320, 5000} {
+		first := []prom.Label{{Name: "metric", Value: "réseau"}, {Name: "pod", Value: strings.Repeat("x", size)}}
+		second := []prom.Label{{Name: "metric", Value: "other"}, {Name: "pod", Value: strings.Repeat("y", size)}}
+		data := appendSourceRowKey(appendSourceRowKey(nil, first), second)
+		local := bytes.NewReader(data)
+		buffered := bufio.NewReaderSize(bytes.NewReader(data), 512)
+		var retained []labels.Labels
+		for range 2 {
+			want, err := readSourceRowKey(local)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := scratch.readBuffered(buffered); err != nil {
+				t.Fatal(err)
+			}
+			got := scratch.labels(&builder)
+			if !labels.Equal(got, want) {
+				t.Fatalf("buffered key = %v, want %v", got, want)
+			}
+			retained = append(retained, got)
+		}
+		if retained[0].Get("metric") != first[0].Value || retained[0].Get("pod") != first[1].Value {
+			t.Fatal("labels changed when the buffer was refilled")
+		}
+	}
+	for _, bad := range [][]byte{
+		appendSourceRowKey(nil, []prom.Label{{Name: "x", Value: "\xff"}}),
+		appendSourceRowKey(nil, []prom.Label{{Name: "x"}, {Name: "x"}}),
+		{1, 1, 'x', 2, 'y'},
+	} {
+		_, want := readSourceRowKey(bytes.NewReader(bad))
+		got := scratch.readBuffered(bufio.NewReader(bytes.NewReader(bad)))
+		if got == nil || want == nil || got.Error() != want.Error() {
+			t.Fatalf("malformed key = %v, want %v", got, want)
 		}
 	}
 }

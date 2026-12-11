@@ -134,13 +134,22 @@ func TestSparseIndexCrossesFrames(t *testing.T) {
 	if part == nil || len(part.directory.frames) < 3 {
 		t.Fatal("fixture did not open a multi-frame sparse directory")
 	}
+	fixture := exportS3Fixture(t, report.Inventory)
+	cfg := fixture.endpoint(t, nil)
+	cfg.QueryReadWorkers = 2
+	remote, err := OpenS3Reader(t.Context(), cfg, ReaderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.Close()
 	for _, metric := range []string{"alpha", "beta"} {
 		req := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 7,
 			Matchers: []prom.Matcher{{Name: prom.NameLabel, Type: "=", Value: metric}},
 		}
 		checkSparseParity(t, sparse, mapped, req)
+		checkSparseParity(t, remote, mapped, req)
 	}
-	if part.full != nil {
+	if part.full != nil || remote.blocks[0].parts[0].sparse.full != nil {
 		t.Fatal("multi-frame lookup opened the full index")
 	}
 }

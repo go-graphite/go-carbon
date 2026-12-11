@@ -45,16 +45,14 @@ func (r *Reader) appendCardinalityLabels(ctx context.Context, req prom.SelectReq
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			part, err := block.parts[i].queryPart(ctx, plan)
-			if err != nil {
-				return nil, err
-			}
-			err = part.visitMatchingRows(ctx, plan, nil, r.caches, func(row int, _ run) error {
-				if err := chargeQueryLimit(count, 1, maxRows, prom.FetchedSeriesLimit); err != nil {
-					return err
-				}
-				rows = append(rows, part.labelsAt(row, &builder))
-				return nil
+			err := block.parts[i].visitQueryParts(ctx, plan, func(part *sealedPart) error {
+				return part.visitMatchingRows(ctx, plan, nil, r.caches, func(row int, _ run) error {
+					if err := chargeQueryLimit(count, 1, maxRows, prom.FetchedSeriesLimit); err != nil {
+						return err
+					}
+					rows = append(rows, part.labelsAt(row, &builder))
+					return nil
+				})
 			})
 			if err != nil {
 				return nil, err

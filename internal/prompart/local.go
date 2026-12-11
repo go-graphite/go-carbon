@@ -199,7 +199,7 @@ func openPartInput(root *os.Root, ref blob, magic string, compressed bool) (*par
 	return openPartInputWithFrames(root, ref, magic, compressed, nil)
 }
 
-func openPartInputWithFrames(root *os.Root, ref blob, magic string, compressed bool, onFrame func([]byte, uint32) error) (*partInput, error) {
+func openPartInputWithFrames(root *os.Root, ref blob, magic string, compressed bool, onFrame func(header, payload []byte, rawSize uint32) error) (*partInput, error) {
 	f, err := root.Open(ref.Name)
 	if err != nil {
 		return nil, err
@@ -219,11 +219,11 @@ func openPartInputWithFrames(root *os.Root, ref blob, magic string, compressed b
 	return p, nil
 }
 
-func newPartInput(src io.Reader, ref blob, magic string, compressed bool, onFrame func([]byte, uint32) error) (*partInput, error) {
+func newPartInput(src io.Reader, ref blob, magic string, compressed bool, onFrame func(header, payload []byte, rawSize uint32) error) (*partInput, error) {
 	return newPartInputWithVerification(src, ref, magic, compressed, onFrame, true)
 }
 
-func newPartInputWithVerification(src io.Reader, ref blob, magic string, compressed bool, onFrame func([]byte, uint32) error, verify bool) (*partInput, error) {
+func newPartInputWithVerification(src io.Reader, ref blob, magic string, compressed bool, onFrame func(header, payload []byte, rawSize uint32) error, verify bool) (*partInput, error) {
 	read := &io.LimitedReader{R: src, N: int64(ref.Bytes) + 1}
 	var raw io.Reader = read
 	p := &partInput{ref: ref, read: read}

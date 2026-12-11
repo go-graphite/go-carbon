@@ -109,14 +109,14 @@ func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, win
 	}
 
 	key := postingsKey{p.index, plan.postingsID}
-	var postings *byteCache[postingsKey, []rowRange]
+	var postings *byteCache[postingsKey, postingsResult]
 	if caches != nil && caches.postings.budget > 0 {
 		postings = &caches.postings
 		if hits, ok := postings.get(key); ok {
 			if window != nil {
-				p.mapped.prefetchRowRecords(ctx, hits)
+				p.mapped.prefetchRowRecords(ctx, hits.ranges)
 			}
-			return visitPostings(ctx, hits, visitRow)
+			return visitPostings(ctx, hits.ranges, visitRow)
 		}
 	}
 	candidates, err := p.index.candidates(ctx, plan.matchers)
@@ -156,7 +156,7 @@ func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, win
 		return err
 	}
 	if cacheable {
-		postings.put(key, hits, int64(cap(hits))*rowRangeBytes)
+		postings.put(key, postingsResult{ranges: hits}, int64(cap(hits))*rowRangeBytes)
 	}
 	return nil
 }
