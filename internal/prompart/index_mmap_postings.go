@@ -32,7 +32,7 @@ func (m *mappedIndex) validatePostings(ctx context.Context) error {
 	var previousName string
 	var previousEnd uint32
 	var covered uint64
-	rows := uint32(len(m.runs) / imageRunSize)
+	rows := uint32(m.rowCount())
 	for i := range len(m.metrics) / 8 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -65,7 +65,7 @@ func (m *mappedIndex) validatePostings(ctx context.Context) error {
 }
 
 func (m *mappedIndex) candidates(ctx context.Context, matchers []*labels.Matcher) ([]rowRange, error) {
-	all := []rowRange{{0, uint32(len(m.runs) / imageRunSize)}}
+	all := []rowRange{{0, uint32(m.rowCount())}}
 	metric := metricMatcher(matchers)
 	if metric == nil {
 		return all, nil

@@ -220,3 +220,29 @@ metric equality, or that exceed the sparse read budget, open the full
 index on demand. A missing, invalid or copied directory follows the
 existing mmap and decoded fallback chain. The reader verifies the sealed
 data at startup in either mode.
+
+### Budgeted sealed reads
+
+The read-only server accepts these optional settings in its existing `[v2]` section.
+
+```toml
+prom-select-workers = 4
+prom-row-read-bytes = 131072
+prom-label-resident-bytes = 134217728
+```
+
+- `prom-select-workers` caps the lanes per wide Select, including its calling
+  goroutine. Requests share the spare lanes and use the read order of the
+  inventory when joining results. Selects with request-local series, chunk,
+  or sample limits use the serial walk to preserve limit precedence.
+- `prom-row-read-bytes` caps how many bytes of mapped run records each part
+  may inspect for cold pages per scan. On Linux, consecutive cold pages can
+  be warmed with a positional read through the verified image descriptor.
+- `prom-label-resident-bytes` caps the total page-rounded bytes of anonymous
+  read-only copies of verified symbol text and offsets. On Linux and Darwin,
+  each mapping uses its copied symbols when the sections fit in the
+  remaining budget. The reader releases those copies with its mappings.
+
+A positive row-read or label-residency budget also enables reuse of scratch
+for sparse label tuples and sample runs. Unset settings have a zero budget.
+The same import can serve both configurations.

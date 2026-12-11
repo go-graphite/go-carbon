@@ -53,6 +53,14 @@ func (m *mappedIndex) labelsAt(row int, builder *labels.ScratchBuilder) labels.L
 	return builder.Labels()
 }
 
+func (m *mappedIndex) ownedLabelsAt(row int, builder *labels.ScratchBuilder) labels.Labels {
+	return handoffLabels(builder, func(builder *labels.ScratchBuilder) {
+		for b := m.tuple(row); len(b) != 0; b = b[8:] {
+			builder.Add(m.symbol(imageOrder.Uint32(b)), m.symbol(imageOrder.Uint32(b[4:])))
+		}
+	})
+}
+
 func (m *mappedIndex) matches(row int, matchers []*labels.Matcher) bool {
 	tuple := m.tuple(row)
 	for _, matcher := range matchers {

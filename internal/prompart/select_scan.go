@@ -23,16 +23,24 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 	}
 	defer data.close()
 	var runData bytes.Buffer
+	var scratch []byte
 	var sealed sourceRun
 	var source sourceChunkReader
 	var decoder sampleDecoder
 	builder := labels.NewScratchBuilder(16)
-	err := p.visitMatchingRows(ctx, plan, &plan.window, caches, func(ordinal int) error {
-		row := p.runAt(ordinal)
+	err := p.visitMatchingRows(ctx, plan, &plan.window, caches, func(ordinal int, row run) error {
 		if p.mapped != nil && (plan.labelsOnly || chunkPlan != nil) && !p.mapped.hasChunk(ordinal, plan.window) {
 			return nil
 		}
-		if err := readSealedSourceRun(&data, row, &runData, &source, &sealed, !plan.labelsOnly, chunkPlan); err != nil {
+		if plan.fastRows {
+			payload, err := data.runBytes(row, &scratch)
+			if err != nil {
+				return err
+			}
+			if err := decodeSealedSourceRun(payload, p, row, &source, &sealed, !plan.labelsOnly, chunkPlan); err != nil {
+				return err
+			}
+		} else if err := readSealedSourceRun(&data, row, &runData, &source, &sealed, !plan.labelsOnly, chunkPlan); err != nil {
 			return err
 		}
 		var count int64
@@ -44,7 +52,12 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		if count == 0 {
 			return nil
 		}
-		key := p.labelsAt(ordinal, &builder)
+		var key labels.Labels
+		if plan.fastRows && p.mapped != nil {
+			key = p.mapped.ownedLabelsAt(ordinal, &builder)
+		} else {
+			key = p.labelsAt(ordinal, &builder)
+		}
 		if err := accounting.addSourceRun(key, count); err != nil {
 			return err
 		}
@@ -91,7 +104,11 @@ func readSealedSourceRun(data *partFrameCursor, row run, buf *bytes.Buffer, sour
 	if uint64(buf.Len()) != row.Bytes {
 		return io.ErrUnexpectedEOF
 	}
-	if err := source.readRunPlan(buf.Bytes(), data.part.desc.blockBounds(), sealed, load, plan); err != nil {
+	return decodeSealedSourceRun(buf.Bytes(), data.part, row, source, sealed, load, plan)
+}
+
+func decodeSealedSourceRun(payload []byte, part *sealedPart, row run, source *sourceChunkReader, sealed *sourceRun, load bool, plan *sourceChunkPlan) error {
+	if err := source.readRunPlan(payload, part.desc.blockBounds(), sealed, load, plan); err != nil {
 		return err
 	}
 	if sealed.chunks[0].MinTime != row.MinMS || sealed.chunks[len(sealed.chunks)-1].MaxTime != row.MaxMS {

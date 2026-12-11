@@ -36,7 +36,7 @@ func (r *Reader) DiscoverLabels(ctx context.Context, req prom.SelectRequest, lim
 			if err != nil {
 				return nil, err
 			}
-			err = part.visitMatchingRows(ctx, plan, nil, r.caches, func(row int) error {
+			err = part.visitMatchingRows(ctx, plan, nil, r.caches, func(row int, _ run) error {
 				if err := chargeQueryLimit(&count, 1, limit, prom.FetchedSeriesLimit); err != nil {
 					return err
 				}

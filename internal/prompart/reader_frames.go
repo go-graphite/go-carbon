@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"math"
 	"os"
+	"slices"
 )
 
 // The sealed stream's frame boundaries allow independent readers to seek
@@ -87,6 +89,53 @@ func (c *partFrameCursor) Read(dst []byte) (int, error) {
 	n := copy(dst, c.raw[c.offset%dataBlockSize:])
 	c.offset += uint64(n)
 	return n, nil
+}
+
+// Borrow a complete run from the current frame. The caller decodes the
+// run before seeking again. A crossing run is copied to lane-local scratch.
+func (c *partFrameCursor) runBytes(row run, scratch *[]byte) ([]byte, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.seek(row.Offset); err != nil {
+		return nil, err
+	}
+	if row.Bytes > math.MaxInt || row.Bytes > c.part.desc.DataRawBytes-row.Offset {
+		return nil, io.ErrUnexpectedEOF
+	}
+	frame, offset := row.Offset/dataBlockSize, int(row.Offset%dataBlockSize)
+	size := int(row.Bytes)
+	if c.raw == nil || c.frame != frame {
+		if err := c.loadFrame(frame); err != nil {
+			return nil, err
+		}
+	}
+	if size <= len(c.raw)-offset {
+		return c.raw[offset : offset+size : offset+size], nil
+	}
+
+	*scratch = (*scratch)[:0]
+	for len(*scratch) < size {
+		// Limit growth to the bytes actually observed in verified frames.
+		raw := c.raw[offset:]
+		n := min(len(raw), size-len(*scratch))
+		*scratch = append(*scratch, raw[:n]...)
+		if len(*scratch) == size {
+			break
+		}
+		if err := c.ctx.Err(); err != nil {
+			return nil, err
+		}
+		frame++
+		if frame >= uint64(len(c.part.frames)) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if err := c.loadFrame(frame); err != nil {
+			return nil, err
+		}
+		offset = 0
+	}
+	return slices.Clip(*scratch), nil
 }
 
 func (c *partFrameCursor) loadFrame(frame uint64) error {

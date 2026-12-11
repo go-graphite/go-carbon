@@ -18,6 +18,7 @@ type selectPlan struct {
 	window     sourceWindow
 	matchers   []*labels.Matcher
 	labelsOnly bool
+	fastRows   bool
 	postingsID [sha256.Size]byte
 }
 
