@@ -118,7 +118,8 @@ func assertDirectStoreDifferentials(t *testing.T, captured, ordinary *cache.Cach
 		// Reopen Pebble to compare encoded archives. Crash tests exercise
 		// physical durability separately; this oracle needs no device I/O.
 		const path = "store"
-		opts := options.WithFS(vfs.NewMem())
+		fs := vfs.NewStrictMem()
+		opts := options.WithFS(fs)
 		db, err := store.Open(path, opts)
 		if err != nil {
 			t.Fatal(err)
@@ -158,6 +159,7 @@ func assertDirectStoreDifferentials(t *testing.T, captured, ordinary *cache.Cach
 		if err != nil {
 			t.Fatal(err)
 		}
+		fs.ResetToSyncedState()
 		reopened, err := store.Open(path, opts)
 		if err != nil {
 			t.Fatal(err)
@@ -435,8 +437,7 @@ func startupDirectCrashChild(t *testing.T, stage string, stamp int64) {
 			t.Fatal(err)
 		}
 	}
-	// Applying the points changes the cache before publishing the shard's
-	// applied position. A crash during sealing requires the latter as well.
+	// A cache write precedes publication of the applied position.
 	awaitCapture(t, func() bool {
 		return app.Cache.Size() == 3 && s.replayedPoints.Load() == 3 && allCaptureLive(s)
 	})
@@ -445,12 +446,13 @@ func startupDirectCrashChild(t *testing.T, stage string, stamp int64) {
 			t.Fatal(err)
 		}
 	}
-	s.maybeDirect(time.Now()) // Establish the stable-promotion observation.
 	if stage == "direct_before_switch" {
+		s.maybeDirect(time.Now()) // Establish the stable-promotion observation.
 		os.Exit(99)
 	}
 	if stage == "direct_during_seal" {
-		_ = s.receiver.SwitchCapture(app.Cache.Add, func() error {
+		s.maybeDirect(time.Now())
+		err := s.receiver.SwitchCapture(app.Cache.Add, func() error {
 			for _, sh := range s.shards {
 				if err := sh.fence(false); err != nil {
 					t.Fatal(err)
@@ -462,16 +464,21 @@ func startupDirectCrashChild(t *testing.T, stage string, stamp int64) {
 			os.Exit(99)
 			return nil
 		})
+		t.Fatalf("capture fence returned before crash: %v", err)
 	}
 	if stage == "direct_after_fence" {
-		_ = s.receiver.SwitchCapture(app.Cache.Add, func() error {
+		s.maybeDirect(time.Now())
+		err := s.receiver.SwitchCapture(app.Cache.Add, func() error {
 			if err := s.sealForDirect(); err != nil {
 				t.Fatal(err)
 			}
 			os.Exit(99)
 			return nil
 		})
+		t.Fatalf("capture fence returned before crash: %v", err)
 	}
+	// goDirect establishes its own initial timestamp. A prior observation
+	// would let scheduling time count against the virtual hysteresis check.
 	goDirect(t, s)
 	conn, err := net.Dial("tcp", address)
 	if err != nil {
@@ -601,7 +608,7 @@ func installDirectCaptureForTest(t *testing.T, app *App) *startupInput {
 }
 
 func TestStartupDirectBinaryBitDifferential(t *testing.T) {
-	requireFullCarbonTest(t)
+	requireFullCarbonTest(t, "binary capture and persisted replay parity")
 	t.Parallel()
 	s, app, core, _ := directCaptureFixture(t)
 	app.finishStartupInput(core)
@@ -611,6 +618,10 @@ func TestStartupDirectBinaryBitDifferential(t *testing.T) {
 	bits := []uint64{0, 1 << 63, 0x7ff8000000000042, 0x7ff8000000000001, 0x7ff0000000000000, 0xfff0000000000000, 1, 0x7fefffffffffffff}
 	const name = "binary.bits.straddle"
 	sh := s.shards[xxh3.HashString(name)%uint64(len(s.shards))]
+	// Keep multiple binary frames and every point's order while paying the
+	// append coalescer's linger once per frame instead of once per point.
+	const framePoints = 32
+	var frame []byte
 	for i := range 512 {
 		if i == 256 {
 			goDirect(t, s)
@@ -619,8 +630,14 @@ func TestStartupDirectBinaryBitDifferential(t *testing.T) {
 		ordinary.Add(p)
 		if s.direct.Load() {
 			s.sink.Load().directAdd(p)
-		} else if err := sh.Write(p.AppendBinary(nil), 1); err != nil {
-			t.Fatal(err)
+		} else {
+			frame = p.AppendBinary(frame)
+			if (i+1)%framePoints == 0 {
+				if err := sh.Write(frame, framePoints); err != nil {
+					t.Fatal(err)
+				}
+				frame = frame[:0]
+			}
 		}
 	}
 	awaitCapture(t, func() bool { return core.Size() == 512 })

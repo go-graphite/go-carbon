@@ -35,3 +35,7 @@ func TestIncrementalBuckydPreservesOwnershipAndMixedIndex(t *testing.T) {
 	parallelTestMatrix(t)
 	testIncrementalBuckydPreservesOwnershipAndMixedIndex(t)
 }
+
+func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
+	runLifecycleMatrix(t, "copy during ingestion and replay after reopening", testStoreCopyLiveIngestionReplayAndParity)
+}

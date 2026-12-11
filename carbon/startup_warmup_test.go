@@ -1,7 +1,9 @@
 package carbon
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"github.com/go-graphite/go-carbon/carbonserver"
 	"github.com/go-graphite/go-carbon/persister"
 	"github.com/lomik/zapwriter"
+	"golang.org/x/sys/unix"
 )
 
 func TestIndexWarmupOverlapsRestoreWithoutOpeningReceivers(t *testing.T) {
@@ -29,8 +32,7 @@ func TestIndexWarmupOverlapsRestoreWithoutOpeningReceivers(t *testing.T) {
 	cfg.Whisper.Quotas = persister.WhisperQuotas{{Pattern: "/", Metrics: 1}}
 	cfg.Dump.Enabled = true
 	cfg.Dump.Path = root
-	cfg.Dump.RestorePerSecond = 1
-	cfg.Whisper.MaxUpdatesPerSecond = 1
+	cfg.Dump.RestorePerSecond = 0
 	cfg.Udp.Enabled = false
 	cfg.Pickle.Enabled = false
 	cfg.Grpc.Enabled = false
@@ -63,14 +65,14 @@ func TestIndexWarmupOverlapsRestoreWithoutOpeningReceivers(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().Unix()
-	if err := os.WriteFile(filepath.Join(root, "input.1.1"), []byte(fmt.Sprintf("restore.one 1 %d\nrestore.two 2 %d\n", now, now)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	dump := makeBlockingInputDump(t, root)
 	done := make(chan error, 1)
 	go func() { done <- app.Start() }()
+	writer := openBlockingInputDump(t, dump, done)
+	defer writer.Close()
 	// Logs are synchronized by zapwriter.Test; do not read App fields while Start
-	// holds its mutex. Wait for index publication while dump loading is throttled.
-	deadline := time.Now().Add(10 * time.Second)
+	// holds its mutex. Wait for index publication while restore waits for input.
+	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(zapwriter.TestString(), "file list updated") {
 		select {
 		case err := <-done:
@@ -82,6 +84,11 @@ func TestIndexWarmupOverlapsRestoreWithoutOpeningReceivers(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	select {
+	case err := <-done:
+		t.Fatalf("startup returned while the dump was open: %v", err)
+	default:
+	}
 	if strings.Contains(zapwriter.TestString(), `"message":"restore finished"`) {
 		t.Fatal("index warmup waited for dump loading to finish")
 	}
@@ -92,12 +99,13 @@ func TestIndexWarmupOverlapsRestoreWithoutOpeningReceivers(t *testing.T) {
 			t.Errorf("listener %s opened before restore drained", addr)
 		}
 	}
+	finishBlockingInputDump(t, writer, fmt.Sprintf("restore.one 1 %d\nrestore.two 2 %d\n", now, now))
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(15 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("startup stalled")
 	}
 	defer app.Stop()
@@ -119,5 +127,46 @@ func TestIndexWarmupOverlapsRestoreWithoutOpeningReceivers(t *testing.T) {
 			t.Fatal("post-restore scan missed restored metric")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func makeBlockingInputDump(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "input.1.1")
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func openBlockingInputDump(t *testing.T, path string, started <-chan error) *os.File {
+	t.Helper()
+	// A nonblocking writer opens only after the actual restore reader has
+	// opened the FIFO. Keep the writer open until the test releases restore.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		writer, err := os.OpenFile(path, os.O_WRONLY|unix.O_NONBLOCK, 0)
+		if err == nil {
+			return writer
+		}
+		select {
+		case startErr := <-started:
+			t.Fatalf("startup returned before opening the dump: %v", startErr)
+		default:
+		}
+		if !errors.Is(err, unix.ENXIO) || time.Now().After(deadline) {
+			t.Fatalf("waiting for dump reader: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func finishBlockingInputDump(t *testing.T, writer *os.File, input string) {
+	t.Helper()
+	if _, err := io.WriteString(writer, input); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -416,21 +416,29 @@ func TestStartupSpoolReleaseCrashBitDifferential(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(got.Archives) != len(oracle.Archives) {
-				t.Fatal("archive shape")
-			}
-			for i, a := range got.Archives {
-				b := oracle.Archives[i]
-				if a.Retention != b.Retention || len(a.Points) != len(b.Points) {
-					t.Fatal("archive shape", stage)
-				}
-				for j, p := range a.Points {
-					if p.Timestamp != b.Points[j].Timestamp || math.Float64bits(p.Value) != math.Float64bits(b.Points[j].Value) {
-						t.Fatal("crash replay differs at value bits/timestamp", stage, j, p, b.Points[j])
-					}
-				}
-			}
+			assertReleaseArchiveBits(t, got, oracle)
 		})
+	}
+}
+
+func assertReleaseArchiveBits(t *testing.T, got, want store.Snapshot) {
+	t.Helper()
+	if len(got.Archives) != len(want.Archives) {
+		t.Fatalf("got %d archives, want %d", len(got.Archives), len(want.Archives))
+	}
+	for i, archive := range got.Archives {
+		expected := want.Archives[i]
+		if archive.Retention != expected.Retention || len(archive.Points) != len(expected.Points) {
+			t.Fatalf("archive %d shape: got %v with %d points, want %v with %d points",
+				i, archive.Retention, len(archive.Points), expected.Retention, len(expected.Points))
+		}
+		for j, p := range archive.Points {
+			q := expected.Points[j]
+			if p.Timestamp != q.Timestamp || math.Float64bits(p.Value) != math.Float64bits(q.Value) {
+				t.Fatalf("archive %d point %d: got %+v (bits %016x), want %+v (bits %016x)", i, j,
+					p, math.Float64bits(p.Value), q, math.Float64bits(q.Value))
+			}
+		}
 	}
 }
 

@@ -363,14 +363,9 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 			}
 			defer zapwriter.Test()()
 			saved := inputHandoffTimeout
-			// Keep the slow flush beyond the fallback no-request window.
 			const fallbackTimeout = time.Second
 			inputHandoffTimeout = fallbackTimeout
-			// The capable case checks uninterrupted ownership transfer, not
-			// the duration of opening a real store on a busy test machine.
-			// Only fallback cases need the short no-request deadline. Keep
-			// their slow-flush regression independent of that startup budget.
-			const slowFlush = fallbackTimeout + 50*time.Millisecond
+			// A capable successor needs time to open a real store.
 			if tc.successor == "handoff" {
 				inputHandoffTimeout = time.Minute
 			}
@@ -389,12 +384,25 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 			cfg = startHandoffTestApp(t, first)
 			defer first.Stop()
 			awaitHandoffSnapshot(t, first)
-			// The flush exceeds the fallback no-request deadline. A capable
-			// successor has a separate startup budget and must keep input live.
-			flusher := &slowFlusher{db: first.MetricStore, delay: slowFlush}
-			savedFlush := stopFlushStore
+			// Keep a real flush pending when the checkpoint starts. The silent
+			// successor also covers a flush longer than its no-request budget.
+			flusher := &slowFlusher{db: first.MetricStore, release: make(chan struct{})}
+			if tc.successor == "silent" {
+				flusher.delay = fallbackTimeout + 50*time.Millisecond
+			}
+			releaseFlush := sync.OnceFunc(func() { close(flusher.release) })
+			defer releaseFlush()
+			savedFlush, savedDumpHook := stopFlushStore, checkpointDumpHook
 			stopFlushStore = func(*store.Store) stopFlusher { return flusher }
-			t.Cleanup(func() { stopFlushStore = savedFlush })
+			checkpointDumpHook = func() {
+				if flusher.pending() == 0 {
+					t.Error("checkpoint started without a pending flush")
+				}
+				releaseFlush()
+			}
+			t.Cleanup(func() {
+				stopFlushStore, checkpointDumpHook = savedFlush, savedDumpHook
+			})
 
 			next := New(filepath.Join(root, "go-carbon.conf"))
 			nextConfig := *cfg
@@ -525,6 +533,11 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 				}
 			}
 			logs := zapwriter.TestString()
+			settled := strings.Index(logs, "shared store flushed with input active")
+			tailStarted := strings.Index(logs, "input tail started")
+			if settled < 0 || (tailStarted >= 0 && tailStarted < settled) {
+				t.Error("shared-store flush did not settle with input active before handoff")
+			}
 
 			// Once every accepted point reads back as accepted, nothing
 			// else can change: what clients meant to write but no receiver

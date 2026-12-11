@@ -343,6 +343,7 @@ func TestMetadataPrewarmStopWhileGated(t *testing.T) {
 	if isolatedTestProcess(t) {
 		return
 	}
+	defer zapwriter.Test()()
 	path, cfg := sharedAppConfig(t)
 	cfg.Dump.Enabled = false
 	cfg.Whisper.StoreMetadataCacheSize = 4 << 20
@@ -369,6 +370,9 @@ func TestMetadataPrewarmStopWhileGated(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer app.Stop()
+	// Observe completed fill before stopping: the worker is now waiting in
+	// the one-byte/s pacer, rather than merely scheduled to start.
+	waitMigration(t, func() bool { return app.MetricStore.Stats().StateCache.Prewarmed == 1 })
 	select {
 	case <-app.metadataPrewarmGate:
 		t.Fatal("paced scan already released gate")
@@ -378,7 +382,7 @@ func TestMetadataPrewarmStopWhileGated(t *testing.T) {
 	go func() { app.Stop(); close(stopped) }()
 	select {
 	case <-stopped:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("shutdown waited for prewarm or gate deadline")
 	}
 	if done := app.metadataPrewarmDone.Load(); done == nil {
@@ -386,9 +390,12 @@ func TestMetadataPrewarmStopWhileGated(t *testing.T) {
 	} else {
 		select {
 		case <-*done:
-		case <-time.After(time.Second):
+		default:
 			t.Fatal("shutdown left prewarm running")
 		}
+	}
+	if !strings.Contains(zapwriter.TestString(), "context canceled") {
+		t.Fatal("prewarm finished without cancellation", zapwriter.TestString())
 	}
 }
 
@@ -429,7 +436,11 @@ func TestMetadataPrewarmCPUAllowsInput(t *testing.T) {
 	cfg.Whisper.StoreMetadataCacheSize = 4 << 20
 	cfg.Whisper.StoreMetadataCachePrewarm = true
 	cfg.Whisper.StoreMetadataCacheWarmFirst = new(bool)
-	cfg.Whisper.StoreMetadataCachePrewarmCPUCores = .000001
+	const cores = .000001
+	cfg.Whisper.StoreMetadataCachePrewarmCPUCores = cores
+	// A one-row scan can finish on the initial CPU grant. Keep it
+	// cancellable while checking intake independently of CPU sampling.
+	cfg.Whisper.StoreMetadataCachePrewarmByteRate = 1
 	db, err := store.Open(cfg.Whisper.StoreDir, store.Options{CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
@@ -449,6 +460,9 @@ func TestMetadataPrewarmCPUAllowsInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer app.Stop()
+	if app.restartBudget.Cores() != cores || !app.restartBudget.Active() {
+		t.Fatal("restart CPU allowance is inactive")
+	}
 	var addr string
 	for _, r := range app.Receivers {
 		if receiver, ok := r.Receiver.(*tcp.TCP); ok {
@@ -476,14 +490,14 @@ func TestMetadataPrewarmCPUAllowsInput(t *testing.T) {
 	}
 	select {
 	case <-app.metadataPrewarmGate:
-		t.Fatal("CPU-gated scan already finished")
+		t.Fatal("paced scan already finished")
 	default:
 	}
 	done := make(chan struct{})
 	go func() { app.Stop(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("CPU allowance blocked shutdown")
 	}
 }

@@ -350,6 +350,38 @@ func finishHandoffClient(conn net.Conn, handedOver bool) error {
 	return err
 }
 
+// Release the queued input after the persister stops and before the
+// checkpoint snapshot. Wait until TCP has delivered the whole batch.
+func restartInputAtCheckpoint(t *testing.T, app *App, clients, lastSequence int, base int64) <-chan struct{} {
+	t.Helper()
+	ready := make(chan struct{})
+	release := sync.OnceFunc(func() { close(ready) })
+	saved := checkpointDumpHook
+	checkpointDumpHook = func() {
+		release()
+		deadline := time.Now().Add(5 * time.Second)
+		for c := range clients {
+			name := fmt.Sprintf("client%d.metric", c)
+			for {
+				batch := app.Cache.Get(name)
+				if n := len(batch); n > 0 && batch[n-1].Timestamp == base+int64(lastSequence) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Errorf("client %d did not deliver sequence %d during the checkpoint", c, lastSequence)
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}
+	t.Cleanup(func() {
+		checkpointDumpHook = saved
+		release()
+	})
+	return ready
+}
+
 // TestRestartHandsInputOver restarts a store while clients keep writing on the
 // same connections. No write may fail, every point must survive, and points
 // that arrived after the checkpoint must not overtake older ones.
@@ -443,7 +475,7 @@ func testRestartHandsInputOver(t *testing.T) {
 			// sequence number: the last write must win.
 			// Keep all connections and the 32-point post-stop suffix; sequence
 			// length does not control a capacity or admission boundary here.
-			const clients, perClient = 6, 128
+			const clients, perClient = 6, 48
 			base := time.Now().Unix() - perClient - 10
 			var wg sync.WaitGroup
 			var failed sync.Map
@@ -455,6 +487,7 @@ func testRestartHandsInputOver(t *testing.T) {
 				finishClients()
 				wg.Wait()
 			})
+			checkpointInput := restartInputAtCheckpoint(t, first, clients, perClient-33, base)
 			for c := range clients {
 				conn, err := net.Dial("tcp", cfg.Tcp.Listen)
 				if err != nil {
@@ -463,8 +496,9 @@ func testRestartHandsInputOver(t *testing.T) {
 				wg.Go(func() {
 					defer conn.Close()
 					for seq := range perClient {
-						// A slow stop must leave enough future writes for the
-						// freshness check while the database is still locked.
+						if seq == 1 {
+							<-checkpointInput
+						}
 						if seq == perClient-32 {
 							<-finishWriting
 						}
@@ -476,9 +510,6 @@ func testRestartHandsInputOver(t *testing.T) {
 						lastMu.Lock()
 						last[c] = seq
 						lastMu.Unlock()
-						if seq < perClient-32 {
-							time.Sleep(2 * time.Millisecond)
-						}
 					}
 					recordHandoffClose(t, &failed, c, finishHandoffClient(conn, tc.input), tc.input)
 				})

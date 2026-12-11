@@ -36,6 +36,9 @@ func newIncrementalAppConfig(t *testing.T, schema string) (string, *Config) {
 	cfg.Whisper.FLock = true
 	cfg.Whisper.Compressed = true
 	cfg.Whisper.StoreMigrationWorkers = 4
+	// A handful of fixture names can use the same publication path with
+	// a shorter batch linger.
+	cfg.Whisper.StoreMigrationIngestLinger = &Duration{5 * time.Millisecond}
 	cfg.Whisper.StoreMigrationMinFreeBytes = 0
 	cfg.Whisper.StoreMigrationBytesInFlight = 8 << 20
 	cfg.Whisper.StoreMigrationControlFile = filepath.Join(filepath.Dir(path), "migration-control.json")
@@ -77,6 +80,15 @@ func incrementalLease(t *testing.T, cfg *Config, generation uint64, workers int)
 		t.Fatal(err)
 	}
 }
+
+// Refresh the real control file without waiting for the operator polling tick.
+func updateIncrementalTestLease(t *testing.T, app *App, generation uint64, workers int) {
+	t.Helper()
+	cfg := app.Config
+	incrementalLease(t, cfg, generation, workers)
+	app.incrementalMigration.Load().budget.refresh(cfg.Whisper.StoreMigrationControlFile, time.Now())
+}
+
 func fmtLease(generation uint64, workers int) string {
 	return fmt.Sprintf(`{"version":1,"generation":%d,"workers":%d,"expires_at":%d}`, generation, workers, time.Now().Add(2*time.Minute).Unix())
 }
@@ -130,7 +142,7 @@ func TestIncrementalPriorityConvertsLiveMetricBeforeBlockedColdSource(t *testing
 	if _, err := app.MetricStore.Metadata(ctx, "third"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("paused conversion published ownership: %v", err)
 	}
-	incrementalLease(t, cfg, 2, 1)
+	updateIncrementalTestLease(t, app, 2, 1)
 	waitMigration(t, func() bool {
 		_, err := app.MetricStore.Metadata(ctx, "third")
 		return err == nil
@@ -236,7 +248,7 @@ func TestIncrementalAppContinuesFromRemovedFilesAcrossRestart(t *testing.T) {
 			t.Fatalf("restart lost mixed discovery for %s", name)
 		}
 	}
-	incrementalLease(t, cfg, 2, 4)
+	updateIncrementalTestLease(t, app, 2, 4)
 	waitMigration(t, func() bool { return app.incrementalMigration.Load().receipt()["phase"] == "shared" })
 	if err := app.MetricStore.CheckNoSidecars(); err != nil {
 		t.Fatal(err)
@@ -330,12 +342,11 @@ func TestIncrementalPendingCleanupRunsWithZeroWorkersAndNoAdmissionSpace(t *test
 
 func TestIncrementalDiskReservationsDoNotOvercommitOrDeadlock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		directory := t.TempDir()
 		const reservation = 600
 		m := &incrementalStoreMigration{diskFree: func(string) (uint64, error) { return 1000, nil }}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		first, err := m.waitDisk(ctx, directory, reservation, reservation)
+		first, err := m.waitDisk(ctx, "", reservation, reservation)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -343,14 +354,17 @@ func TestIncrementalDiskReservationsDoNotOvercommitOrDeadlock(t *testing.T) {
 		second := make(chan func(), 1)
 		failure := make(chan error, 1)
 		go func() {
-			release, err := m.waitDisk(ctx, directory, reservation, reservation)
+			release, err := m.waitDisk(ctx, "", reservation, reservation)
 			if err != nil {
 				failure <- err
 			} else {
 				second <- release
 			}
 		}()
-		waitMigration(t, func() bool { return m.spaceWaiting.Load() == 1 })
+		synctest.Wait()
+		if waiting := m.spaceWaiting.Load(); waiting != 1 {
+			t.Fatalf("disk waiters = %d, want 1", waiting)
+		}
 		select {
 		case release := <-second:
 			release()
@@ -382,7 +396,7 @@ func TestIncrementalMigrationSkipsRejectedSourceAndKeepsIt(t *testing.T) {
 	}
 	app := startIncrementalApp(t, path)
 	defer app.Stop()
-	incrementalLease(t, cfg, 2, 4)
+	updateIncrementalTestLease(t, app, 2, 4)
 	m := app.incrementalMigration.Load()
 	waitMigration(t, func() bool { phase := m.receipt()["phase"]; return phase == "shared" || phase == "failed" })
 	if r := m.receipt(); r["phase"] != "shared" {
@@ -470,7 +484,7 @@ func TestCompletedIncrementalAppRestartsWithoutSource(t *testing.T) {
 	if app.legacyWhisperDisabled.Load() || app.Carbonserver.UsesSharedCatalogIndex() {
 		t.Fatal("incomplete migration disabled source")
 	}
-	incrementalLease(t, cfg, 2, 4)
+	updateIncrementalTestLease(t, app, 2, 4)
 	m := app.incrementalMigration.Load()
 	select {
 	case <-m.done:

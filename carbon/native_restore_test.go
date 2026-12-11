@@ -170,15 +170,16 @@ func testNativeCopyAfterRestoreBeforeSavedWriteout(t *testing.T, liveClaims bool
 	default:
 	}
 	ctx := context.Background()
-	// Donor and oracle stay open through the comparison. Syncing each
-	// mutation adds disk latency without exercising the restart of next.
-	options := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
-	donor, err := store.Open(t.TempDir(), options)
+	// Only the target has to survive a real App dump and restart. Keep the
+	// donor and oracle's actual Pebble stores in memory, with the same
+	// snapshot, export and import operations as the target.
+	fixtureOptions := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
+	donor, err := store.Open("/donor", fixtureOptions.WithFS(vfs.NewMem()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer donor.Close()
-	reference, err := store.Open(t.TempDir(), options)
+	reference, err := store.Open("/reference", fixtureOptions.WithFS(vfs.NewMem()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,6 +194,9 @@ func testNativeCopyAfterRestoreBeforeSavedWriteout(t *testing.T, liveClaims bool
 		if err := donor.UpdateMany(ctx, name, []store.Point{{Timestamp: stamp - 1, Value: 42}, {Timestamp: stamp, Value: 99}}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := donor.Sync(); err != nil {
+		t.Fatal(err)
 	}
 	// Source sessions, candidates and imports all share the readiness fence.
 	pin, err := next.MetricStore.PinNativeSource()
@@ -265,6 +269,9 @@ func testNativeCopyAfterRestoreBeforeSavedWriteout(t *testing.T, liveClaims bool
 				t.Fatal(err)
 			}
 		}
+	}
+	if err := reference.Sync(); err != nil {
+		t.Fatal(err)
 	}
 	for _, name := range names {
 		want, err := reference.Snapshot(ctx, name)

@@ -20,11 +20,10 @@ import (
 	"github.com/go-graphite/go-carbon/receiver/tcp"
 )
 
-func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
-	parallelTestMatrix(t)
+func testStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 	for _, incremental := range []bool{false, true} {
 		t.Run(map[bool]string{false: "exact", true: "converted-v7"}[incremental], func(t *testing.T) {
-			if isolatedTestProcess(t) {
+			if isolatedLifecycleCase(t) {
 				return
 			}
 			const schema = "[all]\npattern = .*\nretentions = 1s:1h\n"
@@ -105,7 +104,7 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			resumeCopy := sync.OnceFunc(func() { close(continueCopy) })
 			defer resumeCopy()
 			client := &storecopy.Client{URL: server.URL}
-			manifest, err := client.Manifest(context.Background(), "begin", "")
+			manifest, err := client.Manifest(ctx, "begin", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -119,18 +118,29 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			destination := filepath.Join(root, "clone")
 			options := storecopy.PullOptions{Workers: 4, Chunk: 1 << 20, Apply: true}
 			copied := make(chan error, 1)
-			go func() { copied <- client.Pull(context.Background(), destination, manifest.ID, options) }()
-			<-ranges
+			copyCtx, cancelCopy := context.WithTimeout(ctx, 10*time.Second)
+			defer cancelCopy()
+			go func() { copied <- client.Pull(copyCtx, destination, manifest.ID, options) }()
+			select {
+			case <-ranges:
+			case err := <-copied:
+				t.Fatalf("copy exited before requesting files: %v", err)
+			case <-copyCtx.Done():
+				t.Fatal(copyCtx.Err())
+			}
 			addr := source.Receivers[0].Receiver.(*tcp.TCP).Addr().(*net.TCPAddr)
 			conn, err := net.DialTCP("tcp", nil, addr)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			writer := bufio.NewWriter(conn)
+			// Exercise several sender flushes with the same small set of points.
+			writer := bufio.NewWriterSize(conn, 512)
 			for round := range rounds {
 				for i := range metrics + 1 {
-					fmt.Fprintf(writer, "copy.%d %d %d\n", i, round*100+i, now-100+int64(round))
+					if _, err := fmt.Fprintf(writer, "copy.%d %d %d\n", i, round*100+i, now-100+int64(round)); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			if err := writer.Flush(); err != nil {
@@ -165,7 +175,7 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			if err := checkStoreConversion(filepath.Join(destination, "store")); err == nil {
 				t.Fatal("partial copy was allowed to serve")
 			}
-			manifest, err = client.Manifest(context.Background(), "seal", manifest.ID)
+			manifest, err = client.Manifest(ctx, "seal", manifest.ID)
 			if err != nil || !manifest.Sealed {
 				t.Fatal(manifest, err)
 			}
@@ -173,7 +183,7 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 				t.Fatal("source receivers were not fenced")
 			}
 			options.ReuseVerified = true
-			if err := client.Pull(context.Background(), destination, manifest.ID, options); err != nil {
+			if err := client.Pull(ctx, destination, manifest.ID, options); err != nil {
 				t.Fatal(err)
 			}
 			if err := storecopy.Prepare(destination, incremental); err != nil {
@@ -225,8 +235,10 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 				for _, point := range snap.Archives[0].Points {
 					got[point.Timestamp] = point.Value
 				}
-				if i < metrics && got[now-180] != float64(i) {
-					t.Fatal("baseline missing", i)
+				if i < metrics {
+					if value, ok := got[now-180]; !ok || value != float64(i) {
+						t.Fatal("baseline missing", i)
+					}
 				}
 				for round := range rounds {
 					value, ok := got[now-100+int64(round)]
@@ -240,7 +252,7 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 				data, _ := json.Marshal(stats)
 				t.Fatal("wrong replay count", string(data))
 			}
-			if _, err := client.Manifest(context.Background(), "release", manifest.ID); err != nil {
+			if _, err := client.Manifest(ctx, "release", manifest.ID); err != nil {
 				t.Fatal(err)
 			}
 			if paths, err := filepath.Glob(filepath.Join(cfg.Whisper.StoreDir, ".store-copy-*")); err != nil || len(paths) != 0 {
@@ -256,7 +268,7 @@ func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
 			}
 			defer restarted.Stop()
 			waitCopy(t, func() bool {
-				snap, err := restarted.MetricStore.Snapshot(context.Background(), fmt.Sprintf("copy.%d", metrics))
+				snap, err := restarted.MetricStore.Snapshot(ctx, fmt.Sprintf("copy.%d", metrics))
 				return err == nil && len(snap.Archives[0].Points) == rounds
 			})
 			t.Logf("copied %d baseline metrics and replayed %d live points with zero missing", metrics, stats.ReplayedPoints)

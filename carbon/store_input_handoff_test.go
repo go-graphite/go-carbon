@@ -211,7 +211,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 
 			// Keep all connections and the 32-point post-stop suffix; sequence
 			// length does not control a capacity or admission boundary here.
-			const clients, perClient = 6, 128
+			const clients, perClient = 6, 48
 			base := time.Now().Unix() - perClient - 10
 			var wg sync.WaitGroup
 			var failed sync.Map
@@ -223,6 +223,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 				finishClients()
 				wg.Wait()
 			})
+			checkpointInput := restartInputAtCheckpoint(t, first, clients, perClient-33, base)
 			for c := range clients {
 				conn, err := net.Dial("tcp", cfg.Tcp.Listen)
 				if err != nil {
@@ -231,6 +232,9 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 				wg.Go(func() {
 					defer conn.Close()
 					for seq := range perClient {
+						if seq == 1 {
+							<-checkpointInput
+						}
 						if seq == perClient-32 {
 							<-finishWriting
 						}
@@ -242,9 +246,6 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 						lastMu.Lock()
 						last[c] = seq
 						lastMu.Unlock()
-						if seq < perClient-32 {
-							time.Sleep(2 * time.Millisecond)
-						}
 					}
 					recordHandoffClose(t, &failed, c, finishHandoffClient(conn, tc.handedOver), tc.handedOver)
 				})
@@ -389,37 +390,36 @@ func testDumpStopStopsPersisterAlongsideWarmup(t *testing.T) {
 			}
 			defer app.Stop()
 			awaitHandoffSnapshot(t, app)
-			var stoppedDuringWarmup bool
+			const stoppedLog = "persister stopped with input active"
+			const warmedLog = "pending checkpoint names warmed with input active"
+			warmupTimedOut := false
 			checkpointWarmHook = func() {
-				// Only the concurrent case needs to hold warmup until the
-				// stop arrives. The serial case checks the actual log order.
-				end := time.Now().Add(2 * time.Second)
-				for {
-					if strings.Contains(zapwriter.TestString(), "persister stopped with input active") {
-						stoppedDuringWarmup = true
-						return
+				if early {
+					// Keep the warmup open until the real persister has stopped.
+					deadline := time.Now().Add(2 * time.Second)
+					for !strings.Contains(zapwriter.TestString(), stoppedLog) {
+						if time.Now().After(deadline) {
+							warmupTimedOut = true
+							return
+						}
+						time.Sleep(5 * time.Millisecond)
 					}
-					if !early || time.Now().After(end) {
-						return
-					}
-					time.Sleep(5 * time.Millisecond)
 				}
 			}
 			if err := app.DumpStop(); err != nil {
 				t.Fatal(err)
 			}
-			if stoppedDuringWarmup != early {
-				t.Fatalf("persister stopped during warmup = %v, want %v", stoppedDuringWarmup, early)
-			}
-
 			logs := zapwriter.TestString()
-			for _, want := range []string{"persister stopped with input active", "pending checkpoint names warmed with input active", "grace stop with dump inited"} {
+			if warmupTimedOut {
+				t.Fatal("persister did not stop during warmup", logs)
+			}
+			for _, want := range []string{stoppedLog, warmedLog, "grace stop with dump inited"} {
 				if !strings.Contains(logs, want) {
 					t.Fatalf("missing %q: %s", want, logs)
 				}
 			}
-			if !early && strings.Index(logs, "persister stopped with input active") < strings.Index(logs, "pending checkpoint names warmed with input active") {
-				t.Fatal("persister stopped before warmup completed", logs)
+			if stoppedFirst := strings.Index(logs, stoppedLog) < strings.Index(logs, warmedLog); stoppedFirst != early {
+				t.Fatalf("persister stopped before warmup finished = %v, want %v:\n%s", stoppedFirst, early, logs)
 			}
 			app.ReleaseForHandoff()
 		})
