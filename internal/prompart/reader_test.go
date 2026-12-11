@@ -137,26 +137,33 @@ func TestSelectAcrossDataFrames(t *testing.T) {
 	}
 	src := writeSourceBlock(t, blockBounds{0, 6000}, series, nil)
 	report := runBatchFixture(t, src, len(series), DefaultPartBytes)
-	reader, err := OpenReader(t.Context(), report.Inventory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
-	part := reader.blocks[0].parts[0]
-	const frameSize = dataBlockSize
-	row := part.runs[1]
-	if row.Offset/frameSize == (row.Offset+row.Bytes-1)/frameSize {
-		t.Fatal("fixture's selected row must cross a data frame boundary")
-	}
 	m := prom.Matcher{Name: prom.NameLabel, Value: "beta", Type: "="}
 	compiled, err := m.Compile()
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := readMergedOracle(t, 11, 5888, []*labels.Matcher{compiled}, readTSDBOracle(t, src))
-	rows, err := reader.Select(t.Context(), prom.SelectRequest{Tenant: testTenant, Start: 11, End: 5888, Matchers: []prom.Matcher{m}})
-	if err != nil || !reflect.DeepEqual(rawTestRows(rows), want) {
-		t.Fatalf("frame-spanning select differs from source TSDB: %v", err)
+	for _, test := range []struct {
+		name    string
+		options ReaderOptions
+	}{
+		{"default", ReaderOptions{}},
+		{"borrowed", ReaderOptions{RowReadBytes: 128 << 10}},
+		{"cached", ReaderOptions{RowReadBytes: 128 << 10, BlocksCacheBytes: 1 << 20}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reader := openTestReader(t, report.Inventory, test.options)
+			row := reader.blocks[0].parts[0].runs[1]
+			if row.Offset/dataBlockSize == (row.Offset+row.Bytes-1)/dataBlockSize {
+				t.Fatal("fixture's selected row must cross a data frame boundary")
+			}
+			rows, err := reader.Select(t.Context(), prom.SelectRequest{
+				Tenant: testTenant, Start: 11, End: 5888, Matchers: []prom.Matcher{m},
+			})
+			if err != nil || !reflect.DeepEqual(rawTestRows(rows), want) {
+				t.Fatalf("frame-spanning select differs from source TSDB: %v", err)
+			}
+		})
 	}
 }
 
