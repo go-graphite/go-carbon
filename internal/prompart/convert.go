@@ -251,7 +251,7 @@ func (c *sampleCounts) addSamples(points []sample) {
 	c.series++
 	c.samples += uint64(len(points))
 	for _, p := range points {
-		if p.stale() {
+		if staleSample(p) {
 			c.stale++
 		}
 	}

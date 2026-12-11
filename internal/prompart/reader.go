@@ -503,7 +503,7 @@ func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, labelsOnly
 		}
 		return out, nil
 	}
-	err := visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample) error {
+	err := visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample, owned bool) error {
 		if windows != nil {
 			points = clipReadWindows(points, *windows)
 			if len(points) == 0 {
@@ -520,11 +520,12 @@ func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, labelsOnly
 				return nil
 			}
 		}
-		samples := make([]prom.SelectSample, len(points))
-		for i, p := range points {
-			samples[i] = prom.SelectSample(p)
+		// The decoder already detached single-source rows from its
+		// scratch. Copy only rows backed by the reusable merge buffer.
+		if !owned {
+			points = slices.Clone(points)
 		}
-		out = append(out, prom.SelectSeries{Labels: ls, Samples: samples})
+		out = append(out, prom.SelectSeries{Labels: ls, Samples: points[:len(points):len(points)]})
 		return nil
 	})
 	if err != nil {

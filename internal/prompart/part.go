@@ -30,9 +30,9 @@ const (
 	histogramFrame = 1
 )
 
-type sample prom.SelectSample
+type sample = prom.SelectSample
 
-func (s sample) stale() bool {
+func staleSample(s sample) bool {
 	if s.Histogram == nil {
 		return value.IsStaleNaN(s.Value)
 	}
@@ -93,7 +93,7 @@ func (b *partBuilder) recordSamples(samples []sample) {
 		b.desc.MaxMS = max(b.desc.MaxMS, last)
 	}
 	for _, s := range samples {
-		if s.stale() {
+		if staleSample(s) {
 			b.desc.Stale++
 		}
 	}

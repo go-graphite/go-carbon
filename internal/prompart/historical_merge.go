@@ -132,19 +132,19 @@ func preferHistoricalSample(candidate, current sample) bool {
 	if candidate.Histogram == nil && current.Histogram == nil {
 		return candidate.Value > current.Value
 	}
-	candidateType, currentType := candidate.Type(), current.Type()
+	candidateType, currentType := importedSample(candidate).Type(), importedSample(current).Type()
 	if candidateType != currentType {
 		return candidateType > currentType
 	}
 	switch candidateType {
 	case chunkenc.ValHistogram:
-		a, b := candidate.H(), current.H()
+		a, b := importedSample(candidate).H(), importedSample(current).H()
 		if a.Count != b.Count {
 			return a.Count > b.Count
 		}
 		return a.Sum > b.Sum
 	case chunkenc.ValFloatHistogram:
-		a, b := candidate.FH(), current.FH()
+		a, b := importedSample(candidate).FH(), importedSample(current).FH()
 		if a.Count != b.Count {
 			return a.Count > b.Count
 		}
@@ -155,12 +155,12 @@ func preferHistoricalSample(candidate, current sample) bool {
 }
 
 func withoutCounterResetHint(point sample) sample {
-	if h := point.H(); h != nil && h.CounterResetHint != histogram.GaugeType && h.CounterResetHint != histogram.UnknownCounterReset {
+	if h := importedSample(point).H(); h != nil && h.CounterResetHint != histogram.GaugeType && h.CounterResetHint != histogram.UnknownCounterReset {
 		wire, value := *point.Histogram, *h
 		value.CounterResetHint = histogram.UnknownCounterReset
 		wire.Int = &value
 		point.Histogram = &wire
-	} else if h := point.FH(); h != nil && h.CounterResetHint != histogram.GaugeType && h.CounterResetHint != histogram.UnknownCounterReset {
+	} else if h := importedSample(point).FH(); h != nil && h.CounterResetHint != histogram.GaugeType && h.CounterResetHint != histogram.UnknownCounterReset {
 		wire, value := *point.Histogram, *h
 		value.CounterResetHint = histogram.UnknownCounterReset
 		wire.Float = &value
