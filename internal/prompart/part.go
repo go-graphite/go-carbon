@@ -61,16 +61,29 @@ type partBuilder struct {
 	sourceWriter sourceChunkWriter
 }
 
-func (b *partBuilder) addSourceRow(labels []prom.Label, src sourceRun, points []sample) error {
-	if len(src.chunks) == 0 {
-		return nil
-	}
+func (b *partBuilder) prepareSourceRow(labels []prom.Label, src sourceRun) error {
 	b.dataRow = b.sourceWriter.appendRun(b.dataRow[:0], src)
 	r := run{b.desc.DataRawBytes, uint64(len(b.dataRow)), src.chunks[0].MinTime, src.chunks[len(src.chunks)-1].MaxTime}
+	b.row = appendSourceRowKey(b.row[:0], labels)
+	if len(b.row) > v2part.MaxNameBytes {
+		return errors.New("source row key exceeds limit")
+	}
+	b.row = appendRunIndex(b.row, r)
+	return nil
+}
+
+func (b *partBuilder) writeSourceRow(src sourceRun, points []sample) error {
+	if _, err := b.data.Write(b.dataRow); err != nil {
+		return err
+	}
+	if _, err := b.index.Write(b.row); err != nil {
+		return err
+	}
+	b.desc.DataRawBytes += uint64(len(b.dataRow))
 	b.desc.SourceRows++
 	b.desc.SourceChunks += uint64(len(src.chunks))
 	b.recordSamples(points)
-	return b.writeRun(labels, r)
+	return nil
 }
 
 func (b *partBuilder) recordSamples(samples []sample) {
@@ -91,20 +104,6 @@ func (b *partBuilder) recordSamples(samples []sample) {
 	}
 	b.desc.Series++
 	b.desc.Samples += uint64(len(samples))
-}
-
-func (b *partBuilder) writeRun(labels []prom.Label, r run) error {
-	if _, err := b.data.Write(b.dataRow); err != nil {
-		return err
-	}
-	b.desc.DataRawBytes += r.Bytes
-	b.row = appendSourceRowKey(b.row[:0], labels)
-	if b.desc.Version == localSourceVersion && len(b.row) > v2part.MaxNameBytes {
-		return errors.New("source row key exceeds limit")
-	}
-	b.row = appendRunIndex(b.row, r)
-	_, err := b.index.Write(b.row)
-	return err
 }
 
 // Each frame carries one native histogram or up to 128 consecutive scalar

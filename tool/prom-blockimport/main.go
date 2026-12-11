@@ -26,8 +26,10 @@ func main() {
 func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	usage := func() {
 		fmt.Fprintln(stderr, "Usage: prom-blockimport verify -tenant TENANT BLOCK_DIR")
+		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -root STORE_ROOT [-batch-series N] [-part-bytes N] BLOCK_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -dest PART_DIR BLOCK_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] PART_DIR DESCRIPTOR_SHA256 [...]")
+		fmt.Fprintln(stderr, "       prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] -inventory INVENTORY_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport -version")
 	}
 	if len(args) == 1 {
@@ -55,9 +57,14 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 		flags.PrintDefaults()
 	}
 	tenant := flags.String("tenant", "", "Tenant to assign to block series (required)")
-	var dest string
+	var dest, root string
+	var batchSeries int
+	var partBytes uint64
 	if command == "import" {
-		flags.StringVar(&dest, "dest", "", "New local part directory (required)")
+		flags.StringVar(&dest, "dest", "", "New single-part directory")
+		flags.StringVar(&root, "root", "", "Store root for a resumable batch import")
+		flags.IntVar(&batchSeries, "batch-series", prompart.DefaultBatchSeries, "Maximum source series per batch")
+		flags.Uint64Var(&partBytes, "part-bytes", prompart.DefaultPartBytes, "Maximum sealed bytes per part")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -66,7 +73,13 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 		return 2
 	}
 	dir := flags.Arg(0)
-	if *tenant == "" || flags.NArg() != 1 || dir == "" || (command == "import" && dest == "") {
+	var capsSet bool
+	flags.Visit(func(f *flag.Flag) {
+		capsSet = capsSet || f.Name == "batch-series" || f.Name == "part-bytes"
+	})
+	badImport := command == "import" && ((root == "") == (dest == "") ||
+		root == "" && capsSet || batchSeries <= 0 || partBytes == 0)
+	if *tenant == "" || flags.NArg() != 1 || dir == "" || badImport {
 		flags.Usage()
 		return 2
 	}
@@ -76,7 +89,13 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	case "verify":
 		report, err = prompart.VerifySourceBlock(ctx, dir, *tenant)
 	case "import":
-		report, err = prompart.ImportBlock(ctx, dir, *tenant, dest)
+		if root == "" {
+			report, err = prompart.ImportBlock(ctx, dir, *tenant, dest)
+		} else {
+			report, err = prompart.ImportBatch(ctx, prompart.BatchImportOptions{
+				Source: dir, Tenant: *tenant, Root: root, BatchSeries: batchSeries, PartBytes: partBytes,
+			})
+		}
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "%s %q for tenant %q: %v\n", command, dir, *tenant, err)

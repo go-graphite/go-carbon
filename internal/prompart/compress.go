@@ -47,6 +47,18 @@ func (w *partFrameWriter) Write(b []byte) (int, error) {
 	return size, nil
 }
 
+// upperSize bounds the stored bytes still to be written after appending n
+// raw bytes, including the final partial frame and its envelope header.
+func (w *partFrameWriter) upperSize(n int) uint64 {
+	total := uint64(len(w.raw)) + uint64(n)
+	blocks, tail := total/dataBlockSize, int(total%dataBlockSize)
+	size := blocks * uint64(w.enc.MaxEncodedSize(dataBlockSize)+8)
+	if tail != 0 {
+		size += uint64(w.enc.MaxEncodedSize(tail) + 8)
+	}
+	return size
+}
+
 func (w *partFrameWriter) flush() error {
 	if len(w.raw) == 0 {
 		return nil

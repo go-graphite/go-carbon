@@ -23,6 +23,7 @@ func runSelect(ctx context.Context, args []string, out, stderr io.Writer) int {
 	tenant := flags.String("tenant", "", "Tenant assigned at import")
 	start := flags.String("start", "", "Inclusive start in milliseconds")
 	end := flags.String("end", "", "Inclusive end in milliseconds")
+	inventory := flags.String("inventory", "", "Committed imported block directory")
 	var matchers []*labels.Matcher
 	flags.Func("match", "Exact label matcher NAME=VALUE (repeatable)", func(arg string) error {
 		name, value, ok := strings.Cut(arg, "=")
@@ -37,6 +38,7 @@ func runSelect(ctx context.Context, args []string, out, stderr io.Writer) int {
 	})
 	flags.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] PART_DIR DESCRIPTOR_SHA256 [...]")
+		fmt.Fprintln(stderr, "       prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] -inventory INVENTORY_DIR")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -47,21 +49,29 @@ func runSelect(ctx context.Context, args []string, out, stderr io.Writer) int {
 	}
 	mint, startErr := strconv.ParseInt(*start, 10, 64)
 	maxt, endErr := strconv.ParseInt(*end, 10, 64)
-	if *tenant == "" || startErr != nil || endErr != nil || mint > maxt || flags.NArg() == 0 || flags.NArg()%2 != 0 {
+	n := flags.NArg()
+	badSource := *inventory == "" && (n == 0 || n%2 != 0) || *inventory != "" && n != 0
+	if *tenant == "" || startErr != nil || endErr != nil || mint > maxt || badSource {
 		flags.Usage()
 		return 2
 	}
-	parts := make([]prompart.ImportedPart, 0, flags.NArg()/2)
-	dirs := flags.Args()
-	for i := 0; i < len(dirs); i += 2 {
-		digest, err := hex.DecodeString(dirs[i+1])
-		if dirs[i] == "" || err != nil || len(digest) != sha256.Size {
-			fmt.Fprintln(stderr, "select requires a directory and SHA-256 digest for every part")
-			return 2
+	var result []prompart.RawSeries
+	var err error
+	if *inventory != "" {
+		result, err = prompart.SelectInventory(ctx, *inventory, *tenant, mint, maxt, matchers...)
+	} else {
+		parts := make([]prompart.ImportedPart, 0, n/2)
+		dirs := flags.Args()
+		for i := 0; i < len(dirs); i += 2 {
+			digest, err := hex.DecodeString(dirs[i+1])
+			if dirs[i] == "" || err != nil || len(digest) != sha256.Size {
+				fmt.Fprintln(stderr, "select requires a directory and SHA-256 digest for every part")
+				return 2
+			}
+			parts = append(parts, prompart.ImportedPart{Dir: dirs[i], Digest: v2part.Digest(digest)})
 		}
-		parts = append(parts, prompart.ImportedPart{Dir: dirs[i], Digest: v2part.Digest(digest)})
+		result, err = prompart.SelectImported(ctx, parts, *tenant, mint, maxt, matchers...)
 	}
-	result, err := prompart.SelectImported(ctx, parts, *tenant, mint, maxt, matchers...)
 	if err == nil {
 		err = json.NewEncoder(out).Encode(result)
 	}
