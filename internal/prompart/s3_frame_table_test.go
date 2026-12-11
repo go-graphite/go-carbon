@@ -276,3 +276,40 @@ func TestS3FrameTablePrunesAndCachesMatchingRows(t *testing.T) {
 		t.Fatalf("postings retain %d bytes, over budget %d", got, budget)
 	}
 }
+
+func TestS3FrameTableBatchesLargeMatchedSets(t *testing.T) {
+	series := make([]testSeries, maxSparseRows+1)
+	for i := range series {
+		series[i] = testSeries{
+			labels: []prom.Label{
+				{Name: prom.NameLabel, Value: "metric"},
+				{Name: "row", Value: fmt.Sprintf("%05d", i)},
+			},
+			times: [][]int64{{0, 7}},
+		}
+	}
+	inventory := runBatchFixture(t, writeSourceBlock(t, blockBounds{0, 8}, series, nil), len(series), DefaultPartBytes).Inventory
+	fixture := exportS3Fixture(t, inventory)
+	reader, err := OpenS3Reader(t.Context(), fixture.endpoint(t, nil), ReaderOptions{PostingsCacheBytes: 32 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if len(reader.blocks[0].parts) != 1 {
+		t.Fatal("the fixture must cross the row budget within a single part")
+	}
+	local := openTestReader(t, inventory, ReaderOptions{})
+	req := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 7}
+	if got, want := selectImageResponse(t, reader, req), selectImageResponse(t, local, req); !bytes.Equal(got, want) {
+		t.Fatal("the batched response differs from the full-index response")
+	}
+	if got := reader.caches.postings.snapshot().bytes; got != 0 {
+		t.Fatalf("cached a partial match set with %d bytes", got)
+	}
+	limits := prom.QueryLimits{MaxFetchedSeries: maxSparseRows}
+	_, want := local.SelectWithLimits(t.Context(), req, limits)
+	got, err := reader.SelectWithLimits(t.Context(), req, limits)
+	if got != nil || err == nil || want == nil || err.Error() != want.Error() {
+		t.Fatalf("limit across batches: got %d rows and %v, want %v", len(got), err, want)
+	}
+}
