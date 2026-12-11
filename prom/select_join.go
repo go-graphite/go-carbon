@@ -51,4 +51,5 @@ type SelectJoinStats struct {
 	Peer          bool
 	MatchedTuples int
 	SkippedSeries int
+	SourceSamples int64 // Original samples on an accepted key-filtered Select.
 }

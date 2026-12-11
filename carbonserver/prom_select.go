@@ -159,8 +159,8 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		if imported {
 			cacheVersion = promSelectCacheVersion(r, parts, req.Tenant, limits)
 		}
-		sourceSeries = imported && !xor && !req.LabelsOnly && req.Mode == 0 &&
-			r.Header.Get(prom.SelectMetadataHeader) == "chunks"
+		chunkMetadata := imported && !xor && !req.LabelsOnly && r.Header.Get(prom.SelectMetadataHeader) == "chunks"
+		sourceSeries = chunkMetadata && req.Mode == 0
 		demand := imported && !xor && !req.LabelsOnly && req.Mode == 0 && limits == (promwire.QueryLimits{})
 		joinHint := req.JoinPeer || len(req.JoinKeys) != 0
 		switch {
@@ -177,6 +177,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			// A declined offer returns the ordinary fetch and its limits.
 			req.Mode = 0
 			req.RangeRateInfo = false
+			sourceSeries = chunkMetadata
 			series, err = selectPromSamples(ctx, source, req, limits, pack)
 		case demand && !joinHint && aggregateMode == prom.SelectAggregateMode && req.Aggregate.Op != prom.AggregateNone:
 			series, aggregate, err = parts.SelectAggregate(ctx, req)
@@ -257,6 +258,9 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	if join.MatchedTuples != 0 || join.SkippedSeries != 0 {
 		w.Header().Set(prom.SelectJoinMatchedHeader, strconv.Itoa(join.MatchedTuples))
 		w.Header().Set(prom.SelectJoinSkippedHeader, strconv.Itoa(join.SkippedSeries))
+	}
+	if join.SkippedSeries != 0 {
+		w.Header().Set(prom.SelectJoinSourceSamplesHeader, strconv.FormatInt(join.SourceSamples, 10))
 	}
 	if rangeResult != nil {
 		w.Header().Set(prom.SelectAggregateHeader, prom.SelectRangePushdownMode)

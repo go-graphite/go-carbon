@@ -133,6 +133,7 @@ const (
 	SelectRangeRateInfoHeader      = "X-Prom-Select-Range-Rate-Info"
 	SelectJoinPeerHeader           = "X-Prom-Join-Peer"
 	SelectJoinMatchedHeader        = "X-Prom-Join-Matched-Tuples"
+	SelectJoinSourceSamplesHeader  = "X-Prom-Join-Source-Samples"
 	SelectJoinSkippedHeader        = "X-Prom-Join-Skipped-Series"
 	SelectRangeSignatureHeader     = "X-Prom-Select-Range-Signature"
 	SelectSamplesHeader            = "X-Prom-Select-Samples" // "packed" accepts local packed floats.

@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"testing"
 
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
@@ -139,7 +141,8 @@ func TestPromSelectDemandJoinAndHistory(t *testing.T) {
 	var expected bytes.Buffer
 	selectMust(t, promwire.WriteSelectResponse(t.Context(), &expected, []prom.SelectSeries{{Labels: out.Series[0].Labels}}))
 	if wire.Code != http.StatusOK || !bytes.Equal(wire.Body.Bytes(), expected.Bytes()) ||
-		wire.Header().Get(prom.SelectJoinMatchedHeader) != "0" || wire.Header().Get(prom.SelectJoinSkippedHeader) != "1" {
+		wire.Header().Get(prom.SelectJoinMatchedHeader) != "0" || wire.Header().Get(prom.SelectJoinSkippedHeader) != "1" ||
+		wire.Header().Get(prom.SelectJoinSourceSamplesHeader) != "3" {
 		t.Fatalf("HTTP key demand: %d %v %x", wire.Code, wire.Header(), wire.Body.Bytes())
 	}
 	req := aggregateDemandRequest(historyTenant, "demo_scalar")
@@ -148,4 +151,56 @@ func TestPromSelectDemandJoinAndHistory(t *testing.T) {
 	req.Aggregate = prom.AggregateRequest{}
 	req.JoinPeer = true
 	checkSelectDemandFallback(t, listener, req, headers, nil)
+}
+
+func TestPromSelectDemandBackendLimitBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		count  int
+		policy func(int64) promwire.QueryLimits
+	}{
+		{"series", 2, func(n int64) promwire.QueryLimits { return promwire.QueryLimits{MaxFetchedSeries: n} }},
+		{"chunks", 3, func(n int64) promwire.QueryLimits { return promwire.QueryLimits{MaxFetchedChunks: n} }},
+		{"samples", 5, func(n int64) promwire.QueryLimits { return promwire.QueryLimits{MaxSamples: n} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, _, _ := newSelectFixtureWithLimits(t, tc.policy(int64(tc.count)))
+			for _, n := range []int{tc.count - 1, tc.count, tc.count + 1} {
+				t.Run(strconv.Itoa(n), func(t *testing.T) {
+					policy, err := promwire.LoadQueryLimitPolicy(tc.policy(int64(n)), "")
+					selectMust(t, err)
+					listener.SetPromQueryLimits(policy)
+					base := prom.SelectRequest{Tenant: selectFixtureTenant, Start: 1, End: 100}
+					baseHeaders := http.Header{prom.SelectHistogramsHeader: {"1"}, prom.SelectMetadataHeader: {"chunks"}}
+					raw := httptest.NewRecorder()
+					listener.InProcessHandler().ServeHTTP(raw, windowSelectRequest(t.Context(), base, baseHeaders))
+					if (raw.Code == http.StatusOK) != (n >= tc.count) {
+						t.Fatalf("ordinary Select at %d: %d %q", n, raw.Code, raw.Body.Bytes())
+					}
+					for _, mode := range []string{prom.SelectAggregateMode, prom.SelectRangePushdownMode, "join"} {
+						req := base
+						headers := baseHeaders.Clone()
+						switch mode {
+						case prom.SelectAggregateMode:
+							req.Aggregate = aggregateDemandRequest(selectFixtureTenant, "demo_scalar").Aggregate
+							headers.Set(prom.SelectAggregateHeader, mode)
+						case prom.SelectRangePushdownMode:
+							req.Mode, req.Func, req.Range = prom.SelectWindow, "last_over_time", 100
+							req.EvalStart, req.EvalEnd, req.Step = 10, 90, 1
+							headers.Set(prom.SelectAggregateHeader, mode)
+						case "join":
+							req.JoinLabels, req.JoinKeys, req.JoinSeriesLimit = []string{"region"}, []string{"\x04east"}, 2
+						}
+						offer := httptest.NewRecorder()
+						listener.InProcessHandler().ServeHTTP(offer, windowSelectRequest(t.Context(), req, headers))
+						if offer.Code != raw.Code || !bytes.Equal(offer.Body.Bytes(), raw.Body.Bytes()) ||
+							!reflect.DeepEqual(offer.Header(), raw.Header()) {
+							t.Fatalf("%s changed HTTP response: %d %v %x vs %d %v %x",
+								mode, offer.Code, offer.Header(), offer.Body.Bytes(), raw.Code, raw.Header(), raw.Body.Bytes())
+						}
+					}
+				})
+			}
+		})
+	}
 }
