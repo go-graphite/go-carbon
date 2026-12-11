@@ -173,7 +173,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		case !xor && listener.promRangeKey != nil && limits == (promwire.QueryLimits{}) &&
 			aggregateMode == prom.SelectRangePushdownMode &&
 			(imported || req.Aggregate.Op == prom.AggregateNone) && prom.CanPushSelectRange(req):
-			series, rangeResult, err = listener.selectPromRange(ctx, source, req)
+			series, rangeResult, err = listener.selectPromRange(ctx, source, req, local == nil)
 			if err == nil && local == nil && rangeResult != nil && req.Aggregate.Op != prom.AggregateNone {
 				series, err = prompart.SelectRangeXOR(ctx, series)
 			}
@@ -268,10 +268,12 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	}
 	if rangeResult != nil {
 		w.Header().Set(prom.SelectAggregateHeader, prom.SelectRangePushdownMode)
-		w.Header().Set(prom.SelectAggregateCountsHeader, strconv.FormatInt(rangeResult.Series, 10)+" "+strconv.FormatInt(rangeResult.Samples, 10))
-		w.Header().Set(prom.SelectRangeSignatureHeader, rangeResult.Signature)
-		for _, name := range rangeResult.RateInfoNames {
-			w.Header().Add(prom.SelectRangeRateInfoHeader, base64.RawURLEncoding.EncodeToString([]byte(name)))
+		if local == nil {
+			w.Header().Set(prom.SelectAggregateCountsHeader, strconv.FormatInt(rangeResult.Series, 10)+" "+strconv.FormatInt(rangeResult.Samples, 10))
+			w.Header().Set(prom.SelectRangeSignatureHeader, rangeResult.Signature)
+			for _, name := range rangeResult.RateInfoNames {
+				w.Header().Add(prom.SelectRangeRateInfoHeader, base64.RawURLEncoding.EncodeToString([]byte(name)))
+			}
 		}
 	}
 	if local != nil {
@@ -322,7 +324,7 @@ func preparePromSelect(ctx context.Context, rows []prom.SelectSeries, xor, histo
 
 // The source counts and the caller's fallback both use the same raw fetch.
 // A declined operation returns those rows through the ordinary sample codec.
-func (listener *CarbonserverListener) selectPromRange(ctx context.Context, source promReadSource, req prom.SelectRequest) ([]prom.SelectSeries, *prom.RangeResult, error) {
+func (listener *CarbonserverListener) selectPromRange(ctx context.Context, source promReadSource, req prom.SelectRequest, sign bool) ([]prom.SelectSeries, *prom.RangeResult, error) {
 	raw := req
 	raw.Mode = 0
 	raw.RangeRateInfo = false
@@ -333,6 +335,9 @@ func (listener *CarbonserverListener) selectPromRange(ctx context.Context, sourc
 	out, result, err := prom.EvaluateSelectRange(ctx, req, series)
 	if result == nil {
 		return series, nil, err
+	}
+	if !sign {
+		return out, result, err
 	}
 	result.Signature, err = prom.SignSelectRangeResult(ctx, req, out, *result, listener.promRangeKey)
 	if errors.Is(err, prom.ErrSelectRangeSignature) {

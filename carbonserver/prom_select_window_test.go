@@ -44,17 +44,22 @@ func TestPromSelectWindowWireAndFallback(t *testing.T) {
 	checkSelectSamples(t, out.Series[0].Samples, []prom.SelectSample{
 		{Timestamp: 10, Value: scalar[0].Value}, {Timestamp: 85, Value: scalar[2].Value},
 	})
-	selectMust(t, prom.ValidateSelectRangeResult(t.Context(), req, out.Series, *out.Range, caps.RangePublicKey))
+	if out.Range.Signature != "" || local.Header().Get(prom.SelectRangeSignatureHeader) != "" {
+		t.Fatal("typed range result was signed")
+	}
 	wire := httptest.NewRecorder()
 	listener.InProcessHandler().ServeHTTP(wire, windowSelectRequest(t.Context(), req, headers))
 	var encoded bytes.Buffer
 	selectMust(t, promwire.WriteSelectResponse(t.Context(), &encoded, out.Series))
 	if wire.Code != local.Code || !bytes.Equal(wire.Body.Bytes(), encoded.Bytes()) ||
-		wire.Header().Get(prom.SelectRangeSignatureHeader) != out.Range.Signature ||
 		wire.Header().Get(prom.SelectAggregateCountsHeader) != "1 3" ||
 		wire.Header().Get(prom.SelectAggregateHeader) != prom.SelectRangePushdownMode {
 		t.Fatalf("wire and typed range differ: %d %v %x", wire.Code, wire.Header(), wire.Body.Bytes())
 	}
+
+	stamp := *out.Range
+	stamp.Signature = wire.Header().Get(prom.SelectRangeSignatureHeader)
+	selectMust(t, prom.ValidateSelectRangeResult(t.Context(), req, out.Series, stamp, caps.RangePublicKey))
 
 	legacy := httptest.NewRecorder()
 	listener.InProcessHandler().ServeHTTP(legacy, selectFixtureRequest(t.Context(), "demo_scalar"))
