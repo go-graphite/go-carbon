@@ -56,6 +56,7 @@ type pageCache struct {
 	limit       int64
 	gets        chan struct{}
 	disk        *diskPages
+	symbols     *symbolCache
 	inflight    map[pageKey]*pageFlight
 	verified    map[postingsSpan]struct{}
 	verifyOrder []postingsSpan

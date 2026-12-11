@@ -112,6 +112,10 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 		if err != nil {
 			return nil, err
 		}
+		pages.symbols = newSymbolCache(pages.limit / 16)
+		if pages.symbols != nil {
+			pages.limit -= pages.symbols.cost()
+		}
 	}
 	for _, meta := range files {
 		opened = append(opened, &Block{min: meta.min, max: meta.max, diskPages: pages.disk,

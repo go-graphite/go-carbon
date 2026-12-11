@@ -17,10 +17,8 @@ func (b *Block) matching(ctx context.Context, matchers []*labels.Matcher) (index
 	var include, exclude []index.Postings
 	for _, matcher := range matchers {
 		if matcher.Matches("") {
-			p := b.index.PostingsForLabelMatching(ctx, matcher.Name, func(value string) bool {
-				return !matcher.Matches(value)
-			})
-			if err := p.Err(); err != nil {
+			p, err := b.excludedPostings(ctx, matcher)
+			if err != nil {
 				return nil, err
 			}
 			exclude = append(exclude, p)
@@ -63,6 +61,23 @@ func (b *Block) matching(ctx context.Context, matchers []*labels.Matcher) (index
 		p = index.Without(p, index.Merge(ctx, exclude...))
 	}
 	return p, nil
+}
+
+func (b *Block) excludedPostings(ctx context.Context, matcher *labels.Matcher) (index.Postings, error) {
+	// A matcher that accepts an absent label can exclude a finite set
+	// without walking every value in the label's postings directory.
+	switch matcher.Type {
+	case labels.MatchNotEqual:
+		return b.index.Postings(ctx, matcher.Name, matcher.Value)
+	case labels.MatchNotRegexp:
+		if values := matcher.SetMatches(); len(values) != 0 {
+			return b.index.Postings(ctx, matcher.Name, slices.Clone(values)...)
+		}
+	}
+	p := b.index.PostingsForLabelMatching(ctx, matcher.Name, func(value string) bool {
+		return !matcher.Matches(value)
+	})
+	return p, p.Err()
 }
 
 // Visit walks matching label sets in the block's series order. The chunk
