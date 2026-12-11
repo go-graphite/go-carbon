@@ -335,6 +335,8 @@ type CarbonserverListener struct {
 	compressed        bool
 	removeEmptyFile   bool
 
+	promAuxiliaryEnabled bool
+
 	capacityReadLatency *hostcapacity.Latency
 
 	maxMetricsGlobbed      int
@@ -2946,6 +2948,9 @@ func (listener *CarbonserverListener) newHTTPMux() *http.ServeMux {
 		mux.HandleFunc("GET "+promapi.SelectCapabilitiesPath, listener.promSelectCapabilitiesHandler)
 		mux.HandleFunc(promLabelsPath, listener.promSelectHandler)
 		mux.HandleFunc(promLabelValuesPath, listener.promSelectHandler)
+		if listener.promAuxiliaryEnabled {
+			listener.registerPromAuxiliary(mux)
+		}
 		mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 		return mux
 	}

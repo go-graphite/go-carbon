@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/labels"
 
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
@@ -60,6 +61,7 @@ type promReadSource interface {
 	SelectWithLimits(context.Context, prom.SelectRequest, promwire.QueryLimits) ([]prom.SelectSeries, error)
 	SelectPackedWithLimits(context.Context, prom.SelectRequest, promwire.QueryLimits) ([]prom.SelectSeries, error)
 	DiscoverLabels(context.Context, prom.SelectRequest, promwire.QueryLimits) ([]string, error)
+	CardinalityLabels(context.Context, prom.SelectRequest, int64) ([]labels.Labels, error)
 }
 
 func (listener *CarbonserverListener) promSource(tenant string) promReadSource {

@@ -42,7 +42,8 @@ type promHistoryTenantConfig struct {
 
 type promQueryConfig struct {
 	prom.QueryLimits
-	OverridesFile string `toml:"overrides-file"`
+	OverridesFile    string `toml:"overrides-file"`
+	AuxiliaryEnabled bool   `toml:"auxiliary-enabled"`
 }
 
 func (cfg *Config) promReadOnly() bool {
@@ -162,6 +163,7 @@ func (app *App) startV2PromReadOnly() error {
 	listener.SetPromParts(parts)
 	listener.SetPromHistory(history)
 	listener.SetPromQueryLimits(policy)
+	listener.SetPromAuxiliaryEnabled(config.PromQuery != nil && config.PromQuery.AuxiliaryEnabled)
 	listener.SetReadTimeout(conf.ReadTimeout.Value())
 	listener.SetIdleTimeout(conf.IdleTimeout.Value())
 	listener.SetWriteTimeout(conf.WriteTimeout.Value())

@@ -137,6 +137,7 @@ prom-read-only = true
 		name, extra, wantErr string
 		imageDir, receiptDir string
 		useImported          bool
+		auxiliary            bool
 		postings, blocks     int64
 		sparseAge            time.Duration
 		workers, rowBytes    int
@@ -159,6 +160,7 @@ prom-read-only = true
 		{name: "receipt directory without images", extra: "prom-index-receipt-dir = '" + root + "'\n", wantErr: "index receipt directory requires mmap images"},
 		{name: "negative budget", extra: "prom-blocks-cache-bytes = -1\n", wantErr: "cache budgets must be non-negative"},
 		{name: "present", extra: "[v2.prom-query]\nmax_fetched_series_per_query = 3\nmax_fetched_chunks_per_query = 4\nmax_samples_per_query = 5\n"},
+		{name: "auxiliary opt-in", extra: "[v2.prom-query]\nauxiliary-enabled = true\nmax_fetched_series_per_query = 3\nmax_fetched_chunks_per_query = 4\nmax_samples_per_query = 5\n", auxiliary: true},
 		{name: "negative", extra: "[v2.prom-query]\nmax_fetched_chunks_per_query = -1\n", wantErr: "max_fetched_chunks_per_query must be non-negative"},
 		{name: "unknown", extra: "[v2.prom-query]\nmax_samples = 3\n", wantErr: "unsupported v2.prom-read-only setting"},
 	} {
@@ -190,7 +192,7 @@ prom-read-only = true
 				}
 				return
 			}
-			if q == nil || q.MaxFetchedSeries != 3 || q.MaxFetchedChunks != 4 || q.MaxSamples != 5 {
+			if q == nil || q.MaxFetchedSeries != 3 || q.MaxFetchedChunks != 4 || q.MaxSamples != 5 || q.AuxiliaryEnabled != tc.auxiliary {
 				t.Fatalf("query limits = %+v", q)
 			}
 		})

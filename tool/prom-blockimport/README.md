@@ -272,3 +272,41 @@ A mounted tenant uses its file bucket for the full query window. At the
 frontend cutover, send that tenant's requests to this listener after checking
 the mounted block inventory. Select, series, label names and label values use
 the same read-only API as imported inventories.
+
+## Enable sealed query metadata
+
+The read-only listener can expose the query-side auxiliary routes.
+
+```toml
+[carbonserver]
+request-timeout = "15s"
+
+[v2.prom-query]
+auxiliary-enabled = true
+max_fetched_series_per_query = 50000
+```
+
+CarbonAPI can use `POST /prom/v1/metadata`, `POST /prom/v1/exemplars`,
+and `GET /prom/v1/user_stats` against this listener. The sealed store has
+no metadata or exemplars, so those requests return empty protobuf
+responses. User stats report zero head series and omit live rate fields.
+Auxiliary POST bodies are limited to 1 MiB.
+
+`GET /prom/v1/cardinality` defaults to the empty head inventory. Use
+`mode=sealed` for the label sets in the tenant's immutable blocks. The
+result contains one row per distinct label set, sorted by labels. For
+example, to scan at most 5,000 source rows for a single metric:
+
+```sh
+curl -G 'http://localhost:8080/prom/v1/cardinality' \
+  -H 'X-Scope-OrgID: example.team' \
+  --data-urlencode 'mode=sealed' \
+  --data-urlencode 'limit=5000' \
+  --data-urlencode 'match=[{"Name":"__name__","Type":"=","Value":"http_requests_total"}]'
+```
+
+`start` and `end` optionally select overlapping blocks using inclusive
+Unix milliseconds. The source series budget counts matching rows across
+parts or blocks before deduplication. Use `limit` to lower the tenant's
+budget for a request. A census requires a positive tenant source series
+budget and request timeout. A scan that exceeds either returns an error.
