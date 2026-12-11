@@ -65,6 +65,15 @@ func checkWriteoutOracle(t *testing.T, c *Cache) {
 
 func TestWriteoutStateRandomOracle(t *testing.T) {
 	t.Parallel()
+	namesCount, steps := 512, 8192
+	if testing.Short() {
+		namesCount, steps = 64, 1500
+	}
+	const reloadEvery = 59
+	names := make([]string, namesCount)
+	for i := range names {
+		names[i] = fmt.Sprintf("oracle.metric.%d", i)
+	}
 	for _, held := range []bool{false, true} {
 		t.Run(fmt.Sprint(held), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -78,12 +87,7 @@ func TestWriteoutStateRandomOracle(t *testing.T) {
 					c.PauseStartupWriteout()
 				}
 				r := rand.New(rand.NewPCG(17, 83))
-				names := make([]string, 512)
-				for i := range names {
-					names[i] = fmt.Sprintf("oracle.metric.%d", i)
-				}
 				var flight []*points.Points
-				const steps, reloadEvery = 8192, 59
 				for step := range steps {
 					name := names[r.IntN(len(names))]
 					switch r.IntN(16) {

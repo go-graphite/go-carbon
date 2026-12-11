@@ -2,7 +2,6 @@ package cache
 
 import (
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -70,12 +69,13 @@ func scratchArray(c *Cache) *queueItem {
 
 func TestMakeQueueReusesScratchWithoutStaleEntries(t *testing.T) {
 	t.Parallel()
-	const universe = 1800
-	var names [universe]string
-	known := make(map[string]struct{}, universe)
+	universe, rounds := 1800, 12
+	if testing.Short() {
+		universe, rounds = 1200, 4 // The 10% shrink remains above the 1024-slot floor.
+	}
+	names := make([]string, universe)
 	for i := range names {
 		names[i] = fmt.Sprintf("scratch.metric.%04d", i)
-		known[names[i]] = struct{}{}
 	}
 	name := func(i int) string { return names[i] }
 	for _, tc := range []struct {
@@ -135,17 +135,20 @@ func TestMakeQueueReusesScratchWithoutStaleEntries(t *testing.T) {
 					}
 				})
 			}
+			seen := make(map[string]int, len(names))
+			for _, metric := range names {
+				seen[metric] = 0
+			}
 			close(start)
-			seen := make(map[string]bool, universe)
-			for round := range 12 {
+			for round := 1; round <= rounds; round++ {
 				q, _ := c.makeQueueAt(time.Now())
-				clear(seen)
 				for len(q) > 0 {
 					metric := <-q
-					if _, exists := known[metric]; !exists || seen[metric] {
+					last, known := seen[metric]
+					if !known || last == round {
 						t.Fatalf("round %d: stale, foreign or duplicate entry %q", round, metric)
 					}
-					seen[metric] = true
+					seen[metric] = round
 				}
 			}
 			wg.Wait()
@@ -240,27 +243,27 @@ func TestAddPointReservesPoppedLengthWithoutChangingAccounting(t *testing.T) {
 	}
 	c.Pop(string(name))
 
-	// cycle returns the compact length of a batch.
+	// cycle returns the compact length of n points.
 	cycle := func(data []points.Point) int {
 		for _, p := range data {
 			c.AddPoint(name, p.Value, p.Timestamp)
 		}
-		n := len(data)
 		size := len(cachedItem(c, string(name)).compact.buf)
 		p, ok := c.PopNotConfirmed(string(name))
-		if !ok || len(p.Data) != n {
-			t.Fatalf("popped %v, want %d points", p, n)
+		if !ok || len(p.Data) != len(data) {
+			t.Fatalf("popped %v, want %d points", p, len(data))
 		}
 		c.Confirm(p)
 		return size
 	}
-	ordinary := make([]points.Point, 100)
-	for i := range ordinary {
-		ordinary[i] = points.Point{Value: float64(i), Timestamp: int64(i)}
+	var regular [100]points.Point
+	for j := range regular {
+		regular[j] = points.Point{Value: float64(j), Timestamp: int64(j)}
 	}
-	size := cycle(ordinary)
-	for range 4 * size {
-		cycle(ordinary)
+	size := cycle(regular[:])
+	// Each writeout above the hint raises it a quarter byte.
+	for i := 1; i < size*4; i++ {
+		cycle(regular[:])
 	}
 	if shard.bytesHint() != size || size <= minBytesHint {
 		t.Fatalf("hint %d after %d-byte writeouts", shard.bytesHint(), size)
@@ -285,22 +288,24 @@ func TestAddPointReservesPoppedLengthWithoutChangingAccounting(t *testing.T) {
 		t.Fatalf("popped %d points, size %d, metrics %d", len(p.Data), c.Size(), c.Len())
 	}
 
-	// Wide values cross the cap without thousands of points per pop.
-	wide := make([]points.Point, 64)
-	for i := range wide {
-		wide[i] = points.Point{Value: math.Float64frombits(uint64(i) * 0x9e3779b97f4a7c15), Timestamp: int64(i)}
+	// Irregular values and timestamps exceed the hint ceiling in a small batch.
+	var wide [64]points.Point
+	rng := rand.New(rand.NewPCG(1, 2))
+	for j := range wide {
+		wide[j] = points.Point{Value: rng.Float64(), Timestamp: int64(rng.Uint64())}
 	}
-	if n := cycle(wide); n <= maxBytesHint {
+	if n := cycle(wide[:]); n <= maxBytesHint {
 		t.Fatalf("wide batch encoded to %d bytes, need more than %d", n, maxBytesHint)
 	}
-	for range 4 * maxBytesHint {
-		cycle(wide)
+	for i := shard.bytesQuarters; i <= 4*maxBytesHint; i++ {
+		cycle(wide[:])
 	}
-	if shard.bytesHint() != maxBytesHint {
-		t.Fatalf("hint %d not bounded by %d", shard.bytesHint(), maxBytesHint)
+	if shard.bytesQuarters != 4*maxBytesHint {
+		t.Fatalf("hint %d quarter bytes, want %d", shard.bytesQuarters, 4*maxBytesHint)
 	}
-	for range 4*maxBytesHint/3 + 1 {
-		cycle(ordinary[:1])
+	// A shorter writeout reduces the estimate by three quarter bytes.
+	for range (4*maxBytesHint)/3 + 1 {
+		cycle(regular[:1])
 	}
 	if shard.bytesHint() != minBytesHint {
 		t.Fatalf("hint %d after 1-point writeouts", shard.bytesHint())
@@ -309,9 +314,9 @@ func TestAddPointReservesPoppedLengthWithoutChangingAccounting(t *testing.T) {
 	// it up, so a mostly short mix keeps one-point items at the minimum.
 	for i := 0; i < 400; i++ {
 		if i%10 < 7 {
-			cycle(ordinary[:1])
+			cycle(regular[:1])
 		} else {
-			cycle(ordinary[:8])
+			cycle(regular[:8])
 		}
 		if shard.bytesHint() > minBytesHint {
 			t.Fatalf("hint %d for a 70%% one-point mix", shard.bytesHint())
