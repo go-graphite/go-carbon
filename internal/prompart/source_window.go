@@ -1,8 +1,11 @@
 package prompart
 
 import (
+	"context"
+	"fmt"
 	"sort"
 
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
@@ -36,4 +39,37 @@ func (w sourceWindow) samples(points []sample) []sample {
 	first := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= w.start })
 	last := sort.Search(len(points), func(i int) bool { return points[i].Timestamp > w.end })
 	return points[first:last]
+}
+
+type plannedSourceChunk struct {
+	ordinal     int
+	encoding    chunkenc.Encoding
+	packedCount int
+	payload     []byte
+}
+
+type sourceChunkPlan struct {
+	window sourceWindow
+	chunks []plannedSourceChunk
+}
+
+// load materializes only the live chunks after the metadata-based limits
+// have accepted the row. The original source order and tombstones are kept.
+func (p *sourceChunkPlan) load(ctx context.Context, decoder *sourceChunkReader, run *sourceRun) error {
+	selected := run.chunks[:0]
+	for _, entry := range p.chunks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := run.chunks[entry.ordinal]
+		payload, err := decoder.readPayload(entry.encoding, entry.packedCount, entry.payload, chunk.digest)
+		if err != nil {
+			return fmt.Errorf("source chunk %d: %w", chunk.Ref, err)
+		}
+		chunk.Chunk = payload
+		selected = append(selected, chunk)
+	}
+	clear(run.chunks[len(selected):])
+	run.chunks = selected
+	return nil
 }

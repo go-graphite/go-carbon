@@ -51,9 +51,11 @@ func verifyDataFrames(ctx context.Context, f *os.File, d partDescriptor) ([]int6
 // offsets and decoder scratch even while sharing the same file descriptor.
 type partFrameCursor struct {
 	ctx     context.Context
-	part    sealedPart
+	part    *sealedPart
+	cache   *byteCache[blockKey, []byte]
 	reader  *partFrameReader
 	section io.SectionReader
+	raw     []byte
 	offset  uint64
 	frame   uint64
 }
@@ -77,31 +79,52 @@ func (c *partFrameCursor) Read(dst []byte) (int, error) {
 	if frame >= uint64(len(c.part.frames)) {
 		return 0, io.EOF
 	}
-	if c.reader == nil || c.frame != frame {
-		begin := c.part.frames[frame]
-		end := int64(c.part.desc.Files[0].Bytes)
-		if frame+1 < uint64(len(c.part.frames)) {
-			end = c.part.frames[frame+1]
-		}
-		c.section = *io.NewSectionReader(c.part.data, begin, end-begin)
-		if c.reader == nil {
-			reader, err := newPartFrameReader(&c.section)
-			if err != nil {
-				return 0, err
-			}
-			c.reader = reader
-		}
-		if err := c.reader.nextFrame(); err != nil {
+	if c.raw == nil || c.frame != frame {
+		if err := c.loadFrame(frame); err != nil {
 			return 0, err
 		}
-		if uint64(len(c.reader.raw)) != min(c.part.desc.DataRawBytes-frame*dataBlockSize, dataBlockSize) {
-			return 0, errCompressedFrame
-		}
-		c.frame = frame
 	}
-	n := copy(dst, c.reader.raw[c.offset%dataBlockSize:])
+	n := copy(dst, c.raw[c.offset%dataBlockSize:])
 	c.offset += uint64(n)
 	return n, nil
+}
+
+func (c *partFrameCursor) loadFrame(frame uint64) error {
+	cache := c.cache
+	key := blockKey{c.part.desc.Files[0].SHA256, frame}
+	if cache != nil && cache.budget > 0 {
+		if raw, ok := cache.get(key); ok {
+			c.raw, c.frame = raw, frame
+			return nil
+		}
+	}
+	begin := c.part.frames[frame]
+	end := int64(c.part.desc.Files[0].Bytes)
+	if frame+1 < uint64(len(c.part.frames)) {
+		end = c.part.frames[frame+1]
+	}
+	c.section = *io.NewSectionReader(c.part.data, begin, end-begin)
+	if c.reader == nil {
+		reader, err := newPartFrameReader(&c.section)
+		if err != nil {
+			return err
+		}
+		c.reader = reader
+	}
+	if err := c.reader.nextFrame(); err != nil {
+		return err
+	}
+	if uint64(len(c.reader.raw)) != min(c.part.desc.DataRawBytes-frame*dataBlockSize, dataBlockSize) {
+		return errCompressedFrame
+	}
+	c.raw, c.frame = c.reader.raw, frame
+	if cache != nil && cache.fits(int64(len(c.raw))) {
+		// Share an immutable copy. The next frame reuses the decoder scratch.
+		raw := make([]byte, len(c.raw))
+		copy(raw, c.raw)
+		cache.put(key, raw, int64(len(raw)))
+	}
+	return nil
 }
 
 func (c *partFrameCursor) close() {

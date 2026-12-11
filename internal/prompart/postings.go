@@ -1,0 +1,162 @@
+package prompart
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"slices"
+
+	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/prometheus/prometheus/model/labels"
+)
+
+func matcherKey(matchers []*labels.Matcher) [sha256.Size]byte {
+	// Conjunction is order independent. Keep the validated matchers in their
+	// original order for evaluation and canonicalize only the cache key.
+	ordered := slices.Clone(matchers)
+	compare := func(a, b *labels.Matcher) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Type, b.Type), cmp.Compare(a.Value, b.Value))
+	}
+	slices.SortFunc(ordered, compare)
+	ordered = slices.CompactFunc(ordered, func(a, b *labels.Matcher) bool { return compare(a, b) == 0 })
+	var scratch [192]byte
+	key := scratch[:0]
+	for _, m := range ordered {
+		key = appendText(key, m.Name)
+		key = append(key, byte(m.Type))
+		key = appendText(key, m.Value)
+	}
+	return sha256.Sum256(key)
+}
+
+type rowRange struct{ start, end uint32 }
+
+const rowRangeBytes = 8
+
+// candidates uses a metric equality first, then a metric regexp or negation.
+// The remaining predicates still use the original Prometheus matchers.
+func (q *queryIndex) candidates(ctx context.Context, matchers []*labels.Matcher) ([]rowRange, error) {
+	var metric *labels.Matcher
+	for _, m := range matchers {
+		if m.Name != prom.NameLabel {
+			continue
+		}
+		if m.Type == labels.MatchEqual {
+			return q.metrics[m.Value], nil
+		}
+		metric = m
+	}
+	all := []rowRange{{0, uint32(len(q.offsets) - 1)}}
+	if metric == nil {
+		return all, nil
+	}
+	var ranges []rowRange
+	for name, postings := range q.metrics {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if metric.Matches(name) {
+			// A metric can recur in many disjoint ranges when another label
+			// sorts first. Keep temporary expansion proportional to the
+			// dictionary and let the matcher filter a scan if it is larger.
+			if len(postings) > len(q.metrics)-len(ranges) {
+				return all, nil
+			}
+			ranges = append(ranges, postings...)
+		}
+	}
+	slices.SortFunc(ranges, func(a, b rowRange) int { return cmp.Compare(a.start, b.start) })
+	return ranges, nil
+}
+
+func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, window *sourceWindow, caches *readCaches, visit func(int) error) error {
+	visitRow := func(row int) error {
+		run := p.runs[row]
+		if window != nil && !window.overlaps(run.MinMS, run.MaxMS) {
+			return nil
+		}
+		return visit(row)
+	}
+	if p.index == nil {
+		for row, key := range p.keys {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			run := p.runs[row]
+			if (window == nil || window.overlaps(run.MinMS, run.MaxMS)) && matchLabels(key, plan.matchers) {
+				if err := visit(row); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	postings := &caches.postings
+	key := postingsKey{p.index, plan.postingsID}
+	if postings.budget > 0 {
+		if hits, ok := postings.get(key); ok {
+			return visitPostings(ctx, hits, visitRow)
+		}
+	}
+	candidates, err := p.index.candidates(ctx, plan.matchers)
+	if err != nil {
+		return err
+	}
+
+	// Collect only an entry that can fit. Continue the same ordered walk when
+	// a selector's postings exceed the cache budget.
+	var hits []rowRange
+	maxRanges := int(min(int64(len(p.runs)), max(0, postings.budget-cacheEntryOverhead)/rowRangeBytes))
+	cacheable := postings.budget >= cacheEntryOverhead
+	err = visitPostings(ctx, candidates, func(row int) error {
+		if !p.index.matches(row, plan.matchers) {
+			return nil
+		}
+		if cacheable {
+			hits, cacheable = appendPosting(hits, uint32(row), maxRanges)
+		}
+		return visitRow(row)
+	})
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cacheable {
+		postings.put(key, hits, int64(cap(hits))*rowRangeBytes)
+	}
+	return nil
+}
+
+func visitPostings(ctx context.Context, ranges []rowRange, visit func(int) error) error {
+	for _, span := range ranges {
+		for row := span.start; row < span.end; row++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := visit(int(row)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func appendPosting(ranges []rowRange, row uint32, maxRanges int) ([]rowRange, bool) {
+	n := len(ranges)
+	if n != 0 && ranges[n-1].end == row {
+		ranges[n-1].end++
+		return ranges, true
+	}
+	if n == maxRanges {
+		return nil, false
+	}
+	if n == cap(ranges) {
+		grown := make([]rowRange, n, n+min(maxRanges-n, max(8, n)))
+		copy(grown, ranges)
+		ranges = grown
+	}
+	return append(ranges, rowRange{row, row + 1}), true
+}

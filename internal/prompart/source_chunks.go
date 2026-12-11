@@ -205,6 +205,16 @@ func (r *sourceChunkReader) decodeRun(data []byte, bounds blockBounds, dst *sour
 // readRun can traverse chunk metadata without instantiating the chunk payloads.
 // The sealed reader has already verified the full files before pinning them.
 func (r *sourceChunkReader) readRun(data []byte, bounds blockBounds, dst *sourceRun, loadChunks bool) error {
+	return r.readRunPlan(data, bounds, dst, loadChunks, nil)
+}
+
+// readRunPlan validates every chunk header in source order. When a plan is
+// supplied it keeps references to overlapping payloads for later loading.
+func (r *sourceChunkReader) readRunPlan(data []byte, bounds blockBounds, dst *sourceRun, loadChunks bool, plan *sourceChunkPlan) error {
+	if plan != nil {
+		clear(plan.chunks)
+		plan.chunks = plan.chunks[:0]
+	}
 	clear(dst.chunks)
 	dst.chunks = dst.chunks[:0]
 	dst.deleted = dst.deleted[:0]
@@ -252,7 +262,11 @@ func (r *sourceChunkReader) readRun(data []byte, bounds blockBounds, dst *source
 		if len(dst.chunks) != 0 && meta.MinTime <= dst.chunks[len(dst.chunks)-1].MaxTime {
 			return fmt.Errorf("overlapping or unordered source chunk %d", meta.Ref)
 		}
-		if loadChunks {
+		if plan != nil {
+			if plan.window.includes(meta, dst.deleted) {
+				plan.chunks = append(plan.chunks, plannedSourceChunk{len(dst.chunks), encoding, int(count), payload})
+			}
+		} else if loadChunks {
 			chunk, err := r.readPayload(encoding, int(count), payload, v2part.Digest(sum))
 			if err != nil {
 				return fmt.Errorf("source chunk %d: %w", meta.Ref, err)

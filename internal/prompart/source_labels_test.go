@@ -21,6 +21,12 @@ type discoverySource struct {
 
 func discoveryFixture(t *testing.T) (*Reader, []discoverySource) {
 	t.Helper()
+	root, sources := importDiscoveryFixture(t)
+	return openTestReader(t, root, ReaderOptions{}), sources
+}
+
+func importDiscoveryFixture(t *testing.T) (string, []discoverySource) {
+	t.Helper()
 	root := t.TempDir()
 	makeSeries := func(metric, name, value string, times ...int64) testSeries {
 		ls := []prom.Label{{Name: prom.NameLabel, Value: metric}}
@@ -56,12 +62,7 @@ func discoveryFixture(t *testing.T) (*Reader, []discoverySource) {
 		t.Cleanup(func() { _ = ir.Close() })
 		sources = append(sources, discoverySource{bounds, ir})
 	}
-	reader, err := OpenReader(t.Context(), root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = reader.Close() })
-	return reader, sources
+	return root, sources
 }
 
 // Resolve selectors using Prometheus's index postings. Absent matches are

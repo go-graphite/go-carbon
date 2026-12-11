@@ -31,22 +31,17 @@ func (r *Reader) DiscoverLabels(ctx context.Context, req prom.SelectRequest, lim
 		if !plan.matchesBlock(block) {
 			continue
 		}
-		for _, part := range block.parts {
-			for _, row := range part.rows {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				if !matchLabels(row.key, plan.matchers) {
-					continue
-				}
+		for i := range block.parts {
+			part := &block.parts[i]
+			err := part.visitMatchingRows(ctx, plan, nil, r.caches, func(row int) error {
 				if err := chargeQueryLimit(&count, 1, limit, prom.FetchedSeriesLimit); err != nil {
-					return nil, err
+					return err
 				}
-				if req.Label == "" {
-					row.key.Range(func(l labels.Label) { values[l.Name] = struct{}{} })
-				} else if value := row.key.Get(req.Label); value != "" || row.key.Has(req.Label) {
-					values[value] = struct{}{}
-				}
+				part.collectLabels(row, req.Label, values)
+				return nil
+			})
+			if err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -54,4 +49,24 @@ func (r *Reader) DiscoverLabels(ctx context.Context, req prom.SelectRequest, lim
 		return nil, err
 	}
 	return slices.Sorted(maps.Keys(values)), nil
+}
+
+func (p *sealedPart) collectLabels(row int, name string, values map[string]struct{}) {
+	if q := p.index; q != nil {
+		pairs := q.labelPairs(row)
+		if name == "" {
+			for i := 0; i < len(pairs); i += 2 {
+				values[q.symbols[pairs[i]]] = struct{}{}
+			}
+		} else if value, ok := q.labelValue(pairs, name); ok {
+			values[value] = struct{}{}
+		}
+		return
+	}
+	key := p.keys[row]
+	if name == "" {
+		key.Range(func(l labels.Label) { values[l.Name] = struct{}{} })
+	} else if value := key.Get(name); value != "" || key.Has(name) {
+		values[value] = struct{}{}
+	}
 }

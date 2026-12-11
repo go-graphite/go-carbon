@@ -43,15 +43,10 @@ func TestSelectImportedRunUnion(t *testing.T) {
 		t.Fatalf("fixture produced %d parts", report.Parts)
 	}
 	sources := [][]oracleSeries{readTSDBOracle(t, left), readTSDBOracle(t, right)}
-	r, err := OpenReader(t.Context(), root)
-	if err != nil {
-		t.Fatal(err)
+	readers := []*Reader{
+		openTestReader(t, root, ReaderOptions{}),
+		openTestReader(t, root, ReaderOptions{PostingsCacheBytes: 16 << 10, BlocksCacheBytes: 1 << 20}),
 	}
-	t.Cleanup(func() {
-		if err := r.Close(); err != nil {
-			t.Error(err)
-		}
-	})
 	// Once opened, queries use the pinned file handles and exact snapshot.
 	if err := os.Rename(ImportedRoot(root), filepath.Join(root, "moved")); err != nil {
 		t.Fatal(err)
@@ -68,6 +63,14 @@ func TestSelectImportedRunUnion(t *testing.T) {
 			{Name: prom.NameLabel, Value: "gamma", Type: "!="},
 			{Name: "optional", Value: "", Type: "="},
 		}},
+		{name: "metric complement", start: -10, end: 15, matchers: []prom.Matcher{
+			{Name: prom.NameLabel, Value: "beta|gamma", Type: "!~"},
+		}},
+		{name: "negative and absent label regexp", start: -10, end: 15, matchers: []prom.Matcher{
+			{Name: "optional", Value: ".+", Type: "!~"},
+		}},
+		{name: "window touches two chunks", start: 1, end: 2},
+		{name: "window between samples in a chunk", start: 8, end: 9},
 		{name: "tombstone", start: 7, end: 7},
 		{name: "outside blocks", start: 20, end: 20},
 	} {
@@ -81,19 +84,25 @@ func TestSelectImportedRunUnion(t *testing.T) {
 				ms = append(ms, compiled)
 			}
 			want := readMergedOracle(t, tc.start, tc.end, ms, sources...)
-			rows, err := r.Select(t.Context(), prom.SelectRequest{Tenant: testTenant, Start: tc.start, End: tc.end, Matchers: tc.matchers})
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := rawTestRows(rows)
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("sealed select = %+v, TSDB = %+v", got, want)
+			req := prom.SelectRequest{Tenant: testTenant, Start: tc.start, End: tc.end, Matchers: tc.matchers}
+			for i, r := range readers {
+				for range i + 1 { // Repeat the indexed select with populated caches.
+					rows, err := r.Select(t.Context(), req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := rawTestRows(rows); !reflect.DeepEqual(got, want) {
+						t.Fatalf("reader %d select = %+v, TSDB = %+v", i, got, want)
+					}
+				}
 			}
 		})
 	}
-	rows, err := r.Select(t.Context(), prom.SelectRequest{Tenant: "another-tenant", Start: -10, End: 10})
-	if err != nil || len(rows) != 0 {
-		t.Fatalf("select for another tenant = %v, %v", rows, err)
+	for _, r := range readers {
+		rows, err := r.Select(t.Context(), prom.SelectRequest{Tenant: "another-tenant", Start: -10, End: 10})
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("select for another tenant = %v, %v", rows, err)
+		}
 	}
 }
 
@@ -135,7 +144,7 @@ func TestSelectAcrossDataFrames(t *testing.T) {
 	defer reader.Close()
 	part := reader.blocks[0].parts[0]
 	const frameSize = dataBlockSize
-	row := part.rows[1]
+	row := part.runs[1]
 	if row.Offset/frameSize == (row.Offset+row.Bytes-1)/frameSize {
 		t.Fatal("fixture's selected row must cross a data frame boundary")
 	}
@@ -153,15 +162,32 @@ func TestSelectAcrossDataFrames(t *testing.T) {
 
 func TestSelectCancellationAndClose(t *testing.T) {
 	report := runBatchFixture(t, importFixture(t), 1, DefaultPartBytes)
-	r, err := OpenReader(t.Context(), report.Inventory)
-	if err != nil {
-		t.Fatal(err)
+	for _, test := range []struct {
+		name    string
+		options ReaderOptions
+	}{
+		{"scan", ReaderOptions{}},
+		{"indexed miss", ReaderOptions{PostingsCacheBytes: 32 << 10}},
+		{"indexed hit", ReaderOptions{PostingsCacheBytes: 32 << 10, BlocksCacheBytes: 1 << 20}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := openTestReader(t, report.Inventory, test.options)
+			req := prom.SelectRequest{Tenant: testTenant, Start: -10, End: 10}
+			if test.name == "indexed hit" {
+				if _, err := r.Select(t.Context(), req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			testSelectCancellationAndClose(t, r, req)
+		})
 	}
-	defer r.Close()
+}
+
+func testSelectCancellationAndClose(t *testing.T, r *Reader, req prom.SelectRequest) {
+	t.Helper()
 	cancelable, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	ctx := &pausedSelectContext{Context: cancelable, entered: make(chan struct{}), resume: make(chan struct{})}
-	req := prom.SelectRequest{Tenant: testTenant, Start: -10, End: 10}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

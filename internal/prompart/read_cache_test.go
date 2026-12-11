@@ -1,0 +1,154 @@
+package prompart
+
+import (
+	"crypto/sha256"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/oklog/ulid/v2"
+)
+
+func openTestReader(t *testing.T, root string, options ReaderOptions) *Reader {
+	t.Helper()
+	r, err := OpenReaderWithOptions(t.Context(), root, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := r.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return r
+}
+
+func TestSelectCacheEviction(t *testing.T) {
+	root := t.TempDir()
+	right := writeSourceBlockID(t, ulid.ULID{15: 2}, blockBounds{20, 30}, []testSeries{
+		{labels: []prom.Label{{Name: prom.NameLabel, Value: "gamma"}}, times: [][]int64{{21, 22}}},
+	}, nil)
+	for _, src := range []string{importFixture(t), right} {
+		if _, err := ImportBatch(t.Context(), BatchImportOptions{
+			Source: src, Root: root, Tenant: testTenant, BatchSeries: 8, PartBytes: DefaultPartBytes,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scan := openTestReader(t, root, ReaderOptions{})
+	var largestFrame uint64
+	for _, block := range scan.blocks {
+		if len(block.parts) != 1 {
+			t.Fatal("expected one cacheable part per block")
+		}
+		largestFrame = max(largestFrame, min(block.parts[0].desc.DataRawBytes, dataBlockSize))
+	}
+	options := ReaderOptions{
+		PostingsCacheBytes: cacheEntryOverhead + rowRangeBytes,
+		BlocksCacheBytes:   cacheEntryOverhead + int64(largestFrame),
+	}
+	indexed := openTestReader(t, root, options)
+	alpha := prom.SelectRequest{Tenant: testTenant, Start: -10, End: -10}
+	alpha.Matchers = []prom.Matcher{{Name: prom.NameLabel, Type: "=", Value: "alpha"}}
+	gamma := prom.SelectRequest{Tenant: testTenant, Start: 21, End: 22}
+	gamma.Matchers = []prom.Matcher{{Name: prom.NameLabel, Type: "=", Value: "gamma"}}
+	fingerprint := func(r *Reader, req prom.SelectRequest) [sha256.Size]byte {
+		t.Helper()
+		rows, err := r.Select(t.Context(), req)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("select = %d rows, %v", len(rows), err)
+		}
+		h := sha256.New()
+		if err := prom.WriteSelectResponse(t.Context(), h, rows); err != nil {
+			t.Fatal(err)
+		}
+		return [sha256.Size]byte(h.Sum(nil))
+	}
+	wantAlpha, wantGamma := fingerprint(scan, alpha), fingerprint(scan, gamma)
+	if got := fingerprint(indexed, alpha); got != wantAlpha {
+		t.Fatalf("cold fingerprint = %x, want %x", got, wantAlpha)
+	}
+	compiled, err := alpha.CompileMatchers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	part := &indexed.blocks[0].parts[0]
+	alphaKey := postingsKey{part.index, matcherKey(compiled)}
+	cache := &indexed.caches.postings
+	blocksBefore := indexed.caches.blocks.snapshot()
+	postingsBefore := cache.snapshot()
+	if got := fingerprint(indexed, alpha); got != wantAlpha {
+		t.Fatalf("warm fingerprint = %x, want %x", got, wantAlpha)
+	}
+	if indexed.caches.blocks.snapshot().hits <= blocksBefore.hits || cache.snapshot().hits <= postingsBefore.hits {
+		t.Fatal("expected a frame and postings cache hit")
+	}
+	if got := fingerprint(indexed, gamma); got != wantGamma {
+		t.Fatalf("second selector fingerprint = %x, want %x", got, wantGamma)
+	}
+	if _, ok := cache.get(alphaKey); ok {
+		t.Fatal("second selector did not evict alpha postings")
+	}
+	blocksBefore = indexed.caches.blocks.snapshot()
+	if got := fingerprint(indexed, alpha); got != wantAlpha {
+		t.Fatalf("evicted fingerprint = %x, want %x", got, wantAlpha)
+	}
+	if indexed.caches.blocks.snapshot().misses <= blocksBefore.misses {
+		t.Fatal("second selector did not evict alpha's frame")
+	}
+	if got := indexed.caches.blocks.snapshot().bytes; got > options.BlocksCacheBytes {
+		t.Fatalf("decoded cache stores %d bytes over budget %d", got, options.BlocksCacheBytes)
+	}
+	if got := cache.snapshot().bytes; got > options.PostingsCacheBytes {
+		t.Fatalf("postings cache stores %d bytes over budget %d", got, options.PostingsCacheBytes)
+	}
+}
+
+func TestSelectIndexedLimitOrder(t *testing.T) {
+	root, _ := importDiscoveryFixture(t)
+	scan := openTestReader(t, root, ReaderOptions{})
+	indexed := openTestReader(t, root, ReaderOptions{PostingsCacheBytes: 32 << 10, BlocksCacheBytes: 1 << 20})
+	req := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 14}
+	req.Matchers = []prom.Matcher{
+		{Name: prom.NameLabel, Type: "=", Value: "temperature"},
+		{Name: "room", Type: "!=", Value: "unused"},
+	}
+	check := func(r *Reader) {
+		t.Helper()
+		for _, test := range []struct {
+			limits prom.QueryLimits
+			reason string
+		}{
+			{prom.QueryLimits{MaxFetchedSeries: 1, MaxFetchedChunks: 1, MaxSamples: 4}, prom.FetchedSeriesLimit},
+			{prom.QueryLimits{MaxFetchedSeries: 3, MaxFetchedChunks: 1, MaxSamples: 4}, prom.FetchedChunksLimit},
+			{prom.QueryLimits{MaxFetchedSeries: 1, MaxFetchedChunks: 1, MaxSamples: 1}, prom.FetchedSamplesLimit},
+		} {
+			rows, err := r.SelectWithLimits(t.Context(), req, test.limits)
+			var limit *prom.QueryLimitError
+			if rows != nil || !errors.As(err, &limit) || limit.Reason != test.reason {
+				t.Fatalf("limits %+v returned %v, %v, want %s", test.limits, rows, err, test.reason)
+			}
+		}
+	}
+	check(scan)
+	check(indexed)
+	if _, err := indexed.Select(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	slices.Reverse(req.Matchers)
+	postingsBefore := indexed.caches.postings.snapshot()
+	check(indexed)
+	if indexed.caches.postings.snapshot().hits <= postingsBefore.hits {
+		t.Fatal("reordered conjunction did not reuse cached postings")
+	}
+	req.Label = "room"
+	want, err := scan.DiscoverLabels(t.Context(), req, prom.QueryLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := indexed.DiscoverLabels(t.Context(), req, prom.QueryLimits{})
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("indexed label values = %v, %v, want %v", got, err, want)
+	}
+}

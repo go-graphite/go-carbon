@@ -33,6 +33,15 @@ func (a *queryAccounting) addSeries(key labels.Labels) error {
 	return nil
 }
 
+// Charge metadata in source order before decoding samples. The series limit
+// wins if this row crosses both metadata limits.
+func (a *queryAccounting) addSourceRun(key labels.Labels, chunks int64) error {
+	if err := a.addSeries(key); err != nil {
+		return err
+	}
+	return a.addChunks(chunks)
+}
+
 func (a *queryAccounting) addChunks(n int64) error {
 	return chargeQueryLimit(&a.chunks, n, a.limits.MaxFetchedChunks, prom.FetchedChunksLimit)
 }
