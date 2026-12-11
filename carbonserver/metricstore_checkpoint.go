@@ -37,8 +37,9 @@ func (l *CarbonserverListener) PrepareReadCheckpoint() bool {
 		fileCount: old.getFileCount(), depth: old.getDepth(), longestMetric: old.longestMetric,
 		estimateSize: old.estimateSize, maxCreatesTicker: old.maxCreatesTicker,
 		throughputs: old.throughputs, quotaNodes: old.quotaNodes,
-		resetFrequency: old.getResetFrequency(), logger: old.logger,
+		logger: old.logger,
 	}
+	trie.setResetFrequency(old.getResetFrequency())
 	checkpoint := *index
 	checkpoint.trieIdx = trie
 	l.checkpointIndex = &checkpoint

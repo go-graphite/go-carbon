@@ -221,7 +221,7 @@ func TestThroughputUsesProvidedHashIncludingZeroAndUncachedRoutes(t *testing.T) 
 			}
 		}
 		r := ti.throughputs.load("/").dpRecorder()
-		if r.stripes[0].n != 2 || r.stripes[1].n != 1 || r.stripes[1023].n != 2 || r.total() != 5 {
+		if r.stripes[0].n.Load() != 2 || r.stripes[1].n.Load() != 1 || r.stripes[1023].n.Load() != 2 || r.total() != 5 {
 			t.Fatalf("cached=%t: provided hash was recomputed or remapped", cached)
 		}
 	}
