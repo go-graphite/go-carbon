@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
@@ -82,7 +83,13 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		http.Error(w, "invalid select request body", http.StatusBadRequest)
 		return
 	}
+	isSelect := r.URL.Path == promSelectPath
+	aggregateMode := r.Header.Get(prom.SelectAggregateHeader)
+	optionalMode := isSelect && aggregateMode != "" && aggregateMode != prom.SelectAggregateMode
 	req, err := promwire.DecodeSelectRequest(body)
+	if err != nil && optionalMode {
+		req, err = promwire.DecodeSelectOfferFallback(body)
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -92,7 +99,6 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		return
 	}
 
-	isSelect := r.URL.Path == promSelectPath
 	if r.URL.Path == promLabelValuesPath {
 		if req.Label == "" {
 			http.Error(w, "label required", http.StatusBadRequest)
@@ -136,15 +142,22 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		xor := r.Header.Get(prom.SelectChunksHeader) == "xor"
 		pack := local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed"
 		parts, imported := source.(*prompart.Reader)
-		aggregateMode := r.Header.Get(prom.SelectAggregateHeader)
 		sourceSeries = imported && !xor && !req.LabelsOnly && req.Mode == 0 &&
 			r.Header.Get(prom.SelectMetadataHeader) == "chunks"
 		demand := imported && !xor && !req.LabelsOnly && req.Mode == 0 && limits == (promwire.QueryLimits{})
 		joinHint := req.JoinPeer || len(req.JoinKeys) != 0
 		switch {
 		case !xor && listener.promRangeKey != nil && limits == (promwire.QueryLimits{}) &&
-			aggregateMode == prom.SelectRangePushdownMode && prom.CanPushSelectRange(req):
+			aggregateMode == prom.SelectRangePushdownMode &&
+			(imported || req.Aggregate.Op == prom.AggregateNone) && prom.CanPushSelectRange(req):
 			series, rangeResult, err = listener.selectPromRange(ctx, source, req)
+			if err == nil && local == nil && rangeResult != nil && req.Aggregate.Op != prom.AggregateNone {
+				series, err = prompart.SelectRangeXOR(ctx, series)
+			}
+		case optionalMode:
+			// A declined offer returns the ordinary fetch and its limits.
+			req.Mode = 0
+			series, err = selectPromSamples(ctx, source, req, limits, pack)
 		case demand && !joinHint && aggregateMode == prom.SelectAggregateMode && req.Aggregate.Op != prom.AggregateNone:
 			series, aggregate, err = parts.SelectAggregate(ctx, req)
 			if errors.Is(err, prom.ErrAggregateDecline) {
@@ -190,8 +203,21 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		return
 	}
 	w.Header().Set("Content-Type", promwire.SelectContentType)
-	if sourceSeries {
-		w.Header().Set(prom.SelectDemandCapabilitiesHeader, prom.SelectSourceSeriesCapability)
+	if isSelect {
+		var capabilities [3]string
+		tokens := capabilities[:0]
+		if sourceSeries {
+			tokens = append(tokens, prom.SelectSourceSeriesCapability)
+		}
+		if listener.promRangeKey != nil {
+			tokens = append(tokens, prom.SelectRangePushdownCapability)
+			if listener.promParts != nil {
+				tokens = append(tokens, prom.SelectRangeGroupsCapability)
+			}
+		}
+		if len(tokens) != 0 {
+			w.Header().Set(prom.SelectDemandCapabilitiesHeader, strings.Join(tokens, ", "))
+		}
 	}
 	if aggregate != nil {
 		w.Header().Set(prom.SelectAggregateHeader, "1")
@@ -269,5 +295,8 @@ func (listener *CarbonserverListener) selectPromRange(ctx context.Context, sourc
 		return series, nil, err
 	}
 	result.Signature, err = prom.SignSelectRangeResult(ctx, req, out, *result, listener.promRangeKey)
+	if errors.Is(err, prom.ErrSelectRangeSignature) {
+		return series, nil, nil
+	}
 	return out, result, err
 }

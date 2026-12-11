@@ -1,8 +1,12 @@
 package prom
 
 import (
+	"cmp"
 	"context"
 	"slices"
+
+	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/labels"
 )
 
 // RangeResult describes the raw series and samples replaced by a range result.
@@ -13,45 +17,198 @@ type RangeResult struct {
 	Signature       string
 }
 
-// CanPushSelectRange reports whether the range function and grid are eligible
-// for evaluation. An eligible request can still decline based on its samples.
+// CanPushSelectRange reports whether the function and grid are eligible.
+// An eligible request can still decline based on its samples.
 func CanPushSelectRange(req SelectRequest) bool {
-	_, ok := newRangeEvaluator(req)
-	return ok
+	w, ok := rangeWindows(req)
+	return ok && (req.Aggregate.Op == AggregateNone || canGroupRange(req.Aggregate, w))
+}
+
+func canGroupRange(spec AggregateRequest, w ReadWindows) bool {
+	switch spec.Op {
+	case AggregateSum, AggregateCount, AggregateMin, AggregateMax:
+	default:
+		return false
+	}
+	return len(spec.Grouping) <= 256 && (spec.Without || !slices.Contains(spec.Grouping, labels.MetricName)) &&
+		spec.Start == w.start && spec.End == w.end && spec.Step == w.step
 }
 
 // EvaluateSelectRange evaluates a bounded batch of ordered raw rows. A nil
 // result with a nil error asks the caller to use the original rows for PromQL.
-// Empty evaluated series keep their source labels for the caller's metadata
-// phase. The caller also owns label removal and evaluation-time offsets.
+// Empty evaluated series keep their labels for the caller's metadata phase.
 func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSeries) ([]SelectSeries, *RangeResult, error) {
-	eval, ok := newRangeEvaluator(req)
+	w, ok := rangeWindows(req)
 	if !ok || len(raw) > maxRangeCells {
 		return nil, nil, nil
 	}
+	eval := newRangeEvaluator(w, req.Func)
 	var counts RangeResult
+	var group *rangeGroups
+	if spec := req.Aggregate; spec.Op != AggregateNone {
+		if !canGroupRange(spec, w) {
+			return nil, nil, nil
+		}
+		// Range results use exact step timestamps. The outer aggregate's
+		// lookback has no bearing on whether a point is present at a step.
+		spec.Lookback = 1
+		agg, err := NewAggregator(spec)
+		if err != nil {
+			return nil, nil, nil
+		}
+		group = &rangeGroups{agg: agg, seen: make(map[string]struct{})}
+	}
+
 	var out []SelectSeries
 	var scratch []SelectSample
 	var cells int
-	for _, row := range raw {
+	for i, row := range raw {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		if row.Packed != nil || len(row.XORChunks) != 0 || len(row.Samples) == 0 {
+		if row.Packed != nil || len(row.XORChunks) != 0 || len(row.RangeOrder) != 0 || len(row.Samples) == 0 ||
+			i != 0 && labels.Compare(raw[i-1].Labels, row.Labels) >= 0 {
 			return nil, nil, nil
 		}
-		scratch, ok = eval.add(ctx, row.Samples, scratch[:0])
-		// Frames with just labels also take space and are bounded here.
-		cells += 1 + len(scratch)
-		if !ok || cells > maxRangeCells {
+		scratch, ok = eval.add(ctx, row.Labels, row.Samples, scratch[:0])
+		if !ok {
 			return nil, nil, ctx.Err()
 		}
-		out = append(out, SelectSeries{Labels: row.Labels, Samples: slices.Clone(scratch)})
 		counts.Series++
 		counts.Samples += int64(len(row.Samples))
+		if group != nil {
+			if !group.add(row.Labels, scratch, uint32(counts.Series), req.Func) {
+				return nil, nil, nil
+			}
+			continue
+		}
+		// Frames with just labels also take space and are bounded here.
+		cells += 1 + len(scratch)
+		if cells > maxRangeCells {
+			return nil, nil, nil
+		}
+		out = append(out, SelectSeries{Labels: row.Labels, Samples: slices.Clone(scratch)})
+	}
+	if group != nil {
+		out, ok = group.result(ctx)
+		if !ok {
+			return nil, nil, ctx.Err()
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
 	return out, &counts, nil
+}
+
+type rangeGroups struct {
+	agg  *Aggregator
+	seen map[string]struct{}
+	key  []byte
+}
+
+func (r *rangeGroups) add(ls labels.Labels, samples []SelectSample, ordinal uint32, fn string) bool {
+	// Match the range function's output label identity before grouping. An
+	// output collision has to reach the engine so it can produce its error.
+	b := labels.NewScratchBuilder(ls.Len())
+	keepMetadata := fn == "first_over_time" || fn == "last_over_time"
+	ls.Range(func(l labels.Label) {
+		metadata := l.Name == model.MetricNameLabel || l.Name == model.MetricTypeLabel || l.Name == model.MetricUnitLabel
+		if l.Value != "" && (keepMetadata || !metadata) {
+			b.Add(l.Name, l.Value)
+		}
+	})
+	filtered := b.Labels()
+	if len(samples) != 0 {
+		r.key = filtered.Bytes(r.key)
+		key := string(r.key)
+		if _, duplicate := r.seen[key]; duplicate {
+			return false
+		}
+		r.seen[key] = struct{}{}
+	}
+
+	a := r.agg
+	g, err := a.group(filtered)
+	if err != nil {
+		return false
+	}
+	g.last = int(ordinal)
+	if len(samples) != 0 && g.cells == nil {
+		if a.steps > maxAggregateCells-a.cells {
+			return false
+		}
+		a.cells += a.steps
+		g.cells = make([]aggregateCell, a.steps)
+	}
+	for _, sample := range samples {
+		step := 0
+		if a.req.Step != 0 {
+			step = int((sample.Timestamp - a.req.Start) / a.req.Step)
+		}
+		cell := &g.cells[step]
+		a.accumulate(cell, sample.Value)
+		cell.lastSource = ordinal
+	}
+	return true
+}
+
+// result keeps the last raw row's group order, even for empty groups.
+// Consecutive points with the same last contributor use one run. The caller
+// can recover the sampled order after restricting the result to any subgrid.
+func (r *rangeGroups) result(ctx context.Context) ([]SelectSeries, bool) {
+	a := r.agg
+	slices.SortFunc(a.groups, func(x, y *aggregateGroup) int { return cmp.Compare(x.last, y.last) })
+	out := make([]SelectSeries, 0, len(a.groups))
+	cells := 0
+	for _, g := range a.groups {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		row := SelectSeries{Labels: g.labels}
+		for i, cell := range g.cells {
+			if !cell.occupied {
+				continue
+			}
+			f := cell.value
+			if a.req.Op == AggregateSum {
+				// Add the compensation even for a single contributor to
+				// match the engine's treatment of signed zero.
+				f += cell.correction
+			}
+			row.Samples = append(row.Samples, SelectSample{Timestamp: a.req.Start + int64(i)*a.req.Step, Value: f})
+			n := len(row.RangeOrder)
+			if n != 0 && row.RangeOrder[n-2] == cell.lastSource {
+				row.RangeOrder[n-1]++
+			} else {
+				row.RangeOrder = append(row.RangeOrder, cell.lastSource, 1)
+			}
+		}
+		cells += 1 + len(row.Samples)
+		if cells > maxRangeCells {
+			return nil, false
+		}
+		out = append(out, row)
+	}
+	return out, true
+}
+
+// RangeOrder is valid only on grouped range responses. Its run lengths
+// must cover exactly the decoded points and refer to existing input rows.
+func validRangeOrder(order []uint32, grouped bool, points int, sources int64) bool {
+	if !grouped {
+		return len(order) == 0
+	}
+	if len(order)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(order); i += 2 {
+		source, count := order[i], order[i+1]
+		if source == 0 || int64(source) > sources || count == 0 || uint64(count) > uint64(points) ||
+			i > 0 && source == order[i-2] {
+			return false
+		}
+		points -= int(count)
+	}
+	return points == 0
 }

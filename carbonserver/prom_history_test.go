@@ -97,7 +97,7 @@ func TestPromHistorySelectWindow(t *testing.T) {
 	selectMust(t, listener.Listen("127.0.0.1:0"))
 
 	caps := listener.SelectCapabilities()
-	if !caps.ReadWindows || !caps.RangePushdown {
+	if !caps.ReadWindows || !caps.RangePushdown || caps.RangeGroups {
 		t.Fatalf("history listener capabilities: %+v", caps)
 	}
 	req := prom.SelectRequest{
@@ -150,4 +150,17 @@ func TestPromHistorySelectWindow(t *testing.T) {
 		t.Fatalf("range pushdown source counts: %+v", pushed.Range)
 	}
 	selectMust(t, prom.ValidateSelectRangeResult(t.Context(), req, pushed.Series, *pushed.Range, caps.RangePublicKey))
+
+	req.Aggregate = prom.AggregateRequest{Op: prom.AggregateSum, Start: 10, End: 85, Step: 25}
+	headers.Del(prom.SelectSamplesHeader)
+	wire = httptest.NewRecorder()
+	listener.InProcessHandler().ServeHTTP(wire, windowSelectRequest(t.Context(), req, headers))
+	var rawWire bytes.Buffer
+	selectMust(t, promwire.WriteSelectResponse(t.Context(), &rawWire, original.Series))
+	if wire.Code != http.StatusOK || wire.Header().Get(prom.SelectAggregateHeader) != "" ||
+		wire.Header().Get(prom.SelectRangeSignatureHeader) != "" ||
+		wire.Header().Get(prom.SelectDemandCapabilitiesHeader) != "range-pushdown" ||
+		!bytes.Equal(wire.Body.Bytes(), rawWire.Bytes()) {
+		t.Fatalf("history grouped decline: %d %v %x, want %x", wire.Code, wire.Header(), wire.Body.Bytes(), rawWire.Bytes())
+	}
 }

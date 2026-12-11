@@ -143,6 +143,7 @@ func TestPromSelectWindowLimitFallback(t *testing.T) {
 	}
 	headers := http.Header{}
 	headers.Set(prom.SelectAggregateHeader, prom.SelectRangePushdownMode)
+	req.Aggregate = prom.AggregateRequest{Op: prom.AggregateSum, Start: 10, End: 85, Step: 25}
 	for _, typed := range []bool{false, true} {
 		w := httptest.NewRecorder()
 		if typed {

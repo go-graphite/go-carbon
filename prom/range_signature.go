@@ -15,7 +15,8 @@ import (
 var ErrSelectRangeSignature = errors.New("invalid select range result signature")
 
 // SignSelectRangeResult binds the checked request, source counts and exact
-// result floats to the key the backend advertises in its capabilities.
+// result floats to the key the backend advertises in its capabilities. The
+// grouped format also binds the contributor runs in group response order.
 func SignSelectRangeResult(ctx context.Context, req SelectRequest, rows []SelectSeries, result RangeResult, key ed25519.PrivateKey) (string, error) {
 	if len(key) != ed25519.PrivateKeySize {
 		return "", ErrSelectRangeSignature
@@ -28,7 +29,8 @@ func SignSelectRangeResult(ctx context.Context, req SelectRequest, rows []Select
 }
 
 // ValidateSelectRangeResult verifies a signed result against the request,
-// counts and decoded range rows. Use the key negotiated with that backend.
+// counts and decoded range rows. Expand any packed or XOR samples before
+// validating, and use the key negotiated with that backend.
 func ValidateSelectRangeResult(ctx context.Context, req SelectRequest, rows []SelectSeries, result RangeResult, publicKey string) error {
 	if len(publicKey) != 2*ed25519.PublicKeySize || len(result.Signature) != 2*ed25519.SignatureSize {
 		return ErrSelectRangeSignature
@@ -49,12 +51,22 @@ func ValidateSelectRangeResult(ctx context.Context, req SelectRequest, rows []Se
 }
 
 func selectRangeDigest(ctx context.Context, req SelectRequest, rows []SelectSeries, result RangeResult) ([]byte, error) {
-	w, ok := req.ReadWindows()
-	if !ok || !CanPushSelectRange(req) || result.Series != int64(len(rows)) || result.Samples < result.Series {
+	w, ok := rangeWindows(req)
+	grouped := req.Aggregate.Op != AggregateNone
+	if !ok || grouped && !canGroupRange(req.Aggregate, w) ||
+		result.Series < int64(len(rows)) || !grouped && result.Series != int64(len(rows)) ||
+		result.Series > maxRangeCells || result.Samples < result.Series {
 		return nil, ErrSelectRangeSignature
 	}
 	h := sha256.New()
-	h.Write([]byte("carbon-select-range-v1"))
+	var groups map[string]struct{}
+	var labelKey []byte
+	if grouped {
+		h.Write([]byte("carbon-select-range-groups-v1"))
+		groups = make(map[string]struct{}, len(rows))
+	} else {
+		h.Write([]byte("carbon-select-range-v1"))
+	}
 	var buf [16]byte
 	writeInt := func(v int64) {
 		binary.LittleEndian.PutUint64(buf[:8], uint64(v))
@@ -71,12 +83,25 @@ func selectRangeDigest(ctx context.Context, req SelectRequest, rows []SelectSeri
 			return nil, err
 		}
 		if row.Packed != nil || len(row.XORChunks) != 0 || len(row.Samples) > maxRangeSteps ||
-			i != 0 && labels.Compare(rows[i-1].Labels, row.Labels) >= 0 {
+			!validRangeOrder(row.RangeOrder, grouped, len(row.Samples), result.Series) ||
+			!grouped && i != 0 && labels.Compare(rows[i-1].Labels, row.Labels) >= 0 {
 			return nil, ErrSelectRangeSignature
 		}
 		cells += 1 + len(row.Samples)
 		if cells > maxRangeCells {
 			return nil, ErrSelectRangeSignature
+		}
+		if grouped {
+			labelKey = row.Labels.Bytes(labelKey)
+			key := string(labelKey)
+			if _, duplicate := groups[key]; duplicate {
+				return nil, ErrSelectRangeSignature
+			}
+			groups[key] = struct{}{}
+			writeInt(int64(len(row.RangeOrder)))
+			for _, entry := range row.RangeOrder {
+				writeInt(int64(entry))
+			}
 		}
 		writeInt(int64(row.Labels.Len()))
 		row.Labels.Range(func(label labels.Label) {
