@@ -446,8 +446,12 @@ func (r *Reader) selectWithLimits(ctx context.Context, req prom.SelectRequest, l
 		// set per source block preserves the tie-breaking across blocks.
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
+	return collectSelectRows(ctx, sets, plan.labelsOnly, packFloats)
+}
+
+func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, labelsOnly, packFloats bool) ([]prom.SelectSeries, error) {
 	var out []prom.SelectSeries
-	if req.LabelsOnly {
+	if labelsOnly {
 		merged := storage.NewMergeSeriesSet(sets, 0, storage.ChainedSeriesMerge)
 		for merged.Next() {
 			if err := ctx.Err(); err != nil {
@@ -460,7 +464,7 @@ func (r *Reader) selectWithLimits(ctx context.Context, req prom.SelectRequest, l
 		}
 		return out, nil
 	}
-	err = visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample) error {
+	err := visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample) error {
 		if packFloats {
 			block, err := packSelectFloats(ctx, points)
 			if err != nil {

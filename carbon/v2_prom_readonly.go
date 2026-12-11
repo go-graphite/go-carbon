@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-graphite/go-carbon/carbonserver"
 	"github.com/go-graphite/go-carbon/internal/prom"
@@ -13,19 +16,28 @@ import (
 )
 
 type v2Config struct {
-	Enabled                bool             `toml:"enabled"`
-	PromReadOnly           bool             `toml:"prom-read-only"`
-	PromPartsPath          string           `toml:"prom-parts-path"`
-	PromMmapIndexDir       string           `toml:"prom-mmap-index-dir"`
-	PromUseImportedIndexes bool             `toml:"prom-use-imported-indexes"`
-	PromSelectWorkers      int              `toml:"prom-select-workers"`
-	PromRowReadBytes       int              `toml:"prom-row-read-bytes"`
-	PromLabelResidentBytes int64            `toml:"prom-label-resident-bytes"`
-	PromSparseIndexMinAge  *Duration        `toml:"prom-sparse-index-min-age"`
-	PromIndexReceiptDir    string           `toml:"prom-index-receipt-dir"`
-	PromPostingsCacheBytes int64            `toml:"prom-postings-cache-bytes"`
-	PromBlocksCacheBytes   int64            `toml:"prom-blocks-cache-bytes"`
-	PromQuery              *promQueryConfig `toml:"prom-query"`
+	Enabled                bool               `toml:"enabled"`
+	PromReadOnly           bool               `toml:"prom-read-only"`
+	PromPartsPath          string             `toml:"prom-parts-path"`
+	PromMmapIndexDir       string             `toml:"prom-mmap-index-dir"`
+	PromUseImportedIndexes bool               `toml:"prom-use-imported-indexes"`
+	PromSelectWorkers      int                `toml:"prom-select-workers"`
+	PromRowReadBytes       int                `toml:"prom-row-read-bytes"`
+	PromLabelResidentBytes int64              `toml:"prom-label-resident-bytes"`
+	PromSparseIndexMinAge  *Duration          `toml:"prom-sparse-index-min-age"`
+	PromIndexReceiptDir    string             `toml:"prom-index-receipt-dir"`
+	PromPostingsCacheBytes int64              `toml:"prom-postings-cache-bytes"`
+	PromBlocksCacheBytes   int64              `toml:"prom-blocks-cache-bytes"`
+	PromHistory            *promHistoryConfig `toml:"prom-history"`
+	PromQuery              *promQueryConfig   `toml:"prom-query"`
+}
+
+type promHistoryConfig struct {
+	Tenants map[string]promHistoryTenantConfig `toml:"tenants"`
+}
+
+type promHistoryTenantConfig struct {
+	FileBucket string `toml:"file-bucket"`
 }
 
 type promQueryConfig struct {
@@ -63,7 +75,7 @@ func validateV2Config(cfg *Config) error {
 	if err := options.Validate(); err != nil {
 		return err
 	}
-	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromQuery == nil &&
+	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromQuery == nil && v.PromHistory == nil &&
 		v.PromPostingsCacheBytes == 0 && v.PromBlocksCacheBytes == 0 && v.PromMmapIndexDir == "" &&
 		!v.PromUseImportedIndexes && v.PromIndexReceiptDir == "" && options.SparseIndexMinAge == 0 &&
 		options.SelectWorkers == 0 && options.RowReadBytes == 0 && options.LabelResidentBytes == 0 {
@@ -72,8 +84,19 @@ func validateV2Config(cfg *Config) error {
 	if !cfg.promReadOnly() {
 		return errors.New("v2 requires both enabled and prom-read-only")
 	}
-	if !filepath.IsAbs(v.PromPartsPath) {
+	hasHistory := v.PromHistory != nil && len(v.PromHistory.Tenants) != 0
+	if (v.PromPartsPath != "" || !hasHistory) && !filepath.IsAbs(v.PromPartsPath) {
 		return errors.New("v2.prom-parts-path must be absolute")
+	}
+	if hasHistory {
+		for _, tenant := range slices.Sorted(maps.Keys(v.PromHistory.Tenants)) {
+			if strings.TrimSpace(tenant) == "" || !utf8.ValidString(tenant) {
+				return errors.New("v2.prom-history tenant must be nonempty UTF-8")
+			}
+			if !filepath.IsAbs(v.PromHistory.Tenants[tenant].FileBucket) {
+				return fmt.Errorf("v2.prom-history tenant %q file-bucket must be absolute", tenant)
+			}
+		}
 	}
 	if !cfg.Carbonserver.Enabled {
 		return errors.New("v2.prom-read-only requires carbonserver")
@@ -109,19 +132,42 @@ func (app *App) startV2PromReadOnly() error {
 			return fmt.Errorf("v2.prom-query: %w", err)
 		}
 	}
-	parts, err := prompart.OpenReaderWithOptions(context.Background(), config.PromPartsPath, config.promReaderOptions())
-	if err != nil {
-		return fmt.Errorf("open sealed Prometheus inventory: %w", err)
+	ctx := context.Background()
+	var parts *prompart.Reader
+	if config.PromPartsPath != "" {
+		var err error
+		parts, err = prompart.OpenReaderWithOptions(ctx, config.PromPartsPath, config.promReaderOptions())
+		if err != nil {
+			return fmt.Errorf("open sealed Prometheus inventory: %w", err)
+		}
+	}
+	var history *prompart.HistoryReader
+	if h := config.PromHistory; h != nil && len(h.Tenants) != 0 {
+		dirs := make(map[string]string, len(h.Tenants))
+		for tenant, mount := range h.Tenants {
+			dirs[tenant] = mount.FileBucket
+		}
+		var err error
+		history, err = prompart.OpenHistoryReader(ctx, dirs)
+		if err != nil {
+			if parts != nil {
+				err = errors.Join(err, parts.Close())
+			}
+			return fmt.Errorf("open Prometheus history: %w", err)
+		}
 	}
 
 	conf := app.Config.Carbonserver
 	listener := carbonserver.NewCarbonserverListener(nil)
 	listener.SetPromParts(parts)
+	listener.SetPromHistory(history)
 	listener.SetPromQueryLimits(policy)
 	listener.SetReadTimeout(conf.ReadTimeout.Value())
 	listener.SetIdleTimeout(conf.IdleTimeout.Value())
 	listener.SetWriteTimeout(conf.WriteTimeout.Value())
-	listener.SetRequestTimeout(conf.RequestTimeout.Value())
+	if conf.RequestTimeout != nil {
+		listener.SetRequestTimeout(conf.RequestTimeout.Value())
+	}
 	app.Carbonserver = listener // Start's failure cleanup owns it from here.
 	return listener.Listen(conf.Listen)
 }

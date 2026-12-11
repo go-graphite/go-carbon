@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -191,6 +192,68 @@ prom-read-only = true
 			}
 			if q == nil || q.MaxFetchedSeries != 3 || q.MaxFetchedChunks != 4 || q.MaxSamples != 5 {
 				t.Fatalf("query limits = %+v", q)
+			}
+		})
+	}
+}
+
+func TestPromHistoryFileBucketConfig(t *testing.T) {
+	const settings = `
+[whisper]
+enabled = false
+[tcp]
+enabled = false
+[udp]
+enabled = false
+[pickle]
+enabled = false
+[grpc]
+enabled = false
+[carbonlink]
+enabled = false
+[carbonserver]
+enabled = true
+listen = "127.0.0.1:0"
+[v2]
+enabled = true
+prom-read-only = true
+[v2.prom-history.tenants."example.team"]
+`
+	root := t.TempDir()
+	path := filepath.Join(root, "carbon.conf")
+	for _, tc := range []struct {
+		name, options, wantErr string
+	}{
+		{name: "absolute bucket", options: "file-bucket = " + strconv.Quote(root)},
+		{name: "directory absent", options: "file-bucket = " + strconv.Quote(filepath.Join(root, "missing")), wantErr: "open Prometheus history"},
+		{name: "relative bucket", options: "file-bucket = \"relative\"", wantErr: "file-bucket must be absolute"},
+		{name: "unsupported cutover", options: "file-bucket = " + strconv.Quote(root) + "\ncutover-ms = 1", wantErr: "unsupported v2.prom-read-only setting"},
+		{name: "missing bucket", wantErr: "file-bucket must be absolute"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(settings+tc.options+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			app := New(path)
+			err := app.ParseConfig()
+			if err == nil {
+				err = app.startV2PromReadOnly()
+				if app.Carbonserver != nil {
+					t.Cleanup(func() {
+						if err := app.Carbonserver.Stop(); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+			}
+			if tc.wantErr == "" {
+				if err != nil || app.Carbonserver == nil || !app.Carbonserver.SelectCapabilities().NativeHistograms {
+					t.Fatalf("history-only listener failed to start: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
 			}
 		})
 	}

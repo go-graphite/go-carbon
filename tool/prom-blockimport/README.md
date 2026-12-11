@@ -246,3 +246,27 @@ prom-label-resident-bytes = 134217728
 A positive row-read or label-residency budget also enables reuse of scratch
 for sparse label tuples and sample runs. Unset settings have a zero budget.
 The same import can serve both configurations.
+
+## Read existing blocks from a local directory
+
+Mount closed Prometheus TSDB blocks directly for a specific tenant. Put the
+tenant's ULID-named block directories directly under the file-bucket path.
+The read-only listener opens this inventory at startup, so restart it after
+changing which immutable blocks the directory contains. Use a directory that
+contains exactly the blocks the tenant should serve.
+
+```toml
+[v2]
+enabled = true
+prom-read-only = true
+
+[v2.prom-history.tenants."example.team"]
+file-bucket = "/var/lib/tsdb/example.team"
+```
+
+Apply the receiver and storage settings for read-only mode as usual. Add
+`prom-parts-path` under `[v2]` when other tenants use an imported inventory.
+A mounted tenant uses its file bucket for the full query window. At the
+frontend cutover, send that tenant's requests to this listener after checking
+the mounted block inventory. Select, series, label names and label values use
+the same read-only API as imported inventories.
