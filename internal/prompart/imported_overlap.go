@@ -184,16 +184,20 @@ func matchLabels(ls labels.Labels, matchers []*labels.Matcher) bool {
 }
 
 func sourceRunOverlaps(r sourceRun, start, end int64) bool {
-	// Match the TSDB block querier's series admission. A chunk may span
-	// the window without containing any sample in it. The empty iterator
-	// must still occupy its place in the merge's series heap.
+	return countSourceChunks(r, start, end) != 0
+}
+
+func countSourceChunks(r sourceRun, start, end int64) int64 {
+	// A chunk may span the window without containing any sample in it.
+	// The empty iterator must still occupy its place in the merge's series heap.
+	var count int64
 	for _, c := range r.chunks {
 		if c.MaxTime >= start && c.MinTime <= end &&
 			!(tombstones.Interval{Mint: c.MinTime, Maxt: c.MaxTime}).IsSubrange(r.deleted) {
-			return true
+			count++
 		}
 	}
-	return false
+	return count
 }
 
 // Use the query-time merge used by Prometheus TSDB. At an equal timestamp

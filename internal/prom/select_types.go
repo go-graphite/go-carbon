@@ -2,6 +2,7 @@ package prom
 
 import (
 	"errors"
+	"fmt"
 	"unicode/utf8"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
@@ -32,11 +33,25 @@ func (m Matcher) Compile() (*labels.Matcher, error) {
 	return labels.NewMatcher(typ, m.Name, m.Value)
 }
 
-// SelectRequest asks for raw samples within inclusive millisecond bounds.
+// SelectRequest asks for samples or discovery data within inclusive millisecond bounds.
 type SelectRequest struct {
 	Tenant     string
 	Matchers   []Matcher
 	Start, End int64
+	LabelsOnly bool
+	Label      string
+}
+
+func (r SelectRequest) CompileMatchers() ([]*labels.Matcher, error) {
+	matchers := make([]*labels.Matcher, 0, len(r.Matchers))
+	for _, m := range r.Matchers {
+		matcher, err := m.Compile()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidSelect, err)
+		}
+		matchers = append(matchers, matcher)
+	}
+	return matchers, nil
 }
 
 type SelectSeries struct {

@@ -102,3 +102,61 @@ func TestPromReadOnlyWriterSettings(t *testing.T) {
 		t.Fatalf("missing inventory reached listener startup: %v", err)
 	}
 }
+
+func TestPromQueryConfig(t *testing.T) {
+	const settings = `
+[whisper]
+enabled = false
+[tcp]
+enabled = false
+[udp]
+enabled = false
+[pickle]
+enabled = false
+[grpc]
+enabled = false
+[carbonlink]
+enabled = false
+[carbonserver]
+enabled = true
+[v2]
+enabled = true
+prom-read-only = true
+`
+	root := t.TempDir()
+	path := filepath.Join(root, "carbon.conf")
+	for _, tc := range []struct {
+		name, extra, wantErr string
+	}{
+		{name: "absent"},
+		{name: "present", extra: "[v2.prom-query]\nmax_fetched_series_per_query = 3\nmax_fetched_chunks_per_query = 4\nmax_samples_per_query = 5\n"},
+		{name: "negative", extra: "[v2.prom-query]\nmax_fetched_chunks_per_query = -1\n", wantErr: "max_fetched_chunks_per_query must be non-negative"},
+		{name: "unknown", extra: "[v2.prom-query]\nmax_samples = 3\n", wantErr: "unsupported v2.prom-read-only setting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(settings+"prom-parts-path = '"+root+"'\n"+tc.extra), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := ReadConfig(path)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("read config = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := cfg.V2.PromQuery
+			if tc.extra == "" {
+				if q != nil {
+					t.Fatalf("unconfigured query limits = %+v", q)
+				}
+				return
+			}
+			if q == nil || q.MaxFetchedSeries != 3 || q.MaxFetchedChunks != 4 || q.MaxSamples != 5 {
+				t.Fatalf("query limits = %+v", q)
+			}
+		})
+	}
+}

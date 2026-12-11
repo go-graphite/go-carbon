@@ -27,7 +27,7 @@ import (
 // part files must remain immutable while open. A new inventory requires a
 // new Reader.
 type Reader struct {
-	mu     sync.RWMutex // A Select pins the snapshot until it finishes.
+	mu     sync.RWMutex // Each request pins the snapshot until it finishes.
 	blocks []sealedBlock
 }
 
@@ -251,36 +251,57 @@ func (r *Reader) Close() error {
 	return err
 }
 
-func (r *Reader) Select(ctx context.Context, req prom.SelectRequest) ([]prom.SelectSeries, error) {
+func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]sealedBlock, []*labels.Matcher, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	matchers := make([]*labels.Matcher, 0, len(req.Matchers))
-	for _, m := range req.Matchers {
-		matcher, err := m.Compile()
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", prom.ErrInvalidSelect, err)
-		}
-		matchers = append(matchers, matcher)
+	matchers, err := req.CompileMatchers()
+	if err != nil {
+		return nil, nil, err
 	}
 	if err := validateSelect(req.Tenant, req.Start, req.End, matchers); err != nil {
-		return nil, fmt.Errorf("%w: %v", prom.ErrInvalidSelect, err)
+		return nil, nil, fmt.Errorf("%w: %v", prom.ErrInvalidSelect, err)
 	}
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	if r.blocks == nil {
-		return nil, os.ErrClosed
+		r.mu.RUnlock()
+		return nil, nil, os.ErrClosed
+	}
+	return r.blocks, matchers, nil
+}
+
+func (b sealedBlock) matches(req prom.SelectRequest) bool {
+	m := b.manifest
+	return m.Tenant == req.Tenant && m.SourceBounds.MinTime <= req.End && m.SourceBounds.MaxTime > req.Start
+}
+
+func (r *Reader) Select(ctx context.Context, req prom.SelectRequest) ([]prom.SelectSeries, error) {
+	return r.SelectWithLimits(ctx, req, prom.QueryLimits{})
+}
+
+// SelectWithLimits applies request-local tenant bounds before publishing any result.
+func (r *Reader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]prom.SelectSeries, error) {
+	blocks, matchers, err := r.pinSelect(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+
+	accounting := queryAccounting{limits: limits}
+	if req.LabelsOnly {
+		// Series discovery accounts for matching series without reading samples.
+		accounting.limits.MaxFetchedChunks = 0
+		accounting.limits.MaxSamples = 0
 	}
 	var sets []storage.SeriesSet
-	for _, b := range r.blocks {
-		m := b.manifest
-		if m.Tenant != req.Tenant || m.SourceBounds.MinTime > req.End || m.SourceBounds.MaxTime <= req.Start {
+	for _, b := range blocks {
+		if !b.matches(req) {
 			continue
 		}
 		var rows []storage.Series
 		for _, part := range b.parts {
 			var err error
-			rows, err = part.selectRows(ctx, req, matchers, rows)
+			rows, err = part.selectRows(ctx, req, matchers, &accounting, rows)
 			if err != nil {
 				return nil, err
 			}
@@ -290,7 +311,20 @@ func (r *Reader) Select(ctx context.Context, req prom.SelectRequest) ([]prom.Sel
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
 	var out []prom.SelectSeries
-	err := visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample) error {
+	if req.LabelsOnly {
+		merged := storage.NewMergeSeriesSet(sets, 0, storage.ChainedSeriesMerge)
+		for merged.Next() {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			out = append(out, prom.SelectSeries{Labels: merged.At().Labels()})
+		}
+		if err := errors.Join(ctx.Err(), merged.Err()); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	err = visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample) error {
 		samples := make([]prom.SelectSample, len(points))
 		for i, p := range points {
 			samples[i] = prom.SelectSample(p)
@@ -304,7 +338,7 @@ func (r *Reader) Select(ctx context.Context, req prom.SelectRequest) ([]prom.Sel
 	return out, nil
 }
 
-func (p sealedPart) selectRows(ctx context.Context, req prom.SelectRequest, matchers []*labels.Matcher, rows []storage.Series) ([]storage.Series, error) {
+func (p sealedPart) selectRows(ctx context.Context, req prom.SelectRequest, matchers []*labels.Matcher, accounting *queryAccounting, rows []storage.Series) ([]storage.Series, error) {
 	data := partFrameCursor{ctx: ctx, part: p}
 	defer data.close()
 	var runData bytes.Buffer
@@ -328,14 +362,25 @@ func (p sealedPart) selectRows(ctx context.Context, req prom.SelectRequest, matc
 		if uint64(runData.Len()) != row.Bytes {
 			return nil, io.ErrUnexpectedEOF
 		}
-		if err := source.decodeRun(runData.Bytes(), p.desc.blockBounds(), &sealed); err != nil {
+		if err := source.readRun(runData.Bytes(), p.desc.blockBounds(), &sealed, !req.LabelsOnly); err != nil {
 			return nil, err
 		}
 		if sealed.chunks[0].MinTime != row.MinMS || sealed.chunks[len(sealed.chunks)-1].MaxTime != row.MaxMS {
 			return nil, errors.New("source chunks do not cover run bounds")
 		}
-		if !sourceRunOverlaps(sealed, req.Start, req.End) {
+		count := countSourceChunks(sealed, req.Start, req.End)
+		if count == 0 {
 			continue
+		}
+		if err := accounting.addSeries(row.key); err != nil {
+			return nil, err
+		}
+		if req.LabelsOnly {
+			rows = append(rows, &storage.SeriesEntry{Lset: row.key})
+			continue
+		}
+		if err := accounting.addChunks(count); err != nil {
+			return nil, err
 		}
 		points, err := decoder.decode(ctx, sealed)
 		if err != nil {
@@ -343,6 +388,9 @@ func (p sealedPart) selectRows(ctx context.Context, req prom.SelectRequest, matc
 		}
 		first := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= req.Start })
 		last := sort.Search(len(points), func(i int) bool { return points[i].Timestamp > req.End })
+		if err := accounting.addSamples(int64(last - first)); err != nil {
+			return nil, err
+		}
 		selected := importedSamples(slices.Clone(points[first:last]))
 		rows = append(rows, &storage.SeriesEntry{
 			Lset: row.key,

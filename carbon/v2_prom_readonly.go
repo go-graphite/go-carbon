@@ -8,13 +8,20 @@ import (
 	"strings"
 
 	"github.com/go-graphite/go-carbon/carbonserver"
+	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
 type v2Config struct {
-	Enabled       bool   `toml:"enabled"`
-	PromReadOnly  bool   `toml:"prom-read-only"`
-	PromPartsPath string `toml:"prom-parts-path"`
+	Enabled       bool             `toml:"enabled"`
+	PromReadOnly  bool             `toml:"prom-read-only"`
+	PromPartsPath string           `toml:"prom-parts-path"`
+	PromQuery     *promQueryConfig `toml:"prom-query"`
+}
+
+type promQueryConfig struct {
+	prom.QueryLimits
+	OverridesFile string `toml:"overrides-file"`
 }
 
 func (cfg *Config) promReadOnly() bool {
@@ -26,7 +33,7 @@ func validateV2Config(cfg *Config) error {
 	if v == nil {
 		return nil
 	}
-	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" {
+	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromQuery == nil {
 		return nil
 	}
 	if !cfg.promReadOnly() {
@@ -46,6 +53,11 @@ func validateV2Config(cfg *Config) error {
 		cfg.Dump.StoreInputHandoff || cfg.InputLog.Enabled {
 		return errors.New("v2.prom-read-only requires disabling classic storage, receivers, tags, buckyd, dump, and input-log")
 	}
+	if v.PromQuery != nil {
+		if err := v.PromQuery.QueryLimits.Validate(); err != nil {
+			return fmt.Errorf("v2.prom-query: %w", err)
+		}
+	}
 	for _, key := range cfg.unknownKeys {
 		if strings.EqualFold(key[0], "v2") {
 			return fmt.Errorf("unsupported v2.prom-read-only setting %q", key.String())
@@ -55,7 +67,16 @@ func validateV2Config(cfg *Config) error {
 }
 
 func (app *App) startV2PromReadOnly() error {
-	parts, err := prompart.OpenReader(context.Background(), app.Config.V2.PromPartsPath)
+	config := app.Config.V2
+	var policy prom.QueryLimitPolicy
+	if q := config.PromQuery; q != nil {
+		var err error
+		policy, err = prom.LoadQueryLimitPolicy(q.QueryLimits, q.OverridesFile)
+		if err != nil {
+			return fmt.Errorf("v2.prom-query: %w", err)
+		}
+	}
+	parts, err := prompart.OpenReader(context.Background(), config.PromPartsPath)
 	if err != nil {
 		return fmt.Errorf("open sealed Prometheus inventory: %w", err)
 	}
@@ -63,6 +84,7 @@ func (app *App) startV2PromReadOnly() error {
 	conf := app.Config.Carbonserver
 	listener := carbonserver.NewCarbonserverListener(nil)
 	listener.SetPromParts(parts)
+	listener.SetPromQueryLimits(policy)
 	listener.SetReadTimeout(conf.ReadTimeout.Value())
 	listener.SetIdleTimeout(conf.IdleTimeout.Value())
 	listener.SetWriteTimeout(conf.WriteTimeout.Value())

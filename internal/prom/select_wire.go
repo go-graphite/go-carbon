@@ -27,7 +27,7 @@ func DecodeSelectRequest(b []byte) (SelectRequest, error) {
 	var version uint64
 	err := walkSelectWire(b, func(n protowire.Number, typ protowire.Type, data []byte, v uint64) error {
 		switch n {
-		case 1, 4, 5:
+		case 1, 4, 5, 7, 16:
 			if typ != protowire.VarintType {
 				return errSelectType
 			}
@@ -38,6 +38,15 @@ func DecodeSelectRequest(b []byte) (SelectRequest, error) {
 				req.Start = int64(v)
 			case 5:
 				req.End = int64(v)
+			case 7, 16:
+				if v > 1 {
+					return errors.New("invalid select boolean")
+				}
+				if n == 7 {
+					req.LabelsOnly = v != 0
+				}
+				// Federation is implemented by the frontend. The backend
+				// always serves exactly the tenant specified in the request.
 			}
 		case 2, 3:
 			if typ != protowire.BytesType {
@@ -68,6 +77,15 @@ func DecodeSelectRequest(b []byte) (SelectRequest, error) {
 				return err
 			}
 			req.Matchers = append(req.Matchers, matcher)
+		case 8, 11:
+			if typ != protowire.BytesType {
+				return errSelectType
+			}
+			if n == 8 {
+				req.Label = string(data)
+			} else if string(data) != "series" {
+				return errors.New("unsupported select function")
+			}
 		default:
 			return errors.New("unsupported select request field")
 		}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
@@ -26,7 +27,7 @@ func TestClassicRoutesWithoutPromReadOnly(t *testing.T) {
 			t.Errorf("classic route %q = %q", path, got)
 		}
 	}
-	for _, path := range []string{promSelectPath, "/ready"} {
+	for _, path := range []string{promSelectPath, promLabelsPath, promLabelValuesPath, "/ready"} {
 		if _, got := mux.Handler(httptest.NewRequest(http.MethodPost, path, nil)); got != "" {
 			t.Errorf("classic listener registered %q", got)
 		}
@@ -36,6 +37,11 @@ func TestClassicRoutesWithoutPromReadOnly(t *testing.T) {
 	for _, path := range routes {
 		if _, got := mux.Handler(httptest.NewRequest(http.MethodGet, path, nil)); got != "" {
 			t.Errorf("read-only listener registered classic route %q", got)
+		}
+	}
+	for _, path := range []string{promSelectPath, promLabelsPath, promLabelValuesPath} {
+		if _, got := mux.Handler(httptest.NewRequest(http.MethodPost, path, nil)); got != path {
+			t.Errorf("read-only listener did not register %q", path)
 		}
 	}
 	w := httptest.NewRecorder()
@@ -80,5 +86,43 @@ func TestPromSelectInvalidRequest(t *testing.T) {
 	mux.ServeHTTP(w, req)
 	if w.Body.Len() != 0 || w.Header().Get("Content-Type") != "" {
 		t.Fatal("canceled select published a response")
+	}
+}
+
+func TestPromDiscoveryRequestErrors(t *testing.T) {
+	listener := NewCarbonserverListener(nil)
+	listener.SetPromParts(new(prompart.Reader))
+	mux := listener.newHTTPMux()
+	body, err := hex.DecodeString("0801120464656d6f20002800")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path       string
+		tenant     string
+		deadline   bool
+		wantStatus int
+		wantBody   string
+	}{
+		{promLabelValuesPath, "", false, http.StatusBadRequest, "label required\n"},
+		{promLabelsPath, "other", false, http.StatusBadRequest, "tenant header and select request disagree\n"},
+		{promLabelsPath, "", true, http.StatusGatewayTimeout, "per-tenant limit exceeded: query_timeout (limit: request deadline)\n"},
+		{promSelectPath, "", true, http.StatusGatewayTimeout, "per-tenant limit exceeded: query_timeout (limit: request deadline)\n"},
+	} {
+		ctx := t.Context()
+		if tc.deadline {
+			bounded, cancel := context.WithDeadline(ctx, time.Time{})
+			defer cancel()
+			ctx = bounded
+		}
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, tc.path, bytes.NewReader(body))
+		if tc.tenant != "" {
+			r.Header.Set("X-Scope-OrgID", tc.tenant)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != tc.wantStatus || w.Body.String() != tc.wantBody {
+			t.Errorf("%s returned %d %q, want %d %q", tc.path, w.Code, w.Body, tc.wantStatus, tc.wantBody)
+		}
 	}
 }
