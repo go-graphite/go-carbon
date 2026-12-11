@@ -27,7 +27,7 @@ func TestClassicRoutesWithoutPromReadOnly(t *testing.T) {
 			t.Errorf("classic route %q = %q", path, got)
 		}
 	}
-	for _, path := range []string{promSelectPath, promLabelsPath, promLabelValuesPath, "/ready"} {
+	for _, path := range []string{promSelectPath, promLabelsPath, promLabelValuesPath, promCachePath, "/ready"} {
 		if _, got := mux.Handler(httptest.NewRequest(http.MethodPost, path, nil)); got != "" {
 			t.Errorf("classic listener registered %q", got)
 		}
@@ -39,7 +39,7 @@ func TestClassicRoutesWithoutPromReadOnly(t *testing.T) {
 			t.Errorf("read-only listener registered classic route %q", got)
 		}
 	}
-	for _, path := range []string{promSelectPath, promLabelsPath, promLabelValuesPath} {
+	for _, path := range []string{promSelectPath, promLabelsPath, promLabelValuesPath, promCachePath} {
 		if _, got := mux.Handler(httptest.NewRequest(http.MethodPost, path, nil)); got != path {
 			t.Errorf("read-only listener did not register %q", path)
 		}

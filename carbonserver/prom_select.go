@@ -136,12 +136,16 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	var sourceSeries bool
 	var values []string
 	var version byte
+	var cacheVersion string
 	limits := listener.promQueryLimits.ForTenant(req.Tenant)
 	source := listener.promSource(req.Tenant)
 	if isSelect {
 		xor := r.Header.Get(prom.SelectChunksHeader) == "xor"
 		pack := local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed"
 		parts, imported := source.(*prompart.Reader)
+		if imported {
+			cacheVersion = promSelectCacheVersion(r, parts, req.Tenant, limits)
+		}
 		sourceSeries = imported && !xor && !req.LabelsOnly && req.Mode == 0 &&
 			r.Header.Get(prom.SelectMetadataHeader) == "chunks"
 		demand := imported && !xor && !req.LabelsOnly && req.Mode == 0 && limits == (promwire.QueryLimits{})
@@ -203,6 +207,9 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		return
 	}
 	w.Header().Set("Content-Type", promwire.SelectContentType)
+	if cacheVersion != "" {
+		w.Header().Set(promCacheVersionHeader, cacheVersion)
+	}
 	if isSelect {
 		var capabilities [3]string
 		tokens := capabilities[:0]

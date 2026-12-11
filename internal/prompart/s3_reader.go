@@ -145,12 +145,14 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 		if err != nil {
 			return nil, fmt.Errorf("open S3 inventory %q: %w", shard, err)
 		}
+		block.manifestPin = pin
 		r.blocks = append(r.blocks, block)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	r.sortBlocks()
+	r.versions.enabled = true
 	return r, nil
 }
 

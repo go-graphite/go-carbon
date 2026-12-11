@@ -2945,6 +2945,7 @@ func (listener *CarbonserverListener) newHTTPMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	if listener.hasPromSource() {
 		mux.HandleFunc(promSelectPath, listener.promSelectHandler)
+		mux.HandleFunc(promCachePath, listener.promCacheValidate)
 		mux.HandleFunc("GET "+promapi.SelectCapabilitiesPath, listener.promSelectCapabilitiesHandler)
 		mux.HandleFunc(promLabelsPath, listener.promSelectHandler)
 		mux.HandleFunc(promLabelValuesPath, listener.promSelectHandler)
