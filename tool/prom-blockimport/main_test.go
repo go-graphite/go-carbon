@@ -96,6 +96,15 @@ func TestRunVerify(t *testing.T) {
 	if code := run(t.Context(), selectArgs, &out, &stderr); code != 0 || stderr.Len() != 0 || out.String() != "[]\n" {
 		t.Fatalf("inventory select code = %d, stdout = %q, stderr = %q", code, &out, &stderr)
 	}
+	out.Reset()
+	images := filepath.Join(filepath.Dir(dir), "images")
+	if err := os.Mkdir(images, 0700); err != nil {
+		t.Fatal(err)
+	}
+	prepareArgs := []string{"prepare-indexes", "-inventory", batch.Inventory, "-output", images}
+	if code := run(t.Context(), prepareArgs, &out, &stderr); code != 0 || stderr.Len() != 0 || out.String() != "Prepared 0 index images\n" {
+		t.Fatalf("prepare-indexes code = %d, stdout = %q, stderr = %q", code, &out, &stderr)
+	}
 
 }
 
@@ -113,6 +122,7 @@ func TestRunVerifyErrors(t *testing.T) {
 		{"ambiguous import destination", []string{"import", "-tenant", "example", "-dest", "part", "-root", "store", dir}, 2, "Usage:"},
 		{"batch cap needs a root", []string{"import", "-tenant", "example", "-dest", "part", "-batch-series", "1", dir}, 2, "Usage:"},
 		{"zero batch cap", []string{"import", "-tenant", "example", "-root", "store", "-part-bytes", "0", dir}, 2, "Usage:"},
+		{"image output required", []string{"prepare-indexes", "-inventory", dir}, 2, "-output"},
 		{"ambiguous select input", []string{"select", "-tenant", "example", "-start", "1", "-end", "1", "-inventory", "store", "part", "digest"}, 2, "Usage:"},
 		{"import tenant required", []string{"import", "-dest", "part", dir}, 2, "Usage:"},
 		{"import validation error", []string{"import", "-tenant", "example", "-dest", "part", dir}, 1, "read meta.json"},

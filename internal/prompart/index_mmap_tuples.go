@@ -1,0 +1,62 @@
+package prompart
+
+import (
+	"sort"
+	"strings"
+
+	"github.com/go-graphite/go-carbon/internal/v2part"
+)
+
+// The canonical index limits each tuple to MaxNameBytes. Even when all
+// labels have empty values, a pair costs at least two length bytes there.
+const maxTupleImageBytes = (v2part.MaxNameBytes / 2) * 8
+
+func (m *mappedIndex) tuple(i int) []byte {
+	return sectionRecord(m.tupleEnds, m.tupleIDs, i, ^uint32(0))
+}
+
+func (m *mappedIndex) labelValue(tuple []byte, name string) (string, bool) {
+	i := sort.Search(len(tuple)/8, func(i int) bool {
+		return m.symbol(imageOrder.Uint32(tuple[i*8:])) >= name
+	})
+	if i < len(tuple)/8 && m.symbol(imageOrder.Uint32(tuple[i*8:])) == name {
+		return m.symbol(imageOrder.Uint32(tuple[i*8+4:])), true
+	}
+	return "", false
+}
+
+func (m *mappedIndex) validTuple(tuple []byte) bool {
+	end := uint32(len(m.symbolEnds) / 4)
+	var previous string
+	for ; len(tuple) != 0; tuple = tuple[8:] {
+		id, value := imageOrder.Uint32(tuple), imageOrder.Uint32(tuple[4:])
+		if id >= end || value >= end {
+			return false
+		}
+		name := m.symbol(id)
+		if name <= previous {
+			return false
+		}
+		previous = name
+	}
+	return true
+}
+
+func (m *mappedIndex) compareTuples(a, b []byte) int {
+	for len(a) != 0 && len(b) != 0 {
+		x, y := imageOrder.Uint32(a), imageOrder.Uint32(b)
+		if x != y {
+			if order := strings.Compare(m.symbol(x), m.symbol(y)); order != 0 {
+				return order
+			}
+		}
+		x, y = imageOrder.Uint32(a[4:]), imageOrder.Uint32(b[4:])
+		if x != y {
+			if order := strings.Compare(m.symbol(x), m.symbol(y)); order != 0 {
+				return order
+			}
+		}
+		a, b = a[8:], b[8:]
+	}
+	return len(a) - len(b)
+}

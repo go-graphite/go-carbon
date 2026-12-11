@@ -120,3 +120,25 @@ merge. Blocks enter the merge ordered by their original minimum time and ULID.
 For conflicting samples at the same timestamp, the first iterator selected by
 that merge supplies the value and the other samples at that timestamp are
 skipped. A different window can change which iterator wins.
+
+## Prepare optional memory-mapped indexes
+
+```sh
+mkdir -p ./index-images
+./prom-blockimport prepare-indexes -inventory ./import-store -output ./index-images
+```
+
+The command also accepts the path to one committed inventory. It verifies
+and processes one sealed part at a time, then atomically publishes a
+read-only image named by that part's descriptor SHA-256. A separate image
+directory lets the inventory and its canonical files be mounted read-only.
+
+Set `prom-mmap-index-dir` to the absolute image directory in an enabled
+`[v2]` Prometheus read-only configuration. On Linux and macOS, go-carbon
+checks the image's descriptor binding, checksum and section bounds before
+using it. It verifies the canonical index and data against the descriptor.
+The reader uses its decoded index for missing or invalid images and on
+platforms without mapping support. The default configuration uses the
+existing decoded reader. Keep image files immutable while a reader has
+them open. The preparation command replaces images by rename, which lets
+an open reader retain its existing mapping until it closes.

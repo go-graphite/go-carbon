@@ -33,18 +33,25 @@ type rowRange struct{ start, end uint32 }
 
 const rowRangeBytes = 8
 
-// candidates uses a metric equality first, then a metric regexp or negation.
-// The remaining predicates still use the original Prometheus matchers.
-func (q *queryIndex) candidates(ctx context.Context, matchers []*labels.Matcher) ([]rowRange, error) {
+// Prefer metric equality, then a metric regexp or negation. The remaining
+// predicates still use the original Prometheus matchers.
+func metricMatcher(matchers []*labels.Matcher) *labels.Matcher {
 	var metric *labels.Matcher
 	for _, m := range matchers {
-		if m.Name != prom.NameLabel {
-			continue
+		if m.Name == prom.NameLabel {
+			if m.Type == labels.MatchEqual {
+				return m
+			}
+			metric = m
 		}
-		if m.Type == labels.MatchEqual {
-			return q.metrics[m.Value], nil
-		}
-		metric = m
+	}
+	return metric
+}
+
+func (q *queryIndex) candidates(ctx context.Context, matchers []*labels.Matcher) ([]rowRange, error) {
+	metric := metricMatcher(matchers)
+	if metric != nil && metric.Type == labels.MatchEqual {
+		return q.metrics[metric.Value], nil
 	}
 	all := []rowRange{{0, uint32(len(q.offsets) - 1)}}
 	if metric == nil {
@@ -71,7 +78,7 @@ func (q *queryIndex) candidates(ctx context.Context, matchers []*labels.Matcher)
 
 func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, window *sourceWindow, caches *readCaches, visit func(int) error) error {
 	visitRow := func(row int) error {
-		run := p.runs[row]
+		run := p.runAt(row)
 		if window != nil && !window.overlaps(run.MinMS, run.MaxMS) {
 			return nil
 		}
@@ -82,7 +89,7 @@ func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, win
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			run := p.runs[row]
+			run := p.runAt(row)
 			if (window == nil || window.overlaps(run.MinMS, run.MaxMS)) && matchLabels(key, plan.matchers) {
 				if err := visit(row); err != nil {
 					return err
@@ -92,9 +99,10 @@ func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, win
 		return nil
 	}
 
-	postings := &caches.postings
 	key := postingsKey{p.index, plan.postingsID}
-	if postings.budget > 0 {
+	var postings *byteCache[postingsKey, []rowRange]
+	if caches != nil && caches.postings.budget > 0 {
+		postings = &caches.postings
 		if hits, ok := postings.get(key); ok {
 			return visitPostings(ctx, hits, visitRow)
 		}
@@ -107,8 +115,11 @@ func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, win
 	// Collect only an entry that can fit. Continue the same ordered walk when
 	// a selector's postings exceed the cache budget.
 	var hits []rowRange
-	maxRanges := int(min(int64(len(p.runs)), max(0, postings.budget-cacheEntryOverhead)/rowRangeBytes))
-	cacheable := postings.budget >= cacheEntryOverhead
+	var maxRanges int
+	cacheable := postings != nil && postings.budget >= cacheEntryOverhead
+	if cacheable {
+		maxRanges = int(min(int64(p.rowCount()), (postings.budget-cacheEntryOverhead)/rowRangeBytes))
+	}
 	err = visitPostings(ctx, candidates, func(row int) error {
 		if !p.index.matches(row, plan.matchers) {
 			return nil

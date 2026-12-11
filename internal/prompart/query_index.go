@@ -43,6 +43,13 @@ func (p selectPlan) matchesBlock(b sealedBlock) bool {
 	return m.Tenant == p.tenant && m.SourceBounds.MinTime <= p.window.end && m.SourceBounds.MaxTime > p.window.start
 }
 
+type partQueryIndex interface {
+	candidates(context.Context, []*labels.Matcher) ([]rowRange, error)
+	matches(int, []*labels.Matcher) bool
+	labelsAt(int, *labels.ScratchBuilder) labels.Labels
+	collectLabels(int, string, map[string]struct{})
+}
+
 // queryIndex keeps one copy of each label symbol per part. Rows contain only
 // symbol IDs. Metric postings are sorted, disjoint runs of row ordinals.
 type queryIndex struct {
@@ -108,10 +115,13 @@ func (q *queryIndex) labelPairs(row int) []uint32 {
 }
 
 func (p *sealedPart) labelsAt(row int, builder *labels.ScratchBuilder) labels.Labels {
-	if p.index == nil {
-		return p.keys[row]
+	if p.index != nil {
+		return p.index.labelsAt(row, builder)
 	}
-	q := p.index
+	return p.keys[row]
+}
+
+func (q *queryIndex) labelsAt(row int, builder *labels.ScratchBuilder) labels.Labels {
 	builder.Reset()
 	pairs := q.labelPairs(row)
 	for i := 0; i < len(pairs); i += 2 {
