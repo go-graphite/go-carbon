@@ -134,7 +134,7 @@ func (p *sealedPart) visitSparseViews(ctx context.Context, metric *labels.Matche
 		reader := bufio.NewReaderSize(&stream, 4096)
 		var scratch sourceRowKeyScratch
 		builder := labels.NewScratchBuilder(16)
-		var terms [][]uint64
+		var terms []sparseFilterTerm
 		if s.directory.filtered {
 			terms = sparseFilterTerms(plan.matchers)
 		}
@@ -153,6 +153,7 @@ func (p *sealedPart) visitSparseViews(ctx context.Context, metric *labels.Matche
 				end++
 			}
 			stream.pos, stream.end = spans[i].index, spans[end-1].end
+			stream.ahead, stream.terms = spans[end:], terms
 			reader.Reset(&stream)
 			offset := spans[i].data
 			for ; i < end; i++ {
@@ -278,18 +279,21 @@ func (s *sparsePart) readBoundaries(ctx context.Context) error {
 // The cache owns authenticated decoded frames. On a miss, read through the
 // pinned canonical descriptor and verify the exact bytes before decoding.
 type sparseStream struct {
-	ctx     context.Context
-	part    *sparsePart
-	cache   *byteCache[blockKey, []byte]
-	pos     uint64
-	end     uint64
-	current uint64
-	raw     []byte
-	misses  int
-	decoder *partFrameReader
-	budget  s3QueryBudget
-	fetched []s3FrameResult
-	first   uint64
+	ctx        context.Context
+	part       *sparsePart
+	cache      *byteCache[blockKey, []byte]
+	pos        uint64
+	end        uint64
+	current    uint64
+	raw        []byte
+	misses     int
+	decoder    *partFrameReader
+	budget     s3QueryBudget
+	ahead      []sparseSpan
+	terms      []sparseFilterTerm
+	fetched    []s3FrameResult
+	fetchedIDs [s3BatchFrames]uint64
+	next       int
 }
 
 func (s *sparseStream) close() {
@@ -363,20 +367,44 @@ func (s *sparseStream) readFrame(i uint64) ([]byte, error) {
 	return raw, nil
 }
 
-// Fetch a bounded window within the current metric span. Reuse the same
-// coalescer and on-disk range cache as the data path. Decode only demanded
-// frames so a corrupt prefetched frame outside the visited rows stays inert.
-func (s *sparseStream) readRemoteFrame(i uint64, key blockKey) ([]byte, error) {
-	if i < s.first || i-s.first >= uint64(len(s.fetched)) {
-		var ids [s3BatchFrames]uint64
-		end := min((s.end-1)/dataBlockSize+1, i+uint64(len(ids)))
-		for j := i; j < end; j++ {
-			ids[j-i] = j
+// Fetch the current span and nearby surviving spans together. The range
+// reader applies the same gap and byte limits used for data reads.
+func (s *sparseStream) fetchRemoteFrames(first uint64) {
+	ids := appendSparseFrameIDs(s.fetchedIDs[:0], first, s.end)
+	for i := range s.ahead {
+		if len(ids) == cap(ids) {
+			break
 		}
-		s.fetched = s.part.remote.readFrames(s.ctx, s.budget, ids[:end-i])
-		s.first = i
+		span := &s.ahead[i]
+		last := ids[len(ids)-1]
+		start := span.index / dataBlockSize
+		if start > last && s.part.remote.frame(start).offset-s.part.remote.frame(last).end > s3RangeGap {
+			break
+		}
+		if span.filter.matches(s.terms) {
+			ids = appendSparseFrameIDs(ids, max(start, last+1), span.end)
+		}
 	}
-	result := s.fetched[i-s.first]
+	s.fetched = s.part.remote.readFrames(s.ctx, s.budget, ids)
+	s.next = 0
+}
+
+func appendSparseFrameIDs(ids []uint64, first, endOffset uint64) []uint64 {
+	end := min((endOffset-1)/dataBlockSize+1, first+uint64(cap(ids)-len(ids)))
+	for i := first; i < end; i++ {
+		ids = append(ids, i)
+	}
+	return ids
+}
+
+func (s *sparseStream) readRemoteFrame(i uint64, key blockKey) ([]byte, error) {
+	for s.next < len(s.fetched) && s.fetchedIDs[s.next] < i {
+		s.next++
+	}
+	if s.next == len(s.fetched) || s.fetchedIDs[s.next] != i {
+		s.fetchRemoteFrames(i)
+	}
+	result := s.fetched[s.next]
 	if result.err != nil {
 		return nil, result.err
 	}

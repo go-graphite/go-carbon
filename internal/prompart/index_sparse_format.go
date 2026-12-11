@@ -19,7 +19,7 @@ import (
 
 const (
 	sparseIndexMagic    = "GCPSIDR1"
-	sparseFilterMagic   = "GCPSIDR2"
+	sparseFilterMagic   = "GCPSIDR3"
 	sparseIndexName     = "index.sparse"
 	maxSparseIndexBytes = 64 << 20
 	sparseFrameBytes    = 4 + sha256.Size
@@ -128,7 +128,10 @@ func readSparseDirectory(raw []byte, digest v2part.Digest, desc partDescriptor) 
 		}
 		span := sparseSpan{sparseAnchor: a, rows: uint32(rows)}
 		if d.filtered {
-			if _, err := io.ReadFull(in, span.filter[:]); err != nil {
+			if _, err := io.ReadFull(in, span.filter.omitted[:]); err != nil {
+				return d, errSparseIndex
+			}
+			if _, err := io.ReadFull(in, span.filter.pairs[:]); err != nil {
 				return d, errSparseIndex
 			}
 		}
@@ -214,7 +217,7 @@ func deriveSparseDirectory(ctx context.Context, digest v2part.Digest, desc partD
 	var anchor, last sparseAnchor
 	var count, spanRows uint64
 	var metric string
-	var filter spanFilter
+	filter := make(spanFilterBuilder)
 	flush := func() {
 		if spanRows != 0 {
 			spans = binary.AppendUvarint(spans, anchor.index)
@@ -222,8 +225,9 @@ func deriveSparseDirectory(ctx context.Context, digest v2part.Digest, desc partD
 			spans = binary.AppendUvarint(spans, spanRows)
 			spans = appendText(spans, metric)
 			if fullFrames {
-				spans = append(spans, filter[:]...)
-				clear(filter[:])
+				f := filter.flush()
+				spans = append(spans, f.omitted[:]...)
+				spans = append(spans, f.pairs[:]...)
 			}
 			count++
 		}
@@ -265,11 +269,7 @@ func deriveSparseDirectory(ctx context.Context, digest v2part.Digest, desc partD
 			anchor, metric, spanRows = last, next, 0
 		}
 		if fullFrames {
-			key.Range(func(l labels.Label) {
-				if l.Name != prom.NameLabel {
-					filter.add(spanFilterHash(l.Name, l.Value))
-				}
-			})
+			key.Range(filter.add)
 		}
 		spanRows++
 	}

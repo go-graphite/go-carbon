@@ -12,31 +12,84 @@ const spanFilterBytes = 4 * dataBlockSize
 
 // Each range starts at a complete row. A positive matcher can rule out
 // the range without opening its frames when all of its values are absent.
-type spanFilter [64]byte
-
-func spanFilterHash(name, value string) uint64 {
-	return bits.RotateLeft64(xxhash.Sum64String(name), 19) ^ xxhash.Sum64String(value)
+type spanFilter struct {
+	// An omitted name disables pruning on labels with many distinct values.
+	omitted [16]byte
+	pairs   [48]byte
 }
 
-func (f *spanFilter) add(hash uint64) {
+type spanLabelValues struct {
+	pairs [4]uint64
+	count int
+}
+
+type spanFilterBuilder map[uint64]spanLabelValues
+
+func (b spanFilterBuilder) add(l labels.Label) {
+	if l.Name == prom.NameLabel {
+		return
+	}
+	name := xxhash.Sum64String(l.Name)
+	values := b[name]
+	if values.count > len(values.pairs) {
+		return
+	}
+	pair := spanFilterHash(name, l.Value)
+	for _, known := range values.pairs[:values.count] {
+		if known == pair {
+			return
+		}
+	}
+	if values.count < len(values.pairs) {
+		values.pairs[values.count] = pair
+	}
+	values.count++
+	b[name] = values
+}
+
+func (b spanFilterBuilder) flush() spanFilter {
+	var f spanFilter
+	for name, values := range b {
+		if values.count > len(values.pairs) {
+			addSpanFilterBits(f.omitted[:], name)
+			continue
+		}
+		for _, pair := range values.pairs[:values.count] {
+			addSpanFilterBits(f.pairs[:], pair)
+		}
+	}
+	clear(b)
+	return f
+}
+
+func spanFilterHash(name uint64, value string) uint64 {
+	return bits.RotateLeft64(name, 19) ^ xxhash.Sum64String(value)
+}
+
+func addSpanFilterBits(filter []byte, hash uint64) {
 	for shift := range 3 {
-		bit := (hash >> (9 * shift)) & (8*uint64(len(f)) - 1)
-		f[bit/8] |= 1 << (bit % 8)
+		bit := (hash >> (19 * shift)) % (8 * uint64(len(filter)))
+		filter[bit/8] |= 1 << (bit % 8)
 	}
 }
 
-func (f *spanFilter) contains(hash uint64) bool {
+func spanFilterContains(filter []byte, hash uint64) bool {
 	for shift := range 3 {
-		bit := (hash >> (9 * shift)) & (8*uint64(len(f)) - 1)
-		if f[bit/8]&(1<<(bit%8)) == 0 {
+		bit := (hash >> (19 * shift)) % (8 * uint64(len(filter)))
+		if filter[bit/8]&(1<<(bit%8)) == 0 {
 			return false
 		}
 	}
 	return true
 }
 
-func sparseFilterTerms(matchers []*labels.Matcher) [][]uint64 {
-	var terms [][]uint64
+type sparseFilterTerm struct {
+	name  uint64
+	pairs []uint64
+}
+
+func sparseFilterTerms(matchers []*labels.Matcher) []sparseFilterTerm {
+	var terms []sparseFilterTerm
 	for _, m := range matchers {
 		if m.Name == prom.NameLabel || m.Matches("") {
 			// A missing label matches the empty string without a filter entry.
@@ -50,21 +103,24 @@ func sparseFilterTerms(matchers []*labels.Matcher) [][]uint64 {
 			values = m.SetMatches()
 		}
 		if len(values) != 0 {
-			hashes := make([]uint64, len(values))
+			term := sparseFilterTerm{name: xxhash.Sum64String(m.Name), pairs: make([]uint64, len(values))}
 			for i, value := range values {
-				hashes[i] = spanFilterHash(m.Name, value)
+				term.pairs[i] = spanFilterHash(term.name, value)
 			}
-			terms = append(terms, hashes)
+			terms = append(terms, term)
 		}
 	}
 	return terms
 }
 
-func (f *spanFilter) matches(terms [][]uint64) bool {
+func (f *spanFilter) matches(terms []sparseFilterTerm) bool {
 	for _, term := range terms {
+		if spanFilterContains(f.omitted[:], term.name) {
+			continue
+		}
 		found := false
-		for _, hash := range term {
-			if f.contains(hash) {
+		for _, hash := range term.pairs {
+			if spanFilterContains(f.pairs[:], hash) {
 				found = true
 				break
 			}
