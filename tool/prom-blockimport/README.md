@@ -31,20 +31,24 @@ read-only and works offline.
 ```
 
 Choose a new destination directory under an existing writable parent. Keep the
-source block immutable until the command exits. The importer accepts float
-chunks, applies each series' TSDB tombstones, and preserves every surviving
-timestamp and IEEE 754 bit pattern, including stale markers. Other encodings
-return a diagnostic. Zero surviving samples produce an empty sealed part.
+source block immutable until the command exits. The importer accepts float,
+integer histogram, and float histogram chunks and applies each series' TSDB
+tombstones. It preserves surviving sample timestamps, float bits and native
+histogram fields, including stale markers. Zero surviving samples produce an
+empty sealed part.
 
 A successful command publishes one directory containing `data.part`,
 `index.bin`, and `descriptor.json`. The descriptor records the format, tenant,
 source block identity and bounds, sample coverage, and the length and SHA-256
-of each object. This format stores one run per surviving series in source index
-order using 16 bytes per sample.
+of each object. New parts use `prom-part-local-native-v1`. They store one run
+per surviving series in source index order. Runs contain packed scalar or
+native histogram frames, and both files use checksummed Zstandard blocks.
+The local reader uses the descriptor version to open the corresponding layout,
+including fixed-width `prom-part-local-float-v1` parts.
 
 The importer builds and syncs files in a private sibling directory. It opens
-that seal with the expected descriptor digest and checks its labels, timestamps
-and sample bits against another pass over the source. It then renames the
+that seal with the expected descriptor digest and checks labels, timestamps,
+float bits and histogram fields against another pass over the source. It then renames the
 complete directory into place and syncs the parent. Failures before rename
 remove the temporary directory. If the process is forcibly terminated before
 rename, a hidden `.prom-part-*` directory can be removed once the importer has

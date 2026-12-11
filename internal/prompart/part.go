@@ -8,24 +8,41 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"math"
 	"os"
 
+	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/go-graphite/go-carbon/internal/filesync"
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prompart/internal/promcodec"
 	"github.com/prometheus/prometheus/model/value"
 )
 
 const (
 	floatDataMagic  = "GCPR-F01"
 	floatIndexMagic = "GCPIDXF1"
+	rawDataMagic    = "GCPR\x01"
 	sampleBytes     = 16
 	partIOBuffer    = 256 << 10
+	sampleWindowMS  = 2 * 60 * 60 * 1000
+
+	floatFrame     = 0
+	histogramFrame = 1
 )
 
 type sample struct {
 	Timestamp int64
 	Value     float64
+	Histogram *histogramwire.Histogram
+}
+
+func (s sample) stale() bool {
+	if s.Histogram == nil {
+		return value.IsStaleNaN(s.Value)
+	}
+	if s.Histogram.Int != nil {
+		return value.IsStaleNaN(s.Histogram.Int.Sum)
+	}
+	return value.IsStaleNaN(s.Histogram.Float.Sum)
 }
 
 type run struct {
@@ -36,40 +53,129 @@ type run struct {
 // partBuilder seals runs in source index order. Sample bytes and the run
 // directory are streamed separately so only the current row is in memory.
 type partBuilder struct {
-	data, index *partObject
-	desc        partDescriptor
-	row         []byte
+	data, index  io.Writer
+	desc         partDescriptor
+	dataRow, row []byte
 }
 
 func (b *partBuilder) addRow(labels []prom.Label, samples []sample) error {
 	if len(samples) == 0 {
 		return nil
 	}
-	r := run{b.data.n, uint64(len(samples)) * sampleBytes, samples[0].Timestamp, samples[len(samples)-1].Timestamp}
+	var err error
+	b.dataRow, err = appendSeriesRun(b.dataRow[:0], samples)
+	if err != nil {
+		return err
+	}
+	r := run{b.desc.DataRawBytes, uint64(len(b.dataRow)), samples[0].Timestamp, samples[len(samples)-1].Timestamp}
+	if _, err := b.data.Write(b.dataRow); err != nil {
+		return err
+	}
+	b.desc.DataRawBytes += r.Bytes
 	if b.desc.Series == 0 {
 		b.desc.MinMS, b.desc.MaxMS = r.MinMS, r.MaxMS
 	} else {
 		b.desc.MinMS = min(b.desc.MinMS, r.MinMS)
 		b.desc.MaxMS = max(b.desc.MaxMS, r.MaxMS)
 	}
-
 	for _, s := range samples {
-		if value.IsStaleNaN(s.Value) {
+		if s.stale() {
 			b.desc.Stale++
-		}
-		raw := b.data.AvailableBuffer()
-		var pair [sampleBytes]byte
-		binary.LittleEndian.PutUint64(pair[:8], uint64(s.Timestamp))
-		binary.LittleEndian.PutUint64(pair[8:], math.Float64bits(s.Value))
-		if _, err := b.data.Write(append(raw, pair[:]...)); err != nil {
-			return err
 		}
 	}
 	b.desc.Series++
 	b.desc.Samples += uint64(len(samples))
 	b.row = appendRow(b.row[:0], labels, r)
-	_, err := b.index.Write(b.row)
+	_, err = b.index.Write(b.row)
 	return err
+}
+
+// Each frame carries one native histogram or up to 128 consecutive scalar
+// samples from a single two-hour window, matching the native run format.
+func appendSeriesRun(data []byte, samples []sample) ([]byte, error) {
+	var points [promcodec.MaxSamples]promcodec.Point
+	for len(samples) != 0 {
+		first := samples[0]
+		if first.Histogram != nil {
+			encoded, err := first.Histogram.Marshal()
+			if err != nil {
+				return nil, err
+			}
+			data = appendRunFrame(data, histogramFrame, encoded)
+			samples = samples[1:]
+			continue
+		}
+		window := first.Timestamp / sampleWindowMS
+		n := 0
+		for _, next := range samples[:min(len(samples), len(points))] {
+			if next.Histogram != nil || next.Timestamp/sampleWindowMS != window {
+				break
+			}
+			points[n] = promcodec.Point{Timestamp: next.Timestamp, Value: next.Value}
+			n++
+		}
+		encoded, err := promcodec.Encode(points[:n], promcodec.PromPacked)
+		if err != nil {
+			return nil, err
+		}
+		data = appendRunFrame(data, floatFrame, encoded)
+		samples = samples[n:]
+	}
+	return data, nil
+}
+
+func appendRunFrame(data []byte, kind byte, payload []byte) []byte {
+	data = append(data, kind)
+	data = binary.AppendUvarint(data, uint64(len(payload)))
+	return append(data, payload...)
+}
+
+func runFrame(b []byte) (kind byte, payload, rest []byte, err error) {
+	if len(b) < 2 {
+		return 0, nil, nil, errors.New("truncated sample frame")
+	}
+	size, n := binary.Uvarint(b[1:])
+	if n <= 0 || size == 0 || size > uint64(len(b)-1-n) {
+		return 0, nil, nil, errors.New("invalid sample frame length")
+	}
+	end := 1 + n + int(size)
+	return b[0], b[1+n : end], b[end:], nil
+}
+
+func decodeNativeRun(data []byte, count int, dst []sample) ([]sample, error) {
+	var scratch [promcodec.MaxSamples]promcodec.Point
+	for len(data) != 0 {
+		kind, payload, rest, err := runFrame(data)
+		if err != nil {
+			return nil, err
+		}
+		if len(dst) == count {
+			return nil, errors.New("too many samples in native run")
+		}
+		switch kind {
+		case floatFrame:
+			points, err := promcodec.DecodeInto(payload, scratch[:])
+			if err != nil {
+				return nil, err
+			}
+			if len(points) > count-len(dst) {
+				return nil, errors.New("too many samples in scalar frame")
+			}
+			for _, point := range points {
+				dst = append(dst, sample{Timestamp: point.Timestamp, Value: point.Value})
+			}
+		case histogramFrame:
+			h := new(histogramwire.Histogram)
+			if err := h.Unmarshal(payload); err != nil {
+				return nil, err
+			}
+			dst = append(dst, sample{Timestamp: h.Timestamp, Histogram: h})
+		default:
+			return nil, errors.New("unsupported sample frame kind")
+		}
+		data = rest
+	}
+	return dst, nil
 }
 
 func appendText(b []byte, s string) []byte {

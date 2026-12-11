@@ -15,6 +15,7 @@ import (
 
 const (
 	localFloatVersion  = "prom-part-local-float-v1"
+	localNativeVersion = "prom-part-local-native-v1"
 	intakeGroup        = "prometheus"
 	importStream       = "tsdb-block"
 	descriptorName     = "descriptor.json"
@@ -42,6 +43,7 @@ type partDescriptor struct {
 	Samples      uint64
 	Stale        uint64
 	Files        [2]blob
+	DataRawBytes uint64 `json:",omitempty"`
 }
 
 type sourceBounds struct {
@@ -106,12 +108,24 @@ func readPartDescriptor(r io.Reader, want v2part.Digest) (partDescriptor, error)
 
 func (d partDescriptor) validate() error {
 	bounds := d.blockBounds()
-	if d.Version != localFloatVersion || d.TimeUnit != "ms" || validateSourceTenant(d.Tenant) != nil ||
+	if d.TimeUnit != "ms" || validateSourceTenant(d.Tenant) != nil ||
 		d.Group != intakeGroup || !bounds.valid() ||
 		d.Source.Stream != importStream || d.Source.Seq != 1 ||
 		d.Source.MinOrder != 1 || d.Source.MaxOrder != 1 ||
 		d.Samples < d.Series || d.Stale > d.Samples {
 		return errors.New("invalid sealed Prometheus part descriptor")
+	}
+	switch d.Version {
+	case localFloatVersion:
+		if d.DataRawBytes != 0 {
+			return errors.New("unexpected raw data length for fixed-width part")
+		}
+	case localNativeVersion:
+		if d.DataRawBytes < uint64(len(rawDataMagic)) || d.DataRawBytes >= math.MaxInt64 {
+			return errors.New("invalid raw data length for native part")
+		}
+	default:
+		return fmt.Errorf("unsupported local part version %q", d.Version)
 	}
 	if d.Series == 0 {
 		if d.Samples != 0 || d.MinMS != 0 || d.MaxMS != 0 {
