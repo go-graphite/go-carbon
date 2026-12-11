@@ -22,14 +22,16 @@ const (
 // rangeEvaluator reuses its float buffer and window state across ordered rows.
 // Windows and result timestamps are in selector time, after offset and @.
 type rangeEvaluator struct {
-	windows  ReadWindows
-	fn       string
-	simple   func([]SelectSample) float64
-	points   []SelectSample
-	filtered []SelectSample
-	values   []float64
-	work     int
-	rateInfo bool
+	windows        ReadWindows
+	fn             string
+	simple         func([]SelectSample) float64
+	points         []SelectSample
+	filtered       []SelectSample
+	values         []float64
+	work           int
+	rateInfo       bool
+	compactExtrema bool
+	constant       constantRangeSpan
 }
 
 func rangeWindows(req SelectRequest) (ReadWindows, bool) {
@@ -87,6 +89,7 @@ func (e *rangeEvaluator) charge(n int) bool {
 // add returns false if the caller needs to evaluate the original row. PromQL
 // matrix selectors discard stale markers while retaining ordinary NaN payloads.
 func (e *rangeEvaluator) add(ctx context.Context, ls labels.Labels, samples []SelectSample, dst []SelectSample) ([]SelectSample, bool) {
+	e.constant = constantRangeSpan{}
 	if !e.charge(len(samples)) {
 		return dst, false
 	}
@@ -132,6 +135,12 @@ func (e *rangeEvaluator) add(ctx context.Context, ls labels.Labels, samples []Se
 		return dst, false
 	}
 	if steps > 1 && w.step < w.width && (e.fn == "min_over_time" || e.fn == "max_over_time") {
+		if e.compactExtrema {
+			if span, ok := e.constantExtremaSpan(ctx); ok {
+				e.constant = span
+				return dst, true
+			}
+		}
 		return e.extrema(ctx, dst, e.fn == "max_over_time")
 	}
 	first, last := 0, 0
@@ -172,6 +181,36 @@ func (e *rangeEvaluator) add(ctx context.Context, ls labels.Labels, samples []Se
 			return dst, true
 		}
 	}
+}
+
+// Every point is visible for [T, T+width). Identical values and abutting
+// intervals make the extrema constant throughout their union.
+func (e *rangeEvaluator) constantExtremaSpan(ctx context.Context) (constantRangeSpan, bool) {
+	points, w := e.points, e.windows
+	f := points[0].Value
+	if math.IsNaN(f) {
+		return constantRangeSpan{}, false
+	}
+	valueBits := math.Float64bits(f)
+	for i, point := range points[1:] {
+		if math.Float64bits(point.Value) != valueBits ||
+			uint64(point.Timestamp)-uint64(points[i].Timestamp) > uint64(w.width) ||
+			i%4096 == 0 && ctx.Err() != nil {
+			return constantRangeSpan{}, false
+		}
+	}
+	from := max(w.start, points[0].Timestamp)
+	until := w.end
+	last := points[len(points)-1].Timestamp
+	if until-w.width >= last {
+		until = last + (w.width - 1)
+	}
+	if from > until {
+		return constantRangeSpan{}, true
+	}
+	start := (uint64(from-w.start) + uint64(w.step) - 1) / uint64(w.step)
+	end := uint64(until-w.start)/uint64(w.step) + 1
+	return constantRangeSpan{value: f, start: uint32(start), end: uint32(end)}, true
 }
 
 func (w ReadWindows) steps() int {

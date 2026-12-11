@@ -145,3 +145,85 @@ func TestRangeGroupsDeclineDuplicateOutputs(t *testing.T) {
 		t.Fatalf("duplicate range labels should fall back, got %+v %+v %v", got, counts, err)
 	}
 }
+
+func TestRangeGroupsCompactExtremaMatchesDense(t *testing.T) {
+	makeRow := func(id, room string, samples ...SelectSample) SelectSeries {
+		return SelectSeries{Labels: labels.FromStrings("__name__", "demo", "id", id, "room", room), Samples: samples}
+	}
+	points := func(first, last, step int64, f float64) []SelectSample {
+		var result []SelectSample
+		for ts := first; ts <= last; ts += step {
+			result = append(result, SelectSample{Timestamp: ts, Value: f})
+		}
+		return result
+	}
+	negZero := math.Copysign(0, -1)
+	nan := math.Float64frombits(0x7ff800000000003a)
+	stale := math.Float64frombits(value.StaleNaN)
+	raw := []SelectSeries{
+		makeRow("a", "solo", points(-7, 77, 12, negZero)...),
+		makeRow("b", "overlap", points(102, 150, 12, 1)...),
+		makeRow("c", "overlap", points(117, 153, 12, 2)...),
+		makeRow("d", "mixed", points(1, 25, 12, math.Inf(1))...),
+		makeRow("e", "mixed", SelectSample{Timestamp: 4, Value: 3}, SelectSample{Timestamp: 7, Value: -3}),
+		makeRow("f", "gaps", SelectSample{Timestamp: 15, Value: 7}, SelectSample{Timestamp: 24, Value: stale},
+			SelectSample{Timestamp: 48, Value: 7}),
+		makeRow("g", "nan", points(20, 44, 12, nan)...),
+		makeRow("h", "empty", SelectSample{Timestamp: 26, Value: stale}),
+		makeRow("i", "solo", SelectSample{Timestamp: 30, Value: stale}), // Moves the group without contributing.
+	}
+	ctx := t.Context()
+	for _, fn := range []string{"min_over_time", "max_over_time"} {
+		t.Run(fn, func(t *testing.T) {
+			spec := AggregateRequest{Op: AggregateSum, Start: 2, End: 155, Step: 2,
+				Grouping: []string{"room"}, Lookback: 1}
+			req := SelectRequest{Tenant: "demo", Start: -9, End: 155, Mode: SelectWindow,
+				EvalStart: 2, EvalEnd: 155, Step: 2, Range: 12, Func: fn, Aggregate: spec}
+			windows, ok := rangeWindows(req)
+			if !ok {
+				t.Fatal("invalid fixture window")
+			}
+			req.Aggregate.End = windows.end
+			spec.End = windows.end
+			agg, err := NewAggregator(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dense := rangeGroups{agg: agg, builder: labels.NewScratchBuilder(0)}
+			eval := rangeEvaluator{windows: windows, fn: fn, simple: rangeFunction(fn)}
+			var rawSamples int64
+			for i, row := range raw {
+				rawSamples += int64(len(row.Samples))
+				samples, ok := eval.add(ctx, row.Labels, row.Samples, nil)
+				if !ok || !dense.add(row.Labels, samples, constantRangeSpan{}, uint32(i+1)) {
+					t.Fatalf("dense path declined row %d", i)
+				}
+			}
+			want, ok := dense.result(ctx)
+			if !ok {
+				t.Fatal("dense result declined")
+			}
+			got, counts, err := EvaluateSelectRange(ctx, req, raw)
+			if err != nil || counts == nil || counts.Series != int64(len(raw)) || counts.Samples != rawSamples {
+				t.Fatalf("compact path returned counts %+v, error %v", counts, err)
+			}
+			if len(got) != len(want) {
+				t.Fatalf("got %d groups, want %d", len(got), len(want))
+			}
+			for i, row := range want {
+				if !labels.Equal(got[i].Labels, row.Labels) || !slices.Equal(got[i].RangeOrder, row.RangeOrder) ||
+					!slices.EqualFunc(got[i].Samples, row.Samples, sameRangePoint) {
+					t.Fatalf("group %d: compact %+v, dense %+v", i, got[i], row)
+				}
+			}
+			eval.compactExtrema = true
+			for i, row := range raw {
+				_, ok := eval.add(ctx, row.Labels, row.Samples, nil)
+				span := eval.constant
+				if !ok || (span.start < span.end) != (i < 4) {
+					t.Fatalf("row %d: compact span %+v, accepted %t", i, span, ok)
+				}
+			}
+		})
+	}
+}

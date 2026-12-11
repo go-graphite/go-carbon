@@ -3,6 +3,7 @@ package prom
 import (
 	"cmp"
 	"context"
+	"math"
 	"slices"
 
 	"github.com/prometheus/common/model"
@@ -57,6 +58,8 @@ func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 		if err != nil {
 			return nil, nil, nil
 		}
+		eval.compactExtrema = spec.Op == AggregateSum && agg.steps >= 64 &&
+			(req.Func == "min_over_time" || req.Func == "max_over_time")
 		group = &rangeGroups{
 			agg:          agg,
 			keepMetadata: req.Func == "first_over_time" || req.Func == "last_over_time",
@@ -101,7 +104,7 @@ func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 		counts.Series++
 		counts.Samples += int64(len(row.Samples))
 		if group != nil {
-			if !group.add(row.Labels, scratch, uint32(counts.Series)) {
+			if !group.add(row.Labels, scratch, eval.constant, uint32(counts.Series)) {
 				return nil, nil, nil
 			}
 			continue
@@ -136,7 +139,13 @@ type rangeGroups struct {
 	seenCapacity int
 }
 
-func (r *rangeGroups) add(ls labels.Labels, samples []SelectSample, ordinal uint32) bool {
+type constantRangeSpan struct {
+	value      float64
+	start, end uint32 // Grid steps in [start, end).
+	source     uint32
+}
+
+func (r *rangeGroups) add(ls labels.Labels, samples []SelectSample, span constantRangeSpan, ordinal uint32) bool {
 	// Match the range function's output label identity before grouping. An
 	// output collision has to reach the engine so it can produce its error.
 	r.builder.Reset()
@@ -149,7 +158,8 @@ func (r *rangeGroups) add(ls labels.Labels, samples []SelectSample, ordinal uint
 	// Neither grouping nor collision detection retains these temporary
 	// labels. Both copy the keys they store, and the group owns its labels.
 	r.builder.Overwrite(&r.filtered)
-	if len(samples) != 0 {
+	constant := span.start < span.end
+	if len(samples) != 0 || constant {
 		r.key = r.filtered.Bytes(r.key)
 		if r.seen == nil {
 			r.seen = make(map[string]struct{}, r.seenCapacity)
@@ -166,12 +176,36 @@ func (r *rangeGroups) add(ls labels.Labels, samples []SelectSample, ordinal uint
 		return false
 	}
 	g.last = int(ordinal)
-	if len(samples) != 0 && g.cells == nil {
-		if a.steps > maxAggregateCells-a.cells {
-			return false
+	if len(samples) == 0 && !constant {
+		return true
+	}
+	if g.cells == nil {
+		if g.constant.source == 0 {
+			// Charge the same dense budget even if the group stays compact.
+			if a.steps > maxAggregateCells-a.cells {
+				return false
+			}
+			a.cells += a.steps
+			if constant {
+				span.source = ordinal
+				g.constant = span
+				return true
+			}
 		}
-		a.cells += a.steps
 		g.cells = make([]aggregateCell, a.steps)
+		// Recreate the first contributor before accumulating another one.
+		prior := g.constant
+		for i := prior.start; i < prior.end; i++ {
+			g.cells[i] = aggregateCell{value: prior.value, lastSource: prior.source, occupied: true}
+		}
+		g.constant = constantRangeSpan{}
+	}
+	if constant {
+		for i := span.start; i < span.end; i++ {
+			cell := &g.cells[i]
+			a.accumulate(cell, span.value)
+			cell.lastSource = ordinal
+		}
 	}
 	for _, sample := range samples {
 		step := 0
@@ -196,6 +230,22 @@ func (r *rangeGroups) result(ctx context.Context) ([]SelectSeries, bool) {
 	for _, g := range a.groups {
 		if ctx.Err() != nil {
 			return nil, false
+		}
+		if span := g.constant; span.source != 0 {
+			points := span.end - span.start
+			cells += 1 + int(points)
+			if cells > maxRangeCells {
+				return nil, false
+			}
+			row := SelectSeries{Labels: g.labels, Samples: make([]SelectSample, points),
+				RangeOrder: []uint32{span.source, points}}
+			// Match the compensation added for a single dense sum cell.
+			f := span.value + 0.0
+			for i := range row.Samples {
+				row.Samples[i] = SelectSample{Timestamp: a.req.Start + (int64(span.start)+int64(i))*a.req.Step, Value: f}
+			}
+			out = append(out, row)
+			continue
 		}
 		var points, runs int
 		var previous uint32
@@ -224,8 +274,14 @@ func (r *rangeGroups) result(ctx context.Context) ([]SelectSeries, bool) {
 			f := cell.value
 			if a.req.Op == AggregateSum {
 				// Add the compensation even for a single contributor to
-				// match the engine's treatment of signed zero.
-				f += cell.correction
+				// match the engine's treatment of signed zero. Keep the
+				// sum's NaN payload when both terms are NaNs so the wire
+				// bits do not depend on instruction operand order.
+				if math.IsNaN(f) {
+					f += 0.0
+				} else {
+					f += cell.correction
+				}
 			}
 			row.Samples = append(row.Samples, SelectSample{Timestamp: a.req.Start + int64(i)*a.req.Step, Value: f})
 			n := len(row.RangeOrder)
