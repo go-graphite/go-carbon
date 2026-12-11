@@ -14,15 +14,26 @@ import (
 // verifyMappedIndex checks an immutable image and the canonical index it
 // represents. A matching receipt skips hashing and the structural scan.
 // The opened descriptors, image header and file identities are still checked.
-func verifyMappedIndex(ctx context.Context, images *os.Root, digest v2part.Digest, p *partReader, receipts ...*os.Root) (_ *mappedIndex, receipt indexReceipt, hit bool, err error) {
+func verifyMappedIndex(ctx context.Context, images *os.Root, digest v2part.Digest, p *partReader, receipts ...*os.Root) (*mappedIndex, indexReceipt, bool, error) {
+	return verifyMappedIndexForRead(ctx, images, digest, p, localIndexCache{}, receipts...)
+}
+
+func verifyMappedIndexForRead(ctx context.Context, images *os.Root, digest v2part.Digest, p *partReader, cache localIndexCache, receipts ...*os.Root) (_ *mappedIndex, receipt indexReceipt, hit bool, err error) {
 	name := indexImageName(digest)
 	file, raw, release, err := mapIndexFile(images, name)
 	if err != nil {
 		return nil, receipt, false, err
 	}
+	keepFile := false
+	var mapped *mappedIndex
 	defer func() {
-		err = errors.Join(err, file.Close())
+		if !keepFile {
+			err = errors.Join(err, file.Close())
+		}
 		if err != nil {
+			if mapped != nil && mapped.releaseLabels != nil {
+				err = errors.Join(err, mapped.releaseLabels())
+			}
 			err = errors.Join(err, release())
 		}
 	}()
@@ -44,7 +55,7 @@ func verifyMappedIndex(ctx context.Context, images *os.Root, digest v2part.Diges
 		return nil, receipt, false, err
 	}
 	receipt.ImageSHA256 = v2part.Digest(raw[indexImageHeader-sha256.Size : indexImageHeader])
-	mapped := indexFromSections(sections)
+	mapped = indexFromSections(sections)
 	for _, root := range receipts {
 		if root == nil {
 			continue
@@ -71,7 +82,28 @@ func verifyMappedIndex(ctx context.Context, images *os.Root, digest v2part.Diges
 	if err := ctx.Err(); err != nil {
 		return nil, receipt, false, err
 	}
+	if cache.residentLabels != nil {
+		if err := cache.residentLabels.load(ctx, mapped, file, receipt.Image, sections); err != nil {
+			return nil, receipt, false, err
+		}
+	}
+	mapped.rowReader = newIndexRowReader(file, raw, cache.rowReadBytes)
+	keepFile = mapped.rowReader != nil
 	mapped.release = release
+	releaseLabels := mapped.releaseLabels
+	if !keepFile && releaseLabels == nil {
+		return mapped, receipt, hit, nil
+	}
+	mapped.release = func() error {
+		var err error
+		if keepFile {
+			err = file.Close()
+		}
+		if releaseLabels != nil {
+			err = errors.Join(err, releaseLabels())
+		}
+		return errors.Join(err, release())
+	}
 	return mapped, receipt, hit, nil
 }
 

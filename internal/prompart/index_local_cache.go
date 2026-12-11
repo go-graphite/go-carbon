@@ -17,10 +17,15 @@ type localIndexCache struct {
 	useImported      bool
 	sparseCutoff     time.Time
 	sparseFrames     *byteCache[blockKey, []byte]
+	rowReadBytes     int
+	residentLabels   *labelResidency
 }
 
 func openLocalIndexCache(options ReaderOptions) (localIndexCache, error) {
-	cache := localIndexCache{useImported: options.UseImportedIndexes}
+	cache := localIndexCache{useImported: options.UseImportedIndexes, rowReadBytes: options.RowReadBytes}
+	if options.LabelResidentBytes > 0 {
+		cache.residentLabels = &labelResidency{budget: options.LabelResidentBytes}
+	}
 	if options.MmapIndexDir != "" {
 		images, err := os.OpenRoot(options.MmapIndexDir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -65,7 +70,7 @@ func (c localIndexCache) lookup(ctx context.Context, part *os.Root, p *partReade
 		if images == part {
 			bundled = part
 		}
-		mapped, receipt, hit, err := verifyMappedIndex(ctx, images, digest, p, c.receipts, bundled)
+		mapped, receipt, hit, err := verifyMappedIndexForRead(ctx, images, digest, p, c, c.receipts, bundled)
 		if err == nil {
 			return mapped, receipt, hit, nil
 		}

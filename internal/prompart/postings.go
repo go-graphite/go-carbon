@@ -76,22 +76,31 @@ func (q *queryIndex) candidates(ctx context.Context, matchers []*labels.Matcher)
 	return ranges, nil
 }
 
-func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, window *sourceWindow, caches *readCaches, visit func(int) error) error {
+func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, window *sourceWindow, caches *readCaches, visit func(int, run) error) error {
 	visitRow := func(row int) error {
-		run := p.runAt(row)
-		if window != nil && !window.overlaps(run.MinMS, run.MaxMS) {
+		if window == nil {
+			return visit(row, run{})
+		}
+		if plan.fastRows && p.mapped != nil {
+			record, ok := p.mapped.runInWindow(row, *window)
+			if !ok {
+				return nil
+			}
+			return visit(row, record)
+		}
+		record := p.runAt(row)
+		if !window.overlaps(record.MinMS, record.MaxMS) {
 			return nil
 		}
-		return visit(row)
+		return visit(row, record)
 	}
 	if p.index == nil {
 		for row, key := range p.keys {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			run := p.runAt(row)
-			if (window == nil || window.overlaps(run.MinMS, run.MaxMS)) && matchLabels(key, plan.matchers) {
-				if err := visit(row); err != nil {
+			if p.matched || matchLabels(key, plan.matchers) {
+				if err := visitRow(row); err != nil {
 					return err
 				}
 			}
@@ -104,12 +113,19 @@ func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, win
 	if caches != nil && caches.postings.budget > 0 {
 		postings = &caches.postings
 		if hits, ok := postings.get(key); ok {
+			if window != nil {
+				p.mapped.prefetchRowRecords(ctx, hits)
+			}
 			return visitPostings(ctx, hits, visitRow)
 		}
 	}
 	candidates, err := p.index.candidates(ctx, plan.matchers)
 	if err != nil {
 		return err
+	}
+
+	if window != nil {
+		p.mapped.prefetchRowRecords(ctx, candidates)
 	}
 
 	// Collect only an entry that can fit. Continue the same ordered walk when

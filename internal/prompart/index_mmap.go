@@ -5,12 +5,12 @@ import (
 	"math"
 )
 
-const imageRunSize = 32
-
 type mappedIndex struct {
 	runs, tupleEnds, tupleIDs, symbolEnds, symbols []byte
 	metrics, postings, chunkEnds, chunkBounds      []byte
 	release                                        func() error
+	releaseLabels                                  func() error
+	rowReader                                      *indexRowReader
 }
 
 func (m *mappedIndex) close() error {
@@ -30,16 +30,8 @@ func indexFromSections(sections [imageSections][]byte) *mappedIndex {
 	}
 }
 
-func (m *mappedIndex) runAt(i int) run {
-	b := m.runs[i*imageRunSize:][:imageRunSize]
-	return run{
-		Offset: imageOrder.Uint64(b), Bytes: imageOrder.Uint64(b[8:]),
-		MinMS: int64(imageOrder.Uint64(b[16:])), MaxMS: int64(imageOrder.Uint64(b[24:])),
-	}
-}
-
 func (m *mappedIndex) validate(ctx context.Context, desc partDescriptor) error {
-	if desc.Version != localSourceVersion || uint64(len(m.runs)/imageRunSize) != desc.SourceRows ||
+	if desc.Version != localSourceVersion || uint64(m.rowCount()) != desc.SourceRows ||
 		uint64(len(m.tupleEnds)/4) != desc.SourceRows || uint64(len(m.chunkEnds)/4) != desc.SourceRows {
 		return errIndexImage
 	}
@@ -52,7 +44,7 @@ func (m *mappedIndex) validate(ctx context.Context, desc partDescriptor) error {
 	offset := uint64(len(sourceDataMagic))
 	var tupleEnd, chunkEnd uint32
 	var previous []byte
-	for i := range len(m.runs) / imageRunSize {
+	for i := range m.rowCount() {
 		if i%4096 == 0 {
 			if err := ctx.Err(); err != nil {
 				return err

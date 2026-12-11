@@ -27,6 +27,8 @@ type Reader struct {
 	blocks     []sealedBlock
 	caches     *readCaches
 	indexCache localIndexCache
+	workers    selectWorkers
+	fastRows   bool
 }
 
 type sealedBlock struct {
@@ -35,14 +37,15 @@ type sealedBlock struct {
 }
 
 type sealedPart struct {
-	desc   partDescriptor
-	runs   []run
-	keys   []labels.Labels // Used by the scan when caches are disabled.
-	index  partQueryIndex
-	mapped *mappedIndex
-	sparse *sparsePart
-	data   *os.File
-	frames []int64 // Stored offset of each fixed-size raw data frame.
+	desc    partDescriptor
+	runs    []run
+	keys    []labels.Labels // Used by the scan when caches are disabled.
+	index   partQueryIndex
+	mapped  *mappedIndex
+	sparse  *sparsePart
+	data    *os.File
+	matched bool    // Sparse rows already passed the complete matcher set.
+	frames  []int64 // Stored offset of each fixed-size raw data frame.
 }
 
 // ReaderOptions sets the memory budgets for the sealed reader's two LRUs.
@@ -58,9 +61,15 @@ type ReaderOptions struct {
 	UseImportedIndexes bool
 	IndexReceiptDir    string
 	SparseIndexMinAge  time.Duration // Zero disables sparse reads.
+	SelectWorkers      int           // Maximum lanes per unlimited Select, including its caller.
+	RowReadBytes       int           // Maximum mmap record bytes inspected per part for cold reads.
+	LabelResidentBytes int64         // Maximum resident symbol bytes across the reader.
 }
 
 func (o ReaderOptions) Validate() error {
+	if o.SelectWorkers < 0 || o.RowReadBytes < 0 || o.LabelResidentBytes < 0 {
+		return errors.New("Prometheus read and worker budgets must be non-negative")
+	}
 	if o.SparseIndexMinAge < 0 {
 		return errors.New("Prometheus sparse index minimum age must be non-negative")
 	}
@@ -97,7 +106,11 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 	if err != nil {
 		return nil, err
 	}
-	reader := &Reader{blocks: make([]sealedBlock, 0)}
+	reader := &Reader{
+		blocks:   make([]sealedBlock, 0),
+		fastRows: options.RowReadBytes > 0 || options.LabelResidentBytes > 0,
+	}
+	reader.workers.max = options.SelectWorkers
 	if options.SparseIndexMinAge > 0 {
 		cache.sparseCutoff = time.Now().Add(-options.SparseIndexMinAge)
 		cache.sparseFrames = &byteCache[blockKey, []byte]{budget: sparseFrameCacheBytes}
@@ -329,7 +342,7 @@ func indexImageName(digest v2part.Digest) string {
 
 func (p *sealedPart) rowCount() int {
 	if p.mapped != nil {
-		return len(p.mapped.runs) / imageRunSize
+		return p.mapped.rowCount()
 	}
 	return len(p.runs)
 }
@@ -384,6 +397,7 @@ func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]seale
 	if r.caches != nil && r.caches.postings.budget > 0 {
 		plan.postingsID = matcherKey(plan.matchers)
 	}
+	plan.fastRows = r.fastRows
 	return r.blocks, plan, nil
 }
 
@@ -405,24 +419,21 @@ func (r *Reader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, l
 		accounting.limits.MaxFetchedChunks = 0
 		accounting.limits.MaxSamples = 0
 	}
+	if r.workers.max > 1 {
+		r.workers.active.Add(1)
+		defer r.workers.active.Add(-1)
+	}
 	var sets []storage.SeriesSet
 	for _, b := range blocks {
 		if !plan.matchesBlock(b) {
 			continue
 		}
-		var rows []storage.Series
-		for i := range b.parts {
-			part, err := b.parts[i].queryPart(ctx, plan)
-			if err != nil {
-				return nil, err
-			}
-			rows, err = part.selectRows(ctx, plan, r.caches, &accounting, rows)
-			if err != nil {
-				return nil, err
-			}
+		rows, err := r.selectBlock(ctx, b.parts, plan, &accounting)
+		if err != nil {
+			return nil, err
 		}
 		// Batch ranges are disjoint and ordered within the source block. One
-		// set per source block preserves G08's tie-breaking across blocks.
+		// set per source block preserves the tie-breaking across blocks.
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
 	var out []prom.SelectSeries

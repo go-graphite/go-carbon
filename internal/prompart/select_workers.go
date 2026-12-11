@@ -1,0 +1,149 @@
+package prompart
+
+import (
+	"context"
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
+)
+
+const minParallelSelectRows = 1024
+
+type selectWorkers struct {
+	max    int
+	active atomic.Int64
+	extra  atomic.Int64
+}
+
+// The request goroutine is a lane too. Admit spare lanes without waiting,
+// leaving room for other active selects and sharing one cap across the reader.
+func (w *selectWorkers) acquire(parts int) int {
+	procs := int64(runtime.GOMAXPROCS(0))
+	limit := int64(w.max)
+	for {
+		active := max(1, w.active.Load())
+		extra := w.extra.Load()
+		lanes := min(int64(parts), limit-extra, procs/active, procs-active-extra+1)
+		if lanes <= 1 {
+			return 1
+		}
+		if w.extra.CompareAndSwap(extra, extra+lanes-1) {
+			return int(lanes)
+		}
+	}
+}
+
+func (w *selectWorkers) release(lanes int) {
+	w.extra.Add(-int64(lanes - 1))
+}
+
+type selectPartResult struct {
+	rows []storage.Series
+	err  error
+}
+
+// Assign source ordinals in order and publish in that same order. Once a
+// lane fails, earlier ordinals have already been assigned and can still
+// report an earlier error. Wait for every lane before releasing the snapshot.
+func scanSelectParts(ctx context.Context, count, lanes int, scan func(int) ([]storage.Series, error)) ([]storage.Series, error) {
+	results := make([]selectPartResult, count)
+	var next atomic.Int64
+	var failed atomic.Bool
+	var group sync.WaitGroup
+	work := func() {
+		for ctx.Err() == nil && !failed.Load() {
+			i := next.Add(1) - 1
+			if i >= int64(count) {
+				return
+			}
+			rows, err := scan(int(i))
+			results[i] = selectPartResult{rows, err}
+			if err != nil {
+				failed.Store(true)
+			}
+		}
+	}
+	for range lanes - 1 {
+		group.Go(work)
+	}
+	work()
+	group.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var size int
+	for _, result := range results {
+		if result.err != nil {
+			return nil, result.err
+		}
+		size += len(result.rows)
+	}
+	if size == 0 {
+		return nil, nil
+	}
+	out := make([]storage.Series, 0, size)
+	for _, result := range results {
+		out = append(out, result.rows...)
+	}
+	return out, nil
+}
+
+func (r *Reader) selectBlock(ctx context.Context, parts []sealedPart, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {
+	scan := func(i int, accounting *queryAccounting, rows []storage.Series) ([]storage.Series, error) {
+		part, err := parts[i].queryPart(ctx, plan)
+		if err != nil {
+			return nil, err
+		}
+		return part.selectRows(ctx, plan, r.caches, accounting, rows)
+	}
+	// Charge limits and check errors in the same order as the serial reader.
+	// Request-local accounting cannot be shared across lanes.
+	if r.workers.max > 1 && len(parts) > 1 && accounting.limits == (prom.QueryLimits{}) && hasParallelSelectWork(parts, plan) {
+		lanes := r.workers.acquire(len(parts))
+		if lanes > 1 {
+			defer r.workers.release(lanes)
+			return scanSelectParts(ctx, len(parts), lanes, func(i int) ([]storage.Series, error) {
+				var local queryAccounting
+				return scan(i, &local, nil)
+			})
+		}
+	}
+	var rows []storage.Series
+	for i := range parts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var err error
+		rows, err = scan(i, accounting, rows)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
+}
+
+func hasParallelSelectWork(parts []sealedPart, plan selectPlan) bool {
+	metric := metricMatcher(plan.matchers)
+	var rows uint64
+	for i := range parts {
+		part := &parts[i]
+		if part.sparse != nil && metric != nil && metric.Type == labels.MatchEqual && metric.Value != "" {
+			for _, span := range part.sparse.directory.postings[metric.Value] {
+				rows += uint64(span.rows)
+				if rows >= minParallelSelectRows {
+					return true
+				}
+			}
+		} else {
+			rows += part.desc.SourceRows
+			if rows >= minParallelSelectRows {
+				return true
+			}
+		}
+	}
+	return false
+}

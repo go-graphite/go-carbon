@@ -18,6 +18,9 @@ type v2Config struct {
 	PromPartsPath          string           `toml:"prom-parts-path"`
 	PromMmapIndexDir       string           `toml:"prom-mmap-index-dir"`
 	PromUseImportedIndexes bool             `toml:"prom-use-imported-indexes"`
+	PromSelectWorkers      int              `toml:"prom-select-workers"`
+	PromRowReadBytes       int              `toml:"prom-row-read-bytes"`
+	PromLabelResidentBytes int64            `toml:"prom-label-resident-bytes"`
 	PromSparseIndexMinAge  *Duration        `toml:"prom-sparse-index-min-age"`
 	PromIndexReceiptDir    string           `toml:"prom-index-receipt-dir"`
 	PromPostingsCacheBytes int64            `toml:"prom-postings-cache-bytes"`
@@ -41,6 +44,9 @@ func (v *v2Config) promReaderOptions() prompart.ReaderOptions {
 		MmapIndexDir:       v.PromMmapIndexDir,
 		UseImportedIndexes: v.PromUseImportedIndexes,
 		IndexReceiptDir:    v.PromIndexReceiptDir,
+		SelectWorkers:      v.PromSelectWorkers,
+		RowReadBytes:       v.PromRowReadBytes,
+		LabelResidentBytes: v.PromLabelResidentBytes,
 	}
 	if v.PromSparseIndexMinAge != nil {
 		options.SparseIndexMinAge = v.PromSparseIndexMinAge.Value()
@@ -59,7 +65,8 @@ func validateV2Config(cfg *Config) error {
 	}
 	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromQuery == nil &&
 		v.PromPostingsCacheBytes == 0 && v.PromBlocksCacheBytes == 0 && v.PromMmapIndexDir == "" &&
-		!v.PromUseImportedIndexes && v.PromIndexReceiptDir == "" && options.SparseIndexMinAge == 0 {
+		!v.PromUseImportedIndexes && v.PromIndexReceiptDir == "" && options.SparseIndexMinAge == 0 &&
+		options.SelectWorkers == 0 && options.RowReadBytes == 0 && options.LabelResidentBytes == 0 {
 		return nil
 	}
 	if !cfg.promReadOnly() {

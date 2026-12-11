@@ -77,7 +77,7 @@ func (p *sealedPart) queryPart(ctx context.Context, plan selectPlan) (*sealedPar
 	}
 	metric := metricMatcher(plan.matchers)
 	if metric != nil && metric.Type == labels.MatchEqual && metric.Value != "" {
-		view, err := p.sparseView(ctx, metric.Value)
+		view, err := p.sparseView(ctx, metric.Value, plan)
 		if !errors.Is(err, errSparseFallback) {
 			return view, err
 		}
@@ -85,9 +85,9 @@ func (p *sealedPart) queryPart(ctx context.Context, plan selectPlan) (*sealedPar
 	return p.sparse.fullIndex(ctx, p.data, p.frames)
 }
 
-func (p *sealedPart) sparseView(ctx context.Context, metric string) (*sealedPart, error) {
+func (p *sealedPart) sparseView(ctx context.Context, metric string, plan selectPlan) (*sealedPart, error) {
 	s := p.sparse
-	view := &sealedPart{desc: p.desc, data: p.data, frames: p.frames}
+	view := &sealedPart{desc: p.desc, data: p.data, frames: p.frames, matched: plan.fastRows}
 	spans := s.directory.postings[metric]
 	var rows uint64
 	for _, span := range spans {
@@ -99,6 +99,11 @@ func (p *sealedPart) sparseView(ctx context.Context, metric string) (*sealedPart
 	stream := sparseStream{ctx: ctx, part: s, cache: s.cache.sparseFrames}
 	defer stream.close()
 	reader := bufio.NewReaderSize(&stream, 4096)
+	var scratch sourceRowKeyScratch
+	var builder labels.ScratchBuilder
+	if plan.fastRows {
+		builder = labels.NewScratchBuilder(16)
+	}
 	for _, span := range spans {
 		stream.pos = span.index
 		reader.Reset(&stream)
@@ -106,6 +111,23 @@ func (p *sealedPart) sparseView(ctx context.Context, metric string) (*sealedPart
 		for range span.rows {
 			if err := ctx.Err(); err != nil {
 				return nil, err
+			}
+			if plan.fastRows {
+				if err := scratch.read(reader); err != nil {
+					return nil, err
+				}
+				record, err := readSparseRun(reader, s.desc, &offset)
+				if err != nil {
+					return nil, err
+				}
+				if scratch.value(prom.NameLabel) != metric {
+					return nil, errSparseIndex
+				}
+				if scratch.matches(plan.matchers) {
+					view.keys = append(view.keys, scratch.labels(&builder))
+					view.runs = append(view.runs, record)
+				}
+				continue
 			}
 			key, run, err := readSparseRow(reader, s.desc, &offset)
 			if err != nil {
@@ -126,11 +148,16 @@ func readSparseRow(reader rowKeyReader, desc partDescriptor, offset *uint64) (la
 	if err != nil {
 		return labels.EmptyLabels(), run{}, err
 	}
+	r, err := readSparseRun(reader, desc, offset)
+	return key, r, err
+}
+
+func readSparseRun(reader rowKeyReader, desc partDescriptor, offset *uint64) (run, error) {
 	r, err := readRunIndex(reader, offset, desc.DataRawBytes)
 	if err == nil && (r.MinMS < desc.SourceBounds.MinTime || r.MaxMS >= desc.SourceBounds.MaxTime) {
 		err = errSparseIndex
 	}
-	return key, r, err
+	return r, err
 }
 
 func (s *sparsePart) readBoundaries(ctx context.Context) error {
