@@ -1,0 +1,70 @@
+package prompart
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/go-graphite/go-carbon/internal/prom"
+)
+
+func TestSelectQueryLimits(t *testing.T) {
+	reader, _ := discoveryFixture(t)
+	req := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 14,
+		Matchers: []prom.Matcher{{Name: prom.NameLabel, Value: "temperature", Type: "="}}}
+	for _, tc := range []struct {
+		reason string
+		count  int64
+		policy func(int64) prom.QueryLimits
+	}{
+		{prom.FetchedSeriesLimit, 3, func(n int64) prom.QueryLimits { return prom.QueryLimits{MaxFetchedSeries: n} }},
+		{prom.FetchedChunksLimit, 4, func(n int64) prom.QueryLimits { return prom.QueryLimits{MaxFetchedChunks: n} }},
+		{prom.FetchedSamplesLimit, 9, func(n int64) prom.QueryLimits { return prom.QueryLimits{MaxSamples: n} }},
+	} {
+		for _, bound := range []int64{0, tc.count + 1, tc.count, tc.count - 1} {
+			t.Run(fmt.Sprintf("%s/%d", tc.reason, bound), func(t *testing.T) {
+				rows, err := reader.SelectWithLimits(t.Context(), req, tc.policy(bound))
+				if bound == tc.count-1 {
+					want := fmt.Sprintf("per-tenant limit exceeded: %s (limit: %d)", tc.reason, bound)
+					var limitErr *prom.QueryLimitError
+					if rows != nil || !errors.As(err, &limitErr) || err.Error() != want {
+						t.Fatalf("select = %v, %v; want %q", rows, err, want)
+					}
+					return
+				}
+				if err != nil || len(rows) != 3 {
+					t.Fatalf("select returned %d rows: %v", len(rows), err)
+				}
+				want, err := reader.Select(t.Context(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var gotBytes, wantBytes bytes.Buffer
+				if err := prom.WriteSelectResponse(t.Context(), &gotBytes, rows); err != nil {
+					t.Fatal(err)
+				}
+				if err := prom.WriteSelectResponse(t.Context(), &wantBytes, want); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(gotBytes.Bytes(), wantBytes.Bytes()) {
+					t.Fatal("accounting changed an accepted select")
+				}
+			})
+		}
+	}
+	t.Run("series metadata uses only the series budget", func(t *testing.T) {
+		req.LabelsOnly = true
+		got, err := reader.SelectWithLimits(t.Context(), req, prom.QueryLimits{
+			MaxFetchedSeries: 3, MaxFetchedChunks: 1, MaxSamples: 1,
+		})
+		if err != nil || len(got) != 3 {
+			t.Fatalf("series = %v, %v", got, err)
+		}
+	})
+	t.Run("filtered names charge source rows before deduplication", func(t *testing.T) {
+		if _, err := reader.DiscoverLabels(t.Context(), req, prom.QueryLimits{MaxFetchedSeries: 3}); err == nil {
+			t.Fatal("filtered names accepted four source rows with a limit of three")
+		}
+	})
+}

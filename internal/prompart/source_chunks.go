@@ -199,6 +199,12 @@ type sourceChunkReader struct {
 }
 
 func (r *sourceChunkReader) decodeRun(data []byte, bounds blockBounds, dst *sourceRun) error {
+	return r.readRun(data, bounds, dst, true)
+}
+
+// readRun can traverse chunk metadata without instantiating the chunk payloads.
+// The sealed reader has already verified the full files before pinning them.
+func (r *sourceChunkReader) readRun(data []byte, bounds blockBounds, dst *sourceRun, loadChunks bool) error {
 	clear(dst.chunks)
 	dst.chunks = dst.chunks[:0]
 	dst.deleted = dst.deleted[:0]
@@ -246,11 +252,13 @@ func (r *sourceChunkReader) decodeRun(data []byte, bounds blockBounds, dst *sour
 		if len(dst.chunks) != 0 && meta.MinTime <= dst.chunks[len(dst.chunks)-1].MaxTime {
 			return fmt.Errorf("overlapping or unordered source chunk %d", meta.Ref)
 		}
-		chunk, err := r.readPayload(encoding, int(count), payload, v2part.Digest(sum))
-		if err != nil {
-			return fmt.Errorf("source chunk %d: %w", meta.Ref, err)
+		if loadChunks {
+			chunk, err := r.readPayload(encoding, int(count), payload, v2part.Digest(sum))
+			if err != nil {
+				return fmt.Errorf("source chunk %d: %w", meta.Ref, err)
+			}
+			meta.Chunk = chunk
 		}
-		meta.Chunk = chunk
 		dst.chunks = append(dst.chunks, sourceChunk{Meta: meta, digest: v2part.Digest(sum)})
 	}
 	if c.err != nil {

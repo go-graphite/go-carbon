@@ -58,6 +58,7 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/hostcapacity"
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
+	promwire "github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/whisperpath"
 	"github.com/go-graphite/go-carbon/points"
@@ -318,6 +319,7 @@ type CarbonserverListener struct {
 	connStates        sync.Map // net.Conn -> http.ConnState, while open
 	grpcListener      *net.TCPListener
 	promParts         *prompart.Reader
+	promQueryLimits   promwire.QueryLimitPolicy
 	promCloseErr      error
 	httpServer        *http.Server
 	grpcServer        *grpc.Server
@@ -2934,6 +2936,8 @@ func (listener *CarbonserverListener) newHTTPMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	if listener.promParts != nil {
 		mux.HandleFunc(promSelectPath, listener.promSelectHandler)
+		mux.HandleFunc(promLabelsPath, listener.promSelectHandler)
+		mux.HandleFunc(promLabelValuesPath, listener.promSelectHandler)
 		mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 		return mux
 	}
