@@ -24,6 +24,7 @@ type MaintenanceOptions struct {
 	Scope        *v2part.Scope
 	RetainFor    time.Duration
 	MaxPartBytes uint64
+	Rollup       *RollupOptions
 }
 
 // MaintenanceStats is the work completed by this invocation. DeferredFiles
@@ -36,6 +37,7 @@ type MaintenanceStats struct {
 	RemovedFiles    int
 	RemovedBytes    uint64
 	DeferredFiles   int
+	Rollup          *RollupStats `json:",omitempty"`
 }
 
 type maintenanceStep uint8
@@ -49,6 +51,11 @@ const (
 	beforeRetiredUnlink
 	afterRetiredUnlink
 	beforeRetirementClear
+	rollupChunksWritten
+	rollupChunksSynced
+	rollupDirectorySynced
+	rollupCatalogPrepared
+	rollupCheckpointCommitted
 )
 
 type maintenanceOptions struct {
@@ -105,6 +112,9 @@ func (e *Engine) maintain(ctx context.Context, opts maintenanceOptions) (stats M
 	if opts.RetainFor < 0 || opts.MaxPartBytes == 0 {
 		return stats, errors.New("native maintenance requires nonnegative retention and a positive part byte limit")
 	}
+	if err := e.validateRollups(opts.MaintenanceOptions); err != nil {
+		return stats, err
+	}
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
@@ -124,7 +134,7 @@ func (e *Engine) maintain(ctx context.Context, opts maintenanceOptions) (stats M
 	if err := e.clearPartStage(ctx); err != nil {
 		return stats, err
 	}
-	if len(e.pending) == 0 && len(e.retired) == 0 {
+	if len(e.pending) == 0 && len(e.retired) == 0 && opts.Rollup == nil {
 		return stats, nil
 	}
 	db, err := pebble.Open(filepath.Join(e.path, e.catalogOwner), &pebble.Options{ErrorIfNotExists: true})
@@ -139,6 +149,12 @@ func (e *Engine) maintain(ctx context.Context, opts maintenanceOptions) (stats M
 			}
 		}
 	}
+	if opts.Rollup != nil {
+		stats.Rollup = &RollupStats{}
+		if err := e.sealRollups(ctx, db, opts, stats.Rollup); err != nil {
+			return stats, err
+		}
+	}
 	return stats, e.collectRetired(ctx, db, opts, &stats)
 }
 
@@ -146,7 +162,7 @@ func (e *Engine) compactScope(ctx context.Context, db *pebble.DB, scope v2part.S
 	index := e.byScope[scope]
 	old := e.parts[index]
 	next := *e.ownerView
-	next.meta.Version = maintenanceCatalogVersion
+	next.meta.Version = max(next.meta.Version, maintenanceCatalogVersion)
 	next.files = maps.Clone(e.files)
 	next.meta.Pending = make([]l0Segment, 0, len(e.meta.Pending))
 	var retired []retiredFile

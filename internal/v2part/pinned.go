@@ -1,10 +1,14 @@
 package v2part
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
+
+	"github.com/go-graphite/go-carbon/internal/partsformat"
 )
 
 // PinnedPart retains a verified immutable SST independently of its pathname.
@@ -82,6 +86,80 @@ func (p *PinnedPart) ScanArchive(ctx context.Context, visit func(ArchiveRow) err
 	head := Header{Bytes: p.head.Bytes, SHA256: p.head.SHA256}
 	_, err := inspectFile(ctx, borrowedPartFile{p.file}, head, &p.desc, mode, decode)
 	return err
+}
+
+// PackedMetric identifies one admitted metric within the part's group.
+type PackedMetric struct {
+	VShard uint16
+	Local  uint32
+}
+
+// ScanPackedArchive visits only metrics in the inclusive packed ID range.
+// The pinned file's digest and outer bounds were verified at open. Seek starts
+// at the first key of a metric, so it never skips an overlapping dense run.
+func (p *PinnedPart) ScanPackedArchive(ctx context.Context, first, last PackedMetric, visit func(ArchiveRow) error) (err error) {
+	if p.desc.DictionarySHA256 == "" || visit == nil {
+		return errors.New("bounded archive scan requires a packed part and row visitor")
+	}
+	scope := p.desc.Scope
+	lo, err := partsformat.Encode(Key{
+		Group: scope.Group, VShard: first.VShard, Partition: scope.Partition,
+		Part: scope.Part, ByID: true, Local: first.Local,
+	})
+	if err != nil {
+		return err
+	}
+	hi, err := partsformat.Encode(Key{
+		Group: scope.Group, VShard: last.VShard, Partition: scope.Partition,
+		Part: scope.Part, ByID: true, Local: last.Local, Archive: MetadataArchive, BlockStart: math.MaxUint32,
+	})
+	if err != nil {
+		return err
+	}
+	if bytes.Compare(lo, hi) >= 0 {
+		return errors.New("inverted packed metric range")
+	}
+	if bytes.Compare(hi, p.desc.FirstKey) <= 0 || bytes.Compare(lo, p.desc.LastKey) > 0 {
+		return ctx.Err()
+	}
+	mode := ReadPortable
+	decode := func(_ Key, row Row) error { return visit(ArchiveRow{Row: row}) }
+	if p.desc.Encoding == DenseEncoding {
+		mode = ReadAuto
+		decode = denseVisitor(ctx, visit)
+	}
+	reader, err := openPartTable(borrowedPartFile{p.file}, p.head.Bytes, mode)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, reader.Close()) }()
+	it, err := reader.NewIter(lo, hi)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, it.Close()) }()
+	var previous []byte
+	for key, lazy := it.SeekGE(lo, 0); key != nil; key, lazy = it.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		k, err := decodeInternalKey(key)
+		if err != nil {
+			return err
+		}
+		if !p.desc.contains(k) || bytes.Compare(previous, key.UserKey) >= 0 {
+			return errors.New("mixed or unsorted packed archive keys")
+		}
+		value, _, err := lazy.Value(nil)
+		if err != nil {
+			return err
+		}
+		if err := decode(k, Row{Key: key.UserKey, Value: value}); err != nil {
+			return err
+		}
+		previous = append(previous[:0], key.UserKey...)
+	}
+	return it.Error()
 }
 
 // CopyTo reads the exact encoded bytes through the retained descriptor.

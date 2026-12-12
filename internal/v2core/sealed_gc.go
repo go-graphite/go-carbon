@@ -21,6 +21,7 @@ var retiredPrefix = []byte{255, 'V', '2', 'G', 0}
 const (
 	retiredPart byte = iota + 1
 	retiredSegment
+	retiredRollup
 )
 
 type retiredFile struct {
@@ -31,6 +32,9 @@ type retiredFile struct {
 func (f retiredFile) path() string {
 	if f.kind == retiredSegment {
 		return filepath.Join(firstOwner, l0Directory, f.digest+".run")
+	}
+	if f.kind == retiredRollup {
+		return filepath.Join(rollupDir, f.digest+".sst")
 	}
 	return filepath.Join(firstOwner, "parts", f.digest+".sst")
 }
@@ -60,7 +64,7 @@ func (e *Engine) loadRetirement(db *pebble.DB) (err error) {
 		if err != nil {
 			return err
 		}
-		if len(k) != 33 || (k[0] != retiredPart && k[0] != retiredSegment) || len(v) != 8 {
+		if len(k) != 33 || (k[0] != retiredPart && k[0] != retiredSegment && k[0] != retiredRollup) || len(v) != 8 {
 			return errors.New("invalid native retirement binding")
 		}
 		f := retiredFile{k[0], hex.EncodeToString(k[1:])}

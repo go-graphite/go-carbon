@@ -1466,6 +1466,32 @@ Maintenance preserves logical archive rows and policies. A catalog that has
 undergone maintenance requires a reader that supports its new version.
 
 
+### Seal closed windows in an offline packed owner
+
+```sh
+storectl native maintain -root ./resumed -rollup-policy classic-closed \
+  -rollup-through 1735689600 -rollup-workers 4
+```
+
+The Unix-second fence is exclusive. A coarse window is eligible when its
+end is at or before the fence. Maintenance first compacts pending rows,
+then evaluates windows using each metric's packed archive policy. The
+ordinary archive scan keeps its input rows, including the open window.
+The owner exposes the last complete coarse checkpoint to snapshot readers.
+
+The command processes the whole owner and accepts one to eight workers.
+`-rollup-max-batches N` limits the invocation to N groups of packed metric
+IDs. Use the same fence to resume. Each batch syncs its chunk files and
+output directory before one catalog commit records the descriptors and
+cursor together. A completed checkpoint stays visible during a new build.
+If source parts change before a build completes, maintenance starts a new
+build from the new input. The fence can advance or stay the same.
+
+The JSON `Rollup` object records the cursor, batches, chunks, output bytes,
+and archived cells written by the invocation. `Complete` marks publication.
+The same input and fence produce a no-op on retry. Older readers require a
+snapshot from before rollup maintenance.
+
 ### JSON version 1
 
 | Field | Type and meaning |

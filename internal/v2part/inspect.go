@@ -71,21 +71,25 @@ type partFile interface {
 	Fd() uintptr
 }
 
-func inspectFile(ctx context.Context, f partFile, h Header, expected *Descriptor, mode ReadMode, visit func(Key, Row) error) (_ Header, err error) {
+func openPartTable(f partFile, size uint64, mode ReadMode) (*sstable.Reader, error) {
 	var file sstable.ReadableFile = f
 	if mode == ReadMmap || (mode == ReadAuto && mmapDense) {
-		mapped, mapErr := openMappedPart(f, h.Bytes)
+		mapped, mapErr := openMappedPart(f, size)
 		if mapErr == nil {
 			file = mapped
 		} else if mode == ReadMmap {
-			return h, errors.Join(mapErr, f.Close())
+			return nil, errors.Join(mapErr, f.Close())
 		}
 	}
 	readable, err := sstable.NewSimpleReadable(file)
 	if err != nil {
-		return h, errors.Join(err, file.Close())
+		return nil, errors.Join(err, file.Close())
 	}
-	r, err := sstable.NewReader(readable, sstable.ReaderOptions{})
+	return sstable.NewReader(readable, sstable.ReaderOptions{})
+}
+
+func inspectFile(ctx context.Context, f partFile, h Header, expected *Descriptor, mode ReadMode, visit func(Key, Row) error) (_ Header, err error) {
+	r, err := openPartTable(f, h.Bytes, mode)
 	if err != nil {
 		return h, err
 	}

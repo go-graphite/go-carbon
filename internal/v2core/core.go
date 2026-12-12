@@ -25,6 +25,7 @@ const (
 	packedCatalogVersion      = 2
 	pendingCatalogVersion     = 3
 	maintenanceCatalogVersion = 4
+	rollupCatalogVersion      = 5
 	maxParts                  = 1 << 20
 )
 
@@ -51,6 +52,7 @@ type catalog struct {
 	Names   []nameBinding `json:",omitempty"`
 	Packed  *packedHeader `json:",omitempty"`
 	Pending []l0Segment   `json:",omitempty"`
+	Rollups *rollupState  `json:",omitempty"`
 }
 
 type part struct {
@@ -128,6 +130,9 @@ func (e *Engine) loadOwner(ctx context.Context, root *os.Root, name string) (err
 		if err := errors.Join(json.Unmarshal(meta, &c), closer.Close()); err != nil {
 			return err
 		}
+		if c.Version < rollupCatalogVersion && c.Rollups != nil {
+			return errors.New("rollups require an extended native catalog")
+		}
 		switch {
 		case c.Version == catalogVersion && c.Packed == nil && len(c.Pending) == 0:
 			if err := e.addNames(c.Names); err != nil {
@@ -136,9 +141,9 @@ func (e *Engine) loadOwner(ctx context.Context, root *os.Root, name string) (err
 		case c.Packed != nil && len(c.Names) == 0 &&
 			(c.Version == packedCatalogVersion && len(c.Pending) == 0 ||
 				c.Version == pendingCatalogVersion && len(c.Pending) > 0 && len(c.Pending) <= maxL0Segments ||
-				c.Version == maintenanceCatalogVersion && len(c.Pending) <= maxL0Segments):
+				(c.Version == maintenanceCatalogVersion || c.Version == rollupCatalogVersion) && len(c.Pending) <= maxL0Segments):
 			e.catalogOwner, e.meta = name, c
-			if c.Version == maintenanceCatalogVersion {
+			if c.Version >= maintenanceCatalogVersion {
 				if err := e.loadRetirement(db); err != nil {
 					return err
 				}
@@ -146,6 +151,11 @@ func (e *Engine) loadOwner(ctx context.Context, root *os.Root, name string) (err
 			e.packed, err = readPackedCatalog(ctx, db, *c.Packed)
 			if err != nil {
 				return err
+			}
+			if c.Version == rollupCatalogVersion {
+				if err := e.loadRollups(ctx, db); err != nil {
+					return err
+				}
 			}
 		default:
 			return errors.New("unsupported native catalog version or key policy")
