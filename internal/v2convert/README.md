@@ -83,3 +83,29 @@ publication can leave reserved IDs in the dictionary, and retries reuse them.
 The dictionary has one exclusive directory owner. Sealed SSTs and descriptors
 retain the portable GCP3 name keys and values. With the flag omitted the
 receipt omits the `Dictionary` field.
+
+## Select dense parts
+
+Use `-part-layout dense` to group occupied slots of each metric and archive
+into bounded runs. The converter keeps the GCP3 name keys, month and shard
+boundaries, dictionary assignments, and exact timestamps, sample bits and
+metadata. It checks every expanded row before publishing. The default
+`-part-layout singleton` emits one SST row per logical row.
+
+```sh
+./v2convert -checkpoint ./checkpoint -plan ./plan.json -dest ./sealed-dense \
+  -dictionary ./names -part-layout dense
+./storectl inventory parts -dir ./sealed-dense
+```
+
+A dense descriptor uses `core-rollup-dense-v1` and counts physical SST rows.
+The receipt records `PartLayout: "dense"` and counts expanded logical rows.
+On Linux with cgo the reader can map the read-only SST. It can also use
+positional reads, which is the default on other builds. Both paths use the
+same descriptor, checksum validation and run decoder.
+
+The converter syncs staged data before writing and syncing its descriptor.
+It syncs the completed staging directory, renames it into place, then syncs
+the parent directory. A process killed before the rename may leave a hidden
+staging directory. A retry in the empty destination creates its own staging
+directory and reuses any assigned dictionary IDs.

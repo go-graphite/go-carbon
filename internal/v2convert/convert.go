@@ -1,5 +1,5 @@
 // Package v2convert materializes occupied archive slots from an offline native
-// checkpoint into verified portable singleton parts.
+// checkpoint into verified portable parts.
 package v2convert
 
 import (
@@ -20,6 +20,11 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
+const (
+	SingletonLayout = "singleton"
+	DenseLayout     = "dense"
+)
+
 type Receipt struct {
 	Version          int
 	CheckpointSHA256 string
@@ -29,6 +34,7 @@ type Receipt struct {
 	Source           v2part.Provenance
 	Now              int64
 	RollupPolicy     string `json:",omitempty"`
+	PartLayout       string `json:",omitempty"`
 	Names            []string
 	Dictionary       []DictionaryEntry `json:",omitempty"`
 	Records          uint64
@@ -46,6 +52,14 @@ func Convert(ctx context.Context, checkpoint, destination string, plan Plan, max
 // ConvertWithDictionary also records the selected names' stable local IDs in
 // the receipt. An empty dictionary path selects the original name-only export.
 func ConvertWithDictionary(ctx context.Context, checkpoint, destination, dictionary string, plan Plan, maxBytes int64) (Receipt, error) {
+	return ConvertWithLayout(ctx, checkpoint, destination, dictionary, SingletonLayout, plan, maxBytes)
+}
+
+// ConvertWithLayout selects the physical part encoding for the logical export.
+func ConvertWithLayout(ctx context.Context, checkpoint, destination, dictionary, layout string, plan Plan, maxBytes int64) (Receipt, error) {
+	if layout != SingletonLayout && layout != DenseLayout {
+		return Receipt{}, fmt.Errorf("unknown part layout %q", layout)
+	}
 	if maxBytes <= 0 {
 		return Receipt{}, errors.New("positive materialized row byte limit required")
 	}
@@ -73,7 +87,7 @@ func ConvertWithDictionary(ctx context.Context, checkpoint, destination, diction
 			return Receipt{}, err
 		}
 	}
-	return m.publish(ctx, destination, ids)
+	return m.publish(ctx, destination, ids, layout, nil)
 }
 
 func conversionPaths(source, dest string) (string, string, error) {
@@ -172,13 +186,37 @@ func (m *materializer) readCheckpoint(ctx context.Context, dir string) (err erro
 	return err
 }
 
-func (m *materializer) publish(ctx context.Context, destination string, ids []DictionaryEntry) (receipt Receipt, err error) {
+type publishStep uint8
+
+const (
+	dataWritten publishStep = iota + 1
+	dataSynced
+	descriptorSynced
+	stageSynced
+	stageRenamed
+	parentSynced
+)
+
+// The observer marks the filesystem boundaries for the subprocess crash test.
+type publishObserver func(publishStep)
+
+func (o publishObserver) reached(step publishStep) {
+	if o != nil {
+		o(step)
+	}
+}
+
+func (m *materializer) publish(ctx context.Context, destination string, ids []DictionaryEntry, layout string, observe publishObserver) (receipt Receipt, err error) {
 	digest, err := checkpointDigest(m.plan.Files)
 	if err != nil {
 		return receipt, err
 	}
 	provenance := v2part.Provenance{Incarnation: m.plan.Incarnation, Stream: m.plan.Stream, MinOrder: m.plan.Order, MaxOrder: m.plan.Order}
 	receipt = Receipt{Version: 1, Group: m.plan.Group, Part: m.plan.Part, Source: provenance, Now: m.plan.Now, RollupPolicy: m.plan.RollupPolicy, Names: m.plan.Names, Dictionary: ids}
+	dense := layout == DenseLayout
+	if dense {
+		receipt.PartLayout = layout
+	}
 	receipt.CheckpointSHA256 = hex.EncodeToString(digest[:])
 	for _, f := range m.plan.Files {
 		receipt.CheckpointBytes += f.Bytes
@@ -208,13 +246,24 @@ func (m *materializer) publish(ctx context.Context, destination string, ids []Di
 		part := m.parts[scope]
 		slices.SortFunc(part.rows, func(a, b v2part.Row) int { return bytes.Compare(a.Key, b.Key) })
 		name := fmt.Sprintf("part-%06d.sst", i)
-		d, err := v2part.Write(ctx, root, name, v2part.Descriptor{
+		d := v2part.Descriptor{
 			Version: v2part.SchemaVersion, KeyVersion: v2part.KeyVersion,
 			Scope: scope, Source: provenance, Encoding: singletonEncoding, Coverage: part.coverage,
-		}, part.rows)
+		}
+		if dense {
+			d.Version, d.Encoding = v2part.GroupFileVersion, v2part.DenseEncoding
+			d, err = v2part.StageDense(ctx, root, name, d, part.rows)
+			if err == nil {
+				observe.reached(dataWritten)
+				err = syncFile(root, name)
+			}
+		} else {
+			d, err = v2part.Write(ctx, root, name, d, part.rows)
+		}
 		if err != nil {
 			return receipt, err
 		}
+		observe.reached(dataSynced)
 		sidecar := name + ".descriptor"
 		data, err := d.MarshalBinary()
 		if err != nil {
@@ -223,14 +272,21 @@ func (m *materializer) publish(ctx context.Context, destination string, ids []Di
 		if err := writeSynced(root, sidecar, data); err != nil {
 			return receipt, err
 		}
+		observe.reached(descriptorSynced)
 		index := 0
-		if _, err := v2part.Scan(ctx, root, name, d, func(row v2part.Row) error {
+		compare := func(row v2part.Row) error {
 			if index >= len(part.rows) || !bytes.Equal(row.Key, part.rows[index].Key) || !bytes.Equal(row.Value, part.rows[index].Value) {
 				return errors.New("portable row differs on readback")
 			}
 			index++
 			return nil
-		}); err != nil {
+		}
+		if dense {
+			_, err = v2part.ScanDense(ctx, root, name, d, v2part.ReadAuto, compare)
+		} else {
+			_, err = v2part.Scan(ctx, root, name, d, compare)
+		}
+		if err != nil {
 			return receipt, err
 		}
 		if index != len(part.rows) {
@@ -240,7 +296,7 @@ func (m *materializer) publish(ctx context.Context, destination string, ids []Di
 		if err != nil {
 			return receipt, err
 		}
-		receipt.Records += d.Coverage.Records
+		receipt.Records += uint64(index)
 		receipt.Files = append(receipt.Files,
 			File{Name: name, Bytes: d.Bytes, SHA256: hex.EncodeToString(d.SHA256[:])},
 			File{Name: sidecar, Bytes: size, SHA256: hex.EncodeToString(sidecarDigest[:])},
@@ -257,6 +313,7 @@ func (m *materializer) publish(ctx context.Context, destination string, ids []Di
 	if err := syncDirectory(stage); err != nil {
 		return receipt, err
 	}
+	observe.reached(stageSynced)
 	if err := ctx.Err(); err != nil {
 		return receipt, err
 	}
@@ -266,7 +323,12 @@ func (m *materializer) publish(ctx context.Context, destination string, ids []Di
 	if err := syscall.Rename(stage, destination); err != nil {
 		return receipt, &os.LinkError{Op: "rename", Old: stage, New: destination, Err: err}
 	}
-	return receipt, syncDirectory(parent)
+	observe.reached(stageRenamed)
+	if err := syncDirectory(parent); err != nil {
+		return receipt, err
+	}
+	observe.reached(parentSynced)
+	return receipt, nil
 }
 
 func writeSynced(root *os.Root, name string, data []byte) error {
@@ -279,6 +341,14 @@ func writeSynced(root *os.Root, name string, data []byte) error {
 		err = f.Sync()
 	}
 	return errors.Join(err, f.Close())
+}
+
+func syncFile(root *os.Root, name string) error {
+	f, err := root.OpenFile(name, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
 }
 
 func syncDirectory(path string) error {

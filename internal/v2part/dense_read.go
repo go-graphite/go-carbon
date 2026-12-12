@@ -1,0 +1,76 @@
+package v2part
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"os"
+
+	"github.com/go-graphite/go-carbon/internal/sealrollup"
+)
+
+// ReadMode selects how the SST reader accesses immutable data.
+type ReadMode uint8
+
+const (
+	ReadAuto     ReadMode = iota // map when supported, otherwise use positional reads
+	ReadPortable                 // always use positional reads
+	ReadMmap                     // require a mapping
+)
+
+// ScanDense verifies a dense SST and expands each occupied slot into its
+// original GCP3 key and singleton value. Metadata bytes are preserved. The
+// header counts physical SST rows, and callback slices are borrowed only
+// until the callback returns. The file must remain immutable through the scan.
+func ScanDense(ctx context.Context, root *os.Root, name string, expected Descriptor, mode ReadMode, visit func(Row) error) (Header, error) {
+	if expected.Encoding != DenseEncoding || visit == nil || mode > ReadMmap {
+		return Header{}, errors.New("scan requires a dense part, valid read mode and row visitor")
+	}
+	var scratch []denseRecord
+	var key, last []byte
+	var value [26]byte
+	emit := func(k, v []byte) error {
+		if bytes.Compare(last, k) >= 0 {
+			return errors.New("overlapping or unordered dense rows")
+		}
+		last = append(last[:0], k...)
+		return visit(Row{Key: k, Value: v})
+	}
+	return inspect(ctx, root, name, &expected, mode, func(k Key, row Row) error {
+		if k.Ordinal != 0 || (k.Archive == MetadataArchive && k.BlockStart != 0) {
+			return errors.New("noncanonical dense key")
+		}
+		if k.Archive == MetadataArchive {
+			return emit(row.Key, row.Value)
+		}
+		envelope, run, err := splitDenseHeader(row.Value)
+		if err != nil {
+			return err
+		}
+		scratch, err = decodeDenseRun(scratch, k.Archive, k.BlockStart, run)
+		if err != nil {
+			return err
+		}
+		key = append(key[:0], row.Key...)
+		// The fixed GCP3 suffix is archive, sign-biased slot, ordinal.
+		archiveOffset := len(key) - 16
+		slot := key[archiveOffset+4:]
+		for _, record := range liveDenseSlots(scratch) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			binary.BigEndian.PutUint64(slot, uint64(record.Slot)^(1<<63))
+			sealrollup.PutRecord(&value, sealrollup.Sample{Time: record.Time, Bits: record.Bits}, record.Order, record.Correction)
+			if err := emit(key, value[:]); err != nil {
+				return err
+			}
+		}
+		if envelope != nil {
+			binary.BigEndian.PutUint32(key[archiveOffset:], MetadataArchive)
+			binary.BigEndian.PutUint64(slot, 1<<63)
+			return emit(key, envelope)
+		}
+		return nil
+	})
+}

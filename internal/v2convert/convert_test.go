@@ -373,3 +373,60 @@ func TestConvertRejectsInvalidRollupPolicy(t *testing.T) {
 		t.Fatalf("invalid policy created a destination: %v", err)
 	}
 }
+
+func TestConvertDenseMatchesSingleton(t *testing.T) {
+	checkpoint, plan, _ := makeCheckpoint(t)
+	base := t.TempDir()
+	plain, dense, dict := filepath.Join(base, "plain"), filepath.Join(base, "dense"), filepath.Join(base, "dictionary")
+	singleton, err := v2convert.ConvertWithDictionary(t.Context(), checkpoint, plain, dict, plan, 1<<20)
+	check(t, err)
+	packed, err := v2convert.ConvertWithLayout(t.Context(), checkpoint, dense, dict, v2convert.DenseLayout, plan, 1<<20)
+	check(t, err)
+	if packed.PartLayout != v2convert.DenseLayout || singleton.PartLayout != "" || packed.Records != singleton.Records ||
+		packed.CheckpointSHA256 != singleton.CheckpointSHA256 || !slices.Equal(packed.Dictionary, singleton.Dictionary) {
+		t.Fatalf("dense export changed the logical receipt: %+v", packed)
+	}
+	straight, err := os.OpenRoot(plain)
+	check(t, err)
+	defer straight.Close()
+	compact, err := os.OpenRoot(dense)
+	check(t, err)
+	defer compact.Close()
+	readDescriptor := func(root *os.Root, name string) v2part.Descriptor {
+		t.Helper()
+		b, err := root.ReadFile(name)
+		check(t, err)
+		d, err := v2part.ParseDescriptor(b)
+		check(t, err)
+		return d
+	}
+	for _, f := range singleton.Files {
+		if !strings.HasSuffix(f.Name, ".descriptor") {
+			continue
+		}
+		name := strings.TrimSuffix(f.Name, ".descriptor")
+		d := readDescriptor(compact, f.Name)
+		sd := readDescriptor(straight, f.Name)
+		if d.Scope != sd.Scope || d.Source != sd.Source || !reflect.DeepEqual(d.Coverage.Policies, sd.Coverage.Policies) {
+			t.Fatal("dense part changed scope, source or policy")
+		}
+		var reference []v2part.Row
+		_, err := v2part.Scan(t.Context(), straight, name, sd, func(row v2part.Row) error {
+			reference = append(reference, v2part.Row{Key: bytes.Clone(row.Key), Value: bytes.Clone(row.Value)})
+			return nil
+		})
+		check(t, err)
+		index := 0
+		_, err = v2part.ScanDense(t.Context(), compact, name, d, v2part.ReadPortable, func(row v2part.Row) error {
+			if index >= len(reference) || !bytes.Equal(row.Key, reference[index].Key) || !bytes.Equal(row.Value, reference[index].Value) {
+				return fmt.Errorf("row %d differs", index)
+			}
+			index++
+			return nil
+		})
+		check(t, err)
+		if index != len(reference) {
+			t.Fatalf("dense part is missing %d rows", len(reference)-index)
+		}
+	}
+}
