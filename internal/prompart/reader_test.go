@@ -152,7 +152,7 @@ func TestSelectAcrossDataFrames(t *testing.T) {
 	report := runBatchFixture(t, src, 3, DefaultPartBytes)
 	compact, err := ImportBatch(t.Context(), BatchImportOptions{
 		Source: src, Root: t.TempDir(), Tenant: testTenant,
-		BatchSeries: 3, PartBytes: DefaultPartBytes, CompactSourceData: true,
+		BatchSeries: 3, PartBytes: DefaultPartBytes, SourceDataFormat: SourceDataCompact,
 	})
 	if err != nil {
 		t.Fatal(err)

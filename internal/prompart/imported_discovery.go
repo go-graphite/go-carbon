@@ -216,12 +216,19 @@ func validateInventoryFiles(root *os.Root, m importedInventory) error {
 
 // resumeImport records the source identity and cap choices before building
 // anything. A killed writer can leave only hidden stages and sealed ranges.
-func resumeImport(root *os.Root, spec importSpec, complete bool) (map[uint64]inventorySpan, error) {
-	expected, err := json.Marshal(spec)
-	if err != nil {
-		return nil, err
-	}
+func resumeImport(root *os.Root, spec *importSpec, complete, preserveFormat bool) (map[uint64]inventorySpan, error) {
 	saved, err := readInventoryFile(root, checkpointName, maxInventoryBytes)
+	if err == nil && !complete && preserveFormat {
+		var checkpoint importSpec
+		if err := json.Unmarshal(saved, &checkpoint); err != nil {
+			return nil, fmt.Errorf("read import checkpoint: %w", err)
+		}
+		spec.CompactSourceData = checkpoint.CompactSourceData
+	}
+	expected, marshalErr := json.Marshal(spec)
+	if marshalErr != nil {
+		return nil, marshalErr
+	}
 	switch {
 	case err == nil:
 		if !bytes.Equal(saved, expected) {

@@ -24,7 +24,7 @@ import (
 func importPinned(t *testing.T, source string) ImportedPart {
 	t.Helper()
 	part := filepath.Join(t.TempDir(), "part")
-	report, err := ImportBlock(t.Context(), source, testTenant, part)
+	report, err := ImportBlockWithFormat(t.Context(), source, testTenant, part, SourceDataLegacy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestSourceChunkCorruptionRejectedBeforeSelection(t *testing.T) {
 func TestCompactDataFrameCorruptionAfterOpen(t *testing.T) {
 	report, err := ImportBatch(t.Context(), BatchImportOptions{
 		Source: importFixture(t), Root: t.TempDir(), Tenant: testTenant,
-		BatchSeries: DefaultBatchSeries, PartBytes: DefaultPartBytes, CompactSourceData: true,
+		BatchSeries: DefaultBatchSeries, PartBytes: DefaultPartBytes, SourceDataFormat: SourceDataCompact,
 	})
 	if err != nil {
 		t.Fatal(err)

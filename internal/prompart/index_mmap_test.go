@@ -69,12 +69,12 @@ func TestMappedIndexSelectParity(t *testing.T) {
 	}, nil)
 	for _, src := range []string{left, right} {
 		options := BatchImportOptions{
-			Source: src, Root: root, Tenant: testTenant, BatchSeries: 8, PartBytes: DefaultPartBytes,
+			Source: src, Root: root, Tenant: testTenant, BatchSeries: 8, PartBytes: DefaultPartBytes, SourceDataFormat: SourceDataLegacy,
 		}
 		if _, err := ImportBatch(t.Context(), options); err != nil {
 			t.Fatal(err)
 		}
-		options.Root, options.CompactSourceData = compactRoot, true
+		options.Root, options.SourceDataFormat = compactRoot, SourceDataCompact
 		options.PrepareIndexImages, options.BuildSparseIndex = true, true
 		if _, err := ImportBatch(t.Context(), options); err != nil {
 			t.Fatal(err)

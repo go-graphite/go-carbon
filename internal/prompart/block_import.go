@@ -34,9 +34,9 @@ type BatchImportOptions struct {
 	Source, Tenant, Root string
 	BatchSeries          int
 	PartBytes            uint64
-	PrepareIndexImages   bool // Seal a mmap image and receipt alongside each part.
-	CompactSourceData    bool // Seal block-relative chunk bounds without per-chunk digests.
-	BuildSparseIndex     bool // Seal a sparse directory and receipt alongside each part.
+	PrepareIndexImages   bool             // Seal a mmap image and receipt alongside each part.
+	SourceDataFormat     SourceDataFormat // Zero selects compact for new imports and preserves resumed layouts.
+	BuildSparseIndex     bool             // Seal a sparse directory and receipt alongside each part.
 }
 
 // BatchImportReport describes the completed inventory. Part and sample counts
@@ -68,6 +68,10 @@ func ImportBatch(ctx context.Context, o BatchImportOptions) (report BatchImportR
 	if err := ctx.Err(); err != nil {
 		return report, err
 	}
+	version, err := o.SourceDataFormat.partVersion()
+	if err != nil {
+		return report, err
+	}
 	srcPath, err := filepath.Abs(o.Source)
 	if err != nil {
 		return report, err
@@ -95,7 +99,7 @@ func ImportBatch(ctx context.Context, o BatchImportOptions) (report BatchImportR
 	spec := importSpec{
 		Version: 1, Tenant: o.Tenant, Block: id.String(), SourceBounds: sourceBounds{bounds.min, bounds.max},
 		SourceMetaSHA256: sha256.Sum256(raw), BatchSeries: uint64(o.BatchSeries), PartBytes: o.PartBytes,
-		CompactSourceData: o.CompactSourceData,
+		CompactSourceData: version == compactSourceVersion,
 	}
 	dir := filepath.Join(ImportedRoot(o.Root), spec.Block)
 	root, err := openImportDir(o.Root, spec.Block)
@@ -109,15 +113,20 @@ func ImportBatch(ctx context.Context, o BatchImportOptions) (report BatchImportR
 		return report, err
 	}
 	complete := err == nil
-	if complete && saved.importSpec != spec {
-		return report, errors.New("completed inventory uses a different source or layout")
+	preserveFormat := o.SourceDataFormat == SourceDataDefault
+	if complete {
+		if preserveFormat {
+			spec.CompactSourceData = saved.CompactSourceData
+		}
+		if saved.importSpec != spec {
+			return report, errors.New("completed inventory uses a different source or layout")
+		}
 	}
-	parts, err := resumeImport(root, spec, complete)
+	parts, err := resumeImport(root, &spec, complete, preserveFormat)
 	if err != nil {
 		return report, err
 	}
-	desc := sourceDescriptor(o.Tenant, id, bounds)
-	desc.Version = spec.partVersion()
+	desc := sourceDescriptor(o.Tenant, id, bounds, spec.partVersion())
 	result, err := importBatches(ctx, root, src, desc, spec, parts, complete, importIndexes{image: o.PrepareIndexImages, sparse: o.BuildSparseIndex})
 	if err != nil {
 		return report, err

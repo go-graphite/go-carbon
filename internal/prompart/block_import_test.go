@@ -154,6 +154,30 @@ func TestImportBatchResume(t *testing.T) {
 	}
 }
 
+func TestImportBatchPreservesLegacyCheckpoint(t *testing.T) {
+	options := BatchImportOptions{
+		Source: importFixture(t), Root: t.TempDir(), Tenant: testTenant,
+		BatchSeries: 1, PartBytes: DefaultPartBytes, SourceDataFormat: SourceDataLegacy,
+	}
+	first, err := ImportBatch(t.Context(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model an interruption after sealing the parts and before publishing the inventory.
+	if err := os.Remove(filepath.Join(first.Inventory, manifestName)); err != nil {
+		t.Fatal(err)
+	}
+	options.SourceDataFormat = SourceDataCompact
+	if _, err := ImportBatch(t.Context(), options); err == nil || !strings.Contains(err.Error(), "different source or layout") {
+		t.Fatalf("explicit compact format against legacy checkpoint: %v", err)
+	}
+	options.SourceDataFormat = SourceDataDefault
+	resumed, err := ImportBatch(t.Context(), options)
+	if err != nil || resumed.ReusedParts != first.Parts || resumed.ManifestSHA256 != first.ManifestSHA256 {
+		t.Fatalf("resumed = %+v, %v; initial = %+v", resumed, err, first)
+	}
+}
+
 func crashImport(t *testing.T, root string) {
 	t.Helper()
 	runtime.GOMAXPROCS(1)
