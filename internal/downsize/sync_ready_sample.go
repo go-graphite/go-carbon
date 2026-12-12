@@ -137,7 +137,8 @@ func planReadySample(ctx context.Context, o syncOptions, r syncReadyOptions, b s
 		}
 		for _, name := range batch.names {
 			q, onTarget := batch.target[name]
-			eligible := onTarget && (o.includeShort || !readyShort(q.Archives))
+			namedMissing := r.closeoutMissing[name]
+			eligible := onTarget && !namedMissing && (o.includeShort || !readyShort(q.Archives))
 			var rank readyCandidate
 			if eligible {
 				rank = readyNameRank(name)
@@ -154,7 +155,7 @@ func planReadySample(ctx context.Context, o syncOptions, r syncReadyOptions, b s
 				if eligible {
 					donors[i].consider(rank, limit)
 				}
-				if !onTarget || !readyPoliciesEqual(p, q) {
+				if !onTarget && !namedMissing || onTarget && !readyPoliciesEqual(p, q) {
 					plan.PolicyMismatches++
 					if len(plan.PolicyReasons) < 1000 {
 						plan.PolicyReasons = append(plan.PolicyReasons, fmt.Sprintf("policy mismatch %s %s (aggregation/retention/xFilesFactor)", source, name))
@@ -351,6 +352,9 @@ func readyDonorChecks(ctx context.Context, o syncOptions, r syncReadyOptions, b 
 		key := "history " + source
 		for _, a := range archives {
 			from, until := syncWindow(now, a, o.settle)
+			if r.closeoutHorizon > 0 {
+				until = min(until, r.closeoutHorizon/a.Step*a.Step)
+			}
 			if from >= until {
 				continue
 			}

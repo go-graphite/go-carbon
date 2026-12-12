@@ -259,6 +259,10 @@ func (s *syncer) verifyNames(ctx context.Context, row *syncRow, names []string) 
 	if err := s.resolveAbsent(ctx, row, names, info); err != nil {
 		return err
 	}
+	return s.compareVerifiedNames(ctx, row, names, info)
+}
+
+func (s *syncer) compareVerifiedNames(ctx context.Context, row *syncRow, names []string, info map[string][]syncArchive) error {
 	resolved := map[string]bool{}
 	for _, r := range row.Resolved {
 		resolved[r.Name] = true

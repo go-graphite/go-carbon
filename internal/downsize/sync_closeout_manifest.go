@@ -37,6 +37,7 @@ type closeoutManifest struct {
 	RecheckSHA256      string            `json:"recheck_quarantine_sha256"`
 	AcceptSHA256       string            `json:"accept_quarantine_sha256"`
 	MaxRecheckNames    int               `json:"max_recheck_names"`
+	MaxMissingNames    int               `json:"max_missing_names"`
 }
 
 type closeoutInputs struct {
@@ -45,6 +46,7 @@ type closeoutInputs struct {
 	report                      readyReport
 	processes                   map[string]readyProcess
 	frontier                    syncFrontier
+	donorStamps                 *closeoutDonorStamps
 	position                    syncPhasePosition
 	recheck, accept             map[string]syncIssue
 	recheckSHA256, acceptSHA256 string
@@ -176,7 +178,7 @@ func loadCloseoutInputs(o syncOptions, r syncReadyOptions, args syncCloseoutOpti
 		return in, err
 	}
 	summary := in.position.Summary
-	if summary.Discovered <= 0 || int64(summary.Discovered) > math.MaxInt64/closeoutRecordBytes ||
+	if summary.Discovered <= 0 || int64(summary.Discovered) > math.MaxInt64/closeoutResultBytes ||
 		summary.OnTarget < summary.Both || summary.Both < 0 || summary.Copied < 0 ||
 		summary.Both+summary.Copied <= 0 || summary.Discovered-summary.OnTarget != summary.Missing ||
 		summary.Missing != summary.Copied || summary.CopyFailed != 0 || summary.NotOwned != 0 || summary.Short != 0 {
@@ -368,14 +370,14 @@ func (in closeoutInputs) manifest(ctx context.Context, o syncOptions, r syncRead
 	}
 	summary := in.position.Summary
 	return closeoutManifest{
-		Schema: 1, Scope: frozenDonorScope, Parent: in.parent,
+		Schema: 2, Scope: frozenDonorScope, Parent: in.parent,
 		ParentIdentity: in.frontier.scope.Identity, ParentREADYInputs: in.report.ScopeKey,
 		Files: files, CatalogRows: int64(summary.Discovered), VerificationRound: in.position.Round,
 		ExcludedTargetOnly: int64(summary.OnTarget - summary.Both), CopiedDonorNames: int64(summary.Copied),
-		FrontierLayout: "40 bytes per proven donor name: little-endian uint64 parent catalog ordinal (zero-based), then original-scope 32-byte stamp",
+		FrontierLayout: "40 bytes per non-accepted donor name: little-endian uint64 parent catalog ordinal (zero-based), then 32-byte original-scope combined stamp, donor-only stamp for a covered recheck, or zero for a missing-name exception",
 		ProofIntervals: append(append(syncRanges(nil), o.windows...), syncRange{Name: "history", From: 1, Until: horizon}),
 		ParityPeriod:   r.period, HistoryUntil: horizon,
-		RecheckSHA256: in.recheckSHA256, AcceptSHA256: in.acceptSHA256, MaxRecheckNames: args.maxRecheck,
+		RecheckSHA256: in.recheckSHA256, AcceptSHA256: in.acceptSHA256, MaxRecheckNames: args.maxRecheck, MaxMissingNames: args.maxMissing,
 	}, nil
 }
 
@@ -468,7 +470,7 @@ func openCloseoutOutput(path string, manifest closeoutManifest) (_ *os.File, _ s
 			managed = true
 		case "ready.json":
 			sealed = true
-		case closeoutFrontierFile, closeoutCheckpointFile, closeoutRechecksFile, readySampleJournal, "quarantine.json":
+		case closeoutFrontierFile, closeoutCheckpointFile, closeoutProgressFile, closeoutRechecksFile, readySampleJournal, "quarantine.json":
 		default:
 			if !closeoutTemporary(entry.Name()) {
 				return nil, "", fmt.Errorf("unexpected closeout output file %s", entry.Name())

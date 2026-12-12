@@ -30,6 +30,9 @@ type syncReadyOptions struct {
 	metricsPort   int
 	period        syncRanges
 	gapsComplete  bool
+
+	closeoutMissing map[string]bool
+	closeoutHorizon int64
 }
 type readyPolicy struct {
 	Aggregation  string        `json:"aggregation"`

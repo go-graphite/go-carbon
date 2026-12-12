@@ -38,6 +38,8 @@ type syncLiveOptions struct {
 	copyTemplate *copyOptions
 	carbonPort   int
 	copyStreams  int
+	// A frozen donor must already have the requested bounded proof scopes.
+	requireRegisteredProofs string
 	// sourceStreams caps copy streams per donor at min(budget, donor, target)
 	// max_transfers; donors absent here use copyStreams.
 	sourceStreams map[string]int
@@ -529,6 +531,12 @@ func (b *syncLiveBackend) windowProofsMode(ctx context.Context, host string, nam
 	for i, r := range reply {
 		if r.Mode != mode || r.Name != names[i] {
 			return nil, nil, errSyncNoProof
+		}
+		// The first read of a missing scope can register it, yet the response
+		// still reflects the pre-registration snapshot. Refuse that token on
+		// a frozen donor. A proven native absence has no scope to register.
+		if host == b.o.requireRegisteredProofs && (r.Found == nil || *r.Found && (r.Reason == "" || r.Reason == "unknown mutation path")) {
+			continue
 		}
 		out[i] = r.Proof
 		absent[i] = r.Found != nil && !*r.Found && r.Proof != ""

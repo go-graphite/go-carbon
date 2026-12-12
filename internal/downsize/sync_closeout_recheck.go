@@ -2,7 +2,9 @@ package downsize
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -21,6 +23,7 @@ func runCloseoutPilot(ctx context.Context, o syncOptions, r syncReadyOptions, b 
 	tokenRate := closeoutNamesPerSecond(pass.tokens+pass.unknown, started)
 	var rechecked int64
 	var recheckRate float64
+	summary := closeoutRecheckSummary{maxMissing: args.maxMissing}
 	if err == nil && len(pass.sample) > 0 {
 		started = time.Now()
 		index := 0
@@ -31,7 +34,7 @@ func runCloseoutPilot(ctx context.Context, o syncOptions, r syncReadyOptions, b 
 			delta := pass.sample[index]
 			index++
 			return delta, true, nil
-		}, nil)
+		}, &summary, nil)
 		recheckRate = closeoutNamesPerSecond(rechecked, started)
 	}
 	required := int64(len(in.recheck)) + pass.changed + pass.noSaved
@@ -44,6 +47,10 @@ func runCloseoutPilot(ctx context.Context, o syncOptions, r syncReadyOptions, b 
 	fields["names_per_second"] = tokenRate
 	fields["rechecked"] = rechecked
 	fields["recheck_names_per_second"] = recheckRate
+	fields["recheck_batch"] = o.batch
+	fields["recheck_streams"] = o.streams
+	fields["target_changed_during_recheck"] = summary.targetChanged
+	fields["missing_names"] = summary.missingCount
 	if err != nil {
 		fields["error"] = err.Error()
 	}
@@ -76,7 +83,7 @@ func closeoutNamesPerSecond(names int64, started time.Time) float64 {
 // Each worker checks a disjoint batch. Serialize the compact frontier patches
 // so that two batches can share a disk page, and persist completed batches even
 // if a different worker fails or the caller cancels.
-func verifyCloseoutDeltas(ctx context.Context, o syncOptions, b syncReadyBackend, frontier syncFrontier, total, resumed int64, next func() (closeoutDelta, bool, error), out *os.File) (int64, error) {
+func verifyCloseoutDeltas(ctx context.Context, o syncOptions, b syncReadyBackend, frontier syncFrontier, total, resumed int64, next func() (closeoutDelta, bool, error), summary *closeoutRecheckSummary, stage *closeoutStage) (int64, error) {
 	started := time.Now()
 	lastReport := started
 	o.noCopy = true
@@ -113,21 +120,31 @@ func verifyCloseoutDeltas(ctx context.Context, o syncOptions, b syncReadyBackend
 			if err := work.Err(); err != nil {
 				return err
 			}
-			stamps, err := verifyCloseoutBatch(work, s, b, batch)
+			results, err := verifyCloseoutBatch(work, s, batch)
 			if err != nil {
 				return err
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if out != nil {
-				if err := patchCloseoutBatch(out, &scratch, &frontier, batch, stamps); err != nil {
+			for i, delta := range batch {
+				if stage != nil {
+					if err := stage.writeResult(delta.ordinal, results[i]); err != nil {
+						return err
+					}
+				}
+				if err := summary.add(delta.name, results[i]); err != nil {
+					return err
+				}
+			}
+			if stage != nil {
+				if err := patchCloseoutBatch(stage.frontier, &scratch, &frontier, batch, results); err != nil {
 					return err
 				}
 			}
 			completed += int64(len(batch))
 			if time.Since(lastReport) >= 10*time.Second {
-				if out != nil {
-					if err := out.Sync(); err != nil {
+				if stage != nil {
+					if err := stage.progress.Sync(); err != nil {
 						return err
 					}
 				}
@@ -141,8 +158,8 @@ func verifyCloseoutDeltas(ctx context.Context, o syncOptions, b syncReadyBackend
 		}
 	}
 	err := errors.Join(planErr, group.Wait(), ctx.Err())
-	if out != nil {
-		err = errors.Join(err, out.Sync())
+	if stage != nil {
+		err = errors.Join(err, stage.progress.Sync(), stage.frontier.Sync())
 	}
 	if err == nil && resumed+completed != total {
 		err = fmt.Errorf("closeout recheck plan covered %d of %d names", resumed+completed, total)
@@ -153,9 +170,38 @@ func verifyCloseoutDeltas(ctx context.Context, o syncOptions, b syncReadyBackend
 	return completed, err
 }
 
-// The parent verifier uses the frozen horizon and compares digests before
-// reading individual points. A new registration needs this independent proof.
-func verifyCloseoutBatch(ctx context.Context, s *syncer, b syncReadyBackend, batch []closeoutDelta) ([]syncProof, error) {
+type closeoutRecheckSummary struct {
+	maxMissing                                int
+	missingCount, targetChanged, changedSaved int64
+	missing                                   []syncIssue
+}
+
+func (s *closeoutRecheckSummary) add(name string, result closeoutResult) error {
+	if result.targetBefore != result.targetAfter {
+		s.targetChanged++
+	}
+	if result.changedSaved {
+		s.changedSaved++
+	}
+	if result.missing == 0 {
+		return nil
+	}
+	s.missingCount++
+	if s.missingCount > int64(s.maxMissing) {
+		return fmt.Errorf("%w: %d named rechecks with missing donor points exceed --max-missing-names=%d (at %q)", ErrSyncNotReady, s.missingCount, s.maxMissing, name)
+	}
+	at := time.Unix(result.observed, 0).UTC()
+	s.missing = append(s.missing, syncIssue{
+		Name: name, Reason: fmt.Sprintf("%d missing donor points across verified windows", result.missing),
+		Phase: "closeout-recheck", FirstSeen: at, LastSeen: at,
+	})
+	return nil
+}
+
+// Share the parent's digest-first comparator and point fallback. The policy
+// sweep is global for full closeout; the metadata read here also supplies the
+// serving archives so the common path needs no additional /info or age probe.
+func verifyCloseoutBatch(ctx context.Context, s *syncer, batch []closeoutDelta) ([]closeoutResult, error) {
 	names := make([]string, len(batch))
 	for i, delta := range batch {
 		names[i] = delta.name
@@ -166,58 +212,137 @@ func verifyCloseoutBatch(ctx context.Context, s *syncer, b syncReadyBackend, bat
 			s.masks.Delete(name)
 		}
 	}()
-	before, err := closeoutStamps(ctx, s, names)
+
+	var metadata syncStampRead
+	before, err := closeoutStamps(ctx, s, names, nil, &metadata)
 	if err != nil {
 		return nil, fmt.Errorf("%w: before named recheck starting at %q: %v", ErrSyncNotReady, names[0], err)
 	}
 	for i, name := range names {
-		if before[i] == (syncProof{}) {
-			return nil, fmt.Errorf("%w: unknown mutation fence before named recheck of %q", ErrSyncNotReady, name)
-		}
-	}
-	policies := readReadyPolicyBatch(ctx, s.o, b, names)
-	if policies.err != nil {
-		return nil, fmt.Errorf("%w: policy recheck starting at %q: %v", ErrSyncNotReady, names[0], policies.err)
-	}
-	var missingPolicy []string
-	for _, name := range names {
-		target, onTarget := policies.target[name]
-		donor, onDonor := policies.sources[0][name]
+		donor := closeoutDonorToken(metadata.tokens[1][i])
 		switch {
-		case !onDonor:
-			// A catalog donor name can now be absent on the donor. The
-			// digest comparison and token fence still apply to this name.
-		case !onTarget:
-			missingPolicy = append(missingPolicy, name)
-		case !readyPoliciesEqual(donor, target):
-			return nil, fmt.Errorf("%w: policy recheck lacks matching target and donor policy for %q", ErrSyncNotReady, name)
+		case donor == (syncProof{}):
+			return nil, fmt.Errorf("%w: unknown donor mutation fence before named recheck of %q", ErrSyncNotReady, name)
+		case donor != batch[i].donor:
+			return nil, fmt.Errorf("%w: donor stamp changed before named recheck of %q", ErrSyncNotReady, name)
 		}
 	}
-	row, err := s.verifyBatch(ctx, 1, names)
+
+	row, err := verifyCloseoutNames(ctx, s, names, metadata.infos[0], metadata.infos[1])
 	if err != nil {
 		return nil, fmt.Errorf("%w: named recheck starting at %q: %v", ErrSyncNotReady, names[0], err)
 	}
 	if problems := closeoutRecheckProblems(row); len(problems) != 0 {
 		return nil, fmt.Errorf("%w: named recheck has unresolved evidence: %s", ErrSyncNotReady, strings.Join(problems, ", "))
 	}
-	for _, name := range missingPolicy {
-		if !slices.Contains(row.Resolved, syncSkip{name, "absent_all_sources"}) {
-			return nil, fmt.Errorf("%w: policy recheck lacks matching target and donor policy for %q", ErrSyncNotReady, name)
-		}
+
+	var after [2][]string
+	group, work := errgroup.WithContext(ctx)
+	for i, host := range []string{s.o.to, s.o.from[0]} {
+		group.Go(func() error {
+			tokens, bounded, err := s.windowProofsVersion(work, host, names)
+			if err != nil {
+				return err
+			}
+			if !bounded || len(tokens) != len(names) {
+				return errors.New("bounded mutation proof unavailable")
+			}
+			after[i] = tokens
+			return nil
+		})
 	}
-	after, err := closeoutStamps(ctx, s, names)
-	if err != nil {
+	if err := group.Wait(); err != nil {
 		return nil, fmt.Errorf("%w: after named recheck starting at %q: %v", ErrSyncNotReady, names[0], err)
 	}
+
+	results := make([]closeoutResult, len(names))
+	positions := make(map[string]int, len(names))
+	at := s.o.now().Unix()
 	for i, name := range names {
-		if after[i] != before[i] {
-			return nil, fmt.Errorf("%w: mutation fence changed or expired during named recheck of %q", ErrSyncNotReady, name)
+		if after[1][i] == "" || after[1][i] != metadata.tokens[1][i] {
+			return nil, fmt.Errorf("%w: donor mutation fence changed or expired during named recheck of %q", ErrSyncNotReady, name)
+		}
+		positions[name] = i
+		result := &results[i]
+		delta := batch[i]
+		result.donor, result.observed = delta.donor, at
+		result.changedSaved = delta.changedSaved || delta.saved != (syncProof{}) && delta.saved != before[i]
+		// The bounded token is a SHA-256 digest of the individual window tokens.
+		// An empty response stays zero and is printed as "-" in the audit.
+		hex.Decode(result.targetBefore[:], []byte(metadata.tokens[0][i]))
+		hex.Decode(result.targetAfter[:], []byte(after[0][i]))
+	}
+	for _, hole := range row.Holes {
+		results[positions[hole.Name]].missing += int64(hole.Points)
+	}
+	for _, evidence := range row.Resolved {
+		result := &results[positions[evidence.Name]]
+		switch evidence.Reason {
+		case "absent_all_sources":
+			result.resolution = closeoutAbsentAll
+		case "expected_absent_target_expiration":
+			result.resolution = closeoutExpiredTarget
 		}
 	}
-	return after, nil
+	return results, nil
 }
 
-func patchCloseoutBatch(out *os.File, scratch *[]byte, frontier *syncFrontier, batch []closeoutDelta, stamps []syncProof) error {
+// Compact the bounded donor token for the ordinal checkpoint. The full token
+// is compared across the data reads, independently of serving-archive age.
+func closeoutDonorToken(token string) (out syncProof) {
+	if len(token) == 2*sha256.Size {
+		hex.Decode(out[:], []byte(token[:2*len(out)]))
+	}
+	return out
+}
+
+func verifyCloseoutNames(ctx context.Context, s *syncer, names []string, target, donor map[string][]syncArchive) (syncRow, error) {
+	ctx = withSyncDigestMemo(ctx)
+	ctx = context.WithValue(ctx, syncReadFailuresKey{}, &syncReadFailures{names: map[string]string{}})
+	row := syncRow{First: names[0], Last: names[len(names)-1]}
+	var absent []string
+	for _, name := range names {
+		if len(target[name]) == 0 {
+			absent = append(absent, name)
+		}
+	}
+	excluded, err := expectedAbsent(ctx, s.b, s.o, absent)
+	if err != nil {
+		return row, err
+	}
+	if target == nil {
+		target = make(map[string][]syncArchive)
+	}
+	var active, probe []string
+	for _, name := range names {
+		if excluded[name] {
+			row.Resolved = append(row.Resolved, syncSkip{name, "expected_absent_target_expiration"})
+			continue
+		}
+		active = append(active, name)
+		if len(donor[name]) == 0 {
+			probe = append(probe, name)
+		} else if len(target[name]) == 0 {
+			// A missing target index is still comparable using the donor archive.
+			target[name] = donor[name]
+		}
+	}
+	if len(probe) > 0 {
+		if err := s.resolveAbsent(ctx, &row, probe, target); err != nil {
+			return row, err
+		}
+	}
+	if err := s.compareVerifiedNames(ctx, &row, active, target); err != nil {
+		return row, err
+	}
+	finishVerifyReads(ctx, &row)
+	if s.isDown(s.o.from[0]) {
+		return row, fmt.Errorf("%w: donor unavailable while comparing frozen windows", errSyncStoreDown)
+	}
+	return row, nil
+}
+
+func patchCloseoutBatch(out *os.File, scratch *[]byte, frontier *syncFrontier, batch []closeoutDelta, results []closeoutResult) error {
 	const maxSpan = 1 << 20
 	for start := 0; start < len(batch); {
 		end, from := start+1, batch[start].offset
@@ -236,7 +361,10 @@ func patchCloseoutBatch(out *os.File, scratch *[]byte, frontier *syncFrontier, b
 			if binary.LittleEndian.Uint64(record[:8]) != uint64(delta.ordinal) {
 				return errors.New("closeout recheck plan and checkpoint ordinals differ")
 			}
-			sealed := frontier.record(delta.name, stamps[i])
+			var sealed [32]byte
+			if results[i].missing == 0 {
+				sealed = frontier.record(delta.name, results[i].donor)
+			}
 			copy(record[8:], sealed[:])
 		}
 		if _, err := out.WriteAt(block, from); err != nil {

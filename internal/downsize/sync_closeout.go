@@ -19,6 +19,7 @@ type syncCloseoutOptions struct {
 	enabled                          bool
 	scope, output, recheck, accept   string
 	maxRecheck, pilot, pilotRechecks int
+	maxMissing                       int
 	configSHA256                     string
 }
 
@@ -29,13 +30,14 @@ func (o *syncCloseoutOptions) register(flags *flag.FlagSet) {
 	flags.StringVar(&o.recheck, "recheck-quarantine", "", "file of saved quarantine names to verify again, one name per line")
 	flags.StringVar(&o.accept, "accept-quarantine", "", "file of saved quarantine names to list as READY_EXCEPT exceptions")
 	flags.IntVar(&o.maxRecheck, "max-recheck-names", 0, "maximum combined count of quarantine rechecks and donor names with missing or changed mutation stamps")
+	flags.IntVar(&o.maxMissing, "max-missing-names", 1000, "maximum names with missing donor points after recheck before closeout aborts")
 	flags.IntVar(&o.pilot, "pilot-names", 0, "scan the first N donor names and time a sample of named rechecks without publishing")
 	flags.IntVar(&o.pilotRechecks, "pilot-rechecks", 2000, "with --pilot-names: verify up to N named rechecks to measure throughput")
 }
 
 func syncCloseoutFlag(name string) bool {
 	switch name {
-	case "closeout-only", "closeout-scope", "output-state", "recheck-quarantine", "accept-quarantine", "max-recheck-names", "pilot-names", "pilot-rechecks":
+	case "closeout-only", "closeout-scope", "output-state", "recheck-quarantine", "accept-quarantine", "max-recheck-names", "max-missing-names", "pilot-names", "pilot-rechecks":
 		return true
 	}
 	return false
@@ -56,8 +58,8 @@ func (o syncCloseoutOptions) validate(explicit map[string]bool, resume string, s
 	if resume == "" || o.scope != frozenDonorScope || o.output == "" || o.recheck == "" || o.accept == "" || !explicit["max-recheck-names"] {
 		return errors.New("--closeout-only requires --resume, --closeout-scope=frozen-donor, --output-state, --recheck-quarantine, --accept-quarantine and --max-recheck-names")
 	}
-	if o.maxRecheck < 0 || explicit["pilot-names"] && o.pilot <= 0 || streams <= 0 {
-		return errors.New("closeout requires a nonnegative recheck limit, positive streams and, when set, a positive pilot size")
+	if o.maxRecheck < 0 || o.maxMissing < 0 || explicit["pilot-names"] && o.pilot <= 0 || streams <= 0 {
+		return errors.New("closeout requires nonnegative recheck and missing-name limits, positive streams and, when set, a positive pilot size")
 	}
 	if explicit["pilot-rechecks"] && (o.pilot <= 0 || o.pilotRechecks < 0) {
 		return errors.New("--pilot-rechecks requires --pilot-names and a nonnegative recheck count")
@@ -70,6 +72,9 @@ func (c *syncCommand) runFrozenDonorCloseout(ctx context.Context) error {
 	c.live.authOrigins = append([]string{c.sync.to}, c.sync.from...)
 	c.live.copyStreams = c.sync.streams
 	c.live.noCopy = true
+	if len(c.sync.from) == 1 {
+		c.live.requireRegisteredProofs = c.sync.from[0]
+	}
 	backend := newSyncLiveBackend(c.live)
 	defer backend.client.CloseIdleConnections()
 	defer backend.m.client.CloseIdleConnections()
@@ -90,6 +95,10 @@ type frozenDonorSeal struct {
 	ValidatedStamps    int64       `json:"validated_stamps"`
 	ReusedStamps       int64       `json:"reused_stamps"`
 	RecheckedNameCount int64       `json:"rechecked_name_count"`
+	ChangedSavedStamps int64       `json:"rechecked_changed_saved_stamp_count"`
+	TargetTokenChanges int64       `json:"target_changed_during_recheck_count"`
+	MissingNameCount   int64       `json:"missing_name_count"`
+	MissingNames       []syncIssue `json:"missing_names,omitempty"`
 	RechecksFile       string      `json:"rechecks_file"`
 	RechecksSHA256     string      `json:"rechecks_sha256"`
 	AcceptedQuarantine []syncIssue `json:"accepted_quarantine"`
@@ -136,6 +145,11 @@ func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptio
 	if _, err := closeoutProcesses(ctx, o, r, b, inputs.processes); err != nil {
 		return err
 	}
+	inputs.donorStamps, err = loadCloseoutDonorStamps(ctx, parent, inputs.position.Round)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSyncNotReady, err)
+	}
+	defer inputs.donorStamps.close()
 	if args.pilot > 0 {
 		return runCloseoutPilot(ctx, o, r, b, inputs, args)
 	}
@@ -166,24 +180,7 @@ func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptio
 		},
 		ManifestSHA256: manifestSHA,
 	}
-	checkOptions := o
-	checkOptions.state = output
-	checkOptions.issues = &syncIssues{quarantined: inputs.accept}
-	// The catalog is opened from the parent. The policy/read-back sample
-	// journal is newly observed in the output directory on every attempt.
-	if err := os.Remove(filepath.Join(output, readySampleJournal)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := readySampleChecks(ctx, checkOptions, r, b, parent, &report.readyReport); err != nil {
-		return fmt.Errorf("%w: READY policy/read-back: %v", ErrSyncNotReady, err)
-	}
-	if len(report.Reasons) > 0 {
-		return fmt.Errorf("%w: READY policy/read-back: %s", ErrSyncNotReady, strings.Join(report.Reasons, "; "))
-	}
-	if _, err := closeoutProcesses(ctx, o, r, b, inputs.processes); err != nil {
-		return err
-	}
-	stage, err := openCloseoutStage(output, manifest)
+	stage, err := openCloseoutStage(output, manifestSHA, manifest, &inputs.frontier, args.maxMissing)
 	if err != nil {
 		return err
 	}
@@ -193,23 +190,49 @@ func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptio
 	if err != nil {
 		return err
 	}
-	if pass.donorNames-pass.accepted != int64(report.PolicyNames) {
-		return fmt.Errorf("%w: policy pass covered %d names, token pass covered %d", ErrSyncNotReady, report.PolicyNames, pass.donorNames-pass.accepted)
-	}
 	if err := stage.checkpoint(); err != nil {
 		return err
 	}
-	if _, err := verifyCloseoutDeltas(ctx, o, b, inputs.frontier, pass.namedRechecks(), stage.resumed, stage.nextDelta, stage.frontier); err != nil {
+	if _, err := verifyCloseoutDeltas(ctx, o, b, inputs.frontier, pass.namedRechecks(), stage.resumed, stage.nextDelta, &stage.results, stage); err != nil {
 		return err
 	}
-	if err := stage.plan.Sync(); err != nil {
+
+	checkOptions := o
+	checkOptions.state = output
+	checkOptions.issues = &syncIssues{quarantined: inputs.accept}
+	r.closeoutHorizon = manifest.HistoryUntil
+	r.closeoutMissing = make(map[string]bool, len(stage.results.missing))
+	for _, issue := range stage.results.missing {
+		r.closeoutMissing[issue.Name] = true
+	}
+	// Policy still covers the catalog; names with measured holes are omitted
+	// from the parity sample because their exceptions are already recorded.
+	if err := os.Remove(filepath.Join(output, readySampleJournal)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := readySampleChecks(ctx, checkOptions, r, b, parent, &report.readyReport); err != nil {
+		return fmt.Errorf("%w: READY policy/read-back: %v", ErrSyncNotReady, err)
+	}
+	if len(report.Reasons) > 0 {
+		return fmt.Errorf("%w: READY policy/read-back: %s", ErrSyncNotReady, strings.Join(report.Reasons, "; "))
+	}
+	if pass.donorNames-pass.accepted != int64(report.PolicyNames) {
+		return fmt.Errorf("%w: policy pass covered %d names, token pass covered %d", ErrSyncNotReady, report.PolicyNames, pass.donorNames-pass.accepted)
+	}
+	audit, err := os.CreateTemp(output, ".closeout-rechecks-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(audit.Name())
+	err = stage.writeAudit(ctx, audit)
+	if err := errors.Join(err, audit.Sync(), audit.Close()); err != nil {
 		return err
 	}
 	report.FrontierSHA256, err = closeoutDigest(ctx, stage.checkpointPath)
 	if err != nil {
 		return err
 	}
-	report.RechecksSHA256, err = closeoutDigest(ctx, stage.plan.Name())
+	report.RechecksSHA256, err = closeoutDigest(ctx, audit.Name())
 	if err != nil {
 		return err
 	}
@@ -225,6 +248,13 @@ func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptio
 	report.CopiedDonorNames = pass.copied
 	report.ValidatedStamps, report.ReusedStamps = pass.tokens, pass.reused
 	report.RecheckedNameCount = pass.namedRechecks()
+	report.ChangedSavedStamps = stage.results.changedSaved
+	report.TargetTokenChanges = stage.results.targetChanged
+	report.MissingNameCount = stage.results.missingCount
+	report.MissingNames = stage.results.missing
+	sort.Slice(report.MissingNames, func(i, j int) bool {
+		return report.MissingNames[i].Name < report.MissingNames[j].Name
+	})
 	report.RechecksFile = closeoutRechecksFile
 	if report.RecheckedNameCount <= closeoutInlineRechecks {
 		report.RecheckedNames = stage.inlineNames
@@ -236,11 +266,15 @@ func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptio
 	sort.Slice(report.AcceptedQuarantine, func(i, j int) bool {
 		return report.AcceptedQuarantine[i].Name < report.AcceptedQuarantine[j].Name
 	})
-	report.Quarantined = int64(len(report.AcceptedQuarantine))
+	quarantine := append(append([]syncIssue(nil), report.AcceptedQuarantine...), report.MissingNames...)
+	sort.Slice(quarantine, func(i, j int) bool {
+		return quarantine[i].Name < quarantine[j].Name
+	})
+	report.Quarantined = int64(len(quarantine))
 	if report.Quarantined > 0 {
 		report.Verdict = "READY_EXCEPT"
 		report.QuarantinePath = filepath.Join(output, "quarantine.json")
-		if err := atomicStateJSON(report.QuarantinePath, report.AcceptedQuarantine); err != nil {
+		if err := atomicStateJSON(report.QuarantinePath, quarantine); err != nil {
 			return err
 		}
 	}
@@ -250,10 +284,7 @@ func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptio
 	if err := os.Rename(stage.checkpointPath, filepath.Join(output, closeoutFrontierFile)); err != nil {
 		return err
 	}
-	if err := stage.plan.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(stage.plan.Name(), filepath.Join(output, closeoutRechecksFile)); err != nil {
+	if err := os.Rename(audit.Name(), filepath.Join(output, closeoutRechecksFile)); err != nil {
 		return err
 	}
 	if err := syncDirectory(output); err != nil {
@@ -267,12 +298,15 @@ func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptio
 	if err := atomicStateJSON(seal, report); err != nil {
 		return err
 	}
+	if err := os.Remove(stage.progress.Name()); err != nil {
+		event("sync_closeout_cleanup_error", map[string]any{"path": stage.progress.Name(), "error": err.Error()})
+	}
 	event("sync_ready", map[string]any{
 		"verdict": report.Verdict, "scope": frozenDonorScope, "path": seal,
 		"donor_names": report.DonorNames, "excluded_target_only": report.ExcludedTargetOnly,
 	})
 	if report.Quarantined > 0 {
-		return fmt.Errorf("%w: %d accepted names in %s", ErrSyncQuarantined, report.Quarantined, report.QuarantinePath)
+		return fmt.Errorf("%w: %d named exceptions in %s", ErrSyncQuarantined, report.Quarantined, report.QuarantinePath)
 	}
 	return nil
 }

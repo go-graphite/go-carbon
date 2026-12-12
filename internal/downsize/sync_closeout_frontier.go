@@ -21,27 +21,32 @@ type closeoutName struct {
 
 type closeoutDelta struct {
 	closeoutName
-	offset int64
+	offset       int64
+	donor        syncProof
+	saved        syncProof
+	changedSaved bool
 }
 
 type closeoutPass struct {
-	donorNames, targetOnly, copied int64
-	tokens, accepted               int64
-	reused, changed, noSaved       int64
-	unknown, quarantine            int64
-	ordinarySeen                   int64
-	unknownErr                     error
-	sample                         []closeoutDelta
+	donorNames, targetOnly, copied  int64
+	tokens, accepted                int64
+	reused, changed, noSaved        int64
+	unknown, quarantine, resumeOnly int64
+	ordinarySeen                    int64
+	unknownErr                      error
+	sample                          []closeoutDelta
 }
 
 func (p closeoutPass) namedRechecks() int64 {
-	return p.changed + p.noSaved + p.quarantine
+	return p.changed + p.noSaved + p.quarantine + p.resumeOnly
 }
 
 type closeoutStampBatch struct {
-	rows   []closeoutName
-	stamps []syncProof
-	err    error
+	rows        []closeoutName
+	stamps      []syncProof
+	donorStamps []syncProof
+	donorTokens []string
+	err         error
 }
 
 // All token workers are bounded by --streams. Completed batches are consumed
@@ -83,11 +88,11 @@ func scanCloseoutStamps(ctx context.Context, o syncOptions, b syncReadyBackend, 
 			if !quarantine {
 				pass.ordinarySeen++
 			}
-			stamp := batch.stamps[i]
-			if stamp == (syncProof{}) {
+			stamp, donor := batch.stamps[i], closeoutDonorToken(batch.donorTokens[i])
+			if donor == (syncProof{}) {
 				pass.unknown++
 				if pass.unknownErr == nil {
-					pass.unknownErr = fmt.Errorf("%w: unknown mutation fence for %q at parent ordinal %d (missing or expired proof evidence)", ErrSyncNotReady, row.name, row.ordinal)
+					pass.unknownErr = fmt.Errorf("%w: unknown mutation fence for %q on donor at parent ordinal %d (missing or expired proof evidence)", ErrSyncNotReady, row.name, row.ordinal)
 				}
 				if args.pilot == 0 {
 					return pass.unknownErr
@@ -95,6 +100,9 @@ func scanCloseoutStamps(ctx context.Context, o syncOptions, b syncReadyBackend, 
 				continue
 			}
 			pass.tokens++
+			if err := in.donorStamps.check(row.name, batch.donorStamps[i]); err != nil {
+				return err
+			}
 			var saved [32]byte
 			if err := read.readAt(saved[:], row.ordinal*32); err != nil {
 				return fmt.Errorf("%w: read stamp for %q at parent ordinal %d: %v", ErrSyncNotReady, row.name, row.ordinal, err)
@@ -108,24 +116,38 @@ func scanCloseoutStamps(ctx context.Context, o syncOptions, b syncReadyBackend, 
 					return fmt.Errorf("%w: invalid saved stamp for %q at parent ordinal %d", ErrSyncNotReady, row.name, row.ordinal)
 				}
 			}
-			recheck := quarantine || saved != record
+			delta := closeoutDelta{
+				closeoutName: row, offset: checked * closeoutRecordBytes, donor: donor,
+				changedSaved: !noSaved && saved != record,
+			}
+			copy(delta.saved[:], saved[:len(delta.saved)])
+			var prior closeoutResult
+			if stage != nil {
+				var readErr error
+				prior, readErr = stage.priorResult(delta)
+				if readErr != nil {
+					return readErr
+				}
+			}
+			recheck := quarantine || noSaved || delta.changedSaved || prior.donor != (syncProof{})
 			switch {
 			case quarantine:
 				pass.quarantine++
 			case noSaved:
 				pass.noSaved++
-			case recheck:
+			case delta.changedSaved:
 				pass.changed++
+			case recheck:
+				pass.resumeOnly++
 			default:
 				pass.reused++
 			}
-			required := int64(len(in.recheck)) + pass.changed + pass.noSaved
+			required := int64(len(in.recheck)) + pass.changed + pass.noSaved + pass.resumeOnly
 			if args.pilot == 0 && required > int64(args.maxRecheck) {
 				return fmt.Errorf("%w: named mutation delta at %q exceeds --max-recheck-names=%d (%d required so far)", ErrSyncNotReady, row.name, args.maxRecheck, required)
 			}
-			delta := closeoutDelta{row, checked * closeoutRecordBytes}
 			if stage != nil {
-				if err := stage.write(delta, record, recheck); err != nil {
+				if err := stage.write(delta, record, recheck, prior); err != nil {
 					return err
 				}
 			} else if recheck && sampleLimit > 0 {
@@ -160,8 +182,14 @@ func scanCloseoutStamps(ctx context.Context, o syncOptions, b syncReadyBackend, 
 		pending[next] = result
 		next = (next + 1) % len(pending)
 		workers.Go(func() {
-			stamps, err := closeoutStamps(ctx, s, closeoutNames(rows))
-			result <- closeoutStampBatch{rows, stamps, err}
+			var donorStamps []syncProof
+			var read syncStampRead
+			stamps, err := closeoutStamps(ctx, s, closeoutNames(rows), &donorStamps, &read)
+			var donorTokens []string
+			if err == nil {
+				donorTokens = read.tokens[1]
+			}
+			result <- closeoutStampBatch{rows, stamps, donorStamps, donorTokens, err}
 		})
 		return nil
 	}
@@ -239,8 +267,8 @@ func closeoutNames(rows []closeoutName) []string {
 	return names
 }
 
-func closeoutStamps(ctx context.Context, s *syncer, names []string) ([]syncProof, error) {
-	stamps, bounded, err := s.proofStampsVersion(ctx, names)
+func closeoutStamps(ctx context.Context, s *syncer, names []string, donors *[]syncProof, read *syncStampRead) ([]syncProof, error) {
+	stamps, bounded, err := s.proofStampsMetadata(ctx, names, donors, nil, read)
 	if err != nil {
 		return nil, err
 	}
@@ -290,9 +318,6 @@ func writeCloseoutRecord(w io.Writer, ordinal int64, stamp [32]byte) error {
 
 func closeoutRecheckProblems(row syncRow) []string {
 	var problems []string
-	for _, hole := range row.Holes {
-		problems = append(problems, fmt.Sprintf("%q: %d missing points in %s", hole.Name, hole.Points, hole.Window))
-	}
 	for _, issue := range row.Skipped {
 		problems = append(problems, fmt.Sprintf("%q: %s", issue.Name, issue.Reason))
 	}
@@ -303,7 +328,7 @@ func closeoutRecheckProblems(row syncRow) []string {
 		problems = append(problems, fmt.Sprintf("%q: short-retention exclusion", name))
 	}
 	for _, issue := range row.Resolved {
-		if issue.Reason != "absent_all_sources" {
+		if issue.Reason != "absent_all_sources" && issue.Reason != "expected_absent_target_expiration" {
 			problems = append(problems, fmt.Sprintf("%q: %s", issue.Name, issue.Reason))
 		}
 	}
