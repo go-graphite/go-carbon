@@ -56,7 +56,7 @@ func TestSelectSerialParallelBytes(t *testing.T) {
 		{Name: prom.NameLabel, Type: "=~", Value: "example_.+"},
 	} {
 		req := prom.SelectRequest{Tenant: testTenant, Start: 1, End: 6, Matchers: []prom.Matcher{matcher}}
-		plan, err := planSelect(t.Context(), req)
+		plan, err := planSelect(t.Context(), req, nil)
 		if err != nil || !hasParallelSelectWork(parallel.blocks[0].parts, plan) {
 			t.Fatalf("fixture did not qualify for parallel scan: %v", err)
 		}

@@ -77,7 +77,7 @@ func (r *HistoryReader) appendCardinalityLabels(ctx context.Context, req prom.Se
 	if maxRows <= 0 {
 		return nil, errMissingCardinalityBudget
 	}
-	plan, err := planSelect(ctx, req)
+	plan, err := planSelect(ctx, req, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -138,6 +138,9 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 		return nil, err
 	}
 	reader := newReader(options)
+	if options.PostingsCacheBytes > 0 {
+		reader.caches.matchers.budget = min(options.PostingsCacheBytes/128, 256<<10)
+	}
 	if options.SparseIndexMinAge > 0 {
 		cache.sparseCutoff = time.Now().Add(-options.SparseIndexMinAge)
 		cache.sparseFrames = &byteCache[blockKey, []byte]{budget: sparseFrameCacheBytes}
@@ -407,11 +410,19 @@ func (r *Reader) Close() error {
 }
 
 func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]sealedBlock, selectPlan, error) {
-	plan, err := planSelect(ctx, req)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, selectPlan{}, err
 	}
 	r.mu.RLock()
+	var matchers *matcherCache
+	if r.caches != nil {
+		matchers = &r.caches.matchers
+	}
+	plan, err := planSelect(ctx, req, matchers)
+	if err != nil {
+		r.mu.RUnlock()
+		return nil, selectPlan{}, err
+	}
 	if r.blocks == nil {
 		r.mu.RUnlock()
 		return nil, selectPlan{}, os.ErrClosed
