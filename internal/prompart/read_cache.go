@@ -4,9 +4,13 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
+	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/prom"
+	"github.com/prometheus/prometheus/model/labels"
 )
 
 // Charge list entries, map slots, and keys in addition to backing storage.
@@ -29,8 +33,52 @@ type blockKey struct {
 }
 
 type readCaches struct {
+	matchers matcherCache
 	postings byteCache[postingsKey, postingsResult]
 	blocks   decodedFrameCache
+}
+
+type matcherCache struct {
+	byteCache[prom.Matcher, *labels.Matcher]
+}
+
+func (c *matcherCache) compile(req prom.SelectRequest) ([]*labels.Matcher, error) {
+	if c == nil || c.budget == 0 {
+		return req.CompileMatchers()
+	}
+	matchers := make([]*labels.Matcher, 0, len(req.Matchers))
+	for _, m := range req.Matchers {
+		matcher, err := c.compileMatcher(m)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", prom.ErrInvalidSelect, err)
+		}
+		matchers = append(matchers, matcher)
+	}
+	return matchers, nil
+}
+
+func (c *matcherCache) compileMatcher(m prom.Matcher) (*labels.Matcher, error) {
+	// Charge conservatively for short regexps. Character classes, escapes and
+	// counted repetition can expand to much more than their source length.
+	if (m.Type != "=~" && m.Type != "!~") || len(m.Name) > 128 || len(m.Value) > 128 ||
+		strings.ContainsAny(m.Value, `{[\`) {
+		return m.Compile()
+	}
+	charge := int64(1024 + len(m.Name) + 64*len(m.Value))
+	if !c.fits(charge) {
+		return m.Compile()
+	}
+	if matcher, ok := c.get(m); ok {
+		return matcher, nil
+	}
+	// The cache owns these strings even when a direct caller supplied
+	// substrings of a larger request.
+	m.Name, m.Value, m.Type = strings.Clone(m.Name), strings.Clone(m.Value), strings.Clone(m.Type)
+	matcher, err := m.Compile()
+	if err == nil {
+		c.put(m, matcher, charge)
+	}
+	return matcher, err
 }
 
 type decodedFrameCache struct {

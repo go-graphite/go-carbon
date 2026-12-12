@@ -1,6 +1,7 @@
 package prompart
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -196,5 +197,61 @@ func TestSelectIndexedLimitOrder(t *testing.T) {
 	got, err := indexed.DiscoverLabels(t.Context(), req, prom.QueryLimits{})
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("indexed label values = %v, %v, want %v", got, err, want)
+	}
+}
+
+func TestSealedMatcherCacheSelectParity(t *testing.T) {
+	root, _ := importDiscoveryFixture(t)
+	options := ReaderOptions{PostingsCacheBytes: 4 << 20}
+	control := openTestReader(t, root, options)
+	control.caches.matchers.budget = 0
+	cached := openTestReader(t, root, options)
+
+	check := func(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) {
+		t.Helper()
+		selectWire := func(r *Reader) ([]byte, error) {
+			rows, err := r.SelectWithLimits(ctx, req, limits)
+			if err != nil {
+				return nil, err
+			}
+			var wire bytes.Buffer
+			err = prom.WriteSelectResponse(ctx, &wire, rows)
+			return wire.Bytes(), err
+		}
+		want, wantErr := selectWire(control)
+		got, gotErr := selectWire(cached)
+		if !bytes.Equal(got, want) ||
+			(wantErr == nil) != (gotErr == nil) ||
+			(wantErr != nil && gotErr.Error() != wantErr.Error()) {
+			t.Fatalf("Select(%+v, %+v) = %x, %v; want %x, %v", req, limits, got, gotErr, want, wantErr)
+		}
+	}
+
+	req := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 14}
+	metric := prom.Matcher{Name: prom.NameLabel, Type: "=", Value: "temperature"}
+	for _, matcher := range []prom.Matcher{
+		{Name: "room", Type: "=~", Value: "east|west"},
+		{Name: "room", Type: "!~", Value: "east|west"},
+		{Name: "room", Type: "=~", Value: ".*"},
+		{Name: "room", Type: "=~", Value: "eas[t]"},
+		{Name: "room", Type: "=~", Value: "eas{1}t"},
+		{Name: "room", Type: "=~", Value: "("},
+		{Name: "room", Type: "~", Value: "east"},
+	} {
+		req.Matchers = []prom.Matcher{metric, matcher}
+		check(t.Context(), req, prom.QueryLimits{})
+		check(t.Context(), req, prom.QueryLimits{})
+		check(t.Context(), req, prom.QueryLimits{MaxFetchedSeries: 1, MaxSamples: 1})
+	}
+	req.Matchers = []prom.Matcher{metric, {Name: "room", Type: "=~", Value: ".*"}}
+	req.Start = req.End + 1
+	check(t.Context(), req, prom.QueryLimits{})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	check(ctx, req, prom.QueryLimits{})
+
+	stats := cached.caches.matchers.snapshot()
+	if stats.hits < 6 || stats.bytes > cached.caches.matchers.budget || len(cached.caches.matchers.entries) != 3 {
+		t.Fatalf("matcher cache stats = %+v, entries = %d", stats, len(cached.caches.matchers.entries))
 	}
 }

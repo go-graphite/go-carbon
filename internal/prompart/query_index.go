@@ -26,11 +26,11 @@ type selectPlan struct {
 	visitSamples func(labels.Labels, []sample) bool
 }
 
-func planSelect(ctx context.Context, req prom.SelectRequest) (selectPlan, error) {
+func planSelect(ctx context.Context, req prom.SelectRequest, cache *matcherCache) (selectPlan, error) {
 	if err := ctx.Err(); err != nil {
 		return selectPlan{}, err
 	}
-	matchers, err := req.CompileMatchers()
+	matchers, err := cache.compile(req)
 	if err != nil {
 		return selectPlan{}, err
 	}

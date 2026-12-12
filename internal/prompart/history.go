@@ -129,7 +129,7 @@ func (r *HistoryReader) selectWithLimits(ctx context.Context, req prom.SelectReq
 }
 
 func (r *HistoryReader) visitSelect(ctx context.Context, req prom.SelectRequest, accounting *queryAccounting, visit func([]storage.SeriesSet) error) error {
-	plan, err := planSelect(ctx, req)
+	plan, err := planSelect(ctx, req, nil)
 	if err != nil {
 		return err
 	}
@@ -223,7 +223,7 @@ func (r *HistoryReader) DiscoverLabels(ctx context.Context, req prom.SelectReque
 }
 
 func (r *HistoryReader) discoverLabels(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, count *int64, values map[string]struct{}) error {
-	plan, err := planSelect(ctx, req)
+	plan, err := planSelect(ctx, req, nil)
 	if err != nil {
 		return err
 	}
