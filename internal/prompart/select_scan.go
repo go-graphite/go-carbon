@@ -10,6 +10,8 @@ import (
 	"github.com/prometheus/prometheus/storage"
 )
 
+var errStopSelectRows = errors.New("stop reading select rows")
+
 func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *readCaches, accounting *queryAccounting, builder *labels.ScratchBuilder, rows []storage.Series) ([]storage.Series, error) {
 	data := partFrameCursor{ctx: ctx, part: p, s3Reads: plan.s3Reads}
 	var chunkPlan *sourceChunkPlan
@@ -84,6 +86,14 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		}
 		if err := accounting.addSamples(int64(len(points))); err != nil {
 			return err
+		}
+		if plan.visitSamples != nil {
+			// A matched chunk can still produce no samples. The ordinary
+			// single-source merge omits these rows before range evaluation.
+			if len(points) != 0 && !plan.visitSamples(key, points) {
+				return errStopSelectRows
+			}
+			return nil
 		}
 		rows = append(rows, newHistoricalSeries(key, points, sealed.chunks))
 		return nil

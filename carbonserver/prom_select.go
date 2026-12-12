@@ -325,6 +325,14 @@ func preparePromSelect(ctx context.Context, rows []prom.SelectSeries, xor, histo
 // The source counts and the caller's fallback both use the same raw fetch.
 // A declined operation returns those rows through the ordinary sample codec.
 func (listener *CarbonserverListener) selectPromRange(ctx context.Context, source promReadSource, req prom.SelectRequest, sign bool) ([]prom.SelectSeries, *prom.RangeResult, error) {
+	if !sign {
+		if reader, ok := source.(*prompart.Reader); ok {
+			rows, result, handled, err := reader.SelectGroupedRangeInProcess(ctx, req)
+			if handled {
+				return rows, result, err
+			}
+		}
+	}
 	raw := req
 	raw.Mode = 0
 	raw.RangeRateInfo = false
