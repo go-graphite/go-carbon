@@ -94,7 +94,7 @@ func newAggregateCells(n int) []aggregateCell {
 type aggregateGroup struct {
 	labels                          labels.Labels
 	cells                           []aggregateCell
-	constant                        constantRangeSpan
+	constant                        [3]constantRangeSpan
 	last, firstSampled, lastSampled int
 }
 
