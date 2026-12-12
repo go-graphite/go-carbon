@@ -55,7 +55,7 @@ func verifyMappedIndexForRead(ctx context.Context, images *os.Root, digest v2par
 		return nil, receipt, false, err
 	}
 	receipt.ImageSHA256 = v2part.Digest(raw[indexImageHeader-sha256.Size : indexImageHeader])
-	mapped = indexFromSections(sections, compactIndexImage(string(raw[:len(indexImageMagic)])))
+	mapped = indexFromSections(sections, string(raw[:len(indexImageMagic)]))
 	for _, root := range receipts {
 		if root == nil {
 			continue

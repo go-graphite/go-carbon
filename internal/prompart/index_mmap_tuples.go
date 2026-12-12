@@ -1,6 +1,7 @@
 package prompart
 
 import (
+	"math"
 	"sort"
 	"strings"
 
@@ -12,47 +13,75 @@ import (
 // labels have empty values, a pair costs at least two length bytes there.
 const maxTupleImagePairs = v2part.MaxNameBytes / 2
 
-// A compact pair is six bytes. Each ID can be read using one 32-bit
-// load within the pair, including at the end of the image.
-func (m *mappedIndex) tupleNameID(pair []byte) uint32 {
-	id := imageOrder.Uint32(pair)
-	if m.tupleIDBytes == 3 {
+type imageTuple struct {
+	data, columns   []byte
+	count, startBit int
+	idBytes         int
+}
+
+func (t imageTuple) packedID(i int) uint32 {
+	col := t.columns[i*imageTupleColumnSize:]
+	base := imageOrder.Uint32(col)
+	width := col[6]
+	if width == 0 {
+		return base
+	}
+	bit := t.startBit + int(imageOrder.Uint16(col[4:]))
+	delta := imageOrder.Uint64(t.data[bit/8:]) >> (bit % 8) & (1<<width - 1)
+	return base + uint32(delta)
+}
+
+// A dense pair uses six or eight bytes. The two 24-bit IDs are each
+// addressable with a 32-bit load that stays within the pair.
+func (t imageTuple) nameID(i int) uint32 {
+	if t.columns != nil {
+		return t.packedID(2 * i)
+	}
+	id := imageOrder.Uint32(t.data[i*2*t.idBytes:])
+	if t.idBytes == 3 {
 		return id & 0x00ffffff
 	}
 	return id
 }
 
-func (m *mappedIndex) tupleValueID(pair []byte) uint32 {
-	if m.tupleIDBytes == 3 {
-		return imageOrder.Uint32(pair[2:]) >> 8
+func (t imageTuple) valueID(i int) uint32 {
+	if t.columns != nil {
+		return t.packedID(2*i + 1)
 	}
-	return imageOrder.Uint32(pair[4:])
+	if t.idBytes == 3 {
+		return imageOrder.Uint32(t.data[i*6+2:]) >> 8
+	}
+	return imageOrder.Uint32(t.data[i*8+4:])
 }
 
-func (m *mappedIndex) tuple(i int) []byte {
-	return sectionRecord(m.tupleEnds, m.tupleIDs, i, ^uint32(0))
+func (m *mappedIndex) tuple(i int) imageTuple {
+	if m.groupedTuples {
+		return m.groupedTuple(i)
+	}
+	data := sectionRecord(m.tupleEnds, m.tupleIDs, i, math.MaxUint32)
+	return imageTuple{data: data, count: len(data) / (2 * m.tupleIDBytes), idBytes: m.tupleIDBytes}
 }
 
-func (m *mappedIndex) labelValue(tuple []byte, name string) (string, bool) {
-	offset := m.labelOffset(tuple, name)
-	if offset < len(tuple) && m.symbol(m.tupleNameID(tuple[offset:])) == name {
-		return m.symbol(m.tupleValueID(tuple[offset:])), true
+func (m *mappedIndex) labelValue(tuple imageTuple, name string) (string, bool) {
+	i := m.labelPosition(tuple, name)
+	if i < tuple.count && m.symbol(tuple.nameID(i)) == name {
+		return m.symbol(tuple.valueID(i)), true
 	}
 	return "", false
 }
 
-func (m *mappedIndex) labelOffset(tuple []byte, name string) int {
-	return m.tuplePairBytes * sort.Search(len(tuple)/m.tuplePairBytes, func(i int) bool {
-		return m.symbol(m.tupleNameID(tuple[i*m.tuplePairBytes:])) >= name
+func (m *mappedIndex) labelPosition(tuple imageTuple, name string) int {
+	return sort.Search(tuple.count, func(i int) bool {
+		return m.symbol(tuple.nameID(i)) >= name
 	})
 }
 
-func (m *mappedIndex) validateTuple(tuple []byte) (uint64, bool) {
+func (m *mappedIndex) validateTuple(tuple imageTuple) (uint64, bool) {
 	var count uint64
 	end := uint32(len(m.symbolEnds) / 4)
 	var previous string
-	for ; len(tuple) != 0; tuple = tuple[m.tuplePairBytes:] {
-		id, value := m.tupleNameID(tuple), m.tupleValueID(tuple)
+	for i := range tuple.count {
+		id, value := tuple.nameID(i), tuple.valueID(i)
 		if id >= end || value >= end {
 			return 0, false
 		}
@@ -68,21 +97,20 @@ func (m *mappedIndex) validateTuple(tuple []byte) (uint64, bool) {
 	return count, true
 }
 
-func (m *mappedIndex) compareTuples(a, b []byte) int {
-	for len(a) != 0 && len(b) != 0 {
-		x, y := m.tupleNameID(a), m.tupleNameID(b)
+func (m *mappedIndex) compareTuples(a, b imageTuple) int {
+	for i := range min(a.count, b.count) {
+		x, y := a.nameID(i), b.nameID(i)
 		if x != y {
 			if order := strings.Compare(m.symbol(x), m.symbol(y)); order != 0 {
 				return order
 			}
 		}
-		x, y = m.tupleValueID(a), m.tupleValueID(b)
+		x, y = a.valueID(i), b.valueID(i)
 		if x != y {
 			if order := strings.Compare(m.symbol(x), m.symbol(y)); order != 0 {
 				return order
 			}
 		}
-		a, b = a[m.tuplePairBytes:], b[m.tuplePairBytes:]
 	}
-	return len(a) - len(b)
+	return a.count - b.count
 }

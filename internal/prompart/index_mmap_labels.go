@@ -67,8 +67,9 @@ func (m *mappedIndex) labelsAt(row int, builder *labels.ScratchBuilder) labels.L
 
 func (m *mappedIndex) materializeLabels(row int, builder *labels.ScratchBuilder) labels.Labels {
 	return handoffLabels(builder, func(builder *labels.ScratchBuilder) {
-		for b := m.tuple(row); len(b) != 0; b = b[m.tuplePairBytes:] {
-			builder.Add(m.symbol(m.tupleNameID(b)), m.symbol(m.tupleValueID(b)))
+		tuple := m.tuple(row)
+		for i := range tuple.count {
+			builder.Add(m.symbol(tuple.nameID(i)), m.symbol(tuple.valueID(i)))
 		}
 	})
 }
@@ -102,25 +103,25 @@ func (m *mappedIndex) rowMatcher(matchers []*labels.Matcher) func(int) bool {
 	}
 }
 
-func (m *mappedIndex) rowLabelValue(tuple []byte, name string, pos *mappedLabelPosition) string {
+func (m *mappedIndex) rowLabelValue(tuple imageTuple, name string, pos *mappedLabelPosition) string {
 	// Consecutive rows often share a label schema. The name ID verifies the
 	// hint before we use the tuple position.
-	if pos.end != 0 && pos.end <= len(tuple) {
-		pair := tuple[pos.end-m.tuplePairBytes : pos.end]
-		if m.tupleNameID(pair) == pos.nameID {
-			return m.symbol(m.tupleValueID(pair))
+	if pos.end != 0 && pos.end <= tuple.count {
+		i := pos.end - 1
+		if tuple.nameID(i) == pos.nameID {
+			return m.symbol(tuple.valueID(i))
 		}
 	}
-	offset := m.labelOffset(tuple, name)
-	if offset == len(tuple) {
+	i := m.labelPosition(tuple, name)
+	if i == tuple.count {
 		return ""
 	}
-	nameID := m.tupleNameID(tuple[offset:])
+	nameID := tuple.nameID(i)
 	if m.symbol(nameID) != name {
 		return ""
 	}
-	*pos = mappedLabelPosition{end: offset + m.tuplePairBytes, nameID: nameID}
-	return m.symbol(m.tupleValueID(tuple[offset:]))
+	*pos = mappedLabelPosition{end: i + 1, nameID: nameID}
+	return m.symbol(tuple.valueID(i))
 }
 
 func (m *mappedIndex) collectLabels(row int, name string, values map[string]struct{}) {
@@ -131,9 +132,8 @@ func (m *mappedIndex) collectLabels(row int, name string, values map[string]stru
 		}
 		return
 	}
-	for len(tuple) != 0 {
-		copyMappedLabel(m.symbol(m.tupleNameID(tuple)), values)
-		tuple = tuple[m.tuplePairBytes:]
+	for i := range tuple.count {
+		copyMappedLabel(m.symbol(tuple.nameID(i)), values)
 	}
 }
 
