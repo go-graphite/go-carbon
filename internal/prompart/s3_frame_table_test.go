@@ -324,7 +324,7 @@ func TestS3FrameTableBatchesLargeMatchedSets(t *testing.T) {
 				{Name: prom.NameLabel, Value: "metric"},
 				{Name: "row", Value: fmt.Sprintf("%05d", i)},
 			},
-			times: [][]int64{{0, 7}},
+			times: [][]int64{{0}},
 		}
 	}
 	inventory := runBatchFixture(t, writeSourceBlock(t, blockBounds{0, 8}, series, nil), len(series), DefaultPartBytes).Inventory

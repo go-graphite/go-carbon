@@ -80,6 +80,16 @@ func TestSourceFloatRunMatchesSamples(t *testing.T) {
 			}) {
 				t.Fatalf("float run = %v, samples = %v (legacy=%t, windows=%t)", floats, raw, legacy, windows != nil)
 			}
+			if !legacy {
+				ctx := t.Context()
+				if allocs := testing.AllocsPerRun(10, func() {
+					if _, ok := plan.decodeFloatRun(ctx, &run, floats[:0]); !ok {
+						t.Fatal("compact row declined")
+					}
+				}); allocs != 0 {
+					t.Fatalf("reused compact float run allocated %v times", allocs)
+				}
+			}
 			if legacy {
 				run.chunks[1].digest[0] ^= 1
 				if _, ok := plan.decodeFloatRun(t.Context(), &run, floats[:0]); ok {
