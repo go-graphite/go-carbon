@@ -87,6 +87,13 @@ func TestPackedImageSelectParity(t *testing.T) {
 			if a == nil || b == nil || !a.groupedTuples || a.packedRuns.count != 0 || b.packedRuns.count != len(rows) {
 				t.Fatal("expected the S5 control and the S6 candidate to map every row")
 			}
+			first, _, firstDense := b.packedChunks.record(1)
+			shared, _, sharedDense := b.packedChunks.record(65)
+			long, _, longDense := b.packedChunks.record(63)
+			if firstDense || sharedDense || len(first) == 0 || len(shared) == 0 || &first[0] != &shared[0] ||
+				!longDense || len(long) != len(manyChunks)*imageDenseChunkSize {
+				t.Fatal("expected a shared literal across restarts and a dense long record")
+			}
 			for i := range rows {
 				if got, want := b.runAt(i), a.runAt(i); got != want {
 					t.Fatalf("row %d: run %+v, want %+v", i, got, want)
@@ -136,6 +143,21 @@ func checkPackedImageFallback(t *testing.T, inventory, images string, old *Reade
 	}
 	req := prom.SelectRequest{Tenant: testTenant, Start: -2, End: 11}
 	want := selectImageResponse(t, old, req)
+	t.Run("chunk continuation bit", func(t *testing.T) {
+		continued := bytes.Clone(raw)
+		sections, err := parseIndexSections(continued, digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The first literal is the chunk crossing midnight. Mark its
+		// continuation as R12 would when storing the next day segment.
+		sections[imageChunkBounds][0] |= 1
+		replaceTestImage(t, path, rehashTestImage(continued))
+		reader := openTestReader(t, inventory, ReaderOptions{MmapIndexDir: images})
+		if reader.blocks[0].parts[0].mapped == nil || !bytes.Equal(selectImageResponse(t, reader, req), want) {
+			t.Fatal("the continuation bit affected overlap or sample selection")
+		}
+	})
 	for _, tc := range []struct {
 		name   string
 		mutate func([imageSections][]byte)
