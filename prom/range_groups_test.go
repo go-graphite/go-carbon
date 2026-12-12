@@ -262,3 +262,100 @@ func TestRangeGroupsCompactExtremaMatchesDense(t *testing.T) {
 		})
 	}
 }
+
+func TestRangeGroupsCompactIncreaseMatchesDense(t *testing.T) {
+	row := func(id, room string, points ...SelectSample) SelectSeries {
+		return SelectSeries{Labels: labels.FromStrings(labels.MetricName, "requests", "id", id, "room", room),
+			Samples: points}
+	}
+	flat := func(first, last, step int64, v float64) []SelectSample {
+		var points []SelectSample
+		for at := first; at <= last; at += step {
+			points = append(points, SelectSample{Timestamp: at, Value: v})
+		}
+		return points
+	}
+	negativeZero := math.Copysign(0, -1)
+	raw := []SelectSeries{
+		row("a", "full", flat(-4, 160, 4, 12)...),
+		row("b", "full", flat(-8, 160, 4, negativeZero)...),
+		row("c", "mixed", flat(12, 72, 4, 5)...),
+		row("d", "mixed", flat(20, 84, 4, 7)...),
+		row("e", "mixed", SelectSample{Timestamp: 6, Value: 12}, SelectSample{Timestamp: 8, Value: 1}),
+		row("f", "gaps", SelectSample{Timestamp: 6, Value: 8}, SelectSample{Timestamp: 8, Value: 8},
+			SelectSample{Timestamp: 27, Value: math.Float64frombits(value.StaleNaN)},
+			SelectSample{Timestamp: 42, Value: 8}, SelectSample{Timestamp: 46, Value: 8}),
+		row("g", "empty", SelectSample{Timestamp: 20, Value: 6}),
+		row("h", "clipped", flat(-8, 36, 4, 9)...),
+	}
+	req := SelectRequest{
+		Tenant: "demo", Start: -9, End: 160, Mode: SelectWindow,
+		EvalStart: 2, EvalEnd: 160, Step: 2, Range: 12, Func: "increase", RangeRateInfo: true,
+		Matchers:  []Matcher{{Name: labels.MetricName, Value: "requests", Type: "="}},
+		Aggregate: AggregateRequest{Op: AggregateSum, Start: 2, End: 160, Step: 2, Grouping: []string{"room"}},
+	}
+	ctx := t.Context()
+	want, wantCounts, err := EvaluateSelectRange(ctx, req, raw)
+	if err != nil || wantCounts == nil || !slices.Equal(wantCounts.RateInfoNames, []string{"requests"}) {
+		t.Fatalf("dense result returned counts %+v, error %v", wantCounts, err)
+	}
+	got, counts, err := EvaluateSelectRangeInProcess(ctx, req, raw)
+	if err != nil || counts == nil || len(got) != len(want) ||
+		counts.Series != wantCounts.Series || counts.Samples != wantCounts.Samples ||
+		!slices.Equal(counts.RateInfoNames, wantCounts.RateInfoNames) {
+		t.Fatalf("typed result returned %d groups, counts %+v, error %v", len(got), counts, err)
+	}
+	for i, ref := range want {
+		if !labels.Equal(ref.Labels, got[i].Labels) || !slices.Equal(ref.RangeOrder, got[i].RangeOrder) {
+			t.Fatalf("row %d: different labels or contributor runs", i)
+		}
+		if ref.Labels.Get("room") != "full" {
+			if len(got[i].XORChunks) != 0 || !slices.EqualFunc(ref.Samples, got[i].Samples, sameRangePoint) {
+				t.Fatalf("row %d: different ordinary samples", i)
+			}
+			continue
+		}
+		xor := chunkenc.NewXORChunk()
+		app, err := xor.Appender()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, point := range ref.Samples {
+			app.Append(0, point.Timestamp, point.Value)
+		}
+		size, n := binary.Uvarint(got[i].XORChunks)
+		if len(got[i].Samples) != 0 || n <= 0 || size != uint64(len(got[i].XORChunks)-n) ||
+			!bytes.Equal(got[i].XORChunks[n:], xor.Bytes()) {
+			t.Fatal("full group must use the same XOR frame as the dense values")
+		}
+	}
+	windows, ok := rangeWindows(req)
+	if !ok {
+		t.Fatal("invalid fixture window")
+	}
+	dense := rangeEvaluator{windows: windows, fn: req.Func, rateInfo: true}
+	compact := rangeEvaluator{windows: windows, fn: req.Func, rateInfo: true, compactIncrease: true}
+	for i, input := range raw {
+		want, denseOK := dense.add(ctx, input.Labels, input.Samples, nil)
+		got, compactOK := compact.add(ctx, input.Labels, input.Samples, nil)
+		span := compact.constant
+		if !denseOK || !compactOK || dense.work != compact.work {
+			t.Fatalf("series %d: accepted %t/%t, work %d/%d", i, denseOK, compactOK, dense.work, compact.work)
+		}
+		if i == 4 || i == 5 || i == 6 {
+			if span.start != span.end || !slices.EqualFunc(want, got, sameRangePoint) {
+				t.Fatalf("series %d: changing, gapped, or singleton input must use the dense result", i)
+			}
+			continue
+		}
+		if len(got) != 0 || span.end-span.start != uint32(len(want)) {
+			t.Fatalf("series %d: expected span %+v to cover %d samples", i, span, len(want))
+		}
+		for j, point := range want {
+			at := windows.start + int64(span.start+uint32(j))*windows.step
+			if point.Timestamp != at || math.Float64bits(point.Value) != math.Float64bits(span.value) {
+				t.Fatalf("series %d step %d: different constant value or timestamp", i, j)
+			}
+		}
+	}
+}

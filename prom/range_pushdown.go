@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,16 +23,17 @@ const (
 // rangeEvaluator reuses its float buffer and window state across ordered rows.
 // Windows and result timestamps are in selector time, after offset and @.
 type rangeEvaluator struct {
-	windows        ReadWindows
-	fn             string
-	simple         func([]SelectSample) float64
-	points         []SelectSample
-	filtered       []SelectSample
-	values         []float64
-	work           int
-	rateInfo       bool
-	compactExtrema bool
-	constant       constantRangeSpan
+	windows         ReadWindows
+	fn              string
+	simple          func([]SelectSample) float64
+	points          []SelectSample
+	filtered        []SelectSample
+	values          []float64
+	work            int
+	rateInfo        bool
+	compactExtrema  bool
+	compactIncrease bool
+	constant        constantRangeSpan
 }
 
 func rangeWindows(req SelectRequest) (ReadWindows, bool) {
@@ -145,6 +147,16 @@ func (e *rangeEvaluator) add(ctx context.Context, ls labels.Labels, samples []Se
 	}
 	first, last := 0, 0
 	flatIncrease := e.fn == "increase" && e.flat()
+	if flatIncrease && e.compactIncrease {
+		span, work := e.constantIncreaseSpan(ctx)
+		if span.start < span.end {
+			if !e.charge(work) {
+				return dst, false
+			}
+			e.constant = span
+			return dst, true
+		}
+	}
 	var flatValue float64
 	flatReady := false
 	for ts := w.start; ; ts += w.step {
@@ -199,18 +211,66 @@ func (e *rangeEvaluator) constantExtremaSpan(ctx context.Context) (constantRange
 			return constantRangeSpan{}, false
 		}
 	}
-	from := max(w.start, points[0].Timestamp)
+	span := w.constantSpan(points[0].Timestamp, points[len(points)-1].Timestamp)
+	span.value = f
+	return span, true
+}
+
+// constantIncreaseSpan is called after flat has proved that the counter is
+// unchanged. A pair of points is visible from its newer timestamp until
+// its older timestamp leaves the window. Consecutive pairs abut or overlap
+// when each triple spans at most one window.
+func (e *rangeEvaluator) constantIncreaseSpan(ctx context.Context) (constantRangeSpan, int) {
+	points, w := e.points, e.windows
+	if len(points) < 2 {
+		return constantRangeSpan{}, 0
+	}
+	for i := 2; i < len(points); i++ {
+		if uint64(points[i].Timestamp)-uint64(points[i-2].Timestamp) > uint64(w.width) ||
+			i%4096 == 0 && ctx.Err() != nil {
+			return constantRangeSpan{}, 0
+		}
+	}
+
+	first, last := points[0].Timestamp, points[len(points)-1].Timestamp
+	span := w.constantSpan(points[1].Timestamp, points[len(points)-2].Timestamp)
+	if span.start == span.end {
+		return span, 0
+	}
+
+	// Charge the same work as the flat per-step evaluator. It scans the
+	// first multi-point window, reuses zero for later multi-point windows,
+	// and visits each singleton before and after the covered span.
+	firstEval := w.start + int64(span.start)*w.step
+	start := sort.Search(len(points), func(i int) bool { return points[i].Timestamp > firstEval-w.width })
+	end := sort.Search(len(points), func(i int) bool { return points[i].Timestamp > firstEval })
+	leading := w.constantSpan(first, first)
+	trailing := w.constantSpan(last, last)
+	work := end - start
+	if leading.start < min(leading.end, span.start) {
+		work += int(min(leading.end, span.start) - leading.start)
+	}
+	if trailing.end > max(trailing.start, span.end) {
+		work += int(trailing.end - max(trailing.start, span.end))
+	}
+	return span, work
+}
+
+// constantSpan projects [from, last+width) onto a multi-step evaluation grid.
+func (w ReadWindows) constantSpan(from, last int64) constantRangeSpan {
+	from = max(w.start, from)
 	until := w.end
-	last := points[len(points)-1].Timestamp
 	if until-w.width >= last {
 		until = last + (w.width - 1)
 	}
 	if from > until {
-		return constantRangeSpan{}, true
+		return constantRangeSpan{}
 	}
-	start := (uint64(from-w.start) + uint64(w.step) - 1) / uint64(w.step)
-	end := uint64(until-w.start)/uint64(w.step) + 1
-	return constantRangeSpan{value: f, start: uint32(start), end: uint32(end)}, true
+	offset := uint64(from - w.start)
+	step := uint64(w.step)
+	start := (offset + step - 1) / step
+	end := uint64(until-w.start)/step + 1
+	return constantRangeSpan{start: uint32(start), end: uint32(end)}
 }
 
 func (w ReadWindows) steps() int {

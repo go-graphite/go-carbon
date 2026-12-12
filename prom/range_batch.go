@@ -89,12 +89,14 @@ func evaluateSelectRange(ctx context.Context, req SelectRequest, rowCount int, c
 		}
 		eval.compactExtrema = spec.Op == AggregateSum && agg.steps >= 64 &&
 			(req.Func == "min_over_time" || req.Func == "max_over_time")
+		eval.compactIncrease = compact && spec.Op == AggregateSum && agg.steps >= 64 && req.Func == "increase"
 		group = &rangeGroups{
-			agg:          agg,
-			compact:      compact,
-			keepMetadata: req.Func == "first_over_time" || req.Func == "last_over_time",
-			builder:      labels.NewScratchBuilder(0),
-			seenCapacity: min(rowCount, 4096),
+			agg:             agg,
+			compact:         compact,
+			compactIncrease: eval.compactIncrease,
+			keepMetadata:    req.Func == "first_over_time" || req.Func == "last_over_time",
+			builder:         labels.NewScratchBuilder(0),
+			seenCapacity:    min(rowCount, 4096),
 		}
 	}
 
@@ -119,7 +121,7 @@ func evaluateSelectRange(ctx context.Context, req SelectRequest, rowCount int, c
 		if !ok {
 			return nil, nil, ctx.Err()
 		}
-		if req.RangeRateInfo && len(scratch) != 0 {
+		if req.RangeRateInfo && (len(scratch) != 0 || eval.constant.start < eval.constant.end) {
 			name := row.Labels.Get(labels.MetricName)
 			if name == "" || !utf8.ValidString(name) {
 				return nil, nil, nil
@@ -165,14 +167,15 @@ func evaluateSelectRange(ctx context.Context, req SelectRequest, rowCount int, c
 }
 
 type rangeGroups struct {
-	agg          *Aggregator
-	seen         map[string]struct{}
-	key          []byte
-	builder      labels.ScratchBuilder
-	filtered     labels.Labels
-	keepMetadata bool
-	compact      bool
-	seenCapacity int
+	agg             *Aggregator
+	seen            map[string]struct{}
+	key             []byte
+	builder         labels.ScratchBuilder
+	filtered        labels.Labels
+	keepMetadata    bool
+	compact         bool
+	compactIncrease bool
+	seenCapacity    int
 }
 
 type constantRangeSpan struct {
@@ -216,6 +219,15 @@ func (r *rangeGroups) add(ls labels.Labels, samples []SelectSample, span constan
 		return true
 	}
 	if g.cells == nil {
+		// A covering positive-zero contribution preserves the compensated
+		// sum and becomes the last contributor at every occupied step.
+		if r.compactIncrease && constant && g.constant.source != 0 &&
+			math.Float64bits(span.value) == 0 && math.Float64bits(g.constant.value) == 0 &&
+			span.start <= g.constant.start && span.end >= g.constant.end {
+			span.source = ordinal
+			g.constant = span
+			return true
+		}
 		if g.constant.source == 0 {
 			// Charge the same dense budget even if the group stays compact.
 			if a.steps > maxAggregateCells-a.cells {
