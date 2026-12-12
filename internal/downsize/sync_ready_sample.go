@@ -224,10 +224,14 @@ func readySortedSample(names map[string]bool) []string {
 	return out
 }
 
-func readyChecks(ctx context.Context, o syncOptions, r syncReadyOptions, b syncReadyBackend, state string, report *readyReport) (err error) {
+func readyChecks(ctx context.Context, o syncOptions, r syncReadyOptions, b syncReadyBackend, state string, report *readyReport) error {
 	if err := frontierReadyBounds(o, r, report); err != nil {
 		return err
 	}
+	return readySampleChecks(ctx, o, r, b, state, report)
+}
+
+func readySampleChecks(ctx context.Context, o syncOptions, r syncReadyOptions, b syncReadyBackend, state string, report *readyReport) (err error) {
 	// Restarts are closed only after their final observation second has elapsed.
 	for _, w := range report.Restarts {
 		if now := o.now().Unix(); now < w.Until {

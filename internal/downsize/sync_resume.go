@@ -2,6 +2,7 @@ package downsize
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -49,6 +50,9 @@ func (c *syncCommand) restoreConfig(flags *flag.FlagSet, resume string) error {
 	if err != nil {
 		return fmt.Errorf("resume config: %w", err)
 	}
+	if c.closeout.enabled {
+		c.closeout.configSHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
+	}
 	var saved savedSyncConfig
 	if err := json.Unmarshal(data, &saved); err != nil {
 		return fmt.Errorf("resume config: %w", err)
@@ -58,6 +62,9 @@ func (c *syncCommand) restoreConfig(flags *flag.FlagSet, resume string) error {
 	}
 	overrides := map[string]string{}
 	for name := range c.explicit {
+		if syncCloseoutFlag(name) {
+			continue
+		}
 		switch name {
 		case "resume", "retry-window-selections", "retry-quarantine":
 		// Batch caps change only how names are grouped into pulls, never which
@@ -83,6 +90,9 @@ func (c *syncCommand) restoreConfig(flags *flag.FlagSet, resume string) error {
 	}
 	sort.Strings(names)
 	for _, name := range names {
+		if syncCloseoutFlag(name) {
+			return fmt.Errorf("saved config contains invocation-only flag --%s", name)
+		}
 		if name == "no-ready" {
 			// Removed flag. States saved by older binaries keep their mode:
 			// no-ready=true is the new default, false meant READY was on.
@@ -147,6 +157,9 @@ func (c *syncCommand) captureConfig(flags *flag.FlagSet) {
 		c.config.CopyState = c.copy.state
 	}
 	flags.VisitAll(func(f *flag.Flag) {
+		if syncCloseoutFlag(f.Name) {
+			return
+		}
 		switch f.Name {
 		// copy-engine is chosen per invocation and never saved, so a state
 		// written by this build still resumes with older builds.
@@ -156,7 +169,7 @@ func (c *syncCommand) captureConfig(flags *flag.FlagSet) {
 		c.config.Flags[f.Name] = f.Value.String()
 	})
 	for name, explicit := range c.explicit {
-		if name != "resume" && name != "allow-fresh-start" && name != "copy-engine" && name != "retry-window-selections" && name != "retry-quarantine" {
+		if !syncCloseoutFlag(name) && name != "resume" && name != "allow-fresh-start" && name != "copy-engine" && name != "retry-window-selections" && name != "retry-quarantine" {
 			c.config.Explicit[name] = explicit
 		}
 	}
