@@ -23,6 +23,20 @@ func Write(ctx context.Context, root *os.Root, name string, d Descriptor, rows [
 	if d.Version != SchemaVersion || d.KeyVersion != KeyVersion || d.Encoding == DenseEncoding || len(rows) == 0 {
 		return Descriptor{}, errors.New("expected nonempty singleton part")
 	}
+	return writePart(ctx, root, name, d, rows, sstable.SnappyCompression)
+}
+
+// StageDense packs a sorted singleton stream into bounded runs in a private
+// staging directory. The caller must sync the SST before publishing it.
+// Descriptor coverage counts physical SST rows.
+func StageDense(ctx context.Context, root *os.Root, name string, d Descriptor, rows []Row) (Descriptor, error) {
+	if d.Version != GroupFileVersion || d.KeyVersion != KeyVersion || d.Encoding != DenseEncoding || len(rows) == 0 {
+		return Descriptor{}, errors.New("expected nonempty dense part")
+	}
+	return writePart(ctx, root, name, d, rows, sstable.ZstdCompression)
+}
+
+func writePart(ctx context.Context, root *os.Root, name string, d Descriptor, rows []Row, compression sstable.Compression) (_ Descriptor, err error) {
 	if err := d.validateMetadata(); err != nil {
 		return Descriptor{}, err
 	}
@@ -30,9 +44,10 @@ func Write(ctx context.Context, root *os.Root, name string, d Descriptor, rows [
 	if err != nil {
 		return Descriptor{}, err
 	}
-	out := &fileWritable{f, bufio.NewWriterSize(f, 64<<10)}
+	dense := d.Encoding == DenseEncoding
+	out := &fileWritable{file: f, buf: bufio.NewWriterSize(f, 64<<10), sync: !dense}
 	w := sstable.NewWriter(out, sstable.WriterOptions{
-		Compression: sstable.SnappyCompression,
+		Compression: compression,
 		TableFormat: sstable.TableFormatRocksDBv2,
 	})
 	closed := false
@@ -45,8 +60,18 @@ func Write(ctx context.Context, root *os.Root, name string, d Descriptor, rows [
 			err = errors.Join(err, root.Remove(name))
 		}
 	}()
-	d.Coverage.Names = 0
+	d.Coverage.Names, d.Coverage.Records = 0, 0
+	d.FirstKey, d.LastKey = bytes.Clone(rows[0].Key), nil
+	var run densePacker
 	var lastName ID
+	emit := func(key, value []byte) error {
+		if err := w.Set(key, value); err != nil {
+			return err
+		}
+		d.LastKey = key
+		d.Coverage.Records++
+		return nil
+	}
 	for i, row := range rows {
 		if err := ctx.Err(); err != nil {
 			return Descriptor{}, err
@@ -62,18 +87,24 @@ func Write(ctx context.Context, root *os.Root, name string, d Descriptor, rows [
 			d.Coverage.Names++
 			lastName = k.Metric
 		}
-		if err := w.Set(row.Key, row.Value); err != nil {
+		if dense {
+			err = run.add(k, row, emit)
+		} else {
+			err = emit(row.Key, row.Value)
+		}
+		if err != nil {
 			return Descriptor{}, err
 		}
+	}
+	if err := run.flush(emit); err != nil {
+		return Descriptor{}, err
 	}
 	err = w.Close()
 	closed = true
 	if err != nil {
 		return Descriptor{}, err
 	}
-	d.FirstKey = bytes.Clone(rows[0].Key)
-	d.LastKey = bytes.Clone(rows[len(rows)-1].Key)
-	d.Coverage.Records = uint64(len(rows))
+	d.LastKey = bytes.Clone(d.LastKey)
 	d.Bytes, d.SHA256, err = FingerprintFile(ctx, root, name)
 	if err != nil {
 		return Descriptor{}, err
@@ -81,10 +112,50 @@ func Write(ctx context.Context, root *os.Root, name string, d Descriptor, rows [
 	return d, d.Validate()
 }
 
+type densePacker struct {
+	first, encoded []byte
+	key            Key
+	records        []denseRecord
+	table          []uint64
+}
+
+func (p *densePacker) add(k Key, row Row, emit func([]byte, []byte) error) error {
+	if k.Ordinal != 0 || (k.Archive == MetadataArchive && k.BlockStart != 0) {
+		return errors.New("noncanonical dense key")
+	}
+	if len(p.records) == maxDenseSlots || k.Metric != p.key.Metric || k.Archive != p.key.Archive {
+		if err := p.flush(emit); err != nil {
+			return err
+		}
+	}
+	if k.Archive == MetadataArchive {
+		return emit(row.Key, row.Value)
+	}
+	r, err := decodeSingleton(k.BlockStart, row.Value)
+	if err != nil {
+		return err
+	}
+	if len(p.records) == 0 {
+		p.key, p.first = k, row.Key
+	}
+	p.records = append(p.records, r)
+	return nil
+}
+
+func (p *densePacker) flush(emit func([]byte, []byte) error) error {
+	if len(p.records) == 0 {
+		return nil
+	}
+	p.encoded = appendDenseRun(p.encoded[:0], p.records, &p.table)
+	p.records = p.records[:0]
+	return emit(p.first, p.encoded)
+}
+
 // fileWritable lets the Pebble writer use an exclusively opened os.Root file.
 type fileWritable struct {
 	file *os.File
 	buf  *bufio.Writer
+	sync bool
 }
 
 func (w *fileWritable) Write(p []byte) error {
@@ -100,7 +171,7 @@ func (w *fileWritable) Finish() error {
 		return os.ErrClosed
 	}
 	err := w.buf.Flush()
-	if err == nil {
+	if err == nil && w.sync {
 		err = w.file.Sync()
 	}
 	err = errors.Join(err, w.file.Close())

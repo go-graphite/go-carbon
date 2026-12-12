@@ -80,9 +80,17 @@ func PolicyDigest(c Config) [32]byte {
 // EncodeRecord writes the published singleton value of a baseline slot.
 func EncodeRecord(p Sample, order uint64) []byte {
 	var b [26]byte
-	b[0] = 1
+	PutRecord(&b, p, order, false)
+	return b[:]
+}
+
+// PutRecord writes a singleton slot and its correction flag into caller storage.
+func PutRecord(b *[26]byte, p Sample, order uint64, correction bool) {
+	b[0], b[1] = 1, 0
+	if correction {
+		b[1] = 1
+	}
 	binary.BigEndian.PutUint64(b[2:10], uint64(p.Time))
 	binary.BigEndian.PutUint64(b[10:18], p.Bits)
 	binary.BigEndian.PutUint64(b[18:], order)
-	return b[:]
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/sstable"
@@ -29,7 +30,7 @@ type Header struct {
 // have no expected digest, so every key is checked for a single scope and the
 // digest is reported as an observation. Neither path interprets values.
 func Inspect(ctx context.Context, root *os.Root, name string, expected *Descriptor) (h Header, err error) {
-	return inspect(ctx, root, name, expected, nil)
+	return inspect(ctx, root, name, expected, ReadPortable, nil)
 }
 
 // Scan checks a singleton part against its descriptor and visits every row in
@@ -38,10 +39,12 @@ func Scan(ctx context.Context, root *os.Root, name string, expected Descriptor, 
 	if expected.Encoding == DenseEncoding || visit == nil {
 		return Header{}, errors.New("scan requires a singleton part and row visitor")
 	}
-	return inspect(ctx, root, name, &expected, visit)
+	return inspect(ctx, root, name, &expected, ReadPortable, func(_ Key, row Row) error {
+		return visit(row)
+	})
 }
 
-func inspect(ctx context.Context, root *os.Root, name string, expected *Descriptor, visit func(Row) error) (h Header, err error) {
+func inspect(ctx context.Context, root *os.Root, name string, expected *Descriptor, mode ReadMode, visit func(Key, Row) error) (h Header, err error) {
 	if expected != nil {
 		if err := expected.Validate(); err != nil {
 			return h, err
@@ -58,9 +61,18 @@ func inspect(ctx context.Context, root *os.Root, name string, expected *Descript
 	if expected != nil && (h.Bytes != expected.Bytes || h.SHA256 != expected.SHA256) {
 		return h, errors.Join(ErrDigestMismatch, f.Close())
 	}
-	readable, err := sstable.NewSimpleReadable(f)
+	var file sstable.ReadableFile = f
+	if mode == ReadMmap || (mode == ReadAuto && mmapDense) {
+		mapped, mapErr := openMappedPart(f, h.Bytes)
+		if mapErr == nil {
+			file = mapped
+		} else if mode == ReadMmap {
+			return h, errors.Join(mapErr, f.Close())
+		}
+	}
+	readable, err := sstable.NewSimpleReadable(file)
 	if err != nil {
-		return h, errors.Join(err, f.Close())
+		return h, errors.Join(err, file.Close())
 	}
 	r, err := sstable.NewReader(readable, sstable.ReaderOptions{})
 	if err != nil {
@@ -132,11 +144,17 @@ func inspect(ctx context.Context, root *os.Root, name string, expected *Descript
 	return h, it.Error()
 }
 
-func scanRows(ctx context.Context, h Header, it sstable.Iterator, expected *Descriptor, visit func(Row) error) (Header, error) {
-	if h.Scope != expected.Scope {
+func scanRows(ctx context.Context, h Header, it sstable.Iterator, expected *Descriptor, visit func(Key, Row) error) (Header, error) {
+	dense := expected.Encoding == DenseEncoding
+	if dense {
+		h.Scope = expected.Scope
+	} else if h.Scope != expected.Scope {
 		return h, errors.New("SST scope differs from descriptor")
 	}
 	var previous []byte
+	var lastName ID
+	var names uint64
+	var shards []uint16
 	for key, lazy := it.First(); key != nil; key, lazy = it.Next() {
 		if err := ctx.Err(); err != nil {
 			return h, err
@@ -155,7 +173,16 @@ func scanRows(ctx context.Context, h Header, it sstable.Iterator, expected *Desc
 		if err != nil {
 			return h, err
 		}
-		if err := visit(Row{Key: key.UserKey, Value: value}); err != nil {
+		if dense {
+			if k.Metric != lastName {
+				names++
+				lastName = k.Metric
+			}
+			if len(expected.VShards) > 0 && (len(shards) == 0 || shards[len(shards)-1] != k.VShard) {
+				shards = append(shards, k.VShard)
+			}
+		}
+		if err := visit(k, Row{Key: key.UserKey, Value: value}); err != nil {
 			return h, err
 		}
 		previous = append(previous[:0], key.UserKey...)
@@ -166,6 +193,9 @@ func scanRows(ctx context.Context, h Header, it sstable.Iterator, expected *Desc
 	}
 	if !bytes.Equal(previous, expected.LastKey) || h.Records != expected.Coverage.Records {
 		return h, errors.New("last SST key or record count differs from descriptor")
+	}
+	if dense && (names != expected.Coverage.Names || !slices.Equal(shards, expected.VShards)) {
+		return h, errors.New("dense name or shard inventory differs from descriptor")
 	}
 	return h, nil
 }
