@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,9 +14,8 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// TransferSource reads an exclusively owned checkpoint. It deliberately exposes
-// no mutations and does not run Store.Open's migrations or background workers.
-// Never point it at a live store: Pebble's normal exclusive LOCK is retained.
+// TransferSource reads a caller-owned offline checkpoint. It exposes no
+// mutations and does not run Store.Open's migrations or background workers.
 type TransferSource struct {
 	store *Store
 	once  sync.Once
@@ -29,13 +29,45 @@ type TransferSourceOptions struct {
 }
 
 func OpenTransferSource(directory string, options TransferSourceOptions) (*TransferSource, error) {
+	return openTransferSource(directory, options, false)
+}
+
+// OpenCheckpointSource opens an immutable offline checkpoint without creating
+// or truncating LOCK. The caller must keep the complete checkpoint immutable
+// until Close. A lock already present must admit a read lock. A checkpoint
+// made by Store.Checkpoint has no LOCK and uses a private in-memory lock.
+func OpenCheckpointSource(directory string, options TransferSourceOptions) (*TransferSource, error) {
+	return openTransferSource(directory, options, true)
+}
+
+type checkpointFS struct{ readOnlyFS }
+
+func (fs checkpointFS) Lock(name string) (io.Closer, error) {
+	_, err := fs.Stat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return vfs.NewMem().Lock("LOCK")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return fs.readOnlyFS.Lock(name)
+}
+
+func openTransferSource(directory string, options TransferSourceOptions, immutable bool) (*TransferSource, error) {
 	codec, cacheBytes := options.Continuation, options.CacheBytes
 	if cacheBytes < 0 {
 		return nil, errors.New("negative transfer source cache")
 	}
-	format, err := checkFormatMarker(vfs.Default, directory)
+	var fs vfs.FS = vfs.Default
+	if immutable {
+		fs = checkpointFS{readOnlyFS{FS: &storeLockFS{FS: fs}}}
+	}
+	format, err := checkFormatMarker(fs, directory)
 	if err != nil {
 		return nil, err
+	}
+	if immutable && format == 4 {
+		codec = nil // exact-block checkpoints have no continuation state
 	}
 	if format < 4 || format == 5 || (format >= 6 && codec == nil) || (format == 4 && codec != nil) {
 		return nil, fmt.Errorf("unsupported transfer source format/codec: %d", format)
@@ -47,15 +79,15 @@ func OpenTransferSource(directory string, options TransferSourceOptions) (*Trans
 		}
 	}
 	cache := pebble.NewCache(max(cacheBytes, 1<<20))
-	opts := &pebble.Options{ReadOnly: true, ErrorIfNotExists: true, Cache: cache,
+	opts := &pebble.Options{ReadOnly: true, ErrorIfNotExists: true, Cache: cache, FS: fs,
 		Comparer: storeComparer, Merger: exactChunkMerger, MemTableSize: 64 << 20}
 	db, err := pebble.Open(directory, opts)
 	if err != nil {
 		cache.Unref()
 		return nil, err
 	}
-	s := &Store{db: db, dir: directory, fs: vfs.Default, now: time.Now,
-		exactBlocks: true, continuation: codec, timeBuckets: format >= 7, cache: cache}
+	s := &Store{db: db, dir: directory, fs: fs, now: time.Now,
+		exactBlocks: true, continuation: codec, timeBuckets: format >= 7, cache: cache, readOnly: immutable}
 	if options.Now != nil {
 		s.now = options.Now
 	}

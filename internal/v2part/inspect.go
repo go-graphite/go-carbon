@@ -29,6 +29,19 @@ type Header struct {
 // have no expected digest, so every key is checked for a single scope and the
 // digest is reported as an observation. Neither path interprets values.
 func Inspect(ctx context.Context, root *os.Root, name string, expected *Descriptor) (h Header, err error) {
+	return inspect(ctx, root, name, expected, nil)
+}
+
+// Scan checks a singleton part against its descriptor and visits every row in
+// key order. The key and value are borrowed until the visitor returns.
+func Scan(ctx context.Context, root *os.Root, name string, expected Descriptor, visit func(Row) error) (Header, error) {
+	if expected.Encoding == DenseEncoding || visit == nil {
+		return Header{}, errors.New("scan requires a singleton part and row visitor")
+	}
+	return inspect(ctx, root, name, &expected, visit)
+}
+
+func inspect(ctx context.Context, root *os.Root, name string, expected *Descriptor, visit func(Row) error) (h Header, err error) {
 	if expected != nil {
 		if err := expected.Validate(); err != nil {
 			return h, err
@@ -75,7 +88,7 @@ func Inspect(ctx context.Context, root *os.Root, name string, expected *Descript
 	if err != nil {
 		return h, err
 	}
-	if expected != nil {
+	if expected != nil && visit == nil {
 		if !bytes.Equal(first.UserKey, expected.FirstKey) {
 			return h, errors.New("first SST key differs from descriptor")
 		}
@@ -94,6 +107,9 @@ func Inspect(ctx context.Context, root *os.Root, name string, expected *Descript
 	}
 
 	h.Scope = Scope{Group: k.Group, VShard: k.VShard, Partition: k.Partition, Part: k.Part}
+	if visit != nil {
+		return scanRows(ctx, h, it, expected, visit)
+	}
 	if h.Scope.Part == (PartID{}) {
 		return h, errors.New("missing legacy part ID")
 	}
@@ -114,6 +130,44 @@ func Inspect(ctx context.Context, root *os.Root, name string, expected *Descript
 		h.Records++
 	}
 	return h, it.Error()
+}
+
+func scanRows(ctx context.Context, h Header, it sstable.Iterator, expected *Descriptor, visit func(Row) error) (Header, error) {
+	if h.Scope != expected.Scope {
+		return h, errors.New("SST scope differs from descriptor")
+	}
+	var previous []byte
+	for key, lazy := it.First(); key != nil; key, lazy = it.Next() {
+		if err := ctx.Err(); err != nil {
+			return h, err
+		}
+		k, err := decodeInternalKey(key)
+		if err != nil {
+			return h, err
+		}
+		if !h.Scope.contains(k) || bytes.Compare(previous, key.UserKey) >= 0 {
+			return h, errors.New("mixed or unsorted part scope")
+		}
+		if h.Records == 0 && !bytes.Equal(key.UserKey, expected.FirstKey) {
+			return h, errors.New("first SST key differs from descriptor")
+		}
+		value, _, err := lazy.Value(nil)
+		if err != nil {
+			return h, err
+		}
+		if err := visit(Row{Key: key.UserKey, Value: value}); err != nil {
+			return h, err
+		}
+		previous = append(previous[:0], key.UserKey...)
+		h.Records++
+	}
+	if err := it.Error(); err != nil {
+		return h, err
+	}
+	if !bytes.Equal(previous, expected.LastKey) || h.Records != expected.Coverage.Records {
+		return h, errors.New("last SST key or record count differs from descriptor")
+	}
+	return h, nil
 }
 
 func decodeInternalKey(key *sstable.InternalKey) (Key, error) {
