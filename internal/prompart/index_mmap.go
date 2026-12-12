@@ -8,7 +8,7 @@ import (
 type mappedIndex struct {
 	runs, tupleEnds, tupleIDs, symbolEnds, symbols []byte
 	metrics, postings, chunkEnds, chunkBounds      []byte
-	pairNames, pairs, pairPostings                 []byte
+	pairNames, pairs, pairPostings, pairValueOrder []byte
 	tupleIDBytes, tuplePairBytes                   int
 	release                                        func() error
 	releaseLabels                                  func() error
@@ -35,6 +35,7 @@ func indexFromSections(sections [imageSections][]byte, compact bool) *mappedInde
 		symbolEnds: sections[imageSymbolEnds], symbols: sections[imageSymbols], metrics: sections[imageMetrics],
 		postings: sections[imagePostings], chunkEnds: sections[imageChunkEnds], chunkBounds: sections[imageChunkBounds],
 		pairNames: sections[imagePairNames], pairs: sections[imagePairs], pairPostings: sections[imagePairPostings],
+		pairValueOrder: sections[imagePairValueOrder],
 	}
 }
 
