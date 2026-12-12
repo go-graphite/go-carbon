@@ -71,7 +71,7 @@ func (r *Reader) selectAggregate(ctx context.Context, req prom.SelectRequest, in
 			}
 			aggregateErr = aggregate.AddFloatRun(ctx, ls, run)
 		}
-		_, err = r.selectBlock(ctx, block.parts, plan, accounting)
+		_, err = r.selectBlock(ctx, block, plan, accounting)
 		if err == nil {
 			err = aggregateErr
 		}

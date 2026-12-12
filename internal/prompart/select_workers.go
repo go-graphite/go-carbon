@@ -5,13 +5,16 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 )
 
 const minParallelSelectRows = 1024
+const maxParallelPushedRangeMS = uint64(6 * time.Hour / time.Millisecond)
 
 type selectWorkers struct {
 	max    int
@@ -93,17 +96,38 @@ func scanSelectParts(ctx context.Context, count, lanes int, scan func(int, *labe
 	return out, nil
 }
 
-func (r *Reader) selectBlock(ctx context.Context, parts []sealedPart, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {
-	// Charge limits and check errors in the same order as the serial reader.
-	// Request-local accounting cannot be shared across lanes.
-	if r.s3QueryWorkers != 1 && r.workers.max > 1 && len(parts) > 1 && accounting.limits == (prom.QueryLimits{}) && accounting.maxChunkBytes == 0 && hasParallelSelectWork(parts, plan) {
-		lanes := r.workers.acquire(len(parts))
-		if lanes > 1 {
-			defer r.workers.release(lanes)
-			return scanSelectParts(ctx, len(parts), lanes, func(i int, builder *labels.ScratchBuilder) ([]storage.Series, error) {
-				var local queryAccounting
-				return r.selectPart(ctx, &parts[i], plan, &local, builder, nil)
-			})
+func (r *Reader) selectBlock(ctx context.Context, block *sealedBlock, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {
+	parts := block.parts
+	if r.workers.max > 1 {
+		r.workers.active.Add(1)
+		defer r.workers.active.Add(-1)
+	}
+	unlimited := accounting.limits == (prom.QueryLimits{}) && accounting.maxChunkBytes == 0
+	bounds := block.manifest.SourceBounds
+	// Long pushed ranges can spend most of their time handing off decoded
+	// samples. Stream them in the caller, including a complete source block.
+	longPushedRange := plan.visitSamples != nil && plan.visitFloats == nil &&
+		(uint64(plan.window.end)-uint64(plan.window.start) >= maxParallelPushedRangeMS ||
+			plan.window.start <= bounds.MinTime && plan.window.end >= bounds.MaxTime-1)
+	if r.s3QueryWorkers != 1 && r.workers.max > 1 && hasParallelSelectWork(parts, plan) {
+		// Local parts can share spare lanes even when all hits are in one
+		// part. Leave cross-block series deduplication and S3 scans on
+		// their existing paths.
+		if block.manifestPin == (v2part.Digest{}) && !plan.labelsOnly && !longPushedRange && (accounting.uniqueRows || accounting.limits.MaxFetchedSeries == 0) {
+			lanes := r.workers.acquire(r.workers.max)
+			if lanes > 1 {
+				defer r.workers.release(lanes)
+				return r.selectLocalBatches(ctx, parts, lanes, plan, accounting)
+			}
+		} else if unlimited && plan.visitSamples == nil && plan.visitFloats == nil {
+			lanes := r.workers.acquire(len(parts))
+			if lanes > 1 {
+				defer r.workers.release(lanes)
+				return scanSelectParts(ctx, len(parts), lanes, func(i int, builder *labels.ScratchBuilder) ([]storage.Series, error) {
+					var local queryAccounting
+					return r.selectPart(ctx, &parts[i], plan, &local, builder, nil)
+				})
+			}
 		}
 	}
 	var rows []storage.Series
@@ -135,18 +159,29 @@ func hasParallelSelectWork(parts []sealedPart, plan selectPlan) bool {
 	var rows uint64
 	for i := range parts {
 		part := &parts[i]
-		if part.sparse != nil && metric != nil && metric.Type == labels.MatchEqual && metric.Value != "" {
+		switch {
+		case !exactMetric(metric):
+			rows += part.desc.SourceRows
+		case part.sparse != nil:
 			for _, span := range part.sparse.directory.postings[metric.Value] {
 				rows += uint64(span.rows)
 				if rows >= minParallelSelectRows {
 					return true
 				}
 			}
-		} else {
-			rows += part.desc.SourceRows
-			if rows >= minParallelSelectRows {
-				return true
+		case part.mapped != nil:
+			for data := part.mapped.metricEquality(metric.Value); len(data) != 0; data = data[rowRangeBytes:] {
+				span := imagePosting(data)
+				rows += uint64(span.end - span.start)
+				if rows >= minParallelSelectRows {
+					return true
+				}
 			}
+		default:
+			rows += part.desc.SourceRows
+		}
+		if rows >= minParallelSelectRows {
+			return true
 		}
 	}
 	return false

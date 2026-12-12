@@ -77,6 +77,21 @@ func (a *queryAccounting) addSamples(n int64) error {
 	return chargeQueryLimit(&a.samples, n, a.limits.MaxSamples, prom.FetchedSamplesLimit)
 }
 
+// acceptBatch atomically adds totals from a successful batch of disjoint rows.
+func (a *queryAccounting) acceptBatch(batch *queryAccounting) bool {
+	if batch.seriesCount > a.limits.MaxFetchedSeries-a.seriesCount ||
+		batch.chunks > a.limits.MaxFetchedChunks-a.chunks ||
+		batch.samples > a.limits.MaxSamples-a.samples ||
+		batch.chunkBytes > a.maxChunkBytes-a.chunkBytes {
+		return false
+	}
+	a.seriesCount += batch.seriesCount
+	a.chunks += batch.chunks
+	a.samples += batch.samples
+	a.chunkBytes += batch.chunkBytes
+	return true
+}
+
 func chargeQueryLimit(total *int64, n, limit int64, reason string) error {
 	if limit == 0 {
 		return nil

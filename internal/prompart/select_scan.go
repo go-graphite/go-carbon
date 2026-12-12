@@ -14,6 +14,11 @@ import (
 
 var errStopSelectRows = errors.New("stop reading select rows")
 
+type selectSourceRow struct {
+	ordinal int
+	run     run
+}
+
 func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *readCaches, accounting *queryAccounting, builder *labels.ScratchBuilder, rows []storage.Series) ([]storage.Series, error) {
 	data := partFrameCursor{ctx: ctx, part: p, s3Reads: plan.s3Reads}
 	var chunkPlan *sourceChunkPlan
@@ -114,9 +119,9 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		rows = append(rows, newHistoricalSeries(key, points, sealed.chunks))
 		return nil
 	}
-	var pending []s3SelectRow
+	var pending []selectSourceRow
 	if p.s3Data != nil && plan.s3Reads != nil {
-		pending = make([]s3SelectRow, 0, s3BatchRows)
+		pending = make([]selectSourceRow, 0, s3BatchRows)
 	}
 	flush := func() error {
 		if len(pending) == 0 {
@@ -131,14 +136,22 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		pending = pending[:0]
 		return nil
 	}
-	err := p.visitMatchingRows(ctx, plan, &plan.window, caches, func(ordinal int, row run) error {
-		if p.mapped != nil && (plan.labelsOnly || chunkPlan != nil) && !p.mapped.hasChunk(ordinal, plan.window) {
-			return nil
+	if plan.rowBatch != nil {
+		for _, row := range plan.rowBatch {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := consume(row.ordinal, row.run); err != nil {
+				return nil, err
+			}
 		}
+		return rows, nil
+	}
+	err := p.visitSelectRows(ctx, plan, caches, func(ordinal int, row run) error {
 		if pending == nil {
 			return consume(ordinal, row)
 		}
-		pending = append(pending, s3SelectRow{ordinal, row})
+		pending = append(pending, selectSourceRow{ordinal, row})
 		if len(pending) == cap(pending) {
 			return flush()
 		}
@@ -151,6 +164,15 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		return nil, err
 	}
 	return rows, nil
+}
+
+func (p *sealedPart) visitSelectRows(ctx context.Context, plan selectPlan, caches *readCaches, visit func(int, run) error) error {
+	return p.visitMatchingRows(ctx, plan, &plan.window, caches, func(ordinal int, row run) error {
+		if p.mapped != nil && (plan.labelsOnly || caches != nil || plan.windows != nil) && !p.mapped.hasChunk(ordinal, plan.window) {
+			return nil
+		}
+		return visit(ordinal, row)
+	})
 }
 
 func readSealedSourceRun(data *partFrameCursor, row run, buf *bytes.Buffer, source *sourceChunkReader, sealed *sourceRun, load bool, plan *sourceChunkPlan) error {

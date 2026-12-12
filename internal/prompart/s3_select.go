@@ -2,14 +2,9 @@ package prompart
 
 const s3BatchRows = 128
 
-type s3SelectRow struct {
-	ordinal int
-	run     run
-}
-
 // Keep the existing ordered row visitor and accounting. Prepare only enough
 // frame reads for the next small batch, then consume errors in row order.
-func (c *partFrameCursor) prefetchRows(rows []s3SelectRow) {
+func (c *partFrameCursor) prefetchRows(rows []selectSourceRow) {
 	clear(c.prefetched)
 	if c.prefetched == nil {
 		c.prefetched = make(map[uint64]s3FrameResult)
