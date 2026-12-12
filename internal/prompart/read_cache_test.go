@@ -1,14 +1,60 @@
 package prompart
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"slices"
 	"testing"
+	"testing/synctest"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/oklog/ulid/v2"
 )
+
+func TestVerifiedFrameCacheSharesMiss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := decodedFrameCache{byteCache: byteCache[blockKey, []byte]{budget: cacheEntryOverhead + dataBlockSize}}
+		key := blockKey{frame: 1}
+		want := make([]byte, dataBlockSize)
+		release := make(chan struct{})
+		var reads int
+		read := func() ([]byte, error) {
+			reads++
+			<-release
+			return want, nil
+		}
+		load := func(ctx context.Context) {
+			raw, err := cache.verified(ctx, key, read)
+			if err != nil || len(raw) != len(want) || &raw[0] != &want[0] {
+				t.Error("load did not share the verified frame", err)
+			}
+		}
+		go load(t.Context())
+		synctest.Wait()
+		go load(t.Context())
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			if raw, err := cache.verified(ctx, key, read); raw != nil || !errors.Is(err, context.Canceled) {
+				t.Error("cancelled waiter did not leave the shared load", err)
+			}
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		load(t.Context())
+		if reads != 1 {
+			t.Errorf("decoded the same frame %d times, want 1", reads)
+		}
+		stats := cache.snapshot()
+		if stats.bytes != cache.budget || stats.hits != 1 {
+			t.Errorf("cache stats after warm read = %+v, want %d bytes and one hit", stats, cache.budget)
+		}
+	})
+}
 
 func openTestReader(t *testing.T, root string, options ReaderOptions) *Reader {
 	t.Helper()

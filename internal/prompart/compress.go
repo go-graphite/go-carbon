@@ -115,32 +115,43 @@ func (r *partFrameReader) Read(b []byte) (int, error) {
 }
 
 func (r *partFrameReader) nextFrame() error {
-	if _, err := io.ReadFull(r.r, r.header[:]); err != nil {
-		return err
-	}
-	n, size, err := decodeFrameHeader(r.header[:])
+	raw, err := r.decodeFrame(r.raw[:0], 0)
 	if err != nil {
 		return err
 	}
+	r.raw, r.at = raw, 0
+	return nil
+}
+
+func (r *partFrameReader) decodeFrame(dst []byte, expectedSize uint32) ([]byte, error) {
+	if _, err := io.ReadFull(r.r, r.header[:]); err != nil {
+		return nil, err
+	}
+	n, size, err := decodeFrameHeader(r.header[:])
+	if err != nil {
+		return nil, err
+	}
+	if expectedSize != 0 && size != expectedSize {
+		return nil, errCompressedFrame
+	}
 	if _, err := io.ReadFull(r.r, r.buf[:n]); err != nil {
-		return io.ErrUnexpectedEOF
+		return nil, io.ErrUnexpectedEOF
 	}
 	if r.digest != nil && sha256.Sum256(r.buf[:n]) != *r.digest {
-		return errors.New("sealed data frame digest mismatch")
+		return nil, errors.New("sealed data frame digest mismatch")
 	}
 	var frame zstd.Header
 	if err := frame.Decode(r.buf[:n]); err != nil || frame.Skippable || !frame.HasCheckSum {
-		return errCompressedFrame
+		return nil, errCompressedFrame
 	}
-	raw, err := r.dec.DecodeAll(r.buf[:n], r.raw[:0:size])
+	raw, err := r.dec.DecodeAll(r.buf[:n], dst[:0:size])
 	if err != nil || len(raw) != int(size) {
-		return errCompressedFrame
+		return nil, errCompressedFrame
 	}
 	if r.onFrame != nil {
 		if err := r.onFrame(r.header[:], r.buf[:n], size); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	r.raw, r.at = r.raw[:size], 0
-	return nil
+	return dst[:size], nil
 }

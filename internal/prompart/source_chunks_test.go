@@ -124,6 +124,12 @@ func TestCompactDataFrameCorruptionAfterOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	reader := openTestReader(t, report.Inventory, ReaderOptions{})
+	cached := openTestReader(t, report.Inventory, ReaderOptions{BlocksCacheBytes: dataBlockSize + cacheEntryOverhead})
+	req := prom.SelectRequest{Tenant: testTenant, Start: -10, End: 10}
+	want := selectImageResponse(t, reader, req)
+	if got := selectImageResponse(t, cached, req); !bytes.Equal(got, want) {
+		t.Fatal("cold cached Select differs from the uncached response")
+	}
 	manifest := readBatchFixture(t, report.Inventory)
 	path := filepath.Join(report.Inventory, manifest.Parts[0].name(), dataName)
 	original, err := os.ReadFile(path)
@@ -163,9 +169,24 @@ func TestCompactDataFrameCorruptionAfterOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	req := prom.SelectRequest{Tenant: testTenant, Start: -10, End: 10}
-	if got, err := reader.Select(t.Context(), req); got != nil || err == nil || !strings.Contains(err.Error(), "frame digest mismatch") {
-		t.Fatalf("select = %+v, %v, want frame digest mismatch", got, err)
+	checkCorruption := func(r *Reader) {
+		t.Helper()
+		if got, err := r.Select(t.Context(), req); got != nil || err == nil || !strings.Contains(err.Error(), "frame digest mismatch") {
+			t.Fatalf("select = %+v, %v, want frame digest mismatch", got, err)
+		}
+	}
+	checkCorruption(reader)
+	if got := selectImageResponse(t, cached, req); !bytes.Equal(got, want) {
+		t.Fatal("warm Select did not reuse the original verified bytes")
+	}
+	cache := &cached.caches.blocks
+	cache.put(blockKey{frame: 1}, make([]byte, dataBlockSize), dataBlockSize)
+	checkCorruption(cached)
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := selectImageResponse(t, cached, req); !bytes.Equal(got, want) {
+		t.Fatal("Select did not retry the frame after a failed verification")
 	}
 }
 

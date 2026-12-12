@@ -150,6 +150,13 @@ func frameSpanningSource(t *testing.T) string {
 func TestSelectAcrossDataFrames(t *testing.T) {
 	src := frameSpanningSource(t)
 	report := runBatchFixture(t, src, 3, DefaultPartBytes)
+	compact, err := ImportBatch(t.Context(), BatchImportOptions{
+		Source: src, Root: t.TempDir(), Tenant: testTenant,
+		BatchSeries: 3, PartBytes: DefaultPartBytes, CompactSourceData: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	m := prom.Matcher{Name: prom.NameLabel, Value: "beta", Type: "="}
 	compiled, err := m.Compile()
 	if err != nil {
@@ -159,13 +166,15 @@ func TestSelectAcrossDataFrames(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		options ReaderOptions
+		part    string
 	}{
-		{"default", ReaderOptions{}},
-		{"borrowed", ReaderOptions{RowReadBytes: 128 << 10}},
-		{"cached", ReaderOptions{RowReadBytes: 128 << 10, BlocksCacheBytes: 1 << 20}},
+		{"default", ReaderOptions{}, report.Inventory},
+		{"borrowed", ReaderOptions{RowReadBytes: 128 << 10}, report.Inventory},
+		{"cached", ReaderOptions{RowReadBytes: 128 << 10, BlocksCacheBytes: 1 << 20}, report.Inventory},
+		{"compact cached", ReaderOptions{BlocksCacheBytes: 1 << 20}, compact.Inventory},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			reader := openTestReader(t, report.Inventory, test.options)
+			reader := openTestReader(t, test.part, test.options)
 			row := reader.blocks[0].parts[0].runs[1]
 			if row.Offset/dataBlockSize == (row.Offset+row.Bytes-1)/dataBlockSize {
 				t.Fatal("fixture's selected row must cross a data frame boundary")

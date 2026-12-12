@@ -107,7 +107,9 @@ func newReader(options ReaderOptions) *Reader {
 	if options.PostingsCacheBytes > 0 || options.BlocksCacheBytes > 0 {
 		reader.caches = &readCaches{
 			postings: byteCache[postingsKey, postingsResult]{budget: options.PostingsCacheBytes},
-			blocks:   byteCache[blockKey, []byte]{budget: options.BlocksCacheBytes},
+			blocks: decodedFrameCache{
+				byteCache: byteCache[blockKey, []byte]{budget: options.BlocksCacheBytes},
+			},
 		}
 	}
 	return reader

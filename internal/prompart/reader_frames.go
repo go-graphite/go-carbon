@@ -90,7 +90,7 @@ func scanDataFrames(ctx context.Context, src io.Reader, d partDescriptor, observ
 type partFrameCursor struct {
 	ctx        context.Context
 	part       *sealedPart
-	cache      *byteCache[blockKey, []byte]
+	cache      *decodedFrameCache
 	reader     *partFrameReader
 	section    io.SectionReader
 	remote     bytes.Reader
@@ -189,12 +189,38 @@ func (c *partFrameCursor) loadFrame(frame uint64) error {
 	}
 	cache := c.cache
 	key := blockKey{c.part.desc.Files[0].SHA256, frame}
+	size := min(c.part.desc.DataRawBytes-frame*dataBlockSize, dataBlockSize)
+	if c.part.frameDigests != nil && cache != nil && cache.fits(int64(size)) {
+		raw, err := cache.verified(c.ctx, key, func() ([]byte, error) {
+			return c.readFrame(frame, size, result, prefetched, true)
+		})
+		if err != nil {
+			return err
+		}
+		c.raw, c.frame = raw, frame
+		return nil
+	}
 	if !prefetched && cache != nil && cache.budget > 0 {
 		if raw, ok := cache.get(key); ok {
 			c.raw, c.frame = raw, frame
 			return nil
 		}
 	}
+	raw, err := c.readFrame(frame, size, result, prefetched, false)
+	if err != nil {
+		return err
+	}
+	c.raw, c.frame = raw, frame
+	if cache != nil && cache.fits(int64(len(raw))) {
+		// Share an immutable copy. The next frame reuses the decoder scratch.
+		copyOfRaw := make([]byte, len(raw))
+		copy(copyOfRaw, raw)
+		cache.put(key, copyOfRaw, int64(len(copyOfRaw)))
+	}
+	return nil
+}
+
+func (c *partFrameCursor) readFrame(frame, size uint64, result s3FrameResult, prefetched, owned bool) ([]byte, error) {
 	begin := c.part.frames[frame]
 	end := int64(c.part.desc.Files[0].Bytes)
 	if frame+1 < uint64(len(c.part.frames)) {
@@ -207,13 +233,13 @@ func (c *partFrameCursor) loadFrame(frame uint64) error {
 				object := remote.frameObject(c.part.frames)
 				result = object.readFrames(c.ctx, c.s3Reads, []uint64{frame})[0]
 				if result.err != nil {
-					return result.err
+					return nil, result.err
 				}
 			} else {
 				var err error
 				c.stored, err = remote.readFrame(c.ctx, frame, begin, end-begin, c.stored)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				result.data = c.stored
 			}
@@ -226,27 +252,25 @@ func (c *partFrameCursor) loadFrame(frame uint64) error {
 	if c.reader == nil {
 		reader, err := newPartFrameReader(input)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		c.reader = reader
 	}
 	if c.part.frameDigests != nil {
 		c.reader.digest = &c.part.frameDigests[frame]
 	}
+	if owned {
+		// Decode directly into the immutable cache entry, leaving cursor
+		// scratch available for reads that do not fit the cache.
+		return c.reader.decodeFrame(make([]byte, 0, int(size)), uint32(size))
+	}
 	if err := c.reader.nextFrame(); err != nil {
-		return err
+		return nil, err
 	}
-	if uint64(len(c.reader.raw)) != min(c.part.desc.DataRawBytes-frame*dataBlockSize, dataBlockSize) {
-		return errCompressedFrame
+	if uint64(len(c.reader.raw)) != size {
+		return nil, errCompressedFrame
 	}
-	c.raw, c.frame = c.reader.raw, frame
-	if cache != nil && cache.fits(int64(len(c.raw))) {
-		// Share an immutable copy. The next frame reuses the decoder scratch.
-		raw := make([]byte, len(c.raw))
-		copy(raw, c.raw)
-		cache.put(key, raw, int64(len(raw)))
-	}
-	return nil
+	return c.reader.raw, nil
 }
 
 func (c *partFrameCursor) close() {

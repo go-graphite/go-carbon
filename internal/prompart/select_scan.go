@@ -26,7 +26,7 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 	var source sourceChunkReader
 	var decoder sampleDecoder
 	consume := func(ordinal int, row run) error {
-		if plan.fastRows {
+		if plan.fastRows || p.frameDigests != nil {
 			payload, err := data.runBytes(row, &scratch)
 			if err != nil {
 				return err
