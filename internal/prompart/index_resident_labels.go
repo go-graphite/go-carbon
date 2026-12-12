@@ -8,13 +8,14 @@ import (
 )
 
 const (
-	mappedLabelRowSlots = 256
-	mappedLabelRowMax   = 1024
+	mappedLabelRowSlots      = 2048
+	smallMappedLabelRowSlots = 256
+	mappedLabelRowMax        = 1024
 	// Charge the slots and a size-class-rounded entry per possible result.
-	mappedLabelRowsBytes = int64(unsafe.Sizeof(mappedLabelRows{})) + mappedLabelRowSlots*(mappedLabelRowMax+32)
+	mappedLabelRowSlotBytes = int64(unsafe.Sizeof(mappedLabelSlot{})) + mappedLabelRowMax + 32
 )
 
-type mappedLabelRows [mappedLabelRowSlots]struct {
+type mappedLabelSlot struct {
 	recent atomic.Uint32
 	labels atomic.Pointer[mappedLabelRow]
 }
@@ -39,6 +40,22 @@ func (r *labelResidency) reserve(bytes int64) bool {
 			return true
 		}
 	}
+}
+
+// Reserve room for a recurring scan of a mapped part. Keep the smaller
+// cache when the rest of the resident index leaves little headroom.
+func (r *labelResidency) reserveMappedLabelRows(rows int) (slots int, bytes int64) {
+	slots = min(rows, mappedLabelRowSlots)
+	bytes = int64(slots) * mappedLabelRowSlotBytes
+	if r.reserve(bytes) {
+		return slots, bytes
+	}
+	slots = min(rows, smallMappedLabelRowSlots)
+	bytes = int64(slots) * mappedLabelRowSlotBytes
+	if r.reserve(bytes) {
+		return slots, bytes
+	}
+	return 0, 0
 }
 
 // The checked source may be a mapping or scratch reused by the next row.
