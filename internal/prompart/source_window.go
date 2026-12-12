@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/go-graphite/go-carbon/prom"
@@ -97,6 +98,22 @@ func (p *sourceChunkPlan) decode(ctx context.Context, source *sourceChunkReader,
 			return nil, err
 		}
 		chunk := run.chunks[entry.ordinal]
+		if entry.packedCount != 0 && chunk.digest == nil && len(deleted) == 0 {
+			source.floats = slices.Grow(source.floats[:0], entry.packedCount)
+			points, ok := decodePackedFloatChunk(entry.payload, source.floats[:entry.packedCount])
+			if ok && points[0].Timestamp == chunk.MinTime && points[len(points)-1].Timestamp == chunk.MaxTime {
+				// The scalar decoder checked timestamp order across frames.
+				start := len(decoder.samples)
+				decoder.samples = slices.Grow(decoder.samples, len(points))
+				decoder.samples = decoder.samples[:start+len(points)]
+				for i, point := range points {
+					decoder.samples[start+i] = sample{Timestamp: point.Timestamp, Value: point.Value}
+				}
+				selected = append(selected, chunk)
+				continue
+			}
+			// Retain the ordinary path's exact error on a malformed chunk.
+		}
 		var points []sample
 		var err error
 		if entry.packedCount != 0 {

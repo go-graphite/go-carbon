@@ -247,86 +247,136 @@ func decodePromPacked(data []byte, count int, dst []Point) ([]Point, error) {
 		d = int64(u)
 		data = data[k:]
 	}
-	var ts, vs [promRunSamples]int64
-	n := max(0, count-2)
-	section := func(packed bool, out []int64) error {
-		var err error
-		if packed {
-			data, err = readPromPackedInts(data, out)
-		} else {
-			_, data, err = readPromIntsInto(data, out)
-		}
-		return err
-	}
-	if err := section(flags&1 != 0, ts[:n]); err != nil {
+	out := resizePromPoints(dst, count)
+	data, err := readPromPackedTimes(data, out, t, d, flags&1 != 0)
+	if err != nil {
 		return nil, err
 	}
-	var v, vd int64
-	out := resizePromPoints(dst, count)
 	if xor {
-		var err error
 		data, err = readPromXORFrames(data, count, out)
 		if err != nil || len(data) != 0 {
 			return nil, errInvalidChunk
 		}
-	} else {
-		v, k = binary.Varint(data)
-		if k <= 0 || v <= -1<<53 || v >= 1<<53 {
-			return nil, errInvalidChunk
-		}
-		data = data[k:]
-		if count > 1 {
-			vd, k = binary.Varint(data)
-			if k <= 0 {
-				return nil, errInvalidChunk
-			}
-			data = data[k:]
-		}
-		if err := section(flags&2 != 0, vs[:n]); err != nil || len(data) != 0 {
-			return nil, errInvalidChunk
-		}
+		return out, nil
 	}
-	var pow float64
-	if !xor {
-		pow = promPow10(int(e))
-	}
-	for i := range out {
-		if i > 1 {
-			d += ts[i-2]
-			if !xor {
-				if vs[i-2] <= -1<<55 || vs[i-2] >= 1<<55 {
-					return nil, errInvalidChunk
-				}
-				if flags&4 != 0 {
-					vd = vs[i-2]
-				} else {
-					vd += vs[i-2]
-				}
-			}
-		}
-		if i > 0 {
-			if d <= 0 || t > math.MaxInt64-d {
-				return nil, errInvalidChunk
-			}
-			t += d
-			if !xor {
-				if vd <= -1<<54 || vd >= 1<<54 {
-					return nil, errInvalidChunk
-				}
-				v += vd
-			}
-		}
-		if !xor {
-			if v <= -1<<53 || v >= 1<<53 {
-				return nil, errInvalidChunk
-			}
-			f := promDecimalValue(v, int(e), pow)
-			if math.IsInf(f, 0) {
-				return nil, errInvalidChunk
-			}
-			out[i].Value = f
-		}
-		out[i].Timestamp = t
+	if err := readPromPackedValues(data, out, int(e), flags); err != nil {
+		return nil, err
 	}
 	return out, nil
+}
+
+// The common scrape cadence is encoded as one run of zero second
+// differences. Prove the final timestamp fits before writing the run.
+func readPromPackedTimes(data []byte, out []Point, t, d int64, packed bool) ([]byte, error) {
+	out[0].Timestamp = t
+	if len(out) == 1 {
+		return data, nil
+	}
+	n := len(out) - 2
+	if n == 0 || !packed && len(data) >= 2 && data[0] == 0 && int(data[1]) == n {
+		if d > (math.MaxInt64-t)/int64(len(out)-1) {
+			return nil, errInvalidChunk
+		}
+		for i := range out[1:] {
+			t += d
+			out[i+1].Timestamp = t
+		}
+		if n != 0 {
+			data = data[2:]
+		}
+		return data, nil
+	}
+	var steps [promRunSamples - 2]int64
+	rest, err := readPromPackedSection(data, steps[:n], packed)
+	if err != nil || t > math.MaxInt64-d {
+		return nil, errInvalidChunk
+	}
+	t += d
+	out[1].Timestamp = t
+	for i, dd := range steps[:n] {
+		d += dd
+		if d <= 0 || t > math.MaxInt64-d {
+			return nil, errInvalidChunk
+		}
+		t += d
+		out[i+2].Timestamp = t
+	}
+	return rest, nil
+}
+
+func readPromPackedValues(data []byte, out []Point, exponent int, flags byte) error {
+	v, k := binary.Varint(data)
+	if k <= 0 || v <= -1<<53 || v >= 1<<53 {
+		return errInvalidChunk
+	}
+	data = data[k:]
+	var vd int64
+	if len(out) > 1 {
+		vd, k = binary.Varint(data)
+		if k <= 0 {
+			return errInvalidChunk
+		}
+		data = data[k:]
+	}
+	var deltas [promRunSamples - 2]int64
+	n := max(0, len(out)-2)
+	rest, err := readPromPackedSection(data, deltas[:n], flags&2 != 0)
+	if err != nil || len(rest) != 0 {
+		return errInvalidChunk
+	}
+	pow := promPow10(exponent)
+	// A validated 53-bit mantissa scaled by 10^292 stays finite.
+	checkInf := exponent > 292
+	f := promDecimalValue(v, exponent, pow)
+	if checkInf && math.IsInf(f, 0) {
+		return errInvalidChunk
+	}
+	out[0].Value = f
+	if len(out) == 1 {
+		return nil
+	}
+	if vd <= -1<<54 || vd >= 1<<54 {
+		return errInvalidChunk
+	}
+	v += vd
+	if v <= -1<<53 || v >= 1<<53 {
+		return errInvalidChunk
+	}
+	f = promDecimalValue(v, exponent, pow)
+	if checkInf && math.IsInf(f, 0) {
+		return errInvalidChunk
+	}
+	out[1].Value = f
+	delta := flags&4 != 0
+	for i, change := range deltas[:n] {
+		if change <= -1<<55 || change >= 1<<55 {
+			return errInvalidChunk
+		}
+		if delta {
+			vd = change
+		} else {
+			vd += change
+		}
+		if vd <= -1<<54 || vd >= 1<<54 {
+			return errInvalidChunk
+		}
+		v += vd
+		if v <= -1<<53 || v >= 1<<53 {
+			return errInvalidChunk
+		}
+		f := promDecimalValue(v, exponent, pow)
+		if checkInf && math.IsInf(f, 0) {
+			return errInvalidChunk
+		}
+		out[i+2].Value = f
+	}
+	return nil
+}
+
+func readPromPackedSection(data []byte, out []int64, packed bool) ([]byte, error) {
+	if packed {
+		return readPromPackedInts(data, out)
+	}
+	_, rest, err := readPromIntsInto(data, out)
+	return rest, err
 }

@@ -1,6 +1,7 @@
 package prompart
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -74,13 +75,14 @@ func (w *partFrameWriter) flush() error {
 }
 
 type partFrameReader struct {
-	r        io.Reader
-	dec      *zstd.Decoder
-	buf, raw []byte
-	at       int
-	onFrame  func(header, payload []byte, rawSize uint32) error
-	header   [8]byte
-	digest   *v2part.Digest
+	r         io.Reader
+	dec       *zstd.Decoder
+	buf, raw  []byte
+	decodePad []byte
+	at        int
+	onFrame   func(header, payload []byte, rawSize uint32) error
+	header    [8]byte
+	digest    *v2part.Digest
 }
 
 func newPartFrameReader(r io.Reader) (*partFrameReader, error) {
@@ -140,7 +142,10 @@ func (r *partFrameReader) decodeFrame(dst []byte, expectedSize uint32) ([]byte, 
 	if _, err := io.ReadFull(r.r, r.buf[:n]); err != nil {
 		return nil, io.ErrUnexpectedEOF
 	}
-	return r.decodePayload(r.header[:], r.buf[:n], dst, size)
+	if _, err := r.decodePayload(r.header[:], r.buf[:n], dst[:0:size], size); err != nil {
+		return nil, err
+	}
+	return dst[:size], nil
 }
 
 // For verified local frames the scan has already pinned the complete frame
@@ -158,7 +163,17 @@ func (r *partFrameReader) decodeVerifiedLocalFrame(data io.ReaderAt, begin, end 
 	if err != nil || stored != uint32(len(payload)) || declared != size {
 		return nil, errCompressedFrame
 	}
-	return r.decodePayload(header, payload, make([]byte, 0, size), size)
+	// As in the wide reader, leave room for Zstandard's fast copy loop.
+	// Retain the padding only on the decoder; the cache owns an exact frame.
+	const padding = 16
+	if r.decodePad == nil {
+		r.decodePad = make([]byte, dataBlockSize+padding)
+	}
+	raw, err := r.decodePayload(header, payload, r.decodePad[:0:size+padding], size)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(raw)[:size:size], nil
 }
 
 func (r *partFrameReader) decodePayload(header, payload, dst []byte, size uint32) ([]byte, error) {
@@ -169,7 +184,7 @@ func (r *partFrameReader) decodePayload(header, payload, dst []byte, size uint32
 	if err := frame.Decode(payload); err != nil || frame.Skippable || !frame.HasCheckSum {
 		return nil, errCompressedFrame
 	}
-	raw, err := r.dec.DecodeAll(payload, dst[:0:size])
+	raw, err := r.dec.DecodeAll(payload, dst)
 	if err != nil || len(raw) != int(size) {
 		return nil, errCompressedFrame
 	}
@@ -178,5 +193,5 @@ func (r *partFrameReader) decodePayload(header, payload, dst []byte, size uint32
 			return nil, err
 		}
 	}
-	return dst[:size], nil
+	return raw, nil
 }

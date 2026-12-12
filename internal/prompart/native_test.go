@@ -232,3 +232,53 @@ func TestNativeRunRejectsMalformedFrames(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifiedLocalFrameOwnsDecodedBytes(t *testing.T) {
+	var encoded bytes.Buffer
+	w, err := newPartFrameWriter(&encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.enc.Close()
+	full := bytes.Repeat([]byte{1, 2, 3, 4}, dataBlockSize/4)
+	tail := bytes.Repeat([]byte{4, 3, 2, 1}, 19)
+	for _, raw := range [][]byte{full, tail} {
+		if _, err := w.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.flush(); err != nil {
+		t.Fatal(err)
+	}
+	data := encoded.Bytes()
+	firstEnd := 8 + int(binary.LittleEndian.Uint32(data))
+	r, err := newPartFrameReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.dec.Close()
+	input := bytes.NewReader(data)
+	fullDigest := sha256.Sum256(data[8:firstEnd])
+	r.digest = &fullDigest
+	a, err := r.decodeVerifiedLocalFrame(input, 0, int64(firstEnd), uint32(len(full)))
+	if err != nil || len(a) != cap(a) {
+		t.Fatalf("full frame: length=%d capacity=%d error=%v", len(a), cap(a), err)
+	}
+	tailDigest := sha256.Sum256(data[firstEnd+8:])
+	r.digest = &tailDigest
+	b, err := r.decodeVerifiedLocalFrame(input, int64(firstEnd), int64(len(data)), uint32(len(tail)))
+	if err != nil || len(b) != cap(b) || !bytes.Equal(b, tail) || !bytes.Equal(a, full) {
+		t.Fatalf("second decode changed cache-owned bytes, error %v", err)
+	}
+
+	// Reuse the same decoder after a partial frame on the uncached path.
+	r.digest = nil
+	r.r = bytes.NewReader(data[firstEnd:])
+	if err := r.nextFrame(); err != nil || !bytes.Equal(r.raw, tail) {
+		t.Fatalf("uncached tail: %v", err)
+	}
+	r.r = bytes.NewReader(data[:firstEnd])
+	if err := r.nextFrame(); err != nil || !bytes.Equal(r.raw, a) {
+		t.Fatalf("uncached full frame: %v", err)
+	}
+}
