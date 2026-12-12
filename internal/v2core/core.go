@@ -19,12 +19,13 @@ import (
 )
 
 const (
-	firstOwner            = "owner-000"
-	stagePrefix           = ".owner-stage-"
-	catalogVersion        = 1
-	packedCatalogVersion  = 2
-	pendingCatalogVersion = 3
-	maxParts              = 1 << 20
+	firstOwner                = "owner-000"
+	stagePrefix               = ".owner-stage-"
+	catalogVersion            = 1
+	packedCatalogVersion      = 2
+	pendingCatalogVersion     = 3
+	maintenanceCatalogVersion = 4
+	maxParts                  = 1 << 20
 )
 
 // Keep the predecessor's digest-keyed descriptor bindings. Its frontier and
@@ -134,8 +135,14 @@ func (e *Engine) loadOwner(ctx context.Context, root *os.Root, name string) (err
 			}
 		case c.Packed != nil && len(c.Names) == 0 &&
 			(c.Version == packedCatalogVersion && len(c.Pending) == 0 ||
-				c.Version == pendingCatalogVersion && len(c.Pending) > 0 && len(c.Pending) <= maxL0Segments):
+				c.Version == pendingCatalogVersion && len(c.Pending) > 0 && len(c.Pending) <= maxL0Segments ||
+				c.Version == maintenanceCatalogVersion && len(c.Pending) <= maxL0Segments):
 			e.catalogOwner, e.meta = name, c
+			if c.Version == maintenanceCatalogVersion {
+				if err := e.loadRetirement(db); err != nil {
+					return err
+				}
+			}
 			e.packed, err = readPackedCatalog(ctx, db, *c.Packed)
 			if err != nil {
 				return err
@@ -188,6 +195,7 @@ func (e *Engine) loadOwner(ctx context.Context, root *os.Root, name string) (err
 			return fmt.Errorf("pin %s: %w", filename, err)
 		}
 		e.byScope[d.Scope] = len(e.parts)
+		e.files[filename] = struct{}{}
 		e.parts = append(e.parts, part{
 			info: PartInfo{Name: filename, Encoding: d.Encoding, Source: d.Source, Descriptor: descriptor, Header: pin.Header()},
 			raw:  bytes.Clone(raw),

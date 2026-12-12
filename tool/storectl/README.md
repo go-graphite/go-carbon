@@ -1422,16 +1422,49 @@ expanded view. An empty batch leaves the owner as it was.
 The catalog commits a segment only after its file and directory are synced.
 Reopen ignores unpublished segments and checks the length, digest, and
 checksum of every committed segment. Retry the same batch after a failure.
-If the catalog already references it, replay returns the existing totals.
+If the catalog already references it or maintenance has folded it in,
+replay returns the existing totals.
 A saved snapshot includes exactly the segments committed when it was opened.
 
 Scans emit each key once within its committed part scope. A sealed SST value
-has priority. Among pending versions, the greatest timestamp wins, then a
+from the original archive has priority. Among replayed versions, including
+rows already folded into a sealed part, the greatest timestamp wins, then a
 correction wins over a baseline, then the greatest order wins. Equal ranks
 keep the first admitted value. Scans include policy envelopes by default.
 Inventory continues to report the verified physical SSTs. Older readers
 refuse a catalog with committed L0. Keep a pre-replay snapshot when an older
 reader needs access.
+
+### Compact an offline packed owner
+
+```sh
+storectl native maintain -root ./resumed -retain-retired 10m -max-part-bytes 536870912
+storectl inventory parts -native-root ./resumed
+```
+
+With the native owner offline, maintenance folds committed replay segments
+into the corresponding sealed SSTs. The default processes every scope with
+pending rows, committing each scope separately. Supply all four of
+`-group`, `-vshard`, `-partition`, and `-part` to process just one
+inventory scope. The partition is the UTC month start in Unix seconds and
+the part ID is the hexadecimal inventory ID. A segment that spans scopes
+stays live until all of those scopes have been compacted.
+
+Maintenance syncs the replacement SST before atomically committing its
+descriptor, the replay progress, and the retirement bindings. Retry the same
+command after interruption. Already compacted scopes need no work. The
+replacement file must fit both the configured per-part budget and a quarter
+of available filesystem space. An oversized scope retains its committed
+inventory and pending rows. Earlier scope commits remain valid.
+
+Retirement waits for both the recorded grace period and release of any
+snapshot that references the file. The default grace period is one minute.
+A later maintenance invocation sweeps eligible files even with no pending
+rows. Use `-retain-retired 0` to make replacements eligible as soon as the
+last reference releases them. This option sets deadlines for new retirements.
+Maintenance preserves logical archive rows and policies. A catalog that has
+undergone maintenance requires a reader that supports its new version.
+
 
 ### JSON version 1
 

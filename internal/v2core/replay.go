@@ -32,14 +32,8 @@ func replay(ctx context.Context, path string, rows iter.Seq2[v2part.Row, error],
 		return L0Stats{}, err
 	}
 	defer func() { err = errors.Join(err, e.Close()) }()
-	if e.catalogOwner != firstOwner {
-		return L0Stats{}, errors.New("native replay requires a bootstrapped packed owner")
-	}
-	if info, err := e.root.Lstat("restart.lock"); err != nil || !info.Mode().IsRegular() {
-		return L0Stats{}, errors.Join(errors.New("native replay requires a committed owner lock"), err)
-	}
-	if _, err := e.root.Lstat("restart.json"); !errors.Is(err, os.ErrNotExist) {
-		return L0Stats{}, errors.Join(errors.New("native replay requires an offline owner root"), err)
+	if err := e.checkOfflineWriter(); err != nil {
+		return L0Stats{}, err
 	}
 	runs, count, err := e.replayRuns(ctx, rows)
 	if err != nil {
@@ -53,6 +47,9 @@ func replay(ctx context.Context, path string, rows iter.Seq2[v2part.Row, error],
 		return L0Stats{}, err
 	}
 	segment := l0Segment{Digest: l0Digest(image), Bytes: int64(len(image)), Rows: count, image: image}
+	if _, seen := e.applied[segment.Digest]; seen {
+		return e.l0Stats, nil
+	}
 	for _, s := range e.meta.Pending {
 		if s.Digest == segment.Digest {
 			return e.l0Stats, nil
@@ -69,7 +66,7 @@ func replay(ctx context.Context, path string, rows iter.Seq2[v2part.Row, error],
 	if err != nil {
 		return L0Stats{}, err
 	}
-	if err := cleanL0(e.root, dir, e.meta.Pending); err != nil {
+	if err := cleanL0(e.root, dir, e.meta.Pending, e.retired); err != nil {
 		return L0Stats{}, err
 	}
 	var fs l0FS = ownerL0FS{e.root}
@@ -82,12 +79,27 @@ func replay(ctx context.Context, path string, rows iter.Seq2[v2part.Row, error],
 	if err := ctx.Err(); err != nil {
 		return L0Stats{}, err
 	}
-	e.meta.Version = pendingCatalogVersion
+	if e.meta.Version < pendingCatalogVersion {
+		e.meta.Version = pendingCatalogVersion
+	}
 	e.meta.Pending = append(e.meta.Pending, segment)
 	if err := commitL0(filepath.Join(e.path, e.catalogOwner), e.meta, observe); err != nil {
 		return L0Stats{}, err
 	}
 	return stats, nil
+}
+
+func (e *Engine) checkOfflineWriter() error {
+	if e.catalogOwner != firstOwner {
+		return errors.New("native writes require a bootstrapped packed owner")
+	}
+	if info, err := e.root.Lstat("restart.lock"); err != nil || !info.Mode().IsRegular() {
+		return errors.Join(errors.New("native writes require a committed owner lock"), err)
+	}
+	if _, err := e.root.Lstat("restart.json"); !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(errors.New("native writes require an offline owner root"), err)
+	}
+	return nil
 }
 
 func commitL0(path string, meta catalog, observe func(l0Step)) (err error) {

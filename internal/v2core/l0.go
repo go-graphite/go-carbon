@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 const (
@@ -28,7 +30,9 @@ type l0Segment struct {
 	Digest string
 	Bytes  int64
 	Rows   int
+	Folded []int `json:",omitempty"` // segment-local scope ordinals
 	image  []byte
+	scopes []v2part.Scope
 }
 
 // L0Stats describes committed L0 files before duplicate resolution.
@@ -91,10 +95,19 @@ func (e *Engine) loadL0(ctx context.Context, root *os.Root, owner string) error 
 		if int64(len(image)) != s.Bytes || l0Digest(image) != s.Digest {
 			return fmt.Errorf("segment %s: %w", s.Digest, errL0Corrupt)
 		}
-		if err := e.decodeL0(ctx, image, s.Rows); err != nil {
+		if len(s.Folded) > s.Rows || len(s.Folded) > 0 && e.meta.Version != maintenanceCatalogVersion {
+			return errL0Corrupt
+		}
+		for j, ordinal := range s.Folded {
+			if ordinal < 0 || j > 0 && ordinal <= s.Folded[j-1] {
+				return errL0Corrupt
+			}
+		}
+		if err := e.decodeL0(ctx, image, s); err != nil {
 			return fmt.Errorf("segment %s: %w", s.Digest, err)
 		}
 		s.image = image
+		e.files[filepath.Join(dir, s.Digest+".run")] = struct{}{}
 	}
 	return nil
 }
@@ -164,7 +177,7 @@ func syncL0Dir(fs l0FS, dir string) error {
 
 // Discard only staging files and complete-but-unpublished segments. In case
 // of an ambiguous previous commit, the reopened catalog decides what to keep.
-func cleanL0(root *os.Root, dir string, live []l0Segment) (err error) {
+func cleanL0(root *os.Root, dir string, live []l0Segment, retired map[retiredFile]int64) (err error) {
 	files, err := root.Open(dir)
 	if err != nil {
 		return err
@@ -173,6 +186,11 @@ func cleanL0(root *os.Root, dir string, live []l0Segment) (err error) {
 	keep := make(map[string]bool, len(live))
 	for _, s := range live {
 		keep[s.Digest+".run"] = true
+	}
+	for file := range retired {
+		if file.kind == retiredSegment {
+			keep[file.digest+".run"] = true
+		}
 	}
 	for {
 		entries, err := files.ReadDir(32)

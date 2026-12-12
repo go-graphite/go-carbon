@@ -27,14 +27,24 @@ type PartInfo struct {
 type Snapshot struct {
 	mu    sync.RWMutex
 	owner *Engine
+	view  *ownerView
 }
 
 func (s *Snapshot) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.owner != nil {
-		s.owner.readers.Done()
-		s.owner = nil
+		e := s.owner
+		if e.maintenance {
+			e.mu.Lock()
+			e.snapshots[s.view]--
+			if e.snapshots[s.view] == 0 {
+				delete(e.snapshots, s.view)
+			}
+			e.mu.Unlock()
+		}
+		e.readers.Done()
+		s.owner, s.view = nil, nil
 	}
 	return nil
 }
@@ -45,8 +55,8 @@ func (s *Snapshot) Parts() ([]PartInfo, error) {
 	if s.owner == nil {
 		return nil, os.ErrClosed
 	}
-	out := make([]PartInfo, len(s.owner.parts))
-	for i, p := range s.owner.parts {
+	out := make([]PartInfo, len(s.view.parts))
+	for i, p := range s.view.parts {
 		out[i] = p.info
 	}
 	return out, nil
@@ -59,11 +69,11 @@ func (s *Snapshot) Lookup(scope v2part.Scope) (PartInfo, bool, error) {
 	if s.owner == nil {
 		return PartInfo{}, false, os.ErrClosed
 	}
-	i, ok := s.owner.byScope[scope]
+	i, ok := s.view.byScope[scope]
 	if !ok {
 		return PartInfo{}, false, nil
 	}
-	return s.owner.parts[i].info, true, nil
+	return s.view.parts[i].info, true, nil
 }
 
 // LookupName resolves a converter dictionary binding admitted at bootstrap.
@@ -73,14 +83,14 @@ func (s *Snapshot) LookupName(group v2part.Group, shard uint16, id uint32) (stri
 	if s.owner == nil {
 		return "", false, os.ErrClosed
 	}
-	if c := s.owner.packed; c != nil {
+	if c := s.view.packed; c != nil {
 		p, ok := c.byID[packID(packedGroup, shard, id)]
 		if group != c.header.Group || !ok {
 			return "", false, nil
 		}
 		return p.Name, true, nil
 	}
-	name, ok := s.owner.names[nameID{Group: group, Shard: shard, ID: id}]
+	name, ok := s.view.names[nameID{Group: group, Shard: shard, ID: id}]
 	return name, ok, nil
 }
 
@@ -91,7 +101,7 @@ func (s *Snapshot) PackedID(group v2part.Group, name string) (uint64, bool, erro
 	if s.owner == nil {
 		return 0, false, os.ErrClosed
 	}
-	c := s.owner.packed
+	c := s.view.packed
 	if c == nil || group != c.header.Group {
 		return 0, false, nil
 	}
@@ -106,10 +116,10 @@ func (s *Snapshot) LookupApplicationPolicy(id uint64) (ApplicationPolicy, bool, 
 	if s.owner == nil {
 		return ApplicationPolicy{}, false, os.ErrClosed
 	}
-	if s.owner.packed == nil {
+	if s.view.packed == nil {
 		return ApplicationPolicy{}, false, nil
 	}
-	p, ok := s.owner.packed.byID[id]
+	p, ok := s.view.packed.byID[id]
 	return p, ok, nil
 }
 
@@ -120,7 +130,7 @@ func (s *Snapshot) L0() (L0Stats, error) {
 	if s.owner == nil {
 		return L0Stats{}, os.ErrClosed
 	}
-	return s.owner.l0Stats, nil
+	return s.view.l0Stats, nil
 }
 
 // Scan visits the merged logical rows of a committed scope in part key order.
@@ -131,17 +141,19 @@ func (s *Snapshot) Scan(ctx context.Context, scope v2part.Scope, visit func(v2pa
 	if s.owner == nil {
 		return os.ErrClosed
 	}
-	i, ok := s.owner.byScope[scope]
+	i, ok := s.view.byScope[scope]
 	if !ok {
 		return os.ErrNotExist
 	}
 	if visit == nil {
 		return errors.New("part scan requires a row visitor")
 	}
-	if s.owner.packed != nil {
-		visit = s.owner.packed.namedRows(visit)
+	if s.view.packed != nil {
+		visit = s.view.packed.namedRows(visit)
 	}
-	return mergeArchive(ctx, s.owner.parts[i].pin, s.owner.pending[scope], visit)
+	return mergeArchive(ctx, s.view.parts[i].pin, s.view.pending[scope], func(row v2part.ArchiveRow) error {
+		return visit(row.Row)
+	})
 }
 
 // Save creates an independently reopenable owner from the pinned snapshot.
@@ -159,8 +171,8 @@ func (s *Snapshot) Save(ctx context.Context, dest string) error {
 	if containsPath(s.owner.path, dest) || containsPath(dest, s.owner.path) {
 		return errors.New("snapshot and source owner must be disjoint")
 	}
-	names := make([]nameBinding, 0, len(s.owner.names))
-	for id, name := range s.owner.names {
+	names := make([]nameBinding, 0, len(s.view.names))
+	for id, name := range s.view.names {
 		names = append(names, nameBinding{nameID: id, Name: name})
 	}
 	slices.SortFunc(names, func(a, b nameBinding) int {
@@ -172,5 +184,5 @@ func (s *Snapshot) Save(ctx context.Context, dest string) error {
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
-	return publish(ctx, dest, s.owner.parts, names, s.owner.packed, s.owner.meta.Pending, nil)
+	return publish(ctx, dest, s.view.parts, names, s.view.packed, s.view, nil)
 }

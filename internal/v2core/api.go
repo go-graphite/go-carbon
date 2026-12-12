@@ -20,11 +20,30 @@ var ErrNoCatalog = errors.New("no committed native catalog")
 // Engine holds the offline owner lock and the verified part descriptors.
 // Use Snapshot to read the catalog and its rows.
 type Engine struct {
-	path    string
-	root    *os.Root
-	lock    *os.File
+	path string
+	root *os.Root
+	lock *os.File
+	*ownerView
+
+	// An offline process holds the root lock for its lifetime. Maintenance
+	// can publish a successor while this process still has snapshot readers.
+	mu             sync.Mutex
+	closing        bool
+	readers        sync.WaitGroup
+	snapshots      map[*ownerView]int
+	obsolete       map[*v2part.PinnedPart]string
+	retired        map[retiredFile]int64
+	maintenance    bool
+	reopenRequired bool
+	closeOnce      sync.Once
+	closeErr       error
+}
+
+// All fields are immutable after a view is published to a snapshot.
+type ownerView struct {
 	parts   []part
 	byScope map[v2part.Scope]int
+	files   map[string]struct{}
 	names   map[nameID]string
 	packed  *packedCatalog
 
@@ -32,12 +51,7 @@ type Engine struct {
 	meta         catalog
 	pending      pendingView
 	l0Stats      L0Stats
-
-	mu        sync.Mutex
-	closing   bool
-	readers   sync.WaitGroup
-	closeOnce sync.Once
-	closeErr  error
+	applied      map[string]struct{}
 }
 
 // OpenReadOnly opens a committed native root without creating, repairing or
@@ -65,7 +79,9 @@ func OpenReadOnly(ctx context.Context, path string) (_ *Engine, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("lock native owner: %w", errors.Join(err, root.Close()))
 	}
-	e := &Engine{path: path, root: root, lock: lock, byScope: make(map[v2part.Scope]int), names: make(map[nameID]string)}
+	e := &Engine{path: path, root: root, lock: lock, ownerView: &ownerView{
+		byScope: make(map[v2part.Scope]int), files: make(map[string]struct{}), names: make(map[nameID]string),
+	}}
 	if err := e.load(ctx, root); err != nil {
 		return nil, errors.Join(err, e.Close())
 	}
@@ -79,8 +95,14 @@ func (e *Engine) Snapshot() (*Snapshot, error) {
 	if e.closing {
 		return nil, os.ErrClosed
 	}
+	if e.reopenRequired {
+		return nil, errReopenMaintenance
+	}
 	e.readers.Add(1)
-	return &Snapshot{owner: e}, nil
+	if e.maintenance {
+		e.snapshots[e.ownerView]++
+	}
+	return &Snapshot{owner: e, view: e.ownerView}, nil
 }
 
 // Close prevents new snapshots and waits for existing readers before releasing
@@ -93,6 +115,9 @@ func (e *Engine) Close() error {
 		e.readers.Wait()
 		for _, p := range e.parts {
 			e.closeErr = errors.Join(e.closeErr, p.pin.Close())
+		}
+		for pin := range e.obsolete {
+			e.closeErr = errors.Join(e.closeErr, pin.Close())
 		}
 		e.closeErr = errors.Join(e.closeErr, e.root.Close(), e.lock.Close())
 	})

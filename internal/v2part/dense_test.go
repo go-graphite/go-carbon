@@ -209,3 +209,27 @@ func TestDenseStoredVersions(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", live, want)
 	}
 }
+
+func TestDenseReplayMarker(t *testing.T) {
+	rows := []denseRecord{
+		{Slot: 11, Time: 120, Order: 4, Replayed: true, Correction: true, Bits: 0x7ff8000000000042},
+		{Slot: 12, Time: 180, Order: 5, Bits: 1 << 63},
+		{Slot: 13, Time: 240, Order: 6, Replayed: true},
+	}
+	wire := appendDenseRun(nil, rows, nil)
+	got, err := decodeDenseRun(nil, 0, rows[0].Slot, wire)
+	if err != nil || !slices.Equal(got, rows) {
+		t.Fatalf("dense replay rows = %+v, %v", got, err)
+	}
+	const positions = 3
+	// Aligned timestamps, three single-byte slots and orders, one
+	// correction byte. The replay bitmap is the next byte.
+	flag := 6 + 1 + positions + 2 + positions + 1
+	for _, mutation := range []byte{0, 0xff} {
+		corrupt := bytes.Clone(wire)
+		corrupt[flag] = mutation
+		if _, err := decodeDenseRun(nil, 0, rows[0].Slot, corrupt); err == nil {
+			t.Fatalf("accepted noncanonical replay bitmap %#x", mutation)
+		}
+	}
+}

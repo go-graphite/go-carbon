@@ -22,10 +22,10 @@ const (
 )
 
 type denseRecord struct {
-	Slot, Time        int64
-	Bits, Order, Upto uint64
-	Kind              byte
-	Correction        bool
+	Slot, Time           int64
+	Bits, Order, Upto    uint64
+	Kind                 byte
+	Correction, Replayed bool
 }
 
 func decodeSingleton(slot int64, b []byte) (denseRecord, error) {
@@ -51,7 +51,15 @@ func appendDenseRun(out []byte, records []denseRecord, table *[]uint64) []byte {
 	if step != 0 {
 		mode |= denseAligned
 	}
-	out = append(out, mode)
+	var replayed bool
+	for _, r := range records {
+		replayed = replayed || r.Replayed
+	}
+	if replayed {
+		out = append(out, mode|denseExtended, extReplayed)
+	} else {
+		out = append(out, mode)
+	}
 	out = binary.AppendUvarint(out, uint64(len(records)))
 	var slot int64
 	for _, r := range records {
@@ -79,6 +87,15 @@ func appendDenseRun(out []byte, records []denseRecord, table *[]uint64) []byte {
 	for i, r := range records {
 		if r.Correction {
 			out[at+i/8] |= 1 << uint(i%8)
+		}
+	}
+	if replayed {
+		at := len(out)
+		out = append(out, make([]byte, (len(records)+7)/8)...)
+		for i, r := range records {
+			if r.Replayed {
+				out[at+i/8] |= 1 << uint(i%8)
+			}
 		}
 	}
 	return appendValues(out, records, table)
@@ -115,7 +132,8 @@ func liveDenseSlots(rs []denseRecord) []denseRecord {
 const (
 	extKinds        = 1 << 0
 	extOrderMaximum = 1 << 1
-	extKnown        = extKinds | extOrderMaximum
+	extReplayed     = 1 << 2
+	extKnown        = extKinds | extOrderMaximum | extReplayed
 )
 
 const (
@@ -327,13 +345,16 @@ func decodeDenseRun(dst []denseRecord, archive uint32, firstSlot int64, data []b
 	if mode&^denseModes != 0 || mode&(denseInteger|denseTagged) == denseInteger|denseTagged || mode&(denseModeOrderDoD|denseModeOrderLinear) == denseModeOrderDoD|denseModeOrderLinear {
 		return nil, bad
 	}
-	aligned, kinds, summary, p := mode&denseAligned != 0, false, false, data[5:]
+	aligned, kinds, summary, replayed, p := mode&denseAligned != 0, false, false, false, data[5:]
 	if mode&denseExtended != 0 {
 		ext := p[0]
 		if ext == 0 || ext&^extKnown != 0 || ext&extKinds != 0 && (aligned || ext&extOrderMaximum != 0) || ext&extOrderMaximum != 0 && mode&(denseModeOrderDoD|denseModeOrderLinear) != 0 {
 			return nil, bad
 		}
-		kinds, summary, p = ext&extKinds != 0, ext&extOrderMaximum != 0, p[1:]
+		kinds, summary, replayed, p = ext&extKinds != 0, ext&extOrderMaximum != 0, ext&extReplayed != 0, p[1:]
+		if replayed && (kinds || summary) {
+			return nil, bad
+		}
 	}
 	take := func() (uint64, bool) {
 		v, n := binary.Uvarint(p)
@@ -472,6 +493,23 @@ func decodeDenseRun(dst []denseRecord, archive uint32, firstSlot int64, data []b
 	} else {
 		for i := range rs {
 			rs[i].Correction = flags[i/8]&(1<<uint(i%8)) != 0
+		}
+	}
+	if replayed {
+		if len(p) < nflags {
+			return nil, bad
+		}
+		flags, p = p[:nflags], p[nflags:]
+		if n := uint(len(rs) % 8); n != 0 && flags[len(flags)-1]>>n != 0 {
+			return nil, bad
+		}
+		var found bool
+		for i := range rs {
+			rs[i].Replayed = flags[i/8]&(1<<uint(i%8)) != 0
+			found = found || rs[i].Replayed
+		}
+		if !found {
+			return nil, bad
 		}
 	}
 	if kinds {
