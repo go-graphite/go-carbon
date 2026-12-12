@@ -31,6 +31,10 @@ func (r *labelResidency) load(ctx context.Context, m *mappedIndex, file *os.File
 		return err
 	}
 	m.symbolEnds, m.symbols = data[:ends:ends], data[ends:]
+	if cacheMappedLabelRows && r.reserve(mappedLabelRowsBytes) {
+		m.rowLabels = new(mappedLabelRows)
+		charge += mappedLabelRowsBytes
+	}
 	m.releaseLabels = func() error {
 		err := unix.Munmap(data)
 		r.used.Add(-charge)

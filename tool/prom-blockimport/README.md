@@ -257,10 +257,11 @@ prom-label-resident-bytes = 134217728
 - `prom-row-read-bytes` caps how many bytes of mapped run records each part
   may inspect for cold pages per scan. On Linux, consecutive cold pages can
   be warmed with a positional read through the verified image descriptor.
-- `prom-label-resident-bytes` caps the total page-rounded bytes of anonymous
-  read-only copies of verified symbol text and offsets. On Linux and Darwin,
-  each mapping uses its copied symbols when the sections fit in the
-  remaining budget. The reader releases those copies with its mappings.
+- `prom-label-resident-bytes` caps the total bytes reserved for read-only
+  copies of verified symbol text and offsets, rounded up to pages. On Linux
+  and Darwin, the default label representation can use the same budget for
+  up to 256 recently reused, decoded label sets per resident image. The
+  reader releases the reservations with their mappings.
 
 A positive row-read or label-residency budget also enables reuse of scratch
 for sparse label tuples and sample runs. Unset settings have a zero budget.

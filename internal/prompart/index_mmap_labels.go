@@ -46,6 +46,26 @@ func (m *mappedIndex) validateSymbols(ctx context.Context) error {
 }
 
 func (m *mappedIndex) labelsAt(row int, builder *labels.ScratchBuilder) labels.Labels {
+	if m.rowLabels == nil {
+		return m.materializeLabels(row, builder)
+	}
+	slot := &m.rowLabels[(row^(row>>6))%len(m.rowLabels)]
+	entry := slot.labels.Load()
+	if entry != nil && entry.row == row {
+		return entry.labels
+	}
+	result := m.materializeLabels(row, builder)
+	// Admit a repeated row without displacing a hot entry on a single scan.
+	id := uint32(row) + 1
+	if slot.recent.Load() == id && result.ByteSize() <= mappedLabelRowMax {
+		slot.labels.CompareAndSwap(entry, &mappedLabelRow{row: row, labels: result})
+	} else {
+		slot.recent.Store(id)
+	}
+	return result
+}
+
+func (m *mappedIndex) materializeLabels(row int, builder *labels.ScratchBuilder) labels.Labels {
 	return handoffLabels(builder, func(builder *labels.ScratchBuilder) {
 		for b := m.tuple(row); len(b) != 0; b = b[m.tuplePairBytes:] {
 			builder.Add(m.symbol(m.tupleNameID(b)), m.symbol(m.tupleValueID(b)))
