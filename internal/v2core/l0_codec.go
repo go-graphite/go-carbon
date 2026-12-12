@@ -7,9 +7,11 @@ import (
 	"errors"
 	"hash/crc32"
 	"math"
+	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/partsformat"
 	"github.com/go-graphite/go-carbon/internal/partsrun"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 const l0Magic = "GCL0\x01"
@@ -92,7 +94,8 @@ func (d *l0Decoder) signed() int64 {
 	return v
 }
 
-func (e *Engine) decodeL0(ctx context.Context, image []byte, expected int) error {
+func (e *Engine) decodeL0(ctx context.Context, image []byte, segment *l0Segment) error {
+	expected := segment.Rows
 	prefix := l0Magic + e.packed.header.DictionarySHA256
 	if len(image) < len(prefix)+4 || !bytes.HasPrefix(image, []byte(prefix)) {
 		return errL0Corrupt
@@ -108,6 +111,7 @@ func (e *Engine) decodeL0(ctx context.Context, image []byte, expected int) error
 	}
 	var last pendingRunKey
 	var work partsrun.Workspace
+	ordinals := make(map[v2part.Scope]int)
 	for i := uint64(0); i < n; i++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -135,6 +139,13 @@ func (e *Engine) decodeL0(ctx context.Context, image []byte, expected int) error
 		if err != nil {
 			return err
 		}
+		ordinal, exists := ordinals[scope]
+		if !exists {
+			ordinal = len(segment.scopes)
+			ordinals[scope] = ordinal
+			segment.scopes = append(segment.scopes, scope)
+		}
+		_, folded := slices.BinarySearch(segment.Folded, ordinal)
 		var lastSlot uint32
 		if err := partsrun.VisitWithWorkspace(payload, h.Count, func(sample partsrun.Sample) error {
 			if err := ctx.Err(); err != nil {
@@ -149,12 +160,16 @@ func (e *Engine) decodeL0(ctx context.Context, image []byte, expected int) error
 			if err := validatePendingSample(k.partition, policy, p); err != nil {
 				return err
 			}
+			if folded {
+				return nil
+			}
 			return e.pending.add(scope, k, p)
 		}, &work); err != nil {
 			return errors.Join(errL0Corrupt, err)
 		}
 	}
-	if d.bad || len(d.data) != 0 || expected != 0 {
+	if d.bad || len(d.data) != 0 || expected != 0 || len(segment.Folded) >= len(segment.scopes) ||
+		len(segment.Folded) > 0 && segment.Folded[len(segment.Folded)-1] >= len(segment.scopes) {
 		return errL0Corrupt
 	}
 	return nil

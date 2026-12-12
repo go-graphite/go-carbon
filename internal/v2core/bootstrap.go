@@ -251,7 +251,7 @@ const (
 	ownerSynced
 )
 
-func publish(ctx context.Context, dest string, parts []part, names []nameBinding, packed *packedCatalog, pending []l0Segment, observe func(publishStep)) (err error) {
+func publish(ctx context.Context, dest string, parts []part, names []nameBinding, packed *packedCatalog, view *ownerView, observe func(publishStep)) (err error) {
 	if len(parts) == 0 {
 		return ErrNoCatalog
 	}
@@ -292,12 +292,12 @@ func publish(ctx context.Context, dest string, parts []part, names []nameBinding
 	if err := syncDirectory(partDir); err != nil {
 		return err
 	}
-	if len(pending) > 0 {
-		if err := copyL0(ctx, stage, pending); err != nil {
+	if view != nil && len(view.meta.Pending) > 0 {
+		if err := copyL0(ctx, stage, view.meta.Pending); err != nil {
 			return err
 		}
 	}
-	if err := writeCatalog(stage, parts, names, packed, pending, observe); err != nil {
+	if err := writeCatalog(stage, parts, names, packed, view, observe); err != nil {
 		return err
 	}
 	if err := syncDirectory(stage); err != nil {
@@ -361,7 +361,7 @@ func copyPart(ctx context.Context, dir string, p part) error {
 	return errors.Join(err, f.Close())
 }
 
-func writeCatalog(dir string, parts []part, names []nameBinding, packed *packedCatalog, pending []l0Segment, observe func(publishStep)) (err error) {
+func writeCatalog(dir string, parts []part, names []nameBinding, packed *packedCatalog, view *ownerView, observe func(publishStep)) (err error) {
 	db, err := pebble.Open(dir, &pebble.Options{MemTableSize: 1 << 20, ErrorIfExists: true})
 	if err != nil {
 		return err
@@ -376,8 +376,13 @@ func writeCatalog(dir string, parts []part, names []nameBinding, packed *packedC
 			return err
 		}
 	}
-	if len(pending) > 0 {
-		c.Version, c.Pending = pendingCatalogVersion, pending
+	if view != nil && view.meta.Version >= pendingCatalogVersion {
+		c.Version, c.Pending = view.meta.Version, view.meta.Pending
+		for digest := range view.applied {
+			if err := (retiredFile{retiredSegment, digest}).record(batch, 0); err != nil {
+				return err
+			}
+		}
 	}
 	meta, err := json.Marshal(c)
 	if err != nil {

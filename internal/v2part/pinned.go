@@ -64,8 +64,17 @@ func (p *PinnedPart) Scan(ctx context.Context, visit func(Row) error) error {
 	if visit == nil {
 		return errors.New("part scan requires a row visitor")
 	}
+	return p.ScanArchive(ctx, func(row ArchiveRow) error { return visit(row.Row) })
+}
+
+// ScanArchive exposes the replay marker when merging with another L0 view.
+// Callback bytes are valid only until the callback returns.
+func (p *PinnedPart) ScanArchive(ctx context.Context, visit func(ArchiveRow) error) error {
+	if visit == nil {
+		return errors.New("part scan requires a row visitor")
+	}
 	mode := ReadPortable
-	decode := func(_ Key, row Row) error { return visit(row) }
+	decode := func(_ Key, row Row) error { return visit(ArchiveRow{Row: row}) }
 	if p.desc.Encoding == DenseEncoding {
 		mode = ReadAuto
 		decode = denseVisitor(ctx, visit)

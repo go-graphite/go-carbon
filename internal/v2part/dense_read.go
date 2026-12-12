@@ -28,26 +28,26 @@ func ScanDense(ctx context.Context, root *os.Root, name string, expected Descrip
 	if expected.Encoding != DenseEncoding || visit == nil || mode > ReadMmap {
 		return Header{}, errors.New("scan requires a dense part, valid read mode and row visitor")
 	}
-	return inspect(ctx, root, name, &expected, mode, denseVisitor(ctx, visit))
+	return inspect(ctx, root, name, &expected, mode, denseVisitor(ctx, func(row ArchiveRow) error { return visit(row.Row) }))
 }
 
-func denseVisitor(ctx context.Context, visit func(Row) error) func(Key, Row) error {
+func denseVisitor(ctx context.Context, visit func(ArchiveRow) error) func(Key, Row) error {
 	var scratch []denseRecord
 	var key, last []byte
 	var value [26]byte
-	emit := func(k, v []byte) error {
+	emit := func(k, v []byte, replayed bool) error {
 		if bytes.Compare(last, k) >= 0 {
 			return errors.New("overlapping or unordered dense rows")
 		}
 		last = append(last[:0], k...)
-		return visit(Row{Key: k, Value: v})
+		return visit(ArchiveRow{Row: Row{Key: k, Value: v}, Replayed: replayed})
 	}
 	return func(k Key, row Row) error {
 		if k.Ordinal != 0 || (k.Archive == MetadataArchive && k.BlockStart != 0) {
 			return errors.New("noncanonical dense key")
 		}
 		if k.Archive == MetadataArchive {
-			return emit(row.Key, row.Value)
+			return emit(row.Key, row.Value, false)
 		}
 		envelope, run, err := splitDenseHeader(row.Value)
 		if err != nil {
@@ -75,7 +75,7 @@ func denseVisitor(ctx context.Context, visit func(Row) error) func(Key, Row) err
 			}
 			setSlot(record.Slot)
 			sealrollup.PutRecord(&value, sealrollup.Sample{Time: record.Time, Bits: record.Bits}, record.Order, record.Correction)
-			if err := emit(key, value[:]); err != nil {
+			if err := emit(key, value[:], record.Replayed); err != nil {
 				return err
 			}
 		}
@@ -86,7 +86,7 @@ func denseVisitor(ctx context.Context, visit func(Row) error) func(Key, Row) err
 				binary.BigEndian.PutUint32(key[len(key)-16:], MetadataArchive)
 			}
 			setSlot(0)
-			return emit(key, envelope)
+			return emit(key, envelope, false)
 		}
 		return nil
 	}

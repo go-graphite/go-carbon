@@ -12,7 +12,7 @@ import (
 
 func nativeMain(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: storectl native bootstrap|snapshot|replay|scan [flags]")
+		return errors.New("usage: storectl native bootstrap|snapshot|replay|scan|maintain [flags]")
 	}
 	ctx := context.Background()
 	switch args[0] {
@@ -51,6 +51,8 @@ func nativeMain(args []string) error {
 			return errors.New("usage: storectl native replay -root DIR -input FILE")
 		}
 		return replayNativeRows(ctx, *root, *input, os.Stdout)
+	case "maintain":
+		return nativeMaintain(ctx, args[1:], os.Stdout)
 	case "scan":
 		flags := flag.NewFlagSet("native scan", flag.ContinueOnError)
 		root := flags.String("root", "", "offline native owner root")
