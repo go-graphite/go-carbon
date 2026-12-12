@@ -3,6 +3,7 @@ package mimirblocks
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -152,16 +153,37 @@ func TestIndexSectionsCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	contents[len(contents)-1] ^= 1
-	if err := os.WriteFile(sidecars[0], contents, 0600); err != nil {
-		t.Fatal(err)
+	corrupt := func() {
+		t.Helper()
+		contents[len(contents)-1] ^= 1
+		if err := os.WriteFile(sidecars[0], contents, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	corrupt()
 	checkName(open(cfg, true), "sample")
 	if count := endpoint.IndexGets.Load(); count <= cold {
 		t.Fatal("damaged sidecar was reused")
 	}
-	if err := os.Remove(sidecars[0]); err != nil {
-		t.Fatal(err)
+
+	// Simulate failure fetching the index magic during the optional rebuild.
+	// An existing sparse header for the same ETag can still use page ranges.
+	contents[len(contents)-1] ^= 1
+	corrupt()
+	fallback := cfg
+	rebuildAttempted := false
+	fallback.Client.HTTPClient = pageHTTPClient(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/index") &&
+			r.Header.Get("Range") == "bytes=0-4" {
+			rebuildAttempted = true
+			return &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header),
+				Body: http.NoBody, Request: r}, nil
+		}
+		return cfg.Client.HTTPClient.Do(r)
+	})
+	checkName(open(fallback, false), "sample")
+	if !rebuildAttempted {
+		t.Fatal("expected the damaged sidecar to trigger a rebuild attempt")
 	}
 	// A local budget too small for the block must preserve the page path.
 	tooSmall := cfg
