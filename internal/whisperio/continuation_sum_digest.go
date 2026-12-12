@@ -46,7 +46,8 @@ func sumCacheCurrent(kv store.ContinuationIO, revision uint64) (bool, error) {
 // Every visited bucket range is lazily cached, including sparse and partial
 // ranges. A hit requires the exact slot bounds and a current revision fence.
 // The sum is probabilistic, not a cryptographic integrity proof.
-func (c *ContinuationCodec) SumDigest(ctx context.Context, kv store.ContinuationIO, m store.Metadata, from, until int, clock func() time.Time, steps ...int) ([]store.SumArchive, error) {
+func (c *ContinuationCodec) SumDigest(ctx context.Context, kv store.ContinuationIO, m store.Metadata, from, until int, clock func() time.Time, steps ...int) (result []store.SumArchive, err error) {
+	defer recoverReadCancellation(ctx, &result, &err)
 	// A cache hit must not open or reconstruct the virtual Whisper files.
 	var w *whisper.Whisper
 	defer func() {
