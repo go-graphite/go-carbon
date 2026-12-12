@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"iter"
 	"math"
 	"slices"
 	"unicode/utf8"
@@ -42,18 +43,34 @@ func canGroupRange(spec AggregateRequest, w ReadWindows) bool {
 // result with a nil error asks the caller to use the original rows for PromQL.
 // Empty evaluated series keep their labels for the caller's metadata phase.
 func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSeries) ([]SelectSeries, *RangeResult, error) {
-	return evaluateSelectRange(ctx, req, raw, false)
+	return evaluateSelectRange(ctx, req, len(raw), false, rangeBatchRows(raw))
 }
 
 // EvaluateSelectRangeInProcess is the unsigned form of EvaluateSelectRange.
 // Long, constant grouped rows can use XORChunks instead of decoded samples.
 func EvaluateSelectRangeInProcess(ctx context.Context, req SelectRequest, raw []SelectSeries) ([]SelectSeries, *RangeResult, error) {
-	return evaluateSelectRange(ctx, req, raw, true)
+	return evaluateSelectRange(ctx, req, len(raw), true, rangeBatchRows(raw))
 }
 
-func evaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSeries, compact bool) ([]SelectSeries, *RangeResult, error) {
+// EvaluateSelectRangeRowsInProcess consumes the same ordered rows as the batch
+// evaluator. Each row's samples are borrowed until the next iteration.
+func EvaluateSelectRangeRowsInProcess(ctx context.Context, req SelectRequest, raw iter.Seq2[SelectSeries, error]) ([]SelectSeries, *RangeResult, error) {
+	return evaluateSelectRange(ctx, req, 0, true, raw)
+}
+
+func rangeBatchRows(raw []SelectSeries) iter.Seq2[SelectSeries, error] {
+	return func(yield func(SelectSeries, error) bool) {
+		for _, row := range raw {
+			if !yield(row, nil) {
+				return
+			}
+		}
+	}
+}
+
+func evaluateSelectRange(ctx context.Context, req SelectRequest, rowCount int, compact bool, raw iter.Seq2[SelectSeries, error]) ([]SelectSeries, *RangeResult, error) {
 	w, ok := rangeWindows(req)
-	if !ok || len(raw) > maxRangeCells {
+	if !ok || rowCount > maxRangeCells {
 		return nil, nil, nil
 	}
 	eval := rangeEvaluator{windows: w, fn: req.Func, simple: rangeFunction(req.Func), rateInfo: req.RangeRateInfo}
@@ -77,7 +94,7 @@ func evaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 			compact:      compact,
 			keepMetadata: req.Func == "first_over_time" || req.Func == "last_over_time",
 			builder:      labels.NewScratchBuilder(0),
-			seenCapacity: min(len(raw), 4096),
+			seenCapacity: min(rowCount, 4096),
 		}
 	}
 
@@ -85,14 +102,19 @@ func evaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSer
 	var scratch []SelectSample
 	var cells, infoBytes int
 	var infoNames map[string]struct{}
-	for i, row := range raw {
+	var previous labels.Labels
+	for row, err := range raw {
+		if err != nil {
+			return nil, nil, err
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
 		if row.Packed != nil || len(row.XORChunks) != 0 || len(row.RangeOrder) != 0 || len(row.Samples) == 0 ||
-			i != 0 && labels.Compare(raw[i-1].Labels, row.Labels) >= 0 {
+			counts.Series == maxRangeCells || counts.Series != 0 && labels.Compare(previous, row.Labels) >= 0 {
 			return nil, nil, nil
 		}
+		previous = row.Labels
 		scratch, ok = eval.add(ctx, row.Labels, row.Samples, scratch[:0])
 		if !ok {
 			return nil, nil, ctx.Err()

@@ -15,14 +15,15 @@ import (
 )
 
 type selectPlan struct {
-	tenant     string
-	window     sourceWindow
-	windows    *publicprom.ReadWindows
-	matchers   []*labels.Matcher
-	labelsOnly bool
-	fastRows   bool
-	postingsID [sha256.Size]byte
-	s3Reads    s3QueryBudget
+	tenant       string
+	window       sourceWindow
+	windows      *publicprom.ReadWindows
+	matchers     []*labels.Matcher
+	labelsOnly   bool
+	fastRows     bool
+	postingsID   [sha256.Size]byte
+	s3Reads      s3QueryBudget
+	visitSamples func(labels.Labels, []sample) bool
 }
 
 func planSelect(ctx context.Context, req prom.SelectRequest) (selectPlan, error) {
