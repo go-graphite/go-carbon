@@ -9,7 +9,8 @@ import (
 
 type closeoutBenchmarkStore struct {
 	syncReadyBackend
-	archives []syncArchive
+	archives     []syncArchive
+	unknownDonor bool
 }
 
 func (f closeoutBenchmarkStore) Info(_ context.Context, _ string, names []string) (map[string][]syncArchive, error) {
@@ -24,7 +25,10 @@ func (f closeoutBenchmarkStore) Proofs(ctx context.Context, store string, names 
 	return f.WindowProofs(ctx, store, names, 0, 0)
 }
 
-func (f closeoutBenchmarkStore) WindowProofs(_ context.Context, _ string, names []string, _, _ int64) ([]string, error) {
+func (f closeoutBenchmarkStore) WindowProofs(_ context.Context, store string, names []string, _, _ int64) ([]string, error) {
+	if f.unknownDonor && store == syncD1 {
+		return make([]string, len(names)), nil
+	}
 	return names, nil
 }
 
@@ -46,6 +50,15 @@ func closeoutBenchmarkDigests(names []string, digest syncDigest) map[string][]sy
 }
 
 func BenchmarkFrozenDonorCloseoutRecheck64(b *testing.B) {
+	benchmarkFrozenDonorCloseoutRecheck64(b, false)
+}
+
+func BenchmarkFrozenDonorCloseoutUnknownProofRecheck64(b *testing.B) {
+	benchmarkFrozenDonorCloseoutRecheck64(b, true)
+}
+
+func benchmarkFrozenDonorCloseoutRecheck64(b *testing.B, unknownDonor bool) {
+	b.Helper()
 	const streams, batchSize = 64, 500
 	o := syncOptions{
 		to: syncT, from: []string{syncD1}, streams: streams, batch: batchSize, fullHistory: true, sampleEvery: 1, includeShort: true, settle: time.Minute,
@@ -54,7 +67,7 @@ func BenchmarkFrozenDonorCloseoutRecheck64(b *testing.B) {
 	}
 	var frontier syncFrontier
 	frontier.scope.Now = syncTestNow
-	fixture := closeoutBenchmarkStore{archives: []syncArchive{{60, 1440}, {600, 1008}, {3600, 8760}}}
+	fixture := closeoutBenchmarkStore{archives: []syncArchive{{60, 1440}, {600, 1008}, {3600, 8760}}, unknownDonor: unknownDonor}
 	s := &syncer{o: o, b: fixture, frontier: &frontier}
 	const count = 2 * streams * batchSize
 	names := make([]string, count)
@@ -83,6 +96,9 @@ func BenchmarkFrozenDonorCloseoutRecheck64(b *testing.B) {
 		}, &summary, nil)
 		if err != nil || done != count {
 			b.Fatalf("checked %d of %d names: %v", done, count, err)
+		}
+		if unknownDonor && summary.unknownProof != count {
+			b.Fatalf("checked %d of %d unknown-proof names", summary.unknownProof, count)
 		}
 	}
 	b.StopTimer()

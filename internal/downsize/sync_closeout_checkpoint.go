@@ -19,6 +19,7 @@ import (
 const (
 	closeoutCheckpointFile = "closeout-checkpoint.bin"
 	closeoutProgressFile   = "closeout-recheck-progress.bin"
+	closeoutEvidenceFile   = "closeout-recheck-evidence.bin"
 	closeoutRechecksFile   = "closeout-rechecks.tsv"
 	closeoutInlineRechecks = 1000
 	// Indexed by parent ordinal so dense recheck batches can be replayed even
@@ -33,6 +34,19 @@ type closeoutResult struct {
 	observed                  int64
 	resolution                closeoutResolution
 	changedSaved              bool
+	resumed                   bool
+	evidenceAt                uint32 // index of first read plus one
+	evidenceCount             uint16
+	evidence                  []byte // populated for a newly completed proof-free recheck
+}
+
+func (r closeoutResult) complete() bool { return r.donor != (syncProof{}) }
+
+func (r closeoutResult) unknownProof() bool { return r.evidenceAt != 0 || len(r.evidence) != 0 }
+
+type closeoutReplay struct {
+	result closeoutResult
+	reads  []closeoutReadEvidence
 }
 
 type closeoutResolution byte
@@ -66,6 +80,9 @@ type closeoutStage struct {
 	scope                    *syncFrontier
 	progressRead             closeoutFrontierReader
 	priorProgress            bool
+	evidence                 *os.File
+	nextEvidence             int64
+	syncedEvidence           int64
 	resumed                  int64
 	inlineNames              []string
 	results                  closeoutRecheckSummary
@@ -90,6 +107,18 @@ func openCloseoutStage(output, manifestSHA string, manifest closeoutManifest, sc
 	if s.priorProgress {
 		s.progressRead = newCloseoutFrontierReader(s.progress, closeoutResultBytes)
 	}
+	s.evidence, err = os.OpenFile(filepath.Join(output, closeoutEvidenceFile), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		s.close()
+		return nil, err
+	}
+	info, err = s.evidence.Stat()
+	if err != nil {
+		s.close()
+		return nil, err
+	}
+	s.nextEvidence = (info.Size() + closeoutEvidenceBytes - 1) / closeoutEvidenceBytes
+	s.syncedEvidence = s.nextEvidence
 	s.frontier, err = os.CreateTemp(output, ".closeout-frontier-*")
 	if err != nil {
 		s.close()
@@ -109,6 +138,9 @@ func (s *closeoutStage) close() {
 	if s.progress != nil {
 		s.progress.Close()
 	}
+	if s.evidence != nil {
+		s.evidence.Close()
+	}
 	for _, file := range []*os.File{s.frontier, s.plan} {
 		if file != nil {
 			file.Close()
@@ -125,7 +157,7 @@ func (s *closeoutStage) priorResult(delta closeoutDelta) (closeoutResult, error)
 	if err != nil {
 		return result, err
 	}
-	if result.donor != (syncProof{}) && result.donor != delta.donor {
+	if result.complete() && !result.unknownProof() && delta.donor != (syncProof{}) && result.donor != delta.donor {
 		return result, fmt.Errorf("%w: donor stamp changed since completed named recheck of %q", ErrSyncNotReady, delta.name)
 	}
 	return result, nil
@@ -133,7 +165,7 @@ func (s *closeoutStage) priorResult(delta closeoutDelta) (closeoutResult, error)
 
 func (s *closeoutStage) write(delta closeoutDelta, record [32]byte, recheck bool, prior closeoutResult) error {
 	if recheck {
-		resumed := prior.donor != (syncProof{})
+		resumed := prior.complete() && !prior.unknownProof() && delta.donor != (syncProof{})
 		// The parent clean stamp includes the target. Named rechecks record the
 		// stable donor stamp instead, with directional evidence in the audit.
 		clear(record[:])
@@ -200,7 +232,7 @@ func (s *closeoutStage) nextPlanned() (delta closeoutDelta, resumed, ok bool, er
 	resumed, resumedErr := strconv.ParseBool(fields[2])
 	if err != nil || offsetErr != nil || donorErr != nil || savedErr != nil || changedErr != nil || resumedErr != nil ||
 		delta.ordinal < 0 || offset < 0 || offset%closeoutRecordBytes != 0 || n != len(delta.donor) ||
-		savedN != len(delta.saved) || delta.donor == (syncProof{}) || fields[6] == "" {
+		savedN != len(delta.saved) || fields[6] == "" {
 		return delta, false, false, errors.New("invalid closeout recheck plan")
 	}
 	delta.offset, delta.changedSaved, delta.name = offset, changed, fields[6]
@@ -210,10 +242,45 @@ func (s *closeoutStage) nextPlanned() (delta closeoutDelta, resumed, ok bool, er
 func (s *closeoutStage) nextDelta() (closeoutDelta, bool, error) {
 	for {
 		delta, resumed, ok, err := s.nextPlanned()
-		if err != nil || !ok || !resumed {
+		if err != nil || !ok {
 			return delta, ok, err
 		}
+		if resumed {
+			continue
+		}
+		if delta.donor == (syncProof{}) && s.priorProgress {
+			delta.replay, err = s.priorEvidence(delta)
+		}
+		return delta, true, err
 	}
+}
+
+func (s *closeoutStage) priorEvidence(delta closeoutDelta) (*closeoutReplay, error) {
+	prior, err := s.priorResult(delta)
+	if err != nil || !prior.unknownProof() {
+		return nil, err
+	}
+	data := make([]byte, int(prior.evidenceCount)*closeoutEvidenceBytes)
+	if _, err := s.evidence.ReadAt(data, (int64(prior.evidenceAt)-1)*closeoutEvidenceBytes); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, nil // evidence was not persisted before interruption
+		}
+		return nil, err
+	}
+	if closeoutEvidenceStamp(data) != prior.donor {
+		return nil, nil // incomplete checkpoint entry, prove it afresh
+	}
+	return &closeoutReplay{result: prior, reads: decodeCloseoutEvidence(data)}, nil
+}
+
+func (s *closeoutStage) syncResults() error {
+	if s.nextEvidence != s.syncedEvidence {
+		if err := s.evidence.Sync(); err != nil {
+			return err
+		}
+		s.syncedEvidence = s.nextEvidence
+	}
+	return s.progress.Sync()
 }
 
 func closeoutResultSeal(record []byte, ordinal int64, manifestSHA string) [sha256.Size]byte {
@@ -227,16 +294,33 @@ func closeoutResultSeal(record []byte, ordinal int64, manifestSHA string) [sha25
 }
 
 func (s *closeoutStage) writeResult(ordinal int64, result closeoutResult) error {
+	if len(result.evidence) != 0 {
+		count := len(result.evidence) / closeoutEvidenceBytes
+		if s.nextEvidence >= int64(^uint32(0)) || count > int(^uint16(0)) {
+			return errors.New("closeout donor comparison evidence exceeds checkpoint capacity")
+		}
+		if _, err := s.evidence.WriteAt(result.evidence, s.nextEvidence*closeoutEvidenceBytes); err != nil {
+			return err
+		}
+		result.evidenceAt = uint32(s.nextEvidence + 1)
+		result.evidenceCount = uint16(count)
+		s.nextEvidence += int64(count)
+	}
 	var record [closeoutResultBytes]byte
 	copy(record[:16], result.donor[:])
 	copy(record[16:48], result.targetBefore[:])
 	copy(record[48:80], result.targetAfter[:])
 	binary.LittleEndian.PutUint64(record[80:88], uint64(result.missing))
 	record[88] = byte(result.resolution)
+	if result.resumed {
+		record[88] |= 0x80
+	}
 	if result.changedSaved {
 		record[89] = 1
 	}
 	binary.LittleEndian.PutUint64(record[90:98], uint64(result.observed))
+	binary.LittleEndian.PutUint32(record[98:102], result.evidenceAt)
+	binary.LittleEndian.PutUint16(record[102:104], result.evidenceCount)
 	seal := closeoutResultSeal(record[:], ordinal, s.manifestSHA)
 	copy(record[closeoutResultBytes-16:], seal[:16])
 	_, err := s.progress.WriteAt(record[:], ordinal*closeoutResultBytes)
@@ -262,9 +346,15 @@ func readCloseoutResult(read *closeoutFrontierReader, ordinal int64, manifestSHA
 	copy(result.targetBefore[:], record[16:48])
 	copy(result.targetAfter[:], record[48:80])
 	result.missing = int64(binary.LittleEndian.Uint64(record[80:88]))
-	result.resolution = closeoutResolution(record[88])
+	result.resolution = closeoutResolution(record[88] & 0x7f)
+	result.resumed = record[88]&0x80 != 0
 	result.changedSaved = record[89] == 1
 	result.observed = int64(binary.LittleEndian.Uint64(record[90:98]))
+	result.evidenceAt = binary.LittleEndian.Uint32(record[98:102])
+	result.evidenceCount = binary.LittleEndian.Uint16(record[102:104])
+	if (result.evidenceAt == 0) != (result.evidenceCount == 0) {
+		return closeoutResult{}, nil
+	}
 	return result, nil
 }
 
@@ -274,7 +364,7 @@ func (s *closeoutStage) writeAudit(ctx context.Context, file *os.File) error {
 	}
 	read := newCloseoutFrontierReader(s.progress, closeoutResultBytes)
 	out := bufio.NewWriterSize(file, 1<<20)
-	if _, err := out.WriteString("ordinal\tname\tdonor_stamp\ttarget_before\ttarget_after\tchanged_saved_stamp\tresumed\tresult\tmissing_points\tobserved_unix\n"); err != nil {
+	if _, err := out.WriteString("ordinal\tname\tdonor_stamp\ttarget_before\ttarget_after\tchanged_saved_stamp\tresumed\tresult\tmissing_points\tobserved_unix\tunknown_proof_rechecks\n"); err != nil {
 		return err
 	}
 	for {
@@ -292,12 +382,17 @@ func (s *closeoutStage) writeAudit(ctx context.Context, file *os.File) error {
 		if err != nil {
 			return err
 		}
-		if result.donor != delta.donor {
+		unknown := delta.donor == (syncProof{})
+		if !result.complete() || result.unknownProof() != unknown || (!unknown && result.donor != delta.donor) {
 			return fmt.Errorf("missing or changed completed recheck of %q", delta.name)
 		}
-		if _, err := fmt.Fprintf(out, "%d\t%s\t%x\t%s\t%s\t%t\t%t\t%s\t%d\t%d\n", delta.ordinal, delta.name, result.donor,
+		donor := "-"
+		if !unknown {
+			donor = hex.EncodeToString(result.donor[:])
+		}
+		if _, err := fmt.Fprintf(out, "%d\t%s\t%s\t%s\t%s\t%t\t%t\t%s\t%d\t%d\t%t\n", delta.ordinal, delta.name, donor,
 			closeoutTokenText(result.targetBefore), closeoutTokenText(result.targetAfter), result.changedSaved,
-			resumed, result.verdict(), result.missing, result.observed); err != nil {
+			resumed || result.resumed, result.verdict(), result.missing, result.observed, unknown); err != nil {
 			return err
 		}
 	}

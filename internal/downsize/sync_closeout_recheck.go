@@ -37,15 +37,16 @@ func runCloseoutPilot(ctx context.Context, o syncOptions, r syncReadyOptions, b 
 		}, &summary, nil)
 		recheckRate = closeoutNamesPerSecond(rechecked, started)
 	}
-	required := int64(len(in.recheck)) + pass.changed + pass.noSaved
+	required := int64(len(in.recheck)) + pass.ordinaryRechecks()
 	if required > int64(args.maxRecheck) {
 		err = errors.Join(err, fmt.Errorf("%w: %d named rechecks exceed --max-recheck-names=%d", ErrSyncNotReady, required, args.maxRecheck))
 	}
 	_, fenceErr := closeoutProcesses(ctx, o, r, b, in.processes)
-	err = errors.Join(err, pass.unknownErr, fenceErr, in.checkUnchanged())
+	err = errors.Join(err, fenceErr, in.checkUnchanged())
 	fields := pass.pilotCounts(in)
 	fields["names_per_second"] = tokenRate
 	fields["rechecked"] = rechecked
+	fields["unknown_proof_rechecked"] = summary.unknownProof
 	fields["recheck_names_per_second"] = recheckRate
 	fields["recheck_batch"] = o.batch
 	fields["recheck_streams"] = o.streams
@@ -63,12 +64,13 @@ func (p closeoutPass) pilotCounts(in closeoutInputs) map[string]any {
 	estimated := int64(len(in.recheck))
 	if p.ordinarySeen > 0 {
 		ordinaryScope := scope - int64(len(in.recheck)+len(in.accept))
-		estimated += int64(math.Ceil(float64(ordinaryScope) * float64(p.changed+p.noSaved) / float64(p.ordinarySeen)))
+		estimated += int64(math.Ceil(float64(ordinaryScope) * float64(p.ordinaryRechecks()) / float64(p.ordinarySeen)))
 	}
 	return map[string]any{
 		"scope_names": p.donorNames, "total_scope_names": scope, "token_names": p.tokens,
 		"reused": p.reused, "changed_stamp": p.changed, "no_saved_stamp": p.noSaved, "unknown_token": p.unknown,
-		"accepted": p.accepted, "quarantine_rechecks": p.quarantine, "named_rechecks": p.namedRechecks(),
+		"unknown_proof_rechecks": p.unknown,
+		"accepted":               p.accepted, "quarantine_rechecks": p.quarantine, "named_rechecks": p.namedRechecks(),
 		"estimated_named_rechecks": estimated,
 	}
 }
@@ -95,8 +97,9 @@ func verifyCloseoutDeltas(ctx context.Context, o syncOptions, b syncReadyBackend
 	var completed int64
 	report := func() {
 		event("sync_closeout_recheck_progress", map[string]any{
-			"done": resumed + completed, "remaining": total - resumed - completed, "resumed": resumed,
-			"names_per_second": closeoutNamesPerSecond(completed, started),
+			"done": resumed + completed, "remaining": total - resumed - completed, "resumed": resumed + summary.resumedUnknown,
+			"names_per_second":       closeoutNamesPerSecond(completed, started),
+			"unknown_proof_rechecks": summary.unknownProof,
 		})
 	}
 	if resumed > 0 {
@@ -144,7 +147,7 @@ func verifyCloseoutDeltas(ctx context.Context, o syncOptions, b syncReadyBackend
 			completed += int64(len(batch))
 			if time.Since(lastReport) >= 10*time.Second {
 				if stage != nil {
-					if err := stage.progress.Sync(); err != nil {
+					if err := stage.syncResults(); err != nil {
 						return err
 					}
 				}
@@ -159,7 +162,7 @@ func verifyCloseoutDeltas(ctx context.Context, o syncOptions, b syncReadyBackend
 	}
 	err := errors.Join(planErr, group.Wait(), ctx.Err())
 	if stage != nil {
-		err = errors.Join(err, stage.progress.Sync(), stage.frontier.Sync())
+		err = errors.Join(err, stage.syncResults(), stage.frontier.Sync())
 	}
 	if err == nil && resumed+completed != total {
 		err = fmt.Errorf("closeout recheck plan covered %d of %d names", resumed+completed, total)
@@ -173,10 +176,17 @@ func verifyCloseoutDeltas(ctx context.Context, o syncOptions, b syncReadyBackend
 type closeoutRecheckSummary struct {
 	maxMissing                                int
 	missingCount, targetChanged, changedSaved int64
+	unknownProof, resumedUnknown              int64
 	missing                                   []syncIssue
 }
 
 func (s *closeoutRecheckSummary) add(name string, result closeoutResult) error {
+	if result.unknownProof() {
+		s.unknownProof++
+	}
+	if result.resumed {
+		s.resumedUnknown++
+	}
 	if result.targetBefore != result.targetAfter {
 		s.targetChanged++
 	}
@@ -198,10 +208,50 @@ func (s *closeoutRecheckSummary) add(name string, result closeoutResult) error {
 	return nil
 }
 
-// Share the parent's digest-first comparator and point fallback. The policy
-// sweep is global for full closeout; the metadata read here also supplies the
-// serving archives so the common path needs no additional /info or age probe.
 func verifyCloseoutBatch(ctx context.Context, s *syncer, batch []closeoutDelta) ([]closeoutResult, error) {
+	for _, delta := range batch {
+		if delta.replay != nil {
+			return replayCloseoutBatch(ctx, s, batch)
+		}
+	}
+	return verifyFreshCloseoutBatch(ctx, s, batch)
+}
+
+func replayCloseoutBatch(ctx context.Context, s *syncer, batch []closeoutDelta) ([]closeoutResult, error) {
+	var names []string
+	evidence := make(map[string][]closeoutReadEvidence)
+	fresh := make([]closeoutDelta, 0, len(batch))
+	positions := make([]int, 0, len(batch))
+	results := make([]closeoutResult, len(batch))
+	for i, delta := range batch {
+		if delta.replay == nil {
+			fresh = append(fresh, delta)
+			positions = append(positions, i)
+			continue
+		}
+		names = append(names, delta.name)
+		evidence[delta.name] = delta.replay.reads
+		results[i] = delta.replay.result
+		results[i].resumed = true
+	}
+	if err := replayCloseoutEvidence(ctx, s, names, evidence); err != nil {
+		return nil, fmt.Errorf("revalidate completed rechecks: %w", err)
+	}
+	if len(fresh) > 0 {
+		checked, err := verifyFreshCloseoutBatch(ctx, s, fresh)
+		if err != nil {
+			return nil, err
+		}
+		for i, result := range checked {
+			results[positions[i]] = result
+		}
+	}
+	return results, nil
+}
+
+// Share the parent's digest-first comparator and point fallback. The metadata
+// read supplies serving archives for names with a known donor token.
+func verifyFreshCloseoutBatch(ctx context.Context, s *syncer, batch []closeoutDelta) ([]closeoutResult, error) {
 	names := make([]string, len(batch))
 	for i, delta := range batch {
 		names[i] = delta.name
@@ -218,13 +268,50 @@ func verifyCloseoutBatch(ctx context.Context, s *syncer, batch []closeoutDelta) 
 	if err != nil {
 		return nil, fmt.Errorf("%w: before named recheck starting at %q: %v", ErrSyncNotReady, names[0], err)
 	}
+	var unknownNames []string
 	for i, name := range names {
+		if batch[i].donor == (syncProof{}) {
+			unknownNames = append(unknownNames, name)
+			continue
+		}
 		donor := closeoutDonorToken(metadata.tokens[1][i])
 		switch {
 		case donor == (syncProof{}):
 			return nil, fmt.Errorf("%w: unknown donor mutation fence before named recheck of %q", ErrSyncNotReady, name)
 		case donor != batch[i].donor:
 			return nil, fmt.Errorf("%w: donor stamp changed before named recheck of %q", ErrSyncNotReady, name)
+		}
+	}
+
+	knownNames := names
+	var capture *closeoutEvidence
+	if len(unknownNames) > 0 {
+		capture = &closeoutEvidence{donor: s.o.from[0], names: make(map[string][]closeoutReadEvidence, len(unknownNames))}
+		for _, name := range unknownNames {
+			capture.names[name] = nil
+		}
+		knownNames = make([]string, 0, len(names)-len(unknownNames))
+		for _, name := range names {
+			if _, unknown := capture.names[name]; !unknown {
+				knownNames = append(knownNames, name)
+			}
+		}
+		ctx = context.WithValue(ctx, closeoutEvidenceKey{}, capture)
+		// Mutation metadata can omit the schema when the token is unknown.
+		// Read it in one batch and include it in the donor comparison input.
+		info, err := s.verifyInfo(ctx, capture.donor, unknownNames)
+		if err != nil {
+			return nil, fmt.Errorf("%w: donor schema for named recheck starting at %q: %v", ErrSyncNotReady, unknownNames[0], err)
+		}
+		if metadata.infos[1] == nil {
+			metadata.infos[1] = make(map[string][]syncArchive, len(info))
+		}
+		for _, name := range unknownNames {
+			if archives, found := info[name]; found {
+				metadata.infos[1][name] = archives
+			} else {
+				delete(metadata.infos[1], name)
+			}
 		}
 	}
 
@@ -238,18 +325,28 @@ func verifyCloseoutBatch(ctx context.Context, s *syncer, batch []closeoutDelta) 
 
 	var after [2][]string
 	group, work := errgroup.WithContext(ctx)
-	for i, host := range []string{s.o.to, s.o.from[0]} {
+	for i, requested := range [2][]string{names, knownNames} {
+		if len(requested) == 0 {
+			continue
+		}
+		host := s.o.to
+		if i == 1 {
+			host = s.o.from[0]
+		}
 		group.Go(func() error {
-			tokens, bounded, err := s.windowProofsVersion(work, host, names)
+			tokens, bounded, err := s.windowProofsVersion(work, host, requested)
 			if err != nil {
 				return err
 			}
-			if !bounded || len(tokens) != len(names) {
+			if !bounded || len(tokens) != len(requested) {
 				return errors.New("bounded mutation proof unavailable")
 			}
 			after[i] = tokens
 			return nil
 		})
+	}
+	if capture != nil {
+		group.Go(func() error { return replayCloseoutEvidence(work, s, unknownNames, capture.names) })
 	}
 	if err := group.Wait(); err != nil {
 		return nil, fmt.Errorf("%w: after named recheck starting at %q: %v", ErrSyncNotReady, names[0], err)
@@ -258,15 +355,22 @@ func verifyCloseoutBatch(ctx context.Context, s *syncer, batch []closeoutDelta) 
 	results := make([]closeoutResult, len(names))
 	positions := make(map[string]int, len(names))
 	at := s.o.now().Unix()
+	known := 0
 	for i, name := range names {
-		if after[1][i] == "" || after[1][i] != metadata.tokens[1][i] {
-			return nil, fmt.Errorf("%w: donor mutation fence changed or expired during named recheck of %q", ErrSyncNotReady, name)
-		}
 		positions[name] = i
 		result := &results[i]
 		delta := batch[i]
 		result.donor, result.observed = delta.donor, at
-		result.changedSaved = delta.changedSaved || delta.saved != (syncProof{}) && delta.saved != before[i]
+		if delta.donor == (syncProof{}) {
+			result.evidence = encodeCloseoutEvidence(capture.names[name])
+			result.donor = closeoutEvidenceStamp(result.evidence)
+		} else {
+			if after[1][known] == "" || after[1][known] != metadata.tokens[1][i] {
+				return nil, fmt.Errorf("%w: donor mutation fence changed or expired during named recheck of %q", ErrSyncNotReady, name)
+			}
+			known++
+			result.changedSaved = delta.changedSaved || delta.saved != (syncProof{}) && delta.saved != before[i]
+		}
 		// The bounded token is a SHA-256 digest of the individual window tokens.
 		// An empty response stays zero and is printed as "-" in the audit.
 		hex.Decode(result.targetBefore[:], []byte(metadata.tokens[0][i]))

@@ -470,7 +470,7 @@ func openCloseoutOutput(path string, manifest closeoutManifest) (_ *os.File, _ s
 			managed = true
 		case "ready.json":
 			sealed = true
-		case closeoutFrontierFile, closeoutCheckpointFile, closeoutProgressFile, closeoutRechecksFile, readySampleJournal, "quarantine.json":
+		case closeoutFrontierFile, closeoutCheckpointFile, closeoutProgressFile, closeoutEvidenceFile, closeoutRechecksFile, readySampleJournal, "quarantine.json":
 		default:
 			if !closeoutTemporary(entry.Name()) {
 				return nil, "", fmt.Errorf("unexpected closeout output file %s", entry.Name())

@@ -57,6 +57,11 @@ func (f *frozenDonorFixture) WindowProofs(_ context.Context, store string, names
 	return out, nil
 }
 
+func (f *frozenDonorFixture) WindowProofsPresence(ctx context.Context, store string, names []string, from, until int64) ([]string, []bool, error) {
+	out, err := f.WindowProofs(ctx, store, names, from, until)
+	return out, nil, err
+}
+
 func (f *frozenDonorFixture) Digest(ctx context.Context, store string, names []string, from, until int64) (map[string][]syncDigest, error) {
 	if f.onDigest != nil {
 		f.onDigest(ctx, store, names)
@@ -344,21 +349,26 @@ func TestFrozenDonorCloseoutPilotReasonsAndSampleLimit(t *testing.T) {
 	counts := pass.pilotCounts(in)
 	for key, want := range map[string]int64{
 		"scope_names": 6, "total_scope_names": 121, "token_names": 5, "unknown_token": 1,
-		"reused": 2, "changed_stamp": 2, "no_saved_stamp": 1, "named_rechecks": 3, "estimated_named_rechecks": 61,
+		"reused": 2, "changed_stamp": 2, "no_saved_stamp": 1, "unknown_proof_rechecks": 1,
+		"named_rechecks": 4, "estimated_named_rechecks": 81,
 	} {
 		if got := counts[key]; got != want {
 			t.Errorf("%s = %v, want %d", key, got, want)
 		}
 	}
 	err = runFrozenDonorCloseout(t.Context(), o, r, args, f)
-	if !errors.Is(err, ErrSyncNotReady) || !strings.Contains(err.Error(), `unknown mutation fence for "metric.003"`) {
-		t.Fatalf("pilot accepted unknown current token: %v", err)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if got := slices.Sorted(maps.Keys(f.digests)); !slices.Equal(got, []string{"metric.000", "metric.002"}) || f.fetches.Load() != 0 {
 		t.Fatalf("pilot did not check both reasons by digest within its cap: %v, %d point reads", got, f.fetches.Load())
 	}
 	if _, err := os.Stat(args.output); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("pilot touched output: %v", err)
+	}
+	args.pilotRechecks = 4
+	if err := runFrozenDonorCloseout(t.Context(), o, r, args, f); err != nil || f.digests["metric.003"] == 0 {
+		t.Fatalf("pilot did not recheck sampled unknown token: %v, digests=%v", err, f.digests)
 	}
 }
 
@@ -482,8 +492,9 @@ func TestFrozenDonorCloseoutManifestRefusesChangedEvidence(t *testing.T) {
 	for _, file := range []string{"union.tsv", "verification-frontier.bin", "verification-scope.json", "config.json"} {
 		t.Run(file, func(t *testing.T) {
 			f, o, r, args := makeFrozenDonorFixture(t, false)
-			f.unknown["b.copied"] = true
-			if err := runFrozenDonorCloseout(t.Context(), o, r, args, f); err == nil || !strings.Contains(err.Error(), "unknown mutation fence") {
+			clearCloseoutTestStamp(t, o.state, 1)
+			f.expireOnDigest = "b.copied"
+			if err := runFrozenDonorCloseout(t.Context(), o, r, args, f); err == nil || !strings.Contains(err.Error(), "expired during named recheck") {
 				t.Fatalf("expected initial attempt to fail after manifest, got %v", err)
 			}
 			closeoutReadTest(t, filepath.Join(args.output, closeoutManifestFile))
@@ -500,7 +511,8 @@ func TestFrozenDonorCloseoutManifestRefusesChangedEvidence(t *testing.T) {
 				data = append(data, ' ')
 			}
 			closeoutWriteTest(t, p, string(data))
-			f.unknown["b.copied"] = false
+			f.expireOnDigest = ""
+			delete(f.unknown, "b.copied")
 			f.proofs = map[string]int{}
 			err := runFrozenDonorCloseout(t.Context(), o, r, args, f)
 			if !errors.Is(err, ErrSyncNotReady) || len(f.proofs) != 0 {
@@ -601,6 +613,173 @@ func TestFrozenDonorCloseoutExpiredDuringNamedRecheck(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(args.output, "ready.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expired proof published a seal: %v", err)
+	}
+}
+
+func TestFrozenDonorCloseoutUnknownDonorProof(t *testing.T) {
+	const name = "metric.005"
+	for _, tc := range []struct {
+		label, verdict, failure string
+		missing                 bool
+		maxRecheck, maxMissing  int
+	}{
+		{label: "covered", verdict: "READY", maxRecheck: 1},
+		{label: "missing within cap", verdict: "READY_EXCEPT", missing: true, maxRecheck: 1, maxMissing: 1},
+		{label: "missing over cap", missing: true, maxRecheck: 1, failure: "--max-missing-names=0"},
+		{label: "exceeds recheck cap", failure: "--max-recheck-names=0"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			f, o, r, args := makeFrozenDonorFixture(t, false)
+			f.unknown[name] = true
+			args.maxRecheck, args.maxMissing = tc.maxRecheck, tc.maxMissing
+			if tc.missing {
+				delete(f.store(syncT).points[name][3600], syncTestNow-2*3600)
+			}
+			err := runFrozenDonorCloseout(t.Context(), o, r, args, f)
+			sealFile := filepath.Join(args.output, "ready.json")
+			if tc.failure != "" {
+				if !errors.Is(err, ErrSyncNotReady) || !strings.Contains(err.Error(), tc.failure) || !strings.Contains(err.Error(), name) {
+					t.Fatalf("want named refusal with %s, got %v", tc.failure, err)
+				}
+				if _, err := os.Stat(sealFile); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("failed recheck published a seal: %v", err)
+				}
+				return
+			}
+			if (!tc.missing && err != nil) || (tc.missing && !errors.Is(err, ErrSyncQuarantined)) {
+				t.Fatal(err)
+			}
+			var seal frozenDonorSeal
+			if err := json.Unmarshal(closeoutReadTest(t, sealFile), &seal); err != nil {
+				t.Fatal(err)
+			}
+			wantMissing, wantResult := int64(0), "covered"
+			if tc.missing {
+				wantMissing, wantResult = 1, "missing_donor_points"
+			}
+			if seal.Verdict != tc.verdict || seal.ValidatedStamps != 120 || seal.UnknownProofRechecks != 1 ||
+				seal.RecheckedNameCount != 1 || seal.MissingNameCount != wantMissing ||
+				!slices.Equal(seal.RecheckedNames, []string{name}) {
+				t.Fatalf("unexpected seal: %+v", seal)
+			}
+			header, row, _ := strings.Cut(strings.TrimSpace(string(closeoutReadTest(t, filepath.Join(args.output, closeoutRechecksFile)))), "\n")
+			fields := strings.Split(row, "\t")
+			if !strings.HasSuffix(header, "\tunknown_proof_rechecks") || len(fields) != 11 ||
+				fields[1] != name || fields[2] != "-" || fields[7] != wantResult || fields[10] != "true" {
+				t.Fatalf("unexpected proof-free audit: %s\n%s", header, row)
+			}
+		})
+	}
+}
+
+type closeoutMutationFixture struct {
+	*frozenDonorFixture
+	beforeRead func(string, []string, int64, int64, bool)
+}
+
+func (f closeoutMutationFixture) Digest(ctx context.Context, store string, names []string, from, until int64) (map[string][]syncDigest, error) {
+	f.beforeRead(store, names, from, until, false)
+	return f.frozenDonorFixture.Digest(ctx, store, names, from, until)
+}
+
+func (f closeoutMutationFixture) Fetch(ctx context.Context, store string, names []string, from, until int64) (map[string]syncSeries, error) {
+	f.beforeRead(store, names, from, until, true)
+	return f.frozenDonorFixture.Fetch(ctx, store, names, from, until)
+}
+
+func TestFrozenDonorCloseoutUnknownDonorInputChanges(t *testing.T) {
+	for _, points := range []bool{false, true} {
+		t.Run(fmt.Sprintf("points=%t", points), func(t *testing.T) {
+			f, o, r, args := makeFrozenDonorFixture(t, false)
+			const name = "metric.005"
+			f.unknown[name] = true
+			f.noDigest[syncD1] = points
+			window := o.windows[0]
+			var reads int
+			backend := closeoutMutationFixture{f, func(store string, names []string, from, until int64, fetch bool) {
+				if fetch == points && store == syncD1 && from == window.From && until == window.Until && slices.Contains(names, name) {
+					reads++
+					if reads == 2 {
+						f.fakeSync.mu.Lock()
+						f.store(syncD1).points[name][3600][syncTestNow-2*3600]++
+						f.fakeSync.mu.Unlock()
+					}
+				}
+			}}
+			err := runFrozenDonorCloseout(t.Context(), o, r, args, backend)
+			if !errors.Is(err, ErrSyncNotReady) || !strings.Contains(err.Error(), "donor comparison input changed") ||
+				!strings.Contains(err.Error(), name) || reads != 2 {
+				t.Fatalf("donor input change accepted: reads=%d, err=%v", reads, err)
+			}
+			if _, err := os.Stat(filepath.Join(args.output, "ready.json")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unstable donor published a seal: %v", err)
+			}
+		})
+	}
+}
+
+func TestFrozenDonorCloseoutBatchesProofFreeReads(t *testing.T) {
+	f, o, r, args := makeFrozenDonorFixture(t, false)
+	args.maxRecheck = o.batch
+	var replay []string
+	for i := range o.batch {
+		name := fmt.Sprintf("metric.%03d", i)
+		if i%2 == 0 {
+			f.unknown[name] = true
+			replay = append(replay, name)
+		} else {
+			f.changed[name] = true
+		}
+	}
+	window := o.windows[0]
+	var reads [][]string
+	backend := closeoutMutationFixture{f, func(store string, names []string, from, until int64, fetch bool) {
+		if !fetch && store == syncD1 && from == window.From && until == window.Until {
+			reads = append(reads, slices.Clone(names))
+		}
+	}}
+	if err := runFrozenDonorCloseout(t.Context(), o, r, args, backend); err != nil {
+		t.Fatal(err)
+	}
+	if len(reads) != 2 || len(reads[0]) != o.batch || !slices.Equal(reads[1], replay) {
+		t.Fatalf("want one comparison batch and one replay of only unknown-proof names, got %v", reads)
+	}
+}
+
+func TestFrozenDonorCloseoutResumesProofFreeRecheck(t *testing.T) {
+	f, o, r, args := makeFrozenDonorFixture(t, false)
+	const unknown = "metric.005"
+	o.streams = 1
+	args.maxRecheck = o.batch + 1
+	for i := 6; i <= 5+o.batch; i++ {
+		f.changed[fmt.Sprintf("metric.%03d", i)] = true
+	}
+	expired := fmt.Sprintf("metric.%03d", 5+o.batch)
+	f.unknown[unknown] = true
+	f.expireOnDigest = expired
+	if err := runFrozenDonorCloseout(t.Context(), o, r, args, f); !errors.Is(err, ErrSyncNotReady) ||
+		!strings.Contains(err.Error(), "expired during named recheck") {
+		t.Fatalf("expected interruption after proof-free result: %v", err)
+	}
+	f.expireOnDigest = ""
+	delete(f.unknown, expired)
+	original := f.store(syncD1).points[unknown][3600][syncTestNow-2*3600]
+	f.store(syncD1).points[unknown][3600][syncTestNow-2*3600] = original + 1
+	if err := runFrozenDonorCloseout(t.Context(), o, r, args, f); !errors.Is(err, ErrSyncNotReady) ||
+		!strings.Contains(err.Error(), "revalidate completed rechecks") || !strings.Contains(err.Error(), unknown) {
+		t.Fatalf("resume reused changed donor input: %v", err)
+	}
+	f.store(syncD1).points[unknown][3600][syncTestNow-2*3600] = original
+	if err := runFrozenDonorCloseout(t.Context(), o, r, args, f); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(closeoutReadTest(t, filepath.Join(args.output, closeoutRechecksFile))), "\n")
+	if fields := strings.Split(lines[1], "\t"); len(fields) != 11 || fields[1] != unknown ||
+		fields[6] != "true" || fields[7] != "covered" || fields[10] != "true" {
+		t.Fatalf("resumed proof-free comparison absent from audit: %s", lines[1])
+	}
+	if _, err := os.Stat(filepath.Join(args.output, closeoutEvidenceFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("published closeout left its evidence checkpoint: %v", err)
 	}
 }
 

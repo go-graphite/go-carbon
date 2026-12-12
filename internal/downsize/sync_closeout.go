@@ -29,7 +29,7 @@ func (o *syncCloseoutOptions) register(flags *flag.FlagSet) {
 	flags.StringVar(&o.output, "output-state", "", "separate directory for the closeout manifest, journal and READY seal")
 	flags.StringVar(&o.recheck, "recheck-quarantine", "", "file of saved quarantine names to verify again, one name per line")
 	flags.StringVar(&o.accept, "accept-quarantine", "", "file of saved quarantine names to list as READY_EXCEPT exceptions")
-	flags.IntVar(&o.maxRecheck, "max-recheck-names", 0, "maximum combined count of quarantine rechecks and donor names with missing or changed mutation stamps")
+	flags.IntVar(&o.maxRecheck, "max-recheck-names", 0, "maximum combined count of quarantine rechecks and donor names with unknown proofs or missing or changed mutation stamps")
 	flags.IntVar(&o.maxMissing, "max-missing-names", 1000, "maximum names with missing donor points after recheck before closeout aborts")
 	flags.IntVar(&o.pilot, "pilot-names", 0, "scan the first N donor names and time a sample of named rechecks without publishing")
 	flags.IntVar(&o.pilotRechecks, "pilot-rechecks", 2000, "with --pilot-names: verify up to N named rechecks to measure throughput")
@@ -87,22 +87,23 @@ func (c *syncCommand) runFrozenDonorCloseout(ctx context.Context) error {
 
 type frozenDonorSeal struct {
 	readyReport
-	ManifestSHA256     string      `json:"manifest_sha256"`
-	FrontierSHA256     string      `json:"frontier_sha256"`
-	DonorNames         int64       `json:"donor_names"`
-	ExcludedTargetOnly int64       `json:"excluded_target_only"`
-	CopiedDonorNames   int64       `json:"copied_donor_names"`
-	ValidatedStamps    int64       `json:"validated_stamps"`
-	ReusedStamps       int64       `json:"reused_stamps"`
-	RecheckedNameCount int64       `json:"rechecked_name_count"`
-	ChangedSavedStamps int64       `json:"rechecked_changed_saved_stamp_count"`
-	TargetTokenChanges int64       `json:"target_changed_during_recheck_count"`
-	MissingNameCount   int64       `json:"missing_name_count"`
-	MissingNames       []syncIssue `json:"missing_names,omitempty"`
-	RechecksFile       string      `json:"rechecks_file"`
-	RechecksSHA256     string      `json:"rechecks_sha256"`
-	AcceptedQuarantine []syncIssue `json:"accepted_quarantine"`
-	TokenPassStarted   time.Time   `json:"token_pass_started"`
+	ManifestSHA256       string      `json:"manifest_sha256"`
+	FrontierSHA256       string      `json:"frontier_sha256"`
+	DonorNames           int64       `json:"donor_names"`
+	ExcludedTargetOnly   int64       `json:"excluded_target_only"`
+	CopiedDonorNames     int64       `json:"copied_donor_names"`
+	ValidatedStamps      int64       `json:"validated_stamps"`
+	ReusedStamps         int64       `json:"reused_stamps"`
+	RecheckedNameCount   int64       `json:"rechecked_name_count"`
+	UnknownProofRechecks int64       `json:"unknown_proof_rechecks"`
+	ChangedSavedStamps   int64       `json:"rechecked_changed_saved_stamp_count"`
+	TargetTokenChanges   int64       `json:"target_changed_during_recheck_count"`
+	MissingNameCount     int64       `json:"missing_name_count"`
+	MissingNames         []syncIssue `json:"missing_names,omitempty"`
+	RechecksFile         string      `json:"rechecks_file"`
+	RechecksSHA256       string      `json:"rechecks_sha256"`
+	AcceptedQuarantine   []syncIssue `json:"accepted_quarantine"`
+	TokenPassStarted     time.Time   `json:"token_pass_started"`
 }
 
 func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptions, args syncCloseoutOptions, b syncReadyBackend) error {
@@ -248,6 +249,7 @@ func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptio
 	report.CopiedDonorNames = pass.copied
 	report.ValidatedStamps, report.ReusedStamps = pass.tokens, pass.reused
 	report.RecheckedNameCount = pass.namedRechecks()
+	report.UnknownProofRechecks = stage.results.unknownProof
 	report.ChangedSavedStamps = stage.results.changedSaved
 	report.TargetTokenChanges = stage.results.targetChanged
 	report.MissingNameCount = stage.results.missingCount
@@ -298,12 +300,15 @@ func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptio
 	if err := atomicStateJSON(seal, report); err != nil {
 		return err
 	}
-	if err := os.Remove(stage.progress.Name()); err != nil {
-		event("sync_closeout_cleanup_error", map[string]any{"path": stage.progress.Name(), "error": err.Error()})
+	for _, file := range []*os.File{stage.progress, stage.evidence} {
+		if err := os.Remove(file.Name()); err != nil {
+			event("sync_closeout_cleanup_error", map[string]any{"path": file.Name(), "error": err.Error()})
+		}
 	}
 	event("sync_ready", map[string]any{
 		"verdict": report.Verdict, "scope": frozenDonorScope, "path": seal,
 		"donor_names": report.DonorNames, "excluded_target_only": report.ExcludedTargetOnly,
+		"unknown_proof_rechecks": report.UnknownProofRechecks,
 	})
 	if report.Quarantined > 0 {
 		return fmt.Errorf("%w: %d named exceptions in %s", ErrSyncQuarantined, report.Quarantined, report.QuarantinePath)

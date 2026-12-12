@@ -25,6 +25,7 @@ type closeoutDelta struct {
 	donor        syncProof
 	saved        syncProof
 	changedSaved bool
+	replay       *closeoutReplay
 }
 
 type closeoutPass struct {
@@ -32,13 +33,16 @@ type closeoutPass struct {
 	tokens, accepted                int64
 	reused, changed, noSaved        int64
 	unknown, quarantine, resumeOnly int64
-	ordinarySeen                    int64
-	unknownErr                      error
+	ordinarySeen, ordinaryUnknown   int64
 	sample                          []closeoutDelta
 }
 
 func (p closeoutPass) namedRechecks() int64 {
-	return p.changed + p.noSaved + p.quarantine + p.resumeOnly
+	return p.ordinaryRechecks() + p.quarantine
+}
+
+func (p closeoutPass) ordinaryRechecks() int64 {
+	return p.changed + p.noSaved + p.resumeOnly + p.ordinaryUnknown
 }
 
 type closeoutStampBatch struct {
@@ -89,19 +93,14 @@ func scanCloseoutStamps(ctx context.Context, o syncOptions, b syncReadyBackend, 
 				pass.ordinarySeen++
 			}
 			stamp, donor := batch.stamps[i], closeoutDonorToken(batch.donorTokens[i])
-			if donor == (syncProof{}) {
+			unknown := donor == (syncProof{})
+			if unknown {
 				pass.unknown++
-				if pass.unknownErr == nil {
-					pass.unknownErr = fmt.Errorf("%w: unknown mutation fence for %q on donor at parent ordinal %d (missing or expired proof evidence)", ErrSyncNotReady, row.name, row.ordinal)
+			} else {
+				pass.tokens++
+				if err := in.donorStamps.check(row.name, batch.donorStamps[i]); err != nil {
+					return err
 				}
-				if args.pilot == 0 {
-					return pass.unknownErr
-				}
-				continue
-			}
-			pass.tokens++
-			if err := in.donorStamps.check(row.name, batch.donorStamps[i]); err != nil {
-				return err
 			}
 			var saved [32]byte
 			if err := read.readAt(saved[:], row.ordinal*32); err != nil {
@@ -118,7 +117,7 @@ func scanCloseoutStamps(ctx context.Context, o syncOptions, b syncReadyBackend, 
 			}
 			delta := closeoutDelta{
 				closeoutName: row, offset: checked * closeoutRecordBytes, donor: donor,
-				changedSaved: !noSaved && saved != record,
+				changedSaved: !unknown && !noSaved && saved != record,
 			}
 			copy(delta.saved[:], saved[:len(delta.saved)])
 			var prior closeoutResult
@@ -129,10 +128,12 @@ func scanCloseoutStamps(ctx context.Context, o syncOptions, b syncReadyBackend, 
 					return readErr
 				}
 			}
-			recheck := quarantine || noSaved || delta.changedSaved || prior.donor != (syncProof{})
+			recheck := quarantine || unknown || noSaved || delta.changedSaved || prior.complete()
 			switch {
 			case quarantine:
 				pass.quarantine++
+			case unknown:
+				pass.ordinaryUnknown++
 			case noSaved:
 				pass.noSaved++
 			case delta.changedSaved:
@@ -142,7 +143,7 @@ func scanCloseoutStamps(ctx context.Context, o syncOptions, b syncReadyBackend, 
 			default:
 				pass.reused++
 			}
-			required := int64(len(in.recheck)) + pass.changed + pass.noSaved + pass.resumeOnly
+			required := int64(len(in.recheck)) + pass.ordinaryRechecks()
 			if args.pilot == 0 && required > int64(args.maxRecheck) {
 				return fmt.Errorf("%w: named mutation delta at %q exceeds --max-recheck-names=%d (%d required so far)", ErrSyncNotReady, row.name, args.maxRecheck, required)
 			}
@@ -154,7 +155,7 @@ func scanCloseoutStamps(ctx context.Context, o syncOptions, b syncReadyBackend, 
 				switch {
 				case len(pass.sample) < sampleLimit:
 					pass.sample = append(pass.sample, delta)
-				case noSaved && !quarantine && pass.noSaved == 1:
+				case noSaved && !unknown && !quarantine && pass.noSaved == 1:
 					// Include missing-stamp evidence even when a changed-stamp
 					// prefix by itself would fill the pilot.
 					pass.sample[len(pass.sample)-1] = delta
@@ -164,7 +165,8 @@ func scanCloseoutStamps(ctx context.Context, o syncOptions, b syncReadyBackend, 
 		}
 		if checked%100000 < int64(len(batch.rows)) {
 			event("sync_closeout_progress", map[string]any{
-				"token_names": checked, "reused": pass.reused, "named_rechecks": pass.namedRechecks(),
+				"token_names": pass.tokens, "reused": pass.reused, "named_rechecks": pass.namedRechecks(),
+				"unknown_proof_rechecks": pass.unknown,
 			})
 		}
 		return nil
