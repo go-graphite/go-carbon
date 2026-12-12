@@ -56,8 +56,8 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		}
 		var points []sample
 		var err error
-		if chunkPlan != nil && p.desc.Version == compactSourceVersion && accounting.maxChunkBytes == 0 {
-			points, err = chunkPlan.decodeCompact(ctx, &source, &decoder, &sealed)
+		if chunkPlan != nil && accounting.maxChunkBytes == 0 {
+			points, err = chunkPlan.decode(ctx, &source, &decoder, &sealed)
 		} else {
 			if chunkPlan != nil {
 				if err := chunkPlan.load(ctx, &source, &sealed); err != nil {
