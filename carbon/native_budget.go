@@ -11,6 +11,9 @@ func (cfg *Config) validateNativeCombineBudget(available func() (uint64, error))
 	if err := store.ValidateNativeExportConcurrency(w.StoreNativeExportConcurrency); err != nil {
 		return fmt.Errorf("whisper.store-native-export-concurrency: %w", err)
 	}
+	if err := store.ValidateNativeExportWorkers(w.StoreNativeExportWorkers); err != nil {
+		return fmt.Errorf("whisper.store-native-export-workers: %w", err)
+	}
 	if err := store.ValidateNativeImportBudget(w.StoreNativeImportConcurrency, w.StoreNativeCombineWorkers, w.StoreNativeCombineMemory); err != nil {
 		return fmt.Errorf("whisper.store-native-combine: %w", err)
 	}

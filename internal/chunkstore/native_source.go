@@ -108,6 +108,10 @@ func (s *NativeSource) Write(ctx context.Context, names []string, out io.Writer)
 }
 
 func (s *NativeSource) WriteWindow(ctx context.Context, names []string, out io.Writer, window *NativeWindow) error {
+	return s.writeWindow(ctx, names, out, window, s.store.nativeExportWorkers, nativeExportReorderBytes)
+}
+
+func (s *NativeSource) writeWindow(ctx context.Context, names []string, out io.Writer, window *NativeWindow, workers int, reorderBytes int64) error {
 	if err := window.Validate(); err != nil {
 		return err
 	}
@@ -129,10 +133,9 @@ func (s *NativeSource) WriteWindow(ctx context.Context, names []string, out io.W
 	if err := ValidateNativeNames(names); err != nil {
 		return err
 	}
-	walk := &transferReader{reader: s.view, ordered: true, native: true, export: &s.store.transferExport}
-	defer walk.close()
-	measure := &transferReader{reader: s.view, native: true, ordered: true}
-	defer measure.close()
+	serial := s.exportReader()
+	defer serial.close()
+	walk := &serial.walk
 	order := make([]string, len(names))
 	copy(order, names)
 	slices.Sort(order)
@@ -216,23 +219,10 @@ func (s *NativeSource) WriteWindow(ctx context.Context, names []string, out io.W
 	}
 	s.store.transferExport.requests.Add(1)
 	s.store.transferExport.metrics.Add(uint64(len(names)))
-	return writeTransferStreamWindow(out, len(metas), window, func(i int) (TransferMetric, error) {
-		if metas[i].ID == 0 {
-			return TransferMetric{Config: metas[i].MetricConfig, Version: TransferVersion{Name: metas[i].Name}}, nil
-		}
-		m := metas[i]
-		size := nativeSize(m.MetricConfig)
-		if window != nil && !size.exceedsLimit() {
-			return s.store.nativeWindowTransfer(ctx, s.view, m, *window)
-		}
-		if err := s.store.visitTransferKeys(ctx, s.view, m, size.add, measure); err != nil {
-			return TransferMetric{}, err
-		}
-		if size.exceedsLimit() {
-			size.Reason = "name limit"
-			return TransferMetric{Config: m.MetricConfig, Version: transferVersion(m), Continuation: m.Continuation, NativeSkip: &size}, nil
-		}
-		walk.arena.free = walk.arena.slab
-		return s.store.transferFromLimit(ctx, s.view, m, nativeMetricBytes, walk)
-	})
+	if workers <= 1 || len(metas) <= 1 {
+		return writeTransferStreamWindow(out, len(metas), window, func(i int) (TransferMetric, error) {
+			return serial.prepare(ctx, metas[i], window, nil)
+		})
+	}
+	return s.writeParallelExport(ctx, out, metas, window, min(workers, len(metas)), reorderBytes, &serial)
 }
