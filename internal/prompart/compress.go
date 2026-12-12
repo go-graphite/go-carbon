@@ -140,19 +140,41 @@ func (r *partFrameReader) decodeFrame(dst []byte, expectedSize uint32) ([]byte, 
 	if _, err := io.ReadFull(r.r, r.buf[:n]); err != nil {
 		return nil, io.ErrUnexpectedEOF
 	}
-	if r.digest != nil && sha256.Sum256(r.buf[:n]) != *r.digest {
+	return r.decodePayload(r.header[:], r.buf[:n], dst, size)
+}
+
+// For verified local frames the scan has already pinned the complete frame
+// span. Read the header and payload together to avoid a second pread.
+func (r *partFrameReader) decodeVerifiedLocalFrame(data io.ReaderAt, begin, end int64, size uint32) ([]byte, error) {
+	if end-begin < 8 || end-begin > int64(len(r.buf)) {
+		return nil, errCompressedFrame
+	}
+	frame := r.buf[:end-begin]
+	if _, err := data.ReadAt(frame, begin); err != nil {
+		return nil, err
+	}
+	header, payload := frame[:8], frame[8:]
+	stored, declared, err := decodeFrameHeader(header)
+	if err != nil || stored != uint32(len(payload)) || declared != size {
+		return nil, errCompressedFrame
+	}
+	return r.decodePayload(header, payload, make([]byte, 0, size), size)
+}
+
+func (r *partFrameReader) decodePayload(header, payload, dst []byte, size uint32) ([]byte, error) {
+	if r.digest != nil && sha256.Sum256(payload) != *r.digest {
 		return nil, errors.New("sealed data frame digest mismatch")
 	}
 	var frame zstd.Header
-	if err := frame.Decode(r.buf[:n]); err != nil || frame.Skippable || !frame.HasCheckSum {
+	if err := frame.Decode(payload); err != nil || frame.Skippable || !frame.HasCheckSum {
 		return nil, errCompressedFrame
 	}
-	raw, err := r.dec.DecodeAll(r.buf[:n], dst[:0:size])
+	raw, err := r.dec.DecodeAll(payload, dst[:0:size])
 	if err != nil || len(raw) != int(size) {
 		return nil, errCompressedFrame
 	}
 	if r.onFrame != nil {
-		if err := r.onFrame(r.header[:], r.buf[:n], size); err != nil {
+		if err := r.onFrame(header, payload, size); err != nil {
 			return nil, err
 		}
 	}

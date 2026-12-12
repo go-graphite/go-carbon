@@ -265,6 +265,9 @@ func (c *partFrameCursor) readFrame(frame, size uint64, result s3FrameResult, pr
 	if owned {
 		// Decode directly into the immutable cache entry, leaving cursor
 		// scratch available for reads that do not fit the cache.
+		if c.part.s3Data == nil && end-begin <= int64(len(c.reader.buf)) {
+			return c.reader.decodeVerifiedLocalFrame(c.part.data, begin, end, uint32(size))
+		}
 		return c.reader.decodeFrame(make([]byte, 0, int(size)), uint32(size))
 	}
 	if err := c.reader.nextFrame(); err != nil {
