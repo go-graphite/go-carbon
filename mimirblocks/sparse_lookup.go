@@ -19,9 +19,16 @@ import (
 type sparseIndex struct {
 	object *remoteObject
 	*mappedHeader
+	sections *indexSections
 }
 
-func (s *sparseIndex) Close() error { return s.file.Close() }
+func (s *sparseIndex) Close() error {
+	err := s.file.Close()
+	if s.sections != nil {
+		err = errors.Join(err, s.sections.file.Close())
+	}
+	return err
+}
 
 func (s *sparseIndex) walkPostings(ctx context.Context, name, value string, exact bool, visit func(string, int64) error) error {
 	anchors := s.anchors(name)
@@ -57,6 +64,9 @@ func (s *sparseIndex) walkPostings(ctx context.Context, name, value string, exac
 		return errSparseHeader
 	}
 	c := indexCursor{ctx: ctx, object: s.object, pos: a.Table, end: s.TableEnd}
+	if s.sections != nil {
+		c.buf = s.sections.postings[a.Table-(s.PostingsEnd+8):]
+	}
 	for c.pos < c.end {
 		n, v, off, err := c.posting()
 		if err != nil {
@@ -132,6 +142,12 @@ func (s *sparseIndex) Labels(ctx context.Context, name string) ([]string, error)
 func (s *sparseIndex) symbol(ctx context.Context, ref uint32) (string, error) {
 	if ref >= s.SymbolCount {
 		return "", fmt.Errorf("unknown TSDB symbol %d", ref)
+	}
+	if s.sections != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return s.sections.symbol(ref)
 	}
 	cache := s.object.pages.symbols
 	if cache != nil {
