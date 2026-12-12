@@ -87,6 +87,7 @@ func evaluateSelectRange(ctx context.Context, req SelectRequest, rowCount int, c
 		if err != nil {
 			return nil, nil, nil
 		}
+		defer agg.Release()
 		eval.compactExtrema = spec.Op == AggregateSum && agg.steps >= 64 &&
 			(req.Func == "min_over_time" || req.Func == "max_over_time")
 		eval.compactIncrease = compact && spec.Op == AggregateSum && agg.steps >= 64 && req.Func == "increase"
@@ -240,7 +241,7 @@ func (r *rangeGroups) add(ls labels.Labels, samples []SelectSample, span constan
 				return true
 			}
 		}
-		g.cells = make([]aggregateCell, a.steps)
+		g.cells = newAggregateCells(a.steps)
 		// Recreate the first contributor before accumulating another one.
 		prior := g.constant
 		for i := prior.start; i < prior.end; i++ {

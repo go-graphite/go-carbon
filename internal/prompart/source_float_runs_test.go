@@ -135,9 +135,9 @@ func TestAggregateFloatRunsMatchMergedSelect(t *testing.T) {
 		{labels: []promwire.Label{{Name: promwire.NameLabel, Value: "metric"}, {Name: "room", Value: "east"}}, chunks: floatChunks},
 		{labels: []promwire.Label{{Name: promwire.NameLabel, Value: "metric"}, {Name: "room", Value: "west"}}, times: [][]int64{{30_010, 160_010}}},
 	}, nil)
-	for _, compact := range []bool{false, true} {
+	for _, format := range []SourceDataFormat{SourceDataLegacy, SourceDataCompact} {
 		report, err := ImportBatch(t.Context(), BatchImportOptions{
-			Source: src, Root: t.TempDir(), Tenant: testTenant, BatchSeries: 1, PartBytes: DefaultPartBytes, CompactSourceData: compact,
+			Source: src, Root: t.TempDir(), Tenant: testTenant, BatchSeries: 1, PartBytes: DefaultPartBytes, SourceDataFormat: format,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -164,7 +164,7 @@ func TestAggregateFloatRunsMatchMergedSelect(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(gotBody.Bytes(), wantBody.Bytes()) {
-				t.Fatalf("in-process aggregate differs for operation %d, compact=%t", op, compact)
+				t.Fatalf("in-process aggregate differs for operation %d, format=%d", op, format)
 			}
 		}
 	}

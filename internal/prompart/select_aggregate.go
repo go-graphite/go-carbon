@@ -29,6 +29,7 @@ func (r *Reader) selectAggregate(ctx context.Context, req prom.SelectRequest, in
 	if err != nil {
 		return nil, nil, err
 	}
+	defer aggregate.Release()
 	if req.Start > grid.Start-grid.Lookback+1 || req.End < grid.End {
 		return nil, nil, prom.ErrAggregateDecline
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/go-graphite/go-carbon/points"
@@ -51,6 +52,43 @@ type aggregateCell struct {
 	value, correction float64
 	lastSource        uint32
 	occupied          bool
+}
+
+// Retain a bounded set of dense, pointer-free grids across standalone and
+// grouped range reads. Empty and very large grids remain GC-owned.
+const (
+	minAggregateCellClass = 7
+	maxAggregateCellClass = 11
+	aggregateCellSlots    = 64 // Under 12 MiB across all classes.
+)
+
+var aggregateCellBuffers = func() [maxAggregateCellClass - minAggregateCellClass + 1]chan []aggregateCell {
+	var classes [maxAggregateCellClass - minAggregateCellClass + 1]chan []aggregateCell
+	for i := range classes {
+		classes[i] = make(chan []aggregateCell, aggregateCellSlots)
+	}
+	return classes
+}()
+
+func aggregateCellBuffer(n int) chan []aggregateCell {
+	class := bits.Len(uint(n)) - 1
+	if class < minAggregateCellClass || class > maxAggregateCellClass {
+		return nil
+	}
+	return aggregateCellBuffers[class-minAggregateCellClass]
+}
+
+func newAggregateCells(n int) []aggregateCell {
+	select {
+	case cells := <-aggregateCellBuffer(n):
+		if cap(cells) >= n {
+			cells = cells[:n]
+			clear(cells)
+			return cells
+		}
+	default:
+	}
+	return make([]aggregateCell, n)
 }
 
 type aggregateGroup struct {
@@ -212,7 +250,7 @@ func (a *Aggregator) addOrdered(ctx context.Context, ls labels.Labels, samples [
 				return ErrAggregateDecline
 			}
 			a.cells += a.steps
-			group.cells = make([]aggregateCell, a.steps)
+			group.cells = newAggregateCells(a.steps)
 		}
 		if group.firstSampled == 0 {
 			group.firstSampled = group.last
@@ -243,6 +281,19 @@ func (a *Aggregator) accumulate(cell *aggregateCell, f float64) {
 	case AggregateMax:
 		if cell.value < f || math.IsNaN(cell.value) {
 			cell.value = f
+		}
+	}
+}
+
+// Release returns dense grid scratch after the caller has finished with the
+// aggregator. Results own their samples and may outlive this call.
+func (a *Aggregator) Release() {
+	for _, group := range a.groups {
+		cells := group.cells
+		group.cells = nil
+		select {
+		case aggregateCellBuffer(cap(cells)) <- cells:
+		default:
 		}
 	}
 }
