@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 
+	"github.com/go-graphite/go-carbon/internal/partsformat"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 )
 
@@ -20,7 +21,7 @@ const (
 )
 
 // ScanDense verifies a dense SST and expands each occupied slot into its
-// original GCP3 key and singleton value. Metadata bytes are preserved. The
+// original part key and singleton value. Metadata bytes are preserved. The
 // header counts physical SST rows, and callback slices are borrowed only
 // until the callback returns. The file must remain immutable through the scan.
 func ScanDense(ctx context.Context, root *os.Root, name string, expected Descriptor, mode ReadMode, visit func(Row) error) (Header, error) {
@@ -57,22 +58,34 @@ func denseVisitor(ctx context.Context, visit func(Row) error) func(Key, Row) err
 			return err
 		}
 		key = append(key[:0], row.Key...)
-		// The fixed GCP3 suffix is archive, sign-biased slot, ordinal.
-		archiveOffset := len(key) - 16
-		slot := key[archiveOffset+4:]
+		setSlot := func(slot int64) {
+			binary.BigEndian.PutUint64(key[len(key)-12:], uint64(slot)^(1<<63))
+		}
+		if k.ByID {
+			setSlot = func(slot int64) {
+				binary.BigEndian.PutUint32(key[len(key)-4:], uint32(slot))
+			}
+		}
 		for _, record := range liveDenseSlots(scratch) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			binary.BigEndian.PutUint64(slot, uint64(record.Slot)^(1<<63))
+			if k.ByID && (record.Slot < 0 || record.Slot > int64(^uint32(0))) {
+				return errors.New("dense slot does not fit an ID-keyed part")
+			}
+			setSlot(record.Slot)
 			sealrollup.PutRecord(&value, sealrollup.Sample{Time: record.Time, Bits: record.Bits}, record.Order, record.Correction)
 			if err := emit(key, value[:]); err != nil {
 				return err
 			}
 		}
 		if envelope != nil {
-			binary.BigEndian.PutUint32(key[archiveOffset:], MetadataArchive)
-			binary.BigEndian.PutUint64(slot, 1<<63)
+			if k.ByID {
+				key[len(key)-partsformat.IDKeyTail] = partsformat.IDArchiveLimit
+			} else {
+				binary.BigEndian.PutUint32(key[len(key)-16:], MetadataArchive)
+			}
+			setSlot(0)
 			return emit(key, envelope)
 		}
 		return nil

@@ -133,7 +133,7 @@ func inspectFile(ctx context.Context, f partFile, h Header, expected *Descriptor
 	if visit != nil {
 		return scanRows(ctx, h, it, expected, visit)
 	}
-	if h.Scope.Part == (PartID{}) {
+	if k.ByID || h.Scope.Part == (PartID{}) {
 		return h, errors.New("missing legacy part ID")
 	}
 	h.Records = 1
@@ -163,7 +163,7 @@ func scanRows(ctx context.Context, h Header, it sstable.Iterator, expected *Desc
 		return h, errors.New("SST scope differs from descriptor")
 	}
 	var previous []byte
-	var lastName ID
+	var lastKey Key
 	var names uint64
 	var shards []uint16
 	for key, lazy := it.First(); key != nil; key, lazy = it.Next() {
@@ -174,7 +174,7 @@ func scanRows(ctx context.Context, h Header, it sstable.Iterator, expected *Desc
 		if err != nil {
 			return h, err
 		}
-		if !h.Scope.contains(k) || bytes.Compare(previous, key.UserKey) >= 0 {
+		if !expected.contains(k) || bytes.Compare(previous, key.UserKey) >= 0 {
 			return h, errors.New("mixed or unsorted part scope")
 		}
 		if h.Records == 0 && !bytes.Equal(key.UserKey, expected.FirstKey) {
@@ -185,9 +185,9 @@ func scanRows(ctx context.Context, h Header, it sstable.Iterator, expected *Desc
 			return h, err
 		}
 		if dense {
-			if k.Metric != lastName {
+			if names == 0 || !sameMetric(k, lastKey) {
 				names++
-				lastName = k.Metric
+				lastKey = k
 			}
 			if len(expected.VShards) > 0 && (len(shards) == 0 || shards[len(shards)-1] != k.VShard) {
 				shards = append(shards, k.VShard)

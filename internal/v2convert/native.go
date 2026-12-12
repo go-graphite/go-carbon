@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/partsformat"
@@ -60,11 +61,17 @@ func evaluateRollups(snapshot chunkstore.Snapshot, config sealrollup.Config, fen
 }
 
 func metadataValue(m chunkstore.Metadata, order uint64, group v2part.Group, newest int64, config sealrollup.Config) ([]byte, error) {
+	name := m.Name
+	var raw []byte
+	if !utf8.ValidString(name) {
+		name, raw = "", []byte(name)
+	}
 	policy, err := json.Marshal(struct {
-		Name   string
-		Group  v2part.Group
-		Config sealrollup.Config
-	}{m.Name, group, config})
+		Name      string
+		Group     v2part.Group
+		Config    sealrollup.Config
+		NameBytes []byte `json:",omitempty"`
+	}{name, group, config, raw})
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +102,7 @@ type materializer struct {
 	plan      Plan
 	parts     map[v2part.Scope]*partRows
 	remaining int64
+	policies  map[string][]byte
 }
 
 func (m *materializer) add(k v2part.Key, value []byte, timestamp, clock int64) (*partRows, error) {
@@ -168,6 +176,16 @@ func (m *materializer) addSnapshot(snapshot chunkstore.Snapshot) error {
 	definition, err := json.Marshal(config)
 	if err != nil {
 		return err
+	}
+	if m.policies != nil {
+		if len(config.Archives) > partsformat.IDArchiveLimit {
+			return errors.New("retention policy has too many archives for packed keys")
+		}
+		m.remaining -= int64(len(definition))
+		if m.remaining < 0 {
+			return errors.New("conversion exceeds the materialized row byte limit with policies")
+		}
+		m.policies[meta.Name] = definition
 	}
 	digest := sha256.Sum256(definition)
 	value, err := metadataValue(meta, m.plan.Order, m.plan.Group, newest, config)

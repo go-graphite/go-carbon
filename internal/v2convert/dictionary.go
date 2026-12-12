@@ -3,7 +3,6 @@ package v2convert
 import (
 	"context"
 	"errors"
-	"fmt"
 	"path/filepath"
 
 	"github.com/go-graphite/go-carbon/internal/partsformat"
@@ -11,11 +10,13 @@ import (
 )
 
 // DictionaryEntry binds a name in the receipt's placement group to the local
-// ID assigned in its virtual shard. The sealed rows still use GCP3 name keys.
+// ID assigned in its virtual shard. Packed exports also carry its policy.
 type DictionaryEntry struct {
-	Name   string
-	VShard uint16
-	ID     uint32
+	Name       string
+	VShard     uint16
+	ID         uint32
+	Policy     string `json:",omitempty"`
+	NameBase64 string `json:",omitempty"`
 }
 
 func dictionaryPath(path, source, destination string) (string, error) {
@@ -61,22 +62,20 @@ func (m *materializer) assignDictionary(ctx context.Context, path string) (_ []D
 		if err != nil {
 			return nil, err
 		}
-		entries = append(entries, DictionaryEntry{Name: name, VShard: shard, ID: id})
+		entries = append(entries, DictionaryEntry{Name: name, VShard: shard, ID: id, Policy: string(m.policies[name])})
 	}
 	if err := dict.Sync(); err != nil {
 		return nil, err
 	}
-	for _, entry := range entries {
+	names := make([]v2dict.NameID, 0, len(entries))
+	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		name, found, err := dict.LookupID(group, entry.VShard, entry.ID)
-		if err != nil {
-			return nil, err
-		}
-		if !found || name != entry.Name {
-			return nil, fmt.Errorf("dictionary readback differs for %q", entry.Name)
-		}
+		names = append(names, v2dict.NameID{VShard: e.VShard, ID: e.ID, Name: e.Name})
+	}
+	if err := dict.CheckNames(group, names); err != nil {
+		return nil, err
 	}
 	return entries, nil
 }

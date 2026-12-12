@@ -45,10 +45,11 @@ type Plan struct {
 	Now          int64  // interpretation clock and rollup fence in Unix seconds
 	RollupPolicy string // empty preserves occupied native slots
 	Names        []string
+	NameBytes    [][]byte `json:",omitempty"`
 	Files        []File
 }
 
-func (p *Plan) validate() error {
+func (p *Plan) validate(packed bool) error {
 	if p.Version != 1 || p.Now <= 0 || p.Order == 0 || p.Part == (v2part.PartID{}) ||
 		p.Incarnation == (v2part.PartID{}) || p.Group == "" || len(p.Group) > v2part.MaxNameBytes ||
 		!utf8.ValidString(string(p.Group)) || p.Stream == "" || !utf8.ValidString(p.Stream) {
@@ -63,13 +64,17 @@ func (p *Plan) validate() error {
 	default:
 		return fmt.Errorf("unknown converter rollup policy %q", p.RollupPolicy)
 	}
-	if len(p.Names) == 0 {
+	names, err := exactNames(p.Names, p.NameBytes, packed)
+	if err != nil {
+		return err
+	}
+	if len(names) == 0 {
 		return errors.New("checkpoint plan needs a selection of metric names")
 	}
-	p.Names = slices.Clone(p.Names)
+	p.Names = slices.Clone(names)
 	slices.Sort(p.Names)
 	for i, name := range p.Names {
-		if name == "" || len(name) > v2part.MaxNameBytes || !utf8.ValidString(name) || (i > 0 && p.Names[i-1] == name) {
+		if name == "" || len(name) > v2part.MaxNameBytes || (!packed && !utf8.ValidString(name)) || (i > 0 && p.Names[i-1] == name) {
 			return errors.New("invalid or duplicate metric name")
 		}
 	}

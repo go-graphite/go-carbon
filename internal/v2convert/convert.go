@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/go-graphite/go-carbon/internal/v2dict"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
@@ -36,7 +37,10 @@ type Receipt struct {
 	RollupPolicy     string `json:",omitempty"`
 	PartLayout       string `json:",omitempty"`
 	Names            []string
+	NameBytes        [][]byte          `json:",omitempty"`
 	Dictionary       []DictionaryEntry `json:",omitempty"`
+	KeyPolicy        string            `json:",omitempty"`
+	DictionarySHA256 string            `json:",omitempty"`
 	Records          uint64
 	Files            []File
 }
@@ -57,13 +61,21 @@ func ConvertWithDictionary(ctx context.Context, checkpoint, destination, diction
 
 // ConvertWithLayout selects the physical part encoding for the logical export.
 func ConvertWithLayout(ctx context.Context, checkpoint, destination, dictionary, layout string, plan Plan, maxBytes int64) (Receipt, error) {
+	return ConvertWithKeyPolicy(ctx, checkpoint, destination, dictionary, layout, "", plan, maxBytes)
+}
+
+// ConvertWithKeyPolicy materializes an export using an explicit key policy.
+func ConvertWithKeyPolicy(ctx context.Context, checkpoint, destination, dictionary, layout, policy string, plan Plan, maxBytes int64) (Receipt, error) {
+	if policy != "" && (policy != PackedKeys || dictionary == "") {
+		return Receipt{}, errors.New("packed key policy requires a dictionary directory")
+	}
 	if layout != SingletonLayout && layout != DenseLayout {
 		return Receipt{}, fmt.Errorf("unknown part layout %q", layout)
 	}
 	if maxBytes <= 0 {
 		return Receipt{}, errors.New("positive materialized row byte limit required")
 	}
-	if err := plan.validate(); err != nil {
+	if err := plan.validate(policy == PackedKeys); err != nil {
 		return Receipt{}, err
 	}
 	checkpoint, destination, err := conversionPaths(checkpoint, destination)
@@ -77,6 +89,9 @@ func ConvertWithLayout(ctx context.Context, checkpoint, destination, dictionary,
 		}
 	}
 	m := materializer{plan: plan, remaining: maxBytes, parts: make(map[v2part.Scope]*partRows)}
+	if policy == PackedKeys {
+		m.policies = make(map[string][]byte, len(plan.Names))
+	}
 	if err := m.readCheckpoint(ctx, checkpoint); err != nil {
 		return Receipt{}, err
 	}
@@ -84,6 +99,11 @@ func ConvertWithLayout(ctx context.Context, checkpoint, destination, dictionary,
 	if dictionary != "" {
 		ids, err = m.assignDictionary(ctx, dictionary)
 		if err != nil {
+			return Receipt{}, err
+		}
+	}
+	if policy == PackedKeys {
+		if err := m.packKeys(ctx, ids); err != nil {
 			return Receipt{}, err
 		}
 	}
@@ -213,6 +233,18 @@ func (m *materializer) publish(ctx context.Context, destination string, ids []Di
 	}
 	provenance := v2part.Provenance{Incarnation: m.plan.Incarnation, Stream: m.plan.Stream, MinOrder: m.plan.Order, MaxOrder: m.plan.Order}
 	receipt = Receipt{Version: 1, Group: m.plan.Group, Part: m.plan.Part, Source: provenance, Now: m.plan.Now, RollupPolicy: m.plan.RollupPolicy, Names: m.plan.Names, Dictionary: ids}
+	if m.policies != nil {
+		receipt.KeyPolicy = PackedKeys
+		receipt.encodeByteNames()
+		bindings, err := receipt.PackedBindings()
+		if err != nil {
+			return receipt, err
+		}
+		receipt.DictionarySHA256, err = v2dict.BindingDigest(string(receipt.Group), bindings)
+		if err != nil {
+			return receipt, err
+		}
+	}
 	dense := layout == DenseLayout
 	if dense {
 		receipt.PartLayout = layout
@@ -252,6 +284,11 @@ func (m *materializer) publish(ctx context.Context, destination string, ids []Di
 		}
 		if dense {
 			d.Version, d.Encoding = v2part.GroupFileVersion, v2part.DenseEncoding
+		}
+		if receipt.KeyPolicy == PackedKeys {
+			d.Version, d.KeyVersion, d.DictionarySHA256 = v2part.IDFileVersion, v2part.IDKeyVersion, receipt.DictionarySHA256
+		}
+		if dense {
 			d, err = v2part.StageDense(ctx, root, name, d, part.rows)
 			if err == nil {
 				observe.reached(dataWritten)

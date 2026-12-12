@@ -15,13 +15,15 @@ const (
 	KeyVersion       = 3
 	SchemaVersion    = 1
 	GroupFileVersion = 2
+	IDFileVersion    = 3
+	IDKeyVersion     = 2
 	// GroupVShard marks a descriptor whose SST can span shards within a group.
 	GroupVShard     uint16 = 65535
 	MetadataArchive        = ^uint32(0)
 	DenseEncoding          = "core-rollup-dense-v1"
 )
 
-func Decode(b []byte) (Key, error) { return partsformat.Decode(b) }
+func Decode(b []byte) (Key, error) { return partsformat.DecodeKey(b) }
 
 // Scope identifies one immutable file independently of its current owner.
 // A producer may reuse a part ID across distinct scopes.

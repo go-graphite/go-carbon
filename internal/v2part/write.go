@@ -10,7 +10,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable"
 )
 
-// Row contains the encoded GCP3 key and a producer-defined value.
+// Row contains the encoded part key and a producer-defined value.
 type Row struct {
 	Key, Value []byte
 }
@@ -20,7 +20,7 @@ type Row struct {
 // fingerprint, key range and row/name counts. The caller publishes the SST
 // and descriptor together.
 func Write(ctx context.Context, root *os.Root, name string, d Descriptor, rows []Row) (_ Descriptor, err error) {
-	if d.Version != SchemaVersion || d.KeyVersion != KeyVersion || d.Encoding == DenseEncoding || len(rows) == 0 {
+	if !d.validKeyFormat() || d.Encoding == DenseEncoding || len(rows) == 0 {
 		return Descriptor{}, errors.New("expected nonempty singleton part")
 	}
 	return writePart(ctx, root, name, d, rows, sstable.SnappyCompression)
@@ -30,7 +30,7 @@ func Write(ctx context.Context, root *os.Root, name string, d Descriptor, rows [
 // staging directory. The caller must sync the SST before publishing it.
 // Descriptor coverage counts physical SST rows.
 func StageDense(ctx context.Context, root *os.Root, name string, d Descriptor, rows []Row) (Descriptor, error) {
-	if d.Version != GroupFileVersion || d.KeyVersion != KeyVersion || d.Encoding != DenseEncoding || len(rows) == 0 {
+	if !d.validKeyFormat() || d.Encoding != DenseEncoding || len(rows) == 0 {
 		return Descriptor{}, errors.New("expected nonempty dense part")
 	}
 	return writePart(ctx, root, name, d, rows, sstable.ZstdCompression)
@@ -63,7 +63,7 @@ func writePart(ctx context.Context, root *os.Root, name string, d Descriptor, ro
 	d.Coverage.Names, d.Coverage.Records = 0, 0
 	d.FirstKey, d.LastKey = bytes.Clone(rows[0].Key), nil
 	var run densePacker
-	var lastName ID
+	var lastKey Key
 	emit := func(key, value []byte) error {
 		if err := w.Set(key, value); err != nil {
 			return err
@@ -80,12 +80,12 @@ func writePart(ctx context.Context, root *os.Root, name string, d Descriptor, ro
 		if err != nil {
 			return Descriptor{}, err
 		}
-		if !d.Scope.contains(k) || (i > 0 && bytes.Compare(rows[i-1].Key, row.Key) >= 0) {
+		if !d.contains(k) || (i > 0 && bytes.Compare(rows[i-1].Key, row.Key) >= 0) {
 			return Descriptor{}, errors.New("unsorted or foreign part key")
 		}
-		if k.Metric != lastName {
+		if i == 0 || !sameMetric(k, lastKey) {
 			d.Coverage.Names++
-			lastName = k.Metric
+			lastKey = k
 		}
 		if dense {
 			err = run.add(k, row, emit)
@@ -112,6 +112,11 @@ func writePart(ctx context.Context, root *os.Root, name string, d Descriptor, ro
 	return d, d.Validate()
 }
 
+// The scope is checked separately. Dense group parts can span many shards.
+func sameMetric(a, b Key) bool {
+	return a.VShard == b.VShard && a.Metric == b.Metric && a.Local == b.Local
+}
+
 type densePacker struct {
 	first, encoded []byte
 	key            Key
@@ -123,7 +128,7 @@ func (p *densePacker) add(k Key, row Row, emit func([]byte, []byte) error) error
 	if k.Ordinal != 0 || (k.Archive == MetadataArchive && k.BlockStart != 0) {
 		return errors.New("noncanonical dense key")
 	}
-	if len(p.records) == maxDenseSlots || k.Metric != p.key.Metric || k.Archive != p.key.Archive {
+	if len(p.records) == maxDenseSlots || !sameMetric(k, p.key) || k.Archive != p.key.Archive {
 		if err := p.flush(emit); err != nil {
 			return err
 		}
