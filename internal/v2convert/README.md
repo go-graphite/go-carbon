@@ -13,7 +13,8 @@ Give the converter a version 1 JSON plan with the following fields.
 | `Version` | `1` |
 | `Names` | Exact metric names to export, each listed once |
 | `Files` | Flat inventory of every regular checkpoint file except `LOCK`. Each entry has a base `Name`, integer `Bytes` and lowercase hex `SHA256`. Include `CHUNKSTORE`, `CURRENT`, and the checkpoint's Pebble files. |
-| `Now` | Unix seconds for native archive interpretation |
+| `Now` | Unix seconds for native archive interpretation and the optional rollup fence |
+| `RollupPolicy` | Optional. Omit to copy occupied slots. Use `classic-closed` to evaluate closed rollups. |
 | `Group`, `Stream` | Portable placement group and producer stream |
 | `Incarnation`, `Part` | Nonzero 16-byte IDs expressed as JSON arrays of integers. Use a fresh part ID for a different materialization. |
 | `Order` | Positive producer order assigned to all rows in this baseline. Native storage does not preserve the original admission order of each slot. |
@@ -43,3 +44,20 @@ destination for another conversion. `-max-row-bytes` limits materialized row
 storage and defaults to 512 MiB. The native reader also holds its read cache
 and the current metric snapshot. Choose a smaller name selection when a plan
 exceeds the row budget.
+
+## Evaluate closed rollups
+
+Set `"RollupPolicy": "classic-closed"` in the plan to use the checkpoint's
+retention ladder, aggregation method and xFilesFactor to evaluate coarse cells.
+The converter walks adjacent archives from fine to coarse. It evaluates a
+window when its start is within the finer archive's retention and its end is
+at or before `Now`. Missing slots reduce coverage. An occupied NaN counts
+toward xFilesFactor, as in classic Whisper. A window that meets the threshold
+replaces its coarse slot. An existing closed cell can supply older history
+or survive when the finer archive has insufficient coverage. Open coarse
+cells are omitted. The finest archive is copied as checkpoint data.
+
+A native checkpoint contains the winning sample in each slot. This policy
+evaluates those samples as of the plan clock. Use a fresh part ID and
+destination when changing the policy. The receipt records the opted-in
+policy. Omitting `RollupPolicy` keeps the occupied-slot export above.

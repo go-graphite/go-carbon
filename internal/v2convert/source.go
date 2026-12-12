@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,6 +22,9 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// ClassicClosed evaluates only closed rollup windows using the checkpoint policy.
+const ClassicClosed = "classic-closed"
+
 type File struct {
 	Name   string
 	SHA256 string
@@ -32,15 +36,16 @@ type File struct {
 // Order is the asserted baseline in Stream. A native checkpoint does not
 // retain the original admission order of each point.
 type Plan struct {
-	Version     int
-	Group       v2part.Group
-	Part        v2part.PartID
-	Incarnation v2part.PartID
-	Stream      string
-	Order       uint64
-	Now         int64 // interpretation clock in Unix seconds
-	Names       []string
-	Files       []File
+	Version      int
+	Group        v2part.Group
+	Part         v2part.PartID
+	Incarnation  v2part.PartID
+	Stream       string
+	Order        uint64
+	Now          int64  // interpretation clock and rollup fence in Unix seconds
+	RollupPolicy string // empty preserves occupied native slots
+	Names        []string
+	Files        []File
 }
 
 func (p *Plan) validate() error {
@@ -48,6 +53,15 @@ func (p *Plan) validate() error {
 		p.Incarnation == (v2part.PartID{}) || p.Group == "" || len(p.Group) > v2part.MaxNameBytes ||
 		!utf8.ValidString(string(p.Group)) || p.Stream == "" || !utf8.ValidString(p.Stream) {
 		return errors.New("invalid checkpoint plan version, clock or baseline identity")
+	}
+	switch p.RollupPolicy {
+	case "":
+	case ClassicClosed:
+		if p.Now > math.MaxUint32 {
+			return errors.New("rollup fence is outside the archive timestamp range")
+		}
+	default:
+		return fmt.Errorf("unknown converter rollup policy %q", p.RollupPolicy)
 	}
 	if len(p.Names) == 0 {
 		return errors.New("checkpoint plan needs a selection of metric names")

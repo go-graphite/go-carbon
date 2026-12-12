@@ -279,3 +279,97 @@ func TestConvertFailureKeepsDestination(t *testing.T) {
 		t.Fatalf("conversion created a source lock: %v", err)
 	}
 }
+
+func TestConvertClassicClosed(t *testing.T) {
+	checkpoint, plan, _ := makeCheckpoint(t)
+	plan.RollupPolicy = v2convert.ClassicClosed
+	dest := filepath.Join(t.TempDir(), "seal")
+	receipt, err := v2convert.Convert(t.Context(), checkpoint, dest, plan, 1<<20)
+	check(t, err)
+	if receipt.RollupPolicy != plan.RollupPolicy || receipt.Records != 10 {
+		t.Fatalf("unexpected rollup receipt: %+v", receipt)
+	}
+	coarse := func(dir string, receipt v2convert.Receipt) map[int64]uint64 {
+		t.Helper()
+		root, err := os.OpenRoot(dir)
+		check(t, err)
+		defer root.Close()
+		seen := map[int64]uint64{}
+		for _, file := range receipt.Files {
+			if !strings.HasSuffix(file.Name, ".descriptor") {
+				continue
+			}
+			raw, err := root.ReadFile(file.Name)
+			check(t, err)
+			d, err := v2part.ParseDescriptor(raw)
+			check(t, err)
+			_, err = v2part.Scan(t.Context(), root, strings.TrimSuffix(file.Name, ".descriptor"), d, func(row v2part.Row) error {
+				k, err := partsformat.Decode(row.Key)
+				if err != nil {
+					return err
+				}
+				if k.Archive != 1 {
+					return nil
+				}
+				if k.Metric != "test.archive" || len(row.Value) != 26 || row.Value[0] != 1 ||
+					row.Value[1] != 0 || binary.BigEndian.Uint64(row.Value[18:]) != plan.Order {
+					return fmt.Errorf("invalid singleton %v: %x", k, row.Value)
+				}
+				ts := int64(binary.BigEndian.Uint64(row.Value[2:10]))
+				if k.BlockStart != ts/60%3000 {
+					return fmt.Errorf("invalid physical slot for timestamp %d: %v", ts, k)
+				}
+				if _, exists := seen[ts]; exists {
+					return fmt.Errorf("duplicate coarse timestamp %d", ts)
+				}
+				seen[ts] = binary.BigEndian.Uint64(row.Value[10:])
+				return nil
+			})
+			check(t, err)
+		}
+		return seen
+	}
+	want := map[int64]uint64{february - 60: math.Float64bits(13.25), february: 0x7ff80000000000a1}
+	if got := coarse(dest, receipt); !reflect.DeepEqual(got, want) {
+		t.Fatalf("coarse cells = %x, want %x", got, want)
+	}
+	slices.Reverse(plan.Files)
+	slices.Reverse(plan.Names)
+	again, err := v2convert.Convert(t.Context(), checkpoint, filepath.Join(t.TempDir(), "again"), plan, 1<<20)
+	check(t, err)
+	if !reflect.DeepEqual(again, receipt) {
+		t.Fatal("retry changed the archive fingerprints or receipt")
+	}
+	plan.Now--
+	dest = filepath.Join(t.TempDir(), "before-close")
+	before, err := v2convert.Convert(t.Context(), checkpoint, dest, plan, 1<<20)
+	check(t, err)
+	delete(want, february)
+	if got := coarse(dest, before); !reflect.DeepEqual(got, want) {
+		t.Fatalf("sealed an open window: %x, want %x", got, want)
+	}
+	if after := checkpointFiles(t, checkpoint); !slices.Equal(after, slices.SortedFunc(slices.Values(plan.Files), func(a, b v2convert.File) int {
+		return strings.Compare(a.Name, b.Name)
+	})) {
+		t.Fatal("the converter modified checkpoint files")
+	}
+}
+
+func TestConvertRejectsInvalidRollupPolicy(t *testing.T) {
+	checkpoint, plan, _ := makeCheckpoint(t)
+	dest := filepath.Join(t.TempDir(), "out")
+	plan.RollupPolicy = "unknown"
+	if _, err := v2convert.Convert(t.Context(), checkpoint, dest, plan, 1<<20); err == nil ||
+		!strings.Contains(err.Error(), "unknown converter rollup policy") {
+		t.Fatalf("unknown rollup policy: %v", err)
+	}
+	plan.RollupPolicy = v2convert.ClassicClosed
+	plan.Now = math.MaxUint32 + 1
+	if _, err := v2convert.Convert(t.Context(), checkpoint, dest, plan, 1<<20); err == nil ||
+		!strings.Contains(err.Error(), "outside the archive timestamp range") {
+		t.Fatalf("invalid rollup clock: %v", err)
+	}
+	if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid policy created a destination: %v", err)
+	}
+}
