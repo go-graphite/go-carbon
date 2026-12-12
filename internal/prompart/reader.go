@@ -69,7 +69,7 @@ type ReaderOptions struct {
 	UseImportedIndexes bool
 	IndexReceiptDir    string
 	SparseIndexMinAge  time.Duration // Zero disables sparse reads.
-	SelectWorkers      int           // Maximum lanes per unlimited Select, including its caller.
+	SelectWorkers      int           // Maximum lanes per Select, including its caller.
 	RowReadBytes       int           // Maximum mmap record bytes inspected per part for cold reads.
 	LabelResidentBytes int64         // Maximum resident symbol and decoded label bytes.
 }
@@ -507,16 +507,13 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 		}
 		accounting.uniqueRows = matching == 1
 	}
-	if r.workers.max > 1 {
-		r.workers.active.Add(1)
-		defer r.workers.active.Add(-1)
-	}
 	var sets []storage.SeriesSet
-	for _, b := range blocks {
-		if !plan.matchesBlock(b) {
+	for i := range blocks {
+		b := &blocks[i]
+		if !plan.matchesBlock(*b) {
 			continue
 		}
-		rows, err := r.selectBlock(ctx, b.parts, plan, accounting)
+		rows, err := r.selectBlock(ctx, b, plan, accounting)
 		if err != nil {
 			return err
 		}

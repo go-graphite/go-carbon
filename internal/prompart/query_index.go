@@ -24,6 +24,7 @@ type selectPlan struct {
 	fastRows     bool
 	postingsID   [sha256.Size]byte
 	s3Reads      s3QueryBudget
+	rowBatch     []selectSourceRow // Already matched, window-checked rows for a local scan lane.
 	visitSamples func(labels.Labels, []sample) bool
 	visitFloats  func(labels.Labels, []points.Point)
 }

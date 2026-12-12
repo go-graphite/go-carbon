@@ -36,7 +36,7 @@ func (r *Reader) SelectGroupedRangeInProcess(ctx context.Context, req prom.Selec
 		visitPlan.visitSamples = func(key labels.Labels, points []sample) bool {
 			return yield(prom.SelectSeries{Labels: key, Samples: points}, nil)
 		}
-		if _, err := r.selectBlock(ctx, block.parts, visitPlan, &queryAccounting{}); err != nil && !errors.Is(err, errStopSelectRows) {
+		if _, err := r.selectBlock(ctx, block, visitPlan, &queryAccounting{}); err != nil && !errors.Is(err, errStopSelectRows) {
 			yield(prom.SelectSeries{}, err)
 		}
 	})
@@ -44,7 +44,7 @@ func (r *Reader) SelectGroupedRangeInProcess(ctx context.Context, req prom.Selec
 		return rows, result, true, err
 	}
 
-	rawRows, err := r.selectBlock(ctx, block.parts, plan, &queryAccounting{})
+	rawRows, err := r.selectBlock(ctx, block, plan, &queryAccounting{})
 	if err != nil {
 		return nil, nil, true, err
 	}
@@ -52,12 +52,9 @@ func (r *Reader) SelectGroupedRangeInProcess(ctx context.Context, req prom.Selec
 	return rows, nil, true, err
 }
 
-// A single local block has disjoint label ranges and can be scanned serially
-// without retaining rows for a historical merge.
+// A single local block has disjoint label ranges, so its ordered rows can
+// be consumed without retaining them for a historical merge.
 func (r *Reader) singleLocalSelectBlock(blocks []sealedBlock, plan selectPlan) *sealedBlock {
-	if r.workers.max > 1 {
-		return nil
-	}
 	var block *sealedBlock
 	for i := range blocks {
 		if plan.matchesBlock(blocks[i]) {

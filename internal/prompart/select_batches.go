@@ -1,0 +1,185 @@
+package prompart
+
+import (
+	"context"
+	"sync"
+
+	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/points"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
+)
+
+const (
+	selectBatchRows  = 512
+	selectBatchBytes = 1 << 20
+)
+
+type selectBatchRow struct {
+	key   labels.Labels
+	end   int
+	float bool
+}
+
+type selectBatch struct {
+	done       sync.WaitGroup
+	part       sealedPart
+	builder    labels.ScratchBuilder
+	input      []selectSourceRow
+	accounting queryAccounting
+	series     []storage.Series
+	rows       []selectBatchRow
+	samples    []sample
+	floats     []points.Point
+	err        error
+}
+
+// The caller walks postings once and drains decode batches in source order.
+// At most one batch per admitted lane is outstanding, even if an earlier
+// batch is slow. Draining and decoding share the reader's existing lane cap.
+func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lanes int, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	batches := make([]selectBatch, lanes)
+	defer func() {
+		cancel()
+		for i := range batches {
+			batches[i].done.Wait()
+		}
+	}()
+
+	var rows []storage.Series
+	var submitted, drained int
+	builder := labels.NewScratchBuilder(16)
+	drain := func() error {
+		b := &batches[drained%lanes]
+		b.done.Wait()
+		drained++
+		if plan.visitSamples != nil || plan.visitFloats != nil {
+			// Publish the successful prefix before a scan error. A caller
+			// that declines in that prefix wins over a later storage error.
+			var samples, floats int
+			for _, row := range b.rows {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if row.float {
+					plan.visitFloats(row.key, b.floats[floats:row.end])
+					floats = row.end
+				} else {
+					if !plan.visitSamples(row.key, b.samples[samples:row.end]) {
+						return errStopSelectRows
+					}
+					samples = row.end
+				}
+			}
+			clear(b.rows)
+			clear(b.samples)
+			b.rows, b.samples, b.floats = b.rows[:0], b.samples[:0], b.floats[:0]
+			return b.err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, hitLimit := b.err.(*prom.QueryLimitError)
+		if !hitLimit && accounting.acceptBatch(&b.accounting) {
+			rows = append(rows, b.series...)
+			b.series = nil
+			return b.err
+		}
+		// A batch starts with fresh counters. If any limit can be crossed,
+		// replay with the exact prefix counters to find the first error.
+		exact := plan
+		exact.rowBatch = b.input
+		var err error
+		rows, err = b.part.selectRows(ctx, exact, r.caches, accounting, &builder, rows)
+		b.series = nil
+		if err != nil {
+			return err
+		}
+		return b.err
+	}
+
+	var pending []selectSourceRow
+	var pendingBytes uint64
+	var orderedErr error
+	submit := func(part *sealedPart) error {
+		if submitted-drained == lanes {
+			if orderedErr = drain(); orderedErr != nil {
+				return orderedErr
+			}
+		}
+		b := &batches[submitted%lanes]
+		// Sparse readers may reuse the view struct after the callback. Its
+		// row storage and data files remain pinned for the whole Select.
+		b.part = *part
+		pendingBytes = 0
+		b.input, pending = pending, b.input[:0]
+		submitted++
+		scan := func() {
+			b.scan(ctx, plan, r.caches, accounting.limits, accounting.uniqueRows, accounting.maxChunkBytes)
+		}
+		if submitted%lanes == 0 {
+			scan()
+		} else {
+			b.done.Go(scan)
+		}
+		return nil
+	}
+
+	var readErr error
+	for i := range parts {
+		readErr = parts[i].visitQueryParts(ctx, plan, func(view *sealedPart) error {
+			readErr := view.visitSelectRows(ctx, plan, r.caches, func(ordinal int, run run) error {
+				if pending == nil {
+					pending = make([]selectSourceRow, 0, selectBatchRows)
+				}
+				pending = append(pending, selectSourceRow{ordinal, run})
+				pendingBytes += run.Bytes
+				if len(pending) == selectBatchRows || pendingBytes >= selectBatchBytes {
+					return submit(view)
+				}
+				return nil
+			})
+			if orderedErr == nil && len(pending) != 0 {
+				if err := submit(view); err != nil {
+					return err
+				}
+			}
+			return readErr
+		})
+		if readErr != nil {
+			break
+		}
+	}
+	if orderedErr != nil {
+		return nil, orderedErr
+	}
+	for drained < submitted {
+		if err := drain(); err != nil {
+			return nil, err
+		}
+	}
+	if readErr != nil {
+		return nil, readErr
+	}
+	return rows, ctx.Err()
+}
+
+func (b *selectBatch) scan(ctx context.Context, plan selectPlan, caches *readCaches, limits prom.QueryLimits, uniqueRows bool, maxChunkBytes int64) {
+	b.accounting = queryAccounting{limits: limits, uniqueRows: uniqueRows, maxChunkBytes: maxChunkBytes}
+	plan.rowBatch = b.input
+	if plan.visitSamples != nil {
+		plan.visitSamples = func(key labels.Labels, samples []sample) bool {
+			b.samples = append(b.samples, samples...)
+			b.rows = append(b.rows, selectBatchRow{key: key, end: len(b.samples)})
+			return true
+		}
+	}
+	if plan.visitFloats != nil {
+		plan.visitFloats = func(key labels.Labels, floats []points.Point) {
+			b.floats = append(b.floats, floats...)
+			b.rows = append(b.rows, selectBatchRow{key: key, end: len(b.floats), float: true})
+		}
+	}
+	b.series, b.err = b.part.selectRows(ctx, plan, caches, &b.accounting, &b.builder, nil)
+}
