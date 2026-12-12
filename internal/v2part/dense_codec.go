@@ -6,6 +6,8 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+
+	"github.com/go-graphite/go-carbon/internal/sealrollup"
 )
 
 const maxDenseSlots = 4096
@@ -27,18 +29,14 @@ type denseRecord struct {
 }
 
 func decodeSingleton(slot int64, b []byte) (denseRecord, error) {
-	if len(b) != 26 || b[0] != 1 || b[1] > 1 || slot < 0 {
+	if slot < 0 {
 		return denseRecord{}, errors.New("invalid sealed archive record")
 	}
-	t := binary.BigEndian.Uint64(b[2:10])
-	order := binary.BigEndian.Uint64(b[18:])
-	if t == 0 || t > math.MaxUint32 || order == 0 {
-		return denseRecord{}, errors.New("invalid sealed archive record clock/order")
+	sample, order, correction, err := sealrollup.ReadRecord(b)
+	if err != nil {
+		return denseRecord{}, err
 	}
-	return denseRecord{
-		Slot: slot, Time: int64(t), Bits: binary.BigEndian.Uint64(b[10:18]),
-		Order: order, Correction: b[1] != 0,
-	}, nil
+	return denseRecord{Slot: slot, Time: sample.Time, Bits: sample.Bits, Order: order, Correction: correction}, nil
 }
 
 func zigzag(v int64) uint64 { return uint64(v<<1) ^ uint64(v>>63) }

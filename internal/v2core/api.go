@@ -1,5 +1,5 @@
-// Package v2core opens offline native owners and pins their immutable archive
-// parts for inventory and row reads.
+// Package v2core opens offline native owners for inventory, archive reads and
+// explicit replay of pending archive rows.
 package v2core
 
 import (
@@ -21,11 +21,17 @@ var ErrNoCatalog = errors.New("no committed native catalog")
 // Use Snapshot to read the catalog and its rows.
 type Engine struct {
 	path    string
+	root    *os.Root
 	lock    *os.File
 	parts   []part
 	byScope map[v2part.Scope]int
 	names   map[nameID]string
 	packed  *packedCatalog
+
+	catalogOwner string
+	meta         catalog
+	pending      pendingView
+	l0Stats      L0Stats
 
 	mu        sync.Mutex
 	closing   bool
@@ -55,12 +61,11 @@ func OpenReadOnly(ctx context.Context, path string) (_ *Engine, err error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = root.Close() }()
 	lock, err := lockReadOnly(root)
 	if err != nil {
-		return nil, fmt.Errorf("lock native owner: %w", err)
+		return nil, fmt.Errorf("lock native owner: %w", errors.Join(err, root.Close()))
 	}
-	e := &Engine{path: path, lock: lock, byScope: make(map[v2part.Scope]int), names: make(map[nameID]string)}
+	e := &Engine{path: path, root: root, lock: lock, byScope: make(map[v2part.Scope]int), names: make(map[nameID]string)}
 	if err := e.load(ctx, root); err != nil {
 		return nil, errors.Join(err, e.Close())
 	}
@@ -89,7 +94,7 @@ func (e *Engine) Close() error {
 		for _, p := range e.parts {
 			e.closeErr = errors.Join(e.closeErr, p.pin.Close())
 		}
-		e.closeErr = errors.Join(e.closeErr, e.lock.Close())
+		e.closeErr = errors.Join(e.closeErr, e.root.Close(), e.lock.Close())
 	})
 	return e.closeErr
 }

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"time"
 	"unicode/utf8"
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
@@ -87,11 +86,6 @@ func metadataValue(m chunkstore.Metadata, order uint64, group v2part.Group, newe
 	return append(b, policy...), nil
 }
 
-func monthPartition(timestamp int64) int64 {
-	y, m, _ := time.Unix(timestamp, 0).UTC().Date()
-	return time.Date(y, m, 1, 0, 0, 0, 0, time.UTC).Unix()
-}
-
 type partRows struct {
 	rows     []v2part.Row
 	coverage v2part.Coverage
@@ -165,7 +159,7 @@ func (m *materializer) addSnapshot(snapshot chunkstore.Snapshot) error {
 				return fmt.Errorf("unresolved ring-slot versions in archive %d", index)
 			}
 			seen[k.BlockStart] = true
-			k.Partition = monthPartition(t)
+			k.Partition = v2part.MonthPartition(t)
 			partitions[k.Partition] = true
 			newest = max(newest, t)
 			if _, err := m.add(k, sealrollup.EncodeRecord(sealrollup.Sample{Time: t, Bits: math.Float64bits(point.Value)}, m.plan.Order), t, clock); err != nil {
@@ -192,7 +186,7 @@ func (m *materializer) addSnapshot(snapshot chunkstore.Snapshot) error {
 	if err != nil {
 		return err
 	}
-	partitions[monthPartition(newest)] = true // carries policy for empty metrics too
+	partitions[v2part.MonthPartition(newest)] = true // carries policy for empty metrics too
 	k.Archive, k.BlockStart = v2part.MetadataArchive, 0
 	for p := range partitions {
 		k.Partition = p

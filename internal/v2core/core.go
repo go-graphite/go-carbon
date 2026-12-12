@@ -19,11 +19,12 @@ import (
 )
 
 const (
-	firstOwner           = "owner-000"
-	stagePrefix          = ".owner-stage-"
-	catalogVersion       = 1
-	packedCatalogVersion = 2
-	maxParts             = 1 << 20
+	firstOwner            = "owner-000"
+	stagePrefix           = ".owner-stage-"
+	catalogVersion        = 1
+	packedCatalogVersion  = 2
+	pendingCatalogVersion = 3
+	maxParts              = 1 << 20
 )
 
 // Keep the predecessor's digest-keyed descriptor bindings. Its frontier and
@@ -48,6 +49,7 @@ type catalog struct {
 	Version int
 	Names   []nameBinding `json:",omitempty"`
 	Packed  *packedHeader `json:",omitempty"`
+	Pending []l0Segment   `json:",omitempty"`
 }
 
 type part struct {
@@ -102,6 +104,9 @@ func (e *Engine) load(ctx context.Context, root *os.Root) error {
 	if len(e.parts) == 0 {
 		return ErrNoCatalog
 	}
+	if len(e.meta.Pending) > 0 {
+		return e.loadL0(ctx, root, e.catalogOwner)
+	}
 	return nil
 }
 
@@ -123,11 +128,14 @@ func (e *Engine) loadOwner(ctx context.Context, root *os.Root, name string) (err
 			return err
 		}
 		switch {
-		case c.Version == catalogVersion && c.Packed == nil:
+		case c.Version == catalogVersion && c.Packed == nil && len(c.Pending) == 0:
 			if err := e.addNames(c.Names); err != nil {
 				return err
 			}
-		case c.Version == packedCatalogVersion && c.Packed != nil && len(c.Names) == 0:
+		case c.Packed != nil && len(c.Names) == 0 &&
+			(c.Version == packedCatalogVersion && len(c.Pending) == 0 ||
+				c.Version == pendingCatalogVersion && len(c.Pending) > 0 && len(c.Pending) <= maxL0Segments):
+			e.catalogOwner, e.meta = name, c
 			e.packed, err = readPackedCatalog(ctx, db, *c.Packed)
 			if err != nil {
 				return err

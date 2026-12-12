@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -93,4 +94,17 @@ func PutRecord(b *[26]byte, p Sample, order uint64, correction bool) {
 	binary.BigEndian.PutUint64(b[2:10], uint64(p.Time))
 	binary.BigEndian.PutUint64(b[10:18], p.Bits)
 	binary.BigEndian.PutUint64(b[18:], order)
+}
+
+// ReadRecord decodes a singleton archive value and preserves its float bits.
+func ReadRecord(b []byte) (sample Sample, order uint64, correction bool, err error) {
+	if len(b) != 26 || b[0] != 1 || b[1] > 1 {
+		return Sample{}, 0, false, errors.New("invalid sealed archive record")
+	}
+	t := binary.BigEndian.Uint64(b[2:10])
+	order = binary.BigEndian.Uint64(b[18:])
+	if t == 0 || t > math.MaxUint32 || order == 0 {
+		return Sample{}, 0, false, errors.New("invalid sealed archive record clock/order")
+	}
+	return Sample{Time: int64(t), Bits: binary.BigEndian.Uint64(b[10:18])}, order, b[1] == 1, nil
 }
