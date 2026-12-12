@@ -45,6 +45,8 @@ type syncCommand struct {
 	sync           syncOptions
 	copy           copyOptions
 	live           syncLiveOptions
+	fillNames      string
+	planOnly       bool
 	legacyJournal  bool
 	explicit       map[string]bool
 	resuming       bool
@@ -112,6 +114,8 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	flags.DurationVar(&c.live.hostWait, "host-wait", 30*time.Minute, "busy-store wait budget; restart failures are always retried until cancellation")
 	flags.IntVar(&c.live.copyAttempts, "copy-attempts", 6, "copy engine runs per name list, resuming its journal")
 	flags.StringVar(&c.live.copyEngine, "copy-engine", syncCopyEngineMetric, "metric: metric engine (/v1/transfer/pull, target wins); native: names absent on the target go whole through the native bulk path (/v1/native/pull) when the donor and target both serve it, while names the target holds, failed ranges and stores without the endpoint use the metric engine. The target admits store-native-import-concurrency native pulls at once; may be changed on --resume")
+	flags.StringVar(&c.fillNames, "fill-names", "", "copy only these donor/name pairs using native windows; TSV with zero-based donor index and name, sorted by donor then name")
+	flags.BoolVar(&c.planOnly, "plan-only", false, "validate and summarize --fill-names without opening stores or writing state")
 	if err := flags.Parse(args); err != nil {
 		return c, err
 	}
@@ -230,9 +234,23 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	if c.ready.proofOnly && (c.ready.noReady || c.ready.proofBlock == "" || c.legacyJournal || len(c.ready.gapSelection) > 0) {
 		return c, errors.New("--ready-proof-only requires --ready, --ready-block, directory state and no --gapfill-window")
 	}
+	if c.planOnly && c.fillNames == "" {
+		return c, errors.New("--plan-only requires --fill-names")
+	}
+	if c.fillNames != "" {
+		if !native || c.legacyJournal || c.sync.ring == "" || !c.ready.noReady || c.sync.noCopy || c.sync.noVerify ||
+			c.sync.rescanAll || c.sync.changedSince != 0 || c.copy.names != "" || c.copy.prefix != "" {
+			return c, errors.New("--fill-names requires window-only sync with directory state and --ring; incompatible with READY, verification overrides, --names, --prefix and --changed-since")
+		}
+	}
 	// The block changes flag-bound fields below. Preserve the actual inputs
 	// so resume can reload the same block and reconstruct that scope.
 	c.captureConfig(flags)
+	if c.fillNames != "" {
+		// End with the native receipts. This mode derives the behavior each
+		// time; its saved flags must remain valid input to the parser.
+		c.sync.noVerify = true
+	}
 	if c.ready.proofBlock != "" && !c.ready.noReady {
 		proof, ready, err := loadReadyProof(c.sync, c.ready)
 		if err != nil {
@@ -313,6 +331,15 @@ func SyncMain(ctx context.Context, args []string) error {
 		}
 	}
 	c.copy.to, c.copy.froms = c.sync.to, append([]string(nil), c.sync.from...)
+	if c.fillNames != "" {
+		if err := c.loadFillSelection(ctx); err != nil {
+			return err
+		}
+		if c.planOnly {
+			c.printFillPlan()
+			return nil
+		}
+	}
 	if c.timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.timeout)

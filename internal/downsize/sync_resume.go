@@ -59,7 +59,7 @@ func (c *syncCommand) restoreConfig(flags *flag.FlagSet, resume string) error {
 	overrides := map[string]string{}
 	for name := range c.explicit {
 		switch name {
-		case "resume", "retry-window-selections", "retry-quarantine":
+		case "resume", "retry-window-selections", "retry-quarantine", "plan-only":
 		// Batch caps change only how names are grouped into pulls, never which
 		// names or windows are copied: receipts are exact name sets and ranges.
 		case "max-batch-bytes", "max-batch-names":
@@ -150,7 +150,7 @@ func (c *syncCommand) captureConfig(flags *flag.FlagSet) {
 		switch f.Name {
 		// copy-engine is chosen per invocation and never saved, so a state
 		// written by this build still resumes with older builds.
-		case "resume", "from", "allow-fresh-start", "copy-engine", "retry-window-selections", "retry-quarantine":
+		case "resume", "from", "allow-fresh-start", "copy-engine", "retry-window-selections", "retry-quarantine", "plan-only":
 			return
 		}
 		c.config.Flags[f.Name] = f.Value.String()
@@ -168,6 +168,9 @@ func (c *syncCommand) captureConfig(flags *flag.FlagSet) {
 	}
 	if !c.ready.proofOnly {
 		delete(c.config.Flags, "ready-proof-only")
+	}
+	if c.fillNames == "" {
+		delete(c.config.Flags, "fill-names")
 	}
 }
 
@@ -187,7 +190,7 @@ func (c *syncCommand) saveConfig() error {
 	}
 	// Keep local input files beside the journal. --resume survives a different
 	// working directory and removal of the original ring/name/block descriptor.
-	for _, name := range []string{"ring", "names", "block", "ready-block"} {
+	for _, name := range []string{"ring", "names", "block", "ready-block", "fill-names"} {
 		path := c.config.Flags[name]
 		if path == "" {
 			continue
