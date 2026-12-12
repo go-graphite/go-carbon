@@ -26,19 +26,8 @@ func (r *Reader) SelectGroupedRangeInProcess(ctx context.Context, req prom.Selec
 		return nil, nil, true, err
 	}
 	defer r.mu.RUnlock()
-	if r.workers.max > 1 {
-		return nil, nil, false, nil
-	}
-	var block *sealedBlock
-	for i := range blocks {
-		if plan.matchesBlock(blocks[i]) {
-			if block != nil {
-				return nil, nil, false, nil
-			}
-			block = &blocks[i]
-		}
-	}
-	if block == nil || block.manifestPin != (v2part.Digest{}) {
+	block := r.singleLocalSelectBlock(blocks, plan)
+	if block == nil {
 		return nil, nil, false, nil
 	}
 
@@ -61,4 +50,26 @@ func (r *Reader) SelectGroupedRangeInProcess(ctx context.Context, req prom.Selec
 	}
 	rows, err = collectSelectRows(ctx, []storage.SeriesSet{&importedSeriesSet{remaining: rawRows}}, false, false, nil)
 	return rows, nil, true, err
+}
+
+// A single local block has disjoint label ranges and can be scanned serially
+// without retaining rows for a historical merge.
+func (r *Reader) singleLocalSelectBlock(blocks []sealedBlock, plan selectPlan) *sealedBlock {
+	if r.workers.max > 1 {
+		return nil
+	}
+	var block *sealedBlock
+	for i := range blocks {
+		if plan.matchesBlock(blocks[i]) {
+			if block != nil {
+				return nil
+			}
+			block = &blocks[i]
+		}
+	}
+	if block != nil && block.manifestPin != (v2part.Digest{}) {
+		return nil
+	}
+
+	return block
 }

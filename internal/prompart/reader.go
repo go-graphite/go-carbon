@@ -477,7 +477,10 @@ func (r *Reader) visitSelect(ctx context.Context, req prom.SelectRequest, accoun
 		return err
 	}
 	defer r.mu.RUnlock()
+	return r.visitPinnedSelect(ctx, req, blocks, plan, accounting, visit)
+}
 
+func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, blocks []sealedBlock, plan selectPlan, accounting *queryAccounting, visit func([]storage.SeriesSet, selectPlan, *publicprom.ReadWindows) error) error {
 	windows := selectReadWindows(req)
 	// Limited queries account for the full fetch and clip the merged rows.
 	if accounting.limits == (prom.QueryLimits{}) && accounting.maxChunkBytes == 0 {

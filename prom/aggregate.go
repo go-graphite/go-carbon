@@ -6,6 +6,8 @@ import (
 	"math"
 	"slices"
 
+	"github.com/go-graphite/go-carbon/points"
+
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/util/kahansum"
@@ -140,25 +142,44 @@ func (a *Aggregator) group(ls labels.Labels) (*aggregateGroup, error) {
 // Add consumes an ordered Select row. The next call may reuse its samples.
 // Leave histogram and start-timestamp semantics to the query evaluator.
 func (a *Aggregator) Add(ctx context.Context, ls labels.Labels, samples []SelectSample) error {
-	if err := ctx.Err(); err != nil {
+	if err := a.chargeRow(ctx, len(samples)); err != nil {
 		return err
 	}
-	if a.steps+len(samples) > maxRangeWork-a.work {
-		return ErrAggregateDecline
-	}
-	a.work += a.steps + len(samples)
 	for i, sample := range samples {
 		if sample.Histogram != nil || sample.StartTimestamp != 0 ||
 			i > 0 && sample.Timestamp <= samples[i-1].Timestamp {
 			return ErrAggregateDecline
 		}
 	}
+	return a.addOrdered(ctx, ls, samples, nil)
+}
+
+// AddFloatRun consumes a borrowed, clipped run of strictly ordered floats.
+func (a *Aggregator) AddFloatRun(ctx context.Context, ls labels.Labels, run []points.Point) error {
+	if err := a.chargeRow(ctx, len(run)); err != nil {
+		return err
+	}
+	return a.addOrdered(ctx, ls, nil, run)
+}
+
+func (a *Aggregator) chargeRow(ctx context.Context, n int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.steps+n > maxRangeWork-a.work {
+		return ErrAggregateDecline
+	}
+	a.work += a.steps + n
+	return nil
+}
+
+func (a *Aggregator) addOrdered(ctx context.Context, ls labels.Labels, samples []SelectSample, run []points.Point) error {
 	group, err := a.group(ls)
 	if err != nil {
 		return err
 	}
 	a.counts.Series++
-	a.counts.Samples += int64(len(samples))
+	a.counts.Samples += int64(len(samples) + len(run))
 	group.last = int(a.counts.Series)
 	i := 0
 	for step := range a.steps {
@@ -166,14 +187,24 @@ func (a *Aggregator) Add(ctx context.Context, ls labels.Labels, samples []Select
 			return ctx.Err()
 		}
 		ts := a.req.Start + int64(step)*a.req.Step
-		for i < len(samples) && samples[i].Timestamp <= ts {
-			i++
+		var timestamp int64
+		var v float64
+		if run != nil {
+			for i < len(run) && run[i].Timestamp <= ts {
+				i++
+			}
+			if i != 0 {
+				timestamp, v = run[i-1].Timestamp, run[i-1].Value
+			}
+		} else {
+			for i < len(samples) && samples[i].Timestamp <= ts {
+				i++
+			}
+			if i != 0 {
+				timestamp, v = samples[i-1].Timestamp, samples[i-1].Value
+			}
 		}
-		if i == 0 {
-			continue
-		}
-		sample := samples[i-1]
-		if sample.Timestamp <= ts-a.req.Lookback || value.IsStaleNaN(sample.Value) {
+		if i == 0 || timestamp <= ts-a.req.Lookback || value.IsStaleNaN(v) {
 			continue
 		}
 		if group.cells == nil {
@@ -186,7 +217,7 @@ func (a *Aggregator) Add(ctx context.Context, ls labels.Labels, samples []Select
 		if group.firstSampled == 0 {
 			group.firstSampled = group.last
 		}
-		a.accumulate(&group.cells[step], sample.Value)
+		a.accumulate(&group.cells[step], v)
 		group.lastSampled = group.last
 	}
 	return nil

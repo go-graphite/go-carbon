@@ -184,7 +184,11 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			sourceSeries = chunkMetadata
 			series, err = selectPromSamples(ctx, source, req, limits, pack)
 		case demand && !joinHint && aggregateMode == prom.SelectAggregateMode && req.Aggregate.Op != prom.AggregateNone:
-			series, aggregate, err = parts.SelectAggregate(ctx, req)
+			if local != nil {
+				series, aggregate, err = parts.SelectAggregateInProcess(ctx, req)
+			} else {
+				series, aggregate, err = parts.SelectAggregate(ctx, req)
+			}
 			if errors.Is(err, prom.ErrAggregateDecline) {
 				series, err = selectPromSamples(ctx, source, req, limits, pack)
 			}
