@@ -41,7 +41,7 @@ type selectBatch struct {
 // At most one batch per admitted lane is outstanding, even if an earlier
 // batch is slow. Draining and decoding share the reader's existing lane cap.
 func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lanes int, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {
-	ctx, cancel := context.WithCancel(ctx)
+	var cancel context.CancelFunc
 	pushed := plan.visitSamples != nil || plan.visitFloats != nil
 	// With pushed rows, the caller uses its lane to consume the ordered
 	// stream. It must not block producing a later batch itself.
@@ -49,11 +49,13 @@ func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lan
 	if pushed {
 		slots--
 	}
-	batches := make([]selectBatch, slots)
+	var batches []selectBatch
 	defer func() {
-		cancel()
-		for i := range batches {
-			batches[i].done.Wait()
+		if cancel != nil {
+			cancel()
+			for i := range batches {
+				batches[i].done.Wait()
+			}
 		}
 	}()
 
@@ -89,21 +91,19 @@ func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lan
 		return b.err
 	}
 
-	var pending []selectSourceRow
-	var pendingBytes uint64
 	var orderedErr error
-	submit := func(part *sealedPart) error {
+	launch := func(part *sealedPart, input []selectSourceRow) ([]selectSourceRow, error) {
 		if submitted-drained == slots {
 			if orderedErr = drain(); orderedErr != nil {
-				return orderedErr
+				return nil, orderedErr
 			}
 		}
 		b := &batches[submitted%slots]
 		// Sparse readers may reuse the view struct after the callback. Its
 		// row storage and data files remain pinned for the whole Select.
 		b.part = *part
-		pendingBytes = 0
-		b.input, pending = pending, b.input[:0]
+		recycled := b.input[:0]
+		b.input = input
 		submitted++
 		scan := func() {
 			b.scan(ctx, plan, r.caches, accounting.limits, accounting.uniqueRows, accounting.maxChunkBytes)
@@ -119,7 +119,32 @@ func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lan
 		} else {
 			b.done.Go(scan)
 		}
-		return nil
+		return recycled, nil
+	}
+
+	var pending, first []selectSourceRow
+	var firstPart sealedPart
+	var pendingBytes uint64
+	submit := func(part *sealedPart) error {
+		pendingBytes = 0
+		if batches == nil {
+			if first == nil {
+				firstPart, first, pending = *part, pending, nil
+				return nil
+			}
+			// With only one batch, keep the same serial decode and
+			// evaluation. Exact-name postings may leave very few hits
+			// after the other matchers and time bounds are applied.
+			ctx, cancel = context.WithCancel(ctx)
+			batches = make([]selectBatch, slots)
+			if _, err := launch(&firstPart, first); err != nil {
+				return err
+			}
+			first = nil
+		}
+		var err error
+		pending, err = launch(part, pending)
+		return err
 	}
 
 	var readErr error
@@ -127,7 +152,7 @@ func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lan
 		readErr = parts[i].visitQueryParts(ctx, plan, func(view *sealedPart) error {
 			readErr := view.visitSelectRows(ctx, plan, r.caches, func(ordinal int, run run) error {
 				if pending == nil {
-					pending = make([]selectSourceRow, 0, selectBatchRows)
+					pending = make([]selectSourceRow, 0, 32)
 				}
 				pending = append(pending, selectSourceRow{ordinal, run})
 				pendingBytes += run.Bytes
@@ -149,6 +174,14 @@ func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lan
 	}
 	if orderedErr != nil {
 		return nil, orderedErr
+	}
+	if first != nil {
+		plan.rowBatch = first
+		var err error
+		rows, err = firstPart.selectRows(ctx, plan, r.caches, accounting, &builder, nil)
+		if err != nil {
+			return nil, err
+		}
 	}
 	for drained < submitted {
 		if err := drain(); err != nil {
@@ -231,9 +264,7 @@ func (b *selectBatch) drainPushed(ctx context.Context, plan selectPlan) error {
 		}
 		// A delivered buffer belongs to the caller until it acknowledges
 		// the handoff, including when evaluation declines or is canceled.
-		err := b.consumePushed(ctx, plan)
-		b.consumed <- struct{}{}
-		if err != nil {
+		if err := b.consumePushed(ctx, plan); err != nil {
 			return err
 		}
 		if final {
@@ -244,6 +275,7 @@ func (b *selectBatch) drainPushed(ctx context.Context, plan selectPlan) error {
 }
 
 func (b *selectBatch) consumePushed(ctx context.Context, plan selectPlan) error {
+	defer func() { b.consumed <- struct{}{} }()
 	// Publish the successful prefix before a scan error. A caller that
 	// declines in that prefix wins over a later storage error.
 	var samples, floats int

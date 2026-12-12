@@ -101,11 +101,16 @@ func (r *Reader) selectBlock(ctx context.Context, block *sealedBlock, plan selec
 		defer r.workers.active.Add(-1)
 	}
 	unlimited := accounting.limits == (prom.QueryLimits{}) && accounting.maxChunkBytes == 0
+	bounds := block.manifest.SourceBounds
+	// A pushed range covering the whole source block can spend most of
+	// its time handing off decoded samples. Stream it in the caller.
+	wholeBlockRange := plan.visitSamples != nil && plan.visitFloats == nil &&
+		plan.window.start <= bounds.MinTime && plan.window.end >= bounds.MaxTime-1
 	if r.s3QueryWorkers != 1 && r.workers.max > 1 && hasParallelSelectWork(parts, plan) {
 		// Local parts can share spare lanes even when all hits are in one
 		// part. Leave cross-block series deduplication and S3 scans on
 		// their existing paths.
-		if block.manifestPin == (v2part.Digest{}) && !plan.labelsOnly && (accounting.uniqueRows || accounting.limits.MaxFetchedSeries == 0) {
+		if block.manifestPin == (v2part.Digest{}) && !plan.labelsOnly && !wholeBlockRange && (accounting.uniqueRows || accounting.limits.MaxFetchedSeries == 0) {
 			lanes := r.workers.acquire(r.workers.max)
 			if lanes > 1 {
 				defer r.workers.release(lanes)
