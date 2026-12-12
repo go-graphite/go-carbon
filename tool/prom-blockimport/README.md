@@ -259,9 +259,13 @@ prom-label-resident-bytes = 134217728
 ```
 
 - `prom-select-workers` caps the lanes per wide Select, including its calling
-  goroutine. Requests share the spare lanes and use the read order of the
-  inventory when joining results. Selects with request-local series, chunk,
-  or sample limits use the serial walk to preserve limit precedence.
+  goroutine. Requests share the spare lanes. A local sealed scan with a
+  second selected batch decodes ordered batches of at most 512 source rows
+  or 1 MiB on spare lanes, also within one part, and the caller consumes
+  them in source order. Series, chunk and sample limits are charged on the
+  ordered prefix, so a limit or error keeps its serial position. Long pushed
+  ranges (six hours or more, or a whole source block), cross-block series
+  deduplication and S3 scans keep their existing paths.
 - `prom-row-read-bytes` caps how many bytes of mapped run records each part
   may inspect for cold pages per scan. On Linux, consecutive cold pages can
   be warmed with a positional read through the verified image descriptor.
