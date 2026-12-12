@@ -22,39 +22,16 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-func expandTestImageTuples(t *testing.T, raw []byte) ([]byte, int) {
+func installMappedImageFixture(t *testing.T, dest, fixture string) string {
 	t.Helper()
-	digest := v2part.Digest(raw[len(indexCompactImageMagic) : indexImageHeader-sha256.Size])
-	sections, err := parseIndexSections(raw, digest)
+	raw, err := os.ReadFile(filepath.Join("testdata", "mapped-images", fixture))
 	if err != nil {
 		t.Fatal(err)
 	}
-	wider := slices.Clone(raw[:indexImageHeader+imageDirectorySize])
-	imageOrder.PutUint64(wider[indexImageHeader+imageTupleIDs*8:], uint64(len(sections[imageTupleIDs])/3)*4)
-	for i, section := range sections[:imagePairNames] {
-		switch i {
-		case imageTupleIDs:
-			for len(section) > 0 {
-				id := uint32(section[0]) | uint32(section[1])<<8 | uint32(section[2])<<16
-				wider = imageOrder.AppendUint32(wider, id)
-				section = section[3:]
-			}
-		case imageTupleEnds:
-			for len(section) > 0 {
-				wider = imageOrder.AppendUint32(wider, imageOrder.Uint32(section)/3*4)
-				section = section[4:]
-			}
-		default:
-			wider = append(wider, section...)
-		}
-	}
-	end := len(wider)
-	endOfPairs := len(raw) - len(sections[imagePairValueOrder])
-	tail := endOfPairs - imagePairDirectorySize
-	for _, section := range sections[imagePairNames:imagePairValueOrder] {
-		tail -= len(section)
-	}
-	return append(wider, raw[tail:endOfPairs]...), end
+	digest := v2part.Digest(raw[len(indexImageMagic) : indexImageHeader-sha256.Size])
+	path := filepath.Join(dest, indexImageName(digest))
+	replaceTestImage(t, path, raw)
+	return path
 }
 
 func TestMappedIndexSelectParity(t *testing.T) {
@@ -90,49 +67,24 @@ func TestMappedIndexSelectParity(t *testing.T) {
 	}
 	legacyImages := t.TempDir()
 	hashImages := t.TempDir()
-	files, err := filepath.Glob(filepath.Join(images, "*.mmap"))
+	installMappedImageFixture(t, legacyImages, "GCPMAPS1")
+	installMappedImageFixture(t, legacyImages, "GCPMAPS2")
+	installMappedImageFixture(t, hashImages, "GCPMAPS3")
+	path := installMappedImageFixture(t, hashImages, "GCPMAPS4")
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	withPairs := 0
-	for _, path := range files {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !compactIndexImage(string(raw[:len(indexImageMagic)])) {
-			t.Fatal("small dictionary used full-width IDs")
-		}
-		// S4 appends its value order to the unmodified S3 payload.
-		digest := v2part.Digest(raw[len(indexImageMagic) : indexImageHeader-sha256.Size])
-		sections, err := parseIndexSections(raw, digest)
-		if err != nil {
-			t.Fatal(err)
-		}
-		hashOnly := slices.Clone(raw[:len(raw)-len(sections[imagePairValueOrder])])
-		copy(hashOnly, indexCompactImageMagic)
-		if err := os.WriteFile(filepath.Join(hashImages, filepath.Base(path)), rehashTestImage(hashOnly), 0400); err != nil {
-			t.Fatal(err)
-		}
-		// Recreate a pre-compact image for the compatibility check below.
-		// Leave one legacy image with pair postings and omit them in the other.
-		var end int
-		raw, end = expandTestImageTuples(t, raw)
-		if end+imagePairDirectorySize < len(raw) {
-			withPairs++
-			copy(raw, indexPairImageMagic)
-		} else {
-			raw = raw[:end]
-			copy(raw, indexImageMagic)
-		}
-		raw = rehashTestImage(raw)
-		if err := os.WriteFile(filepath.Join(legacyImages, filepath.Base(path)), raw, 0400); err != nil {
-			t.Fatal(err)
-		}
+	// The S4 fixture has value order and the S3 fixture has no pair postings.
+	// Also exercise the S3 hash-only directory by dropping S4's value order.
+	digest := v2part.Digest(raw[len(indexImageMagic) : indexImageHeader-sha256.Size])
+	sections, err := parseIndexSections(raw, digest)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if withPairs != 1 {
-		t.Fatalf("wrote %d pair images, want one", withPairs)
-	}
+	hashOnlyFixture := raw[:len(raw)-len(sections[imagePairValueOrder])]
+	copy(hashOnlyFixture, indexCompactImageMagic)
+	replaceTestImage(t, path, rehashTestImage(hashOnlyFixture))
 	options := ReaderOptions{PostingsCacheBytes: 32 << 10, BlocksCacheBytes: 1 << 20}
 	decoded := openTestReader(t, root, options)
 	options.MmapIndexDir = images

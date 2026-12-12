@@ -27,6 +27,7 @@ const (
 	indexPairImageMagic    = "GCPMAPS2"
 	indexCompactImageMagic = "GCPMAPS3"
 	indexValueImageMagic   = "GCPMAPS4"
+	indexGroupedImageMagic = "GCPMAPS5"
 	indexImageHeader       = len(indexImageMagic) + 2*sha256.Size
 )
 
@@ -65,14 +66,19 @@ func parseIndexSections(raw []byte, digest v2part.Digest) ([imageSections][]byte
 		return sections, errIndexImage
 	}
 	magic := string(raw[:len(indexImageMagic)])
-	if magic != indexImageMagic && magic != indexPairImageMagic && magic != indexCompactImageMagic && magic != indexValueImageMagic {
+	if magic != indexImageMagic && magic != indexPairImageMagic && magic != indexCompactImageMagic && magic != indexValueImageMagic && magic != indexGroupedImageMagic {
 		return sections, errIndexImage
 	}
 	directory := raw[indexImageHeader : indexImageHeader+imageDirectorySize]
 	body := raw[indexImageHeader+imageDirectorySize:]
 	for i, stride := range imageStrides[:imagePairValueOrder] {
-		if i == imageTupleIDs && compactIndexImage(magic) {
-			stride = 6
+		if i == imageTupleIDs {
+			switch {
+			case magic == indexGroupedImageMagic:
+				stride = 1
+			case compactIndexImage(magic):
+				stride = 6
+			}
 		}
 		if i == imagePairNames {
 			if magic == indexImageMagic {
@@ -90,7 +96,7 @@ func parseIndexSections(raw []byte, digest v2part.Digest) ([imageSections][]byte
 		sections[i], body = body[:n:n], body[n:]
 		directory = directory[8:]
 	}
-	if magic == indexValueImageMagic {
+	if magic == indexValueImageMagic || magic == indexGroupedImageMagic {
 		n := len(sections[imagePairs]) / imagePairBytes
 		if n == 0 || len(body) != n*4 {
 			return sections, errIndexImage
@@ -105,7 +111,7 @@ func parseIndexSections(raw []byte, digest v2part.Digest) ([imageSections][]byte
 }
 
 func compactIndexImage(magic string) bool {
-	return magic == indexCompactImageMagic || magic == indexValueImageMagic
+	return magic == indexCompactImageMagic || magic == indexValueImageMagic || magic == indexGroupedImageMagic
 }
 
 // Read through the pinned descriptor so hashing need not fault the serving
@@ -240,6 +246,19 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 		imageChunkEnds:   uint64(len(chunkEnds)) * 4,
 		imageSymbols:     symbolsBytes,
 	}
+	var tupleGroups, tupleGroupEnds imageSection
+	defer func() { err = errors.Join(err, tupleGroups.close(), tupleGroupEnds.close()) }()
+	var grouped bool
+	if idBytes == 3 && len(pairs.entries) != 0 {
+		grouped, err = buildImageTupleGroups(ctx, root, q, &tupleGroups, &tupleGroupEnds)
+		if err != nil {
+			return err
+		}
+		if grouped {
+			sizes[imageTupleIDs] = uint64(tupleGroups.size)
+			sizes[imageTupleEnds] = uint64(tupleGroupEnds.size)
+		}
+	}
 	var directory [imageDirectorySize]byte
 	for i, n := range sizes[:imagePairNames] {
 		if n > math.MaxUint32 {
@@ -271,11 +290,15 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 		w.u64(uint64(r.MinMS))
 		w.u64(uint64(r.MaxMS))
 	}
-	for _, id := range q.pairs {
-		if idBytes == 3 {
-			w.u24(id)
-		} else {
-			w.u32(id)
+	if grouped {
+		w.copy(tupleGroups.read())
+	} else {
+		for _, id := range q.pairs {
+			if idBytes == 3 {
+				w.u24(id)
+			} else {
+				w.u32(id)
+			}
 		}
 	}
 	var offset uint32
@@ -296,8 +319,12 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 	if _, err := io.Copy(w.out, chunks.read()); err != nil {
 		return err
 	}
-	for _, ends := range q.offsets[1:] {
-		w.u32(ends * idBytes)
+	if grouped {
+		w.copy(tupleGroupEnds.read())
+	} else {
+		for _, ends := range q.offsets[1:] {
+			w.u32(ends * idBytes)
+		}
 	}
 	offset = 0
 	for _, symbol := range symbols {
@@ -321,6 +348,9 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 		pairs.write(&w)
 		if len(pairs.entries) != 0 {
 			magic = indexValueImageMagic
+			if grouped {
+				magic = indexGroupedImageMagic
+			}
 			pairs.writeValueOrder(&w, q.symbols)
 		}
 	} else if len(pairs.entries) != 0 {
@@ -366,6 +396,12 @@ type indexImageWriter struct {
 func (w *indexImageWriter) write(b []byte) {
 	if w.err == nil {
 		_, w.err = w.out.Write(b)
+	}
+}
+
+func (w *indexImageWriter) copy(r io.Reader) {
+	if w.err == nil {
+		_, w.err = io.Copy(w.out, r)
 	}
 }
 

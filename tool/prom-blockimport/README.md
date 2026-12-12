@@ -168,7 +168,14 @@ prefix, test each distinct value in that range and intersect the resulting
 postings with the other matchers. A regular expression that accepts an
 empty value subtracts the postings of nonempty values it rejects. The
 reader uses ordinary label checks when the value walk would cost more
-than scanning candidate rows. GCPMAPS1–3 images remain readable.
+than scanning candidate rows.
+
+GCPMAPS5 groups consecutive label tuples in blocks of up to 32 rows.
+Each group stores the local base and packed deltas for each label name
+and value column. The row ordinal locates the group and slot. The writer
+uses the dense representation for wide groups or when grouping would
+increase the size. It emits GCPMAPS5 only when the tuple payload and
+directory together are smaller. GCPMAPS1–4 images remain readable.
 
 The image is derived from the verified source part and adds local disk
 usage beyond the sealed part byte cap. The descriptor and manifest remain
