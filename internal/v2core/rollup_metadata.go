@@ -161,7 +161,9 @@ func (e *Engine) loadRollups(ctx context.Context, db *pebble.DB) (err error) {
 		if err != nil {
 			return fmt.Errorf("verify native rollup chunk %s: %w", path, err)
 		}
-		if err := pin.Close(); err != nil {
+		if e.rollupPins != nil && checkpoint == state.Current {
+			e.rollupPins[path] = pin
+		} else if err := pin.Close(); err != nil {
 			return err
 		}
 		e.files[path] = struct{}{}

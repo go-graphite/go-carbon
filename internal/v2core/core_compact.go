@@ -74,7 +74,7 @@ func (o maintenanceOptions) reach(step maintenanceStep) error {
 // OpenMaintenance opens a bootstrapped packed owner under its existing
 // exclusive root lock. Snapshots can remain open across Maintain calls.
 func OpenMaintenance(ctx context.Context, path string) (*Engine, error) {
-	e, err := OpenReadOnly(ctx, path)
+	e, err := openOwner(ctx, path, false)
 	if err != nil {
 		return nil, err
 	}

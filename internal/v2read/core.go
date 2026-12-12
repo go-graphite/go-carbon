@@ -1,0 +1,89 @@
+// Package v2read resolves exact Graphite names against one native snapshot.
+package v2read
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+
+	"github.com/go-graphite/go-carbon/internal/v2core"
+	"github.com/go-graphite/go-carbon/internal/v2part"
+)
+
+var (
+	ErrNotFound = errors.New("metric not found")
+	ErrRange    = errors.New("invalid render range")
+	ErrTooLarge = errors.New("render range exceeds point limit")
+)
+
+type snapshot interface {
+	Close() error
+	PackedID(v2part.Group, string) (uint64, bool, error)
+	LookupApplicationPolicy(uint64) (v2core.ApplicationPolicy, bool, error)
+	ScanMetricArchive(context.Context, v2part.Scope, uint64, uint32, []v2part.SlotRange, func(v2core.ArchiveCell) error) error
+	ScanMetricRollup(context.Context, uint64, uint32, []v2part.SlotRange, func(v2core.ArchiveCell) error) (int64, error)
+}
+
+// Reader owns one snapshot pin. Each request keeps it live from name
+// resolution through the last archive scan. Results own their storage.
+type Reader struct {
+	snapshot snapshot
+	group    v2part.Group
+	shards   map[uint16][]v2part.Scope
+
+	mu     sync.RWMutex
+	closed atomic.Bool
+}
+
+// New pins the current committed view. The caller must Close the reader
+// before closing its owner.
+func New(owner *v2core.Engine) (_ *Reader, err error) {
+	pin, err := owner.Snapshot()
+	if err != nil {
+		return nil, fmt.Errorf("snapshot: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, pin.Close())
+		}
+	}()
+	group, err := pin.PackedGroup()
+	if err != nil {
+		return nil, fmt.Errorf("policy: %w", err)
+	}
+	parts, err := pin.Parts()
+	if err != nil {
+		return nil, fmt.Errorf("snapshot: %w", err)
+	}
+	r := &Reader{snapshot: pin, group: group, shards: make(map[uint16][]v2part.Scope)}
+	for _, part := range parts {
+		if part.Scope.Group == group {
+			r.shards[part.Scope.VShard] = append(r.shards[part.Scope.VShard], part.Scope)
+		}
+	}
+	return r, nil
+}
+
+// Close rejects new requests, waits for current reads and releases the pin.
+func (r *Reader) Close() error {
+	r.closed.Store(true)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.snapshot.Close()
+}
+
+func (r *Reader) begin(ctx context.Context) error {
+	r.mu.RLock()
+	if r.closed.Load() {
+		r.mu.RUnlock()
+		return fmt.Errorf("snapshot: %w", os.ErrClosed)
+	}
+	if err := ctx.Err(); err != nil {
+		r.mu.RUnlock()
+		return fmt.Errorf("snapshot: %w", err)
+	}
+	return nil
+}

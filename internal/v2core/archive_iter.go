@@ -13,8 +13,12 @@ import (
 // order. Original sealed rows win. Folded replay rows keep their replay rank,
 // so compaction never changes the winner of a subsequent replay.
 func mergeArchive(ctx context.Context, pin *v2part.PinnedPart, pending map[string][26]byte, visit func(v2part.ArchiveRow) error) error {
+	return mergeArchiveRows(ctx, pin.ScanArchive, pending, visit)
+}
+
+func mergeArchiveRows(ctx context.Context, scan func(context.Context, func(v2part.ArchiveRow) error) error, pending map[string][26]byte, visit func(v2part.ArchiveRow) error) error {
 	if len(pending) == 0 {
-		return pin.ScanArchive(ctx, visit)
+		return scan(ctx, visit)
 	}
 	keys := make([]string, 0, len(pending))
 	for key := range pending {
@@ -30,7 +34,7 @@ func mergeArchive(ctx context.Context, pin *v2part.PinnedPart, pending map[strin
 		value := pending[key]
 		return visit(v2part.ArchiveRow{Row: v2part.Row{Key: keyBuf, Value: value[:]}, Replayed: true})
 	}
-	if err := pin.ScanArchive(ctx, func(row v2part.ArchiveRow) error {
+	if err := scan(ctx, func(row v2part.ArchiveRow) error {
 		for len(keys) > 0 {
 			switch bytes.Compare([]byte(keys[0]), row.Key) {
 			case -1:
