@@ -318,6 +318,10 @@ func (r *sourceChunkReader) readPayload(encoding chunkenc.Encoding, packedCount 
 	if err != nil {
 		return nil, err
 	}
+	return recoverSourceXOR(encoding, points, digest)
+}
+
+func recoverSourceXOR(encoding chunkenc.Encoding, points []sample, digest []byte) (chunkenc.Chunk, error) {
 	chunk, err := sourceXOR(points)
 	if err != nil {
 		return nil, err

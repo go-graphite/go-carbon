@@ -83,9 +83,10 @@ func (p *sourceChunkPlan) load(ctx context.Context, decoder *sourceChunkReader, 
 	return nil
 }
 
-// decodeCompact reads authenticated packed XOR points directly. Callers that
-// charge original chunk bytes still use load to recover the exact XOR bytes.
-func (p *sourceChunkPlan) decodeCompact(ctx context.Context, source *sourceChunkReader, decoder *sampleDecoder, run *sourceRun) ([]sample, error) {
+// decode reuses the packed points for Select. Legacy records still verify the
+// original XOR digest, while compact records authenticate the enclosing frame.
+// Callers that charge original chunk bytes use load to retain those bytes.
+func (p *sourceChunkPlan) decode(ctx context.Context, source *sourceChunkReader, decoder *sampleDecoder, run *sourceRun) ([]sample, error) {
 	clear(decoder.samples)
 	decoder.samples = decoder.samples[:0]
 	selected := run.chunks[:0]
@@ -96,25 +97,32 @@ func (p *sourceChunkPlan) decodeCompact(ctx context.Context, source *sourceChunk
 			return nil, err
 		}
 		chunk := run.chunks[entry.ordinal]
+		var points []sample
+		var err error
 		if entry.packedCount != 0 {
-			points, err := source.readPacked(entry.payload, entry.packedCount)
-			if err != nil {
-				return nil, fmt.Errorf("source chunk %d: %w", chunk.Ref, err)
-			}
-			deleted, err = decoder.appendPackedXOR(chunk, points, deleted)
-			if err != nil {
-				return nil, fmt.Errorf("decode source chunk %d: %w", chunk.Ref, err)
+			points, err = source.readPacked(entry.payload, entry.packedCount)
+			if err == nil && chunk.digest != nil {
+				var original chunkenc.Chunk
+				original, err = recoverSourceXOR(entry.encoding, points, chunk.digest)
+				// Retain the original bounds diagnostics on a legacy record
+				// whose verified samples disagree with the index.
+				if err == nil && (points[0].Timestamp != chunk.MinTime || points[len(points)-1].Timestamp != chunk.MaxTime) {
+					chunk.Chunk, points = original, nil
+				}
 			}
 		} else {
-			var err error
 			chunk.Chunk, err = source.readPayload(entry.encoding, 0, entry.payload, chunk.digest)
-			if err != nil {
-				return nil, fmt.Errorf("source chunk %d: %w", chunk.Ref, err)
-			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("source chunk %d: %w", chunk.Ref, err)
+		}
+		if points != nil {
+			deleted, err = decoder.appendPackedXOR(chunk, points, deleted)
+		} else {
 			it, deleted, err = decoder.appendChunk(chunk, it, deleted)
-			if err != nil {
-				return nil, fmt.Errorf("decode source chunk %d: %w", chunk.Ref, err)
-			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode source chunk %d: %w", chunk.Ref, err)
 		}
 		selected = append(selected, chunk)
 	}

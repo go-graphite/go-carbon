@@ -71,28 +71,34 @@ func TestSourceChunkPackedRoundTrip(t *testing.T) {
 			if !equalSourceRun(src, got) {
 				t.Fatal("packing changed the original chunk bytes or reference")
 			}
-			if version == compactSourceVersion {
-				withDeletion := src
-				withDeletion.deleted = tombstones.Intervals{{Mint: 3005, Maxt: 9005}}
-				encoded = writer.appendRun(encoded[:0], withDeletion, &desc)
-				var direct, original sampleDecoder
-				plan := sourceChunkPlan{window: sourceWindow{start: 1005, end: 100005}}
-				if err := reader.readRunPlan(encoded, &desc, &got, false, &plan); err != nil {
-					t.Fatal(err)
-				}
-				want, err := original.decode(t.Context(), withDeletion)
-				if err != nil {
-					t.Fatal(err)
-				}
-				points, err := plan.decodeCompact(t.Context(), &reader, &direct, &got)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !slices.EqualFunc(points, want, func(a, b sample) bool {
-					return a.Timestamp == b.Timestamp && a.StartTimestamp == b.StartTimestamp &&
-						math.Float64bits(a.Value) == math.Float64bits(b.Value)
-				}) || len(got.chunks) != 1 || got.chunks[0].Ref != meta.Ref {
-					t.Fatal("direct compact decode changed source samples or chunk metadata")
+			withDeletion := src
+			withDeletion.deleted = tombstones.Intervals{{Mint: 3005, Maxt: 9005}}
+			encoded = writer.appendRun(encoded[:0], withDeletion, &desc)
+			var direct, original sampleDecoder
+			plan := sourceChunkPlan{window: sourceWindow{start: 1005, end: 100005}}
+			if err := reader.readRunPlan(encoded, &desc, &got, false, &plan); err != nil {
+				t.Fatal(err)
+			}
+			want, err := original.decode(t.Context(), withDeletion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			points, err := plan.decode(t.Context(), &reader, &direct, &got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.EqualFunc(points, want, func(a, b sample) bool {
+				return a.Timestamp == b.Timestamp && a.StartTimestamp == b.StartTimestamp &&
+					math.Float64bits(a.Value) == math.Float64bits(b.Value)
+			}) || len(got.chunks) != 1 || got.chunks[0].Ref != meta.Ref {
+				t.Fatal("direct packed decode changed source samples or chunk metadata")
+			}
+			if version == localSourceVersion {
+				// A legacy packed chunk may only skip the second decode after
+				// authenticating the bytes produced by exact XOR reconstruction.
+				got.chunks[0].digest[0] ^= 1
+				if points, err := plan.decode(t.Context(), &reader, &direct, &got); points != nil || err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+					t.Fatalf("direct decode with a corrupted legacy digest = %v, %v", points, err)
 				}
 			}
 		})
