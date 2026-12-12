@@ -12,12 +12,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/oklog/ulid/v2"
+	"github.com/prometheus/prometheus/model/labels"
 )
 
 func expandTestImageTuples(t *testing.T, raw []byte) ([]byte, int) {
@@ -47,11 +49,12 @@ func expandTestImageTuples(t *testing.T, raw []byte) ([]byte, int) {
 		}
 	}
 	end := len(wider)
-	tail := len(raw) - imagePairDirectorySize
-	for _, section := range sections[imagePairNames:] {
+	endOfPairs := len(raw) - len(sections[imagePairValueOrder])
+	tail := endOfPairs - imagePairDirectorySize
+	for _, section := range sections[imagePairNames:imagePairValueOrder] {
 		tail -= len(section)
 	}
-	return append(wider, raw[tail:]...), end
+	return append(wider, raw[tail:endOfPairs]...), end
 }
 
 func TestMappedIndexSelectParity(t *testing.T) {
@@ -86,6 +89,7 @@ func TestMappedIndexSelectParity(t *testing.T) {
 		t.Fatal("repeated preparation changed image bytes")
 	}
 	legacyImages := t.TempDir()
+	hashImages := t.TempDir()
 	files, err := filepath.Glob(filepath.Join(images, "*.mmap"))
 	if err != nil {
 		t.Fatal(err)
@@ -96,8 +100,19 @@ func TestMappedIndexSelectParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(raw[:len(indexCompactImageMagic)]) != indexCompactImageMagic {
+		if !compactIndexImage(string(raw[:len(indexImageMagic)])) {
 			t.Fatal("small dictionary used full-width IDs")
+		}
+		// S4 appends its value order to the unmodified S3 payload.
+		digest := v2part.Digest(raw[len(indexImageMagic) : indexImageHeader-sha256.Size])
+		sections, err := parseIndexSections(raw, digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashOnly := slices.Clone(raw[:len(raw)-len(sections[imagePairValueOrder])])
+		copy(hashOnly, indexCompactImageMagic)
+		if err := os.WriteFile(filepath.Join(hashImages, filepath.Base(path)), rehashTestImage(hashOnly), 0400); err != nil {
+			t.Fatal(err)
 		}
 		// Recreate a pre-compact image for the compatibility check below.
 		// Leave one legacy image with pair postings and omit them in the other.
@@ -124,11 +139,12 @@ func TestMappedIndexSelectParity(t *testing.T) {
 	mapped := openTestReader(t, root, options)
 	uncached := openTestReader(t, root, ReaderOptions{MmapIndexDir: images})
 	legacy := openTestReader(t, root, ReaderOptions{MmapIndexDir: legacyImages})
+	hashOnly := openTestReader(t, root, ReaderOptions{MmapIndexDir: hashImages})
 	compactOptions := ReaderOptions{UseImportedIndexes: true, PostingsCacheBytes: 32 << 10, BlocksCacheBytes: 1 << 20}
 	compact := openTestReader(t, compactRoot, compactOptions)
 	compactOptions.SparseIndexMinAge = time.Hour
 	sparse := openTestReader(t, compactRoot, compactOptions)
-	for _, reader := range []*Reader{mapped, uncached, legacy, compact} {
+	for _, reader := range []*Reader{mapped, uncached, legacy, hashOnly, compact} {
 		for _, block := range reader.blocks {
 			for _, part := range block.parts {
 				if part.mapped == nil || part.runs != nil || part.keys != nil {
@@ -179,7 +195,7 @@ func TestMappedIndexSelectParity(t *testing.T) {
 			for _, labelsOnly := range []bool{false, true} {
 				req.LabelsOnly = labelsOnly
 				want := selectImageResponse(t, decoded, req)
-				for _, reader := range []*Reader{mapped, uncached, legacy, compact, sparse} {
+				for _, reader := range []*Reader{legacy, hashOnly, mapped, uncached, mapped, compact, sparse} {
 					if got := selectImageResponse(t, reader, req); !bytes.Equal(got, want) {
 						t.Fatalf("labels-only=%t: mapped and decoded response bytes differ", labelsOnly)
 					}
@@ -427,5 +443,89 @@ func replaceTestImage(t *testing.T, dest string, data []byte) {
 	}
 	if err := os.Rename(staged, dest); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMappedRegexValuePostings(t *testing.T) {
+	series := make([]testSeries, 0, 2048)
+	for i := 0; i < cap(series); i++ {
+		key := []prom.Label{{Name: prom.NameLabel, Value: "sample"}, {Name: "id", Value: strconv.Itoa(i + 10000)}}
+		switch i % 8 {
+		case 0:
+		case 1:
+			key = append(key, prom.Label{Name: "pod", Value: ""})
+		default:
+			values := []string{"api-01", "api-02", "API-03", "api-", "nginx", "with\nnewline"}
+			key = append(key, prom.Label{Name: "pod", Value: values[i%8-2]})
+		}
+		series = append(series, testSeries{labels: key, times: [][]int64{{0, 19}}})
+	}
+	source := writeSourceBlockID(t, ulid.ULID{15: 1}, blockBounds{0, 20}, series, nil)
+	root, images := t.TempDir(), t.TempDir()
+	if _, err := ImportBatch(t.Context(), BatchImportOptions{
+		Source: source, Root: root, Tenant: testTenant, BatchSeries: 4096, PartBytes: DefaultPartBytes,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prepareTestImages(t, root, images, 1)
+	reader := openTestReader(t, root, ReaderOptions{MmapIndexDir: images})
+	m := reader.blocks[0].parts[0].mapped
+	if m == nil || len(m.pairValueOrder) == 0 {
+		t.Fatal("reader did not map the value-ordered image")
+	}
+	for _, tc := range []struct {
+		name     string
+		kind     labels.MatchType
+		pattern  string
+		narrow   bool
+		fallback bool
+	}{
+		{name: "prefix", kind: labels.MatchRegexp, pattern: "api-.+"},
+		{name: "absent prefix", kind: labels.MatchRegexp, pattern: "missing-.+"},
+		{name: "anchors", kind: labels.MatchRegexp, pattern: "^api-[0-9]+$"},
+		{name: "alternation", kind: labels.MatchRegexp, pattern: "api-[0-9]+|ngin."},
+		{name: "case insensitive", kind: labels.MatchRegexp, pattern: "(?i)api-.+"},
+		{name: "missing and empty", kind: labels.MatchRegexp, pattern: "api-.+|^$"},
+		{name: "finite with empty", kind: labels.MatchRegexp, pattern: "api-01|"},
+		{name: "negative prefix keeps missing", kind: labels.MatchNotRegexp, pattern: "api-.+"},
+		{name: "negative without missing", kind: labels.MatchNotRegexp, pattern: "api-.+|^$"},
+		{name: "finite exclusion", kind: labels.MatchNotRegexp, pattern: "api-01|nginx"},
+		{name: "newline", kind: labels.MatchRegexp, pattern: "(?s)with.+"},
+		{name: "finite fast path", kind: labels.MatchRegexp, pattern: "api-01|nginx", fallback: true},
+		{name: "small shortlist", kind: labels.MatchRegexp, pattern: ".+", narrow: true, fallback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			matchers := []*labels.Matcher{labels.MustNewMatcher(tc.kind, "pod", tc.pattern)}
+			if tc.narrow {
+				matchers = append(matchers, labels.MustNewMatcher(labels.MatchEqual, "id", "10005"))
+			}
+			base, err := m.candidates(t.Context(), matchers)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, residual, err := m.refinePairMatchers(t.Context(), base, matchers)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.fallback != slices.Contains(residual, matchers[0]) {
+				t.Fatalf("fallback=%t, residual=%v", tc.fallback, residual)
+			}
+			var actual, want []int
+			for _, span := range got {
+				for row := span.start; row < span.end; row++ {
+					if m.matches(int(row), residual) {
+						actual = append(actual, int(row))
+					}
+				}
+			}
+			for row := range m.rowCount() {
+				if m.matches(row, matchers) {
+					want = append(want, row)
+				}
+			}
+			if !slices.Equal(actual, want) {
+				t.Fatalf("value postings returned %v, row matcher returned %v", actual, want)
+			}
+		})
 	}
 }

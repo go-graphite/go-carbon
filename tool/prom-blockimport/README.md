@@ -160,12 +160,14 @@ an open reader retain its existing mapping until it closes.
 
 This opt-in prepares an image before each part is published. The importer
 stores the image and a verification receipt beside its canonical files.
-Images with label-pair postings use GCPMAPS2 and append a directory and
-ordered row runs for nonempty label values. The reader intersects those
-runs for equality and finite-set regular expressions before checking the
-selected rows against the full selector. Matchers that accept a missing
-label still use the ordinary label checks. Existing GCPMAPS1 images keep
-using the metric postings and row matcher.
+Images with label-pair postings store ordered row runs for nonempty label
+values. GCPMAPS4 adds a value-ordered directory alongside the hash lookup
+for exact values. The reader can seek to a regular expression's literal
+prefix, test each distinct value in that range and intersect the resulting
+postings with the other matchers. A regular expression that accepts an
+empty value subtracts the postings of nonempty values it rejects. The
+reader uses ordinary label checks when the value walk would cost more
+than scanning candidate rows. GCPMAPS1–3 images remain readable.
 
 The image is derived from the verified source part and adds local disk
 usage beyond the sealed part byte cap. The descriptor and manifest remain

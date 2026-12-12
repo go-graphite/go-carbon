@@ -26,6 +26,7 @@ const (
 	indexImageMagic        = "GCPMAPS1"
 	indexPairImageMagic    = "GCPMAPS2"
 	indexCompactImageMagic = "GCPMAPS3"
+	indexValueImageMagic   = "GCPMAPS4"
 	indexImageHeader       = len(indexImageMagic) + 2*sha256.Size
 )
 
@@ -42,12 +43,13 @@ const (
 	imagePairNames
 	imagePairs
 	imagePairPostings
+	imagePairValueOrder
 	imageSections
 )
 
 const (
 	imageDirectorySize     = imagePairNames * 8
-	imagePairDirectorySize = (imageSections - imagePairNames) * 8
+	imagePairDirectorySize = (imagePairValueOrder - imagePairNames) * 8
 )
 
 var (
@@ -63,13 +65,13 @@ func parseIndexSections(raw []byte, digest v2part.Digest) ([imageSections][]byte
 		return sections, errIndexImage
 	}
 	magic := string(raw[:len(indexImageMagic)])
-	if magic != indexImageMagic && magic != indexPairImageMagic && magic != indexCompactImageMagic {
+	if magic != indexImageMagic && magic != indexPairImageMagic && magic != indexCompactImageMagic && magic != indexValueImageMagic {
 		return sections, errIndexImage
 	}
 	directory := raw[indexImageHeader : indexImageHeader+imageDirectorySize]
 	body := raw[indexImageHeader+imageDirectorySize:]
-	for i, stride := range imageStrides {
-		if i == imageTupleIDs && magic == indexCompactImageMagic {
+	for i, stride := range imageStrides[:imagePairValueOrder] {
+		if i == imageTupleIDs && compactIndexImage(magic) {
 			stride = 6
 		}
 		if i == imagePairNames {
@@ -88,10 +90,22 @@ func parseIndexSections(raw []byte, digest v2part.Digest) ([imageSections][]byte
 		sections[i], body = body[:n:n], body[n:]
 		directory = directory[8:]
 	}
+	if magic == indexValueImageMagic {
+		n := len(sections[imagePairs]) / imagePairBytes
+		if n == 0 || len(body) != n*4 {
+			return sections, errIndexImage
+		}
+		sections[imagePairValueOrder] = body
+		return sections, nil
+	}
 	if len(body) != 0 {
 		return sections, errIndexImage
 	}
 	return sections, nil
+}
+
+func compactIndexImage(magic string) bool {
+	return magic == indexCompactImageMagic || magic == indexValueImageMagic
 }
 
 // Read through the pinned descriptor so hashing need not fault the serving
@@ -305,6 +319,10 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 	if idBytes == 3 {
 		magic = indexCompactImageMagic
 		pairs.write(&w)
+		if len(pairs.entries) != 0 {
+			magic = indexValueImageMagic
+			pairs.writeValueOrder(&w, q.symbols)
+		}
 	} else if len(pairs.entries) != 0 {
 		magic = indexPairImageMagic
 		pairs.write(&w)

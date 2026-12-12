@@ -124,3 +124,26 @@ func (d imagePairDirectory) write(w *indexImageWriter) {
 		}
 	}
 }
+
+// Keep the hash directory used by exact lookups. The trailing directory
+// maps each label's values in byte order to their existing pair ordinals.
+func (d imagePairDirectory) writeValueOrder(w *indexImageWriter, symbols []string) {
+	var ordinals []uint32
+	for first := 0; first < len(d.entries); {
+		end := first + 1
+		for end < len(d.entries) && d.entries[end].name == d.entries[first].name {
+			end++
+		}
+		ordinals = ordinals[:0]
+		for i := first; i < end; i++ {
+			ordinals = append(ordinals, uint32(i))
+		}
+		slices.SortFunc(ordinals, func(a, b uint32) int {
+			return cmp.Compare(symbols[d.entries[a].value], symbols[d.entries[b].value])
+		})
+		for _, i := range ordinals {
+			w.u32(i)
+		}
+		first = end
+	}
+}

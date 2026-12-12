@@ -28,7 +28,8 @@ func (m *mappedIndex) validatePairPostings(ctx context.Context) (uint64, error) 
 			return 0, errIndexImage
 		}
 		var lastHash, lastValue uint32
-		for first := pair; pair < end; pair++ {
+		first := pair
+		for ; pair < end; pair++ {
 			if pair%4096 == 0 {
 				if err := ctx.Err(); err != nil {
 					return 0, err
@@ -60,6 +61,25 @@ func (m *mappedIndex) validatePairPostings(ctx context.Context) (uint64, error) 
 				last = span.end
 			}
 			lastHash, lastValue, postingEnd = hash, value, next
+		}
+		if len(m.pairValueOrder) != 0 {
+			var previous string
+			for i := first; i < end; i++ {
+				if i%4096 == 0 {
+					if err := ctx.Err(); err != nil {
+						return 0, err
+					}
+				}
+				ordinal := m.pairValueOrdinal(int(i))
+				if ordinal < first || ordinal >= end {
+					return 0, errIndexImage
+				}
+				value := m.pairText(int(ordinal))
+				if value <= previous {
+					return 0, errIndexImage
+				}
+				previous = value
+			}
 		}
 		previousName = name
 	}
@@ -219,14 +239,18 @@ func (m *mappedIndex) pairValue(first, end int, value string) mappedRowRanges {
 			break
 		}
 		if m.symbol(imageOrder.Uint32(field[4:])) == value {
-			var start uint32
-			if i > 0 {
-				start = imageOrder.Uint32(m.pairs[i*imagePairBytes-4:])
-			}
-			return m.pairPostings[start:imageOrder.Uint32(field[8:])]
+			return m.pairPosting(i)
 		}
 	}
 	return nil
+}
+
+func (m *mappedIndex) pairPosting(i int) mappedRowRanges {
+	var start uint32
+	if i > 0 {
+		start = imageOrder.Uint32(m.pairs[i*imagePairBytes-4:])
+	}
+	return m.pairPostings[start:imageOrder.Uint32(m.pairs[i*imagePairBytes+8:])]
 }
 
 // Skip across disjoint runs without expanding them into row IDs.
@@ -243,6 +267,9 @@ func intersectMappedRanges(ctx context.Context, out, left []rowRange, right mapp
 		switch {
 		case a.end <= b.start:
 			i++
+			if i < len(left) && left[i].end <= b.start {
+				i += sort.Search(len(left)-i, func(k int) bool { return left[i+k].end > b.start })
+			}
 		case b.end <= a.start:
 			j++
 			if j < n && right.at(j).end <= a.start {
