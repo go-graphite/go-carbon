@@ -61,6 +61,17 @@ func inspect(ctx context.Context, root *os.Root, name string, expected *Descript
 	if expected != nil && (h.Bytes != expected.Bytes || h.SHA256 != expected.SHA256) {
 		return h, errors.Join(ErrDigestMismatch, f.Close())
 	}
+	return inspectFile(ctx, f, h, expected, mode, visit)
+}
+
+// partFile is either an owned file or a borrowed pin. Closing a reader always
+// releases its mapping, and only an owned file closes the underlying inode.
+type partFile interface {
+	sstable.ReadableFile
+	Fd() uintptr
+}
+
+func inspectFile(ctx context.Context, f partFile, h Header, expected *Descriptor, mode ReadMode, visit func(Key, Row) error) (_ Header, err error) {
 	var file sstable.ReadableFile = f
 	if mode == ReadMmap || (mode == ReadAuto && mmapDense) {
 		mapped, mapErr := openMappedPart(f, h.Bytes)

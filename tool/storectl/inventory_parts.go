@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/go-graphite/go-carbon/internal/prompart"
+	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
@@ -117,26 +118,35 @@ func (r *partsReport) finish() {
 func inventoryParts(ctx context.Context, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("inventory parts", flag.ContinueOnError)
 	dir := flags.String("dir", "", "offline part directory or committed block import")
+	native := flags.String("native-root", "", "offline native owner root")
 	format := flags.String("format", inventoryGCP3, "gcp3 or prom-import")
 	legacy := flags.Bool("allow-legacy", false, "accept GCP3 SSTs without descriptor sidecars")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || *dir == "" || (*format != inventoryGCP3 && *format != inventoryPrometheus) || (*legacy && *format != inventoryGCP3) {
-		return errors.New("usage: storectl inventory parts -dir DIR [-format gcp3|prom-import] [-allow-legacy]")
+	if flags.NArg() != 0 || (*dir == "") == (*native == "") ||
+		(*format != inventoryGCP3 && *format != inventoryPrometheus) ||
+		(*legacy && *format != inventoryGCP3) || (*native != "" && (*format != inventoryGCP3 || *legacy)) {
+		return errors.New("usage: storectl inventory parts -dir DIR [-format gcp3|prom-import] [-allow-legacy] or -native-root DIR")
 	}
 	r := partsReport{Version: 1, Format: *format, Parts: []inventoryPart{}, Issues: []inventoryIssue{}}
-	root, err := os.OpenRoot(*dir)
-	if err != nil {
-		r.addIssue("inventory_unavailable", "", err)
-	} else {
-		if *format == inventoryGCP3 {
-			r.scanGCP3(ctx, root, *legacy)
-		} else {
-			r.scanImport(ctx, root)
-		}
-		if err := root.Close(); err != nil {
+	if *native != "" {
+		if err := r.scanNative(ctx, *native); err != nil {
 			r.addIssue("inventory_unavailable", "", err)
+		}
+	} else {
+		root, err := os.OpenRoot(*dir)
+		if err != nil {
+			r.addIssue("inventory_unavailable", "", err)
+		} else {
+			if *format == inventoryGCP3 {
+				r.scanGCP3(ctx, root, *legacy)
+			} else {
+				r.scanImport(ctx, root)
+			}
+			if err := root.Close(); err != nil {
+				r.addIssue("inventory_unavailable", "", err)
+			}
 		}
 	}
 	if len(r.Parts) == 0 && len(r.Issues) == 0 {
@@ -148,6 +158,34 @@ func inventoryParts(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if len(r.Issues) != 0 {
 		return fmt.Errorf("part inventory found %d issue(s)", len(r.Issues))
+	}
+	return nil
+}
+
+func (r *partsReport) scanNative(ctx context.Context, path string) (err error) {
+	owner, err := v2core.OpenReadOnly(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, owner.Close()) }()
+	snap, err := owner.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, snap.Close()) }()
+	parts, err := snap.Parts()
+	if err != nil {
+		return err
+	}
+	for _, part := range parts {
+		p := newPartReport(part.Name)
+		p.setScope(part.Scope)
+		p.Encoding, p.TableFormat = part.Encoding, part.Format
+		p.Provenance = provenance(part.Source)
+		p.DescriptorDigest = hex.EncodeToString(part.Descriptor[:])
+		p.DigestStatus = statusVerified
+		p.Files = append(p.Files, inventoryFile{part.Name, part.Bytes, hex.EncodeToString(part.SHA256[:])})
+		r.Parts = append(r.Parts, p)
 	}
 	return nil
 }

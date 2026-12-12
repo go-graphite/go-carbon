@@ -1,0 +1,124 @@
+package v2core
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"sync"
+
+	"github.com/go-graphite/go-carbon/internal/v2part"
+)
+
+// PartInfo describes a verified file in the pinned catalog. Header.Records
+// counts physical SST rows before dense-slot expansion.
+type PartInfo struct {
+	Name       string
+	Encoding   string
+	Source     v2part.Provenance
+	Descriptor v2part.Digest
+	v2part.Header
+}
+
+// Snapshot keeps the opened inventory and part descriptors live through owner
+// close. Close must be called after all reads. Row visitors must return before
+// closing the snapshot or owner.
+type Snapshot struct {
+	mu    sync.RWMutex
+	owner *Engine
+}
+
+func (s *Snapshot) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.owner != nil {
+		s.owner.readers.Done()
+		s.owner = nil
+	}
+	return nil
+}
+
+func (s *Snapshot) Parts() ([]PartInfo, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.owner == nil {
+		return nil, os.ErrClosed
+	}
+	out := make([]PartInfo, len(s.owner.parts))
+	for i, p := range s.owner.parts {
+		out[i] = p.info
+	}
+	return out, nil
+}
+
+// Lookup resolves an exact scoped part identity in the pinned catalog.
+func (s *Snapshot) Lookup(scope v2part.Scope) (PartInfo, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.owner == nil {
+		return PartInfo{}, false, os.ErrClosed
+	}
+	i, ok := s.owner.byScope[scope]
+	if !ok {
+		return PartInfo{}, false, nil
+	}
+	return s.owner.parts[i].info, true, nil
+}
+
+// LookupName resolves a converter dictionary binding admitted at bootstrap.
+func (s *Snapshot) LookupName(group v2part.Group, shard uint16, id uint32) (string, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.owner == nil {
+		return "", false, os.ErrClosed
+	}
+	name, ok := s.owner.names[nameID{Group: group, Shard: shard, ID: id}]
+	return name, ok, nil
+}
+
+// Scan visits every logical row in a part through the pinned descriptor.
+// Values and keys are borrowed for the duration of a visitor call.
+func (s *Snapshot) Scan(ctx context.Context, scope v2part.Scope, visit func(v2part.Row) error) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.owner == nil {
+		return os.ErrClosed
+	}
+	i, ok := s.owner.byScope[scope]
+	if !ok {
+		return os.ErrNotExist
+	}
+	return s.owner.parts[i].pin.Scan(ctx, visit)
+}
+
+// Save creates an independently reopenable owner from the pinned snapshot.
+// The exact SST bytes, catalog descriptors and admitted IDs are preserved.
+func (s *Snapshot) Save(ctx context.Context, dest string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.owner == nil {
+		return os.ErrClosed
+	}
+	dest, err := ownerDestination(dest)
+	if err != nil {
+		return err
+	}
+	if containsPath(s.owner.path, dest) || containsPath(dest, s.owner.path) {
+		return errors.New("snapshot and source owner must be disjoint")
+	}
+	names := make([]nameBinding, 0, len(s.owner.names))
+	for id, name := range s.owner.names {
+		names = append(names, nameBinding{nameID: id, Name: name})
+	}
+	slices.SortFunc(names, func(a, b nameBinding) int {
+		if c := cmp.Compare(a.Group, b.Group); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Shard, b.Shard); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return publish(ctx, dest, s.owner.parts, names, nil)
+}

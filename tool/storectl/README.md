@@ -1346,6 +1346,7 @@ immutable SST classes and ordinary eligibility; see [limits and interpretation](
 storectl inventory parts -dir ./snapshot/parts
 storectl inventory parts -dir ./legacy-ssts -allow-legacy
 storectl inventory parts -format prom-import -dir ./imported-block
+storectl inventory parts -native-root ./native
 ```
 
 Run against a stable offline copy. The command opens files read-only, writes
@@ -1369,6 +1370,31 @@ provenance. `prom-import` audits the active parts in one committed `block.json`
 directory using its manifest-bound descriptors and their `data.part` and
 `index.bin` fingerprints. Parts outside the manifest and optional index images
 are outside this audit.
+
+## Offline native owners
+
+Use the converter's completed export. With a dictionary-backed export, pass
+the completed dictionary used by the converter.
+
+```sh
+storectl native bootstrap -from ./converted -dictionary ./dictionary -root ./native
+storectl inventory parts -native-root ./native
+storectl native snapshot -root ./native -dest ./retained
+storectl inventory parts -native-root ./retained
+```
+
+Bootstrap verifies the receipt, the logical row count, and any scoped IDs
+before publishing a native catalog. The destination must be a new root or an
+empty root. A retry can reuse a root with an unpublished staging directory.
+The root lock excludes a second writer. Each snapshot destination has its
+own catalog and exact SST bytes and can be reopened independently.
+
+Native inventory uses the committed catalog and reads the bound files through
+a pinned snapshot. Use a stable offline root. Inline descriptor bindings in
+older name-keyed owners remain readable after copying, even if the old
+sidecar or absolute directory hint is stale. Native inventory reports the
+bytes of the bound SSTs. The owner and snapshot commands leave the source
+files read-only.
 
 ### JSON version 1
 

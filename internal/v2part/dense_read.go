@@ -27,6 +27,10 @@ func ScanDense(ctx context.Context, root *os.Root, name string, expected Descrip
 	if expected.Encoding != DenseEncoding || visit == nil || mode > ReadMmap {
 		return Header{}, errors.New("scan requires a dense part, valid read mode and row visitor")
 	}
+	return inspect(ctx, root, name, &expected, mode, denseVisitor(ctx, visit))
+}
+
+func denseVisitor(ctx context.Context, visit func(Row) error) func(Key, Row) error {
 	var scratch []denseRecord
 	var key, last []byte
 	var value [26]byte
@@ -37,7 +41,7 @@ func ScanDense(ctx context.Context, root *os.Root, name string, expected Descrip
 		last = append(last[:0], k...)
 		return visit(Row{Key: k, Value: v})
 	}
-	return inspect(ctx, root, name, &expected, mode, func(k Key, row Row) error {
+	return func(k Key, row Row) error {
 		if k.Ordinal != 0 || (k.Archive == MetadataArchive && k.BlockStart != 0) {
 			return errors.New("noncanonical dense key")
 		}
@@ -72,5 +76,5 @@ func ScanDense(ctx context.Context, root *os.Root, name string, expected Descrip
 			return emit(key, envelope)
 		}
 		return nil
-	})
+	}
 }
