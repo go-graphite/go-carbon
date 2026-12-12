@@ -1396,6 +1396,43 @@ sidecar or absolute directory hint is stale. Native inventory reports the
 bytes of the bound SSTs. The owner and snapshot commands leave the source
 files read-only.
 
+### Replay pending archive rows
+
+For a packed export, bootstrap with `-key-policy packed`. Pass bounded
+batches of resolved archive samples to `native replay`. Each JSON Lines
+record has base64 `Key` and `Value` fields in the same format as
+`native scan -data-only`. Supply GCP3 name keys and singleton archive
+values in the target owner's existing group, shard, UTC month, and part.
+Replay checks the exact dictionary policy, archive step, and ring slot.
+
+```sh
+storectl native bootstrap -key-policy packed -from ./converted -dictionary ./dictionary -root ./native
+storectl native replay -root ./native -input ./tail-001.jsonl
+storectl native snapshot -root ./native -dest ./resumed
+storectl native replay -root ./resumed -input ./tail-002.jsonl
+storectl native scan -root ./resumed > ./archive.jsonl
+```
+
+Replay publishes one segment per batch and prints cumulative `Segments`,
+`Rows`, and `Bytes` before duplicate resolution. The owner admits at most
+128 segments, 262,144 rows, and 32 MiB of segment data. Each segment has
+an 8 MiB limit. Long group prefixes can lower the row limit to bound the
+expanded view. An empty batch leaves the owner as it was.
+
+The catalog commits a segment only after its file and directory are synced.
+Reopen ignores unpublished segments and checks the length, digest, and
+checksum of every committed segment. Retry the same batch after a failure.
+If the catalog already references it, replay returns the existing totals.
+A saved snapshot includes exactly the segments committed when it was opened.
+
+Scans emit each key once within its committed part scope. A sealed SST value
+has priority. Among pending versions, the greatest timestamp wins, then a
+correction wins over a baseline, then the greatest order wins. Equal ranks
+keep the first admitted value. Scans include policy envelopes by default.
+Inventory continues to report the verified physical SSTs. Older readers
+refuse a catalog with committed L0. Keep a pre-replay snapshot when an older
+reader needs access.
+
 ### JSON version 1
 
 | Field | Type and meaning |

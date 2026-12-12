@@ -58,8 +58,12 @@ func convertExport(t *testing.T, layout, policy string, names []string) fixture 
 
 func makeCheckpoint(t *testing.T, base string, names []string) (string, v2convert.Plan) {
 	t.Helper()
+	return makeCheckpointAt(t, base, names, time.Unix(1_740_000_060, 0))
+}
+
+func makeCheckpointAt(t *testing.T, base string, names []string, now time.Time) (string, v2convert.Plan) {
+	t.Helper()
 	checkpoint := filepath.Join(base, "checkpoint")
-	now := time.Unix(1_740_000_060, 0)
 	store, err := chunkstore.Open(filepath.Join(base, "writer"), chunkstore.Options{
 		ExactBlocks: true, Now: func() time.Time { return now },
 	})

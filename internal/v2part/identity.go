@@ -1,7 +1,11 @@
 // Package v2part defines the identity and descriptor of portable immutable parts.
 package v2part
 
-import "github.com/go-graphite/go-carbon/internal/partsformat"
+import (
+	"time"
+
+	"github.com/go-graphite/go-carbon/internal/partsformat"
+)
 
 // Keep existing names and part IDs byte-for-byte across the two packages.
 type ID = partsformat.ID
@@ -36,4 +40,10 @@ type Scope struct {
 
 func (s Scope) contains(k Key) bool {
 	return k.Group == s.Group && (k.VShard == s.VShard || s.VShard == GroupVShard) && k.Partition == s.Partition && k.Part == s.Part
+}
+
+// MonthPartition gives the committed UTC partition of a native archive sample.
+func MonthPartition(timestamp int64) int64 {
+	y, m, _ := time.Unix(timestamp, 0).UTC().Date()
+	return time.Date(y, m, 1, 0, 0, 0, 0, time.UTC).Unix()
 }

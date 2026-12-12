@@ -113,7 +113,17 @@ func (s *Snapshot) LookupApplicationPolicy(id uint64) (ApplicationPolicy, bool, 
 	return p, ok, nil
 }
 
-// Scan visits every logical row in a part through the pinned descriptor.
+// L0 reports the committed pending segment inventory.
+func (s *Snapshot) L0() (L0Stats, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.owner == nil {
+		return L0Stats{}, os.ErrClosed
+	}
+	return s.owner.l0Stats, nil
+}
+
+// Scan visits the merged logical rows of a committed scope in part key order.
 // Values and keys are borrowed for the duration of a visitor call.
 func (s *Snapshot) Scan(ctx context.Context, scope v2part.Scope, visit func(v2part.Row) error) error {
 	s.mu.RLock()
@@ -131,11 +141,11 @@ func (s *Snapshot) Scan(ctx context.Context, scope v2part.Scope, visit func(v2pa
 	if s.owner.packed != nil {
 		visit = s.owner.packed.namedRows(visit)
 	}
-	return s.owner.parts[i].pin.Scan(ctx, visit)
+	return mergeArchive(ctx, s.owner.parts[i].pin, s.owner.pending[scope], visit)
 }
 
 // Save creates an independently reopenable owner from the pinned snapshot.
-// The exact SST bytes, catalog descriptors and admitted IDs are preserved.
+// SSTs, descriptors, admitted IDs and the committed L0 segments are preserved.
 func (s *Snapshot) Save(ctx context.Context, dest string) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -162,5 +172,5 @@ func (s *Snapshot) Save(ctx context.Context, dest string) error {
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
-	return publish(ctx, dest, s.owner.parts, names, s.owner.packed, nil)
+	return publish(ctx, dest, s.owner.parts, names, s.owner.packed, s.owner.meta.Pending, nil)
 }

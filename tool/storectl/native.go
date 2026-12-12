@@ -5,13 +5,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os"
 
 	"github.com/go-graphite/go-carbon/internal/v2core"
 )
 
 func nativeMain(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: storectl native bootstrap|snapshot [flags]")
+		return errors.New("usage: storectl native bootstrap|snapshot|replay|scan [flags]")
 	}
 	ctx := context.Background()
 	switch args[0] {
@@ -39,8 +40,30 @@ func nativeMain(args []string) error {
 			return errors.New("usage: storectl native snapshot -root DIR -dest DIR")
 		}
 		return saveNativeSnapshot(ctx, *root, *dest)
+	case "replay":
+		flags := flag.NewFlagSet("native replay", flag.ContinueOnError)
+		root := flags.String("root", "", "bootstrapped offline packed owner root")
+		input := flags.String("input", "", "one bounded JSON Lines batch, or - for stdin")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 0 || *root == "" || *input == "" {
+			return errors.New("usage: storectl native replay -root DIR -input FILE")
+		}
+		return replayNativeRows(ctx, *root, *input, os.Stdout)
+	case "scan":
+		flags := flag.NewFlagSet("native scan", flag.ContinueOnError)
+		root := flags.String("root", "", "offline native owner root")
+		dataOnly := flags.Bool("data-only", false, "omit archive policy envelopes")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 0 || *root == "" {
+			return errors.New("usage: storectl native scan -root DIR [-data-only]")
+		}
+		return scanNativeRows(ctx, *root, *dataOnly, os.Stdout)
 	default:
-		return fmt.Errorf("unknown native action %q; use bootstrap or snapshot", args[0])
+		return fmt.Errorf("unknown native action %q", args[0])
 	}
 }
 
