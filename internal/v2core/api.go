@@ -25,6 +25,7 @@ type Engine struct {
 	parts   []part
 	byScope map[v2part.Scope]int
 	names   map[nameID]string
+	packed  *packedCatalog
 
 	mu        sync.Mutex
 	closing   bool

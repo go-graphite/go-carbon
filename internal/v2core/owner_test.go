@@ -42,28 +42,48 @@ type fixture struct {
 
 func makeExport(t *testing.T, layout string) fixture {
 	t.Helper()
+	return convertExport(t, layout, "", []string{"fixture.archive"})
+}
+
+func convertExport(t *testing.T, layout, policy string, names []string) fixture {
+	t.Helper()
 	base := t.TempDir()
+	checkpoint, plan := makeCheckpoint(t, base, names)
+	f := fixture{export: filepath.Join(base, "export"), dictionary: filepath.Join(base, "dict")}
+	var err error
+	f.receipt, err = v2convert.ConvertWithKeyPolicy(t.Context(), checkpoint, f.export, f.dictionary, layout, policy, plan, 1<<20)
+	check(t, err)
+	return f
+}
+
+func makeCheckpoint(t *testing.T, base string, names []string) (string, v2convert.Plan) {
+	t.Helper()
 	checkpoint := filepath.Join(base, "checkpoint")
 	now := time.Unix(1_740_000_060, 0)
 	store, err := chunkstore.Open(filepath.Join(base, "writer"), chunkstore.Options{
 		ExactBlocks: true, Now: func() time.Time { return now },
 	})
 	check(t, err)
-	name := "fixture.archive"
 	ret := chunkstore.Retention{Step: 10, Count: 12}
-	meta := chunkstore.MetricConfig{
-		Name: name, Retentions: []chunkstore.Retention{ret},
-		AggregationMethod: chunkstore.First, XFilesFactor: 0.5,
+	for i, name := range names {
+		method := chunkstore.First
+		if i%2 != 0 {
+			method = chunkstore.Last
+		}
+		meta := chunkstore.MetricConfig{
+			Name: name, Retentions: []chunkstore.Retention{ret},
+			AggregationMethod: method, XFilesFactor: 0.5,
+		}
+		p := chunkstore.Snapshot{
+			Metadata: chunkstore.Metadata{MetricConfig: meta},
+			Archives: []chunkstore.Archive{{Retention: ret, Points: []chunkstore.Point{
+				{Timestamp: now.Unix() - 20, Value: math.Float64frombits(0x8000000000000000)},
+				{Timestamp: now.Unix() - 10, Value: math.Float64frombits(0x7ff80000000000a1)},
+			}}},
+		}
+		_, err = store.CreateFromSnapshot(t.Context(), p)
+		check(t, err)
 	}
-	p := chunkstore.Snapshot{
-		Metadata: chunkstore.Metadata{MetricConfig: meta},
-		Archives: []chunkstore.Archive{{Retention: ret, Points: []chunkstore.Point{
-			{Timestamp: now.Unix() - 20, Value: math.Float64frombits(0x8000000000000000)},
-			{Timestamp: now.Unix() - 10, Value: math.Float64frombits(0x7ff80000000000a1)},
-		}}},
-	}
-	_, err = store.CreateFromSnapshot(t.Context(), p)
-	check(t, err)
 	check(t, store.Flush())
 	check(t, store.Checkpoint(checkpoint))
 	check(t, store.Close())
@@ -71,7 +91,7 @@ func makeExport(t *testing.T, layout string) fixture {
 	check(t, err)
 	plan := v2convert.Plan{
 		Version: 1, Group: "example/archive", Part: v2part.PartID{1}, Incarnation: v2part.PartID{2},
-		Stream: "fixture", Order: 7, Now: now.Unix(), Names: []string{name},
+		Stream: "fixture", Order: 7, Now: now.Unix(), Names: names,
 	}
 	for _, entry := range entries {
 		b, err := os.ReadFile(filepath.Join(checkpoint, entry.Name()))
@@ -80,10 +100,7 @@ func makeExport(t *testing.T, layout string) fixture {
 			Name: entry.Name(), SHA256: fmt.Sprintf("%x", sha256.Sum256(b)), Bytes: uint64(len(b)),
 		})
 	}
-	f := fixture{export: filepath.Join(base, "export"), dictionary: filepath.Join(base, "dict")}
-	f.receipt, err = v2convert.ConvertWithLayout(t.Context(), checkpoint, f.export, f.dictionary, layout, plan, 1<<20)
-	check(t, err)
-	return f
+	return checkpoint, plan
 }
 
 func (f fixture) destination() string {
@@ -311,7 +328,7 @@ func TestBootstrapCrash(t *testing.T) {
 	if value := os.Getenv("TEST_NATIVE_PUBLISH_STEP"); value != "" {
 		step, err := strconv.Atoi(value)
 		check(t, err)
-		err = bootstrap(t.Context(), os.Getenv("TEST_NATIVE_ROOT"), os.Getenv("TEST_NATIVE_EXPORT"), os.Getenv("TEST_NATIVE_DICT"), func(reached publishStep) {
+		err = bootstrapWithKeyPolicy(t.Context(), os.Getenv("TEST_NATIVE_ROOT"), os.Getenv("TEST_NATIVE_EXPORT"), os.Getenv("TEST_NATIVE_DICT"), os.Getenv("TEST_NATIVE_POLICY"), func(reached publishStep) {
 			if reached == publishStep(step) {
 				check(t, unix.Kill(os.Getpid(), unix.SIGKILL))
 				select {}
@@ -320,41 +337,58 @@ func TestBootstrapCrash(t *testing.T) {
 		t.Fatalf("publish step %d did not interrupt bootstrap: %v", step, err)
 	}
 
-	f := makeExport(t, v2convert.DenseLayout)
-	for step := catalogWritten; step <= ownerSynced; step++ {
-		t.Run(strconv.Itoa(int(step)), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-			defer cancel()
-			dest := filepath.Join(t.TempDir(), "owner")
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBootstrapCrash$")
-			cmd.Env = append(os.Environ(),
-				fmt.Sprintf("TEST_NATIVE_PUBLISH_STEP=%d", step),
-				"TEST_NATIVE_ROOT="+dest, "TEST_NATIVE_EXPORT="+f.export, "TEST_NATIVE_DICT="+f.dictionary,
-			)
-			out, err := cmd.CombinedOutput()
-			var exit *exec.ExitError
-			if !errors.As(err, &exit) || exit.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL ||
-				ctx.Err() != nil {
-				t.Fatalf("bootstrap crash step %d: %v\n%s", step, err, out)
-			}
-			e, err := OpenReadOnly(ctx, dest)
-			if step < catalogRenamed {
-				if e != nil {
-					e.Close()
+	for _, policy := range []string{"", v2convert.PackedKeys} {
+		f := convertExport(t, v2convert.DenseLayout, policy, []string{"fixture.archive"})
+		for step := catalogWritten; step <= ownerSynced; step++ {
+			t.Run(fmt.Sprintf("%s/step-%d", policy, step), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+				defer cancel()
+				dest := filepath.Join(t.TempDir(), "owner")
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBootstrapCrash$")
+				cmd.Env = append(os.Environ(),
+					fmt.Sprintf("TEST_NATIVE_PUBLISH_STEP=%d", step),
+					"TEST_NATIVE_ROOT="+dest, "TEST_NATIVE_EXPORT="+f.export,
+					"TEST_NATIVE_DICT="+f.dictionary, "TEST_NATIVE_POLICY="+policy,
+				)
+				out, err := cmd.CombinedOutput()
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) || exit.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL ||
+					ctx.Err() != nil {
+					t.Fatalf("bootstrap crash step %d: %v\n%s", step, err, out)
 				}
-				if !errors.Is(err, ErrNoCatalog) {
-					t.Fatalf("unpublished catalog exposed after crash: %v", err)
+				e, err := OpenReadOnly(ctx, dest)
+				if step < catalogRenamed {
+					if e != nil {
+						e.Close()
+					}
+					if !errors.Is(err, ErrNoCatalog) {
+						t.Fatalf("unpublished catalog exposed after crash: %v", err)
+					}
+					check(t, BootstrapWithKeyPolicy(ctx, dest, f.export, f.dictionary, policy))
+					e, err = OpenReadOnly(ctx, dest)
 				}
-				check(t, Bootstrap(ctx, dest, f.export, f.dictionary))
-				e, err = OpenReadOnly(ctx, dest)
-			}
-			check(t, err)
-			defer e.Close()
-			s, err := e.Snapshot()
-			check(t, err)
-			defer s.Close()
-			checkSnapshot(t, f, s)
-		})
+				check(t, err)
+				defer e.Close()
+				s, err := e.Snapshot()
+				check(t, err)
+				defer s.Close()
+				if policy == "" {
+					checkSnapshot(t, f, s)
+					return
+				}
+				entry := f.receipt.Dictionary[0]
+				id, ok, err := s.PackedID(f.receipt.Group, entry.Name)
+				check(t, err)
+				if !ok || id != packID(packedGroup, entry.VShard, entry.ID) {
+					t.Fatalf("committed packed ID after step %d = %d, %t", step, id, ok)
+				}
+				p, ok, err := s.LookupApplicationPolicy(id)
+				check(t, err)
+				if !ok || p.Name != entry.Name || string(p.definition) != entry.Policy {
+					t.Fatalf("committed application policy after step %d differs", step)
+				}
+			})
+		}
 	}
 }
 

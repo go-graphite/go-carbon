@@ -62,6 +62,8 @@ type Key struct {
 	BlockStart int64
 	Part       PartID
 	Ordinal    uint32
+	ByID       bool
+	Local      uint32
 }
 
 // PartitionPrefixForGroup encodes the placement and time partition fields.
@@ -78,6 +80,12 @@ func PartitionPrefixForGroup(group Group, vshard uint16, partition int64) ([]byt
 }
 
 func Encode(k Key) ([]byte, error) {
+	if k.ByID {
+		return encodeID(k)
+	}
+	if k.Local != 0 {
+		return nil, errors.New("name-keyed part carries a dictionary ID")
+	}
 	if len(k.Metric) == 0 || len(k.Metric) > MaxNameBytes {
 		return nil, errors.New("invalid canonical name length")
 	}

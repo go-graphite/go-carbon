@@ -109,3 +109,30 @@ It syncs the completed staging directory, renames it into place, then syncs
 the parent directory. A process killed before the rename may leave a hidden
 staging directory. A retry in the empty destination creates its own staging
 directory and reuses any assigned dictionary IDs.
+
+## Create a packed native owner
+
+Use `-key-policy packed` on both the conversion and the owner bootstrap.
+Supply the converter's completed dictionary at bootstrap.
+
+```sh
+./v2convert -checkpoint ./checkpoint -plan ./plan.json -dest ./sealed-packed \
+  -dictionary ./names -part-layout dense -key-policy packed
+./storectl native bootstrap -root ./owner -from ./sealed-packed \
+  -dictionary ./names -key-policy packed
+./storectl inventory parts -native-root ./owner
+./storectl native snapshot -root ./owner -dest ./saved-owner
+```
+
+Packed parts use GCI2 keys with a scoped local ID, archive and slot. The
+receipt and each descriptor bind the selected IDs, exact names and application
+policies by digest. Bootstrap verifies the dictionary and every part before
+publishing the bindings and descriptors in the same owner catalog. The owner
+and its snapshots can reopen independently of the converter's dictionary.
+Snapshot scans resolve GCI2 keys to logical name keys in physical part order.
+
+For names containing non-UTF-8 bytes, packed plans can specify `NameBytes` as
+a list of base64 strings in place of `Names`. The catalog preserves the exact
+bytes. Omitting `-key-policy` selects the name-keyed export and owner format.
+A reader that only supports the name-keyed catalog requires a new export
+from the checkpoint for a format rollback.

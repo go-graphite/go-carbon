@@ -93,6 +93,9 @@ func TestReplayAfterProcessExit(t *testing.T) {
 		assign(t, d, "example", 7, "sample.a", 1)
 		must(t, d.Sync())
 		assign(t, d, "example", 7, "sample.uncommitted", 2)
+		if err := d.CheckNames("example", []NameID{{VShard: 7, ID: 2, Name: "sample.uncommitted"}}); err == nil {
+			t.Fatal("pending binding passed the committed check")
+		}
 		must(t, os.WriteFile(filepath.Join(dir, levelTemp), []byte("partial"), 0600))
 		os.Exit(0)
 	}
@@ -115,6 +118,14 @@ func TestReplayAfterProcessExit(t *testing.T) {
 	reverse(t, d, "example", 7, 0, "sample.z")
 	reverse(t, d, "example", 7, 1, "sample.a")
 	reverse(t, d, "example", 7, 2, "sample.new")
+	must(t, d.CheckNames("example", []NameID{
+		{VShard: 7, ID: 2, Name: "sample.new"},
+		{VShard: 7, ID: 0, Name: "sample.z"},
+		{VShard: 7, ID: 1, Name: "sample.a"},
+	}))
+	if err := d.CheckNames("example", []NameID{{VShard: 7, ID: 2, Name: "sample.uncommitted"}}); err == nil {
+		t.Fatal("aborted binding passed the committed check after reopen")
+	}
 }
 
 func TestMappedAndPortableLevelsAgree(t *testing.T) {

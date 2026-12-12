@@ -19,14 +19,15 @@ func nativeMain(args []string) error {
 		flags := flag.NewFlagSet("native bootstrap", flag.ContinueOnError)
 		root := flags.String("root", "", "new offline native owner root")
 		source := flags.String("from", "", "committed v2convert export directory")
+		policy := flags.String("key-policy", "", "optional native key policy: packed")
 		dict := flags.String("dictionary", "", "completed converter dictionary directory")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
 		if flags.NArg() != 0 || *root == "" || *source == "" {
-			return errors.New("usage: storectl native bootstrap -root DIR -from DIR [-dictionary DIR]")
+			return errors.New("usage: storectl native bootstrap -root DIR -from DIR [-dictionary DIR] [-key-policy packed]")
 		}
-		return v2core.Bootstrap(ctx, *root, *source, *dict)
+		return v2core.BootstrapWithKeyPolicy(ctx, *root, *source, *dict, *policy)
 	case "snapshot":
 		flags := flag.NewFlagSet("native snapshot", flag.ContinueOnError)
 		root := flags.String("root", "", "offline native owner root")

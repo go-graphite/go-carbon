@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	firstOwner     = "owner-000"
-	stagePrefix    = ".owner-stage-"
-	catalogVersion = 1
-	maxParts       = 1 << 20
+	firstOwner           = "owner-000"
+	stagePrefix          = ".owner-stage-"
+	catalogVersion       = 1
+	packedCatalogVersion = 2
+	maxParts             = 1 << 20
 )
 
 // Keep the predecessor's digest-keyed descriptor bindings. Its frontier and
@@ -46,6 +47,7 @@ type nameBinding struct {
 type catalog struct {
 	Version int
 	Names   []nameBinding `json:",omitempty"`
+	Packed  *packedHeader `json:",omitempty"`
 }
 
 type part struct {
@@ -78,6 +80,7 @@ func (e *Engine) load(ctx context.Context, root *os.Root) error {
 	slices.SortFunc(entries, func(a, b os.DirEntry) int {
 		return strings.Compare(a.Name(), b.Name())
 	})
+	ownerCount := 0
 	for _, entry := range entries {
 		if !ownerDirectory(entry.Name()) {
 			continue
@@ -85,9 +88,16 @@ func (e *Engine) load(ctx context.Context, root *os.Root) error {
 		if !entry.IsDir() {
 			return fmt.Errorf("invalid owner directory %q", entry.Name())
 		}
+		ownerCount++
+		if e.packed != nil {
+			return errors.New("packed catalog requires one owner directory")
+		}
 		if err := e.loadOwner(ctx, root, entry.Name()); err != nil {
 			return fmt.Errorf("open %s: %w", entry.Name(), err)
 		}
+	}
+	if e.packed != nil && ownerCount != 1 {
+		return errors.New("packed catalog requires one owner directory")
 	}
 	if len(e.parts) == 0 {
 		return ErrNoCatalog
@@ -112,11 +122,18 @@ func (e *Engine) loadOwner(ctx context.Context, root *os.Root, name string) (err
 		if err := errors.Join(json.Unmarshal(meta, &c), closer.Close()); err != nil {
 			return err
 		}
-		if c.Version != catalogVersion {
-			return errors.New("unsupported native catalog version")
-		}
-		if err := e.addNames(c.Names); err != nil {
-			return err
+		switch {
+		case c.Version == catalogVersion && c.Packed == nil:
+			if err := e.addNames(c.Names); err != nil {
+				return err
+			}
+		case c.Version == packedCatalogVersion && c.Packed != nil && len(c.Names) == 0:
+			e.packed, err = readPackedCatalog(ctx, db, *c.Packed)
+			if err != nil {
+				return err
+			}
+		default:
+			return errors.New("unsupported native catalog version or key policy")
 		}
 	} else if !errors.Is(err, pebble.ErrNotFound) {
 		return err
@@ -139,6 +156,9 @@ func (e *Engine) loadOwner(ctx context.Context, root *os.Root, name string) (err
 		}
 		d, err := v2part.ParseDescriptor(raw)
 		if err != nil {
+			return err
+		}
+		if err := e.packed.checkDescriptor(d); err != nil {
 			return err
 		}
 		key := it.Key()

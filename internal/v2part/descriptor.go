@@ -3,6 +3,7 @@ package v2part
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -63,6 +64,8 @@ type Descriptor struct {
 	// VShards is the sorted, exact routed inventory recorded by the seal
 	// writer. Omitted by older producers; readers retain their scan fallback.
 	VShards []uint16 `json:",omitempty"`
+	// DictionarySHA256 binds GCI2 keys to the exact admitted catalog.
+	DictionarySHA256 string `json:",omitempty"`
 }
 
 func (d Descriptor) validateMetadata() error {
@@ -102,12 +105,25 @@ func (d Descriptor) validateMetadata() error {
 	return nil
 }
 
-func (d Descriptor) Validate() error {
-	wantVersion := uint32(SchemaVersion)
-	if d.Encoding == DenseEncoding {
-		wantVersion = GroupFileVersion
+func (d Descriptor) validKeyFormat() bool {
+	if d.DictionarySHA256 != "" {
+		digest, err := hex.DecodeString(d.DictionarySHA256)
+		return err == nil && len(digest) == sha256.Size && hex.EncodeToString(digest) == d.DictionarySHA256 &&
+			d.Version == IDFileVersion && d.KeyVersion == IDKeyVersion
 	}
-	if d.Version != wantVersion || d.KeyVersion != KeyVersion {
+	version := uint32(SchemaVersion)
+	if d.Encoding == DenseEncoding {
+		version = GroupFileVersion
+	}
+	return d.Version == version && d.KeyVersion == KeyVersion
+}
+
+func (d Descriptor) contains(k Key) bool {
+	return d.Scope.contains(k) && k.ByID == (d.DictionarySHA256 != "")
+}
+
+func (d Descriptor) Validate() error {
+	if !d.validKeyFormat() {
 		return errors.New("unsupported part schema/key version")
 	}
 	if err := d.validateMetadata(); err != nil {
@@ -124,7 +140,7 @@ func (d Descriptor) Validate() error {
 	if err != nil {
 		return err
 	}
-	if !d.Scope.contains(first) || !d.Scope.contains(last) || bytes.Compare(d.FirstKey, d.LastKey) > 0 {
+	if !d.contains(first) || !d.contains(last) || bytes.Compare(d.FirstKey, d.LastKey) > 0 {
 		return errors.New("part key range outside scope")
 	}
 	if len(d.VShards) > 0 {

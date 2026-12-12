@@ -19,6 +19,7 @@ func run(ctx context.Context, args []string) error {
 	checkpoint := flags.String("checkpoint", "", "owned offline native checkpoint directory")
 	dest := flags.String("dest", "", "absent or empty destination directory")
 	dictionary := flags.String("dictionary", "", "optional persistent name dictionary directory")
+	keyPolicy := flags.String("key-policy", "", "optional native key policy: packed")
 	layout := flags.String("part-layout", v2convert.SingletonLayout, "sealed part layout: singleton or dense")
 	planPath := flags.String("plan", "", "version 1 checkpoint inventory and conversion plan JSON")
 	maxBytes := flags.Int64("max-row-bytes", 512<<20, "maximum bytes charged to materialized rows")
@@ -26,7 +27,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	if *checkpoint == "" || *dest == "" || *planPath == "" || flags.NArg() != 0 {
-		return errors.New("usage: v2convert -checkpoint DIR -dest DIR -plan FILE [-dictionary DIR] [-part-layout singleton|dense] [-max-row-bytes N]")
+		return errors.New("usage: v2convert -checkpoint DIR -dest DIR -plan FILE [-dictionary DIR] [-part-layout singleton|dense] [-key-policy packed] [-max-row-bytes N]")
 	}
 	f, err := os.Open(*planPath)
 	if err != nil {
@@ -42,7 +43,7 @@ func run(ctx context.Context, args []string) error {
 	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
 		return errors.New("trailing data after conversion plan")
 	}
-	_, err = v2convert.ConvertWithLayout(ctx, *checkpoint, *dest, *dictionary, *layout, plan, *maxBytes)
+	_, err = v2convert.ConvertWithKeyPolicy(ctx, *checkpoint, *dest, *dictionary, *layout, *keyPolicy, plan, *maxBytes)
 	return err
 }
 

@@ -73,8 +73,44 @@ func (s *Snapshot) LookupName(group v2part.Group, shard uint16, id uint32) (stri
 	if s.owner == nil {
 		return "", false, os.ErrClosed
 	}
+	if c := s.owner.packed; c != nil {
+		p, ok := c.byID[packID(packedGroup, shard, id)]
+		if group != c.header.Group || !ok {
+			return "", false, nil
+		}
+		return p.Name, true, nil
+	}
 	name, ok := s.owner.names[nameID{Group: group, Shard: shard, ID: id}]
 	return name, ok, nil
+}
+
+// PackedID resolves a name in an owner created with the packed key policy.
+func (s *Snapshot) PackedID(group v2part.Group, name string) (uint64, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.owner == nil {
+		return 0, false, os.ErrClosed
+	}
+	c := s.owner.packed
+	if c == nil || group != c.header.Group {
+		return 0, false, nil
+	}
+	id, ok := c.byName[name]
+	return id, ok, nil
+}
+
+// LookupApplicationPolicy resolves the exact policy bound to a packed ID.
+func (s *Snapshot) LookupApplicationPolicy(id uint64) (ApplicationPolicy, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.owner == nil {
+		return ApplicationPolicy{}, false, os.ErrClosed
+	}
+	if s.owner.packed == nil {
+		return ApplicationPolicy{}, false, nil
+	}
+	p, ok := s.owner.packed.byID[id]
+	return p, ok, nil
 }
 
 // Scan visits every logical row in a part through the pinned descriptor.
@@ -88,6 +124,12 @@ func (s *Snapshot) Scan(ctx context.Context, scope v2part.Scope, visit func(v2pa
 	i, ok := s.owner.byScope[scope]
 	if !ok {
 		return os.ErrNotExist
+	}
+	if visit == nil {
+		return errors.New("part scan requires a row visitor")
+	}
+	if s.owner.packed != nil {
+		visit = s.owner.packed.namedRows(visit)
 	}
 	return s.owner.parts[i].pin.Scan(ctx, visit)
 }
@@ -120,5 +162,5 @@ func (s *Snapshot) Save(ctx context.Context, dest string) error {
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
-	return publish(ctx, dest, s.owner.parts, names, nil)
+	return publish(ctx, dest, s.owner.parts, names, s.owner.packed, nil)
 }
