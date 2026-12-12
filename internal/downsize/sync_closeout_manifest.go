@@ -468,9 +468,9 @@ func openCloseoutOutput(path string, manifest closeoutManifest) (_ *os.File, _ s
 			managed = true
 		case "ready.json":
 			sealed = true
-		case closeoutFrontierFile, readySampleJournal, "quarantine.json":
+		case closeoutFrontierFile, closeoutCheckpointFile, closeoutRechecksFile, readySampleJournal, "quarantine.json":
 		default:
-			if !strings.HasPrefix(entry.Name(), ".closeout-frontier-") && !strings.HasPrefix(entry.Name(), ".state-") {
+			if !closeoutTemporary(entry.Name()) {
 				return nil, "", fmt.Errorf("unexpected closeout output file %s", entry.Name())
 			}
 		}
@@ -487,7 +487,7 @@ func openCloseoutOutput(path string, manifest closeoutManifest) (_ *os.File, _ s
 			return nil, "", errors.New("closeout output already contains a published READY seal")
 		}
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".closeout-frontier-") || strings.HasPrefix(entry.Name(), ".state-") {
+			if closeoutTemporary(entry.Name()) {
 				if err := os.Remove(filepath.Join(path, entry.Name())); err != nil {
 					return nil, "", err
 				}
@@ -502,4 +502,8 @@ func openCloseoutOutput(path string, manifest closeoutManifest) (_ *os.File, _ s
 		}
 	}
 	return lock, fmt.Sprintf("%x", sha256.Sum256(want)), nil
+}
+
+func closeoutTemporary(name string) bool {
+	return strings.HasPrefix(name, ".closeout-frontier-") || strings.HasPrefix(name, ".closeout-rechecks-") || strings.HasPrefix(name, ".state-")
 }

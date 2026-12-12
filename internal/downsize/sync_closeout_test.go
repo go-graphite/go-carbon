@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -25,8 +26,10 @@ type frozenDonorFixture struct {
 	proofs         map[string]int
 	digests        map[string]int
 	changed        map[string]bool
+	revision       map[string]int
 	unknown        map[string]bool
 	expireOnDigest string
+	onDigest       func(context.Context, string, []string)
 }
 
 func (f *frozenDonorFixture) Proofs(ctx context.Context, store string, names []string) ([]string, error) {
@@ -40,13 +43,16 @@ func (f *frozenDonorFixture) WindowProofs(_ context.Context, store string, names
 	for i, name := range names {
 		f.proofs[name]++
 		if !f.unknown[name] {
-			out[i] = fmt.Sprintf("%s %s %d %d %t", name, store, from, until, store == syncT && f.changed[name])
+			out[i] = fmt.Sprintf("%s %s %d %d %t %d", name, store, from, until, store == syncT && f.changed[name], f.revision[name])
 		}
 	}
 	return out, nil
 }
 
 func (f *frozenDonorFixture) Digest(ctx context.Context, store string, names []string, from, until int64) (map[string][]syncDigest, error) {
+	if f.onDigest != nil {
+		f.onDigest(ctx, store, names)
+	}
 	f.mu.Lock()
 	for _, name := range names {
 		f.digests[name]++
@@ -90,10 +96,11 @@ func makeFrozenDonorFixture(t *testing.T, quarantine bool) (*frozenDonorFixture,
 			fakeSync: newFakeSync(),
 			starts:   map[string]float64{syncT: float64(syncTestNow - 86400), syncD1: float64(syncTestNow - 2*86400)},
 		},
-		proofs:  map[string]int{},
-		digests: map[string]int{},
-		changed: map[string]bool{},
-		unknown: map[string]bool{},
+		proofs:   map[string]int{},
+		digests:  map[string]int{},
+		changed:  map[string]bool{},
+		revision: map[string]int{},
+		unknown:  map[string]bool{},
 	}
 	o := syncOptions{
 		to: syncT, from: []string{syncD1}, state: parent, streams: 2, batch: 17,
@@ -106,7 +113,7 @@ func makeFrozenDonorFixture(t *testing.T, quarantine bool) (*frozenDonorFixture,
 		period: syncRanges{{"period", o.windows[0].From, o.windows[0].Until}},
 	}
 	args := syncCloseoutOptions{
-		enabled: true, scope: frozenDonorScope, output: filepath.Join(dir, "seal"), maxRecheck: 4,
+		enabled: true, scope: frozenDonorScope, output: filepath.Join(dir, "seal"), maxRecheck: 4, pilotRechecks: 2000,
 		recheck: filepath.Join(dir, "recheck.names"), accept: filepath.Join(dir, "accept.names"),
 	}
 	var names []string
@@ -212,6 +219,14 @@ func makeFrozenDonorFixture(t *testing.T, quarantine bool) (*frozenDonorFixture,
 	return f, o, r, args
 }
 
+func clearCloseoutTestStamp(t *testing.T, parent string, ordinal int) {
+	t.Helper()
+	path := filepath.Join(parent, "verification-frontier.bin")
+	data := closeoutReadTest(t, path)
+	clear(data[ordinal*32 : (ordinal+1)*32])
+	closeoutWriteTest(t, path, string(data))
+}
+
 func closeoutSnapshot(t *testing.T, parent string) map[string]string {
 	t.Helper()
 	entries, err := os.ReadDir(parent)
@@ -253,12 +268,20 @@ func TestFrozenDonorCloseoutPilot(t *testing.T) {
 func TestFrozenDonorCloseoutReuseRecheckAndAccept(t *testing.T) {
 	f, o, r, args := makeFrozenDonorFixture(t, true)
 	f.changed["metric.011"] = true
+	clearCloseoutTestStamp(t, o.state, 14) // metric.012 was absent on both stores in the parent.
+	clearCloseoutTestStamp(t, o.state, 15) // metric.013 has points only on the target.
+	for _, store := range []string{syncD1, syncT} {
+		delete(f.store(store).archives, "metric.012")
+		delete(f.store(store).points, "metric.012")
+	}
+	delete(f.store(syncD1).archives, "metric.013")
+	delete(f.store(syncD1).points, "metric.013")
 	before := closeoutSnapshot(t, o.state)
 	err := runFrozenDonorCloseout(t.Context(), o, r, args, f)
 	if !errors.Is(err, ErrSyncQuarantined) {
 		t.Fatalf("expected READY_EXCEPT, got %v", err)
 	}
-	if got := slices.Sorted(maps.Keys(f.digests)); !slices.Equal(got, []string{"metric.011", "z.recheck"}) {
+	if got := slices.Sorted(maps.Keys(f.digests)); !slices.Equal(got, []string{"metric.011", "metric.012", "metric.013", "z.recheck"}) {
 		t.Fatalf("unexpected named rechecks %v", got)
 	}
 	if f.proofs["a.target-only"] != 0 || f.proofs["y.target-only"] != 0 || f.proofs["z.accept"] != 0 {
@@ -270,10 +293,12 @@ func TestFrozenDonorCloseoutReuseRecheckAndAccept(t *testing.T) {
 	}
 	frontier := closeoutReadTest(t, filepath.Join(args.output, closeoutFrontierFile))
 	manifest := closeoutReadTest(t, filepath.Join(args.output, closeoutManifestFile))
+	rechecks := closeoutReadTest(t, filepath.Join(args.output, closeoutRechecksFile))
 	if seal.Verdict != "READY_EXCEPT" || seal.Scope != frozenDonorScope || seal.DonorNames != 123 ||
 		seal.ExcludedTargetOnly != 2 || seal.CopiedDonorNames != 1 || seal.ValidatedStamps != 122 ||
-		seal.ReusedStamps != 120 || len(seal.AcceptedQuarantine) != 1 || seal.AcceptedQuarantine[0].Name != "z.accept" ||
-		!slices.Equal(seal.RecheckedNames, []string{"metric.011", "z.recheck"}) ||
+		seal.ReusedStamps != 118 || len(seal.AcceptedQuarantine) != 1 || seal.AcceptedQuarantine[0].Name != "z.accept" ||
+		seal.RecheckedNameCount != 4 || !slices.Equal(seal.RecheckedNames, []string{"metric.011", "metric.012", "metric.013", "z.recheck"}) ||
+		seal.RechecksFile != closeoutRechecksFile || seal.RechecksSHA256 != fmt.Sprintf("%x", sha256.Sum256(rechecks)) ||
 		seal.FrontierSHA256 != fmt.Sprintf("%x", sha256.Sum256(frontier)) ||
 		seal.ManifestSHA256 != fmt.Sprintf("%x", sha256.Sum256(manifest)) {
 		t.Fatalf("unexpected seal: %+v", seal)
@@ -290,6 +315,126 @@ func TestFrozenDonorCloseoutReuseRecheckAndAccept(t *testing.T) {
 	if !reflect.DeepEqual(before, closeoutSnapshot(t, o.state)) {
 		t.Fatal("full closeout mutated parent")
 	}
+}
+
+func TestFrozenDonorCloseoutPilotReasonsAndSampleLimit(t *testing.T) {
+	f, o, r, args := makeFrozenDonorFixture(t, false)
+	args.pilot, args.pilotRechecks = 6, 2
+	f.changed["metric.000"], f.changed["metric.001"] = true, true
+	clearCloseoutTestStamp(t, o.state, 4) // metric.002 has a current token and matching data.
+	f.unknown["metric.003"] = true
+	in, err := loadCloseoutInputs(o, r, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass, err := scanCloseoutStamps(t.Context(), o, f, in, args, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := pass.pilotCounts(in)
+	for key, want := range map[string]int64{
+		"scope_names": 6, "total_scope_names": 121, "token_names": 5, "unknown_token": 1,
+		"reused": 2, "changed_stamp": 2, "no_saved_stamp": 1, "named_rechecks": 3, "estimated_named_rechecks": 61,
+	} {
+		if got := counts[key]; got != want {
+			t.Errorf("%s = %v, want %d", key, got, want)
+		}
+	}
+	err = runFrozenDonorCloseout(t.Context(), o, r, args, f)
+	if !errors.Is(err, ErrSyncNotReady) || !strings.Contains(err.Error(), `unknown mutation fence for "metric.003"`) {
+		t.Fatalf("pilot accepted unknown current token: %v", err)
+	}
+	if got := slices.Sorted(maps.Keys(f.digests)); !slices.Equal(got, []string{"metric.000", "metric.002"}) || f.fetches.Load() != 0 {
+		t.Fatalf("pilot did not check both reasons by digest within its cap: %v, %d point reads", got, f.fetches.Load())
+	}
+	if _, err := os.Stat(args.output); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pilot touched output: %v", err)
+	}
+}
+
+func TestFrozenDonorCloseoutResumesOnlyCurrentCompletedRechecks(t *testing.T) {
+	f, o, r, args := makeFrozenDonorFixture(t, false)
+	o.streams = 1
+	args.maxRecheck = o.batch + 2
+	for i := range args.maxRecheck {
+		f.changed[fmt.Sprintf("metric.%03d", i)] = true
+	}
+	gapped := fmt.Sprintf("metric.%03d", o.batch)
+	var gapOnce sync.Once
+	f.onDigest = func(_ context.Context, store string, names []string) {
+		if store == syncT && slices.Contains(names, gapped) {
+			gapOnce.Do(func() {
+				f.fakeSync.mu.Lock()
+				defer f.fakeSync.mu.Unlock()
+				delete(f.store(syncT).points[gapped][3600], syncTestNow-2*3600)
+			})
+		}
+	}
+	err := runFrozenDonorCloseout(t.Context(), o, r, args, f)
+	if !errors.Is(err, ErrSyncNotReady) || !strings.Contains(err.Error(), `"`+gapped+`": 1 missing points`) {
+		t.Fatalf("expected point evidence after digest mismatch, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(args.output, "ready.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("partial rechecks published a READY: %v", err)
+	}
+	checkpoint := closeoutReadTest(t, filepath.Join(args.output, closeoutCheckpointFile))
+	if bytes.Equal(checkpoint[closeoutRecordBytes+8:2*closeoutRecordBytes], make([]byte, 32)) ||
+		!bytes.Equal(checkpoint[(o.batch+1)*closeoutRecordBytes+8:(o.batch+2)*closeoutRecordBytes], make([]byte, 32)) {
+		t.Fatal("checkpoint did not distinguish completed and failed batches")
+	}
+	stable, stale := f.digests["metric.000"], f.digests["metric.001"]
+	f.onDigest = nil
+	f.revision["metric.001"]++
+	f.put(syncT, gapped, []syncArchive{{3600, 240}})
+	if err := runFrozenDonorCloseout(t.Context(), o, r, args, f); err != nil {
+		t.Fatal(err)
+	}
+	if stable == 0 || f.digests["metric.000"] != stable || f.digests["metric.001"] <= stale {
+		t.Fatalf("unchanged work was repeated or stale work was reused: %v", f.digests)
+	}
+	if _, err := os.Stat(filepath.Join(args.output, closeoutCheckpointFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("finished checkpoint was not promoted: %v", err)
+	}
+}
+
+func TestFrozenDonorCloseoutRecheckStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, o, r, args := makeFrozenDonorFixture(t, false)
+		in, err := loadCloseoutInputs(o, r, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.batch, o.streams = 2, 2
+		entered := make(chan string, 3)
+		release := make(chan struct{})
+		var first sync.Map
+		f.onDigest = func(_ context.Context, store string, names []string) {
+			if store == syncT && slices.Contains([]string{"metric.000", "metric.002", "metric.004"}, names[0]) {
+				if _, seen := first.LoadOrStore(names[0], true); !seen {
+					entered <- names[0]
+					<-release
+				}
+			}
+		}
+		done := make(chan error, 1)
+		go func() {
+			i := 0
+			_, err := verifyCloseoutDeltas(t.Context(), o, f, in.frontier, 6, 0, func() (closeoutDelta, bool, error) {
+				delta := closeoutDelta{closeoutName{fmt.Sprintf("metric.%03d", i), int64(i + 2)}, int64(i) * closeoutRecordBytes}
+				i++
+				return delta, i <= 6, nil
+			}, nil)
+			done <- err
+		}()
+		synctest.Wait()
+		if len(entered) != o.streams {
+			t.Errorf("%d active batches for %d streams", len(entered), o.streams)
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestFrozenDonorCloseoutManifestRefusesChangedEvidence(t *testing.T) {
@@ -442,7 +587,7 @@ func TestFrozenDonorCloseoutCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cmd.closeout.enabled || cmd.closeout.pilot != 100 || cmd.sync.streams != 8 || cmd.ready.noReady ||
+	if !cmd.closeout.enabled || cmd.closeout.pilot != 100 || cmd.closeout.pilotRechecks != 2000 || cmd.sync.streams != 8 || cmd.ready.noReady ||
 		cmd.sync.state != parent || cmd.sync.windows.String() != "cutover:100:200" ||
 		cmd.closeout.configSHA256 != fmt.Sprintf("%x", sha256.Sum256(before)) {
 		t.Fatalf("closeout configuration: %+v", cmd)
@@ -452,6 +597,16 @@ func TestFrozenDonorCloseoutCLI(t *testing.T) {
 	}
 	if _, err := parseSyncCommand([]string{"--resume", parent, "--pilot-names=100"}); err == nil || !strings.Contains(err.Error(), "requires --closeout-only") {
 		t.Fatalf("pilot flag entered normal resume: %v", err)
+	}
+	cmd, err = parseSyncCommand(append(args, "--pilot-rechecks=0"))
+	if err != nil || cmd.closeout.pilotRechecks != 0 {
+		t.Fatalf("pilot recheck cap override: %v", err)
+	}
+	if _, err := parseSyncCommand(append(args, "--pilot-rechecks=-1")); err == nil || !strings.Contains(err.Error(), "nonnegative") {
+		t.Fatalf("negative pilot cap accepted: %v", err)
+	}
+	if _, err := parseSyncCommand(append(args[:len(args)-1], "--pilot-rechecks=1")); err == nil || !strings.Contains(err.Error(), "requires --pilot-names") {
+		t.Fatalf("pilot recheck cap accepted outside a pilot: %v", err)
 	}
 	if !bytes.Equal(before, closeoutReadTest(t, path)) {
 		t.Fatal("closeout parsing wrote parent config")
