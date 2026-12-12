@@ -11,72 +11,59 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/partsformat"
+	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 const singletonEncoding = "core-rollup-v1"
 
-type archive struct{ Step, Count int64 }
-
-// policyConfig has the donor's canonical sealed-archive policy layout.
-type policyConfig struct {
-	Archives     []archive
-	Method       chunkstore.AggregationMethod
-	XFilesFactor float32
-}
-
-func snapshotPolicy(snapshot chunkstore.Snapshot) (policyConfig, error) {
+func snapshotPolicy(snapshot chunkstore.Snapshot) (sealrollup.Config, error) {
 	m := snapshot.Metadata
 	if m.ID == 0 || m.Revision == 0 || len(m.Retentions) == 0 || len(m.Retentions) != len(snapshot.Archives) {
-		return policyConfig{}, errors.New("incomplete native snapshot metadata")
+		return sealrollup.Config{}, errors.New("incomplete native snapshot metadata")
 	}
-	c := policyConfig{Method: m.AggregationMethod, XFilesFactor: m.XFilesFactor, Archives: make([]archive, len(m.Retentions))}
-	if c.Method < chunkstore.Average || c.Method > chunkstore.First ||
-		math.IsNaN(float64(c.XFilesFactor)) || c.XFilesFactor < 0 || c.XFilesFactor > 1 {
-		return policyConfig{}, errors.New("invalid archive aggregation policy")
+	c := sealrollup.Config{
+		Method: sealrollup.Method(m.AggregationMethod), XFilesFactor: m.XFilesFactor,
+		Archives: make([]sealrollup.Archive, len(m.Retentions)),
 	}
 	for i, r := range m.Retentions {
-		if r != snapshot.Archives[i].Retention || r.Step <= 0 || r.Count <= 0 || r.Step > math.MaxInt32/r.Count {
-			return policyConfig{}, fmt.Errorf("invalid retention for archive %d", i)
+		if r != snapshot.Archives[i].Retention {
+			return sealrollup.Config{}, fmt.Errorf("invalid retention for archive %d", i)
 		}
-		if i > 0 {
-			p := m.Retentions[i-1]
-			if r.Step <= p.Step || r.Step%p.Step != 0 || r.MaxRetention() <= p.MaxRetention() || r.Step/p.Step > p.Count {
-				return policyConfig{}, fmt.Errorf("invalid retention ladder at archive %d", i)
-			}
+		c.Archives[i] = sealrollup.Archive{Step: int64(r.Step), Count: int64(r.Count)}
+	}
+	return c, c.Validate()
+}
+
+func evaluateRollups(snapshot chunkstore.Snapshot, config sealrollup.Config, fence int64) (chunkstore.Snapshot, error) {
+	source := make([][]sealrollup.Sample, len(snapshot.Archives))
+	for i, archive := range snapshot.Archives {
+		source[i] = make([]sealrollup.Sample, len(archive.Points))
+		for j, p := range archive.Points {
+			source[i][j] = sealrollup.Sample{Time: p.Timestamp, Bits: math.Float64bits(p.Value)}
 		}
-		c.Archives[i] = archive{Step: int64(r.Step), Count: int64(r.Count)}
 	}
-	return c, nil
-}
-
-func (c policyConfig) digest() v2part.Digest {
-	b := []byte("sealed-archive-policy-v1")
-	b = binary.BigEndian.AppendUint32(b, uint32(c.Method))
-	b = binary.BigEndian.AppendUint32(b, math.Float32bits(c.XFilesFactor))
-	for _, a := range c.Archives {
-		b = binary.BigEndian.AppendUint64(b, uint64(a.Step))
-		b = binary.BigEndian.AppendUint64(b, uint64(a.Count))
+	sealed, err := sealrollup.Seal(config, fence, source)
+	if err != nil {
+		return chunkstore.Snapshot{}, err
 	}
-	return sha256.Sum256(b)
+	snapshot.Archives = make([]chunkstore.Archive, len(sealed))
+	for i, points := range sealed {
+		snapshot.Archives[i].Retention = snapshot.Metadata.Retentions[i]
+		dst := make([]chunkstore.Point, len(points))
+		for j, p := range points {
+			dst[j] = chunkstore.Point{Timestamp: p.Time, Value: math.Float64frombits(p.Bits)}
+		}
+		snapshot.Archives[i].Points = dst
+	}
+	return snapshot, nil
 }
 
-func rowValue(timestamp int64, bits, order uint64) []byte {
-	// Version 1 singleton followed by a clear correction flag, the original
-	// timestamp, the exact floating-point bits and the new baseline order.
-	b := make([]byte, 26)
-	b[0] = 1
-	binary.BigEndian.PutUint64(b[2:10], uint64(timestamp))
-	binary.BigEndian.PutUint64(b[10:18], bits)
-	binary.BigEndian.PutUint64(b[18:], order)
-	return b
-}
-
-func metadataValue(m chunkstore.Metadata, order uint64, group v2part.Group, newest int64, config policyConfig) ([]byte, error) {
+func metadataValue(m chunkstore.Metadata, order uint64, group v2part.Group, newest int64, config sealrollup.Config) ([]byte, error) {
 	policy, err := json.Marshal(struct {
 		Name   string
 		Group  v2part.Group
-		Config policyConfig
+		Config sealrollup.Config
 	}{m.Name, group, config})
 	if err != nil {
 		return nil, err
@@ -87,7 +74,7 @@ func metadataValue(m chunkstore.Metadata, order uint64, group v2part.Group, newe
 	for _, n := range []uint64{m.ID, order, uint64(newest), uint64(m.LastUpdate.UnixNano()), m.Revision, 0, 0, 0} {
 		b = binary.BigEndian.AppendUint64(b, n)
 	}
-	digest := config.digest()
+	digest := sealrollup.PolicyDigest(config)
 	b = append(b, digest[:]...)
 	b = binary.BigEndian.AppendUint32(b, uint32(len(policy)))
 	return append(b, policy...), nil
@@ -137,12 +124,18 @@ func (m *materializer) add(k v2part.Key, value []byte, timestamp, clock int64) (
 	return part, nil
 }
 
-// addSnapshot materializes occupied slots directly, including pre-existing
-// coarse values. Each occupied month receives the metric's policy envelope.
+// addSnapshot materializes native or evaluated slots. Each occupied month
+// receives the metric policy envelope.
 func (m *materializer) addSnapshot(snapshot chunkstore.Snapshot) error {
 	config, err := snapshotPolicy(snapshot)
 	if err != nil {
 		return err
+	}
+	if m.plan.RollupPolicy == ClassicClosed {
+		snapshot, err = evaluateRollups(snapshot, config, m.plan.Now)
+		if err != nil {
+			return err
+		}
 	}
 	meta := snapshot.Metadata
 	k := v2part.Key{Group: m.plan.Group, Part: m.plan.Part, Metric: v2part.ID(meta.Name)}
@@ -167,7 +160,7 @@ func (m *materializer) addSnapshot(snapshot chunkstore.Snapshot) error {
 			k.Partition = monthPartition(t)
 			partitions[k.Partition] = true
 			newest = max(newest, t)
-			if _, err := m.add(k, rowValue(t, math.Float64bits(point.Value), m.plan.Order), t, clock); err != nil {
+			if _, err := m.add(k, sealrollup.EncodeRecord(sealrollup.Sample{Time: t, Bits: math.Float64bits(point.Value)}, m.plan.Order), t, clock); err != nil {
 				return err
 			}
 		}

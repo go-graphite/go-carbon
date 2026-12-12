@@ -1,0 +1,88 @@
+// Package sealrollup evaluates portable archive cells from an immutable
+// checkpoint with classic Whisper aggregation and retention policies.
+package sealrollup
+
+import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"math"
+	"slices"
+)
+
+// Seal starts with occupied native slots. It rolls each finer archive into its
+// neighbor and feeds the resulting winners to the next level. The fence is an
+// exclusive upper bound on the time covered by a coarse cell. Existing closed
+// cells survive where finer data cannot establish a replacement.
+//
+// The result is sorted by time within each archive and owns its backing slices.
+// A checkpoint has slot winners but no original admission log, so Seal uses the
+// checkpoint fence and archive contents as its complete input.
+func Seal(c Config, fence int64, source [][]Sample) ([][]Sample, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	if fence <= 0 || fence > math.MaxUint32 {
+		return nil, fmt.Errorf("invalid rollup fence %d", fence)
+	}
+	if len(source) != len(c.Archives) {
+		return nil, fmt.Errorf("sample archives do not match retention policy")
+	}
+	sealed := make([][]Sample, len(source))
+	for i, a := range c.Archives {
+		slots := make(map[int64]Sample, len(source[i]))
+		for _, p := range source[i] {
+			if p.Time <= 0 || p.Time > math.MaxUint32 || p.Time%a.Step != 0 {
+				return nil, fmt.Errorf("invalid timestamp in archive %d", i)
+			}
+			slot := a.slot(p.Time)
+			if _, duplicate := slots[slot]; duplicate {
+				return nil, fmt.Errorf("unresolved ring-slot versions in archive %d", i)
+			}
+			slots[slot] = p
+		}
+		if i > 0 {
+			for slot, p := range slots {
+				if !closed(p.Time, a.Step, fence) {
+					delete(slots, slot)
+				}
+			}
+			rollWindows(c.Method, c.XFilesFactor, c.Archives[i-1], a, fence, sealed[i-1], func(p Sample) {
+				slot := a.slot(p.Time)
+				if old, ok := slots[slot]; !ok || p.Time >= old.Time {
+					slots[slot] = p
+				}
+			})
+		}
+		sealed[i] = make([]Sample, 0, len(slots))
+		for _, p := range slots {
+			sealed[i] = append(sealed[i], p)
+		}
+		slices.SortFunc(sealed[i], func(a, b Sample) int { return cmp.Compare(a.Time, b.Time) })
+	}
+	return sealed, nil
+}
+
+// PolicyDigest includes full retention counts and the exact float32 XFF bits.
+// c must have passed Validate.
+func PolicyDigest(c Config) [32]byte {
+	b := []byte("sealed-archive-policy-v1")
+	b = binary.BigEndian.AppendUint32(b, uint32(c.Method))
+	b = binary.BigEndian.AppendUint32(b, math.Float32bits(c.XFilesFactor))
+	for _, a := range c.Archives {
+		b = binary.BigEndian.AppendUint64(b, uint64(a.Step))
+		b = binary.BigEndian.AppendUint64(b, uint64(a.Count))
+	}
+	return sha256.Sum256(b)
+}
+
+// EncodeRecord writes the published singleton value of a baseline slot.
+func EncodeRecord(p Sample, order uint64) []byte {
+	var b [26]byte
+	b[0] = 1
+	binary.BigEndian.PutUint64(b[2:10], uint64(p.Time))
+	binary.BigEndian.PutUint64(b[10:18], p.Bits)
+	binary.BigEndian.PutUint64(b[18:], order)
+	return b[:]
+}

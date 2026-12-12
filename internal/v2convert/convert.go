@@ -28,6 +28,7 @@ type Receipt struct {
 	Part             v2part.PartID
 	Source           v2part.Provenance
 	Now              int64
+	RollupPolicy     string `json:",omitempty"`
 	Names            []string
 	Records          uint64
 	Files            []File
@@ -157,7 +158,7 @@ func (m *materializer) publish(ctx context.Context, destination string) (receipt
 		return receipt, err
 	}
 	provenance := v2part.Provenance{Incarnation: m.plan.Incarnation, Stream: m.plan.Stream, MinOrder: m.plan.Order, MaxOrder: m.plan.Order}
-	receipt = Receipt{Version: 1, Group: m.plan.Group, Part: m.plan.Part, Source: provenance, Now: m.plan.Now, Names: m.plan.Names}
+	receipt = Receipt{Version: 1, Group: m.plan.Group, Part: m.plan.Part, Source: provenance, Now: m.plan.Now, RollupPolicy: m.plan.RollupPolicy, Names: m.plan.Names}
 	receipt.CheckpointSHA256 = hex.EncodeToString(digest[:])
 	for _, f := range m.plan.Files {
 		receipt.CheckpointBytes += f.Bytes
