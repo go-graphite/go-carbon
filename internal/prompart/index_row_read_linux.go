@@ -24,10 +24,10 @@ func newIndexRowReader(file *os.File, data []byte, budget int) *indexRowReader {
 	return &indexRowReader{file: file, data: data, size: budget}
 }
 
-// Read adjacent cold pages of selected fixed-size run records in one
+// Read adjacent cold pages of selected run records in one
 // positional read. The mapping remains authoritative. Never inspect more
 // than the configured byte budget, even when all inspected pages are warm.
-func (r *indexRowReader) read(ctx context.Context, ranges []rowRange) int {
+func (r *indexRowReader) read(ctx context.Context, ranges []rowRange, packed *imagePackedRuns) int {
 	page := os.Getpagesize()
 	remaining := r.size / page
 	var scratch []byte
@@ -39,8 +39,12 @@ func (r *indexRowReader) read(ctx context.Context, ranges []rowRange) int {
 		const runBase = int64(indexImageHeader + imageDirectorySize)
 		// Limit the hint to complete pages inside the span. Separate spans
 		// cannot overlap, so a warm page is inspected at most once.
-		start := (runBase + int64(span.start)*imageRunSize + int64(page) - 1) / int64(page) * int64(page)
-		end := (runBase + int64(span.end)*imageRunSize) / int64(page) * int64(page)
+		start, end := int64(span.start)*imageRunSize, int64(span.end)*imageRunSize
+		if packed != nil && packed.count != 0 {
+			start, end = packed.recordStart(int(span.start)), packed.recordStart(int(span.end))
+		}
+		start = (runBase + start + int64(page) - 1) / int64(page) * int64(page)
+		end = (runBase + end) / int64(page) * int64(page)
 		for end-start >= int64(2*page) && remaining >= 2 && ctx.Err() == nil {
 			count := min(int((end-start)/int64(page)), remaining, maxRowReadPages)
 			data := r.data[start : start+int64(count*page)]

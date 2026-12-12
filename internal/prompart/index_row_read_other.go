@@ -11,4 +11,4 @@ type indexRowReader struct{}
 
 func newIndexRowReader(*os.File, []byte, int) *indexRowReader { return nil }
 
-func (*indexRowReader) read(context.Context, []rowRange) int { return 0 }
+func (*indexRowReader) read(context.Context, []rowRange, *imagePackedRuns) int { return 0 }
