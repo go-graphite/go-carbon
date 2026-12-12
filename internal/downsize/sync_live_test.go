@@ -3,6 +3,7 @@ package downsize
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net/http"
@@ -387,4 +388,19 @@ func TestSyncInfoAdaptiveSingleAndCancel(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSyncHTTPTransportOffersClassicCurvesOnly(t *testing.T) {
+	tr := syncHTTPTransport()
+	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.CurvePreferences) == 0 {
+		t.Fatal("sync transport must pin TLS curve preferences")
+	}
+	for _, c := range tr.TLSClientConfig.CurvePreferences {
+		if c != tls.X25519 && c != tls.CurveP256 && c != tls.CurveP384 {
+			t.Fatalf("unexpected curve %v offered", c)
+		}
+	}
+	if tr.MaxIdleConnsPerHost != 64 {
+		t.Fatalf("idle pool changed: %d", tr.MaxIdleConnsPerHost)
+	}
 }

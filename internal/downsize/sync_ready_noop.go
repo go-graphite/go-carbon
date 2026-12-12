@@ -46,7 +46,7 @@ func readyScopeKey(o syncOptions, r syncReadyOptions) (string, error) {
 
 func inspectReadyResume(ctx context.Context, o syncOptions, r syncReadyOptions, b syncReadyBackend) (out readyResume, err error) {
 	path := filepath.Join(o.state, "ready.json")
-	if err = readReadyObservationJSON(path, &out.report); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err = readReadyReportJSON(path, &out.report); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return out, err
 	}
 	terminal := out.report.Verdict == "READY" || out.report.Verdict == "READY_EXCEPT"

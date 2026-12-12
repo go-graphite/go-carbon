@@ -64,6 +64,7 @@ func expectedAbsent(ctx context.Context, b syncBackend, o syncOptions, names []s
 	for _, source := range o.from {
 		donors.Go(func() error {
 			evidence, err := backend.ExpirationEvidence(work, source, candidates, false)
+			observeCloseoutRead(work, source, candidates, closeoutReadKey{kind: closeoutReadExpiration}, evidence, err, closeoutExpirationFingerprint)
 			if err != nil {
 				return err
 			}
