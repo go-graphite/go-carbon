@@ -538,8 +538,9 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 		err = cause
 	}
 	stopProgress()
+	unstable := s.readyMutationResiduals()
 	if err == nil && !o.noCopy {
-		err = s.quarantineResiduals("verify")
+		err = s.quarantineResiduals("verify", unstable)
 	}
 	err = errors.Join(err, o.issues.checkpoint())
 	j.mu.Lock()
@@ -576,7 +577,7 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 	}
 	if s.sum.Residual > 0 {
 		verdict := ErrSyncResidual
-		if n, _ := o.issues.counts(); n > 0 {
+		if n, _ := o.issues.counts(); n > 0 && len(unstable) == 0 {
 			verdict = ErrSyncQuarantined
 		}
 		return fmt.Errorf("%w: %d residual (names or holes), see sync_done", verdict, s.sum.Residual)
@@ -981,6 +982,7 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 	latest := map[string][]syncHole{}
 	pending := map[string]bool{}
 	skippedLast := map[string]string{} // name -> reason of its latest skip
+	skipPasses := 0
 	previousScore := int64(-1)
 	firstRound := 1
 	currentRound := s.resume.Round - s.verificationBase
@@ -1009,6 +1011,11 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 		s.sum.Rounds = round
 		var names syncNameSource
 		journalRound := round + s.verificationBase
+		skipScope := s.readySkipScope(journalRound)
+		if skipScope != nil {
+			skipPasses++
+			set = skipScope.Selected
+		}
 		fullUnion, e := s.roundUsesUnion(round, scopedResume)
 		if e != nil {
 			return e
@@ -1041,6 +1048,9 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 			pending[n] = true
 		}
 		for _, k := range skipped {
+			if skipScope != nil && !isMutationSkip(k.Reason) {
+				k.Reason = mutationRetryIncomplete + k.Reason
+			}
 			skippedLast[k.Name] = k.Reason
 		}
 		// This is cumulative proof of this exact scope, including sparse repair
@@ -1114,7 +1124,27 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 		// replaying round 2 or abandon an interrupted fill.
 		mustReplayFill := (s.resume.Phase == "verify" || s.resume.Phase == "fill") && phaseOrder("fill", journalRound) <= phaseOrder(s.resume.Phase, s.resume.Round)
 		limit := s.o.roundLimit()
-		if !mustReplayFill && (s.o.noCopy || (fillable == 0 && len(unindexed) == 0 && len(skipped) == 0) || (stalled && !retryFailed) || (limit > 0 && round >= limit)) {
+		// An entered skip pass follows verification directly, with no fill to
+		// replay. Its journaled input also survives a change in the round limit.
+		if s.readySkipScope(journalRound+1) != nil {
+			continue
+		}
+		if skipScope != nil || !mustReplayFill && (s.o.noCopy || (fillable == 0 && len(unindexed) == 0 && len(skipped) == 0) || (stalled && !retryFailed) || (limit > 0 && round >= limit)) {
+			if s.o.readyFrontier && skipPasses < readySkipPassLimit {
+				var names []string
+				for name, reason := range skippedLast {
+					if isMutationSkip(reason) {
+						names = append(names, name)
+					}
+				}
+				if len(names) > 0 {
+					sort.Strings(names)
+					if err := s.j.append(syncRow{Kind: "verification-round-scope", Round: journalRound + 1, Phase: "skips", Selected: names, SelectionComplete: true}); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			break
 		}
 		retryFailed = false
@@ -1233,7 +1263,7 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 	for _, n := range names {
 		for _, h := range latest[n] {
 			reason := "copy_failed"
-			if limit := s.o.roundLimit(); limit > 0 && s.sum.Rounds >= limit {
+			if limit := s.o.roundLimit(); limit > 0 && s.sum.Rounds-skipPasses >= limit {
 				reason = "round_limit"
 			}
 			if native != nil {
@@ -1287,6 +1317,11 @@ func (s *syncer) sourceIndex(source string) int {
 // rounds adopt durable traversal ranges; modern rounds retain proof validation.
 func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource) ([]syncHole, []string, []syncSkip, error) {
 	journalRound := round + s.verificationBase
+	requireStable := s.readySkipScope(journalRound) != nil
+	if requireStable && s.frontier == nil {
+		set.close()
+		return nil, nil, nil, errors.New("READY skip retry requires the mutation proof frontier")
+	}
 	if s.phaseBeforeResume("verify", journalRound) && !(journalRound == s.resume.Round && s.adoptingLegacyRound()) {
 		if s.owner != nil && !s.o.restartWindow && !s.windowOnly() && !s.o.rescanAll {
 			if err := s.loadLegacyInvalidations(); err != nil {
@@ -1414,7 +1449,7 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 				var err error
 				if s.frontier != nil {
 					prior := done[jb.names[0]]
-					row, err = s.verifyFrontierBatch(workCtx, journalRound, jb.names, jb.ids, prior)
+					row, err = s.verifyFrontierBatch(workCtx, journalRound, jb.names, jb.ids, prior, requireStable)
 				} else {
 					var adopted bool
 					row, adopted, err = s.adoptLegacyObservation(workCtx, journalRound, jb.names, jb.ids, done[jb.names[0]], nil, nil, "")
@@ -1427,7 +1462,7 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 				// retain these uncertain names as residuals instead of aborting
 				// the rest of an otherwise finishable round.
 				if errors.Is(err, context.DeadlineExceeded) && workCtx.Err() == nil {
-					row = syncRow{Kind: "verified", Round: journalRound, First: jb.names[0], Last: jb.names[len(jb.names)-1], Names: len(jb.names)}
+					row = syncRow{Kind: "verified", Round: journalRound, First: jb.names[0], Last: jb.names[len(jb.names)-1], Names: len(jb.names), MutationObserved: requireStable}
 					for _, n := range jb.names {
 						row.Skipped = append(row.Skipped, syncSkip{n, err.Error()})
 					}
