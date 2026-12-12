@@ -2,6 +2,7 @@ package prompart
 
 import (
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"sync"
 
@@ -29,7 +30,53 @@ type blockKey struct {
 
 type readCaches struct {
 	postings byteCache[postingsKey, postingsResult]
-	blocks   byteCache[blockKey, []byte]
+	blocks   decodedFrameCache
+}
+
+type decodedFrameCache struct {
+	byteCache[blockKey, []byte]
+	loading map[blockKey]*frameLoad // guarded by the LRU mutex
+}
+
+type frameLoad struct {
+	done chan struct{}
+	raw  []byte
+	err  error
+}
+
+// verified coalesces cacheable local misses. Only the loader reads the file;
+// a waiter's context can end without invalidating the shared frame.
+func (c *decodedFrameCache) verified(ctx context.Context, key blockKey, read func() ([]byte, error)) ([]byte, error) {
+	c.mu.Lock()
+	if raw, ok := c.getLocked(key); ok {
+		c.mu.Unlock()
+		return raw, nil
+	}
+	if pending := c.loading[key]; pending != nil {
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-pending.done:
+			return pending.raw, pending.err
+		}
+	}
+	pending := &frameLoad{done: make(chan struct{})}
+	if c.loading == nil {
+		c.loading = make(map[blockKey]*frameLoad)
+	}
+	c.loading[key] = pending
+	c.mu.Unlock()
+
+	pending.raw, pending.err = read()
+	c.mu.Lock()
+	if pending.err == nil {
+		c.putLocked(key, pending.raw, int64(cap(pending.raw))+cacheEntryOverhead)
+	}
+	delete(c.loading, key)
+	close(pending.done)
+	c.mu.Unlock()
+	return pending.raw, pending.err
 }
 
 type cacheEntry[K comparable, V any] struct {
@@ -56,6 +103,10 @@ type byteCache[K comparable, V any] struct {
 func (c *byteCache[K, V]) get(key K) (V, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.getLocked(key)
+}
+
+func (c *byteCache[K, V]) getLocked(key K) (V, bool) {
 	if e := c.entries[key]; e != nil {
 		c.lru.MoveToFront(e)
 		c.stats.hits++
@@ -74,9 +125,12 @@ func (c *byteCache[K, V]) put(key K, value V, bytes int64) {
 	if !c.fits(bytes) {
 		return
 	}
-	bytes += cacheEntryOverhead
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.putLocked(key, value, bytes+cacheEntryOverhead)
+}
+
+func (c *byteCache[K, V]) putLocked(key K, value V, bytes int64) {
 	if e := c.entries[key]; e != nil {
 		c.lru.MoveToFront(e)
 		return

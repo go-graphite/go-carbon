@@ -2,6 +2,7 @@ package prompart
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -80,4 +81,61 @@ func (p *sourceChunkPlan) load(ctx context.Context, decoder *sourceChunkReader, 
 	clear(run.chunks[len(selected):])
 	run.chunks = selected
 	return nil
+}
+
+// decodeCompact reads authenticated packed XOR points directly. Callers that
+// charge original chunk bytes still use load to recover the exact XOR bytes.
+func (p *sourceChunkPlan) decodeCompact(ctx context.Context, source *sourceChunkReader, decoder *sampleDecoder, run *sourceRun) ([]sample, error) {
+	clear(decoder.samples)
+	decoder.samples = decoder.samples[:0]
+	selected := run.chunks[:0]
+	deleted := run.deleted
+	var it chunkenc.Iterator
+	for _, entry := range p.chunks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		chunk := run.chunks[entry.ordinal]
+		if entry.packedCount != 0 {
+			points, err := source.readPacked(entry.payload, entry.packedCount)
+			if err != nil {
+				return nil, fmt.Errorf("source chunk %d: %w", chunk.Ref, err)
+			}
+			deleted, err = decoder.appendPackedXOR(chunk, points, deleted)
+			if err != nil {
+				return nil, fmt.Errorf("decode source chunk %d: %w", chunk.Ref, err)
+			}
+		} else {
+			var err error
+			chunk.Chunk, err = source.readPayload(entry.encoding, 0, entry.payload, chunk.digest)
+			if err != nil {
+				return nil, fmt.Errorf("source chunk %d: %w", chunk.Ref, err)
+			}
+			it, deleted, err = decoder.appendChunk(chunk, it, deleted)
+			if err != nil {
+				return nil, fmt.Errorf("decode source chunk %d: %w", chunk.Ref, err)
+			}
+		}
+		selected = append(selected, chunk)
+	}
+	clear(run.chunks[len(selected):])
+	run.chunks = selected
+	return decoder.samples, nil
+}
+
+func (d *sampleDecoder) appendPackedXOR(chunk sourceChunk, points []sample, deleted tombstones.Intervals) (tombstones.Intervals, error) {
+	if points[0].Timestamp != chunk.MinTime || points[len(points)-1].Timestamp != chunk.MaxTime {
+		return nil, errors.New("packed samples do not match indexed chunk bounds")
+	}
+	for i, pt := range points {
+		if pt.Histogram != nil || i > 0 && pt.Timestamp <= points[i-1].Timestamp {
+			return nil, errors.New("invalid packed XOR source samples")
+		}
+		var removed bool
+		deleted, removed = advanceSourceDeletions(deleted, pt.Timestamp)
+		if !removed {
+			d.samples = append(d.samples, pt)
+		}
+	}
+	return deleted, nil
 }

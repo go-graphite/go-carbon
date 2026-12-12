@@ -116,10 +116,9 @@ func (d *sampleDecoder) appendChunk(chunk sourceChunk, it chunkenc.Iterator, del
 		}
 		count++
 		prev = t
-		for len(deleted) != 0 && t > deleted[0].Maxt {
-			deleted = deleted[1:]
-		}
-		if len(deleted) != 0 && deleted[0].InBounds(t) {
+		var removed bool
+		deleted, removed = advanceSourceDeletions(deleted, t)
+		if removed {
 			continue
 		}
 		d.samples = append(d.samples, sampleFromIterator(it, typ))
@@ -134,6 +133,13 @@ func (d *sampleDecoder) appendChunk(chunk sourceChunk, it chunkenc.Iterator, del
 		return nil, nil, errors.New("last sample does not match indexed chunk bounds")
 	}
 	return it, deleted, nil
+}
+
+func advanceSourceDeletions(deleted tombstones.Intervals, t int64) (tombstones.Intervals, bool) {
+	for len(deleted) != 0 && t > deleted[0].Maxt {
+		deleted = deleted[1:]
+	}
+	return deleted, len(deleted) != 0 && deleted[0].InBounds(t)
 }
 
 func sampleFromIterator(it chunkenc.Iterator, typ chunkenc.ValueType) sample {
@@ -186,7 +192,7 @@ func verifyPart(ctx context.Context, p *partReader, src sourceBlock) (counts sam
 		if err != nil {
 			return err
 		}
-		sourceFormat := p.desc.Version == localSourceVersion
+		sourceFormat := p.desc.isSource()
 		if sourceFormat && len(s.chunks) == 0 || !sourceFormat && len(want) == 0 {
 			return nil
 		}

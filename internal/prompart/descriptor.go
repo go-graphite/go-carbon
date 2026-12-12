@@ -14,15 +14,16 @@ import (
 )
 
 const (
-	localFloatVersion  = "prom-part-local-float-v1"
-	localNativeVersion = "prom-part-local-native-v1"
-	localSourceVersion = "prom-part-local-source-v1"
-	intakeGroup        = "prometheus"
-	importStream       = "tsdb-block"
-	descriptorName     = "descriptor.json"
-	dataName           = "data.part"
-	indexName          = "index.bin"
-	maxDescriptorBytes = 1 << 20
+	localFloatVersion    = "prom-part-local-float-v1"
+	localNativeVersion   = "prom-part-local-native-v1"
+	localSourceVersion   = "prom-part-local-source-v1"
+	compactSourceVersion = "prom-part-local-source-v2"
+	intakeGroup          = "prometheus"
+	importStream         = "tsdb-block"
+	descriptorName       = "descriptor.json"
+	dataName             = "data.part"
+	indexName            = "index.bin"
+	maxDescriptorBytes   = 1 << 20
 )
 
 type blob struct {
@@ -59,11 +60,17 @@ func (d partDescriptor) dataMagic() string {
 	switch d.Version {
 	case localSourceVersion:
 		return sourceDataMagic
+	case compactSourceVersion:
+		return compactSourceDataMagic
 	case localNativeVersion:
 		return rawDataMagic
 	default:
 		return floatDataMagic
 	}
+}
+
+func (d *partDescriptor) isSource() bool {
+	return d.Version == localSourceVersion || d.Version == compactSourceVersion
 }
 
 func (d partDescriptor) blockBounds() blockBounds {
@@ -135,7 +142,7 @@ func (d partDescriptor) validate() error {
 		d.Samples < d.Series || d.Stale > d.Samples {
 		return errors.New("invalid sealed Prometheus part descriptor")
 	}
-	if d.Version == localSourceVersion {
+	if d.isSource() {
 		if d.Series > d.SourceRows || d.SourceRows > d.SourceChunks {
 			return errors.New("invalid sealed source row and chunk counts")
 		}
@@ -147,7 +154,7 @@ func (d partDescriptor) validate() error {
 		if d.DataRawBytes != 0 {
 			return errors.New("unexpected raw data length for fixed-width part")
 		}
-	case localNativeVersion, localSourceVersion:
+	case localNativeVersion, localSourceVersion, compactSourceVersion:
 		if d.DataRawBytes < uint64(len(rawDataMagic)) || d.DataRawBytes >= math.MaxInt64 {
 			return errors.New("invalid raw data length for native part")
 		}
@@ -171,7 +178,7 @@ func (d partDescriptor) validate() error {
 		}
 	}
 	if f := d.FrameTable; f != nil &&
-		(d.Version != localSourceVersion || f.Name != s3FrameTableName ||
+		(!d.isSource() || f.Name != s3FrameTableName ||
 			f.Bytes == 0 || f.Bytes > maxS3FrameTableBytes || f.SHA256 == (v2part.Digest{})) {
 		return errors.New("invalid sealed frame table reference")
 	}

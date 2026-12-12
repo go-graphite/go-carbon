@@ -18,6 +18,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
 
 func importPinned(t *testing.T, source string) ImportedPart {
@@ -41,26 +42,60 @@ func TestSourceChunkPackedRoundTrip(t *testing.T) {
 	}
 	meta := floatChunk(t, chunkenc.NewXORChunk(), points...)
 	meta.Ref = 9
-	sum := sourceChunkDigest(meta.Chunk.Encoding(), meta.Chunk.Bytes())
-	src := sourceRun{ref: 7, chunks: []sourceChunk{{Meta: meta, digest: sum}}}
-	var writer sourceChunkWriter
-	encoded := writer.appendRun(nil, src)
-	c := sourceCursor{b: encoded}
-	for range 4 {
-		c.u() // Series ref, tombstone count, chunk count, original chunk ref.
-	}
-	c.i()
-	c.i()
-	if got := c.take(1)[0]; got != byte(chunkenc.EncXOR)|packedSourceChunk {
-		t.Fatalf("expected native scalar payload, got header %x", got)
-	}
-	var got sourceRun
-	var reader sourceChunkReader
-	if err := reader.decodeRun(encoded, blockBounds{0, 120000}, &got); err != nil {
-		t.Fatal(err)
-	}
-	if !equalSourceRun(src, got) || !bytes.Equal(meta.Chunk.Bytes(), got.chunks[0].Chunk.Bytes()) {
-		t.Fatal("packing changed the original chunk bytes or reference")
+	src := sourceRun{ref: 7, chunks: []sourceChunk{{Meta: meta}}}
+	for _, version := range []string{localSourceVersion, compactSourceVersion} {
+		t.Run(version, func(t *testing.T) {
+			desc := partDescriptor{Version: version, SourceBounds: sourceBounds{-5000, 120000}}
+			var writer sourceChunkWriter
+			encoded := writer.appendRun(nil, src, &desc)
+			c := sourceCursor{b: encoded}
+			for range 4 {
+				c.u() // Series ref, tombstone count, chunk count, original chunk ref.
+			}
+			if version == compactSourceVersion {
+				if start, width := c.u(), c.u(); start != 5005 || width != 109000 {
+					t.Fatalf("compact bounds = (%d, %d)", start, width)
+				}
+			} else {
+				c.i()
+				c.i()
+			}
+			if got := c.take(1)[0]; got != byte(chunkenc.EncXOR)|packedSourceChunk {
+				t.Fatalf("expected native scalar payload, got header %x", got)
+			}
+			var got sourceRun
+			var reader sourceChunkReader
+			if err := reader.readRunPlan(encoded, &desc, &got, true, nil); err != nil {
+				t.Fatal(err)
+			}
+			if !equalSourceRun(src, got) {
+				t.Fatal("packing changed the original chunk bytes or reference")
+			}
+			if version == compactSourceVersion {
+				withDeletion := src
+				withDeletion.deleted = tombstones.Intervals{{Mint: 3005, Maxt: 9005}}
+				encoded = writer.appendRun(encoded[:0], withDeletion, &desc)
+				var direct, original sampleDecoder
+				plan := sourceChunkPlan{window: sourceWindow{start: 1005, end: 100005}}
+				if err := reader.readRunPlan(encoded, &desc, &got, false, &plan); err != nil {
+					t.Fatal(err)
+				}
+				want, err := original.decode(t.Context(), withDeletion)
+				if err != nil {
+					t.Fatal(err)
+				}
+				points, err := plan.decodeCompact(t.Context(), &reader, &direct, &got)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.EqualFunc(points, want, func(a, b sample) bool {
+					return a.Timestamp == b.Timestamp && a.StartTimestamp == b.StartTimestamp &&
+						math.Float64bits(a.Value) == math.Float64bits(b.Value)
+				}) || len(got.chunks) != 1 || got.chunks[0].Ref != meta.Ref {
+					t.Fatal("direct compact decode changed source samples or chunk metadata")
+				}
+			}
+		})
 	}
 }
 
@@ -102,6 +137,81 @@ func TestSourceChunkCorruptionRejectedBeforeSelection(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCompactDataFrameCorruptionAfterOpen(t *testing.T) {
+	report, err := ImportBatch(t.Context(), BatchImportOptions{
+		Source: importFixture(t), Root: t.TempDir(), Tenant: testTenant,
+		BatchSeries: DefaultBatchSeries, PartBytes: DefaultPartBytes, CompactSourceData: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := openTestReader(t, report.Inventory, ReaderOptions{})
+	cached := openTestReader(t, report.Inventory, ReaderOptions{BlocksCacheBytes: dataBlockSize + cacheEntryOverhead})
+	req := prom.SelectRequest{Tenant: testTenant, Start: -10, End: 10}
+	want := selectImageResponse(t, reader, req)
+	if got := selectImageResponse(t, cached, req); !bytes.Equal(got, want) {
+		t.Fatal("cold cached Select differs from the uncached response")
+	}
+	manifest := readBatchFixture(t, report.Inventory)
+	path := filepath.Join(report.Inventory, manifest.Parts[0].name(), dataName)
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Rewrite the frame with a valid Zstandard checksum and the same length.
+	// The pinned frame digest must still reject the changed bytes.
+	input, err := newPartFrameReader(bytes.NewReader(original[len(compressedMagic):]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.dec.Close()
+	if err := input.nextFrame(); err != nil {
+		t.Fatal(err)
+	}
+	var encoded bytes.Buffer
+	encoded.WriteString(compressedMagic)
+	writer, err := newPartFrameWriter(&encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.enc.Close()
+	raw := input.raw
+	raw[len(raw)-1] ^= 1
+	if _, err := writer.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if encoded.Len() != len(original) {
+		t.Fatal("fixture changed the stored frame length")
+	}
+	if err := os.WriteFile(path, encoded.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	checkCorruption := func(r *Reader) {
+		t.Helper()
+		if got, err := r.Select(t.Context(), req); got != nil || err == nil || !strings.Contains(err.Error(), "frame digest mismatch") {
+			t.Fatalf("select = %+v, %v, want frame digest mismatch", got, err)
+		}
+	}
+	checkCorruption(reader)
+	if got := selectImageResponse(t, cached, req); !bytes.Equal(got, want) {
+		t.Fatal("warm Select did not reuse the original verified bytes")
+	}
+	cache := &cached.caches.blocks
+	cache.put(blockKey{frame: 1}, make([]byte, dataBlockSize), dataBlockSize)
+	checkCorruption(cached)
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := selectImageResponse(t, cached, req); !bytes.Equal(got, want) {
+		t.Fatal("Select did not retry the frame after a failed verification")
 	}
 }
 

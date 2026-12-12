@@ -1,10 +1,12 @@
 package prompart
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"io"
 
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -78,6 +80,7 @@ type partFrameReader struct {
 	at       int
 	onFrame  func(header, payload []byte, rawSize uint32) error
 	header   [8]byte
+	digest   *v2part.Digest
 }
 
 func newPartFrameReader(r io.Reader) (*partFrameReader, error) {
@@ -86,7 +89,7 @@ func newPartFrameReader(r io.Reader) (*partFrameReader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &partFrameReader{r: r, dec: dec, buf: make([]byte, maxStoredBlockSize), raw: make([]byte, 0, dataBlockSize)}, nil
+	return &partFrameReader{r: r, dec: dec, buf: make([]byte, maxStoredBlockSize)}, nil
 }
 
 func decodeFrameHeader(header []byte) (stored, raw uint32, err error) {
@@ -112,29 +115,68 @@ func (r *partFrameReader) Read(b []byte) (int, error) {
 }
 
 func (r *partFrameReader) nextFrame() error {
-	if _, err := io.ReadFull(r.r, r.header[:]); err != nil {
-		return err
+	if r.raw == nil {
+		r.raw = make([]byte, 0, dataBlockSize)
 	}
-	n, size, err := decodeFrameHeader(r.header[:])
+	raw, err := r.decodeFrame(r.raw[:0], 0)
 	if err != nil {
 		return err
 	}
+	r.raw, r.at = raw, 0
+	return nil
+}
+
+func (r *partFrameReader) decodeFrame(dst []byte, expectedSize uint32) ([]byte, error) {
+	if _, err := io.ReadFull(r.r, r.header[:]); err != nil {
+		return nil, err
+	}
+	n, size, err := decodeFrameHeader(r.header[:])
+	if err != nil {
+		return nil, err
+	}
+	if expectedSize != 0 && size != expectedSize {
+		return nil, errCompressedFrame
+	}
 	if _, err := io.ReadFull(r.r, r.buf[:n]); err != nil {
-		return io.ErrUnexpectedEOF
+		return nil, io.ErrUnexpectedEOF
+	}
+	return r.decodePayload(r.header[:], r.buf[:n], dst, size)
+}
+
+// For verified local frames the scan has already pinned the complete frame
+// span. Read the header and payload together to avoid a second pread.
+func (r *partFrameReader) decodeVerifiedLocalFrame(data io.ReaderAt, begin, end int64, size uint32) ([]byte, error) {
+	if end-begin < 8 || end-begin > int64(len(r.buf)) {
+		return nil, errCompressedFrame
+	}
+	frame := r.buf[:end-begin]
+	if _, err := data.ReadAt(frame, begin); err != nil {
+		return nil, err
+	}
+	header, payload := frame[:8], frame[8:]
+	stored, declared, err := decodeFrameHeader(header)
+	if err != nil || stored != uint32(len(payload)) || declared != size {
+		return nil, errCompressedFrame
+	}
+	return r.decodePayload(header, payload, make([]byte, 0, size), size)
+}
+
+func (r *partFrameReader) decodePayload(header, payload, dst []byte, size uint32) ([]byte, error) {
+	if r.digest != nil && sha256.Sum256(payload) != *r.digest {
+		return nil, errors.New("sealed data frame digest mismatch")
 	}
 	var frame zstd.Header
-	if err := frame.Decode(r.buf[:n]); err != nil || frame.Skippable || !frame.HasCheckSum {
-		return errCompressedFrame
+	if err := frame.Decode(payload); err != nil || frame.Skippable || !frame.HasCheckSum {
+		return nil, errCompressedFrame
 	}
-	raw, err := r.dec.DecodeAll(r.buf[:n], r.raw[:0:size])
+	raw, err := r.dec.DecodeAll(payload, dst[:0:size])
 	if err != nil || len(raw) != int(size) {
-		return errCompressedFrame
+		return nil, errCompressedFrame
 	}
 	if r.onFrame != nil {
-		if err := r.onFrame(r.header[:], r.buf[:n], size); err != nil {
-			return err
+		if err := r.onFrame(header, payload, size); err != nil {
+			return nil, err
 		}
 	}
-	r.raw, r.at = r.raw[:size], 0
-	return nil
+	return dst[:size], nil
 }

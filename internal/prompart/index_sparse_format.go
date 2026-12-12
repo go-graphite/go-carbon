@@ -112,13 +112,13 @@ func readSparseDirectory(raw []byte, digest v2part.Digest, desc partDescriptor) 
 		if in.err != nil || n > v2part.MaxNameBytes || n > uint64(in.Len()) ||
 			rows == 0 || rows > desc.SourceRows-total ||
 			a.index < uint64(len(floatIndexMagic)) || a.index >= d.rawBytes ||
-			a.data < uint64(len(sourceDataMagic)) || a.data >= desc.DataRawBytes ||
+			a.data < uint64(len(desc.dataMagic())) || a.data >= desc.DataRawBytes ||
 			i != 0 && (a.index <= prev.index || a.data <= prev.data) {
 			return d, errSparseIndex
 		}
 		if i == 0 {
 			d.first = a
-			if a != (sparseAnchor{uint64(len(floatIndexMagic)), uint64(len(sourceDataMagic))}) {
+			if a != (sparseAnchor{uint64(len(floatIndexMagic)), uint64(len(desc.dataMagic()))}) {
 				return d, errSparseIndex
 			}
 		}
@@ -153,7 +153,7 @@ func readSparseDirectory(raw []byte, digest v2part.Digest, desc partDescriptor) 
 		return d, errSparseIndex
 	}
 	if total == 0 {
-		if d.last != (sparseAnchor{}) || d.rawBytes != uint64(len(floatIndexMagic)) || desc.DataRawBytes != uint64(len(sourceDataMagic)) {
+		if d.last != (sparseAnchor{}) || d.rawBytes != uint64(len(floatIndexMagic)) || desc.DataRawBytes != uint64(len(desc.dataMagic())) {
 			return d, errSparseIndex
 		}
 	} else if d.last.index < prev.index || d.last.index >= d.rawBytes ||
@@ -251,7 +251,7 @@ func deriveSparseDirectory(ctx context.Context, digest v2part.Digest, desc partD
 			count++
 		}
 	}
-	dataOffset := uint64(len(sourceDataMagic))
+	dataOffset := uint64(len(desc.dataMagic()))
 	var order sourceRowOrder
 	for range desc.SourceRows {
 		if err := ctx.Err(); err != nil {

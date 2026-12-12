@@ -117,7 +117,7 @@ func selectPart(ctx context.Context, root *os.Root, digest v2part.Digest, tenant
 	}
 	defer func() { err = errors.Join(err, p.close()) }()
 	desc = p.desc
-	if desc.Tenant != tenant || desc.Version != localSourceVersion {
+	if desc.Tenant != tenant || !desc.isSource() {
 		return desc, nil, errors.New("select requires source parts from the requested tenant")
 	}
 

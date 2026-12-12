@@ -133,6 +133,7 @@ func TestRunVerifyErrors(t *testing.T) {
 		{"zero batch cap", []string{"import", "-tenant", "example", "-root", "store", "-part-bytes", "0", dir}, 2, "Usage:"},
 		{"images require batch import", []string{"import", "-tenant", "example", "-dest", "part", "-prepare-index-images", dir}, 2, "Usage:"},
 		{"sparse requires batch import", []string{"import", "-tenant", "example", "-dest", "part", "-build-sparse-index", dir}, 2, "Usage:"},
+		{"compact data requires batch import", []string{"import", "-tenant", "example", "-dest", "part", "-compact-source-data", dir}, 2, "Usage:"},
 		{"sparse inventory required", []string{"prepare-sparse-indexes"}, 2, "-inventory"},
 		{"verify receipt output required", []string{"verify-indexes", "-inventory", dir}, 2, "-receipt-dir"},
 		{"relative receipt output", []string{"verify-indexes", "-inventory", dir, "-receipt-dir", "receipts"}, 2, "must be absolute"},
@@ -212,6 +213,7 @@ func TestRunImportIndexOptions(t *testing.T) {
 		{name: "default"},
 		{name: "prepare", flags: []string{"-prepare-index-images"}, wantImage: 1},
 		{name: "both", flags: []string{"-prepare-index-images", "-build-sparse-index"}, wantImage: 1, wantSparse: 1},
+		{name: "compact", flags: []string{"-prepare-index-images", "-build-sparse-index", "-compact-source-data"}, wantImage: 1, wantSparse: 1},
 		{name: "skip image only", flags: []string{"-skip-index-images", "-prepare-index-images", "-build-sparse-index"}, wantSparse: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -234,6 +236,20 @@ func TestRunImportIndexOptions(t *testing.T) {
 			files, err = filepath.Glob(pattern)
 			if err != nil || len(files) != tc.wantSparse {
 				t.Fatalf("sparse receipts = %v, %v; want %d", files, err, tc.wantSparse)
+			}
+			if tc.name == "compact" {
+				out.Reset()
+				if code := run(t.Context(), args, &out, &stderr); code != 0 {
+					t.Fatalf("compact retry exit %d: %s", code, &stderr)
+				}
+				var retry prompart.BatchImportReport
+				if err := json.Unmarshal(out.Bytes(), &retry); err != nil || retry.ReusedParts != 1 || retry.ManifestSHA256 != report.ManifestSHA256 {
+					t.Fatalf("compact retry = %+v, %v", retry, err)
+				}
+				out.Reset()
+				if code := run(t.Context(), []string{"import", "-tenant", "example", "-root", root, dir}, &out, &stderr); code != 1 || !strings.Contains(stderr.String(), "different source or layout") {
+					t.Fatalf("retry with different format: exit %d, %s", code, &stderr)
+				}
 			}
 			if tc.name == "default" {
 				out.Reset()

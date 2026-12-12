@@ -132,7 +132,7 @@ func (p *partReader) readSourceRun(r run, dst *sourceRun) error {
 	if _, err := io.CopyN(&p.runData, p.data, int64(r.Bytes)); err != nil {
 		return err
 	}
-	if err := p.sourceReader.decodeRun(p.runData.Bytes(), p.desc.blockBounds(), dst); err != nil {
+	if err := p.sourceReader.readRunPlan(p.runData.Bytes(), &p.desc, dst, true, nil); err != nil {
 		return err
 	}
 	if dst.chunks[0].MinTime != r.MinMS || dst.chunks[len(dst.chunks)-1].MaxTime != r.MaxMS {

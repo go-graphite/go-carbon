@@ -26,7 +26,7 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 	var source sourceChunkReader
 	var decoder sampleDecoder
 	consume := func(ordinal int, row run) error {
-		if plan.fastRows {
+		if plan.fastRows || p.frameDigests != nil {
 			payload, err := data.runBytes(row, &scratch)
 			if err != nil {
 				return err
@@ -54,21 +54,27 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 			rows = append(rows, &storage.SeriesEntry{Lset: key})
 			return nil
 		}
-		if chunkPlan != nil {
-			if err := chunkPlan.load(ctx, &source, &sealed); err != nil {
-				return err
+		var points []sample
+		var err error
+		if chunkPlan != nil && p.desc.Version == compactSourceVersion && accounting.maxChunkBytes == 0 {
+			points, err = chunkPlan.decodeCompact(ctx, &source, &decoder, &sealed)
+		} else {
+			if chunkPlan != nil {
+				if err := chunkPlan.load(ctx, &source, &sealed); err != nil {
+					return err
+				}
 			}
-		}
-		if accounting.maxChunkBytes > 0 {
-			for _, chunk := range sealed.chunks {
-				if plan.window.includes(chunk.Meta, sealed.deleted) {
-					if err := accounting.addChunkBytes(chunk.Meta); err != nil {
-						return err
+			if accounting.maxChunkBytes > 0 {
+				for _, chunk := range sealed.chunks {
+					if plan.window.includes(chunk.Meta, sealed.deleted) {
+						if err := accounting.addChunkBytes(chunk.Meta); err != nil {
+							return err
+						}
 					}
 				}
 			}
+			points, err = decoder.decode(ctx, sealed)
 		}
-		points, err := decoder.decode(ctx, sealed)
 		if err != nil {
 			return err
 		}
@@ -136,7 +142,7 @@ func readSealedSourceRun(data *partFrameCursor, row run, buf *bytes.Buffer, sour
 }
 
 func decodeSealedSourceRun(payload []byte, part *sealedPart, row run, source *sourceChunkReader, sealed *sourceRun, load bool, plan *sourceChunkPlan) error {
-	if err := source.readRunPlan(payload, part.desc.blockBounds(), sealed, load, plan); err != nil {
+	if err := source.readRunPlan(payload, &part.desc, sealed, load, plan); err != nil {
 		return err
 	}
 	if sealed.chunks[0].MinTime != row.MinMS || sealed.chunks[len(sealed.chunks)-1].MaxTime != row.MaxMS {

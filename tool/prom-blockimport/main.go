@@ -26,7 +26,7 @@ func main() {
 func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	usage := func() {
 		fmt.Fprintln(stderr, "Usage: prom-blockimport verify -tenant TENANT BLOCK_DIR")
-		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -root STORE_ROOT [-batch-series N] [-part-bytes N] [-prepare-index-images] [-skip-index-images] [-build-sparse-index] BLOCK_DIR")
+		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -root STORE_ROOT [-batch-series N] [-part-bytes N] [-prepare-index-images] [-skip-index-images] [-build-sparse-index] [-compact-source-data] BLOCK_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport import -tenant TENANT -dest PART_DIR BLOCK_DIR")
 		fmt.Fprintln(stderr, "       prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] PART_DIR DESCRIPTOR_SHA256 [...]")
 		fmt.Fprintln(stderr, "       prom-blockimport select -tenant TENANT -start MS -end MS [-match NAME=VALUE] -inventory INVENTORY_DIR")
@@ -75,7 +75,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	var dest, root string
 	var batchSeries int
 	var partBytes uint64
-	var prepareIndexes, skipIndexes, buildSparse bool
+	var prepareIndexes, skipIndexes, buildSparse, compactSourceData bool
 	if command == "import" {
 		flags.StringVar(&dest, "dest", "", "New single-part directory")
 		flags.StringVar(&root, "root", "", "Store root for a resumable batch import")
@@ -83,6 +83,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 		flags.Uint64Var(&partBytes, "part-bytes", prompart.DefaultPartBytes, "Maximum sealed bytes per part")
 		flags.BoolVar(&prepareIndexes, "prepare-index-images", false, "Prepare mmap images and verification receipts before publishing parts")
 		flags.BoolVar(&buildSparse, "build-sparse-index", false, "Prepare authenticated sparse directories before publishing parts")
+		flags.BoolVar(&compactSourceData, "compact-source-data", false, "Seal block-relative chunk bounds and authenticate data at frame granularity")
 		flags.BoolVar(&skipIndexes, "skip-index-images", false, "Skip preparation even when -prepare-index-images was set")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
@@ -95,7 +96,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	var batchOptionSet bool
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "batch-series", "part-bytes", "prepare-index-images", "skip-index-images", "build-sparse-index":
+		case "batch-series", "part-bytes", "prepare-index-images", "skip-index-images", "build-sparse-index", "compact-source-data":
 			batchOptionSet = true
 		}
 	})
@@ -118,6 +119,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 				Source: dir, Tenant: *tenant, Root: root, BatchSeries: batchSeries, PartBytes: partBytes,
 				PrepareIndexImages: prepareIndexes && !skipIndexes,
 				BuildSparseIndex:   buildSparse,
+				CompactSourceData:  compactSourceData,
 			})
 		}
 	}

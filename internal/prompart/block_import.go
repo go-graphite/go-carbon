@@ -35,6 +35,7 @@ type BatchImportOptions struct {
 	BatchSeries          int
 	PartBytes            uint64
 	PrepareIndexImages   bool // Seal a mmap image and receipt alongside each part.
+	CompactSourceData    bool // Seal block-relative chunk bounds without per-chunk digests.
 	BuildSparseIndex     bool // Seal a sparse directory and receipt alongside each part.
 }
 
@@ -94,6 +95,7 @@ func ImportBatch(ctx context.Context, o BatchImportOptions) (report BatchImportR
 	spec := importSpec{
 		Version: 1, Tenant: o.Tenant, Block: id.String(), SourceBounds: sourceBounds{bounds.min, bounds.max},
 		SourceMetaSHA256: sha256.Sum256(raw), BatchSeries: uint64(o.BatchSeries), PartBytes: o.PartBytes,
+		CompactSourceData: o.CompactSourceData,
 	}
 	dir := filepath.Join(ImportedRoot(o.Root), spec.Block)
 	root, err := openImportDir(o.Root, spec.Block)
@@ -114,7 +116,9 @@ func ImportBatch(ctx context.Context, o BatchImportOptions) (report BatchImportR
 	if err != nil {
 		return report, err
 	}
-	result, err := importBatches(ctx, root, src, sourceDescriptor(o.Tenant, id, bounds), spec, parts, complete, importIndexes{image: o.PrepareIndexImages, sparse: o.BuildSparseIndex})
+	desc := sourceDescriptor(o.Tenant, id, bounds)
+	desc.Version = spec.partVersion()
+	result, err := importBatches(ctx, root, src, desc, spec, parts, complete, importIndexes{image: o.PrepareIndexImages, sparse: o.BuildSparseIndex})
 	if err != nil {
 		return report, err
 	}
@@ -321,8 +325,7 @@ func prepareImportIndex(ctx context.Context, part *os.Root, digest v2part.Digest
 		if err != nil {
 			return err
 		}
-		pending.frames, err = verifyDataFrames(ctx, pending.data, pending.desc)
-		if err != nil {
+		if err := pending.verifyDataFrames(ctx); err != nil {
 			return err
 		}
 		if err := buildPartIndexImage(ctx, part, digest, &pending); err != nil {

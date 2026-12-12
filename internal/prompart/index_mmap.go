@@ -39,7 +39,7 @@ func indexFromSections(sections [imageSections][]byte, compact bool) *mappedInde
 }
 
 func (m *mappedIndex) validate(ctx context.Context, desc partDescriptor) error {
-	if desc.Version != localSourceVersion || uint64(m.rowCount()) != desc.SourceRows ||
+	if !desc.isSource() || uint64(m.rowCount()) != desc.SourceRows ||
 		uint64(len(m.tupleEnds)/4) != desc.SourceRows || uint64(len(m.chunkEnds)/4) != desc.SourceRows {
 		return errIndexImage
 	}
@@ -54,7 +54,7 @@ func (m *mappedIndex) validate(ctx context.Context, desc partDescriptor) error {
 		return err
 	}
 	var tuplePairs uint64
-	offset := uint64(len(sourceDataMagic))
+	offset := uint64(len(desc.dataMagic()))
 	var tupleEnd, chunkEnd uint32
 	var previous []byte
 	for i := range m.rowCount() {

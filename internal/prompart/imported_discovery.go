@@ -29,13 +29,21 @@ const (
 )
 
 type importSpec struct {
-	Version          int           `json:"version"`
-	Tenant           string        `json:"tenant"`
-	Block            string        `json:"block"`
-	SourceBounds     sourceBounds  `json:"sourceBounds"`
-	SourceMetaSHA256 v2part.Digest `json:"sourceMetaSHA256"`
-	BatchSeries      uint64        `json:"batchSeries"`
-	PartBytes        uint64        `json:"partBytes"`
+	Version           int           `json:"version"`
+	Tenant            string        `json:"tenant"`
+	Block             string        `json:"block"`
+	SourceBounds      sourceBounds  `json:"sourceBounds"`
+	SourceMetaSHA256  v2part.Digest `json:"sourceMetaSHA256"`
+	BatchSeries       uint64        `json:"batchSeries"`
+	PartBytes         uint64        `json:"partBytes"`
+	CompactSourceData bool          `json:"compactSourceData,omitempty"`
+}
+
+func (s importSpec) partVersion() string {
+	if s.CompactSourceData {
+		return compactSourceVersion
+	}
+	return localSourceVersion
 }
 
 type importedInventory struct {
@@ -173,7 +181,7 @@ func validateInventoryPart(root *os.Root, m importedInventory, entry inventoryPa
 
 func validateInventoryDescriptor(m importedInventory, entry inventoryPart, d partDescriptor, size uint64) error {
 	id := ulid.MustParse(m.Block) // parseInventory already checked the ID.
-	if d.Version != localSourceVersion || d.Tenant != m.Tenant ||
+	if d.Version != m.partVersion() || d.Tenant != m.Tenant ||
 		d.Source.Incarnation != v2part.PartID(id) || d.SourceBounds != m.SourceBounds ||
 		d.SourceRows > entry.End-entry.First || d.Series != entry.Series || d.Samples != entry.Samples ||
 		d.Stale != entry.Stale || d.SourceChunks != entry.SourceChunks || size != entry.Bytes {

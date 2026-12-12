@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -54,7 +55,7 @@ func expandTestImageTuples(t *testing.T, raw []byte) ([]byte, int) {
 }
 
 func TestMappedIndexSelectParity(t *testing.T) {
-	root := t.TempDir()
+	root, compactRoot := t.TempDir(), t.TempDir()
 	left := importFixture(t)
 	right := writeSourceBlockID(t, ulid.ULID{15: 2}, blockBounds{0, 20}, []testSeries{
 		{labels: []prom.Label{{Name: "Area", Value: "a"}, {Name: prom.NameLabel, Value: "alpha"}, {Name: "optional", Value: "east"}}, times: [][]int64{{0, 19}}},
@@ -64,9 +65,15 @@ func TestMappedIndexSelectParity(t *testing.T) {
 		{labels: []prom.Label{{Name: prom.NameLabel, Value: "alpha"}}, times: [][]int64{{0, 10}, {14, 19}}},
 	}, nil)
 	for _, src := range []string{left, right} {
-		if _, err := ImportBatch(t.Context(), BatchImportOptions{
+		options := BatchImportOptions{
 			Source: src, Root: root, Tenant: testTenant, BatchSeries: 8, PartBytes: DefaultPartBytes,
-		}); err != nil {
+		}
+		if _, err := ImportBatch(t.Context(), options); err != nil {
+			t.Fatal(err)
+		}
+		options.Root, options.CompactSourceData = compactRoot, true
+		options.PrepareIndexImages, options.BuildSparseIndex = true, true
+		if _, err := ImportBatch(t.Context(), options); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -117,7 +124,11 @@ func TestMappedIndexSelectParity(t *testing.T) {
 	mapped := openTestReader(t, root, options)
 	uncached := openTestReader(t, root, ReaderOptions{MmapIndexDir: images})
 	legacy := openTestReader(t, root, ReaderOptions{MmapIndexDir: legacyImages})
-	for _, reader := range []*Reader{mapped, uncached, legacy} {
+	compactOptions := ReaderOptions{UseImportedIndexes: true, PostingsCacheBytes: 32 << 10, BlocksCacheBytes: 1 << 20}
+	compact := openTestReader(t, compactRoot, compactOptions)
+	compactOptions.SparseIndexMinAge = time.Hour
+	sparse := openTestReader(t, compactRoot, compactOptions)
+	for _, reader := range []*Reader{mapped, uncached, legacy, compact} {
 		for _, block := range reader.blocks {
 			for _, part := range block.parts {
 				if part.mapped == nil || part.runs != nil || part.keys != nil {
@@ -168,7 +179,7 @@ func TestMappedIndexSelectParity(t *testing.T) {
 			for _, labelsOnly := range []bool{false, true} {
 				req.LabelsOnly = labelsOnly
 				want := selectImageResponse(t, decoded, req)
-				for _, reader := range []*Reader{legacy, mapped, uncached, mapped} {
+				for _, reader := range []*Reader{mapped, uncached, legacy, compact, sparse} {
 					if got := selectImageResponse(t, reader, req); !bytes.Equal(got, want) {
 						t.Fatalf("labels-only=%t: mapped and decoded response bytes differ", labelsOnly)
 					}
@@ -192,9 +203,11 @@ func TestMappedIndexSelectParity(t *testing.T) {
 	limits := []prom.QueryLimits{{MaxFetchedSeries: 1}, {MaxFetchedChunks: 1}, {MaxSamples: 1}}
 	for _, limit := range limits {
 		_, want := decoded.SelectWithLimits(t.Context(), req, limit)
-		_, got := mapped.SelectWithLimits(t.Context(), req, limit)
-		if got == nil || want == nil || got.Error() != want.Error() {
-			t.Fatalf("limits %+v: mapped %v; decoded %v", limit, got, want)
+		for _, reader := range []*Reader{mapped, compact, sparse} {
+			_, got := reader.SelectWithLimits(t.Context(), req, limit)
+			if got == nil || want == nil || got.Error() != want.Error() {
+				t.Fatalf("limits %+v: got %v; decoded %v", limit, got, want)
+			}
 		}
 	}
 	narrow := req

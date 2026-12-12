@@ -107,11 +107,37 @@ func TestS3FrameTableOpenAndSelectParity(t *testing.T) {
 	}
 }
 
+func TestS3FrameTableCompactSource(t *testing.T) {
+	report, err := ImportBatch(t.Context(), BatchImportOptions{
+		Source: importFixture(t), Root: t.TempDir(), Tenant: testTenant,
+		BatchSeries: DefaultBatchSeries, PartBytes: DefaultPartBytes, CompactSourceData: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := exportS3Fixture(t, report.Inventory)
+	req := prom.SelectRequest{Tenant: testTenant, Start: -10, End: 10,
+		Matchers: []prom.Matcher{{Name: prom.NameLabel, Value: "alpha", Type: "="}}}
+	local := openTestReader(t, report.Inventory, ReaderOptions{})
+	remote, err := OpenS3Reader(t.Context(), fixture.endpoint(t, nil), ReaderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.Close()
+	checkSparseParity(t, remote, local, req)
+	checkS3FrameTableCorruption(t, fixture, req, dataName)
+}
+
 func TestS3FrameTableRejectsCorruptObjects(t *testing.T) {
 	fixture := exportS3Fixture(t, runBatchFixture(t, frameSpanningSource(t), 1, DefaultPartBytes).Inventory)
 	req := prom.SelectRequest{Tenant: testTenant, Start: 11, End: 5888,
 		Matchers: []prom.Matcher{{Name: prom.NameLabel, Value: "beta", Type: "="}}}
-	for _, name := range []string{s3FrameTableName, "missing table", indexName, dataName} {
+	checkS3FrameTableCorruption(t, fixture, req, s3FrameTableName, "missing table", indexName, dataName)
+}
+
+func checkS3FrameTableCorruption(t *testing.T, fixture s3Fixture, req prom.SelectRequest, names ...string) {
+	t.Helper()
+	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
 			cfg := fixture.endpoint(t, func(w http.ResponseWriter, r *http.Request, key string, b []byte) bool {
 				kind := name
