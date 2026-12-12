@@ -257,6 +257,10 @@ func (listener *CarbonserverListener) renderHandler(wr http.ResponseWriter, req 
 
 	wr.Header().Set("Content-Type", response.contentType)
 	if err != nil {
+		if listener.nativeArchive != nil {
+			http.Error(wr, err.Error(), nativeReadStatus(err))
+			return
+		}
 		accessLogger.Error("fetch failed",
 			zap.Duration("runtime_seconds", time.Since(t0)),
 			zap.String("reason", "failed to read data"),
@@ -494,27 +498,34 @@ func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logg
 	var multiv3 protov3.MultiFetchResponse
 	var multiv2 protov2.MultiFetchResponse
 
-	metricNames := getUniqueMetricNames(targets)
-	// TODO: pipeline?
-	expansionT0 := time.Now()
-	expandedGlobs, isExpandCacheHit, err := listener.getExpandedGlobsWithCache(ctx, logger, "render", metricNames)
-	tle.GlobExpansionDuration = float64(time.Since(expansionT0)) / float64(time.Second)
-	tle.FindFromCache = isExpandCacheHit
-	if expandedGlobs == nil {
-		return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
-	}
-	metricGlobMap := getMetricGlobMapFromExpandedGlobs(expandedGlobs)
-	// Collect directly: a buffered channel and goroutine per request cost more
-	// than the typical single-series fetch they would overlap with.
-	prepareT0 := time.Now()
-	listener.fetchTargets(ctx, format, targets, metricGlobMap, func(r response) {
+	collect := func(r response) {
 		if format == protoV2Format || format == jsonFormat {
 			multiv2.Metrics = append(multiv2.Metrics, r.proto2())
 		} else {
 			multiv3.Metrics = append(multiv3.Metrics, r.proto3())
 		}
-	})
-	tle.PrepareDuration = float64(time.Since(prepareT0)) / float64(time.Second)
+	}
+	var err error
+	if listener.nativeArchive != nil {
+		if err := listener.nativeArchive.fetchTargets(ctx, targets, collect); err != nil {
+			return fetchResponse{}, err
+		}
+	} else {
+		metricNames := getUniqueMetricNames(targets)
+		expansionT0 := time.Now()
+		var expandedGlobs []globs
+		expandedGlobs, tle.FindFromCache, err = listener.getExpandedGlobsWithCache(ctx, logger, "render", metricNames)
+		tle.GlobExpansionDuration = time.Since(expansionT0).Seconds()
+		if expandedGlobs == nil {
+			return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
+		}
+		metricGlobMap := getMetricGlobMapFromExpandedGlobs(expandedGlobs)
+		// Collect directly: a buffered channel and goroutine per request cost
+		// more than the typical single-series fetch they would overlap with.
+		prepareT0 := time.Now()
+		listener.fetchTargets(ctx, format, targets, metricGlobMap, collect)
+		tle.PrepareDuration = time.Since(prepareT0).Seconds()
+	}
 
 	var metrics []string
 

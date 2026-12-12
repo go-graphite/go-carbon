@@ -192,7 +192,17 @@ func (listener *CarbonserverListener) infoHandler(wr http.ResponseWriter, req *h
 	allowPartial := formatCode == protoV3Format && req.FormValue("allowPartial") == "1"
 	var retentionsV2 []*protov2.Retention
 	for i, metric := range metrics {
-		info, err := listener.getMetricInfo(metric)
+		var info metricInfo
+		var err error
+		if listener.nativeArchive != nil {
+			info, err = listener.nativeArchive.info(ctx, metric)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				http.Error(wr, err.Error(), nativeReadStatus(err))
+				return
+			}
+		} else {
+			info, err = listener.getMetricInfo(metric)
+		}
 		if listener.rejectClosedStore(wr) {
 			return
 		}

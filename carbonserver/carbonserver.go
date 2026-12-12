@@ -288,6 +288,7 @@ func (q *expireCache) getQueryItem(k string, size uint64, expire int32, versions
 }
 
 type CarbonserverListener struct {
+	nativeArchive      *nativeArchiveReader
 	indexStopOnce      sync.Once
 	indexPaused        atomic.Bool
 	startupScanGate    <-chan struct{}

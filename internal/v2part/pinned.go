@@ -3,6 +3,7 @@ package v2part
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math"
@@ -97,29 +98,65 @@ type PackedMetric struct {
 // ScanPackedArchive visits only metrics in the inclusive packed ID range.
 // The pinned file's digest and outer bounds were verified at open. Seek starts
 // at the first key of a metric, so it never skips an overlapping dense run.
-func (p *PinnedPart) ScanPackedArchive(ctx context.Context, first, last PackedMetric, visit func(ArchiveRow) error) (err error) {
+func (p *PinnedPart) ScanPackedArchive(ctx context.Context, first, last PackedMetric, visit func(ArchiveRow) error) error {
+	lo, err := p.packedKey(first, 0, 0)
+	if err != nil {
+		return err
+	}
+	hi, err := p.packedKey(last, MetadataArchive, math.MaxUint32)
+	if err != nil {
+		return err
+	}
+	return p.scanPacked(ctx, lo, lo, hi, visit)
+}
+
+// SlotRange is a half-open range of physical slots in one archive.
+type SlotRange struct{ From, Until int64 }
+
+// ScanPackedMetricArchive visits only the specified slots of one archive.
+// Start with the preceding dense run when it can overlap the requested slots.
+func (p *PinnedPart) ScanPackedMetricArchive(ctx context.Context, metric PackedMetric, archive uint32, slots SlotRange, visit func(ArchiveRow) error) error {
+	if visit == nil || archive == MetadataArchive || slots.From < 0 || slots.Until <= slots.From {
+		return errors.New("invalid packed archive slot range")
+	}
+	start, err := p.packedKey(metric, archive, 0)
+	if err != nil {
+		return err
+	}
+	lo, err := p.packedKey(metric, archive, slots.From)
+	if err != nil {
+		return err
+	}
+	hi, err := p.packedKey(metric, archive, slots.Until)
+	if err != nil {
+		return err
+	}
+	return p.scanPacked(ctx, start, lo, hi, func(row ArchiveRow) error {
+		tail := row.Key[len(row.Key)-partsformat.IDKeyTail:]
+		slot := int64(binary.BigEndian.Uint32(tail[1:]))
+		if tail[0] != byte(archive) || slot < slots.From || slot >= slots.Until {
+			return nil
+		}
+		return visit(row)
+	})
+}
+
+func (p *PinnedPart) packedKey(metric PackedMetric, archive uint32, slot int64) ([]byte, error) {
+	scope := p.desc.Scope
+	return partsformat.Encode(Key{
+		Group: scope.Group, VShard: metric.VShard, Partition: scope.Partition,
+		Part: scope.Part, ByID: true, Local: metric.Local, Archive: archive, BlockStart: slot,
+	})
+}
+
+func (p *PinnedPart) scanPacked(ctx context.Context, start, lo, hi []byte, visit func(ArchiveRow) error) (err error) {
 	if p.desc.DictionarySHA256 == "" || visit == nil {
 		return errors.New("bounded archive scan requires a packed part and row visitor")
-	}
-	scope := p.desc.Scope
-	lo, err := partsformat.Encode(Key{
-		Group: scope.Group, VShard: first.VShard, Partition: scope.Partition,
-		Part: scope.Part, ByID: true, Local: first.Local,
-	})
-	if err != nil {
-		return err
-	}
-	hi, err := partsformat.Encode(Key{
-		Group: scope.Group, VShard: last.VShard, Partition: scope.Partition,
-		Part: scope.Part, ByID: true, Local: last.Local, Archive: MetadataArchive, BlockStart: math.MaxUint32,
-	})
-	if err != nil {
-		return err
 	}
 	if bytes.Compare(lo, hi) >= 0 {
 		return errors.New("inverted packed metric range")
 	}
-	if bytes.Compare(hi, p.desc.FirstKey) <= 0 || bytes.Compare(lo, p.desc.LastKey) > 0 {
+	if bytes.Compare(hi, p.desc.FirstKey) <= 0 || bytes.Compare(start, p.desc.LastKey) > 0 {
 		return ctx.Err()
 	}
 	mode := ReadPortable
@@ -133,13 +170,24 @@ func (p *PinnedPart) ScanPackedArchive(ctx context.Context, first, last PackedMe
 		return err
 	}
 	defer func() { err = errors.Join(err, reader.Close()) }()
-	it, err := reader.NewIter(lo, hi)
+	if p.desc.Encoding != DenseEncoding {
+		start = lo
+	}
+	it, err := reader.NewIter(start, hi)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, it.Close()) }()
+	key, lazy := it.SeekGE(lo, 0)
+	if bytes.Compare(start, lo) < 0 {
+		if prev, value := it.SeekLT(lo, 0); prev != nil {
+			key, lazy = prev, value
+		} else {
+			key, lazy = it.SeekGE(lo, 0)
+		}
+	}
 	var previous []byte
-	for key, lazy := it.SeekGE(lo, 0); key != nil; key, lazy = it.Next() {
+	for ; key != nil; key, lazy = it.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

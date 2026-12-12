@@ -1492,6 +1492,28 @@ and archived cells written by the invocation. `Complete` marks publication.
 The same input and fence produce a no-op on retry. Older readers require a
 snapshot from before rollup maintenance.
 
+### Serve Render and Info from an offline packed owner
+
+This example uses the differential test's metric and clock.
+
+```sh
+storectl native serve-readonly -root ./resumed -listen 127.0.0.1:8080 -as-of 1706745721
+curl 'http://127.0.0.1:8080/info/?target=fixture.archive.step1.method1&format=json'
+curl 'http://127.0.0.1:8080/render/?target=fixture.archive.step1.method1&from=1706745337&until=1706745721&format=json'
+```
+
+The listener binds to numeric loopback addresses and prints the bound address
+on startup. It pins the committed snapshot for its lifetime and serves exact
+metric names through the carbonserver Render and Info formats. Render selects
+one archive for the whole interval under the stored retention policy. The
+most recent complete rollup checkpoint supplies closed coarse windows, and
+the input archive supplies fine points and open coarse windows. Responses are
+limited to 1,048,576 points per request.
+
+Archive selection uses the wall clock by default. Supply `-as-of UNIX` to
+replay an offline snapshot at a fixed clock. Stop the listener to release
+its snapshot and allow maintenance to take the root lock.
+
 ### JSON version 1
 
 | Field | Type and meaning |

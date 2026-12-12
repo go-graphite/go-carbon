@@ -23,6 +23,8 @@ type Engine struct {
 	path string
 	root *os.Root
 	lock *os.File
+	// Read-only owners retain the same rollup inodes verified during open.
+	rollupPins map[string]*v2part.PinnedPart
 	*ownerView
 
 	// An offline process holds the root lock for its lifetime. Maintenance
@@ -57,7 +59,11 @@ type ownerView struct {
 
 // OpenReadOnly opens a committed native root without creating, repairing or
 // deleting any files. Parts must be immutable for the lifetime of the engine.
-func OpenReadOnly(ctx context.Context, path string) (_ *Engine, err error) {
+func OpenReadOnly(ctx context.Context, path string) (*Engine, error) {
+	return openOwner(ctx, path, true)
+}
+
+func openOwner(ctx context.Context, path string, pinRollups bool) (_ *Engine, err error) {
 	if path == "" {
 		return nil, errors.New("native root required")
 	}
@@ -83,6 +89,9 @@ func OpenReadOnly(ctx context.Context, path string) (_ *Engine, err error) {
 	e := &Engine{path: path, root: root, lock: lock, ownerView: &ownerView{
 		byScope: make(map[v2part.Scope]int), files: make(map[string]struct{}), names: make(map[nameID]string),
 	}}
+	if pinRollups {
+		e.rollupPins = make(map[string]*v2part.PinnedPart)
+	}
 	if err := e.load(ctx, root); err != nil {
 		return nil, errors.Join(err, e.Close())
 	}
@@ -116,6 +125,9 @@ func (e *Engine) Close() error {
 		e.readers.Wait()
 		for _, p := range e.parts {
 			e.closeErr = errors.Join(e.closeErr, p.pin.Close())
+		}
+		for _, pin := range e.rollupPins {
+			e.closeErr = errors.Join(e.closeErr, pin.Close())
 		}
 		for pin := range e.obsolete {
 			e.closeErr = errors.Join(e.closeErr, pin.Close())
