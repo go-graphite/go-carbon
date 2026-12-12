@@ -447,9 +447,9 @@ func replaceTestImage(t *testing.T, dest string, data []byte) {
 }
 
 func TestMappedRegexValuePostings(t *testing.T) {
-	series := make([]testSeries, 0, 96)
+	series := make([]testSeries, 0, 2048)
 	for i := 0; i < cap(series); i++ {
-		key := []prom.Label{{Name: prom.NameLabel, Value: "sample"}, {Name: "id", Value: strconv.Itoa(i + 100)}}
+		key := []prom.Label{{Name: prom.NameLabel, Value: "sample"}, {Name: "id", Value: strconv.Itoa(i + 10000)}}
 		switch i % 8 {
 		case 0:
 		case 1:
@@ -463,7 +463,7 @@ func TestMappedRegexValuePostings(t *testing.T) {
 	source := writeSourceBlockID(t, ulid.ULID{15: 1}, blockBounds{0, 20}, series, nil)
 	root, images := t.TempDir(), t.TempDir()
 	if _, err := ImportBatch(t.Context(), BatchImportOptions{
-		Source: source, Root: root, Tenant: testTenant, BatchSeries: 128, PartBytes: DefaultPartBytes,
+		Source: source, Root: root, Tenant: testTenant, BatchSeries: 4096, PartBytes: DefaultPartBytes,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -492,12 +492,12 @@ func TestMappedRegexValuePostings(t *testing.T) {
 		{name: "finite exclusion", kind: labels.MatchNotRegexp, pattern: "api-01|nginx"},
 		{name: "newline", kind: labels.MatchRegexp, pattern: "(?s)with.+"},
 		{name: "finite fast path", kind: labels.MatchRegexp, pattern: "api-01|nginx", fallback: true},
-		{name: "too many values", kind: labels.MatchRegexp, pattern: ".+", narrow: true, fallback: true},
+		{name: "small shortlist", kind: labels.MatchRegexp, pattern: ".+", narrow: true, fallback: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			matchers := []*labels.Matcher{labels.MustNewMatcher(tc.kind, "pod", tc.pattern)}
 			if tc.narrow {
-				matchers = append(matchers, labels.MustNewMatcher(labels.MatchEqual, "id", "105"))
+				matchers = append(matchers, labels.MustNewMatcher(labels.MatchEqual, "id", "10005"))
 			}
 			base, err := m.candidates(t.Context(), matchers)
 			if err != nil {

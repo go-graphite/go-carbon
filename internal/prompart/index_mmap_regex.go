@@ -58,6 +58,16 @@ func (m *mappedIndex) refinePairMatcher(ctx context.Context, candidates []rowRan
 	if matcher.Type == labels.MatchRegexp && !missing && len(matcher.SetMatches()) != 0 {
 		return nil, false, nil // Already used by the finite-set posting path.
 	}
+	var rows int
+	for _, span := range candidates {
+		rows += int(span.end - span.start)
+	}
+	// The prefix seek can fault pair and symbol pages before it knows how
+	// many values match. Let a small shortlist use the existing row scan.
+	const minRowsForValueWalk = 1024
+	if rows < minRowsForValueWalk {
+		return nil, false, nil
+	}
 	first, end := m.pairName(matcher.Name)
 	// If missing values match, subtract only the non-empty values that fail.
 	// In either case, a positive regular expression's prefix narrows the
@@ -76,12 +86,7 @@ func (m *mappedIndex) refinePairMatcher(ctx context.Context, candidates []rowRan
 		return nil, true, nil
 	}
 
-	// Charge the walk for text comparisons and the number of posting spans it
-	// would open. A selective exact matcher can make the tuple scan cheaper.
-	var rows int
-	for _, span := range candidates {
-		rows += int(span.end - span.start)
-	}
+	// Charge the walk for both text comparisons and posting spans.
 	budget := rows - (end - first)
 	if budget < 0 {
 		return nil, false, nil
