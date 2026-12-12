@@ -2,9 +2,27 @@ package prompart
 
 import (
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/prometheus/prometheus/model/labels"
 )
+
+const (
+	mappedLabelRowSlots = 256
+	mappedLabelRowMax   = 1024
+	// Charge the slots and a size-class-rounded entry per possible result.
+	mappedLabelRowsBytes = int64(unsafe.Sizeof(mappedLabelRows{})) + mappedLabelRowSlots*(mappedLabelRowMax+32)
+)
+
+type mappedLabelRows [mappedLabelRowSlots]struct {
+	recent atomic.Uint32
+	labels atomic.Pointer[mappedLabelRow]
+}
+
+type mappedLabelRow struct {
+	row    int
+	labels labels.Labels
+}
 
 type labelResidency struct {
 	budget int64

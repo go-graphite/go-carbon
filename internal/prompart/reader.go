@@ -71,7 +71,7 @@ type ReaderOptions struct {
 	SparseIndexMinAge  time.Duration // Zero disables sparse reads.
 	SelectWorkers      int           // Maximum lanes per unlimited Select, including its caller.
 	RowReadBytes       int           // Maximum mmap record bytes inspected per part for cold reads.
-	LabelResidentBytes int64         // Maximum resident symbol bytes across the reader.
+	LabelResidentBytes int64         // Maximum resident symbol and decoded label bytes.
 }
 
 func (o ReaderOptions) Validate() error {

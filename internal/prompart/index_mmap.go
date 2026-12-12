@@ -13,6 +13,7 @@ type mappedIndex struct {
 	release                                        func() error
 	releaseLabels                                  func() error
 	rowReader                                      *indexRowReader
+	rowLabels                                      *mappedLabelRows
 }
 
 func (m *mappedIndex) close() error {

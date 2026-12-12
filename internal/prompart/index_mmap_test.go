@@ -136,10 +136,11 @@ func TestMappedIndexSelectParity(t *testing.T) {
 	options := ReaderOptions{PostingsCacheBytes: 32 << 10, BlocksCacheBytes: 1 << 20}
 	decoded := openTestReader(t, root, options)
 	options.MmapIndexDir = images
+	options.LabelResidentBytes = 8 << 20
 	mapped := openTestReader(t, root, options)
 	uncached := openTestReader(t, root, ReaderOptions{MmapIndexDir: images})
-	legacy := openTestReader(t, root, ReaderOptions{MmapIndexDir: legacyImages})
-	hashOnly := openTestReader(t, root, ReaderOptions{MmapIndexDir: hashImages})
+	legacy := openTestReader(t, root, ReaderOptions{MmapIndexDir: legacyImages, LabelResidentBytes: options.LabelResidentBytes})
+	hashOnly := openTestReader(t, root, ReaderOptions{MmapIndexDir: hashImages, LabelResidentBytes: options.LabelResidentBytes})
 	compactOptions := ReaderOptions{UseImportedIndexes: true, PostingsCacheBytes: 32 << 10, BlocksCacheBytes: 1 << 20}
 	compact := openTestReader(t, compactRoot, compactOptions)
 	compactOptions.SparseIndexMinAge = time.Hour
@@ -195,9 +196,12 @@ func TestMappedIndexSelectParity(t *testing.T) {
 			for _, labelsOnly := range []bool{false, true} {
 				req.LabelsOnly = labelsOnly
 				want := selectImageResponse(t, decoded, req)
-				for _, reader := range []*Reader{legacy, hashOnly, mapped, uncached, mapped, compact, sparse} {
-					if got := selectImageResponse(t, reader, req); !bytes.Equal(got, want) {
-						t.Fatalf("labels-only=%t: mapped and decoded response bytes differ", labelsOnly)
+				for _, reader := range []*Reader{legacy, hashOnly, mapped, uncached, compact, sparse} {
+					// Hit the mapped labels after each image's first two visits.
+					for range 3 {
+						if got := selectImageResponse(t, reader, req); !bytes.Equal(got, want) {
+							t.Fatalf("labels-only=%t: mapped and decoded response bytes differ", labelsOnly)
+						}
 					}
 				}
 			}
