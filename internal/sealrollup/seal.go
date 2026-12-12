@@ -21,18 +21,40 @@ import (
 // A checkpoint has slot winners but no original admission log, so Seal uses the
 // checkpoint fence and archive contents as its complete input.
 func Seal(c Config, fence int64, source [][]Sample) ([][]Sample, error) {
+	return new(Workspace).Seal(c, fence, source, nil)
+}
+
+// Workspace reuses the physical-slot map while evaluating a group of policies.
+// It is local to one worker. Returned samples do not borrow its storage.
+type Workspace struct {
+	slots map[int64]Sample
+}
+
+// Seal evaluates the same closed windows as Seal, with an optional previous
+// checkpoint. Previously sealed cells can carry forward after the finer data
+// ages out. A complete finer window is always evaluated from the current input.
+func (w *Workspace) Seal(c Config, fence int64, source, previous [][]Sample) ([][]Sample, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	if fence <= 0 || fence > math.MaxUint32 {
 		return nil, fmt.Errorf("invalid rollup fence %d", fence)
 	}
-	if len(source) != len(c.Archives) {
+	if len(source) != len(c.Archives) || previous != nil && len(previous) != len(source) {
 		return nil, fmt.Errorf("sample archives do not match retention policy")
 	}
 	sealed := make([][]Sample, len(source))
+	if w.slots == nil {
+		w.slots = make(map[int64]Sample)
+	}
+	slots := w.slots
 	for i, a := range c.Archives {
-		slots := make(map[int64]Sample, len(source[i]))
+		if len(slots) > 64<<10 {
+			slots = make(map[int64]Sample)
+			w.slots = slots
+		} else {
+			clear(slots)
+		}
 		for _, p := range source[i] {
 			if p.Time <= 0 || p.Time > math.MaxUint32 || p.Time%a.Step != 0 {
 				return nil, fmt.Errorf("invalid timestamp in archive %d", i)
@@ -47,6 +69,17 @@ func Seal(c Config, fence int64, source [][]Sample) ([][]Sample, error) {
 			for slot, p := range slots {
 				if !closed(p.Time, a.Step, fence) {
 					delete(slots, slot)
+				}
+			}
+			if previous != nil {
+				for _, p := range previous[i] {
+					if !closed(p.Time, a.Step, fence) || p.Time%a.Step != 0 {
+						return nil, fmt.Errorf("invalid previous timestamp in archive %d", i)
+					}
+					slot := a.slot(p.Time)
+					if old, ok := slots[slot]; !ok || p.Time >= old.Time {
+						slots[slot] = p
+					}
 				}
 			}
 			rollWindows(c.Method, c.XFilesFactor, c.Archives[i-1], a, fence, sealed[i-1], func(p Sample) {

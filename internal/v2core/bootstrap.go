@@ -176,7 +176,7 @@ func bootstrapWithKeyPolicy(ctx context.Context, dest, export, dictionary, polic
 			return fmt.Errorf("converter files lack metric %q", name)
 		}
 	}
-	return publish(ctx, dest, parts, names, packed, nil, observe)
+	return publish(ctx, dest, parts, names, packed, nil, nil, observe)
 }
 
 func offlineInput(path, dest string) (string, error) {
@@ -251,7 +251,7 @@ const (
 	ownerSynced
 )
 
-func publish(ctx context.Context, dest string, parts []part, names []nameBinding, packed *packedCatalog, view *ownerView, observe func(publishStep)) (err error) {
+func publish(ctx context.Context, dest string, parts []part, names []nameBinding, packed *packedCatalog, view *ownerView, source *os.Root, observe func(publishStep)) (err error) {
 	if len(parts) == 0 {
 		return ErrNoCatalog
 	}
@@ -294,6 +294,11 @@ func publish(ctx context.Context, dest string, parts []part, names []nameBinding
 	}
 	if view != nil && len(view.meta.Pending) > 0 {
 		if err := copyL0(ctx, stage, view.meta.Pending); err != nil {
+			return err
+		}
+	}
+	if view != nil && view.meta.Rollups != nil {
+		if err := view.copyRollups(ctx, stage, source); err != nil {
 			return err
 		}
 	}
@@ -377,7 +382,10 @@ func writeCatalog(dir string, parts []part, names []nameBinding, packed *packedC
 		}
 	}
 	if view != nil && view.meta.Version >= pendingCatalogVersion {
-		c.Version, c.Pending = view.meta.Version, view.meta.Pending
+		c.Version, c.Pending, c.Rollups = view.meta.Version, view.meta.Pending, view.meta.Rollups
+		if err := view.writeRollups(batch); err != nil {
+			return err
+		}
 		for digest := range view.applied {
 			if err := (retiredFile{retiredSegment, digest}).record(batch, 0); err != nil {
 				return err

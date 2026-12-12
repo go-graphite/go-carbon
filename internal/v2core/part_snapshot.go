@@ -184,5 +184,5 @@ func (s *Snapshot) Save(ctx context.Context, dest string) error {
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
-	return publish(ctx, dest, s.view.parts, names, s.view.packed, s.view, nil)
+	return publish(ctx, dest, s.view.parts, names, s.view.packed, s.view, s.owner.root, nil)
 }

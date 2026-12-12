@@ -91,11 +91,16 @@ func makeCheckpointAt(t *testing.T, base string, names []string, now time.Time) 
 	check(t, store.Flush())
 	check(t, store.Checkpoint(checkpoint))
 	check(t, store.Close())
+	return checkpoint, checkpointPlan(t, checkpoint, names, now.Unix())
+}
+
+func checkpointPlan(t *testing.T, checkpoint string, names []string, now int64) v2convert.Plan {
+	t.Helper()
 	entries, err := os.ReadDir(checkpoint)
 	check(t, err)
 	plan := v2convert.Plan{
 		Version: 1, Group: "example/archive", Part: v2part.PartID{1}, Incarnation: v2part.PartID{2},
-		Stream: "fixture", Order: 7, Now: now.Unix(), Names: names,
+		Stream: "fixture", Order: 7, Now: now, Names: names,
 	}
 	for _, entry := range entries {
 		b, err := os.ReadFile(filepath.Join(checkpoint, entry.Name()))
@@ -104,7 +109,7 @@ func makeCheckpointAt(t *testing.T, base string, names []string, now time.Time) 
 			Name: entry.Name(), SHA256: fmt.Sprintf("%x", sha256.Sum256(b)), Bytes: uint64(len(b)),
 		})
 	}
-	return checkpoint, plan
+	return plan
 }
 
 func (f fixture) destination() string {

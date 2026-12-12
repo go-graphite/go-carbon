@@ -52,6 +52,7 @@ type ownerView struct {
 	pending      pendingView
 	l0Stats      L0Stats
 	applied      map[string]struct{}
+	rollups      rollupView
 }
 
 // OpenReadOnly opens a committed native root without creating, repairing or
