@@ -74,7 +74,7 @@ func readySampleKey(o syncOptions, r syncReadyOptions, state string, report *rea
 		files[file] = stamp{st.Size(), st.ModTime().UnixNano()}
 	}
 	q, p := o.issues.counts()
-	return gapfillKey([]any{1, scope, state, files, processes, report.Windows, r.recheck, q, p})
+	return gapfillKey([]any{2, scope, state, files, processes, report.Windows, r.recheck, q, p})
 }
 
 // The first line is an atomic plan followed by one receipt per completed

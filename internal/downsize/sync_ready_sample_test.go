@@ -74,6 +74,40 @@ func TestReadySampleExpandsSparseCohorts(t *testing.T) {
 	}
 }
 
+func TestReadyReadbackDailySingleton(t *testing.T) {
+	const step = 86400
+	const name = "sample.daily"
+	point := int64((syncTestNow/step - 1) * step)
+	window := syncRange{"readback", point - step/2, point + step/2}
+	for _, test := range []struct {
+		name         string
+		changedValue bool
+		wantMissing  int
+	}{
+		{name: "matching"},
+		{name: "value changed between reads", changedValue: true, wantMissing: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, o, r := newReadyFixture(t, 0)
+			f.put(syncT, name, []syncArchive{{Step: step, Points: 4}})
+			var reads int
+			f.read = func(series syncSeries) syncSeries {
+				reads++
+				if len(series.Values) == 1 {
+					series.Step = 0
+				} else if test.changedValue {
+					series.Values[len(series.Values)-1]++
+				}
+				return series
+			}
+			row, _, err := readyReadbackCompare(t.Context(), o, r, f, name, window)
+			if err != nil || reads != 2 || row.Points != 1 || row.Missing != test.wantMissing || row.StepMismatch != test.wantMissing || row.ValueMismatch != 0 {
+				t.Fatalf("reads=%d counts=%+v err=%v", reads, row, err)
+			}
+		})
+	}
+}
+
 func TestReadySampleCandidateLimit(t *testing.T) {
 	f, o, r, names := readySampleFixture(t, readyMaxSample+1)
 	plan, err := planReadySample(t.Context(), o, r, f, o.state, "test", nil)

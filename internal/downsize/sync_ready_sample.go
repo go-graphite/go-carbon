@@ -409,6 +409,19 @@ func readyReadbackCompare(ctx context.Context, o syncOptions, r syncReadyOptions
 	if err != nil {
 		return readyCount{}, readySampleFailure{}, err
 	}
+	// JSON renders with one datapoint have no explicit step. Confirm the
+	// cadence with one earlier slot and keep the original timestamp and value
+	// as the evidence used by the comparison.
+	if api.Step == 0 && len(api.Values) == 1 && t.Step > 0 {
+		wider, err := b.Readback(ctx, r.carbonAPI, name, w.From-t.Step, w.Until)
+		if err != nil {
+			return readyCount{}, readySampleFailure{}, err
+		}
+		if wider.Step == t.Step && wider.finite(api.Start) &&
+			readyValueEqual(api.Values[0], wider.Values[(api.Start-wider.Start)/wider.Step]) {
+			api.Step = wider.Step
+		}
+	}
 	row, failure := readyCompareSeries(t, api, w, 0, true)
 	return row, failure, nil
 }
