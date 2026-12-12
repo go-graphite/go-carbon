@@ -73,7 +73,7 @@ func (c *syncCommand) runFrozenDonorCloseout(ctx context.Context) error {
 		backend.health = newTargetHealthGate(c.sync.to, c.health.high, c.health.low)
 		defer backend.health.monitor(ctx, targetHealthURL(c.sync.to, c.ready.metricsPort), 10*time.Second)()
 	}
-	return runFrozenDonorCloseout(ctx, c.sync, c.ready, c.config, c.closeout, backend)
+	return runFrozenDonorCloseout(ctx, c.sync, c.ready, c.closeout, backend)
 }
 
 type frozenDonorSeal struct {
@@ -89,7 +89,7 @@ type frozenDonorSeal struct {
 	TokenPassStarted   time.Time   `json:"token_pass_started"`
 }
 
-func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptions, config savedSyncConfig, args syncCloseoutOptions, b syncReadyBackend) error {
+func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptions, args syncCloseoutOptions, b syncReadyBackend) error {
 	if len(o.from) != 1 || o.ring != "" || o.restartWindow || o.changedSince != 0 || !o.includeShort ||
 		!o.fullHistory || o.sampleEvery != 1 || r.noReady || r.proofBlock != "" || r.scope != "full-history" {
 		return fmt.Errorf("%w: frozen-donor closeout requires a single-donor full-history READY parent with short retention included and no ring or recovery scope", ErrSyncNotReady)
@@ -122,7 +122,7 @@ func runFrozenDonorCloseout(ctx context.Context, o syncOptions, r syncReadyOptio
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
 		return fmt.Errorf("parent sync is active: %w", err)
 	}
-	inputs, err := loadCloseoutInputs(o, r, config, args)
+	inputs, err := loadCloseoutInputs(o, r, args)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrSyncNotReady, err)
 	}

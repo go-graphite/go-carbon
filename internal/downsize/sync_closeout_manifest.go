@@ -50,7 +50,7 @@ type closeoutInputs struct {
 	recheckSHA256, acceptSHA256 string
 }
 
-func loadCloseoutInputs(o syncOptions, r syncReadyOptions, config savedSyncConfig, args syncCloseoutOptions) (closeoutInputs, error) {
+func loadCloseoutInputs(o syncOptions, r syncReadyOptions, args syncCloseoutOptions) (closeoutInputs, error) {
 	in := closeoutInputs{parent: o.state, files: map[string]os.FileInfo{}}
 	for _, name := range []string{"config.json", "sync.jsonl", "union.tsv", "verification-scope.json", "verification-frontier.bin", "ready.json", "ready-processes.json"} {
 		if err := in.capture(name, false); err != nil {
@@ -65,6 +65,20 @@ func loadCloseoutInputs(o syncOptions, r syncReadyOptions, config savedSyncConfi
 	if in.files["ready-recovery.json"] != nil {
 		return in, errors.New("parent has pending READY restart recovery")
 	}
+	configBytes, err := os.ReadFile(filepath.Join(o.state, "config.json"))
+	if err != nil {
+		return in, err
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(configBytes)) != args.configSHA256 {
+		return in, errors.New("parent config changed after it was loaded")
+	}
+	// Resume rebuilds the command configuration from flags. Bind to the
+	// persisted config (including its data scope key) from the same bytes
+	// whose hash matched the config loaded by the parser.
+	var config savedSyncConfig
+	if err := json.Unmarshal(configBytes, &config); err != nil {
+		return in, fmt.Errorf("read parent config: %w", err)
+	}
 	for _, flag := range []string{"block", "names"} {
 		if path := config.Flags[flag]; path != "" {
 			expected := "config-" + flag
@@ -75,13 +89,6 @@ func loadCloseoutInputs(o syncOptions, r syncReadyOptions, config savedSyncConfi
 				return in, err
 			}
 		}
-	}
-	configBytes, err := os.ReadFile(filepath.Join(o.state, "config.json"))
-	if err != nil {
-		return in, err
-	}
-	if fmt.Sprintf("%x", sha256.Sum256(configBytes)) != args.configSHA256 {
-		return in, errors.New("parent config changed after it was loaded")
 	}
 
 	identity, err := syncIdentity(o)
@@ -119,11 +126,25 @@ func loadCloseoutInputs(o syncOptions, r syncReadyOptions, config savedSyncConfi
 		return in, err
 	}
 	p := in.report
-	if p.Schema != 1 || p.DataScopeKey != dataScopeKey || config.DataScopeKey != dataScopeKey ||
-		p.ScopeKey != readyKey || p.Scope != "full-history" ||
-		p.HistoryVerifiedUntil != horizon || !p.GapLedgerComplete ||
-		!reflect.DeepEqual(p.Windows, o.windows) || !reflect.DeepEqual(p.Period, r.period) {
-		return in, errors.New("parent READY inputs, gap ledger or exact intervals differ from the verification scope")
+	switch {
+	case p.Schema != 1:
+		return in, fmt.Errorf("parent ready.json schema is %d, want 1", p.Schema)
+	case p.DataScopeKey != dataScopeKey:
+		return in, fmt.Errorf("parent ready.json data_scope_key is %q, want %q", p.DataScopeKey, dataScopeKey)
+	case config.DataScopeKey != dataScopeKey:
+		return in, fmt.Errorf("parent config.json data_scope_key is %q, want %q", config.DataScopeKey, dataScopeKey)
+	case p.ScopeKey != readyKey:
+		return in, fmt.Errorf("parent ready.json scope_key is %q, want %q", p.ScopeKey, readyKey)
+	case p.Scope != "full-history":
+		return in, fmt.Errorf("parent ready.json scope is %q, want full-history", p.Scope)
+	case p.HistoryVerifiedUntil != horizon:
+		return in, fmt.Errorf("parent ready.json history_verified_until is %d, want %d", p.HistoryVerifiedUntil, horizon)
+	case !p.GapLedgerComplete:
+		return in, errors.New("parent ready.json gap ledger is incomplete")
+	case !reflect.DeepEqual(p.Windows, o.windows):
+		return in, errors.New("parent ready.json windows differ from the verification scope")
+	case !reflect.DeepEqual(p.Period, r.period):
+		return in, errors.New("parent ready.json period differs from the verification scope")
 	}
 	if len(p.Restarts) != 0 || p.PendingRecovery != "" || len(p.PendingWindows) != 0 || len(p.PendingSelections) != 0 ||
 		p.ProofState != "" && filepath.Clean(p.ProofState) != o.state {

@@ -78,7 +78,7 @@ func closeoutReadTest(t *testing.T, path string) []byte {
 	return p
 }
 
-func makeFrozenDonorFixture(t *testing.T, quarantine bool) (*frozenDonorFixture, syncOptions, syncReadyOptions, savedSyncConfig, syncCloseoutOptions) {
+func makeFrozenDonorFixture(t *testing.T, quarantine bool) (*frozenDonorFixture, syncOptions, syncReadyOptions, syncCloseoutOptions) {
 	t.Helper()
 	dir := t.TempDir()
 	parent := filepath.Join(dir, "parent")
@@ -209,7 +209,7 @@ func makeFrozenDonorFixture(t *testing.T, quarantine bool) (*frozenDonorFixture,
 	if err := atomicStateJSON(filepath.Join(parent, "ready.json"), report); err != nil {
 		t.Fatal(err)
 	}
-	return f, o, r, config, args
+	return f, o, r, args
 }
 
 func closeoutSnapshot(t *testing.T, parent string) map[string]string {
@@ -230,10 +230,10 @@ func closeoutSnapshot(t *testing.T, parent string) map[string]string {
 }
 
 func TestFrozenDonorCloseoutPilot(t *testing.T) {
-	f, o, r, config, args := makeFrozenDonorFixture(t, true)
+	f, o, r, args := makeFrozenDonorFixture(t, true)
 	before := closeoutSnapshot(t, o.state)
 	args.pilot = 2
-	if err := runFrozenDonorCloseout(t.Context(), o, r, config, args, f); err != nil {
+	if err := runFrozenDonorCloseout(t.Context(), o, r, args, f); err != nil {
 		t.Fatal(err)
 	}
 	if got := slices.Sorted(maps.Keys(f.proofs)); !slices.Equal(got, []string{"b.copied", "metric.000"}) {
@@ -251,10 +251,10 @@ func TestFrozenDonorCloseoutPilot(t *testing.T) {
 }
 
 func TestFrozenDonorCloseoutReuseRecheckAndAccept(t *testing.T) {
-	f, o, r, config, args := makeFrozenDonorFixture(t, true)
+	f, o, r, args := makeFrozenDonorFixture(t, true)
 	f.changed["metric.011"] = true
 	before := closeoutSnapshot(t, o.state)
-	err := runFrozenDonorCloseout(t.Context(), o, r, config, args, f)
+	err := runFrozenDonorCloseout(t.Context(), o, r, args, f)
 	if !errors.Is(err, ErrSyncQuarantined) {
 		t.Fatalf("expected READY_EXCEPT, got %v", err)
 	}
@@ -295,9 +295,9 @@ func TestFrozenDonorCloseoutReuseRecheckAndAccept(t *testing.T) {
 func TestFrozenDonorCloseoutManifestRefusesChangedEvidence(t *testing.T) {
 	for _, file := range []string{"union.tsv", "verification-frontier.bin", "verification-scope.json", "config.json"} {
 		t.Run(file, func(t *testing.T) {
-			f, o, r, config, args := makeFrozenDonorFixture(t, false)
+			f, o, r, args := makeFrozenDonorFixture(t, false)
 			f.unknown["b.copied"] = true
-			if err := runFrozenDonorCloseout(t.Context(), o, r, config, args, f); err == nil || !strings.Contains(err.Error(), "unknown mutation fence") {
+			if err := runFrozenDonorCloseout(t.Context(), o, r, args, f); err == nil || !strings.Contains(err.Error(), "unknown mutation fence") {
 				t.Fatalf("expected initial attempt to fail after manifest, got %v", err)
 			}
 			closeoutReadTest(t, filepath.Join(args.output, closeoutManifestFile))
@@ -316,7 +316,7 @@ func TestFrozenDonorCloseoutManifestRefusesChangedEvidence(t *testing.T) {
 			closeoutWriteTest(t, p, string(data))
 			f.unknown["b.copied"] = false
 			f.proofs = map[string]int{}
-			err := runFrozenDonorCloseout(t.Context(), o, r, config, args, f)
+			err := runFrozenDonorCloseout(t.Context(), o, r, args, f)
 			if !errors.Is(err, ErrSyncNotReady) || len(f.proofs) != 0 {
 				t.Fatalf("changed %s accepted: err=%v proofs=%v", file, err, f.proofs)
 			}
@@ -349,9 +349,9 @@ func TestFrozenDonorCloseoutDeltaLimitAndPolicy(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f, o, r, config, args := makeFrozenDonorFixture(t, false)
+			f, o, r, args := makeFrozenDonorFixture(t, false)
 			tt.change(f, &args)
-			err := runFrozenDonorCloseout(t.Context(), o, r, config, args, f)
+			err := runFrozenDonorCloseout(t.Context(), o, r, args, f)
 			if !errors.Is(err, ErrSyncNotReady) || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("expected %q refusal, got %v", tt.want, err)
 			}
@@ -366,11 +366,11 @@ func TestFrozenDonorCloseoutDeltaLimitAndPolicy(t *testing.T) {
 }
 
 func TestFrozenDonorCloseoutREADYAndParentPaths(t *testing.T) {
-	f, o, r, config, args := makeFrozenDonorFixture(t, false)
+	f, o, r, args := makeFrozenDonorFixture(t, false)
 	originalOutput := args.output
 	for _, path := range []string{o.state, filepath.Join(o.state, "child"), filepath.Dir(o.state)} {
 		args.output = path
-		if err := runFrozenDonorCloseout(t.Context(), o, r, config, args, f); err == nil || !strings.Contains(err.Error(), "disjoint") {
+		if err := runFrozenDonorCloseout(t.Context(), o, r, args, f); err == nil || !strings.Contains(err.Error(), "disjoint") {
 			t.Fatalf("accepted overlapping output path %q: %v", path, err)
 		}
 	}
@@ -379,11 +379,11 @@ func TestFrozenDonorCloseoutREADYAndParentPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	args.output = filepath.Join(alias, "child")
-	if err := runFrozenDonorCloseout(t.Context(), o, r, config, args, f); err == nil || !strings.Contains(err.Error(), "disjoint") {
+	if err := runFrozenDonorCloseout(t.Context(), o, r, args, f); err == nil || !strings.Contains(err.Error(), "disjoint") {
 		t.Fatalf("accepted symlink into parent: %v", err)
 	}
 	args.output = originalOutput
-	if err := runFrozenDonorCloseout(t.Context(), o, r, config, args, f); err != nil {
+	if err := runFrozenDonorCloseout(t.Context(), o, r, args, f); err != nil {
 		t.Fatal(err)
 	}
 	if seal := readReadyReport(t, args.output); seal.Verdict != "READY" || seal.Quarantined != 0 {
@@ -392,12 +392,12 @@ func TestFrozenDonorCloseoutREADYAndParentPaths(t *testing.T) {
 }
 
 func TestFrozenDonorCloseoutQuarantineJournalReadOnly(t *testing.T) {
-	f, o, r, config, args := makeFrozenDonorFixture(t, true)
+	f, o, r, args := makeFrozenDonorFixture(t, true)
 	journal := filepath.Join(o.state, "quarantine.json.jsonl")
 	closeoutWriteTest(t, journal, "[{\"name\":")
 	before := closeoutSnapshot(t, o.state)
 	args.pilot = 2
-	err := runFrozenDonorCloseout(t.Context(), o, r, config, args, f)
+	err := runFrozenDonorCloseout(t.Context(), o, r, args, f)
 	if !errors.Is(err, ErrSyncNotReady) || !strings.Contains(err.Error(), "incomplete final record") {
 		t.Fatalf("expected torn parent journal refusal, got %v", err)
 	}
@@ -407,9 +407,9 @@ func TestFrozenDonorCloseoutQuarantineJournalReadOnly(t *testing.T) {
 }
 
 func TestFrozenDonorCloseoutExpiredDuringNamedRecheck(t *testing.T) {
-	f, o, r, config, args := makeFrozenDonorFixture(t, true)
+	f, o, r, args := makeFrozenDonorFixture(t, true)
 	f.expireOnDigest = "z.recheck"
-	err := runFrozenDonorCloseout(t.Context(), o, r, config, args, f)
+	err := runFrozenDonorCloseout(t.Context(), o, r, args, f)
 	if !errors.Is(err, ErrSyncNotReady) || !strings.Contains(err.Error(), `expired during named recheck of "z.recheck"`) {
 		t.Fatalf("expected expired proof refusal, got %v", err)
 	}
@@ -455,5 +455,91 @@ func TestFrozenDonorCloseoutCLI(t *testing.T) {
 	}
 	if !bytes.Equal(before, closeoutReadTest(t, path)) {
 		t.Fatal("closeout parsing wrote parent config")
+	}
+}
+
+func TestFrozenDonorCloseoutPersistedParentBinding(t *testing.T) {
+	dir := t.TempDir()
+	parent := filepath.Join(dir, "ready")
+	blockPath := filepath.Join(dir, "block.json")
+	block := syncBlock{
+		Target: "http://target.example:4242", Donors: []string{"http://donor.example:4242"},
+		Period:            syncRange{"cutover", syncTestNow - 86400, syncTestNow - 3600},
+		GapLedgerComplete: true, CarbonAPIURL: "http://read.example", State: parent,
+	}
+	if err := atomicStateJSON(blockPath, block); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := parseSyncCommand([]string{
+		"--block", blockPath, "--ready", "--no-release-proofs", "--jwt-secret", filepath.Join(dir, "test-secret"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.saveConfig(); err != nil {
+		t.Fatal(err)
+	}
+
+	identity, err := syncIdentity(cmd.sync)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readyKey, err := readyScopeKey(cmd.sync, cmd.ready)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := syncFrontier{}
+	fence.scope.Identity, fence.scope.Now, fence.scope.Settle = identity, syncTestNow-2, cmd.sync.settle
+	processes := map[string]readyProcess{}
+	for _, store := range append([]string{cmd.sync.to}, cmd.sync.from...) {
+		processes[store] = readyProcess{Start: float64(syncTestNow - 3600), Observed: syncTestNow - 2}
+	}
+	report := readyReport{
+		Schema: 1, Scope: cmd.ready.scope, ScopeKey: readyKey, DataScopeKey: cmd.config.DataScopeKey,
+		Verdict: "NOT_READY", Target: cmd.sync.to, Sources: cmd.sync.from, Processes: processes,
+		Period: cmd.ready.period, Windows: cmd.sync.windows, GapLedgerComplete: true,
+		HistoryVerifiedUntil: fence.scope.Now - int64(fence.scope.Settle.Seconds()),
+	}
+	// A header alone lets the test reach the terminal journal check after binding.
+	for name, value := range map[string]any{
+		"verification-scope.json": fence.scope,
+		"ready-processes.json":    processes,
+		"ready.json":              report,
+		"sync.jsonl":              syncRow{Kind: "header", Identity: identity},
+	} {
+		if err := atomicStateJSON(filepath.Join(parent, name), value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	closeoutWriteTest(t, filepath.Join(parent, "union.tsv"), "")
+	closeoutWriteTest(t, filepath.Join(parent, "verification-frontier.bin"), "")
+	args := []string{
+		"--resume", parent, "--closeout-only", "--closeout-scope=frozen-donor",
+		"--output-state", filepath.Join(dir, "seal"), "--recheck-quarantine", filepath.Join(dir, "recheck.names"),
+		"--accept-quarantine", filepath.Join(dir, "accept.names"), "--max-recheck-names=1000", "--streams=8",
+	}
+	load := func(t *testing.T) error {
+		t.Helper()
+		resumed, err := parseSyncCommand(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resumed.sync.now = func() time.Time { return time.Unix(syncTestNow, 0) }
+		_, err = loadCloseoutInputs(resumed.sync, resumed.ready, resumed.closeout)
+		return err
+	}
+	err = load(t)
+	if err == nil || err.Error() != "parent lacks an exact completed verification phase receipt" {
+		t.Fatalf("want saved metadata to pass parent binding and reach the missing journal tail, got %v", err)
+	}
+
+	saved := cmd.config
+	saved.DataScopeKey = strings.Repeat("0", sha256.Size*2)
+	if err := atomicStateJSON(filepath.Join(parent, "config.json"), saved); err != nil {
+		t.Fatal(err)
+	}
+	err = load(t)
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("parent config.json data_scope_key is %q", saved.DataScopeKey)) {
+		t.Fatalf("want altered saved data_scope_key refused, got %v", err)
 	}
 }
