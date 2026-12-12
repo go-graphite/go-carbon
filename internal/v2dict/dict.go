@@ -49,6 +49,8 @@ type Dict struct {
 	pending     memtable
 	fingerprint func([]byte) namefp.Fingerprint
 	failed      error
+	readOnly    bool
+	closed      bool
 }
 
 func scopeKey(group string, shard uint16) ([]byte, error) {
@@ -81,15 +83,27 @@ func scopeLen(key []byte) int {
 func levelName(seq int) string { return fmt.Sprintf("%016x.lvl", seq) }
 
 // Open verifies the durable sequence of levels before accepting new names.
-func Open(dir string, opt Options) (_ *Dict, err error) {
+func Open(dir string, opt Options) (*Dict, error) {
+	return open(dir, opt, false)
+}
+
+// OpenReadOnly verifies the published levels of an offline dictionary. The
+// caller must keep the directory and its immutable levels stable through Close.
+func OpenReadOnly(dir string) (*Dict, error) {
+	return open(dir, Options{}, true)
+}
+
+func open(dir string, opt Options, readOnly bool) (_ *Dict, err error) {
 	if opt.BufferBytes == 0 {
 		opt.BufferBytes = defaultBufferBytes
 	}
 	if opt.BufferBytes < 0 || opt.BufferBytes > maxBufferBytes {
 		return nil, errors.New("v2dict: invalid buffer byte limit")
 	}
-	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
+	if !readOnly {
+		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
@@ -106,17 +120,19 @@ func Open(dir string, opt Options) (_ *Dict, err error) {
 	if err != nil {
 		return nil, err
 	}
-	lockPath := filepath.Join(dir, "LOCK")
-	if st, err := os.Lstat(lockPath); err == nil && !st.Mode().IsRegular() {
-		return nil, errors.New("v2dict: invalid lock file")
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+	d := &Dict{dir: dir, opt: opt, next: make(map[string]uint32), fingerprint: namefp.Of, readOnly: readOnly}
+	if !readOnly {
+		lockPath := filepath.Join(dir, "LOCK")
+		if st, err := os.Lstat(lockPath); err == nil && !st.Mode().IsRegular() {
+			return nil, errors.New("v2dict: invalid lock file")
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		d.lock, err = vfs.Default.Lock(lockPath)
+		if err != nil {
+			return nil, err
+		}
 	}
-	lock, err := vfs.Default.Lock(lockPath)
-	if err != nil {
-		return nil, err
-	}
-	d := &Dict{dir: dir, lock: lock, opt: opt, next: make(map[string]uint32), fingerprint: namefp.Of}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, d.Close())
@@ -154,14 +170,16 @@ func Open(dir string, opt Options) (_ *Dict, err error) {
 	}
 	// A dictionary created in a new directory must survive a crash before
 	// any independently published part can refer to an ID.
-	if err := syncDir(filepath.Dir(dir)); err != nil {
-		return nil, err
+	if !readOnly {
+		if err := syncDir(filepath.Dir(dir)); err != nil {
+			return nil, err
+		}
 	}
 	return d, nil
 }
 
 func (d *Dict) check() error {
-	if d.lock == nil {
+	if d.closed || (d.lock == nil && !d.readOnly) {
 		return errors.New("v2dict: closed")
 	}
 	return d.failed
@@ -236,6 +254,9 @@ func (d *Dict) Assign(group string, shard uint16, name string) (uint32, error) {
 	if err := d.check(); err != nil {
 		return 0, err
 	}
+	if d.readOnly {
+		return 0, errors.New("v2dict: read-only")
+	}
 	fp := d.fingerprint(key)
 	if id, ok := d.pending.lookup(key, fp); ok {
 		return id, nil
@@ -275,6 +296,9 @@ func (d *Dict) Sync() error {
 	if err := d.check(); err != nil {
 		return err
 	}
+	if d.readOnly {
+		return errors.New("v2dict: read-only")
+	}
 	return d.sync()
 }
 
@@ -302,14 +326,17 @@ func (d *Dict) sync() error {
 func (d *Dict) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.lock == nil {
+	if d.closed {
 		return nil
 	}
 	var err error
 	for _, l := range d.levels {
 		err = errors.Join(err, l.close())
 	}
-	err = errors.Join(err, d.lock.Close())
+	if d.lock != nil {
+		err = errors.Join(err, d.lock.Close())
+	}
+	d.closed = true
 	d.lock, d.levels, d.next, d.pending = nil, nil, nil, memtable{}
 	return err
 }

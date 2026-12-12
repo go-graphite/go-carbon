@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"math"
-	"os"
 
 	"github.com/cockroachdb/pebble/sstable"
 	"golang.org/x/sys/unix"
@@ -15,11 +14,11 @@ import (
 const mmapDense = true
 
 type mappedPart struct {
-	*os.File
+	partFile
 	data []byte
 }
 
-func openMappedPart(f *os.File, size uint64) (sstable.ReadableFile, error) {
+func openMappedPart(f partFile, size uint64) (sstable.ReadableFile, error) {
 	if size == 0 || size > math.MaxInt {
 		return nil, errors.New("part size cannot be memory mapped")
 	}
@@ -27,7 +26,7 @@ func openMappedPart(f *os.File, size uint64) (sstable.ReadableFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &mappedPart{File: f, data: data}, nil
+	return &mappedPart{partFile: f, data: data}, nil
 }
 
 func (f *mappedPart) ReadAt(p []byte, off int64) (int, error) {
@@ -42,5 +41,5 @@ func (f *mappedPart) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (f *mappedPart) Close() error {
-	return errors.Join(unix.Munmap(f.data), f.File.Close())
+	return errors.Join(unix.Munmap(f.data), f.partFile.Close())
 }

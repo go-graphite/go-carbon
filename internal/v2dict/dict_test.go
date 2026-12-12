@@ -264,3 +264,46 @@ func TestCorruptLevelFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenReadOnlyLeavesDictionaryUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := d.Assign("example", 0, "fixture.metric")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dir, "LOCK")
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenReadOnly(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	name, found, err := reader.LookupID("example", 0, id)
+	if err != nil || !found || name != "fixture.metric" {
+		t.Fatalf("read-only dictionary lookup: %q, %t, %v", name, found, err)
+	}
+	if _, err := reader.Assign("example", 0, "fixture.other"); err == nil {
+		t.Fatal("read-only dictionary admitted an assignment")
+	}
+	if err := reader.Sync(); err == nil {
+		t.Fatal("read-only dictionary accepted a sync")
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read-only open created LOCK: %v", err)
+	}
+}
