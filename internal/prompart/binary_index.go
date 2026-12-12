@@ -28,6 +28,7 @@ const (
 	indexCompactImageMagic = "GCPMAPS3"
 	indexValueImageMagic   = "GCPMAPS4"
 	indexGroupedImageMagic = "GCPMAPS5"
+	indexPackedImageMagic  = "GCPMAPS6"
 	indexImageHeader       = len(indexImageMagic) + 2*sha256.Size
 )
 
@@ -66,7 +67,7 @@ func parseIndexSections(raw []byte, digest v2part.Digest) ([imageSections][]byte
 		return sections, errIndexImage
 	}
 	magic := string(raw[:len(indexImageMagic)])
-	if magic != indexImageMagic && magic != indexPairImageMagic && magic != indexCompactImageMagic && magic != indexValueImageMagic && magic != indexGroupedImageMagic {
+	if magic != indexImageMagic && magic != indexPairImageMagic && magic != indexCompactImageMagic && magic != indexValueImageMagic && !groupedIndexImage(magic) {
 		return sections, errIndexImage
 	}
 	directory := raw[indexImageHeader : indexImageHeader+imageDirectorySize]
@@ -74,11 +75,14 @@ func parseIndexSections(raw []byte, digest v2part.Digest) ([imageSections][]byte
 	for i, stride := range imageStrides[:imagePairValueOrder] {
 		if i == imageTupleIDs {
 			switch {
-			case magic == indexGroupedImageMagic:
+			case groupedIndexImage(magic):
 				stride = 1
 			case compactIndexImage(magic):
 				stride = 6
 			}
+		}
+		if magic == indexPackedImageMagic && (i == imageRuns || i == imageChunkBounds) {
+			stride = 1
 		}
 		if i == imagePairNames {
 			if magic == indexImageMagic {
@@ -96,7 +100,7 @@ func parseIndexSections(raw []byte, digest v2part.Digest) ([imageSections][]byte
 		sections[i], body = body[:n:n], body[n:]
 		directory = directory[8:]
 	}
-	if magic == indexValueImageMagic || magic == indexGroupedImageMagic {
+	if magic == indexValueImageMagic || groupedIndexImage(magic) {
 		n := len(sections[imagePairs]) / imagePairBytes
 		if n == 0 || len(body) != n*4 {
 			return sections, errIndexImage
@@ -111,7 +115,11 @@ func parseIndexSections(raw []byte, digest v2part.Digest) ([imageSections][]byte
 }
 
 func compactIndexImage(magic string) bool {
-	return magic == indexCompactImageMagic || magic == indexValueImageMagic || magic == indexGroupedImageMagic
+	return magic == indexCompactImageMagic || magic == indexValueImageMagic || groupedIndexImage(magic)
+}
+
+func groupedIndexImage(magic string) bool {
+	return magic == indexGroupedImageMagic || magic == indexPackedImageMagic
 }
 
 // Read through the pinned descriptor so hashing need not fault the serving
@@ -192,18 +200,13 @@ func prepareIndexImage(ctx context.Context, root *os.Root, m importedInventory, 
 	return buildPartIndexImage(ctx, images, digest, &p)
 }
 
-func buildPartIndexImage(ctx context.Context, images *os.Root, digest v2part.Digest, p *sealedPart) (err error) {
-	var chunks imageSection
-	defer func() { err = errors.Join(err, chunks.close()) }()
-	ends, err := buildImageChunkBounds(ctx, p, images, &chunks)
-	if err != nil {
-		return err
-	}
-	q := p.index.(*queryIndex) // This open uses the decoded compact index.
-	return writeIndexImage(ctx, images, digest, p.runs, q, ends, &chunks)
+func buildPartIndexImage(ctx context.Context, images *os.Root, digest v2part.Digest, p *sealedPart) error {
+	return writeIndexImage(ctx, images, digest, p, true)
 }
 
-func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, runs []run, q *queryIndex, chunkEnds []uint32, chunks *imageSection) (err error) {
+func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, p *sealedPart, pack bool) (err error) {
+	q := p.index.(*queryIndex) // This open uses the decoded compact index.
+	runs := p.runs
 	pairs, err := buildImagePairs(ctx, q)
 	if err != nil {
 		return err
@@ -236,15 +239,15 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 		idBytes = 3
 	}
 	sizes := [imageSections]uint64{
-		imageRuns:        uint64(len(runs)) * imageRunSize,
-		imageTupleIDs:    uint64(len(q.pairs)) * uint64(idBytes),
-		imageMetrics:     uint64(len(metricNames)) * 8,
-		imagePostings:    postingsCount * rowRangeBytes,
-		imageChunkBounds: uint64(chunks.size),
-		imageTupleEnds:   uint64(len(runs)) * 4,
-		imageSymbolEnds:  uint64(len(symbols)) * 4,
-		imageChunkEnds:   uint64(len(chunkEnds)) * 4,
-		imageSymbols:     symbolsBytes,
+		imageRuns:     uint64(len(runs)) * imageRunSize,
+		imageTupleIDs: uint64(len(q.pairs)) * uint64(idBytes),
+		imageMetrics:  uint64(len(metricNames)) * 8,
+		imagePostings: postingsCount * rowRangeBytes,
+
+		imageTupleEnds:  uint64(len(runs)) * 4,
+		imageSymbolEnds: uint64(len(symbols)) * 4,
+
+		imageSymbols: symbolsBytes,
 	}
 	var tupleGroups, tupleGroupEnds imageSection
 	defer func() { err = errors.Join(err, tupleGroups.close(), tupleGroupEnds.close()) }()
@@ -258,6 +261,42 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 			sizes[imageTupleIDs] = uint64(tupleGroups.size)
 			sizes[imageTupleEnds] = uint64(tupleGroupEnds.size)
 		}
+	}
+	var packedRuns imagePackedRunBuilder
+	var packedChunks imagePackedChunkBuilder
+	defer func() {
+		err = errors.Join(err, packedRuns.groups.close(), packedRuns.records.close(),
+			packedChunks.groups.close(), packedChunks.ends.close(), packedChunks.refs.close(), packedChunks.bounds.close())
+	}()
+	packed := false
+	bounds := p.desc.SourceBounds
+	if pack && grouped && len(runs) != 0 && uint64(bounds.MaxTime)-uint64(bounds.MinTime) <= imageDayMS {
+		if err := packedRuns.build(ctx, root, runs, bounds.MinTime); err != nil {
+			return err
+		}
+		if err := packedChunks.build(ctx, root, p); err != nil {
+			return err
+		}
+		// The packed run fields already save space even if every chunk
+		// record is empty. Compare against the actual dense byte count.
+		denseSize := uint64(len(runs))*(imageRunSize+4) + packedChunks.denseBytes
+		packed = packedRuns.size()+packedChunks.size() < denseSize
+	}
+
+	var chunks imageSection
+	defer func() { err = errors.Join(err, chunks.close()) }()
+	var chunkEnds []uint32
+	if packed {
+		sizes[imageRuns] = packedRuns.size()
+		sizes[imageChunkBounds] = uint64(packedChunks.bounds.size)
+		sizes[imageChunkEnds] = packedChunks.directorySize()
+	} else {
+		chunkEnds, err = buildImageChunkBounds(ctx, p, root, &chunks)
+		if err != nil {
+			return err
+		}
+		sizes[imageChunkBounds] = uint64(chunks.size)
+		sizes[imageChunkEnds] = uint64(len(chunkEnds)) * 4
 	}
 	var directory [imageDirectorySize]byte
 	for i, n := range sizes[:imagePairNames] {
@@ -284,11 +323,16 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 	h := sha256.New()
 	w := indexImageWriter{out: bufio.NewWriterSize(io.MultiWriter(indexContextWriter{ctx, f}, h), partIOBuffer)}
 	w.write(directory[:])
-	for _, r := range runs {
-		w.u64(r.Offset)
-		w.u64(r.Bytes)
-		w.u64(uint64(r.MinMS))
-		w.u64(uint64(r.MaxMS))
+	if packed {
+		w.copy(packedRuns.groups.read())
+		w.copy(packedRuns.records.read())
+	} else {
+		for _, r := range runs {
+			w.u64(r.Offset)
+			w.u64(r.Bytes)
+			w.u64(uint64(r.MinMS))
+			w.u64(uint64(r.MaxMS))
+		}
 	}
 	if grouped {
 		w.copy(tupleGroups.read())
@@ -313,11 +357,10 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 			w.u32(span.end)
 		}
 	}
-	if w.err != nil {
-		return w.err
-	}
-	if _, err := io.Copy(w.out, chunks.read()); err != nil {
-		return err
+	if packed {
+		w.copy(packedChunks.bounds.read())
+	} else {
+		w.copy(chunks.read())
 	}
 	if grouped {
 		w.copy(tupleGroupEnds.read())
@@ -331,8 +374,14 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 		offset += uint32(len(symbol))
 		w.u32(offset)
 	}
-	for _, end := range chunkEnds {
-		w.u32(end)
+	if packed {
+		w.copy(packedChunks.groups.read())
+		w.copy(packedChunks.ends.read())
+		w.copy(packedChunks.refs.read())
+	} else {
+		for _, end := range chunkEnds {
+			w.u32(end)
+		}
 	}
 	if w.err != nil {
 		return w.err
@@ -348,7 +397,10 @@ func writeIndexImage(ctx context.Context, root *os.Root, digest v2part.Digest, r
 		pairs.write(&w)
 		if len(pairs.entries) != 0 {
 			magic = indexValueImageMagic
-			if grouped {
+			switch {
+			case packed:
+				magic = indexPackedImageMagic
+			case grouped:
 				magic = indexGroupedImageMagic
 			}
 			pairs.writeValueOrder(&w, q.symbols)

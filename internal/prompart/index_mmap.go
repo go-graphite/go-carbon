@@ -11,6 +11,8 @@ type mappedIndex struct {
 	pairNames, pairs, pairPostings, pairValueOrder []byte
 	tupleIDBytes                                   int
 	groupedTuples                                  bool
+	packedRuns                                     imagePackedRuns
+	packedChunks                                   imagePackedChunks
 	release                                        func() error
 	releaseLabels                                  func() error
 	rowReader                                      *indexRowReader
@@ -32,7 +34,7 @@ func indexFromSections(sections [imageSections][]byte, magic string) *mappedInde
 		idBytes = 3
 	}
 	return &mappedIndex{
-		tupleIDBytes: idBytes, groupedTuples: magic == indexGroupedImageMagic,
+		tupleIDBytes: idBytes, groupedTuples: groupedIndexImage(magic),
 		runs: sections[imageRuns], tupleEnds: sections[imageTupleEnds], tupleIDs: sections[imageTupleIDs],
 		symbolEnds: sections[imageSymbolEnds], symbols: sections[imageSymbols], metrics: sections[imageMetrics],
 		postings: sections[imagePostings], chunkEnds: sections[imageChunkEnds], chunkBounds: sections[imageChunkBounds],
@@ -41,9 +43,40 @@ func indexFromSections(sections [imageSections][]byte, magic string) *mappedInde
 	}
 }
 
+// The descriptor supplies the time base, row count and final run end.
+func (m *mappedIndex) initPackedLayout(desc partDescriptor) bool {
+	bounds := desc.SourceBounds
+	if !desc.isSource() || desc.SourceRows == 0 || desc.SourceRows > math.MaxInt ||
+		bounds.MinTime >= bounds.MaxTime || uint64(bounds.MaxTime)-uint64(bounds.MinTime) > imageDayMS {
+		return false
+	}
+	groups := (desc.SourceRows + imageRestartRows - 1) / imageRestartRows
+	if groups > uint64(len(m.runs)/imageRunGroupSize) {
+		return false
+	}
+	directory := int(groups) * imageRunGroupSize
+	m.packedRuns = imagePackedRuns{
+		groups: m.runs[:directory], records: m.runs[directory:],
+		base: bounds.MinTime, count: int(desc.SourceRows), rawEnd: desc.DataRawBytes,
+	}
+	packed, ok := splitImagePackedChunks(m.chunkEnds, m.chunkBounds, int(groups))
+	m.packedChunks = packed
+	return ok
+}
+
 func (m *mappedIndex) validate(ctx context.Context, desc partDescriptor) error {
-	if !desc.isSource() || uint64(m.rowCount()) != desc.SourceRows ||
-		uint64(len(m.chunkEnds)/4) != desc.SourceRows {
+	if !desc.isSource() || uint64(m.rowCount()) != desc.SourceRows {
+		return errIndexImage
+	}
+	packed := m.packedRuns.count != 0
+	if packed {
+		if !m.packedRuns.valid(ctx, uint64(len(desc.dataMagic()))) || !m.packedChunks.valid(ctx, m.rowCount()) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return errIndexImage
+		}
+	} else if uint64(len(m.chunkEnds)/4) != desc.SourceRows {
 		return errIndexImage
 	}
 	if !m.validTupleLayout(ctx) {
@@ -85,13 +118,19 @@ func (m *mappedIndex) validate(ctx context.Context, desc partDescriptor) error {
 		}
 		tuplePairs += covered
 		previous = tuple
-		var ok bool
-		chunkEnd, ok = m.validateChunks(i, r, chunkEnd)
-		if !ok {
-			return errIndexImage
+		if packed {
+			if !m.validatePackedChunks(i, r) {
+				return errIndexImage
+			}
+		} else {
+			var ok bool
+			chunkEnd, ok = m.validateChunks(i, r, chunkEnd)
+			if !ok {
+				return errIndexImage
+			}
 		}
 	}
-	if tuplePairs != pairRows || offset != desc.DataRawBytes || uint64(chunkEnd) != uint64(len(m.chunkBounds)) {
+	if tuplePairs != pairRows || offset != desc.DataRawBytes || !packed && uint64(chunkEnd) != uint64(len(m.chunkBounds)) {
 		return errIndexImage
 	}
 	return ctx.Err()

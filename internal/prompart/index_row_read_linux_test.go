@@ -54,14 +54,14 @@ func TestMappedIndexColdRowReads(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if got := r.read(ctx, rows); got != 0 {
+	if got := r.read(ctx, rows, nil); got != 0 {
 		t.Fatalf("canceled hint read %d bytes", got)
 	}
 	flags := residency()
 	if flags[1]&1 != 0 || flags[2]&1 != 0 || flags[3]&1 != 0 || flags[4]&1 != 0 {
 		t.Skip("filesystem does not evict these pages with POSIX_FADV_DONTNEED")
 	}
-	if got := r.read(t.Context(), rows); got != 4*page {
+	if got := r.read(t.Context(), rows, nil); got != 4*page {
 		t.Fatalf("cold hint read %d bytes, want %d", got, 4*page)
 	}
 	flags = residency()
@@ -70,7 +70,7 @@ func TestMappedIndexColdRowReads(t *testing.T) {
 			t.Fatalf("selected page %d remains cold", i)
 		}
 	}
-	if got := r.read(t.Context(), rows); got != 0 {
+	if got := r.read(t.Context(), rows, nil); got != 0 {
 		t.Fatalf("warm hint read %d bytes", got)
 	}
 }

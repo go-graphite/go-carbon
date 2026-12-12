@@ -47,7 +47,7 @@ func TestGroupedImageSelectParity(t *testing.T) {
 	inventory := report.Inventory
 	denseImages, groupedImages := t.TempDir(), t.TempDir()
 	densePath := installMappedImageFixture(t, denseImages, "GCPMAPS4-grouped")
-	prepareTestImages(t, inventory, groupedImages, 1)
+	prepareS5TestImage(t, inventory, groupedImages)
 	groupedPath := filepath.Join(groupedImages, filepath.Base(densePath))
 	raw, err := os.ReadFile(groupedPath)
 	if err != nil {
