@@ -29,7 +29,7 @@ func (c *headerCache) prune(keep map[string]bool) error {
 		name := entry.Name()
 		// The directory is dedicated to headers. Preserve the lock and
 		// ignore entries that are outside our format.
-		if !keep[name] && (strings.HasSuffix(name, ".header") || strings.HasPrefix(name, ".header-tmp-")) {
+		if !keep[name] && (strings.HasSuffix(name, ".header") || strings.HasSuffix(name, sectionsExt) || strings.HasPrefix(name, ".header-tmp-")) {
 			if err := os.Remove(filepath.Join(c.dir, name)); err != nil {
 				return err
 			}
@@ -38,9 +38,9 @@ func (c *headerCache) prune(keep map[string]bool) error {
 	return nil
 }
 
-func (c *headerCache) build(ctx context.Context, object *remoteObject, id [sha256.Size]byte) (*mappedHeader, error) {
+func (c *headerCache) build(ctx context.Context, object *remoteObject, id [sha256.Size]byte, sections *sectionsCache) (*mappedHeader, error) {
 	name := filepath.Join(c.dir, cacheName(id))
-	built, err := buildSparseHeader(ctx, object, c.remaining)
+	built, err := buildSparseHeader(ctx, object, c.remaining, sections)
 	if err != nil {
 		return nil, err
 	}

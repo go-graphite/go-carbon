@@ -19,14 +19,15 @@ import (
 )
 
 type S3Config struct {
-	Client             s3store.Config
-	Bucket             string
-	Prefix             string
-	CacheDir           string
-	HeaderCacheBytes   int64
-	PageCacheBytes     int64
-	DiskPageCacheBytes int64
-	StartupTimeout     time.Duration
+	Client                  s3store.Config
+	Bucket                  string
+	Prefix                  string
+	CacheDir                string
+	HeaderCacheBytes        int64
+	PageCacheBytes          int64
+	DiskPageCacheBytes      int64
+	IndexSectionsCacheBytes int64
+	StartupTimeout          time.Duration
 }
 
 func (cfg S3Config) Validate() error {
@@ -47,6 +48,9 @@ func (cfg S3Config) Validate() error {
 	}
 	if cfg.DiskPageCacheBytes < 0 || cfg.DiskPageCacheBytes > 1<<40 {
 		return errors.New("S3 disk-page-cache-bytes must be between 0 and 1 TiB")
+	}
+	if cfg.IndexSectionsCacheBytes < 0 || cfg.IndexSectionsCacheBytes > 1<<40 {
+		return errors.New("S3 index-sections-cache-bytes must be between 0 and 1 TiB")
 	}
 	if cfg.StartupTimeout < 0 {
 		return errors.New("S3 startup-timeout must be positive")
@@ -85,6 +89,10 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 	}
 	defer lock.Release()
 
+	var sections *sectionsCache
+	if cfg.IndexSectionsCacheBytes > 0 {
+		sections = &sectionsCache{dir: cache.dir, remaining: cfg.IndexSectionsCacheBytes}
+	}
 	pages := newPageCache(cfg.PageCacheBytes)
 	ids := make([][sha256.Size]byte, len(files))
 	indexes := make([]*remoteObject, len(files))
@@ -96,6 +104,9 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 		}
 		ids[i] = indexes[i].id
 		keep[cacheName(ids[i])] = true
+		if sections != nil {
+			keep[filepath.Base(sections.name(indexes[i]))] = true
+		}
 	}
 	if err := cache.prune(keep); err != nil {
 		return nil, err
@@ -126,7 +137,11 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 		h, err := cache.load(name, indexes[i].size, ids[i])
 		switch {
 		case err == nil:
-			b.index = &sparseIndex{object: indexes[i], mappedHeader: h}
+			idx := &sparseIndex{object: indexes[i], mappedHeader: h}
+			if sections != nil {
+				idx.sections = sections.open(ctx, idx)
+			}
+			b.index = idx
 		case errors.Is(err, errSparseHeader):
 			if err := os.Remove(name); err != nil {
 				return nil, err
@@ -138,11 +153,24 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 	for i, meta := range files {
 		b := opened[i]
 		if b.index == nil {
-			h, err := cache.build(ctx, indexes[i], ids[i])
+			h, err := cache.build(ctx, indexes[i], ids[i], sections)
 			if err != nil {
 				return nil, fmt.Errorf("block %s: %w", meta.id, err)
 			}
-			b.index = &sparseIndex{object: indexes[i], mappedHeader: h}
+			idx := &sparseIndex{object: indexes[i], mappedHeader: h}
+			if sections != nil {
+				idx.sections = sections.open(ctx, idx)
+			}
+			b.index = idx
+		} else if sections != nil {
+			idx := b.index.(*sparseIndex)
+			if idx.sections == nil && sections.fits(idx.mappedHeader) {
+				// A sparse header already verified for this ETag remains
+				// usable if the optional rebuild cannot complete.
+				if _, err := buildSparseHeader(ctx, idx.object, cfg.HeaderCacheBytes, sections); err == nil {
+					idx.sections = sections.open(ctx, idx)
+				}
+			}
 		}
 		for _, name := range meta.segments {
 			obj, err := openRemoteObject(ctx, bucket, path.Join(meta.id, "chunks", name), pages)
