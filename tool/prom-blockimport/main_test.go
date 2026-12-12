@@ -133,7 +133,6 @@ func TestRunVerifyErrors(t *testing.T) {
 		{"zero batch cap", []string{"import", "-tenant", "example", "-root", "store", "-part-bytes", "0", dir}, 2, "Usage:"},
 		{"images require batch import", []string{"import", "-tenant", "example", "-dest", "part", "-prepare-index-images", dir}, 2, "Usage:"},
 		{"sparse requires batch import", []string{"import", "-tenant", "example", "-dest", "part", "-build-sparse-index", dir}, 2, "Usage:"},
-		{"compact data requires batch import", []string{"import", "-tenant", "example", "-dest", "part", "-compact-source-data", dir}, 2, "Usage:"},
 		{"sparse inventory required", []string{"prepare-sparse-indexes"}, 2, "-inventory"},
 		{"verify receipt output required", []string{"verify-indexes", "-inventory", dir}, 2, "-receipt-dir"},
 		{"relative receipt output", []string{"verify-indexes", "-inventory", dir, "-receipt-dir", "receipts"}, 2, "must be absolute"},
@@ -156,10 +155,8 @@ func TestRunVerifyErrors(t *testing.T) {
 	}
 }
 
-func TestRunImportIndexOptions(t *testing.T) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		t.Skip("mmap serving is unavailable")
-	}
+func writeImportTestBlock(t *testing.T) string {
+	t.Helper()
 	id := ulid.ULID{15: 1}
 	dir := filepath.Join(t.TempDir(), id.String())
 	if err := os.Mkdir(dir, 0700); err != nil {
@@ -204,6 +201,90 @@ func TestRunImportIndexOptions(t *testing.T) {
 	if err := idx.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return dir
+}
+
+func TestRunImportSourceFormats(t *testing.T) {
+	dir := writeImportTestBlock(t)
+	var want []byte
+	for _, layout := range []struct {
+		version, flag string
+	}{
+		{version: "prom-part-local-source-v2"},
+		{version: "prom-part-local-source-v1", flag: "-compact-source-data=false"},
+	} {
+		for _, mode := range []string{"-root", "-dest"} {
+			t.Run(layout.version+"/"+mode[1:], func(t *testing.T) {
+				dest := t.TempDir()
+				if mode == "-dest" {
+					dest = filepath.Join(dest, "part")
+				}
+				args := []string{"import", "-tenant", "example", mode, dest}
+				if layout.flag != "" {
+					args = append(args, layout.flag)
+				}
+				var out, stderr bytes.Buffer
+				if code := run(t.Context(), append(args, dir), &out, &stderr); code != 0 || stderr.Len() != 0 {
+					t.Fatalf("import exit %d: %s", code, &stderr)
+				}
+				query := []string{"select", "-tenant", "example", "-start", "10", "-end", "10"}
+				part := dest
+				if mode == "-root" {
+					var report prompart.BatchImportReport
+					if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.Parts != 1 {
+						t.Fatalf("batch import = %+v, %v", report, err)
+					}
+					parts, err := filepath.Glob(filepath.Join(report.Inventory, "part-*"))
+					if err != nil || len(parts) != 1 {
+						t.Fatalf("parts = %v, %v", parts, err)
+					}
+					part = parts[0]
+					query = append(query, "-inventory", report.Inventory)
+					out.Reset()
+					retryArgs := []string{"import", "-tenant", "example", "-root", dest, dir}
+					if code := run(t.Context(), retryArgs, &out, &stderr); code != 0 || stderr.Len() != 0 {
+						t.Fatalf("retry without format exit %d: %s", code, &stderr)
+					}
+					var retry prompart.BatchImportReport
+					if err := json.Unmarshal(out.Bytes(), &retry); err != nil || retry.ReusedParts != 1 ||
+						retry.ManifestSHA256 != report.ManifestSHA256 {
+						t.Fatalf("batch retry = %+v, %v", retry, err)
+					}
+				} else {
+					var report prompart.ImportReport
+					if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.Samples != 1 {
+						t.Fatalf("single import = %+v, %v", report, err)
+					}
+					query = append(query, dest, report.Descriptor)
+				}
+				raw, err := os.ReadFile(filepath.Join(part, "descriptor.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var descriptor struct{ Version string }
+				if err := json.Unmarshal(raw, &descriptor); err != nil || descriptor.Version != layout.version {
+					t.Fatalf("descriptor version = %q, %v; want %q", descriptor.Version, err, layout.version)
+				}
+				out.Reset()
+				if code := run(t.Context(), query, &out, &stderr); code != 0 || stderr.Len() != 0 ||
+					!bytes.Contains(out.Bytes(), []byte("example_total")) {
+					t.Fatalf("select exit %d: %s (%s)", code, &stderr, &out)
+				}
+				if want == nil {
+					want = bytes.Clone(out.Bytes())
+				} else if !bytes.Equal(out.Bytes(), want) {
+					t.Fatalf("select = %s; want %s", &out, want)
+				}
+			})
+		}
+	}
+}
+
+func TestRunImportIndexOptions(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("mmap serving is unavailable")
+	}
+	dir := writeImportTestBlock(t)
 	for _, tc := range []struct {
 		name       string
 		flags      []string
@@ -247,7 +328,7 @@ func TestRunImportIndexOptions(t *testing.T) {
 					t.Fatalf("compact retry = %+v, %v", retry, err)
 				}
 				out.Reset()
-				if code := run(t.Context(), []string{"import", "-tenant", "example", "-root", root, dir}, &out, &stderr); code != 1 || !strings.Contains(stderr.String(), "different source or layout") {
+				if code := run(t.Context(), []string{"import", "-tenant", "example", "-root", root, "-compact-source-data=false", dir}, &out, &stderr); code != 1 || !strings.Contains(stderr.String(), "different source or layout") {
 					t.Fatalf("retry with different format: exit %d, %s", code, &stderr)
 				}
 			}

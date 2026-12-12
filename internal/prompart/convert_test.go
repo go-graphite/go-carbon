@@ -152,7 +152,7 @@ func testImportBlockReadback(t *testing.T, dir string) {
 	}
 	defer p.close()
 	wantSource := v2part.Provenance{Incarnation: v2part.PartID(testBlockID), Stream: "tsdb-block", MinOrder: 1, MaxOrder: 1, Seq: 1}
-	if p.desc.Version != localSourceVersion || p.desc.Group != "prometheus" || p.desc.Source != wantSource ||
+	if p.desc.Version != compactSourceVersion || p.desc.Group != "prometheus" || p.desc.Source != wantSource ||
 		p.desc.SourceBounds != (sourceBounds{MinTime: -10, MaxTime: 11}) ||
 		report.Part != hex.EncodeToString(p.desc.Part[:]) {
 		t.Fatalf("unexpected descriptor identity or provenance: %+v", p.desc)

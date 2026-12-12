@@ -40,13 +40,19 @@ fully deleted series, too.
 A successful command publishes one directory containing `data.part`,
 `index.bin`, and `descriptor.json`. The descriptor records the format, tenant,
 source block identity and bounds, sample coverage, and the length and SHA-256
-of each object. New parts use `prom-part-local-source-v1` and store one row per
-source series. The row key is the ordered label tuple. Each chunk carries its
-original reference, encoding, indexed bounds and SHA-256. The importer packs
-XOR chunks when it can reconstruct the exact source bytes in less space. It
-keeps the original payload for other chunks. Both files use checksummed
-Zstandard blocks. The local reader can also open `prom-part-local-native-v1`
-and `prom-part-local-float-v1` parts by descriptor version.
+of each object. Each row represents one source series and is keyed by its
+ordered label tuple. The importer packs XOR chunks when it can reconstruct
+the exact source bytes in less space. It keeps the original payload for other
+chunks. Both files use checksummed Zstandard blocks.
+
+New single-part and batch imports write `prom-part-local-source-v2` by default.
+This format stores each chunk's original reference, encoding, block-relative
+start and duration. Readback checks original chunk bytes against the source.
+The sealed object digest authenticates the data, and random reads verify
+the frames from that object. Use `-compact-source-data=false` to write the
+legacy `prom-part-local-source-v1` format for an older reader. The local reader
+opens both source formats as well as `prom-part-local-native-v1` and
+`prom-part-local-float-v1` by descriptor version.
 
 The importer builds and syncs files in a private sibling directory. It opens
 that seal with the expected descriptor digest and checks row keys, chunk
@@ -84,18 +90,13 @@ have verified. The receipt includes the inventory directory, manifest SHA-256,
 total and reused part counts, and verified
 series, samples, stale markers, source chunks and part bytes.
 
-Pass `-compact-source-data` to write `prom-part-local-source-v2` parts.
-They store each chunk start relative to the source block and its inclusive
-end as a duration from the start. Readback checks original chunk bytes
-against the source. The sealed object digest authenticates the data, and
-random access verifies the frames from that object. Use a reader that
-supports source v2 before mounting the compact inventory.
-
 To resume, run the same command against the same immutable source and root
-with the same tenant, caps and data format. The importer removes any interrupted
-staging directories, reads the already sealed ranges back against the source,
-and writes the missing ranges. The manifest is deterministic across interruption
-and worker scheduling.
+with the same tenant and caps. Omitting `-compact-source-data` preserves
+the format recorded in the existing inventory or interrupted checkpoint.
+An explicit format must match the saved format. The importer removes
+interrupted staging directories, reads the sealed ranges back against the
+source, and writes the missing ranges. The manifest is deterministic across
+interruption and worker scheduling.
 
 ## Select raw samples from sealed source parts
 

@@ -110,7 +110,7 @@ func TestS3FrameTableOpenAndSelectParity(t *testing.T) {
 func TestS3FrameTableCompactSource(t *testing.T) {
 	report, err := ImportBatch(t.Context(), BatchImportOptions{
 		Source: importFixture(t), Root: t.TempDir(), Tenant: testTenant,
-		BatchSeries: DefaultBatchSeries, PartBytes: DefaultPartBytes, CompactSourceData: true,
+		BatchSeries: DefaultBatchSeries, PartBytes: DefaultPartBytes, SourceDataFormat: SourceDataCompact,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -26,7 +26,7 @@ func TestInspectImportedBlock(t *testing.T) {
 		t.Fatalf("inspect: %+v %v", parts, err)
 	}
 	for i, p := range parts {
-		if p.Err != nil || p.Name != m.Parts[i].name() || p.Group != intakeGroup || p.Encoding != localSourceVersion || p.Source.Stream != importStream || p.ID == (v2part.PartID{}) || len(p.Files) != 3 {
+		if p.Err != nil || p.Name != m.Parts[i].name() || p.Group != intakeGroup || p.Encoding != compactSourceVersion || p.Source.Stream != importStream || p.ID == (v2part.PartID{}) || len(p.Files) != 3 {
 			t.Fatalf("invalid part: %+v", p)
 		}
 		for _, f := range p.Files {

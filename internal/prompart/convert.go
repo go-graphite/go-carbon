@@ -32,9 +32,39 @@ type ImportReport struct {
 	PartBytes            uint64    `json:"partBytes"`
 }
 
-// ImportBlock reads a closed TSDB block and publishes exactly one verified
-// part at dest. The caller must keep the source immutable until it returns.
-func ImportBlock(ctx context.Context, dir, tenant, dest string) (report ImportReport, err error) {
+// SourceDataFormat selects how a local imported part seals source chunks.
+type SourceDataFormat uint8
+
+const (
+	// SourceDataDefault writes compact data for new imports and preserves existing batches.
+	SourceDataDefault SourceDataFormat = iota
+	SourceDataCompact
+	SourceDataLegacy
+)
+
+func (f SourceDataFormat) partVersion() (string, error) {
+	switch f {
+	case SourceDataDefault, SourceDataCompact:
+		return compactSourceVersion, nil
+	case SourceDataLegacy:
+		return localSourceVersion, nil
+	default:
+		return "", fmt.Errorf("unknown source data format %d", f)
+	}
+}
+
+// ImportBlock reads a closed TSDB block and publishes one verified compact part.
+// The caller must keep the source immutable until it returns.
+func ImportBlock(ctx context.Context, dir, tenant, dest string) (ImportReport, error) {
+	return ImportBlockWithFormat(ctx, dir, tenant, dest, SourceDataDefault)
+}
+
+// ImportBlockWithFormat imports one verified part in the requested format.
+func ImportBlockWithFormat(ctx context.Context, dir, tenant, dest string, format SourceDataFormat) (report ImportReport, err error) {
+	version, err := format.partVersion()
+	if err != nil {
+		return report, err
+	}
 	if err := validateSourceTenant(tenant); err != nil {
 		return report, err
 	}
@@ -46,12 +76,12 @@ func ImportBlock(ctx context.Context, dir, tenant, dest string) (report ImportRe
 		return report, err
 	}
 	defer src.close()
-	return publishPart(ctx, dest, sourceDescriptor(tenant, id, bounds), src)
+	return publishPart(ctx, dest, sourceDescriptor(tenant, id, bounds, version), src)
 }
 
-func sourceDescriptor(tenant string, id ulid.ULID, bounds blockBounds) partDescriptor {
+func sourceDescriptor(tenant string, id ulid.ULID, bounds blockBounds, version string) partDescriptor {
 	return partDescriptor{
-		Version: localSourceVersion, TimeUnit: "ms", Tenant: tenant, Group: intakeGroup,
+		Version: version, TimeUnit: "ms", Tenant: tenant, Group: intakeGroup,
 		Source: v2part.Provenance{
 			Incarnation: v2part.PartID(id), Stream: importStream, MinOrder: 1, MaxOrder: 1, Seq: 1,
 		},
