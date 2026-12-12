@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/prom"
 )
 
@@ -21,6 +22,9 @@ func TestGroupedRangeInProcessMatchesBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	reader := openTestReader(t, local, ReaderOptions{BlocksCacheBytes: 1 << 20})
+	grouped := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 100,
+		Mode: prom.SelectWindow, EvalStart: 50, EvalEnd: 100, Step: 50, Range: 25, Func: "max_over_time",
+		Aggregate: prom.AggregateRequest{Op: prom.AggregateSum, Start: 50, End: 100, Step: 50}}
 	for _, tc := range []struct {
 		name        string
 		matchers    []prom.Matcher
@@ -30,9 +34,8 @@ func TestGroupedRangeInProcessMatchesBatch(t *testing.T) {
 		{name: "duplicate output labels", wantDecline: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := prom.SelectRequest{Tenant: testTenant, Matchers: tc.matchers, Start: 0, End: 100,
-				Mode: prom.SelectWindow, EvalStart: 50, EvalEnd: 100, Step: 50, Range: 25, Func: "max_over_time",
-				Aggregate: prom.AggregateRequest{Op: prom.AggregateSum, Start: 50, End: 100, Step: 50}}
+			req := grouped
+			req.Matchers = tc.matchers
 			rawReq := req
 			rawReq.Mode = 0
 			raw, err := reader.Select(t.Context(), rawReq)
@@ -54,5 +57,10 @@ func TestGroupedRangeInProcessMatchesBatch(t *testing.T) {
 				t.Fatalf("streamed rows %+v (%+v), want %+v (%+v)", rows, result, want, wantResult)
 			}
 		})
+	}
+	// Publications with disk caching disabled also need the ordinary path.
+	reader.blocks[0].manifestPin = v2part.Digest{1}
+	if _, _, handled, err := reader.SelectGroupedRangeInProcess(t.Context(), grouped); handled || err != nil {
+		t.Errorf("remote inventory was handled by the local path: handled=%t, err=%v", handled, err)
 	}
 }

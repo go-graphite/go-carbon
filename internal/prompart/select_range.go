@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -25,7 +26,7 @@ func (r *Reader) SelectGroupedRangeInProcess(ctx context.Context, req prom.Selec
 		return nil, nil, true, err
 	}
 	defer r.mu.RUnlock()
-	if r.workers.max > 1 || r.s3Cache != nil {
+	if r.workers.max > 1 {
 		return nil, nil, false, nil
 	}
 	var block *sealedBlock
@@ -37,7 +38,7 @@ func (r *Reader) SelectGroupedRangeInProcess(ctx context.Context, req prom.Selec
 			block = &blocks[i]
 		}
 	}
-	if block == nil {
+	if block == nil || block.manifestPin != (v2part.Digest{}) {
 		return nil, nil, false, nil
 	}
 
