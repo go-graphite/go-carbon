@@ -13,6 +13,7 @@ import (
 const (
 	selectBatchRows  = 512
 	selectBatchBytes = 1 << 20
+	selectPushPoints = 8 << 10
 )
 
 type selectBatchRow struct {
@@ -32,6 +33,8 @@ type selectBatch struct {
 	samples    []sample
 	floats     []points.Point
 	err        error
+	ready      chan bool
+	consumed   chan struct{}
 }
 
 // The caller walks postings once and drains decode batches in source order.
@@ -39,7 +42,14 @@ type selectBatch struct {
 // batch is slow. Draining and decoding share the reader's existing lane cap.
 func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lanes int, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	batches := make([]selectBatch, lanes)
+	pushed := plan.visitSamples != nil || plan.visitFloats != nil
+	// With pushed rows, the caller uses its lane to consume the ordered
+	// stream. It must not block producing a later batch itself.
+	slots := lanes
+	if pushed {
+		slots--
+	}
+	batches := make([]selectBatch, slots)
 	defer func() {
 		cancel()
 		for i := range batches {
@@ -51,32 +61,12 @@ func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lan
 	var submitted, drained int
 	builder := labels.NewScratchBuilder(16)
 	drain := func() error {
-		b := &batches[drained%lanes]
-		b.done.Wait()
+		b := &batches[drained%slots]
 		drained++
-		if plan.visitSamples != nil || plan.visitFloats != nil {
-			// Publish the successful prefix before a scan error. A caller
-			// that declines in that prefix wins over a later storage error.
-			var samples, floats int
-			for _, row := range b.rows {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if row.float {
-					plan.visitFloats(row.key, b.floats[floats:row.end])
-					floats = row.end
-				} else {
-					if !plan.visitSamples(row.key, b.samples[samples:row.end]) {
-						return errStopSelectRows
-					}
-					samples = row.end
-				}
-			}
-			clear(b.rows)
-			clear(b.samples)
-			b.rows, b.samples, b.floats = b.rows[:0], b.samples[:0], b.floats[:0]
-			return b.err
+		if pushed {
+			return b.drainPushed(ctx, plan)
 		}
+		b.done.Wait()
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -103,12 +93,12 @@ func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lan
 	var pendingBytes uint64
 	var orderedErr error
 	submit := func(part *sealedPart) error {
-		if submitted-drained == lanes {
+		if submitted-drained == slots {
 			if orderedErr = drain(); orderedErr != nil {
 				return orderedErr
 			}
 		}
-		b := &batches[submitted%lanes]
+		b := &batches[submitted%slots]
 		// Sparse readers may reuse the view struct after the callback. Its
 		// row storage and data files remain pinned for the whole Select.
 		b.part = *part
@@ -118,7 +108,13 @@ func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lan
 		scan := func() {
 			b.scan(ctx, plan, r.caches, accounting.limits, accounting.uniqueRows, accounting.maxChunkBytes)
 		}
-		if submitted%lanes == 0 {
+		if pushed {
+			if b.ready == nil {
+				b.ready = make(chan bool)
+				b.consumed = make(chan struct{})
+			}
+			b.done.Go(scan)
+		} else if submitted%slots == 0 {
 			scan()
 		} else {
 			b.done.Go(scan)
@@ -170,6 +166,16 @@ func (b *selectBatch) scan(ctx context.Context, plan selectPlan, caches *readCac
 	plan.rowBatch = b.input
 	if plan.visitSamples != nil {
 		plan.visitSamples = func(key labels.Labels, samples []sample) bool {
+			if len(b.samples)+len(b.floats)+len(samples) > selectPushPoints && len(b.rows) != 0 && !b.publish(ctx, false) {
+				return false
+			}
+			if len(samples) > selectPushPoints {
+				b.samples = samples
+				b.rows = append(b.rows, selectBatchRow{key: key, end: len(samples)})
+				ok := b.publish(ctx, false)
+				b.samples = nil
+				return ok
+			}
 			b.samples = append(b.samples, samples...)
 			b.rows = append(b.rows, selectBatchRow{key: key, end: len(b.samples)})
 			return true
@@ -177,9 +183,83 @@ func (b *selectBatch) scan(ctx context.Context, plan selectPlan, caches *readCac
 	}
 	if plan.visitFloats != nil {
 		plan.visitFloats = func(key labels.Labels, floats []points.Point) {
+			if len(b.samples)+len(b.floats)+len(floats) > selectPushPoints && len(b.rows) != 0 && !b.publish(ctx, false) {
+				return
+			}
+			if len(floats) > selectPushPoints {
+				b.floats = floats
+				b.rows = append(b.rows, selectBatchRow{key: key, end: len(floats), float: true})
+				b.publish(ctx, false)
+				b.floats = nil
+				return
+			}
 			b.floats = append(b.floats, floats...)
 			b.rows = append(b.rows, selectBatchRow{key: key, end: len(b.floats), float: true})
 		}
 	}
 	b.series, b.err = b.part.selectRows(ctx, plan, caches, &b.accounting, &b.builder, nil)
+	if b.ready != nil {
+		b.publish(ctx, true)
+	}
+}
+
+// Keep the worker's borrowed rows valid until the caller has consumed them.
+// A worker fills a small slab ahead of the ordered evaluator and pauses when
+// it reaches that bound. Oversized rows borrow their existing decode scratch.
+func (b *selectBatch) publish(ctx context.Context, final bool) bool {
+	select {
+	case b.ready <- final:
+	case <-ctx.Done():
+		return false
+	}
+	<-b.consumed
+	clear(b.rows)
+	if len(b.samples) <= selectPushPoints {
+		clear(b.samples)
+	}
+	b.rows, b.samples, b.floats = b.rows[:0], b.samples[:0], b.floats[:0]
+	return true
+}
+
+func (b *selectBatch) drainPushed(ctx context.Context, plan selectPlan) error {
+	for {
+		var final bool
+		select {
+		case final = <-b.ready:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		// A delivered buffer belongs to the caller until it acknowledges
+		// the handoff, including when evaluation declines or is canceled.
+		err := b.consumePushed(ctx, plan)
+		b.consumed <- struct{}{}
+		if err != nil {
+			return err
+		}
+		if final {
+			b.done.Wait()
+			return b.err
+		}
+	}
+}
+
+func (b *selectBatch) consumePushed(ctx context.Context, plan selectPlan) error {
+	// Publish the successful prefix before a scan error. A caller that
+	// declines in that prefix wins over a later storage error.
+	var samples, floats int
+	for _, row := range b.rows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if row.float {
+			plan.visitFloats(row.key, b.floats[floats:row.end])
+			floats = row.end
+		} else {
+			if !plan.visitSamples(row.key, b.samples[samples:row.end]) {
+				return errStopSelectRows
+			}
+			samples = row.end
+		}
+	}
+	return nil
 }

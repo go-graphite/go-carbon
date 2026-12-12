@@ -22,7 +22,7 @@ func TestLocalSelectBatchesMatchSerial(t *testing.T) {
 	previous := runtime.GOMAXPROCS(4)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 
-	const publishedRows = 1550
+	const publishedRows, samplesPerRow = 1550, 20
 	series := make([]testSeries, 0, publishedRows)
 	values := []float64{1e20, 1, -1e20, math.Copysign(0, -1)}
 	for i := range publishedRows {
@@ -30,9 +30,13 @@ func TestLocalSelectBatchesMatchSerial(t *testing.T) {
 		if i%13 == 0 {
 			value = 0x7ff8000000000032
 		}
+		points := make([]pointBits, samplesPerRow)
+		for j := range points {
+			points[j] = pointBits{int64(j * 5), value}
+		}
 		series = append(series, testSeries{
 			labels: []promwire.Label{{Name: promwire.NameLabel, Value: "metric"}, {Name: "row", Value: fmt.Sprintf("%04d", i)}},
-			chunks: []chunks.Meta{floatChunk(t, chunkenc.NewXORChunk(), pointBits{20, value}, pointBits{50, value}, pointBits{80, value})},
+			chunks: []chunks.Meta{floatChunk(t, chunkenc.NewXORChunk(), points...)},
 		})
 	}
 	root := t.TempDir()
@@ -83,13 +87,13 @@ func TestLocalSelectBatchesMatchSerial(t *testing.T) {
 	}
 
 	t.Run("accepted", func(t *testing.T) {
-		check(t, promwire.QueryLimits{MaxFetchedSeries: publishedRows, MaxFetchedChunks: publishedRows, MaxSamples: 3 * publishedRows}, 1<<24, "")
+		check(t, promwire.QueryLimits{MaxFetchedSeries: publishedRows, MaxFetchedChunks: publishedRows, MaxSamples: samplesPerRow * publishedRows}, 1<<24, "")
 	})
 	t.Run("mid-batch", func(t *testing.T) {
 		n := int64(selectBatchRows + 17)
-		check(t, promwire.QueryLimits{MaxFetchedSeries: n, MaxFetchedChunks: n, MaxSamples: 3 * n}, 0, promwire.FetchedSeriesLimit)
-		check(t, promwire.QueryLimits{MaxFetchedChunks: n, MaxSamples: 3 * n}, 0, promwire.FetchedChunksLimit)
-		check(t, promwire.QueryLimits{MaxSamples: 3*n + 1}, 0, promwire.FetchedSamplesLimit)
+		check(t, promwire.QueryLimits{MaxFetchedSeries: n, MaxFetchedChunks: n, MaxSamples: samplesPerRow * n}, 0, promwire.FetchedSeriesLimit)
+		check(t, promwire.QueryLimits{MaxFetchedChunks: n, MaxSamples: samplesPerRow * n}, 0, promwire.FetchedChunksLimit)
+		check(t, promwire.QueryLimits{MaxSamples: samplesPerRow*n + 1}, 0, promwire.FetchedSamplesLimit)
 		_, total, err := read(t, 1, promwire.QueryLimits{}, 1<<24)
 		if err != nil || total <= 1 {
 			t.Fatalf("measure original chunk bytes: %d, %v", total, err)
@@ -167,6 +171,6 @@ func TestLocalSelectBatchesMatchSerial(t *testing.T) {
 		if wantErr == nil || fmt.Sprint(gotErr) != fmt.Sprint(wantErr) {
 			t.Fatalf("serial error %v, parallel error %v", wantErr, gotErr)
 		}
-		check(t, promwire.QueryLimits{MaxSamples: 3 * (selectBatchRows + 1)}, 0, promwire.FetchedSamplesLimit)
+		check(t, promwire.QueryLimits{MaxSamples: samplesPerRow * (selectBatchRows + 1)}, 0, promwire.FetchedSamplesLimit)
 	})
 }
