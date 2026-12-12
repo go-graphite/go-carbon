@@ -61,3 +61,25 @@ A native checkpoint contains the winning sample in each slot. This policy
 evaluates those samples as of the plan clock. Use a fresh part ID and
 destination when changing the policy. The receipt records the opted-in
 policy. Omitting `RollupPolicy` keeps the occupied-slot export above.
+
+## Assign stable dictionary IDs
+
+Pass `-dictionary ./names` to attach a durable ID map to the conversion receipt.
+The directory may be new or an existing dictionary. Give it an existing parent
+and keep it disjoint from the checkpoint and destination. Reuse this directory
+for subsequent selections and snapshots of the same allocation history.
+
+```sh
+./v2convert -checkpoint ./checkpoint -plan ./plan.json -dest ./sealed -dictionary ./names
+```
+
+Each `Dictionary` entry in `receipt.json` records the full name, virtual shard and
+local ID in the receipt's placement group. IDs start at zero per group and
+virtual shard. A replay reuses existing IDs even if the selection changes.
+A new dictionary starts a separate allocation history.
+
+The converter commits assignments before publishing output. A failed
+publication can leave reserved IDs in the dictionary, and retries reuse them.
+The dictionary has one exclusive directory owner. Sealed SSTs and descriptors
+retain the portable GCP3 name keys and values. With the flag omitted the
+receipt omits the `Dictionary` field.

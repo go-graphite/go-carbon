@@ -30,6 +30,7 @@ type Receipt struct {
 	Now              int64
 	RollupPolicy     string `json:",omitempty"`
 	Names            []string
+	Dictionary       []DictionaryEntry `json:",omitempty"`
 	Records          uint64
 	Files            []File
 }
@@ -39,6 +40,12 @@ type Receipt struct {
 // maxBytes caps materialized row storage, in addition to the snapshot reader's
 // cache and per-metric working storage.
 func Convert(ctx context.Context, checkpoint, destination string, plan Plan, maxBytes int64) (Receipt, error) {
+	return ConvertWithDictionary(ctx, checkpoint, destination, "", plan, maxBytes)
+}
+
+// ConvertWithDictionary also records the selected names' stable local IDs in
+// the receipt. An empty dictionary path selects the original name-only export.
+func ConvertWithDictionary(ctx context.Context, checkpoint, destination, dictionary string, plan Plan, maxBytes int64) (Receipt, error) {
 	if maxBytes <= 0 {
 		return Receipt{}, errors.New("positive materialized row byte limit required")
 	}
@@ -49,11 +56,24 @@ func Convert(ctx context.Context, checkpoint, destination string, plan Plan, max
 	if err != nil {
 		return Receipt{}, err
 	}
+	if dictionary != "" {
+		dictionary, err = dictionaryPath(dictionary, checkpoint, destination)
+		if err != nil {
+			return Receipt{}, err
+		}
+	}
 	m := materializer{plan: plan, remaining: maxBytes, parts: make(map[v2part.Scope]*partRows)}
 	if err := m.readCheckpoint(ctx, checkpoint); err != nil {
 		return Receipt{}, err
 	}
-	return m.publish(ctx, destination)
+	var ids []DictionaryEntry
+	if dictionary != "" {
+		ids, err = m.assignDictionary(ctx, dictionary)
+		if err != nil {
+			return Receipt{}, err
+		}
+	}
+	return m.publish(ctx, destination, ids)
 }
 
 func conversionPaths(source, dest string) (string, string, error) {
@@ -152,13 +172,13 @@ func (m *materializer) readCheckpoint(ctx context.Context, dir string) (err erro
 	return err
 }
 
-func (m *materializer) publish(ctx context.Context, destination string) (receipt Receipt, err error) {
+func (m *materializer) publish(ctx context.Context, destination string, ids []DictionaryEntry) (receipt Receipt, err error) {
 	digest, err := checkpointDigest(m.plan.Files)
 	if err != nil {
 		return receipt, err
 	}
 	provenance := v2part.Provenance{Incarnation: m.plan.Incarnation, Stream: m.plan.Stream, MinOrder: m.plan.Order, MaxOrder: m.plan.Order}
-	receipt = Receipt{Version: 1, Group: m.plan.Group, Part: m.plan.Part, Source: provenance, Now: m.plan.Now, RollupPolicy: m.plan.RollupPolicy, Names: m.plan.Names}
+	receipt = Receipt{Version: 1, Group: m.plan.Group, Part: m.plan.Part, Source: provenance, Now: m.plan.Now, RollupPolicy: m.plan.RollupPolicy, Names: m.plan.Names, Dictionary: ids}
 	receipt.CheckpointSHA256 = hex.EncodeToString(digest[:])
 	for _, f := range m.plan.Files {
 		receipt.CheckpointBytes += f.Bytes
