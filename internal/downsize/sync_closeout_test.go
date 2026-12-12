@@ -890,3 +890,35 @@ func TestFrozenDonorCloseoutPersistedParentBinding(t *testing.T) {
 		t.Fatalf("want altered saved data_scope_key refused, got %v", err)
 	}
 }
+
+func TestFrozenDonorCloseoutDonorStampsReadLongJournalRows(t *testing.T) {
+	dir := t.TempDir()
+	stampA, stampB := syncProof{1}, syncProof{2}
+	verified := func(round int, name string, stamp syncProof) string {
+		row, err := json.Marshal(syncRow{Kind: "verified", Round: round, LegacyDonorProofs: map[string]string{name: fmt.Sprintf("%x", stamp)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(row)
+	}
+	// A verified_holes row longer than the reader buffer.
+	long := `{"invalidation_reason":"verified_holes","selected":["` + strings.Repeat("a", 3<<20) + `"]}`
+	journal := `{"kind":"header"}` + "\n" + long + "\n" + verified(2, "metric.a", stampA) + "\n" +
+		verified(9, "metric.late", stampA) + "\n" + verified(3, "metric.b", stampB) // no final newline
+	if err := os.WriteFile(filepath.Join(dir, "sync.jsonl"), []byte(journal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stamps, err := loadCloseoutDonorStamps(t.Context(), dir, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stamps.close()
+	for name, stamp := range map[string]syncProof{"metric.a": stampA, "metric.b": stampB, "metric.late": stampB} {
+		if err := stamps.check(name, stamp); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if err := stamps.check("metric.a", stampB); !errors.Is(err, ErrSyncNotReady) {
+		t.Fatalf("changed donor stamp accepted: %v", err)
+	}
+}

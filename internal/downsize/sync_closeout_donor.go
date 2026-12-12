@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -36,37 +37,46 @@ func loadCloseoutDonorStamps(ctx context.Context, parent string, round int) (_ *
 			stamps.close()
 		}
 	}()
-	scan := bufio.NewScanner(file)
-	scan.Buffer(make([]byte, 1<<20), 64<<20)
-	for scan.Scan() {
+	// Journal rows have no length bound. A production parent held a
+	// 343 MB verified_holes invalidation row, past any fixed Scanner cap.
+	reader := bufio.NewReaderSize(file, 1<<20)
+	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !bytes.Contains(scan.Bytes(), []byte(`"legacy_donor_proofs"`)) {
-			continue
+		line, readErr := reader.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, readErr
 		}
-		var row syncRow
-		if err := json.Unmarshal(scan.Bytes(), &row); err != nil {
-			return nil, fmt.Errorf("read saved donor stamps: %w", err)
-		}
-		if row.Kind != "verified" || row.Round <= 0 || row.Round > round || len(row.LegacyDonorProofs) == 0 {
-			continue
-		}
-		if stamps.db == nil {
-			stamps.dir, err = os.MkdirTemp("", "storectl-closeout-donor-")
-			if err != nil {
-				return nil, err
-			}
-			stamps.db, err = pebble.Open(stamps.dir, &pebble.Options{DisableWAL: true})
-			if err != nil {
-				return nil, err
-			}
-		}
-		if err := stamps.add(row.LegacyDonorProofs); err != nil {
+		if err := stamps.load(line, round); err != nil {
 			return nil, err
 		}
+		if readErr != nil {
+			return stamps, nil
+		}
 	}
-	return stamps, scan.Err()
+}
+
+func (s *closeoutDonorStamps) load(line []byte, round int) (err error) {
+	if !bytes.Contains(line, []byte(`"legacy_donor_proofs"`)) {
+		return nil
+	}
+	var row syncRow
+	if err := json.Unmarshal(line, &row); err != nil {
+		return fmt.Errorf("read saved donor stamps: %w", err)
+	}
+	if row.Kind != "verified" || row.Round <= 0 || row.Round > round || len(row.LegacyDonorProofs) == 0 {
+		return nil
+	}
+	if s.db == nil {
+		if s.dir, err = os.MkdirTemp("", "storectl-closeout-donor-"); err != nil {
+			return err
+		}
+		if s.db, err = pebble.Open(s.dir, &pebble.Options{DisableWAL: true}); err != nil {
+			return err
+		}
+	}
+	return s.add(row.LegacyDonorProofs)
 }
 
 func (s *closeoutDonorStamps) add(saved map[string]string) error {
