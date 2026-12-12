@@ -1509,6 +1509,17 @@ block-profile-rate = 0
 #bar = "baz"
 
 # Default logger
+# Optional sealed Prometheus reader settings. See tool/prom-blockimport/README.md
+# for a complete read-only configuration. Cache layout is set when the reader opens.
+# [v2]
+# prom-select-workers = 0
+# 0 or 1 keeps one LRU per local cache. 2–16 requests sharding, capped
+# by each cache's budget at 2 MiB per shard. S3 uses one LRU per cache.
+# For high concurrency, 16 shards was tested with four Select workers and
+# frontend admission capped at 8 active evaluations and 48 queued requests.
+# Without frontend admission, sharding increased tail latency.
+# prom-cache-shards = 0
+
 [[logging]]
 # logger name
 # available loggers:

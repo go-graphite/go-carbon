@@ -254,6 +254,7 @@ The read-only server accepts these optional settings in its existing `[v2]` sect
 
 ```toml
 prom-select-workers = 4
+prom-cache-shards = 0
 prom-row-read-bytes = 131072
 prom-label-resident-bytes = 134217728
 ```
@@ -266,6 +267,18 @@ prom-label-resident-bytes = 134217728
   ordered prefix, so a limit or error keeps its serial position. Long pushed
   ranges (six hours or more, or a whole source block), cross-block series
   deduplication and S3 scans keep their existing paths.
+- `prom-cache-shards` controls the local postings and decoded-frame caches.
+  The default `0` and explicit `1` use one LRU per cache. Counts from `2`
+  through `16` request independently evicting shards. Each cache's byte
+  budget limits it to one shard per 2 MiB, with smaller nonzero budgets
+  using one LRU. A zero byte budget disables that cache. S3 readers use
+  one full-budget LRU per cache regardless of this setting. Restart the
+  reader to change the layout.
+  For high query concurrency with frontend admission, the measured
+  configuration used `prom-cache-shards = 16`, `prom-select-workers = 4`,
+  32 MiB for each cache, and a frontend cap of 8 active evaluations and
+  48 queued requests. Sharding increased tail latency without frontend
+  admission.
 - `prom-row-read-bytes` caps how many bytes of mapped run records each part
   may inspect for cold pages per scan. On Linux, consecutive cold pages can
   be warmed with a positional read through the verified image descriptor.

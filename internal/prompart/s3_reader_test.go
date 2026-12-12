@@ -95,11 +95,20 @@ func TestS3InventorySelectMatchesLocal(t *testing.T) {
 	fixture := publishS3Fixture(t, testS3Shard, inventory)
 	cfg := fixture.endpoint(t, nil)
 	local := openTestReader(t, inventory, ReaderOptions{})
-	remote, err := OpenS3Reader(t.Context(), cfg, ReaderOptions{PostingsCacheBytes: 32 << 10, BlocksCacheBytes: 1 << 20})
+	const cacheBudget = 32 << 20
+	remote, err := OpenS3Reader(t.Context(), cfg, ReaderOptions{
+		PostingsCacheBytes: cacheBudget,
+		BlocksCacheBytes:   cacheBudget,
+		CacheShards:        maxLocalReadCacheShards,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = remote.Close() })
+	if caches := remote.caches; caches.local != nil || caches.postings.budget != cacheBudget ||
+		caches.blocks.budget != cacheBudget || remote.indexCache.sparsePostings != &caches.postings {
+		t.Fatal("S3 must retain full-budget postings and frame caches")
+	}
 	if local.CacheVersion(testTenant, 0) == "" || remote.CacheVersion(testTenant, 0) == "" {
 		t.Fatal("both verified snapshots should have cache versions")
 	}

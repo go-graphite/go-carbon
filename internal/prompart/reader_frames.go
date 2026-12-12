@@ -92,18 +92,19 @@ func scanDataFrames(ctx context.Context, src io.Reader, d partDescriptor, observ
 // partFrameCursor is per select, so concurrent selects have independent
 // offsets and decoder scratch even while sharing the same file descriptor.
 type partFrameCursor struct {
-	ctx        context.Context
-	part       *sealedPart
-	cache      *decodedFrameCache
-	reader     *partFrameReader
-	section    io.SectionReader
-	remote     bytes.Reader
-	stored     []byte
-	raw        []byte
-	offset     uint64
-	frame      uint64
-	s3Reads    s3QueryBudget
-	prefetched map[uint64]s3FrameResult
+	ctx         context.Context
+	part        *sealedPart
+	cache       *decodedFrameCache
+	frameShards *localReadCacheShards
+	reader      *partFrameReader
+	section     io.SectionReader
+	remote      bytes.Reader
+	stored      []byte
+	raw         []byte
+	offset      uint64
+	frame       uint64
+	s3Reads     s3QueryBudget
+	prefetched  map[uint64]s3FrameResult
 }
 
 func (c *partFrameCursor) seek(offset uint64) error {
@@ -193,6 +194,9 @@ func (c *partFrameCursor) loadFrame(frame uint64) error {
 	}
 	cache := c.cache
 	key := blockKey{c.part.desc.Files[0].SHA256, frame}
+	if c.frameShards != nil {
+		cache = c.frameShards.blocksFor(key)
+	}
 	size := min(c.part.desc.DataRawBytes-frame*dataBlockSize, dataBlockSize)
 	if c.part.frameDigests != nil && cache != nil && cache.fits(int64(size)) {
 		raw, err := cache.verified(c.ctx, key, func() ([]byte, error) {

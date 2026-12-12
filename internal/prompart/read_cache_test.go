@@ -6,17 +6,21 @@ import (
 	"crypto/sha256"
 	"errors"
 	"slices"
+	"strconv"
 	"testing"
 	"testing/synctest"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/oklog/ulid/v2"
+	"github.com/prometheus/prometheus/model/labels"
 )
 
 func TestVerifiedFrameCacheSharesMiss(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cache := decodedFrameCache{byteCache: byteCache[blockKey, []byte]{budget: cacheEntryOverhead + dataBlockSize}}
 		key := blockKey{frame: 1}
+		caches := newReader(ReaderOptions{BlocksCacheBytes: 32 << 20}).caches
+		caches.shardLocal(maxLocalReadCacheShards)
+		cache := caches.local.blocksFor(key)
 		want := make([]byte, dataBlockSize)
 		release := make(chan struct{})
 		var reads int
@@ -51,8 +55,8 @@ func TestVerifiedFrameCacheSharesMiss(t *testing.T) {
 			t.Errorf("decoded the same frame %d times, want 1", reads)
 		}
 		stats := cache.snapshot()
-		if stats.bytes != cache.budget || stats.hits != 1 {
-			t.Errorf("cache stats after warm read = %+v, want %d bytes and one hit", stats, cache.budget)
+		if stats.bytes != cacheEntryOverhead+dataBlockSize || stats.hits != 1 {
+			t.Errorf("cache stats after warm read = %+v, want %d bytes and one hit", stats, cacheEntryOverhead+dataBlockSize)
 		}
 	})
 }
@@ -69,6 +73,107 @@ func openTestReader(t *testing.T, root string, options ReaderOptions) *Reader {
 		}
 	})
 	return r
+}
+
+func TestSingleReadCachesMatchMaster(t *testing.T) {
+	root, _ := importDiscoveryFixture(t)
+	const budget = 4 << 20
+	const charge = budget/2 - cacheEntryOverhead
+	raw := make([]byte, charge)
+	postingsKeyFor := func(n byte) postingsKey {
+		return postingsKey{matchers: [sha256.Size]byte{n}}
+	}
+
+	for _, shards := range []int{0, 1} {
+		t.Run(strconv.Itoa(shards), func(t *testing.T) {
+			reader := openTestReader(t, root, ReaderOptions{
+				PostingsCacheBytes: budget,
+				BlocksCacheBytes:   budget,
+				CacheShards:        shards,
+			})
+			caches := reader.caches
+			if caches.local != nil {
+				t.Fatal("expected the single-LRU path")
+			}
+			// Master used one byte cache and one verified-frame cache over
+			// the entire budget, with no key routing.
+			postings := byteCache[postingsKey, postingsResult]{budget: budget}
+			frames := decodedFrameCache{byteCache: byteCache[blockKey, []byte]{budget: budget}}
+			for i, step := range []struct {
+				key    byte
+				insert bool
+				hit    bool
+				bytes  int64
+			}{
+				{1, true, false, budget / 2},
+				{2, true, false, budget},
+				{1, false, true, budget}, // Promote 1 so the next insert evicts 2.
+				{3, true, false, budget},
+				{2, false, false, budget},
+				{1, false, true, budget},
+				{3, false, true, budget},
+			} {
+				pk, bk := postingsKeyFor(step.key), blockKey{frame: uint64(step.key)}
+				cache := caches.postingsFor(pk)
+				if step.insert {
+					result := postingsResult{ranges: []rowRange{{uint32(step.key), uint32(step.key) + 1}}}
+					postings.put(pk, result, charge)
+					cache.put(pk, result, charge)
+					load := func() ([]byte, error) { return raw, nil }
+					want, wantErr := frames.verified(t.Context(), bk, load)
+					got, err := caches.blocks.verified(t.Context(), bk, load)
+					if err != wantErr || !bytes.Equal(got, want) {
+						t.Fatalf("step %d: verified frame differs from master", i)
+					}
+				} else {
+					want, wantHit := postings.get(pk)
+					got, hit := cache.get(pk)
+					if hit != wantHit || hit != step.hit || !slices.Equal(got.ranges, want.ranges) {
+						t.Fatalf("step %d: postings = %v, hit %v, want %v, hit %v", i, got.ranges, hit, want.ranges, step.hit)
+					}
+					wantRaw, wantHit := frames.get(bk)
+					gotRaw, hit := caches.blocks.get(bk)
+					if hit != wantHit || hit != step.hit || !bytes.Equal(gotRaw, wantRaw) {
+						t.Fatalf("step %d: frame hit = %v, want %v", i, hit, step.hit)
+					}
+				}
+				if got, want := cache.snapshot(), postings.snapshot(); got != want || got.bytes != step.bytes {
+					t.Fatalf("step %d: postings stats = %+v, want %+v (%d bytes)", i, got, want, step.bytes)
+				}
+				if got, want := caches.blocks.snapshot(), frames.snapshot(); got != want || got.bytes != step.bytes {
+					t.Fatalf("step %d: frame stats = %+v, want %+v (%d bytes)", i, got, want, step.bytes)
+				}
+			}
+		})
+	}
+}
+
+func TestLocalReadCacheShardCounts(t *testing.T) {
+	root, _ := importDiscoveryFixture(t)
+	for _, tc := range []struct {
+		requested, postingsCount, blocksCount int
+		blocksBytes                           int64
+	}{
+		{2, 2, 2, 32 << 20},
+		{7, 7, 3, 6 << 20},
+		{16, 16, 0, (4 << 20) - 1},
+		{16, 16, 0, 0},
+	} {
+		const postingsBytes = (32 << 20) + 7
+		reader := openTestReader(t, root, ReaderOptions{
+			PostingsCacheBytes: postingsBytes,
+			BlocksCacheBytes:   tc.blocksBytes,
+			CacheShards:        tc.requested,
+		})
+		caches := reader.caches
+		if caches.local == nil || len(caches.local.postings) != tc.postingsCount || len(caches.local.blocks) != tc.blocksCount {
+			t.Fatalf("request for %d shards with %d block bytes: want %d postings and %d frame shards",
+				tc.requested, tc.blocksBytes, tc.postingsCount, tc.blocksCount)
+		}
+		if tc.blocksCount == 0 && caches.blocks.budget != tc.blocksBytes {
+			t.Fatalf("single frame cache budget = %d, want %d", caches.blocks.budget, tc.blocksBytes)
+		}
+	}
 }
 
 func TestSelectCacheEviction(t *testing.T) {
@@ -149,6 +254,156 @@ func TestSelectCacheEviction(t *testing.T) {
 	}
 	if got := cache.snapshot().bytes; got > options.PostingsCacheBytes {
 		t.Fatalf("postings cache stores %d bytes over budget %d", got, options.PostingsCacheBytes)
+	}
+}
+
+func TestShardedReadCacheSelectParity(t *testing.T) {
+	root, _ := importDiscoveryFixture(t)
+	budget := int64(32<<20 + 7)
+	options := ReaderOptions{PostingsCacheBytes: budget, BlocksCacheBytes: budget}
+	control := openTestReader(t, root, options)
+	options.CacheShards = maxLocalReadCacheShards
+	options.SelectWorkers = 4
+	candidate := openTestReader(t, root, options)
+
+	shards := candidate.caches.local.postings
+	var total int64
+	for i := range shards {
+		total += shards[i].budget
+	}
+	if len(shards) != maxLocalReadCacheShards || total != budget {
+		t.Fatalf("%d shards have %d bytes, want %d shards and %d bytes",
+			len(shards), total, maxLocalReadCacheShards, budget)
+	}
+
+	selectWire := func(t *testing.T, r *Reader, req prom.SelectRequest) []byte {
+		t.Helper()
+		rows, err := r.Select(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire bytes.Buffer
+		if err := prom.WriteSelectResponse(t.Context(), &wire, rows); err != nil {
+			t.Fatal(err)
+		}
+		return wire.Bytes()
+	}
+
+	t.Run("concurrent", func(t *testing.T) {
+		for _, room := range []string{"east", "west", "east|west", ".*", "^$"} {
+			req := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 14, Matchers: []prom.Matcher{
+				{Name: prom.NameLabel, Type: "=", Value: "temperature"},
+				{Name: "room", Type: "=~", Value: room},
+			}}
+			want := selectWire(t, control, req)
+			t.Run(room, func(t *testing.T) {
+				t.Parallel()
+				for range 2 {
+					if got := selectWire(t, candidate, req); !bytes.Equal(got, want) {
+						t.Fatalf("cached response = %x, want %x", got, want)
+					}
+				}
+			})
+		}
+	})
+	var postings, frames cacheStats
+	for i := range candidate.caches.local.postings {
+		stats := candidate.caches.local.postings[i].snapshot()
+		postings.hits += stats.hits
+		postings.bytes += stats.bytes
+	}
+	for i := range candidate.caches.local.blocks {
+		stats := candidate.caches.local.blocks[i].snapshot()
+		frames.hits += stats.hits
+		frames.bytes += stats.bytes
+	}
+	for name, stats := range map[string]cacheStats{"postings": postings, "frames": frames} {
+		if stats.hits == 0 || stats.bytes > budget {
+			t.Fatalf("unexpected %s cache stats: %+v", name, stats)
+		}
+	}
+}
+
+func TestShardedFrameCacheByteBudget(t *testing.T) {
+	const budget = 32<<20 + 7
+	caches := newReader(ReaderOptions{BlocksCacheBytes: budget}).caches
+	caches.shardLocal(maxLocalReadCacheShards)
+	cache := caches.local
+	used := make(map[*decodedFrameCache]int)
+	first := make(map[*decodedFrameCache]blockKey)
+	raw := make([]byte, dataBlockSize)
+	for n := uint64(0); ; n++ {
+		if n == 32768 {
+			t.Fatal("could not exercise eviction on every shard")
+		}
+		key := blockKey{frame: n}
+		shard := cache.blocksFor(key)
+		if used[shard] == 0 {
+			first[shard] = key
+		}
+		used[shard]++
+		shard.put(key, raw, dataBlockSize)
+		if len(used) == maxLocalReadCacheShards {
+			full := true
+			for sh, count := range used {
+				if int64(count) <= sh.budget/(dataBlockSize+cacheEntryOverhead) {
+					full = false
+					break
+				}
+			}
+			if full {
+				break
+			}
+		}
+	}
+	const frameBytes = dataBlockSize + cacheEntryOverhead
+	var totalBudget int64
+	for i := range cache.blocks {
+		shard := &cache.blocks[i]
+		totalBudget += shard.budget
+		if _, ok := shard.get(first[shard]); ok {
+			t.Fatal("least recently used frame survived eviction")
+		}
+		if got, want := shard.snapshot().bytes, shard.budget/frameBytes*frameBytes; got != want {
+			t.Fatalf("shard %d stores %d bytes, want %d", i, got, want)
+		}
+	}
+	if totalBudget != budget {
+		t.Fatalf("total shard budget = %d, want %d", totalBudget, budget)
+	}
+}
+
+func TestOversizedPostingsKeepRowOrder(t *testing.T) {
+	builder := newQueryIndexBuilder()
+	for _, metric := range []string{"match", "skip", "match", "skip", "match"} {
+		if err := builder.add(labels.FromStrings(prom.NameLabel, metric)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	part := sealedPart{index: &builder.index, runs: make([]run, 5)}
+	plan := selectPlan{matchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, prom.NameLabel, "match")}}
+	caches := newReader(ReaderOptions{PostingsCacheBytes: cacheEntryOverhead + rowRangeBytes}).caches
+	caches.shardLocal(maxLocalReadCacheShards)
+	if caches.local != nil {
+		t.Fatal("a small postings budget should keep one LRU")
+	}
+	visit := func(caches *readCaches) []int {
+		var got []int
+		err := part.visitMatchingRows(t.Context(), plan, nil, caches, func(row int, _ run) error {
+			got = append(got, row)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	want := visit(nil)
+	if !slices.Equal(want, []int{0, 2, 4}) || !slices.Equal(visit(caches), want) || !slices.Equal(visit(caches), want) {
+		t.Fatalf("unexpected ordered fallback, control rows = %v", want)
+	}
+	if stats := caches.postings.snapshot(); stats.misses != 2 || stats.bytes != 0 {
+		t.Fatalf("oversized postings were cached: %+v", stats)
 	}
 }
 

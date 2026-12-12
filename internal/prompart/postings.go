@@ -111,7 +111,7 @@ func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, win
 	key := postingsKey{p.index, plan.postingsID}
 	var postings *byteCache[postingsKey, postingsResult]
 	if caches != nil && caches.postings.budget > 0 {
-		postings = &caches.postings
+		postings = caches.postingsFor(key)
 		if hits, ok := postings.get(key); ok {
 			if window != nil {
 				p.mapped.prefetchRowRecords(ctx, hits.ranges)
