@@ -341,3 +341,81 @@ func TestSourceChunkBoundsOutsideBlockRejected(t *testing.T) {
 	}
 	requireEmptyDir(t, parent)
 }
+
+func TestPackedSourceSelectMatchesOriginalAcrossFrames(t *testing.T) {
+	makeChunk := func(start int64, count int, ref chunks.ChunkRef) sourceChunk {
+		values := make([]pointBits, count)
+		for i := range values {
+			v := math.Float64bits(15.25)
+			switch i {
+			case 7:
+				v = 0x7ff8000000000042
+			case 129:
+				v = 0x7ff0000000000002 // Prometheus stale NaN.
+			case 130:
+				v = 1 << 63 // Negative zero.
+			}
+			values[i] = pointBits{start + int64(i)*1000, v}
+		}
+		meta := floatChunk(t, chunkenc.NewXORChunk(), values...)
+		meta.Ref = ref
+		return sourceChunk{Meta: meta}
+	}
+	original := sourceRun{ref: 8, chunks: []sourceChunk{makeChunk(5, 147, 90), makeChunk(200005, 75, 120)}}
+	window := sourceWindow{start: 2011, end: 220288}
+	for _, version := range []string{localSourceVersion, compactSourceVersion} {
+		t.Run(version, func(t *testing.T) {
+			desc := partDescriptor{Version: version, SourceBounds: sourceBounds{0, 300000}}
+			var writer sourceChunkWriter
+			encoded := writer.appendRun(nil, original, &desc)
+			var reader sourceChunkReader
+			var loaded sourceRun
+			plan := sourceChunkPlan{window: window}
+			if err := reader.readRunPlan(encoded, &desc, &loaded, false, &plan); err != nil {
+				t.Fatal(err)
+			}
+			if len(plan.chunks) != 2 {
+				t.Fatalf("got %d planned chunks, want two", len(plan.chunks))
+			}
+			var wantDecoder, gotDecoder sampleDecoder
+			// Exercise decoder parity independently of the writer's choice
+			// to keep XOR when packing would make the chunk larger.
+			for i, chunk := range original.chunks {
+				points, err := wantDecoder.decode(t.Context(), sourceRun{chunks: []sourceChunk{chunk}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				payload, err := appendSeriesRun(nil, points)
+				if err != nil {
+					t.Fatal(err)
+				}
+				plan.chunks[i].payload, plan.chunks[i].packedCount = payload, len(points)
+			}
+			want, err := wantDecoder.decode(t.Context(), original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := plan.decode(t.Context(), &reader, &gotDecoder, &loaded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.EqualFunc(got, want, func(a, b sample) bool {
+				return a.Timestamp == b.Timestamp && a.StartTimestamp == b.StartTimestamp &&
+					math.Float64bits(a.Value) == math.Float64bits(b.Value) && a.Histogram == nil && b.Histogram == nil
+			}) {
+				t.Fatalf("packed samples differ from original XOR: %d versus %d", len(got), len(want))
+			}
+			for i, chunk := range loaded.chunks {
+				before := original.chunks[i]
+				if chunk.Ref != before.Ref || chunk.MinTime != before.MinTime || chunk.MaxTime != before.MaxTime {
+					t.Fatalf("source chunk %d boundaries changed", i)
+				}
+			}
+			plan.chunks[1].payload = []byte{255, 1, 0}
+			if got, err := plan.decode(t.Context(), &reader, &gotDecoder, &loaded); got != nil ||
+				err == nil || err.Error() != "source chunk 120: unsupported sample frame kind" {
+				t.Fatalf("damaged continuation returned %d samples, %v", len(got), err)
+			}
+		})
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -253,12 +254,18 @@ func (c *partFrameCursor) readFrame(frame, size uint64, result s3FrameResult, pr
 		c.section = *io.NewSectionReader(c.part.data, begin, end-begin)
 	}
 	if c.reader == nil {
-		reader, err := newPartFrameReader(input)
-		if err != nil {
-			return nil, err
+		if c.part.s3Data == nil {
+			c.reader, _ = localFrameReaders.Get().(*partFrameReader)
 		}
-		c.reader = reader
+		if c.reader == nil {
+			reader, err := newPartFrameReader(input)
+			if err != nil {
+				return nil, err
+			}
+			c.reader = reader
+		}
 	}
+	c.reader.r = input
 	if c.part.frameDigests != nil {
 		c.reader.digest = &c.part.frameDigests[frame]
 	}
@@ -279,8 +286,19 @@ func (c *partFrameCursor) readFrame(frame, size uint64, result s3FrameResult, pr
 	return c.reader.raw, nil
 }
 
+// A cursor borrows the decoder and buffers until its last run is consumed.
+var localFrameReaders sync.Pool
+
 func (c *partFrameCursor) close() {
-	if c.reader != nil {
-		c.reader.dec.Close()
+	r := c.reader
+	if r == nil {
+		return
 	}
+	c.reader, c.raw = nil, nil
+	if c.part.s3Data != nil {
+		r.dec.Close()
+		return
+	}
+	r.r, r.digest = nil, nil
+	localFrameReaders.Put(r)
 }

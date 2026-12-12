@@ -12,6 +12,7 @@ import (
 	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/points"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
@@ -177,6 +178,11 @@ type sourceCursor struct {
 }
 
 func (c *sourceCursor) u() uint64 {
+	if len(c.b) != 0 && c.b[0] < 0x80 {
+		x := c.b[0]
+		c.b = c.b[1:]
+		return uint64(x)
+	}
 	x, n := binary.Uvarint(c.b)
 	c.advance(n)
 	return x
@@ -208,6 +214,7 @@ func (c *sourceCursor) take(n uint64) []byte {
 
 type sourceChunkReader struct {
 	points []sample
+	floats []points.Point
 }
 
 // readRunPlan validates every chunk header in source order. When a plan is
