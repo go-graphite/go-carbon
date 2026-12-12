@@ -18,11 +18,14 @@ import (
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
 
-const sourceDataMagic = "GCPS\x01"
+const (
+	sourceDataMagic        = "GCPS\x01"
+	compactSourceDataMagic = "GCPS\x02"
+)
 
 type sourceChunk struct {
 	chunks.Meta
-	digest v2part.Digest
+	digest []byte // Borrowed from a legacy run.
 }
 
 type sourceRun struct {
@@ -57,7 +60,7 @@ func (s sourceBlock) prepareSourceRun(ctx context.Context, series sourceSeries, 
 			return fmt.Errorf("unsupported TSDB iterable chunk %d", meta.Ref)
 		}
 		meta.Chunk = chunk
-		dst.chunks = append(dst.chunks, sourceChunk{Meta: meta, digest: sourceChunkDigest(chunk.Encoding(), chunk.Bytes())})
+		dst.chunks = append(dst.chunks, sourceChunk{Meta: meta})
 	}
 	return nil
 }
@@ -93,7 +96,8 @@ type sourceChunkWriter struct {
 // appendRun seals the prepared refs. A regular XOR chunk can use the native
 // scalar codec if its exact original payload can be reconstructed. All other
 // chunks keep their original bytes, including start times and histogram fields.
-func (w *sourceChunkWriter) appendRun(b []byte, r sourceRun) []byte {
+func (w *sourceChunkWriter) appendRun(b []byte, r sourceRun, desc *partDescriptor) []byte {
+	compact := desc.Version == compactSourceVersion
 	b = binary.AppendUvarint(b, uint64(r.ref))
 	b = binary.AppendUvarint(b, uint64(len(r.deleted)))
 	for _, iv := range r.deleted {
@@ -103,8 +107,13 @@ func (w *sourceChunkWriter) appendRun(b []byte, r sourceRun) []byte {
 	b = binary.AppendUvarint(b, uint64(len(r.chunks)))
 	for _, c := range r.chunks {
 		b = binary.AppendUvarint(b, uint64(c.Ref))
-		b = binary.AppendVarint(b, c.MinTime)
-		b = binary.AppendVarint(b, c.MaxTime)
+		if compact {
+			b = binary.AppendUvarint(b, uint64(c.MinTime)-uint64(desc.SourceBounds.MinTime))
+			b = binary.AppendUvarint(b, uint64(c.MaxTime)-uint64(c.MinTime))
+		} else {
+			b = binary.AppendVarint(b, c.MinTime)
+			b = binary.AppendVarint(b, c.MaxTime)
+		}
 		enc := byte(c.Chunk.Encoding())
 		payload := c.Chunk.Bytes()
 		if enc == byte(chunkenc.EncXOR) && w.packXOR(c) {
@@ -115,7 +124,10 @@ func (w *sourceChunkWriter) appendRun(b []byte, r sourceRun) []byte {
 			b = append(b, enc)
 		}
 		b = binary.AppendUvarint(b, uint64(len(payload)))
-		b = append(b, c.digest[:]...)
+		if !compact {
+			digest := sourceChunkDigest(c.Chunk.Encoding(), c.Chunk.Bytes())
+			b = append(b, digest[:]...)
+		}
 		b = append(b, payload...)
 	}
 	return b
@@ -198,19 +210,15 @@ type sourceChunkReader struct {
 	points []sample
 }
 
-func (r *sourceChunkReader) decodeRun(data []byte, bounds blockBounds, dst *sourceRun) error {
-	return r.readRun(data, bounds, dst, true)
-}
-
-// readRun can traverse chunk metadata without instantiating the chunk payloads.
-// The sealed reader has already verified the full files before pinning them.
-func (r *sourceChunkReader) readRun(data []byte, bounds blockBounds, dst *sourceRun, loadChunks bool) error {
-	return r.readRunPlan(data, bounds, dst, loadChunks, nil)
-}
-
 // readRunPlan validates every chunk header in source order. When a plan is
 // supplied it keeps references to overlapping payloads for later loading.
-func (r *sourceChunkReader) readRunPlan(data []byte, bounds blockBounds, dst *sourceRun, loadChunks bool, plan *sourceChunkPlan) error {
+func (r *sourceChunkReader) readRunPlan(data []byte, desc *partDescriptor, dst *sourceRun, loadChunks bool, plan *sourceChunkPlan) error {
+	bounds := desc.blockBounds()
+	compact := desc.Version == compactSourceVersion
+	digestSize := sha256.Size
+	if compact {
+		digestSize = 0
+	}
 	if plan != nil {
 		clear(plan.chunks)
 		plan.chunks = plan.chunks[:0]
@@ -232,11 +240,23 @@ func (r *sourceChunkReader) readRunPlan(data []byte, bounds blockBounds, dst *so
 	}
 
 	n = c.u()
-	if n == 0 || n > uint64(len(c.b))/(sha256.Size+7) {
+	if n == 0 || n > uint64(len(c.b))/uint64(digestSize+7) {
 		return errors.New("invalid source chunk count")
 	}
 	for range n {
-		meta := chunks.Meta{Ref: chunks.ChunkRef(c.u()), MinTime: c.i(), MaxTime: c.i()}
+		meta := chunks.Meta{Ref: chunks.ChunkRef(c.u())}
+		if compact {
+			start, width := c.u(), c.u()
+			span := uint64(bounds.max) - uint64(bounds.min)
+			// Check in unsigned space before reconstructing signed timestamps.
+			if start >= span || width >= span-start {
+				return fmt.Errorf("source chunk %d bounds outside block", meta.Ref)
+			}
+			meta.MinTime = int64(uint64(bounds.min) + start)
+			meta.MaxTime = int64(uint64(meta.MinTime) + width)
+		} else {
+			meta.MinTime, meta.MaxTime = c.i(), c.i()
+		}
 		rawEncoding := c.take(1)
 		if c.err != nil {
 			return c.err
@@ -251,7 +271,10 @@ func (r *sourceChunkReader) readRunPlan(data []byte, bounds blockBounds, dst *so
 			}
 		}
 		size := c.u()
-		sum := c.take(sha256.Size)
+		var sum []byte
+		if digestSize != 0 {
+			sum = c.take(uint64(digestSize))
+		}
 		payload := c.take(size)
 		if c.err != nil {
 			return c.err
@@ -267,13 +290,13 @@ func (r *sourceChunkReader) readRunPlan(data []byte, bounds blockBounds, dst *so
 				plan.chunks = append(plan.chunks, plannedSourceChunk{len(dst.chunks), encoding, int(count), payload})
 			}
 		} else if loadChunks {
-			chunk, err := r.readPayload(encoding, int(count), payload, v2part.Digest(sum))
+			chunk, err := r.readPayload(encoding, int(count), payload, sum)
 			if err != nil {
 				return fmt.Errorf("source chunk %d: %w", meta.Ref, err)
 			}
 			meta.Chunk = chunk
 		}
-		dst.chunks = append(dst.chunks, sourceChunk{Meta: meta, digest: v2part.Digest(sum)})
+		dst.chunks = append(dst.chunks, sourceChunk{Meta: meta, digest: sum})
 	}
 	if c.err != nil {
 		return c.err
@@ -284,9 +307,9 @@ func (r *sourceChunkReader) readRunPlan(data []byte, bounds blockBounds, dst *so
 	return nil
 }
 
-func (r *sourceChunkReader) readPayload(encoding chunkenc.Encoding, packedCount int, payload []byte, digest v2part.Digest) (chunkenc.Chunk, error) {
+func (r *sourceChunkReader) readPayload(encoding chunkenc.Encoding, packedCount int, payload []byte, digest []byte) (chunkenc.Chunk, error) {
 	if packedCount == 0 {
-		if sourceChunkDigest(encoding, payload) != digest {
+		if !matchesSourceDigest(encoding, payload, digest) {
 			return nil, errors.New("digest mismatch")
 		}
 		return chunkenc.FromData(encoding, payload)
@@ -303,16 +326,24 @@ func (r *sourceChunkReader) readPayload(encoding chunkenc.Encoding, packedCount 
 	if err != nil {
 		return nil, err
 	}
-	if sourceChunkDigest(encoding, chunk.Bytes()) != digest {
+	if !matchesSourceDigest(encoding, chunk.Bytes(), digest) {
 		return nil, errors.New("digest mismatch")
 	}
 	return chunk, nil
+}
+
+func matchesSourceDigest(encoding chunkenc.Encoding, payload, digest []byte) bool {
+	if digest == nil {
+		return true // Compact records are authenticated at frame granularity.
+	}
+	sum := sourceChunkDigest(encoding, payload)
+	return bytes.Equal(sum[:], digest)
 }
 
 func equalSourceRun(a, b sourceRun) bool {
 	return a.ref == b.ref && slices.Equal(a.deleted, b.deleted) &&
 		slices.EqualFunc(a.chunks, b.chunks, func(x, y sourceChunk) bool {
 			return x.Ref == y.Ref && x.MinTime == y.MinTime && x.MaxTime == y.MaxTime &&
-				x.Chunk.Encoding() == y.Chunk.Encoding() && x.digest == y.digest
+				x.Chunk.Encoding() == y.Chunk.Encoding() && bytes.Equal(x.Chunk.Bytes(), y.Chunk.Bytes())
 		})
 }

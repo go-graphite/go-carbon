@@ -8,14 +8,29 @@ import (
 	"errors"
 	"io"
 	"math"
-	"os"
 	"slices"
+
+	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 // The sealed stream's frame boundaries allow independent readers to seek
 // without mapping the data file or retaining decoded blocks.
-func verifyDataFrames(ctx context.Context, f *os.File, d partDescriptor) ([]int64, error) {
-	return scanDataFrames(ctx, io.NewSectionReader(f, 0, int64(d.Files[0].Bytes)), d, nil)
+func (p *sealedPart) verifyDataFrames(ctx context.Context) error {
+	var digests []v2part.Digest
+	var observe func([]byte) error
+	if p.desc.Version == compactSourceVersion {
+		observe = func(frame []byte) error {
+			digests = append(digests, sha256.Sum256(frame[8:]))
+			return nil
+		}
+	}
+	src := io.NewSectionReader(p.data, 0, int64(p.desc.Files[0].Bytes))
+	frames, err := scanDataFrames(ctx, src, p.desc, observe)
+	if err != nil {
+		return err
+	}
+	p.frames, p.frameDigests = frames, digests
+	return nil
 }
 
 func scanDataFrames(ctx context.Context, src io.Reader, d partDescriptor, observe func([]byte) error) ([]int64, error) {
@@ -214,6 +229,9 @@ func (c *partFrameCursor) loadFrame(frame uint64) error {
 			return err
 		}
 		c.reader = reader
+	}
+	if c.part.frameDigests != nil {
+		c.reader.digest = &c.part.frameDigests[frame]
 	}
 	if err := c.reader.nextFrame(); err != nil {
 		return err

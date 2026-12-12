@@ -74,6 +74,7 @@ func (s *sparsePart) fullIndex(ctx context.Context, source *sealedPart) (*sealed
 			return nil, errors.Join(err, full.mapped.close())
 		}
 		full.data, full.s3Data, full.frames = source.data, source.s3Data, source.frames
+		full.frameDigests = source.frameDigests
 		s.full = &full
 	}
 	return s.full, ctx.Err()
@@ -116,7 +117,7 @@ func (p *sealedPart) visitSparseViews(ctx context.Context, metric *labels.Matche
 	}
 
 	filter := plan.fastRows || s.remote != nil
-	empty := sealedPart{desc: p.desc, data: p.data, s3Data: p.s3Data, frames: p.frames, matched: filter}
+	empty := sealedPart{desc: p.desc, data: p.data, s3Data: p.s3Data, frames: p.frames, frameDigests: p.frameDigests, matched: filter}
 	view := empty
 	spans := s.directory.spans(metric)
 	if s.remote == nil {

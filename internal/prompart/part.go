@@ -57,7 +57,7 @@ type partBuilder struct {
 }
 
 func (b *partBuilder) prepareSourceRow(labels []prom.Label, src sourceRun) error {
-	b.dataRow = b.sourceWriter.appendRun(b.dataRow[:0], src)
+	b.dataRow = b.sourceWriter.appendRun(b.dataRow[:0], src, &b.desc)
 	r := run{b.desc.DataRawBytes, uint64(len(b.dataRow)), src.chunks[0].MinTime, src.chunks[len(src.chunks)-1].MaxTime}
 	b.row = appendSourceRowKey(b.row[:0], labels)
 	if len(b.row) > v2part.MaxNameBytes {

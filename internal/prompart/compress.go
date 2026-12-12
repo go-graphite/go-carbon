@@ -1,10 +1,12 @@
 package prompart
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"io"
 
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -78,6 +80,7 @@ type partFrameReader struct {
 	at       int
 	onFrame  func(header, payload []byte, rawSize uint32) error
 	header   [8]byte
+	digest   *v2part.Digest
 }
 
 func newPartFrameReader(r io.Reader) (*partFrameReader, error) {
@@ -121,6 +124,9 @@ func (r *partFrameReader) nextFrame() error {
 	}
 	if _, err := io.ReadFull(r.r, r.buf[:n]); err != nil {
 		return io.ErrUnexpectedEOF
+	}
+	if r.digest != nil && sha256.Sum256(r.buf[:n]) != *r.digest {
+		return errors.New("sealed data frame digest mismatch")
 	}
 	var frame zstd.Header
 	if err := frame.Decode(r.buf[:n]); err != nil || frame.Skippable || !frame.HasCheckSum {

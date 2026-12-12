@@ -50,9 +50,9 @@ and `prom-part-local-float-v1` parts by descriptor version.
 
 The importer builds and syncs files in a private sibling directory. It opens
 that seal with the expected descriptor digest and checks row keys, chunk
-references, bounds, digests and surviving samples against another pass over
-the source. It then renames the
-complete directory into place and syncs the parent. Failures before rename
+references, bounds, exact original chunk bytes and surviving samples against
+another pass over the source. It then renames the complete directory into place
+and syncs the parent. Failures before rename
 remove the temporary directory. If the process is forcibly terminated before
 rename, a hidden `.prom-part-*` directory can be removed once the importer has
 exited. If the parent sync fails after rename, the diagnostic identifies the
@@ -84,10 +84,17 @@ have verified. The receipt includes the inventory directory, manifest SHA-256,
 total and reused part counts, and verified
 series, samples, stale markers, source chunks and part bytes.
 
+Pass `-compact-source-data` to write `prom-part-local-source-v2` parts.
+They store each chunk start relative to the source block and its inclusive
+end as a duration from the start. Readback checks original chunk bytes
+against the source. The sealed object digest authenticates the data, and
+random access verifies the frames from that object. Use a reader that
+supports source v2 before mounting the compact inventory.
+
 To resume, run the same command against the same immutable source and root
-with the same tenant and caps. The importer removes any interrupted staging
-directories, reads the already sealed ranges back against the source, and
-writes the missing ranges. The manifest is deterministic across interruption
+with the same tenant, caps and data format. The importer removes any interrupted
+staging directories, reads the already sealed ranges back against the source,
+and writes the missing ranges. The manifest is deterministic across interruption
 and worker scheduling.
 
 ## Select raw samples from sealed source parts

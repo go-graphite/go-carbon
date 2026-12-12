@@ -186,7 +186,7 @@ func verifyPart(ctx context.Context, p *partReader, src sourceBlock) (counts sam
 		if err != nil {
 			return err
 		}
-		sourceFormat := p.desc.Version == localSourceVersion
+		sourceFormat := p.desc.isSource()
 		if sourceFormat && len(s.chunks) == 0 || !sourceFormat && len(want) == 0 {
 			return nil
 		}

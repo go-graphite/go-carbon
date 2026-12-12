@@ -43,16 +43,17 @@ type sealedBlock struct {
 }
 
 type sealedPart struct {
-	desc    partDescriptor
-	runs    []run
-	keys    []labels.Labels // Used by the scan when caches are disabled.
-	index   partQueryIndex
-	mapped  *mappedIndex
-	sparse  *sparsePart
-	data    *os.File
-	s3Data  *s3PartData
-	matched bool    // Sparse rows already passed the complete matcher set.
-	frames  []int64 // Stored offset of each fixed-size raw data frame.
+	desc         partDescriptor
+	runs         []run
+	keys         []labels.Labels // Used by the scan when caches are disabled.
+	index        partQueryIndex
+	mapped       *mappedIndex
+	sparse       *sparsePart
+	data         *os.File
+	s3Data       *s3PartData
+	matched      bool            // Sparse rows already passed the complete matcher set.
+	frames       []int64         // Stored offset of each fixed-size raw data frame.
+	frameDigests []v2part.Digest // Authenticated compressed payloads for compact local parts.
 }
 
 // ReaderOptions sets the memory budgets for the sealed reader's two LRUs.
@@ -279,8 +280,7 @@ func openSealedPart(ctx context.Context, root *os.Root, m importedInventory, ent
 			return out, err
 		}
 	}
-	out.frames, err = verifyDataFrames(ctx, out.data, out.desc)
-	if err != nil {
+	if err := out.verifyDataFrames(ctx); err != nil {
 		return out, err
 	}
 	if err := ctx.Err(); err != nil {

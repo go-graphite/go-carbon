@@ -136,7 +136,7 @@ func readSealedSourceRun(data *partFrameCursor, row run, buf *bytes.Buffer, sour
 }
 
 func decodeSealedSourceRun(payload []byte, part *sealedPart, row run, source *sourceChunkReader, sealed *sourceRun, load bool, plan *sourceChunkPlan) error {
-	if err := source.readRunPlan(payload, part.desc.blockBounds(), sealed, load, plan); err != nil {
+	if err := source.readRunPlan(payload, &part.desc, sealed, load, plan); err != nil {
 		return err
 	}
 	if sealed.chunks[0].MinTime != row.MinMS || sealed.chunks[len(sealed.chunks)-1].MaxTime != row.MaxMS {
