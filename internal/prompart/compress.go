@@ -89,7 +89,7 @@ func newPartFrameReader(r io.Reader) (*partFrameReader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &partFrameReader{r: r, dec: dec, buf: make([]byte, maxStoredBlockSize), raw: make([]byte, 0, dataBlockSize)}, nil
+	return &partFrameReader{r: r, dec: dec, buf: make([]byte, maxStoredBlockSize)}, nil
 }
 
 func decodeFrameHeader(header []byte) (stored, raw uint32, err error) {
@@ -115,6 +115,9 @@ func (r *partFrameReader) Read(b []byte) (int, error) {
 }
 
 func (r *partFrameReader) nextFrame() error {
+	if r.raw == nil {
+		r.raw = make([]byte, 0, dataBlockSize)
+	}
 	raw, err := r.decodeFrame(r.raw[:0], 0)
 	if err != nil {
 		return err

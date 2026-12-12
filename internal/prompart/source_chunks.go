@@ -314,13 +314,9 @@ func (r *sourceChunkReader) readPayload(encoding chunkenc.Encoding, packedCount 
 		}
 		return chunkenc.FromData(encoding, payload)
 	}
-	points, err := decodeNativeRun(payload, packedCount, r.points[:0])
+	points, err := r.readPacked(payload, packedCount)
 	if err != nil {
 		return nil, err
-	}
-	r.points = points
-	if len(points) != packedCount {
-		return nil, errors.New("packed source chunk count mismatch")
 	}
 	chunk, err := sourceXOR(points)
 	if err != nil {
@@ -330,6 +326,18 @@ func (r *sourceChunkReader) readPayload(encoding chunkenc.Encoding, packedCount 
 		return nil, errors.New("digest mismatch")
 	}
 	return chunk, nil
+}
+
+func (r *sourceChunkReader) readPacked(payload []byte, count int) ([]sample, error) {
+	points, err := decodeNativeRun(payload, count, r.points[:0])
+	if err != nil {
+		return nil, err
+	}
+	r.points = points
+	if len(points) != count {
+		return nil, errors.New("packed source chunk count mismatch")
+	}
+	return points, nil
 }
 
 func matchesSourceDigest(encoding chunkenc.Encoding, payload, digest []byte) bool {

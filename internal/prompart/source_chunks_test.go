@@ -18,6 +18,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
 
 func importPinned(t *testing.T, source string) ImportedPart {
@@ -69,6 +70,30 @@ func TestSourceChunkPackedRoundTrip(t *testing.T) {
 			}
 			if !equalSourceRun(src, got) {
 				t.Fatal("packing changed the original chunk bytes or reference")
+			}
+			if version == compactSourceVersion {
+				withDeletion := src
+				withDeletion.deleted = tombstones.Intervals{{Mint: 3005, Maxt: 9005}}
+				encoded = writer.appendRun(encoded[:0], withDeletion, &desc)
+				var direct, original sampleDecoder
+				plan := sourceChunkPlan{window: sourceWindow{start: 1005, end: 100005}}
+				if err := reader.readRunPlan(encoded, &desc, &got, false, &plan); err != nil {
+					t.Fatal(err)
+				}
+				want, err := original.decode(t.Context(), withDeletion)
+				if err != nil {
+					t.Fatal(err)
+				}
+				points, err := plan.decodeCompact(t.Context(), &reader, &direct, &got)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.EqualFunc(points, want, func(a, b sample) bool {
+					return a.Timestamp == b.Timestamp && a.StartTimestamp == b.StartTimestamp &&
+						math.Float64bits(a.Value) == math.Float64bits(b.Value)
+				}) || len(got.chunks) != 1 || got.chunks[0].Ref != meta.Ref {
+					t.Fatal("direct compact decode changed source samples or chunk metadata")
+				}
 			}
 		})
 	}

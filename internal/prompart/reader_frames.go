@@ -19,6 +19,9 @@ func (p *sealedPart) verifyDataFrames(ctx context.Context) error {
 	var digests []v2part.Digest
 	var observe func([]byte) error
 	if p.desc.Version == compactSourceVersion {
+		// Cap the initial allocation before trusting the descriptor's sizes.
+		// Larger valid parts can still grow as the scan observes frames.
+		digests = make([]v2part.Digest, 0, min((p.desc.DataRawBytes-1)/dataBlockSize+1, 1<<15))
 		observe = func(frame []byte) error {
 			digests = append(digests, sha256.Sum256(frame[8:]))
 			return nil
