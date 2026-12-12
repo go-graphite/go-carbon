@@ -359,3 +359,81 @@ func TestRangeGroupsCompactIncreaseMatchesDense(t *testing.T) {
 		}
 	}
 }
+
+func TestRangeGroupsOverlayZeroRunsMatchesDense(t *testing.T) {
+	cases := []struct {
+		name  string
+		spans [][2]uint32
+		xor   bool
+		dense bool
+	}{
+		{name: "overlap", spans: [][2]uint32{{0, 100}, {30, 65}}, xor: true},
+		{name: "extends", spans: [][2]uint32{{20, 100}, {0, 80}}, xor: true},
+		{name: "disjoint", spans: [][2]uint32{{0, 30}, {45, 100}}},
+		{name: "fills gap", spans: [][2]uint32{{0, 30}, {45, 100}, {20, 55}}, xor: true},
+		{name: "dense fallback", spans: [][2]uint32{{0, 100}, {20, 30}, {50, 60}}, xor: true, dense: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := AggregateRequest{
+				Op: AggregateSum, Start: -20, End: 178, Step: 2, Lookback: 1,
+				Grouping: []string{"room"},
+			}
+			reference, err := NewAggregator(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reference.Release()
+			candidate, err := NewAggregator(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer candidate.Release()
+			dense := rangeGroups{agg: reference, builder: labels.NewScratchBuilder(2)}
+			compact := rangeGroups{agg: candidate, builder: labels.NewScratchBuilder(2), compact: true, compactIncrease: true}
+			for i, span := range tc.spans {
+				ls := labels.FromStrings("id", string(rune('a'+i)), "room", "shared")
+				samples := make([]SelectSample, span[1]-span[0])
+				for j := range samples {
+					samples[j].Timestamp = spec.Start + (int64(span[0])+int64(j))*spec.Step
+				}
+				source := uint32(i + 1)
+				if !dense.add(ls, samples, constantRangeSpan{}, source) ||
+					!compact.add(ls, nil, constantRangeSpan{start: span[0], end: span[1]}, source) {
+					t.Fatalf("declined contributor %d", i)
+				}
+			}
+			if got := candidate.groups[0].cells != nil; got != tc.dense || candidate.cells != reference.cells {
+				t.Fatalf("dense %t, want %t; charged %d, want %d", got, tc.dense, candidate.cells, reference.cells)
+			}
+			want, wantOK := dense.result(t.Context())
+			got, gotOK := compact.result(t.Context())
+			if !wantOK || !gotOK || len(want) != 1 || len(got) != 1 {
+				t.Fatalf("dense/compact result %d/%d ok %t/%t", len(want), len(got), wantOK, gotOK)
+			}
+			ref, row := want[0], got[0]
+			if !labels.Equal(ref.Labels, row.Labels) || !slices.Equal(ref.RangeOrder, row.RangeOrder) {
+				t.Fatalf("group or contributor order changed: want %v, got %v", ref.RangeOrder, row.RangeOrder)
+			}
+			if !tc.xor {
+				if len(row.XORChunks) != 0 || !slices.EqualFunc(ref.Samples, row.Samples, sameRangePoint) {
+					t.Fatal("dense result differs")
+				}
+				return
+			}
+			chunk := chunkenc.NewXORChunk()
+			app, err := chunk.Appender()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, point := range ref.Samples {
+				app.Append(0, point.Timestamp, point.Value)
+			}
+			size, n := binary.Uvarint(row.XORChunks)
+			if len(row.Samples) != 0 || n <= 0 || size != uint64(len(row.XORChunks)-n) ||
+				!bytes.Equal(row.XORChunks[n:], chunk.Bytes()) {
+				t.Fatal("compact result differs")
+			}
+		})
+	}
+}

@@ -79,3 +79,32 @@ func TestAggregateDemandGridAndDecline(t *testing.T) {
 		t.Fatalf("start timestamp: %v", err)
 	}
 }
+
+func TestAggregateReuseDenseCells(t *testing.T) {
+	ctx := t.Context()
+	req := AggregateRequest{Op: AggregateSum, Start: 0, End: 255, Step: 1, Lookback: 1}
+	ls := labels.FromStrings("__name__", "demo")
+	eval := func(sample SelectSample) []SelectSeries {
+		agg, err := NewAggregator(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer agg.Release()
+		if err := agg.Add(ctx, ls, []SelectSample{sample}); err != nil {
+			t.Fatal(err)
+		}
+		rows, _, err := agg.Result(ctx)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("aggregate rows: %v, error: %v", rows, err)
+		}
+		return rows
+	}
+	first := eval(SelectSample{Timestamp: 0, Value: 7})
+	second := eval(SelectSample{Timestamp: 255, Value: 11})
+	if len(first[0].Samples) != 2 || first[0].Samples[0].Value != 7 {
+		t.Fatalf("first output changed after scratch release: %+v", first[0].Samples)
+	}
+	if len(second[0].Samples) != 1 || second[0].Samples[0].Timestamp != 255 || second[0].Samples[0].Value != 11 {
+		t.Fatalf("second output contains earlier scratch: %+v", second[0].Samples)
+	}
+}

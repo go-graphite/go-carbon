@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/points"
 	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/labels"
 )
@@ -24,6 +25,7 @@ type selectPlan struct {
 	postingsID   [sha256.Size]byte
 	s3Reads      s3QueryBudget
 	visitSamples func(labels.Labels, []sample) bool
+	visitFloats  func(labels.Labels, []points.Point)
 }
 
 func planSelect(ctx context.Context, req prom.SelectRequest, cache *matcherCache) (selectPlan, error) {

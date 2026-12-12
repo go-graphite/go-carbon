@@ -87,6 +87,7 @@ func evaluateSelectRange(ctx context.Context, req SelectRequest, rowCount int, c
 		if err != nil {
 			return nil, nil, nil
 		}
+		defer agg.Release()
 		eval.compactExtrema = spec.Op == AggregateSum && agg.steps >= 64 &&
 			(req.Func == "min_over_time" || req.Func == "max_over_time")
 		eval.compactIncrease = compact && spec.Op == AggregateSum && agg.steps >= 64 && req.Func == "increase"
@@ -184,6 +185,38 @@ type constantRangeSpan struct {
 	source     uint32
 }
 
+// A zero increase does not change an occupied positive-zero sum. Extend
+// compact storage over simple overlaps while preserving each point's last
+// contributing row. More fragmented grids still use the dense evaluator.
+func overlayZeroRange(prior [3]constantRangeSpan, span constantRangeSpan) ([3]constantRangeSpan, bool) {
+	var next [5]constantRangeSpan
+	n := 0
+	for _, run := range prior {
+		if run.source == 0 {
+			break
+		}
+		if run.start < span.start {
+			run.end = min(run.end, span.start)
+			next[n] = run
+			n++
+		}
+	}
+	next[n] = span
+	n++
+	for _, run := range prior {
+		if run.end > span.end {
+			run.start = max(run.start, span.end)
+			next[n] = run
+			n++
+		}
+	}
+	if n > len(prior) {
+		return prior, false
+	}
+	copy(prior[:], next[:len(prior)])
+	return prior, true
+}
+
 func (r *rangeGroups) add(ls labels.Labels, samples []SelectSample, span constantRangeSpan, ordinal uint32) bool {
 	// Match the range function's output label identity before grouping. An
 	// output collision has to reach the engine so it can produce its error.
@@ -219,16 +252,7 @@ func (r *rangeGroups) add(ls labels.Labels, samples []SelectSample, span constan
 		return true
 	}
 	if g.cells == nil {
-		// A covering positive-zero contribution preserves the compensated
-		// sum and becomes the last contributor at every occupied step.
-		if r.compactIncrease && constant && g.constant.source != 0 &&
-			math.Float64bits(span.value) == 0 && math.Float64bits(g.constant.value) == 0 &&
-			span.start <= g.constant.start && span.end >= g.constant.end {
-			span.source = ordinal
-			g.constant = span
-			return true
-		}
-		if g.constant.source == 0 {
+		if g.constant[0].source == 0 {
 			// Charge the same dense budget even if the group stays compact.
 			if a.steps > maxAggregateCells-a.cells {
 				return false
@@ -236,17 +260,24 @@ func (r *rangeGroups) add(ls labels.Labels, samples []SelectSample, span constan
 			a.cells += a.steps
 			if constant {
 				span.source = ordinal
-				g.constant = span
+				g.constant[0] = span
+				return true
+			}
+		} else if r.compactIncrease && constant && math.Float64bits(span.value) == 0 &&
+			math.Float64bits(g.constant[0].value) == 0 {
+			span.source = ordinal
+			if next, ok := overlayZeroRange(g.constant, span); ok {
+				g.constant = next
 				return true
 			}
 		}
-		g.cells = make([]aggregateCell, a.steps)
-		// Recreate the first contributor before accumulating another one.
-		prior := g.constant
-		for i := prior.start; i < prior.end; i++ {
-			g.cells[i] = aggregateCell{value: prior.value, lastSource: prior.source, occupied: true}
+		g.cells = newAggregateCells(a.steps)
+		for _, prior := range g.constant {
+			for i := prior.start; i < prior.end; i++ {
+				g.cells[i] = aggregateCell{value: prior.value, lastSource: prior.source, occupied: true}
+			}
 		}
-		g.constant = constantRangeSpan{}
+		g.constant = [3]constantRangeSpan{}
 	}
 	if constant {
 		for i := span.start; i < span.end; i++ {
@@ -279,37 +310,59 @@ func (r *rangeGroups) result(ctx context.Context) ([]SelectSeries, bool) {
 		if ctx.Err() != nil {
 			return nil, false
 		}
-		if span := g.constant; span.source != 0 {
-			points := span.end - span.start
-			cells += 1 + int(points)
+		if first := g.constant[0]; first.source != 0 {
+			points, runs := 0, 0
+			contiguous := true
+			end := first.start
+			for _, run := range g.constant {
+				if run.source == 0 {
+					break
+				}
+				contiguous = contiguous && run.start == end
+				end = run.end
+				points += int(run.end - run.start)
+				runs++
+			}
+			cells += 1 + points
 			if cells > maxRangeCells {
 				return nil, false
 			}
-			// Match the compensation added for a single dense sum cell.
-			f := span.value + 0.0
-			row := SelectSeries{Labels: g.labels, RangeOrder: []uint32{span.source, points}}
-			start := a.req.Start + int64(span.start)*a.req.Step
-			if r.compact && compactRangeFits(row.Labels, int(points)) {
-				row.XORChunks = constantRangeXOR(start, a.req.Step, f, points)
-				out = append(out, row)
-				continue
+			// Extra runs are possible only for positive-zero sums.
+			f := first.value + 0.0
+			row := SelectSeries{Labels: g.labels, RangeOrder: make([]uint32, 0, 2*runs)}
+			for _, run := range g.constant[:runs] {
+				row.RangeOrder = append(row.RangeOrder, run.source, run.end-run.start)
 			}
-			row.Samples = make([]SelectSample, points)
-			for i := range row.Samples {
-				row.Samples[i] = SelectSample{Timestamp: start + int64(i)*a.req.Step, Value: f}
+			if r.compact && contiguous && compactRangeFits(row.Labels, points, runs) {
+				start := a.req.Start + int64(first.start)*a.req.Step
+				row.XORChunks = constantRangeXOR(start, a.req.Step, f, uint32(points))
+			} else {
+				row.Samples = make([]SelectSample, 0, points)
+				for _, run := range g.constant[:runs] {
+					for i := run.start; i < run.end; i++ {
+						row.Samples = append(row.Samples, SelectSample{Timestamp: a.req.Start + int64(i)*a.req.Step, Value: f})
+					}
+				}
 			}
 			out = append(out, row)
 			continue
 		}
-		var points, runs int
+		var points, runs, first, last int
 		var previous uint32
-		for _, cell := range g.cells {
-			if cell.occupied {
-				points++
-				if cell.lastSource != previous {
-					runs++
-					previous = cell.lastSource
-				}
+		zeroGrid := r.compactIncrease
+		for i, cell := range g.cells {
+			if !cell.occupied {
+				continue
+			}
+			if points == 0 {
+				first = i
+			}
+			last = i
+			points++
+			zeroGrid = zeroGrid && math.Float64bits(cell.value)|math.Float64bits(cell.correction) == 0
+			if cell.lastSource != previous {
+				runs++
+				previous = cell.lastSource
 			}
 		}
 		cells += 1 + points
@@ -317,27 +370,35 @@ func (r *rangeGroups) result(ctx context.Context) ([]SelectSeries, bool) {
 			return nil, false
 		}
 		row := SelectSeries{Labels: g.labels}
+		chunk := zeroGrid && last-first+1 == points && compactRangeFits(row.Labels, points, runs)
 		if points != 0 {
-			row.Samples = make([]SelectSample, 0, points)
 			row.RangeOrder = make([]uint32, 0, 2*runs)
+			if chunk {
+				start := a.req.Start + int64(first)*a.req.Step
+				row.XORChunks = constantRangeXOR(start, a.req.Step, 0, uint32(points))
+			} else {
+				row.Samples = make([]SelectSample, 0, points)
+			}
 		}
 		for i, cell := range g.cells {
 			if !cell.occupied {
 				continue
 			}
-			f := cell.value
-			if a.req.Op == AggregateSum {
-				// Add the compensation even for a single contributor to
-				// match the engine's treatment of signed zero. Keep the
-				// sum's NaN payload when both terms are NaNs so the wire
-				// bits do not depend on instruction operand order.
-				if math.IsNaN(f) {
-					f += 0.0
-				} else {
-					f += cell.correction
+			if !chunk {
+				f := cell.value
+				if a.req.Op == AggregateSum {
+					// Add the compensation even for a single contributor to
+					// match the engine's treatment of signed zero. Keep the
+					// sum's NaN payload when both terms are NaNs so the wire
+					// bits do not depend on instruction operand order.
+					if math.IsNaN(f) {
+						f += 0.0
+					} else {
+						f += cell.correction
+					}
 				}
+				row.Samples = append(row.Samples, SelectSample{Timestamp: a.req.Start + int64(i)*a.req.Step, Value: f})
 			}
-			row.Samples = append(row.Samples, SelectSample{Timestamp: a.req.Start + int64(i)*a.req.Step, Value: f})
 			n := len(row.RangeOrder)
 			if n != 0 && row.RangeOrder[n-2] == cell.lastSource {
 				row.RangeOrder[n-1]++
@@ -353,11 +414,12 @@ func (r *rangeGroups) result(ctx context.Context) ([]SelectSeries, bool) {
 // Check a conservative upper bound on the ordinary float frame so that a
 // compact row cannot bypass the legacy frame limit. Near the limit the caller
 // sends decoded samples through the ordinary size check.
-func compactRangeFits(ls labels.Labels, points int) bool {
+func compactRangeFits(ls labels.Labels, points, runs int) bool {
 	if points < 64 {
 		return false
 	}
-	size := uint64(64) + 18*uint64(points) // Frame headers, one contributor run, and float columns.
+	// Frame headers, contributor runs, and float columns.
+	size := uint64(64) + 10*uint64(runs-1) + 18*uint64(points)
 	ls.Range(func(l labels.Label) { size += 33 + uint64(len(l.Name)) + uint64(len(l.Value)) })
 	return size <= MaxSelectFrame
 }

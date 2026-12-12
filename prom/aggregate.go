@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"math"
+	"math/bits"
 	"slices"
+
+	"github.com/go-graphite/go-carbon/points"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
@@ -51,10 +54,47 @@ type aggregateCell struct {
 	occupied          bool
 }
 
+// Retain a bounded set of dense, pointer-free grids across standalone and
+// grouped range reads. Empty and very large grids remain GC-owned.
+const (
+	minAggregateCellClass = 7
+	maxAggregateCellClass = 11
+	aggregateCellSlots    = 64 // Under 12 MiB across all classes.
+)
+
+var aggregateCellBuffers = func() [maxAggregateCellClass - minAggregateCellClass + 1]chan []aggregateCell {
+	var classes [maxAggregateCellClass - minAggregateCellClass + 1]chan []aggregateCell
+	for i := range classes {
+		classes[i] = make(chan []aggregateCell, aggregateCellSlots)
+	}
+	return classes
+}()
+
+func aggregateCellBuffer(n int) chan []aggregateCell {
+	class := bits.Len(uint(n)) - 1
+	if class < minAggregateCellClass || class > maxAggregateCellClass {
+		return nil
+	}
+	return aggregateCellBuffers[class-minAggregateCellClass]
+}
+
+func newAggregateCells(n int) []aggregateCell {
+	select {
+	case cells := <-aggregateCellBuffer(n):
+		if cap(cells) >= n {
+			cells = cells[:n]
+			clear(cells)
+			return cells
+		}
+	default:
+	}
+	return make([]aggregateCell, n)
+}
+
 type aggregateGroup struct {
 	labels                          labels.Labels
 	cells                           []aggregateCell
-	constant                        constantRangeSpan
+	constant                        [3]constantRangeSpan
 	last, firstSampled, lastSampled int
 }
 
@@ -140,25 +180,44 @@ func (a *Aggregator) group(ls labels.Labels) (*aggregateGroup, error) {
 // Add consumes an ordered Select row. The next call may reuse its samples.
 // Leave histogram and start-timestamp semantics to the query evaluator.
 func (a *Aggregator) Add(ctx context.Context, ls labels.Labels, samples []SelectSample) error {
-	if err := ctx.Err(); err != nil {
+	if err := a.chargeRow(ctx, len(samples)); err != nil {
 		return err
 	}
-	if a.steps+len(samples) > maxRangeWork-a.work {
-		return ErrAggregateDecline
-	}
-	a.work += a.steps + len(samples)
 	for i, sample := range samples {
 		if sample.Histogram != nil || sample.StartTimestamp != 0 ||
 			i > 0 && sample.Timestamp <= samples[i-1].Timestamp {
 			return ErrAggregateDecline
 		}
 	}
+	return a.addOrdered(ctx, ls, samples, nil)
+}
+
+// AddFloatRun consumes a borrowed, clipped run of strictly ordered floats.
+func (a *Aggregator) AddFloatRun(ctx context.Context, ls labels.Labels, run []points.Point) error {
+	if err := a.chargeRow(ctx, len(run)); err != nil {
+		return err
+	}
+	return a.addOrdered(ctx, ls, nil, run)
+}
+
+func (a *Aggregator) chargeRow(ctx context.Context, n int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.steps+n > maxRangeWork-a.work {
+		return ErrAggregateDecline
+	}
+	a.work += a.steps + n
+	return nil
+}
+
+func (a *Aggregator) addOrdered(ctx context.Context, ls labels.Labels, samples []SelectSample, run []points.Point) error {
 	group, err := a.group(ls)
 	if err != nil {
 		return err
 	}
 	a.counts.Series++
-	a.counts.Samples += int64(len(samples))
+	a.counts.Samples += int64(len(samples) + len(run))
 	group.last = int(a.counts.Series)
 	i := 0
 	for step := range a.steps {
@@ -166,14 +225,24 @@ func (a *Aggregator) Add(ctx context.Context, ls labels.Labels, samples []Select
 			return ctx.Err()
 		}
 		ts := a.req.Start + int64(step)*a.req.Step
-		for i < len(samples) && samples[i].Timestamp <= ts {
-			i++
+		var timestamp int64
+		var v float64
+		if run != nil {
+			for i < len(run) && run[i].Timestamp <= ts {
+				i++
+			}
+			if i != 0 {
+				timestamp, v = run[i-1].Timestamp, run[i-1].Value
+			}
+		} else {
+			for i < len(samples) && samples[i].Timestamp <= ts {
+				i++
+			}
+			if i != 0 {
+				timestamp, v = samples[i-1].Timestamp, samples[i-1].Value
+			}
 		}
-		if i == 0 {
-			continue
-		}
-		sample := samples[i-1]
-		if sample.Timestamp <= ts-a.req.Lookback || value.IsStaleNaN(sample.Value) {
+		if i == 0 || timestamp <= ts-a.req.Lookback || value.IsStaleNaN(v) {
 			continue
 		}
 		if group.cells == nil {
@@ -181,12 +250,12 @@ func (a *Aggregator) Add(ctx context.Context, ls labels.Labels, samples []Select
 				return ErrAggregateDecline
 			}
 			a.cells += a.steps
-			group.cells = make([]aggregateCell, a.steps)
+			group.cells = newAggregateCells(a.steps)
 		}
 		if group.firstSampled == 0 {
 			group.firstSampled = group.last
 		}
-		a.accumulate(&group.cells[step], sample.Value)
+		a.accumulate(&group.cells[step], v)
 		group.lastSampled = group.last
 	}
 	return nil
@@ -212,6 +281,19 @@ func (a *Aggregator) accumulate(cell *aggregateCell, f float64) {
 	case AggregateMax:
 		if cell.value < f || math.IsNaN(cell.value) {
 			cell.value = f
+		}
+	}
+}
+
+// Release returns dense grid scratch after the caller has finished with the
+// aggregator. Results own their samples and may outlive this call.
+func (a *Aggregator) Release() {
+	for _, group := range a.groups {
+		cells := group.cells
+		group.cells = nil
+		select {
+		case aggregateCellBuffer(cap(cells)) <- cells:
+		default:
 		}
 	}
 }

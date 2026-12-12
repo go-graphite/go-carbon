@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 
+	"github.com/go-graphite/go-carbon/points"
+
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 )
@@ -27,6 +29,7 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 	var sealed sourceRun
 	var source sourceChunkReader
 	var decoder sampleDecoder
+	var floats []points.Point
 	consume := func(ordinal int, row run) error {
 		if plan.fastRows || p.frameDigests != nil {
 			payload, err := data.runBytes(row, &scratch)
@@ -55,6 +58,19 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		if plan.labelsOnly {
 			rows = append(rows, &storage.SeriesEntry{Lset: key})
 			return nil
+		}
+		if plan.visitFloats != nil && chunkPlan != nil && accounting.maxChunkBytes == 0 {
+			var ok bool
+			floats, ok = chunkPlan.decodeFloatRun(ctx, &sealed, floats[:0])
+			if ok {
+				if err := accounting.addSamples(int64(len(floats))); err != nil {
+					return err
+				}
+				if len(floats) != 0 {
+					plan.visitFloats(key, floats)
+				}
+				return nil
+			}
 		}
 		var points []sample
 		var err error
