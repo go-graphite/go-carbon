@@ -155,6 +155,12 @@ func (m *imagePackedRuns) entry(i int) (group, entry []byte, boundsWidth, offset
 }
 
 func (m *imagePackedRuns) bounds(entry []byte, width int) (int64, int64) {
+	if width == 7 {
+		// At least one offset byte follows, even in the final row.
+		const boundsMask = 1<<56 - 1
+		bounds := imageOrder.Uint64(entry) & boundsMask
+		return m.base + int64(bounds&imageRunTimeMask), m.base + int64(bounds>>imageRunTimeBits)
+	}
 	first, last := unpackImageRunBounds(imagePackedUint(entry, width), width)
 	return m.base + int64(first), m.base + int64(last)
 }

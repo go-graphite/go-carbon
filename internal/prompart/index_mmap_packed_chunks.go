@@ -180,6 +180,9 @@ func (m *imagePackedChunks) valid(ctx context.Context, rows int) bool {
 func (m *imagePackedChunks) record(i int) (record []byte, usesRun, dense bool) {
 	group := m.groups[i/imageRestartRows*imageChunkGroupSize:]
 	bit := uint32(1) << (i % imageRestartRows)
+	if imageOrder.Uint32(group[16:])&bit != 0 {
+		return nil, true, false
+	}
 	literal := imageOrder.Uint32(group[8:])
 	var ordinal uint32
 	if literal&bit != 0 {
@@ -187,7 +190,7 @@ func (m *imagePackedChunks) record(i int) (record []byte, usesRun, dense bool) {
 	} else {
 		duplicate := imageOrder.Uint32(group[12:])
 		if duplicate&bit == 0 {
-			return nil, imageOrder.Uint32(group[16:])&bit != 0, false
+			return nil, false, false
 		}
 		ref := imageOrder.Uint32(group[4:]) + uint32(bits.OnesCount32(duplicate&(bit-1)))
 		ordinal = imageOrder.Uint32(m.refs[ref*4:])
