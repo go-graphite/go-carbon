@@ -24,6 +24,9 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 	var chunkPlan *sourceChunkPlan
 	if caches != nil {
 		data.cache = &caches.blocks
+		if caches.local != nil && len(caches.local.blocks) != 0 {
+			data.frameShards = caches.local
+		}
 	}
 	if !plan.labelsOnly && (caches != nil || plan.windows != nil) {
 		chunkPlan = &sourceChunkPlan{window: plan.window, windows: plan.windows}

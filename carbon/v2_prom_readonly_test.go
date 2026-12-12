@@ -141,18 +141,22 @@ prom-read-only = true
 	root := t.TempDir()
 	path := filepath.Join(root, "carbon.conf")
 	for _, tc := range []struct {
-		name, extra, wantErr string
-		imageDir, receiptDir string
-		useImported          bool
-		auxiliary            bool
-		postings, blocks     int64
-		sparseAge            time.Duration
-		workers, rowBytes    int
-		residentBytes        int64
+		name, extra, wantErr      string
+		imageDir, receiptDir      string
+		useImported               bool
+		auxiliary                 bool
+		postings, blocks          int64
+		sparseAge                 time.Duration
+		workers, rowBytes, shards int
+		residentBytes             int64
 	}{
 		{name: "absent"},
 		{name: "both cache budgets", extra: "prom-postings-cache-bytes = 1024\nprom-blocks-cache-bytes = 2048\n", postings: 1024, blocks: 2048},
 		{name: "read budgets", extra: "prom-select-workers = 4\nprom-row-read-bytes = 8192\nprom-label-resident-bytes = 32768\n", workers: 4, rowBytes: 8192, residentBytes: 32768},
+		{name: "explicit single cache", extra: "prom-cache-shards = 1\n", shards: 1},
+		{name: "sharded caches", extra: "prom-cache-shards = 16\n", shards: 16},
+		{name: "negative shard count", extra: "prom-cache-shards = -1\n", wantErr: "v2.prom-cache-shards must be between 0 and 16"},
+		{name: "too many shards", extra: "prom-cache-shards = 17\n", wantErr: "v2.prom-cache-shards must be between 0 and 16"},
 		{name: "negative workers", extra: "prom-select-workers = -1\n", wantErr: "read and worker budgets"},
 		{name: "negative read budget", extra: "prom-row-read-bytes = -1\n", wantErr: "read and worker budgets"},
 		{name: "negative resident budget", extra: "prom-label-resident-bytes = -1\n", wantErr: "read and worker budgets"},
@@ -189,7 +193,7 @@ prom-read-only = true
 			if options.PostingsCacheBytes != tc.postings || options.BlocksCacheBytes != tc.blocks ||
 				options.MmapIndexDir != tc.imageDir || options.UseImportedIndexes != tc.useImported ||
 				options.IndexReceiptDir != tc.receiptDir || options.SparseIndexMinAge != tc.sparseAge ||
-				options.SelectWorkers != tc.workers || options.RowReadBytes != tc.rowBytes || options.LabelResidentBytes != tc.residentBytes {
+				options.CacheShards != tc.shards || options.SelectWorkers != tc.workers || options.RowReadBytes != tc.rowBytes || options.LabelResidentBytes != tc.residentBytes {
 				t.Fatalf("unexpected reader options: %+v", options)
 			}
 			q := cfg.V2.PromQuery

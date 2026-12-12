@@ -56,7 +56,7 @@ type sealedPart struct {
 	frameDigests []v2part.Digest // Authenticated compressed payloads for compact local parts.
 }
 
-// ReaderOptions sets the memory budgets for the sealed reader's two LRUs.
+// ReaderOptions sets the memory budgets for the sealed reader's two caches.
 // A zero budget disables that cache. Either positive budget enables the
 // compact query index and source-window scan. MmapIndexDir enables checked
 // images from an operator-managed directory. UseImportedIndexes also enables
@@ -65,6 +65,7 @@ type sealedPart struct {
 type ReaderOptions struct {
 	PostingsCacheBytes int64
 	BlocksCacheBytes   int64
+	CacheShards        int // 0 or 1 keeps a single LRU per local cache.
 	MmapIndexDir       string
 	UseImportedIndexes bool
 	IndexReceiptDir    string
@@ -75,6 +76,9 @@ type ReaderOptions struct {
 }
 
 func (o ReaderOptions) Validate() error {
+	if o.CacheShards < 0 || o.CacheShards > maxLocalReadCacheShards {
+		return fmt.Errorf("v2.prom-cache-shards must be between 0 and %d, got %d", maxLocalReadCacheShards, o.CacheShards)
+	}
 	if o.SelectWorkers < 0 || o.RowReadBytes < 0 || o.LabelResidentBytes < 0 {
 		return errors.New("Prometheus read and worker budgets must be non-negative")
 	}
@@ -138,6 +142,9 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 		return nil, err
 	}
 	reader := newReader(options)
+	if options.CacheShards >= 2 && reader.caches != nil {
+		reader.caches.shardLocal(options.CacheShards)
+	}
 	if options.PostingsCacheBytes > 0 {
 		reader.caches.matchers.budget = min(options.PostingsCacheBytes/128, 256<<10)
 	}

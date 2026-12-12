@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"hash/maphash"
 	"strings"
 	"sync"
 
@@ -16,6 +17,20 @@ import (
 // Charge list entries, map slots, and keys in addition to backing storage.
 // A per-request cursor can keep a frame alive until it advances.
 const cacheEntryOverhead = 320
+
+const (
+	maxLocalReadCacheShards = 16
+	minReadCacheShardBytes  = 2 << 20
+)
+
+// Divide all budget bytes among the shards, including any remainder.
+func readCacheShardBudget(budget, count int64, shard int) int64 {
+	bytes := budget / count
+	if int64(shard) < budget%count {
+		bytes++
+	}
+	return bytes
+}
 
 type postingsKey struct {
 	part     any // partQueryIndex or *sparsePart
@@ -36,6 +51,53 @@ type readCaches struct {
 	matchers matcherCache
 	postings byteCache[postingsKey, postingsResult]
 	blocks   decodedFrameCache
+	local    *localReadCacheShards
+}
+
+// Only local readers opt in. Each cache gets its own hash seed and shard
+// count so a small budget can keep using its existing single LRU.
+type localReadCacheShards struct {
+	postingsSeed maphash.Seed
+	blocksSeed   maphash.Seed
+	postings     []byteCache[postingsKey, postingsResult]
+	blocks       []decodedFrameCache
+}
+
+func (c *readCaches) shardLocal(requested int) {
+	postingsCount := min(int64(requested), c.postings.budget/minReadCacheShardBytes)
+	blocksCount := min(int64(requested), c.blocks.budget/minReadCacheShardBytes)
+	if postingsCount < 2 && blocksCount < 2 {
+		return
+	}
+	local := &localReadCacheShards{}
+	if postingsCount >= 2 {
+		local.postingsSeed = maphash.MakeSeed()
+		local.postings = make([]byteCache[postingsKey, postingsResult], postingsCount)
+		for i := range local.postings {
+			local.postings[i].budget = readCacheShardBudget(c.postings.budget, postingsCount, i)
+		}
+	}
+	if blocksCount >= 2 {
+		local.blocksSeed = maphash.MakeSeed()
+		local.blocks = make([]decodedFrameCache, blocksCount)
+		for i := range local.blocks {
+			local.blocks[i].budget = readCacheShardBudget(c.blocks.budget, blocksCount, i)
+		}
+	}
+	c.local = local
+}
+
+func (c *readCaches) postingsFor(key postingsKey) *byteCache[postingsKey, postingsResult] {
+	if c.local == nil || len(c.local.postings) == 0 {
+		return &c.postings
+	}
+	i := maphash.Comparable(c.local.postingsSeed, key) % uint64(len(c.local.postings))
+	return &c.local.postings[i]
+}
+
+func (s *localReadCacheShards) blocksFor(key blockKey) *decodedFrameCache {
+	i := maphash.Comparable(s.blocksSeed, key) % uint64(len(s.blocks))
+	return &s.blocks[i]
 }
 
 type matcherCache struct {
