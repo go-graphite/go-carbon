@@ -66,3 +66,24 @@ func TestConfigRejectsNonLoopback(t *testing.T) {
 		t.Fatalf("invalid configuration touched the bucket: %v", err)
 	}
 }
+
+func TestConfigS3Flags(t *testing.T) {
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("AWS_DEFAULT_REGION", "")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "exactly one"},
+		{[]string{"-bucket-dir", "unused", "-bucket", "example"}, "exactly one"},
+		{[]string{"-bucket-dir", "unused", "-storage-prefix", "Rules"}, "options require -bucket"},
+		{[]string{"-bucket-dir", "unused", "-s3-path-style"}, "options require -bucket"},
+		{[]string{"-bucket", "example", "-s3-endpoint", "https://user@example.invalid"}, "must be an HTTP(S) URL"},
+		{[]string{"-bucket", "example"}, "requires -s3-region"},
+	} {
+		err := run(t.Context(), append([]string{"config"}, tc.args...), io.Discard)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: %v, want %q", tc.args, err, tc.want)
+		}
+	}
+}
