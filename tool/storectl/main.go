@@ -75,6 +75,7 @@ func upstreamCommands() map[string]func([]string) error {
 		"serve-readonly": serveReadOnly,
 		"maintain":       maintain,
 		"inventory":      inventoryMain,
+		"placement":      func(args []string) error { return placementMain(args, os.Stdout) },
 		"native":         nativeMain,
 		"clone":          cloneMain,
 		// A control write never publishes progress metrics.
