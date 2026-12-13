@@ -112,10 +112,14 @@ func decodeTemplate(data []byte) (Template, error) {
 	return tpl, nil
 }
 
+// Extension used only for conditional writes. Native Mimir uses field 1.
+const checkpointRevision protowire.Number = 51016
+
 // Checkpoint is the bucket envelope around the upstream cluster state.
 type Checkpoint struct {
-	State   *clusterpb.FullState
-	unknown []byte
+	State    *clusterpb.FullState
+	unknown  []byte
+	revision []byte
 }
 
 func (c Checkpoint) encode() ([]byte, error) {
@@ -125,7 +129,8 @@ func (c Checkpoint) encode() ([]byte, error) {
 	}
 	out := protowire.AppendTag(nil, 1, protowire.BytesType)
 	out = protowire.AppendBytes(out, state)
-	return append(out, c.unknown...), nil
+	out = append(out, c.unknown...)
+	return append(out, c.revision...), nil
 }
 
 // DecodeFullState returns the upstream cluster state for inspection.
@@ -145,6 +150,8 @@ func decodeCheckpoint(data []byte) (Checkpoint, error) {
 			if err := (proto.UnmarshalOptions{Merge: true}).Unmarshal(field.value, out.State); err != nil {
 				return Checkpoint{}, fmt.Errorf("decode Alertmanager state parts: %w", err)
 			}
+		} else if field.number == checkpointRevision {
+			out.revision = append(out.revision, field.wire...)
 		} else {
 			out.unknown = append(out.unknown, field.wire...)
 		}

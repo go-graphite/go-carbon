@@ -37,6 +37,7 @@ type Options struct {
 	PersistInterval time.Duration
 	Retention       time.Duration
 	Logger          *slog.Logger
+	Ownership       *OwnershipOptions
 }
 
 type Runtime struct {
@@ -45,6 +46,9 @@ type Runtime struct {
 	mu      sync.RWMutex
 	tenants map[string]*tenantSlot
 	now     func() time.Time
+
+	bucket  alertstore.ConditionalBucket
+	ownerID string
 }
 
 // A slot serializes initialization, config changes and checkpoint ownership
@@ -52,6 +56,10 @@ type Runtime struct {
 type tenantSlot struct {
 	mu      sync.Mutex
 	current *tenantRuntime
+
+	grant         grant
+	checkpointTag string
+	retryAfter    time.Time
 }
 
 func New(opts Options) (*Runtime, error) {
@@ -82,7 +90,13 @@ func New(opts Options) (*Runtime, error) {
 		}
 		tenants[id] = new(tenantSlot)
 	}
-	return &Runtime{opts: opts, tenants: tenants, now: time.Now}, nil
+	r := &Runtime{opts: opts, tenants: tenants, now: time.Now}
+	if opts.Ownership != nil {
+		if err := r.enableOwnership(); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
 }
 
 func (r *Runtime) Handler(limits alertsapi.Limits) http.Handler {
@@ -93,6 +107,13 @@ func (r *Runtime) Handler(limits alertsapi.Limits) http.Handler {
 			slot := r.tenant(id)
 			slot.mu.Lock()
 			defer slot.mu.Unlock()
+			if r.opts.Ownership != nil {
+				if slot.current == nil || (slot.grant.tag != "" && !slot.current.authority.active()) {
+					r.report(id, "initialize", r.syncOwnedTenant(req.Context(), id, slot, true))
+				}
+				r.serveOwnedMutation(w, req, id, slot, config, false, req.Method == http.MethodDelete)
+				return
+			}
 		}
 		config.ServeHTTP(w, req)
 	})
@@ -153,10 +174,20 @@ func (r *Runtime) tenantSlots() map[string]*tenantSlot {
 func (r *Runtime) serveTenant(w http.ResponseWriter, req *http.Request, id string) {
 	slot := r.tenant(id)
 	slot.mu.Lock()
-	if slot.current == nil && req.URL.Path != "/ready" {
+	if (slot.current == nil && req.URL.Path != "/ready") ||
+		(slot.grant.tag != "" && !slot.current.authority.active()) {
 		r.report(id, "initialize", r.syncTenant(req.Context(), id, slot, true))
 	}
 	t := slot.current
+	if r.opts.Ownership != nil && req.URL.Path != "/ready" && strings.HasPrefix(req.URL.Path, Prefix+"/api/v2/") &&
+		(req.Method == http.MethodPost || req.Method == http.MethodDelete) && !unsupportedMethod(req) {
+		defer slot.mu.Unlock()
+		handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			serveMimirAPI(t.handler, w, req)
+		})
+		r.serveOwnedMutation(w, req, id, slot, handler, req.URL.Path != Prefix+"/api/v2/alerts", false)
+		return
+	}
 	if t == nil {
 		slot.mu.Unlock()
 		if req.URL.Path == "/ready" || req.URL.Path == Prefix+"/-/ready" {
@@ -164,6 +195,11 @@ func (r *Runtime) serveTenant(w http.ResponseWriter, req *http.Request, id strin
 			return
 		}
 		http.Error(w, "the Alertmanager is not configured", http.StatusPreconditionFailed)
+		return
+	}
+	if r.opts.Ownership != nil && (req.URL.Path == "/ready" || req.URL.Path == Prefix+"/-/ready") && !t.authority.active() {
+		slot.mu.Unlock()
+		writeOwnershipUnavailable(w)
 		return
 	}
 	t.mu.RLock()
@@ -216,7 +252,11 @@ func unsupportedMethod(req *http.Request) bool {
 // Run reconciles known tenants and periodically writes current state. After
 // cancellation, drain HTTP and wait for Run to return before calling Close.
 func (r *Runtime) Run(ctx context.Context) {
-	configs := time.NewTicker(r.opts.PollInterval)
+	poll := r.opts.PollInterval
+	if r.opts.Ownership != nil {
+		poll = min(poll, r.opts.Ownership.TTL/6)
+	}
+	configs := time.NewTicker(poll)
 	defer configs.Stop()
 	checkpoints := time.NewTicker(r.opts.PersistInterval)
 	defer checkpoints.Stop()
@@ -230,8 +270,13 @@ func (r *Runtime) Run(ctx context.Context) {
 			r.reconcile(ctx)
 		case <-checkpoints.C:
 			for id, slot := range r.tenantSlots() {
+				if ctx.Err() != nil {
+					return
+				}
 				slot.mu.Lock()
-				if t := slot.current; t != nil {
+				if slot.grant.tag != "" {
+					r.report(id, "persist checkpoint", r.persistOwner(context.WithoutCancel(ctx), id, slot))
+				} else if t := slot.current; t != nil && r.opts.Ownership == nil {
 					r.report(id, "persist checkpoint", t.state.Persist(ctx, r.opts.Store))
 				}
 				slot.mu.Unlock()
@@ -256,7 +301,13 @@ func (r *Runtime) reconcile(ctx context.Context) {
 			return
 		}
 		slot.mu.Lock()
-		r.report(id, "reconcile", r.syncTenant(ctx, id, slot, false))
+		if r.opts.Ownership == nil {
+			r.report(id, "reconcile", r.syncTenant(ctx, id, slot, false))
+		} else if ctx.Err() == nil {
+			// Finish the bounded bucket operation before Close flushes and
+			// releases ownership. Shutdown must not look like a bucket failure.
+			r.report(id, "reconcile", r.syncOwnedTenant(context.WithoutCancel(ctx), id, slot, false))
+		}
 		slot.mu.Unlock()
 	}
 }
@@ -264,6 +315,9 @@ func (r *Runtime) reconcile(ctx context.Context) {
 // syncTenant requires the slot lock. The storage API reports an initialized
 // fallback tenant as an empty config, while dispatch sees the effective YAML.
 func (r *Runtime) syncTenant(ctx context.Context, id string, slot *tenantSlot, initialize bool) error {
+	if r.opts.Ownership != nil {
+		return r.syncOwnedTenant(ctx, id, slot, initialize)
+	}
 	obj, err := r.opts.Store.GetConfig(ctx, id)
 	switch {
 	case errors.Is(err, alertstore.ErrNotFound):
@@ -291,7 +345,7 @@ func (r *Runtime) syncTenant(ctx context.Context, id string, slot *tenantSlot, i
 	if slot.current != nil {
 		return r.apply(slot.current, id, obj)
 	}
-	slot.current, err = r.startTenant(ctx, id, obj)
+	slot.current, err = r.startTenant(ctx, id, obj, nil, nil)
 	return err
 }
 
@@ -301,11 +355,17 @@ func (r *Runtime) Close(ctx context.Context) error {
 	var errs []error
 	for id, slot := range r.tenantSlots() {
 		slot.mu.Lock()
-		if t := slot.current; t != nil {
+		if slot.grant.tag != "" {
+			if err := r.stopOwner(ctx, id, slot, true); err != nil {
+				errs = append(errs, fmt.Errorf("close %q owner: %w", id, err))
+			}
+		} else if t := slot.current; t != nil {
 			t.close()
 			slot.current = nil
-			if err := t.state.Persist(ctx, r.opts.Store); err != nil {
-				errs = append(errs, fmt.Errorf("persist %q checkpoint: %w", id, err))
+			if r.opts.Ownership == nil {
+				if err := t.state.Persist(ctx, r.opts.Store); err != nil {
+					errs = append(errs, fmt.Errorf("persist %q checkpoint: %w", id, err))
+				}
 			}
 		}
 		slot.mu.Unlock()

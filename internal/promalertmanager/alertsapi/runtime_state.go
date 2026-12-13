@@ -34,6 +34,11 @@ func LoadRuntimeState(ctx context.Context, store alertstore.Store, tenant string
 	case err != nil:
 		return nil, err
 	}
+	return RestoreRuntimeState(tenant, checkpoint, retention, logger, reg)
+}
+
+// RestoreRuntimeState loads the exact checkpoint version chosen by ownership.
+func RestoreRuntimeState(tenant string, checkpoint alertstore.Checkpoint, retention time.Duration, logger *slog.Logger, reg prometheus.Registerer) (*RuntimeState, error) {
 	silences, err := silence.New(silence.Options{Retention: retention, Logger: logger, Metrics: reg})
 	if err != nil {
 		return nil, err
@@ -63,6 +68,21 @@ func LoadRuntimeState(ctx context.Context, store alertstore.Store, tenant string
 // Persist updates the two managed parts while retaining the other parts and
 // wire extensions. Callers serialize persistence for this tenant.
 func (s *RuntimeState) Persist(ctx context.Context, store alertstore.Store) error {
+	if err := s.snapshot(); err != nil {
+		return err
+	}
+	return store.PutCheckpoint(ctx, s.tenant, s.checkpoint)
+}
+
+// PersistIfMatch updates the checkpoint using the caller's last version.
+func (s *RuntimeState) PersistIfMatch(ctx context.Context, store alertstore.Store, match string) (string, error) {
+	if err := s.snapshot(); err != nil {
+		return "", err
+	}
+	return store.PutCheckpointIfMatch(ctx, s.tenant, s.checkpoint, match)
+}
+
+func (s *RuntimeState) snapshot() error {
 	silences, err := s.Silences.MarshalBinary()
 	if err != nil {
 		return fmt.Errorf("snapshot silences: %w", err)
@@ -73,7 +93,7 @@ func (s *RuntimeState) Persist(ctx context.Context, store alertstore.Store) erro
 	}
 	replacePart(s.checkpoint.State, "nfl:"+s.tenant, notifications)
 	replacePart(s.checkpoint.State, "sil:"+s.tenant, silences)
-	return store.PutCheckpoint(ctx, s.tenant, s.checkpoint)
+	return nil
 }
 
 func replacePart(state *clusterpb.FullState, key string, data []byte) {
