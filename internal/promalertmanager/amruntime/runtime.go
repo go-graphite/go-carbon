@@ -38,6 +38,7 @@ type Options struct {
 	Retention       time.Duration
 	Logger          *slog.Logger
 	Ownership       *OwnershipOptions
+	Peers           *PeerOptions
 }
 
 type Runtime struct {
@@ -49,6 +50,8 @@ type Runtime struct {
 
 	bucket  alertstore.ConditionalBucket
 	ownerID string
+
+	replication *replication
 }
 
 // A slot serializes initialization, config changes and checkpoint ownership
@@ -60,6 +63,9 @@ type tenantSlot struct {
 	grant         grant
 	checkpointTag string
 	retryAfter    time.Time
+
+	received          receivedPeerState
+	retiredGeneration uint64
 }
 
 func New(opts Options) (*Runtime, error) {
@@ -95,6 +101,17 @@ func New(opts Options) (*Runtime, error) {
 		if err := r.enableOwnership(); err != nil {
 			return nil, err
 		}
+	}
+	if opts.Peers != nil {
+		if r.opts.Ownership == nil {
+			return nil, errors.New("peer replication requires checkpoint ownership")
+		}
+		replication, err := newReplication(*opts.Peers)
+		if err != nil {
+			return nil, err
+		}
+		r.replication = replication
+		r.replication.start()
 	}
 	return r, nil
 }
@@ -135,17 +152,22 @@ func (r *Runtime) Handler(limits alertsapi.Limits) http.Handler {
 
 func (r *Runtime) withAllowedTenant(next func(http.ResponseWriter, *http.Request, string)) http.Handler {
 	return alertsapi.WithTenant(func(w http.ResponseWriter, req *http.Request, id string) {
-		if !r.opts.AllTenants {
-			r.mu.RLock()
-			_, allowed := r.tenants[id]
-			r.mu.RUnlock()
-			if !allowed {
-				http.Error(w, "the Alertmanager is not configured", http.StatusPreconditionFailed)
-				return
-			}
+		if !r.allowedTenant(id) {
+			http.Error(w, "the Alertmanager is not configured", http.StatusPreconditionFailed)
+			return
 		}
 		next(w, req, id)
 	})
+}
+
+func (r *Runtime) allowedTenant(id string) bool {
+	if r.opts.AllTenants {
+		return true
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, allowed := r.tenants[id]
+	return allowed
 }
 
 func (r *Runtime) tenant(id string) *tenantSlot {
@@ -352,6 +374,10 @@ func (r *Runtime) syncTenant(ctx context.Context, id string, slot *tenantSlot, i
 // Close stops dispatch and persists the resulting state, including successful
 // last notifications and completed API writes.
 func (r *Runtime) Close(ctx context.Context) error {
+	if r.replication != nil {
+		r.replication.closing.Store(true)
+		defer r.replication.close()
+	}
 	var errs []error
 	for id, slot := range r.tenantSlots() {
 		slot.mu.Lock()

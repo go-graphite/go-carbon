@@ -47,13 +47,21 @@ func RestoreRuntimeState(tenant string, checkpoint alertstore.Checkpoint, retent
 	if err != nil {
 		return nil, err
 	}
+	state := &RuntimeState{Silences: silences, NotificationLog: notifications, tenant: tenant}
+	state.MergeCheckpoint(checkpoint, logger)
+	return state, nil
+}
+
+// MergeCheckpoint retains newer in-memory entries and takes the checkpoint's
+// envelope and unmanaged parts as the basis for the next checkpoint.
+func (s *RuntimeState) MergeCheckpoint(checkpoint alertstore.Checkpoint, logger *slog.Logger) {
 	for _, part := range checkpoint.State.GetParts() {
 		var mergeErr error
 		switch part.GetKey() {
-		case "sil:" + tenant:
-			mergeErr = silences.Merge(part.GetData())
-		case "nfl:" + tenant:
-			mergeErr = notifications.Merge(part.GetData())
+		case "sil:" + s.tenant:
+			mergeErr = s.Silences.Merge(part.GetData())
+		case "nfl:" + s.tenant:
+			mergeErr = s.NotificationLog.Merge(part.GetData())
 		}
 		if mergeErr != nil {
 			logger.Warn("could not restore Alertmanager checkpoint part", "part", part.GetKey(), "err", mergeErr)
@@ -62,7 +70,7 @@ func RestoreRuntimeState(tenant string, checkpoint alertstore.Checkpoint, retent
 	if checkpoint.State == nil {
 		checkpoint.State = new(clusterpb.FullState)
 	}
-	return &RuntimeState{Silences: silences, NotificationLog: notifications, tenant: tenant, checkpoint: checkpoint}, nil
+	s.checkpoint = checkpoint
 }
 
 // Persist updates the two managed parts while retaining the other parts and
