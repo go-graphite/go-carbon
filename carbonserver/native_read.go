@@ -17,17 +17,21 @@ type nativeArchiveReader struct {
 	now    func() time.Time
 }
 
-// NewNativeReadHandler serves exact-name Render and Info from an offline
+// NewNativeReadHandler serves Find, Render and Info from an offline
 // archive. The caller owns the reader and the HTTP server lifecycle.
-func NewNativeReadHandler(reader *v2read.Reader, now func() time.Time) http.Handler {
+func NewNativeReadHandler(reader *v2read.Reader, now func() time.Time, trieFind bool) http.Handler {
 	if now == nil {
 		now = time.Now
 	}
 	listener := NewCarbonserverListener(nil)
 	listener.nativeArchive = &nativeArchiveReader{reader: reader, now: now}
+	listener.SetTrieIndex(trieFind)
+	listener.SetMaxGlobs(100)
+	listener.SetMaxMetricsGlobbed(10_000_000)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/render/", listener.renderHandler)
 	mux.HandleFunc("/info/", listener.infoHandler)
+	mux.HandleFunc("/metrics/find/", listener.findHandler)
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		req.Body = http.MaxBytesReader(w, req.Body, 1<<20)
 		mux.ServeHTTP(w, req)

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	_ "net/http/pprof" // skipcq: GO-S2108
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -122,7 +123,10 @@ func (listener *CarbonserverListener) findHandler(wr http.ResponseWriter, req *h
 		var code int
 		var reason string
 		var nf errorNotFound
-		if errors.As(err, &nf) {
+		if listener.nativeArchive != nil && errors.Is(err, os.ErrClosed) {
+			reason = "Native snapshot is closed"
+			code = http.StatusServiceUnavailable
+		} else if errors.As(err, &nf) {
 			reason = "Not Found"
 			code = http.StatusNotFound
 		} else {
@@ -266,7 +270,13 @@ func getProtoV2FindResponse(expandedGlob globs, query string) *protov2.GlobRespo
 
 func (listener *CarbonserverListener) findMetrics(ctx context.Context, logger *zap.Logger, t0 time.Time, format responseFormat, names []string) (*findResponse, error) {
 	var result findResponse
-	expandedGlobs, _, err := listener.getExpandedGlobsWithCache(ctx, logger, "find", names)
+	var expandedGlobs []globs
+	var err error
+	if listener.nativeArchive != nil {
+		expandedGlobs, err = listener.getNativeFindGlobs(ctx, logger, names)
+	} else {
+		expandedGlobs, _, err = listener.getExpandedGlobsWithCache(ctx, logger, "find", names)
+	}
 	if expandedGlobs == nil {
 		return nil, err
 	}
@@ -358,14 +368,17 @@ func (listener *CarbonserverListener) findMetrics(ctx context.Context, logger *z
 }
 
 func (listener *CarbonserverListener) getExpandedGlobs(ctx context.Context, logger *zap.Logger, t0 time.Time, names []string) ([]globs, error) {
-	var expandedGlobs []globs
-	var errors []error
-	var err error
 	expGlobResultChan := make(chan *ExpandedGlobResponse, len(names))
-
 	for _, name := range names {
 		go listener.expandGlobs(ctx, name, expGlobResultChan)
 	}
+	return listener.collectExpandedGlobs(ctx, logger, t0, names, expGlobResultChan)
+}
+
+func (listener *CarbonserverListener) collectExpandedGlobs(ctx context.Context, logger *zap.Logger, t0 time.Time, names []string, expGlobResultChan <-chan *ExpandedGlobResponse) ([]globs, error) {
+	var expandedGlobs []globs
+	var errors []error
+	var err error
 	responseCount := 0
 GATHER:
 	for {

@@ -39,7 +39,7 @@ type readFixtureMetric struct {
 	grid []chunkstore.Retention
 }
 
-func makeNativeReadFixture(t *testing.T, now, month int64) (string, string, []readFixtureMetric) {
+func makeNativeReadFixture(t *testing.T, now, month int64, extra ...string) (string, string, []readFixtureMetric) {
 	t.Helper()
 	dir := t.TempDir()
 	whisperDir := filepath.Join(dir, "whisper")
@@ -121,22 +121,24 @@ func makeNativeReadFixture(t *testing.T, now, month int64) (string, string, []re
 			metrics = append(metrics, readFixtureMetric{name, retentions})
 		}
 	}
-	// A metric with policy and an entirely empty archive.
-	name := "fixture.archive.empty"
-	empty := []chunkstore.Retention{{Step: 1, Count: 64}}
-	_, err = store.CreateFromSnapshot(t.Context(), chunkstore.Snapshot{
-		Metadata: chunkstore.Metadata{MetricConfig: chunkstore.MetricConfig{
-			Name: name, Retentions: empty, AggregationMethod: chunkstore.Average,
-		}},
-		Archives: []chunkstore.Archive{{Retention: empty[0]}},
-	})
-	requireNativeRead(t, err)
-	path := filepath.Join(whisperDir, strings.ReplaceAll(name, ".", "/")+".wsp")
-	w, err := whisper.Create(path, whisper.NewRetentionsNoPointer([]whisper.Retention{whisper.NewRetention(1, 64)}), whisper.Average, 0)
-	requireNativeRead(t, err)
-	requireNativeRead(t, w.Close())
-	plan.Names = append(plan.Names, name)
-	metrics = append(metrics, readFixtureMetric{name, empty})
+	// Metrics with policy and entirely empty archives are still discoverable.
+	for _, name := range append([]string{"fixture.archive.empty"}, extra...) {
+		empty := []chunkstore.Retention{{Step: 1, Count: 64}}
+		_, err = store.CreateFromSnapshot(t.Context(), chunkstore.Snapshot{
+			Metadata: chunkstore.Metadata{MetricConfig: chunkstore.MetricConfig{
+				Name: name, Retentions: empty, AggregationMethod: chunkstore.Average,
+			}},
+			Archives: []chunkstore.Archive{{Retention: empty[0]}},
+		})
+		requireNativeRead(t, err)
+		path := filepath.Join(whisperDir, strings.ReplaceAll(name, ".", "/")+".wsp")
+		requireNativeRead(t, os.MkdirAll(filepath.Dir(path), 0700))
+		w, err := whisper.Create(path, whisper.NewRetentionsNoPointer([]whisper.Retention{whisper.NewRetention(1, 64)}), whisper.Average, 0)
+		requireNativeRead(t, err)
+		requireNativeRead(t, w.Close())
+		plan.Names = append(plan.Names, name)
+		metrics = append(metrics, readFixtureMetric{name, empty})
+	}
 
 	requireNativeRead(t, store.Flush())
 	requireNativeRead(t, store.Checkpoint(checkpoint))
@@ -177,10 +179,10 @@ func TestNativeReadWireParityAndClose(t *testing.T) {
 	owner, err := v2core.OpenReadOnly(t.Context(), dir)
 	requireNativeRead(t, err)
 	t.Cleanup(func() { requireNativeRead(t, owner.Close()) })
-	reader, err := v2read.New(owner)
+	reader, err := v2read.New(t.Context(), owner)
 	requireNativeRead(t, err)
 	t.Cleanup(func() { requireNativeRead(t, reader.Close()) })
-	native := NewNativeReadHandler(reader, clock)
+	native := NewNativeReadHandler(reader, clock, true)
 	classic := NewCarbonserverListener(func(string) []points.Point { return nil })
 	classic.SetWhisperData(whisperDir)
 	classic.SetMaxMetricsRendered(100)
