@@ -10,6 +10,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/sstable"
 
 	"github.com/go-graphite/go-carbon/internal/partsformat"
@@ -235,11 +236,24 @@ func (p *PinnedPart) scanPacked(ctx context.Context, start, lo, hi []byte, reuse
 	return it.Error()
 }
 
+const (
+	metricTableCacheBytes  = 1 << 20
+	metricTableCacheShards = 4
+)
+
+// Share the budget across all pinned metric readers in this process.
+// Pebble assigns each reader a separate cache ID, so a replacement table
+// cannot see blocks from an older pin at the same path.
+var metricTableCache = sync.OnceValue(func() *pebble.Cache {
+	return pebble.NewCacheWithShards(metricTableCacheBytes, metricTableCacheShards)
+})
+
 func (p *PinnedPart) metricReader(mode ReadMode) (*sstable.Reader, error) {
 	p.metricMu.Lock()
 	defer p.metricMu.Unlock()
 	if p.metricTable == nil {
-		reader, err := openPartTable(borrowedPartFile{p.file}, p.head.Bytes, mode)
+		reader, err := openPartTableWithOptions(borrowedPartFile{p.file}, p.head.Bytes, mode,
+			sstable.ReaderOptions{Cache: metricTableCache()})
 		if err != nil {
 			return nil, err
 		}
