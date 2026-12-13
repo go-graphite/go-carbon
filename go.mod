@@ -120,6 +120,8 @@ require (
 	github.com/prometheus/sigv4 v0.4.1 // indirect
 	github.com/rs/cors v1.11.1 // indirect
 	github.com/sean-/seed v0.0.0-20170313163322-e2103e2c3529 // indirect
+	github.com/shurcooL/httpfs v0.0.0-20230704072500-f1e31cf0ba5c // indirect
+	github.com/shurcooL/vfsgen v0.0.0-20200824052919-0d455de96546 // indirect
 	github.com/twmb/franz-go v1.21.2 // indirect
 	github.com/twmb/franz-go/pkg/kmsg v1.13.1 // indirect
 	github.com/twmb/franz-go/plugin/kslog v1.0.0 // indirect
@@ -203,6 +205,7 @@ require (
 	github.com/onsi/ginkgo v1.14.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.31
 	github.com/prometheus/alertmanager v0.33.1
+	github.com/prometheus/alertmanager-legacy-ui v0.27.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/prometheus/common v0.72.0
 	github.com/prometheus/procfs v0.22.0
@@ -235,3 +238,7 @@ replace github.com/cockroachdb/pebble => github.com/go-graphite/pebble v1.1.6-0.
 // Keep the daemon and storectl on Pebble's zstd version.
 // Alertmanager brings in the excluded version through memberlist's codec.
 exclude github.com/DataDog/zstd v1.5.2
+
+// The stock v0.27.0 Elm assets match the bundle served by Mimir 3.0.1.
+// Keep the asset bundle separate from the upstream runtime dependency.
+replace github.com/prometheus/alertmanager-legacy-ui => github.com/prometheus/alertmanager v0.27.0
