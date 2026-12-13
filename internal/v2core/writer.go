@@ -7,6 +7,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -14,10 +15,11 @@ import (
 // Writer owns a bootstrapped packed root and commits bounded applications.
 // Its caller must serialize Apply and Close.
 type Writer struct {
-	owner    *Engine
-	state    replayState
-	failed   error
-	closeErr error
+	diagnostics *WriterObservation
+	owner       *Engine
+	state       replayState
+	failed      error
+	closeErr    error
 }
 
 type writerStartStep uint8
@@ -93,7 +95,8 @@ func openWriter(ctx context.Context, root string, reads bool, observe func(write
 			return nil, err
 		}
 	}
-	w := &Writer{owner: e, state: replayState{meta: e.meta, stats: e.l0Stats}}
+	diagnostics := newWriterObservation(e.ownerView, time.Now)
+	w := &Writer{owner: e, diagnostics: diagnostics, state: replayState{meta: e.meta, stats: e.l0Stats, diagnostics: diagnostics}}
 	if reads {
 		if err := e.indexRecoveredPending(ctx); err != nil {
 			return nil, err
@@ -139,3 +142,6 @@ func (w *Writer) Close() error {
 	}
 	return w.closeErr
 }
+
+// Observation returns the process-local counters for this writer.
+func (w *Writer) Observation() *WriterObservation { return w.diagnostics }

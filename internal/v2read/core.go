@@ -40,6 +40,7 @@ type Reader struct {
 
 	mu     sync.RWMutex
 	closed atomic.Bool
+	reads  readCounters
 }
 
 // New pins the current committed view. The caller must Close the reader

@@ -88,6 +88,7 @@ type App struct {
 	Carbonserver           *carbonserver.CarbonserverListener
 	MetricStore            *store.Store
 	v2Graphite             *v2GraphiteRead
+	v2Metrics              *v2Metrics
 	v2Mirror               *shadowMirror
 	mirrorState            *persister.MirrorState
 	migrationLifecycle     sync.Mutex
@@ -718,6 +719,7 @@ func (app *App) stopAll() {
 		_ = app.Cache.SetWriteoutBatching(0, 0)
 	}
 	<-app.stopListeners()
+	app.stopV2Metrics()
 	if app.v2Graphite != nil {
 		if err := app.v2Graphite.close(); err != nil {
 			zapwriter.Logger("app").Error("close native Graphite archive", zap.Error(err))
@@ -978,6 +980,9 @@ func (app *App) Start() (err error) {
 		if err != nil {
 			return err
 		}
+		if err = app.startV2Metrics(app.v2Graphite.owner.Observation().Snapshot, app.v2Graphite.reader); err != nil {
+			return err
+		}
 	}
 	if conf.Dump.Enabled && conf.Dump.Path != "" {
 		storeRoot := ""
@@ -1180,6 +1185,9 @@ func (app *App) startStorage() (core *cache.Cache, err error) {
 	core = cache.New()
 	if path := conf.mirrorPath(); path != "" {
 		mirror := newShadowMirror()
+		if err := app.startV2Metrics(mirror.observation, nil); err != nil {
+			return nil, err
+		}
 		if app.PromRegisterer != nil {
 			if err := app.PromRegisterer.Register(mirror); err != nil {
 				return nil, fmt.Errorf("register native Graphite shadow metrics: %w", err)

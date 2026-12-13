@@ -42,7 +42,7 @@ func (c *Cache) AdmissionStats() AdmissionStats {
 // divert keeps a failed diversion distinct from successful handoff buffering.
 // A failed write may have written a prefix; count all affected points rather
 // than claiming that none of the batch reached the diversion destination.
-func (c *Cache) divert(write func(*points.Points) error, p *points.Points, checkCreation, inCache bool) {
+func (c *Cache) divert(write func(*points.Points) error, p *points.Points, checkCreation, inCache, internal bool) {
 	if checkCreation && c.creationThrottle != nil && c.creationThrottle(p, inCache) {
 		c.stat.divertThrottled.Add(uint64(len(p.Data)))
 		return
@@ -51,7 +51,7 @@ func (c *Cache) divert(write func(*points.Points) error, p *points.Points, check
 		c.stat.xlogFailedPoints.Add(uint64(len(p.Data)))
 	} else {
 		c.stat.xlogDivertedPoints.Add(uint64(len(p.Data)))
-		if checkCreation && c.observeAdmission != nil {
+		if c.observeAdmission != nil && checkCreation && !internal {
 			c.observeAdmission(p.Metric, p.Data)
 		}
 	}

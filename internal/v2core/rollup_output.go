@@ -143,7 +143,7 @@ func (e *Engine) removeRollupStage() error {
 	return syncL0Dir(ownerL0FS{e.root}, rollupDir)
 }
 
-func (e *Engine) stageRollupChunks(ctx context.Context, opts maintenanceOptions, checkpoint rollupCheckpoint, jobs []rollupJob) ([]rollupChunk, error) {
+func (e *Engine) stageRollupChunks(ctx context.Context, opts maintenanceOptions, checkpoint rollupCheckpoint, jobs []rollupJob, stats *rollupWorkerStats) ([]rollupChunk, error) {
 	if len(jobs) == 0 {
 		return nil, nil
 	}
@@ -160,7 +160,7 @@ func (e *Engine) stageRollupChunks(ctx context.Context, opts maintenanceOptions,
 	}
 	gen := checkpoint.generation()
 	chunks := make([]rollupChunk, len(jobs))
-	if err := runRollupWorkers(ctx, opts.Rollup.Workers, len(jobs), func(ctx context.Context, _, i int) error {
+	if err := runRollupWorkers(ctx, opts.Rollup.Workers, len(jobs), stats, func(ctx context.Context, _, i int) error {
 		c := &chunks[i]
 		c.cursor, c.index = checkpoint.Cursor, uint32(i)
 		var err error

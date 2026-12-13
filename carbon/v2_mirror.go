@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2daemon"
 	"github.com/go-graphite/go-carbon/internal/v2recv"
 	"github.com/go-graphite/go-carbon/points"
@@ -70,6 +71,7 @@ type shadowMirror struct {
 	wake chan struct{}
 	done chan struct{}
 
+	native     atomic.Pointer[v2core.WriterObservation]
 	committed  atomic.Uint64
 	dropped    atomic.Uint64
 	registered bool
@@ -180,10 +182,18 @@ func (m *shadowMirror) run(path string) {
 		logger.Warn("classic shadow unavailable", zap.Error(err))
 		return
 	}
+	m.native.Store(native.Observation())
 	err = m.drain(native.Apply, native.ClaimLive())
 	if err = errors.Join(err, native.Close()); err != nil {
 		logger.Warn("classic shadow stopped", zap.Error(err))
 	}
+}
+
+func (m *shadowMirror) observation() v2core.Observation {
+	if owner := m.native.Load(); owner != nil {
+		return owner.Snapshot()
+	}
+	return v2core.Observation{}
 }
 
 func (m *shadowMirror) Describe(ch chan<- *prometheus.Desc) {

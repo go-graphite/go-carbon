@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"runtime"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -78,7 +79,18 @@ func NewCollector(app *App) *Collector {
 	logger = logger.With(zap.String("endpoint", c.endpoint))
 	c.logger = logger
 
-	c.startSender(app.Cache.Add, endpoint, logger)
+	store := app.Cache.Add
+	if app.v2Mirror != nil {
+		prefix := c.graphPrefix + "." + v2MetricsModule + "."
+		store = func(p *points.Points) {
+			if strings.HasPrefix(p.Metric, prefix) {
+				app.Cache.AddInternal(p)
+				return
+			}
+			app.Cache.Add(p)
+		}
+	}
+	c.startSender(store, endpoint, logger)
 
 	sendCallback := c.statCallback
 
@@ -106,6 +118,10 @@ func NewCollector(app *App) *Collector {
 	}
 	if l := app.inputLog.Load(); l != nil {
 		c.stats = append(c.stats, moduleCallback("inputLog", inputLogStats{l}))
+	}
+
+	if app.v2Metrics != nil {
+		c.stats = append(c.stats, moduleCallback(v2MetricsModule, app.v2Metrics))
 	}
 
 	if app.Carbonserver != nil {

@@ -214,7 +214,7 @@ type streamPointHint struct {
 // and publishes the hint before unlocking, including for an existing rejected item.
 func (c *Cache) refreshStreamPoint(series *StreamSeries, value float64, ts int64) {
 	binding := streamPointHint{name: series.name, hash: series.hash, hint: &series.hint, series: series}
-	c.addWaiting(points.OnePoint(series.name, value, ts), false, false, &binding)
+	c.addWaiting(points.OnePoint(series.name, value, ts), false, false, &binding, false)
 }
 
 // StreamSeriesIndexBytes reports the fixed-width weak index capacity. Series

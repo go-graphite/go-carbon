@@ -143,7 +143,7 @@ func indexRollupSources(parts []part) rollupSources {
 	return out
 }
 
-func (e *Engine) readRollupInputs(ctx context.Context, sources rollupSources, ids []uint64, scratch []rollupInput) error {
+func (e *Engine) readRollupInputs(ctx context.Context, sources rollupSources, ids []uint64, scratch []rollupInput) (cells int, err error) {
 	var pins []*v2part.PinnedPart
 	var lastShard uint16 = v2part.GroupVShard
 	byID := make(map[uint64]*rollupInput, len(ids))
@@ -159,9 +159,8 @@ func (e *Engine) readRollupInputs(ctx context.Context, sources rollupSources, id
 			}
 		}
 	}
-	var cells int
 	if len(byID) == 0 {
-		return nil
+		return cells, nil
 	}
 	_, loShard, loID := UnpackID(ids[0])
 	_, hiShard, hiID := UnpackID(ids[len(ids)-1])
@@ -186,10 +185,10 @@ func (e *Engine) readRollupInputs(ctx context.Context, sources rollupSources, id
 			version := rollupVersion{p, order, row.Replayed, correction}
 			old, exists := versions[k.BlockStart]
 			if !exists {
-				cells++
-				if cells > maxRollupScratchCells {
+				if cells == maxRollupScratchCells {
 					return errRollupScratch
 				}
+				cells++
 			} else {
 				switch compareRollupVersion(version, old) {
 				case -1:
@@ -204,7 +203,7 @@ func (e *Engine) readRollupInputs(ctx context.Context, sources rollupSources, id
 			versions[k.BlockStart] = version
 			return nil
 		}); err != nil {
-			return err
+			return cells, err
 		}
 	}
 	for _, input := range byID {
@@ -220,7 +219,7 @@ func (e *Engine) readRollupInputs(ctx context.Context, sources rollupSources, id
 		}
 	}
 	if e.meta.Rollups == nil || e.meta.Rollups.Current == nil {
-		return nil
+		return cells, nil
 	}
 	current := e.rollups.current
 	start, _ := slices.BinarySearchFunc(current, ids[0], func(c rollupChunk, id uint64) int {
@@ -245,16 +244,16 @@ func (e *Engine) readRollupInputs(ctx context.Context, sources rollupSources, id
 		}
 		if err := scanRollupChunk(ctx, e.root, e.packed, c, e.meta.Rollups.Current.Through, func(cell RollupCell) error {
 			if input := byID[cell.ID]; input != nil {
-				cells++
-				if cells > maxRollupScratchCells {
+				if cells == maxRollupScratchCells {
 					return errRollupScratch
 				}
+				cells++
 				input.previous[cell.Archive] = append(input.previous[cell.Archive], cell.Sample)
 			}
 			return nil
 		}); err != nil {
-			return err
+			return cells, err
 		}
 	}
-	return nil
+	return cells, nil
 }
