@@ -30,6 +30,9 @@ func (e *Evaluator) Handler() http.Handler {
 	for _, path := range []string{RulesPath, AlertsPath} {
 		mux.HandleFunc(path, e.serveRuntime)
 	}
+	if e.notify != nil {
+		mux.Handle("GET /metrics", e.notify.MetricsHandler())
+	}
 	return mux
 }
 

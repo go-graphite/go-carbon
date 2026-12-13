@@ -17,6 +17,7 @@ import (
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/rules"
 
+	"github.com/go-graphite/go-carbon/internal/promruler/rulenotify"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestate"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
@@ -39,6 +40,7 @@ type Options struct {
 	Interval, QueryOffset time.Duration
 	PollInterval, Timeout time.Duration
 	Logger                *slog.Logger
+	Notification          *rulenotify.Config
 }
 
 type Evaluator struct {
@@ -49,6 +51,7 @@ type Evaluator struct {
 	manager *rules.Manager
 	prom    *rules.ManagerOptions
 	state   *rulestate.Reader
+	notify  *rulenotify.Tenant
 
 	reload sync.Mutex   // guards the group loader and serializes refreshes
 	mu     sync.RWMutex // guards publication and runtime API reads
@@ -148,6 +151,16 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 		Parser:                 e.loader.parser,
 		// Isolate metric state from the host application's default registry.
 		Metrics: rules.NewGroupMetrics(nil),
+	}
+	if opts.Notification != nil {
+		n, err := rulenotify.NewTenant(opts.Tenant, *opts.Notification, opts.Logger)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("configure rule notifications: %w", err)
+		}
+		e.notify = n
+		e.prom.ExternalURL = n.ExternalURL()
+		e.prom.NotifyFunc = n.Notify()
 	}
 	e.manager = rules.NewManager(e.prom)
 	e.runGroup = e.schedule
@@ -251,6 +264,9 @@ func (e *Evaluator) Close() {
 		<-w.done
 	}
 	clear(e.groups)
+	if e.notify != nil {
+		e.notify.Close()
+	}
 }
 
 func (e *Evaluator) load(config []rulestore.Group) (map[string]*worker, error) {
@@ -277,7 +293,7 @@ func (e *Evaluator) load(config []rulestore.Group) (map[string]*worker, error) {
 			namespace: cfg.Namespace, aligned: cfg.AlignEvaluationTimeOnInterval,
 		}
 	}
-	groups, problems := e.manager.LoadGroups(e.opts.Interval, labels.EmptyLabels(), "", nil, false, names...)
+	groups, problems := e.manager.LoadGroups(e.opts.Interval, labels.EmptyLabels(), e.prom.ExternalURL.String(), nil, false, names...)
 	if len(problems) > 0 {
 		return nil, errors.Join(problems...)
 	}
