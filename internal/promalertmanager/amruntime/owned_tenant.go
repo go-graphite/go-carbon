@@ -36,8 +36,8 @@ func (r *Runtime) readOwnedCheckpoint(ctx context.Context, id string) (alertstor
 }
 
 // syncOwnedTenant holds the tenant slot lock throughout a role transition.
-// Standby and owner use separate runtimes, so promotion cannot retain stale
-// silences, notification logs or locally submitted alerts.
+// Without peers the promoted runtime is rebuilt from the checkpoint. A
+// replicated standby retains its live state and merges the fenced checkpoint.
 func (r *Runtime) syncOwnedTenant(ctx context.Context, id string, slot *tenantSlot, initialize bool) error {
 	var roleErr error
 	if slot.grant.tag != "" {
@@ -61,10 +61,7 @@ func (r *Runtime) syncOwnedTenant(ctx context.Context, id string, slot *tenantSl
 		}
 	}
 	if !found && !initialize {
-		if slot.current != nil {
-			slot.current.close()
-			slot.current = nil
-		}
+		slot.clearStandby()
 		return roleErr
 	}
 	if roleErr == nil && !r.now().Before(slot.retryAfter) {
@@ -125,6 +122,9 @@ func (r *Runtime) promote(ctx context.Context, id string, slot *tenantSlot, init
 		return errOwnershipLost
 	}
 	authority := newDeliveryAuthority(r.now, next.record.Expires)
+	if r.replication != nil {
+		return r.promoteWithPeers(ctx, id, slot, obj, checkpoint, authority, next, newTag)
+	}
 	t, err := r.startTenant(ctx, id, obj, &checkpoint, authority)
 	if err != nil {
 		authority.revoke()
@@ -148,7 +148,11 @@ func (r *Runtime) loadStandby(ctx context.Context, id string, slot *tenantSlot, 
 	if err != nil && (slot.current != nil || !errors.As(err, &invalid)) {
 		return err
 	}
-	if slot.current != nil && slot.checkpointTag == tag {
+	if slot.current != nil && (slot.checkpointTag == tag || r.replication != nil) {
+		if slot.checkpointTag != tag {
+			slot.current.state.MergeCheckpoint(checkpoint, slot.current.logger)
+			slot.checkpointTag = tag
+		}
 		return r.apply(slot.current, id, obj)
 	}
 	t, startErr := r.startTenant(ctx, id, obj, &checkpoint, nil)
@@ -201,12 +205,25 @@ func (r *Runtime) stopOwner(ctx context.Context, id string, slot *tenantSlot, fl
 	t, old := slot.current, slot.grant
 	t.authority.revoke()
 	t.close()
-	var err error
+	var checkpointErr, drainErr error
 	if flush && remainingOwnership(r.now(), old.record.Expires) > 0 {
-		err = r.writeOwnerCheckpoint(ctx, slot)
+		checkpointErr = r.writeOwnerCheckpoint(ctx, slot)
+		if t.replica != nil && checkpointErr == nil {
+			remaining := remainingOwnership(r.now(), old.record.Expires) - r.opts.Ownership.BucketTimeout
+			if remaining > 0 {
+				drainCtx, cancel := context.WithTimeout(ctx, remaining)
+				drainErr = t.replica.drain(drainCtx)
+				cancel()
+			} else {
+				drainErr = errOwnershipLost
+			}
+		}
+	}
+	if t.replica != nil {
+		t.replica.stop()
 	}
 	slot.current, slot.grant = nil, grant{}
-	return errors.Join(err, r.release(ctx, id, old))
+	return errors.Join(checkpointErr, drainErr, r.release(ctx, id, old))
 }
 
 func (r *Runtime) retireOwnedTenant(ctx context.Context, id string, slot *tenantSlot) error {
@@ -214,8 +231,13 @@ func (r *Runtime) retireOwnedTenant(ctx context.Context, id string, slot *tenant
 	defer cancel()
 	slot.current.authority.revoke()
 	slot.current.close()
-	_, err := r.opts.Store.PutCheckpointIfMatch(ctxWrite, id, alertstore.Checkpoint{}, slot.checkpointTag)
 	old := slot.grant
+	if replica := slot.current.replica; replica != nil {
+		replica.stop()
+		old.record.Retired = old.record.Generation
+		slot.retiredGeneration = old.record.Retired
+	}
+	_, err := r.opts.Store.PutCheckpointIfMatch(ctxWrite, id, alertstore.Checkpoint{}, slot.checkpointTag)
 	slot.current, slot.grant = nil, grant{}
 	return errors.Join(err, r.release(ctx, id, old))
 }

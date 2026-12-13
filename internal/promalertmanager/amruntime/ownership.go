@@ -26,6 +26,7 @@ type ownershipRecord struct {
 	Owner      string    `json:"owner"`
 	Expires    time.Time `json:"expires"`
 	Generation uint64    `json:"generation"`
+	Retired    uint64    `json:"retired,omitempty"`
 }
 
 type grant struct {
@@ -54,7 +55,8 @@ func (r *Runtime) readGrant(ctx context.Context, id string) (grant, error) {
 	if err := json.Unmarshal(body, &record); err != nil {
 		return grant{}, fmt.Errorf("%w: %w", errInvalidOwnership, err)
 	}
-	if tag == "" || record.Generation == 0 || (record.Owner == "") != record.Expires.IsZero() {
+	if tag == "" || record.Generation == 0 || record.Retired > record.Generation ||
+		(record.Owner == "") != record.Expires.IsZero() {
 		return grant{}, errInvalidOwnership
 	}
 	return grant{record: record, tag: tag}, nil
@@ -87,7 +89,7 @@ func (r *Runtime) claim(ctx context.Context, id string) (grant, error) {
 		return grant{}, errInvalidOwnership
 	}
 	return r.writeGrant(ctx, id, ownershipRecord{
-		Owner: r.ownerID, Expires: now.Add(r.opts.Ownership.TTL), Generation: prior.record.Generation + 1,
+		Owner: r.ownerID, Expires: now.Add(r.opts.Ownership.TTL), Generation: prior.record.Generation + 1, Retired: prior.record.Retired,
 	}, prior.tag)
 }
 
@@ -119,7 +121,7 @@ func (r *Runtime) renew(ctx context.Context, id string, slot *tenantSlot) error 
 }
 
 func (r *Runtime) release(ctx context.Context, id string, old grant) error {
-	_, err := r.writeGrant(ctx, id, ownershipRecord{Generation: old.record.Generation}, old.tag)
+	_, err := r.writeGrant(ctx, id, ownershipRecord{Generation: old.record.Generation, Retired: old.record.Retired}, old.tag)
 	if errors.Is(err, alertstore.ErrPreconditionFailed) {
 		// Already superseded. Never reread and overwrite the winner.
 		return nil

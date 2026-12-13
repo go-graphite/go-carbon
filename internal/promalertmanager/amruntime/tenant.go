@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/alertmanager/inhibit"
 	"github.com/prometheus/alertmanager/marker"
 	"github.com/prometheus/alertmanager/notify"
+	"github.com/prometheus/alertmanager/provider"
 	"github.com/prometheus/alertmanager/provider/mem"
 	"github.com/prometheus/alertmanager/silence"
 	"github.com/prometheus/alertmanager/template"
@@ -46,6 +47,8 @@ type tenantRuntime struct {
 	state         *alertsapi.RuntimeState
 	authority     *deliveryAuthority
 	alerts        *mem.Alerts
+	peerAlerts    *replicatedProvider
+	replica       *replicaSource
 	handler       http.Handler
 	api           *api.API
 	marker        marker.GroupMarker
@@ -72,6 +75,12 @@ func (r *Runtime) startTenant(ctx context.Context, id string, obj alertstore.Con
 	if err != nil {
 		return nil, err
 	}
+	return r.startTenantWithState(id, obj, state, authority, reg, logger)
+}
+
+func (r *Runtime) startTenantWithState(id string, obj alertstore.Config, state *alertsapi.RuntimeState,
+	authority *deliveryAuthority, reg *prometheus.Registry, logger *slog.Logger,
+) (*tenantRuntime, error) {
 	recorder := eventrecorder.NopRecorder()
 	silencer := silence.NewSilencer(state.Silences, logger, recorder)
 	alertStatus := &tenantAlertStatus{Silencer: silencer, alerts: make(map[model.Fingerprint]dispatchedAlertStatus)}
@@ -83,13 +92,18 @@ func (r *Runtime) startTenant(ctx context.Context, id string, obj alertstore.Con
 		logger: logger, state: state, authority: authority, alerts: alerts, marker: marker.NewGroupMarker(), silencer: silencer,
 		pipelines: notify.NewPipelineBuilder(reg, featurecontrol.NoopFlags{}, recorder), alertStatus: alertStatus,
 	}
+	var apiAlerts provider.Alerts = alerts
+	if r.replication != nil {
+		t.peerAlerts = &replicatedProvider{Alerts: alerts}
+		apiAlerts = t.peerAlerts
+	}
 	requestDuration := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name: "alertmanager_http_request_duration_seconds",
 		Help: "Time spent serving the Alertmanager API.",
 	}, []string{"handler", "method", "code"})
 	reg.MustRegister(requestDuration)
 	t.api, err = api.New(api.Options{
-		Alerts: alerts, Silences: state.Silences, GroupMutedFunc: t.marker.Muted,
+		Alerts: apiAlerts, Silences: state.Silences, GroupMutedFunc: t.marker.Muted,
 		Logger: logger, Registry: reg, Peer: tenantStatus{}, RequestDuration: requestDuration,
 		GroupFunc: func(ctx context.Context, rf func(*dispatch.Route) bool, af func(*types.Alert, time.Time) bool) (dispatch.AlertGroups, map[model.Fingerprint][]string, error) {
 			return t.dispatcher.Groups(ctx, rf, af)
@@ -106,9 +120,25 @@ func (r *Runtime) startTenant(ctx context.Context, id string, obj alertstore.Con
 	return t, nil
 }
 
+// A newer full transfer describes the owner's pending set, including alerts
+// already removed by its provider GC. Keep the two mergeable native states
+// and replace the passive provider before applying that set.
+func (r *Runtime) resetStandbyAlerts(t *tenantRuntime, id string, obj alertstore.Config) (*tenantRuntime, error) {
+	next, err := r.startTenantWithState(id, obj, t.state, nil, prometheus.NewRegistry(), t.logger)
+	if err != nil {
+		return nil, err
+	}
+	t.close()
+	return next, nil
+}
+
 func (r *Runtime) apply(t *tenantRuntime, id string, obj alertstore.Config) error {
+	return r.configure(t, id, obj, t.authority)
+}
+
+func (r *Runtime) configure(t *tenantRuntime, id string, obj alertstore.Config, authority *deliveryAuthority) error {
 	encoded := obj.Encode()
-	if bytes.Equal(encoded, t.config) {
+	if t.authority == authority && bytes.Equal(encoded, t.config) {
 		return nil
 	}
 	cfg, err := alertsapi.ParseRuntimeConfig(obj.RawConfig)
@@ -125,15 +155,21 @@ func (r *Runtime) apply(t *tenantRuntime, id string, obj alertstore.Config) erro
 	used := make(map[string]bool)
 	routes.Walk(func(route *dispatch.Route) { used[route.RouteOpts.Receiver] = true })
 	integrations := make(map[string][]notify.Integration, len(used))
-	if r.opts.Ownership == nil || t.authority != nil {
+	if r.opts.Ownership == nil || authority != nil {
 		for _, receiver := range cfg.Receivers {
 			if !used[receiver.Name] {
 				continue
 			}
-			integrations[receiver.Name], err = r.shadowIntegrations(receiver, tmpl, t.logger, t.authority)
+			integrations[receiver.Name], err = r.shadowIntegrations(receiver, tmpl, t.logger, authority)
 			if err != nil {
 				return fmt.Errorf("build receiver %q: %w", receiver.Name, err)
 			}
+		}
+	} else if r.replication != nil {
+		// Run the stock grouping and muting stages on the standby so
+		// replicated alerts appear in the API. Only the owner has notifiers.
+		for receiver := range used {
+			integrations[receiver] = nil
 		}
 	}
 	intervals := make(map[string][]timeinterval.TimeInterval)
@@ -149,6 +185,7 @@ func (r *Runtime) apply(t *tenantRuntime, id string, obj alertstore.Config) erro
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.stopDispatch()
+	t.authority = authority
 	recorder := eventrecorder.NopRecorder()
 	inhibitor := inhibit.NewInhibitor(t.alerts, cfg.InhibitRules, t.logger, recorder)
 	pipeline := &runningPipeline{Stage: t.pipelines.New(integrations, func() time.Duration { return 0 }, inhibitor,

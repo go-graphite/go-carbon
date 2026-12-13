@@ -34,6 +34,9 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 	ttl := flags.Duration("ownership-ttl", 30*time.Second, "checkpoint ownership time to live")
 	skew := flags.Duration("ownership-skew-margin", 2*time.Second, "minimum wait after another owner's expiry")
 	bucketTimeout := flags.Duration("bucket-timeout", 2*time.Second, "timeout per ownership bucket operation")
+	peers := flags.String("peers", "", "comma-separated internal Alertmanager peer URL origins")
+	peerListen := flags.String("peer-listen", "", "separate loopback address and port for authenticated replication")
+	peerSecret := flags.String("peer-secret-file", "", "file containing the shared peer HMAC key")
 	var s3 s3Options
 	s3.bind(flags)
 	if err := flags.Parse(args); err != nil {
@@ -58,6 +61,32 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 	address, err := netip.ParseAddrPort(*listen)
 	if err != nil || !address.Addr().IsLoopback() {
 		return fmt.Errorf("-listen must be a loopback IP address and port, got %q", *listen)
+	}
+	var peerOptions *amruntime.PeerOptions
+	var peerListener net.Listener
+	if *peers != "" {
+		if !*owned || *peerListen == "" || *peerSecret == "" {
+			return errors.New("-peers requires -checkpoint-ownership, -peer-listen and -peer-secret-file")
+		}
+		peerAddress, err := netip.ParseAddrPort(*peerListen)
+		if err != nil || !peerAddress.Addr().IsLoopback() {
+			return errors.New("-peer-listen must be a loopback IP address and port")
+		}
+		secret, err := readPeerSecret(*peerSecret)
+		if err != nil {
+			return err
+		}
+		peerOptions = &amruntime.PeerOptions{URLs: strings.Split(*peers, ","), Secret: secret}
+		for i, peer := range peerOptions.URLs {
+			peerOptions.URLs[i] = strings.TrimSpace(peer)
+		}
+		peerListener, err = net.Listen("tcp", peerAddress.String())
+		if err != nil {
+			return err
+		}
+		defer peerListener.Close()
+	} else if *peerListen != "" || *peerSecret != "" {
+		return errors.New("-peer-listen and -peer-secret-file require -peers")
 	}
 	var bucket alertstore.Bucket
 	if s3.bucket != "" {
@@ -98,7 +127,7 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 	runtime, err := amruntime.New(amruntime.Options{
 		Store: alertstore.Store{Bucket: bucket}, Tenants: allowlist, AllTenants: allTenants,
 		ExternalURL: externalURL, ShadowAddress: *shadow,
-		PollInterval: *poll, PersistInterval: *persist, Retention: *retention, Ownership: ownership,
+		PollInterval: *poll, PersistInterval: *persist, Retention: *retention, Ownership: ownership, Peers: peerOptions,
 	})
 	if err != nil {
 		return err
@@ -115,8 +144,18 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 		runtime.Run(runCtx)
 	}()
 	fmt.Fprintln(out, "Listening on", listener.Addr())
-	serverDone := make(chan error, 1)
+	serverDone := make(chan error, 2)
 	go func() { serverDone <- server.Serve(listener) }()
+	var internal *http.Server
+	if peerListener != nil {
+		internal = &http.Server{
+			Handler: runtime.PeerHandler(), ReadTimeout: 5 * time.Second,
+			ReadHeaderTimeout: time.Second, WriteTimeout: 5 * time.Second,
+			IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10,
+		}
+		fmt.Fprintln(out, "Peer listener on", peerListener.Addr())
+		go func() { serverDone <- internal.Serve(peerListener) }()
+	}
 
 	var serveErr error
 	select {
@@ -125,13 +164,37 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 	}
 	stopRuntime()
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	shutdownErr := server.Shutdown(shutdown)
-	cancel()
-	if shutdownErr != nil {
-		shutdownErr = errors.Join(shutdownErr, server.Close())
+	shutdownErr := shutdownAlertmanagerServer(shutdown, server)
+	if internal != nil {
+		shutdownErr = errors.Join(shutdownErr, shutdownAlertmanagerServer(shutdown, internal))
 	}
+	cancel()
 	<-runtimeDone
 	flush, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return errors.Join(serveErr, shutdownErr, runtime.Close(flush))
+}
+
+func shutdownAlertmanagerServer(ctx context.Context, server *http.Server) error {
+	if err := server.Shutdown(ctx); err != nil {
+		return errors.Join(err, server.Close())
+	}
+	return nil
+}
+
+func readPeerSecret(path string) ([]byte, error) {
+	const maxBytes = 4096
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	secret, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(secret) < alertsapi.MinPeerSecretSize || len(secret) > maxBytes {
+		return nil, fmt.Errorf("peer secret file must contain %d–%d bytes", alertsapi.MinPeerSecretSize, maxBytes)
+	}
+	return secret, nil
 }
