@@ -24,6 +24,9 @@ type promHistoryS3Config struct {
 }
 
 func (c promHistoryTenantConfig) validate() error {
+	if err := mimirblocks.ValidateLookupCacheBytes(c.IndexLookupCacheBytes); err != nil {
+		return err
+	}
 	if c.StartupHeaderPrepareTimeout != nil && c.StartupHeaderPrepareTimeout.Value() <= 0 {
 		return errors.New("startup-header-prepare-timeout must be positive")
 	}
@@ -43,7 +46,7 @@ func (c promHistoryTenantConfig) validate() error {
 }
 
 func (c promHistoryTenantConfig) source() prompart.HistorySource {
-	source := prompart.HistorySource{FileBucket: c.FileBucket, CutoverMS: c.CutoverMS}
+	source := prompart.HistorySource{FileBucket: c.FileBucket, CutoverMS: c.CutoverMS, IndexLookupCacheBytes: c.IndexLookupCacheBytes}
 	if c.StartupHeaderPrepareTimeout != nil {
 		source.StartupTimeout = c.StartupHeaderPrepareTimeout.Value()
 	}
