@@ -18,6 +18,7 @@ import (
 	"github.com/prometheus/prometheus/rules"
 
 	"github.com/go-graphite/go-carbon/internal/promruler/rulefederation"
+	"github.com/go-graphite/go-carbon/internal/promruler/rulelease"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulenotify"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestate"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
@@ -46,17 +47,19 @@ type Options struct {
 	PollInterval, Timeout time.Duration
 	Logger                *slog.Logger
 	Notification          *rulenotify.Config
+	Ownership             rulelease.Store
 }
 
 type Evaluator struct {
-	opts    Options
-	ctx     context.Context
-	cancel  context.CancelFunc
-	loader  groupLoader
-	manager *rules.Manager
-	prom    *rules.ManagerOptions
-	state   *rulestate.Reader
-	notify  *rulenotify.Tenant
+	opts      Options
+	ctx       context.Context
+	cancel    context.CancelFunc
+	loader    groupLoader
+	manager   *rules.Manager
+	prom      *rules.ManagerOptions
+	state     *rulestate.Reader
+	notify    *rulenotify.Tenant
+	ownership *ownershipMetrics
 
 	reload sync.Mutex   // guards the group loader and serializes refreshes
 	mu     sync.RWMutex // guards publication and runtime API reads
@@ -74,12 +77,16 @@ type worker struct {
 	sources   *federationSources
 	aligned   bool
 	retired   bool
+	lease     rulelease.Token
 	warmups   int // owned by the worker goroutine
 	cancel    context.CancelFunc
 	done      chan struct{}
 }
 
 func New(ctx context.Context, opts Options) (*Evaluator, error) {
+	if opts.Ownership != nil && opts.Notification != nil {
+		return nil, errors.New("local rule ownership requires shadow writeback and disabled notifications")
+	}
 	if opts.Tenant == "" {
 		return nil, errors.New("tenant must be nonempty")
 	}
@@ -144,6 +151,9 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 		now:    time.Now,
 		state:  state,
 	}
+	if opts.Ownership != nil {
+		e.ownership = newOwnershipMetrics()
+	}
 	e.prom = &rules.ManagerOptions{
 		Context:                ctx,
 		Logger:                 opts.Logger,
@@ -202,18 +212,26 @@ func (e *Evaluator) Refresh(ctx context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	var relinquish map[string]string
+	if e.ownership != nil {
+		relinquish, err = e.place(ctx, next)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Cancel all replaced workers first so slow work drains in parallel.
 	for key, prev := range e.groups {
 		cur := next[key]
 		switch {
-		case prev.retired && cur == nil:
+		case prev.retired && cur == nil && relinquish[key] == "":
 			select {
 			case <-prev.done:
 			default:
 				next[key] = prev
 			}
 			continue
-		case cur != nil && !prev.retired && cur.aligned == prev.aligned &&
+		case cur != nil && !prev.retired && cur.lease == prev.lease && cur.aligned == prev.aligned &&
 			cur.sources.sameConfig(prev.sources) && cur.group.Equals(prev.group):
 			next[key] = prev
 			continue
@@ -227,13 +245,16 @@ func (e *Evaluator) Refresh(ctx context.Context) error {
 			continue
 		}
 		<-prev.done
-		if cur == nil && !prev.retired {
+		if cur == nil && !prev.retired && relinquish[key] == "" {
 			cur = e.retire(prev)
 			next[key] = cur
 		}
-		if cur != nil && !prev.retired {
+		if cur != nil && !prev.retired && cur.lease == prev.lease {
 			cur.group.CopyState(prev.group)
 		}
+	}
+	if e.ownership != nil {
+		e.finishPlacement(next, relinquish)
 	}
 	e.groups = next
 	for _, cur := range next {
@@ -269,6 +290,9 @@ func (e *Evaluator) Close() {
 	defer e.mu.Unlock()
 	for _, w := range e.groups {
 		<-w.done
+	}
+	if e.ownership != nil {
+		e.leave()
 	}
 	clear(e.groups)
 	if e.notify != nil {
@@ -330,7 +354,7 @@ func (e *Evaluator) start(w *worker) {
 		if w.retired {
 			deleted := e.now()
 			if waitUntil(ctx, deleted.Add(2*w.group.Interval()), e.now) {
-				rules.DefaultEvalIterationFunc(ctx, w.group, deleted)
+				e.evaluateRetirement(ctx, w, deleted)
 			}
 			return
 		}
@@ -346,7 +370,9 @@ func (e *Evaluator) retire(w *worker) *worker {
 			Name: g.Name(), File: g.File(), Interval: g.Interval(),
 			QueryOffset: &offset, Opts: e.prom,
 		}),
-		retired: true,
+		retired:   true,
+		namespace: w.namespace,
+		lease:     w.lease,
 	}
 }
 
@@ -369,6 +395,9 @@ func (e *Evaluator) schedule(ctx context.Context, w *worker) {
 	for waitUntil(ctx, tick, e.now) {
 		// If a query outlives its interval, skip elapsed slots.
 		if latest := w.slot(e.now()); latest.After(tick) {
+			if e.ownership != nil {
+				e.ownership.slots.WithLabelValues("elapsed").Add(float64(latest.Sub(tick) / interval))
+			}
 			tick = latest
 		}
 		e.evaluateTick(ctx, w, tick)
@@ -382,6 +411,17 @@ func (e *Evaluator) evaluateTick(ctx context.Context, w *worker, tick time.Time)
 	if w.sources != nil {
 		ctx = context.WithValue(ctx, federationKey{}, w.sources)
 	}
+	if w.lease.Valid() {
+		err := e.opts.Ownership.Run(ctx, w.lease, tick, func(owned context.Context) {
+			e.evaluate(owned, w, tick)
+		})
+		e.observeSlot(ctx, w, err)
+		return
+	}
+	e.evaluate(ctx, w, tick)
+}
+
+func (e *Evaluator) evaluate(ctx context.Context, w *worker, tick time.Time) {
 	rules.DefaultEvalIterationFunc(ctx, w.group, tick)
 	if w.warmups == 0 {
 		return

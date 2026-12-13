@@ -33,6 +33,8 @@ func (e *Evaluator) Handler() http.Handler {
 	}
 	if e.notify != nil {
 		mux.Handle("GET /metrics", e.notify.MetricsHandler())
+	} else if e.ownership != nil {
+		mux.Handle("GET /metrics", e.ownership.handler())
 	}
 	return mux
 }
