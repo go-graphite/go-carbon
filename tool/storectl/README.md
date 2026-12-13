@@ -1846,3 +1846,60 @@ that previously extended past a committed snapshot; it does not waive an
 `incomplete source boundary bucket`. A missing target bucket still requires its
 source point and a later closed coarse bucket, even for the client's own metrics
 or a sparse daily archive.
+## Inspect native placement
+
+`storectl placement derive` renders a portable revision-one map from explicit
+legacy slots, replica domains and namespace prefixes. For example, save this
+bootstrap spec as `bootstrap.json`.
+
+```json
+{
+  "domain": "example",
+  "operation": "bootstrap",
+  "span": 1024,
+  "namespaces": [{"id": "metrics", "prefix": ""}, {"id": "team-a", "prefix": "team-a/"}],
+  "replicas": [{
+    "id": "site-a",
+    "slots": ["store-a", "store-b", "store-a"],
+    "producers": [{"producer": "relay-a/inc-1", "stream": "lane-0"}]
+  }],
+  "stores": [
+    {"id": "store-a", "write": "a.example:2003", "read": "a.example:8080", "copy": "a.example:8081"},
+    {"id": "store-b", "write": "b.example:2003", "read": "b.example:8080", "copy": "b.example:8081"}
+  ]
+}
+```
+
+```sh
+storectl placement derive --spec bootstrap.json > placement.json
+digest=$(storectl placement derive --spec bootstrap.json --digest-only)
+storectl placement inspect --map placement.json --expect-digest "$digest" \
+  --namespace metrics --replica site-a --name metric.path --expect-epoch 1
+storectl inventory placement --map placement.json --expect-digest "$digest" \
+  --namespace metrics --replica site-a --store store-a --native-root ./packed-store
+storectl inventory placement --map placement.json --expect-digest "$digest" \
+  --namespace team-a --replica site-a --store store-a --prom-root ./import --tenant team-a
+```
+
+Inspect uses a literal post-rewrite name and emits the map revision and digest,
+group, vshard, writer, readers, copy sources and write epoch. Supply
+`--authority ./placement-authority.json --store store-a` to validate the
+persisted authority file against that selection. A stale map or epoch, a name
+outside the requested namespace, or a malformed authority exits with a
+diagnostic before emitting JSON. An accepted closed epoch may be pending a
+completed fence.
+
+Inventory lists distinct names present in the selected store and namespace in
+byte order. It reports map-derived write, read and copy-source authority for
+the requested incarnation. The Graphite variant reads an offline packed
+catalog and counts excluded names without printing them. The Prometheus
+variant selects distinct `__name__` values in the explicit tenant across
+committed imported blocks. Its routing key is the percent-escaped tenant
+(Go `url.PathEscape`), a slash, then the exact metric name. Configure the
+namespace for that tenant with the corresponding slash-terminated prefix.
+These are metric names and map assignments. Physical coverage and authority
+receipts are checked separately. `storectl placement inventory` accepts the
+same flags. Inputs are opened read-only and reports are written to stdout.
+
+See the [placement v1 contract](../../internal/v2placement/README.md) for
+the frozen selectors, digest and authority receipts.
