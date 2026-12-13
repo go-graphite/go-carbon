@@ -8,6 +8,9 @@ import (
 	"io"
 	"math"
 	"os"
+	"sync"
+
+	"github.com/cockroachdb/pebble/sstable"
 
 	"github.com/go-graphite/go-carbon/internal/partsformat"
 )
@@ -18,6 +21,11 @@ type PinnedPart struct {
 	file *os.File
 	desc Descriptor
 	head Header
+
+	// Metric range scans on the same immutable inode share a table reader.
+	// Iterators and their bounds remain local to each scan.
+	metricMu    sync.Mutex
+	metricTable *sstable.Reader
 }
 
 type borrowedPartFile struct{ *os.File }
@@ -107,7 +115,7 @@ func (p *PinnedPart) ScanPackedArchive(ctx context.Context, first, last PackedMe
 	if err != nil {
 		return err
 	}
-	return p.scanPacked(ctx, lo, lo, hi, visit)
+	return p.scanPacked(ctx, lo, lo, hi, false, visit)
 }
 
 // SlotRange is a half-open range of physical slots in one archive.
@@ -131,7 +139,7 @@ func (p *PinnedPart) ScanPackedMetricArchive(ctx context.Context, metric PackedM
 	if err != nil {
 		return err
 	}
-	return p.scanPacked(ctx, start, lo, hi, func(row ArchiveRow) error {
+	return p.scanPacked(ctx, start, lo, hi, true, func(row ArchiveRow) error {
 		tail := row.Key[len(row.Key)-partsformat.IDKeyTail:]
 		slot := int64(binary.BigEndian.Uint32(tail[1:]))
 		if tail[0] != byte(archive) || slot < slots.From || slot >= slots.Until {
@@ -149,7 +157,7 @@ func (p *PinnedPart) packedKey(metric PackedMetric, archive uint32, slot int64) 
 	})
 }
 
-func (p *PinnedPart) scanPacked(ctx context.Context, start, lo, hi []byte, visit func(ArchiveRow) error) (err error) {
+func (p *PinnedPart) scanPacked(ctx context.Context, start, lo, hi []byte, reuseTable bool, visit func(ArchiveRow) error) (err error) {
 	if p.desc.DictionarySHA256 == "" || visit == nil {
 		return errors.New("bounded archive scan requires a packed part and row visitor")
 	}
@@ -165,11 +173,18 @@ func (p *PinnedPart) scanPacked(ctx context.Context, start, lo, hi []byte, visit
 		mode = ReadAuto
 		decode = denseVisitor(ctx, visit)
 	}
-	reader, err := openPartTable(borrowedPartFile{p.file}, p.head.Bytes, mode)
+	var reader *sstable.Reader
+	if reuseTable {
+		reader, err = p.metricReader(mode)
+	} else {
+		reader, err = openPartTable(borrowedPartFile{p.file}, p.head.Bytes, mode)
+	}
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, reader.Close()) }()
+	if !reuseTable {
+		defer func() { err = errors.Join(err, reader.Close()) }()
+	}
 	if p.desc.Encoding != DenseEncoding {
 		start = lo
 	}
@@ -210,6 +225,19 @@ func (p *PinnedPart) scanPacked(ctx context.Context, start, lo, hi []byte, visit
 	return it.Error()
 }
 
+func (p *PinnedPart) metricReader(mode ReadMode) (*sstable.Reader, error) {
+	p.metricMu.Lock()
+	defer p.metricMu.Unlock()
+	if p.metricTable == nil {
+		reader, err := openPartTable(borrowedPartFile{p.file}, p.head.Bytes, mode)
+		if err != nil {
+			return nil, err
+		}
+		p.metricTable = reader
+	}
+	return p.metricTable, nil
+}
+
 // CopyTo reads the exact encoded bytes through the retained descriptor.
 func (p *PinnedPart) CopyTo(ctx context.Context, dst io.Writer) error {
 	reader := io.NewSectionReader(p.file, 0, int64(p.head.Bytes))
@@ -233,4 +261,11 @@ func (p *PinnedPart) CopyTo(ctx context.Context, dst io.Writer) error {
 	return nil
 }
 
-func (p *PinnedPart) Close() error { return p.file.Close() }
+func (p *PinnedPart) Close() error {
+	if p.metricTable == nil {
+		return p.file.Close()
+	}
+	err := p.metricTable.Close()
+	p.metricTable = nil
+	return errors.Join(err, p.file.Close())
+}

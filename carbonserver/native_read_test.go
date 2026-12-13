@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -24,10 +25,11 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-whisper"
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
+	pickle "github.com/lomik/og-rek"
 	"go.uber.org/zap"
 )
 
-func requireNativeRead(t *testing.T, err error) {
+func requireNativeRead(t testing.TB, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +41,7 @@ type readFixtureMetric struct {
 	grid []chunkstore.Retention
 }
 
-func makeNativeReadFixture(t *testing.T, now, month int64, extra ...string) (string, string, []readFixtureMetric) {
+func makeNativeReadFixture(t testing.TB, now, month int64, extra ...string) (string, string, []readFixtureMetric) {
 	t.Helper()
 	dir := t.TempDir()
 	whisperDir := filepath.Join(dir, "whisper")
@@ -168,6 +170,23 @@ func makeNativeReadFixture(t *testing.T, now, month int64, extra ...string) (str
 	return owner, whisperDir, metrics
 }
 
+// Pickle dictionaries can be written in either map traversal order. Keep
+// exact float bits when comparing their decoded values, including signed zero.
+func nativeRenderPickle(t *testing.T, data []byte) interface{} {
+	t.Helper()
+	v, err := pickle.NewDecoder(bytes.NewReader(data)).Decode()
+	requireNativeRead(t, err)
+	for _, entry := range v.([]interface{}) {
+		row := entry.(map[interface{}]interface{})
+		for i, value := range row["values"].([]interface{}) {
+			if f, ok := value.(float64); ok {
+				row["values"].([]interface{})[i] = math.Float64bits(f)
+			}
+		}
+	}
+	return v
+}
+
 func TestNativeReadWireParityAndClose(t *testing.T) {
 	month := time.Date(2024, time.February, 1, 0, 0, 0, 0, time.UTC).Unix()
 	now := month + 121
@@ -204,7 +223,11 @@ func TestNativeReadWireParityAndClose(t *testing.T) {
 		}
 		classicHandler.ServeHTTP(w1, newRequest())
 		native.ServeHTTP(w2, newRequest())
-		if w1.Code != status || w1.Code != w2.Code || w1.Header().Get("Content-Type") != w2.Header().Get("Content-Type") || !bytes.Equal(w1.Body.Bytes(), w2.Body.Bytes()) {
+		match := bytes.Equal(w1.Body.Bytes(), w2.Body.Bytes())
+		if w1.Code == http.StatusOK && w2.Code == http.StatusOK && strings.Contains(path, "format=pickle") {
+			match = reflect.DeepEqual(nativeRenderPickle(t, w1.Body.Bytes()), nativeRenderPickle(t, w2.Body.Bytes()))
+		}
+		if w1.Code != status || w1.Code != w2.Code || w1.Header().Get("Content-Type") != w2.Header().Get("Content-Type") || !match {
 			t.Fatalf("%s status=%d/%d want=%d types=%s/%s bytes=%d/%d", path,
 				w1.Code, w2.Code, status, w1.Header().Get("Content-Type"), w2.Header().Get("Content-Type"), w1.Body.Len(), w2.Body.Len())
 		}
@@ -233,8 +256,8 @@ func TestNativeReadWireParityAndClose(t *testing.T) {
 				same("/render/?format=carbonapi_v3_pb", body, classic.renderHandler, http.StatusOK)
 				path := fmt.Sprintf("/render/?format=json&target=%s&from=%d&until=%d", m.name, window[0], window[1])
 				same(path, nil, classic.renderHandler, http.StatusOK)
-				path = strings.Replace(path, "format=json", "format=carbonapi_v2_pb", 1)
-				same(path, nil, classic.renderHandler, http.StatusOK)
+				same(strings.Replace(path, "format=json", "format=carbonapi_v2_pb", 1), nil, classic.renderHandler, http.StatusOK)
+				same(strings.Replace(path, "format=json", "format=pickle", 1), nil, classic.renderHandler, http.StatusOK)
 			}
 		}
 	}
@@ -248,20 +271,27 @@ func TestNativeReadWireParityAndClose(t *testing.T) {
 	requireNativeRead(t, err)
 	same("/info/?format=carbonapi_v3_pb&allowPartial=1", body, classic.infoHandler, http.StatusOK)
 
-	var workers sync.WaitGroup
-	start := make(chan struct{})
+	var readers, workers sync.WaitGroup
+	start, closing := make(chan struct{}), make(chan struct{})
+	readers.Add(12)
 	for i := 0; i < 12; i++ {
 		workers.Go(func() {
 			<-start
-			for j := 0; j < 4; j++ {
-				out, err := reader.Fetch(t.Context(), metrics[i].name, month-50, now, now)
-				if err != nil && !errors.Is(err, os.ErrClosed) || err == nil && (out == nil || len(out.Values) == 0) {
-					t.Errorf("close race result=%v err=%v", out, err)
-				}
+			out, err := reader.Fetch(t.Context(), metrics[i].name, month-50, now, now)
+			if err != nil || out == nil || len(out.Values) == 0 {
+				t.Errorf("concurrent render result=%v err=%v", out, err)
+			}
+			readers.Done()
+			<-closing
+			out, err = reader.Fetch(t.Context(), metrics[i].name, month-50, now, now)
+			if err != nil && !errors.Is(err, os.ErrClosed) || err == nil && (out == nil || len(out.Values) == 0) {
+				t.Errorf("close race result=%v err=%v", out, err)
 			}
 		})
 	}
 	close(start)
+	readers.Wait()
+	close(closing)
 	requireNativeRead(t, reader.Close())
 	workers.Wait()
 	requireNativeRead(t, owner.Close())
