@@ -74,6 +74,8 @@ type Cache struct {
 
 	data []*Shard
 
+	observeAdmission func(string, []points.Point)
+
 	writeStrategy WriteStrategy
 	writeoutQueue *WriteoutQueue
 	logPressure   chan struct{} // bounded wake for intake waiting on journal space
@@ -303,6 +305,12 @@ func (c *Cache) SetBloomSize(bloomSize uint64) {
 		})
 		c.newMetricCf.Store(&indexFilter{SyncFilter: filter, generation: c.filterGeneration.Add(1), capacity: bloomSize})
 	}
+}
+
+// SetAdmissionObserver installs an optional tap before receivers start. It
+// borrows the data and must never wait for I/O or call back into the cache.
+func (c *Cache) SetAdmissionObserver(observe func(string, []points.Point)) {
+	c.observeAdmission = observe
 }
 
 func (c *Cache) SetTagsEnabled(value bool) {
@@ -721,6 +729,9 @@ func (c *Cache) addPointLocked(shard *Shard, s *cacheSettings, values *item, has
 		shard.items.pointBytes += int64(cap(values.compact.buf) - capacity)
 		c.syncMemoryLocked(shard)
 	}
+	if c.observeAdmission != nil {
+		c.observeAdmission(values.Metric, []points.Point{{Timestamp: timestamp, Value: value}})
+	}
 	shard.livePoints++
 	if shard.livePoints&63 == 0 {
 		shard.livePointsPublished.Store(shard.livePoints)
@@ -1025,6 +1036,9 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 	if !exists || metadataChanged || cap(values.compact.buf) != capacity || shard.log.stagingBytes() != logCapacity {
 		shard.items.pointBytes += int64(cap(values.compact.buf) - capacity)
 		c.syncMemoryLocked(shard)
+	}
+	if c.observeAdmission != nil && (!restored && !recovered || source != nil && source.captured) {
+		c.observeAdmission(values.Metric, p.Data)
 	}
 	if !restored && !recovered {
 		accepted = true

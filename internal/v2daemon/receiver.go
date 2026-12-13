@@ -35,6 +35,7 @@ type intake struct {
 	log      *inputlog.RequestLog
 	sequence uint64
 	receipts map[string]v2recv.Receipt
+	mirror   MirrorCheckpoint
 	resolve  func(string, int64, uint64, uint64) (v2part.Row, bool, error)
 	observe  func(intakeStep)
 }
@@ -48,6 +49,7 @@ func (i *intake) reached(step intakeStep) {
 type application struct {
 	Rows    []v2part.Row
 	Receipt *v2recv.Receipt
+	Mirror  *MirrorCheckpoint `json:",omitempty"`
 }
 
 func streamKey(r *v2recv.Receipt) string { return hex.EncodeToString(r.Stream[:]) }
@@ -119,16 +121,8 @@ func (s *Store) recoverIntake(ctx context.Context, root *os.Root) (*intake, erro
 	}
 	i := &intake{log: journal, sequence: checkpoint.Sequence, receipts: make(map[string]v2recv.Receipt), resolve: s.writer.GraphiteResolver()}
 	if checkpoint.Sequence != 0 {
-		if err := json.Unmarshal(checkpoint.Payload, &i.receipts); err != nil {
+		if err := i.restoreCheckpoint(checkpoint.Payload); err != nil {
 			return nil, fmt.Errorf("decode native intake checkpoint: %w", err)
-		}
-		if i.receipts == nil || len(i.receipts) > maxIntakeStreams || i.sequence > maxIntakeSeq {
-			return nil, errors.New("invalid native intake checkpoint")
-		}
-		for key, receipt := range i.receipts {
-			if !receipt.Position.Valid() || key != streamKey(&receipt) {
-				return nil, errors.New("invalid native intake checkpoint receipt")
-			}
 		}
 	}
 	if pending.Sequence != 0 {
@@ -144,11 +138,61 @@ func (s *Store) recoverIntake(ctx context.Context, root *os.Root) (*intake, erro
 				return nil, errors.New("invalid pending native intake receipt")
 			}
 		}
+		if app.Mirror != nil && (app.Receipt != nil || len(app.Rows) == 0 || len(app.Rows) > MirrorBatchPoints ||
+			!app.Mirror.valid() || app.Mirror.Points <= i.mirror.Points || app.Mirror.Points-i.mirror.Points != uint64(len(app.Rows))) {
+			return nil, errors.New("invalid pending classic shadow checkpoint")
+		}
 		if err := s.commitIntake(ctx, i, pending.Sequence, app); err != nil {
 			return nil, err
 		}
 	}
 	return i, nil
+}
+
+// Keep the listener's checkpoint bytes unchanged when shadow has never
+// written. The reserved key cannot collide with a client's hex stream ID.
+func (i *intake) restoreCheckpoint(payload []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		return err
+	}
+	if fields == nil || i.sequence > maxIntakeSeq {
+		return errors.New("invalid native intake checkpoint")
+	}
+	if raw, ok := fields[mirrorKey]; ok {
+		if err := json.Unmarshal(raw, &i.mirror); err != nil || !i.mirror.valid() || i.mirror.Points == 0 {
+			return errors.New("invalid classic shadow checkpoint")
+		}
+		delete(fields, mirrorKey)
+	}
+	if len(fields) > maxIntakeStreams {
+		return errors.New("too many native intake checkpoint streams")
+	}
+	for key, raw := range fields {
+		var receipt v2recv.Receipt
+		if err := json.Unmarshal(raw, &receipt); err != nil || !receipt.Position.Valid() || key != streamKey(&receipt) {
+			return errors.New("invalid native intake checkpoint receipt")
+		}
+		i.receipts[key] = receipt
+	}
+	return nil
+}
+
+func (i *intake) checkpoint() ([]byte, error) {
+	raw, err := json.Marshal(i.receipts)
+	if err != nil || i.mirror.Points == 0 {
+		return raw, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	shadow, err := json.Marshal(i.mirror)
+	if err != nil {
+		return nil, err
+	}
+	fields[mirrorKey] = shadow
+	return json.Marshal(fields)
 }
 
 func (i *intake) checkReceipt(r *v2recv.Receipt) (bool, error) {
@@ -163,6 +207,10 @@ func (i *intake) checkReceipt(r *v2recv.Receipt) (bool, error) {
 }
 
 func (s *Store) receive(i *intake, points []v2recv.Point, receipt *v2recv.Receipt) (v2recv.Result, error) {
+	return s.receiveApplication(i, points, receipt, nil)
+}
+
+func (s *Store) receiveApplication(i *intake, points []v2recv.Point, receipt *v2recv.Receipt, mirror *MirrorCheckpoint) (v2recv.Result, error) {
 	if receipt != nil {
 		retry, err := i.checkReceipt(receipt)
 		if retry || err != nil {
@@ -173,7 +221,7 @@ func (s *Store) receive(i *intake, points []v2recv.Point, receipt *v2recv.Receip
 	if sequence > maxIntakeSeq || len(points) >= 1<<orderShift {
 		return v2recv.Result{}, errors.New("native intake sequence or point limit reached")
 	}
-	app := application{Rows: make([]v2part.Row, 0, len(points)), Receipt: receipt}
+	app := application{Rows: make([]v2part.Row, 0, len(points)), Receipt: receipt, Mirror: mirror}
 	var rejected uint64
 	for j, p := range points {
 		// Native intake corrections sort after converted archive rows. The
@@ -189,6 +237,9 @@ func (s *Store) receive(i *intake, points []v2recv.Point, receipt *v2recv.Receip
 		} else {
 			rejected++
 		}
+	}
+	if mirror != nil && rejected != 0 {
+		return v2recv.Result{}, fmt.Errorf("classic shadow rejected %d points outside the packed catalog or scopes: %w", rejected, v2recv.ErrRequest)
 	}
 	if receipt != nil && rejected != 0 {
 		return v2recv.Result{}, v2recv.ErrRequest
@@ -222,7 +273,10 @@ func (s *Store) commitIntake(ctx context.Context, i *intake, sequence uint64, ap
 	if app.Receipt != nil {
 		i.receipts[streamKey(app.Receipt)] = *app.Receipt
 	}
-	checkpoint, err := json.Marshal(i.receipts)
+	if app.Mirror != nil {
+		i.mirror = *app.Mirror
+	}
+	checkpoint, err := i.checkpoint()
 	if err != nil {
 		return err
 	}

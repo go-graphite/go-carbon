@@ -88,6 +88,7 @@ type App struct {
 	Carbonserver           *carbonserver.CarbonserverListener
 	MetricStore            *store.Store
 	v2Graphite             *v2GraphiteRead
+	v2Mirror               *shadowMirror
 	mirrorState            *persister.MirrorState
 	migrationLifecycle     sync.Mutex
 	migrationCollectorOnce sync.Once
@@ -228,6 +229,9 @@ func (app *App) configure() error {
 	}
 	if app.Cache != nil && app.Config.graphiteReadConfig() != cfg.graphiteReadConfig() {
 		return errors.New("native Graphite read configuration requires a restart")
+	}
+	if app.Cache != nil && app.Config.mirrorPath() != cfg.mirrorPath() {
+		return errors.New("native Graphite mirror configuration requires a restart")
 	}
 	if app.Cache != nil && storageSettingsChanged(app.Config, cfg) {
 		return errors.New("storage and buckyd settings require a restart")
@@ -759,6 +763,9 @@ func (app *App) stopAll() {
 		app.Collector = nil
 		logger.Debug("collector stopped")
 	}
+	if app.v2Mirror != nil {
+		app.stopV2Mirror()
+	}
 	if app.MetricStore != nil {
 		if err := app.closeMetricStore(); err != nil {
 			logger.Error("close shared storage", zap.Error(err))
@@ -1171,6 +1178,18 @@ func (app *App) startStorage() (core *cache.Cache, err error) {
 		}
 	}
 	core = cache.New()
+	if path := conf.mirrorPath(); path != "" {
+		mirror := newShadowMirror()
+		if app.PromRegisterer != nil {
+			if err := app.PromRegisterer.Register(mirror); err != nil {
+				return nil, fmt.Errorf("register native Graphite shadow metrics: %w", err)
+			}
+			mirror.registered = true
+		}
+		core.SetAdmissionObserver(mirror.offer)
+		app.v2Mirror = mirror
+		go mirror.run(path)
+	}
 	app.resolveCacheLimit(conf, nil)
 	app.registerCacheLimitMetrics()
 	core.SetMaxSize(conf.Cache.MaxSize)
