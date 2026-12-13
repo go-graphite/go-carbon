@@ -53,6 +53,7 @@ type ownerView struct {
 	catalogOwner string
 	meta         catalog
 	pending      pendingView
+	livePending  [][]pendingRun
 	l0Stats      L0Stats
 	applied      map[string]struct{}
 	rollups      rollupView

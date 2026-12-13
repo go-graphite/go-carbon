@@ -9,8 +9,8 @@ func closed(start, step, fence int64) bool {
 // rollWindows visits each occupied, fully retained, closed window once. A
 // window with insufficient coverage leaves any existing destination cell in
 // place. src is ordered and has exactly one value per occupied source slot.
-func rollWindows(method Method, xff float32, fine, coarse Archive, fence int64, src []Sample, emit func(Sample)) {
-	oldest := fence - fine.Step*fine.Count
+func rollWindows(method Method, xff float32, fine, coarse Archive, now, fence int64, src []Sample, emit func(Sample)) {
+	oldest := now - fine.Step*fine.Count
 	width := float32(coarse.Step / fine.Step)
 	for first := 0; first < len(src); {
 		start := align(src[first].Time, coarse.Step)

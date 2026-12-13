@@ -264,7 +264,7 @@ func (e *Engine) l0RowLimit() int {
 	return min(maxL0Rows, maxL0ViewBytes/(128+len(e.packed.header.Group)))
 }
 
-func copyL0(ctx context.Context, stage string, segments []l0Segment) (err error) {
+func copyL0(ctx context.Context, stage string, source *os.Root, view *ownerView) (err error) {
 	root, err := os.OpenRoot(stage)
 	if err != nil {
 		return err
@@ -274,9 +274,19 @@ func copyL0(ctx context.Context, stage string, segments []l0Segment) (err error)
 	if err != nil {
 		return err
 	}
-	for _, s := range segments {
+	for _, s := range view.meta.Pending {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if s.image == nil {
+			image, err := readFile(source, filepath.Join(view.catalogOwner, l0Directory, s.Digest+".run"), s.Bytes)
+			if err != nil {
+				return err
+			}
+			if l0Digest(image) != s.Digest {
+				return errL0Corrupt
+			}
+			s.image = image
 		}
 		if err := writeL0(ownerL0FS{root}, dir, s, nil); err != nil {
 			return err

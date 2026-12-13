@@ -62,6 +62,16 @@ func orderNativeFindGlobs(expanded []globs, names []string) []globs {
 
 func (listener *CarbonserverListener) expandNativeFind(ctx context.Context, index *v2index.Snapshot, query string) *ExpandedGlobResponse {
 	result := &ExpandedGlobResponse{Name: query}
+	if listener.nativeArchive.unionClassic {
+		release, err := listener.acquireGlobQuerySlot(ctx, query)
+		if err != nil {
+			result.Err = err
+			return result
+		}
+		if release != nil {
+			defer release()
+		}
+	}
 	if listener.trieIndex {
 		result.Files, result.Leafs, result.Err = listener.matchNativeTrie(ctx, index, query)
 	} else {
@@ -110,8 +120,15 @@ func (listener *CarbonserverListener) matchNativeTrie(ctx context.Context, index
 		if err != nil {
 			return nil, nil, err
 		}
-		slices.SortFunc(matches, compareNativeTrieMatches)
 		limit := max(1, listener.maxMetricsGlobbed-len(files))
+		if listener.nativeArchive.unionClassic {
+			classicFiles, classicLeafs, err := listener.classicTrieAlternative(pattern, limit)
+			if err != nil {
+				return nil, nil, err
+			}
+			matches = unionFindMatches(matches, classicFiles, classicLeafs)
+		}
+		slices.SortFunc(matches, compareNativeTrieMatches)
 		for i, match := range matches {
 			if i >= limit && match.path != matches[i-1].path {
 				break
@@ -188,6 +205,19 @@ func (listener *CarbonserverListener) matchNativeTrigram(ctx context.Context, in
 		})
 		if err != nil {
 			return nil, nil, err
+		}
+	}
+	if listener.nativeArchive.unionClassic {
+		classic, leaves, err := listener.matchClassicTrigram(query, listener.logger)
+		if err != nil {
+			return nil, nil, err
+		}
+		for i, name := range classic {
+			path := strings.ReplaceAll(name, ".", "/")
+			if leaves[i] {
+				path += ".wsp"
+			}
+			paths[path] = leaves[i]
 		}
 	}
 	files := make([]string, 0, len(paths))

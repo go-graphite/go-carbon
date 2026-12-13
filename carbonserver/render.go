@@ -257,7 +257,7 @@ func (listener *CarbonserverListener) renderHandler(wr http.ResponseWriter, req 
 
 	wr.Header().Set("Content-Type", response.contentType)
 	if err != nil {
-		if listener.nativeArchive != nil {
+		if _, globFailure := err.(nativeRenderGlobError); listener.nativeArchive != nil && !globFailure {
 			http.Error(wr, err.Error(), nativeReadStatus(err))
 			return
 		}
@@ -506,8 +506,16 @@ func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logg
 		}
 	}
 	var err error
-	if listener.nativeArchive != nil {
-		if err := listener.nativeArchive.fetchTargets(ctx, targets, collect); err != nil {
+	if native := listener.nativeArchive; native != nil {
+		if native.unionClassic {
+			err = listener.renderNativeUnion(ctx, logger, targets, collect)
+		} else {
+			err = native.fetchTargets(ctx, targets, collect)
+		}
+		if err != nil {
+			if _, globFailure := err.(nativeRenderGlobError); globFailure {
+				return fetchResponse{contentType: contentType}, err
+			}
 			return fetchResponse{}, err
 		}
 	} else {

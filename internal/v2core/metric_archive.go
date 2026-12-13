@@ -29,6 +29,11 @@ func (c ArchiveCell) Compare(other ArchiveCell) int {
 	)
 }
 
+// IntakeCorrection reports whether the cell was written by Graphite intake.
+func (c ArchiveCell) IntakeCorrection() bool {
+	return graphiteCorrection(c.Order, c.Correction)
+}
+
 // PackedGroup returns the group admitted by the converter dictionary.
 func (s *Snapshot) PackedGroup() (v2part.Group, error) {
 	s.mu.RLock()
@@ -84,6 +89,22 @@ func (s *Snapshot) ScanMetricArchive(ctx context.Context, scope v2part.Scope, id
 					break
 				}
 			}
+		}
+	}
+	for _, runs := range s.view.livePending {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		key := pendingRunKey{partition: scope.Partition, part: scope.Part, id: id, archive: archive}
+		samples := findPendingRun(runs, key)
+		if len(samples) == 0 {
+			continue
+		}
+		if pending == nil {
+			pending = make(map[string][26]byte)
+		}
+		if err := selectPendingSlots(pending, scope, key, samples, slots); err != nil {
+			return err
 		}
 	}
 	pin := s.view.parts[i].pin

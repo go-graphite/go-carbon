@@ -103,6 +103,14 @@ func compareRollupVersion(a, b rollupVersion) int {
 	if c := cmp.Compare(a.Time, b.Time); c != 0 {
 		return c
 	}
+	aIntake := a.replayed && graphiteCorrection(a.order, a.correction)
+	bIntake := b.replayed && graphiteCorrection(b.order, b.correction)
+	if aIntake != bIntake {
+		if aIntake {
+			return 1
+		}
+		return -1
+	}
 	if a.replayed != b.replayed {
 		if a.replayed {
 			return -1

@@ -293,7 +293,7 @@ func publish(ctx context.Context, dest string, parts []part, names []nameBinding
 		return err
 	}
 	if view != nil && len(view.meta.Pending) > 0 {
-		if err := copyL0(ctx, stage, view.meta.Pending); err != nil {
+		if err := copyL0(ctx, stage, source, view); err != nil {
 			return err
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
+	"github.com/go-graphite/go-carbon/internal/v2core"
 )
 
 type Metric struct {
@@ -38,4 +39,15 @@ func (r *Reader) Info(ctx context.Context, name string) (Metric, error) {
 	}
 	defer r.mu.RUnlock()
 	return r.resolve(name)
+}
+
+// VisitPolicies passes the admitted retention grids to quota accounting.
+func (r *Reader) VisitPolicies(ctx context.Context, visit func(string, sealrollup.Config) error) error {
+	if err := r.begin(ctx); err != nil {
+		return err
+	}
+	defer r.mu.RUnlock()
+	return r.snapshot.VisitPolicies(ctx, func(policy v2core.ApplicationPolicy) error {
+		return visit(policy.Name, policy.Config())
+	})
 }

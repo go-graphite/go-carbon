@@ -13,8 +13,9 @@ import (
 )
 
 type nativeArchiveReader struct {
-	reader *v2read.Reader
-	now    func() time.Time
+	reader       *v2read.Reader
+	unionClassic bool
+	now          func() time.Time
 }
 
 // NewNativeReadHandler serves Find, Render and Info from an offline
@@ -60,16 +61,20 @@ func (n *nativeArchiveReader) fetchTargets(ctx context.Context, targets map[time
 			if points > v2read.MaxRenderPoints {
 				return v2read.ErrTooLarge
 			}
-			emit(response{
-				Name: t.Name, PathExpression: t.PathExpression,
-				StartTime: series.From, StopTime: series.Until, StepTime: series.Step,
-				Values: series.Values, RequestStartTime: int64(tr.from), RequestStopTime: int64(tr.until),
-				ConsolidationFunc: titleizeAggrMethod(whisper.AggregationMethod(series.Policy.Method).String()),
-				XFilesFactor:      series.Policy.XFilesFactor,
-			})
+			emit(nativeRenderSeries(t.Name, t.PathExpression, tr, series))
 		}
 	}
 	return nil
+}
+
+func nativeRenderSeries(name, expression string, tr timeRange, series *v2read.Series) response {
+	return response{
+		Name: name, PathExpression: expression,
+		StartTime: series.From, StopTime: series.Until, StepTime: series.Step,
+		Values: series.Values, RequestStartTime: int64(tr.from), RequestStopTime: int64(tr.until),
+		ConsolidationFunc: titleizeAggrMethod(whisper.AggregationMethod(series.Policy.Method).String()),
+		XFilesFactor:      series.Policy.XFilesFactor,
+	}
 }
 
 func (n *nativeArchiveReader) info(ctx context.Context, name string) (metricInfo, error) {
