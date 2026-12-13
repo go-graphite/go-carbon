@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -43,14 +44,15 @@ func replay(ctx context.Context, path string, rows iter.Seq2[v2part.Row, error],
 // The exclusive writer's catalog cursor is separate from the immutable
 // view hydrated at open. Archive bindings cannot change while it owns the root.
 type replayState struct {
-	meta    catalog
-	stats   L0Stats
-	publish func([]pendingRun, catalog, L0Stats)
+	meta        catalog
+	stats       L0Stats
+	publish     func([]pendingRun, catalog, L0Stats)
+	diagnostics *WriterObservation
 }
 
 var errReplayReopen = errors.New("reopen the native owner after an uncertain replay commit")
 
-func (s *replayState) apply(ctx context.Context, e *Engine, rows iter.Seq2[v2part.Row, error], wrap func(l0FS) l0FS, observe func(l0Step)) (L0Stats, error) {
+func (s *replayState) apply(ctx context.Context, e *Engine, rows iter.Seq2[v2part.Row, error], wrap func(l0FS) l0FS, observe func(l0Step)) (_ L0Stats, err error) {
 	runs, count, err := e.replayRuns(ctx, rows)
 	if err != nil {
 		return L0Stats{}, err
@@ -78,6 +80,11 @@ func (s *replayState) apply(ctx context.Context, e *Engine, rows iter.Seq2[v2par
 	if err := ctx.Err(); err != nil {
 		return L0Stats{}, err
 	}
+	o := s.diagnostics
+	if o != nil {
+		finish := o.startSeal()
+		defer func() { finish(err) }()
+	}
 	dir, err := makeL0Directory(e.root, e.catalogOwner)
 	if err != nil {
 		return L0Stats{}, err
@@ -89,7 +96,15 @@ func (s *replayState) apply(ctx context.Context, e *Engine, rows iter.Seq2[v2par
 	if wrap != nil {
 		fs = wrap(fs)
 	}
-	if err := writeL0(fs, dir, segment, observe); err != nil {
+	var flushStarted time.Time
+	if o != nil {
+		flushStarted = o.now()
+	}
+	err = writeL0(fs, dir, segment, observe)
+	if o != nil {
+		o.flush(flushStarted, segment, err)
+	}
+	if err != nil {
 		return L0Stats{}, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -105,6 +120,10 @@ func (s *replayState) apply(ctx context.Context, e *Engine, rows iter.Seq2[v2par
 	s.meta, s.stats = meta, stats
 	if s.publish != nil {
 		s.publish(runs, meta, stats)
+	}
+	if o != nil {
+		o.pending.Store(&stats)
+		o.seals.Add(1)
 	}
 	return stats, nil
 }

@@ -63,7 +63,7 @@ func (c *Cache) HasPendingRecovery() bool { return c.pending.Load() != nil }
 // identity, including replacements/retries. No file I/O or callback runs under
 // the cache lock. The source owner polls Pending and reclaims only a prefix.
 func (c *Cache) AddRecoveredFrom(p *points.Points, source *RecoverySource) {
-	c.addWithRestore(p, true, true, false, nil, source)
+	c.addWithRestore(p, true, true, false, source)
 }
 
 // A batch can contain one previous epoch and its current partition. Retain the
@@ -86,7 +86,7 @@ func (r recoverySourceRefs) each(visit func(*RecoverySource)) {
 // Capacity is already reserved and its source stays durable;
 // a raw capture source still checks creation quotas before entering the cache.
 func (c *Cache) AddCapturedFrom(p *points.Points, source *RecoverySource) {
-	c.addWithRestore(p, false, true, false, nil, source)
+	c.addWithRestore(p, false, true, false, source)
 }
 func (s *Shard) trackSource(p *points.Points, source *RecoverySource) {
 	if source == nil {

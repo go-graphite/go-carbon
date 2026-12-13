@@ -57,7 +57,7 @@ func (c *Cache) ResolveRecoveryMetricString(name string) RecoveryMetric {
 // when normalization leaves the resolved name unchanged.
 func (c *Cache) AddRecoveryMetric(m RecoveryMetric, p *points.Points, source *RecoverySource, live bool) {
 	p.Metric = m.name
-	c.addWithRestoreHashed(p, !live, true, false, nil, source, &m)
+	c.addWithRestoreHashed(p, !live, true, false, nil, source, &m, false)
 }
 
 // RecoveryBatchingEnabled reports whether byte-reserved admission is installed.

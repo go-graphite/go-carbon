@@ -660,6 +660,12 @@ func (c *Cache) Add(p *points.Points) {
 	c.add(p, false, false)
 }
 
+// AddInternal admits daemon-generated telemetry through the classic cache
+// without feeding it back into the shadow mirror.
+func (c *Cache) AddInternal(p *points.Points) {
+	c.addWaiting(p, false, false, nil, true)
+}
+
 // AddPoint adds one point. name may alias a buffer the caller reuses: unlike
 // Add, appending to a cached metric copies and allocates nothing.
 func (c *Cache) AddPoint(name []byte, value float64, timestamp int64) {
@@ -771,7 +777,7 @@ func (c *Cache) addRestored(p *points.Points, immediate bool) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	for wait := c.addWithRestore(p, true, false, immediate, nil, nil); wait != nil; wait = c.addWithRestore(p, true, false, immediate, nil, nil) {
+	for wait := c.addWithRestore(p, true, false, immediate, nil); wait != nil; wait = c.addWithRestore(p, true, false, immediate, nil) {
 		// Adjacent dump records can fill one shard, even for short metrics. Ask
 		// the journal owner to collect now, rather than one buffer per
 		// periodic sync tick. No I/O runs under a cache shard lock.
@@ -791,14 +797,14 @@ func (c *Cache) AddRecovered(p *points.Points) {
 }
 
 func (c *Cache) add(p *points.Points, restored, recovered bool) {
-	c.addWaiting(p, restored, recovered, nil)
+	c.addWaiting(p, restored, recovered, nil, false)
 }
 
 // addWaiting reserves bounded journal space before accepting live input. A
 // completed Sync covers every accepted point; pressure requests an early cycle.
-func (c *Cache) addWaiting(p *points.Points, restored, recovered bool, series *streamPointHint) {
+func (c *Cache) addWaiting(p *points.Points, restored, recovered bool, series *streamPointHint, internal bool) {
 	for {
-		wait := c.addWithRestore(p, restored, recovered, false, series, nil)
+		wait := c.addWithRestoreHashed(p, restored, recovered, false, series, nil, nil, internal)
 		if wait == nil {
 			return
 		}
@@ -806,7 +812,7 @@ func (c *Cache) addWaiting(p *points.Points, restored, recovered bool, series *s
 			batch := *p
 			for start := 0; start < len(p.Data); start += maxShardLogEntries {
 				batch.Data = p.Data[start:min(start+maxShardLogEntries, len(p.Data))]
-				c.addWaiting(&batch, restored, recovered, series)
+				c.addWaiting(&batch, restored, recovered, series, internal)
 			}
 			return
 		}
@@ -818,11 +824,11 @@ func (c *Cache) addWaiting(p *points.Points, restored, recovered bool, series *s
 	}
 }
 
-func (c *Cache) addWithRestore(p *points.Points, restored, recovered, immediate bool, series *streamPointHint, source *RecoverySource) (wait <-chan struct{}) {
-	return c.addWithRestoreHashed(p, restored, recovered, immediate, series, source, nil)
+func (c *Cache) addWithRestore(p *points.Points, restored, recovered, immediate bool, source *RecoverySource) (wait <-chan struct{}) {
+	return c.addWithRestoreHashed(p, restored, recovered, immediate, nil, source, nil, false)
 }
 
-func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, immediate bool, series *streamPointHint, source *RecoverySource, metric *RecoveryMetric) (wait <-chan struct{}) {
+func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, immediate bool, series *streamPointHint, source *RecoverySource, metric *RecoveryMetric, internal bool) (wait <-chan struct{}) {
 	s := c.settings.Load().(*cacheSettings)
 
 	// Every new name reaches the cache here: the fast paths only append to
@@ -848,7 +854,7 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 		c.recordUnshardedInput(p, restored || recovered)
 		checkCreation := !restored && !recovered || source != nil && source.captured
 		inCache := checkCreation && c.creationThrottle != nil && c.Has(p.Metric)
-		c.divert(s.xlog, p, checkCreation, inCache)
+		c.divert(s.xlog, p, checkCreation, inCache, internal)
 		return nil
 	}
 
@@ -882,7 +888,7 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 	// the dump and the input log.
 	if current := c.settings.Load().(*cacheSettings); current.xlog != nil {
 		checkCreation := !restored && !recovered || source != nil && source.captured
-		c.divert(current.xlog, p, checkCreation, shard.items.getHashed(hash, p.Metric) != nil)
+		c.divert(current.xlog, p, checkCreation, shard.items.getHashed(hash, p.Metric) != nil, internal)
 		return nil
 	}
 	if !recovered {
@@ -1037,7 +1043,7 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 		shard.items.pointBytes += int64(cap(values.compact.buf) - capacity)
 		c.syncMemoryLocked(shard)
 	}
-	if c.observeAdmission != nil && (!restored && !recovered || source != nil && source.captured) {
+	if c.observeAdmission != nil && !internal && (!restored && !recovered || source != nil && source.captured) {
 		c.observeAdmission(values.Metric, p.Data)
 	}
 	if !restored && !recovered {

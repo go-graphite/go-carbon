@@ -2,8 +2,10 @@ package v2read
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -11,7 +13,7 @@ import (
 
 // Fetch selects one archive for the entire range, including ranges that cross
 // a retention boundary. It returns nil for ranges outside retention.
-func (r *Reader) Fetch(ctx context.Context, name string, from, until, now int64) (*Series, error) {
+func (r *Reader) Fetch(ctx context.Context, name string, from, until, now int64) (_ *Series, err error) {
 	if r.live != nil {
 		var result *Series
 		err := r.WithFetch(ctx, func(fetch FetchFunc) (err error) {
@@ -20,6 +22,8 @@ func (r *Reader) Fetch(ctx context.Context, name string, from, until, now int64)
 		})
 		return result, err
 	}
+	started := time.Now()
+	defer func() { r.reads.observe(time.Since(started), err) }()
 	if err := r.begin(ctx); err != nil {
 		return nil, err
 	}
@@ -32,7 +36,9 @@ type FetchFunc func(name string, from, until, now int64) (*Series, error)
 
 // WithFetch holds a consistent owner publication throughout a Render request.
 // The fetch function is valid only during visit.
-func (r *Reader) WithFetch(ctx context.Context, visit func(FetchFunc) error) error {
+func (r *Reader) WithFetch(ctx context.Context, visit func(FetchFunc) error) (err error) {
+	started := time.Now()
+	defer func() { r.reads.observe(time.Since(started), err) }()
 	if err := r.begin(ctx); err != nil {
 		return err
 	}
@@ -54,8 +60,12 @@ func (r *Reader) WithFetch(ctx context.Context, visit func(FetchFunc) error) err
 func (r *Reader) fetch(ctx context.Context, snap snapshot, name string, from, until, now int64) (*Series, error) {
 	metric, err := r.resolve(name)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			r.reads.misses.Add(1)
+		}
 		return nil, err
 	}
+	r.reads.hits.Add(1)
 	return r.fetchResolved(ctx, snap, name, metric, from, until, now)
 }
 

@@ -33,6 +33,17 @@ type RollupStats struct {
 	Windows  int
 	Bytes    uint64
 	Complete bool
+
+	WorkerLimit int
+	PeakWorkers int
+	WorkerJobs  uint64
+	// Scratch counts logical input bytes at rollupScratchCellBytes per
+	// admitted cell, including previous-generation cells.
+	ScratchLimitBytes uint64
+	ScratchPeakBytes  uint64
+	ScratchRetries    int
+	// StagePeakBytes counts encoded temporary SST bytes in the largest batch.
+	StagePeakBytes uint64
 }
 
 func (e *Engine) validateRollups(opts MaintenanceOptions) error {
@@ -68,6 +79,13 @@ func (e *Engine) rollupInputDigest() v2part.Digest {
 func (e *Engine) sealRollups(ctx context.Context, db *pebble.DB, opts maintenanceOptions, stats *RollupStats) error {
 	request := rollupCheckpoint{Through: opts.Rollup.Through, Input: e.rollupInputDigest()}
 	stats.Through = request.Through
+	stats.WorkerLimit = opts.Rollup.Workers
+	stats.ScratchLimitBytes = maxRollupScratchCells * rollupScratchCellBytes
+	var workers rollupWorkerStats
+	defer func() {
+		stats.PeakWorkers = int(workers.peak.Load())
+		stats.WorkerJobs = workers.completed.Load()
+	}()
 	if err := e.prepareRollupDirectory(); err != nil {
 		return err
 	}
@@ -105,7 +123,8 @@ func (e *Engine) sealRollups(ctx context.Context, db *pebble.DB, opts maintenanc
 		}
 		n := min(rollupBatchNames, len(ids)-first)
 		for {
-			err := e.readRollupInputs(ctx, sources, ids[first:first+n], inputs[:n])
+			cells, err := e.readRollupInputs(ctx, sources, ids[first:first+n], inputs[:n])
+			stats.ScratchPeakBytes = max(stats.ScratchPeakBytes, uint64(cells)*rollupScratchCellBytes)
 			if err == nil {
 				break
 			}
@@ -114,19 +133,25 @@ func (e *Engine) sealRollups(ctx context.Context, db *pebble.DB, opts maintenanc
 			}
 			// Retry a shorter prefix. A failed read can leave partial scratch.
 			inputs = make([]rollupInput, rollupBatchNames)
+			stats.ScratchRetries++
 			n /= 2
 		}
 		first += n
-		planned, err := planClosedRollups(ctx, checkpoint.Through, inputs[:n], workspaces)
+		planned, err := planClosedRollups(ctx, checkpoint.Through, inputs[:n], workspaces, &workers)
 		if err != nil {
 			return err
 		}
 		checkpoint.Cursor = ids[first-1]
 		jobs := partitionRollups(planned)
-		chunks, err := e.stageRollupChunks(ctx, opts, checkpoint, jobs)
+		chunks, err := e.stageRollupChunks(ctx, opts, checkpoint, jobs, &workers)
 		if err != nil {
 			return err
 		}
+		var stageBytes uint64
+		for i := range chunks {
+			stageBytes += chunks[i].desc.Bytes
+		}
+		stats.StagePeakBytes = max(stats.StagePeakBytes, stageBytes)
 		checkpoint.Chunks += len(chunks)
 		building = append(building, chunks...)
 		complete := first == len(ids)
@@ -142,10 +167,10 @@ func (e *Engine) sealRollups(ctx context.Context, db *pebble.DB, opts maintenanc
 		stats.Cursor, stats.Complete = checkpoint.Cursor, complete
 		stats.Batches++
 		stats.Chunks += len(chunks)
-		for i, chunk := range chunks {
+		for i := range chunks {
 			stats.Windows += len(jobs[i].cells)
-			stats.Bytes += chunk.desc.Bytes
 		}
+		stats.Bytes += stageBytes
 		if opts.Rollup.MaxBatches != 0 && stats.Batches == opts.Rollup.MaxBatches {
 			break
 		}

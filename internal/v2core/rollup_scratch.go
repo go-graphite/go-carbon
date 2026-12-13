@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 )
 
 const (
-	rollupBatchNames       = 8
-	maxRollupWorkers       = 8
-	maxRollupScratchCells  = 2 << 20
+	rollupBatchNames      = 8
+	maxRollupWorkers      = 8
+	maxRollupScratchCells = 2 << 20
+	// Logical bytes charged per admitted scratch cell on every architecture.
+	rollupScratchCellBytes = 32
 	maxRetainedRollupCells = 64 << 10
 )
 
@@ -39,9 +42,14 @@ func resetRollupSlice[T any](s []T) []T {
 	return s[:0]
 }
 
+type rollupWorkerStats struct {
+	active, peak atomic.Int32
+	completed    atomic.Uint64
+}
+
 // A fixed set of lanes owns scratch independently of the number of jobs.
 // The catalog writer joins the workers before it publishes any file.
-func runRollupWorkers(ctx context.Context, workers, jobs int, run func(context.Context, int, int) error) error {
+func runRollupWorkers(ctx context.Context, workers, jobs int, stats *rollupWorkerStats, run func(context.Context, int, int) error) error {
 	group, ctx := errgroup.WithContext(ctx)
 	lanes := min(workers, jobs)
 	for lane := range lanes {
@@ -50,9 +58,18 @@ func runRollupWorkers(ctx context.Context, workers, jobs int, run func(context.C
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if err := run(ctx, lane, i); err != nil {
+				active := stats.active.Add(1)
+				for peak := stats.peak.Load(); active > peak; peak = stats.peak.Load() {
+					if stats.peak.CompareAndSwap(peak, active) {
+						break
+					}
+				}
+				err := run(ctx, lane, i)
+				stats.active.Add(-1)
+				if err != nil {
 					return err
 				}
+				stats.completed.Add(1)
 			}
 			return nil
 		})

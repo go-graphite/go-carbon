@@ -11,9 +11,9 @@ type plannedRollupCell struct {
 	slot int64
 }
 
-func planClosedRollups(ctx context.Context, through int64, inputs []rollupInput, workspaces []sealrollup.Workspace) ([][]plannedRollupCell, error) {
+func planClosedRollups(ctx context.Context, through int64, inputs []rollupInput, workspaces []sealrollup.Workspace, stats *rollupWorkerStats) ([][]plannedRollupCell, error) {
 	out := make([][]plannedRollupCell, len(inputs))
-	err := runRollupWorkers(ctx, len(workspaces), len(inputs), func(_ context.Context, lane, i int) error {
+	err := runRollupWorkers(ctx, len(workspaces), len(inputs), stats, func(_ context.Context, lane, i int) error {
 		in := &inputs[i]
 		config := in.policy.config
 		if len(config.Archives) < 2 {

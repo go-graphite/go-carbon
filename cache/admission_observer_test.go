@@ -46,3 +46,21 @@ func TestAdmissionObserverMatchesClassic(t *testing.T) {
 		}
 	}
 }
+
+func TestInternalStatsAdmissionSkipsShadow(t *testing.T) {
+	const name = "fixture.stats"
+	c := New()
+	c.EnableInputLog()
+	var observed []points.Point
+	c.SetAdmissionObserver(func(_ string, data []points.Point) { observed = append(observed, data...) })
+	c.AddInternal(points.OnePoint(name, 1, 1))
+	c.Add(points.OnePoint(name, 2, 2))
+	if len(observed) != 1 || observed[0].Timestamp != 2 || len(c.Get(name)) != 2 {
+		t.Fatalf("observed = %v, cache = %v", observed, c.Get(name))
+	}
+	shard := int(xxh3.HashString(name) & (shardCount - 1))
+	entries := c.TakeLogEntries(shard, 1, nil)
+	if len(entries) != 2 || entries[0].Timestamp != 1 || entries[1].Timestamp != 2 {
+		t.Fatalf("internal stats changed classic journal coverage: %v", entries)
+	}
+}
