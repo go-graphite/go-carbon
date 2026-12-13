@@ -70,6 +70,25 @@ func (r *Reader) fetchResolved(ctx context.Context, snap snapshot, name string, 
 		return nil, ErrTooLarge
 	}
 
+	winners, populated, err := r.archiveWinners(ctx, snap, name, metric, archive, start, n, now)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 && populated {
+		n, end = 1, end+a.Step
+	}
+	values := make([]float64, n)
+	for i, winner := range winners[:n] {
+		values[i] = math.NaN()
+		if winner.Time != 0 && winner.Time == start+int64(i)*a.Step {
+			values[i] = math.Float64frombits(winner.Bits)
+		}
+	}
+	return &Series{Metric: metric, From: start, Until: end, Step: a.Step, Values: values}, nil
+}
+
+func (r *Reader) archiveWinners(ctx context.Context, snap snapshot, name string, metric Metric, archive int, start, n, now int64) ([]v2core.ArchiveCell, bool, error) {
+	a := metric.Policy.Archives[archive]
 	// A zero-width query expands to one slot only for a populated archive.
 	winners := make([]v2core.ArchiveCell, max(n, 1))
 	first := start / a.Step % a.Count
@@ -99,27 +118,17 @@ func (r *Reader) fetchResolved(ctx context.Context, snap snapshot, name string, 
 	}
 
 	if err := r.scanArchive(ctx, snap, name, metric, archive, start, n, slots, accept); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if live, ok := snap.(*v2core.Snapshot); ok && r.live != nil && archive > 0 {
 		if err := r.scanPendingRollups(ctx, live, name, metric, archive, now, slots, accept); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("archive %q: %w", name, err)
+		return nil, false, fmt.Errorf("archive %q: %w", name, err)
 	}
-	if n == 0 && populated {
-		n, end = 1, end+a.Step
-	}
-	values := make([]float64, n)
-	for i, winner := range winners[:n] {
-		values[i] = math.NaN()
-		if winner.Time != 0 && winner.Time == start+int64(i)*a.Step {
-			values[i] = math.Float64frombits(winner.Bits)
-		}
-	}
-	return &Series{Metric: metric, From: start, Until: end, Step: a.Step, Values: values}, nil
+	return winners, populated, nil
 }
 
 func (r *Reader) scanArchive(ctx context.Context, snap snapshot, name string, metric Metric, archive int, start, n int64, slots []v2part.SlotRange, accept func(v2core.ArchiveCell) error) error {

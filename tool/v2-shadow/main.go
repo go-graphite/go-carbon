@@ -21,16 +21,36 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) (err error) 
 	input := flags.String("apply", "", "apply one JSON Lines archive batch from a regular file before readiness")
 	listen := flags.String("listen", "", "explicit native Graphite TCP address (plaintext is at-least-once, as in classic Graphite)")
 	ackKey := flags.String("ack-key-file", "", "raw 32–4096 byte key for acknowledged intake frames")
+	whisper := flags.String("whisper", "", "compare a quiesced classic Whisper directory to the native root")
+	now := flags.Int64("now", 0, "Unix time defining retention windows for -whisper")
+	catchUp := flags.String("catch-up", "", "resume the mirror from a checkpoint-anchored JSON Lines replay")
+	checkpoint := flags.Bool("checkpoint", false, "recover and print the durable classic shadow prefix")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if *root == "" || flags.NArg() != 0 {
-		return errors.New("usage: v2-shadow -root DIR [-apply FILE | -listen ADDRESS [-ack-key-file FILE]]")
+		return errors.New("usage: v2-shadow -root DIR [-apply FILE | -listen ADDRESS [-ack-key-file FILE] | -whisper DIR -now UNIX | -catch-up FILE | -checkpoint]")
 	}
 
 	if *listen == "" && *ackKey != "" || *listen != "" && *input != "" {
 		return errors.New("ack-key-file requires listen, and listen and apply are mutually exclusive")
 	}
+	offline := 0
+	for _, enabled := range []bool{*whisper != "", *catchUp != "", *checkpoint} {
+		if enabled {
+			offline++
+		}
+	}
+	if offline > 1 || offline != 0 && (*listen != "" || *input != "") || *now != 0 && *whisper == "" {
+		return errors.New("select one native owner or offline shadow operation")
+	}
+	if *whisper != "" {
+		return runParity(ctx, *root, *whisper, *now, out)
+	}
+	if offline != 0 {
+		return runReplay(ctx, *root, *catchUp, out)
+	}
+
 	var key []byte
 	if *ackKey != "" {
 		key, err = readAckKey(*ackKey)

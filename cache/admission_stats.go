@@ -51,6 +51,9 @@ func (c *Cache) divert(write func(*points.Points) error, p *points.Points, check
 		c.stat.xlogFailedPoints.Add(uint64(len(p.Data)))
 	} else {
 		c.stat.xlogDivertedPoints.Add(uint64(len(p.Data)))
+		if checkCreation && c.observeAdmission != nil {
+			c.observeAdmission(p.Metric, p.Data)
+		}
 	}
 }
 

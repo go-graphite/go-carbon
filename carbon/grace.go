@@ -61,6 +61,9 @@ func (app *App) DumpStop() (err error) {
 	app.stopLiveStoreMigration()
 	app.Lock()
 	defer app.Unlock()
+	if app.v2Mirror != nil {
+		defer app.stopV2Mirror()
+	}
 	if app.Config.promReadOnly() {
 		if app.Carbonserver != nil {
 			return app.Carbonserver.Stop()

@@ -18,6 +18,8 @@ import (
 )
 
 type v2Config struct {
+	MirrorWrites           string             `toml:"mirror-writes,omitempty"`
+	MirrorPath             string             `toml:"mirror-path,omitempty"`
 	GraphiteRead           bool               `toml:"graphite-read"`
 	GraphitePath           string             `toml:"graphite-path"`
 	GraphiteListen         string             `toml:"graphite-listen"`
@@ -79,6 +81,9 @@ func (v *v2Config) promReaderOptions() prompart.ReaderOptions {
 }
 
 func validateV2Config(cfg *Config) error {
+	if err := validateV2Mirror(cfg); err != nil {
+		return err
+	}
 	if err := validateV2GraphiteRead(cfg); err != nil {
 		return err
 	}
