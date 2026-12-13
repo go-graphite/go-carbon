@@ -71,15 +71,34 @@ func (r *Reader) fetchResolved(ctx context.Context, name string, metric Metric, 
 	}
 	// The checkpoint owns closed windows. Base archive cells still own open
 	// windows and retain their ability to replace earlier ring slots.
+	closedThrough := fence - a.Step
 	base := func(cell v2core.ArchiveCell) error {
-		if fence != 0 && cell.Time <= fence-a.Step {
+		if fence != 0 && cell.Time <= closedThrough {
 			return nil
 		}
 		return accept(cell)
 	}
+	// A cell older than start cannot win a requested timestamp. Keep newer
+	// partitions because a later cell in the ring can hide a requested one.
+	// An empty range still probes old cells to decide whether to expand.
+	prune := n != 0 || fence != 0
+	var firstPartition int64
+	if prune {
+		earliest := start
+		if fence != 0 {
+			earliest = closedThrough + 1
+			if n != 0 {
+				earliest = max(earliest, start)
+			}
+		}
+		firstPartition = v2part.MonthPartition(earliest)
+	}
 	_, shard, _ := v2core.UnpackID(metric.ID)
 	for _, scopes := range [][]v2part.Scope{r.shards[shard], r.shards[v2part.GroupVShard]} {
 		for _, scope := range scopes {
+			if prune && scope.Partition < firstPartition {
+				continue
+			}
 			if err := r.snapshot.ScanMetricArchive(ctx, scope, metric.ID, uint32(archive), slots, base); err != nil {
 				return nil, fmt.Errorf("archive %q grid %d partition %d: %w", name, archive, scope.Partition, err)
 			}

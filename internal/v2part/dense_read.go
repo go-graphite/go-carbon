@@ -32,7 +32,10 @@ func ScanDense(ctx context.Context, root *os.Root, name string, expected Descrip
 }
 
 func denseVisitor(ctx context.Context, visit func(ArchiveRow) error) func(Key, Row) error {
-	var scratch []denseRecord
+	return denseVisitorWithScratch(ctx, visit, new([]denseRecord))
+}
+
+func denseVisitorWithScratch(ctx context.Context, visit func(ArchiveRow) error, scratch *[]denseRecord) func(Key, Row) error {
 	var key, last []byte
 	var value [26]byte
 	emit := func(k, v []byte, replayed bool) error {
@@ -53,10 +56,11 @@ func denseVisitor(ctx context.Context, visit func(ArchiveRow) error) func(Key, R
 		if err != nil {
 			return err
 		}
-		scratch, err = decodeDenseRun(scratch, k.Archive, k.BlockStart, run)
+		records, err := decodeDenseRun(*scratch, k.Archive, k.BlockStart, run)
 		if err != nil {
 			return err
 		}
+		*scratch = records
 		key = append(key[:0], row.Key...)
 		setSlot := func(slot int64) {
 			binary.BigEndian.PutUint64(key[len(key)-12:], uint64(slot)^(1<<63))
@@ -66,7 +70,7 @@ func denseVisitor(ctx context.Context, visit func(ArchiveRow) error) func(Key, R
 				binary.BigEndian.PutUint32(key[len(key)-4:], uint32(slot))
 			}
 		}
-		for _, record := range liveDenseSlots(scratch) {
+		for _, record := range liveDenseSlots(records) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
