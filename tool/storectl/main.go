@@ -131,6 +131,9 @@ func isBuiltin(name string) bool {
 
 func run(args []string) error {
 	commands := mainCommands()
+	if len(args) >= 2 && args[0] == "sync" && args[1] == "--parts" {
+		return partSyncMain(args[2:])
+	}
 	if len(args) > 0 {
 		if handler, ok := commands[args[0]]; ok {
 			return handler(args[1:])

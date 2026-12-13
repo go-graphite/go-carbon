@@ -7,6 +7,54 @@ resumable command. Build with
 The owning donor and receiver daemons must also contain the native engine.
 A stopped donor can instead use `serve-readonly` (below).
 
+## Copy a sealed native snapshot
+
+`storectl sync --parts` copies the active files of a retained sealed Graphite
+owner or a committed Prometheus block into an offline repository. The source
+must stay offline and immutable for the duration of the snapshot service. Use
+`--native-root DIR` for a packed Graphite owner with no pending L0 segments, or
+`--prom-block DIR --tenant TENANT` for a committed import directory containing
+`block.json`. The Prometheus reader can decode the copied canonical index.
+Run `prom-blockimport prepare-indexes` to build optional mmap images in a
+separate cache directory.
+
+Start the read-only server. Use a numeric loopback address for a local copy.
+Remote listeners require TLS and a bearer token of at least 32 characters.
+The copy client uses the system trust store for the server certificate.
+
+```sh
+storectl sync --parts serve --native-root /path/to/retained-owner \
+  --listen 192.0.2.10:8443 --tls-cert server.pem --tls-key server.key \
+  --token-file snapshot.token
+```
+
+Name both the destination store incarnation and an empty repository directory.
+Pin the placement map with the digest printed by `storectl placement derive
+--digest-only --spec SPEC`.
+
+```sh
+storectl sync --parts copy --from https://192.0.2.10:8443 \
+  --target /path/to/offline-copy --destination store-b --token-file snapshot.token \
+  --map placement.json --expect-digest "$map_digest" \
+  --namespace graphite --replica site-a
+```
+
+The client opens four concurrent file streams by default and caps their
+combined receive bandwidth at 134217728 bytes/s. Set `--streams` (1–64) and
+`--bytes-per-second` (positive) to tune the two limits.
+
+Retry the same command after interruption. Files with a verified digest are
+rechecked locally and skipped, and incomplete files restart from byte zero.
+A different source snapshot, map or destination is rejected for the same
+repository. A changed or corrupt source fails the copy with the affected file
+in the error. After all files and the final source check pass, the tool
+publishes `complete/` atomically. It contains the offline store under
+`complete/store/`, the source snapshot manifest, and the placement receipt.
+The receipt maps each logical name to its destination group, virtual shard and
+write epoch. The copied bytes retain their original format and store-local
+keys, so the existing offline readers can open them. Ownership changes and
+installation into a writable owner use a separate workflow.
+
 ## Plugins
 
 Downstream builds may replace `site_commands.go` to compile site commands into storectl.
