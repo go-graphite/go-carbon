@@ -26,6 +26,9 @@ type Options struct {
 	Store                 rulestore.Store
 	Tenant                string
 	QueryURL, WriteURL    string
+	QueryResultFormat     string
+	WriteBatchSamples     int
+	WriteBatchBytes       int
 	RulePath              string
 	Interval, QueryOffset time.Duration
 	PollInterval, Timeout time.Duration
@@ -78,12 +81,30 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 	if err != nil {
 		return nil, fmt.Errorf("write URL: %w", err)
 	}
-	sink, err := newRemoteSink(write, opts.Tenant, opts.Timeout)
+	if opts.WriteBatchSamples < 0 || opts.WriteBatchBytes < 0 {
+		return nil, errors.New("remote-write batch sample and byte limits must be positive")
+	}
+	if opts.WriteBatchSamples == 0 {
+		opts.WriteBatchSamples = DefaultWriteBatchSamples
+	}
+	if opts.WriteBatchBytes == 0 {
+		opts.WriteBatchBytes = DefaultWriteBatchBytes
+	}
+	if !fitsWriteBatch(1, opts.WriteBatchBytes) {
+		return nil, errors.New("remote-write batch byte limit is too small")
+	}
+	sink, err := newRemoteSink(write, opts.Tenant, opts.Timeout, writeBatchLimits{
+		samples: opts.WriteBatchSamples, bytes: opts.WriteBatchBytes,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("configure rule writeback: %w", err)
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
+	}
+	queryFunc, err := queryThrough(ctx, query.String(), opts)
+	if err != nil {
+		return nil, err
 	}
 	if opts.RulePath == "" {
 		opts.RulePath = "data-ruler"
@@ -100,7 +121,7 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 		Logger:                 opts.Logger,
 		ExternalURL:            &url.URL{},
 		Appendable:             sink,
-		QueryFunc:              queryThrough(query.String(), opts.Tenant, opts.Timeout),
+		QueryFunc:              queryFunc,
 		DefaultRuleQueryOffset: func() time.Duration { return opts.QueryOffset },
 		NotifyFunc:             func(context.Context, string, ...*rules.Alert) {},
 		ResendDelay:            time.Minute,
