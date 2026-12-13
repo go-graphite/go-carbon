@@ -44,6 +44,7 @@ type tenantRuntime struct {
 
 	logger        *slog.Logger
 	state         *alertsapi.RuntimeState
+	authority     *deliveryAuthority
 	alerts        *mem.Alerts
 	handler       http.Handler
 	api           *api.API
@@ -58,10 +59,16 @@ type tenantRuntime struct {
 	inhibitorDone chan struct{}
 }
 
-func (r *Runtime) startTenant(ctx context.Context, id string, obj alertstore.Config) (*tenantRuntime, error) {
+func (r *Runtime) startTenant(ctx context.Context, id string, obj alertstore.Config, checkpoint *alertstore.Checkpoint, authority *deliveryAuthority) (*tenantRuntime, error) {
 	logger := r.opts.Logger.With("tenant", id)
 	reg := prometheus.NewRegistry()
-	state, err := alertsapi.LoadRuntimeState(ctx, r.opts.Store, id, r.opts.Retention, logger, reg)
+	var state *alertsapi.RuntimeState
+	var err error
+	if checkpoint == nil {
+		state, err = alertsapi.LoadRuntimeState(ctx, r.opts.Store, id, r.opts.Retention, logger, reg)
+	} else {
+		state, err = alertsapi.RestoreRuntimeState(id, *checkpoint, r.opts.Retention, logger, reg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +80,7 @@ func (r *Runtime) startTenant(ctx context.Context, id string, obj alertstore.Con
 		return nil, err
 	}
 	t := &tenantRuntime{
-		logger: logger, state: state, alerts: alerts, marker: marker.NewGroupMarker(), silencer: silencer,
+		logger: logger, state: state, authority: authority, alerts: alerts, marker: marker.NewGroupMarker(), silencer: silencer,
 		pipelines: notify.NewPipelineBuilder(reg, featurecontrol.NoopFlags{}, recorder), alertStatus: alertStatus,
 	}
 	requestDuration := prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -118,13 +125,15 @@ func (r *Runtime) apply(t *tenantRuntime, id string, obj alertstore.Config) erro
 	used := make(map[string]bool)
 	routes.Walk(func(route *dispatch.Route) { used[route.RouteOpts.Receiver] = true })
 	integrations := make(map[string][]notify.Integration, len(used))
-	for _, receiver := range cfg.Receivers {
-		if !used[receiver.Name] {
-			continue
-		}
-		integrations[receiver.Name], err = r.shadowIntegrations(receiver, tmpl, t.logger)
-		if err != nil {
-			return fmt.Errorf("build receiver %q: %w", receiver.Name, err)
+	if r.opts.Ownership == nil || t.authority != nil {
+		for _, receiver := range cfg.Receivers {
+			if !used[receiver.Name] {
+				continue
+			}
+			integrations[receiver.Name], err = r.shadowIntegrations(receiver, tmpl, t.logger, t.authority)
+			if err != nil {
+				return fmt.Errorf("build receiver %q: %w", receiver.Name, err)
+			}
 		}
 	}
 	intervals := make(map[string][]timeinterval.TimeInterval)
@@ -185,7 +194,7 @@ func mimirAPIConfig(cfg *config.Config) *config.Config {
 
 // Only the operator's shadow sink can receive deliveries. The tenant's HTTP
 // client settings (including credentials and proxies) are never used.
-func (r *Runtime) shadowIntegrations(receiver config.Receiver, tmpl *template.Template, logger *slog.Logger) ([]notify.Integration, error) {
+func (r *Runtime) shadowIntegrations(receiver config.Receiver, tmpl *template.Template, logger *slog.Logger, authority *deliveryAuthority) ([]notify.Integration, error) {
 	var integrations []notify.Integration
 	for i, webhookConfig := range receiver.WebhookConfigs {
 		target, err := url.Parse(string(webhookConfig.URL))
@@ -200,6 +209,9 @@ func (r *Runtime) shadowIntegrations(receiver config.Receiver, tmpl *template.Te
 		notifier, err := newShadowWebhook(&copy, tmpl, logger, common.WithDialContextFunc(r.dialShadow), common.WithKeepAlivesDisabled())
 		if err != nil {
 			return nil, err
+		}
+		if authority != nil {
+			notifier = ownedNotifier{Notifier: notifier, authority: authority}
 		}
 		integrations = append(integrations, notify.NewIntegration(notifier, &copy, "webhook", i, receiver.Name))
 	}

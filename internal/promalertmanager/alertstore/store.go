@@ -82,7 +82,7 @@ func (s Store) GetCheckpoint(ctx context.Context, id string) (Checkpoint, error)
 	if err := ValidateTenant(id); err != nil {
 		return Checkpoint{}, err
 	}
-	data, err := s.Bucket.Get(ctx, "alertmanager/"+id+"/fullstate")
+	data, err := s.Bucket.Get(ctx, fullStateKey(id))
 	if err != nil {
 		return Checkpoint{}, err
 	}
@@ -101,14 +101,14 @@ func (s Store) PutCheckpoint(ctx context.Context, id string, checkpoint Checkpoi
 	if err != nil {
 		return err
 	}
-	return s.Bucket.Put(ctx, "alertmanager/"+id+"/fullstate", data)
+	return s.Bucket.Put(ctx, fullStateKey(id), data)
 }
 
 func (s Store) DeleteCheckpoint(ctx context.Context, id string) error {
 	if err := ValidateTenant(id); err != nil {
 		return err
 	}
-	err := s.Bucket.Delete(ctx, "alertmanager/"+id+"/fullstate")
+	err := s.Bucket.Delete(ctx, fullStateKey(id))
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
