@@ -97,6 +97,10 @@ func (p *PinnedPart) ScanArchive(ctx context.Context, visit func(ArchiveRow) err
 	return err
 }
 
+// A metric scan can decode a whole dense run to return just a few slots.
+// Retain the bounded, pointer-free decode buffer across short scans.
+var metricDenseScratch = sync.Pool{New: func() any { return new([]denseRecord) }}
+
 // PackedMetric identifies one admitted metric within the part's group.
 type PackedMetric struct {
 	VShard uint16
@@ -171,7 +175,13 @@ func (p *PinnedPart) scanPacked(ctx context.Context, start, lo, hi []byte, reuse
 	decode := func(_ Key, row Row) error { return visit(ArchiveRow{Row: row}) }
 	if p.desc.Encoding == DenseEncoding {
 		mode = ReadAuto
-		decode = denseVisitor(ctx, visit)
+		if reuseTable {
+			scratch := metricDenseScratch.Get().(*[]denseRecord)
+			defer metricDenseScratch.Put(scratch)
+			decode = denseVisitorWithScratch(ctx, visit, scratch)
+		} else {
+			decode = denseVisitor(ctx, visit)
+		}
 	}
 	var reader *sstable.Reader
 	if reuseTable {
