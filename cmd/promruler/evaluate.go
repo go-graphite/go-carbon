@@ -17,7 +17,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
 
-const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-read-url URL] [-notification-config FILE] [-rule-federation [-rule-federation-grants FILE]] [-tenant-federation] [-listen 127.0.0.1:PORT]"
+const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-read-url URL] [-notification-config FILE] [-rule-federation [-rule-federation-grants FILE]] [-tenant-federation] [-ownership local -ownership-dir DIR] [-listen 127.0.0.1:PORT]"
 
 func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("promruler evaluate", flag.ContinueOnError)
@@ -29,6 +29,7 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 		flags.PrintDefaults()
 	}
 	notification := bindNotifications(flags)
+	ownership := bindOwnership(flags)
 	var s3Config s3Flags
 	s3Config.bind(flags)
 	dir := flags.String("bucket-dir", "", "existing filesystem ruler bucket directory")
@@ -83,6 +84,9 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	opts.FederationGrants, err = loadFederationGrants(opts.RuleFederation, *grants)
 	if err != nil {
 		return fmt.Errorf("load rule federation grants: %w", err)
+	}
+	if err := ownership.configure(&opts); err != nil {
+		return err
 	}
 	var bucket interface {
 		rulestore.Bucket
