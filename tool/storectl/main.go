@@ -76,6 +76,7 @@ func upstreamCommands() map[string]func([]string) error {
 		"maintain":       maintain,
 		"inventory":      inventoryMain,
 		"placement":      func(args []string) error { return placementMain(args, os.Stdout) },
+		"move":           func(args []string) error { return moveMain(args, os.Stdout) },
 		"native":         nativeMain,
 		"clone":          cloneMain,
 		// A control write never publishes progress metrics.

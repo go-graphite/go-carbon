@@ -1951,3 +1951,48 @@ same flags. Inputs are opened read-only and reports are written to stdout.
 
 See the [placement v1 contract](../../internal/v2placement/README.md) for
 the frozen selectors, digest and authority receipts.
+
+## Stage verified native parts at the destination
+
+Use a completed `storectl sync --parts copy` repository and an existing
+writable packed native owner. Get the snapshot SHA-256 from the copy result
+and the map SHA-256 from the current placement revision. Bind the destination
+store incarnation to that local owner before staging. The owner must be
+offline while the command holds its native lock.
+
+```sh
+digest=$(storectl placement derive --spec bootstrap.json --digest-only)
+storectl move bind --root ./destination --map ./placement.json \
+  --expect-digest "$digest" --destination store-b
+storectl move stage --root ./destination --copy ./verified-copy \
+  --id move-001 --map ./placement.json --expect-digest "$digest" \
+  --destination store-b --replica site-a --namespace graphite \
+  --expect-snapshot "$snapshot_sha256" --expect-epoch 1
+```
+
+Staging checks both copy receipts, every native file, and every logical key
+against the map, including its write epoch. Supply `--expect-epoch` to require
+one epoch for all keys. For a copy spanning groups at distinct epochs, omit
+that flag to check each key against its own map entry. Use the same namespace
+and replica that the copy receipt used. For a Prometheus block the namespace
+is the tenant. Prometheus series references are scoped to their immutable
+parts. The intent records destination IDs for the tenant's logical metric
+names.
+
+The command records the donor and destination bindings under
+`moves/staged-<id>/intent.json` alongside the verified files and receipts.
+It retains a compatible existing ID for a shared name and reserves an ID for
+each new name. The active catalog, placement map and read inventory stay at
+the same generation. Until an explicit adoption, readers cannot see the
+staged payload.
+
+After interruption, repeat the same command with the same ID and receipts.
+The command reuses verified files under `moves/pending-<id>/`. After
+publication it verifies the saved intent and files and returns
+`"installed":false`. A changed receipt, destination, map or catalog for
+the same operation is an error. Rebinding and ownership changes require a
+separate operation.
+
+To clean up an abandoned operation before adoption, run
+`storectl move discard --root ./destination --id move-001`. Discard is
+idempotent and removes the private payload and its ID reservations.
