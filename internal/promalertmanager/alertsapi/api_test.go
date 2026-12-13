@@ -116,7 +116,7 @@ func TestConfigLifecycle(t *testing.T) {
 }
 
 func TestValidateConfig(t *testing.T) {
-	parsed, err := parseConfig(exampleConfig)
+	parsed, err := ParseRuntimeConfig(exampleConfig)
 	if err != nil || parsed.Route.Receiver != "sink" || parsed.Global == nil {
 		t.Fatalf("minimal config did not receive Alertmanager defaults: %v", err)
 	}

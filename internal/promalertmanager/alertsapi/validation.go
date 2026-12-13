@@ -3,7 +3,6 @@ package alertsapi
 import (
 	"errors"
 	"fmt"
-	htmltemplate "html/template"
 	"maps"
 	"os"
 	"path"
@@ -11,7 +10,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	texttemplate "text/template"
 
 	"github.com/prometheus/alertmanager/config"
 	"github.com/prometheus/alertmanager/notify/discord"
@@ -26,7 +24,7 @@ func validateDocument(document configDocument, limits Limits, id string) error {
 	if document.YAML == "" {
 		return errors.New("configuration provided is empty, if you'd like to remove your configuration please use the delete configuration endpoint")
 	}
-	parsed, err := parseConfig(document.YAML)
+	parsed, err := ParseRuntimeConfig(document.YAML)
 	if err != nil {
 		return err
 	}
@@ -54,7 +52,8 @@ func validateDocument(document configDocument, limits Limits, id string) error {
 	return validateTemplates(document.Files, names, id)
 }
 
-func parseConfig(raw string) (*config.Config, error) {
+// ParseRuntimeConfig validates raw config, including objects written directly to the bucket.
+func ParseRuntimeConfig(raw string) (*config.Config, error) {
 	if err := rejectNewConfigFields(raw); err != nil {
 		return nil, err
 	}
@@ -122,22 +121,8 @@ func validateTemplates(files map[string]string, names []string, id string) error
 			paths = append(paths, filename)
 		}
 	}
-	_, err := template.FromGlobs(paths, syntaxFunctions(id))
+	_, err := template.FromGlobs(paths, RuntimeTemplateFunctions(id))
 	return err
-}
-
-// The config API only parses templates. The runtime supplies the implementations
-// of these Mimir-specific functions when it renders a notification.
-func syntaxFunctions(id string) template.Option {
-	return func(text *texttemplate.Template, html *htmltemplate.Template) {
-		funcs := texttemplate.FuncMap{
-			"tenantID":              func() string { return id },
-			"grafanaExploreURL":     func(string, string, string, string, string) string { return "" },
-			"queryFromGeneratorURL": func(string) string { return "" },
-		}
-		text.Funcs(funcs)
-		html.Funcs(funcs)
-	}
 }
 
 const (

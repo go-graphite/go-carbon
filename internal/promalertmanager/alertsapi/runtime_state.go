@@ -1,0 +1,96 @@
+package alertsapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/prometheus/alertmanager/cluster/clusterpb"
+	"github.com/prometheus/alertmanager/nflog"
+	"github.com/prometheus/alertmanager/silence"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/go-graphite/go-carbon/internal/promalertmanager/alertstore"
+)
+
+// RuntimeState holds the live Alertmanager state and its original envelope.
+type RuntimeState struct {
+	Silences        *silence.Silences
+	NotificationLog *nflog.Log
+
+	tenant     string
+	checkpoint alertstore.Checkpoint
+}
+
+func LoadRuntimeState(ctx context.Context, store alertstore.Store, tenant string, retention time.Duration, logger *slog.Logger, reg prometheus.Registerer) (*RuntimeState, error) {
+	checkpoint, err := store.GetCheckpoint(ctx, tenant)
+	var corrupt *alertstore.StateDecodeError
+	switch {
+	case errors.Is(err, alertstore.ErrNotFound):
+	case errors.As(err, &corrupt):
+		logger.Warn("could not decode Alertmanager checkpoint, starting empty", "err", err)
+	case err != nil:
+		return nil, err
+	}
+	silences, err := silence.New(silence.Options{Retention: retention, Logger: logger, Metrics: reg})
+	if err != nil {
+		return nil, err
+	}
+	notifications, err := nflog.New(nflog.Options{Retention: retention, Logger: logger, Metrics: reg})
+	if err != nil {
+		return nil, err
+	}
+	for _, part := range checkpoint.State.GetParts() {
+		var mergeErr error
+		switch part.GetKey() {
+		case "sil:" + tenant:
+			mergeErr = silences.Merge(part.GetData())
+		case "nfl:" + tenant:
+			mergeErr = notifications.Merge(part.GetData())
+		}
+		if mergeErr != nil {
+			logger.Warn("could not restore Alertmanager checkpoint part", "part", part.GetKey(), "err", mergeErr)
+		}
+	}
+	if checkpoint.State == nil {
+		checkpoint.State = new(clusterpb.FullState)
+	}
+	return &RuntimeState{Silences: silences, NotificationLog: notifications, tenant: tenant, checkpoint: checkpoint}, nil
+}
+
+// Persist updates the two managed parts while retaining the other parts and
+// wire extensions. Callers serialize persistence for this tenant.
+func (s *RuntimeState) Persist(ctx context.Context, store alertstore.Store) error {
+	silences, err := s.Silences.MarshalBinary()
+	if err != nil {
+		return fmt.Errorf("snapshot silences: %w", err)
+	}
+	notifications, err := s.NotificationLog.MarshalBinary()
+	if err != nil {
+		return fmt.Errorf("snapshot notifications: %w", err)
+	}
+	replacePart(s.checkpoint.State, "nfl:"+s.tenant, notifications)
+	replacePart(s.checkpoint.State, "sil:"+s.tenant, silences)
+	return store.PutCheckpoint(ctx, s.tenant, s.checkpoint)
+}
+
+func replacePart(state *clusterpb.FullState, key string, data []byte) {
+	// Keep extension fields on duplicate parts, but write the snapshot only
+	// once so obsolete records cannot be merged back on restart.
+	var found bool
+	for _, part := range state.Parts {
+		if part.GetKey() != key {
+			continue
+		}
+		part.Data = nil
+		if !found {
+			part.Data = data
+			found = true
+		}
+	}
+	if !found {
+		state.Parts = append(state.Parts, &clusterpb.Part{Key: key, Data: data})
+	}
+}
