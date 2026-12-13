@@ -87,6 +87,7 @@ type App struct {
 	Persister              *persister.Whisper
 	Carbonserver           *carbonserver.CarbonserverListener
 	MetricStore            *store.Store
+	v2Graphite             *v2GraphiteRead
 	mirrorState            *persister.MirrorState
 	migrationLifecycle     sync.Mutex
 	migrationCollectorOnce sync.Once
@@ -224,6 +225,9 @@ func (app *App) configure() error {
 	}
 	if app.Cache != nil && cfg.promReadOnly() {
 		return errors.New("prom-read-only startup requires a restart")
+	}
+	if app.Cache != nil && app.Config.graphiteReadConfig() != cfg.graphiteReadConfig() {
+		return errors.New("native Graphite read configuration requires a restart")
 	}
 	if app.Cache != nil && storageSettingsChanged(app.Config, cfg) {
 		return errors.New("storage and buckyd settings require a restart")
@@ -710,6 +714,12 @@ func (app *App) stopAll() {
 		_ = app.Cache.SetWriteoutBatching(0, 0)
 	}
 	<-app.stopListeners()
+	if app.v2Graphite != nil {
+		if err := app.v2Graphite.close(); err != nil {
+			zapwriter.Logger("app").Error("close native Graphite archive", zap.Error(err))
+		}
+		app.v2Graphite = nil
+	}
 	if app.startupInput != nil {
 		if err := app.startupInput.close(); err != nil {
 			zapwriter.Logger("app").Error("startup input capture failed", zap.Error(err))
@@ -956,6 +966,12 @@ func (app *App) Start() (err error) {
 	if conf.promReadOnly() {
 		return app.startV2PromReadOnly()
 	}
+	if native := conf.graphiteReadConfig(); native.GraphiteRead {
+		app.v2Graphite, err = openV2GraphiteRead(native.GraphitePath)
+		if err != nil {
+			return err
+		}
+	}
 	if conf.Dump.Enabled && conf.Dump.Path != "" {
 		storeRoot := ""
 		if conf.Whisper.Enabled && conf.Whisper.StorageBackend == "pebble-chunk" {
@@ -1045,6 +1061,11 @@ func (app *App) Start() (err error) {
 		}
 	}
 	lap("receivers")
+	if app.v2Graphite != nil {
+		if err = app.v2Graphite.listen(conf.V2.GraphiteListen); err != nil {
+			return err
+		}
+	}
 	// Early inherited input can update the validated cache while Pebble opens.
 	// Background checkpoint persistence must wait for the ordinary persister.
 	if app.pendingInputReady != nil {
@@ -1486,6 +1507,9 @@ func (app *App) configureCarbonserver(core *cache.Cache) (newMetricsQueue *helpe
 		})
 	}
 
+	if app.v2Graphite != nil {
+		carbonserver.SetNativeGraphiteReader(app.v2Graphite.reader)
+	}
 	app.Carbonserver = carbonserver
 	return newMetricsQueue, nil
 }

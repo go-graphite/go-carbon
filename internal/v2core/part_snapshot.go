@@ -151,7 +151,11 @@ func (s *Snapshot) Scan(ctx context.Context, scope v2part.Scope, visit func(v2pa
 	if s.view.packed != nil {
 		visit = s.view.packed.namedRows(visit)
 	}
-	return mergeArchive(ctx, s.view.parts[i].pin, s.view.pending[scope], func(row v2part.ArchiveRow) error {
+	pending, err := s.view.pendingScopeRows(ctx, scope)
+	if err != nil {
+		return err
+	}
+	return mergeArchive(ctx, s.view.parts[i].pin, pending, func(row v2part.ArchiveRow) error {
 		return visit(row.Row)
 	})
 }

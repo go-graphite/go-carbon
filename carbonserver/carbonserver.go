@@ -2046,6 +2046,7 @@ func (u *fileListUpdate) publish(dir string, quotaAndUsageStatTicker <-chan time
 	if !ok {
 		return u.readFromCache
 	}
+	u.addNativeQuotaMetrics()
 	fileScanRuntime := time.Since(u.started)
 	if u.trieIdx != nil && u.trieIdx.snapshot != nil {
 		u.metricsKnown = u.trieIdx.snapshot.manifest.Records + uint64(u.trieIdx.getFileCount())
@@ -2205,6 +2206,12 @@ func (listener *CarbonserverListener) expandGlobs(ctx context.Context, query str
 		return
 	}
 
+	files, leafs, err := listener.matchClassicTrigram(query, logger)
+	matchedCount = len(files)
+	resultCh <- &ExpandedGlobResponse{query, files, leafs, nil, 0, err}
+}
+
+func (listener *CarbonserverListener) matchClassicTrigram(query string, logger *zap.Logger) ([]string, []bool, error) {
 	useGlob := listener.shouldUseFilesystemGlob(query)
 	logger = logger.With(zap.Bool("use_glob", useGlob))
 
@@ -2219,14 +2226,11 @@ func (listener *CarbonserverListener) expandGlobs(ctx context.Context, query str
 
 	globs, err := listener.globPatterns(query, logger)
 	if err != nil {
-		resultCh <- &ExpandedGlobResponse{query, nil, nil, nil, 0, err}
-		return
+		return nil, nil, err
 	}
 	files := listener.expandGlobFiles(globs, useGlob)
 	files, leafs := listener.normalizeGlobFiles(files)
-
-	matchedCount = len(files)
-	resultCh <- &ExpandedGlobResponse{query, files, leafs, nil, 0, nil}
+	return files, leafs, nil
 }
 
 func (listener *CarbonserverListener) globPatterns(query string, logger *zap.Logger) ([]string, error) {

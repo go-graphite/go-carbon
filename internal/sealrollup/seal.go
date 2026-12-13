@@ -34,6 +34,16 @@ type Workspace struct {
 // checkpoint. Previously sealed cells can carry forward after the finer data
 // ages out. A complete finer window is always evaluated from the current input.
 func (w *Workspace) Seal(c Config, fence int64, source, previous [][]Sample) ([][]Sample, error) {
+	return w.reduce(c, fence, fence, source, previous)
+}
+
+// Project evaluates one query window, including any open buckets with enough
+// data to propagate. Retention uses the reader's clock, independently of end.
+func (w *Workspace) Project(c Config, now, end int64, source [][]Sample) ([][]Sample, error) {
+	return w.reduce(c, now, end, source, nil)
+}
+
+func (w *Workspace) reduce(c Config, now, fence int64, source, previous [][]Sample) ([][]Sample, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -82,7 +92,7 @@ func (w *Workspace) Seal(c Config, fence int64, source, previous [][]Sample) ([]
 					}
 				}
 			}
-			rollWindows(c.Method, c.XFilesFactor, c.Archives[i-1], a, fence, sealed[i-1], func(p Sample) {
+			rollWindows(c.Method, c.XFilesFactor, c.Archives[i-1], a, now, fence, sealed[i-1], func(p Sample) {
 				slot := a.slot(p.Time)
 				if old, ok := slots[slot]; !ok || p.Time >= old.Time {
 					slots[slot] = p

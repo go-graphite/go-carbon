@@ -195,8 +195,9 @@ func (listener *CarbonserverListener) infoHandler(wr http.ResponseWriter, req *h
 		var info metricInfo
 		var err error
 		if listener.nativeArchive != nil {
-			info, err = listener.nativeArchive.info(ctx, metric)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
+			var fromNative bool
+			info, err, fromNative = listener.nativeMetricInfo(ctx, metric)
+			if fromNative && err != nil && !missingMetricInfo(err) {
 				http.Error(wr, err.Error(), nativeReadStatus(err))
 				return
 			}
@@ -208,7 +209,7 @@ func (listener *CarbonserverListener) infoHandler(wr http.ResponseWriter, req *h
 		}
 		if err != nil {
 			atomic.AddUint64(&listener.metrics.NotFound, 1)
-			if allowPartial && (errors.Is(err, store.ErrNotFound) || errors.Is(err, os.ErrNotExist)) {
+			if allowPartial && missingMetricInfo(err) {
 				continue
 			}
 			accessLogger.Error("info served",

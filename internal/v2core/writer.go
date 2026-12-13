@@ -31,10 +31,10 @@ const (
 // OpenWriter acquires the existing root lock, validates the catalog and its
 // referenced data, and discards unpublished L0 files before admitting writes.
 func OpenWriter(ctx context.Context, root string) (*Writer, error) {
-	return openWriter(ctx, root, nil)
+	return openWriter(ctx, root, false, nil)
 }
 
-func openWriter(ctx context.Context, root string, observe func(writerStartStep) error) (_ *Writer, err error) {
+func openWriter(ctx context.Context, root string, reads bool, observe func(writerStartStep) error) (_ *Writer, err error) {
 	e, err := lockOwner(ctx, root, false)
 	if err != nil {
 		return nil, err
@@ -61,6 +61,9 @@ func openWriter(ctx context.Context, root string, observe func(writerStartStep) 
 			err = errors.New("imported inventory requires a sealed-only root")
 		}
 		return nil, err
+	}
+	if reads {
+		e.rollupPins = make(map[string]*v2part.PinnedPart)
 	}
 	if err := e.load(ctx, e.root); err != nil {
 		return nil, err
@@ -90,7 +93,14 @@ func openWriter(ctx context.Context, root string, observe func(writerStartStep) 
 			return nil, err
 		}
 	}
-	return &Writer{owner: e, state: replayState{meta: e.meta, stats: e.l0Stats}}, nil
+	w := &Writer{owner: e, state: replayState{meta: e.meta, stats: e.l0Stats}}
+	if reads {
+		if err := e.indexRecoveredPending(ctx); err != nil {
+			return nil, err
+		}
+		w.state.publish = e.publishPending
+	}
+	return w, nil
 }
 
 // Apply commits archive rows using the catalog's admitted scopes and

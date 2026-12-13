@@ -1512,6 +1512,11 @@ block-profile-rate = 0
 # Optional sealed Prometheus reader settings. See tool/prom-blockimport/README.md
 # for a complete read-only configuration. Cache layout is set when the reader opens.
 # [v2]
+# graphite-read = false
+# graphite-path = "" # Absolute path of the bootstrapped packed Graphite root.
+# graphite-listen = "" # Optional durable Graphite TCP intake address.
+# Restart to change these settings. The native dictionary owns overlapping names.
+# Classic storage still serves names outside that dictionary.
 # prom-select-workers = 0
 # 0 or 1 keeps one LRU per local cache. 2–16 requests sharding, capped
 # by each cache's budget at 2 MiB per shard. S3 uses one LRU per cache.

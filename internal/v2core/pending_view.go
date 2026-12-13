@@ -13,6 +13,15 @@ import (
 type pendingView map[v2part.Scope]map[string][26]byte
 
 func (v pendingView) add(scope v2part.Scope, run pendingRunKey, p pendingSample) error {
+	rows := v[scope]
+	if rows == nil {
+		rows = make(map[string][26]byte)
+		v[scope] = rows
+	}
+	return addPendingSample(rows, scope, run, p)
+}
+
+func addPendingSample(rows map[string][26]byte, scope v2part.Scope, run pendingRunKey, p pendingSample) error {
 	_, shard, local := UnpackID(run.id)
 	k, err := partsformat.Encode(v2part.Key{
 		Group: scope.Group, VShard: shard, Partition: scope.Partition, Part: scope.Part,
@@ -20,11 +29,6 @@ func (v pendingView) add(scope v2part.Scope, run pendingRunKey, p pendingSample)
 	})
 	if err != nil {
 		return err
-	}
-	rows := v[scope]
-	if rows == nil {
-		rows = make(map[string][26]byte)
-		v[scope] = rows
 	}
 	key := string(k)
 	if old, exists := rows[key]; exists && !pendingWins(p, old) {

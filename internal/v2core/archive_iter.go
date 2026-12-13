@@ -10,8 +10,8 @@ import (
 )
 
 // mergeArchive streams a pinned part and its pending view in physical key
-// order. Original sealed rows win. Folded replay rows keep their replay rank,
-// so compaction never changes the winner of a subsequent replay.
+// order. Original sealed rows win over offline replay. Durable Graphite
+// corrections can replace them; folded rows preserve that version on disk.
 func mergeArchive(ctx context.Context, pin *v2part.PinnedPart, pending map[string][26]byte, visit func(v2part.ArchiveRow) error) error {
 	return mergeArchiveRows(ctx, pin.ScanArchive, pending, visit)
 }
@@ -46,7 +46,7 @@ func mergeArchiveRows(ctx context.Context, scan func(context.Context, func(v2par
 			case 0:
 				key := keys[0]
 				keys = keys[1:]
-				if row.Replayed && replayRecordWins(pending[key], row.Value) {
+				if pendingRecordWins(pending[key], row) {
 					return emit(key)
 				}
 			}
@@ -74,4 +74,19 @@ func replayRecordWins(candidate [26]byte, old []byte) bool {
 		return candidate[1] > old[1]
 	}
 	return binary.BigEndian.Uint64(candidate[18:]) > binary.BigEndian.Uint64(old[18:])
+}
+
+func pendingRecordWins(candidate [26]byte, old v2part.ArchiveRow) bool {
+	if old.Replayed {
+		return replayRecordWins(candidate, old.Value)
+	}
+	// G41 records wire arrivals as corrections with a reserved order bit.
+	// Keep the newest ring epoch, and let an arrival replace a baseline cell
+	// at the same timestamp. Other replay still treats the baseline as final.
+	return graphiteCorrection(binary.BigEndian.Uint64(candidate[18:]), candidate[1] == 1) &&
+		len(old.Value) == len(candidate) && bytes.Compare(candidate[2:10], old.Value[2:10]) >= 0
+}
+
+func graphiteCorrection(order uint64, correction bool) bool {
+	return correction && order>>63 != 0
 }

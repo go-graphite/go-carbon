@@ -12,18 +12,54 @@ import (
 // Fetch selects one archive for the entire range, including ranges that cross
 // a retention boundary. It returns nil for ranges outside retention.
 func (r *Reader) Fetch(ctx context.Context, name string, from, until, now int64) (*Series, error) {
+	if r.live != nil {
+		var result *Series
+		err := r.WithFetch(ctx, func(fetch FetchFunc) (err error) {
+			result, err = fetch(name, from, until, now)
+			return err
+		})
+		return result, err
+	}
 	if err := r.begin(ctx); err != nil {
 		return nil, err
 	}
 	defer r.mu.RUnlock()
+	return r.fetch(ctx, r.snapshot, name, from, until, now)
+}
+
+// FetchFunc reads a literal name from a single Render snapshot.
+type FetchFunc func(name string, from, until, now int64) (*Series, error)
+
+// WithFetch holds a consistent owner publication throughout a Render request.
+// The fetch function is valid only during visit.
+func (r *Reader) WithFetch(ctx context.Context, visit func(FetchFunc) error) error {
+	if err := r.begin(ctx); err != nil {
+		return err
+	}
+	defer r.mu.RUnlock()
+	snap := r.snapshot
+	if r.live != nil {
+		pin, err := r.live()
+		if err != nil {
+			return err
+		}
+		defer pin.Close()
+		snap = pin
+	}
+	return visit(func(name string, from, until, now int64) (*Series, error) {
+		return r.fetch(ctx, snap, name, from, until, now)
+	})
+}
+
+func (r *Reader) fetch(ctx context.Context, snap snapshot, name string, from, until, now int64) (*Series, error) {
 	metric, err := r.resolve(name)
 	if err != nil {
 		return nil, err
 	}
-	return r.fetchResolved(ctx, name, metric, from, until, now)
+	return r.fetchResolved(ctx, snap, name, metric, from, until, now)
 }
 
-func (r *Reader) fetchResolved(ctx context.Context, name string, metric Metric, from, until, now int64) (*Series, error) {
+func (r *Reader) fetchResolved(ctx context.Context, snap snapshot, name string, metric Metric, from, until, now int64) (*Series, error) {
 	archive, start, end, ok, err := renderBounds(metric.Policy, from, until, now)
 	if err != nil || !ok {
 		return nil, err
@@ -62,11 +98,38 @@ func (r *Reader) fetchResolved(ctx context.Context, name string, metric Metric, 
 		return nil
 	}
 
+	if err := r.scanArchive(ctx, snap, name, metric, archive, start, n, slots, accept); err != nil {
+		return nil, err
+	}
+	if live, ok := snap.(*v2core.Snapshot); ok && r.live != nil && archive > 0 {
+		if err := r.scanPendingRollups(ctx, live, name, metric, archive, now, slots, accept); err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("archive %q: %w", name, err)
+	}
+	if n == 0 && populated {
+		n, end = 1, end+a.Step
+	}
+	values := make([]float64, n)
+	for i, winner := range winners[:n] {
+		values[i] = math.NaN()
+		if winner.Time != 0 && winner.Time == start+int64(i)*a.Step {
+			values[i] = math.Float64frombits(winner.Bits)
+		}
+	}
+	return &Series{Metric: metric, From: start, Until: end, Step: a.Step, Values: values}, nil
+}
+
+func (r *Reader) scanArchive(ctx context.Context, snap snapshot, name string, metric Metric, archive int, start, n int64, slots []v2part.SlotRange, accept func(v2core.ArchiveCell) error) error {
+	a := metric.Policy.Archives[archive]
 	var fence int64
 	if archive > 0 {
-		fence, err = r.snapshot.ScanMetricRollup(ctx, metric.ID, uint32(archive), slots, accept)
+		var err error
+		fence, err = snap.ScanMetricRollup(ctx, metric.ID, uint32(archive), slots, accept)
 		if err != nil {
-			return nil, fmt.Errorf("rollup %q archive %d: %w", name, archive, err)
+			return fmt.Errorf("rollup %q archive %d: %w", name, archive, err)
 		}
 	}
 	// The checkpoint owns closed windows. Base archive cells still own open
@@ -99,23 +162,10 @@ func (r *Reader) fetchResolved(ctx context.Context, name string, metric Metric, 
 			if prune && scope.Partition < firstPartition {
 				continue
 			}
-			if err := r.snapshot.ScanMetricArchive(ctx, scope, metric.ID, uint32(archive), slots, base); err != nil {
-				return nil, fmt.Errorf("archive %q grid %d partition %d: %w", name, archive, scope.Partition, err)
+			if err := snap.ScanMetricArchive(ctx, scope, metric.ID, uint32(archive), slots, base); err != nil {
+				return fmt.Errorf("archive %q grid %d partition %d: %w", name, archive, scope.Partition, err)
 			}
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("archive %q: %w", name, err)
-	}
-	if n == 0 && populated {
-		n, end = 1, end+a.Step
-	}
-	values := make([]float64, n)
-	for i, winner := range winners[:n] {
-		values[i] = math.NaN()
-		if winner.Time != 0 && winner.Time == start+int64(i)*a.Step {
-			values[i] = math.Float64frombits(winner.Bits)
-		}
-	}
-	return &Series{Metric: metric, From: start, Until: end, Step: a.Step, Values: values}, nil
+	return nil
 }

@@ -126,7 +126,7 @@ func TestWriterFailedStartReleasesResources(t *testing.T) {
 	goroutines := runtime.NumGoroutine()
 	injected := errors.New("injected startup failure")
 	for step := writerLocked; step <= writerRecovering; step++ {
-		w, err := openWriter(t.Context(), root, func(actual writerStartStep) error {
+		w, err := openWriter(t.Context(), root, false, func(actual writerStartStep) error {
 			if actual == step {
 				return injected
 			}
@@ -297,7 +297,7 @@ func TestWriterCrashChild(t *testing.T) {
 	check(t, err)
 	kill := func() { check(t, syscall.Kill(os.Getpid(), syscall.SIGKILL)) }
 	if stage < 0 {
-		_, err = openWriter(t.Context(), root, func(step writerStartStep) error {
+		_, err = openWriter(t.Context(), root, false, func(step writerStartStep) error {
 			if int(step) == -stage {
 				kill()
 			}

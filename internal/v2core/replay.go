@@ -43,8 +43,9 @@ func replay(ctx context.Context, path string, rows iter.Seq2[v2part.Row, error],
 // The exclusive writer's catalog cursor is separate from the immutable
 // view hydrated at open. Archive bindings cannot change while it owns the root.
 type replayState struct {
-	meta  catalog
-	stats L0Stats
+	meta    catalog
+	stats   L0Stats
+	publish func([]pendingRun, catalog, L0Stats)
 }
 
 var errReplayReopen = errors.New("reopen the native owner after an uncertain replay commit")
@@ -102,6 +103,9 @@ func (s *replayState) apply(ctx context.Context, e *Engine, rows iter.Seq2[v2par
 		return L0Stats{}, errors.Join(errReplayReopen, err)
 	}
 	s.meta, s.stats = meta, stats
+	if s.publish != nil {
+		s.publish(runs, meta, stats)
+	}
 	return stats, nil
 }
 

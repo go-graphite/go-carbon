@@ -24,6 +24,7 @@ type snapshot interface {
 	Close() error
 	PackedID(v2part.Group, string) (uint64, bool, error)
 	LookupApplicationPolicy(uint64) (v2core.ApplicationPolicy, bool, error)
+	VisitPolicies(context.Context, func(v2core.ApplicationPolicy) error) error
 	ScanMetricArchive(context.Context, v2part.Scope, uint64, uint32, []v2part.SlotRange, func(v2core.ArchiveCell) error) error
 	ScanMetricRollup(context.Context, uint64, uint32, []v2part.SlotRange, func(v2core.ArchiveCell) error) (int64, error)
 }
@@ -33,6 +34,7 @@ type snapshot interface {
 type Reader struct {
 	snapshot snapshot
 	index    *v2index.Snapshot
+	live     func() (*v2core.Snapshot, error)
 	group    v2part.Group
 	shards   map[uint16][]v2part.Scope
 
@@ -42,8 +44,23 @@ type Reader struct {
 
 // New pins the current committed view. The caller must Close the reader
 // before closing its owner.
-func New(ctx context.Context, owner *v2core.Engine) (_ *Reader, err error) {
-	pin, err := owner.Snapshot()
+func New(ctx context.Context, owner *v2core.Engine) (*Reader, error) {
+	return newReader(ctx, owner.Snapshot)
+}
+
+// NewLive pins the fixed dictionary, parts and Find index of a serving writer.
+// Each Render obtains one committed L0 snapshot for all its targets.
+func NewLive(ctx context.Context, snapshots func() (*v2core.Snapshot, error)) (*Reader, error) {
+	r, err := newReader(ctx, snapshots)
+	if err != nil {
+		return nil, err
+	}
+	r.live = snapshots
+	return r, nil
+}
+
+func newReader(ctx context.Context, snapshots func() (*v2core.Snapshot, error)) (_ *Reader, err error) {
+	pin, err := snapshots()
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: %w", err)
 	}

@@ -18,6 +18,9 @@ import (
 )
 
 type v2Config struct {
+	GraphiteRead           bool               `toml:"graphite-read"`
+	GraphitePath           string             `toml:"graphite-path"`
+	GraphiteListen         string             `toml:"graphite-listen"`
 	Enabled                bool               `toml:"enabled"`
 	PromReadOnly           bool               `toml:"prom-read-only"`
 	PromPartsPath          string             `toml:"prom-parts-path"`
@@ -76,6 +79,9 @@ func (v *v2Config) promReaderOptions() prompart.ReaderOptions {
 }
 
 func validateV2Config(cfg *Config) error {
+	if err := validateV2GraphiteRead(cfg); err != nil {
+		return err
+	}
 	v := cfg.V2
 	if v == nil {
 		return nil

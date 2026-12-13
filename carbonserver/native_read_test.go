@@ -214,22 +214,37 @@ func TestNativeReadWireParityAndClose(t *testing.T) {
 	}
 	classic.SetTrieIndex(true)
 	classic.UpdateFileIndex(&fileIndex{trieIdx: trie})
+	serving := NewCarbonserverListener(nil)
+	serving.SetWhisperData(whisperDir)
+	serving.SetTrieIndex(true)
+	serving.SetMaxGlobs(100)
+	serving.SetMaxMetricsRendered(100)
+	serving.SetMaxMetricsGlobbed(100)
+	serving.SetNativeGraphiteReader(reader)
+	serving.logger, serving.accessLogger = zap.NewNop(), zap.NewNop()
+	serving.UpdateFileIndex(&fileIndex{trieIdx: trie})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/render/", serving.renderHandler)
+	mux.HandleFunc("/info/", serving.infoHandler)
 
 	same := func(path string, body []byte, classicHandler http.HandlerFunc, status int) {
 		t.Helper()
-		w1, w2 := httptest.NewRecorder(), httptest.NewRecorder()
 		newRequest := func() *http.Request {
 			return httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 		}
+		w1 := httptest.NewRecorder()
 		classicHandler.ServeHTTP(w1, newRequest())
-		native.ServeHTTP(w2, newRequest())
-		match := bytes.Equal(w1.Body.Bytes(), w2.Body.Bytes())
-		if w1.Code == http.StatusOK && w2.Code == http.StatusOK && strings.Contains(path, "format=pickle") {
-			match = reflect.DeepEqual(nativeRenderPickle(t, w1.Body.Bytes()), nativeRenderPickle(t, w2.Body.Bytes()))
-		}
-		if w1.Code != status || w1.Code != w2.Code || w1.Header().Get("Content-Type") != w2.Header().Get("Content-Type") || !match {
-			t.Fatalf("%s status=%d/%d want=%d types=%s/%s bytes=%d/%d", path,
-				w1.Code, w2.Code, status, w1.Header().Get("Content-Type"), w2.Header().Get("Content-Type"), w1.Body.Len(), w2.Body.Len())
+		for _, handler := range []http.Handler{native, mux} {
+			w2 := httptest.NewRecorder()
+			handler.ServeHTTP(w2, newRequest())
+			match := bytes.Equal(w1.Body.Bytes(), w2.Body.Bytes())
+			if w1.Code == http.StatusOK && w2.Code == http.StatusOK && strings.Contains(path, "format=pickle") {
+				match = reflect.DeepEqual(nativeRenderPickle(t, w1.Body.Bytes()), nativeRenderPickle(t, w2.Body.Bytes()))
+			}
+			if w1.Code != status || w1.Code != w2.Code || w1.Header().Get("Content-Type") != w2.Header().Get("Content-Type") || !match {
+				t.Fatalf("%s (%T) status=%d/%d want=%d types=%s/%s bytes=%d/%d", path, handler,
+					w1.Code, w2.Code, status, w1.Header().Get("Content-Type"), w2.Header().Get("Content-Type"), w1.Body.Len(), w2.Body.Len())
+			}
 		}
 	}
 	for _, m := range metrics {

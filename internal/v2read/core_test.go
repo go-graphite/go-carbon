@@ -57,9 +57,9 @@ func TestNativeReadSourceErrors(t *testing.T) {
 			case "snapshot", "policy":
 				_, err = r.Info(t.Context(), name)
 			case "archive":
-				_, err = r.fetchResolved(t.Context(), name, m, 95, 98, 100)
+				_, err = r.fetchResolved(t.Context(), r.snapshot, name, m, 95, 98, 100)
 			case "rollup":
-				_, err = r.fetchResolved(t.Context(), name, m, 75, 85, 100)
+				_, err = r.fetchResolved(t.Context(), r.snapshot, name, m, 75, 85, 100)
 			}
 			if !errors.Is(err, failed) || !strings.HasPrefix(err.Error(), source+" \""+name+"\"") {
 				t.Fatalf("got %v, want %s error wrapping %v", err, source, failed)
