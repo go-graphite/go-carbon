@@ -17,7 +17,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
 
-const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-read-url URL] [-notification-config FILE] [-listen 127.0.0.1:PORT]"
+const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-read-url URL] [-notification-config FILE] [-rule-federation [-rule-federation-grants FILE]] [-tenant-federation] [-listen 127.0.0.1:PORT]"
 
 func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("promruler evaluate", flag.ContinueOnError)
@@ -25,7 +25,7 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	flags.Usage = func() {
 		fmt.Fprintln(output, evaluateUsage)
 		fmt.Fprintln(output, "Runs one replica for one tenant. Supports scalar and float-vector query results. Native histograms require protobuf.")
-		fmt.Fprintln(output, "Set -read-url to restore alert state from the owner tenant and -notification-config to send notifications. Federated groups require separate support.")
+		fmt.Fprintln(output, "Set -read-url to restore alert state from the owner tenant and -notification-config to send notifications. Enable -rule-federation to query authorized source tenants through the frontend.")
 		flags.PrintDefaults()
 	}
 	notification := bindNotifications(flags)
@@ -34,7 +34,10 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	dir := flags.String("bucket-dir", "", "existing filesystem ruler bucket directory")
 	listen := flags.String("listen", "127.0.0.1:8080", "loopback address and port for runtime reads")
 	opts := ruler.Options{Logger: slog.New(slog.NewTextHandler(output, nil))}
-	flags.StringVar(&opts.Tenant, "tenant", "", "single tenant ID used for rule, query, read and write requests")
+	flags.StringVar(&opts.Tenant, "tenant", "", "owner tenant ID used for rule storage, ordinary queries, restores and writes")
+	grants := bindRuleFederation(flags, &opts.RuleFederation, "evaluate authorized federated groups through the query frontend")
+	flags.BoolVar(&opts.TenantFederation, "tenant-federation", false, "enable federated request validation on the runtime API")
+	flags.IntVar(&opts.MaxRequestTenants, "max-request-tenants", 0, "maximum tenant IDs in a federated runtime request (0 disables this limit)")
 	flags.StringVar(&opts.QueryURL, "query-url", "", "full Prometheus instant-query URL, for example https://reader.example/api/v1/query")
 	flags.StringVar(&opts.QueryResultFormat, "query-result-format", "json", "instant-query result format: json or protobuf (requires a capability probe)")
 	flags.StringVar(&opts.WriteURL, "write-url", "", "full Prometheus remote-write URL, for example https://writer.example/api/v1/push")
@@ -73,6 +76,13 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	address, err := netip.ParseAddrPort(*listen)
 	if err != nil || !address.Addr().IsLoopback() {
 		return fmt.Errorf("-listen must be a loopback IP address and port, got %q", *listen)
+	}
+	if opts.MaxRequestTenants < 0 {
+		return errors.New("-max-request-tenants must be nonnegative")
+	}
+	opts.FederationGrants, err = loadFederationGrants(opts.RuleFederation, *grants)
+	if err != nil {
+		return fmt.Errorf("load rule federation grants: %w", err)
 	}
 	var bucket interface {
 		rulestore.Bucket

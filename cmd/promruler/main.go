@@ -50,8 +50,9 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	s3Config.bind(flags)
 	listen := flags.String("listen", "127.0.0.1:8080", "loopback address and port")
 	opts := rulesapi.Options{}
-	flags.BoolVar(&opts.RuleFederation, "rule-federation", false, "allow source_tenants in YAML groups")
+	grants := bindRuleFederation(flags, &opts.RuleFederation, "allow authorized source_tenants in YAML groups")
 	flags.BoolVar(&opts.RequestFederation, "request-federation", false, "enable federated request validation")
+	flags.BoolVar(&opts.RequestFederation, "tenant-federation", false, "enable federated request validation")
 	flags.IntVar(&opts.MaxRequestTenants, "max-request-tenants", 0, "maximum tenant IDs in a federated request (0 disables this limit)")
 	limits := flags.String("limits-file", "", "YAML file of limits keyed by tenant")
 	if err := flags.Parse(args[1:]); err != nil {
@@ -72,6 +73,10 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	}
 	if opts.MaxRequestTenants < 0 {
 		return errors.New("-max-request-tenants must be nonnegative")
+	}
+	opts.FederationGrants, err = loadFederationGrants(opts.RuleFederation, *grants)
+	if err != nil {
+		return fmt.Errorf("load rule federation grants: %w", err)
 	}
 	if *limits != "" {
 		opts.Limits, err = loadLimits(*limits)
