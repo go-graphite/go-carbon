@@ -190,8 +190,8 @@ func decodeQuery(body io.Reader) (promql.Vector, error) {
 }
 
 const (
-	// DefaultWriteBatchSamples matches Prometheus remote-write max_samples_per_send.
-	DefaultWriteBatchSamples = 2000
+	// DefaultWriteBatchSamples disables the optional sample count limit.
+	DefaultWriteBatchSamples = 0
 	DefaultWriteBatchBytes   = 8 << 20
 )
 
@@ -267,7 +267,8 @@ func (a *writeAppender) appendRow(row prompb.TimeSeries) error {
 		a.err = fmt.Errorf("remote-write sample exceeds batch byte limit %d", limits.bytes)
 		return a.err
 	}
-	if len(a.pending) == limits.samples || !fitsWriteBatch(a.pendingBytes+size, limits.bytes) {
+	sampleLimitReached := limits.samples > 0 && len(a.pending) == limits.samples
+	if sampleLimitReached || !fitsWriteBatch(a.pendingBytes+size, limits.bytes) {
 		if err := a.stageBatch(); err != nil {
 			a.err = err
 			return err

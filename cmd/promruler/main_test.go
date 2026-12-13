@@ -87,3 +87,22 @@ func TestConfigS3Flags(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateWriteBatchLimits(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "exactly one"},
+		{[]string{"-write-batch-samples=0"}, "exactly one"},
+		{[]string{"-write-batch-samples=2"}, "exactly one"},
+		{[]string{"-write-batch-samples=-1"}, "-write-batch-samples must be nonnegative"},
+		{[]string{"-write-batch-bytes=0"}, "-write-batch-bytes must be positive"},
+		{[]string{"-write-batch-bytes=-1"}, "-write-batch-bytes must be positive"},
+	} {
+		err := run(t.Context(), append([]string{"evaluate"}, tc.args...), io.Discard)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: %v, want %q", tc.args, err, tc.want)
+		}
+	}
+}

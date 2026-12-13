@@ -61,10 +61,36 @@ func unpackWrite(t *testing.T, call capturedWrite, limits writeBatchLimits) (pro
 	for _, row := range req.Timeseries {
 		samples += len(row.Samples) + len(row.Histograms)
 	}
-	if samples == 0 || samples > limits.samples {
+	if samples == 0 || (limits.samples > 0 && samples > limits.samples) {
 		t.Fatalf("batch samples = %d, cap = %d", samples, limits.samples)
 	}
 	return req, body
+}
+
+func TestWriteBatchDefault(t *testing.T) {
+	e := newTestEvaluator(t, nil, nil)
+	sink := e.prom.Appendable.(*remoteSink)
+	client := &batchTestClient{}
+	sink.client = client
+	a := sink.Appender(t.Context())
+
+	const count = 2001
+	metric := labels.FromStrings("name", "a")
+	for i := range count {
+		if _, err := a.Append(0, metric, int64(i), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.calls) != 1 {
+		t.Fatalf("default batch produced %d requests, want 1", len(client.calls))
+	}
+	req, _ := unpackWrite(t, client.calls[0], writeBatchLimits{bytes: DefaultWriteBatchBytes})
+	if len(req.Timeseries) != count {
+		t.Fatalf("default batch contains %d samples, want %d", len(req.Timeseries), count)
+	}
 }
 
 func TestWriteBatchOrderAndRetry(t *testing.T) {
@@ -95,8 +121,11 @@ func TestWriteBatchOrderAndRetry(t *testing.T) {
 		}
 		var timestamps []int64
 		var bits []uint64
-		for _, call := range []capturedWrite{calls[0], calls[2], calls[3]} {
+		for i, call := range []capturedWrite{calls[0], calls[2], calls[3]} {
 			r, _ := unpackWrite(t, call, limits)
+			if want := []int{2, 2, 1}[i]; len(r.Timeseries) != want {
+				t.Fatalf("batch %d has %d samples, want %d", i, len(r.Timeseries), want)
+			}
 			for _, row := range r.Timeseries {
 				timestamps = append(timestamps, row.Samples[0].Timestamp)
 				bits = append(bits, math.Float64bits(row.Samples[0].Value))
@@ -111,7 +140,7 @@ func TestWriteBatchOrderAndRetry(t *testing.T) {
 
 func TestWriteBatchBytesAndRollback(t *testing.T) {
 	client := &batchTestClient{}
-	limits := writeBatchLimits{samples: 100, bytes: 180}
+	limits := writeBatchLimits{bytes: 180}
 	sink := &remoteSink{client: client, limits: limits, timeout: time.Second}
 	a := sink.Appender(t.Context())
 

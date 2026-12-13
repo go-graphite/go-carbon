@@ -36,7 +36,7 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	flags.StringVar(&opts.QueryURL, "query-url", "", "full Prometheus instant-query URL, for example https://reader.example/api/v1/query")
 	flags.StringVar(&opts.QueryResultFormat, "query-result-format", "json", "instant-query result format: json or protobuf (requires a capability probe)")
 	flags.StringVar(&opts.WriteURL, "write-url", "", "full Prometheus remote-write URL, for example https://writer.example/api/v1/push")
-	flags.IntVar(&opts.WriteBatchSamples, "write-batch-samples", ruler.DefaultWriteBatchSamples, "maximum samples per remote-write request")
+	flags.IntVar(&opts.WriteBatchSamples, "write-batch-samples", ruler.DefaultWriteBatchSamples, "maximum samples per remote-write request (0 disables the sample limit)")
 	flags.IntVar(&opts.WriteBatchBytes, "write-batch-bytes", ruler.DefaultWriteBatchBytes, "maximum protobuf and Snappy bytes per remote-write request")
 	flags.StringVar(&opts.RulePath, "rule-path", "data-ruler", "logical Mimir rule path used to match the scheduling hash")
 	flags.DurationVar(&opts.Interval, "evaluation-interval", time.Minute, "evaluation interval for groups without an interval")
@@ -53,8 +53,8 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	if flags.NArg() != 0 {
 		return errors.New("evaluate accepts no positional arguments")
 	}
-	if opts.WriteBatchSamples <= 0 || opts.WriteBatchBytes <= 0 {
-		return errors.New("-write-batch-samples and -write-batch-bytes must be positive")
+	if opts.WriteBatchSamples < 0 || opts.WriteBatchBytes <= 0 {
+		return errors.New("-write-batch-samples must be nonnegative and -write-batch-bytes must be positive")
 	}
 	if err := s3Config.validate("evaluate", *dir); err != nil {
 		return err

@@ -82,10 +82,7 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 		return nil, fmt.Errorf("write URL: %w", err)
 	}
 	if opts.WriteBatchSamples < 0 || opts.WriteBatchBytes < 0 {
-		return nil, errors.New("remote-write batch sample and byte limits must be positive")
-	}
-	if opts.WriteBatchSamples == 0 {
-		opts.WriteBatchSamples = DefaultWriteBatchSamples
+		return nil, errors.New("remote-write batch sample and byte limits must be nonnegative")
 	}
 	if opts.WriteBatchBytes == 0 {
 		opts.WriteBatchBytes = DefaultWriteBatchBytes
