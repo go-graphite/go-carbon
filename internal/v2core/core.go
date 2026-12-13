@@ -16,10 +16,11 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/v2root"
 )
 
 const (
-	firstOwner                = "owner-000"
+	firstOwner                = v2root.NativeCatalogDir
 	stagePrefix               = ".owner-stage-"
 	catalogVersion            = 1
 	packedCatalogVersion      = 2

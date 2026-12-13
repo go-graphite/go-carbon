@@ -9,6 +9,9 @@ import (
 	"syscall"
 )
 
+// NativeCatalogDir is the committed catalog directory of a bootstrapped archive.
+const NativeCatalogDir = "owner-000"
+
 // Acquire takes the daemon's nonblocking root lock. Keep the returned file
 // open for the entire operation and leave the lock file in place on close.
 func Acquire(root string) (*os.File, error) {
@@ -16,13 +19,43 @@ func Acquire(root string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	return lock(f)
+}
+
+// AcquireExisting locks a committed root without creating any files. Allow
+// the directory inode as a fallback only for legacy offline readers.
+func AcquireExisting(root *os.Root, legacy bool) (*os.File, error) {
+	const name = "restart.lock"
+	st, err := root.Lstat(name)
+	if legacy && errors.Is(err, os.ErrNotExist) {
+		f, err := root.Open(".")
+		if err != nil {
+			return nil, err
+		}
+		return lock(f)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("owner file is not regular: " + name)
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return lock(f)
+}
+
+func lock(f *os.File) (*os.File, error) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return nil, errors.Join(err, f.Close())
 	}
 	return f, nil
 }
 
-// AcquireForImport also checks for restart geometry left by a writable store.
+// AcquireForImport also excludes roots reserved for a writable store or a
+// committed native archive.
 func AcquireForImport(root string) (*os.File, error) {
 	if root == "" {
 		return nil, errors.New("missing import store root")
@@ -37,6 +70,12 @@ func AcquireForImport(root string) (*os.File, error) {
 	if _, err := os.Stat(filepath.Join(root, "restart.json")); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
 			err = errors.New("cannot import into a writable v2 store")
+		}
+		return nil, errors.Join(err, lock.Close())
+	}
+	if _, err := os.Lstat(filepath.Join(root, NativeCatalogDir)); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			err = errors.New("cannot import into a native archive root")
 		}
 		return nil, errors.Join(err, lock.Close())
 	}

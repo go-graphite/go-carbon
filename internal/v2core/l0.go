@@ -222,9 +222,10 @@ func writeL0(fs l0FS, dir string, s l0Segment, observe func(l0Step)) (err error)
 	if err != nil {
 		return err
 	}
+	uncommitted := tmp
 	defer func() {
 		if err != nil {
-			removeErr := fs.Remove(tmp)
+			removeErr := fs.Remove(uncommitted)
 			if !errors.Is(removeErr, os.ErrNotExist) {
 				err = errors.Join(err, removeErr)
 			}
@@ -244,9 +245,11 @@ func writeL0(fs l0FS, dir string, s l0Segment, observe func(l0Step)) (err error)
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	if err := fs.Rename(tmp, filepath.Join(dir, s.Digest+".run")); err != nil {
+	dest := filepath.Join(dir, s.Digest+".run")
+	if err := fs.Rename(tmp, dest); err != nil {
 		return err
 	}
+	uncommitted = dest
 	l0Reached(observe, l0Renamed)
 	if err := syncL0Dir(fs, dir); err != nil {
 		return err

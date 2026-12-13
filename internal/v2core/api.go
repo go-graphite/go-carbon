@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/partsformat"
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/v2root"
 )
 
 // ErrNoCatalog means no committed archive catalog is present at the root.
@@ -63,7 +64,22 @@ func OpenReadOnly(ctx context.Context, path string) (*Engine, error) {
 	return openOwner(ctx, path, true)
 }
 
-func openOwner(ctx context.Context, path string, pinRollups bool) (_ *Engine, err error) {
+func openOwner(ctx context.Context, path string, pinRollups bool) (*Engine, error) {
+	e, err := lockOwner(ctx, path, true)
+	if err != nil {
+		return nil, err
+	}
+	if pinRollups {
+		e.rollupPins = make(map[string]*v2part.PinnedPart)
+	}
+	if err := e.load(ctx, e.root); err != nil {
+		return nil, errors.Join(err, e.Close())
+	}
+	return e, nil
+}
+
+func lockOwner(ctx context.Context, path string, legacyLock bool) (*Engine, error) {
+	var err error
 	if path == "" {
 		return nil, errors.New("native root required")
 	}
@@ -82,19 +98,13 @@ func openOwner(ctx context.Context, path string, pinRollups bool) (_ *Engine, er
 	if err != nil {
 		return nil, err
 	}
-	lock, err := lockReadOnly(root)
+	lock, err := v2root.AcquireExisting(root, legacyLock)
 	if err != nil {
 		return nil, fmt.Errorf("lock native owner: %w", errors.Join(err, root.Close()))
 	}
 	e := &Engine{path: path, root: root, lock: lock, ownerView: &ownerView{
 		byScope: make(map[v2part.Scope]int), files: make(map[string]struct{}), names: make(map[nameID]string),
 	}}
-	if pinRollups {
-		e.rollupPins = make(map[string]*v2part.PinnedPart)
-	}
-	if err := e.load(ctx, root); err != nil {
-		return nil, errors.Join(err, e.Close())
-	}
 	return e, nil
 }
 
