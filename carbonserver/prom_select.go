@@ -142,7 +142,6 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	var rangeResult *prom.RangeResult
 	var aggregate *prom.AggregateResult
 	var join prom.SelectJoinStats
-	var sourceSeries bool
 	var values []string
 	var version byte
 	var cacheVersion string
@@ -164,7 +163,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			cacheVersion = promSelectCacheVersion(r, parts, req.Tenant, limits)
 		}
 		chunkMetadata := imported && !xor && !req.LabelsOnly && r.Header.Get(prom.SelectMetadataHeader) == "chunks"
-		sourceSeries = chunkMetadata && req.Mode == 0
+		req.KeepSourceSeries = chunkMetadata && req.Mode == 0
 		demand := imported && !xor && !req.LabelsOnly && req.Mode == 0 && limits == (promwire.QueryLimits{})
 		joinHint := req.JoinPeer || len(req.JoinKeys) != 0
 		switch {
@@ -181,7 +180,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			// A declined offer returns the ordinary fetch and its limits.
 			req.Mode = 0
 			req.RangeRateInfo = false
-			sourceSeries = chunkMetadata
+			req.KeepSourceSeries = chunkMetadata
 			series, err = selectPromSamples(ctx, source, req, limits, pack)
 		case demand && !joinHint && aggregateMode == prom.SelectAggregateMode && req.Aggregate.Op != prom.AggregateNone:
 			if local != nil {
@@ -192,7 +191,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			if errors.Is(err, prom.ErrAggregateDecline) {
 				series, err = selectPromSamples(ctx, source, req, limits, pack)
 			}
-		case demand && sourceSeries && joinHint && req.Aggregate.Op == prom.AggregateNone:
+		case demand && req.KeepSourceSeries && joinHint && req.Aggregate.Op == prom.AggregateNone:
 			series, err = selectPromSamples(ctx, source, req, limits, false)
 			if err == nil {
 				join, err = prompart.ApplyJoinKeys(ctx, req, series)
@@ -241,7 +240,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	if isSelect {
 		var capabilities [4]string
 		tokens := capabilities[:0]
-		if sourceSeries {
+		if req.KeepSourceSeries {
 			tokens = append(tokens, prom.SelectSourceSeriesCapability)
 		}
 		if listener.promRangeKey != nil {

@@ -62,7 +62,7 @@ func (r CutoverReader) selectWithLimits(ctx context.Context, req prom.SelectRequ
 	err := r.history.visitSelect(ctx, old, &accounting, func(history []storage.SeriesSet) error {
 		return r.native.visitSelect(ctx, recent, &accounting, func(native []storage.SeriesSet, _ selectPlan, _ *publicprom.ReadWindows) error {
 			var err error
-			rows, err = collectSelectRows(ctx, append(history, native...), req.LabelsOnly, pack, selectReadWindows(req))
+			rows, err = collectSelectRows(ctx, append(history, native...), req, pack, selectReadWindows(req))
 			return err
 		})
 	})

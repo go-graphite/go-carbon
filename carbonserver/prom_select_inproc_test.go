@@ -11,6 +11,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -238,6 +240,58 @@ func TestPromSelectTypedParity(t *testing.T) {
 		t.Fatal("typed labels did not survive reader close")
 	}
 	checkSelectSamples(t, out.Series[0].Samples, scalars)
+}
+
+func TestPromSelectChunkMetadataWithoutSamples(t *testing.T) {
+	listener, _, _ := newSelectFixtureWithLimits(t, promwire.QueryLimits{})
+	for _, tc := range []struct {
+		name       string
+		start, end byte
+		metadata   bool
+		wantRows   int
+	}{
+		{"legacy", 30, 35, false, 0},
+		{"overlapping chunk", 30, 35, true, 1},
+		{"outside chunk", 90, 100, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := func() *http.Request {
+				r := selectFixtureRequest(t.Context(), "demo_scalar")
+				body, err := io.ReadAll(r.Body)
+				selectMust(t, err)
+				body[len(body)-3], body[len(body)-1] = tc.start, tc.end
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				if tc.metadata {
+					r.Header.Set(prom.SelectMetadataHeader, "chunks")
+				}
+				return r
+			}
+			typed := httptest.NewRecorder()
+			out, limit := listener.SelectInProcess(typed, request())
+			if typed.Code != http.StatusOK || limit != nil || out == nil || len(out.Series) != tc.wantRows {
+				t.Fatalf("typed status=%d result=%+v limit=%v, want %d rows", typed.Code, out, limit, tc.wantRows)
+			}
+			if tc.wantRows == 1 {
+				row := out.Series[0]
+				if !labels.Equal(row.Labels, selectFixtureLabels("demo_scalar")) || len(row.Samples) != 0 || row.Packed != nil {
+					t.Fatalf("unexpected metadata row: %+v", row)
+				}
+			}
+			wire := httptest.NewRecorder()
+			listener.InProcessHandler().ServeHTTP(wire, request())
+			var want bytes.Buffer
+			selectMust(t, promwire.WriteSelectResponse(t.Context(), &want, out.Series))
+			if wire.Code != http.StatusOK || !bytes.Equal(wire.Body.Bytes(), want.Bytes()) {
+				t.Fatalf("wire status=%d body=%x, want %x", wire.Code, wire.Body, want.Bytes())
+			}
+			for _, reply := range []*httptest.ResponseRecorder{typed, wire} {
+				got := reply.Header().Get(prom.SelectDemandCapabilitiesHeader)
+				if tc.metadata != slices.Contains(strings.Split(got, ", "), prom.SelectSourceSeriesCapability) {
+					t.Fatalf("source-series capability %q, metadata requested=%t", got, tc.metadata)
+				}
+			}
+		})
+	}
 }
 
 func selectFixtureRequestWithHeaders(ctx context.Context, metric string, headers http.Header) *http.Request {
