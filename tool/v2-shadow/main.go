@@ -19,11 +19,24 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) (err error) 
 	flags.SetOutput(stderr)
 	root := flags.String("root", "", "private bootstrapped packed native root")
 	input := flags.String("apply", "", "apply one JSON Lines archive batch from a regular file before readiness")
+	listen := flags.String("listen", "", "explicit native Graphite TCP address (plaintext is at-least-once, as in classic Graphite)")
+	ackKey := flags.String("ack-key-file", "", "raw 32–4096 byte key for acknowledged intake frames")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if *root == "" || flags.NArg() != 0 {
-		return errors.New("usage: v2-shadow -root DIR [-apply FILE]")
+		return errors.New("usage: v2-shadow -root DIR [-apply FILE | -listen ADDRESS [-ack-key-file FILE]]")
+	}
+
+	if *listen == "" && *ackKey != "" || *listen != "" && *input != "" {
+		return errors.New("ack-key-file requires listen, and listen and apply are mutually exclusive")
+	}
+	var key []byte
+	if *ackKey != "" {
+		key, err = readAckKey(*ackKey)
+		if err != nil {
+			return err
+		}
 	}
 
 	store, err := v2daemon.Open(ctx, *root)
@@ -36,11 +49,52 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) (err error) 
 			return err
 		}
 	}
+	if *listen != "" {
+		server, err := store.Listen(ctx, *listen, key)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(out, "native intake listening on %s\n", server.Addr()); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintln(out, "native owner ready"); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+		case <-server.Done():
+		}
+		err = server.Close()
+		stats := server.Stats()
+		_, outputErr := fmt.Fprintf(out, "native intake stopped applied=%d rejected=%d parse_errors=%d partial_lines=%d retries=%d\n",
+			stats.Applied, stats.Rejected, stats.ParseErrors, stats.PartialLines, stats.Retries)
+		return errors.Join(err, outputErr)
+	}
 	if _, err := fmt.Fprintln(out, "native owner ready"); err != nil {
 		return err
 	}
 	<-ctx.Done()
 	return nil
+}
+
+func readAckKey(path string) (key []byte, err error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("native intake key must be a regular file")
+	}
+	key, err = io.ReadAll(io.LimitReader(file, 4097))
+	if err == nil && (len(key) < 32 || len(key) > 4096) {
+		return nil, errors.New("native intake key must contain 32–4096 bytes")
+	}
+	return key, err
 }
 
 func applyFile(ctx context.Context, store *v2daemon.Store, path string) (err error) {
