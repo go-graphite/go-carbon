@@ -5,12 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"iter"
 	"os"
 
 	"github.com/go-graphite/go-carbon/internal/v2core"
+	"github.com/go-graphite/go-carbon/internal/v2daemon"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
@@ -23,37 +22,11 @@ func replayNativeRows(ctx context.Context, root, path string, out io.Writer) (er
 		}
 		defer func() { err = errors.Join(err, file.Close()) }()
 	}
-	stats, err := v2core.Replay(ctx, root, nativeRows(file))
+	stats, err := v2core.Replay(ctx, root, v2daemon.ReadApplication(file))
 	if err != nil {
 		return err
 	}
 	return json.NewEncoder(out).Encode(stats)
-}
-
-func nativeRows(input io.Reader) iter.Seq2[v2part.Row, error] {
-	return func(yield func(v2part.Row, error) bool) {
-		const maxBatchInput = 64 << 20
-		limited := &io.LimitedReader{R: input, N: maxBatchInput + 1}
-		scanner := bufio.NewScanner(limited)
-		scanner.Buffer(make([]byte, 4096), 4*v2part.MaxNameBytes)
-		line := 0
-		for scanner.Scan() {
-			line++
-			var row v2part.Row
-			if err := json.Unmarshal(scanner.Bytes(), &row); err != nil {
-				yield(v2part.Row{}, fmt.Errorf("native replay line %d: %w", line, err))
-				return
-			}
-			if !yield(row, nil) {
-				return
-			}
-		}
-		if err := scanner.Err(); err != nil {
-			yield(v2part.Row{}, err)
-		} else if limited.N == 0 {
-			yield(v2part.Row{}, errors.New("native replay batch exceeds input byte limit"))
-		}
-	}
 }
 
 func scanNativeRows(ctx context.Context, root string, dataOnly bool, out io.Writer) (err error) {

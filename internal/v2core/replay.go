@@ -7,6 +7,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -35,12 +36,26 @@ func replay(ctx context.Context, path string, rows iter.Seq2[v2part.Row, error],
 	if err := e.checkOfflineWriter(); err != nil {
 		return L0Stats{}, err
 	}
+	state := replayState{meta: e.meta, stats: e.l0Stats}
+	return state.apply(ctx, e, rows, wrap, observe)
+}
+
+// The exclusive writer's catalog cursor is separate from the immutable
+// view hydrated at open. Archive bindings cannot change while it owns the root.
+type replayState struct {
+	meta  catalog
+	stats L0Stats
+}
+
+var errReplayReopen = errors.New("reopen the native owner after an uncertain replay commit")
+
+func (s *replayState) apply(ctx context.Context, e *Engine, rows iter.Seq2[v2part.Row, error], wrap func(l0FS) l0FS, observe func(l0Step)) (L0Stats, error) {
 	runs, count, err := e.replayRuns(ctx, rows)
 	if err != nil {
 		return L0Stats{}, err
 	}
 	if count == 0 {
-		return e.l0Stats, nil
+		return s.stats, nil
 	}
 	image, err := e.encodeL0(ctx, runs)
 	if err != nil {
@@ -48,14 +63,14 @@ func replay(ctx context.Context, path string, rows iter.Seq2[v2part.Row, error],
 	}
 	segment := l0Segment{Digest: l0Digest(image), Bytes: int64(len(image)), Rows: count, image: image}
 	if _, seen := e.applied[segment.Digest]; seen {
-		return e.l0Stats, nil
+		return s.stats, nil
 	}
-	for _, s := range e.meta.Pending {
-		if s.Digest == segment.Digest {
-			return e.l0Stats, nil
+	for _, pending := range s.meta.Pending {
+		if pending.Digest == segment.Digest {
+			return s.stats, nil
 		}
 	}
-	stats := e.l0Stats
+	stats := s.stats
 	if err := stats.add(segment, e.l0RowLimit()); err != nil {
 		return L0Stats{}, err
 	}
@@ -66,7 +81,7 @@ func replay(ctx context.Context, path string, rows iter.Seq2[v2part.Row, error],
 	if err != nil {
 		return L0Stats{}, err
 	}
-	if err := cleanL0(e.root, dir, e.meta.Pending, e.retired); err != nil {
+	if err := cleanL0(e.root, dir, s.meta.Pending, e.retired); err != nil {
 		return L0Stats{}, err
 	}
 	var fs l0FS = ownerL0FS{e.root}
@@ -77,15 +92,16 @@ func replay(ctx context.Context, path string, rows iter.Seq2[v2part.Row, error],
 		return L0Stats{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return L0Stats{}, err
+		return L0Stats{}, errors.Join(err, fs.Remove(filepath.Join(dir, segment.Digest+".run")), syncL0Dir(fs, dir))
 	}
-	if e.meta.Version < pendingCatalogVersion {
-		e.meta.Version = pendingCatalogVersion
+	meta := s.meta
+	meta.Version = max(meta.Version, pendingCatalogVersion)
+	segment.image = nil
+	meta.Pending = append(slices.Clip(meta.Pending), segment)
+	if err := commitL0(filepath.Join(e.path, e.catalogOwner), meta, observe); err != nil {
+		return L0Stats{}, errors.Join(errReplayReopen, err)
 	}
-	e.meta.Pending = append(e.meta.Pending, segment)
-	if err := commitL0(filepath.Join(e.path, e.catalogOwner), e.meta, observe); err != nil {
-		return L0Stats{}, err
-	}
+	s.meta, s.stats = meta, stats
 	return stats, nil
 }
 

@@ -27,23 +27,6 @@ func (readOnlyCatalogFS) Lock(name string) (io.Closer, error) {
 	return f, nil
 }
 
-// Lock the same inode as the bootstrap writer without creating or changing
-// it. Older offline cores lack a root lock. For those, use the directory inode
-// to serialize offline opens and the catalog LOCK to exclude a Pebble writer.
-func lockReadOnly(root *os.Root) (*os.File, error) {
-	f, err := openRegular(root, "restart.lock")
-	if errors.Is(err, os.ErrNotExist) {
-		f, err = root.Open(".")
-	}
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return nil, errors.Join(err, f.Close())
-	}
-	return f, nil
-}
-
 func openRegular(root *os.Root, name string) (*os.File, error) {
 	st, err := root.Lstat(name)
 	if err != nil {
