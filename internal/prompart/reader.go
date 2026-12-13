@@ -471,7 +471,7 @@ func (r *Reader) selectWithLimits(ctx context.Context, req prom.SelectRequest, l
 	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
 	err := r.visitSelect(ctx, req, &accounting, func(sets []storage.SeriesSet, plan selectPlan, windows *publicprom.ReadWindows) error {
 		var err error
-		result, err = collectSelectRows(ctx, sets, plan.labelsOnly, packFloats, windows)
+		result, err = collectSelectRows(ctx, sets, req, packFloats, windows)
 		return err
 	})
 	return result, accounting.chunkBytes, err
@@ -539,9 +539,9 @@ func selectReadWindows(req prom.SelectRequest) *publicprom.ReadWindows {
 	return &windows
 }
 
-func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, labelsOnly, packFloats bool, windows *publicprom.ReadWindows) ([]prom.SelectSeries, error) {
+func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, req prom.SelectRequest, packFloats bool, windows *publicprom.ReadWindows) ([]prom.SelectSeries, error) {
 	var out []prom.SelectSeries
-	if labelsOnly {
+	if req.LabelsOnly {
 		merged := storage.NewMergeSeriesSet(sets, 0, storage.ChainedSeriesMerge)
 		for merged.Next() {
 			if err := ctx.Err(); err != nil {
@@ -554,10 +554,10 @@ func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, labelsOnly
 		}
 		return out, nil
 	}
-	err := visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample, owned bool) error {
+	err := visitImportedSeries(ctx, sets, req.KeepSourceSeries, func(ls labels.Labels, points []sample, owned bool) error {
 		if windows != nil {
 			points = clipReadWindows(points, *windows)
-			if len(points) == 0 {
+			if len(points) == 0 && !req.KeepSourceSeries {
 				return nil
 			}
 		}

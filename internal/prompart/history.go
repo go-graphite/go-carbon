@@ -122,7 +122,7 @@ func (r *HistoryReader) selectWithLimits(ctx context.Context, req prom.SelectReq
 	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
 	err := r.visitSelect(ctx, req, &accounting, func(sets []storage.SeriesSet) error {
 		var err error
-		rows, err = collectSelectRows(ctx, sets, req.LabelsOnly, packFloats, selectReadWindows(req))
+		rows, err = collectSelectRows(ctx, sets, req, packFloats, selectReadWindows(req))
 		return err
 	})
 	return rows, accounting.chunkBytes, err

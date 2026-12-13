@@ -77,7 +77,7 @@ func (r *Reader) selectAggregate(ctx context.Context, req prom.SelectRequest, in
 		}
 	} else {
 		err = r.visitPinnedSelect(ctx, req, blocks, plan, accounting, func(sets []storage.SeriesSet, _ selectPlan, _ *prom.ReadWindows) error {
-			return visitImportedSeries(ctx, sets, func(ls labels.Labels, samples []sample, _ bool) error {
+			return visitImportedSeries(ctx, sets, false, func(ls labels.Labels, samples []sample, _ bool) error {
 				return addSamples(ls, samples)
 			})
 		})

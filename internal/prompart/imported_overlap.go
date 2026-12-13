@@ -182,7 +182,7 @@ func sourceRunOverlaps(r sourceRun, start, end int64) bool {
 
 func mergeImportedSeries(ctx context.Context, sets []storage.SeriesSet) ([]RawSeries, error) {
 	result := make([]RawSeries, 0)
-	err := visitImportedSeries(ctx, sets, func(ls labels.Labels, points []sample, _ bool) error {
+	err := visitImportedSeries(ctx, sets, false, func(ls labels.Labels, points []sample, _ bool) error {
 		out := RawSeries{Labels: ls, Samples: make([]RawSample, 0, len(points))}
 		for _, point := range points {
 			raw := RawSample{Timestamp: point.Timestamp, StartTimestamp: point.StartTimestamp}
@@ -208,7 +208,7 @@ func mergeImportedSeries(ctx context.Context, sets []storage.SeriesSet) ([]RawSe
 
 // visitImportedSeries reports whether the sample slice belongs to this row
 // and can be retained. Overlaps and generic iterators borrow merge scratch.
-func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, visit func(labels.Labels, []sample, bool) error) error {
+func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, keepEmpty bool, visit func(labels.Labels, []sample, bool) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -252,7 +252,7 @@ func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, visit fu
 			}
 			points = scratch
 		}
-		if len(points) != 0 {
+		if len(points) != 0 || keepEmpty {
 			if err := visit(series.Labels(), points, owned); err != nil {
 				return err
 			}

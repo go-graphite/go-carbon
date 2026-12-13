@@ -46,6 +46,10 @@ type SelectRequest struct {
 	LabelsOnly bool
 	Label      string
 
+	// KeepSourceSeries retains labels of selected chunks with no decoded samples.
+	// The Select HTTP handler sets it from the negotiated metadata header.
+	KeepSourceSeries bool
+
 	// Mode opts into a windowed Select. With zero Mode the request is a
 	// legacy raw Select. All times and durations are in milliseconds.
 	Mode               uint32

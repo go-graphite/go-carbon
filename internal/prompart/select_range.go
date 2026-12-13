@@ -48,7 +48,7 @@ func (r *Reader) SelectGroupedRangeInProcess(ctx context.Context, req prom.Selec
 	if err != nil {
 		return nil, nil, true, err
 	}
-	rows, err = collectSelectRows(ctx, []storage.SeriesSet{&importedSeriesSet{remaining: rawRows}}, false, false, nil)
+	rows, err = collectSelectRows(ctx, []storage.SeriesSet{&importedSeriesSet{remaining: rawRows}}, prom.SelectRequest{}, false, nil)
 	return rows, nil, true, err
 }
 
