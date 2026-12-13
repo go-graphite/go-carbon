@@ -28,9 +28,9 @@ func (s *s3Flags) bind(flags *flag.FlagSet) {
 	flags.BoolVar(&s.pathStyle, "s3-path-style", false, "use path-style S3 addressing")
 }
 
-func (s s3Flags) validate(dir string) error {
+func (s s3Flags) validate(command, dir string) error {
 	if (s.bucket == "") == (dir == "") {
-		return errors.New("config requires exactly one of -bucket-dir DIR or -bucket NAME")
+		return fmt.Errorf("%s requires exactly one of -bucket-dir DIR or -bucket NAME", command)
 	}
 	if s.bucket == "" && (s.prefix != "" || s.cache != "" || s.region != "" || s.endpoint != "" || s.pathStyle) {
 		return errors.New("S3 options require -bucket NAME")

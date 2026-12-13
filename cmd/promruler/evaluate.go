@@ -1,0 +1,120 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"time"
+
+	"github.com/go-graphite/go-carbon/internal/promruler/ruler"
+	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
+)
+
+const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-listen 127.0.0.1:PORT]"
+
+func evaluate(ctx context.Context, args []string, output io.Writer) error {
+	flags := flag.NewFlagSet("promruler evaluate", flag.ContinueOnError)
+	flags.SetOutput(output)
+	flags.Usage = func() {
+		fmt.Fprintln(output, evaluateUsage)
+		fmt.Fprintln(output, "Runs one replica for one tenant. Supports recording and alerting rules with scalar or float-vector query results.")
+		fmt.Fprintln(output, "Alert state is local to the running worker. Restart recovery, notifications and federated groups require separate support.")
+		flags.PrintDefaults()
+	}
+	var s3Config s3Flags
+	s3Config.bind(flags)
+	dir := flags.String("bucket-dir", "", "existing filesystem ruler bucket directory")
+	listen := flags.String("listen", "127.0.0.1:8080", "loopback address and port for runtime reads")
+	opts := ruler.Options{Logger: slog.New(slog.NewTextHandler(output, nil))}
+	flags.StringVar(&opts.Tenant, "tenant", "", "single tenant ID used for rule, query and write requests")
+	flags.StringVar(&opts.QueryURL, "query-url", "", "full Prometheus instant-query URL, for example https://reader.example/api/v1/query")
+	flags.StringVar(&opts.WriteURL, "write-url", "", "full Prometheus remote-write URL, for example https://writer.example/api/v1/push")
+	flags.StringVar(&opts.RulePath, "rule-path", "data-ruler", "logical Mimir rule path used to match the scheduling hash")
+	flags.DurationVar(&opts.Interval, "evaluation-interval", time.Minute, "evaluation interval for groups without an interval")
+	flags.DurationVar(&opts.QueryOffset, "query-offset", time.Minute, "default query offset for groups without an offset")
+	flags.DurationVar(&opts.PollInterval, "poll-interval", time.Minute, "rule bucket refresh interval")
+	flags.DurationVar(&opts.Timeout, "request-timeout", 30*time.Second, "query, write and bucket refresh timeout")
+
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("evaluate accepts no positional arguments")
+	}
+	if err := s3Config.validate("evaluate", *dir); err != nil {
+		return err
+	}
+	address, err := netip.ParseAddrPort(*listen)
+	if err != nil || !address.Addr().IsLoopback() {
+		return fmt.Errorf("-listen must be a loopback IP address and port, got %q", *listen)
+	}
+	var bucket interface {
+		rulestore.Bucket
+		io.Closer
+	}
+	if *dir != "" {
+		bucket, err = rulestore.OpenFilesystem(*dir)
+	} else {
+		bucket, err = s3Config.open(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	defer bucket.Close()
+
+	opts.Store = rulestore.Store{Bucket: bucket}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	evaluator, err := ruler.New(ctx, opts)
+	if err != nil {
+		return err
+	}
+	defer evaluator.Close()
+
+	listener, err := net.Listen("tcp", address.String())
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	if err := evaluator.Refresh(ctx); err != nil {
+		return fmt.Errorf("load initial rule configuration: %w", err)
+	}
+
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		evaluator.Poll()
+	}()
+	defer func() {
+		cancel()
+		<-pollDone
+	}()
+	server := &http.Server{
+		Handler: evaluator.Handler(), ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute,
+	}
+	fmt.Fprintln(output, "Listening on", listener.Addr())
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.Serve(listener) }()
+	select {
+	case err := <-stopped:
+		return err
+	case <-ctx.Done():
+		shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if err := server.Shutdown(shutdown); err != nil {
+			return errors.Join(err, server.Close())
+		}
+		<-stopped
+		return nil
+	}
+}

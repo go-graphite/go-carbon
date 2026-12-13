@@ -1,4 +1,4 @@
-// promruler serves the configuration API for a ruler bucket.
+// promruler serves the ruler configuration API or evaluates one tenant's rules.
 package main
 
 import (
@@ -31,10 +31,13 @@ func main() {
 // A bucket has one designated configuration writer. An authenticating proxy
 // can forward requests to the loopback listener with a verified tenant header.
 func run(ctx context.Context, args []string, output io.Writer) error {
-	const usage = "promruler config (-bucket-dir DIR | -bucket NAME) [-listen 127.0.0.1:PORT]"
+	const usage = "promruler config (-bucket-dir DIR | -bucket NAME) [-listen 127.0.0.1:PORT]\n       " + evaluateUsage
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
 		fmt.Fprintln(output, "Usage:", usage)
 		return nil
+	}
+	if len(args) > 0 && args[0] == "evaluate" {
+		return evaluate(ctx, args[1:], output)
 	}
 	if len(args) == 0 || args[0] != "config" {
 		return errors.New("usage: " + usage)
@@ -60,7 +63,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	if flags.NArg() != 0 {
 		return errors.New("config accepts no positional arguments")
 	}
-	if err := s3Config.validate(*dir); err != nil {
+	if err := s3Config.validate("config", *dir); err != nil {
 		return err
 	}
 	address, err := netip.ParseAddrPort(*listen)
