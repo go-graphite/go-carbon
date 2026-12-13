@@ -1,5 +1,5 @@
-// promalertmanager serves tenant Alertmanager configuration and inspects
-// checkpoints in an existing Mimir filesystem bucket.
+// promalertmanager runs tenant Alertmanagers and manages their configuration
+// and checkpoints in a Mimir filesystem bucket.
 package main
 
 import (
@@ -22,6 +22,7 @@ import (
 )
 
 const usage = `Usage:
+  promalertmanager serve -bucket-dir DIR -tenants ID[,ID...] [-listen 127.0.0.1:PORT]
   promalertmanager config -bucket-dir DIR [-listen 127.0.0.1:PORT]
   promalertmanager check-state -bucket-dir DIR -tenant ID
 `
@@ -45,6 +46,8 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	}
 	var err error
 	switch args[0] {
+	case "serve":
+		err = runServe(ctx, args[1:], out, stderr)
 	case "config":
 		err = runConfig(ctx, args[1:], out, stderr)
 	case "check-state":

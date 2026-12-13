@@ -67,15 +67,52 @@ func (s Store) DeleteConfig(ctx context.Context, id string) error {
 	return err
 }
 
+// StateDecodeError identifies a corrupt checkpoint separately from I/O errors.
+type StateDecodeError struct{ Err error }
+
+func (e *StateDecodeError) Error() string { return e.Err.Error() }
+func (e *StateDecodeError) Unwrap() error { return e.Err }
+
 func (s Store) GetFullState(ctx context.Context, id string) (*clusterpb.FullState, error) {
+	checkpoint, err := s.GetCheckpoint(ctx, id)
+	return checkpoint.State, err
+}
+
+func (s Store) GetCheckpoint(ctx context.Context, id string) (Checkpoint, error) {
 	if err := ValidateTenant(id); err != nil {
-		return nil, err
+		return Checkpoint{}, err
 	}
 	data, err := s.Bucket.Get(ctx, "alertmanager/"+id+"/fullstate")
 	if err != nil {
-		return nil, err
+		return Checkpoint{}, err
 	}
-	return DecodeFullState(data)
+	checkpoint, err := decodeCheckpoint(data)
+	if err != nil {
+		return Checkpoint{}, &StateDecodeError{Err: err}
+	}
+	return checkpoint, nil
+}
+
+func (s Store) PutCheckpoint(ctx context.Context, id string, checkpoint Checkpoint) error {
+	if err := ValidateTenant(id); err != nil {
+		return err
+	}
+	data, err := checkpoint.encode()
+	if err != nil {
+		return err
+	}
+	return s.Bucket.Put(ctx, "alertmanager/"+id+"/fullstate", data)
+}
+
+func (s Store) DeleteCheckpoint(ctx context.Context, id string) error {
+	if err := ValidateTenant(id); err != nil {
+		return err
+	}
+	err := s.Bucket.Delete(ctx, "alertmanager/"+id+"/fullstate")
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
 }
 
 // ValidateTenant implements Mimir's tenant key constraints.

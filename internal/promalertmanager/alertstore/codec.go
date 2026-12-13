@@ -112,23 +112,45 @@ func decodeTemplate(data []byte) (Template, error) {
 	return tpl, nil
 }
 
-// DecodeFullState unwraps the bucket envelope. The upstream message preserves
-// unknown fields on the inner state and its parts. There is no state write path.
+// Checkpoint is the bucket envelope around the upstream cluster state.
+type Checkpoint struct {
+	State   *clusterpb.FullState
+	unknown []byte
+}
+
+func (c Checkpoint) encode() ([]byte, error) {
+	state, err := proto.Marshal(c.State)
+	if err != nil {
+		return nil, err
+	}
+	out := protowire.AppendTag(nil, 1, protowire.BytesType)
+	out = protowire.AppendBytes(out, state)
+	return append(out, c.unknown...), nil
+}
+
+// DecodeFullState returns the upstream cluster state for inspection.
 func DecodeFullState(data []byte) (*clusterpb.FullState, error) {
-	state := new(clusterpb.FullState)
+	checkpoint, err := decodeCheckpoint(data)
+	return checkpoint.State, err
+}
+
+func decodeCheckpoint(data []byte) (Checkpoint, error) {
+	out := Checkpoint{State: new(clusterpb.FullState)}
 	for len(data) > 0 {
 		field, next, err := readField(data, 1)
 		if err != nil {
-			return nil, fmt.Errorf("decode Alertmanager fullstate: %w", err)
+			return Checkpoint{}, fmt.Errorf("decode Alertmanager fullstate: %w", err)
 		}
 		if field.number == 1 {
-			if err := (proto.UnmarshalOptions{Merge: true}).Unmarshal(field.value, state); err != nil {
-				return nil, fmt.Errorf("decode Alertmanager state parts: %w", err)
+			if err := (proto.UnmarshalOptions{Merge: true}).Unmarshal(field.value, out.State); err != nil {
+				return Checkpoint{}, fmt.Errorf("decode Alertmanager state parts: %w", err)
 			}
+		} else {
+			out.unknown = append(out.unknown, field.wire...)
 		}
 		data = next
 	}
-	return state, nil
+	return out, nil
 }
 
 // Canonical Mimir objects need no saved wire image. Keep the original encoding

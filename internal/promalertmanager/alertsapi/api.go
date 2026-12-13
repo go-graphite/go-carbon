@@ -46,13 +46,14 @@ type configAPI struct {
 func New(store ConfigStore, limits Limits) http.Handler {
 	api := &configAPI{store: store, limits: limits}
 	router := mux.NewRouter()
-	router.Handle(ConfigPath, configCompression(withTenant(api.get))).Methods(http.MethodGet)
-	router.Handle(ConfigPath, configCompression(withTenant(api.put))).Methods(http.MethodPost)
-	router.Handle(ConfigPath, configCompression(withTenant(api.delete))).Methods(http.MethodDelete)
+	router.Handle(ConfigPath, configCompression(WithTenant(api.get))).Methods(http.MethodGet)
+	router.Handle(ConfigPath, configCompression(WithTenant(api.put))).Methods(http.MethodPost)
+	router.Handle(ConfigPath, configCompression(WithTenant(api.delete))).Methods(http.MethodDelete)
 	return router
 }
 
-func withTenant(next func(http.ResponseWriter, *http.Request, string)) http.Handler {
+// WithTenant extracts and validates the single tenant used by Alertmanager.
+func WithTenant(next func(http.ResponseWriter, *http.Request, string)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw := r.Header.Get(TenantHeader)
 		if raw == "" {
