@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/carbonserver"
 	"github.com/go-graphite/go-carbon/internal/v2core"
+	"github.com/go-graphite/go-carbon/internal/v2daemon/moveadmin"
 	"github.com/go-graphite/go-carbon/internal/v2read"
 )
 
@@ -47,6 +48,10 @@ func serveNativeReadOnly(args []string) error {
 }
 
 func runNativeReadOnly(ctx context.Context, root, address string, now func() time.Time, trieFind bool) (err error) {
+	root, err = moveadmin.ReadGraphiteRoot(root)
+	if err != nil {
+		return err
+	}
 	owner, err := v2core.OpenReadOnly(ctx, root)
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)

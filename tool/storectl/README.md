@@ -1996,3 +1996,51 @@ separate operation.
 To clean up an abandoned operation before adoption, run
 `storectl move discard --root ./destination --id move-001`. Discard is
 idempotent and removes the private payload and its ID reservations.
+
+## Adopt and verify a staged move
+
+Supply the staged intent's SHA-256, its predecessor map and digest, a
+successor map, and one matching fence and coverage receipt per moved
+group/replica. Each moved replica advances one epoch and names the staged
+destination as writer. Keep the existing read and copy locations through
+adoption. Stop the destination owner before opening it for administration.
+
+```sh
+storectl move apply --root ./destination --id move-001 \
+  --map ./placement.json --expect-digest "$digest" \
+  --namespace graphite --replica site-a \
+  --expect-intent "$intent_sha256" --next-map ./successor.json \
+  --activations ./activations.json
+storectl move verify --root ./destination --id move-001 \
+  --map ./placement.json --expect-digest "$digest" \
+  --namespace graphite --replica site-a \
+  --expect-intent "$intent_sha256" --next-map ./successor.json \
+  --activations ./activations.json
+```
+
+For the first Prometheus adoption, pass `--prom-root` to apply when the
+destination already has an immutable local import inventory. Later moves
+inherit the committed inventory. A repeated block ULID must have the
+same committed manifest. The same block appears only once in the new
+inventory. For distinct blocks the historical reader emits one sample per
+label set and timestamp. Higher float values win. Mixed kinds follow the
+reader's sample-type order. Histograms of equal kind compare count, then
+sum. A tie, including an unordered float comparison with NaN, keeps the
+earlier sample in the reader's chunk order.
+
+In Graphite, each input first resolves its own archive using native read
+precedence. At the same timestamp the destination value wins. The donor
+fills empty timestamps, subject to normal archive ring slot reuse, where
+the latest timestamp owns a slot. Shared metrics must have compatible
+policies. Each tier is resolved independently.
+
+The transaction prepares all files before atomically selecting
+`moves/current`, which contains both the placement document and read roots.
+`storectl native serve-readonly --root ./destination` selects the committed
+Graphite generation on open. The Prometheus read-only backend can open
+`./destination/moves/current/prom` after the first Prometheus adoption.
+Existing processes keep their opened generation. Restart a serving process
+to select the current generation. Retry the same apply after interruption.
+It resumes preparation or reports `"installed":false` if already published.
+Verify checks the staged evidence and committed file digests. Source
+retirement is a separate operation.

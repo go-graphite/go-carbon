@@ -105,7 +105,16 @@ func (a *MoveAdmin) stage(ctx context.Context, request MoveRequest,
 	if err != nil {
 		return MoveIntent{}, false, err
 	}
-	if binding != a.ownerRecord(request.Destination, request.MapSHA256) {
+	current, err := currentAdoption(moves)
+	if err != nil {
+		return MoveIntent{}, false, err
+	}
+	activeDigest := binding.MapSHA256
+	if current.Version != 0 {
+		activeDigest = current.PlacementSHA256
+	}
+	wantOwner := a.ownerRecord(request.Destination, request.MapSHA256)
+	if !sameOwner(binding, wantOwner) || request.MapSHA256 != activeDigest {
 		return MoveIntent{}, false, errors.New("move owner, placement digest or destination dictionary does not match")
 	}
 	final, pending := "staged-"+request.ID, "pending-"+request.ID
@@ -147,7 +156,7 @@ func (a *MoveAdmin) stage(ctx context.Context, request MoveRequest,
 	if err != nil {
 		return MoveIntent{}, false, err
 	}
-	intent := MoveIntent{moveVersion, binding, request, payload.Format, payload.Parts, payload.Files, names}
+	intent := MoveIntent{moveVersion, wantOwner, request, payload.Format, payload.Parts, payload.Files, names}
 	if published {
 		got, err := readMoveRecord[MoveIntent](dir, "intent.json")
 		if err != nil {
@@ -235,8 +244,8 @@ func readMoveReservations(moves *os.Root, owner moveOwnerRecord) ([]movecatalog.
 		if err != nil {
 			return nil, err
 		}
-		if intent.Version != moveVersion || intent.Owner != owner || intent.Request.ID != id ||
-			intent.Request.Destination != owner.Destination || intent.Request.MapSHA256 != owner.MapSHA256 ||
+		if intent.Version != moveVersion || !sameOwner(intent.Owner, owner) || intent.Request.ID != id ||
+			intent.Request.Destination != owner.Destination || intent.Request.MapSHA256 != intent.Owner.MapSHA256 ||
 			!intent.Request.valid() || len(intent.Names) == 0 {
 			return nil, fmt.Errorf("invalid or unsupported move record for %q", id)
 		}
@@ -259,6 +268,18 @@ func (a *MoveAdmin) Discard(id string) (bool, error) {
 		return false, err
 	}
 	defer moves.Close()
+	current, err := currentAdoption(moves)
+	if err != nil {
+		return false, err
+	}
+	if _, found, err := findAdoption(moves, current, id); found || err != nil {
+		return false, errors.Join(errors.New("cannot discard a committed move"), err)
+	}
+	for _, name := range []string{"applying-" + id, generationName(id)} {
+		if err := moves.RemoveAll(name); err != nil {
+			return false, err
+		}
+	}
 	final, pending := "staged-"+id, "pending-"+id
 	if _, err := moves.Lstat(final); err == nil {
 		dir, err := openMoveDir(moves, final, false)

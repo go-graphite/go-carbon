@@ -26,6 +26,11 @@ type moveFixture struct {
 
 func createMoveFixture(t *testing.T) moveFixture {
 	t.Helper()
+	return createMoveFixtureValue(t, 1)
+}
+
+func createMoveFixtureValue(t *testing.T, value float64) moveFixture {
+	t.Helper()
 	// Three names sharing a physical shard force source/destination local ID
 	// differences and exercise allocation beside occupied destination IDs.
 	var names []string
@@ -36,7 +41,7 @@ func createMoveFixture(t *testing.T) moveFixture {
 			names = append(names, name)
 		}
 	}
-	src := placementOwner(t, t.TempDir(), names[:2])
+	src := placementOwnerValue(t, t.TempDir(), names[:2], value)
 	dst := placementOwner(t, t.TempDir(), names[1:])
 	source, err := openPartSource(t.Context(), src, "")
 	requirePlacement(t, err)
