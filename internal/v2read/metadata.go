@@ -41,6 +41,24 @@ func (r *Reader) Info(ctx context.Context, name string) (Metric, error) {
 	return r.resolve(name)
 }
 
+// RenderGeneration reports a cache generation for a literal owned by this
+// reader. The fixed dictionary cannot acquire names from classic storage.
+func (r *Reader) RenderGeneration(ctx context.Context, name string) (uint64, bool) {
+	if err := r.begin(ctx); err != nil {
+		return 0, false
+	}
+	defer r.mu.RUnlock()
+	_, found, err := r.snapshot.PackedID(r.group, name)
+	if err != nil || !found {
+		return 0, false
+	}
+	if r.live == nil {
+		return 0, true
+	}
+	generation, err := r.snapshot.(*v2core.Snapshot).LiveIntakeGeneration()
+	return generation, err == nil
+}
+
 // VisitPolicies passes the admitted retention grids to quota accounting.
 func (r *Reader) VisitPolicies(ctx context.Context, visit func(string, sealrollup.Config) error) error {
 	if err := r.begin(ctx); err != nil {

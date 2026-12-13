@@ -20,9 +20,24 @@ func unionFindMatches(native []findMatch, files []string, leaves []bool) []findM
 	return native
 }
 
+func (listener *CarbonserverListener) emptyClassicTrie() bool {
+	index := listener.CurrentFileIndex()
+	return index != nil && index.trieIdx != nil && index.trieIdx.isEmpty()
+}
+
+func (trie *trieIndex) isEmpty() bool {
+	return trie.snapshot == nil && len(trie.root.getChildrens()) == 0
+}
+
 func (listener *CarbonserverListener) classicTrieAlternative(pattern string, limit int) ([]string, []bool, error) {
 	if index := listener.CurrentFileIndex(); index != nil && index.trieIdx != nil {
-		files, leaves, nodes, _, err := index.trieIdx.query(pattern, limit, listener.expandGlobBraces)
+		trie := index.trieIdx
+		// Native matching has already validated the pattern. An empty
+		// classic trie has no alternative to compile or traverse.
+		if trie.isEmpty() {
+			return nil, nil, nil
+		}
+		files, leaves, nodes, _, err := trie.query(pattern, limit, listener.expandGlobBraces)
 		if err == nil {
 			for _, node := range nodes {
 				node.incrementReadHitsMetric()

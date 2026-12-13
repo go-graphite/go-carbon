@@ -23,6 +23,17 @@ func OpenServingWriter(ctx context.Context, root string) (*Writer, func() (*Snap
 	return writer, writer.owner.Snapshot, nil
 }
 
+// LiveIntakeGeneration identifies the latest durable intake publication in
+// the serving owner, which may be ahead of this snapshot's view.
+func (s *Snapshot) LiveIntakeGeneration() (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.owner == nil {
+		return 0, os.ErrClosed
+	}
+	return s.owner.intakeGeneration.Load(), nil
+}
+
 func (e *Engine) publishPending(runs []pendingRun, meta catalog, stats L0Stats) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -30,6 +41,7 @@ func (e *Engine) publishPending(runs []pendingRun, meta catalog, stats L0Stats) 
 	next.livePending = append(slices.Clip(next.livePending), runs)
 	next.meta, next.l0Stats = meta, stats
 	e.ownerView = &next
+	e.intakeGeneration.Add(1)
 }
 
 func selectPendingSlots(rows map[string][26]byte, scope v2part.Scope, key pendingRunKey, samples []pendingSample, slots []v2part.SlotRange) error {

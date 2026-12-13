@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/v2read"
@@ -13,9 +14,11 @@ import (
 )
 
 type nativeArchiveReader struct {
-	reader       *v2read.Reader
-	unionClassic bool
-	now          func() time.Time
+	reader        *v2read.Reader
+	unionClassic  bool
+	now           func() time.Time
+	findCache     expireCache
+	findCacheInit sync.Once
 }
 
 // NewNativeReadHandler serves Find, Render and Info from an offline

@@ -341,6 +341,9 @@ func (listener *CarbonserverListener) fetchWithCache(ctx context.Context, logger
 	logger = logger.WithLazy(
 		zap.String("function", "fetchWithCache"),
 	)
+	if listener.nativeArchive != nil {
+		return listener.fetchNativeWithCache(ctx, logger, format, targets, tle)
+	}
 	fromCache := false
 	var err error
 
@@ -360,18 +363,22 @@ func (listener *CarbonserverListener) fetchWithCache(ctx context.Context, logger
 		tle.CacheDuration = float64(time.Since(cacheT0)) / float64(time.Second)
 		if err == nil {
 			response = res.(fetchResponse)
-			listener.prometheus.cacheRequest("query", fromCache)
-			if fromCache {
-				atomic.AddUint64(&listener.metrics.QueryCacheHit, 1)
-			} else {
-				atomic.AddUint64(&listener.metrics.QueryCacheMiss, 1)
-			}
-			tle.FromCache = fromCache
+			listener.accountRenderCache(tle, fromCache)
 		}
 	} else {
 		response, err = listener.prepareDataProto(ctx, logger, format, targets, tle)
 	}
 	return response, fromCache, err
+}
+
+func (listener *CarbonserverListener) accountRenderCache(tle *traceLogEntries, hit bool) {
+	listener.prometheus.cacheRequest("query", hit)
+	if hit {
+		atomic.AddUint64(&listener.metrics.QueryCacheHit, 1)
+	} else {
+		atomic.AddUint64(&listener.metrics.QueryCacheMiss, 1)
+	}
+	tle.FromCache = hit
 }
 
 func getUniqueMetricNames(targets map[timeRange][]target) []string {
@@ -489,6 +496,10 @@ func (listener *CarbonserverListener) fetchTargets(ctx context.Context, format r
 }
 
 func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logger *zap.Logger, format responseFormat, targets map[timeRange][]target, tle *traceLogEntries) (fetchResponse, error) {
+	return listener.prepareDataProtoAt(ctx, logger, format, targets, tle, nil)
+}
+
+func (listener *CarbonserverListener) prepareDataProtoAt(ctx context.Context, logger *zap.Logger, format responseFormat, targets map[timeRange][]target, tle *traceLogEntries, cacheSecond *int64) (fetchResponse, error) {
 	contentType := "application/text"
 	var b []byte
 	var metricsFetched int
@@ -508,7 +519,7 @@ func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logg
 	var err error
 	if native := listener.nativeArchive; native != nil {
 		if native.unionClassic {
-			err = listener.renderNativeUnion(ctx, logger, targets, collect)
+			err = listener.renderNativeUnion(ctx, logger, targets, cacheSecond, collect)
 		} else {
 			err = native.fetchTargets(ctx, targets, collect)
 		}

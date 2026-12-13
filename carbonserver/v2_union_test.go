@@ -1,6 +1,7 @@
 package carbonserver
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -55,6 +56,22 @@ func TestGraphiteReadUnionAndQuotas(t *testing.T) {
 	native.SetNativeGraphiteReader(reader)
 	const classicBytes = int64(1000)
 	trie := newTrie(".wsp", 0, func(string) (int64, int64, int64) { return classicBytes, 15, 64 })
+	native.SetGlobCacheEnabled(true)
+	native.SetGlobCacheSizeMB(1)
+	native.UpdateFileIndex(&fileIndex{trieIdx: trie})
+	findURL := "/metrics/find/?format=carbonapi_v2_pb&query=fixture.mixed.*"
+	check := func(handler http.HandlerFunc, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		return w
+	}
+	first := check(native.findHandler, findURL)
+	hit := check(native.findHandler, findURL)
+	if first.Code != http.StatusOK || first.Code != hit.Code || !bytes.Equal(first.Body.Bytes(), hit.Body.Bytes()) ||
+		native.nativeArchive.findCache.ec.Items() != 1 {
+		t.Fatal("an empty classic trie must allow a cached native expansion")
+	}
 	overlap, err := trie.insert(metricStoreVirtualPath(metrics[0].name), classicBytes, 15, 64, 0)
 	requireNativeRead(t, err)
 	file, err := trie.insert(metricStoreVirtualPath(classicName), classicBytes, 15, 64, 0)
@@ -63,12 +80,6 @@ func TestGraphiteReadUnionAndQuotas(t *testing.T) {
 	native.UpdateFileIndex(index)
 	classic.UpdateFileIndex(index)
 
-	check := func(handler http.HandlerFunc, path string) *httptest.ResponseRecorder {
-		t.Helper()
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
-		return w
-	}
 	for _, request := range []struct {
 		path            string
 		native, classic http.HandlerFunc
@@ -82,7 +93,7 @@ func TestGraphiteReadUnionAndQuotas(t *testing.T) {
 			t.Fatalf("%s native=%d %s classic=%d %s", request.path, a.Code, a.Body, b.Code, b.Body)
 		}
 	}
-	found := check(native.findHandler, "/metrics/find/?format=carbonapi_v2_pb&query=fixture.mixed.*")
+	found := check(native.findHandler, findURL)
 	var glob protov2.GlobResponse
 	requireNativeRead(t, glob.UnmarshalVT(found.Body.Bytes()))
 	var order []string
@@ -191,4 +202,74 @@ func TestGraphiteReadUnionAndQuotas(t *testing.T) {
 	t.Cleanup(func() { requireNativeRead(t, sealedReader.Close()) })
 	native.SetNativeGraphiteReader(sealedReader)
 	checkRollups("sealed")
+}
+
+func TestNativeRenderCacheDurableIntake(t *testing.T) {
+	const now = 1706745724
+	root, _, metrics := makeNativeReadFixture(t, now, now-121)
+	name := metrics[0].name // The writer needs a part for this metric's scope.
+	owner, reader, err := v2daemon.OpenServing(t.Context(), root)
+	requireNativeRead(t, err)
+	t.Cleanup(func() { requireNativeRead(t, owner.Close()) })
+	t.Cleanup(func() { requireNativeRead(t, reader.Close()) })
+	intake, err := owner.Listen(t.Context(), "127.0.0.1:0", nil)
+	requireNativeRead(t, err)
+
+	listener := NewCarbonserverListener(nil)
+	listener.logger, listener.accessLogger = zap.NewNop(), zap.NewNop()
+	listener.SetQueryCacheEnabled(true)
+	listener.SetQueryCacheSizeMB(1)
+	listener.initializeCaches()
+	listener.SetNativeGraphiteReader(reader)
+	second := int64(now)
+	listener.nativeArchive.now = func() time.Time { return time.Unix(second, 0) }
+	targets := map[timeRange][]target{{now - 8, now - 2}: {{Name: name, PathExpression: name}}}
+
+	fetch := func(wantHit bool) fetchResponse {
+		t.Helper()
+		result, hit, err := listener.fetchWithCache(t.Context(), zap.NewNop(), protoV2Format, targets, &traceLogEntries{})
+		requireNativeRead(t, err)
+		if hit != wantHit || result.metricsFetched != 1 {
+			t.Fatalf("cache hit=%v want=%v, metrics=%d", hit, wantHit, result.metricsFetched)
+		}
+		return result
+	}
+	const stamp = now - 5
+	baseline := fetch(false)
+	if !bytes.Equal(baseline.data, fetch(true).data) {
+		t.Fatal("cache changed the baseline reply")
+	}
+	for i, value := range []int{47, 83} {
+		conn, err := net.DialTimeout("tcp", intake.Addr().String(), 3*time.Second)
+		requireNativeRead(t, err)
+		requireNativeRead(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+		_, err = fmt.Fprintf(conn, "%s %d %d\n", name, value, stamp)
+		requireNativeRead(t, err)
+		requireNativeRead(t, conn.(*net.TCPConn).CloseWrite())
+		_, err = io.Copy(io.Discard, conn)
+		requireNativeRead(t, err)
+		requireNativeRead(t, conn.Close())
+		if got := intake.Stats().Applied; got != uint64(i+1) {
+			t.Fatalf("durable intake applied %d points, want %d", got, i+1)
+		}
+
+		fresh := fetch(false)
+		var decoded protov2.MultiFetchResponse
+		requireNativeRead(t, decoded.UnmarshalVT(fresh.data))
+		metric := decoded.Metrics[0]
+		if slot := (stamp - metric.StartTime) / metric.StepTime; metric.IsAbsent[slot] || metric.Values[slot] != float64(value) {
+			t.Fatalf("first read after commit did not see %d: %+v", value, metric)
+		}
+		listener.SetQueryCacheEnabled(false)
+		if !bytes.Equal(fetch(false).data, fresh.data) {
+			t.Fatal("cached path differed from the uncached response")
+		}
+		listener.SetQueryCacheEnabled(true)
+		if !bytes.Equal(fetch(true).data, fresh.data) {
+			t.Fatal("cache did not retain the post-commit response")
+		}
+	}
+	second++
+	fetch(false)
+	fetch(true)
 }

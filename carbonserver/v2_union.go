@@ -18,14 +18,12 @@ import (
 // native dictionary.
 func (listener *CarbonserverListener) SetNativeGraphiteReader(reader *v2read.Reader) {
 	listener.nativeArchive = &nativeArchiveReader{reader: reader, now: func() time.Time { return whisper.Now() }, unionClassic: true}
-	// A render cache key cannot distinguish requests across L0 commits.
-	listener.SetQueryCacheEnabled(false)
 }
 
 // A glob expansion failure uses the classic Render error body and status.
 type nativeRenderGlobError struct{ error }
 
-func (listener *CarbonserverListener) renderNativeUnion(ctx context.Context, logger *zap.Logger, targets map[timeRange][]target, emit func(response)) error {
+func (listener *CarbonserverListener) renderNativeUnion(ctx context.Context, logger *zap.Logger, targets map[timeRange][]target, cacheSecond *int64, emit func(response)) error {
 	var patterns []string
 	literalFastPath := len(listener.globQueryRateLimiters) == 0
 	for _, name := range getUniqueMetricNames(targets) {
@@ -45,7 +43,12 @@ func (listener *CarbonserverListener) renderNativeUnion(ctx context.Context, log
 		expanded = getMetricGlobMapFromExpandedGlobs(matches)
 	}
 	native := listener.nativeArchive
-	now := native.now().Unix()
+	var now int64
+	if cacheSecond == nil {
+		now = native.now().Unix()
+	} else {
+		now = *cacheSecond
+	}
 	return native.reader.WithFetch(ctx, func(fetch v2read.FetchFunc) error {
 		total := 0
 		fetchName := func(name, expression string, tr timeRange, literal bool) error {

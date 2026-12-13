@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,22 +14,49 @@ import (
 )
 
 func (listener *CarbonserverListener) getNativeFindGlobs(ctx context.Context, logger *zap.Logger, names []string) ([]globs, error) {
+	native := listener.nativeArchive
 	var expanded []globs
-	err := listener.nativeArchive.reader.Find(ctx, func(index *v2index.Snapshot) (err error) {
-		t0 := time.Now()
-		results := make(chan *ExpandedGlobResponse, len(names))
-		var workers sync.WaitGroup
-		// A canceled request can leave the collector before the workers exit.
-		// Keep the reader pinned until they have all finished.
-		defer workers.Wait()
-		for _, name := range names {
-			workers.Go(func() {
-				results <- listener.expandNativeFind(ctx, index, name)
-			})
+	err := native.reader.Find(ctx, func(index *v2index.Snapshot) error {
+		// A fixed native dictionary can reuse its expansion while an empty
+		// classic trie contributes no paths or read accounting.
+		if listener.globCacheEnabled && listener.trieIndex && len(listener.globQueryRateLimiters) == 0 && listener.emptyClassicTrie() {
+			native.findCacheInit.Do(func() { native.findCache = newExpireCache(listener.globCacheSizeMB) })
+			var encoded []byte
+			for _, name := range names {
+				encoded = strconv.AppendQuote(encoded, name)
+			}
+			key := string(encoded)
+			if cached, ok := native.findCache.ec.Get(key); ok {
+				expanded = cached.([]globs)
+				return nil
+			}
+			result, err := listener.collectNativeFind(ctx, logger, index, names, false)
+			if err == nil && ctx.Err() == nil {
+				native.findCache.ec.Set(key, result, uint64(len(key)+globsSize(result)), listener.discoveryCacheTTL(names))
+			}
+			expanded = result
+			return err
 		}
-		expanded, err = listener.collectExpandedGlobs(ctx, logger, t0, names, results)
+		var err error
+		expanded, err = listener.collectNativeFind(ctx, logger, index, names, native.unionClassic)
 		return err
 	})
+	return expanded, err
+}
+
+func (listener *CarbonserverListener) collectNativeFind(ctx context.Context, logger *zap.Logger, index *v2index.Snapshot, names []string, unionClassic bool) ([]globs, error) {
+	t0 := time.Now()
+	results := make(chan *ExpandedGlobResponse, len(names))
+	var workers sync.WaitGroup
+	// A canceled request can leave the collector before the workers exit.
+	// Keep the reader pinned until they have all finished.
+	defer workers.Wait()
+	for _, name := range names {
+		workers.Go(func() {
+			results <- listener.expandNativeFind(ctx, index, name, unionClassic)
+		})
+	}
+	expanded, err := listener.collectExpandedGlobs(ctx, logger, t0, names, results)
 	return orderNativeFindGlobs(expanded, names), err
 }
 
@@ -60,9 +88,9 @@ func orderNativeFindGlobs(expanded []globs, names []string) []globs {
 	return expanded
 }
 
-func (listener *CarbonserverListener) expandNativeFind(ctx context.Context, index *v2index.Snapshot, query string) *ExpandedGlobResponse {
+func (listener *CarbonserverListener) expandNativeFind(ctx context.Context, index *v2index.Snapshot, query string, unionClassic bool) *ExpandedGlobResponse {
 	result := &ExpandedGlobResponse{Name: query}
-	if listener.nativeArchive.unionClassic {
+	if unionClassic {
 		release, err := listener.acquireGlobQuerySlot(ctx, query)
 		if err != nil {
 			result.Err = err
@@ -73,7 +101,7 @@ func (listener *CarbonserverListener) expandNativeFind(ctx context.Context, inde
 		}
 	}
 	if listener.trieIndex {
-		result.Files, result.Leafs, result.Err = listener.matchNativeTrie(ctx, index, query)
+		result.Files, result.Leafs, result.Err = listener.matchNativeTrie(ctx, index, query, unionClassic)
 	} else {
 		result.Files, result.Leafs, result.Err = listener.matchNativeTrigram(ctx, index, query)
 	}
@@ -82,7 +110,7 @@ func (listener *CarbonserverListener) expandNativeFind(ctx context.Context, inde
 
 // matchNativeTrie uses the same component matcher and brace expansion as the
 // classic trie. Each expansion is a separate ordered traversal.
-func (listener *CarbonserverListener) matchNativeTrie(ctx context.Context, index *v2index.Snapshot, query string) ([]string, []bool, error) {
+func (listener *CarbonserverListener) matchNativeTrie(ctx context.Context, index *v2index.Snapshot, query string, unionClassic bool) ([]string, []bool, error) {
 	patterns, err := listener.triePatterns(query)
 	if err != nil {
 		return nil, nil, err
@@ -94,15 +122,18 @@ func (listener *CarbonserverListener) matchNativeTrie(ctx context.Context, index
 		if pattern == "" {
 			pattern = "*"
 		}
-		var matchers []*gmatcher
+		var matchers []nativeTrieComponent
 		var components []string
 		for component := range strings.SplitSeq(pattern, "/") {
 			if component == "" {
 				continue
 			}
-			m, err := newGlobState(component, listener.expandGlobBraces)
-			if err != nil {
-				return nil, nil, err
+			m := nativeTrieComponent{literal: component}
+			if strings.ContainsAny(component, "*?[{}") {
+				m.glob, err = newGlobState(component, listener.expandGlobBraces)
+				if err != nil {
+					return nil, nil, err
+				}
 			}
 			components = append(components, component)
 			matchers = append(matchers, m)
@@ -121,7 +152,7 @@ func (listener *CarbonserverListener) matchNativeTrie(ctx context.Context, index
 			return nil, nil, err
 		}
 		limit := max(1, listener.maxMetricsGlobbed-len(files))
-		if listener.nativeArchive.unionClassic {
+		if unionClassic {
 			classicFiles, classicLeafs, err := listener.classicTrieAlternative(pattern, limit)
 			if err != nil {
 				return nil, nil, err
@@ -168,11 +199,23 @@ func compareNativeTrieMatches(a, b findMatch) int {
 	return 1
 }
 
-func nativeTrieMatches(matchers []*gmatcher, path string) bool {
+type nativeTrieComponent struct {
+	literal string
+	glob    *gmatcher
+}
+
+func nativeTrieMatches(matchers []nativeTrieComponent, path string) bool {
 	i := 0
 	for component := range strings.SplitSeq(path, "/") {
-		state := matchers[i].dstates[0]
+		matcher := matchers[i]
 		i++
+		if matcher.glob == nil {
+			if component != matcher.literal {
+				return false
+			}
+			continue
+		}
+		state := matcher.glob.dstates[0]
 		for j := 0; j < len(component); j++ {
 			state = state.step(component[j])
 			if len(state.gstates) == 0 {

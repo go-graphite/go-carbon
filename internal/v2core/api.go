@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/go-graphite/go-carbon/internal/partsformat"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -27,6 +28,7 @@ type Engine struct {
 	// Read-only owners retain the same rollup inodes verified during open.
 	rollupPins map[string]*v2part.PinnedPart
 	*ownerView
+	intakeGeneration atomic.Uint64
 
 	// An offline process holds the root lock for its lifetime. Maintenance
 	// can publish a successor while this process still has snapshot readers.
