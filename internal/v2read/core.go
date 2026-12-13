@@ -1,4 +1,4 @@
-// Package v2read resolves exact Graphite names against one native snapshot.
+// Package v2read reads Graphite metrics and names from one native snapshot.
 package v2read
 
 import (
@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/go-graphite/go-carbon/internal/v2core"
+	"github.com/go-graphite/go-carbon/internal/v2index"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
@@ -31,6 +32,7 @@ type snapshot interface {
 // resolution through the last archive scan. Results own their storage.
 type Reader struct {
 	snapshot snapshot
+	index    *v2index.Snapshot
 	group    v2part.Group
 	shards   map[uint16][]v2part.Scope
 
@@ -40,7 +42,7 @@ type Reader struct {
 
 // New pins the current committed view. The caller must Close the reader
 // before closing its owner.
-func New(owner *v2core.Engine) (_ *Reader, err error) {
+func New(ctx context.Context, owner *v2core.Engine) (_ *Reader, err error) {
 	pin, err := owner.Snapshot()
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: %w", err)
@@ -58,7 +60,11 @@ func New(owner *v2core.Engine) (_ *Reader, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: %w", err)
 	}
-	r := &Reader{snapshot: pin, group: group, shards: make(map[uint16][]v2part.Scope)}
+	index, err := pin.FindIndex(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot Find: %w", err)
+	}
+	r := &Reader{snapshot: pin, index: index, group: group, shards: make(map[uint16][]v2part.Scope)}
 	for _, part := range parts {
 		if part.Scope.Group == group {
 			r.shards[part.Scope.VShard] = append(r.shards[part.Scope.VShard], part.Scope)
@@ -72,6 +78,7 @@ func (r *Reader) Close() error {
 	r.closed.Store(true)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.index = nil
 	return r.snapshot.Close()
 }
 

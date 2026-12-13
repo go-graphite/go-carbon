@@ -1467,7 +1467,7 @@ func (ti *trieIndex) countNodesMutable() (count, files, dirs, onec, onefc, onedc
 	return
 }
 
-func (listener *CarbonserverListener) expandGlobsTrie(query string) ([]string, []bool, []*trieNode, uint32, error) {
+func (listener *CarbonserverListener) triePatterns(query string) ([]string, error) {
 	query = strings.ReplaceAll(query, ".", "/")
 	globs := []string{query}
 
@@ -1487,8 +1487,17 @@ func (listener *CarbonserverListener) expandGlobsTrie(query string) ([]string, [
 		var err error
 		globs, err = listener.expandGlobBraces(globs)
 		if err != nil {
-			return nil, nil, nil, 0, err
+			return nil, err
 		}
+	}
+
+	return globs, nil
+}
+
+func (listener *CarbonserverListener) expandGlobsTrie(query string) ([]string, []bool, []*trieNode, uint32, error) {
+	globs, err := listener.triePatterns(query)
+	if err != nil {
+		return nil, nil, nil, 0, err
 	}
 
 	var fidx = listener.CurrentFileIndex()

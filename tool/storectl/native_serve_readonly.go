@@ -22,12 +22,16 @@ func serveNativeReadOnly(args []string) error {
 	flags := flag.NewFlagSet("native serve-readonly", flag.ContinueOnError)
 	root := flags.String("root", "", "packed offline native owner root")
 	listen := flags.String("listen", "127.0.0.1:0", "loopback HTTP listen address")
+	findOrder := flags.String("find-order", "trie", "Find path matching and order (trie or trigram)")
 	asOf := flags.Int64("as-of", 0, "archive selection clock (Unix seconds, 0 uses wall clock)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || *root == "" || *asOf < 0 || *asOf > math.MaxInt32 {
-		return errors.New("usage: storectl native serve-readonly -root DIR [-listen LOOPBACK:PORT] [-as-of UNIX]")
+		return errors.New("usage: storectl native serve-readonly -root DIR [-listen LOOPBACK:PORT] [-as-of UNIX] [-find-order trie|trigram]")
+	}
+	if *findOrder != "trie" && *findOrder != "trigram" {
+		return errors.New("native Find order must be trie or trigram")
 	}
 	host, _, err := net.SplitHostPort(*listen)
 	if err != nil || !net.ParseIP(host).IsLoopback() {
@@ -39,16 +43,16 @@ func serveNativeReadOnly(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runNativeReadOnly(ctx, *root, *listen, now)
+	return runNativeReadOnly(ctx, *root, *listen, now, *findOrder == "trie")
 }
 
-func runNativeReadOnly(ctx context.Context, root, address string, now func() time.Time) (err error) {
+func runNativeReadOnly(ctx context.Context, root, address string, now func() time.Time, trieFind bool) (err error) {
 	owner, err := v2core.OpenReadOnly(ctx, root)
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
 	defer func() { err = errors.Join(err, owner.Close()) }()
-	reader, err := v2read.New(owner)
+	reader, err := v2read.New(ctx, owner)
 	if err != nil {
 		return err
 	}
@@ -60,7 +64,7 @@ func runNativeReadOnly(ctx context.Context, root, address string, now func() tim
 		return err
 	}
 	srv := &http.Server{
-		Handler: carbonserver.NewNativeReadHandler(reader, now),
+		Handler: carbonserver.NewNativeReadHandler(reader, now, trieFind),
 		BaseContext: func(net.Listener) context.Context {
 			return ctx
 		},
