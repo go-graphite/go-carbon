@@ -72,6 +72,10 @@ type partFile interface {
 }
 
 func openPartTable(f partFile, size uint64, mode ReadMode) (*sstable.Reader, error) {
+	return openPartTableWithOptions(f, size, mode, sstable.ReaderOptions{})
+}
+
+func openPartTableWithOptions(f partFile, size uint64, mode ReadMode, options sstable.ReaderOptions) (*sstable.Reader, error) {
 	var file sstable.ReadableFile = f
 	if mode == ReadMmap || (mode == ReadAuto && mmapDense) {
 		mapped, mapErr := openMappedPart(f, size)
@@ -85,7 +89,7 @@ func openPartTable(f partFile, size uint64, mode ReadMode) (*sstable.Reader, err
 	if err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
-	return sstable.NewReader(readable, sstable.ReaderOptions{})
+	return sstable.NewReader(readable, options)
 }
 
 func inspectFile(ctx context.Context, f partFile, h Header, expected *Descriptor, mode ReadMode, visit func(Key, Row) error) (_ Header, err error) {
