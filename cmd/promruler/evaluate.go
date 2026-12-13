@@ -13,10 +13,11 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/promruler/ruler"
+	"github.com/go-graphite/go-carbon/internal/promruler/rulestate"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
 
-const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-listen 127.0.0.1:PORT]"
+const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-read-url URL] [-listen 127.0.0.1:PORT]"
 
 func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("promruler evaluate", flag.ContinueOnError)
@@ -24,7 +25,7 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	flags.Usage = func() {
 		fmt.Fprintln(output, evaluateUsage)
 		fmt.Fprintln(output, "Runs one replica for one tenant. Supports scalar and float-vector query results. Native histograms require protobuf.")
-		fmt.Fprintln(output, "Alert state is local to the running worker. Restart recovery, notifications and federated groups require separate support.")
+		fmt.Fprintln(output, "Set -read-url to restore alert state from the owner tenant. Notifications and federated groups require separate support.")
 		flags.PrintDefaults()
 	}
 	var s3Config s3Flags
@@ -32,17 +33,21 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	dir := flags.String("bucket-dir", "", "existing filesystem ruler bucket directory")
 	listen := flags.String("listen", "127.0.0.1:8080", "loopback address and port for runtime reads")
 	opts := ruler.Options{Logger: slog.New(slog.NewTextHandler(output, nil))}
-	flags.StringVar(&opts.Tenant, "tenant", "", "single tenant ID used for rule, query and write requests")
+	flags.StringVar(&opts.Tenant, "tenant", "", "single tenant ID used for rule, query, read and write requests")
 	flags.StringVar(&opts.QueryURL, "query-url", "", "full Prometheus instant-query URL, for example https://reader.example/api/v1/query")
 	flags.StringVar(&opts.QueryResultFormat, "query-result-format", "json", "instant-query result format: json or protobuf (requires a capability probe)")
 	flags.StringVar(&opts.WriteURL, "write-url", "", "full Prometheus remote-write URL, for example https://writer.example/api/v1/push")
+	flags.StringVar(&opts.ReadURL, "read-url", "", "full Prometheus remote-read URL for the owner's ALERTS_FOR_STATE samples")
+	flags.DurationVar(&opts.ForOutageTolerance, "for-outage-tolerance", rulestate.DefaultOutageTolerance, "maximum outage lookback for alert state recovery")
+	flags.DurationVar(&opts.ForGracePeriod, "for-grace-period", rulestate.DefaultGracePeriod, "minimum pending time after recovery and minimum for duration eligible for recovery")
+	flags.DurationVar(&opts.ResendDelay, "resend-delay", rulestate.DefaultResendDelay, "minimum interval between repeated sends in the rule engine")
 	flags.IntVar(&opts.WriteBatchSamples, "write-batch-samples", ruler.DefaultWriteBatchSamples, "maximum samples per remote-write request (0 disables the sample limit)")
 	flags.IntVar(&opts.WriteBatchBytes, "write-batch-bytes", ruler.DefaultWriteBatchBytes, "maximum protobuf and Snappy bytes per remote-write request")
 	flags.StringVar(&opts.RulePath, "rule-path", "data-ruler", "logical Mimir rule path used to match the scheduling hash")
 	flags.DurationVar(&opts.Interval, "evaluation-interval", time.Minute, "evaluation interval for groups without an interval")
 	flags.DurationVar(&opts.QueryOffset, "query-offset", time.Minute, "default query offset for groups without an offset")
 	flags.DurationVar(&opts.PollInterval, "poll-interval", time.Minute, "rule bucket refresh interval")
-	flags.DurationVar(&opts.Timeout, "request-timeout", 30*time.Second, "query, write and bucket refresh timeout")
+	flags.DurationVar(&opts.Timeout, "request-timeout", 30*time.Second, "query, write, restore and bucket refresh timeout")
 
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
