@@ -17,7 +17,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
 
-const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-read-url URL] [-listen 127.0.0.1:PORT]"
+const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-read-url URL] [-notification-config FILE] [-listen 127.0.0.1:PORT]"
 
 func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("promruler evaluate", flag.ContinueOnError)
@@ -25,9 +25,10 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	flags.Usage = func() {
 		fmt.Fprintln(output, evaluateUsage)
 		fmt.Fprintln(output, "Runs one replica for one tenant. Supports scalar and float-vector query results. Native histograms require protobuf.")
-		fmt.Fprintln(output, "Set -read-url to restore alert state from the owner tenant. Notifications and federated groups require separate support.")
+		fmt.Fprintln(output, "Set -read-url to restore alert state from the owner tenant and -notification-config to send notifications. Federated groups require separate support.")
 		flags.PrintDefaults()
 	}
+	notification := bindNotifications(flags)
 	var s3Config s3Flags
 	s3Config.bind(flags)
 	dir := flags.String("bucket-dir", "", "existing filesystem ruler bucket directory")
@@ -62,6 +63,11 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 		return errors.New("-write-batch-samples must be nonnegative and -write-batch-bytes must be positive")
 	}
 	if err := s3Config.validate("evaluate", *dir); err != nil {
+		return err
+	}
+	var err error
+	opts.Notification, err = notification.load()
+	if err != nil {
 		return err
 	}
 	address, err := netip.ParseAddrPort(*listen)

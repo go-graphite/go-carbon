@@ -28,6 +28,11 @@ const testTenant = "isolated"
 
 func newTestEvaluator(t *testing.T, query, write http.Handler) *Evaluator {
 	t.Helper()
+	return newTestEvaluatorWithOptions(t, query, write, nil)
+}
+
+func newTestEvaluatorWithOptions(t *testing.T, query, write http.Handler, configure func(*Options)) *Evaluator {
+	t.Helper()
 	if query == nil {
 		query = http.NotFoundHandler()
 	}
@@ -42,11 +47,15 @@ func newTestEvaluator(t *testing.T, query, write http.Handler) *Evaluator {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = bucket.Close() })
-	e, err := New(t.Context(), Options{
+	opts := Options{
 		Store: rulestore.Store{Bucket: bucket}, Tenant: testTenant,
 		QueryURL: q.URL, WriteURL: w.URL, Timeout: time.Second,
 		Interval: time.Minute, PollInterval: time.Minute, QueryOffset: time.Minute,
-	})
+	}
+	if configure != nil {
+		configure(&opts)
+	}
+	e, err := New(t.Context(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
