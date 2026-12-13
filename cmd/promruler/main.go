@@ -1,4 +1,4 @@
-// promruler serves the configuration API for a local ruler bucket.
+// promruler serves the configuration API for a ruler bucket.
 package main
 
 import (
@@ -31,17 +31,20 @@ func main() {
 // A bucket has one designated configuration writer. An authenticating proxy
 // can forward requests to the loopback listener with a verified tenant header.
 func run(ctx context.Context, args []string, output io.Writer) error {
+	const usage = "promruler config (-bucket-dir DIR | -bucket NAME) [-listen 127.0.0.1:PORT]"
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(output, "Usage: promruler config -bucket-dir DIR [-listen 127.0.0.1:PORT]")
+		fmt.Fprintln(output, "Usage:", usage)
 		return nil
 	}
 	if len(args) == 0 || args[0] != "config" {
-		return errors.New("usage: promruler config -bucket-dir DIR [-listen 127.0.0.1:PORT]")
+		return errors.New("usage: " + usage)
 	}
 
 	flags := flag.NewFlagSet("promruler config", flag.ContinueOnError)
 	flags.SetOutput(output)
 	dir := flags.String("bucket-dir", "", "filesystem ruler bucket directory")
+	var s3Config s3Flags
+	s3Config.bind(flags)
 	listen := flags.String("listen", "127.0.0.1:8080", "loopback address and port")
 	opts := rulesapi.Options{}
 	flags.BoolVar(&opts.RuleFederation, "rule-federation", false, "allow source_tenants in YAML groups")
@@ -54,8 +57,11 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		}
 		return err
 	}
-	if flags.NArg() != 0 || *dir == "" {
-		return errors.New("config requires -bucket-dir DIR and accepts no positional arguments")
+	if flags.NArg() != 0 {
+		return errors.New("config accepts no positional arguments")
+	}
+	if err := s3Config.validate(*dir); err != nil {
+		return err
 	}
 	address, err := netip.ParseAddrPort(*listen)
 	if err != nil || !address.Addr().IsLoopback() {
@@ -71,10 +77,18 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		}
 	}
 
-	if err := os.MkdirAll(*dir, 0o750); err != nil {
-		return err
+	var bucket interface {
+		rulestore.Bucket
+		io.Closer
 	}
-	bucket, err := rulestore.OpenFilesystem(*dir)
+	if *dir != "" {
+		if err := os.MkdirAll(*dir, 0o750); err != nil {
+			return err
+		}
+		bucket, err = rulestore.OpenFilesystem(*dir)
+	} else {
+		bucket, err = s3Config.open(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -85,8 +99,19 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	}
 	defer listener.Close()
 
+	handler := rulesapi.New(rulestore.Store{Bucket: bucket}, opts)
+	if s3Config.bucket != "" {
+		// Cap the full request as well as individual S3 operations. A list
+		// can load several objects and namespace deletion issues several calls.
+		configHandler := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			defer cancel()
+			configHandler.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
 	server := &http.Server{
-		Handler:           rulesapi.New(rulestore.Store{Bucket: bucket}, opts),
+		Handler:           handler,
 		ReadTimeout:       30 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       time.Minute,
