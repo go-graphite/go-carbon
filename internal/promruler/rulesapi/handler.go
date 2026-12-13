@@ -16,6 +16,7 @@ import (
 	"github.com/prometheus/common/model"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/go-graphite/go-carbon/internal/promruler/rulefederation"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
 
@@ -47,7 +48,8 @@ type Options struct {
 	// The default applies Mimir's limits of 70 groups and 20 rules per group.
 	Limits func(tenant, namespace string) Limits
 	// RuleFederation allows groups to set source_tenants.
-	RuleFederation bool
+	RuleFederation   bool
+	FederationGrants rulefederation.Grants
 	// RequestFederation controls the federation middleware. Config operations
 	// still require exactly one tenant after normalization.
 	RequestFederation bool
@@ -168,6 +170,17 @@ func (h *handler) put(w http.ResponseWriter, r *http.Request, key rulestore.Key)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	if len(group.SourceTenants) > 0 {
+		sources, err := rulefederation.Scope(group.SourceTenants)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if !h.opts.FederationGrants.Allows(key.Tenant, sources) {
+			http.Error(w, rulefederation.Denied, http.StatusForbidden)
+			return
+		}
 	}
 	if limits.MaxRules > 0 && len(group.Rules) > limits.MaxRules {
 		http.Error(w, fmt.Sprintf("per-user rules per rule group limit (limit: %d actual: %d) exceeded", limits.MaxRules, len(group.Rules)), http.StatusBadRequest)

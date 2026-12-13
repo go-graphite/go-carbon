@@ -16,6 +16,7 @@ import (
 	"github.com/prometheus/prometheus/rules"
 
 	"github.com/go-graphite/go-carbon/internal/promruler/rulesapi"
+	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
 
 const (
@@ -44,8 +45,14 @@ func (e *Evaluator) serveRuntime(w http.ResponseWriter, req *http.Request) {
 	w.Header().Add("Vary", "Accept-Encoding")
 	tenants := req.Header.Values(rulesapi.TenantHeader)
 	if len(tenants) != 1 || tenants[0] != e.opts.Tenant {
-		http.Error(w, "no org id", http.StatusUnauthorized)
-		return
+		if len(tenants) == 1 && tenants[0] != "" && (e.opts.RuleFederation || e.opts.TenantFederation) {
+			if !e.authorizeRuntimeScope(w, tenants[0]) {
+				return
+			}
+		} else {
+			http.Error(w, "no org id", http.StatusUnauthorized)
+			return
+		}
 	}
 	filter, err := parseFilter(req.URL.Query())
 	var data any
@@ -54,6 +61,37 @@ func (e *Evaluator) serveRuntime(w http.ResponseWriter, req *http.Request) {
 	} else if err == nil {
 		data = e.ruleState(filter)
 	}
+	writeRuntime(w, data, err)
+}
+
+func (e *Evaluator) authorizeRuntimeScope(w http.ResponseWriter, raw string) bool {
+	ids := strings.Split(raw, "|")
+	for _, id := range ids {
+		if err := rulestore.ValidateTenant(id); err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return false
+		}
+	}
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	maxTenants := e.opts.MaxRequestTenants
+	if !e.opts.TenantFederation {
+		maxTenants = 1
+	}
+	switch {
+	case maxTenants > 0 && len(ids) > maxTenants:
+		http.Error(w, fmt.Sprintf("too many tenant IDs present in the request. max: %d actual: %d", maxTenants, len(ids)), http.StatusUnprocessableEntity)
+	case len(ids) != 1 || ids[0] == "":
+		writeRuntime(w, nil, fmt.Errorf("no valid org id found"))
+	case ids[0] != e.opts.Tenant:
+		http.Error(w, "no org id", http.StatusUnauthorized)
+	default:
+		return true
+	}
+	return false
+}
+
+func writeRuntime(w http.ResponseWriter, data any, err error) {
 	reply := runtimeResponse{Status: "success", Data: data}
 	status, contentType := http.StatusOK, "application/json"
 	if err != nil {
@@ -196,6 +234,7 @@ func (e *Evaluator) ruleState(f ruleFilter) rulesView {
 		view := ruleGroupView{
 			Name: g.Name(), File: w.namespace, Interval: g.Interval().Seconds(),
 			LastEvaluation: g.GetLastEvaluation().UTC(), EvaluationTime: g.GetEvaluationTime().Seconds(),
+			SourceTenants: w.sources.runtime(),
 		}
 		for _, rule := range g.Rules() {
 			if !includes(f.names, rule.Name()) {

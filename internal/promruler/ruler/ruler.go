@@ -17,13 +17,14 @@ import (
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/rules"
 
+	"github.com/go-graphite/go-carbon/internal/promruler/rulefederation"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulenotify"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestate"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
 
 // Options configures one replica. QueryURL and WriteURL are full API endpoints.
-// Both must use the same tenant and expose acknowledged writes to instant queries.
+// Acknowledged writes must be visible to instant queries of the owner tenant.
 // An optional ReadURL is the owner tenant's full Prometheus remote-read endpoint.
 type Options struct {
 	Store                 rulestore.Store
@@ -34,6 +35,10 @@ type Options struct {
 	ForOutageTolerance    time.Duration
 	ResendDelay           time.Duration
 	QueryResultFormat     string
+	RuleFederation        bool
+	FederationGrants      rulefederation.Grants
+	TenantFederation      bool
+	MaxRequestTenants     int
 	WriteBatchSamples     int
 	WriteBatchBytes       int
 	RulePath              string
@@ -66,6 +71,7 @@ type Evaluator struct {
 type worker struct {
 	group     *rules.Group
 	namespace string
+	sources   *federationSources
 	aligned   bool
 	retired   bool
 	warmups   int // owned by the worker goroutine
@@ -207,7 +213,8 @@ func (e *Evaluator) Refresh(ctx context.Context) error {
 				next[key] = prev
 			}
 			continue
-		case cur != nil && !prev.retired && cur.aligned == prev.aligned && cur.group.Equals(prev.group):
+		case cur != nil && !prev.retired && cur.aligned == prev.aligned &&
+			cur.sources.sameConfig(prev.sources) && cur.group.Equals(prev.group):
 			next[key] = prev
 			continue
 		default:
@@ -275,6 +282,9 @@ func (e *Evaluator) load(config []rulestore.Group) (map[string]*worker, error) {
 	names := make([]string, 0)
 	next := make(map[string]*worker, len(config))
 	for _, cfg := range config {
+		if !e.opts.RuleFederation && len(cfg.SourceTenants) != 0 {
+			continue
+		}
 		formatted, err := formatGroup(cfg, e.loader.parser)
 		if err != nil {
 			return nil, fmt.Errorf("namespace %q group %q: %w", cfg.Namespace, cfg.Name, err)
@@ -291,6 +301,7 @@ func (e *Evaluator) load(config []rulestore.Group) (map[string]*worker, error) {
 		file.Groups = append(file.Groups, formatted)
 		next[rules.GroupKey(filename, cfg.Name)] = &worker{
 			namespace: cfg.Namespace, aligned: cfg.AlignEvaluationTimeOnInterval,
+			sources: newFederationSources(cfg.SourceTenants),
 		}
 	}
 	groups, problems := e.manager.LoadGroups(e.opts.Interval, labels.EmptyLabels(), e.prom.ExternalURL.String(), nil, false, names...)
@@ -368,6 +379,9 @@ func (e *Evaluator) schedule(ctx context.Context, w *worker) {
 // Match the upstream restore window: evaluate twice to populate alert
 // instances and recording-rule dependencies before reading persisted clocks.
 func (e *Evaluator) evaluateTick(ctx context.Context, w *worker, tick time.Time) {
+	if w.sources != nil {
+		ctx = context.WithValue(ctx, federationKey{}, w.sources)
+	}
 	rules.DefaultEvalIterationFunc(ctx, w.group, tick)
 	if w.warmups == 0 {
 		return
@@ -405,8 +419,6 @@ func (l *groupLoader) Parse(query string) (parser.Expr, error) {
 func formatGroup(cfg rulestore.Group, p parser.Parser) (rulefmt.RuleGroup, error) {
 	g := rulefmt.RuleGroup{Name: cfg.Name, Interval: model.Duration(cfg.Interval), Limit: int(cfg.Limit), Labels: labelMap(cfg.Labels)}
 	switch {
-	case len(cfg.SourceTenants) != 0:
-		return g, errors.New("federated rule groups are unsupported")
 	case len(cfg.Options) != 0:
 		return g, errors.New("rule group options are unsupported")
 	case cfg.Interval < 0 || cfg.QueryOffset < 0 || cfg.EvaluationDelay < 0 || cfg.Limit < 0:

@@ -69,12 +69,21 @@ func queryThrough(ctx context.Context, endpoint string, opts Options) (rules.Que
 		return nil, fmt.Errorf("unsupported query result format %q (want json or protobuf)", opts.QueryResultFormat)
 	}
 	return func(ctx context.Context, expr string, ts time.Time) (promql.Vector, error) {
-		res, err := requestQuery(ctx, client, endpoint, opts.Tenant, expr, ts, accept)
+		tenant, checkStatus := opts.Tenant, queryHTTPError
+		if sources := federationFromContext(ctx); sources != nil {
+			var err error
+			tenant, err = sources.queryScope(tenant, opts.FederationGrants)
+			if err != nil {
+				return nil, err
+			}
+			checkStatus = federatedHTTPError
+		}
+		res, err := requestQuery(ctx, client, endpoint, tenant, expr, ts, accept)
 		if err != nil {
 			return nil, err
 		}
 		defer res.Body.Close()
-		if err := queryHTTPError(res); err != nil {
+		if err := checkStatus(res); err != nil {
 			return nil, err
 		}
 		if accept == "application/json" {
