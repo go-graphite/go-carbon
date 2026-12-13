@@ -17,15 +17,21 @@ import (
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/rules"
 
+	"github.com/go-graphite/go-carbon/internal/promruler/rulestate"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
 
 // Options configures one replica. QueryURL and WriteURL are full API endpoints.
 // Both must use the same tenant and expose acknowledged writes to instant queries.
+// An optional ReadURL is the owner tenant's full Prometheus remote-read endpoint.
 type Options struct {
 	Store                 rulestore.Store
 	Tenant                string
 	QueryURL, WriteURL    string
+	ReadURL               string
+	ForGracePeriod        time.Duration
+	ForOutageTolerance    time.Duration
+	ResendDelay           time.Duration
 	QueryResultFormat     string
 	WriteBatchSamples     int
 	WriteBatchBytes       int
@@ -42,6 +48,7 @@ type Evaluator struct {
 	loader  groupLoader
 	manager *rules.Manager
 	prom    *rules.ManagerOptions
+	state   *rulestate.Reader
 
 	reload sync.Mutex   // guards the group loader and serializes refreshes
 	mu     sync.RWMutex // guards publication and runtime API reads
@@ -58,6 +65,7 @@ type worker struct {
 	namespace string
 	aligned   bool
 	retired   bool
+	warmups   int // owned by the worker goroutine
 	cancel    context.CancelFunc
 	done      chan struct{}
 }
@@ -80,6 +88,19 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 	write, err := parseEndpoint(opts.WriteURL)
 	if err != nil {
 		return nil, fmt.Errorf("write URL: %w", err)
+	}
+	var state *rulestate.Reader
+	if opts.ForGracePeriod < 0 || opts.ForOutageTolerance < 0 || opts.ResendDelay < 0 {
+		return nil, errors.New("alert state recovery and resend durations must be nonnegative")
+	}
+	if opts.ReadURL != "" {
+		read, err := parseEndpoint(opts.ReadURL)
+		if err != nil {
+			return nil, fmt.Errorf("read URL: %w", err)
+		}
+		state = rulestate.NewReader(read.String(), opts.Tenant, opts.Timeout)
+	} else if opts.ResendDelay == 0 {
+		opts.ResendDelay = rulestate.DefaultResendDelay
 	}
 	if opts.WriteBatchSamples < 0 || opts.WriteBatchBytes < 0 {
 		return nil, errors.New("remote-write batch sample and byte limits must be nonnegative")
@@ -112,6 +133,7 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 		opts: opts, ctx: ctx, cancel: cancel, groups: make(map[string]*worker),
 		loader: groupLoader{parser: parser.NewParser(parser.Options{})},
 		now:    time.Now,
+		state:  state,
 	}
 	e.prom = &rules.ManagerOptions{
 		Context:                ctx,
@@ -121,7 +143,7 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 		QueryFunc:              queryFunc,
 		DefaultRuleQueryOffset: func() time.Duration { return opts.QueryOffset },
 		NotifyFunc:             func(context.Context, string, ...*rules.Alert) {},
-		ResendDelay:            time.Minute,
+		ResendDelay:            opts.ResendDelay,
 		GroupLoader:            &e.loader,
 		Parser:                 e.loader.parser,
 		// Isolate metric state from the host application's default registry.
@@ -261,8 +283,10 @@ func (e *Evaluator) load(config []rulestore.Group) (map[string]*worker, error) {
 	}
 	for key, group := range groups {
 		next[key].group = group
-		// R04 starts fresh on process restart. The group can still write
-		// ALERTS and ALERTS_FOR_STATE and preserve active state on refresh.
+		if e.state != nil && group.HasAlertingRules() {
+			next[key].warmups = 2
+			continue
+		}
 		for _, alert := range group.AlertingRules() {
 			alert.SetRestored(true)
 		}
@@ -320,8 +344,21 @@ func (e *Evaluator) schedule(ctx context.Context, w *worker) {
 		if latest := w.slot(e.now()); latest.After(tick) {
 			tick = latest
 		}
-		rules.DefaultEvalIterationFunc(ctx, w.group, tick)
+		e.evaluateTick(ctx, w, tick)
 		tick = tick.Add(interval)
+	}
+}
+
+// Match the upstream restore window: evaluate twice to populate alert
+// instances and recording-rule dependencies before reading persisted clocks.
+func (e *Evaluator) evaluateTick(ctx context.Context, w *worker, tick time.Time) {
+	rules.DefaultEvalIterationFunc(ctx, w.group, tick)
+	if w.warmups == 0 {
+		return
+	}
+	w.warmups--
+	if w.warmups == 0 && ctx.Err() == nil {
+		e.state.Restore(ctx, w.group, e.now(), e.opts.ForOutageTolerance, e.opts.ForGracePeriod)
 	}
 }
 
