@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -19,9 +20,17 @@ import (
 
 const Prefix = "/alertmanager"
 
+// A stored config with empty YAML selects this receiver without integrations.
+const fallbackConfig = `route:
+  receiver: empty-receiver
+receivers:
+  - name: empty-receiver
+`
+
 type Options struct {
 	Store           alertstore.Store
 	Tenants         []string
+	AllTenants      bool
 	ExternalURL     *url.URL
 	ShadowAddress   string
 	PollInterval    time.Duration
@@ -34,13 +43,21 @@ type Runtime struct {
 	opts Options
 
 	mu      sync.RWMutex
-	tenants map[string]*tenantRuntime
+	tenants map[string]*tenantSlot
 	now     func() time.Time
 }
 
+// A slot serializes initialization, config changes and checkpoint ownership
+// for one tenant. The runtime can serve other tenants while a slot is loaded.
+type tenantSlot struct {
+	mu      sync.Mutex
+	current *tenantRuntime
+}
+
 func New(opts Options) (*Runtime, error) {
-	if opts.Store.Bucket == nil || len(opts.Tenants) == 0 || opts.ExternalURL == nil {
-		return nil, errors.New("Alertmanager requires a bucket, tenant allowlist and external URL")
+	hasAllowlist := len(opts.Tenants) != 0
+	if opts.Store.Bucket == nil || opts.ExternalURL == nil || hasAllowlist == opts.AllTenants {
+		return nil, errors.New("Alertmanager requires a bucket, external URL and either a tenant allowlist or all-tenants mode")
 	}
 	if opts.PollInterval <= 0 || opts.PersistInterval <= 0 || opts.Retention <= 0 {
 		return nil, errors.New("Alertmanager runtime intervals must be positive")
@@ -55,7 +72,7 @@ func New(opts Options) (*Runtime, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	tenants := make(map[string]*tenantRuntime, len(opts.Tenants))
+	tenants := make(map[string]*tenantSlot, len(opts.Tenants))
 	for _, id := range opts.Tenants {
 		if err := alertstore.ValidateTenant(id); err != nil {
 			return nil, err
@@ -63,14 +80,20 @@ func New(opts Options) (*Runtime, error) {
 		if _, ok := tenants[id]; ok {
 			return nil, fmt.Errorf("duplicate Alertmanager tenant %q", id)
 		}
-		tenants[id] = nil
+		tenants[id] = new(tenantSlot)
 	}
 	return &Runtime{opts: opts, tenants: tenants, now: time.Now}, nil
 }
 
 func (r *Runtime) Handler(limits alertsapi.Limits) http.Handler {
 	config := alertsapi.New(r.opts.Store, limits)
-	tenantConfig := r.withAllowedTenant(func(w http.ResponseWriter, req *http.Request, _ string) {
+	tenantConfig := r.withAllowedTenant(func(w http.ResponseWriter, req *http.Request, id string) {
+		if req.Method == http.MethodPost || req.Method == http.MethodDelete {
+			// Serialize changes with creation of the fallback config marker.
+			slot := r.tenant(id)
+			slot.mu.Lock()
+			defer slot.mu.Unlock()
+		}
 		config.ServeHTTP(w, req)
 	})
 	tenantRuntime := r.withAllowedTenant(r.serveTenant)
@@ -78,6 +101,9 @@ func (r *Runtime) Handler(limits alertsapi.Limits) http.Handler {
 		switch {
 		case req.URL.Path == alertsapi.ConfigPath:
 			tenantConfig.ServeHTTP(w, req)
+		case req.URL.Path == "/ready" && r.opts.AllTenants:
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("ready"))
 		case req.URL.Path == "/ready" || req.URL.Path == Prefix || strings.HasPrefix(req.URL.Path, Prefix+"/"):
 			tenantRuntime.ServeHTTP(w, req)
 		default:
@@ -88,54 +114,84 @@ func (r *Runtime) Handler(limits alertsapi.Limits) http.Handler {
 
 func (r *Runtime) withAllowedTenant(next func(http.ResponseWriter, *http.Request, string)) http.Handler {
 	return alertsapi.WithTenant(func(w http.ResponseWriter, req *http.Request, id string) {
-		r.mu.RLock()
-		_, allowed := r.tenants[id]
-		r.mu.RUnlock()
-		if !allowed {
-			http.Error(w, "the Alertmanager is not configured", http.StatusPreconditionFailed)
-			return
+		if !r.opts.AllTenants {
+			r.mu.RLock()
+			_, allowed := r.tenants[id]
+			r.mu.RUnlock()
+			if !allowed {
+				http.Error(w, "the Alertmanager is not configured", http.StatusPreconditionFailed)
+				return
+			}
 		}
 		next(w, req, id)
 	})
 }
 
-func (r *Runtime) serveTenant(w http.ResponseWriter, req *http.Request, id string) {
+func (r *Runtime) tenant(id string) *tenantSlot {
 	r.mu.RLock()
-	t := r.tenants[id]
+	slot := r.tenants[id]
 	r.mu.RUnlock()
-	readyPath := req.URL.Path == "/ready" || req.URL.Path == Prefix+"/-/ready"
-	if t != nil {
-		t.mu.RLock()
-		defer t.mu.RUnlock()
-		if !t.closed {
-			switch {
-			case readyPath:
-				if req.Method != http.MethodGet && req.Method != http.MethodHead {
-					w.Header().Set("Allow", "GET, HEAD")
-					w.WriteHeader(http.StatusMethodNotAllowed)
-					return
-				}
-				_, _ = w.Write([]byte("OK"))
-			case req.URL.Path == Prefix ||
-				(req.Method == http.MethodGet && req.URL.Path == Prefix+"/api/v2"):
-				location := req.URL.Path + "/"
-				if req.URL.RawQuery != "" {
-					location += "?" + req.URL.RawQuery
-				}
-				http.Redirect(w, req, location, http.StatusMovedPermanently)
-			case unsupportedMethod(req):
-				http.Error(w, "route not supported by distributor", http.StatusNotFound)
-			default:
-				serveMimirAPI(t.handler, w, req)
-			}
+	if slot != nil {
+		return slot
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	slot = r.tenants[id]
+	if slot == nil {
+		slot = new(tenantSlot)
+		r.tenants[id] = slot
+	}
+	return slot
+}
+
+func (r *Runtime) tenantSlots() map[string]*tenantSlot {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return maps.Clone(r.tenants)
+}
+
+func (r *Runtime) serveTenant(w http.ResponseWriter, req *http.Request, id string) {
+	slot := r.tenant(id)
+	slot.mu.Lock()
+	if slot.current == nil && req.URL.Path != "/ready" {
+		r.report(id, "initialize", r.syncTenant(req.Context(), id, slot, true))
+	}
+	t := slot.current
+	if t == nil {
+		slot.mu.Unlock()
+		if req.URL.Path == "/ready" || req.URL.Path == Prefix+"/-/ready" {
+			http.Error(w, "Alertmanager not ready", http.StatusServiceUnavailable)
 			return
 		}
-	}
-	if readyPath {
-		http.Error(w, "Alertmanager not ready", http.StatusServiceUnavailable)
+		http.Error(w, "the Alertmanager is not configured", http.StatusPreconditionFailed)
 		return
 	}
-	http.Error(w, "the Alertmanager is not configured", http.StatusPreconditionFailed)
+	t.mu.RLock()
+	slot.mu.Unlock()
+	defer t.mu.RUnlock()
+
+	switch {
+	case req.URL.Path == "/ready" || req.URL.Path == Prefix+"/-/ready":
+		if req.Method != http.MethodGet && req.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		_, _ = w.Write([]byte("OK"))
+	case req.URL.Path == Prefix ||
+		(req.Method == http.MethodGet && req.URL.Path == Prefix+"/api/v2"):
+		location := req.URL.Path + "/"
+		if req.URL.RawQuery != "" {
+			location += "?" + req.URL.RawQuery
+		}
+		http.Redirect(w, req, location, http.StatusMovedPermanently)
+	case unsupportedMethod(req):
+		http.Error(w, "route not supported by distributor", http.StatusNotFound)
+	default:
+		if !serveUI(w, req) {
+			serveMimirAPI(t.handler, w, req)
+		}
+	}
 }
 
 // Mimir's distributor rejects unsupported methods before the stock API.
@@ -157,7 +213,7 @@ func unsupportedMethod(req *http.Request) bool {
 	}
 }
 
-// Run reconciles the allowlist and periodically writes current state. After
+// Run reconciles known tenants and periodically writes current state. After
 // cancellation, drain HTTP and wait for Run to return before calling Close.
 func (r *Runtime) Run(ctx context.Context) {
 	configs := time.NewTicker(r.opts.PollInterval)
@@ -173,69 +229,86 @@ func (r *Runtime) Run(ctx context.Context) {
 		case <-configs.C:
 			r.reconcile(ctx)
 		case <-checkpoints.C:
-			for id, t := range r.tenants {
-				if t != nil {
+			for id, slot := range r.tenantSlots() {
+				slot.mu.Lock()
+				if t := slot.current; t != nil {
 					r.report(id, "persist checkpoint", t.state.Persist(ctx, r.opts.Store))
 				}
+				slot.mu.Unlock()
 			}
 		case <-maintenance.C:
-			for id, t := range r.tenants {
-				if t != nil {
+			for id, slot := range r.tenantSlots() {
+				slot.mu.Lock()
+				if t := slot.current; t != nil {
 					_, silErr := t.state.Silences.GC()
 					_, nflErr := t.state.NotificationLog.GC()
 					r.report(id, "expire checkpoint entries", errors.Join(silErr, nflErr))
 				}
+				slot.mu.Unlock()
 			}
 		}
 	}
 }
 
 func (r *Runtime) reconcile(ctx context.Context) {
-	for id, t := range r.tenants {
+	for id, slot := range r.tenantSlots() {
 		if ctx.Err() != nil {
 			return
 		}
-		obj, err := r.opts.Store.GetConfig(ctx, id)
-		switch {
-		case errors.Is(err, alertstore.ErrNotFound):
-			if t != nil {
-				t.close()
-				r.setTenant(id, nil)
-				r.report(id, "delete checkpoint", r.opts.Store.DeleteCheckpoint(ctx, id))
-			}
-		case err != nil:
-			r.report(id, "read configuration", err)
-		case t == nil:
-			started, err := r.startTenant(ctx, id, obj)
-			if err == nil {
-				r.setTenant(id, started)
-			}
-			r.report(id, "start", err)
-		default:
-			r.report(id, "reload", r.apply(t, id, obj))
-		}
+		slot.mu.Lock()
+		r.report(id, "reconcile", r.syncTenant(ctx, id, slot, false))
+		slot.mu.Unlock()
 	}
 }
 
-func (r *Runtime) setTenant(id string, t *tenantRuntime) {
-	r.mu.Lock()
-	r.tenants[id] = t
-	r.mu.Unlock()
+// syncTenant requires the slot lock. The storage API reports an initialized
+// fallback tenant as an empty config, while dispatch sees the effective YAML.
+func (r *Runtime) syncTenant(ctx context.Context, id string, slot *tenantSlot, initialize bool) error {
+	obj, err := r.opts.Store.GetConfig(ctx, id)
+	switch {
+	case errors.Is(err, alertstore.ErrNotFound):
+		if slot.current != nil {
+			if err := r.opts.Store.DeleteCheckpoint(ctx, id); err != nil {
+				return err
+			}
+			slot.current.close()
+			slot.current = nil
+		}
+		if !initialize {
+			return nil
+		}
+		obj = alertstore.Config{Tenant: id}
+		if err := r.opts.Store.PutConfig(ctx, obj); err != nil {
+			return err
+		}
+	case err != nil:
+		return err
+	}
+
+	if obj.RawConfig == "" {
+		obj.RawConfig = fallbackConfig
+	}
+	if slot.current != nil {
+		return r.apply(slot.current, id, obj)
+	}
+	slot.current, err = r.startTenant(ctx, id, obj)
+	return err
 }
 
 // Close stops dispatch and persists the resulting state, including successful
 // last notifications and completed API writes.
 func (r *Runtime) Close(ctx context.Context) error {
 	var errs []error
-	for id, t := range r.tenants {
-		if t == nil {
-			continue
+	for id, slot := range r.tenantSlots() {
+		slot.mu.Lock()
+		if t := slot.current; t != nil {
+			t.close()
+			slot.current = nil
+			if err := t.state.Persist(ctx, r.opts.Store); err != nil {
+				errs = append(errs, fmt.Errorf("persist %q checkpoint: %w", id, err))
+			}
 		}
-		t.close()
-		r.setTenant(id, nil)
-		if err := t.state.Persist(ctx, r.opts.Store); err != nil {
-			errs = append(errs, fmt.Errorf("persist %q checkpoint: %w", id, err))
-		}
+		slot.mu.Unlock()
 	}
 	return errors.Join(errs...)
 }

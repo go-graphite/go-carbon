@@ -769,6 +769,9 @@ github.com/prometheus/alertmanager/template
 github.com/prometheus/alertmanager/timeinterval
 github.com/prometheus/alertmanager/tracing
 github.com/prometheus/alertmanager/types
+# github.com/prometheus/alertmanager-legacy-ui v0.27.0 => github.com/prometheus/alertmanager v0.27.0
+## explicit; go 1.21
+github.com/prometheus/alertmanager-legacy-ui/asset
 # github.com/prometheus/client_golang v1.25.0
 ## explicit; go 1.26.0
 github.com/prometheus/client_golang/internal/github.com/golang/gddo/httputil
@@ -848,6 +851,14 @@ github.com/sean-/seed
 # github.com/sevlyar/go-daemon v0.1.7
 ## explicit; go 1.13
 github.com/sevlyar/go-daemon
+# github.com/shurcooL/httpfs v0.0.0-20230704072500-f1e31cf0ba5c
+## explicit; go 1.19
+github.com/shurcooL/httpfs/filter
+github.com/shurcooL/httpfs/union
+github.com/shurcooL/httpfs/vfsutil
+# github.com/shurcooL/vfsgen v0.0.0-20200824052919-0d455de96546
+## explicit
+github.com/shurcooL/vfsgen
 # github.com/stretchr/testify v1.12.1
 ## explicit; go 1.17
 github.com/stretchr/testify/assert
@@ -1404,3 +1415,4 @@ sigs.k8s.io/structured-merge-diff/v6/value
 ## explicit; go 1.22
 sigs.k8s.io/yaml
 # github.com/cockroachdb/pebble => github.com/go-graphite/pebble v1.1.6-0.20261203191019-e9bad9da5536
+# github.com/prometheus/alertmanager-legacy-ui => github.com/prometheus/alertmanager v0.27.0

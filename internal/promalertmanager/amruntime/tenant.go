@@ -40,8 +40,7 @@ import (
 type tenantRuntime struct {
 	// Requests hold the read lock for their lifetime. Reload and removal
 	// drain them before changing the dispatcher or closing the provider.
-	mu     sync.RWMutex
-	closed bool
+	mu sync.RWMutex
 
 	logger        *slog.Logger
 	state         *alertsapi.RuntimeState
@@ -54,6 +53,7 @@ type tenantRuntime struct {
 	dispatcher    *dispatch.Dispatcher
 	pipeline      *runningPipeline
 	silencer      *silence.Silencer
+	alertStatus   *tenantAlertStatus
 	inhibitor     *inhibit.Inhibitor
 	inhibitorDone chan struct{}
 }
@@ -67,13 +67,14 @@ func (r *Runtime) startTenant(ctx context.Context, id string, obj alertstore.Con
 	}
 	recorder := eventrecorder.NopRecorder()
 	silencer := silence.NewSilencer(state.Silences, logger, recorder)
-	alerts, err := mem.NewAlerts(context.Background(), 30*time.Second, 0, silencer, logger, recorder, reg, featurecontrol.NoopFlags{})
+	alertStatus := &tenantAlertStatus{Silencer: silencer, alerts: make(map[model.Fingerprint]dispatchedAlertStatus)}
+	alerts, err := mem.NewAlerts(context.Background(), 30*time.Second, 0, alertStatus, logger, recorder, reg, featurecontrol.NoopFlags{})
 	if err != nil {
 		return nil, err
 	}
 	t := &tenantRuntime{
 		logger: logger, state: state, alerts: alerts, marker: marker.NewGroupMarker(), silencer: silencer,
-		pipelines: notify.NewPipelineBuilder(reg, featurecontrol.NoopFlags{}, recorder),
+		pipelines: notify.NewPipelineBuilder(reg, featurecontrol.NoopFlags{}, recorder), alertStatus: alertStatus,
 	}
 	requestDuration := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name: "alertmanager_http_request_duration_seconds",
@@ -142,7 +143,7 @@ func (r *Runtime) apply(t *tenantRuntime, id string, obj alertstore.Config) erro
 	recorder := eventrecorder.NopRecorder()
 	inhibitor := inhibit.NewInhibitor(t.alerts, cfg.InhibitRules, t.logger, recorder)
 	pipeline := &runningPipeline{Stage: t.pipelines.New(integrations, func() time.Duration { return 0 }, inhibitor,
-		t.silencer, timeinterval.NewIntervener(intervals), t.marker, t.state.NotificationLog, nil)}
+		t.silencer, timeinterval.NewIntervener(intervals), t.marker, t.state.NotificationLog, nil), alertStatus: t.alertStatus}
 	dispatcher := dispatch.NewDispatcher(t.alerts, routes, pipeline, t.marker,
 		func(d time.Duration) time.Duration { return max(d, notify.MinTimeout) },
 		30*time.Second, nil, t.logger, recorder, nil)
@@ -159,10 +160,7 @@ func (r *Runtime) apply(t *tenantRuntime, id string, obj alertstore.Config) erro
 	t.pipeline = pipeline
 	t.inhibitor = inhibitor
 	t.inhibitorDone = done
-	t.api.Update(mimirAPIConfig(cfg), func(ctx context.Context, labels model.LabelSet) {
-		inhibitor.Mutes(ctx, labels)
-		t.silencer.Mutes(ctx, labels)
-	})
+	t.api.Update(mimirAPIConfig(cfg), t.alertStatus.forAPI)
 	t.config = encoded
 	return nil
 }
@@ -219,8 +217,9 @@ func (r *Runtime) dialShadow(ctx context.Context, network, address string) (net.
 // stages. Wait for in-flight stages and refuse new ones before checkpointing.
 type runningPipeline struct {
 	notify.Stage
-	mu     sync.RWMutex
-	closed bool
+	mu          sync.RWMutex
+	closed      bool
+	alertStatus *tenantAlertStatus
 }
 
 func (p *runningPipeline) Exec(ctx context.Context, logger *slog.Logger, alerts ...*types.Alert) (context.Context, []*types.Alert, error) {
@@ -228,6 +227,9 @@ func (p *runningPipeline) Exec(ctx context.Context, logger *slog.Logger, alerts 
 	defer p.mu.RUnlock()
 	if p.closed {
 		return ctx, nil, context.Canceled
+	}
+	if m, ok := marker.FromContext(ctx); ok {
+		ctx = marker.WithContext(ctx, dispatchAlertMarker{AlertMarker: m, status: p.alertStatus})
 	}
 	return p.Stage.Exec(ctx, logger, alerts...)
 }
@@ -250,7 +252,6 @@ func (t *tenantRuntime) stopDispatch() {
 func (t *tenantRuntime) close() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.closed = true
 	t.stopDispatch()
 	t.alerts.Close()
 }

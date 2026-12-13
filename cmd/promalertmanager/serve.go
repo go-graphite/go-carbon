@@ -24,7 +24,7 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 	flags.SetOutput(stderr)
 	dir := flags.String("bucket-dir", "", "Alertmanager filesystem bucket directory")
 	listen := flags.String("listen", "127.0.0.1:8080", "loopback address and port")
-	tenants := flags.String("tenants", "", "comma-separated tenant allowlist")
+	tenants := flags.String("tenants", "", "comma-separated tenant allowlist, or * to serve any tenant")
 	external := flags.String("external-url", "", "external Alertmanager URL for notification templates")
 	shadow := flags.String("shadow-webhook-address", "", "allow webhooks to this loopback address and port")
 	poll := flags.Duration("poll-interval", time.Second, "configuration polling interval")
@@ -34,7 +34,7 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 		return err
 	}
 	if flags.NArg() != 0 || *dir == "" || *tenants == "" {
-		return errors.New("serve requires -bucket-dir DIR and -tenants ID[,ID...]")
+		return errors.New("serve requires -bucket-dir DIR and -tenants ID[,ID...] or -tenants '*'")
 	}
 	address, err := netip.ParseAddrPort(*listen)
 	if err != nil || !address.Addr().IsLoopback() {
@@ -62,8 +62,13 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 			return errors.New("-external-url must be an absolute HTTP or HTTPS URL without credentials")
 		}
 	}
+	allTenants := *tenants == "*"
+	var allowlist []string
+	if !allTenants {
+		allowlist = strings.Split(*tenants, ",")
+	}
 	runtime, err := amruntime.New(amruntime.Options{
-		Store: alertstore.Store{Bucket: bucket}, Tenants: strings.Split(*tenants, ","),
+		Store: alertstore.Store{Bucket: bucket}, Tenants: allowlist, AllTenants: allTenants,
 		ExternalURL: externalURL, ShadowAddress: *shadow,
 		PollInterval: *poll, PersistInterval: *persist, Retention: *retention,
 	})

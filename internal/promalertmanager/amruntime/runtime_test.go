@@ -30,6 +30,11 @@ receivers:
 
 func runtimeFixture(t *testing.T, shadow string) (*Runtime, alertstore.Store) {
 	t.Helper()
+	return runtimeFixtureFor(t, shadow, []string{"main", "other", "broken"})
+}
+
+func runtimeFixtureFor(t *testing.T, shadow string, allowlist []string) (*Runtime, alertstore.Store) {
+	t.Helper()
 	bucket, err := alertstore.OpenFilesystem(t.TempDir(), true)
 	if err != nil {
 		t.Fatal(err)
@@ -37,7 +42,7 @@ func runtimeFixture(t *testing.T, shadow string) (*Runtime, alertstore.Store) {
 	t.Cleanup(func() { bucket.Close() })
 	store := alertstore.Store{Bucket: bucket}
 	r, err := New(Options{
-		Store: store, Tenants: []string{"main", "other", "broken"},
+		Store: store, Tenants: allowlist, AllTenants: allowlist == nil,
 		ExternalURL:   &url.URL{Scheme: "http", Host: "127.0.0.1:8080", Path: Prefix},
 		ShadowAddress: shadow, PollInterval: time.Hour,
 		PersistInterval: time.Hour, Retention: 120 * time.Hour,
@@ -98,7 +103,7 @@ func TestTenantLifecycle(t *testing.T) {
 		expectHTTP(t, h, "excluded", "GET", apiPrefix+"/status", nil, http.StatusPreconditionFailed)
 		expectHTTP(t, h, "excluded", "POST", alertsapi.ConfigPath, map[string]string{"alertmanager_config": simpleConfig}, http.StatusPreconditionFailed)
 		expectHTTP(t, h, "main", "GET", "/ready", nil, http.StatusServiceUnavailable)
-		expectHTTP(t, h, "main", "GET", apiPrefix+"/status", nil, http.StatusPreconditionFailed)
+		expectHTTP(t, h, "main", "GET", apiPrefix+"/status", nil, http.StatusOK)
 
 		configure(t, store, "main", simpleConfig)
 		r.reconcile(t.Context())
@@ -136,9 +141,45 @@ func TestTenantLifecycle(t *testing.T) {
 		}
 		r.reconcile(t.Context())
 		expectHTTP(t, h, "main", "GET", "/ready", nil, http.StatusServiceUnavailable)
-		expectHTTP(t, h, "main", "GET", apiPrefix+"/status", nil, http.StatusPreconditionFailed)
 		if _, err := store.GetFullState(t.Context(), "main"); !errors.Is(err, alertstore.ErrNotFound) {
 			t.Fatalf("removed tenant checkpoint: %v", err)
+		}
+		expectHTTP(t, h, "main", "GET", apiPrefix+"/status", nil, http.StatusOK)
+	})
+}
+
+func TestAllTenantFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, store := runtimeFixtureFor(t, "", nil)
+		h := r.Handler(alertsapi.Limits{})
+		const id = "unlisted"
+		expectHTTP(t, h, "", "GET", "/ready", nil, http.StatusOK)
+		expectHTTP(t, h, id, "GET", alertsapi.ConfigPath, nil, http.StatusNotFound)
+		expectHTTP(t, h, id, "GET", Prefix+"/-/ready", nil, http.StatusOK)
+		if got := expectHTTP(t, h, id, "GET", apiPrefix+"/receivers", nil, http.StatusOK); got != "[{\"name\":\"empty-receiver\"}]\n" {
+			t.Fatalf("fallback receivers: %q", got)
+		}
+		if got := expectHTTP(t, h, id, "GET", alertsapi.ConfigPath, nil, http.StatusOK); got != "template_files: {}\nalertmanager_config: \"\"\n" {
+			t.Fatalf("fallback config marker: %q", got)
+		}
+		alert := map[string]any{"labels": map[string]string{"alertname": "Fallback"}}
+		expectHTTP(t, h, id, "POST", apiPrefix+"/alerts", []any{alert}, http.StatusOK)
+		if got := expectHTTP(t, h, id, "GET", apiPrefix+"/alerts", nil, http.StatusOK); !strings.Contains(got, "Fallback") || !strings.Contains(got, `"state":"unprocessed"`) {
+			t.Fatalf("fallback did not retain the unprocessed alert: %s", got)
+		}
+		if got := expectHTTP(t, h, "new-tenant", "GET", apiPrefix+"/alerts", nil, http.StatusOK); got != "[]" {
+			t.Fatalf("fallback tenant saw another tenant's alert: %s", got)
+		}
+		if got := expectHTTP(t, h, id, "GET", Prefix+"/", nil, http.StatusOK); !strings.Contains(got, `src="script.js"`) {
+			t.Fatalf("missing UI entry point: %q", got)
+		}
+		expectHTTP(t, h, id, "GET", Prefix+"/script.js", nil, http.StatusOK)
+		expectHTTP(t, h, "", "GET", Prefix+"/script.js", nil, http.StatusUnauthorized)
+		if err := r.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.GetCheckpoint(t.Context(), id); err != nil {
+			t.Fatalf("read fallback checkpoint: %v", err)
 		}
 	})
 }
@@ -161,7 +202,7 @@ func TestTenantCheckpointAndInhibition(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, store := runtimeFixture(t, "")
 		h := r.Handler(alertsapi.Limits{})
-		configure(t, store, "main", simpleConfig+`inhibit_rules:
+		configure(t, store, "main", strings.Replace(simpleConfig, "receiver: main}", "receiver: main, group_by: [alertname], group_wait: 0s}", 1)+`inhibit_rules:
   - source_matchers: ['alertname="Source"']
     target_matchers: ['alertname=~"Target.+"']
     equal: [environment]
