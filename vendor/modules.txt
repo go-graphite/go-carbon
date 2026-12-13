@@ -598,7 +598,7 @@ github.com/googleapis/gax-go/v2/iterator
 # github.com/gorilla/mux v1.8.1
 ## explicit; go 1.20
 github.com/gorilla/mux
-# github.com/grafana/pyroscope-go v1.4.3
+# github.com/grafana/pyroscope-go v1.5.0
 ## explicit; go 1.25.0
 github.com/grafana/pyroscope-go
 github.com/grafana/pyroscope-go/internal/labelset
@@ -606,7 +606,7 @@ github.com/grafana/pyroscope-go/internal/pprof
 github.com/grafana/pyroscope-go/internal/semconv
 github.com/grafana/pyroscope-go/upstream
 github.com/grafana/pyroscope-go/upstream/remote
-# github.com/grafana/pyroscope-go/godeltaprof v0.1.11
+# github.com/grafana/pyroscope-go/godeltaprof v0.1.12
 ## explicit; go 1.25.0
 github.com/grafana/pyroscope-go/godeltaprof
 github.com/grafana/pyroscope-go/godeltaprof/internal/pprof
@@ -850,7 +850,6 @@ github.com/prometheus/alertmanager/api/v2/restapi/operations/alertgroup
 github.com/prometheus/alertmanager/api/v2/restapi/operations/general
 github.com/prometheus/alertmanager/api/v2/restapi/operations/receiver
 github.com/prometheus/alertmanager/api/v2/restapi/operations/silence
-github.com/prometheus/alertmanager/api/v2/models
 github.com/prometheus/alertmanager/cluster
 github.com/prometheus/alertmanager/cluster/clusterpb
 github.com/prometheus/alertmanager/config
