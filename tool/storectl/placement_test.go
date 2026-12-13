@@ -129,6 +129,11 @@ func TestPlacementPromTenantPrefix(t *testing.T) {
 
 func placementOwner(t *testing.T, base string, names []string) string {
 	t.Helper()
+	return placementOwnerValue(t, base, names, 1)
+}
+
+func placementOwnerValue(t *testing.T, base string, names []string, value float64) string {
+	t.Helper()
 	now := time.Unix(1_740_000_060, 0)
 	source, checkpoint := filepath.Join(base, "source"), filepath.Join(base, "checkpoint")
 	store, err := chunkstore.Open(source, chunkstore.Options{ExactBlocks: true, Now: func() time.Time { return now }})
@@ -144,7 +149,7 @@ func placementOwner(t *testing.T, base string, names []string) string {
 			Metadata: chunkstore.Metadata{MetricConfig: chunkstore.MetricConfig{
 				Name: name, Retentions: []chunkstore.Retention{ret}, AggregationMethod: chunkstore.Last,
 			}},
-			Archives: []chunkstore.Archive{{Retention: ret, Points: []chunkstore.Point{{Timestamp: now.Unix() - 10, Value: 1}}}},
+			Archives: []chunkstore.Archive{{Retention: ret, Points: []chunkstore.Point{{Timestamp: now.Unix() - 10, Value: value}}}},
 		})
 		requirePlacement(t, err)
 	}

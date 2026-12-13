@@ -129,3 +129,51 @@ func readCatalog(ctx context.Context, e *v2core.Engine) (_ catalog, err error) {
 	digest, err := v2dict.BindingDigest(string(group), bindings)
 	return catalog{group, digest, names, len(parts), l0.Segments == 0}, err
 }
+
+// WriteGraphiteMove builds a new read generation without changing the existing
+// offline owner or its lock. Both Graphite views remain pinned until it returns.
+func (m *MoveOwner) WriteGraphiteMove(ctx context.Context, active, donor, dest, id string, names []MoveName) (err error) {
+	current := m.engine
+	if active != m.path {
+		current, err = v2core.OpenReadOnly(ctx, active)
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, current.Close()) }()
+	}
+	from, err := v2core.OpenReadOnly(ctx, donor)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, from.Close()) }()
+	source, err := from.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, source.Close()) }()
+	target, err := current.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, target.Close()) }()
+	ids := make(map[string]uint64, len(names))
+	for _, name := range names {
+		ids[name.Name] = name.DestinationID
+	}
+	if err := v2core.WriteMoveUnion(ctx, target, source, ids, dest, id); err != nil {
+		return err
+	}
+	built, err := v2core.OpenReadOnly(ctx, dest)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, built.Close()) }()
+	snapshot, err := built.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, snapshot.Close()) }()
+	// Prepare the Find projection before the generation is fingerprinted.
+	_, err = snapshot.FindIndex(ctx)
+	return err
+}
