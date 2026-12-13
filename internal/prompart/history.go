@@ -41,13 +41,17 @@ func OpenHistoryReader(ctx context.Context, dirs map[string]string) (*HistoryRea
 
 // HistorySource opens one startup snapshot for a mounted tenant.
 type HistorySource struct {
-	FileBucket     string
-	S3Bucket       *mimirblocks.S3Config
-	CutoverMS      *int64
-	StartupTimeout time.Duration
+	FileBucket            string
+	S3Bucket              *mimirblocks.S3Config
+	CutoverMS             *int64
+	StartupTimeout        time.Duration
+	IndexLookupCacheBytes int64
 }
 
 func (s HistorySource) open(ctx context.Context) (mount historyMount, err error) {
+	if err := mimirblocks.ValidateLookupCacheBytes(s.IndexLookupCacheBytes); err != nil {
+		return mount, err
+	}
 	if s.StartupTimeout < 0 {
 		return mount, errors.New("history startup timeout must be nonnegative")
 	}
@@ -60,6 +64,9 @@ func (s HistorySource) open(ctx context.Context) (mount historyMount, err error)
 		mount.blocks, err = mimirblocks.OpenS3Blocks(ctx, *s.S3Bucket)
 	} else {
 		mount.blocks, err = mimirblocks.OpenBlocks(ctx, s.FileBucket)
+	}
+	if err == nil {
+		mimirblocks.CacheIndexLookups(mount.blocks, s.IndexLookupCacheBytes)
 	}
 	if s.CutoverMS != nil {
 		mount.cutoverMS, mount.hasCutover = *s.CutoverMS, true

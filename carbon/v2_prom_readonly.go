@@ -47,6 +47,7 @@ type promHistoryConfig struct {
 
 type promHistoryTenantConfig struct {
 	FileBucket                  string               `toml:"file-bucket"`
+	IndexLookupCacheBytes       int64                `toml:"index-lookup-cache-bytes"`
 	S3                          *promHistoryS3Config `toml:"s3"`
 	CutoverMS                   *int64               `toml:"cutover-ms"`
 	StartupHeaderPrepareTimeout *Duration            `toml:"startup-header-prepare-timeout"`

@@ -57,6 +57,7 @@ type Block struct {
 	remoteSegments []*remoteObject
 	stones         tombstones.Reader
 	diskPages      *diskPages
+	lookups        *indexLookups
 }
 
 func openBlock(ctx context.Context, bucket *FileBucket, files blockFiles) (_ *Block, err error) {

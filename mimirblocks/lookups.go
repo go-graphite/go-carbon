@@ -89,7 +89,13 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 			err = fmt.Errorf("invalid TSDB series: %v", p)
 		}
 	}()
-	postings, err := b.matching(ctx, matchers)
+	matching := b.matching
+	series := b.index.Series
+	if b.lookups != nil {
+		matching = b.cachedMatching
+		series = b.cachedSeries
+	}
+	postings, err := matching(ctx, matchers)
 	if err != nil {
 		return err
 	}
@@ -105,7 +111,7 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 		}
 		ref := postings.At()
 		metas = metas[:0]
-		if err := b.index.Series(ctx, ref, &builder, dst); err != nil {
+		if err := series(ctx, ref, &builder, dst); err != nil {
 			return err
 		}
 		var deleted tombstones.Intervals

@@ -316,6 +316,15 @@ frontend switch, send that tenant's requests to this listener after checking
 the mounted block inventory. Select, series, label names and label values use
 the same read-only API as imported inventories.
 
+Set `[common] max-cpu` to the CPU budget for this listener. The default allows
+one Go execution thread, which can serialize concurrent Prometheus queries.
+
+For either a local or an S3 history mount, set `index-lookup-cache-bytes` on
+the tenant to reuse postings and decoded series metadata across queries. The
+budget is per tenant and defaults to zero. This cache is process-local. S3
+mounts can additionally reuse the existing verified disk headers and pages
+after a restart.
+
 ### Cut over a tenant to the native inventory
 
 Configure `cutover-ms` as a signed Unix timestamp in milliseconds on the
