@@ -66,6 +66,7 @@ type options struct {
 	confirmRetries     int
 	confirmDelay       time.Duration
 	confirmTimeout     time.Duration
+	confirmSettle      time.Duration
 	cachePause         float64
 	cacheResume        float64
 	checkpoint         string
@@ -157,6 +158,7 @@ func parseFlags(args []string) (*options, error) {
 	fs.IntVar(&o.confirmRetries, "confirm-retries", 20, "retries of unconfirmed batches before failing; each retry backs off and halves the shared write rate")
 	fs.DurationVar(&o.confirmDelay, "confirm-delay", time.Second, "initial wait before reading back writes, doubled on missing points up to -max-backoff")
 	fs.DurationVar(&o.confirmTimeout, "confirm-timeout", 10*time.Minute, "maximum time per batch for writing, reading back and retrying")
+	fs.DurationVar(&o.confirmSettle, "confirm-settle", 0, "wait this long before checking unconfirmed writes and again after one resend of missing values (requires -checkpoint and -confirm-retries=0)")
 	fs.Float64Var(&o.cachePause, "cache-pause", 0.5, "pause writes while the local cache is above this fraction of max-size (needs -heartbeat-file; 0 disables)")
 	fs.Float64Var(&o.cacheResume, "cache-resume", 0, "resume below this fraction (default 80% of -cache-pause)")
 	fs.StringVar(&o.checkpoint, "checkpoint", "", "checkpoint file; a restarted run with the same window skips finished metrics")
@@ -187,6 +189,8 @@ func parseFlags(args []string) (*options, error) {
 		return nil, errors.New("-confirm-timeout must be positive")
 	case o.confirmRetries < 0 || o.confirmDelay <= 0 || o.maxBack < o.confirmDelay:
 		return nil, errors.New("-confirm-retries must be nonnegative and 0 < -confirm-delay <= -max-backoff")
+	case o.confirmSettle < 0 || (o.confirmSettle > 0 && (o.dryRun || o.checkpoint == "" || o.confirmRetries != 0)):
+		return nil, errors.New("-confirm-settle requires a replay checkpoint and -confirm-retries=0")
 	case o.maxWritePoints < 0:
 		return nil, errors.New("-max-write-points must be nonnegative")
 	case o.cachePause < 0 || o.cachePause > 1 || o.cacheResume < 0 || o.cacheResume > 1:
@@ -395,13 +399,16 @@ func (e *engine) report(from, until int64, began time.Time, err error) report {
 		w := &e.out.stats
 		r.Write = map[string]int64{
 			"points_attempted":               w.attempted.Load(),
-			"points_unconfirmed":             s.submitted.Load() - s.confirmed.Load(),
+			"points_unconfirmed":             s.unconfirmedPoints(),
 			"unconfirmed_point_observations": s.unconfirmedObservations.Load(),
 			"resent_batches":                 s.resentBatches.Load(), "points_resent": s.resentPoints.Load(),
-			"confirmation_failures": s.confirmationFailures.Load(),
-			"points_sent":           s.confirmed.Load(), "points_written_socket": w.points.Load(), "bytes": w.bytes.Load(), "flushes": w.flushes.Load(),
+			"points_resent_after_settle":    s.resentAfterSettle.Load(),
+			"points_confirmed_after_resend": s.confirmedAfterResend.Load(),
+			"confirmation_failures":         s.confirmationFailures.Load(),
+			"points_sent":                   s.confirmed.Load(), "points_written_socket": w.points.Load(), "bytes": w.bytes.Load(), "flushes": w.flushes.Load(),
 			"reconnects": w.reconnects.Load(), "cache_pauses": w.pauses.Load(),
 			"paused_seconds": int64(time.Duration(w.pausedNanos.Load()).Seconds()),
+			"absent_names":   s.absentNames.Load(), "absent_name_points": s.absentPoints.Load(),
 		}
 	}
 	if err != nil {
@@ -434,6 +441,7 @@ func run(ctx context.Context, o *options, now time.Time) (report, error) {
 			batch: o.batch, workers: o.workers, replicaRingSize: o.replicaRingSize, dryRun: o.dryRun, printGaps: o.printGaps,
 			checkpoint: o.checkpoint, progress: o.progress,
 			confirmRetries: o.confirmRetries, confirmDelay: o.confirmDelay, maxBackoff: o.maxBack, confirmTimeout: o.confirmTimeout,
+			confirmSettle: o.confirmSettle,
 		},
 		local: newClient(strings.TrimRight(o.local, "/"), o, localLim),
 	}
