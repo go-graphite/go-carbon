@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/promalertmanager/alertstore"
+	"github.com/go-graphite/go-carbon/internal/promalertmanager/amruntime"
 	"github.com/go-graphite/go-carbon/internal/s3store"
 )
 
@@ -27,7 +28,7 @@ func (s *s3Options) bind(flags *flag.FlagSet) {
 	flags.BoolVar(&s.pathStyle, "s3-path-style", false, "use path-style S3 addressing")
 }
 
-func (s s3Options) open(ctx context.Context, timeout time.Duration) (*alertstore.S3, error) {
+func (s s3Options) open(ctx context.Context, timeout time.Duration, operator *amruntime.OperatorOptions) (*alertstore.S3, error) {
 	region := cmp.Or(s.region, os.Getenv("AWS_REGION"), os.Getenv("AWS_DEFAULT_REGION"))
 	if region == "" {
 		return nil, errors.New("-bucket requires -s3-region, AWS_REGION or AWS_DEFAULT_REGION")
@@ -48,5 +49,9 @@ func (s s3Options) open(ctx context.Context, timeout time.Duration) (*alertstore
 	if err != nil {
 		return nil, fmt.Errorf("configure Alertmanager S3 client: %w", err)
 	}
-	return alertstore.OpenS3(client, s.bucket, s.prefix, timeout)
+	bucket, err := alertstore.OpenS3(client, s.bucket, s.prefix, timeout)
+	if err == nil && operator != nil {
+		operator.ListTenants = s3OperatorTenants(client, s.bucket, s.prefix)
+	}
+	return bucket, err
 }

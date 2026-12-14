@@ -35,6 +35,7 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 	skew := flags.Duration("ownership-skew-margin", 2*time.Second, "minimum wait after another owner's expiry")
 	bucketTimeout := flags.Duration("bucket-timeout", 2*time.Second, "timeout per ownership bucket operation")
 	peers := flags.String("peers", "", "comma-separated internal Alertmanager peer URL origins")
+	operatorListen := flags.String("operator-listen", "", "separate loopback address and port for gateway-authorized operator reads")
 	peerListen := flags.String("peer-listen", "", "separate loopback address and port for authenticated replication")
 	peerSecret := flags.String("peer-secret-file", "", "file containing the shared peer HMAC key")
 	var s3 s3Options
@@ -61,6 +62,13 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 	address, err := netip.ParseAddrPort(*listen)
 	if err != nil || !address.Addr().IsLoopback() {
 		return fmt.Errorf("-listen must be a loopback IP address and port, got %q", *listen)
+	}
+	var operatorAddress netip.AddrPort
+	if *operatorListen != "" {
+		operatorAddress, err = netip.ParseAddrPort(*operatorListen)
+		if err != nil || !operatorAddress.Addr().IsLoopback() {
+			return errors.New("-operator-listen must be a loopback IP address and port")
+		}
 	}
 	var peerOptions *amruntime.PeerOptions
 	var peerListener net.Listener
@@ -89,8 +97,16 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 		return errors.New("-peer-listen and -peer-secret-file require -peers")
 	}
 	var bucket alertstore.Bucket
+	var operatorOptions *amruntime.OperatorOptions
+	if operatorAddress.IsValid() {
+		operatorOptions = &amruntime.OperatorOptions{}
+	}
 	if s3.bucket != "" {
-		bucket, err = s3.open(ctx, *bucketTimeout)
+		var listAll *amruntime.OperatorOptions
+		if *tenants == "*" {
+			listAll = operatorOptions
+		}
+		bucket, err = s3.open(ctx, *bucketTimeout, listAll)
 		if err != nil {
 			return err
 		}
@@ -104,12 +120,28 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 		}
 		defer filesystem.Close()
 		bucket = filesystem
+		if operatorOptions != nil && *tenants == "*" {
+			root, err := os.OpenRoot(*dir)
+			if err != nil {
+				return err
+			}
+			defer root.Close()
+			operatorOptions.ListTenants = filesystemOperatorTenants(root)
+		}
 	}
 	listener, err := net.Listen("tcp", address.String())
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
+	var operatorListener net.Listener
+	if operatorAddress.IsValid() {
+		operatorListener, err = net.Listen("tcp", operatorAddress.String())
+		if err != nil {
+			return fmt.Errorf("listen for Alertmanager operators: %w", err)
+		}
+		defer operatorListener.Close()
+	}
 
 	externalURL := &url.URL{Scheme: "http", Host: listener.Addr().String(), Path: amruntime.Prefix}
 	if *external != "" {
@@ -128,6 +160,7 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 		Store: alertstore.Store{Bucket: bucket}, Tenants: allowlist, AllTenants: allTenants,
 		ExternalURL: externalURL, ShadowAddress: *shadow,
 		PollInterval: *poll, PersistInterval: *persist, Retention: *retention, Ownership: ownership, Peers: peerOptions,
+		Operator: operatorOptions,
 	})
 	if err != nil {
 		return err
@@ -144,7 +177,7 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 		runtime.Run(runCtx)
 	}()
 	fmt.Fprintln(out, "Listening on", listener.Addr())
-	serverDone := make(chan error, 2)
+	serverDone := make(chan error, 3)
 	go func() { serverDone <- server.Serve(listener) }()
 	var internal *http.Server
 	if peerListener != nil {
@@ -157,6 +190,17 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 		go func() { serverDone <- internal.Serve(peerListener) }()
 	}
 
+	var operator *http.Server
+	if operatorListener != nil {
+		operator = &http.Server{
+			Handler: runtime.OperatorHandler(), ReadTimeout: 5 * time.Second,
+			ReadHeaderTimeout: time.Second, WriteTimeout: 10 * time.Second,
+			IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10,
+		}
+		fmt.Fprintln(out, "Operator listener on", operatorListener.Addr())
+		go func() { serverDone <- operator.Serve(operatorListener) }()
+	}
+
 	var serveErr error
 	select {
 	case serveErr = <-serverDone:
@@ -165,8 +209,10 @@ func runServe(ctx context.Context, args []string, out, stderr io.Writer) error {
 	stopRuntime()
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	shutdownErr := shutdownAlertmanagerServer(shutdown, server)
-	if internal != nil {
-		shutdownErr = errors.Join(shutdownErr, shutdownAlertmanagerServer(shutdown, internal))
+	for _, extra := range []*http.Server{internal, operator} {
+		if extra != nil {
+			shutdownErr = errors.Join(shutdownErr, shutdownAlertmanagerServer(shutdown, extra))
+		}
 	}
 	cancel()
 	<-runtimeDone

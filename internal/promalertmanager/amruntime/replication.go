@@ -49,11 +49,12 @@ type replication struct {
 }
 
 type replicationPeer struct {
-	url     string
-	queue   chan replicaEvent
-	dropped prometheus.Counter
-	failed  prometheus.Counter
-	resync  atomic.Bool
+	url         string
+	queue       chan replicaEvent
+	dropped     prometheus.Counter
+	failed      prometheus.Counter
+	resync      atomic.Bool
+	operatorAck *atomic.Int64
 }
 
 type replicaEvent struct {
@@ -321,6 +322,9 @@ func (r *replication) send(ctx context.Context, peer *replicationPeer, body []by
 		return 0, err
 	}
 	defer resp.Body.Close()
+	if peer.operatorAck != nil && resp.StatusCode == http.StatusNoContent {
+		peer.operatorAck.Store(time.Now().UnixNano())
+	}
 	return resp.StatusCode, nil
 }
 
