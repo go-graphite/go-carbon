@@ -2,7 +2,7 @@ package mimirblocks
 
 import (
 	"context"
-
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +13,6 @@ import (
 	"github.com/go-graphite/go-carbon/internal/testutil/s3fixture"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
-
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
@@ -150,6 +149,33 @@ func TestSparseMatcherCandidates(t *testing.T) {
 	if err != nil || len(refs) != 2*postingStride+4 {
 		t.Fatalf("expected metric postings before the suffix recheck, got %d references, %v", len(refs), err)
 	}
+	// A sparse candidate lookup must cache only the verified results,
+	// even when most of the seed is rejected by a deferred matcher.
+	filtered := &Block{index: sparse}
+	CacheIndexLookups([]*Block{filtered}, 1<<20)
+	stop := errors.New("stop visit")
+	err = filtered.Visit(t.Context(), ms, false, func(labels.Labels, []chunks.Meta, tombstones.Intervals) error {
+		return stop
+	})
+	if !errors.Is(err, stop) || len(filtered.lookups.postings.entries) != 0 {
+		t.Fatalf("interrupted visit: err=%v, cached postings=%d", err, len(filtered.lookups.postings.entries))
+	}
+	want := read(oracle, ms)
+	for range 2 {
+		if got := read(filtered, ms); !slices.Equal(got, want) {
+			t.Fatalf("filtered cache visit: got %v, want %v", got, want)
+		}
+	}
+	postings, pending, err := filtered.visitPostings(t.Context(), ms)
+	if err != nil || pending.block != nil {
+		t.Fatalf("filtered postings cache miss: pending=%v, err=%v", pending.block != nil, err)
+	}
+	saved, err := index.ExpandPostings(postings)
+	if err != nil || len(saved) != len(want) || len(filtered.lookups.series.entries) != len(want) {
+		t.Fatalf("retained %d references and %d label sets, want %d, err=%v",
+			len(saved), len(filtered.lookups.series.entries), len(want), err)
+	}
+
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := sparse.candidatePostings(cancelled, ms); err == nil {
