@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/promalertmanager/alertsapi"
@@ -39,6 +40,7 @@ type Options struct {
 	Logger          *slog.Logger
 	Ownership       *OwnershipOptions
 	Peers           *PeerOptions
+	Operator        *OperatorOptions
 }
 
 type Runtime struct {
@@ -52,6 +54,7 @@ type Runtime struct {
 	ownerID string
 
 	replication *replication
+	operator    *operatorState
 }
 
 // A slot serializes initialization, config changes and checkpoint ownership
@@ -97,6 +100,12 @@ func New(opts Options) (*Runtime, error) {
 		tenants[id] = new(tenantSlot)
 	}
 	r := &Runtime{opts: opts, tenants: tenants, now: time.Now}
+	if opts.Operator != nil {
+		if opts.AllTenants && opts.Operator.ListTenants == nil {
+			return nil, errors.New("Alertmanager operator view requires an inventory in all-tenants mode")
+		}
+		r.operator = &operatorState{listTenants: opts.Operator.ListTenants, started: r.now()}
+	}
 	if opts.Ownership != nil {
 		if err := r.enableOwnership(); err != nil {
 			return nil, err
@@ -111,6 +120,11 @@ func New(opts Options) (*Runtime, error) {
 			return nil, err
 		}
 		r.replication = replication
+		if r.operator != nil {
+			for _, peer := range replication.peers {
+				peer.operatorAck = new(atomic.Int64)
+			}
+		}
 		r.replication.start()
 	}
 	return r, nil
@@ -274,6 +288,9 @@ func unsupportedMethod(req *http.Request) bool {
 // Run reconciles known tenants and periodically writes current state. After
 // cancellation, drain HTTP and wait for Run to return before calling Close.
 func (r *Runtime) Run(ctx context.Context) {
+	if r.operator != nil {
+		defer r.operator.phase.Store(operatorStopping)
+	}
 	poll := r.opts.PollInterval
 	if r.opts.Ownership != nil {
 		poll = min(poll, r.opts.Ownership.TTL/6)
@@ -318,19 +335,26 @@ func (r *Runtime) Run(ctx context.Context) {
 }
 
 func (r *Runtime) reconcile(ctx context.Context) {
+	healthy := true
 	for id, slot := range r.tenantSlots() {
 		if ctx.Err() != nil {
 			return
 		}
 		slot.mu.Lock()
+		var err error
 		if r.opts.Ownership == nil {
-			r.report(id, "reconcile", r.syncTenant(ctx, id, slot, false))
+			err = r.syncTenant(ctx, id, slot, false)
 		} else if ctx.Err() == nil {
 			// Finish the bounded bucket operation before Close flushes and
 			// releases ownership. Shutdown must not look like a bucket failure.
-			r.report(id, "reconcile", r.syncOwnedTenant(context.WithoutCancel(ctx), id, slot, false))
+			err = r.syncOwnedTenant(context.WithoutCancel(ctx), id, slot, false)
 		}
+		r.report(id, "reconcile", err)
+		healthy = healthy && err == nil
 		slot.mu.Unlock()
+	}
+	if r.operator != nil && ctx.Err() == nil {
+		r.operator.reconciled(healthy, r.now())
 	}
 }
 
