@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -33,6 +34,8 @@ type PrometheusConfig struct {
 	OutOfOrderWindow time.Duration
 	Reader           prompart.ReaderOptions
 	MaxExemplars     int
+	Archive          *PrometheusArchivePolicy
+	Cutover          map[string]int64 // Lower inclusive write bound for mounted tenants.
 }
 
 type promRequest struct {
@@ -68,6 +71,8 @@ type PrometheusStore struct {
 	journal     string
 	parts       string
 	checkpoints string
+	archive     promArchive
+	cutover     map[string]int64
 	encoder     promJournalEncoder
 	writer      inputlog.RequestGroupWriter
 	writes      chan promWrite
@@ -98,6 +103,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if !filepath.IsAbs(cfg.Path) || cfg.OutOfOrderWindow < 0 || cfg.SealInterval < 0 || cfg.SealMaxRows < 0 || cfg.MaxExemplars < 0 {
 		return nil, errors.New("invalid writable Prometheus owner configuration")
 	}
+	if cfg.Archive != nil && (cfg.Archive.Interval <= 0 || cfg.Archive.MinAge < 0) || len(cfg.Cutover) != 0 && cfg.Archive == nil {
+		return nil, errors.New("invalid writable Prometheus archive policy")
+	}
 	if err := cfg.Reader.Validate(); err != nil {
 		return nil, err
 	}
@@ -112,6 +120,8 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		reader: prompart.NewFloatReader(cfg.Reader), indexed: cfg.Reader.BlocksCacheBytes > 0 || cfg.Reader.PostingsCacheBytes > 0,
 		root: lock, journal: filepath.Join(cfg.Path, "prometheus", "input-log"), parts: filepath.Join(cfg.Path, "prometheus", "parts"),
 		checkpoints: filepath.Join(cfg.Path, "prometheus", "checkpoints"),
+		archive:     promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
+		cutover:     maps.Clone(cfg.Cutover),
 		latest:      promLatest{tokens: make(map[string]uint64), points: make(map[string]points.Point)},
 		tenantMax:   make(map[string]int64),
 		aux:         promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: cfg.MaxExemplars},
@@ -146,6 +156,16 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 	}
+	if cfg.Archive != nil {
+		policy := *cfg.Archive
+		p.archive.policy = &policy
+		if err := os.MkdirAll(p.archive.dir, 0700); err != nil {
+			return nil, err
+		}
+		if err := syncPrometheusDir(p.archive.dir); err != nil {
+			return nil, err
+		}
+	}
 	p.id, err = openPrometheusID(filepath.Join(cfg.Path, "prometheus"))
 	if err != nil {
 		return nil, err
@@ -161,6 +181,11 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	}
 	if err := p.recover(ctx); err != nil {
 		return nil, err
+	}
+	for tenant, cutover := range p.cutover {
+		if p.reader.HasSamplesBefore(tenant, cutover) {
+			return nil, fmt.Errorf("Prometheus cutover %d masks acknowledged samples for tenant %q", cutover, tenant)
+		}
 	}
 	go p.run()
 	return p, nil
@@ -269,9 +294,19 @@ func (p *PrometheusStore) run() {
 	defer close(p.done)
 	t := time.NewTicker(p.interval)
 	defer t.Stop()
+	var archiveTicks <-chan time.Time
+	if p.archive.policy != nil {
+		archive := time.NewTicker(p.archive.policy.Interval)
+		defer archive.Stop()
+		archiveTicks = archive.C
+	}
 	for {
 		select {
 		case <-p.stop:
+			if p.archive.pending != nil {
+				p.archive.cancel()
+				p.finishArchive(<-p.archive.pending)
+			}
 			if p.sealing != nil {
 				p.finishSeal(<-p.sealing)
 			}
@@ -280,6 +315,10 @@ func (p *PrometheusStore) run() {
 				p.finishSeal(<-p.sealing)
 			}
 			return
+		case result := <-p.archive.pending:
+			p.finishArchive(result)
+		case now := <-archiveTicks:
+			p.startArchive(now)
 		case result := <-p.sealing:
 			p.finishSeal(result)
 		case <-t.C:
@@ -370,7 +409,7 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 }
 
 func (p *PrometheusStore) publishHead(batches map[string][]prom.WriteSeries) error {
-	view, count, err := prompart.PrepareFloatHead(batches)
+	view, count, err := p.preparePrometheusHead(batches)
 	if err != nil {
 		return err
 	}
@@ -402,7 +441,7 @@ func (p *PrometheusStore) startSeal() {
 	p.sealing = make(chan promSealResult, 1)
 	go func(done chan<- promSealResult) {
 		ctx := context.Background()
-		head, _, err := prompart.PrepareFloatHead(pending)
+		head, _, err := p.preparePrometheusHead(pending)
 		result := promSealResult{last: last, err: err}
 		if result.err == nil {
 			result.seal, result.err = prompart.PublishFloatSeal(ctx,
@@ -422,6 +461,10 @@ func (p *PrometheusStore) finishSeal(result promSealResult) {
 		return
 	}
 	p.reader.InstallFloatSeal(result.seal, p.pendingBlocks)
+	if p.archive.policy != nil {
+		file := promRecoveryFile{path: filepath.Join(p.parts, promSequence("seal", result.last)), sequence: result.last}
+		p.archive.recent = append(p.archive.recent, promArchiveInput{file, p.sealed + 1, result.seal})
+	}
 	p.sealed = result.last
 	p.checkpointChain = result.checkpoint
 }

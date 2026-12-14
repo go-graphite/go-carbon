@@ -135,7 +135,7 @@ func parsePartDescriptor(b []byte) (partDescriptor, error) {
 
 func (d partDescriptor) validSource() bool {
 	s := d.Source
-	if s.Stream == floatIntakeStream {
+	if s.Stream == floatIntakeStream || s.Stream == floatArchiveStream {
 		return d.Version == compactSourceVersion && s.Incarnation != (v2part.PartID{}) &&
 			s.MinOrder != 0 && s.MinOrder <= s.MaxOrder && s.Seq == s.MaxOrder
 	}

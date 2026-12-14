@@ -43,6 +43,9 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := p.recoverArchives(ctx, generations); err != nil {
+		return err
+	}
 	scanTime := time.Since(start)
 	checkpointStart := time.Now()
 	covered, seals, checkpointErr := p.openCheckpoints(ctx, generations, journal)
@@ -61,18 +64,20 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 		rebuild = make([]prompart.FloatSeal, len(generations))
 		var first uint64 = 1
 		for i, file := range generations {
-			view, err := prompart.OpenFloatSeal(ctx, file.path, p.id, first, file.sequence, p.indexed)
+			view, err := p.openRecoverySeal(ctx, file, first, false)
 			if err != nil {
 				return fmt.Errorf("recover Prometheus seal %d: %w", file.sequence, err)
 			}
 			rebuild[i] = view
-			p.reader.InstallFloatSeal(view, 0)
+			p.installRecoveredSeal(file, first, view)
 			p.sealed = file.sequence
 			first = p.sealed + 1
 		}
 	} else {
-		for _, seal := range seals {
-			p.reader.InstallFloatSeal(seal, 0)
+		first := uint64(1)
+		for i, file := range generations {
+			p.installRecoveredSeal(file, first, seals[i])
+			first = file.sequence + 1
 		}
 		if len(generations) != 0 {
 			p.sealed = generations[len(generations)-1].sequence
@@ -84,6 +89,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	replayStart := time.Now()
 	err = p.replayJournal(ctx, journal[covered:], generations, rebuild)
 	if err == nil {
+		p.pruneRecoveredArchives(generations)
 		logger.Info("recovered Prometheus owner",
 			zap.Uint64("sealed_frontier", frontier), zap.Uint64("sequence", p.sequence),
 			zap.Int("checkpoint_groups", covered), zap.Int("replayed_groups", len(journal)-covered),
@@ -93,25 +99,32 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	return err
 }
 
-func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, journal []promRecoveryFile) (int, []prompart.FloatSeal, error) {
+func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, journal []promRecoveryFile) (_ int, _ []prompart.FloatSeal, err error) {
 	var covered int
 	var auxiliary promCheckpointAuxReplay
 	defer auxiliary.close()
 	var first uint64 = 1
 	seals := make([]prompart.FloatSeal, 0, len(generations))
+	defer func() {
+		if err != nil {
+			for _, seal := range seals {
+				err = errors.Join(err, seal.Close())
+			}
+		}
+	}()
 	for _, file := range generations {
 		if err := ctx.Err(); err != nil {
 			return 0, nil, err
 		}
-		view, err := prompart.OpenCheckpointFloatSeal(ctx, file.path, p.checkpointDir(file.sequence), p.id, first, file.sequence, p.indexed)
-		if err != nil {
-			return 0, nil, err
-		}
-		groups, err := p.restoreCheckpoint(ctx, view, first, file.sequence, journal[covered:], &auxiliary)
+		view, err := p.openRecoverySeal(ctx, file, first, true)
 		if err != nil {
 			return 0, nil, err
 		}
 		seals = append(seals, view)
+		groups, err := p.restoreCheckpoint(ctx, view, first, file.sequence, journal[covered:], &auxiliary)
+		if err != nil {
+			return 0, nil, err
+		}
 		covered += groups
 		first = file.sequence + 1
 	}

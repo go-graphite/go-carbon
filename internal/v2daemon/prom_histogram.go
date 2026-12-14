@@ -52,14 +52,14 @@ func (p *PrometheusStore) admitTyped(
 			latest, lastHistogram, found = points.Point{Timestamp: s.Timestamp, Value: s.Value}, h, true
 		default:
 			if p.window == 0 || s.Timestamp < cutoff || found && s.Timestamp == latest.Timestamp ||
-				promHasTimestamp(times, s.Timestamp) {
+				p.archive.policy == nil && promHasTimestamp(times, s.Timestamp) {
 				continue
 			}
-			exists, err := p.prometheusHasTimestamp(tenant, series.Name, s.Timestamp)
+			keep, err := p.keepPrometheusLateSample(tenant, series.Name, s)
 			if err != nil {
 				return out, 0, rejected, err
 			}
-			if exists {
+			if !keep {
 				continue
 			}
 			if !found || s.Timestamp > latest.Timestamp {

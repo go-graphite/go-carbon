@@ -29,6 +29,7 @@ type Reader struct {
 	mu                   sync.RWMutex // Each request pins the snapshot until it finishes.
 	blocks               []sealedBlock
 	floatSealed          int // Prefix of committed blocks in a writable reader.
+	floatArchived        int // Archived prefix of the committed blocks.
 	caches               *readCaches
 	indexCache           localIndexCache
 	workers              selectWorkers

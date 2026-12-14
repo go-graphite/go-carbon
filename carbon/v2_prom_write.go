@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2daemon"
@@ -17,6 +21,8 @@ import (
 type promWriteConfig struct {
 	promreceiver.Options
 	OutOfOrderWindow *Duration `toml:"out-of-order-time-window,omitempty"`
+	ArchiveInterval  *Duration `toml:"archive-interval,omitempty"`
+	ArchiveMinAge    *Duration `toml:"archive-min-age,omitempty"`
 }
 
 // PrometheusWritable reports whether this daemon owns the remote-write intake and store.
@@ -37,9 +43,27 @@ func validateV2PromWritable(cfg *Config) error {
 		p.OutOfOrderWindow != nil && p.OutOfOrderWindow.Value() < 0 {
 		return errors.New("invalid writable Prometheus seal or out-of-order setting")
 	}
-	if v.PromReadOnly || v.PromPartsPath != "" || v.PromPartsS3 != nil || v.PromHistory != nil ||
+	if v.PromReadOnly || v.PromPartsPath != "" || v.PromPartsS3 != nil ||
 		v.GraphiteRead || v.MirrorWrites == "shadow" {
 		return errors.New("writable Prometheus requires a dedicated native owner")
+	}
+	if p.ArchiveInterval != nil && p.ArchiveInterval.Value() <= 0 ||
+		p.ArchiveMinAge != nil && (p.ArchiveInterval == nil || p.ArchiveMinAge.Value() < 0) {
+		return errors.New("invalid writable Prometheus archive setting")
+	}
+	if v.PromHistory != nil {
+		if p.ArchiveInterval == nil {
+			return errors.New("writable Prometheus history requires an archive policy")
+		}
+		for _, tenant := range slices.Sorted(maps.Keys(v.PromHistory.Tenants)) {
+			mount := v.PromHistory.Tenants[tenant]
+			if strings.TrimSpace(tenant) == "" || !utf8.ValidString(tenant) || mount.CutoverMS == nil {
+				return fmt.Errorf("writable Prometheus history tenant %q requires a valid tenant and cutover-ms", tenant)
+			}
+			if err := mount.validate(); err != nil {
+				return fmt.Errorf("v2.prom-history tenant %q: %w", tenant, err)
+			}
+		}
 	}
 	if v.PromMmapIndexDir != "" || v.PromUseImportedIndexes || v.PromIndexReceiptDir != "" || v.PromSparseIndexMinAge != nil {
 		return errors.New("imported index settings require a sealed Prometheus inventory")
@@ -76,12 +100,29 @@ func (app *App) startV2PromWritable() error {
 		cfg.OutOfOrderWindow = options.OutOfOrderWindow.Value()
 	}
 	cfg.MaxExemplars = options.MaxExemplars
-	owner, err := v2daemon.OpenPrometheusStore(context.Background(), cfg)
+	if options.ArchiveInterval != nil {
+		cfg.Archive = &v2daemon.PrometheusArchivePolicy{Interval: options.ArchiveInterval.Value(), MinAge: 2 * time.Hour}
+		if options.ArchiveMinAge != nil {
+			cfg.Archive.MinAge = options.ArchiveMinAge.Value()
+		}
+	}
+	if v.PromHistory != nil {
+		cfg.Cutover = make(map[string]int64, len(v.PromHistory.Tenants))
+		for tenant, mount := range v.PromHistory.Tenants {
+			cfg.Cutover[tenant] = *mount.CutoverMS
+		}
+	}
+	ctx := context.Background()
+	owner, err := v2daemon.OpenPrometheusStore(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	app.promWriteOwner = owner
-	if err := app.startPromCarbonserver(owner.Reader(), nil, policy); err != nil {
+	history, err := v.openPromHistory(ctx)
+	if err != nil {
+		return err
+	}
+	if err := app.startPromCarbonserver(owner.Reader(), history, policy); err != nil {
 		return err
 	}
 	app.promWriteReceiver, err = promreceiver.New(options.Options, owner)
