@@ -141,3 +141,14 @@ func readReadyObservationJSON(path string, value any) error {
 	defer f.Close()
 	return json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(value)
 }
+
+// A READY report includes the full list of sample failures and can exceed the
+// small observation limit used for journal headers and progress snapshots.
+func readReadyReportJSON(path string, value *readyReport) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return json.NewDecoder(f).Decode(value)
+}

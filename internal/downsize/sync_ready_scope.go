@@ -94,7 +94,7 @@ func (c *syncCommand) selectReadyScope() (bool, error) {
 		return false, err
 	}
 	priorReport := readyReport{}
-	if err := readReadyObservationJSON(filepath.Join(parent, "ready.json"), &priorReport); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := readReadyReportJSON(filepath.Join(parent, "ready.json"), &priorReport); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
 	terminal := priorReport.Verdict == "READY" || priorReport.Verdict == "READY_EXCEPT"

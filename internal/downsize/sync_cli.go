@@ -39,6 +39,7 @@ type effectiveSyncPolicy struct {
 }
 
 type syncCommand struct {
+	closeout       syncCloseoutOptions
 	health         targetHealthOptions
 	freshReason    string
 	ready          syncReadyOptions
@@ -75,6 +76,7 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	flags.Float64Var(&c.cacheGuard, "cache-threshold", 0.75, "slow the copy while any source or target write cache is at least this full (0..1), and pause it at 95%; 0 disables")
 	flags.StringVar(&c.freshReason, "allow-fresh-start", "", "reason for a new child state directory when --state already contains work; preserves prior state")
 	resume := flags.String("resume", "", "resume from the saved configuration in this state directory; only operational scheduling, timeout, streams, rate, cache-threshold and READY inputs may override it")
+	c.closeout.register(flags)
 	flags.StringVar(&c.jwtSecret, "jwt-secret", "", "buckyd JWT signing secret file; tokens refresh automatically before expiry (default: [buckyd] auth-jwt-secret-file from --config, else "+hostJWTSecretPath+")")
 	flags.StringVar(&c.goCarbonConfig, "config", "", "local go-carbon config read for the default --jwt-secret (default: the -config of the running go-carbon, else "+defaultGoCarbonConfig+")")
 	flags.BoolVar(&c.sync.retryQuarantine, "retry-quarantine", false, "reverify allowlisted windows-only verify quarantines in a fresh named proof; retain original entries and unresolved exclusions")
@@ -120,6 +122,9 @@ func parseSyncCommand(args []string) (syncCommand, error) {
 	}
 	c.explicit = map[string]bool{}
 	flags.Visit(func(f *flag.Flag) { c.explicit[f.Name] = true })
+	if err := c.closeout.validate(c.explicit, *resume, c.copy.streams); err != nil {
+		return c, err
+	}
 	if err := c.restoreConfig(flags, *resume); err != nil {
 		return c, err
 	}
@@ -318,6 +323,9 @@ func SyncMain(ctx context.Context, args []string) error {
 		ctx, cancel = context.WithTimeout(ctx, c.timeout)
 		defer cancel()
 	}
+	if c.closeout.enabled {
+		return c.runFrozenDonorCloseout(ctx)
+	}
 	if c.explicit["sample-every"] && (len(c.sync.windows) == 0 || !c.sync.fullHistory) {
 		event("inactive_flag", map[string]any{"level": "warn", "flag": "--sample-every", "reason": "active only with --window --full-history; every name is verified in the selected scope"})
 	}
@@ -480,7 +488,7 @@ func SyncMain(ctx context.Context, args []string) error {
 	terminal := err == nil
 	if errors.Is(err, ErrSyncQuarantined) {
 		var report readyReport
-		terminal = readReadyObservationJSON(filepath.Join(c.sync.state, "ready.json"), &report) == nil && report.Verdict == "READY_EXCEPT"
+		terminal = readReadyReportJSON(filepath.Join(c.sync.state, "ready.json"), &report) == nil && report.Verdict == "READY_EXCEPT"
 	}
 	if terminal && !c.sync.noVerify && !c.sync.noReleaseProofs {
 		if e := beginProofCloseout(c.sync, errors.Is(err, ErrSyncQuarantined)); e != nil {

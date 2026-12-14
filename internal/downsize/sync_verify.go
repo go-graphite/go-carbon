@@ -259,6 +259,10 @@ func (s *syncer) verifyNames(ctx context.Context, row *syncRow, names []string) 
 	if err := s.resolveAbsent(ctx, row, names, info); err != nil {
 		return err
 	}
+	return s.compareVerifiedNames(ctx, row, names, info)
+}
+
+func (s *syncer) compareVerifiedNames(ctx context.Context, row *syncRow, names []string, info map[string][]syncArchive) error {
 	resolved := map[string]bool{}
 	for _, r := range row.Resolved {
 		resolved[r.Name] = true
@@ -348,6 +352,7 @@ func (s *syncer) fetch(ctx context.Context, store string, names []string, from, 
 			return nil, err
 		}
 		got, err := s.b.Fetch(ctx, store, names, from, until)
+		observeCloseoutRead(ctx, store, names, closeoutReadKey{kind: closeoutReadPoints, from: from, until: until}, got, err, closeoutPointsFingerprint)
 		finish(err == nil)
 		if errors.Is(err, errSyncStoreDown) {
 			s.markDown(store, err)
@@ -393,6 +398,7 @@ func (s *syncer) digestRead(ctx context.Context, store string, names []string, w
 			return nil, err
 		}
 		got, err := s.b.Digest(ctx, store, names, w.From, w.Until)
+		observeCloseoutRead(ctx, store, names, closeoutReadKey{kind: closeoutReadDigest, from: w.From, until: w.Until}, got, err, closeoutDigestFingerprint)
 		finish(err == nil)
 		if errors.Is(err, errSyncNoDigest) {
 			if _, loaded := s.digests.LoadOrStore(store, false); !loaded {
@@ -740,11 +746,13 @@ func (s *syncer) checkFull(ctx context.Context, row *syncRow, names []string, sc
 	return nil
 }
 
+type syncSumDigestBackend interface {
+	SumDigest(context.Context, string, []string, int64, int64, int64) (map[string][]syncDigest, error)
+}
+
 // fullDigest negotiates cached sums independently of the legacy SHA endpoint.
 func (s *syncer) fullDigest(ctx context.Context, store string, names []string, step int64, w syncRange) (map[string][]syncDigest, bool, error) {
-	b, ok := s.b.(interface {
-		SumDigest(context.Context, string, []string, int64, int64, int64) (map[string][]syncDigest, error)
-	})
+	b, ok := s.b.(syncSumDigestBackend)
 	key := "sum-v1:" + store
 	v, known := s.digests.Load(key)
 	if ok && (!known || v.(bool)) {
@@ -754,6 +762,7 @@ func (s *syncer) fullDigest(ctx context.Context, store string, names []string, s
 				return nil, err
 			}
 			got, err := b.SumDigest(ctx, store, names, step, w.From, w.Until)
+			observeCloseoutRead(ctx, store, names, closeoutReadKey{kind: closeoutReadSum, step: step, from: w.From, until: w.Until}, got, err, closeoutDigestFingerprint)
 			finish(err == nil)
 			return got, err
 		})
@@ -1053,9 +1062,7 @@ func (s *syncer) checkFullArchiveBatch(ctx context.Context, row *syncRow, names 
 	// On a mixed fleet, read an older holder once and compare its canonical
 	// finite-point sum locally. A matching target digest avoids its point read.
 	// Any uncertainty retains the original directional hole comparison.
-	if _, sums := s.b.(interface {
-		SumDigest(context.Context, string, []string, int64, int64, int64) (map[string][]syncDigest, error)
-	}); sums && target.sum && target.err == nil {
+	if _, sums := s.b.(syncSumDigestBackend); sums && target.sum && target.err == nil {
 		for _, c := range checks[1:] {
 			if !c.sum && c.err == nil && digests[s.o.to].legacyErr == nil {
 				keep := make([]string, 0, len(c.names))

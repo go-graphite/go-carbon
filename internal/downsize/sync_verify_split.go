@@ -60,7 +60,11 @@ func splitVerifyRead[T any](ctx context.Context, op, store string, names []strin
 }
 
 func (s *syncer) verifyInfo(ctx context.Context, store string, names []string) (map[string][]syncArchive, error) {
-	return splitVerifyRead(ctx, "info", store, names, func(ns []string) (map[string][]syncArchive, error) { return s.b.Info(ctx, store, ns) })
+	return splitVerifyRead(ctx, "info", store, names, func(ns []string) (map[string][]syncArchive, error) {
+		got, err := s.b.Info(ctx, store, ns)
+		observeCloseoutRead(ctx, store, ns, closeoutReadKey{kind: closeoutReadInfo}, got, err, closeoutInfoFingerprint)
+		return got, err
+	})
 }
 
 func finishVerifyReads(ctx context.Context, row *syncRow) {

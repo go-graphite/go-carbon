@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -32,6 +30,9 @@ type syncReadyOptions struct {
 	metricsPort   int
 	period        syncRanges
 	gapsComplete  bool
+
+	closeoutMissing map[string]bool
+	closeoutHorizon int64
 }
 type readyPolicy struct {
 	Aggregation  string        `json:"aggregation"`
@@ -49,10 +50,11 @@ type syncReadyBackend interface {
 	Readback(context.Context, string, string, int64, int64) (syncSeries, error)
 }
 type readyCount struct {
-	Names        int `json:"names_with_data"`
-	Points       int `json:"points"`
-	Missing      int `json:"missing"`
-	StepMismatch int `json:"step_mismatch"`
+	Names         int `json:"names_with_data"`
+	Points        int `json:"points"`
+	Missing       int `json:"missing"`
+	StepMismatch  int `json:"step_mismatch"`
+	ValueMismatch int `json:"value_mismatch,omitempty"`
 }
 type readyReport struct {
 	PriorAttestation     string             `json:"prior_attestation,omitempty"`
@@ -91,6 +93,7 @@ type readyReport struct {
 	Restarts         syncRanges              `json:"restart_windows"`
 	Counts           map[string]readyCount   `json:"counts"`
 	Sample           []string                `json:"sample"`
+	SampleFailures   []readySampleFailure    `json:"sample_failures,omitempty"`
 	PolicyNames      int                     `json:"policy_names"`
 	ExpectedAbsent   int                     `json:"expected_absent"`
 	PolicyMismatches int                     `json:"policy_mismatches"`
@@ -169,6 +172,19 @@ func runSyncReadyPrepared(ctx context.Context, o *syncOptions, r syncReadyOption
 		return err
 	}
 	report.RecheckedNames = resume.changed
+	sameSampleScope := resume.report.Verdict == "NOT_READY" && (resume.report.ScopeKey == report.ScopeKey ||
+		(resume.report.ScopeKey == "" && !r.inputsChanged && resume.report.Target == o.to &&
+			reflect.DeepEqual(resume.report.Sources, o.from) && reflect.DeepEqual(resume.report.Period, r.period)))
+	if sameSampleScope {
+		report.Sample = resume.report.Sample
+	}
+	if !sameSampleScope || resume.report.ProofState != "" {
+		// A published verdict starts a fresh observation. Only interrupted
+		// observations can reuse completed closeout reads.
+		if e := os.Remove(filepath.Join(o.state, readySampleJournal)); e != nil && !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
+	}
 	if report.PriorAttestation == "" {
 		var parent struct{ Parent string }
 		if e := readReadyObservationJSON(filepath.Join(o.state, "scope-parent.json"), &parent); e == nil {
@@ -458,6 +474,7 @@ func runSyncReadyPrepared(ctx context.Context, o *syncOptions, r syncReadyOption
 		report.PolicyNames = 0
 		report.PolicyMismatches = 0
 		report.ExpectedAbsent = 0
+		report.SampleFailures = nil
 		checkOptions, checkReady := *o, r
 		if resume.report.Verdict == "READY" || resume.report.Verdict == "READY_EXCEPT" {
 			checkReady.recheck = resume.changed
@@ -470,12 +487,15 @@ func runSyncReadyPrepared(ctx context.Context, o *syncOptions, r syncReadyOption
 		if checkReady.scope == "windows" && r.scope != "windows" {
 			checkReport.Windows = append(append(syncRanges(nil), report.Restarts...), resume.windows...)
 		}
-		if e = readyChecks(ctx, checkOptions, checkReady, b, state, &checkReport); e != nil {
-			return e
-		}
+		report.Processes, checkReport.Processes = after, after
+		e = readyChecks(ctx, checkOptions, checkReady, b, state, &checkReport)
 		report.Counts, report.Sample, report.Reasons = checkReport.Counts, checkReport.Sample, checkReport.Reasons
+		report.SampleFailures = checkReport.SampleFailures
 		report.PolicyNames, report.PolicyMismatches, report.ExpectedAbsent = checkReport.PolicyNames, checkReport.PolicyMismatches, checkReport.ExpectedAbsent
 		report.HistoryVerifiedUntil = checkReport.HistoryVerifiedUntil
+		if e != nil {
+			return e
+		}
 		needsFill := false
 		for key, count := range report.Counts {
 			if !strings.HasPrefix(key, "readback ") && count.Missing > 0 {
@@ -613,226 +633,6 @@ func readyRestartWindows(before, after map[string]readyProcess) syncRanges {
 	return out
 }
 
-// Policy parity covers every discovered eligible name, in bounded batches.
-// Independent reads take the 100 lowest stable name hashes per source and
-// for target read-back, so disjoint donor catalogs retain meaningful minima.
-func readyChecks(ctx context.Context, o syncOptions, r syncReadyOptions, b syncReadyBackend, state string, report *readyReport) error {
-	scope := &syncer{o: o}
-	if err := scope.initOwnership(); err != nil {
-		return err
-	}
-	if err := frontierReadyBounds(o, r, report); err != nil {
-		return err
-	}
-	f, scan, err := openLines(filepath.Join(state, "union.tsv"))
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	type candidate struct {
-		name string
-		hash uint64
-	}
-	var cohort []candidate
-	cohorts := map[string][]candidate{}
-	selectName := func(selected []candidate, name string) []candidate {
-		h := fnv.New64a()
-		_, _ = io.WriteString(h, name)
-		c := candidate{name, h.Sum64()}
-		less := func(a, b candidate) bool { return a.hash < b.hash || (a.hash == b.hash && a.name < b.name) }
-		if len(selected) == 100 && !less(c, selected[99]) {
-			return selected
-		}
-		selected = append(selected, c)
-		if len(selected) >= 100 {
-			sort.Slice(selected, func(i, j int) bool { return less(selected[i], selected[j]) })
-			selected = selected[:100]
-		}
-		return selected
-	}
-	applyPolicy := func(batch readyPolicyBatch) {
-		report.ExpectedAbsent += len(batch.excluded)
-		if len(batch.excluded) > 0 {
-			event("sync_expected_absent", map[string]any{"phase": "ready policy", "names": len(batch.excluded), "reason": "target_expiration"})
-		}
-		for i, source := range o.from {
-			for _, name := range batch.names {
-				p, ok := batch.sources[i][name]
-				if !ok || batch.excluded[name] || (!o.includeShort && readyShort(p.Archives)) {
-					continue
-				}
-				q, ok := batch.target[name]
-				if ok && (o.includeShort || !readyShort(q.Archives)) {
-					cohorts[source] = selectName(cohorts[source], name)
-				}
-				if !ok || !readyPoliciesEqual(p, q) {
-					report.PolicyMismatches++
-					if len(report.Reasons) < 1000 {
-						report.Reasons = append(report.Reasons, fmt.Sprintf("policy mismatch %s %s (aggregation/retention/xFilesFactor)", source, name))
-					}
-				}
-			}
-		}
-		for _, name := range batch.names {
-			p, ok := batch.target[name]
-			if !ok || (!o.includeShort && readyShort(p.Archives)) {
-				continue
-			}
-			cohort = selectName(cohort, name)
-		}
-		report.PolicyNames += len(batch.names)
-		if report.PolicyNames%10000 < len(batch.names) {
-			event("sync_ready_progress", map[string]any{"phase": "ready policy", "names": report.PolicyNames, "policy_mismatches": report.PolicyMismatches})
-		}
-	}
-	recheck := map[string]bool{}
-	for _, name := range r.recheck {
-		recheck[name] = true
-	}
-	err = walkReadyPolicies(ctx, o, b, scan, func(name string, mask uint64) bool {
-		return scope.ownsSyncName(name, mask) && (mask != 0 || o.namesFile != "") &&
-			!o.issues.excluded(name) && (len(recheck) == 0 || recheck[name])
-	}, applyPolicy)
-	if err != nil {
-		return err
-	}
-	readbackSample := make([]string, 0, len(cohort))
-	selected := map[string]bool{}
-	for _, c := range cohort {
-		readbackSample = append(readbackSample, c.name)
-		selected[c.name] = true
-	}
-	sort.Strings(readbackSample)
-	for _, sourceCohort := range cohorts {
-		for _, c := range sourceCohort {
-			selected[c.name] = true
-		}
-	}
-	report.Sample = nil
-	for name := range selected {
-		report.Sample = append(report.Sample, name)
-	}
-	sort.Strings(report.Sample)
-	if len(cohort) < 100 && len(recheck) == 0 {
-		report.Reasons = append(report.Reasons, fmt.Sprintf("sample minimum: %d names; require 100", len(cohort)))
-	}
-	windows := append(syncRanges(nil), r.period...)
-	windows = append(windows, report.Windows...)
-	// Restarts are closed only after their final observation second has elapsed.
-	for _, w := range report.Restarts {
-		if o.now().Unix() < w.Until {
-			if err = sleepContext(ctx, time.Duration(w.Until-o.now().Unix())*time.Second); err != nil {
-				return err
-			}
-		}
-	}
-	for _, source := range o.from {
-		policies, e := b.Policies(ctx, source, report.Sample)
-		if e != nil {
-			return e
-		}
-		for _, name := range report.Sample {
-			p, ok := policies[name]
-			if !ok || (!o.includeShort && readyShort(p.Archives)) {
-				continue
-			}
-			full := readyCount{}
-			archives := p.Archives
-			if r.scope == "windows" {
-				archives = nil
-			}
-			for _, a := range archives {
-				from, until := syncWindow(o.now().Unix(), a, o.settle)
-				if from >= until {
-					continue
-				}
-				row, e := readyCompare(ctx, b, source, o.to, name, from, until, a.Step)
-				if e != nil {
-					return e
-				}
-				full.Points += row.Points
-				full.Missing += row.Missing
-				full.StepMismatch += row.StepMismatch
-			}
-			if full.Points > 0 {
-				full.Names = 1
-			}
-			if r.scope != "windows" {
-				readyAdd(report, "history "+source, full)
-			}
-			for wi, w := range windows {
-				row, e := readyCompare(ctx, b, source, o.to, name, w.From, w.Until, 0)
-				if e != nil {
-					return e
-				}
-				key := "period " + source
-				if wi >= len(r.period) {
-					key = fmt.Sprintf("window %d %s %s", wi, w.Name, source)
-				}
-				readyAdd(report, key, row)
-			}
-		}
-		if len(recheck) == 0 && r.scope != "windows" && report.Counts["period "+source].Names < 50 {
-			report.Reasons = append(report.Reasons, "period sample minimum: "+source+" requires 50 names with data")
-		}
-		if len(recheck) == 0 && r.scope != "windows" && report.Counts["history "+source].Names < 50 {
-			report.Reasons = append(report.Reasons, "full-history sample minimum: "+source+" requires 50 names with data")
-		}
-	}
-	for key, row := range report.Counts {
-		if row.Missing > 0 || row.StepMismatch > 0 {
-			report.Reasons = append(report.Reasons, fmt.Sprintf("parity %s: %+v", key, row))
-		}
-	}
-	readWindows := syncRanges{{"86400", o.now().Unix() - 3600 - 86400, o.now().Unix() - 3600}, {"604800", o.now().Unix() - 3600 - 7*86400, o.now().Unix() - 3600}}
-	if r.scope == "windows" {
-		readWindows = report.Windows
-	}
-	for wi, w := range readWindows {
-		key := "readback " + w.Name
-		if r.scope == "windows" {
-			key = fmt.Sprintf("readback window %d %s", wi, w.Name)
-		}
-		row := readyCount{}
-		from, until := w.From, w.Until
-		for _, name := range readbackSample {
-			target, e := b.Fetch(ctx, o.to, []string{name}, from, until)
-			if e != nil {
-				return e
-			}
-			api, e := b.Readback(ctx, r.carbonAPI, name, from, until)
-			if e != nil {
-				return e
-			}
-			t := target[name]
-			has := false
-			for i, v := range t.Values {
-				ts := t.Start + int64(i)*t.Step
-				if !t.finite(ts) {
-					continue
-				}
-				has = true
-				row.Points++
-				if !api.finite(ts) {
-					row.Missing++
-				} else if !readyValueEqual(v, api.Values[(ts-api.Start)/api.Step]) {
-					row.StepMismatch++
-				}
-			}
-			if has {
-				row.Names++
-				if t.Step != api.Step {
-					row.StepMismatch++
-				}
-			}
-		}
-		report.Counts[key] = row
-		if (len(recheck) == 0 && r.scope != "windows" && row.Names < 50) || row.Missing > 0 || row.StepMismatch > 0 {
-			report.Reasons = append(report.Reasons, fmt.Sprintf("%s minimum/parity failure: %+v", key, row))
-		}
-	}
-	return nil
-}
 func readyShort(a []syncArchive) bool {
 	if len(a) == 0 {
 		return true
@@ -849,42 +649,9 @@ func readyPoliciesEqual(a, b readyPolicy) bool {
 	sort.Slice(b.Archives, func(i, j int) bool { return b.Archives[i].Step < b.Archives[j].Step })
 	return reflect.DeepEqual(a, b)
 }
-func readyAdd(r *readyReport, key string, a readyCount) {
-	v := r.Counts[key]
-	v.Names += a.Names
-	v.Points += a.Points
-	v.Missing += a.Missing
-	v.StepMismatch += a.StepMismatch
-	r.Counts[key] = v
-}
 func readyCompare(ctx context.Context, b syncBackend, source, target, name string, from, until, step int64) (readyCount, error) {
-	s, e := b.Fetch(ctx, source, []string{name}, from, until)
-	if e != nil {
-		return readyCount{}, e
-	}
-	t, e := b.Fetch(ctx, target, []string{name}, from, until)
-	if e != nil {
-		return readyCount{}, e
-	}
-	a, z := s[name], t[name]
-	row := readyCount{}
-	for i := range a.Values {
-		ts := a.Start + int64(i)*a.Step
-		if ts < from || ts >= until || !a.finite(ts) {
-			continue
-		}
-		row.Points++
-		if !z.finite(ts) {
-			row.Missing++
-		}
-	}
-	if row.Points > 0 {
-		row.Names = 1
-		if a.Step != z.Step || (step > 0 && a.Step != step) {
-			row.StepMismatch = 1
-		}
-	}
-	return row, nil
+	row, _, err := readyCompareStores(ctx, b, source, target, name, syncRange{From: from, Until: until}, step)
+	return row, err
 }
 
 func readyProgress(state, status string, checkErr error) error {

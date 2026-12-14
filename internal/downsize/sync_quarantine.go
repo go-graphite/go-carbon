@@ -36,6 +36,10 @@ type syncIssues struct {
 }
 
 func openSyncIssues(state string) (*syncIssues, error) {
+	return loadSyncIssues(state, true)
+}
+
+func loadSyncIssues(state string, repair bool) (*syncIssues, error) {
 	q := &syncIssues{state: state, quarantined: map[string]syncIssue{}, policy: map[string]syncIssue{}, dirty: map[string]bool{}}
 	for file, dst := range map[string]map[string]syncIssue{"quarantine.json": q.quarantined, "policy-skipped.json": q.policy} {
 		data, err := os.ReadFile(filepath.Join(state, file))
@@ -55,7 +59,7 @@ func openSyncIssues(state string) (*syncIssues, error) {
 			}
 			dst[r.Name] = r
 		}
-		if err := q.replay(file, dst); err != nil {
+		if err := q.replay(file, dst, repair); err != nil {
 			return nil, err
 		}
 	}
@@ -154,8 +158,12 @@ func (q *syncIssues) record(rows []syncResidual, phase string, policy bool) erro
 
 // replay accepts only an incomplete final record as an interrupted append.
 // Complete malformed records are corruption and must fail closed.
-func (q *syncIssues) replay(file string, dst map[string]syncIssue) error {
-	f, err := os.OpenFile(filepath.Join(q.state, file+".jsonl"), os.O_RDWR, 0)
+func (q *syncIssues) replay(file string, dst map[string]syncIssue, repair bool) error {
+	mode := os.O_RDONLY
+	if repair {
+		mode = os.O_RDWR
+	}
+	f, err := os.OpenFile(filepath.Join(q.state, file+".jsonl"), mode, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -169,6 +177,9 @@ func (q *syncIssues) replay(file string, dst map[string]syncIssue) error {
 		line, err := reader.ReadBytes('\n')
 		if err == io.EOF {
 			if len(line) > 0 {
+				if !repair {
+					return fmt.Errorf("%s journal: incomplete final record in read-only state", file)
+				}
 				if err := f.Truncate(offset); err != nil {
 					return err
 				}

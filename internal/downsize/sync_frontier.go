@@ -171,7 +171,12 @@ func (s *syncer) proofStampsVersion(ctx context.Context, names []string, donorOu
 	return s.proofStampsMetadata(ctx, names, donors, nil)
 }
 
-func (s *syncer) proofStampsMetadata(ctx context.Context, names []string, donorOut *[]syncProof, targetInfo *map[string][]syncArchive) ([]syncProof, bool, error) {
+type syncStampRead struct {
+	tokens [][]string
+	infos  []map[string][]syncArchive
+}
+
+func (s *syncer) proofStampsMetadata(ctx context.Context, names []string, donorOut *[]syncProof, targetInfo *map[string][]syncArchive, stampRead ...*syncStampRead) ([]syncProof, bool, error) {
 	stores := append([]string{s.o.to}, s.o.from...)
 	tokens := make([][]string, len(stores))
 	errs := make([]error, len(stores))
@@ -280,6 +285,9 @@ func (s *syncer) proofStampsMetadata(ctx context.Context, names []string, donorO
 	}
 	if targetInfo != nil {
 		*targetInfo = infos[0]
+	}
+	if len(stampRead) > 0 && stampRead[0] != nil {
+		*stampRead[0] = syncStampRead{tokens: tokens, infos: infos}
 	}
 	v2 := true
 	for _, b := range bounded {

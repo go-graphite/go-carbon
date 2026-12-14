@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +38,8 @@ type syncLiveOptions struct {
 	copyTemplate *copyOptions
 	carbonPort   int
 	copyStreams  int
+	// A frozen donor must already have the requested bounded proof scopes.
+	requireRegisteredProofs string
 	// sourceStreams caps copy streams per donor at min(budget, donor, target)
 	// max_transfers; donors absent here use copyStreams.
 	sourceStreams map[string]int
@@ -161,14 +164,24 @@ func syncBusyDelay(busy int) time.Duration {
 	return ceiling/2 + rand.N(ceiling/2+1)
 }
 
+// syncTLSCurves omits Go's default post-quantum hybrid key shares. The
+// load balancer in front of the CarbonAPI read-back endpoint closes TLS 1.3
+// handshakes that offer them (EOF before any response), while classic
+// X25519/P-256 handshakes succeed; GODEBUG switches do not restore them.
+var syncTLSCurves = []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}
+
+func syncHTTPTransport() *http.Transport {
+	return &http.Transport{MaxIdleConnsPerHost: 64, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, CurvePreferences: syncTLSCurves}}
+}
+
 func newSyncLiveBackend(o syncLiveOptions) *syncLiveBackend {
 	m := &mover{options: options{engine: "metric", tokenEnv: o.tokenEnv, tick: 2 * time.Second, transferIdle: defaultTransferIdle},
 		// Digest handlers send headers after processing the entire batch. A
 		// shorter header deadline discards healthy work queued behind store
 		// reads and can make every retry repeat the same unfinished batch.
 		// The overall request deadline and caller context still bound each call.
-		client: &http.Client{Timeout: 10 * time.Minute, Transport: storehttp.NewTransport(&http.Transport{MaxIdleConnsPerHost: 64}), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	b := &syncLiveBackend{o: o, m: m, client: &http.Client{Timeout: 10 * time.Minute, Transport: storehttp.NewTransport(&http.Transport{MaxIdleConnsPerHost: 64})}, copy: planFreeCopy}
+		client: &http.Client{Timeout: 10 * time.Minute, Transport: storehttp.NewTransport(syncHTTPTransport()), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	b := &syncLiveBackend{o: o, m: m, client: &http.Client{Timeout: 10 * time.Minute, Transport: storehttp.NewTransport(syncHTTPTransport())}, copy: planFreeCopy}
 
 	restarted := func(origin string) {
 		b.readOnlyOrigins.Delete(origin)
@@ -189,6 +202,10 @@ func newSyncLiveBackend(o syncLiveOptions) *syncLiveBackend {
 func (b *syncLiveBackend) readContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	// A canceled wait leaves ctx canceled; callers observe it through the read.
 	_ = b.health.wait(ctx)
+	return b.readDeadline(ctx)
+}
+
+func (b *syncLiveBackend) readDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
 	budget := b.readTimeout
 	if budget <= 0 {
 		budget = 10 * time.Minute
@@ -514,6 +531,12 @@ func (b *syncLiveBackend) windowProofsMode(ctx context.Context, host string, nam
 	for i, r := range reply {
 		if r.Mode != mode || r.Name != names[i] {
 			return nil, nil, errSyncNoProof
+		}
+		// The first read of a missing scope can register it, yet the response
+		// still reflects the pre-registration snapshot. Refuse that token on
+		// a frozen donor. A proven native absence has no scope to register.
+		if host == b.o.requireRegisteredProofs && (r.Found == nil || *r.Found && (r.Reason == "" || r.Reason == "unknown mutation path")) {
+			continue
 		}
 		out[i] = r.Proof
 		absent[i] = r.Found != nil && !*r.Found && r.Proof != ""
