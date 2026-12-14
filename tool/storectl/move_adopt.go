@@ -29,11 +29,15 @@ func moveAdopt(ctx context.Context, verb string, args []string, out io.Writer) (
 	intentSHA := f.String("expect-intent", "", "SHA-256 of the canonical G47 intent")
 	epoch := f.Uint64("expect-epoch", 0, "require this write epoch on every copied key (optional)")
 	promRoot := f.String("prom-root", "", "existing immutable Prometheus import root for the first Prometheus adoption")
+	var retirement moveRetirementFlags
+	if verb == "retire" {
+		retirement.bind(f)
+	}
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 || *root == "" || *id == "" || *next == "" || *activations == "" || *intentSHA == "" {
-		return errors.New("move apply or verify requires --root, --id, --next-map, --activations, --expect-intent and placement flags")
+		return fmt.Errorf("move %s requires --root, --id, --next-map, --activations, --expect-intent and placement flags", verb)
 	}
 	before, err := p.open()
 	if err != nil {
@@ -55,6 +59,9 @@ func moveAdopt(ctx context.Context, verb string, args []string, out io.Writer) (
 	plan := moveadmin.AdoptionPlan{ID: *id, IntentSHA: *intentSHA, Replica: p.replica, Before: before, After: after, Activations: evidence}
 	check := func(ctx context.Context, dir *os.Root, intent moveadmin.MoveIntent) (moveadmin.MovePayload, error) {
 		return checkStagedMove(ctx, dir, intent, before, p, *epoch)
+	}
+	if verb == "retire" {
+		return retirement.run(ctx, out, a, plan, check)
 	}
 	if verb == "verify" {
 		r, err := a.Verify(ctx, plan, check)

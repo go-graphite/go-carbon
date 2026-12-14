@@ -20,19 +20,23 @@ func moveMain(args []string, out io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if len(args) == 0 {
-		return errors.New("usage: storectl move bind|stage|apply|verify|discard [flags]")
+		return errors.New("usage: storectl move bind|stage|apply|verify|retire|progress|placement|discard [flags]")
 	}
 	switch args[0] {
 	case "bind":
 		return moveBind(ctx, args[1:], out)
 	case "stage":
 		return moveStage(ctx, args[1:], out)
-	case "apply", "verify":
+	case "apply", "verify", "retire":
 		return moveAdopt(ctx, args[0], args[1:], out)
+	case "progress":
+		return moveProgress(args[1:], out)
+	case "placement":
+		return movePlacement(args[1:], out)
 	case "discard":
 		return moveDiscard(ctx, args[1:], out)
 	default:
-		return fmt.Errorf("unknown move action %q (want bind, stage, apply, verify or discard)", args[0])
+		return fmt.Errorf("unknown move action %q (want bind, stage, apply, verify, retire, progress, placement or discard)", args[0])
 	}
 }
 

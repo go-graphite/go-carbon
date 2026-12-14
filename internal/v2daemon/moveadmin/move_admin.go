@@ -111,7 +111,10 @@ func (a *MoveAdmin) stage(ctx context.Context, request MoveRequest,
 	}
 	activeDigest := binding.MapSHA256
 	if current.Version != 0 {
-		activeDigest = current.PlacementSHA256
+		activeDigest, err = effectivePlacementDigest(moves, current)
+		if err != nil {
+			return MoveIntent{}, false, err
+		}
 	}
 	wantOwner := a.ownerRecord(request.Destination, request.MapSHA256)
 	if !sameOwner(binding, wantOwner) || request.MapSHA256 != activeDigest {

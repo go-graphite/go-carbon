@@ -87,8 +87,14 @@ func (a *MoveAdmin) adopt(ctx context.Context, plan AdoptionPlan, check MoveChec
 		}
 		return committed, false, err
 	}
-	if current.Version != 0 && current.PlacementSHA256 != intent.Request.MapSHA256 {
-		return Adoption{}, false, v2placement.ErrStaleEpoch
+	if current.Version != 0 {
+		activeDigest, err := effectivePlacementDigest(moves, current)
+		if err != nil {
+			return Adoption{}, false, err
+		}
+		if activeDigest != intent.Request.MapSHA256 {
+			return Adoption{}, false, v2placement.ErrStaleEpoch
+		}
 	}
 	step := func(name moveBoundary) error {
 		if err := ctx.Err(); err != nil {
@@ -338,7 +344,11 @@ func findAdoption(moves *os.Root, current Adoption, id string) (Adoption, bool, 
 		if err != nil {
 			return Adoption{}, false, err
 		}
-		if previous.PlacementSHA256 != current.Intent.Request.MapSHA256 {
+		digest, err := effectivePlacementDigest(moves, previous)
+		if err != nil {
+			return Adoption{}, false, err
+		}
+		if digest != current.Intent.Request.MapSHA256 {
 			return Adoption{}, false, errors.New("broken move placement chain")
 		}
 		current = previous

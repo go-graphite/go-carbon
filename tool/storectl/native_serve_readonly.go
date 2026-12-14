@@ -23,13 +23,14 @@ func serveNativeReadOnly(args []string) error {
 	flags := flag.NewFlagSet("native serve-readonly", flag.ContinueOnError)
 	root := flags.String("root", "", "packed offline native owner root")
 	listen := flags.String("listen", "127.0.0.1:0", "loopback HTTP listen address")
+	retirable := flags.Bool("retirable", false, "follow source retirement for this offline archive")
 	findOrder := flags.String("find-order", "trie", "Find path matching and order (trie or trigram)")
 	asOf := flags.Int64("as-of", 0, "archive selection clock (Unix seconds, 0 uses wall clock)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || *root == "" || *asOf < 0 || *asOf > math.MaxInt32 {
-		return errors.New("usage: storectl native serve-readonly -root DIR [-listen LOOPBACK:PORT] [-as-of UNIX] [-find-order trie|trigram]")
+		return errors.New("usage: storectl native serve-readonly -root DIR [-listen LOOPBACK:PORT] [-as-of UNIX] [-find-order trie|trigram] [-retirable]")
 	}
 	if *findOrder != "trie" && *findOrder != "trigram" {
 		return errors.New("native Find order must be trie or trigram")
@@ -44,7 +45,11 @@ func serveNativeReadOnly(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runNativeReadOnly(ctx, *root, *listen, now, *findOrder == "trie")
+	trie := *findOrder == "trie"
+	if *retirable {
+		return runRetirableNativeReadOnly(ctx, *root, *listen, now, trie)
+	}
+	return runNativeReadOnly(ctx, *root, *listen, now, trie)
 }
 
 func runNativeReadOnly(ctx context.Context, root, address string, now func() time.Time, trieFind bool) (err error) {
@@ -63,13 +68,26 @@ func runNativeReadOnly(ctx context.Context, root, address string, now func() tim
 	}
 	defer func() { err = errors.Join(err, reader.Close()) }()
 
+	return serveNativeHandler(ctx, address, carbonserver.NewNativeReadHandler(reader, now, trieFind))
+}
+
+func runRetirableNativeReadOnly(ctx context.Context, root, address string, now func() time.Time, trieFind bool) (err error) {
+	handler, err := openRetirableGraphite(ctx, root, now, trieFind)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, handler.Close()) }()
+	return serveNativeHandler(ctx, address, handler)
+}
+
+func serveNativeHandler(ctx context.Context, address string, handler http.Handler) error {
 	var config net.ListenConfig
 	listener, err := config.Listen(ctx, "tcp", address)
 	if err != nil {
 		return err
 	}
 	srv := &http.Server{
-		Handler: carbonserver.NewNativeReadHandler(reader, now, trieFind),
+		Handler: handler,
 		BaseContext: func(net.Listener) context.Context {
 			return ctx
 		},

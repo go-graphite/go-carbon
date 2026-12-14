@@ -31,13 +31,18 @@ func createMoveFixture(t *testing.T) moveFixture {
 
 func createMoveFixtureValue(t *testing.T, value float64) moveFixture {
 	t.Helper()
+	return createMoveFixtureMatching(t, value, nil)
+}
+
+func createMoveFixtureMatching(t *testing.T, value float64, accept func(string) bool) moveFixture {
+	t.Helper()
 	// Three names sharing a physical shard force source/destination local ID
 	// differences and exercise allocation beside occupied destination IDs.
 	var names []string
 	want := partsformat.Route("metric.move")
 	for i := 0; len(names) < 3; i++ {
 		name := fmt.Sprintf("metric.move.%06d", i)
-		if partsformat.Route(partsformat.ID(name)) == want {
+		if partsformat.Route(partsformat.ID(name)) == want && (accept == nil || accept(name)) {
 			names = append(names, name)
 		}
 	}
