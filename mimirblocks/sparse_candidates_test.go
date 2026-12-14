@@ -125,6 +125,9 @@ func TestSparseMatcherCandidates(t *testing.T) {
 		{"suffix-only", []*labels.Matcher{metric, m(labels.MatchRegexp, ".*0257")}, 1},
 		{"missing-name", []*labels.Matcher{metric, labels.MustNewMatcher(labels.MatchRegexp, "missing", "foo.*")}, 0},
 		{"same-label", []*labels.Matcher{m(labels.MatchRegexp, "node-025."), m(labels.MatchNotEqual, "node-0257")}, 9},
+		{"finite-same-label", []*labels.Matcher{metric, m(labels.MatchNotEqual, ""), m(labels.MatchRegexp, "node-0257|node-0258|end"), m(labels.MatchRegexp, ".*025.*"), m(labels.MatchNotEqual, "node-0258")}, 1},
+		{"finite-contradiction", []*labels.Matcher{m(labels.MatchRegexp, "|end"), m(labels.MatchEqual, "node-0257")}, 0},
+		{"finite-with-empty-alternative", []*labels.Matcher{metric, m(labels.MatchRegexp, "|node-0257"), m(labels.MatchNotEqual, "end")}, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want := read(oracle, tc.matchers)
@@ -135,6 +138,24 @@ func TestSparseMatcherCandidates(t *testing.T) {
 				if got := read(block, tc.matchers); !slices.Equal(got, want) {
 					t.Fatalf("sparse candidate walk matched %d, full walk matched %d", len(got), len(want))
 				}
+			}
+			// Exercise the full postings path even when this fixture has a
+			// small enough seed for the candidate planner.
+			native, err := oracle.matchingPostings(t.Context(), tc.matchers)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantRefs, err := index.ExpandPostings(native)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fallback, err := block.matchingPostings(t.Context(), tc.matchers)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotRefs, err := index.ExpandPostings(fallback)
+			if err != nil || !slices.Equal(gotRefs, wantRefs) {
+				t.Fatalf("sparse fallback = %v, %v, want %v", gotRefs, err, wantRefs)
 			}
 		})
 	}

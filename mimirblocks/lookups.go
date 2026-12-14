@@ -27,7 +27,29 @@ func (b *Block) matching(ctx context.Context, matchers []*labels.Matcher) (index
 
 func (b *Block) matchingPostings(ctx context.Context, matchers []*labels.Matcher) (index.Postings, error) {
 	var include, exclude []index.Postings
+	var finite map[string]finitePostingsGroup
+	if _, sparse := b.index.(*sparseIndex); sparse && len(matchers) > 1 {
+		finite = finitePostingsGroups(matchers)
+	}
 	for _, matcher := range matchers {
+		if group, ok := finite[matcher.Name]; ok {
+			// A nonempty finite positive predicate bounds this label. Apply
+			// its sibling predicates to the values before opening postings.
+			if group.applied {
+				continue
+			}
+			if len(group.values) == 0 {
+				return index.EmptyPostings(), ctx.Err()
+			}
+			p, err := b.index.Postings(ctx, matcher.Name, group.values...)
+			if err != nil {
+				return nil, err
+			}
+			include = append(include, p)
+			group.applied = true
+			finite[matcher.Name] = group
+			continue
+		}
 		if matcher.Matches("") {
 			p, err := b.excludedPostings(ctx, matcher)
 			if err != nil {
@@ -77,6 +99,51 @@ func (b *Block) matchingPostings(ctx context.Context, matchers []*labels.Matcher
 		p = index.Without(p, index.Merge(ctx, exclude...))
 	}
 	return p, nil
+}
+
+type finitePostingsGroup struct {
+	values  []string
+	count   int
+	applied bool
+}
+
+func finitePostingsGroups(matchers []*labels.Matcher) map[string]finitePostingsGroup {
+	groups := make(map[string]finitePostingsGroup, len(matchers))
+	for _, matcher := range matchers {
+		group := groups[matcher.Name]
+		group.count++
+		var values []string
+		switch matcher.Type {
+		case labels.MatchEqual:
+			if matcher.Value != "" {
+				values = []string{matcher.Value}
+			}
+		case labels.MatchRegexp:
+			if !matcher.Matches("") {
+				values = matcher.SetMatches()
+			}
+		}
+		if len(values) != 0 && (group.values == nil || len(values) < len(group.values)) {
+			group.values = values
+		}
+		groups[matcher.Name] = group
+	}
+	for name, group := range groups {
+		if group.count < 2 || group.values == nil {
+			delete(groups, name)
+			continue
+		}
+		group.values = slices.DeleteFunc(slices.Clone(group.values), func(value string) bool {
+			for _, matcher := range matchers {
+				if matcher.Name == name && !matcher.Matches(value) {
+					return true
+				}
+			}
+			return false
+		})
+		groups[name] = group
+	}
+	return groups
 }
 
 func (b *Block) excludedPostings(ctx context.Context, matcher *labels.Matcher) (index.Postings, error) {
