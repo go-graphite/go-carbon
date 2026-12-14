@@ -143,10 +143,11 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		return nil
 	}
 	if plan.rowBatch != nil {
-		for _, row := range plan.rowBatch {
+		for i, row := range plan.rowBatch {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
+			data.localRows = plan.rowBatch[i+1:]
 			if err := consume(row.ordinal, row.run); err != nil {
 				return nil, err
 			}

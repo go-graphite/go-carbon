@@ -148,6 +148,10 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 		return nil, err
 	}
 	reader := newReader(options)
+	if reader.caches != nil {
+		// Keep one quarter available for first reads and protect reused frames.
+		reader.caches.blocks.protectedBudget = options.BlocksCacheBytes / 4 * 3
+	}
 	if options.CacheShards >= 2 && reader.caches != nil {
 		reader.caches.shardLocal(options.CacheShards)
 	}

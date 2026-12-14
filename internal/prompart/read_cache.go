@@ -81,7 +81,11 @@ func (c *readCaches) shardLocal(requested int) {
 		local.blocksSeed = maphash.MakeSeed()
 		local.blocks = make([]decodedFrameCache, blocksCount)
 		for i := range local.blocks {
-			local.blocks[i].budget = readCacheShardBudget(c.blocks.budget, blocksCount, i)
+			shard := &local.blocks[i]
+			shard.budget = readCacheShardBudget(c.blocks.budget, blocksCount, i)
+			if c.blocks.protectedBudget != 0 {
+				shard.protectedBudget = shard.budget / 4 * 3
+			}
 		}
 	}
 	c.local = local
@@ -190,9 +194,10 @@ func (c *decodedFrameCache) verified(ctx context.Context, key blockKey, read fun
 }
 
 type cacheEntry[K comparable, V any] struct {
-	key   K
-	value V
-	bytes int64
+	key       K
+	value     V
+	bytes     int64
+	protected bool
 }
 
 type cacheStats struct {
@@ -208,6 +213,12 @@ type byteCache[K comparable, V any] struct {
 	entries   map[K]*list.Element
 	highWater int
 	stats     cacheStats
+
+	// Protected entries precede probationary entries in the same list.
+	// Only the local decoded frame cache enables promotion.
+	protectedTail   *list.Element
+	protectedBytes  int64
+	protectedBudget int64
 }
 
 func (c *byteCache[K, V]) get(key K) (V, bool) {
@@ -218,9 +229,14 @@ func (c *byteCache[K, V]) get(key K) (V, bool) {
 
 func (c *byteCache[K, V]) getLocked(key K) (V, bool) {
 	if e := c.entries[key]; e != nil {
-		c.lru.MoveToFront(e)
+		entry := e.Value.(*cacheEntry[K, V])
+		if !entry.protected && entry.bytes <= c.protectedBudget {
+			c.promote(e, entry)
+		} else {
+			c.touch(e, entry)
+		}
 		c.stats.hits++
-		return e.Value.(*cacheEntry[K, V]).value, true
+		return entry.value, true
 	}
 	c.stats.misses++
 	var zero V
@@ -242,20 +258,29 @@ func (c *byteCache[K, V]) put(key K, value V, bytes int64) {
 
 func (c *byteCache[K, V]) putLocked(key K, value V, bytes int64) {
 	if e := c.entries[key]; e != nil {
-		c.lru.MoveToFront(e)
+		c.touch(e, e.Value.(*cacheEntry[K, V]))
 		return
 	}
 	for c.stats.bytes > c.budget-bytes {
 		oldest := c.lru.Back()
 		entry := oldest.Value.(*cacheEntry[K, V])
 		delete(c.entries, entry.key)
+		if oldest == c.protectedTail {
+			c.protectedTail = oldest.Prev()
+			c.protectedBytes -= entry.bytes
+		}
 		c.lru.Remove(oldest)
 		c.stats.bytes -= entry.bytes
 	}
 	if c.entries == nil {
 		c.entries = make(map[K]*list.Element)
 	}
-	c.entries[key] = c.lru.PushFront(&cacheEntry[K, V]{key, value, bytes})
+	entry := &cacheEntry[K, V]{key: key, value: value, bytes: bytes}
+	if c.protectedTail == nil {
+		c.entries[key] = c.lru.PushFront(entry)
+	} else {
+		c.entries[key] = c.lru.InsertAfter(entry, c.protectedTail)
+	}
 	c.stats.bytes += bytes
 	if c.highWater > 256 && len(c.entries) < c.highWater/2 {
 		// Large entries can evict many small entries. Reclaim excess map slots.
@@ -267,6 +292,36 @@ func (c *byteCache[K, V]) putLocked(key K, value V, bytes int64) {
 		c.highWater = len(entries)
 	} else {
 		c.highWater = max(c.highWater, len(c.entries))
+	}
+}
+
+func (c *byteCache[K, V]) touch(e *list.Element, entry *cacheEntry[K, V]) {
+	if c.protectedTail == nil {
+		c.lru.MoveToFront(e)
+	} else if !entry.protected {
+		c.lru.MoveAfter(e, c.protectedTail)
+	} else if e != c.lru.Front() {
+		if e == c.protectedTail {
+			c.protectedTail = e.Prev()
+		}
+		c.lru.MoveToFront(e)
+	}
+}
+
+// A hit promotes an entry. The least recent protected entry can fall
+// straight into probation at the segment boundary without moving the node.
+func (c *byteCache[K, V]) promote(e *list.Element, entry *cacheEntry[K, V]) {
+	c.lru.MoveToFront(e)
+	entry.protected = true
+	c.protectedBytes += entry.bytes
+	if c.protectedTail == nil {
+		c.protectedTail = e
+	}
+	for c.protectedBytes > c.protectedBudget {
+		tail := c.protectedTail.Value.(*cacheEntry[K, V])
+		tail.protected = false
+		c.protectedBytes -= tail.bytes
+		c.protectedTail = c.protectedTail.Prev()
 	}
 }
 

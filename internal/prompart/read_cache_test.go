@@ -510,3 +510,55 @@ func TestSealedMatcherCacheSelectParity(t *testing.T) {
 		t.Fatalf("matcher cache stats = %+v, entries = %d", stats, len(cached.caches.matchers.entries))
 	}
 }
+
+func TestLocalDecodedFrameCacheProtectsReusedFrames(t *testing.T) {
+	const frameBytes = dataBlockSize + cacheEntryOverhead
+	cache := &decodedFrameCache{byteCache: byteCache[blockKey, []byte]{
+		budget: 4 * frameBytes, protectedBudget: 3 * frameBytes,
+	}}
+	load := func(frame uint64) []byte {
+		t.Helper()
+		got, err := cache.verified(t.Context(), blockKey{frame: frame}, func() ([]byte, error) {
+			raw := make([]byte, dataBlockSize)
+			raw[0] = byte(frame)
+			return raw, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	for frame := range uint64(4) {
+		load(frame)
+		if got := load(frame); got[0] != byte(frame) {
+			t.Fatalf("frame %d returned the wrong cached copy", frame)
+		}
+	}
+	// The fourth repeat demotes frame zero. A sequence of one-time
+	// reads can replace each other without displacing frames 1 to 3.
+	for frame := uint64(4); frame < 20; frame++ {
+		load(frame)
+	}
+	if _, ok := cache.get(blockKey{frame: 0}); ok {
+		t.Fatal("oldest protected frame was not demoted and evicted")
+	}
+	for frame := uint64(1); frame < 4; frame++ {
+		if got, ok := cache.get(blockKey{frame: frame}); !ok || got[0] != byte(frame) {
+			t.Fatalf("scan displaced reused frame %d", frame)
+		}
+	}
+	if got := cache.snapshot(); got.bytes != cache.budget || cache.protectedBytes != cache.protectedBudget {
+		t.Fatalf("cache bytes %+v, protected %d", got, cache.protectedBytes)
+	}
+
+	caches := &readCaches{}
+	caches.blocks.budget = 16<<20 + 7
+	caches.blocks.protectedBudget = caches.blocks.budget / 4 * 3
+	caches.shardLocal(4)
+	for i := range caches.local.blocks {
+		shard := &caches.local.blocks[i]
+		if shard.protectedBudget != shard.budget/4*3 {
+			t.Fatalf("shard of %d bytes protects %d bytes", shard.budget, shard.protectedBudget)
+		}
+	}
+}
