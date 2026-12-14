@@ -28,6 +28,15 @@ func (kv *failingClassicReadIO) Get(key []byte) ([]byte, error) {
 }
 
 func TestContinuationFetchCanceledClassicRead(t *testing.T) {
+	testContinuationCanceledClassicRead(t, false)
+}
+
+func TestContinuationSumDigestCanceledClassicRead(t *testing.T) {
+	testContinuationCanceledClassicRead(t, true)
+}
+
+func testContinuationCanceledClassicRead(t *testing.T, digest bool) {
+	t.Helper()
 	for _, deadline := range []bool{false, true} {
 		t.Run(fmt.Sprint("deadline=", deadline), func(t *testing.T) {
 			kv, snapshot := absoluteAnchorFixture(t, []store.Point{{Timestamp: 999990, Value: 1}})
@@ -48,15 +57,35 @@ func TestContinuationFetchCanceledClassicRead(t *testing.T) {
 				}
 				return ctx.Err()
 			}}
-			series, err := (&ContinuationCodec{}).Fetch(ctx, io, snapshot.Metadata, 999900, 1000000, classicTestClock)
-			if series != nil || !errors.Is(err, want) {
-				t.Fatalf("Fetch = %v, %v; want nil, %v", series, err, want)
+			var nonempty bool
+			var err error
+			if digest {
+				got, e := (&ContinuationCodec{}).SumDigest(ctx, io, snapshot.Metadata, 999900, 1000000, classicTestClock)
+				nonempty, err = got != nil, e
+			} else {
+				got, e := (&ContinuationCodec{}).Fetch(ctx, io, snapshot.Metadata, 999900, 1000000, classicTestClock)
+				nonempty, err = got != nil, e
+			}
+			if io.reads < 2 {
+				t.Fatal("did not reach the base-interval read")
+			}
+			if nonempty || !errors.Is(err, want) {
+				t.Fatalf("nonempty = %v, error = %v; want false, %v", nonempty, err, want)
 			}
 		})
 	}
 }
 
 func TestContinuationFetchPreservesOtherPanics(t *testing.T) {
+	testContinuationPreservesOtherPanics(t, false)
+}
+
+func TestContinuationSumDigestPreservesOtherPanics(t *testing.T) {
+	testContinuationPreservesOtherPanics(t, true)
+}
+
+func testContinuationPreservesOtherPanics(t *testing.T, digest bool) {
+	t.Helper()
 	kv, snapshot := absoluteAnchorFixture(t, []store.Point{{Timestamp: 999990, Value: 1}})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -67,5 +96,9 @@ func TestContinuationFetchPreservesOtherPanics(t *testing.T) {
 			t.Fatalf("panic = %v", got)
 		}
 	}()
-	_, _ = (&ContinuationCodec{}).Fetch(ctx, io, snapshot.Metadata, 999900, 1000000, classicTestClock)
+	if digest {
+		_, _ = (&ContinuationCodec{}).SumDigest(ctx, io, snapshot.Metadata, 999900, 1000000, classicTestClock)
+	} else {
+		_, _ = (&ContinuationCodec{}).Fetch(ctx, io, snapshot.Metadata, 999900, 1000000, classicTestClock)
+	}
 }
