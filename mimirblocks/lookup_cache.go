@@ -136,7 +136,7 @@ func (b *Block) visitPostings(ctx context.Context, matchers []*labels.Matcher) (
 }
 
 func (b *Block) visitSeries(ctx context.Context, ref storage.SeriesRef, builder *labels.ScratchBuilder,
-	metas *[]chunks.Meta, check []*labels.Matcher, scratch *labels.Labels,
+	metas *[]chunks.Meta, check []*labels.Matcher, scratch *labels.Labels, batch *sparseSeriesBatch,
 ) (labels.Labels, bool, error) {
 	var cache *lookupCache[seriesKey, cachedSeries]
 	key := seriesKey{block: b, ref: ref, chunks: metas != nil}
@@ -152,7 +152,13 @@ func (b *Block) visitSeries(ctx context.Context, ref storage.SeriesRef, builder 
 			return entry.labels, true, nil
 		}
 	}
-	if err := b.index.Series(ctx, ref, builder, metas); err != nil {
+	var err error
+	if batch != nil {
+		err = batch.index.series(ctx, ref, builder, metas, batch)
+	} else {
+		err = b.index.Series(ctx, ref, builder, metas)
+	}
+	if err != nil {
 		return labels.EmptyLabels(), false, err
 	}
 	var decoded labels.Labels

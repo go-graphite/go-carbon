@@ -210,3 +210,26 @@ func TestSparseMatcherCandidates(t *testing.T) {
 		t.Fatalf("prefix walk got %v, %v", walked, err)
 	}
 }
+
+func TestBoundedCandidatePostings(t *testing.T) {
+	left := []storage.SeriesRef{1, 3, 5, 6, 9}
+	right := []storage.SeriesRef{2, 3, 4, 6, 8}
+	want := []storage.SeriesRef{3, 6}
+	for _, limit := range []int{1, 2, 3} {
+		postings := index.Intersect(index.NewListPostings(left), index.NewListPostings(right))
+		got, err := boundedCandidatePostings(t.Context(), postings, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if limit < len(want) {
+			if got != nil {
+				t.Fatalf("limit %d: should use the full postings plan", limit)
+			}
+			continue
+		}
+		refs, err := index.ExpandPostings(got)
+		if err != nil || !slices.Equal(refs, want) {
+			t.Fatalf("limit %d: got %v, %v, want %v", limit, refs, err, want)
+		}
+	}
+}

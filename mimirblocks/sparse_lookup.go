@@ -182,26 +182,57 @@ func (s *sparseIndex) symbol(ctx context.Context, ref uint32) (string, error) {
 	return value, nil
 }
 
-func (s *sparseIndex) Series(ctx context.Context, ref storage.SeriesRef, builder *labels.ScratchBuilder, metas *[]chunks.Meta) error {
+func (s *sparseIndex) seriesOffset(ref storage.SeriesRef) (int64, error) {
 	if uint64(ref) > uint64((s.SeriesEnd-5)/16) {
-		return errors.New("TSDB series reference is out of bounds")
+		return 0, errors.New("TSDB series reference is out of bounds")
 	}
 	off := int64(ref) * 16
 	if off < s.SeriesStart || off > s.SeriesEnd-5 {
-		return errors.New("TSDB series reference is out of bounds")
+		return 0, errors.New("TSDB series reference is out of bounds")
 	}
-	prefix, err := s.object.read(ctx, off, min(binary.MaxVarintLen64, s.SeriesEnd-off))
+	return off, nil
+}
+
+func (s *sparseIndex) Series(ctx context.Context, ref storage.SeriesRef, builder *labels.ScratchBuilder, metas *[]chunks.Meta) error {
+	return s.series(ctx, ref, builder, metas, nil)
+}
+
+func (s *sparseIndex) series(ctx context.Context, ref storage.SeriesRef, builder *labels.ScratchBuilder, metas *[]chunks.Meta, batch *sparseSeriesBatch) error {
+	off, err := s.seriesOffset(ref)
 	if err != nil {
 		return err
+	}
+	var data []byte
+	if batch != nil {
+		data, err = batch.record(off)
+		if err != nil {
+			return err
+		}
+	}
+	prefixLen := min(binary.MaxVarintLen64, s.SeriesEnd-off)
+	var prefix []byte
+	if int64(len(data)) >= prefixLen {
+		prefix = data[:prefixLen]
+	} else {
+		prefix, err = s.object.read(ctx, off, prefixLen)
+		if err != nil {
+			return err
+		}
 	}
 	n, k := binary.Uvarint(prefix)
 	left := s.SeriesEnd - off - int64(k) - crc32.Size
 	if k <= 0 || left < 0 || n > uint64(left) || n > maxObjectRead-crc32.Size {
 		return errors.New("invalid TSDB series length")
 	}
-	data, err := s.object.read(ctx, off+int64(k), int64(n)+crc32.Size)
-	if err != nil {
-		return err
+	end := int64(k) + int64(n) + crc32.Size
+	if end <= int64(len(data)) {
+		data = data[int64(k):end]
+	} else {
+		// A record may extend beyond the estimated range.
+		data, err = s.object.read(ctx, off+int64(k), int64(n)+crc32.Size)
+		if err != nil {
+			return err
+		}
 	}
 	if crc32.Checksum(data[:n], crcTable) != binary.BigEndian.Uint32(data[n:]) {
 		return errors.New("TSDB series checksum mismatch")

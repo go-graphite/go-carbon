@@ -2,12 +2,12 @@ package mimirblocks
 
 import (
 	"cmp"
-
 	"context"
 	"errors"
 	"slices"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/index"
 )
 
@@ -25,26 +25,39 @@ type postingGroup struct {
 	bytes   int64
 }
 
-// candidatePostings intersects the shortest bounded positive groups. With no
-// small group, the caller uses the full postings intersection and subtraction.
-// A positive matcher proves that any matching series occurs in its postings,
-// so Visit can check all remaining predicates on the resulting series.
+// candidatePostings intersects the shortest bounded positive groups. A
+// positive matcher proves that any matching series occurs in its postings,
+// so Visit can check the remaining predicates on the resulting series. If
+// the intersection cannot bound that work, use the full postings plan.
 func (s *sparseIndex) candidatePostings(ctx context.Context, matchers []*labels.Matcher) (index.Postings, error) {
 	var groups []postingGroup
+	finite := finitePostingsGroups(matchers)
 	for _, m := range matchers {
-		if m.Matches("") {
-			continue
-		}
 		var values []string
 		var prefix string
-		switch m.Type {
-		case labels.MatchEqual:
-			values = []string{m.Value}
-		case labels.MatchRegexp:
-			values, prefix = m.SetMatches(), m.Prefix()
-		}
-		if len(values) == 0 && prefix == "" {
-			continue
+		if group, ok := finite[m.Name]; ok {
+			if group.applied {
+				continue
+			}
+			if len(group.values) == 0 {
+				return index.EmptyPostings(), ctx.Err()
+			}
+			values = group.values
+			group.applied = true
+			finite[m.Name] = group
+		} else {
+			if m.Matches("") {
+				continue
+			}
+			switch m.Type {
+			case labels.MatchEqual:
+				values = []string{m.Value}
+			case labels.MatchRegexp:
+				values, prefix = m.SetMatches(), m.Prefix()
+			}
+			if len(values) == 0 && prefix == "" {
+				continue
+			}
 		}
 		group, err := s.measurePostings(ctx, m, values, prefix)
 		if errors.Is(err, errPostingBudget) {
@@ -62,7 +75,8 @@ func (s *sparseIndex) candidatePostings(ctx context.Context, matchers []*labels.
 		return nil, nil
 	}
 	slices.SortStableFunc(groups, func(a, b postingGroup) int { return cmp.Compare(a.bytes, b.bytes) })
-	if groups[0].bytes > maxCandidateBytes {
+	needsBound := groups[0].bytes > maxCandidateBytes
+	if needsBound && (len(groups) < 2 || groups[0].bytes+groups[1].bytes > maxIntersectBytes) {
 		return nil, nil
 	}
 	var intersect []index.Postings
@@ -82,7 +96,30 @@ func (s *sparseIndex) candidatePostings(ctx context.Context, matchers []*labels.
 		}
 		intersect = append(intersect, index.Merge(ctx, sets...))
 	}
-	return index.Intersect(intersect...), nil
+	postings := index.Intersect(intersect...)
+	if !needsBound {
+		return postings, nil
+	}
+	return boundedCandidatePostings(ctx, postings, maxCandidateBytes/4)
+}
+
+// Lists that are individually too large can have a small intersection. Stop
+// at the same series budget used for a single list before deferring matchers.
+func boundedCandidatePostings(ctx context.Context, postings index.Postings, limit int) (index.Postings, error) {
+	var refs []storage.SeriesRef
+	for postings.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(refs) == limit {
+			return nil, nil
+		}
+		refs = append(refs, postings.At())
+	}
+	if err := postings.Err(); err != nil {
+		return nil, err
+	}
+	return index.NewListPostings(refs), ctx.Err()
 }
 
 func (s *sparseIndex) measurePostings(ctx context.Context, m *labels.Matcher, values []string, prefix string) (postingGroup, error) {
