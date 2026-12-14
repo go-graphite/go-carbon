@@ -19,7 +19,7 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 	id := v2part.PartID{1}
 	name := string(prom.AppendValidatedName(nil, "one", "metric", []prom.Label{{Name: "label", Value: "value"}}))
 	const stale = 0x7ff0000000000002
-	head, _, err := PrepareFloatHead(map[string][]prom.FloatSeries{"one": {
+	head, _, err := PrepareFloatHead(map[string][]prom.WriteSeries{"one": {
 		{Name: name, Data: []points.Point{{Timestamp: 12, Value: math.Float64frombits(stale)}}},
 	}})
 	if err != nil {

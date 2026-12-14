@@ -6,8 +6,10 @@ import (
 	"slices"
 	"unicode/utf8"
 
+	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/points"
+	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/klauspost/compress/zstd"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -17,6 +19,8 @@ import (
 // A float entry is a canonical identity followed by an ordered run of XOR chunks.
 const (
 	promJournalFloat     byte = 1
+	promJournalTyped     byte = 2
+	promJournalAuxiliary byte = 3
 	promJournalChunkRows      = math.MaxUint16
 )
 
@@ -34,6 +38,14 @@ func (enc *promJournalEncoder) encode(req promRequest) ([]byte, error) {
 	var chunk chunkenc.XORChunk
 	var scratch [512]byte
 	for _, series := range req.batch {
+		if len(series.Samples) != 0 {
+			var err error
+			raw, err = appendJournalTyped(raw, series)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
 		raw = protowire.AppendString(append(raw, promJournalFloat), series.Name)
 		raw = protowire.AppendVarint(raw, uint64(len(series.Data)))
 		for data := range slices.Chunk(series.Data, promJournalChunkRows) {
@@ -49,6 +61,10 @@ func (enc *promJournalEncoder) encode(req promRequest) ([]byte, error) {
 			raw = protowire.AppendBytes(raw, chunk.Bytes())
 		}
 	}
+	if !req.aux.Empty() {
+		raw = protowire.AppendVarint(append(raw, promJournalAuxiliary), uint64(req.arrival))
+		raw = publicprom.AppendAuxiliary(raw, req.aux)
+	}
 	enc.raw = raw
 	return enc.zstd.EncodeAll(raw, nil), nil
 }
@@ -62,7 +78,7 @@ type promJournalReplay struct {
 	iter   chunkenc.Iterator
 }
 
-func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, string, points.Point, []points.Point)) error {
+func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, prom.WriteSeries, points.Point, *histogramwire.Histogram), aux func(string, publicprom.AuxiliaryBatch, int64)) error {
 	tenant, n := protowire.ConsumeString(raw)
 	if n < 0 || tenant == "" || !utf8.ValidString(tenant) {
 		return errors.New("invalid Prometheus input tenant")
@@ -73,12 +89,24 @@ func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, 
 	}
 	for len(raw) != 0 {
 		kind := raw[0]
+		if kind == promJournalAuxiliary {
+			arrival, n := protowire.ConsumeVarint(raw[1:])
+			if n < 0 {
+				return protowire.ParseError(n)
+			}
+			batch, err := publicprom.DecodeAuxiliary(raw[1+n:])
+			if err != nil {
+				return err
+			}
+			aux(tenant, batch, int64(arrival))
+			return nil
+		}
 		name, n := protowire.ConsumeString(raw[1:])
 		if n < 0 {
 			return protowire.ParseError(n)
 		}
 		raw = raw[1+n:]
-		if kind != promJournalFloat {
+		if kind != promJournalFloat && kind != promJournalTyped {
 			return errors.New("unknown Prometheus journal series encoding")
 		}
 		org, ls, err := prom.ParseInto(name, r.labels)
@@ -91,6 +119,27 @@ func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, 
 			return errors.New("invalid Prometheus journal sample count")
 		}
 		raw = raw[n:]
+		if kind == promJournalTyped {
+			samples, last, tail, err := readJournalTyped(raw, count, unsealed)
+			if err != nil {
+				return err
+			}
+			if visit != nil {
+				visit(tenant, prom.WriteSeries{Name: name, Samples: samples}, points.Point{Timestamp: last.Timestamp, Value: last.Value}, last.Histogram)
+			}
+			raw = tail
+			continue
+		}
+		if visit == nil {
+			for range (count-1)/promJournalChunkRows + 1 {
+				_, n := protowire.ConsumeBytes(raw)
+				if n < 0 {
+					return protowire.ParseError(n)
+				}
+				raw = raw[n:]
+			}
+			continue
+		}
 		var data []points.Point
 		var last points.Point
 		var seen bool
@@ -124,7 +173,76 @@ func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, 
 			}
 			count -= size
 		}
-		visit(tenant, name, last, data)
+		visit(tenant, prom.WriteSeries{Name: name, Data: data}, last, nil)
 	}
 	return nil
+}
+
+func appendJournalTyped(raw []byte, series prom.WriteSeries) ([]byte, error) {
+	raw = protowire.AppendString(append(raw, promJournalTyped), series.Name)
+	raw = protowire.AppendVarint(raw, uint64(len(series.Samples)))
+	for _, s := range series.Samples {
+		if s.Histogram == nil {
+			raw = protowire.AppendVarint(append(raw, 0), uint64(s.Timestamp))
+			raw = protowire.AppendFixed64(raw, math.Float64bits(s.Value))
+			continue
+		}
+		bytes, err := s.Histogram.Marshal()
+		if err != nil {
+			return nil, err
+		}
+		raw = protowire.AppendBytes(append(raw, 1), bytes)
+	}
+	return raw, nil
+}
+
+func readJournalTyped(raw []byte, count uint64, unsealed bool) ([]prom.SelectSample, prom.SelectSample, []byte, error) {
+	var last prom.SelectSample
+	var samples []prom.SelectSample
+	if count > uint64(len(raw)/2) {
+		return nil, last, nil, errors.New("invalid Prometheus journal typed sample count")
+	}
+	if unsealed {
+		samples = make([]prom.SelectSample, 0, count)
+	}
+	for i := uint64(0); i < count; i++ {
+		var sample prom.SelectSample
+		if len(raw) == 0 {
+			return nil, last, nil, errors.New("truncated Prometheus journal typed sample")
+		}
+		switch raw[0] {
+		case 0:
+			ts, n := protowire.ConsumeVarint(raw[1:])
+			if n < 0 {
+				return nil, last, nil, protowire.ParseError(n)
+			}
+			bits, b := protowire.ConsumeFixed64(raw[1+n:])
+			if b < 0 {
+				return nil, last, nil, protowire.ParseError(b)
+			}
+			raw = raw[1+n+b:]
+			sample.Timestamp, sample.Value = int64(ts), math.Float64frombits(bits)
+		case 1:
+			b, n := protowire.ConsumeBytes(raw[1:])
+			if n < 0 {
+				return nil, last, nil, protowire.ParseError(n)
+			}
+			raw = raw[1+n:]
+			h := new(histogramwire.Histogram)
+			if err := h.Unmarshal(b); err != nil {
+				return nil, last, nil, err
+			}
+			sample.Timestamp, sample.Histogram = h.Timestamp, h
+		default:
+			return nil, last, nil, errors.New("unknown Prometheus journal sample type")
+		}
+		if i != 0 && sample.Timestamp <= last.Timestamp {
+			return nil, last, nil, errors.New("unordered Prometheus journal samples")
+		}
+		last = sample
+		if unsealed {
+			samples = append(samples, sample)
+		}
+	}
+	return samples, last, raw, nil
 }

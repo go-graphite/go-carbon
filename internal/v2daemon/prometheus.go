@@ -18,6 +18,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/internal/v2root"
 	"github.com/go-graphite/go-carbon/points"
+	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/klauspost/compress/zstd"
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"
@@ -31,11 +32,14 @@ type PrometheusConfig struct {
 	SealMaxRows      int
 	OutOfOrderWindow time.Duration
 	Reader           prompart.ReaderOptions
+	MaxExemplars     int
 }
 
 type promRequest struct {
-	tenant string
-	batch  []prom.FloatSeries
+	tenant  string
+	batch   []prom.WriteSeries
+	aux     publicprom.AuxiliaryBatch
+	arrival int64
 }
 
 type promWrite struct {
@@ -54,7 +58,7 @@ type promSealResult struct {
 	err        error
 }
 
-// PrometheusStore owns the local RW1 journal and packed float parts. Its
+// PrometheusStore owns the local remote-write journal and native parts. Its
 // commit loop serializes admission, request offsets and head publication.
 type PrometheusStore struct {
 	reader      *prompart.Reader
@@ -74,13 +78,15 @@ type PrometheusStore struct {
 
 	sequence, sealed uint64
 	latest           promLatest
+	auxMu            sync.RWMutex
+	aux              promAuxiliary
 	tenantMax        map[string]int64
 	delta            promCheckpointDelta
 	checkpointChain  v2part.Digest
 	window           time.Duration
 	interval         time.Duration
 	maxRows          int
-	pending          map[string][]prom.FloatSeries
+	pending          map[string][]prom.WriteSeries
 	rows, bytes      int
 	pendingBlocks    int
 	sealing          chan promSealResult
@@ -89,7 +95,7 @@ type PrometheusStore struct {
 // OpenPrometheusStore replays the journal under the exclusive native root
 // lock before the caller can start its listener.
 func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *PrometheusStore, err error) {
-	if !filepath.IsAbs(cfg.Path) || cfg.OutOfOrderWindow < 0 || cfg.SealInterval < 0 || cfg.SealMaxRows < 0 {
+	if !filepath.IsAbs(cfg.Path) || cfg.OutOfOrderWindow < 0 || cfg.SealInterval < 0 || cfg.SealMaxRows < 0 || cfg.MaxExemplars < 0 {
 		return nil, errors.New("invalid writable Prometheus owner configuration")
 	}
 	if err := cfg.Reader.Validate(); err != nil {
@@ -108,6 +114,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		checkpoints: filepath.Join(cfg.Path, "prometheus", "checkpoints"),
 		latest:      promLatest{tokens: make(map[string]uint64), points: make(map[string]points.Point)},
 		tenantMax:   make(map[string]int64),
+		aux:         promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: cfg.MaxExemplars},
 		window:      cfg.OutOfOrderWindow, interval: cfg.SealInterval, maxRows: cfg.SealMaxRows,
 		writes: make(chan promWrite), stop: make(chan struct{}), done: make(chan struct{}),
 	}
@@ -236,8 +243,16 @@ func promSequenceEntries(dir, prefix string, isDir bool, visit func(string, uint
 
 func (p *PrometheusStore) Reader() *prompart.Reader { return p.reader }
 
-func (p *PrometheusStore) AppendPrometheus(ctx context.Context, tenant string, batch []prom.FloatSeries) (error, error) {
-	w := promWrite{promRequest{tenant, batch}, make(chan promWriteResult, 1)}
+func (p *PrometheusStore) AppendPrometheus(ctx context.Context, tenant string, batch []prom.WriteSeries) (error, error) {
+	return p.enqueue(ctx, promRequest{tenant: tenant, batch: batch})
+}
+
+func (p *PrometheusStore) AppendPrometheusTyped(ctx context.Context, tenant string, batch []prom.WriteSeries, aux publicprom.AuxiliaryBatch, arrival time.Time) (error, error) {
+	return p.enqueue(ctx, promRequest{tenant: tenant, batch: batch, aux: aux, arrival: arrival.UnixMilli()})
+}
+
+func (p *PrometheusStore) enqueue(ctx context.Context, req promRequest) (error, error) {
+	w := promWrite{req, make(chan promWriteResult, 1)}
 	select {
 	case <-p.stop:
 		return nil, os.ErrClosed
@@ -297,17 +312,26 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 	}
 	var rejected [inputlog.MaxRequestGroup]error
 	if p.err == nil {
-		batches := make(map[string][]prom.FloatSeries)
+		batches := make(map[string][]prom.WriteSeries)
 		accepted := make(map[string][]points.Point)
 		payloads := make([][]byte, 0, len(writes))
+		var auxRequests [inputlog.MaxRequestGroup]promRequest
+		hasAux := false
 		for i, w := range writes {
 			req, reject, err := p.admitPrometheus(w.promRequest, accepted)
 			rejected[i], p.err = reject, err
 			if err != nil {
 				break
 			}
-			if len(req.batch) == 0 {
+			if len(req.aux.Series) != 0 {
+				req.aux.Series, rejected[i] = p.admitExemplarSeries(req.tenant, req.aux.Series, rejected[i])
+			}
+			if len(req.batch) == 0 && req.aux.Empty() {
 				continue
+			}
+			if !req.aux.Empty() {
+				hasAux = true
+				auxRequests[i] = req
 			}
 			payload, err := p.encoder.encode(req)
 			if err != nil {
@@ -325,8 +349,18 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 				p.err = fmt.Errorf("commit Prometheus request group: %w", err)
 			} else {
 				p.sequence += uint64(len(payloads))
-				p.delta.groups = append(p.delta.groups, first)
+				p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: hasAux})
 				p.err = p.publishHead(batches)
+				if p.err == nil && hasAux {
+					p.auxMu.Lock()
+					for i, req := range auxRequests[:len(writes)] {
+						reject := p.aux.apply(req.tenant, req.aux, req.arrival)
+						if rejected[i] == nil {
+							rejected[i] = reject
+						}
+					}
+					p.auxMu.Unlock()
+				}
 			}
 		}
 	}
@@ -335,7 +369,7 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 	}
 }
 
-func (p *PrometheusStore) publishHead(batches map[string][]prom.FloatSeries) error {
+func (p *PrometheusStore) publishHead(batches map[string][]prom.WriteSeries) error {
 	view, count, err := prompart.PrepareFloatHead(batches)
 	if err != nil {
 		return err
@@ -343,20 +377,23 @@ func (p *PrometheusStore) publishHead(batches map[string][]prom.FloatSeries) err
 	p.reader.AppendFloatHead(view)
 	p.pendingBlocks += count
 	if p.pending == nil {
-		p.pending = make(map[string][]prom.FloatSeries)
+		p.pending = make(map[string][]prom.WriteSeries)
 	}
 	for tenant, batch := range batches {
 		p.pending[tenant] = append(p.pending[tenant], batch...)
 		for _, s := range batch {
-			p.rows += len(s.Data)
+			p.rows += len(s.Data) + len(s.Samples)
 			p.bytes += len(s.Name) + 32 + 16*len(s.Data)
+			for _, sample := range s.Samples {
+				p.bytes += typedSampleBytes(sample)
+			}
 		}
 	}
 	return nil
 }
 
 func (p *PrometheusStore) startSeal() {
-	if p.err != nil || p.sealing != nil || p.rows == 0 {
+	if p.err != nil || p.sealing != nil || p.sequence == p.sealed {
 		return
 	}
 	first, last, pending := p.sealed+1, p.sequence, p.pending

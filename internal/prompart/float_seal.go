@@ -48,7 +48,7 @@ func (s FloatSeal) Close() error {
 // PublishFloatSeal writes a generation into a private staging directory,
 // opens and verifies every part, then publishes the directory atomically.
 func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, last uint64, head FloatHead, indexed bool) (_ FloatSeal, err error) {
-	if first == 0 || last < first || len(head.blocks) == 0 {
+	if first == 0 || last < first {
 		return FloatSeal{}, errors.New("invalid or empty Prometheus seal")
 	}
 	stage := dir + ".tmp"
@@ -142,12 +142,36 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 		var ls []prom.Label
 		var samples []sample
 		var packed []byte
+		var decoder sampleDecoder
 		for i, key := range b.part.keys {
 			if err := ctx.Err(); err != nil {
 				return i, err
 			}
 			ls = ls[:0]
 			key.Range(func(l labels.Label) { ls = append(ls, prom.Label{Name: l.Name, Value: l.Value}) })
+			if b.part.liveTyped != nil && len(b.part.liveTyped[i].chunks) != 0 {
+				src := b.part.liveTyped[i]
+				samples, err := decoder.decode(ctx, src)
+				if err != nil {
+					return i, err
+				}
+				if err := builder.prepareSourceRow(ls, src); err != nil {
+					return i, err
+				}
+				r := b.part.runs[i]
+				r.Offset, r.Bytes = builder.desc.DataRawBytes, uint64(len(builder.dataRow))
+				rows.runs = append(rows.runs, r)
+				if indexed {
+					if err := index.add(key); err != nil {
+						return i, err
+					}
+				}
+				if err := builder.writeSourceRow(src, samples); err != nil {
+					return i, err
+				}
+				continue
+			}
+
 			data := b.part.live[i]
 			samples = samples[:0]
 			for _, p := range data {
@@ -248,7 +272,7 @@ func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, f
 		return FloatSeal{}, err
 	}
 	want := v2part.Provenance{Incarnation: id, Stream: floatIntakeStream, MinOrder: first, MaxOrder: last, Seq: last}
-	if m.Source != want || first == 0 || last < first || len(m.Parts) == 0 {
+	if m.Source != want || first == 0 || last < first {
 		return FloatSeal{}, errors.New("invalid or discontinuous Prometheus seal")
 	}
 	entries, err := fs.ReadDir(root.FS(), ".")

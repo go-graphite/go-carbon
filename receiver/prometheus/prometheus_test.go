@@ -18,9 +18,9 @@ import (
 	"github.com/prometheus/prometheus/prompb"
 )
 
-type appendFunc func(context.Context, string, []prom.FloatSeries) (error, error)
+type appendFunc func(context.Context, string, []prom.WriteSeries) (error, error)
 
-func (f appendFunc) AppendPrometheus(ctx context.Context, tenant string, batch []prom.FloatSeries) (error, error) {
+func (f appendFunc) AppendPrometheus(ctx context.Context, tenant string, batch []prom.WriteSeries) (error, error) {
 	return f(ctx, tenant, batch)
 }
 
@@ -44,13 +44,13 @@ func writeRequest(tenant, token string, body []byte) *http.Request {
 }
 
 func TestRemoteWriteFloatAcknowledgement(t *testing.T) {
-	started, durable := make(chan []prom.FloatSeries, 1), make(chan struct{})
+	started, durable := make(chan []prom.WriteSeries, 1), make(chan struct{})
 	tokenFile := filepath.Join(t.TempDir(), "tenant")
 	if err := os.WriteFile(tokenFile, []byte("secret\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	receiver, err := New(Options{Listen: "127.0.0.1:0", TokenFiles: map[string]string{"tenant": tokenFile}},
-		appendFunc(func(_ context.Context, tenant string, batch []prom.FloatSeries) (error, error) {
+		appendFunc(func(_ context.Context, tenant string, batch []prom.WriteSeries) (error, error) {
 			if tenant != "tenant" {
 				return nil, errors.New("unexpected tenant")
 			}

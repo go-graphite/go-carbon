@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
+	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/klauspost/compress/zstd"
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"
@@ -54,6 +56,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 		logger.Info("rebuild Prometheus seal checkpoints", zap.Error(checkpointErr))
 		p.latest = promLatest{tokens: make(map[string]uint64), points: make(map[string]points.Point)}
 		clear(p.tenantMax)
+		clear(p.aux.tenants)
 		p.checkpointChain = v2part.Digest{}
 		rebuild = make([]prompart.FloatSeal, len(generations))
 		var first uint64 = 1
@@ -92,6 +95,8 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 
 func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, journal []promRecoveryFile) (int, []prompart.FloatSeal, error) {
 	var covered int
+	var auxiliary promCheckpointAuxReplay
+	defer auxiliary.close()
 	var first uint64 = 1
 	seals := make([]prompart.FloatSeal, 0, len(generations))
 	for _, file := range generations {
@@ -102,7 +107,7 @@ func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, jour
 		if err != nil {
 			return 0, nil, err
 		}
-		groups, err := p.restoreCheckpoint(ctx, view, first, file.sequence, journal[covered:])
+		groups, err := p.restoreCheckpoint(ctx, view, first, file.sequence, journal[covered:], &auxiliary)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -138,34 +143,38 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 			return fmt.Errorf("recover Prometheus request %d: %w", first, err)
 		}
 		last := first + uint64(len(records)) - 1
-		var batches map[string][]prom.FloatSeries
+		var batches map[string][]prom.WriteSeries
 		if first > p.sealed {
-			batches = make(map[string][]prom.FloatSeries)
+			batches = make(map[string][]prom.WriteSeries)
 		} else if rebuilding >= len(rebuild) || last > generations[rebuilding].sequence {
 			return errors.New("Prometheus seal splits a durable request group")
 		}
+		hasAux := false
 		for _, record := range records {
 			raw, err = decoder.DecodeAll(record, raw[:0])
 			if err != nil {
 				return err
 			}
-			err = replay.visit(raw, batches != nil, func(tenant string, name string, last points.Point, data []points.Point) {
-				p.latest.note(p.latest.encode(name), last)
+			err = replay.visit(raw, batches != nil, func(tenant string, series prom.WriteSeries, last points.Point, h *histogramwire.Histogram) {
+				p.latest.note(p.latest.encode(series.Name), last, h)
 				p.noteTenantMax(tenant, last.Timestamp, true)
 				if batches != nil {
-					batches[tenant] = append(batches[tenant], prom.FloatSeries{Name: name, Data: data})
+					batches[tenant] = append(batches[tenant], series)
 				}
+			}, func(tenant string, batch publicprom.AuxiliaryBatch, arrival int64) {
+				hasAux = true
+				p.aux.apply(tenant, batch, arrival)
 			})
 			if err != nil {
 				return err
 			}
 		}
-		p.delta.groups = append(p.delta.groups, first)
+		p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: hasAux})
 		p.sequence = last
 		if batches == nil {
 			if last == generations[rebuilding].sequence {
 				delta := p.takeCheckpoint()
-				p.checkpointChain = p.saveCheckpoint(ctx, rebuild[rebuilding], delta.groups[0], last, p.checkpointChain, delta)
+				p.checkpointChain = p.saveCheckpoint(ctx, rebuild[rebuilding], delta.groups[0].first, last, p.checkpointChain, delta)
 				rebuilding++
 			}
 			continue
@@ -185,6 +194,53 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 	}
 	if p.sealed > p.sequence {
 		return errors.New("Prometheus seal is ahead of the durable journal")
+	}
+	return nil
+}
+
+type promCheckpointAuxReplay struct {
+	decoder *zstd.Decoder
+	replay  promJournalReplay
+	raw     []byte
+}
+
+func (r *promCheckpointAuxReplay) close() {
+	if r.decoder != nil {
+		r.decoder.Close()
+	}
+}
+
+func (r *promCheckpointAuxReplay) restore(p *PrometheusStore, file promRecoveryFile, size uint64) error {
+	if r.decoder == nil {
+		var err error
+		r.decoder, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(256<<20))
+		if err != nil {
+			return err
+		}
+	}
+	records, err := inputlog.ReadRequestSegment(file.path, file.sequence)
+	if err != nil {
+		return err
+	}
+	if uint64(len(records)) != size {
+		return errPromCheckpoint
+	}
+	var found bool
+	for _, record := range records {
+		r.raw, err = r.decoder.DecodeAll(record, r.raw[:0])
+		if err != nil {
+			return err
+		}
+		err = r.replay.visit(r.raw, false, nil, func(tenant string, batch publicprom.AuxiliaryBatch, arrival int64) {
+			found = true
+			p.aux.apply(tenant, batch, arrival)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if !found {
+		return errPromCheckpoint
 	}
 	return nil
 }

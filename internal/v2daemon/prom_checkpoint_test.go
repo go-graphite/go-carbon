@@ -82,11 +82,11 @@ func TestPrometheusSealCheckpointReplay(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			series := func(tenant, value string, ts int64, bits uint64) prom.FloatSeries {
+			series := func(tenant, value string, ts int64, bits uint64) prom.WriteSeries {
 				name := string(prom.AppendValidatedName(nil, tenant, "metric", []prom.Label{{Name: "name", Value: value}}))
-				return prom.FloatSeries{Name: name, Data: []points.Point{{Timestamp: ts, Value: math.Float64frombits(bits)}}}
+				return prom.WriteSeries{Name: name, Data: []points.Point{{Timestamp: ts, Value: math.Float64frombits(bits)}}}
 			}
-			appendSeries := func(p *PrometheusStore, tenant string, rows ...prom.FloatSeries) error {
+			appendSeries := func(p *PrometheusStore, tenant string, rows ...prom.WriteSeries) error {
 				t.Helper()
 				rejected, err := p.AppendPrometheus(t.Context(), tenant, rows)
 				if err != nil {
@@ -157,7 +157,7 @@ func TestPrometheusSealCheckpointReplay(t *testing.T) {
 			}
 			defer z.Close()
 			encoder := promJournalEncoder{zstd: z}
-			payload, err := encoder.encode(promRequest{tenant: "one", batch: []prom.FloatSeries{tail}})
+			payload, err := encoder.encode(promRequest{tenant: "one", batch: []prom.WriteSeries{tail}})
 			if err != nil {
 				t.Fatal(err)
 			}
