@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"unsafe"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
@@ -115,13 +117,7 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 			err = fmt.Errorf("invalid TSDB series: %v", p)
 		}
 	}()
-	matching := b.matching
-	series := b.index.Series
-	if b.lookups != nil {
-		matching = b.cachedMatching
-		series = b.cachedSeries
-	}
-	postings, err := matching(ctx, matchers)
+	postings, remember, err := b.visitPostings(ctx, matchers)
 	if err != nil {
 		return err
 	}
@@ -131,19 +127,32 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 	if withChunks {
 		dst = &metas
 	}
-	_, checkLabels := b.index.(*sparseIndex)
+	var check []*labels.Matcher
+	if _, sparse := b.index.(*sparseIndex); sparse && (b.lookups == nil || remember.block != nil) {
+		check = matchers
+	}
+	var scratch labels.Labels
+	var refs []storage.SeriesRef
 	for postings.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		ref := postings.At()
 		metas = metas[:0]
-		if err := series(ctx, ref, &builder, dst); err != nil {
+		seriesLabels, matches, err := b.visitSeries(ctx, ref, &builder, dst, check, &scratch)
+		if err != nil {
 			return err
 		}
-		seriesLabels := builder.Labels()
-		if checkLabels && !matchesLabels(seriesLabels, matchers) {
+		if !matches {
 			continue
+		}
+		if remember.block != nil {
+			if len(refs) == maxCachedRefs {
+				remember = postingsKey{}
+				refs = nil
+			} else {
+				refs = append(refs, ref)
+			}
 		}
 		var deleted tombstones.Intervals
 		if withChunks {
@@ -165,7 +174,14 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 	if err := postings.Err(); err != nil {
 		return err
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if remember.block != nil {
+		cost := int64(len(remember.matchers)) + int64(cap(refs))*int64(unsafe.Sizeof(storage.SeriesRef(0)))
+		b.lookups.postings.put(remember, refs, cost)
+	}
+	return nil
 }
 
 func matchesLabels(seriesLabels labels.Labels, matchers []*labels.Matcher) bool {

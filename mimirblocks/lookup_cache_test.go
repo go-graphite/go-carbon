@@ -120,15 +120,16 @@ func TestLookupCacheStreamsLargePostings(t *testing.T) {
 	for n := range refs {
 		refs[n] = storage.SeriesRef(n + 1)
 	}
-	block := &Block{index: &countedIndex{refs: refs}}
+	source := &countedIndex{refs: refs, label: "sample"}
+	block := &Block{index: source}
 	CacheIndexLookups([]*Block{block}, 1<<20)
-	postings, err := block.cachedMatching(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := index.ExpandPostings(postings)
-	if err != nil || !slices.Equal(got, refs) || len(block.lookups.postings.entries) != 0 {
-		t.Fatalf("streamed %d of %d references, exact=%t, err=%v", len(got), len(refs), slices.Equal(got, refs), err)
+	visited := 0
+	err := block.Visit(t.Context(), nil, false, func(labels.Labels, []chunks.Meta, tombstones.Intervals) error {
+		visited++
+		return nil
+	})
+	if err != nil || visited != len(refs) || source.seriesReads != len(refs) || len(block.lookups.postings.entries) != 0 {
+		t.Fatalf("streamed %d of %d references, %d reads, err=%v", visited, len(refs), source.seriesReads, err)
 	}
 }
 

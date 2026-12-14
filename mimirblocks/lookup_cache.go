@@ -111,7 +111,14 @@ func (c *lookupCache[K, V]) put(key K, value V, bytes int64) {
 	c.used += cost
 }
 
-func (b *Block) cachedMatching(ctx context.Context, matchers []*labels.Matcher) (index.Postings, error) {
+// visitPostings returns a key only when the visit can publish the final
+// references. Sparse candidate postings are a superset, so cache them only
+// after labels have been checked and the walk has completed.
+func (b *Block) visitPostings(ctx context.Context, matchers []*labels.Matcher) (index.Postings, postingsKey, error) {
+	if b.lookups == nil {
+		postings, err := b.matching(ctx, matchers)
+		return postings, postingsKey{}, err
+	}
 	var encoded []byte
 	for _, matcher := range matchers {
 		encoded = binary.AppendUvarint(encoded, uint64(matcher.Type))
@@ -122,48 +129,49 @@ func (b *Block) cachedMatching(ctx context.Context, matchers []*labels.Matcher) 
 	}
 	key := postingsKey{block: b, matchers: string(encoded)}
 	if refs, ok := b.lookups.postings.get(key); ok {
-		return index.NewListPostings(refs), ctx.Err()
+		return index.NewListPostings(refs), postingsKey{}, ctx.Err()
 	}
 	postings, err := b.matching(ctx, matchers)
-	if err != nil {
-		return nil, err
-	}
-	var refs []storage.SeriesRef
-	for len(refs) <= maxCachedRefs && postings.Next() {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		refs = append(refs, postings.At())
-	}
-	if len(refs) > maxCachedRefs {
-		return index.Merge(ctx, index.NewListPostings(refs), postings), nil
-	}
-	if err := postings.Err(); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	b.lookups.postings.put(key, refs, int64(len(key.matchers))+int64(cap(refs))*int64(unsafe.Sizeof(storage.SeriesRef(0))))
-	return index.NewListPostings(refs), nil
+	return postings, key, err
 }
 
-func (b *Block) cachedSeries(ctx context.Context, ref storage.SeriesRef, builder *labels.ScratchBuilder, metas *[]chunks.Meta) error {
-	cache := &b.lookups.series
+func (b *Block) visitSeries(ctx context.Context, ref storage.SeriesRef, builder *labels.ScratchBuilder,
+	metas *[]chunks.Meta, check []*labels.Matcher, scratch *labels.Labels,
+) (labels.Labels, bool, error) {
+	var cache *lookupCache[seriesKey, cachedSeries]
 	key := seriesKey{block: b, ref: ref, chunks: metas != nil}
-	if entry, ok := cache.get(key); ok {
-		builder.Reset()
-		builder.Assign(entry.labels)
-		if metas != nil {
-			*metas = append((*metas)[:0], entry.metas...)
+	if b.lookups != nil {
+		cache = &b.lookups.series
+		if entry, ok := cache.get(key); ok {
+			if !matchesLabels(entry.labels, check) {
+				return labels.EmptyLabels(), false, nil
+			}
+			if metas != nil {
+				*metas = append((*metas)[:0], entry.metas...)
+			}
+			return entry.labels, true, nil
 		}
-		return nil
 	}
 	if err := b.index.Series(ctx, ref, builder, metas); err != nil {
-		return err
+		return labels.EmptyLabels(), false, err
 	}
-	entry := cachedSeries{labels: builder.Labels()}
-	cost := int64(entry.labels.ByteSize())
+	var decoded labels.Labels
+	if len(check) == 0 {
+		decoded = builder.Labels()
+	} else {
+		// The scratch label buffer belongs to this visit. Only a series
+		// that passes every matcher needs an owned copy.
+		builder.Overwrite(scratch)
+		if !matchesLabels(*scratch, check) {
+			return labels.EmptyLabels(), false, nil
+		}
+		decoded = scratch.Copy()
+	}
+	if cache == nil {
+		return decoded, true, nil
+	}
+	entry := cachedSeries{labels: decoded}
+	cost := int64(decoded.ByteSize())
 	if metas != nil {
 		cost += int64(len(*metas)) * int64(unsafe.Sizeof(chunks.Meta{}))
 	}
@@ -174,5 +182,5 @@ func (b *Block) cachedSeries(ctx context.Context, ref storage.SeriesRef, builder
 		}
 		cache.put(key, entry, cost)
 	}
-	return nil
+	return decoded, true, nil
 }
