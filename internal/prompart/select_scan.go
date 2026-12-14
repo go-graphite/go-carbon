@@ -24,6 +24,9 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		return p.selectFloatHead(ctx, plan, accounting, rows)
 	}
 	data := partFrameCursor{ctx: ctx, part: p, s3Reads: plan.s3Reads}
+	if p.s3Data == nil {
+		data.admission = plan.frameAdmission
+	}
 	var chunkPlan *sourceChunkPlan
 	if caches != nil {
 		data.cache = &caches.blocks

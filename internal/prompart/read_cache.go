@@ -8,6 +8,7 @@ import (
 	"hash/maphash"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/prom"
@@ -149,7 +150,26 @@ func (c *matcherCache) compileMatcher(m prom.Matcher) (*labels.Matcher, error) {
 
 type decodedFrameCache struct {
 	byteCache[blockKey, []byte]
-	loading map[blockKey]*frameLoad // guarded by the LRU mutex
+	loading      map[blockKey]*frameLoad // guarded by the LRU mutex
+	loadingBytes int64
+}
+
+// All decode lanes of a Select share the bytes it can replace once a
+// cache is full. Empty space is still available to the first reader.
+type frameAdmission struct {
+	remaining atomic.Int64
+}
+
+func (a *frameAdmission) replace(charge int64) bool {
+	for {
+		remaining := a.remaining.Load()
+		if remaining < charge {
+			return false
+		}
+		if a.remaining.CompareAndSwap(remaining, remaining-charge) {
+			return true
+		}
+	}
 }
 
 type frameLoad struct {
@@ -158,9 +178,10 @@ type frameLoad struct {
 	err  error
 }
 
-// verified coalesces cacheable local misses. Only the loader reads the file;
-// a waiter's context can end without invalidating the shared frame.
-func (c *decodedFrameCache) verified(ctx context.Context, key blockKey, read func() ([]byte, error)) ([]byte, error) {
+// verified coalesces admitted misses. A waiter can cancel without discarding
+// the shared frame. A miss past the Select's replacement limit can borrow
+// cursor scratch because its decoded bytes stay private to that cursor.
+func (c *decodedFrameCache) verified(ctx context.Context, key blockKey, size int64, admission *frameAdmission, read func(owned bool) ([]byte, error)) ([]byte, error) {
 	c.mu.Lock()
 	if raw, ok := c.getLocked(key); ok {
 		c.mu.Unlock()
@@ -175,15 +196,22 @@ func (c *decodedFrameCache) verified(ctx context.Context, key blockKey, read fun
 			return pending.raw, pending.err
 		}
 	}
+	charge := size + cacheEntryOverhead
+	if admission != nil && c.stats.bytes+c.loadingBytes > c.budget-charge && !admission.replace(charge) {
+		c.mu.Unlock()
+		return read(false)
+	}
 	pending := &frameLoad{done: make(chan struct{})}
 	if c.loading == nil {
 		c.loading = make(map[blockKey]*frameLoad)
 	}
 	c.loading[key] = pending
+	c.loadingBytes += charge
 	c.mu.Unlock()
 
-	pending.raw, pending.err = read()
+	pending.raw, pending.err = read(true)
 	c.mu.Lock()
+	c.loadingBytes -= charge
 	if pending.err == nil {
 		c.putLocked(key, pending.raw, int64(cap(pending.raw))+cacheEntryOverhead)
 	}

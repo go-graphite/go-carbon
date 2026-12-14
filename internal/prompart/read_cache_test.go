@@ -22,15 +22,16 @@ func TestVerifiedFrameCacheSharesMiss(t *testing.T) {
 		caches.shardLocal(maxLocalReadCacheShards)
 		cache := caches.local.blocksFor(key)
 		want := make([]byte, dataBlockSize)
+		admission := &frameAdmission{}
 		release := make(chan struct{})
 		var reads int
-		read := func() ([]byte, error) {
+		read := func(bool) ([]byte, error) {
 			reads++
 			<-release
 			return want, nil
 		}
 		load := func(ctx context.Context) {
-			raw, err := cache.verified(ctx, key, read)
+			raw, err := cache.verified(ctx, key, dataBlockSize, admission, read)
 			if err != nil || len(raw) != len(want) || &raw[0] != &want[0] {
 				t.Error("load did not share the verified frame", err)
 			}
@@ -41,7 +42,7 @@ func TestVerifiedFrameCacheSharesMiss(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		go func() {
-			if raw, err := cache.verified(ctx, key, read); raw != nil || !errors.Is(err, context.Canceled) {
+			if raw, err := cache.verified(ctx, key, dataBlockSize, admission, read); raw != nil || !errors.Is(err, context.Canceled) {
 				t.Error("cancelled waiter did not leave the shared load", err)
 			}
 		}()
@@ -119,9 +120,9 @@ func TestSingleReadCachesMatchMaster(t *testing.T) {
 					result := postingsResult{ranges: []rowRange{{uint32(step.key), uint32(step.key) + 1}}}
 					postings.put(pk, result, charge)
 					cache.put(pk, result, charge)
-					load := func() ([]byte, error) { return raw, nil }
-					want, wantErr := frames.verified(t.Context(), bk, load)
-					got, err := caches.blocks.verified(t.Context(), bk, load)
+					load := func(bool) ([]byte, error) { return raw, nil }
+					want, wantErr := frames.verified(t.Context(), bk, charge, nil, load)
+					got, err := caches.blocks.verified(t.Context(), bk, charge, nil, load)
 					if err != wantErr || !bytes.Equal(got, want) {
 						t.Fatalf("step %d: verified frame differs from master", i)
 					}
@@ -518,7 +519,7 @@ func TestLocalDecodedFrameCacheProtectsReusedFrames(t *testing.T) {
 	}}
 	load := func(frame uint64) []byte {
 		t.Helper()
-		got, err := cache.verified(t.Context(), blockKey{frame: frame}, func() ([]byte, error) {
+		got, err := cache.verified(t.Context(), blockKey{frame: frame}, dataBlockSize, nil, func(bool) ([]byte, error) {
 			raw := make([]byte, dataBlockSize)
 			raw[0] = byte(frame)
 			return raw, nil
@@ -559,6 +560,47 @@ func TestLocalDecodedFrameCacheProtectsReusedFrames(t *testing.T) {
 		shard := &caches.local.blocks[i]
 		if shard.protectedBudget != shard.budget/4*3 {
 			t.Fatalf("shard of %d bytes protects %d bytes", shard.budget, shard.protectedBudget)
+		}
+	}
+}
+
+func TestLocalFrameCacheBoundsScanReplacement(t *testing.T) {
+	const charge = dataBlockSize + cacheEntryOverhead
+	caches := [2]decodedFrameCache{}
+	admission := &frameAdmission{}
+	admission.remaining.Store(charge)
+	scratch := make([]byte, dataBlockSize)
+	load := func(cache *decodedFrameCache, frame uint64, shouldOwn bool) {
+		t.Helper()
+		raw, err := cache.verified(t.Context(), blockKey{frame: frame}, dataBlockSize, admission, func(owned bool) ([]byte, error) {
+			if owned != shouldOwn {
+				t.Errorf("frame %d owned=%v, want %v", frame, owned, shouldOwn)
+			}
+			dst := scratch
+			if owned {
+				dst = make([]byte, dataBlockSize)
+			}
+			dst[0] = byte(frame)
+			return dst, nil
+		})
+		if err != nil || len(raw) != dataBlockSize || raw[0] != byte(frame) {
+			t.Fatalf("frame %d returned the wrong data: %v", frame, err)
+		}
+	}
+	for i := range caches {
+		caches[i].budget = 2 * charge
+		load(&caches[i], 1, true)
+		load(&caches[i], 2, true)
+	}
+	load(&caches[0], 3, true)
+	for frame := uint64(4); frame < 20; frame++ {
+		load(&caches[0], frame, false)
+		load(&caches[1], frame, false)
+	}
+	for i, frame := range []uint64{3, 1} {
+		raw, ok := caches[i].get(blockKey{frame: frame})
+		if !ok || raw[0] != byte(frame) || caches[i].snapshot().bytes != 2*charge {
+			t.Fatalf("scan displaced retained frame %d or exceeded the budget", frame)
 		}
 	}
 }

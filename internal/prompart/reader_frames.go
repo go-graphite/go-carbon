@@ -96,6 +96,7 @@ type partFrameCursor struct {
 	part        *sealedPart
 	cache       *decodedFrameCache
 	frameShards *localReadCacheShards
+	admission   *frameAdmission
 	reader      *partFrameReader
 	section     io.SectionReader
 	remote      bytes.Reader
@@ -201,13 +202,13 @@ func (c *partFrameCursor) loadFrame(frame uint64) error {
 	cache := c.frameCache(key)
 	size := min(c.part.desc.DataRawBytes-frame*dataBlockSize, dataBlockSize)
 	if c.part.frameDigests != nil && cache != nil && cache.fits(int64(size)) {
-		raw, err := cache.verified(c.ctx, key, func() ([]byte, error) {
+		raw, err := cache.verified(c.ctx, key, int64(size), c.admission, func(owned bool) ([]byte, error) {
 			if c.part.s3Data == nil {
 				if raw := c.splitLocalDecode(frame); raw != nil {
 					return raw, nil
 				}
 			}
-			return c.readFrame(frame, size, result, prefetched, true)
+			return c.readFrame(frame, size, result, prefetched, owned)
 		})
 		if err != nil {
 			return err
@@ -287,12 +288,10 @@ func (c *partFrameCursor) readFrame(frame, size uint64, result s3FrameResult, pr
 	if c.part.frameDigests != nil {
 		c.reader.digest = &c.part.frameDigests[frame]
 	}
+	if c.part.s3Data == nil && c.reader.digest != nil && end-begin <= int64(len(c.reader.buf)) {
+		return c.reader.decodeVerifiedLocalFrame(c.part.data, begin, end, uint32(size), owned)
+	}
 	if owned {
-		// Decode directly into the immutable cache entry, leaving cursor
-		// scratch available for reads that do not fit the cache.
-		if c.part.s3Data == nil && end-begin <= int64(len(c.reader.buf)) {
-			return c.reader.decodeVerifiedLocalFrame(c.part.data, begin, end, uint32(size))
-		}
 		return c.reader.decodeFrame(make([]byte, 0, int(size)), uint32(size))
 	}
 	if err := c.reader.nextFrame(); err != nil {
