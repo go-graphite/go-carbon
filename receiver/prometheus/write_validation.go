@@ -65,6 +65,10 @@ func (rcv *Receiver) writeTenant(r *http.Request) (string, int, error) {
 const tenantLimitHelp = ". To adjust the related per-tenant limit, configure -%s, or contact your service administrator."
 
 func validateWriteSeriesLabels(ls []prom.Label, maxLabels int) (string, error) {
+	return validateWriteSeriesLabelsWithScheme(ls, maxLabels, model.LegacyValidation)
+}
+
+func validateWriteSeriesLabelsWithScheme(ls []prom.Label, maxLabels int, scheme model.ValidationScheme) (string, error) {
 	metric := ""
 	for _, l := range ls {
 		if l.Name == prom.NameLabel {
@@ -75,7 +79,6 @@ func validateWriteSeriesLabels(ls []prom.Label, maxLabels int) (string, error) {
 	if metric == "" {
 		return "", errors.New("received series has no metric name (err-mimir-missing-metric-name)")
 	}
-	scheme := model.LegacyValidation
 	if !scheme.IsValidMetricName(metric) {
 		sanitized := strings.Map(func(r rune) rune {
 			if r > 127 {
@@ -124,6 +127,7 @@ type writeSeriesCollector struct {
 	tenant    string
 	now       time.Time
 	maxLabels int
+	allowUTF8 bool
 	batch     []prom.WriteSeries
 	name      []byte
 	rejected  error
@@ -149,7 +153,11 @@ func (c *writeSeriesCollector) add(ls []prom.Label, data []points.Point) error {
 func (c *writeSeriesCollector) seriesName(ls []prom.Label) (string, []prom.Label) {
 	ls = slices.DeleteFunc(ls, func(l prom.Label) bool { return l.Value == "" })
 	slices.SortStableFunc(ls, func(a, b prom.Label) int { return strings.Compare(a.Name, b.Name) })
-	metric, err := validateWriteSeriesLabels(ls, c.maxLabels)
+	scheme := model.LegacyValidation
+	if c.allowUTF8 {
+		scheme = model.UTF8Validation
+	}
+	metric, err := validateWriteSeriesLabelsWithScheme(ls, c.maxLabels, scheme)
 	if err != nil {
 		c.reject(err)
 		return "", nil

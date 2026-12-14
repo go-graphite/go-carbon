@@ -37,6 +37,7 @@ type typedSink interface {
 }
 
 type Options struct {
+	OTLP           *OTLPOptions      `toml:"otlp,omitempty"`
 	Listen         string            `toml:"listen"`
 	TenantHeader   string            `toml:"tenant-header,omitempty"`
 	TokenFiles     map[string]string `toml:"token-files,omitempty"`
@@ -103,6 +104,21 @@ func New(options Options, sink Sink) (*Receiver, error) {
 		tokens[tenant] = sha256.Sum256([]byte(token))
 	}
 
+	var otlp *otlpSettings
+	var otlpSink typedSink
+	if options.OTLP != nil && options.OTLP.Enabled {
+		settings, err := options.OTLP.settings(options.MaxMessageSize)
+		if err != nil {
+			return nil, err
+		}
+		var ok bool
+		otlpSink, ok = sink.(typedSink)
+		if !ok {
+			return nil, errors.New("OTLP requires a typed durable Prometheus sink")
+		}
+		otlp = &settings
+	}
+
 	listener, err := net.Listen("tcp", options.Listen)
 	if err != nil {
 		return nil, err
@@ -123,6 +139,9 @@ func New(options Options, sink Sink) (*Receiver, error) {
 	mux := http.NewServeMux()
 	mux.Handle("POST /api/v1/push", rcv)
 	mux.Handle("POST /api/v1/write", rcv)
+	if otlp != nil {
+		mux.HandleFunc("/otlp/v1/metrics", rcv.otlpHandler(*otlp, otlpSink))
+	}
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "ready\n")
 	})
