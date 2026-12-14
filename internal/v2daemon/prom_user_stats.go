@@ -18,6 +18,11 @@ type promIngestionRate struct {
 	initialized bool
 }
 
+type promTenantIngestionRates struct {
+	api  promIngestionRate
+	rule promIngestionRate
+}
+
 func (r *promIngestionRate) advance(tick int64) {
 	if tick <= r.tick {
 		return
@@ -38,33 +43,38 @@ func (r *promIngestionRate) advance(tick int64) {
 
 func (p *PrometheusStore) recordPromIngestion(tenant string, now time.Time, count int, rule bool) {
 	tick := int64(now.Sub(p.rateStart) / promRatePeriod)
-	rates := p.rates
-	if rule {
-		if p.ruleRates == nil {
-			p.ruleRates = make(map[string]promIngestionRate)
-		}
-		rates = p.ruleRates
-	}
-	rate, ok := rates[tenant]
+	rates, ok := p.rates[tenant]
 	if !ok {
-		rate.tick = tick
+		// Both rate windows begin when the tenant starts ingesting. A
+		// source with no events still passes through its first tick.
+		rates.api.tick = tick
+		rates.rule.tick = tick
+	}
+	rate := &rates.api
+	if rule {
+		rate = &rates.rule
 	}
 	rate.advance(tick)
 	rate.pending += uint64(count)
-	rates[tenant] = rate
+	p.rates[tenant] = rates
 }
 
 func (p *PrometheusStore) ReadPromUserStats(ctx context.Context, tenant string) (prom.UserStats, error) {
+	if err := ctx.Err(); err != nil {
+		return prom.UserStats{}, err
+	}
 	p.accountingMu.RLock()
 	defer p.accountingMu.RUnlock()
 	if p.accountingFailed {
 		return prom.UserStats{}, errors.New("Prometheus intake accounting unavailable")
 	}
 	tick := int64(time.Since(p.rateStart) / promRatePeriod)
-	apiRate, ruleRate := p.rates[tenant], p.ruleRates[tenant]
-	apiRate.advance(tick)
-	ruleRate.advance(tick)
-	value, api, rules := math.Round(apiRate.value+ruleRate.value), math.Round(apiRate.value), math.Round(ruleRate.value)
+	rates := p.rates[tenant]
+	rates.api.advance(tick)
+	rates.rule.advance(tick)
+	// A single classic Mimir replica rounds the ingester rates at the
+	// distributor. The total is formed before rounding either source.
+	value, api, rules := math.Round(rates.api.value+rates.rule.value), math.Round(rates.api.value), math.Round(rates.rule.value)
 	stats := prom.UserStats{IngestionRate: &value, APIIngestionRate: &api, RuleIngestionRate: &rules}
 	prefix := promTenantPrefix(tenant)
 	for key, sample := range p.latest.points {

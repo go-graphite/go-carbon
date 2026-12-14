@@ -109,8 +109,7 @@ type PrometheusStore struct {
 	rateBuckets      map[string]prom.WriteBucket
 	ingesterID       string
 	activityTimeout  time.Duration
-	rates            map[string]promIngestionRate
-	ruleRates        map[string]promIngestionRate
+	rates            map[string]promTenantIngestionRates
 	rateStart        time.Time
 	accountingMu     sync.RWMutex // Admission and publication share a committed view.
 	accountingFailed bool
@@ -163,7 +162,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
 		tenantMax: make(map[string]int64),
 		heads:     make(map[string]*promHeadCensus),
-		limits:    cfg.Limits, activityTimeout: cfg.ActivityTimeout, rates: make(map[string]promIngestionRate),
+		limits:    cfg.Limits, activityTimeout: cfg.ActivityTimeout, rates: make(map[string]promTenantIngestionRates),
 		aux:    promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: cfg.MaxExemplars, recovering: true},
 		window: cfg.OutOfOrderWindow, interval: cfg.SealInterval, maxRows: cfg.SealMaxRows,
 		writes: make(chan promWrite), stop: make(chan struct{}), done: make(chan struct{}),
@@ -256,6 +255,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		}
 	}
 	p.rateStart = time.Now()
+	for tenant := range p.heads {
+		p.rates[tenant] = promTenantIngestionRates{}
+	}
 	go p.run()
 	return p, nil
 }

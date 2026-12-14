@@ -148,7 +148,7 @@ func TestPrometheusMetadataAdmission(t *testing.T) {
 
 func TestPrometheusUserStatsSeparatesRuleAndAPIRates(t *testing.T) {
 	start := time.Now().Add(-promRatePeriod)
-	p := &PrometheusStore{rateStart: start, rates: make(map[string]promIngestionRate)}
+	p := &PrometheusStore{rateStart: start, rates: make(map[string]promTenantIngestionRates)}
 	p.recordPromIngestion("one", start, 31, false)
 	p.recordPromIngestion("one", start, 41, true)
 	stats, err := p.ReadPromUserStats(t.Context(), "one")
@@ -213,5 +213,16 @@ func TestPrometheusUnsetLimitsDoNotAllocatePerSample(t *testing.T) {
 		if one != many || many != baseline {
 			t.Fatalf("typed=%v: %.1f allocation(s) for one sample, %.1f for 64, baseline %.1f", typed, one, many, baseline)
 		}
+	}
+}
+
+func TestPrometheusUserStatsStartsBothSourcesAtFirstTenantTick(t *testing.T) {
+	start := time.Now().Add(-2 * promRatePeriod)
+	p := &PrometheusStore{rateStart: start, rates: make(map[string]promTenantIngestionRates)}
+	p.recordPromIngestion("one", start, 150, false)
+	p.recordPromIngestion("one", start.Add(promRatePeriod), 150, true)
+	stats, err := p.ReadPromUserStats(t.Context(), "one")
+	if err != nil || *stats.IngestionRate != 10 || *stats.APIIngestionRate != 8 || *stats.RuleIngestionRate != 2 {
+		t.Fatalf("unexpected stats %+v, error %v", stats, err)
 	}
 }

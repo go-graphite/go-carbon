@@ -32,17 +32,21 @@ func (p *PrometheusStore) capturePromCardinality(ctx context.Context, tenant str
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		if !activityTenantKey(key, prefix, p.latest.names) || !p.promHeadContains(tenant, key, point.Timestamp) {
+		if !activityTenantKey(key, prefix, p.latest.names) {
 			continue
 		}
+		resident := p.promHeadContains(tenant, key, point.Timestamp)
 		empty := head != nil && head.exceptions[key].kind == promHeadEmpty
 		active := !empty && point.receivedMS != 0 && point.receivedMS >= cutoff
-		if mode == prom.CardinalityActive && !active {
+		if (mode == prom.CardinalityActive && !active) || (mode != prom.CardinalityActive && !resident) {
 			continue
 		}
 		var row prom.CardinalitySeries
 		if mode != prom.CardinalityInMemory && active {
 			row.Active = true
+			// The receipt tracker can outlive the head posting. Only
+			// active totals include these rows after a head cut.
+			row.Compacted = !resident
 			row.HistogramBuckets = activityHistogramBuckets(p.latest.histograms[key])
 		}
 		entries = append(entries, promCardinalityEntry{key: key, point: point, row: row})

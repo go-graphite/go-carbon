@@ -1,6 +1,7 @@
 package carbonserver
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/common/model"
@@ -26,25 +28,73 @@ func (l *CarbonserverListener) SetPromOwnerAccounting(accounting promOwnerAccoun
 	l.promOwnerAccounting = accounting
 }
 
-const promNativeCardinalityPrefix = "/prometheus/api/v1/cardinality/"
+const (
+	promNativeCardinalityPrefix = "/prometheus/api/v1/cardinality/"
+	promCardinalityMaxBytes     = 400 << 20
+)
+
+var errPromActiveResponseTooLarge = errors.New("response too large: try increasing the requested shard count")
 
 func (l *CarbonserverListener) registerPromOwnerAccounting(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/v1/user_stats", l.promNativeUserStats)
+	mux.HandleFunc("/api/v1/user_stats", l.promNativeUserStats)
 	for _, operation := range []string{"label_names", "label_values", "active_series", "active_native_histogram_metrics"} {
-		for _, method := range []string{"GET ", "POST "} {
-			mux.HandleFunc(method+promNativeCardinalityPrefix+operation, l.promNativeCardinality)
-		}
+		mux.HandleFunc(promNativeCardinalityPrefix+operation, l.promNativeCardinality)
 	}
+}
+
+// Only the native routes use Mimir's tenant and error framing. The backend
+// protocol has its own existing header contract.
+func promOwnerTenant(w http.ResponseWriter, r *http.Request) (string, bool) {
+	values := r.Header.Values("X-Scope-OrgID")
+	if len(values) > 1 {
+		http.Error(w, "multiple org IDs present", http.StatusUnauthorized)
+		return "", false
+	}
+	tenant := r.Header.Get("X-Scope-OrgID")
+	unique := make(map[string]struct{})
+	for id := range strings.SplitSeq(tenant, "|") {
+		switch {
+		case id == "":
+			continue
+		case id == "." || id == "..":
+			http.Error(w, "tenant ID is '.' or '..'", http.StatusUnauthorized)
+			return "", false
+		case len(id) > 150:
+			http.Error(w, "tenant ID is too long: max 150 characters", http.StatusUnauthorized)
+			return "", false
+		}
+		for i := range len(id) {
+			c := id[i]
+			if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || strings.ContainsRune("!-_.*'()", rune(c))) {
+				http.Error(w, fmt.Sprintf("tenant ID '%s' contains unsupported character '%c'", id, c), http.StatusUnauthorized)
+				return "", false
+			}
+		}
+		unique[id] = struct{}{}
+	}
+	switch len(unique) {
+	case 0:
+		http.Error(w, "no org id", http.StatusUnauthorized)
+	case 1:
+		for id := range unique {
+			return id, true
+		}
+	default:
+		http.Error(w, fmt.Sprintf("too many tenant IDs present in the request. max: 1 actual: %d", len(unique)), http.StatusUnprocessableEntity)
+	}
+	return "", false
 }
 
 type promCardinalityRequest struct {
 	mode       prom.CardinalityMode
 	matchers   []*labels.Matcher
-	names      []string
+	names      map[string]int
 	limit      int
 	active     bool
 	histograms bool
 	values     bool
+	shardIndex uint64
+	shardCount uint64
 }
 
 func parsePromCardinalityRequest(operation string, form url.Values) (promCardinalityRequest, error) {
@@ -52,6 +102,19 @@ func parsePromCardinalityRequest(operation string, form url.Values) (promCardina
 	req.histograms = operation == "active_native_histogram_metrics"
 	req.active = operation == "active_series" || req.histograms
 	req.values = operation == "label_values"
+	if req.values {
+		names := form["label_names[]"]
+		if len(names) == 0 {
+			return req, errors.New("'label_names[]' param is required")
+		}
+		req.names = make(map[string]int, len(names))
+		for _, name := range names {
+			if !model.UTF8Validation.IsValidLabelName(name) {
+				return req, fmt.Errorf("invalid 'label_names' param '%s'", name)
+			}
+			req.names[name]++
+		}
+	}
 	selectors := form["selector"]
 	switch {
 	case len(selectors) > 1:
@@ -68,17 +131,6 @@ func parsePromCardinalityRequest(operation string, form url.Values) (promCardina
 	if req.active {
 		req.mode = prom.CardinalityActive
 		return req, nil
-	}
-	if req.values {
-		req.names = form["label_names[]"]
-		if len(req.names) == 0 {
-			return req, errors.New("'label_names[]' param is required")
-		}
-		for _, name := range req.names {
-			if !model.UTF8Validation.IsValidLabelName(name) {
-				return req, fmt.Errorf("invalid 'label_names' param '%s'", name)
-			}
-		}
 	}
 	if raw := form["limit"]; len(raw) != 0 {
 		if len(raw) != 1 {
@@ -104,6 +156,30 @@ func parsePromCardinalityRequest(operation string, form url.Values) (promCardina
 		}
 	}
 	return req, nil
+}
+
+func (r *promCardinalityRequest) parseShard() error {
+	for i, m := range r.matchers {
+		if m.Name != "__query_shard__" || m.Type != labels.MatchEqual {
+			continue
+		}
+		left, right, found := strings.Cut(m.Value, "_of_")
+		index, indexErr := strconv.ParseUint(left, 10, 64)
+		count, countErr := strconv.ParseUint(right, 10, 64)
+		if !found || strings.Contains(right, "_") || indexErr != nil || countErr != nil || index == 0 || index > count {
+			detail := fmt.Sprintf("invalid shard ID: %q", m.Value)
+			if found && !strings.Contains(right, "_") {
+				if err := cmp.Or(indexErr, countErr); err != nil {
+					detail += ": " + err.Error()
+				}
+			}
+			return errors.New("rpc error: code = Internal desc = error listing active series: error removing shard matcher: " + detail)
+		}
+		r.matchers = slices.Delete(r.matchers, i, i+1)
+		r.shardIndex, r.shardCount = index-1, count
+		break
+	}
+	return nil
 }
 
 type promLabelNameCount struct {
@@ -132,22 +208,47 @@ type promBucketCardinality struct {
 	Max     int     `json:"max_bucket_count"`
 }
 
+type promActiveSeries struct {
+	Data []labels.Labels `json:"data"`
+}
+
 func (l *CarbonserverListener) promNativeCardinality(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	tenant, ok := promAuxiliaryTenant(w, r)
+	tenant, ok := promOwnerTenant(w, r)
 	if !ok {
 		return
 	}
+	operation := strings.TrimPrefix(r.URL.Path, promNativeCardinalityPrefix)
+	labelEndpoint := operation == "label_names" || operation == "label_values"
+	badForm := func(err error) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		writePromOwnerJSON(w, struct {
+			Status string `json:"status"`
+			Kind   string `json:"errorType"`
+			Error  string `json:"error"`
+		}{"error", "bad_data", err.Error()}, false)
+	}
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		badForm(err)
 		return
 	}
-	req, err := parsePromCardinalityRequest(r.URL.Path[len(promNativeCardinalityPrefix):], r.Form)
+	req, err := parsePromCardinalityRequest(operation, r.Form)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		if labelEndpoint {
+			badForm(err)
+		} else {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
+		return
+	}
+	if n := len(r.Form["label_names[]"]); req.values && n > 100 {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprintf(w, "label values cardinality request label names limit (limit: 100 actual: %d) exceeded", n)
 		return
 	}
 	ctx := r.Context()
@@ -159,15 +260,37 @@ func (l *CarbonserverListener) promNativeCardinality(w http.ResponseWriter, r *h
 	ret := promCardinalityResponse{
 		req: req, labels: make(map[string]map[string]int),
 		active: make([]labels.Labels, 0), histograms: make(map[string]promBucketCardinality),
+		maxBytes: promCardinalityMaxBytes,
 	}
-	if req.values {
-		for _, name := range req.names {
-			ret.labels[name] = make(map[string]int)
+	if req.active {
+		if shardErr := ret.req.parseShard(); shardErr != nil {
+			// A malformed shard is rejected by an ingester with this
+			// tenant's TSDB, including when its resident series are idle.
+			if err := l.promOwnerAccounting.ReadPromCardinality(ctx, tenant, prom.CardinalityInMemory, func(prom.CardinalitySeries) error {
+				return shardErr
+			}); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			writePromOwnerJSON(w, ret.body(), true)
+			return
 		}
+		if len(ret.req.matchers) == 0 {
+			writePromOwnerJSON(w, ret.body(), true)
+			return
+		}
+	}
+	if operation == "label_names" && req.mode == prom.CardinalityActive && len(req.matchers) != 0 {
+		req.mode = prom.CardinalityCombined
+		ret.pairs = make(map[labels.Label]uint8)
 	}
 	err = l.promOwnerAccounting.ReadPromCardinality(ctx, tenant, req.mode, ret.add)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		if errors.Is(err, errPromActiveResponseTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 	writePromOwnerJSON(w, ret.body(), req.active)
@@ -177,21 +300,70 @@ type promCardinalityResponse struct {
 	req        promCardinalityRequest
 	total      int
 	labels     map[string]map[string]int
+	pairs      map[labels.Label]uint8
 	active     []labels.Labels
 	histograms map[string]promBucketCardinality
+	maxBytes   int
+	size       int
+	scratch    []byte
 }
+
+const (
+	promLabelSelected uint8 = 1 << iota
+	promLabelActive
+)
 
 func (r *promCardinalityResponse) add(row prom.CardinalitySeries) error {
 	r.total++
+	if row.Compacted {
+		return nil
+	}
+	matches := true
 	for _, m := range r.req.matchers {
 		if !m.Matches(row.Labels.Get(m.Name)) {
-			return nil
+			matches = false
+			break
 		}
 	}
+	if r.pairs != nil {
+		var flags uint8
+		if matches {
+			flags |= promLabelSelected
+		}
+		if row.Active {
+			flags |= promLabelActive
+		}
+		if flags != 0 {
+			return row.Labels.Validate(func(label labels.Label) error {
+				before := r.pairs[label]
+				after := before | flags
+				r.pairs[label] = after
+				if before != after && after == promLabelSelected|promLabelActive {
+					return r.addLabel(label, 1)
+				}
+				return nil
+			})
+		}
+		return nil
+	}
+	if !matches {
+		return nil
+	}
 	if r.req.active {
+		if r.req.shardCount != 0 && labels.StableHash(row.Labels)%r.req.shardCount != r.req.shardIndex {
+			return nil
+		}
+		if r.req.histograms && row.HistogramBuckets == nil {
+			return nil
+		}
+		r.scratch = row.Labels.Bytes(r.scratch)
+		r.size += len(r.scratch)
+		if r.size > r.maxBytes {
+			return errPromActiveResponseTooLarge
+		}
 		if !r.req.histograms {
 			r.active = append(r.active, row.Labels)
-		} else if row.HistogramBuckets != nil {
+		} else {
 			name, count := row.Labels.Get(labels.MetricName), *row.HistogramBuckets
 			entry := r.histograms[name]
 			if entry.Series == 0 {
@@ -204,17 +376,32 @@ func (r *promCardinalityResponse) add(row prom.CardinalitySeries) error {
 		}
 		return nil
 	}
-	row.Labels.Range(func(label labels.Label) {
-		values := r.labels[label.Name]
-		if values == nil {
-			if r.req.values {
-				return
-			}
-			values = make(map[string]int)
-			r.labels[label.Name] = values
+	return row.Labels.Validate(func(label labels.Label) error {
+		count := 1
+		if r.req.values {
+			count = r.req.names[label.Name]
 		}
-		values[label.Value]++
+		if count != 0 {
+			return r.addLabel(label, count)
+		}
+		return nil
 	})
+}
+
+func (r *promCardinalityResponse) addLabel(label labels.Label, count int) error {
+	values := r.labels[label.Name]
+	if values == nil {
+		values = make(map[string]int)
+		r.labels[label.Name] = values
+		r.size += len(label.Name)
+	}
+	if !r.req.values && values[label.Value] == 0 {
+		r.size += len(label.Value)
+		if r.size > r.maxBytes {
+			return fmt.Errorf("size of distinct label names and values is greater than %d bytes", r.maxBytes)
+		}
+	}
+	values[label.Value] += count
 	return nil
 }
 
@@ -231,9 +418,8 @@ func (r *promCardinalityResponse) body() any {
 			Data []promBucketCardinality `json:"data"`
 		}{rows}
 	case r.req.active:
-		return struct {
-			Data []labels.Labels `json:"data"`
-		}{r.active}
+		slices.SortFunc(r.active, labels.Compare)
+		return promActiveSeries{Data: r.active}
 	case r.req.values:
 		return r.labelValueCounts()
 	default:
@@ -282,7 +468,13 @@ func (r *promCardinalityResponse) labelValueCounts() any {
 }
 
 func writePromOwnerJSON(w http.ResponseWriter, v any, active bool) {
-	raw, err := json.Marshal(v)
+	var raw []byte
+	var err error
+	if series, ok := v.(promActiveSeries); ok {
+		raw, err = marshalPromActiveSeries(series.Data)
+	} else {
+		raw, err = json.Marshal(v)
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -293,4 +485,22 @@ func writePromOwnerJSON(w http.ResponseWriter, v any, active bool) {
 		w.Header().Set("X-Mimir-Stream-Grpc-Response", "true")
 	}
 	_, _ = w.Write(raw)
+}
+
+func marshalPromActiveSeries(rows []labels.Labels) ([]byte, error) {
+	var out bytes.Buffer
+	out.WriteString(`{"data":[`)
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	for i, row := range rows {
+		if i != 0 {
+			out.WriteByte(',')
+		}
+		if err := encoder.Encode(row.Map()); err != nil {
+			return nil, err
+		}
+		out.Truncate(out.Len() - 1) // Encoder's trailing newline.
+	}
+	out.WriteString("]}")
+	return out.Bytes(), nil
 }

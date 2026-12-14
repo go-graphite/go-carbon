@@ -46,41 +46,44 @@ func TestPromHeadCensusCompactionAndLateSeriesRecovery(t *testing.T) {
 			t.Fatalf("write %s: reject=%v, err=%v, wanted %q", name, rejected, err, wantError)
 		}
 	}
-	stats := func(head, active int) {
+	stats := func(head, active, compacted int) {
 		t.Helper()
 		s, err := p.ReadPromUserStats(t.Context(), tenant)
 		if err != nil || s.NumSeries != uint64(head) {
 			t.Fatalf("head=%d, err=%v, wanted %d", s.NumSeries, err, head)
 		}
-		count := 0
-		err = p.ReadPromCardinality(t.Context(), tenant, publicprom.CardinalityActive, func(publicprom.CardinalitySeries) error {
+		count, cut := 0, 0
+		err = p.ReadPromCardinality(t.Context(), tenant, publicprom.CardinalityActive, func(row publicprom.CardinalitySeries) error {
 			count++
+			if row.Compacted {
+				cut++
+			}
 			return nil
 		})
-		if err != nil || count != active {
-			t.Fatalf("active=%d, err=%v, wanted %d", count, err, active)
+		if err != nil || count != active || cut != compacted {
+			t.Fatalf("active=%d, compacted=%d, err=%v, wanted %d/%d", count, cut, err, active, compacted)
 		}
 	}
 	write("old", start, "", false)
 	write("bridge", start+1, "", false)
 	write("bridge", start+3*hour, "", false)
-	stats(2, 2)
+	stats(2, 2, 0)
 	write("bridge", start+3*hour+1, "", false)
-	stats(1, 1)
+	stats(1, 2, 1)
 	edge := start - 3*hour + 1
 	write("too_old", edge-1, "err-mimir-sample-timestamp-too-old", false)
 	write("late", edge, "", true)
-	stats(3, 2)
+	stats(3, 3, 1)
 	write("new", start+3*hour+1, "err-mimir-max-series-per-user", false)
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
 	p = open()
-	stats(3, 0)
+	stats(3, 0, 0)
 	write("bridge", start+7*hour, "", false)
-	stats(1, 1)
+	stats(1, 1, 0)
 	write("new", start+7*hour, "", true)
-	stats(2, 2)
+	stats(2, 2, 0)
 }
 
 func TestPromHeadCensusCountsOTLPWithoutApplyingRemoteWriteLimits(t *testing.T) {
