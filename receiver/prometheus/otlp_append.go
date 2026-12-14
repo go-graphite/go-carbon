@@ -73,21 +73,24 @@ func (a *otlpAppender) Append(_ storage.SeriesRef, ls labels.Labels, start, ts i
 		}
 	}
 	if opts.MetricFamilyName != "" {
-		m := publicprom.MetricMetadata{
+		a.addMetadata(publicprom.MetricMetadata{
 			Type:             publicprom.MetadataTypeNumber(string(opts.Metadata.Type)),
 			MetricFamilyName: opts.MetricFamilyName,
 			Help:             opts.Metadata.Help,
 			Unit:             opts.Metadata.Unit,
-		}
-		if a.metadata == nil {
-			a.metadata = make(map[publicprom.MetricMetadata]struct{})
-		}
-		if _, seen := a.metadata[m]; !seen {
-			a.metadata[m] = struct{}{}
-			appendMetadata(&a.aux, m)
-		}
+		})
 	}
 	return 0, nil
+}
+
+func (a *otlpAppender) addMetadata(m publicprom.MetricMetadata) {
+	if a.metadata == nil {
+		a.metadata = make(map[publicprom.MetricMetadata]struct{})
+	}
+	if _, seen := a.metadata[m]; !seen {
+		a.metadata[m] = struct{}{}
+		appendMetadata(&a.aux, m)
+	}
 }
 
 func (a *otlpAppender) collect(collector *writeSeriesCollector) publicprom.AuxiliaryBatch {
