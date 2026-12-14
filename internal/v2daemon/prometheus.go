@@ -69,7 +69,7 @@ type PrometheusStore struct {
 	err     error
 
 	sequence, sealed uint64
-	latest           map[string]points.Point
+	latest           promLatest
 	tenantMax        map[string]int64
 	window           time.Duration
 	interval         time.Duration
@@ -99,8 +99,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	p := &PrometheusStore{
 		reader: prompart.NewFloatReader(cfg.Reader), indexed: cfg.Reader.BlocksCacheBytes > 0 || cfg.Reader.PostingsCacheBytes > 0,
 		root: lock, journal: filepath.Join(cfg.Path, "prometheus", "input-log"), parts: filepath.Join(cfg.Path, "prometheus", "parts"),
-		latest: make(map[string]points.Point), tenantMax: make(map[string]int64),
-		window: cfg.OutOfOrderWindow, interval: cfg.SealInterval, maxRows: cfg.SealMaxRows,
+		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]points.Point)},
+		tenantMax: make(map[string]int64),
+		window:    cfg.OutOfOrderWindow, interval: cfg.SealInterval, maxRows: cfg.SealMaxRows,
 		writes: make(chan promWrite), stop: make(chan struct{}), done: make(chan struct{}),
 	}
 	defer func() {
@@ -244,6 +245,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	}
 	defer decoder.Close()
 	var raw []byte
+	var replay promJournalReplay
 	err = promSequenceEntries(p.journal, "request", false, func(path string, first uint64) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -268,18 +270,32 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			req, err := decodePromJournal(raw)
+			err = replay.visit(raw, batches != nil, func(tenant string, name string, last points.Point, data []points.Point) {
+				key := p.latest.encode(name)
+				p.latest.note(key, last)
+				if old, ok := p.tenantMax[tenant]; !ok || last.Timestamp > old {
+					p.tenantMax[tenant] = last.Timestamp
+				}
+				if batches != nil {
+					batches[tenant] = append(batches[tenant], prom.FloatSeries{Name: name, Data: data})
+				}
+			})
 			if err != nil {
 				return err
-			}
-			p.notePrometheusSamples(req)
-			if batches != nil {
-				batches[req.tenant] = append(batches[req.tenant], req.batch...)
 			}
 		}
 		p.sequence = last
 		if batches != nil {
-			return p.publishHead(batches)
+			if err := p.publishHead(batches); err != nil {
+				return err
+			}
+			// A crash can leave more than one generation's worth of
+			// unsealed groups. Recover them at the live seal boundary.
+			if p.rows >= p.maxRows || p.bytes >= promPendingBytes {
+				p.startSeal()
+				p.finishSeal(<-p.sealing)
+				return p.err
+			}
 		}
 		return nil
 	})

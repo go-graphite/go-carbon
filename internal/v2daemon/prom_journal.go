@@ -53,65 +53,78 @@ func (enc *promJournalEncoder) encode(req promRequest) ([]byte, error) {
 	return enc.zstd.EncodeAll(raw, nil), nil
 }
 
-func decodePromJournal(raw []byte) (promRequest, error) {
+// promJournalReplay reuses the validation and XOR iterator scratch across
+// records. Sealed records need the last point per series for admission, while
+// the unsealed tail also needs the full runs for read visibility.
+type promJournalReplay struct {
+	labels []prom.Label
+	chunk  chunkenc.XORChunk
+	iter   chunkenc.Iterator
+}
+
+func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, string, points.Point, []points.Point)) error {
 	tenant, n := protowire.ConsumeString(raw)
-	req := promRequest{tenant: tenant}
 	if n < 0 || tenant == "" || !utf8.ValidString(tenant) {
-		return req, errors.New("invalid Prometheus input tenant")
+		return errors.New("invalid Prometheus input tenant")
 	}
 	raw = raw[n:]
-	var chunk chunkenc.XORChunk
-	var it chunkenc.Iterator
+	if len(raw) == 0 {
+		return errors.New("empty Prometheus input request")
+	}
 	for len(raw) != 0 {
 		kind := raw[0]
-		body, n := protowire.ConsumeBytes(raw[1:])
+		name, n := protowire.ConsumeString(raw[1:])
 		if n < 0 {
-			return req, protowire.ParseError(n)
+			return protowire.ParseError(n)
 		}
 		raw = raw[1+n:]
 		if kind != promJournalFloat {
-			return req, errors.New("unknown Prometheus journal series encoding")
+			return errors.New("unknown Prometheus journal series encoding")
 		}
-		name := string(body)
-		tenant, _, err := prom.Parse(name)
-		if err != nil || tenant != req.tenant {
-			return req, errors.New("invalid Prometheus journal series identity")
+		org, ls, err := prom.ParseInto(name, r.labels)
+		if err != nil || org != tenant {
+			return errors.New("invalid Prometheus journal series identity")
 		}
+		r.labels = ls
 		count, n := protowire.ConsumeVarint(raw)
 		if n < 0 || count == 0 {
-			return req, errors.New("invalid Prometheus journal sample count")
+			return errors.New("invalid Prometheus journal sample count")
 		}
 		raw = raw[n:]
-		series := prom.FloatSeries{Name: name}
+		var data []points.Point
+		var last points.Point
+		var seen bool
 		for count > 0 {
 			b, n := protowire.ConsumeBytes(raw)
 			if n < 0 || len(b) < 2 {
-				return req, errors.New("invalid Prometheus journal XOR chunk")
+				return errors.New("invalid Prometheus journal XOR chunk")
 			}
 			raw = raw[n:]
-			chunk.Reset(b)
+			r.chunk.Reset(b)
 			size := min(count, math.MaxUint16)
-			if uint64(chunk.NumSamples()) != size {
-				return req, errors.New("invalid Prometheus journal XOR sample count")
+			if uint64(r.chunk.NumSamples()) != size {
+				return errors.New("invalid Prometheus journal XOR sample count")
 			}
-			series.Data = slices.Grow(series.Data, int(size))
-			it = chunk.Iterator(it)
-			for it.Next() == chunkenc.ValFloat {
-				ts, value := it.At()
-				if len(series.Data) > 0 && ts <= series.Data[len(series.Data)-1].Timestamp {
-					return req, errors.New("unordered Prometheus journal samples")
+			if unsealed {
+				data = slices.Grow(data, int(size))
+			}
+			r.iter = r.chunk.Iterator(r.iter)
+			for r.iter.Next() == chunkenc.ValFloat {
+				ts, value := r.iter.At()
+				if seen && ts <= last.Timestamp {
+					return errors.New("unordered Prometheus journal samples")
 				}
-				series.Data = append(series.Data, points.Point{Timestamp: ts, Value: value})
+				last, seen = points.Point{Timestamp: ts, Value: value}, true
+				if unsealed {
+					data = append(data, last)
+				}
 			}
-			if err := it.Err(); err != nil {
-				return req, err
+			if err := r.iter.Err(); err != nil {
+				return err
 			}
 			count -= size
 		}
-		req.batch = append(req.batch, series)
+		visit(tenant, name, last, data)
 	}
-	if len(req.batch) == 0 {
-		return req, errors.New("empty Prometheus input request")
-	}
-	return req, nil
+	return nil
 }

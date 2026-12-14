@@ -44,6 +44,9 @@ func (s FloatSeal) Close() error {
 // PublishFloatSeal writes a generation into a private staging directory,
 // opens and verifies every part, then publishes the directory atomically.
 func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, last uint64, head FloatHead, indexed bool) (_ FloatSeal, err error) {
+	if first == 0 || last < first || len(head.blocks) == 0 {
+		return FloatSeal{}, errors.New("invalid or empty Prometheus seal")
+	}
 	stage := dir + ".tmp"
 	if err := os.Mkdir(stage, 0700); err != nil {
 		return FloatSeal{}, err
@@ -55,6 +58,12 @@ func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, 
 	}
 	defer root.Close()
 	m := floatSealManifest{Source: v2part.Provenance{Incarnation: id, Stream: floatIntakeStream, MinOrder: first, MaxOrder: last, Seq: last}}
+	seal := FloatSeal{blocks: make([]sealedBlock, 0, len(head.blocks))}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, seal.Close())
+		}
+	}()
 	for _, b := range head.blocks {
 		if err := root.Mkdir("part", 0700); err != nil {
 			return FloatSeal{}, err
@@ -63,8 +72,15 @@ func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, 
 		if err != nil {
 			return FloatSeal{}, err
 		}
-		digest, err := b.writePart(ctx, part, m.Source)
-		if err = errors.Join(err, part.Close()); err != nil {
+		digest, rows, err := b.writePart(ctx, part, m.Source, indexed)
+		if err != nil {
+			return FloatSeal{}, errors.Join(err, part.Close())
+		}
+		p, openErr := openFloatPart(ctx, part, digest, m.Source, indexed, &rows)
+		if openErr == nil {
+			seal.blocks = append(seal.blocks, floatReadBlock(p.desc.Tenant, p.desc.SourceBounds, p))
+		}
+		if err := errors.Join(openErr, part.Close()); err != nil {
 			return FloatSeal{}, err
 		}
 		name := hex.EncodeToString(digest[:])
@@ -72,9 +88,6 @@ func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, 
 			return FloatSeal{}, err
 		}
 		m.Parts = append(m.Parts, name)
-	}
-	if len(m.Parts) == 0 {
-		return FloatSeal{}, errors.New("empty Prometheus seal")
 	}
 	f, err := root.OpenFile(floatManifest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -89,25 +102,28 @@ func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, 
 	if err := syncDirectory(root); err != nil {
 		return FloatSeal{}, err
 	}
-	seal, err := OpenFloatSeal(ctx, stage, id, first, last, indexed)
+	parent, err := os.OpenRoot(filepath.Dir(dir))
 	if err != nil {
 		return FloatSeal{}, err
 	}
-	parent, err := os.OpenRoot(filepath.Dir(dir))
-	if err != nil {
-		return FloatSeal{}, errors.Join(err, seal.Close())
-	}
 	defer parent.Close()
 	if err := renamePart(parent, filepath.Base(stage), filepath.Base(dir)); err != nil {
-		return FloatSeal{}, errors.Join(err, seal.Close())
+		return FloatSeal{}, err
 	}
 	if err := syncDirectory(parent); err != nil {
-		return FloatSeal{}, errors.Join(err, seal.Close())
+		return FloatSeal{}, err
 	}
 	return seal, nil
 }
 
-func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.Provenance) (v2part.Digest, error) {
+func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.Provenance, indexed bool) (v2part.Digest, sealedPart, error) {
+	rows := sealedPart{runs: make([]run, 0, len(b.part.keys))}
+	var index queryIndexBuilder
+	if indexed {
+		index = newQueryIndexBuilder()
+	} else {
+		rows.keys = b.part.keys
+	}
 	d := partDescriptor{
 		Version: compactSourceVersion, TimeUnit: "ms", Tenant: b.tenant, Group: intakeGroup,
 		Source: source, SourceBounds: b.bounds(),
@@ -155,10 +171,17 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 			if len(builder.row) > v2part.MaxNameBytes {
 				return i, errors.New("float row key exceeds limit")
 			}
-			builder.row = appendRunIndex(builder.row, run{
+			run := run{
 				Offset: builder.desc.DataRawBytes, Bytes: uint64(len(row)),
 				MinMS: data[0].Timestamp, MaxMS: data[len(data)-1].Timestamp,
-			})
+			}
+			builder.row = appendRunIndex(builder.row, run)
+			rows.runs = append(rows.runs, run)
+			if indexed {
+				if err := index.add(key); err != nil {
+					return i, err
+				}
+			}
 			if _, err := builder.data.Write(builder.dataRow); err != nil {
 				return i, err
 			}
@@ -175,7 +198,10 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 	if err == nil {
 		err = syncDirectory(root)
 	}
-	return digest, err
+	if indexed && err == nil {
+		rows.index = compactFloatIndex(&index.index)
+	}
+	return digest, rows, err
 }
 
 // OpenFloatSeal verifies a committed generation and pins the same files that
@@ -227,7 +253,7 @@ func OpenFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, las
 		if err != nil {
 			return FloatSeal{}, err
 		}
-		p, openErr := openFloatPart(ctx, part, digest, want, indexed)
+		p, openErr := openFloatPart(ctx, part, digest, want, indexed, nil)
 		if err := errors.Join(openErr, part.Close()); err != nil {
 			if p.data != nil {
 				err = errors.Join(err, p.data.Close())
@@ -243,7 +269,7 @@ func OpenFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, las
 	return seal, nil
 }
 
-func openFloatPart(ctx context.Context, root *os.Root, digest v2part.Digest, source v2part.Provenance, indexed bool) (out sealedPart, err error) {
+func openFloatPart(ctx context.Context, root *os.Root, digest v2part.Digest, source v2part.Provenance, indexed bool, built *sealedPart) (out sealedPart, err error) {
 	p, err := openPart(root, digest)
 	if err != nil {
 		return sealedPart{}, err
@@ -260,9 +286,25 @@ func openFloatPart(ctx context.Context, root *os.Root, digest v2part.Digest, sou
 	if p.desc.Source != source || p.desc.Series == 0 || p.desc.Series != p.desc.SourceRows {
 		return sealedPart{}, errors.New("float part descriptor differs from seal")
 	}
-	out, err = decodeSealedRows(ctx, p, p.data.f, indexed)
-	if err != nil {
-		return sealedPart{}, err
+	if built == nil {
+		out, err = decodeSealedRows(ctx, p, p.data.f, indexed)
+		if err != nil {
+			return sealedPart{}, err
+		}
+		if indexed {
+			out.index = compactFloatIndex(out.index.(*queryIndex))
+		}
+	} else {
+		// The rows were built from the same keys and offsets as the
+		// staged index. Check the stored bytes without decoding them again.
+		if uint64(len(built.runs)) != p.desc.SourceRows {
+			return sealedPart{}, errors.New("float part descriptor differs from written rows")
+		}
+		if err := verifyCanonicalIndex(ctx, p.index); err != nil {
+			return sealedPart{}, err
+		}
+		out = *built
+		out.desc, out.data = p.desc, p.data.f
 	}
 	if err := out.verifyDataFrames(ctx); err != nil {
 		return sealedPart{}, err

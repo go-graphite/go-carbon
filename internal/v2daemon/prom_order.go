@@ -34,7 +34,8 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 		cutoff = promSubtract(maximum, p.window.Milliseconds())
 	}
 	for _, series := range req.batch {
-		latest, found := p.latest[series.Name]
+		key := p.latest.encode(series.Name)
+		latest, found := p.latest.points[string(key)]
 		data := series.Data[:0]
 		for _, point := range series.Data {
 			switch {
@@ -84,7 +85,7 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 			data = append(previous[:len(previous):len(previous)], data...)
 		}
 		accepted[series.Name] = data
-		p.latest[series.Name] = latest
+		p.latest.points[string(key)] = latest
 		if !hasMax || latest.Timestamp > maximum {
 			maximum, hasMax = latest.Timestamp, true
 		}
@@ -133,18 +134,6 @@ func (p *PrometheusStore) prometheusHasTimestamp(tenant, name string, ts int64) 
 		}
 	}
 	return false, nil
-}
-
-func (p *PrometheusStore) notePrometheusSamples(req promRequest) {
-	for _, s := range req.batch {
-		last := s.Data[len(s.Data)-1]
-		if old, ok := p.latest[s.Name]; !ok || last.Timestamp > old.Timestamp {
-			p.latest[s.Name] = last
-		}
-		if old, ok := p.tenantMax[req.tenant]; !ok || last.Timestamp > old {
-			p.tenantMax[req.tenant] = last.Timestamp
-		}
-	}
 }
 
 func promWriteError(tenant, name string, ts int64, detail, id string) error {
