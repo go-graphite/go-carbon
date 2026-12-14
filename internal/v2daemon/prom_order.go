@@ -35,7 +35,8 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 	}
 	for _, series := range req.batch {
 		key := p.latest.encode(series.Name)
-		latest, found := p.latest.points[string(key)]
+		previousLatest, previouslyFound := p.latest.points[string(key)]
+		latest, found := previousLatest, previouslyFound
 		data := series.Data[:0]
 		for _, point := range series.Data {
 			switch {
@@ -85,13 +86,15 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 			data = append(previous[:len(previous):len(previous)], data...)
 		}
 		accepted[series.Name] = data
-		p.latest.points[string(key)] = latest
+		if !previouslyFound || latest.Timestamp > previousLatest.Timestamp {
+			p.latest.advance(key, latest)
+		}
 		if !hasMax || latest.Timestamp > maximum {
 			maximum, hasMax = latest.Timestamp, true
 		}
 	}
 	if hasMax {
-		p.tenantMax[req.tenant] = maximum
+		p.noteTenantMax(req.tenant, maximum, true)
 	}
 	return out, rejected, nil
 }

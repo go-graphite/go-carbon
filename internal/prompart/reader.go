@@ -52,6 +52,7 @@ type sealedPart struct {
 	index        partQueryIndex
 	mapped       *mappedIndex
 	sparse       *sparsePart
+	floatLazy    *lazyFloatPart
 	data         *os.File
 	s3Data       *s3PartData
 	matched      bool            // Sparse rows already passed the complete matcher set.
@@ -391,6 +392,9 @@ func (b sealedBlock) close() error {
 		err = errors.Join(err, part.mapped.close())
 		if part.sparse != nil {
 			err = errors.Join(err, part.sparse.close())
+		}
+		if part.floatLazy != nil && part.floatLazy.opened != nil {
+			err = errors.Join(err, part.floatLazy.opened.data.Close())
 		}
 		if part.data != nil {
 			err = errors.Join(err, part.data.Close())

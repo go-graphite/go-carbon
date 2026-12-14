@@ -2,6 +2,7 @@ package prompart
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -30,8 +31,11 @@ type floatSealManifest struct {
 
 // FloatSeal owns an open, verified generation until installed in its reader.
 type FloatSeal struct {
-	blocks []sealedBlock
+	blocks         []sealedBlock
+	manifestDigest v2part.Digest
 }
+
+func (s FloatSeal) ManifestDigest() v2part.Digest { return s.manifestDigest }
 
 func (s FloatSeal) Close() error {
 	var err error
@@ -89,11 +93,17 @@ func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, 
 		}
 		m.Parts = append(m.Parts, name)
 	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return FloatSeal{}, err
+	}
+	raw = append(raw, '\n')
+	seal.manifestDigest = sha256.Sum256(raw)
 	f, err := root.OpenFile(floatManifest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return FloatSeal{}, err
 	}
-	if err = json.NewEncoder(f).Encode(m); err == nil {
+	if _, err = f.Write(raw); err == nil {
 		err = filesync.File(f)
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
@@ -206,7 +216,17 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 
 // OpenFloatSeal verifies a committed generation and pins the same files that
 // the sealed reader uses for Select.
-func OpenFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, last uint64, indexed bool) (_ FloatSeal, err error) {
+func OpenFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, last uint64, indexed bool) (FloatSeal, error) {
+	return openFloatSeal(ctx, dir, "", id, first, last, indexed)
+}
+
+// OpenCheckpointFloatSeal checks a generation's manifest and part descriptors.
+// The indexes and data are authenticated when a query first opens each part.
+func OpenCheckpointFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, first, last uint64, indexed bool) (FloatSeal, error) {
+	return openFloatSeal(ctx, dir, indexes, id, first, last, indexed)
+}
+
+func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, first, last uint64, indexed bool) (_ FloatSeal, err error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return FloatSeal{}, err
@@ -216,13 +236,15 @@ func OpenFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, las
 	if err != nil {
 		return FloatSeal{}, err
 	}
-	var m floatSealManifest
-	dec := json.NewDecoder(io.LimitReader(f, maxInventoryBytes))
-	err = dec.Decode(&m)
-	if err == nil && dec.Decode(new(any)) != io.EOF {
-		err = errors.New("trailing data in Prometheus seal manifest")
-	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxInventoryBytes+1))
 	if err = errors.Join(err, f.Close()); err != nil {
+		return FloatSeal{}, err
+	}
+	var m floatSealManifest
+	if len(raw) > maxInventoryBytes {
+		return FloatSeal{}, errors.New("Prometheus seal manifest exceeds size limit")
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
 		return FloatSeal{}, err
 	}
 	want := v2part.Provenance{Incarnation: id, Stream: floatIntakeStream, MinOrder: first, MaxOrder: last, Seq: last}
@@ -236,7 +258,7 @@ func OpenFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, las
 	if len(entries) != len(m.Parts)+1 {
 		return FloatSeal{}, errors.New("Prometheus seal manifest differs from its directory")
 	}
-	seal := FloatSeal{blocks: make([]sealedBlock, 0, len(m.Parts))}
+	seal := FloatSeal{blocks: make([]sealedBlock, 0, len(m.Parts)), manifestDigest: sha256.Sum256(raw)}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, seal.Close())
@@ -253,7 +275,13 @@ func OpenFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, las
 		if err != nil {
 			return FloatSeal{}, err
 		}
-		p, openErr := openFloatPart(ctx, part, digest, want, indexed, nil)
+		var p sealedPart
+		var openErr error
+		if indexes == "" {
+			p, openErr = openFloatPart(ctx, part, digest, want, indexed, nil)
+		} else {
+			p, openErr = deferFloatPart(part, filepath.Join(dir, name), indexes, digest, want, indexed)
+		}
 		if err := errors.Join(openErr, part.Close()); err != nil {
 			if p.data != nil {
 				err = errors.Join(err, p.data.Close())

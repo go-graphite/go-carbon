@@ -1,0 +1,190 @@
+package v2daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/go-graphite/go-carbon/internal/inputlog"
+	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prompart"
+	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/points"
+	"github.com/klauspost/compress/zstd"
+	"github.com/lomik/zapwriter"
+	"go.uber.org/zap"
+)
+
+type promRecoveryFile struct {
+	path     string
+	sequence uint64
+}
+
+func promRecoveryFiles(dir, prefix string, isDir bool) ([]promRecoveryFile, error) {
+	var files []promRecoveryFile
+	err := promSequenceEntries(dir, prefix, isDir, func(path string, sequence uint64) error {
+		files = append(files, promRecoveryFile{path, sequence})
+		return nil
+	})
+	return files, err
+}
+
+func (p *PrometheusStore) recover(ctx context.Context) error {
+	logger := zapwriter.Logger("prometheus")
+	start := time.Now()
+	journal, err := promRecoveryFiles(p.journal, "request", false)
+	if err != nil {
+		return err
+	}
+	generations, err := promRecoveryFiles(p.parts, "seal", true)
+	if err != nil {
+		return err
+	}
+	scanTime := time.Since(start)
+	checkpointStart := time.Now()
+	covered, seals, checkpointErr := p.openCheckpoints(ctx, generations, journal)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	checkpointTime := time.Since(checkpointStart)
+	openStart := time.Now()
+	var rebuild []prompart.FloatSeal
+	if checkpointErr != nil {
+		logger.Info("rebuild Prometheus seal checkpoints", zap.Error(checkpointErr))
+		p.latest = promLatest{tokens: make(map[string]uint64), points: make(map[string]points.Point)}
+		clear(p.tenantMax)
+		p.checkpointChain = v2part.Digest{}
+		rebuild = make([]prompart.FloatSeal, len(generations))
+		var first uint64 = 1
+		for i, file := range generations {
+			view, err := prompart.OpenFloatSeal(ctx, file.path, p.id, first, file.sequence, p.indexed)
+			if err != nil {
+				return fmt.Errorf("recover Prometheus seal %d: %w", file.sequence, err)
+			}
+			rebuild[i] = view
+			p.reader.InstallFloatSeal(view, 0)
+			p.sealed = file.sequence
+			first = p.sealed + 1
+		}
+	} else {
+		for _, seal := range seals {
+			p.reader.InstallFloatSeal(seal, 0)
+		}
+		if len(generations) != 0 {
+			p.sealed = generations[len(generations)-1].sequence
+			p.sequence = p.sealed
+		}
+	}
+	openTime := time.Since(openStart)
+	frontier := p.sealed
+	replayStart := time.Now()
+	err = p.replayJournal(ctx, journal[covered:], generations, rebuild)
+	if err == nil {
+		logger.Info("recovered Prometheus owner",
+			zap.Uint64("sealed_frontier", frontier), zap.Uint64("sequence", p.sequence),
+			zap.Int("checkpoint_groups", covered), zap.Int("replayed_groups", len(journal)-covered),
+			zap.Duration("directory_scan", scanTime), zap.Duration("checkpoint_load", checkpointTime),
+			zap.Duration("sealed_publish", openTime), zap.Duration("journal_replay", time.Since(replayStart)))
+	}
+	return err
+}
+
+func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, journal []promRecoveryFile) (int, []prompart.FloatSeal, error) {
+	var covered int
+	var first uint64 = 1
+	seals := make([]prompart.FloatSeal, 0, len(generations))
+	for _, file := range generations {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, err
+		}
+		view, err := prompart.OpenCheckpointFloatSeal(ctx, file.path, p.checkpointDir(file.sequence), p.id, first, file.sequence, p.indexed)
+		if err != nil {
+			return 0, nil, err
+		}
+		groups, err := p.restoreCheckpoint(ctx, view, first, file.sequence, journal[covered:])
+		if err != nil {
+			return 0, nil, err
+		}
+		seals = append(seals, view)
+		covered += groups
+		first = file.sequence + 1
+	}
+	return covered, seals, nil
+}
+
+func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generations []promRecoveryFile, rebuild []prompart.FloatSeal) error {
+	if len(journal) == 0 && p.sequence == p.sealed {
+		return nil
+	}
+	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(256<<20))
+	if err != nil {
+		return err
+	}
+	defer decoder.Close()
+	var raw []byte
+	var replay promJournalReplay
+	var rebuilding int
+	for _, file := range journal {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		first := file.sequence
+		if first != p.sequence+1 {
+			return fmt.Errorf("expected Prometheus request offset %d, found %d", p.sequence+1, first)
+		}
+		records, err := inputlog.ReadRequestSegment(file.path, first)
+		if err != nil {
+			return fmt.Errorf("recover Prometheus request %d: %w", first, err)
+		}
+		last := first + uint64(len(records)) - 1
+		var batches map[string][]prom.FloatSeries
+		if first > p.sealed {
+			batches = make(map[string][]prom.FloatSeries)
+		} else if rebuilding >= len(rebuild) || last > generations[rebuilding].sequence {
+			return errors.New("Prometheus seal splits a durable request group")
+		}
+		for _, record := range records {
+			raw, err = decoder.DecodeAll(record, raw[:0])
+			if err != nil {
+				return err
+			}
+			err = replay.visit(raw, batches != nil, func(tenant string, name string, last points.Point, data []points.Point) {
+				p.latest.note(p.latest.encode(name), last)
+				p.noteTenantMax(tenant, last.Timestamp, true)
+				if batches != nil {
+					batches[tenant] = append(batches[tenant], prom.FloatSeries{Name: name, Data: data})
+				}
+			})
+			if err != nil {
+				return err
+			}
+		}
+		p.delta.groups = append(p.delta.groups, first)
+		p.sequence = last
+		if batches == nil {
+			if last == generations[rebuilding].sequence {
+				delta := p.takeCheckpoint()
+				p.checkpointChain = p.saveCheckpoint(ctx, rebuild[rebuilding], delta.groups[0], last, p.checkpointChain, delta)
+				rebuilding++
+			}
+			continue
+		}
+		if err := p.publishHead(batches); err != nil {
+			return err
+		}
+		// A crash can leave more than one generation's worth of unsealed
+		// groups. Recover them at the live seal boundary.
+		if p.rows >= p.maxRows || p.bytes >= promPendingBytes {
+			p.startSeal()
+			p.finishSeal(<-p.sealing)
+			if p.err != nil {
+				return p.err
+			}
+		}
+	}
+	if p.sealed > p.sequence {
+		return errors.New("Prometheus seal is ahead of the durable journal")
+	}
+	return nil
+}

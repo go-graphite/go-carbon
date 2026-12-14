@@ -83,6 +83,13 @@ func (s *sparsePart) fullIndex(ctx context.Context, source *sealedPart) (*sealed
 // A remote selector only scans authenticated spans. Large matches are
 // delivered in bounded batches under the same query accounting.
 func (p *sealedPart) visitQueryParts(ctx context.Context, plan selectPlan, visit func(*sealedPart) error) error {
+	if p.floatLazy != nil {
+		part, err := p.floatLazy.open(ctx, p.desc)
+		if err != nil {
+			return err
+		}
+		return visit(part)
+	}
 	if p.sparse == nil {
 		return visit(p)
 	}

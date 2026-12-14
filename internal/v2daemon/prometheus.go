@@ -19,6 +19,8 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2root"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/klauspost/compress/zstd"
+	"github.com/lomik/zapwriter"
+	"go.uber.org/zap"
 )
 
 const promPendingBytes = 128 << 20
@@ -46,31 +48,35 @@ type promWriteResult struct {
 }
 
 type promSealResult struct {
-	seal prompart.FloatSeal
-	last uint64
-	err  error
+	seal       prompart.FloatSeal
+	last       uint64
+	checkpoint v2part.Digest
+	err        error
 }
 
 // PrometheusStore owns the local RW1 journal and packed float parts. Its
 // commit loop serializes admission, request offsets and head publication.
 type PrometheusStore struct {
-	reader  *prompart.Reader
-	indexed bool
-	root    *os.File
-	id      v2part.PartID
-	journal string
-	parts   string
-	encoder promJournalEncoder
-	writer  inputlog.RequestGroupWriter
-	writes  chan promWrite
-	stop    chan struct{}
-	done    chan struct{}
-	closed  sync.Once
-	err     error
+	reader      *prompart.Reader
+	indexed     bool
+	root        *os.File
+	id          v2part.PartID
+	journal     string
+	parts       string
+	checkpoints string
+	encoder     promJournalEncoder
+	writer      inputlog.RequestGroupWriter
+	writes      chan promWrite
+	stop        chan struct{}
+	done        chan struct{}
+	closed      sync.Once
+	err         error
 
 	sequence, sealed uint64
 	latest           promLatest
 	tenantMax        map[string]int64
+	delta            promCheckpointDelta
+	checkpointChain  v2part.Digest
 	window           time.Duration
 	interval         time.Duration
 	maxRows          int
@@ -99,9 +105,10 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	p := &PrometheusStore{
 		reader: prompart.NewFloatReader(cfg.Reader), indexed: cfg.Reader.BlocksCacheBytes > 0 || cfg.Reader.PostingsCacheBytes > 0,
 		root: lock, journal: filepath.Join(cfg.Path, "prometheus", "input-log"), parts: filepath.Join(cfg.Path, "prometheus", "parts"),
-		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]points.Point)},
-		tenantMax: make(map[string]int64),
-		window:    cfg.OutOfOrderWindow, interval: cfg.SealInterval, maxRows: cfg.SealMaxRows,
+		checkpoints: filepath.Join(cfg.Path, "prometheus", "checkpoints"),
+		latest:      promLatest{tokens: make(map[string]uint64), points: make(map[string]points.Point)},
+		tenantMax:   make(map[string]int64),
+		window:      cfg.OutOfOrderWindow, interval: cfg.SealInterval, maxRows: cfg.SealMaxRows,
 		writes: make(chan promWrite), stop: make(chan struct{}), done: make(chan struct{}),
 	}
 	defer func() {
@@ -127,7 +134,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if p.maxRows == 0 {
 		p.maxRows = 128 << 10
 	}
-	for _, path := range []string{p.journal, p.parts} {
+	for _, path := range []string{p.journal, p.parts, p.checkpoints} {
 		if err := os.MkdirAll(path, 0700); err != nil {
 			return nil, err
 		}
@@ -136,7 +143,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err != nil {
 		return nil, err
 	}
-	for _, path := range []string{p.journal, p.parts, filepath.Dir(p.journal), cfg.Path, filepath.Dir(cfg.Path)} {
+	for _, path := range []string{p.journal, p.parts, p.checkpoints, filepath.Dir(p.journal), cfg.Path, filepath.Dir(cfg.Path)} {
 		if err := syncPrometheusDir(path); err != nil {
 			return nil, err
 		}
@@ -225,84 +232,6 @@ func promSequenceEntries(dir, prefix string, isDir bool, visit func(string, uint
 		}
 	}
 	return syncPrometheusDir(dir)
-}
-
-func (p *PrometheusStore) recover(ctx context.Context) error {
-	err := promSequenceEntries(p.parts, "seal", true, func(path string, last uint64) error {
-		seal, err := prompart.OpenFloatSeal(ctx, path, p.id, p.sealed+1, last, p.indexed)
-		if err == nil {
-			p.reader.InstallFloatSeal(seal, 0)
-			p.sealed = last
-		}
-		return err
-	})
-	if err != nil {
-		return err
-	}
-	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(256<<20))
-	if err != nil {
-		return err
-	}
-	defer decoder.Close()
-	var raw []byte
-	var replay promJournalReplay
-	err = promSequenceEntries(p.journal, "request", false, func(path string, first uint64) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if first != p.sequence+1 {
-			return fmt.Errorf("expected request offset %d", p.sequence+1)
-		}
-		records, err := inputlog.ReadRequestSegment(path, first)
-		if err != nil {
-			return err
-		}
-		last := first + uint64(len(records)) - 1
-		if first <= p.sealed && last > p.sealed {
-			return errors.New("Prometheus seal splits a durable request group")
-		}
-		var batches map[string][]prom.FloatSeries
-		if first > p.sealed {
-			batches = make(map[string][]prom.FloatSeries)
-		}
-		for _, record := range records {
-			raw, err = decoder.DecodeAll(record, raw[:0])
-			if err != nil {
-				return err
-			}
-			err = replay.visit(raw, batches != nil, func(tenant string, name string, last points.Point, data []points.Point) {
-				key := p.latest.encode(name)
-				p.latest.note(key, last)
-				if old, ok := p.tenantMax[tenant]; !ok || last.Timestamp > old {
-					p.tenantMax[tenant] = last.Timestamp
-				}
-				if batches != nil {
-					batches[tenant] = append(batches[tenant], prom.FloatSeries{Name: name, Data: data})
-				}
-			})
-			if err != nil {
-				return err
-			}
-		}
-		p.sequence = last
-		if batches != nil {
-			if err := p.publishHead(batches); err != nil {
-				return err
-			}
-			// A crash can leave more than one generation's worth of
-			// unsealed groups. Recover them at the live seal boundary.
-			if p.rows >= p.maxRows || p.bytes >= promPendingBytes {
-				p.startSeal()
-				p.finishSeal(<-p.sealing)
-				return p.err
-			}
-		}
-		return nil
-	})
-	if err == nil && p.sealed > p.sequence {
-		err = errors.New("Prometheus seal is ahead of the durable journal")
-	}
-	return err
 }
 
 func (p *PrometheusStore) Reader() *prompart.Reader { return p.reader }
@@ -396,6 +325,7 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 				p.err = fmt.Errorf("commit Prometheus request group: %w", err)
 			} else {
 				p.sequence += uint64(len(payloads))
+				p.delta.groups = append(p.delta.groups, first)
 				p.err = p.publishHead(batches)
 			}
 		}
@@ -430,16 +360,21 @@ func (p *PrometheusStore) startSeal() {
 		return
 	}
 	first, last, pending := p.sealed+1, p.sequence, p.pending
+	prior, delta := p.checkpointChain, p.takeCheckpoint()
 	p.pending, p.rows, p.bytes, p.pendingBlocks = nil, 0, 0, 0
 	p.sealing = make(chan promSealResult, 1)
 	go func(done chan<- promSealResult) {
+		ctx := context.Background()
 		head, _, err := prompart.PrepareFloatHead(pending)
-		var seal prompart.FloatSeal
-		if err == nil {
-			seal, err = prompart.PublishFloatSeal(context.Background(),
+		result := promSealResult{last: last, err: err}
+		if result.err == nil {
+			result.seal, result.err = prompart.PublishFloatSeal(ctx,
 				filepath.Join(p.parts, promSequence("seal", last)), p.id, first, last, head, p.indexed)
 		}
-		done <- promSealResult{seal, last, err}
+		if result.err == nil {
+			result.checkpoint = p.saveCheckpoint(ctx, result.seal, first, last, prior, delta)
+		}
+		done <- result
 	}(p.sealing)
 }
 
@@ -451,6 +386,16 @@ func (p *PrometheusStore) finishSeal(result promSealResult) {
 	}
 	p.reader.InstallFloatSeal(result.seal, p.pendingBlocks)
 	p.sealed = result.last
+	p.checkpointChain = result.checkpoint
+}
+
+func (p *PrometheusStore) saveCheckpoint(ctx context.Context, seal prompart.FloatSeal, first, last uint64, prior v2part.Digest, delta promCheckpointDelta) v2part.Digest {
+	digest, err := p.writeCheckpoint(ctx, seal, first, last, prior, delta)
+	if err != nil {
+		zapwriter.Logger("prometheus").Warn("write Prometheus seal checkpoint", zap.Uint64("last", last), zap.Error(err))
+		return v2part.Digest{}
+	}
+	return digest
 }
 
 func (p *PrometheusStore) Close() error {
