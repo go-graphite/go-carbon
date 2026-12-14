@@ -133,12 +133,20 @@ func parsePartDescriptor(b []byte) (partDescriptor, error) {
 	return d, nil
 }
 
+func (d partDescriptor) validSource() bool {
+	s := d.Source
+	if s.Stream == floatIntakeStream {
+		return d.Version == compactSourceVersion && s.Incarnation != (v2part.PartID{}) &&
+			s.MinOrder != 0 && s.MinOrder <= s.MaxOrder && s.Seq == s.MaxOrder
+	}
+	return s.Stream == importStream && s.Seq == 1 && s.MinOrder == 1 && s.MaxOrder == 1
+}
+
 func (d partDescriptor) validate() error {
 	bounds := d.blockBounds()
 	if d.TimeUnit != "ms" || validateSourceTenant(d.Tenant) != nil ||
 		d.Group != intakeGroup || !bounds.valid() ||
-		d.Source.Stream != importStream || d.Source.Seq != 1 ||
-		d.Source.MinOrder != 1 || d.Source.MaxOrder != 1 ||
+		!d.validSource() ||
 		d.Samples < d.Series || d.Stale > d.Samples {
 		return errors.New("invalid sealed Prometheus part descriptor")
 	}

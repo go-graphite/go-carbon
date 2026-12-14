@@ -181,7 +181,7 @@ func validateInventoryPart(root *os.Root, m importedInventory, entry inventoryPa
 
 func validateInventoryDescriptor(m importedInventory, entry inventoryPart, d partDescriptor, size uint64) error {
 	id := ulid.MustParse(m.Block) // parseInventory already checked the ID.
-	if d.Version != m.partVersion() || d.Tenant != m.Tenant ||
+	if d.Version != m.partVersion() || d.Tenant != m.Tenant || d.Source.Stream != importStream ||
 		d.Source.Incarnation != v2part.PartID(id) || d.SourceBounds != m.SourceBounds ||
 		d.SourceRows > entry.End-entry.First || d.Series != entry.Series || d.Samples != entry.Samples ||
 		d.Stale != entry.Stale || d.SourceChunks != entry.SourceChunks || size != entry.Bytes {

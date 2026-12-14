@@ -1,0 +1,227 @@
+package prompart
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"sort"
+
+	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/points"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/tsdb/chunks"
+)
+
+const floatPartChunkRows = 128
+
+// NewFloatReader creates the reader for a local writable owner. A mutable
+// inventory cannot supply the sealed reader's immutable cache versions.
+func NewFloatReader(options ReaderOptions) *Reader {
+	reader := newReader(options)
+	if options.CacheShards >= 2 && reader.caches != nil {
+		reader.caches.shardLocal(options.CacheShards)
+	}
+	if options.PostingsCacheBytes > 0 {
+		reader.caches.matchers.budget = min(options.PostingsCacheBytes/128, 256<<10)
+	}
+	return reader
+}
+
+type floatBlock struct {
+	tenant string
+	part   sealedPart
+}
+
+type floatRow struct {
+	key  labels.Labels
+	data []points.Point
+}
+
+// FloatHead is an immutable view of one or more already admitted requests.
+type FloatHead struct {
+	blocks []floatBlock
+}
+
+// PrepareFloatHead coalesces disjoint timestamp runs of the same series. Data
+// slices with a single run may be borrowed for the lifetime of the view.
+func PrepareFloatHead(batches map[string][]prom.FloatSeries) (FloatHead, int, error) {
+	out := FloatHead{blocks: make([]floatBlock, 0, len(batches))}
+	for _, tenant := range slices.Sorted(maps.Keys(batches)) {
+		batch := batches[tenant]
+		if len(batch) == 0 {
+			continue
+		}
+		byName := make(map[string][]points.Point, len(batch))
+		for _, series := range batch {
+			if data, ok := byName[series.Name]; ok {
+				byName[series.Name] = append(data[:len(data):len(data)], series.Data...)
+			} else {
+				byName[series.Name] = series.Data
+			}
+		}
+		rows := make([]floatRow, 0, len(byName))
+		builder := labels.NewScratchBuilder(16)
+		var ls []prom.Label
+		for name, data := range byName {
+			org, parsed, err := prom.ParseInto(name, ls[:0])
+			if err != nil || org != tenant || len(data) == 0 {
+				return FloatHead{}, 0, fmt.Errorf("invalid canonical float series for tenant %q", tenant)
+			}
+			ls = parsed
+			builder.Reset()
+			for _, label := range ls {
+				builder.Add(label.Name, label.Value)
+			}
+			builder.Sort()
+			if !slices.IsSortedFunc(data, comparePointTime) {
+				// Only coalesced rows can be unsorted. Keep the receiver's
+				// immutable data slices intact in every case.
+				data = slices.Clone(data)
+				slices.SortFunc(data, comparePointTime)
+			}
+			rows = append(rows, floatRow{builder.Labels(), data})
+		}
+		slices.SortFunc(rows, func(a, b floatRow) int { return labels.Compare(a.key, b.key) })
+		part := sealedPart{
+			keys: make([]labels.Labels, 0, len(rows)),
+			runs: make([]run, 0, len(rows)),
+			live: make([][]points.Point, 0, len(rows)),
+		}
+		for _, row := range rows {
+			part.keys = append(part.keys, row.key)
+			part.runs = append(part.runs, run{MinMS: row.data[0].Timestamp, MaxMS: row.data[len(row.data)-1].Timestamp})
+			part.live = append(part.live, row.data)
+		}
+		out.blocks = append(out.blocks, floatBlock{tenant, part})
+	}
+	return out, len(out.blocks), nil
+}
+
+func comparePointTime(a, b points.Point) int {
+	switch {
+	case a.Timestamp < b.Timestamp:
+		return -1
+	case a.Timestamp > b.Timestamp:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (b floatBlock) bounds() sourceBounds {
+	minimum, maximum := b.part.runs[0].MinMS, b.part.runs[0].MaxMS
+	for _, r := range b.part.runs[1:] {
+		minimum, maximum = min(minimum, r.MinMS), max(maximum, r.MaxMS)
+	}
+	return sourceBounds{MinTime: minimum, MaxTime: maximum + 1}
+}
+
+// AppendFloatHead publishes the durable group's rows to Select before ACK.
+func (r *Reader) AppendFloatHead(head FloatHead) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, b := range head.blocks {
+		r.blocks = append(r.blocks, floatReadBlock(b.tenant, b.bounds(), b.part))
+	}
+}
+
+func floatReadBlock(tenant string, bounds sourceBounds, part sealedPart) sealedBlock {
+	return sealedBlock{
+		manifest: importedInventory{importSpec: importSpec{Tenant: tenant, SourceBounds: bounds}},
+		parts:    []sealedPart{part},
+	}
+}
+
+// Use the same row matcher, sample accounting and storage merge as sealed
+// parts. The head supplies scalar samples directly in place of decoded runs.
+func (p *sealedPart) selectFloatHead(ctx context.Context, plan selectPlan, accounting *queryAccounting, out []storage.Series) ([]storage.Series, error) {
+	var scratch []sample
+	consume := func(i int, _ run) error {
+		key := p.keys[i]
+		var count int64
+		var metadata []sourceChunk
+		for data := range slices.Chunk(p.live[i], floatPartChunkRows) {
+			meta := chunks.Meta{MinTime: data[0].Timestamp, MaxTime: data[len(data)-1].Timestamp}
+			if !plan.window.overlaps(meta.MinTime, meta.MaxTime) {
+				continue
+			}
+			count++
+			if plan.labelsOnly {
+				continue
+			}
+			if accounting.maxChunkBytes != 0 {
+				chunk := chunkenc.NewXORChunk()
+				app, err := chunk.Appender()
+				if err != nil {
+					return err
+				}
+				for _, pt := range data {
+					app.Append(0, pt.Timestamp, pt.Value)
+				}
+				meta.Chunk = chunk
+			}
+			metadata = append(metadata, sourceChunk{Meta: meta})
+		}
+		if count == 0 {
+			return nil
+		}
+		if err := accounting.addSourceRun(key, count); err != nil {
+			return err
+		}
+		if plan.labelsOnly {
+			out = append(out, &storage.SeriesEntry{Lset: key})
+			return nil
+		}
+		for _, chunk := range metadata {
+			if accounting.maxChunkBytes != 0 {
+				if err := accounting.addChunkBytes(chunk.Meta); err != nil {
+					return err
+				}
+			}
+		}
+		data := p.live[i]
+		start := sort.Search(len(data), func(k int) bool { return data[k].Timestamp >= plan.window.start })
+		end := sort.Search(len(data), func(k int) bool { return data[k].Timestamp > plan.window.end })
+		clipped := data[start:end]
+		if plan.windows != nil {
+			clipped = clipWindows(clipped, *plan.windows, floatTimestamp)
+		}
+		if err := accounting.addSamples(int64(len(clipped))); err != nil {
+			return err
+		}
+		if plan.visitFloats != nil {
+			if len(clipped) != 0 {
+				plan.visitFloats(key, clipped)
+			}
+			return nil
+		}
+		scratch = scratch[:0]
+		for _, pt := range clipped {
+			scratch = append(scratch, sample{Timestamp: pt.Timestamp, Value: pt.Value})
+		}
+		if plan.visitSamples != nil {
+			if len(scratch) != 0 && !plan.visitSamples(key, scratch) {
+				return errStopSelectRows
+			}
+			return nil
+		}
+		out = append(out, newHistoricalSeries(key, scratch, metadata))
+		return nil
+	}
+	if plan.rowBatch != nil {
+		for _, row := range plan.rowBatch {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := consume(row.ordinal, row.run); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+	err := p.visitSelectRows(ctx, plan, nil, consume)
+	return out, err
+}

@@ -300,6 +300,9 @@ func main() {
 	stopSignals := make(chan os.Signal, 1)
 	reloadSignals := make(chan os.Signal, 1)
 	signal.Notify(stopSignals, syscall.SIGUSR2)
+	if cfg.PrometheusWritable() {
+		signal.Notify(stopSignals, syscall.SIGTERM)
+	}
 	signal.Notify(reloadSignals, syscall.SIGHUP)
 	defer signal.Stop(stopSignals)
 	defer signal.Stop(reloadSignals)

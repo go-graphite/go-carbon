@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/points"
 	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/model/labels"
@@ -26,6 +27,7 @@ import (
 type Reader struct {
 	mu                   sync.RWMutex // Each request pins the snapshot until it finishes.
 	blocks               []sealedBlock
+	floatSealed          int // Prefix of committed blocks in a writable reader.
 	caches               *readCaches
 	indexCache           localIndexCache
 	workers              selectWorkers
@@ -45,7 +47,8 @@ type sealedBlock struct {
 type sealedPart struct {
 	desc         partDescriptor
 	runs         []run
-	keys         []labels.Labels // Used by the scan when caches are disabled.
+	live         [][]points.Point // Present only for an unsealed intake part.
+	keys         []labels.Labels  // Used by the scan when caches are disabled.
 	index        partQueryIndex
 	mapped       *mappedIndex
 	sparse       *sparsePart

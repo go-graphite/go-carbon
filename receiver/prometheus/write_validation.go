@@ -1,0 +1,168 @@
+package prometheus
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/points"
+	"github.com/prometheus/common/model"
+)
+
+func isASCIILetter(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
+func validateTenant(tenant string) error {
+	if tenant == "" {
+		return errors.New("no org id")
+	}
+	for i := range len(tenant) {
+		c := tenant[i]
+		if !isASCIILetter(c) && (c < '0' || c > '9') && !strings.ContainsRune("!-_.*'()", rune(c)) {
+			return fmt.Errorf("tenant ID '%s' contains unsupported character '%c'", tenant, c)
+		}
+	}
+	if len(tenant) > 150 {
+		return errors.New("tenant ID is too long: max 150 characters")
+	}
+	if tenant == "." || tenant == ".." {
+		return errors.New("tenant ID is '.' or '..'")
+	}
+	if tenant == "__mimir_cluster" {
+		return errors.New("tenant ID is reserved")
+	}
+	return nil
+}
+
+func (rcv *Receiver) writeTenant(r *http.Request) (string, int, error) {
+	values := r.Header.Values(rcv.header)
+	if len(values) > 1 {
+		return "", http.StatusUnauthorized, errors.New("multiple org IDs present")
+	}
+	scope := r.Header.Get(rcv.header)
+	first, _, _ := strings.Cut(scope, "|")
+	multiple := false
+	for tenant := range strings.SplitSeq(scope, "|") {
+		if err := validateTenant(tenant); err != nil {
+			return "", http.StatusUnauthorized, err
+		}
+		multiple = multiple || tenant != first
+	}
+	if multiple {
+		return "", http.StatusInternalServerError, errors.New("multiple org IDs present")
+	}
+	return first, 0, nil
+}
+
+const tenantLimitHelp = ". To adjust the related per-tenant limit, configure -%s, or contact your service administrator."
+
+func validateWriteSeriesLabels(ls []prom.Label, maxLabels int) (string, error) {
+	metric := ""
+	for _, l := range ls {
+		if l.Name == prom.NameLabel {
+			metric = l.Value
+			break
+		}
+	}
+	if metric == "" {
+		return "", errors.New("received series has no metric name (err-mimir-missing-metric-name)")
+	}
+	scheme := model.LegacyValidation
+	if !scheme.IsValidMetricName(metric) {
+		sanitized := strings.Map(func(r rune) rune {
+			if r > 127 {
+				return -1
+			}
+			return r
+		}, metric)
+		if len(sanitized) != len(metric) {
+			sanitized += " (non-ascii characters removed)"
+		}
+		return "", fmt.Errorf("received a series with invalid metric name: '%.200s' (err-mimir-metric-name-invalid)", sanitized)
+	}
+	series := func() string { return prom.WriteLabelString(ls) }
+	kind, id := "a series", "max-label-names-per-series"
+	if strings.HasSuffix(metric, "_info") {
+		maxLabels, kind, id = 80, "an info series", "max-label-names-per-info-series"
+	}
+	if len(ls) > maxLabels {
+		text, ellipsis := series(), ""
+		if utf8.RuneCountInString(text) > 200 {
+			ellipsis = "…"
+		}
+		return "", fmt.Errorf("received %s whose number of labels exceeds the limit (actual: %d, limit: %d) series: '%.200s%s' (err-mimir-%s)"+tenantLimitHelp,
+			kind, len(ls), maxLabels, text, ellipsis, id, "validation."+id)
+	}
+	for i, l := range ls {
+		switch {
+		case !scheme.IsValidLabelName(l.Name):
+			return "", fmt.Errorf("received a series with an invalid label: '%.200s' series: '%.200s' (err-mimir-label-invalid)", l.Name, series())
+		case len(l.Name) > 1024:
+			return "", fmt.Errorf("received a series whose label name length exceeds the limit, label: '%.200s' series: '%.200s' (err-mimir-label-name-too-long)"+tenantLimitHelp,
+				l.Name, series(), "validation.max-length-label-name")
+		case !utf8.ValidString(l.Value):
+			return "", fmt.Errorf("received a series with invalid value in label '%.200s': '%.200s' metric: '%.200s' (err-mimir-label-value-invalid)", l.Name, strings.ToValidUTF8(l.Value, "�"), metric)
+		case len(l.Value) > 2048:
+			return "", fmt.Errorf("received a series whose label value length of %d exceeds the limit of %d, label: '%s', value: '%.200s' (truncated) series: '%.200s' (err-mimir-label-value-too-long)"+tenantLimitHelp,
+				len(l.Value), 2048, l.Name, l.Value, series(), "validation.max-length-label-value")
+		case i > 0 && ls[i-1].Name == l.Name:
+			return "", fmt.Errorf("received a series with duplicate label name, label: '%.200s' series: '%.200s' (err-mimir-duplicate-label-names)", l.Name, series())
+		}
+	}
+	return metric, nil
+}
+
+type writeSeriesCollector struct {
+	tenant    string
+	now       time.Time
+	maxLabels int
+	batch     []prom.FloatSeries
+	name      []byte
+	rejected  error
+}
+
+func (c *writeSeriesCollector) add(ls []prom.Label, data []points.Point) error {
+	if len(data) == 0 {
+		return nil
+	}
+	ls = slices.DeleteFunc(ls, func(l prom.Label) bool { return l.Value == "" })
+	slices.SortStableFunc(ls, func(a, b prom.Label) int { return strings.Compare(a.Name, b.Name) })
+	metric, err := validateWriteSeriesLabels(ls, c.maxLabels)
+	if err != nil {
+		c.reject(err)
+		return nil
+	}
+	const dayMS = int64(24 * time.Hour / time.Millisecond)
+	for _, p := range data {
+		if p.Timestamp > c.now.Add(10*time.Minute).UnixMilli() {
+			c.reject(fmt.Errorf("received a sample whose timestamp is too far in the future, timestamp: %d series: '%.200s' (err-mimir-too-far-in-future)"+tenantLimitHelp,
+				p.Timestamp, metric, "validation.create-grace-period"))
+			return nil
+		}
+		if p.Timestamp < math.MinInt64+dayMS || p.Timestamp >= math.MaxInt64-dayMS {
+			c.reject(errors.New("sample timestamp outside native part bounds"))
+			return nil
+		}
+	}
+	c.name = prom.AppendValidatedName(c.name[:0], c.tenant, metric, ls)
+	if len(c.name) > v2part.MaxNameBytes {
+		c.reject(errors.New("series identity exceeds native part limit"))
+		return nil
+	}
+	c.batch = append(c.batch, prom.FloatSeries{Name: string(c.name), Data: slices.Clone(data)})
+	return nil
+}
+
+func (c *writeSeriesCollector) reject(err error) {
+	if c.rejected == nil {
+		c.rejected = err
+	}
+}
