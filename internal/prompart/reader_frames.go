@@ -105,6 +105,10 @@ type partFrameCursor struct {
 	frame       uint64
 	s3Reads     s3QueryBudget
 	prefetched  map[uint64]s3FrameResult
+	localRows   []selectSourceRow
+	runEnd      uint64
+	decodeUntil uint64
+	localDecode *localFrameBatch
 }
 
 func (c *partFrameCursor) seek(offset uint64) error {
@@ -148,6 +152,7 @@ func (c *partFrameCursor) runBytes(row run, scratch *[]byte) ([]byte, error) {
 	if row.Bytes > math.MaxInt || row.Bytes > c.part.desc.DataRawBytes-row.Offset {
 		return nil, io.ErrUnexpectedEOF
 	}
+	c.runEnd = row.Offset + row.Bytes
 	frame, offset := row.Offset/dataBlockSize, int(row.Offset%dataBlockSize)
 	size := int(row.Bytes)
 	if c.raw == nil || c.frame != frame {
@@ -192,14 +197,16 @@ func (c *partFrameCursor) loadFrame(frame uint64) error {
 		c.raw, c.frame = result.raw, frame
 		return nil
 	}
-	cache := c.cache
 	key := blockKey{c.part.desc.Files[0].SHA256, frame}
-	if c.frameShards != nil {
-		cache = c.frameShards.blocksFor(key)
-	}
+	cache := c.frameCache(key)
 	size := min(c.part.desc.DataRawBytes-frame*dataBlockSize, dataBlockSize)
 	if c.part.frameDigests != nil && cache != nil && cache.fits(int64(size)) {
 		raw, err := cache.verified(c.ctx, key, func() ([]byte, error) {
+			if c.part.s3Data == nil {
+				if raw := c.splitLocalDecode(frame); raw != nil {
+					return raw, nil
+				}
+			}
 			return c.readFrame(frame, size, result, prefetched, true)
 		})
 		if err != nil {
@@ -226,6 +233,13 @@ func (c *partFrameCursor) loadFrame(frame uint64) error {
 		cache.put(key, copyOfRaw, int64(len(copyOfRaw)))
 	}
 	return nil
+}
+
+func (c *partFrameCursor) frameCache(key blockKey) *decodedFrameCache {
+	if c.frameShards != nil {
+		return c.frameShards.blocksFor(key)
+	}
+	return c.cache
 }
 
 func (c *partFrameCursor) readFrame(frame, size uint64, result s3FrameResult, prefetched, owned bool) ([]byte, error) {
@@ -294,6 +308,10 @@ func (c *partFrameCursor) readFrame(frame, size uint64, result s3FrameResult, pr
 var localFrameReaders sync.Pool
 
 func (c *partFrameCursor) close() {
+	if c.localDecode != nil {
+		<-c.localDecode.done
+		c.localDecode = nil
+	}
 	r := c.reader
 	if r == nil {
 		return
