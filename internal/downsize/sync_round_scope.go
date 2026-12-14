@@ -2,6 +2,20 @@ package downsize
 
 import "fmt"
 
+const readySkipPassLimit = 2
+
+func (s *syncer) readySkipScope(round int) *syncRow {
+	s.j.mu.Lock()
+	defer s.j.mu.Unlock()
+	for i := len(s.j.rows) - 1; i >= 0; i-- {
+		row := &s.j.rows[i]
+		if row.Kind == "verification-round-scope" && row.Round == round && row.Phase == "skips" {
+			return row
+		}
+	}
+	return nil
+}
+
 func (o syncOptions) roundLimit() int {
 	// Legacy saved configurations contain max-rounds=0. Upgrading those
 	// finish-first passes must be bounded too, without editing their state.
@@ -19,16 +33,16 @@ func (s *syncer) roundUsesUnion(round int, scoped bool) (bool, error) {
 	if !s.o.rescanAll && s.legacyRepairScope(journalRound) != nil {
 		return false, nil
 	}
-	for _, row := range s.j.rows {
-		if row.Kind == "verification-round-scope" && row.Round == journalRound {
-			switch row.Phase {
-			case "union":
-				return true, nil
-			case "repairs":
-				return false, nil
-			default:
-				return false, fmt.Errorf("invalid verification round scope %q", row.Phase)
-			}
+	for _, row := range s.j.find(func(row syncRow) bool {
+		return row.Kind == "verification-round-scope" && row.Round == journalRound
+	}) {
+		switch row.Phase {
+		case "union":
+			return true, nil
+		case "repairs", "skips":
+			return false, nil
+		default:
+			return false, fmt.Errorf("invalid verification round scope %q", row.Phase)
 		}
 	}
 	legacyEntered := (s.resume.Phase == "verify" || s.resume.Phase == "fill") && journalRound <= s.resume.Round

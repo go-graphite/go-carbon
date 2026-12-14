@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -241,12 +242,29 @@ func (s *syncer) excludePolicy(name, phase string) (bool, error) {
 	err := s.o.issues.record([]syncResidual{{syncHole: syncHole{Name: name}, Reason: "name exceeds store policy limit of 4096 bytes"}}, phase, true)
 	return true, err
 }
-func (s *syncer) quarantineResiduals(phase string) error {
+func (s *syncer) readyMutationResiduals() map[string]bool {
+	if !s.o.readyFrontier {
+		return nil
+	}
+	names := map[string]bool{}
+	for _, r := range s.sum.residual {
+		if reason, skipped := strings.CutPrefix(r.Reason, "skipped: "); skipped && isMutationSkip(reason) {
+			names[r.Name] = true
+		}
+	}
+	return names
+}
+
+func (s *syncer) quarantineResiduals(phase string, unstable map[string]bool) error {
 	if s.o.issues == nil {
 		return nil
 	}
 	var rows []syncResidual
 	for _, r := range s.sum.residual {
+		// An unstable READY observation is still pending proof across resumes.
+		if unstable[r.Name] {
+			continue
+		}
 		skip, err := s.excludePolicy(r.Name, phase)
 		if err != nil {
 			return err

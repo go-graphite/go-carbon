@@ -213,7 +213,10 @@ func (s *syncer) prepareWindowRepairVerification() error {
 	}
 	boundary, retryBoundary := -1, -1
 	var pass syncRow
-	for i, row := range s.j.rows {
+	s.j.mu.Lock()
+	rows := s.j.rows
+	s.j.mu.Unlock()
+	for i, row := range rows {
 		if row.Kind == "verification-retry" {
 			retryBoundary = i
 		}
@@ -227,7 +230,7 @@ func (s *syncer) prepareWindowRepairVerification() error {
 		}
 		// Adopt old completed journals only after checking exact catalog coverage.
 		// An interrupted first pass keeps its original per-batch resume path.
-		for _, row := range s.j.rows {
+		for _, row := range rows {
 			if row.Kind == "verified" {
 				s.verificationBase = max(s.verificationBase, row.Round)
 			}
@@ -249,8 +252,10 @@ func (s *syncer) prepareWindowRepairVerification() error {
 	for _, n := range pass.Selected {
 		dirty[n] = true
 	}
-	for _, row := range s.j.rows[boundary+1:] {
+	lateRepair := false
+	for _, row := range rows[boundary+1:] {
 		if row.Kind == "window-resolved" || row.Kind == "copied" {
+			lateRepair = true
 			if row.Kind == "copied" && len(row.Selected) != row.Names {
 				return errors.New("post-verification repair has no exact name membership")
 			}
@@ -258,6 +263,11 @@ func (s *syncer) prepareWindowRepairVerification() error {
 				dirty[n] = true
 			}
 		}
+	}
+	if !lateRepair && s.o.readyFrontier && s.resume.Phase == "verify" &&
+		(s.o.noCopy || s.readySkipScope(pass.Round) != nil || s.readySkipScope(pass.Round+1) != nil) {
+		// Finish the same READY verdict after an interruption between passes.
+		return nil
 	}
 	s.verificationBase = pass.Round
 	return s.j.append(syncRow{Kind: "verification-retry", Round: pass.Round, Selected: sortedKeys(dirty), SelectionComplete: true})

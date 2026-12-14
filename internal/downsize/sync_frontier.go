@@ -18,6 +18,16 @@ import (
 
 var errSyncNoProof = errors.New("store has no mutation proof endpoint")
 
+const (
+	mutationProofChanged     = "store changed during verification"
+	mutationProofUnavailable = "mutation proof unavailable during verification"
+	mutationRetryIncomplete  = "mutation retry comparison incomplete: "
+)
+
+func isMutationSkip(reason string) bool {
+	return reason == mutationProofChanged || reason == mutationProofUnavailable || strings.HasPrefix(reason, mutationRetryIncomplete)
+}
+
 type syncWindowProofBackend interface {
 	WindowProofs(context.Context, string, []string, int64, int64) ([]string, error)
 }
@@ -317,7 +327,7 @@ func observationProof(names []string, ids []int64, stamps []syncProof) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (s *syncer) verifyFrontierBatch(ctx context.Context, round int, names []string, ids []int64, prior syncRow) (syncRow, error) {
+func (s *syncer) verifyFrontierBatch(ctx context.Context, round int, names []string, ids []int64, prior syncRow, requireStable bool) (syncRow, error) {
 	var donorBefore []syncProof
 	var targetInfo map[string][]syncArchive
 	before, v2, err := s.proofStampsMetadata(ctx, names, &donorBefore, &targetInfo)
@@ -461,8 +471,14 @@ func (s *syncer) verifyFrontierBatch(ctx context.Context, round int, names []str
 		}
 		for j, i := range positions {
 			stamp := syncProof{}
-			if before[i] != (syncProof{}) && before[i] != after[j] {
-				row.Skipped = append(row.Skipped, syncSkip{names[i], "store changed during verification"})
+			reason := ""
+			if requireStable && (before[i] == (syncProof{}) || after[j] == (syncProof{})) {
+				reason = mutationProofUnavailable
+			} else if before[i] != (syncProof{}) && before[i] != after[j] {
+				reason = mutationProofChanged
+			}
+			if reason != "" {
+				row.Skipped = append(row.Skipped, syncSkip{names[i], reason})
 				dirty[names[i]] = true
 				excluded[names[i]] = true
 			}

@@ -183,7 +183,7 @@ func TestAdoptionPresenceThroughput(t *testing.T) {
 				ids[i] = int64(start + i)
 			}
 			prior := syncRow{Kind: "verified", Round: 1, Names: len(names), First: names[0], Last: names[len(names)-1], Time: "2026-11-15T12:00:00Z", Identity: fmt.Sprintf("old-%d", start)}
-			row, err := s.verifyFrontierBatch(context.Background(), 1, names, ids, prior)
+			row, err := s.verifyFrontierBatch(context.Background(), 1, names, ids, prior, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -250,7 +250,7 @@ func TestCapturedLegacyAdoptionDifferential(t *testing.T) {
 		defer file.Close()
 		s.frontier.file = file
 		s.frontier.scope.Now = syncTestNow
-		got, err := s.verifyFrontierBatch(context.Background(), 1, names, ids, prior)
+		got, err := s.verifyFrontierBatch(context.Background(), 1, names, ids, prior, false)
 		if err != nil {
 			t.Fatal(err)
 		}
