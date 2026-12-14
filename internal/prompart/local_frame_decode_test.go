@@ -126,7 +126,8 @@ func TestLocalWideSelectMatchesSerialBitsAndLimits(t *testing.T) {
 	previous := runtime.GOMAXPROCS(4)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 
-	const count, pointsPerChunk = selectBatchRows + 17, 100
+	// Keep two clipped chunks per row and enough entropy to span many frames.
+	const count, pointsPerChunk = selectBatchRows + 17, 64
 	random := rand.New(rand.NewPCG(4, 8))
 	series := make([]testSeries, 0, count)
 	for i := range count {
@@ -153,7 +154,10 @@ func TestLocalWideSelectMatchesSerialBitsAndLimits(t *testing.T) {
 	serial := openTestReader(t, report.Inventory, ReaderOptions{})
 	split := openTestReader(t, report.Inventory, ReaderOptions{BlocksCacheBytes: 2 << 20})
 	split.workers.max = 4
-	req := prom.SelectRequest{Tenant: testTenant, Start: 6, End: 1220}
+	if frames := len(split.blocks[0].parts[0].frames); frames <= minLocalDecodeFrames {
+		t.Fatalf("fixture has %d frames, want more than %d", frames, minLocalDecodeFrames)
+	}
+	req := prom.SelectRequest{Tenant: testTenant, Start: 6, End: 1120}
 	want := selectImageResponse(t, serial, req)
 	for _, name := range []string{"cold", "warm"} {
 		t.Run(name, func(t *testing.T) {
