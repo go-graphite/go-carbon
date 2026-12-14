@@ -47,6 +47,8 @@ func exportS3Fixture(t *testing.T, inventory string) s3Fixture {
 }
 
 func TestS3FrameTableOpenAndSelectParity(t *testing.T) {
+	t.Parallel()
+
 	inventory := runBatchFixture(t, frameSpanningSource(t), 1, DefaultPartBytes).Inventory
 	legacy := publishS3Fixture(t, testS3Shard, inventory)
 	compact := exportS3Fixture(t, inventory)
@@ -235,6 +237,8 @@ func TestExportS3CanonicalBytesUnchanged(t *testing.T) {
 }
 
 func TestS3FrameTablePrunesAndCachesMatchingRows(t *testing.T) {
+	t.Parallel()
+
 	series := make([]testSeries, 512)
 	for i := range series {
 		group := "left"
@@ -317,6 +321,8 @@ func TestS3FrameTablePrunesAndCachesMatchingRows(t *testing.T) {
 }
 
 func TestS3FrameTableBatchesLargeMatchedSets(t *testing.T) {
+	t.Parallel()
+
 	series := make([]testSeries, maxSparseRows+1)
 	for i := range series {
 		series[i] = testSeries{

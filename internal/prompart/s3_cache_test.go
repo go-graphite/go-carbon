@@ -20,6 +20,8 @@ import (
 )
 
 func TestS3CacheVerifiedRestartAndRepair(t *testing.T) {
+	t.Parallel()
+
 	inventory := runBatchFixture(t, frameSpanningSource(t), 1, DefaultPartBytes).Inventory
 	f := publishS3Fixture(t, testS3Shard, inventory)
 	var gets atomic.Int64
@@ -34,6 +36,7 @@ func TestS3CacheVerifiedRestartAndRepair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantRows := rawTestRows(want)
 	var inventoryBytes uint64
 	for _, data := range f.objects {
 		inventoryBytes += uint64(len(data))
@@ -48,7 +51,7 @@ func TestS3CacheVerifiedRestartAndRepair(t *testing.T) {
 		source := r.blocks[0].parts[0].s3Data.source
 		got, selectErr := r.Select(t.Context(), req)
 		closeErr := r.Close()
-		if selectErr != nil || closeErr != nil || !equalRawTestRows(rawTestRows(got), rawTestRows(want)) {
+		if selectErr != nil || closeErr != nil || !equalRawTestRows(rawTestRows(got), wantRows) {
 			t.Fatalf("cached Select differs from the canonical inventory: select=%v close=%v", selectErr, closeErr)
 		}
 		if gets.Load() != wantGets || r.S3StartupBytesHashed() != wantHashed {
@@ -108,6 +111,8 @@ func TestS3CacheVerifiedRestartAndRepair(t *testing.T) {
 }
 
 func TestS3CacheConcurrentEvictionMatchesLocal(t *testing.T) {
+	t.Parallel()
+
 	inventory := runBatchFixture(t, frameSpanningSource(t), 1, DefaultPartBytes).Inventory
 	f := publishS3Fixture(t, testS3Shard, inventory)
 	var rangeGets atomic.Int64
