@@ -35,6 +35,13 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 		cutoff = promSubtract(maximum, p.window.Milliseconds())
 	}
 	for _, series := range req.batch {
+		if cutover, ok := p.cutover[req.tenant]; ok {
+			var reject error
+			series, reject = freezePrometheusHistory(req.tenant, series, cutover)
+			if rejected == nil {
+				rejected = reject
+			}
+		}
 		key := p.latest.encode(series.Name)
 		previousLatest, previouslyFound := p.latest.points[string(key)]
 		latest, found := previousLatest, previouslyFound
@@ -82,14 +89,14 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 				if p.window == 0 || point.Timestamp < cutoff || found && point.Timestamp == latest.Timestamp {
 					continue
 				}
-				if promHasTimestamp(data, point.Timestamp) || promHasTimestamp(accepted[series.Name], point.Timestamp) {
+				if p.archive.policy == nil && (promHasTimestamp(data, point.Timestamp) || promHasTimestamp(accepted[series.Name], point.Timestamp)) {
 					continue
 				}
-				exists, err := p.prometheusHasTimestamp(req.tenant, series.Name, point.Timestamp)
+				keep, err := p.keepPrometheusLateSample(req.tenant, series.Name, prom.SelectSample{Timestamp: point.Timestamp, Value: point.Value})
 				if err != nil {
 					return out, rejected, err
 				}
-				if exists {
+				if !keep {
 					continue
 				}
 				if !found || point.Timestamp > latest.Timestamp {
@@ -141,10 +148,10 @@ func promHasTimestamp(data []points.Point, ts int64) bool {
 	return false
 }
 
-func (p *PrometheusStore) prometheusHasTimestamp(tenant, name string, ts int64) (bool, error) {
+func (p *PrometheusStore) prometheusSampleAt(tenant, name string, ts int64) (prom.SelectSample, bool, error) {
 	_, ls, err := prom.Parse(name)
 	if err != nil {
-		return false, err
+		return prom.SelectSample{}, false, err
 	}
 	req := publicprom.SelectRequest{Tenant: tenant, Start: ts, End: ts}
 	for _, l := range ls {
@@ -152,14 +159,14 @@ func (p *PrometheusStore) prometheusHasTimestamp(tenant, name string, ts int64) 
 	}
 	rows, err := p.reader.Select(context.Background(), req)
 	if err != nil {
-		return false, err
+		return prom.SelectSample{}, false, err
 	}
 	for _, row := range rows {
 		if row.Labels.Len() == len(ls) && len(row.Samples) != 0 {
-			return true, nil
+			return row.Samples[0], true, nil
 		}
 	}
-	return false, nil
+	return prom.SelectSample{}, false, nil
 }
 
 func promWriteError(tenant, name string, ts int64, detail, id string) error {

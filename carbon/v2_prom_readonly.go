@@ -191,22 +191,29 @@ func (app *App) startV2PromReadOnly() error {
 	if config.PromPartsS3 != nil && config.PromPartsS3.CacheBytes > 0 {
 		zapwriter.Logger("app").Info("Opened cached Prometheus S3 inventory", zap.Uint64("inventory_bytes_hashed", parts.S3StartupBytesHashed()))
 	}
-	var history *prompart.HistoryReader
-	if h := config.PromHistory; h != nil && len(h.Tenants) != 0 {
-		sources := make(map[string]prompart.HistorySource, len(h.Tenants))
-		for tenant, mount := range h.Tenants {
-			sources[tenant] = mount.source()
+	history, err := config.openPromHistory(ctx)
+	if err != nil {
+		if parts != nil {
+			err = errors.Join(err, parts.Close())
 		}
-		history, err = prompart.OpenHistorySources(ctx, sources)
-		if err != nil {
-			if parts != nil {
-				err = errors.Join(err, parts.Close())
-			}
-			return fmt.Errorf("open Prometheus history: %w", err)
-		}
+		return err
 	}
-
 	return app.startPromCarbonserver(parts, history, policy)
+}
+
+func (v *v2Config) openPromHistory(ctx context.Context) (*prompart.HistoryReader, error) {
+	if v.PromHistory == nil || len(v.PromHistory.Tenants) == 0 {
+		return nil, nil
+	}
+	sources := make(map[string]prompart.HistorySource, len(v.PromHistory.Tenants))
+	for tenant, mount := range v.PromHistory.Tenants {
+		sources[tenant] = mount.source()
+	}
+	history, err := prompart.OpenHistorySources(ctx, sources)
+	if err != nil {
+		return nil, fmt.Errorf("open Prometheus history: %w", err)
+	}
+	return history, nil
 }
 
 func (app *App) startPromCarbonserver(parts *prompart.Reader, history *prompart.HistoryReader, policy prom.QueryLimitPolicy) error {

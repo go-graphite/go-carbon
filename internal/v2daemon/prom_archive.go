@@ -1,0 +1,179 @@
+package v2daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/go-graphite/go-carbon/internal/prompart"
+	"github.com/lomik/zapwriter"
+	"go.uber.org/zap"
+)
+
+// PrometheusArchivePolicy enables local compaction of immutable writable
+// generations. A nil policy leaves maintenance disabled.
+type PrometheusArchivePolicy struct {
+	Interval time.Duration
+	MinAge   time.Duration
+
+	stage func(string)
+}
+
+type promArchiveInput struct {
+	file  promRecoveryFile
+	first uint64
+	view  prompart.FloatSeal
+}
+
+type promArchiveResult struct {
+	view      prompart.FloatSeal
+	inputs    []promArchiveInput
+	committed bool
+	elapsed   time.Duration
+	err       error
+}
+
+type promArchive struct {
+	dir      string
+	policy   *PrometheusArchivePolicy
+	recent   []promArchiveInput
+	through  uint64
+	pending  chan promArchiveResult
+	cancel   context.CancelFunc
+	disabled bool
+	format   bool
+}
+
+func (p *PrometheusStore) recoverArchives(ctx context.Context, generations []promRecoveryFile) error {
+	files, err := promRecoveryFiles(p.archive.dir, "archive", true)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	p.archive.format = true
+	var next int
+	for _, file := range files {
+		for next < len(generations) && generations[next].sequence < file.sequence {
+			next++
+		}
+		if next == len(generations) || generations[next].sequence != file.sequence {
+			return fmt.Errorf("archive %d has no matching Prometheus seal frontier", file.sequence)
+		}
+		archive, err := prompart.OpenFloatArchive(ctx, file.path, p.id, p.archive.through+1, file.sequence, p.indexed)
+		if err != nil {
+			return fmt.Errorf("recover Prometheus archive %d: %w", file.sequence, err)
+		}
+		if err := p.reader.InstallFloatArchive(archive, 0); err != nil {
+			return err
+		}
+		p.archive.through = file.sequence
+		next++
+	}
+	return nil
+}
+
+func (p *PrometheusStore) installRecoveredSeal(file promRecoveryFile, first uint64, view prompart.FloatSeal) {
+	if file.sequence <= p.archive.through {
+		return
+	}
+	p.reader.InstallFloatSeal(view, 0)
+	if p.archive.policy != nil {
+		p.archive.recent = append(p.archive.recent, promArchiveInput{file, first, view})
+	}
+}
+
+func (p *PrometheusStore) openRecoverySeal(ctx context.Context, file promRecoveryFile, first uint64, checkpoint bool) (prompart.FloatSeal, error) {
+	if file.sequence <= p.archive.through {
+		return prompart.OpenRetiredFloatSeal(file.path, p.id, first, file.sequence)
+	}
+	if checkpoint {
+		return prompart.OpenCheckpointFloatSeal(ctx, file.path, p.checkpointDir(file.sequence), p.id, first, file.sequence, p.indexed)
+	}
+	return prompart.OpenFloatSeal(ctx, file.path, p.id, first, file.sequence, p.indexed)
+}
+
+func (p *PrometheusStore) pruneRecoveredArchives(generations []promRecoveryFile) {
+	var first uint64 = 1
+	for _, file := range generations {
+		if file.sequence > p.archive.through {
+			break
+		}
+		p.retireArchiveInput(promArchiveInput{file: file, first: first})
+		first = file.sequence + 1
+	}
+}
+
+func (p *PrometheusStore) retireArchiveInput(input promArchiveInput) {
+	err := prompart.RetireFloatSeal(input.file.path, p.checkpointDir(input.file.sequence), p.id, input.first, input.file.sequence)
+	if err != nil {
+		zapwriter.Logger("prometheus").Warn("retire archived Prometheus seal", zap.Uint64("last", input.file.sequence), zap.Error(err))
+	}
+}
+
+// Select adjacent input generations so replacement preserves their priority
+// relative to the live head and every seal outside the transaction.
+func (p *PrometheusStore) startArchive(now time.Time) {
+	a := &p.archive
+	if a.disabled || a.pending != nil || len(a.recent) < 2 {
+		return
+	}
+	const maxInputs = 8
+	n := 0
+	cutoff := now.Add(-a.policy.MinAge).UnixMilli()
+	for n < min(len(a.recent), maxInputs) && a.recent[n].view.ArchiveEligible(cutoff) {
+		n++
+	}
+	if n < 2 {
+		return
+	}
+	inputs := a.recent[:n:n]
+	views := make([]prompart.FloatSeal, n)
+	for i, input := range inputs {
+		views[i] = input.view
+	}
+	first, last := inputs[0].first, inputs[n-1].file.sequence
+	dir := filepath.Join(a.dir, promSequence("archive", last))
+	ctx, cancel := context.WithCancel(context.Background())
+	a.cancel = cancel
+	a.pending = make(chan promArchiveResult, 1)
+	go func(done chan<- promArchiveResult) {
+		start := time.Now()
+		view, committed, err := prompart.PublishFloatArchive(ctx, dir, p.id, first, last, views, p.indexed, a.policy.stage)
+		done <- promArchiveResult{view, inputs, committed, time.Since(start), err}
+	}(a.pending)
+}
+
+func (p *PrometheusStore) finishArchive(result promArchiveResult) {
+	a := &p.archive
+	a.cancel()
+	a.pending, a.cancel = nil, nil
+	logger := zapwriter.Logger("prometheus")
+	if result.err != nil {
+		// If rename won but directory sync failed, leave the original
+		// inventory live and let startup reconcile the uncertain commit.
+		a.disabled = result.committed
+		if !errors.Is(result.err, context.Canceled) {
+			logger.Warn("publish Prometheus archive", zap.Error(result.err), zap.Bool("committed", result.committed))
+		}
+		return
+	}
+	var blocks int
+	for _, input := range result.inputs {
+		blocks += input.view.BlockCount()
+	}
+	if err := p.reader.InstallFloatArchive(result.view, blocks); err != nil {
+		logger.Warn("close archived Prometheus inputs", zap.Error(err))
+	}
+	a.through = result.inputs[len(result.inputs)-1].file.sequence
+	for _, input := range result.inputs {
+		p.retireArchiveInput(input)
+	}
+	clear(a.recent[:len(result.inputs)])
+	a.recent = a.recent[len(result.inputs):]
+	logger.Info("published Prometheus archive", zap.Uint64("through", a.through), zap.Int("seals", len(result.inputs)), zap.Duration("build", result.elapsed))
+}

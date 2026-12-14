@@ -49,6 +49,16 @@ type FloatHead struct {
 // PrepareFloatHead coalesces disjoint timestamp runs of the same series. Data
 // slices with a single run may be borrowed for the lifetime of the view.
 func PrepareFloatHead(batches map[string][]prom.WriteSeries) (FloatHead, int, error) {
+	return prepareFloatHead(batches, false)
+}
+
+// PrepareArchiveFloatHead reduces repeated timestamps within a newly
+// admitted batch or seal using the same rule as the read-side merge.
+func PrepareArchiveFloatHead(batches map[string][]prom.WriteSeries) (FloatHead, int, error) {
+	return prepareFloatHead(batches, true)
+}
+
+func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (FloatHead, int, error) {
 	out := FloatHead{blocks: make([]floatBlock, 0, len(batches))}
 	for _, tenant := range slices.Sorted(maps.Keys(batches)) {
 		batch := batches[tenant]
@@ -105,7 +115,14 @@ func PrepareFloatHead(batches map[string][]prom.WriteSeries) (FloatHead, int, er
 				// Only coalesced rows can be unsorted. Keep the receiver's
 				// immutable data slices intact in every case.
 				data = slices.Clone(data)
-				slices.SortFunc(data, comparePointTime)
+				if overlaps {
+					slices.SortStableFunc(data, comparePointTime)
+				} else {
+					slices.SortFunc(data, comparePointTime)
+				}
+			}
+			if overlaps {
+				data = compactIntakePoints(data)
 			}
 			rows = append(rows, floatRow{key: ls, data: data})
 		}
@@ -114,7 +131,12 @@ func PrepareFloatHead(batches map[string][]prom.WriteSeries) (FloatHead, int, er
 			if err != nil {
 				return FloatHead{}, 0, err
 			}
-			slices.SortFunc(data, compareTypedTime)
+			if overlaps {
+				slices.SortStableFunc(data, compareTypedTime)
+				data = compactIntakeTyped(data)
+			} else {
+				slices.SortFunc(data, compareTypedTime)
+			}
 			rows = append(rows, floatRow{key: ls, typed: data})
 		}
 		slices.SortFunc(rows, func(a, b floatRow) int { return labels.Compare(a.key, b.key) })
