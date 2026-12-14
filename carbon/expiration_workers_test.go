@@ -54,7 +54,9 @@ func (s *partitionedExpirationStore) DeleteBatchIfUnchanged(ctx context.Context,
 func TestExpirationPartitionedLimitsAndTails(t *testing.T) {
 	requireFullCarbonTest(t)
 	t.Parallel()
-	const count = 2301
+	// Cross a scan page before reaching the limit, then leave a tail.
+	const limit = expirationPageSize + expirationDeleteBatchSize + 1
+	const count = limit + expirationDeleteBatchSize + 1
 	createdAt := time.Unix(100000, 0)
 	now := createdAt.Add(2 * time.Hour)
 	fs := vfs.NewMem()
@@ -74,13 +76,13 @@ func TestExpirationPartitionedLimitsAndTails(t *testing.T) {
 			}
 			db := openExpirationTestDB(t, fs, path, &now)
 			hooks := &partitionedExpirationStore{Store: db, active: make(map[uint64]bool)}
-			r := &metricExpirer{db: hooks, now: func() time.Time { return now }, expiration: time.Hour, deleteWorkers: workers, maxDeletes: 1057, stats: &expirationStats{}}
+			r := &metricExpirer{db: hooks, now: func() time.Time { return now }, expiration: time.Hour, deleteWorkers: workers, maxDeletes: limit, stats: &expirationStats{}}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if err := r.sweep(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if r.stats.examined.Load() != count || r.stats.deleted.Load() != 1057 || r.stats.limited.Load() != count-1057 {
+			if r.stats.examined.Load() != count || r.stats.deleted.Load() != limit || r.stats.limited.Load() != count-limit {
 				t.Fatalf("examined=%d deleted=%d limited=%d", r.stats.examined.Load(), r.stats.deleted.Load(), r.stats.limited.Load())
 			}
 			r.maxDeletes = 0
