@@ -14,6 +14,16 @@ import (
 // matching uses the native TSDB postings, including the distinction between
 // absent labels and actual values when a matcher also matches the empty string.
 func (b *Block) matching(ctx context.Context, matchers []*labels.Matcher) (index.Postings, error) {
+	if sparse, ok := b.index.(*sparseIndex); ok && len(matchers) > 1 {
+		p, err := sparse.candidatePostings(ctx, matchers)
+		if err != nil || p != nil {
+			return p, err
+		}
+	}
+	return b.matchingPostings(ctx, matchers)
+}
+
+func (b *Block) matchingPostings(ctx context.Context, matchers []*labels.Matcher) (index.Postings, error) {
 	var include, exclude []index.Postings
 	for _, matcher := range matchers {
 		if matcher.Matches("") {
@@ -42,7 +52,11 @@ func (b *Block) matching(ctx context.Context, matchers []*labels.Matcher) (index
 				continue
 			}
 		}
-		p := b.index.PostingsForLabelMatching(ctx, matcher.Name, matcher.Matches)
+		var prefix string
+		if matcher.Type == labels.MatchRegexp {
+			prefix = matcher.Prefix()
+		}
+		p := b.labelMatching(ctx, matcher.Name, prefix, matcher.Matches)
 		if err := p.Err(); err != nil {
 			return nil, err
 		}
@@ -74,10 +88,22 @@ func (b *Block) excludedPostings(ctx context.Context, matcher *labels.Matcher) (
 			return b.index.Postings(ctx, matcher.Name, slices.Clone(values)...)
 		}
 	}
-	p := b.index.PostingsForLabelMatching(ctx, matcher.Name, func(value string) bool {
+	var prefix string
+	if matcher.Type == labels.MatchNotRegexp {
+		// The excluded values match the positive regexp.
+		prefix = matcher.Prefix()
+	}
+	p := b.labelMatching(ctx, matcher.Name, prefix, func(value string) bool {
 		return !matcher.Matches(value)
 	})
 	return p, p.Err()
+}
+
+func (b *Block) labelMatching(ctx context.Context, name, prefix string, match func(string) bool) index.Postings {
+	if sparse, ok := b.index.(*sparseIndex); ok && prefix != "" {
+		return sparse.postingsForLabelMatching(ctx, name, prefix, match)
+	}
+	return b.index.PostingsForLabelMatching(ctx, name, match)
 }
 
 // Visit walks matching label sets in the block's series order. The chunk
@@ -105,6 +131,7 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 	if withChunks {
 		dst = &metas
 	}
+	_, checkLabels := b.index.(*sparseIndex)
 	for postings.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -113,6 +140,10 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 		metas = metas[:0]
 		if err := series(ctx, ref, &builder, dst); err != nil {
 			return err
+		}
+		seriesLabels := builder.Labels()
+		if checkLabels && !matchesLabels(seriesLabels, matchers) {
+			continue
 		}
 		var deleted tombstones.Intervals
 		if withChunks {
@@ -127,7 +158,7 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 				}
 			}
 		}
-		if err := visit(builder.Labels(), metas, deleted); err != nil {
+		if err := visit(seriesLabels, metas, deleted); err != nil {
 			return err
 		}
 	}
@@ -135,6 +166,15 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 		return err
 	}
 	return ctx.Err()
+}
+
+func matchesLabels(seriesLabels labels.Labels, matchers []*labels.Matcher) bool {
+	for _, matcher := range matchers {
+		if !matcher.Matches(seriesLabels.Get(matcher.Name)) {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *Block) Labels(ctx context.Context, name string) ([]string, error) {
