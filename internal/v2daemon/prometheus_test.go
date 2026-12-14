@@ -38,7 +38,7 @@ func TestPrometheusStoreReplay(t *testing.T) {
 	write := func(p *PrometheusStore, ts int64, bits uint64, rejection string) {
 		t.Helper()
 		name := string(prom.AppendValidatedName(nil, "one", "metric", nil))
-		batch := []prom.FloatSeries{{Name: name, Data: []points.Point{{Timestamp: ts, Value: math.Float64frombits(bits)}}}}
+		batch := []prom.WriteSeries{{Name: name, Data: []points.Point{{Timestamp: ts, Value: math.Float64frombits(bits)}}}}
 		reject, err := p.AppendPrometheus(ctx, "one", batch)
 		if err != nil || (rejection == "" && reject != nil) ||
 			(rejection != "" && (reject == nil || !strings.Contains(reject.Error(), rejection))) {
@@ -159,7 +159,7 @@ func TestPrometheusRecoverySealsBoundedTail(t *testing.T) {
 			data[i] = points.Point{Timestamp: ts, Value: math.Float64frombits(uint64(ts) | 1<<63)}
 		}
 		want = append(want, data...)
-		raw, err := enc.encode(promRequest{tenant: "one", batch: []prom.FloatSeries{{Name: name, Data: data}}})
+		raw, err := enc.encode(promRequest{tenant: "one", batch: []prom.WriteSeries{{Name: name, Data: data}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -197,7 +197,7 @@ func TestPrometheusRecoverySealsBoundedTail(t *testing.T) {
 	}
 	last := want[len(want)-1]
 	last.Value = 1
-	reject, err := p.AppendPrometheus(t.Context(), "one", []prom.FloatSeries{{Name: name, Data: []points.Point{last}}})
+	reject, err := p.AppendPrometheus(t.Context(), "one", []prom.WriteSeries{{Name: name, Data: []points.Point{last}}})
 	if err != nil || reject == nil || !strings.Contains(reject.Error(), "sample-duplicate-timestamp") {
 		t.Fatalf("recovered admission frontier rejected=%v err=%v", reject, err)
 	}

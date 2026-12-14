@@ -36,8 +36,9 @@ type floatBlock struct {
 }
 
 type floatRow struct {
-	key  labels.Labels
-	data []points.Point
+	key   labels.Labels
+	data  []points.Point
+	typed []sample
 }
 
 // FloatHead is an immutable view of one or more already admitted requests.
@@ -47,7 +48,7 @@ type FloatHead struct {
 
 // PrepareFloatHead coalesces disjoint timestamp runs of the same series. Data
 // slices with a single run may be borrowed for the lifetime of the view.
-func PrepareFloatHead(batches map[string][]prom.FloatSeries) (FloatHead, int, error) {
+func PrepareFloatHead(batches map[string][]prom.WriteSeries) (FloatHead, int, error) {
 	out := FloatHead{blocks: make([]floatBlock, 0, len(batches))}
 	for _, tenant := range slices.Sorted(maps.Keys(batches)) {
 		batch := batches[tenant]
@@ -55,20 +56,34 @@ func PrepareFloatHead(batches map[string][]prom.FloatSeries) (FloatHead, int, er
 			continue
 		}
 		byName := make(map[string][]points.Point, len(batch))
+		var typed map[string][]sample
 		for _, series := range batch {
+			if len(series.Samples) != 0 {
+				if typed == nil {
+					typed = make(map[string][]sample)
+				}
+				typed[series.Name] = append(typed[series.Name], series.Samples...)
+				continue
+			}
 			if data, ok := byName[series.Name]; ok {
 				byName[series.Name] = append(data[:len(data):len(data)], series.Data...)
 			} else {
 				byName[series.Name] = series.Data
 			}
 		}
-		rows := make([]floatRow, 0, len(byName))
+		for name := range typed {
+			for _, point := range byName[name] {
+				typed[name] = append(typed[name], sample{Timestamp: point.Timestamp, Value: point.Value})
+			}
+			delete(byName, name)
+		}
+		rows := make([]floatRow, 0, len(byName)+len(typed))
 		builder := labels.NewScratchBuilder(16)
 		var ls []prom.Label
-		for name, data := range byName {
+		key := func(name string) (labels.Labels, error) {
 			org, parsed, err := prom.ParseInto(name, ls[:0])
-			if err != nil || org != tenant || len(data) == 0 {
-				return FloatHead{}, 0, fmt.Errorf("invalid canonical float series for tenant %q", tenant)
+			if err != nil || org != tenant {
+				return labels.EmptyLabels(), fmt.Errorf("invalid canonical series for tenant %q", tenant)
 			}
 			ls = parsed
 			builder.Reset()
@@ -76,13 +91,31 @@ func PrepareFloatHead(batches map[string][]prom.FloatSeries) (FloatHead, int, er
 				builder.Add(label.Name, label.Value)
 			}
 			builder.Sort()
+			return builder.Labels(), nil
+		}
+		for name, data := range byName {
+			ls, err := key(name)
+			if err != nil {
+				return FloatHead{}, 0, err
+			}
+			if len(data) == 0 {
+				return FloatHead{}, 0, fmt.Errorf("empty scalar series for tenant %q", tenant)
+			}
 			if !slices.IsSortedFunc(data, comparePointTime) {
 				// Only coalesced rows can be unsorted. Keep the receiver's
 				// immutable data slices intact in every case.
 				data = slices.Clone(data)
 				slices.SortFunc(data, comparePointTime)
 			}
-			rows = append(rows, floatRow{builder.Labels(), data})
+			rows = append(rows, floatRow{key: ls, data: data})
+		}
+		for name, data := range typed {
+			ls, err := key(name)
+			if err != nil {
+				return FloatHead{}, 0, err
+			}
+			slices.SortFunc(data, compareTypedTime)
+			rows = append(rows, floatRow{key: ls, typed: data})
 		}
 		slices.SortFunc(rows, func(a, b floatRow) int { return labels.Compare(a.key, b.key) })
 		part := sealedPart{
@@ -90,10 +123,22 @@ func PrepareFloatHead(batches map[string][]prom.FloatSeries) (FloatHead, int, er
 			runs: make([]run, 0, len(rows)),
 			live: make([][]points.Point, 0, len(rows)),
 		}
-		for _, row := range rows {
+		if len(typed) != 0 {
+			part.liveTyped = make([]sourceRun, len(rows))
+		}
+		for i, row := range rows {
 			part.keys = append(part.keys, row.key)
-			part.runs = append(part.runs, run{MinMS: row.data[0].Timestamp, MaxMS: row.data[len(row.data)-1].Timestamp})
 			part.live = append(part.live, row.data)
+			if row.typed != nil {
+				src, err := typedSourceRun(row.typed, storage.SeriesRef(i+1))
+				if err != nil {
+					return FloatHead{}, 0, err
+				}
+				part.liveTyped[i] = src
+				part.runs = append(part.runs, run{MinMS: row.typed[0].Timestamp, MaxMS: row.typed[len(row.typed)-1].Timestamp})
+			} else {
+				part.runs = append(part.runs, run{MinMS: row.data[0].Timestamp, MaxMS: row.data[len(row.data)-1].Timestamp})
+			}
 		}
 		out.blocks = append(out.blocks, floatBlock{tenant, part})
 	}
@@ -141,6 +186,11 @@ func (p *sealedPart) selectFloatHead(ctx context.Context, plan selectPlan, accou
 	var scratch []sample
 	consume := func(i int, _ run) error {
 		key := p.keys[i]
+		if p.liveTyped != nil && len(p.liveTyped[i].chunks) != 0 {
+			var err error
+			out, err = selectTypedHeadRow(ctx, key, p.liveTyped[i], plan, accounting, out)
+			return err
+		}
 		var count int64
 		var metadata []sourceChunk
 		for data := range slices.Chunk(p.live[i], floatPartChunkRows) {

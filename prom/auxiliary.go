@@ -45,6 +45,10 @@ type AuxiliaryBatch struct {
 	Metadata []MetricMetadata
 }
 
+func (b AuxiliaryBatch) Empty() bool {
+	return len(b.Series) == 0 && len(b.Metadata) == 0
+}
+
 // Label is an inline Prometheus label in the auxiliary wire format.
 type Label struct {
 	Name, Value string

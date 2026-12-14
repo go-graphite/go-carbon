@@ -124,7 +124,7 @@ type writeSeriesCollector struct {
 	tenant    string
 	now       time.Time
 	maxLabels int
-	batch     []prom.FloatSeries
+	batch     []prom.WriteSeries
 	name      []byte
 	rejected  error
 }
@@ -133,32 +133,55 @@ func (c *writeSeriesCollector) add(ls []prom.Label, data []points.Point) error {
 	if len(data) == 0 {
 		return nil
 	}
+	name, ls := c.seriesName(ls)
+	if name == "" {
+		return nil
+	}
+	for _, p := range data {
+		if !c.validTimestamp(ls, p.Timestamp) {
+			return nil
+		}
+	}
+	c.batch = append(c.batch, prom.WriteSeries{Name: name, Data: slices.Clone(data)})
+	return nil
+}
+
+func (c *writeSeriesCollector) seriesName(ls []prom.Label) (string, []prom.Label) {
 	ls = slices.DeleteFunc(ls, func(l prom.Label) bool { return l.Value == "" })
 	slices.SortStableFunc(ls, func(a, b prom.Label) int { return strings.Compare(a.Name, b.Name) })
 	metric, err := validateWriteSeriesLabels(ls, c.maxLabels)
 	if err != nil {
 		c.reject(err)
-		return nil
-	}
-	const dayMS = int64(24 * time.Hour / time.Millisecond)
-	for _, p := range data {
-		if p.Timestamp > c.now.Add(10*time.Minute).UnixMilli() {
-			c.reject(fmt.Errorf("received a sample whose timestamp is too far in the future, timestamp: %d series: '%.200s' (err-mimir-too-far-in-future)"+tenantLimitHelp,
-				p.Timestamp, metric, "validation.create-grace-period"))
-			return nil
-		}
-		if p.Timestamp < math.MinInt64+dayMS || p.Timestamp >= math.MaxInt64-dayMS {
-			c.reject(errors.New("sample timestamp outside native part bounds"))
-			return nil
-		}
+		return "", nil
 	}
 	c.name = prom.AppendValidatedName(c.name[:0], c.tenant, metric, ls)
 	if len(c.name) > v2part.MaxNameBytes {
 		c.reject(errors.New("series identity exceeds native part limit"))
-		return nil
+		return "", nil
 	}
-	c.batch = append(c.batch, prom.FloatSeries{Name: string(c.name), Data: slices.Clone(data)})
-	return nil
+	return string(c.name), ls
+}
+
+const dayMS = int64(24 * time.Hour / time.Millisecond)
+
+func (c *writeSeriesCollector) validTimestamp(ls []prom.Label, ts int64) bool {
+	if ts > c.now.Add(10*time.Minute).UnixMilli() {
+		var metric string
+		for _, l := range ls {
+			if l.Name == prom.NameLabel {
+				metric = l.Value
+				break
+			}
+		}
+		c.reject(fmt.Errorf("received a sample whose timestamp is too far in the future, timestamp: %d series: '%.200s' (err-mimir-too-far-in-future)"+tenantLimitHelp,
+			ts, metric, "validation.create-grace-period"))
+		return false
+	}
+	if ts < math.MinInt64+dayMS || ts >= math.MaxInt64-dayMS {
+		c.reject(errors.New("sample timestamp outside native part bounds"))
+		return false
+	}
+	return true
 }
 
 func (c *writeSeriesCollector) reject(err error) {

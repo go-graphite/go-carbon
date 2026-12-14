@@ -7,10 +7,13 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// FloatSeries holds an owned canonical series identity and ordered write data.
-type FloatSeries struct {
-	Name string
-	Data []points.Point
+// WriteSeries owns a canonical series identity and either scalar data or
+// typed samples. Created is a legacy RW2 series start, resolved at admission.
+type WriteSeries struct {
+	Name    string
+	Data    []points.Point
+	Samples []SelectSample
+	Created int64
 }
 
 // WriteLabelString formats a label set for remote-write validation errors.

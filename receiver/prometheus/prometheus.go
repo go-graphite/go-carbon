@@ -1,4 +1,4 @@
-// Package prometheus receives scalar Prometheus remote-write 1.0 requests.
+// Package prometheus receives Prometheus remote-write requests.
 package prometheus
 
 import (
@@ -13,11 +13,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/golang/snappy"
 )
 
@@ -27,7 +29,11 @@ const defaultMaxMessageSize = 64 << 20
 // Sink returns a rejection for invalid samples and an error for a failed
 // durable commit. The sink owns the submitted batch for either outcome.
 type Sink interface {
-	AppendPrometheus(context.Context, string, []prom.FloatSeries) (rejected, err error)
+	AppendPrometheus(context.Context, string, []prom.WriteSeries) (rejected, err error)
+}
+
+type typedSink interface {
+	AppendPrometheusTyped(context.Context, string, []prom.WriteSeries, publicprom.AuxiliaryBatch, time.Time) (rejected, err error)
 }
 
 type Options struct {
@@ -35,6 +41,7 @@ type Options struct {
 	TenantHeader   string            `toml:"tenant-header,omitempty"`
 	TokenFiles     map[string]string `toml:"token-files,omitempty"`
 	MaxLabels      uint32            `toml:"max-label-names-per-series,omitempty"`
+	MaxExemplars   int               `toml:"max-global-exemplars-per-user,omitempty"`
 	MaxMessageSize uint32            `toml:"max-message-size,omitempty"`
 }
 
@@ -45,6 +52,7 @@ type Receiver struct {
 	tokens    map[string][sha256.Size]byte
 	maxSize   int64
 	maxLabels int
+	exemplars bool
 	buffers   chan *writeBuffer
 	requests  chan struct{}
 
@@ -108,7 +116,7 @@ func New(options Options, sink Sink) (*Receiver, error) {
 		maxLabels = 30
 	}
 	rcv := &Receiver{
-		sink: sink, now: time.Now, header: header, tokens: tokens, maxSize: maxSize, maxLabels: maxLabels,
+		sink: sink, now: time.Now, header: header, tokens: tokens, maxSize: maxSize, maxLabels: maxLabels, exemplars: options.MaxExemplars > 0,
 		buffers: make(chan *writeBuffer, 8), requests: make(chan struct{}, 32),
 		listener: listener, done: make(chan struct{}),
 	}
@@ -161,7 +169,17 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid bearer token", http.StatusUnauthorized)
 		return
 	}
-	if header := r.Header.Get("Content-Type"); header != "" {
+	typed, rich := rcv.sink.(typedSink)
+	var rw2 bool
+	var versionErr error
+	if rich {
+		rw2, versionErr = writeVersion(r.Header.Get("Content-Type"))
+		if versionErr != nil {
+			// Mimir 3.0.1 writes a 400, then continues with the RW1 decoder.
+			http.Error(w, versionErr.Error(), http.StatusBadRequest)
+		}
+	}
+	if header := r.Header.Get("Content-Type"); !rw2 && versionErr == nil && header != "" {
 		media, params, err := mime.ParseMediaType(header)
 		if err != nil || media != "application/x-protobuf" || params["proto"] != "" && params["proto"] != "prometheus.WriteRequest" {
 			http.Error(w, "expected Prometheus remote-write 1.0 protobuf", http.StatusUnsupportedMediaType)
@@ -225,23 +243,64 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	collector := writeSeriesCollector{tenant: tenant, now: rcv.now(), maxLabels: rcv.maxLabels}
-	if err := decodeWrite(buffer.raw, collector.add); err != nil {
+	if rw2 {
+		var aux publicprom.AuxiliaryBatch
+		counts, err := decodeWriteV2(buffer.raw, &collector, &aux, rcv.exemplars)
+		if errors.Is(err, errEmptyWriteV2) {
+			// A decoded empty RW2 request aborts the pinned Mimir response.
+			panic(http.ErrAbortHandler)
+		}
+		w.Header().Set("X-Prometheus-Remote-Write-Samples-Written", strconv.Itoa(counts.samples))
+		w.Header().Set("X-Prometheus-Remote-Write-Histograms-Written", strconv.Itoa(counts.histograms))
+		w.Header().Set("X-Prometheus-Remote-Write-Exemplars-Written", strconv.Itoa(counts.exemplars))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var rejected error
+		if len(collector.batch) != 0 || !aux.Empty() {
+			rejected, err = typed.AppendPrometheusTyped(r.Context(), tenant, collector.batch, aux, collector.now)
+		}
+		writeResult(w, collector.rejected, rejected, err)
+		return
+	}
+	err = decodeWrite(buffer.raw, rich, rcv.exemplars, collector.add)
+	if rich && errors.Is(err, errTypedWrite) {
+		collector.batch, collector.rejected = nil, nil
+		var aux publicprom.AuxiliaryBatch
+		if err := decodeTypedWriteV1(buffer.raw, &collector, &aux, rcv.exemplars); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var rejected, err error
+		if len(collector.batch) != 0 || !aux.Empty() {
+			rejected, err = typed.AppendPrometheusTyped(r.Context(), tenant, collector.batch, aux, collector.now)
+		}
+		writeResult(w, collector.rejected, rejected, err)
+		return
+	}
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	var rejected, commitErr error
 	if len(collector.batch) != 0 {
-		rejected, err := rcv.sink.AppendPrometheus(r.Context(), tenant, collector.batch)
-		if err != nil {
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "durable write unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if collector.rejected == nil {
-			collector.rejected = rejected
-		}
+		rejected, commitErr = rcv.sink.AppendPrometheus(r.Context(), tenant, collector.batch)
 	}
-	if collector.rejected != nil {
-		http.Error(w, collector.rejected.Error(), http.StatusBadRequest)
+	writeResult(w, collector.rejected, rejected, commitErr)
+}
+
+func writeResult(w http.ResponseWriter, invalid, rejected, err error) {
+	if err != nil {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "durable write unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if invalid != nil {
+		rejected = invalid
+	}
+	if rejected != nil {
+		http.Error(w, rejected.Error(), http.StatusBadRequest)
 		return
 	}
 	w.WriteHeader(http.StatusOK)

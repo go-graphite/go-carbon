@@ -19,7 +19,7 @@ type promWriteConfig struct {
 	OutOfOrderWindow *Duration `toml:"out-of-order-time-window,omitempty"`
 }
 
-// PrometheusWritable reports whether this daemon owns the RW1 intake and store.
+// PrometheusWritable reports whether this daemon owns the remote-write intake and store.
 func (cfg *Config) PrometheusWritable() bool {
 	return cfg.V2 != nil && cfg.V2.Prometheus != nil
 }
@@ -45,9 +45,6 @@ func validateV2PromWritable(cfg *Config) error {
 		return errors.New("imported index settings require a sealed Prometheus inventory")
 	}
 	if v.PromQuery != nil {
-		if v.PromQuery.AuxiliaryEnabled {
-			return errors.New("Prometheus auxiliary routes require a sealed Prometheus inventory")
-		}
 		if err := v.PromQuery.QueryLimits.Validate(); err != nil {
 			return fmt.Errorf("v2.prom-query: %w", err)
 		}
@@ -78,6 +75,7 @@ func (app *App) startV2PromWritable() error {
 	if options.OutOfOrderWindow != nil {
 		cfg.OutOfOrderWindow = options.OutOfOrderWindow.Value()
 	}
+	cfg.MaxExemplars = options.MaxExemplars
 	owner, err := v2daemon.OpenPrometheusStore(context.Background(), cfg)
 	if err != nil {
 		return err

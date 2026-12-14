@@ -25,7 +25,8 @@ func promSubtract(timestamp, millis int64) int64 {
 }
 
 func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][]points.Point) (promRequest, error, error) {
-	out := promRequest{tenant: req.tenant, batch: make([]prom.FloatSeries, 0, len(req.batch))}
+	out := req
+	out.batch = make([]prom.WriteSeries, 0, len(req.batch))
 	var rejected error
 	maximum, hasMax := p.tenantMax[req.tenant]
 	minimum, cutoff := int64(math.MinInt64), int64(math.MinInt64)
@@ -37,11 +38,33 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 		key := p.latest.encode(series.Name)
 		previousLatest, previouslyFound := p.latest.points[string(key)]
 		latest, found := previousLatest, previouslyFound
+		if len(series.Samples) != 0 {
+			admitted, last, reject, err := p.admitTyped(req.tenant, series, key, latest, found, minimum, cutoff, accepted)
+			if rejected == nil {
+				rejected = reject
+			}
+			if err != nil {
+				return out, rejected, err
+			}
+			if len(admitted.Samples) == 0 {
+				continue
+			}
+			out.batch = append(out.batch, admitted)
+			if !hasMax || last > maximum {
+				maximum, hasMax = last, true
+			}
+			continue
+		}
+		series.Data = appendCreatedFloat(series.Data, series.Created, minimum, latestTime(latest, found))
+		latestHistogram := p.latest.histograms[string(key)] != nil
 		data := series.Data[:0]
 		for _, point := range series.Data {
 			switch {
 			case found && point.Timestamp == latest.Timestamp && point.Timestamp >= minimum:
-				if math.Float64bits(point.Value) != math.Float64bits(latest.Value) && rejected == nil {
+				if latestHistogram && rejected == nil {
+					rejected = promWriteError(req.tenant, series.Name, point.Timestamp,
+						"duplicate sample for timestamp: overrides not allowed", "sample-duplicate-timestamp")
+				} else if math.Float64bits(point.Value) != math.Float64bits(latest.Value) && rejected == nil {
 					rejected = promWriteError(req.tenant, series.Name, point.Timestamp,
 						fmt.Sprintf("duplicate sample for timestamp %d; overrides not allowed: existing %g, new value %g",
 							point.Timestamp, latest.Value, point.Value), "sample-duplicate-timestamp")
@@ -54,7 +77,7 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 				}
 				continue
 			case point.Timestamp >= minimum && (!found || point.Timestamp > latest.Timestamp):
-				latest, found = point, true
+				latest, found, latestHistogram = point, true, false
 			default:
 				if p.window == 0 || point.Timestamp < cutoff || found && point.Timestamp == latest.Timestamp {
 					continue
@@ -70,7 +93,7 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 					continue
 				}
 				if !found || point.Timestamp > latest.Timestamp {
-					latest, found = point, true
+					latest, found, latestHistogram = point, true, false
 				}
 			}
 			data = append(data, point)
@@ -81,13 +104,13 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 		if !slices.IsSortedFunc(data, promCompareTime) {
 			slices.SortFunc(data, promCompareTime)
 		}
-		out.batch = append(out.batch, prom.FloatSeries{Name: series.Name, Data: data})
+		out.batch = append(out.batch, prom.WriteSeries{Name: series.Name, Data: data})
 		if previous := accepted[series.Name]; previous != nil {
 			data = append(previous[:len(previous):len(previous)], data...)
 		}
 		accepted[series.Name] = data
 		if !previouslyFound || latest.Timestamp > previousLatest.Timestamp {
-			p.latest.advance(key, latest)
+			p.latest.advanceTyped(key, latest, nil)
 		}
 		if !hasMax || latest.Timestamp > maximum {
 			maximum, hasMax = latest.Timestamp, true

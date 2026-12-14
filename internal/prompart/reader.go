@@ -50,6 +50,7 @@ type sealedPart struct {
 	desc         partDescriptor
 	runs         []run
 	live         [][]points.Point // Present only for an unsealed intake part.
+	liveTyped    []sourceRun      // Allocated only for a head with typed samples.
 	keys         []labels.Labels  // Used by the scan when caches are disabled.
 	index        partQueryIndex
 	mapped       *mappedIndex

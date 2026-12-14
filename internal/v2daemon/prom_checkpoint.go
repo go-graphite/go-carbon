@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 
+	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/go-graphite/go-carbon/internal/filesync"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/prompart"
@@ -24,16 +27,26 @@ const (
 	promCheckpointName  = "latest"
 	promCheckpointMagic = "GCPSEAL1"
 	promCheckpointLimit = 256 << 20
+
+	// Group sizes use at most five bits. The high bit marks groups with
+	// metadata or exemplars that must be replayed independently of the parts.
+	promCheckpointAuxGroup byte = 0x80
 )
 
 var errPromCheckpoint = errors.New("invalid Prometheus seal checkpoint")
 
 type promCheckpointDelta struct {
-	tokenBase int
-	tokens    []string
-	updates   []byte
-	tenantMax map[string]int64
-	groups    []uint64
+	tokenBase  int
+	tokens     []string
+	updates    []byte
+	tenantMax  map[string]int64
+	groups     []promCheckpointGroup
+	histograms map[string]*histogramwire.Histogram
+}
+
+type promCheckpointGroup struct {
+	first     uint64
+	auxiliary bool
 }
 
 func (p *PrometheusStore) takeCheckpoint() promCheckpointDelta {
@@ -41,6 +54,8 @@ func (p *PrometheusStore) takeCheckpoint() promCheckpointDelta {
 	delta.tokenBase = len(p.latest.tokens) - len(p.latest.newTokens)
 	delta.tokens, delta.updates = p.latest.newTokens, p.latest.updates
 	p.latest.newTokens, p.latest.updates = nil, nil
+	delta.histograms = p.latest.histogramUpdates
+	p.latest.histogramUpdates = nil
 	p.delta = promCheckpointDelta{}
 	return delta
 }
@@ -73,13 +88,14 @@ func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.Flo
 		footer = binary.LittleEndian.AppendUint64(footer, uint64(ts))
 	}
 	footer = binary.AppendUvarint(footer, uint64(len(delta.groups)))
-	if len(delta.groups) == 0 || delta.groups[0] != first || last == math.MaxUint64 {
+	if len(delta.groups) == 0 || delta.groups[0].first != first || last == math.MaxUint64 {
 		return zero, errPromCheckpoint
 	}
-	for i, start := range delta.groups {
+	for i, group := range delta.groups {
+		start := group.first
 		end := last + 1
 		if i+1 < len(delta.groups) {
-			end = delta.groups[i+1]
+			end = delta.groups[i+1].first
 		}
 		if end <= start || end-start > inputlog.MaxRequestGroup {
 			return zero, errPromCheckpoint
@@ -88,10 +104,31 @@ func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.Flo
 		if err != nil {
 			return zero, err
 		}
-		footer = append(footer, byte(end-start))
+		size := byte(end - start)
+		if group.auxiliary {
+			size |= promCheckpointAuxGroup
+		}
+		footer = append(footer, size)
 		footer = binary.LittleEndian.AppendUint64(footer, uint64(info.Size()))
 		footer = binary.LittleEndian.AppendUint64(footer, uint64(info.ModTime().UnixNano()))
 	}
+	// Old float-only checkpoints have no extension and keep their format.
+	if len(delta.histograms) != 0 {
+		footer = binary.AppendUvarint(footer, uint64(len(delta.histograms)))
+		for _, key := range slices.Sorted(maps.Keys(delta.histograms)) {
+			footer = protowire.AppendString(footer, key)
+			var raw []byte
+			if h := delta.histograms[key]; h != nil {
+				var err error
+				raw, err = h.Marshal()
+				if err != nil {
+					return zero, err
+				}
+			}
+			footer = protowire.AppendBytes(footer, raw)
+		}
+	}
+
 	if len(header)+len(delta.updates)+len(footer)+sha256.Size > promCheckpointLimit {
 		return zero, errors.New("Prometheus seal checkpoint exceeds size limit")
 	}
@@ -167,7 +204,7 @@ func (in *promCheckpointInput) text() []byte {
 	return in.bytes(in.count(1))
 }
 
-func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.FloatSeal, first, last uint64, journal []promRecoveryFile) (int, error) {
+func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.FloatSeal, first, last uint64, journal []promRecoveryFile, auxiliary *promCheckpointAuxReplay) (int, error) {
 	f, err := os.Open(filepath.Join(p.checkpointDir(last), promCheckpointName))
 	if err != nil {
 		return 0, err
@@ -244,8 +281,12 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 	expected := first
 	for i, file := range journal[:groups] {
 		group := in.bytes(17)
-		if in.err != nil || file.sequence != expected || group[0] == 0 || group[0] > inputlog.MaxRequestGroup ||
-			uint64(group[0]) > last-expected+1 || expected > last {
+		if in.err != nil {
+			return 0, errPromCheckpoint
+		}
+		size := uint64(group[0] &^ promCheckpointAuxGroup)
+		if file.sequence != expected || size == 0 || size > inputlog.MaxRequestGroup ||
+			expected > last || size > last-expected+1 {
 			return 0, errPromCheckpoint
 		}
 		info, err := os.Stat(file.path)
@@ -256,9 +297,31 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 			uint64(info.ModTime().UnixNano()) != binary.LittleEndian.Uint64(group[9:]) {
 			return 0, fmt.Errorf("%w: journal group %d changed", errPromCheckpoint, i)
 		}
-		expected += uint64(group[0])
+		if group[0]&promCheckpointAuxGroup != 0 {
+			if err := auxiliary.restore(p, file, size); err != nil {
+				return 0, err
+			}
+		}
+		expected += size
 	}
-	if expected != last+1 || len(in.raw) != 0 {
+	if len(in.raw) != 0 {
+		for range in.count(2) {
+			key, raw := in.text(), in.text()
+			last, exists := p.latest.points[string(key)]
+			if !exists || in.err != nil {
+				return 0, errPromCheckpoint
+			}
+			var h *histogramwire.Histogram
+			if len(raw) != 0 {
+				h = new(histogramwire.Histogram)
+				if err := h.Unmarshal(raw); err != nil || h.Timestamp != last.Timestamp {
+					return 0, errPromCheckpoint
+				}
+			}
+			p.latest.setHistogram(key, h, false)
+		}
+	}
+	if expected != last+1 || len(in.raw) != 0 || in.err != nil {
 		return 0, errPromCheckpoint
 	}
 	p.checkpointChain = sum

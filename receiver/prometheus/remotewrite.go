@@ -11,10 +11,11 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// decodeWrite reuses scratch between series. Optional RW1 metadata and
-// exemplars have no effect on a float write. A histogram or RW2 envelope
-// rejects the request before any of its samples reach the journal.
-func decodeWrite(body []byte, visit func([]prom.Label, []points.Point) error) error {
+var errTypedWrite = errors.New("native histograms are unavailable on the float listener")
+
+// Decode ordinary RW1 floats into reusable scratch. The owner retries with
+// the full codec when the request contains auxiliary data or histograms.
+func decodeWrite(body []byte, rich, exemplars bool, visit func([]prom.Label, []points.Point) error) error {
 	var ls []prom.Label
 	var data []points.Point
 	for len(body) != 0 {
@@ -25,6 +26,9 @@ func decodeWrite(body []byte, visit func([]prom.Label, []points.Point) error) er
 		body = body[n:]
 		switch num {
 		case 4, 5:
+			if rich {
+				return unexpectedRW2Field(num)
+			}
 			return errors.New("received Remote Write 2.0 fields in a 1.0 message")
 		case 1:
 			if typ != protowire.BytesType {
@@ -35,7 +39,7 @@ func decodeWrite(body []byte, visit func([]prom.Label, []points.Point) error) er
 				return protowire.ParseError(n)
 			}
 			var err error
-			ls, data, err = decodeSeries(message, ls[:0], data[:0])
+			ls, data, err = decodeSeries(message, ls[:0], data[:0], rich, exemplars)
 			if err != nil {
 				return err
 			}
@@ -43,6 +47,11 @@ func decodeWrite(body []byte, visit func([]prom.Label, []points.Point) error) er
 				return err
 			}
 			body = body[n:]
+		case 3:
+			if rich {
+				return errTypedWrite
+			}
+			fallthrough
 		default:
 			n := protowire.ConsumeFieldValue(num, typ, body)
 			if n < 0 {
@@ -54,15 +63,22 @@ func decodeWrite(body []byte, visit func([]prom.Label, []points.Point) error) er
 	return nil
 }
 
-func decodeSeries(body []byte, ls []prom.Label, data []points.Point) ([]prom.Label, []points.Point, error) {
+func unexpectedRW2Field(num protowire.Number) error {
+	if num == 4 {
+		return errors.New("proto: Remote Write 2.0 field Symbols in non-Remote Write 2.0 message")
+	}
+	return errors.New("proto: Remote Write 2.0 field Timeseries in non-Remote Write 2.0 message")
+}
+
+func decodeSeries(body []byte, ls []prom.Label, data []points.Point, rich, exemplars bool) ([]prom.Label, []points.Point, error) {
 	for len(body) != 0 {
 		num, typ, n := protowire.ConsumeTag(body)
 		if n < 0 {
 			return nil, nil, protowire.ParseError(n)
 		}
 		body = body[n:]
-		if num == 4 {
-			return nil, nil, errors.New("native histograms are unavailable on the float listener")
+		if num == 4 || rich && (num == 6 || num == 3 && exemplars) {
+			return nil, nil, errTypedWrite
 		}
 		if num != 1 && num != 2 {
 			n := protowire.ConsumeFieldValue(num, typ, body)

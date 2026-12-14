@@ -1,6 +1,7 @@
 package carbonserver
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strings"
@@ -16,7 +17,15 @@ const (
 	promUserStatsPath   = "/prom/v1/user_stats"
 )
 
-// SetPromAuxiliaryEnabled enables the auxiliary routes on a sealed listener.
+type promAuxiliaryReader interface {
+	ReadPromAuxiliary(context.Context, prom.AuxiliaryRequest, bool) (prom.AuxiliaryBatch, error)
+}
+
+func (l *CarbonserverListener) SetPromAuxiliaryReader(reader promAuxiliaryReader) {
+	l.promAuxiliaryReader = reader
+}
+
+// SetPromAuxiliaryEnabled enables the auxiliary routes on the Prometheus listener.
 // Call it before Listen, after setting the query limits and request timeout.
 func (l *CarbonserverListener) SetPromAuxiliaryEnabled(enabled bool) {
 	l.promAuxiliaryEnabled = enabled
@@ -44,9 +53,17 @@ func (l *CarbonserverListener) promAuxiliaryHandler(w http.ResponseWriter, r *ht
 		http.Error(w, "tenant header and auxiliary request disagree", http.StatusBadRequest)
 		return
 	}
-	// Neither sealed inventory format stores remote-write metadata or exemplars.
+	var raw []byte
+	if l.promAuxiliaryReader != nil {
+		data, err := l.promAuxiliaryReader.ReadPromAuxiliary(r.Context(), req, r.URL.Path == promMetadataPath)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		raw = prom.AppendAuxiliary(nil, data)
+	}
 	w.Header().Set("Content-Type", "application/x-protobuf")
-	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
 }
 
 func promAuxiliaryTenant(w http.ResponseWriter, r *http.Request) (string, bool) {

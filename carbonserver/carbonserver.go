@@ -338,6 +338,7 @@ type CarbonserverListener struct {
 	removeEmptyFile   bool
 
 	promAuxiliaryEnabled bool
+	promAuxiliaryReader  promAuxiliaryReader
 
 	capacityReadLatency *hostcapacity.Latency
 
