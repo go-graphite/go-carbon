@@ -16,6 +16,7 @@ import (
 
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
+	"github.com/go-graphite/go-carbon/mimirblocks"
 	"github.com/go-graphite/go-carbon/prom"
 	"go.uber.org/zap"
 )
@@ -133,7 +134,8 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		ctx, cancel = context.WithTimeout(ctx, listener.requestTimeout)
 		defer cancel()
 	}
-	local, _ := ctx.Value(localSelectKey{}).(*localSelectResult)
+	inProcess, _ := ctx.Value(localSelectKey{}).(*localSelectResult)
+	local := inProcess
 	zstd := isSelect && acceptsSelectZstd(r.Header.Values("Accept-Encoding"))
 	if !isSelect || zstd {
 		local = nil
@@ -162,7 +164,10 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		if imported {
 			cacheVersion = promSelectCacheVersion(r, parts, req.Tenant, limits)
 		}
-		chunkMetadata := imported && !xor && !req.LabelsOnly && r.Header.Get(prom.SelectMetadataHeader) == "chunks"
+		// Mimir includes series whose chunks overlap the window even when
+		// the window contains no sample. Preserve those rows for local sample remote reads.
+		sampleRemoteRead := local != nil && r.Header.Get(prom.SelectRemoteReadHeader) == "1"
+		chunkMetadata := (imported || sampleRemoteRead) && !xor && !req.LabelsOnly && r.Header.Get(prom.SelectMetadataHeader) == "chunks"
 		req.KeepSourceSeries = chunkMetadata && req.Mode == 0
 		demand := imported && !xor && !req.LabelsOnly && req.Mode == 0 && limits == (promwire.QueryLimits{})
 		joinHint := req.JoinPeer || len(req.JoinKeys) != 0
@@ -226,6 +231,12 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	case err != nil:
+		if inProcess != nil {
+			var discovery mimirblocks.DiscoveryError
+			if receiver, ok := w.(interface{ SetSelectHistoryError(error) }); ok && errors.As(err, &discovery) {
+				receiver.SetSelectHistoryError(discovery)
+			}
+		}
 		listener.logger.Error("Prometheus select failed", zap.Error(err))
 		http.Error(w, "sealed Prometheus data unavailable", http.StatusInternalServerError)
 		return

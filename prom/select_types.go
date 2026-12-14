@@ -131,6 +131,7 @@ const (
 	SelectAggregateMode            = "2"
 	SelectRangePushdownMode        = "3"
 	SelectMetadataHeader           = "X-Prom-Select-Metadata" // "chunks" keeps source-series metadata.
+	SelectRemoteReadHeader         = "X-Prom-Select-Remote-Read"
 	SelectDemandCapabilitiesHeader = "X-Prom-Select-Capabilities"
 	SelectSourceSeriesCapability   = "source-series"
 	SelectRangePushdownCapability  = "range-pushdown"

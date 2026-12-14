@@ -19,7 +19,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
 
-// HistoryReader pins a bucket snapshot for each explicitly mounted tenant.
+// HistoryReader reads pinned or periodically refreshed snapshots for mounted tenants.
 type HistoryReader struct {
 	mu      sync.RWMutex
 	tenants map[string]historyMount
@@ -27,6 +27,7 @@ type HistoryReader struct {
 
 type historyMount struct {
 	blocks     []*mimirblocks.Block
+	live       *historySync
 	cutoverMS  int64
 	hasCutover bool
 }
@@ -39,21 +40,32 @@ func OpenHistoryReader(ctx context.Context, dirs map[string]string) (*HistoryRea
 	return OpenHistorySources(ctx, sources)
 }
 
-// HistorySource opens one startup snapshot for a mounted tenant.
+// HistorySource configures one tenant mount. Zero Sync preserves a startup snapshot.
 type HistorySource struct {
 	FileBucket            string
 	S3Bucket              *mimirblocks.S3Config
 	CutoverMS             *int64
 	StartupTimeout        time.Duration
 	IndexLookupCacheBytes int64
+	Sync                  mimirblocks.SyncConfig
 }
 
-func (s HistorySource) open(ctx context.Context) (mount historyMount, err error) {
+func (s HistorySource) open(ctx context.Context, tenant string) (mount historyMount, err error) {
 	if err := mimirblocks.ValidateLookupCacheBytes(s.IndexLookupCacheBytes); err != nil {
 		return mount, err
 	}
 	if s.StartupTimeout < 0 {
 		return mount, errors.New("history startup timeout must be nonnegative")
+	}
+	if err := s.Sync.Validate(); err != nil {
+		return mount, err
+	}
+	if s.CutoverMS != nil {
+		mount.cutoverMS, mount.hasCutover = *s.CutoverMS, true
+	}
+	if s.Sync.SyncInterval > 0 {
+		mount.live, err = s.openLive(ctx, tenant)
+		return mount, err
 	}
 	if s.StartupTimeout > 0 {
 		var cancel context.CancelFunc
@@ -68,16 +80,13 @@ func (s HistorySource) open(ctx context.Context) (mount historyMount, err error)
 	if err == nil {
 		mimirblocks.CacheIndexLookups(mount.blocks, s.IndexLookupCacheBytes)
 	}
-	if s.CutoverMS != nil {
-		mount.cutoverMS, mount.hasCutover = *s.CutoverMS, true
-	}
 	return mount, err
 }
 
 func OpenHistorySources(ctx context.Context, sources map[string]HistorySource) (*HistoryReader, error) {
 	r := &HistoryReader{tenants: make(map[string]historyMount, len(sources))}
 	for _, tenant := range slices.Sorted(maps.Keys(sources)) {
-		mount, err := sources[tenant].open(ctx)
+		mount, err := sources[tenant].open(ctx, tenant)
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("tenant %q: %w", tenant, err), r.Close())
 		}
@@ -101,9 +110,10 @@ func (r *HistoryReader) Close() error {
 	defer r.mu.Unlock()
 	var err error
 	for _, mount := range r.tenants {
-		for _, block := range mount.blocks {
-			err = errors.Join(err, block.Close())
+		if mount.live != nil {
+			err = errors.Join(err, mount.live.close())
 		}
+		err = errors.Join(err, closeHistoryBlocks(mount.blocks))
 	}
 	r.tenants = nil
 	return err
@@ -150,7 +160,12 @@ func (r *HistoryReader) visitSelect(ctx context.Context, req prom.SelectRequest,
 		accounting.limits.MaxSamples = 0
 	}
 	var sets []storage.SeriesSet
-	for _, block := range r.tenants[plan.tenant].blocks {
+	blocks, lease, err := r.tenants[plan.tenant].acquire()
+	if err != nil {
+		return err
+	}
+	defer lease.release()
+	for _, block := range blocks {
 		if !block.Overlaps(plan.window.start, plan.window.end) {
 			continue
 		}
@@ -239,7 +254,12 @@ func (r *HistoryReader) discoverLabels(ctx context.Context, req prom.SelectReque
 	if r.tenants == nil {
 		return os.ErrClosed
 	}
-	for _, block := range r.tenants[plan.tenant].blocks {
+	blocks, lease, err := r.tenants[plan.tenant].acquire()
+	if err != nil {
+		return err
+	}
+	defer lease.release()
+	for _, block := range blocks {
 		if !block.Overlaps(plan.window.start, plan.window.end) {
 			continue
 		}

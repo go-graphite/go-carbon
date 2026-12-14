@@ -56,6 +56,10 @@ type promHistoryTenantConfig struct {
 	S3                          *promHistoryS3Config `toml:"s3"`
 	CutoverMS                   *int64               `toml:"cutover-ms"`
 	StartupHeaderPrepareTimeout *Duration            `toml:"startup-header-prepare-timeout"`
+	SyncInterval                *Duration            `toml:"sync-interval,omitempty"`
+	DeletionDelay               *Duration            `toml:"deletion-delay,omitempty"`
+	MaxIndexAge                 *Duration            `toml:"max-index-age,omitempty"`
+	ScanIfIndexMissing          bool                 `toml:"scan-if-index-missing,omitempty"`
 }
 
 type promQueryConfig struct {

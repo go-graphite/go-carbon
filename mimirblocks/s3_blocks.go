@@ -79,6 +79,12 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 	if err != nil {
 		return nil, err
 	}
+	return openS3Files(ctx, bucket, cfg, files, nil, nil)
+}
+
+// A live source supplies its shared page cache and retained blocks. The
+// startup snapshot supplies neither and keeps its existing cache ownership.
+func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []blockFiles, shared *pageCache, retained []*Block) (blocks []*Block, err error) {
 	cache := headerCache{dir: filepath.Join(cfg.CacheDir, "mimirblocks-v1"), remaining: cfg.HeaderCacheBytes}
 	if err := os.MkdirAll(cache.dir, 0700); err != nil {
 		return nil, err
@@ -93,10 +99,22 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 	if cfg.IndexSectionsCacheBytes > 0 {
 		sections = &sectionsCache{dir: cache.dir, remaining: cfg.IndexSectionsCacheBytes}
 	}
-	pages := newPageCache(cfg.PageCacheBytes)
+	pages := shared
+	if pages == nil {
+		pages = newPageCache(cfg.PageCacheBytes)
+	}
 	ids := make([][sha256.Size]byte, len(files))
 	indexes := make([]*remoteObject, len(files))
-	keep := make(map[string]bool, len(files))
+	keep := make(map[string]bool, len(files)+len(retained))
+	for _, block := range retained {
+		idx := block.index.(*sparseIndex)
+		keep[cacheName(idx.object.id)] = true
+		cache.remaining -= int64(len(idx.mappedHeader.file.Bytes()))
+		if sections != nil && idx.sections != nil {
+			keep[filepath.Base(sections.name(idx.object))] = true
+			sections.remaining -= int64(len(idx.sections.file.Bytes()))
+		}
+	}
 	for i, meta := range files {
 		indexes[i], err = openRemoteObject(ctx, bucket, path.Join(meta.id, "index"), pages)
 		if err != nil {
@@ -118,14 +136,12 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 			err = errors.Join(err, closeBlocks(opened))
 		}
 	}()
-	if cfg.DiskPageCacheBytes > 0 && len(files) > 0 {
-		pages.disk, err = openDiskPages(cfg.CacheDir, cfg.DiskPageCacheBytes, len(files))
-		if err != nil {
+	switch {
+	case shared != nil && pages.disk != nil:
+		pages.disk.refs.Add(int64(len(files)))
+	case shared == nil && cfg.DiskPageCacheBytes > 0 && len(files) > 0:
+		if err := attachDiskPages(pages, cfg, len(files)); err != nil {
 			return nil, err
-		}
-		pages.symbols = newSymbolCache(pages.limit / 16)
-		if pages.symbols != nil {
-			pages.limit -= pages.symbols.cost()
 		}
 	}
 	for _, meta := range files {
@@ -195,6 +211,19 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 		return nil, err
 	}
 	return opened, nil
+}
+
+func attachDiskPages(pages *pageCache, cfg S3Config, refs int) error {
+	disk, err := openDiskPages(cfg.CacheDir, cfg.DiskPageCacheBytes, refs)
+	if err != nil {
+		return err
+	}
+	pages.disk = disk
+	pages.symbols = newSymbolCache(pages.limit / 16)
+	if pages.symbols != nil {
+		pages.limit -= pages.symbols.cost()
+	}
+	return nil
 }
 
 func openRemoteObject(ctx context.Context, bucket *S3Bucket, key string, pages *pageCache) (*remoteObject, error) {
