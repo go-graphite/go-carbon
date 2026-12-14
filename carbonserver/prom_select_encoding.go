@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -59,9 +58,9 @@ var selectZstdWriters = sync.Pool{New: func() any {
 	return &selectZstdWriter{encoder: enc}
 }}
 
-func writePromSelectResponse(ctx context.Context, w http.ResponseWriter, series []prom.SelectSeries, version byte, compressed bool) error {
+func writePromSelectResponse(ctx context.Context, w http.ResponseWriter, compressed bool, write func(io.Writer) error) error {
 	if !compressed {
-		return prom.WriteSelectEncoding(ctx, w, series, version)
+		return write(w)
 	}
 	zw := selectZstdWriters.Get().(*selectZstdWriter)
 	zw.Writer = w
@@ -71,7 +70,7 @@ func writePromSelectResponse(ctx context.Context, w http.ResponseWriter, series 
 		selectZstdWriters.Put(zw)
 	}()
 	w.Header().Set("Content-Encoding", "zstd")
-	if err := prom.WriteSelectEncoding(ctx, zw.encoder, series, version); err != nil {
+	if err := write(zw.encoder); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
