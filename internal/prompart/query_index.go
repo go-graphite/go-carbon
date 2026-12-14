@@ -27,6 +27,8 @@ type selectPlan struct {
 	rowBatch     []selectSourceRow // Already matched, window-checked rows for a local scan lane.
 	visitSamples func(labels.Labels, []sample) bool
 	visitFloats  func(labels.Labels, []points.Point)
+
+	frameAdmission *frameAdmission
 }
 
 func planSelect(ctx context.Context, req prom.SelectRequest, cache *matcherCache) (selectPlan, error) {

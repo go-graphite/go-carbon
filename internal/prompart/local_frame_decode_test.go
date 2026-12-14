@@ -72,6 +72,10 @@ func TestLocalWideFrameCursorMatchesSerial(t *testing.T) {
 	check := func(t *testing.T, failAt int) {
 		t.Helper()
 		serial, split := newCursor(), newCursor()
+		// The small cache fills before the crossing and corrupt rows.
+		// The serial reader keeps the old verified fill path.
+		split.cache.budget = 3 * (dataBlockSize + cacheEntryOverhead)
+		split.admission = &frameAdmission{}
 		defer serial.close()
 		defer split.close()
 		var serialScratch, splitScratch []byte

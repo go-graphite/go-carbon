@@ -470,6 +470,12 @@ func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]seale
 	if r.caches != nil && r.caches.postings.budget > 0 {
 		plan.postingsID = matcherKey(plan.matchers)
 	}
+	if !plan.labelsOnly && r.caches != nil && r.caches.blocks.protectedBudget > 0 {
+		// Leave room for smaller selects when a scan fills probation.
+		// One Select can replace one eighth of the probationary budget.
+		plan.frameAdmission = &frameAdmission{}
+		plan.frameAdmission.remaining.Store(max(dataBlockSize+cacheEntryOverhead, r.caches.blocks.budget/32))
+	}
 	plan.fastRows = r.fastRows
 	if r.s3QueryWorkers > 1 {
 		plan.s3Reads = make(s3QueryBudget, r.s3QueryWorkers)

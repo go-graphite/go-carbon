@@ -150,7 +150,7 @@ func (r *partFrameReader) decodeFrame(dst []byte, expectedSize uint32) ([]byte, 
 
 // For verified local frames the scan has already pinned the complete frame
 // span. Read the header and payload together to avoid a second pread.
-func (r *partFrameReader) decodeVerifiedLocalFrame(data io.ReaderAt, begin, end int64, size uint32) ([]byte, error) {
+func (r *partFrameReader) decodeVerifiedLocalFrame(data io.ReaderAt, begin, end int64, size uint32, owned bool) ([]byte, error) {
 	if end-begin < 8 || end-begin > int64(len(r.buf)) {
 		return nil, errCompressedFrame
 	}
@@ -173,7 +173,10 @@ func (r *partFrameReader) decodeVerifiedLocalFrame(data io.ReaderAt, begin, end 
 	if err != nil {
 		return nil, err
 	}
-	return bytes.Clone(raw)[:size:size], nil
+	if owned {
+		raw = bytes.Clone(raw)
+	}
+	return raw[:size:size], nil
 }
 
 func (r *partFrameReader) decodePayload(header, payload, dst []byte, size uint32) ([]byte, error) {

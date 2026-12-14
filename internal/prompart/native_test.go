@@ -260,13 +260,13 @@ func TestVerifiedLocalFrameOwnsDecodedBytes(t *testing.T) {
 	input := bytes.NewReader(data)
 	fullDigest := sha256.Sum256(data[8:firstEnd])
 	r.digest = &fullDigest
-	a, err := r.decodeVerifiedLocalFrame(input, 0, int64(firstEnd), uint32(len(full)))
+	a, err := r.decodeVerifiedLocalFrame(input, 0, int64(firstEnd), uint32(len(full)), true)
 	if err != nil || len(a) != cap(a) {
 		t.Fatalf("full frame: length=%d capacity=%d error=%v", len(a), cap(a), err)
 	}
 	tailDigest := sha256.Sum256(data[firstEnd+8:])
 	r.digest = &tailDigest
-	b, err := r.decodeVerifiedLocalFrame(input, int64(firstEnd), int64(len(data)), uint32(len(tail)))
+	b, err := r.decodeVerifiedLocalFrame(input, int64(firstEnd), int64(len(data)), uint32(len(tail)), true)
 	if err != nil || len(b) != cap(b) || !bytes.Equal(b, tail) || !bytes.Equal(a, full) {
 		t.Fatalf("second decode changed cache-owned bytes, error %v", err)
 	}
