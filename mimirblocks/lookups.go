@@ -195,18 +195,24 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 		dst = &metas
 	}
 	var check []*labels.Matcher
-	if _, sparse := b.index.(*sparseIndex); sparse && (b.lookups == nil || remember.block != nil) {
-		check = matchers
+	var rows seriesRefs = postings
+	var batch *sparseSeriesBatch
+	if sparse, ok := b.index.(*sparseIndex); ok {
+		if b.lookups == nil || remember.block != nil {
+			check = matchers
+		}
+		batch = &sparseSeriesBatch{ctx: ctx, block: b, index: sparse, postings: postings, withChunks: withChunks}
+		rows = batch
 	}
 	var scratch labels.Labels
 	var refs []storage.SeriesRef
-	for postings.Next() {
+	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ref := postings.At()
+		ref := rows.At()
 		metas = metas[:0]
-		seriesLabels, matches, err := b.visitSeries(ctx, ref, &builder, dst, check, &scratch)
+		seriesLabels, matches, err := b.visitSeries(ctx, ref, &builder, dst, check, &scratch, batch)
 		if err != nil {
 			return err
 		}
