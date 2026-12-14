@@ -110,6 +110,11 @@ func progressMetricIdentity(host string, args []string) (prefix, state string) {
 			break
 		}
 		key, value, equals := strings.Cut(args[i], "=")
+		// A fill plan has no operational state or progress metrics. In
+		// particular, do not claim a metric label or send a starting sample.
+		if args[0] == "sync" && (key == "--plan-only" || key == "-plan-only") {
+			return "", ""
+		}
 		if key != "--state" && key != "-state" && key != "--resume" && key != "-resume" && key != "--block" && key != "-block" {
 			continue
 		}

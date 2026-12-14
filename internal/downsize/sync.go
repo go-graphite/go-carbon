@@ -95,6 +95,7 @@ type syncOptions struct {
 	policy           *effectiveSyncPolicy
 	namesHash        string
 	namesFile        string
+	fillSelection    *syncFillSelection
 	to               string
 	from             []string
 	ring, state      string
@@ -408,6 +409,9 @@ func syncIdentity(o syncOptions) (string, error) {
 	if o.namesHash != "" {
 		identityFields["names_sha256"] = o.namesHash
 	}
+	if o.fillSelection != nil {
+		identityFields["fill_names_sha256"] = o.fillSelection.sha256
+	}
 	// Keep old default journals resumable, but never reuse skipped comparisons
 	// when a recovery opts into short-retention names.
 	if o.fullHistory && len(o.windows) > 0 {
@@ -655,6 +659,9 @@ func (s *syncer) endPhase(name string, names int) error {
 }
 
 func (s *syncer) run(ctx context.Context) error {
+	if s.o.fillSelection != nil {
+		return s.runExplicitFill(ctx)
+	}
 	if err := s.savedWindowSelectionFailure(); err != nil {
 		return err
 	}
@@ -875,8 +882,10 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 	if err != nil {
 		return syncCopyResult{}, err
 	}
-	if err := s.redoImport(ctx, source, names, phase, round); err != nil {
-		return syncCopyResult{}, err
+	if s.o.fillSelection == nil {
+		if err := s.redoImport(ctx, source, names, phase, round); err != nil {
+			return syncCopyResult{}, err
+		}
 	}
 	event("sync_copy", map[string]any{"phase": phase, "round": round, "source": source, "names": len(names), "journal": journal})
 	var res syncCopyResult
@@ -919,6 +928,9 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 	invalidationReason := ""
 	if phase == "fill" {
 		invalidationReason = "verified_holes"
+		if s.o.fillSelection != nil {
+			invalidationReason = "explicit_window_selection"
+		}
 	}
 	if err := s.j.append(syncRow{Kind: "copied", Identity: repair, Phase: phase, Round: round, Source: source, First: original[0], Last: original[len(original)-1], Names: len(original), InvalidationReason: invalidationReason, Copied: res.Copied, Failed: res.Failed, Forbidden: res.Forbidden, Short: short, Selected: selected, Resolved: resolved, SelectionComplete: s.windowOnly()}); err != nil {
 		return res, err

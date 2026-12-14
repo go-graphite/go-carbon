@@ -17,6 +17,9 @@ func (s *syncer) fillIdentity(round, src int, names []string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if s.o.fillSelection != nil {
+		return gapfillKey([]any{identity, s.o.from[src], round, s.copyWindows()})
+	}
 	selected := append([]string(nil), names...)
 	sort.Strings(selected)
 	observations := make(map[string]string, len(selected))
