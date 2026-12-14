@@ -70,6 +70,7 @@ type Options struct {
 	// Each worker receives total/imports/workers (at least 1 GiB). Zero selects
 	// 1 import / 2 workers / 2 GiB. Changes require reopening.
 	NativeExportConcurrency int // 0..16; zero selects CPUs/8 (1..16); requires reopening
+	NativeExportWorkers     int // 1..8 per export stream; zero selects one; requires reopening
 	NativeImportConcurrency int
 	NativeCombineWorkers    int
 	NativeCombineMemory     int64
@@ -279,6 +280,7 @@ type Store struct {
 	maintenanceStop       context.CancelFunc
 
 	nativeExportConcurrency   int
+	nativeExportWorkers       int
 	nativeImportConcurrency   int
 	nativeCombineWorkers      int
 	nativeCombineWorkerMemory int64
@@ -438,6 +440,12 @@ func Open(dir string, options Options) (*Store, error) {
 	if err := ValidateNativeExportConcurrency(options.NativeExportConcurrency); err != nil {
 		return nil, err
 	}
+	if options.NativeExportWorkers == 0 {
+		options.NativeExportWorkers = DefaultNativeExportWorkers
+	}
+	if err := ValidateNativeExportWorkers(options.NativeExportWorkers); err != nil {
+		return nil, err
+	}
 	if options.NativeImportConcurrency == 0 {
 		options.NativeImportConcurrency = DefaultNativeImportConcurrency
 	}
@@ -577,6 +585,7 @@ func Open(dir string, options Options) (*Store, error) {
 	s.compactionControl.setWarmup(warmup)
 	s.continuation = options.Continuation
 	s.nativeExportConcurrency = options.NativeExportConcurrency
+	s.nativeExportWorkers = options.NativeExportWorkers
 	s.nativeImportConcurrency = options.NativeImportConcurrency
 	s.nativeCombineWorkers = options.NativeCombineWorkers
 	s.nativeCombineWorkerMemory = options.NativeCombineMemory / int64(options.NativeImportConcurrency) / int64(options.NativeCombineWorkers)

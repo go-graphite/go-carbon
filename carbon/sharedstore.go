@@ -373,6 +373,7 @@ func storageSettingsChanged(old, next *Config) bool {
 	}
 	return sharedStorePath(old) != sharedStorePath(next) ||
 		old.Whisper.StoreNativeExportConcurrency != next.Whisper.StoreNativeExportConcurrency ||
+		old.Whisper.StoreNativeExportWorkers != next.Whisper.StoreNativeExportWorkers ||
 		old.Whisper.StoreNativeImportConcurrency != next.Whisper.StoreNativeImportConcurrency ||
 		old.Whisper.StoreNativeCombineWorkers != next.Whisper.StoreNativeCombineWorkers ||
 		old.Whisper.StoreNativeCombineMemory != next.Whisper.StoreNativeCombineMemory ||

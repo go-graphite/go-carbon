@@ -130,18 +130,32 @@ func TestNativeExportMemoryAndRestart(t *testing.T) {
 	}
 	old := NewConfig()
 	old.Whisper.StorageBackend = "pebble-chunk"
+	if old.Whisper.StoreNativeExportWorkers != 1 {
+		t.Fatal("native export must default to one preparation worker")
+	}
 	next := *old
 	next.Whisper.StoreNativeExportConcurrency = 2
 	if !storageSettingsChanged(old, &next) {
 		t.Fatal("export admission reload accepted")
 	}
+	next = *old
+	next.Whisper.StoreNativeExportWorkers = 3
+	if !storageSettingsChanged(old, &next) {
+		t.Fatal("export preparation worker reload accepted")
+	}
 	path := filepath.Join(t.TempDir(), "native-export.conf")
-	if err := os.WriteFile(path, []byte("[whisper]\nstore-native-export-concurrency=1\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("[whisper]\nstore-native-export-concurrency=1\nstore-native-export-workers=3\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := ReadConfig(path)
-	if err != nil || cfg.Whisper.StoreNativeExportConcurrency != 1 || len(cfg.unknownKeys) != 0 {
+	if err != nil || cfg.Whisper.StoreNativeExportConcurrency != 1 || cfg.Whisper.StoreNativeExportWorkers != 3 || len(cfg.unknownKeys) != 0 {
 		t.Fatal("export TOML lost", cfg, err)
+	}
+	for _, workers := range []int{0, store.MaxNativeExportWorkers + 1} {
+		cfg.Whisper.StoreNativeExportWorkers = workers
+		if err := cfg.validateNativeCombineBudget(func() (uint64, error) { return 0, nil }); err == nil {
+			t.Fatalf("accepted %d native export workers", workers)
+		}
 	}
 }
 

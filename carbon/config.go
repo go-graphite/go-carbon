@@ -111,6 +111,7 @@ type whisperConfig struct {
 	StoreColdPackMaxDebt         uint64    `toml:"store-cold-pack-max-compaction-debt"`
 	StoreTimeBuckets             bool      `toml:"store-time-buckets"`
 	StoreNativeExportConcurrency int       `toml:"store-native-export-concurrency"`
+	StoreNativeExportWorkers     int       `toml:"store-native-export-workers"`
 	StoreNativeImportConcurrency int       `toml:"store-native-import-concurrency"`
 	StoreNativeCombineWorkers    int       `toml:"store-native-combine-workers"`
 	StoreNativeCombineMemory     int64     `toml:"store-native-combine-memory"`
@@ -480,6 +481,7 @@ func NewConfig() *Config {
 		},
 		Whisper: whisperConfig{
 			StoreNativeExportConcurrency:         store.DefaultNativeExportConcurrency,
+			StoreNativeExportWorkers:             store.DefaultNativeExportWorkers,
 			StoreNativeImportConcurrency:         store.DefaultNativeImportConcurrency,
 			StoreNativeCombineWorkers:            store.DefaultNativeCombineWorkers,
 			StoreNativeCombineMemory:             store.DefaultNativeCombineMemory,

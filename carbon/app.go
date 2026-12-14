@@ -1260,6 +1260,7 @@ func (app *App) startStorage() (core *cache.Cache, err error) {
 		proofTTL := conf.Whisper.MutationProofScopeTTL.Value()
 		app.MetricStore, err = app.openStoreWithHandoff(core, store.Options{
 			NativeExportConcurrency:   conf.nativeExportConcurrency(availableMemory),
+			NativeExportWorkers:       conf.Whisper.StoreNativeExportWorkers,
 			NativeImportConcurrency:   conf.Whisper.StoreNativeImportConcurrency,
 			NativeCombineWorkers:      conf.Whisper.StoreNativeCombineWorkers,
 			NativeCombineMemory:       conf.Whisper.StoreNativeCombineMemory,

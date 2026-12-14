@@ -31,6 +31,8 @@ const (
 	DefaultNativeImportConcurrency = 1
 	DefaultNativeExportConcurrency = 0
 	MaxNativeExportConcurrency     = 16
+	DefaultNativeExportWorkers     = 1
+	MaxNativeExportWorkers         = 8
 	// Conservative planning charge for decoded points, source/output buffers,
 	// range metadata and iterators at the existing per-name limits. This is
 	// additional to import scratch and the store/cache baseline, not an RSS cap.
@@ -43,6 +45,13 @@ const (
 func ValidateNativeExportConcurrency(exports int) error {
 	if exports < 0 || exports > MaxNativeExportConcurrency {
 		return fmt.Errorf("native export concurrency must be 0..16")
+	}
+	return nil
+}
+
+func ValidateNativeExportWorkers(workers int) error {
+	if workers < 1 || workers > MaxNativeExportWorkers {
+		return fmt.Errorf("native export workers must be 1..%d", MaxNativeExportWorkers)
 	}
 	return nil
 }

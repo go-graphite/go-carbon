@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -112,7 +113,7 @@ func completeNativeBucket(finer Archive, from, until, now int64) bool {
 	return true
 }
 
-func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m Metadata, w NativeWindow) (TransferMetric, error) {
+func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m Metadata, w NativeWindow, budget *nativeExportBudget) (TransferMetric, error) {
 	var snap Snapshot
 	var skips []NativeWindowSkip
 	var err error
@@ -120,13 +121,29 @@ func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m 
 		kv := s.newContinuationIO(ctx, view, nil, m).withIterator()
 		defer kv.Close()
 		if codec, ok := s.continuation.(ContinuationWindowReader); ok {
-			snap, skips, err = codec.NativeWindowSnapshot(ctx, kv, m, s.now, w)
+			var input ContinuationIO = kv
+			if budget != nil {
+				input = &nativeExportContinuationIO{continuationIO: kv, budget: budget}
+			}
+			snap, skips, err = codec.NativeWindowSnapshot(ctx, input, m, s.now, w)
 		} else {
 			return TransferMetric{}, ErrFormat
 		}
 	} else {
-		raw, e := s.transferFromLimit(ctx, view, m, nativeMetricBytes)
+		limit := int64(nativeMetricBytes)
+		if budget != nil {
+			// The legacy window path decodes the whole ring and restores a
+			// selection. Reserve that workspace before materializing raw keys.
+			if err := budget.charge(64<<10 + 64*nativeSize(m.MetricConfig).ArchiveSlots); err != nil {
+				return TransferMetric{}, err
+			}
+			limit = budget.remaining / 8 // arena and KV slice overhead
+		}
+		raw, e := s.transferFromLimit(ctx, view, m, limit)
 		if e != nil {
+			if budget != nil && errors.Is(e, ErrTransferLimit) {
+				return TransferMetric{}, errNativeExportBudget
+			}
 			return TransferMetric{}, e
 		}
 		snap, err = s.nativeRecordSnapshot(ctx, raw)
@@ -137,7 +154,7 @@ func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m 
 	if err != nil {
 		return TransferMetric{}, err
 	}
-	record, err := s.nativeSnapshotRecord(ctx, snap, transferVersion(m), m.Continuation)
+	record, err := s.nativeSnapshotRecordBudget(ctx, snap, transferVersion(m), m.Continuation, budget)
 	record.WindowSkipped = skips
 	if err == nil {
 		err = validateNativeMemory(record)
@@ -146,6 +163,10 @@ func (s *Store) nativeWindowTransfer(ctx context.Context, view pebble.Reader, m 
 }
 
 func (s *Store) nativeSnapshotRecord(ctx context.Context, snap Snapshot, version TransferVersion, continuation bool) (TransferMetric, error) {
+	return s.nativeSnapshotRecordBudget(ctx, snap, version, continuation, nil)
+}
+
+func (s *Store) nativeSnapshotRecordBudget(ctx context.Context, snap Snapshot, version TransferVersion, continuation bool, budget *nativeExportBudget) (TransferMetric, error) {
 	record := TransferMetric{Config: snap.Metadata.MetricConfig, Version: version, Continuation: continuation}
 	if continuation {
 		restorer, ok := s.continuation.(ContinuationArchiveRestorer)
@@ -153,7 +174,19 @@ func (s *Store) nativeSnapshotRecord(ctx context.Context, snap Snapshot, version
 			return record, ErrFormat
 		}
 		memory := nativeRecordMemory{values: make(map[string][]byte)}
-		if err := restorer.RestoreArchives(ctx, &memory, snap, s.now); err != nil {
+		var output ContinuationIO = &memory
+		if budget != nil {
+			for _, archive := range snap.Archives {
+				// RestoreArchives builds sparse point groups before encoding
+				// them. Charge for the slot map and up to one group per point.
+				groups := min(int64(len(archive.Points)), (int64(archive.Retention.Count)+127)/128)
+				if err := budget.charge(64*int64(len(archive.Points)) + 2304*groups); err != nil {
+					return record, err
+				}
+			}
+			output = &nativeExportRecordMemory{nativeRecordMemory: &memory, budget: budget}
+		}
+		if err := restorer.RestoreArchives(ctx, output, snap, s.now); err != nil {
 			return record, err
 		}
 		err := memory.Visit(nil, func(k, v []byte) error { record.Keys = append(record.Keys, RelayoutKV{bytes.Clone(k), v}); return nil })

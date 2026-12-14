@@ -73,12 +73,17 @@ store-memtable-size = 67108864
 # Four imports with 8 workers each need at least 34359738368 bytes (32 GiB).
 # Native export admission is independent: 0..16 streams per store. Zero (default)
 # selects GOMAXPROCS/8, bounded to 1..16, reduced to fit the RAM scratch budget.
-# Unknown or small RAM keeps one stream; explicit 1 restores serial export.
+# Unknown or small RAM keeps one stream; explicit 1 allows one stream.
 # Queued exports allocate no history until admitted. Per-name history and range
 # limits remain fixed. Increases reserve a conservative 17 GiB per export plus
 # the import memory budget within 25% of available RAM; this plans scratch, not
 # total RSS. Observe RSS/cache headroom under load. Requires a restart.
 store-native-export-concurrency = 0
+# Preparation workers within each native export stream (1..8, default 1).
+# Each stream has one ordered writer and a 64 MiB parallel preparation budget.
+# Names that exceed their share of the budget use serial preparation on their
+# turn. This option is independent of stream admission and requires a restart.
+store-native-export-workers = 1
 store-native-import-concurrency = 1
 store-native-combine-workers = 2
 store-native-combine-memory = 2147483648
