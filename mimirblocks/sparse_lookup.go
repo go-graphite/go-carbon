@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"strings"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -36,8 +37,8 @@ func (s *sparseIndex) walkPostings(ctx context.Context, name, value string, exac
 		return nil
 	}
 	start := 0
-	if exact {
-		// Upper bound on the sampled values.
+	if exact || value != "" {
+		// Seek to the last anchor at or before the lower bound.
 		lo, hi := 0, anchors.count
 		for lo < hi {
 			mid := lo + (hi-lo)/2
@@ -51,10 +52,10 @@ func (s *sparseIndex) walkPostings(ctx context.Context, name, value string, exac
 				hi = mid
 			}
 		}
-		if lo == 0 {
+		if lo == 0 && exact {
 			return nil
 		}
-		start = lo - 1
+		start = max(0, lo-1)
 	}
 	a, err := anchors.at(start)
 	if err != nil {
@@ -72,13 +73,14 @@ func (s *sparseIndex) walkPostings(ctx context.Context, name, value string, exac
 		if err != nil {
 			return err
 		}
-		if string(n) != name || exact && string(v) > value {
+		if string(n) != name || exact && string(v) > value ||
+			!exact && value != "" && string(v) > value && !strings.HasPrefix(string(v), value) {
 			break
 		}
 		if off < s.PostingsStart || off > s.PostingsEnd-8 {
 			return errors.New("postings offset is out of bounds")
 		}
-		if !exact || string(v) == value {
+		if exact && string(v) == value || !exact && strings.HasPrefix(string(v), value) {
 			if err := visit(string(v), off); err != nil || exact {
 				return err
 			}
@@ -105,8 +107,12 @@ func (s *sparseIndex) Postings(ctx context.Context, name string, values ...strin
 }
 
 func (s *sparseIndex) PostingsForLabelMatching(ctx context.Context, name string, match func(string) bool) index.Postings {
+	return s.postingsForLabelMatching(ctx, name, "", match)
+}
+
+func (s *sparseIndex) postingsForLabelMatching(ctx context.Context, name, prefix string, match func(string) bool) index.Postings {
 	var sets []index.Postings
-	err := s.walkPostings(ctx, name, "", false, func(value string, off int64) error {
+	err := s.walkPostings(ctx, name, prefix, false, func(value string, off int64) error {
 		if !match(value) {
 			return nil
 		}
@@ -206,14 +212,22 @@ func (s *sparseIndex) Series(ctx context.Context, ref storage.SeriesRef, builder
 	return dec.Series(data[:n], builder, metas)
 }
 
-func (s *sparseIndex) readPosting(ctx context.Context, off int64) (index.Postings, error) {
+func (s *sparseIndex) postingLength(ctx context.Context, off int64) (int64, error) {
 	prefix, err := s.object.read(ctx, off, 8)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	length, count := int64(binary.BigEndian.Uint32(prefix)), int64(binary.BigEndian.Uint32(prefix[4:]))
 	if length != 4+4*count || length > s.PostingsEnd-off-8 {
-		return nil, errors.New("invalid TSDB postings length")
+		return 0, errors.New("invalid TSDB postings length")
+	}
+	return length, nil
+}
+
+func (s *sparseIndex) readPosting(ctx context.Context, off int64) (index.Postings, error) {
+	length, err := s.postingLength(ctx, off)
+	if err != nil {
+		return nil, err
 	}
 	if length > scanBytes {
 		return newRangedPostings(ctx, s.object, off+4, length)
