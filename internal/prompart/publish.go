@@ -140,7 +140,35 @@ func syncDirectory(root *os.Root) error {
 
 var errPartFull = errors.New("part reached byte limit")
 
-func buildPart(ctx context.Context, stage *os.Root, d partDescriptor, src sourceBlock, limit uint64) (_ partDescriptor, _ v2part.Digest, _ uint64, n int, err error) {
+func buildPart(ctx context.Context, stage *os.Root, d partDescriptor, src sourceBlock, limit uint64) (partDescriptor, v2part.Digest, uint64, int, error) {
+	return buildSourcePart(stage, d, limit, func(b *partBuilder, storedSize func() uint64) (n int, err error) {
+		decoder := sampleDecoder{source: src}
+		reserve := descriptorReserve(d)
+		err = src.scan(ctx, d.Tenant, d.blockBounds(), func(s sourceSeries) error {
+			if len(s.chunks) != 0 {
+				points, err := decoder.read(ctx, s)
+				if err != nil {
+					return err
+				}
+				if err := b.prepareSourceRow(s.labels, decoder.prepared); err != nil {
+					return err
+				}
+				if limit != 0 && b.desc.SourceRows != 0 &&
+					reserve+storedSize() > limit {
+					return errPartFull
+				}
+				if err := b.writeSourceRow(decoder.prepared, points); err != nil {
+					return err
+				}
+			}
+			n++
+			return nil
+		})
+		return n, err
+	})
+}
+
+func buildSourcePart(stage *os.Root, d partDescriptor, limit uint64, scan func(*partBuilder, func() uint64) (int, error)) (_ partDescriptor, _ v2part.Digest, _ uint64, n int, err error) {
 	data, err := createPartObject(stage, dataName, compressedMagic)
 	if err != nil {
 		return d, v2part.Digest{}, 0, n, err
@@ -170,27 +198,8 @@ func buildPart(ctx context.Context, stage *os.Root, d partDescriptor, src source
 	}
 	d.DataRawBytes = uint64(len(d.dataMagic()))
 	b := partBuilder{data: dataFrames, index: indexFrames, desc: d}
-	decoder := sampleDecoder{source: src}
-	reserve := descriptorReserve(d)
-	err = src.scan(ctx, d.Tenant, d.blockBounds(), func(s sourceSeries) error {
-		if len(s.chunks) != 0 {
-			points, err := decoder.read(ctx, s)
-			if err != nil {
-				return err
-			}
-			if err := b.prepareSourceRow(s.labels, decoder.prepared); err != nil {
-				return err
-			}
-			if limit != 0 && b.desc.SourceRows != 0 &&
-				reserve+data.n+index.n+dataFrames.upperSize(len(b.dataRow))+indexFrames.upperSize(len(b.row)) > limit {
-				return errPartFull
-			}
-			if err := b.writeSourceRow(decoder.prepared, points); err != nil {
-				return err
-			}
-		}
-		n++
-		return nil
+	n, err = scan(&b, func() uint64 {
+		return data.n + index.n + dataFrames.upperSize(len(b.dataRow)) + indexFrames.upperSize(len(b.row))
 	})
 	if err != nil && !errors.Is(err, errPartFull) {
 		return d, v2part.Digest{}, 0, n, err

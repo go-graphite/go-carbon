@@ -24,6 +24,11 @@ type v2Config struct {
 	GraphitePath           string             `toml:"graphite-path"`
 	GraphiteListen         string             `toml:"graphite-listen"`
 	Enabled                bool               `toml:"enabled"`
+	Mode                   string             `toml:"mode,omitempty"`
+	Path                   string             `toml:"path,omitempty"`
+	SealInterval           *Duration          `toml:"seal-interval,omitempty"`
+	SealMaxRows            int                `toml:"seal-max-rows,omitempty"`
+	Prometheus             *promWriteConfig   `toml:"prometheus,omitempty"`
 	PromReadOnly           bool               `toml:"prom-read-only"`
 	PromPartsPath          string             `toml:"prom-parts-path"`
 	PromPartsS3            *promPartsS3Config `toml:"prom-parts-s3"`
@@ -96,6 +101,9 @@ func validateV2Config(cfg *Config) error {
 	if err := options.Validate(); err != nil {
 		return err
 	}
+	if v.Prometheus != nil || v.Mode != "" || v.Path != "" || v.SealInterval != nil || v.SealMaxRows != 0 {
+		return validateV2PromWritable(cfg)
+	}
 	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromPartsS3 == nil && v.PromQuery == nil && v.PromHistory == nil &&
 		v.PromPostingsCacheBytes == 0 && v.PromBlocksCacheBytes == 0 && v.PromMmapIndexDir == "" &&
 		!v.PromUseImportedIndexes && v.PromIndexReceiptDir == "" && options.SparseIndexMinAge == 0 &&
@@ -130,16 +138,8 @@ func validateV2Config(cfg *Config) error {
 			}
 		}
 	}
-	if !cfg.Carbonserver.Enabled {
-		return errors.New("v2.prom-read-only requires carbonserver")
-	}
-	if cfg.Whisper.Enabled || cfg.Whisper.StorageBackend == "pebble-chunk" ||
-		cfg.Tcp != nil && cfg.Tcp.Enabled || cfg.Udp != nil && cfg.Udp.Enabled ||
-		cfg.Pickle != nil && cfg.Pickle.Enabled || len(cfg.Receiver) != 0 ||
-		cfg.Grpc.Enabled || cfg.Carbonserver.Grpc.Enabled || cfg.Carbonlink.Enabled ||
-		cfg.Tags.Enabled || cfg.Buckyd.Enabled || cfg.Dump.Enabled || cfg.Dump.HandoffSupervisor ||
-		cfg.Dump.StoreInputHandoff || cfg.InputLog.Enabled {
-		return errors.New("v2.prom-read-only requires disabling classic storage, receivers, tags, buckyd, dump, and input-log")
+	if err := validatePromOnly(cfg, "v2.prom-read-only"); err != nil {
+		return err
 	}
 	if v.PromQuery != nil {
 		if err := v.PromQuery.QueryLimits.Validate(); err != nil {
@@ -150,6 +150,21 @@ func validateV2Config(cfg *Config) error {
 		if strings.EqualFold(key[0], "v2") {
 			return fmt.Errorf("unsupported v2.prom-read-only setting %q", key.String())
 		}
+	}
+	return nil
+}
+
+func validatePromOnly(cfg *Config, mode string) error {
+	if !cfg.Carbonserver.Enabled {
+		return fmt.Errorf("%s requires carbonserver", mode)
+	}
+	if cfg.Whisper.Enabled || cfg.Whisper.StorageBackend == "pebble-chunk" ||
+		cfg.Tcp != nil && cfg.Tcp.Enabled || cfg.Udp != nil && cfg.Udp.Enabled ||
+		cfg.Pickle != nil && cfg.Pickle.Enabled || len(cfg.Receiver) != 0 ||
+		cfg.Grpc.Enabled || cfg.Carbonserver.Grpc.Enabled || cfg.Carbonlink.Enabled ||
+		cfg.Tags.Enabled || cfg.Buckyd.Enabled || cfg.Dump.Enabled || cfg.Dump.HandoffSupervisor ||
+		cfg.Dump.StoreInputHandoff || cfg.InputLog.Enabled {
+		return fmt.Errorf("%s requires disabling classic storage, receivers, tags, buckyd, dump, and input-log", mode)
 	}
 	return nil
 }
@@ -187,12 +202,17 @@ func (app *App) startV2PromReadOnly() error {
 		}
 	}
 
+	return app.startPromCarbonserver(parts, history, policy)
+}
+
+func (app *App) startPromCarbonserver(parts *prompart.Reader, history *prompart.HistoryReader, policy prom.QueryLimitPolicy) error {
 	conf := app.Config.Carbonserver
 	listener := carbonserver.NewCarbonserverListener(nil)
 	listener.SetPromParts(parts)
 	listener.SetPromHistory(history)
 	listener.SetPromQueryLimits(policy)
-	listener.SetPromAuxiliaryEnabled(config.PromQuery != nil && config.PromQuery.AuxiliaryEnabled)
+	query := app.Config.V2.PromQuery
+	listener.SetPromAuxiliaryEnabled(query != nil && query.AuxiliaryEnabled)
 	listener.SetReadTimeout(conf.ReadTimeout.Value())
 	listener.SetIdleTimeout(conf.IdleTimeout.Value())
 	listener.SetWriteTimeout(conf.WriteTimeout.Value())

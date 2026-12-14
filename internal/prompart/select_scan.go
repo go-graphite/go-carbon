@@ -20,6 +20,9 @@ type selectSourceRow struct {
 }
 
 func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *readCaches, accounting *queryAccounting, builder *labels.ScratchBuilder, rows []storage.Series) ([]storage.Series, error) {
+	if p.live != nil {
+		return p.selectFloatHead(ctx, plan, accounting, rows)
+	}
 	data := partFrameCursor{ctx: ctx, part: p, s3Reads: plan.s3Reads}
 	var chunkPlan *sourceChunkPlan
 	if caches != nil {

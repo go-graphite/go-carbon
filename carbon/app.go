@@ -32,10 +32,12 @@ import (
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
 	"github.com/go-graphite/go-carbon/internal/recovery"
 	"github.com/go-graphite/go-carbon/internal/restartcpu"
+	"github.com/go-graphite/go-carbon/internal/v2daemon"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 	"github.com/go-graphite/go-carbon/persister"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-carbon/receiver"
+	promreceiver "github.com/go-graphite/go-carbon/receiver/prometheus"
 	"github.com/go-graphite/go-carbon/receiver/socketstats"
 	"github.com/go-graphite/go-carbon/tags"
 	whisper "github.com/go-graphite/go-whisper"
@@ -76,6 +78,8 @@ func (r *wspConfigRetriever) MetricAggrConf(metric string) (whisper.AggregationM
 }
 
 type App struct {
+	promWriteOwner    *v2daemon.PrometheusStore
+	promWriteReceiver *promreceiver.Receiver
 	sync.RWMutex
 	ConfigFilename         string
 	Config                 *Config
@@ -224,6 +228,9 @@ func (app *App) configure() error {
 	}
 	if err := validatePhaseCPU(cfg); err != nil {
 		return err
+	}
+	if app.Cache != nil && cfg.PrometheusWritable() {
+		return errors.New("writable Prometheus startup requires a restart")
 	}
 	if app.Cache != nil && cfg.promReadOnly() {
 		return errors.New("prom-read-only startup requires a restart")
@@ -471,6 +478,9 @@ func (app *App) ReloadConfig() error {
 	app.Lock()
 	defer app.Unlock()
 	defer app.startLiveStoreMigration()
+	if app.Config.PrometheusWritable() {
+		return errors.New("writable Prometheus configuration requires a restart")
+	}
 	if app.Config.promReadOnly() {
 		return errors.New("prom-read-only configuration requires a restart")
 	}
@@ -689,6 +699,7 @@ func (app *App) stopReadListeners() <-chan struct{} {
 }
 
 func (app *App) stopAll() {
+	app.stopV2PromWritable()
 	if app.restartBudgetStop != nil {
 		app.restartBudgetStop()
 		app.restartBudgetStop = nil
@@ -972,6 +983,9 @@ func (app *App) Start() (err error) {
 	conf.applyMemoryBudget()
 	app.applyRuntimeProfiling()
 	app.applyMallocTrim()
+	if conf.PrometheusWritable() {
+		return app.startV2PromWritable()
+	}
 	if conf.promReadOnly() {
 		return app.startV2PromReadOnly()
 	}

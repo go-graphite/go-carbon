@@ -1,0 +1,354 @@
+package prompart
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/go-graphite/go-carbon/internal/filesync"
+	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
+)
+
+const floatIntakeStream = "prometheus-rw1"
+const floatManifest = "seal.json"
+
+type floatSealManifest struct {
+	Source v2part.Provenance
+	Parts  []string
+}
+
+// FloatSeal owns an open, verified generation until installed in its reader.
+type FloatSeal struct {
+	blocks         []sealedBlock
+	manifestDigest v2part.Digest
+}
+
+func (s FloatSeal) ManifestDigest() v2part.Digest { return s.manifestDigest }
+
+func (s FloatSeal) Close() error {
+	var err error
+	for _, b := range s.blocks {
+		err = errors.Join(err, b.close())
+	}
+	return err
+}
+
+// PublishFloatSeal writes a generation into a private staging directory,
+// opens and verifies every part, then publishes the directory atomically.
+func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, last uint64, head FloatHead, indexed bool) (_ FloatSeal, err error) {
+	if first == 0 || last < first || len(head.blocks) == 0 {
+		return FloatSeal{}, errors.New("invalid or empty Prometheus seal")
+	}
+	stage := dir + ".tmp"
+	if err := os.Mkdir(stage, 0700); err != nil {
+		return FloatSeal{}, err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
+	root, err := os.OpenRoot(stage)
+	if err != nil {
+		return FloatSeal{}, err
+	}
+	defer root.Close()
+	m := floatSealManifest{Source: v2part.Provenance{Incarnation: id, Stream: floatIntakeStream, MinOrder: first, MaxOrder: last, Seq: last}}
+	seal := FloatSeal{blocks: make([]sealedBlock, 0, len(head.blocks))}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, seal.Close())
+		}
+	}()
+	for _, b := range head.blocks {
+		if err := root.Mkdir("part", 0700); err != nil {
+			return FloatSeal{}, err
+		}
+		part, err := root.OpenRoot("part")
+		if err != nil {
+			return FloatSeal{}, err
+		}
+		digest, rows, err := b.writePart(ctx, part, m.Source, indexed)
+		if err != nil {
+			return FloatSeal{}, errors.Join(err, part.Close())
+		}
+		p, openErr := openFloatPart(ctx, part, digest, m.Source, indexed, &rows)
+		if openErr == nil {
+			seal.blocks = append(seal.blocks, floatReadBlock(p.desc.Tenant, p.desc.SourceBounds, p))
+		}
+		if err := errors.Join(openErr, part.Close()); err != nil {
+			return FloatSeal{}, err
+		}
+		name := hex.EncodeToString(digest[:])
+		if err := root.Rename("part", name); err != nil {
+			return FloatSeal{}, err
+		}
+		m.Parts = append(m.Parts, name)
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return FloatSeal{}, err
+	}
+	raw = append(raw, '\n')
+	seal.manifestDigest = sha256.Sum256(raw)
+	f, err := root.OpenFile(floatManifest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return FloatSeal{}, err
+	}
+	if _, err = f.Write(raw); err == nil {
+		err = filesync.File(f)
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return FloatSeal{}, err
+	}
+	if err := syncDirectory(root); err != nil {
+		return FloatSeal{}, err
+	}
+	parent, err := os.OpenRoot(filepath.Dir(dir))
+	if err != nil {
+		return FloatSeal{}, err
+	}
+	defer parent.Close()
+	if err := renamePart(parent, filepath.Base(stage), filepath.Base(dir)); err != nil {
+		return FloatSeal{}, err
+	}
+	if err := syncDirectory(parent); err != nil {
+		return FloatSeal{}, err
+	}
+	return seal, nil
+}
+
+func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.Provenance, indexed bool) (v2part.Digest, sealedPart, error) {
+	rows := sealedPart{runs: make([]run, 0, len(b.part.keys))}
+	var index queryIndexBuilder
+	if indexed {
+		index = newQueryIndexBuilder()
+	} else {
+		rows.keys = b.part.keys
+	}
+	d := partDescriptor{
+		Version: compactSourceVersion, TimeUnit: "ms", Tenant: b.tenant, Group: intakeGroup,
+		Source: source, SourceBounds: b.bounds(),
+	}
+	_, digest, _, _, err := buildSourcePart(root, d, 0, func(builder *partBuilder, _ func() uint64) (int, error) {
+		var ls []prom.Label
+		var samples []sample
+		var packed []byte
+		for i, key := range b.part.keys {
+			if err := ctx.Err(); err != nil {
+				return i, err
+			}
+			ls = ls[:0]
+			key.Range(func(l labels.Label) { ls = append(ls, prom.Label{Name: l.Name, Value: l.Value}) })
+			data := b.part.live[i]
+			samples = samples[:0]
+			for _, p := range data {
+				samples = append(samples, sample{Timestamp: p.Timestamp, Value: p.Value})
+			}
+			// No tombstones. Each compact source run holds independently
+			// addressable native packed float chunks in timestamp order.
+			ref := uint64(i + 1)
+			row := binary.AppendUvarint(builder.dataRow[:0], ref)
+			row = binary.AppendUvarint(row, 0)
+			row = binary.AppendUvarint(row, uint64((len(data)-1)/floatPartChunkRows+1))
+			j := uint64(0)
+			for chunk := range slices.Chunk(samples, floatPartChunkRows) {
+				j++
+				minimum, maximum := chunk[0].Timestamp, chunk[len(chunk)-1].Timestamp
+				row = binary.AppendUvarint(row, j)
+				row = binary.AppendUvarint(row, uint64(minimum)-uint64(d.SourceBounds.MinTime))
+				row = binary.AppendUvarint(row, uint64(maximum)-uint64(minimum))
+				row = append(row, byte(chunkenc.EncXOR)|packedSourceChunk)
+				row = binary.AppendUvarint(row, uint64(len(chunk)))
+				var err error
+				packed, err = appendSeriesRun(packed[:0], chunk)
+				if err != nil {
+					return i, err
+				}
+				row = binary.AppendUvarint(row, uint64(len(packed)))
+				row = append(row, packed...)
+			}
+			builder.dataRow = row
+			builder.row = appendSourceRowKey(builder.row[:0], ls)
+			if len(builder.row) > v2part.MaxNameBytes {
+				return i, errors.New("float row key exceeds limit")
+			}
+			run := run{
+				Offset: builder.desc.DataRawBytes, Bytes: uint64(len(row)),
+				MinMS: data[0].Timestamp, MaxMS: data[len(data)-1].Timestamp,
+			}
+			builder.row = appendRunIndex(builder.row, run)
+			rows.runs = append(rows.runs, run)
+			if indexed {
+				if err := index.add(key); err != nil {
+					return i, err
+				}
+			}
+			if _, err := builder.data.Write(builder.dataRow); err != nil {
+				return i, err
+			}
+			if _, err := builder.index.Write(builder.row); err != nil {
+				return i, err
+			}
+			builder.desc.DataRawBytes += uint64(len(row))
+			builder.desc.SourceRows++
+			builder.desc.SourceChunks += uint64((len(data)-1)/floatPartChunkRows + 1)
+			builder.recordSamples(samples)
+		}
+		return len(b.part.keys), nil
+	})
+	if err == nil {
+		err = syncDirectory(root)
+	}
+	if indexed && err == nil {
+		rows.index = compactFloatIndex(&index.index)
+	}
+	return digest, rows, err
+}
+
+// OpenFloatSeal verifies a committed generation and pins the same files that
+// the sealed reader uses for Select.
+func OpenFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, last uint64, indexed bool) (FloatSeal, error) {
+	return openFloatSeal(ctx, dir, "", id, first, last, indexed)
+}
+
+// OpenCheckpointFloatSeal checks a generation's manifest and part descriptors.
+// The indexes and data are authenticated when a query first opens each part.
+func OpenCheckpointFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, first, last uint64, indexed bool) (FloatSeal, error) {
+	return openFloatSeal(ctx, dir, indexes, id, first, last, indexed)
+}
+
+func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, first, last uint64, indexed bool) (_ FloatSeal, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return FloatSeal{}, err
+	}
+	defer root.Close()
+	f, err := root.Open(floatManifest)
+	if err != nil {
+		return FloatSeal{}, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxInventoryBytes+1))
+	if err = errors.Join(err, f.Close()); err != nil {
+		return FloatSeal{}, err
+	}
+	var m floatSealManifest
+	if len(raw) > maxInventoryBytes {
+		return FloatSeal{}, errors.New("Prometheus seal manifest exceeds size limit")
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return FloatSeal{}, err
+	}
+	want := v2part.Provenance{Incarnation: id, Stream: floatIntakeStream, MinOrder: first, MaxOrder: last, Seq: last}
+	if m.Source != want || first == 0 || last < first || len(m.Parts) == 0 {
+		return FloatSeal{}, errors.New("invalid or discontinuous Prometheus seal")
+	}
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return FloatSeal{}, err
+	}
+	if len(entries) != len(m.Parts)+1 {
+		return FloatSeal{}, errors.New("Prometheus seal manifest differs from its directory")
+	}
+	seal := FloatSeal{blocks: make([]sealedBlock, 0, len(m.Parts)), manifestDigest: sha256.Sum256(raw)}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, seal.Close())
+		}
+	}()
+	seen := make(map[string]bool, len(m.Parts))
+	for _, name := range m.Parts {
+		var digest v2part.Digest
+		n, err := hex.Decode(digest[:], []byte(name))
+		if err != nil || n != len(digest) || len(name) != hex.EncodedLen(len(digest)) {
+			return FloatSeal{}, fmt.Errorf("invalid float part digest %q", name)
+		}
+		part, err := root.OpenRoot(name)
+		if err != nil {
+			return FloatSeal{}, err
+		}
+		var p sealedPart
+		var openErr error
+		if indexes == "" {
+			p, openErr = openFloatPart(ctx, part, digest, want, indexed, nil)
+		} else {
+			p, openErr = deferFloatPart(part, filepath.Join(dir, name), indexes, digest, want, indexed)
+		}
+		if err := errors.Join(openErr, part.Close()); err != nil {
+			if p.data != nil {
+				err = errors.Join(err, p.data.Close())
+			}
+			return FloatSeal{}, err
+		}
+		seal.blocks = append(seal.blocks, floatReadBlock(p.desc.Tenant, p.desc.SourceBounds, p))
+		if seen[p.desc.Tenant] {
+			return FloatSeal{}, errors.New("duplicate tenant in Prometheus seal")
+		}
+		seen[p.desc.Tenant] = true
+	}
+	return seal, nil
+}
+
+func openFloatPart(ctx context.Context, root *os.Root, digest v2part.Digest, source v2part.Provenance, indexed bool, built *sealedPart) (out sealedPart, err error) {
+	p, err := openPart(root, digest)
+	if err != nil {
+		return sealedPart{}, err
+	}
+	defer func() {
+		err = errors.Join(err, p.index.close())
+		if err == nil {
+			p.data.frames.dec.Close()
+		} else {
+			err = errors.Join(err, p.data.close())
+			out = sealedPart{}
+		}
+	}()
+	if p.desc.Source != source || p.desc.Series == 0 || p.desc.Series != p.desc.SourceRows {
+		return sealedPart{}, errors.New("float part descriptor differs from seal")
+	}
+	if built == nil {
+		out, err = decodeSealedRows(ctx, p, p.data.f, indexed)
+		if err != nil {
+			return sealedPart{}, err
+		}
+		if indexed {
+			out.index = compactFloatIndex(out.index.(*queryIndex))
+		}
+	} else {
+		// The rows were built from the same keys and offsets as the
+		// staged index. Check the stored bytes without decoding them again.
+		if uint64(len(built.runs)) != p.desc.SourceRows {
+			return sealedPart{}, errors.New("float part descriptor differs from written rows")
+		}
+		if err := verifyCanonicalIndex(ctx, p.index); err != nil {
+			return sealedPart{}, err
+		}
+		out = *built
+		out.desc, out.data = p.desc, p.data.f
+	}
+	if err := out.verifyDataFrames(ctx); err != nil {
+		return sealedPart{}, err
+	}
+	return out, nil
+}
+
+// InstallFloatSeal atomically replaces the already published head prefix.
+// preserve counts the head blocks that arrived while this generation sealed.
+func (r *Reader) InstallFloatSeal(seal FloatSeal, preserve int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	split := len(r.blocks) - preserve
+	kept := slices.Clone(r.blocks[split:])
+	clear(r.blocks[r.floatSealed:])
+	r.blocks = append(r.blocks[:r.floatSealed], seal.blocks...)
+	r.floatSealed = len(r.blocks)
+	r.blocks = append(r.blocks, kept...)
+}

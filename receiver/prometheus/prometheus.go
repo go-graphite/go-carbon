@@ -1,0 +1,261 @@
+// Package prometheus receives scalar Prometheus remote-write 1.0 requests.
+package prometheus
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/golang/snappy"
+)
+
+const TenantHeader = "X-Scope-OrgID"
+const defaultMaxMessageSize = 64 << 20
+
+// Sink returns a rejection for invalid samples and an error for a failed
+// durable commit. The sink owns the submitted batch for either outcome.
+type Sink interface {
+	AppendPrometheus(context.Context, string, []prom.FloatSeries) (rejected, err error)
+}
+
+type Options struct {
+	Listen         string            `toml:"listen"`
+	TenantHeader   string            `toml:"tenant-header,omitempty"`
+	TokenFiles     map[string]string `toml:"token-files,omitempty"`
+	MaxLabels      uint32            `toml:"max-label-names-per-series,omitempty"`
+	MaxMessageSize uint32            `toml:"max-message-size,omitempty"`
+}
+
+type Receiver struct {
+	sink      Sink
+	now       func() time.Time
+	header    string
+	tokens    map[string][sha256.Size]byte
+	maxSize   int64
+	maxLabels int
+	buffers   chan *writeBuffer
+	requests  chan struct{}
+
+	listener net.Listener
+	server   *http.Server
+	mu       sync.RWMutex // Stop waits for admitted requests before closing the sink.
+	stopped  bool
+	stopOnce sync.Once
+	done     chan struct{}
+}
+
+type writeBuffer struct {
+	compressed bytes.Buffer
+	raw        []byte
+}
+
+func New(options Options, sink Sink) (*Receiver, error) {
+	if options.Listen == "" || sink == nil {
+		return nil, errors.New("Prometheus listener and durable sink are required")
+	}
+	header := options.TenantHeader
+	if header == "" {
+		header = TenantHeader
+	}
+	for i := range len(header) {
+		c := header[i]
+		if !isASCIILetter(c) && (c < '0' || c > '9') && !strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)) {
+			return nil, errors.New("invalid Prometheus tenant header")
+		}
+	}
+	tokens := make(map[string][sha256.Size]byte, len(options.TokenFiles))
+	for tenant, path := range options.TokenFiles {
+		if err := validateTenant(tenant); err != nil {
+			return nil, err
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, fmt.Errorf("open Prometheus bearer token for tenant %q: %w", tenant, err)
+		}
+		data, err := io.ReadAll(io.LimitReader(f, 4097))
+		if err = errors.Join(err, f.Close()); err != nil {
+			return nil, fmt.Errorf("read Prometheus bearer token for tenant %q: %w", tenant, err)
+		}
+		token := strings.TrimSpace(string(data))
+		if len(data) > 4096 || token == "" || strings.ContainsAny(token, " \t\r\n") {
+			return nil, fmt.Errorf("invalid Prometheus bearer token for tenant %q", tenant)
+		}
+		tokens[tenant] = sha256.Sum256([]byte(token))
+	}
+
+	listener, err := net.Listen("tcp", options.Listen)
+	if err != nil {
+		return nil, err
+	}
+	maxSize := int64(options.MaxMessageSize)
+	if maxSize == 0 {
+		maxSize = defaultMaxMessageSize
+	}
+	maxLabels := int(options.MaxLabels)
+	if maxLabels == 0 {
+		maxLabels = 30
+	}
+	rcv := &Receiver{
+		sink: sink, now: time.Now, header: header, tokens: tokens, maxSize: maxSize, maxLabels: maxLabels,
+		buffers: make(chan *writeBuffer, 8), requests: make(chan struct{}, 32),
+		listener: listener, done: make(chan struct{}),
+	}
+	mux := http.NewServeMux()
+	mux.Handle("POST /api/v1/push", rcv)
+	mux.Handle("POST /api/v1/write", rcv)
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ready\n")
+	})
+	rcv.server = &http.Server{
+		Handler: mux, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second,
+		IdleTimeout: time.Minute, MaxHeaderBytes: 1 << 20,
+	}
+	go func() {
+		defer close(rcv.done)
+		_ = rcv.server.Serve(listener)
+	}()
+	return rcv, nil
+}
+
+func (rcv *Receiver) Addr() net.Addr { return rcv.listener.Addr() }
+
+func (rcv *Receiver) Stop() {
+	rcv.stopOnce.Do(func() {
+		// Interrupt incomplete uploads before waiting for handlers. A handler
+		// that has submitted a group waits for its durability result.
+		_ = rcv.listener.Close()
+		_ = rcv.server.Close()
+		rcv.mu.Lock()
+		rcv.stopped = true
+		rcv.mu.Unlock()
+		<-rcv.done
+	})
+}
+
+func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rcv.mu.RLock()
+	defer rcv.mu.RUnlock()
+	if rcv.stopped {
+		http.Error(w, "durable write unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	tenant, status, err := rcv.writeTenant(r)
+	if err != nil {
+		http.Error(w, err.Error(), status)
+		return
+	}
+	if len(rcv.tokens) != 0 && !rcv.authorized(tenant, r.Header.Values("Authorization")) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, "invalid bearer token", http.StatusUnauthorized)
+		return
+	}
+	if header := r.Header.Get("Content-Type"); header != "" {
+		media, params, err := mime.ParseMediaType(header)
+		if err != nil || media != "application/x-protobuf" || params["proto"] != "" && params["proto"] != "prometheus.WriteRequest" {
+			http.Error(w, "expected Prometheus remote-write 1.0 protobuf", http.StatusUnsupportedMediaType)
+			return
+		}
+	}
+	if encoding := r.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "snappy") {
+		http.Error(w, "expected snappy block compression", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	tooLarge := func() { http.Error(w, "remote-write request too large", http.StatusRequestEntityTooLarge) }
+	if r.ContentLength > rcv.maxSize {
+		tooLarge()
+		return
+	}
+	select {
+	case rcv.requests <- struct{}{}:
+		defer func() { <-rcv.requests }()
+	default:
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "durable write unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var buffer *writeBuffer
+	select {
+	case buffer = <-rcv.buffers:
+	default:
+		buffer = new(writeBuffer)
+	}
+	buffer.compressed.Reset()
+	defer func() {
+		if buffer.compressed.Cap() <= 1<<20 && cap(buffer.raw) <= 4<<20 {
+			select {
+			case rcv.buffers <- buffer:
+			default:
+			}
+		}
+	}()
+	if _, err := buffer.compressed.ReadFrom(io.LimitReader(r.Body, rcv.maxSize+1)); err != nil {
+		http.Error(w, "read: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	payload := buffer.compressed.Bytes()
+	if int64(len(payload)) > rcv.maxSize {
+		tooLarge()
+		return
+	}
+	size, err := snappy.DecodedLen(payload)
+	if err != nil {
+		http.Error(w, "getting snappy decoded length: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if int64(size) > rcv.maxSize {
+		tooLarge()
+		return
+	}
+	buffer.raw, err = snappy.Decode(buffer.raw[:cap(buffer.raw)], payload)
+	if err != nil {
+		http.Error(w, "decompress snappy: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	collector := writeSeriesCollector{tenant: tenant, now: rcv.now(), maxLabels: rcv.maxLabels}
+	if err := decodeWrite(buffer.raw, collector.add); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(collector.batch) != 0 {
+		rejected, err := rcv.sink.AppendPrometheus(r.Context(), tenant, collector.batch)
+		if err != nil {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "durable write unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if collector.rejected == nil {
+			collector.rejected = rejected
+		}
+	}
+	if collector.rejected != nil {
+		http.Error(w, collector.rejected.Error(), http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (rcv *Receiver) authorized(tenant string, values []string) bool {
+	if len(values) != 1 {
+		return false
+	}
+	scheme, token, _ := strings.Cut(values[0], " ")
+	if !strings.EqualFold(scheme, "Bearer") || token == "" {
+		return false
+	}
+	expected, ok := rcv.tokens[tenant]
+	actual := sha256.Sum256([]byte(token))
+	return subtle.ConstantTimeCompare(expected[:], actual[:]) == 1 && ok
+}
