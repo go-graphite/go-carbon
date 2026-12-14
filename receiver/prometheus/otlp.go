@@ -3,6 +3,7 @@ package prometheus
 import (
 	"bufio"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +44,7 @@ type OTLPOptions struct {
 type otlpSettings struct {
 	prometheusremotewrite.Settings
 	createdTimestampZero bool
+	decodeGauges         bool
 	maxSize              int64
 }
 
@@ -76,7 +78,9 @@ func (o OTLPOptions) settings(maxMessageSize uint32) (otlpSettings, error) {
 			LabelNamePreserveMultipleUnderscores: true,
 		},
 		createdTimestampZero: o.CreatedTimestampZeroIngestionEnabled,
-		maxSize:              maxSize,
+		decodeGauges: !o.CreatedTimestampZeroIngestionEnabled && !o.PromoteScopeMetadata &&
+			len(o.PromoteResourceAttributes) == 0,
+		maxSize: maxSize,
 	}, nil
 }
 
@@ -162,24 +166,12 @@ func (rcv *Receiver) serveOTLP(w http.ResponseWriter, r *http.Request, settings 
 		}
 		return
 	}
-	request := pmetricotlp.NewExportRequest()
-	if contentType == otlpJSON {
-		err = request.UnmarshalJSON(body)
-	} else {
-		err = request.UnmarshalProto(body)
-	}
-	if err != nil {
-		fail(http.StatusBadRequest, codes.Code(http.StatusBadRequest), err)
+	ctx := r.Context()
+	app, conversionErr, parseErr := decodeOTLP(ctx, body, contentType, settings, rcv.exemplars)
+	if parseErr != nil {
+		fail(http.StatusBadRequest, codes.Code(http.StatusBadRequest), parseErr)
 		return
 	}
-
-	ctx := r.Context()
-	app := otlpAppender{
-		byLabels:   make(map[string]int),
-		keepStarts: settings.createdTimestampZero,
-		exemplars:  rcv.exemplars,
-	}
-	_, conversionErr := prometheusremotewrite.NewPrometheusConverter(&app).FromMetrics(ctx, request.Metrics(), settings.Settings)
 	if ctx.Err() != nil {
 		fail(499, codes.Canceled, errors.New("push request context canceled"))
 		return
@@ -210,6 +202,31 @@ func (rcv *Receiver) serveOTLP(w http.ResponseWriter, r *http.Request, settings 
 		}
 		writeOTLPResponse(w, contentType, http.StatusOK, body)
 	}
+}
+
+func decodeOTLP(ctx context.Context, body []byte, contentType string, settings otlpSettings, exemplars bool) (otlpAppender, error, error) {
+	if contentType == otlpProtobuf && settings.decodeGauges {
+		if app, ok := decodeOTLPGauges(ctx, body, settings); ok {
+			return app, nil, nil
+		}
+	}
+	request := pmetricotlp.NewExportRequest()
+	var err error
+	if contentType == otlpJSON {
+		err = request.UnmarshalJSON(body)
+	} else {
+		err = request.UnmarshalProto(body)
+	}
+	if err != nil {
+		return otlpAppender{}, nil, err
+	}
+	app := otlpAppender{
+		byLabels:   make(map[string]int),
+		keepStarts: settings.createdTimestampZero,
+		exemplars:  exemplars,
+	}
+	_, conversionErr := prometheusremotewrite.NewPrometheusConverter(&app).FromMetrics(ctx, request.Metrics(), settings.Settings)
+	return app, conversionErr, nil
 }
 
 func otlpConversionMessage(err error) string {
