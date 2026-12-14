@@ -242,6 +242,10 @@ prom-read-only = true
 		{name: "relative bucket", options: "file-bucket = \"relative\"", wantErr: "file-bucket must be absolute"},
 		{name: "cutover without native inventory", options: "file-bucket = " + strconv.Quote(root) + "\ncutover-ms = 1", wantErr: "cutover-ms requires a native Prometheus inventory"},
 		{name: "zero history timeout", options: "file-bucket = " + strconv.Quote(root) + "\nstartup-header-prepare-timeout = \"0s\"", wantErr: "startup-header-prepare-timeout must be positive"},
+		{name: "live file bucket", options: "file-bucket = " + strconv.Quote(root) +
+			"\nsync-interval = \"1m\"\ndeletion-delay = \"50m\"\nmax-index-age = \"1h\"\nscan-if-index-missing = true"},
+		{name: "negative sync interval", options: "file-bucket = " + strconv.Quote(root) +
+			"\nsync-interval = \"-1s\"", wantErr: "sync-interval"},
 		{name: "missing bucket", wantErr: "file-bucket must be absolute"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

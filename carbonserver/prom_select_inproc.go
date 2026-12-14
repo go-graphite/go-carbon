@@ -59,7 +59,9 @@ func (listener *CarbonserverListener) promSelectCapabilitiesHandler(w http.Respo
 // unsigned. Their rows may contain decoded samples or XOR chunks. Read range
 // metadata from the result instead of wire headers.
 // A tenant limit failure writes its status and diagnostic and also returns the
-// typed error. All other results, including wire fallbacks, use w alone.
+// typed error. A writer implementing SetSelectHistoryError(error) receives a
+// client-safe typed history discovery failure before the HTTP status is written.
+// All other results, including wire fallbacks, use w alone.
 // Call after a successful Listen, with a server-shaped request.
 func (listener *CarbonserverListener) SelectInProcess(w http.ResponseWriter, r *http.Request) (*prom.SelectResponse, *prom.LimitError) {
 	var result localSelectResult

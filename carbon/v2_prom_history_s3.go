@@ -24,6 +24,9 @@ type promHistoryS3Config struct {
 }
 
 func (c promHistoryTenantConfig) validate() error {
+	if err := c.syncConfig().Validate(); err != nil {
+		return err
+	}
 	if err := mimirblocks.ValidateLookupCacheBytes(c.IndexLookupCacheBytes); err != nil {
 		return err
 	}
@@ -45,8 +48,25 @@ func (c promHistoryTenantConfig) validate() error {
 	return c.source().S3Bucket.Validate()
 }
 
+func (c promHistoryTenantConfig) syncConfig() mimirblocks.SyncConfig {
+	cfg := mimirblocks.SyncConfig{ScanIfIndexMissing: c.ScanIfIndexMissing}
+	if c.SyncInterval != nil {
+		cfg.SyncInterval = c.SyncInterval.Value()
+	}
+	if c.DeletionDelay != nil {
+		cfg.DeletionDelay = c.DeletionDelay.Value()
+	}
+	if c.MaxIndexAge != nil {
+		cfg.MaxIndexAge = c.MaxIndexAge.Value()
+	}
+	return cfg
+}
+
 func (c promHistoryTenantConfig) source() prompart.HistorySource {
-	source := prompart.HistorySource{FileBucket: c.FileBucket, CutoverMS: c.CutoverMS, IndexLookupCacheBytes: c.IndexLookupCacheBytes}
+	source := prompart.HistorySource{
+		FileBucket: c.FileBucket, CutoverMS: c.CutoverMS, IndexLookupCacheBytes: c.IndexLookupCacheBytes,
+		Sync: c.syncConfig(),
+	}
 	if c.StartupHeaderPrepareTimeout != nil {
 		source.StartupTimeout = c.StartupHeaderPrepareTimeout.Value()
 	}

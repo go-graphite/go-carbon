@@ -86,7 +86,12 @@ func (r *HistoryReader) appendCardinalityLabels(ctx context.Context, req prom.Se
 	if r.tenants == nil {
 		return nil, os.ErrClosed
 	}
-	for _, block := range r.tenants[plan.tenant].blocks {
+	blocks, lease, err := r.tenants[plan.tenant].acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer lease.release()
+	for _, block := range blocks {
 		if !block.Overlaps(plan.window.start, plan.window.end) {
 			continue
 		}

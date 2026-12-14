@@ -21,9 +21,10 @@ type blockMeta struct {
 }
 
 type blockFiles struct {
-	id       string
-	min, max int64
-	segments []string
+	id           string
+	min, max     int64
+	segments     []string
+	segmentCount int
 }
 
 func inventory(ctx context.Context, bucket Bucket) ([]blockFiles, error) {
@@ -31,6 +32,10 @@ func inventory(ctx context.Context, bucket Bucket) ([]blockFiles, error) {
 	if err != nil {
 		return nil, err
 	}
+	return scanInventory(ctx, bucket, keys, nil)
+}
+
+func scanInventory(ctx context.Context, bucket Bucket, keys []string, dropped map[string]bool) ([]blockFiles, error) {
 	segments := make(map[string][]string)
 	var blocks []blockFiles
 	for _, key := range keys {
@@ -39,23 +44,15 @@ func inventory(ctx context.Context, bucket Bucket) ([]blockFiles, error) {
 		if id, ok := strings.CutSuffix(dir, "/chunks"); ok && !strings.Contains(id, "/") {
 			segments[id] = append(segments[id], name)
 		}
-		if name != "meta.json" || strings.Contains(dir, "/") {
+		if name != "meta.json" || strings.Contains(dir, "/") || dropped[dir] {
 			continue
 		}
 		if _, err := ulid.ParseStrict(dir); err != nil {
 			continue
 		}
-		data, err := bucket.Get(ctx, key, 0, -1)
+		meta, _, err := readBlockMeta(ctx, bucket, dir)
 		if err != nil {
 			return nil, err
-		}
-		var meta blockMeta
-		if err := json.Unmarshal(data, &meta); err != nil {
-			return nil, fmt.Errorf("%s: %w", key, err)
-		}
-		if meta.Version != 1 || meta.ID.String() != dir ||
-			meta.MinTime == nil || meta.MaxTime == nil || *meta.MinTime >= *meta.MaxTime {
-			return nil, fmt.Errorf("%s: invalid TSDB block metadata", key)
 		}
 		blocks = append(blocks, blockFiles{id: dir, min: *meta.MinTime, max: *meta.MaxTime})
 	}
@@ -66,17 +63,45 @@ func inventory(ctx context.Context, bucket Bucket) ([]blockFiles, error) {
 				files.segments = append(files.segments, name)
 			}
 		}
-		slices.Sort(files.segments)
-		for j, name := range files.segments {
-			if name != fmt.Sprintf("%06d", j+1) {
-				return nil, fmt.Errorf("block %s: unexpected chunk segment %q", files.id, name)
-			}
+		if err := sortSegments(files); err != nil {
+			return nil, err
 		}
 	}
+	sortBlocks(blocks)
+	return blocks, ctx.Err()
+}
+
+func readBlockMeta(ctx context.Context, bucket Bucket, id string) (blockMeta, []byte, error) {
+	key := path.Join(id, "meta.json")
+	var meta blockMeta
+	data, err := bucket.Get(ctx, key, 0, -1)
+	if err != nil {
+		return meta, nil, err
+	}
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return meta, nil, fmt.Errorf("%s: %w", key, err)
+	}
+	if meta.Version != 1 || meta.ID.String() != id ||
+		meta.MinTime == nil || meta.MaxTime == nil || *meta.MinTime >= *meta.MaxTime {
+		return meta, nil, fmt.Errorf("%s: invalid TSDB block metadata", key)
+	}
+	return meta, data, nil
+}
+
+func sortSegments(files *blockFiles) error {
+	slices.Sort(files.segments)
+	for j, name := range files.segments {
+		if name != fmt.Sprintf("%06d", j+1) {
+			return fmt.Errorf("block %s: unexpected chunk segment %q", files.id, name)
+		}
+	}
+	return nil
+}
+
+func sortBlocks(blocks []blockFiles) {
 	slices.SortFunc(blocks, func(a, b blockFiles) int {
 		return cmp.Or(cmp.Compare(a.min, b.min), strings.Compare(a.id, b.id))
 	})
-	return blocks, ctx.Err()
 }
 
 // OpenBlocks opens a startup snapshot of complete TSDB blocks in a file bucket.
@@ -91,6 +116,10 @@ func OpenBlocks(ctx context.Context, dir string) (blocks []*Block, err error) {
 	if err != nil {
 		return nil, err
 	}
+	return openFileBlocks(ctx, bucket, files)
+}
+
+func openFileBlocks(ctx context.Context, bucket *FileBucket, files []blockFiles) (blocks []*Block, err error) {
 	for _, meta := range files {
 		block, err := openBlock(ctx, bucket, meta)
 		if err != nil {
