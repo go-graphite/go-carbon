@@ -12,6 +12,7 @@ import (
 	publicprom "github.com/go-graphite/go-carbon/prom"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/prompb"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -470,6 +471,65 @@ func WriteSelectEncoding(ctx context.Context, dst io.Writer, series []SelectSeri
 		if _, err := w.Write([]byte{0x20, 1}); err != nil {
 			return err
 		}
+	}
+	return w.Flush()
+}
+
+// ValidateSelectChunkEncoding checks source chunk frame sizes before the
+// handler acknowledges the offer.
+func ValidateSelectChunkEncoding(ctx context.Context, rows []publicprom.SelectChunkSeries) error {
+	var row prompb.ChunkedSeries
+	for _, series := range rows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		row.Labels = prompb.FromLabels(series.Labels, row.Labels)
+		row.Chunks = series.Chunks
+		if row.Size() > MaxSelectFrame {
+			return ErrSelectFrameSize
+		}
+	}
+	return ctx.Err()
+}
+
+// WriteSelectChunkEncoding writes the v6 header, one ChunkedSeries protobuf
+// per frame, and the required end marker.
+func WriteSelectChunkEncoding(ctx context.Context, dst io.Writer, rows []publicprom.SelectChunkSeries) error {
+	w := bufio.NewWriterSize(dst, 64<<10)
+	if _, err := w.Write([]byte{0x08, publicprom.SelectSourceChunksVersion}); err != nil {
+		return err
+	}
+	var row prompb.ChunkedSeries
+	var frame []byte
+	for _, series := range rows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		row.Labels = prompb.FromLabels(series.Labels, row.Labels)
+		row.Chunks = series.Chunks
+		size := row.Size()
+		if cap(frame) < size {
+			frame = make([]byte, size)
+		}
+		frame = frame[:size]
+		if _, err := row.MarshalToSizedBuffer(frame); err != nil {
+			return err
+		}
+		var header [20]byte
+		field := protowire.AppendTag(header[:0], 2, protowire.BytesType)
+		field = protowire.AppendVarint(field, uint64(size))
+		if _, err := w.Write(field); err != nil {
+			return err
+		}
+		if _, err := w.Write(frame); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := w.Write([]byte{0x20, 1}); err != nil {
+		return err
 	}
 	return w.Flush()
 }

@@ -71,6 +71,10 @@ type promReadSource interface {
 	CardinalityLabels(context.Context, prom.SelectRequest, int64) ([]labels.Labels, error)
 }
 
+type promSourceChunkReader interface {
+	SelectSourceChunks(context.Context, prom.SelectRequest, promwire.QueryLimits, int64) ([]prom.SelectChunkSeries, int64, error)
+}
+
 func (listener *CarbonserverListener) promSource(tenant string) promReadSource {
 	if source, ok := listener.promHistory.CutoverReader(tenant, listener.promParts); ok {
 		// A native-only inventory version cannot validate a cutover read.
@@ -141,6 +145,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		local = nil
 	}
 	var series []prom.SelectSeries
+	var chunkSeries []prom.SelectChunkSeries
 	var rangeResult *prom.RangeResult
 	var aggregate *prom.AggregateResult
 	var join prom.SelectJoinStats
@@ -158,7 +163,8 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	limits := listener.promQueryLimits.ForTenant(req.Tenant)
 	source := listener.promSource(req.Tenant)
 	if isSelect {
-		xor := r.Header.Get(prom.SelectChunksHeader) == "xor"
+		chunkMode := r.Header.Get(prom.SelectChunksHeader)
+		xor := chunkMode == "xor"
 		pack := local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed"
 		parts, imported := source.(*prompart.Reader)
 		if imported {
@@ -171,7 +177,18 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		req.KeepSourceSeries = chunkMetadata && req.Mode == 0
 		demand := imported && !xor && !req.LabelsOnly && req.Mode == 0 && limits == (promwire.QueryLimits{})
 		joinHint := req.JoinPeer || len(req.JoinKeys) != 0
+		if chunkMode == prom.SelectSourceChunksMode && !req.LabelsOnly && req.Mode == 0 &&
+			aggregateMode == "" && req.Aggregate.Op == prom.AggregateNone && !joinHint {
+			if history, ok := source.(promSourceChunkReader); ok && listener.promHistory.HasTenant(req.Tenant) {
+				chunkSeries, chunkBytes, err = history.SelectSourceChunks(ctx, req, limits, maxChunkBytes)
+				if errors.Is(err, prompart.ErrSelectSourceChunksDeclined) {
+					err = nil
+				}
+			}
+		}
 		switch {
+		case chunkSeries != nil || err != nil:
+			// A successful offer or a query failure already supplied the result.
 		case maxChunkBytes > 0:
 			series, chunkBytes, err = source.SelectWithChunkBytes(ctx, req, limits, maxChunkBytes)
 		case !xor && listener.promRangeKey != nil && limits == (promwire.QueryLimits{}) &&
@@ -205,8 +222,12 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			series, err = selectPromSamples(ctx, source, req, limits, pack)
 		}
 		if err == nil {
-			histograms := local != nil || r.Header.Get(prom.SelectHistogramsHeader) == "1"
-			series, version, err = preparePromSelect(ctx, series, xor, histograms)
+			if chunkSeries != nil {
+				err = promwire.ValidateSelectChunkEncoding(ctx, chunkSeries)
+			} else {
+				histograms := local != nil || r.Header.Get(prom.SelectHistogramsHeader) == "1"
+				series, version, err = preparePromSelect(ctx, series, xor, histograms)
+			}
 		}
 	} else {
 		values, err = source.DiscoverLabels(ctx, req, limits)
@@ -242,6 +263,9 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		return
 	}
 	w.Header().Set("Content-Type", promwire.SelectContentType)
+	if chunkSeries != nil {
+		w.Header().Set(prom.SelectChunksHeader, prom.SelectSourceChunksMode)
+	}
 	if maxChunkBytes > 0 {
 		w.Header().Set(prom.SelectChunkBytesHeader, strconv.FormatInt(chunkBytes, 10))
 	}
@@ -291,7 +315,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		}
 	}
 	if local != nil {
-		local.response = &prom.SelectResponse{Series: series, Range: rangeResult, Aggregate: aggregate, Join: join}
+		local.response = &prom.SelectResponse{ChunkSeries: chunkSeries, Series: series, Range: rangeResult, Aggregate: aggregate, Join: join}
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -299,7 +323,12 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		if zstd {
 			w.Header().Add("Vary", "Accept-Encoding")
 		}
-		err = writePromSelectResponse(ctx, w, series, version, zstd)
+		err = writePromSelectResponse(ctx, w, zstd, func(dst io.Writer) error {
+			if chunkSeries != nil {
+				return promwire.WriteSelectChunkEncoding(ctx, dst, chunkSeries)
+			}
+			return promwire.WriteSelectEncoding(ctx, dst, series, version)
+		})
 	} else {
 		err = promwire.WriteLabelResponse(ctx, w, values)
 	}

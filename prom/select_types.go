@@ -107,6 +107,10 @@ type SelectSample struct {
 // SelectResponse owns its samples and holds immutable labels. The response is
 // valid after the request returns and after the reader closes.
 type SelectResponse struct {
+	// ChunkSeries is non-nil when the source chunk offer was accepted, even
+	// when there are no matches. An accepted response uses only ChunkSeries.
+	ChunkSeries []SelectChunkSeries
+
 	Series    []SelectSeries
 	Range     *RangeResult
 	Aggregate *AggregateResult
@@ -124,7 +128,8 @@ const (
 	SelectPath                     = "/prom/v1/select"
 	SelectCapabilitiesPath         = SelectPath + "/capabilities"
 	SelectChunkBytesHeader         = "X-Prom-Select-Chunk-Bytes" // positive request cap and response count
-	SelectChunksHeader             = "X-Prom-Select-Chunks"      // "xor" accepts v5 float chunks.
+	SelectChunksHeader             = "X-Prom-Select-Chunks"      // Offer "xor" or SelectSourceChunksMode.
+	SelectSourceChunksMode         = "source"                    // Echoed only when source chunks were selected.
 	SelectHistogramsHeader         = "X-Prom-Select-Histograms"  // "1" accepts v3 native histograms.
 	SelectAggregateHeader          = "X-Prom-Select-Aggregate"
 	SelectAggregateCountsHeader    = "X-Prom-Select-Aggregate-Counts"
