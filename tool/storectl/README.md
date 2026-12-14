@@ -2044,3 +2044,40 @@ to select the current generation. Retry the same apply after interruption.
 It resumes preparation or reports `"installed":false` if already published.
 Verify checks the staged evidence and committed file digests. Source
 retirement is a separate operation.
+
+## Retire a relocated source
+
+Retirement requires the original adoption proof and the donor store
+incarnation from its fence receipts. The operation covers a complete offline
+Graphite catalog or one immutable local Prometheus block. Prepare rechecks the
+current adoption, the donor fence and the copied inventory. Commit atomically
+detaches the archive. Purge unlinks the pinned files after existing readers
+close, and reports `"deferred":true` while a reader still holds the archive.
+
+Repeat this command with `--phase commit` and then `--phase purge`, keeping
+the same proof and source arguments. Use progress to inspect the donor journal.
+
+```sh
+storectl move retire --root ./destination --id move-001 \
+  --map ./placement.json --expect-digest "$digest" \
+  --namespace graphite --replica site-a \
+  --expect-intent "$intent_sha256" --next-map ./successor.json \
+  --activations ./activations.json --source-root ./donor --source store-a \
+  --phase prepare
+storectl move progress --source-root ./donor --id move-001
+```
+
+A Graphite donor can run `storectl native serve-readonly --retirable`.
+Requests admitted before detach finish using the pinned catalog. New requests
+receive the ordinary missing-metric response. Stop the listener to release
+its catalog lease. Local Prometheus readers keep the block open for their
+lifetime. Readers opened after detach omit that block.
+
+While all files remain intact, use `--phase rollback --rollback-map
+./handback.json --handback ./handback-activations.json` with the original
+retirement arguments. Supply a successor map and receipts that fence the
+destination and return the same durable coverage to the donor at the next
+epoch. A destination that has accepted additional writes needs a verified
+move back with that coverage. After rollback, use `storectl move placement
+--root ./destination` to read the effective map for routing and future moves.
+Repeat the same phase with the same arguments after interruption.

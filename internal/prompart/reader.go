@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/v2root"
 	"github.com/go-graphite/go-carbon/points"
 	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/oklog/ulid/v2"
@@ -39,9 +40,10 @@ type Reader struct {
 }
 
 type sealedBlock struct {
-	manifest    importedInventory
-	manifestPin v2part.Digest // Nonzero for an inventory verified from S3.
-	parts       []sealedPart
+	archiveLease *os.File // Pins local sparse fallbacks through a detach.
+	manifest     importedInventory
+	manifestPin  v2part.Digest // Nonzero for an inventory verified from S3.
+	parts        []sealedPart
 }
 
 type sealedPart struct {
@@ -165,14 +167,23 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 		}
 	}()
 	err = visitSealedInventories(ctx, dir, func(root *os.Root, m importedInventory) error {
-		b, err := openSealedBlock(ctx, root, m, reader.caches != nil, cache)
-		if err == nil {
-			reader.blocks = append(reader.blocks, b)
+		lease, err := v2root.ArchiveLease(root, false)
+		if err != nil {
+			return err
 		}
-		return err
+		b, err := openSealedBlock(ctx, root, m, reader.caches != nil, cache)
+		if err != nil {
+			return errors.Join(err, lease.Close())
+		}
+		b.archiveLease = lease
+		reader.blocks = append(reader.blocks, b)
+		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	if reader.blocks == nil {
+		reader.blocks = []sealedBlock{} // A retired import root can be empty and open.
 	}
 	reader.sortBlocks()
 	reader.versions.enabled = true
@@ -213,11 +224,19 @@ func visitSealedInventories(ctx context.Context, dir string, visit func(*os.Root
 		return fmt.Errorf("open committed inventories: %w", err)
 	}
 	defer imported.Close()
+	publication, err := v2root.ArchiveLease(imported, false)
+	if err != nil {
+		return err
+	}
+	defer publication.Close()
 	entries, err := fs.ReadDir(imported.FS(), ".")
 	if err != nil {
 		return err
 	}
 	if len(entries) == 0 {
+		if info, err := root.Lstat(v2root.RetirementDirectory); err == nil && info.IsDir() {
+			return nil
+		}
 		return errors.New("no committed Prometheus inventories")
 	}
 	for _, entry := range entries {
@@ -399,6 +418,9 @@ func (b sealedBlock) close() error {
 		if part.data != nil {
 			err = errors.Join(err, part.data.Close())
 		}
+	}
+	if b.archiveLease != nil {
+		err = errors.Join(err, b.archiveLease.Close())
 	}
 	return err
 }
