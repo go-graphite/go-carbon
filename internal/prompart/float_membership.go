@@ -383,7 +383,7 @@ type ownerMembershipSamples struct {
 
 func (r *ownerMembershipSamples) collect(ctx context.Context, series *ownerMembershipWork, row ownerMembershipRow, scan sourceWindow, sameRange bool) error {
 	window := r.plan.window
-	if !sameRange && len(row.late) == 0 && !window.overlaps(row.run.MinMS, row.run.MaxMS) {
+	if !r.plan.sourceChunks && !sameRange && len(row.late) == 0 && !window.overlaps(row.run.MinMS, row.run.MaxMS) {
 		return nil
 	}
 	readWindow := scan
@@ -395,10 +395,12 @@ func (r *ownerMembershipSamples) collect(ctx context.Context, series *ownerMembe
 	if err != nil {
 		return err
 	}
-	at := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= window.start })
-	if at != len(points) && points[at].Timestamp <= window.end {
-		series.found = true
-		return nil
+	if !r.plan.sourceChunks {
+		at := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= window.start })
+		if at != len(points) && points[at].Timestamp <= window.end {
+			series.found = true
+			return nil
+		}
 	}
 	for _, t := range row.late {
 		at := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= t })
@@ -407,7 +409,7 @@ func (r *ownerMembershipSamples) collect(ctx context.Context, series *ownerMembe
 		}
 		series.late = append(series.late, points[at])
 	}
-	if sameRange {
+	if sameRange || r.plan.sourceChunks {
 		for _, point := range scan.samples(points) {
 			if !slices.Contains(row.late, point.Timestamp) {
 				series.inOrder = append(series.inOrder, point)

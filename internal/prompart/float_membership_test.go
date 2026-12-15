@@ -2,14 +2,11 @@ package prompart
 
 import (
 	"encoding/json"
-
 	"fmt"
 	"os"
-
 	"path/filepath"
 	"reflect"
 	"slices"
-
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
@@ -189,4 +186,32 @@ func TestOwnerMembershipBoundsMatchLegacy(t *testing.T) {
 			}
 		}
 	}
+	for _, tc := range []struct {
+		metric string
+		window sourceWindow
+		want   []ownerChunkBounds
+	}{
+		{"split", sourceWindow{2000, 2001}, []ownerChunkBounds{{1000, 3000}}},
+		{"aligned", sourceWindow{ownerChunkRange - 1, ownerChunkRange + 1}, nil},
+		{"late", sourceWindow{ownerChunkRange - 1, ownerChunkRange + 1}, []ownerChunkBounds{{ownerChunkRange - 20, ownerChunkRange + 20}}},
+	} {
+		req := prom.SelectRequest{Tenant: tenant, Start: tc.window.start, End: tc.window.end,
+			Matchers: []prom.Matcher{{Name: "__name__", Type: "=", Value: tc.metric}}}
+		for i, reader := range []*Reader{live, sealed, restarted, legacy} {
+			selected, _, err := reader.SelectSourceChunks(ctx, req, prom.QueryLimits{}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []ownerChunkBounds
+			for _, row := range selected {
+				for _, chunk := range row.Chunks {
+					got = append(got, ownerChunkBounds{chunk.MinTimeMs, chunk.MaxTimeMs})
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("stage %d, metric %s: source chunks %v, want %v", i, tc.metric, got, tc.want)
+			}
+		}
+	}
+
 }

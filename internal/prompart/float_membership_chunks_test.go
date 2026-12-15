@@ -9,6 +9,7 @@ import (
 	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
 func TestOwnerMembershipXORByteCeiling(t *testing.T) {
@@ -57,9 +58,12 @@ func TestOwnerMembershipXORByteCeiling(t *testing.T) {
 func TestOwnerMembershipHistogramChunkTransitions(t *testing.T) {
 	integer := &histogramwire.Histogram{Int: &histogram.Histogram{Count: 1, ZeroCount: 1}}
 	floating := &histogramwire.Histogram{Float: &histogram.FloatHistogram{Count: 1.5, ZeroCount: 1.5}}
+	integerReset := &histogramwire.Histogram{Int: &histogram.Histogram{}}
+	floatingReset := &histogramwire.Histogram{Float: &histogram.FloatHistogram{}}
 	for _, encodings := range [][]*histogramwire.Histogram{
 		{integer, floating, nil, integer},
 		{floating, integer, nil, floating},
+		{integer, integerReset, floating, floatingReset},
 	} {
 		var rows []sample
 		var want []ownerChunkBounds
@@ -69,8 +73,17 @@ func TestOwnerMembershipHistogramChunkTransitions(t *testing.T) {
 			want = append(want, ownerChunkBounds{first, first + 100})
 		}
 		var got []ownerChunkBounds
-		_, err := visitOwnerInOrderChunks(t.Context(), rows, func(first, last int64) bool {
+		_, err := visitOwnerInOrderChunks(t.Context(), rows, func(meta chunks.Meta) bool {
+			first, last := meta.MinTime, meta.MaxTime
 			got = append(got, ownerChunkBounds{first, last})
+			it := meta.Chunk.Iterator(nil)
+			var timestamps []int64
+			for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
+				timestamps = append(timestamps, it.AtT())
+			}
+			if !slices.Equal(timestamps, []int64{first, last}) || it.Err() != nil {
+				t.Errorf("chunk with bounds [%d, %d] contains timestamps %v, err=%v", first, last, timestamps, it.Err())
+			}
 			return false
 		})
 		if err != nil || !slices.Equal(got, want) {

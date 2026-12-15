@@ -5,25 +5,29 @@ import (
 	"math"
 
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
 const ownerChunkSamples = 120
 
 func ownerInOrderOverlaps(ctx context.Context, samples []sample, window sourceWindow) (bool, error) {
-	return visitOwnerInOrderChunks(ctx, samples, func(first, last int64) bool {
-		return window.overlaps(first, last)
+	return visitOwnerInOrderChunks(ctx, samples, func(meta chunks.Meta) bool {
+		return window.overlaps(meta.MinTime, meta.MaxTime)
 	})
 }
 
 // Apply the Apache-2.0 Prometheus TSDB head cut rules using the same chunk
-// appenders as TSDB. Each call processes one aligned range.
-func visitOwnerInOrderChunks(ctx context.Context, samples []sample, visit func(first, last int64) bool) (bool, error) {
+// appenders as TSDB. The visitor runs before any later sample is appended.
+func visitOwnerInOrderChunks(ctx context.Context, samples []sample, visit func(chunks.Meta) bool) (bool, error) {
 	var (
 		current            chunkenc.Chunk
 		app                chunkenc.Appender
 		first, last, limit int64
 		predicted          bool
 	)
+	flush := func() bool {
+		return current != nil && visit(chunks.Meta{MinTime: first, MaxTime: last, Chunk: current})
+	}
 	for i, point := range samples {
 		if i%256 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -60,7 +64,7 @@ func visitOwnerInOrderChunks(ctx context.Context, samples []sample, visit func(f
 		}
 		var previous chunkenc.Appender
 		if cut {
-			if current != nil && visit(first, last) {
+			if flush() {
 				return true, nil
 			}
 			previous = app
@@ -91,18 +95,18 @@ func visitOwnerInOrderChunks(ctx context.Context, samples []sample, visit func(f
 				return false, err
 			}
 			if replacement != nil {
-				current = replacement
 				if !recoded {
-					if !cut && visit(first, last) {
+					if !cut && flush() {
 						return true, nil
 					}
 					first, limit, predicted = t, ownerChunkLimit(t), false
 				}
+				current = replacement
 			}
 		}
 		last = t
 	}
-	return current != nil && visit(first, last), nil
+	return flush(), nil
 }
 
 func ownerChunkLimit(t int64) int64 {

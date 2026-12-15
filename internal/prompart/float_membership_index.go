@@ -8,12 +8,12 @@ import (
 	"io"
 	"maps"
 	"math"
-
 	"os"
 	"slices"
 	"sort"
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
+	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
 const ownerMembershipFile = "membership.bin"
@@ -82,7 +82,8 @@ func (m *ownerMembershipIndex) add(ctx context.Context, ordinal int, row run, sa
 	for len(samples) != 0 {
 		start := ownerChunkRangeStart(samples[0].Timestamp)
 		n := sort.Search(len(samples), func(i int) bool { return ownerChunkRangeStart(samples[i].Timestamp) > start })
-		_, err := visitOwnerInOrderChunks(ctx, samples[:n], func(first, last int64) bool {
+		_, err := visitOwnerInOrderChunks(ctx, samples[:n], func(meta chunks.Meta) bool {
+			first, last := meta.MinTime, meta.MaxTime
 			bounds = append(bounds, ownerChunkBounds{first, last})
 			return false
 		})

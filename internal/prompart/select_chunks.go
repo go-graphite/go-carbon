@@ -36,6 +36,13 @@ func (r *Reader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest,
 	plan.sourceChunks = true
 	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
 	rows := newSelectChunkRows()
+	var writable []sealedBlock
+	if r.floatOwner {
+		blocks, writable = blocks[:r.floatArchived], blocks[r.floatArchived:]
+		if len(writable) != 0 && limits.MaxFetchedSeries > 0 {
+			accounting.series = make(map[string]struct{})
+		}
+	}
 	err = r.visitPinnedSelect(ctx, req, blocks, plan, &accounting, func(sets []storage.SeriesSet, _ selectPlan, _ *publicprom.ReadWindows) error {
 		for _, set := range sets {
 			for set.Next() {
@@ -54,6 +61,9 @@ func (r *Reader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest,
 	if err != nil {
 		return nil, 0, err
 	}
+	if err := r.selectOwnerSourceChunks(ctx, writable, plan, &accounting, &rows); err != nil {
+		return nil, 0, err
+	}
 	return rows.sorted(), accounting.chunkBytes, ctx.Err()
 }
 
@@ -65,6 +75,15 @@ type selectChunkRow struct {
 }
 
 func appendSelectChunkRow(rows []storage.Series, key labels.Labels, source []sourceChunk, window sourceWindow, accounting *queryAccounting) ([]storage.Series, error) {
+	result, err := collectSelectChunks(source, window, accounting)
+	if err != nil {
+		return nil, err
+	}
+	row := &selectChunkRow{SeriesEntry: storage.SeriesEntry{Lset: key}, chunks: result}
+	return append(rows, row), nil
+}
+
+func collectSelectChunks(source []sourceChunk, window sourceWindow, accounting *queryAccounting) ([]prompb.Chunk, error) {
 	result := make([]prompb.Chunk, 0, len(source))
 	var it chunkenc.Iterator
 	for _, chunk := range source {
@@ -73,8 +92,7 @@ func appendSelectChunkRow(rows []storage.Series, key labels.Labels, source []sou
 		}
 		result = append(result, ownedSelectChunk(chunk.Meta))
 	}
-	row := &selectChunkRow{SeriesEntry: storage.SeriesEntry{Lset: key}, chunks: result}
-	return append(rows, row), nil
+	return result, nil
 }
 
 func accountSelectChunk(meta chunks.Meta, window sourceWindow, accounting *queryAccounting, it *chunkenc.Iterator) error {
