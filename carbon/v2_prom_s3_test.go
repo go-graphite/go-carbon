@@ -1,6 +1,7 @@
 package carbon
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,6 +93,76 @@ sample = "` + strings.Repeat("12", 32) + `"
 			app.Config = cfg
 			if err := app.startV2PromReadOnly(); err == nil || !strings.Contains(err.Error(), "AWS_ACCESS_KEY_ID") || app.Carbonserver != nil {
 				t.Fatalf("missing credentials reached listener startup: %v", err)
+			}
+		})
+	}
+}
+
+func TestPromWritableS3PublicationConfig(t *testing.T) {
+	const read = `
+[v2.prom-parts-s3]
+bucket = "blocks"
+region = "us-east-1"
+endpoint = "http://127.0.0.1:1"
+block-uploads-prefix = "owner-a"
+concurrent-puts = 2
+`
+	root := t.TempDir()
+	settings := fmt.Sprintf(`
+[whisper]
+enabled = false
+[tcp]
+enabled = false
+[udp]
+enabled = false
+[pickle]
+enabled = false
+[grpc]
+enabled = false
+[carbonlink]
+enabled = false
+[carbonserver]
+enabled = true
+[v2]
+enabled = true
+mode = "v2-only"
+path = %q
+prom-block-upload = true
+[v2.prometheus]
+listen = "127.0.0.1:0"
+`, filepath.Join(root, "owner"))
+	conf := filepath.Join(root, "carbon.conf")
+	for _, tc := range []struct{ name, config, wantError string }{
+		{"enabled", settings + read, ""},
+		{"missing S3", settings, "requires v2.prom-parts-s3"},
+		{"disabled with S3", strings.Replace(settings, "prom-block-upload = true", "prom-block-upload = false", 1) + read, "requires v2.prom-block-upload"},
+		{"invalid prefix", settings + strings.Replace(read, "owner-a", "other/owner", 1), "block-uploads-prefix"},
+		{"invalid slots", settings + strings.Replace(read, "concurrent-puts = 2", "concurrent-puts = 17", 1), "concurrent-puts"},
+		{"read-only refresh option", settings + read + "refresh-interval = '1s'\n", "without a refresh interval"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(conf, []byte(tc.config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := ReadConfig(conf)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("config error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AWS_ACCESS_KEY_ID", "")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+			app := New("")
+			app.Config = cfg
+			if err := app.startV2PromWritable(); err == nil || !strings.Contains(err.Error(), "AWS_ACCESS_KEY_ID") {
+				t.Fatalf("unexpected owner startup without explicit credentials: %v", err)
+			}
+			if _, err := os.Stat(cfg.V2.Path); !os.IsNotExist(err) {
+				t.Fatalf("owner root touched without credentials: %v", err)
 			}
 		})
 	}

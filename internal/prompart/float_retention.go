@@ -42,6 +42,9 @@ func (r *Reader) PlanFloatExpiry(now time.Time, retention func(string) time.Dura
 	result := make(map[FloatGeneration][]FloatExpiry)
 	cutoffs := make(map[string]time.Time)
 	for _, block := range r.blocks[:r.floatSealed] {
+		if block.uploaded {
+			continue // Backfills have independent inventories and lifetimes.
+		}
 		d := &block.parts[0].desc
 		cutoff, ok := cutoffs[d.Tenant]
 		if !ok {

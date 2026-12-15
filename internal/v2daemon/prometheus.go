@@ -38,6 +38,7 @@ type PrometheusConfig struct {
 	JournalS3        *prompart.IntakeJournalConfig
 	RulerGenerations bool
 	rulerNow         func() time.Time
+	BlockS3          *prompart.S3BlockUploadConfig
 	RetireJournal    bool
 	Cutover          map[string]int64 // Lower inclusive write bound for mounted tenants.
 	Limits           *prom.WriteLimitPolicy
@@ -79,26 +80,27 @@ type promSealResult struct {
 // PrometheusStore owns the local remote-write journal and native parts. Its
 // commit loop serializes admission, request offsets and head publication.
 type PrometheusStore struct {
-	reader         *prompart.Reader
-	uploads        *prompart.UploadedBlocks
-	indexed        bool
-	root           *os.File
-	id             v2part.PartID
-	journal        string
-	parts          string
-	checkpoints    string
-	archive        promArchive
-	retention      promRetention
-	cutover        map[string]int64
-	encoder        promJournalEncoder
-	writer         inputlog.RequestGroupWriter
-	journalLease   *prompart.IntakeJournalLease
-	archivePending *promJournalCommit
-	writes         chan promWrite
-	stop           chan struct{}
-	done           chan struct{}
-	closed         sync.Once
-	err            error
+	reader           *prompart.Reader
+	uploads          *prompart.UploadedBlocks
+	blockPublication *promBlockPublication
+	indexed          bool
+	root             *os.File
+	id               v2part.PartID
+	journal          string
+	parts            string
+	checkpoints      string
+	archive          promArchive
+	retention        promRetention
+	cutover          map[string]int64
+	encoder          promJournalEncoder
+	writer           inputlog.RequestGroupWriter
+	journalLease     *prompart.IntakeJournalLease
+	archivePending   *promJournalCommit
+	writes           chan promWrite
+	stop             chan struct{}
+	done             chan struct{}
+	closed           sync.Once
+	err              error
 
 	rulerEnabled     bool
 	rulerNow         func() time.Time
@@ -146,6 +148,11 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	}
 	if cfg.JournalS3 != nil {
 		if err := cfg.JournalS3.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.BlockS3 != nil {
+		if err := cfg.BlockS3.Validate(cfg.Reader); err != nil {
 			return nil, err
 		}
 	}
@@ -237,6 +244,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err := p.openJournalArchive(ctx, cfg.JournalS3); err != nil {
 		return nil, err
 	}
+	if err := p.openBlockPublication(cfg); err != nil {
+		return nil, err
+	}
 	if err := p.recover(ctx); err != nil {
 		return nil, err
 	}
@@ -249,6 +259,11 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	p.uploads, err = prompart.OpenUploadedBlocks(ctx, cfg.Path, p.reader, p.indexed)
 	if err != nil {
 		return nil, err
+	}
+	if p.blockPublication != nil {
+		if err := p.uploads.EnableS3(ctx, p.blockPublication.publisher); err != nil {
+			return nil, fmt.Errorf("open Prometheus block publications: %w", err)
+		}
 	}
 	if p.journalLease != nil {
 		if err := p.journalLease.Check(ctx); err != nil {
@@ -273,6 +288,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	for tenant := range p.heads {
 		p.rates[tenant] = promTenantIngestionRates{}
 	}
+	p.startBlockPublication()
 	go p.run()
 	return p, nil
 }
@@ -362,7 +378,7 @@ func (p *PrometheusStore) ConfigureWriteLimits(defaults prom.WriteLimits, path s
 
 func (p *PrometheusStore) Reader() *prompart.Reader { return p.reader }
 
-// UploadedBlocks exposes the owner's local backfill publication sink.
+// UploadedBlocks exposes the owner's backfill publication sink.
 func (p *PrometheusStore) UploadedBlocks() *prompart.UploadedBlocks { return p.uploads }
 
 func (p *PrometheusStore) AppendPrometheus(ctx context.Context, tenant string, batch []prom.WriteSeries) (error, error) {
@@ -737,6 +753,9 @@ func (p *PrometheusStore) startSeal() {
 			}
 		}
 		done <- result
+		if result.err == nil && p.blockPublication != nil {
+			p.blockPublication.noteSeal(last)
+		}
 	}(p.sealing)
 }
 
@@ -774,6 +793,7 @@ func (p *PrometheusStore) Close() error {
 	p.closed.Do(func() {
 		close(p.stop)
 		<-p.done
+		p.err = errors.Join(p.err, p.closeBlockPublication())
 		p.encoder.zstd.Close()
 		if p.journalLease != nil {
 			p.err = errors.Join(p.err, p.journalLease.Close())

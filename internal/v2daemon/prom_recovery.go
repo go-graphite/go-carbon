@@ -46,6 +46,9 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	if err := p.recoverArchives(ctx, generations); err != nil {
 		return err
 	}
+	if err := p.verifyArchivedPublications(ctx); err != nil {
+		return err
+	}
 	p.retired, err = p.readJournalRetirement()
 	if err != nil {
 		return err

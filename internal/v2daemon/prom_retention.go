@@ -88,6 +88,11 @@ func (p *PrometheusStore) expirePrometheus(ctx context.Context, now time.Time, l
 			result.err = err
 			break
 		}
+		// The native seal is the publisher's outbox. Archive generations
+		// already passed this check before local compaction.
+		if p.blockPublication != nil && !gen.Archive && gen.Last > p.blockPublication.through.Load() {
+			continue
+		}
 		dir, indexes := p.expiryPaths(gen)
 		parts := pending[gen]
 		expired, uncertain, err := prompart.CommitFloatExpiry(dir, p.id, gen, parts, p.retention.stage)

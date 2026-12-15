@@ -65,9 +65,19 @@ func validateV2PromWritable(cfg *Config) error {
 	if p.ActivityTimeout != nil && p.ActivityTimeout.Value() <= 0 {
 		return errors.New("active-series-idle-timeout must be positive")
 	}
-	if v.PromReadOnly || v.PromPartsPath != "" || v.PromPartsS3 != nil ||
+	if v.PromReadOnly || v.PromPartsPath != "" ||
 		v.GraphiteRead || v.MirrorWrites == "shadow" {
 		return errors.New("writable Prometheus requires a dedicated native owner")
+	}
+	if v.PromBlockUpload {
+		if v.PromPartsS3 == nil || v.PromPartsS3.RefreshInterval != nil {
+			return errors.New("v2.prom-block-upload requires v2.prom-parts-s3 without a refresh interval")
+		}
+		if err := v.PromPartsS3.uploadConfig().Validate(v.promReaderOptions()); err != nil {
+			return fmt.Errorf("v2.prom-parts-s3: %w", err)
+		}
+	} else if v.PromPartsS3 != nil {
+		return errors.New("writable v2.prom-parts-s3 requires v2.prom-block-upload")
 	}
 	if p.ArchiveInterval != nil && p.ArchiveInterval.Value() <= 0 ||
 		p.ArchiveMinAge != nil && (p.ArchiveInterval == nil || p.ArchiveMinAge.Value() < 0) {
@@ -133,6 +143,13 @@ func (app *App) startV2PromWritable() error {
 	cfg.RetireJournal = options.RetireJournal
 	cfg.RulerGenerations = options.RulerGenerations != nil
 	cfg.JournalS3 = v.PromJournalS3.journalConfig()
+	if v.PromBlockUpload {
+		upload := v.PromPartsS3.uploadConfig()
+		if err := setPromPartsS3Credentials(&upload.Read); err != nil {
+			return err
+		}
+		cfg.BlockS3 = &upload
+	}
 	if options.ArchiveInterval != nil {
 		cfg.Archive = &v2daemon.PrometheusArchivePolicy{Interval: options.ArchiveInterval.Value(), MinAge: 2 * time.Hour}
 		if options.ArchiveMinAge != nil {
