@@ -64,7 +64,7 @@ func (c *syncCommand) restoreConfig(flags *flag.FlagSet, resume string) error {
 		// names or windows are copied: receipts are exact name sets and ranges.
 		case "max-batch-bytes", "max-batch-names":
 			overrides[name] = flags.Lookup(name).Value.String()
-		case "no-release-proofs", "target-health", "target-health-high", "target-health-low", "max-rounds", "rescan-all", "timeout", "streams", "copy-engine", "rate", "cache-threshold", "ready", "carbonapi-url", "period", "gap-ledger-complete", "ready-block", "gapfill-window", "source", "from", "to", "ring", "window", "names":
+		case "no-release-proofs", "fill-path", "fill-ingest", "target-health", "target-health-high", "target-health-low", "max-rounds", "rescan-all", "timeout", "streams", "copy-engine", "rate", "cache-threshold", "ready", "carbonapi-url", "period", "gap-ledger-complete", "ready-block", "gapfill-window", "source", "from", "to", "ring", "window", "names":
 			overrides[name] = flags.Lookup(name).Value.String()
 		default:
 			// A service can add --resume to its original ExecStart. A repeated
