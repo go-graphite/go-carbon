@@ -20,9 +20,12 @@ import (
 
 type promWriteConfig struct {
 	promreceiver.Options
-	OutOfOrderWindow *Duration `toml:"out-of-order-time-window,omitempty"`
-	ArchiveInterval  *Duration `toml:"archive-interval,omitempty"`
-	ArchiveMinAge    *Duration `toml:"archive-min-age,omitempty"`
+	Limits           prom.WriteLimits `toml:"limits,omitempty"`
+	OverridesFile    string           `toml:"overrides-file,omitempty"`
+	ActivityTimeout  *Duration        `toml:"active-series-idle-timeout,omitempty"`
+	OutOfOrderWindow *Duration        `toml:"out-of-order-time-window,omitempty"`
+	ArchiveInterval  *Duration        `toml:"archive-interval,omitempty"`
+	ArchiveMinAge    *Duration        `toml:"archive-min-age,omitempty"`
 }
 
 // PrometheusWritable reports whether this daemon owns the remote-write intake and store.
@@ -42,6 +45,12 @@ func validateV2PromWritable(cfg *Config) error {
 	if v.SealInterval != nil && v.SealInterval.Value() <= 0 || v.SealMaxRows < 0 ||
 		p.OutOfOrderWindow != nil && p.OutOfOrderWindow.Value() < 0 {
 		return errors.New("invalid writable Prometheus seal or out-of-order setting")
+	}
+	if err := p.Limits.Validate(); err != nil {
+		return err
+	}
+	if p.ActivityTimeout != nil && p.ActivityTimeout.Value() <= 0 {
+		return errors.New("active-series-idle-timeout must be positive")
 	}
 	if v.PromReadOnly || v.PromPartsPath != "" || v.PromPartsS3 != nil ||
 		v.GraphiteRead || v.MirrorWrites == "shadow" {
@@ -99,6 +108,14 @@ func (app *App) startV2PromWritable() error {
 	if options.OutOfOrderWindow != nil {
 		cfg.OutOfOrderWindow = options.OutOfOrderWindow.Value()
 	}
+	var err error
+	cfg.Limits, err = prom.NewWriteLimitPolicy(options.Limits, options.OverridesFile)
+	if err != nil {
+		return fmt.Errorf("v2.prometheus write limits: %w", err)
+	}
+	if options.ActivityTimeout != nil {
+		cfg.ActivityTimeout = options.ActivityTimeout.Value()
+	}
 	cfg.MaxExemplars = options.MaxExemplars
 	if options.ArchiveInterval != nil {
 		cfg.Archive = &v2daemon.PrometheusArchivePolicy{Interval: options.ArchiveInterval.Value(), MinAge: 2 * time.Hour}
@@ -125,8 +142,23 @@ func (app *App) startV2PromWritable() error {
 	if err := app.startPromCarbonserver(owner.Reader(), history, policy); err != nil {
 		return err
 	}
-	app.promWriteReceiver, err = promreceiver.New(options.Options, owner)
+	receiverOptions := options.Options
+	receiverOptions.Limits = cfg.Limits
+	app.promWriteReceiver, err = promreceiver.New(receiverOptions, owner)
 	return err
+}
+
+// Only tenant write limits are mutable on a running writable owner.
+func (app *App) reloadV2PromWriteLimits() error {
+	cfg, err := loadConfig(app.ConfigFilename)
+	if err != nil {
+		return err
+	}
+	if app.promWriteOwner == nil || !cfg.PrometheusWritable() {
+		return errors.New("writable Prometheus configuration requires a restart")
+	}
+	options := cfg.V2.Prometheus
+	return app.promWriteOwner.ConfigureWriteLimits(options.Limits, options.OverridesFile)
 }
 
 func (app *App) stopV2PromWritable() {

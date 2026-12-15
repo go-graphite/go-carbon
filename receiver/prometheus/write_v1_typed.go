@@ -15,9 +15,17 @@ func decodeTypedWriteV1(body []byte, collector *writeSeriesCollector, aux *publi
 		return err
 	}
 	for unknown := req.XXX_unrecognized; len(unknown) != 0; {
-		num, _, n := protowire.ConsumeField(unknown)
+		num, typ, n := protowire.ConsumeField(unknown)
 		if n < 0 {
 			return protowire.ParseError(n)
+		}
+		if num == 2 {
+			if typ != protowire.VarintType {
+				return wrongWriteWireType(typ, "Source")
+			}
+			_, _, tagLength := protowire.ConsumeTag(unknown)
+			source, _ := protowire.ConsumeVarint(unknown[tagLength:n])
+			collector.rule = source == 1
 		}
 		if num == 4 || num == 5 {
 			return unexpectedRW2Field(num)
@@ -25,7 +33,7 @@ func decodeTypedWriteV1(body []byte, collector *writeSeriesCollector, aux *publi
 		unknown = unknown[n:]
 	}
 	for _, m := range req.Metadata {
-		appendMetadata(aux, publicprom.MetricMetadata{
+		collector.appendMetadata(aux, publicprom.MetricMetadata{
 			Type: int32(m.Type), MetricFamilyName: m.MetricFamilyName, Help: m.Help, Unit: m.Unit,
 		})
 	}

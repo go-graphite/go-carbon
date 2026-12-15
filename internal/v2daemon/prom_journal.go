@@ -21,7 +21,9 @@ const (
 	promJournalFloat     byte = 1
 	promJournalTyped     byte = 2
 	promJournalAuxiliary byte = 3
-	promJournalChunkRows      = math.MaxUint16
+	// This private auxiliary field is skipped by older journal readers.
+	promJournalHead      protowire.Number = 1000
+	promJournalChunkRows                  = math.MaxUint16
 )
 
 type promJournalEncoder struct {
@@ -61,8 +63,12 @@ func (enc *promJournalEncoder) encode(req promRequest) ([]byte, error) {
 			raw = protowire.AppendBytes(raw, chunk.Bytes())
 		}
 	}
-	if !req.aux.Empty() {
+	if !req.aux.Empty() || len(req.head) != 0 {
 		raw = protowire.AppendVarint(append(raw, promJournalAuxiliary), uint64(req.arrival))
+		if len(req.head) != 0 {
+			raw = protowire.AppendTag(raw, promJournalHead, protowire.BytesType)
+			raw = protowire.AppendBytes(raw, req.head)
+		}
 		raw = publicprom.AppendAuxiliary(raw, req.aux)
 	}
 	enc.raw = raw
@@ -78,7 +84,7 @@ type promJournalReplay struct {
 	iter   chunkenc.Iterator
 }
 
-func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, prom.WriteSeries, points.Point, *histogramwire.Histogram), aux func(string, publicprom.AuxiliaryBatch, int64)) error {
+func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, prom.WriteSeries, points.Point, *histogramwire.Histogram), aux func(string, publicprom.AuxiliaryBatch, int64), head func(string, []byte) error) error {
 	tenant, n := protowire.ConsumeString(raw)
 	if n < 0 || tenant == "" || !utf8.ValidString(tenant) {
 		return errors.New("invalid Prometheus input tenant")
@@ -94,11 +100,27 @@ func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, 
 			if n < 0 {
 				return protowire.ParseError(n)
 			}
-			batch, err := publicprom.DecodeAuxiliary(raw[1+n:])
+			raw = raw[1+n:]
+			if num, typ, size := protowire.ConsumeTag(raw); num == promJournalHead {
+				if size < 0 || typ != protowire.BytesType {
+					return errPromHeadJournal
+				}
+				data, length := protowire.ConsumeBytes(raw[size:])
+				if length < 0 {
+					return protowire.ParseError(length)
+				}
+				if err := head(tenant, data); err != nil {
+					return err
+				}
+				raw = raw[size+length:]
+			}
+			batch, err := publicprom.DecodeAuxiliary(raw)
 			if err != nil {
 				return err
 			}
-			aux(tenant, batch, int64(arrival))
+			if !batch.Empty() {
+				aux(tenant, batch, int64(arrival))
+			}
 			return nil
 		}
 		name, n := protowire.ConsumeString(raw[1:])

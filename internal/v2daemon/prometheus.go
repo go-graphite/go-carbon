@@ -36,13 +36,20 @@ type PrometheusConfig struct {
 	MaxExemplars     int
 	Archive          *PrometheusArchivePolicy
 	Cutover          map[string]int64 // Lower inclusive write bound for mounted tenants.
+	Limits           *prom.WriteLimitPolicy
+	ActivityTimeout  time.Duration
 }
 
 type promRequest struct {
-	tenant  string
-	batch   []prom.WriteSeries
-	aux     publicprom.AuxiliaryBatch
-	arrival int64
+	tenant   string
+	batch    []prom.WriteSeries
+	aux      publicprom.AuxiliaryBatch
+	arrival  int64
+	now      time.Time
+	ingested int
+	rule     bool
+	otlp     bool
+	head     []byte
 }
 
 type promWrite struct {
@@ -86,6 +93,18 @@ type PrometheusStore struct {
 	auxMu            sync.RWMutex
 	aux              promAuxiliary
 	tenantMax        map[string]int64
+	heads            map[string]*promHeadCensus
+	limits           *prom.WriteLimitPolicy
+	limitSnapshot    *prom.WriteLimitSnapshot
+	seriesLimits     map[string]*promSeriesLimitIndex
+	rateBuckets      map[string]prom.WriteBucket
+	ingesterID       string
+	activityTimeout  time.Duration
+	rates            map[string]promIngestionRate
+	ruleRates        map[string]promIngestionRate
+	rateStart        time.Time
+	accountingMu     sync.RWMutex // Admission and publication share a committed view.
+	accountingFailed bool
 	delta            promCheckpointDelta
 	checkpointChain  v2part.Digest
 	window           time.Duration
@@ -100,7 +119,7 @@ type PrometheusStore struct {
 // OpenPrometheusStore replays the journal under the exclusive native root
 // lock before the caller can start its listener.
 func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *PrometheusStore, err error) {
-	if !filepath.IsAbs(cfg.Path) || cfg.OutOfOrderWindow < 0 || cfg.SealInterval < 0 || cfg.SealMaxRows < 0 || cfg.MaxExemplars < 0 {
+	if !filepath.IsAbs(cfg.Path) || cfg.OutOfOrderWindow < 0 || cfg.SealInterval < 0 || cfg.SealMaxRows < 0 || cfg.MaxExemplars < 0 || cfg.ActivityTimeout < 0 {
 		return nil, errors.New("invalid writable Prometheus owner configuration")
 	}
 	if cfg.Archive != nil && (cfg.Archive.Interval <= 0 || cfg.Archive.MinAge < 0) || len(cfg.Cutover) != 0 && cfg.Archive == nil {
@@ -122,10 +141,12 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		checkpoints: filepath.Join(cfg.Path, "prometheus", "checkpoints"),
 		archive:     promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
 		cutover:     maps.Clone(cfg.Cutover),
-		latest:      promLatest{tokens: make(map[string]uint64), points: make(map[string]points.Point)},
+		latest:      promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
 		tenantMax:   make(map[string]int64),
-		aux:         promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: cfg.MaxExemplars},
-		window:      cfg.OutOfOrderWindow, interval: cfg.SealInterval, maxRows: cfg.SealMaxRows,
+		heads:       make(map[string]*promHeadCensus),
+		limits:      cfg.Limits, activityTimeout: cfg.ActivityTimeout, rates: make(map[string]promIngestionRate),
+		aux:    promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: cfg.MaxExemplars},
+		window: cfg.OutOfOrderWindow, interval: cfg.SealInterval, maxRows: cfg.SealMaxRows,
 		writes: make(chan promWrite), stop: make(chan struct{}), done: make(chan struct{}),
 	}
 	defer func() {
@@ -144,6 +165,10 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			}
 			return nil, err
 		}
+	}
+	p.ingesterID, _ = os.Hostname()
+	if p.activityTimeout == 0 {
+		p.activityTimeout = defaultPromActivityTimeout
 	}
 	if p.interval == 0 {
 		p.interval = 10 * time.Second
@@ -182,11 +207,20 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err := p.recover(ctx); err != nil {
 		return nil, err
 	}
+	// Mimir rebuilds quota-managed metadata from subsequent writes.
+	for tenant, auxiliary := range p.aux.tenants {
+		limits := p.limits.Snapshot().ForTenant(tenant)
+		if limits != nil && (limits.MaxMetadataPerUser > 0 || limits.MaxMetadataPerMetric > 0 || limits.MaxMetadataLength != nil) {
+			auxiliary.metadata = nil
+			auxiliary.bytes = 0
+		}
+	}
 	for tenant, cutover := range p.cutover {
 		if p.reader.HasSamplesBefore(tenant, cutover) {
 			return nil, fmt.Errorf("Prometheus cutover %d masks acknowledged samples for tenant %q", cutover, tenant)
 		}
 	}
+	p.rateStart = time.Now()
 	go p.run()
 	return p, nil
 }
@@ -266,14 +300,28 @@ func promSequenceEntries(dir, prefix string, isDir bool, visit func(string, uint
 	return syncPrometheusDir(dir)
 }
 
+func (p *PrometheusStore) ConfigureWriteLimits(defaults prom.WriteLimits, path string) error {
+	return p.limits.Configure(defaults, path)
+}
+
 func (p *PrometheusStore) Reader() *prompart.Reader { return p.reader }
 
 func (p *PrometheusStore) AppendPrometheus(ctx context.Context, tenant string, batch []prom.WriteSeries) (error, error) {
-	return p.enqueue(ctx, promRequest{tenant: tenant, batch: batch})
+	return p.AppendPrometheusTyped(ctx, tenant, batch, publicprom.AuxiliaryBatch{}, time.Now())
 }
 
 func (p *PrometheusStore) AppendPrometheusTyped(ctx context.Context, tenant string, batch []prom.WriteSeries, aux publicprom.AuxiliaryBatch, arrival time.Time) (error, error) {
-	return p.enqueue(ctx, promRequest{tenant: tenant, batch: batch, aux: aux, arrival: arrival.UnixMilli()})
+	return p.enqueue(ctx, promRequest{tenant: tenant, batch: batch, aux: aux, arrival: arrival.UnixMilli(), now: arrival})
+}
+
+func (p *PrometheusStore) AppendPrometheusRules(ctx context.Context, tenant string, batch []prom.WriteSeries, aux publicprom.AuxiliaryBatch, arrival time.Time) (error, error) {
+	return p.enqueue(ctx, promRequest{tenant: tenant, batch: batch, aux: aux, arrival: arrival.UnixMilli(), now: arrival, rule: true})
+}
+
+// AppendPrometheusOTLP preserves OTLP admission until its own limits are
+// implemented. Its samples still belong to the same tenant head.
+func (p *PrometheusStore) AppendPrometheusOTLP(ctx context.Context, tenant string, batch []prom.WriteSeries, aux publicprom.AuxiliaryBatch, arrival time.Time) (error, error) {
+	return p.enqueue(ctx, promRequest{tenant: tenant, batch: batch, aux: aux, arrival: arrival.UnixMilli(), now: arrival, otlp: true})
 }
 
 func (p *PrometheusStore) enqueue(ctx context.Context, req promRequest) (error, error) {
@@ -294,6 +342,12 @@ func (p *PrometheusStore) run() {
 	defer close(p.done)
 	t := time.NewTicker(p.interval)
 	defer t.Stop()
+	var limitTicks <-chan time.Time
+	if p.limits != nil {
+		reload := time.NewTicker(time.Second)
+		defer reload.Stop()
+		limitTicks = reload.C
+	}
 	var archiveTicks <-chan time.Time
 	if p.archive.policy != nil {
 		archive := time.NewTicker(p.archive.policy.Interval)
@@ -315,6 +369,10 @@ func (p *PrometheusStore) run() {
 				p.finishSeal(<-p.sealing)
 			}
 			return
+		case <-limitTicks:
+			if err := p.limits.Reload(); err != nil {
+				zapwriter.Logger("prometheus").Warn("reload tenant write limits", zap.Error(err))
+			}
 		case result := <-p.archive.pending:
 			p.finishArchive(result)
 		case now := <-archiveTicks:
@@ -350,23 +408,46 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 		p.startSeal()
 	}
 	var rejected [inputlog.MaxRequestGroup]error
+	p.accountingMu.Lock()
 	if p.err == nil {
 		batches := make(map[string][]prom.WriteSeries)
 		accepted := make(map[string][]points.Point)
 		payloads := make([][]byte, 0, len(writes))
 		var auxRequests [inputlog.MaxRequestGroup]promRequest
 		hasAux := false
+		var metadata promMetadataAdmission
+		var ingested [inputlog.MaxRequestGroup]int
 		for i, w := range writes {
-			req, reject, err := p.admitPrometheus(w.promRequest, accepted)
+			limits := p.writeLimits(w.tenant)
+			var census *promSeriesLimitIndex
+			if limits != nil {
+				if !w.otlp && limits.RateLimited() {
+					if err := p.admitPromWrite(w.promRequest, *limits); err != nil {
+						rejected[i] = err
+						continue
+					}
+				}
+				if limits.SeriesLimited() {
+					census = p.seriesLimitIndex(w.tenant)
+				}
+			}
+			req, reject, err := p.admitPrometheus(w.promRequest, accepted, limits, census)
 			rejected[i], p.err = reject, err
 			if err != nil {
 				break
 			}
+			if len(req.aux.Metadata) != 0 && limits != nil && !req.otlp && (limits.MaxMetadataPerUser > 0 || limits.MaxMetadataPerMetric > 0) {
+				req.aux.Metadata = metadata.admit(p.aux.tenants[req.tenant], req.tenant, req.aux.Metadata, req.arrival, *limits)
+			}
+			ingested[i] = req.ingested
 			if len(req.aux.Series) != 0 {
 				req.aux.Series, rejected[i] = p.admitExemplarSeries(req.tenant, req.aux.Series, rejected[i])
 			}
-			if len(req.batch) == 0 && req.aux.Empty() {
+			if len(req.batch) == 0 && req.aux.Empty() && len(req.head) == 0 {
 				continue
+			}
+			if len(req.head) != 0 {
+				hasAux = true
 			}
 			if !req.aux.Empty() {
 				hasAux = true
@@ -402,7 +483,16 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 				}
 			}
 		}
+		if p.err == nil {
+			for i, count := range ingested[:len(writes)] {
+				if count != 0 {
+					p.recordPromIngestion(writes[i].tenant, writes[i].now, count, writes[i].rule)
+				}
+			}
+		}
 	}
+	p.accountingFailed = p.err != nil
+	p.accountingMu.Unlock()
 	for i, write := range writes {
 		write.result <- promWriteResult{rejected[i], p.err}
 	}

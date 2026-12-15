@@ -64,11 +64,7 @@ func (rcv *Receiver) writeTenant(r *http.Request) (string, int, error) {
 
 const tenantLimitHelp = ". To adjust the related per-tenant limit, configure -%s, or contact your service administrator."
 
-func validateWriteSeriesLabels(ls []prom.Label, maxLabels int) (string, error) {
-	return validateWriteSeriesLabelsWithScheme(ls, maxLabels, model.LegacyValidation)
-}
-
-func validateWriteSeriesLabelsWithScheme(ls []prom.Label, maxLabels int, scheme model.ValidationScheme) (string, error) {
+func validateWriteSeriesLabels(ls []prom.Label, bounds writeLabelBounds, scheme model.ValidationScheme) (string, error) {
 	metric := ""
 	for _, l := range ls {
 		if l.Name == prom.NameLabel {
@@ -93,8 +89,9 @@ func validateWriteSeriesLabelsWithScheme(ls []prom.Label, maxLabels int, scheme 
 	}
 	series := func() string { return prom.WriteLabelString(ls) }
 	kind, id := "a series", "max-label-names-per-series"
+	maxLabels := bounds.names
 	if strings.HasSuffix(metric, "_info") {
-		maxLabels, kind, id = 80, "an info series", "max-label-names-per-info-series"
+		maxLabels, kind, id = bounds.infoNames, "an info series", "max-label-names-per-info-series"
 	}
 	if len(ls) > maxLabels {
 		text, ellipsis := series(), ""
@@ -108,14 +105,14 @@ func validateWriteSeriesLabelsWithScheme(ls []prom.Label, maxLabels int, scheme 
 		switch {
 		case !scheme.IsValidLabelName(l.Name):
 			return "", fmt.Errorf("received a series with an invalid label: '%.200s' series: '%.200s' (err-mimir-label-invalid)", l.Name, series())
-		case len(l.Name) > 1024:
+		case len(l.Name) > bounds.nameLength:
 			return "", fmt.Errorf("received a series whose label name length exceeds the limit, label: '%.200s' series: '%.200s' (err-mimir-label-name-too-long)"+tenantLimitHelp,
 				l.Name, series(), "validation.max-length-label-name")
 		case !utf8.ValidString(l.Value):
 			return "", fmt.Errorf("received a series with invalid value in label '%.200s': '%.200s' metric: '%.200s' (err-mimir-label-value-invalid)", l.Name, strings.ToValidUTF8(l.Value, "�"), metric)
-		case len(l.Value) > 2048:
+		case len(l.Value) > bounds.valueLength:
 			return "", fmt.Errorf("received a series whose label value length of %d exceeds the limit of %d, label: '%s', value: '%.200s' (truncated) series: '%.200s' (err-mimir-label-value-too-long)"+tenantLimitHelp,
-				len(l.Value), 2048, l.Name, l.Value, series(), "validation.max-length-label-value")
+				len(l.Value), bounds.valueLength, l.Name, l.Value, series(), "validation.max-length-label-value")
 		case i > 0 && ls[i-1].Name == l.Name:
 			return "", fmt.Errorf("received a series with duplicate label name, label: '%.200s' series: '%.200s' (err-mimir-duplicate-label-names)", l.Name, series())
 		}
@@ -123,14 +120,47 @@ func validateWriteSeriesLabelsWithScheme(ls []prom.Label, maxLabels int, scheme 
 	return metric, nil
 }
 
+type writeLabelBounds struct {
+	names, infoNames, nameLength, valueLength int
+}
+
+func newWriteCollector(tenant string, now time.Time, maxLabels int, allowUTF8 bool, limits *prom.WriteLimits) writeSeriesCollector {
+	c := writeSeriesCollector{
+		tenant: tenant, now: now, allowUTF8: allowUTF8,
+		bounds: writeLabelBounds{names: maxLabels, infoNames: 80, nameLength: 1024, valueLength: 2048},
+	}
+	if limits == nil {
+		return c
+	}
+	if limits.MaxLabelNames > 0 {
+		c.bounds.names = limits.MaxLabelNames
+	}
+	if limits.MaxInfoLabelNames > 0 {
+		c.bounds.infoNames = limits.MaxInfoLabelNames
+	}
+	if limits.MaxLabelNames > 0 || limits.MaxInfoLabelNames > 0 {
+		c.bounds.infoNames = max(c.bounds.infoNames, c.bounds.names)
+	}
+	if limits.MaxLabelNameLength > 0 {
+		c.bounds.nameLength = limits.MaxLabelNameLength
+	}
+	if limits.MaxLabelValueLength > 0 {
+		c.bounds.valueLength = limits.MaxLabelValueLength
+	}
+	c.metadataLength = limits.MaxMetadataLength
+	return c
+}
+
 type writeSeriesCollector struct {
-	tenant    string
-	now       time.Time
-	maxLabels int
-	allowUTF8 bool
-	batch     []prom.WriteSeries
-	name      []byte
-	rejected  error
+	tenant         string
+	now            time.Time
+	allowUTF8      bool
+	bounds         writeLabelBounds
+	metadataLength *int
+	rule           bool
+	batch          []prom.WriteSeries
+	name           []byte
+	rejected       error
 }
 
 func (c *writeSeriesCollector) add(ls []prom.Label, data []points.Point) error {
@@ -157,7 +187,7 @@ func (c *writeSeriesCollector) seriesName(ls []prom.Label) (string, []prom.Label
 	if c.allowUTF8 {
 		scheme = model.UTF8Validation
 	}
-	metric, err := validateWriteSeriesLabelsWithScheme(ls, c.maxLabels, scheme)
+	metric, err := validateWriteSeriesLabels(ls, c.bounds, scheme)
 	if err != nil {
 		c.reject(err)
 		return "", nil

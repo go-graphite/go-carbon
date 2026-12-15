@@ -226,6 +226,7 @@ func (app *App) startPromCarbonserver(parts *prompart.Reader, history *prompart.
 	listener.SetPromAuxiliaryEnabled(query != nil && query.AuxiliaryEnabled)
 	if app.promWriteOwner != nil {
 		listener.SetPromAuxiliaryReader(app.promWriteOwner)
+		listener.SetPromOwnerAccounting(app.promWriteOwner)
 	}
 	listener.SetReadTimeout(conf.ReadTimeout.Value())
 	listener.SetIdleTimeout(conf.IdleTimeout.Value())

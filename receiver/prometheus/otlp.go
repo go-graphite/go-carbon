@@ -178,7 +178,7 @@ func (rcv *Receiver) serveOTLP(w http.ResponseWriter, r *http.Request, settings 
 		return
 	}
 
-	collector := writeSeriesCollector{tenant: tenant, now: rcv.now(), maxLabels: rcv.maxLabels, allowUTF8: settings.AllowUTF8}
+	collector := newWriteCollector(tenant, rcv.now(), rcv.maxLabels, settings.AllowUTF8, nil)
 	aux := app.collect(&collector)
 	var rejected error
 	if len(collector.batch) != 0 || !aux.Empty() {

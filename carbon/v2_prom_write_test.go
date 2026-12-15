@@ -6,6 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/points"
 )
 
 func TestPrometheusWritableConfigAndListener(t *testing.T) {
@@ -60,7 +64,7 @@ out-of-order-time-window = "1m"
 		t.Fatal("combined read-only and writable modes")
 	}
 	cfg.V2.PromReadOnly = false
-	app := New("")
+	app := New(path)
 	app.Config = cfg
 	if err := app.Start(); err != nil {
 		t.Fatal(err)
@@ -78,4 +82,42 @@ out-of-order-time-window = "1m"
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("readiness returned %s", resp.Status)
 	}
+	now := time.Now().UnixMilli()
+	write := func(metric string) error {
+		t.Helper()
+		rejected, err := app.promWriteOwner.AppendPrometheus(t.Context(), "test", []prom.WriteSeries{{
+			Name: string(prom.AppendValidatedName(nil, "test", metric, nil)),
+			Data: []points.Point{{Timestamp: now, Value: 1}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rejected
+	}
+	if err := write("first"); err != nil {
+		t.Fatal(err)
+	}
+	reload := func(toml string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(toml), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.ReloadConfig(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	limited := text + "\n[v2.prometheus.limits]\nmax_global_series_per_user = 1\n"
+	reload(limited)
+	if err := write("second"); err == nil {
+		t.Fatal("SIGHUP reload handler did not count the series written before enabling limits")
+	}
+	reload(text)
+	if err := write("second"); err != nil {
+		t.Fatal(err)
+	}
+	reload(limited)
+	if err := write("third"); err == nil {
+		t.Fatal("SIGHUP reload handler did not enforce the re-enabled limit")
+	}
+
 }

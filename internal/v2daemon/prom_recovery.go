@@ -57,8 +57,9 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	var rebuild []prompart.FloatSeal
 	if checkpointErr != nil {
 		logger.Info("rebuild Prometheus seal checkpoints", zap.Error(checkpointErr))
-		p.latest = promLatest{tokens: make(map[string]uint64), points: make(map[string]points.Point)}
+		p.latest = promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)}
 		clear(p.tenantMax)
+		clear(p.heads)
 		clear(p.aux.tenants)
 		p.checkpointChain = v2part.Digest{}
 		rebuild = make([]prompart.FloatSeal, len(generations))
@@ -177,6 +178,9 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 			}, func(tenant string, batch publicprom.AuxiliaryBatch, arrival int64) {
 				hasAux = true
 				p.aux.apply(tenant, batch, arrival)
+			}, func(tenant string, raw []byte) error {
+				hasAux = true
+				return p.restorePromHead(tenant, raw)
 			})
 			if err != nil {
 				return err
@@ -247,6 +251,9 @@ func (r *promCheckpointAuxReplay) restore(p *PrometheusStore, file promRecoveryF
 		err = r.replay.visit(r.raw, false, nil, func(tenant string, batch publicprom.AuxiliaryBatch, arrival int64) {
 			found = true
 			p.aux.apply(tenant, batch, arrival)
+		}, func(tenant string, raw []byte) error {
+			found = true
+			return p.restorePromHead(tenant, raw)
 		})
 		if err != nil {
 			return err

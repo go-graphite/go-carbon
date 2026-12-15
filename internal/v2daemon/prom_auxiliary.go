@@ -75,6 +75,9 @@ func (a *promAuxiliary) apply(tenant string, batch publicprom.AuxiliaryBatch, ar
 			t.bytes += size
 		}
 		if variants == nil {
+			if t.metadata == nil {
+				t.metadata = make(map[string]map[publicprom.MetricMetadata]int64)
+			}
 			variants = make(map[publicprom.MetricMetadata]int64)
 			t.metadata[m.MetricFamilyName] = variants
 		}
@@ -265,4 +268,49 @@ func (p *PrometheusStore) admitExemplarSeries(tenant string, series []publicprom
 		}
 	}
 	return out, rejected
+}
+
+// Stage metadata limits against the committed cache and the other requests in
+// this group. Only the staged metadata goes into the journal.
+type promMetadataAdmission map[string]map[string]map[publicprom.MetricMetadata]struct{}
+
+func (a *promMetadataAdmission) admit(current *promAuxTenant, tenant string, batch []publicprom.MetricMetadata, arrival int64, limits prom.WriteLimits) []publicprom.MetricMetadata {
+	if *a == nil {
+		*a = make(promMetadataAdmission)
+	}
+	metrics := (*a)[tenant]
+	if metrics == nil {
+		metrics = make(map[string]map[publicprom.MetricMetadata]struct{})
+		(*a)[tenant] = metrics
+		if current != nil {
+			sweep, expiry := metadataWindow(arrival)
+			for metric, variants := range current.metadata {
+				for m, seen := range variants {
+					if sweep <= current.swept || seen >= expiry {
+						if metrics[metric] == nil {
+							metrics[metric] = make(map[publicprom.MetricMetadata]struct{})
+						}
+						metrics[metric][m] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	out := batch[:0]
+	for _, m := range batch {
+		variants := metrics[m.MetricFamilyName]
+		if variants == nil {
+			if limits.MaxMetadataPerUser > 0 && len(metrics) >= limits.MaxMetadataPerUser {
+				continue
+			}
+			variants = make(map[publicprom.MetricMetadata]struct{})
+			metrics[m.MetricFamilyName] = variants
+		}
+		if limits.MaxMetadataPerMetric > 0 && len(variants) >= limits.MaxMetadataPerMetric {
+			continue
+		}
+		variants[m] = struct{}{}
+		out = append(out, m)
+	}
+	return out
 }

@@ -32,10 +32,7 @@ func (l *CarbonserverListener) promCardinalityHandler(w http.ResponseWriter, r *
 	}
 	switch prom.CardinalityMode(query.Get("mode")) {
 	case "", prom.CardinalityInMemory, prom.CardinalityActive, prom.CardinalityCombined:
-		// These modes describe the live intake head, which the sealed reader
-		// does not own.
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte("[]"))
+		l.promLiveCardinality(w, r, tenant, prom.CardinalityMode(query.Get("mode")))
 	case prom.CardinalitySealed:
 		l.promSealedCardinality(w, r, tenant, query)
 	default:
@@ -139,4 +136,40 @@ func writePromCardinality(ctx context.Context, w http.ResponseWriter, rows []lab
 	}
 	_, err := w.Write([]byte("]"))
 	return err
+}
+
+func (l *CarbonserverListener) promLiveCardinality(w http.ResponseWriter, r *http.Request, tenant string, mode prom.CardinalityMode) {
+	if l.promOwnerAccounting == nil {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("[]"))
+		return
+	}
+	if mode == "" {
+		mode = prom.CardinalityInMemory
+	}
+	rows := make([]prom.CardinalitySeries, 0)
+	err := l.promOwnerAccounting.ReadPromCardinality(r.Context(), tenant, mode, func(row prom.CardinalitySeries) error {
+		rows = append(rows, row)
+		return nil
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if len(rows) == 0 {
+		_, _ = w.Write([]byte("[]"))
+		return
+	}
+	encoder := json.NewEncoder(w)
+	_, _ = w.Write([]byte("["))
+	for i, row := range rows {
+		if i != 0 {
+			_, _ = w.Write([]byte(","))
+		}
+		if err := encoder.Encode(row); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+	_, _ = w.Write([]byte("]"))
 }

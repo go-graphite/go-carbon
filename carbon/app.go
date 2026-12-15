@@ -479,7 +479,7 @@ func (app *App) ReloadConfig() error {
 	defer app.Unlock()
 	defer app.startLiveStoreMigration()
 	if app.Config.PrometheusWritable() {
-		return errors.New("writable Prometheus configuration requires a restart")
+		return app.reloadV2PromWriteLimits()
 	}
 	if app.Config.promReadOnly() {
 		return errors.New("prom-read-only configuration requires a restart")

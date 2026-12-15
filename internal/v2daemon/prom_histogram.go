@@ -13,15 +13,16 @@ import (
 )
 
 func (p *PrometheusStore) admitTyped(
-	tenant string, series prom.WriteSeries, key []byte, latest points.Point, found bool, minimum, cutoff int64,
-	accepted map[string][]points.Point,
-) (prom.WriteSeries, int64, error, error) {
+	tenant string, series prom.WriteSeries, key []byte, previous promLatestPoint, found bool, minimum, cutoff int64,
+	accepted map[string][]points.Point, arrival int64, otlp bool, headAppend *promHeadAppend,
+) (prom.WriteSeries, int64, int, error, error) {
 	out := prom.WriteSeries{Name: series.Name}
-	head, hadHead := latest, found
+	latest, hadHead := previous.Point, found
 	lastHistogram := p.latest.histograms[string(key)]
 	data := appendCreatedTyped(series.Samples, series.Created, minimum, latestTime(latest, found))
 	out.Samples = data[:0]
 	var rejected error
+	duplicates := 0
 	first := len(accepted[series.Name])
 	times := accepted[series.Name]
 	for _, s := range data {
@@ -36,7 +37,11 @@ func (p *PrometheusStore) admitTyped(
 		}
 		switch {
 		case found && s.Timestamp == latest.Timestamp && s.Timestamp >= minimum:
-			if rejected == nil && !sameTypedSample(s, latest, lastHistogram) {
+			same := sameTypedSample(s, latest, lastHistogram)
+			if same {
+				duplicates++
+			}
+			if rejected == nil && !same {
 				rejected = promWriteError(tenant, series.Name, s.Timestamp,
 					fmt.Sprintf("duplicate sample for timestamp %d; overrides not allowed", s.Timestamp),
 					"sample-duplicate-timestamp")
@@ -45,11 +50,13 @@ func (p *PrometheusStore) admitTyped(
 		case (s.Timestamp < minimum || found && s.Timestamp < latest.Timestamp) &&
 			(p.window == 0 || s.Timestamp < cutoff):
 			if rejected == nil {
-				rejected = promOutOfOrderError(tenant, series.Name, s.Timestamp, minimum, p.window)
+				rejected = p.promOutOfOrderError(tenant, series.Name, s.Timestamp, minimum, otlp)
 			}
+			headAppend.empty = p.window > 0
 			continue
 		case s.Timestamp >= minimum && (!found || s.Timestamp > latest.Timestamp):
 			latest, lastHistogram, found = points.Point{Timestamp: s.Timestamp, Value: s.Value}, h, true
+			headAppend.first = min(headAppend.first, s.Timestamp)
 		default:
 			if p.window == 0 || s.Timestamp < cutoff || found && s.Timestamp == latest.Timestamp ||
 				p.archive.policy == nil && promHasTimestamp(times, s.Timestamp) {
@@ -57,7 +64,7 @@ func (p *PrometheusStore) admitTyped(
 			}
 			keep, err := p.keepPrometheusLateSample(tenant, series.Name, s)
 			if err != nil {
-				return out, 0, rejected, err
+				return out, 0, 0, rejected, err
 			}
 			if !keep {
 				continue
@@ -72,11 +79,15 @@ func (p *PrometheusStore) admitTyped(
 	if len(times) != first {
 		slices.SortFunc(out.Samples, func(a, b prom.SelectSample) int { return cmp.Compare(a.Timestamp, b.Timestamp) })
 		accepted[series.Name] = times
-		if !hadHead || latest.Timestamp > head.Timestamp {
-			p.latest.advanceTyped(key, latest, lastHistogram)
+		if !hadHead || latest.Timestamp > previous.Timestamp {
+			p.latest.advanceTyped(key, previous.advance(latest, arrival), lastHistogram)
+		} else {
+			p.latest.noteActivity(key, previous, arrival)
 		}
+	} else if duplicates > 0 {
+		p.latest.noteActivity(key, previous, arrival)
 	}
-	return out, latest.Timestamp, rejected, nil
+	return out, latest.Timestamp, len(out.Samples) + duplicates, rejected, nil
 }
 
 func validateHistogram(h *histogramwire.Histogram) error {

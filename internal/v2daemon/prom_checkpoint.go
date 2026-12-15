@@ -29,7 +29,7 @@ const (
 	promCheckpointLimit = 256 << 20
 
 	// Group sizes use at most five bits. The high bit marks groups with
-	// metadata or exemplars that must be replayed independently of the parts.
+	// metadata, exemplars or head census changes to replay from the journal.
 	promCheckpointAuxGroup byte = 0x80
 )
 
@@ -243,7 +243,7 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 		if _, exists := p.latest.tokens[token]; exists || in.err != nil {
 			return 0, errPromCheckpoint
 		}
-		p.latest.tokens[token] = uint64(len(p.latest.tokens))
+		p.latest.intern(token)
 	}
 	updates := &promCheckpointInput{raw: in.text()}
 	for i := 0; len(updates.raw) != 0; i++ {
@@ -263,7 +263,7 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 		}
 		// Deltas only record advancing points. A checksummed link is tied
 		// to the exact token table and prior updates by the chain.
-		p.latest.points[string(key)] = point
+		p.latest.setPoint(key, p.latest.points[string(key)].advance(point, 0))
 	}
 	for range in.count(9) {
 		tenant := string(in.text())
