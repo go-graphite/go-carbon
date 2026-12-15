@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/points"
 	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/common/model"
@@ -33,6 +34,7 @@ type promHeadAdmission struct {
 	hasMax          bool
 	head            *promHeadCensus
 	headChanges     []byte
+	lateProbe       *promLateProbe
 	rejected        error
 	accepted        map[string][]points.Point
 	batch           []prom.WriteSeries
@@ -52,7 +54,7 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 	a := promHeadAdmission{
 		tenant: req.tenant, arrival: req.arrival, otlp: req.otlp,
 		minimum: max(minimum, head.floor), cutoff: cutoff, maximum: maximum, hasMax: hasMax,
-		head: head, accepted: accepted, batch: make([]prom.WriteSeries, 0, len(req.batch)),
+		head: head, lateProbe: new(promLateProbe), accepted: accepted, batch: make([]prom.WriteSeries, 0, len(req.batch)),
 	}
 	if census == nil {
 		for _, series := range req.batch {
@@ -142,7 +144,9 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 	duplicate := false
 	data := series.Data[:0]
 	var late []int64
-	for _, point := range series.Data {
+	var hits []prompart.FloatProbeHit
+	probed := false
+	for i, point := range series.Data {
 		switch {
 		case found && point.Timestamp == latest.Timestamp && point.Timestamp >= a.minimum:
 			if latestHistogram && a.rejected == nil {
@@ -175,7 +179,11 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 			if p.archive.policy == nil && (promHasTimestamp(data, point.Timestamp) || promHasTimestamp(a.accepted[series.Name], point.Timestamp)) {
 				continue
 			}
-			keep, err := p.keepPrometheusLateSample(a.tenant, series.Name, prom.SelectSample{Timestamp: point.Timestamp, Value: point.Value})
+			if !probed && a.lateProbe != nil {
+				probed = true
+				hits = p.probePrometheusLate(a, series, series.Data[i:], latest.Timestamp, found)
+			}
+			keep, err := p.keepPrometheusProbedSample(a, series.Name, point, hits)
 			if err != nil {
 				return err
 			}
@@ -212,6 +220,51 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 	}
 	a.noteLatest(latest.Timestamp)
 	return nil
+}
+
+type promLateProbe struct {
+	times   []int64
+	scratch prompart.FloatProbeScratch
+}
+
+func (p *PrometheusStore) probePrometheusLate(a *promHeadAdmission, series prom.WriteSeries, remaining []points.Point, latest int64, found bool) []prompart.FloatProbeHit {
+	probe := a.lateProbe
+	// The first timestamp already passed the admission checks. For the
+	// remainder, in-order points advance the simulated high water exactly.
+	// An admitted point below the floor can only affect other points below
+	// that floor. Include those timestamps and leave the actual decision to
+	// the original, ordered admission loop.
+	times := append(probe.times[:0], remaining[0].Timestamp)
+	for _, point := range remaining[1:] {
+		t := point.Timestamp
+		if t < a.minimum || found && t < latest {
+			if t >= a.cutoff {
+				times = append(times, t)
+			}
+		} else if !found || t > latest {
+			latest, found = t, true
+		}
+	}
+	slices.Sort(times)
+	probe.times = slices.Compact(times)
+	hits, err := p.reader.ProbeFloatSamples(context.Background(), a.tenant, series.Name, probe.times, &probe.scratch)
+	if err != nil {
+		// In the error path, retry in arrival order. A bad source for a
+		// later timestamp must not mask an earlier admission decision.
+		return nil
+	}
+	return hits
+}
+
+func (p *PrometheusStore) keepPrometheusProbedSample(a *promHeadAdmission, name string, point points.Point, hits []prompart.FloatProbeHit) (bool, error) {
+	if hits != nil {
+		at, ok := slices.BinarySearch(a.lateProbe.times, point.Timestamp)
+		if ok {
+			hit := hits[at]
+			return !hit.Present || p.archive.policy != nil && !hit.Histogram && point.Value > hit.Value, nil
+		}
+	}
+	return p.keepPrometheusLateSample(a.tenant, name, prom.SelectSample{Timestamp: point.Timestamp, Value: point.Value})
 }
 
 func promCompareTime(a, b points.Point) int {

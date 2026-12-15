@@ -53,14 +53,16 @@ type plannedSourceChunk struct {
 }
 
 type sourceChunkPlan struct {
-	window  sourceWindow
-	windows *prom.ReadWindows
-	chunks  []plannedSourceChunk
+	window     sourceWindow
+	windows    *prom.ReadWindows
+	chunks     []plannedSourceChunk
+	probeTimes []int64
 }
 
 func (p *sourceChunkPlan) includes(chunk chunks.Meta, deleted tombstones.Intervals) bool {
 	return p.window.includes(chunk, deleted) &&
-		(p.windows == nil || p.windows.Overlaps(chunk.MinTime, chunk.MaxTime))
+		(p.windows == nil || p.windows.Overlaps(chunk.MinTime, chunk.MaxTime)) &&
+		(len(p.probeTimes) == 0 || probeIntersects(p.probeTimes, chunk.MinTime, chunk.MaxTime))
 }
 
 // load materializes only the live chunks after the metadata-based limits
