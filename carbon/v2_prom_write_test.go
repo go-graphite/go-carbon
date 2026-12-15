@@ -2,6 +2,7 @@ package carbon
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -69,10 +70,13 @@ out-of-order-time-window = "1m"
 	if err := app.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer app.Stop()
+	t.Cleanup(app.Stop)
 	if app.Cache != nil || app.promWriteReceiver == nil || app.Carbonserver == nil {
 		t.Fatalf("unexpected writable owner startup: cache=%p receiver=%p readers=%p",
 			app.Cache, app.promWriteReceiver, app.Carbonserver)
+	}
+	if app.promBlockUpload != nil {
+		t.Fatal("block upload listener started by default")
 	}
 	resp, err := http.Get("http://" + app.promWriteReceiver.Addr().String() + "/ready")
 	if err != nil {
@@ -120,4 +124,41 @@ out-of-order-time-window = "1m"
 		t.Fatal("SIGHUP reload handler did not enforce the re-enabled limit")
 	}
 
+	uploadPath := "/api/v1/upload/block/01ARZ3NDEKTSV4RRFFQ69G5FAV/check"
+	disabled, err := http.Get("http://" + app.promWriteReceiver.Addr().String() + uploadPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled.Body.Close()
+	if disabled.StatusCode != http.StatusNotFound {
+		t.Fatalf("disabled upload route returned %s", disabled.Status)
+	}
+
+	options := &promBlockUploadConfig{Listen: "127.0.0.1:0"}
+	if err := options.validate(); err == nil {
+		t.Fatal("upload endpoint without an allowlist was accepted")
+	}
+	app.Stop()
+	cfg.V2.Prometheus.BlockUpload = options
+	options.Tenants = []string{"allowed"}
+	app = New("")
+	app.Config = cfg
+	if err := app.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer app.Stop()
+	req, err := http.NewRequest(http.MethodGet, "http://"+app.promBlockUpload.http.Addr+uploadPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Scope-OrgID", "other")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil || res.StatusCode != http.StatusBadRequest || string(body) != "block upload is disabled\n" {
+		t.Fatalf("unlisted upload tenant returned %d %q, err=%v", res.StatusCode, body, err)
+	}
 }
