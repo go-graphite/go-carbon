@@ -300,7 +300,7 @@ func TestPromCacheRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPromCacheRestart$")
-	cmd.Env = append(os.Environ(), "GO_CARBON_TEST_CACHE_RESTART="+root)
+	cmd.Env = append(os.Environ(), "GO_CARBON_TEST_CACHE_RESTART="+root, testRaceExitEnv())
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("validate in a new process: %v\n%s", err, out)
 	}

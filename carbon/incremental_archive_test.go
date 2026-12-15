@@ -63,7 +63,7 @@ func TestIncrementalArchiveApplicationRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := startIncrementalApp(t, path)
-	incrementalLease(t, cfg, 2, 4)
+	updateIncrementalTestLease(t, app, 2, 4)
 	waitMigration(t, func() bool { return app.incrementalMigration.Load().receipt()["phase"] == "shared" })
 	check := func() {
 		t.Helper()

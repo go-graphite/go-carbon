@@ -11,6 +11,7 @@ import (
 	"math"
 	"math/rand"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -76,10 +77,39 @@ func newRangeScreenFixtureWithSeries(t testing.TB, step int, cacheBytes int64, s
 	return l, db, codec, seedRangeScreenStore(t, db, step, series), stamp
 }
 
-func newRangeScreenTestFixture(t *testing.T, step int, cacheBytes int64, series int) (*CarbonserverListener, *store.Store, *rangeScreenCodec, []string, *atomic.Int64) {
+var singleSeriesRangeSeed struct {
+	once  sync.Once
+	fs    vfs.FS
+	names []string
+}
+
+func newRangeScreenTestFixture(t *testing.T, series int) (*CarbonserverListener, *store.Store, *rangeScreenCodec, []string, *atomic.Int64) {
 	t.Helper()
-	l, db, codec, stamp := openRangeScreenStore(t, vfs.NewMem(), "store", cacheBytes)
-	return l, db, codec, seedRangeScreenStore(t, db, step, series), stamp
+	const cacheBytes = 8 << 20
+	fs := vfs.NewMem()
+	if series == 1 {
+		s := &singleSeriesRangeSeed
+		s.once.Do(func() {
+			seedFS := vfs.NewMem()
+			_, db, _, _ := openRangeScreenStore(t, seedFS, "source", cacheBytes)
+			names := seedRangeScreenStore(t, db, 1, 1)
+			if err := db.Checkpoint("seed"); err != nil {
+				t.Fatal(err)
+			}
+			s.fs, s.names = seedFS, names
+		})
+		if s.fs == nil {
+			t.Fatal("range screen fixture initialization failed")
+		}
+		// Copy the sealed fixture so corrections and revisions stay private.
+		if ok, err := vfs.Clone(s.fs, fs, "seed", "store"); err != nil || !ok {
+			t.Fatalf("copy range screen fixture: copied=%t error=%v", ok, err)
+		}
+		l, db, codec, stamp := openRangeScreenStore(t, fs, "store", cacheBytes)
+		return l, db, codec, s.names, stamp
+	}
+	l, db, codec, stamp := openRangeScreenStore(t, fs, "store", cacheBytes)
+	return l, db, codec, seedRangeScreenStore(t, db, 1, series), stamp
 }
 
 func seedRangeScreenStore(t testing.TB, db *store.Store, step, series int) []string {
@@ -282,68 +312,35 @@ func TestRenderRangeMovingWindowScreen(t *testing.T) {
 			fs := vfs.NewMem()
 			_, seed, _, _ := openRangeScreenStore(t, fs, "seed", 8<<20)
 			names := seedRangeScreenStore(t, seed, step, 4)
+			var uncached sync.Once
+			var oracle [][]byte
 			for _, cacheBytes := range []int64{8 << 20, 32 << 10} {
 				if testing.Short() && cacheBytes != 32<<10 {
 					continue
 				}
 				t.Run(fmt.Sprintf("cache%d", cacheBytes), func(t *testing.T) {
 					t.Parallel()
-					var oracle [][]byte
 					for _, cached := range []bool{false, true} {
 						t.Run(fmt.Sprintf("cached%v", cached), func(t *testing.T) {
-							dir := fmt.Sprintf("cache%d-%t", cacheBytes, cached)
-							if err := seed.Checkpoint(dir); err != nil {
-								t.Fatal(err)
+							if !cached {
+								// Neither iteration uses a query range cache in
+								// this arm, so it can share the exact wire oracle.
+								uncached.Do(func() {
+									oracle = runRangeScreenTest(t, fs, seed, names, 32<<10, false)
+								})
+								if oracle == nil {
+									t.Fatal("uncached render oracle failed")
+								}
+								return
 							}
-							l, db, _, stamp := openRangeScreenStore(t, fs, dir, cacheBytes)
-							if err := l.SetQueryRangeCache(cached, 1, 30*time.Minute); err != nil {
-								t.Fatal(err)
+							got := runRangeScreenTest(t, fs, seed, names, cacheBytes, true)
+							if len(got) != len(oracle) {
+								t.Fatal("response count differs")
 							}
-							if c := l.queryRangeCache.Load(); c != nil {
-								c.now = func() time.Time { return time.Unix(stamp.Load(), 0) }
-							}
-							var got [][]byte
-							for refresh := range 31 {
-								until := int32(rangeScreenNow - 1800 + refresh*60)
-								from := until - 3600
-								stamp.Store(int64(until))
-								if refresh == 16 || refresh == 24 {
-									age := 300
-									if refresh == 24 {
-										age = 2700
-									}
-									for _, name := range names {
-										if err := db.UpdateMany(context.Background(), name, []store.Point{{Timestamp: int64(until) - int64(age), Value: 12345 + float64(refresh)}}); err != nil {
-											t.Fatal(err)
-										}
-									}
+							for i, wire := range got {
+								if !bytes.Equal(wire, oracle[i]) {
+									t.Fatalf("response differs at refresh=%d series=%d", i/len(names), i%len(names))
 								}
-								for _, name := range names {
-									r, err := l.fetchSingleMetric(context.Background(), name, "alias", from, until)
-									if err != nil {
-										t.Fatal(err)
-									}
-									wire, err := r.proto3().MarshalVT()
-									if err != nil {
-										t.Fatal(err)
-									}
-									got = append(got, wire)
-								}
-							}
-							if cached {
-								if len(got) != len(oracle) {
-									t.Fatal("response count differs")
-								}
-								for i, wire := range got {
-									if !bytes.Equal(wire, oracle[i]) {
-										t.Fatalf("response differs at refresh=%d series=%d", i/len(names), i%len(names))
-									}
-								}
-								if l.metrics.RangeCacheHit != uint64(26*len(names)) || l.metrics.RangeCacheMiss != uint64(5*len(names)) {
-									t.Fatalf("hits=%d misses=%d", l.metrics.RangeCacheHit, l.metrics.RangeCacheMiss)
-								}
-							} else {
-								oracle = got
 							}
 						})
 					}
@@ -351,4 +348,51 @@ func TestRenderRangeMovingWindowScreen(t *testing.T) {
 			}
 		})
 	}
+}
+
+func runRangeScreenTest(t *testing.T, fs vfs.FS, seed *store.Store, names []string, cacheBytes int64, cached bool) [][]byte {
+	t.Helper()
+	dir := fmt.Sprintf("cache%d-%t", cacheBytes, cached)
+	if err := seed.Checkpoint(dir); err != nil {
+		t.Fatal(err)
+	}
+	l, db, _, stamp := openRangeScreenStore(t, fs, dir, cacheBytes)
+	if err := l.SetQueryRangeCache(cached, 1, 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if c := l.queryRangeCache.Load(); c != nil {
+		c.now = func() time.Time { return time.Unix(stamp.Load(), 0) }
+	}
+	var got [][]byte
+	for refresh := range 31 {
+		until := int32(rangeScreenNow - 1800 + refresh*60)
+		from := until - 3600
+		stamp.Store(int64(until))
+		if refresh == 16 || refresh == 24 {
+			age := 300
+			if refresh == 24 {
+				age = 2700
+			}
+			for _, name := range names {
+				if err := db.UpdateMany(context.Background(), name, []store.Point{{Timestamp: int64(until) - int64(age), Value: 12345 + float64(refresh)}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for _, name := range names {
+			r, err := l.fetchSingleMetric(context.Background(), name, "alias", from, until)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire, err := r.proto3().MarshalVT()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, wire)
+		}
+	}
+	if cached && (l.metrics.RangeCacheHit != uint64(26*len(names)) || l.metrics.RangeCacheMiss != uint64(5*len(names))) {
+		t.Fatalf("hits=%d misses=%d", l.metrics.RangeCacheHit, l.metrics.RangeCacheMiss)
+	}
+	return got
 }

@@ -137,7 +137,8 @@ func TestExpirationStartupWaitsForPendingDump(t *testing.T) {
 	cfg.Whisper.StoreExpiration = &Duration{time.Hour}
 	cfg.Dump.Enabled = true
 	cfg.Dump.Path = t.TempDir()
-	cfg.Dump.RestorePerSecond = 1
+	// Keep the paced dump path for this one point.
+	cfg.Dump.RestorePerSecond = 100
 	writeSharedConfig(t, path, cfg)
 	now := time.Now()
 	db, err := store.Open(cfg.Whisper.StoreDir, store.Options{Now: func() time.Time { return now.Add(-48 * time.Hour) }})

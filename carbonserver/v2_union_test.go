@@ -22,8 +22,8 @@ import (
 )
 
 func TestGraphiteReadUnionAndQuotas(t *testing.T) {
-	const now = 1706745724
-	root, dir, metrics := makeNativeReadFixture(t, now, now-121, "fixture.mixed.native")
+	const now = nativeServingFixtureTime
+	root, dir, metrics := nativeServingSeed.copy(t, now, "fixture.mixed.native")
 	owner, reader, err := v2daemon.OpenServing(t.Context(), root)
 	requireNativeRead(t, err)
 	t.Cleanup(func() { requireNativeRead(t, owner.Close()) })
@@ -205,8 +205,8 @@ func TestGraphiteReadUnionAndQuotas(t *testing.T) {
 }
 
 func TestNativeRenderCacheDurableIntake(t *testing.T) {
-	const now = 1706745724
-	root, _, metrics := makeNativeReadFixture(t, now, now-121)
+	const now = nativeServingFixtureTime
+	root, _, metrics := nativeServingSeed.copy(t, now, "fixture.mixed.native")
 	name := metrics[0].name // The writer needs a part for this metric's scope.
 	owner, reader, err := v2daemon.OpenServing(t.Context(), root)
 	requireNativeRead(t, err)

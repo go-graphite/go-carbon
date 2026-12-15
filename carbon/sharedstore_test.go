@@ -630,7 +630,7 @@ func TestAutomaticCompactionPacingMigration(t *testing.T) {
 		t.Fatalf("idle running migration bypassed for conversion: %+v", st)
 	}
 	m := app.incrementalMigration.Load()
-	incrementalLease(t, cfg, 2, 4)
+	updateIncrementalTestLease(t, app, 2, 4)
 	select {
 	case <-m.done:
 	case <-time.After(10 * time.Second):

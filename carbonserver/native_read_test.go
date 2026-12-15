@@ -17,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
+	"github.com/go-graphite/go-carbon/internal/testutil"
 	"github.com/go-graphite/go-carbon/internal/v2convert"
 	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -43,10 +45,54 @@ type readFixtureMetric struct {
 
 func makeNativeReadFixture(t testing.TB, now, month int64, extra ...string) (string, string, []readFixtureMetric) {
 	t.Helper()
+	return buildNativeReadFixture(t, t.TempDir(), now, month, extra...)
+}
+
+const (
+	nativeReadFixtureTime    = 1706745721
+	nativeServingFixtureTime = 1706745724
+)
+
+var nativeFindNames = []string{
+	"fixture.mix", "fixture.mix.cpu", "fixture.mix.ram", "fixture.mix-extra.cpu",
+	"fixture.mix11", "fixture.mix2", "fixture.other.deep.cpu", "fixture.tag;role=sample",
+}
+
+type nativeReadSeed struct {
+	once           sync.Once
+	owner, whisper string
+	metrics        []readFixtureMetric
+}
+
+var nativeParitySeed, nativeServingSeed nativeReadSeed
+
+// Each consumer can write its find projection or append data to a private copy
+// of the sealed owner. The seed contains no listener, owner or reader state.
+func (s *nativeReadSeed) copy(t *testing.T, now int64, extra ...string) (string, string, []readFixtureMetric) {
+	t.Helper()
+	s.once.Do(func() {
+		dir, err := os.MkdirTemp(fixtureDirectory, "native-read-")
+		requireNativeRead(t, err)
+		s.owner, s.whisper, s.metrics = buildNativeReadFixture(t, dir, now, now-121, extra...)
+	})
+	if s.owner == "" {
+		t.Fatal("native read fixture initialization failed")
+	}
 	dir := t.TempDir()
+	owner, whisperDir := filepath.Join(dir, "owner"), filepath.Join(dir, "whisper")
+	requireNativeRead(t, os.CopyFS(owner, os.DirFS(s.owner)))
+	requireNativeRead(t, os.CopyFS(whisperDir, os.DirFS(s.whisper)))
+	return owner, whisperDir, s.metrics
+}
+
+func buildNativeReadFixture(t testing.TB, dir string, now, month int64, extra ...string) (string, string, []readFixtureMetric) {
+	t.Helper()
 	whisperDir := filepath.Join(dir, "whisper")
 	clock := func() time.Time { return time.Unix(now, 0) }
-	store, err := chunkstore.Open(filepath.Join(dir, "writer"), chunkstore.Options{ExactBlocks: true, Now: clock})
+	// The writer only stages a checkpoint for conversion. Consumers of the
+	// published owner still use the ordinary filesystem and sync paths.
+	options := chunkstore.Options{ExactBlocks: true, Now: clock}
+	store, err := chunkstore.Open(filepath.Join(dir, "writer"), options.WithFS(testutil.NoSyncFS{FS: vfs.Default}))
 	requireNativeRead(t, err)
 	checkpoint := filepath.Join(dir, "checkpoint")
 	plan := v2convert.Plan{
@@ -188,13 +234,13 @@ func nativeRenderPickle(t *testing.T, data []byte) interface{} {
 }
 
 func TestNativeReadWireParityAndClose(t *testing.T) {
-	month := time.Date(2024, time.February, 1, 0, 0, 0, 0, time.UTC).Unix()
-	now := month + 121
+	const now, month = nativeReadFixtureTime, nativeReadFixtureTime - 121
 	clock := func() time.Time { return time.Unix(now, 0) }
 	previousClock := whisper.Now
 	whisper.Now = clock
 	t.Cleanup(func() { whisper.Now = previousClock })
-	dir, whisperDir, metrics := makeNativeReadFixture(t, now, month)
+	dir, whisperDir, metrics := nativeParitySeed.copy(t, now, nativeFindNames...)
+	metrics = metrics[:len(metrics)-len(nativeFindNames)]
 	owner, err := v2core.OpenReadOnly(t.Context(), dir)
 	requireNativeRead(t, err)
 	t.Cleanup(func() { requireNativeRead(t, owner.Close()) })

@@ -317,19 +317,25 @@ func TestRealtimeCursorSurvivesSplitsAndPrune(t *testing.T) {
 	l := NewCarbonserverListener(nil)
 	l.SetWhisperData("/tmp")
 	got, want := newTrie(".wsp", 0, nil), newTrie(".wsp", 0, nil)
+	const count = 10000
+	type metric struct{ name, path string }
+	metrics := make([]metric, count)
+	for n := range metrics {
+		name := fmt.Sprintf("ns%d.service%d.metric%d.value", n%17, n%53, n)
+		path, _ := l.storableMetricPath(name)
+		metrics[n] = metric{name, path}
+	}
 	for generation := range 3 {
 		got.root.gen++
 		want.root.gen++
-		for i := range 10000 {
+		for i := range metrics {
 			// Permuting shared-prefix names forces radix splits and cursor invalidation.
-			n := (i * 7919) % 10000
+			n := (i * 7919) % count
 			if generation > 0 && n%3 == 0 {
 				continue
 			}
-			name := fmt.Sprintf("ns%d.service%d.metric%d.value", n%17, n%53, n)
-			l.insertRealtimeMetric(got, name)
-			path, _ := l.storableMetricPath(name)
-			_, _ = want.insert(path, 0, 0, 0, 0)
+			l.insertRealtimeMetric(got, metrics[n].name)
+			_, _ = want.insert(metrics[n].path, 0, 0, 0, 0)
 		}
 		got.prune()
 		want.prune()

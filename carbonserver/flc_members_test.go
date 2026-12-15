@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 )
 
@@ -15,16 +16,19 @@ import (
 // ordinary reader exactly as a single-stream cache does.
 func TestFLCv2MembersReadAsOneStream(t *testing.T) {
 	t.Parallel()
-	entry := func(i int, e *FLCEntry) {
-		*e = FLCEntry{
-			Path:        "/a/b" + strconv.Itoa(i%97) + "/m" + strconv.Itoa(i) + ".wsp",
-			LogicalSize: int64(i), PhysicalSize: int64(2 * i),
-			DataPoints: int64(3 * i), FirstSeenAt: int64(4 * i),
-		}
-	}
 	// The writer allows another member per 64 K entries. The larger cases
 	// have uneven chunk sizes, and the request for eight workers is capped at four.
 	const memberRows = 1 << 16
+	path := func(i int) string {
+		return "/a/b" + strconv.Itoa(i%97) + "/m" + strconv.Itoa(i) + ".wsp"
+	}
+	largePaths := sync.OnceValue(func() []string {
+		paths := make([]string, 3*memberRows+1)
+		for i := range paths {
+			paths[i] = path(i)
+		}
+		return paths
+	})
 	for _, c := range []struct{ n, workers int }{{0, 1}, {1, 1}, {4096, 1}, {2*memberRows + 1, 3}, {3*memberRows + 1, 8}} {
 		t.Run(fmt.Sprintf("entries=%d/workers=%d", c.n, c.workers), func(t *testing.T) {
 			if testing.Short() && c.workers > 1 {
@@ -34,6 +38,21 @@ func TestFLCv2MembersReadAsOneStream(t *testing.T) {
 				t.Parallel()
 			}
 			n, workers := c.n, c.workers
+			var paths []string
+			if workers > 1 {
+				paths = largePaths()[:n]
+			} else {
+				paths = make([]string, n)
+				for i := range paths {
+					paths[i] = path(i)
+				}
+			}
+			entry := func(i int, e *FLCEntry) {
+				*e = FLCEntry{
+					Path: paths[i], LogicalSize: int64(i), PhysicalSize: int64(2 * i),
+					DataPoints: int64(3 * i), FirstSeenAt: int64(4 * i),
+				}
+			}
 			path := filepath.Join(t.TempDir(), "flc")
 			f, err := os.Create(path)
 			if err != nil {

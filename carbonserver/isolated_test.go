@@ -12,6 +12,11 @@ import (
 
 // Tests that change global hooks or measure process-wide allocation and read
 // counters own a process. Coverage stays in-process.
+// Child tests report races during execution and can exit as soon as they join.
+func testRaceExitEnv() string {
+	return "GORACE=" + os.Getenv("GORACE") + " atexit_sleep_ms=0"
+}
+
 func isolatedCarbonserverTest(t *testing.T) bool {
 	t.Helper()
 	const key = "GO_CARBONSERVER_ISOLATED_TEST"
@@ -34,7 +39,7 @@ func isolatedCarbonserverTest(t *testing.T) bool {
 		args = append(args, "-test.timeout="+time.Until(deadline).String())
 	}
 	cmd := exec.CommandContext(t.Context(), path, args...)
-	cmd.Env = append(os.Environ(), key+"="+t.Name())
+	cmd.Env = append(os.Environ(), key+"="+t.Name(), testRaceExitEnv())
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("isolated test: %v\n%s", err, output)

@@ -28,7 +28,7 @@ func TestStoreInputRetentionExpiresAndExits(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStoreInputRetentionExpiresAndExits$", "-test.v")
-		cmd.Env = append(os.Environ(), childEnv+"=1")
+		cmd.Env = append(os.Environ(), childEnv+"=1", testRaceExitEnv())
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("predecessor failed to exit: %v\n%s", err, out)
