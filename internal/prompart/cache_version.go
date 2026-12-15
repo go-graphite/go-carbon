@@ -25,7 +25,7 @@ type cacheVersions struct {
 // data. Pinned S3 inventories also bind the verified manifest digest.
 // A newly opened snapshot can therefore reject old reads of changed
 // tenants while retaining reads of identical tenants within this process.
-// The public reader has no in-place changes, so its change counter is zero.
+// S3 discovery resets the memoized inventory when a refresh adds commits.
 func (r *Reader) CacheVersion(tenant string, maxSamples int64) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

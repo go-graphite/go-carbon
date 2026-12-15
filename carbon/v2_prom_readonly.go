@@ -29,6 +29,7 @@ type v2Config struct {
 	SealInterval           *Duration            `toml:"seal-interval,omitempty"`
 	SealMaxRows            int                  `toml:"seal-max-rows,omitempty"`
 	Prometheus             *promWriteConfig     `toml:"prometheus,omitempty"`
+	PromBlockUpload        bool                 `toml:"prom-block-upload,omitempty"`
 	PromReadOnly           bool                 `toml:"prom-read-only"`
 	PromPartsPath          string               `toml:"prom-parts-path"`
 	PromJournalS3          *promJournalS3Config `toml:"prom-journal-s3"`
@@ -106,7 +107,7 @@ func validateV2Config(cfg *Config) error {
 	if err := options.Validate(); err != nil {
 		return err
 	}
-	if v.PromJournalS3 != nil || v.Prometheus != nil || v.Mode != "" || v.Path != "" || v.SealInterval != nil || v.SealMaxRows != 0 {
+	if v.PromBlockUpload || v.PromJournalS3 != nil || v.Prometheus != nil || v.Mode != "" || v.Path != "" || v.SealInterval != nil || v.SealMaxRows != 0 {
 		return validateV2PromWritable(cfg)
 	}
 	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromPartsS3 == nil && v.PromQuery == nil && v.PromHistory == nil &&
@@ -120,6 +121,9 @@ func validateV2Config(cfg *Config) error {
 	}
 	hasHistory := v.PromHistory != nil && len(v.PromHistory.Tenants) != 0
 	if s3 := v.PromPartsS3; s3 != nil {
+		if s3.ConcurrentPuts != 0 {
+			return errors.New("v2.prom-parts-s3 concurrent-puts requires v2.prom-block-upload")
+		}
 		if v.PromPartsPath != "" {
 			return errors.New("v2.prom-parts-s3 and v2.prom-parts-path are mutually exclusive")
 		}

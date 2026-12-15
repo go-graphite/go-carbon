@@ -41,15 +41,17 @@ var (
 // only reads. StartupTimeout bounds the entire open and RequestTimeout bounds
 // each GET, including slot admission, SDK retries and reading the response.
 type S3ReadConfig struct {
-	Client           s3store.Config
-	Bucket           string
-	Manifests        map[string]string // Publication shard to manifest SHA-256.
-	ConcurrentGets   int
-	QueryReadWorkers int // Zero and one retain the original serial range path.
-	StartupTimeout   time.Duration
-	RequestTimeout   time.Duration
-	CachePath        string // Absolute directory. An empty path and zero budget disable disk caching.
-	CacheBytes       int64
+	Client             s3store.Config
+	Bucket             string
+	Manifests          map[string]string // Publication shard to manifest SHA-256.
+	BlockUploadsPrefix string            // Discover immutable upload and seal commits.
+	RefreshInterval    time.Duration     // Zero uses the default on a discovered inventory.
+	ConcurrentGets     int
+	QueryReadWorkers   int // Zero and one retain the original serial range path.
+	StartupTimeout     time.Duration
+	RequestTimeout     time.Duration
+	CachePath          string // Absolute directory. An empty path and zero budget disable disk caching.
+	CacheBytes         int64
 }
 
 func (c S3ReadConfig) Validate(options ReaderOptions) error {
@@ -60,8 +62,14 @@ func (c S3ReadConfig) Validate(options ReaderOptions) error {
 		options.SparseIndexMinAge != 0 || options.RowReadBytes != 0 || options.LabelResidentBytes != 0 {
 		return errors.New("Prometheus S3 inventory does not support local index options")
 	}
-	if c.Bucket == "" || c.Client.Region == "" || len(c.Manifests) == 0 {
-		return errors.New("Prometheus S3 inventory requires a bucket, region and manifest pins")
+	if c.Bucket == "" || c.Client.Region == "" || len(c.Manifests) == 0 && c.BlockUploadsPrefix == "" {
+		return errors.New("Prometheus S3 inventory requires a bucket, region and manifest pins or an upload prefix")
+	}
+	if c.BlockUploadsPrefix != "" && !validBlockUploadsPrefix(c.BlockUploadsPrefix) {
+		return errors.New("Prometheus S3 block-uploads-prefix must be at most 160 letters, digits, hyphens or underscores")
+	}
+	if c.RefreshInterval < 0 || c.RefreshInterval > 0 && c.BlockUploadsPrefix == "" {
+		return errors.New("Prometheus S3 refresh interval requires a block-uploads-prefix and must be non-negative")
 	}
 	if c.Client.Endpoint != "" {
 		u, err := url.Parse(c.Client.Endpoint)
@@ -121,42 +129,18 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 	if err := cfg.Validate(options); err != nil {
 		return nil, err
 	}
-	if cfg.ConcurrentGets == 0 {
-		cfg.ConcurrentGets = defaultS3ConcurrentGets
-	}
-	if cfg.StartupTimeout == 0 {
-		cfg.StartupTimeout = defaultS3StartupTimeout
-	}
-	if cfg.RequestTimeout == 0 {
-		cfg.RequestTimeout = defaultS3RequestTimeout
-	}
-	ctx, cancel := context.WithTimeout(ctx, cfg.StartupTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s3StartupTimeout(cfg))
 	defer cancel()
-	client, err := s3store.NewClient(cfg.Client)
-	if err != nil {
-		return nil, err
-	}
-	s := s3ReadSource{client: client, bucket: cfg.Bucket, slots: make(chan struct{}, cfg.ConcurrentGets), timeout: cfg.RequestTimeout}
 	r := newReader(options)
-	r.s3QueryWorkers = min(cfg.QueryReadWorkers, cfg.ConcurrentGets)
-	r.indexCache.sparseFrames = &byteCache[blockKey, []byte]{budget: sparseFrameCacheBytes}
-	if r.caches != nil && options.PostingsCacheBytes > 0 {
-		r.indexCache.sparsePostings = &r.caches.postings
-	}
-	s.indexCache = r.indexCache
-	if cfg.CacheBytes > 0 {
-		cache, err := openS3Cache(cfg.CachePath, cfg.CacheBytes)
-		if err != nil {
-			return nil, fmt.Errorf("open Prometheus S3 cache %q: %w", cfg.CachePath, err)
-		}
-		s.cache, r.s3Cache = cache, cache
-		s.namespace = fmt.Sprintf("%q %q %q %t", cfg.Client.Endpoint, cfg.Client.Region, cfg.Bucket, cfg.Client.PathStyle)
-	}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, r.Close())
 		}
 	}()
+	s, err := newS3ReadSource(cfg, r, options)
+	if err != nil {
+		return nil, err
+	}
 	type blockID struct{ tenant, block string }
 	seen := make(map[blockID]struct{}, len(cfg.Manifests))
 	for _, shard := range slices.Sorted(maps.Keys(cfg.Manifests)) {
@@ -185,8 +169,52 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 	}
 	r.sortBlocks()
 	r.versions.enabled = true
+	if cfg.BlockUploadsPrefix != "" {
+		discovery := &s3PublicationDiscovery{source: s, prefix: cfg.BlockUploadsPrefix, timeout: s3StartupTimeout(cfg),
+			loaded: make(map[string]struct{})}
+		if err := discovery.refresh(ctx, r); err != nil {
+			return nil, err
+		}
+		r.startPublicationRefresh(discovery, cfg.RefreshInterval)
+	}
 	r.s3StartupBytesHashed = s.startupBytesHashed.Load()
 	return r, nil
+}
+
+func s3StartupTimeout(cfg S3ReadConfig) time.Duration {
+	if cfg.StartupTimeout != 0 {
+		return cfg.StartupTimeout
+	}
+	return defaultS3StartupTimeout
+}
+
+func newS3ReadSource(cfg S3ReadConfig, r *Reader, options ReaderOptions) (*s3ReadSource, error) {
+	if cfg.ConcurrentGets == 0 {
+		cfg.ConcurrentGets = defaultS3ConcurrentGets
+	}
+	if cfg.RequestTimeout == 0 {
+		cfg.RequestTimeout = defaultS3RequestTimeout
+	}
+	client, err := s3store.NewClient(cfg.Client)
+	if err != nil {
+		return nil, err
+	}
+	s := &s3ReadSource{client: client, bucket: cfg.Bucket, slots: make(chan struct{}, cfg.ConcurrentGets), timeout: cfg.RequestTimeout}
+	r.s3QueryWorkers = min(cfg.QueryReadWorkers, cfg.ConcurrentGets)
+	r.indexCache.sparseFrames = &byteCache[blockKey, []byte]{budget: sparseFrameCacheBytes}
+	if r.caches != nil && options.PostingsCacheBytes > 0 {
+		r.indexCache.sparsePostings = &r.caches.postings
+	}
+	s.indexCache = r.indexCache
+	if cfg.CacheBytes > 0 {
+		cache, err := openS3Cache(cfg.CachePath, cfg.CacheBytes)
+		if err != nil {
+			return nil, fmt.Errorf("open Prometheus S3 cache %q: %w", cfg.CachePath, err)
+		}
+		s.cache, r.s3Cache = cache, cache
+		s.namespace = fmt.Sprintf("%q %q %q %t", cfg.Client.Endpoint, cfg.Client.Region, cfg.Bucket, cfg.Client.PathStyle)
+	}
+	return s, nil
 }
 
 func (s *s3ReadSource) openPart(ctx context.Context, shard string, publication v2part.Digest, m importedInventory, entry inventoryPart) (sealedPart, error) {

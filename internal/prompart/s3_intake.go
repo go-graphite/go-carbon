@@ -90,28 +90,39 @@ func OpenIntakeJournal(ctx context.Context, cfg IntakeJournalConfig) (*IntakeJou
 // intake. A local suspend-aware clock only shortens the proof window. A
 // replacement must observe expiration against S3's Date and Last-Modified.
 type IntakeJournalLease struct {
-	journal *IntakeJournal
-	etag    string
-	start   time.Time
-	proof   time.Duration
+	journal    *IntakeJournal
+	etag       string
+	start      time.Time
+	proof      time.Duration
+	checkpoint *intakeCheckpointLease
 }
 
 func (s *IntakeJournal) Claim(ctx context.Context) (*IntakeJournalLease, error) {
+	return s.claim(ctx, nil, false, false)
+}
+
+func (s *IntakeJournal) claim(ctx context.Context, checkpoint *intakeCheckpointLease, local, requireExisting bool) (*IntakeJournalLease, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	out, err := s.get(ctx, "owner")
 	var etag string
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
+		if checkpoint != nil && requireExisting {
+			return nil, errors.New("missing Prometheus S3 journal owner record")
+		}
 	case err != nil:
 		return nil, err
 	default:
-		body, err := readIntakeObject(out, 128)
+		body, err := readIntakeObject(out, 384)
 		if err != nil {
 			return nil, err
 		}
 		etag = aws.ToString(out.ETag)
 		state, token, ok := strings.Cut(string(body), " ")
+		if token, err = parseIntakeCheckpointOwner(token, checkpoint, local); err != nil {
+			return nil, err
+		}
 		if etag == "" || !ok || len(token) != len(rand.Text()) || state != "active" && state != "released" {
 			return nil, errors.New("invalid Prometheus S3 journal owner record")
 		}
@@ -129,7 +140,7 @@ func (s *IntakeJournal) Claim(ctx context.Context) (*IntakeJournalLease, error) 
 			}
 		}
 	}
-	lease := &IntakeJournalLease{journal: s, etag: etag}
+	lease := &IntakeJournalLease{journal: s, etag: etag, checkpoint: checkpoint}
 	if err := lease.update(ctx, "active"); err != nil {
 		if intakePrecondition(err) {
 			return nil, ErrIntakeOwned
@@ -154,7 +165,14 @@ func (l *IntakeJournalLease) journalClockElapsed() time.Duration {
 
 func (l *IntakeJournalLease) update(ctx context.Context, state string) error {
 	start, proof := time.Now(), intakeProofClock()
-	etag, err := l.journal.put(ctx, "owner", l.etag, []byte(state+" "+rand.Text()))
+	body := []byte(state + " " + rand.Text())
+	if l.checkpoint != nil {
+		body = l.checkpoint.appendOwner(body)
+	}
+	etag, err := l.journal.put(ctx, "owner", l.etag, body)
+	if err != nil && l.checkpoint != nil {
+		etag, err = l.confirmOwnerUpdate(ctx, body, err)
+	}
 	if err != nil {
 		return err
 	}
@@ -165,6 +183,14 @@ func (l *IntakeJournalLease) update(ctx context.Context, state string) error {
 // Check renews before the proof is too old for a complete S3 request. An
 // expired writer can only rejoin by reopening and replaying the remote stream.
 func (l *IntakeJournalLease) Check(ctx context.Context) error {
+	if l.checkpoint != nil {
+		l.checkpoint.mu.Lock()
+		defer l.checkpoint.mu.Unlock()
+	}
+	return l.check(ctx)
+}
+
+func (l *IntakeJournalLease) check(ctx context.Context) error {
 	age := l.elapsed()
 	if age >= intakeLeaseSafe {
 		return ErrIntakeFenced
@@ -182,6 +208,10 @@ func (l *IntakeJournalLease) Check(ctx context.Context) error {
 }
 
 func (l *IntakeJournalLease) Close() error {
+	if l.checkpoint != nil {
+		l.checkpoint.mu.Lock()
+		defer l.checkpoint.mu.Unlock()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), l.journal.timeout)
 	defer cancel()
 	err := l.update(ctx, "released")
@@ -195,12 +225,19 @@ func (l *IntakeJournalLease) Close() error {
 // conflicting or ambiguous response, only identical stored bytes are a valid
 // receipt. Both operations share the original deadline.
 func (l *IntakeJournalLease) Commit(ctx context.Context, name string, frame []byte) error {
+	if l.checkpoint != nil {
+		return errors.New("Prometheus S3 journal group requires a checkpoint frontier")
+	}
+	return l.commit(ctx, name, frame)
+}
+
+func (l *IntakeJournalLease) commit(ctx context.Context, name string, frame []byte) error {
 	if int64(len(frame)) > MaxIntakeJournalBytes {
 		return fmt.Errorf("%w: journal group exceeds the object size limit", ErrIntakeJournalConflict)
 	}
 	ctx, cancel := context.WithTimeout(ctx, l.journal.timeout)
 	defer cancel()
-	if err := l.Check(ctx); err != nil {
+	if err := l.check(ctx); err != nil {
 		return err
 	}
 	if _, err := l.journal.put(ctx, name, "", frame); err != nil {

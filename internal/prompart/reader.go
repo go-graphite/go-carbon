@@ -22,34 +22,36 @@ import (
 	"github.com/prometheus/prometheus/storage"
 )
 
-// Reader owns a fixed snapshot of verified sealed TSDB inventories. Imported
-// part files must remain immutable while open. A new inventory requires a
-// new Reader.
+// Reader owns a snapshot of verified Prometheus parts. Sealed part files
+// remain immutable while open. An S3 reader configured for discovery can
+// add publications between requests.
 type Reader struct {
-	mu                   sync.RWMutex // Each request pins the snapshot until it finishes.
-	blocks               []sealedBlock
-	floatSealed          int              // Prefix of committed blocks in a writable reader.
-	floatArchived        int              // Archived and uploaded prefix of the committed blocks.
-	floatSealEnds        map[string]int64 // Per-tenant exclusive high watermark across committed seals.
-	floatOwner           bool
-	caches               *readCaches
-	indexCache           localIndexCache
-	workers              selectWorkers
-	fastRows             bool
-	s3Cache              *s3Cache
-	s3QueryWorkers       int
-	s3StartupBytesHashed uint64
-	versions             cacheVersions
+	mu                     sync.RWMutex // Each request pins the snapshot until it finishes.
+	blocks                 []sealedBlock
+	floatSealed            int              // Prefix of committed blocks in a writable reader.
+	floatArchived          int              // Archived and uploaded prefix of the committed blocks.
+	floatSealEnds          map[string]int64 // Per-tenant exclusive high watermark across committed seals.
+	floatOwner             bool
+	caches                 *readCaches
+	indexCache             localIndexCache
+	workers                selectWorkers
+	fastRows               bool
+	s3Cache                *s3Cache
+	s3QueryWorkers         int
+	s3StartupBytesHashed   uint64
+	versions               cacheVersions
+	stopPublicationRefresh func()
 }
 
 type sealedBlock struct {
-	uploaded     bool     // Independent of the native journal and seal sequence.
-	archiveLease *os.File // Pins local sparse fallbacks through a detach.
-	manifest     importedInventory
-	manifestPin  v2part.Digest // Nonzero for an inventory verified from S3.
-	native       bool          // Written by the native owner.
-	labelStart   *int64        // Nominal start for label-index discovery on a native seal.
-	parts        []sealedPart
+	uploaded       bool     // Independent of the native journal and seal sequence.
+	archiveLease   *os.File // Pins local sparse fallbacks through a detach.
+	manifest       importedInventory
+	manifestPin    v2part.Digest // Nonzero for an inventory verified from S3.
+	native         bool          // Written by the native owner.
+	labelStart     *int64        // Nominal start for label-index discovery on a native seal.
+	publicationKey string
+	parts          []sealedPart
 }
 
 type sealedPart struct {
@@ -441,6 +443,9 @@ func (b sealedBlock) close() error {
 // Close waits for selects that pinned the snapshot, then releases the data
 // files and mappings. Future selects fail with os.ErrClosed.
 func (r *Reader) Close() error {
+	if r.stopPublicationRefresh != nil {
+		r.stopPublicationRefresh()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var err error

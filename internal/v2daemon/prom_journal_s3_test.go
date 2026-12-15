@@ -13,6 +13,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -32,9 +34,11 @@ type journalObject struct {
 }
 
 type journalObjectTestServer struct {
-	mu      sync.Mutex
-	objects map[string]journalObject
-	put     func(http.ResponseWriter, *http.Request, func())
+	mu            sync.Mutex
+	objects       map[string]journalObject
+	put           func(http.ResponseWriter, *http.Request, func())
+	checkpointPut func(http.ResponseWriter, *http.Request, []byte, func())
+	gets          []string
 }
 
 func (s *journalObjectTestServer) setPut(put func(http.ResponseWriter, *http.Request, func())) {
@@ -57,13 +61,20 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
 		prefix, after := r.URL.Query().Get("prefix"), r.URL.Query().Get("start-after")
 		fmt.Fprint(w, "<ListBucketResult>")
+		var keys []string
 		for match := range s.objects {
 			if strings.HasPrefix(match, prefix) && match > after {
-				fmt.Fprint(w, "<Contents><Key>")
-				_ = xml.EscapeText(w, []byte(match))
-				fmt.Fprint(w, "</Key></Contents>")
-				break
+				keys = append(keys, match)
 			}
+		}
+		sort.Strings(keys)
+		if maxKeys, err := strconv.Atoi(r.URL.Query().Get("max-keys")); err == nil && maxKeys >= 0 && maxKeys < len(keys) {
+			keys = keys[:maxKeys]
+		}
+		for _, match := range keys {
+			fmt.Fprint(w, "<Contents><Key>")
+			_ = xml.EscapeText(w, []byte(match))
+			fmt.Fprint(w, "</Key></Contents>")
 		}
 		fmt.Fprint(w, "</ListBucketResult>")
 		return
@@ -71,6 +82,7 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	current, exists := s.objects[key]
 	switch r.Method {
 	case http.MethodGet:
+		s.gets = append(s.gets, key)
 		if !exists {
 			journalObjectError(w, 404, "NoSuchKey")
 			return
@@ -104,9 +116,11 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 			w.Header().Set("ETag", object.etag)
 			w.Header().Set("X-Amz-Checksum-Sha256", object.checksum)
 		}
-		hook := s.put
+		hook, checkpointHook := s.put, s.checkpointPut
 		s.mu.Unlock()
-		if hook != nil && strings.Contains(key, "/request-") {
+		if checkpointHook != nil {
+			checkpointHook(w, r, data, persist)
+		} else if hook != nil && strings.Contains(key, "/request-") {
 			hook(w, r, persist)
 		} else {
 			persist()

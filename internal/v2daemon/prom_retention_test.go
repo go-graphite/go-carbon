@@ -162,3 +162,30 @@ func TestPrometheusRetentionMaintenance(t *testing.T) {
 	}
 	closeArchiveTest(t, p)
 }
+
+func TestPrometheusRetentionWaitsForSealPublication(t *testing.T) {
+	cfg := PrometheusConfig{Path: t.TempDir(), SealInterval: time.Hour}
+	p := openArchiveTest(t, cfg)
+	archiveTestWrite(t, p, archiveTestDay-1, 0)
+	closeArchiveTest(t, p)
+
+	p = openArchiveTest(t, cfg)
+	defer closeArchiveTest(t, p)
+	outbox := &promBlockPublication{}
+	p.blockPublication = outbox
+	defer func() { p.blockPublication = nil }()
+
+	now := time.UnixMilli(archiveTestDay).Add(time.Hour)
+	lookup := func(string) time.Duration { return time.Minute }
+	pending := p.expirePrometheus(t.Context(), now, lookup, nil)
+	if pending.err != nil || len(pending.retired) != 0 {
+		t.Fatalf("unpublished seal expired: %+v", pending)
+	}
+	checkRetentionRows(t, p, "one", 1)
+
+	outbox.through.Store(1)
+	published := p.expirePrometheus(t.Context(), now, lookup, nil)
+	if published.err != nil || len(published.retired) != 1 {
+		t.Fatalf("published seal did not expire: %+v", published)
+	}
+}

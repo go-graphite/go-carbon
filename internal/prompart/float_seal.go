@@ -390,11 +390,8 @@ func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, f
 			return FloatSeal{}, err
 		}
 		seal.blocks = append(seal.blocks, floatSealReadBlock(p, m.LabelBounds))
-		if m.LabelBounds != nil {
-			bounds, ok := m.LabelBounds[p.desc.Tenant]
-			if !ok || bounds.MinTime > p.desc.SourceBounds.MinTime || bounds.MaxTime != p.desc.SourceBounds.MaxTime {
-				return FloatSeal{}, errors.New("label bounds differ from Prometheus seal")
-			}
+		if err := validateFloatSealLabelBounds(p.desc, m.LabelBounds); err != nil {
+			return FloatSeal{}, err
 		}
 		if stream == floatIntakeStream && seen[p.desc.Tenant] {
 			return FloatSeal{}, errors.New("duplicate tenant in Prometheus seal")
@@ -413,50 +410,61 @@ func readFloatSealManifest(root *os.Root, id v2part.PartID, first, last uint64, 
 	if err = errors.Join(err, f.Close()); err != nil {
 		return floatSealManifest{}, v2part.Digest{}, err
 	}
+	m, err := parseFloatSealManifest(raw, id, first, last, stream)
+	if err != nil {
+		return m, v2part.Digest{}, err
+	}
+	return m, sha256.Sum256(raw), nil
+}
+
+func parseFloatSealManifest(raw []byte, id v2part.PartID, first, last uint64, stream string) (floatSealManifest, error) {
 	var m floatSealManifest
 	if len(raw) > maxInventoryBytes {
-		return floatSealManifest{}, v2part.Digest{}, errors.New("Prometheus seal manifest exceeds size limit")
+		return floatSealManifest{}, errors.New("Prometheus seal manifest exceeds size limit")
 	}
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return floatSealManifest{}, v2part.Digest{}, err
+		return floatSealManifest{}, err
 	}
 	want := v2part.Provenance{Incarnation: id, Stream: stream, MinOrder: first, MaxOrder: last, Seq: last}
 	if m.Source != want || first == 0 || last < first {
-		return floatSealManifest{}, v2part.Digest{}, errors.New("invalid or discontinuous Prometheus seal")
+		return floatSealManifest{}, errors.New("invalid or discontinuous Prometheus seal")
 	}
 	seen := make(map[string]struct{}, len(m.Parts))
 	for _, name := range m.Parts {
 		decoded, err := hex.DecodeString(name)
 		if err != nil || len(decoded) != sha256.Size || name != hex.EncodeToString(decoded) {
-			return floatSealManifest{}, v2part.Digest{}, fmt.Errorf("invalid float part digest %q", name)
+			return floatSealManifest{}, fmt.Errorf("invalid float part digest %q", name)
 		}
 		if _, exists := seen[name]; exists {
-			return floatSealManifest{}, v2part.Digest{}, fmt.Errorf("repeated float part digest %q", name)
+			return floatSealManifest{}, fmt.Errorf("repeated float part digest %q", name)
 		}
 		seen[name] = struct{}{}
 	}
 	if m.LabelBounds != nil {
 		if stream != floatIntakeStream || len(m.LabelBounds) != len(m.Parts) {
-			return floatSealManifest{}, v2part.Digest{}, errors.New("invalid Prometheus seal label bounds")
+			return floatSealManifest{}, errors.New("invalid Prometheus seal label bounds")
 		}
 		for _, bounds := range m.LabelBounds {
 			if bounds.MinTime >= bounds.MaxTime {
-				return floatSealManifest{}, v2part.Digest{}, errors.New("empty Prometheus seal label bounds")
+				return floatSealManifest{}, errors.New("empty Prometheus seal label bounds")
 			}
 		}
 	}
-	for name := range m.Membership {
+	for name, ref := range m.Membership {
 		if _, ok := seen[name]; !ok || stream != floatIntakeStream {
-			return floatSealManifest{}, v2part.Digest{}, errors.New("membership index without a writable part")
+			return floatSealManifest{}, errors.New("membership index without a writable part")
+		}
+		if ref.Name != ownerMembershipFile || ref.Bytes >= math.MaxInt || ref.Bytes < uint64(len(ownerMembershipMagic)) {
+			return floatSealManifest{}, errors.New("invalid float seal membership index")
 		}
 	}
 	for name, ref := range m.LateObjects {
 		if _, ok := seen[name]; !ok || stream != floatIntakeStream || len(m.Late) != 0 ||
 			ref.Name != floatLateName(ref.SHA256) || ref.Bytes < uint64(len(floatLateMagic)+3) || ref.Bytes >= math.MaxInt {
-			return floatSealManifest{}, v2part.Digest{}, errFloatLate
+			return floatSealManifest{}, errFloatLate
 		}
 	}
-	return m, sha256.Sum256(raw), nil
+	return m, nil
 }
 
 func openFloatSealLate(ctx context.Context, part *os.Root, m floatSealManifest, name string, desc partDescriptor) (map[int][]int64, error) {
@@ -513,6 +521,16 @@ func openFloatPart(ctx context.Context, root *os.Root, digest v2part.Digest, sou
 		return sealedPart{}, err
 	}
 	return out, nil
+}
+
+func validateFloatSealLabelBounds(desc partDescriptor, labelBounds map[string]sourceBounds) error {
+	if labelBounds != nil {
+		bounds, ok := labelBounds[desc.Tenant]
+		if !ok || bounds.MinTime > desc.SourceBounds.MinTime || bounds.MaxTime != desc.SourceBounds.MaxTime {
+			return errors.New("label bounds differ from Prometheus seal")
+		}
+	}
+	return nil
 }
 
 func floatSealReadBlock(p sealedPart, labelBounds map[string]sourceBounds) sealedBlock {

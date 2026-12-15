@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -361,6 +362,16 @@ func (s *Server) launch(tenant, dir string, lock *sync.Mutex) {
 	s.active = dir
 	s.worker.Go(func() {
 		err := s.validateAndPublish(tenant, dir)
+		for delay := time.Second; errors.Is(err, prompart.ErrUploadPublication) && s.ctx.Err() == nil; delay = min(delay*2, 30*time.Second) {
+			slog.Warn("retry Prometheus S3 publication", "block", filepath.Base(dir), "error", err, "delay", delay)
+			timer := time.NewTimer(delay)
+			select {
+			case <-s.ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+				err = s.sink.Publish(s.ctx, tenant, dir)
+			}
+		}
 		if err != nil {
 			s.persistFailure(dir, err)
 		}

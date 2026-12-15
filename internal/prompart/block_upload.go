@@ -21,6 +21,7 @@ type UploadedBlocks struct {
 	dir     string
 	reader  *Reader
 	indexed bool
+	remote  *S3BlockPublisher
 }
 
 // OpenUploadedBlocks loads only committed backfills, including when the HTTP
@@ -101,6 +102,34 @@ func (s *UploadedBlocks) Publish(ctx context.Context, tenant, source string) err
 	b, err := s.open(ctx, report.Inventory, key, id)
 	if err != nil {
 		return err
+	}
+	if s.remote != nil {
+		defer b.close()
+		if err := s.remote.publishUpload(ctx, report.Inventory, b.manifest); err != nil {
+			if errors.Is(err, ErrS3Corrupt) {
+				return err
+			}
+			return fmt.Errorf("%w: %w", ErrUploadPublication, err)
+		}
+		ctx, cancel := context.WithTimeout(ctx, s.remote.limit)
+		defer cancel()
+		remoteKey := s.remote.uploadKey(tenant, id)
+		pin, err := s.remote.source.readUploadSlot(ctx, remoteKey)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrUploadPublication, err)
+		}
+		remote, err := s.remote.source.openUploadPublication(ctx, remoteKey, pin, key, id)
+		if err != nil {
+			if errors.Is(err, ErrS3Corrupt) {
+				return err
+			}
+			return fmt.Errorf("%w: %w", ErrUploadPublication, err)
+		}
+		s.reader.installUploadedBlock(remote)
+		if err := os.RemoveAll(pending); err != nil {
+			slog.Error("remove completed Prometheus import staging", "block", id, "error", err)
+		}
+		return nil
 	}
 	installed := false
 	defer func() {

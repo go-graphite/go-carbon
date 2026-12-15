@@ -1,0 +1,228 @@
+package prompart
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-graphite/go-carbon/internal/v2part"
+)
+
+type s3PublicationDiscovery struct {
+	source  *s3ReadSource
+	prefix  string
+	timeout time.Duration
+	loaded  map[string]struct{}
+}
+
+func (r *Reader) startPublicationRefresh(d *s3PublicationDiscovery, interval time.Duration) {
+	if interval == 0 {
+		interval = time.Minute
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	r.stopPublicationRefresh = func() {
+		cancel()
+		<-done
+	}
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := d.refresh(ctx, r); err != nil && ctx.Err() == nil {
+					slog.Warn("refresh Prometheus S3 publications", "error", err)
+				}
+			}
+		}
+	}()
+}
+
+// Refresh opens all newly committed inventories before exposing any of them.
+// A failed refresh leaves the previous snapshot available to queries.
+func (d *s3PublicationDiscovery) refresh(ctx context.Context, r *Reader) (err error) {
+	ctx, cancel := context.WithTimeout(ctx, d.timeout)
+	defer cancel()
+	var blocks []sealedBlock
+	defer func() {
+		if err != nil {
+			for _, block := range blocks {
+				err = errors.Join(err, block.close())
+			}
+		}
+	}()
+	var loaded []string
+	for _, kind := range []string{blockCommitRoot, sealCommitRoot} {
+		prefix := kind + d.prefix + "/"
+		seal := kind == sealCommitRoot
+		keys, err := d.source.listUploadSlots(ctx, prefix, seal)
+		if err != nil {
+			return err
+		}
+		slices.Sort(keys)
+		var owner string
+		var through uint64
+		for i, key := range keys {
+			if i != 0 && keys[i-1] == key {
+				return fmt.Errorf("%w: repeated publication key %q", ErrS3Corrupt, key)
+			}
+			identity, id, _ := strings.Cut(strings.TrimPrefix(key, prefix), "/")
+			if identity != owner {
+				owner, through = identity, 0
+			}
+			if _, found := d.loaded[key]; !found {
+				pin, err := d.source.readUploadSlot(ctx, key)
+				if err != nil {
+					return err
+				}
+				if seal {
+					opened, err := d.source.openSealPublication(ctx, key, pin, owner, through+1, id)
+					if err != nil {
+						return err
+					}
+					blocks = append(blocks, opened...)
+				} else {
+					block, err := d.source.openUploadPublication(ctx, key, pin, owner, id)
+					if err != nil {
+						return err
+					}
+					blocks = append(blocks, block)
+				}
+				loaded = append(loaded, key)
+			}
+			if seal {
+				through, _ = strconv.ParseUint(id, 10, 64)
+			}
+		}
+	}
+	if len(loaded) == 0 {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	known := make(map[[2]string]struct{})
+	for _, block := range r.blocks {
+		if block.manifest.Block != "" {
+			known[[2]string{block.manifest.Tenant, block.manifest.Block}] = struct{}{}
+		}
+	}
+	for _, block := range blocks {
+		if block.manifest.Block == "" {
+			continue
+		}
+		id := [2]string{block.manifest.Tenant, block.manifest.Block}
+		if _, ok := known[id]; ok {
+			return fmt.Errorf("%w: duplicate block %q for tenant %q", ErrS3Corrupt, id[1], id[0])
+		}
+		known[id] = struct{}{}
+	}
+	r.blocks = append(r.blocks, blocks...)
+	r.versions = cacheVersions{enabled: r.versions.enabled}
+	// The static inventory keeps its existing query priority. Dynamic
+	// inventories have a stable order across fresh opens and refreshes.
+	start := len(r.blocks) - len(blocks)
+	for start > 0 && r.blocks[start-1].publicationKey != "" {
+		start--
+	}
+	slices.SortStableFunc(r.blocks[start:], func(a, b sealedBlock) int {
+		return strings.Compare(a.publicationKey, b.publicationKey)
+	})
+	for _, key := range loaded {
+		d.loaded[key] = struct{}{}
+	}
+	return nil
+}
+
+func (s *s3ReadSource) openUploadPublication(ctx context.Context, key string, pin v2part.Digest, tenantKey, id string) (sealedBlock, error) {
+	m, err := s.readManifest(ctx, key, pin)
+	if err != nil {
+		return sealedBlock{}, err
+	}
+	if m.Block != id || uploadTenantKey(m.Tenant) != tenantKey {
+		return sealedBlock{}, fmt.Errorf("%w: inconsistent upload identity for %q", ErrS3Corrupt, key)
+	}
+	block, err := openInventoryParts(ctx, m, func(ctx context.Context, entry inventoryPart) (sealedPart, error) {
+		return s.openPart(ctx, key, pin, m, entry)
+	})
+	block.uploaded, block.manifestPin, block.publicationKey = true, pin, key
+	return block, err
+}
+
+func (s *s3ReadSource) openSealPublication(ctx context.Context, key string, pin v2part.Digest, owner string, first uint64, id string) (_ []sealedBlock, err error) {
+	var incarnation v2part.PartID
+	_, _ = hex.Decode(incarnation[:], []byte(owner))
+	last, _ := strconv.ParseUint(id, 10, 64)
+	raw, err := s.readPinned(ctx, pin, s3ObjectKey(key, "manifest", pin), pin, maxInventoryBytes)
+	if err != nil {
+		return nil, err
+	}
+	m, err := parseFloatSealManifest(raw, incarnation, first, last, floatIntakeStream)
+	if err != nil {
+		return nil, fmt.Errorf("%w: seal manifest for %q: %w", ErrS3Corrupt, key, err)
+	}
+	canonical, err := json.Marshal(m)
+	if err != nil || !bytes.Equal(raw, append(canonical, '\n')) {
+		return nil, fmt.Errorf("%w: noncanonical seal manifest for %q", ErrS3Corrupt, key)
+	}
+	blocks := make([]sealedBlock, len(m.Parts))
+	err = openLocalParts(ctx, len(blocks), func(ctx context.Context, i int) error {
+		var digest v2part.Digest
+		_, _ = hex.Decode(digest[:], []byte(m.Parts[i]))
+		raw, err := s.readPinned(ctx, pin, s3ObjectKey(key, "descriptor", digest), digest, maxDescriptorBytes)
+		if err != nil {
+			return err
+		}
+		d, err := parsePartDescriptor(raw)
+		if err != nil {
+			return err
+		}
+		if d.Source != m.Source || d.Version != compactSourceVersion || d.Group != intakeGroup ||
+			d.Series == 0 || d.Series != d.SourceRows || d.FrameTable != nil {
+			return fmt.Errorf("%w: descriptor does not match seal %q", ErrS3Corrupt, key)
+		}
+		out, err := s.openIndex(ctx, key, pin, d)
+		if err != nil {
+			return err
+		}
+		if err := s.openData(ctx, key, pin, &out); err != nil {
+			return err
+		}
+		block := floatSealReadBlock(out, m.LabelBounds)
+		block.manifestPin, block.publicationKey = pin, key
+		blocks[i] = block
+		if err := validateFloatSealLabelBounds(d, m.LabelBounds); err != nil {
+			return fmt.Errorf("%w: seal %q: %w", ErrS3Corrupt, key, err)
+		}
+		return nil
+	})
+	seen := make(map[string]struct{}, len(blocks))
+	if err == nil {
+		for _, block := range blocks {
+			tenant := block.manifest.Tenant
+			if _, exists := seen[tenant]; exists {
+				err = fmt.Errorf("%w: duplicate tenant in seal %q", ErrS3Corrupt, key)
+				break
+			}
+			seen[tenant] = struct{}{}
+		}
+	}
+	if err != nil {
+		for _, block := range blocks {
+			err = errors.Join(err, block.close())
+		}
+		return nil, err
+	}
+	return blocks, nil
+}

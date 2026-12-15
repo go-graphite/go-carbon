@@ -93,15 +93,25 @@ func (p *PrometheusStore) openRecoverySeal(ctx context.Context, file promRecover
 	if file.sequence <= p.archive.through {
 		return prompart.OpenRetiredFloatSeal(file.path, p.id, first, file.sequence)
 	}
+	var seal prompart.FloatSeal
+	var err error
 	if checkpoint {
-		seal, err := prompart.OpenCheckpointFloatSeal(ctx, file.path, p.checkpointDir(file.sequence), p.id, first, file.sequence, p.indexed)
-		if err == nil || file.sequence > p.retired.through {
-			return seal, err
-		}
+		seal, err = prompart.OpenCheckpointFloatSeal(ctx, file.path, p.checkpointDir(file.sequence), p.id, first, file.sequence, p.indexed)
 		// Once the journal is retired, open the canonical seal if an
 		// optional index could not be pinned.
 	}
-	return prompart.OpenFloatSeal(ctx, file.path, p.id, first, file.sequence, p.indexed)
+	if !checkpoint || (err != nil && file.sequence <= p.retired.through) {
+		seal, err = prompart.OpenFloatSeal(ctx, file.path, p.id, first, file.sequence, p.indexed)
+	}
+	if err != nil {
+		return seal, err
+	}
+	if p.blockPublication != nil && !seal.ExpiredParts().Empty() {
+		if err := p.blockPublication.publisher.VerifySealCommit(ctx, p.id, file.sequence, seal.ManifestDigest()); err != nil {
+			return prompart.FloatSeal{}, errors.Join(fmt.Errorf("verify expired Prometheus seal publication: %w", err), seal.Close())
+		}
+	}
+	return seal, nil
 }
 
 func (p *PrometheusStore) pruneRecoveredArchives(generations []promRecoveryFile) {
@@ -133,6 +143,12 @@ func (p *PrometheusStore) startArchive(now time.Time) {
 	n := 0
 	cutoff := now.Add(-a.policy.MinAge).UnixMilli()
 	for n < min(len(a.recent), maxInputs) && a.recent[n].view.ArchiveEligible(cutoff) {
+		if publication := p.blockPublication; publication != nil {
+			last := a.recent[n].file.sequence
+			if last > publication.through.Load() || p.checkpointPrefix != "" && last > publication.checkpoint.Load() {
+				break
+			}
+		}
 		n++
 	}
 	if n < 2 {
