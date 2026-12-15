@@ -24,109 +24,192 @@ func promSubtract(timestamp, millis int64) int64 {
 	return timestamp - millis
 }
 
-func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][]points.Point) (promRequest, error, error) {
+type promHeadAdmission struct {
+	tenant          string
+	arrival         int64
+	otlp            bool
+	minimum, cutoff int64
+	maximum         int64
+	hasMax          bool
+	head            *promHeadCensus
+	headChanges     []byte
+	rejected        error
+	accepted        map[string][]points.Point
+	batch           []prom.WriteSeries
+	ingested        int
+}
+
+func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][]points.Point, limits *prom.WriteLimits, census *promSeriesLimitIndex) (promRequest, error, error) {
 	out := req
-	out.batch = make([]prom.WriteSeries, 0, len(req.batch))
-	var rejected error
 	maximum, hasMax := p.tenantMax[req.tenant]
 	minimum, cutoff := int64(math.MinInt64), int64(math.MinInt64)
 	if hasMax {
 		minimum = promSubtract(maximum, promHeadHalfBlockMS)
 		cutoff = promSubtract(maximum, p.window.Milliseconds())
 	}
-	for _, series := range req.batch {
-		if cutover, ok := p.cutover[req.tenant]; ok {
-			var reject error
-			series, reject = freezePrometheusHistory(req.tenant, series, cutover)
-			if rejected == nil {
-				rejected = reject
+	head := p.headCensus(req.tenant)
+	previousMin, previousFloor := head.minimum, head.floor
+	a := promHeadAdmission{
+		tenant: req.tenant, arrival: req.arrival, otlp: req.otlp,
+		minimum: max(minimum, head.floor), cutoff: cutoff, maximum: maximum, hasMax: hasMax,
+		head: head, accepted: accepted, batch: make([]prom.WriteSeries, 0, len(req.batch)),
+	}
+	if census == nil {
+		for _, series := range req.batch {
+			series = p.trimPromSeries(&a, series)
+			key := p.latest.encode(series.Name)
+			previous, found := p.latest.points[string(key)]
+			if err := p.appendPromSeries(&a, series, key, previous, found); err != nil {
+				return out, a.rejected, err
 			}
 		}
-		key := p.latest.encode(series.Name)
-		previousLatest, previouslyFound := p.latest.points[string(key)]
-		latest, found := previousLatest, previouslyFound
-		if len(series.Samples) != 0 {
-			admitted, last, reject, err := p.admitTyped(req.tenant, series, key, latest, found, minimum, cutoff, accepted)
-			if rejected == nil {
-				rejected = reject
+	} else {
+		for _, series := range req.batch {
+			series = p.trimPromSeries(&a, series)
+			key := p.latest.encode(series.Name)
+			previous, found := p.latest.points[string(key)]
+			occupied := head.contains(key, previous.Timestamp, found)
+			if !req.otlp && !occupied && len(series.Data)+len(series.Samples) != 0 {
+				if err := p.checkSeriesLimit(census, limits, req.tenant, series.Name); err != nil {
+					a.reject(err)
+					continue
+				}
 			}
+			if err := p.appendPromSeries(&a, series, key, previous, found); err != nil {
+				return out, a.rejected, err
+			}
+			if !occupied {
+				latest, found := p.latest.points[string(key)]
+				if head.contains(key, latest.Timestamp, found) {
+					census.add(series.Name)
+				}
+			}
+		}
+	}
+	out.batch, out.ingested = a.batch, a.ingested
+	if a.hasMax {
+		p.finishPromHead(&out, head, previousMin, previousFloor, a.maximum, a.headChanges)
+		p.noteTenantMax(req.tenant, a.maximum, true)
+	} else if len(a.headChanges) != 0 {
+		p.finishPromHead(&out, head, previousMin, previousFloor, math.MinInt64, a.headChanges)
+	}
+	return out, a.rejected, nil
+}
+
+func (a *promHeadAdmission) reject(err error) {
+	if a.rejected == nil {
+		a.rejected = err
+	}
+}
+
+func (a *promHeadAdmission) noteLatest(timestamp int64) {
+	if !a.hasMax || timestamp > a.maximum {
+		a.maximum, a.hasMax = timestamp, true
+	}
+}
+
+func (p *PrometheusStore) trimPromSeries(a *promHeadAdmission, series prom.WriteSeries) prom.WriteSeries {
+	if cutover, ok := p.cutover[a.tenant]; ok {
+		var rejected error
+		series, rejected = freezePrometheusHistory(a.tenant, series, cutover)
+		a.reject(rejected)
+	}
+	return series
+}
+
+func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.WriteSeries, key []byte, previous promLatestPoint, found bool) error {
+	latest := previous.Point
+	hadPoint := found
+	headAppend := newPromHeadAppend()
+	if len(series.Samples) != 0 {
+		admitted, last, ingested, rejected, err := p.admitTyped(a.tenant, series, key, previous, found, a.minimum, a.cutoff, a.accepted, a.arrival, a.otlp, &headAppend)
+		a.reject(rejected)
+		if err != nil {
+			return err
+		}
+		a.ingested += ingested
+		wrote := len(admitted.Samples) != 0
+		a.head.update(&a.headChanges, key, series.Name, headAppend, previous.Timestamp, last, hadPoint, wrote)
+		if wrote {
+			a.batch = append(a.batch, admitted)
+			a.noteLatest(last)
+		}
+		return nil
+	}
+
+	series.Data = appendCreatedFloat(series.Data, series.Created, a.minimum, latestTime(latest, found))
+	latestHistogram := p.latest.histograms[string(key)] != nil
+	duplicate := false
+	data := series.Data[:0]
+	for _, point := range series.Data {
+		switch {
+		case found && point.Timestamp == latest.Timestamp && point.Timestamp >= a.minimum:
+			if latestHistogram && a.rejected == nil {
+				a.rejected = promWriteError(a.tenant, series.Name, point.Timestamp,
+					"duplicate sample for timestamp: overrides not allowed", "sample-duplicate-timestamp")
+			} else if math.Float64bits(point.Value) != math.Float64bits(latest.Value) && a.rejected == nil {
+				a.rejected = promWriteError(a.tenant, series.Name, point.Timestamp,
+					fmt.Sprintf("duplicate sample for timestamp %d; overrides not allowed: existing %g, new value %g",
+						point.Timestamp, latest.Value, point.Value), "sample-duplicate-timestamp")
+			}
+			if !latestHistogram && math.Float64bits(point.Value) == math.Float64bits(latest.Value) {
+				duplicate = true
+				a.ingested++
+			}
+			continue
+		case (point.Timestamp < a.minimum || found && point.Timestamp < latest.Timestamp) &&
+			(p.window == 0 || point.Timestamp < a.cutoff):
+			if a.rejected == nil {
+				a.rejected = p.promOutOfOrderError(a.tenant, series.Name, point.Timestamp, a.minimum, a.otlp)
+			}
+			headAppend.empty = p.window > 0
+			continue
+		case point.Timestamp >= a.minimum && (!found || point.Timestamp > latest.Timestamp):
+			latest, found, latestHistogram = point, true, false
+			headAppend.first = min(headAppend.first, point.Timestamp)
+		default:
+			if p.window == 0 || point.Timestamp < a.cutoff || found && point.Timestamp == latest.Timestamp {
+				continue
+			}
+			if p.archive.policy == nil && (promHasTimestamp(data, point.Timestamp) || promHasTimestamp(a.accepted[series.Name], point.Timestamp)) {
+				continue
+			}
+			keep, err := p.keepPrometheusLateSample(a.tenant, series.Name, prom.SelectSample{Timestamp: point.Timestamp, Value: point.Value})
 			if err != nil {
-				return out, rejected, err
+				return err
 			}
-			if len(admitted.Samples) == 0 {
+			if !keep {
 				continue
 			}
-			out.batch = append(out.batch, admitted)
-			if !hasMax || last > maximum {
-				maximum, hasMax = last, true
-			}
-			continue
-		}
-		series.Data = appendCreatedFloat(series.Data, series.Created, minimum, latestTime(latest, found))
-		latestHistogram := p.latest.histograms[string(key)] != nil
-		data := series.Data[:0]
-		for _, point := range series.Data {
-			switch {
-			case found && point.Timestamp == latest.Timestamp && point.Timestamp >= minimum:
-				if latestHistogram && rejected == nil {
-					rejected = promWriteError(req.tenant, series.Name, point.Timestamp,
-						"duplicate sample for timestamp: overrides not allowed", "sample-duplicate-timestamp")
-				} else if math.Float64bits(point.Value) != math.Float64bits(latest.Value) && rejected == nil {
-					rejected = promWriteError(req.tenant, series.Name, point.Timestamp,
-						fmt.Sprintf("duplicate sample for timestamp %d; overrides not allowed: existing %g, new value %g",
-							point.Timestamp, latest.Value, point.Value), "sample-duplicate-timestamp")
-				}
-				continue
-			case (point.Timestamp < minimum || found && point.Timestamp < latest.Timestamp) &&
-				(p.window == 0 || point.Timestamp < cutoff):
-				if rejected == nil {
-					rejected = promOutOfOrderError(req.tenant, series.Name, point.Timestamp, minimum, p.window)
-				}
-				continue
-			case point.Timestamp >= minimum && (!found || point.Timestamp > latest.Timestamp):
+			if !found || point.Timestamp > latest.Timestamp {
 				latest, found, latestHistogram = point, true, false
-			default:
-				if p.window == 0 || point.Timestamp < cutoff || found && point.Timestamp == latest.Timestamp {
-					continue
-				}
-				if p.archive.policy == nil && (promHasTimestamp(data, point.Timestamp) || promHasTimestamp(accepted[series.Name], point.Timestamp)) {
-					continue
-				}
-				keep, err := p.keepPrometheusLateSample(req.tenant, series.Name, prom.SelectSample{Timestamp: point.Timestamp, Value: point.Value})
-				if err != nil {
-					return out, rejected, err
-				}
-				if !keep {
-					continue
-				}
-				if !found || point.Timestamp > latest.Timestamp {
-					latest, found, latestHistogram = point, true, false
-				}
 			}
-			data = append(data, point)
 		}
-		if len(data) == 0 {
-			continue
-		}
-		if !slices.IsSortedFunc(data, promCompareTime) {
-			slices.SortFunc(data, promCompareTime)
-		}
-		out.batch = append(out.batch, prom.WriteSeries{Name: series.Name, Data: data})
-		if previous := accepted[series.Name]; previous != nil {
-			data = append(previous[:len(previous):len(previous)], data...)
-		}
-		accepted[series.Name] = data
-		if !previouslyFound || latest.Timestamp > previousLatest.Timestamp {
-			p.latest.advanceTyped(key, latest, nil)
-		}
-		if !hasMax || latest.Timestamp > maximum {
-			maximum, hasMax = latest.Timestamp, true
-		}
+		data = append(data, point)
 	}
-	if hasMax {
-		p.noteTenantMax(req.tenant, maximum, true)
+	a.ingested += len(data)
+	a.head.update(&a.headChanges, key, series.Name, headAppend, previous.Timestamp, latest.Timestamp, hadPoint, len(data) != 0)
+	if len(data) == 0 {
+		if duplicate {
+			p.latest.noteActivity(key, previous, a.arrival)
+		}
+		return nil
 	}
-	return out, rejected, nil
+	if !slices.IsSortedFunc(data, promCompareTime) {
+		slices.SortFunc(data, promCompareTime)
+	}
+	a.batch = append(a.batch, prom.WriteSeries{Name: series.Name, Data: data})
+	if prior := a.accepted[series.Name]; prior != nil {
+		data = append(prior[:len(prior):len(prior)], data...)
+	}
+	a.accepted[series.Name] = data
+	if !hadPoint || latest.Timestamp > previous.Timestamp {
+		p.latest.advanceTyped(key, previous.advance(latest, a.arrival), nil)
+	} else {
+		p.latest.noteActivity(key, previous, a.arrival)
+	}
+	a.noteLatest(latest.Timestamp)
+	return nil
 }
 
 func promCompareTime(a, b points.Point) int {
@@ -175,9 +258,13 @@ func promWriteError(tenant, name string, ts int64, detail, id string) error {
 		tenant, detail, id, time.UnixMilli(ts).UTC().Format(time.RFC3339Nano), prom.WriteLabelString(ls))
 }
 
-func promOutOfOrderError(tenant, name string, ts, minimum int64, window time.Duration) error {
-	if window > 0 {
-		return promWriteError(tenant, name, ts, "the sample has been rejected because another sample with a more recent timestamp has already been ingested and this sample is beyond the out-of-order time window of "+model.Duration(window).String(), "sample-timestamp-too-old")
+func (p *PrometheusStore) promOutOfOrderError(tenant, name string, ts, minimum int64, otlp bool) error {
+	if p.window > 0 {
+		err := promWriteError(tenant, name, ts, "the sample has been rejected because another sample with a more recent timestamp has already been ingested and this sample is beyond the out-of-order time window of "+model.Duration(p.window).String(), "sample-timestamp-too-old")
+		if otlp {
+			return err
+		}
+		return &promIngesterError{fmt.Sprintf("send data to ingesters: failed pushing to ingester %s: %s (sampled 1/10)", p.ingesterID, err)}
 	}
 	if ts < minimum {
 		return promWriteError(tenant, name, ts, "the sample has been rejected because its timestamp is too old", "sample-timestamp-too-old")

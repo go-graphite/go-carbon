@@ -15,7 +15,7 @@ var errTypedWrite = errors.New("native histograms are unavailable on the float l
 
 // Decode ordinary RW1 floats into reusable scratch. The owner retries with
 // the full codec when the request contains auxiliary data or histograms.
-func decodeWrite(body []byte, rich, exemplars bool, visit func([]prom.Label, []points.Point) error) error {
+func decodeWrite(body []byte, rich, exemplars bool, rule *bool, visit func([]prom.Label, []points.Point) error) error {
 	var ls []prom.Label
 	var data []points.Point
 	for len(body) != 0 {
@@ -47,6 +47,25 @@ func decodeWrite(body []byte, rich, exemplars bool, visit func([]prom.Label, []p
 				return err
 			}
 			body = body[n:]
+		case 2:
+			if !rich {
+				n := protowire.ConsumeFieldValue(num, typ, body)
+				if n < 0 {
+					return protowire.ParseError(n)
+				}
+				body = body[n:]
+				continue
+			}
+			if typ != protowire.VarintType {
+				return wrongWriteWireType(typ, "Source")
+			}
+			source, n := protowire.ConsumeVarint(body)
+			if n < 0 {
+				return protowire.ParseError(n)
+			}
+			*rule = source == 1
+			body = body[n:]
+			continue
 		case 3:
 			if rich {
 				return errTypedWrite

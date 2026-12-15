@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"mime"
 	"net"
 	"net/http"
@@ -36,14 +37,21 @@ type typedSink interface {
 	AppendPrometheusTyped(context.Context, string, []prom.WriteSeries, publicprom.AuxiliaryBatch, time.Time) (rejected, err error)
 }
 
+type typedSinkFunc func(context.Context, string, []prom.WriteSeries, publicprom.AuxiliaryBatch, time.Time) (error, error)
+
+func (f typedSinkFunc) AppendPrometheusTyped(ctx context.Context, tenant string, rows []prom.WriteSeries, aux publicprom.AuxiliaryBatch, now time.Time) (error, error) {
+	return f(ctx, tenant, rows, aux, now)
+}
+
 type Options struct {
-	OTLP           *OTLPOptions      `toml:"otlp,omitempty"`
-	Listen         string            `toml:"listen"`
-	TenantHeader   string            `toml:"tenant-header,omitempty"`
-	TokenFiles     map[string]string `toml:"token-files,omitempty"`
-	MaxLabels      uint32            `toml:"max-label-names-per-series,omitempty"`
-	MaxExemplars   int               `toml:"max-global-exemplars-per-user,omitempty"`
-	MaxMessageSize uint32            `toml:"max-message-size,omitempty"`
+	OTLP           *OTLPOptions           `toml:"otlp,omitempty"`
+	Listen         string                 `toml:"listen"`
+	TenantHeader   string                 `toml:"tenant-header,omitempty"`
+	TokenFiles     map[string]string      `toml:"token-files,omitempty"`
+	MaxLabels      uint32                 `toml:"max-label-names-per-series,omitempty"`
+	MaxExemplars   int                    `toml:"max-global-exemplars-per-user,omitempty"`
+	Limits         *prom.WriteLimitPolicy `toml:"-"`
+	MaxMessageSize uint32                 `toml:"max-message-size,omitempty"`
 }
 
 type Receiver struct {
@@ -53,6 +61,7 @@ type Receiver struct {
 	tokens    map[string][sha256.Size]byte
 	maxSize   int64
 	maxLabels int
+	limits    *prom.WriteLimitPolicy
 	exemplars bool
 	buffers   chan *writeBuffer
 	requests  chan struct{}
@@ -116,6 +125,11 @@ func New(options Options, sink Sink) (*Receiver, error) {
 		if !ok {
 			return nil, errors.New("OTLP requires a typed durable Prometheus sink")
 		}
+		if source, ok := sink.(interface {
+			AppendPrometheusOTLP(context.Context, string, []prom.WriteSeries, publicprom.AuxiliaryBatch, time.Time) (error, error)
+		}); ok {
+			otlpSink = typedSinkFunc(source.AppendPrometheusOTLP)
+		}
 		otlp = &settings
 	}
 
@@ -132,7 +146,7 @@ func New(options Options, sink Sink) (*Receiver, error) {
 		maxLabels = 30
 	}
 	rcv := &Receiver{
-		sink: sink, now: time.Now, header: header, tokens: tokens, maxSize: maxSize, maxLabels: maxLabels, exemplars: options.MaxExemplars > 0,
+		sink: sink, now: time.Now, header: header, tokens: tokens, maxSize: maxSize, maxLabels: maxLabels, limits: options.Limits, exemplars: options.MaxExemplars > 0,
 		buffers: make(chan *writeBuffer, 8), requests: make(chan struct{}, 32),
 		listener: listener, done: make(chan struct{}),
 	}
@@ -261,7 +275,7 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "decompress snappy: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	collector := writeSeriesCollector{tenant: tenant, now: rcv.now(), maxLabels: rcv.maxLabels}
+	collector := newWriteCollector(tenant, rcv.now(), rcv.maxLabels, false, rcv.limits.Snapshot().ForTenant(tenant))
 	if rw2 {
 		var aux publicprom.AuxiliaryBatch
 		counts, err := decodeWriteV2(buffer.raw, &collector, &aux, rcv.exemplars)
@@ -280,12 +294,12 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(collector.batch) != 0 || !aux.Empty() {
 			rejected, err = typed.AppendPrometheusTyped(r.Context(), tenant, collector.batch, aux, collector.now)
 		}
-		writeResult(w, collector.rejected, rejected, err)
+		writeResult(w, r, collector.rejected, rejected, err)
 		return
 	}
-	err = decodeWrite(buffer.raw, rich, rcv.exemplars, collector.add)
+	err = decodeWrite(buffer.raw, rich, rcv.exemplars, &collector.rule, collector.add)
 	if rich && errors.Is(err, errTypedWrite) {
-		collector.batch, collector.rejected = nil, nil
+		collector.batch, collector.rejected, collector.rule = nil, nil, false
 		var aux publicprom.AuxiliaryBatch
 		if err := decodeTypedWriteV1(buffer.raw, &collector, &aux, rcv.exemplars); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -293,9 +307,9 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var rejected, err error
 		if len(collector.batch) != 0 || !aux.Empty() {
-			rejected, err = typed.AppendPrometheusTyped(r.Context(), tenant, collector.batch, aux, collector.now)
+			rejected, err = appendWriteV1(r.Context(), typed, collector, aux)
 		}
-		writeResult(w, collector.rejected, rejected, err)
+		writeResult(w, r, collector.rejected, rejected, err)
 		return
 	}
 	if err != nil {
@@ -304,18 +318,46 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var rejected, commitErr error
 	if len(collector.batch) != 0 {
-		rejected, commitErr = rcv.sink.AppendPrometheus(r.Context(), tenant, collector.batch)
+		if rich {
+			rejected, commitErr = appendWriteV1(r.Context(), typed, collector, publicprom.AuxiliaryBatch{})
+		} else {
+			rejected, commitErr = rcv.sink.AppendPrometheus(r.Context(), tenant, collector.batch)
+		}
 	}
-	writeResult(w, collector.rejected, rejected, commitErr)
+	writeResult(w, r, collector.rejected, rejected, commitErr)
 }
 
-func writeResult(w http.ResponseWriter, invalid, rejected, err error) {
+func appendWriteV1(ctx context.Context, sink typedSink, req writeSeriesCollector, aux publicprom.AuxiliaryBatch) (error, error) {
+	if req.rule {
+		if rules, ok := sink.(interface {
+			AppendPrometheusRules(context.Context, string, []prom.WriteSeries, publicprom.AuxiliaryBatch, time.Time) (error, error)
+		}); ok {
+			return rules.AppendPrometheusRules(ctx, req.tenant, req.batch, aux, req.now)
+		}
+	}
+	return sink.AppendPrometheusTyped(ctx, req.tenant, req.batch, aux, req.now)
+}
+
+func writeResult(w http.ResponseWriter, r *http.Request, invalid, rejected, err error) {
 	if err != nil {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "durable write unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if invalid != nil {
+	var rateErr *prom.WriteRateError
+	if rejected != nil && errors.As(rejected, &rateErr) {
+		w.Header().Set("Retry-After", retryAfter(r.Header.Get("Retry-Attempt")))
+		for _, kind := range []string{"Samples", "Histograms", "Exemplars"} {
+			header := "X-Prometheus-Remote-Write-" + kind + "-Written"
+			if w.Header().Get(header) != "" {
+				w.Header().Set(header, "0")
+			}
+		}
+		http.Error(w, rejected.Error(), http.StatusTooManyRequests)
+		return
+	}
+	var ingester interface{ PromIngesterError() }
+	if invalid != nil && !errors.As(rejected, &ingester) {
 		rejected = invalid
 	}
 	if rejected != nil {
@@ -336,4 +378,14 @@ func (rcv *Receiver) authorized(tenant string, values []string) bool {
 	expected, ok := rcv.tokens[tenant]
 	actual := sha256.Sum256([]byte(token))
 	return subtle.ConstantTimeCompare(expected[:], actual[:]) == 1 && ok
+}
+
+func retryAfter(attempt string) string {
+	n, err := strconv.Atoi(attempt)
+	if err != nil || n < 1 {
+		n = 1
+	}
+	delay := 6 << min(n-1, 4)
+	jitter := delay / 2
+	return strconv.Itoa(min(96, max(6, delay+rand.IntN(2*jitter+1)-jitter)))
 }

@@ -16,7 +16,9 @@ import (
 // This keeps repeated label text out of every series' admission entry.
 type promLatest struct {
 	tokens           map[string]uint64
-	points           map[string]points.Point
+	points           map[string]promLatestPoint
+	names            []string
+	nextRef          uint64
 	histograms       map[string]*histogramwire.Histogram
 	histogramUpdates map[string]*histogramwire.Histogram
 	key              []byte
@@ -25,14 +27,47 @@ type promLatest struct {
 	updates   []byte
 }
 
+type promLatestPoint struct {
+	points.Point
+	receivedMS int64
+	ref        uint64
+}
+
+func (l *promLatest) intern(token string) uint64 {
+	id := uint64(len(l.names))
+	l.tokens[token] = id
+	l.names = append(l.names, token)
+	return id
+}
+
+func (entry promLatestPoint) advance(point points.Point, receivedMS int64) promLatestPoint {
+	entry.Point = point
+	entry.receivedMS = max(entry.receivedMS, receivedMS)
+	return entry
+}
+
+func (l *promLatest) setPoint(key []byte, entry promLatestPoint) {
+	if entry.ref == 0 {
+		l.nextRef++
+		entry.ref = l.nextRef
+	}
+	l.points[string(key)] = entry
+}
+
+func (l *promLatest) noteActivity(key []byte, entry promLatestPoint, receivedMS int64) {
+	if receivedMS > entry.receivedMS {
+		entry.receivedMS = receivedMS
+		l.points[string(key)] = entry
+	}
+}
+
 func (l *promLatest) encode(name string) []byte {
 	key := l.key[:0]
 	for token := range strings.SplitSeq(name, "#") {
 		id, ok := l.tokens[token]
 		if !ok {
-			id = uint64(len(l.tokens))
 			token = strings.Clone(token)
-			l.tokens[token] = id
+			id = l.intern(token)
 			l.newTokens = append(l.newTokens, token)
 		}
 		key = binary.AppendUvarint(key, id)
@@ -43,21 +78,17 @@ func (l *promLatest) encode(name string) []byte {
 
 func (l *promLatest) note(key []byte, last points.Point, histogram *histogramwire.Histogram) {
 	if old, ok := l.points[string(key)]; !ok || last.Timestamp > old.Timestamp {
-		l.advanceTyped(key, last, histogram)
+		l.advanceTyped(key, old.advance(last, 0), histogram)
 	}
 }
 
 // advance records the already encoded key once for the current seal. The
 // asynchronous sealer takes the buffer at a committed group boundary.
-func (l *promLatest) advance(key []byte, point points.Point) {
-	l.points[string(key)] = point
+func (l *promLatest) advanceTyped(key []byte, entry promLatestPoint, histogram *histogramwire.Histogram) {
+	l.setPoint(key, entry)
 	l.updates = protowire.AppendBytes(l.updates, key)
-	l.updates = binary.LittleEndian.AppendUint64(l.updates, uint64(point.Timestamp))
-	l.updates = binary.LittleEndian.AppendUint64(l.updates, math.Float64bits(point.Value))
-}
-
-func (l *promLatest) advanceTyped(key []byte, point points.Point, histogram *histogramwire.Histogram) {
-	l.advance(key, point)
+	l.updates = binary.LittleEndian.AppendUint64(l.updates, uint64(entry.Timestamp))
+	l.updates = binary.LittleEndian.AppendUint64(l.updates, math.Float64bits(entry.Value))
 	l.setHistogram(key, histogram, true)
 }
 

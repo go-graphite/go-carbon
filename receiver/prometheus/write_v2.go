@@ -70,7 +70,7 @@ func decodeWriteV2(body []byte, collector *writeSeriesCollector, aux *publicprom
 			if err != nil {
 				return writeCounts{}, err
 			}
-			appendMetadata(aux, publicprom.MetricMetadata{
+			collector.appendMetadata(aux, publicprom.MetricMetadata{
 				MetricFamilyName: decoded.Get(prom.NameLabel), Type: publicprom.MetadataTypeNumber(string(m.Type)), Help: m.Help, Unit: m.Unit,
 			})
 		}

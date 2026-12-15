@@ -67,9 +67,28 @@ func (c *writeSeriesCollector) addTyped(ls []prom.Label, series prom.WriteSeries
 	}
 }
 
+// OTLP retains its original metadata validation until it adopts tenant admission.
 func appendMetadata(aux *publicprom.AuxiliaryBatch, m publicprom.MetricMetadata) {
-	const maxLength = 1024
-	if m.MetricFamilyName == "" || len(m.MetricFamilyName) > maxLength || len(m.Unit) > maxLength {
+	var collector writeSeriesCollector
+	collector.appendMetadata(aux, m)
+}
+
+func (c *writeSeriesCollector) appendMetadata(aux *publicprom.AuxiliaryBatch, m publicprom.MetricMetadata) {
+	maxLength := 1024
+	if c.metadataLength != nil {
+		maxLength = *c.metadataLength
+		switch {
+		case m.MetricFamilyName == "":
+			c.reject(fmt.Errorf("received a metric metadata with no metric name (err-mimir-metadata-missing-metric-name)"))
+			return
+		case len(m.MetricFamilyName) > maxLength:
+			c.reject(fmt.Errorf("received a metric metadata whose metric name length exceeds the limit, metric name: '%.200s' (err-mimir-metric-name-too-long)"+tenantLimitHelp, m.MetricFamilyName, "validation.max-metadata-length"))
+			return
+		case len(m.Unit) > maxLength:
+			c.reject(fmt.Errorf("received a metric metadata whose unit name length exceeds the limit, unit: '%.200s' metric name: '%.200s' (err-mimir-unit-too-long)"+tenantLimitHelp, m.Unit, m.MetricFamilyName, "validation.max-metadata-length"))
+			return
+		}
+	} else if m.MetricFamilyName == "" || len(m.MetricFamilyName) > maxLength || len(m.Unit) > maxLength {
 		return
 	}
 	if len(m.Help) > maxLength {
