@@ -55,6 +55,29 @@ write epoch. The copied bytes retain their original format and store-local
 keys, so the existing offline readers can open them. Ownership changes and
 installation into a writable owner use a separate workflow.
 
+## Verify a writable Prometheus checkpoint
+
+Stop the owner before running the verifier, or run it against an offline copy
+of the owner root. Use the root configured in `[v2]`.
+
+```sh
+storectl verify-checkpoint -root /absolute/path/to/owner
+```
+
+The command acquires the existing store lock and checks the checkpoint chain,
+the seals and their canonical parts. It prints the last verified sequence,
+the last sequence eligible for journal retirement, the seal count and the
+number of journal groups left beyond the checkpoint. Optional query indexes
+can be rebuilt from the canonical parts.
+
+Set `checkpoint-retire-journal = true` in `[v2.prometheus]` to let a writable
+owner retire a journal group after its checkpoint and retirement marker are
+durable. A new owner can open a consistent offline copy with the owner ID,
+native seals, compacted archives if present, checkpoint files and an empty
+journal directory when every group has been checkpointed and retired. Copy any remaining journal tail
+with the checkpoint. Keep the legacy binary out of stores that have retired
+journal groups. Disabling the setting stops new retirement on this version.
+
 ## Plugins
 
 Downstream builds may replace `site_commands.go` to compile site commands into storectl.

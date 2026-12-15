@@ -10,6 +10,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestFloatSealCheckpointIndex(t *testing.T) {
@@ -29,7 +30,7 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteFloatSealIndexes(t.Context(), indexes, seal); err != nil {
+	if err := WriteFloatSealIndexes(t.Context(), indexes, seal, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := seal.Close(); err != nil {
@@ -45,15 +46,28 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	packed := encoder.EncodeAll(valid, []byte(floatIndexCompressedMagic))
 	for _, test := range []struct {
 		name string
 		data []byte
 	}{
 		{name: "indexed", data: valid},
+		{name: "compressed index", data: packed},
+		{name: "truncated compressed index", data: packed[:len(packed)-1]},
+		{name: "missing index"},
 		{name: "corrupt index", data: append(bytes.Clone(valid), 0)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if err := os.WriteFile(indexPath, test.data, 0600); err != nil {
+			data := test.data
+			if data == nil {
+				data = valid
+			}
+			if err := os.WriteFile(indexPath, data, 0600); err != nil {
 				t.Fatal(err)
 			}
 			recovered, err := OpenCheckpointFloatSeal(t.Context(), sealPath, indexes, id, 1, 2, true)
@@ -66,6 +80,17 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 			part := recovered.blocks[0].parts[0]
 			if part.floatLazy == nil || part.floatLazy.opened != nil || part.data != nil {
 				t.Fatal("startup opened sealed rows")
+			}
+			if test.data == nil {
+				if err := os.Remove(indexPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.name == "compressed index" {
+				part := recovered.blocks[0].parts[0]
+				if _, _, err := readFloatIndexCheckpoint(indexPath, part.desc, part.floatLazy.digest); err != nil {
+					t.Fatalf("read compressed index: %v", err)
+				}
 			}
 			r := NewFloatReader(ReaderOptions{BlocksCacheBytes: 1 << 20})
 			r.InstallFloatSeal(recovered, 0)

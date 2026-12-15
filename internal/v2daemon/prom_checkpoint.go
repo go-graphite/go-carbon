@@ -20,13 +20,15 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
+	publicprom "github.com/go-graphite/go-carbon/prom"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const (
-	promCheckpointName  = "latest"
-	promCheckpointMagic = "GCPSEAL1"
-	promCheckpointLimit = 256 << 20
+	promCheckpointName           = "latest"
+	promCheckpointMagic          = "GCPSEAL1"
+	promCheckpointRetirableMagic = "GCPSEAL2"
+	promCheckpointLimit          = 256 << 20
 
 	// Group sizes use at most five bits. The high bit marks groups with
 	// metadata, exemplars or head census changes to replay from the journal.
@@ -39,6 +41,7 @@ type promCheckpointDelta struct {
 	tokenBase  int
 	tokens     []string
 	updates    []byte
+	auxiliary  []byte
 	tenantMax  map[string]int64
 	groups     []promCheckpointGroup
 	histograms map[string]*histogramwire.Histogram
@@ -68,8 +71,15 @@ func (p *PrometheusStore) checkpointDir(last uint64) string {
 // is published. The chain binds the incremental token IDs to the exact
 // prefix that supplied them. A missing link invalidates the whole checkpoint.
 func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.FloatSeal, first, last uint64, prior v2part.Digest, delta promCheckpointDelta) (v2part.Digest, error) {
+	if p.checkpointStage != nil {
+		p.checkpointStage("before-checkpoint")
+	}
 	var zero v2part.Digest
-	header := append([]byte(promCheckpointMagic), p.id[:]...)
+	magic := promCheckpointMagic
+	if p.retireJournal {
+		magic = promCheckpointRetirableMagic
+	}
+	header := append([]byte(magic), p.id[:]...)
 	header = binary.LittleEndian.AppendUint64(header, first)
 	header = binary.LittleEndian.AppendUint64(header, last)
 	header = append(header, prior[:]...)
@@ -112,6 +122,9 @@ func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.Flo
 		footer = binary.LittleEndian.AppendUint64(footer, uint64(info.Size()))
 		footer = binary.LittleEndian.AppendUint64(footer, uint64(info.ModTime().UnixNano()))
 	}
+	if p.retireJournal {
+		footer = protowire.AppendBytes(footer, delta.auxiliary)
+	}
 	// Old float-only checkpoints have no extension and keep their format.
 	if len(delta.histograms) != 0 {
 		footer = binary.AppendUvarint(footer, uint64(len(delta.histograms)))
@@ -137,7 +150,7 @@ func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.Flo
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return zero, err
 	}
-	if err := prompart.WriteFloatSealIndexes(ctx, dir, seal); err != nil {
+	if err := prompart.WriteFloatSealIndexes(ctx, dir, seal, p.retireJournal); err != nil {
 		return zero, err
 	}
 	temp := filepath.Join(dir, promCheckpointName+".tmp")
@@ -166,8 +179,14 @@ func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.Flo
 	if err = errors.Join(err, f.Close()); err != nil {
 		return zero, err
 	}
+	if p.checkpointStage != nil {
+		p.checkpointStage("before-rename")
+	}
 	if err := os.Rename(temp, filepath.Join(dir, promCheckpointName)); err != nil {
 		return zero, err
+	}
+	if p.checkpointStage != nil {
+		p.checkpointStage("after-rename")
 	}
 	if err := syncPrometheusDir(dir); err != nil {
 		return zero, err
@@ -225,8 +244,10 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 	}
 	in := &promCheckpointInput{raw: body}
 	manifest := seal.ManifestDigest()
-	if string(in.bytes(len(promCheckpointMagic))) != promCheckpointMagic ||
-		!bytes.Equal(in.bytes(len(p.id)), p.id[:]) ||
+	magic := string(in.bytes(len(promCheckpointMagic)))
+	portable := magic == promCheckpointRetirableMagic
+	if (!portable && (magic != promCheckpointMagic || p.retireJournal || first <= p.retired.through)) ||
+		last == math.MaxUint64 || !bytes.Equal(in.bytes(len(p.id)), p.id[:]) ||
 		binary.LittleEndian.Uint64(in.bytes(8)) != first ||
 		binary.LittleEndian.Uint64(in.bytes(8)) != last ||
 		!bytes.Equal(in.bytes(sha256.Size), p.checkpointChain[:]) ||
@@ -275,34 +296,54 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 	}
 
 	groups := in.count(17)
-	if in.err != nil || groups == 0 || groups > len(journal) {
+	if in.err != nil || groups == 0 {
 		return 0, errPromCheckpoint
 	}
 	expected := first
-	for i, file := range journal[:groups] {
+	var covered int
+	var hasAuxiliary bool
+	for range groups {
 		group := in.bytes(17)
 		if in.err != nil {
 			return 0, errPromCheckpoint
 		}
 		size := uint64(group[0] &^ promCheckpointAuxGroup)
-		if file.sequence != expected || size == 0 || size > inputlog.MaxRequestGroup ||
-			expected > last || size > last-expected+1 {
+		if size == 0 || size > inputlog.MaxRequestGroup || expected > last || size > last-expected+1 ||
+			expected <= p.retired.through && size-1 > p.retired.through-expected {
 			return 0, errPromCheckpoint
 		}
-		info, err := os.Stat(file.path)
-		if err != nil {
-			return 0, err
-		}
-		if uint64(info.Size()) != binary.LittleEndian.Uint64(group[1:]) ||
-			uint64(info.ModTime().UnixNano()) != binary.LittleEndian.Uint64(group[9:]) {
-			return 0, fmt.Errorf("%w: journal group %d changed", errPromCheckpoint, i)
-		}
-		if group[0]&promCheckpointAuxGroup != 0 {
-			if err := auxiliary.restore(p, file, size); err != nil {
+		groupAuxiliary := group[0]&promCheckpointAuxGroup != 0
+		hasAuxiliary = hasAuxiliary || groupAuxiliary
+		if covered < len(journal) && journal[covered].sequence == expected {
+			file := journal[covered]
+			info, err := os.Stat(file.path)
+			if err != nil {
 				return 0, err
 			}
+			if uint64(info.Size()) != binary.LittleEndian.Uint64(group[1:]) ||
+				uint64(info.ModTime().UnixNano()) != binary.LittleEndian.Uint64(group[9:]) {
+				return 0, fmt.Errorf("%w: journal group %d changed", errPromCheckpoint, expected)
+			}
+			if !portable && groupAuxiliary {
+				if err := auxiliary.restore(p, file, size); err != nil {
+					return 0, err
+				}
+			}
+			covered++
+		} else if !portable || expected > p.retired.through ||
+			covered < len(journal) && journal[covered].sequence < expected {
+			return 0, fmt.Errorf("%w: missing journal group %d", errPromCheckpoint, expected)
 		}
 		expected += size
+	}
+	if portable {
+		data := in.text()
+		if in.err != nil || hasAuxiliary != (len(data) != 0) {
+			return 0, errPromCheckpoint
+		}
+		if err := p.restoreCheckpointAuxiliary(ctx, data); err != nil {
+			return 0, err
+		}
 	}
 	if len(in.raw) != 0 {
 		for range in.count(2) {
@@ -321,11 +362,12 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 			p.latest.setHistogram(key, h, false)
 		}
 	}
-	if expected != last+1 || len(in.raw) != 0 || in.err != nil {
+	if expected != last+1 || len(in.raw) != 0 || in.err != nil ||
+		last == p.retired.through && sum != p.retired.digest {
 		return 0, errPromCheckpoint
 	}
 	p.checkpointChain = sum
-	return groups, nil
+	return covered, nil
 }
 
 func (p *PrometheusStore) noteTenantMax(tenant string, ts int64, checkpoint bool) {
@@ -339,4 +381,34 @@ func (p *PrometheusStore) noteTenantMax(tenant string, ts int64, checkpoint bool
 		}
 		p.delta.tenantMax[tenant] = ts
 	}
+}
+
+// Copy the journal's auxiliary records without its sealed sample payloads.
+// Their original order preserves metadata arrival, the exemplar ring and
+// head census transitions.
+func appendPromCheckpointAuxiliary(dst []byte, req promRequest) []byte {
+	record := protowire.AppendString(nil, req.tenant)
+	return protowire.AppendBytes(dst, appendPromJournalAuxiliary(record, req))
+}
+
+func (p *PrometheusStore) restoreCheckpointAuxiliary(ctx context.Context, data []byte) error {
+	in := &promCheckpointInput{raw: data}
+	var replay promJournalReplay
+	for len(in.raw) != 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		record := in.text()
+		_, n := protowire.ConsumeString(record)
+		if in.err != nil || n < 0 || n >= len(record) || record[n] != promJournalAuxiliary {
+			return errPromCheckpoint
+		}
+		err := replay.visit(record, false, nil, func(tenant string, batch publicprom.AuxiliaryBatch, arrival int64) {
+			p.aux.apply(tenant, batch, arrival)
+		}, p.restorePromHead)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

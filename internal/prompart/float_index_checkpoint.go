@@ -13,21 +13,34 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/klauspost/compress/zstd"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-const floatIndexCheckpointMagic = "GCPFIDX1"
+const (
+	floatIndexCheckpointMagic    = "GCPFIDX1"
+	floatIndexCompressedMagic    = "GCPFIDXZ"
+	maxFloatIndexCheckpointBytes = 1 << 30
+)
 
 var errFloatIndexCheckpoint = errors.New("invalid float index checkpoint")
 
 // WriteFloatSealIndexes persists the already verified seal's query indexes.
 // These files derive from the canonical parts and never replace them.
-func WriteFloatSealIndexes(ctx context.Context, dir string, seal FloatSeal) error {
+func WriteFloatSealIndexes(ctx context.Context, dir string, seal FloatSeal, compressed bool) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
+	var encoder *zstd.Encoder
+	if compressed {
+		encoder, err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
+		if err != nil {
+			return err
+		}
+		defer encoder.Close()
+	}
 	for _, block := range seal.blocks {
 		for _, part := range block.parts {
 			if err := ctx.Err(); err != nil {
@@ -38,7 +51,7 @@ func WriteFloatSealIndexes(ctx context.Context, dir string, seal FloatSeal) erro
 				return err
 			}
 			digest := sha256.Sum256(raw)
-			if err := writeFloatIndexCheckpoint(root, digest, &part); err != nil {
+			if err := writeFloatIndexCheckpoint(root, digest, &part, encoder); err != nil {
 				return err
 			}
 		}
@@ -50,7 +63,7 @@ func floatIndexCheckpointName(digest v2part.Digest) string {
 	return indexImageName(digest)
 }
 
-func writeFloatIndexCheckpoint(root *os.Root, digest v2part.Digest, p *sealedPart) (err error) {
+func writeFloatIndexCheckpoint(root *os.Root, digest v2part.Digest, p *sealedPart, encoder *zstd.Encoder) (err error) {
 	index := p.index
 	if index == nil {
 		b := newQueryIndexBuilder()
@@ -100,6 +113,13 @@ func writeFloatIndexCheckpoint(root *os.Root, digest v2part.Digest, p *sealedPar
 		}
 	}
 	sum := sha256.Sum256(out)
+	out = append(out, sum[:]...)
+	if encoder != nil {
+		packed := encoder.EncodeAll(out, []byte(floatIndexCompressedMagic))
+		if len(packed) < len(out) {
+			out = packed
+		}
+	}
 	name := floatIndexCheckpointName(digest)
 	temp := name + ".tmp"
 	if err := root.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -110,9 +130,7 @@ func writeFloatIndexCheckpoint(root *os.Root, digest v2part.Digest, p *sealedPar
 		return err
 	}
 	defer root.Remove(temp)
-	if _, err = f.Write(out); err == nil {
-		_, err = f.Write(sum[:])
-	}
+	_, err = f.Write(out)
 	if err == nil {
 		err = filesync.File(f)
 	}
@@ -175,13 +193,23 @@ func readFloatIndexCheckpoint(path string, d partDescriptor, digest v2part.Diges
 	defer f.Close()
 	// The canonical index contains all the same rows plus repeated labels.
 	// Allow room for fixed-width IDs and the postings directory.
-	const maxFloatIndexBytes = 1 << 30
-	raw, err := io.ReadAll(io.LimitReader(f, maxFloatIndexBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(f, maxFloatIndexCheckpointBytes+1))
 	if err != nil {
 		return nil, nil, err
 	}
+	if bytes.HasPrefix(raw, []byte(floatIndexCompressedMagic)) {
+		decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxFloatIndexCheckpointBytes))
+		if err != nil {
+			return nil, nil, err
+		}
+		raw, err = decoder.DecodeAll(raw[len(floatIndexCompressedMagic):], nil)
+		decoder.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	const header = len(floatIndexCheckpointMagic) + sha256.Size
-	if len(raw) < header+sha256.Size || len(raw) > maxFloatIndexBytes {
+	if len(raw) < header+sha256.Size || len(raw) > maxFloatIndexCheckpointBytes {
 		return nil, nil, errFloatIndexCheckpoint
 	}
 	body, checksum := raw[:len(raw)-sha256.Size], raw[len(raw)-sha256.Size:]

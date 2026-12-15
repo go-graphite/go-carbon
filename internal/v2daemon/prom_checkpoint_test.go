@@ -36,7 +36,7 @@ func TestPrometheusSealCheckpointReplay(t *testing.T) {
 		}},
 		{name: "foreign version", mutate: func(t *testing.T, latest, _ string) {
 			raw := readPromCheckpointTest(t, latest)
-			raw[len(promCheckpointMagic)-1] = '2'
+			raw[len(promCheckpointMagic)-1] = '9'
 			sum := sha256.Sum256(raw[:len(raw)-sha256.Size])
 			copy(raw[len(raw)-sha256.Size:], sum[:])
 			writePromCheckpointTest(t, latest, raw)

@@ -35,9 +35,11 @@ type PrometheusConfig struct {
 	Reader           prompart.ReaderOptions
 	MaxExemplars     int
 	Archive          *PrometheusArchivePolicy
+	RetireJournal    bool
 	Cutover          map[string]int64 // Lower inclusive write bound for mounted tenants.
 	Limits           *prom.WriteLimitPolicy
 	ActivityTimeout  time.Duration
+	checkpointStage  func(string)
 }
 
 type promRequest struct {
@@ -65,6 +67,7 @@ type promSealResult struct {
 	seal       prompart.FloatSeal
 	last       uint64
 	checkpoint v2part.Digest
+	retired    promJournalRetirement
 	err        error
 }
 
@@ -107,6 +110,9 @@ type PrometheusStore struct {
 	accountingFailed bool
 	delta            promCheckpointDelta
 	checkpointChain  v2part.Digest
+	retireJournal    bool
+	checkpointStage  func(string)
+	retired          promJournalRetirement
 	window           time.Duration
 	interval         time.Duration
 	maxRows          int
@@ -138,14 +144,15 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	p := &PrometheusStore{
 		reader: prompart.NewFloatReader(cfg.Reader), indexed: cfg.Reader.BlocksCacheBytes > 0 || cfg.Reader.PostingsCacheBytes > 0,
 		root: lock, journal: filepath.Join(cfg.Path, "prometheus", "input-log"), parts: filepath.Join(cfg.Path, "prometheus", "parts"),
-		checkpoints: filepath.Join(cfg.Path, "prometheus", "checkpoints"),
-		archive:     promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
-		cutover:     maps.Clone(cfg.Cutover),
-		latest:      promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
-		tenantMax:   make(map[string]int64),
-		heads:       make(map[string]*promHeadCensus),
-		limits:      cfg.Limits, activityTimeout: cfg.ActivityTimeout, rates: make(map[string]promIngestionRate),
-		aux:    promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: cfg.MaxExemplars},
+		checkpoints:   filepath.Join(cfg.Path, "prometheus", "checkpoints"),
+		retireJournal: cfg.RetireJournal, checkpointStage: cfg.checkpointStage,
+		archive:   promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
+		cutover:   maps.Clone(cfg.Cutover),
+		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
+		tenantMax: make(map[string]int64),
+		heads:     make(map[string]*promHeadCensus),
+		limits:    cfg.Limits, activityTimeout: cfg.ActivityTimeout, rates: make(map[string]promIngestionRate),
+		aux:    promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: cfg.MaxExemplars, recovering: true},
 		window: cfg.OutOfOrderWindow, interval: cfg.SealInterval, maxRows: cfg.SealMaxRows,
 		writes: make(chan promWrite), stop: make(chan struct{}), done: make(chan struct{}),
 	}
@@ -207,6 +214,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err := p.recover(ctx); err != nil {
 		return nil, err
 	}
+	p.aux.recovering = false
 	// Mimir rebuilds quota-managed metadata from subsequent writes.
 	for tenant, auxiliary := range p.aux.tenants {
 		limits := p.limits.Snapshot().ForTenant(tenant)
@@ -250,6 +258,10 @@ func openPrometheusID(dir string) (id v2part.PartID, err error) {
 		}
 		return id, os.Rename(temp, name)
 	}
+	return decodePrometheusID(raw, err)
+}
+
+func decodePrometheusID(raw []byte, err error) (id v2part.PartID, _ error) {
 	if err != nil {
 		return id, err
 	}
@@ -415,6 +427,7 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 		payloads := make([][]byte, 0, len(writes))
 		var auxRequests [inputlog.MaxRequestGroup]promRequest
 		hasAux := false
+		var auxiliary []byte
 		var metadata promMetadataAdmission
 		var ingested [inputlog.MaxRequestGroup]int
 		for i, w := range writes {
@@ -446,6 +459,9 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 			if len(req.batch) == 0 && req.aux.Empty() && len(req.head) == 0 {
 				continue
 			}
+			if p.retireJournal && (!req.aux.Empty() || len(req.head) != 0) {
+				auxiliary = appendPromCheckpointAuxiliary(auxiliary, req)
+			}
 			if len(req.head) != 0 {
 				hasAux = true
 			}
@@ -470,6 +486,8 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 			} else {
 				p.sequence += uint64(len(payloads))
 				p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: hasAux})
+				p.delta.auxiliary = append(p.delta.auxiliary, auxiliary...)
+				p.bytes += len(auxiliary)
 				p.err = p.publishHead(batches)
 				if p.err == nil && hasAux {
 					p.auxMu.Lock()
@@ -527,18 +545,22 @@ func (p *PrometheusStore) startSeal() {
 	}
 	first, last, pending := p.sealed+1, p.sequence, p.pending
 	prior, delta := p.checkpointChain, p.takeCheckpoint()
+	retired := p.retired
 	p.pending, p.rows, p.bytes, p.pendingBlocks = nil, 0, 0, 0
 	p.sealing = make(chan promSealResult, 1)
 	go func(done chan<- promSealResult) {
 		ctx := context.Background()
 		head, _, err := p.preparePrometheusHead(pending)
-		result := promSealResult{last: last, err: err}
+		result := promSealResult{last: last, retired: retired, err: err}
 		if result.err == nil {
 			result.seal, result.err = prompart.PublishFloatSeal(ctx,
 				filepath.Join(p.parts, promSequence("seal", last)), p.id, first, last, head, p.indexed)
 		}
 		if result.err == nil {
 			result.checkpoint = p.saveCheckpoint(ctx, result.seal, first, last, prior, delta)
+			if p.retireJournal && result.checkpoint != (v2part.Digest{}) && retired.through == first-1 {
+				result.retired = p.retireCheckpointedJournal(last, result.checkpoint, delta.groups)
+			}
 		}
 		done <- result
 	}(p.sealing)
@@ -557,9 +579,15 @@ func (p *PrometheusStore) finishSeal(result promSealResult) {
 	}
 	p.sealed = result.last
 	p.checkpointChain = result.checkpoint
+	if result.retired.through != 0 {
+		p.retired = result.retired
+	}
 }
 
 func (p *PrometheusStore) saveCheckpoint(ctx context.Context, seal prompart.FloatSeal, first, last uint64, prior v2part.Digest, delta promCheckpointDelta) v2part.Digest {
+	if first != 1 && prior == (v2part.Digest{}) {
+		return v2part.Digest{}
+	}
 	digest, err := p.writeCheckpoint(ctx, seal, first, last, prior, delta)
 	if err != nil {
 		zapwriter.Logger("prometheus").Warn("write Prometheus seal checkpoint", zap.Uint64("last", last), zap.Error(err))

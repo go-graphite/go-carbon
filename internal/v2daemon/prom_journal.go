@@ -64,15 +64,19 @@ func (enc *promJournalEncoder) encode(req promRequest) ([]byte, error) {
 		}
 	}
 	if !req.aux.Empty() || len(req.head) != 0 {
-		raw = protowire.AppendVarint(append(raw, promJournalAuxiliary), uint64(req.arrival))
-		if len(req.head) != 0 {
-			raw = protowire.AppendTag(raw, promJournalHead, protowire.BytesType)
-			raw = protowire.AppendBytes(raw, req.head)
-		}
-		raw = publicprom.AppendAuxiliary(raw, req.aux)
+		raw = appendPromJournalAuxiliary(raw, req)
 	}
 	enc.raw = raw
 	return enc.zstd.EncodeAll(raw, nil), nil
+}
+
+func appendPromJournalAuxiliary(raw []byte, req promRequest) []byte {
+	raw = protowire.AppendVarint(append(raw, promJournalAuxiliary), uint64(req.arrival))
+	if len(req.head) != 0 {
+		raw = protowire.AppendTag(raw, promJournalHead, protowire.BytesType)
+		raw = protowire.AppendBytes(raw, req.head)
+	}
+	return publicprom.AppendAuxiliary(raw, req.aux)
 }
 
 // promJournalReplay reuses the validation and XOR iterator scratch across
