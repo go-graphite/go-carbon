@@ -3,6 +3,7 @@ package prompart
 import (
 	"context"
 	"maps"
+	"math"
 	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
@@ -34,16 +35,45 @@ func (r *Reader) discoverLabels(ctx context.Context, req prom.SelectRequest, lim
 	if req.Label == "" && len(plan.matchers) != 0 {
 		limit = limits.MaxFetchedSeries
 	}
-	for _, block := range blocks {
+	headMin, headMax := int64(math.MaxInt64), int64(math.MinInt64)
+	if r.floatOwner {
+		for _, block := range blocks[r.floatArchived:] {
+			if block.manifest.Tenant == plan.tenant {
+				start := block.manifest.SourceBounds.MinTime
+				if block.labelStart != nil {
+					start = *block.labelStart
+				}
+				headMin = min(headMin, start)
+				headMax = max(headMax, block.manifest.SourceBounds.MaxTime)
+			}
+		}
+	}
+	headSelected := headMin < headMax && plan.window.overlaps(headMin, headMax-1)
+	var headRows map[string]struct{}
+	if headSelected && limit > 0 {
+		headRows = make(map[string]struct{})
+	}
+	var builder labels.ScratchBuilder
+	var key []byte
+	for i, block := range blocks {
+		recent := r.floatOwner && i >= r.floatArchived
 		if block.labelStart != nil {
 			block.manifest.SourceBounds.MinTime = *block.labelStart
 		}
-		if !plan.matchesBlock(block) {
+		if recent && (!headSelected || block.manifest.Tenant != plan.tenant) ||
+			!recent && !plan.matchesBlock(block) {
 			continue
 		}
 		for i := range block.parts {
 			err := block.parts[i].visitQueryParts(ctx, plan, func(part *sealedPart) error {
 				return part.visitMatchingRows(ctx, plan, nil, r.caches, func(row int, _ run) error {
+					if recent && headRows != nil {
+						key = part.labelsAt(row, &builder).Bytes(key)
+						if _, seen := headRows[string(key)]; seen {
+							return nil
+						}
+						headRows[string(key)] = struct{}{}
+					}
 					if err := chargeQueryLimit(count, 1, limit, prom.FetchedSeriesLimit); err != nil {
 						return err
 					}

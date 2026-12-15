@@ -215,10 +215,15 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 				return err
 			}
 			var auxiliary promRequest
+			var batchTenant string
+			var offset int
 			err = replay.visit(raw, batches != nil, func(tenant string, series prom.WriteSeries, last points.Point, h *histogramwire.Histogram) {
 				p.latest.note(p.latest.encode(series.Name), last, h)
 				p.noteTenantMax(tenant, last.Timestamp, true)
 				if batches != nil {
+					if batchTenant == "" {
+						batchTenant, offset = tenant, len(batches[tenant])
+					}
 					batches[tenant] = append(batches[tenant], series)
 				}
 			}, func(tenant string, batch publicprom.AuxiliaryBatch, arrival int64) {
@@ -235,6 +240,13 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 			}
 			if p.retireJournal && auxiliary.tenant != "" {
 				p.delta.auxiliary = appendPromCheckpointAuxiliary(p.delta.auxiliary, auxiliary)
+			}
+			for ordinal, late := range replay.late {
+				series := batches[batchTenant][offset:]
+				if ordinal >= len(series) {
+					return errors.New("Prometheus journal late sample row out of bounds")
+				}
+				series[ordinal].Late = late
 			}
 		}
 		p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: hasAux})

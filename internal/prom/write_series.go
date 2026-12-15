@@ -14,6 +14,10 @@ type WriteSeries struct {
 	Data    []points.Point
 	Samples []SelectSample
 	Created int64
+
+	// Late records the timestamps accepted into the out-of-order head, in
+	// arrival order. In-order samples need no additional metadata.
+	Late []int64
 }
 
 // WriteLabelString formats a label set for remote-write validation errors.

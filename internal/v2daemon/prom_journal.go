@@ -39,7 +39,15 @@ func (enc *promJournalEncoder) encode(req promRequest) ([]byte, error) {
 	raw := protowire.AppendString(enc.raw[:0], tenant)
 	var chunk chunkenc.XORChunk
 	var scratch [512]byte
-	for _, series := range req.batch {
+	var late, scratchLate []byte
+	for ordinal, series := range req.batch {
+		if len(series.Late) != 0 {
+			scratchLate = protowire.AppendVarint(scratchLate[:0], uint64(ordinal))
+			for _, t := range series.Late {
+				scratchLate = protowire.AppendVarint(scratchLate, protowire.EncodeZigZag(t))
+			}
+			late = protowire.AppendBytes(protowire.AppendTag(late, promJournalLateField, protowire.BytesType), scratchLate)
+		}
 		if len(series.Samples) != 0 {
 			var err error
 			raw, err = appendJournalTyped(raw, series)
@@ -63,8 +71,9 @@ func (enc *promJournalEncoder) encode(req promRequest) ([]byte, error) {
 			raw = protowire.AppendBytes(raw, chunk.Bytes())
 		}
 	}
-	if !req.aux.Empty() || len(req.head) != 0 {
+	if len(late) != 0 || !req.aux.Empty() || len(req.head) != 0 {
 		raw = appendPromJournalAuxiliary(raw, req)
+		raw = append(raw, late...)
 	}
 	enc.raw = raw
 	return enc.zstd.EncodeAll(raw, nil), nil
@@ -86,9 +95,11 @@ type promJournalReplay struct {
 	labels []prom.Label
 	chunk  chunkenc.XORChunk
 	iter   chunkenc.Iterator
+	late   map[int][]int64
 }
 
 func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, prom.WriteSeries, points.Point, *histogramwire.Histogram), aux func(string, publicprom.AuxiliaryBatch, int64), head func(string, []byte) error) error {
+	clear(r.late)
 	tenant, n := protowire.ConsumeString(raw)
 	if n < 0 || tenant == "" || !utf8.ValidString(tenant) {
 		return errors.New("invalid Prometheus input tenant")
@@ -124,6 +135,9 @@ func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, 
 			}
 			if !batch.Empty() {
 				aux(tenant, batch, int64(arrival))
+			}
+			if unsealed {
+				return r.readLate(raw)
 			}
 			return nil
 		}
