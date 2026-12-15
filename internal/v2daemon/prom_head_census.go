@@ -1,10 +1,12 @@
 package v2daemon
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"math"
 	"strings"
+	"sync/atomic"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -37,6 +39,7 @@ type promHeadSeries struct {
 type promHeadCensus struct {
 	recorded   bool
 	minimum    int64
+	resident   atomic.Int64
 	floor      int64
 	exceptions map[string]promHeadSeries
 }
@@ -125,6 +128,47 @@ func (p *PrometheusStore) visitEmptyPromHead(tenant string, visit func(string)) 
 	return count
 }
 
+// Head cuts and recovery invalidate the cached count. The first totals
+// read recounts the committed view and later admissions add to that count.
+func (h *promHeadCensus) invalidateResident() {
+	h.resident.Store(-1)
+}
+
+func (p *PrometheusStore) promHeadResident(ctx context.Context, tenant string, postings *promCardinalityTenant) (int, error) {
+	head := p.heads[tenant]
+	if head == nil {
+		return 0, ctx.Err()
+	}
+	if count := head.resident.Load(); count >= 0 {
+		return int(count), ctx.Err()
+	}
+	total := p.visitEmptyPromHead(tenant, nil)
+	if postings != nil {
+		for _, ref := range postings.all {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			key := p.latest.keys[ref-1]
+			if head.contains([]byte(key), p.latest.points[key].Timestamp, true) {
+				total++
+			}
+		}
+	} else {
+		// Stats can use the census without building the selector index.
+		prefix := promTenantPrefix(tenant)
+		for key, point := range p.latest.points {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			if activityTenantKey(key, prefix, p.latest.names) && head.contains([]byte(key), point.Timestamp, true) {
+				total++
+			}
+		}
+	}
+	head.resident.Store(int64(total))
+	return total, ctx.Err()
+}
+
 func (h *promHeadCensus) set(key string, state promHeadSeries) {
 	if state.kind == promHeadOrdinary {
 		delete(h.exceptions, key)
@@ -166,6 +210,9 @@ func newPromHeadAppend() promHeadAppend {
 func (h *promHeadCensus) update(raw *[]byte, key []byte, name string, sample promHeadAppend, previous, latest int64, hadPoint, wrote bool) {
 	if sample.first != math.MaxInt64 && len(h.exceptions) == 0 {
 		h.minimum = min(h.minimum, sample.first)
+		if (!hadPoint || previous < h.floor) && (wrote || sample.empty) && h.resident.Load() >= 0 {
+			h.resident.Add(1)
+		}
 		return
 	}
 	old := h.exceptions[string(key)]
@@ -194,6 +241,9 @@ func (h *promHeadCensus) update(raw *[]byte, key []byte, name string, sample pro
 		*raw = binary.LittleEndian.AppendUint64(*raw, uint64(state.ordered))
 		*raw = binary.LittleEndian.AppendUint64(*raw, uint64(state.latest))
 	}
+	if !present && (wrote || sample.empty) && h.resident.Load() >= 0 {
+		h.resident.Add(1)
+	}
 }
 
 // A regular two-hour head cut is eligible only once the in-order span
@@ -208,6 +258,7 @@ func (p *PrometheusStore) finishPromHead(req *promRequest, head *promHeadCensus,
 		}
 		head.minimum = floor
 		head.compact(floor)
+		head.invalidateResident()
 	}
 	if head.recorded && head.minimum == previousMin && head.floor == previousFloor && len(changes) == 0 {
 		return

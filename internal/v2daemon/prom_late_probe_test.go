@@ -88,10 +88,11 @@ func TestPromLateProbeMatchesPointAdmission(t *testing.T) {
 							{Timestamp: 20, Value: 2}, {Timestamp: 30, Value: nan}, {Timestamp: 39, Value: 3}, {Timestamp: 100, Value: minusZero},
 						}))
 						key := p.latest.encode(name)
-						previous := promLatestPoint{Point: points.Point{Timestamp: 100, Value: minusZero}}
-						p.latest.setPoint(key, previous)
+						p.latest.setPoint(key, promLatestPoint{Point: points.Point{Timestamp: 100, Value: minusZero}})
+						previous := p.latest.points[string(key)]
 						a := promHeadAdmission{
-							tenant: tenant, minimum: test.minimum, cutoff: 5, arrival: 1, head: &promHeadCensus{},
+							tenant: tenant, minimum: test.minimum, cutoff: 5, head: &promHeadCensus{},
+							receipt: p.latest.receiptBatch(tenant, 1),
 							accepted: map[string][]points.Point{name: {{Timestamp: 35, Value: stale}}},
 						}
 						if batched {

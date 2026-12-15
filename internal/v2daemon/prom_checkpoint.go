@@ -284,7 +284,7 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 		}
 		// Deltas only record advancing points. A checksummed link is tied
 		// to the exact token table and prior updates by the chain.
-		p.latest.setPoint(key, p.latest.points[string(key)].advance(point, 0))
+		p.latest.setPoint(key, p.latest.points[string(key)].advance(point, promReceiptBatch{}))
 	}
 	for range in.count(9) {
 		tenant := string(in.text())

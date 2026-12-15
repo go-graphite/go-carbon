@@ -18,7 +18,8 @@ type promLatest struct {
 	tokens           map[string]uint64
 	points           map[string]promLatestPoint
 	names            []string
-	nextRef          uint64
+	keys             []string // Append-only series keys in ref order.
+	receipts         map[string]map[int64]*promReceiptBucket
 	histograms       map[string]*histogramwire.Histogram
 	histogramUpdates map[string]*histogramwire.Histogram
 	key              []byte
@@ -29,8 +30,8 @@ type promLatest struct {
 
 type promLatestPoint struct {
 	points.Point
-	receivedMS int64
-	ref        uint64
+	receipt *promReceiptBucket
+	ref     uint64
 }
 
 func (l *promLatest) intern(token string) uint64 {
@@ -40,24 +41,76 @@ func (l *promLatest) intern(token string) uint64 {
 	return id
 }
 
-func (entry promLatestPoint) advance(point points.Point, receivedMS int64) promLatestPoint {
+func (entry promLatestPoint) advance(point points.Point, receipt promReceiptBatch) promLatestPoint {
 	entry.Point = point
-	entry.receivedMS = max(entry.receivedMS, receivedMS)
+	receipt.update(&entry)
 	return entry
 }
 
 func (l *promLatest) setPoint(key []byte, entry promLatestPoint) {
 	if entry.ref == 0 {
-		l.nextRef++
-		entry.ref = l.nextRef
+		l.keys = append(l.keys, string(key))
+		entry.ref = uint64(len(l.keys))
 	}
-	l.points[string(key)] = entry
+	l.points[l.keys[entry.ref-1]] = entry
 }
 
-func (l *promLatest) noteActivity(key []byte, entry promLatestPoint, receivedMS int64) {
-	if receivedMS > entry.receivedMS {
-		entry.receivedMS = receivedMS
-		l.points[string(key)] = entry
+func (l *promLatest) noteActivity(entry promLatestPoint, receipt promReceiptBatch) {
+	if entry.ref != 0 && receipt.update(&entry) {
+		l.points[l.keys[entry.ref-1]] = entry
+	}
+}
+
+// A request resolves its receipt bucket once. Series sharing that millisecond
+// share the timestamp and count. The sweep of those counts belongs to reads.
+type promReceiptBucket struct {
+	at    int64
+	count int
+}
+
+type promReceiptBatch struct {
+	current *promReceiptBucket
+	buckets map[int64]*promReceiptBucket
+}
+
+func (l *promLatest) receiptBatch(tenant string, at int64) promReceiptBatch {
+	if at <= 0 {
+		return promReceiptBatch{}
+	}
+	buckets := l.receipts[tenant]
+	if buckets == nil {
+		if l.receipts == nil {
+			l.receipts = make(map[string]map[int64]*promReceiptBucket)
+		}
+		buckets = make(map[int64]*promReceiptBucket)
+		l.receipts[tenant] = buckets
+	}
+	bucket := buckets[at]
+	if bucket == nil {
+		bucket = &promReceiptBucket{at: at}
+	}
+	return promReceiptBatch{current: bucket, buckets: buckets}
+}
+
+func (b promReceiptBatch) update(entry *promLatestPoint) bool {
+	before := entry.receipt
+	if b.current == nil || before != nil && before.at >= b.current.at {
+		return false
+	}
+	if before != nil {
+		before.count--
+		if before.count == 0 {
+			delete(b.buckets, before.at)
+		}
+	}
+	b.current.count++
+	entry.receipt = b.current
+	return true
+}
+
+func (b promReceiptBatch) publish() {
+	if b.current != nil && b.current.count != 0 {
+		b.buckets[b.current.at] = b.current
 	}
 }
 
@@ -78,12 +131,12 @@ func (l *promLatest) encode(name string) []byte {
 
 func (l *promLatest) note(key []byte, last points.Point, histogram *histogramwire.Histogram) {
 	if old, ok := l.points[string(key)]; !ok || last.Timestamp > old.Timestamp {
-		l.advanceTyped(key, old.advance(last, 0), histogram)
+		l.advanceTyped(key, old.advance(last, promReceiptBatch{}), histogram)
 	}
 }
 
-// advance records the already encoded key once for the current seal. The
-// asynchronous sealer takes the buffer at a committed group boundary.
+// advanceTyped records the already encoded key once for the current seal.
+// The asynchronous sealer takes the buffer at a committed group boundary.
 func (l *promLatest) advanceTyped(key []byte, entry promLatestPoint, histogram *histogramwire.Histogram) {
 	l.setPoint(key, entry)
 	l.updates = protowire.AppendBytes(l.updates, key)
