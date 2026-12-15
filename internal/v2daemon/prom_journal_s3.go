@@ -80,6 +80,8 @@ func (p *PrometheusStore) openJournalArchive(ctx context.Context, cfg *prompart.
 		p.journalLease, err = archive.Claim(ctx)
 	} else {
 		binding, _ := json.Marshal([]string{p.checkpointPrefix, blockPrefix})
+		scope, _ := json.Marshal([]string{cfg.Client.Region, cfg.Client.Endpoint, cfg.Bucket, cfg.Prefix, blockPrefix, p.checkpointPrefix})
+		p.checkpointScope = sha256.Sum256(scope)
 		p.journalLease, err = archive.ClaimCheckpoint(ctx, sha256.Sum256(binding), p.id, cfg.RequireExisting)
 	}
 	if err != nil {

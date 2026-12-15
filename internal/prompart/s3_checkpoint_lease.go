@@ -17,17 +17,20 @@ import (
 
 // IntakeCheckpointFrontier tracks the journal tail and the published
 // checkpoint chain. The owner record snapshots the journal tail when it is
-// renewed, checkpointed or released.
+// renewed, checkpointed or released. Its recorded journal sequence is a lower
+// bound, since later groups can be durable before the next owner update.
 type IntakeCheckpointFrontier struct {
 	Owner      v2part.PartID
 	Journal    uint64
 	Checkpoint uint64
 	Digest     v2part.Digest
+	Increment  IntakeCheckpointIncrement
 }
 
 type intakeCheckpointLease struct {
 	mu      sync.Mutex
 	binding v2part.Digest
+	epoch   v2part.PartID
 	IntakeCheckpointFrontier
 }
 
@@ -39,10 +42,17 @@ func (s *IntakeJournal) ClaimCheckpoint(ctx context.Context, binding v2part.Dige
 		}
 	}
 	checkpoint := &intakeCheckpointLease{binding: binding, IntakeCheckpointFrontier: IntakeCheckpointFrontier{Owner: owner}}
+	if _, err := rand.Read(checkpoint.epoch[:]); err != nil {
+		return nil, err
+	}
 	return s.claim(ctx, checkpoint, local, requireExisting)
 }
 
 func (c *intakeCheckpointLease) appendOwner(body []byte) []byte {
+	if a := c.Increment; a.Through != 0 {
+		return fmt.Appendf(body, " checkpoint-v2 %x %x %d %d %x %d %x %x",
+			c.binding, c.Owner, c.Journal, c.Checkpoint, c.Digest, a.Through, a.Digest, a.Epoch)
+	}
 	return fmt.Appendf(body, " checkpoint-v1 %x %x %d %d %x", c.binding, c.Owner, c.Journal, c.Checkpoint, c.Digest)
 }
 
@@ -58,7 +68,9 @@ func parseIntakeCheckpointOwner(token string, c *intakeCheckpointLease, local bo
 	if c == nil {
 		return "", errors.New("Prometheus S3 journal requires its bound intake checkpoint")
 	}
-	if len(fields) != 6 || fields[0] != "checkpoint-v1" || fields[1] != hex.EncodeToString(c.binding[:]) {
+	v1 := len(fields) == 6 && fields[0] == "checkpoint-v1"
+	v2 := len(fields) == 9 && fields[0] == "checkpoint-v2"
+	if (!v1 && !v2) || fields[1] != hex.EncodeToString(c.binding[:]) {
 		return "", errors.New("invalid or mismatched Prometheus S3 intake checkpoint binding")
 	}
 	var f IntakeCheckpointFrontier
@@ -71,6 +83,17 @@ func parseIntakeCheckpointOwner(token string, c *intakeCheckpointLease, local bo
 		checkpoint > journal || digestErr != nil || m != len(f.Digest) ||
 		(checkpoint == 0) != (f.Digest == (v2part.Digest{})) {
 		return "", errors.New("invalid Prometheus S3 intake checkpoint frontier or owner ID")
+	}
+	if v2 {
+		a := &f.Increment
+		through, err := strconv.ParseUint(fields[6], 10, 64)
+		a.Through = through
+		n, digestErr := hex.Decode(a.Digest[:], []byte(fields[7]))
+		m, epochErr := hex.Decode(a.Epoch[:], []byte(fields[8]))
+		if err != nil || digestErr != nil || n != len(a.Digest) || epochErr != nil || m != len(a.Epoch) ||
+			a.Through == 0 || !a.valid(checkpoint) {
+			return "", errors.New("invalid Prometheus S3 incremental checkpoint anchor")
+		}
 	}
 	f.Journal, f.Checkpoint = journal, checkpoint
 	c.IntakeCheckpointFrontier = f
@@ -129,16 +152,26 @@ func (l *IntakeJournalLease) RecoverJournalFrontier(ctx context.Context, last ui
 	return nil
 }
 
-func (l *IntakeJournalLease) CommitCheckpoint(ctx context.Context, first, last uint64, prior, digest v2part.Digest) error {
+// CheckpointEpoch names this ownership claim and stays fixed across lease renewals.
+func (l *IntakeJournalLease) CheckpointEpoch() v2part.PartID {
+	return l.checkpoint.epoch
+}
+
+func (l *IntakeJournalLease) CommitCheckpoint(ctx context.Context, first, last uint64, prior, digest v2part.Digest, increment IntakeCheckpointIncrement) error {
 	c := l.checkpoint
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if first == 0 || first-1 != c.Checkpoint || last < first || last > c.Journal ||
-		prior != c.Digest || digest == (v2part.Digest{}) {
+		prior != c.Digest || digest == (v2part.Digest{}) ||
+		increment != (IntakeCheckpointIncrement{}) && (!increment.valid(last) ||
+			increment.Through != last || increment.Epoch != c.epoch) {
 		return errors.New("noncontiguous Prometheus S3 intake checkpoint")
 	}
 	return l.advanceCheckpointOwner(ctx, func(c *intakeCheckpointLease) {
 		c.Checkpoint, c.Digest = last, digest
+		if increment.Through != 0 {
+			c.Increment = increment
+		}
 	})
 }
 

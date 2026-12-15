@@ -43,6 +43,14 @@ func intakeCheckpointKey(prefix string, owner v2part.PartID, last uint64, digest
 }
 
 func (p *S3BlockPublisher) PutIntakeCheckpoint(ctx context.Context, prefix string, owner v2part.PartID, last uint64, digest, manifest v2part.Digest, raw []byte) error {
+	if err := p.verifyIntakeCheckpointSeal(ctx, owner, last, manifest); err != nil {
+		return err
+	}
+	key := intakeCheckpointKey(prefix, owner, last, digest)
+	return p.put(ctx, key, bytes.NewReader(raw), int64(len(raw)), sha256.Sum256(raw))
+}
+
+func (p *S3BlockPublisher) verifyIntakeCheckpointSeal(ctx context.Context, owner v2part.PartID, last uint64, manifest v2part.Digest) error {
 	committed, err := p.source.readUploadSlot(ctx, p.sealKey(owner, last))
 	if err != nil {
 		return err
@@ -50,12 +58,14 @@ func (p *S3BlockPublisher) PutIntakeCheckpoint(ctx context.Context, prefix strin
 	if committed != manifest {
 		return fmt.Errorf("%w: intake checkpoint and committed seal differ at %d", ErrS3Corrupt, last)
 	}
-	key := intakeCheckpointKey(prefix, owner, last, digest)
-	return p.put(ctx, key, bytes.NewReader(raw), int64(len(raw)), sha256.Sum256(raw))
+	return nil
 }
 
 func (p *S3BlockPublisher) ReadIntakeCheckpoint(ctx context.Context, prefix string, owner v2part.PartID, last uint64, digest v2part.Digest, limit int64) ([]byte, error) {
-	key := intakeCheckpointKey(prefix, owner, last, digest)
+	return p.readIntakeCheckpoint(ctx, intakeCheckpointKey(prefix, owner, last, digest), limit)
+}
+
+func (p *S3BlockPublisher) readIntakeCheckpoint(ctx context.Context, key string, limit int64) ([]byte, error) {
 	body, err := p.source.get(ctx, key, 0, 0, 0)
 	if err != nil {
 		return nil, err

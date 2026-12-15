@@ -21,15 +21,16 @@ import (
 
 type promWriteConfig struct {
 	promreceiver.Options
-	BlockUpload            *promBlockUploadConfig `toml:"block-upload,omitempty"`
-	Limits                 prom.WriteLimits       `toml:"limits,omitempty"`
-	OverridesFile          string                 `toml:"overrides-file,omitempty"`
-	ActivityTimeout        *Duration              `toml:"active-series-idle-timeout,omitempty"`
-	OutOfOrderWindow       *Duration              `toml:"out-of-order-time-window,omitempty"`
-	IntakeCheckpointPrefix string                 `toml:"intake-checkpoint-prefix,omitempty"`
-	RetireJournal          bool                   `toml:"checkpoint-retire-journal,omitempty"`
-	ArchiveInterval        *Duration              `toml:"archive-interval,omitempty"`
-	ArchiveMinAge          *Duration              `toml:"archive-min-age,omitempty"`
+	BlockUpload                  *promBlockUploadConfig `toml:"block-upload,omitempty"`
+	Limits                       prom.WriteLimits       `toml:"limits,omitempty"`
+	OverridesFile                string                 `toml:"overrides-file,omitempty"`
+	ActivityTimeout              *Duration              `toml:"active-series-idle-timeout,omitempty"`
+	OutOfOrderWindow             *Duration              `toml:"out-of-order-time-window,omitempty"`
+	IntakeCheckpointPrefix       string                 `toml:"intake-checkpoint-prefix,omitempty"`
+	IntakeCheckpointWriteVersion *int                   `toml:"intake-checkpoint-write-version,omitempty"`
+	RetireJournal                bool                   `toml:"checkpoint-retire-journal,omitempty"`
+	ArchiveInterval              *Duration              `toml:"archive-interval,omitempty"`
+	ArchiveMinAge                *Duration              `toml:"archive-min-age,omitempty"`
 }
 
 // PrometheusWritable reports whether this daemon owns the remote-write intake and store.
@@ -80,6 +81,14 @@ func validateV2PromWritable(cfg *Config) error {
 		}
 	} else if v.PromPartsS3 != nil {
 		return errors.New("writable v2.prom-parts-s3 requires v2.prom-block-upload")
+	}
+	if version := p.IntakeCheckpointWriteVersion; version != nil {
+		if *version != 1 && *version != 2 {
+			return errors.New("v2.prometheus.intake-checkpoint-write-version must be 1 or 2")
+		}
+		if *version == 2 && p.IntakeCheckpointPrefix == "" {
+			return errors.New("v2.prometheus.intake-checkpoint-write-version = 2 requires intake-checkpoint-prefix")
+		}
 	}
 	if p.IntakeCheckpointPrefix != "" {
 		var upload *prompart.S3BlockUploadConfig
@@ -155,6 +164,7 @@ func (app *App) startV2PromWritable() error {
 	cfg.RetireJournal = options.RetireJournal
 	cfg.RulerGenerations = options.RulerGenerations != nil
 	cfg.IntakeCheckpointPrefix = options.IntakeCheckpointPrefix
+	cfg.IntakeCheckpointIncrementalWrites = options.IntakeCheckpointWriteVersion != nil && *options.IntakeCheckpointWriteVersion == 2
 	cfg.JournalS3 = v.PromJournalS3.journalConfig()
 	if v.PromBlockUpload {
 		upload := v.PromPartsS3.uploadConfig()

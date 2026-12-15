@@ -1573,3 +1573,14 @@ encoding-duration = "seconds"
 # block-uploads-prefix = "owner-a"
 # concurrent-puts = 4           # Writable owner only. Range 1 to 16.
 # refresh-interval = "1m"       # Read-only discovery. Defaults to one minute.
+#
+# With an S3 journal and block publication configured for the same destination,
+# enable portable intake checkpoints on a writable owner:
+# [v2.prometheus]
+# intake-checkpoint-prefix = "owner-a"
+# intake-checkpoint-write-version = 1  # Default. Both formats can be read.
+#
+# Upgrade every replacement owner before setting the write version to 2.
+# Version 2 preserves the existing base and writes compact, authenticated
+# changes at subsequent seals. Returning to 1 stops incremental writes.
+# Keep the upgraded readers while the checkpoint chain contains increments.

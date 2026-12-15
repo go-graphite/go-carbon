@@ -46,7 +46,8 @@ type PrometheusConfig struct {
 	checkpointStage  func(string)
 	retentionStage   func(string)
 
-	IntakeCheckpointPrefix string
+	IntakeCheckpointPrefix            string
+	IntakeCheckpointIncrementalWrites bool
 }
 
 type promRequest struct {
@@ -138,9 +139,11 @@ type PrometheusStore struct {
 	pendingBlocks    int
 	sealing          chan promSealResult
 
-	portableCheckpoint bool
-	checkpointPrefix   string
-	checkpointRemote   uint64
+	portableCheckpoint          bool
+	checkpointPrefix            string
+	checkpointScope             v2part.Digest
+	checkpointIncrementalWrites bool
+	checkpointRemote            uint64
 }
 
 // OpenPrometheusStore replays the journal under the exclusive native root
@@ -162,6 +165,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 	}
+	if cfg.IntakeCheckpointIncrementalWrites && cfg.IntakeCheckpointPrefix == "" {
+		return nil, errors.New("incremental Prometheus checkpoint writes require an S3 intake checkpoint prefix")
+	}
 	if err := prompart.ValidateIntakeCheckpoint(cfg.IntakeCheckpointPrefix, cfg.JournalS3, cfg.BlockS3); err != nil {
 		return nil, err
 	}
@@ -182,14 +188,14 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		retireJournal: cfg.RetireJournal, checkpointStage: cfg.checkpointStage,
 		rulerEnabled: cfg.RulerGenerations, rulerNow: cfg.rulerNow,
 		portableCheckpoint: cfg.RetireJournal || cfg.IntakeCheckpointPrefix != "",
-		checkpointPrefix:   cfg.IntakeCheckpointPrefix,
-		archive:            promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
-		retention:          promRetention{stage: cfg.retentionStage},
-		cutover:            maps.Clone(cfg.Cutover),
-		latest:             promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
-		tenantMax:          make(map[string]int64),
-		heads:              make(map[string]*promHeadCensus),
-		limits:             cfg.Limits, activityTimeout: cfg.ActivityTimeout, rates: make(map[string]promTenantIngestionRates),
+		checkpointPrefix:   cfg.IntakeCheckpointPrefix, checkpointIncrementalWrites: cfg.IntakeCheckpointIncrementalWrites,
+		archive:   promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
+		retention: promRetention{stage: cfg.retentionStage},
+		cutover:   maps.Clone(cfg.Cutover),
+		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
+		tenantMax: make(map[string]int64),
+		heads:     make(map[string]*promHeadCensus),
+		limits:    cfg.Limits, activityTimeout: cfg.ActivityTimeout, rates: make(map[string]promTenantIngestionRates),
 		aux:    promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: cfg.MaxExemplars, recovering: true},
 		window: cfg.OutOfOrderWindow, interval: cfg.SealInterval, maxRows: cfg.SealMaxRows,
 		writes: make(chan promWrite), stop: make(chan struct{}), done: make(chan struct{}),

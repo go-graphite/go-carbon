@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
+	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
@@ -54,6 +55,8 @@ func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target u
 	if frontier.Checkpoint >= target {
 		return nil
 	}
+	var codec prompart.IntakeCheckpointCodec
+	defer codec.Close()
 	seals, err := promRecoveryFiles(p.parts, "seal", true)
 	if err != nil {
 		return err
@@ -78,14 +81,33 @@ func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target u
 		if link.first-1 != frontier.Checkpoint || link.prior != frontier.Digest {
 			return fmt.Errorf("%w: S3 checkpoint link through %d does not extend the published chain", errPromCheckpoint, last)
 		}
-		if err := outbox.publisher.PutIntakeCheckpoint(ctx, p.checkpointPrefix, p.id, last, link.digest, link.manifest, raw); err != nil {
-			return err
+		var increment prompart.IntakeCheckpointIncrement
+		if p.checkpointIncrementalWrites && link.first != 1 {
+			anchor, body, err := codec.Encode(p.checkpointScope, p.journalLease.CheckpointEpoch(), last, frontier.Increment, raw)
+			if err != nil {
+				return err
+			}
+			// A small or incompressible delta may cost less in its original format.
+			if len(body) < len(raw) {
+				if err := outbox.publisher.PutIntakeCheckpointIncrement(ctx, p.checkpointPrefix, p.id, anchor, link.manifest, body); err != nil {
+					return err
+				}
+				increment = anchor
+			}
 		}
-		if err := p.journalLease.CommitCheckpoint(ctx, link.first, last, link.prior, link.digest); err != nil {
+		if increment.Through == 0 {
+			if err := outbox.publisher.PutIntakeCheckpoint(ctx, p.checkpointPrefix, p.id, last, link.digest, link.manifest, raw); err != nil {
+				return err
+			}
+		}
+		if err := p.journalLease.CommitCheckpoint(ctx, link.first, last, link.prior, link.digest, increment); err != nil {
 			return err
 		}
 		outbox.checkpoint.Store(last)
 		frontier.Checkpoint, frontier.Digest = last, link.digest
+		if increment.Through != 0 {
+			frontier.Increment = increment
+		}
 	}
 	if frontier.Checkpoint != target {
 		return fmt.Errorf("missing completed intake checkpoint at frontier %d", target)
@@ -99,16 +121,29 @@ func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target u
 func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireExisting bool) error {
 	outbox := p.blockPublication
 	frontier := p.journalLease.CheckpointFrontier()
+	var codec prompart.IntakeCheckpointCodec
+	defer codec.Close()
+	increment := frontier.Increment
 	for last, digest := frontier.Checkpoint, frontier.Digest; last != 0; {
 		if err := p.journalLease.Check(ctx); err != nil {
 			return err
 		}
-		raw, err := outbox.publisher.ReadIntakeCheckpoint(ctx, p.checkpointPrefix, p.id, last, digest, promCheckpointLimit)
+		var raw []byte
+		var err error
+		if last == increment.Through {
+			var body []byte
+			body, err = outbox.publisher.ReadIntakeCheckpointIncrement(ctx, p.checkpointPrefix, p.id, increment, promCheckpointLimit)
+			if err == nil {
+				increment, raw, err = codec.Decode(p.checkpointScope, increment, body, promCheckpointLimit)
+			}
+		} else {
+			raw, err = outbox.publisher.ReadIntakeCheckpoint(ctx, p.checkpointPrefix, p.id, last, digest, promCheckpointLimit)
+		}
 		if err != nil {
-			return err
+			return fmt.Errorf("read checkpoint through %d: %w", last, err)
 		}
 		link, err := parsePromCheckpointLink(raw, p.id, last)
-		if err != nil || link.digest != digest {
+		if err != nil || link.digest != digest || increment.Through >= link.first {
 			return fmt.Errorf("%w: S3 link through %d", errPromCheckpoint, last)
 		}
 		if err := p.installIntakeCheckpoint(last, raw); err != nil {

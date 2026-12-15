@@ -21,7 +21,7 @@ func TestIntakeCheckpointExpiredWriter(t *testing.T) {
 	if err := lease.RecoverJournalFrontier(t.Context(), 1); !errors.Is(err, ErrIntakeFenced) {
 		t.Fatalf("recovery with expired proof: %v", err)
 	}
-	if err := lease.CommitCheckpoint(t.Context(), 1, 1, v2part.Digest{}, v2part.Digest{1}); err == nil {
+	if err := lease.CommitCheckpoint(t.Context(), 1, 1, v2part.Digest{}, v2part.Digest{1}, IntakeCheckpointIncrement{}); err == nil {
 		t.Fatal("checkpoint advanced beyond the journal")
 	}
 	if _, _, err := lease.SealCommitContext(t.Context()); !errors.Is(err, ErrIntakeFenced) {
