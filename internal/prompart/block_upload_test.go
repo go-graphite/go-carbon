@@ -62,6 +62,22 @@ func TestUploadedBlockPublicationAndIntakeSeal(t *testing.T) {
 		t.Fatal("publication receipt ignored tenant identity")
 	}
 	check(reader, 2, 3)
+	checkProbe := func(r *Reader) {
+		t.Helper()
+		name := prom.Name(testTenant, []prom.Label{{Name: prom.NameLabel, Value: "uploaded"}})
+		var scratch FloatProbeScratch
+		times := []int64{110, 125, 150}
+		want, err := r.ProbeFloatSamples(t.Context(), testTenant, name, times, false, &scratch)
+		if err != nil || len(want) != 3 || !want[0].Present || !want[1].Present || want[2].Present {
+			t.Fatalf("full probe: %+v, %v", want, err)
+		}
+		expected := [3]FloatProbeHit(want)
+		got, err := r.ProbeFloatSamples(t.Context(), testTenant, name, times, true, &scratch)
+		if err != nil || len(got) != 3 || [3]FloatProbeHit(got) != expected {
+			t.Fatalf("probe above intake: %+v, %v; want %+v", got, err, expected)
+		}
+	}
+	checkProbe(reader)
 
 	nativeDir := filepath.Join(t.TempDir(), "seal")
 	ownerID := v2part.PartID{1}
@@ -87,6 +103,7 @@ func TestUploadedBlockPublicationAndIntakeSeal(t *testing.T) {
 		t.Fatal("restart lost a committed upload")
 	}
 	check(reopened, 2, 3)
+	checkProbe(reopened)
 }
 
 func TestUploadedBlockRejectsCorruptChunk(t *testing.T) {

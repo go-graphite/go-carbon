@@ -44,8 +44,10 @@ type FloatProbeScratch struct {
 }
 
 // ProbeFloatSamples looks up one exact series at sorted, unique timestamps.
-// All head rows and opened parts are visited under the same reader pin.
-func (r *Reader) ProbeFloatSamples(ctx context.Context, tenant, name string, times []int64, scratch *FloatProbeScratch) ([]FloatProbeHit, error) {
+// When skipIntake is true the owner has ruled out the canonical series in
+// its journal-backed head and recent seals at these timestamps. Archived and
+// uploaded blocks can still contain the samples.
+func (r *Reader) ProbeFloatSamples(ctx context.Context, tenant, name string, times []int64, skipIntake bool, scratch *FloatProbeScratch) ([]FloatProbeHit, error) {
 	if len(times) == 0 {
 		return nil, nil
 	}
@@ -81,6 +83,13 @@ func (r *Reader) ProbeFloatSamples(ctx context.Context, tenant, name string, tim
 	if r.blocks == nil {
 		return nil, os.ErrClosed
 	}
+	blocks := r.blocks
+	if skipIntake && exact && r.floatOwner {
+		blocks = blocks[:r.floatArchived]
+		if len(blocks) == 0 {
+			return scratch.hits, ctx.Err()
+		}
+	}
 	plan.fastRows = r.fastRows
 	scratch.chunks.window = plan.window
 	scratch.chunks.probeTimes = times
@@ -91,11 +100,11 @@ func (r *Reader) ProbeFloatSamples(ctx context.Context, tenant, name string, tim
 		clear(scratch.run.chunks)
 		scratch.run.deleted = nil
 	}()
-	for i := range r.blocks {
+	for i := range blocks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		block := &r.blocks[i]
+		block := &blocks[i]
 		if !exact || !plan.matchesBlock(*block) || !probeIntersects(times, block.manifest.SourceBounds.MinTime, block.manifest.SourceBounds.MaxTime-1) {
 			continue
 		}

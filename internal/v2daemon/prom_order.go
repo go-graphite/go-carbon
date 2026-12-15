@@ -184,7 +184,7 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 			}
 			if !probed && a.lateProbe != nil {
 				probed = true
-				hits = p.probePrometheusLate(a, series, series.Data[i:], latest.Timestamp, found)
+				hits = p.probePrometheusLate(a, series, series.Data[i:], latest.Timestamp, found, previous.Timestamp, hadPoint)
 			}
 			keep, err := p.keepPrometheusProbedSample(a, series.Name, point, hits)
 			if err != nil {
@@ -230,7 +230,7 @@ type promLateProbe struct {
 	scratch prompart.FloatProbeScratch
 }
 
-func (p *PrometheusStore) probePrometheusLate(a *promHeadAdmission, series prom.WriteSeries, remaining []points.Point, latest int64, found bool) []prompart.FloatProbeHit {
+func (p *PrometheusStore) probePrometheusLate(a *promHeadAdmission, series prom.WriteSeries, remaining []points.Point, latest int64, found bool, intakeMax int64, hadPoint bool) []prompart.FloatProbeHit {
 	probe := a.lateProbe
 	// The first timestamp already passed the admission checks. For the
 	// remainder, in-order points advance the simulated high water exactly.
@@ -250,7 +250,11 @@ func (p *PrometheusStore) probePrometheusLate(a *promHeadAdmission, series prom.
 	}
 	slices.Sort(times)
 	probe.times = slices.Compact(times)
-	hits, err := p.reader.ProbeFloatSamples(context.Background(), a.tenant, series.Name, probe.times, &probe.scratch)
+	// The series high water covers the journal's published head and seals.
+	// The tenant floor can make a point late even when it is new to this
+	// series. Uploaded and archived blocks have independent bounds.
+	skipIntake := !hadPoint || probe.times[0] > intakeMax
+	hits, err := p.reader.ProbeFloatSamples(context.Background(), a.tenant, series.Name, probe.times, skipIntake, &probe.scratch)
 	if err != nil {
 		// In the error path, retry in arrival order. A bad source for a
 		// later timestamp must not mask an earlier admission decision.
