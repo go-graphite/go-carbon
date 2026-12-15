@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"sync"
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -21,9 +22,20 @@ const (
 	floatIndexCheckpointMagic    = "GCPFIDX1"
 	floatIndexCompressedMagic    = "GCPFIDXZ"
 	maxFloatIndexCheckpointBytes = 1 << 30
+	maxPooledFloatIndexBuffer    = 32 << 20
 )
 
 var errFloatIndexCheckpoint = errors.New("invalid float index checkpoint")
+
+type floatIndexCheckpointScratch struct {
+	encoder floatIndexEncoder
+	raw     []byte
+	packed  []byte
+}
+
+var floatIndexCheckpointPool = sync.Pool{
+	New: func() any { return &floatIndexCheckpointScratch{} },
+}
 
 // WriteFloatSealIndexes persists the already verified seal's query indexes.
 // These files derive from the canonical parts and never replace them.
@@ -33,13 +45,19 @@ func WriteFloatSealIndexes(ctx context.Context, dir string, seal FloatSeal, comp
 		return err
 	}
 	defer root.Close()
-	var encoder *zstd.Encoder
+	var scratch *floatIndexCheckpointScratch
 	if compressed {
-		encoder, err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
-		if err != nil {
-			return err
-		}
-		defer encoder.Close()
+		scratch = floatIndexCheckpointPool.Get().(*floatIndexCheckpointScratch)
+		defer func() {
+			// A particularly large part must not leave its buffers in the pool.
+			if cap(scratch.raw) > maxPooledFloatIndexBuffer {
+				scratch.raw = nil
+			}
+			if cap(scratch.packed) > maxPooledFloatIndexBuffer {
+				scratch.packed = nil
+			}
+			floatIndexCheckpointPool.Put(scratch)
+		}()
 	}
 	for _, block := range seal.blocks {
 		for _, part := range block.parts {
@@ -51,7 +69,7 @@ func WriteFloatSealIndexes(ctx context.Context, dir string, seal FloatSeal, comp
 				return err
 			}
 			digest := sha256.Sum256(raw)
-			if err := writeFloatIndexCheckpoint(root, digest, &part, encoder); err != nil {
+			if err := writeFloatIndexCheckpoint(root, digest, &part, scratch); err != nil {
 				return err
 			}
 		}
@@ -63,7 +81,7 @@ func floatIndexCheckpointName(digest v2part.Digest) string {
 	return indexImageName(digest)
 }
 
-func writeFloatIndexCheckpoint(root *os.Root, digest v2part.Digest, p *sealedPart, encoder *zstd.Encoder) (err error) {
+func writeFloatIndexCheckpoint(root *os.Root, digest v2part.Digest, p *sealedPart, scratch *floatIndexCheckpointScratch) (err error) {
 	index := p.index
 	if index == nil {
 		b := newQueryIndexBuilder()
@@ -74,7 +92,11 @@ func writeFloatIndexCheckpoint(root *os.Root, digest v2part.Digest, p *sealedPar
 		}
 		index = compactFloatIndex(&b.index)
 	}
-	out := make([]byte, 0, len(p.runs)*24)
+	var out []byte
+	if scratch != nil {
+		out = scratch.raw[:0]
+	}
+	out = slices.Grow(out, len(p.runs)*24)
 	out = append(out, floatIndexCheckpointMagic...)
 	out = append(out, digest[:]...)
 	for _, r := range p.runs {
@@ -114,10 +136,16 @@ func writeFloatIndexCheckpoint(root *os.Root, digest v2part.Digest, p *sealedPar
 	}
 	sum := sha256.Sum256(out)
 	out = append(out, sum[:]...)
-	if encoder != nil {
-		packed := encoder.EncodeAll(out, []byte(floatIndexCompressedMagic))
-		if len(packed) < len(out) {
-			out = packed
+	if scratch != nil {
+		scratch.raw = out
+		dst := append(scratch.packed[:0], floatIndexCompressedMagic...)
+		packed, err := scratch.encoder.encode(dst, out)
+		if err != nil {
+			return err
+		}
+		scratch.packed = packed
+		if len(scratch.packed) < len(out) {
+			out = scratch.packed
 		}
 	}
 	name := floatIndexCheckpointName(digest)

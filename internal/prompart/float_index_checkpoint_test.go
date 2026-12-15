@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
@@ -18,7 +19,8 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 	indexes := t.TempDir()
 	sealPath := filepath.Join(dir, "seal")
 	id := v2part.PartID{1}
-	name := string(prom.AppendValidatedName(nil, "one", "metric", []prom.Label{{Name: "label", Value: "value"}}))
+	labelValue := strings.Repeat("value", 64)
+	name := string(prom.AppendValidatedName(nil, "one", "metric", []prom.Label{{Name: "label", Value: labelValue}}))
 	const stale = 0x7ff0000000000002
 	head, _, err := PrepareFloatHead(map[string][]prom.WriteSeries{"one": {
 		{Name: name, Data: []points.Point{{Timestamp: 12, Value: math.Float64frombits(stale)}}},
@@ -33,9 +35,11 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 	if err := WriteFloatSealIndexes(t.Context(), indexes, seal, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := seal.Close(); err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() {
+		if err := seal.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 
 	files, err := os.ReadDir(indexes)
 	if err != nil || len(files) != 1 {
@@ -46,6 +50,16 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := WriteFloatSealIndexes(t.Context(), indexes, seal, true); err != nil {
+		t.Fatal(err)
+	}
+	written, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(written) >= len(valid) || !bytes.HasPrefix(written, []byte(floatIndexCompressedMagic)) {
+		t.Fatal("checkpoint writer did not compress a compressible index")
+	}
 	encoder, err := zstd.NewWriter(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -53,11 +67,13 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 	defer encoder.Close()
 	packed := encoder.EncodeAll(valid, []byte(floatIndexCompressedMagic))
 	for _, test := range []struct {
-		name string
-		data []byte
+		name       string
+		data       []byte
+		compressed bool
 	}{
 		{name: "indexed", data: valid},
-		{name: "compressed index", data: packed},
+		{name: "compressed index from writer", data: written, compressed: true},
+		{name: "legacy compressed index", data: packed, compressed: true},
 		{name: "truncated compressed index", data: packed[:len(packed)-1]},
 		{name: "missing index"},
 		{name: "corrupt index", data: append(bytes.Clone(valid), 0)},
@@ -86,7 +102,7 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if test.name == "compressed index" {
+			if test.compressed {
 				part := recovered.blocks[0].parts[0]
 				if _, _, err := readFloatIndexCheckpoint(indexPath, part.desc, part.floatLazy.digest); err != nil {
 					t.Fatalf("read compressed index: %v", err)
@@ -106,7 +122,7 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 				t.Fatalf("select returned %v, %v", rows, err)
 			}
 			if sample := rows[0].Samples[0]; sample.Timestamp != 12 || math.Float64bits(sample.Value) != stale ||
-				rows[0].Labels.Get("label") != "value" {
+				rows[0].Labels.Get("label") != labelValue {
 				t.Fatalf("unexpected restored row: %v", rows)
 			}
 		})
