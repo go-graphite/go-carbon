@@ -21,6 +21,7 @@ const floatPartChunkRows = 128
 // inventory cannot supply the sealed reader's immutable cache versions.
 func NewFloatReader(options ReaderOptions) *Reader {
 	reader := newReader(options)
+	reader.floatOwner = true
 	if options.CacheShards >= 2 && reader.caches != nil {
 		reader.caches.shardLocal(options.CacheShards)
 	}
@@ -39,6 +40,7 @@ type floatRow struct {
 	key   labels.Labels
 	data  []points.Point
 	typed []sample
+	late  []int64
 }
 
 // FloatHead is an immutable view of one or more already admitted requests.
@@ -68,7 +70,14 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 		}
 		byName := make(map[string][]points.Point, len(batch))
 		var typed map[string][]sample
+		var late map[string][]int64
 		for _, series := range batch {
+			if len(series.Late) != 0 {
+				if late == nil {
+					late = make(map[string][]int64)
+				}
+				late[series.Name] = append(late[series.Name], series.Late...)
+			}
 			if len(series.Samples) != 0 {
 				if typed == nil {
 					typed = make(map[string][]sample)
@@ -125,7 +134,7 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			if overlaps {
 				data = compactIntakePoints(data)
 			}
-			rows = append(rows, floatRow{key: ls, data: data})
+			rows = append(rows, floatRow{key: ls, data: data, late: late[name]})
 		}
 		for name, data := range typed {
 			ls, err := key(name)
@@ -138,7 +147,7 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			} else {
 				slices.SortFunc(data, compareTypedTime)
 			}
-			rows = append(rows, floatRow{key: ls, typed: data})
+			rows = append(rows, floatRow{key: ls, typed: data, late: late[name]})
 		}
 		slices.SortFunc(rows, func(a, b floatRow) int { return labels.Compare(a.key, b.key) })
 		part := sealedPart{
@@ -151,6 +160,12 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 		}
 		for i, row := range rows {
 			part.keys = append(part.keys, row.key)
+			if len(row.late) != 0 {
+				if part.late == nil {
+					part.late = make(map[int][]int64)
+				}
+				part.late[i] = row.late
+			}
 			part.live = append(part.live, row.data)
 			if row.typed != nil {
 				src, err := typedSourceRun(row.typed, storage.SeriesRef(i+1))

@@ -141,6 +141,7 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 	latestHistogram := p.latest.histograms[string(key)] != nil
 	duplicate := false
 	data := series.Data[:0]
+	var late []int64
 	for _, point := range series.Data {
 		switch {
 		case found && point.Timestamp == latest.Timestamp && point.Timestamp >= a.minimum:
@@ -181,6 +182,7 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 			if !keep {
 				continue
 			}
+			late = append(late, point.Timestamp)
 			if !found || point.Timestamp > latest.Timestamp {
 				latest, found, latestHistogram = point, true, false
 			}
@@ -198,7 +200,7 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 	if !slices.IsSortedFunc(data, promCompareTime) {
 		slices.SortFunc(data, promCompareTime)
 	}
-	a.batch = append(a.batch, prom.WriteSeries{Name: series.Name, Data: data})
+	a.batch = append(a.batch, prom.WriteSeries{Name: series.Name, Data: data, Late: late})
 	if prior := a.accepted[series.Name]; prior != nil {
 		data = append(prior[:len(prior):len(prior)], data...)
 	}

@@ -31,6 +31,7 @@ type Reader struct {
 	floatSealed          int              // Prefix of committed blocks in a writable reader.
 	floatArchived        int              // Archived and uploaded prefix of the committed blocks.
 	floatSealEnds        map[string]int64 // Per-tenant exclusive high watermark across committed seals.
+	floatOwner           bool
 	caches               *readCaches
 	indexCache           localIndexCache
 	workers              selectWorkers
@@ -54,9 +55,11 @@ type sealedBlock struct {
 type sealedPart struct {
 	desc         partDescriptor
 	runs         []run
-	live         [][]points.Point // Present only for an unsealed intake part.
-	liveTyped    []sourceRun      // Allocated only for a head with typed samples.
-	keys         []labels.Labels  // Used by the scan when caches are disabled.
+	live         [][]points.Point      // Present only for an unsealed intake part.
+	liveTyped    []sourceRun           // Allocated only for a head with typed samples.
+	late         map[int][]int64       // Out-of-order arrivals by row ordinal.
+	membership   *ownerMembershipIndex // Optional logical bounds for writable parts.
+	keys         []labels.Labels       // Used by the scan when caches are disabled.
 	index        partQueryIndex
 	mapped       *mappedIndex
 	sparse       *sparsePart
@@ -545,7 +548,12 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 		accounting.limits.MaxFetchedChunks = 0
 		accounting.limits.MaxSamples = 0
 	}
-	if accounting.limits.MaxFetchedSeries > 0 && accounting.series == nil {
+	ownerDiscovery := r.floatOwner && !plan.sourceChunks && (req.LabelsOnly || req.Mode == 0 && req.KeepSourceSeries) && accounting.maxChunkBytes == 0
+	var present map[string]struct{}
+	if ownerDiscovery && !req.LabelsOnly {
+		present = make(map[string]struct{})
+	}
+	if !ownerDiscovery && accounting.limits.MaxFetchedSeries > 0 && accounting.series == nil {
 		// Parts in a single block have disjoint row keys. Use the counter
 		// only if a cutover read has not already recorded history keys.
 		matching := 0
@@ -562,15 +570,32 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 	var sets []storage.SeriesSet
 	for i := range blocks {
 		b := &blocks[i]
-		if !plan.matchesBlock(*b) {
+		recent := ownerDiscovery && i >= r.floatArchived
+		if recent && req.LabelsOnly || !plan.matchesBlock(*b) {
 			continue
 		}
 		rows, err := r.selectBlock(ctx, b, plan, accounting)
 		if err != nil {
 			return err
 		}
+		if recent {
+			rows = slices.DeleteFunc(rows, func(row storage.Series) bool {
+				if len(row.(*historicalSeries).points) == 0 {
+					return true
+				}
+				present[string(row.Labels().Bytes(nil))] = struct{}{}
+				return false
+			})
+		}
 		// Batch ranges are disjoint and ordered within the source block. One
 		// set per source block retains the provenance used for duplicate samples.
+		sets = append(sets, &importedSeriesSet{remaining: rows})
+	}
+	if ownerDiscovery {
+		rows, err := r.ownerMembership(ctx, blocks[r.floatArchived:], plan, accounting, present)
+		if err != nil {
+			return err
+		}
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
 	return visit(sets, plan, windows)

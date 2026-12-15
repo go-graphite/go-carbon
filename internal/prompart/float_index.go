@@ -75,13 +75,17 @@ func (q *floatQueryIndex) valueAt(index int) string {
 }
 
 func (q *floatQueryIndex) labelsAt(row int, builder *labels.ScratchBuilder) labels.Labels {
+	q.buildLabels(row, builder)
+	return builder.Labels()
+}
+
+func (q *floatQueryIndex) buildLabels(row int, builder *labels.ScratchBuilder) {
 	builder.Reset()
 	names := q.layouts[q.rowIDs[row]]
 	offset := int(q.offsets[row] / 2)
 	for i, name := range names {
 		builder.Add(q.symbols[name], q.valueAt(offset+i))
 	}
-	return builder.Labels()
 }
 
 func (q *floatQueryIndex) labelValue(row int, name string) (string, bool) {
