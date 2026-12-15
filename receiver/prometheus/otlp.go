@@ -2,6 +2,7 @@ package prometheus
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -302,7 +303,19 @@ func readOTLPBody(w http.ResponseWriter, r *http.Request, contentType, encoding 
 		defer decoder.Close()
 		reader = decoder
 	}
-	body, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	reader = io.LimitReader(reader, limit+1)
+	var body []byte
+	var err error
+	if encoding == "" && r.ContentLength >= 32<<10 && r.ContentLength <= 1<<20 {
+		// Size the buffer once for typical uncompressed batches. Bound the
+		// eager allocation and still read to EOF to preserve errors and limits.
+		var buf bytes.Buffer
+		buf.Grow(int(r.ContentLength) + bytes.MinRead)
+		_, err = buf.ReadFrom(reader)
+		body = buf.Bytes()
+	} else {
+		body, err = io.ReadAll(reader)
+	}
 	if int64(len(body)) > limit {
 		return nil, &http.MaxBytesError{Limit: limit}
 	}

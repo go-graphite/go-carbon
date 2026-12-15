@@ -26,6 +26,7 @@ type otlpAppender struct {
 	key        []byte
 	byLabels   map[string]int
 	series     []otlpSeries
+	gauges     []otlpGaugeSeries
 	aux        publicprom.AuxiliaryBatch
 	metadata   map[publicprom.MetricMetadata]struct{}
 	keepStarts bool
@@ -94,6 +95,9 @@ func (a *otlpAppender) addMetadata(m publicprom.MetricMetadata) {
 }
 
 func (a *otlpAppender) collect(collector *writeSeriesCollector) publicprom.AuxiliaryBatch {
+	for _, row := range a.gauges {
+		collector.addTyped(row.labels, prom.WriteSeries{Data: row.data}, nil, &a.aux)
+	}
 	for _, row := range a.series {
 		collector.addTyped(row.labels, row.series, row.exemplars, &a.aux)
 	}

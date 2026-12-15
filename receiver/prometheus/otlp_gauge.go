@@ -3,10 +3,12 @@ package prometheus
 import (
 	"context"
 	"encoding/binary"
+	"hash/maphash"
 	"math"
 	"slices"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/points"
@@ -19,15 +21,17 @@ import (
 // decodeOTLPGauges translates protobuf gauges with identifying resource
 // attributes directly into the typed write buffer. All other shapes go through
 // pdata and the Prometheus converter. Nothing is submitted until the entire
-// payload has passed these checks.
+// payload has passed these checks. Attribute values borrow body until collect
+// converts the labels into owned series names.
 func decodeOTLPGauges(ctx context.Context, body []byte, settings otlpSettings) (otlpAppender, bool) {
 	if len(body) == 0 {
 		return otlpAppender{}, false
 	}
 	d := otlpGaugeDecoder{
-		app:        otlpAppender{byLabels: make(map[string]int)},
 		strings:    make(map[string]string),
-		labelNames: make(map[string]string),
+		labelNames: make(map[string]*otlpGaugeLabel),
+		series:     make(map[uint64]int),
+		seed:       maphash.MakeSeed(),
 		metricNamer: otlptranslator.MetricNamer{
 			WithMetricSuffixes: settings.AddMetricSuffixes,
 			UTF8Allowed:        settings.AllowUTF8,
@@ -51,10 +55,31 @@ func decodeOTLPGauges(ctx context.Context, body []byte, settings otlpSettings) (
 type otlpGaugeDecoder struct {
 	app         otlpAppender
 	strings     map[string]string
-	labelNames  map[string]string
+	labelNames  map[string]*otlpGaugeLabel
 	metricNamer otlptranslator.MetricNamer
 	labelNamer  otlptranslator.LabelNamer
 	labels      []prom.Label
+	// Nearby points usually repeat their attribute names in wire order.
+	labelOrder   [32]*otlpGaugeLabel
+	orderChanged bool
+	sortOrder    []int
+	orderScratch [32]int
+	sorted       [32]prom.Label
+
+	series     map[uint64]int
+	seed       maphash.Seed
+	key        []byte
+	labelBlock []prom.Label
+	pointBlock []points.Point
+}
+
+type otlpGaugeLabel struct {
+	raw, name, lastValue string
+}
+
+type otlpGaugeSeries struct {
+	labels []prom.Label
+	data   []points.Point
 }
 
 // otlpGaugeMessage consumes a length-delimited field with a one-byte tag.
@@ -234,6 +259,8 @@ func (d *otlpGaugeDecoder) metric(ctx context.Context, data []byte, job, instanc
 	if err != nil {
 		return false
 	}
+	// Resource labels may change between metrics.
+	d.sortOrder = nil
 	for i := 0; len(gauge) != 0; i++ {
 		if i%128 == 0 && ctx.Err() != nil {
 			return false
@@ -255,6 +282,7 @@ func (d *otlpGaugeDecoder) metric(ctx context.Context, data []byte, job, instanc
 }
 
 func (d *otlpGaugeDecoder) point(data []byte, name, job, instance string) bool {
+	d.orderChanged = false
 	d.labels = append(d.labels[:0], prom.Label{Name: prom.NameLabel, Value: name})
 	if instance != "" {
 		d.labels = append(d.labels, prom.Label{Name: "instance", Value: instance})
@@ -314,10 +342,34 @@ func (d *otlpGaugeDecoder) point(data []byte, name, job, instance string) bool {
 	if stale {
 		sample = math.Float64frombits(value.StaleNaN)
 	}
-	slices.SortFunc(d.labels, func(a, b prom.Label) int { return strings.Compare(a.Name, b.Name) })
-	key := d.app.key[:0]
-	for i, l := range d.labels {
-		if i > 0 && d.labels[i-1].Name == l.Name {
+	return d.addPoint(points.Point{Timestamp: ts, Value: sample})
+}
+
+func (d *otlpGaugeDecoder) sortedLabels() []prom.Label {
+	n := len(d.labels)
+	if n > len(d.sorted) {
+		d.sortOrder = nil
+		slices.SortFunc(d.labels, func(a, b prom.Label) int { return strings.Compare(a.Name, b.Name) })
+		return d.labels
+	}
+	if d.orderChanged || len(d.sortOrder) != n {
+		d.sortOrder = d.orderScratch[:n]
+		for i := range n {
+			d.sortOrder[i] = i
+		}
+		slices.SortFunc(d.sortOrder, func(a, b int) int { return strings.Compare(d.labels[a].Name, d.labels[b].Name) })
+	}
+	for i, pos := range d.sortOrder {
+		d.sorted[i] = d.labels[pos]
+	}
+	return d.sorted[:n]
+}
+
+func (d *otlpGaugeDecoder) addPoint(point points.Point) bool {
+	labels := d.sortedLabels()
+	key := d.key[:0]
+	for i, l := range labels {
+		if i > 0 && labels[i-1].Name == l.Name {
 			return false // The general converter handles collisions.
 		}
 		// 0xff cannot occur in the validated UTF-8 strings.
@@ -326,16 +378,34 @@ func (d *otlpGaugeDecoder) point(data []byte, name, job, instance string) bool {
 		key = append(key, l.Value...)
 		key = append(key, 0xff)
 	}
-	d.app.key = key
-	idx, found := d.app.byLabels[string(key)]
-	if !found {
-		idx = len(d.app.series)
-		d.app.byLabels[string(key)] = idx
-		d.app.series = append(d.app.series, otlpSeries{labels: slices.Clone(d.labels)})
+	d.key = key
+	// Keep the full label set only once. Probe past hash collisions and
+	// compare all labels before adding a point to an existing series.
+	for hash := maphash.Bytes(d.seed, key); ; hash++ {
+		idx, found := d.series[hash]
+		if !found {
+			d.series[hash] = len(d.app.gauges)
+			if len(d.labelBlock) < len(labels) {
+				d.labelBlock = make([]prom.Label, max(256, len(labels)))
+			}
+			n := copy(d.labelBlock, labels)
+			stored := d.labelBlock[:n:n]
+			d.labelBlock = d.labelBlock[n:]
+			if len(d.pointBlock) == 0 {
+				d.pointBlock = make([]points.Point, 128)
+			}
+			d.pointBlock[0] = point
+			data := d.pointBlock[:1:1]
+			d.pointBlock = d.pointBlock[1:]
+			d.app.gauges = append(d.app.gauges, otlpGaugeSeries{labels: stored, data: data})
+			return true
+		}
+		row := &d.app.gauges[idx]
+		if slices.Equal(row.labels, labels) {
+			row.data = append(row.data, point)
+			return true
+		}
 	}
-	row := &d.app.series[idx].series
-	row.Data = append(row.Data, points.Point{Timestamp: ts, Value: sample})
-	return true
 }
 
 func (d *otlpGaugeDecoder) attribute(entry []byte) bool {
@@ -346,23 +416,36 @@ func (d *otlpGaugeDecoder) attribute(entry []byte) bool {
 	if string(key) == prom.NameLabel {
 		return true
 	}
-	name, found := d.labelNames[string(key)]
-	if !found {
-		raw, ok := d.intern(key)
-		if !ok {
+	var label *otlpGaugeLabel
+	pos := len(d.labels)
+	if pos < len(d.labelOrder) {
+		label = d.labelOrder[pos]
+	}
+	if label == nil || label.raw != string(key) {
+		d.orderChanged = true
+		label = d.labelNames[string(key)]
+		if label == nil {
+			if !utf8.Valid(key) {
+				return false
+			}
+			raw := string(key)
+			name, err := d.labelNamer.Build(raw)
+			if err != nil {
+				return false
+			}
+			label = &otlpGaugeLabel{raw: raw, name: name}
+			d.labelNames[raw] = label
+		}
+		if pos < len(d.labelOrder) {
+			d.labelOrder[pos] = label
+		}
+	}
+	if label.lastValue != string(val) {
+		if !utf8.Valid(val) {
 			return false
 		}
-		var err error
-		name, err = d.labelNamer.Build(raw)
-		if err != nil {
-			return false
-		}
-		d.labelNames[raw] = name
+		label.lastValue = unsafe.String(unsafe.SliceData(val), len(val))
 	}
-	text, ok := d.intern(val)
-	if !ok {
-		return false
-	}
-	d.labels = append(d.labels, prom.Label{Name: name, Value: text})
+	d.labels = append(d.labels, prom.Label{Name: label.name, Value: label.lastValue})
 	return true
 }
