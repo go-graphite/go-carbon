@@ -179,8 +179,8 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		joinHint := req.JoinPeer || len(req.JoinKeys) != 0
 		if chunkMode == prom.SelectSourceChunksMode && !req.LabelsOnly && req.Mode == 0 &&
 			aggregateMode == "" && req.Aggregate.Op == prom.AggregateNone && !joinHint {
-			if history, ok := source.(promSourceChunkReader); ok && listener.promHistory.HasTenant(req.Tenant) {
-				chunkSeries, chunkBytes, err = history.SelectSourceChunks(ctx, req, limits, maxChunkBytes)
+			if reader, ok := source.(promSourceChunkReader); ok {
+				chunkSeries, chunkBytes, err = reader.SelectSourceChunks(ctx, req, limits, maxChunkBytes)
 				if errors.Is(err, prompart.ErrSelectSourceChunksDeclined) {
 					err = nil
 				}

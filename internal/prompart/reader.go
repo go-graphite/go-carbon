@@ -28,8 +28,9 @@ import (
 type Reader struct {
 	mu                   sync.RWMutex // Each request pins the snapshot until it finishes.
 	blocks               []sealedBlock
-	floatSealed          int // Prefix of committed blocks in a writable reader.
-	floatArchived        int // Archived prefix of the committed blocks.
+	floatSealed          int              // Prefix of committed blocks in a writable reader.
+	floatArchived        int              // Archived prefix of the committed blocks.
+	floatSealEnds        map[string]int64 // Per-tenant exclusive high watermark across committed seals.
 	caches               *readCaches
 	indexCache           localIndexCache
 	workers              selectWorkers
@@ -44,6 +45,8 @@ type sealedBlock struct {
 	archiveLease *os.File // Pins local sparse fallbacks through a detach.
 	manifest     importedInventory
 	manifestPin  v2part.Digest // Nonzero for an inventory verified from S3.
+	native       bool          // Written by the native owner.
+	labelStart   *int64        // Nominal start for label-index discovery on a native seal.
 	parts        []sealedPart
 }
 

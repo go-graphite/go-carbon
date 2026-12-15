@@ -21,6 +21,7 @@ type selectPlan struct {
 	windows      *publicprom.ReadWindows
 	matchers     []*labels.Matcher
 	labelsOnly   bool
+	sourceChunks bool
 	fastRows     bool
 	postingsID   [sha256.Size]byte
 	s3Reads      s3QueryBudget

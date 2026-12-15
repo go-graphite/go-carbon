@@ -1,8 +1,6 @@
 package prompart
 
 import (
-	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -197,23 +195,13 @@ var ErrSelectSourceChunksDeclined = errors.New("source chunks require tombstone 
 // It copies payloads before releasing the mounted snapshot.
 func (r *HistoryReader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, maxChunkBytes int64) ([]publicprom.SelectChunkSeries, int64, error) {
 	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
-	rows := make([]publicprom.SelectChunkSeries, 0)
-	ordinals := make(map[string]int)
-	var keyBytes []byte
+	rows := newSelectChunkRows()
 	err := r.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
 		for _, block := range blocks {
 			if !block.Overlaps(plan.window.start, plan.window.end) {
 				continue
 			}
-			err := visitHistoryChunks(ctx, block, plan, &accounting, func(key labels.Labels, selected []prompb.Chunk) {
-				keyBytes = key.Bytes(keyBytes)
-				if ordinal, exists := ordinals[string(keyBytes)]; exists {
-					rows[ordinal].Chunks = append(rows[ordinal].Chunks, selected...)
-				} else {
-					ordinals[string(keyBytes)] = len(rows)
-					rows = append(rows, publicprom.SelectChunkSeries{Labels: key, Chunks: selected})
-				}
-			})
+			err := visitHistoryChunks(ctx, block, plan, &accounting, rows.append)
 			if err != nil {
 				return err
 			}
@@ -223,21 +211,7 @@ func (r *HistoryReader) SelectSourceChunks(ctx context.Context, req prom.SelectR
 	if err != nil {
 		return nil, 0, err
 	}
-	slices.SortFunc(rows, func(a, b publicprom.SelectChunkSeries) int {
-		return labels.Compare(a.Labels, b.Labels)
-	})
-	for i := range rows {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
-		}
-		slices.SortStableFunc(rows[i].Chunks, func(a, b prompb.Chunk) int {
-			if order := cmp.Compare(a.MinTimeMs, b.MinTimeMs); order != 0 {
-				return order
-			}
-			return cmp.Compare(a.MaxTimeMs, b.MaxTimeMs)
-		})
-	}
-	return rows, accounting.chunkBytes, ctx.Err()
+	return rows.sorted(), accounting.chunkBytes, ctx.Err()
 }
 
 func visitHistoryChunks(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting, visit func(labels.Labels, []prompb.Chunk)) error {
@@ -273,27 +247,11 @@ func visitHistoryChunks(ctx context.Context, block *mimirblocks.Block, plan sele
 			if err != nil {
 				return err
 			}
-			if accounting.maxChunkBytes > 0 {
-				meta.Chunk = chunk
-				if err := accounting.addChunkBytes(meta); err != nil {
-					return err
-				}
+			meta.Chunk = chunk
+			if err := accountSelectChunk(meta, plan.window, accounting, &it); err != nil {
+				return err
 			}
-			if accounting.limits.MaxSamples > 0 {
-				it = chunk.Iterator(it)
-				for typ := it.Seek(plan.window.start); typ != chunkenc.ValNone && it.AtT() <= plan.window.end; typ = it.Next() {
-					if err := accounting.addSamples(1); err != nil {
-						return err
-					}
-				}
-				if err := it.Err(); err != nil {
-					return err
-				}
-			}
-			out = append(out, prompb.Chunk{
-				MinTimeMs: meta.MinTime, MaxTimeMs: meta.MaxTime,
-				Type: prompb.Chunk_Encoding(chunk.Encoding()), Data: bytes.Clone(chunk.Bytes()),
-			})
+			out = append(out, ownedSelectChunk(meta))
 		}
 		visit(key, out)
 		return nil

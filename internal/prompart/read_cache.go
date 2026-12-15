@@ -353,6 +353,26 @@ func (c *byteCache[K, V]) promote(e *list.Element, entry *cacheEntry[K, V]) {
 	}
 }
 
+func (c *byteCache[K, V]) removeMatching(match func(K) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, element := range c.entries {
+		if !match(key) {
+			continue
+		}
+		entry := element.Value.(*cacheEntry[K, V])
+		if entry.protected {
+			c.protectedBytes -= entry.bytes
+			if element == c.protectedTail {
+				c.protectedTail = element.Prev()
+			}
+		}
+		c.stats.bytes -= entry.bytes
+		delete(c.entries, key)
+		c.lru.Remove(element)
+	}
+}
+
 func (c *byteCache[K, V]) snapshot() cacheStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()

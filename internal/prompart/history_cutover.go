@@ -30,13 +30,16 @@ func (r *HistoryReader) CutoverReader(tenant string, native *Reader) (CutoverRea
 	return CutoverReader{history: r, native: native, cutoverMS: mount.cutoverMS}, mount.hasCutover
 }
 
-// SelectSourceChunks accepts only requests wholly below the cutover. A
-// mixed request needs the ordinary merged samples from both sources.
+// SelectSourceChunks delegates single-source requests. A mixed request
+// needs the ordinary merged samples from both sources.
 func (r CutoverReader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, maxChunkBytes int64) ([]publicprom.SelectChunkSeries, int64, error) {
-	if req.End >= r.cutoverMS {
-		return nil, 0, nil
+	if req.End < r.cutoverMS {
+		return r.history.SelectSourceChunks(ctx, req, limits, maxChunkBytes)
 	}
-	return r.history.SelectSourceChunks(ctx, req, limits, maxChunkBytes)
+	if req.Start >= r.cutoverMS {
+		return r.native.SelectSourceChunks(ctx, req, limits, maxChunkBytes)
+	}
+	return nil, 0, nil
 }
 
 func (r CutoverReader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]prom.SelectSeries, error) {

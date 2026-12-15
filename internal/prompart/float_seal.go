@@ -25,17 +25,22 @@ const floatIntakeStream = "prometheus-rw1"
 const floatManifest = "seal.json"
 
 type floatSealManifest struct {
-	Source v2part.Provenance
-	Parts  []string
+	Source      v2part.Provenance
+	Parts       []string
+	LabelBounds map[string]sourceBounds `json:",omitempty"`
 }
 
 // FloatSeal owns an open, verified generation until installed in its reader.
 type FloatSeal struct {
 	blocks         []sealedBlock
+	labelBounds    map[string]sourceBounds
 	manifestDigest v2part.Digest
+	expired        ExpiredFloatParts
 }
 
 func (s FloatSeal) ManifestDigest() v2part.Digest { return s.manifestDigest }
+
+func (s FloatSeal) ExpiredParts() ExpiredFloatParts { return s.expired }
 
 func (s FloatSeal) Close() error {
 	var err error
@@ -45,10 +50,31 @@ func (s FloatSeal) Close() error {
 	return err
 }
 
+// WithFloatSealLabelBounds records the nominal label-index start before the
+// seal is committed. A previous in-order seal sets the truncation boundary,
+// which can precede this seal's first sample.
+func (r *Reader) WithFloatSealLabelBounds(head FloatHead) FloatHead {
+	if len(head.blocks) == 0 {
+		return head
+	}
+	head.labelBounds = make(map[string]sourceBounds, len(head.blocks))
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, block := range head.blocks {
+		bounds := block.bounds()
+		if previous, ok := r.floatSealEnds[block.tenant]; ok && previous <= bounds.MinTime {
+			bounds.MinTime = previous
+		}
+		head.labelBounds[block.tenant] = bounds
+	}
+	return head
+}
+
 // PublishFloatSeal writes a generation into a private staging directory,
 // opens and verifies every part, then publishes the directory atomically.
 func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, last uint64, head FloatHead, indexed bool) (_ FloatSeal, err error) {
 	seal, _, err := publishFloatGeneration(ctx, dir, id, first, last, floatIntakeStream, func(root *os.Root, m *floatSealManifest, seal *FloatSeal) error {
+		m.LabelBounds, seal.labelBounds = head.labelBounds, head.labelBounds
 		for _, b := range head.blocks {
 			if err := root.Mkdir("part", 0700); err != nil {
 				return err
@@ -63,7 +89,7 @@ func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, 
 			}
 			p, openErr := openFloatPart(ctx, part, digest, m.Source, indexed, &rows)
 			if openErr == nil {
-				seal.blocks = append(seal.blocks, floatReadBlock(p.desc.Tenant, p.desc.SourceBounds, p))
+				seal.blocks = append(seal.blocks, floatSealReadBlock(p, m.LabelBounds))
 			}
 			if err := errors.Join(openErr, part.Close()); err != nil {
 				return err
@@ -287,10 +313,11 @@ func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, f
 	if err != nil {
 		return FloatSeal{}, err
 	}
-	if len(entries) != len(m.Parts)+1 {
-		return FloatSeal{}, errors.New("Prometheus seal manifest differs from its directory")
+	expired, err := inspectFloatExpiry(root, entries, m, digest)
+	if err != nil {
+		return FloatSeal{}, err
 	}
-	seal := FloatSeal{blocks: make([]sealedBlock, 0, len(m.Parts)), manifestDigest: digest}
+	seal := FloatSeal{blocks: make([]sealedBlock, 0, len(m.Parts)-len(expired.names)), manifestDigest: digest, expired: expired, labelBounds: m.LabelBounds}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, seal.Close())
@@ -298,6 +325,9 @@ func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, f
 	}()
 	seen := make(map[string]bool, len(m.Parts))
 	for _, name := range m.Parts {
+		if _, dropped := expired.names[name]; dropped {
+			continue
+		}
 		var digest v2part.Digest
 		_, _ = hex.Decode(digest[:], []byte(name))
 		part, err := root.OpenRoot(name)
@@ -317,7 +347,13 @@ func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, f
 			}
 			return FloatSeal{}, err
 		}
-		seal.blocks = append(seal.blocks, floatReadBlock(p.desc.Tenant, p.desc.SourceBounds, p))
+		seal.blocks = append(seal.blocks, floatSealReadBlock(p, m.LabelBounds))
+		if m.LabelBounds != nil {
+			bounds, ok := m.LabelBounds[p.desc.Tenant]
+			if !ok || bounds.MinTime > p.desc.SourceBounds.MinTime || bounds.MaxTime != p.desc.SourceBounds.MaxTime {
+				return FloatSeal{}, errors.New("label bounds differ from Prometheus seal")
+			}
+		}
 		if stream == floatIntakeStream && seen[p.desc.Tenant] {
 			return FloatSeal{}, errors.New("duplicate tenant in Prometheus seal")
 		}
@@ -356,6 +392,16 @@ func readFloatSealManifest(root *os.Root, id v2part.PartID, first, last uint64, 
 			return floatSealManifest{}, v2part.Digest{}, fmt.Errorf("repeated float part digest %q", name)
 		}
 		seen[name] = struct{}{}
+	}
+	if m.LabelBounds != nil {
+		if stream != floatIntakeStream || len(m.LabelBounds) != len(m.Parts) {
+			return floatSealManifest{}, v2part.Digest{}, errors.New("invalid Prometheus seal label bounds")
+		}
+		for _, bounds := range m.LabelBounds {
+			if bounds.MinTime >= bounds.MaxTime {
+				return floatSealManifest{}, v2part.Digest{}, errors.New("empty Prometheus seal label bounds")
+			}
+		}
 	}
 	return m, sha256.Sum256(raw), nil
 }
@@ -403,15 +449,41 @@ func openFloatPart(ctx context.Context, root *os.Root, digest v2part.Digest, sou
 	return out, nil
 }
 
+func floatSealReadBlock(p sealedPart, labelBounds map[string]sourceBounds) sealedBlock {
+	block := floatReadBlock(p.desc.Tenant, p.desc.SourceBounds, p)
+	if bounds, ok := labelBounds[p.desc.Tenant]; ok {
+		block.labelStart = &bounds.MinTime
+	}
+	return block
+}
+
 // InstallFloatSeal atomically replaces the already published head prefix.
 // preserve counts the head blocks that arrived while this generation sealed.
 func (r *Reader) InstallFloatSeal(seal FloatSeal, preserve int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if len(seal.labelBounds) != 0 || len(seal.blocks) != 0 {
+		if r.floatSealEnds == nil {
+			r.floatSealEnds = make(map[string]int64)
+		}
+		for tenant, bounds := range seal.labelBounds {
+			r.noteFloatSealEnd(tenant, bounds.MaxTime)
+		}
+		// Older manifests supply a watermark while the part is present.
+		for _, block := range seal.blocks {
+			r.noteFloatSealEnd(block.manifest.Tenant, block.manifest.SourceBounds.MaxTime)
+		}
+	}
 	split := len(r.blocks) - preserve
 	kept := slices.Clone(r.blocks[split:])
 	clear(r.blocks[r.floatSealed:])
 	r.blocks = append(r.blocks[:r.floatSealed], seal.blocks...)
 	r.floatSealed = len(r.blocks)
 	r.blocks = append(r.blocks, kept...)
+}
+
+func (r *Reader) noteFloatSealEnd(tenant string, end int64) {
+	if previous, ok := r.floatSealEnds[tenant]; !ok || previous < end {
+		r.floatSealEnds[tenant] = end
+	}
 }

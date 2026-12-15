@@ -73,3 +73,33 @@ func TestWriteBucketExplicitZeroRate(t *testing.T) {
 		t.Fatalf("unset policy must permit writes: %v", err)
 	}
 }
+
+func TestWriteLimitsRetentionSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tenant.toml")
+	put := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("[overrides.a]\ncompactor_blocks_retention_period = \"1d\"\n")
+	p, err := NewWriteLimitPolicy(WriteLimits{}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := p.BlockRetention()
+	if first == nil || first("a") != 24*time.Hour || first("b") != 0 {
+		t.Fatal("tenant retention or opt-out was lost")
+	}
+	put("[overrides.a]\ncompactor_blocks_retention_period = \"-1h\"\n")
+	if p.Reload() == nil || p.BlockRetention()("a") != 24*time.Hour {
+		t.Fatal("invalid retention changed the current policy")
+	}
+	put("[overrides.a]\ncompactor_blocks_retention_period = \"0\"\n")
+	if err := p.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if p.BlockRetention() != nil || first("a") != 24*time.Hour {
+		t.Fatal("explicit zero should stop expiry without changing a pinned policy")
+	}
+}
