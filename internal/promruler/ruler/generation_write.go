@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom/rulergen"
+	"github.com/go-graphite/go-carbon/internal/promruler/rulelease"
 	"github.com/golang/snappy"
 )
 
@@ -29,22 +30,41 @@ func (e *Evaluator) rulerWriteContext(ctx context.Context, w *worker, tick time.
 	if !e.opts.WriteRulerGenerations {
 		return ctx, nil
 	}
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return nil, errors.New("rule writeback is missing its ownership deadline")
+	stamp, err := rulerStamp(ctx, w.lease, tick)
+	if err != nil {
+		return nil, err
 	}
-	state := &rulerWriteTick{stamp: rulergen.Stamp{
-		Group: sha256.Sum256([]byte(w.lease.Key)), Epoch: w.lease.Epoch,
-		Tick: tick.UnixNano(), Expires: deadline.UnixNano(),
-	}}
-	if !w.activated {
-		activation := context.WithValue(ctx, rulerWriteStampKey{}, state.stamp.String())
-		if err := e.writer.send(activation, snappy.Encode(nil, nil)); err != nil {
+	if e.s3Ownership == nil && !w.activated {
+		if err := e.sendActivation(ctx, stamp); err != nil {
 			return nil, err
 		}
 		w.activated = true
 	}
-	return context.WithValue(ctx, rulerWriteTickKey{}, state), nil
+	return context.WithValue(ctx, rulerWriteTickKey{}, &rulerWriteTick{stamp: stamp}), nil
+}
+
+func rulerStamp(ctx context.Context, token rulelease.Token, tick time.Time) (rulergen.Stamp, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return rulergen.Stamp{}, errors.New("rule writeback is missing its ownership deadline")
+	}
+	return rulergen.Stamp{
+		Group: sha256.Sum256([]byte(token.Key)), Epoch: token.Epoch,
+		Tick: tick.UnixNano(), Expires: deadline.UnixNano(),
+	}, nil
+}
+
+func (e *Evaluator) activateRulerWrite(ctx context.Context, token rulelease.Token, tick time.Time) error {
+	stamp, err := rulerStamp(ctx, token, tick)
+	if err != nil {
+		return err
+	}
+	return e.sendActivation(ctx, stamp)
+}
+
+func (e *Evaluator) sendActivation(ctx context.Context, stamp rulergen.Stamp) error {
+	activation := context.WithValue(ctx, rulerWriteStampKey{}, stamp.String())
+	return e.writer.send(activation, snappy.Encode(nil, nil))
 }
 
 type rulerWriteTransport struct {

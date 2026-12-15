@@ -10,6 +10,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 	"github.com/go-graphite/go-carbon/internal/s3store"
 )
@@ -47,6 +49,14 @@ func (s s3Flags) validate(command, dir string) error {
 }
 
 func (s s3Flags) open(ctx context.Context) (*rulestore.S3, error) {
+	client, err := s.client(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return rulestore.OpenS3(client, s.bucket, s.prefix, s.cache)
+}
+
+func (s s3Flags) client(ctx context.Context) (*s3.Client, error) {
 	region := cmp.Or(s.region, os.Getenv("AWS_REGION"), os.Getenv("AWS_DEFAULT_REGION"))
 	if region == "" {
 		return nil, errors.New("-bucket requires -s3-region, AWS_REGION or AWS_DEFAULT_REGION")
@@ -59,5 +69,5 @@ func (s s3Flags) open(ctx context.Context) (*rulestore.S3, error) {
 	if err != nil {
 		return nil, fmt.Errorf("configure rule S3 client: %w", err)
 	}
-	return rulestore.OpenS3(client, s.bucket, s.prefix, s.cache)
+	return client, nil
 }

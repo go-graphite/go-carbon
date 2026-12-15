@@ -28,6 +28,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
+	"github.com/go-graphite/go-carbon/internal/promruler/rulelease"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulesapi"
 )
 
@@ -357,7 +358,7 @@ func (s *remoteSink) send(ctx context.Context, body []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
+		if err := rulelease.BeforeEffect(ctx); err != nil {
 			return err
 		}
 		_, err := s.client.Store(ctx, body, attempt)

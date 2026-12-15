@@ -53,16 +53,17 @@ type Options struct {
 }
 
 type Evaluator struct {
-	opts      Options
-	ctx       context.Context
-	cancel    context.CancelFunc
-	loader    groupLoader
-	manager   *rules.Manager
-	prom      *rules.ManagerOptions
-	state     *rulestate.Reader
-	notify    *rulenotify.Tenant
-	ownership *ownershipMetrics
-	writer    *remoteSink
+	opts        Options
+	ctx         context.Context
+	cancel      context.CancelFunc
+	loader      groupLoader
+	manager     *rules.Manager
+	prom        *rules.ManagerOptions
+	state       *rulestate.Reader
+	notify      *rulenotify.Tenant
+	ownership   *ownershipMetrics
+	s3Ownership *rulelease.S3
+	writer      *remoteSink
 
 	reload sync.Mutex   // guards the group loader and serializes refreshes
 	mu     sync.RWMutex // guards publication and runtime API reads
@@ -88,7 +89,11 @@ type worker struct {
 }
 
 func New(ctx context.Context, opts Options) (*Evaluator, error) {
-	if opts.Ownership != nil && opts.Notification != nil {
+	s3Ownership, _ := opts.Ownership.(*rulelease.S3)
+	if s3Ownership != nil && !opts.WriteRulerGenerations {
+		return nil, errors.New("S3 rule ownership requires ruler generation writeback")
+	}
+	if opts.Ownership != nil && s3Ownership == nil && opts.Notification != nil {
 		return nil, errors.New("local rule ownership requires shadow writeback and disabled notifications")
 	}
 	if opts.WriteRulerGenerations && (opts.Ownership == nil || opts.WriteBearerTokenFile == "") {
@@ -154,10 +159,11 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	e := &Evaluator{
 		opts: opts, ctx: ctx, cancel: cancel, groups: make(map[string]*worker),
-		loader: groupLoader{parser: parser.NewParser(parser.Options{})},
-		now:    time.Now,
-		state:  state,
-		writer: sink,
+		loader:      groupLoader{parser: parser.NewParser(parser.Options{})},
+		now:         time.Now,
+		state:       state,
+		writer:      sink,
+		s3Ownership: s3Ownership,
 	}
 	if opts.Ownership != nil {
 		e.ownership = newOwnershipMetrics()
@@ -177,7 +183,7 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 		Metrics: rules.NewGroupMetrics(nil),
 	}
 	if opts.Notification != nil {
-		n, err := rulenotify.NewTenant(opts.Tenant, *opts.Notification, opts.Logger)
+		n, err := rulenotify.NewTenant(opts.Tenant, *opts.Notification, opts.Logger, s3Ownership)
 		if err != nil {
 			cancel()
 			return nil, fmt.Errorf("configure rule notifications: %w", err)
@@ -398,6 +404,10 @@ func (w *worker) slot(now time.Time) time.Time {
 }
 
 func (e *Evaluator) schedule(ctx context.Context, w *worker) {
+	if e.s3Ownership != nil {
+		e.scheduleS3(ctx, w)
+		return
+	}
 	interval := w.group.Interval()
 	tick := w.slot(e.now()).Add(interval)
 	for waitUntil(ctx, tick, e.now) {
@@ -415,23 +425,33 @@ func (e *Evaluator) schedule(ctx context.Context, w *worker) {
 
 // Match the upstream restore window: evaluate twice to populate alert
 // instances and recording-rule dependencies before reading persisted clocks.
-func (e *Evaluator) evaluateTick(ctx context.Context, w *worker, tick time.Time) {
+func (e *Evaluator) evaluateTick(ctx context.Context, w *worker, tick time.Time) error {
 	if w.sources != nil {
 		ctx = context.WithValue(ctx, federationKey{}, w.sources)
 	}
 	if w.lease.Valid() {
+		var pending rulenotify.Pending
 		err := e.opts.Ownership.Run(ctx, w.lease, tick, func(owned context.Context) {
 			owned, err := e.rulerWriteContext(owned, w, tick)
 			if err != nil {
 				e.opts.Logger.Warn("activate ruler generation", "group", w.lease.Key, "err", err)
 				return
 			}
+			if e.s3Ownership != nil && e.notify != nil {
+				owned = pending.Context(owned)
+			}
 			e.evaluate(owned, w, tick)
 		})
+		if err == nil && e.s3Ownership != nil && e.notify != nil {
+			if err := e.notify.EnqueueOwned(ctx, w.lease, pending); err != nil && ctx.Err() == nil {
+				e.opts.Logger.Warn("queue owned rule notifications", "group", w.lease.Key, "err", err)
+			}
+		}
 		e.observeSlot(ctx, w, err)
-		return
+		return err
 	}
 	e.evaluate(ctx, w, tick)
+	return nil
 }
 
 func (e *Evaluator) evaluate(ctx context.Context, w *worker, tick time.Time) {

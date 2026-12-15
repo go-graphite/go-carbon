@@ -13,15 +13,38 @@ const defaultOwnershipTTL = 30 * time.Second
 
 type ownershipFlags struct {
 	mode, dir string
-	ttl       time.Duration
+	ttl, skew time.Duration
 }
 
 func bindOwnership(flags *flag.FlagSet) *ownershipFlags {
 	f := new(ownershipFlags)
-	flags.StringVar(&f.mode, "ownership", "", "group assignment mode: local shares groups among same-host shadow evaluators")
+	flags.StringVar(&f.mode, "ownership", "", "group assignment mode: local (same host) or s3 (across hosts)")
 	flags.StringVar(&f.dir, "ownership-dir", "", "shared private directory for local ownership state")
-	flags.DurationVar(&f.ttl, "ownership-ttl", defaultOwnershipTTL, "time before a stopped local replica's claims expire")
+	flags.DurationVar(&f.ttl, "ownership-ttl", defaultOwnershipTTL, "time before a stopped replica's claims expire")
+	flags.DurationVar(&f.skew, "ownership-max-clock-skew", 0, "maximum pairwise clock difference, including the write endpoint (required with -ownership s3)")
 	return f
+}
+
+func hasFlag(flags *flag.FlagSet, name string) bool {
+	set := false
+	flags.Visit(func(value *flag.Flag) {
+		set = set || value.Name == name
+	})
+	return set
+}
+
+func (f *ownershipFlags) validateS3(flags *flag.FlagSet, bucket string, opts *ruler.Options) error {
+	switch {
+	case bucket == "" || f.dir != "":
+		return errors.New("S3 ownership requires -bucket and cannot use -ownership-dir")
+	case !hasFlag(flags, "ownership-ttl") || !hasFlag(flags, "ownership-max-clock-skew") ||
+		f.ttl < 4*time.Millisecond || f.skew < 0 || f.skew >= f.ttl/2:
+		return errors.New("S3 ownership requires explicit -ownership-ttl of at least 4ms and -ownership-max-clock-skew below half the TTL")
+	case !opts.WriteRulerGenerations || opts.WriteBearerTokenFile == "":
+		return errors.New("S3 ownership requires -write-ruler-generations and -write-bearer-token-file")
+	}
+	opts.PollInterval = min(opts.PollInterval, f.ttl/4)
+	return nil
 }
 
 func (f *ownershipFlags) configure(opts *ruler.Options) error {

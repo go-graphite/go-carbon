@@ -17,6 +17,7 @@ import (
 	"github.com/prometheus/prometheus/notifier"
 	"github.com/prometheus/prometheus/rules"
 
+	"github.com/go-graphite/go-carbon/internal/promruler/rulelease"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulesapi"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
@@ -29,6 +30,7 @@ type Tenant struct {
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
 
+	ownership func(context.Context, rulelease.Token) (time.Time, error)
 	timeout   time.Duration
 	stopIO    context.CancelFunc
 	closeOnce sync.Once
@@ -37,7 +39,7 @@ type Tenant struct {
 	active    sync.WaitGroup
 }
 
-func NewTenant(owner string, cfg Config, logger *slog.Logger) (*Tenant, error) {
+func NewTenant(owner string, cfg Config, logger *slog.Logger, ownership *rulelease.S3) (*Tenant, error) {
 	if err := rulestore.ValidateTenant(owner); err != nil {
 		return nil, err
 	}
@@ -49,6 +51,9 @@ func NewTenant(owner string, cfg Config, logger *slog.Logger) (*Tenant, error) {
 		logger = slog.Default()
 	}
 	n := &Tenant{external: external, metrics: prometheus.NewRegistry(), timeout: cfg.Timeout}
+	if ownership != nil {
+		n.ownership = ownership.NotificationDeadline
+	}
 	sendCtx, stopIO := context.WithCancel(context.Background())
 	n.stopIO = stopIO
 	n.manager = notifier.NewManager(&notifier.Options{
@@ -116,6 +121,15 @@ func (n *Tenant) send(lifetime, ctx context.Context, client *http.Client, req *h
 	if err := lifetime.Err(); err != nil {
 		return nil, err
 	}
+	if n.ownership != nil {
+		deadline, err := n.filterOwned(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 	req.Header.Set(rulesapi.TenantHeader, owner)
 	resp, err := client.Do(req.WithContext(ctx))
 	if err != nil {
@@ -139,12 +153,21 @@ func (n *Tenant) MetricsHandler() http.Handler {
 func (n *Tenant) Notify() rules.NotifyFunc {
 	forward := rules.SendAlerts(n.manager, n.external.String())
 	return func(ctx context.Context, expr string, alerts ...*rules.Alert) {
+		if len(alerts) == 0 {
+			return
+		}
 		for _, alert := range alerts {
 			if alert.ResolvedAt.IsZero() {
 				// The callback receives copies. Mimir advertises five
 				// intervals of validity where upstream advertises four.
 				alert.ValidUntil = alert.ValidUntil.Add(alert.ValidUntil.Sub(alert.LastSentAt) / 4)
 			}
+		}
+		if n.ownership != nil {
+			if pending, ok := ctx.Value(pendingKey{}).(*Pending); ok {
+				rules.SendAlerts(pending, n.external.String())(ctx, expr, alerts...)
+			}
+			return
 		}
 		forward(ctx, expr, alerts...)
 	}
