@@ -92,7 +92,7 @@ func selectTypedHeadRow(ctx context.Context, key labels.Labels, src sourceRun, p
 		if !plan.window.overlaps(chunk.MinTime, chunk.MaxTime) {
 			continue
 		}
-		if !plan.labelsOnly && accounting.maxChunkBytes != 0 {
+		if !plan.labelsOnly && !plan.sourceChunks && accounting.maxChunkBytes != 0 {
 			if err := accounting.addChunkBytes(chunk.Meta); err != nil {
 				return nil, err
 			}
@@ -107,6 +107,9 @@ func selectTypedHeadRow(ctx context.Context, key labels.Labels, src sourceRun, p
 	}
 	if plan.labelsOnly {
 		return append(out, &storage.SeriesEntry{Lset: key}), nil
+	}
+	if plan.sourceChunks {
+		return appendSelectChunkRow(out, key, selected, plan.window, accounting)
 	}
 	src.chunks = selected
 	var decoder sampleDecoder

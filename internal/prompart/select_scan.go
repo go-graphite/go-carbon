@@ -34,7 +34,7 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 			data.frameShards = caches.local
 		}
 	}
-	if !plan.labelsOnly && (caches != nil || plan.windows != nil) {
+	if !plan.labelsOnly && (caches != nil || plan.windows != nil || plan.sourceChunks) {
 		chunkPlan = &sourceChunkPlan{window: plan.window, windows: plan.windows}
 	}
 	defer data.close()
@@ -72,6 +72,17 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		if plan.labelsOnly {
 			rows = append(rows, &storage.SeriesEntry{Lset: key})
 			return nil
+		}
+		if plan.sourceChunks {
+			if len(sealed.deleted) != 0 {
+				return ErrSelectSourceChunksDeclined
+			}
+			if err := chunkPlan.load(ctx, &source, &sealed); err != nil {
+				return err
+			}
+			var err error
+			rows, err = appendSelectChunkRow(rows, key, sealed.chunks, plan.window, accounting)
+			return err
 		}
 		if plan.visitFloats != nil && chunkPlan != nil && accounting.maxChunkBytes == 0 {
 			var ok bool

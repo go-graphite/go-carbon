@@ -35,6 +35,9 @@ func (r *Reader) discoverLabels(ctx context.Context, req prom.SelectRequest, lim
 		limit = limits.MaxFetchedSeries
 	}
 	for _, block := range blocks {
+		if block.labelStart != nil {
+			block.manifest.SourceBounds.MinTime = *block.labelStart
+		}
 		if !plan.matchesBlock(block) {
 			continue
 		}

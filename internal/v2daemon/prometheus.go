@@ -574,7 +574,7 @@ func (p *PrometheusStore) startSeal() {
 		result := promSealResult{last: last, retired: retired, err: err}
 		if result.err == nil {
 			result.seal, result.err = prompart.PublishFloatSeal(ctx,
-				filepath.Join(p.parts, promSequence("seal", last)), p.id, first, last, head, p.indexed)
+				filepath.Join(p.parts, promSequence("seal", last)), p.id, first, last, p.reader.WithFloatSealLabelBounds(head), p.indexed)
 		}
 		if result.err == nil {
 			result.checkpoint = p.saveCheckpoint(ctx, result.seal, first, last, prior, delta)

@@ -43,7 +43,8 @@ type floatRow struct {
 
 // FloatHead is an immutable view of one or more already admitted requests.
 type FloatHead struct {
-	blocks []floatBlock
+	blocks      []floatBlock
+	labelBounds map[string]sourceBounds
 }
 
 // PrepareFloatHead coalesces disjoint timestamp runs of the same series. Data
@@ -198,6 +199,7 @@ func (r *Reader) AppendFloatHead(head FloatHead) {
 func floatReadBlock(tenant string, bounds sourceBounds, part sealedPart) sealedBlock {
 	return sealedBlock{
 		manifest: importedInventory{importSpec: importSpec{Tenant: tenant, SourceBounds: bounds}},
+		native:   true,
 		parts:    []sealedPart{part},
 	}
 }
@@ -224,7 +226,7 @@ func (p *sealedPart) selectFloatHead(ctx context.Context, plan selectPlan, accou
 			if plan.labelsOnly {
 				continue
 			}
-			if accounting.maxChunkBytes != 0 {
+			if plan.sourceChunks || accounting.maxChunkBytes != 0 {
 				chunk := chunkenc.NewXORChunk()
 				app, err := chunk.Appender()
 				if err != nil {
@@ -246,6 +248,11 @@ func (p *sealedPart) selectFloatHead(ctx context.Context, plan selectPlan, accou
 		if plan.labelsOnly {
 			out = append(out, &storage.SeriesEntry{Lset: key})
 			return nil
+		}
+		if plan.sourceChunks {
+			var err error
+			out, err = appendSelectChunkRow(out, key, metadata, plan.window, accounting)
+			return err
 		}
 		for _, chunk := range metadata {
 			if accounting.maxChunkBytes != 0 {
