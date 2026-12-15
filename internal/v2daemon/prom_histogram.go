@@ -14,7 +14,7 @@ import (
 
 func (p *PrometheusStore) admitTyped(
 	tenant string, series prom.WriteSeries, key []byte, previous promLatestPoint, found bool, minimum, cutoff int64,
-	accepted map[string][]points.Point, arrival int64, otlp bool, headAppend *promHeadAppend,
+	accepted map[string][]points.Point, receipt promReceiptBatch, otlp bool, headAppend *promHeadAppend,
 ) (prom.WriteSeries, int64, int, error, error) {
 	out := prom.WriteSeries{Name: series.Name}
 	latest, hadHead := previous.Point, found
@@ -81,12 +81,12 @@ func (p *PrometheusStore) admitTyped(
 		slices.SortFunc(out.Samples, func(a, b prom.SelectSample) int { return cmp.Compare(a.Timestamp, b.Timestamp) })
 		accepted[series.Name] = times
 		if !hadHead || latest.Timestamp > previous.Timestamp {
-			p.latest.advanceTyped(key, previous.advance(latest, arrival), lastHistogram)
+			p.latest.advanceTyped(key, previous.advance(latest, receipt), lastHistogram)
 		} else {
-			p.latest.noteActivity(key, previous, arrival)
+			p.latest.noteActivity(previous, receipt)
 		}
 	} else if duplicates > 0 {
-		p.latest.noteActivity(key, previous, arrival)
+		p.latest.noteActivity(previous, receipt)
 	}
 	return out, latest.Timestamp, len(out.Samples) + duplicates, rejected, nil
 }

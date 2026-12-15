@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"iter"
+	"sync"
 
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/prometheus/prometheus/model/labels"
@@ -12,30 +13,22 @@ import (
 	"github.com/prometheus/prometheus/tsdb/index"
 )
 
-// The accounting index is derived from latest.points under accountingMu.
-// Each identity is indexed once, including identities recovered from a
-// checkpoint. The head census still decides whether a ref is resident.
+// The index consumes committed identity keys in ref order. Its lock is
+// independent of accountingMu so decoding and indexing never hold up a commit.
 type promCardinalityIndex struct {
+	mu      sync.RWMutex
 	tenants map[string]*promCardinalityTenant
-	refs    []promCardinalityRef
+	hashes  []uint64
 	tokens  []promCardinalityToken
 	builder labels.ScratchBuilder
+	scratch labels.Labels
 	err     error
-}
-
-type promCardinalityRef struct {
-	key  string
-	hash uint64
 }
 
 type promCardinalityTenant struct {
 	all    []storage.SeriesRef
 	shards [128][]storage.SeriesRef
 	pairs  map[string]map[string][]storage.SeriesRef
-
-	// These are counts of the last receipt millisecond, not counts of
-	// samples. An updated series moves from one receipt bucket to another.
-	receipts map[int64]int
 }
 
 type promCardinalityToken struct {
@@ -43,20 +36,70 @@ type promCardinalityToken struct {
 	pairs  [2]labels.Label
 }
 
-func newPromCardinalityIndex() *promCardinalityIndex {
-	return &promCardinalityIndex{
-		tenants: make(map[string]*promCardinalityTenant),
-		builder: labels.NewScratchBuilder(16),
+// lockPromCardinality pins the selector index and the exact committed view
+// it describes. Ahead of a read, only the previously unseen refs are built.
+// Captured slice prefixes are immutable even while the commit loop appends.
+func (p *PrometheusStore) lockPromCardinality(ctx context.Context) (func(), error) {
+	c := &p.cardinality
+	ready := func() bool {
+		return len(c.hashes) == len(p.latest.keys) || c.err != nil || p.accountingFailed
+	}
+	c.mu.RLock()
+	p.accountingMu.RLock()
+	if ready() {
+		return func() {
+			p.accountingMu.RUnlock()
+			c.mu.RUnlock()
+		}, nil
+	}
+	p.accountingMu.RUnlock()
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	for {
+		p.accountingMu.RLock()
+		if ready() {
+			return func() {
+				p.accountingMu.RUnlock()
+				c.mu.Unlock()
+			}, nil
+		}
+		keys, names := p.latest.keys, p.latest.names
+		p.accountingMu.RUnlock()
+		if err := c.extend(ctx, keys, names); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
 	}
 }
 
-func (c *promCardinalityIndex) add(key string, ref storage.SeriesRef, names []string) {
-	if c.err != nil {
-		return
+func (c *promCardinalityIndex) extend(ctx context.Context, keys, names []string) error {
+	if c.tenants == nil {
+		c.tenants = make(map[string]*promCardinalityTenant)
+		c.builder = labels.NewScratchBuilder(16)
 	}
+	for i := len(c.hashes); i < len(keys); i++ {
+		if i%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		c.add(keys[i], storage.SeriesRef(i+1), names)
+		if c.err != nil {
+			return nil // Expose the same accounting error to all readers.
+		}
+	}
+	return nil
+}
+
+func (c *promCardinalityIndex) add(key string, ref storage.SeriesRef, names []string) {
 	c.tokens = append(c.tokens, make([]promCardinalityToken, len(names)-len(c.tokens))...)
 	c.builder.Reset()
 	first, n := binary.Uvarint([]byte(key))
+	if n <= 0 || first >= uint64(len(names)) {
+		c.err = errors.New("invalid Prometheus series identity")
+		return
+	}
 	token := &c.tokens[first]
 	if token.tenant == nil {
 		tenant, tokens, err := promwire.SplitName(names[first])
@@ -66,10 +109,7 @@ func (c *promCardinalityIndex) add(key string, ref storage.SeriesRef, names []st
 		}
 		t := c.tenants[tenant]
 		if t == nil {
-			t = &promCardinalityTenant{
-				pairs:    make(map[string]map[string][]storage.SeriesRef),
-				receipts: make(map[int64]int),
-			}
+			t = &promCardinalityTenant{pairs: make(map[string]map[string][]storage.SeriesRef)}
 			c.tenants[tenant] = t
 		}
 		token.tenant = t
@@ -91,6 +131,10 @@ func (c *promCardinalityIndex) add(key string, ref storage.SeriesRef, names []st
 	}
 	for rest := key[n:]; rest != ""; {
 		id, n := binary.Uvarint([]byte(rest))
+		if n <= 0 || id >= uint64(len(names)) {
+			c.err = errors.New("invalid Prometheus series identity")
+			return
+		}
 		pair := &c.tokens[id].pairs[0]
 		if pair.Name == "" {
 			*pair, c.err = decodePromCardinalityToken(promwire.LabelToken(names[id]))
@@ -102,8 +146,9 @@ func (c *promCardinalityIndex) add(key string, ref storage.SeriesRef, names []st
 		rest = rest[n:]
 	}
 	c.builder.Sort()
-	hash := labels.StableHash(c.builder.Labels())
-	c.refs = append(c.refs, promCardinalityRef{key: key, hash: hash})
+	c.builder.Overwrite(&c.scratch)
+	hash := labels.StableHash(c.scratch)
+	c.hashes = append(c.hashes, hash)
 	t.all = append(t.all, ref)
 	shard := hash % uint64(len(t.shards))
 	t.shards[shard] = append(t.shards[shard], ref)
@@ -140,30 +185,14 @@ func (c *promCardinalityIndex) addPair(t *promCardinalityTenant, pair labels.Lab
 	c.builder.Add(pair.Name, pair.Value)
 }
 
-func (c *promCardinalityIndex) noteReceipt(key []byte, before, after int64) {
-	if before == after || c.err != nil {
-		return
-	}
-	id, _ := binary.Uvarint(key)
-	counts := c.tokens[id].tenant.receipts
-	if before != 0 {
-		if counts[before] == 1 {
-			delete(counts, before)
-		} else {
-			counts[before]--
-		}
-	}
-	counts[after]++
-}
-
-func (t *promCardinalityTenant) activeTotal(ctx context.Context, cutoff int64) (int, error) {
+func activePromTotal(ctx context.Context, buckets map[int64]*promReceiptBucket, cutoff int64) (int, error) {
 	total := 0
-	for received, count := range t.receipts {
+	for received, bucket := range buckets {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
 		if received >= cutoff {
-			total += count
+			total += bucket.count
 		}
 	}
 	return total, nil

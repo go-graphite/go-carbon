@@ -36,7 +36,7 @@ func (p *PrometheusStore) capturePromCardinality(ctx context.Context, tenant str
 		}
 		resident := p.promHeadContains(tenant, key, point.Timestamp)
 		empty := head != nil && head.exceptions[key].kind == promHeadEmpty
-		active := !empty && point.receivedMS != 0 && point.receivedMS >= cutoff
+		active := !empty && activePromReceipt(point, cutoff)
 		if (mode == prom.CardinalityActive && !active) || (mode != prom.CardinalityActive && !resident) {
 			continue
 		}

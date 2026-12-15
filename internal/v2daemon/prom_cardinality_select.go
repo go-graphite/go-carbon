@@ -40,9 +40,12 @@ func (p *PrometheusStore) ReadPromCardinalityMatching(ctx context.Context, tenan
 }
 
 func (p *PrometheusStore) capturePromCardinalityMatching(ctx context.Context, tenant string, mode prom.CardinalityMode, selection prom.CardinalitySelection) ([]promCardinalityEntry, []promCardinalityToken, []string, int, error) {
-	p.accountingMu.RLock()
-	defer p.accountingMu.RUnlock()
-	c := p.latest.cardinality
+	unlock, err := p.lockPromCardinality(ctx)
+	if err != nil {
+		return nil, nil, nil, 0, err
+	}
+	defer unlock()
+	c := &p.cardinality
 	if p.accountingFailed || c.err != nil {
 		return nil, nil, nil, 0, errPromAccountingUnavailable
 	}
@@ -51,9 +54,8 @@ func (p *PrometheusStore) capturePromCardinalityMatching(ctx context.Context, te
 	cutoff := time.Now().Add(-p.activityTimeout).UnixMilli()
 	total := 0
 	if selection.Total {
-		if mode == prom.CardinalityActive && t != nil {
-			var err error
-			total, err = t.activeTotal(ctx, cutoff)
+		if mode == prom.CardinalityActive {
+			total, err = activePromTotal(ctx, p.latest.receipts[tenant], cutoff)
 			if err != nil {
 				return nil, nil, nil, 0, err
 			}
@@ -66,8 +68,11 @@ func (p *PrometheusStore) capturePromCardinalityMatching(ctx context.Context, te
 					}
 				}
 			}
-		} else if mode == prom.CardinalityInMemory && head != nil {
-			total = head.resident
+		} else if mode == prom.CardinalityInMemory {
+			total, err = p.promHeadResident(ctx, tenant, t)
+			if err != nil {
+				return nil, nil, nil, 0, err
+			}
 		}
 	}
 	var entries []promCardinalityEntry
@@ -89,21 +94,22 @@ func (p *PrometheusStore) capturePromCardinalityMatching(ctx context.Context, te
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, 0, err
 		}
-		ref := c.refs[candidates.At()-1]
-		if selection.ShardCount != 0 && ref.hash%selection.ShardCount != selection.ShardIndex {
+		ref := candidates.At() - 1
+		if selection.ShardCount != 0 && c.hashes[ref]%selection.ShardCount != selection.ShardIndex {
 			continue
 		}
-		point := p.latest.points[ref.key]
-		if !p.promHeadContains(tenant, ref.key, point.Timestamp) {
+		key := p.latest.keys[ref]
+		point := p.latest.points[key]
+		if !p.promHeadContains(tenant, key, point.Timestamp) {
 			continue
 		}
-		entry := promCardinalityEntry{key: ref.key, ref: point.ref}
+		entry := promCardinalityEntry{key: key, ref: point.ref}
 		if mode == prom.CardinalityActive {
-			if !activePromReceipt(point, cutoff) || (head != nil && head.exceptions[ref.key].kind == promHeadEmpty) {
+			if !activePromReceipt(point, cutoff) || (head != nil && head.exceptions[key].kind == promHeadEmpty) {
 				continue
 			}
 			entry.row.Active = true
-			entry.row.HistogramBuckets = activityHistogramBuckets(p.latest.histograms[ref.key])
+			entry.row.HistogramBuckets = activityHistogramBuckets(p.latest.histograms[key])
 			if selection.Histograms && entry.row.HistogramBuckets == nil {
 				continue
 			}
@@ -114,7 +120,7 @@ func (p *PrometheusStore) capturePromCardinalityMatching(ctx context.Context, te
 }
 
 func activePromReceipt(point promLatestPoint, cutoff int64) bool {
-	return point.receivedMS != 0 && point.receivedMS >= cutoff
+	return point.receipt != nil && point.receipt.at >= cutoff
 }
 
 // A selected label value is visible in the active label-names response if
@@ -136,14 +142,17 @@ func (p *PrometheusStore) ReadPromActiveLabelNames(ctx context.Context, tenant s
 }
 
 func (p *PrometheusStore) promActiveLabelNames(ctx context.Context, tenant string, matchers []*labels.Matcher) ([]labels.Label, error) {
-	p.accountingMu.RLock()
-	defer p.accountingMu.RUnlock()
-	c := p.latest.cardinality
+	unlock, err := p.lockPromCardinality(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	c := &p.cardinality
 	if p.accountingFailed || c.err != nil {
 		return nil, errPromAccountingUnavailable
 	}
 	t := c.tenants[tenant]
-	if t == nil || len(t.receipts) == 0 {
+	if t == nil || len(p.latest.receipts[tenant]) == 0 {
 		return nil, ctx.Err()
 	}
 	cutoff := time.Now().Add(-p.activityTimeout).UnixMilli()
@@ -160,7 +169,7 @@ func (p *PrometheusStore) promActiveLabelNames(ctx context.Context, tenant strin
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		key := c.refs[candidates.At()-1].key
+		key := p.latest.keys[candidates.At()-1]
 		point := p.latest.points[key]
 		if !p.promHeadContains(tenant, key, point.Timestamp) {
 			continue
@@ -192,7 +201,7 @@ func (p *PrometheusStore) promActiveLabelNames(ctx context.Context, tenant strin
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				key := c.refs[ref-1].key
+				key := p.latest.keys[ref-1]
 				point := p.latest.points[key]
 				if active(key, point) && p.promHeadContains(tenant, key, point.Timestamp) {
 					isActive = true

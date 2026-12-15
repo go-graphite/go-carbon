@@ -1,6 +1,8 @@
 package v2daemon
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -20,7 +22,6 @@ func TestPromCardinalityPostingsSelectRefs(t *testing.T) {
 	p := &PrometheusStore{
 		latest: promLatest{
 			tokens: make(map[string]uint64), points: make(map[string]promLatestPoint),
-			cardinality: newPromCardinalityIndex(),
 		},
 		heads:           map[string]*promHeadCensus{tenant: {floor: now - 1}},
 		activityTimeout: time.Hour,
@@ -30,7 +31,9 @@ func TestPromCardinalityPostingsSelectRefs(t *testing.T) {
 			{Name: labels.MetricName, Value: metric}, {Name: "group", Value: group},
 			{Name: "id", Value: strconv.Itoa(id)},
 		})
-		p.latest.setPoint(p.latest.encode(name), promLatestPoint{Point: points.Point{Timestamp: now, Value: 1}, receivedMS: now})
+		receipt := p.latest.receiptBatch(org, now)
+		p.latest.setPoint(p.latest.encode(name), promLatestPoint{}.advance(points.Point{Timestamp: now, Value: 1}, receipt))
+		receipt.publish()
 	}
 	for i := range 12_000 {
 		write(tenant, "unrelated", "bulk", i)
@@ -39,11 +42,26 @@ func TestPromCardinalityPostingsSelectRefs(t *testing.T) {
 	write(tenant, "target", "", 2)
 	write(tenant, "target", "cold", 3)
 	write("another", "target", "hot", 4)
-	p.recountPromHead(tenant, p.heads[tenant])
-	c := p.latest.cardinality
-	postings := c.tenants[tenant]
-
+	if len(p.cardinality.hashes) != 0 {
+		t.Fatal("ingestion built the selector index")
+	}
+	c := &p.cardinality
 	metric := labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "target")
+	selection := prom.CardinalitySelection{Matchers: []*labels.Matcher{metric}, Total: true}
+	count := 0
+	visit := func(prom.CardinalitySeries) error { count++; return nil }
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := p.ReadPromCardinalityMatching(canceled, tenant, prom.CardinalityActive, selection, visit); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled first read: %v", err)
+	}
+	if len(c.hashes) != 0 || count != 0 {
+		t.Fatal("canceled lookup published refs or served rows")
+	}
+	if total, err := p.ReadPromCardinalityMatching(t.Context(), tenant, prom.CardinalityActive, selection, visit); err != nil || total != 12003 || count != 3 {
+		t.Fatalf("lazy read: matched %d, total %d, err %v", count, total, err)
+	}
+	postings := c.tenants[tenant]
 	for _, tc := range []struct {
 		name     string
 		matchers []*labels.Matcher
@@ -95,5 +113,100 @@ func TestPromCardinalityPostingsSelectRefs(t *testing.T) {
 				t.Fatalf("shard got %v / %d, want %v / 12003: %v", got, total, want, err)
 			}
 		})
+	}
+}
+
+func TestPromCardinalityReadKeepsCommittedSnapshotDuringWrites(t *testing.T) {
+	const tenant = "postings"
+	p, err := OpenPrometheusStore(t.Context(), PrometheusConfig{
+		Path: t.TempDir(), ActivityTimeout: time.Hour, SealInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	now := time.Now()
+	write := func(at time.Time, ids ...string) {
+		t.Helper()
+		var batch []promwire.WriteSeries
+		for _, id := range ids {
+			batch = append(batch, promwire.WriteSeries{
+				Name: promwire.Name(tenant, []promwire.Label{
+					{Name: labels.MetricName, Value: "target"},
+					{Name: "group", Value: "hot"},
+					{Name: "id", Value: id},
+				}),
+				Data: []points.Point{{Timestamp: now.UnixMilli(), Value: 1}},
+			})
+		}
+		if reject, err := p.AppendPrometheusTyped(t.Context(), tenant, batch, prom.AuxiliaryBatch{}, at); err != nil || reject != nil {
+			t.Fatalf("write: reject=%v, err=%v", reject, err)
+		}
+	}
+	write(now, "a", "b")
+	selection := prom.CardinalitySelection{
+		Matchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "group", "hot")},
+		Total:    true,
+	}
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	type readResult struct {
+		ids   []string
+		total int
+		err   error
+	}
+	finished := make(chan readResult, 1)
+	go func() {
+		var result readResult
+		result.total, result.err = p.ReadPromCardinalityMatching(t.Context(), tenant, prom.CardinalityActive, selection, func(row prom.CardinalitySeries) error {
+			result.ids = append(result.ids, row.Labels.Get("id"))
+			if len(result.ids) == 1 {
+				close(started)
+				<-resume
+			}
+			return nil
+		})
+		finished <- result
+	}()
+	defer func() {
+		select {
+		case <-resume:
+		default:
+			close(resume)
+		}
+	}()
+	select {
+	case <-started:
+	case result := <-finished:
+		t.Fatalf("first read completed before its visitor: %+v", result)
+	}
+
+	// Update one old receipt, add a ref, and try to overwrite the new
+	// receipt with an older timestamp. The first read retains its labels.
+	write(now.Add(time.Millisecond), "a", "c")
+	write(now, "a", "c")
+	var got []string
+	total, err := p.ReadPromCardinalityMatching(t.Context(), tenant, prom.CardinalityActive, selection, func(row prom.CardinalitySeries) error {
+		got = append(got, row.Labels.Get("id"))
+		return nil
+	})
+	if err != nil || total != 3 || !slices.Equal(got, []string{"a", "b", "c"}) {
+		t.Fatalf("second read: ids %v, total %d, err %v", got, total, err)
+	}
+	p.accountingMu.RLock()
+	newer, err := activePromTotal(t.Context(), p.latest.receipts[tenant], now.UnixMilli()+1)
+	p.accountingMu.RUnlock()
+	if err != nil || newer != 2 {
+		t.Fatalf("new receipt bucket: %d / %v", newer, err)
+	}
+
+	close(resume)
+	first := <-finished
+	if first.err != nil || first.total != 2 || !slices.Equal(first.ids, []string{"a", "b"}) {
+		t.Fatalf("first read: ids %v, total %d, err %v", first.ids, first.total, first.err)
 	}
 }

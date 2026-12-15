@@ -72,7 +72,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 			return fmt.Errorf("recover retired Prometheus journal through %d: %w", p.retired.through, checkpointErr)
 		}
 		logger.Info("rebuild Prometheus seal checkpoints", zap.Error(checkpointErr))
-		p.latest = promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint), cardinality: newPromCardinalityIndex()}
+		p.latest = promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)}
 		clear(p.tenantMax)
 		clear(p.heads)
 		clear(p.aux.tenants)

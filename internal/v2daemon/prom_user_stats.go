@@ -75,8 +75,7 @@ func (p *PrometheusStore) ReadPromUserStats(ctx context.Context, tenant string) 
 	// distributor. The total is formed before rounding either source.
 	value, api, rules := math.Round(rates.api.value+rates.rule.value), math.Round(rates.api.value), math.Round(rates.rule.value)
 	stats := prom.UserStats{IngestionRate: &value, APIIngestionRate: &api, RuleIngestionRate: &rules}
-	if head := p.heads[tenant]; head != nil {
-		stats.NumSeries = uint64(head.resident)
-	}
-	return stats, ctx.Err()
+	total, err := p.promHeadResident(ctx, tenant, nil)
+	stats.NumSeries = uint64(total)
+	return stats, err
 }

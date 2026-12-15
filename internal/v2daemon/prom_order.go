@@ -27,7 +27,7 @@ func promSubtract(timestamp, millis int64) int64 {
 
 type promHeadAdmission struct {
 	tenant          string
-	arrival         int64
+	receipt         promReceiptBatch
 	otlp            bool
 	minimum, cutoff int64
 	maximum         int64
@@ -52,7 +52,7 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 	head := p.headCensus(req.tenant)
 	previousMin, previousFloor := head.minimum, head.floor
 	a := promHeadAdmission{
-		tenant: req.tenant, arrival: req.arrival, otlp: req.otlp,
+		tenant: req.tenant, receipt: p.latest.receiptBatch(req.tenant, req.arrival), otlp: req.otlp,
 		minimum: max(minimum, head.floor), cutoff: cutoff, maximum: maximum, hasMax: hasMax,
 		head: head, lateProbe: new(promLateProbe), accepted: accepted, batch: make([]prom.WriteSeries, 0, len(req.batch)),
 	}
@@ -88,6 +88,7 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][
 			}
 		}
 	}
+	a.receipt.publish()
 	out.batch, out.ingested = a.batch, a.ingested
 	if a.hasMax {
 		p.finishPromHead(&out, head, previousMin, previousFloor, a.maximum, a.headChanges)
@@ -124,7 +125,7 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 	hadPoint := found
 	headAppend := newPromHeadAppend()
 	if len(series.Samples) != 0 {
-		admitted, last, ingested, rejected, err := p.admitTyped(a.tenant, series, key, previous, found, a.minimum, a.cutoff, a.accepted, a.arrival, a.otlp, &headAppend)
+		admitted, last, ingested, rejected, err := p.admitTyped(a.tenant, series, key, previous, found, a.minimum, a.cutoff, a.accepted, a.receipt, a.otlp, &headAppend)
 		a.reject(rejected)
 		if err != nil {
 			return err
@@ -201,7 +202,7 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 	a.head.update(&a.headChanges, key, series.Name, headAppend, previous.Timestamp, latest.Timestamp, hadPoint, len(data) != 0)
 	if len(data) == 0 {
 		if duplicate {
-			p.latest.noteActivity(key, previous, a.arrival)
+			p.latest.noteActivity(previous, a.receipt)
 		}
 		return nil
 	}
@@ -214,9 +215,9 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 	}
 	a.accepted[series.Name] = data
 	if !hadPoint || latest.Timestamp > previous.Timestamp {
-		p.latest.advanceTyped(key, previous.advance(latest, a.arrival), nil)
+		p.latest.advanceTyped(key, previous.advance(latest, a.receipt), nil)
 	} else {
-		p.latest.noteActivity(key, previous, a.arrival)
+		p.latest.noteActivity(previous, a.receipt)
 	}
 	a.noteLatest(latest.Timestamp)
 	return nil
