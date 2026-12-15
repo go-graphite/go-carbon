@@ -57,12 +57,12 @@ func (n *Tenant) EnqueueOwned(ctx context.Context, token rulelease.Token, pendin
 	return nil
 }
 
-func (n *Tenant) filterOwned(ctx context.Context, req *http.Request) (time.Time, error) {
+func (n *Tenant) filterOwned(ctx context.Context, req *http.Request) (int, time.Time, error) {
 	var batch models.PostableAlerts
 	err := json.NewDecoder(req.Body).Decode(&batch)
 	_ = req.Body.Close()
 	if err != nil {
-		return time.Time{}, err
+		return 0, time.Time{}, err
 	}
 
 	// Resolve each epoch once per destination batch. A stale or unreachable
@@ -107,16 +107,16 @@ func (n *Tenant) filterOwned(ctx context.Context, req *http.Request) (time.Time,
 		}
 	}
 	if len(kept) == 0 {
-		return time.Time{}, errors.Join(rulelease.ErrExpired, checkErr)
+		return 0, time.Time{}, errors.Join(rulelease.ErrExpired, checkErr)
 	}
 	body, err := json.Marshal(kept)
 	if err != nil {
-		return time.Time{}, err
+		return 0, time.Time{}, err
 	}
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	req.Body, _ = req.GetBody()
 	req.ContentLength = int64(len(body))
-	return deadline, nil
+	return len(kept), deadline, nil
 }
 
 func (n *Tenant) checkMarker(ctx context.Context, marker string) (time.Time, error) {

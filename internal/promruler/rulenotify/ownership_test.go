@@ -3,6 +3,7 @@ package rulenotify
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,38 +18,68 @@ import (
 )
 
 func TestQueuedAlertsAreFencedPerGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       int
+		sent, errors int
+	}{
+		{"accepted", http.StatusAccepted, 3, 0},
+		{"failed", http.StatusServiceUnavailable, 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testMixedOwnershipBatch(t, tc.status, tc.sent, tc.errors)
+		})
+	}
+}
+
+func testMixedOwnershipBatch(t *testing.T, status, sent, failed int) {
+	t.Helper()
 	requests := make(chan observed, 4)
 	unblock := make(chan struct{})
+	finish := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got := record(t, r)
 		requests <- got
-		if got.alerts[0].Labels["alertname"] == "in-flight" {
+		switch got.alerts[0].Labels["alertname"] {
+		case "in-flight":
 			select {
 			case <-unblock:
 			case <-r.Context().Done():
 			}
+			w.WriteHeader(http.StatusAccepted)
+		case "counter-probe":
+			select {
+			case <-finish:
+			case <-r.Context().Done():
+			}
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(status)
 		}
-		w.WriteHeader(http.StatusAccepted)
 	}))
 	t.Cleanup(server.Close)
 
 	cfg := defaults()
 	cfg.AlertmanagerURL = server.URL
 	cfg.Timeout = time.Second
-	n, err := NewTenant("tenant", cfg, nil, nil)
+	cfg.MaxBatchSize = 4
+	n, err := NewTenant("tenant", cfg, nil, &rulelease.S3{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(n.Close)
+	t.Cleanup(func() { close(finish) })
 	ctx := t.Context()
 	old := rulelease.Token{Key: "changing", Owner: "first", Epoch: 1}
 	next := rulelease.Token{Key: "changing", Owner: "second", Epoch: 2}
 	other := rulelease.Token{Key: "independent", Owner: "first", Epoch: 1}
+	expiring := rulelease.Token{Key: "expiring", Owner: "first", Epoch: 1}
+	var expired atomic.Bool
 	var epoch atomic.Uint64
 	epoch.Store(1)
 	deadline := time.Now().Add(time.Hour)
 	n.ownership = func(_ context.Context, token rulelease.Token) (time.Time, error) {
-		if token == other || token.Key == old.Key && token.Epoch == epoch.Load() {
+		if token == other || token == expiring && !expired.Load() || token.Key == old.Key && token.Epoch == epoch.Load() {
 			return deadline, nil
 		}
 		return time.Time{}, rulelease.ErrExpired
@@ -84,6 +115,13 @@ func TestQueuedAlertsAreFencedPerGroup(t *testing.T) {
 		t.Fatalf("demoted enqueue: %v", err)
 	}
 	mustSend(next, "successor-firing", false)
+	// Fill the next batch entirely with stale alerts. Its failed ownership
+	// check must neither make a POST nor increment either delivery counter.
+	for i := 0; i < cfg.MaxBatchSize; i++ {
+		mustSend(expiring, "fully-stale", false)
+	}
+	expired.Store(true)
+	mustSend(next, "counter-probe", false)
 	close(unblock)
 
 	got := receive(t, requests)
@@ -102,11 +140,19 @@ func TestQueuedAlertsAreFencedPerGroup(t *testing.T) {
 			t.Fatalf("ownership changed the alert payload: %+v", alert)
 		}
 	}
-	n.Close()
-	select {
-	case extra := <-requests:
-		t.Fatalf("extra notification: %+v", extra)
-	default:
+	// The same destination's send loop has completed both batches before
+	// making this request. Leave the probe in flight during the scrape.
+	if probe := receive(t, requests); len(probe.alerts) != 1 || probe.alerts[0].Labels["alertname"] != "counter-probe" {
+		t.Fatalf("unexpected notification after mixed batch: %+v", probe)
+	}
+	metrics := httptest.NewRecorder()
+	n.MetricsHandler().ServeHTTP(metrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	endpoint := server.URL + "/api/v2/alerts"
+	for metric, count := range map[string]int{sentMetric: sent, errorsMetric: failed} {
+		want := fmt.Sprintf("%s{alertmanager=%q} %d\n", metric, endpoint, count)
+		if metrics.Code != http.StatusOK || !strings.Contains(metrics.Body.String(), want) {
+			t.Fatalf("want %q in /metrics (HTTP %d): %s", want, metrics.Code, metrics.Body)
+		}
 	}
 }
 
