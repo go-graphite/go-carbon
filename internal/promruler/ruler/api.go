@@ -31,6 +31,9 @@ func (e *Evaluator) Handler() http.Handler {
 	for _, path := range []string{RulesPath, AlertsPath} {
 		mux.HandleFunc(path, e.serveRuntime)
 	}
+	if e.ownerRouting != nil {
+		mux.HandleFunc(ownerRuntimePath, e.serveOwnerRuntime)
+	}
 	if e.notify != nil {
 		mux.Handle("GET /metrics", e.notify.MetricsHandler())
 	} else if e.ownership != nil {
@@ -55,6 +58,9 @@ func (e *Evaluator) serveRuntime(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "no org id", http.StatusUnauthorized)
 			return
 		}
+	}
+	if e.ownerRouting != nil && e.serveFleetRuntime(w, req) {
+		return
 	}
 	filter, err := parseFilter(req.URL.Query())
 	var data any
@@ -100,6 +106,10 @@ func writeRuntime(w http.ResponseWriter, data any, err error) {
 		status, contentType = http.StatusBadRequest, "text/plain; charset=utf-8"
 		reply = runtimeResponse{Status: "error", ErrorType: "bad_data", Error: err.Error()}
 	}
+	writeRuntimeResponse(w, status, contentType, reply)
+}
+
+func writeRuntimeResponse(w http.ResponseWriter, status int, contentType string, reply runtimeResponse) {
 	body, err := json.Marshal(reply)
 	if err != nil {
 		http.Error(w, "encode rule state", http.StatusInternalServerError)
@@ -126,11 +136,16 @@ type ruleFilter struct {
 }
 
 func parseFilter(values url.Values) (ruleFilter, error) {
+	return parseRuntimeFilter(values, false)
+}
+
+func parseRuntimeFilter(values url.Values, fleet bool) (ruleFilter, error) {
 	f := ruleFilter{
 		kind: strings.ToLower(values.Get("type")), token: values.Get("group_next_token"),
 		files: values["file[]"], groups: values["rule_group[]"], names: values["rule_name[]"],
 	}
-	if f.kind != "" && f.kind != "alert" && f.kind != "record" {
+	invalidType := f.kind != "" && f.kind != "alert" && f.kind != "record"
+	if !fleet && invalidType {
 		return f, fmt.Errorf("not supported value %q", values.Get("type"))
 	}
 	if raw := values.Get("exclude_alerts"); raw != "" {
@@ -141,11 +156,29 @@ func parseFilter(values url.Values) (ruleFilter, error) {
 		f.excludeAlerts = exclude
 	}
 	if raw := values.Get("group_limit"); raw != "" {
-		limit, err := strconv.Atoi(raw)
+		bits := strconv.IntSize
+		if fleet {
+			bits = 32
+		}
+		limit, err := strconv.ParseInt(raw, 10, bits)
 		if err != nil || limit < 0 {
 			return f, fmt.Errorf("invalid group limit value")
 		}
-		f.limit = limit
+		f.limit = int(limit)
+	}
+	if fleet {
+		if invalidType {
+			return f, fmt.Errorf("not supported value %q", f.kind)
+		}
+		if !values.Has("file[]") {
+			f.files = values["file"]
+		}
+		if !values.Has("rule_group[]") {
+			f.groups = values["rule_group"]
+		}
+		if !values.Has("rule_name[]") {
+			f.names = values["rule_name"]
+		}
 	}
 	return f, nil
 }
@@ -188,11 +221,12 @@ type alertingView struct {
 }
 
 type alertView struct {
-	Labels      labels.Labels `json:"labels"`
-	Annotations labels.Labels `json:"annotations"`
-	State       string        `json:"state"`
-	ActiveAt    time.Time     `json:"activeAt"`
-	Value       string        `json:"value"`
+	Labels          labels.Labels `json:"labels"`
+	Annotations     labels.Labels `json:"annotations"`
+	State           string        `json:"state"`
+	ActiveAt        time.Time     `json:"activeAt"`
+	KeepFiringSince *time.Time    `json:"keepFiringSince,omitempty"`
+	Value           string        `json:"value"`
 }
 
 type rulesView struct {
@@ -233,46 +267,7 @@ func (e *Evaluator) ruleState(f ruleFilter) rulesView {
 		if token < f.token || !includes(f.files, w.namespace) || !includes(f.groups, g.Name()) {
 			continue
 		}
-		view := ruleGroupView{
-			Name: g.Name(), File: w.namespace, Interval: g.Interval().Seconds(),
-			LastEvaluation: g.GetLastEvaluation().UTC(), EvaluationTime: g.GetEvaluationTime().Seconds(),
-			SourceTenants: w.sources.runtime(),
-		}
-		for _, rule := range g.Rules() {
-			if !includes(f.names, rule.Name()) {
-				continue
-			}
-			status := ruleStatus{
-				Health: rule.Health(), LastEvaluation: rule.GetEvaluationTimestamp().UTC(),
-				EvaluationTime: rule.GetEvaluationDuration().Seconds(),
-			}
-			if err := rule.LastError(); err != nil {
-				status.LastError = err.Error()
-			}
-			query := rule.Query().String()
-			switch alert, isAlert := rule.(*rules.AlertingRule); {
-			case isAlert && f.kind != "record":
-				status.Type = "alerting"
-				var alerts []alertView
-				if !f.excludeAlerts {
-					alerts = activeAlerts(alert)
-				}
-				state := alert.State()
-				if state == rules.StateUnknown {
-					state = rules.StateInactive
-				}
-				view.Rules = append(view.Rules, alertingView{
-					State: state.String(), Name: rule.Name(), Query: query,
-					Duration: alert.HoldDuration().Seconds(), KeepFiringFor: alert.KeepFiringFor().Seconds(),
-					Labels: rule.Labels(), Annotations: alert.Annotations(), Alerts: alerts, ruleStatus: status,
-				})
-			case !isAlert && f.kind != "alert":
-				status.Type = "recording"
-				view.Rules = append(view.Rules, recordingView{
-					Name: rule.Name(), Query: query, Labels: rule.Labels(), ruleStatus: status,
-				})
-			}
-		}
+		view := groupView(w, f, false)
 		if len(view.Rules) == 0 {
 			continue
 		}
@@ -285,29 +280,79 @@ func (e *Evaluator) ruleState(f ruleFilter) rulesView {
 	return result
 }
 
+func groupView(w *worker, f ruleFilter, fleet bool) ruleGroupView {
+	g := w.group
+	view := ruleGroupView{
+		Name: g.Name(), File: w.namespace, Interval: g.Interval().Seconds(),
+		LastEvaluation: g.GetLastEvaluation().UTC(), EvaluationTime: g.GetEvaluationTime().Seconds(),
+		SourceTenants: w.sources.runtime(),
+	}
+	for _, rule := range g.Rules() {
+		if !includes(f.names, rule.Name()) {
+			continue
+		}
+		status := ruleStatus{
+			Health: rule.Health(), LastEvaluation: rule.GetEvaluationTimestamp().UTC(),
+			EvaluationTime: rule.GetEvaluationDuration().Seconds(),
+		}
+		if err := rule.LastError(); err != nil {
+			status.LastError = err.Error()
+		}
+		query := rule.Query().String()
+		switch alert, isAlert := rule.(*rules.AlertingRule); {
+		case isAlert && f.kind != "record":
+			status.Type = "alerting"
+			var alerts []alertView
+			if !f.excludeAlerts {
+				alerts = activeAlerts(alert, fleet)
+			}
+			state := alert.State()
+			if state == rules.StateUnknown {
+				state = rules.StateInactive
+			}
+			view.Rules = append(view.Rules, alertingView{
+				State: state.String(), Name: rule.Name(), Query: query,
+				Duration: alert.HoldDuration().Seconds(), KeepFiringFor: alert.KeepFiringFor().Seconds(),
+				Labels: rule.Labels(), Annotations: alert.Annotations(), Alerts: alerts, ruleStatus: status,
+			})
+		case !isAlert && f.kind != "alert":
+			status.Type = "recording"
+			view.Rules = append(view.Rules, recordingView{
+				Name: rule.Name(), Query: query, Labels: rule.Labels(), ruleStatus: status,
+			})
+		}
+	}
+	return view
+}
+
 func (e *Evaluator) alertState() alertsView {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	result := alertsView{Alerts: make([]alertView, 0)}
 	for _, w := range e.orderedGroups() {
 		for _, alert := range w.group.AlertingRules() {
-			result.Alerts = append(result.Alerts, activeAlerts(alert)...)
+			result.Alerts = append(result.Alerts, activeAlerts(alert, false)...)
 		}
 	}
 	return result
 }
 
-func activeAlerts(rule *rules.AlertingRule) []alertView {
+func activeAlerts(rule *rules.AlertingRule, fleet bool) []alertView {
 	alerts := rule.ActiveAlerts()
 	slices.SortFunc(alerts, func(a, b *rules.Alert) int {
 		return labels.Compare(a.Labels, b.Labels)
 	})
 	out := make([]alertView, 0, len(alerts))
 	for _, alert := range alerts {
-		out = append(out, alertView{
+		view := alertView{
 			Labels: alert.Labels, Annotations: alert.Annotations, State: alert.State.String(),
 			ActiveAt: alert.ActiveAt.UTC(), Value: strconv.FormatFloat(alert.Value, 'e', -1, 64),
-		})
+		}
+		if fleet && !alert.KeepFiringSince.IsZero() {
+			keepFiringSince := alert.KeepFiringSince.UTC()
+			view.KeepFiringSince = &keepFiringSince
+		}
+		out = append(out, view)
 	}
 	return out
 }
