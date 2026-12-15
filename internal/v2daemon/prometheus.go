@@ -494,7 +494,6 @@ type promJournalCommit struct {
 
 type promJournalIngestion struct {
 	tenant string
-	now    time.Time
 	count  int
 	rule   bool
 }
@@ -548,7 +547,7 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 			if len(req.aux.Metadata) != 0 && limits != nil && !req.otlp && (limits.MaxMetadataPerUser > 0 || limits.MaxMetadataPerMetric > 0) {
 				req.aux.Metadata = metadata.admit(p.aux.tenants[req.tenant], req.tenant, req.aux.Metadata, req.arrival, *limits)
 			}
-			group.ingestion[i] = promJournalIngestion{req.tenant, req.now, req.ingested, req.rule}
+			group.ingestion[i] = promJournalIngestion{req.tenant, req.ingested, req.rule}
 			if len(req.aux.Series) != 0 {
 				req.aux.Series, rejected[i] = p.admitExemplarSeries(req.tenant, req.aux.Series, rejected[i])
 			}
@@ -629,9 +628,13 @@ func (p *PrometheusStore) finishPromJournal(group *promJournalCommit, rejected *
 			p.auxMu.Unlock()
 		}
 	}
+	// Samples in the group become visible together. Use the publication
+	// time for the shared rate clock so queued requests cannot change a
+	// window that closed before their samples committed.
+	now := time.Now()
 	for _, req := range group.ingestion {
 		if req.count != 0 {
-			p.recordPromIngestion(req.tenant, req.now, req.count, req.rule)
+			p.recordPromIngestion(req.tenant, now, req.count, req.rule)
 		}
 	}
 	return nil
