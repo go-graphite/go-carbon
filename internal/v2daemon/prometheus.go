@@ -523,7 +523,7 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 			batches:  make(map[string][]prom.WriteSeries),
 			payloads: make([][]byte, 0, len(writes)),
 		}
-		accepted := make(map[string][]points.Point)
+		accepted := promAcceptedPoints{points: make(map[string][]points.Point)}
 		var metadata promMetadataAdmission
 		for i, w := range writes {
 			limits := p.writeLimits(w.tenant)
@@ -539,7 +539,7 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 					census = p.seriesLimitIndex(w.tenant)
 				}
 			}
-			req, reject, err := p.admitPrometheus(w.promRequest, accepted, limits, census)
+			req, reject, err := p.admitPrometheus(w.promRequest, &accepted, limits, census)
 			rejected[i], p.err = reject, err
 			if err != nil {
 				break

@@ -92,8 +92,8 @@ func TestPromLateProbeMatchesPointAdmission(t *testing.T) {
 						previous := p.latest.points[string(key)]
 						a := promHeadAdmission{
 							tenant: tenant, minimum: test.minimum, cutoff: 5, head: &promHeadCensus{},
-							receipt: p.latest.receiptBatch(tenant, 1),
-							accepted: map[string][]points.Point{name: {{Timestamp: 35, Value: stale}}},
+							receipt:  p.latest.receiptBatch(tenant, 1),
+							accepted: &promAcceptedPoints{points: map[string][]points.Point{name: {{Timestamp: 35, Value: stale}}}},
 						}
 						if batched {
 							a.lateProbe = new(promLateProbe)

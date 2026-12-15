@@ -14,7 +14,7 @@ import (
 
 func (p *PrometheusStore) admitTyped(
 	tenant string, series prom.WriteSeries, key []byte, previous promLatestPoint, found bool, minimum, cutoff int64,
-	accepted map[string][]points.Point, receipt promReceiptBatch, otlp bool, headAppend *promHeadAppend,
+	accepted *promAcceptedPoints, receipt promReceiptBatch, otlp bool, headAppend *promHeadAppend,
 ) (prom.WriteSeries, int64, int, error, error) {
 	out := prom.WriteSeries{Name: series.Name}
 	latest, hadHead := previous.Point, found
@@ -23,8 +23,9 @@ func (p *PrometheusStore) admitTyped(
 	out.Samples = data[:0]
 	var rejected error
 	duplicates := 0
-	first := len(accepted[series.Name])
-	times := accepted[series.Name]
+	times := accepted.points[series.Name]
+	first := len(times)
+	var timestamps promTimestampProbe
 	for _, s := range data {
 		h := s.Histogram
 		if h != nil {
@@ -58,8 +59,11 @@ func (p *PrometheusStore) admitTyped(
 			latest, lastHistogram, found = points.Point{Timestamp: s.Timestamp, Value: s.Value}, h, true
 			headAppend.first = min(headAppend.first, s.Timestamp)
 		default:
-			if p.window == 0 || s.Timestamp < cutoff || found && s.Timestamp == latest.Timestamp ||
-				p.archive.policy == nil && promHasTimestamp(times, s.Timestamp) {
+			if p.window == 0 || s.Timestamp < cutoff || found && s.Timestamp == latest.Timestamp {
+				continue
+			}
+			if p.archive.policy == nil && (timestamps.containsOrdered(times[first:], s.Timestamp) ||
+				accepted.contains(series.Name, s.Timestamp, previous.Timestamp, hadHead)) {
 				continue
 			}
 			keep, err := p.keepPrometheusLateSample(tenant, series.Name, s)
@@ -79,7 +83,7 @@ func (p *PrometheusStore) admitTyped(
 	}
 	if len(times) != first {
 		slices.SortFunc(out.Samples, func(a, b prom.SelectSample) int { return cmp.Compare(a.Timestamp, b.Timestamp) })
-		accepted[series.Name] = times
+		accepted.points[series.Name] = times
 		if !hadHead || latest.Timestamp > previous.Timestamp {
 			p.latest.advanceTyped(key, previous.advance(latest, receipt), lastHistogram)
 		} else {

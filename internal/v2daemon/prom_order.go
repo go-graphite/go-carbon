@@ -36,12 +36,12 @@ type promHeadAdmission struct {
 	headChanges     []byte
 	lateProbe       *promLateProbe
 	rejected        error
-	accepted        map[string][]points.Point
+	accepted        *promAcceptedPoints
 	batch           []prom.WriteSeries
 	ingested        int
 }
 
-func (p *PrometheusStore) admitPrometheus(req promRequest, accepted map[string][]points.Point, limits *prom.WriteLimits, census *promSeriesLimitIndex) (promRequest, error, error) {
+func (p *PrometheusStore) admitPrometheus(req promRequest, accepted *promAcceptedPoints, limits *prom.WriteLimits, census *promSeriesLimitIndex) (promRequest, error, error) {
 	out := req
 	maximum, hasMax := p.tenantMax[req.tenant]
 	minimum, cutoff := int64(math.MinInt64), int64(math.MinInt64)
@@ -145,6 +145,7 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 	duplicate := false
 	data := series.Data[:0]
 	var late []int64
+	var timestamps promTimestampProbe
 	var hits []prompart.FloatProbeHit
 	probed := false
 	for i, point := range series.Data {
@@ -177,7 +178,8 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 			if p.window == 0 || point.Timestamp < a.cutoff || found && point.Timestamp == latest.Timestamp {
 				continue
 			}
-			if p.archive.policy == nil && (promHasTimestamp(data, point.Timestamp) || promHasTimestamp(a.accepted[series.Name], point.Timestamp)) {
+			if p.archive.policy == nil && (timestamps.containsOrdered(data, point.Timestamp) ||
+				a.accepted.contains(series.Name, point.Timestamp, previous.Timestamp, hadPoint)) {
 				continue
 			}
 			if !probed && a.lateProbe != nil {
@@ -210,10 +212,10 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 		slices.SortFunc(data, promCompareTime)
 	}
 	a.batch = append(a.batch, prom.WriteSeries{Name: series.Name, Data: data, Late: late})
-	if prior := a.accepted[series.Name]; prior != nil {
+	if prior := a.accepted.points[series.Name]; prior != nil {
 		data = append(prior[:len(prior):len(prior)], data...)
 	}
-	a.accepted[series.Name] = data
+	a.accepted.points[series.Name] = data
 	if !hadPoint || latest.Timestamp > previous.Timestamp {
 		p.latest.advanceTyped(key, previous.advance(latest, a.receipt), nil)
 	} else {
@@ -278,7 +280,73 @@ func promCompareTime(a, b points.Point) int {
 	return 0
 }
 
-func promHasTimestamp(data []points.Point, ts int64) bool {
+// promAcceptedPoints covers the whole journal commit, including repeated
+// entries and requests for the same series.
+type promAcceptedPoints struct {
+	points map[string][]points.Point
+	probes map[string]*promTimestampProbe
+}
+
+func (a *promAcceptedPoints) contains(name string, ts, previous int64, found bool) bool {
+	// The series high water at entry bounds points kept by earlier entries.
+	if found && ts > previous {
+		return false
+	}
+	data := a.points[name]
+	if len(data) <= promTimestampScanPoints {
+		return promScanTimestamp(data, ts)
+	}
+	probe := a.probes[name]
+	if probe == nil {
+		if a.probes == nil {
+			a.probes = make(map[string]*promTimestampProbe)
+		}
+		probe = new(promTimestampProbe)
+		a.probes[name] = probe
+	}
+	return probe.contains(data, ts)
+}
+
+const (
+	promTimestampScanPoints = 8
+	promTimestampScanProbes = 4
+)
+
+type promTimestampProbe struct {
+	scans   int
+	indexed int
+	set     map[int64]struct{}
+}
+
+// Until the first scan, every point in data was appended in ascending order.
+// Ordinary appends are above the high water, and possible late inversions
+// enter here before they can be kept.
+func (p *promTimestampProbe) containsOrdered(data []points.Point, ts int64) bool {
+	if len(data) == 0 || p.scans == 0 && ts > data[len(data)-1].Timestamp {
+		return false
+	}
+	return p.contains(data, ts)
+}
+
+func (p *promTimestampProbe) contains(data []points.Point, ts int64) bool {
+	if p.set == nil {
+		if len(data) <= promTimestampScanPoints || p.scans < promTimestampScanProbes {
+			p.scans++
+			return promScanTimestamp(data, ts)
+		}
+		p.set = make(map[int64]struct{}, len(data))
+	}
+	// The prefix already indexed is immutable. Index only additions since
+	// the last probe, including points appended on the ordinary path.
+	for _, point := range data[p.indexed:] {
+		p.set[point.Timestamp] = struct{}{}
+	}
+	p.indexed = len(data)
+	_, ok := p.set[ts]
+	return ok
+}
+
+func promScanTimestamp(data []points.Point, ts int64) bool {
 	for _, point := range data {
 		if point.Timestamp == ts {
 			return true
