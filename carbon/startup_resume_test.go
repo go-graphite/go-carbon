@@ -78,9 +78,19 @@ func TestStartupResumeGracefulPartialHistoryBitExact(t *testing.T) {
 	t.Run("legacy", func(t *testing.T) { startupResumeGracefulPartialHistory(t, false, oracle) })
 	t.Run("inputlog", func(t *testing.T) { startupResumeGracefulPartialHistory(t, true, oracle) })
 }
+
+// Resume cases use a handful of frames. A two-shard fixture keeps the real
+// pause, checkpoint and reopen paths without host-sized append/read buffers.
+func resumeCaptureFixture(t *testing.T) (*startupInput, string) {
+	t.Helper()
+	return captureFixtureWithPolicy(t, func(string) startupCapturePolicy {
+		return chooseStartupPolicy(2, 8<<20, 1<<30)
+	})
+}
+
 func startupResumeGracefulPartialHistory(t *testing.T, newFormat bool, oracle store.Snapshot) {
 	t.Parallel()
-	s, _ := captureFixture(t)
+	s, _ := resumeCaptureFixture(t)
 	root := filepath.Dir(s.path)
 	want := releaseCrashPoints()
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
@@ -213,7 +223,7 @@ func TestStartupHistoryDurabilityCrashProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := releaseCrashPoints()
-	enc, err := zstd.NewWriter(nil)
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +399,7 @@ func TestStartupHistoryDurabilityCrashBitDifferential(t *testing.T) {
 func TestStartupResumeGracefulLiveShard(t *testing.T) {
 	requireFullCarbonTest(t)
 	t.Parallel()
-	s, _ := captureFixture(t)
+	s, _ := resumeCaptureFixture(t)
 	core := cache.New()
 	core.SetMaxSize(2)
 	app := New("")
@@ -433,7 +443,7 @@ func TestStartupResumeGracefulLiveShard(t *testing.T) {
 
 func TestStartupResumeSelectsCursorWithoutOriginalManifest(t *testing.T) {
 	defer zapwriter.Test()()
-	s, _ := captureFixture(t)
+	s, _ := resumeCaptureFixture(t)
 	core := cache.New()
 	core.AddRecovered(points.OnePoint("resume.saved", 7, 1700000000))
 	app := New("")
@@ -474,7 +484,7 @@ func TestStartupResumeSelectsCursorWithoutOriginalManifest(t *testing.T) {
 func TestStartupResumeGracefulLegacyRecords(t *testing.T) {
 	requireFullCarbonTest(t)
 	t.Parallel()
-	s, _ := captureFixture(t)
+	s, _ := resumeCaptureFixture(t)
 	want := releaseCrashPoints()
 	var raw []byte
 	for _, data := range [][]points.Point{want.Data[:32], want.Data[32:]} {
@@ -572,7 +582,7 @@ func TestStartupResumePartialJournalSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer.closeInputLog()
-	s, _ := captureFixture(t)
+	s, _ := resumeCaptureFixture(t)
 	app := New("")
 	app.Config, app.Cache, app.startupInput = cfg, cache.New(), s
 	app.Cache.SetMaxSize(1)

@@ -58,7 +58,9 @@ func directCaptureApp(t testing.TB, s *startupInput) (*App, *cache.Cache) {
 
 func directMonitorFixture(t *testing.T) (*startupInput, *App, *cache.Cache) {
 	t.Helper()
-	s, err := openStartupInput(filepath.Join(t.TempDir(), "input.1.2.tail.bin"))
+	// Two shards cover the fence across appenders without allocating the
+	// production-sized buffers for a monitor with no live TCP traffic.
+	s, err := openStartupInputWithPolicy(filepath.Join(t.TempDir(), "input.1.2.tail.bin"), chooseStartupPolicy(2, 8<<20, 1<<30))
 	if err != nil {
 		t.Fatal(err)
 	}

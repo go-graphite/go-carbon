@@ -128,7 +128,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 			defer zapwriter.Test()()
 			if tc.successor == "silent" {
 				saved := inputHandoffTimeout
-				inputHandoffTimeout = time.Second
+				inputHandoffTimeout = 150 * time.Millisecond
 				t.Cleanup(func() { inputHandoffTimeout = saved })
 			}
 			root := t.TempDir()

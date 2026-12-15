@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -260,22 +261,33 @@ func releaseCrashReference(t *testing.T) *store.Store {
 	return openReleaseCrashStore(t, "reference", vfs.NewMem())
 }
 
+var releaseOracle struct {
+	once     sync.Once
+	snapshot store.Snapshot
+}
+
 func releaseCrashOracle(t *testing.T) store.Snapshot {
 	t.Helper()
-	ref := releaseCrashReference(t)
-	defer ref.Close()
-	want := releaseCrashPoints()
-	if err := ref.UpdateMany(t.Context(), want.Metric, want.Data); err != nil {
-		t.Fatal(err)
+	releaseOracle.once.Do(func() {
+		ref := releaseCrashReference(t)
+		defer ref.Close()
+		want := releaseCrashPoints()
+		if err := ref.UpdateMany(t.Context(), want.Metric, want.Data); err != nil {
+			t.Fatal(err)
+		}
+		if err := ref.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := ref.Snapshot(t.Context(), want.Metric)
+		if err != nil {
+			t.Fatal(err)
+		}
+		releaseOracle.snapshot = snapshot
+	})
+	if len(releaseOracle.snapshot.Archives) == 0 {
+		t.Fatal("release oracle initialization failed")
 	}
-	if err := ref.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	snapshot, err := ref.Snapshot(t.Context(), want.Metric)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return snapshot
+	return releaseOracle.snapshot
 }
 
 func openReleaseCrashStore(t *testing.T, dir string, fs vfs.FS) *store.Store {

@@ -29,12 +29,17 @@ import (
 
 func captureFixture(t testing.TB) (*startupInput, string) {
 	t.Helper()
+	return captureFixtureWithPolicy(t, startupPolicy)
+}
+
+func captureFixtureWithPolicy(t testing.TB, policy func(string) startupCapturePolicy) (*startupInput, string) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "input.1.2.tail.bin")
-	s, err := openStartupInput(path)
+	s, err := openStartupInputWithPolicy(path, policy(path))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = New("")
+	_ = New("") // Register receiver factories for selective test runs.
 	opts := tcp.NewOptions()
 	opts.Listen = "127.0.0.1:0"
 	ro, err := receiver.WithProtocol(opts, "tcp")

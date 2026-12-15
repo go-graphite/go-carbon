@@ -38,7 +38,7 @@ func TestLegacySharedOwnerProcess(t *testing.T) {
 	if dir == "" {
 		return
 	}
-	db, err := store.Open(dir, store.Options{ExactBlocks: true})
+	db, err := store.Open(dir, store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func startLegacySharedOwner(t *testing.T, dir string) (func() error, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLegacySharedOwnerProcess$")
-	cmd.Env = append(os.Environ(), "GRAPHITE_TEST_LEGACY_SHARED_OWNER_DIR="+dir)
+	cmd.Env = append(os.Environ(), "GRAPHITE_TEST_LEGACY_SHARED_OWNER_DIR="+dir, testRaceExitEnv())
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
 	if err != nil {
@@ -224,8 +224,8 @@ func incrementalHandoffTestConfig(t *testing.T, root, retention string) *Config 
 	cfg.Whisper.StoreIncrementalMigration = true
 	cfg.Whisper.FLock = true
 	cfg.Whisper.StoreDir = t.TempDir()
-	cfg.Whisper.StoreCacheSize = 8 << 20
-	cfg.Whisper.StoreMemTableSize = 8 << 20
+	cfg.Whisper.StoreCacheSize = 1 << 20
+	cfg.Whisper.StoreMemTableSize = 1 << 20
 	cfg.Whisper.StoreMigrationWorkers = 1
 	cfg.Whisper.StoreMigrationMinFreeBytes = 0
 	cfg.Whisper.StoreMigrationBytesInFlight = 8 << 20
@@ -414,8 +414,8 @@ func testRestartHandsInputOver(t *testing.T) {
 				cfg.Whisper.StoreEncoding = "exact"
 				cfg.Whisper.StoreMirrorFiles = true
 				cfg.Whisper.StoreDir = t.TempDir()
-				cfg.Whisper.StoreCacheSize = 8 << 20
-				cfg.Whisper.StoreMemTableSize = 8 << 20
+				cfg.Whisper.StoreCacheSize = 1 << 20
+				cfg.Whisper.StoreMemTableSize = 1 << 20
 			}
 			first := New(filepath.Join(root, "go-carbon.conf"))
 			first.Config = cfg

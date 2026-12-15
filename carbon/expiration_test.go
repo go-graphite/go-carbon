@@ -27,6 +27,7 @@ func openExpirationTestDB(t *testing.T, fs vfs.FS, path string, now *time.Time) 
 	t.Helper()
 	opts := store.Options{
 		Now: func() time.Time { return *now }, SyncInterval: time.Hour,
+		CacheSize: 1 << 20, MemTableSize: 1 << 20,
 	}
 	db, err := store.Open(path, opts.WithFS(fs))
 	if err != nil {

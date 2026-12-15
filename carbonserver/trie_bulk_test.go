@@ -115,8 +115,12 @@ func checkTrieEquivalent(t *testing.T, reference, bulk *trieIndex) {
 			t.Fatalf("query %q differs", glob)
 		}
 		for i := range an {
-			if af[i] && !reflect.DeepEqual(an[i].meta.Load(), bn[i].meta.Load()) {
-				t.Fatalf("metadata differs for %q", a[i])
+			if af[i] {
+				want, wantFile := an[i].meta.Load().(*fileMeta)
+				got, gotFile := bn[i].meta.Load().(*fileMeta)
+				if !wantFile || !gotFile || *want != *got {
+					t.Fatalf("metadata differs for %q", a[i])
+				}
 			}
 		}
 	}

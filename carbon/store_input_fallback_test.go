@@ -346,9 +346,9 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 		bridged bool
 	}{
 		{"rollback seen in the service manager", "old", true, true, true},
-		{"store input handoff", "handoff", true, false, true},
 		{"rollback to a release without store input handoff", "old", true, false, true},
 		{"release without store input handoff", "old", false, false, true},
+		{"store input handoff", "handoff", true, false, true},
 		{"capable successor never asks", "silent", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -363,7 +363,7 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 			}
 			defer zapwriter.Test()()
 			saved := inputHandoffTimeout
-			const fallbackTimeout = time.Second
+			const fallbackTimeout = 150 * time.Millisecond
 			inputHandoffTimeout = fallbackTimeout
 			// A capable successor needs time to open a real store.
 			if tc.successor == "handoff" {
@@ -477,7 +477,7 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 			// Two clients with two metrics cover independent connections and
 			// corrections without making receiver throughput the restart gate.
 			// Each client buffers 2.5 s of its output.
-			const connections, perConnection, lag = 2, 2, 40
+			const connections, perConnection, lag = 2, 2, 16
 			const interval = 2 * time.Millisecond
 			base := time.Now().Unix() - 5*3600
 			var clients []*aggregatorClient

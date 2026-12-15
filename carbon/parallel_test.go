@@ -155,6 +155,11 @@ func isolatedTestProcessMode(t *testing.T, schedule testProcessSchedule, slots c
 	return true
 }
 
+// Child tests report races during execution and can exit as soon as they join.
+func testRaceExitEnv() string {
+	return "GORACE=" + os.Getenv("GORACE") + " atexit_sleep_ms=0"
+}
+
 func runCarbonTestProcess(t *testing.T, args []string, parallel bool, slots chan struct{}) error {
 	if slots != nil {
 		slots <- struct{}{}
@@ -180,7 +185,7 @@ func runCarbonTestProcess(t *testing.T, args []string, parallel bool, slots chan
 	}
 	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
 	cmd.Env = append(os.Environ(), isolatedTestCase+"="+t.Name(),
-		"GORACE=atexit_sleep_ms=0 "+os.Getenv("GORACE"))
+		testRaceExitEnv())
 	// Stream phase and failure output while the child is alive. Buffering it
 	// until Wait returns loses the child's diagnostics if the package expires.
 	cmd.Stdout = t.Output()

@@ -25,10 +25,8 @@ import (
 )
 
 func TestNativeFindWireParity(t *testing.T) {
-	const now = 1706745721
-	root, whisperDir, _ := makeNativeReadFixture(t, now, now-121,
-		"fixture.mix", "fixture.mix.cpu", "fixture.mix.ram", "fixture.mix-extra.cpu",
-		"fixture.mix11", "fixture.mix2", "fixture.other.deep.cpu", "fixture.tag;role=sample")
+	const now = nativeReadFixtureTime
+	root, whisperDir, _ := nativeParitySeed.copy(t, now, nativeFindNames...)
 	ctx := t.Context()
 	open := func(root string) (*v2core.Engine, *v2read.Reader) {
 		t.Helper()
