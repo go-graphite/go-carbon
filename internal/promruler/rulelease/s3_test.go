@@ -406,3 +406,45 @@ func TestS3NotificationDeadline(t *testing.T) {
 	_, err = next.NotificationDeadline(ctx, successor)
 	expectError(t, err, ErrExpired)
 }
+
+func TestS3RuntimeRosterUsesLiveTenantMembers(t *testing.T) {
+	emu := newEmulator()
+	now := time.Unix(4000, 0)
+	replica := func(name, tenant string) *S3 {
+		return testS3(t, emu, name, tenant, time.Second, 0, func() time.Time { return now })
+	}
+	a, b := replica("a", "tenant"), replica("b", "tenant")
+	isolated := replica("other", "other-tenant")
+	ctx := t.Context()
+	_, err := a.HeartbeatRuntime(ctx, "http://127.0.0.1:8001")
+	check(t, err)
+	_, err = b.HeartbeatRuntime(ctx, "http://127.0.0.1:8002")
+	check(t, err)
+	_, err = isolated.HeartbeatRuntime(ctx, "http://127.0.0.1:8003")
+	check(t, err)
+
+	got, err := a.RuntimeRoster(ctx)
+	check(t, err)
+	if len(got.Members) != 2 || got.Self != a.owner || got.RuntimeURLs[a.owner] != "http://127.0.0.1:8001" ||
+		got.RuntimeURLs[b.owner] != "http://127.0.0.1:8002" {
+		t.Fatal(got)
+	}
+	now = now.Add(500 * time.Millisecond)
+	_, err = a.RuntimeRoster(ctx)
+	check(t, err)
+	_, err = b.HeartbeatRuntime(ctx, "http://127.0.0.1:8004")
+	check(t, err)
+	now = now.Add(500 * time.Millisecond)
+	got, err = b.RuntimeRoster(ctx)
+	check(t, err)
+	if !slices.Equal(got.Members, []string{b.owner}) || len(got.RuntimeURLs) != 1 ||
+		got.RuntimeURLs[b.owner] != "http://127.0.0.1:8004" {
+		t.Fatalf("read must not extend the expired peer: %+v", got)
+	}
+	check(t, b.Leave(ctx))
+	got, err = a.RuntimeRoster(ctx)
+	check(t, err)
+	if len(got.Members) != 0 || len(got.RuntimeURLs) != 0 {
+		t.Fatalf("routes survived expiry and leave: %+v", got)
+	}
+}

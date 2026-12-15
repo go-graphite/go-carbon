@@ -11,6 +11,7 @@ import (
 	"io"
 	mathrand "math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -162,58 +163,102 @@ func (c *S3) update(ctx context.Context, fn func(context.Context) error) error {
 
 type s3Roster struct {
 	version
-	Members map[string]time.Time `json:"members"`
+	Members     map[string]time.Time `json:"members"`
+	RuntimeURLs map[string]string    `json:"runtime_urls,omitempty"`
 }
 
 func (c *S3) Heartbeat(ctx context.Context) (Roster, error) {
-	return c.heartbeat(ctx, false)
+	return c.heartbeat(ctx, false, "")
+}
+
+func (c *S3) HeartbeatRuntime(ctx context.Context, runtimeURL string) (Roster, error) {
+	return c.heartbeat(ctx, false, runtimeURL)
 }
 
 func (c *S3) Leave(ctx context.Context) error {
-	_, err := c.heartbeat(ctx, true)
+	_, err := c.heartbeat(ctx, true, "")
 	return err
 }
 
-func (c *S3) heartbeat(ctx context.Context, leaving bool) (Roster, error) {
+func (c *S3) readRoster(ctx context.Context) (s3Roster, string, error) {
+	var r s3Roster
+	etag, err := c.read(ctx, c.prefix+"roster.json", &r)
+	if err != nil {
+		return r, "", err
+	}
+	if etag != "" && (!validMember(r.Revision) || r.Members == nil) {
+		return r, "", errors.New("invalid S3 rule ownership roster")
+	}
+	for member, expiry := range r.Members {
+		if !validMember(member) || expiry.IsZero() {
+			return r, "", errors.New("invalid S3 rule ownership member")
+		}
+	}
+	return r, etag, nil
+}
+
+// RuntimeRoster reads the current tenant roster without changing membership.
+func (c *S3) RuntimeRoster(ctx context.Context) (Roster, error) {
+	r, _, err := c.readRoster(ctx)
+	if err != nil {
+		return Roster{}, err
+	}
+	roster := c.liveRoster(r, c.now())
+	slices.Sort(roster.Members)
+	return roster, nil
+}
+
+func (c *S3) liveRoster(r s3Roster, now time.Time) Roster {
 	roster := Roster{Self: c.owner}
-	key := c.prefix + "roster.json"
+	if len(r.RuntimeURLs) > 0 {
+		roster.RuntimeURLs = make(map[string]string, len(r.RuntimeURLs))
+	}
+	for member, expiry := range r.Members {
+		if now.Before(expiry.Add(c.skew)) {
+			roster.Members = append(roster.Members, member)
+			if endpoint := r.RuntimeURLs[member]; endpoint != "" {
+				roster.RuntimeURLs[member] = endpoint
+			}
+		}
+	}
+	return roster
+}
+
+func (c *S3) heartbeat(ctx context.Context, leaving bool, runtimeURL string) (Roster, error) {
+	var roster Roster
 	err := c.update(ctx, func(ctx context.Context) error {
-		var r s3Roster
-		etag, err := c.read(ctx, key, &r)
+		r, etag, err := c.readRoster(ctx)
 		if err != nil {
 			return err
-		}
-		if etag != "" && (!validMember(r.Revision) || r.Members == nil) {
-			return errors.New("invalid S3 rule ownership roster")
 		}
 		if r.Members == nil {
 			r.Members = make(map[string]time.Time)
 		}
 		now := c.now()
-		roster.Members = roster.Members[:0]
 		changed := false
 		for member, expiry := range r.Members {
-			if !validMember(member) || expiry.IsZero() {
-				return errors.New("invalid S3 rule ownership member")
-			}
 			if !now.Before(expiry.Add(c.skew)) || (leaving && member == c.owner) {
 				delete(r.Members, member)
+				delete(r.RuntimeURLs, member)
 				changed = true
-				continue
 			}
-			roster.Members = append(roster.Members, member)
 		}
 		if !leaving && r.Members[c.owner].Sub(now) <= c.ttl/2 {
-			if _, ok := r.Members[c.owner]; !ok {
-				roster.Members = append(roster.Members, c.owner)
-			}
 			r.Members[c.owner] = now.Add(c.ttl)
 			changed = true
 		}
+		if !leaving && runtimeURL != "" && r.RuntimeURLs[c.owner] != runtimeURL {
+			if r.RuntimeURLs == nil {
+				r.RuntimeURLs = make(map[string]string)
+			}
+			r.RuntimeURLs[c.owner] = runtimeURL
+			changed = true
+		}
+		roster = c.liveRoster(r, now)
 		if !changed {
 			return nil
 		}
-		return c.replace(ctx, key, etag, &r.version, &r)
+		return c.replace(ctx, c.prefix+"roster.json", etag, &r.version, &r)
 	})
 	return roster, err
 }

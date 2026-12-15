@@ -50,20 +50,22 @@ type Options struct {
 	Logger                *slog.Logger
 	Notification          *rulenotify.Config
 	Ownership             rulelease.Store
+	OwnerRoutingURL       string
 }
 
 type Evaluator struct {
-	opts        Options
-	ctx         context.Context
-	cancel      context.CancelFunc
-	loader      groupLoader
-	manager     *rules.Manager
-	prom        *rules.ManagerOptions
-	state       *rulestate.Reader
-	notify      *rulenotify.Tenant
-	ownership   *ownershipMetrics
-	s3Ownership *rulelease.S3
-	writer      *remoteSink
+	opts         Options
+	ctx          context.Context
+	cancel       context.CancelFunc
+	loader       groupLoader
+	manager      *rules.Manager
+	prom         *rules.ManagerOptions
+	state        *rulestate.Reader
+	notify       *rulenotify.Tenant
+	ownership    *ownershipMetrics
+	s3Ownership  *rulelease.S3
+	ownerRouting *ownerRouting
+	writer       *remoteSink
 
 	reload sync.Mutex   // guards the group loader and serializes refreshes
 	mu     sync.RWMutex // guards publication and runtime API reads
@@ -90,6 +92,20 @@ type worker struct {
 
 func New(ctx context.Context, opts Options) (*Evaluator, error) {
 	s3Ownership, _ := opts.Ownership.(*rulelease.S3)
+	var routing *ownerRouting
+	if opts.OwnerRoutingURL != "" {
+		if s3Ownership == nil {
+			return nil, errors.New("owner routing requires S3 rule ownership")
+		}
+		if _, err := runtimeEndpoint(opts.OwnerRoutingURL); err != nil {
+			return nil, err
+		}
+		var err error
+		routing, err = newOwnerRouting(s3Ownership.RuntimeRoster, opts.WriteBearerTokenFile, opts.Tenant)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if s3Ownership != nil && !opts.WriteRulerGenerations {
 		return nil, errors.New("S3 rule ownership requires ruler generation writeback")
 	}
@@ -159,11 +175,12 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	e := &Evaluator{
 		opts: opts, ctx: ctx, cancel: cancel, groups: make(map[string]*worker),
-		loader:      groupLoader{parser: parser.NewParser(parser.Options{})},
-		now:         time.Now,
-		state:       state,
-		writer:      sink,
-		s3Ownership: s3Ownership,
+		loader:       groupLoader{parser: parser.NewParser(parser.Options{})},
+		now:          time.Now,
+		state:        state,
+		writer:       sink,
+		s3Ownership:  s3Ownership,
+		ownerRouting: routing,
 	}
 	if opts.Ownership != nil {
 		e.ownership = newOwnershipMetrics()
@@ -298,6 +315,9 @@ func (e *Evaluator) Poll() {
 
 func (e *Evaluator) Close() {
 	e.cancel()
+	if e.ownerRouting != nil {
+		e.ownerRouting.client.CloseIdleConnections()
+	}
 	e.reload.Lock()
 	defer e.reload.Unlock()
 	e.mu.Lock()

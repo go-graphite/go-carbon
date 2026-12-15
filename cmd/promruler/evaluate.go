@@ -18,7 +18,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
 
-const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-read-url URL] [-notification-config FILE] [-rule-federation [-rule-federation-grants FILE]] [-tenant-federation] [-ownership local -ownership-dir DIR | -ownership s3 -ownership-ttl DURATION -ownership-max-clock-skew DURATION] [-listen 127.0.0.1:PORT]"
+const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-read-url URL] [-notification-config FILE] [-rule-federation [-rule-federation-grants FILE]] [-tenant-federation] [-ownership local -ownership-dir DIR | -ownership s3 -ownership-ttl DURATION -ownership-max-clock-skew DURATION] [-owner-routing -owner-routing-url URL] [-listen 127.0.0.1:PORT]"
 
 func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("promruler evaluate", flag.ContinueOnError)
@@ -35,6 +35,8 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	s3Config.bind(flags)
 	dir := flags.String("bucket-dir", "", "existing filesystem ruler bucket directory")
 	listen := flags.String("listen", "127.0.0.1:8080", "loopback address and port for runtime reads")
+	ownerRouting := flags.Bool("owner-routing", false, "serve fleet-wide runtime reads with S3 ownership")
+	ownerURL := flags.String("owner-routing-url", "", "per-replica origin for authenticated runtime reads (HTTPS or loopback HTTP)")
 	opts := ruler.Options{Logger: slog.New(slog.NewTextHandler(output, nil))}
 	flags.StringVar(&opts.Tenant, "tenant", "", "owner tenant ID used for rule storage, ordinary queries, restores and writes")
 	grants := bindRuleFederation(flags, &opts.RuleFederation, "evaluate authorized federated groups through the query frontend")
@@ -84,6 +86,10 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	if opts.MaxRequestTenants < 0 {
 		return errors.New("-max-request-tenants must be nonnegative")
 	}
+	if *ownerRouting != (*ownerURL != "") || (*ownerRouting && ownership.mode != "s3") {
+		return errors.New("-owner-routing requires -owner-routing-url and -ownership s3")
+	}
+	opts.OwnerRoutingURL = *ownerURL
 	opts.FederationGrants, err = loadFederationGrants(opts.RuleFederation, *grants)
 	if err != nil {
 		return fmt.Errorf("load rule federation grants: %w", err)

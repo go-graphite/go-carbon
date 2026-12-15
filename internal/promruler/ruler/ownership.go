@@ -56,7 +56,13 @@ func (m *ownershipMetrics) handler() http.Handler {
 // the distinction between an absent rule and a configured rule we cannot run.
 func (e *Evaluator) place(ctx context.Context, next map[string]*worker) (map[string]string, error) {
 	store := e.opts.Ownership
-	roster, err := store.Heartbeat(ctx)
+	var roster rulelease.Roster
+	var err error
+	if e.opts.OwnerRoutingURL != "" {
+		roster, err = e.s3Ownership.HeartbeatRuntime(ctx, e.opts.OwnerRoutingURL)
+	} else {
+		roster, err = store.Heartbeat(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}

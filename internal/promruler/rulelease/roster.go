@@ -15,8 +15,9 @@ import (
 // Roster is a snapshot of live processes. Placement is advisory until the
 // chosen process acquires the group's epoch.
 type Roster struct {
-	Self    string
-	Members []string
+	Self        string
+	Members     []string
+	RuntimeURLs map[string]string
 }
 
 func (r Roster) Prefers(key string) bool {
