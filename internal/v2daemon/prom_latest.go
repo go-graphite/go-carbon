@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/go-graphite/go-carbon/points"
+	"github.com/prometheus/prometheus/storage"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -19,6 +20,7 @@ type promLatest struct {
 	points           map[string]promLatestPoint
 	names            []string
 	nextRef          uint64
+	cardinality      *promCardinalityIndex
 	histograms       map[string]*histogramwire.Histogram
 	histogramUpdates map[string]*histogramwire.Histogram
 	key              []byte
@@ -47,15 +49,28 @@ func (entry promLatestPoint) advance(point points.Point, receivedMS int64) promL
 }
 
 func (l *promLatest) setPoint(key []byte, entry promLatestPoint) {
+	identity := string(key)
 	if entry.ref == 0 {
 		l.nextRef++
 		entry.ref = l.nextRef
+		if l.cardinality != nil {
+			l.cardinality.add(identity, storage.SeriesRef(entry.ref), l.names)
+		}
 	}
-	l.points[string(key)] = entry
+	if l.cardinality != nil {
+		previous := l.points[identity].receivedMS
+		if entry.receivedMS > previous {
+			l.cardinality.noteReceipt(key, previous, entry.receivedMS)
+		}
+	}
+	l.points[identity] = entry
 }
 
 func (l *promLatest) noteActivity(key []byte, entry promLatestPoint, receivedMS int64) {
 	if receivedMS > entry.receivedMS {
+		if l.cardinality != nil {
+			l.cardinality.noteReceipt(key, entry.receivedMS, receivedMS)
+		}
 		entry.receivedMS = receivedMS
 		l.points[string(key)] = entry
 	}

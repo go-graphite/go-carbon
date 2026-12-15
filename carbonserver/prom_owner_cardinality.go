@@ -25,6 +25,11 @@ type promOwnerAccounting interface {
 	ReadPromCardinality(context.Context, string, prom.CardinalityMode, func(prom.CardinalitySeries) error) error
 }
 
+type promOwnerSelectedAccounting interface {
+	ReadPromCardinalityMatching(context.Context, string, prom.CardinalityMode, prom.CardinalitySelection, func(prom.CardinalitySeries) error) (int, error)
+	ReadPromActiveLabelNames(context.Context, string, []*labels.Matcher, func(labels.Label) error) error
+}
+
 func (l *CarbonserverListener) SetPromOwnerAccounting(accounting promOwnerAccounting) {
 	l.promOwnerAccounting = accounting
 }
@@ -285,11 +290,27 @@ func (l *CarbonserverListener) promNativeCardinality(w http.ResponseWriter, r *h
 			return
 		}
 	}
-	if operation == "label_names" && req.mode == prom.CardinalityActive && len(req.matchers) != 0 {
-		req.mode = prom.CardinalityCombined
-		ret.pairs = make(map[labels.Label]uint8)
+	activeNames := operation == "label_names" && req.mode == prom.CardinalityActive && len(ret.req.matchers) != 0
+	selected, indexed := l.promOwnerAccounting.(promOwnerSelectedAccounting)
+	switch {
+	case indexed && activeNames:
+		err = selected.ReadPromActiveLabelNames(ctx, tenant, ret.req.matchers, func(pair labels.Label) error {
+			return ret.addLabel(pair, 1)
+		})
+	case indexed:
+		selection := prom.CardinalitySelection{
+			Matchers: ret.req.matchers, ShardIndex: ret.req.shardIndex, ShardCount: ret.req.shardCount,
+			Total: req.values, Histograms: req.histograms,
+		}
+		ret.req.matchers, ret.req.shardCount = nil, 0
+		ret.total, err = selected.ReadPromCardinalityMatching(ctx, tenant, req.mode, selection, ret.add)
+	default:
+		if activeNames {
+			req.mode = prom.CardinalityCombined
+			ret.pairs = make(map[labels.Label]uint8)
+		}
+		err = l.promOwnerAccounting.ReadPromCardinality(ctx, tenant, req.mode, ret.add)
 	}
-	err = l.promOwnerAccounting.ReadPromCardinality(ctx, tenant, req.mode, ret.add)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, errPromActiveResponseTooLarge) {
@@ -527,11 +548,40 @@ func marshalPromActiveSeries(rows []labels.Labels) ([]byte, error) {
 		if i != 0 {
 			out.WriteByte(',')
 		}
-		if err := encoder.Encode(row.Map()); err != nil {
+		out.WriteByte('{')
+		first := true
+		if err := row.Validate(func(pair labels.Label) error {
+			if !first {
+				out.WriteByte(',')
+			}
+			first = false
+			if err := writePromActiveJSONString(&out, encoder, pair.Name); err != nil {
+				return err
+			}
+			out.WriteByte(':')
+			return writePromActiveJSONString(&out, encoder, pair.Value)
+		}); err != nil {
 			return nil, err
 		}
-		out.Truncate(out.Len() - 1) // Encoder's trailing newline.
+		out.WriteByte('}')
 	}
 	out.WriteString("]}")
 	return out.Bytes(), nil
+}
+
+func writePromActiveJSONString(out *bytes.Buffer, encoder *json.Encoder, value string) error {
+	for i := range len(value) {
+		c := value[i]
+		if c == '"' || c == '\\' || c < ' ' || c >= 0x80 {
+			if err := encoder.Encode(value); err != nil {
+				return err
+			}
+			out.Truncate(out.Len() - 1) // Encoder's trailing newline.
+			return nil
+		}
+	}
+	out.WriteByte('"')
+	out.WriteString(value)
+	out.WriteByte('"')
+	return nil
 }

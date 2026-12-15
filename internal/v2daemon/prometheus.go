@@ -159,7 +159,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		archive:   promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
 		retention: promRetention{stage: cfg.retentionStage},
 		cutover:   maps.Clone(cfg.Cutover),
-		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
+		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint), cardinality: newPromCardinalityIndex()},
 		tenantMax: make(map[string]int64),
 		heads:     make(map[string]*promHeadCensus),
 		limits:    cfg.Limits, activityTimeout: cfg.ActivityTimeout, rates: make(map[string]promTenantIngestionRates),
@@ -230,6 +230,17 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	}
 	if err := p.recover(ctx); err != nil {
 		return nil, err
+	}
+	if err := p.latest.cardinality.err; err != nil {
+		return nil, fmt.Errorf("index Prometheus head: %w", err)
+	}
+	for tenant := range p.latest.cardinality.tenants {
+		p.recountPromHead(tenant, p.headCensus(tenant))
+	}
+	for tenant, head := range p.heads {
+		if p.latest.cardinality.tenants[tenant] == nil {
+			p.recountPromHead(tenant, head)
+		}
 	}
 	p.uploads, err = prompart.OpenUploadedBlocks(ctx, cfg.Path, p.reader, p.indexed)
 	if err != nil {

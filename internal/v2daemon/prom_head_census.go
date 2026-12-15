@@ -37,6 +37,7 @@ type promHeadSeries struct {
 type promHeadCensus struct {
 	recorded   bool
 	minimum    int64
+	resident   int
 	floor      int64
 	exceptions map[string]promHeadSeries
 }
@@ -50,10 +51,14 @@ func (p *PrometheusStore) headCensus(tenant string) *promHeadCensus {
 		// Pre-census journals only tracked the high-water mark. Seed the
 		// first live census from the retained series in their checkpoint.
 		head.floor = promLegacyHeadFloor(maximum)
-		prefix := promTenantPrefix(tenant)
-		for key, point := range p.latest.points {
-			if point.Timestamp >= head.floor && activityTenantKey(key, prefix, p.latest.names) {
-				head.minimum = min(head.minimum, point.Timestamp)
+		if c := p.latest.cardinality; c != nil {
+			if t := c.tenants[tenant]; t != nil {
+				for _, ref := range t.all {
+					point := p.latest.points[c.refs[ref-1].key]
+					if point.Timestamp >= head.floor {
+						head.minimum = min(head.minimum, point.Timestamp)
+					}
+				}
 			}
 		}
 	}
@@ -125,6 +130,25 @@ func (p *PrometheusStore) visitEmptyPromHead(tenant string, visit func(string)) 
 	return count
 }
 
+// A head cut can retire many ordered series at once. Count those survivors
+// at the cut so a narrow label-values request can read the tenant total
+// alongside its own postings selection.
+func (p *PrometheusStore) recountPromHead(tenant string, head *promHeadCensus) {
+	head.resident = p.visitEmptyPromHead(tenant, nil)
+	c := p.latest.cardinality
+	if c == nil {
+		return
+	}
+	if t := c.tenants[tenant]; t != nil {
+		for _, ref := range t.all {
+			key := c.refs[ref-1].key
+			if head.contains([]byte(key), p.latest.points[key].Timestamp, true) {
+				head.resident++
+			}
+		}
+	}
+}
+
 func (h *promHeadCensus) set(key string, state promHeadSeries) {
 	if state.kind == promHeadOrdinary {
 		delete(h.exceptions, key)
@@ -166,6 +190,9 @@ func newPromHeadAppend() promHeadAppend {
 func (h *promHeadCensus) update(raw *[]byte, key []byte, name string, sample promHeadAppend, previous, latest int64, hadPoint, wrote bool) {
 	if sample.first != math.MaxInt64 && len(h.exceptions) == 0 {
 		h.minimum = min(h.minimum, sample.first)
+		if (!hadPoint || previous < h.floor) && (wrote || sample.empty) {
+			h.resident++
+		}
 		return
 	}
 	old := h.exceptions[string(key)]
@@ -194,6 +221,9 @@ func (h *promHeadCensus) update(raw *[]byte, key []byte, name string, sample pro
 		*raw = binary.LittleEndian.AppendUint64(*raw, uint64(state.ordered))
 		*raw = binary.LittleEndian.AppendUint64(*raw, uint64(state.latest))
 	}
+	if !present && (wrote || sample.empty) {
+		h.resident++
+	}
 }
 
 // A regular two-hour head cut is eligible only once the in-order span
@@ -208,6 +238,7 @@ func (p *PrometheusStore) finishPromHead(req *promRequest, head *promHeadCensus,
 		}
 		head.minimum = floor
 		head.compact(floor)
+		p.recountPromHead(req.tenant, head)
 	}
 	if head.recorded && head.minimum == previousMin && head.floor == previousFloor && len(changes) == 0 {
 		return

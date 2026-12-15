@@ -2,7 +2,6 @@ package v2daemon
 
 import (
 	"context"
-	"errors"
 	"math"
 	"time"
 
@@ -66,7 +65,7 @@ func (p *PrometheusStore) ReadPromUserStats(ctx context.Context, tenant string) 
 	p.accountingMu.RLock()
 	defer p.accountingMu.RUnlock()
 	if p.accountingFailed {
-		return prom.UserStats{}, errors.New("Prometheus intake accounting unavailable")
+		return prom.UserStats{}, errPromAccountingUnavailable
 	}
 	tick := int64(time.Since(p.rateStart) / promRatePeriod)
 	rates := p.rates[tenant]
@@ -76,15 +75,8 @@ func (p *PrometheusStore) ReadPromUserStats(ctx context.Context, tenant string) 
 	// distributor. The total is formed before rounding either source.
 	value, api, rules := math.Round(rates.api.value+rates.rule.value), math.Round(rates.api.value), math.Round(rates.rule.value)
 	stats := prom.UserStats{IngestionRate: &value, APIIngestionRate: &api, RuleIngestionRate: &rules}
-	prefix := promTenantPrefix(tenant)
-	for key, sample := range p.latest.points {
-		if err := ctx.Err(); err != nil {
-			return prom.UserStats{}, err
-		}
-		if activityTenantKey(key, prefix, p.latest.names) && p.promHeadContains(tenant, key, sample.Timestamp) {
-			stats.NumSeries++
-		}
+	if head := p.heads[tenant]; head != nil {
+		stats.NumSeries = uint64(head.resident)
 	}
-	stats.NumSeries += uint64(p.visitEmptyPromHead(tenant, nil))
 	return stats, ctx.Err()
 }
