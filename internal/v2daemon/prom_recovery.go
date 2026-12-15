@@ -148,6 +148,11 @@ func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, jour
 		}
 	}()
 	for i, file := range generations {
+		if p.journalLease != nil {
+			if err := p.journalLease.Check(ctx); err != nil {
+				return 0, i, nil, err
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return 0, i, nil, err
 		}
@@ -179,6 +184,11 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 	var replay promJournalReplay
 	var rebuilding int
 	for _, file := range journal {
+		if p.journalLease != nil {
+			if err := p.journalLease.Check(ctx); err != nil {
+				return err
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}

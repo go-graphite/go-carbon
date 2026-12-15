@@ -18,32 +18,33 @@ import (
 )
 
 type v2Config struct {
-	MirrorWrites           string             `toml:"mirror-writes,omitempty"`
-	MirrorPath             string             `toml:"mirror-path,omitempty"`
-	GraphiteRead           bool               `toml:"graphite-read"`
-	GraphitePath           string             `toml:"graphite-path"`
-	GraphiteListen         string             `toml:"graphite-listen"`
-	Enabled                bool               `toml:"enabled"`
-	Mode                   string             `toml:"mode,omitempty"`
-	Path                   string             `toml:"path,omitempty"`
-	SealInterval           *Duration          `toml:"seal-interval,omitempty"`
-	SealMaxRows            int                `toml:"seal-max-rows,omitempty"`
-	Prometheus             *promWriteConfig   `toml:"prometheus,omitempty"`
-	PromReadOnly           bool               `toml:"prom-read-only"`
-	PromPartsPath          string             `toml:"prom-parts-path"`
-	PromPartsS3            *promPartsS3Config `toml:"prom-parts-s3"`
-	PromMmapIndexDir       string             `toml:"prom-mmap-index-dir"`
-	PromUseImportedIndexes bool               `toml:"prom-use-imported-indexes"`
-	PromSelectWorkers      int                `toml:"prom-select-workers"`
-	PromCacheShards        int                `toml:"prom-cache-shards"`
-	PromRowReadBytes       int                `toml:"prom-row-read-bytes"`
-	PromLabelResidentBytes int64              `toml:"prom-label-resident-bytes"`
-	PromSparseIndexMinAge  *Duration          `toml:"prom-sparse-index-min-age"`
-	PromIndexReceiptDir    string             `toml:"prom-index-receipt-dir"`
-	PromPostingsCacheBytes int64              `toml:"prom-postings-cache-bytes"`
-	PromBlocksCacheBytes   int64              `toml:"prom-blocks-cache-bytes"`
-	PromHistory            *promHistoryConfig `toml:"prom-history"`
-	PromQuery              *promQueryConfig   `toml:"prom-query"`
+	MirrorWrites           string               `toml:"mirror-writes,omitempty"`
+	MirrorPath             string               `toml:"mirror-path,omitempty"`
+	GraphiteRead           bool                 `toml:"graphite-read"`
+	GraphitePath           string               `toml:"graphite-path"`
+	GraphiteListen         string               `toml:"graphite-listen"`
+	Enabled                bool                 `toml:"enabled"`
+	Mode                   string               `toml:"mode,omitempty"`
+	Path                   string               `toml:"path,omitempty"`
+	SealInterval           *Duration            `toml:"seal-interval,omitempty"`
+	SealMaxRows            int                  `toml:"seal-max-rows,omitempty"`
+	Prometheus             *promWriteConfig     `toml:"prometheus,omitempty"`
+	PromReadOnly           bool                 `toml:"prom-read-only"`
+	PromPartsPath          string               `toml:"prom-parts-path"`
+	PromJournalS3          *promJournalS3Config `toml:"prom-journal-s3"`
+	PromPartsS3            *promPartsS3Config   `toml:"prom-parts-s3"`
+	PromMmapIndexDir       string               `toml:"prom-mmap-index-dir"`
+	PromUseImportedIndexes bool                 `toml:"prom-use-imported-indexes"`
+	PromSelectWorkers      int                  `toml:"prom-select-workers"`
+	PromCacheShards        int                  `toml:"prom-cache-shards"`
+	PromRowReadBytes       int                  `toml:"prom-row-read-bytes"`
+	PromLabelResidentBytes int64                `toml:"prom-label-resident-bytes"`
+	PromSparseIndexMinAge  *Duration            `toml:"prom-sparse-index-min-age"`
+	PromIndexReceiptDir    string               `toml:"prom-index-receipt-dir"`
+	PromPostingsCacheBytes int64                `toml:"prom-postings-cache-bytes"`
+	PromBlocksCacheBytes   int64                `toml:"prom-blocks-cache-bytes"`
+	PromHistory            *promHistoryConfig   `toml:"prom-history"`
+	PromQuery              *promQueryConfig     `toml:"prom-query"`
 }
 
 type promHistoryConfig struct {
@@ -105,7 +106,7 @@ func validateV2Config(cfg *Config) error {
 	if err := options.Validate(); err != nil {
 		return err
 	}
-	if v.Prometheus != nil || v.Mode != "" || v.Path != "" || v.SealInterval != nil || v.SealMaxRows != 0 {
+	if v.PromJournalS3 != nil || v.Prometheus != nil || v.Mode != "" || v.Path != "" || v.SealInterval != nil || v.SealMaxRows != 0 {
 		return validateV2PromWritable(cfg)
 	}
 	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromPartsS3 == nil && v.PromQuery == nil && v.PromHistory == nil &&

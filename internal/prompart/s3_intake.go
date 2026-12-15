@@ -1,0 +1,313 @@
+package prompart
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/go-graphite/go-carbon/internal/s3store"
+)
+
+const (
+	intakeLeaseTTL     = 30 * time.Second
+	intakeLeaseSafe    = 24 * time.Second
+	intakeLeaseRefresh = 12 * time.Second
+
+	// MaxIntakeJournalBytes bounds a single frame on upload and recovery.
+	MaxIntakeJournalBytes = 2 << 30
+)
+
+var (
+	ErrIntakeOwned           = errors.New("Prometheus S3 journal prefix already has a writer")
+	ErrIntakeFenced          = errors.New("Prometheus S3 journal writer lost ownership")
+	ErrIntakeJournalConflict = errors.New("conflicting Prometheus S3 journal group")
+)
+
+type IntakeJournalConfig struct {
+	Client          s3store.Config
+	Bucket, Prefix  string
+	Timeout         time.Duration
+	RequireExisting bool
+}
+
+func (cfg IntakeJournalConfig) Validate() error {
+	if cfg.Bucket == "" || cfg.Client.Region == "" || len(cfg.Prefix) == 0 || len(cfg.Prefix) > 160 ||
+		strings.Trim(cfg.Prefix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != "" {
+		return errors.New("Prometheus S3 journal requires a bucket, region and prefix (letters, digits, hyphens or underscores)")
+	}
+	if cfg.Client.Endpoint != "" {
+		u, err := url.Parse(cfg.Client.Endpoint)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("Prometheus S3 journal endpoint must be an HTTP(S) URL")
+		}
+	}
+	if cfg.Timeout < 0 || cfg.Timeout > intakeLeaseSafe/2 {
+		return errors.New("Prometheus S3 journal timeout must be at most 12s")
+	}
+	return nil
+}
+
+// IntakeJournal addresses one ordered stream. Its owner key and immutable
+// groups share an exclusive prefix. Each opened owner has its own lease.
+type IntakeJournal struct {
+	client       *s3.Client
+	bucket, base string
+	timeout      time.Duration
+}
+
+func OpenIntakeJournal(ctx context.Context, cfg IntakeJournalConfig) (*IntakeJournal, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	client, err := s3store.NewDefaultClient(ctx, cfg.Client)
+	if err != nil {
+		return nil, err
+	}
+	timeout := cfg.Timeout
+	if timeout == 0 {
+		timeout = 5 * time.Second
+	}
+	return &IntakeJournal{client: client, bucket: cfg.Bucket, base: "prom-journal-v1/" + cfg.Prefix + "/", timeout: timeout}, nil
+}
+
+// IntakeJournalLease is used by one serialized owner during recovery and
+// intake. A local suspend-aware clock only shortens the proof window. A
+// replacement must observe expiration against S3's Date and Last-Modified.
+type IntakeJournalLease struct {
+	journal *IntakeJournal
+	etag    string
+	start   time.Time
+	proof   time.Duration
+}
+
+func (s *IntakeJournal) Claim(ctx context.Context) (*IntakeJournalLease, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	out, err := s.get(ctx, "owner")
+	var etag string
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return nil, err
+	default:
+		body, err := readIntakeObject(out, 128)
+		if err != nil {
+			return nil, err
+		}
+		etag = aws.ToString(out.ETag)
+		state, token, ok := strings.Cut(string(body), " ")
+		if etag == "" || !ok || len(token) != len(rand.Text()) || state != "active" && state != "released" {
+			return nil, errors.New("invalid Prometheus S3 journal owner record")
+		}
+		if state == "active" {
+			response, _ := awsmiddleware.GetRawResponse(out.ResultMetadata).(*smithyhttp.Response)
+			if response == nil || out.LastModified == nil {
+				return nil, errors.New("S3 journal owner response lacks server timestamps")
+			}
+			now, err := http.ParseTime(response.Header.Get("Date"))
+			if err != nil {
+				return nil, errors.New("S3 journal owner response has invalid server time")
+			}
+			if !now.After(out.LastModified.Add(intakeLeaseTTL)) {
+				return nil, ErrIntakeOwned
+			}
+		}
+	}
+	lease := &IntakeJournalLease{journal: s, etag: etag}
+	if err := lease.update(ctx, "active"); err != nil {
+		if intakePrecondition(err) {
+			return nil, ErrIntakeOwned
+		}
+		return nil, err
+	}
+	return lease, nil
+}
+
+func (l *IntakeJournalLease) elapsed() time.Duration {
+	return max(time.Since(l.start), l.journalClockElapsed(), time.Duration(time.Now().UnixNano()-l.start.UnixNano()))
+}
+
+func (l *IntakeJournalLease) journalClockElapsed() time.Duration {
+	now := intakeProofClock()
+	if now == 0 || l.proof == 0 {
+		// Refresh on every operation if a suspend-aware clock is unavailable.
+		return intakeLeaseRefresh
+	}
+	return now - l.proof
+}
+
+func (l *IntakeJournalLease) update(ctx context.Context, state string) error {
+	start, proof := time.Now(), intakeProofClock()
+	etag, err := l.journal.put(ctx, "owner", l.etag, []byte(state+" "+rand.Text()))
+	if err != nil {
+		return err
+	}
+	l.etag, l.start, l.proof = etag, start, proof
+	return nil
+}
+
+// Check renews before the proof is too old for a complete S3 request. An
+// expired writer can only rejoin by reopening and replaying the remote stream.
+func (l *IntakeJournalLease) Check(ctx context.Context) error {
+	age := l.elapsed()
+	if age >= intakeLeaseSafe {
+		return ErrIntakeFenced
+	}
+	if age < intakeLeaseRefresh && age+l.journal.timeout < intakeLeaseSafe {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, min(l.journal.timeout, intakeLeaseSafe-age))
+	defer cancel()
+	err := l.update(ctx, "active")
+	if intakePrecondition(err) {
+		return ErrIntakeFenced
+	}
+	return err
+}
+
+func (l *IntakeJournalLease) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), l.journal.timeout)
+	defer cancel()
+	err := l.update(ctx, "released")
+	if intakePrecondition(err) {
+		return ErrIntakeFenced
+	}
+	return err
+}
+
+// Commit verifies the server checksum from the conditional PUT. On a
+// conflicting or ambiguous response, only identical stored bytes are a valid
+// receipt. Both operations share the original deadline.
+func (l *IntakeJournalLease) Commit(ctx context.Context, name string, frame []byte) error {
+	if int64(len(frame)) > MaxIntakeJournalBytes {
+		return fmt.Errorf("%w: journal group exceeds the object size limit", ErrIntakeJournalConflict)
+	}
+	ctx, cancel := context.WithTimeout(ctx, l.journal.timeout)
+	defer cancel()
+	if err := l.Check(ctx); err != nil {
+		return err
+	}
+	if _, err := l.journal.put(ctx, name, "", frame); err != nil {
+		out, readErr := l.journal.get(ctx, name)
+		if readErr != nil {
+			return errors.Join(err, readErr)
+		}
+		actual, readErr := readIntakeObject(out, MaxIntakeJournalBytes)
+		if readErr != nil {
+			return errors.Join(err, readErr)
+		}
+		if !bytes.Equal(actual, frame) {
+			return fmt.Errorf("%w: %s", ErrIntakeJournalConflict, name)
+		}
+	}
+	if l.elapsed() >= intakeLeaseSafe {
+		return ErrIntakeFenced
+	}
+	return ctx.Err()
+}
+
+func (l *IntakeJournalLease) Read(ctx context.Context, name string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, l.journal.timeout)
+	defer cancel()
+	if err := l.Check(ctx); err != nil {
+		return nil, err
+	}
+	out, err := l.journal.get(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return readIntakeObject(out, MaxIntakeJournalBytes)
+}
+
+// CheckTail distinguishes the end of the stream from a missing group before
+// other committed groups. Both keys use the same zero-padded sequence order.
+func (l *IntakeJournalLease) CheckTail(ctx context.Context, missing string) error {
+	ctx, cancel := context.WithTimeout(ctx, l.journal.timeout)
+	defer cancel()
+	if err := l.Check(ctx); err != nil {
+		return err
+	}
+	s := l.journal
+	out, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket: &s.bucket, Prefix: aws.String(s.base + "request-"),
+		StartAfter: aws.String(s.base + missing), MaxKeys: aws.Int32(1),
+	})
+	if err != nil {
+		return err
+	}
+	if len(out.Contents) != 0 || aws.ToBool(out.IsTruncated) {
+		return fmt.Errorf("missing Prometheus S3 journal group before end of stream: %s", missing)
+	}
+	return nil
+}
+
+func (s *IntakeJournal) get(ctx context.Context, name string) (*s3.GetObjectOutput, error) {
+	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: &s.bucket, Key: aws.String(s.base + name), ChecksumMode: types.ChecksumModeEnabled,
+	}, func(o *s3.Options) {
+		if name == "owner" {
+			o.APIOptions = append(o.APIOptions, awsmiddleware.AddRawResponseToMetadata)
+		}
+	})
+	var api smithy.APIError
+	if errors.As(err, &api) && api.ErrorCode() == "NoSuchKey" {
+		return nil, fs.ErrNotExist
+	}
+	return out, err
+}
+
+func (s *IntakeJournal) put(ctx context.Context, name, etag string, frame []byte) (string, error) {
+	digest := sha256.Sum256(frame)
+	checksum := base64.StdEncoding.EncodeToString(digest[:])
+	in := &s3.PutObjectInput{
+		Bucket: &s.bucket, Key: aws.String(s.base + name), Body: bytes.NewReader(frame),
+		ContentLength: aws.Int64(int64(len(frame))), ChecksumSHA256: &checksum,
+	}
+	if etag == "" {
+		in.IfNoneMatch = aws.String("*")
+	} else {
+		in.IfMatch = &etag
+	}
+	out, err := s.client.PutObject(ctx, in)
+	if err != nil {
+		return "", err
+	}
+	if aws.ToString(out.ChecksumSHA256) != checksum || aws.ToString(out.ETag) == "" {
+		return "", errors.New("S3 journal PUT lacks a matching SHA-256 receipt or ETag")
+	}
+	return *out.ETag, nil
+}
+
+func readIntakeObject(out *s3.GetObjectOutput, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(out.Body, limit+1))
+	if err = errors.Join(err, out.Body.Close()); err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256(body)
+	if len(body) == 0 || int64(len(body)) > limit ||
+		base64.StdEncoding.EncodeToString(digest[:]) != aws.ToString(out.ChecksumSHA256) {
+		return nil, errors.New("invalid Prometheus S3 journal object checksum or length")
+	}
+	return body, nil
+}
+
+func intakePrecondition(err error) bool {
+	var api smithy.APIError
+	return errors.As(err, &api) && (api.ErrorCode() == "PreconditionFailed" || api.ErrorCode() == "ConditionalRequestConflict")
+}

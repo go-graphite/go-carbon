@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/klauspost/compress/zstd"
 	"github.com/pierrec/lz4/v4"
 	"github.com/prometheus/otlptranslator"
@@ -184,7 +185,12 @@ func (rcv *Receiver) serveOTLP(w http.ResponseWriter, r *http.Request, settings 
 	if len(collector.batch) != 0 || !aux.Empty() {
 		rejected, err = sink.AppendPrometheusTyped(ctx, tenant, collector.batch, aux, collector.now)
 		if err != nil {
-			unavailable()
+			if errors.Is(err, prom.ErrWriteOwnerUnavailable) {
+				w.Header().Set("Retry-After", retryAfter(r.Header.Get("Retry-Attempt")))
+				writeOTLPError(w, contentType, http.StatusServiceUnavailable, codes.Internal, errors.New(writeOwnerUnavailable))
+			} else {
+				unavailable()
+			}
 			return
 		}
 	}

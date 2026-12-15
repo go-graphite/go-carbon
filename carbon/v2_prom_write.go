@@ -40,6 +40,11 @@ func validateV2PromWritable(cfg *Config) error {
 	if p == nil || !v.Enabled || v.Mode != "v2-only" || p.Listen == "" {
 		return errors.New("writable Prometheus requires v2.enabled, mode = v2-only and v2.prometheus.listen")
 	}
+	if journal := v.PromJournalS3.journalConfig(); journal != nil {
+		if err := journal.Validate(); err != nil {
+			return fmt.Errorf("v2.prom-journal-s3: %w", err)
+		}
+	}
 	if !filepath.IsAbs(v.Path) {
 		return errors.New("writable Prometheus v2.path must be absolute")
 	}
@@ -119,6 +124,7 @@ func (app *App) startV2PromWritable() error {
 	}
 	cfg.MaxExemplars = options.MaxExemplars
 	cfg.RetireJournal = options.RetireJournal
+	cfg.JournalS3 = v.PromJournalS3.journalConfig()
 	if options.ArchiveInterval != nil {
 		cfg.Archive = &v2daemon.PrometheusArchivePolicy{Interval: options.ArchiveInterval.Value(), MinAge: 2 * time.Hour}
 		if options.ArchiveMinAge != nil {

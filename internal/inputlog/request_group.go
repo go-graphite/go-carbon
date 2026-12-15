@@ -25,6 +25,12 @@ type RequestGroupWriter struct {
 // Write publishes one indivisible group. The caller serializes writes and
 // supplies a fresh path for the first sequence.
 func (w *RequestGroupWriter) Write(path string, first uint64, requests [][]byte) error {
+	return w.WriteBefore(path, first, requests, nil)
+}
+
+// WriteBefore invokes before on the complete borrowed frame before making the
+// segment visible locally. The callback must finish reading it before returning.
+func (w *RequestGroupWriter) WriteBefore(path string, first uint64, requests [][]byte, before func([]byte) error) error {
 	if len(requests) == 0 || len(requests) > MaxRequestGroup || first == 0 ||
 		uint64(len(requests)-1) > math.MaxUint64-first {
 		return errors.New("invalid request group size")
@@ -45,6 +51,11 @@ func (w *RequestGroupWriter) Write(path string, first uint64, requests [][]byte)
 		w.frame = frame[:0]
 	}
 	putRequestHeader(frame[:requestHeader], requestGroupMagic, first, frame[requestHeader:])
+	if before != nil {
+		if err := before(frame); err != nil {
+			return err
+		}
+	}
 	return publishRequestSegment(path, frame)
 }
 
@@ -77,6 +88,12 @@ func publishRequestSegment(path string, buffers ...[]byte) error {
 		return err
 	}
 	return syncDir(filepath.Dir(path))
+}
+
+// RestoreRequestSegment installs an already validated original frame while the
+// caller holds the journal's root lock.
+func RestoreRequestSegment(path string, frame []byte) error {
+	return publishRequestSegment(path, frame)
 }
 
 // ReadRequestSegment verifies a committed group and returns its ordered records.
