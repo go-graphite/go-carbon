@@ -91,20 +91,23 @@ func (p *PrometheusStore) openJournalArchive(ctx context.Context, cfg *prompart.
 		p.checkpointRemote = frontier.Checkpoint
 		return nil
 	}
-	return p.restoreJournalArchive(ctx, cfg.RequireExisting)
+	_, err = p.restoreJournalArchive(ctx, cfg.RequireExisting)
+	return err
 }
 
 // Reconcile S3's committed suffix before the local checkpoint and journal
 // replay runs. G56 can skip locally retired groups only after verifying its
 // checksum-bound marker against the checkpoint during normal recovery.
-func (p *PrometheusStore) restoreJournalArchive(ctx context.Context, requireExisting bool) error {
+// Return the end of the contiguous verified stream, including any groups
+// newer than the journal sequence in the owner record.
+func (p *PrometheusStore) restoreJournalArchive(ctx context.Context, requireExisting bool) (uint64, error) {
 	retired, err := p.readJournalRetirement()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	local, err := promRecoveryFiles(p.journal, "request", false)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for len(local) != 0 && local[0].sequence <= retired.through {
 		local = local[1:]
@@ -116,7 +119,7 @@ func (p *PrometheusStore) restoreJournalArchive(ctx context.Context, requireExis
 	if retired.through != 0 && p.checkpointPrefix == "" {
 		// Make sure a retired root still points at its original stream.
 		if _, err := p.journalLease.Read(ctx, promSequence("request", 1)); err != nil {
-			return fmt.Errorf("verify retired Prometheus S3 journal stream: %w", err)
+			return 0, fmt.Errorf("verify retired Prometheus S3 journal stream: %w", err)
 		}
 	}
 	for first := retired.through + 1; first != 0; {
@@ -124,39 +127,42 @@ func (p *PrometheusStore) restoreJournalArchive(ctx context.Context, requireExis
 		frame, err := p.journalLease.Read(ctx, name)
 		if errors.Is(err, fs.ErrNotExist) {
 			if first <= frontier || len(local) != 0 || first == 1 && requireExisting {
-				return fmt.Errorf("missing archived Prometheus journal group %s", name)
+				return 0, fmt.Errorf("missing archived Prometheus journal group %s", name)
 			}
-			return p.journalLease.CheckTail(ctx, name)
+			if err := p.journalLease.CheckTail(ctx, name); err != nil {
+				return 0, err
+			}
+			return first - 1, nil
 		}
 		if err != nil {
-			return fmt.Errorf("read archived Prometheus journal group %s: %w", name, err)
+			return 0, fmt.Errorf("read archived Prometheus journal group %s: %w", name, err)
 		}
 		records, err := inputlog.ParseRequestSegment(frame, first)
 		if err != nil {
-			return fmt.Errorf("verify archived Prometheus journal group %s: %w", name, err)
+			return 0, fmt.Errorf("verify archived Prometheus journal group %s: %w", name, err)
 		}
 		next := first + uint64(len(records))
 		if next <= first || first <= frontier && next-1 > frontier {
-			return fmt.Errorf("archived Prometheus journal group %s crosses the acknowledged frontier", name)
+			return 0, fmt.Errorf("archived Prometheus journal group %s crosses the recorded frontier", name)
 		}
 		if len(local) != 0 && local[0].sequence == first {
 			data, err := os.ReadFile(local[0].path)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			if !bytes.Equal(data, frame) {
-				return fmt.Errorf("local Prometheus journal differs from S3 at %s", name)
+				return 0, fmt.Errorf("local Prometheus journal differs from S3 at %s", name)
 			}
 			local = local[1:]
 		} else if err := inputlog.RestoreRequestSegment(filepath.Join(p.journal, name), frame); err != nil {
-			return err
+			return 0, err
 		}
 		if len(local) != 0 && local[0].sequence < next {
-			return fmt.Errorf("local Prometheus journal overlaps archived group %s", name)
+			return 0, fmt.Errorf("local Prometheus journal overlaps archived group %s", name)
 		}
 		first = next
 	}
-	return errors.New("Prometheus S3 journal sequence exhausted")
+	return 0, errors.New("Prometheus S3 journal sequence exhausted")
 }
 
 var errPromJournalRetry = errors.New("Prometheus S3 journal receipt unavailable")

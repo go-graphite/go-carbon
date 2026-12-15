@@ -94,9 +94,9 @@ func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target u
 }
 
 // The journal lease pins the latest complete link. Walk its authenticated
-// chain backward, then restore the canonical seals in order. Any committed
-// seal beyond the checkpoint is a replay boundary, not a second sample source.
-func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context) error {
+// chain backward, then verify the journal suffix before restoring seals.
+// A seal beyond the checkpoint is a replay boundary, not a second sample source.
+func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireExisting bool) error {
 	outbox := p.blockPublication
 	frontier := p.journalLease.CheckpointFrontier()
 	for last, digest := frontier.Checkpoint, frontier.Digest; last != 0; {
@@ -116,6 +116,15 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context) error {
 		}
 		last, digest = link.first-1, link.prior
 	}
+	if frontier.Checkpoint != 0 {
+		if err := p.markJournalRetired(promJournalRetirement{through: frontier.Checkpoint, digest: frontier.Digest}); err != nil {
+			return err
+		}
+	}
+	journal, err := p.restoreJournalArchive(ctx, requireExisting)
+	if err != nil {
+		return err
+	}
 	seals, err := outbox.publisher.ListIntakeSeals(ctx, p.id)
 	if err != nil {
 		return err
@@ -123,8 +132,8 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context) error {
 	var through uint64
 	var foundCheckpoint = frontier.Checkpoint == 0
 	for _, last := range seals {
-		if last > frontier.Journal {
-			return fmt.Errorf("S3 seal %d is ahead of acknowledged Prometheus journal %d", last, frontier.Journal)
+		if last > journal {
+			return fmt.Errorf("S3 seal %d is ahead of verified Prometheus journal %d", last, journal)
 		}
 		if err := p.journalLease.Check(ctx); err != nil {
 			return err
@@ -140,10 +149,7 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context) error {
 		return fmt.Errorf("missing S3 seal at Prometheus intake checkpoint frontier %d", frontier.Checkpoint)
 	}
 	outbox.through.Store(through)
-	if frontier.Checkpoint == 0 {
-		return nil
-	}
-	return p.markJournalRetired(promJournalRetirement{through: frontier.Checkpoint, digest: frontier.Digest})
+	return nil
 }
 
 func (p *PrometheusStore) installIntakeCheckpoint(last uint64, raw []byte) error {

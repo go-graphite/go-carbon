@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -252,5 +253,123 @@ func TestPrometheusS3CheckpointRetainsLateChunkAcrossJournalTail(t *testing.T) {
 	p = openJournalTestStore(t, cfg)
 	if got := check(p); !bytes.Equal(got, want) {
 		t.Fatal("recovered late chunk payload differs")
+	}
+}
+
+func TestPrometheusS3CheckpointRecoversUnrecordedGroups(t *testing.T) {
+	const ownerKey = "prom-journal-v1/stream/owner"
+	for _, tc := range []struct {
+		name      string
+		keepSeal  bool
+		dropGroup bool
+	}{
+		{name: "journal-only"},
+		{name: "published-seal", keepSeal: true},
+		{name: "interior-gap", dropGroup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects, cfg := checkpointStoreTest(t)
+			cfg.RetireJournal = true
+			p := openJournalTestStore(t, cfg)
+			const stale = 0x7ff0000000000002
+			if err := appendJournalTestPoint(t, p, 1, stale); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if files, err := os.ReadDir(p.journal); err != nil || len(files) != 0 {
+				t.Fatalf("checkpoint did not retire the local group: %v, %v", files, err)
+			}
+
+			p = openJournalTestStore(t, cfg)
+			objects.mu.Lock()
+			claimed := objects.objects[ownerKey]
+			objects.mu.Unlock()
+
+			// Leave exactly the durable objects a crashed process could
+			// leave. Block every owner rewrite, including cleanup's release.
+			setCheckpointTestHook(objects, func(w http.ResponseWriter, r *http.Request, _ []byte, persist func()) {
+				if strings.HasSuffix(r.URL.Path, "/owner") ||
+					!tc.keepSeal && strings.Contains(r.URL.Path, "/committed-seals/") {
+					journalObjectError(w, 403, "AccessDenied")
+					return
+				}
+				persist()
+			})
+			want := []uint64{stale, 1 << 63, 0x7ff800000000003a, 4, 5, 6, 7, 8}
+			for i, bits := range want[1:] {
+				if err := appendJournalTestPoint(t, p, int64(i+2), bits); err != nil {
+					t.Fatalf("group %d needed an owner rewrite: %v", i+2, err)
+				}
+			}
+			if err := p.Close(); err == nil {
+				t.Fatal("expected blocked owner rewrite")
+			}
+			setCheckpointTestHook(objects, nil)
+
+			objects.mu.Lock()
+			persisted := objects.objects[ownerKey]
+			persisted.modified = time.Now().Add(-time.Minute)
+			objects.objects[ownerKey] = persisted
+			objects.gets = nil
+			if tc.dropGroup {
+				delete(objects.objects, "prom-journal-v1/stream/"+promSequence("request", 4))
+			}
+			objects.mu.Unlock()
+			if !bytes.Equal(claimed.data, persisted.data) {
+				t.Fatal("ACK path advanced the owner record")
+			}
+
+			cfg.Path = t.TempDir()
+			cfg.JournalS3.RequireExisting = true
+			if tc.dropGroup {
+				replacement, err := OpenPrometheusStore(t.Context(), cfg)
+				if replacement != nil {
+					_ = replacement.Close()
+				}
+				if err == nil || !strings.Contains(err.Error(), "before end of stream") {
+					t.Fatalf("restore accepted an interior gap beyond the recorded frontier: %v", err)
+				}
+				return
+			}
+			replacement := openJournalTestStore(t, cfg)
+			journalTestSamples(t, replacement, want...)
+			if replacement.id != p.id {
+				t.Fatal("restore changed the owner incarnation")
+			}
+			objects.mu.Lock()
+			skippedPrefix := !slices.Contains(objects.gets, "prom-journal-v1/stream/"+promSequence("request", 1))
+			objects.mu.Unlock()
+			if !skippedPrefix {
+				t.Fatal("restore fetched a checkpointed journal group")
+			}
+			if err := appendJournalTestPoint(t, replacement, 9, 9); err != nil {
+				t.Fatal(err)
+			}
+			if err := replacement.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cfg.Path = t.TempDir()
+			journalTestSamples(t, openJournalTestStore(t, cfg), append(want, 9)...)
+		})
+	}
+}
+
+func TestPrometheusS3CheckpointRejectsGroupCollision(t *testing.T) {
+	objects, cfg := checkpointStoreTest(t)
+	p := openJournalTestStore(t, cfg)
+	frame := []byte("different journal group")
+	sum := sha256.Sum256(frame)
+	key := "prom-journal-v1/stream/" + promSequence("request", 1)
+	objects.mu.Lock()
+	objects.objects[key] = journalObject{data: frame, checksum: base64.StdEncoding.EncodeToString(sum[:])}
+	objects.mu.Unlock()
+	if err := appendJournalTestPoint(t, p, 1, 0); !errors.Is(err, prompart.ErrIntakeJournalConflict) {
+		t.Fatalf("different group at the same sequence: %v", err)
+	}
+	journalTestSamples(t, p)
+	if frontier := p.journalLease.CheckpointFrontier(); frontier.Journal != 0 {
+		t.Fatalf("conflicting group advanced frontier: %+v", frontier)
 	}
 }

@@ -273,11 +273,10 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	}
 	if p.checkpointPrefix != "" {
 		if bootstrap {
-			if err := p.restoreIntakeCheckpoint(ctx); err != nil {
+			if err := p.restoreIntakeCheckpoint(ctx, cfg.JournalS3.RequireExisting); err != nil {
 				return nil, fmt.Errorf("restore Prometheus S3 intake checkpoint: %w", err)
 			}
-		}
-		if err := p.restoreJournalArchive(ctx, cfg.JournalS3.RequireExisting); err != nil {
+		} else if _, err := p.restoreJournalArchive(ctx, cfg.JournalS3.RequireExisting); err != nil {
 			return nil, err
 		}
 	}
@@ -285,10 +284,6 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		return nil, err
 	}
 	if p.checkpointPrefix != "" {
-		frontier := p.journalLease.CheckpointFrontier().Journal
-		if p.sequence < frontier {
-			return nil, fmt.Errorf("recovered Prometheus sequence %d is behind acknowledged S3 journal frontier %d", p.sequence, frontier)
-		}
 		if err := p.journalLease.RecoverJournalFrontier(ctx, p.sequence); err != nil {
 			return nil, err
 		}

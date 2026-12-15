@@ -208,6 +208,10 @@ func (l *IntakeJournalLease) check(ctx context.Context) error {
 }
 
 func (l *IntakeJournalLease) Close() error {
+	if l.checkpoint != nil {
+		l.checkpoint.mu.Lock()
+		defer l.checkpoint.mu.Unlock()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), l.journal.timeout)
 	defer cancel()
 	err := l.update(ctx, "released")

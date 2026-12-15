@@ -15,8 +15,9 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-// IntakeCheckpointFrontier is persisted in the journal's conditional owner
-// record. A missing final journal group is therefore distinguishable from EOF.
+// IntakeCheckpointFrontier tracks the journal tail and the published
+// checkpoint chain. The owner record snapshots the journal tail when it is
+// renewed, checkpointed or released.
 type IntakeCheckpointFrontier struct {
 	Owner      v2part.PartID
 	Journal    uint64
@@ -97,9 +98,8 @@ func (l *IntakeJournalLease) CheckpointFrontier() IntakeCheckpointFrontier {
 	return l.checkpoint.IntakeCheckpointFrontier
 }
 
-// CommitCheckpointGroup has the ordinary immutable journal receipt plus a
-// fenced remote high-water mark. A crash between them leaves a replayable
-// unacknowledged group. An ACK is possible only after both writes.
+// CommitCheckpointGroup obtains the immutable journal receipt within the
+// owner proof window. The next owner update records the verified tail.
 func (l *IntakeJournalLease) CommitCheckpointGroup(ctx context.Context, name string, first, last uint64, frame []byte) error {
 	c := l.checkpoint
 	c.mu.Lock()
@@ -110,24 +110,23 @@ func (l *IntakeJournalLease) CommitCheckpointGroup(ctx context.Context, name str
 	if err := l.commit(ctx, name, frame); err != nil {
 		return err
 	}
-	return l.advanceJournal(ctx, last)
+	c.Journal = last
+	return nil
 }
 
-// RecoverJournalFrontier adopts a fully verified group that made it to S3
-// before its owner could record the frontier or acknowledge the client.
+// RecoverJournalFrontier adopts the contiguous tail after archive verification
+// and replay. The next owner update records it alongside any new groups.
 func (l *IntakeJournalLease) RecoverJournalFrontier(ctx context.Context, last uint64) error {
 	l.checkpoint.mu.Lock()
 	defer l.checkpoint.mu.Unlock()
-	if last <= l.checkpoint.Journal {
-		return nil
+	if last < l.checkpoint.Journal {
+		return fmt.Errorf("recovered Prometheus sequence %d is behind recorded S3 journal frontier %d", last, l.checkpoint.Journal)
 	}
-	return l.advanceJournal(ctx, last)
-}
-
-func (l *IntakeJournalLease) advanceJournal(ctx context.Context, last uint64) error {
-	return l.advanceCheckpointOwner(ctx, func(c *intakeCheckpointLease) {
-		c.Journal = last
-	})
+	if err := l.check(ctx); err != nil {
+		return err
+	}
+	l.checkpoint.Journal = last
+	return nil
 }
 
 func (l *IntakeJournalLease) CommitCheckpoint(ctx context.Context, first, last uint64, prior, digest v2part.Digest) error {
