@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prom/rulergen"
 	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/golang/snappy"
 )
@@ -43,28 +44,37 @@ func (f typedSinkFunc) AppendPrometheusTyped(ctx context.Context, tenant string,
 	return f(ctx, tenant, rows, aux, now)
 }
 
+// RulerGenerationOptions supplies bearer credentials dedicated to the ruler
+// for each tenant. Presence of this table enables generation admission.
+type RulerGenerationOptions struct {
+	TokenFiles map[string]string `toml:"token-files"`
+}
+
 type Options struct {
-	OTLP           *OTLPOptions           `toml:"otlp,omitempty"`
-	Listen         string                 `toml:"listen"`
-	TenantHeader   string                 `toml:"tenant-header,omitempty"`
-	TokenFiles     map[string]string      `toml:"token-files,omitempty"`
-	MaxLabels      uint32                 `toml:"max-label-names-per-series,omitempty"`
-	MaxExemplars   int                    `toml:"max-global-exemplars-per-user,omitempty"`
-	Limits         *prom.WriteLimitPolicy `toml:"-"`
-	MaxMessageSize uint32                 `toml:"max-message-size,omitempty"`
+	RulerGenerations *RulerGenerationOptions `toml:"ruler-generations,omitempty"`
+	OTLP             *OTLPOptions            `toml:"otlp,omitempty"`
+	Listen           string                  `toml:"listen"`
+	TenantHeader     string                  `toml:"tenant-header,omitempty"`
+	TokenFiles       map[string]string       `toml:"token-files,omitempty"`
+	MaxLabels        uint32                  `toml:"max-label-names-per-series,omitempty"`
+	MaxExemplars     int                     `toml:"max-global-exemplars-per-user,omitempty"`
+	Limits           *prom.WriteLimitPolicy  `toml:"-"`
+	MaxMessageSize   uint32                  `toml:"max-message-size,omitempty"`
 }
 
 type Receiver struct {
-	sink      Sink
-	now       func() time.Time
-	header    string
-	tokens    map[string][sha256.Size]byte
-	maxSize   int64
-	maxLabels int
-	limits    *prom.WriteLimitPolicy
-	exemplars bool
-	buffers   chan *writeBuffer
-	requests  chan struct{}
+	sink        Sink
+	rulerSink   rulerGenerationSink
+	rulerTokens map[string][sha256.Size]byte
+	now         func() time.Time
+	header      string
+	tokens      map[string][sha256.Size]byte
+	maxSize     int64
+	maxLabels   int
+	limits      *prom.WriteLimitPolicy
+	exemplars   bool
+	buffers     chan *writeBuffer
+	requests    chan struct{}
 
 	listener net.Listener
 	server   *http.Server
@@ -93,24 +103,34 @@ func New(options Options, sink Sink) (*Receiver, error) {
 			return nil, errors.New("invalid Prometheus tenant header")
 		}
 	}
-	tokens := make(map[string][sha256.Size]byte, len(options.TokenFiles))
-	for tenant, path := range options.TokenFiles {
-		if err := validateTenant(tenant); err != nil {
+	tokens, err := loadWriteTokens(options.TokenFiles)
+	if err != nil {
+		return nil, err
+	}
+	var rulerTokens map[string][sha256.Size]byte
+	var rulerSink rulerGenerationSink
+	if cfg := options.RulerGenerations; cfg != nil {
+		if len(cfg.TokenFiles) == 0 {
+			return nil, errors.New("ruler generations require dedicated bearer token files")
+		}
+		var ok bool
+		rulerSink, ok = sink.(rulerGenerationSink)
+		if !ok {
+			return nil, errors.New("ruler generations require a generation-aware durable sink")
+		}
+		rulerTokens, err = loadWriteTokens(cfg.TokenFiles)
+		if err != nil {
 			return nil, err
 		}
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, fmt.Errorf("open Prometheus bearer token for tenant %q: %w", tenant, err)
+		ordinary := make(map[[sha256.Size]byte]bool, len(tokens))
+		for _, token := range tokens {
+			ordinary[token] = true
 		}
-		data, err := io.ReadAll(io.LimitReader(f, 4097))
-		if err = errors.Join(err, f.Close()); err != nil {
-			return nil, fmt.Errorf("read Prometheus bearer token for tenant %q: %w", tenant, err)
+		for _, token := range rulerTokens {
+			if ordinary[token] {
+				return nil, errors.New("ruler and ordinary write bearer tokens must be distinct")
+			}
 		}
-		token := strings.TrimSpace(string(data))
-		if len(data) > 4096 || token == "" || strings.ContainsAny(token, " \t\r\n") {
-			return nil, fmt.Errorf("invalid Prometheus bearer token for tenant %q", tenant)
-		}
-		tokens[tenant] = sha256.Sum256([]byte(token))
 	}
 
 	var otlp *otlpSettings
@@ -149,6 +169,7 @@ func New(options Options, sink Sink) (*Receiver, error) {
 		sink: sink, now: time.Now, header: header, tokens: tokens, maxSize: maxSize, maxLabels: maxLabels, limits: options.Limits, exemplars: options.MaxExemplars > 0,
 		buffers: make(chan *writeBuffer, 8), requests: make(chan struct{}, 32),
 		listener: listener, done: make(chan struct{}),
+		rulerSink: rulerSink, rulerTokens: rulerTokens,
 	}
 	mux := http.NewServeMux()
 	mux.Handle("POST /api/v1/push", rcv)
@@ -168,6 +189,29 @@ func New(options Options, sink Sink) (*Receiver, error) {
 		_ = rcv.server.Serve(listener)
 	}()
 	return rcv, nil
+}
+
+func loadWriteTokens(files map[string]string) (map[string][sha256.Size]byte, error) {
+	tokens := make(map[string][sha256.Size]byte, len(files))
+	for tenant, path := range files {
+		if err := validateTenant(tenant); err != nil {
+			return nil, err
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, fmt.Errorf("open Prometheus bearer token for tenant %q: %w", tenant, err)
+		}
+		data, err := io.ReadAll(io.LimitReader(f, 4097))
+		if err = errors.Join(err, f.Close()); err != nil {
+			return nil, fmt.Errorf("read Prometheus bearer token for tenant %q: %w", tenant, err)
+		}
+		token := strings.TrimSpace(string(data))
+		if len(data) > 4096 || token == "" || strings.ContainsAny(token, " \t\r\n") {
+			return nil, fmt.Errorf("invalid Prometheus bearer token for tenant %q", tenant)
+		}
+		tokens[tenant] = sha256.Sum256([]byte(token))
+	}
+	return tokens, nil
 }
 
 func (rcv *Receiver) Addr() net.Addr { return rcv.listener.Addr() }
@@ -197,7 +241,15 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	if len(rcv.tokens) != 0 && !rcv.authorized(tenant, r.Header.Values("Authorization")) {
+	var stamp *rulergen.Stamp
+	if rcv.rulerSink != nil {
+		var ok bool
+		stamp, ok = rcv.rulerStamp(w, r, tenant)
+		if !ok {
+			return
+		}
+	}
+	if stamp == nil && rcv.requiresWriteToken(tenant) && !rcv.authorized(tenant, r.Header.Values("Authorization")) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		http.Error(w, "invalid bearer token", http.StatusUnauthorized)
 		return
@@ -207,6 +259,10 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var versionErr error
 	if rich {
 		rw2, versionErr = writeVersion(r.Header.Get("Content-Type"))
+		if stamp != nil && (rw2 || versionErr != nil) {
+			http.Error(w, "ruler generations require remote-write 1.0", http.StatusUnsupportedMediaType)
+			return
+		}
 		if versionErr != nil {
 			// Mimir 3.0.1 writes a 400, then continues with the RW1 decoder.
 			http.Error(w, versionErr.Error(), http.StatusBadRequest)
@@ -276,6 +332,10 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	collector := newWriteCollector(tenant, rcv.now(), rcv.maxLabels, false, rcv.limits.Snapshot().ForTenant(tenant))
+	if stamp != nil {
+		rcv.writeRuler(w, r, *stamp, buffer.raw, collector)
+		return
+	}
 	if rw2 {
 		var aux publicprom.AuxiliaryBatch
 		counts, err := decodeWriteV2(buffer.raw, &collector, &aux, rcv.exemplars)
@@ -376,6 +436,11 @@ func writeResult(w http.ResponseWriter, r *http.Request, invalid, rejected, err 
 }
 
 func (rcv *Receiver) authorized(tenant string, values []string) bool {
+	expected, ok := rcv.tokens[tenant]
+	return matchWriteToken(expected, values) && ok
+}
+
+func matchWriteToken(expected [sha256.Size]byte, values []string) bool {
 	if len(values) != 1 {
 		return false
 	}
@@ -383,9 +448,8 @@ func (rcv *Receiver) authorized(tenant string, values []string) bool {
 	if !strings.EqualFold(scheme, "Bearer") || token == "" {
 		return false
 	}
-	expected, ok := rcv.tokens[tenant]
 	actual := sha256.Sum256([]byte(token))
-	return subtle.ConstantTimeCompare(expected[:], actual[:]) == 1 && ok
+	return subtle.ConstantTimeCompare(expected[:], actual[:]) == 1
 }
 
 func retryAfter(attempt string) string {

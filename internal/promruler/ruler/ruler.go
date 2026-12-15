@@ -31,6 +31,8 @@ type Options struct {
 	Store                 rulestore.Store
 	Tenant                string
 	QueryURL, WriteURL    string
+	WriteBearerTokenFile  string
+	WriteRulerGenerations bool
 	ReadURL               string
 	ForGracePeriod        time.Duration
 	ForOutageTolerance    time.Duration
@@ -60,6 +62,7 @@ type Evaluator struct {
 	state     *rulestate.Reader
 	notify    *rulenotify.Tenant
 	ownership *ownershipMetrics
+	writer    *remoteSink
 
 	reload sync.Mutex   // guards the group loader and serializes refreshes
 	mu     sync.RWMutex // guards publication and runtime API reads
@@ -78,7 +81,8 @@ type worker struct {
 	aligned   bool
 	retired   bool
 	lease     rulelease.Token
-	warmups   int // owned by the worker goroutine
+	activated bool // owned by the worker goroutine
+	warmups   int  // owned by the worker goroutine
 	cancel    context.CancelFunc
 	done      chan struct{}
 }
@@ -86,6 +90,9 @@ type worker struct {
 func New(ctx context.Context, opts Options) (*Evaluator, error) {
 	if opts.Ownership != nil && opts.Notification != nil {
 		return nil, errors.New("local rule ownership requires shadow writeback and disabled notifications")
+	}
+	if opts.WriteRulerGenerations && (opts.Ownership == nil || opts.WriteBearerTokenFile == "") {
+		return nil, errors.New("ruler generation writeback requires group ownership and a dedicated write bearer token file")
 	}
 	if opts.Tenant == "" {
 		return nil, errors.New("tenant must be nonempty")
@@ -129,7 +136,7 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 	}
 	sink, err := newRemoteSink(write, opts.Tenant, opts.Timeout, writeBatchLimits{
 		samples: opts.WriteBatchSamples, bytes: opts.WriteBatchBytes,
-	})
+	}, opts.WriteBearerTokenFile, opts.WriteRulerGenerations)
 	if err != nil {
 		return nil, fmt.Errorf("configure rule writeback: %w", err)
 	}
@@ -150,6 +157,7 @@ func New(ctx context.Context, opts Options) (*Evaluator, error) {
 		loader: groupLoader{parser: parser.NewParser(parser.Options{})},
 		now:    time.Now,
 		state:  state,
+		writer: sink,
 	}
 	if opts.Ownership != nil {
 		e.ownership = newOwnershipMetrics()
@@ -413,6 +421,11 @@ func (e *Evaluator) evaluateTick(ctx context.Context, w *worker, tick time.Time)
 	}
 	if w.lease.Valid() {
 		err := e.opts.Ownership.Run(ctx, w.lease, tick, func(owned context.Context) {
+			owned, err := e.rulerWriteContext(owned, w, tick)
+			if err != nil {
+				e.opts.Logger.Warn("activate ruler generation", "group", w.lease.Key, "err", err)
+				return
+			}
 			e.evaluate(owned, w, tick)
 		})
 		e.observeSlot(ctx, w, err)

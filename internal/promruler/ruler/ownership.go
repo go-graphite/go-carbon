@@ -181,6 +181,11 @@ func (e *Evaluator) evaluateRetirement(ctx context.Context, w *worker, deleted t
 		return
 	}
 	err = e.opts.Ownership.Retire(ctx, w.lease, func(owned context.Context) {
+		owned, err := e.rulerWriteContext(owned, w, deleted)
+		if err != nil {
+			e.opts.Logger.Warn("activate ruler generation for retirement", "group", w.lease.Key, "err", err)
+			return
+		}
 		rules.DefaultEvalIterationFunc(owned, w.group, deleted)
 	})
 	if err != nil && ctx.Err() == nil {

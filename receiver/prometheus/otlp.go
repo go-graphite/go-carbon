@@ -127,7 +127,7 @@ func (rcv *Receiver) serveOTLP(w http.ResponseWriter, r *http.Request, settings 
 		http.Error(w, err.Error(), status)
 		return
 	}
-	if len(rcv.tokens) != 0 && !rcv.authorized(tenant, r.Header.Values("Authorization")) {
+	if rcv.requiresWriteToken(tenant) && !rcv.authorized(tenant, r.Header.Values("Authorization")) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		http.Error(w, "invalid bearer token", http.StatusUnauthorized)
 		return

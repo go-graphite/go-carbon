@@ -42,6 +42,8 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	flags.StringVar(&opts.QueryURL, "query-url", "", "full Prometheus instant-query URL, for example https://reader.example/api/v1/query")
 	flags.StringVar(&opts.QueryResultFormat, "query-result-format", "json", "instant-query result format: json or protobuf (requires a capability probe)")
 	flags.StringVar(&opts.WriteURL, "write-url", "", "full Prometheus remote-write URL, for example https://writer.example/api/v1/push")
+	flags.StringVar(&opts.WriteBearerTokenFile, "write-bearer-token-file", "", "bearer token file for the write endpoint")
+	flags.BoolVar(&opts.WriteRulerGenerations, "write-ruler-generations", false, "stamp writeback for an owner configured with ruler generation admission")
 	flags.StringVar(&opts.ReadURL, "read-url", "", "full Prometheus remote-read URL for the owner's ALERTS_FOR_STATE samples")
 	flags.DurationVar(&opts.ForOutageTolerance, "for-outage-tolerance", rulestate.DefaultOutageTolerance, "maximum outage lookback for alert state recovery")
 	flags.DurationVar(&opts.ForGracePeriod, "for-grace-period", rulestate.DefaultGracePeriod, "minimum pending time after recovery and minimum for duration eligible for recovery")

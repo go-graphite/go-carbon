@@ -393,7 +393,7 @@ func appendPromCheckpointAuxiliary(dst []byte, req promRequest) []byte {
 
 func (p *PrometheusStore) restoreCheckpointAuxiliary(ctx context.Context, data []byte) error {
 	in := &promCheckpointInput{raw: data}
-	var replay promJournalReplay
+	replay := promJournalReplay{ruler: p.restoreRulerReceipt}
 	for len(in.raw) != 0 {
 		if err := ctx.Err(); err != nil {
 			return err

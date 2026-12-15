@@ -56,6 +56,9 @@ func validateV2PromWritable(cfg *Config) error {
 	if err := p.BlockUpload.validate(); err != nil {
 		return err
 	}
+	if p.RulerGenerations != nil && len(p.RulerGenerations.TokenFiles) == 0 {
+		return errors.New("v2.prometheus.ruler-generations requires dedicated bearer token files")
+	}
 	if err := p.Limits.Validate(); err != nil {
 		return err
 	}
@@ -128,6 +131,7 @@ func (app *App) startV2PromWritable() error {
 	}
 	cfg.MaxExemplars = options.MaxExemplars
 	cfg.RetireJournal = options.RetireJournal
+	cfg.RulerGenerations = options.RulerGenerations != nil
 	cfg.JournalS3 = v.PromJournalS3.journalConfig()
 	if options.ArchiveInterval != nil {
 		cfg.Archive = &v2daemon.PrometheusArchivePolicy{Interval: options.ArchiveInterval.Value(), MinAge: 2 * time.Hour}

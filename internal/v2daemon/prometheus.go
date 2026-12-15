@@ -36,6 +36,8 @@ type PrometheusConfig struct {
 	MaxExemplars     int
 	Archive          *PrometheusArchivePolicy
 	JournalS3        *prompart.IntakeJournalConfig
+	RulerGenerations bool
+	rulerNow         func() time.Time
 	RetireJournal    bool
 	Cutover          map[string]int64 // Lower inclusive write bound for mounted tenants.
 	Limits           *prom.WriteLimitPolicy
@@ -54,6 +56,7 @@ type promRequest struct {
 	rule     bool
 	otlp     bool
 	head     []byte
+	ruler    *promRulerReceipt
 }
 
 type promWrite struct {
@@ -96,6 +99,10 @@ type PrometheusStore struct {
 	done           chan struct{}
 	closed         sync.Once
 	err            error
+
+	rulerEnabled     bool
+	rulerNow         func() time.Time
+	rulerGenerations map[promRulerGroup]*promRulerGeneration
 
 	sequence, sealed uint64
 	latest           promLatest
@@ -157,6 +164,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		root: lock, journal: filepath.Join(cfg.Path, "prometheus", "input-log"), parts: filepath.Join(cfg.Path, "prometheus", "parts"),
 		checkpoints:   filepath.Join(cfg.Path, "prometheus", "checkpoints"),
 		retireJournal: cfg.RetireJournal, checkpointStage: cfg.checkpointStage,
+		rulerEnabled: cfg.RulerGenerations, rulerNow: cfg.rulerNow,
 		archive:   promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
 		retention: promRetention{stage: cfg.retentionStage},
 		cutover:   maps.Clone(cfg.Cutover),
@@ -473,7 +481,11 @@ func (p *PrometheusStore) run() {
 					break drain
 				}
 			}
-			p.commit(writes[:n])
+			if p.rulerEnabled {
+				p.commitWithRulerGenerations(writes[:n])
+			} else {
+				p.commit(writes[:n])
+			}
 			if p.rows >= p.maxRows || p.bytes >= promPendingBytes {
 				p.startSeal()
 			}
@@ -489,6 +501,7 @@ type promJournalCommit struct {
 	auxRequests [inputlog.MaxRequestGroup]promRequest
 	hasAux      bool
 	auxiliary   []byte
+	ruler       *promRulerReceipt
 	ingestion   [inputlog.MaxRequestGroup]promJournalIngestion
 }
 
@@ -526,35 +539,66 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 		accepted := promAcceptedPoints{points: make(map[string][]points.Point)}
 		var metadata promMetadataAdmission
 		for i, w := range writes {
-			limits := p.writeLimits(w.tenant)
-			var census *promSeriesLimitIndex
-			if limits != nil {
-				if !w.otlp && limits.RateLimited() {
-					if err := p.admitPromWrite(w.promRequest, *limits); err != nil {
-						rejected[i] = err
-						continue
+			if w.ruler != nil {
+				done, reject := p.checkRulerReceipt(w.ruler)
+				if done {
+					rejected[i] = reject
+					continue
+				}
+			}
+			req := w.promRequest
+			var reject error
+			if req.ruler == nil || (!req.ruler.replay && len(req.batch) != 0) {
+				limits := p.writeLimits(req.tenant)
+				var census *promSeriesLimitIndex
+				if limits != nil {
+					if !w.otlp && limits.RateLimited() {
+						if err := p.admitPromWrite(req, *limits); err != nil {
+							rejected[i] = err
+							continue
+						}
+					}
+					if limits.SeriesLimited() {
+						census = p.seriesLimitIndex(req.tenant)
 					}
 				}
-				if limits.SeriesLimited() {
-					census = p.seriesLimitIndex(w.tenant)
+				var err error
+				req, reject, err = p.admitPrometheus(req, &accepted, limits, census)
+				rejected[i], p.err = reject, err
+				if err != nil {
+					break
 				}
-			}
-			req, reject, err := p.admitPrometheus(w.promRequest, &accepted, limits, census)
-			rejected[i], p.err = reject, err
-			if err != nil {
-				break
-			}
-			if len(req.aux.Metadata) != 0 && limits != nil && !req.otlp && (limits.MaxMetadataPerUser > 0 || limits.MaxMetadataPerMetric > 0) {
-				req.aux.Metadata = metadata.admit(p.aux.tenants[req.tenant], req.tenant, req.aux.Metadata, req.arrival, *limits)
+				if len(req.aux.Metadata) != 0 && limits != nil && !req.otlp && (limits.MaxMetadataPerUser > 0 || limits.MaxMetadataPerMetric > 0) {
+					req.aux.Metadata = metadata.admit(p.aux.tenants[req.tenant], req.tenant, req.aux.Metadata, req.arrival, *limits)
+				}
+			} else if req.ruler.replay {
+				req.batch = nil
+				reject = req.ruler.result.rejection()
+				rejected[i] = reject
 			}
 			group.ingestion[i] = promJournalIngestion{req.tenant, req.ingested, req.rule}
 			if len(req.aux.Series) != 0 {
 				req.aux.Series, rejected[i] = p.admitExemplarSeries(req.tenant, req.aux.Series, rejected[i])
 			}
-			if len(req.batch) == 0 && req.aux.Empty() && len(req.head) == 0 {
+			if req.ruler != nil {
+				if !req.ruler.replay && req.ruler.invalid != nil {
+					var ingester *promIngesterError
+					if !errors.As(reject, &ingester) {
+						reject = req.ruler.invalid
+						rejected[i] = reject
+					}
+				}
+				if reject != nil {
+					req.ruler.result.rejected = reject.Error()
+				}
+				req.ruler.invalid = nil
+				group.ruler = req.ruler
+				group.hasAux = true
+			}
+			if len(req.batch) == 0 && req.aux.Empty() && len(req.head) == 0 && req.ruler == nil {
 				continue
 			}
-			if p.retireJournal && (!req.aux.Empty() || len(req.head) != 0) {
+			if p.retireJournal && (!req.aux.Empty() || len(req.head) != 0 || req.ruler != nil) {
 				group.auxiliary = appendPromCheckpointAuxiliary(group.auxiliary, req)
 			}
 			if len(req.head) != 0 {
@@ -613,6 +657,12 @@ func (p *PrometheusStore) finishPromJournal(group *promJournalCommit, rejected *
 		p.err = p.publishHead(group.batches)
 		if p.err != nil {
 			return p.err
+		}
+		if group.ruler != nil {
+			p.err = p.restoreRulerReceipt(group.ruler.tenant, group.ruler)
+			if p.err != nil {
+				return p.err
+			}
 		}
 		if group.hasAux {
 			p.auxMu.Lock()

@@ -209,21 +209,35 @@ type writeBatchLimits struct {
 }
 
 type remoteSink struct {
+	stamp   bool
 	client  remote.WriteClient
 	limits  writeBatchLimits
 	timeout time.Duration
 }
 
-func newRemoteSink(endpoint *url.URL, tenant string, timeout time.Duration, limits writeBatchLimits) (*remoteSink, error) {
+func newRemoteSink(endpoint *url.URL, tenant string, timeout time.Duration, limits writeBatchLimits, tokenFile string, stamp bool) (*remoteSink, error) {
 	httpConfig := commonconfig.DefaultHTTPClientConfig
 	httpConfig.FollowRedirects = false
+	if tokenFile != "" {
+		httpConfig.Authorization = &commonconfig.Authorization{Type: "Bearer", CredentialsFile: tokenFile}
+	}
 	client, err := remote.NewWriteClient("ruler", &remote.ClientConfig{
 		URL:              &commonconfig.URL{URL: endpoint},
 		Timeout:          model.Duration(timeout),
 		HTTPClientConfig: httpConfig,
 		Headers:          map[string]string{rulesapi.TenantHeader: tenant},
 	})
-	return &remoteSink{client: client, limits: limits, timeout: timeout}, err
+	if err != nil {
+		return nil, err
+	}
+	if stamp {
+		client, ok := client.(*remote.Client)
+		if !ok {
+			return nil, errors.New("remote-write client cannot attach ruler generation stamps")
+		}
+		client.Client.Transport = rulerWriteTransport{client.Client.Transport}
+	}
+	return &remoteSink{client: client, limits: limits, timeout: timeout, stamp: stamp}, nil
 }
 
 func (s *remoteSink) Appender(ctx context.Context) storage.Appender {
@@ -324,7 +338,15 @@ func (a *writeAppender) Commit() error {
 	// Each rule waits for all its batches. A later rule can read the samples
 	// through the same visible head only after the sink has acknowledged them.
 	for i, body := range a.batches {
-		if err := a.sink.send(a.ctx, body); err != nil {
+		ctx := a.ctx
+		if a.sink.stamp {
+			tick, ok := ctx.Value(rulerWriteTickKey{}).(*rulerWriteTick)
+			if !ok {
+				return errors.New("rule writeback is missing its ownership generation")
+			}
+			ctx = tick.batchContext(ctx)
+		}
+		if err := a.sink.send(ctx, body); err != nil {
 			return fmt.Errorf("remote-write batch %d/%d: %w", i+1, len(a.batches), err)
 		}
 	}
