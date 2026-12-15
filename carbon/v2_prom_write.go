@@ -20,13 +20,14 @@ import (
 
 type promWriteConfig struct {
 	promreceiver.Options
-	Limits           prom.WriteLimits `toml:"limits,omitempty"`
-	OverridesFile    string           `toml:"overrides-file,omitempty"`
-	ActivityTimeout  *Duration        `toml:"active-series-idle-timeout,omitempty"`
-	OutOfOrderWindow *Duration        `toml:"out-of-order-time-window,omitempty"`
-	RetireJournal    bool             `toml:"checkpoint-retire-journal,omitempty"`
-	ArchiveInterval  *Duration        `toml:"archive-interval,omitempty"`
-	ArchiveMinAge    *Duration        `toml:"archive-min-age,omitempty"`
+	BlockUpload      *promBlockUploadConfig `toml:"block-upload,omitempty"`
+	Limits           prom.WriteLimits       `toml:"limits,omitempty"`
+	OverridesFile    string                 `toml:"overrides-file,omitempty"`
+	ActivityTimeout  *Duration              `toml:"active-series-idle-timeout,omitempty"`
+	OutOfOrderWindow *Duration              `toml:"out-of-order-time-window,omitempty"`
+	RetireJournal    bool                   `toml:"checkpoint-retire-journal,omitempty"`
+	ArchiveInterval  *Duration              `toml:"archive-interval,omitempty"`
+	ArchiveMinAge    *Duration              `toml:"archive-min-age,omitempty"`
 }
 
 // PrometheusWritable reports whether this daemon owns the remote-write intake and store.
@@ -51,6 +52,9 @@ func validateV2PromWritable(cfg *Config) error {
 	if v.SealInterval != nil && v.SealInterval.Value() <= 0 || v.SealMaxRows < 0 ||
 		p.OutOfOrderWindow != nil && p.OutOfOrderWindow.Value() < 0 {
 		return errors.New("invalid writable Prometheus seal or out-of-order setting")
+	}
+	if err := p.BlockUpload.validate(); err != nil {
+		return err
 	}
 	if err := p.Limits.Validate(); err != nil {
 		return err
@@ -153,7 +157,10 @@ func (app *App) startV2PromWritable() error {
 	receiverOptions := options.Options
 	receiverOptions.Limits = cfg.Limits
 	app.promWriteReceiver, err = promreceiver.New(receiverOptions, owner)
-	return err
+	if err != nil {
+		return err
+	}
+	return app.startPromBlockUpload(options.BlockUpload, cfg)
 }
 
 // Only tenant write limits are mutable on a running writable owner.
@@ -170,6 +177,7 @@ func (app *App) reloadV2PromWriteLimits() error {
 }
 
 func (app *App) stopV2PromWritable() {
+	app.stopPromBlockUpload()
 	if app.promWriteReceiver != nil {
 		app.promWriteReceiver.Stop()
 		app.promWriteReceiver = nil

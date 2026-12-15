@@ -77,6 +77,7 @@ type promSealResult struct {
 // commit loop serializes admission, request offsets and head publication.
 type PrometheusStore struct {
 	reader         *prompart.Reader
+	uploads        *prompart.UploadedBlocks
 	indexed        bool
 	root           *os.File
 	id             v2part.PartID
@@ -231,6 +232,10 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err := p.recover(ctx); err != nil {
 		return nil, err
 	}
+	p.uploads, err = prompart.OpenUploadedBlocks(ctx, cfg.Path, p.reader, p.indexed)
+	if err != nil {
+		return nil, err
+	}
 	if p.journalLease != nil {
 		if err := p.journalLease.Check(ctx); err != nil {
 			return nil, err
@@ -339,6 +344,9 @@ func (p *PrometheusStore) ConfigureWriteLimits(defaults prom.WriteLimits, path s
 }
 
 func (p *PrometheusStore) Reader() *prompart.Reader { return p.reader }
+
+// UploadedBlocks exposes the owner's local backfill publication sink.
+func (p *PrometheusStore) UploadedBlocks() *prompart.UploadedBlocks { return p.uploads }
 
 func (p *PrometheusStore) AppendPrometheus(ctx context.Context, tenant string, batch []prom.WriteSeries) (error, error) {
 	return p.AppendPrometheusTyped(ctx, tenant, batch, publicprom.AuxiliaryBatch{}, time.Now())

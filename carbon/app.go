@@ -79,6 +79,7 @@ func (r *wspConfigRetriever) MetricAggrConf(metric string) (whisper.AggregationM
 
 type App struct {
 	promWriteOwner    *v2daemon.PrometheusStore
+	promBlockUpload   *promBlockUpload
 	promWriteReceiver *promreceiver.Receiver
 	sync.RWMutex
 	ConfigFilename         string

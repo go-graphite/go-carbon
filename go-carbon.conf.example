@@ -1552,3 +1552,11 @@ encoding-duration = "seconds"
 # encoding = "mixed"
 # encoding-time = "iso8601"
 # encoding-duration = "seconds"
+
+# Optional Mimir block uploads for the writable Prometheus owner. Omitting
+# this table leaves the upload endpoint disabled. Bind behind a trusted
+# authenticating proxy and allow only tenants that may publish blocks.
+# [v2.prometheus.block-upload]
+# listen = "127.0.0.1:2005"
+# tenants = ["example"]
+# retention = "2160h"
