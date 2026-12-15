@@ -72,13 +72,14 @@ func runCLI(args []string) int {
 
 func upstreamCommands() map[string]func([]string) error {
 	return map[string]func([]string) error{
-		"serve-readonly": serveReadOnly,
-		"maintain":       maintain,
-		"inventory":      inventoryMain,
-		"placement":      func(args []string) error { return placementMain(args, os.Stdout) },
-		"move":           func(args []string) error { return moveMain(args, os.Stdout) },
-		"native":         nativeMain,
-		"clone":          cloneMain,
+		"serve-readonly":    serveReadOnly,
+		"maintain":          maintain,
+		"inventory":         inventoryMain,
+		"placement":         func(args []string) error { return placementMain(args, os.Stdout) },
+		"move":              func(args []string) error { return moveMain(args, os.Stdout) },
+		"native":            nativeMain,
+		"verify-checkpoint": verifyPrometheusCheckpoint,
+		"clone":             cloneMain,
 		// A control write never publishes progress metrics.
 		"rate":    func(args []string) error { return downsize.SyncRateMain(args, os.Stdout) },
 		"merge":   mergepass.Main,

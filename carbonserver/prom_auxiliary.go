@@ -2,8 +2,10 @@ package carbonserver
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -19,6 +21,7 @@ const (
 
 type promAuxiliaryReader interface {
 	ReadPromAuxiliary(context.Context, prom.AuxiliaryRequest, bool) (prom.AuxiliaryBatch, error)
+	ReadPromNativeMetadata(context.Context, prom.AuxiliaryRequest) ([]prom.MetricMetadata, error)
 }
 
 func (l *CarbonserverListener) SetPromAuxiliaryReader(reader promAuxiliaryReader) {
@@ -36,6 +39,10 @@ func (l *CarbonserverListener) registerPromAuxiliary(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+promMetadataPath, l.promAuxiliaryHandler)
 	mux.HandleFunc("GET "+promCardinalityPath, l.promCardinalityHandler)
 	mux.HandleFunc("GET "+promUserStatsPath, l.promUserStatsHandler)
+	if l.promAuxiliaryReader != nil {
+		mux.HandleFunc("GET /prometheus/api/v1/metadata", l.promNativeMetadata)
+		mux.HandleFunc("GET /api/v1/metadata", l.promNativeMetadata)
+	}
 }
 
 func (l *CarbonserverListener) promAuxiliaryHandler(w http.ResponseWriter, r *http.Request) {
@@ -77,4 +84,54 @@ func promAuxiliaryTenant(w http.ResponseWriter, r *http.Request) (string, bool) 
 		return "", false
 	}
 	return tenants[0], true
+}
+
+func (l *CarbonserverListener) promNativeMetadata(w http.ResponseWriter, r *http.Request) {
+	tenant, ok := promAuxiliaryTenant(w, r)
+	if !ok {
+		return
+	}
+	req := prom.AuxiliaryRequest{Tenant: tenant, Metric: r.FormValue("metric"), Limit: -1, LimitPerMetric: -1}
+	writeError := func(message string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		data, _ := json.Marshal(struct {
+			Status string `json:"status"`
+			Error  string `json:"error"`
+		}{"error", message})
+		_, _ = w.Write(data)
+	}
+	for _, param := range []struct {
+		name  string
+		value *int32
+	}{{"limit", &req.Limit}, {"limit_per_metric", &req.LimitPerMetric}} {
+		if raw := r.FormValue(param.name); raw != "" {
+			n, err := strconv.ParseInt(raw, 10, 32)
+			if err != nil {
+				writeError(param.name + " must be a number")
+				return
+			}
+			*param.value = int32(n)
+		}
+	}
+	rows, err := l.promAuxiliaryReader.ReadPromNativeMetadata(r.Context(), req)
+	if err != nil {
+		writeError(err.Error())
+		return
+	}
+	type metadata struct {
+		Type string `json:"type"`
+		Help string `json:"help"`
+		Unit string `json:"unit"`
+	}
+	data := make(map[string][]metadata)
+	for _, row := range rows {
+		data[row.MetricFamilyName] = append(data[row.MetricFamilyName], metadata{
+			Type: prom.MetadataTypeName(row.Type), Help: row.Help, Unit: row.Unit,
+		})
+	}
+	writePromOwnerJSON(w, struct {
+		Status string                `json:"status"`
+		Data   map[string][]metadata `json:"data"`
+	}{"success", data}, false)
 }

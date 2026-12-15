@@ -92,7 +92,12 @@ func (p *PrometheusStore) openRecoverySeal(ctx context.Context, file promRecover
 		return prompart.OpenRetiredFloatSeal(file.path, p.id, first, file.sequence)
 	}
 	if checkpoint {
-		return prompart.OpenCheckpointFloatSeal(ctx, file.path, p.checkpointDir(file.sequence), p.id, first, file.sequence, p.indexed)
+		seal, err := prompart.OpenCheckpointFloatSeal(ctx, file.path, p.checkpointDir(file.sequence), p.id, first, file.sequence, p.indexed)
+		if err == nil || file.sequence > p.retired.through {
+			return seal, err
+		}
+		// Once the journal is retired, open the canonical seal if an
+		// optional index could not be pinned.
 	}
 	return prompart.OpenFloatSeal(ctx, file.path, p.id, first, file.sequence, p.indexed)
 }

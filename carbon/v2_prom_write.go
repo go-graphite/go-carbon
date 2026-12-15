@@ -24,6 +24,7 @@ type promWriteConfig struct {
 	OverridesFile    string           `toml:"overrides-file,omitempty"`
 	ActivityTimeout  *Duration        `toml:"active-series-idle-timeout,omitempty"`
 	OutOfOrderWindow *Duration        `toml:"out-of-order-time-window,omitempty"`
+	RetireJournal    bool             `toml:"checkpoint-retire-journal,omitempty"`
 	ArchiveInterval  *Duration        `toml:"archive-interval,omitempty"`
 	ArchiveMinAge    *Duration        `toml:"archive-min-age,omitempty"`
 }
@@ -117,6 +118,7 @@ func (app *App) startV2PromWritable() error {
 		cfg.ActivityTimeout = options.ActivityTimeout.Value()
 	}
 	cfg.MaxExemplars = options.MaxExemplars
+	cfg.RetireJournal = options.RetireJournal
 	if options.ArchiveInterval != nil {
 		cfg.Archive = &v2daemon.PrometheusArchivePolicy{Interval: options.ArchiveInterval.Value(), MinAge: 2 * time.Hour}
 		if options.ArchiveMinAge != nil {

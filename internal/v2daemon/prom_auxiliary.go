@@ -20,18 +20,24 @@ const (
 )
 
 type promAuxiliary struct {
-	tenants  map[string]*promAuxTenant
-	capacity int
+	tenants    map[string]*promAuxTenant
+	capacity   int
+	recovering bool
 }
 
 type promAuxTenant struct {
-	metadata map[string]map[publicprom.MetricMetadata]int64
+	metadata map[string]map[publicprom.MetricMetadata]promMetadataSeen
 	bytes    int
 	swept    int64
 
 	exemplars []promExemplar
 	next      int
 	latest    map[string]int
+}
+
+type promMetadataSeen struct {
+	arrival int64
+	live    bool
 }
 
 type promExemplar struct {
@@ -46,14 +52,14 @@ func (a *promAuxiliary) apply(tenant string, batch publicprom.AuxiliaryBatch, ar
 	}
 	t := a.tenants[tenant]
 	if t == nil {
-		t = &promAuxTenant{metadata: make(map[string]map[publicprom.MetricMetadata]int64)}
+		t = &promAuxTenant{metadata: make(map[string]map[publicprom.MetricMetadata]promMetadataSeen)}
 		a.tenants[tenant] = t
 	}
 	sweep, expiry := metadataWindow(arrival)
 	if sweep > t.swept {
 		for name, variants := range t.metadata {
 			for m, seen := range variants {
-				if seen < expiry {
+				if seen.arrival < expiry {
 					delete(variants, m)
 					t.bytes -= metadataSize(m)
 				}
@@ -76,12 +82,12 @@ func (a *promAuxiliary) apply(tenant string, batch publicprom.AuxiliaryBatch, ar
 		}
 		if variants == nil {
 			if t.metadata == nil {
-				t.metadata = make(map[string]map[publicprom.MetricMetadata]int64)
+				t.metadata = make(map[string]map[publicprom.MetricMetadata]promMetadataSeen)
 			}
-			variants = make(map[publicprom.MetricMetadata]int64)
+			variants = make(map[publicprom.MetricMetadata]promMetadataSeen)
 			t.metadata[m.MetricFamilyName] = variants
 		}
-		variants[m] = max(seen, arrival)
+		variants[m] = promMetadataSeen{max(seen.arrival, arrival), !a.recovering}
 	}
 	if a.capacity == 0 || len(batch.Series) == 0 {
 		return nil
@@ -163,48 +169,16 @@ func auxiliaryModelLabels(ls []publicprom.Label) labels.Labels {
 	return builder.Labels()
 }
 
-func (p *PrometheusStore) ReadPromAuxiliary(ctx context.Context, req publicprom.AuxiliaryRequest, metadata bool) (publicprom.AuxiliaryBatch, error) {
+func (p *PrometheusStore) ReadPromAuxiliary(ctx context.Context, req publicprom.AuxiliaryRequest, metadata bool) (out publicprom.AuxiliaryBatch, err error) {
 	p.auxMu.RLock()
 	defer p.auxMu.RUnlock()
-	var out publicprom.AuxiliaryBatch
 	tenant := p.aux.tenants[req.Tenant]
 	if tenant == nil {
 		return out, nil
 	}
 	if metadata {
-		_, expiry := metadataWindow(time.Now().UnixMilli())
-		names := []string{req.Metric}
-		if req.Metric == "" {
-			names = slices.Sorted(maps.Keys(tenant.metadata))
-		}
-		metrics := 0
-		for _, name := range names {
-			if err := ctx.Err(); err != nil {
-				return out, err
-			}
-			if req.Limit >= 0 && metrics >= int(req.Limit) {
-				break
-			}
-			var variants []publicprom.MetricMetadata
-			for m, seen := range tenant.metadata[name] {
-				if seen >= expiry {
-					variants = append(variants, m)
-				}
-			}
-			if len(variants) == 0 {
-				continue
-			}
-			slices.SortFunc(variants, func(a, b publicprom.MetricMetadata) int {
-				return cmp.Or(cmp.Compare(publicprom.MetadataTypeName(a.Type), publicprom.MetadataTypeName(b.Type)),
-					cmp.Compare(a.Help, b.Help), cmp.Compare(a.Unit, b.Unit), cmp.Compare(a.Type, b.Type))
-			})
-			if req.LimitPerMetric > 0 && len(variants) > int(req.LimitPerMetric) {
-				variants = variants[:req.LimitPerMetric]
-			}
-			out.Metadata = append(out.Metadata, variants...)
-			metrics++
-		}
-		return out, nil
+		out.Metadata, err = tenant.readMetadata(ctx, req, false)
+		return out, err
 	}
 
 	matchers := make([][]*labels.Matcher, len(req.Matchers))
@@ -254,6 +228,55 @@ func (p *PrometheusStore) ReadPromAuxiliary(ctx context.Context, req publicprom.
 	return out, nil
 }
 
+// ReadPromNativeMetadata follows the public ingester's process-local metadata
+// view. The auxiliary wire endpoint can still read retained checkpoint data.
+func (p *PrometheusStore) ReadPromNativeMetadata(ctx context.Context, req publicprom.AuxiliaryRequest) ([]publicprom.MetricMetadata, error) {
+	p.auxMu.RLock()
+	defer p.auxMu.RUnlock()
+	tenant := p.aux.tenants[req.Tenant]
+	if tenant == nil {
+		return nil, nil
+	}
+	return tenant.readMetadata(ctx, req, true)
+}
+
+func (tenant *promAuxTenant) readMetadata(ctx context.Context, req publicprom.AuxiliaryRequest, liveOnly bool) ([]publicprom.MetricMetadata, error) {
+	var out []publicprom.MetricMetadata
+	_, expiry := metadataWindow(time.Now().UnixMilli())
+	names := []string{req.Metric}
+	if req.Metric == "" {
+		names = slices.Sorted(maps.Keys(tenant.metadata))
+	}
+	metrics := 0
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if req.Limit >= 0 && metrics >= int(req.Limit) {
+			break
+		}
+		var variants []publicprom.MetricMetadata
+		for m, seen := range tenant.metadata[name] {
+			if seen.arrival >= expiry && (!liveOnly || seen.live) {
+				variants = append(variants, m)
+			}
+		}
+		if len(variants) == 0 {
+			continue
+		}
+		slices.SortFunc(variants, func(a, b publicprom.MetricMetadata) int {
+			return cmp.Or(cmp.Compare(publicprom.MetadataTypeName(a.Type), publicprom.MetadataTypeName(b.Type)),
+				cmp.Compare(a.Help, b.Help), cmp.Compare(a.Unit, b.Unit), cmp.Compare(a.Type, b.Type))
+		})
+		if req.LimitPerMetric > 0 && len(variants) > int(req.LimitPerMetric) {
+			variants = variants[:req.LimitPerMetric]
+		}
+		out = append(out, variants...)
+		metrics++
+	}
+	return out, nil
+}
+
 func (p *PrometheusStore) admitExemplarSeries(tenant string, series []publicprom.ExemplarSeries, rejected error) ([]publicprom.ExemplarSeries, error) {
 	out := series[:0]
 	for _, ts := range series {
@@ -286,7 +309,7 @@ func (a *promMetadataAdmission) admit(current *promAuxTenant, tenant string, bat
 			sweep, expiry := metadataWindow(arrival)
 			for metric, variants := range current.metadata {
 				for m, seen := range variants {
-					if sweep <= current.swept || seen >= expiry {
+					if sweep <= current.swept || seen.arrival >= expiry {
 						if metrics[metric] == nil {
 							metrics[metric] = make(map[publicprom.MetricMetadata]struct{})
 						}

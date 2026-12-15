@@ -46,49 +46,82 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	if err := p.recoverArchives(ctx, generations); err != nil {
 		return err
 	}
+	p.retired, err = p.readJournalRetirement()
+	if err != nil {
+		return err
+	}
+	var retirementIndex int
+	if p.retired.through != 0 {
+		for retirementIndex < len(generations) && generations[retirementIndex].sequence < p.retired.through {
+			retirementIndex++
+		}
+		if retirementIndex == len(generations) || generations[retirementIndex].sequence != p.retired.through {
+			return errors.New("Prometheus journal retirement has no matching seal")
+		}
+		retirementIndex++
+	}
+
 	scanTime := time.Since(start)
 	checkpointStart := time.Now()
-	covered, seals, checkpointErr := p.openCheckpoints(ctx, generations, journal)
+	covered, valid, seals, checkpointErr := p.openCheckpoints(ctx, generations, journal)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	checkpointTime := time.Since(checkpointStart)
-	openStart := time.Now()
-	var rebuild []prompart.FloatSeal
 	if checkpointErr != nil {
+		if valid < retirementIndex {
+			return fmt.Errorf("recover retired Prometheus journal through %d: %w", p.retired.through, checkpointErr)
+		}
 		logger.Info("rebuild Prometheus seal checkpoints", zap.Error(checkpointErr))
 		p.latest = promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)}
 		clear(p.tenantMax)
 		clear(p.heads)
 		clear(p.aux.tenants)
 		p.checkpointChain = v2part.Digest{}
-		rebuild = make([]prompart.FloatSeal, len(generations))
-		var first uint64 = 1
-		for i, file := range generations {
-			view, err := p.openRecoverySeal(ctx, file, first, false)
-			if err != nil {
-				return fmt.Errorf("recover Prometheus seal %d: %w", file.sequence, err)
-			}
-			rebuild[i] = view
-			p.installRecoveredSeal(file, first, view)
-			p.sealed = file.sequence
-			first = p.sealed + 1
+		// Once an older prefix has been retired it cannot be replayed.
+		// Reopen that valid prefix, then use the journal for the suffix.
+		if retirementIndex == 0 {
+			valid = 0
 		}
-	} else {
-		first := uint64(1)
-		for i, file := range generations {
-			p.installRecoveredSeal(file, first, seals[i])
-			first = file.sequence + 1
+		covered, _, seals, err = p.openCheckpoints(ctx, generations[:valid], journal)
+		if err != nil {
+			return err
 		}
-		if len(generations) != 0 {
-			p.sealed = generations[len(generations)-1].sequence
-			p.sequence = p.sealed
+	}
+	checkpointTime := time.Since(checkpointStart)
+	openStart := time.Now()
+
+	first := uint64(1)
+	for i, file := range generations[:valid] {
+		p.installRecoveredSeal(file, first, seals[i])
+		p.sealed, p.sequence = file.sequence, file.sequence
+		first = file.sequence + 1
+	}
+	if p.retireJournal && p.sequence != 0 && (covered != 0 || p.sequence != p.retired.through) {
+		groups := make([]promCheckpointGroup, 0, covered)
+		for _, file := range journal[:covered] {
+			groups = append(groups, promCheckpointGroup{first: file.sequence})
 		}
+		retired := p.retireCheckpointedJournal(p.sequence, p.checkpointChain, groups)
+		if retired.through != 0 {
+			p.retired = retired
+		}
+	}
+	suffix := generations[valid:]
+	rebuild := make([]prompart.FloatSeal, len(suffix))
+	for i, file := range suffix {
+		view, err := p.openRecoverySeal(ctx, file, first, false)
+		if err != nil {
+			return fmt.Errorf("recover Prometheus seal %d: %w", file.sequence, err)
+		}
+		rebuild[i] = view
+		p.installRecoveredSeal(file, first, view)
+		p.sealed = file.sequence
+		first = file.sequence + 1
 	}
 	openTime := time.Since(openStart)
 	frontier := p.sealed
 	replayStart := time.Now()
-	err = p.replayJournal(ctx, journal[covered:], generations, rebuild)
+	err = p.replayJournal(ctx, journal[covered:], suffix, rebuild)
 	if err == nil {
 		p.pruneRecoveredArchives(generations)
 		logger.Info("recovered Prometheus owner",
@@ -100,7 +133,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	return err
 }
 
-func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, journal []promRecoveryFile) (_ int, _ []prompart.FloatSeal, err error) {
+func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, journal []promRecoveryFile) (_ int, _ int, _ []prompart.FloatSeal, err error) {
 	var covered int
 	var auxiliary promCheckpointAuxReplay
 	defer auxiliary.close()
@@ -113,23 +146,23 @@ func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, jour
 			}
 		}
 	}()
-	for _, file := range generations {
+	for i, file := range generations {
 		if err := ctx.Err(); err != nil {
-			return 0, nil, err
+			return 0, i, nil, err
 		}
 		view, err := p.openRecoverySeal(ctx, file, first, true)
 		if err != nil {
-			return 0, nil, err
+			return 0, i, nil, err
 		}
 		seals = append(seals, view)
 		groups, err := p.restoreCheckpoint(ctx, view, first, file.sequence, journal[covered:], &auxiliary)
 		if err != nil {
-			return 0, nil, err
+			return 0, i, nil, err
 		}
 		covered += groups
 		first = file.sequence + 1
 	}
-	return covered, seals, nil
+	return covered, len(seals), seals, nil
 }
 
 func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generations []promRecoveryFile, rebuild []prompart.FloatSeal) error {
@@ -164,11 +197,13 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 			return errors.New("Prometheus seal splits a durable request group")
 		}
 		hasAux := false
+		auxiliaryStart := len(p.delta.auxiliary)
 		for _, record := range records {
 			raw, err = decoder.DecodeAll(record, raw[:0])
 			if err != nil {
 				return err
 			}
+			var auxiliary promRequest
 			err = replay.visit(raw, batches != nil, func(tenant string, series prom.WriteSeries, last points.Point, h *histogramwire.Histogram) {
 				p.latest.note(p.latest.encode(series.Name), last, h)
 				p.noteTenantMax(tenant, last.Timestamp, true)
@@ -177,13 +212,18 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 				}
 			}, func(tenant string, batch publicprom.AuxiliaryBatch, arrival int64) {
 				hasAux = true
+				auxiliary.tenant, auxiliary.aux, auxiliary.arrival = tenant, batch, arrival
 				p.aux.apply(tenant, batch, arrival)
 			}, func(tenant string, raw []byte) error {
 				hasAux = true
+				auxiliary.tenant, auxiliary.head = tenant, raw
 				return p.restorePromHead(tenant, raw)
 			})
 			if err != nil {
 				return err
+			}
+			if p.retireJournal && auxiliary.tenant != "" {
+				p.delta.auxiliary = appendPromCheckpointAuxiliary(p.delta.auxiliary, auxiliary)
 			}
 		}
 		p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: hasAux})
@@ -192,10 +232,16 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 			if last == generations[rebuilding].sequence {
 				delta := p.takeCheckpoint()
 				p.checkpointChain = p.saveCheckpoint(ctx, rebuild[rebuilding], delta.groups[0].first, last, p.checkpointChain, delta)
+				if p.retireJournal && p.checkpointChain != (v2part.Digest{}) && p.retired.through == delta.groups[0].first-1 {
+					if retired := p.retireCheckpointedJournal(last, p.checkpointChain, delta.groups); retired.through != 0 {
+						p.retired = retired
+					}
+				}
 				rebuilding++
 			}
 			continue
 		}
+		p.bytes += len(p.delta.auxiliary) - auxiliaryStart
 		if err := p.publishHead(batches); err != nil {
 			return err
 		}
