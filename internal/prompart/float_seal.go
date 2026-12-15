@@ -33,9 +33,12 @@ type floatSealManifest struct {
 type FloatSeal struct {
 	blocks         []sealedBlock
 	manifestDigest v2part.Digest
+	expired        ExpiredFloatParts
 }
 
 func (s FloatSeal) ManifestDigest() v2part.Digest { return s.manifestDigest }
+
+func (s FloatSeal) ExpiredParts() ExpiredFloatParts { return s.expired }
 
 func (s FloatSeal) Close() error {
 	var err error
@@ -287,10 +290,11 @@ func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, f
 	if err != nil {
 		return FloatSeal{}, err
 	}
-	if len(entries) != len(m.Parts)+1 {
-		return FloatSeal{}, errors.New("Prometheus seal manifest differs from its directory")
+	expired, err := inspectFloatExpiry(root, entries, m, digest)
+	if err != nil {
+		return FloatSeal{}, err
 	}
-	seal := FloatSeal{blocks: make([]sealedBlock, 0, len(m.Parts)), manifestDigest: digest}
+	seal := FloatSeal{blocks: make([]sealedBlock, 0, len(m.Parts)-len(expired.names)), manifestDigest: digest, expired: expired}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, seal.Close())
@@ -298,6 +302,9 @@ func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, f
 	}()
 	seen := make(map[string]bool, len(m.Parts))
 	for _, name := range m.Parts {
+		if _, dropped := expired.names[name]; dropped {
+			continue
+		}
 		var digest v2part.Digest
 		_, _ = hex.Decode(digest[:], []byte(name))
 		part, err := root.OpenRoot(name)

@@ -124,6 +124,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	err = p.replayJournal(ctx, journal[covered:], suffix, rebuild)
 	if err == nil {
 		p.pruneRecoveredArchives(generations)
+		p.retention.reclaims = reclaimPrometheusExpiries(p.retention.reclaims)
 		logger.Info("recovered Prometheus owner",
 			zap.Uint64("sealed_frontier", frontier), zap.Uint64("sequence", p.sequence),
 			zap.Int("checkpoint_groups", covered), zap.Int("replayed_groups", len(journal)-covered),

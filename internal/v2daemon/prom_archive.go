@@ -71,6 +71,7 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, generations []pro
 		if err := p.reader.InstallFloatArchive(archive, 0); err != nil {
 			return err
 		}
+		p.recoverExpiry(archive, file.path, "")
 		p.archive.through = file.sequence
 		next++
 	}
@@ -82,6 +83,7 @@ func (p *PrometheusStore) installRecoveredSeal(file promRecoveryFile, first uint
 		return
 	}
 	p.reader.InstallFloatSeal(view, 0)
+	p.recoverExpiry(view, file.path, p.checkpointDir(file.sequence))
 	if p.archive.policy != nil {
 		p.archive.recent = append(p.archive.recent, promArchiveInput{file, first, view})
 	}

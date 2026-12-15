@@ -6,25 +6,31 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/prometheus/common/model"
 )
 
 type WriteLimits struct {
-	IngestionRate        *float64 `toml:"ingestion_rate,omitempty"`
-	IngestionBurstSize   *int     `toml:"ingestion_burst_size,omitempty"`
-	MaxSeriesPerUser     int      `toml:"max_global_series_per_user,omitempty"`
-	MaxSeriesPerMetric   int      `toml:"max_global_series_per_metric,omitempty"`
-	MaxMetadataPerUser   int      `toml:"max_global_metadata_per_user,omitempty"`
-	MaxMetadataPerMetric int      `toml:"max_global_metadata_per_metric,omitempty"`
-	MaxMetadataLength    *int     `toml:"max_metadata_length,omitempty"`
-	MaxLabelNames        int      `toml:"max_label_names_per_series,omitempty"`
-	MaxInfoLabelNames    int      `toml:"max_label_names_per_info_series,omitempty"`
-	MaxLabelNameLength   int      `toml:"max_label_name_length,omitempty"`
-	MaxLabelValueLength  int      `toml:"max_label_value_length,omitempty"`
+	BlockRetention       model.Duration `toml:"compactor_blocks_retention_period,omitempty"`
+	IngestionRate        *float64       `toml:"ingestion_rate,omitempty"`
+	IngestionBurstSize   *int           `toml:"ingestion_burst_size,omitempty"`
+	MaxSeriesPerUser     int            `toml:"max_global_series_per_user,omitempty"`
+	MaxSeriesPerMetric   int            `toml:"max_global_series_per_metric,omitempty"`
+	MaxMetadataPerUser   int            `toml:"max_global_metadata_per_user,omitempty"`
+	MaxMetadataPerMetric int            `toml:"max_global_metadata_per_metric,omitempty"`
+	MaxMetadataLength    *int           `toml:"max_metadata_length,omitempty"`
+	MaxLabelNames        int            `toml:"max_label_names_per_series,omitempty"`
+	MaxInfoLabelNames    int            `toml:"max_label_names_per_info_series,omitempty"`
+	MaxLabelNameLength   int            `toml:"max_label_name_length,omitempty"`
+	MaxLabelValueLength  int            `toml:"max_label_value_length,omitempty"`
 }
 
 func (l WriteLimits) Validate() error {
+	if l.BlockRetention < 0 {
+		return fmt.Errorf("compactor_blocks_retention_period must be non-negative")
+	}
 	if l.IngestionRate != nil && (math.IsNaN(*l.IngestionRate) || math.IsInf(*l.IngestionRate, 0) || *l.IngestionRate < 0) ||
 		l.IngestionBurstSize != nil && *l.IngestionBurstSize < 0 || l.MaxSeriesPerUser < 0 || l.MaxSeriesPerMetric < 0 ||
 		l.MaxMetadataPerUser < 0 || l.MaxMetadataPerMetric < 0 ||
@@ -78,6 +84,16 @@ func (p *WriteLimitPolicy) Reload() error {
 		return nil
 	}
 	return p.configure(p.defaults, p.path)
+}
+
+// Reloads reports whether Reload can publish a different policy.
+func (p *WriteLimitPolicy) Reloads() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.path != ""
 }
 
 func configuredWriteLimits(limits WriteLimits) *WriteLimits {
@@ -159,4 +175,31 @@ func (s *WriteLimitSnapshot) ForTenant(tenant string) *WriteLimits {
 		}
 	}
 	return s.defaults
+}
+
+// BlockRetention returns a tenant lookup pinned to one validated policy.
+// A nil lookup means every tenant keeps its blocks indefinitely.
+func (p *WriteLimitPolicy) BlockRetention() func(string) time.Duration {
+	snapshot := p.Snapshot()
+	if snapshot == nil {
+		return nil
+	}
+	if snapshot.defaults == nil || snapshot.defaults.BlockRetention == 0 {
+		enabled := false
+		for _, limits := range snapshot.overrides {
+			if limits != nil && limits.BlockRetention != 0 {
+				enabled = true
+				break
+			}
+		}
+		if !enabled {
+			return nil
+		}
+	}
+	return func(tenant string) time.Duration {
+		if limits := snapshot.ForTenant(tenant); limits != nil {
+			return time.Duration(limits.BlockRetention)
+		}
+		return 0
+	}
 }

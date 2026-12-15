@@ -40,6 +40,7 @@ type PrometheusConfig struct {
 	Limits           *prom.WriteLimitPolicy
 	ActivityTimeout  time.Duration
 	checkpointStage  func(string)
+	retentionStage   func(string)
 }
 
 type promRequest struct {
@@ -82,6 +83,7 @@ type PrometheusStore struct {
 	parts       string
 	checkpoints string
 	archive     promArchive
+	retention   promRetention
 	cutover     map[string]int64
 	encoder     promJournalEncoder
 	writer      inputlog.RequestGroupWriter
@@ -147,6 +149,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		checkpoints:   filepath.Join(cfg.Path, "prometheus", "checkpoints"),
 		retireJournal: cfg.RetireJournal, checkpointStage: cfg.checkpointStage,
 		archive:   promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
+		retention: promRetention{stage: cfg.retentionStage},
 		cutover:   maps.Clone(cfg.Cutover),
 		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
 		tenantMax: make(map[string]int64),
@@ -360,6 +363,13 @@ func (p *PrometheusStore) run() {
 		defer reload.Stop()
 		limitTicks = reload.C
 	}
+	var retentionTicks <-chan time.Time
+	if p.limits.BlockRetention() != nil || p.limits.Reloads() || len(p.retention.reclaims) != 0 {
+		retention := time.NewTicker(promRetentionInterval)
+		defer retention.Stop()
+		retentionTicks = retention.C
+		p.startRetention(time.Now())
+	}
 	var archiveTicks <-chan time.Time
 	if p.archive.policy != nil {
 		archive := time.NewTicker(p.archive.policy.Interval)
@@ -369,6 +379,10 @@ func (p *PrometheusStore) run() {
 	for {
 		select {
 		case <-p.stop:
+			if p.retention.pending != nil {
+				p.retention.cancel()
+				p.finishRetention(<-p.retention.pending)
+			}
 			if p.archive.pending != nil {
 				p.archive.cancel()
 				p.finishArchive(<-p.archive.pending)
@@ -385,10 +399,16 @@ func (p *PrometheusStore) run() {
 			if err := p.limits.Reload(); err != nil {
 				zapwriter.Logger("prometheus").Warn("reload tenant write limits", zap.Error(err))
 			}
+		case now := <-retentionTicks:
+			p.startRetention(now)
+		case result := <-p.retention.pending:
+			p.finishRetention(result)
 		case result := <-p.archive.pending:
 			p.finishArchive(result)
 		case now := <-archiveTicks:
-			p.startArchive(now)
+			if p.retention.pending == nil {
+				p.startArchive(now)
+			}
 		case result := <-p.sealing:
 			p.finishSeal(result)
 		case <-t.C:
