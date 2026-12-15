@@ -178,9 +178,9 @@ func TestPrometheusUnsetLimitsDoNotAllocatePerSample(t *testing.T) {
 			} else {
 				batch[0].Data = make([]points.Point, size)
 			}
-			accepted := make(map[string][]points.Point)
+			accepted := promAcceptedPoints{points: make(map[string][]points.Point)}
 			if typed {
-				accepted[name] = make([]points.Point, 0, size)
+				accepted.points[name] = make([]points.Point, 0, size)
 			}
 			var timestamp int64
 			return testing.AllocsPerRun(40, func() {
@@ -193,14 +193,14 @@ func TestPrometheusUnsetLimitsDoNotAllocatePerSample(t *testing.T) {
 					}
 				}
 				if typed {
-					accepted[name] = accepted[name][:0]
+					accepted.points[name] = accepted.points[name][:0]
 				} else {
-					clear(accepted)
+					clear(accepted.points)
 				}
 				p.latest.updates = p.latest.updates[:0]
 				limits := p.writeLimits(tenant)
 				req := promRequest{tenant: tenant, batch: batch}
-				if _, rejected, err := p.admitPrometheus(req, accepted, limits, nil); rejected != nil || err != nil {
+				if _, rejected, err := p.admitPrometheus(req, &accepted, limits, nil); rejected != nil || err != nil {
 					t.Fatalf("admission rejected=%v err=%v", rejected, err)
 				}
 				if len(p.seriesLimits) != 0 || len(p.rateBuckets) != 0 {
