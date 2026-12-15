@@ -19,10 +19,11 @@ import (
 // completed frontier is eligible. The upload worker can lag the writable
 // owner's local head and journal.
 type promBlockPublication struct {
-	publisher *prompart.S3BlockPublisher
-	target    atomic.Uint64
-	through   atomic.Uint64
-	stop      func()
+	publisher  *prompart.S3BlockPublisher
+	target     atomic.Uint64
+	through    atomic.Uint64
+	checkpoint atomic.Uint64
+	stop       func()
 }
 
 // Notify the publisher after delivering the local seal result. A previous
@@ -44,6 +45,7 @@ func (p *PrometheusStore) openBlockPublication(cfg PrometheusConfig) error {
 		return err
 	}
 	p.blockPublication = &promBlockPublication{publisher: publisher}
+	p.blockPublication.checkpoint.Store(p.checkpointRemote)
 	return nil
 }
 
@@ -80,11 +82,8 @@ func (p *PrometheusStore) startBlockPublication() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
-			if after, target := outbox.through.Load(), outbox.target.Load(); after < target {
-				err := p.publishSeals(ctx, outbox.publisher, after, target, outbox.through.Store)
-				if err != nil && ctx.Err() == nil {
-					zapwriter.Logger("prometheus").Warn("publish sealed Prometheus blocks", zap.Error(err))
-				}
+			if err := p.publishCompletedSeals(ctx, outbox.target.Load()); err != nil && ctx.Err() == nil {
+				zapwriter.Logger("prometheus").Warn("publish sealed Prometheus blocks", zap.Error(err))
 			}
 			select {
 			case <-ctx.Done():
@@ -107,7 +106,13 @@ func (p *PrometheusStore) publishSeals(ctx context.Context, publisher *prompart.
 			last <= after || last > target {
 			continue
 		}
-		if err := publisher.PublishSeal(ctx, filepath.Join(p.parts, entry.Name()), p.id, after+1, last); err != nil {
+		dir := filepath.Join(p.parts, entry.Name())
+		if p.checkpointPrefix == "" {
+			err = publisher.PublishSeal(ctx, dir, p.id, after+1, last)
+		} else {
+			err = publisher.PublishIntakeSeal(ctx, dir, p.id, after+1, last, p.journalLease)
+		}
+		if err != nil {
 			return err
 		}
 		after = last
@@ -130,9 +135,18 @@ func (p *PrometheusStore) closeBlockPublication() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	// The owner loop has stopped and already consumed the final seal result.
-	after, target := outbox.through.Load(), p.sealed
-	if after == target {
-		return nil
+	return p.publishCompletedSeals(ctx, p.sealed)
+}
+
+func (p *PrometheusStore) publishCompletedSeals(ctx context.Context, target uint64) error {
+	outbox := p.blockPublication
+	if after := outbox.through.Load(); after < target {
+		if err := p.publishSeals(ctx, outbox.publisher, after, target, outbox.through.Store); err != nil {
+			return err
+		}
 	}
-	return p.publishSeals(ctx, outbox.publisher, after, target, outbox.through.Store)
+	if p.checkpointPrefix != "" && outbox.checkpoint.Load() < target {
+		return p.publishIntakeCheckpoints(ctx, target)
+	}
+	return nil
 }

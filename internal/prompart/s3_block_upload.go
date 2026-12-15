@@ -88,7 +88,7 @@ func (p *S3BlockPublisher) publishUpload(ctx context.Context, dir string, m impo
 		}
 		parts = append(parts, publicationPart{name: entry.name(), pin: pin})
 	}
-	return p.publish(ctx, root, shard, raw, parts)
+	return p.publish(ctx, root, shard, raw, parts, nil)
 }
 
 func (p *S3BlockPublisher) uploadKey(tenant, id string) string {
@@ -98,6 +98,14 @@ func (p *S3BlockPublisher) uploadKey(tenant, id string) string {
 // PublishSeal publishes the canonical recovery manifest. Local checkpoint
 // and journal files have their own durability and are outside this inventory.
 func (p *S3BlockPublisher) PublishSeal(ctx context.Context, dir string, owner v2part.PartID, first, last uint64) error {
+	return p.publishSeal(ctx, dir, owner, first, last, nil)
+}
+
+func (p *S3BlockPublisher) PublishIntakeSeal(ctx context.Context, dir string, owner v2part.PartID, first, last uint64, lease *IntakeJournalLease) error {
+	return p.publishSeal(ctx, dir, owner, first, last, lease.SealCommitContext)
+}
+
+func (p *S3BlockPublisher) publishSeal(ctx context.Context, dir string, owner v2part.PartID, first, last uint64, fence func(context.Context) (context.Context, context.CancelFunc, error)) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
@@ -119,7 +127,7 @@ func (p *S3BlockPublisher) PublishSeal(ctx context.Context, dir string, owner v2
 			name: name, pin: pin, membership: m.Membership[name], late: m.LateObjects[name],
 		})
 	}
-	return p.publish(ctx, root, p.sealKey(owner, last), raw, parts)
+	return p.publish(ctx, root, p.sealKey(owner, last), raw, parts, fence)
 }
 
 func (p *S3BlockPublisher) sealKey(owner v2part.PartID, last uint64) string {
@@ -145,7 +153,7 @@ func (p *S3BlockPublisher) verifyCommit(ctx context.Context, key string, pin v2p
 	return nil
 }
 
-func (p *S3BlockPublisher) publish(ctx context.Context, root *os.Root, shard string, raw []byte, parts []publicationPart) error {
+func (p *S3BlockPublisher) publish(ctx context.Context, root *os.Root, shard string, raw []byte, parts []publicationPart, fence func(context.Context) (context.Context, context.CancelFunc, error)) error {
 	ctx, cancel := context.WithTimeout(ctx, p.limit)
 	defer cancel()
 	pin := sha256.Sum256(raw)
@@ -169,6 +177,14 @@ func (p *S3BlockPublisher) publish(ctx context.Context, root *os.Root, shard str
 	}
 	if err := p.put(ctx, s3ObjectKey(shard, "manifest", pin), bytes.NewReader(raw), int64(len(raw)), pin); err != nil {
 		return err
+	}
+	if fence != nil {
+		call, cancel, err := fence(ctx)
+		if err != nil {
+			return err
+		}
+		defer cancel()
+		ctx = call
 	}
 	return p.put(ctx, shard, bytes.NewReader(pin[:]), int64(len(pin)), sha256.Sum256(pin[:]))
 }

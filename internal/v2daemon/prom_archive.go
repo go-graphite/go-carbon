@@ -143,8 +143,11 @@ func (p *PrometheusStore) startArchive(now time.Time) {
 	n := 0
 	cutoff := now.Add(-a.policy.MinAge).UnixMilli()
 	for n < min(len(a.recent), maxInputs) && a.recent[n].view.ArchiveEligible(cutoff) {
-		if p.blockPublication != nil && a.recent[n].file.sequence > p.blockPublication.through.Load() {
-			break
+		if publication := p.blockPublication; publication != nil {
+			last := a.recent[n].file.sequence
+			if last > publication.through.Load() || p.checkpointPrefix != "" && last > publication.checkpoint.Load() {
+				break
+			}
 		}
 		n++
 	}

@@ -3,6 +3,7 @@ package v2daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,7 +68,7 @@ func (p *PrometheusStore) bindJournal(cfg *prompart.IntakeJournalConfig) error {
 	return syncPrometheusDir(filepath.Dir(path))
 }
 
-func (p *PrometheusStore) openJournalArchive(ctx context.Context, cfg *prompart.IntakeJournalConfig) error {
+func (p *PrometheusStore) openJournalArchive(ctx context.Context, cfg *prompart.IntakeJournalConfig, blockPrefix string) error {
 	if err := p.bindJournal(cfg); err != nil || cfg == nil {
 		return err
 	}
@@ -75,9 +76,20 @@ func (p *PrometheusStore) openJournalArchive(ctx context.Context, cfg *prompart.
 	if err != nil {
 		return err
 	}
-	p.journalLease, err = archive.Claim(ctx)
+	if p.checkpointPrefix == "" {
+		p.journalLease, err = archive.Claim(ctx)
+	} else {
+		binding, _ := json.Marshal([]string{p.checkpointPrefix, blockPrefix})
+		p.journalLease, err = archive.ClaimCheckpoint(ctx, sha256.Sum256(binding), p.id, cfg.RequireExisting)
+	}
 	if err != nil {
 		return fmt.Errorf("claim Prometheus S3 journal: %w", err)
+	}
+	if p.checkpointPrefix != "" {
+		frontier := p.journalLease.CheckpointFrontier()
+		p.id = frontier.Owner
+		p.checkpointRemote = frontier.Checkpoint
+		return nil
 	}
 	return p.restoreJournalArchive(ctx, cfg.RequireExisting)
 }
@@ -97,7 +109,11 @@ func (p *PrometheusStore) restoreJournalArchive(ctx context.Context, requireExis
 	for len(local) != 0 && local[0].sequence <= retired.through {
 		local = local[1:]
 	}
-	if retired.through != 0 {
+	var frontier uint64
+	if p.checkpointPrefix != "" {
+		frontier = p.journalLease.CheckpointFrontier().Journal
+	}
+	if retired.through != 0 && p.checkpointPrefix == "" {
 		// Make sure a retired root still points at its original stream.
 		if _, err := p.journalLease.Read(ctx, promSequence("request", 1)); err != nil {
 			return fmt.Errorf("verify retired Prometheus S3 journal stream: %w", err)
@@ -107,7 +123,7 @@ func (p *PrometheusStore) restoreJournalArchive(ctx context.Context, requireExis
 		name := promSequence("request", first)
 		frame, err := p.journalLease.Read(ctx, name)
 		if errors.Is(err, fs.ErrNotExist) {
-			if len(local) != 0 || first == 1 && requireExisting {
+			if first <= frontier || len(local) != 0 || first == 1 && requireExisting {
 				return fmt.Errorf("missing archived Prometheus journal group %s", name)
 			}
 			return p.journalLease.CheckTail(ctx, name)
@@ -120,6 +136,9 @@ func (p *PrometheusStore) restoreJournalArchive(ctx context.Context, requireExis
 			return fmt.Errorf("verify archived Prometheus journal group %s: %w", name, err)
 		}
 		next := first + uint64(len(records))
+		if next <= first || first <= frontier && next-1 > frontier {
+			return fmt.Errorf("archived Prometheus journal group %s crosses the acknowledged frontier", name)
+		}
 		if len(local) != 0 && local[0].sequence == first {
 			data, err := os.ReadFile(local[0].path)
 			if err != nil {
@@ -149,7 +168,12 @@ func (p *PrometheusStore) writePromJournal(first uint64, payloads [][]byte) erro
 		return p.writer.Write(path, first, payloads)
 	}
 	return p.writer.WriteBefore(path, first, payloads, func(frame []byte) error {
-		err := p.journalLease.Commit(context.Background(), name, frame)
+		var err error
+		if p.checkpointPrefix == "" {
+			err = p.journalLease.Commit(context.Background(), name, frame)
+		} else {
+			err = p.journalLease.CommitCheckpointGroup(context.Background(), name, first, first+uint64(len(payloads))-1, frame)
+		}
 		switch {
 		case err == nil:
 			return nil

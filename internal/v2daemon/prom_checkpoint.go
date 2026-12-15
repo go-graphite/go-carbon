@@ -75,8 +75,9 @@ func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.Flo
 		p.checkpointStage("before-checkpoint")
 	}
 	var zero v2part.Digest
+	portable := p.portableCheckpoint
 	magic := promCheckpointMagic
-	if p.retireJournal {
+	if portable {
 		magic = promCheckpointRetirableMagic
 	}
 	header := append([]byte(magic), p.id[:]...)
@@ -122,7 +123,7 @@ func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.Flo
 		footer = binary.LittleEndian.AppendUint64(footer, uint64(info.Size()))
 		footer = binary.LittleEndian.AppendUint64(footer, uint64(info.ModTime().UnixNano()))
 	}
-	if p.retireJournal {
+	if portable {
 		footer = protowire.AppendBytes(footer, delta.auxiliary)
 	}
 	// Old float-only checkpoints have no extension and keep their format.
@@ -150,7 +151,7 @@ func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.Flo
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return zero, err
 	}
-	if err := prompart.WriteFloatSealIndexes(ctx, dir, seal, p.retireJournal); err != nil {
+	if err := prompart.WriteFloatSealIndexes(ctx, dir, seal, portable); err != nil {
 		return zero, err
 	}
 	temp := filepath.Join(dir, promCheckpointName+".tmp")
@@ -246,7 +247,7 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 	manifest := seal.ManifestDigest()
 	magic := string(in.bytes(len(promCheckpointMagic)))
 	portable := magic == promCheckpointRetirableMagic
-	if (!portable && (magic != promCheckpointMagic || p.retireJournal || first <= p.retired.through)) ||
+	if (!portable && (magic != promCheckpointMagic || p.retireJournal || p.checkpointPrefix != "" || first <= p.retired.through)) ||
 		last == math.MaxUint64 || !bytes.Equal(in.bytes(len(p.id)), p.id[:]) ||
 		binary.LittleEndian.Uint64(in.bytes(8)) != first ||
 		binary.LittleEndian.Uint64(in.bytes(8)) != last ||
@@ -321,7 +322,7 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 				return 0, err
 			}
 			if uint64(info.Size()) != binary.LittleEndian.Uint64(group[1:]) ||
-				uint64(info.ModTime().UnixNano()) != binary.LittleEndian.Uint64(group[9:]) {
+				last > p.checkpointRemote && uint64(info.ModTime().UnixNano()) != binary.LittleEndian.Uint64(group[9:]) {
 				return 0, fmt.Errorf("%w: journal group %d changed", errPromCheckpoint, expected)
 			}
 			if !portable && groupAuxiliary {

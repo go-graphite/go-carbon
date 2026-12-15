@@ -45,6 +45,8 @@ type PrometheusConfig struct {
 	ActivityTimeout  time.Duration
 	checkpointStage  func(string)
 	retentionStage   func(string)
+
+	IntakeCheckpointPrefix string
 }
 
 type promRequest struct {
@@ -135,6 +137,10 @@ type PrometheusStore struct {
 	rows, bytes      int
 	pendingBlocks    int
 	sealing          chan promSealResult
+
+	portableCheckpoint bool
+	checkpointPrefix   string
+	checkpointRemote   uint64
 }
 
 // OpenPrometheusStore replays the journal under the exclusive native root
@@ -156,6 +162,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 	}
+	if err := prompart.ValidateIntakeCheckpoint(cfg.IntakeCheckpointPrefix, cfg.JournalS3, cfg.BlockS3); err != nil {
+		return nil, err
+	}
 	if err := cfg.Reader.Validate(); err != nil {
 		return nil, err
 	}
@@ -172,13 +181,15 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		checkpoints:   filepath.Join(cfg.Path, "prometheus", "checkpoints"),
 		retireJournal: cfg.RetireJournal, checkpointStage: cfg.checkpointStage,
 		rulerEnabled: cfg.RulerGenerations, rulerNow: cfg.rulerNow,
-		archive:   promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
-		retention: promRetention{stage: cfg.retentionStage},
-		cutover:   maps.Clone(cfg.Cutover),
-		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
-		tenantMax: make(map[string]int64),
-		heads:     make(map[string]*promHeadCensus),
-		limits:    cfg.Limits, activityTimeout: cfg.ActivityTimeout, rates: make(map[string]promTenantIngestionRates),
+		portableCheckpoint: cfg.RetireJournal || cfg.IntakeCheckpointPrefix != "",
+		checkpointPrefix:   cfg.IntakeCheckpointPrefix,
+		archive:            promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
+		retention:          promRetention{stage: cfg.retentionStage},
+		cutover:            maps.Clone(cfg.Cutover),
+		latest:             promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
+		tenantMax:          make(map[string]int64),
+		heads:              make(map[string]*promHeadCensus),
+		limits:             cfg.Limits, activityTimeout: cfg.ActivityTimeout, rates: make(map[string]promTenantIngestionRates),
 		aux:    promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: cfg.MaxExemplars, recovering: true},
 		window: cfg.OutOfOrderWindow, interval: cfg.SealInterval, maxRows: cfg.SealMaxRows,
 		writes: make(chan promWrite), stop: make(chan struct{}), done: make(chan struct{}),
@@ -228,7 +239,16 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 	}
-	p.id, err = openPrometheusID(filepath.Join(cfg.Path, "prometheus"))
+	native := filepath.Dir(p.journal)
+	bootstrap := false
+	if p.checkpointPrefix == "" {
+		p.id, err = openPrometheusID(native)
+	} else {
+		p.id, err = decodePrometheusID(os.ReadFile(filepath.Join(native, "owner-id")))
+		if errors.Is(err, os.ErrNotExist) {
+			bootstrap, err = true, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -241,14 +261,45 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err != nil {
 		return nil, err
 	}
-	if err := p.openJournalArchive(ctx, cfg.JournalS3); err != nil {
+	var blockPrefix string
+	if cfg.BlockS3 != nil {
+		blockPrefix = cfg.BlockS3.Read.BlockUploadsPrefix
+	}
+	if err := p.openJournalArchive(ctx, cfg.JournalS3, blockPrefix); err != nil {
 		return nil, err
 	}
 	if err := p.openBlockPublication(cfg); err != nil {
 		return nil, err
 	}
+	if p.checkpointPrefix != "" {
+		if bootstrap {
+			if err := p.restoreIntakeCheckpoint(ctx); err != nil {
+				return nil, fmt.Errorf("restore Prometheus S3 intake checkpoint: %w", err)
+			}
+		}
+		if err := p.restoreJournalArchive(ctx, cfg.JournalS3.RequireExisting); err != nil {
+			return nil, err
+		}
+	}
 	if err := p.recover(ctx); err != nil {
 		return nil, err
+	}
+	if p.checkpointPrefix != "" {
+		frontier := p.journalLease.CheckpointFrontier().Journal
+		if p.sequence < frontier {
+			return nil, fmt.Errorf("recovered Prometheus sequence %d is behind acknowledged S3 journal frontier %d", p.sequence, frontier)
+		}
+		if err := p.journalLease.RecoverJournalFrontier(ctx, p.sequence); err != nil {
+			return nil, err
+		}
+	}
+	if bootstrap {
+		if err := writePrometheusID(native, p.id); err != nil {
+			return nil, err
+		}
+		if err := syncPrometheusDir(native); err != nil {
+			return nil, err
+		}
 	}
 	for tenant := range p.tenantMax {
 		p.headCensus(tenant)
@@ -294,31 +345,34 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 }
 
 func openPrometheusID(dir string) (id v2part.PartID, err error) {
-	name := filepath.Join(dir, "owner-id")
-	raw, err := os.ReadFile(name)
+	raw, err := os.ReadFile(filepath.Join(dir, "owner-id"))
 	if errors.Is(err, os.ErrNotExist) {
-		// A temporary ID is safe to remove. The directory is synced before
-		// an owner can produce any journal groups or sealed parts.
-		temp := name + ".tmp"
-		if err := os.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return id, err
-		}
 		if _, err := rand.Read(id[:]); err != nil {
 			return id, err
 		}
-		f, err := os.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return id, err
-		}
-		if _, err = f.Write(id[:]); err == nil {
-			err = f.Sync()
-		}
-		if err = errors.Join(err, f.Close()); err != nil {
-			return id, err
-		}
-		return id, os.Rename(temp, name)
+		return id, writePrometheusID(dir, id)
 	}
 	return decodePrometheusID(raw, err)
+}
+
+func writePrometheusID(dir string, id v2part.PartID) error {
+	// No journal groups can be appended until the final ID is durable.
+	name := filepath.Join(dir, "owner-id")
+	temp := name + ".tmp"
+	if err := os.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(id[:]); err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(temp, name)
 }
 
 func decodePrometheusID(raw []byte, err error) (id v2part.PartID, _ error) {
@@ -614,7 +668,7 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 			if len(req.batch) == 0 && req.aux.Empty() && len(req.head) == 0 && req.ruler == nil {
 				continue
 			}
-			if p.retireJournal && (!req.aux.Empty() || len(req.head) != 0 || req.ruler != nil) {
+			if p.portableCheckpoint && (!req.aux.Empty() || len(req.head) != 0 || req.ruler != nil) {
 				group.auxiliary = appendPromCheckpointAuxiliary(group.auxiliary, req)
 			}
 			if len(req.head) != 0 {

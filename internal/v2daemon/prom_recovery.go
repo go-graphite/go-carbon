@@ -247,7 +247,7 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 				return err
 			}
 			hasAux = hasAux || auxiliary.ruler != nil
-			if p.retireJournal && auxiliary.tenant != "" {
+			if p.portableCheckpoint && auxiliary.tenant != "" {
 				p.delta.auxiliary = appendPromCheckpointAuxiliary(p.delta.auxiliary, auxiliary)
 			}
 			for ordinal, late := range replay.late {

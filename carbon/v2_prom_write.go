@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/v2daemon"
 	promreceiver "github.com/go-graphite/go-carbon/receiver/prometheus"
 	"github.com/lomik/zapwriter"
@@ -20,14 +21,15 @@ import (
 
 type promWriteConfig struct {
 	promreceiver.Options
-	BlockUpload      *promBlockUploadConfig `toml:"block-upload,omitempty"`
-	Limits           prom.WriteLimits       `toml:"limits,omitempty"`
-	OverridesFile    string                 `toml:"overrides-file,omitempty"`
-	ActivityTimeout  *Duration              `toml:"active-series-idle-timeout,omitempty"`
-	OutOfOrderWindow *Duration              `toml:"out-of-order-time-window,omitempty"`
-	RetireJournal    bool                   `toml:"checkpoint-retire-journal,omitempty"`
-	ArchiveInterval  *Duration              `toml:"archive-interval,omitempty"`
-	ArchiveMinAge    *Duration              `toml:"archive-min-age,omitempty"`
+	BlockUpload            *promBlockUploadConfig `toml:"block-upload,omitempty"`
+	Limits                 prom.WriteLimits       `toml:"limits,omitempty"`
+	OverridesFile          string                 `toml:"overrides-file,omitempty"`
+	ActivityTimeout        *Duration              `toml:"active-series-idle-timeout,omitempty"`
+	OutOfOrderWindow       *Duration              `toml:"out-of-order-time-window,omitempty"`
+	IntakeCheckpointPrefix string                 `toml:"intake-checkpoint-prefix,omitempty"`
+	RetireJournal          bool                   `toml:"checkpoint-retire-journal,omitempty"`
+	ArchiveInterval        *Duration              `toml:"archive-interval,omitempty"`
+	ArchiveMinAge          *Duration              `toml:"archive-min-age,omitempty"`
 }
 
 // PrometheusWritable reports whether this daemon owns the remote-write intake and store.
@@ -78,6 +80,16 @@ func validateV2PromWritable(cfg *Config) error {
 		}
 	} else if v.PromPartsS3 != nil {
 		return errors.New("writable v2.prom-parts-s3 requires v2.prom-block-upload")
+	}
+	if p.IntakeCheckpointPrefix != "" {
+		var upload *prompart.S3BlockUploadConfig
+		if v.PromBlockUpload {
+			config := v.PromPartsS3.uploadConfig()
+			upload = &config
+		}
+		if err := prompart.ValidateIntakeCheckpoint(p.IntakeCheckpointPrefix, v.PromJournalS3.journalConfig(), upload); err != nil {
+			return err
+		}
 	}
 	if p.ArchiveInterval != nil && p.ArchiveInterval.Value() <= 0 ||
 		p.ArchiveMinAge != nil && (p.ArchiveInterval == nil || p.ArchiveMinAge.Value() < 0) {
@@ -142,6 +154,7 @@ func (app *App) startV2PromWritable() error {
 	cfg.MaxExemplars = options.MaxExemplars
 	cfg.RetireJournal = options.RetireJournal
 	cfg.RulerGenerations = options.RulerGenerations != nil
+	cfg.IntakeCheckpointPrefix = options.IntakeCheckpointPrefix
 	cfg.JournalS3 = v.PromJournalS3.journalConfig()
 	if v.PromBlockUpload {
 		upload := v.PromPartsS3.uploadConfig()
