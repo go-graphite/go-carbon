@@ -17,6 +17,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 type promOwnerAccounting interface {
@@ -29,8 +30,12 @@ func (l *CarbonserverListener) SetPromOwnerAccounting(accounting promOwnerAccoun
 }
 
 const (
-	promNativeCardinalityPrefix = "/prometheus/api/v1/cardinality/"
-	promCardinalityMaxBytes     = 400 << 20
+	promNativeCardinalityPrefix     = "/prometheus/api/v1/cardinality/"
+	promCardinalityMaxBytes         = 400 << 20
+	promCardinalityFrontendMaxBytes = 100 << 20
+
+	promCardinalityContentType  = "application/json"
+	promCardinalityStreamHeader = "X-Mimir-Stream-Grpc-Response"
 )
 
 var errPromActiveResponseTooLarge = errors.New("response too large: try increasing the requested shard count")
@@ -479,12 +484,38 @@ func writePromOwnerJSON(w http.ResponseWriter, v any, active bool) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
+	if active && rejectOversizePromCardinalityResponse(w, len(raw)) {
+		return
+	}
+	w.Header().Set("Content-Type", promCardinalityContentType)
 	if active {
 		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
-		w.Header().Set("X-Mimir-Stream-Grpc-Response", "true")
+		w.Header().Set(promCardinalityStreamHeader, "true")
 	}
 	_, _ = w.Write(raw)
+}
+
+// Mimir's querier checks the complete protobuf HTTP response before sending
+// it to the frontend. The distributor's separate limit applies earlier, while
+// collecting the series.
+func rejectOversizePromCardinalityResponse(w http.ResponseWriter, bodySize int) bool {
+	size := protowire.SizeTag(1) + protowire.SizeVarint(http.StatusOK) +
+		protowire.SizeTag(3) + protowire.SizeBytes(bodySize)
+	for _, header := range [...]struct{ name, value string }{
+		{"Content-Type", promCardinalityContentType},
+		{"Content-Length", strconv.Itoa(bodySize)},
+		{promCardinalityStreamHeader, "true"},
+	} {
+		headerSize := protowire.SizeTag(1) + protowire.SizeBytes(len(header.name)) +
+			protowire.SizeTag(2) + protowire.SizeBytes(len(header.value))
+		size += protowire.SizeTag(2) + protowire.SizeBytes(headerSize)
+	}
+	if size < promCardinalityFrontendMaxBytes {
+		return false
+	}
+	w.WriteHeader(http.StatusRequestEntityTooLarge)
+	_, _ = fmt.Fprintf(w, "response larger than the max message size (%d vs %d)", size, promCardinalityFrontendMaxBytes)
+	return true
 }
 
 func marshalPromActiveSeries(rows []labels.Labels) ([]byte, error) {

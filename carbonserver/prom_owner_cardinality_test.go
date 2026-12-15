@@ -99,3 +99,22 @@ func TestPromOwnerCardinalityHTTP(t *testing.T) {
 		}
 	}
 }
+
+func TestPromOwnerCardinalityFrontendLimit(t *testing.T) {
+	for _, tc := range []struct {
+		bodyBytes int
+		errorBody string
+	}{
+		{104857490, ""},
+		{104857491, "response larger than the max message size (104857600 vs 104857600)"},
+		{284596047, "response larger than the max message size (284596157 vs 104857600)"},
+	} {
+		res := httptest.NewRecorder()
+		if got := rejectOversizePromCardinalityResponse(res, tc.bodyBytes); got != (tc.errorBody != "") {
+			t.Fatalf("body of %d bytes: rejected = %t", tc.bodyBytes, got)
+		}
+		if tc.errorBody != "" && (res.Code != http.StatusRequestEntityTooLarge || res.Body.String() != tc.errorBody) {
+			t.Fatalf("body of %d bytes: got %d %q", tc.bodyBytes, res.Code, res.Body.String())
+		}
+	}
+}
