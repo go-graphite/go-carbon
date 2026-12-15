@@ -12,12 +12,13 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/promruler/rulelease"
 	"github.com/go-graphite/go-carbon/internal/promruler/ruler"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestate"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
 
-const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-read-url URL] [-notification-config FILE] [-rule-federation [-rule-federation-grants FILE]] [-tenant-federation] [-ownership local -ownership-dir DIR] [-listen 127.0.0.1:PORT]"
+const evaluateUsage = "promruler evaluate (-bucket-dir DIR | -bucket NAME) -tenant T -query-url URL -write-url URL [-read-url URL] [-notification-config FILE] [-rule-federation [-rule-federation-grants FILE]] [-tenant-federation] [-ownership local -ownership-dir DIR | -ownership s3 -ownership-ttl DURATION -ownership-max-clock-skew DURATION] [-listen 127.0.0.1:PORT]"
 
 func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("promruler evaluate", flag.ContinueOnError)
@@ -42,6 +43,8 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	flags.StringVar(&opts.QueryURL, "query-url", "", "full Prometheus instant-query URL, for example https://reader.example/api/v1/query")
 	flags.StringVar(&opts.QueryResultFormat, "query-result-format", "json", "instant-query result format: json or protobuf (requires a capability probe)")
 	flags.StringVar(&opts.WriteURL, "write-url", "", "full Prometheus remote-write URL, for example https://writer.example/api/v1/push")
+	flags.StringVar(&opts.WriteBearerTokenFile, "write-bearer-token-file", "", "bearer token file for the write endpoint")
+	flags.BoolVar(&opts.WriteRulerGenerations, "write-ruler-generations", false, "stamp writeback for an owner configured with ruler generation admission")
 	flags.StringVar(&opts.ReadURL, "read-url", "", "full Prometheus remote-read URL for the owner's ALERTS_FOR_STATE samples")
 	flags.DurationVar(&opts.ForOutageTolerance, "for-outage-tolerance", rulestate.DefaultOutageTolerance, "maximum outage lookback for alert state recovery")
 	flags.DurationVar(&opts.ForGracePeriod, "for-grace-period", rulestate.DefaultGracePeriod, "minimum pending time after recovery and minimum for duration eligible for recovery")
@@ -85,8 +88,17 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("load rule federation grants: %w", err)
 	}
-	if err := ownership.configure(&opts); err != nil {
-		return err
+	if ownership.mode == "s3" {
+		if err := ownership.validateS3(flags, s3Config.bucket, &opts); err != nil {
+			return err
+		}
+	} else {
+		if hasFlag(flags, "ownership-max-clock-skew") {
+			return errors.New("-ownership-max-clock-skew requires -ownership s3")
+		}
+		if err := ownership.configure(&opts); err != nil {
+			return err
+		}
 	}
 	var bucket interface {
 		rulestore.Bucket
@@ -94,6 +106,16 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 	}
 	if *dir != "" {
 		bucket, err = rulestore.OpenFilesystem(*dir)
+	} else if ownership.mode == "s3" {
+		client, clientErr := s3Config.client(ctx)
+		if clientErr != nil {
+			return clientErr
+		}
+		opts.Ownership, err = rulelease.OpenS3(client, s3Config.bucket, s3Config.prefix, opts.Tenant, ownership.ttl, ownership.skew)
+		if err != nil {
+			return err
+		}
+		bucket, err = rulestore.OpenS3(client, s3Config.bucket, s3Config.prefix, s3Config.cache)
 	} else {
 		bucket, err = s3Config.open(ctx)
 	}

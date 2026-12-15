@@ -71,7 +71,12 @@ func (e *Evaluator) place(ctx context.Context, next map[string]*worker) (map[str
 			relinquish[key] = "reassigned"
 			continue
 		}
-		token, err := store.Acquire(ctx, object)
+		var token rulelease.Token
+		if e.s3Ownership != nil {
+			token, err = e.s3Ownership.AcquireActivated(ctx, object, cur.slot(e.now()), e.activateRulerWrite)
+		} else {
+			token, err = store.Acquire(ctx, object)
+		}
 		if err == nil {
 			cur.lease = token
 			continue
@@ -143,7 +148,7 @@ func (e *Evaluator) leave() {
 	ctx, cancel := context.WithTimeout(context.Background(), e.opts.Timeout)
 	defer cancel()
 	if err := e.opts.Ownership.Leave(ctx); err != nil {
-		e.opts.Logger.Warn("leave local ownership roster", "err", err)
+		e.opts.Logger.Warn("leave rule ownership roster", "err", err)
 	}
 	for _, prev := range e.groups {
 		e.release(ctx, prev.lease)
@@ -180,9 +185,19 @@ func (e *Evaluator) evaluateRetirement(ctx context.Context, w *worker, deleted t
 		}
 		return
 	}
-	err = e.opts.Ownership.Retire(ctx, w.lease, func(owned context.Context) {
+	evaluate := func(owned context.Context, stampTick time.Time) {
+		owned, err := e.rulerWriteContext(owned, w, stampTick)
+		if err != nil {
+			e.opts.Logger.Warn("activate ruler generation for retirement", "group", w.lease.Key, "err", err)
+			return
+		}
 		rules.DefaultEvalIterationFunc(owned, w.group, deleted)
-	})
+	}
+	if e.s3Ownership != nil {
+		err = e.s3Ownership.RetireAt(ctx, w.lease, deleted, evaluate)
+	} else {
+		err = e.opts.Ownership.Retire(ctx, w.lease, func(owned context.Context) { evaluate(owned, deleted) })
+	}
 	if err != nil && ctx.Err() == nil {
 		e.opts.Logger.Warn("retire owned rule group", "group", w.lease.Key, "err", err)
 	}
@@ -200,5 +215,42 @@ func (e *Evaluator) observeSlot(ctx context.Context, w *worker, err error) {
 	default:
 		e.ownership.slots.WithLabelValues("error").Inc()
 		e.opts.Logger.Warn("claim rule evaluation", "group", w.lease.Key, "err", err)
+	}
+}
+
+// A promoted worker first runs an interrupted tick, or the latest due tick
+// if an existing group was between evaluations when its lease changed.
+func (e *Evaluator) scheduleS3(ctx context.Context, w *worker) {
+	interval := w.group.Interval()
+	tick := w.slot(e.now()).Add(interval)
+	for {
+		pending, last, err := e.s3Ownership.Recovery(ctx, w.lease)
+		e.observeSlot(ctx, w, err)
+		if err == nil {
+			if !pending.IsZero() {
+				tick = pending
+			} else if due := w.slot(e.now()); !last.IsZero() && due.After(last) {
+				tick = due
+			}
+			break
+		}
+		if !waitUntil(ctx, e.now().Add(e.opts.PollInterval), e.now) {
+			return
+		}
+	}
+	for waitUntil(ctx, tick, e.now) {
+		if err := e.evaluateTick(ctx, w, tick); err != nil && !errors.Is(err, rulelease.ErrClaimed) {
+			// A temporary outage before the first effect leaves the
+			// scheduled timestamp eligible for retry in this epoch.
+			if !waitUntil(ctx, e.now().Add(e.opts.PollInterval), e.now) {
+				return
+			}
+			continue
+		}
+		tick = tick.Add(interval)
+		if latest := w.slot(e.now()); latest.After(tick) {
+			e.ownership.slots.WithLabelValues("elapsed").Add(float64(latest.Sub(tick) / interval))
+			tick = latest
+		}
 	}
 }

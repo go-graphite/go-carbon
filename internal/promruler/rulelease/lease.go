@@ -1,4 +1,4 @@
-// Package rulelease coordinates whole rule groups among evaluators on one host.
+// Package rulelease coordinates rule group ownership and evaluation slots.
 package rulelease
 
 import (
@@ -28,7 +28,7 @@ type Token struct {
 func (t Token) Valid() bool { return t.Epoch != 0 }
 
 // Store is the authority for assignment and effects. Run and Retire persist
-// their claims before calling the function and hold ownership until it returns.
+// their claims before calling the function and fence its synchronous effects.
 type Store interface {
 	Heartbeat(context.Context) (Roster, error)
 	Leave(context.Context) error

@@ -23,6 +23,7 @@ const (
 	promJournalAuxiliary byte = 3
 	// This private auxiliary field is skipped by older journal readers.
 	promJournalHead      protowire.Number = 1000
+	promJournalRuler     protowire.Number = 1002
 	promJournalChunkRows                  = math.MaxUint16
 )
 
@@ -71,7 +72,7 @@ func (enc *promJournalEncoder) encode(req promRequest) ([]byte, error) {
 			raw = protowire.AppendBytes(raw, chunk.Bytes())
 		}
 	}
-	if len(late) != 0 || !req.aux.Empty() || len(req.head) != 0 {
+	if len(late) != 0 || !req.aux.Empty() || len(req.head) != 0 || req.ruler != nil {
 		raw = appendPromJournalAuxiliary(raw, req)
 		raw = append(raw, late...)
 	}
@@ -85,6 +86,10 @@ func appendPromJournalAuxiliary(raw []byte, req promRequest) []byte {
 		raw = protowire.AppendTag(raw, promJournalHead, protowire.BytesType)
 		raw = protowire.AppendBytes(raw, req.head)
 	}
+	if req.ruler != nil {
+		raw = protowire.AppendTag(raw, promJournalRuler, protowire.BytesType)
+		raw = protowire.AppendBytes(raw, appendPromRulerReceipt(nil, req.ruler))
+	}
 	return publicprom.AppendAuxiliary(raw, req.aux)
 }
 
@@ -96,6 +101,7 @@ type promJournalReplay struct {
 	chunk  chunkenc.XORChunk
 	iter   chunkenc.Iterator
 	late   map[int][]int64
+	ruler  func(string, *promRulerReceipt) error
 }
 
 func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, prom.WriteSeries, points.Point, *histogramwire.Histogram), aux func(string, publicprom.AuxiliaryBatch, int64), head func(string, []byte) error) error {
@@ -125,6 +131,23 @@ func (r *promJournalReplay) visit(raw []byte, unsealed bool, visit func(string, 
 					return protowire.ParseError(length)
 				}
 				if err := head(tenant, data); err != nil {
+					return err
+				}
+				raw = raw[size+length:]
+			}
+			if num, typ, size := protowire.ConsumeTag(raw); num == promJournalRuler {
+				if size < 0 || typ != protowire.BytesType || r.ruler == nil {
+					return errPromRulerReceipt
+				}
+				data, length := protowire.ConsumeBytes(raw[size:])
+				if length < 0 {
+					return protowire.ParseError(length)
+				}
+				receipt, err := decodePromRulerReceipt(data)
+				if err != nil {
+					return err
+				}
+				if err := r.ruler(tenant, receipt); err != nil {
 					return err
 				}
 				raw = raw[size+length:]

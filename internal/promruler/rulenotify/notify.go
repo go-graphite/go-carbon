@@ -17,6 +17,7 @@ import (
 	"github.com/prometheus/prometheus/notifier"
 	"github.com/prometheus/prometheus/rules"
 
+	"github.com/go-graphite/go-carbon/internal/promruler/rulelease"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulesapi"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulestore"
 )
@@ -29,6 +30,8 @@ type Tenant struct {
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
 
+	ownership func(context.Context, rulelease.Token) (time.Time, error)
+	delivery  *deliveryCounters
 	timeout   time.Duration
 	stopIO    context.CancelFunc
 	closeOnce sync.Once
@@ -37,7 +40,7 @@ type Tenant struct {
 	active    sync.WaitGroup
 }
 
-func NewTenant(owner string, cfg Config, logger *slog.Logger) (*Tenant, error) {
+func NewTenant(owner string, cfg Config, logger *slog.Logger, ownership *rulelease.S3) (*Tenant, error) {
 	if err := rulestore.ValidateTenant(owner); err != nil {
 		return nil, err
 	}
@@ -49,6 +52,10 @@ func NewTenant(owner string, cfg Config, logger *slog.Logger) (*Tenant, error) {
 		logger = slog.Default()
 	}
 	n := &Tenant{external: external, metrics: prometheus.NewRegistry(), timeout: cfg.Timeout}
+	if ownership != nil {
+		n.ownership = ownership.NotificationDeadline
+		n.delivery = &deliveryCounters{byTarget: make(map[string]deliveryCount)}
+	}
 	sendCtx, stopIO := context.WithCancel(context.Background())
 	n.stopIO = stopIO
 	n.manager = notifier.NewManager(&notifier.Options{
@@ -86,6 +93,16 @@ func NewTenant(owner string, cfg Config, logger *slog.Logger) (*Tenant, error) {
 				case <-ctx.Done():
 					return
 				}
+				if n.delivery != nil {
+					// Wait for the notifier to finish applying the snapshot
+					// before forgetting counters for removed destinations.
+					select {
+					case updates <- nil:
+						n.delivery.retain(n.manager.Alertmanagers())
+					case <-ctx.Done():
+						return
+					}
+				}
 				select {
 				case <-ticker.C:
 				case <-ctx.Done():
@@ -116,8 +133,22 @@ func (n *Tenant) send(lifetime, ctx context.Context, client *http.Client, req *h
 	if err := lifetime.Err(); err != nil {
 		return nil, err
 	}
+	var posted int
+	if n.ownership != nil {
+		count, deadline, err := n.filterOwned(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		posted = count
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 	req.Header.Set(rulesapi.TenantHeader, owner)
 	resp, err := client.Do(req.WithContext(ctx))
+	if posted != 0 {
+		n.delivery.record(req.URL.String(), posted, err != nil || resp.StatusCode/100 != 2)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -132,19 +163,28 @@ func (n *Tenant) send(lifetime, ctx context.Context, client *http.Client, req *h
 func (n *Tenant) ExternalURL() *url.URL { return n.external }
 
 func (n *Tenant) MetricsHandler() http.Handler {
-	return promhttp.HandlerFor(n.metrics, promhttp.HandlerOpts{})
+	return promhttp.HandlerFor(prometheus.GathererFunc(n.gather), promhttp.HandlerOpts{})
 }
 
 // Notify leaves resend scheduling, timestamps and labels with the rule engine.
 func (n *Tenant) Notify() rules.NotifyFunc {
 	forward := rules.SendAlerts(n.manager, n.external.String())
 	return func(ctx context.Context, expr string, alerts ...*rules.Alert) {
+		if len(alerts) == 0 {
+			return
+		}
 		for _, alert := range alerts {
 			if alert.ResolvedAt.IsZero() {
 				// The callback receives copies. Mimir advertises five
 				// intervals of validity where upstream advertises four.
 				alert.ValidUntil = alert.ValidUntil.Add(alert.ValidUntil.Sub(alert.LastSentAt) / 4)
 			}
+		}
+		if n.ownership != nil {
+			if pending, ok := ctx.Value(pendingKey{}).(*Pending); ok {
+				rules.SendAlerts(pending, n.external.String())(ctx, expr, alerts...)
+			}
+			return
 		}
 		forward(ctx, expr, alerts...)
 	}

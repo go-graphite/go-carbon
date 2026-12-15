@@ -91,7 +91,7 @@ func TestTenantAuthenticationAndWire(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			n, err := NewTenant(tc.owner, cfg, nil)
+			n, err := NewTenant(tc.owner, cfg, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -140,7 +140,7 @@ func TestQueueDropsOldestAndRecoversFrom503(t *testing.T) {
 	defer receiver.Close()
 	cfg := defaults()
 	cfg.AlertmanagerURL, cfg.QueueCapacity, cfg.MaxBatchSize = receiver.URL, 2, 1
-	n, err := NewTenant("owner", cfg, nil)
+	n, err := NewTenant("owner", cfg, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

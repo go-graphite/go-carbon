@@ -76,6 +76,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 		clear(p.tenantMax)
 		clear(p.heads)
 		clear(p.aux.tenants)
+		clear(p.rulerGenerations)
 		p.checkpointChain = v2part.Digest{}
 		// Once an older prefix has been retired it cannot be replayed.
 		// Reopen that valid prefix, then use the journal for the suffix.
@@ -181,7 +182,11 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 	}
 	defer decoder.Close()
 	var raw []byte
-	var replay promJournalReplay
+	var auxiliary promRequest
+	replay := promJournalReplay{ruler: func(tenant string, receipt *promRulerReceipt) error {
+		auxiliary.tenant, auxiliary.ruler = tenant, receipt
+		return p.restoreRulerReceipt(tenant, receipt)
+	}}
 	var rebuilding int
 	for _, file := range journal {
 		if p.journalLease != nil {
@@ -214,7 +219,7 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 			if err != nil {
 				return err
 			}
-			var auxiliary promRequest
+			auxiliary = promRequest{}
 			var batchTenant string
 			var offset int
 			err = replay.visit(raw, batches != nil, func(tenant string, series prom.WriteSeries, last points.Point, h *histogramwire.Histogram) {
@@ -238,6 +243,7 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 			if err != nil {
 				return err
 			}
+			hasAux = hasAux || auxiliary.ruler != nil
 			if p.retireJournal && auxiliary.tenant != "" {
 				p.delta.auxiliary = appendPromCheckpointAuxiliary(p.delta.auxiliary, auxiliary)
 			}
@@ -312,6 +318,10 @@ func (r *promCheckpointAuxReplay) restore(p *PrometheusStore, file promRecoveryF
 		return errPromCheckpoint
 	}
 	var found bool
+	r.replay.ruler = func(tenant string, receipt *promRulerReceipt) error {
+		found = true
+		return p.restoreRulerReceipt(tenant, receipt)
+	}
 	for _, record := range records {
 		r.raw, err = r.decoder.DecodeAll(record, r.raw[:0])
 		if err != nil {
