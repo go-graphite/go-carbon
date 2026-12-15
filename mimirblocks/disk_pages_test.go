@@ -163,6 +163,39 @@ func TestDiskPageBatchFitsBudget(t *testing.T) {
 	}
 }
 
+func TestDiskPageConcurrentWritesFitBudget(t *testing.T) {
+	size := int64(pageBytes)
+	cost := diskPageCost(size + diskPageChecksum)
+	disk, err := openDiskPages(t.TempDir(), 2*cost, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := disk.release(); err != nil {
+			t.Error(err)
+		}
+	})
+	const writers = 8
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Go(func() {
+			disk.write([32]byte{byte(i)}, bytes.Repeat([]byte{byte(i)}, int(size)))
+		})
+	}
+	wg.Wait()
+
+	if disk.bytes != 2*cost || disk.reserved != 0 || len(disk.writing) != 0 || len(disk.entries) != 2 {
+		t.Fatalf("cache entries=%d charged=%d reserved=%d writes=%d",
+			len(disk.entries), disk.bytes, disk.reserved, len(disk.writing))
+	}
+	for id := range disk.entries {
+		data := disk.read(id, size)
+		if !bytes.Equal(data, bytes.Repeat([]byte{id[0]}, int(size))) {
+			t.Fatalf("page %x did not round-trip", id)
+		}
+	}
+}
+
 type pageHTTPClient func(*http.Request) (*http.Response, error)
 
 func (f pageHTTPClient) Do(r *http.Request) (*http.Response, error) { return f(r) }

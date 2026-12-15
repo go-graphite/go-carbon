@@ -26,14 +26,17 @@ const diskPageChecksum = 4
 // The cache owns this versioned directory for the lifetime of the mount.
 // The LRU charges each page's file, including its checksum and block padding.
 type diskPages struct {
-	mu      sync.Mutex
-	dir     string
-	lock    fileutil.Releaser
-	refs    atomic.Int64
-	entries map[[sha256.Size]byte]*list.Element
-	lru     list.List
-	bytes   int64
-	limit   int64
+	mu       sync.Mutex
+	written  *sync.Cond
+	dir      string
+	lock     fileutil.Releaser
+	refs     atomic.Int64
+	entries  map[[sha256.Size]byte]*list.Element
+	writing  map[[sha256.Size]byte]bool
+	lru      list.List
+	bytes    int64
+	reserved int64
+	limit    int64
 }
 
 type diskPage struct {
@@ -64,7 +67,14 @@ func openDiskPages(dir string, budget int64, blocks int) (_ *diskPages, err erro
 			err = errors.Join(err, lock.Release())
 		}
 	}()
-	c := &diskPages{dir: dir, lock: lock, limit: budget, entries: make(map[[sha256.Size]byte]*list.Element)}
+	c := &diskPages{
+		dir:     dir,
+		lock:    lock,
+		limit:   budget,
+		entries: make(map[[sha256.Size]byte]*list.Element),
+		writing: make(map[[sha256.Size]byte]bool),
+	}
+	c.written = sync.NewCond(&c.mu)
 	c.refs.Store(int64(blocks))
 	if err := c.restore(); err != nil {
 		return nil, err
@@ -196,13 +206,47 @@ func (c *diskPages) read(id [sha256.Size]byte, size int64) []byte {
 func (c *diskPages) write(id [sha256.Size]byte, data []byte) {
 	size := int64(len(data)) + diskPageChecksum
 	cost := diskPageCost(size)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cost > c.limit || c.entries[id] != nil || c.makeRoom(cost) != nil {
+	if cost > c.limit {
 		return
 	}
-	sum := binary.BigEndian.AppendUint32(nil, diskPageCRC(id, data))
-	if writeHeader(c.name(id), data, sum) == nil {
+	c.mu.Lock()
+	for c.writing[id] || c.reserved > c.limit-cost {
+		c.written.Wait()
+	}
+	if c.entries[id] != nil || c.makeRoom(cost+c.reserved) != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.writing[id] = true
+	c.reserved += cost
+	c.mu.Unlock()
+
+	err := writeDiskPage(c.name(id), id, data)
+
+	c.mu.Lock()
+	c.reserved -= cost
+	delete(c.writing, id)
+	if err == nil {
 		c.add(diskPage{id, size})
 	}
+	c.written.Broadcast()
+	c.mu.Unlock()
+}
+
+func writeDiskPage(name string, id [sha256.Size]byte, data []byte) error {
+	// The mount owns the directory exclusively and only publishes complete
+	// writes to live readers. After a crash, reads reject incomplete files
+	// by length and checksum, so cache pages can skip the temporary rename.
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	var sum [diskPageChecksum]byte
+	binary.BigEndian.PutUint32(sum[:], diskPageCRC(id, data))
+	_, sumErr := f.Write(sum[:])
+	_, bodyErr := f.Write(data)
+	if err := errors.Join(sumErr, bodyErr, f.Close()); err != nil {
+		return errors.Join(err, os.Remove(name))
+	}
+	return nil
 }
