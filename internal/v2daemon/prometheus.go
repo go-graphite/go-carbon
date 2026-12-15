@@ -35,6 +35,7 @@ type PrometheusConfig struct {
 	Reader           prompart.ReaderOptions
 	MaxExemplars     int
 	Archive          *PrometheusArchivePolicy
+	JournalS3        *prompart.IntakeJournalConfig
 	RetireJournal    bool
 	Cutover          map[string]int64 // Lower inclusive write bound for mounted tenants.
 	Limits           *prom.WriteLimitPolicy
@@ -75,23 +76,25 @@ type promSealResult struct {
 // PrometheusStore owns the local remote-write journal and native parts. Its
 // commit loop serializes admission, request offsets and head publication.
 type PrometheusStore struct {
-	reader      *prompart.Reader
-	indexed     bool
-	root        *os.File
-	id          v2part.PartID
-	journal     string
-	parts       string
-	checkpoints string
-	archive     promArchive
-	retention   promRetention
-	cutover     map[string]int64
-	encoder     promJournalEncoder
-	writer      inputlog.RequestGroupWriter
-	writes      chan promWrite
-	stop        chan struct{}
-	done        chan struct{}
-	closed      sync.Once
-	err         error
+	reader         *prompart.Reader
+	indexed        bool
+	root           *os.File
+	id             v2part.PartID
+	journal        string
+	parts          string
+	checkpoints    string
+	archive        promArchive
+	retention      promRetention
+	cutover        map[string]int64
+	encoder        promJournalEncoder
+	writer         inputlog.RequestGroupWriter
+	journalLease   *prompart.IntakeJournalLease
+	archivePending *promJournalCommit
+	writes         chan promWrite
+	stop           chan struct{}
+	done           chan struct{}
+	closed         sync.Once
+	err            error
 
 	sequence, sealed uint64
 	latest           promLatest
@@ -133,6 +136,11 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if cfg.Archive != nil && (cfg.Archive.Interval <= 0 || cfg.Archive.MinAge < 0) || len(cfg.Cutover) != 0 && cfg.Archive == nil {
 		return nil, errors.New("invalid writable Prometheus archive policy")
 	}
+	if cfg.JournalS3 != nil {
+		if err := cfg.JournalS3.Validate(); err != nil {
+			return nil, err
+		}
+	}
 	if err := cfg.Reader.Validate(); err != nil {
 		return nil, err
 	}
@@ -161,6 +169,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	}
 	defer func() {
 		if err != nil {
+			if p.journalLease != nil {
+				err = errors.Join(err, p.journalLease.Close())
+			}
 			err = errors.Join(err, p.reader.Close(), lock.Close())
 			if p.encoder.zstd != nil {
 				p.encoder.zstd.Close()
@@ -214,8 +225,16 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err != nil {
 		return nil, err
 	}
+	if err := p.openJournalArchive(ctx, cfg.JournalS3); err != nil {
+		return nil, err
+	}
 	if err := p.recover(ctx); err != nil {
 		return nil, err
+	}
+	if p.journalLease != nil {
+		if err := p.journalLease.Check(ctx); err != nil {
+			return nil, err
+		}
 	}
 	p.aux.recovering = false
 	// Mimir rebuilds quota-managed metadata from subsequent writes.
@@ -370,6 +389,12 @@ func (p *PrometheusStore) run() {
 		retentionTicks = retention.C
 		p.startRetention(time.Now())
 	}
+	var journalTicks <-chan time.Time
+	if p.journalLease != nil {
+		renew := time.NewTicker(5 * time.Second)
+		defer renew.Stop()
+		journalTicks = renew.C
+	}
 	var archiveTicks <-chan time.Time
 	if p.archive.policy != nil {
 		archive := time.NewTicker(p.archive.policy.Interval)
@@ -395,6 +420,11 @@ func (p *PrometheusStore) run() {
 				p.finishSeal(<-p.sealing)
 			}
 			return
+		case <-journalTicks:
+			err := p.journalLease.Check(context.Background())
+			if err != nil {
+				zapwriter.Logger("prometheus").Warn("refresh S3 journal ownership", zap.Error(err))
+			}
 		case <-limitTicks:
 			if err := p.limits.Reload(); err != nil {
 				zapwriter.Logger("prometheus").Warn("reload tenant write limits", zap.Error(err))
@@ -434,6 +464,24 @@ func (p *PrometheusStore) run() {
 	}
 }
 
+// A failed archive PUT can leave an object behind. Keep the one prepared
+// group until its exact frame is reconciled, before admitting other writes.
+type promJournalCommit struct {
+	batches     map[string][]prom.WriteSeries
+	payloads    [][]byte
+	auxRequests [inputlog.MaxRequestGroup]promRequest
+	hasAux      bool
+	auxiliary   []byte
+	ingestion   [inputlog.MaxRequestGroup]promJournalIngestion
+}
+
+type promJournalIngestion struct {
+	tenant string
+	now    time.Time
+	count  int
+	rule   bool
+}
+
 func (p *PrometheusStore) commit(writes []promWrite) {
 	if p.err == nil && p.sealing != nil && (p.rows >= p.maxRows || p.bytes >= promPendingBytes) {
 		p.finishSeal(<-p.sealing)
@@ -441,15 +489,26 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 	}
 	var rejected [inputlog.MaxRequestGroup]error
 	p.accountingMu.Lock()
-	if p.err == nil {
-		batches := make(map[string][]prom.WriteSeries)
+	var commitErr error
+	if p.err == nil && p.journalLease != nil {
+		if p.archivePending != nil {
+			commitErr = p.finishPromJournal(p.archivePending, nil)
+			if commitErr == nil {
+				p.archivePending = nil
+			}
+		} else {
+			// Duplicate-only writes have no new frame to publish, but an
+			// expired owner must still refuse them.
+			commitErr = p.journalLease.Check(context.Background())
+		}
+	}
+	if p.err == nil && commitErr == nil {
+		group := promJournalCommit{
+			batches:  make(map[string][]prom.WriteSeries),
+			payloads: make([][]byte, 0, len(writes)),
+		}
 		accepted := make(map[string][]points.Point)
-		payloads := make([][]byte, 0, len(writes))
-		var auxRequests [inputlog.MaxRequestGroup]promRequest
-		hasAux := false
-		var auxiliary []byte
 		var metadata promMetadataAdmission
-		var ingested [inputlog.MaxRequestGroup]int
 		for i, w := range writes {
 			limits := p.writeLimits(w.tenant)
 			var census *promSeriesLimitIndex
@@ -472,7 +531,7 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 			if len(req.aux.Metadata) != 0 && limits != nil && !req.otlp && (limits.MaxMetadataPerUser > 0 || limits.MaxMetadataPerMetric > 0) {
 				req.aux.Metadata = metadata.admit(p.aux.tenants[req.tenant], req.tenant, req.aux.Metadata, req.arrival, *limits)
 			}
-			ingested[i] = req.ingested
+			group.ingestion[i] = promJournalIngestion{req.tenant, req.now, req.ingested, req.rule}
 			if len(req.aux.Series) != 0 {
 				req.aux.Series, rejected[i] = p.admitExemplarSeries(req.tenant, req.aux.Series, rejected[i])
 			}
@@ -480,60 +539,85 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 				continue
 			}
 			if p.retireJournal && (!req.aux.Empty() || len(req.head) != 0) {
-				auxiliary = appendPromCheckpointAuxiliary(auxiliary, req)
+				group.auxiliary = appendPromCheckpointAuxiliary(group.auxiliary, req)
 			}
 			if len(req.head) != 0 {
-				hasAux = true
+				group.hasAux = true
 			}
 			if !req.aux.Empty() {
-				hasAux = true
-				auxRequests[i] = req
+				group.hasAux = true
+				group.auxRequests[i] = req
 			}
 			payload, err := p.encoder.encode(req)
 			if err != nil {
 				p.err = err
 				break
 			}
-			payloads = append(payloads, payload)
-			batches[req.tenant] = append(batches[req.tenant], req.batch...)
-		}
-		if p.err == nil && len(payloads) != 0 {
-			first := p.sequence + 1
-			if err := p.writer.Write(filepath.Join(p.journal, promSequence("request", first)), first, payloads); err != nil {
-				// A failed sync can have an uncertain outcome. Stop
-				// accepting writes and let recovery decide the frontier.
-				p.err = fmt.Errorf("commit Prometheus request group: %w", err)
-			} else {
-				p.sequence += uint64(len(payloads))
-				p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: hasAux})
-				p.delta.auxiliary = append(p.delta.auxiliary, auxiliary...)
-				p.bytes += len(auxiliary)
-				p.err = p.publishHead(batches)
-				if p.err == nil && hasAux {
-					p.auxMu.Lock()
-					for i, req := range auxRequests[:len(writes)] {
-						reject := p.aux.apply(req.tenant, req.aux, req.arrival)
-						if rejected[i] == nil {
-							rejected[i] = reject
-						}
-					}
-					p.auxMu.Unlock()
-				}
-			}
+			group.payloads = append(group.payloads, payload)
+			group.batches[req.tenant] = append(group.batches[req.tenant], req.batch...)
 		}
 		if p.err == nil {
-			for i, count := range ingested[:len(writes)] {
-				if count != 0 {
-					p.recordPromIngestion(writes[i].tenant, writes[i].now, count, writes[i].rule)
-				}
+			commitErr = p.finishPromJournal(&group, &rejected)
+			if errors.Is(commitErr, errPromJournalRetry) {
+				p.archivePending = new(promJournalCommit)
+				*p.archivePending = group
 			}
 		}
 	}
-	p.accountingFailed = p.err != nil
-	p.accountingMu.Unlock()
-	for i, write := range writes {
-		write.result <- promWriteResult{rejected[i], p.err}
+	if p.err != nil {
+		commitErr = p.err
 	}
+	p.accountingFailed = p.err != nil || p.archivePending != nil
+	p.accountingMu.Unlock()
+	if commitErr != nil && p.journalLease != nil {
+		zapwriter.Logger("prometheus").Warn("S3 journal write unavailable", zap.Error(commitErr))
+		commitErr = errors.Join(prom.ErrWriteOwnerUnavailable, commitErr)
+	}
+	for i, write := range writes {
+		write.result <- promWriteResult{rejected[i], commitErr}
+	}
+}
+
+func (p *PrometheusStore) finishPromJournal(group *promJournalCommit, rejected *[inputlog.MaxRequestGroup]error) error {
+	if len(group.payloads) != 0 {
+		first := p.sequence + 1
+		if err := p.writePromJournal(first, group.payloads); err != nil {
+			err = fmt.Errorf("commit Prometheus request group: %w", err)
+			if !errors.Is(err, errPromJournalRetry) {
+				// A failed local sync can have an uncertain outcome. Stop
+				// accepting writes and let recovery decide the frontier.
+				p.err = err
+			}
+			return err
+		}
+		p.sequence += uint64(len(group.payloads))
+		p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: group.hasAux})
+		p.delta.auxiliary = append(p.delta.auxiliary, group.auxiliary...)
+		p.bytes += len(group.auxiliary)
+		p.err = p.publishHead(group.batches)
+		if p.err != nil {
+			return p.err
+		}
+		if group.hasAux {
+			p.auxMu.Lock()
+			for i, req := range group.auxRequests {
+				if req.aux.Empty() {
+					continue
+				}
+				reject := p.aux.apply(req.tenant, req.aux, req.arrival)
+				if rejected != nil && rejected[i] == nil {
+					rejected[i] = reject
+				}
+			}
+			p.auxMu.Unlock()
+		}
+	}
+	for _, req := range group.ingestion {
+		if req.count != 0 {
+			p.recordPromIngestion(req.tenant, req.now, req.count, req.rule)
+		}
+	}
+	return nil
 }
 
 func (p *PrometheusStore) publishHead(batches map[string][]prom.WriteSeries) error {
@@ -560,7 +644,7 @@ func (p *PrometheusStore) publishHead(batches map[string][]prom.WriteSeries) err
 }
 
 func (p *PrometheusStore) startSeal() {
-	if p.err != nil || p.sealing != nil || p.sequence == p.sealed {
+	if p.err != nil || p.archivePending != nil || p.sealing != nil || p.sequence == p.sealed {
 		return
 	}
 	first, last, pending := p.sealed+1, p.sequence, p.pending
@@ -621,6 +705,9 @@ func (p *PrometheusStore) Close() error {
 		close(p.stop)
 		<-p.done
 		p.encoder.zstd.Close()
+		if p.journalLease != nil {
+			p.err = errors.Join(p.err, p.journalLease.Close())
+		}
 		p.err = errors.Join(p.err, p.reader.Close(), p.root.Close())
 	})
 	return p.err

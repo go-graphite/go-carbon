@@ -338,7 +338,15 @@ func appendWriteV1(ctx context.Context, sink typedSink, req writeSeriesCollector
 	return sink.AppendPrometheusTyped(ctx, req.tenant, req.batch, aux, req.now)
 }
 
+// Mimir returns this response when no durable ingester is available.
+const writeOwnerUnavailable = "send data to ingesters: DoBatch: InstancesCount <= 0"
+
 func writeResult(w http.ResponseWriter, r *http.Request, invalid, rejected, err error) {
+	if errors.Is(err, prom.ErrWriteOwnerUnavailable) {
+		w.Header().Set("Retry-After", retryAfter(r.Header.Get("Retry-Attempt")))
+		http.Error(w, writeOwnerUnavailable, http.StatusInternalServerError)
+		return
+	}
 	if err != nil {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "durable write unavailable", http.StatusServiceUnavailable)

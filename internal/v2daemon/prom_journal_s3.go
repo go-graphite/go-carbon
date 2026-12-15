@@ -1,0 +1,162 @@
+package v2daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"github.com/go-graphite/go-carbon/internal/filesync"
+	"github.com/go-graphite/go-carbon/internal/inputlog"
+	"github.com/go-graphite/go-carbon/internal/prompart"
+)
+
+const promJournalBinding = "journal-archive.json"
+
+func (p *PrometheusStore) bindJournal(cfg *prompart.IntakeJournalConfig) error {
+	path := filepath.Join(filepath.Dir(p.journal), promJournalBinding)
+	var identity []byte
+	if cfg != nil {
+		identity, _ = json.Marshal([]string{cfg.Client.Region, cfg.Bucket, cfg.Prefix, cfg.Client.Endpoint})
+	}
+	old, err := os.ReadFile(path)
+	if !errors.Is(err, fs.ErrNotExist) {
+		if err != nil {
+			return err
+		}
+		if cfg == nil || !bytes.Equal(old, identity) {
+			return errors.New("cannot disable or change a bound Prometheus S3 journal")
+		}
+		return nil
+	}
+	if cfg == nil {
+		return nil
+	}
+	for _, dir := range []string{p.parts, p.journal, p.checkpoints, p.archive.dir} {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) && dir == p.archive.dir {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if len(entries) != 0 {
+			return errors.New("Prometheus S3 journal requires an empty local owner root")
+		}
+	}
+	temp := path + ".tmp"
+	f, err := os.OpenFile(temp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp)
+	_, err = f.Write(identity)
+	if err == nil {
+		err = filesync.File(f)
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(temp, path); err != nil {
+		return err
+	}
+	return syncPrometheusDir(filepath.Dir(path))
+}
+
+func (p *PrometheusStore) openJournalArchive(ctx context.Context, cfg *prompart.IntakeJournalConfig) error {
+	if err := p.bindJournal(cfg); err != nil || cfg == nil {
+		return err
+	}
+	archive, err := prompart.OpenIntakeJournal(ctx, *cfg)
+	if err != nil {
+		return err
+	}
+	p.journalLease, err = archive.Claim(ctx)
+	if err != nil {
+		return fmt.Errorf("claim Prometheus S3 journal: %w", err)
+	}
+	return p.restoreJournalArchive(ctx, cfg.RequireExisting)
+}
+
+// Reconcile S3's committed suffix before the local checkpoint and journal
+// replay runs. G56 can skip locally retired groups only after verifying its
+// checksum-bound marker against the checkpoint during normal recovery.
+func (p *PrometheusStore) restoreJournalArchive(ctx context.Context, requireExisting bool) error {
+	retired, err := p.readJournalRetirement()
+	if err != nil {
+		return err
+	}
+	local, err := promRecoveryFiles(p.journal, "request", false)
+	if err != nil {
+		return err
+	}
+	for len(local) != 0 && local[0].sequence <= retired.through {
+		local = local[1:]
+	}
+	if retired.through != 0 {
+		// Make sure a retired root still points at its original stream.
+		if _, err := p.journalLease.Read(ctx, promSequence("request", 1)); err != nil {
+			return fmt.Errorf("verify retired Prometheus S3 journal stream: %w", err)
+		}
+	}
+	for first := retired.through + 1; first != 0; {
+		name := promSequence("request", first)
+		frame, err := p.journalLease.Read(ctx, name)
+		if errors.Is(err, fs.ErrNotExist) {
+			if len(local) != 0 || first == 1 && requireExisting {
+				return fmt.Errorf("missing archived Prometheus journal group %s", name)
+			}
+			return p.journalLease.CheckTail(ctx, name)
+		}
+		if err != nil {
+			return fmt.Errorf("read archived Prometheus journal group %s: %w", name, err)
+		}
+		records, err := inputlog.ParseRequestSegment(frame, first)
+		if err != nil {
+			return fmt.Errorf("verify archived Prometheus journal group %s: %w", name, err)
+		}
+		next := first + uint64(len(records))
+		if len(local) != 0 && local[0].sequence == first {
+			data, err := os.ReadFile(local[0].path)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(data, frame) {
+				return fmt.Errorf("local Prometheus journal differs from S3 at %s", name)
+			}
+			local = local[1:]
+		} else if err := inputlog.RestoreRequestSegment(filepath.Join(p.journal, name), frame); err != nil {
+			return err
+		}
+		if len(local) != 0 && local[0].sequence < next {
+			return fmt.Errorf("local Prometheus journal overlaps archived group %s", name)
+		}
+		first = next
+	}
+	return errors.New("Prometheus S3 journal sequence exhausted")
+}
+
+var errPromJournalRetry = errors.New("Prometheus S3 journal receipt unavailable")
+
+func (p *PrometheusStore) writePromJournal(first uint64, payloads [][]byte) error {
+	name := promSequence("request", first)
+	path := filepath.Join(p.journal, name)
+	if p.journalLease == nil {
+		return p.writer.Write(path, first, payloads)
+	}
+	return p.writer.WriteBefore(path, first, payloads, func(frame []byte) error {
+		err := p.journalLease.Commit(context.Background(), name, frame)
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, prompart.ErrIntakeFenced), errors.Is(err, prompart.ErrIntakeJournalConflict):
+			return err
+		default:
+			return errors.Join(errPromJournalRetry, err)
+		}
+	})
+}
