@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,10 +29,10 @@ type floatSealManifest struct {
 	Source      v2part.Provenance
 	Parts       []string
 	LabelBounds map[string]sourceBounds `json:",omitempty"`
-	// Optional metadata for rare late writes. The manifest digest authenticates
-	// it alongside the part identities and existing checkpoint chain.
-	Late       map[string]map[int][]int64 `json:",omitempty"`
-	Membership map[string]blob            `json:",omitempty"`
+	// Late is the legacy inline metadata keyed by tenant.
+	Late        map[string]map[int][]int64 `json:",omitempty"`
+	Membership  map[string]blob            `json:",omitempty"`
+	LateObjects map[string]blob            `json:",omitempty"`
 }
 
 // FloatSeal owns an open, verified generation until installed in its reader.
@@ -83,12 +84,6 @@ func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, 
 			m.Membership = make(map[string]blob, len(head.blocks))
 		}
 		for _, b := range head.blocks {
-			if len(b.part.late) != 0 {
-				if m.Late == nil {
-					m.Late = make(map[string]map[int][]int64)
-				}
-				m.Late[b.tenant] = b.part.late
-			}
 			if err := root.Mkdir("part", 0700); err != nil {
 				return err
 			}
@@ -100,6 +95,20 @@ func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, 
 			if err != nil {
 				return errors.Join(err, part.Close())
 			}
+			name := hex.EncodeToString(digest[:])
+			if len(b.part.late) != 0 {
+				ref, err := writeFloatLate(ctx, part, b.part.late)
+				if err != nil {
+					return errors.Join(err, part.Close())
+				}
+				if m.LateObjects == nil {
+					m.LateObjects = make(map[string]blob)
+				}
+				m.LateObjects[name] = ref
+			}
+			if err := syncDirectory(part); err != nil {
+				return errors.Join(err, part.Close())
+			}
 			p, openErr := openFloatPart(ctx, part, digest, m.Source, indexed, &rows)
 			if openErr == nil {
 				p.late = b.part.late
@@ -108,7 +117,6 @@ func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, 
 			if err := errors.Join(openErr, part.Close()); err != nil {
 				return err
 			}
-			name := hex.EncodeToString(digest[:])
 			m.Membership[name] = membership
 			if err := root.Rename("part", name); err != nil {
 				return err
@@ -309,9 +317,6 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 		return digest, rows, blob{}, err
 	}
 	membership, err := rows.membership.write(root)
-	if err == nil {
-		err = syncDirectory(root)
-	}
 	if indexed && err == nil {
 		rows.index = compactFloatIndex(&index.index)
 	}
@@ -375,20 +380,14 @@ func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, f
 		if ref, ok := m.Membership[name]; ok && openErr == nil {
 			p.membership, openErr = readOwnerMembership(ctx, part, p.desc, ref)
 		}
+		if openErr == nil {
+			p.late, openErr = openFloatSealLate(ctx, part, m, name, p.desc)
+		}
 		if err := errors.Join(openErr, part.Close()); err != nil {
 			if p.data != nil {
 				err = errors.Join(err, p.data.Close())
 			}
 			return FloatSeal{}, err
-		}
-		p.late = m.Late[p.desc.Tenant]
-		for row, times := range p.late {
-			if row < 0 || uint64(row) >= p.desc.SourceRows || len(times) == 0 {
-				if p.data != nil {
-					_ = p.data.Close()
-				}
-				return FloatSeal{}, errors.New("invalid late sample row in Prometheus seal manifest")
-			}
 		}
 		seal.blocks = append(seal.blocks, floatSealReadBlock(p, m.LabelBounds))
 		if m.LabelBounds != nil {
@@ -451,7 +450,26 @@ func readFloatSealManifest(root *os.Root, id v2part.PartID, first, last uint64, 
 			return floatSealManifest{}, v2part.Digest{}, errors.New("membership index without a writable part")
 		}
 	}
+	for name, ref := range m.LateObjects {
+		if _, ok := seen[name]; !ok || stream != floatIntakeStream || len(m.Late) != 0 ||
+			ref.Name != floatLateName(ref.SHA256) || ref.Bytes < uint64(len(floatLateMagic)+3) || ref.Bytes >= math.MaxInt {
+			return floatSealManifest{}, v2part.Digest{}, errFloatLate
+		}
+	}
 	return m, sha256.Sum256(raw), nil
+}
+
+func openFloatSealLate(ctx context.Context, part *os.Root, m floatSealManifest, name string, desc partDescriptor) (map[int][]int64, error) {
+	if ref, ok := m.LateObjects[name]; ok {
+		return readFloatLate(ctx, part, desc.SourceRows, ref)
+	}
+	late := m.Late[desc.Tenant]
+	for row, times := range late {
+		if row < 0 || uint64(row) >= desc.SourceRows || len(times) == 0 {
+			return nil, errors.New("invalid late sample row in Prometheus seal manifest")
+		}
+	}
+	return late, nil
 }
 
 func openFloatPart(ctx context.Context, root *os.Root, digest v2part.Digest, source v2part.Provenance, indexed bool, built *sealedPart) (out sealedPart, err error) {

@@ -143,6 +143,13 @@ func TestOwnerMembershipBoundsMatchLegacy(t *testing.T) {
 		if err := json.Unmarshal(raw, &manifest); err != nil {
 			t.Fatal(err)
 		}
+		manifest.Late = map[string]map[int][]int64{tenant: head.blocks[0].part.late}
+		for name, ref := range manifest.LateObjects {
+			if err := os.Remove(filepath.Join(dir, name, ref.Name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		manifest.LateObjects = nil
 		for name := range manifest.Membership {
 			if err := os.Remove(filepath.Join(dir, name, ownerMembershipFile)); err != nil {
 				t.Fatal(err)
