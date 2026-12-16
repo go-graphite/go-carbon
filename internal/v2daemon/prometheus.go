@@ -20,7 +20,6 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2root"
 	"github.com/go-graphite/go-carbon/points"
 	publicprom "github.com/go-graphite/go-carbon/prom"
-	"github.com/klauspost/compress/zstd"
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"
 )
@@ -65,7 +64,8 @@ type promRequest struct {
 
 type promWrite struct {
 	promRequest
-	result chan promWriteResult
+	result      chan promWriteResult
+	speculative *promJournalSpeculation
 }
 
 type promWriteResult struct {
@@ -96,6 +96,7 @@ type PrometheusStore struct {
 	retention        promRetention
 	cutover          map[string]int64
 	encoder          promJournalEncoder
+	journalEncoders  chan *promJournalEncoder
 	writer           inputlog.RequestGroupWriter
 	journalLease     *prompart.IntakeJournalLease
 	archivePending   *promJournalCommit
@@ -263,9 +264,17 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 	}
-	p.encoder.zstd, err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
+	p.encoder.zstd, err = newPromJournalZstd()
 	if err != nil {
 		return nil, err
+	}
+	p.journalEncoders = make(chan *promJournalEncoder, promJournalSpeculativeEncoders)
+	for range cap(p.journalEncoders) {
+		encoder, err := newPromJournalZstd()
+		if err != nil {
+			return nil, err
+		}
+		p.journalEncoders <- &promJournalEncoder{zstd: encoder}
 	}
 	var blockPrefix string
 	if cfg.BlockS3 != nil {
@@ -455,7 +464,23 @@ func (p *PrometheusStore) AppendPrometheusOTLP(ctx context.Context, tenant strin
 }
 
 func (p *PrometheusStore) enqueue(ctx context.Context, req promRequest) (error, error) {
-	w := promWrite{req, make(chan promWriteResult, 1)}
+	w := promWrite{promRequest: req, result: make(chan promWriteResult, 1)}
+	if size := req.speculativeJournalSize(); size != 0 && ctx.Err() == nil {
+		select {
+		case <-p.stop:
+		case encoder := <-p.journalEncoders:
+			// Hold the slot through the ACK to bound both scratch and
+			// payloads waiting for the owner.
+			defer func() {
+				if w.speculative != nil {
+					<-w.speculative.done
+				}
+				p.journalEncoders <- encoder
+			}()
+			w.speculative = encoder.speculate(req, size)
+		default:
+		}
+	}
 	select {
 	case <-p.stop:
 		return nil, os.ErrClosed
@@ -679,7 +704,7 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 				group.hasAux = true
 				group.auxRequests[i] = req
 			}
-			payload, err := p.encoder.encode(req)
+			payload, err := p.encoder.encodeAdmitted(w, req)
 			if err != nil {
 				p.err = err
 				break

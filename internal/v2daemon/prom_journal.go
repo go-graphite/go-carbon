@@ -32,7 +32,99 @@ type promJournalEncoder struct {
 	raw  []byte
 }
 
+const (
+	promJournalSpeculativeEncoders  = 4
+	promJournalSpeculativeRawLimit  = 2 << 20
+	promJournalSpeculativeMinSeries = 128
+)
+
+func newPromJournalZstd() (*zstd.Encoder, error) {
+	return zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
+}
+
+// Speculate on wide scalar requests. The size estimate bounds the scratch
+// buffer using 20 bytes per XOR point and 32 bytes per series for framing.
+// Narrow requests amortize labels over many points and can take the late path.
+func (req promRequest) speculativeJournalSize() int {
+	if len(req.batch) < promJournalSpeculativeMinSeries || !req.aux.Empty() || len(req.head) != 0 || req.rule || req.ruler != nil || req.otlp {
+		return 0
+	}
+	if len(req.tenant) > promJournalSpeculativeRawLimit-10 {
+		return 0
+	}
+	remaining := promJournalSpeculativeRawLimit - protowire.SizeBytes(len(req.tenant))
+	for _, series := range req.batch {
+		if len(series.Samples) != 0 || series.Created != 0 || !series.Late.Empty() ||
+			len(series.Data) == 0 || len(series.Name) > remaining-32 {
+			return 0
+		}
+		remaining -= len(series.Name) + 32
+		if len(series.Data) > remaining/20 {
+			return 0
+		}
+		remaining -= 20 * len(series.Data)
+	}
+	return promJournalSpeculativeRawLimit - remaining
+}
+
+type promJournalSpeculation struct {
+	done    chan struct{}
+	payload []byte
+}
+
+func (enc *promJournalEncoder) speculate(req promRequest, size int) *promJournalSpeculation {
+	if cap(enc.raw) < size {
+		enc.raw = make([]byte, 0, size)
+	}
+	// Snapshot the canonical bytes before admission can compact the sample
+	// slices in place. Compression then reads only the encoder's buffer.
+	raw, err := enc.encodeRaw(req)
+	if err != nil {
+		// The owner decides whether the admitted request needs encoding and
+		// reports an encoder error if it does.
+		return nil
+	}
+	result := &promJournalSpeculation{done: make(chan struct{})}
+	go func() {
+		result.payload = enc.zstd.EncodeAll(raw, nil)
+		close(result.done)
+	}()
+	return result
+}
+
+func (enc *promJournalEncoder) encodeAdmitted(w promWrite, req promRequest) ([]byte, error) {
+	if w.speculative != nil && req.unchangedScalarJournal(w.promRequest) {
+		<-w.speculative.done
+		return w.speculative.payload, nil
+	}
+	return enc.encode(req)
+}
+
+func (req promRequest) unchangedScalarJournal(submitted promRequest) bool {
+	if len(req.head) != 0 || len(req.batch) != len(submitted.batch) {
+		return false
+	}
+	// Admission preserves the submitted order of series. With no created
+	// samples it can only remove points, and only sorts surviving points
+	// when they include late arrivals. Tenant, names and arrival are copied.
+	// The submit path excludes auxiliary data and ruler receipts.
+	for i, series := range req.batch {
+		if len(series.Data) != len(submitted.batch[i].Data) || !series.Late.Empty() {
+			return false
+		}
+	}
+	return true
+}
+
 func (enc *promJournalEncoder) encode(req promRequest) ([]byte, error) {
+	raw, err := enc.encodeRaw(req)
+	if err != nil {
+		return nil, err
+	}
+	return enc.zstd.EncodeAll(raw, nil), nil
+}
+
+func (enc *promJournalEncoder) encodeRaw(req promRequest) ([]byte, error) {
 	tenant := req.tenant
 	if tenant == "" || !utf8.ValidString(tenant) {
 		return nil, errors.New("Prometheus tenant must be nonempty UTF-8")
@@ -77,7 +169,7 @@ func (enc *promJournalEncoder) encode(req promRequest) ([]byte, error) {
 		raw = append(raw, late...)
 	}
 	enc.raw = raw
-	return enc.zstd.EncodeAll(raw, nil), nil
+	return raw, nil
 }
 
 func appendPromJournalAuxiliary(raw []byte, req promRequest) []byte {
