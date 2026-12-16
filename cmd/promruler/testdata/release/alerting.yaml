@@ -1,0 +1,10 @@
+name: release-alerting
+interval: 100ms
+rules:
+  - alert: ReleaseSmokeHigh
+    expr: release_smoke_input > 3
+    for: 2s
+    labels:
+      severity: smoke
+    annotations:
+      summary: Generated release smoke input is above 3

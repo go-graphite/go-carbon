@@ -1,0 +1,11 @@
+route:
+  receiver: release-webhook
+  group_by: [alertname]
+  group_wait: 0s
+  group_interval: 200ms
+  repeat_interval: 1m
+receivers:
+  - name: release-webhook
+    webhook_configs:
+      - url: '${RELEASE_WEBHOOK_URL}'
+        send_resolved: true
