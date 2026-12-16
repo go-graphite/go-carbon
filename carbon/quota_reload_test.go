@@ -146,15 +146,11 @@ func TestQuotaReloadIntervalConfig(t *testing.T) {
 	}
 	for _, interval := range []time.Duration{0, time.Minute, -time.Second} {
 		t.Run(interval.String(), func(t *testing.T) {
-			path := testConfig(t, t.TempDir())
-			cfg, err := ReadConfig(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			path, cfg := readTestConfig(t, t.TempDir())
 			cfg.Whisper.QuotasReloadInterval = Duration{interval}
 			writeBatchingConfig(t, path, cfg)
 			app := New(path)
-			err = app.ParseConfig()
+			err := app.ParseConfig()
 			if interval < 0 {
 				if err == nil || !strings.Contains(err.Error(), "quotas-reload-interval") {
 					t.Fatalf("negative interval accepted: %v", err)

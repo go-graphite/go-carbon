@@ -18,6 +18,7 @@ const (
 	serialTestProcess testProcessSchedule = iota
 	parallelTestProcess
 	lifecycleTestProcess
+	exclusiveLifecycleTestProcess
 )
 
 // Storage integration processes are memory intensive. Bound their fanout even
@@ -32,7 +33,7 @@ var crashTestSlots = make(chan struct{}, 4)
 
 func isolatedCrashTestProcess(t *testing.T) bool {
 	t.Helper()
-	return isolatedTestProcessMode(t, parallelTestProcess, crashTestSlots)
+	return isolatedTestProcessMode(t, lifecycleTestProcess, crashTestSlots)
 }
 
 func limitCrashTest(t *testing.T) {
@@ -110,6 +111,11 @@ func isolatedLifecycleCase(t *testing.T) bool {
 	return isolatedTestProcessMode(t, lifecycleTestProcess, nil)
 }
 
+func isolatedExclusiveLifecycleCase(t *testing.T) bool {
+	t.Helper()
+	return isolatedTestProcessMode(t, exclusiveLifecycleTestProcess, nil)
+}
+
 // Wall-clock handoff tests model a bounded sender buffer. Run those processes
 // exclusively so competing storage startups do not consume the simulated outage
 // budget before the handoff itself can run.
@@ -134,17 +140,18 @@ func isolatedTestProcessMode(t *testing.T, schedule testProcessSchedule, slots c
 	for _, name := range []string{"test.parallel", "test.short", "test.skip"} {
 		args = append(args, "-"+name+"="+flag.Lookup(name).Value.String())
 	}
-	parallel := schedule != serialTestProcess
+	parallel := schedule == parallelTestProcess || schedule == lifecycleTestProcess
+	lifecycle := schedule == lifecycleTestProcess || schedule == exclusiveLifecycleTestProcess
 	run := func() error { return runCarbonTestProcess(t, args, parallel, slots) }
 	var err error
-	if schedule == lifecycleTestProcess && startStorageTestsEarly {
+	if lifecycle && startStorageTestsEarly {
 		// Admission must not block subtest registration at the parallel barrier.
 		done := make(chan error, 1)
 		go func() { done <- run() }()
 		t.Parallel()
 		err = <-done
 	} else {
-		if parallel {
+		if parallel || lifecycle {
 			t.Parallel()
 		}
 		err = run()

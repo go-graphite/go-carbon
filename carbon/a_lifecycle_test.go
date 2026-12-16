@@ -32,8 +32,7 @@ func TestDumpStopStopsPersisterAlongsideWarmup(t *testing.T) {
 }
 
 func TestIncrementalBuckydPreservesOwnershipAndMixedIndex(t *testing.T) {
-	parallelTestMatrix(t)
-	testIncrementalBuckydPreservesOwnershipAndMixedIndex(t)
+	runLifecycleMatrix(t, "Buckyd ownership across index formats", testIncrementalBuckydPreservesOwnershipAndMixedIndex)
 }
 
 func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {

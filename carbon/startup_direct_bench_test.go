@@ -72,7 +72,7 @@ func TestStartupDirectProductionShape(t *testing.T) {
 	}
 	wg.Wait()
 	t.Logf("prepared_names=%d raw_frames=%d", len(raw[0])*batch*clients, len(raw[0])*clients)
-	s, address := captureFixture(t)
+	s, address := captureFixtureWithPolicy(t, startupPolicy)
 	app := New("")
 	app.Config = NewConfig()
 	app.Config.InputLog.Enabled = true

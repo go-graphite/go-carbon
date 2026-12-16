@@ -484,7 +484,11 @@ func TestStartupResumeSelectsCursorWithoutOriginalManifest(t *testing.T) {
 func TestStartupResumeGracefulLegacyRecords(t *testing.T) {
 	requireFullCarbonTest(t)
 	t.Parallel()
-	s, _ := resumeCaptureFixture(t)
+	s, _ := captureFixtureWithPolicy(t, func(string) startupCapturePolicy {
+		// The input is two legacy records in one file. One appender
+		// suffices, but DumpStop still needs the inherited receiver.
+		return chooseStartupPolicy(1, 8<<20, 1<<30)
+	})
 	want := releaseCrashPoints()
 	var raw []byte
 	for _, data := range [][]points.Point{want.Data[:32], want.Data[32:]} {
@@ -559,7 +563,6 @@ func TestStartupResumeGracefulLegacyRecords(t *testing.T) {
 	app3.Config, app3.Cache, app3.startupInput = NewConfig(), cache.New(), last
 	app3.finishStartupInput(app3.Cache)
 	awaitCapture(t, func() bool { return last.historyReady.Load() })
-
 }
 
 func TestStartupResumePartialJournalSnapshot(t *testing.T) {

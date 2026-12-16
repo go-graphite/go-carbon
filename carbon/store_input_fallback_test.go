@@ -355,7 +355,7 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 			if tc.successor == "old" {
 				// Legacy successors must reopen input within the sender's
 				// bounded outage window. Keep other storage starts out of it.
-				if isolatedTestProcessSerial(t) {
+				if isolatedExclusiveLifecycleCase(t) {
 					return
 				}
 			} else if isolatedFallbackTestProcess(t) {

@@ -15,7 +15,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -556,7 +555,7 @@ func startupCrashAppFixture(t *testing.T, direct bool) (string, *Config) {
 	path, cfg := newIncrementalAppConfig(t, schema)
 	// App.Start sets GOMAXPROCS process-wide. Use the same value for each
 	// concurrent recovery and for the setup apps that run before them.
-	cfg.Common.MaxCPU = runtime.GOMAXPROCS(0)
+	cfg.Common.MaxCPU = testAppCPUs
 	cfg.Whisper.OutOfOrder = true
 	// Keep migration paused with an unconverted source outside the test
 	// metrics. Only the direct cases need originals for those metrics.
@@ -568,7 +567,7 @@ func startupCrashAppFixture(t *testing.T, direct bool) (string, *Config) {
 	return path, cfg
 }
 
-func startupCrashSeed(t *testing.T, stamp int64, direct bool) string {
+func startupCrashSeed(t *testing.T, stamp int64, direct bool) *Config {
 	t.Helper()
 	path, cfg := startupCrashAppFixture(t, direct)
 	// Clone only the mutable recovery state. The schema and the paused
@@ -605,7 +604,13 @@ func startupCrashSeed(t *testing.T, stamp int64, direct bool) string {
 		t.Fatal(err)
 	}
 	old.Stop()
-	return path
+	// Each stage starts with the same serialized configuration that the
+	// predecessor used. Parse it once before cloning private paths.
+	cfg, err := ReadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }
 
 func startupCrashOracle(t *testing.T, stamp int64, variant string) map[string]startupCrashAnswer {
@@ -680,22 +685,37 @@ func readStartupCrashAnswer(t *testing.T, app *App, name string, stamp int64) st
 }
 
 func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
-	parallelTestMatrix(t)
-	// Prepare both closed predecessor stores and the uninterrupted results
-	// once. Each stage clones its seed and opens ephemeral listener ports.
+	runLifecycleMatrix(t, "startup input crash recovery", testStartupInputCrashArchivesMatchUninterrupted)
+}
+
+func testStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
+	// Each stage clones a closed predecessor and opens ephemeral listener
+	// ports. Only stages with the same input sequence share an oracle.
 	stamp := time.Now().Unix() - 10
 	legacy := startupCrashSeed(t, stamp, false)
 	direct := startupCrashSeed(t, stamp, true)
-	answers := make(map[string]map[string]startupCrashAnswer)
+	type oracle struct {
+		once    sync.Once
+		answers map[string]startupCrashAnswer
+	}
+	oracles := make(map[string]*oracle)
 	for _, stage := range startupCrashStages {
 		variant := startupCrashOracleCase(stage)
-		if answers[variant] == nil {
-			answers[variant] = startupCrashOracle(t, stamp, variant)
+		if oracles[variant] == nil {
+			oracles[variant] = &oracle{}
 		}
 	}
 	for _, stage := range startupCrashStages {
 		t.Run(stage, func(t *testing.T) {
 			parallelTestMatrix(t)
+			variant := startupCrashOracleCase(stage)
+			ref := oracles[variant]
+			ref.once.Do(func() { ref.answers = startupCrashOracle(t, stamp, variant) })
+			if ref.answers == nil {
+				t.Fatalf("uninterrupted reference failed for %s", variant)
+			}
+			// Waiting for a shared reference must leave slots available to
+			// stages with a different reference.
 			limitCrashTest(t)
 			seed := legacy
 			if strings.HasPrefix(stage, "direct_") {
@@ -764,7 +784,7 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 			for _, name := range startupCrashNames {
 				// Confirmation can precede asynchronous read index publication.
 				awaitCapture(t, func() bool { return actual.Carbonserver.MetricExists(name) })
-				want := answers[startupCrashOracleCase(stage)][name]
+				want := ref.answers[name]
 				got := readStartupCrashAnswer(t, actual, name, stamp)
 				if !reflect.DeepEqual(got.archives, want.archives) {
 					t.Fatalf("%s archives differ after %s (checkpoint attached: %t, sources before restart: %v):\ngot %+v\nwant %+v",
@@ -778,17 +798,14 @@ func TestStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 	}
 }
 
-func cloneStartupCrashSeed(t *testing.T, seedPath, stage string) (string, *Config) {
+func cloneStartupCrashSeed(t *testing.T, seed *Config, stage string) (string, *Config) {
 	t.Helper()
 	root := t.TempDir()
 	state := filepath.Join(root, "state")
-	if err := cloneCrashFixture(filepath.Join(filepath.Dir(seedPath), "state"), state); err != nil {
+	if err := cloneCrashFixture(filepath.Dir(seed.Whisper.StoreDir), state); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := ReadConfig(seedPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg := *seed
 	cfg.Whisper.StoreDir = filepath.Join(state, filepath.Base(cfg.Whisper.StoreDir))
 	cfg.Whisper.StoreMigrationControlFile = filepath.Join(root, filepath.Base(cfg.Whisper.StoreMigrationControlFile))
 	cfg.Carbonserver.FileListCache = filepath.Join(state, filepath.Base(cfg.Carbonserver.FileListCache))
@@ -797,10 +814,10 @@ func cloneStartupCrashSeed(t *testing.T, seedPath, stage string) (string, *Confi
 	if stage == "after_pending_retirement" || stage == "during_pending_retirement" {
 		cfg.Whisper.StoreSyncInterval = &Duration{time.Hour}
 	}
-	incrementalLease(t, cfg, 2, 0)
+	incrementalLease(t, &cfg, 2, 0)
 	path := filepath.Join(root, "go-carbon.conf")
-	writeSharedConfig(t, path, cfg)
-	return path, cfg
+	writeSharedConfig(t, path, &cfg)
+	return path, &cfg
 }
 
 // startupReaderConn lets the real receiver consume deterministic input without

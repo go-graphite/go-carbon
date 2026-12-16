@@ -30,11 +30,15 @@ func TestStartupHistoryPipelineStoredDifferential(t *testing.T) {
 	bits := []uint64{0, 1 << 63, 1, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000042}
 	var epochs [3][]byte
 	var want []points.Point
-	for i := range 180 {
-		p := points.OnePoint(name, math.Float64frombits(bits[i%len(bits)]), int64(1700000000+i%23))
+	// Revisit a timestamp within each epoch and reuse all timestamps across
+	// epochs, well beyond the pipeline's two reusable buffers.
+	const timestamps = 23
+	const framesPerEpoch = timestamps + 1
+	for i := range len(epochs) * framesPerEpoch {
+		p := points.OnePoint(name, math.Float64frombits(bits[i%len(bits)]), int64(1700000000+i%timestamps))
 		p.Add(math.Float64frombits(bits[(i+1)%len(bits)]), p.Data[0].Timestamp)
 		want = append(want, p.Data...)
-		epoch := i / 60
+		epoch := i / framesPerEpoch
 		epochs[epoch] = append(epochs[epoch], capturetest.Encode(enc, p.AppendBinary(nil), nil, len(p.Data))...)
 	}
 	replay := func(pipeline bool) *cache.Cache {

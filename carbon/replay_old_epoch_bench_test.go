@@ -88,7 +88,7 @@ func TestReplayFixOldEpochTCP(t *testing.T) {
 	if err = old.close(); err != nil {
 		t.Fatal(err)
 	}
-	s, address := captureFixture(t)
+	s, address := captureFixtureWithPolicy(t, startupPolicy)
 	paths, err := filepath.Glob(oldPath + ".capture-*.tail.bin")
 	if err != nil {
 		t.Fatal(err)
