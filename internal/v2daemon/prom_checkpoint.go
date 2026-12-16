@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/go-graphite/go-carbon/internal/filesync"
@@ -21,6 +24,9 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
 	publicprom "github.com/go-graphite/go-carbon/prom"
+	"github.com/klauspost/compress/zstd"
+	"github.com/lomik/zapwriter"
+	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -29,6 +35,11 @@ const (
 	promCheckpointMagic          = "GCPSEAL1"
 	promCheckpointRetirableMagic = "GCPSEAL2"
 	promCheckpointLimit          = 256 << 20
+
+	// Compress the local representation without changing the link digest or
+	// the remote format. The frame may be slightly larger than its input.
+	promCheckpointCompressedMagic = "GCPSEALZ"
+	promCheckpointStoredLimit     = promCheckpointLimit + 1<<20
 
 	// Group sizes use at most five bits. The high bit marks groups with
 	// metadata, exemplars or head census changes to replay from the journal.
@@ -151,48 +162,168 @@ func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.Flo
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return zero, err
 	}
-	if err := prompart.WriteFloatSealIndexes(ctx, dir, seal, portable); err != nil {
+	compact := p.compactLocalCheckpoints()
+	if !compact {
+		if err := prompart.WriteFloatSealIndexes(ctx, dir, seal, portable); err != nil {
+			return zero, err
+		}
+	}
+	hash := sha256.New()
+	for _, raw := range [][]byte{header, delta.updates, footer} {
+		_, _ = hash.Write(raw)
+	}
+	sum := v2part.Digest(hash.Sum(nil))
+	if err := p.publishCheckpoint(dir, compact, header, delta.updates, footer, sum[:]); err != nil {
 		return zero, err
 	}
+	return sum, nil
+}
+
+func (p *PrometheusStore) compactLocalCheckpoints() bool {
+	return p.retireJournal && p.journalLease == nil
+}
+
+func (p *PrometheusStore) publishCheckpoint(dir string, compressed bool, chunks ...[]byte) error {
 	temp := filepath.Join(dir, promCheckpointName+".tmp")
 	if err := os.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return zero, err
+		return err
 	}
 	f, err := os.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return zero, err
+		return err
 	}
 	defer os.Remove(temp)
-	hash := sha256.New()
-	out := io.MultiWriter(f, hash)
-	for _, raw := range [][]byte{header, delta.updates, footer} {
-		if _, err = out.Write(raw); err != nil {
-			break
-		}
-	}
-	sum := v2part.Digest(hash.Sum(nil))
-	if err == nil {
-		_, err = f.Write(sum[:])
+	if compressed {
+		err = writeCompressedPromCheckpoint(f, chunks)
+	} else {
+		err = writePromCheckpointChunks(f, chunks)
 	}
 	if err == nil {
 		err = filesync.File(f)
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
-		return zero, err
+		return err
 	}
 	if p.checkpointStage != nil {
 		p.checkpointStage("before-rename")
 	}
 	if err := os.Rename(temp, filepath.Join(dir, promCheckpointName)); err != nil {
-		return zero, err
+		return err
 	}
 	if p.checkpointStage != nil {
 		p.checkpointStage("after-rename")
 	}
 	if err := syncPrometheusDir(dir); err != nil {
-		return zero, err
+		return err
 	}
-	return sum, syncPrometheusDir(p.checkpoints)
+	return syncPrometheusDir(p.checkpoints)
+}
+
+func writePromCheckpointChunks(w io.Writer, chunks [][]byte) error {
+	for _, raw := range chunks {
+		if _, err := w.Write(raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var promCheckpointEncoders = sync.Pool{
+	New: func() any {
+		encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
+		if err != nil {
+			panic(err) // The options above are constant and valid.
+		}
+		return encoder
+	},
+}
+
+func writeCompressedPromCheckpoint(w io.Writer, chunks [][]byte) error {
+	size := 0
+	for _, chunk := range chunks {
+		size += len(chunk)
+	}
+	header := binary.LittleEndian.AppendUint32([]byte(promCheckpointCompressedMagic), uint32(size))
+	if _, err := w.Write(header); err != nil {
+		return err
+	}
+	encoder := promCheckpointEncoders.Get().(*zstd.Encoder)
+	defer promCheckpointEncoders.Put(encoder)
+	encoder.ResetContentSize(w, int64(size))
+	return errors.Join(writePromCheckpointChunks(encoder, chunks), encoder.Close())
+}
+
+func readPromCheckpoint(path string) (raw []byte, compressed bool, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	raw, err = io.ReadAll(io.LimitReader(f, promCheckpointStoredLimit+1))
+	if err != nil || len(raw) > promCheckpointStoredLimit {
+		return nil, false, errors.Join(err, errPromCheckpoint)
+	}
+	frame, compressed := bytes.CutPrefix(raw, []byte(promCheckpointCompressedMagic))
+	if !compressed {
+		return raw, false, nil
+	}
+	if len(frame) < 4 {
+		return nil, true, errPromCheckpoint
+	}
+	size := binary.LittleEndian.Uint32(frame)
+	if size > promCheckpointLimit {
+		return nil, true, errPromCheckpoint
+	}
+	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(promCheckpointLimit),
+		zstd.WithDecodeAllCapLimit(true))
+	if err != nil {
+		return nil, true, err
+	}
+	defer decoder.Close()
+	decoded, err := decoder.DecodeAll(frame[4:], make([]byte, 0, int(size)))
+	if err != nil || len(decoded) != int(size) {
+		return nil, true, errors.Join(err, errPromCheckpoint)
+	}
+	return decoded, true, nil
+}
+
+// An existing verified link can be rewritten independently: the inner
+// checksum is still the digest named by its successor and retirement marker.
+func (p *PrometheusStore) compactRetiredCheckpoint(last uint64, raw []byte, compressed bool) error {
+	dir := p.checkpointDir(last)
+	if !compressed {
+		if err := p.publishCheckpoint(dir, true, raw); err != nil {
+			return err
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	removed := false
+	for _, entry := range entries {
+		// Only the derived index and its interrupted-write temporary file
+		// belong to this sweep.
+		name := entry.Name()
+		digest, ok := strings.CutSuffix(strings.TrimSuffix(name, ".tmp"), ".mmap")
+		if !ok || len(digest) != 2*sha256.Size || entry.IsDir() {
+			continue
+		}
+		if _, err := hex.DecodeString(digest); err != nil {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			return err
+		}
+		removed = true
+		if p.checkpointStage != nil {
+			p.checkpointStage("index-pruned")
+		}
+	}
+	if removed {
+		return syncPrometheusDir(dir)
+	}
+	return nil
 }
 
 type promCheckpointInput struct {
@@ -225,12 +356,7 @@ func (in *promCheckpointInput) text() []byte {
 }
 
 func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.FloatSeal, first, last uint64, journal []promRecoveryFile, auxiliary *promCheckpointAuxReplay) (int, error) {
-	f, err := os.Open(filepath.Join(p.checkpointDir(last), promCheckpointName))
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, promCheckpointLimit+1))
+	raw, compressed, err := readPromCheckpoint(filepath.Join(p.checkpointDir(last), promCheckpointName))
 	if err != nil {
 		return 0, err
 	}
@@ -368,6 +494,11 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 		return 0, errPromCheckpoint
 	}
 	p.checkpointChain = sum
+	if p.compactLocalCheckpoints() && last <= p.retired.through {
+		if err := p.compactRetiredCheckpoint(last, raw, compressed); err != nil {
+			zapwriter.Logger("prometheus").Warn("compact retired Prometheus checkpoint", zap.Uint64("last", last), zap.Error(err))
+		}
+	}
 	return covered, nil
 }
 

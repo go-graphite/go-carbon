@@ -335,7 +335,17 @@ func OpenCheckpointFloatSeal(ctx context.Context, dir, indexes string, id v2part
 	return openFloatSeal(ctx, dir, indexes, id, first, last, indexed, floatIntakeStream)
 }
 
-func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, first, last uint64, indexed bool, stream string) (_ FloatSeal, err error) {
+// OpenCompactCheckpointFloatSeal defers canonical part loads even when the
+// checkpoint omitted its derivative indexes. Queries rebuild them on demand.
+func OpenCompactCheckpointFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, first, last uint64, indexed bool) (FloatSeal, error) {
+	return openFloatSealWithIndexPolicy(ctx, dir, indexes, id, first, last, indexed, true, floatIntakeStream)
+}
+
+func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, first, last uint64, indexed bool, stream string) (FloatSeal, error) {
+	return openFloatSealWithIndexPolicy(ctx, dir, indexes, id, first, last, indexed, false, stream)
+}
+
+func openFloatSealWithIndexPolicy(ctx context.Context, dir, indexes string, id v2part.PartID, first, last uint64, indexed, optionalIndex bool, stream string) (_ FloatSeal, err error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return FloatSeal{}, err
@@ -375,7 +385,7 @@ func openFloatSeal(ctx context.Context, dir, indexes string, id v2part.PartID, f
 		if indexes == "" {
 			p, openErr = openFloatPart(ctx, part, digest, m.Source, indexed, nil)
 		} else {
-			p, openErr = deferFloatPart(part, filepath.Join(dir, name), indexes, digest, m.Source, indexed)
+			p, openErr = deferFloatPart(part, filepath.Join(dir, name), indexes, digest, m.Source, indexed, optionalIndex)
 		}
 		if ref, ok := m.Membership[name]; ok && openErr == nil {
 			p.membership, openErr = readOwnerMembership(ctx, part, p.desc, ref)
