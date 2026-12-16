@@ -21,10 +21,11 @@ type blockMeta struct {
 }
 
 type blockFiles struct {
-	id           string
-	min, max     int64
-	segments     []string
-	segmentCount int
+	id              string
+	min, max        int64
+	segments        []string
+	segmentCount    int
+	mimirSparseSize int64
 }
 
 func inventory(ctx context.Context, bucket Bucket) ([]blockFiles, error) {
@@ -53,11 +54,12 @@ func scanInventory(ctx context.Context, bucket Bucket, keys []string, dropped ma
 		blocks = append(blocks, blockFiles{id: dir})
 	}
 	blocks, err := fetchBlockMetadata(ctx, blocks, concurrency, discovery, func(ctx context.Context, files *blockFiles) error {
-		meta, _, err := readBlockMeta(ctx, bucket, files.id, discovery)
+		meta, raw, err := readBlockMeta(ctx, bucket, files.id, discovery)
 		if err != nil {
 			return err
 		}
 		files.min, files.max = *meta.MinTime, *meta.MaxTime
+		files.mimirSparseSize = listedMimirSparseSize(raw)
 		for _, name := range segments[files.id] {
 			if isChunkSegment(name) {
 				files.segments = append(files.segments, name)

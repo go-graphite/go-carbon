@@ -10,17 +10,18 @@ import (
 )
 
 type promHistoryS3Config struct {
-	Bucket                  string    `toml:"bucket"`
-	Prefix                  string    `toml:"prefix"`
-	Region                  string    `toml:"region"`
-	Endpoint                string    `toml:"endpoint"`
-	PathStyle               bool      `toml:"path-style"`
-	CacheDir                string    `toml:"cache-dir"`
-	HeaderCacheBytes        int64     `toml:"header-cache-bytes"`
-	PageCacheBytes          int64     `toml:"page-cache-bytes"`
-	DiskPageCacheBytes      int64     `toml:"disk-page-cache-bytes"`
-	IndexSectionsCacheBytes int64     `toml:"index-sections-cache-bytes"`
-	StartupTimeout          *Duration `toml:"startup-timeout"`
+	Bucket                   string    `toml:"bucket"`
+	Prefix                   string    `toml:"prefix"`
+	Region                   string    `toml:"region"`
+	Endpoint                 string    `toml:"endpoint"`
+	PathStyle                bool      `toml:"path-style"`
+	CacheDir                 string    `toml:"cache-dir"`
+	HeaderCacheBytes         int64     `toml:"header-cache-bytes"`
+	PageCacheBytes           int64     `toml:"page-cache-bytes"`
+	DiskPageCacheBytes       int64     `toml:"disk-page-cache-bytes"`
+	IndexSectionsCacheBytes  int64     `toml:"index-sections-cache-bytes"`
+	DisableMimirSparseHeader bool      `toml:"disable-mimir-sparse-header"`
+	StartupTimeout           *Duration `toml:"startup-timeout"`
 }
 
 func (c promHistoryTenantConfig) validate() error {
@@ -78,7 +79,7 @@ func (c promHistoryTenantConfig) source() prompart.HistorySource {
 		Client: s3store.Config{Region: s.Region, Endpoint: s.Endpoint, PathStyle: s.PathStyle},
 		Bucket: s.Bucket, Prefix: s.Prefix, CacheDir: s.CacheDir,
 		HeaderCacheBytes: s.HeaderCacheBytes, PageCacheBytes: s.PageCacheBytes, DiskPageCacheBytes: s.DiskPageCacheBytes,
-		IndexSectionsCacheBytes: s.IndexSectionsCacheBytes,
+		IndexSectionsCacheBytes: s.IndexSectionsCacheBytes, DisableMimirSparseHeader: s.DisableMimirSparseHeader,
 	}
 	if s.StartupTimeout != nil {
 		cfg.StartupTimeout = s.StartupTimeout.Value()

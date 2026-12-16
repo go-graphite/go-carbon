@@ -19,15 +19,16 @@ import (
 )
 
 type S3Config struct {
-	Client                  s3store.Config
-	Bucket                  string
-	Prefix                  string
-	CacheDir                string
-	HeaderCacheBytes        int64
-	PageCacheBytes          int64
-	DiskPageCacheBytes      int64
-	IndexSectionsCacheBytes int64
-	StartupTimeout          time.Duration
+	Client                   s3store.Config
+	Bucket                   string
+	Prefix                   string
+	CacheDir                 string
+	HeaderCacheBytes         int64
+	PageCacheBytes           int64
+	DiskPageCacheBytes       int64
+	IndexSectionsCacheBytes  int64
+	DisableMimirSparseHeader bool
+	StartupTimeout           time.Duration
 }
 
 func (cfg S3Config) Validate() error {
@@ -85,7 +86,7 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 // A live source supplies its shared page cache and retained blocks. The
 // startup snapshot supplies neither and keeps its existing cache ownership.
 func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []blockFiles, shared *pageCache, retained []*Block, discovery *blockDiscovery) (blocks []*Block, err error) {
-	cache := headerCache{dir: filepath.Join(cfg.CacheDir, "mimirblocks-v1"), remaining: cfg.HeaderCacheBytes}
+	cache := headerCache{dir: filepath.Join(cfg.CacheDir, "mimirblocks-v1"), remaining: cfg.HeaderCacheBytes, disableMimirSparse: cfg.DisableMimirSparseHeader}
 	if err := os.MkdirAll(cache.dir, 0700); err != nil {
 		return nil, err
 	}
@@ -219,7 +220,7 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 
 func finishS3Block(ctx context.Context, b *Block, meta blockFiles, object *remoteObject, cache *headerCache, sections *sectionsCache, headerBudget int64, live bool) error {
 	if b.index == nil {
-		h, err := cache.build(ctx, object, object.id, sections)
+		h, err := cache.build(ctx, object, object.id, sections, meta.mimirSparseSize)
 		if err != nil {
 			return err
 		}

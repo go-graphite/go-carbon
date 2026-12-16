@@ -108,6 +108,8 @@ func (h *historySync) refresh(ctx context.Context, now time.Time) {
 	fields := []zap.Field{
 		zap.Uint64("meta_gets_total", counts.MetaGets),
 		zap.Uint64("missing_blocks_total", counts.MissingBlocks),
+		zap.Uint64("mimir_sparse_hits_total", counts.MimirSparseHits),
+		zap.Uint64("mimir_sparse_fallbacks_total", counts.MimirSparseFallbacks),
 		zap.Duration("duration", time.Since(now)),
 	}
 	if err != nil {
