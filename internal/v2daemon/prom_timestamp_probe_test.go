@@ -113,7 +113,7 @@ func TestPromTimestampAdmissionMatchesScan(t *testing.T) {
 					var gotLate []int64
 					if len(a.batch) > beforeBatch {
 						admitted := a.batch[beforeBatch]
-						got, gotLate = admitted.Samples, admitted.Late
+						got, gotLate = admitted.Samples, slices.Collect(admitted.Late.Timestamps())
 						for _, pt := range admitted.Data {
 							got = append(got, prom.SelectSample{Timestamp: pt.Timestamp, Value: pt.Value})
 						}

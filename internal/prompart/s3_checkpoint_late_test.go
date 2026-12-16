@@ -34,7 +34,7 @@ func TestS3RestoreLateBearingSeal(t *testing.T) {
 		testTenant: {{
 			Name: string(prom.AppendValidatedName(nil, testTenant, "late", nil)),
 			Data: []points.Point{{Timestamp: 1000, Value: 1}, {Timestamp: late[0], Value: 2}, {Timestamp: late[1], Value: 3}},
-			Late: late,
+			Late: prom.NewLateSamples(late),
 		}},
 	})
 	if err != nil {
@@ -105,6 +105,19 @@ func TestS3RestoreLateBearingSeal(t *testing.T) {
 		got, err := restored.Select(ctx, req)
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("restored query %+v: got %v, %v, want %v", req, got, err, want)
+		}
+		if req.LabelsOnly {
+			continue
+		}
+		for _, chunkReq := range []prom.SelectRequest{req, {Tenant: testTenant, Start: ownerChunkRange, End: ownerChunkRange}} {
+			want, wantBytes, err := live.SelectSourceChunks(ctx, chunkReq, prom.QueryLimits{}, 1<<20)
+			if err != nil || len(want) == 0 || wantBytes == 0 {
+				t.Fatalf("live chunk query %+v: %v, %v", chunkReq, want, err)
+			}
+			got, gotBytes, err := restored.SelectSourceChunks(ctx, chunkReq, prom.QueryLimits{}, 1<<20)
+			if err != nil || gotBytes != wantBytes || !reflect.DeepEqual(got, want) {
+				t.Fatalf("restored chunk query %+v: got %v, %d, %v, want %v, %d", chunkReq, got, gotBytes, err, want, wantBytes)
+			}
 		}
 	}
 }

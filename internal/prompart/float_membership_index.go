@@ -13,6 +13,7 @@ import (
 	"sort"
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
+	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
@@ -41,23 +42,31 @@ func ownerShortRow(count int, row run) byte {
 	return byte(count)
 }
 
-func (m *ownerMembershipIndex) add(ctx context.Context, ordinal int, row run, samples []sample, scalar bool, late []int64) error {
-	if len(late) != 0 {
+func (m *ownerMembershipIndex) add(ctx context.Context, ordinal int, row run, samples []sample, scalar bool, late prom.LateSamples) error {
+	if !late.Empty() {
 		// Different sample encodings can split an out-of-order chunk.
 		// The fallback still handles that combination from the samples.
 		if !scalar {
 			return nil
 		}
-		for _, t := range late {
+		var small [4]uint64
+		excluded := ownerLateMask(small[:], len(samples))
+		for t := range late.Timestamps() {
 			i := sort.Search(len(samples), func(i int) bool { return samples[i].Timestamp >= t })
 			if i == len(samples) || samples[i].Timestamp != t {
 				return nil
 			}
+			markOwnerLate(excluded, samples, i, t)
 		}
 		m.short[ordinal] = ownerScalarLate
-		samples = slices.DeleteFunc(slices.Clone(samples), func(s sample) bool {
-			return slices.Contains(late, s.Timestamp)
-		})
+		var scratch [ownerSingleChunkSamples]sample
+		inOrder := scratch[:0]
+		for i, point := range samples {
+			if !ownerLateAt(excluded, i) {
+				inOrder = append(inOrder, point)
+			}
+		}
+		samples = inOrder
 		if len(samples) == 0 {
 			return nil
 		}
@@ -66,7 +75,7 @@ func (m *ownerMembershipIndex) add(ctx context.Context, ordinal int, row run, sa
 	if scalar {
 		if short := ownerShortRow(len(samples), row); short != 0 {
 			m.short[ordinal] |= short
-			if len(late) != 0 {
+			if !late.Empty() {
 				m.addChunks(ordinal, []ownerChunkBounds{{row.MinMS, row.MaxMS}})
 			}
 			return nil
@@ -94,6 +103,26 @@ func (m *ownerMembershipIndex) add(ctx context.Context, ordinal int, row run, sa
 	}
 	m.addChunks(ordinal, bounds)
 	return nil
+}
+
+// A timestamp classified as late excludes all of its occurrences from the
+// in-order stream. The late stream itself still retains its original order.
+func ownerLateMask(scratch []uint64, count int) []uint64 {
+	words := (count + 63) / 64
+	if words <= len(scratch) {
+		return scratch[:words]
+	}
+	return make([]uint64, words)
+}
+
+func markOwnerLate(mask []uint64, samples []sample, start int, timestamp int64) {
+	for i := start; i < len(samples) && samples[i].Timestamp == timestamp; i++ {
+		mask[i/64] |= 1 << (i % 64)
+	}
+}
+
+func ownerLateAt(mask []uint64, i int) bool {
+	return mask[i/64]&(1<<(i%64)) != 0
 }
 
 func (m *ownerMembershipIndex) addChunks(ordinal int, bounds []ownerChunkBounds) {

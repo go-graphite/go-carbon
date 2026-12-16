@@ -92,7 +92,7 @@ func TestOwnerMembershipBoundsMatchLegacy(t *testing.T) {
 		for i, stamp := range stamps {
 			data[i] = points.Point{Timestamp: stamp, Value: float64(i)}
 		}
-		return prom.WriteSeries{Name: string(name), Data: data, Late: late}
+		return prom.WriteSeries{Name: string(name), Data: data, Late: prom.NewLateSamples(late)}
 	}
 	dense := make([]int64, 34)
 	for i := range dense {
@@ -143,7 +143,7 @@ func TestOwnerMembershipBoundsMatchLegacy(t *testing.T) {
 		if err := json.Unmarshal(raw, &manifest); err != nil {
 			t.Fatal(err)
 		}
-		manifest.Late = map[string]map[int][]int64{tenant: head.blocks[0].part.late}
+		manifest.Late = map[string]map[int][]int64{tenant: legacyLateRows(head.blocks[0].part.late)}
 		for name, ref := range manifest.LateObjects {
 			if err := os.Remove(filepath.Join(dir, name, ref.Name)); err != nil {
 				t.Fatal(err)

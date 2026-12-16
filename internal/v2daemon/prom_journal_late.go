@@ -4,6 +4,8 @@ import (
 	"errors"
 	"math"
 
+	"github.com/go-graphite/go-carbon/internal/prom"
+
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -32,20 +34,20 @@ func (r *promJournalReplay) readLate(raw []byte) error {
 		}
 		raw = raw[n:]
 		ordinal, m := protowire.ConsumeVarint(data)
-		if m < 0 || m == len(data) || ordinal > math.MaxInt || r.late[int(ordinal)] != nil {
+		if m < 0 || m == len(data) || ordinal > math.MaxInt || !r.late[int(ordinal)].Empty() {
 			return errors.New("invalid Prometheus journal late sample row")
 		}
-		var times []int64
+		var times prom.LateSamples
 		for data = data[m:]; len(data) != 0; {
 			t, m := protowire.ConsumeVarint(data)
 			if m < 0 {
 				return protowire.ParseError(m)
 			}
-			times = append(times, protowire.DecodeZigZag(t))
+			times.Append(protowire.DecodeZigZag(t))
 			data = data[m:]
 		}
 		if r.late == nil {
-			r.late = make(map[int][]int64)
+			r.late = make(map[int]prom.LateSamples)
 		}
 		r.late[int(ordinal)] = times
 	}

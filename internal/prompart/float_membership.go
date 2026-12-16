@@ -9,6 +9,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 )
@@ -22,7 +23,7 @@ type ownerMembershipRow struct {
 	run       run
 	ordinal   int
 	partOrder int
-	late      []int64
+	late      prom.LateSamples
 	index     *ownerMembershipIndex
 }
 
@@ -79,7 +80,7 @@ func (r *Reader) ownerMembership(ctx context.Context, blocks []sealedBlock, plan
 		}
 		c := &candidates[i]
 		c.observe(row, window, sameRange)
-		if len(row.late) != 0 && !c.hit && !c.unknown {
+		if !row.late.Empty() && !c.hit && !c.unknown {
 			if lateBySeries == nil {
 				lateBySeries = make(map[int]ownerLateMembership)
 			}
@@ -164,7 +165,7 @@ func (r *Reader) visitOwnerRows(ctx context.Context, blocks []sealedBlock, plan 
 					late := part.late[ordinal]
 					if bounds == nil {
 						row = open.runAt(ordinal)
-						if len(late) == 0 && !scan.overlaps(row.MinMS, row.MaxMS) {
+						if late.Empty() && !scan.overlaps(row.MinMS, row.MaxMS) {
 							return nil
 						}
 					}
@@ -206,13 +207,13 @@ func (s *ownerMembershipCandidate) observe(row ownerMembershipRow, window source
 	if row.index != nil {
 		short = row.index.short[row.ordinal]
 		bounds = row.index.chunks[row.ordinal]
-	} else if row.part.live != nil && len(row.late) == 0 {
+	} else if row.part.live != nil && row.late.Empty() {
 		short = ownerShortRow(len(row.part.live[row.ordinal]), row.run)
 	}
 
 	scalarLate := short&ownerScalarLate != 0
 	short &^= ownerScalarLate
-	if len(row.late) != 0 && !scalarLate {
+	if !row.late.Empty() && !scalarLate {
 		s.unknown = true
 		return
 	}
@@ -251,8 +252,8 @@ type ownerLateMembership struct {
 	hit         bool
 }
 
-func (s *ownerLateMembership) observe(times []int64, window sourceWindow) {
-	for _, timestamp := range times {
+func (s *ownerLateMembership) observe(times prom.LateSamples, window sourceWindow) {
+	for timestamp := range times.Timestamps() {
 		if s.count == 0 {
 			s.first, s.last = timestamp, timestamp
 		} else {
@@ -383,11 +384,11 @@ type ownerMembershipSamples struct {
 
 func (r *ownerMembershipSamples) collect(ctx context.Context, series *ownerMembershipWork, row ownerMembershipRow, scan sourceWindow, sameRange bool) error {
 	window := r.plan.window
-	if !r.plan.sourceChunks && !sameRange && len(row.late) == 0 && !window.overlaps(row.run.MinMS, row.run.MaxMS) {
+	if !r.plan.sourceChunks && !sameRange && row.late.Empty() && !window.overlaps(row.run.MinMS, row.run.MaxMS) {
 		return nil
 	}
 	readWindow := scan
-	for _, t := range row.late {
+	for t := range row.late.Timestamps() {
 		readWindow.start = min(readWindow.start, t)
 		readWindow.end = max(readWindow.end, t)
 	}
@@ -402,17 +403,30 @@ func (r *ownerMembershipSamples) collect(ctx context.Context, series *ownerMembe
 			return nil
 		}
 	}
-	for _, t := range row.late {
+	collectInOrder := sameRange || r.plan.sourceChunks
+	var small [4]uint64
+	var excluded []uint64
+	if collectInOrder && !row.late.Empty() {
+		excluded = ownerLateMask(small[:], len(points))
+	}
+	for t := range row.late.Timestamps() {
 		at := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= t })
 		if at == len(points) || points[at].Timestamp != t {
 			return fmt.Errorf("late Prometheus sample %d is missing from its owner row", t)
 		}
 		series.late = append(series.late, points[at])
+		if excluded != nil {
+			markOwnerLate(excluded, points, at, t)
+		}
 	}
-	if sameRange || r.plan.sourceChunks {
-		for _, point := range scan.samples(points) {
-			if !slices.Contains(row.late, point.Timestamp) {
-				series.inOrder = append(series.inOrder, point)
+	if collectInOrder {
+		if excluded == nil {
+			series.inOrder = append(series.inOrder, scan.samples(points)...)
+		} else {
+			for i, point := range points {
+				if scan.overlaps(point.Timestamp, point.Timestamp) && !ownerLateAt(excluded, i) {
+					series.inOrder = append(series.inOrder, point)
+				}
 			}
 		}
 	}

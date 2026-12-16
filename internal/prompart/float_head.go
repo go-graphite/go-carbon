@@ -40,7 +40,7 @@ type floatRow struct {
 	key   labels.Labels
 	data  []points.Point
 	typed []sample
-	late  []int64
+	late  prom.LateSamples
 }
 
 // FloatHead is an immutable view of one or more already admitted requests.
@@ -70,13 +70,15 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 		}
 		byName := make(map[string][]points.Point, len(batch))
 		var typed map[string][]sample
-		var late map[string][]int64
+		var late map[string]prom.LateSamples
 		for _, series := range batch {
-			if len(series.Late) != 0 {
+			if !series.Late.Empty() {
 				if late == nil {
-					late = make(map[string][]int64)
+					late = make(map[string]prom.LateSamples)
 				}
-				late[series.Name] = append(late[series.Name], series.Late...)
+				timestamps := late[series.Name]
+				timestamps.Extend(series.Late)
+				late[series.Name] = timestamps
 			}
 			if len(series.Samples) != 0 {
 				if typed == nil {
@@ -160,9 +162,9 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 		}
 		for i, row := range rows {
 			part.keys = append(part.keys, row.key)
-			if len(row.late) != 0 {
+			if !row.late.Empty() {
 				if part.late == nil {
-					part.late = make(map[int][]int64)
+					part.late = make(map[int]prom.LateSamples)
 				}
 				part.late[i] = row.late
 			}

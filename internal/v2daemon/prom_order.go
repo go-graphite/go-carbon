@@ -144,7 +144,7 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 	latestHistogram := p.latest.histograms[string(key)] != nil
 	duplicate := false
 	data := series.Data[:0]
-	var late []int64
+	var late prom.LateSamples
 	var timestamps promTimestampProbe
 	var hits []prompart.FloatProbeHit
 	probed := false
@@ -193,7 +193,7 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 			if !keep {
 				continue
 			}
-			late = append(late, point.Timestamp)
+			late.Append(point.Timestamp)
 			if !found || point.Timestamp > latest.Timestamp {
 				latest, found, latestHistogram = point, true, false
 			}

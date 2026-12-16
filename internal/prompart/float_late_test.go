@@ -1,10 +1,13 @@
 package prompart
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,24 +19,92 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
+func legacyLateRows(rows map[int]prom.LateSamples) map[int][]int64 {
+	late := make(map[int][]int64, len(rows))
+	for row, samples := range rows {
+		late[row] = slices.Collect(samples.Timestamps())
+	}
+	return late
+}
+
 func TestFloatLateRoundTrip(t *testing.T) {
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	want := map[int][]int64{0: {0, 0, -67, 315}, 9: {math.MaxInt64, math.MinInt64, math.MaxInt64}}
-	ref, err := writeFloatLate(t.Context(), root, want)
+	want := map[int][]int64{
+		0: {0, 0, -67, 315},
+		2: {1, 2, 3, 4},
+		3: {1},
+		9: {math.MaxInt64, math.MinInt64, math.MaxInt64},
+	}
+	rng := rand.New(rand.NewPCG(42, 17))
+	for row := 10; row < 100; row += 2 {
+		var timestamp int64
+		for range 1 + rng.IntN(64) {
+			timestamp += int64(rng.IntN(9)-4) * 15000
+			want[row] = append(want[row], timestamp)
+		}
+	}
+	// A wide row crosses compressed frames and the row reader's buffer.
+	for range 5000 {
+		want[99] = append(want[99], int64(rng.Uint64()))
+	}
+	late := make(map[int]prom.LateSamples, len(want))
+	for row, times := range want {
+		mid := len(times) / 2
+		merged := prom.NewLateSamples(times[:mid])
+		merged.Extend(prom.NewLateSamples(times[mid:]))
+		late[row] = merged
+	}
+	ref, err := writeFloatLate(t.Context(), root, late)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := readFloatLate(t.Context(), root, 10, ref)
-	if err != nil || !maps.EqualFunc(got, want, slices.Equal[[]int64]) {
-		t.Fatalf("read late timestamps: %v, %v, want %v", got, err, want)
+	stored, err := os.ReadFile(filepath.Join(root.Name(), ref.Name))
+	if err != nil || len(stored) < len(floatLateMagic) || string(stored[:len(floatLateMagic)]) != floatLateMagic {
+		t.Fatalf("new object version: %v", err)
 	}
-	if _, err := readFloatLate(t.Context(), root, 9, ref); !errors.Is(err, errFloatLate) {
-		t.Fatalf("out-of-range row: %v", err)
+
+	v1 := []byte(floatLateMagicV1)
+	prior := -1
+	for _, row := range slices.Sorted(maps.Keys(want)) {
+		times := want[row]
+		v1 = binary.AppendUvarint(v1, uint64(row-prior))
+		v1 = binary.AppendUvarint(v1, uint64(len(times)))
+		var last int64
+		for _, t := range times {
+			v1 = binary.AppendVarint(v1, t-last)
+			last = t
+		}
+		prior = row
 	}
+	old := testFloatLateBlob(t, root, v1)
+	for _, version := range []blob{old, ref} {
+		got, err := readFloatLate(t.Context(), root, 100, version)
+		if err != nil || !maps.EqualFunc(legacyLateRows(got), want, slices.Equal[[]int64]) {
+			t.Fatalf("read late timestamps from %s: %v; rows %d, want %d", version.Name, err, len(got), len(want))
+		}
+		if _, err := readFloatLate(t.Context(), root, 99, version); !errors.Is(err, errFloatLate) {
+			t.Fatalf("out-of-range row: %v", err)
+		}
+	}
+	for _, raw := range [][]byte{v1[:len(v1)-1], stored[:len(stored)-1], []byte(floatLateMagic + "junk")} {
+		if _, err := readFloatLate(t.Context(), root, 100, testFloatLateBlob(t, root, raw)); !errors.Is(err, errFloatLate) {
+			t.Fatalf("malformed late object: %v", err)
+		}
+	}
+}
+
+func testFloatLateBlob(t *testing.T, root *os.Root, raw []byte) blob {
+	t.Helper()
+	digest := sha256.Sum256(raw)
+	ref := blob{Name: floatLateName(digest), Bytes: uint64(len(raw)), SHA256: digest}
+	if err := os.WriteFile(filepath.Join(root.Name(), ref.Name), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return ref
 }
 
 func TestFloatLateObjectRequired(t *testing.T) {
@@ -43,7 +114,7 @@ func TestFloatLateObjectRequired(t *testing.T) {
 		tenant: {{
 			Name: string(prom.AppendValidatedName(nil, tenant, "metric", nil)),
 			Data: []points.Point{{Timestamp: 10, Value: 1}, {Timestamp: 20, Value: 2}},
-			Late: []int64{10},
+			Late: prom.NewLateSamples([]int64{10}),
 		}},
 	})
 	if err != nil {
@@ -82,7 +153,7 @@ func TestFloatLateObjectRequired(t *testing.T) {
 					t.Errorf("open with indexes %q: %v, want %v", indexDir, err, want)
 				}
 			} else if err != nil || recovered.ManifestDigest() != digest ||
-				!slices.Equal(recovered.blocks[0].parts[0].late[0], []int64{10}) {
+				!slices.Equal(slices.Collect(recovered.blocks[0].parts[0].late[0].Timestamps()), []int64{10}) {
 				t.Errorf("late seal round trip with indexes %q: %v", indexDir, err)
 			}
 			if err := recovered.Close(); err != nil {
@@ -118,13 +189,13 @@ func TestPublishFloatSealDenseLate(t *testing.T) {
 	batch := make([]prom.WriteSeries, seriesCount)
 	for i := range batch {
 		name := prom.AppendValidatedName(nil, tenant, "metric", []prom.Label{{Name: "id", Value: strconv.Itoa(i)}})
-		batch[i] = prom.WriteSeries{Name: string(name), Data: data, Late: stamps}
+		batch[i] = prom.WriteSeries{Name: string(name), Data: data, Late: prom.NewLateSamples(stamps)}
 	}
 	head, _, err := PrepareFloatHead(map[string][]prom.WriteSeries{tenant: batch})
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := floatSealManifest{Late: map[string]map[int][]int64{tenant: head.blocks[0].part.late}}
+	legacy := floatSealManifest{Late: map[string]map[int][]int64{tenant: legacyLateRows(head.blocks[0].part.late)}}
 	raw, err := json.Marshal(legacy)
 	if err != nil || len(raw) <= maxInventoryBytes {
 		t.Fatalf("legacy manifest fixture does not exceed the inventory cap: %d bytes, %v", len(raw), err)

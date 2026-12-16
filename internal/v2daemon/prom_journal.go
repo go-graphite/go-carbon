@@ -42,9 +42,9 @@ func (enc *promJournalEncoder) encode(req promRequest) ([]byte, error) {
 	var scratch [512]byte
 	var late, scratchLate []byte
 	for ordinal, series := range req.batch {
-		if len(series.Late) != 0 {
+		if !series.Late.Empty() {
 			scratchLate = protowire.AppendVarint(scratchLate[:0], uint64(ordinal))
-			for _, t := range series.Late {
+			for t := range series.Late.Timestamps() {
 				scratchLate = protowire.AppendVarint(scratchLate, protowire.EncodeZigZag(t))
 			}
 			late = protowire.AppendBytes(protowire.AppendTag(late, promJournalLateField, protowire.BytesType), scratchLate)
@@ -100,7 +100,7 @@ type promJournalReplay struct {
 	labels []prom.Label
 	chunk  chunkenc.XORChunk
 	iter   chunkenc.Iterator
-	late   map[int][]int64
+	late   map[int]prom.LateSamples
 	ruler  func(string, *promRulerReceipt) error
 }
 

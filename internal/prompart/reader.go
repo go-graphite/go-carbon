@@ -57,11 +57,11 @@ type sealedBlock struct {
 type sealedPart struct {
 	desc         partDescriptor
 	runs         []run
-	live         [][]points.Point      // Present only for an unsealed intake part.
-	liveTyped    []sourceRun           // Allocated only for a head with typed samples.
-	late         map[int][]int64       // Out-of-order arrivals by row ordinal.
-	membership   *ownerMembershipIndex // Optional logical bounds for writable parts.
-	keys         []labels.Labels       // Used by the scan when caches are disabled.
+	live         [][]points.Point         // Present only for an unsealed intake part.
+	liveTyped    []sourceRun              // Allocated only for a head with typed samples.
+	late         map[int]prom.LateSamples // Out-of-order arrivals by row ordinal.
+	membership   *ownerMembershipIndex    // Optional logical bounds for writable parts.
+	keys         []labels.Labels          // Used by the scan when caches are disabled.
 	index        partQueryIndex
 	mapped       *mappedIndex
 	sparse       *sparsePart
