@@ -55,6 +55,21 @@ type readCaches struct {
 	local    *localReadCacheShards
 }
 
+// MatcherCacheBytes is the extra heap budget for compiled matchers in local and writable readers.
+func (o ReaderOptions) MatcherCacheBytes() int64 {
+	return min(o.PostingsCacheBytes/128, 256<<10)
+}
+
+// WritableS3PostingsCacheBytes returns the extra postings budget for a writable
+// S3 reader. Sparse S3 reads use the original LRU while local reads use the
+// postings shards. With no sharding they share one budget.
+func (o ReaderOptions) WritableS3PostingsCacheBytes() int64 {
+	if readCacheShardCount(o.CacheShards, o.PostingsCacheBytes) >= 2 {
+		return o.PostingsCacheBytes
+	}
+	return 0
+}
+
 // Only local readers opt in. Each cache gets its own hash seed and shard
 // count so a small budget can keep using its existing single LRU.
 type localReadCacheShards struct {
@@ -65,8 +80,8 @@ type localReadCacheShards struct {
 }
 
 func (c *readCaches) shardLocal(requested int) {
-	postingsCount := min(int64(requested), c.postings.budget/minReadCacheShardBytes)
-	blocksCount := min(int64(requested), c.blocks.budget/minReadCacheShardBytes)
+	postingsCount := readCacheShardCount(requested, c.postings.budget)
+	blocksCount := readCacheShardCount(requested, c.blocks.budget)
 	if postingsCount < 2 && blocksCount < 2 {
 		return
 	}
@@ -90,6 +105,10 @@ func (c *readCaches) shardLocal(requested int) {
 		}
 	}
 	c.local = local
+}
+
+func readCacheShardCount(requested int, budget int64) int64 {
+	return min(int64(requested), budget/minReadCacheShardBytes)
 }
 
 func (c *readCaches) postingsFor(key postingsKey) *byteCache[postingsKey, postingsResult] {

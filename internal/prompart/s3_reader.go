@@ -201,7 +201,7 @@ func newS3ReadSource(cfg S3ReadConfig, r *Reader, options ReaderOptions) (*s3Rea
 	}
 	s := &s3ReadSource{client: client, bucket: cfg.Bucket, slots: make(chan struct{}, cfg.ConcurrentGets), timeout: cfg.RequestTimeout}
 	r.s3QueryWorkers = min(cfg.QueryReadWorkers, cfg.ConcurrentGets)
-	r.indexCache.sparseFrames = &byteCache[blockKey, []byte]{budget: sparseFrameCacheBytes}
+	r.indexCache.sparseFrames = &byteCache[blockKey, []byte]{budget: SparseFrameCacheBytes}
 	if r.caches != nil && options.PostingsCacheBytes > 0 {
 		r.indexCache.sparsePostings = &r.caches.postings
 	}

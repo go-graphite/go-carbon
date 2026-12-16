@@ -17,7 +17,8 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-const sparseFrameCacheBytes = 32 << 20
+// SparseFrameCacheBytes is the per-reader heap budget for sparse sample frames.
+const SparseFrameCacheBytes = 32 << 20
 
 // Keep expensive sparse expansions bounded before using the full reader.
 const (
