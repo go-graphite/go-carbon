@@ -81,6 +81,7 @@ type App struct {
 	promWriteOwner    *v2daemon.PrometheusStore
 	promBlockUpload   *promBlockUpload
 	promWriteReceiver *promreceiver.Receiver
+	promReadMemory    *promReadMemoryMetrics
 	sync.RWMutex
 	ConfigFilename         string
 	Config                 *Config
@@ -700,6 +701,10 @@ func (app *App) stopReadListeners() <-chan struct{} {
 }
 
 func (app *App) stopAll() {
+	if app.promReadMemory != nil {
+		app.PromRegisterer.Unregister(app.promReadMemory)
+		app.promReadMemory = nil
+	}
 	app.stopV2PromWritable()
 	if app.restartBudgetStop != nil {
 		app.restartBudgetStop()
@@ -982,6 +987,7 @@ func (app *App) Start() (err error) {
 
 	runtime.GOMAXPROCS(conf.Common.MaxCPU)
 	conf.applyMemoryBudget()
+	app.startPromReadMemoryBudget()
 	app.applyRuntimeProfiling()
 	app.applyMallocTrim()
 	if conf.PrometheusWritable() {

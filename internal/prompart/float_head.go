@@ -26,7 +26,7 @@ func NewFloatReader(options ReaderOptions) *Reader {
 		reader.caches.shardLocal(options.CacheShards)
 	}
 	if options.PostingsCacheBytes > 0 {
-		reader.caches.matchers.budget = min(options.PostingsCacheBytes/128, 256<<10)
+		reader.caches.matchers.budget = options.MatcherCacheBytes()
 	}
 	return reader
 }

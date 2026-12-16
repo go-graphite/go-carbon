@@ -167,11 +167,11 @@ func OpenReaderWithOptions(ctx context.Context, dir string, options ReaderOption
 		reader.caches.shardLocal(options.CacheShards)
 	}
 	if options.PostingsCacheBytes > 0 {
-		reader.caches.matchers.budget = min(options.PostingsCacheBytes/128, 256<<10)
+		reader.caches.matchers.budget = options.MatcherCacheBytes()
 	}
 	if options.SparseIndexMinAge > 0 {
 		cache.sparseCutoff = time.Now().Add(-options.SparseIndexMinAge)
-		cache.sparseFrames = &byteCache[blockKey, []byte]{budget: sparseFrameCacheBytes}
+		cache.sparseFrames = &byteCache[blockKey, []byte]{budget: SparseFrameCacheBytes}
 		reader.indexCache = cache
 	} else {
 		defer cache.close()

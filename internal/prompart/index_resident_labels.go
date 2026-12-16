@@ -1,6 +1,7 @@
 package prompart
 
 import (
+	"runtime"
 	"sync/atomic"
 	"unsafe"
 
@@ -28,6 +29,16 @@ type mappedLabelRow struct {
 type labelResidency struct {
 	budget int64
 	used   atomic.Int64
+}
+
+// MappedLabelHeapBudget returns an upper bound for caching decoded labels from
+// mapped local indexes. The same cap also pays for anonymous symbol mappings.
+func (o ReaderOptions) MappedLabelHeapBudget() int64 {
+	if !cacheMappedLabelRows || (runtime.GOOS != "linux" && runtime.GOOS != "darwin") ||
+		(o.MmapIndexDir == "" && !o.UseImportedIndexes) {
+		return 0
+	}
+	return o.LabelResidentBytes
 }
 
 func (r *labelResidency) reserve(bytes int64) bool {
