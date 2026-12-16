@@ -69,7 +69,7 @@ func WriteFloatSealIndexes(ctx context.Context, dir string, seal FloatSeal, comp
 				return err
 			}
 			digest := sha256.Sum256(raw)
-			if err := writeFloatIndexCheckpoint(root, digest, &part, scratch); err != nil {
+			if err := writeFloatIndexCheckpoint(ctx, root, digest, &part, scratch); err != nil {
 				return err
 			}
 		}
@@ -81,44 +81,52 @@ func floatIndexCheckpointName(digest v2part.Digest) string {
 	return indexImageName(digest)
 }
 
-func writeFloatIndexCheckpoint(root *os.Root, digest v2part.Digest, p *sealedPart, scratch *floatIndexCheckpointScratch) (err error) {
+func writeFloatIndexCheckpoint(ctx context.Context, root *os.Root, digest v2part.Digest, p *sealedPart, scratch *floatIndexCheckpointScratch) (err error) {
 	index := p.index
 	if index == nil {
-		b := newQueryIndexBuilder()
+		b, err := newSealQueryIndexBuilder(ctx, p.keys)
+		if err != nil {
+			return err
+		}
 		for _, key := range p.keys {
 			if err := b.add(key); err != nil {
 				return err
 			}
 		}
-		index = compactFloatIndex(&b.index)
+		index = compactFloatIndex(b.finishSeal())
+	}
+
+	var q *queryIndex
+	var compact *floatQueryIndex
+	switch v := index.(type) {
+	case *floatQueryIndex:
+		compact, q = v, &v.queryIndex
+	case *queryIndex:
+		q = v
+	default:
+		return errFloatIndexCheckpoint
 	}
 	var out []byte
 	if scratch != nil {
 		out = scratch.raw[:0]
 	}
-	out = slices.Grow(out, len(p.runs)*24)
+	out = slices.Grow(out, floatIndexCheckpointSize(p.runs, q, compact))
 	out = append(out, floatIndexCheckpointMagic...)
 	out = append(out, digest[:]...)
 	for _, r := range p.runs {
 		out = appendRunIndex(out, r)
 	}
-	var q *queryIndex
-	switch v := index.(type) {
-	case *floatQueryIndex:
-		q = &v.queryIndex
-		out = append(out, byte(v.width))
-		out = binary.AppendUvarint(out, uint64(len(v.layouts)))
-		for _, layout := range v.layouts {
+	if compact != nil {
+		out = append(out, byte(compact.width))
+		out = binary.AppendUvarint(out, uint64(len(compact.layouts)))
+		for _, layout := range compact.layouts {
 			out = appendFloatWords(out, layout)
 		}
-		out, _ = binary.Append(out, binary.LittleEndian, v.rowIDs)
-		out = protowire.AppendBytes(out, v.values)
-	case *queryIndex:
-		q = v
+		out, _ = binary.Append(out, binary.LittleEndian, compact.rowIDs)
+		out = protowire.AppendBytes(out, compact.values)
+	} else {
 		out = append(out, 0)
 		out = appendFloatWords(out, q.pairs)
-	default:
-		return errFloatIndexCheckpoint
 	}
 	out, _ = binary.Append(out, binary.LittleEndian, q.offsets)
 	out = binary.AppendUvarint(out, uint64(len(q.symbols)))
@@ -166,6 +174,39 @@ func writeFloatIndexCheckpoint(root *os.Root, digest v2part.Digest, p *sealedPar
 		return err
 	}
 	return root.Rename(temp, name)
+}
+
+// Reserve the serialization buffer once, including the variable-length
+// sections that can exceed the run table on high-cardinality parts.
+func floatIndexCheckpointSize(runs []run, q *queryIndex, compact *floatQueryIndex) int {
+	size := uint64(len(floatIndexCheckpointMagic) + 2*sha256.Size + 1)
+	for _, r := range runs {
+		size += uint64(protowire.SizeVarint(r.Offset) + protowire.SizeVarint(r.Bytes) +
+			protowire.SizeVarint(protowire.EncodeZigZag(r.MinMS)) + protowire.SizeVarint(protowire.EncodeZigZag(r.MaxMS)))
+	}
+	if compact == nil {
+		size += uint64(protowire.SizeVarint(uint64(len(q.pairs)))) + 4*uint64(len(q.pairs))
+	} else {
+		size += uint64(protowire.SizeVarint(uint64(len(compact.layouts))))
+		for _, layout := range compact.layouts {
+			size += uint64(protowire.SizeVarint(uint64(len(layout)))) + 4*uint64(len(layout))
+		}
+		size += 2*uint64(len(compact.rowIDs)) + uint64(protowire.SizeBytes(len(compact.values)))
+	}
+	size += 4*uint64(len(q.offsets)) + uint64(protowire.SizeVarint(uint64(len(q.symbols))))
+	for _, symbol := range q.symbols {
+		size += uint64(protowire.SizeBytes(len(symbol)))
+	}
+	size += uint64(protowire.SizeVarint(uint64(len(q.metrics))))
+	for metric, ranges := range q.metrics {
+		size += uint64(protowire.SizeBytes(len(metric))+protowire.SizeVarint(uint64(len(ranges)))) + 8*uint64(len(ranges))
+	}
+	// The on-disk reader caps checkpoint sizes. Leave exceptionally large
+	// inputs to the existing append path instead of reserving a huge buffer.
+	if size > maxFloatIndexCheckpointBytes {
+		return 0
+	}
+	return int(size)
 }
 
 func appendFloatWords(out []byte, words []uint32) []byte {

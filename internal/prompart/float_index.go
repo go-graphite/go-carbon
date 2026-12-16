@@ -35,29 +35,38 @@ func compactFloatIndex(index *queryIndex) partQueryIndex {
 	}
 	layoutIDs := make(map[string]uint16)
 	var layout []byte
+	var previous []uint32
+	var id uint16
 	for row := range len(index.offsets) - 1 {
-		layout = layout[:0]
 		pairs := index.labelPairs(row)
+		sameLayout := len(pairs) == 2*len(previous) && row != 0
 		for i := 0; i < len(pairs); i += 2 {
-			layout = binary.LittleEndian.AppendUint32(layout, pairs[i])
+			sameLayout = sameLayout && previous[i/2] == pairs[i]
 			value := pairs[i+1]
 			q.values = binary.LittleEndian.AppendUint16(q.values, uint16(value))
 			if width == 3 {
 				q.values = append(q.values, byte(value>>16))
 			}
 		}
-		id, ok := layoutIDs[string(layout)]
-		if !ok {
-			if len(q.layouts) > math.MaxUint16 {
-				return index
-			}
-			id = uint16(len(q.layouts))
-			layoutIDs[string(layout)] = id
-			names := make([]uint32, 0, len(pairs)/2)
+		if !sameLayout {
+			layout = layout[:0]
 			for i := 0; i < len(pairs); i += 2 {
-				names = append(names, pairs[i])
+				layout = binary.LittleEndian.AppendUint32(layout, pairs[i])
 			}
-			q.layouts = append(q.layouts, names)
+			found, ok := layoutIDs[string(layout)]
+			if !ok {
+				if len(q.layouts) > math.MaxUint16 {
+					return index
+				}
+				found = uint16(len(q.layouts))
+				layoutIDs[string(layout)] = found
+				names := make([]uint32, len(pairs)/2)
+				for i := range names {
+					names[i] = pairs[2*i]
+				}
+				q.layouts = append(q.layouts, names)
+			}
+			id, previous = found, q.layouts[found]
 		}
 		q.rowIDs = append(q.rowIDs, id)
 	}

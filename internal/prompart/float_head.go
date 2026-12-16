@@ -36,6 +36,19 @@ type floatBlock struct {
 	part   sealedPart
 }
 
+// scalarHeadRows sorts the final key and sample slices together.
+type scalarHeadRows struct {
+	keys []labels.Labels
+	data [][]points.Point
+}
+
+func (r scalarHeadRows) Len() int           { return len(r.keys) }
+func (r scalarHeadRows) Less(i, j int) bool { return labels.Compare(r.keys[i], r.keys[j]) < 0 }
+func (r scalarHeadRows) Swap(i, j int) {
+	r.keys[i], r.keys[j] = r.keys[j], r.keys[i]
+	r.data[i], r.data[j] = r.data[j], r.data[i]
+}
+
 type floatRow struct {
 	key   labels.Labels
 	data  []points.Point
@@ -92,13 +105,15 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 				continue
 			}
 			if run, ok := byName[series.Name]; ok {
-				run.data = append(run.data[:len(run.data):len(run.data)], series.Data...)
+				run.data = append(run.data, series.Data...)
 				if run.key.IsEmpty() {
 					run.key = series.HeadLabels.Labels
 				}
 				byName[series.Name] = run
 			} else {
-				byName[series.Name] = scalarRun{data: series.Data, key: series.HeadLabels.Labels}
+				// The first run is borrowed. A second run allocates owned
+				// storage, which further appends can grow in place.
+				byName[series.Name] = scalarRun{data: series.Data[:len(series.Data):len(series.Data)], key: series.HeadLabels.Labels}
 			}
 		}
 		for name := range typed {
@@ -107,7 +122,14 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			}
 			delete(byName, name)
 		}
-		rows := make([]floatRow, 0, len(byName)+len(typed))
+		var rows []floatRow
+		var part sealedPart
+		scalar := len(typed) == 0 && len(late) == 0
+		if scalar {
+			part = newFloatHeadPart(len(byName))
+		} else {
+			rows = make([]floatRow, 0, len(byName)+len(typed))
+		}
 		builder := labels.NewScratchBuilder(16)
 		var ls []prom.Label
 		key := func(name string) (labels.Labels, error) {
@@ -120,7 +142,6 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			for _, label := range ls {
 				builder.Add(label.Name, label.Value)
 			}
-			builder.Sort()
 			return builder.Labels(), nil
 		}
 		for name, run := range byName {
@@ -148,7 +169,20 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			if overlaps {
 				data = compactIntakePoints(data)
 			}
-			rows = append(rows, floatRow{key: ls, data: data, late: late[name]})
+			if scalar {
+				part.keys = append(part.keys, ls)
+				part.live = append(part.live, data)
+			} else {
+				rows = append(rows, floatRow{key: ls, data: data, late: late[name]})
+			}
+		}
+		if scalar {
+			sort.Sort(scalarHeadRows{part.keys, part.live})
+			for _, data := range part.live {
+				part.runs = append(part.runs, floatHeadRun(data))
+			}
+			out.blocks = append(out.blocks, floatBlock{tenant, part})
+			continue
 		}
 		for name, data := range typed {
 			ls, err := key(name)
@@ -164,11 +198,7 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			rows = append(rows, floatRow{key: ls, typed: data, late: late[name]})
 		}
 		slices.SortFunc(rows, func(a, b floatRow) int { return labels.Compare(a.key, b.key) })
-		part := sealedPart{
-			keys: make([]labels.Labels, 0, len(rows)),
-			runs: make([]run, 0, len(rows)),
-			live: make([][]points.Point, 0, len(rows)),
-		}
+		part = newFloatHeadPart(len(rows))
 		if len(typed) != 0 {
 			part.liveTyped = make([]sourceRun, len(rows))
 		}
@@ -189,12 +219,24 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 				part.liveTyped[i] = src
 				part.runs = append(part.runs, run{MinMS: row.typed[0].Timestamp, MaxMS: row.typed[len(row.typed)-1].Timestamp})
 			} else {
-				part.runs = append(part.runs, run{MinMS: row.data[0].Timestamp, MaxMS: row.data[len(row.data)-1].Timestamp})
+				part.runs = append(part.runs, floatHeadRun(row.data))
 			}
 		}
 		out.blocks = append(out.blocks, floatBlock{tenant, part})
 	}
 	return out, len(out.blocks), nil
+}
+
+func newFloatHeadPart(rows int) sealedPart {
+	return sealedPart{
+		keys: make([]labels.Labels, 0, rows),
+		runs: make([]run, 0, rows),
+		live: make([][]points.Point, 0, rows),
+	}
+}
+
+func floatHeadRun(data []points.Point) run {
+	return run{MinMS: data[0].Timestamp, MaxMS: data[len(data)-1].Timestamp}
 }
 
 func comparePointTime(a, b points.Point) int {
