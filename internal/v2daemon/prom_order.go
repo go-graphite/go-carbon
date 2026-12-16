@@ -211,7 +211,7 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 	if !slices.IsSortedFunc(data, promCompareTime) {
 		slices.SortFunc(data, promCompareTime)
 	}
-	a.batch = append(a.batch, prom.WriteSeries{Name: series.Name, Data: data, Late: late})
+	a.batch = append(a.batch, prom.WriteSeries{Name: series.Name, Data: data, Late: late, HeadLabels: series.HeadLabels})
 	if prior := a.accepted.points[series.Name]; prior != nil {
 		data = append(prior[:len(prior):len(prior)], data...)
 	}

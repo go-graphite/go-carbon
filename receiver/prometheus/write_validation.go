@@ -14,6 +14,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/labels"
 )
 
 func isASCIILetter(c byte) bool {
@@ -127,8 +128,11 @@ type writeLabelBounds struct {
 func newWriteCollector(tenant string, now time.Time, maxLabels int, allowUTF8 bool, limits *prom.WriteLimits) writeSeriesCollector {
 	c := writeSeriesCollector{
 		tenant: tenant, now: now, allowUTF8: allowUTF8,
+		labels: labels.NewScratchBuilder(0),
 		bounds: writeLabelBounds{names: maxLabels, infoNames: 80, nameLength: 1024, valueLength: 2048},
 	}
+	// RW1 decoding borrows strings from the pooled request buffer.
+	c.labels.SetUnsafeAdd(true)
 	if limits == nil {
 		return c
 	}
@@ -160,6 +164,7 @@ type writeSeriesCollector struct {
 	rule           bool
 	batch          []prom.WriteSeries
 	name           []byte
+	labels         labels.ScratchBuilder
 	rejected       error
 }
 
@@ -176,7 +181,11 @@ func (c *writeSeriesCollector) add(ls []prom.Label, data []points.Point) error {
 			return nil
 		}
 	}
-	c.batch = append(c.batch, prom.WriteSeries{Name: name, Data: slices.Clone(data)})
+	c.labels.Reset()
+	for _, label := range ls {
+		c.labels.Add(label.Name, label.Value)
+	}
+	c.batch = append(c.batch, prom.WriteSeries{Name: name, Data: slices.Clone(data), HeadLabels: prom.WriteLabels{Labels: c.labels.Labels()}})
 	return nil
 }
 
