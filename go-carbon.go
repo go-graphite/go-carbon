@@ -63,15 +63,15 @@ func buildRevision(info *debug.BuildInfo) string {
 	return revision
 }
 
-func httpServe(addr string) (func(), error) {
+func httpServe(addr string) (func(), net.Addr, error) {
 	tcpAddr, err := net.ResolveTCPAddr("tcp", addr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	listener, err := net.ListenTCP("tcp", tcpAddr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	server := &http.Server{
@@ -79,7 +79,15 @@ func httpServe(addr string) (func(), error) {
 	}
 
 	go server.Serve(listener)
-	return func() { listener.Close() }, nil
+	return func() { listener.Close() }, listener.Addr(), nil
+}
+
+// boundAddrField reports the endpoint when the OS selected its port.
+func boundAddrField(configured, name string, addr net.Addr) zap.Field {
+	if _, port, err := net.SplitHostPort(configured); err == nil && port == "0" && addr != nil {
+		return zap.String(name, addr.String())
+	}
+	return zap.Skip()
 }
 
 func main() {
@@ -257,8 +265,9 @@ func main() {
 
 	// pprof
 	httpStop := func() {}
+	var adminAddr net.Addr
 	if cfg.Pprof.Enabled || cfg.Prometheus.Enabled {
-		httpStop, err = httpServe(cfg.Pprof.Listen)
+		httpStop, adminAddr, err = httpServe(cfg.Pprof.Listen)
 		if err != nil {
 			mainLogger.Fatal(err.Error())
 		}
@@ -317,7 +326,23 @@ func main() {
 	if err = app.Start(); err != nil {
 		mainLogger.Fatal(err.Error())
 	} else {
-		mainLogger.Info("started")
+		var inputAddr, readAddr net.Addr
+		for _, named := range app.Receivers {
+			if named.Name == "tcp" {
+				if r, ok := named.Receiver.(interface{ Addr() net.Addr }); ok {
+					inputAddr = r.Addr()
+				}
+				break
+			}
+		}
+		if app.Carbonserver != nil && app.Carbonserver.HTTPListener() != nil {
+			readAddr = app.Carbonserver.HTTPListener().Addr()
+		}
+		mainLogger.Info("started",
+			boundAddrField(cfg.Tcp.Listen, "tcp_addr", inputAddr),
+			boundAddrField(cfg.Carbonserver.Listen, "carbonserver_addr", readAddr),
+			boundAddrField(cfg.Pprof.Listen, "admin_addr", adminAddr),
+		)
 	}
 
 	// A supervisor may let the next instance start once this one holds no

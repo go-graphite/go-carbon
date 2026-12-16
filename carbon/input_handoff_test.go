@@ -425,6 +425,9 @@ func testRestartHandsInputOver(t *testing.T) {
 
 			next := New(filepath.Join(root, "go-carbon.conf"))
 			nextConfig := *cfg
+			if !tc.input {
+				nextConfig.Tcp = first.Config.Tcp
+			}
 			// This bounded stream never approaches the cache limit. Leave room
 			// for the conservative slack bound used by tail replay.
 			nextConfig.Cache.MaxSize = handoffRecoveryCacheSize

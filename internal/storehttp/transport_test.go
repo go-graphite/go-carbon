@@ -48,21 +48,28 @@ func TestRestartRedialsEveryRequestPath(t *testing.T) {
 			}
 			call()
 			stopping.Store(true)
-			addr := old.Listener.Addr().String()
-			old.Listener.Close()
-			ln, err := net.Listen("tcp", addr)
+			// Keep the socket bound while moving the accept loop to the successor.
+			file, err := old.Listener.(*net.TCPListener).File()
 			if err != nil {
 				t.Fatal(err)
 			}
-			next := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ln, err := net.FileListener(file)
+			_ = file.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := old.Listener.Close(); err != nil {
+				_ = ln.Close()
+				t.Fatal(err)
+			}
+			next := &httptest.Server{Listener: ln, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				newCalls.Add(1)
 				b, _ := io.ReadAll(r.Body)
 				if string(b) != "same durable identity" {
 					t.Errorf("replay body changed: %q", b)
 				}
 				fmt.Fprint(w, "ok")
-			}))
-			next.Listener = ln
+			})}}
 			next.Start()
 			defer next.Close()
 			call()

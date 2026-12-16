@@ -51,7 +51,7 @@ func TestReadPathFlagsReload(t *testing.T) {
 		if reverse {
 			targets = "target=readpath.b&target=readpath.a"
 		}
-		url := fmt.Sprintf("http://%s/render/?format=json&%s&from=%d&until=%d", app.Config.Carbonserver.Listen, targets, from, now-3600)
+		url := fmt.Sprintf("http://%s/render/?format=json&%s&from=%d&until=%d", app.Carbonserver.HTTPListener().Addr(), targets, from, now-3600)
 		response, err := client.Get(url)
 		if err != nil {
 			t.Fatal(err)

@@ -173,9 +173,8 @@ func TestIntakeListenerBindRefusal(t *testing.T) {
 	if store.receiver != nil || store.intakeRoot != nil {
 		t.Fatal("failed bind installed receiver state")
 	}
-	require(t, occupied.Close())
-	if _, err := store.Listen(t.Context(), address, nil); err != nil {
-		t.Fatalf("opening the released address: %v", err)
+	if _, err := store.Listen(t.Context(), "127.0.0.1:0", nil); err != nil {
+		t.Fatalf("opening a listener after failed bind: %v", err)
 	}
 	if _, err := store.Listen(t.Context(), "127.0.0.1:0", nil); err == nil {
 		t.Fatal("second listener replaced the first")

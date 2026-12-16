@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/go-graphite/go-carbon/internal/storehttp"
 )
 
 func TestSyncRestartWaitNeverExpiresAndRealErrorsFail(t *testing.T) {
@@ -322,22 +324,11 @@ func TestSyncWindowRestartSameAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := old.Listener.Addr().String()
 	stopping.Store(true)
-	if err := old.Listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	replacement := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	replaceStoreServer(t, old, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		freshCalls.Add(1)
 		handler.ServeHTTP(w, r)
 	}))
-	replacement.Listener = listener
-	replacement.Start()
-	defer replacement.Close()
 	started := time.Now()
 	got, err := b.WindowPresenceRanges(ctx, old.URL, names, windows)
 	if err != nil || !reflect.DeepEqual(got, want) {
@@ -358,17 +349,22 @@ func TestSyncWindowRefusedThenServing(t *testing.T) {
 	source := nativeControllerStore(t)
 	addPoints(t, source, "restart.metric", 7)
 	server := httptest.NewUnstartedServer(nativeControllerService(t, source))
-	addr := server.Listener.Addr().String()
-	if err := server.Listener.Close(); err != nil {
-		t.Fatal(err)
-	}
 	b := newSyncLiveBackend(syncLiveOptions{hostWait: time.Nanosecond})
 	defer b.client.CloseIdleConnections()
 	defer b.m.client.CloseIdleConnections()
 	b.retryTick = time.Millisecond
+	var ready atomic.Bool
+	var dialer net.Dialer
+	b.m.client.Transport.(*storehttp.Transport).DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if !ready.Load() {
+			return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	addr := "http://" + server.Listener.Addr().String()
 	done := make(chan error, 1)
 	go func() {
-		got, err := b.WindowPresenceRanges(ctx, "http://"+addr, []string{"restart.metric"}, syncRanges{{From: testMetricNow - 10, Until: testMetricNow}})
+		got, err := b.WindowPresenceRanges(ctx, addr, []string{"restart.metric"}, syncRanges{{From: testMetricNow - 10, Until: testMetricNow}})
 		if err == nil && len(got["restart.metric"]) == 0 {
 			err = errors.New("selection missing after restart")
 		}
@@ -377,13 +373,9 @@ func TestSyncWindowRefusedThenServing(t *testing.T) {
 	for b.waits.Load() == 0 && ctx.Err() == nil {
 		time.Sleep(time.Millisecond)
 	}
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server.Listener = listener
 	server.Start()
 	defer server.Close()
+	ready.Store(true)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -391,16 +383,17 @@ func TestSyncWindowRefusedThenServing(t *testing.T) {
 
 func replaceStoreServer(t *testing.T, old *httptest.Server, handler http.Handler) {
 	t.Helper()
-	addr := old.Listener.Addr().String()
-	if err := old.Listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", addr)
+	// Transfer the socket before closing the old accept loop. Existing
+	// keep-alives still reach the old handler and get its restart response.
+	ln, err := duplicateTCPListener(old.Listener.(*net.TCPListener))
 	if err != nil {
 		t.Fatal(err)
 	}
-	next := httptest.NewUnstartedServer(handler)
-	next.Listener = ln
+	if err := old.Listener.Close(); err != nil {
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+	next := &httptest.Server{Listener: ln, Config: &http.Server{Handler: handler}}
 	next.Start()
 	t.Cleanup(next.Close)
 }
