@@ -82,6 +82,12 @@ type queryIndexBuilder struct {
 	symbols     map[string]uint32
 	borrowKeys  bool
 	symbolBytes int
+	previous    []sealQueryPair
+}
+
+type sealQueryPair struct {
+	name, value     string
+	nameID, valueID uint32
 }
 
 func newQueryIndexBuilder() queryIndexBuilder {
@@ -112,15 +118,30 @@ func newSealQueryIndexBuilder(ctx context.Context, keys []labels.Labels) (queryI
 		}
 	}
 
+	return newCountedSealQueryIndexBuilder(ctx, len(keys), pairs/2)
+}
+
+// A live head can carry the total it counted while assembling its sorted keys.
+func newCountedSealQueryIndexBuilder(ctx context.Context, rows int, labelCount uint64) (queryIndexBuilder, error) {
+	if uint64(rows) > math.MaxUint32 || rows == math.MaxInt ||
+		labelCount > min(uint64(math.MaxInt), uint64(math.MaxUint32))/2 {
+		return queryIndexBuilder{}, errQueryIndexCapacity
+	}
+	if rows != 0 {
+		if err := ctx.Err(); err != nil {
+			return queryIndexBuilder{}, err
+		}
+	}
+	pairs := 2 * int(labelCount)
 	// Rows bound the metric cardinality, but many rows share the same
 	// metric and symbols. Use bounded hints for the dictionaries.
-	symbols := min(int(pairs), len(keys), 1024)
+	symbols := min(pairs, rows, 1024)
 	return queryIndexBuilder{
 		index: queryIndex{
-			offsets: make([]uint32, 1, len(keys)+1),
-			pairs:   make([]uint32, 0, int(pairs)),
+			offsets: make([]uint32, 1, rows+1),
+			pairs:   make([]uint32, 0, pairs),
 			symbols: make([]string, 0, symbols),
-			metrics: make(map[string][]rowRange, min(len(keys), 64)),
+			metrics: make(map[string][]rowRange, min(rows, 64)),
 		},
 		symbols:    make(map[string]uint32, symbols),
 		borrowKeys: true,
@@ -140,11 +161,31 @@ func (b *queryIndexBuilder) add(key labels.Labels) error {
 }
 
 // addSealRow reuses the already decoded labels passed to the part writer.
-// newSealQueryIndexBuilder has checked the total capacity for these rows.
+// Both constructors have checked the total capacity for these rows.
 func (b *queryIndexBuilder) addSealRow(key []prom.Label) {
 	var metric string
-	for _, l := range key {
-		b.addPair(l.Name, l.Value, &metric)
+	shared := min(len(b.previous), len(key))
+	for i, l := range key[:shared] {
+		p := &b.previous[i]
+		if l.Name != p.name {
+			p.name, p.nameID = l.Name, b.symbol(l.Name)
+		}
+		if l.Value != p.value {
+			p.value, p.valueID = l.Value, b.symbol(l.Value)
+		}
+		b.index.pairs = append(b.index.pairs, p.nameID, p.valueID)
+		if l.Name == prom.NameLabel {
+			metric = b.index.symbols[p.valueID]
+		}
+	}
+	b.previous = b.previous[:shared]
+	for _, l := range key[shared:] {
+		nameID, valueID := b.symbol(l.Name), b.symbol(l.Value)
+		b.previous = append(b.previous, sealQueryPair{l.Name, l.Value, nameID, valueID})
+		b.index.pairs = append(b.index.pairs, nameID, valueID)
+		if l.Name == prom.NameLabel {
+			metric = b.index.symbols[valueID]
+		}
 	}
 	b.endRow(metric)
 }
@@ -188,6 +229,7 @@ func (b *queryIndexBuilder) symbol(value string) uint32 {
 func (b *queryIndexBuilder) finishSeal() *queryIndex {
 	b.index.ownSymbols(b.symbolBytes, b.symbols)
 	b.symbols = nil
+	b.previous = nil
 	return &b.index
 }
 

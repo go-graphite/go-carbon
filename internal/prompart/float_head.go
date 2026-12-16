@@ -83,7 +83,7 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 		}
 		type scalarRun struct {
 			data []points.Point
-			key  labels.Labels
+			key  prom.WriteLabels
 		}
 		byName := make(map[string]scalarRun, len(batch))
 		var typed map[string][]sample
@@ -107,13 +107,13 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			if run, ok := byName[series.Name]; ok {
 				run.data = append(run.data, series.Data...)
 				if run.key.IsEmpty() {
-					run.key = series.HeadLabels.Labels
+					run.key = series.HeadLabels
 				}
 				byName[series.Name] = run
 			} else {
 				// The first run is borrowed. A second run allocates owned
 				// storage, which further appends can grow in place.
-				byName[series.Name] = scalarRun{data: series.Data[:len(series.Data):len(series.Data)], key: series.HeadLabels.Labels}
+				byName[series.Name] = scalarRun{data: series.Data[:len(series.Data):len(series.Data)], key: series.HeadLabels}
 			}
 		}
 		for name := range typed {
@@ -132,23 +132,25 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 		}
 		builder := labels.NewScratchBuilder(16)
 		var ls []prom.Label
-		key := func(name string) (labels.Labels, error) {
+		key := func(name string) (labels.Labels, int, error) {
 			org, parsed, err := prom.ParseInto(name, ls[:0])
 			if err != nil || org != tenant {
-				return labels.EmptyLabels(), fmt.Errorf("invalid canonical series for tenant %q", tenant)
+				return labels.EmptyLabels(), 0, fmt.Errorf("invalid canonical series for tenant %q", tenant)
 			}
 			ls = parsed
 			builder.Reset()
 			for _, label := range ls {
 				builder.Add(label.Name, label.Value)
 			}
-			return builder.Labels(), nil
+			return builder.Labels(), len(ls), nil
 		}
+		var labelCount uint64
+		counted := true
 		for name, run := range byName {
-			ls, data := run.key, run.data
+			ls, data, n := run.key.Labels, run.data, run.key.LenHint()
 			if ls.IsEmpty() {
 				var err error
-				ls, err = key(name)
+				ls, n, err = key(name)
 				if err != nil {
 					return FloatHead{}, 0, err
 				}
@@ -169,6 +171,8 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			if overlaps {
 				data = compactIntakePoints(data)
 			}
+			labelCount += uint64(n)
+			counted = counted && n != 0
 			if scalar {
 				part.keys = append(part.keys, ls)
 				part.live = append(part.live, data)
@@ -177,6 +181,9 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			}
 		}
 		if scalar {
+			if counted {
+				part.headLabelCount = labelCount
+			}
 			sort.Sort(scalarHeadRows{part.keys, part.live})
 			for _, data := range part.live {
 				part.runs = append(part.runs, floatHeadRun(data))
@@ -185,7 +192,7 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			continue
 		}
 		for name, data := range typed {
-			ls, err := key(name)
+			ls, n, err := key(name)
 			if err != nil {
 				return FloatHead{}, 0, err
 			}
@@ -195,10 +202,14 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			} else {
 				slices.SortFunc(data, compareTypedTime)
 			}
+			labelCount += uint64(n)
 			rows = append(rows, floatRow{key: ls, typed: data, late: late[name]})
 		}
 		slices.SortFunc(rows, func(a, b floatRow) int { return labels.Compare(a.key, b.key) })
 		part = newFloatHeadPart(len(rows))
+		if counted {
+			part.headLabelCount = labelCount
+		}
 		if len(typed) != 0 {
 			part.liveTyped = make([]sourceRun, len(rows))
 		}

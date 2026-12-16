@@ -220,7 +220,11 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 	var index queryIndexBuilder
 	if indexed {
 		var err error
-		index, err = newSealQueryIndexBuilder(ctx, b.part.keys)
+		if b.part.headLabelCount != 0 {
+			index, err = newCountedSealQueryIndexBuilder(ctx, len(b.part.keys), b.part.headLabelCount)
+		} else {
+			index, err = newSealQueryIndexBuilder(ctx, b.part.keys)
+		}
 		if err != nil {
 			return v2part.Digest{}, sealedPart{}, blob{}, err
 		}

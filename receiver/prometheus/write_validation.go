@@ -188,7 +188,7 @@ func (c *writeSeriesCollector) add(ls []prom.Label, data []points.Point) error {
 	for _, label := range ls {
 		c.labels.Add(label.Name, label.Value)
 	}
-	c.batch = append(c.batch, prom.WriteSeries{Name: name, Data: c.copyPoints(data), HeadLabels: prom.WriteLabels{Labels: c.labels.Labels()}})
+	c.batch = append(c.batch, prom.WriteSeries{Name: name, Data: c.copyPoints(data), HeadLabels: prom.NewWriteLabels(c.labels.Labels(), len(ls))})
 	return nil
 }
 

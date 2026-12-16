@@ -72,6 +72,8 @@ type sealedPart struct {
 	matched      bool            // Sparse rows already passed the complete matcher set.
 	frames       []int64         // Stored offset of each fixed-size raw data frame.
 	frameDigests []v2part.Digest // Authenticated compressed payloads for compact local parts.
+
+	headLabelCount uint64 // Total across live head keys. Zero when it was not recorded.
 }
 
 // ReaderOptions sets the memory budgets for the sealed reader's two caches.

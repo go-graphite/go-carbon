@@ -26,7 +26,18 @@ type WriteSeries struct {
 }
 
 // WriteLabels is an immutable label set carried by a write.
-type WriteLabels struct{ labels.Labels }
+type WriteLabels struct {
+	labels.Labels
+	count int
+}
+
+// NewWriteLabels keeps the count from the decoded labels used to construct ls.
+func NewWriteLabels(ls labels.Labels, count int) WriteLabels {
+	return WriteLabels{Labels: ls, count: count}
+}
+
+// LenHint returns zero when the labels have no recorded count.
+func (l WriteLabels) LenHint() int { return l.count }
 
 func (l WriteLabels) Equal(other WriteLabels) bool {
 	return labels.Equal(l.Labels, other.Labels)
