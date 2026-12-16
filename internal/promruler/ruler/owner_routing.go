@@ -268,12 +268,7 @@ func (e *Evaluator) fleetGroups(ctx context.Context, roster rulelease.Roster) ([
 	for group := range maps.Values(current) {
 		groups = append(groups, group.View)
 	}
-	slices.SortFunc(groups, func(a, b ruleGroupView) int {
-		if c := cmp.Compare(a.File, b.File); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Name, b.Name)
-	})
+	slices.SortFunc(groups, compareRuleGroups)
 	return groups, nil
 }
 
@@ -305,10 +300,9 @@ func (r *ownerRouting) fetch(ctx context.Context, endpoint, tenant, bearer strin
 
 func fleetRules(groups []ruleGroupView, f ruleFilter) rulesView {
 	result := rulesView{Groups: make([]ruleGroupView, 0)}
-	start, _ := base64.URLEncoding.DecodeString(f.token)
-	for _, group := range groups {
-		key := group.File + "/" + group.Name
-		if key < string(start) || !includes(f.files, group.File) || !includes(f.groups, group.Name) {
+	start, legacy := fleetCursorStart(groups, f.token)
+	for _, group := range groups[start:] {
+		if (legacy != "" && group.File+"/"+group.Name < legacy) || !includes(f.files, group.File) || !includes(f.groups, group.Name) {
 			continue
 		}
 		group.Rules = slices.DeleteFunc(group.Rules, func(value any) bool {
@@ -325,7 +319,7 @@ func fleetRules(groups []ruleGroupView, f ruleFilter) rulesView {
 			continue
 		}
 		if f.limit > 0 && len(result.Groups) == f.limit {
-			result.NextToken = base64.URLEncoding.EncodeToString([]byte(key))
+			result.NextToken = fleetCursorToken(groups, group)
 			break
 		}
 		if f.excludeAlerts {
@@ -339,4 +333,63 @@ func fleetRules(groups []ruleGroupView, f ruleFilter) rulesView {
 		result.Groups = append(result.Groups, group)
 	}
 	return result
+}
+
+func compareRuleGroups(a, b ruleGroupView) int {
+	if c := cmp.Compare(a.File, b.File); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Name, b.Name)
+}
+
+const fleetCursorV1 = "v1."
+
+func fleetCursorToken(groups []ruleGroupView, next ruleGroupView) string {
+	key := next.File + "/" + next.Name
+	for _, group := range groups {
+		if compareRuleGroups(group, next) != 0 && group.File+"/"+group.Name == key {
+			// A native payload always contains '/'. Encode both components
+			// separately so this payload cannot also be a native cursor.
+			encoding := base64.RawURLEncoding
+			key = fleetCursorV1 + encoding.EncodeToString([]byte(next.File)) + "." + encoding.EncodeToString([]byte(next.Name))
+			break
+		}
+	}
+	return base64.URLEncoding.EncodeToString([]byte(key))
+}
+
+// fleetCursorStart returns the inclusive start in the merged, sorted inventory.
+// If a native cursor has no recoverable identity, retain its legacy byte bound.
+func fleetCursorStart(groups []ruleGroupView, token string) (int, string) {
+	if token == "" {
+		return 0, ""
+	}
+	decoded, err := base64.URLEncoding.DecodeString(token)
+	key := string(decoded)
+	var target ruleGroupView
+	if payload, ok := strings.CutPrefix(key, fleetCursorV1); ok && err == nil {
+		file, name, split := strings.Cut(payload, ".")
+		rawFile, fileErr := base64.RawURLEncoding.DecodeString(file)
+		rawName, nameErr := base64.RawURLEncoding.DecodeString(name)
+		if split && fileErr == nil && nameErr == nil {
+			target = ruleGroupView{File: string(rawFile), Name: string(rawName)}
+			index, _ := slices.BinarySearchFunc(groups, target, compareRuleGroups)
+			return index, ""
+		}
+	}
+	// A native collision resolves to the earliest matching pair, even
+	// when the request filters that pair out. Issued cursors carry the pair.
+	for i, group := range groups {
+		if group.File+"/"+group.Name == key {
+			return i, ""
+		}
+	}
+	// Native tokens with a single separator still identify a pair after
+	// deletion. With several possible boundaries use the legacy fallback.
+	if file, name, ok := strings.Cut(key, "/"); ok && err == nil && !strings.Contains(name, "/") {
+		target = ruleGroupView{File: file, Name: name}
+		index, _ := slices.BinarySearchFunc(groups, target, compareRuleGroups)
+		return index, ""
+	}
+	return 0, key
 }
