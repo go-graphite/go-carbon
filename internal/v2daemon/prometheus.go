@@ -817,13 +817,14 @@ func (p *PrometheusStore) startSeal() {
 		return
 	}
 	first, last, pending := p.sealed+1, p.sequence, p.pending
+	count, overlaps := p.pendingBlocks, p.archive.format
 	prior, delta := p.checkpointChain, p.takeCheckpoint()
 	retired := p.retired
 	p.pending, p.rows, p.bytes, p.pendingBlocks = nil, 0, 0, 0
 	p.sealing = make(chan promSealResult, 1)
 	go func(done chan<- promSealResult) {
 		ctx := context.Background()
-		head, _, err := p.preparePrometheusHead(pending)
+		head, err := p.reader.PrepareFloatSealHead(count, pending, overlaps)
 		result := promSealResult{last: last, retired: retired, err: err}
 		if result.err == nil {
 			result.seal, result.err = prompart.PublishFloatSeal(ctx,
