@@ -28,7 +28,15 @@ type partFrameWriter struct {
 }
 
 func newPartFrameWriter(w io.Writer) (*partFrameWriter, error) {
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderCRC(true))
+	return newPartFrameWriterAtLevel(w, zstd.SpeedDefault)
+}
+
+func newIntakeIndexFrameWriter(w io.Writer) (*partFrameWriter, error) {
+	return newPartFrameWriterAtLevel(w, zstd.SpeedFastest)
+}
+
+func newPartFrameWriterAtLevel(w io.Writer, level zstd.EncoderLevel) (*partFrameWriter, error) {
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(level), zstd.WithEncoderCRC(true))
 	if err != nil {
 		return nil, err
 	}

@@ -185,7 +185,11 @@ func buildSourcePart(stage *os.Root, d partDescriptor, limit uint64, scan func(*
 		return d, v2part.Digest{}, 0, n, err
 	}
 	defer dataFrames.enc.Close()
-	indexFrames, err := newPartFrameWriter(index)
+	indexWriter := newPartFrameWriter
+	if d.Source.Stream == floatIntakeStream {
+		indexWriter = newIntakeIndexFrameWriter
+	}
+	indexFrames, err := indexWriter(index)
 	if err != nil {
 		return d, v2part.Digest{}, 0, n, err
 	}
