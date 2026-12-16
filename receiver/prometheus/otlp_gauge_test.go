@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/otlptranslator"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -49,7 +50,10 @@ func compareOTLPReceivers(t *testing.T, body []byte, contentType, encoding strin
 		t.Fatalf("headers differ (-reference +candidate):\n%s", diff)
 	}
 	sameBits := cmp.Comparer(func(a, b float64) bool { return math.Float64bits(a) == math.Float64bits(b) })
-	if diff := cmp.Diff(ref.stored, fast.stored, sameBits); diff != "" {
+	// LateSamples keeps its encoded deltas unexported; equal encodings are
+	// equal late arrivals.
+	sameLate := cmp.Comparer(func(a, b prom.LateSamples) bool { return bytes.Equal(a.Encoded(), b.Encoded()) })
+	if diff := cmp.Diff(ref.stored, fast.stored, sameBits, sameLate); diff != "" {
 		t.Fatalf("typed samples differ (-reference +candidate):\n%s", diff)
 	}
 	if diff := cmp.Diff(ref.aux, fast.aux, sameBits); diff != "" {
