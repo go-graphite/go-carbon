@@ -96,14 +96,8 @@ func writeFloatIndexCheckpoint(ctx context.Context, root *os.Root, digest v2part
 		index = compactFloatIndex(b.finishSeal())
 	}
 
-	var q *queryIndex
-	var compact *floatQueryIndex
-	switch v := index.(type) {
-	case *floatQueryIndex:
-		compact, q = v, &v.queryIndex
-	case *queryIndex:
-		q = v
-	default:
+	q, compact := floatIndexParts(index)
+	if q == nil {
 		return errFloatIndexCheckpoint
 	}
 	var out []byte
@@ -118,9 +112,9 @@ func writeFloatIndexCheckpoint(ctx context.Context, root *os.Root, digest v2part
 	}
 	if compact != nil {
 		out = append(out, byte(compact.width))
-		out = binary.AppendUvarint(out, uint64(len(compact.layouts)))
-		for _, layout := range compact.layouts {
-			out = appendFloatWords(out, layout)
+		out = binary.AppendUvarint(out, uint64(compact.layoutCount()))
+		for i := range compact.layoutCount() {
+			out = appendFloatWords(out, compact.layoutAt(uint16(i)))
 		}
 		out, _ = binary.Append(out, binary.LittleEndian, compact.rowIDs)
 		out = protowire.AppendBytes(out, compact.values)
@@ -129,12 +123,12 @@ func writeFloatIndexCheckpoint(ctx context.Context, root *os.Root, digest v2part
 		out = appendFloatWords(out, q.pairs)
 	}
 	out, _ = binary.Append(out, binary.LittleEndian, q.offsets)
-	out = binary.AppendUvarint(out, uint64(len(q.symbols)))
-	for _, symbol := range q.symbols {
-		out = protowire.AppendString(out, symbol)
+	out = binary.AppendUvarint(out, uint64(q.symbolCount()))
+	for i := range q.symbolCount() {
+		out = protowire.AppendString(out, q.symbolAt(uint32(i)))
 	}
-	out = binary.AppendUvarint(out, uint64(len(q.metrics)))
-	for metric, ranges := range q.metrics {
+	out = binary.AppendUvarint(out, uint64(q.metricCount()))
+	for metric, ranges := range q.metricPostingsSeq() {
 		out = protowire.AppendString(out, metric)
 		out = binary.AppendUvarint(out, uint64(len(ranges)))
 		for _, r := range ranges {
@@ -187,18 +181,19 @@ func floatIndexCheckpointSize(runs []run, q *queryIndex, compact *floatQueryInde
 	if compact == nil {
 		size += uint64(protowire.SizeVarint(uint64(len(q.pairs)))) + 4*uint64(len(q.pairs))
 	} else {
-		size += uint64(protowire.SizeVarint(uint64(len(compact.layouts))))
-		for _, layout := range compact.layouts {
+		size += uint64(protowire.SizeVarint(uint64(compact.layoutCount())))
+		for i := range compact.layoutCount() {
+			layout := compact.layoutAt(uint16(i))
 			size += uint64(protowire.SizeVarint(uint64(len(layout)))) + 4*uint64(len(layout))
 		}
 		size += 2*uint64(len(compact.rowIDs)) + uint64(protowire.SizeBytes(len(compact.values)))
 	}
-	size += 4*uint64(len(q.offsets)) + uint64(protowire.SizeVarint(uint64(len(q.symbols))))
-	for _, symbol := range q.symbols {
-		size += uint64(protowire.SizeBytes(len(symbol)))
+	size += 4*uint64(len(q.offsets)) + uint64(protowire.SizeVarint(uint64(q.symbolCount())))
+	for i := range q.symbolCount() {
+		size += uint64(protowire.SizeBytes(len(q.symbolAt(uint32(i)))))
 	}
-	size += uint64(protowire.SizeVarint(uint64(len(q.metrics))))
-	for metric, ranges := range q.metrics {
+	size += uint64(protowire.SizeVarint(uint64(q.metricCount())))
+	for metric, ranges := range q.metricPostingsSeq() {
 		size += uint64(protowire.SizeBytes(len(metric))+protowire.SizeVarint(uint64(len(ranges)))) + 8*uint64(len(ranges))
 	}
 	// The on-disk reader caps checkpoint sizes. Leave exceptionally large
@@ -356,7 +351,7 @@ func readFloatIndexCheckpoint(path string, d partDescriptor, digest v2part.Diges
 		}
 		q.metrics[name] = ranges
 	}
-	if in.err != nil || len(in.raw) != 0 || len(q.symbols) == 0 || q.offsets[0] != 0 {
+	if in.err != nil || len(in.raw) != 0 || q.symbolCount() == 0 || q.offsets[0] != 0 {
 		return nil, nil, errFloatIndexCheckpoint
 	}
 	if compact != nil {
@@ -408,7 +403,7 @@ func (q *floatQueryIndex) validCheckpointRows() bool {
 		if q.width == 3 {
 			id |= uint32(q.values[pos+2]) << 16
 		}
-		if uint64(id) >= uint64(len(q.symbols)) {
+		if uint64(id) >= uint64(q.symbolCount()) {
 			return false
 		}
 	}

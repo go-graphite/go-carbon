@@ -56,7 +56,7 @@ func (r *Reader) ownerMembership(ctx context.Context, blocks []sealedBlock, plan
 	var keyBuf []byte
 	var scratch labels.Labels
 	rowKey := func(row ownerMembershipRow) labels.Labels {
-		if index, ok := row.part.index.(*floatQueryIndex); ok {
+		if index, ok := row.part.index.(*floatQueryIndex); ok && !index.mappedSymbols() {
 			index.buildLabels(row.ordinal, &builder)
 			builder.Overwrite(&scratch)
 			return scratch
@@ -73,7 +73,7 @@ func (r *Reader) ownerMembership(ctx context.Context, blocks []sealedBlock, plan
 		if !ok {
 			i = len(candidates)
 			byKey[string(keyBuf)] = i
-			if _, borrowed := row.part.index.(*floatQueryIndex); borrowed {
+			if index, ok := row.part.index.(*floatQueryIndex); ok && !index.mappedSymbols() {
 				key = key.Copy()
 			}
 			candidates = append(candidates, ownerMembershipCandidate{key: key})
@@ -206,7 +206,7 @@ func (s *ownerMembershipCandidate) observe(row ownerMembershipRow, window source
 	var bounds []ownerChunkBounds
 	if row.index != nil {
 		short = row.index.short[row.ordinal]
-		bounds = row.index.chunks[row.ordinal]
+		bounds = row.index.chunkBounds(row.ordinal)
 	} else if row.part.live != nil && row.late.Empty() {
 		short = ownerShortRow(len(row.part.live[row.ordinal]), row.run)
 	}

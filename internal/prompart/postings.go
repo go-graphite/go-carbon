@@ -4,7 +4,10 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"iter"
+	"maps"
 	"slices"
+	"sort"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/prometheus/prometheus/model/labels"
@@ -51,14 +54,14 @@ func metricMatcher(matchers []*labels.Matcher) *labels.Matcher {
 func (q *queryIndex) candidates(ctx context.Context, matchers []*labels.Matcher) ([]rowRange, error) {
 	metric := metricMatcher(matchers)
 	if metric != nil && metric.Type == labels.MatchEqual {
-		return q.metrics[metric.Value], nil
+		return q.metricPostings(metric.Value), nil
 	}
 	all := []rowRange{{0, uint32(len(q.offsets) - 1)}}
 	if metric == nil {
 		return all, nil
 	}
 	var ranges []rowRange
-	for name, postings := range q.metrics {
+	for name, postings := range q.metricPostingsSeq() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -66,7 +69,7 @@ func (q *queryIndex) candidates(ctx context.Context, matchers []*labels.Matcher)
 			// A metric can recur in many disjoint ranges when another label
 			// sorts first. Keep temporary expansion proportional to the
 			// dictionary and let the matcher filter a scan if it is larger.
-			if len(postings) > len(q.metrics)-len(ranges) {
+			if len(postings) > q.metricCount()-len(ranges) {
 				return all, nil
 			}
 			ranges = append(ranges, postings...)
@@ -74,6 +77,48 @@ func (q *queryIndex) candidates(ctx context.Context, matchers []*labels.Matcher)
 	}
 	slices.SortFunc(ranges, func(a, b rowRange) int { return cmp.Compare(a.start, b.start) })
 	return ranges, nil
+}
+
+func (q *queryIndex) metricCount() int { return len(q.metrics) + len(q.metricRows) }
+
+func (q *queryIndex) metricName(i int) string {
+	var start uint32
+	if i != 0 {
+		start = q.metricRows[i-1].textEnd
+	}
+	return q.metricText[start:q.metricRows[i].textEnd]
+}
+
+func (q *queryIndex) metricRangesAt(i int) []rowRange {
+	var start uint32
+	if i != 0 {
+		start = q.metricRows[i-1].rangesEnd
+	}
+	return q.metricRanges[start:q.metricRows[i].rangesEnd]
+}
+
+func (q *queryIndex) metricPostings(name string) []rowRange {
+	if q.metricRows == nil {
+		return q.metrics[name]
+	}
+	i := sort.Search(len(q.metricRows), func(i int) bool { return q.metricName(i) >= name })
+	if i < len(q.metricRows) && q.metricName(i) == name {
+		return q.metricRangesAt(i)
+	}
+	return nil
+}
+
+func (q *queryIndex) metricPostingsSeq() iter.Seq2[string, []rowRange] {
+	if q.metricRows == nil {
+		return maps.All(q.metrics)
+	}
+	return func(yield func(string, []rowRange) bool) {
+		for i := range q.metricRows {
+			if !yield(q.metricName(i), q.metricRangesAt(i)) {
+				return
+			}
+		}
+	}
 }
 
 func (p *sealedPart) visitMatchingRows(ctx context.Context, plan selectPlan, window *sourceWindow, caches *readCaches, visit func(int, run) error) error {

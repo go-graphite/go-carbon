@@ -68,6 +68,13 @@ type queryIndex struct {
 	pairs   []uint32
 	symbols []string
 	metrics map[string][]rowRange
+
+	// Writable parts can store the same dictionary as packed text and offsets.
+	symbolEnds   []uint32
+	symbolText   string
+	metricRows   []sealedMetric
+	metricText   string
+	metricRanges []rowRange
 }
 
 type queryIndexBuilder struct {
@@ -179,9 +186,14 @@ func (b *queryIndexBuilder) symbol(value string) uint32 {
 }
 
 func (b *queryIndexBuilder) finishSeal() *queryIndex {
-	q := &b.index
+	b.index.ownSymbols(b.symbolBytes, b.symbols)
+	b.symbols = nil
+	return &b.index
+}
+
+func (q *queryIndex) ownSymbols(size int, ids map[string]uint32) {
 	var arena strings.Builder
-	arena.Grow(b.symbolBytes)
+	arena.Grow(size)
 	borrowed := q.symbols
 	if len(borrowed) != cap(borrowed) {
 		q.symbols = make([]string, len(borrowed))
@@ -199,13 +211,30 @@ func (b *queryIndexBuilder) finishSeal() *queryIndex {
 	for metric, ranges := range q.metrics {
 		owned := ""
 		if metric != "" {
-			owned = q.symbols[b.symbols[metric]]
+			if ids != nil {
+				owned = q.symbols[ids[metric]]
+			} else {
+				owned = strings.Clone(metric)
+			}
 		}
 		metrics[owned] = ranges
 	}
 	q.metrics = metrics
-	b.symbols = nil
-	return q
+}
+
+func (q *queryIndex) mappedSymbols() bool { return q.symbolEnds != nil }
+
+func (q *queryIndex) symbolCount() int { return len(q.symbols) + len(q.symbolEnds) }
+
+func (q *queryIndex) symbolAt(id uint32) string {
+	if !q.mappedSymbols() {
+		return q.symbols[id]
+	}
+	var start uint32
+	if id != 0 {
+		start = q.symbolEnds[id-1]
+	}
+	return q.symbolText[start:q.symbolEnds[id]]
 }
 
 func (q *queryIndex) labelPairs(row int) []uint32 {
@@ -220,20 +249,26 @@ func (p *sealedPart) labelsAt(row int, builder *labels.ScratchBuilder) labels.La
 }
 
 func (q *queryIndex) labelsAt(row int, builder *labels.ScratchBuilder) labels.Labels {
-	builder.Reset()
-	pairs := q.labelPairs(row)
-	for i := 0; i < len(pairs); i += 2 {
-		builder.Add(q.symbols[pairs[i]], q.symbols[pairs[i+1]])
+	add := func(builder *labels.ScratchBuilder) {
+		pairs := q.labelPairs(row)
+		for i := 0; i < len(pairs); i += 2 {
+			builder.Add(q.symbolAt(pairs[i]), q.symbolAt(pairs[i+1]))
+		}
 	}
+	if q.mappedSymbols() {
+		return handoffLabels(builder, add)
+	}
+	builder.Reset()
+	add(builder)
 	return builder.Labels()
 }
 
 func (q *queryIndex) labelValue(pairs []uint32, name string) (string, bool) {
 	i := sort.Search(len(pairs)/2, func(i int) bool {
-		return q.symbols[pairs[2*i]] >= name
+		return q.symbolAt(pairs[2*i]) >= name
 	})
-	if i < len(pairs)/2 && q.symbols[pairs[2*i]] == name {
-		return q.symbols[pairs[2*i+1]], true
+	if i < len(pairs)/2 && q.symbolAt(pairs[2*i]) == name {
+		return q.symbolAt(pairs[2*i+1]), true
 	}
 	return "", false
 }

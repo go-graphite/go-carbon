@@ -111,6 +111,17 @@ func PublishFloatSeal(ctx context.Context, dir string, id v2part.PartID, first, 
 			}
 			p, openErr := openFloatPart(ctx, part, digest, m.Source, indexed, &rows)
 			if openErr == nil {
+				if !p.mapFloatIndex() {
+					// The live builder borrowed key text from the head.
+					// Heap fallback must own its own compact copy.
+					if q, _ := floatIndexParts(p.index); q != nil {
+						var size int
+						for _, text := range q.symbols {
+							size += len(text)
+						}
+						q.ownSymbols(size, nil)
+					}
+				}
 				p.late = b.part.late
 				seal.blocks = append(seal.blocks, floatSealReadBlock(p, m.LabelBounds))
 			}
@@ -318,7 +329,7 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 	}
 	membership, err := rows.membership.write(root)
 	if indexed && err == nil {
-		rows.index = compactFloatIndex(index.finishSeal())
+		rows.index = compactFloatIndex(&index.index)
 	}
 	return digest, rows, membership, err
 }
@@ -398,6 +409,9 @@ func openFloatSealWithIndexPolicy(ctx context.Context, dir, indexes string, id v
 				err = errors.Join(err, p.data.Close())
 			}
 			return FloatSeal{}, err
+		}
+		if stream == floatIntakeStream {
+			p.mapFloatIndex()
 		}
 		seal.blocks = append(seal.blocks, floatSealReadBlock(p, m.LabelBounds))
 		if err := validateFloatSealLabelBounds(p.desc, m.LabelBounds); err != nil {

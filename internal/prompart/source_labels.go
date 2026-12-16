@@ -106,9 +106,17 @@ func (q *queryIndex) collectLabels(row int, name string, values map[string]struc
 	pairs := q.labelPairs(row)
 	if name == "" {
 		for i := 0; i < len(pairs); i += 2 {
-			values[q.symbols[pairs[i]]] = struct{}{}
+			q.collectSymbol(q.symbolAt(pairs[i]), values)
 		}
 	} else if value, ok := q.labelValue(pairs, name); ok {
+		q.collectSymbol(value, values)
+	}
+}
+
+func (q *queryIndex) collectSymbol(value string, values map[string]struct{}) {
+	if q.mappedSymbols() {
+		copyMappedLabel(value, values)
+	} else {
 		values[value] = struct{}{}
 	}
 }
