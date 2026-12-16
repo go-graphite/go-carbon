@@ -2974,7 +2974,7 @@ func (listener *CarbonserverListener) newHTTPMux() *http.ServeMux {
 		if listener.promOwnerAccounting != nil {
 			listener.registerPromOwnerAccounting(mux)
 		}
-		mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+		mux.HandleFunc("GET /ready", listener.promReady)
 		return mux
 	}
 	wrap := func(handler http.HandlerFunc, codes []uint64) http.HandlerFunc {

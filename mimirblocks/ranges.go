@@ -60,6 +60,20 @@ type Block struct {
 	lookups        *indexLookups
 }
 
+// missingBlockObject identifies a missing required bucket object, independent
+// of errors from the local cache or from closing a partly opened block.
+type missingBlockObject struct{ cause error }
+
+func (e *missingBlockObject) Error() string { return e.cause.Error() }
+func (e *missingBlockObject) Unwrap() error { return e.cause }
+
+func requiredBlockObject(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return &missingBlockObject{cause: err}
+	}
+	return err
+}
+
 func openBlock(ctx context.Context, bucket *FileBucket, files blockFiles) (_ *Block, err error) {
 	b := &Block{min: files.min, max: files.max}
 	defer func() {
@@ -67,12 +81,14 @@ func openBlock(ctx context.Context, bucket *FileBucket, files blockFiles) (_ *Bl
 			err = fmt.Errorf("invalid TSDB index: %v", p)
 		}
 		if err != nil {
-			err = errors.Join(err, b.Close())
+			if closeErr := b.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
 		}
 	}()
 	b.indexMap, err = bucket.mapObject(ctx, path.Join(files.id, "index"))
 	if err != nil {
-		return nil, err
+		return nil, requiredBlockObject(err)
 	}
 	reader, err := index.NewReader(mappedBytes(b.indexMap), index.DecodePostingsRaw)
 	if err != nil {
@@ -82,7 +98,7 @@ func openBlock(ctx context.Context, bucket *FileBucket, files blockFiles) (_ *Bl
 	for _, name := range files.segments {
 		segment, err := bucket.mapObject(ctx, path.Join(files.id, "chunks", name))
 		if err != nil {
-			return nil, err
+			return nil, requiredBlockObject(err)
 		}
 		b.segments = append(b.segments, segment)
 		if !validSegmentHeader(segment) {

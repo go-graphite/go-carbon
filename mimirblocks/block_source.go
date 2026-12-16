@@ -17,6 +17,7 @@ type BlockSource struct {
 	pages   *pageCache
 	lookups *indexLookups
 
+	discovery    blockDiscovery
 	cfg          SyncConfig
 	cutover      *int64
 	lookupBudget int64
@@ -48,6 +49,9 @@ func OpenBlockSource(ctx context.Context, dir string, s3cfg *S3Config, cfg SyncC
 	if cfg.MaxIndexAge == 0 {
 		cfg.MaxIndexAge = time.Hour
 	}
+	if cfg.MetaFetchConcurrency == 0 {
+		cfg.MetaFetchConcurrency = defaultMetaFetchConcurrency
+	}
 	src := &BlockSource{cfg: cfg, lookupBudget: lookupBudget}
 	if cutover != nil {
 		value := *cutover
@@ -73,8 +77,12 @@ func OpenBlockSource(ctx context.Context, dir string, s3cfg *S3Config, cfg SyncC
 	return src, nil
 }
 
+func (s *BlockSource) DiscoveryCounts() DiscoveryCounts {
+	return DiscoveryCounts{MetaGets: s.discovery.metaGets.Load(), MissingBlocks: s.discovery.missingBlocks.Load()}
+}
+
 func (s *BlockSource) Sync(ctx context.Context, previous *BlockSnapshot, now time.Time) (*BlockSnapshot, error) {
-	inventory, err := discoverBlocks(ctx, s.bucket, s.cfg, now)
+	inventory, err := discoverBlocks(ctx, s.bucket, s.cfg, now, &s.discovery)
 	if err != nil {
 		return nil, err
 	}
@@ -104,23 +112,29 @@ func (s *BlockSource) Sync(ctx context.Context, previous *BlockSnapshot, now tim
 				continue
 			}
 		}
-		if !inventory.scanned {
-			if err := indexedSegments(ctx, s.bucket, &files); err != nil {
-				return nil, err
-			}
-		}
 		additions = append(additions, files)
+	}
+	if !inventory.scanned {
+		additions, err = fetchBlockMetadata(ctx, additions, s.cfg.MetaFetchConcurrency, &s.discovery, func(ctx context.Context, files *blockFiles) error {
+			return indexedSegments(ctx, s.bucket, files, &s.discovery)
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(additions) != 0 {
 		opened, err := s.open(ctx, additions, retained)
 		if err != nil {
 			return nil, err
 		}
-		if s.lookups == nil && s.lookupBudget > 0 {
-			CacheIndexLookups(opened[:1], s.lookupBudget)
-			s.lookups = opened[0].lookups
-		}
 		for i, block := range opened {
+			if block == nil {
+				continue
+			}
+			if s.lookups == nil && s.lookupBudget > 0 {
+				CacheIndexLookups(opened[i:i+1], s.lookupBudget)
+				s.lookups = block.lookups
+			}
 			block.lookups = s.lookups
 			next.byID[additions[i].id] = block
 		}
@@ -144,7 +158,7 @@ func (s *BlockSource) Sync(ctx context.Context, previous *BlockSnapshot, now tim
 
 func (s *BlockSource) open(ctx context.Context, files []blockFiles, retained []*Block) ([]*Block, error) {
 	if s.s3 == nil {
-		return openFileBlocks(ctx, s.file, files)
+		return openFileBlocks(ctx, s.file, files, &s.discovery)
 	}
 	if s.pages.disk == nil && s.s3cfg.DiskPageCacheBytes > 0 {
 		// The source holds one reference even if all its blocks are dropped.
@@ -152,7 +166,7 @@ func (s *BlockSource) open(ctx context.Context, files []blockFiles, retained []*
 			return nil, err
 		}
 	}
-	return openS3Files(ctx, s.s3, s.s3cfg, files, s.pages, retained)
+	return openS3Files(ctx, s.s3, s.s3cfg, files, s.pages, retained, &s.discovery)
 }
 
 func (s *BlockSource) Close() error {

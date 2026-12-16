@@ -83,12 +83,33 @@ func (h *historySync) run(ctx context.Context) {
 	}
 }
 
+var errHistoryStarting = errors.New("waiting for first history generation")
+
+func (h *historySync) ready() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.current != nil {
+		return nil
+	}
+	if h.readErr != nil {
+		return h.readErr
+	}
+	return errHistoryStarting
+}
+
 func (h *historySync) refresh(ctx context.Context, now time.Time) {
 	var previous *mimirblocks.BlockSnapshot
 	if h.current != nil {
 		previous = h.current.snapshot
 	}
+	before := h.source.DiscoveryCounts()
 	next, err := h.source.Sync(ctx, previous, now)
+	counts := h.source.DiscoveryCounts()
+	fields := []zap.Field{
+		zap.Uint64("meta_gets_total", counts.MetaGets),
+		zap.Uint64("missing_blocks_total", counts.MissingBlocks),
+		zap.Duration("duration", time.Since(now)),
+	}
 	if err != nil {
 		var stale *mimirblocks.StaleBucketIndexError
 		h.mu.Lock()
@@ -99,11 +120,11 @@ func (h *historySync) refresh(ctx context.Context, now time.Time) {
 		}
 		h.mu.Unlock()
 		if ctx.Err() == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			fields = append(fields, zap.Error(err))
 			if cause := errors.Unwrap(err); cause != nil {
-				h.logger.Warn("History bucket refresh failed", zap.Error(err), zap.NamedError("cause", cause))
-			} else {
-				h.logger.Warn("History bucket refresh failed", zap.Error(err))
+				fields = append(fields, zap.NamedError("cause", cause))
 			}
+			h.logger.Warn("History bucket refresh failed", fields...)
 		}
 		return
 	}
@@ -117,7 +138,14 @@ func (h *historySync) refresh(ctx context.Context, now time.Time) {
 	retired := h.releaseLocked(old)
 	h.mu.Unlock()
 	h.closeRetired(retired)
-	h.logger.Debug("Refreshed history bucket", zap.Int("blocks", len(next.Blocks)), zap.Duration("duration", time.Since(now)))
+	fields = append(fields, zap.Int("blocks", len(next.Blocks)))
+	if previous == nil {
+		h.logger.Info("Published first history generation", fields...)
+	} else if counts.MissingBlocks != before.MissingBlocks {
+		h.logger.Info("Refreshed history bucket with missing blocks", fields...)
+	} else {
+		h.logger.Debug("Refreshed history bucket", fields...)
+	}
 }
 
 func (m historyMount) acquire() ([]*mimirblocks.Block, historyLease, error) {
@@ -131,6 +159,9 @@ func (m historyMount) acquire() ([]*mimirblocks.Block, historyLease, error) {
 		return nil, historyLease{}, h.readErr
 	}
 	current := h.current
+	if current == nil {
+		return nil, historyLease{}, errHistoryStarting
+	}
 	blocks, err := current.snapshot.ForQuery(time.Now())
 	if err != nil {
 		return nil, historyLease{}, err

@@ -10,29 +10,39 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/lomik/zapwriter"
 	"github.com/oklog/ulid/v2"
+	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
-	bucketIndexKey = "bucket-index.json.gz"
-	tenantMarkKey  = "markers/tenant-deletion-mark.json"
-	maxIndexBytes  = 64 << 20
+	bucketIndexKey              = "bucket-index.json.gz"
+	tenantMarkKey               = "markers/tenant-deletion-mark.json"
+	maxIndexBytes               = 64 << 20
+	defaultMetaFetchConcurrency = 32
 )
 
 // SyncConfig changes history discovery only when SyncInterval is positive.
 type SyncConfig struct {
-	SyncInterval       time.Duration
-	DeletionDelay      time.Duration
-	MaxIndexAge        time.Duration
-	ScanIfIndexMissing bool
+	SyncInterval         time.Duration
+	DeletionDelay        time.Duration
+	MaxIndexAge          time.Duration
+	ScanIfIndexMissing   bool
+	MetaFetchConcurrency int // Zero uses the default.
 }
 
 func (cfg SyncConfig) Validate() error {
 	if cfg.SyncInterval < 0 || cfg.DeletionDelay < 0 || cfg.MaxIndexAge < 0 {
 		return errors.New("history sync-interval, deletion-delay and max-index-age must be nonnegative")
+	}
+	if cfg.MetaFetchConcurrency < 0 {
+		return errors.New("history meta-fetch-concurrency must be nonnegative")
 	}
 	return nil
 }
@@ -87,7 +97,7 @@ type blockInventory struct {
 	scanned   bool
 }
 
-func discoverBlocks(ctx context.Context, bucket Bucket, cfg SyncConfig, now time.Time) (blockInventory, error) {
+func discoverBlocks(ctx context.Context, bucket Bucket, cfg SyncConfig, now time.Time, discovery *blockDiscovery) (blockInventory, error) {
 	data, err := bucket.Get(ctx, bucketIndexKey, 0, -1)
 	if errors.Is(err, fs.ErrNotExist) {
 		if !cfg.ScanIfIndexMissing {
@@ -98,7 +108,7 @@ func discoverBlocks(ctx context.Context, bucket Bucket, cfg SyncConfig, now time
 		if _, err := bucket.Size(ctx, tenantMarkKey); !errors.Is(err, fs.ErrNotExist) {
 			return blockInventory{}, err
 		}
-		return discoverScannedBlocks(ctx, bucket, cfg, now)
+		return discoverScannedBlocks(ctx, bucket, cfg, now, discovery)
 	}
 	if err != nil {
 		return blockInventory{}, err
@@ -153,7 +163,7 @@ func expiredDeletion(deadline, now time.Time) bool {
 	return !deadline.IsZero() && now.After(deadline)
 }
 
-func discoverScannedBlocks(ctx context.Context, bucket Bucket, cfg SyncConfig, now time.Time) (blockInventory, error) {
+func discoverScannedBlocks(ctx context.Context, bucket Bucket, cfg SyncConfig, now time.Time, discovery *blockDiscovery) (blockInventory, error) {
 	keys, err := bucket.List(ctx, "")
 	if err != nil {
 		return blockInventory{}, err
@@ -193,12 +203,12 @@ func discoverScannedBlocks(ctx context.Context, bucket Bucket, cfg SyncConfig, n
 		rememberDeletion(out.expires, id, time.Unix(mark.Time, 0).Add(cfg.DeletionDelay))
 		dropped[id] = expiredDeletion(out.expires[id], now)
 	}
-	out.files, err = scanInventory(ctx, bucket, keys, dropped)
+	out.files, err = scanInventory(ctx, bucket, keys, dropped, cfg.MetaFetchConcurrency, discovery)
 	return out, err
 }
 
-func indexedSegments(ctx context.Context, bucket Bucket, files *blockFiles) error {
-	meta, raw, err := readBlockMeta(ctx, bucket, files.id)
+func indexedSegments(ctx context.Context, bucket Bucket, files *blockFiles, discovery *blockDiscovery) error {
+	meta, raw, err := readBlockMeta(ctx, bucket, files.id, discovery)
 	if err != nil {
 		return err
 	}
@@ -244,6 +254,72 @@ func indexedSegments(ctx context.Context, bucket Bucket, files *blockFiles) erro
 		}
 	}
 	return sortSegments(files)
+}
+
+// DiscoveryCounts counts logical metadata GETs and missing blocks since the
+// source opened, including attempts in failed refreshes.
+type DiscoveryCounts struct {
+	MetaGets      uint64
+	MissingBlocks uint64
+}
+
+type blockDiscovery struct {
+	metaGets      atomic.Uint64
+	missingBlocks atomic.Uint64
+}
+
+func (d *blockDiscovery) skip(id string, err error) bool {
+	if d == nil || !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	d.missingBlocks.Add(1)
+	zapwriter.Logger("mimirblocks").Warn("History block disappeared during discovery", zap.String("block", id), zap.Error(err))
+	return true
+}
+
+// fetchBlockMetadata keeps result slots in inventory order regardless of
+// request completion order. Cancel outstanding reads on any fatal error.
+func fetchBlockMetadata(ctx context.Context, files []blockFiles, concurrency int, discovery *blockDiscovery, fetch func(context.Context, *blockFiles) error) ([]blockFiles, error) {
+	if len(files) == 0 {
+		return files, ctx.Err()
+	}
+	load := func(ctx context.Context, file *blockFiles) error {
+		if err := fetch(ctx, file); err != nil {
+			if !discovery.skip(file.id, err) {
+				return err
+			}
+			*file = blockFiles{}
+		}
+		return nil
+	}
+	if concurrency == 1 || len(files) == 1 {
+		for i := range files {
+			if err := load(ctx, &files[i]); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		g, workerCtx := errgroup.WithContext(ctx)
+		var next atomic.Int64
+		for range min(concurrency, len(files)) {
+			g.Go(func() error {
+				for workerCtx.Err() == nil {
+					i := int(next.Add(1) - 1)
+					if i >= len(files) {
+						break
+					}
+					if err := load(workerCtx, &files[i]); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
+	}
+	return slices.DeleteFunc(files, func(f blockFiles) bool { return f.id == "" }), ctx.Err()
 }
 
 // DiscoveryError carries a bucket-index diagnostic safe to return to a query client.

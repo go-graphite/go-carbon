@@ -49,7 +49,7 @@ func (c promHistoryTenantConfig) validate() error {
 }
 
 func (c promHistoryTenantConfig) syncConfig() mimirblocks.SyncConfig {
-	cfg := mimirblocks.SyncConfig{ScanIfIndexMissing: c.ScanIfIndexMissing}
+	cfg := mimirblocks.SyncConfig{ScanIfIndexMissing: c.ScanIfIndexMissing, MetaFetchConcurrency: c.MetaFetchConcurrency}
 	if c.SyncInterval != nil {
 		cfg.SyncInterval = c.SyncInterval.Value()
 	}
