@@ -71,8 +71,10 @@ type queryIndex struct {
 }
 
 type queryIndexBuilder struct {
-	index   queryIndex
-	symbols map[string]uint32
+	index       queryIndex
+	symbols     map[string]uint32
+	borrowKeys  bool
+	symbolBytes int
 }
 
 func newQueryIndexBuilder() queryIndexBuilder {
@@ -82,43 +84,128 @@ func newQueryIndexBuilder() queryIndexBuilder {
 	}
 }
 
+var errQueryIndexCapacity = errors.New("sealed query index exceeds row or label capacity")
+
+// The sealer already owns validated keys. Size the row arrays exactly and
+// borrow their strings until the index can copy the distinct symbols together.
+func newSealQueryIndexBuilder(ctx context.Context, keys []labels.Labels) (queryIndexBuilder, error) {
+	if uint64(len(keys)) > math.MaxUint32 || len(keys) == math.MaxInt {
+		return queryIndexBuilder{}, errQueryIndexCapacity
+	}
+	var pairs uint64
+	for i, key := range keys {
+		if i%1024 == 0 {
+			if err := ctx.Err(); err != nil {
+				return queryIndexBuilder{}, err
+			}
+		}
+		pairs += 2 * uint64(key.Len())
+		if pairs > min(uint64(math.MaxInt), uint64(math.MaxUint32)) {
+			return queryIndexBuilder{}, errQueryIndexCapacity
+		}
+	}
+
+	// Rows bound the metric cardinality, but many rows share the same
+	// metric and symbols. Use bounded hints for the dictionaries.
+	symbols := min(int(pairs), len(keys), 1024)
+	return queryIndexBuilder{
+		index: queryIndex{
+			offsets: make([]uint32, 1, len(keys)+1),
+			pairs:   make([]uint32, 0, int(pairs)),
+			symbols: make([]string, 0, symbols),
+			metrics: make(map[string][]rowRange, min(len(keys), 64)),
+		},
+		symbols:    make(map[string]uint32, symbols),
+		borrowKeys: true,
+	}, nil
+}
+
 func (b *queryIndexBuilder) add(key labels.Labels) error {
 	q := &b.index
-	ordinal := len(q.offsets) - 1
-	if uint64(ordinal) >= math.MaxUint32 ||
+	if uint64(len(q.offsets)-1) >= math.MaxUint32 ||
 		uint64(len(q.pairs))+2*uint64(key.Len()) > min(uint64(math.MaxInt), uint64(math.MaxUint32)) {
-		return errors.New("sealed query index exceeds row or label capacity")
+		return errQueryIndexCapacity
 	}
 	var metric string
-	key.Range(func(l labels.Label) {
-		name, value := b.symbol(l.Name), b.symbol(l.Value)
-		q.pairs = append(q.pairs, name, value)
-		if l.Name == prom.NameLabel {
-			metric = q.symbols[value]
-		}
-	})
-	q.offsets = append(q.offsets, uint32(len(q.pairs)))
+	key.Range(func(l labels.Label) { b.addPair(l.Name, l.Value, &metric) })
+	b.endRow(metric)
+	return nil
+}
 
+// addSealRow reuses the already decoded labels passed to the part writer.
+// newSealQueryIndexBuilder has checked the total capacity for these rows.
+func (b *queryIndexBuilder) addSealRow(key []prom.Label) {
+	var metric string
+	for _, l := range key {
+		b.addPair(l.Name, l.Value, &metric)
+	}
+	b.endRow(metric)
+}
+
+func (b *queryIndexBuilder) addPair(name, value string, metric *string) {
+	nameID, valueID := b.symbol(name), b.symbol(value)
+	b.index.pairs = append(b.index.pairs, nameID, valueID)
+	if name == prom.NameLabel {
+		*metric = b.index.symbols[valueID]
+	}
+}
+
+func (b *queryIndexBuilder) endRow(metric string) {
+	q := &b.index
+	row := uint32(len(q.offsets) - 1)
+	q.offsets = append(q.offsets, uint32(len(q.pairs)))
 	ranges := q.metrics[metric]
-	row := uint32(ordinal)
 	if n := len(ranges); n != 0 && ranges[n-1].end == row {
 		ranges[n-1].end++
 	} else {
 		q.metrics[metric] = append(ranges, rowRange{row, row + 1})
 	}
-	return nil
 }
 
 func (b *queryIndexBuilder) symbol(value string) uint32 {
 	if id, ok := b.symbols[value]; ok {
 		return id
 	}
-	// The labels iterator may return substrings of a much larger row key.
-	value = strings.Clone(value)
+	if b.borrowKeys {
+		b.symbolBytes += len(value)
+	} else {
+		// The labels iterator can return substrings of a much larger row key.
+		value = strings.Clone(value)
+	}
 	id := uint32(len(b.index.symbols))
 	b.symbols[value] = id
 	b.index.symbols = append(b.index.symbols, value)
 	return id
+}
+
+func (b *queryIndexBuilder) finishSeal() *queryIndex {
+	q := &b.index
+	var arena strings.Builder
+	arena.Grow(b.symbolBytes)
+	borrowed := q.symbols
+	if len(borrowed) != cap(borrowed) {
+		q.symbols = make([]string, len(borrowed))
+	}
+	for id, text := range borrowed {
+		if text == "" {
+			q.symbols[id] = ""
+			continue
+		}
+		start := arena.Len()
+		arena.WriteString(text)
+		q.symbols[id] = arena.String()[start:]
+	}
+	metrics := make(map[string][]rowRange, len(q.metrics))
+	for metric, ranges := range q.metrics {
+		owned := ""
+		if metric != "" {
+			owned = q.symbols[b.symbols[metric]]
+		}
+		metrics[owned] = ranges
+	}
+	q.metrics = metrics
+	b.symbols = nil
+	return q
 }
 
 func (q *queryIndex) labelPairs(row int) []uint32 {

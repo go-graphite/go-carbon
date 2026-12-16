@@ -208,7 +208,11 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 	}
 	var index queryIndexBuilder
 	if indexed {
-		index = newQueryIndexBuilder()
+		var err error
+		index, err = newSealQueryIndexBuilder(ctx, b.part.keys)
+		if err != nil {
+			return v2part.Digest{}, sealedPart{}, blob{}, err
+		}
 	} else {
 		rows.keys = b.part.keys
 	}
@@ -243,9 +247,7 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 				r.Offset, r.Bytes = builder.desc.DataRawBytes, uint64(len(builder.dataRow))
 				rows.runs = append(rows.runs, r)
 				if indexed {
-					if err := index.add(key); err != nil {
-						return i, err
-					}
+					index.addSealRow(ls)
 				}
 				if err := builder.writeSourceRow(src, samples); err != nil {
 					return i, err
@@ -296,9 +298,7 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 			builder.row = appendRunIndex(builder.row, run)
 			rows.runs = append(rows.runs, run)
 			if indexed {
-				if err := index.add(key); err != nil {
-					return i, err
-				}
+				index.addSealRow(ls)
 			}
 			if _, err := builder.data.Write(builder.dataRow); err != nil {
 				return i, err
@@ -318,7 +318,7 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 	}
 	membership, err := rows.membership.write(root)
 	if indexed && err == nil {
-		rows.index = compactFloatIndex(&index.index)
+		rows.index = compactFloatIndex(index.finishSeal())
 	}
 	return digest, rows, membership, err
 }
