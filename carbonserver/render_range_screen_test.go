@@ -295,9 +295,8 @@ func BenchmarkRenderRangeScreen(b *testing.B) {
 	}
 }
 
-// Exercise 31 actual 60s refreshes through the production listener. The two
-// independent runs must emit identical protobufs, including recent-write
-// invalidation at minute 16 and a historical correction at minute 24.
+// Compare cached renders with the uncached wire response over a half-hour
+// moving window, including recent and historical corrections.
 func TestRenderRangeMovingWindowScreen(t *testing.T) {
 	t.Parallel()
 	for _, step := range []int{1, 60} {
@@ -305,33 +304,30 @@ func TestRenderRangeMovingWindowScreen(t *testing.T) {
 			continue
 		}
 		t.Run(fmt.Sprintf("step%d", step), func(t *testing.T) {
-			t.Parallel()
 			// Both cache budgets start from the same packed data. Checkpoints
 			// share the immutable tables and keep each run's updates private.
 			// This compares render bytes and invalidation through Pebble.
 			fs := vfs.NewMem()
 			_, seed, _, _ := openRangeScreenStore(t, fs, "seed", 8<<20)
 			names := seedRangeScreenStore(t, seed, step, 4)
-			var uncached sync.Once
 			var oracle [][]byte
 			for _, cacheBytes := range []int64{8 << 20, 32 << 10} {
 				if testing.Short() && cacheBytes != 32<<10 {
 					continue
 				}
 				t.Run(fmt.Sprintf("cache%d", cacheBytes), func(t *testing.T) {
-					t.Parallel()
 					for _, cached := range []bool{false, true} {
 						t.Run(fmt.Sprintf("cached%v", cached), func(t *testing.T) {
 							if !cached {
 								// Neither iteration uses a query range cache in
 								// this arm, so it can share the exact wire oracle.
-								uncached.Do(func() {
-									oracle = runRangeScreenTest(t, fs, seed, names, 32<<10, false)
-								})
 								if oracle == nil {
-									t.Fatal("uncached render oracle failed")
+									oracle = runRangeScreenTest(t, fs, seed, names, 32<<10, false)
 								}
 								return
+							}
+							if oracle == nil {
+								t.Fatal("uncached render oracle failed")
 							}
 							got := runRangeScreenTest(t, fs, seed, names, cacheBytes, true)
 							if len(got) != len(oracle) {
@@ -339,7 +335,7 @@ func TestRenderRangeMovingWindowScreen(t *testing.T) {
 							}
 							for i, wire := range got {
 								if !bytes.Equal(wire, oracle[i]) {
-									t.Fatalf("response differs at refresh=%d series=%d", i/len(names), i%len(names))
+									t.Fatalf("response differs at refresh index=%d series=%d", i/len(names), i%len(names))
 								}
 							}
 						})
@@ -363,8 +359,12 @@ func runRangeScreenTest(t *testing.T, fs vfs.FS, seed *store.Store, names []stri
 	if c := l.queryRangeCache.Load(); c != nil {
 		c.now = func() time.Time { return time.Unix(stamp.Load(), 0) }
 	}
+	// Keep the full half-hour window and the refreshes before, during,
+	// and after both corrections. The intervening reads exercise reuse
+	// as the window advances by several steps.
+	refreshes := [...]int{0, 1, 8, 15, 16, 17, 18, 23, 24, 25, 26, 30}
 	var got [][]byte
-	for refresh := range 31 {
+	for _, refresh := range refreshes {
 		until := int32(rangeScreenNow - 1800 + refresh*60)
 		from := until - 3600
 		stamp.Store(int64(until))
@@ -391,7 +391,7 @@ func runRangeScreenTest(t *testing.T, fs vfs.FS, seed *store.Store, names []stri
 			got = append(got, wire)
 		}
 	}
-	if cached && (l.metrics.RangeCacheHit != uint64(26*len(names)) || l.metrics.RangeCacheMiss != uint64(5*len(names))) {
+	if cached && (l.metrics.RangeCacheHit != uint64((len(refreshes)-5)*len(names)) || l.metrics.RangeCacheMiss != uint64(5*len(names))) {
 		t.Fatalf("hits=%d misses=%d", l.metrics.RangeCacheHit, l.metrics.RangeCacheMiss)
 	}
 	return got

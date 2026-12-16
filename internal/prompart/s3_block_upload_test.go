@@ -128,6 +128,7 @@ func (s *publicationS3) putCount() int {
 }
 
 func TestS3BlockPublicationBoundaries(t *testing.T) {
+	t.Parallel()
 	inventory := runBatchFixture(t, importFixture(t), 1, DefaultPartBytes).Inventory
 	manifest := readBatchFixture(t, inventory)
 	local := openTestReader(t, inventory, ReaderOptions{})

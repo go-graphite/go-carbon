@@ -48,9 +48,12 @@ func TestFLCv2MembersReadAsOneStream(t *testing.T) {
 				}
 			}
 			entry := func(i int, e *FLCEntry) {
+				// Paths identify every row. Use distinct, repeating stats
+				// so compression spends less work on a second row index.
+				stat := int64(i % 97)
 				*e = FLCEntry{
-					Path: paths[i], LogicalSize: int64(i), PhysicalSize: int64(2 * i),
-					DataPoints: int64(3 * i), FirstSeenAt: int64(4 * i),
+					Path: paths[i], LogicalSize: stat, PhysicalSize: 1<<8 | stat,
+					DataPoints: 1<<16 | stat, FirstSeenAt: 1<<32 | stat,
 				}
 			}
 			path := filepath.Join(t.TempDir(), "flc")

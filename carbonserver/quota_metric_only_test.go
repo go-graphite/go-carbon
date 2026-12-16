@@ -30,6 +30,7 @@ func legacyMetricOnlyAccounting(t *testing.T, ti *trieIndex, rules []*Quota) {
 }
 
 func TestQuotaMetricOnlyDifferential(t *testing.T) {
+	t.Parallel()
 	for _, cached := range []bool{false, true} {
 		for _, policy := range []QuotaDroppingPolicy{QDPNone, QDPNew} {
 			t.Run(fmt.Sprintf("cached=%t/policy=%v", cached, policy), func(t *testing.T) {

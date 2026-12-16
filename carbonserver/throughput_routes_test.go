@@ -30,6 +30,7 @@ func routeListener(t *testing.T, quotas ...*Quota) (*CarbonserverListener, *trie
 }
 
 func TestThroughputRoutesMatchUncached(t *testing.T) {
+	t.Parallel()
 	for _, limit := range []int64{0, 1, 3, math.MaxInt64, 159_000_000} {
 		for _, policy := range []QuotaDroppingPolicy{QDPNone, QDPNew} {
 			quotas := []*Quota{

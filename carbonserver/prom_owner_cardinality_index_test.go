@@ -20,6 +20,7 @@ import (
 )
 
 func TestPromOwnerCardinalityIndexedParity(t *testing.T) {
+	t.Parallel()
 	const tenant = "test.cardinality"
 	now := time.Now()
 	dir := t.TempDir()

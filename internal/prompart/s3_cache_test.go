@@ -264,6 +264,7 @@ func TestS3CachePathAndExclusiveOwner(t *testing.T) {
 }
 
 func TestS3FrameTableCacheRestartAndRepair(t *testing.T) {
+	t.Parallel()
 	inventory := runBatchFixture(t, frameSpanningSource(t), 1, DefaultPartBytes).Inventory
 	f := exportS3Fixture(t, inventory)
 	var gets atomic.Int64

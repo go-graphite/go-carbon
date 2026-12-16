@@ -25,6 +25,7 @@ import (
 )
 
 func TestNativeFindWireParity(t *testing.T) {
+	t.Parallel()
 	const now = nativeReadFixtureTime
 	root, whisperDir, _ := nativeParitySeed.copy(t, now, nativeFindNames...)
 	ctx := t.Context()
