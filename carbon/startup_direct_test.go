@@ -764,7 +764,19 @@ func TestStartupDirectMonitorSwitchesWithoutManualControl(t *testing.T) {
 		s, app, core := directMonitorFixture(t)
 		app.finishStartupInput(core)
 		s.startMonitor(1 << 30)
-		awaitCapture(t, func() bool { return s.direct.Load() })
+		// The monitor samples once per second and starts the hysteresis on
+		// the first live sample. Advance the fake clock between samples.
+		synctest.Wait()
+		time.Sleep(startupDirectDelay)
+		synctest.Wait()
+		if s.direct.Load() {
+			t.Fatal("monitor switched before a full live interval")
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if !s.direct.Load() {
+			t.Fatal("monitor did not switch after hysteresis")
+		}
 		if time.Since(s.started) < startupDirectDelay {
 			t.Fatal("monitor skipped hysteresis")
 		}

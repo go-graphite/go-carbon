@@ -27,9 +27,13 @@ func inputlogCaptureFixture(t testing.TB, frames ...[]byte) []byte {
 		t.Fatal(err)
 	}
 	defer writer.Close()
+	want := 0
 	for _, raw := range frames {
 		var records []*points.Points
-		if err := points.ReadBinary(bytes.NewReader(raw), func(p *points.Points) { records = append(records, p) }); err != nil {
+		if err := points.ReadBinary(bytes.NewReader(raw), func(p *points.Points) {
+			records = append(records, p)
+			want += len(p.Data)
+		}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := writer.Append(records, nil); err != nil {
@@ -44,10 +48,6 @@ func inputlogCaptureFixture(t testing.TB, frames ...[]byte) []byte {
 	log, err := inputlog.Open(filepath.Dir(f.Name()), inputlog.Options{})
 	if err != nil {
 		t.Fatal(err)
-	}
-	want := 0
-	for _, raw := range frames {
-		_ = points.ReadBinary(bytes.NewReader(raw), func(p *points.Points) { want += len(p.Data) })
 	}
 	stats, err := log.Replay(func(*points.Points) {})
 	if err != nil || stats.Points != int64(want) || stats.Corrupt != 0 {

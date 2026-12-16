@@ -29,7 +29,12 @@ import (
 
 func captureFixture(t testing.TB) (*startupInput, string) {
 	t.Helper()
-	return captureFixtureWithPolicy(t, startupPolicy)
+	return captureFixtureWithPolicy(t, func(string) startupCapturePolicy {
+		// Keep the appender fanout, but bound buffers for the small traces.
+		p := chooseStartupPolicy(runtime.GOMAXPROCS(0), 1<<30, 1<<30)
+		p.readBuffer, p.writeBuffer = 64<<10, 64<<10
+		return p
+	})
 }
 
 func captureFixtureWithPolicy(t testing.TB, policy func(string) startupCapturePolicy) (*startupInput, string) {
@@ -209,7 +214,7 @@ func TestStartupCaptureProductionRate(t *testing.T) {
 	const clients, slots, batch, rate, limit, persistRate = 190, 16, 512, 10000000, 2000000, 1000000
 	perClient := (rate*seconds + clients - 1) / clients
 	total := perClient * clients
-	s, address := captureFixture(t)
+	s, address := captureFixtureWithPolicy(t, startupPolicy)
 	s.startMonitor(1 << 40)
 	core := cache.New()
 	core.SetMaxSize(limit)
@@ -462,7 +467,7 @@ func TestStartupCaptureReplayMargin(t *testing.T) {
 	if os.Getenv("CAPTURE_SCALE") != "1" {
 		t.Skip("set CAPTURE_SCALE=1")
 	}
-	s, _ := captureFixture(t)
+	s, _ := captureFixtureWithPolicy(t, startupPolicy)
 	const writers, rate, batch = 190, 10000000, 1024
 	raw := make([][]byte, len(s.shards))
 	for i := range raw {
@@ -536,7 +541,7 @@ func TestStartupCaptureRawBandwidth(t *testing.T) {
 	if os.Getenv("CAPTURE_SCALE") != "1" {
 		t.Skip("set CAPTURE_SCALE=1")
 	}
-	s, _ := captureFixture(t)
+	s, _ := captureFixtureWithPolicy(t, startupPolicy)
 	var raw []byte
 	const batch = 8192
 	for i := range batch {

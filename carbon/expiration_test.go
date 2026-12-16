@@ -70,7 +70,8 @@ func TestExpirationSweepRulesAndPages(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(100_000, 0)
 	db := expirationTestDB(t, &now)
-	const count = 2*expirationPageSize + 7
+	// Two complete pages and an expired metric on the third page.
+	const count = 2*expirationPageSize + 1
 	for i := 0; i < count; i++ {
 		createExpirationMetric(t, db, fmt.Sprintf("jobs.%04d", i))
 	}
@@ -78,7 +79,10 @@ func TestExpirationSweepRulesAndPages(t *testing.T) {
 	createExpirationMetric(t, db, "unmatched")
 	now = now.Add(time.Hour)
 	createExpirationMetric(t, db, "jobs.recent")
-	hooks := &expirationHooks{expirationStore: db}
+	hooks := &expirationBatchHooks{
+		expirationHooks: expirationHooks{expirationStore: db},
+		deleteBatch:     db.DeleteBatchIfUnchanged,
+	}
 	r := &metricExpirer{db: hooks, now: func() time.Time { return now }, rate: 1_000_000, stats: &expirationStats{},
 		rules: expirationTestRules(t, "[keep]\npattern = ^jobs\\.keep\\.\nexpiration = 0s\n[jobs]\npattern = ^jobs\\.\nexpiration = 1h\n"),
 	}
@@ -326,6 +330,16 @@ type expirationHooks struct {
 	beforeDelete, afterDelete, afterList func()
 	deleteErr                            error
 	flushes                              int
+}
+
+// Keep the flush counter while letting the sweep apply its real batches.
+type expirationBatchHooks struct {
+	expirationHooks
+	deleteBatch func(context.Context, []store.Metadata) ([]error, error)
+}
+
+func (s *expirationBatchHooks) DeleteBatchIfUnchanged(ctx context.Context, batch []store.Metadata) ([]error, error) {
+	return s.deleteBatch(ctx, batch)
 }
 
 func (s *expirationHooks) DeleteIfUnchanged(ctx context.Context, name string, m store.Metadata) error {

@@ -43,7 +43,7 @@ func TestAutoUpdateRateConfig(t *testing.T) {
 }
 
 func TestAutoUpdateAppReloadThroughRestartEnd(t *testing.T) {
-	if isolatedTestProcess(t) {
+	if isolatedLifecycleCase(t) {
 		return
 	}
 	// Admission counts metric writes. Keep each metric at the batching
@@ -106,7 +106,13 @@ func TestAutoUpdateAppReloadThroughRestartEnd(t *testing.T) {
 				if err := app.Cache.AttachPendingRecoveryWithPreparedNames(bundle); err != nil {
 					t.Fatal(err)
 				}
-				for i := range 1000 {
+				// Three seconds at each tested rate consume at most 690
+				// metrics. Keep headroom for the limiter's starting burst.
+				metrics := 800
+				if initial == -1 {
+					metrics = 500
+				}
+				for i := range metrics {
 					name := "app.reload." + strconv.Itoa(i)
 					if _, err := app.MetricStore.Create(context.Background(), store.MetricConfig{
 						Name: name, Retentions: []store.Retention{{Step: 1, Count: 120}}, AggregationMethod: store.Average,

@@ -27,7 +27,7 @@ func testIncrementalBuckydPreservesOwnershipAndMixedIndex(t *testing.T) {
 			name = "v7/" + name[3:]
 		}
 		t.Run(name, func(t *testing.T) {
-			if isolatedTestProcess(t) {
+			if isolatedLifecycleCase(t) {
 				return
 			}
 			path, cfg := incrementalAppFixture(t)

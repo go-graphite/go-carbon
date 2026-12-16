@@ -14,6 +14,7 @@ import (
 )
 
 func TestCollectorDroppedStats(t *testing.T) {
+	t.Parallel()
 	registry := prometheus.NewRegistry()
 	app := &App{Config: NewConfig(), Cache: cache.New(), PromRegisterer: registry}
 	app.Config.Common.MetricInterval = &Duration{time.Hour}
@@ -54,6 +55,7 @@ func newDeliveryTestCollector() *Collector {
 }
 
 func TestCollectorLargeReport(t *testing.T) {
+	t.Parallel()
 	const count = 12831 // More than 2,566 namespaces times five stat points.
 	collector := newDeliveryTestCollector()
 	core := cache.New()

@@ -1,6 +1,8 @@
 package carbon
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 )
@@ -15,13 +17,19 @@ func testConfig(t testing.TB, root string) string {
 func readTestConfig(t testing.TB, root string) (string, *Config) {
 	t.Helper()
 	restoreTestMaxCPU(t)
-	path := TestConfig(root)
-	cfg, err := ReadConfig(path)
+	cfg, err := ReadConfig("")
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.Cache.autoMaxSize = false
+	cfg.Whisper.DataDir = root
+	cfg.Whisper.SchemasFilename = filepath.Join(root, "schemas.conf")
+	const schema = "[default]\npriority = 1\npattern = .*\nretentions = 60:43200,3600:43800\n"
+	if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte(schema), 0600); err != nil {
+		t.Fatal(err)
+	}
 	setTestListenerPorts(cfg)
-	return path, cfg
+	return filepath.Join(root, "go-carbon.conf"), cfg
 }
 
 func restoreTestMaxCPU(t testing.TB) {

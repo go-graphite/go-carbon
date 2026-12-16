@@ -18,6 +18,7 @@ import (
 const testHandoffSuccessorDir = "GRAPHITE_TEST_HANDOFF_SUCCESSOR_DIR"
 
 var startStorageTestsEarly bool
+var testAppCPUs int
 
 // Capability probes execute the already running test binary. This avoids shell
 // startup/assessment consuming a handoff deadline on a busy host.
@@ -47,8 +48,22 @@ func TestMain(m *testing.M) {
 		explicitParallel = explicitParallel || f.Name == "test.parallel"
 	})
 	startStorageTestsEarly = !explicitParallel && flag.Lookup("test.shuffle").Value.String() == "off"
+	available := runtime.GOMAXPROCS(0)
+	parallelSlots := cap(isolatedTestSlots)
+	cpus := min(available, 4)
+	if !testing.Short() && available >= 24 {
+		// A large host can overlap file and process waits without falling
+		// back to an unbounded number of race-instrumented stores.
+		if memory, err := availableMemory(); err == nil && memory >= 32<<30 {
+			isolatedTestSlots = make(chan struct{}, 16)
+			crashTestSlots = make(chan struct{}, 12)
+			cpus = min(available, 8)
+			// Waiting for either storage limit still holds a testing slot.
+			parallelSlots = 256
+		}
+	}
 	if !explicitParallel {
-		_ = flag.Set("test.parallel", strconv.Itoa(cap(isolatedTestSlots)))
+		_ = flag.Set("test.parallel", strconv.Itoa(parallelSlots))
 	}
 
 	// Integration fixtures write only a few MiB. Production's percentage-based
@@ -62,12 +77,12 @@ func TestMain(m *testing.M) {
 		return 1 << 30, 2 << 30, err
 	}
 
-	cpus := min(runtime.GOMAXPROCS(0), 4)
 	if os.Getenv(isolatedTestCase) != "" {
 		// Storage subprocesses share the host with other builds. Keep their
 		// GC and worker schedulers from each claiming every available CPU.
 		cpus = min(cpus, 2)
 	}
+	testAppCPUs = cpus
 	runtime.GOMAXPROCS(cpus)
 	_ = os.Setenv("GOMAXPROCS", strconv.Itoa(cpus))
 
