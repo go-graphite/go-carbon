@@ -772,14 +772,17 @@ func (p *PrometheusStore) publishHead(batches map[string][]prom.WriteSeries) err
 		p.pending = make(map[string][]prom.WriteSeries)
 	}
 	for tenant, batch := range batches {
-		p.pending[tenant] = append(p.pending[tenant], batch...)
-		for _, s := range batch {
+		for i := range batch {
+			s := &batch[i]
+			// The published head owns these labels now. Pending seals use Name.
+			s.HeadLabels = prom.WriteLabels{}
 			p.rows += len(s.Data) + len(s.Samples)
 			p.bytes += len(s.Name) + 32 + 16*len(s.Data)
 			for _, sample := range s.Samples {
 				p.bytes += typedSampleBytes(sample)
 			}
 		}
+		p.pending[tenant] = append(p.pending[tenant], batch...)
 	}
 	return nil
 }

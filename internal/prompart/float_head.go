@@ -68,7 +68,11 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 		if len(batch) == 0 {
 			continue
 		}
-		byName := make(map[string][]points.Point, len(batch))
+		type scalarRun struct {
+			data []points.Point
+			key  labels.Labels
+		}
+		byName := make(map[string]scalarRun, len(batch))
 		var typed map[string][]sample
 		var late map[string]prom.LateSamples
 		for _, series := range batch {
@@ -87,14 +91,18 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 				typed[series.Name] = append(typed[series.Name], series.Samples...)
 				continue
 			}
-			if data, ok := byName[series.Name]; ok {
-				byName[series.Name] = append(data[:len(data):len(data)], series.Data...)
+			if run, ok := byName[series.Name]; ok {
+				run.data = append(run.data[:len(run.data):len(run.data)], series.Data...)
+				if run.key.IsEmpty() {
+					run.key = series.HeadLabels.Labels
+				}
+				byName[series.Name] = run
 			} else {
-				byName[series.Name] = series.Data
+				byName[series.Name] = scalarRun{data: series.Data, key: series.HeadLabels.Labels}
 			}
 		}
 		for name := range typed {
-			for _, point := range byName[name] {
+			for _, point := range byName[name].data {
 				typed[name] = append(typed[name], sample{Timestamp: point.Timestamp, Value: point.Value})
 			}
 			delete(byName, name)
@@ -115,10 +123,14 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			builder.Sort()
 			return builder.Labels(), nil
 		}
-		for name, data := range byName {
-			ls, err := key(name)
-			if err != nil {
-				return FloatHead{}, 0, err
+		for name, run := range byName {
+			ls, data := run.key, run.data
+			if ls.IsEmpty() {
+				var err error
+				ls, err = key(name)
+				if err != nil {
+					return FloatHead{}, 0, err
+				}
 			}
 			if len(data) == 0 {
 				return FloatHead{}, 0, fmt.Errorf("empty scalar series for tenant %q", tenant)

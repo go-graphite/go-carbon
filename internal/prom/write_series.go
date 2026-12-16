@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/go-graphite/go-carbon/points"
+	"github.com/prometheus/prometheus/model/labels"
 )
 
 // WriteSeries owns a canonical series identity and either scalar data or
@@ -15,9 +16,20 @@ type WriteSeries struct {
 	Samples []SelectSample
 	Created int64
 
+	// HeadLabels optionally carries the owned, sorted labels used to
+	// construct Name. It is consumed during live scalar head publication.
+	HeadLabels WriteLabels
+
 	// Late records the timestamps accepted into the out-of-order head, in
 	// arrival order. In-order samples need no additional metadata.
 	Late LateSamples
+}
+
+// WriteLabels is an immutable label set carried by a write.
+type WriteLabels struct{ labels.Labels }
+
+func (l WriteLabels) Equal(other WriteLabels) bool {
+	return labels.Equal(l.Labels, other.Labels)
 }
 
 // WriteLabelString formats a label set for remote-write validation errors.
