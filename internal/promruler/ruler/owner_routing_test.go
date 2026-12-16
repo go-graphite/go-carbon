@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -129,6 +131,24 @@ func TestFleetRuntimeOwnershipAndPagination(t *testing.T) {
 		t.Fatalf("page 2 after move: %+v", page)
 	}
 
+	replicas := []*Evaluator{a, b, c}
+	for i := range replicas {
+		var got []string
+		cursor := ""
+		for j := range replicas {
+			query := "?group_limit=1&group_next_token=" + url.QueryEscape(cursor)
+			page := get(replicas[(i+j)%len(replicas)], query)
+			if len(page.Groups) != 1 {
+				t.Fatalf("replica %d page %d: %+v", i, j, page)
+			}
+			got = append(got, page.Groups[0].Rules[0].(recordingView).Name)
+			cursor = page.NextToken
+		}
+		if want := []string{"First", "Old", "Last"}; !slices.Equal(got, want) || cursor != "" {
+			t.Fatalf("replica %d walk: got %v, want %v, final cursor %q", i, got, want, cursor)
+		}
+	}
+
 	if w := apiGet(c, AlertsPath+"?group_limit=bad&type=bad", testTenant); w.Code != 200 || !strings.Contains(w.Body.String(), `"alerts":[]`) {
 		t.Fatalf("alerts ignore rules filters: %d %s", w.Code, w.Body)
 	}
@@ -239,6 +259,97 @@ func TestFleetRuleCursorIdentity(t *testing.T) {
 		if len(page.Groups) != 1 || page.Groups[0].File != tc.namespace || page.Groups[0].Name != tc.group || page.NextToken != "" {
 			t.Errorf("%q/%q continuation: %+v", tc.namespace, tc.group, page)
 		}
+	}
+}
+
+func TestFleetRuleCursorWalk(t *testing.T) {
+	names := []string{"a", "a%2Fb", "a%2fb", "a+b", "a b", "a/b", "b/g", "g",
+		"café", "cafe\u0301", "\u200b", "東京", "☃", " "}
+	rng := rand.New(rand.NewPCG(12, 16))
+	type identity struct{ file, name string }
+
+	for range 12 {
+		keys := map[identity]bool{
+			{"a", "0-first"}: true, {"a", "b/g"}: true, {"a/b", "g"}: true,
+			{"a%2Fb", "g"}: true,
+		}
+		for len(keys) < 24 {
+			keys[identity{names[rng.IntN(len(names))], names[rng.IntN(len(names))]}] = true
+		}
+
+		var groups []ruleGroupView
+		wireCounts := make(map[string]int)
+		for key := range keys {
+			groups = append(groups, ruleGroupView{
+				File: key.file, Name: key.name, Rules: []any{recordingView{Name: "metric"}},
+			})
+			wireCounts[key.file+"/"+key.name]++
+		}
+		slices.SortFunc(groups, func(a, b ruleGroupView) int {
+			return strings.Compare(a.File+"\x00"+a.Name, b.File+"\x00"+b.Name)
+		})
+
+		for limit := 1; limit <= 5; limit++ {
+			cursor := ""
+			for i := 0; i < len(groups); i += limit {
+				page := fleetRules(groups, ruleFilter{limit: limit, token: cursor})
+				end := min(i+limit, len(groups))
+				if !slices.EqualFunc(page.Groups, groups[i:end], func(a, b ruleGroupView) bool {
+					return a.File == b.File && a.Name == b.Name
+				}) {
+					t.Fatalf("limit %d offset %d: got %+v, want %+v", limit, i, page.Groups, groups[i:end])
+				}
+				if end == len(groups) {
+					if page.NextToken != "" {
+						t.Fatalf("last page has cursor %q", page.NextToken)
+					}
+					break
+				}
+				key := groups[end].File + "/" + groups[end].Name
+				payload, err := base64.URLEncoding.DecodeString(page.NextToken)
+				if err != nil || len(payload) == 0 || page.NextToken == cursor {
+					t.Fatalf("limit %d offset %d: invalid or repeated cursor %q", limit, i, page.NextToken)
+				}
+				if (wireCounts[key] == 1 && string(payload) != key) ||
+					(wireCounts[key] > 1 && strings.Contains(string(payload), "/")) {
+					t.Fatalf("limit %d offset %d: unexpected payload %q for %q", limit, i, payload, key)
+				}
+				cursor = page.NextToken
+			}
+		}
+	}
+}
+
+func TestFleetRuleCursorCollisionAfterDeletion(t *testing.T) {
+	groups := []ruleGroupView{
+		{File: "a", Name: "0-first", Rules: []any{recordingView{Name: "First"}}},
+		{File: "a", Name: "b/g", Rules: []any{recordingView{Name: "Earlier"}}},
+		{File: "a%2Fb", Name: "g", Rules: []any{recordingView{Name: "Middle"}}},
+		{File: "a/b", Name: "g", Rules: []any{recordingView{Name: "Later"}}},
+		{File: "z", Name: "z", Rules: []any{recordingView{Name: "Last"}}},
+	}
+	legacy := base64.URLEncoding.EncodeToString([]byte("a/b/g"))
+	start := fleetRules(groups, ruleFilter{limit: 1, token: legacy})
+	if len(start.Groups) != 1 || start.Groups[0].Name != "b/g" {
+		t.Fatalf("legacy collision did not resume at the earliest pair: %+v", start)
+	}
+	first := fleetRules(groups, ruleFilter{limit: 1})
+	later := fleetRules(groups, ruleFilter{limit: 3})
+	for i, tc := range []struct {
+		delete int
+		token  string
+		want   string
+	}{
+		{1, first.NextToken, "Middle"},
+		{3, later.NextToken, "Last"},
+	} {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			current := slices.Delete(slices.Clone(groups), tc.delete, tc.delete+1)
+			page := fleetRules(current, ruleFilter{limit: 1, token: tc.token})
+			if len(page.Groups) != 1 || page.Groups[0].Rules[0].(recordingView).Name != tc.want {
+				t.Fatalf("after deleting %+v: got %+v, want %s", groups[tc.delete], page, tc.want)
+			}
+		})
 	}
 }
 
