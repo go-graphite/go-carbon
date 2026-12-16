@@ -147,7 +147,11 @@ type QueryItem struct {
 	discoveryVersion int64
 	Data             atomic.Value
 	Flags            uint64 // DataIsAvailable or QueryIsPending
-	QueryFinished    chan struct{}
+	// QueryFinished is closed when the pending query stores or aborts. mu
+	// guards it together with the Flags transitions, so a waiter always waits
+	// on the channel of the query it saw pending.
+	QueryFinished chan struct{}
+	mu            sync.Mutex
 }
 
 // TODO merge with globs struct
@@ -210,32 +214,39 @@ func (q *QueryItem) FetchOrLock() (interface{}, bool) {
 		return d, true
 	}
 
-	ok := atomic.CompareAndSwapUint64(&q.Flags, 0, QueryIsPending)
-	if ok {
+	q.mu.Lock()
+	if atomic.CompareAndSwapUint64(&q.Flags, 0, QueryIsPending) {
 		// We are the leader now and will be fetching the data
+		q.mu.Unlock()
 		return nil, false
 	}
+	finished := q.QueryFinished
+	q.mu.Unlock()
 
-	select { //nolint:gosimple //skipcq: SCC-S1000
 	// TODO: Add timeout support
-	case <-q.QueryFinished:
-		break
-	}
+	<-finished
 
 	return q.Data.Load(), true
 }
 
+// StoreAbort wakes the requests waiting for the pending query without a
+// result and lets the next request run the query again.
 func (q *QueryItem) StoreAbort() {
-	oldChan := q.QueryFinished
+	q.mu.Lock()
+	finished := q.QueryFinished
 	q.QueryFinished = make(chan struct{})
-	close(oldChan)
 	atomic.StoreUint64(&q.Flags, 0)
+	q.mu.Unlock()
+	close(finished)
 }
 
 func (q *QueryItem) StoreAndUnlock(data interface{}) {
 	q.Data.Store(data)
+	q.mu.Lock()
+	finished := q.QueryFinished
 	atomic.StoreUint64(&q.Flags, DataIsAvailable)
-	close(q.QueryFinished)
+	q.mu.Unlock()
+	close(finished)
 }
 
 type expireCache struct {
