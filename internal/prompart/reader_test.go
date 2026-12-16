@@ -148,6 +148,7 @@ func frameSpanningSource(t *testing.T) string {
 }
 
 func TestSelectAcrossDataFrames(t *testing.T) {
+	t.Parallel()
 	src := frameSpanningSource(t)
 	report := runBatchFixture(t, src, 3, DefaultPartBytes)
 	compact, err := ImportBatch(t.Context(), BatchImportOptions{

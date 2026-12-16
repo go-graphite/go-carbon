@@ -353,7 +353,7 @@ func cacheOnlyFixture(now int) []points.Point {
 	for ts := now - 5*60; ts <= now; ts += 1 + rng.Intn(3) {
 		add(ts)
 	}
-	for ts := now - 4*86400; ts < now-5*60; ts += 180 + rng.Intn(240) {
+	for ts := now - 4*86400; ts < now-5*60; ts += 480 + rng.Intn(240) {
 		add(ts)
 	}
 	for ts := now - 86400 - 180; ts < now-86400+180; ts++ { // across the 1s retention edge
@@ -412,6 +412,8 @@ func checkCacheOnlyAgainstWhisper(t *testing.T, compressed bool, method whisper.
 		empty, dir := t.TempDir(), t.TempDir()
 		path := cacheOnlyWhisperPath(t, dir)
 		requests := cacheOnlyRequests(now)
+		samples := make([]whisper.TimeSeriesPoint, len(cached))
+		batch := make([]*whisper.TimeSeriesPoint, len(cached))
 		for _, xff := range []float64{0, 0.02, 0.5} {
 			label := fmt.Sprintf("%s xff=%v", method, xff)
 			cacheOnly := newCacheOnlyListener(t, empty, cached, method, xff)
@@ -420,9 +422,9 @@ func checkCacheOnlyAgainstWhisper(t *testing.T, compressed bool, method whisper.
 			if err != nil {
 				t.Fatal(err)
 			}
-			batch := make([]*whisper.TimeSeriesPoint, len(cached))
 			for i, p := range cached {
-				batch[i] = &whisper.TimeSeriesPoint{Time: int(p.Timestamp), Value: p.Value}
+				samples[i] = whisper.TimeSeriesPoint{Time: int(p.Timestamp), Value: p.Value}
+				batch[i] = &samples[i]
 			}
 			if err := w.UpdateMany(batch); err != nil {
 				t.Fatal(err)

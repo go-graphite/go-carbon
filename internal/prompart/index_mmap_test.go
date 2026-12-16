@@ -35,6 +35,7 @@ func installMappedImageFixture(t *testing.T, dest, fixture string) string {
 }
 
 func TestMappedIndexSelectParity(t *testing.T) {
+	t.Parallel()
 	root, compactRoot := t.TempDir(), t.TempDir()
 	left := importFixture(t)
 	right := writeSourceBlockID(t, ulid.ULID{15: 2}, blockBounds{0, 20}, []testSeries{
@@ -403,6 +404,7 @@ func replaceTestImage(t *testing.T, dest string, data []byte) {
 }
 
 func TestMappedRegexValuePostings(t *testing.T) {
+	t.Parallel()
 	series := make([]testSeries, 0, 2048)
 	for i := 0; i < cap(series); i++ {
 		key := []prom.Label{{Name: prom.NameLabel, Value: "sample"}, {Name: "id", Value: strconv.Itoa(i + 10000)}}

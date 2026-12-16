@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/pebble/vfs"
@@ -234,12 +235,20 @@ func nativeRenderPickle(t *testing.T, data []byte) interface{} {
 }
 
 func TestNativeReadWireParityAndClose(t *testing.T) {
+	t.Parallel()
+	dir, whisperDir, metrics := nativeParitySeed.copy(t, nativeReadFixtureTime, nativeFindNames...)
+	synctest.Test(t, func(t *testing.T) {
+		// Classic Whisper reads use time.Now. Move this test's clock to
+		// the fixture's time without changing it for other listeners.
+		time.Sleep(time.Until(time.Unix(nativeReadFixtureTime, 0)))
+		checkNativeReadWireParityAndClose(t, dir, whisperDir, metrics)
+	})
+}
+
+func checkNativeReadWireParityAndClose(t *testing.T, dir, whisperDir string, metrics []readFixtureMetric) {
+	t.Helper()
 	const now, month = nativeReadFixtureTime, nativeReadFixtureTime - 121
 	clock := func() time.Time { return time.Unix(now, 0) }
-	previousClock := whisper.Now
-	whisper.Now = clock
-	t.Cleanup(func() { whisper.Now = previousClock })
-	dir, whisperDir, metrics := nativeParitySeed.copy(t, now, nativeFindNames...)
 	metrics = metrics[:len(metrics)-len(nativeFindNames)]
 	owner, err := v2core.OpenReadOnly(t.Context(), dir)
 	requireNativeRead(t, err)

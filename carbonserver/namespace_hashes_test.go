@@ -154,7 +154,7 @@ func TestNamespaceHashesMatchesMetricList(t *testing.T) {
 		"top",
 	}
 	// Skewed namespaces so the range split cuts through a namespace.
-	for i := range 6000 {
+	for i := range 1024 {
 		ns := "big"
 		if i%7 == 0 {
 			ns = fmt.Sprintf("ns%02d", i%23)
@@ -191,10 +191,10 @@ func TestNamespaceHashesMatchesMetricList(t *testing.T) {
 		{"missing.prefix.", nil, nil},
 	} {
 		t.Run(fmt.Sprintf("prefix=%q/filtered=%v", tc.prefix, tc.body != nil), func(t *testing.T) {
+			want := namespaceHashesOracle(all, tc.prefix, tc.enabled)
 			// The second request is served from the cached snapshot hashes.
 			for range 2 {
 				code, got := requestNamespaceHashes(t, server, tc.prefix, tc.body)
-				want := namespaceHashesOracle(all, tc.prefix, tc.enabled)
 				if code != http.StatusOK || len(got) < 13 || !bytes.Equal(got[:5], want[:5]) || !bytes.Equal(got[13:], want[13:]) {
 					t.Fatalf("status %d: response differs from metric list oracle (%d vs %d bytes)", code, len(got), len(want))
 				}

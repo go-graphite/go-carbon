@@ -178,6 +178,7 @@ func TestFloatLateObjectRequired(t *testing.T) {
 }
 
 func TestPublishFloatSealDenseLate(t *testing.T) {
+	t.Parallel()
 	const tenant = "tenant"
 	const seriesCount, samplesPerSeries = 16384, 76
 	stamps := make([]int64, samplesPerSeries)
@@ -186,10 +187,11 @@ func TestPublishFloatSealDenseLate(t *testing.T) {
 		stamps[i] = 1793400000000 + int64(i)*1000
 		data[i] = points.Point{Timestamp: stamps[i], Value: float64(i)}
 	}
+	late := prom.NewLateSamples(stamps)
 	batch := make([]prom.WriteSeries, seriesCount)
 	for i := range batch {
 		name := prom.AppendValidatedName(nil, tenant, "metric", []prom.Label{{Name: "id", Value: strconv.Itoa(i)}})
-		batch[i] = prom.WriteSeries{Name: string(name), Data: data, Late: prom.NewLateSamples(stamps)}
+		batch[i] = prom.WriteSeries{Name: string(name), Data: data, Late: late}
 	}
 	head, _, err := PrepareFloatHead(map[string][]prom.WriteSeries{tenant: batch})
 	if err != nil {

@@ -317,11 +317,14 @@ func TestRealtimeCursorSurvivesSplitsAndPrune(t *testing.T) {
 	l := NewCarbonserverListener(nil)
 	l.SetWhisperData("/tmp")
 	got, want := newTrie(".wsp", 0, nil), newTrie(".wsp", 0, nil)
-	const count = 10000
+	// Give every namespace/service pair at least four metrics so
+	// reordering and pruning revisit shared prefixes in each generation.
+	const namespaces, services = 17, 53
+	const count = 4*namespaces*services + 1
 	type metric struct{ name, path string }
 	metrics := make([]metric, count)
 	for n := range metrics {
-		name := fmt.Sprintf("ns%d.service%d.metric%d.value", n%17, n%53, n)
+		name := fmt.Sprintf("ns%d.service%d.metric%d.value", n%namespaces, n%services, n)
 		path, _ := l.storableMetricPath(name)
 		metrics[n] = metric{name, path}
 	}
