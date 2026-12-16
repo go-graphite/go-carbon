@@ -108,6 +108,23 @@ func (r *HistoryReader) HasTenant(tenant string) bool {
 	return ok
 }
 
+// Ready reports whether every live tenant has published its first generation.
+func (r *HistoryReader) Ready() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, tenant := range slices.Sorted(maps.Keys(r.tenants)) {
+		if live := r.tenants[tenant].live; live != nil {
+			if err := live.ready(); err != nil {
+				return fmt.Errorf("history tenant %q: %w", tenant, err)
+			}
+		}
+	}
+	return nil
+}
+
 func (r *HistoryReader) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -32,10 +32,10 @@ func inventory(ctx context.Context, bucket Bucket) ([]blockFiles, error) {
 	if err != nil {
 		return nil, err
 	}
-	return scanInventory(ctx, bucket, keys, nil)
+	return scanInventory(ctx, bucket, keys, nil, 1, nil)
 }
 
-func scanInventory(ctx context.Context, bucket Bucket, keys []string, dropped map[string]bool) ([]blockFiles, error) {
+func scanInventory(ctx context.Context, bucket Bucket, keys []string, dropped map[string]bool, concurrency int, discovery *blockDiscovery) ([]blockFiles, error) {
 	segments := make(map[string][]string)
 	var blocks []blockFiles
 	for _, key := range keys {
@@ -50,33 +50,37 @@ func scanInventory(ctx context.Context, bucket Bucket, keys []string, dropped ma
 		if _, err := ulid.ParseStrict(dir); err != nil {
 			continue
 		}
-		meta, _, err := readBlockMeta(ctx, bucket, dir)
-		if err != nil {
-			return nil, err
-		}
-		blocks = append(blocks, blockFiles{id: dir, min: *meta.MinTime, max: *meta.MaxTime})
+		blocks = append(blocks, blockFiles{id: dir})
 	}
-	for i := range blocks {
-		files := &blocks[i]
+	blocks, err := fetchBlockMetadata(ctx, blocks, concurrency, discovery, func(ctx context.Context, files *blockFiles) error {
+		meta, _, err := readBlockMeta(ctx, bucket, files.id, discovery)
+		if err != nil {
+			return err
+		}
+		files.min, files.max = *meta.MinTime, *meta.MaxTime
 		for _, name := range segments[files.id] {
 			if isChunkSegment(name) {
 				files.segments = append(files.segments, name)
 			}
 		}
-		if err := sortSegments(files); err != nil {
-			return nil, err
-		}
+		return sortSegments(files)
+	})
+	if err != nil {
+		return nil, err
 	}
 	sortBlocks(blocks)
-	return blocks, ctx.Err()
+	return blocks, nil
 }
 
-func readBlockMeta(ctx context.Context, bucket Bucket, id string) (blockMeta, []byte, error) {
+func readBlockMeta(ctx context.Context, bucket Bucket, id string, discovery *blockDiscovery) (blockMeta, []byte, error) {
 	key := path.Join(id, "meta.json")
 	var meta blockMeta
+	if discovery != nil {
+		discovery.metaGets.Add(1)
+	}
 	data, err := bucket.Get(ctx, key, 0, -1)
 	if err != nil {
-		return meta, nil, err
+		return meta, nil, fmt.Errorf("%s: %w", key, err)
 	}
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return meta, nil, fmt.Errorf("%s: %w", key, err)
@@ -116,13 +120,17 @@ func OpenBlocks(ctx context.Context, dir string) (blocks []*Block, err error) {
 	if err != nil {
 		return nil, err
 	}
-	return openFileBlocks(ctx, bucket, files)
+	return openFileBlocks(ctx, bucket, files, nil)
 }
 
-func openFileBlocks(ctx context.Context, bucket *FileBucket, files []blockFiles) (blocks []*Block, err error) {
+func openFileBlocks(ctx context.Context, bucket *FileBucket, files []blockFiles, discovery *blockDiscovery) (blocks []*Block, err error) {
 	for _, meta := range files {
 		block, err := openBlock(ctx, bucket, meta)
 		if err != nil {
+			if _, missing := err.(*missingBlockObject); missing && discovery.skip(meta.id, err) {
+				blocks = append(blocks, nil)
+				continue
+			}
 			return nil, errors.Join(fmt.Errorf("block %s: %w", meta.id, err), closeBlocks(blocks))
 		}
 		blocks = append(blocks, block)
@@ -136,7 +144,9 @@ func openFileBlocks(ctx context.Context, bucket *FileBucket, files []blockFiles)
 func closeBlocks(blocks []*Block) error {
 	var err error
 	for _, block := range blocks {
-		err = errors.Join(err, block.Close())
+		if block != nil {
+			err = errors.Join(err, block.Close())
+		}
 	}
 	return err
 }

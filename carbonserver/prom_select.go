@@ -46,6 +46,20 @@ func (listener *CarbonserverListener) SetPromHistory(history *prompart.HistoryRe
 	listener.updatePromRangeKey()
 }
 
+// PromHistoryReady reports whether all mounted history tenants have published
+// their first generation. It performs no bucket requests.
+func (listener *CarbonserverListener) PromHistoryReady() error {
+	return listener.promHistory.Ready()
+}
+
+func (listener *CarbonserverListener) promReady(w http.ResponseWriter, _ *http.Request) {
+	if err := listener.PromHistoryReady(); err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
 func (listener *CarbonserverListener) updatePromRangeKey() {
 	if !listener.hasPromSource() {
 		listener.promRangeKey = nil

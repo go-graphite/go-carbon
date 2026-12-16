@@ -61,6 +61,7 @@ type promHistoryTenantConfig struct {
 	SyncInterval                *Duration            `toml:"sync-interval,omitempty"`
 	DeletionDelay               *Duration            `toml:"deletion-delay,omitempty"`
 	MaxIndexAge                 *Duration            `toml:"max-index-age,omitempty"`
+	MetaFetchConcurrency        int                  `toml:"meta-fetch-concurrency,omitempty"`
 	ScanIfIndexMissing          bool                 `toml:"scan-if-index-missing,omitempty"`
 }
 

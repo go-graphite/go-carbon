@@ -79,12 +79,12 @@ func OpenS3Blocks(ctx context.Context, cfg S3Config) (blocks []*Block, err error
 	if err != nil {
 		return nil, err
 	}
-	return openS3Files(ctx, bucket, cfg, files, nil, nil)
+	return openS3Files(ctx, bucket, cfg, files, nil, nil, nil)
 }
 
 // A live source supplies its shared page cache and retained blocks. The
 // startup snapshot supplies neither and keeps its existing cache ownership.
-func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []blockFiles, shared *pageCache, retained []*Block) (blocks []*Block, err error) {
+func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []blockFiles, shared *pageCache, retained []*Block, discovery *blockDiscovery) (blocks []*Block, err error) {
 	cache := headerCache{dir: filepath.Join(cfg.CacheDir, "mimirblocks-v1"), remaining: cfg.HeaderCacheBytes}
 	if err := os.MkdirAll(cache.dir, 0700); err != nil {
 		return nil, err
@@ -115,11 +115,16 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 			sections.remaining -= int64(len(idx.sections.file.Bytes()))
 		}
 	}
+	active := 0
 	for i, meta := range files {
 		indexes[i], err = openRemoteObject(ctx, bucket, path.Join(meta.id, "index"), pages)
 		if err != nil {
+			if discovery.skip(meta.id, err) {
+				continue
+			}
 			return nil, err
 		}
+		active++
 		ids[i] = indexes[i].id
 		keep[cacheName(ids[i])] = true
 		if sections != nil {
@@ -130,7 +135,7 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 		return nil, err
 	}
 
-	opened := make([]*Block, 0, len(files))
+	opened := make([]*Block, len(files))
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, closeBlocks(opened))
@@ -138,17 +143,22 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 	}()
 	switch {
 	case shared != nil && pages.disk != nil:
-		pages.disk.refs.Add(int64(len(files)))
-	case shared == nil && cfg.DiskPageCacheBytes > 0 && len(files) > 0:
-		if err := attachDiskPages(pages, cfg, len(files)); err != nil {
+		pages.disk.refs.Add(int64(active))
+	case shared == nil && cfg.DiskPageCacheBytes > 0 && active > 0:
+		if err := attachDiskPages(pages, cfg, active); err != nil {
 			return nil, err
 		}
 	}
-	for _, meta := range files {
-		opened = append(opened, &Block{min: meta.min, max: meta.max, diskPages: pages.disk,
-			remoteSegments: make([]*remoteObject, 0, len(meta.segments))})
+	for i, meta := range files {
+		if indexes[i] != nil {
+			opened[i] = &Block{min: meta.min, max: meta.max, diskPages: pages.disk,
+				remoteSegments: make([]*remoteObject, 0, len(meta.segments))}
+		}
 	}
 	for i, b := range opened {
+		if b == nil {
+			continue
+		}
 		name := filepath.Join(cache.dir, cacheName(ids[i]))
 		h, err := cache.load(name, indexes[i].size, ids[i])
 		switch {
@@ -166,51 +176,93 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 			return nil, err
 		}
 	}
+	pruneMissing := false
 	for i, meta := range files {
 		b := opened[i]
-		if b.index == nil {
-			h, err := cache.build(ctx, indexes[i], ids[i], sections)
-			if err != nil {
-				return nil, fmt.Errorf("block %s: %w", meta.id, err)
-			}
-			idx := &sparseIndex{object: indexes[i], mappedHeader: h}
-			if sections != nil {
-				idx.sections = sections.open(ctx, idx)
-			}
-			b.index = idx
-		} else if sections != nil {
-			idx := b.index.(*sparseIndex)
-			if idx.sections == nil && sections.fits(idx.mappedHeader) {
-				// A sparse header already verified for this ETag remains
-				// usable if the optional rebuild cannot complete.
-				if _, err := buildSparseHeader(ctx, idx.object, cfg.HeaderCacheBytes, sections); err == nil {
-					idx.sections = sections.open(ctx, idx)
-				}
-			}
+		if b == nil {
+			continue
 		}
-		for _, name := range meta.segments {
-			obj, err := openRemoteObject(ctx, bucket, path.Join(meta.id, "chunks", name), pages)
-			if err != nil {
-				return nil, err
-			}
-			header, err := obj.get(ctx, 0, chunks.SegmentHeaderSize)
-			if err != nil {
-				return nil, err
-			}
-			if !validSegmentHeader(header) {
-				return nil, fmt.Errorf("invalid TSDB chunk segment %q", obj.key)
-			}
-			b.remoteSegments = append(b.remoteSegments, obj)
+		err := finishS3Block(ctx, b, meta, indexes[i], &cache, sections, cfg.HeaderCacheBytes, discovery != nil)
+		if err == nil {
+			continue
 		}
-		b.stones, err = readTombstones(ctx, bucket, path.Join(meta.id, tombstones.TombstonesFilename))
-		if err != nil {
+		var missing *missingBlockObject
+		if !errors.As(err, &missing) || !discovery.skip(meta.id, err) {
 			return nil, fmt.Errorf("block %s: %w", meta.id, err)
+		}
+		if idx, ok := b.index.(*sparseIndex); ok {
+			cache.remaining += int64(len(idx.mappedHeader.file.Bytes()))
+			if idx.sections != nil {
+				sections.remaining += int64(len(idx.sections.file.Bytes()))
+			}
+		}
+		if err := b.Close(); err != nil {
+			return nil, err
+		}
+		opened[i] = nil
+		delete(keep, cacheName(ids[i]))
+		if sections != nil {
+			delete(keep, filepath.Base(sections.name(indexes[i])))
+		}
+		pruneMissing = true
+	}
+	if pruneMissing {
+		if err := cache.prune(keep); err != nil {
+			return nil, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return opened, nil
+}
+
+func finishS3Block(ctx context.Context, b *Block, meta blockFiles, object *remoteObject, cache *headerCache, sections *sectionsCache, headerBudget int64, live bool) error {
+	if b.index == nil {
+		h, err := cache.build(ctx, object, object.id, sections)
+		if err != nil {
+			return err
+		}
+		idx := &sparseIndex{object: object, mappedHeader: h}
+		if sections != nil {
+			idx.sections = sections.open(ctx, idx)
+		}
+		b.index = idx
+	} else if sections != nil {
+		idx := b.index.(*sparseIndex)
+		if idx.sections == nil && sections.fits(idx.mappedHeader) {
+			// A sparse header already verified for this ETag remains
+			// usable if the optional rebuild cannot complete.
+			if _, err := buildSparseHeader(ctx, object, headerBudget, sections); err == nil {
+				idx.sections = sections.open(ctx, idx)
+			} else if live {
+				var missing *missingBlockObject
+				if errors.As(err, &missing) {
+					return err
+				}
+			}
+		}
+	}
+	for _, name := range meta.segments {
+		obj, err := openRemoteObject(ctx, object.bucket, path.Join(meta.id, "chunks", name), object.pages)
+		if err != nil {
+			return err
+		}
+		header, err := obj.get(ctx, 0, chunks.SegmentHeaderSize)
+		if err != nil {
+			return err
+		}
+		if !validSegmentHeader(header) {
+			return fmt.Errorf("invalid TSDB chunk segment %q", obj.key)
+		}
+		b.remoteSegments = append(b.remoteSegments, obj)
+	}
+	stones, err := readTombstones(ctx, object.bucket, path.Join(meta.id, tombstones.TombstonesFilename))
+	if err != nil {
+		return err
+	}
+	b.stones = stones
+	return nil
 }
 
 func attachDiskPages(pages *pageCache, cfg S3Config, refs int) error {

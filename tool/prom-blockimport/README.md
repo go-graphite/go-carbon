@@ -370,6 +370,21 @@ mount's preparation. S3 mounts also retain their `startup-timeout` cap
 history deadline fails startup so the listener cannot serve partial
 answers. Restart the listener after changing the mount or boundary.
 
+### Follow a live bucket
+
+Set a positive `sync-interval` on a history tenant to refresh from
+`bucket-index.json.gz`. The reader observes the configured `deletion-delay`
+before omitting a marked block. Set `scan-if-index-missing = true` to allow a
+scan when the bucket has no published index. Set `meta-fetch-concurrency` to
+limit parallel metadata fetches per tenant. It defaults to 32. A value of 1
+fetches metadata serially.
+
+If a newly discovered block loses a required object during refresh, the
+reader logs and counts the missing block and publishes the blocks it opened.
+Each refresh reads a fresh inventory and retries a skipped block if it is
+still listed. The Prometheus backend's `/ready` returns 503 until all live
+history tenants have published a generation.
+
 ## Enable sealed query metadata
 
 The read-only listener can expose the query-side auxiliary routes.

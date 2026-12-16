@@ -56,7 +56,7 @@ func objectError(err error) error {
 	if errors.As(err, &api) {
 		switch api.ErrorCode() {
 		case "NoSuchKey", "NotFound", "404":
-			return fmt.Errorf("%w: %w", fs.ErrNotExist, err)
+			return requiredBlockObject(fmt.Errorf("%w: %w", fs.ErrNotExist, err))
 		}
 	}
 	return err
