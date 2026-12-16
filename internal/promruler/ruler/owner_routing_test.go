@@ -2,6 +2,7 @@ package ruler
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,23 +24,6 @@ func TestFleetRuntimeOwnershipAndPagination(t *testing.T) {
 	a := newTestEvaluator(t, nil, nil)
 	b := newTestEvaluator(t, nil, nil)
 	c := newTestEvaluator(t, nil, nil)
-
-	// These group names deliberately collide when joined with '/'.
-	first := routableGroup(t, a, "a", "0-first", "First", 1)
-	old := routableGroup(t, a, "a", "b/g", "Old", 2)
-	next := routableGroup(t, b, "a", "b/g", "New", 3)
-	last := routableGroup(t, b, "a/b", "g", "Last", 1)
-	refresh(t, a)
-	refresh(t, b)
-	for e, groups := range map[*Evaluator][]rulelease.Token{a: {first, old}, b: {next, last}} {
-		for _, lease := range groups {
-			key, err := rulestore.ParseKey(lease.Key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			find(t, e, key).lease = lease
-		}
-	}
 
 	tokenFile := filepath.Join(t.TempDir(), "bearer")
 	if err := os.WriteFile(tokenFile, []byte("owner-secret\n"), 0600); err != nil {
@@ -74,6 +59,41 @@ func TestFleetRuntimeOwnershipAndPagination(t *testing.T) {
 		}
 		return response.Data
 	}
+	for _, evaluator := range []*Evaluator{a, b, c} {
+		if got := get(evaluator, "?group_limit=1"); got.Groups == nil || len(got.Groups) != 0 || got.NextToken != "" {
+			t.Fatalf("tenant with no groups: %+v", got)
+		}
+		if w := apiGet(evaluator, AlertsPath, testTenant); w.Code != 200 || !strings.Contains(w.Body.String(), `"alerts":[]`) {
+			t.Fatalf("tenant with no alerts: %d %s", w.Code, w.Body)
+		}
+	}
+
+	apply := func(e *Evaluator, groups ...rulelease.Token) {
+		t.Helper()
+		refresh(t, e)
+		for _, lease := range groups {
+			key, err := rulestore.ParseKey(lease.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			find(t, e, key).lease = lease
+		}
+	}
+	first := routableGroup(t, a, "a", "0-first", "First", 1)
+	apply(a, first)
+	for _, evaluator := range []*Evaluator{a, b, c} {
+		got := get(evaluator, "")
+		if len(got.Groups) != 1 || got.Groups[0].Name != "0-first" {
+			t.Fatalf("tenant with groups on one replica: %+v", got)
+		}
+	}
+	// These group names deliberately collide when joined with '/'.
+	old := routableGroup(t, a, "a", "b/g", "Old", 2)
+	next := routableGroup(t, b, "a", "b/g", "New", 3)
+	last := routableGroup(t, b, "a/b", "g", "Last", 1)
+	apply(a, first, old)
+	apply(b, next, last)
+
 	for _, evaluator := range []*Evaluator{a, b, c} {
 		result := get(evaluator, "")
 		var ordered []string
@@ -112,7 +132,7 @@ func TestFleetRuntimeOwnershipAndPagination(t *testing.T) {
 	if w := apiGet(c, AlertsPath+"?group_limit=bad&type=bad", testTenant); w.Code != 200 || !strings.Contains(w.Body.String(), `"alerts":[]`) {
 		t.Fatalf("alerts ignore rules filters: %d %s", w.Code, w.Body)
 	}
-	for _, tenant := range []string{"", "foreign", testTenant + "|foreign"} {
+	for _, tenant := range []string{"", testTenant + "|foreign"} {
 		if w := apiGet(c, RulesPath, tenant); w.Code != http.StatusUnauthorized {
 			t.Fatalf("tenant %q: %d", tenant, w.Code)
 		}
@@ -151,6 +171,108 @@ func TestFleetRuntimeOwnershipAndPagination(t *testing.T) {
 	roster.Members = nil
 	if w := apiGet(c, AlertsPath, testTenant); w.Code != http.StatusInternalServerError {
 		t.Fatalf("empty roster returned %d %s", w.Code, w.Body)
+	}
+}
+
+func TestFleetRuntimeEmptyTenant(t *testing.T) {
+	const emptyRules = `{"status":"success","data":{"groups":[]},"errorType":"","error":""}`
+	const emptyAlerts = `{"status":"success","data":{"alerts":[]},"errorType":"","error":""}`
+	for _, federation := range []bool{false, true} {
+		e := &Evaluator{opts: Options{Tenant: testTenant, TenantFederation: federation}}
+		e.ownerRouting = &ownerRouting{roster: func(context.Context) (rulelease.Roster, error) {
+			t.Fatal("foreign tenant read the configured tenant's roster")
+			return rulelease.Roster{}, nil
+		}}
+		for _, tc := range []struct {
+			path, tenant, body string
+			code               int
+		}{
+			{RulesPath, "foreign", emptyRules, 200},
+			{RulesPath + "?group_limit=1", "foreign", emptyRules, 200},
+			{AlertsPath + "?group_limit=bad", "foreign", emptyAlerts, 200},
+			{RulesPath + "?group_limit=bad", "foreign", `{"status":"error","data":null,"errorType":"bad_data","error":"invalid group limit value"}`, 400},
+			{RulesPath, "", "no org id\n", 401},
+			{AlertsPath, "", "no org id\n", 401},
+		} {
+			w := apiGet(e, tc.path, tc.tenant)
+			if w.Code != tc.code || w.Body.String() != tc.body {
+				t.Errorf("federation=%t %s tenant %q: got %d %s, want %d %s",
+					federation, tc.path, tc.tenant, w.Code, w.Body, tc.code, tc.body)
+			}
+		}
+		if federation {
+			if w := apiGet(e, RulesPath, "foreign|foreign"); w.Code != 200 || w.Body.String() != emptyRules {
+				t.Errorf("normalized foreign tenant: %d %s", w.Code, w.Body)
+			}
+		}
+		e.ownerRouting = nil
+		if w := apiGet(e, RulesPath, "foreign"); w.Code != 401 || w.Body.String() != "no org id\n" {
+			t.Errorf("flag off: %d %s", w.Code, w.Body)
+		}
+	}
+}
+
+func TestFleetRuleCursorIdentity(t *testing.T) {
+	first := ruleGroupView{File: " ", Name: "first", Rules: []any{recordingView{Name: "First"}}}
+	for _, tc := range []struct {
+		namespace, group string
+	}{
+		{"a/b", "one"},
+		{"a%2Fb", "one"},
+		{"ns", "one/two"},
+		{"ns", "one%2Ftwo"},
+		{"n+space", "a b"},
+		{"n space", "a+b"},
+		{"café", "☃"},
+		{"cafe\u0301", "☃"},
+		{" ", "\u200b"},
+		{strings.Repeat("n", 150), strings.Repeat("g", 151)},
+	} {
+		target := ruleGroupView{File: tc.namespace, Name: tc.group, Rules: []any{recordingView{Name: "Next"}}}
+		groups := []ruleGroupView{first, target}
+		token := base64.URLEncoding.EncodeToString([]byte(tc.namespace + "/" + tc.group))
+		page := fleetRules(groups, ruleFilter{limit: 1})
+		if len(page.Groups) != 1 || page.Groups[0].Name != first.Name || page.NextToken != token {
+			t.Errorf("%q/%q first page: %+v, want token %q", tc.namespace, tc.group, page, token)
+		}
+		page = fleetRules(groups, ruleFilter{limit: 1, token: token})
+		if len(page.Groups) != 1 || page.Groups[0].File != tc.namespace || page.Groups[0].Name != tc.group || page.NextToken != "" {
+			t.Errorf("%q/%q continuation: %+v", tc.namespace, tc.group, page)
+		}
+	}
+}
+
+func TestFleetRuleCursorPaddingAndDeletedGroup(t *testing.T) {
+	groups := []ruleGroupView{
+		{File: "ns", Name: "aa", Rules: []any{recordingView{Name: "First"}}},
+		{File: "ns", Name: "ab", Rules: []any{recordingView{Name: "Second"}}},
+		{File: "ns", Name: "ac", Rules: []any{recordingView{Name: "Third"}}},
+	}
+	token := fleetRules(groups, ruleFilter{limit: 1}).NextToken
+	if token != "bnMvYWI=" {
+		t.Fatalf("cursor for ns/ab: %q", token)
+	}
+	for _, tc := range []struct {
+		token string
+		want  []string
+	}{
+		{token, []string{"ab", "ac"}},
+		{strings.TrimRight(token, "="), []string{"aa", "ab", "ac"}},
+		{"bnMvYWI==", []string{"ab", "ac"}},
+		{"bnMvYWFh", []string{"ab", "ac"}}, // Valid token whose decoded identity is absent.
+	} {
+		page := fleetRules(groups, ruleFilter{token: tc.token})
+		var got []string
+		for _, group := range page.Groups {
+			got = append(got, group.Name)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("cursor %q: groups %v, want %v", tc.token, got, tc.want)
+		}
+	}
+	page := fleetRules([]ruleGroupView{groups[0], groups[2]}, ruleFilter{token: token})
+	if len(page.Groups) != 1 || page.Groups[0].Name != "ac" {
+		t.Errorf("continuation after deletion: %+v", page)
 	}
 }
 
