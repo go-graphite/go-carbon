@@ -357,8 +357,7 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, r, collector.rejected, rejected, err)
 		return
 	}
-	collector.reserveFloats(buffer.raw)
-	err = decodeWrite(buffer.raw, rich, rcv.exemplars, &collector.rule, collector.add)
+	err = collector.decodeFloats(buffer.raw, rich, rcv.exemplars)
 	if rich && errors.Is(err, errTypedWrite) {
 		collector.batch, collector.rejected, collector.rule = nil, nil, false
 		var aux publicprom.AuxiliaryBatch
