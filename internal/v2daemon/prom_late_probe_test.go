@@ -109,7 +109,7 @@ func TestPromLateProbeMatchesPointAdmission(t *testing.T) {
 						last := p.latest.points[string(key)]
 						got.latest = exactPoint{last.Timestamp, math.Float64bits(last.Value)}
 						if len(a.batch) != 0 {
-							got.late = a.batch[0].Late
+							got.late = slices.Collect(a.batch[0].Late.Timestamps())
 							for _, pt := range a.batch[0].Data {
 								got.admitted = append(got.admitted, exactPoint{pt.Timestamp, math.Float64bits(pt.Value)})
 							}

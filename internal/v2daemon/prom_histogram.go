@@ -73,7 +73,7 @@ func (p *PrometheusStore) admitTyped(
 			if !keep {
 				continue
 			}
-			out.Late = append(out.Late, s.Timestamp)
+			out.Late.Append(s.Timestamp)
 			if !found || s.Timestamp > latest.Timestamp {
 				latest, lastHistogram, found = points.Point{Timestamp: s.Timestamp, Value: s.Value}, h, true
 			}

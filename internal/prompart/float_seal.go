@@ -467,15 +467,20 @@ func parseFloatSealManifest(raw []byte, id v2part.PartID, first, last uint64, st
 	return m, nil
 }
 
-func openFloatSealLate(ctx context.Context, part *os.Root, m floatSealManifest, name string, desc partDescriptor) (map[int][]int64, error) {
+func openFloatSealLate(ctx context.Context, part *os.Root, m floatSealManifest, name string, desc partDescriptor) (map[int]prom.LateSamples, error) {
 	if ref, ok := m.LateObjects[name]; ok {
 		return readFloatLate(ctx, part, desc.SourceRows, ref)
 	}
-	late := m.Late[desc.Tenant]
-	for row, times := range late {
+	inline := m.Late[desc.Tenant]
+	if len(inline) == 0 {
+		return nil, nil
+	}
+	late := make(map[int]prom.LateSamples, len(inline))
+	for row, times := range inline {
 		if row < 0 || uint64(row) >= desc.SourceRows || len(times) == 0 {
 			return nil, errors.New("invalid late sample row in Prometheus seal manifest")
 		}
+		late[row] = prom.NewLateSamples(times)
 	}
 	return late, nil
 }

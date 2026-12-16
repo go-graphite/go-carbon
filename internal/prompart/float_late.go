@@ -1,6 +1,8 @@
 package prompart
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -13,10 +15,14 @@ import (
 	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
+	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-const floatLateMagic = "GCPLATE1"
+const (
+	floatLateMagicV1 = "GCPLATE1"
+	floatLateMagic   = "GCPLATE2"
+)
 
 var errFloatLate = errors.New("invalid float seal late sample object")
 
@@ -24,40 +30,52 @@ func floatLateName(digest v2part.Digest) string {
 	return "late-" + hex.EncodeToString(digest[:]) + ".bin"
 }
 
-// After the magic, each row contains an unsigned ordinal gap (from -1
-// initially), an unsigned timestamp count, and signed timestamp deltas (from
-// zero at the start of each row). Keep the original order and duplicates.
-func writeFloatLate(ctx context.Context, root *os.Root, late map[int][]int64) (blob, error) {
-	raw := []byte(floatLateMagic)
+// Version 2 uses the part's bounded compressed frames. Each decompressed
+// row contains an ordinal gap (initially from -1), byte length, and signed
+// timestamp deltas. Keeping timestamps here lets checkpoint open and chunk
+// membership use the sidecar without decoding the part's samples.
+func writeFloatLate(ctx context.Context, root *os.Root, late map[int]prom.LateSamples) (blob, error) {
+	var raw bytes.Buffer
+	raw.WriteString(floatLateMagic)
+	frames, err := newPartFrameWriter(&raw)
+	if err != nil {
+		return blob{}, err
+	}
+	defer frames.enc.Close()
+	var header [2 * binary.MaxVarintLen64]byte
 	var prior uint64
 	for _, row := range slices.Sorted(maps.Keys(late)) {
 		if err := ctx.Err(); err != nil {
 			return blob{}, err
 		}
-		times := late[row]
+		data := late[row].Encoded()
 		next := uint64(row) + 1
-		raw = binary.AppendUvarint(raw, next-prior)
-		raw = binary.AppendUvarint(raw, uint64(len(times)))
-		var previous int64
-		for _, t := range times {
-			raw = binary.AppendVarint(raw, t-previous)
-			previous = t
+		out := binary.AppendUvarint(header[:0], next-prior)
+		out = binary.AppendUvarint(out, uint64(len(data)))
+		if _, err := frames.Write(out); err != nil {
+			return blob{}, err
+		}
+		if _, err := frames.Write(data); err != nil {
+			return blob{}, err
 		}
 		prior = next
 	}
-	digest := sha256.Sum256(raw)
-	ref := blob{Name: floatLateName(digest), Bytes: uint64(len(raw)), SHA256: digest}
+	if err := frames.flush(); err != nil {
+		return blob{}, err
+	}
+	digest := sha256.Sum256(raw.Bytes())
+	ref := blob{Name: floatLateName(digest), Bytes: uint64(raw.Len()), SHA256: digest}
 	f, err := root.OpenFile(ref.Name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return blob{}, err
 	}
-	if _, err = f.Write(raw); err == nil {
+	if _, err = raw.WriteTo(f); err == nil {
 		err = filesync.File(f)
 	}
 	return ref, errors.Join(err, f.Close())
 }
 
-func readFloatLate(ctx context.Context, root *os.Root, rows uint64, ref blob) (map[int][]int64, error) {
+func readFloatLate(ctx context.Context, root *os.Root, rows uint64, ref blob) (map[int]prom.LateSamples, error) {
 	f, err := root.Open(ref.Name)
 	if err != nil {
 		return nil, err
@@ -66,39 +84,91 @@ func readFloatLate(ctx context.Context, root *os.Root, rows uint64, ref blob) (m
 	if err = errors.Join(err, f.Close()); err != nil {
 		return nil, err
 	}
-	if uint64(len(raw)) != ref.Bytes || string(raw[:len(floatLateMagic)]) != floatLateMagic || sha256.Sum256(raw) != ref.SHA256 {
+	if len(raw) <= len(floatLateMagic) || uint64(len(raw)) != ref.Bytes || sha256.Sum256(raw) != ref.SHA256 {
 		return nil, errFloatLate
 	}
-	raw = raw[len(floatLateMagic):]
-	late := make(map[int][]int64)
+	payload := bytes.NewReader(raw[len(floatLateMagic):])
+	switch string(raw[:len(floatLateMagic)]) {
+	case floatLateMagicV1:
+		return readFloatLateRows(ctx, payload, rows, readFloatLateV1Row)
+	case floatLateMagic:
+		frames, err := newPartFrameReader(payload)
+		if err != nil {
+			return nil, err
+		}
+		defer frames.dec.Close()
+		return readFloatLateRows(ctx, bufio.NewReader(frames), rows, readFloatLateV2Row)
+	default:
+		return nil, errFloatLate
+	}
+}
+
+type floatLateReader interface {
+	io.Reader
+	io.ByteReader
+}
+
+func readFloatLateRows[R floatLateReader](ctx context.Context, in R, rows uint64, readRow func(R, uint64) (prom.LateSamples, error)) (map[int]prom.LateSamples, error) {
+	late := make(map[int]prom.LateSamples)
 	var ordinal uint64
-	for len(raw) != 0 {
+	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		gap, n := binary.Uvarint(raw)
-		if n <= 0 || gap == 0 || gap > rows-ordinal || gap > math.MaxInt-ordinal {
+		gap, err := binary.ReadUvarint(in)
+		if err == io.EOF && ordinal != 0 {
+			return late, nil
+		}
+		if err != nil || gap == 0 || gap > rows-ordinal || gap > math.MaxInt-ordinal {
 			return nil, errFloatLate
 		}
 		ordinal += gap
-		raw = raw[n:]
-		count, n := binary.Uvarint(raw)
-		if n <= 0 || count == 0 || count > uint64(len(raw)-n) {
+		length, err := binary.ReadUvarint(in)
+		if err != nil || length == 0 || length > math.MaxInt {
 			return nil, errFloatLate
 		}
-		raw = raw[n:]
-		times := make([]int64, int(count))
-		var timestamp int64
-		for i := range times {
-			delta, n := binary.Varint(raw)
-			if n <= 0 {
-				return nil, errFloatLate
-			}
-			timestamp += delta
-			times[i] = timestamp
-			raw = raw[n:]
+		samples, err := readRow(in, length)
+		if err != nil {
+			return nil, errors.Join(errFloatLate, err)
 		}
-		late[int(ordinal)-1] = times
+		late[int(ordinal)-1] = samples
 	}
-	return late, nil
+}
+
+func readFloatLateV1Row(in *bytes.Reader, count uint64) (prom.LateSamples, error) {
+	if count > uint64(in.Len()) {
+		return prom.LateSamples{}, errFloatLate
+	}
+	var times prom.LateSamples
+	var timestamp int64
+	for range count {
+		delta, err := binary.ReadVarint(in)
+		if err != nil {
+			return prom.LateSamples{}, err
+		}
+		timestamp += delta
+		times.Append(timestamp)
+	}
+	return times, nil
+}
+
+func readFloatLateV2Row(in *bufio.Reader, size uint64) (prom.LateSamples, error) {
+	if size <= uint64(in.Size()) {
+		data, err := in.Peek(int(size))
+		if err != nil {
+			return prom.LateSamples{}, err
+		}
+		times, err := prom.DecodeLateSamples(bytes.Clone(data))
+		_, _ = in.Discard(int(size))
+		return times, err
+	}
+	// A corrupt length must not trigger an allocation before the bytes arrive.
+	data, err := io.ReadAll(io.LimitReader(in, int64(size)))
+	if err != nil {
+		return prom.LateSamples{}, err
+	}
+	if uint64(len(data)) != size {
+		return prom.LateSamples{}, io.ErrUnexpectedEOF
+	}
+	return prom.DecodeLateSamples(data)
 }
