@@ -82,6 +82,19 @@ test:
 	make run-test COMMAND="vet"
 	make run-test COMMAND="test -race -timeout $(TEST_TIMEOUT)"
 
+.PHONY: prom-release-smoke
+# Pass the artifact directory as a test argument so each invocation runs the
+# supplied executables even if their contents changed at the same path.
+prom-release-smoke:
+	set -eu; \
+	if [[ -z "$${PROM_RELEASE_SMOKE_BIN_DIR:-}" ]]; then \
+		PROM_RELEASE_SMOKE_BIN_DIR=$$(mktemp -d "$${TMPDIR:-/tmp}/go-carbon-prom-smoke.XXXXXXXX"); \
+		trap 'rm -rf -- "$$PROM_RELEASE_SMOKE_BIN_DIR"' EXIT; \
+		$(GO) build -o "$$PROM_RELEASE_SMOKE_BIN_DIR/" ./cmd/promruler ./cmd/promalertmanager; \
+	fi; \
+	bins=$$(cd -- "$$PROM_RELEASE_SMOKE_BIN_DIR" && pwd); \
+	$(GO) test -v -timeout 15s -run '^TestPromReleaseSmoke$$' ./cmd/promruler -args -prom-release-smoke-bin-dir "$$bins"
+
 .PHONY: test-storage bench-storage test-storage-clean bench-storage-clean
 STORAGE_TMP_ROOT = $(if $(TMPDIR),$(TMPDIR),/tmp)/go-carbon-storage
 

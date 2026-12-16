@@ -1,0 +1,20 @@
+{
+  "smoke": [
+    {
+      "labels": [
+        {"name": "__name__", "value": "release_smoke_input"},
+        {"name": "source", "value": "fixture"}
+      ],
+      "samples": [{"value": 7}]
+    }
+  ],
+  "other": [
+    {
+      "labels": [
+        {"name": "__name__", "value": "release_smoke_input"},
+        {"name": "source", "value": "fixture"}
+      ],
+      "samples": [{"value": 1}]
+    }
+  ]
+}
