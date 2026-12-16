@@ -111,6 +111,16 @@ func AppendName(dst []byte, tenant string, labels []Label) []byte {
 // AppendValidatedName appends the canonical name of a validated, sorted label
 // set. metric is the value of its __name__ label.
 func AppendValidatedName(dst []byte, tenant, metric string, labels []Label) []byte {
+	return appendValidatedName(dst, tenant, metric, labels, false)
+}
+
+// AppendValidatedLegacyName appends the canonical name of a sorted, validated
+// legacy label set. Legacy label names require no escaping.
+func AppendValidatedLegacyName(dst []byte, tenant, metric string, labels []Label) []byte {
+	return appendValidatedName(dst, tenant, metric, labels, true)
+}
+
+func appendValidatedName(dst []byte, tenant, metric string, labels []Label, legacy bool) []byte {
 	dst = appendEscaped(dst, tenant)
 	dst = append(dst, '.')
 	dst = appendMetricName(dst, metric)
@@ -123,7 +133,11 @@ func AppendValidatedName(dst []byte, tenant, metric string, labels []Label) []by
 		if n > 0 {
 			dst = append(dst, '#')
 		}
-		dst = appendEscaped(dst, l.Name)
+		if legacy {
+			dst = append(dst, l.Name...)
+		} else {
+			dst = appendEscaped(dst, l.Name)
+		}
 		dst = append(dst, ':')
 		dst = appendEscaped(dst, l.Value)
 		n++

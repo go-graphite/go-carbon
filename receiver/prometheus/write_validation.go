@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -66,10 +67,10 @@ func (rcv *Receiver) writeTenant(r *http.Request) (string, int, error) {
 const tenantLimitHelp = ". To adjust the related per-tenant limit, configure -%s, or contact your service administrator."
 
 func validateWriteSeriesLabels(ls []prom.Label, bounds writeLabelBounds, scheme model.ValidationScheme) (string, error) {
-	metric := ""
-	for _, l := range ls {
+	metric, metricIndex := "", -1
+	for i, l := range ls {
 		if l.Name == prom.NameLabel {
-			metric = l.Value
+			metric, metricIndex = l.Value, i
 			break
 		}
 	}
@@ -109,7 +110,7 @@ func validateWriteSeriesLabels(ls []prom.Label, bounds writeLabelBounds, scheme 
 		case len(l.Name) > bounds.nameLength:
 			return "", fmt.Errorf("received a series whose label name length exceeds the limit, label: '%.200s' series: '%.200s' (err-mimir-label-name-too-long)"+tenantLimitHelp,
 				l.Name, series(), "validation.max-length-label-name")
-		case !utf8.ValidString(l.Value):
+		case i != metricIndex && !utf8.ValidString(l.Value):
 			return "", fmt.Errorf("received a series with invalid value in label '%.200s': '%.200s' metric: '%.200s' (err-mimir-label-value-invalid)", l.Name, strings.ToValidUTF8(l.Value, "�"), metric)
 		case len(l.Value) > bounds.valueLength:
 			return "", fmt.Errorf("received a series whose label value length of %d exceeds the limit of %d, label: '%s', value: '%.200s' (truncated) series: '%.200s' (err-mimir-label-value-too-long)"+tenantLimitHelp,
@@ -165,6 +166,8 @@ type writeSeriesCollector struct {
 	batch          []prom.WriteSeries
 	name           []byte
 	labels         labels.ScratchBuilder
+	nameBlock      []byte
+	pointBlock     []points.Point
 	rejected       error
 }
 
@@ -185,13 +188,29 @@ func (c *writeSeriesCollector) add(ls []prom.Label, data []points.Point) error {
 	for _, label := range ls {
 		c.labels.Add(label.Name, label.Value)
 	}
-	c.batch = append(c.batch, prom.WriteSeries{Name: name, Data: slices.Clone(data), HeadLabels: prom.WriteLabels{Labels: c.labels.Labels()}})
+	c.batch = append(c.batch, prom.WriteSeries{Name: name, Data: c.copyPoints(data), HeadLabels: prom.WriteLabels{Labels: c.labels.Labels()}})
 	return nil
 }
 
 func (c *writeSeriesCollector) seriesName(ls []prom.Label) (string, []prom.Label) {
-	ls = slices.DeleteFunc(ls, func(l prom.Label) bool { return l.Value == "" })
-	slices.SortStableFunc(ls, func(a, b prom.Label) int { return strings.Compare(a.Name, b.Name) })
+	// Remote Write normally sends sorted labels. Compact empty values while
+	// checking their order, and keep the stable sort for unordered input.
+	n, sorted := 0, true
+	for i, l := range ls {
+		if l.Value == "" {
+			continue
+		}
+		sorted = sorted && (n == 0 || ls[n-1].Name <= l.Name)
+		if n != i {
+			ls[n] = l
+		}
+		n++
+	}
+	clear(ls[n:])
+	ls = ls[:n]
+	if !sorted {
+		slices.SortStableFunc(ls, func(a, b prom.Label) int { return strings.Compare(a.Name, b.Name) })
+	}
 	scheme := model.LegacyValidation
 	if c.allowUTF8 {
 		scheme = model.UTF8Validation
@@ -201,12 +220,46 @@ func (c *writeSeriesCollector) seriesName(ls []prom.Label) (string, []prom.Label
 		c.reject(err)
 		return "", nil
 	}
-	c.name = prom.AppendValidatedName(c.name[:0], c.tenant, metric, ls)
-	if len(c.name) > v2part.MaxNameBytes {
+	appendName := prom.AppendValidatedLegacyName
+	if c.allowUTF8 {
+		appendName = prom.AppendValidatedName
+	}
+	dst := c.name[:0]
+	if len(c.batch) >= 16 {
+		if len(c.nameBlock) < 1024 {
+			c.nameBlock = make([]byte, 16<<10)
+		}
+		dst = c.nameBlock[:0]
+	}
+	name := appendName(dst, c.tenant, metric, ls)
+	if len(name) > v2part.MaxNameBytes {
 		c.reject(errors.New("series identity exceeds native part limit"))
 		return "", nil
 	}
-	return string(c.name), ls
+	if len(c.batch) >= 16 && len(name) <= cap(dst) {
+		// Transfer an immutable prefix to the series. Only the unused tail
+		// can be written by subsequent appends.
+		c.nameBlock = c.nameBlock[len(name):]
+		return unsafe.String(unsafe.SliceData(name), len(name)), ls
+	}
+	c.name = name
+	return string(name), ls
+}
+
+func (c *writeSeriesCollector) copyPoints(data []points.Point) []points.Point {
+	const blockPoints = 256
+	if len(c.batch) < 16 || len(data) > blockPoints {
+		return slices.Clone(data)
+	}
+	if len(c.pointBlock) < len(data) {
+		c.pointBlock = make([]points.Point, blockPoints)
+	}
+	// The owner can compact the points in place or append a created
+	// timestamp. Give it capacity for this series alone.
+	out := c.pointBlock[:len(data):len(data)]
+	c.pointBlock = c.pointBlock[len(data):]
+	copy(out, data)
+	return out
 }
 
 const dayMS = int64(24 * time.Hour / time.Millisecond)

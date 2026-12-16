@@ -54,6 +54,7 @@ func (rcv *Receiver) writeRuler(w http.ResponseWriter, r *http.Request, stamp ru
 		http.Error(w, "ruler generation activation requires an empty write", http.StatusBadRequest)
 		return
 	}
+	collector.reserveFloats(body)
 	err := decodeWrite(body, true, true, &collector.rule, collector.add)
 	if errors.Is(err, errTypedWrite) {
 		collector.batch, collector.rejected = nil, nil
