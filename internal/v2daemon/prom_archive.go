@@ -64,18 +64,22 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, generations []pro
 		if next == len(generations) || generations[next].sequence != file.sequence {
 			return fmt.Errorf("archive %d has no matching Prometheus seal frontier", file.sequence)
 		}
-		archive, err := prompart.OpenFloatArchive(ctx, file.path, p.id, p.archive.through+1, file.sequence, p.indexed)
-		if err != nil {
-			return fmt.Errorf("recover Prometheus archive %d: %w", file.sequence, err)
-		}
-		if err := p.reader.InstallFloatArchive(archive, 0); err != nil {
-			return err
-		}
-		p.recoverExpiry(archive, file.path, "")
-		p.archive.through = file.sequence
 		next++
 	}
-	return nil
+	_, err = recoverPromViews(files, promRecoveryLanes, func(view *promRecoveryView) {
+		view.seal, view.err = prompart.OpenFloatArchive(ctx, view.file.path, p.id, view.first, view.file.sequence, p.indexed)
+		if view.err != nil {
+			view.err = fmt.Errorf("recover Prometheus archive %d: %w", view.file.sequence, view.err)
+		}
+	}, func(view *promRecoveryView) error {
+		if err := p.reader.InstallFloatArchive(view.seal, 0); err != nil {
+			return err
+		}
+		p.recoverExpiry(view.seal, view.file.path, "")
+		p.archive.through = view.file.sequence
+		return nil
+	})
+	return err
 }
 
 func (p *PrometheusStore) installRecoveredSeal(file promRecoveryFile, first uint64, view prompart.FloatSeal) {

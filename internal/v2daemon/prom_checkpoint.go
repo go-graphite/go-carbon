@@ -360,6 +360,10 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 	if err != nil {
 		return 0, err
 	}
+	return p.applyCheckpoint(ctx, seal, first, last, journal, auxiliary, raw, compressed)
+}
+
+func (p *PrometheusStore) applyCheckpoint(ctx context.Context, seal prompart.FloatSeal, first, last uint64, journal []promRecoveryFile, auxiliary *promCheckpointAuxReplay, raw []byte, compressed bool) (int, error) {
 	const header = len(promCheckpointMagic) + len(v2part.PartID{}) + 16 + 2*sha256.Size
 	if len(raw) < header+sha256.Size || len(raw) > promCheckpointLimit {
 		return 0, errPromCheckpoint
