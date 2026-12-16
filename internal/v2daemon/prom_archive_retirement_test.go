@@ -1,6 +1,7 @@
 package v2daemon
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"os"
@@ -200,11 +201,8 @@ func TestPrometheusCheckpointFreshRestoreAndCorruptSuffix(t *testing.T) {
 		t.Fatal(err)
 	}
 	indexes, err := filepath.Glob(filepath.Join(fresh, "prometheus", "checkpoints", "seal-*", "*.mmap"))
-	if err != nil || len(indexes) != 1 {
-		t.Fatalf("checkpoint indexes = %v, %v", indexes, err)
-	}
-	if err := os.Remove(indexes[0]); err != nil {
-		t.Fatal(err)
+	if err != nil || len(indexes) != 0 {
+		t.Fatalf("compact checkpoint indexes = %v, %v", indexes, err)
 	}
 	cfg.Path = fresh
 	cfg.RetireJournal = false
@@ -242,5 +240,107 @@ func TestPrometheusCheckpointFreshRestoreAndCorruptSuffix(t *testing.T) {
 	if failed, err := OpenPrometheusStore(t.Context(), cfg); err == nil {
 		failed.Close()
 		t.Fatal("opened a store whose retired journal has a corrupt checkpoint")
+	}
+}
+
+func TestPrometheusCheckpointCompactionCrash(t *testing.T) {
+	const stageEnv = "GO_CARBON_TEST_COMPACT_STAGE"
+	const rootEnv = "GO_CARBON_TEST_COMPACT_ROOT"
+	if stage := os.Getenv(stageEnv); stage != "" {
+		cfg := checkpointTestConfig(os.Getenv(rootEnv))
+		cfg.checkpointStage = func(at string) {
+			if at == stage {
+				if err := syscall.Kill(os.Getpid(), syscall.SIGKILL); err != nil {
+					panic(err)
+				}
+			}
+		}
+		store := openJournalTestStore(t, cfg)
+		_ = store.Close()
+		t.Fatal("configured compaction stage was not reached")
+	}
+
+	for _, stage := range []string{"before-rename", "after-rename", "index-pruned"} {
+		t.Run(stage, func(t *testing.T) {
+			cfg := checkpointTestConfig(t.TempDir())
+			var links [][]byte
+			var dirs []string
+			var store *PrometheusStore
+			for i := uint64(1); i <= 2; i++ {
+				store = openJournalTestStore(t, cfg)
+				appendCheckpointTestWrite(t, store, 1000*int64(i))
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := uint64(1); i <= 2; i++ {
+				dir := store.checkpointDir(i)
+				path := filepath.Join(dir, promCheckpointName)
+				raw, packed, err := readPromCheckpoint(path)
+				if err != nil || !packed {
+					t.Fatalf("new checkpoint %d is not compact: %v", i, err)
+				}
+				// Recreate the legacy representation without changing the
+				// retirement frontier or digest seen by its successor.
+				writePromCheckpointTest(t, path, raw)
+				view, err := prompart.OpenFloatSeal(t.Context(), filepath.Join(store.parts, promSequence("seal", i)), store.id, i, i, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = errors.Join(prompart.WriteFloatSealIndexes(t.Context(), dir, view, true), view.Close())
+				if err != nil {
+					t.Fatal(err)
+				}
+				links = append(links, raw)
+				dirs = append(dirs, dir)
+			}
+			marker := filepath.Join(filepath.Dir(dirs[0]), promJournalRetirementName)
+			before := readPromCheckpointTest(t, marker)
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPrometheusCheckpointCompactionCrash$")
+			cmd.Env = append(os.Environ(), stageEnv+"="+stage, rootEnv+"="+cfg.Path)
+			out, err := cmd.CombinedOutput()
+			var exited *exec.ExitError
+			if !errors.As(err, &exited) || exited.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				t.Fatalf("child did not reach %s: %v\n%s", stage, err, out)
+			}
+			for i, dir := range dirs {
+				raw, packed, err := readPromCheckpoint(filepath.Join(dir, promCheckpointName))
+				wantPacked := i == 0 && stage != "before-rename"
+				if err != nil || packed != wantPacked || !bytes.Equal(raw, links[i]) {
+					t.Fatalf("interrupted link %d: compact = %t, want %t, err = %v", i+1, packed, wantPacked, err)
+				}
+			}
+			// A reader with journal retirement disabled sees the exact old
+			// state in each mixed representation without completing migration.
+			cfg.RetireJournal = false
+			interrupted := openJournalTestStore(t, cfg)
+			verifyCheckpointTestWrites(t, interrupted, 1000, 2000)
+			if err := interrupted.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cfg.RetireJournal = true
+			recovered := openJournalTestStore(t, cfg)
+			verifyCheckpointTestWrites(t, recovered, 1000, 2000)
+			if err := recovered.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for i, dir := range dirs {
+				raw, packed, err := readPromCheckpoint(filepath.Join(dir, promCheckpointName))
+				if err != nil || !packed || !bytes.Equal(raw, links[i]) {
+					t.Fatalf("compacted link %d changed: %v", i+1, err)
+				}
+				entries, err := os.ReadDir(dir)
+				if err != nil || len(entries) != 1 || entries[0].Name() != promCheckpointName {
+					t.Fatalf("retained checkpoint entries: %v, %v", entries, err)
+				}
+			}
+			if !bytes.Equal(readPromCheckpointTest(t, marker), before) {
+				t.Fatal("compaction changed the journal retirement marker")
+			}
+			report, err := VerifyPrometheusCheckpoint(t.Context(), cfg.Path)
+			if err != nil || report.Through != 2 || report.JournalRetired != 2 || report.TailJournalGroups != 0 {
+				t.Fatalf("verify = %+v, %v", report, err)
+			}
+		})
 	}
 }

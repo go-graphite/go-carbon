@@ -2,6 +2,7 @@ package prompart
 
 import (
 	"bytes"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -67,15 +68,17 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 	defer encoder.Close()
 	packed := encoder.EncodeAll(valid, []byte(floatIndexCompressedMagic))
 	for _, test := range []struct {
-		name       string
-		data       []byte
-		compressed bool
+		name             string
+		data             []byte
+		compressed       bool
+		removeBeforeOpen bool
 	}{
 		{name: "indexed", data: valid},
 		{name: "compressed index from writer", data: written, compressed: true},
 		{name: "legacy compressed index", data: packed, compressed: true},
 		{name: "truncated compressed index", data: packed[:len(packed)-1]},
-		{name: "missing index"},
+		{name: "missing index", removeBeforeOpen: true},
+		{name: "removed index"},
 		{name: "corrupt index", data: append(bytes.Clone(valid), 0)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -86,7 +89,17 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 			if err := os.WriteFile(indexPath, data, 0600); err != nil {
 				t.Fatal(err)
 			}
-			recovered, err := OpenCheckpointFloatSeal(t.Context(), sealPath, indexes, id, 1, 2, true)
+			open := OpenCheckpointFloatSeal
+			if test.removeBeforeOpen {
+				if err := os.Remove(indexPath); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := open(t.Context(), sealPath, indexes, id, 1, 2, true); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected the required index to be missing, got %v", err)
+				}
+				open = OpenCompactCheckpointFloatSeal
+			}
+			recovered, err := open(t.Context(), sealPath, indexes, id, 1, 2, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -97,7 +110,7 @@ func TestFloatSealCheckpointIndex(t *testing.T) {
 			if part.floatLazy == nil || part.floatLazy.opened != nil || part.data != nil {
 				t.Fatal("startup opened sealed rows")
 			}
-			if test.data == nil {
+			if test.data == nil && !test.removeBeforeOpen {
 				if err := os.Remove(indexPath); err != nil {
 					t.Fatal(err)
 				}

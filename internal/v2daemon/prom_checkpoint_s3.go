@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
@@ -66,12 +65,8 @@ func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target u
 		if last <= frontier.Checkpoint || last > target {
 			continue
 		}
-		f, err := os.Open(filepath.Join(p.checkpointDir(last), promCheckpointName))
+		raw, _, err := readPromCheckpoint(filepath.Join(p.checkpointDir(last), promCheckpointName))
 		if err != nil {
-			return err
-		}
-		raw, err := io.ReadAll(io.LimitReader(f, promCheckpointLimit+1))
-		if err = errors.Join(err, f.Close()); err != nil {
 			return err
 		}
 		link, err := parsePromCheckpointLink(raw, p.id, last)

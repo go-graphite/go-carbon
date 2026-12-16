@@ -18,7 +18,7 @@ type lazyFloatPart struct {
 	opened *sealedPart
 }
 
-func deferFloatPart(root *os.Root, dir, indexes string, digest v2part.Digest, source v2part.Provenance, indexed bool) (sealedPart, error) {
+func deferFloatPart(root *os.Root, dir, indexes string, digest v2part.Digest, source v2part.Provenance, indexed, optionalIndex bool) (sealedPart, error) {
 	f, err := root.Open(descriptorName)
 	if err != nil {
 		return sealedPart{}, err
@@ -40,12 +40,14 @@ func deferFloatPart(root *os.Root, dir, indexes string, digest v2part.Digest, so
 		}
 	}
 	index := filepath.Join(indexes, floatIndexCheckpointName(digest))
-	info, err := os.Stat(index)
-	if err != nil {
-		return sealedPart{}, err
-	}
-	if !info.Mode().IsRegular() || info.Size() == 0 {
-		return sealedPart{}, errFloatIndexCheckpoint
+	if !optionalIndex {
+		info, err := os.Stat(index)
+		if err != nil {
+			return sealedPart{}, err
+		}
+		if !info.Mode().IsRegular() || info.Size() == 0 {
+			return sealedPart{}, errFloatIndexCheckpoint
+		}
 	}
 	return sealedPart{desc: d, floatLazy: &lazyFloatPart{
 		dir: dir, index: index, digest: digest, indexed: indexed, gate: make(chan struct{}, 1),
