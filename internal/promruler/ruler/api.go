@@ -24,8 +24,8 @@ const (
 	AlertsPath = "/prometheus/api/v1/alerts"
 )
 
-// Handler serves live state only for the configured tenant. A proxy in front
-// of the loopback listener must authenticate the tenant header.
+// Handler serves live state for the configured tenant. A proxy in front of the
+// loopback listener must authenticate the tenant header.
 func (e *Evaluator) Handler() http.Handler {
 	mux := http.NewServeMux()
 	for _, path := range []string{RulesPath, AlertsPath} {
@@ -49,17 +49,23 @@ func (e *Evaluator) serveRuntime(w http.ResponseWriter, req *http.Request) {
 	}
 	w.Header().Add("Vary", "Accept-Encoding")
 	tenants := req.Header.Values(rulesapi.TenantHeader)
-	if len(tenants) != 1 || tenants[0] != e.opts.Tenant {
-		if len(tenants) == 1 && tenants[0] != "" && (e.opts.RuleFederation || e.opts.TenantFederation) {
-			if !e.authorizeRuntimeScope(w, tenants[0]) {
-				return
-			}
-		} else {
+	if len(tenants) != 1 || tenants[0] == "" {
+		http.Error(w, "no org id", http.StatusUnauthorized)
+		return
+	}
+	tenant := tenants[0]
+	if tenant != e.opts.Tenant {
+		federation := e.opts.RuleFederation || e.opts.TenantFederation
+		if !federation && (e.ownerRouting == nil || strings.Contains(tenant, "|")) {
 			http.Error(w, "no org id", http.StatusUnauthorized)
 			return
 		}
+		tenant = e.authorizeRuntimeScope(w, tenant)
+		if tenant == "" {
+			return
+		}
 	}
-	if e.ownerRouting != nil && e.serveFleetRuntime(w, req) {
+	if e.ownerRouting != nil && e.serveFleetRuntime(w, req, tenant) {
 		return
 	}
 	filter, err := parseFilter(req.URL.Query())
@@ -72,12 +78,12 @@ func (e *Evaluator) serveRuntime(w http.ResponseWriter, req *http.Request) {
 	writeRuntime(w, data, err)
 }
 
-func (e *Evaluator) authorizeRuntimeScope(w http.ResponseWriter, raw string) bool {
+func (e *Evaluator) authorizeRuntimeScope(w http.ResponseWriter, raw string) string {
 	ids := strings.Split(raw, "|")
 	for _, id := range ids {
 		if err := rulestore.ValidateTenant(id); err != nil {
 			http.Error(w, err.Error(), http.StatusUnauthorized)
-			return false
+			return ""
 		}
 	}
 	slices.Sort(ids)
@@ -91,12 +97,12 @@ func (e *Evaluator) authorizeRuntimeScope(w http.ResponseWriter, raw string) boo
 		http.Error(w, fmt.Sprintf("too many tenant IDs present in the request. max: %d actual: %d", maxTenants, len(ids)), http.StatusUnprocessableEntity)
 	case len(ids) != 1 || ids[0] == "":
 		writeRuntime(w, nil, fmt.Errorf("no valid org id found"))
-	case ids[0] != e.opts.Tenant:
+	case ids[0] != e.opts.Tenant && e.ownerRouting == nil:
 		http.Error(w, "no org id", http.StatusUnauthorized)
 	default:
-		return true
+		return ids[0]
 	}
-	return false
+	return ""
 }
 
 func writeRuntime(w http.ResponseWriter, data any, err error) {

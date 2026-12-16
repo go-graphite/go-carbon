@@ -165,12 +165,18 @@ func (e *Evaluator) serveOwnerRuntime(w http.ResponseWriter, req *http.Request) 
 	_, _ = w.Write(body)
 }
 
-func (e *Evaluator) serveFleetRuntime(w http.ResponseWriter, req *http.Request) bool {
+func (e *Evaluator) serveFleetRuntime(w http.ResponseWriter, req *http.Request, tenant string) bool {
 	ctx, cancel := context.WithTimeout(req.Context(), e.opts.Timeout)
 	defer cancel()
-	roster, err := e.ownerRouting.roster(ctx)
-	if err == nil && len(roster.Members) == 1 && roster.Members[0] == roster.Self {
-		return false
+	var roster rulelease.Roster
+	var err error
+	// The roster and peer credentials cover only this evaluator's tenant.
+	// A different tenant has no rule state in this fleet.
+	if tenant == e.opts.Tenant {
+		roster, err = e.ownerRouting.roster(ctx)
+		if err == nil && len(roster.Members) == 1 && roster.Members[0] == roster.Self {
+			return false
+		}
 	}
 
 	alerts := req.URL.Path == AlertsPath
@@ -184,7 +190,7 @@ func (e *Evaluator) serveFleetRuntime(w http.ResponseWriter, req *http.Request) 
 		}
 	}
 	var groups []ruleGroupView
-	if err == nil {
+	if tenant == e.opts.Tenant && err == nil {
 		groups, err = e.fleetGroups(ctx, roster)
 	}
 	if err != nil {
