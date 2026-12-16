@@ -2,6 +2,7 @@ package v2daemon
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,7 +16,41 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sys/unix"
 )
+
+func TestPrometheusOwnerCloseReleasesRootWithDuplicateFD(t *testing.T) {
+	cfg := PrometheusConfig{Path: t.TempDir()}
+	owner, err := OpenPrometheusStore(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = owner.Close() })
+
+	// A child between fork and exec can still refer to the same open file
+	// description. Hold a duplicate to exercise that state without timing.
+	duplicate, err := unix.FcntlInt(owner.root.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(duplicate) })
+
+	if other, err := OpenPrometheusStore(t.Context(), cfg); !errors.Is(err, unix.EWOULDBLOCK) {
+		if other != nil {
+			_ = other.Close()
+		}
+		t.Fatalf("opening while the owner is active: got %v, want EWOULDBLOCK", err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := OpenPrometheusStore(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("opening after owner close with a duplicate descriptor: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+}
 
 func TestPrometheusStoreReplay(t *testing.T) {
 	ctx := context.Background()

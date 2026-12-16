@@ -205,10 +205,10 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			if p.journalLease != nil {
 				err = errors.Join(err, p.journalLease.Close())
 			}
-			err = errors.Join(err, p.reader.Close(), lock.Close())
 			if p.encoder.zstd != nil {
 				p.encoder.zstd.Close()
 			}
+			err = errors.Join(err, p.reader.Close(), v2root.Release(lock))
 		}
 	}()
 	for _, path := range []string{filepath.Join(cfg.Path, "restart.json"), filepath.Join(cfg.Path, v2root.NativeCatalogDir),
@@ -853,7 +853,7 @@ func (p *PrometheusStore) Close() error {
 		if p.journalLease != nil {
 			p.err = errors.Join(p.err, p.journalLease.Close())
 		}
-		p.err = errors.Join(p.err, p.reader.Close(), p.root.Close())
+		p.err = errors.Join(p.err, p.reader.Close(), v2root.Release(p.root))
 	})
 	return p.err
 }

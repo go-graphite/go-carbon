@@ -54,6 +54,13 @@ func lock(f *os.File) (*os.File, error) {
 	return f, nil
 }
 
+// Release unlocks and closes a root lock. A child between fork and exec can
+// still hold a reference to the open file description, even with close-on-exec
+// set, so closing the owner's descriptor alone may leave the lock held.
+func Release(f *os.File) error {
+	return errors.Join(syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
+}
+
 // AcquireForImport also excludes roots reserved for a writable store or a
 // committed native archive.
 func AcquireForImport(root string) (*os.File, error) {
