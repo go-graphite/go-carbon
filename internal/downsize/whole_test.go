@@ -23,6 +23,7 @@ import (
 	hashing "github.com/go-graphite/go-carbon/internal/downsize/buckyhash"
 	"github.com/go-graphite/go-carbon/internal/downsize/ringplan"
 	"github.com/go-graphite/go-carbon/internal/storecopy"
+	"github.com/go-graphite/go-carbon/receiver/tcp"
 )
 
 func replacementConfig(t *testing.T) (string, *carbon.Config) {
@@ -90,13 +91,8 @@ func TestMixedResizeUsesSameEngine(t *testing.T) {
 func replacementHandoff(t *testing.T, mixed bool) {
 	t.Setenv("RESIZE_TEST_CONTROL", "test-secret")
 	sourcePath, cfg := replacementConfig(t)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	cfg.Tcp.Enabled = true
-	cfg.Tcp.Listen = listener.Addr().String()
-	listener.Close()
+	cfg.Tcp.Listen = "127.0.0.1:0"
 	source := replacementStart(t, sourcePath, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -143,7 +139,7 @@ func replacementHandoff(t *testing.T, mixed bool) {
 	}
 	now := time.Now().Unix()
 	ret := store.Retention{Step: 1, Count: 3600}
-	_, err = source.MetricStore.CreateFromSnapshot(ctx, store.Snapshot{Metadata: store.Metadata{MetricConfig: store.MetricConfig{Name: name, AggregationMethod: store.Average, Retentions: []store.Retention{ret}}}, Archives: []store.Archive{{Retention: ret, Points: []store.Point{{Timestamp: now - 20, Value: 1}}}}})
+	_, err := source.MetricStore.CreateFromSnapshot(ctx, store.Snapshot{Metadata: store.Metadata{MetricConfig: store.MetricConfig{Name: name, AggregationMethod: store.Average, Retentions: []store.Retention{ret}}}, Archives: []store.Archive{{Retention: ret, Points: []store.Point{{Timestamp: now - 20, Value: 1}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +240,7 @@ func replacementHandoff(t *testing.T, mixed bool) {
 	}
 	// The real receiver appends this point after the baseline checkpoint. It must
 	// be recovered from the captured input log, whether or not persister ran.
-	conn, err := net.Dial("tcp", cfg.Tcp.Listen)
+	conn, err := net.Dial("tcp", source.Receivers[0].Receiver.(*tcp.TCP).Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

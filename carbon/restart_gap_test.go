@@ -375,12 +375,7 @@ func pendingCheckpointConfig(t *testing.T) (string, *Config) {
 	cfg.Udp.Enabled, cfg.Tcp.Enabled, cfg.Pickle.Enabled = false, false, false
 	cfg.Grpc.Enabled, cfg.Carbonlink.Enabled = false, false
 	cfg.Common.MetricInterval = &Duration{time.Hour}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Carbonserver.Enabled, cfg.Carbonserver.Listen = true, l.Addr().String()
-	l.Close()
+	cfg.Carbonserver.Enabled, cfg.Carbonserver.Listen = true, "127.0.0.1:0"
 	cfg.Carbonserver.TrieIndex, cfg.Carbonserver.ConcurrentIndex = true, true
 	cfg.Carbonserver.RealtimeIndex = 100
 	cfg.Carbonserver.ScanFrequency = &Duration{20 * time.Millisecond}
@@ -494,7 +489,7 @@ func testEarlyCheckpointOpenFallsBackOnCorruptIndex(t *testing.T, gated bool) {
 	if !strings.Contains(logs, "checkpoint_opened_early") || regexp.MustCompile(`checkpoint_opened_early"?: ?0[,}]`).MatchString(logs) {
 		t.Fatalf("checkpoint was not opened while storage opened:\n%s", logs)
 	}
-	url := fmt.Sprintf("http://%s/render/?target=existing.metric&target=cache.only&from=%d&until=%d&format=json", cfg.Carbonserver.Listen, stamp-1, stamp+3)
+	url := fmt.Sprintf("http://%s/render/?target=existing.metric&target=cache.only&from=%d&until=%d&format=json", next.Carbonserver.HTTPListener().Addr(), stamp-1, stamp+3)
 	want := map[string]float64{fmt.Sprintf("existing.metric/%d", stamp): 1, fmt.Sprintf("existing.metric/%d", stamp+1): 2, fmt.Sprintf("cache.only/%d", stamp+1): 3}
 	values, raw, err := renderValues(url)
 	if err != nil {

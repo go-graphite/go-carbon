@@ -155,6 +155,11 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 			next := New(filepath.Join(root, "go-carbon.conf"))
 			nextConfig := *cfg
 			nextConfig.Cache.MaxSize = handoffRecoveryCacheSize
+			// A shared-store restart closes reads before the successor starts.
+			nextConfig.Carbonserver.Listen = "127.0.0.1:0"
+			if !tc.handedOver {
+				nextConfig.Tcp = first.Config.Tcp
+			}
 			next.Config = &nextConfig
 			defer next.Stop()
 			nextStarted := make(chan error, 1)
@@ -325,11 +330,12 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 				t.Fatal("input handed over without support", logs)
 			}
 
+			readAddr := next.Carbonserver.HTTPListener().Addr().String()
 			deadline = time.Now().Add(20 * time.Second)
 			for c := range clients {
 				sent := last[c]
 				for {
-					got := readSeries(t, cfg.Carbonserver.Listen, fmt.Sprintf("client%d.metric", c), base-1, base+perClient)
+					got := readSeries(t, readAddr, fmt.Sprintf("client%d.metric", c), base-1, base+perClient)
 					// Every point up to the newest one stored is there, so
 					// nothing read before input closed or moved was lost.
 					newest, missing := -1, 0

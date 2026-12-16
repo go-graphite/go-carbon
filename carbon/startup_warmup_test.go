@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/carbonserver"
 	"github.com/go-graphite/go-carbon/persister"
+	"github.com/go-graphite/go-carbon/receiver/tcp"
 	"github.com/lomik/zapwriter"
 	"golang.org/x/sys/unix"
 )
@@ -38,18 +39,9 @@ func TestIndexWarmupOverlapsRestoreWithoutOpeningReceivers(t *testing.T) {
 	cfg.Grpc.Enabled = false
 	cfg.Carbonlink.Enabled = false
 	cfg.Tcp.Enabled = true
-	reserve := func() string {
-		t.Helper()
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer l.Close()
-		return l.Addr().String()
-	}
-	cfg.Tcp.Listen = reserve()
+	cfg.Tcp.Listen = "127.0.0.1:0"
 	cfg.Carbonserver.Enabled = true
-	cfg.Carbonserver.Listen = reserve()
+	cfg.Carbonserver.Listen = "127.0.0.1:0"
 	cfg.Carbonserver.TrieIndex = true
 	cfg.Carbonserver.ConcurrentIndex = true
 	cfg.Carbonserver.RealtimeIndex = 10
@@ -92,13 +84,10 @@ func TestIndexWarmupOverlapsRestoreWithoutOpeningReceivers(t *testing.T) {
 	if strings.Contains(zapwriter.TestString(), " restore finished ") {
 		t.Fatal("index warmup waited for dump loading to finish")
 	}
-	for _, addr := range []string{cfg.Tcp.Listen, cfg.Carbonserver.Listen} {
-		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			t.Errorf("listener %s opened before restore drained", addr)
-		}
+	if strings.Contains(zapwriter.TestString(), "starting carbonserver") {
+		t.Fatal("carbonserver started before restore drained")
 	}
+	restoreReleased := time.Now()
 	finishBlockingInputDump(t, writer, fmt.Sprintf("restore.one 1 %d\nrestore.two 2 %d\n", now, now))
 	select {
 	case err := <-done:
@@ -109,6 +98,16 @@ func TestIndexWarmupOverlapsRestoreWithoutOpeningReceivers(t *testing.T) {
 		t.Fatal("startup stalled")
 	}
 	defer app.Stop()
+	if app.restart.inputOpened.Before(restoreReleased) || app.restart.readsServing.Before(restoreReleased) {
+		t.Fatalf("listeners opened before restore drained: input %s, reads %s", app.restart.inputOpened, app.restart.readsServing)
+	}
+	for _, addr := range []net.Addr{app.Receivers[0].Receiver.(*tcp.TCP).Addr(), app.Carbonserver.HTTPListener().Addr()} {
+		conn, err := net.DialTimeout("tcp", addr.String(), time.Second)
+		if err != nil {
+			t.Fatalf("listener %s did not open after restore: %v", addr, err)
+		}
+		conn.Close()
+	}
 	for _, name := range []string{"one", "two"} {
 		if _, err := os.Stat(filepath.Join(root, "restore", name+".wsp")); err != nil {
 			t.Fatalf("live quota rejected restored file %s: %v", name, err)

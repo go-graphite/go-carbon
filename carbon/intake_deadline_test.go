@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/cache"
 	"github.com/go-graphite/go-carbon/internal/recovery"
+	"github.com/go-graphite/go-carbon/receiver/tcp"
 )
 
 // Opt-in scale gate: includes the real tail admission path, receiver startup,
@@ -43,12 +44,7 @@ func testTailIntakeWithinTenSeconds(t *testing.T, records, metrics, history, pad
 	if err := core.AttachPendingRecovery(bundle); err != nil {
 		t.Fatal(err)
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	app.Config.Tcp.Listen = l.Addr().String()
-	l.Close()
+	app.Config.Tcp.Listen = "127.0.0.1:0"
 	app.Config.Tcp.Enabled = true
 	app.Config.Udp.Enabled = false
 	app.Config.Pickle.Enabled = false
@@ -64,7 +60,7 @@ func testTailIntakeWithinTenSeconds(t *testing.T, records, metrics, history, pad
 			r.Stop()
 		}
 	}()
-	conn, err := net.DialTimeout("tcp", app.Config.Tcp.Listen, time.Second)
+	conn, err := net.DialTimeout("tcp", app.Receivers[0].Receiver.(*tcp.TCP).Addr().String(), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

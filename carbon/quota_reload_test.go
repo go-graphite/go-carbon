@@ -3,7 +3,6 @@ package carbon
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,12 +80,7 @@ func newQuotaReloadApp(t *testing.T, configure ...func(*Config)) (*App, func(str
 	cfg.Pprof.Enabled, cfg.Prometheus.Enabled = false, true
 	cfg.Common.MetricInterval = &Duration{time.Hour}
 	cfg.Carbonserver.Enabled = true
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Carbonserver.Listen = l.Addr().String()
-	l.Close()
+	cfg.Carbonserver.Listen = "127.0.0.1:0"
 	cfg.Carbonserver.TrieIndex = true
 	cfg.Carbonserver.ConcurrentIndex = true
 	cfg.Carbonserver.RealtimeIndex = 100
@@ -109,10 +103,10 @@ func newQuotaReloadApp(t *testing.T, configure ...func(*Config)) (*App, func(str
 	}
 	writeBatchingConfig(t, path, cfg)
 	app := New(path)
-	if err = app.ParseConfig(); err != nil {
+	if err := app.ParseConfig(); err != nil {
 		t.Fatal(err)
 	}
-	if err = app.Start(); err != nil {
+	if err := app.Start(); err != nil {
 		t.Fatal(err)
 	}
 	return app, quota

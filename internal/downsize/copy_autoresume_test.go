@@ -17,36 +17,58 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-// restartable serves a handler on a fixed port and can go away (connections
-// refused, in-flight requests cut) and come back, like a go-carbon restart.
+// restartable keeps the socket bound while closing its HTTP server and
+// cutting in-flight requests. The next server takes another copy of the socket.
 type restartable struct {
-	t       *testing.T
-	addr    string
-	handler http.Handler
-	mu      sync.Mutex
-	srv     *http.Server
-	down    atomic.Bool
+	t        *testing.T
+	listener *net.TCPListener
+	handler  http.Handler
+	mu       sync.Mutex
+	srv      *http.Server
+	down     atomic.Bool
 }
 
 func newRestartable(t *testing.T, handler http.Handler) *restartable {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &restartable{t: t, addr: ln.Addr().String(), handler: handler}
-	r.serve(ln)
-	t.Cleanup(r.stop)
+	r := &restartable{t: t, listener: ln, handler: handler}
+	t.Cleanup(func() {
+		r.stop()
+		_ = ln.Close()
+	})
+	if err := r.serve(); err != nil {
+		t.Fatal(err)
+	}
 	return r
 }
 
-func (r *restartable) url() string { return "http://" + r.addr }
+func (r *restartable) url() string { return "http://" + r.listener.Addr().String() }
 
-func (r *restartable) serve(ln net.Listener) {
+func duplicateTCPListener(ln *net.TCPListener) (net.Listener, error) {
+	file, err := ln.File()
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return net.FileListener(file)
+}
+
+func (r *restartable) serve() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	ln, err := duplicateTCPListener(r.listener)
+	if err != nil {
+		return err
+	}
 	r.srv = &http.Server{Handler: r.handler, ReadHeaderTimeout: 5 * time.Second}
-	go func(srv *http.Server) { _ = srv.Serve(ln) }(r.srv)
+	go func(srv *http.Server) {
+		defer ln.Close()
+		_ = srv.Serve(ln)
+	}(r.srv)
+	return nil
 }
 
 func (r *restartable) stop() {
@@ -58,25 +80,16 @@ func (r *restartable) stop() {
 	}
 }
 
-// restart takes the server away for down, then rebinds the same port.
 func (r *restartable) restart(down time.Duration, stopped chan<- struct{}) {
 	r.down.Store(true)
 	r.stop()
 	close(stopped)
 	time.Sleep(down)
-	for i := 0; ; i++ {
-		ln, err := net.Listen("tcp", r.addr)
-		if err == nil {
-			r.serve(ln)
-			r.down.Store(false)
-			return
-		}
-		if i > 100 {
-			r.t.Errorf("rebind %s: %v", r.addr, err)
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if err := r.serve(); err != nil {
+		r.t.Errorf("restart %s: %v", r.listener.Addr(), err)
+		return
 	}
+	r.down.Store(false)
 }
 
 type restartFixture struct {
@@ -174,9 +187,9 @@ func newRestartFixture(t *testing.T, catalogs ...[]string) (*restartFixture, []s
 	return f, froms, dst
 }
 
-// One command, two donors: the target goes away mid-batch (in-flight pull cut,
-// connections refused for longer than --stall-timeout), then a donor goes away
-// (the target answers 500 "connection refused"). The copy waits, re-pulls and
+// One command, two donors: the target goes away mid-batch (in-flight pull
+// cut and HTTP unavailable for longer than --stall-timeout), then a donor goes
+// away (the target answers 500 "connection refused"). The copy waits, re-pulls and
 // finishes with every name copied, no failure and no abort; a rerun resumes.
 // Network and journal scheduling must not consume the synthetic stall budget.
 func TestPlanFreeCopyRidesThroughSourceAndTargetRestarts(t *testing.T) {

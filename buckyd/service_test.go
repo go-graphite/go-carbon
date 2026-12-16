@@ -319,9 +319,7 @@ func TestLifecycleBindsSynchronouslyAndMutationCallbackRuns(t *testing.T) {
 	if err := s.Start(); err == nil {
 		t.Fatal("Start succeeded on occupied port")
 	}
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
+	s.config.Bind = "127.0.0.1:0"
 	if err := s.Start(); err != nil {
 		t.Fatal(err)
 	}

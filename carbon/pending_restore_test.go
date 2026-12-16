@@ -19,6 +19,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/handoff"
 	"github.com/go-graphite/go-carbon/internal/recovery"
 	"github.com/go-graphite/go-carbon/points"
+	"github.com/go-graphite/go-carbon/receiver/tcp"
 	"github.com/lomik/zapwriter"
 )
 
@@ -65,16 +66,8 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 	cfg.Grpc.Enabled = false
 	cfg.Carbonlink.Enabled = false
 	cfg.Common.MetricInterval = &Duration{time.Hour}
-	reserve := func() string {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer l.Close()
-		return l.Addr().String()
-	}
 	cfg.Carbonserver.Enabled = true
-	cfg.Carbonserver.Listen = reserve()
+	cfg.Carbonserver.Listen = "127.0.0.1:0"
 	cfg.Carbonserver.TrieIndex = true
 	cfg.Carbonserver.ConcurrentIndex = true
 	cfg.Carbonserver.RealtimeIndex = 100
@@ -168,7 +161,7 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 	next := New(config)
 	next.Config = cfg
 	cfg.Tcp.Enabled = true
-	cfg.Tcp.Listen = reserve()
+	cfg.Tcp.Listen = "127.0.0.1:0"
 	cfg.Dump.RestorePerSecond = 0
 	done := make(chan error, 1)
 	go func() { done <- next.Start() }()
@@ -194,9 +187,11 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 		signalRecovery()
 		return 0, true
 	})
+	readAddr := next.Carbonserver.HTTPListener().Addr().String()
 	client := &http.Client{Timeout: time.Second}
+	defer client.CloseIdleConnections()
 	read := func() (map[string]float64, []byte, error) {
-		url := fmt.Sprintf("http://%s/render/?target=existing.metric&target=cache.only&target=wal.only&target=live.only&from=%d&until=%d&format=json", cfg.Carbonserver.Listen, stamp-1, stamp+3)
+		url := fmt.Sprintf("http://%s/render/?target=existing.metric&target=cache.only&target=wal.only&target=live.only&from=%d&until=%d&format=json", readAddr, stamp-1, stamp+3)
 		resp, err := client.Get(url)
 		if err != nil {
 			return nil, nil, err
@@ -289,7 +284,7 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 		t.Fatal("recovery finished before input could overlap it")
 	}
 	check(map[string]float64{fmt.Sprintf("existing.metric/%d", stamp+2): 9})
-	c, err := net.DialTimeout("tcp", cfg.Tcp.Listen, time.Second)
+	c, err := net.DialTimeout("tcp", next.Receivers[0].Receiver.(*tcp.TCP).Addr().String(), time.Second)
 	if err != nil {
 		t.Fatal("input did not open with pending reads", err)
 	}
