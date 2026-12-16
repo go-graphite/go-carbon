@@ -192,15 +192,15 @@ func (s *FloatProbeScratch) findRow(part *sealedPart, key labels.Labels) (int, b
 		}
 		switch q := part.index.(type) {
 		case *floatQueryIndex:
-			names := q.layouts[q.rowIDs[row]]
+			names := q.layoutAt(q.rowIDs[row])
 			offset := int(q.offsets[row] / 2)
 			return compareProbeLabels(s.parsed, len(names), func(i int) (string, string) {
-				return q.symbols[names[i]], q.valueAt(offset + i)
+				return q.symbolAt(names[i]), q.valueAt(offset + i)
 			})
 		case *queryIndex:
 			pairs := q.labelPairs(row)
 			return compareProbeLabels(s.parsed, len(pairs)/2, func(i int) (string, string) {
-				return q.symbols[pairs[2*i]], q.symbols[pairs[2*i+1]]
+				return q.symbolAt(pairs[2*i]), q.symbolAt(pairs[2*i+1])
 			})
 		case *mappedIndex:
 			tuple := q.tuple(row)

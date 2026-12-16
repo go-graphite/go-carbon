@@ -77,6 +77,7 @@ func (l *lazyFloatPart) open(ctx context.Context, d partDescriptor) (*sealedPart
 		if err != nil {
 			return nil, err
 		}
+		part.mapFloatIndex()
 		l.opened = &part
 		return l.opened, nil
 	}
@@ -88,6 +89,7 @@ func (l *lazyFloatPart) open(ctx context.Context, d partDescriptor) (*sealedPart
 	if err := part.verifyDataFrames(ctx); err != nil {
 		return nil, errors.Join(err, f.Close())
 	}
+	part.mapFloatIndex()
 	l.opened = &part
 	return l.opened, nil
 }

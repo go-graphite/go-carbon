@@ -32,6 +32,26 @@ type ownerChunkBounds struct {
 type ownerMembershipIndex struct {
 	short  []byte // Uncut scalar sample count, with a flag if this row also has scalar late arrivals.
 	chunks map[int][]ownerChunkBounds
+
+	chunkRows []ownerChunkRow
+	bounds    []ownerChunkBounds
+}
+
+func (m *ownerMembershipIndex) chunkBounds(row int) []ownerChunkBounds {
+	if m.chunkRows == nil {
+		return m.chunks[row]
+	}
+	i := sort.Search(len(m.chunkRows), func(i int) bool {
+		return int(m.chunkRows[i].row) >= row
+	})
+	if i == len(m.chunkRows) || int(m.chunkRows[i].row) != row {
+		return nil
+	}
+	var start uint32
+	if i != 0 {
+		start = m.chunkRows[i-1].boundsEnd
+	}
+	return m.bounds[start:m.chunkRows[i].boundsEnd]
 }
 
 func ownerShortRow(count int, row run) byte {

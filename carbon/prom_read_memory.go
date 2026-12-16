@@ -89,7 +89,7 @@ func (app *App) reportPromReadMemoryBudget(limit int64, logger *zap.Logger) {
 		)
 	}
 	if cfg.Prometheus.Enabled && app.PromRegisterer != nil {
-		m := &promReadMemoryMetrics{cacheBytes: total, limitBytes: limit}
+		m := &promReadMemoryMetrics{cacheBytes: total, limitBytes: limit, writable: cfg.PrometheusWritable()}
 		if err := app.PromRegisterer.Register(m); err != nil {
 			logger.Error("register Prometheus read memory budget metrics", zap.Error(err))
 			return
@@ -101,6 +101,8 @@ func (app *App) reportPromReadMemoryBudget(limit int64, logger *zap.Logger) {
 var (
 	promReadCacheBudgetDesc = prometheus.NewDesc("prom_read_cache_budget_bytes",
 		"Combined heap cache budget for active Prometheus readers at startup in bytes.", nil, nil)
+	promReadSealedIndexDesc = prometheus.NewDesc("prom_read_sealed_index_mapped_bytes",
+		"Page-rounded anonymous memory used by writable Prometheus sealed indexes in bytes.", nil, nil)
 	promReadMemoryLimitDesc = prometheus.NewDesc("prom_read_go_memory_limit_bytes",
 		"Effective Go soft memory limit at Prometheus reader startup in bytes.", nil, nil)
 )
@@ -108,14 +110,21 @@ var (
 type promReadMemoryMetrics struct {
 	cacheBytes uint64
 	limitBytes int64
+	writable   bool
 }
 
-func (*promReadMemoryMetrics) Describe(ch chan<- *prometheus.Desc) {
+func (m *promReadMemoryMetrics) Describe(ch chan<- *prometheus.Desc) {
 	ch <- promReadCacheBudgetDesc
 	ch <- promReadMemoryLimitDesc
+	if m.writable {
+		ch <- promReadSealedIndexDesc
+	}
 }
 
 func (m *promReadMemoryMetrics) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(promReadCacheBudgetDesc, prometheus.GaugeValue, float64(m.cacheBytes))
 	ch <- prometheus.MustNewConstMetric(promReadMemoryLimitDesc, prometheus.GaugeValue, float64(m.limitBytes))
+	if m.writable {
+		ch <- prometheus.MustNewConstMetric(promReadSealedIndexDesc, prometheus.GaugeValue, float64(prompart.MappedFloatIndexBytes()))
+	}
 }

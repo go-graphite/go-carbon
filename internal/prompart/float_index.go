@@ -17,6 +17,9 @@ type floatQueryIndex struct {
 	rowIDs  []uint16
 	values  []byte
 	width   int
+
+	layoutEnds  []uint32
+	layoutNames []uint32
 }
 
 func compactFloatIndex(index *queryIndex) partQueryIndex {
@@ -80,27 +83,49 @@ func (q *floatQueryIndex) valueAt(index int) string {
 	if q.width == 3 {
 		id |= uint32(q.values[pos+2]) << 16
 	}
-	return q.symbols[id]
+	return q.symbolAt(id)
 }
 
 func (q *floatQueryIndex) labelsAt(row int, builder *labels.ScratchBuilder) labels.Labels {
+	if q.mappedSymbols() {
+		return handoffLabels(builder, func(builder *labels.ScratchBuilder) {
+			q.addLabels(row, builder)
+		})
+	}
 	q.buildLabels(row, builder)
 	return builder.Labels()
 }
 
 func (q *floatQueryIndex) buildLabels(row int, builder *labels.ScratchBuilder) {
 	builder.Reset()
-	names := q.layouts[q.rowIDs[row]]
+	q.addLabels(row, builder)
+}
+
+func (q *floatQueryIndex) layoutCount() int { return len(q.layouts) + len(q.layoutEnds) }
+
+func (q *floatQueryIndex) layoutAt(id uint16) []uint32 {
+	if q.layoutEnds == nil {
+		return q.layouts[id]
+	}
+	var start uint32
+	if id != 0 {
+		start = q.layoutEnds[id-1]
+	}
+	return q.layoutNames[start:q.layoutEnds[id]]
+}
+
+func (q *floatQueryIndex) addLabels(row int, builder *labels.ScratchBuilder) {
+	names := q.layoutAt(q.rowIDs[row])
 	offset := int(q.offsets[row] / 2)
 	for i, name := range names {
-		builder.Add(q.symbols[name], q.valueAt(offset+i))
+		builder.Add(q.symbolAt(name), q.valueAt(offset+i))
 	}
 }
 
 func (q *floatQueryIndex) labelValue(row int, name string) (string, bool) {
-	names := q.layouts[q.rowIDs[row]]
-	i := sort.Search(len(names), func(i int) bool { return q.symbols[names[i]] >= name })
-	if i < len(names) && q.symbols[names[i]] == name {
+	names := q.layoutAt(q.rowIDs[row])
+	i := sort.Search(len(names), func(i int) bool { return q.symbolAt(names[i]) >= name })
+	if i < len(names) && q.symbolAt(names[i]) == name {
 		return q.valueAt(int(q.offsets[row]/2) + i), true
 	}
 	return "", false
@@ -119,11 +144,11 @@ func (q *floatQueryIndex) matches(row int, matchers []*labels.Matcher) bool {
 func (q *floatQueryIndex) collectLabels(row int, name string, values map[string]struct{}) {
 	if name != "" {
 		if value, ok := q.labelValue(row, name); ok {
-			values[value] = struct{}{}
+			q.collectSymbol(value, values)
 		}
 		return
 	}
-	for _, id := range q.layouts[q.rowIDs[row]] {
-		values[q.symbols[id]] = struct{}{}
+	for _, id := range q.layoutAt(q.rowIDs[row]) {
+		q.collectSymbol(q.symbolAt(id), values)
 	}
 }
