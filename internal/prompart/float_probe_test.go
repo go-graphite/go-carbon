@@ -66,7 +66,7 @@ func TestFloatProbeMatchesPointSelect(t *testing.T) {
 			times := []int64{9, 10, 20, 30, 32, 40, 50, 60, 65, 70, 71}
 			var scratch FloatProbeScratch
 			for _, name := range []string{name, superset, name} {
-				hits, err := r.ProbeFloatSamples(t.Context(), tenant, name, times, &scratch)
+				hits, err := r.ProbeFloatSamples(t.Context(), tenant, name, times, false, &scratch)
 				if err != nil {
 					t.Fatal(err)
 				}
