@@ -59,9 +59,13 @@ func mergeFloatHeadRows(tenant string, parts []*sealedPart, batch []prom.WriteSe
 		return *parts[0], true
 	}
 	var rowCount int
+	var labelCount uint64
+	counted := true
 	var hasTyped bool
 	for _, part := range parts {
 		rowCount += len(part.keys)
+		labelCount += part.headLabelCount
+		counted = counted && (part.headLabelCount != 0 || len(part.keys) == 0)
 		hasTyped = hasTyped || part.liveTyped != nil
 	}
 	out := sealedPart{
@@ -146,6 +150,9 @@ func mergeFloatHeadRows(tenant string, parts []*sealedPart, batch []prom.WriteSe
 			// groups by encoded name. Check aliases only for joined rows.
 			nameLabels = nameLabels[:0]
 			key.Range(func(l labels.Label) { nameLabels = append(nameLabels, prom.Label{Name: l.Name, Value: l.Value}) })
+			if counted {
+				labelCount -= uint64(len(nameLabels))
+			}
 			encoded = prom.AppendName(encoded[:0], tenant, nameLabels)
 			if joined == nil {
 				joined = make(map[string]int)
@@ -187,6 +194,9 @@ func mergeFloatHeadRows(tenant string, parts []*sealedPart, batch []prom.WriteSe
 				return sealedPart{}, false
 			}
 		}
+	}
+	if counted {
+		out.headLabelCount = labelCount
 	}
 	return out, true
 }
