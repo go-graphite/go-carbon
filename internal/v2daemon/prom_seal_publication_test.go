@@ -12,7 +12,10 @@ import (
 // directory must not remove the staging directory of the seal in progress.
 func TestPrometheusS3CheckpointLeavesActiveSealStaging(t *testing.T) {
 	objects, cfg := checkpointStoreTest(t)
-	cfg.SealInterval, cfg.SealMaxRows = 10*time.Second, 1
+	// The checkpoint file appears before the owner records its seal as
+	// finished. A write in that window waits for the next write or tick, so
+	// a short tick starts each seal promptly.
+	cfg.SealInterval, cfg.SealMaxRows = 10*time.Millisecond, 1
 	p := openJournalTestStore(t, cfg)
 	// Drive the publisher directly at a fixed point in the seal lifecycle.
 	p.blockPublication.stop()
