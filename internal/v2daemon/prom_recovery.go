@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
@@ -32,6 +35,58 @@ func promRecoveryFiles(dir, prefix string, isDir bool) ([]promRecoveryFile, erro
 	return files, err
 }
 
+const promRecoveryLanes = 4
+
+type promRecoveryView struct {
+	file       promRecoveryFile
+	first      uint64
+	seal       prompart.FloatSeal
+	checkpoint []byte
+	compressed bool
+	err        error
+}
+
+// Read independent generations in bounded batches. Apply their effects in
+// frontier order, and release every view that the caller did not adopt.
+func recoverPromViews(files []promRecoveryFile, lanes int, open func(*promRecoveryView), apply func(*promRecoveryView) error) (int, error) {
+	var views [promRecoveryLanes]promRecoveryView
+	var completed int
+	first := uint64(1)
+	for batch := range slices.Chunk(files, lanes) {
+		var group sync.WaitGroup
+		for i, file := range batch {
+			view := &views[i]
+			*view = promRecoveryView{file: file, first: first}
+			first = file.sequence + 1
+			if i == len(batch)-1 {
+				open(view)
+			} else {
+				group.Go(func() { open(view) })
+			}
+		}
+		group.Wait()
+
+		for i := range batch {
+			view := &views[i]
+			err := view.err
+			if err == nil {
+				err = apply(view)
+			}
+			if err != nil {
+				for j := i; j < len(batch); j++ {
+					err = errors.Join(err, views[j].seal.Close())
+				}
+				return completed, err
+			}
+			// Ownership transferred to apply. Drop checkpoint buffers before
+			// starting another batch.
+			*view = promRecoveryView{}
+			completed++
+		}
+	}
+	return completed, nil
+}
+
 func (p *PrometheusStore) recover(ctx context.Context) error {
 	logger := zapwriter.Logger("prometheus")
 	start := time.Now()
@@ -43,9 +98,11 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	archivesStart := time.Now()
 	if err := p.recoverArchives(ctx, generations); err != nil {
 		return err
 	}
+	archivesOpen := time.Since(archivesStart)
 	if err := p.verifyArchivedPublications(ctx); err != nil {
 		return err
 	}
@@ -132,7 +189,8 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 		logger.Info("recovered Prometheus owner",
 			zap.Uint64("sealed_frontier", frontier), zap.Uint64("sequence", p.sequence),
 			zap.Int("checkpoint_groups", covered), zap.Int("replayed_groups", len(journal)-covered),
-			zap.Duration("directory_scan", scanTime), zap.Duration("checkpoint_load", checkpointTime),
+			zap.Duration("directory_scan", scanTime), zap.Duration("archives_open", archivesOpen),
+			zap.Duration("checkpoint_load", checkpointTime),
 			zap.Duration("sealed_publish", openTime), zap.Duration("journal_replay", time.Since(replayStart)))
 	}
 	return err
@@ -142,7 +200,6 @@ func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, jour
 	var covered int
 	var auxiliary promCheckpointAuxReplay
 	defer auxiliary.close()
-	var first uint64 = 1
 	seals := make([]prompart.FloatSeal, 0, len(generations))
 	defer func() {
 		if err != nil {
@@ -151,26 +208,38 @@ func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, jour
 			}
 		}
 	}()
-	for i, file := range generations {
+	lanes := promRecoveryLanes
+	if p.journalLease != nil || p.blockPublication != nil {
+		// Keep the lease check and remote publication verification ordered.
+		lanes = 1
+	}
+	valid, err := recoverPromViews(generations, lanes, func(view *promRecoveryView) {
 		if p.journalLease != nil {
-			if err := p.journalLease.Check(ctx); err != nil {
-				return 0, i, nil, err
+			if view.err = p.journalLease.Check(ctx); view.err != nil {
+				return
 			}
 		}
-		if err := ctx.Err(); err != nil {
-			return 0, i, nil, err
+		if view.err = ctx.Err(); view.err != nil {
+			return
 		}
-		view, err := p.openRecoverySeal(ctx, file, first, true)
-		if err != nil {
-			return 0, i, nil, err
+		view.seal, view.err = p.openRecoverySeal(ctx, view.file, view.first, true)
+		if view.err != nil {
+			return
 		}
-		seals = append(seals, view)
-		groups, err := p.restoreCheckpoint(ctx, view, first, file.sequence, journal[covered:], &auxiliary)
+		view.checkpoint, view.compressed, view.err = readPromCheckpoint(
+			filepath.Join(p.checkpointDir(view.file.sequence), promCheckpointName))
+	}, func(view *promRecoveryView) error {
+		groups, err := p.applyCheckpoint(ctx, view.seal, view.first, view.file.sequence,
+			journal[covered:], &auxiliary, view.checkpoint, view.compressed)
 		if err != nil {
-			return 0, i, nil, err
+			return err
 		}
 		covered += groups
-		first = file.sequence + 1
+		seals = append(seals, view.seal)
+		return nil
+	})
+	if err != nil {
+		return 0, valid, nil, err
 	}
 	return covered, len(seals), seals, nil
 }
