@@ -173,6 +173,79 @@ func TestPrometheusCheckpointCrashBoundaries(t *testing.T) {
 	}
 }
 
+func TestPrometheusRecoveryWarmCrash(t *testing.T) {
+	const stageEnv = "GO_CARBON_TEST_RECOVERY_WARM_STAGE"
+	const rootEnv = "GO_CARBON_TEST_RECOVERY_WARM_ROOT"
+	if stage := os.Getenv(stageEnv); stage != "" {
+		cfg := checkpointTestConfig(os.Getenv(rootEnv))
+		cfg.checkpointStage = func(at string) {
+			if at == stage {
+				if err := syscall.Kill(os.Getpid(), syscall.SIGKILL); err != nil {
+					panic(err)
+				}
+			}
+		}
+		store, err := OpenPrometheusStore(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.Close()
+		t.Fatal("configured warm-up stage was not reached")
+	}
+
+	for _, stage := range []string{"before-warm", "after-warm"} {
+		t.Run(stage, func(t *testing.T) {
+			cfg := checkpointTestConfig(t.TempDir())
+			for _, timestamp := range []int64{1000, 2000, 3000} {
+				store, err := OpenPrometheusStore(t.Context(), cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				appendCheckpointTestWrite(t, store, timestamp)
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkpoints := filepath.Join(cfg.Path, "prometheus", "checkpoints")
+			read := func() map[string][]byte {
+				t.Helper()
+				bodies := make(map[string][]byte)
+				err := filepath.WalkDir(checkpoints, func(path string, entry os.DirEntry, err error) error {
+					if err != nil || entry.IsDir() {
+						return err
+					}
+					raw, err := os.ReadFile(path)
+					if err == nil {
+						bodies[path] = raw
+					}
+					return err
+				})
+				if err != nil || len(bodies) != 4 {
+					t.Fatalf("expected three compact checkpoints and a retirement marker: %v, %v", len(bodies), err)
+				}
+				return bodies
+			}
+			before := read()
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPrometheusRecoveryWarmCrash$")
+			cmd.Env = append(os.Environ(), stageEnv+"="+stage, rootEnv+"="+cfg.Path)
+			out, err := cmd.CombinedOutput()
+			var exited *exec.ExitError
+			if !errors.As(err, &exited) || exited.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				t.Fatalf("child did not reach %s: %v\n%s", stage, err, out)
+			}
+			if !reflect.DeepEqual(before, read()) {
+				t.Fatal("warm-up modified canonical checkpoints")
+			}
+			store, err := OpenPrometheusStore(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			verifyCheckpointTestWrites(t, store, 1000, 2000, 3000)
+		})
+	}
+}
+
 func TestPrometheusCheckpointFreshRestoreAndCorruptSuffix(t *testing.T) {
 	cfg := checkpointTestConfig(t.TempDir())
 	open := func() *PrometheusStore {

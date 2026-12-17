@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"math"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"testing"
+	"testing/synctest"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
@@ -68,4 +71,35 @@ func TestPrometheusRecoveryFirstAnswerAcrossArchivesAndSeals(t *testing.T) {
 	testrequire.Equal(t, uint64(seals), p.sealed)
 	testrequire.Equal(t, before, answer(p))
 	closeArchiveTest(t, p)
+}
+
+func TestPromRecoveryPoolBoundsAndDispatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := newPromRecoveryPool()
+		defer pool.close()
+		const jobs = 12
+		release := make(chan struct{})
+		admitted := make(chan int, jobs)
+		done := make(chan struct{})
+		go func() {
+			pool.run(jobs, func(i int) {
+				admitted <- i
+				<-release
+			})
+			close(done)
+		}()
+		synctest.Wait()
+		started := make([]int, len(admitted))
+		for i := range started {
+			started[i] = <-admitted
+		}
+		close(release)
+		<-done
+		slices.Sort(started)
+		want := min(promRecoveryLanes, runtime.GOMAXPROCS(0))
+		testrequire.Len(t, started, want)
+		for i, actual := range started {
+			testrequire.Equal(t, i, actual)
+		}
+	})
 }

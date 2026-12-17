@@ -47,7 +47,7 @@ type promArchive struct {
 	format   bool
 }
 
-func (p *PrometheusStore) recoverArchives(ctx context.Context, generations []promRecoveryFile) error {
+func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecoveryPool, generations []promRecoveryFile) error {
 	files, err := promRecoveryFiles(p.archive.dir, "archive", true)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -66,7 +66,7 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, generations []pro
 		}
 		next++
 	}
-	_, err = recoverPromViews(files, promRecoveryLanes, func(view *promRecoveryView) {
+	_, err = pool.recoverViews(files, pool.lanes, func(view *promRecoveryView) {
 		view.seal, view.err = prompart.OpenFloatArchive(ctx, view.file.path, p.id, view.first, view.file.sequence, p.indexed)
 		if view.err != nil {
 			view.err = fmt.Errorf("recover Prometheus archive %d: %w", view.file.sequence, view.err)

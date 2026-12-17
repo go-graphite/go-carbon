@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -46,25 +47,66 @@ type promRecoveryView struct {
 	err        error
 }
 
-// Read independent generations in bounded batches. Apply their effects in
+// A recovery uses one pool for archive and checkpoint opens and for warming
+// compact checkpoints. Only the recovery goroutine submits work.
+type promRecoveryPool struct {
+	lanes int
+	jobs  chan func()
+	group sync.WaitGroup
+}
+
+func newPromRecoveryPool() *promRecoveryPool {
+	pool := &promRecoveryPool{lanes: min(promRecoveryLanes, runtime.GOMAXPROCS(0))}
+	if pool.lanes > 1 {
+		pool.jobs = make(chan func())
+		for range pool.lanes {
+			pool.group.Go(func() {
+				for work := range pool.jobs {
+					work()
+				}
+			})
+		}
+	}
+	return pool
+}
+
+func (pool *promRecoveryPool) close() {
+	if pool.jobs != nil {
+		close(pool.jobs)
+		pool.group.Wait()
+	}
+}
+
+func (pool *promRecoveryPool) run(count int, work func(int)) {
+	if pool.jobs == nil || count == 1 {
+		for i := range count {
+			work(i)
+		}
+		return
+	}
+	var batch sync.WaitGroup
+	batch.Add(count)
+	for i := range count {
+		pool.jobs <- func() {
+			defer batch.Done()
+			work(i)
+		}
+	}
+	batch.Wait()
+}
+
+// Open independent generations in bounded batches. Apply their effects in
 // frontier order, and release every view that the caller did not adopt.
-func recoverPromViews(files []promRecoveryFile, lanes int, open func(*promRecoveryView), apply func(*promRecoveryView) error) (int, error) {
+func (pool *promRecoveryPool) recoverViews(files []promRecoveryFile, lanes int, open func(*promRecoveryView), apply func(*promRecoveryView) error) (int, error) {
 	var views [promRecoveryLanes]promRecoveryView
 	var completed int
 	first := uint64(1)
 	for batch := range slices.Chunk(files, lanes) {
-		var group sync.WaitGroup
 		for i, file := range batch {
-			view := &views[i]
-			*view = promRecoveryView{file: file, first: first}
+			views[i] = promRecoveryView{file: file, first: first}
 			first = file.sequence + 1
-			if i == len(batch)-1 {
-				open(view)
-			} else {
-				group.Go(func() { open(view) })
-			}
 		}
-		group.Wait()
+		pool.run(len(batch), func(i int) { open(&views[i]) })
 
 		for i := range batch {
 			view := &views[i]
@@ -90,6 +132,8 @@ func recoverPromViews(files []promRecoveryFile, lanes int, open func(*promRecove
 func (p *PrometheusStore) recover(ctx context.Context) error {
 	logger := zapwriter.Logger("prometheus")
 	start := time.Now()
+	pool := newPromRecoveryPool()
+	defer pool.close()
 	journal, err := promRecoveryFiles(p.journal, "request", false)
 	if err != nil {
 		return err
@@ -99,7 +143,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 		return err
 	}
 	archivesStart := time.Now()
-	if err := p.recoverArchives(ctx, generations); err != nil {
+	if err := p.recoverArchives(ctx, pool, generations); err != nil {
 		return err
 	}
 	archivesOpen := time.Since(archivesStart)
@@ -123,7 +167,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 
 	scanTime := time.Since(start)
 	checkpointStart := time.Now()
-	covered, valid, seals, checkpointErr := p.openCheckpoints(ctx, generations, journal)
+	covered, valid, seals, checkpointErr := p.openCheckpoints(ctx, pool, generations, journal)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -143,7 +187,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 		if retirementIndex == 0 {
 			valid = 0
 		}
-		covered, _, seals, err = p.openCheckpoints(ctx, generations[:valid], journal)
+		covered, _, seals, err = p.openCheckpoints(ctx, pool, generations[:valid], journal)
 		if err != nil {
 			return err
 		}
@@ -192,11 +236,32 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 			zap.Duration("directory_scan", scanTime), zap.Duration("archives_open", archivesOpen),
 			zap.Duration("checkpoint_load", checkpointTime),
 			zap.Duration("sealed_publish", openTime), zap.Duration("journal_replay", time.Since(replayStart)))
+		if p.compactLocalCheckpoints() {
+			if p.checkpointStage != nil {
+				p.checkpointStage("before-warm")
+			}
+			started := time.Now()
+			parts, warmErr := p.reader.WarmRecentFloatSeals(ctx, pool.run)
+			if p.checkpointStage != nil {
+				p.checkpointStage("after-warm")
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if parts != 0 {
+				fields := []zap.Field{zap.Int("parts", parts), zap.Duration("elapsed", time.Since(started))}
+				if warmErr != nil {
+					logger.Warn("warm recovered Prometheus seals", append(fields, zap.Error(warmErr))...)
+				} else {
+					logger.Info("warmed recovered Prometheus seals", fields...)
+				}
+			}
+		}
 	}
 	return err
 }
 
-func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, journal []promRecoveryFile) (_ int, _ int, _ []prompart.FloatSeal, err error) {
+func (p *PrometheusStore) openCheckpoints(ctx context.Context, pool *promRecoveryPool, generations, journal []promRecoveryFile) (_ int, _ int, _ []prompart.FloatSeal, err error) {
 	var covered int
 	var auxiliary promCheckpointAuxReplay
 	defer auxiliary.close()
@@ -208,12 +273,12 @@ func (p *PrometheusStore) openCheckpoints(ctx context.Context, generations, jour
 			}
 		}
 	}()
-	lanes := promRecoveryLanes
+	lanes := pool.lanes
 	if p.journalLease != nil || p.blockPublication != nil {
 		// Keep the lease check and remote publication verification ordered.
 		lanes = 1
 	}
-	valid, err := recoverPromViews(generations, lanes, func(view *promRecoveryView) {
+	valid, err := pool.recoverViews(generations, lanes, func(view *promRecoveryView) {
 		if p.journalLease != nil {
 			if view.err = p.journalLease.Check(ctx); view.err != nil {
 				return
