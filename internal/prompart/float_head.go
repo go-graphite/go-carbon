@@ -145,7 +145,7 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			return builder.Labels(), len(ls), nil
 		}
 		var labelCount uint64
-		counted := true
+		counted, compacted := true, false
 		for name, run := range byName {
 			ls, data, n := run.key.Labels, run.data, run.key.LenHint()
 			if ls.IsEmpty() {
@@ -169,7 +169,9 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 				}
 			}
 			if overlaps {
-				data = compactIntakePoints(data)
+				unique := compactIntakePoints(data)
+				compacted = compacted || len(unique) != len(data)
+				data = unique
 			}
 			labelCount += uint64(n)
 			counted = counted && n != 0
@@ -181,6 +183,7 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 			}
 		}
 		if scalar {
+			part.headReduced = compacted
 			if counted {
 				part.headLabelCount = labelCount
 			}
@@ -207,6 +210,7 @@ func prepareFloatHead(batches map[string][]prom.WriteSeries, overlaps bool) (Flo
 		}
 		slices.SortFunc(rows, func(a, b floatRow) int { return labels.Compare(a.key, b.key) })
 		part = newFloatHeadPart(len(rows))
+		part.headReduced = compacted
 		if counted {
 			part.headLabelCount = labelCount
 		}

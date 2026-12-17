@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"fmt"
 	"io/fs"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
@@ -160,6 +162,46 @@ func TestPublishedFloatSealHeadKeepsEncodedIdentity(t *testing.T) {
 		require.NoError(t, err)
 		parts = append(parts, &head.blocks[0].part)
 	}
-	_, ok := mergeFloatHeadRows(tenant, parts, []prom.WriteSeries{canonical, alias}, false)
+	for _, overlaps := range []bool{false, true} {
+		_, ok := mergeFloatHeadRows(tenant, parts, []prom.WriteSeries{canonical, alias}, overlaps)
+		require.False(t, ok)
+	}
+}
+
+func TestArchiveSealReusesRepeatedScalarRows(t *testing.T) {
+	const tenant = "tenant"
+	const name = "tenant.metric.label:%2F"
+	batches := [][]points.Point{
+		{{Timestamp: 4, Value: 1}, {Timestamp: 7, Value: 5}},
+		{{Timestamp: 2, Value: 6}, {Timestamp: 4, Value: math.NaN()}, {Timestamp: 7, Value: -1}},
+		{{Timestamp: 3, Value: 8}, {Timestamp: 4, Value: 2}, {Timestamp: 7, Value: 9}},
+	}
+	var pending []prom.WriteSeries
+	var parts []*sealedPart
+	for _, data := range batches {
+		series := prom.WriteSeries{Name: name, Data: data, Late: prom.NewLateSamples([]int64{4, 7})}
+		pending = append(pending, series)
+		head, _, err := PrepareArchiveFloatHead(map[string][]prom.WriteSeries{tenant: {series}})
+		require.NoError(t, err)
+		parts = append(parts, &head.blocks[0].part)
+	}
+
+	merged, ok := mergeFloatHeadRows(tenant, parts, pending, true)
+	require.True(t, ok)
+	expected, _, err := PrepareArchiveFloatHead(map[string][]prom.WriteSeries{tenant: pending})
+	require.NoError(t, err)
+	want := expected.blocks[0].part
+	require.Equal(t, want.live, merged.live)
+	require.Equal(t, want.runs, merged.runs)
+	require.Equal(t, want.late, merged.late)
+	require.Equal(t, want.headLabelCount, merged.headLabelCount)
+
+	// A head with an internal conflict has already discarded raw values.
+	// In this case sealing must rebuild from the pending requests.
+	pending[1].Data = append(slices.Clone(batches[1]), points.Point{Timestamp: 4, Value: 10})
+	head, _, err := PrepareArchiveFloatHead(map[string][]prom.WriteSeries{tenant: {pending[1]}})
+	require.NoError(t, err)
+	parts[1] = &head.blocks[0].part
+	_, ok = mergeFloatHeadRows(tenant, parts, pending, true)
 	require.False(t, ok)
 }

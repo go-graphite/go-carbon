@@ -136,19 +136,22 @@ func TestFloatIndexMapping(t *testing.T) {
 
 func TestFloatIndexMappingWideSeal(t *testing.T) {
 	if testing.Short() {
-		t.Skip("seal with more than 65536 rows")
+		t.Skip("seal with more than 65536 symbols")
 	}
-	// Cover wide symbol IDs. TestSizedSealQueryIndex covers 131072 rows.
-	const rows = 1<<16 + 1
+	// Four distinct values per row cross the 16-bit symbol boundary.
+	// TestSizedSealQueryIndex covers the 131072-row boundary.
+	const rows = 1<<14 + 1
 	part := newFloatHeadPart(rows)
 	data := []points.Point{{Timestamp: 12, Value: 7}}
 	run := floatHeadRun(data)
-	builder := labels.NewScratchBuilder(3)
+	builder := labels.NewScratchBuilder(5)
 	for i := range rows {
 		builder.Reset()
 		builder.Add("__name__", "metric")
 		builder.Add("key", strconv.Itoa(i+100000))
-		builder.Add("zone", "shared")
+		builder.Add("key2", strconv.Itoa(i+100000+rows))
+		builder.Add("key3", strconv.Itoa(i+100000+2*rows))
+		builder.Add("key4", strconv.Itoa(i+100000+3*rows))
 		part.keys = append(part.keys, builder.Labels())
 		part.live = append(part.live, data)
 		part.runs = append(part.runs, run)
@@ -163,12 +166,16 @@ func TestFloatIndexMappingWideSeal(t *testing.T) {
 	if mapped.floatIndex == nil {
 		t.Skip("anonymous mapping unavailable")
 	}
+	_, index := floatIndexParts(mapped.index)
+	if index == nil || index.width != 3 {
+		t.Fatal("expected a mapped index with three-byte symbol IDs")
+	}
 	heap := openHeapTestPart(t, path, id, mapped.desc)
 	oracle.InstallFloatSeal(FloatSeal{blocks: []sealedBlock{floatSealReadBlock(heap, nil)}}, 0)
 	defer oracle.Close()
 	checkMappedIndex(t, mapped, &heap)
 	req := prom.SelectRequest{Tenant: mappedTestTenant, Start: 12, End: 12,
-		Matchers: []prom.Matcher{{Name: "key", Type: "=", Value: strconv.Itoa(100000 + rows - 1)}}}
+		Matchers: []prom.Matcher{{Name: "key4", Type: "=", Value: strconv.Itoa(100000 + 4*rows - 1)}}}
 	got, err := reader.Select(t.Context(), req)
 	want, heapErr := oracle.Select(t.Context(), req)
 	if err != nil || heapErr != nil || len(want) != 1 || !equalFloatIndexSelect(got, want) {
