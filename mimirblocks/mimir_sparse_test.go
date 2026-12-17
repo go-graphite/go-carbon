@@ -5,12 +5,14 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +24,14 @@ import (
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 	"google.golang.org/protobuf/encoding/protowire"
 )
+
+func mimirBytesField(dst []byte, n protowire.Number, data []byte) []byte {
+	return protowire.AppendBytes(protowire.AppendTag(dst, n, protowire.BytesType), data)
+}
+
+func mimirVarintField(dst []byte, n protowire.Number, value int64) []byte {
+	return protowire.AppendVarint(protowire.AppendTag(dst, n, protowire.VarintType), uint64(value))
+}
 
 // Write the wire-format fixture from a TSDB index. Use 32 as the artifact's
 // sampling rate and record the final value too, including a non-aligned tail.
@@ -36,18 +46,12 @@ func mimirWireFixture(t *testing.T, o *remoteObject) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bytesField := func(dst []byte, n protowire.Number, data []byte) []byte {
-		return protowire.AppendBytes(protowire.AppendTag(dst, n, protowire.BytesType), data)
-	}
-	numberField := func(dst []byte, n protowire.Number, value int64) []byte {
-		return protowire.AppendVarint(protowire.AppendTag(dst, n, protowire.VarintType), uint64(value))
-	}
 	var offsets []byte
 	for _, off := range h.SymbolOffsets {
 		offsets = protowire.AppendVarint(offsets, uint64(off)-toc.Symbols)
 	}
-	sym := bytesField(nil, 1, offsets)
-	sym = numberField(sym, 2, int64(h.SymbolCount))
+	sym := mimirBytesField(nil, 1, offsets)
+	sym = mimirVarintField(sym, 2, int64(h.SymbolCount))
 	c, count, err := indexSection(ctx, o, int64(toc.PostingsTable), o.size-indexTOCSize)
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +74,7 @@ func mimirWireFixture(t *testing.T, o *remoteObject) []byte {
 		}
 		groups[name] = append(groups[name], entry{string(v), table, off})
 	}
-	postings := numberField(nil, 2, 32)
+	var postings []byte
 	// Protobuf map order is not index table order.
 	for i := len(names) - 1; i >= 0; i-- {
 		name := names[i]
@@ -80,19 +84,26 @@ func mimirWireFixture(t *testing.T, o *remoteObject) []byte {
 			if j%32 != 0 && j != len(group)-1 {
 				continue
 			}
-			anchor := numberField(bytesField(nil, 1, []byte(a.value)), 2, a.table)
-			records = bytesField(records, 1, anchor)
+			anchor := mimirVarintField(mimirBytesField(nil, 1, []byte(a.value)), 2, a.table)
+			records = mimirBytesField(records, 1, anchor)
 		}
 		bound := int64(toc.PostingsTable) - 4
 		if i+1 < len(names) {
 			bound = groups[names[i+1]][0].list - 4
 		}
-		records = numberField(records, 2, bound)
-		postings = bytesField(postings, 1, bytesField(bytesField(nil, 1, []byte(name)), 2, records))
+		records = mimirVarintField(records, 2, bound)
+		postings = mimirBytesField(postings, 1, mimirBytesField(mimirBytesField(nil, 1, []byte(name)), 2, records))
 	}
+	// The production wire puts the rate after the postings groups.
+	postings = mimirVarintField(postings, 2, 32)
+	return mimirBytesField(mimirBytesField(nil, 1, sym), 2, postings)
+}
+
+func gzipMimirFixture(t *testing.T, wire []byte) []byte {
+	t.Helper()
 	var compressed bytes.Buffer
 	z := gzip.NewWriter(&compressed)
-	if _, err := z.Write(bytesField(bytesField(nil, 1, sym), 2, postings)); err != nil {
+	if _, err := z.Write(wire); err != nil {
 		t.Fatal(err)
 	}
 	if err := z.Close(); err != nil {
@@ -101,31 +112,117 @@ func mimirWireFixture(t *testing.T, o *remoteObject) []byte {
 	return compressed.Bytes()
 }
 
-func writeMimirFixtureIndex(t *testing.T, path, valuePrefix string) {
+func mimirFixtureValues(n int, prefix string) []string {
+	values := make([]string, n)
+	for i := range values {
+		values[i] = fmt.Sprintf("%s-%04d", prefix, i)
+	}
+	return values
+}
+
+func writeMimirFixtureIndex(t *testing.T, path string, values []string) {
 	t.Helper()
-	const n = 2*postingStride - 20
 	w, err := index.NewWriter(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	names := []string{"__name__", "host", "requests"}
-	for i := range n {
-		names = append(names, fmt.Sprintf("%s-%04d", valuePrefix, i))
-	}
+	names := append([]string{"__name__", "host", "requests"}, values...)
 	sort.Strings(names)
 	for _, name := range names {
 		if err := w.AddSymbol(name); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for i := range n {
-		if err := w.AddSeries(storage.SeriesRef(i), labels.FromStrings("__name__", "requests", "host", fmt.Sprintf("%s-%04d", valuePrefix, i))); err != nil {
+	for i, value := range values {
+		if err := w.AddSeries(storage.SeriesRef(i), labels.FromStrings("__name__", "requests", "host", value)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMimirSparseHeaderAnchors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		n    int
+	}{
+		{name: "aligned terminal", n: postingStride + 1},
+		{name: "early terminal", n: postingStride - 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := mimirFixtureValues(tc.n, "node")
+			values[len(values)-1] = strings.Repeat("z", 96<<10)
+			o := openMimirFixtureIndex(t, values)
+			wire := mimirWireFixture(t, o)
+			if len(wire) <= 64<<10 {
+				t.Fatal("fixture must span more than one decoder buffer")
+			}
+			got, err := convertMimirSparseHeader(t.Context(), o, gzipMimirFixture(t, wire), 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := buildSparseHeader(t.Context(), o, 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("converted %d host anchors, scan built %d", len(got.Postings["host"]), len(want.Postings["host"]))
+			}
+		})
+	}
+}
+
+func openMimirFixtureIndex(t *testing.T, values []string) *remoteObject {
+	t.Helper()
+	root := t.TempDir()
+	dir := filepath.Join(root, "examples", "archive", "block")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeMimirFixtureIndex(t, filepath.Join(dir, "index"), values)
+	endpoint := s3fixture.Open(t, root)
+	b, err := NewS3Bucket(t.Context(), endpoint.Client, "examples", "archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := openRemoteObject(t.Context(), b, "block/index", newPageCache(8*pageBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+func TestMimirSparseHeaderRejectionReason(t *testing.T) {
+	o := openMimirFixtureIndex(t, mimirFixtureValues(postingStride+1, "node"))
+	wire := mimirWireFixture(t, o)
+	valid := gzipMimirFixture(t, wire)
+	invalidLength := protowire.AppendTag(nil, 1, protowire.BytesType)
+	invalidLength = protowire.AppendVarint(invalidLength, 1<<30)
+	wrongType := protowire.AppendTag(nil, 2, protowire.Fixed32Type)
+	for _, tc := range []struct {
+		name   string
+		data   []byte
+		budget int64
+		kind   error
+		reason string
+	}{
+		{"unknown field", gzipMimirFixture(t, mimirVarintField(slices.Clone(wire), 7, 42)), 1 << 20, errMimirSparse, "header field 7 (wire type 0)"},
+		{"unsupported wire type", gzipMimirFixture(t, wrongType), 1 << 20, errMimirSparse, "field 2 has wire type 5"},
+		{"oversized field", gzipMimirFixture(t, invalidLength), 1 << 20, errMimirSparse, "length 1073741824 exceeds remaining"},
+		{"duplicate member", slices.Concat(valid, valid), 1 << 20, errMimirSparse, "trailing compressed bytes"},
+		{"truncated member", valid[:len(valid)-1], 1 << 20, errMimirSparse, "gzip payload"},
+		{"symbol budget", valid, 256, errSparseHeaderMemoryBudget, "symbols need"},
+		{"postings budget", valid, 400, errSparseHeaderMemoryBudget, "label"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := convertMimirSparseHeader(t.Context(), o, tc.data, tc.budget)
+			if got != nil || !errors.Is(err, tc.kind) || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("got header=%t, error=%v, want %v with %q", got != nil, err, tc.kind, tc.reason)
+			}
+		})
 	}
 }
 
@@ -135,10 +232,10 @@ func TestMimirSparseHeaderFallbackAndLookup(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	writeMimirFixtureIndex(t, path, "node")
+	writeMimirFixtureIndex(t, path, mimirFixtureValues(2*postingStride-20, "node"))
 	dir := filepath.Dir(path)
 	foreign := filepath.Join(dir, "foreign-index")
-	writeMimirFixtureIndex(t, foreign, "peer")
+	writeMimirFixtureIndex(t, foreign, mimirFixtureValues(2*postingStride-20, "peer"))
 	id := filepath.Base(dir)
 	endpoint := s3fixture.Open(t, root)
 	ctx := t.Context()
@@ -154,7 +251,7 @@ func TestMimirSparseHeaderFallbackAndLookup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return mimirWireFixture(t, object)
+		return gzipMimirFixture(t, mimirWireFixture(t, object))
 	}
 	valid, wrong := fixture("index"), fixture("foreign-index")
 	corrupt := slices.Clone(valid)
