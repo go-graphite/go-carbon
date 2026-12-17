@@ -128,6 +128,14 @@ func testInputLogRetiredByDump(t *testing.T, format string) {
 		t.Fatal(err)
 	}
 	app := startApp(t, config)
+	// Let the initial restore finish scanning the empty directory before
+	// this instance creates a dump for its successor.
+	select {
+	case <-app.storeRestoreDone:
+	case <-time.After(time.Second):
+		app.Stop()
+		t.Fatal("initial dump restore did not finish")
+	}
 	addInputLogTestPoints(app)
 	if err := app.inputLog.Load().Sync(); err != nil {
 		t.Fatal(err)
