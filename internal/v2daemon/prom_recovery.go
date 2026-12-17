@@ -27,9 +27,21 @@ type promRecoveryFile struct {
 	sequence uint64
 }
 
+// promRecoveryFiles lists committed entries before the owner starts and
+// removes staging leftovers. A running owner uses promCommittedFiles.
 func promRecoveryFiles(dir, prefix string, isDir bool) ([]promRecoveryFile, error) {
+	return promSequenceFiles(dir, prefix, isDir, true)
+}
+
+// promCommittedFiles lists committed entries while the owner runs. It leaves
+// staging entries to the workers that are still writing them.
+func promCommittedFiles(dir, prefix string, isDir bool) ([]promRecoveryFile, error) {
+	return promSequenceFiles(dir, prefix, isDir, false)
+}
+
+func promSequenceFiles(dir, prefix string, isDir, recovering bool) ([]promRecoveryFile, error) {
 	var files []promRecoveryFile
-	err := promSequenceEntries(dir, prefix, isDir, func(path string, sequence uint64) error {
+	err := promSequenceEntries(dir, prefix, isDir, recovering, func(path string, sequence uint64) error {
 		files = append(files, promRecoveryFile{path, sequence})
 		return nil
 	})
