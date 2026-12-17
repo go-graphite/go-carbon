@@ -22,7 +22,12 @@ import (
 func TestS3CacheVerifiedRestartAndRepair(t *testing.T) {
 	t.Parallel()
 
-	inventory := runBatchFixture(t, frameSpanningSource(t), 1, DefaultPartBytes).Inventory
+	// Every receipt and corrupt-object path works with a single frame.
+	source := writeSourceBlock(t, blockBounds{0, 6000}, []testSeries{{
+		labels: []prom.Label{{Name: prom.NameLabel, Value: "metric"}},
+		times:  [][]int64{{11, 1000, 5888}},
+	}}, nil)
+	inventory := runBatchFixture(t, source, 1, DefaultPartBytes).Inventory
 	f := publishS3Fixture(t, testS3Shard, inventory)
 	var gets atomic.Int64
 	cfg := f.endpoint(t, func(http.ResponseWriter, *http.Request, string, []byte) bool {
@@ -59,13 +64,13 @@ func TestS3CacheVerifiedRestartAndRepair(t *testing.T) {
 		}
 		return source
 	}
-	source := openAndCompare(int64(len(f.objects)), inventoryBytes)
+	cached := openAndCompare(int64(len(f.objects)), inventoryBytes)
 	openAndCompare(0, 0)
 	publication := sha256.Sum256(f.objects[f.keys[manifestName]])
 	diskPath := func(name string) string {
 		key := f.keys[name]
 		digest := sha256.Sum256(f.objects[key])
-		cacheKey := s3CacheDigest(source, publication, key, digest, 0, 0)
+		cacheKey := s3CacheDigest(cached, publication, key, digest, 0, 0)
 		return filepath.Join(cfg.CachePath, s3CacheObjects, hex.EncodeToString(cacheKey[:]))
 	}
 	dataPath := diskPath(dataName)
