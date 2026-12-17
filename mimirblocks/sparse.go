@@ -19,6 +19,8 @@ const (
 	maxIndexString = 1 << 20
 )
 
+var errSparseHeaderMemoryBudget = errors.New("sparse header memory budget exceeded")
+
 // A sparse header keeps restart points for the sorted offset table and symbol
 // section. Queries fetch the actual index records through the page cache.
 type sparseHeader struct {
@@ -217,7 +219,7 @@ func buildSparseHeader(ctx context.Context, o *remoteObject, budget int64) (*spa
 	restarts := (int64(count) + symbolStride - 1) / symbolStride
 	used := 256 + restarts*8
 	if used > budget {
-		return nil, errors.New("sparse header memory budget exceeded")
+		return nil, errSparseHeaderMemoryBudget
 	}
 	h.SymbolOffsets = make([]int64, 0, int(restarts))
 	for i := uint32(0); i < count; i++ {
@@ -265,7 +267,7 @@ func buildSparseHeader(ctx context.Context, o *remoteObject, budget int64) (*spa
 			anchors = append(anchors, postingAnchor{string(value), pos})
 			used += int64(cap(anchors)-oldCap)*32 + int64(len(value))
 			if used > budget {
-				return nil, errors.New("sparse header memory budget exceeded")
+				return nil, errSparseHeaderMemoryBudget
 			}
 			h.Postings[label] = anchors
 		}
