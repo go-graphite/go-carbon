@@ -44,7 +44,7 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 	var source sourceChunkReader
 	var decoder sampleDecoder
 	var floats []points.Point
-	consume := func(ordinal int, row run) error {
+	consume := func(ordinal int, row run, active *activeSelectGroup) error {
 		if plan.fastRows || p.frameDigests != nil {
 			payload, err := data.runBytes(row, &scratch)
 			if err != nil {
@@ -65,7 +65,13 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		if count == 0 {
 			return nil
 		}
-		key, err := p.accountSelectRow(ordinal, count, accounting, builder)
+		var key labels.Labels
+		var err error
+		if active != nil {
+			key, err = active.key, active.account(count, accounting)
+		} else {
+			key, err = p.accountSelectRow(ordinal, count, accounting, builder)
+		}
 		if err != nil {
 			return err
 		}
@@ -134,8 +140,31 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 			}
 			return nil
 		}
-		rows = append(rows, newHistoricalSeries(key, points, sealed.chunks))
+		result := newHistoricalSeries(key, points, sealed.chunks)
+		if active != nil {
+			active.hasSamples = active.hasSamples || len(points) != 0
+			if plan.gatherActive && (!plan.activeDropEmpty || len(points) != 0) {
+				active.rows = append(active.rows, result)
+			}
+		}
+		rows = append(rows, result)
 		return nil
+	}
+	if plan.activeRows != nil {
+		for _, hit := range plan.activeRows {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			ordinal := int(hit.ordinal)
+			row := p.runAt(ordinal)
+			if !plan.window.overlaps(row.MinMS, row.MaxMS) {
+				continue
+			}
+			if err := consume(ordinal, row, &plan.activeSeals.groups[hit.group]); err != nil {
+				return nil, err
+			}
+		}
+		return rows, nil
 	}
 	var pending []selectSourceRow
 	if p.s3Data != nil && plan.s3Reads != nil {
@@ -147,7 +176,7 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		}
 		data.prefetchRows(pending)
 		for _, row := range pending {
-			if err := consume(row.ordinal, row.run); err != nil {
+			if err := consume(row.ordinal, row.run, nil); err != nil {
 				return err
 			}
 		}
@@ -160,7 +189,7 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 				return nil, err
 			}
 			data.localRows = plan.rowBatch[i+1:]
-			if err := consume(row.ordinal, row.run); err != nil {
+			if err := consume(row.ordinal, row.run, nil); err != nil {
 				return nil, err
 			}
 		}
@@ -168,7 +197,7 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 	}
 	err := p.visitSelectRows(ctx, plan, caches, func(ordinal int, row run) error {
 		if pending == nil {
-			return consume(ordinal, row)
+			return consume(ordinal, row, nil)
 		}
 		pending = append(pending, selectSourceRow{ordinal, row})
 		if len(pending) == cap(pending) {

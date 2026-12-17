@@ -25,6 +25,7 @@ type ownerMembershipRow struct {
 	partOrder int
 	late      prom.LateSamples
 	index     *ownerMembershipIndex
+	active    *activeSelectGroup
 }
 
 type ownerMembershipSeries struct {
@@ -56,6 +57,9 @@ func (r *Reader) ownerMembership(ctx context.Context, blocks []sealedBlock, plan
 	var keyBuf []byte
 	var scratch labels.Labels
 	rowKey := func(row ownerMembershipRow) labels.Labels {
+		if row.active != nil {
+			return row.active.key
+		}
 		if index, ok := row.part.index.(*floatQueryIndex); ok && !index.mappedSymbols() {
 			index.buildLabels(row.ordinal, &builder)
 			builder.Overwrite(&scratch)
@@ -64,6 +68,9 @@ func (r *Reader) ownerMembership(ctx context.Context, blocks []sealedBlock, plan
 		return row.part.labelsAt(row.ordinal, &builder)
 	}
 	err := r.visitOwnerRows(ctx, blocks, plan, scan, func(row ownerMembershipRow) error {
+		if row.active != nil && row.active.hasSamples {
+			return nil
+		}
 		key := rowKey(row)
 		keyBuf = key.Bytes(keyBuf)
 		if _, ok := present[string(keyBuf)]; ok {
@@ -161,7 +168,7 @@ func (r *Reader) visitOwnerRows(ctx context.Context, blocks []sealedBlock, plan 
 					// The OOO head can connect samples across aligned ranges.
 					bounds = nil
 				}
-				return open.visitMatchingRows(ctx, plan, bounds, r.caches, func(ordinal int, row run) error {
+				consume := func(ordinal int, row run, active *activeSelectGroup) error {
 					late := part.late[ordinal]
 					if bounds == nil {
 						row = open.runAt(ordinal)
@@ -169,7 +176,29 @@ func (r *Reader) visitOwnerRows(ctx context.Context, blocks []sealedBlock, plan 
 							return nil
 						}
 					}
-					return visit(ownerMembershipRow{open, row, ordinal, partOrder, late, part.membership})
+					return visit(ownerMembershipRow{
+						part: open, run: row, ordinal: ordinal, partOrder: partOrder,
+						late: late, index: part.membership, active: active,
+					})
+				}
+				if hits, indexed := plan.activeSeals.rowsFor(part); indexed {
+					for _, hit := range hits {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						ordinal := int(hit.ordinal)
+						row := open.runAt(ordinal)
+						if bounds != nil && !bounds.overlaps(row.MinMS, row.MaxMS) {
+							continue
+						}
+						if err := consume(ordinal, row, &plan.activeSeals.groups[hit.group]); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+				return open.visitMatchingRows(ctx, plan, bounds, r.caches, func(ordinal int, row run) error {
+					return consume(ordinal, row, nil)
 				})
 			})
 			if err != nil {

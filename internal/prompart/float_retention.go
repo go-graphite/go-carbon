@@ -45,7 +45,8 @@ func (r *Reader) PlanFloatExpiry(now time.Time, retention func(string) time.Dura
 		if block.uploaded {
 			continue // Backfills have independent inventories and lifetimes.
 		}
-		d := &block.parts[0].desc
+		// seal computes the identity on the copy, leaving pinned readers immutable.
+		d := block.parts[0].desc
 		cutoff, ok := cutoffs[d.Tenant]
 		if !ok {
 			if keep := retention(d.Tenant); keep > 0 {
@@ -108,6 +109,9 @@ func (r *Reader) ExpireFloatParts(expired map[v2part.PartID]struct{}) error {
 	r.floatArchived -= archived
 	if r.caches != nil {
 		r.caches.expireFloatParts(retired)
+	}
+	if len(retired) != 0 {
+		r.activeRetireVersion++
 	}
 	r.mu.Unlock()
 

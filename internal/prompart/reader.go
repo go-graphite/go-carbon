@@ -32,6 +32,8 @@ type Reader struct {
 	floatArchived          int              // Archived and uploaded prefix of the committed blocks.
 	floatSealEnds          map[string]int64 // Per-tenant exclusive high watermark across committed seals.
 	floatOwner             bool
+	activePostings         byteCache[activePostingsKey, *activePostings]
+	activeRetireVersion    uint64
 	caches                 *readCaches
 	indexCache             localIndexCache
 	workers                selectWorkers
@@ -459,6 +461,7 @@ func (r *Reader) Close() error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.activePostings.removeMatching(func(activePostingsKey) bool { return true })
 	var err error
 	for _, block := range r.blocks {
 		err = errors.Join(err, block.close())
@@ -573,20 +576,6 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 	if ownerDiscovery && !req.LabelsOnly {
 		present = make(map[string]struct{})
 	}
-	if !ownerDiscovery && accounting.limits.MaxFetchedSeries > 0 && accounting.series == nil {
-		// Parts in a single block have disjoint row keys. Use the counter
-		// only if a cutover read has not already recorded history keys.
-		matching := 0
-		for _, b := range blocks {
-			if plan.matchesBlock(b) {
-				matching++
-				if matching == 2 {
-					break
-				}
-			}
-		}
-		accounting.uniqueRows = matching == 1
-	}
 	var sets []storage.SeriesSet
 	var membership []sealedBlock
 	if ownerDiscovery {
@@ -612,8 +601,45 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 			}
 		}
 	}
+	if r.floatOwner && r.activePostings.budget != 0 && !plan.sourceChunks && len(blocks) >= r.floatSealed &&
+		slices.ContainsFunc(blocks[r.floatArchived:r.floatSealed], plan.matchesBlock) {
+		var err error
+		plan.activeSeals, err = r.selectActivePostings(ctx, plan)
+		if err != nil {
+			return err
+		}
+	}
+	if plan.activeSeals == nil && !ownerDiscovery && accounting.limits.MaxFetchedSeries > 0 && accounting.series == nil {
+		// Parts in a single block have disjoint row keys. Use the counter
+		// only if a cutover read has not already recorded history keys.
+		matching := 0
+		for _, b := range blocks {
+			if plan.matchesBlock(b) {
+				matching++
+				if matching == 2 {
+					break
+				}
+			}
+		}
+		accounting.uniqueRows = matching == 1
+	}
 	var fragments []sealedBlock
-	for i := range blocks {
+	for i := 0; i < len(blocks); i++ {
+		if plan.activeSeals != nil && i == r.floatArchived {
+			if req.LabelsOnly && ownerDiscovery && membershipStart <= i {
+				i = r.floatSealed - 1
+				continue
+			}
+			group := !req.LabelsOnly && !slices.ContainsFunc(blocks[:i], plan.matchesBlock) &&
+				!slices.ContainsFunc(blocks[r.floatSealed:], plan.matchesBlock)
+			active, err := r.selectActiveSeals(ctx, plan, accounting, present, group)
+			if err != nil {
+				return r.classifyBlockLimit(ctx, err, plan)
+			}
+			sets = append(sets, active...)
+			i = r.floatSealed - 1
+			continue
+		}
 		b := &blocks[i]
 		if isArchiveFragment(*b, split, plan.tenant) {
 			fragments = append(fragments, *b)

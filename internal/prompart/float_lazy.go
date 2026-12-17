@@ -152,3 +152,15 @@ func (r *Reader) WarmRecentFloatSeals(ctx context.Context, run func(int, func(in
 	})
 	return len(recent), errors.Join(firstErr, ctx.Err())
 }
+
+// openedView borrows an already opened part while the reader pins its inventory.
+func (l *lazyFloatPart) openedView() *sealedPart {
+	select {
+	case l.gate <- struct{}{}:
+		view := l.opened
+		<-l.gate
+		return view
+	default:
+		return nil
+	}
+}
