@@ -15,14 +15,58 @@ import (
 
 // matching uses the native TSDB postings, including the distinction between
 // absent labels and actual values when a matcher also matches the empty string.
-func (b *Block) matching(ctx context.Context, matchers []*labels.Matcher) (index.Postings, error) {
-	if sparse, ok := b.index.(*sparseIndex); ok && len(matchers) > 1 {
-		p, err := sparse.candidatePostings(ctx, matchers)
+func (b *Block) matching(ctx context.Context, matchers []*labels.Matcher) (index.Postings, bool, error) {
+	if len(matchers) > 1 {
+		var p index.Postings
+		var err error
+		switch reader := b.index.(type) {
+		case fileIndex:
+			p, err = reader.candidatePostings(ctx, matchers)
+		case *sparseIndex:
+			p, err = reader.candidatePostings(ctx, matchers)
+		}
 		if err != nil || p != nil {
-			return p, err
+			return p, true, err
 		}
 	}
-	return b.matchingPostings(ctx, matchers)
+	p, err := b.matchingPostings(ctx, matchers)
+	return p, false, err
+}
+
+// A broad predicate can open and checksum postings for millions of unrelated
+// series. When exact matchers already bound the intersection, check the
+// remaining predicates against those candidates' labels.
+func (f fileIndex) candidatePostings(ctx context.Context, matchers []*labels.Matcher) (index.Postings, error) {
+	broad := false
+	for _, matcher := range matchers {
+		if matcher.Type != labels.MatchEqual && matcher.Type != labels.MatchNotEqual && len(matcher.SetMatches()) == 0 ||
+			matcher.Type == labels.MatchNotEqual && matcher.Value == "" {
+			broad = true
+			break
+		}
+	}
+	if !broad {
+		return nil, nil
+	}
+
+	var exact []index.Postings
+	for _, matcher := range matchers {
+		if matcher.Type != labels.MatchEqual || matcher.Value == "" {
+			continue
+		}
+		p, err := f.Postings(ctx, matcher.Name, matcher.Value)
+		if err != nil {
+			return nil, err
+		}
+		if p == index.EmptyPostings() {
+			return p, ctx.Err()
+		}
+		exact = append(exact, p)
+	}
+	if len(exact) == 0 {
+		return nil, nil
+	}
+	return boundedCandidatePostings(ctx, index.Intersect(exact...), maxCandidateBytes/4)
 }
 
 func (b *Block) matchingPostings(ctx context.Context, matchers []*labels.Matcher) (index.Postings, error) {
@@ -184,7 +228,7 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 			err = fmt.Errorf("invalid TSDB series: %v", p)
 		}
 	}()
-	postings, remember, err := b.visitPostings(ctx, matchers)
+	postings, checkLabels, remember, err := b.visitPostings(ctx, matchers)
 	if err != nil {
 		return err
 	}
@@ -195,12 +239,12 @@ func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunk
 		dst = &metas
 	}
 	var check []*labels.Matcher
+	if checkLabels {
+		check = matchers
+	}
 	var rows seriesRefs = postings
 	var batch *sparseSeriesBatch
 	if sparse, ok := b.index.(*sparseIndex); ok {
-		if b.lookups == nil || remember.block != nil {
-			check = matchers
-		}
 		batch = &sparseSeriesBatch{ctx: ctx, block: b, index: sparse, postings: postings, withChunks: withChunks}
 		rows = batch
 	}
