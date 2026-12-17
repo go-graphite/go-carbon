@@ -32,7 +32,7 @@ func mimirWireFixture(t *testing.T, o *remoteObject) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := buildSparseHeader(ctx, o, 1<<20, nil)
+	h, err := buildSparseHeader(ctx, o, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestMimirSparseHeaderFallbackAndLookup(t *testing.T) {
 				hit, fallback  uint64
 			}{
 				{name: "disabled", data: valid, disable: true},
-				{name: "dense", data: valid, dense: true},
+				{name: "dense", data: valid, dense: true, hit: 1},
 				{name: "valid", data: valid, hit: 1},
 				{name: "truncated", data: valid[:len(valid)-1], fallback: 1},
 				{name: "corrupt", data: corrupt, fallback: 1},

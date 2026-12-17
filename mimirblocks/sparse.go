@@ -45,7 +45,6 @@ type indexCursor struct {
 	buf      []byte
 	checksum hash.Hash32
 	hashed   []byte
-	persist  func([]byte)
 }
 
 func (c *indexCursor) take(n int) ([]byte, error) {
@@ -81,9 +80,6 @@ func (c *indexCursor) take(n int) ([]byte, error) {
 func (c *indexCursor) hashConsumed() {
 	consumed := c.hashed[:len(c.hashed)-len(c.buf)]
 	_, _ = c.checksum.Write(consumed)
-	if c.persist != nil {
-		c.persist(consumed)
-	}
 }
 
 func (c *indexCursor) uvarint() (uint64, error) {
@@ -208,7 +204,7 @@ func newSparseHeader(toc *index.TOC, c *indexCursor, count uint32) *sparseHeader
 	}
 }
 
-func buildSparseHeader(ctx context.Context, o *remoteObject, budget int64, sections *sectionsCache) (*sparseHeader, error) {
+func buildSparseHeader(ctx context.Context, o *remoteObject, budget int64) (*sparseHeader, error) {
 	toc, err := readIndexTOC(ctx, o)
 	if err != nil {
 		return nil, err
@@ -224,23 +220,7 @@ func buildSparseHeader(ctx context.Context, o *remoteObject, budget int64, secti
 		return nil, errors.New("sparse header memory budget exceeded")
 	}
 	h.SymbolOffsets = make([]int64, 0, int(restarts))
-	var table *indexCursor
-	var tableCount uint32
-	var sidecar *sectionWriter
-	if sections != nil {
-		table, tableCount, err = indexSection(ctx, o, int64(toc.PostingsTable), o.size-indexTOCSize)
-		if err != nil {
-			return nil, err
-		}
-		sidecar = sections.writer(c, table, count)
-		if sidecar != nil {
-			defer sidecar.discard()
-		}
-	}
 	for i := uint32(0); i < count; i++ {
-		if sidecar != nil {
-			sidecar.symbol(c.pos)
-		}
 		if i%symbolStride == 0 {
 			h.SymbolOffsets = append(h.SymbolOffsets, c.pos)
 		}
@@ -252,13 +232,10 @@ func buildSparseHeader(ctx context.Context, o *remoteObject, budget int64, secti
 		return nil, err
 	}
 
-	if table == nil {
-		table, tableCount, err = indexSection(ctx, o, int64(toc.PostingsTable), o.size-indexTOCSize)
-		if err != nil {
-			return nil, err
-		}
+	c, count, err = indexSection(ctx, o, int64(toc.PostingsTable), o.size-indexTOCSize)
+	if err != nil {
+		return nil, err
 	}
-	c, count = table, tableCount
 	h.TableEnd = c.end
 	var label string
 	var prior []byte
@@ -296,9 +273,6 @@ func buildSparseHeader(ctx context.Context, o *remoteObject, budget int64, secti
 	}
 	if err := c.verify(); err != nil {
 		return nil, err
-	}
-	if sidecar != nil {
-		sidecar.publish(ctx, o)
 	}
 	return h, nil
 }

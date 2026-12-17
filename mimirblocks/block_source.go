@@ -178,10 +178,14 @@ func (s *BlockSource) Close() error {
 	if s.file != nil {
 		return s.file.Close()
 	}
+	var err error
 	if s.pages.disk != nil {
-		return s.pages.disk.release()
+		err = s.pages.disk.release()
 	}
-	return nil
+	if s.pages.sections != nil {
+		err = errors.Join(err, s.pages.sections.release())
+	}
+	return err
 }
 
 // ForQuery checks age without bucket IO. The caller retains the snapshot for

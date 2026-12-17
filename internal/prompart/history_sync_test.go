@@ -210,7 +210,7 @@ func TestHistorySyncS3ReusesBlocksAndFallsBack(t *testing.T) {
 	s3 := mimirblocks.S3Config{
 		Client: endpoint.Client, Bucket: "test", Prefix: "tenant",
 		CacheDir: t.TempDir(), HeaderCacheBytes: 1 << 20, PageCacheBytes: 1 << 20,
-		DiskPageCacheBytes: 1 << 20, IndexSectionsCacheBytes: 1 << 20,
+		DiskPageCacheBytes: 1 << 20,
 	}
 	reader, err := OpenHistorySources(t.Context(), map[string]HistorySource{
 		testTenant: {S3Bucket: &s3, IndexLookupCacheBytes: 1 << 20, Sync: mimirblocks.SyncConfig{
@@ -227,6 +227,7 @@ func TestHistorySyncS3ReusesBlocksAndFallsBack(t *testing.T) {
 	})
 	live := reader.tenants[testTenant].live
 	firstBlock := live.current.snapshot.Blocks[0]
+	// The optional sections copy is disabled so only refresh can add GETs.
 	reads := endpoint.IndexGets.Load()
 	live.refresh(t.Context(), now)
 	if live.current.snapshot.Blocks[0] != firstBlock || endpoint.IndexGets.Load() != reads {
