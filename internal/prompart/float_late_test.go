@@ -86,6 +86,20 @@ func TestFloatLateRoundTrip(t *testing.T) {
 		if err != nil || !maps.EqualFunc(legacyLateRows(got), want, slices.Equal[[]int64]) {
 			t.Fatalf("read late timestamps from %s: %v; rows %d, want %d", version.Name, err, len(got), len(want))
 		}
+		stream, err := openArchiveLateRows(t.Context(), root, 100, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.close()
+		for ordinal := range 100 {
+			samples, err := stream.at(ordinal)
+			if err != nil || !slices.Equal(slices.Collect(samples.Timestamps()), want[ordinal]) {
+				t.Fatalf("stream late ordinal %d: %v", ordinal, err)
+			}
+		}
+		if stream.next != 0 {
+			t.Fatal("late stream did not reach its verified end")
+		}
 		if _, err := readFloatLate(t.Context(), root, 99, version); !errors.Is(err, errFloatLate) {
 			t.Fatalf("out-of-range row: %v", err)
 		}

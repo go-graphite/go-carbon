@@ -516,6 +516,10 @@ func openFloatSealLate(ctx context.Context, part *os.Root, m floatSealManifest, 
 	if ref, ok := m.LateObjects[name]; ok {
 		return readFloatLate(ctx, part, desc.SourceRows, ref)
 	}
+	return inlineFloatSealLate(m, desc)
+}
+
+func inlineFloatSealLate(m floatSealManifest, desc partDescriptor) (map[int]prom.LateSamples, error) {
 	inline := m.Late[desc.Tenant]
 	if len(inline) == 0 {
 		return nil, nil

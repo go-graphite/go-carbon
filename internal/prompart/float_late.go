@@ -139,6 +139,10 @@ func readFloatLateV1Row(in *bytes.Reader, count uint64) (prom.LateSamples, error
 	if count > uint64(in.Len()) {
 		return prom.LateSamples{}, errFloatLate
 	}
+	return readFloatLateV1Samples(in, count)
+}
+
+func readFloatLateV1Samples(in floatLateReader, count uint64) (prom.LateSamples, error) {
 	var times prom.LateSamples
 	var timestamp int64
 	for range count {

@@ -25,16 +25,9 @@ type lazyFloatPart struct {
 }
 
 func deferFloatPart(root *os.Root, dir, indexes string, digest v2part.Digest, source v2part.Provenance, indexed, optionalIndex bool) (sealedPart, error) {
-	f, err := root.Open(descriptorName)
+	d, err := readFloatPartDescriptor(root, digest, source)
 	if err != nil {
 		return sealedPart{}, err
-	}
-	d, err := readPartDescriptor(f, digest)
-	if err = errors.Join(err, f.Close()); err != nil {
-		return sealedPart{}, err
-	}
-	if d.Source != source || d.Series == 0 || d.Series != d.SourceRows {
-		return sealedPart{}, errors.New("float part descriptor differs from seal")
 	}
 	for _, ref := range d.Files {
 		info, err := root.Stat(ref.Name)
@@ -58,6 +51,21 @@ func deferFloatPart(root *os.Root, dir, indexes string, digest v2part.Digest, so
 	return sealedPart{desc: d, floatLazy: &lazyFloatPart{
 		dir: dir, index: index, digest: digest, indexed: indexed, gate: make(chan struct{}, 1),
 	}}, nil
+}
+
+func readFloatPartDescriptor(root *os.Root, digest v2part.Digest, source v2part.Provenance) (partDescriptor, error) {
+	f, err := root.Open(descriptorName)
+	if err != nil {
+		return partDescriptor{}, err
+	}
+	d, err := readPartDescriptor(f, digest)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return partDescriptor{}, err
+	}
+	if d.Source != source || d.Series == 0 || d.Series != d.SourceRows {
+		return partDescriptor{}, errors.New("float part descriptor differs from seal")
+	}
+	return d, nil
 }
 
 func (l *lazyFloatPart) open(ctx context.Context, d partDescriptor) (*sealedPart, error) {
