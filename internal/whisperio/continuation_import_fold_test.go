@@ -25,7 +25,7 @@ func (c *importFoldClock) time() time.Time { return time.Unix(int64(c.now), 0) }
 func openImportFoldStore(t testing.TB, source string, clock *importFoldClock, buckets bool, codec store.ContinuationCodec) *store.Store {
 	t.Helper()
 	db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, TimeBuckets: buckets, Continuation: codec,
-		IncrementalSource: source, Now: clock.time, SyncInterval: time.Hour, CacheSize: 16 << 20, MemTableSize: 8 << 20})
+		IncrementalSource: source, FetchSharedIterator: true, Now: clock.time, SyncInterval: time.Hour, CacheSize: 16 << 20, MemTableSize: 8 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,8 +43,9 @@ func openImportFoldStore(t testing.TB, source string, clock *importFoldClock, bu
 // operation that wrote it instead of a later merge.
 type gridCheckingCodec struct {
 	*ContinuationCodec
-	blocks atomic.Int64
-	folds  atomic.Uint64
+	blocks    atomic.Int64
+	folds     atomic.Uint64
+	validated map[gridBlock]blockEncodingInputs
 }
 
 // Only import-result accounting is serialized; independent updates and fetches
@@ -74,7 +75,7 @@ func (c *gridCheckingCodec) Update(ctx context.Context, kv store.ContinuationIO,
 }
 
 func (c *gridCheckingCodec) check(kv store.ContinuationIO, op string) error {
-	n, err := checkContinuationGrid(kv)
+	n, err := c.checkContinuationGrid(kv)
 	c.blocks.Add(int64(n))
 	if err != nil {
 		return fmt.Errorf("after %s: %w", op, err)
@@ -85,8 +86,28 @@ func (c *gridCheckingCodec) check(kv store.ContinuationIO, op string) error {
 // checkContinuationGrid walks every populated block of kv's main continuation
 // file and returns how many it checked, or the first block whose points do not
 // strictly increase on its archive's grid or do not read as raw bytes.
-func checkContinuationGrid(kv store.ContinuationIO) (int, error) {
-	fs := newContinuationFiles(kv, true)
+type gridBlock struct {
+	physical whisper.ContinuationBlock
+	archive  whisper.StorageArchiveLayout
+	fileSize int
+}
+
+func (c *gridCheckingCodec) checkContinuationGrid(kv store.ContinuationIO) (int, error) {
+	// The grid oracle reads every populated block twice. Capture the
+	// metric's indexed-batch view, one walk per keyspace, so the checks
+	// do not create a Pebble iterator per group and descriptor.
+	image := mapContinuationIO{}
+	load := func(prefix []byte) error {
+		return kv.Visit(prefix, func(key, value []byte) error {
+			image[string(key)] = bytes.Clone(value)
+			return nil
+		})
+	}
+	if err := load(nil); err != nil {
+		return 0, err
+	}
+	indexed := &indexedIntegrityIO{countingIO: &countingIO{mapContinuationIO: image}}
+	fs := newContinuationFiles(indexed, true)
 	w, err := whisper.OpenWithOptions(fs.main(), continuationOptions(fs, nil))
 	if err != nil {
 		return 0, err
@@ -105,10 +126,36 @@ func checkContinuationGrid(kv store.ContinuationIO) (int, error) {
 	}
 	defer in.Close()
 	f := in.(*continuationFile)
+	loadedBuckets := map[uint32]bool{}
+	validated := make(map[gridBlock]blockEncodingInputs, len(physical.Blocks))
 	checked := 0
 	var raw []byte
 	for _, b := range physical.Blocks {
 		if b.Count == 0 {
+			continue
+		}
+		archive := f.data.layout.Archives[b.Archive]
+		index := (b.Offset - archive.Offset) / b.Size
+		desc, err := f.descriptor(b.Archive, index)
+		if err != nil {
+			return checked, fmt.Errorf("archive %d block at %d: descriptor: %w", b.Archive, b.Offset, err)
+		}
+		if desc.bucketed && !loadedBuckets[desc.bucket] {
+			if err := load(store.ContinuationBucketKey(desc.bucket, nil)); err != nil {
+				return checked, fmt.Errorf("archive %d block at %d: bucket read: %w", b.Archive, b.Offset, err)
+			}
+			loadedBuckets[desc.bucket] = true
+			indexed.keys = nil // The newly loaded keys need to join the prefix index.
+		}
+		key := gridBlock{physical: b, archive: archive, fileSize: f.data.layout.Size}
+		prefix := string(desc.groupPrefix(f.data.id, b.Archive, index))
+		start, end := indexed.prefixRange(prefix)
+		keys := indexed.keys[start:end]
+		// Both checks depend on this layout and these ordered group bytes.
+		// An unchanged block has already passed both checks.
+		if old, ok := c.validated[key]; ok && old.matches(indexed, prefix, keys, desc) {
+			validated[key] = old
+			checked++
 			continue
 		}
 		points, err := f.ReadStorageBlock(b)
@@ -122,8 +169,12 @@ func checkContinuationGrid(kv store.ContinuationIO) (int, error) {
 			}
 			previous = p.Time
 		}
-		if len(points) != b.Count || points[0].Time != b.First || previous != b.Last {
-			return checked, fmt.Errorf("archive %d block at %d: %d points %d..%d, layout says %d points %d..%d", b.Archive, b.Offset, len(points), points[0].Time, previous, b.Count, b.First, b.Last)
+		first := 0
+		if len(points) != 0 {
+			first = points[0].Time
+		}
+		if len(points) != b.Count || first != b.First || previous != b.Last {
+			return checked, fmt.Errorf("archive %d block at %d: %d points %d..%d, layout says %d points %d..%d", b.Archive, b.Offset, len(points), first, previous, b.Count, b.First, b.Last)
 		}
 		if cap(raw) < b.Size {
 			raw = make([]byte, b.Size)
@@ -131,8 +182,10 @@ func checkContinuationGrid(kv store.ContinuationIO) (int, error) {
 		if _, err := f.ReadAt(raw[:b.Size], int64(b.Offset)); err != nil {
 			return checked, fmt.Errorf("archive %d block at %d: raw read: %w", b.Archive, b.Offset, err)
 		}
+		validated[key] = rememberBlockEncoding(indexed, prefix, keys, desc)
 		checked++
 	}
+	c.validated = validated
 	return checked, nil
 }
 
@@ -592,7 +645,7 @@ func sameKV(a, b mapContinuationIO) error {
 		return fmt.Errorf("%d keys, want %d", len(a), len(b))
 	}
 	for k, v := range b {
-		if w, ok := a[k]; !ok || string(w) != string(v) {
+		if w, ok := a[k]; !ok || !bytes.Equal(w, v) {
 			return fmt.Errorf("key %q differs", k)
 		}
 	}
@@ -1212,8 +1265,8 @@ func TestImportFoldWritesLess(t *testing.T) {
 	t.Logf("%d sources with sidecars, %d folded on import", n, folds)
 }
 
-// productionSidecarSource writes a metric as a long-lived original: 30 days
-// of minutely history with values of a typical gauge, then a day of
+// productionSidecarSource writes prehistory covering each correction range
+// at one-minute intervals with values of a typical gauge, then a day of
 // ten-minute writeouts, a third of which carry a late point between minAge
 // and maxAge seconds old, most of which reach the sidecar.
 func productionSidecarSource(t testing.TB, dir string, seed int64, minAge, maxAge int) (*sidecarSource, int) {
@@ -1223,12 +1276,20 @@ func productionSidecarSource(t testing.TB, dir string, seed int64, minAge, maxAg
 	rng := rand.New(rand.NewSource(seed))
 	start := 1_700_000_000
 	value := func() float64 { return float64(100 + rng.Intn(50)) }
-	for day := 30; day > 1; day-- {
+	w := src.open()
+	defer src.close(w)
+	// Keep the full correction range and two days for coarse rollups.
+	// Skip the same random draws as the full original history.
+	historyDays := (maxAge+86400-1)/86400 + 2
+	for range (30 - historyDays) * 1440 {
+		value()
+	}
+	for day := historyDays; day > 1; day-- {
 		var pts []store.Point
 		for ts := start - day*86400; ts < start-(day-1)*86400; ts += 60 {
 			pts = append(pts, store.Point{Timestamp: int64(ts), Value: value()})
 		}
-		src.update(start-(day-1)*86400, pts, false)
+		src.write(w, start-(day-1)*86400, pts)
 	}
 	now := start - 86400
 	for ; now < start; now += 600 {
@@ -1240,7 +1301,7 @@ func productionSidecarSource(t testing.TB, dir string, seed int64, minAge, maxAg
 			ts := now - minAge - rng.Intn(maxAge-minAge)
 			pts = append(pts, store.Point{Timestamp: int64(ts - ts%60), Value: value()})
 		}
-		src.update(now+600, pts, false)
+		src.write(w, now+600, pts)
 	}
 	return src, now
 }

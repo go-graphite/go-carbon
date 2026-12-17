@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -109,6 +110,8 @@ func conversionSourceFixture(t testing.TB, path string, compressed, sparse, side
 func TestConversionSourceByteIdentical(t *testing.T) {
 	t.Parallel()
 	slots := make(chan struct{}, 4)
+	var cases sync.WaitGroup
+	defer cases.Wait()
 	for _, shape := range []struct {
 		name                        string
 		compressed, sparse, sidecar bool
@@ -122,10 +125,7 @@ func TestConversionSourceByteIdentical(t *testing.T) {
 		for _, buckets := range []bool{false, true} {
 			for _, ingest := range []bool{false, true} {
 				for _, fold := range []bool{false, true} {
-					t.Run(fmt.Sprintf("%s/v7=%v/ingest=%v/fold=%v", shape.name, buckets, ingest, fold), func(t *testing.T) {
-						t.Parallel()
-						slots <- struct{}{}
-						defer func() { <-slots }()
+					run := func(t *testing.T) {
 						root := t.TempDir()
 						var want map[string][]byte
 						var wantSnapshot store.Snapshot
@@ -193,6 +193,11 @@ func TestConversionSourceByteIdentical(t *testing.T) {
 								t.Fatal(err)
 							}
 						}
+					}
+					cases.Go(func() {
+						slots <- struct{}{}
+						defer func() { <-slots }()
+						t.Run(fmt.Sprintf("%s/v7=%v/ingest=%v/fold=%v", shape.name, buckets, ingest, fold), run)
 					})
 				}
 			}

@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,11 @@ import (
 // source compactions, database compactions and process-style close/reopen.
 func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 	t.Parallel() // All stores, source files and clocks belong to this matrix.
+	// Pebble's race build captures a stack on each table iterator open.
+	// Bound the number of cases contending on those captures at once.
+	slots := make(chan struct{}, 8)
+	var cases sync.WaitGroup
+	defer cases.Wait()
 	for _, config := range []struct {
 		name, retentions string
 		seed, block      int
@@ -36,8 +42,7 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 	} {
 		for _, method := range []whisper.AggregationMethod{whisper.Average, whisper.Sum, whisper.First, whisper.Last, whisper.Min, whisper.Max} {
 			for _, xff := range []float32{0, .5, 1} {
-				t.Run(fmt.Sprintf("%s/%s/xff%g", config.name, method, xff), func(t *testing.T) {
-					t.Parallel()
+				run := func(t *testing.T) {
 					ctx := context.Background()
 					const base = int64(1792432631)
 					now := time.Unix(base+2, 0)
@@ -83,9 +88,11 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 						}
 					}()
 					dir := filepath.Join(root, "shared")
-					// The shared fetch iterator is opt-in; cover both read paths.
+					// Both read paths must match CWhisper. Use point lookups
+					// at the ends of the xff=0 trace and the iterator for
+					// repeated reads between those boundaries.
 					options := store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{ReuseBlockKeys: config.reuse}, IncrementalSource: sourceDir, Now: clock,
-						CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour, TimeBuckets: os.Getenv("GO_CARBON_TEST_TIME_BUCKETS") == "1", FetchSharedIterator: xff == .5}
+						CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour, TimeBuckets: os.Getenv("GO_CARBON_TEST_TIME_BUCKETS") == "1", FetchSharedIterator: true}
 					var db *store.Store
 					defer func() {
 						if db != nil {
@@ -238,13 +245,37 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 						if w == nil {
 							openSource()
 						}
-						for _, age := range ages {
-							from, until := int(now.Unix())-age, int(now.Unix())-1
-							want, err := w.Fetch(from, until)
+						until := int(now.Unix()) - 1
+						var fine *whisper.TimeSeries
+						if config.seed > 128 {
+							// The production fixtures' nested windows all select
+							// the same 1s archive. Decode its native bytes once;
+							// the store still fetches each original window.
+							fine, err = w.Fetch(int(now.Unix())-fineWindow, until)
 							if err != nil {
 								t.Fatal(err)
 							}
-							got, err := db.Fetch(ctx, "metric", from, until)
+						}
+						for _, age := range ages {
+							from := int(now.Unix()) - age
+							want, skip := fine, 0
+							if fine != nil && age <= fineWindow {
+								skip = fineWindow - age
+							} else {
+								want, err = w.Fetch(from, until)
+								if err != nil {
+									t.Fatal(err)
+								}
+							}
+							var got *store.Series
+							if xff == 0 && (seq == 0 || seq == rounds-1) {
+								func() {
+									defer db.SetFetchSharedIteratorForTest(false)()
+									got, err = db.Fetch(ctx, "metric", from, until)
+								}()
+							} else {
+								got, err = db.Fetch(ctx, "metric", from, until)
+							}
 							if err != nil {
 								t.Fatalf("fetch round%d age%d: %v", seq, age, err)
 							}
@@ -254,10 +285,10 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 								}
 								continue
 							}
-							if want.FromTime() != got.FromTime || want.UntilTime() != got.UntilTime || want.Step() != got.Step || len(want.Values()) != len(got.Values) {
+							if want.FromTime()+skip*want.Step() != got.FromTime || want.UntilTime() != got.UntilTime || want.Step() != got.Step || len(want.Values())-skip != len(got.Values) {
 								t.Fatalf("fetch shape round%d age%d", seq, age)
 							}
-							for i, v := range want.Values() {
+							for i, v := range want.Values()[skip:] {
 								if math.IsNaN(v) && math.IsNaN(got.Values[i]) {
 									continue
 								}
@@ -270,6 +301,11 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 					if merges == 0 {
 						t.Fatal("trace did not compact an OOO sidecar")
 					}
+				}
+				cases.Go(func() {
+					slots <- struct{}{}
+					defer func() { <-slots }()
+					t.Run(fmt.Sprintf("%s/%s/xff%g", config.name, method, xff), run)
 				})
 			}
 		}

@@ -67,10 +67,6 @@ func checkContinuationBackfill(t *testing.T, buckets, fold bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := oracle.Close(); err != nil {
-		t.Fatal(err)
-	}
-
 	// Base data arrives in order, ten minutes at a time, as the clock passes.
 	for chunk := start; chunk <= end; chunk += 600 {
 		var batch []store.Point
@@ -85,13 +81,12 @@ func checkContinuationBackfill(t *testing.T, buckets, fold bool) {
 		if err := db.UpdateMany(ctx, name, batch); err != nil {
 			t.Fatal(err)
 		}
-		w, err := whisper.OpenWithOptions(oraclePath, oracleOptions)
-		if err != nil {
+		if err := oracle.UpdateMany(wb); err != nil {
 			t.Fatal(err)
 		}
-		if err := errors.Join(w.UpdateMany(wb), w.Close()); err != nil {
-			t.Fatal(err)
-		}
+	}
+	if err := oracle.Close(); err != nil {
+		t.Fatal(err)
 	}
 	if err := db.VerifyContinuationSource(ctx, name, oraclePath); err != nil {
 		t.Fatalf("store layout differs from the cwhisper oracle: %v", err)

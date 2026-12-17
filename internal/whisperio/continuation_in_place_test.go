@@ -506,6 +506,7 @@ func BenchmarkInPlaceCorrection(b *testing.B) {
 
 // classicFile is a classic whisper file receiving the same updates.
 type classicFile struct {
+	w    *whisper.Whisper
 	data []byte
 	t    testing.TB
 	path string
@@ -534,10 +535,20 @@ func newClassicFile(t testing.TB, sc oracleScenario) *classicFile {
 }
 
 func (c *classicFile) open() *whisper.Whisper {
+	c.t.Helper()
+	if c.w != nil {
+		return c.w
+	}
 	w, err := whisper.OpenWithOptions(c.path, &whisper.Options{InMemory: true, InMemoryContent: c.data, Now: func() time.Time { return time.Unix(int64(c.now), 0) }})
 	if err != nil {
 		c.t.Fatal(err)
 	}
+	c.w = w
+	c.t.Cleanup(func() {
+		if err := w.Close(); err != nil {
+			c.t.Error(err)
+		}
+	})
 	return w
 }
 
@@ -551,14 +562,10 @@ func (c *classicFile) update(now int, pts []store.Point) {
 	if err := w.UpdateMany(input); err != nil {
 		c.t.Fatal(err)
 	}
-	if err := w.Close(); err != nil {
-		c.t.Fatal(err)
-	}
 }
 
 func (c *classicFile) series(from int) *whisper.TimeSeries {
 	w := c.open()
-	defer w.Close()
 	ts, err := w.Fetch(from, c.now)
 	if err != nil || ts == nil {
 		c.t.Fatalf("classic fetch: %v", err)

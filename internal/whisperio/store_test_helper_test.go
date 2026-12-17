@@ -28,5 +28,10 @@ func openMemoryTestStore(t testing.TB, dir string, opts store.Options) (*store.S
 	if opts.MemTableSize <= 0 || opts.MemTableSize > 4<<20 {
 		opts.MemTableSize = 4 << 20
 	}
+	// These small stores do not exercise cache sharding. Each shard
+	// starts an eviction worker, even for stores holding a single metric.
+	if opts.TableCacheShards == 0 {
+		opts.TableCacheShards = 1
+	}
 	return store.Open(dir, opts.WithFS(testutil.MemoryStoreFS(t, dir, opts.IncrementalSource)))
 }

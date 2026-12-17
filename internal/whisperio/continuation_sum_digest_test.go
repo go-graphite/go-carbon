@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"reflect"
@@ -129,10 +130,9 @@ func TestSumDigestDifferential(t *testing.T) {
 							t.Fatalf("cycle %d window %v warm %d\ngot %+v\nwant %+v", cycle, window, warm, got, want)
 						}
 					}
-					copyKV := &sumTestIO{mapContinuationIO: mapContinuationIO{}}
-					for k, v := range kv.mapContinuationIO {
-						copyKV.mapContinuationIO[k] = append([]byte(nil), v...)
-					}
+					// The fixture replaces values on writes. Each copy
+					// owns its map and shares immutable value bytes.
+					copyKV := &sumTestIO{mapContinuationIO: maps.Clone(kv.mapContinuationIO)}
 					other, e := codec.SumDigest(ctx, copyKV, m, window[0], window[1], clock)
 					if e != nil {
 						t.Fatal(e)
@@ -254,7 +254,7 @@ func TestSumDigestReplicaVerdicts(t *testing.T) {
 	if reflect.DeepEqual(left.blocks, right.blocks) {
 		t.Fatal("replica fixture has identical physical block layouts")
 	}
-	compare := func() bool {
+	compare := func() (bool, [][]store.SumArchive) {
 		t.Helper()
 		sums := make([][]store.SumArchive, 2)
 		hashes := make([][][32]byte, 2)
@@ -276,33 +276,33 @@ func TestSumDigestReplicaVerdicts(t *testing.T) {
 		if equal != reflect.DeepEqual(hashes[0], hashes[1]) {
 			t.Fatal("sum/SHA verdict disagreement")
 		}
-		return equal
+		return equal, sums
 	}
-	if !compare() {
+	equal, previous := compare()
+	if !equal {
 		t.Fatal("different block layouts changed equality")
 	}
 	for _, value := range []float64{math.Copysign(0, -1), 0, math.NaN(), math.Inf(1), math.SmallestNonzeroFloat64, 71} {
 		ts := int64(start + 3*sumBucketSlots + 101)
 		for ri, kv := range replicas {
-			old, _ := sumOracle(t, kv, revisions[ri], now, 0, 0)
 			input := []store.Point{{Timestamp: ts, Value: value}, {Timestamp: ts, Value: value}}
 			if err := codec.Update(ctx, kv, revisions[ri], input, -1, clock, nil); err != nil {
 				t.Fatal(err)
 			}
 			revisions[ri].Revision++
-			equal := compare()
-			updated, _ := sumOracle(t, kv, revisions[ri], now, 0, 0)
-			if ri == 0 && equal && !reflect.DeepEqual(old, updated) {
+			equal, updated := compare()
+			if ri == 0 && equal && !reflect.DeepEqual(previous[ri], updated[ri]) {
 				t.Fatal("missed overwrite")
 			}
 			if ri == 1 && !equal {
 				t.Fatal("matching overwrite did not restore equality")
 			}
+			previous = updated
 		}
 	}
 	// Cache entries do not include partially expired buckets as time advances.
 	now = start + 200000 + 103
-	if !compare() {
+	if equal, _ := compare(); !equal {
 		t.Fatal("retention edge changed equality")
 	}
 	for _, kv := range replicas {

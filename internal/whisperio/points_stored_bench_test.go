@@ -18,7 +18,9 @@ import (
 // window keeps every iteration on the same descriptor-reading path.
 func BenchmarkColdPackPointsStored(b *testing.B) {
 	ctx := context.Background()
-	db, err := store.Open(b.TempDir(), coldOptions(&ContinuationCodec{}))
+	opts := coldOptions(&ContinuationCodec{})
+	opts.ColdPackPublicationNow = nil
+	db, err := store.Open(b.TempDir(), opts)
 	if err != nil {
 		b.Fatal(err)
 	}

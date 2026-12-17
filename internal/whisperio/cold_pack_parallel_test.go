@@ -44,6 +44,7 @@ func TestColdPackParallelSerialOracle(t *testing.T) {
 	// Real-codec fixtures flush SSTs. Pebble's global pool retains channels, so
 	// isolate virtual-clock work from other tests and repeated invocations.
 	if os.Getenv("COLD_PACK_PARALLEL_ORACLE_CHILD") != "1" {
+		t.Parallel()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestColdPackParallelSerialOracle$", "-test.timeout=2m")
@@ -59,8 +60,9 @@ func TestColdPackParallelSerialOracle(t *testing.T) {
 		parallelCodec := &parallelOracleCodec{}
 		open := func(dir string, codec *parallelOracleCodec) *store.Store {
 			opts := coldOptions(codec).WithFS(fs)
+			opts.TableCacheShards = 1
 			opts.Now = func() time.Time { return time.Unix(coldBase+14*86400, 0) }
-			db, err := openMemoryTestStore(t, dir, opts)
+			db, err := store.Open(dir, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -68,7 +70,7 @@ func TestColdPackParallelSerialOracle(t *testing.T) {
 			t.Cleanup(func() { db.Close() })
 			return db
 		}
-		serial, parallel := open("/serial", &parallelOracleCodec{}), open("/parallel", parallelCodec)
+		serial := open("/serial", &parallelOracleCodec{})
 		const count = store.ColdPackPageSize + 11
 		name := func(i int) string { return fmt.Sprintf("oracle.%03d", i) }
 		points := make([]store.Point, 10000)
@@ -80,15 +82,19 @@ func TestColdPackParallelSerialOracle(t *testing.T) {
 			if i%8 == 0 {
 				n = len(points)
 			}
-			for _, db := range []*store.Store{serial, parallel} {
-				if _, err := db.Create(ctx, store.MetricConfig{Name: name(i), Retentions: []store.Retention{{Step: 60, Count: 50000}, {Step: 3600, Count: 8760}}, AggregationMethod: store.Average}); err != nil {
-					t.Fatal(err)
-				}
-				if err := db.UpdateMany(ctx, name(i), points[:n]); err != nil {
-					t.Fatal(err)
-				}
+			if _, err := serial.Create(ctx, store.MetricConfig{Name: name(i), Retentions: []store.Retention{{Step: 60, Count: 50000}, {Step: 3600, Count: 8760}}, AggregationMethod: store.Average}); err != nil {
+				t.Fatal(err)
+			}
+			if err := serial.UpdateMany(ctx, name(i), points[:n]); err != nil {
+				t.Fatal(err)
 			}
 		}
+		// The writer and the parallel planner each get a private store
+		// over the same initial persisted data.
+		if err := serial.Checkpoint("/parallel"); err != nil {
+			t.Fatal(err)
+		}
+		parallel := open("/parallel", parallelCodec)
 		planned, written := make(chan struct{}), make(chan error, 1)
 		var once sync.Once
 		parallelCodec.afterPlan = func(ctx context.Context, metric string) error {

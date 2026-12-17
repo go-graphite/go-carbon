@@ -171,15 +171,16 @@ func mergeDiffAfter(r *rand.Rand, now int64) [][]store.Point {
 	return mergeDiffCalls(r, mergeDiffPoints(r, now, now+3600, now+3600, 0.02), r.Intn(2) == 0)
 }
 
-func openMergeDiffStore(t *testing.T, clock func() time.Time) *store.Store {
+func openMergeDiffStore(t *testing.T, fs vfs.FS, dir string, clock func() time.Time) *store.Store {
 	t.Helper()
-	fs := vfs.NewMem()
 	const originals = "/originals"
 	if err := fs.MkdirAll(originals, 0750); err != nil {
 		t.Fatal(err)
 	}
-	opts := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour, Now: clock, Continuation: &whisperio.ContinuationCodec{DirectLateWrites: true}, IncrementalSource: originals, TimeBuckets: true}
-	s, err := store.Open("/pool", opts.WithFS(fs))
+	opts := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, TableCacheShards: 1,
+		SyncInterval: time.Hour, Now: clock, Continuation: &whisperio.ContinuationCodec{DirectLateWrites: true},
+		IncrementalSource: originals, TimeBuckets: true}
+	s, err := store.Open(dir, opts.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,22 +203,20 @@ func writeMergeDiff(t *testing.T, s *store.Store, config store.MetricConfig, cal
 	}
 }
 
-// seedMergeDiff writes compressed names directly to each destination. It
+// seedMergeDiff writes compressed names directly to the destination. It
 // stages each classic name's first n calls in a scratch store, imports them
 // with RestoreArchives, and writes the remaining live calls on top.
-func seedMergeDiff(t *testing.T, cases []mergeDiffCase, now func() time.Time, pick func(mergeDiffCase) ([][]store.Point, int), set func(c mergeDiffCase, call int), dsts ...*store.Store) {
+func seedMergeDiff(t *testing.T, cases []mergeDiffCase, now func() time.Time, pick func(mergeDiffCase) ([][]store.Point, int), set func(c mergeDiffCase, call int), dst *store.Store) {
 	t.Helper()
 	for _, c := range cases {
 		calls, n := pick(c)
 		if n == 0 {
-			for _, dst := range dsts {
-				writeMergeDiffAt(t, dst, c.config, calls, func(i int) { set(c, i) })
-			}
+			writeMergeDiffAt(t, dst, c.config, calls, func(i int) { set(c, i) })
 		}
 	}
 
 	ctx := context.Background()
-	scratch := openMergeDiffStore(t, now)
+	scratch := openMergeDiffStore(t, vfs.NewMem(), "/pool", now)
 	var names []string
 	for _, c := range cases {
 		calls, n := pick(c)
@@ -226,10 +225,8 @@ func seedMergeDiff(t *testing.T, cases []mergeDiffCase, now func() time.Time, pi
 		}
 		writeMergeDiffAt(t, scratch, c.config, calls[:n], func(i int) { set(c, i) })
 		names = append(names, c.config.Name)
-		for _, dst := range dsts {
-			if _, err := dst.Create(ctx, c.config); err != nil {
-				t.Fatal(err)
-			}
+		if _, err := dst.Create(ctx, c.config); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if len(names) > 0 {
@@ -237,15 +234,9 @@ func seedMergeDiff(t *testing.T, cases []mergeDiffCase, now func() time.Time, pi
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, dst := range dsts {
-			batch := slices.Clone(records)
-			for i := range batch {
-				batch[i].Keys = slices.Clone(batch[i].Keys)
-			}
-			dst.SetTransferMergeAppendForTest(false)
-			if _, err := dst.ImportTransfer(ctx, batch); err != nil {
-				t.Fatal(err)
-			}
+		dst.SetTransferMergeAppendForTest(false)
+		if _, err := dst.ImportTransfer(ctx, records); err != nil {
+			t.Fatal(err)
 		}
 	}
 	for _, c := range cases {
@@ -253,9 +244,7 @@ func seedMergeDiff(t *testing.T, cases []mergeDiffCase, now func() time.Time, pi
 		if n == 0 {
 			continue
 		}
-		for _, dst := range dsts {
-			writeMergeDiffAt(t, dst, c.config, calls[n:], func(i int) { set(c, n+i) })
-		}
+		writeMergeDiffAt(t, dst, c.config, calls[n:], func(i int) { set(c, n+i) })
 	}
 }
 
@@ -326,8 +315,9 @@ func TestTransferMergeAppendMatchesRestore(t *testing.T) {
 			r := rand.New(rand.NewSource(int64(round) + 1))
 			cases := make([]mergeDiffCase, names)
 			list := make([]string, names)
-			source := openMergeDiffStore(t, sourceNow)
-			oldPath, newPath := openMergeDiffStore(t, targetNow), openMergeDiffStore(t, targetNow)
+			source := openMergeDiffStore(t, vfs.NewMem(), "/pool", sourceNow)
+			targetFS := vfs.NewMem()
+			oldPath := openMergeDiffStore(t, targetFS, "/restore", targetNow)
 			oldPath.SetTransferMergeAppendForTest(false)
 			for i := range cases {
 				list[i] = fmt.Sprintf("merge.diff.r%d.n%03d", round, i)
@@ -347,13 +337,19 @@ func TestTransferMergeAppendMatchesRestore(t *testing.T) {
 				})
 				t.Run("targets", func(t *testing.T) {
 					seedMergeDiff(t, cases, targetNow, func(c mergeDiffCase) ([][]store.Point, int) { return c.target, c.targetClassic },
-						func(c mergeDiffCase, k int) { targetClock.Store(c.at(true, k, base)) }, oldPath, newPath)
+						func(c mergeDiffCase, k int) { targetClock.Store(c.at(true, k, base)) }, oldPath)
 				})
 			}) {
 				return
 			}
 			sourceClock.Store(base)
 			targetClock.Store(base)
+			// Both paths start with identical persisted keys. The checkpoint
+			// shares immutable SSTs and gives the append path its own WAL.
+			if err := oldPath.Checkpoint("/append"); err != nil {
+				t.Fatal(err)
+			}
+			newPath := openMergeDiffStore(t, targetFS, "/append", targetNow)
 			newPath.SetTransferMergeAppendForTest(true)
 			ns0, os0 := newPath.Stats(), oldPath.Stats()
 			records, err := source.ExportTransfer(ctx, list)

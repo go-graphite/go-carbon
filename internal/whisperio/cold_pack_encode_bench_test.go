@@ -33,6 +33,7 @@ func TestColdPackEncodeThroughput(t *testing.T) {
 			const count = 12288
 			now := time.Unix(coldBase+count*60+3600, 0)
 			opts := coldOptions(&ContinuationCodec{ReuseBlockKeys: true})
+			opts.ColdPackPublicationNow = nil
 			opts.Now = func() time.Time { return now }
 			opts.CacheSize = 8 << 20
 			opts.MemTableSize = 8 << 20

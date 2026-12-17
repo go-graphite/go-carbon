@@ -16,7 +16,7 @@ import (
 
 func openDirectTestStore(t testing.TB, buckets, direct bool, clockNow *int) *store.Store {
 	t.Helper()
-	db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, TimeBuckets: buckets,
+	db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, TimeBuckets: buckets, FetchSharedIterator: true,
 		Continuation: &ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: direct},
 		Now:          func() time.Time { return time.Unix(int64(*clockNow), 0) }, SyncInterval: time.Hour, CacheSize: 64 << 20, MemTableSize: 16 << 20})
 	if err != nil {

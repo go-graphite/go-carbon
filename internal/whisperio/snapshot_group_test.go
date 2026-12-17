@@ -117,10 +117,10 @@ func TestSnapshotGroupMatchesCurrentReader(t *testing.T) {
 
 func TestSnapshotGroupCodecBitExact(t *testing.T) {
 	ctx := context.Background()
+	m, kv, base := tailClassicSeed(t, store.Last, .5)
 	for _, buckets := range []bool{false, true} {
 		for _, compressed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("bucketed=%t/compressed=%t", buckets, compressed), func(t *testing.T) {
-				m, kv, base := tailClassicSeed(t, store.Last, .5)
 				var io store.ContinuationIO = kv
 				if buckets {
 					io = bucketedMapIO{kv}

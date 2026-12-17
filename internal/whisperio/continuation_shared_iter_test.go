@@ -5,10 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
-	"reflect"
-	"sort"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,14 +15,22 @@ import (
 	whisper "github.com/go-graphite/go-whisper"
 )
 
+// Snapshots of operation, key, value and error preserve raw bytes even if
+// the codec reuses a buffer. Quote the bytes only when reporting a mismatch.
+type recordedCall [4]string
+
 // recordingIO logs every call the codec makes and what it observed.
 type recordingIO struct {
 	store.ContinuationIO
-	log *[]string
+	log *[]recordedCall
 }
 
-func (r recordingIO) add(format string, args ...any) {
-	*r.log = append(*r.log, fmt.Sprintf(format, args...))
+func (r recordingIO) add(op string, key, value []byte, err error) {
+	message := "<nil>"
+	if err != nil {
+		message = err.Error()
+	}
+	*r.log = append(*r.log, recordedCall{op, string(key), string(value), message})
 }
 
 func (r recordingIO) TimeBuckets() bool {
@@ -33,47 +40,47 @@ func (r recordingIO) TimeBuckets() bool {
 
 func (r recordingIO) Get(key []byte) ([]byte, error) {
 	value, err := r.ContinuationIO.Get(key)
-	r.add("get %q = %q %v", key, value, err)
+	r.add("get", key, value, err)
 	return value, err
 }
 
 func (r recordingIO) Probe(key []byte) ([]byte, error) {
 	value, err := r.ContinuationIO.(store.ContinuationProber).Probe(key)
-	r.add("probe %q = %q %v", key, value, err)
+	r.add("probe", key, value, err)
 	return value, err
 }
 
 func (r recordingIO) Set(key, value []byte) error {
 	err := r.ContinuationIO.Set(key, value)
-	r.add("set %q %q %v", key, value, err)
+	r.add("set", key, value, err)
 	return err
 }
 
 func (r recordingIO) Delete(key []byte) error {
 	err := r.ContinuationIO.Delete(key)
-	r.add("delete %q %v", key, err)
+	r.add("delete", key, nil, err)
 	return err
 }
 
 func (r recordingIO) DeletePrefix(prefix []byte) error {
 	err := r.ContinuationIO.DeletePrefix(prefix)
-	r.add("delete prefix %q %v", prefix, err)
+	r.add("delete prefix", prefix, nil, err)
 	return err
 }
 
 func (r recordingIO) Visit(prefix []byte, visit func([]byte, []byte) error) error {
 	err := r.ContinuationIO.Visit(prefix, func(key, value []byte) error {
-		r.add("visit %q: %q = %q", prefix, key, value)
+		*r.log = append(*r.log, recordedCall{"visit", string(prefix), string(key), string(value)})
 		return visit(key, value)
 	})
-	r.add("visit %q end %v", prefix, err)
+	r.add("visit end", prefix, nil, err)
 	return err
 }
 
 // recordingCodec records the io traffic of each update.
 type recordingCodec struct {
 	*ContinuationCodec
-	log []string
+	log []recordedCall
 }
 
 func (c *recordingCodec) Update(ctx context.Context, kv store.ContinuationIO, m store.Metadata, input []store.Point, retention int, clock func() time.Time, maintenance *store.ContinuationMaintenance) error {
@@ -86,51 +93,55 @@ func (c *recordingCodec) Update(ctx context.Context, kv store.ContinuationIO, m 
 // per read.
 func TestContinuationSharedUpdateIteratorMatchesPointLookups(t *testing.T) {
 	t.Parallel()
+	// Both layouts import the same immutable compressed source files.
+	const base = int64(1792432631)
+	seedClock := func() time.Time { return time.Unix(base+2, 0) }
+	sourceDir := t.TempDir()
+	const metrics = 4
+	for i := 0; i < metrics; i++ {
+		w, err := whisper.CreateWithOptions(filepath.Join(sourceDir, fmt.Sprintf("m%d.wsp", i)), whisper.MustParseRetentionDefs("1s:5m,10s:1h,1m:1d"), whisper.Average, .5,
+			&whisper.Options{Compressed: true, OutOfOrder: true, PointsPerBlock: 40, Now: seedClock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seed []*whisper.TimeSeriesPoint
+		for age := 200; age > 0; age-- {
+			seed = append(seed, &whisper.TimeSeriesPoint{Time: int(base) - age, Value: float64(age*i) + .5})
+		}
+		if err := errors.Join(w.UpdateMany(seed), w.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var captures [metrics]store.Snapshot
+	for i := range captures {
+		name := fmt.Sprintf("m%d", i)
+		capture, err := ReadSnapshotIn(t.Context(), name, filepath.Join(sourceDir, name+".wsp"), sourceDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		captures[i] = capture
+	}
+	var cases sync.WaitGroup
+	defer cases.Wait()
 	for _, buckets := range []bool{false, true} {
-		t.Run(fmt.Sprintf("buckets=%v", buckets), func(t *testing.T) {
-			t.Parallel()
+		run := func(t *testing.T) {
 			ctx := context.Background()
-			const base = int64(1792432631)
-			now := time.Unix(base+2, 0)
+			now := seedClock()
 			clock := func() time.Time { return now }
 			root := t.TempDir()
-			sourceDir := filepath.Join(root, "source")
-			if err := os.Mkdir(sourceDir, 0700); err != nil {
-				t.Fatal(err)
-			}
-			const metrics = 4
-			for i := 0; i < metrics; i++ {
-				w, err := whisper.CreateWithOptions(filepath.Join(sourceDir, fmt.Sprintf("m%d.wsp", i)), whisper.MustParseRetentionDefs("1s:5m,10s:1h,1m:1d"), whisper.Average, .5,
-					&whisper.Options{Compressed: true, OutOfOrder: true, PointsPerBlock: 40, Now: clock})
-				if err != nil {
-					t.Fatal(err)
-				}
-				var seed []*whisper.TimeSeriesPoint
-				for age := 200; age > 0; age-- {
-					seed = append(seed, &whisper.TimeSeriesPoint{Time: int(base) - age, Value: float64(age*i) + .5})
-				}
-				if err := errors.Join(w.UpdateMany(seed), w.Close()); err != nil {
-					t.Fatal(err)
-				}
-			}
 			var codecs [2]*recordingCodec
 			var dbs [2]*store.Store
 			for side := range dbs {
 				codecs[side] = &recordingCodec{ContinuationCodec: &ContinuationCodec{ReuseBlockKeys: true}}
 				db, err := openMemoryTestStore(t, filepath.Join(root, fmt.Sprintf("shared%d", side)), store.Options{ExactBlocks: true, Continuation: codecs[side], IncrementalSource: sourceDir,
 					TimeBuckets: buckets, Now: clock, SyncInterval: time.Hour, MemTableSize: 1 << 20, BloomFilterBits: 10, L0TargetFileSize: 4 << 10,
-					L0CompactionThreshold: 8, UpdatePointLookups: side == 1})
+					L0CompactionThreshold: 8, UpdatePointLookups: side == 1, FetchSharedIterator: true})
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer db.Close()
 				dbs[side] = db
-				for i := 0; i < metrics; i++ {
-					name := fmt.Sprintf("m%d", i)
-					capture, err := ReadSnapshotIn(ctx, name, filepath.Join(sourceDir, name+".wsp"), root)
-					if err != nil {
-						t.Fatal(err)
-					}
+				for _, capture := range captures {
 					staged, err := db.StageFileSnapshot(ctx, capture)
 					if err != nil {
 						t.Fatal(err)
@@ -154,21 +165,34 @@ func TestContinuationSharedUpdateIteratorMatchesPointLookups(t *testing.T) {
 					input = append(input, store.Point{Timestamp: stamp - 40 - int64(seq%7), Value: 111}, store.Point{Timestamp: stamp - 290, Value: 222})
 				}
 				merge := seq%17 == 16
+				// The stores have independent write state. Advance both
+				// before comparing this round's traffic or moving the clock.
+				var updates sync.WaitGroup
+				var errs [2]error
 				for side, db := range dbs {
-					codecs[side].log = codecs[side].log[:0]
-					if err := db.UpdateManyMaintained(ctx, name, input, store.ContinuationMaintenance{MinPoints: 1, Allow: func() bool { return merge }}); err != nil {
+					points := slices.Clone(input)
+					updates.Go(func() {
+						codecs[side].log = codecs[side].log[:0]
+						errs[side] = db.UpdateManyMaintained(ctx, name, points, store.ContinuationMaintenance{MinPoints: 1, Allow: func() bool { return merge }})
+					})
+				}
+				updates.Wait()
+				for side, err := range errs {
+					if err != nil {
 						t.Fatalf("update %d side %d: %v", seq, side, err)
 					}
 				}
-				// flush writes each file in map order, so compare the calls as
-				// multisets: its files' keys are disjoint.
-				for _, c := range codecs {
-					sort.Strings(c.log)
+				if !slices.Equal(codecs[0].log, codecs[1].log) {
+					// Flush writes disjoint files in map order. Sort only
+					// when the two sequences may differ in order.
+					for _, c := range codecs {
+						slices.SortFunc(c.log, func(a, b recordedCall) int { return slices.Compare(a[:], b[:]) })
+					}
 				}
-				if !reflect.DeepEqual(codecs[0].log, codecs[1].log) {
+				if !slices.Equal(codecs[0].log, codecs[1].log) {
 					for i := range min(len(codecs[0].log), len(codecs[1].log)) {
 						if codecs[0].log[i] != codecs[1].log[i] {
-							t.Fatalf("update %d call %d: shared %s, lookups %s", seq, i, codecs[0].log[i], codecs[1].log[i])
+							t.Fatalf("update %d call %d: shared %q, lookups %q", seq, i, codecs[0].log[i], codecs[1].log[i])
 						}
 					}
 					t.Fatalf("update %d: %d calls through the shared iterator, %d through lookups", seq, len(codecs[0].log), len(codecs[1].log))
@@ -206,6 +230,7 @@ func TestContinuationSharedUpdateIteratorMatchesPointLookups(t *testing.T) {
 					}
 				}
 			}
-		})
+		}
+		cases.Go(func() { t.Run(fmt.Sprintf("buckets=%v", buckets), run) })
 	}
 }
