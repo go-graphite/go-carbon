@@ -65,6 +65,17 @@ func TestSparseMatcherCandidates(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
+	fileBlocks, err := OpenBlocks(t.Context(), filepath.Join(root, "examples", "history"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := closeBlocks(fileBlocks); err != nil {
+			t.Error(err)
+		}
+	})
+	fileBlock := fileBlocks[0]
+	CacheIndexLookups(fileBlocks, 1<<20)
 	endpoint := s3fixture.Open(t, root)
 	cfg := S3Config{Client: endpoint.Client, Bucket: "examples", Prefix: "history", CacheDir: t.TempDir(),
 		HeaderCacheBytes: 64 << 10, PageCacheBytes: 4 * pageBytes}
@@ -139,6 +150,11 @@ func TestSparseMatcherCandidates(t *testing.T) {
 					t.Fatalf("sparse candidate walk matched %d, full walk matched %d", len(got), len(want))
 				}
 			}
+			for range 2 {
+				if got := read(fileBlock, tc.matchers); !slices.Equal(got, want) {
+					t.Fatalf("file candidate walk matched %d, full walk matched %d", len(got), len(want))
+				}
+			}
 			// Exercise the full postings path even when this fixture has a
 			// small enough seed for the candidate planner.
 			native, err := oracle.matchingPostings(t.Context(), tc.matchers)
@@ -162,6 +178,14 @@ func TestSparseMatcherCandidates(t *testing.T) {
 
 	sparse := block.index.(*sparseIndex)
 	ms := []*labels.Matcher{metric, m(labels.MatchRegexp, ".*0257")}
+	fileCandidates, check, err := fileBlock.matching(t.Context(), ms)
+	if err != nil || fileCandidates == nil || !check {
+		t.Fatalf("file candidate path = %v, check %t, err %v", fileCandidates, check, err)
+	}
+	fileRefs, err := index.ExpandPostings(fileCandidates)
+	if err != nil || len(fileRefs) != 2*postingStride+4 {
+		t.Fatalf("file candidate path returned %d refs before recheck, err %v", len(fileRefs), err)
+	}
 	candidates, err := sparse.candidatePostings(t.Context(), ms)
 	if err != nil || candidates == nil {
 		t.Fatalf("expected bounded candidate postings, got %v, %v", candidates, err)
@@ -187,8 +211,8 @@ func TestSparseMatcherCandidates(t *testing.T) {
 			t.Fatalf("filtered cache visit: got %v, want %v", got, want)
 		}
 	}
-	postings, pending, err := filtered.visitPostings(t.Context(), ms)
-	if err != nil || pending.block != nil {
+	postings, check, pending, err := filtered.visitPostings(t.Context(), ms)
+	if err != nil || check || pending.block != nil {
 		t.Fatalf("filtered postings cache miss: pending=%v, err=%v", pending.block != nil, err)
 	}
 	saved, err := index.ExpandPostings(postings)

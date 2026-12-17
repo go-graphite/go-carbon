@@ -112,12 +112,12 @@ func (c *lookupCache[K, V]) put(key K, value V, bytes int64) {
 }
 
 // visitPostings returns a key only when the visit can publish the final
-// references. Sparse candidate postings are a superset, so cache them only
+// references. Candidate postings can be a superset, so cache them only
 // after labels have been checked and the walk has completed.
-func (b *Block) visitPostings(ctx context.Context, matchers []*labels.Matcher) (index.Postings, postingsKey, error) {
+func (b *Block) visitPostings(ctx context.Context, matchers []*labels.Matcher) (index.Postings, bool, postingsKey, error) {
 	if b.lookups == nil {
-		postings, err := b.matching(ctx, matchers)
-		return postings, postingsKey{}, err
+		postings, checkLabels, err := b.matching(ctx, matchers)
+		return postings, checkLabels, postingsKey{}, err
 	}
 	var encoded []byte
 	for _, matcher := range matchers {
@@ -129,10 +129,10 @@ func (b *Block) visitPostings(ctx context.Context, matchers []*labels.Matcher) (
 	}
 	key := postingsKey{block: b, matchers: string(encoded)}
 	if refs, ok := b.lookups.postings.get(key); ok {
-		return index.NewListPostings(refs), postingsKey{}, ctx.Err()
+		return index.NewListPostings(refs), false, postingsKey{}, ctx.Err()
 	}
-	postings, err := b.matching(ctx, matchers)
-	return postings, key, err
+	postings, checkLabels, err := b.matching(ctx, matchers)
+	return postings, checkLabels, key, err
 }
 
 func (b *Block) visitSeries(ctx context.Context, ref storage.SeriesRef, builder *labels.ScratchBuilder,
