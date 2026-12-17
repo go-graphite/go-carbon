@@ -370,6 +370,11 @@ mount's preparation. S3 mounts also retain their `startup-timeout` cap
 history deadline fails startup so the listener cannot serve partial
 answers. Restart the listener after changing the mount or boundary.
 
+`header-cache-bytes` bounds the sparse index headers kept in `cache-dir`,
+one per block, and accepts up to 1 TiB. Size it for every block the
+tenant keeps: one production week of 160 blocks used about 2 GiB. Startup
+fails when the headers do not fit.
+
 ### Follow a live bucket
 
 Set a positive `sync-interval` on a history tenant to refresh from

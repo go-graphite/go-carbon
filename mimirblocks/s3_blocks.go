@@ -43,8 +43,11 @@ func (cfg S3Config) Validate() error {
 	if !filepath.IsAbs(cfg.CacheDir) {
 		return errors.New("S3 cache-dir must be absolute")
 	}
-	if cfg.HeaderCacheBytes <= 0 || cfg.HeaderCacheBytes > 1<<30 {
-		return errors.New("S3 header-cache-bytes must be between 1 byte and 1 GiB")
+	// Sparse headers live on local disk, one per block, like Mimir's
+	// store-gateway index headers. One production week of 160 blocks needed
+	// about 2 GiB, so the bound matches the other disk caches.
+	if cfg.HeaderCacheBytes <= 0 || cfg.HeaderCacheBytes > 1<<40 {
+		return errors.New("S3 header-cache-bytes must be between 1 byte and 1 TiB")
 	}
 	if cfg.PageCacheBytes < 0 || cfg.PageCacheBytes > 1<<30 {
 		return errors.New("S3 page-cache-bytes must be between 0 and 1 GiB")

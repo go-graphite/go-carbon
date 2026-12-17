@@ -130,6 +130,18 @@ func TestS3SparseHeaderRestartAndRecovery(t *testing.T) {
 	}
 }
 
+func TestS3ConfigHeaderBudgetAboveOneGiB(t *testing.T) {
+	cfg := S3Config{Bucket: "examples", Prefix: "archive/team", CacheDir: t.TempDir(), HeaderCacheBytes: 4 << 30}
+	cfg.Client.Region = "us-east-1"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("4 GiB header budget rejected: %v", err)
+	}
+	cfg.HeaderCacheBytes = 1<<40 + 1
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "header-cache-bytes") {
+		t.Fatalf("header budget above 1 TiB accepted: %v", err)
+	}
+}
+
 func TestS3RangeAndCacheLimits(t *testing.T) {
 	root := t.TempDir()
 	file := s3TestBlock(t, filepath.Join(root, "examples", "archive", "team"), "sample")
