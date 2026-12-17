@@ -33,6 +33,11 @@ func (c *writeSeriesCollector) reserveFloats(body []byte) {
 	}
 	estimate := len(body) * sampleSize / (len(body) - len(rest))
 	c.batch = make([]prom.WriteSeries, 0, min(4096, estimate+estimate/8))
+	// The labels at a sorted position often have the same name throughout
+	// a batch. Keep the validated names only for this request.
+	if !c.allowUTF8 {
+		c.validNames = make([]string, 32)
+	}
 }
 
 // Decode ordinary RW1 floats into reusable scratch. The owner retries with
@@ -113,9 +118,13 @@ func unexpectedRW2Field(num protowire.Number) error {
 
 func decodeSeries(body []byte, ls []prom.Label, data []points.Point, rich, exemplars bool) ([]prom.Label, []points.Point, error) {
 	for len(body) != 0 {
-		num, typ, n := consumeWriteTag(body)
-		if n < 0 {
-			return nil, nil, protowire.ParseError(n)
+		tag := body[0]
+		num, typ, n := protowire.Number(tag>>3), protowire.BytesType, 1
+		if tag != 0x0a && tag != 0x12 {
+			num, typ, n = consumeWriteTag(body)
+			if n < 0 {
+				return nil, nil, protowire.ParseError(n)
+			}
 		}
 		body = body[n:]
 		if num == 4 || rich && (num == 6 || num == 3 && exemplars) {
@@ -179,6 +188,22 @@ func wrongWriteWireType(typ protowire.Type, field string) error {
 }
 
 func decodeLabelFields(b []byte) (prom.Label, error) {
+	// Generated RW1 labels normally contain exactly Name and Value, with
+	// one-byte field lengths. The general decoder preserves field ordering,
+	// duplicate fields, unknown fields and errors for every other shape.
+	if len(b) >= 4 && b[0] == 0x0a {
+		nameLen := int(b[1])
+		valueTag := 2 + nameLen
+		if nameLen < 128 && valueTag+2 <= len(b) && b[valueTag] == 0x12 {
+			valueLen := int(b[valueTag+1])
+			if valueLen < 128 && valueTag+2+valueLen == len(b) {
+				return prom.Label{
+					Name:  unsafe.String(unsafe.SliceData(b[2:valueTag]), nameLen),
+					Value: unsafe.String(unsafe.SliceData(b[valueTag+2:]), valueLen),
+				}, nil
+			}
+		}
+	}
 	var l prom.Label
 	for len(b) > 0 {
 		num, typ, n := consumeWriteTag(b)

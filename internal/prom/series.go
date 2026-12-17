@@ -9,6 +9,7 @@ package prom
 
 import (
 	"cmp"
+	"encoding/binary"
 	"errors"
 	"iter"
 	"slices"
@@ -45,6 +46,37 @@ func appendEscaped(dst []byte, s string) []byte {
 		start = i + 1
 	}
 	return append(dst, s[start:]...)
+}
+
+// appendLegacyWriteValue skips eight safe ASCII bytes at a time in the
+// ordinary remote-write path. The byte-wise encoder handles the rest.
+func appendLegacyWriteValue(dst []byte, s string) []byte {
+	const lanes = 0x0101010101010101
+	const high = 0x80 * lanes
+	i := 0
+	for len(s)-i >= 8 {
+		word := binary.LittleEndian.Uint64([]byte(s[i : i+8]))
+		if word&high != 0 {
+			break
+		}
+		lower := word | 0x20*lanes
+		letters := asciiRange(lower, 'a'*lanes, 'z'*lanes)
+		digits := asciiRange(word, '0'*lanes, '9'*lanes)
+		dash := asciiRange(word, '-'*lanes, '-'*lanes)
+		underscore := asciiRange(word, '_'*lanes, '_'*lanes)
+		if (letters|digits|dash|underscore)&high != high {
+			break
+		}
+		i += 8
+	}
+	return appendEscaped(append(dst, s[:i]...), s[i:])
+}
+
+// asciiRange sets the high bit of each byte in the inclusive range. With
+// inputs below 128, the additions and subtractions cannot cross byte lanes.
+func asciiRange(word, low, high uint64) uint64 {
+	const top = 0x8080808080808080
+	return (word + (top - low)) & ((top + high) - word)
 }
 
 func unescape(s string) (string, error) {
@@ -139,7 +171,11 @@ func appendValidatedName(dst []byte, tenant, metric string, labels []Label, lega
 			dst = appendEscaped(dst, l.Name)
 		}
 		dst = append(dst, ':')
-		dst = appendEscaped(dst, l.Value)
+		if legacy {
+			dst = appendLegacyWriteValue(dst, l.Value)
+		} else {
+			dst = appendEscaped(dst, l.Value)
+		}
 		n++
 	}
 	if n == 0 {

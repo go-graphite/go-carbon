@@ -88,3 +88,17 @@ func FuzzNameRoundTrip(f *testing.F) {
 		checkNameRoundTrip(t, tenant, []Label{{"z", z}, {NameLabel, metric}, {"a", a}, {"empty", ""}})
 	})
 }
+
+func TestLegacyWriteValueEncoding(t *testing.T) {
+	for i := range 24 {
+		for value := range 256 {
+			input := []byte("Ab09_-ZzaB89_-yYaA01_-Bz")
+			input[i] = byte(value)
+			got := string(appendLegacyWriteValue([]byte("prefix:"), string(input)))
+			want := string(appendEscaped([]byte("prefix:"), string(input)))
+			if got != want {
+				t.Fatalf("byte %#x at %d: %q, want %q", value, i, got, want)
+			}
+		}
+	}
+}

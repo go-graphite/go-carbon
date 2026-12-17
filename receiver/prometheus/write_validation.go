@@ -66,7 +66,7 @@ func (rcv *Receiver) writeTenant(r *http.Request) (string, int, error) {
 
 const tenantLimitHelp = ". To adjust the related per-tenant limit, configure -%s, or contact your service administrator."
 
-func validateWriteSeriesLabels(ls []prom.Label, bounds writeLabelBounds, scheme model.ValidationScheme) (string, error) {
+func validateWriteSeriesLabels(ls []prom.Label, bounds writeLabelBounds, scheme model.ValidationScheme, validNames []string) (string, error) {
 	metric, metricIndex := "", -1
 	for i, l := range ls {
 		if l.Name == prom.NameLabel {
@@ -104,8 +104,9 @@ func validateWriteSeriesLabels(ls []prom.Label, bounds writeLabelBounds, scheme 
 			kind, len(ls), maxLabels, text, ellipsis, id, "validation."+id)
 	}
 	for i, l := range ls {
+		known := i < len(validNames) && l.Name != "" && validNames[i] == l.Name
 		switch {
-		case !scheme.IsValidLabelName(l.Name):
+		case !known && !scheme.IsValidLabelName(l.Name):
 			return "", fmt.Errorf("received a series with an invalid label: '%.200s' series: '%.200s' (err-mimir-label-invalid)", l.Name, series())
 		case len(l.Name) > bounds.nameLength:
 			return "", fmt.Errorf("received a series whose label name length exceeds the limit, label: '%.200s' series: '%.200s' (err-mimir-label-name-too-long)"+tenantLimitHelp,
@@ -117,6 +118,9 @@ func validateWriteSeriesLabels(ls []prom.Label, bounds writeLabelBounds, scheme 
 				len(l.Value), bounds.valueLength, l.Name, l.Value, series(), "validation.max-length-label-value")
 		case i > 0 && ls[i-1].Name == l.Name:
 			return "", fmt.Errorf("received a series with duplicate label name, label: '%.200s' series: '%.200s' (err-mimir-duplicate-label-names)", l.Name, series())
+		}
+		if i < len(validNames) {
+			validNames[i] = l.Name
 		}
 	}
 	return metric, nil
@@ -166,6 +170,7 @@ type writeSeriesCollector struct {
 	batch          []prom.WriteSeries
 	name           []byte
 	labels         labels.ScratchBuilder
+	validNames     []string
 	nameBlock      []byte
 	pointBlock     []points.Point
 	rejected       error
@@ -215,7 +220,7 @@ func (c *writeSeriesCollector) seriesName(ls []prom.Label) (string, []prom.Label
 	if c.allowUTF8 {
 		scheme = model.UTF8Validation
 	}
-	metric, err := validateWriteSeriesLabels(ls, c.bounds, scheme)
+	metric, err := validateWriteSeriesLabels(ls, c.bounds, scheme, c.validNames)
 	if err != nil {
 		c.reject(err)
 		return "", nil
