@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -39,6 +40,13 @@ type journalObjectTestServer struct {
 	put           func(http.ResponseWriter, *http.Request, func())
 	checkpointPut func(http.ResponseWriter, *http.Request, []byte, func())
 	gets          []string
+}
+
+// Snapshot only the object map. Fault cases clone any body they mutate.
+func (s *journalObjectTestServer) snapshot() map[string]journalObject {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.objects)
 }
 
 func (s *journalObjectTestServer) setPut(put func(http.ResponseWriter, *http.Request, func())) {
@@ -247,8 +255,10 @@ func TestPrometheusS3JournalACKAndOwnership(t *testing.T) {
 }
 
 func TestPrometheusS3JournalRetry(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"reject", "timeout-before-put", "timeout-after-put", "missing-put-checksum"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			objects, cfg := journalStoreTest(t)
 			owner := openJournalTestStore(t, cfg)
 			objects.setPut(func(w http.ResponseWriter, r *http.Request, persist func()) {

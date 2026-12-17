@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -46,6 +47,7 @@ func writeIncrementTestSeal(t *testing.T, cfg PrometheusConfig, ts int64, bits u
 }
 
 func TestPrometheusS3CheckpointMixedFormats(t *testing.T) {
+	t.Parallel()
 	objects, cfg := checkpointStoreTest(t)
 	const negativeZero = 1 << 63
 	const payloadNaN = 0x7ff800000000003a
@@ -86,6 +88,7 @@ func TestPrometheusS3CheckpointMixedFormats(t *testing.T) {
 }
 
 func TestPrometheusS3CheckpointIncrementFailure(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"before-put", "during-put", "before-pointer", "after-pointer"} {
 		t.Run(stage, func(t *testing.T) {
 			objects, cfg := checkpointStoreTest(t)
@@ -131,15 +134,19 @@ func TestPrometheusS3CheckpointIncrementFailure(t *testing.T) {
 }
 
 func TestPrometheusS3CheckpointInvalidIncrement(t *testing.T) {
+	t.Parallel()
+	objects, cfg := checkpointStoreTest(t)
+	writeIncrementTestSeal(t, cfg, 1, 0)
+	cfg.IntakeCheckpointIncrementalWrites = true
+	writeIncrementTestSeal(t, cfg, 2, 1)
+	writeIncrementTestSeal(t, cfg, 3, 2)
+	seed := objects.snapshot()
 	for _, fault := range []string{"missing-base", "missing-increment", "corrupt", "truncated", "reordered"} {
 		t.Run(fault, func(t *testing.T) {
-			objects, cfg := checkpointStoreTest(t)
-			writeIncrementTestSeal(t, cfg, 1, 0)
-			cfg.IntakeCheckpointIncrementalWrites = true
-			writeIncrementTestSeal(t, cfg, 2, 1)
-			writeIncrementTestSeal(t, cfg, 3, 2)
-
+			// Checkpoints bind to the endpoint, so reuse the server and
+			// replace its namespace before bootstrapping each fresh root.
 			objects.mu.Lock()
+			objects.objects = maps.Clone(seed)
 			var base, first, last string
 			for key := range objects.objects {
 				switch {
@@ -164,6 +171,7 @@ func TestPrometheusS3CheckpointInvalidIncrement(t *testing.T) {
 				object := objects.objects[last]
 				switch fault {
 				case "corrupt":
+					object.data = slices.Clone(object.data)
 					object.data[len(object.data)/2] ^= 1
 				case "truncated":
 					object.data = object.data[:len(object.data)/2]
@@ -176,15 +184,16 @@ func TestPrometheusS3CheckpointInvalidIncrement(t *testing.T) {
 			}
 			objects.mu.Unlock()
 
-			cfg.Path = t.TempDir()
-			p, err := OpenPrometheusStore(t.Context(), cfg)
+			restore := cfg
+			restore.Path = t.TempDir()
+			p, err := OpenPrometheusStore(t.Context(), restore)
 			if p != nil {
 				_ = p.Close()
 			}
 			if err == nil || !strings.Contains(err.Error(), "restore Prometheus S3 intake checkpoint") {
 				t.Fatalf("bootstrap with %s: %v", fault, err)
 			}
-			if _, err := os.Stat(filepath.Join(cfg.Path, "prometheus", "owner-id")); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(restore.Path, "prometheus", "owner-id")); !os.IsNotExist(err) {
 				t.Fatalf("failed bootstrap published an owner ID: %v", err)
 			}
 		})
@@ -192,6 +201,7 @@ func TestPrometheusS3CheckpointInvalidIncrement(t *testing.T) {
 }
 
 func TestPrometheusS3CheckpointIncrementRecoversUnrecordedGroups(t *testing.T) {
+	t.Parallel()
 	const ownerKey = "prom-journal-v1/stream/owner"
 	for _, tc := range []struct {
 		name     string

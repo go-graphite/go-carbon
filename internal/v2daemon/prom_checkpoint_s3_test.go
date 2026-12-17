@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -38,6 +39,7 @@ func setCheckpointTestHook(objects *journalObjectTestServer, hook func(http.Resp
 }
 
 func TestPrometheusS3CheckpointCommitBoundaries(t *testing.T) {
+	t.Parallel()
 	const stale = 0x7ff0000000000002
 	const negativeZero = 1 << 63
 	const payloadNaN = 0x7ff800000000003a
@@ -115,34 +117,37 @@ func TestPrometheusS3CheckpointCommitBoundaries(t *testing.T) {
 }
 
 func TestPrometheusS3CheckpointRejectsInvalidFrontier(t *testing.T) {
+	t.Parallel()
+	objects, cfg := checkpointStoreTest(t)
+	p := openJournalTestStore(t, cfg)
+	if err := appendJournalTestPoint(t, p, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p = openJournalTestStore(t, cfg)
+	for ts := int64(2); ts <= 3; ts++ {
+		if err := appendJournalTestPoint(t, p, ts, uint64(ts)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setCheckpointTestHook(objects, func(w http.ResponseWriter, r *http.Request, body []byte, persist func()) {
+		if strings.Contains(r.URL.Path, "/committed-seals/") {
+			journalObjectError(w, 403, "AccessDenied")
+			return
+		}
+		persist()
+	})
+	if err := p.Close(); err == nil {
+		t.Fatal("expected blocked second seal publication")
+	}
+	setCheckpointTestHook(objects, nil)
+	seed := objects.snapshot()
 	for _, fault := range []string{"missing-checkpoint", "corrupt-checkpoint", "truncated-checkpoint", "missing-first-tail", "missing-final-tail", "corrupt-final-tail"} {
 		t.Run(fault, func(t *testing.T) {
-			objects, cfg := checkpointStoreTest(t)
-			p := openJournalTestStore(t, cfg)
-			if err := appendJournalTestPoint(t, p, 1, 0); err != nil {
-				t.Fatal(err)
-			}
-			if err := p.Close(); err != nil {
-				t.Fatal(err)
-			}
-			p = openJournalTestStore(t, cfg)
-			for ts := int64(2); ts <= 3; ts++ {
-				if err := appendJournalTestPoint(t, p, ts, uint64(ts)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			setCheckpointTestHook(objects, func(w http.ResponseWriter, r *http.Request, body []byte, persist func()) {
-				if strings.Contains(r.URL.Path, "/committed-seals/") {
-					journalObjectError(w, 403, "AccessDenied")
-					return
-				}
-				persist()
-			})
-			if err := p.Close(); err == nil {
-				t.Fatal("expected blocked second seal publication")
-			}
-			setCheckpointTestHook(objects, nil)
 			objects.mu.Lock()
+			objects.objects = maps.Clone(seed)
 			for key, object := range objects.objects {
 				switch {
 				case strings.HasSuffix(fault, "checkpoint") && strings.HasPrefix(key, "prom-intake-checkpoint-v1/"):
@@ -151,6 +156,7 @@ func TestPrometheusS3CheckpointRejectsInvalidFrontier(t *testing.T) {
 						continue
 					}
 					if fault == "corrupt-checkpoint" {
+						object.data = slices.Clone(object.data)
 						object.data[len(object.data)/2] ^= 0x40
 					} else {
 						object.data = object.data[:len(object.data)/2]
@@ -160,6 +166,7 @@ func TestPrometheusS3CheckpointRejectsInvalidFrontier(t *testing.T) {
 					delete(objects.objects, key)
 					continue
 				case fault == "corrupt-final-tail" && strings.HasSuffix(key, promSequence("request", 3)):
+					object.data = slices.Clone(object.data)
 					object.data[len(object.data)/2] ^= 0x40
 				default:
 					continue
@@ -171,15 +178,16 @@ func TestPrometheusS3CheckpointRejectsInvalidFrontier(t *testing.T) {
 				objects.objects[key] = object
 			}
 			objects.mu.Unlock()
-			cfg.Path = t.TempDir()
-			fresh, err := OpenPrometheusStore(t.Context(), cfg)
+			restore := cfg
+			restore.Path = t.TempDir()
+			fresh, err := OpenPrometheusStore(t.Context(), restore)
 			if fresh != nil {
 				_ = fresh.Close()
 			}
 			if err == nil {
 				t.Fatalf("owner became ready with %s", fault)
 			}
-			if _, err := os.Stat(filepath.Join(cfg.Path, "prometheus", "owner-id")); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(restore.Path, "prometheus", "owner-id")); !os.IsNotExist(err) {
 				t.Fatalf("failed bootstrap published a local owner ID: %v", err)
 			}
 		})
@@ -257,6 +265,7 @@ func TestPrometheusS3CheckpointRetainsLateChunkAcrossJournalTail(t *testing.T) {
 }
 
 func TestPrometheusS3CheckpointRecoversUnrecordedGroups(t *testing.T) {
+	t.Parallel()
 	const ownerKey = "prom-journal-v1/stream/owner"
 	for _, tc := range []struct {
 		name      string
