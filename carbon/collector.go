@@ -35,6 +35,9 @@ type Collector struct {
 	stats          []statFunc
 	logger         *zap.Logger
 	dropped        prometheus.Counter
+	// reportTimeout bounds the queue wait shared by one report; zero means
+	// statReportSendTimeout.
+	reportTimeout time.Duration
 }
 
 func RuntimeStat(send helper.StatCallback) {
@@ -185,7 +188,11 @@ func (c *Collector) statCallback(ctx context.Context, exit <-chan bool, moduleNa
 }
 
 func (c *Collector) collect(exit <-chan bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), statReportSendTimeout)
+	timeout := c.reportTimeout
+	if timeout <= 0 {
+		timeout = statReportSendTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	for _, stat := range c.stats {
 		stat(ctx, exit)

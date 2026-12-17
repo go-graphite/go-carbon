@@ -82,6 +82,11 @@ type App struct {
 	promBlockUpload   *promBlockUpload
 	promWriteReceiver *promreceiver.Receiver
 	promReadMemory    *promReadMemoryMetrics
+
+	// inputCleanupNotice is how long DumpStop waits for input cleanup before
+	// it logs that reads stay available; zero means five seconds.
+	inputCleanupNotice time.Duration
+
 	sync.RWMutex
 	ConfigFilename         string
 	Config                 *Config
