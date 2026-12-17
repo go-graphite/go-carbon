@@ -12,9 +12,23 @@ import (
 // split a single logical TSDB head chunk or join separate ones. Reconstruct
 // the logical chunks from the pinned rows before applying the query window.
 func (r *Reader) selectOwnerSourceChunks(ctx context.Context, blocks []sealedBlock, plan selectPlan, accounting *queryAccounting, out *selectChunkRows) error {
+	return r.visitOwnerSourceChunks(ctx, blocks, plan, func(key labels.Labels, selected []sourceChunk) error {
+		if err := accounting.addSourceRun(key, int64(len(selected))); err != nil {
+			return err
+		}
+		owned, err := collectSelectChunks(selected, plan.window, accounting)
+		if err == nil {
+			out.append(key, owned)
+		}
+		return err
+	})
+}
+
+func (r *Reader) visitOwnerSourceChunks(ctx context.Context, blocks []sealedBlock, plan selectPlan, visit func(labels.Labels, []sourceChunk) error) error {
 	if len(blocks) == 0 {
 		return nil
 	}
+	plan.sourceChunks = true
 	window := plan.window
 	scan := sourceWindow{start: ownerChunkRangeStart(window.start), end: ownerChunkRangeEnd(window.end)}
 	byKey := make(map[string]int)
@@ -61,14 +75,9 @@ func (r *Reader) selectOwnerSourceChunks(ctx context.Context, blocks []sealedBlo
 				return err
 			}
 			if len(selected) != 0 {
-				if err := accounting.addSourceRun(row.key, int64(len(selected))); err != nil {
+				if err := visit(row.key, selected); err != nil {
 					return err
 				}
-				owned, err := collectSelectChunks(selected, window, accounting)
-				if err != nil {
-					return err
-				}
-				out.append(row.key, owned)
 			}
 			clear(current.inOrder)
 			clear(current.late)

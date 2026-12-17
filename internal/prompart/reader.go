@@ -49,7 +49,8 @@ type sealedBlock struct {
 	manifest       importedInventory
 	manifestPin    v2part.Digest // Nonzero for an inventory verified from S3.
 	native         bool          // Written by the native owner.
-	labelStart     *int64        // Nominal start for label-index discovery on a native seal.
+	archiveBlock   *archiveBlockRef
+	labelStart     *int64 // Discovery lower bound for a native source block.
 	publicationKey string
 	parts          []sealedPart
 }
@@ -578,8 +579,25 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 		accounting.uniqueRows = matching == 1
 	}
 	var sets []storage.SeriesSet
+	var split map[int64]bool
+	var writable []sealedBlock
+	needChunkMembership := req.LabelsOnly || req.KeepSourceSeries ||
+		accounting.limits != (prom.QueryLimits{}) || accounting.maxChunkBytes > 0
+	if r.floatOwner && !plan.sourceChunks && needChunkMembership {
+		var joinWritable bool
+		split, joinWritable = archiveFragmentRanges(blocks[:r.floatArchived], blocks[r.floatArchived:], plan)
+		if joinWritable {
+			writable = blocks[r.floatArchived:]
+			blocks = blocks[:r.floatArchived]
+		}
+	}
+	var fragments []sealedBlock
 	for i := range blocks {
 		b := &blocks[i]
+		if isArchiveFragment(*b, split, plan.tenant) {
+			fragments = append(fragments, *b)
+			continue
+		}
 		recent := ownerDiscovery && i >= r.floatArchived
 		if recent && req.LabelsOnly || !plan.matchesBlock(*b) {
 			continue
@@ -601,7 +619,19 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 		// set per source block retains the provenance used for duplicate samples.
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
-	if ownerDiscovery {
+	if len(fragments) != 0 {
+		var rows []storage.Series
+		err := r.visitOwnerSourceChunks(ctx, append(fragments, writable...), plan, func(key labels.Labels, chunks []sourceChunk) error {
+			var err error
+			rows, err = selectTypedHeadRow(ctx, key, sourceRun{chunks: chunks}, plan, accounting, rows)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		sets = append(sets, &importedSeriesSet{remaining: rows})
+	}
+	if ownerDiscovery && len(writable) == 0 {
 		rows, err := r.ownerMembership(ctx, blocks[r.floatArchived:], plan, accounting, present)
 		if err != nil {
 			return err

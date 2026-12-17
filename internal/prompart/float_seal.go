@@ -26,9 +26,10 @@ const floatIntakeStream = "prometheus-rw1"
 const floatManifest = "seal.json"
 
 type floatSealManifest struct {
-	Source      v2part.Provenance
-	Parts       []string
-	LabelBounds map[string]sourceBounds `json:",omitempty"`
+	Source        v2part.Provenance
+	Parts         []string
+	LabelBounds   map[string]sourceBounds    `json:",omitempty"`
+	ArchiveBlocks map[string]archiveBlockRef `json:",omitempty"`
 	// Late is the legacy inline metadata keyed by tenant.
 	Late        map[string]map[int][]int64 `json:",omitempty"`
 	Membership  map[string]blob            `json:",omitempty"`
@@ -417,7 +418,13 @@ func openFloatSealWithIndexPolicy(ctx context.Context, dir, indexes string, id v
 		if stream == floatIntakeStream {
 			p.mapFloatIndex()
 		}
-		seal.blocks = append(seal.blocks, floatSealReadBlock(p, m.LabelBounds))
+		block := floatSealReadBlock(p, m.LabelBounds)
+		if ref, ok := m.ArchiveBlocks[name]; ok {
+			if err := block.setArchiveBlock(ref); err != nil {
+				return FloatSeal{}, errors.Join(err, block.close())
+			}
+		}
+		seal.blocks = append(seal.blocks, block)
 		if err := validateFloatSealLabelBounds(p.desc, m.LabelBounds); err != nil {
 			return FloatSeal{}, err
 		}
@@ -475,6 +482,16 @@ func parseFloatSealManifest(raw []byte, id v2part.PartID, first, last uint64, st
 		for _, bounds := range m.LabelBounds {
 			if bounds.MinTime >= bounds.MaxTime {
 				return floatSealManifest{}, errors.New("empty Prometheus seal label bounds")
+			}
+		}
+	}
+	if m.ArchiveBlocks != nil {
+		if stream != floatArchiveStream || len(m.ArchiveBlocks) != len(m.Parts) {
+			return floatSealManifest{}, errors.New("invalid Prometheus archive block inventory")
+		}
+		for name := range m.ArchiveBlocks {
+			if _, ok := seen[name]; !ok {
+				return floatSealManifest{}, errors.New("archive block metadata without a part")
 			}
 		}
 	}

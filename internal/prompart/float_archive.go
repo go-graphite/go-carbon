@@ -4,11 +4,105 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"math"
 	"os"
 	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
+
+// Archive data retains its UTC-day envelope for encoding and expiry. The
+// generation manifest identifies parts written as narrower TSDB read blocks.
+type archiveBlockRef struct {
+	OutOfOrder bool `json:",omitempty"`
+}
+
+func archiveStorageBounds(t int64) sourceBounds {
+	start := t - t%dayMS
+	if start > t {
+		if start < math.MinInt64+dayMS {
+			return sourceBounds{}
+		}
+		start -= dayMS
+	}
+	if start > math.MaxInt64-dayMS {
+		return sourceBounds{}
+	}
+	return sourceBounds{MinTime: start, MaxTime: start + dayMS}
+}
+
+func (b *sealedBlock) setArchiveBlock(ref archiveBlockRef) error {
+	d := &b.parts[0].desc
+	start := ownerChunkRangeStart(d.MinMS)
+	end := ownerChunkRangeEnd(d.MinMS)
+	day := archiveStorageBounds(start)
+	if day == (sourceBounds{}) || d.SourceBounds != day || d.MaxMS > end {
+		return errors.New("archive part coverage differs from its logical block")
+	}
+	b.manifest.SourceBounds = sourceBounds{MinTime: start, MaxTime: end + 1}
+	b.archiveBlock = &ref
+	return nil
+}
+
+// All row shards of the in-order block share its first actual sample as the
+// discovery lower bound, including shards from separate archive publications.
+func archiveLabelStarts(blocks []sealedBlock, plan selectPlan) map[int64]int64 {
+	minima := make(map[int64]int64)
+	for _, block := range blocks {
+		if block.archiveBlock == nil || block.archiveBlock.OutOfOrder || !plan.matchesBlock(block) {
+			continue
+		}
+		start := block.manifest.SourceBounds.MinTime
+		sampleStart := block.parts[0].desc.MinMS
+		if minimum, ok := minima[start]; !ok || sampleStart < minimum {
+			minima[start] = sampleStart
+		}
+	}
+	return minima
+}
+
+// A publication transaction can split one in-order TSDB block. Reassemble
+// matching rows when a query touches more than one fragment. The second
+// result reports whether the writable data also belongs to a split block.
+func archiveFragmentRanges(blocks, writable []sealedBlock, plan selectPlan) (map[int64]bool, bool) {
+	first := make(map[int64]uint64)
+	var split map[int64]bool
+	for _, block := range blocks {
+		if block.archiveBlock == nil || block.archiveBlock.OutOfOrder || !plan.matchesBlock(block) {
+			continue
+		}
+		start := block.manifest.SourceBounds.MinTime
+		seq := block.parts[0].desc.Source.Seq
+		if previous, ok := first[start]; !ok {
+			first[start] = seq
+		} else if previous != seq {
+			if split == nil {
+				split = make(map[int64]bool)
+			}
+			split[start] = true
+		}
+	}
+	joinWritable := false
+	for start := range first {
+		for _, block := range writable {
+			bounds := block.manifest.SourceBounds
+			if block.manifest.Tenant == plan.tenant && bounds.MinTime < start+ownerChunkRange && bounds.MaxTime > start {
+				if split == nil {
+					split = make(map[int64]bool)
+				}
+				split[start] = true
+				joinWritable = true
+				break
+			}
+		}
+	}
+	return split, joinWritable
+}
+
+func isArchiveFragment(block sealedBlock, split map[int64]bool, tenant string) bool {
+	return block.archiveBlock != nil && !block.archiveBlock.OutOfOrder &&
+		block.manifest.Tenant == tenant && split[block.manifest.SourceBounds.MinTime]
+}
 
 // OpenFloatArchive authenticates a committed archive before any of its
 // inputs can be retired.

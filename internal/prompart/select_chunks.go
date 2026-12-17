@@ -39,9 +39,20 @@ func (r *Reader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest,
 	var writable []sealedBlock
 	if r.floatOwner {
 		blocks, writable = blocks[:r.floatArchived], blocks[r.floatArchived:]
-		if len(writable) != 0 && limits.MaxFetchedSeries > 0 {
-			accounting.series = make(map[string]struct{})
+	}
+	if split, _ := archiveFragmentRanges(blocks, writable, plan); len(split) != 0 {
+		var fixed, rebuild []sealedBlock
+		for _, block := range blocks {
+			if isArchiveFragment(block, split, plan.tenant) {
+				rebuild = append(rebuild, block)
+			} else {
+				fixed = append(fixed, block)
+			}
 		}
+		blocks, writable = fixed, append(rebuild, writable...)
+	}
+	if len(writable) != 0 && limits.MaxFetchedSeries > 0 {
+		accounting.series = make(map[string]struct{})
 	}
 	err = r.visitPinnedSelect(ctx, req, blocks, plan, &accounting, func(sets []storage.SeriesSet, _ selectPlan, _ *publicprom.ReadWindows) error {
 		for _, set := range sets {
