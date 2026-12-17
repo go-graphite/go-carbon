@@ -26,7 +26,8 @@ import (
 // remain immutable while open. An S3 reader configured for discovery can
 // add publications between requests.
 type Reader struct {
-	mu                     sync.RWMutex // Each request pins the snapshot until it finishes.
+	mu                     sync.RWMutex // Pins the inventory and its resources until each request finishes.
+	blocksMu               sync.Mutex   // Protects the slice header and serializes appends.
 	blocks                 []sealedBlock
 	floatSealed            int              // Prefix of committed blocks in a writable reader.
 	floatArchived          int              // Archived and uploaded prefix of the committed blocks.
@@ -453,6 +454,27 @@ func (b sealedBlock) close() error {
 	return err
 }
 
+// snapshotBlocks requires an inventory pin. Appends may extend the backing
+// array, but cannot change the captured prefix while the caller holds mu.
+func (r *Reader) snapshotBlocks() []sealedBlock {
+	r.blocksMu.Lock()
+	blocks := r.blocks[:len(r.blocks):len(r.blocks)]
+	r.blocksMu.Unlock()
+	return blocks
+}
+
+// Take the pin lock first so that a waiting inventory change does not
+// block head publication while current queries finish.
+func (r *Reader) lockInventory() {
+	r.mu.Lock()
+	r.blocksMu.Lock()
+}
+
+func (r *Reader) unlockInventory() {
+	r.blocksMu.Unlock()
+	r.mu.Unlock()
+}
+
 // Close waits for selects that pinned the snapshot, then releases the data
 // files and mappings. Future selects fail with os.ErrClosed.
 func (r *Reader) Close() error {
@@ -461,12 +483,15 @@ func (r *Reader) Close() error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.blocksMu.Lock()
+	blocks := r.blocks
+	r.blocks = nil
+	r.blocksMu.Unlock()
 	r.activePostings.removeMatching(func(activePostingsKey) bool { return true })
 	var err error
-	for _, block := range r.blocks {
+	for _, block := range blocks {
 		err = errors.Join(err, block.close())
 	}
-	r.blocks = nil
 	r.caches = nil
 	r.indexCache.close()
 	r.indexCache = localIndexCache{}
@@ -491,7 +516,8 @@ func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]seale
 		r.mu.RUnlock()
 		return nil, selectPlan{}, err
 	}
-	if r.blocks == nil {
+	blocks := r.snapshotBlocks()
+	if blocks == nil {
 		r.mu.RUnlock()
 		return nil, selectPlan{}, os.ErrClosed
 	}
@@ -508,7 +534,7 @@ func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]seale
 	if r.s3QueryWorkers > 1 {
 		plan.s3Reads = make(s3QueryBudget, r.s3QueryWorkers)
 	}
-	return r.blocks, plan, nil
+	return blocks, plan, nil
 }
 
 func (r *Reader) Select(ctx context.Context, req prom.SelectRequest) ([]prom.SelectSeries, error) {
@@ -555,6 +581,16 @@ func (r *Reader) visitSelect(ctx context.Context, req prom.SelectRequest, accoun
 }
 
 func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, blocks []sealedBlock, plan selectPlan, accounting *queryAccounting, visit func([]storage.SeriesSet, selectPlan, *publicprom.ReadWindows) error) error {
+	var head []sealedBlock
+	if r.floatOwner {
+		head = blocks[r.floatSealed:]
+	}
+	return r.visitPinnedBlocks(ctx, req, blocks, head, plan, accounting, visit)
+}
+
+// Source-chunk reads can pass a filtered set of blocks and keep the original
+// head for classifying limit errors on the same inventory pin.
+func (r *Reader) visitPinnedBlocks(ctx context.Context, req prom.SelectRequest, blocks, head []sealedBlock, plan selectPlan, accounting *queryAccounting, visit func([]storage.SeriesSet, selectPlan, *publicprom.ReadWindows) error) error {
 	windows := selectReadWindows(req)
 	// Limited queries account for the full fetch and clip the merged rows.
 	if accounting.limits == (prom.QueryLimits{}) && accounting.maxChunkBytes == 0 {
@@ -604,7 +640,7 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 	if r.floatOwner && r.activePostings.budget != 0 && !plan.sourceChunks && len(blocks) >= r.floatSealed &&
 		slices.ContainsFunc(blocks[r.floatArchived:r.floatSealed], plan.matchesBlock) {
 		var err error
-		plan.activeSeals, err = r.selectActivePostings(ctx, plan)
+		plan.activeSeals, err = r.selectActivePostings(ctx, plan, blocks[r.floatArchived:r.floatSealed])
 		if err != nil {
 			return err
 		}
@@ -632,9 +668,9 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 			}
 			group := !req.LabelsOnly && !slices.ContainsFunc(blocks[:i], plan.matchesBlock) &&
 				!slices.ContainsFunc(blocks[r.floatSealed:], plan.matchesBlock)
-			active, err := r.selectActiveSeals(ctx, plan, accounting, present, group)
+			active, err := r.selectActiveSeals(ctx, plan, accounting, present, group, blocks[r.floatArchived:r.floatSealed])
 			if err != nil {
-				return r.classifyBlockLimit(ctx, err, plan)
+				return r.classifyBlockLimit(ctx, err, plan, head)
 			}
 			sets = append(sets, active...)
 			i = r.floatSealed - 1
@@ -657,7 +693,7 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 			if i >= r.floatSealed {
 				return markHeadQueryLimit(err)
 			}
-			return r.classifyBlockLimit(ctx, err, plan)
+			return r.classifyBlockLimit(ctx, err, plan, head)
 		}
 		if recent {
 			rows = slices.DeleteFunc(rows, func(row storage.Series) bool {
@@ -680,7 +716,7 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 			return err
 		})
 		if err != nil {
-			return r.classifyBlockLimit(ctx, err, plan)
+			return r.classifyBlockLimit(ctx, err, plan, head)
 		}
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}

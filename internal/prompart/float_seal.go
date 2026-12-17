@@ -601,8 +601,8 @@ func floatSealReadBlock(p sealedPart, labelBounds map[string]sourceBounds) seale
 // InstallFloatSeal atomically replaces the already published head prefix.
 // preserve counts the head blocks that arrived while this generation sealed.
 func (r *Reader) InstallFloatSeal(seal FloatSeal, preserve int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.lockInventory()
+	defer r.unlockInventory()
 	if len(seal.labelBounds) != 0 || len(seal.blocks) != 0 {
 		if r.floatSealEnds == nil {
 			r.floatSealEnds = make(map[string]int64)

@@ -2,6 +2,7 @@ package prompart
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
@@ -10,12 +11,15 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
+	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/histogram"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/require"
 )
 
@@ -205,4 +209,57 @@ func TestArchiveSealReusesRepeatedScalarRows(t *testing.T) {
 	parts[1] = &head.blocks[0].part
 	_, ok = mergeFloatHeadRows(tenant, parts, pending, true)
 	require.False(t, ok)
+}
+
+func TestAppendFloatHeadWhileSelectPinned(t *testing.T) {
+	ctx := t.Context()
+	reader := NewFloatReader(ReaderOptions{})
+	t.Cleanup(func() { require.NoError(t, reader.Close()) })
+
+	const tenant = "tenant"
+	headAt := func(timestamp int64) FloatHead {
+		head, _, err := PrepareFloatHead(map[string][]prom.WriteSeries{
+			tenant: {{Name: prom.Name(tenant, []prom.Label{{Name: "__name__", Value: "metric"}}), Data: []points.Point{{Timestamp: timestamp, Value: 1}}}},
+		})
+		require.NoError(t, err)
+		return head
+	}
+	reader.AppendFloatHead(headAt(1))
+	next := headAt(2)
+	req := prom.SelectRequest{Tenant: tenant, Start: 0, End: 3}
+
+	err := func() error {
+		blocks, plan, err := reader.pinSelect(ctx, req)
+		if err != nil {
+			return err
+		}
+		defer reader.mu.RUnlock()
+
+		published := make(chan struct{})
+		go func() {
+			reader.AppendFloatHead(next)
+			close(published)
+		}()
+		select {
+		case <-published:
+		case <-time.After(500 * time.Millisecond):
+			return errors.New("head publication waited for the pinned Select")
+		}
+		var accounting queryAccounting
+		return reader.visitPinnedSelect(ctx, req, blocks, plan, &accounting, func(sets []storage.SeriesSet, _ selectPlan, windows *publicprom.ReadWindows) error {
+			rows, err := collectSelectRows(ctx, sets, req, false, windows)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Len(t, rows[0].Samples, 1)
+			require.EqualValues(t, 1, rows[0].Samples[0].Timestamp)
+			return nil
+		})
+	}()
+	require.NoError(t, err)
+
+	rows, err := reader.Select(ctx, req)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Len(t, rows[0].Samples, 2)
+	require.EqualValues(t, 2, rows[0].Samples[1].Timestamp)
 }

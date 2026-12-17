@@ -35,12 +35,12 @@ func (s *activeSealSelection) rowsFor(part *sealedPart) ([]activeSelectRow, bool
 	return rows, ok
 }
 
-func (r *Reader) selectActiveSeals(ctx context.Context, plan selectPlan, accounting *queryAccounting, present map[string]struct{}, group bool) ([]storage.SeriesSet, error) {
+func (r *Reader) selectActiveSeals(ctx context.Context, plan selectPlan, accounting *queryAccounting, present map[string]struct{}, group bool, seals []sealedBlock) ([]storage.SeriesSet, error) {
 	sets := make([]storage.SeriesSet, 0, len(plan.activeSeals.parts))
 	builder := labels.NewScratchBuilder(16)
 	plan.gatherActive = group
 	plan.activeDropEmpty = present != nil
-	for _, block := range r.blocks[r.floatArchived:r.floatSealed] {
+	for _, block := range seals {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

@@ -121,8 +121,9 @@ func (r *Reader) WarmRecentFloatSeals(ctx context.Context, run func(int, func(in
 		end  int64
 	}
 	var recent []warmPart
+	blocks := r.snapshotBlocks()
 	for i := r.floatSealed - 1; i >= r.floatArchived; i-- {
-		b := &r.blocks[i]
+		b := &blocks[i]
 		end := b.manifest.SourceBounds.MaxTime
 		watermark := r.floatSealEnds[b.manifest.Tenant]
 		if end <= max(watermark, math.MinInt64+window)-window {

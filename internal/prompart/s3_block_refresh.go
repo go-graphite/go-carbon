@@ -115,8 +115,8 @@ func (d *s3PublicationDiscovery) refresh(ctx context.Context, r *Reader) (err er
 	if len(loaded) == 0 {
 		return nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.lockInventory()
+	defer r.unlockInventory()
 	known := make(map[[2]string]struct{})
 	for _, block := range r.blocks {
 		if block.manifest.Block != "" {

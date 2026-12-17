@@ -134,10 +134,10 @@ func markHeadQueryLimit(err error) error {
 
 // A store rejection can arrive before the head scan. For an overlapping
 // writable head, check only the rejected quota using the source chunk view.
-func (r *Reader) classifyBlockLimit(ctx context.Context, err error, plan selectPlan) error {
+func (r *Reader) classifyBlockLimit(ctx context.Context, err error, plan selectPlan, head []sealedBlock) error {
 	var limit *prom.QueryLimitError
 	if plan.labelsOnly || !errors.As(err, &limit) ||
-		!r.ownerSourceExceeds(ctx, r.blocks[r.floatSealed:], plan, limit) {
+		!r.ownerSourceExceeds(ctx, head, plan, limit) {
 		return err
 	}
 	return &HeadQueryLimitError{

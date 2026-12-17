@@ -31,12 +31,11 @@ var errActivePostingsFull = errors.New("active seal postings exceed cache budget
 
 // Extend cached selectors on demand from the immutable per-seal indexes.
 // Neither the owner writer nor recovery enumerates rows for this cache.
-func (r *Reader) selectActivePostings(ctx context.Context, plan selectPlan) (*activeSealSelection, error) {
+func (r *Reader) selectActivePostings(ctx context.Context, plan selectPlan, seals []sealedBlock) (*activeSealSelection, error) {
 	cache := &r.activePostings
 	if cache.budget <= cacheEntryOverhead {
 		return nil, nil
 	}
-	seals := r.blocks[r.floatArchived:r.floatSealed]
 	key := activePostingsKey{plan.tenant, plan.postingsID}
 	old, _ := cache.get(key)
 	if old != nil && old.retired == r.activeRetireVersion {

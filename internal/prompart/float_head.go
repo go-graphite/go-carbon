@@ -280,8 +280,11 @@ func (b floatBlock) bounds() sourceBounds {
 
 // AppendFloatHead publishes the durable group's rows to Select before ACK.
 func (r *Reader) AppendFloatHead(head FloatHead) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.blocksMu.Lock()
+	defer r.blocksMu.Unlock()
+	if r.blocks == nil {
+		return
+	}
 	for _, b := range head.blocks {
 		r.blocks = append(r.blocks, floatReadBlock(b.tenant, b.bounds(), b.part))
 	}
