@@ -80,6 +80,11 @@ func (p *PrometheusStore) openJournalArchive(ctx context.Context, cfg *prompart.
 	if err != nil {
 		return err
 	}
+	p.journalGroupWindow = cfg.GroupWindow
+	p.journalGroupBytes = cfg.GroupMaxBytes
+	if p.journalGroupBytes == 0 {
+		p.journalGroupBytes = prompart.DefaultIntakeGroupBytes
+	}
 	if p.checkpointPrefix == "" {
 		p.journalLease, err = archive.Claim(ctx)
 	} else {

@@ -32,6 +32,10 @@ const (
 
 	// MaxIntakeJournalBytes bounds a single frame on upload and recovery.
 	MaxIntakeJournalBytes = 2 << 30
+
+	// DefaultIntakeGroupBytes is the byte budget for an opted-in group window.
+	DefaultIntakeGroupBytes = 32 << 20
+	maxIntakeGroupBytes     = 256 << 20
 )
 
 var (
@@ -46,6 +50,8 @@ type IntakeJournalConfig struct {
 	Bucket, Prefix  string
 	Timeout         time.Duration
 	RequireExisting bool
+	GroupWindow     time.Duration
+	GroupMaxBytes   int
 }
 
 func (cfg IntakeJournalConfig) Validate() error {
@@ -61,6 +67,12 @@ func (cfg IntakeJournalConfig) Validate() error {
 	}
 	if cfg.Timeout < 0 || cfg.Timeout > intakeLeaseSafe/2 {
 		return errors.New("Prometheus S3 journal timeout must be at most 12s")
+	}
+	if cfg.GroupWindow < 0 || cfg.GroupWindow > 5*time.Second {
+		return errors.New("Prometheus S3 journal group window must be between 0 and 5s")
+	}
+	if cfg.GroupMaxBytes < 0 || cfg.GroupMaxBytes > maxIntakeGroupBytes || cfg.GroupMaxBytes != 0 && cfg.GroupWindow == 0 {
+		return errors.New("Prometheus S3 journal group byte budget requires a group window and must be at most 256 MiB")
 	}
 	return nil
 }
