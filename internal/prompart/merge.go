@@ -12,11 +12,13 @@ import (
 	"math"
 	"os"
 	"slices"
+	"sort"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
 const floatArchiveStream = "prometheus-archive"
@@ -35,7 +37,7 @@ func (s FloatSeal) ArchiveEligible(cutoff int64) bool {
 
 // PublishFloatArchive merges a contiguous range of sealed generations. The
 // caller owns their lifetime through publication. Each output is confined to
-// a UTC day; only the current row of each input is decoded at a time.
+// a TSDB block range. Only the current row of each input is decoded at a time.
 func PublishFloatArchive(ctx context.Context, dir string, id v2part.PartID, first, last uint64, seals []FloatSeal, indexed bool, onStage func(string)) (FloatSeal, bool, error) {
 	return publishFloatGeneration(ctx, dir, id, first, last, floatArchiveStream, func(root *os.Root, m *floatSealManifest, result *FloatSeal) error {
 		tenants := make(map[string][]sealedPart)
@@ -54,58 +56,59 @@ func PublishFloatArchive(ctx context.Context, dir string, id v2part.PartID, firs
 					if err != nil {
 						return err
 					}
+					late := p.late
 					*p = *opened
+					p.late = late
 				}
 			}
-			for day, pending := int64(math.MinInt64), true; pending; {
-				day, pending = nextArchiveDay(parts, day)
+			for start, pending := int64(math.MinInt64), true; pending; {
+				start, pending = nextArchiveBlock(parts, start)
 				if !pending {
 					break
 				}
-				if err := mergeArchiveDay(ctx, root, m, result, tenant, day, parts, indexed); err != nil {
-					return fmt.Errorf("merge Prometheus archive day %d: %w", day, err)
+				if archiveStorageBounds(start) == (sourceBounds{}) || start == math.MinInt64 {
+					return errors.New("Prometheus archive timestamp outside whole-block range")
 				}
-				day += dayMS
+				for _, late := range [...]bool{false, true} {
+					if err := mergeArchiveBlock(ctx, root, m, result, tenant, start, parts, indexed, late); err != nil {
+						return fmt.Errorf("merge Prometheus archive block %d: %w", start, err)
+					}
+				}
+				start += ownerChunkRange
 			}
 		}
 		return nil
 	}, onStage)
 }
 
-// A gap between seals need not be scanned. Floor negative timestamps to a
-// UTC day as well. The writer validates the resulting whole-day bounds.
-func nextArchiveDay(parts []sealedPart, from int64) (int64, bool) {
-	day := int64(math.MaxInt64)
+// A gap between seals need not be scanned.
+func nextArchiveBlock(parts []sealedPart, from int64) (int64, bool) {
+	start := int64(math.MaxInt64)
 	for _, p := range parts {
-		if p.desc.MaxMS < from {
-			continue
+		if p.desc.MaxMS >= from {
+			start = min(start, ownerChunkRangeStart(max(p.desc.MinMS, from)))
 		}
-		t := max(p.desc.MinMS, from)
-		truncated := t - t%dayMS
-		if t < truncated && truncated >= math.MinInt64+dayMS {
-			truncated -= dayMS
-		} else if t < truncated {
-			truncated = math.MinInt64
-		}
-		day = min(day, truncated)
 	}
-	return day, day != math.MaxInt64
+	return start, start != math.MaxInt64
 }
 
-func mergeArchiveDay(ctx context.Context, root *os.Root, m *floatSealManifest, result *FloatSeal, tenant string, day int64, parts []sealedPart, indexed bool) error {
+func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest, result *FloatSeal, tenant string, start int64, parts []sealedPart, indexed, late bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if day > math.MaxInt64-dayMS || day == math.MinInt64 {
-		return errors.New("Prometheus archive timestamp outside whole-day range")
-	}
-	window := sourceWindow{start: day, end: day + dayMS - 1}
+	window := sourceWindow{start: start, end: start + ownerChunkRange - 1}
 	cursors := make([]archiveRowCursor, 0, len(parts))
+	haveSamples := false
 	for i := range parts {
 		p := &parts[i]
-		if window.overlaps(p.desc.MinMS, p.desc.MaxMS) {
-			cursors = append(cursors, archiveRowCursor{data: partFrameCursor{ctx: ctx, part: p}, order: i, labels: labels.NewScratchBuilder(16)})
+		overlaps := window.overlaps(p.desc.MinMS, p.desc.MaxMS)
+		if !late && overlaps || late && len(p.late) != 0 {
+			haveSamples = haveSamples || overlaps
+			cursors = append(cursors, archiveRowCursor{data: partFrameCursor{ctx: ctx, part: p}, order: i, late: late, labels: labels.NewScratchBuilder(16)})
 		}
+	}
+	if !haveSamples {
+		return nil
 	}
 	queue := make(archiveRowHeap, 0, len(cursors))
 	for i := range cursors {
@@ -118,11 +121,12 @@ func mergeArchiveDay(ctx context.Context, root *os.Root, m *floatSealManifest, r
 	heap.Init(&queue)
 	var key labels.Labels
 	var points, merged []sample
+	var lateOrder []int64
 	var equal []*archiveRowCursor
 	var rows []storage.Series
 	var wireLabels []prom.Label
 	// Fill the next row before the writer starts a part. Runs whose chunk
-	// bounds straddle the day may contain no samples inside it.
+	// bounds straddle the block may contain no samples inside it.
 	next := func() error {
 		clear(points)
 		points = nil
@@ -132,9 +136,15 @@ func mergeArchiveDay(ctx context.Context, root *os.Root, m *floatSealManifest, r
 			}
 			key = queue[0].key
 			equal, rows = equal[:0], rows[:0]
+			lateOrder = lateOrder[:0]
 			for len(queue) != 0 && labels.Equal(queue[0].key, key) {
 				cur := heap.Pop(&queue).(*archiveRowCursor)
 				equal = append(equal, cur)
+				if late {
+					for stamp := range cur.data.part.late[cur.ordinal].Timestamps() {
+						lateOrder = append(lateOrder, stamp)
+					}
+				}
 				row, err := cur.read(ctx, window)
 				if err != nil {
 					return err
@@ -173,7 +183,7 @@ func mergeArchiveDay(ctx context.Context, root *os.Root, m *floatSealManifest, r
 	for len(points) != 0 {
 		d := partDescriptor{
 			Version: compactSourceVersion, TimeUnit: "ms", Tenant: tenant, Group: intakeGroup,
-			Source: m.Source, SourceBounds: sourceBounds{MinTime: day, MaxTime: day + dayMS},
+			Source: m.Source, SourceBounds: archiveStorageBounds(start),
 		}
 		budget := floatArchivePartBytes - descriptorReserve(d)
 		if err := root.Mkdir("part", 0700); err != nil {
@@ -186,7 +196,7 @@ func mergeArchiveDay(ctx context.Context, root *os.Root, m *floatSealManifest, r
 		_, digest, _, _, err := buildSourcePart(part, d, floatArchivePartBytes, func(b *partBuilder, estimate func() uint64) (int, error) {
 			var n int
 			for len(points) != 0 {
-				src, err := typedSourceRun(points, storage.SeriesRef(n+1))
+				src, err := archiveSourceRun(ctx, points, storage.SeriesRef(n+1), lateOrder)
 				if err != nil {
 					return n, err
 				}
@@ -215,7 +225,12 @@ func mergeArchiveDay(ctx context.Context, root *os.Root, m *floatSealManifest, r
 			var opened sealedPart
 			opened, err = openFloatPart(ctx, part, digest, m.Source, indexed, nil)
 			if err == nil {
-				result.blocks = append(result.blocks, floatReadBlock(tenant, opened.desc.SourceBounds, opened))
+				block := floatReadBlock(tenant, opened.desc.SourceBounds, opened)
+				if err = block.setArchiveBlock(archiveBlockRef{OutOfOrder: late}); err == nil {
+					result.blocks = append(result.blocks, block)
+				} else {
+					err = errors.Join(err, block.close())
+				}
 			}
 		}
 		if err := errors.Join(err, part.Close()); err != nil {
@@ -226,8 +241,72 @@ func mergeArchiveDay(ctx context.Context, root *os.Root, m *floatSealManifest, r
 			return err
 		}
 		m.Parts = append(m.Parts, name)
+		if m.ArchiveBlocks == nil {
+			m.ArchiveBlocks = make(map[string]archiveBlockRef)
+		}
+		m.ArchiveBlocks[name] = archiveBlockRef{OutOfOrder: late}
 	}
 	return nil
+}
+
+func archiveSourceRun(ctx context.Context, points []sample, ref storage.SeriesRef, lateOrder []int64) (sourceRun, error) {
+	out := sourceRun{ref: ref}
+	if len(lateOrder) != 0 {
+		return archiveLateSourceRun(ctx, points, ref, lateOrder)
+	}
+	_, err := visitOwnerInOrderChunks(ctx, points, func(meta chunks.Meta) bool {
+		meta.Ref = chunks.ChunkRef(len(out.chunks) + 1)
+		out.chunks = append(out.chunks, sourceChunk{Meta: meta})
+		return false
+	})
+	return out, err
+}
+
+// Flush the admission batches in timestamp order within each batch. When
+// their chunk bounds overlap, use the shared TSDB chunk compaction.
+func archiveLateSourceRun(ctx context.Context, points []sample, ref storage.SeriesRef, order []int64) (sourceRun, error) {
+	var batches []storage.ChunkSeries
+	var scratch [ownerLateChunkSamples]sample
+	for stamps := range slices.Chunk(order, ownerLateChunkSamples) {
+		if err := ctx.Err(); err != nil {
+			return sourceRun{}, err
+		}
+		group := scratch[:0]
+		for _, t := range stamps {
+			i := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= t })
+			if i < len(points) && points[i].Timestamp == t {
+				group = append(group, points[i])
+			}
+		}
+		if len(group) == 0 {
+			continue
+		}
+		slices.SortFunc(group, compareTypedTime)
+		run, err := typedSourceRun(compactIntakeTyped(group), ref)
+		if err != nil {
+			return sourceRun{}, err
+		}
+		metas := make([]chunks.Meta, len(run.chunks))
+		for i, chunk := range run.chunks {
+			metas[i] = chunk.Meta
+		}
+		batches = append(batches, &storage.ChunkSeriesEntry{
+			Lset:            labels.EmptyLabels(),
+			ChunkIteratorFn: func(chunks.Iterator) chunks.Iterator { return storage.NewListChunkSeriesIterator(metas...) },
+		})
+	}
+	if len(batches) == 0 {
+		return sourceRun{}, errors.New("missing archive late samples")
+	}
+	matches := storage.NewCompactingChunkSeriesMerger(storage.ChainedSeriesMerge)(batches...)
+	it := matches.Iterator(nil)
+	out := sourceRun{ref: ref}
+	for it.Next() {
+		meta := it.At()
+		meta.Ref = chunks.ChunkRef(len(out.chunks) + 1)
+		out.chunks = append(out.chunks, sourceChunk{Meta: meta})
+	}
+	return out, it.Err()
 }
 
 type archiveRowCursor struct {
@@ -241,6 +320,8 @@ type archiveRowCursor struct {
 	row     run
 	next    int
 	order   int
+	ordinal int
+	late    bool
 }
 
 func (c *archiveRowCursor) advance(window sourceWindow) bool {
@@ -249,8 +330,8 @@ func (c *archiveRowCursor) advance(window sourceWindow) bool {
 		i := c.next
 		c.next++
 		row := part.runAt(i)
-		if window.overlaps(row.MinMS, row.MaxMS) {
-			c.key, c.row = part.labelsAt(i, &c.labels), row
+		if (c.late && !part.late[i].Empty()) || (!c.late && window.overlaps(row.MinMS, row.MaxMS)) {
+			c.key, c.row, c.ordinal = part.labelsAt(i, &c.labels), row, i
 			return true
 		}
 	}
@@ -258,6 +339,9 @@ func (c *archiveRowCursor) advance(window sourceWindow) bool {
 }
 
 func (c *archiveRowCursor) read(ctx context.Context, window sourceWindow) (*historicalSeries, error) {
+	if !window.overlaps(c.row.MinMS, c.row.MaxMS) {
+		return nil, nil
+	}
 	if err := readSealedSourceRun(&c.data, c.row, &c.raw, &c.source, &c.run, true, nil); err != nil {
 		return nil, err
 	}
@@ -266,6 +350,25 @@ func (c *archiveRowCursor) read(ctx context.Context, window sourceWindow) (*hist
 		return nil, err
 	}
 	points = window.samples(points)
+	stamps := c.data.part.late[c.ordinal]
+	if !stamps.Empty() {
+		var maskScratch [4]uint64
+		mask := ownerLateMask(maskScratch[:], len(points))
+		for t := range stamps.Timestamps() {
+			if window.overlaps(t, t) {
+				at := sort.Search(len(points), func(i int) bool { return points[i].Timestamp >= t })
+				markOwnerLate(mask, points, at, t)
+			}
+		}
+		n := 0
+		for i, point := range points {
+			if ownerLateAt(mask, i) == c.late {
+				points[n] = point
+				n++
+			}
+		}
+		points = points[:n]
+	}
 	if len(points) == 0 {
 		return nil, nil
 	}

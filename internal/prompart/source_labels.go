@@ -53,6 +53,19 @@ func (r *Reader) discoverLabels(ctx context.Context, req prom.SelectRequest, lim
 	if headSelected && limit > 0 {
 		headRows = make(map[string]struct{})
 	}
+	var split map[int64]bool
+	var archiveRows map[int64]map[string]struct{}
+	var archiveStarts map[int64]int64
+	if r.floatOwner && r.floatArchived != 0 {
+		archives := blocks[:r.floatArchived]
+		archiveStarts = archiveLabelStarts(archives, plan)
+		if limit > 0 {
+			split, _ = archiveFragmentRanges(archives, nil, plan)
+			if len(split) != 0 {
+				archiveRows = make(map[int64]map[string]struct{}, len(split))
+			}
+		}
+	}
 	var builder labels.ScratchBuilder
 	var key []byte
 	for i, block := range blocks {
@@ -60,19 +73,35 @@ func (r *Reader) discoverLabels(ctx context.Context, req prom.SelectRequest, lim
 		if block.labelStart != nil {
 			block.manifest.SourceBounds.MinTime = *block.labelStart
 		}
+		if block.archiveBlock != nil && !block.archiveBlock.OutOfOrder {
+			if start, ok := archiveStarts[block.manifest.SourceBounds.MinTime]; ok {
+				block.manifest.SourceBounds.MinTime = start
+			}
+		}
 		if recent && (!headSelected || block.manifest.Tenant != plan.tenant) ||
 			!recent && !plan.matchesBlock(block) {
 			continue
 		}
+		var seenRows map[string]struct{}
+		if recent {
+			seenRows = headRows
+		} else if isArchiveFragment(blocks[i], split, plan.tenant) {
+			start := blocks[i].manifest.SourceBounds.MinTime
+			seenRows = archiveRows[start]
+			if seenRows == nil {
+				seenRows = make(map[string]struct{})
+				archiveRows[start] = seenRows
+			}
+		}
 		for i := range block.parts {
 			err := block.parts[i].visitQueryParts(ctx, plan, func(part *sealedPart) error {
 				return part.visitMatchingRows(ctx, plan, nil, r.caches, func(row int, _ run) error {
-					if recent && headRows != nil {
+					if seenRows != nil {
 						key = part.labelsAt(row, &builder).Bytes(key)
-						if _, seen := headRows[string(key)]; seen {
+						if _, seen := seenRows[string(key)]; seen {
 							return nil
 						}
-						headRows[string(key)] = struct{}{}
+						seenRows[string(key)] = struct{}{}
 					}
 					if err := chargeQueryLimit(count, 1, limit, prom.FetchedSeriesLimit); err != nil {
 						return err
