@@ -278,7 +278,7 @@ func TestUnalignedBlockSurvivesMerge(t *testing.T) {
 				folds := importFoldCounts()
 				aligned := whisper.RewriteBlockFallbackCount(whisper.RewriteBlockAligned)
 				db, err := openMemoryTestStore(t, filepath.Join(root, "shared"), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: direct},
-					IncrementalSource: sourceDir, Now: clock, TimeBuckets: buckets, MetadataCacheSize: cache,
+					IncrementalSource: sourceDir, Now: clock, TimeBuckets: buckets, MetadataCacheSize: cache, FetchSharedIterator: true,
 					CacheSize: 8 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
 				if err != nil {
 					t.Fatal(err)

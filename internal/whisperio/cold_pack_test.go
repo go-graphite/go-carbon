@@ -17,7 +17,14 @@ import (
 const coldBase = int64(1700000040)
 
 func coldOptions(codec store.ContinuationCodec) store.Options {
-	return store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: codec, Now: func() time.Time { return time.Unix(coldBase+2000*60, 0) }, CacheSize: 2 << 20, MemTableSize: 1 << 20, MetadataCacheSize: 1 << 20}
+	clock := func() time.Time { return time.Unix(coldBase+2000*60, 0) }
+	return store.Options{
+		ExactBlocks: true, TimeBuckets: true, Continuation: codec, Now: clock,
+		// Fixture publication must not depend on scheduler delays. Chunkstore
+		// tests the elapsed-time rejection with its own advancing clock.
+		ColdPackPublicationNow: clock,
+		CacheSize:              2 << 20, MemTableSize: 1 << 20, MetadataCacheSize: 1 << 20,
+	}
 }
 func coldFixture(t *testing.T, db *store.Store) store.Snapshot {
 	t.Helper()

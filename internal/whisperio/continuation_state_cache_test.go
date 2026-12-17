@@ -263,6 +263,7 @@ func TestStateCacheConcurrentReadersSeeCommittedState(t *testing.T) {
 			clock := func() time.Time { return time.Unix(0, clockNanos.Load()) }
 			db := stateCacheStore(t, t.TempDir(), buckets, 64<<20, clock)
 			defer db.Close()
+			defer db.SetFetchSharedIteratorForTest(true)()
 			config := func(name string) store.MetricConfig {
 				return store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: 1, Count: 7200}, {Step: 60, Count: 240}}, AggregationMethod: store.Last}
 			}

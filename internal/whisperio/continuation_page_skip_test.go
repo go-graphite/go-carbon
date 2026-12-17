@@ -205,7 +205,7 @@ func TestClassicGroupSkipMatchesProbing(t *testing.T) {
 		t.Run(fmt.Sprintf("v7=%v", buckets), func(t *testing.T) {
 			open := func() *store.Store {
 				db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, TimeBuckets: buckets, Continuation: &ContinuationCodec{ReuseBlockKeys: true},
-					Now: func() time.Time { return time.Unix(int64(oracleNow), 0) }, SyncInterval: time.Hour, CacheSize: 64 << 20, MemTableSize: 16 << 20})
+					Now: func() time.Time { return time.Unix(int64(oracleNow), 0) }, SyncInterval: time.Hour, CacheSize: 64 << 20, MemTableSize: 16 << 20, FetchSharedIterator: true})
 				if err != nil {
 					t.Fatal(err)
 				}

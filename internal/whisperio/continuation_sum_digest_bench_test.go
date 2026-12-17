@@ -144,7 +144,15 @@ func sumFixtureValues(kind string) func(int) float64 {
 }
 
 func sumFixtureDiskOverhead(t *testing.T, kind string) {
-	db, codec, now := rangeFetchFixtureSchema(t, sumFixtureValues(kind), kind == "integer-long-retentions")
+	longRetentions := kind == "integer-long-retentions"
+	var fineHistoryHours int
+	if !longRetentions {
+		// Fill multiple buckets in each archive using the native writer and
+		// cold packer. The disk delta needs a representative compact table,
+		// while the full history remains available to the benchmark.
+		fineHistoryHours = 18
+	}
+	db, codec, now := buildRangeFetchFixture(t, sumFixtureValues(kind), longRetentions, fineHistoryHours)
 	ctx := context.Background()
 	if err := db.Compact(); err != nil {
 		t.Fatal(err)

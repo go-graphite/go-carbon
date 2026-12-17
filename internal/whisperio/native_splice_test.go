@@ -43,6 +43,7 @@ func TestNativeSpliceOverflowRollupUsesFillUnion(t *testing.T) {
 }
 
 func TestNativeSplicePreservesHistoryAndFutureWrites(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []struct {
 		name                      string
 		buckets, sealed, floating bool

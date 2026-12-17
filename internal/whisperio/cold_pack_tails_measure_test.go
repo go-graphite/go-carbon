@@ -66,6 +66,7 @@ func TestColdPackTailsMeasurement(t *testing.T) {
 		codec.seeds[cfg.Name] = tailSeed(t, codec, cfg, now, time.Duration(age)*time.Hour, limit, false, family)
 	}
 	opts := coldOptions(codec)
+	opts.ColdPackPublicationNow = nil
 	opts.TimeBuckets = false
 	opts.Now = func() time.Time { return now }
 	opts.CacheSize = 16 << 20

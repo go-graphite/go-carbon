@@ -84,7 +84,8 @@ func TestContinuationTailReadReuseParity(t *testing.T) {
 			t.Run(fmt.Sprintf("%d/%g", method, xff), func(t *testing.T) {
 				t.Parallel()
 				m, seed, base := tailClassicSeed(t, method, xff)
-				plain, cached := copyIO(seed), copyIO(seed)
+				plain := &indexedIntegrityIO{countingIO: copyIO(seed)}
+				cached := &indexedIntegrityIO{countingIO: copyIO(seed)}
 				codecs := []*ContinuationCodec{{keepTailReads: true}, {}}
 				bits := []uint64{0, 1 << 63, 1, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000012, 0x7ff0000000000001, 0x3ff0000000000001}
 				for round := range 60 {
@@ -99,7 +100,7 @@ func TestContinuationTailReadReuseParity(t *testing.T) {
 					}
 					clock := func() time.Time { return time.Unix(base+1, 0) }
 					maintenance := &store.ContinuationMaintenance{MinPoints: 1, Allow: func() bool { return round%11 == 0 }}
-					for side, kv := range []*countingIO{plain, cached} {
+					for side, kv := range []*indexedIntegrityIO{plain, cached} {
 						if err := codecs[side].Update(context.Background(), kv, m, input, -1, clock, maintenance); err != nil {
 							t.Fatalf("round %d: %v", round, err)
 						}

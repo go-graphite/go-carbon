@@ -14,6 +14,7 @@ import (
 )
 
 func TestPerCallBatchMatchesSerial(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Unix(1790000000, 0)
 	root := t.TempDir()
