@@ -48,6 +48,7 @@ type otlpSettings struct {
 	prometheusremotewrite.Settings
 	createdTimestampZero bool
 	decodeGauges         bool
+	gaugeResourceLabels  map[string]struct{}
 	maxSize              int64
 }
 
@@ -69,6 +70,10 @@ func (o OTLPOptions) settings(maxMessageSize uint32) (otlpSettings, error) {
 	if maxSize == 0 {
 		maxSize = defaultMaxOTLPMessageSize
 	}
+	gaugeResourceLabels := make(map[string]struct{}, len(o.PromoteResourceAttributes))
+	for _, name := range o.PromoteResourceAttributes {
+		gaugeResourceLabels[name] = struct{}{}
+	}
 	return otlpSettings{
 		Settings: prometheusremotewrite.Settings{
 			AddMetricSuffixes:                    strategy.ShouldAddSuffixes(),
@@ -81,9 +86,9 @@ func (o OTLPOptions) settings(maxMessageSize uint32) (otlpSettings, error) {
 			LabelNamePreserveMultipleUnderscores: true,
 		},
 		createdTimestampZero: o.CreatedTimestampZeroIngestionEnabled,
-		decodeGauges: !o.CreatedTimestampZeroIngestionEnabled && !o.PromoteScopeMetadata &&
-			len(o.PromoteResourceAttributes) == 0,
-		maxSize: maxSize,
+		decodeGauges:         !o.PromoteScopeMetadata,
+		gaugeResourceLabels:  gaugeResourceLabels,
+		maxSize:              maxSize,
 	}, nil
 }
 

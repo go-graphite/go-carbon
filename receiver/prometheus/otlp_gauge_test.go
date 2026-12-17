@@ -177,3 +177,88 @@ func TestOTLPRecordedGaugeDifferential(t *testing.T) {
 		})
 	}
 }
+
+func TestOTLPGaugeResourcePromotionDifferential(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mutate  func(pmetric.ResourceMetrics)
+		keepIDs bool
+		scope   bool
+		fast    bool
+	}{
+		{name: "identifying only", fast: true},
+		{name: "promoted and unpromoted", mutate: func(r pmetric.ResourceMetrics) {
+			r.Resource().Attributes().PutStr("service.version", "42")
+			r.Resource().Attributes().PutStr("example.service", "payments")
+			r.Resource().Attributes().PutStr("not.promoted", "target only")
+			dps := r.ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints()
+			first := dps.At(0)
+			second := dps.AppendEmpty()
+			first.CopyTo(second)
+			second.SetTimestamp(first.Timestamp() + 1_000_001)
+			second.SetDoubleValue(7)
+		}, keepIDs: true, fast: true},
+		{name: "datapoint overrides promoted label", mutate: func(r pmetric.ResourceMetrics) {
+			r.ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).
+				Attributes().PutStr("service_instance_id", "datapoint")
+		}},
+		{name: "normalized resource collision", mutate: func(r pmetric.ResourceMetrics) {
+			r.Resource().Attributes().PutStr("example.service", "a")
+			r.Resource().Attributes().PutStr("example_service", "b")
+		}},
+		{name: "typed resource attribute", mutate: func(r pmetric.ResourceMetrics) {
+			r.Resource().Attributes().PutInt("service.version", 42)
+		}},
+		{name: "long target info interval", mutate: func(r pmetric.ResourceMetrics) {
+			r.Resource().Attributes().PutStr("service.version", "42")
+			dps := r.ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints()
+			first := dps.At(0)
+			second := dps.AppendEmpty()
+			first.CopyTo(second)
+			second.SetTimestamp(first.Timestamp() + pcommon.Timestamp(5*time.Minute))
+		}},
+		{name: "gauge with explicit start", mutate: func(r pmetric.ResourceMetrics) {
+			pt := r.ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0)
+			pt.SetStartTimestamp(pt.Timestamp() - pcommon.Timestamp(time.Minute))
+		}},
+		{name: "scope promotion", scope: true, mutate: func(r pmetric.ResourceMetrics) {
+			scope := r.ScopeMetrics().At(0).Scope()
+			scope.SetName("instrumentation")
+			scope.Attributes().PutStr("test", "scope")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := otlpFixture(t, "gauge")
+			r := req.Metrics().ResourceMetrics().At(0)
+			r.Resource().Attributes().PutStr("service.name", "collector")
+			r.Resource().Attributes().PutStr("service.namespace", "namespace")
+			r.Resource().Attributes().PutStr("service.instance.id", "réplica")
+			if tc.mutate != nil {
+				tc.mutate(r)
+			}
+			body, err := req.MarshalProto()
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := OTLPOptions{
+				CreatedTimestampZeroIngestionEnabled: true,
+				PromoteResourceAttributes:            []string{"service.namespace", "service.instance.id", "service.version", "example.service"},
+				KeepIdentifyingResourceAttributes:    tc.keepIDs,
+				PromoteScopeMetadata:                 tc.scope,
+			}
+			settings, err := opts.settings(1 << 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if settings.decodeGauges {
+				_, fast := decodeOTLPGauges(context.Background(), body, settings)
+				if fast != tc.fast {
+					t.Fatalf("direct decode = %t, want %t", fast, tc.fast)
+				}
+			} else if !tc.scope {
+				t.Fatal("enabled resource promotion or created timestamps disabled gauge decoding")
+			}
+			compareOTLPReceivers(t, body, otlpProtobuf, "", opts)
+		})
+	}
+}
