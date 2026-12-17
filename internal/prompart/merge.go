@@ -37,30 +37,43 @@ func (s FloatSeal) ArchiveEligible(cutoff int64) bool {
 
 // PublishFloatArchive merges a contiguous range of sealed generations. The
 // caller owns their lifetime through publication. Each output is confined to
-// a TSDB block range. Only the current row of each input is decoded at a time.
+// a TSDB block range.
 func PublishFloatArchive(ctx context.Context, dir string, id v2part.PartID, first, last uint64, seals []FloatSeal, indexed bool, onStage func(string)) (FloatSeal, bool, error) {
+	inputs := make([]FloatArchiveInput, len(seals))
+	for i, seal := range seals {
+		for _, block := range seal.blocks {
+			for j := range block.parts {
+				p := &block.parts[j]
+				input := archiveInputPart{desc: &p.desc, resident: p, late: p.late}
+				if p.floatLazy != nil {
+					// Keep query initialization independent of compaction.
+					input.dir = p.floatLazy.dir
+					input.resident = nil
+				}
+				inputs[i].parts = append(inputs[i].parts, input)
+			}
+		}
+	}
+	return PublishFloatArchiveInputs(ctx, dir, id, first, last, inputs, indexed, onStage)
+}
+
+// PublishFloatArchiveInputs compacts generations opened for merging without
+// populating their query indexes.
+func PublishFloatArchiveInputs(ctx context.Context, dir string, id v2part.PartID, first, last uint64, inputs []FloatArchiveInput, indexed bool, onStage func(string)) (FloatSeal, bool, error) {
+	return publishFloatArchive(ctx, dir, id, first, last, inputs, indexed, floatArchivePartBytes, onStage)
+}
+
+func publishFloatArchive(ctx context.Context, dir string, id v2part.PartID, first, last uint64, inputs []FloatArchiveInput, indexed bool, partBytes uint64, onStage func(string)) (FloatSeal, bool, error) {
 	return publishFloatGeneration(ctx, dir, id, first, last, floatArchiveStream, func(root *os.Root, m *floatSealManifest, result *FloatSeal) error {
-		tenants := make(map[string][]sealedPart)
-		for _, seal := range seals {
-			for _, block := range seal.blocks {
-				tenant := block.manifest.Tenant
-				tenants[tenant] = append(tenants[tenant], block.parts...)
+		tenants := make(map[string][]archiveInputPart)
+		for _, seal := range inputs {
+			for _, part := range seal.parts {
+				tenant := part.desc.Tenant
+				tenants[tenant] = append(tenants[tenant], part)
 			}
 		}
 		for _, tenant := range slices.Sorted(maps.Keys(tenants)) {
 			parts := tenants[tenant]
-			for i := range parts {
-				p := &parts[i]
-				if p.floatLazy != nil {
-					opened, err := p.floatLazy.open(ctx, p.desc)
-					if err != nil {
-						return err
-					}
-					late := p.late
-					*p = *opened
-					p.late = late
-				}
-			}
 			for start, pending := int64(math.MinInt64), true; pending; {
 				start, pending = nextArchiveBlock(parts, start)
 				if !pending {
@@ -70,7 +83,7 @@ func PublishFloatArchive(ctx context.Context, dir string, id v2part.PartID, firs
 					return errors.New("Prometheus archive timestamp outside whole-block range")
 				}
 				for _, late := range [...]bool{false, true} {
-					if err := mergeArchiveBlock(ctx, root, m, result, tenant, start, parts, indexed, late); err != nil {
+					if err := mergeArchiveBlock(ctx, root, m, result, tenant, start, parts, indexed, late, partBytes); err != nil {
 						return fmt.Errorf("merge Prometheus archive block %d: %w", start, err)
 					}
 				}
@@ -82,7 +95,7 @@ func PublishFloatArchive(ctx context.Context, dir string, id v2part.PartID, firs
 }
 
 // A gap between seals need not be scanned.
-func nextArchiveBlock(parts []sealedPart, from int64) (int64, bool) {
+func nextArchiveBlock(parts []archiveInputPart, from int64) (int64, bool) {
 	start := int64(math.MaxInt64)
 	for _, p := range parts {
 		if p.desc.MaxMS >= from {
@@ -92,7 +105,7 @@ func nextArchiveBlock(parts []sealedPart, from int64) (int64, bool) {
 	return start, start != math.MaxInt64
 }
 
-func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest, result *FloatSeal, tenant string, start int64, parts []sealedPart, indexed, late bool) error {
+func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest, result *FloatSeal, tenant string, start int64, parts []archiveInputPart, indexed, late bool, partBytes uint64) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -102,9 +115,9 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 	for i := range parts {
 		p := &parts[i]
 		overlaps := window.overlaps(p.desc.MinMS, p.desc.MaxMS)
-		if !late && overlaps || late && len(p.late) != 0 {
+		if !late && overlaps || late && p.hasLate() {
 			haveSamples = haveSamples || overlaps
-			cursors = append(cursors, archiveRowCursor{data: partFrameCursor{ctx: ctx, part: p}, order: i, late: late, labels: labels.NewScratchBuilder(16)})
+			cursors = append(cursors, archiveRowCursor{input: p, order: i, late: late})
 		}
 	}
 	if !haveSamples {
@@ -113,8 +126,13 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 	queue := make(archiveRowHeap, 0, len(cursors))
 	for i := range cursors {
 		cur := &cursors[i]
-		defer cur.data.close()
-		if cur.advance(window) {
+		defer func() { err = errors.Join(err, cur.close()) }()
+		if err := cur.open(ctx); err != nil {
+			return err
+		}
+		if ok, err := cur.advance(ctx, window); err != nil {
+			return err
+		} else if ok {
 			queue = append(queue, cur)
 		}
 	}
@@ -130,18 +148,37 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 	next := func() error {
 		clear(points)
 		points = nil
-		for len(queue) != 0 {
+		clear(wireLabels)
+		wireLabels = wireLabels[:0]
+		// The emitted group's labels can borrow cursor scratch until the
+		// writer has consumed them, including across a part boundary.
+		for {
+			key = labels.EmptyLabels()
+			clear(rows)
+			rows = rows[:0]
+			for _, cur := range equal {
+				ok, err := cur.advance(ctx, window)
+				if err != nil {
+					return err
+				}
+				if ok {
+					heap.Push(&queue, cur)
+				}
+			}
+			equal = equal[:0]
+			if len(queue) == 0 {
+				return nil
+			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			key = queue[0].key
-			equal, rows = equal[:0], rows[:0]
 			lateOrder = lateOrder[:0]
 			for len(queue) != 0 && labels.Equal(queue[0].key, key) {
 				cur := heap.Pop(&queue).(*archiveRowCursor)
 				equal = append(equal, cur)
 				if late {
-					for stamp := range cur.data.part.late[cur.ordinal].Timestamps() {
+					for stamp := range cur.stamps.Timestamps() {
 						lateOrder = append(lateOrder, stamp)
 					}
 				}
@@ -166,16 +203,10 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 				}
 				points = merged
 			}
-			for _, cur := range equal {
-				if cur.advance(window) {
-					heap.Push(&queue, cur)
-				}
-			}
 			if len(points) != 0 {
 				return nil
 			}
 		}
-		return nil
 	}
 	if err := next(); err != nil {
 		return err
@@ -185,7 +216,7 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 			Version: compactSourceVersion, TimeUnit: "ms", Tenant: tenant, Group: intakeGroup,
 			Source: m.Source, SourceBounds: archiveStorageBounds(start),
 		}
-		budget := floatArchivePartBytes - descriptorReserve(d)
+		budget := partBytes - descriptorReserve(d)
 		if err := root.Mkdir("part", 0700); err != nil {
 			return err
 		}
@@ -193,7 +224,7 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 		if err != nil {
 			return err
 		}
-		_, digest, _, _, err := buildSourcePart(part, d, floatArchivePartBytes, func(b *partBuilder, estimate func() uint64) (int, error) {
+		_, digest, _, _, err := buildSourcePart(part, d, partBytes, func(b *partBuilder, estimate func() uint64) (int, error) {
 			var n int
 			for len(points) != 0 {
 				src, err := archiveSourceRun(ctx, points, storage.SeriesRef(n+1), lateOrder)
@@ -310,7 +341,9 @@ func archiveLateSourceRun(ctx context.Context, points []sample, ref storage.Seri
 }
 
 type archiveRowCursor struct {
+	input   *archiveInputPart
 	data    partFrameCursor
+	disk    *archiveDiskRows
 	source  sourceChunkReader
 	raw     bytes.Buffer
 	run     sourceRun
@@ -318,31 +351,82 @@ type archiveRowCursor struct {
 	labels  labels.ScratchBuilder
 	key     labels.Labels
 	row     run
+	stamps  prom.LateSamples
 	next    int
 	order   int
-	ordinal int
 	late    bool
 }
 
-func (c *archiveRowCursor) advance(window sourceWindow) bool {
-	part := c.data.part
-	for c.next < part.rowCount() {
+func (c *archiveRowCursor) open(ctx context.Context) (err error) {
+	if c.input.resident != nil {
+		c.data = partFrameCursor{ctx: ctx, part: c.input.resident}
+		return nil
+	}
+	c.disk, err = openArchiveDiskRows(ctx, c.input)
+	return err
+}
+
+func (c *archiveRowCursor) close() error {
+	if c.disk != nil {
+		disk := c.disk
+		c.disk = nil
+		return disk.close()
+	}
+	c.data.close()
+	return nil
+}
+
+func (c *archiveRowCursor) advance(ctx context.Context, window sourceWindow) (bool, error) {
+	c.key, c.stamps = labels.EmptyLabels(), prom.LateSamples{}
+	for uint64(c.next) < c.input.desc.SourceRows {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		i := c.next
 		c.next++
-		row := part.runAt(i)
-		if (c.late && !part.late[i].Empty()) || (!c.late && window.overlaps(row.MinMS, row.MaxMS)) {
-			c.key, c.row, c.ordinal = part.labelsAt(i, &c.labels), row, i
-			return true
+		stamps := c.input.late[i]
+		var key labels.Labels
+		var row run
+		if c.disk != nil {
+			var err error
+			key, row, err = c.disk.next(i)
+			if err != nil {
+				return false, err
+			}
+			if c.disk.late != nil {
+				stamps, err = c.disk.late.at(i)
+				if err != nil {
+					return false, err
+				}
+			}
+		} else {
+			row = c.data.part.runAt(i)
+		}
+		if (c.late && !stamps.Empty()) || (!c.late && window.overlaps(row.MinMS, row.MaxMS)) {
+			if c.disk == nil {
+				key = c.data.part.labelsAt(i, &c.labels)
+			}
+			c.key, c.row, c.stamps = key, row, stamps
+			return true, nil
 		}
 	}
-	return false
+	if c.disk != nil {
+		return false, errors.Join(c.disk.finish(ctx), c.close())
+	}
+	return false, nil
 }
 
 func (c *archiveRowCursor) read(ctx context.Context, window sourceWindow) (*historicalSeries, error) {
 	if !window.overlaps(c.row.MinMS, c.row.MaxMS) {
 		return nil, nil
 	}
-	if err := readSealedSourceRun(&c.data, c.row, &c.raw, &c.source, &c.run, true, nil); err != nil {
+	var err error
+	if c.disk != nil {
+		err = c.disk.read(ctx, c.row, &c.run)
+	} else {
+		err = readSealedSourceRun(&c.data, c.row, &c.raw, &c.source, &c.run, true, nil)
+	}
+	if err != nil {
 		return nil, err
 	}
 	points, err := c.decoder.decode(ctx, c.run)
@@ -350,7 +434,7 @@ func (c *archiveRowCursor) read(ctx context.Context, window sourceWindow) (*hist
 		return nil, err
 	}
 	points = window.samples(points)
-	stamps := c.data.part.late[c.ordinal]
+	stamps := c.stamps
 	if !stamps.Empty() {
 		var maskScratch [4]uint64
 		mask := ownerLateMask(maskScratch[:], len(points))
