@@ -75,9 +75,17 @@ func appendPromIntSection(vs []int64) ([]byte, bool) {
 }
 
 func encodePromPacked(ps []Point) []byte {
-	best := encodePromFloatRun(ps, PromDecimal)
+	if len(ps) == 1 {
+		return AppendPackedPoint(nil, ps[0])
+	}
 	var values, ts, ds [promRunSamples]int64
-	exponent, decimal := promDecimalValues(ps, &values)
+	exponent, decimal := promDecimalValues(ps, values[:])
+	var best []byte
+	if decimal {
+		best = encodePromDecimal(ps, values[:len(ps)], exponent)
+	} else {
+		best = encodePromGorilla(ps)
+	}
 	for i := 2; i < len(ps); i++ {
 		ts[i-2] = ps[i].Timestamp - 2*ps[i-1].Timestamp + ps[i-2].Timestamp
 	}
@@ -132,6 +140,66 @@ func encodePromPacked(ps []Point) []byte {
 		best = out
 	}
 	return best
+}
+
+// AppendPackedPoint appends the same frame the full codec would choose for
+// one point. Size comparisons preserve its preference for the first encoding
+// on ties, without allocating or writing the losing candidates.
+func AppendPackedPoint(dst []byte, p Point) []byte {
+	const gorillaBytes = 20 // Four header bytes and two 64-bit words.
+	if p.Timestamp >= 0 {
+		stamp := uint64(p.Timestamp)
+		xorBytes := 4 + uvarintBytes(stamp) + 8
+		var mantissa [1]int64
+		if exponent, exact := promDecimalValues([]Point{p}, mantissa[:]); exact {
+			v := mantissa[0]
+			header := 4 + uvarintBytes(zigzag(int64(exponent)))
+			legacyBytes := header + singletonPromIntBytes(p.Timestamp) + singletonPromIntBytes(v)
+			decimalBytes := header + uvarintBytes(stamp) + uvarintBytes(zigzag(v))
+			if legacyBytes <= decimalBytes && legacyBytes <= xorBytes {
+				dst = append(dst, 1, PromDecimal, promDecimalExact, 0)
+				dst = binary.AppendVarint(dst, int64(exponent))
+				dst = appendPromInts(dst, []int64{p.Timestamp})
+				return appendPromInts(dst, mantissa[:])
+			}
+			if decimalBytes <= xorBytes {
+				dst = append(dst, 1, PromPacked, 0, 0)
+				dst = binary.AppendVarint(dst, int64(exponent))
+				dst = binary.AppendUvarint(dst, stamp)
+				return binary.AppendVarint(dst, v)
+			}
+		} else if gorillaBytes <= xorBytes {
+			return appendGorillaPoint(dst, p)
+		}
+		dst = append(dst, 1, PromPacked, 8, 0)
+		dst = binary.AppendUvarint(dst, stamp)
+		return binary.LittleEndian.AppendUint64(dst, math.Float64bits(p.Value))
+	}
+	return appendGorillaPoint(dst, p)
+}
+
+func appendGorillaPoint(dst []byte, p Point) []byte {
+	flag := byte(0)
+	if p.Timestamp%1000 == 0 {
+		flag = 1
+		p.Timestamp /= 1000
+	}
+	dst = append(dst, 1, PromGorilla, flag, 0)
+	dst = binary.BigEndian.AppendUint64(dst, uint64(p.Timestamp))
+	return binary.BigEndian.AppendUint64(dst, math.Float64bits(p.Value))
+}
+
+func uvarintBytes(v uint64) int { return (max(1, bits.Len64(v)) + 6) / 7 }
+
+func zigzag(v int64) uint64 { return uint64(v)<<1 ^ uint64(v>>63) }
+
+// A zero is a one-element zero run. Neither a nonnegative timestamp nor
+// an exact decimal mantissa can require the MinInt64 escape.
+func singletonPromIntBytes(v int64) int {
+	if v == 0 {
+		return 2
+	}
+	return uvarintBytes(zigzag(v) + 1)
 }
 
 // Each XOR frame chooses a fresh common bit window. An outlier cannot leave

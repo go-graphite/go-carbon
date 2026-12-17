@@ -268,7 +268,7 @@ func promDecimalExponent(v float64) (int, bool) {
 // promDecimalValues chooses one exponent and verified mantissas for an exact
 // run. NaN, infinities, signed zero, subnormals and values without an exact
 // mantissa below 2^53 at the run exponent fall back to XOR.
-func promDecimalValues(ps []Point, values *[promRunSamples]int64) (int, bool) {
+func promDecimalValues(ps []Point, values []int64) (int, bool) {
 	exponent := 309
 	for _, p := range ps {
 		v := p.Value
@@ -365,11 +365,16 @@ func encodePromFloatRun(ps []Point, codec uint8) []byte {
 	if codec != PromDecimal {
 		return encodePromGorilla(ps)
 	}
-	var values, ds [promRunSamples]int64
-	exponent, ok := promDecimalValues(ps, &values)
+	var values [promRunSamples]int64
+	exponent, ok := promDecimalValues(ps, values[:])
 	if !ok {
 		return encodePromGorilla(ps)
 	}
+	return encodePromDecimal(ps, values[:len(ps)], exponent)
+}
+
+func encodePromDecimal(ps []Point, values []int64, exponent int) []byte {
+	var ds [promRunSamples]int64
 	dst := []byte{1, PromDecimal, promDecimalExact, byte(len(ps) - 1)}
 	dst = binary.AppendVarint(dst, int64(exponent))
 	var t, d int64

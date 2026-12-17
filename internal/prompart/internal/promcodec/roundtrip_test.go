@@ -1,8 +1,11 @@
 package promcodec
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"math"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/prometheus/prometheus/model/value"
@@ -91,5 +94,55 @@ func checkScalarBits(t *testing.T, data []byte, want []Point) {
 			t.Fatalf("sample %d changed from (%d,%016x) to (%d,%016x)", i, point.Timestamp,
 				math.Float64bits(point.Value), got[i].Timestamp, math.Float64bits(got[i].Value))
 		}
+	}
+}
+
+// Reconstruct the original single-point candidate loop with the same strict
+// length comparisons. This catches changes to the chosen bytes on ties.
+func referencePackedPoint(p Point) []byte {
+	ps := []Point{p}
+	if p.Timestamp < 0 {
+		return encodePromGorilla(ps)
+	}
+	best := encodePromFloatRun(ps, PromDecimal)
+	var values [1]int64
+	if exponent, exact := promDecimalValues(ps, values[:]); exact {
+		decimal := binary.AppendVarint([]byte{1, PromPacked, 0, 0}, int64(exponent))
+		decimal = binary.AppendUvarint(decimal, uint64(p.Timestamp))
+		decimal = binary.AppendVarint(decimal, values[0])
+		if len(decimal) < len(best) {
+			best = decimal
+		}
+	}
+	xor := binary.AppendUvarint([]byte{1, PromPacked, 8, 0}, uint64(p.Timestamp))
+	xor = appendPromXORFrames(xor, ps)
+	if len(xor) < len(best) {
+		best = xor
+	}
+	return best
+}
+
+func TestAppendPackedPointMatchesReference(t *testing.T) {
+	check := func(p Point) {
+		var scratch [32]byte
+		got := AppendPackedPoint(scratch[:1], p)
+		want := referencePackedPoint(p)
+		if got[0] != 0 || !bytes.Equal(got[1:], want) {
+			t.Fatalf("point (%d, %016x): got %x, want %x", p.Timestamp, math.Float64bits(p.Value), got[1:], want)
+		}
+		checkScalarBits(t, got[1:], []Point{p})
+	}
+	values := []float64{0, math.Copysign(0, -1), 1, -64, 63, 64, 127, 128, -16384, 0.1, 115.528941864,
+		1e-300, 1e300, math.SmallestNonzeroFloat64, math.MaxFloat64, math.Inf(-1), math.Float64frombits(value.StaleNaN)}
+	stamps := []int64{math.MinInt64, -1000, -1, 0, 1, 63, 64, 127, 128, 8191, 8192, 1_728_000_000_000,
+		1<<49 - 1, 1 << 49, math.MaxInt64}
+	for _, stamp := range stamps {
+		for _, v := range values {
+			check(Point{Timestamp: stamp, Value: v})
+		}
+	}
+	rng := rand.New(rand.NewPCG(42, 17))
+	for range 512 {
+		check(Point{Timestamp: rng.Int64() >> rng.IntN(63), Value: math.Float64frombits(rng.Uint64())})
 	}
 }

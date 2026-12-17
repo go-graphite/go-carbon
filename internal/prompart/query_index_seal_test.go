@@ -3,6 +3,7 @@ package prompart
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -57,11 +58,9 @@ func buildSealTestIndex(ctx context.Context, keys []labels.Labels) *queryIndex {
 	if err != nil {
 		panic(err)
 	}
-	var row []prom.Label
+	var row []byte
 	for _, key := range keys {
-		row = row[:0]
-		key.Range(func(l labels.Label) { row = append(row, prom.Label{Name: l.Name, Value: l.Value}) })
-		b.addSealRow(row)
+		row = b.appendSealRowKey(row[:0], key)
 	}
 	return b.finishSeal()
 }
@@ -74,10 +73,32 @@ func sealIndexKeys(rows int) []labels.Labels {
 	return keys
 }
 
+func TestSealRowKeyMatchesSourceEncoding(t *testing.T) {
+	builder := labels.NewScratchBuilder(130)
+	var original []prom.Label
+	for i := range 130 {
+		name, value := fmt.Sprintf("label_%03d", i), strings.Repeat("ø", i)
+		builder.Add(name, value)
+		original = append(original, prom.Label{Name: name, Value: value})
+	}
+	key := builder.Labels()
+	index, err := newSealQueryIndexBuilder(t.Context(), []labels.Labels{key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := appendSourceRowKey([]byte("prefix"), original)
+	for _, b := range []*queryIndexBuilder{nil, &index} {
+		got := b.appendSealRowKey([]byte("prefix"), key)
+		if !bytes.Equal(got, want) {
+			t.Fatal("seal row key differs from the source key")
+		}
+	}
+}
+
 func TestSizedSealQueryIndex(t *testing.T) {
-	wide := labels.NewScratchBuilder(100)
+	wide := labels.NewScratchBuilder(130)
 	wide.Add(prom.NameLabel, "wide")
-	for i := 1; i < 100; i++ {
+	for i := 1; i < 130; i++ {
 		wide.Add("name"+strconv.Itoa(i), "value"+strconv.Itoa(i))
 	}
 	wide.Sort()
@@ -95,7 +116,7 @@ func TestSizedSealQueryIndex(t *testing.T) {
 	}{
 		{"single", repeated[:1]},
 		{"repeated and disjoint", repeated},
-		{"hundred labels", []labels.Labels{wide.Labels()}},
+		{"wide label count", []labels.Labels{wide.Labels()}},
 		{"full seal", sealIndexKeys(131072)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,7 +131,7 @@ func TestSizedSealQueryIndex(t *testing.T) {
 				t.Fatal("index retained unused row or symbol capacity")
 			}
 			compact := compactFloatIndex(got)
-			builder := labels.NewScratchBuilder(100)
+			builder := labels.NewScratchBuilder(130)
 			for i, key := range tc.keys {
 				if !labels.Equal(key, got.labelsAt(i, &builder)) || !labels.Equal(key, compact.labelsAt(i, &builder)) {
 					t.Fatalf("row %d differs from its source labels", i)

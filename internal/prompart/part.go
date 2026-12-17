@@ -57,12 +57,16 @@ type partBuilder struct {
 }
 
 func (b *partBuilder) prepareSourceRow(labels []prom.Label, src sourceRun) error {
-	b.dataRow = b.sourceWriter.appendRun(b.dataRow[:0], src, &b.desc)
-	r := run{b.desc.DataRawBytes, uint64(len(b.dataRow)), src.chunks[0].MinTime, src.chunks[len(src.chunks)-1].MaxTime}
 	b.row = appendSourceRowKey(b.row[:0], labels)
+	return b.prepareSourceRun(src)
+}
+
+func (b *partBuilder) prepareSourceRun(src sourceRun) error {
 	if len(b.row) > v2part.MaxNameBytes {
 		return errors.New("source row key exceeds limit")
 	}
+	b.dataRow = b.sourceWriter.appendRun(b.dataRow[:0], src, &b.desc)
+	r := run{b.desc.DataRawBytes, uint64(len(b.dataRow)), src.chunks[0].MinTime, src.chunks[len(src.chunks)-1].MaxTime}
 	b.row = appendRunIndex(b.row, r)
 	return nil
 }
@@ -85,20 +89,23 @@ func (b *partBuilder) recordSamples(samples []sample) {
 	if len(samples) == 0 {
 		return
 	}
-	first, last := samples[0].Timestamp, samples[len(samples)-1].Timestamp
+	b.recordSampleBounds(samples[0].Timestamp, samples[len(samples)-1].Timestamp, len(samples))
+	for _, s := range samples {
+		if staleSample(s) {
+			b.desc.Stale++
+		}
+	}
+}
+
+func (b *partBuilder) recordSampleBounds(first, last int64, count int) {
 	if b.desc.Series == 0 {
 		b.desc.MinMS, b.desc.MaxMS = first, last
 	} else {
 		b.desc.MinMS = min(b.desc.MinMS, first)
 		b.desc.MaxMS = max(b.desc.MaxMS, last)
 	}
-	for _, s := range samples {
-		if staleSample(s) {
-			b.desc.Stale++
-		}
-	}
 	b.desc.Series++
-	b.desc.Samples += uint64(len(samples))
+	b.desc.Samples += uint64(count)
 }
 
 // Each frame carries one native histogram or up to 128 consecutive scalar
@@ -133,6 +140,33 @@ func appendSeriesRun(data []byte, samples []sample) ([]byte, error) {
 		samples = samples[n:]
 	}
 	return data, nil
+}
+
+// A scalar seal already owns codec points. Keep the same two-hour cuts
+// without copying them through the mixed sample representation.
+func appendScalarSeriesRun(dst []byte, points []promcodec.Point) ([]byte, error) {
+	for len(points) != 0 {
+		window := points[0].Timestamp / sampleWindowMS
+		n := 1
+		for n < len(points) && n < promcodec.MaxSamples && points[n].Timestamp/sampleWindowMS == window {
+			n++
+		}
+		if n == 1 {
+			at := len(dst)
+			dst = append(dst, floatFrame, 0)
+			dst = promcodec.AppendPackedPoint(dst, points[0])
+			// A single point always fits under the one-byte length limit.
+			dst[at+1] = byte(len(dst) - at - 2)
+		} else {
+			frame, err := promcodec.Encode(points[:n], promcodec.PromPacked)
+			if err != nil {
+				return nil, err
+			}
+			dst = appendRunFrame(dst, floatFrame, frame)
+		}
+		points = points[n:]
+	}
+	return dst, nil
 }
 
 func appendRunFrame(data []byte, kind byte, payload []byte) []byte {

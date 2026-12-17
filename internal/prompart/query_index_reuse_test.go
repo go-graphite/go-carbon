@@ -47,10 +47,9 @@ func TestSealSymbolReuseCheckpointBytes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var row []byte
 			for _, key := range tc.keys {
-				var row []prom.Label
-				key.Range(func(l labels.Label) { row = append(row, prom.Label{Name: l.Name, Value: l.Value}) })
-				b.addSealRow(row)
+				row = b.appendSealRowKey(row[:0], key)
 			}
 			if !reflect.DeepEqual(got, &want) || !reflect.DeepEqual(b.finishSeal(), &want) {
 				t.Fatal("symbols, offsets, pair IDs or postings differ from the map builder")
