@@ -365,18 +365,29 @@ func decodeSealedRows(ctx context.Context, p *partReader, data *os.File, indexed
 		index = newQueryIndexBuilder()
 	}
 	var order sourceRowOrder
+	var scratch sourceRowKeyScratch
 	for range p.desc.SourceRows {
 		if err := ctx.Err(); err != nil {
 			return sealedPart{}, err
 		}
-		key, err := p.readSourceRowKey()
-		if err != nil {
-			return sealedPart{}, err
+		if indexed {
+			if err := scratch.readBuffered(p.index.Reader); err != nil {
+				return sealedPart{}, err
+			}
+			if err := index.addSourceRow(&scratch); err != nil {
+				return sealedPart{}, err
+			}
+		} else {
+			key, err := p.readSourceRowKey()
+			if err != nil {
+				return sealedPart{}, err
+			}
+			if order.seen && labels.Compare(order.previous, key) >= 0 {
+				return sealedPart{}, errors.New("unordered source row keys")
+			}
+			order.previous, order.seen = key, true
+			out.keys = append(out.keys, key)
 		}
-		if order.seen && labels.Compare(order.previous, key) >= 0 {
-			return sealedPart{}, errors.New("unordered source row keys")
-		}
-		order.previous, order.seen = key, true
 		row, err := p.readRunIndex()
 		if err != nil {
 			return sealedPart{}, err
@@ -385,13 +396,6 @@ func decodeSealedRows(ctx context.Context, p *partReader, data *os.File, indexed
 			return sealedPart{}, errors.New("source row outside block bounds")
 		}
 		out.runs = append(out.runs, row)
-		if indexed {
-			if err := index.add(key); err != nil {
-				return sealedPart{}, err
-			}
-		} else {
-			out.keys = append(out.keys, key)
-		}
 	}
 	if p.offset != p.rawBytes {
 		return sealedPart{}, errors.New("sealed data length differs from sample runs")

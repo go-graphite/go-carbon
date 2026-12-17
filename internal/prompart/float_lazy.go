@@ -1,10 +1,16 @@
 package prompart
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -92,4 +98,49 @@ func (l *lazyFloatPart) open(ctx context.Context, d partDescriptor) (*sealedPart
 	part.mapFloatIndex()
 	l.opened = &part
 	return l.opened, nil
+}
+
+// WarmRecentFloatSeals prepares the last two hours of active local seals
+// relative to each tenant's recovered watermark. Run dispatches part indexes
+// in order and returns after all dispatched work finishes.
+func (r *Reader) WarmRecentFloatSeals(ctx context.Context, run func(int, func(int))) (int, error) {
+	const window = int64(2 * time.Hour / time.Millisecond)
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	type warmPart struct {
+		part *sealedPart
+		end  int64
+	}
+	var recent []warmPart
+	for i := r.floatSealed - 1; i >= r.floatArchived; i-- {
+		b := &r.blocks[i]
+		end := b.manifest.SourceBounds.MaxTime
+		watermark := r.floatSealEnds[b.manifest.Tenant]
+		if end <= max(watermark, math.MinInt64+window)-window {
+			continue
+		}
+		for j := range b.parts {
+			if part := &b.parts[j]; part.floatLazy != nil {
+				recent = append(recent, warmPart{part, end})
+			}
+		}
+	}
+	// Late data can make generation order differ from timestamp order.
+	slices.SortStableFunc(recent, func(a, b warmPart) int {
+		return cmp.Compare(b.end, a.end)
+	})
+
+	var firstErr error
+	var once sync.Once
+	run(len(recent), func(i int) {
+		if ctx.Err() != nil {
+			return
+		}
+		part := recent[i].part
+		if _, err := part.floatLazy.open(ctx, part.desc); err != nil {
+			once.Do(func() { firstErr = fmt.Errorf("open %s: %w", part.floatLazy.dir, err) })
+		}
+	})
+	return len(recent), errors.Join(firstErr, ctx.Err())
 }

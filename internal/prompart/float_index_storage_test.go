@@ -134,11 +134,12 @@ func TestFloatIndexMapping(t *testing.T) {
 	}
 }
 
-func TestFloatIndexMappingFullSeal(t *testing.T) {
+func TestFloatIndexMappingWideSeal(t *testing.T) {
 	if testing.Short() {
-		t.Skip("full 131072-row seal")
+		t.Skip("seal with more than 65536 rows")
 	}
-	const rows = 131072
+	// Cover wide symbol IDs. TestSizedSealQueryIndex covers 131072 rows.
+	const rows = 1<<16 + 1
 	part := newFloatHeadPart(rows)
 	data := []points.Point{{Timestamp: 12, Value: 7}}
 	run := floatHeadRun(data)
@@ -146,7 +147,7 @@ func TestFloatIndexMappingFullSeal(t *testing.T) {
 	for i := range rows {
 		builder.Reset()
 		builder.Add("__name__", "metric")
-		builder.Add("key", strconv.Itoa(i+rows))
+		builder.Add("key", strconv.Itoa(i+100000))
 		builder.Add("zone", "shared")
 		part.keys = append(part.keys, builder.Labels())
 		part.live = append(part.live, data)
@@ -167,7 +168,7 @@ func TestFloatIndexMappingFullSeal(t *testing.T) {
 	defer oracle.Close()
 	checkMappedIndex(t, mapped, &heap)
 	req := prom.SelectRequest{Tenant: mappedTestTenant, Start: 12, End: 12,
-		Matchers: []prom.Matcher{{Name: "key", Type: "=", Value: "262143"}}}
+		Matchers: []prom.Matcher{{Name: "key", Type: "=", Value: strconv.Itoa(100000 + rows - 1)}}}
 	got, err := reader.Select(t.Context(), req)
 	want, heapErr := oracle.Select(t.Context(), req)
 	if err != nil || heapErr != nil || len(want) != 1 || !equalFloatIndexSelect(got, want) {

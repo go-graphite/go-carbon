@@ -352,9 +352,9 @@ func TestS3FrameTableBatchesLargeMatchedSets(t *testing.T) {
 		t.Fatalf("cached a partial match set with %d bytes", got)
 	}
 	limits := prom.QueryLimits{MaxFetchedSeries: maxSparseRows}
-	_, want := local.SelectWithLimits(t.Context(), req, limits)
 	got, err := reader.SelectWithLimits(t.Context(), req, limits)
-	if got != nil || err == nil || want == nil || err.Error() != want.Error() {
-		t.Fatalf("limit across batches: got %d rows and %v, want %v", len(got), err, want)
+	var limitErr *prom.QueryLimitError
+	if got != nil || !errors.As(err, &limitErr) || limitErr.Reason != prom.FetchedSeriesLimit || limitErr.Limit != maxSparseRows {
+		t.Fatalf("limit across batches: got %d rows and %v, want fetched-series limit %d", len(got), err, maxSparseRows)
 	}
 }

@@ -1,6 +1,7 @@
 package prompart
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -158,6 +159,36 @@ func (b *queryIndexBuilder) add(key labels.Labels) error {
 	key.Range(func(l labels.Label) { b.addPair(l.Name, l.Value, &metric) })
 	b.endRow(metric)
 	return nil
+}
+
+// Intern borrowed field strings directly. Only new symbols are copied, and
+// the prior row's interned pairs are enough to check canonical tuple order.
+func (b *queryIndexBuilder) addSourceRow(key *sourceRowKeyScratch) error {
+	q := &b.index
+	row := len(q.offsets) - 1
+	n := len(q.pairs)
+	if uint64(row) >= math.MaxUint32 ||
+		uint64(n)+2*uint64(len(key.pairs)) > min(uint64(math.MaxInt), uint64(math.MaxUint32)) {
+		return errQueryIndexCapacity
+	}
+	var metric string
+	for _, p := range key.pairs {
+		b.addPair(key.string(p.start, p.nameEnd), key.string(p.value, p.end), &metric)
+	}
+	if row > 0 && q.comparePairs(q.labelPairs(row-1), q.pairs[n:]) >= 0 {
+		return errors.New("unordered source row keys")
+	}
+	b.endRow(metric)
+	return nil
+}
+
+func (q *queryIndex) comparePairs(a, b []uint32) int {
+	for i := range min(len(a), len(b)) {
+		if a[i] != b[i] {
+			return strings.Compare(q.symbols[a[i]], q.symbols[b[i]])
+		}
+	}
+	return cmp.Compare(len(a), len(b))
 }
 
 // addSealRow reuses the already decoded labels passed to the part writer.

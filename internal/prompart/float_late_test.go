@@ -180,11 +180,13 @@ func TestFloatLateObjectRequired(t *testing.T) {
 func TestPublishFloatSealDenseLate(t *testing.T) {
 	t.Parallel()
 	const tenant = "tenant"
-	const seriesCount, samplesPerSeries = 16384, 76
+	const seriesCount, samplesPerSeries = 16384, 54
+	// Long timestamps reach the legacy JSON cap with fewer sample encodes.
+	const timestampStart = 1_793_400_000_000_000_000
 	stamps := make([]int64, samplesPerSeries)
 	data := make([]points.Point, len(stamps))
 	for i := range stamps {
-		stamps[i] = 1793400000000 + int64(i)*1000
+		stamps[i] = timestampStart + int64(i)*1000
 		data[i] = points.Point{Timestamp: stamps[i], Value: float64(i)}
 	}
 	late := prom.NewLateSamples(stamps)
@@ -197,10 +199,14 @@ func TestPublishFloatSealDenseLate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := floatSealManifest{Late: map[string]map[int][]int64{tenant: legacyLateRows(head.blocks[0].part.late)}}
-	raw, err := json.Marshal(legacy)
-	if err != nil || len(raw) <= maxInventoryBytes {
-		t.Fatalf("legacy manifest fixture does not exceed the inventory cap: %d bytes, %v", len(raw), err)
+	rows := head.blocks[0].part.late
+	if len(rows) != seriesCount {
+		t.Fatalf("late rows: got %d, want %d", len(rows), seriesCount)
+	}
+	// Each legacy row encodes the same array of timestamps, before map overhead.
+	encodedRow, err := json.Marshal(stamps)
+	if minimumBytes := len(encodedRow) * len(rows); err != nil || minimumBytes <= maxInventoryBytes {
+		t.Fatalf("legacy manifest fixture does not exceed the inventory cap: at least %d bytes, %v", minimumBytes, err)
 	}
 	dir := filepath.Join(t.TempDir(), "dense")
 	seal, err := PublishFloatSeal(t.Context(), dir, v2part.PartID{1}, 1, 1, head, false)
@@ -210,7 +216,7 @@ func TestPublishFloatSealDenseLate(t *testing.T) {
 	if err := seal.Close(); err != nil {
 		t.Fatal(err)
 	}
-	raw, err = os.ReadFile(filepath.Join(dir, floatManifest))
+	raw, err := os.ReadFile(filepath.Join(dir, floatManifest))
 	if err != nil || len(raw) > maxInventoryBytes {
 		t.Fatalf("read new manifest: %d bytes, %v", len(raw), err)
 	}

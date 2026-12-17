@@ -65,7 +65,9 @@ func VerifyPrometheusCheckpoint(ctx context.Context, path string) (_ PrometheusC
 	if len(seals) == 0 {
 		return report, errors.New("no committed Prometheus seals")
 	}
-	if err := p.recoverArchives(ctx, seals); err != nil {
+	pool := newPromRecoveryPool()
+	defer pool.close()
+	if err := p.recoverArchives(ctx, pool, seals); err != nil {
 		return report, err
 	}
 	var auxiliary promCheckpointAuxReplay
