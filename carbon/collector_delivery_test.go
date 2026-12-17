@@ -58,6 +58,9 @@ func TestCollectorLargeReport(t *testing.T) {
 	t.Parallel()
 	const count = 12831 // More than 2,566 namespaces times five stat points.
 	collector := newDeliveryTestCollector()
+	// The report's shared queue deadline is not under test here: a starved
+	// sender on a busy host must not turn the held queue into dropped points.
+	collector.reportTimeout = time.Minute
 	core := cache.New()
 	resume := make(chan struct{})
 	full := make(chan struct{})

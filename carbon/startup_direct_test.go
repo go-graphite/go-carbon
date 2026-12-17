@@ -31,14 +31,14 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-func directCaptureFixture(t testing.TB) (*startupInput, *App, *cache.Cache, string) {
+func directCaptureFixture(t testing.TB, configure ...func(*inputLogConfig)) (*startupInput, *App, *cache.Cache, string) {
 	t.Helper()
 	s, address := captureFixture(t)
-	app, core := directCaptureApp(t, s)
+	app, core := directCaptureApp(t, s, configure...)
 	return s, app, core, address
 }
 
-func directCaptureApp(t testing.TB, s *startupInput) (*App, *cache.Cache) {
+func directCaptureApp(t testing.TB, s *startupInput, configure ...func(*inputLogConfig)) (*App, *cache.Cache) {
 	t.Helper()
 	core := cache.New()
 	core.SetMaxSize(0)
@@ -48,6 +48,9 @@ func directCaptureApp(t testing.TB, s *startupInput) (*App, *cache.Cache) {
 	app.Config.InputLog.Enabled = true
 	app.Config.InputLog.Path = filepath.Join(t.TempDir(), "journal")
 	app.Config.InputLog.SegmentSize = 16 << 20
+	for _, f := range configure {
+		f(&app.Config.InputLog)
+	}
 	app.startupInput = s
 	if err := app.openInputLog(core); err != nil {
 		t.Fatal(err)
@@ -196,7 +199,12 @@ func assertDirectStoreDifferentials(t *testing.T, captured, ordinary *cache.Cach
 func TestStartupDirectBitDifferential(t *testing.T) {
 	requireFullCarbonTest(t)
 	t.Parallel()
-	s, app, core, address := directCaptureFixture(t)
+	// Both journals write frames only when the test syncs them. On the
+	// default one-second cycle a tick in the middle of the direct input
+	// could split it into two compressed frames on one writer and not on
+	// the other, and the byte counts compared below would differ.
+	syncOnly := func(c *inputLogConfig) { c.SyncInterval, c.MaxAge = Duration{time.Hour}, Duration{4 * time.Hour} }
+	s, app, core, address := directCaptureFixture(t, syncOnly)
 	ordinary := cache.New()
 	ordinary.SetMaxSize(0)
 	conn, err := net.Dial("tcp", address)
@@ -232,6 +240,7 @@ func TestStartupDirectBitDifferential(t *testing.T) {
 	control.Config.InputLog.Enabled = true
 	control.Config.InputLog.Path = filepath.Join(t.TempDir(), "ordinary-journal")
 	control.Config.InputLog.SegmentSize = 16 << 20
+	syncOnly(&control.Config.InputLog)
 	ordinary.EnableInputLogFromNow()
 	if err := control.openInputLog(ordinary); err != nil {
 		t.Fatal(err)

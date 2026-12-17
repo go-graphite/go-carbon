@@ -390,8 +390,12 @@ func (app *App) DumpStop() (err error) {
 	if handover == nil {
 		stopped := make(chan struct{})
 		go func() { defer close(stopped); app.stopInputListeners() }()
+		notice := app.inputCleanupNotice
+		if notice <= 0 {
+			notice = 5 * time.Second
+		}
 		select {
-		case <-time.After(5 * time.Second):
+		case <-time.After(notice):
 			logger.Info("waiting for input cleanup with read listeners available")
 			<-stopped
 		case <-stopped:
