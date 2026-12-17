@@ -328,6 +328,7 @@ func TestS3SealPublicationAndRefresh(t *testing.T) {
 }
 
 func TestS3BlockPublicationTimeout(t *testing.T) {
+	t.Parallel()
 	inventory := runBatchFixture(t, importFixture(t), 1, DefaultPartBytes).Inventory
 	manifest := readBatchFixture(t, inventory)
 	var store publicationS3

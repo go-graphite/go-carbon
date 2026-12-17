@@ -17,6 +17,7 @@ import (
 )
 
 func TestRecentSelectMatchesUnindexedSeals(t *testing.T) {
+	t.Parallel()
 	const tenant, metric, seals = "test", "recent", 24
 	ctx := t.Context()
 	root := t.TempDir()

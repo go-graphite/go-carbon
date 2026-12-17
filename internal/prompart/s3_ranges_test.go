@@ -217,7 +217,7 @@ func TestS3ReadCoalescedDigestMismatch(t *testing.T) {
 
 func TestS3ReadSerialParallelParity(t *testing.T) {
 	t.Parallel()
-	fixture := publishS3Fixture(t, testS3Shard, runBatchFixture(t, frameSpanningSource(t), 3, DefaultPartBytes).Inventory)
+	fixture := publishS3Fixture(t, testS3Shard, frameSpanningInventory(t, 3))
 	var ranges atomic.Int64
 	cfg := fixture.endpoint(t, func(w http.ResponseWriter, r *http.Request, key string, b []byte) bool {
 		if r.Header.Get("Range") != "" {

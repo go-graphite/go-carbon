@@ -151,7 +151,9 @@ func isolatedTestProcessMode(t *testing.T, schedule testProcessSchedule, slots c
 		t.Parallel()
 		err = <-done
 	} else {
-		if parallel || lifecycle {
+		// Exclusive cases can use the matrix parent's slot. Pausing each
+		// one would spend several test slots waiting for the same lock.
+		if parallel {
 			t.Parallel()
 		}
 		err = run()

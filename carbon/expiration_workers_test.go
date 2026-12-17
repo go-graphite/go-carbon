@@ -108,8 +108,7 @@ func TestExpirationPartitionedLimitsAndTails(t *testing.T) {
 			db := openExpirationTestDB(t, fs, path, &now)
 			hooks := &partitionedExpirationStore{Store: db, active: make(map[uint64]bool)}
 			r := &metricExpirer{db: hooks, now: func() time.Time { return now }, expiration: time.Hour, deleteWorkers: workers, maxDeletes: limit, stats: &expirationStats{}}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
+			ctx := t.Context()
 			if err := r.sweep(ctx); err != nil {
 				t.Fatal(err)
 			}

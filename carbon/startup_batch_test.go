@@ -204,8 +204,10 @@ func TestCaptureBatchCrashProcess(t *testing.T) {
 }
 
 func TestCaptureBatchCrashMidFrameStoredDifferential(t *testing.T) {
-	t.Run("legacy", func(t *testing.T) { captureCrashMidFrame(t, false) })
-	t.Run("inputlog", func(t *testing.T) { captureCrashMidFrame(t, true) })
+	runLifecycleMatrix(t, "mid-frame capture crash recovery", func(t *testing.T) {
+		t.Run("legacy", func(t *testing.T) { captureCrashMidFrame(t, false) })
+		t.Run("inputlog", func(t *testing.T) { captureCrashMidFrame(t, true) })
+	})
 }
 func captureCrashMidFrame(t *testing.T, newFormat bool) {
 	if isolatedCrashTestProcess(t) {

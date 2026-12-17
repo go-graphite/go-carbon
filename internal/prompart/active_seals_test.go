@@ -47,6 +47,7 @@ func activeTestResponse(t *testing.T, rows []prom.SelectSeries) []byte {
 }
 
 func TestActiveSealSelectMatchesPartScan(t *testing.T) {
+	t.Parallel()
 	opts := ReaderOptions{BlocksCacheBytes: 1 << 20, PostingsCacheBytes: 1 << 20}
 	indexed, legacy := NewFloatReader(opts), NewFloatReader(opts)
 	legacy.activePostings.budget = 0
@@ -133,6 +134,7 @@ func TestActiveSealSelectMatchesPartScan(t *testing.T) {
 }
 
 func TestActivePostingsFollowRecoveryAppendAndRetirement(t *testing.T) {
+	t.Parallel()
 	opts := ReaderOptions{BlocksCacheBytes: 1 << 20, PostingsCacheBytes: 1 << 20}
 	const tenant = "test"
 	root, id := t.TempDir(), v2part.PartID{1}

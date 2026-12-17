@@ -41,7 +41,12 @@ func writeSourceBlock(t *testing.T, bounds blockBounds, series []testSeries, bad
 
 func writeSourceBlockID(t *testing.T, id ulid.ULID, bounds blockBounds, series []testSeries, badRef *chunks.ChunkRef) string {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), id.String())
+	return writeSourceBlockIn(t, t.TempDir(), id, bounds, series, badRef)
+}
+
+func writeSourceBlockIn(t *testing.T, root string, id ulid.ULID, bounds blockBounds, series []testSeries, badRef *chunks.ChunkRef) string {
+	t.Helper()
+	dir := filepath.Join(root, id.String())
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}

@@ -118,7 +118,7 @@ func TestS3CacheVerifiedRestartAndRepair(t *testing.T) {
 func TestS3CacheConcurrentEvictionMatchesLocal(t *testing.T) {
 	t.Parallel()
 
-	inventory := runBatchFixture(t, frameSpanningSource(t), 1, DefaultPartBytes).Inventory
+	inventory := frameSpanningInventory(t, 1)
 	f := publishS3Fixture(t, testS3Shard, inventory)
 	var rangeGets atomic.Int64
 	cfg := f.endpoint(t, func(_ http.ResponseWriter, r *http.Request, _ string, _ []byte) bool {
@@ -270,7 +270,7 @@ func TestS3CachePathAndExclusiveOwner(t *testing.T) {
 
 func TestS3FrameTableCacheRestartAndRepair(t *testing.T) {
 	t.Parallel()
-	inventory := runBatchFixture(t, frameSpanningSource(t), 1, DefaultPartBytes).Inventory
+	inventory := frameSpanningInventory(t, 1)
 	f := exportS3Fixture(t, inventory)
 	var gets atomic.Int64
 	cfg := f.endpoint(t, func(http.ResponseWriter, *http.Request, string, []byte) bool {

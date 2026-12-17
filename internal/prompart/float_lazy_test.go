@@ -24,6 +24,7 @@ import (
 )
 
 func TestWarmRecentFloatSeals(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	ctx := t.Context()
 	id := v2part.PartID{1}

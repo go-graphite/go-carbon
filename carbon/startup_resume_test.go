@@ -74,6 +74,7 @@ func TestStartupHistoryReleaseWhileReplayIncomplete(t *testing.T) {
 
 func TestStartupResumeGracefulPartialHistoryBitExact(t *testing.T) {
 	requireFullCarbonTest(t, "graceful restart from partial legacy and input-log history")
+	t.Parallel()
 	oracle := releaseCrashOracle(t)
 	t.Run("legacy", func(t *testing.T) { startupResumeGracefulPartialHistory(t, false, oracle) })
 	t.Run("inputlog", func(t *testing.T) { startupResumeGracefulPartialHistory(t, true, oracle) })

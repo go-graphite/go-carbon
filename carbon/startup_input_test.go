@@ -284,7 +284,9 @@ func TestStartupInputCrashProcess(t *testing.T) {
 		startupDirectCrashChild(t, stage, stamp)
 		return
 	}
-	s, err := openStartupInput(os.Getenv("HANDOFF_CRASH_TAIL"))
+	// The crash writes a few frames. Keep both partitions and use the same
+	// bounded buffers as the smaller resume fixture.
+	s, err := openStartupInputWithPolicy(os.Getenv("HANDOFF_CRASH_TAIL"), chooseStartupPolicy(2, 8<<20, 1<<30))
 	if err != nil {
 		t.Fatal(err)
 	}

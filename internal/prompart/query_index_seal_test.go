@@ -96,6 +96,7 @@ func TestSealRowKeyMatchesSourceEncoding(t *testing.T) {
 }
 
 func TestSizedSealQueryIndex(t *testing.T) {
+	t.Parallel()
 	wide := labels.NewScratchBuilder(130)
 	wide.Add(prom.NameLabel, "wide")
 	for i := 1; i < 130; i++ {

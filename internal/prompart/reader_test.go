@@ -128,7 +128,7 @@ func equalRawTestRows(got, want []RawSeries) bool {
 	})
 }
 
-func frameSpanningSource(t *testing.T) string {
+func buildFrameSpanningSource(t *testing.T, root string) string {
 	t.Helper()
 	rng := rand.New(rand.NewPCG(1, 2))
 	series := make([]testSeries, 3)
@@ -143,14 +143,13 @@ func frameSpanningSource(t *testing.T) string {
 		}
 		series[i] = row
 	}
-	src := writeSourceBlock(t, blockBounds{0, 6000}, series, nil)
-	return src
+	return writeSourceBlockIn(t, root, testBlockID, blockBounds{0, 6000}, series, nil)
 }
 
 func TestSelectAcrossDataFrames(t *testing.T) {
 	t.Parallel()
 	src := frameSpanningSource(t)
-	report := runBatchFixture(t, src, 3, DefaultPartBytes)
+	inventory := frameSpanningInventory(t, 3)
 	compact, err := ImportBatch(t.Context(), BatchImportOptions{
 		Source: src, Root: t.TempDir(), Tenant: testTenant,
 		BatchSeries: 3, PartBytes: DefaultPartBytes, SourceDataFormat: SourceDataCompact,
@@ -169,9 +168,9 @@ func TestSelectAcrossDataFrames(t *testing.T) {
 		options ReaderOptions
 		part    string
 	}{
-		{"default", ReaderOptions{}, report.Inventory},
-		{"borrowed", ReaderOptions{RowReadBytes: 128 << 10}, report.Inventory},
-		{"cached", ReaderOptions{RowReadBytes: 128 << 10, BlocksCacheBytes: 1 << 20}, report.Inventory},
+		{"default", ReaderOptions{}, inventory},
+		{"borrowed", ReaderOptions{RowReadBytes: 128 << 10}, inventory},
+		{"cached", ReaderOptions{RowReadBytes: 128 << 10, BlocksCacheBytes: 1 << 20}, inventory},
 		{"compact cached", ReaderOptions{BlocksCacheBytes: 1 << 20}, compact.Inventory},
 	} {
 		t.Run(test.name, func(t *testing.T) {
