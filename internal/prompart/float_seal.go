@@ -18,7 +18,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/filesync"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
-	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 )
 
@@ -218,17 +218,19 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 		runs:       make([]run, 0, len(b.part.keys)),
 		membership: &ownerMembershipIndex{short: make([]byte, len(b.part.keys))},
 	}
-	var index queryIndexBuilder
+	var index *queryIndexBuilder
 	if indexed {
+		var builder queryIndexBuilder
 		var err error
 		if b.part.headLabelCount != 0 {
-			index, err = newCountedSealQueryIndexBuilder(ctx, len(b.part.keys), b.part.headLabelCount)
+			builder, err = newCountedSealQueryIndexBuilder(ctx, len(b.part.keys), b.part.headLabelCount)
 		} else {
-			index, err = newSealQueryIndexBuilder(ctx, b.part.keys)
+			builder, err = newSealQueryIndexBuilder(ctx, b.part.keys)
 		}
 		if err != nil {
 			return v2part.Digest{}, sealedPart{}, blob{}, err
 		}
+		index = &builder
 	} else {
 		rows.keys = b.part.keys
 	}
@@ -237,7 +239,6 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 		Source: source, SourceBounds: b.bounds(),
 	}
 	_, digest, _, _, err := buildSourcePart(root, d, 0, func(builder *partBuilder, _ func() uint64) (int, error) {
-		var ls []prom.Label
 		var samples []sample
 		var packed []byte
 		var decoder sampleDecoder
@@ -245,15 +246,14 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 			if err := ctx.Err(); err != nil {
 				return i, err
 			}
-			ls = ls[:0]
-			key.Range(func(l labels.Label) { ls = append(ls, prom.Label{Name: l.Name, Value: l.Value}) })
+			builder.row = index.appendSealRowKey(builder.row[:0], key)
 			if b.part.liveTyped != nil && len(b.part.liveTyped[i].chunks) != 0 {
 				src := b.part.liveTyped[i]
 				samples, err := decoder.decode(ctx, src)
 				if err != nil {
 					return i, err
 				}
-				if err := builder.prepareSourceRow(ls, src); err != nil {
+				if err := builder.prepareSourceRun(src); err != nil {
 					return i, err
 				}
 				r := b.part.runs[i]
@@ -262,9 +262,6 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 				}
 				r.Offset, r.Bytes = builder.desc.DataRawBytes, uint64(len(builder.dataRow))
 				rows.runs = append(rows.runs, r)
-				if indexed {
-					index.addSealRow(ls)
-				}
 				if err := builder.writeSourceRow(src, samples); err != nil {
 					return i, err
 				}
@@ -272,10 +269,6 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 			}
 
 			data := b.part.live[i]
-			samples = samples[:0]
-			for _, p := range data {
-				samples = append(samples, sample{Timestamp: p.Timestamp, Value: p.Value})
-			}
 			// No tombstones. Each compact source run holds independently
 			// addressable native packed float chunks in timestamp order.
 			ref := uint64(i + 1)
@@ -283,7 +276,7 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 			row = binary.AppendUvarint(row, 0)
 			row = binary.AppendUvarint(row, uint64((len(data)-1)/floatPartChunkRows+1))
 			j := uint64(0)
-			for chunk := range slices.Chunk(samples, floatPartChunkRows) {
+			for chunk := range slices.Chunk(data, floatPartChunkRows) {
 				j++
 				minimum, maximum := chunk[0].Timestamp, chunk[len(chunk)-1].Timestamp
 				row = binary.AppendUvarint(row, j)
@@ -292,7 +285,7 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 				row = append(row, byte(chunkenc.EncXOR)|packedSourceChunk)
 				row = binary.AppendUvarint(row, uint64(len(chunk)))
 				var err error
-				packed, err = appendSeriesRun(packed[:0], chunk)
+				packed, err = appendScalarSeriesRun(packed[:0], chunk)
 				if err != nil {
 					return i, err
 				}
@@ -300,7 +293,6 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 				row = append(row, packed...)
 			}
 			builder.dataRow = row
-			builder.row = appendSourceRowKey(builder.row[:0], ls)
 			if len(builder.row) > v2part.MaxNameBytes {
 				return i, errors.New("float row key exceeds limit")
 			}
@@ -308,14 +300,20 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 				Offset: builder.desc.DataRawBytes, Bytes: uint64(len(row)),
 				MinMS: data[0].Timestamp, MaxMS: data[len(data)-1].Timestamp,
 			}
-			if err := rows.membership.add(ctx, i, run, samples, true, b.part.late[i]); err != nil {
-				return i, err
+			late := b.part.late[i]
+			if short := ownerShortRow(len(data), run); short != 0 && late.Empty() {
+				rows.membership.short[i] = short
+			} else {
+				samples = samples[:0]
+				for _, p := range data {
+					samples = append(samples, sample{Timestamp: p.Timestamp, Value: p.Value})
+				}
+				if err := rows.membership.add(ctx, i, run, samples, true, late); err != nil {
+					return i, err
+				}
 			}
 			builder.row = appendRunIndex(builder.row, run)
 			rows.runs = append(rows.runs, run)
-			if indexed {
-				index.addSealRow(ls)
-			}
 			if _, err := builder.data.Write(builder.dataRow); err != nil {
 				return i, err
 			}
@@ -325,7 +323,12 @@ func (b floatBlock) writePart(ctx context.Context, root *os.Root, source v2part.
 			builder.desc.DataRawBytes += uint64(len(row))
 			builder.desc.SourceRows++
 			builder.desc.SourceChunks += uint64((len(data)-1)/floatPartChunkRows + 1)
-			builder.recordSamples(samples)
+			builder.recordSampleBounds(run.MinMS, run.MaxMS, len(data))
+			for _, p := range data {
+				if value.IsStaleNaN(p.Value) {
+					builder.desc.Stale++
+				}
+			}
 		}
 		return len(b.part.keys), nil
 	})

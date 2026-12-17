@@ -16,6 +16,28 @@ import (
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
 
+func TestScalarSealRunMatchesMixedEncoder(t *testing.T) {
+	var floats []points.Point
+	for _, start := range []int64{-sampleWindowMS - 2, -1, sampleWindowMS - 1, 2 * sampleWindowMS} {
+		for i := range promcodec.MaxSamples + 1 {
+			floats = append(floats, points.Point{Timestamp: start + int64(i),
+				Value: math.Float64frombits(uint64(i) ^ value.StaleNaN)})
+		}
+	}
+	mixed := make([]sample, len(floats))
+	for i, p := range floats {
+		mixed[i] = sample{Timestamp: p.Timestamp, Value: p.Value}
+	}
+	want, err := appendSeriesRun([]byte("prefix"), mixed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := appendScalarSeriesRun([]byte("prefix"), floats)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("scalar frames differ from mixed encoder: error %v", err)
+	}
+}
+
 func TestSourceFloatRunMatchesSamples(t *testing.T) {
 	chunkA := []sample{
 		{Timestamp: 4, Value: 12},

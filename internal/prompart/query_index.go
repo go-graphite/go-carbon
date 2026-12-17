@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -195,34 +196,54 @@ func (q *queryIndex) comparePairs(a, b []uint32) int {
 	return cmp.Compare(len(a), len(b))
 }
 
-// addSealRow reuses the already decoded labels passed to the part writer.
-// Both constructors have checked the total capacity for these rows.
-func (b *queryIndexBuilder) addSealRow(key []prom.Label) {
+// appendSealRowKey writes the source row key and interns its symbols in one
+// walk of the head labels. A nil builder writes only the source key.
+func (b *queryIndexBuilder) appendSealRowKey(dst []byte, key labels.Labels) []byte {
+	prefix := len(dst)
+	dst = append(dst, 0)
 	var metric string
-	shared := min(len(b.previous), len(key))
-	for i, l := range key[:shared] {
-		p := &b.previous[i]
-		if l.Name != p.name {
-			p.name, p.nameID = l.Name, b.symbol(l.Name)
+	count := 0
+	key.Range(func(l labels.Label) {
+		dst = appendText(dst, l.Name)
+		dst = appendText(dst, l.Value)
+		if b != nil {
+			valueID := b.addSealPair(count, l)
+			if l.Name == prom.NameLabel {
+				metric = b.index.symbols[valueID]
+			}
 		}
-		if l.Value != p.value {
-			p.value, p.valueID = l.Value, b.symbol(l.Value)
-		}
-		b.index.pairs = append(b.index.pairs, p.nameID, p.valueID)
-		if l.Name == prom.NameLabel {
-			metric = b.index.symbols[p.valueID]
-		}
+		count++
+	})
+	if b != nil {
+		b.previous = b.previous[:count]
+		b.endRow(metric)
 	}
-	b.previous = b.previous[:shared]
-	for _, l := range key[shared:] {
+	if count < 128 {
+		dst[prefix] = byte(count)
+		return dst
+	}
+	var buf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(buf[:], uint64(count))
+	dst = append(dst, buf[1:n]...)
+	copy(dst[prefix+n:], dst[prefix+1:len(dst)-(n-1)])
+	copy(dst[prefix:], buf[:n])
+	return dst
+}
+
+func (b *queryIndexBuilder) addSealPair(i int, l labels.Label) uint32 {
+	if i == len(b.previous) {
 		nameID, valueID := b.symbol(l.Name), b.symbol(l.Value)
 		b.previous = append(b.previous, sealQueryPair{l.Name, l.Value, nameID, valueID})
-		b.index.pairs = append(b.index.pairs, nameID, valueID)
-		if l.Name == prom.NameLabel {
-			metric = b.index.symbols[valueID]
-		}
 	}
-	b.endRow(metric)
+	p := &b.previous[i]
+	if l.Name != p.name {
+		p.name, p.nameID = l.Name, b.symbol(l.Name)
+	}
+	if l.Value != p.value {
+		p.value, p.valueID = l.Value, b.symbol(l.Value)
+	}
+	b.index.pairs = append(b.index.pairs, p.nameID, p.valueID)
+	return p.valueID
 }
 
 func (b *queryIndexBuilder) addPair(name, value string, metric *string) {
