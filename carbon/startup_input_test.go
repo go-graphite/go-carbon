@@ -709,16 +709,10 @@ func testStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 	}
 	for _, stage := range startupCrashStages {
 		t.Run(stage, func(t *testing.T) {
-			parallelTestMatrix(t)
-			variant := startupCrashOracleCase(stage)
-			ref := oracles[variant]
-			ref.once.Do(func() { ref.answers = startupCrashOracle(t, stamp, variant) })
-			if ref.answers == nil {
-				t.Fatalf("uninterrupted reference failed for %s", variant)
+			early := startIsolatedTestsEarly && parallelTestMatrixEnabled()
+			if !early {
+				parallelTestMatrix(t)
 			}
-			// Waiting for a shared reference must leave slots available to
-			// stages with a different reference.
-			limitCrashTest(t)
 			seed := legacy
 			if strings.HasPrefix(stage, "direct_") {
 				seed = direct
@@ -739,10 +733,40 @@ func testStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestStartupInputCrashProcess$")
 			cmd.Env = append(os.Environ(), "HANDOFF_CRASH_STAGE="+stage, "HANDOFF_CRASH_STAMP="+strconv.FormatInt(stamp, 10), "HANDOFF_CRASH_TAIL="+tail, "HANDOFF_CRASH_CONFIG="+path,
 				"HANDOFF_CRASH_INDEX="+filepath.Join(cfg.Dump.Path, manifest.Index.Name))
-			out, err := cmd.CombinedOutput()
-			var processExit *exec.ExitError
-			if !errors.As(err, &processExit) || processExit.ExitCode() != 99 {
-				t.Fatalf("crash child: %v\n%s", err, out)
+			runCrash := func() error {
+				out, err := cmd.CombinedOutput()
+				var processExit *exec.ExitError
+				if !errors.As(err, &processExit) || processExit.ExitCode() != 99 {
+					return fmt.Errorf("crash child: %v\n%s", err, out)
+				}
+				return nil
+			}
+			if early {
+				// Each crash child has a private clone. Let it run while Go
+				// schedules other tests. The recovery still takes a Go slot.
+				done := make(chan error, 1)
+				go func() {
+					crashTestSlots <- struct{}{}
+					defer func() { <-crashTestSlots }()
+					done <- runCrash()
+				}()
+				t.Parallel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}
+			variant := startupCrashOracleCase(stage)
+			ref := oracles[variant]
+			ref.once.Do(func() { ref.answers = startupCrashOracle(t, stamp, variant) })
+			if ref.answers == nil {
+				t.Fatalf("uninterrupted reference failed for %s", variant)
+			}
+			// A shared reference may take a slot of its own to build.
+			limitCrashTest(t)
+			if !early {
+				if err := runCrash(); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if stage == "during_pending_retirement" {
 				index := filepath.Join(cfg.Dump.Path, manifest.Index.Name)

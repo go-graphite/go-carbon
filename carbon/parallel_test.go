@@ -142,9 +142,10 @@ func isolatedTestProcessMode(t *testing.T, schedule testProcessSchedule, slots c
 	}
 	parallel := schedule == parallelTestProcess || schedule == lifecycleTestProcess
 	lifecycle := schedule == lifecycleTestProcess || schedule == exclusiveLifecycleTestProcess
+	early := startStorageTestsEarly && (lifecycle || startIsolatedTestsEarly && parallel)
 	run := func() error { return runCarbonTestProcess(t, args, parallel, slots) }
 	var err error
-	if lifecycle && startStorageTestsEarly {
+	if early {
 		// Admission must not block subtest registration at the parallel barrier.
 		done := make(chan error, 1)
 		go func() { done <- run() }()

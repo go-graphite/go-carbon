@@ -13,18 +13,19 @@ import (
 func awaitTestProgress(t testing.TB, label string, done func() bool, progress func() any) {
 	t.Helper()
 	last, changed := progress(), time.Now()
-	tick := time.NewTicker(20 * time.Millisecond)
-	defer tick.Stop()
+	delay := time.Millisecond
 	for {
 		if done() {
 			return
 		}
 		if current := progress(); current != last {
 			last, changed = current, time.Now()
+			delay = time.Millisecond
 		} else if time.Since(changed) > 30*time.Second {
 			t.Fatalf("%s: no progress for 30s (last %v)", label, last)
 		}
-		<-tick.C
+		time.Sleep(delay)
+		delay = min(delay*2, 20*time.Millisecond)
 	}
 }
 

@@ -128,6 +128,7 @@ func TestPrometheusCheckpointCrashBoundaries(t *testing.T) {
 		t.Fatal("configured checkpoint stage was not reached")
 	}
 
+	t.Parallel()
 	for _, stage := range []string{"before-checkpoint", "before-rename", "after-rename", "retirement-marked", "journal-unlinked", "uncovered-tail"} {
 		t.Run(stage, func(t *testing.T) {
 			cfg := checkpointTestConfig(t.TempDir())

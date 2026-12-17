@@ -267,7 +267,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 				if time.Now().After(deadline) {
 					t.Fatal("initial input metrics were not indexed", zapwriter.TestString())
 				}
-				time.Sleep(10 * time.Millisecond)
+				time.Sleep(2 * time.Millisecond)
 			}
 			stopped := make(chan error, 1)
 			go func() {
@@ -359,7 +359,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 					if time.Now().After(deadline) {
 						t.Fatalf("client %d: %d of %d points missing below the newest stored (%d of %d sent)", c, missing, newest+1, newest, sent)
 					}
-					time.Sleep(50 * time.Millisecond)
+					time.Sleep(5 * time.Millisecond)
 				}
 			}
 			if !tc.handedOver {

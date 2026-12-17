@@ -97,6 +97,7 @@ func TestPrometheusArchiveCrash(t *testing.T) {
 		return
 	}
 
+	t.Parallel()
 	base := []archiveBitSample{{archiveTestDay - 1, 1 << 63}, {archiveTestDay, archiveTestStale}}
 	for _, boundary := range []string{"head", "sealed", "before-rename", "after-rename", "term-before-rename", "term-after-rename"} {
 		t.Run(boundary, func(t *testing.T) {

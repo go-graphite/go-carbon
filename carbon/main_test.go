@@ -18,6 +18,7 @@ import (
 const testHandoffSuccessorDir = "GRAPHITE_TEST_HANDOFF_SUCCESSOR_DIR"
 
 var startStorageTestsEarly bool
+var startIsolatedTestsEarly bool
 var testAppCPUs int
 
 // Capability probes execute the already running test binary. This avoids shell
@@ -42,12 +43,11 @@ func TestMain(m *testing.M) {
 		syscall.Exit(0)
 	}
 	flag.Parse()
-	// Honor the Go runner's admission order when parallelism or shuffling is set.
 	explicitParallel := false
 	flag.Visit(func(f *flag.Flag) {
 		explicitParallel = explicitParallel || f.Name == "test.parallel"
 	})
-	startStorageTestsEarly = !explicitParallel && flag.Lookup("test.shuffle").Value.String() == "off"
+	startStorageTestsEarly = flag.Lookup("test.shuffle").Value.String() == "off"
 	available := runtime.GOMAXPROCS(0)
 	parallelSlots := cap(isolatedTestSlots)
 	cpus := min(available, 4)
@@ -64,6 +64,21 @@ func TestMain(m *testing.M) {
 	}
 	if !explicitParallel {
 		_ = flag.Set("test.parallel", strconv.Itoa(parallelSlots))
+	} else if parallel, err := strconv.Atoi(flag.Lookup("test.parallel").Value.String()); err == nil && parallel > 0 {
+		// Isolated subprocesses use a separate admission limit. A test slot
+		// can be parked waiting for process startup, a socket or disk I/O.
+		// Keep the process limit small in explicitly constrained runs, while
+		// preserving the runner's limit for in-process Go tests.
+		startStorageTestsEarly = startStorageTestsEarly && parallel > 1
+		startIsolatedTestsEarly = startStorageTestsEarly
+		// Budget four available CPUs per subprocess for its two Go CPUs,
+		// race instrumentation and the concurrent in-process tests.
+		processLimit := min(cap(isolatedTestSlots), max(parallel, available/4))
+		if parallel == 1 {
+			processLimit = 1
+		}
+		isolatedTestSlots = make(chan struct{}, processLimit)
+		crashTestSlots = make(chan struct{}, min(cap(crashTestSlots), parallel))
 	}
 
 	// Integration fixtures write only a few MiB. Production's percentage-based
