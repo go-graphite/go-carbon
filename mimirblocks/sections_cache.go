@@ -25,6 +25,7 @@ type sectionsCache struct {
 	mu        sync.Mutex
 	remaining int64
 	active    map[string]bool
+	keepIdle  bool
 	files     map[string]*sectionFile
 }
 
@@ -144,7 +145,7 @@ func (c *sectionsCache) unpin(name string, entry *sectionFile) {
 	if entry.users != 0 {
 		return
 	}
-	if !c.active[name] {
+	if !c.keepIdle && !c.active[name] {
 		c.remove(name, entry)
 	} else if !entry.valid {
 		// A shutdown during validation must preserve a complete file from

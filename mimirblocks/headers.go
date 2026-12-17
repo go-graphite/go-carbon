@@ -41,16 +41,9 @@ func (c *headerCache) prune(keep map[string]bool) error {
 
 func (c *headerCache) build(ctx context.Context, object *remoteObject, id [sha256.Size]byte, mimirSize int64) (*mappedHeader, error) {
 	name := filepath.Join(c.dir, cacheName(id))
-	var built *sparseHeader
-	if !c.disableMimirSparse && mimirSize > 0 {
-		built = tryMimirSparseHeader(ctx, object, mimirSize, c.remaining)
-	}
-	if built == nil {
-		var err error
-		built, err = buildSparseHeader(ctx, object, c.remaining)
-		if err != nil {
-			return nil, err
-		}
+	built, err := buildRemoteHeader(ctx, object, mimirSize, c.remaining, c.disableMimirSparse)
+	if err != nil {
+		return nil, err
 	}
 	body := built.encode()
 	if int64(len(body))+sha256.Size > c.remaining {
@@ -63,6 +56,15 @@ func (c *headerCache) build(ctx context.Context, object *remoteObject, id [sha25
 		return nil, err
 	}
 	return c.load(name, object.size, id)
+}
+
+func buildRemoteHeader(ctx context.Context, object *remoteObject, mimirSize, budget int64, disableMimirSparse bool) (*sparseHeader, error) {
+	if !disableMimirSparse && mimirSize > 0 {
+		if built := tryMimirSparseHeader(ctx, object, mimirSize, budget); built != nil {
+			return built, nil
+		}
+	}
+	return buildSparseHeader(ctx, object, budget)
 }
 
 func (c *headerCache) load(name string, objectSize int64, id [sha256.Size]byte) (*mappedHeader, error) {

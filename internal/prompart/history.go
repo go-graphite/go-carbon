@@ -175,11 +175,17 @@ func (r *HistoryReader) visitSelect(ctx context.Context, req prom.SelectRequest,
 			if !block.Overlaps(plan.window.start, plan.window.end) {
 				continue
 			}
-			rows, err := selectHistoryBlock(ctx, block, plan, accounting)
+			err := block.WithOpen(ctx, func(open *mimirblocks.Block) error {
+				rows, err := selectHistoryBlock(ctx, open, plan, accounting)
+				if err != nil {
+					return err
+				}
+				sets = append(sets, &importedSeriesSet{remaining: rows})
+				return nil
+			})
 			if err != nil {
 				return err
 			}
-			sets = append(sets, &importedSeriesSet{remaining: rows})
 		}
 		return visit(sets)
 	})
@@ -217,7 +223,9 @@ func (r *HistoryReader) SelectSourceChunks(ctx context.Context, req prom.SelectR
 			if !block.Overlaps(plan.window.start, plan.window.end) {
 				continue
 			}
-			err := visitHistoryChunks(ctx, block, plan, &accounting, rows.append)
+			err := block.WithOpen(ctx, func(open *mimirblocks.Block) error {
+				return visitHistoryChunks(ctx, open, plan, &accounting, rows.append)
+			})
 			if err != nil {
 				return err
 			}

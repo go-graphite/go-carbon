@@ -30,6 +30,7 @@ type S3Config struct {
 	DiskPageCacheBytes       int64
 	IndexSectionsCacheBytes  int64
 	DisableMimirSparseHeader bool
+	BlockOpenConcurrency     int
 	StartupTimeout           time.Duration
 }
 
@@ -57,6 +58,9 @@ func (cfg S3Config) Validate() error {
 	}
 	if cfg.IndexSectionsCacheBytes < 0 || cfg.IndexSectionsCacheBytes > 1<<40 {
 		return errors.New("S3 index-sections-cache-bytes must be between 0 and 1 TiB")
+	}
+	if cfg.BlockOpenConcurrency < 0 || cfg.BlockOpenConcurrency > 32 {
+		return errors.New("S3 block-open-concurrency must be between 0 and 32")
 	}
 	if cfg.StartupTimeout < 0 {
 		return errors.New("S3 startup-timeout must be positive")
@@ -157,8 +161,7 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 	}
 	for i, meta := range files {
 		if indexes[i] != nil {
-			opened[i] = &Block{id: meta.id, min: meta.min, max: meta.max, diskPages: pages.disk,
-				remoteSegments: make([]*remoteObject, 0, len(meta.segments))}
+			opened[i] = &Block{id: meta.id, min: meta.min, max: meta.max, diskPages: pages.disk}
 		}
 	}
 	for i, b := range opened {
@@ -233,8 +236,14 @@ func finishS3Block(ctx context.Context, b *Block, meta blockFiles, object *remot
 		}
 		b.index = &sparseIndex{object: object, mappedHeader: h}
 	}
+
+	return openS3BlockData(ctx, object.bucket, object.pages, b, meta)
+}
+
+func openS3BlockData(ctx context.Context, bucket *S3Bucket, pages *pageCache, b *Block, meta blockFiles) error {
+	b.remoteSegments = make([]*remoteObject, 0, len(meta.segments))
 	for _, name := range meta.segments {
-		obj, err := openRemoteObject(ctx, object.bucket, path.Join(meta.id, "chunks", name), object.pages)
+		obj, err := openRemoteObject(ctx, bucket, path.Join(meta.id, "chunks", name), pages)
 		if err != nil {
 			return err
 		}
@@ -247,7 +256,7 @@ func finishS3Block(ctx context.Context, b *Block, meta blockFiles, object *remot
 		}
 		b.remoteSegments = append(b.remoteSegments, obj)
 	}
-	stones, err := readTombstones(ctx, object.bucket, path.Join(meta.id, tombstones.TombstonesFilename))
+	stones, err := readTombstones(ctx, bucket, path.Join(meta.id, tombstones.TombstonesFilename))
 	if err != nil {
 		return err
 	}

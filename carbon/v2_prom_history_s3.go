@@ -21,6 +21,7 @@ type promHistoryS3Config struct {
 	DiskPageCacheBytes       int64     `toml:"disk-page-cache-bytes"`
 	IndexSectionsCacheBytes  int64     `toml:"index-sections-cache-bytes"`
 	DisableMimirSparseHeader bool      `toml:"disable-mimir-sparse-header"`
+	BlockOpenConcurrency     int       `toml:"block-open-concurrency"`
 	StartupTimeout           *Duration `toml:"startup-timeout"`
 }
 
@@ -80,6 +81,7 @@ func (c promHistoryTenantConfig) source() prompart.HistorySource {
 		Bucket: s.Bucket, Prefix: s.Prefix, CacheDir: s.CacheDir,
 		HeaderCacheBytes: s.HeaderCacheBytes, PageCacheBytes: s.PageCacheBytes, DiskPageCacheBytes: s.DiskPageCacheBytes,
 		IndexSectionsCacheBytes: s.IndexSectionsCacheBytes, DisableMimirSparseHeader: s.DisableMimirSparseHeader,
+		BlockOpenConcurrency: s.BlockOpenConcurrency,
 	}
 	if s.StartupTimeout != nil {
 		cfg.StartupTimeout = s.StartupTimeout.Value()
