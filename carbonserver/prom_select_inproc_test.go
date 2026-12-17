@@ -440,6 +440,17 @@ func TestPromSelectTypedErrorsAndCapabilities(t *testing.T) {
 			}
 		})
 	}
+	t.Run("strict evaluator ignores the legacy sample cap", func(t *testing.T) {
+		req := selectFixtureRequest(t.Context(), "")
+		req.Header.Set("X-Prom-Select-Query-Engine", "mimir")
+		req.Header.Set(prom.SelectChunksHeader, "xor")
+		req.Header.Set(prom.SelectHistogramsHeader, "1")
+		out := httptest.NewRecorder()
+		listener.InProcessHandler().ServeHTTP(out, req)
+		if out.Code != http.StatusOK {
+			t.Fatalf("strict Select = %d %q", out.Code, out.Body)
+		}
+	})
 	old := http.NewServeMux()
 	old.Handle(prom.SelectPath, listener.InProcessHandler())
 	for _, peer := range []struct {

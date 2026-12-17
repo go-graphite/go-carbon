@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/points"
 )
 
 func TestSelectQueryLimits(t *testing.T) {
@@ -53,18 +56,27 @@ func TestSelectQueryLimits(t *testing.T) {
 			})
 		}
 	}
-	t.Run("series metadata uses only the series budget", func(t *testing.T) {
+	t.Run("block series metadata charges refs without fetching samples", func(t *testing.T) {
 		req.LabelsOnly = true
-		got, err := reader.SelectWithLimits(t.Context(), req, prom.QueryLimits{
-			MaxFetchedSeries: 3, MaxFetchedChunks: 1, MaxSamples: 1,
-		})
-		if err != nil || len(got) != 3 {
-			t.Fatalf("series = %v, %v", got, err)
+		for _, cap := range []int64{3, 4, 5} {
+			got, err := reader.SelectWithLimits(t.Context(), req, prom.QueryLimits{
+				MaxFetchedSeries: 3, MaxFetchedChunks: cap, MaxSamples: 1,
+			})
+			if cap == 3 {
+				var limit *prom.QueryLimitError
+				if got != nil || !errors.As(err, &limit) || limit.Reason != prom.FetchedChunksLimit || limit.Limit != cap {
+					t.Fatalf("series cap %d = %v, %v", cap, got, err)
+				}
+			} else if err != nil || len(got) != 3 {
+				t.Fatalf("series cap %d = %v, %v", cap, got, err)
+			}
 		}
 	})
 	t.Run("filtered names charge source rows before deduplication", func(t *testing.T) {
-		if _, err := reader.DiscoverLabels(t.Context(), req, prom.QueryLimits{MaxFetchedSeries: 3}); err == nil {
-			t.Fatal("filtered names accepted four source rows with a limit of three")
+		_, err := reader.DiscoverLabels(t.Context(), req, prom.QueryLimits{MaxFetchedSeries: 3})
+		var limit *SourceLabelLimitError
+		if !errors.As(err, &limit) || limit.Limit != 3 || len(limit.Blocks) != 2 || limit.Blocks[0] >= limit.Blocks[1] {
+			t.Fatalf("filtered names = %v, want the two overlapping source blocks", err)
 		}
 	})
 }
@@ -136,5 +148,41 @@ func TestSelectQueryLimitsSingleBlockMatchesUnlimited(t *testing.T) {
 		if !errors.As(err, &limitErr) || limitErr.Reason != prom.FetchedSeriesLimit || limitErr.Limit != limits.MaxFetchedSeries {
 			t.Fatalf("unexpected limit error at end %d: %v", end, err)
 		}
+	}
+}
+
+func TestSelectChunkByteLimitBothSources(t *testing.T) {
+	reader := NewFloatReader(ReaderOptions{})
+	t.Cleanup(func() { _ = reader.Close() })
+	const older int64 = 1797409000005
+	const recent int64 = older + 24*60*60*1000
+	name := string(prom.AppendValidatedName(nil, testTenant, "single", nil))
+	headAt := func(ts int64) FloatHead {
+		t.Helper()
+		head, _, err := PrepareFloatHead(map[string][]prom.WriteSeries{
+			testTenant: {{Name: name, Data: []points.Point{{Timestamp: ts, Value: 7}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return head
+	}
+	seal, err := PublishFloatSeal(t.Context(), filepath.Join(t.TempDir(), "seal"), v2part.PartID{1}, 1, 1, headAt(older), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.InstallFloatSeal(seal, 0)
+	reader.AppendFloatHead(headAt(recent))
+
+	req := prom.SelectRequest{Tenant: testTenant, Start: older, End: recent}
+	_, _, err = reader.SelectWithChunkBytes(t.Context(), req, prom.QueryLimits{}, 33)
+	var failure *HeadQueryLimitError
+	if !errors.As(err, &failure) || !failure.BothSources || failure.Reason != prom.FetchedChunkBytesLimit {
+		t.Fatalf("mixed byte rejection = %v, want the rejection from both sources", err)
+	}
+	req.End = older
+	_, _, err = reader.SelectWithChunkBytes(t.Context(), req, prom.QueryLimits{}, 33)
+	if errors.As(err, &failure) || err == nil {
+		t.Fatalf("block-only byte rejection = %v", err)
 	}
 }

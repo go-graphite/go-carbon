@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
@@ -36,8 +37,9 @@ func (r *Reader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest,
 	plan.sourceChunks = true
 	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
 	rows := newSelectChunkRows()
-	var writable []sealedBlock
+	var writable, head []sealedBlock
 	if r.floatOwner {
+		head = blocks[r.floatSealed:]
 		blocks, writable = blocks[:r.floatArchived], blocks[r.floatArchived:]
 	}
 	if split, _ := archiveFragmentRanges(blocks, writable, plan); len(split) != 0 {
@@ -73,7 +75,14 @@ func (r *Reader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest,
 		return nil, 0, err
 	}
 	if err := r.selectOwnerSourceChunks(ctx, writable, plan, &accounting, &rows); err != nil {
-		return nil, 0, err
+		sealed := writable[:len(writable)-len(head)]
+		var limit *prom.QueryLimitError
+		if errors.As(err, &limit) && limit.Reason == prom.FetchedChunkBytesLimit &&
+			r.ownerSourceExceeds(ctx, head, plan, limit) &&
+			r.ownerSourceExceeds(ctx, sealed, plan, limit) {
+			return nil, 0, &HeadQueryLimitError{QueryLimitError: limit, BothSources: true}
+		}
+		return nil, 0, markMatchingHeadLimit(err, plan, head)
 	}
 	return rows.sorted(), accounting.chunkBytes, ctx.Err()
 }

@@ -145,7 +145,12 @@ func TestHistoryDiscoveryMatchesTSDB(t *testing.T) {
 	}
 
 	req := prom.SelectRequest{Tenant: testTenant, Start: 1, End: 2, LabelsOnly: true}
-	rows, err := history.SelectWithLimits(t.Context(), req, prom.QueryLimits{MaxFetchedChunks: 1, MaxSamples: 1})
+	rows, err := history.SelectWithLimits(t.Context(), req, prom.QueryLimits{MaxFetchedChunks: 1})
+	var limit *prom.QueryLimitError
+	if !errors.As(err, &limit) || limit.Reason != prom.FetchedChunksLimit {
+		t.Fatalf("series discovery chunk references: %+v, %v", rows, err)
+	}
+	rows, err = history.SelectWithLimits(t.Context(), req, prom.QueryLimits{MaxSamples: 1})
 	if err != nil || len(rows) != 1 || rows[0].Labels.Get(prom.NameLabel) != "alpha" || len(rows[0].Samples) != 0 {
 		t.Fatalf("series discovery over partially and fully deleted chunks: %+v, %v", rows, err)
 	}

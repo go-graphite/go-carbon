@@ -555,11 +555,15 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 	}
 
 	if req.LabelsOnly {
-		// Series discovery accounts for matching series without reading samples.
-		accounting.limits.MaxFetchedChunks = 0
+		// Block-backed discovery charges chunk refs without reading samples.
+		// The head membership path below only charges matching series.
 		accounting.limits.MaxSamples = 0
 	}
 	ownerDiscovery := r.floatOwner && !plan.sourceChunks && (req.LabelsOnly || req.Mode == 0 && req.KeepSourceSeries) && accounting.maxChunkBytes == 0
+	membershipStart := r.floatArchived
+	if ownerDiscovery && req.LabelsOnly && accounting.limits.MaxFetchedChunks > 0 {
+		membershipStart = r.floatSealed
+	}
 	var present map[string]struct{}
 	if ownerDiscovery && !req.LabelsOnly {
 		present = make(map[string]struct{})
@@ -579,16 +583,28 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 		accounting.uniqueRows = matching == 1
 	}
 	var sets []storage.SeriesSet
+	var membership []sealedBlock
+	if ownerDiscovery {
+		membership = blocks[membershipStart:]
+	}
 	var split map[int64]bool
 	var writable []sealedBlock
 	needChunkMembership := req.LabelsOnly || req.KeepSourceSeries ||
 		accounting.limits != (prom.QueryLimits{}) || accounting.maxChunkBytes > 0
 	if r.floatOwner && !plan.sourceChunks && needChunkMembership {
 		var joinWritable bool
-		split, joinWritable = archiveFragmentRanges(blocks[:r.floatArchived], blocks[r.floatArchived:], plan)
+		writableEnd := len(blocks)
+		if req.LabelsOnly && accounting.limits.MaxFetchedChunks > 0 {
+			// Writable head discovery reports membership without fetching chunks.
+			writableEnd = r.floatSealed
+		}
+		split, joinWritable = archiveFragmentRanges(blocks[:r.floatArchived], blocks[r.floatArchived:writableEnd], plan)
 		if joinWritable {
-			writable = blocks[r.floatArchived:]
+			writable = blocks[r.floatArchived:writableEnd]
 			blocks = blocks[:r.floatArchived]
+			if membershipStart < writableEnd {
+				membership = nil
+			}
 		}
 	}
 	var fragments []sealedBlock
@@ -598,13 +614,19 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 			fragments = append(fragments, *b)
 			continue
 		}
-		recent := ownerDiscovery && i >= r.floatArchived
+		recent := ownerDiscovery && i >= membershipStart
 		if recent && req.LabelsOnly || !plan.matchesBlock(*b) {
 			continue
 		}
 		rows, err := r.selectBlock(ctx, b, plan, accounting)
 		if err != nil {
-			return err
+			if !r.floatOwner {
+				return err
+			}
+			if i >= r.floatSealed {
+				return markHeadQueryLimit(err)
+			}
+			return r.classifyBlockLimit(ctx, err, plan)
 		}
 		if recent {
 			rows = slices.DeleteFunc(rows, func(row storage.Series) bool {
@@ -627,14 +649,14 @@ func (r *Reader) visitPinnedSelect(ctx context.Context, req prom.SelectRequest, 
 			return err
 		})
 		if err != nil {
-			return err
+			return r.classifyBlockLimit(ctx, err, plan)
 		}
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
-	if ownerDiscovery && len(writable) == 0 {
-		rows, err := r.ownerMembership(ctx, blocks[r.floatArchived:], plan, accounting, present)
+	if len(membership) != 0 {
+		rows, err := r.ownerMembership(ctx, membership, plan, accounting, present)
 		if err != nil {
-			return err
+			return markMatchingHeadLimit(err, plan, blocks[r.floatSealed:])
 		}
 		sets = append(sets, &importedSeriesSet{remaining: rows})
 	}
