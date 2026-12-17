@@ -61,12 +61,13 @@ func mergeFloatHeadRows(tenant string, parts []*sealedPart, batch []prom.WriteSe
 	var rowCount int
 	var labelCount uint64
 	counted := true
-	var hasTyped bool
+	var hasTyped, compacted bool
 	for _, part := range parts {
 		rowCount += len(part.keys)
 		labelCount += part.headLabelCount
 		counted = counted && (part.headLabelCount != 0 || len(part.keys) == 0)
 		hasTyped = hasTyped || part.liveTyped != nil
+		compacted = compacted || part.headReduced
 	}
 	out := sealedPart{
 		keys: make([]labels.Labels, 0, rowCount),
@@ -102,9 +103,11 @@ func mergeFloatHeadRows(tenant string, parts []*sealedPart, batch []prom.WriteSe
 		tree[i] = pick(tree[2*i], tree[2*i+1])
 	}
 
-	var joined map[string]int
-	var encoded []byte
-	var nameLabels []prom.Label
+	type joinedRow struct {
+		index  int
+		extras int
+	}
+	var joined []joinedRow
 	lastPart := -1
 	for tree[1] != -1 {
 		source := tree[1]
@@ -118,24 +121,34 @@ func mergeFloatHeadRows(tenant string, parts []*sealedPart, batch []prom.WriteSe
 		}
 		last := len(out.keys) - 1
 		if last >= 0 && labels.Compare(out.keys[last], key) == 0 {
-			// A repeated typed row needs to be chunked across all of its
-			// samples. Archive overlaps need the original conflict inputs.
+			// Rechunk typed rows from their original samples. An archive
+			// head that already compacted a row can also need its original
+			// candidates, since the archive float rule is order-sensitive.
 			// Equal keys within one head mean distinct encoded names.
-			if overlaps || lastPart == source || data == nil || out.live[last] == nil {
+			if compacted || lastPart == source || data == nil || out.live[last] == nil {
 				return sealedPart{}, false
 			}
 			prev := out.live[last]
-			combined := append(prev[:len(prev):len(prev)], data...)
-			if prev[len(prev)-1].Timestamp >= data[0].Timestamp {
-				slices.SortFunc(combined, comparePointTime)
+			if len(joined) == 0 || joined[len(joined)-1].index != last {
+				joined = append(joined, joinedRow{index: last})
+				// The first append must copy the published head. Further
+				// appends to this row can reuse the new backing array.
+				prev = prev[:len(prev):len(prev)]
 			}
-			for i := 1; i < len(combined); i++ {
-				if combined[i-1].Timestamp == combined[i].Timestamp {
-					return sealedPart{}, false
+			joined[len(joined)-1].extras++
+			combined := append(prev, data...)
+			if !overlaps {
+				if prev[len(prev)-1].Timestamp >= data[0].Timestamp {
+					slices.SortFunc(combined, comparePointTime)
 				}
+				for i := 1; i < len(combined); i++ {
+					if combined[i-1].Timestamp == combined[i].Timestamp {
+						return sealedPart{}, false
+					}
+				}
+				out.runs[last] = floatHeadRun(combined)
 			}
 			out.live[last] = combined
-			out.runs[last] = run{MinMS: combined[0].Timestamp, MaxMS: combined[len(combined)-1].Timestamp}
 			if !late.Empty() {
 				var arrivals prom.LateSamples
 				arrivals.Extend(out.late[last])
@@ -146,18 +159,6 @@ func mergeFloatHeadRows(tenant string, parts []*sealedPart, batch []prom.WriteSe
 				out.late[last] = arrivals
 			}
 
-			// Head keys compare decoded labels, but the original builder
-			// groups by encoded name. Check aliases only for joined rows.
-			nameLabels = nameLabels[:0]
-			key.Range(func(l labels.Label) { nameLabels = append(nameLabels, prom.Label{Name: l.Name, Value: l.Value}) })
-			if counted {
-				labelCount -= uint64(len(nameLabels))
-			}
-			encoded = prom.AppendName(encoded[:0], tenant, nameLabels)
-			if joined == nil {
-				joined = make(map[string]int)
-			}
-			joined[string(encoded)] = len(combined)
 		} else {
 			out.keys = append(out.keys, key)
 			out.live = append(out.live, data)
@@ -184,14 +185,41 @@ func mergeFloatHeadRows(tenant string, parts []*sealedPart, batch []prom.WriteSe
 		}
 	}
 	if len(joined) != 0 {
+		// Head keys compare decoded labels, but the original builder groups
+		// by encoded name. The raw counts detect distinct encoded names.
+		var encoded []byte
+		var nameLabels []prom.Label
+		counts := make(map[string]int, len(joined))
+		for _, row := range joined {
+			nameLabels = nameLabels[:0]
+			out.keys[row.index].Range(func(l labels.Label) { nameLabels = append(nameLabels, prom.Label{Name: l.Name, Value: l.Value}) })
+			if counted {
+				labelCount -= uint64(len(nameLabels)) * uint64(row.extras)
+			}
+			encoded = prom.AppendName(encoded[:0], tenant, nameLabels)
+			counts[string(encoded)] = len(out.live[row.index])
+		}
 		for _, series := range batch {
-			if count, ok := joined[series.Name]; ok {
-				joined[series.Name] = count - len(series.Data) - len(series.Samples)
+			if count, ok := counts[series.Name]; ok {
+				counts[series.Name] = count - len(series.Data) - len(series.Samples)
 			}
 		}
-		for _, count := range joined {
+		for _, count := range counts {
 			if count != 0 {
 				return sealedPart{}, false
+			}
+		}
+		if overlaps {
+			// Compaction needs the original order of equal timestamps. Sort
+			// and reduce once, after collecting every commit's candidates.
+			for _, row := range joined {
+				data := out.live[row.index]
+				if !slices.IsSortedFunc(data, comparePointTime) {
+					slices.SortStableFunc(data, comparePointTime)
+				}
+				data = compactIntakePoints(data)
+				out.live[row.index] = data
+				out.runs[row.index] = floatHeadRun(data)
 			}
 		}
 	}

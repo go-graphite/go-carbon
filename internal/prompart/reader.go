@@ -70,6 +70,7 @@ type sealedPart struct {
 	floatIndex   *floatIndexMapping
 	data         *os.File
 	s3Data       *s3PartData
+	headReduced  bool            // Archive head discarded scalar timestamp conflicts.
 	matched      bool            // Sparse rows already passed the complete matcher set.
 	frames       []int64         // Stored offset of each fixed-size raw data frame.
 	frameDigests []v2part.Digest // Authenticated compressed payloads for compact local parts.
