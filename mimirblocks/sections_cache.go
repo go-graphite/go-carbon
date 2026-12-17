@@ -70,8 +70,11 @@ func openSectionsCache(dir string, budget int64) (_ *sectionsCache, err error) {
 		if err != nil {
 			return nil, err
 		}
-		cost := diskPageCost(info.Size())
-		if !info.Mode().IsRegular() || info.Size() < sectionsFixed || cost > c.remaining {
+		var cost int64
+		if info.Mode().IsRegular() && info.Size() >= sectionsFixed {
+			cost = restoredSectionsCost(filepath.Join(dir, name), info.Size())
+		}
+		if cost == 0 || cost > c.remaining {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil {
 				return nil, err
 			}

@@ -69,7 +69,8 @@ func (s *sparseIndex) walkPostings(ctx context.Context, name, value string, exac
 	}
 	c := indexCursor{ctx: ctx, object: s.object, pos: a.Table, end: s.TableEnd}
 	if local := s.sections.Load(); local != nil {
-		c.buf = local.postings[a.Table-(s.PostingsEnd+8):]
+		c.local = &local.postings
+		c.base = s.PostingsEnd + 8
 	}
 	for c.pos < c.end {
 		n, v, off, err := c.posting()
