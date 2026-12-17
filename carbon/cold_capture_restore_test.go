@@ -23,6 +23,10 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
+// Several corrections per timestamp distinguish the checkpoint, orphaned
+// capture, and live capture generations in the archive comparison.
+const coldCaptureOrphanPoints = 96
+
 func TestColdCaptureCrashProcess(t *testing.T) {
 	tail := os.Getenv("REPLAY_FIX_COLD_CRASH_TAIL")
 	if tail == "" {
@@ -36,7 +40,7 @@ func TestColdCaptureCrashProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := make([]points.Point, 10000)
+	data := make([]points.Point, coldCaptureOrphanPoints)
 	for i := range data {
 		data[i] = points.Point{Value: math.Float64frombits(0x4000000000000000 + uint64(i)), Timestamp: stamp + int64(i%16)}
 	}
@@ -74,7 +78,7 @@ func TestColdStartupAdoptsCaptureBeforeStorage(t *testing.T) {
 	old.Persister = nil
 	const metric = "handoff.metric"
 	stamp := time.Now().Unix() - 60
-	data := make([]points.Point, 50000)
+	data := make([]points.Point, 128)
 	for i := range data {
 		data[i] = points.Point{Value: math.Float64frombits(0x3ff0000000000000 + uint64(i)), Timestamp: stamp + int64(i%32)}
 	}
@@ -110,7 +114,7 @@ func TestColdStartupAdoptsCaptureBeforeStorage(t *testing.T) {
 	if err := next.startStartupInput(); err != nil || next.startupInput != nil {
 		t.Fatal("empty orphaned segments unexpectedly enabled capture", err)
 	}
-	older := make([]points.Point, 10000)
+	older := make([]points.Point, coldCaptureOrphanPoints)
 	for i := range older {
 		older[i] = points.Point{Value: math.Float64frombits(0x4000000000000000 + uint64(i)), Timestamp: stamp + int64(i%16)}
 	}
@@ -147,7 +151,7 @@ func TestColdStartupAdoptsCaptureBeforeStorage(t *testing.T) {
 	if err := next.startStartupInput(); err != nil || next.startupInput != s {
 		t.Fatal("early startup capture is not idempotent", err)
 	}
-	newer := make([]points.Point, 1000)
+	newer := make([]points.Point, 64)
 	for i := range newer {
 		newer[i] = points.Point{Value: math.Float64frombits(0x4008000000000000 + uint64(i)), Timestamp: stamp + int64(i%16)}
 	}

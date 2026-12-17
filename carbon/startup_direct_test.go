@@ -90,7 +90,19 @@ func allCaptureLive(s *startupInput) bool {
 
 func goDirect(t testing.TB, s *startupInput) {
 	t.Helper()
-	awaitCapture(t, func() bool { return allCaptureLive(s) })
+	// Live shards can still have an unapplied suffix. Ask their append
+	// owners for the frontier after they finish publishing each promotion.
+	awaitCapture(t, func() bool {
+		if !allCaptureLive(s) {
+			return false
+		}
+		for _, sh := range s.shards {
+			if err := sh.fence(false); err != nil {
+				return false
+			}
+		}
+		return true
+	})
 	s.reclaim()
 	now := time.Now()
 	s.maybeDirect(now)
@@ -426,9 +438,7 @@ func startupDirectCrashChild(t *testing.T, stage string, stamp int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := chooseStartupPolicy(2, 1<<30, 1<<30)
-	p.shards = 2
-	s, err := openStartupInputWithPolicy(os.Getenv("HANDOFF_CRASH_TAIL"), p)
+	s, err := openStartupInputWithPolicy(os.Getenv("HANDOFF_CRASH_TAIL"), chooseStartupPolicy(2, 8<<20, 1<<30))
 	if err != nil {
 		t.Fatal(err)
 	}

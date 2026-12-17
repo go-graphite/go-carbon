@@ -52,11 +52,11 @@ func TestMain(m *testing.M) {
 	parallelSlots := cap(isolatedTestSlots)
 	cpus := min(available, 4)
 	if !testing.Short() && available >= 24 {
-		// A large host can overlap file and process waits without falling
-		// back to an unbounded number of race-instrumented stores.
+		// Overlap file and process waits while leaving CPU for the replay
+		// and store goroutines each child runs.
 		if memory, err := availableMemory(); err == nil && memory >= 32<<30 {
-			isolatedTestSlots = make(chan struct{}, 16)
-			crashTestSlots = make(chan struct{}, 12)
+			isolatedTestSlots = make(chan struct{}, 12)
+			crashTestSlots = make(chan struct{}, 8)
 			cpus = min(available, 8)
 			// Waiting for either storage limit still holds a testing slot.
 			parallelSlots = 256
