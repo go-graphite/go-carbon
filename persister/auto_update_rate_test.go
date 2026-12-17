@@ -501,11 +501,19 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 		drain time.Duration
 		cv    float64
 	}
-	results := map[string]result{}
-	for _, mode := range []string{"fixed", "auto", "auto_floor_before", "auto_floor"} {
-		auto := mode != "fixed"
-		floorCase := mode == "auto_floor" || mode == "auto_floor_before"
+	const (
+		fixed = iota
+		automatic
+		beforeFloor
+		withFloor
+	)
+	modes := [...]string{fixed: "fixed", automatic: "auto", beforeFloor: "auto_floor_before", withFloor: "auto_floor"}
+	var results [len(modes)]result
+	for i, mode := range modes {
+		auto := i != fixed
+		floorCase := i == beforeFloor || i == withFloor
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				c := cache.New()
 				c.SetMaxSize(0)
@@ -555,7 +563,7 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 				p.SetMaxUpdatesPerSecond(-1)
 				ceiling := int(math.Ceil(26500 * capacityScale))
 				p.SetAutoUpdateRate(c.WriteoutState, 1, ceiling)
-				if mode == "auto_floor" {
+				if i == withFloor {
 					budget := restartcpu.NewWithCPU(2, func() float64 { return 0 })
 					budget.SetSteadyRate(37900 * capacityScale)
 					budget.Warmed()
@@ -636,7 +644,7 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 					means[window] = mean / 60
 					cvs[window] = math.Sqrt(max(0, squares/windowSize-mean*mean)) / mean
 				}
-				results[mode] = result{drain: drain, cv: cvs[len(cvs)-1]}
+				results[i] = result{drain: drain, cv: cvs[len(cvs)-1]}
 				t.Logf("restored drain=%s", drain)
 				t.Logf("metrics=%d cv_%dm=%0.4f mean_updates_per_second=%0.2f max_point_age=%s", metrics, windowMinutes, cvs, means, maxAge)
 				trough := 30
@@ -667,15 +675,19 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 			})
 		})
 	}
-	before, after := results["auto_floor_before"], results["auto_floor"]
-	t.Logf("automatic ceiling below floor: drain %s -> %s; steady cv %.4f -> %.4f", before.drain, after.drain, before.cv, after.cv)
-	if after.drain == 0 || after.drain >= before.drain*85/100 {
-		t.Fatal("restart floor did not shorten drain", before, after)
-	}
-	if math.Abs(before.cv-after.cv) > .02 {
-		t.Fatal("temporary floor changed steady variability", before, after)
-	}
-
+	t.Cleanup(func() {
+		if t.Failed() {
+			return
+		}
+		before, after := results[beforeFloor], results[withFloor]
+		t.Logf("automatic ceiling below floor: drain %s -> %s; steady cv %.4f -> %.4f", before.drain, after.drain, before.cv, after.cv)
+		if after.drain == 0 || after.drain >= before.drain*85/100 {
+			t.Error("restart floor did not shorten drain", before, after)
+		}
+		if math.Abs(before.cv-after.cv) > .02 {
+			t.Error("temporary floor changed steady variability", before, after)
+		}
+	})
 }
 
 // Drain staging as the journal writer does. The simulations check writeout

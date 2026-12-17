@@ -339,7 +339,9 @@ func TestColdPackPlanFailureIsAtomic(t *testing.T) {
 func TestColdPackCrashRestart(t *testing.T) {
 	if phase := os.Getenv("GO_CARBON_COLD_CRASH"); phase != "" {
 		codec := &coldBarrierCodec{crash: phase == "prepared"}
-		db, err := store.Open(os.Getenv("GO_CARBON_COLD_DIR"), coldOptions(codec))
+		opts := coldOptions(codec)
+		opts.ColdPackPublicationNow = opts.Now
+		db, err := store.Open(os.Getenv("GO_CARBON_COLD_DIR"), opts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -358,6 +360,8 @@ func TestColdPackCrashRestart(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
 			opts := coldOptions(&ContinuationCodec{})
+			// This fixture verifies crash state rather than a publication deadline.
+			opts.ColdPackPublicationNow = opts.Now
 			db, err := store.Open(dir, opts)
 			if err != nil {
 				t.Fatal(err)

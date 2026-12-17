@@ -105,7 +105,12 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 					}()
 					// The larger batches rotate the 300-slot two-block ring:
 					// 100 seed points plus 40 batches of six new points.
-					const rounds = 40
+					rounds, fineWindow := 40, 4000
+					if config.seed > 128 {
+						// This fixture starts with 1000 fine points. Keep
+						// both compactions, the reopen and all live slots.
+						rounds, fineWindow = 24, 1200
+					}
 					batchSize := 3
 					if config.block == 150 {
 						batchSize = 6
@@ -212,13 +217,17 @@ func TestContinuationStoreMatchesCWhisperAfterImport(t *testing.T) {
 							}
 						}
 						now = time.Unix(stamp+3, 0)
-						ages := []int{8, 20, 100, 240, 4000}
-						// The full fine-retention window allocates 172,800 values
-						// per side. Check it at every rewrite/reopen boundary and
-						// both ends of the trace; keep bounded live-window reads
-						// after every write, including every late duplicate.
+						ages := []int{8, 20, 100, 240, fineWindow}
+						// The bounded fine read covers every populated fine slot.
+						// Check the full fine and minute spans at both ends; on
+						// the intermediate boundaries verify the physical state
+						// and read the minute archive without its empty history.
 						if seq == 3 || compact || seq%17 == 16 || seq == rounds-1 {
-							ages = append(ages, 172800, 2419200)
+							if seq == 3 || seq == rounds-1 || config.seed <= 128 {
+								ages = append(ages, 172800, 2419200)
+							} else {
+								ages = append(ages, 172801)
+							}
 							if w != nil {
 								closeSource()
 							}

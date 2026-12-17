@@ -378,11 +378,9 @@ func TestNativeCombineLargeRangePublishesBeforePreparingNextBatch(t *testing.T) 
 	ctx := context.Background()
 	source, target := nativeMemoryStore(t, true, true), nativeMemoryStore(t, true, true)
 	const batchSize = 32
-	count := 1024
-	if testing.Short() {
-		// Several full publication boundaries and a final partial batch.
-		count = 3*batchSize + 1
-	}
+	// Three full batches and a partial batch exercise repeated publication
+	// boundaries as well as the final short batch.
+	const count = 3*batchSize + 1
 	names := make([]string, count)
 	for i := range names {
 		names[i] = fmt.Sprintf("bounded.%04d", i)

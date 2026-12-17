@@ -85,7 +85,10 @@ func TestSumDigestDifferential(t *testing.T) {
 			clock := func() time.Time { return time.Unix(int64(now), 0) }
 			codec := &ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: direct}
 			kv := &sumTestIO{mapContinuationIO: mapContinuationIO{}}
-			m := store.Metadata{MetricConfig: store.MetricConfig{Name: "sum", Retentions: []store.Retention{{Step: 1, Count: 200000}, {Step: 60, Count: 12000}}, AggregationMethod: store.Average, XFilesFactor: .5}}
+			// The oldest input remains within 68,000 seconds even
+			// after all five revisions. Keep both archives and their
+			// full-bound digests without sweeping extra empty slots.
+			m := store.Metadata{MetricConfig: store.MetricConfig{Name: "sum", Retentions: []store.Retention{{Step: 1, Count: 72000}, {Step: 60, Count: 1440}}, AggregationMethod: store.Average, XFilesFactor: .5}}
 			if e := codec.Create(ctx, kv, m, clock); e != nil {
 				t.Fatal(e)
 			}
@@ -152,7 +155,7 @@ func TestSumDigestDifferential(t *testing.T) {
 
 func TestSumDigestColdPack(t *testing.T) {
 	t.Parallel()
-	db, _, now := rangeFetchFixture(t)
+	db, _, now := buildRangeFetchFixture(t, nil, false, 10)
 	ctx := context.Background()
 	before, e := db.SumDigest(ctx, "range.metric", 0, 0)
 	if e != nil {

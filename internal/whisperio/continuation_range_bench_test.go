@@ -24,10 +24,10 @@ func rangeFetchFixtureValues(tb testing.TB, valueAt func(int) float64) (*store.S
 }
 
 func rangeFetchFixtureSchema(tb testing.TB, valueAt func(int) float64, longRetentions bool) (*store.Store, *ContinuationCodec, int) {
-	return buildRangeFetchFixture(tb, valueAt, longRetentions, false)
+	return buildRangeFetchFixture(tb, valueAt, longRetentions, 0)
 }
 
-func buildRangeFetchFixture(tb testing.TB, valueAt func(int) float64, longRetentions, shortHistory bool) (*store.Store, *ContinuationCodec, int) {
+func buildRangeFetchFixture(tb testing.TB, valueAt func(int) float64, longRetentions bool, fineHistoryHours int) (*store.Store, *ContinuationCodec, int) {
 	tb.Helper()
 	ctx := context.Background()
 	const now = 1793664000
@@ -52,12 +52,12 @@ func buildRangeFetchFixture(tb testing.TB, valueAt func(int) float64, longRetent
 		cfg.Retentions = []store.Retention{{Step: 60, Count: 30 * 1440}, {Step: 3600, Count: 8760}, {Step: 86400, Count: 3650}}
 		histories = []struct{ step, age, recent int }{{86400, 3650 * 86400, 365 * 86400}, {3600, 365 * 86400, 30 * 86400}, {60, 30 * 86400, 60}}
 	}
-	if shortHistory {
+	if fineHistoryHours != 0 {
 		// The narrow/wide fetches still hit populated fine and minute
 		// windows. Keep enough older coarse slots for a separate archive.
 		histories[0].age = 35 * 86400
 		histories[1].age = 9 * 86400
-		histories[2].age = 25 * 3600
+		histories[2].age = fineHistoryHours * 3600
 	}
 
 	if _, err := db.Create(ctx, cfg); err != nil {

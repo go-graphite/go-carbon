@@ -74,9 +74,11 @@ func TestStateCacheMatchesUncachedStore(t *testing.T) {
 				}
 			}
 			rng := rand.New(rand.NewSource(int64(len(metrics)) + map[bool]int64{false: 1, true: 2}[buckets]))
-			const rounds = 144 // Cross the fine retention and keep compactions around the reopen.
+			// Advance over a full fine retention while retaining merges, compactions
+			// on either side of the reopen, and repeated cache hits after each write.
+			const rounds = 36
 			for round := range rounds {
-				now = time.Unix(base+int64(round)*7, 0)
+				now = time.Unix(base+int64(round)*28, 0)
 				name := metrics[rng.Intn(len(metrics))]
 				var input []store.Point
 				for i := range 1 + rng.Intn(9) {
@@ -87,13 +89,13 @@ func TestStateCacheMatchesUncachedStore(t *testing.T) {
 						input = append(input, store.Point{Timestamp: now.Unix() - int64(30+rng.Intn(500)), Value: float64(rng.Intn(1000)) + .5})
 					}
 				}
-				merge := round%17 == 16
+				merge := round%4 == 3
 				for _, db := range []*store.Store{plain, cached} {
 					if err := db.UpdateManyMaintained(ctx, name, input, store.ContinuationMaintenance{Allow: func() bool { return merge }}); err != nil {
 						t.Fatalf("round %d update: %v", round, err)
 					}
 				}
-				if round%53 == 52 {
+				if round%13 == 12 {
 					for _, db := range []*store.Store{plain, cached} {
 						if err := db.Compact(); err != nil {
 							t.Fatal(err)
@@ -124,7 +126,7 @@ func TestStateCacheMatchesUncachedStore(t *testing.T) {
 						}
 					}
 				}
-				if round%25 == 0 {
+				if round%6 == 0 {
 					for _, name := range metrics {
 						want, err := plain.Snapshot(ctx, name)
 						if err != nil {

@@ -30,6 +30,11 @@ func unalignedCWhisper(t testing.TB, path string, now func() time.Time) []whispe
 
 func unalignedCWhisperWithBlockSize(t testing.TB, path string, now func() time.Time, pointsPerBlock int) []whisper.TimeSeriesPoint {
 	t.Helper()
+	return unalignedCWhisperWithHistory(t, path, now, pointsPerBlock, 3*1440)
+}
+
+func unalignedCWhisperWithHistory(t testing.TB, path string, now func() time.Time, pointsPerBlock, count int) []whisper.TimeSeriesPoint {
+	t.Helper()
 	const start, minutes, residue = 1_792_400_400 + 7*60, 3 * 1440, 17
 	w, err := whisper.CreateWithOptions(path, whisper.MustParseRetentionDefs("1m:14d,30m:2y"), whisper.Sum, 0,
 		&whisper.Options{Compressed: true, OutOfOrder: true, Now: now, PointsPerBlock: pointsPerBlock})
@@ -37,7 +42,7 @@ func unalignedCWhisperWithBlockSize(t testing.TB, path string, now func() time.T
 		t.Fatal(err)
 	}
 	var seed []*whisper.TimeSeriesPoint
-	for i := 0; i < minutes; i++ {
+	for i := minutes - count; i < minutes; i++ {
 		v := 0.0
 		if i%37 == 0 {
 			v = 58

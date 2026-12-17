@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -16,30 +19,59 @@ import (
 	whisper "github.com/go-graphite/go-whisper"
 )
 
+const tailClassicBase = int64(1794000000)
+
+type classicTailSeed struct {
+	metadata store.Metadata
+	data     mapContinuationIO
+}
+
+type classicTailPolicy struct {
+	method store.AggregationMethod
+	xff    float32
+}
+
+var classicTailSeeds sync.Map // classicTailPolicy -> func() (classicTailSeed, error)
+
 func tailClassicSeed(t testing.TB, method store.AggregationMethod, xff float32) (store.Metadata, mapContinuationIO, int64) {
 	t.Helper()
-	const base = int64(1794000000)
+	build := func() (classicTailSeed, error) { return buildTailClassicSeed(method, xff) }
+	if _, ok := t.(*testing.T); ok {
+		// Update paths replace values rather than editing them in place,
+		// so a separate map per test isolates writes to the shared seed.
+		cached, _ := classicTailSeeds.LoadOrStore(classicTailPolicy{method: method, xff: xff}, sync.OnceValues(build))
+		build = cached.(func() (classicTailSeed, error))
+	}
+	seed, err := build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed.metadata.Retentions = slices.Clone(seed.metadata.Retentions)
+	return seed.metadata, maps.Clone(seed.data), tailClassicBase
+}
+
+func buildTailClassicSeed(method store.AggregationMethod, xff float32) (classicTailSeed, error) {
 	m := store.Metadata{MetricConfig: store.MetricConfig{Name: "tail.hot", Retentions: []store.Retention{{Step: 60, Count: 20160}, {Step: 300, Count: 17280}, {Step: 3600, Count: 17520}}, AggregationMethod: method, XFilesFactor: xff}}
 	kv := mapContinuationIO{}
-	clock := func() time.Time { return time.Unix(base, 0) }
+	clock := func() time.Time { return time.Unix(tailClassicBase, 0) }
 	fs := newContinuationFiles(kv, false).withClock(clock)
 	options := continuationOptions(fs, clock)
 	options.Compressed = false // classic main files, including resize survivors
 	w, err := whisper.CreateWithOptions(fs.main(), whisper.MustParseRetentionDefs("1m:14d,5m:60d,1h:2y"), whisper.AggregationMethod(method), xff, options)
 	if err != nil {
-		t.Fatal(err)
+		return classicTailSeed{}, err
 	}
-	var history []*whisper.TimeSeriesPoint
-	for ts := base - 8*86400; ts < base; ts += 60 {
+	history := make([]*whisper.TimeSeriesPoint, 0, 8*1440)
+	for ts := tailClassicBase - 8*86400; ts < tailClassicBase; ts += 60 {
 		if ts%19 == 0 {
 			continue
 		} // sparse historical slots
 		history = append(history, &whisper.TimeSeriesPoint{Time: int(ts), Value: float64(ts%997) + .1})
 	}
 	if err := errors.Join(w.UpdateMany(history), w.Close(), fs.flush()); err != nil {
-		t.Fatal(err)
+		return classicTailSeed{}, err
 	}
-	return m, kv, base
+	return classicTailSeed{metadata: m, data: kv}, nil
 }
 
 // Compare every persisted byte against the previous update path, rather than
