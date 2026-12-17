@@ -218,6 +218,59 @@ func TestFloatArchiveBlockDiscoveryAndChunkLimits(t *testing.T) {
 	if got, err := reader.DiscoverLabels(ctx, req, prom.QueryLimits{MaxFetchedSeries: 1}); err != nil || !slices.Equal(got, []string{prom.NameLabel}) {
 		t.Fatalf("split archive names = %v, %v", got, err)
 	}
+	t.Run("encoded bytes and block rejection", func(t *testing.T) {
+		_, size, err := reader.SelectSourceChunks(ctx, req, limit, 1<<20)
+		if err != nil || size <= 1 {
+			t.Fatalf("split archive chunk bytes = %d, %v", size, err)
+		}
+		rows, got, err := reader.SelectWithChunkBytes(ctx, req, limit, size)
+		if err != nil || got != size || len(rows) != 1 || len(rows[0].Samples) != 3 {
+			t.Fatalf("split archive sample read at byte cap = %v, %d, %v", rows, got, err)
+		}
+		_, _, sampleErr := reader.SelectWithChunkBytes(ctx, req, limit, size-1)
+		_, _, chunkErr := reader.SelectSourceChunks(ctx, req, limit, size-1)
+		for _, err := range []error{sampleErr, chunkErr} {
+			var limitErr *prom.QueryLimitError
+			var headErr *HeadQueryLimitError
+			if !errors.As(err, &limitErr) || limitErr.Reason != prom.FetchedChunkBytesLimit || errors.As(err, &headErr) {
+				t.Fatalf("split archive byte rejection = %v, want store chunk-byte limit", err)
+			}
+		}
+	})
+	t.Run("series discovery counts archive chunks", func(t *testing.T) {
+		req := req
+		req.Matchers = []prom.Matcher{{Name: prom.NameLabel, Value: "dense", Type: "="}}
+		req.Start, req.End, req.LabelsOnly = start+1000, start+230000, true
+		_, err := reader.SelectWithLimits(ctx, req, limit)
+		var limitErr *prom.QueryLimitError
+		var headErr *HeadQueryLimitError
+		if !errors.As(err, &limitErr) || limitErr.Reason != prom.FetchedChunksLimit || errors.As(err, &headErr) {
+			t.Fatalf("split archive discovery rejection = %v, want store chunk limit", err)
+		}
+	})
+	t.Run("head discovery does not charge archive budget", func(t *testing.T) {
+		name := name("tiny")
+		head, _, err := PrepareFloatHead(map[string][]prom.WriteSeries{
+			testTenant: {{Name: name, Data: []points.Point{
+				{Timestamp: start + 4},
+				{Timestamp: start + ownerChunkRange + 4},
+			}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader.AppendFloatHead(head)
+		req := req
+		req.LabelsOnly, req.End = true, start+ownerChunkRange+4
+		rows, err := reader.SelectWithLimits(ctx, req, prom.QueryLimits{MaxFetchedChunks: 1, MaxFetchedSeries: 1})
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("split archive with writable head = %v, %v", rows, err)
+		}
+		got, err := reader.DiscoverLabels(ctx, req, prom.QueryLimits{MaxFetchedSeries: 1})
+		if err != nil || !slices.Equal(got, []string{prom.NameLabel}) {
+			t.Fatalf("filtered names with writable head = %v, %v", got, err)
+		}
+	})
 }
 
 func TestFloatArchiveLateChunkOverlaps(t *testing.T) {

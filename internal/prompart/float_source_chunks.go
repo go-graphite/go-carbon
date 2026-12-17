@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
@@ -15,6 +16,15 @@ func (r *Reader) selectOwnerSourceChunks(ctx context.Context, blocks []sealedBlo
 	return r.visitOwnerSourceChunks(ctx, blocks, plan, func(key labels.Labels, selected []sourceChunk) error {
 		if err := accounting.addSourceRun(key, int64(len(selected))); err != nil {
 			return err
+		}
+		if out == nil {
+			var it chunkenc.Iterator
+			for _, chunk := range selected {
+				if err := accountSelectChunk(chunk.Meta, plan.window, accounting, &it); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		owned, err := collectSelectChunks(selected, plan.window, accounting)
 		if err == nil {

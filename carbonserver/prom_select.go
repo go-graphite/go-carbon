@@ -177,6 +177,11 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	limits := listener.promQueryLimits.ForTenant(req.Tenant)
 	source := listener.promSource(req.Tenant)
 	if isSelect {
+		if r.Header.Get("X-Prom-Select-Query-Engine") == "mimir" {
+			// The strict evaluator applies Mimir's engine limits. Its fetched
+			// series, chunks and bytes still use the owner accounting below.
+			limits.MaxSamples = 0
+		}
 		chunkMode := r.Header.Get(prom.SelectChunksHeader)
 		xor := chunkMode == "xor"
 		pack := local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed"
@@ -257,6 +262,18 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		http.Error(w, "per-tenant limit exceeded: query_timeout (limit: request deadline)", http.StatusGatewayTimeout)
 		return
 	case errors.As(err, &limitError), errors.Is(err, prom.ErrInvalidSelect):
+		var labelLimit *prompart.SourceLabelLimitError
+		if errors.As(err, &labelLimit) {
+			w.Header().Set("X-Prom-Label-Limit-Blocks", strings.Join(labelLimit.Blocks, " "))
+		}
+		var headLimit *prompart.HeadQueryLimitError
+		if errors.As(err, &headLimit) {
+			source := "head"
+			if headLimit.BothSources {
+				source = "head,store"
+			}
+			w.Header().Set("X-Prom-Select-Limit-Source", source)
+		}
 		if local != nil {
 			local.limit = limitError
 		}

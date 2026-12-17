@@ -152,7 +152,7 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 	}
 	for i, meta := range files {
 		if indexes[i] != nil {
-			opened[i] = &Block{min: meta.min, max: meta.max, diskPages: pages.disk,
+			opened[i] = &Block{id: meta.id, min: meta.min, max: meta.max, diskPages: pages.disk,
 				remoteSegments: make([]*remoteObject, 0, len(meta.segments))}
 		}
 	}

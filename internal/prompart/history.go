@@ -169,7 +169,6 @@ func (r *HistoryReader) visitSelect(ctx context.Context, req prom.SelectRequest,
 	var sets []storage.SeriesSet
 	return r.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
 		if plan.labelsOnly {
-			accounting.limits.MaxFetchedChunks = 0
 			accounting.limits.MaxSamples = 0
 		}
 		for _, block := range blocks {
@@ -384,7 +383,17 @@ func (r *HistoryReader) discoverLabels(ctx context.Context, req prom.SelectReque
 			return nil
 		})
 		if err != nil {
-			return err
+			var rejection *prom.QueryLimitError
+			if !errors.As(err, &rejection) {
+				return err
+			}
+			var ids []string
+			for _, candidate := range blocks {
+				if candidate.Overlaps(plan.window.start, plan.window.end) {
+					ids = append(ids, candidate.ID())
+				}
+			}
+			return labelConsistencyLimit(rejection, ids)
 		}
 	}
 	return ctx.Err()

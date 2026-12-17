@@ -50,6 +50,7 @@ func (f fileIndex) Labels(ctx context.Context, name string) ([]string, error) {
 // Block owns the index and segment handles for one immutable TSDB block.
 // Its metadata and index can be shared by concurrent queries until it closes.
 type Block struct {
+	id             string
 	min, max       int64
 	index          blockIndex
 	indexMap       mmap.MMap
@@ -75,7 +76,7 @@ func requiredBlockObject(err error) error {
 }
 
 func openBlock(ctx context.Context, bucket *FileBucket, files blockFiles) (_ *Block, err error) {
-	b := &Block{min: files.min, max: files.max}
+	b := &Block{id: files.id, min: files.min, max: files.max}
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("invalid TSDB index: %v", p)
@@ -141,6 +142,9 @@ func readTombstones(ctx context.Context, bucket Bucket, key string) (tombstones.
 	}
 	return tombstones.Decode(data[4:end])
 }
+
+// ID returns the source TSDB block identifier.
+func (b *Block) ID() string { return b.id }
 
 func (b *Block) Overlaps(start, end int64) bool {
 	return b.min <= end && start < b.max

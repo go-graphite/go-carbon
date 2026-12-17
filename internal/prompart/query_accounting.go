@@ -1,6 +1,10 @@
 package prompart
 
 import (
+	"context"
+	"errors"
+	"slices"
+
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -101,4 +105,65 @@ func chargeQueryLimit(total *int64, n, limit int64, reason string) error {
 	}
 	*total += n
 	return nil
+}
+
+// HeadQueryLimitError identifies a rejection from writable owner data. Sealed
+// source blocks keep their original store-side error classification.
+type HeadQueryLimitError struct {
+	*prom.QueryLimitError
+	BothSources bool
+}
+
+func (e *HeadQueryLimitError) Unwrap() error { return e.QueryLimitError }
+
+func markHeadQueryLimit(err error) error {
+	var limit *prom.QueryLimitError
+	if errors.As(err, &limit) {
+		return &HeadQueryLimitError{QueryLimitError: limit}
+	}
+	return err
+}
+
+// A store rejection can arrive before the head scan. For an overlapping
+// writable head, check only the rejected quota using the source chunk view.
+func (r *Reader) classifyBlockLimit(ctx context.Context, err error, plan selectPlan) error {
+	var limit *prom.QueryLimitError
+	if plan.labelsOnly || !errors.As(err, &limit) ||
+		!r.ownerSourceExceeds(ctx, r.blocks[r.floatSealed:], plan, limit) {
+		return err
+	}
+	return &HeadQueryLimitError{
+		QueryLimitError: limit,
+		BothSources:     limit.Reason == prom.FetchedChunkBytesLimit,
+	}
+}
+
+func (r *Reader) ownerSourceExceeds(ctx context.Context, blocks []sealedBlock, plan selectPlan, limit *prom.QueryLimitError) bool {
+	var accounting queryAccounting
+	switch limit.Reason {
+	case prom.FetchedSeriesLimit:
+		accounting.limits.MaxFetchedSeries = limit.Limit
+	case prom.FetchedChunksLimit:
+		accounting.limits.MaxFetchedChunks = limit.Limit
+	case prom.FetchedChunkBytesLimit:
+		accounting.maxChunkBytes = limit.Limit
+	default:
+		return false
+	}
+	if !slices.ContainsFunc(blocks, plan.matchesBlock) {
+		return false
+	}
+	plan.sourceChunks = true
+	err := r.selectOwnerSourceChunks(ctx, blocks, plan, &accounting, nil)
+	var rejection *prom.QueryLimitError
+	return errors.As(err, &rejection) && rejection.Reason == limit.Reason
+}
+
+func markMatchingHeadLimit(err error, plan selectPlan, head []sealedBlock) error {
+	for _, block := range head {
+		if plan.matchesBlock(block) {
+			return markHeadQueryLimit(err)
+		}
+	}
+	return err
 }

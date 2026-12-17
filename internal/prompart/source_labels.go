@@ -2,11 +2,13 @@ package prompart
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"math"
 	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -35,9 +37,13 @@ func (r *Reader) discoverLabels(ctx context.Context, req prom.SelectRequest, lim
 	if req.Label == "" && len(plan.matchers) != 0 {
 		limit = limits.MaxFetchedSeries
 	}
+	headStart := r.floatArchived
+	if r.floatOwner && limit > 0 {
+		headStart = r.floatSealed
+	}
 	headMin, headMax := int64(math.MaxInt64), int64(math.MinInt64)
 	if r.floatOwner {
-		for _, block := range blocks[r.floatArchived:] {
+		for _, block := range blocks[headStart:] {
 			if block.manifest.Tenant == plan.tenant {
 				start := block.manifest.SourceBounds.MinTime
 				if block.labelStart != nil {
@@ -49,10 +55,6 @@ func (r *Reader) discoverLabels(ctx context.Context, req prom.SelectRequest, lim
 		}
 	}
 	headSelected := headMin < headMax && plan.window.overlaps(headMin, headMax-1)
-	var headRows map[string]struct{}
-	if headSelected && limit > 0 {
-		headRows = make(map[string]struct{})
-	}
 	var split map[int64]bool
 	var archiveRows map[int64]map[string]struct{}
 	var archiveStarts map[int64]int64
@@ -69,7 +71,7 @@ func (r *Reader) discoverLabels(ctx context.Context, req prom.SelectRequest, lim
 	var builder labels.ScratchBuilder
 	var key []byte
 	for i, block := range blocks {
-		recent := r.floatOwner && i >= r.floatArchived
+		recent := r.floatOwner && i >= headStart
 		if block.labelStart != nil {
 			block.manifest.SourceBounds.MinTime = *block.labelStart
 		}
@@ -83,9 +85,7 @@ func (r *Reader) discoverLabels(ctx context.Context, req prom.SelectRequest, lim
 			continue
 		}
 		var seenRows map[string]struct{}
-		if recent {
-			seenRows = headRows
-		} else if isArchiveFragment(blocks[i], split, plan.tenant) {
+		if isArchiveFragment(blocks[i], split, plan.tenant) {
 			start := blocks[i].manifest.SourceBounds.MinTime
 			seenRows = archiveRows[start]
 			if seenRows == nil {
@@ -103,19 +103,54 @@ func (r *Reader) discoverLabels(ctx context.Context, req prom.SelectRequest, lim
 						}
 						seenRows[string(key)] = struct{}{}
 					}
-					if err := chargeQueryLimit(count, 1, limit, prom.FetchedSeriesLimit); err != nil {
-						return err
+					if !recent {
+						if err := chargeQueryLimit(count, 1, limit, prom.FetchedSeriesLimit); err != nil {
+							return err
+						}
 					}
 					part.collectLabels(row, req.Label, values)
 					return nil
 				})
 			})
 			if err != nil {
-				return err
+				var rejection *prom.QueryLimitError
+				if !errors.As(err, &rejection) {
+					return err
+				}
+				sourceBlocks := blocks
+				if r.floatOwner {
+					sourceBlocks = blocks[:headStart]
+				}
+				var ids []string
+				for _, source := range sourceBlocks {
+					if !plan.matchesBlock(source) {
+						continue
+					}
+					if _, err := ulid.ParseStrict(source.manifest.Block); err != nil {
+						// An archive-off native seal has no upstream TSDB block ID.
+						return rejection
+					}
+					ids = append(ids, source.manifest.Block)
+				}
+				return labelConsistencyLimit(rejection, ids)
 			}
 		}
 	}
 	return ctx.Err()
+}
+
+// SourceLabelLimitError carries the overlapping TSDB block IDs used in
+// the filtered label-name query's consistency error.
+type SourceLabelLimitError struct {
+	*prom.QueryLimitError
+	Blocks []string
+}
+
+func (e *SourceLabelLimitError) Unwrap() error { return e.QueryLimitError }
+
+func labelConsistencyLimit(err *prom.QueryLimitError, ids []string) error {
+	slices.Sort(ids)
+	return &SourceLabelLimitError{QueryLimitError: err, Blocks: slices.Compact(ids)}
 }
 
 func (p *sealedPart) collectLabels(row int, name string, values map[string]struct{}) {
