@@ -709,6 +709,10 @@ func testStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 	}
 	for _, stage := range startupCrashStages {
 		t.Run(stage, func(t *testing.T) {
+			early := startIsolatedTestsEarly && parallelTestMatrixEnabled()
+			if !early {
+				parallelTestMatrix(t)
+			}
 			seed := legacy
 			if strings.HasPrefix(stage, "direct_") {
 				seed = direct
@@ -730,8 +734,6 @@ func testStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 			cmd.Env = append(os.Environ(), "HANDOFF_CRASH_STAGE="+stage, "HANDOFF_CRASH_STAMP="+strconv.FormatInt(stamp, 10), "HANDOFF_CRASH_TAIL="+tail, "HANDOFF_CRASH_CONFIG="+path,
 				"HANDOFF_CRASH_INDEX="+filepath.Join(cfg.Dump.Path, manifest.Index.Name))
 			runCrash := func() error {
-				crashTestSlots <- struct{}{}
-				defer func() { <-crashTestSlots }()
 				out, err := cmd.CombinedOutput()
 				var processExit *exec.ExitError
 				if !errors.As(err, &processExit) || processExit.ExitCode() != 99 {
@@ -739,19 +741,19 @@ func testStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 				}
 				return nil
 			}
-			if startStorageTestsEarly && parallelTestMatrixEnabled() {
+			if early {
 				// Each crash child has a private clone. Let it run while Go
 				// schedules other tests. The recovery still takes a Go slot.
 				done := make(chan error, 1)
-				go func() { done <- runCrash() }()
+				go func() {
+					crashTestSlots <- struct{}{}
+					defer func() { <-crashTestSlots }()
+					done <- runCrash()
+				}()
 				t.Parallel()
-				err = <-done
-			} else {
-				parallelTestMatrix(t)
-				err = runCrash()
-			}
-			if err != nil {
-				t.Fatal(err)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
 			}
 			variant := startupCrashOracleCase(stage)
 			ref := oracles[variant]
@@ -761,6 +763,11 @@ func testStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 			}
 			// A shared reference may take a slot of its own to build.
 			limitCrashTest(t)
+			if !early {
+				if err := runCrash(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if stage == "during_pending_retirement" {
 				index := filepath.Join(cfg.Dump.Path, manifest.Index.Name)
 				if err := os.Remove(filepath.Join(index, "block-unlink")); err != nil {

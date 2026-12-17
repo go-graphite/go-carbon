@@ -18,6 +18,7 @@ import (
 const testHandoffSuccessorDir = "GRAPHITE_TEST_HANDOFF_SUCCESSOR_DIR"
 
 var startStorageTestsEarly bool
+var startIsolatedTestsEarly bool
 var testAppCPUs int
 
 // Capability probes execute the already running test binary. This avoids shell
@@ -69,6 +70,7 @@ func TestMain(m *testing.M) {
 		// Keep the process limit small in explicitly constrained runs, while
 		// preserving the runner's limit for in-process Go tests.
 		startStorageTestsEarly = startStorageTestsEarly && parallel > 1
+		startIsolatedTestsEarly = startStorageTestsEarly
 		// Budget four available CPUs per subprocess for its two Go CPUs,
 		// race instrumentation and the concurrent in-process tests.
 		processLimit := min(cap(isolatedTestSlots), max(parallel, available/4))
