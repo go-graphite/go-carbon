@@ -122,6 +122,18 @@ func (q *floatQueryIndex) addLabels(row int, builder *labels.ScratchBuilder) {
 	}
 }
 
+// appendLabelKey writes the same length-delimited label pairs used by query
+// accounting. Symbol IDs are local to a seal, so use their exact strings.
+func (q *floatQueryIndex) appendLabelKey(row int, dst []byte) []byte {
+	names := q.layoutAt(q.rowIDs[row])
+	offset := int(q.offsets[row] / 2)
+	for i, name := range names {
+		dst = appendText(dst, q.symbolAt(name))
+		dst = appendText(dst, q.valueAt(offset+i))
+	}
+	return dst
+}
+
 func (q *floatQueryIndex) labelValue(row int, name string) (string, bool) {
 	names := q.layoutAt(q.rowIDs[row])
 	i := sort.Search(len(names), func(i int) bool { return q.symbolAt(names[i]) >= name })

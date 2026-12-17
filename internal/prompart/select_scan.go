@@ -65,8 +65,8 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		if count == 0 {
 			return nil
 		}
-		key := p.labelsAt(ordinal, builder)
-		if err := accounting.addSourceRun(key, count); err != nil {
+		key, err := p.accountSelectRow(ordinal, count, accounting, builder)
+		if err != nil {
 			return err
 		}
 		if plan.labelsOnly {
@@ -80,7 +80,6 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 			if err := chunkPlan.load(ctx, &source, &sealed); err != nil {
 				return err
 			}
-			var err error
 			rows, err = appendSelectChunkRow(rows, key, sealed.chunks, plan.window, accounting)
 			return err
 		}
@@ -98,7 +97,6 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 			}
 		}
 		var points []sample
-		var err error
 		if chunkPlan != nil && accounting.maxChunkBytes == 0 {
 			points, err = chunkPlan.decode(ctx, &source, &decoder, &sealed)
 		} else {
@@ -185,6 +183,26 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		return nil, err
 	}
 	return rows, nil
+}
+
+func (p *sealedPart) accountSelectRow(row int, chunks int64, accounting *queryAccounting, builder *labels.ScratchBuilder) (labels.Labels, error) {
+	index, compact := p.index.(*floatQueryIndex)
+	if !compact || accounting.uniqueRows || accounting.limits.MaxFetchedSeries == 0 {
+		key := p.labelsAt(row, builder)
+		return key, accounting.addSourceRun(key, chunks)
+	}
+
+	// A repeated seal row can reuse the labels already owned by this
+	// query. Charge every fragment's chunks in the original visit order.
+	accounting.key = index.appendLabelKey(row, accounting.key[:0])
+	key, found := accounting.series[string(accounting.key)]
+	if !found {
+		key = index.labelsAt(row, builder)
+		if err := accounting.recordSeries(key); err != nil {
+			return labels.EmptyLabels(), err
+		}
+	}
+	return key, accounting.addChunks(chunks)
 }
 
 func (p *sealedPart) visitSelectRows(ctx context.Context, plan selectPlan, caches *readCaches, visit func(int, run) error) error {

@@ -18,7 +18,7 @@ type queryAccounting struct {
 	limits        prom.QueryLimits
 	uniqueRows    bool
 	seriesCount   int64
-	series        map[string]struct{}
+	series        map[string]labels.Labels
 	key           []byte
 	chunks        int64
 	samples       int64
@@ -33,17 +33,25 @@ func (a *queryAccounting) addSeries(key labels.Labels) error {
 	if a.uniqueRows {
 		return chargeQueryLimit(&a.seriesCount, 1, a.limits.MaxFetchedSeries, prom.FetchedSeriesLimit)
 	}
-	if a.series == nil {
-		a.series = make(map[string]struct{})
-	}
-	a.key = key.Bytes(a.key)
+	a.key = a.key[:0]
+	key.Range(func(label labels.Label) {
+		a.key = appendText(a.key, label.Name)
+		a.key = appendText(a.key, label.Value)
+	})
 	if _, ok := a.series[string(a.key)]; ok {
 		return nil
 	}
+	return a.recordSeries(key)
+}
+
+func (a *queryAccounting) recordSeries(key labels.Labels) error {
 	if int64(len(a.series)) >= a.limits.MaxFetchedSeries {
 		return &prom.QueryLimitError{Reason: prom.FetchedSeriesLimit, Limit: a.limits.MaxFetchedSeries}
 	}
-	a.series[string(a.key)] = struct{}{}
+	if a.series == nil {
+		a.series = make(map[string]labels.Labels)
+	}
+	a.series[string(a.key)] = key
 	return nil
 }
 

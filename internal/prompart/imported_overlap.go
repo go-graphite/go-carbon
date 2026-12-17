@@ -3,6 +3,7 @@ package prompart
 import (
 	"bytes"
 	"cmp"
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -212,18 +213,30 @@ func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, keepEmpt
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var overlap []storage.Series
-	merged := storage.NewMergeSeriesSet(sets, 0, func(rows ...storage.Series) storage.Series {
-		overlap = rows
-		return rows[0]
-	})
+	var next func() bool
+	var at func() (storage.Series, []storage.Series)
+	var mergeErr func() error
+	if merged := newImportedMerge(sets); merged != nil {
+		next, at = merged.next, merged.at
+	} else {
+		var overlap []storage.Series
+		merged := storage.NewMergeSeriesSet(sets, 0, func(rows ...storage.Series) storage.Series {
+			overlap = rows
+			return rows[0]
+		})
+		next, mergeErr = merged.Next, merged.Err
+		at = func() (storage.Series, []storage.Series) {
+			overlap = nil
+			series := merged.At()
+			return series, overlap
+		}
+	}
 	var scratch []sample
-	for merged.Next() {
+	for next() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		overlap = nil
-		series := merged.At()
+		series, overlap := at()
 		var points []sample
 		row, historical := series.(*historicalSeries)
 		owned := historical && overlap == nil
@@ -258,12 +271,92 @@ func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, keepEmpt
 			}
 		}
 	}
-	return errors.Join(ctx.Err(), merged.Err())
+	if mergeErr != nil {
+		return errors.Join(ctx.Err(), mergeErr())
+	}
+	return ctx.Err()
+}
+
+// importedMerge follows the insertion and removal order of storage.NewMergeSeriesSet.
+// The order within an equal-label group matters when samples have the same timestamp.
+type importedMerge struct {
+	queue importedMergeHeap
+	group []*importedSeriesSet
+	rows  []storage.Series
+}
+
+func newImportedMerge(sets []storage.SeriesSet) *importedMerge {
+	if len(sets) < 2 {
+		return nil
+	}
+	for _, set := range sets {
+		if _, ok := set.(*importedSeriesSet); !ok {
+			return nil
+		}
+	}
+	merged := &importedMerge{queue: make(importedMergeHeap, 0, len(sets))}
+	for _, set := range sets {
+		merged.advance(set.(*importedSeriesSet))
+	}
+	return merged
+}
+
+func (m *importedMerge) advance(set *importedSeriesSet) {
+	if set.Next() {
+		set.mergeLabels = set.current.Labels()
+		heap.Push(&m.queue, set)
+	}
+}
+
+func (m *importedMerge) next() bool {
+	for _, set := range m.group {
+		m.advance(set)
+	}
+	m.group = m.group[:0]
+	if len(m.queue) == 0 {
+		return false
+	}
+	key := m.queue[0].mergeLabels
+	for len(m.queue) != 0 && labels.Equal(key, m.queue[0].mergeLabels) {
+		m.group = append(m.group, heap.Pop(&m.queue).(*importedSeriesSet))
+	}
+	return true
+}
+
+func (m *importedMerge) at() (storage.Series, []storage.Series) {
+	first := m.group[0].current
+	if len(m.group) == 1 {
+		return first, nil
+	}
+	m.rows = m.rows[:0]
+	for _, set := range m.group {
+		m.rows = append(m.rows, set.current)
+	}
+	return first, m.rows
+}
+
+type importedMergeHeap []*importedSeriesSet
+
+func (h importedMergeHeap) Len() int      { return len(h) }
+func (h importedMergeHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h importedMergeHeap) Less(i, j int) bool {
+	a, b := h[i].mergeLabels, h[j].mergeLabels
+	return !labels.Equal(a, b) && labels.Compare(a, b) < 0
+}
+
+func (h *importedMergeHeap) Push(x any) { *h = append(*h, x.(*importedSeriesSet)) }
+func (h *importedMergeHeap) Pop() any {
+	last := len(*h) - 1
+	set := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	return set
 }
 
 type importedSeriesSet struct {
-	remaining []storage.Series
-	current   storage.Series
+	remaining   []storage.Series
+	current     storage.Series
+	mergeLabels labels.Labels
 }
 
 func (s *importedSeriesSet) Next() bool {
