@@ -54,7 +54,7 @@ func (r *Reader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest,
 		blocks, writable = fixed, append(rebuild, writable...)
 	}
 	if len(writable) != 0 && limits.MaxFetchedSeries > 0 {
-		accounting.series = make(map[string]struct{})
+		accounting.series = make(map[string]labels.Labels)
 	}
 	err = r.visitPinnedSelect(ctx, req, blocks, plan, &accounting, func(sets []storage.SeriesSet, _ selectPlan, _ *publicprom.ReadWindows) error {
 		for _, set := range sets {
