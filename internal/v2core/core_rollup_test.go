@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"syscall"
 	"testing"
@@ -387,8 +386,9 @@ func TestNativeRollupCrash(t *testing.T) {
 	}
 	f := makeRollupFixture(t, 9)
 	start := runMaintenance(t, f.root, rollupOptions(f.plan.Now, 1)).Rollup
+	prefix := openSnapshot(t, f.root)
 	control := filepath.Join(t.TempDir(), "control")
-	readReplay(t, f.root, control)
+	check(t, prefix.Save(t.Context(), control))
 	wantStats := runMaintenance(t, control, rollupOptions(f.plan.Now, 0)).Rollup
 	_, want := projectedRollups(t, openSnapshot(t, control), f.plan.Names, f.plan.Group)
 
@@ -403,8 +403,9 @@ func TestNativeRollupCrash(t *testing.T) {
 		{"checkpoint-committed", rollupCheckpointCommitted},
 	} {
 		t.Run(point.name, func(t *testing.T) {
+			t.Parallel()
 			root := filepath.Join(t.TempDir(), "recover")
-			readReplay(t, f.root, root)
+			check(t, prefix.Save(t.Context(), root))
 			exe, err := os.Executable()
 			check(t, err)
 			cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestNativeRollupCrash$")
@@ -430,7 +431,11 @@ func TestNativeRollupCrash(t *testing.T) {
 			}
 			check(t, owner.Close())
 			retry := runMaintenance(t, root, rollupOptions(f.plan.Now, 0)).Rollup
-			if !committed && !reflect.DeepEqual(retry, wantStats) ||
+			// Peak worker overlap depends on scheduling. The retry must
+			// finish the same work with a valid peak, regardless of overlap.
+			wantRetry := *wantStats
+			wantRetry.PeakWorkers = retry.PeakWorkers
+			if !committed && (*retry != wantRetry || retry.PeakWorkers < 1 || retry.PeakWorkers > retry.WorkerLimit) ||
 				committed && (!retry.Complete || retry.Batches != 0 || retry.Windows != 0) {
 				t.Fatalf("retry differed from the completed prefix: got %+v want %+v", retry, wantStats)
 			}

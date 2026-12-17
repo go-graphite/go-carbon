@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -166,6 +167,20 @@ func verifyCanonicalFloatIndex(t *testing.T, part sealedPart) {
 }
 
 func TestSelectDuringFloatSealWarmup(t *testing.T) {
+	// Zstd pools decoders with channels created in the synctest bubble.
+	// A separate test process keeps those decoders out of later tests.
+	const childEnv = "GO_CARBON_TEST_FLOAT_SEAL_WARMUP_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSelectDuringFloatSealWarmup$")
+		cmd.Env = append(os.Environ(), childEnv+"=1",
+			"GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("warm-up test subprocess: %v\n%s", err, out)
+		}
+		return
+	}
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
 		r := NewFloatReader(ReaderOptions{PostingsCacheBytes: 1 << 20})

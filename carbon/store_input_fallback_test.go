@@ -406,6 +406,9 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 
 			next := New(filepath.Join(root, "go-carbon.conf"))
 			nextConfig := *cfg
+			// Shared-store handoff transfers input only. Give the new read
+			// listener its own port so another socket cannot claim the old one.
+			nextConfig.Carbonserver.Listen = "127.0.0.1:0"
 			// Capacity is not under test here. Leave room for the conservative
 			// shard slack bound so every tail point uses the O(1) capacity check.
 			nextConfig.Cache.MaxSize = handoffRecoveryCacheSize
@@ -542,10 +545,11 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 			// Once every accepted point reads back as accepted, nothing
 			// else can change: what clients meant to write but no receiver
 			// accepted never arrives.
+			readAddr := next.Carbonserver.HTTPListener().Addr().String()
 			var result fallbackCheck
 			deadline := time.Now().Add(30 * time.Second)
 			for {
-				result = checkFallback(t, cfg.Carbonserver.Listen, &accepted, clients)
+				result = checkFallback(t, readAddr, &accepted, clients)
 				if result.missing+result.zeroed+result.other == 0 || time.Now().After(deadline) {
 					break
 				}

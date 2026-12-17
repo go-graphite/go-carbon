@@ -30,6 +30,9 @@ type options struct {
 	wholePollInterval     time.Duration    // zero uses the normal worker status interval
 	maxSpeedRetryInterval time.Duration    // zero uses the normal maximum-speed retry interval
 	idleRetryInterval     time.Duration    // zero uses the configured tick
+
+	newIdleWatch func(context.Context, time.Duration) (context.Context, *idleWatch, func()) // nil uses watchIdle
+
 	// debtGuardOff drops the compaction-debt governor: the tuner's debt pause
 	// and baseline requirement, and (via chunkstore.TransferDebtGuardHeader) the
 	// target's transfer-max-compaction-debt 429. Hard limits stay.
@@ -568,7 +571,11 @@ func (m *mover) requestAttempt(ctx context.Context, endpoint, path string, body 
 	if !m.idleBounded(path) {
 		return m.requestOnceWatched(ctx, endpoint, path, body, out, nil)
 	}
-	ctx, watch, stop := watchIdle(ctx, m.transferIdle)
+	newWatch := m.newIdleWatch
+	if newWatch == nil {
+		newWatch = watchIdle
+	}
+	ctx, watch, stop := newWatch(ctx, m.transferIdle)
 	defer stop()
 	headers, err = m.requestOnceWatched(ctx, endpoint, path, body, out, watch)
 	if err != nil && errors.Is(context.Cause(ctx), errTransferIdleCause) {

@@ -280,17 +280,31 @@ func idleOptions(root string) options {
 
 func TestTransferIdleTimeoutRetriesSingleNameAndSplitsBatches(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	names := []string{"idle.00", "idle.01", "idle.02", "idle.03", "idle.04", "idle.05"}
 	var hungSingle, hungBatch atomic.Bool
+	var expire atomic.Pointer[context.CancelCauseFunc]
 	target, root, pulls := idleFixture(t, names, func(request []string) bool {
+		hang := len(request) == 1 && request[0] == "idle.03" && !hungSingle.Swap(true)
 		if len(request) > 1 {
-			return !hungBatch.Swap(true)
+			hang = !hungBatch.Swap(true)
 		}
-		return request[0] == "idle.03" && !hungSingle.Swap(true)
+		if hang {
+			(*expire.Load())(errTransferIdleCause)
+		}
+		return hang
 	})
 	registerUnsyncedStateDir(t, root)
 	o := idleOptions(root)
+	// Only the deliberate stalls expire. The single stream has one watched
+	// request in flight, so the fixture can cancel it after reading its names.
+	// TestIdleWatchProgressAndExpiry covers the actual timer and its resets.
+	o.streams = 1
+	o.newIdleWatch = func(parent context.Context, _ time.Duration) (context.Context, *idleWatch, func()) {
+		ctx, cancel := context.WithCancelCause(parent)
+		expire.Store(&cancel)
+		return ctx, nil, func() { cancel(nil) }
+	}
 	if err := run(ctx, o); err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +336,6 @@ func TestTransferIdleTimeoutRetriesSingleNameAndSplitsBatches(t *testing.T) {
 			t.Fatal("completed name pulled again", name)
 		}
 	}
-	o = idleOptions(root)
 	o.batch = 1
 	o.state = filepath.Join(root, "single-state")
 	if err := run(ctx, o); err != nil {
