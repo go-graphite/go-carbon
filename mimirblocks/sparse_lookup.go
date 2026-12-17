@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"io"
 	"strings"
+	"sync/atomic"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -20,15 +21,17 @@ import (
 type sparseIndex struct {
 	object *remoteObject
 	*mappedHeader
-	sections *indexSections
+	sections      atomic.Pointer[indexSections]
+	closeSections func() error
+	sectionsDone  <-chan struct{}
 }
 
 func (s *sparseIndex) Close() error {
-	err := s.file.Close()
-	if s.sections != nil {
-		err = errors.Join(err, s.sections.file.Close())
+	var err error
+	if s.closeSections != nil {
+		err = s.closeSections()
 	}
-	return err
+	return errors.Join(err, s.file.Close())
 }
 
 func (s *sparseIndex) walkPostings(ctx context.Context, name, value string, exact bool, visit func(string, int64) error) error {
@@ -65,8 +68,8 @@ func (s *sparseIndex) walkPostings(ctx context.Context, name, value string, exac
 		return errSparseHeader
 	}
 	c := indexCursor{ctx: ctx, object: s.object, pos: a.Table, end: s.TableEnd}
-	if s.sections != nil {
-		c.buf = s.sections.postings[a.Table-(s.PostingsEnd+8):]
+	if local := s.sections.Load(); local != nil {
+		c.buf = local.postings[a.Table-(s.PostingsEnd+8):]
 	}
 	for c.pos < c.end {
 		n, v, off, err := c.posting()
@@ -149,11 +152,11 @@ func (s *sparseIndex) symbol(ctx context.Context, ref uint32) (string, error) {
 	if ref >= s.SymbolCount {
 		return "", fmt.Errorf("unknown TSDB symbol %d", ref)
 	}
-	if s.sections != nil {
+	if local := s.sections.Load(); local != nil {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		return s.sections.symbol(ref)
+		return local.symbol(ref)
 	}
 	cache := s.object.pages.symbols
 	if cache != nil {

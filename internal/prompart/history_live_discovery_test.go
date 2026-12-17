@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,9 +49,10 @@ func TestHistoryLiveDiscovery(t *testing.T) {
 		noRange.ID + "/index":         http.MethodGet,
 		noChunk.ID + "/chunks/000001": http.MethodGet,
 	}
+	var recovered atomic.Bool
 	endpoint.Client.HTTPClient = historyObjectClient(func(req *http.Request) (*http.Response, error) {
 		key := strings.TrimPrefix(req.URL.Path, "/test/tenant/")
-		if missing[key] == req.Method {
+		if !recovered.Load() && missing[key] == req.Method {
 			return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header),
 				Body: io.NopCloser(strings.NewReader("<Error><Code>NoSuchKey</Code></Error>"))}, nil
 		}
@@ -113,7 +115,7 @@ func TestHistoryLiveDiscovery(t *testing.T) {
 		}
 		// Still listed in the same index. The earlier omission must not
 		// put these blocks into the retained/immutable set.
-		clear(missing)
+		recovered.Store(true)
 		live.refresh(t.Context(), now)
 		requireHistoryMetrics(t, reader, req, "fifth", "first", "fourth", "last", "second", "third")
 		if cost := live.source.DiscoveryCounts(); cost.MetaGets != 10 || cost.MissingBlocks != 4 {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 
 	"github.com/prometheus/prometheus/tsdb/fileutil"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -42,42 +43,21 @@ func (s *indexSections) symbol(ref uint32) (string, error) {
 	return string(b[k : k+int(n)]), nil
 }
 
-type sectionsCache struct {
-	dir       string
-	remaining int64
-}
-
-func (c *sectionsCache) name(o *remoteObject) string {
-	return filepath.Join(c.dir, cacheName(o.id)+sectionsExt)
-}
-
-func (c *sectionsCache) fits(h *mappedHeader) bool {
-	symbolBytes := int64(0)
+func sectionSize(h *mappedHeader) (symbols, postings, size int64) {
 	if h.SymbolCount != 0 {
-		symbolBytes = h.SymbolEnd - h.symbolOffset(0)
+		symbols = h.SymbolEnd - h.symbolOffset(0)
 	}
-	size := sectionsFixed + symbolBytes + h.TableEnd - (h.PostingsEnd + 8) + int64(h.SymbolCount)*4
-	return size <= c.remaining && size <= int64(int(^uint(0)>>1))
+	postings = h.TableEnd - (h.PostingsEnd + 8)
+	size = sectionsFixed + symbols + postings + int64(h.SymbolCount)*4
+	return
 }
 
-func (c *sectionsCache) open(ctx context.Context, idx *sparseIndex) *indexSections {
-	s, err := c.load(ctx, idx.object, idx.mappedHeader)
-	if err != nil {
-		// Treat bad or over-budget local files as a miss. Never modify a
-		// mapped file in place, including when rebuilding after corruption.
-		_ = os.Remove(c.name(idx.object))
-		return nil
-	}
-	return s
-}
-
-func (c *sectionsCache) load(ctx context.Context, o *remoteObject, h *mappedHeader) (*indexSections, error) {
-	name := c.name(o)
+func openIndexSections(ctx context.Context, name string, o *remoteObject, h *mappedHeader) (*indexSections, error) {
 	info, err := os.Lstat(name)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() < sectionsFixed || info.Size() > c.remaining ||
+	if !info.Mode().IsRegular() || info.Size() < sectionsFixed ||
 		info.Size() > int64(int(^uint(0)>>1)) {
 		return nil, errSparseHeader
 	}
@@ -118,7 +98,6 @@ func (c *sectionsCache) load(ctx context.Context, o *remoteObject, h *mappedHead
 	}
 	post := sectionsFixed + symBytes
 	offsets := post + postBytes
-	c.remaining -= info.Size()
 	return &indexSections{file, data[sectionsFixed:post], data[post:offsets], data[offsets:]}, nil
 }
 
@@ -143,73 +122,151 @@ func sectionsCRC(ctx context.Context, f *os.File, size int64, layout []byte, o *
 	return crc.Sum32(), nil
 }
 
-// sectionWriter captures the same source records the sparse builder checks.
-// A cache write failure is local to this optional copy.
-type sectionWriter struct {
-	file              *os.File
-	dir               string
-	symbols, postings *io.OffsetWriter
-	offsets           *bufio.Writer
-	err               error
-	symBase, size     int64
-	header            [sectionsFixed]byte
-	word              [4]byte
-}
-
-func (c *sectionsCache) writer(symbols, postings *indexCursor, count uint32) *sectionWriter {
-	symBytes := symbols.end - symbols.pos
-	postBytes := postings.end - postings.pos
-	size := sectionsFixed + symBytes + postBytes + int64(count)*4
-	if size > c.remaining || size > int64(int(^uint(0)>>1)) {
-		return nil
-	}
-	f, err := os.CreateTemp(c.dir, ".header-tmp-")
+// buildIndexSections copies the two TOC-bounded payloads. Complete files use
+// the same ETag-bound layout as the original index-sections cache.
+func buildIndexSections(ctx context.Context, name string, o *remoteObject, h *mappedHeader) error {
+	toc, err := readIndexTOC(ctx, o)
 	if err != nil {
-		return nil
+		return err
 	}
-	w := &sectionWriter{
-		file: f, dir: c.dir, symBase: symbols.pos, size: size,
-		symbols: io.NewOffsetWriter(f, sectionsFixed), postings: io.NewOffsetWriter(f, sectionsFixed+symBytes),
-		offsets: bufio.NewWriterSize(io.NewOffsetWriter(f, sectionsFixed+symBytes+postBytes), 128<<10),
+	if toc.Series != uint64(h.SeriesStart) || toc.LabelIndices != uint64(h.SeriesEnd) ||
+		toc.Postings != uint64(h.PostingsStart) || toc.PostingsTable != uint64(h.PostingsEnd) {
+		return errSparseHeader
 	}
-	copy(w.header[:], sectionsMagic)
-	binary.LittleEndian.PutUint64(w.header[8:], uint64(symBytes))
-	binary.LittleEndian.PutUint64(w.header[16:], uint64(postBytes))
-	binary.LittleEndian.PutUint64(w.header[24:], uint64(count))
-	symbols.persist = func(b []byte) { w.write(w.symbols, b) }
-	postings.persist = func(b []byte) { w.write(w.postings, b) }
-	return w
-}
-
-func (w *sectionWriter) write(dst io.Writer, b []byte) {
-	if w.err == nil {
-		_, w.err = dst.Write(b)
-	}
-}
-
-func (w *sectionWriter) symbol(pos int64) {
-	if w.err == nil {
-		binary.LittleEndian.PutUint32(w.word[:], uint32(pos-w.symBase))
-		_, w.err = w.offsets.Write(w.word[:])
-	}
-}
-
-func (w *sectionWriter) discard() {
-	_ = w.file.Close()
-	_ = os.Remove(w.file.Name())
-}
-
-func (w *sectionWriter) publish(ctx context.Context, o *remoteObject) {
-	if w.err != nil || w.offsets.Flush() != nil {
-		return
-	}
-	crc, err := sectionsCRC(ctx, w.file, w.size, w.header[:32], o)
+	symbols, count, err := indexSection(ctx, o, int64(toc.Symbols), int64(toc.Series))
 	if err != nil {
-		return
+		return err
 	}
-	binary.LittleEndian.PutUint32(w.header[32:], crc)
-	if _, err := w.file.WriteAt(w.header[:], 0); err != nil || w.file.Close() != nil {
-		return
+	postings, postCount, err := indexSection(ctx, o, int64(toc.PostingsTable), o.size-indexTOCSize)
+	if err != nil {
+		return err
 	}
-	_ = os.Rename(w.file.Name(), filepath.Join(w.dir, cacheName(o.id)+sectionsExt))
+	symBytes, postBytes, size := sectionSize(h)
+	if count != h.SymbolCount || symbols.pos != symbols.end-symBytes || symbols.end != h.SymbolEnd ||
+		postings.pos != postings.end-postBytes || postings.end != h.TableEnd {
+		return errSparseHeader
+	}
+	f, err := os.CreateTemp(filepath.Dir(name), ".sections-tmp-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if err := f.Truncate(size); err != nil {
+		return err
+	}
+	postStart := int64(sectionsFixed) + symBytes
+	g, download := errgroup.WithContext(ctx)
+	// Two builds share the tenant's GET semaphore, leaving room for queries.
+	g.SetLimit(3)
+	for _, section := range []struct {
+		start, end, dst int64
+	}{
+		{symbols.pos, symbols.end, sectionsFixed},
+		{postings.pos, postings.end, postStart},
+	} {
+		for start := section.start; start < section.end && download.Err() == nil; start += sectionReadBytes {
+			length := min(sectionReadBytes, section.end-start)
+			off := section.dst + start - section.start
+			g.Go(func() error {
+				data, err := o.getRange(download, start, length, sectionReadBytes)
+				if err != nil {
+					return err
+				}
+				_, err = f.WriteAt(data, off)
+				return err
+			})
+		}
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := finishIndexSections(ctx, f, o, h, symbols, postings, postCount); err != nil {
+		return err
+	}
+	var header [sectionsFixed]byte
+	copy(header[:], sectionsMagic)
+	binary.LittleEndian.PutUint64(header[8:], uint64(symBytes))
+	binary.LittleEndian.PutUint64(header[16:], uint64(postBytes))
+	binary.LittleEndian.PutUint64(header[24:], uint64(count))
+	crc, err := sectionsCRC(ctx, f, size, header[:32], o)
+	if err != nil {
+		return err
+	}
+	binary.LittleEndian.PutUint32(header[32:], crc)
+	if _, err := f.WriteAt(header[:], 0); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), name)
+}
+
+const sectionReadBytes = 16 << 20
+
+func finishIndexSections(ctx context.Context, f *os.File, o *remoteObject, h *mappedHeader, symbols, postings *indexCursor, postCount uint32) error {
+	file, err := fileutil.OpenMmapFile(f.Name())
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	symBytes, postBytes, _ := sectionSize(h)
+	postStart := sectionsFixed + symBytes
+	offsetStart := postStart + postBytes
+	data := file.Bytes()
+	symbolData, postingData := data[sectionsFixed:postStart], data[postStart:offsetStart]
+	if err := verifySectionBytes(ctx, o, symbols.end, h.SymbolCount, symbolData); err != nil {
+		return err
+	}
+	if err := verifySectionBytes(ctx, o, postings.end, postCount, postingData); err != nil {
+		return err
+	}
+	c := indexCursor{ctx: ctx, object: o, pos: symbols.pos, end: symbols.end, buf: symbolData}
+	offsets := bufio.NewWriterSize(io.NewOffsetWriter(f, offsetStart), 128<<10)
+	var word [4]byte
+	for ref := uint32(0); ref < h.SymbolCount; ref++ {
+		if ref%symbolStride == 0 && c.pos != h.symbolOffset(ref/symbolStride) {
+			return errSparseHeader
+		}
+		if ref%4096 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		binary.LittleEndian.PutUint32(word[:], uint32(c.pos-symbols.pos))
+		if _, err := offsets.Write(word[:]); err != nil {
+			return err
+		}
+		if _, err := c.str(); err != nil {
+			return err
+		}
+	}
+	if c.pos != c.end {
+		return errSparseHeader
+	}
+	return offsets.Flush()
+}
+
+func verifySectionBytes(ctx context.Context, o *remoteObject, end int64, count uint32, data []byte) error {
+	want, err := o.get(ctx, end, 4)
+	if err != nil {
+		return err
+	}
+	var word [4]byte
+	binary.BigEndian.PutUint32(word[:], count)
+	crc := crc32.Checksum(word[:], crcTable)
+	for len(data) != 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := min(len(data), sectionReadBytes)
+		crc = crc32.Update(crc, crcTable, data[:n])
+		data = data[n:]
+	}
+	if binary.BigEndian.Uint32(want) != crc {
+		return errors.New("index section checksum mismatch")
+	}
+	return nil
 }

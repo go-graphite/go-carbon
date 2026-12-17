@@ -3,6 +3,7 @@ package mimirblocks
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -72,8 +73,10 @@ func TestIndexSectionsCache(t *testing.T) {
 		}
 		b := blocks[0]
 		t.Cleanup(func() { _ = b.Close() })
-		if (b.index.(*sparseIndex).sections != nil) != sidecar {
-			t.Fatalf("index sections present = %t, want %t", !sidecar, sidecar)
+		idx := b.index.(*sparseIndex)
+		waitSections(t, idx)
+		if present := idx.sections.Load() != nil; present != sidecar {
+			t.Fatalf("index sections present = %t, want %t", present, sidecar)
 		}
 		return b
 	}
@@ -213,4 +216,112 @@ func TestIndexSectionsCache(t *testing.T) {
 	if _, err := os.Stat(sidecars[0]); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale sidecar still present: %v", err)
 	}
+}
+
+func waitSections(t *testing.T, idx *sparseIndex) {
+	t.Helper()
+	if idx.sectionsDone == nil {
+		return
+	}
+	select {
+	case <-idx.sectionsDone:
+	case <-time.After(time.Second):
+		t.Fatal("index sections did not finish")
+	}
+}
+
+func TestIndexSectionsCancelAndPartialFetch(t *testing.T) {
+	root := t.TempDir()
+	s3TestBlock(t, filepath.Join(root, "examples", "archive"), "sample")
+	endpoint := s3fixture.Open(t, root)
+	cfg := S3Config{
+		Client: endpoint.Client, Bucket: "examples", Prefix: "archive", CacheDir: t.TempDir(),
+		HeaderCacheBytes: 64 << 10, PageCacheBytes: pageBytes,
+	}
+	ctx := t.Context()
+	// Seed the sparse header so only optional work needs the index magic.
+	blocks, err := OpenS3Blocks(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closeBlocks(blocks); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.IndexSectionsCacheBytes = 1 << 20
+	client := cfg.Client.HTTPClient
+	for _, partial := range []bool{false, true} {
+		name := "cancel"
+		if partial {
+			name = "partial"
+		}
+		t.Run(name, func(t *testing.T) {
+			started := make(chan struct{})
+			stopped := make(chan struct{})
+			cfg.Client.HTTPClient = pageHTTPClient(func(r *http.Request) (*http.Response, error) {
+				// Intercept the optional fetch of the section CRC so a partial
+				// file exists and the sparse fallback can still serve queries.
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/index") &&
+					isSectionChecksum(r.Header.Get("Range")) {
+					select {
+					case <-started:
+						return &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+					default:
+						close(started)
+					}
+					defer close(stopped)
+					if partial {
+						resp, err := client.Do(r)
+						if err != nil {
+							return nil, err
+						}
+						resp.Body.Close()
+						resp.Body = io.NopCloser(strings.NewReader(""))
+						return resp, nil
+					}
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				}
+				return client.Do(r)
+			})
+			blocks, err := OpenS3Blocks(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = closeBlocks(blocks) })
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("optional fetch never started")
+			}
+			b := blocks[0]
+			idx := b.index.(*sparseIndex)
+			if partial {
+				waitSections(t, idx)
+			}
+			names, err := b.Labels(ctx, "__name__")
+			if err != nil || !slices.Equal(names, []string{"sample"}) || idx.sections.Load() != nil {
+				t.Fatalf("sparse answer = %v, %v", names, err)
+			}
+			if err := b.Close(); err != nil {
+				t.Fatal(err)
+			}
+			<-stopped
+			cache := idx.object.pages.sections
+			if cache.remaining != cfg.IndexSectionsCacheBytes || len(cache.files) != 0 {
+				t.Fatalf("failed fetch retained a reservation: %d bytes free, %d files", cache.remaining, len(cache.files))
+			}
+			for _, pattern := range []string{"*" + sectionsExt, ".sections-tmp-*"} {
+				if paths, err := filepath.Glob(filepath.Join(cache.dir, pattern)); err != nil || len(paths) != 0 {
+					t.Fatalf("incomplete cache files = %v, %v", paths, err)
+				}
+			}
+		})
+	}
+}
+
+func isSectionChecksum(header string) bool {
+	var first, last int64
+	_, err := fmt.Sscanf(header, "bytes=%d-%d", &first, &last)
+	return err == nil && last-first == 3
 }

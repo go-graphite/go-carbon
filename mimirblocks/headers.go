@@ -30,7 +30,7 @@ func (c *headerCache) prune(keep map[string]bool) error {
 		name := entry.Name()
 		// The directory is dedicated to headers. Preserve the lock and
 		// ignore entries that are outside our format.
-		if !keep[name] && (strings.HasSuffix(name, ".header") || strings.HasSuffix(name, sectionsExt) || strings.HasPrefix(name, ".header-tmp-")) {
+		if !keep[name] && (strings.HasSuffix(name, ".header") || strings.HasPrefix(name, ".header-tmp-")) {
 			if err := os.Remove(filepath.Join(c.dir, name)); err != nil {
 				return err
 			}
@@ -39,17 +39,15 @@ func (c *headerCache) prune(keep map[string]bool) error {
 	return nil
 }
 
-func (c *headerCache) build(ctx context.Context, object *remoteObject, id [sha256.Size]byte, sections *sectionsCache, mimirSize int64) (*mappedHeader, error) {
+func (c *headerCache) build(ctx context.Context, object *remoteObject, id [sha256.Size]byte, mimirSize int64) (*mappedHeader, error) {
 	name := filepath.Join(c.dir, cacheName(id))
 	var built *sparseHeader
-	// A cold dense cache needs the actual section records. The existing
-	// scan produces both files in that case.
-	if !c.disableMimirSparse && sections == nil && mimirSize > 0 {
+	if !c.disableMimirSparse && mimirSize > 0 {
 		built = tryMimirSparseHeader(ctx, object, mimirSize, c.remaining)
 	}
 	if built == nil {
 		var err error
-		built, err = buildSparseHeader(ctx, object, c.remaining, sections)
+		built, err = buildSparseHeader(ctx, object, c.remaining)
 		if err != nil {
 			return nil, err
 		}

@@ -56,6 +56,7 @@ type pageCache struct {
 	limit       int64
 	gets        chan struct{}
 	disk        *diskPages
+	sections    *sectionsCache
 	symbols     *symbolCache
 	inflight    map[pageKey]*pageFlight
 	verified    map[postingsSpan]struct{}
@@ -73,7 +74,11 @@ func newPageCache(limit int64) *pageCache {
 }
 
 func (o *remoteObject) get(ctx context.Context, offset, length int64) ([]byte, error) {
-	if offset < 0 || offset > o.size || length <= 0 || length > o.size-offset || length > scanBytes {
+	return o.getRange(ctx, offset, length, scanBytes)
+}
+
+func (o *remoteObject) getRange(ctx context.Context, offset, length, limit int64) ([]byte, error) {
+	if offset < 0 || offset > o.size || length <= 0 || length > o.size-offset || length > limit {
 		return nil, fmt.Errorf("%s: invalid range %d+%d", o.key, offset, length)
 	}
 	select {

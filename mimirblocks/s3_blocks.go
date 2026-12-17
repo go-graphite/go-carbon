@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/s3store"
+	"github.com/lomik/zapwriter"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/fileutil"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
+	"go.uber.org/zap"
 )
 
 type S3Config struct {
@@ -96,13 +98,20 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 	}
 	defer lock.Release()
 
-	var sections *sectionsCache
-	if cfg.IndexSectionsCacheBytes > 0 {
-		sections = &sectionsCache{dir: cache.dir, remaining: cfg.IndexSectionsCacheBytes}
-	}
 	pages := shared
 	if pages == nil {
 		pages = newPageCache(cfg.PageCacheBytes)
+	}
+	if pages.sections == nil && cfg.IndexSectionsCacheBytes > 0 {
+		sections, err := openSectionsCache(cache.dir, cfg.IndexSectionsCacheBytes)
+		if err != nil {
+			zapwriter.Logger("mimirblocks").Warn("Cannot open local index sections cache", zap.Error(err))
+		} else {
+			pages.sections = sections
+			if shared == nil {
+				defer sections.release()
+			}
+		}
 	}
 	ids := make([][sha256.Size]byte, len(files))
 	indexes := make([]*remoteObject, len(files))
@@ -111,10 +120,6 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 		idx := block.index.(*sparseIndex)
 		keep[cacheName(idx.object.id)] = true
 		cache.remaining -= int64(len(idx.mappedHeader.file.Bytes()))
-		if sections != nil && idx.sections != nil {
-			keep[filepath.Base(sections.name(idx.object))] = true
-			sections.remaining -= int64(len(idx.sections.file.Bytes()))
-		}
 	}
 	active := 0
 	for i, meta := range files {
@@ -128,9 +133,6 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 		active++
 		ids[i] = indexes[i].id
 		keep[cacheName(ids[i])] = true
-		if sections != nil {
-			keep[filepath.Base(sections.name(indexes[i]))] = true
-		}
 	}
 	if err := cache.prune(keep); err != nil {
 		return nil, err
@@ -164,11 +166,7 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 		h, err := cache.load(name, indexes[i].size, ids[i])
 		switch {
 		case err == nil:
-			idx := &sparseIndex{object: indexes[i], mappedHeader: h}
-			if sections != nil {
-				idx.sections = sections.open(ctx, idx)
-			}
-			b.index = idx
+			b.index = &sparseIndex{object: indexes[i], mappedHeader: h}
 		case errors.Is(err, errSparseHeader):
 			if err := os.Remove(name); err != nil {
 				return nil, err
@@ -183,7 +181,7 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 		if b == nil {
 			continue
 		}
-		err := finishS3Block(ctx, b, meta, indexes[i], &cache, sections, cfg.HeaderCacheBytes, discovery != nil)
+		err := finishS3Block(ctx, b, meta, indexes[i], &cache)
 		if err == nil {
 			continue
 		}
@@ -193,18 +191,12 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 		}
 		if idx, ok := b.index.(*sparseIndex); ok {
 			cache.remaining += int64(len(idx.mappedHeader.file.Bytes()))
-			if idx.sections != nil {
-				sections.remaining += int64(len(idx.sections.file.Bytes()))
-			}
 		}
 		if err := b.Close(); err != nil {
 			return nil, err
 		}
 		opened[i] = nil
 		delete(keep, cacheName(ids[i]))
-		if sections != nil {
-			delete(keep, filepath.Base(sections.name(indexes[i])))
-		}
 		pruneMissing = true
 	}
 	if pruneMissing {
@@ -215,34 +207,28 @@ func openS3Files(ctx context.Context, bucket *S3Bucket, cfg S3Config, files []bl
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if sections := pages.sections; sections != nil {
+		active := make(map[string]bool, len(keep))
+		for key := range keep {
+			active[key+sectionsExt] = true
+		}
+		sections.setActive(active)
+		for _, b := range opened {
+			if b != nil {
+				b.index.(*sparseIndex).startSections(sections, cfg.StartupTimeout)
+			}
+		}
+	}
 	return opened, nil
 }
 
-func finishS3Block(ctx context.Context, b *Block, meta blockFiles, object *remoteObject, cache *headerCache, sections *sectionsCache, headerBudget int64, live bool) error {
+func finishS3Block(ctx context.Context, b *Block, meta blockFiles, object *remoteObject, cache *headerCache) error {
 	if b.index == nil {
-		h, err := cache.build(ctx, object, object.id, sections, meta.mimirSparseSize)
+		h, err := cache.build(ctx, object, object.id, meta.mimirSparseSize)
 		if err != nil {
 			return err
 		}
-		idx := &sparseIndex{object: object, mappedHeader: h}
-		if sections != nil {
-			idx.sections = sections.open(ctx, idx)
-		}
-		b.index = idx
-	} else if sections != nil {
-		idx := b.index.(*sparseIndex)
-		if idx.sections == nil && sections.fits(idx.mappedHeader) {
-			// A sparse header already verified for this ETag remains
-			// usable if the optional rebuild cannot complete.
-			if _, err := buildSparseHeader(ctx, object, headerBudget, sections); err == nil {
-				idx.sections = sections.open(ctx, idx)
-			} else if live {
-				var missing *missingBlockObject
-				if errors.As(err, &missing) {
-					return err
-				}
-			}
-		}
+		b.index = &sparseIndex{object: object, mappedHeader: h}
 	}
 	for _, name := range meta.segments {
 		obj, err := openRemoteObject(ctx, object.bucket, path.Join(meta.id, "chunks", name), object.pages)
