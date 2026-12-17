@@ -17,18 +17,22 @@ import (
 )
 
 type selectPlan struct {
-	tenant       string
-	window       sourceWindow
-	windows      *publicprom.ReadWindows
-	matchers     []*labels.Matcher
-	labelsOnly   bool
-	sourceChunks bool
-	fastRows     bool
-	postingsID   [sha256.Size]byte
-	s3Reads      s3QueryBudget
-	rowBatch     []selectSourceRow // Already matched, window-checked rows for a local scan lane.
-	visitSamples func(labels.Labels, []sample) bool
-	visitFloats  func(labels.Labels, []points.Point)
+	tenant          string
+	window          sourceWindow
+	windows         *publicprom.ReadWindows
+	matchers        []*labels.Matcher
+	labelsOnly      bool
+	sourceChunks    bool
+	fastRows        bool
+	postingsID      [sha256.Size]byte
+	s3Reads         s3QueryBudget
+	rowBatch        []selectSourceRow // Already matched, window-checked rows for a local scan lane.
+	activeSeals     *activeSealSelection
+	activeRows      []activeSelectRow
+	gatherActive    bool
+	activeDropEmpty bool
+	visitSamples    func(labels.Labels, []sample) bool
+	visitFloats     func(labels.Labels, []points.Point)
 
 	frameAdmission *frameAdmission
 }

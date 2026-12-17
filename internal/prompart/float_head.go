@@ -22,6 +22,11 @@ const floatPartChunkRows = 128
 func NewFloatReader(options ReaderOptions) *Reader {
 	reader := newReader(options)
 	reader.floatOwner = true
+	// Reserve part of the existing postings budget for cross-seal selectors.
+	if budget := min(options.PostingsCacheBytes/4, 8<<20); budget > cacheEntryOverhead {
+		reader.activePostings.budget = budget
+		reader.caches.postings.budget -= budget
+	}
 	if options.CacheShards >= 2 && reader.caches != nil {
 		reader.caches.shardLocal(options.CacheShards)
 	}

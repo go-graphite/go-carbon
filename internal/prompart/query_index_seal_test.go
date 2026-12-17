@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -99,7 +101,8 @@ func TestSizedSealQueryIndex(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			want := referenceSealIndex(tc.keys)
 			got := buildSealTestIndex(t.Context(), tc.keys)
-			if !reflect.DeepEqual(*got, want) {
+			if !slices.Equal(got.offsets, want.offsets) || !slices.Equal(got.pairs, want.pairs) ||
+				!slices.Equal(got.symbols, want.symbols) || !maps.EqualFunc(got.metrics, want.metrics, slices.Equal) {
 				t.Fatal("index offsets, pairs, symbols or postings differ from the reference")
 			}
 			if cap(got.offsets) != len(got.offsets) || cap(got.pairs) != len(got.pairs) ||

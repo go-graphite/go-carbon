@@ -168,6 +168,7 @@ func (r *Reader) InstallFloatArchive(archive FloatSeal, count int) error {
 	r.blocks = slices.Replace(r.blocks, start, end, archive.blocks...)
 	r.floatArchived += len(archive.blocks)
 	r.floatSealed += len(archive.blocks) - count
+	r.activeRetireVersion++
 	r.mu.Unlock()
 
 	var err error
