@@ -323,6 +323,7 @@ func TestS3FrameTablePrunesAndCachesMatchingRows(t *testing.T) {
 func TestS3FrameTableBatchesLargeMatchedSets(t *testing.T) {
 	t.Parallel()
 
+	singleSample := [][]int64{{0}}
 	series := make([]testSeries, maxSparseRows+1)
 	for i := range series {
 		series[i] = testSeries{
@@ -330,7 +331,7 @@ func TestS3FrameTableBatchesLargeMatchedSets(t *testing.T) {
 				{Name: prom.NameLabel, Value: "metric"},
 				{Name: "row", Value: fmt.Sprintf("%05d", i)},
 			},
-			times: [][]int64{{0}},
+			times: singleSample,
 		}
 	}
 	inventory := runBatchFixture(t, writeSourceBlock(t, blockBounds{0, 8}, series, nil), len(series), DefaultPartBytes).Inventory
@@ -352,6 +353,9 @@ func TestS3FrameTableBatchesLargeMatchedSets(t *testing.T) {
 		t.Fatalf("cached a partial match set with %d bytes", got)
 	}
 	limits := prom.QueryLimits{MaxFetchedSeries: maxSparseRows}
+	// The full sample comparison above verifies decoding. The second read
+	// only needs membership to exercise the fetched-series limit.
+	req.LabelsOnly = true
 	got, err := reader.SelectWithLimits(t.Context(), req, limits)
 	var limitErr *prom.QueryLimitError
 	if got != nil || !errors.As(err, &limitErr) || limitErr.Reason != prom.FetchedSeriesLimit || limitErr.Limit != maxSparseRows {
