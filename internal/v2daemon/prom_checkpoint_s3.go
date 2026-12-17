@@ -56,7 +56,8 @@ func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target u
 	}
 	var codec prompart.IntakeCheckpointCodec
 	defer codec.Close()
-	seals, err := promRecoveryFiles(p.parts, "seal", true)
+	// The seal worker may be staging the next seal in the same directory.
+	seals, err := promCommittedFiles(p.parts, "seal", true)
 	if err != nil {
 		return err
 	}

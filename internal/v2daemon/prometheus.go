@@ -409,7 +409,12 @@ func syncPrometheusDir(path string) error {
 
 func promSequence(prefix string, n uint64) string { return fmt.Sprintf("%s-%020d", prefix, n) }
 
-func promSequenceEntries(dir, prefix string, isDir bool, visit func(string, uint64) error) error {
+// promSequenceEntries visits committed journal, seal or archive entries in
+// sequence order. Recovery runs before any writer starts, so it removes the
+// staging leftovers of an earlier process and syncs the directory. A running
+// owner lists without recovering: its seal, journal and archive workers still
+// own their staging entries.
+func promSequenceEntries(dir, prefix string, isDir, recovering bool, visit func(string, uint64) error) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -424,6 +429,9 @@ func promSequenceEntries(dir, prefix string, isDir bool, visit func(string, uint
 		}
 		path := filepath.Join(dir, entry.Name())
 		if temporary {
+			if !recovering {
+				continue
+			}
 			if err := os.RemoveAll(path); err != nil {
 				return err
 			}
@@ -432,6 +440,9 @@ func promSequenceEntries(dir, prefix string, isDir bool, visit func(string, uint
 		if err := visit(path, sequence); err != nil {
 			return fmt.Errorf("recover Prometheus %s: %w", name, err)
 		}
+	}
+	if !recovering {
+		return nil
 	}
 	return syncPrometheusDir(dir)
 }
