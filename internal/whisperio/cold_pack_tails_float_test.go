@@ -30,6 +30,9 @@ func TestColdPackTailsFloatLifecycle(t *testing.T) {
 				opts := coldOptions(codec).WithFS(vfs.NewMem())
 				opts.TimeBuckets, opts.RelayoutMinFreeBytes = false, 1
 				opts.Now = func() time.Time { return now }
+				// These cases test packing and rollback, so scheduler pauses
+				// must not spend the real publication validation budget.
+				opts.ColdPackPublicationNow = opts.Now
 				path := t.TempDir()
 				db := tailOpen(t, path, opts)
 				defer func() { _ = db.Close() }()

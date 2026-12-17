@@ -403,9 +403,12 @@ func TestNativeRollupCrash(t *testing.T) {
 		{"checkpoint-committed", rollupCheckpointCommitted},
 	} {
 		t.Run(point.name, func(t *testing.T) {
-			t.Parallel()
+			// Save before pausing for parallel execution. A child in
+			// fork/exec can inherit a sibling's open lock even though
+			// Save has closed it by the time the sibling starts.
 			root := filepath.Join(t.TempDir(), "recover")
 			check(t, prefix.Save(t.Context(), root))
+			t.Parallel()
 			exe, err := os.Executable()
 			check(t, err)
 			cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestNativeRollupCrash$")

@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"syscall"
@@ -23,38 +25,107 @@ import (
 // This fixture also runs unmodified against the pre-change master binary.
 // It hashes every stored byte after every correction, including all archives.
 func TestLateReplayMasterDifferential(t *testing.T) {
-	t.Parallel()
+	methods := [...]store.AggregationMethod{store.Average, store.Sum, store.Min, store.Max, store.Last, store.First}
+	xffs := [...]float32{0, .5, 1}
+	var corrections [len(methods)][len(xffs)][]mapContinuationIO
+	var contention []store.RelayoutKV
+	t.Run("cases", func(t *testing.T) {
+		for i, method := range methods {
+			for j, xff := range xffs {
+				t.Run(fmt.Sprintf("%d/%g", method, xff), func(t *testing.T) {
+					t.Parallel()
+					corrections[i][j] = lateReplayCorrections(t, method, xff)
+				})
+			}
+		}
+		t.Run("same-metric", func(t *testing.T) {
+			t.Parallel()
+			contention = lateReplaySameMetric(t)
+		})
+	})
+	if t.Failed() || contention == nil {
+		return
+	}
+	// Preserve the original oracle's byte order after the cases join.
 	h := sha256.New()
-	for _, method := range []store.AggregationMethod{store.Average, store.Sum, store.Min, store.Max, store.Last, store.First} {
-		for _, xff := range []float32{0, .5, 1} {
-			m, kv, base := tailClassicSeed(t, method, xff)
-			codec := &ContinuationCodec{}
-			bits := []uint64{0, 1 << 63, 1, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000012, 0x7ff0000000000001, 0x3ff0000000000001}
-			for round := range 12 {
-				var input []store.Point
-				for j := 0; j < 564; j++ {
-					// All points are late, out of order, with repeated corrections to one slot.
-					ts := base - int64(1+(j*73+round*17)%10000)*60
-					input = append(input, store.Point{Timestamp: ts, Value: math.Float64frombits(bits[(j+round)%len(bits)])})
-				}
-				input = append(input, input[0], store.Point{Timestamp: input[0].Timestamp, Value: float64(round) + .125})
-				if err := codec.Update(t.Context(), kv, m, input, -1, func() time.Time { return time.Unix(base+1, 0) }, nil); err != nil {
-					t.Fatal(err)
-				}
-				keys := make([]string, 0, len(kv))
-				for key := range kv {
-					keys = append(keys, key)
-				}
-				sort.Strings(keys)
-				for _, key := range keys {
-					binary.Write(h, binary.BigEndian, uint64(len(key)))
+	var size [8]byte
+	for _, method := range corrections {
+		for _, rounds := range method {
+			if rounds == nil {
+				return // A subtest selector ran only part of the oracle.
+			}
+			for _, kv := range rounds {
+				for _, key := range slices.Sorted(maps.Keys(kv)) {
+					binary.BigEndian.PutUint64(size[:], uint64(len(key)))
+					h.Write(size[:])
 					h.Write([]byte(key))
-					binary.Write(h, binary.BigEndian, uint64(len(kv[key])))
+					binary.BigEndian.PutUint64(size[:], uint64(len(kv[key])))
+					h.Write(size[:])
 					h.Write(kv[key])
 				}
 			}
 		}
 	}
+	for _, item := range contention {
+		h.Write(item.Key)
+		h.Write(item.Value)
+	}
+	result := fmt.Sprintf("%x\n", h.Sum(nil))
+	t.Logf("persisted-byte digest %s", result)
+	// Captured against pre-change master on darwin/arm64. Floating-point NaN
+	// payload selection is architecture dependent; other platforms can supply
+	// a locally captured master oracle with GO_CARBON_LATE_ORACLE below.
+	const masterDigest = "180b88468aea43e4acaafb7986539cfbe4c59968fc013b895a6b1748b4207517\n"
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && result != masterDigest {
+		t.Fatalf("stored bytes differ from master: want %s, got %s", masterDigest, result)
+	}
+	if path := os.Getenv("GO_CARBON_LATE_ORACLE"); path != "" {
+		if os.Getenv("GO_CARBON_WRITE_ORACLE") == "1" {
+			if err := os.WriteFile(path, []byte(result), 0600); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			want, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(want, []byte(result)) {
+				t.Fatalf("master digest %s changed to %s", want, result)
+			}
+		}
+	}
+}
+
+func lateReplayCorrections(t *testing.T, method store.AggregationMethod, xff float32) []mapContinuationIO {
+	t.Helper()
+	m, seed, base := tailClassicSeed(t, method, xff)
+	kv := &indexedIntegrityIO{countingIO: &countingIO{mapContinuationIO: seed}}
+	codec := &ContinuationCodec{}
+	clock := func() time.Time { return time.Unix(base+1, 0) }
+	bits := []uint64{0, 1 << 63, 1, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000012, 0x7ff0000000000001, 0x3ff0000000000001}
+	const rounds, count = 12, 564
+	states := make([]mapContinuationIO, 0, rounds)
+	input := make([]store.Point, count+2)
+	for round := range rounds {
+		for j := range count {
+			// Late, out-of-order points and repeated corrections to one slot.
+			ts := base - int64(1+(j*73+round*17)%10000)*60
+			input[j] = store.Point{Timestamp: ts, Value: math.Float64frombits(bits[(j+round)%len(bits)])}
+		}
+		input[count] = input[0]
+		input[count+1] = store.Point{Timestamp: input[0].Timestamp, Value: float64(round) + .125}
+		if err := codec.Update(t.Context(), kv, m, input, -1, clock, nil); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		// Set replaces the value with a fresh copy. A shallow snapshot keeps
+		// every round's exact bytes without copying unchanged values.
+		states = append(states, maps.Clone(seed))
+	}
+	return states
+}
+
+func lateReplaySameMetric(t *testing.T) []store.RelayoutKV {
+	t.Helper()
 	// Identical correction batches make the expected serial result independent
 	// of scheduling, while 192 writers contend on this same classic metric.
 	m, seed, base := tailClassicSeed(t, store.Average, .5)
@@ -91,34 +162,7 @@ func TestLateReplayMasterDifferential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, item := range out[0].Keys {
-		h.Write(item.Key)
-		h.Write(item.Value)
-	}
-	result := fmt.Sprintf("%x\n", h.Sum(nil))
-	t.Logf("persisted-byte digest %s", result)
-	// Captured against pre-change master on darwin/arm64. Floating-point NaN
-	// payload selection is architecture dependent; other platforms can supply
-	// a locally captured master oracle with GO_CARBON_LATE_ORACLE below.
-	const masterDigest = "180b88468aea43e4acaafb7986539cfbe4c59968fc013b895a6b1748b4207517\n"
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && result != masterDigest {
-		t.Fatalf("stored bytes differ from master: want %s, got %s", masterDigest, result)
-	}
-	if path := os.Getenv("GO_CARBON_LATE_ORACLE"); path != "" {
-		if os.Getenv("GO_CARBON_WRITE_ORACLE") == "1" {
-			if err := os.WriteFile(path, []byte(result), 0600); err != nil {
-				t.Fatal(err)
-			}
-		} else {
-			want, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(want, []byte(result)) {
-				t.Fatalf("master digest %s changed to %s", want, result)
-			}
-		}
-	}
+	return out[0].Keys
 }
 
 // Each worker owns eight distinct metrics; all writes merge into populated
