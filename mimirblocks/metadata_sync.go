@@ -215,6 +215,7 @@ func indexedSegments(ctx context.Context, bucket Bucket, files *blockFiles, disc
 	if *meta.MinTime != files.min || *meta.MaxTime != files.max {
 		return fmt.Errorf("block %s: bucket index and meta.json time ranges differ", files.id)
 	}
+	files.mimirSparseSize = listedMimirSparseSize(raw)
 	if files.segmentCount > 0 {
 		files.segments = make([]string, files.segmentCount)
 		for i := range files.segments {
@@ -256,11 +257,12 @@ func indexedSegments(ctx context.Context, bucket Bucket, files *blockFiles, disc
 	return sortSegments(files)
 }
 
-// DiscoveryCounts counts logical metadata GETs and missing blocks since the
-// source opened, including attempts in failed refreshes.
+// DiscoveryCounts includes attempts in failed refreshes since the source opened.
 type DiscoveryCounts struct {
-	MetaGets      uint64
-	MissingBlocks uint64
+	MetaGets             uint64
+	MissingBlocks        uint64
+	MimirSparseHits      uint64
+	MimirSparseFallbacks uint64
 }
 
 type blockDiscovery struct {

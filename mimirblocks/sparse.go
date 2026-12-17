@@ -171,19 +171,20 @@ func (c *indexCursor) verify() error {
 	return nil
 }
 
-func buildSparseHeader(ctx context.Context, o *remoteObject, budget int64, sections *sectionsCache) (*sparseHeader, error) {
-	const magicSize, tocSize = 5, 52
-	if o.size < magicSize+tocSize {
+const indexMagicSize, indexTOCSize = 5, 52
+
+func readIndexTOC(ctx context.Context, o *remoteObject) (*index.TOC, error) {
+	if o.size < indexMagicSize+indexTOCSize {
 		return nil, errors.New("short TSDB index")
 	}
-	magic, err := o.get(ctx, 0, magicSize)
+	magic, err := o.get(ctx, 0, indexMagicSize)
 	if err != nil {
 		return nil, err
 	}
 	if binary.BigEndian.Uint32(magic) != index.MagicIndex || magic[4] != index.FormatV2 {
 		return nil, fmt.Errorf("unsupported TSDB index header %x", magic)
 	}
-	tail, err := o.get(ctx, o.size-tocSize, tocSize)
+	tail, err := o.get(ctx, o.size-indexTOCSize, indexTOCSize)
 	if err != nil {
 		return nil, err
 	}
@@ -191,20 +192,32 @@ func buildSparseHeader(ctx context.Context, o *remoteObject, budget int64, secti
 	if err != nil {
 		return nil, err
 	}
-	if toc.Symbols < magicSize || toc.Series <= toc.Symbols || toc.LabelIndices < toc.Series ||
+	if toc.Symbols < indexMagicSize || toc.Series <= toc.Symbols || toc.LabelIndices < toc.Series ||
 		toc.Postings < toc.LabelIndices || toc.PostingsTable < toc.Postings ||
-		toc.PostingsTable > uint64(o.size-tocSize) {
+		toc.PostingsTable > uint64(o.size-indexTOCSize) {
 		return nil, errors.New("invalid TSDB index TOC")
+	}
+	return toc, nil
+}
+
+func newSparseHeader(toc *index.TOC, c *indexCursor, count uint32) *sparseHeader {
+	return &sparseHeader{
+		SymbolCount: count, SymbolEnd: c.end, Postings: make(map[string][]postingAnchor),
+		SeriesStart: int64(toc.Series), SeriesEnd: int64(toc.LabelIndices),
+		PostingsStart: int64(toc.Postings), PostingsEnd: int64(toc.PostingsTable),
+	}
+}
+
+func buildSparseHeader(ctx context.Context, o *remoteObject, budget int64, sections *sectionsCache) (*sparseHeader, error) {
+	toc, err := readIndexTOC(ctx, o)
+	if err != nil {
+		return nil, err
 	}
 	c, count, err := indexSection(ctx, o, int64(toc.Symbols), int64(toc.Series))
 	if err != nil {
 		return nil, err
 	}
-	h := &sparseHeader{
-		SymbolCount: count, SymbolEnd: c.end, Postings: make(map[string][]postingAnchor),
-		SeriesStart: int64(toc.Series), SeriesEnd: int64(toc.LabelIndices),
-		PostingsStart: int64(toc.Postings), PostingsEnd: int64(toc.PostingsTable),
-	}
+	h := newSparseHeader(toc, c, count)
 	restarts := (int64(count) + symbolStride - 1) / symbolStride
 	used := 256 + restarts*8
 	if used > budget {
@@ -215,7 +228,7 @@ func buildSparseHeader(ctx context.Context, o *remoteObject, budget int64, secti
 	var tableCount uint32
 	var sidecar *sectionWriter
 	if sections != nil {
-		table, tableCount, err = indexSection(ctx, o, int64(toc.PostingsTable), o.size-tocSize)
+		table, tableCount, err = indexSection(ctx, o, int64(toc.PostingsTable), o.size-indexTOCSize)
 		if err != nil {
 			return nil, err
 		}
@@ -240,7 +253,7 @@ func buildSparseHeader(ctx context.Context, o *remoteObject, budget int64, secti
 	}
 
 	if table == nil {
-		table, tableCount, err = indexSection(ctx, o, int64(toc.PostingsTable), o.size-tocSize)
+		table, tableCount, err = indexSection(ctx, o, int64(toc.PostingsTable), o.size-indexTOCSize)
 		if err != nil {
 			return nil, err
 		}

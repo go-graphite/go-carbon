@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/url"
 	"strings"
+	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -20,10 +21,12 @@ const maxObjectRead = 64 << 20
 
 // S3Bucket confines read-only object access to one configured prefix.
 type S3Bucket struct {
-	client    *s3.Client
-	bucket    string
-	prefix    string
-	namespace string
+	client               *s3.Client
+	bucket               string
+	prefix               string
+	namespace            string
+	mimirSparseHits      atomic.Uint64
+	mimirSparseFallbacks atomic.Uint64
 }
 
 var _ Bucket = (*S3Bucket)(nil)

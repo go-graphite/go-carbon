@@ -78,7 +78,12 @@ func OpenBlockSource(ctx context.Context, dir string, s3cfg *S3Config, cfg SyncC
 }
 
 func (s *BlockSource) DiscoveryCounts() DiscoveryCounts {
-	return DiscoveryCounts{MetaGets: s.discovery.metaGets.Load(), MissingBlocks: s.discovery.missingBlocks.Load()}
+	counts := DiscoveryCounts{MetaGets: s.discovery.metaGets.Load(), MissingBlocks: s.discovery.missingBlocks.Load()}
+	if s.s3 != nil {
+		counts.MimirSparseHits = s.s3.mimirSparseHits.Load()
+		counts.MimirSparseFallbacks = s.s3.mimirSparseFallbacks.Load()
+	}
+	return counts
 }
 
 func (s *BlockSource) Sync(ctx context.Context, previous *BlockSnapshot, now time.Time) (*BlockSnapshot, error) {

@@ -14,8 +14,9 @@ import (
 )
 
 type headerCache struct {
-	dir       string
-	remaining int64
+	dir                string
+	remaining          int64
+	disableMimirSparse bool
 }
 
 func cacheName(id [sha256.Size]byte) string { return fmt.Sprintf("%x.header", id) }
@@ -38,11 +39,20 @@ func (c *headerCache) prune(keep map[string]bool) error {
 	return nil
 }
 
-func (c *headerCache) build(ctx context.Context, object *remoteObject, id [sha256.Size]byte, sections *sectionsCache) (*mappedHeader, error) {
+func (c *headerCache) build(ctx context.Context, object *remoteObject, id [sha256.Size]byte, sections *sectionsCache, mimirSize int64) (*mappedHeader, error) {
 	name := filepath.Join(c.dir, cacheName(id))
-	built, err := buildSparseHeader(ctx, object, c.remaining, sections)
-	if err != nil {
-		return nil, err
+	var built *sparseHeader
+	// A cold dense cache needs the actual section records. The existing
+	// scan produces both files in that case.
+	if !c.disableMimirSparse && sections == nil && mimirSize > 0 {
+		built = tryMimirSparseHeader(ctx, object, mimirSize, c.remaining)
+	}
+	if built == nil {
+		var err error
+		built, err = buildSparseHeader(ctx, object, c.remaining, sections)
+		if err != nil {
+			return nil, err
+		}
 	}
 	body := built.encode()
 	if int64(len(body))+sha256.Size > c.remaining {
