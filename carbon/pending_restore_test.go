@@ -53,6 +53,7 @@ func testPendingReadsBeforePersistenceAndInput(t *testing.T, format string, adva
 		t.Fatal(err)
 	}
 	cfg := first.Config
+	cfg.Common.MaxCPU = testAppCPUs
 	cfg.Whisper.Compressed = true
 	cfg.Whisper.OutOfOrder = true
 	cfg.Tags.Enabled = false

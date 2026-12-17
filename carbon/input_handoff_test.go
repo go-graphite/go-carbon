@@ -240,6 +240,7 @@ func handoffTestConfigWithRetention(t *testing.T, root, retention string) *Confi
 	cpus := runtime.GOMAXPROCS(0)
 	t.Cleanup(func() { runtime.GOMAXPROCS(cpus) })
 	cfg := NewConfig()
+	cfg.Common.MaxCPU = testAppCPUs
 	cfg.Whisper.DataDir = root
 	cfg.Whisper.SchemasFilename = filepath.Join(root, "schemas.conf")
 	if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte("[all]\npattern = .*\nretentions = "+retention+"\n"), 0600); err != nil {
@@ -538,7 +539,7 @@ func testRestartHandsInputOver(t *testing.T) {
 				if time.Now().After(deadline) {
 					t.Fatal("initial input metrics were not created and indexed", zapwriter.TestString())
 				}
-				time.Sleep(10 * time.Millisecond)
+				time.Sleep(2 * time.Millisecond)
 			}
 			if tc.legacyOwner && tc.input {
 				// Pin one checkpoint-only metric: it must be discoverable and
@@ -704,7 +705,7 @@ func testRestartHandsInputOver(t *testing.T) {
 					if time.Now().After(deadline) {
 						t.Fatalf("client %d: %d of %d points missing, latest %v want %d", c, missing, sent+1, latest, sent)
 					}
-					time.Sleep(50 * time.Millisecond)
+					time.Sleep(5 * time.Millisecond)
 				}
 			}
 		})

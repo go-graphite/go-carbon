@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
@@ -31,6 +32,10 @@ func writeMigrationLease(t *testing.T, path string, workers int, generation uint
 func TestMigrationBudgetResizesAndExpires(t *testing.T) {
 	requireFullCarbonTest(t)
 	t.Parallel()
+	synctest.Test(t, testMigrationBudgetResizesAndExpires)
+}
+
+func testMigrationBudgetResizesAndExpires(t *testing.T) {
 	now := time.Now()
 	path := filepath.Join(t.TempDir(), "control.json")
 	b := newMigrationBudget(4)
@@ -45,10 +50,11 @@ func TestMigrationBudgetResizesAndExpires(t *testing.T) {
 	}
 	waiter := make(chan bool, 1)
 	go func() { waiter <- b.acquire() }()
+	synctest.Wait()
 	select {
 	case <-waiter:
 		t.Fatal("exceeded the active limit")
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
 	apply(2, 2)
 	select {
@@ -63,10 +69,11 @@ func TestMigrationBudgetResizesAndExpires(t *testing.T) {
 	b.release()
 	b.release()
 	go func() { waiter <- b.acquire() }()
+	synctest.Wait()
 	select {
 	case <-waiter:
 		t.Fatal("paused migration admitted work")
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
 	apply(4, 4)
 	select {
