@@ -49,7 +49,7 @@ func exportS3Fixture(t *testing.T, inventory string) s3Fixture {
 func TestS3FrameTableOpenAndSelectParity(t *testing.T) {
 	t.Parallel()
 
-	inventory := runBatchFixture(t, frameSpanningSource(t), 1, DefaultPartBytes).Inventory
+	inventory := frameSpanningInventory(t, 1)
 	legacy := publishS3Fixture(t, testS3Shard, inventory)
 	compact := exportS3Fixture(t, inventory)
 	local := openTestReader(t, inventory, ReaderOptions{})
@@ -131,7 +131,8 @@ func TestS3FrameTableCompactSource(t *testing.T) {
 }
 
 func TestS3FrameTableRejectsCorruptObjects(t *testing.T) {
-	fixture := exportS3Fixture(t, runBatchFixture(t, frameSpanningSource(t), 1, DefaultPartBytes).Inventory)
+	t.Parallel()
+	fixture := exportS3Fixture(t, frameSpanningInventory(t, 1))
 	req := prom.SelectRequest{Tenant: testTenant, Start: 11, End: 5888,
 		Matchers: []prom.Matcher{{Name: prom.NameLabel, Value: "beta", Type: "="}}}
 	checkS3FrameTableCorruption(t, fixture, req, s3FrameTableName, "missing table", indexName, dataName)

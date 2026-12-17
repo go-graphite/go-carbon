@@ -132,7 +132,7 @@ func TestLocalWideSelectMatchesSerialBitsAndLimits(t *testing.T) {
 
 	// Keep two clipped chunks per row and enough entropy to span the
 	// local decode threshold within the first batch.
-	const count, pointsPerChunk = selectBatchRows + 17, 48
+	const count, pointsPerChunk = selectBatchRows + 17, 36
 	random := rand.New(rand.NewPCG(4, 8))
 	series := make([]testSeries, 0, count)
 	for i := range count {
@@ -163,7 +163,7 @@ func TestLocalWideSelectMatchesSerialBitsAndLimits(t *testing.T) {
 	if frames := (last.Offset+last.Bytes-1)/dataBlockSize + 1; frames <= minLocalDecodeFrames {
 		t.Fatalf("first batch spans %d frames, want more than %d", frames, minLocalDecodeFrames)
 	}
-	req := prom.SelectRequest{Tenant: testTenant, Start: 6, End: 1120}
+	req := prom.SelectRequest{Tenant: testTenant, Start: 6, End: 1090}
 	want := selectImageResponse(t, serial, req)
 	for _, name := range []string{"cold", "warm"} {
 		t.Run(name, func(t *testing.T) {

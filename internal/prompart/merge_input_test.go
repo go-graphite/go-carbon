@@ -71,6 +71,7 @@ func putMergeTestSeal(t *testing.T, path string, seq uint64, batches map[string]
 }
 
 func TestFloatArchiveStreamBytes(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	paths := archiveMergeFixture(t, root)
 	var streamed, resident []FloatArchiveInput
@@ -152,6 +153,7 @@ func TestFloatArchiveStreamBytes(t *testing.T) {
 }
 
 func TestFloatArchiveStreamDeferred(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	root := t.TempDir()
 	paths := archiveMergeFixture(t, root)

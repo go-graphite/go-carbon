@@ -92,7 +92,7 @@ func (f s3Fixture) endpoint(t *testing.T, override func(http.ResponseWriter, *ht
 
 func TestS3InventorySelectMatchesLocal(t *testing.T) {
 	t.Parallel()
-	inventory := runBatchFixture(t, frameSpanningSource(t), 3, DefaultPartBytes).Inventory
+	inventory := frameSpanningInventory(t, 3)
 	fixture := publishS3Fixture(t, testS3Shard, inventory)
 	cfg := fixture.endpoint(t, nil)
 	local := openTestReader(t, inventory, ReaderOptions{})

@@ -135,6 +135,7 @@ func TestFloatIndexMapping(t *testing.T) {
 }
 
 func TestFloatIndexMappingWideSeal(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("seal with more than 65536 symbols")
 	}

@@ -20,6 +20,7 @@ import (
 )
 
 func TestPublishedFloatSealHeadBytes(t *testing.T) {
+	t.Parallel()
 	for _, overlaps := range []bool{false, true} {
 		t.Run(fmt.Sprintf("archive=%t", overlaps), func(t *testing.T) {
 			ctx := t.Context()
