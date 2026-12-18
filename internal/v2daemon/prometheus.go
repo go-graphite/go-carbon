@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/internal/v2root"
@@ -27,6 +28,7 @@ import (
 const promPendingBytes = 128 << 20
 
 type PrometheusConfig struct {
+	Metrics          *prommetrics.Owner
 	Path             string
 	SealInterval     time.Duration
 	SealMaxRows      int
@@ -50,16 +52,17 @@ type PrometheusConfig struct {
 }
 
 type promRequest struct {
-	tenant   string
-	batch    []prom.WriteSeries
-	aux      publicprom.AuxiliaryBatch
-	arrival  int64
-	now      time.Time
-	ingested int
-	rule     bool
-	otlp     bool
-	head     []byte
-	ruler    *promRulerReceipt
+	tenant         string
+	batch          []prom.WriteSeries
+	aux            publicprom.AuxiliaryBatch
+	arrival        int64
+	now            time.Time
+	ingested       int
+	visibleArrival time.Time
+	rule           bool
+	otlp           bool
+	head           []byte
+	ruler          *promRulerReceipt
 }
 
 type promWrite struct {
@@ -83,6 +86,7 @@ type promSealResult struct {
 // PrometheusStore owns the local remote-write journal and native parts. Its
 // commit loop serializes admission, request offsets and head publication.
 type PrometheusStore struct {
+	metrics          *prommetrics.Owner
 	reader           *prompart.Reader
 	uploads          *prompart.UploadedBlocks
 	blockPublication *promBlockPublication
@@ -183,7 +187,8 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		return nil, fmt.Errorf("lock writable Prometheus owner: %w", err)
 	}
 	p := &PrometheusStore{
-		reader: prompart.NewFloatReader(cfg.Reader), indexed: cfg.Reader.BlocksCacheBytes > 0 || cfg.Reader.PostingsCacheBytes > 0,
+		metrics: cfg.Metrics,
+		reader:  prompart.NewFloatReader(cfg.Reader), indexed: cfg.Reader.BlocksCacheBytes > 0 || cfg.Reader.PostingsCacheBytes > 0,
 		root: lock, journal: filepath.Join(cfg.Path, "prometheus", "input-log"), parts: filepath.Join(cfg.Path, "prometheus", "parts"),
 		checkpoints:   filepath.Join(cfg.Path, "prometheus", "checkpoints"),
 		retireJournal: cfg.RetireJournal, checkpointStage: cfg.checkpointStage,
@@ -475,6 +480,10 @@ func (p *PrometheusStore) AppendPrometheusOTLP(ctx context.Context, tenant strin
 }
 
 func (p *PrometheusStore) enqueue(ctx context.Context, req promRequest) (error, error) {
+	if p.metrics != nil && !req.rule && req.ruler == nil {
+		req.visibleArrival = prommetrics.Arrival(ctx)
+	}
+
 	w := promWrite{promRequest: req, result: make(chan promWriteResult, 1)}
 	if size := req.speculativeJournalSize(); size != 0 && ctx.Err() == nil {
 		select {
@@ -613,9 +622,11 @@ type promJournalCommit struct {
 }
 
 type promJournalIngestion struct {
-	tenant string
-	count  int
-	rule   bool
+	tenant  string
+	count   int
+	rule    bool
+	arrival time.Time
+	route   prommetrics.WriteRoute
 }
 
 func (p *PrometheusStore) commit(writes []promWrite) {
@@ -662,6 +673,9 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 					if !w.otlp && limits.RateLimited() {
 						if err := p.admitPromWrite(req, *limits); err != nil {
 							rejected[i] = err
+							if p.metrics != nil {
+								p.metrics.Reject(prommetrics.RemoteWrite, prommetrics.RateLimit, promWriteSamples(req))
+							}
 							continue
 						}
 					}
@@ -683,7 +697,11 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 				reject = req.ruler.result.rejection()
 				rejected[i] = reject
 			}
-			group.ingestion[i] = promJournalIngestion{req.tenant, req.ingested, req.rule}
+			ingestion := &group.ingestion[i]
+			ingestion.tenant, ingestion.count, ingestion.rule = req.tenant, req.ingested, req.rule
+			if len(req.batch) != 0 && !req.visibleArrival.IsZero() {
+				ingestion.arrival, ingestion.route = req.visibleArrival, req.writeRoute()
+			}
 			if len(req.aux.Series) != 0 {
 				req.aux.Series, rejected[i] = p.admitExemplarSeries(req.tenant, req.aux.Series, rejected[i])
 			}
@@ -764,6 +782,14 @@ func (p *PrometheusStore) finishPromJournal(group *promJournalCommit, rejected *
 		p.err = p.publishHead(group.batches)
 		if p.err != nil {
 			return p.err
+		}
+		if p.metrics != nil {
+			now := time.Now()
+			for _, req := range group.ingestion {
+				if !req.arrival.IsZero() {
+					p.metrics.ObserveVisible(req.route, now.Sub(req.arrival))
+				}
+			}
 		}
 		if group.ruler != nil {
 			p.err = p.restoreRulerReceipt(group.ruler.tenant, group.ruler)

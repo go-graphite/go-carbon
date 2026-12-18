@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/prometheus/common/model"
@@ -161,6 +162,8 @@ func newWriteCollector(tenant string, now time.Time, maxLabels int, allowUTF8 bo
 }
 
 type writeSeriesCollector struct {
+	metrics        *prommetrics.Owner
+	route          prommetrics.WriteRoute
 	tenant         string
 	now            time.Time
 	allowUTF8      bool
@@ -182,10 +185,12 @@ func (c *writeSeriesCollector) add(ls []prom.Label, data []points.Point) error {
 	}
 	name, ls := c.seriesName(ls)
 	if name == "" {
+		c.metrics.Reject(c.route, prommetrics.InvalidLabels, len(data))
 		return nil
 	}
 	for _, p := range data {
 		if !c.validTimestamp(ls, p.Timestamp) {
+			c.metrics.Reject(c.route, prommetrics.InvalidTime, len(data))
 			return nil
 		}
 	}

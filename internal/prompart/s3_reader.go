@@ -21,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/s3store"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -41,6 +42,7 @@ var (
 // only reads. StartupTimeout bounds the entire open and RequestTimeout bounds
 // each GET, including slot admission, SDK retries and reading the response.
 type S3ReadConfig struct {
+	Metrics            *prommetrics.Owner
 	Client             s3store.Config
 	Bucket             string
 	Manifests          map[string]string // Publication shard to manifest SHA-256.
@@ -104,6 +106,7 @@ func (c S3ReadConfig) Validate(options ReaderOptions) error {
 }
 
 type s3ReadSource struct {
+	metrics            *prommetrics.Owner
 	client             *s3.Client
 	bucket             string
 	slots              chan struct{}
@@ -195,11 +198,15 @@ func newS3ReadSource(cfg S3ReadConfig, r *Reader, options ReaderOptions) (*s3Rea
 	if cfg.RequestTimeout == 0 {
 		cfg.RequestTimeout = defaultS3RequestTimeout
 	}
+	if cfg.Metrics != nil {
+		cfg.Client.APIOptions = append(cfg.Client.APIOptions, cfg.Metrics.S3APIOption(prommetrics.Reader))
+		cfg.Metrics.EnableObject(prommetrics.Refresh)
+	}
 	client, err := s3store.NewClient(cfg.Client)
 	if err != nil {
 		return nil, err
 	}
-	s := &s3ReadSource{client: client, bucket: cfg.Bucket, slots: make(chan struct{}, cfg.ConcurrentGets), timeout: cfg.RequestTimeout}
+	s := &s3ReadSource{metrics: cfg.Metrics, client: client, bucket: cfg.Bucket, slots: make(chan struct{}, cfg.ConcurrentGets), timeout: cfg.RequestTimeout}
 	r.s3QueryWorkers = min(cfg.QueryReadWorkers, cfg.ConcurrentGets)
 	r.indexCache.sparseFrames = &byteCache[blockKey, []byte]{budget: SparseFrameCacheBytes}
 	if r.caches != nil && options.PostingsCacheBytes > 0 {
@@ -431,9 +438,14 @@ func (p *s3PartData) fetchFrame(ctx context.Context, id uint64, off int64, dst [
 
 func (s *s3ReadSource) get(ctx context.Context, key string, off, size, total int64) (_ *s3ObjectBody, err error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	var metrics *prommetrics.Owner
+	if s.metrics != nil {
+		metrics = s.metrics.ReaderMetrics(ctx)
+	}
 	defer func() {
 		if err != nil {
 			cancel()
+			metrics.FinishObject(prommetrics.Reader, err)
 		}
 	}()
 	select {
@@ -467,18 +479,22 @@ func (s *s3ReadSource) get(ctx context.Context, key string, off, size, total int
 	if aws.ToString(out.ContentRange) != wantRange || wantLength > 0 && body.length != nil && *body.length != wantLength {
 		return nil, closeS3Body(body, fmt.Errorf("%w: invalid length or Content-Range for %q", ErrS3Corrupt, key))
 	}
+	body.metrics = metrics
 	return body, nil
 }
 
 type s3ObjectBody struct {
 	io.ReadCloser
-	slots  chan struct{}
-	cancel context.CancelFunc
-	length *int64
+	metrics *prommetrics.Owner
+	slots   chan struct{}
+	cancel  context.CancelFunc
+	length  *int64
 }
 
 func closeS3Body(body *s3ObjectBody, err error) error {
 	defer body.cancel()
 	defer func() { <-body.slots }()
-	return errors.Join(err, body.Close())
+	err = errors.Join(err, body.Close())
+	body.metrics.FinishObject(prommetrics.Reader, err)
+	return err
 }

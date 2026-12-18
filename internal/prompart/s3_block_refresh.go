@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
@@ -53,6 +54,10 @@ func (r *Reader) startPublicationRefresh(d *s3PublicationDiscovery, interval tim
 // Refresh opens all newly committed inventories before exposing any of them.
 // A failed refresh leaves the previous snapshot available to queries.
 func (d *s3PublicationDiscovery) refresh(ctx context.Context, r *Reader) (err error) {
+	if d.source.metrics != nil {
+		ctx = prommetrics.WithOperation(ctx, prommetrics.Refresh)
+		defer func() { d.source.metrics.FinishObject(prommetrics.Refresh, err) }()
+	}
 	ctx, cancel := context.WithTimeout(ctx, d.timeout)
 	defer cancel()
 	var blocks []sealedBlock

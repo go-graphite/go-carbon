@@ -30,6 +30,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/hostcapacity"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/recovery"
 	"github.com/go-graphite/go-carbon/internal/restartcpu"
 	"github.com/go-graphite/go-carbon/internal/v2daemon"
@@ -81,6 +82,7 @@ type App struct {
 	promWriteOwner    *v2daemon.PrometheusStore
 	promBlockUpload   *promBlockUpload
 	promWriteReceiver *promreceiver.Receiver
+	promWriteMetrics  *prommetrics.Owner
 	promReadMemory    *promReadMemoryMetrics
 
 	// inputCleanupNotice is how long DumpStop waits for input cleanup before

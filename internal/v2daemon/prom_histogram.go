@@ -8,13 +8,14 @@ import (
 
 	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/prometheus/prometheus/model/value"
 )
 
 func (p *PrometheusStore) admitTyped(
 	tenant string, series prom.WriteSeries, key []byte, previous promLatestPoint, found bool, minimum, cutoff int64,
-	accepted *promAcceptedPoints, receipt promReceiptBatch, otlp bool, headAppend *promHeadAppend,
+	accepted *promAcceptedPoints, receipt promReceiptBatch, otlp bool, headAppend *promHeadAppend, admission *promHeadAdmission,
 ) (prom.WriteSeries, int64, int, error, error) {
 	out := prom.WriteSeries{Name: series.Name}
 	latest, hadHead := previous.Point, found
@@ -30,6 +31,7 @@ func (p *PrometheusStore) admitTyped(
 		h := s.Histogram
 		if h != nil {
 			if err := validateHistogram(h); err != nil {
+				admission.metrics.Reject(admission.route, prommetrics.InvalidHistogram, 1)
 				if rejected == nil {
 					rejected = promWriteError(tenant, series.Name, s.Timestamp, err.Error(), "sample-invalid-native-histogram")
 				}
@@ -41,6 +43,8 @@ func (p *PrometheusStore) admitTyped(
 			same := sameTypedSample(s, latest, lastHistogram)
 			if same {
 				duplicates++
+			} else {
+				admission.metrics.Reject(admission.route, prommetrics.DuplicateTime, 1)
 			}
 			if rejected == nil && !same {
 				rejected = promWriteError(tenant, series.Name, s.Timestamp,
@@ -53,6 +57,7 @@ func (p *PrometheusStore) admitTyped(
 			if rejected == nil {
 				rejected = p.promOutOfOrderError(tenant, series.Name, s.Timestamp, minimum, otlp)
 			}
+			admission.metrics.Reject(admission.route, prommetrics.OutOfOrder, 1)
 			headAppend.empty = p.window > 0
 			continue
 		case s.Timestamp >= minimum && (!found || s.Timestamp > latest.Timestamp):
