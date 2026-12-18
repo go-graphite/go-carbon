@@ -33,9 +33,9 @@ func mimirVarintField(dst []byte, n protowire.Number, value int64) []byte {
 	return protowire.AppendVarint(protowire.AppendTag(dst, n, protowire.VarintType), uint64(value))
 }
 
-// Write the wire-format fixture from a TSDB index. Use 32 as the artifact's
-// sampling rate and record the final value too, including a non-aligned tail.
-func mimirWireFixture(t *testing.T, o *remoteObject) []byte {
+// Write the wire-format fixture from a TSDB index, including its final value
+// even when that value falls between sampling intervals.
+func mimirWireFixture(t *testing.T, o *remoteObject, sampling int) []byte {
 	t.Helper()
 	ctx := t.Context()
 	toc, err := readIndexTOC(ctx, o)
@@ -81,7 +81,7 @@ func mimirWireFixture(t *testing.T, o *remoteObject) []byte {
 		group := groups[name]
 		var records []byte
 		for j, a := range group {
-			if j%32 != 0 && j != len(group)-1 {
+			if j%sampling != 0 && j != len(group)-1 {
 				continue
 			}
 			anchor := mimirVarintField(mimirBytesField(nil, 1, []byte(a.value)), 2, a.table)
@@ -95,7 +95,7 @@ func mimirWireFixture(t *testing.T, o *remoteObject) []byte {
 		postings = mimirBytesField(postings, 1, mimirBytesField(mimirBytesField(nil, 1, []byte(name)), 2, records))
 	}
 	// The production wire puts the rate after the postings groups.
-	postings = mimirVarintField(postings, 2, 32)
+	postings = mimirVarintField(postings, 2, int64(sampling))
 	return mimirBytesField(mimirBytesField(nil, 1, sym), 2, postings)
 }
 
@@ -148,15 +148,17 @@ func TestMimirSparseHeaderAnchors(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		n    int
+		rate int
 	}{
-		{name: "aligned terminal", n: postingStride + 1},
-		{name: "early terminal", n: postingStride - 6},
+		{name: "aligned terminal", n: postingStride + 1, rate: mimirDefaultSampling},
+		{name: "early terminal", n: postingStride - 6, rate: mimirDefaultSampling},
+		{name: "nondefault sampling", n: 2*postingStride - 6, rate: 64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			values := mimirFixtureValues(tc.n, "node")
 			values[len(values)-1] = strings.Repeat("z", 96<<10)
 			o := openMimirFixtureIndex(t, values)
-			wire := mimirWireFixture(t, o)
+			wire := mimirWireFixture(t, o, tc.rate)
 			if len(wire) <= 64<<10 {
 				t.Fatal("fixture must span more than one decoder buffer")
 			}
@@ -197,7 +199,7 @@ func openMimirFixtureIndex(t *testing.T, values []string) *remoteObject {
 
 func TestMimirSparseHeaderRejectionReason(t *testing.T) {
 	o := openMimirFixtureIndex(t, mimirFixtureValues(postingStride+1, "node"))
-	wire := mimirWireFixture(t, o)
+	wire := mimirWireFixture(t, o, mimirDefaultSampling)
 	valid := gzipMimirFixture(t, wire)
 	invalidLength := protowire.AppendTag(nil, 1, protowire.BytesType)
 	invalidLength = protowire.AppendVarint(invalidLength, 1<<30)
@@ -251,7 +253,7 @@ func TestMimirSparseHeaderFallbackAndLookup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return gzipMimirFixture(t, mimirWireFixture(t, object))
+		return gzipMimirFixture(t, mimirWireFixture(t, object, mimirDefaultSampling))
 	}
 	valid, wrong := fixture("index"), fixture("foreign-index")
 	corrupt := slices.Clone(valid)
