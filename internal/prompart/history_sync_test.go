@@ -92,6 +92,7 @@ func TestHistorySyncTransitions(t *testing.T) {
 	dir := t.TempDir()
 	first := createHistoryBlock(t, dir, 1, "first", 10)
 	second := createHistoryBlock(t, dir, 2, "second", 20)
+	compacted := createHistoryBlock(t, dir, 3, "second", 20)
 	synctest.Test(t, func(t *testing.T) {
 		interval := time.Second
 		publishHistoryIndex(t, dir, 1, time.Now(), []historyIndexBlock{first})
@@ -114,11 +115,29 @@ func TestHistorySyncTransitions(t *testing.T) {
 			synctest.Wait()
 		}
 		requireHistoryMetrics(t, reader, req, "first")
+		version := reader.CacheVersion(testTenant, 0)
+		if version == "" || version == reader.CacheVersion(testTenant, 1) {
+			t.Fatal("snapshot version missing or independent of the sample limit")
+		}
+		publishHistoryIndex(t, dir, 2, time.Now(), []historyIndexBlock{first})
+		tick()
+		if got := reader.CacheVersion(testTenant, 0); got != version {
+			t.Fatal("a refresh of the same visible blocks changed the version")
+		}
+		changed := func() {
+			t.Helper()
+			next := reader.CacheVersion(testTenant, 0)
+			if next == "" || next == version {
+				t.Fatal("visible inventory change did not change the cache version")
+			}
+			version = next
+		}
 		initial := reader.tenants[testTenant].live.current.snapshot.Blocks[0]
 		all := []historyIndexBlock{first, second}
 		publishHistoryIndex(t, dir, 2, time.Now(), all)
 		tick()
 		requireHistoryMetrics(t, reader, req, "first", "second")
+		changed()
 		if reader.tenants[testTenant].live.current.snapshot.Blocks[0] != initial {
 			t.Fatal("refresh reopened an unchanged block")
 		}
@@ -158,10 +177,30 @@ func TestHistorySyncTransitions(t *testing.T) {
 		publishHistoryIndex(t, dir, 2, time.Now(), all, mark)
 		tick()
 		requireHistoryMetrics(t, reader, req, "first", "second")
+		changed()
+		cacheCtx, pinned, release := reader.BeginCacheRead(t.Context(), testTenant, req.End, 0)
+		if release == nil {
+			t.Fatal("missing snapshot lease")
+		}
+		defer release()
+		if pinned != version {
+			t.Fatal("pinned and current versions disagree")
+		}
 		for range 3 {
 			tick()
 		}
 		requireHistoryMetrics(t, reader, req, "second")
+		changed()
+		rows, err := reader.SelectWithLimits(cacheCtx, req, prom.QueryLimits{})
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("pinned Select followed the refreshed snapshot: %v, %v", rows, err)
+		}
+		publishHistoryIndex(t, dir, 2, time.Now(), []historyIndexBlock{first, compacted}, mark)
+		tick()
+		requireHistoryMetrics(t, reader, req, "second")
+		changed()
+		publishHistoryIndex(t, dir, 2, time.Now(), all, mark)
+		tick()
 		if err := os.RemoveAll(filepath.Join(dir, first.ID)); err != nil {
 			t.Fatal(err)
 		}
@@ -173,6 +212,9 @@ func TestHistorySyncTransitions(t *testing.T) {
 		var stale *mimirblocks.StaleBucketIndexError
 		if rows, err := reader.SelectWithLimits(t.Context(), req, prom.QueryLimits{}); !errors.As(err, &stale) || len(rows) != 0 {
 			t.Fatalf("stale index yielded %v, %v", rows, err)
+		}
+		if got := reader.CacheVersion(testTenant, 0); got != "" {
+			t.Fatalf("stale index validated as %q", got)
 		}
 		publishHistoryIndex(t, dir, 2, time.Now(), all, mark)
 		tick()

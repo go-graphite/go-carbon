@@ -2,6 +2,8 @@ package mimirblocks
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"time"
@@ -32,6 +34,7 @@ type BlockSnapshot struct {
 	indexTime   time.Time
 	scanTime    time.Time
 	maxIndexAge time.Duration
+	version     [sha256.Size]byte
 }
 
 func OpenBlockSource(ctx context.Context, dir string, s3cfg *S3Config, cfg SyncConfig, cutover *int64, lookupBudget int64) (*BlockSource, error) {
@@ -161,6 +164,7 @@ func (s *BlockSource) Sync(ctx context.Context, previous *BlockSnapshot, now tim
 			}
 		}
 	}
+	next.version = blocksVersion(next.Blocks, next.deletions)
 	return next, nil
 }
 
@@ -197,4 +201,36 @@ func (s *BlockSnapshot) ForQuery(now time.Time) ([]*Block, error) {
 		}
 	}
 	return visible, nil
+}
+
+// Version identifies the visible blocks returned by ForQuery, in read order.
+// A deletion mark affects the version before expiry, and expiry removes the block.
+func (s *BlockSnapshot) Version(visible []*Block) [sha256.Size]byte {
+	if len(visible) == len(s.Blocks) {
+		return s.version
+	}
+	return blocksVersion(visible, s.deletions)
+}
+
+// BlocksVersion identifies a pinned inventory of immutable TSDB blocks.
+func BlocksVersion(blocks []*Block) [sha256.Size]byte {
+	return blocksVersion(blocks, nil)
+}
+
+func blocksVersion(blocks []*Block, deletions map[*Block]time.Time) [sha256.Size]byte {
+	h := sha256.New()
+	for _, block := range blocks {
+		// The ULID has fixed width and identifies an immutable TSDB block.
+		_, _ = h.Write([]byte(block.ID()))
+		if expiry := deletions[block]; !expiry.IsZero() {
+			var mark [13]byte
+			mark[0] = 1
+			binary.LittleEndian.PutUint64(mark[1:], uint64(expiry.Unix()))
+			binary.LittleEndian.PutUint32(mark[9:], uint32(expiry.Nanosecond()))
+			_, _ = h.Write(mark[:])
+		} else {
+			_, _ = h.Write([]byte{0})
+		}
+	}
+	return [sha256.Size]byte(h.Sum(nil))
 }

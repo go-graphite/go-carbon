@@ -2,6 +2,7 @@ package prompart
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -33,6 +34,7 @@ type historyMount struct {
 	live       *historySync
 	cutoverMS  int64
 	hasCutover bool
+	version    [sha256.Size]byte
 }
 
 func OpenHistoryReader(ctx context.Context, dirs map[string]string) (*HistoryReader, error) {
@@ -82,6 +84,7 @@ func (s HistorySource) open(ctx context.Context, tenant string) (mount historyMo
 	}
 	if err == nil {
 		mimirblocks.CacheIndexLookups(mount.blocks, s.IndexLookupCacheBytes)
+		mount.version = mimirblocks.BlocksVersion(mount.blocks)
 	}
 	return mount, err
 }
@@ -195,6 +198,9 @@ func (r *HistoryReader) visitSelectBlocks(ctx context.Context, req prom.SelectRe
 	plan, err := planSelect(ctx, req, nil)
 	if err != nil {
 		return err
+	}
+	if view, ok := ctx.Value(historyCacheKey{}).(historyCacheView); ok && view.reader == r && view.tenant == plan.tenant {
+		return visit(plan, view.blocks)
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
