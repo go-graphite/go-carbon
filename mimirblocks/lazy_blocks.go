@@ -487,6 +487,14 @@ func (s *lazyBlocks) warm(snapshot *BlockSnapshot) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	s.stopWarm = cancel
 	s.wg.Go(func() {
+		// Give the just-published generation a chance to receive demand.
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
 		blocks, err := snapshot.ForQuery(time.Now())
 		if err == nil {
 			s.warmBlocks(ctx, blocks)
