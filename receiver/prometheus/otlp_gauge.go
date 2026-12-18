@@ -18,8 +18,8 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// decodeOTLPGauges translates protobuf gauges with identifying resource
-// attributes directly into the typed write buffer. All other shapes go through
+// decodeOTLPGauges translates protobuf gauges directly into the typed write
+// buffer, including resource labels for the supported resource shapes. All other shapes go through
 // pdata and the Prometheus converter. Nothing is submitted until the entire
 // payload has passed these checks. Attribute values borrow body until collect
 // converts the labels into owned series names.
@@ -28,6 +28,7 @@ func decodeOTLPGauges(ctx context.Context, body []byte, settings otlpSettings) (
 		return otlpAppender{}, false
 	}
 	d := otlpGaugeDecoder{
+		settings:   settings,
 		strings:    make(map[string]string),
 		labelNames: make(map[string]*otlpGaugeLabel),
 		series:     make(map[uint64]int),
@@ -53,12 +54,14 @@ func decodeOTLPGauges(ctx context.Context, body []byte, settings otlpSettings) (
 }
 
 type otlpGaugeDecoder struct {
-	app         otlpAppender
-	strings     map[string]string
-	labelNames  map[string]*otlpGaugeLabel
-	metricNamer otlptranslator.MetricNamer
-	labelNamer  otlptranslator.LabelNamer
-	labels      []prom.Label
+	settings       otlpSettings
+	resourceLabels otlpGaugeResource
+	app            otlpAppender
+	strings        map[string]string
+	labelNames     map[string]*otlpGaugeLabel
+	metricNamer    otlptranslator.MetricNamer
+	labelNamer     otlptranslator.LabelNamer
+	labels         []prom.Label
 	// Nearby points usually repeat their attribute names in wire order.
 	labelOrder   [32]*otlpGaugeLabel
 	orderChanged bool
@@ -71,6 +74,12 @@ type otlpGaugeDecoder struct {
 	key        []byte
 	labelBlock []prom.Label
 	pointBlock []points.Point
+}
+
+type otlpGaugeResource struct {
+	job, instance    string
+	promoted, target []prom.Label
+	first, last      int64
 }
 
 type otlpGaugeLabel struct {
@@ -143,7 +152,25 @@ func (d *otlpGaugeDecoder) resource(ctx context.Context, data []byte) bool {
 		}
 		fields = tail
 	}
-	var job, instance, namespace string
+	if !d.readResourceLabels(attrs) {
+		return false
+	}
+	for len(data) != 0 {
+		field := data[0] >> 3
+		payload, tail, ok := otlpGaugeMessage(data, field)
+		if !ok || field == 2 && !d.scope(ctx, payload) {
+			return false
+		}
+		data = tail
+	}
+	return d.addTargetInfo()
+}
+
+func (d *otlpGaugeDecoder) readResourceLabels(attrs []byte) bool {
+	r := &d.resourceLabels
+	*r = otlpGaugeResource{promoted: r.promoted[:0], target: r.target[:0], first: math.MaxInt64}
+	var namespace string
+	haveExtra := false
 	for len(attrs) != 0 {
 		entry, rest, ok := otlpGaugeMessage(attrs, 1)
 		if !ok {
@@ -156,38 +183,99 @@ func (d *otlpGaugeDecoder) resource(ctx context.Context, data []byte) bool {
 		var dst *string
 		switch string(key) {
 		case "service.name":
-			dst = &job
+			dst = &r.job
 		case "service.instance.id":
-			dst = &instance
+			dst = &r.instance
 		case "service.namespace":
 			dst = &namespace
 		default:
-			return false // This resource may generate target_info.
+			if len(d.settings.gaugeResourceLabels) == 0 {
+				return false
+			}
+			haveExtra = true
 		}
-		if *dst != "" {
-			return false
+		if dst != nil {
+			if *dst != "" {
+				return false
+			}
+			*dst, ok = d.intern(val)
+			if !ok {
+				return false
+			}
 		}
-		*dst, ok = d.intern(val)
-		if !ok {
-			return false
+
+		_, promote := d.settings.gaugeResourceLabels[string(key)]
+		target := dst == nil || d.settings.KeepIdentifyingResourceAttributes && len(d.settings.gaugeResourceLabels) != 0
+		if promote || target {
+			label, ok := d.resourceLabel(key, val)
+			if !ok {
+				return false
+			}
+			if promote {
+				r.promoted = append(r.promoted, label)
+			}
+			if target {
+				r.target = append(r.target, label)
+			}
 		}
 		attrs = rest
 	}
-	if job != "" && namespace != "" {
-		job = namespace + "/" + job
+	if r.job != "" && namespace != "" {
+		r.job = namespace + "/" + r.job
 	}
-	for len(data) != 0 {
-		field := data[0] >> 3
-		payload, tail, ok := otlpGaugeMessage(data, field)
-		if !ok || field == 2 && !d.scope(ctx, payload, job, instance) {
-			return false
-		}
-		data = tail
+	if !haveExtra {
+		r.target = r.target[:0]
+	} else if r.instance == "" && r.job == "" {
+		// The converter can also derive target identity from literal labels.
+		return false
 	}
 	return true
 }
 
-func (d *otlpGaugeDecoder) scope(ctx context.Context, data []byte, job, instance string) bool {
+func (d *otlpGaugeDecoder) resourceLabel(key, val []byte) (prom.Label, bool) {
+	raw, ok := d.intern(key)
+	if !ok {
+		return prom.Label{}, false
+	}
+	name, err := d.labelNamer.Build(raw)
+	if err != nil || name == prom.NameLabel {
+		return prom.Label{}, false
+	}
+	value, ok := d.intern(val)
+	return prom.Label{Name: name, Value: value}, ok
+}
+
+func (d *otlpGaugeDecoder) addTargetInfo() bool {
+	r := &d.resourceLabels
+	if len(r.target) == 0 || r.first == math.MaxInt64 {
+		return true
+	}
+	// The converter inserts intermediate samples for longer spans. It also
+	// deduplicates target_info across resources, so defer repeated targets.
+	const targetIntervalMS = 150_000
+	if r.last-r.first >= targetIntervalMS {
+		return false
+	}
+	const metric = "target_info"
+	d.setBaseLabels(metric)
+	d.labels = append(d.labels, r.target...)
+	d.sortOrder = nil
+	seriesBefore := len(d.app.gauges)
+	if !d.addPoint(points.Point{Timestamp: r.first, Value: 1}) || len(d.app.gauges) == seriesBefore {
+		return false
+	}
+	if r.last != r.first && !d.addPoint(points.Point{Timestamp: r.last, Value: 1}) {
+		return false
+	}
+	d.app.addMetadata(publicprom.MetricMetadata{
+		Type:             publicprom.MetadataTypeNumber("gauge"),
+		MetricFamilyName: metric,
+		Help:             "Target metadata",
+	})
+	return true
+}
+
+func (d *otlpGaugeDecoder) scope(ctx context.Context, data []byte) bool {
 	haveScope := false
 	for len(data) != 0 {
 		field := data[0] >> 3
@@ -202,7 +290,7 @@ func (d *otlpGaugeDecoder) scope(ctx context.Context, data []byte, job, instance
 			}
 			haveScope = true
 		case 2:
-			if !d.metric(ctx, payload, job, instance) {
+			if !d.metric(ctx, payload) {
 				return false
 			}
 		default:
@@ -213,7 +301,7 @@ func (d *otlpGaugeDecoder) scope(ctx context.Context, data []byte, job, instance
 	return true
 }
 
-func (d *otlpGaugeDecoder) metric(ctx context.Context, data []byte, job, instance string) bool {
+func (d *otlpGaugeDecoder) metric(ctx context.Context, data []byte) bool {
 	var name, description, unit string
 	var gauge []byte
 	var seen uint8
@@ -256,7 +344,7 @@ func (d *otlpGaugeDecoder) metric(ctx context.Context, data []byte, job, instanc
 		Unit: unit,
 		Type: otlptranslator.MetricTypeGauge,
 	})
-	if err != nil {
+	if err != nil || name == "target_info" && len(d.settings.gaugeResourceLabels) != 0 {
 		return false
 	}
 	// Resource labels may change between metrics.
@@ -266,7 +354,7 @@ func (d *otlpGaugeDecoder) metric(ctx context.Context, data []byte, job, instanc
 			return false
 		}
 		dp, rest, ok := otlpGaugeMessage(gauge, 1)
-		if !ok || !d.point(dp, name, job, instance) {
+		if !ok || !d.point(dp, name) {
 			return false
 		}
 		gauge = rest
@@ -281,23 +369,29 @@ func (d *otlpGaugeDecoder) metric(ctx context.Context, data []byte, job, instanc
 	return true
 }
 
-func (d *otlpGaugeDecoder) point(data []byte, name, job, instance string) bool {
-	d.orderChanged = false
+func (d *otlpGaugeDecoder) setBaseLabels(name string) {
+	r := &d.resourceLabels
 	d.labels = append(d.labels[:0], prom.Label{Name: prom.NameLabel, Value: name})
-	if instance != "" {
-		d.labels = append(d.labels, prom.Label{Name: "instance", Value: instance})
+	if r.instance != "" {
+		d.labels = append(d.labels, prom.Label{Name: "instance", Value: r.instance})
 	}
-	if job != "" {
-		d.labels = append(d.labels, prom.Label{Name: "job", Value: job})
+	if r.job != "" {
+		d.labels = append(d.labels, prom.Label{Name: "job", Value: r.job})
 	}
+}
+
+func (d *otlpGaugeDecoder) point(data []byte, name string) bool {
+	d.orderChanged = false
+	d.setBaseLabels(name)
+	d.labels = append(d.labels, d.resourceLabels.promoted...)
 	var ts int64
 	var sample float64
 	var haveStart, haveTime, haveValue, haveFlags, stale bool
 	for len(data) != 0 {
 		switch data[0] {
 		case 2<<3 | 1:
-			// Creation timestamps use the general converter when enabled.
-			if haveStart || len(data) < 9 {
+			// Some producers populate this optional field even on gauges.
+			if d.settings.createdTimestampZero || haveStart || len(data) < 9 {
 				return false
 			}
 			haveStart = true
@@ -307,7 +401,11 @@ func (d *otlpGaugeDecoder) point(data []byte, name, job, instance string) bool {
 				return false
 			}
 			haveTime = true
-			ts = int64(binary.LittleEndian.Uint64(data[1:9])) / 1_000_000
+			ns := int64(binary.LittleEndian.Uint64(data[1:9]))
+			if ns < 0 && len(d.resourceLabels.target) != 0 {
+				return false
+			}
+			ts = ns / 1_000_000
 			data = data[9:]
 		case 4<<3 | 1, 6<<3 | 1:
 			if haveValue || len(data) < 9 {
@@ -341,6 +439,9 @@ func (d *otlpGaugeDecoder) point(data []byte, name, job, instance string) bool {
 	// The protobuf defaults for an absent timestamp or numeric value are zero.
 	if stale {
 		sample = math.Float64frombits(value.StaleNaN)
+	}
+	if r := &d.resourceLabels; len(r.target) != 0 {
+		r.first, r.last = min(r.first, ts), max(r.last, ts)
 	}
 	return d.addPoint(points.Point{Timestamp: ts, Value: sample})
 }
