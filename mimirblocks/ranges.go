@@ -50,6 +50,7 @@ func (f fileIndex) Labels(ctx context.Context, name string) ([]string, error) {
 // Block owns the index and segment handles for one immutable TSDB block.
 // Its metadata and index can be shared by concurrent queries until it closes.
 type Block struct {
+	lazy           *lazyBlock
 	id             string
 	min, max       int64
 	index          blockIndex
@@ -150,6 +151,23 @@ func (b *Block) Overlaps(start, end int64) bool {
 	return b.min <= end && start < b.max
 }
 
+// WithOpen pins a live block's index and segments across a visit. The passed
+// block is valid only until visit returns.
+func (b *Block) WithOpen(ctx context.Context, visit func(*Block) error) error {
+	if b.lazy == nil {
+		return visit(b)
+	}
+	open, err := b.lazy.source.acquire(ctx, b.lazy)
+	if errors.Is(err, errMissingHistoryBlock) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer open.release()
+	return visit(open.block)
+}
+
 // Chunk returns the raw, checksum-verified TSDB chunk at ref.
 func (b *Block) Chunk(ref chunks.ChunkRef) (chunkenc.Chunk, error) {
 	return b.ChunkContext(context.Background(), ref)
@@ -157,6 +175,14 @@ func (b *Block) Chunk(ref chunks.ChunkRef) (chunkenc.Chunk, error) {
 
 // ChunkContext retrieves the same chunk with cancellation for remote reads.
 func (b *Block) ChunkContext(ctx context.Context, ref chunks.ChunkRef) (chunkenc.Chunk, error) {
+	if b.lazy != nil {
+		open, err := b.lazy.source.acquire(ctx, b.lazy)
+		if err != nil {
+			return nil, err
+		}
+		defer open.release()
+		b = open.block
+	}
 	// Decode as unsigned offsets so invalid refs also fail safely on 32-bit.
 	raw := uint64(ref)
 	segment, offset := raw>>32, raw&0xffffffff

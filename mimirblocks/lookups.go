@@ -2,6 +2,7 @@ package mimirblocks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"unsafe"
@@ -223,6 +224,17 @@ func (b *Block) labelMatching(ctx context.Context, name, prefix string, match fu
 // metadata slice is borrowed until visit returns. Discovery can skip chunks.
 func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunks bool,
 	visit func(labels.Labels, []chunks.Meta, tombstones.Intervals) error) (err error) {
+	if b.lazy != nil {
+		open, err := b.lazy.source.acquire(ctx, b.lazy)
+		if errors.Is(err, errMissingHistoryBlock) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer open.release()
+		b = open.block
+	}
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("invalid TSDB series: %v", p)
@@ -310,6 +322,10 @@ func matchesLabels(seriesLabels labels.Labels, matchers []*labels.Matcher) bool 
 	return true
 }
 
-func (b *Block) Labels(ctx context.Context, name string) ([]string, error) {
-	return b.index.Labels(ctx, name)
+func (b *Block) Labels(ctx context.Context, name string) (values []string, err error) {
+	err = b.WithOpen(ctx, func(open *Block) error {
+		values, err = open.index.Labels(ctx, name)
+		return err
+	})
+	return values, err
 }

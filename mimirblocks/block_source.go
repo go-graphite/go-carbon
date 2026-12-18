@@ -12,9 +12,7 @@ import (
 type BlockSource struct {
 	bucket  Bucket
 	file    *FileBucket
-	s3      *S3Bucket
-	s3cfg   S3Config
-	pages   *pageCache
+	lazy    *lazyBlocks
 	lookups *indexLookups
 
 	discovery    blockDiscovery
@@ -65,8 +63,11 @@ func OpenBlockSource(ctx context.Context, dir string, s3cfg *S3Config, cfg SyncC
 		if err != nil {
 			return nil, err
 		}
-		src.bucket, src.s3, src.s3cfg = bucket, bucket, *s3cfg
-		src.pages = newPageCache(s3cfg.PageCacheBytes)
+		src.lazy, err = newLazyBlocks(bucket, *s3cfg, lookupBudget, &src.discovery)
+		if err != nil {
+			return nil, err
+		}
+		src.bucket = bucket
 	} else {
 		bucket, err := OpenFileBucket(dir)
 		if err != nil {
@@ -79,9 +80,9 @@ func OpenBlockSource(ctx context.Context, dir string, s3cfg *S3Config, cfg SyncC
 
 func (s *BlockSource) DiscoveryCounts() DiscoveryCounts {
 	counts := DiscoveryCounts{MetaGets: s.discovery.metaGets.Load(), MissingBlocks: s.discovery.missingBlocks.Load()}
-	if s.s3 != nil {
-		counts.MimirSparseHits = s.s3.mimirSparseHits.Load()
-		counts.MimirSparseFallbacks = s.s3.mimirSparseFallbacks.Load()
+	if s.lazy != nil {
+		counts.MimirSparseHits = s.lazy.bucket.mimirSparseHits.Load()
+		counts.MimirSparseFallbacks = s.lazy.bucket.mimirSparseFallbacks.Load()
 	}
 	return counts
 }
@@ -102,18 +103,16 @@ func (s *BlockSource) Sync(ctx context.Context, previous *BlockSnapshot, now tim
 		next.indexTime = inventory.updatedAt
 	}
 	var additions []blockFiles
-	var retained []*Block
 	for _, files := range inventory.files {
 		if s.cutover != nil && files.min >= *s.cutover {
 			continue
 		}
 		if previous != nil {
-			if old := previous.byID[files.id]; old != nil {
+			if old := previous.byID[files.id]; old != nil && (old.lazy == nil || !old.lazy.missing.Load()) {
 				if old.min != files.min || old.max != files.max {
 					return nil, fmt.Errorf("block %s: immutable time range changed", files.id)
 				}
 				next.byID[files.id] = old
-				retained = append(retained, old)
 				continue
 			}
 		}
@@ -127,8 +126,12 @@ func (s *BlockSource) Sync(ctx context.Context, previous *BlockSnapshot, now tim
 			return nil, err
 		}
 	}
-	if len(additions) != 0 {
-		opened, err := s.open(ctx, additions, retained)
+	if s.lazy != nil {
+		for _, files := range additions {
+			next.byID[files.id] = &Block{id: files.id, min: files.min, max: files.max, lazy: &lazyBlock{source: s.lazy, files: files}}
+		}
+	} else if len(additions) != 0 {
+		opened, err := openFileBlocks(ctx, s.file, additions, &s.discovery)
 		if err != nil {
 			return nil, err
 		}
@@ -161,31 +164,18 @@ func (s *BlockSource) Sync(ctx context.Context, previous *BlockSnapshot, now tim
 	return next, nil
 }
 
-func (s *BlockSource) open(ctx context.Context, files []blockFiles, retained []*Block) ([]*Block, error) {
-	if s.s3 == nil {
-		return openFileBlocks(ctx, s.file, files, &s.discovery)
+// Warm starts opening the newest blocks after the caller publishes the snapshot.
+func (s *BlockSource) Warm(snapshot *BlockSnapshot) {
+	if s.lazy != nil {
+		s.lazy.warm(snapshot)
 	}
-	if s.pages.disk == nil && s.s3cfg.DiskPageCacheBytes > 0 {
-		// The source holds one reference even if all its blocks are dropped.
-		if err := attachDiskPages(s.pages, s.s3cfg, 1); err != nil {
-			return nil, err
-		}
-	}
-	return openS3Files(ctx, s.s3, s.s3cfg, files, s.pages, retained, &s.discovery)
 }
 
 func (s *BlockSource) Close() error {
 	if s.file != nil {
 		return s.file.Close()
 	}
-	var err error
-	if s.pages.disk != nil {
-		err = s.pages.disk.release()
-	}
-	if s.pages.sections != nil {
-		err = errors.Join(err, s.pages.sections.release())
-	}
-	return err
+	return s.lazy.close()
 }
 
 // ForQuery checks age without bucket IO. The caller retains the snapshot for

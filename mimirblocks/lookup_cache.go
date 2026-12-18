@@ -33,12 +33,16 @@ func CacheIndexLookups(blocks []*Block, budget int64) {
 	if budget <= 0 {
 		return
 	}
-	cache := &indexLookups{
-		postings: lookupCache[postingsKey, []storage.SeriesRef]{limit: budget / 4},
-		series:   lookupCache[seriesKey, cachedSeries]{limit: budget - budget/4},
-	}
+	cache := newIndexLookups(budget)
 	for _, block := range blocks {
 		block.lookups = cache
+	}
+}
+
+func newIndexLookups(budget int64) *indexLookups {
+	return &indexLookups{
+		postings: lookupCache[postingsKey, []storage.SeriesRef]{limit: budget / 4},
+		series:   lookupCache[seriesKey, cachedSeries]{limit: budget - budget/4},
 	}
 }
 

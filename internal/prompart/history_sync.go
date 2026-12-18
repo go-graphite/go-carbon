@@ -140,6 +140,7 @@ func (h *historySync) refresh(ctx context.Context, now time.Time) {
 	retired := h.releaseLocked(old)
 	h.mu.Unlock()
 	h.closeRetired(retired)
+	h.source.Warm(next)
 	fields = append(fields, zap.Int("blocks", len(next.Blocks)))
 	if previous == nil {
 		h.logger.Info("Published first history generation", fields...)

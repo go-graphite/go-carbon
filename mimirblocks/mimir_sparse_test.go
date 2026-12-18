@@ -357,6 +357,14 @@ func TestMimirSparseHeaderFallbackAndLookup(t *testing.T) {
 							t.Fatal(err)
 						}
 						blocks = snap.Blocks
+						if before := s.DiscoveryCounts(); before.MimirSparseHits != 0 || before.MimirSparseFallbacks != 0 {
+							t.Fatalf("sync opened a sparse header: %+v", before)
+						}
+						if len(blocks) == 1 {
+							if err := blocks[0].WithOpen(ctx, func(*Block) error { return nil }); err != nil {
+								t.Fatal(err)
+							}
+						}
 						counts := s.DiscoveryCounts()
 						hits, fallbacks = counts.MimirSparseHits, counts.MimirSparseFallbacks
 					} else {
