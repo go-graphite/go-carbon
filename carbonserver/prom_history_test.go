@@ -2,9 +2,11 @@ package carbonserver
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
@@ -198,9 +200,106 @@ func TestPromHistoryCutoverWire(t *testing.T) {
 			if want.Code != http.StatusOK || got.Code != want.Code || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) {
 				t.Fatalf("cutover response %d %x differs from baseline %d %x", got.Code, got.Body.Bytes(), want.Code, want.Body.Bytes())
 			}
-			if want.Header().Get(promCacheVersionHeader) == "" || got.Header().Get(promCacheVersionHeader) != "" {
-				t.Fatalf("inventory cache versions: baseline=%q cutover=%q", want.Header().Get(promCacheVersionHeader), got.Header().Get(promCacheVersionHeader))
+			native, combined := want.Header().Get(promCacheVersionHeader), got.Header().Get(promCacheVersionHeader)
+			if native == "" || combined == native || !strings.Contains(combined, promCacheLayout+"~") {
+				t.Fatalf("inventory cache versions: baseline=%q cutover=%q", native, combined)
 			}
+			checkCacheStatus(t, with, http.MethodPost, selectFixtureTenant, cacheFixtureBody(t, combined), http.StatusNoContent)
+			checkCacheStatus(t, with, http.MethodPost, selectFixtureTenant, cacheFixtureBody(t, native), http.StatusConflict)
 		})
+	}
+	previous, _ := cacheFixtureToken(t, with, selectFixtureTenant, "1")
+	moved := cutover + 1
+	updated, err := prompart.OpenHistorySources(t.Context(), map[string]prompart.HistorySource{
+		selectFixtureTenant: {FileBucket: bucket, CutoverMS: &moved},
+	})
+	selectMust(t, err)
+	t.Cleanup(func() { selectMust(t, updated.Close()) })
+	listener.SetPromHistory(updated)
+	checkCacheStatus(t, with, http.MethodPost, selectFixtureTenant, cacheFixtureBody(t, previous), http.StatusConflict)
+
+}
+
+func TestPromHistoryCacheSelectLimits(t *testing.T) {
+	block, _, _ := newSelectFixtureBlock(t)
+	const first, second = "history.first", "history.second"
+	bucket := filepath.Dir(block)
+	history, err := prompart.OpenHistoryReader(t.Context(), map[string]string{first: bucket, second: bucket})
+	selectMust(t, err)
+	t.Cleanup(func() { selectMust(t, history.Close()) })
+	listener := NewCarbonserverListener(nil)
+	listener.SetPromHistory(history)
+	mux := listener.newHTTPMux()
+
+	_, uncached := cacheFixtureToken(t, mux, first, "")
+	version, cached := cacheFixtureToken(t, mux, first, "1")
+	if !strings.HasSuffix(version, "/layout~0/0") || !bytes.Equal(uncached, cached) {
+		t.Fatalf("versioned Select differs: %q, %x vs %x", version, cached, uncached)
+	}
+	read := cacheFixtureBody(t, version)
+	checkCacheStatus(t, mux, http.MethodPost, first, read, http.StatusNoContent)
+	checkCacheStatus(t, mux, http.MethodPost, second, read, http.StatusConflict)
+	plain := strings.Replace(version, promCacheLayout, "", 1)
+	checkCacheStatus(t, mux, http.MethodPost, first, cacheFixtureBody(t, plain), http.StatusConflict)
+
+	policy, err := promwire.LoadQueryLimitPolicy(promwire.QueryLimits{MaxFetchedChunks: 1}, "")
+	selectMust(t, err)
+	listener.SetPromQueryLimits(policy)
+	checkCacheStatus(t, mux, http.MethodPost, first, read, http.StatusConflict)
+	limited := func(mode string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := prom.SelectRequest{Tenant: first, Start: 1, End: 100,
+			Matchers: []prom.Matcher{{Name: promwire.NameLabel, Value: "demo_native", Type: "="}}}
+		headers := http.Header{}
+		headers.Set(prom.SelectHistogramsHeader, "1")
+		headers.Set(promCacheReadHeader, mode)
+		mux.ServeHTTP(w, windowSelectRequest(t.Context(), req, headers))
+		return w
+	}
+	before, after := limited(""), limited("1")
+	if before.Code != http.StatusBadRequest || after.Code != before.Code ||
+		!bytes.Equal(before.Body.Bytes(), after.Body.Bytes()) || after.Header().Get(promCacheVersionHeader) != "" {
+		t.Fatalf("versioned Select bypassed the fetch limit: %d %q vs %d %q", before.Code, before.Body, after.Code, after.Body)
+	}
+}
+
+func TestPromHistoryCacheBeforeMutableCutover(t *testing.T) {
+	block, _, _ := newSelectFixtureBlock(t)
+	cutover := int64(50)
+	history, err := prompart.OpenHistorySources(t.Context(), map[string]prompart.HistorySource{
+		selectFixtureTenant: {FileBucket: filepath.Dir(block), CutoverMS: &cutover},
+	})
+	selectMust(t, err)
+	t.Cleanup(func() { selectMust(t, history.Close()) })
+	listener := NewCarbonserverListener(nil)
+	listener.SetPromParts(new(prompart.Reader))
+	listener.SetPromHistory(history)
+	mux := listener.newHTTPMux()
+	req := prom.SelectRequest{Tenant: selectFixtureTenant, Start: 1, End: cutover - 1,
+		Matchers: []prom.Matcher{cacheFixtureMatcher}}
+	headers := http.Header{}
+	headers.Set(promCacheReadHeader, "1")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, windowSelectRequest(t.Context(), req, headers))
+	version := w.Header().Get(promCacheVersionHeader)
+	if w.Code != http.StatusOK || version == "" {
+		t.Fatalf("historical Select returned %d and version %q", w.Code, version)
+	}
+	read := cacheFixtureRead{Start: req.Start, End: req.End, Matchers: req.Matchers, Version: version}
+	body, err := json.Marshal([]cacheFixtureRead{read})
+	selectMust(t, err)
+	checkCacheStatus(t, mux, http.MethodPost, selectFixtureTenant, body, http.StatusNoContent)
+	crosses := read
+	crosses.End = cutover
+	body, err = json.Marshal([]cacheFixtureRead{read, crosses})
+	selectMust(t, err)
+	checkCacheStatus(t, mux, http.MethodPost, selectFixtureTenant, body, http.StatusConflict)
+
+	// A Select that reaches the mutable native side cannot advertise a version.
+	req.End = cutover
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, windowSelectRequest(t.Context(), req, headers))
+	if got := w.Header().Get(promCacheVersionHeader); got != "" {
+		t.Fatalf("Select crossing into a mutable reader returned version %q", got)
 	}
 }

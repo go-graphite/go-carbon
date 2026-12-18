@@ -1,6 +1,7 @@
 package carbonserver
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -8,7 +9,6 @@ import (
 	"strings"
 
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
-	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/prom"
 )
 
@@ -30,19 +30,38 @@ func cacheLimitsKey(limits promwire.QueryLimits) string {
 		strconv.FormatInt(limits.MaxFetchedChunks, 10)
 }
 
-func promSelectCacheVersion(r *http.Request, parts *prompart.Reader, tenant string, limits promwire.QueryLimits) string {
-	mode := r.Header.Get(promCacheReadHeader)
+type promCacheVersioner interface {
+	CacheVersion(tenant string, maxSamples int64) string
+}
+
+type promSnapshotCacheReader interface {
+	BeginCacheRead(context.Context, string, int64, int64) (context.Context, string, func())
+}
+
+func promSelectCacheVersion(ctx context.Context, source promReadSource, mode, tenant string, end int64, limits promwire.QueryLimits) (context.Context, string, func()) {
 	if mode != "1" && mode != "2" {
-		return ""
+		return ctx, "", nil
 	}
-	version := parts.CacheVersion(tenant, limits.MaxSamples)
+	versioned, ok := source.(promCacheVersioner)
+	if !ok {
+		return ctx, "", nil
+	}
+	var version string
+	var release func()
+	snapshot, mounted := source.(promSnapshotCacheReader)
+	if mounted {
+		ctx, version, release = snapshot.BeginCacheRead(ctx, tenant, end, limits.MaxSamples)
+	} else {
+		version = versioned.CacheVersion(tenant, limits.MaxSamples)
+	}
 	if version == "" {
-		return ""
+		return ctx, "", release
 	}
-	if mode == "2" || limits != (promwire.QueryLimits{}) {
+	// A mounted token only supports whole-Select reuse.
+	if mounted || mode == "2" || limits != (promwire.QueryLimits{}) {
 		version += promCacheLayout
 	}
-	return version + "~" + cacheLimitsKey(limits)
+	return ctx, version + "~" + cacheLimitsKey(limits), release
 }
 
 func (listener *CarbonserverListener) promCacheValidate(w http.ResponseWriter, r *http.Request) {
@@ -63,10 +82,14 @@ func (listener *CarbonserverListener) promCacheValidate(w http.ResponseWriter, r
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	for _, read := range reads {
+	var latestEnd int64
+	for i, read := range reads {
 		if read.Start == nil || read.End == nil || *read.Start > *read.End || read.Version == nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
+		}
+		if i == 0 || *read.End > latestEnd {
+			latestEnd = *read.End
 		}
 		for _, matcher := range read.Matchers {
 			if _, err := matcher.Compile(); err != nil {
@@ -77,21 +100,31 @@ func (listener *CarbonserverListener) promCacheValidate(w http.ResponseWriter, r
 	}
 
 	tenant := tenants[0]
-	parts, ok := listener.promSource(tenant).(*prompart.Reader)
+	source := listener.promSource(tenant)
+	versioned, ok := source.(promCacheVersioner)
 	if !ok {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
 	limits := listener.promQueryLimits.ForTenant(tenant)
-	version := parts.CacheVersion(tenant, limits.MaxSamples)
+	version := versioned.CacheVersion(tenant, limits.MaxSamples)
+	if version == "" {
+		if cutover, ok := source.(interface {
+			CacheVersionBefore(string, int64, int64) string
+		}); ok {
+			version = cutover.CacheVersionBefore(tenant, latestEnd, limits.MaxSamples)
+		}
+	}
 	if version == "" {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
 	key := "~" + cacheLimitsKey(limits)
 	plain, layout := version+key, version+promCacheLayout+key
+	_, mounted := source.(promSnapshotCacheReader)
+	allowPlain := !mounted && limits == (promwire.QueryLimits{})
 	for _, read := range reads {
-		if *read.Version != layout && (*read.Version != plain || limits != (promwire.QueryLimits{})) {
+		if *read.Version != layout && (!allowPlain || *read.Version != plain) {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}

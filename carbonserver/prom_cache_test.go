@@ -192,10 +192,11 @@ func TestPromCacheLimitsAndHistory(t *testing.T) {
 	listener.SetPromHistory(history)
 	mux = listener.newHTTPMux()
 	for _, mode := range []string{"1", "2"} {
-		version, _ := cacheFixtureToken(t, mux, selectFixtureTenant, mode)
-		if version != "" {
-			t.Fatalf("history Select returned %q", version)
+		mounted, _ := cacheFixtureToken(t, mux, selectFixtureTenant, mode)
+		if !strings.HasSuffix(mounted, "/layout~4/7") || mounted == version {
+			t.Fatalf("history Select returned %q", mounted)
 		}
+		checkCacheStatus(t, mux, http.MethodPost, selectFixtureTenant, cacheFixtureBody(t, mounted), http.StatusNoContent)
 	}
 	checkCacheStatus(t, mux, http.MethodPost, selectFixtureTenant, valid, http.StatusConflict)
 	checkCacheStatus(t, mux, http.MethodPost, other, otherValid, http.StatusNoContent)

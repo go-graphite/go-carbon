@@ -91,7 +91,6 @@ type promSourceChunkReader interface {
 
 func (listener *CarbonserverListener) promSource(tenant string) promReadSource {
 	if source, ok := listener.promHistory.CutoverReader(tenant, listener.promParts); ok {
-		// A native-only inventory version cannot validate a cutover read.
 		return source
 	}
 	if listener.promParts == nil || listener.promHistory.HasTenant(tenant) {
@@ -186,8 +185,10 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		xor := chunkMode == "xor"
 		pack := local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed"
 		parts, imported := source.(*prompart.Reader)
-		if imported {
-			cacheVersion = promSelectCacheVersion(r, parts, req.Tenant, limits)
+		var releaseCacheRead func()
+		ctx, cacheVersion, releaseCacheRead = promSelectCacheVersion(ctx, source, r.Header.Get(promCacheReadHeader), req.Tenant, req.End, limits)
+		if releaseCacheRead != nil {
+			defer releaseCacheRead()
 		}
 		// Mimir includes series whose chunks overlap the window even when
 		// the window contains no sample. Preserve those rows for local sample remote reads.
