@@ -80,10 +80,11 @@ func (r *Reader) ProbeFloatSamples(ctx context.Context, tenant, name string, tim
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if r.blocks == nil {
+	view := r.snapshotBlocks()
+	if view == nil {
 		return nil, os.ErrClosed
 	}
-	blocks := r.blocks
+	blocks := view
 	if skipIntake && exact && r.floatOwner {
 		blocks = blocks[:r.floatArchived]
 		if len(blocks) == 0 {
@@ -150,7 +151,7 @@ func (r *Reader) ProbeFloatSamples(ctx context.Context, tenant, name string, tim
 		}
 		// A tied NaN or signed zero can depend on which source enters
 		// the one-timestamp Select heap first. Resolve it on the same pin.
-		hit, err := r.resolveFloatProbe(ctx, plan, times[i], len(parsed))
+		hit, err := r.resolveFloatProbe(ctx, view, plan, times[i], len(parsed))
 		if err != nil {
 			return nil, err
 		}
@@ -159,11 +160,11 @@ func (r *Reader) ProbeFloatSamples(ctx context.Context, tenant, name string, tim
 	return scratch.hits, nil
 }
 
-func (r *Reader) resolveFloatProbe(ctx context.Context, plan selectPlan, time int64, labelCount int) (hit FloatProbeHit, err error) {
+func (r *Reader) resolveFloatProbe(ctx context.Context, blocks []sealedBlock, plan selectPlan, time int64, labelCount int) (hit FloatProbeHit, err error) {
 	req := prom.SelectRequest{Tenant: plan.tenant, Start: time, End: time}
 	plan.window = sourceWindow{time, time}
 	var accounting queryAccounting
-	err = r.visitPinnedSelect(ctx, req, r.blocks, plan, &accounting, func(sets []storage.SeriesSet, _ selectPlan, _ *publicprom.ReadWindows) error {
+	err = r.visitPinnedSelect(ctx, req, blocks, plan, &accounting, func(sets []storage.SeriesSet, _ selectPlan, _ *publicprom.ReadWindows) error {
 		return visitImportedSeries(ctx, sets, false, func(ls labels.Labels, samples []sample, _ bool) error {
 			if !hit.Present && ls.Len() == labelCount {
 				point := samples[0]

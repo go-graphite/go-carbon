@@ -46,8 +46,9 @@ func (r *Reader) snapshotFloatSealHead(count int) []floatSealHeadBlock {
 	// expiry can shift the inventory backing array once we drop the lock.
 	blocks := make([]floatSealHeadBlock, count)
 	r.mu.RLock()
+	view := r.snapshotBlocks()[r.floatSealed:]
 	for i := range blocks {
-		block := &r.blocks[r.floatSealed+i]
+		block := &view[i]
 		blocks[i] = floatSealHeadBlock{block.manifest.Tenant, &block.parts[0]}
 	}
 	r.mu.RUnlock()

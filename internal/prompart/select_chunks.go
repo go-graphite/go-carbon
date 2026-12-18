@@ -56,7 +56,7 @@ func (r *Reader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest,
 	if len(writable) != 0 && limits.MaxFetchedSeries > 0 {
 		accounting.series = make(map[string]labels.Labels)
 	}
-	err = r.visitPinnedSelect(ctx, req, blocks, plan, &accounting, func(sets []storage.SeriesSet, _ selectPlan, _ *publicprom.ReadWindows) error {
+	err = r.visitPinnedBlocks(ctx, req, blocks, head, plan, &accounting, func(sets []storage.SeriesSet, _ selectPlan, _ *publicprom.ReadWindows) error {
 		for _, set := range sets {
 			for set.Next() {
 				if err := ctx.Err(); err != nil {

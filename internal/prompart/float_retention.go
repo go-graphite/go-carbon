@@ -41,7 +41,7 @@ func (r *Reader) PlanFloatExpiry(now time.Time, retention func(string) time.Dura
 	defer r.mu.RUnlock()
 	result := make(map[FloatGeneration][]FloatExpiry)
 	cutoffs := make(map[string]time.Time)
-	for _, block := range r.blocks[:r.floatSealed] {
+	for _, block := range r.snapshotBlocks()[:r.floatSealed] {
 		if block.uploaded {
 			continue // Backfills have independent inventories and lifetimes.
 		}
@@ -83,7 +83,7 @@ func (s FloatSeal) WithoutExpiredFloatParts(expired map[v2part.PartID]struct{}) 
 // lock waits for queries that still hold the previous view, including lazy
 // reads that may not yet have opened the files.
 func (r *Reader) ExpireFloatParts(expired map[v2part.PartID]struct{}) error {
-	r.mu.Lock()
+	r.lockInventory()
 	var retired []sealedBlock
 	kept := r.blocks[:0]
 	for i, block := range r.blocks {
@@ -113,7 +113,7 @@ func (r *Reader) ExpireFloatParts(expired map[v2part.PartID]struct{}) error {
 	if len(retired) != 0 {
 		r.activeRetireVersion++
 	}
-	r.mu.Unlock()
+	r.unlockInventory()
 
 	var err error
 	for _, block := range retired {

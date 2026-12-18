@@ -162,14 +162,14 @@ func RetireFloatSeal(dir, indexes string, id v2part.PartID, first, last uint64) 
 // InstallFloatArchive replaces a prefix of recent sealed blocks without
 // touching newer seals or the head. Queries pin either complete inventory.
 func (r *Reader) InstallFloatArchive(archive FloatSeal, count int) error {
-	r.mu.Lock()
+	r.lockInventory()
 	start, end := r.floatArchived, r.floatArchived+count
 	retired := slices.Clone(r.blocks[start:end])
 	r.blocks = slices.Replace(r.blocks, start, end, archive.blocks...)
 	r.floatArchived += len(archive.blocks)
 	r.floatSealed += len(archive.blocks) - count
 	r.activeRetireVersion++
-	r.mu.Unlock()
+	r.unlockInventory()
 
 	var err error
 	for _, block := range retired {
@@ -183,7 +183,7 @@ func (r *Reader) InstallFloatArchive(archive FloatSeal, count int) error {
 func (r *Reader) HasSamplesBefore(tenant string, timestamp int64) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, block := range r.blocks {
+	for _, block := range r.snapshotBlocks() {
 		if block.manifest.Tenant != tenant {
 			continue
 		}

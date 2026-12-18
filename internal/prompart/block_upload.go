@@ -63,7 +63,7 @@ func uploadTenantKey(tenant string) string {
 func (s *UploadedBlocks) Published(tenant, id string) bool {
 	s.reader.mu.RLock()
 	defer s.reader.mu.RUnlock()
-	for _, b := range s.reader.blocks {
+	for _, b := range s.reader.snapshotBlocks() {
 		if b.uploaded && b.manifest.Tenant == tenant && b.manifest.Block == id {
 			return true
 		}
@@ -194,8 +194,8 @@ func (s *UploadedBlocks) open(ctx context.Context, dir, tenantKey, blockID strin
 }
 
 func (r *Reader) installUploadedBlock(b sealedBlock) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.lockInventory()
+	defer r.unlockInventory()
 	// The archive replaces recent intake seals after this prefix. Native
 	// seals preserve the entire committed prefix when replacing the head.
 	r.blocks = slices.Insert(r.blocks, r.floatArchived, b)

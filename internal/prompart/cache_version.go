@@ -29,13 +29,18 @@ type cacheVersions struct {
 func (r *Reader) CacheVersion(tenant string, maxSamples int64) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if !r.versions.enabled || r.blocks == nil {
+	if !r.versions.enabled {
+		return ""
+	}
+
+	blocks := r.snapshotBlocks()
+	if blocks == nil {
 		return ""
 	}
 
 	r.versions.once.Do(func() {
 		hashes := make(map[string]hash.Hash)
-		for _, block := range r.blocks {
+		for _, block := range blocks {
 			pin := block.manifestPin
 			if len(block.manifest.Parts) == 0 && pin == (v2part.Digest{}) {
 				continue
