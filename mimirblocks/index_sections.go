@@ -15,18 +15,18 @@ import (
 )
 
 const (
-	sectionsMagic = "MBIDX001"
+	sectionsMagic = "MBIDX002"
 	sectionsFixed = 40
 	sectionsExt   = ".sections"
 )
 
-// indexSections holds the original TSDB symbol and posting-offset records,
-// followed by a uint32 position per symbol. Series and postings lists still
-// use the verified page reader. Strings returned to callers own their bytes.
+// indexSections holds the original symbol records, their dense position table,
+// and independently compressed pages of the postings-offset table. Series and
+// postings lists still use the verified remote page reader.
 type indexSections struct {
 	file     *fileutil.MmapFile
 	symbols  []byte
-	postings []byte
+	postings postingsPages
 	offsets  []byte
 }
 
@@ -48,8 +48,38 @@ func sectionSize(h *mappedHeader) (symbols, postings, size int64) {
 		symbols = h.SymbolEnd - h.symbolOffset(0)
 	}
 	postings = h.TableEnd - (h.PostingsEnd + 8)
-	size = sectionsFixed + symbols + postings + int64(h.SymbolCount)*4
+	size = sectionsCapacity(symbols, postings, h.SymbolCount)
 	return
+}
+
+// Reserve the full build size, including the uncompressed input.
+func sectionsCapacity(symbols, postings int64, count uint32) int64 {
+	return sectionsFixed + symbols + int64(count)*4 + postingsDirectoryBytes(postings) + postings
+}
+
+// Disk admission stays conservative across restarts. A corrupt file is
+// replaceable under the same reservation, including the temporary raw table.
+func restoredSectionsCost(name string, size int64) int64 {
+	f, err := os.Open(name)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	var header [sectionsFixed]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil || string(header[:8]) != sectionsMagic {
+		return 0
+	}
+	symbols := binary.LittleEndian.Uint64(header[8:])
+	postings := binary.LittleEndian.Uint64(header[16:])
+	count := binary.LittleEndian.Uint64(header[24:])
+	if symbols > uint64(^uint32(0)) || postings > uint64(^uint32(0)) || count > uint64(^uint32(0)) {
+		return 0
+	}
+	capacity := sectionsCapacity(int64(symbols), int64(postings), uint32(count))
+	if size < capacity-int64(postings) || size > capacity {
+		return 0
+	}
+	return diskPageCost(capacity)
 }
 
 func openIndexSections(ctx context.Context, name string, o *remoteObject, h *mappedHeader) (*indexSections, error) {
@@ -72,13 +102,13 @@ func openIndexSections(ctx context.Context, name string, o *remoteObject, h *map
 	}
 	symBytes := int64(binary.LittleEndian.Uint64(header[8:]))
 	postBytes := h.TableEnd - (h.PostingsEnd + 8)
+	postStart := sectionsCapacity(symBytes, postBytes, h.SymbolCount) - postBytes
 	if string(header[:8]) != sectionsMagic || symBytes < 0 ||
 		(h.SymbolCount > 0 && symBytes != h.SymbolEnd-h.symbolOffset(0)) ||
 		(h.SymbolCount == 0 && symBytes != 0) || postBytes < 0 ||
 		binary.LittleEndian.Uint64(header[16:]) != uint64(postBytes) ||
 		binary.LittleEndian.Uint64(header[24:]) != uint64(h.SymbolCount) ||
-		symBytes > info.Size()-sectionsFixed || postBytes > info.Size()-sectionsFixed-symBytes ||
-		info.Size()-sectionsFixed-symBytes-postBytes != int64(h.SymbolCount)*4 {
+		postStart > info.Size() || info.Size()-postStart > postBytes {
 		return nil, errSparseHeader
 	}
 	crc, err := sectionsCRC(ctx, f, info.Size(), header[:32], o)
@@ -96,9 +126,13 @@ func openIndexSections(ctx context.Context, name string, o *remoteObject, h *map
 	if int64(len(data)) != info.Size() {
 		return nil, errors.Join(errSparseHeader, file.Close())
 	}
-	post := sectionsFixed + symBytes
-	offsets := post + postBytes
-	return &indexSections{file, data[sectionsFixed:post], data[post:offsets], data[offsets:]}, nil
+	offsets := sectionsFixed + symBytes
+	directory := offsets + int64(h.SymbolCount)*4
+	postings := postingsPages{postBytes, data[directory:postStart], data[postStart:]}
+	if !postings.valid() {
+		return nil, errors.Join(errSparseHeader, file.Close())
+	}
+	return &indexSections{file, data[sectionsFixed:offsets], postings, data[offsets:directory]}, nil
 }
 
 // Validate using capped streaming reads so startup does not fault the entire
@@ -122,8 +156,8 @@ func sectionsCRC(ctx context.Context, f *os.File, size int64, layout []byte, o *
 	return crc.Sum32(), nil
 }
 
-// buildIndexSections copies the two TOC-bounded payloads. Complete files use
-// the same ETag-bound layout as the original index-sections cache.
+// buildIndexSections downloads the two TOC-bounded payloads, verifies their
+// checksums and publishes the compact sidecar when it is complete.
 func buildIndexSections(ctx context.Context, name string, o *remoteObject, h *mappedHeader) error {
 	toc, err := readIndexTOC(ctx, o)
 	if err != nil {
@@ -155,7 +189,7 @@ func buildIndexSections(ctx context.Context, name string, o *remoteObject, h *ma
 	if err := f.Truncate(size); err != nil {
 		return err
 	}
-	postStart := int64(sectionsFixed) + symBytes
+	postStart := size - postBytes
 	g, download := errgroup.WithContext(ctx)
 	// Two builds share the tenant's GET semaphore, leaving room for queries.
 	g.SetLimit(3)
@@ -184,7 +218,11 @@ func buildIndexSections(ctx context.Context, name string, o *remoteObject, h *ma
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := finishIndexSections(ctx, f, o, h, symbols, postings, postCount); err != nil {
+	size, err = finishIndexSections(ctx, f, o, h, symbols, postings, postCount)
+	if err != nil {
+		return err
+	}
+	if err := f.Truncate(size); err != nil {
 		return err
 	}
 	var header [sectionsFixed]byte
@@ -208,45 +246,48 @@ func buildIndexSections(ctx context.Context, name string, o *remoteObject, h *ma
 
 const sectionReadBytes = 16 << 20
 
-func finishIndexSections(ctx context.Context, f *os.File, o *remoteObject, h *mappedHeader, symbols, postings *indexCursor, postCount uint32) error {
+func finishIndexSections(ctx context.Context, f *os.File, o *remoteObject, h *mappedHeader, symbols, postings *indexCursor, postCount uint32) (int64, error) {
 	file, err := fileutil.OpenMmapFile(f.Name())
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer file.Close()
-	symBytes, postBytes, _ := sectionSize(h)
-	postStart := sectionsFixed + symBytes
-	offsetStart := postStart + postBytes
+	symBytes, postBytes, size := sectionSize(h)
+	offsetStart := sectionsFixed + symBytes
+	postStart := size - postBytes
 	data := file.Bytes()
-	symbolData, postingData := data[sectionsFixed:postStart], data[postStart:offsetStart]
+	symbolData, postingData := data[sectionsFixed:offsetStart], data[postStart:]
 	if err := verifySectionBytes(ctx, o, symbols.end, h.SymbolCount, symbolData); err != nil {
-		return err
+		return 0, err
 	}
 	if err := verifySectionBytes(ctx, o, postings.end, postCount, postingData); err != nil {
-		return err
+		return 0, err
 	}
 	c := indexCursor{ctx: ctx, object: o, pos: symbols.pos, end: symbols.end, buf: symbolData}
 	offsets := bufio.NewWriterSize(io.NewOffsetWriter(f, offsetStart), 128<<10)
 	var word [4]byte
 	for ref := uint32(0); ref < h.SymbolCount; ref++ {
 		if ref%symbolStride == 0 && c.pos != h.symbolOffset(ref/symbolStride) {
-			return errSparseHeader
+			return 0, errSparseHeader
 		}
 		if ref%4096 == 0 && ctx.Err() != nil {
-			return ctx.Err()
+			return 0, ctx.Err()
 		}
 		binary.LittleEndian.PutUint32(word[:], uint32(c.pos-symbols.pos))
 		if _, err := offsets.Write(word[:]); err != nil {
-			return err
+			return 0, err
 		}
 		if _, err := c.str(); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if c.pos != c.end {
-		return errSparseHeader
+		return 0, errSparseHeader
 	}
-	return offsets.Flush()
+	if err := offsets.Flush(); err != nil {
+		return 0, err
+	}
+	return packPostings(ctx, f, offsetStart+int64(h.SymbolCount)*4, postStart, postingData)
 }
 
 func verifySectionBytes(ctx context.Context, o *remoteObject, end int64, count uint32, data []byte) error {

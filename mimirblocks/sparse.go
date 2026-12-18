@@ -43,6 +43,8 @@ type postingAnchor struct {
 type indexCursor struct {
 	ctx      context.Context
 	object   *remoteObject
+	local    *postingsPages
+	base     int64
 	pos, end int64
 	buf      []byte
 	checksum hash.Hash32
@@ -56,7 +58,9 @@ func (c *indexCursor) take(n int) ([]byte, error) {
 	if len(c.buf) < n {
 		var b []byte
 		var err error
-		if c.checksum != nil {
+		if c.local != nil {
+			b, err = c.local.read(c.ctx, c.pos-c.base, n)
+		} else if c.checksum != nil {
 			c.hashConsumed()
 			b, err = c.object.get(c.ctx, c.pos, min(c.end-c.pos, scanBytes))
 		} else {
