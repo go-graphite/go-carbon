@@ -376,3 +376,21 @@ func TestLazyBlockDemandSharesWarmOpen(t *testing.T) {
 		t.Fatal("duplicate HEAD for newest block")
 	}
 }
+
+func TestLazyBlockStartsWarmingAtPublication(t *testing.T) {
+	touched := make(chan struct{}, 1)
+	f := newLazyFixture(t, 1, "series", func(r *http.Request) error {
+		if r.Method == http.MethodHead && strings.HasSuffix(r.URL.Path, "/index") {
+			touched <- struct{}{}
+		}
+		return nil
+	})
+	s, snapshot := f.open(t)
+	s.Warm(snapshot)
+	select {
+	case <-touched:
+	case <-time.After(750 * time.Millisecond):
+		t.Fatal("publication did not start warming")
+	}
+	lazyMetric(t, snapshot.Blocks[0], "series0")
+}
