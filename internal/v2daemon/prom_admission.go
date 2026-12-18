@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 )
 
 type promSeriesLimitIndex struct {
@@ -82,11 +83,23 @@ type promIngesterError struct{ text string }
 func (e *promIngesterError) Error() string      { return e.text }
 func (e *promIngesterError) PromIngesterError() {}
 
-func promWriteItems(req promRequest) int {
-	items := len(req.aux.Metadata)
-	for _, series := range req.batch {
-		items += len(series.Data) + len(series.Samples)
+func (req promRequest) writeRoute() prommetrics.WriteRoute {
+	if req.otlp {
+		return prommetrics.OTLP
 	}
+	return prommetrics.RemoteWrite
+}
+
+func promWriteSamples(req promRequest) int {
+	count := 0
+	for _, series := range req.batch {
+		count += len(series.Data) + len(series.Samples)
+	}
+	return count
+}
+
+func promWriteItems(req promRequest) int {
+	items := len(req.aux.Metadata) + promWriteSamples(req)
 	for _, series := range req.aux.Series {
 		items += len(series.Exemplars)
 	}

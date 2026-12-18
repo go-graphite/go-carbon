@@ -21,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/s3store"
 )
 
@@ -40,6 +41,7 @@ var (
 )
 
 type IntakeJournalConfig struct {
+	Metrics         *prommetrics.Owner
 	Client          s3store.Config
 	Bucket, Prefix  string
 	Timeout         time.Duration
@@ -66,6 +68,7 @@ func (cfg IntakeJournalConfig) Validate() error {
 // IntakeJournal addresses one ordered stream. Its owner key and immutable
 // groups share an exclusive prefix. Each opened owner has its own lease.
 type IntakeJournal struct {
+	metrics      *prommetrics.Owner
 	client       *s3.Client
 	bucket, base string
 	timeout      time.Duration
@@ -75,6 +78,10 @@ func OpenIntakeJournal(ctx context.Context, cfg IntakeJournalConfig) (*IntakeJou
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if cfg.Metrics != nil {
+		cfg.Client.APIOptions = append(cfg.Client.APIOptions, cfg.Metrics.S3APIOption(prommetrics.Journal))
+		cfg.Metrics.EnableObject(prommetrics.JournalLease)
+	}
 	client, err := s3store.NewDefaultClient(ctx, cfg.Client)
 	if err != nil {
 		return nil, err
@@ -83,7 +90,7 @@ func OpenIntakeJournal(ctx context.Context, cfg IntakeJournalConfig) (*IntakeJou
 	if timeout == 0 {
 		timeout = 5 * time.Second
 	}
-	return &IntakeJournal{client: client, bucket: cfg.Bucket, base: "prom-journal-v1/" + cfg.Prefix + "/", timeout: timeout}, nil
+	return &IntakeJournal{metrics: cfg.Metrics, client: client, bucket: cfg.Bucket, base: "prom-journal-v1/" + cfg.Prefix + "/", timeout: timeout}, nil
 }
 
 // IntakeJournalLease is used by one serialized owner during recovery and
@@ -101,7 +108,11 @@ func (s *IntakeJournal) Claim(ctx context.Context) (*IntakeJournalLease, error) 
 	return s.claim(ctx, nil, false, false)
 }
 
-func (s *IntakeJournal) claim(ctx context.Context, checkpoint *intakeCheckpointLease, local, requireExisting bool) (*IntakeJournalLease, error) {
+func (s *IntakeJournal) claim(ctx context.Context, checkpoint *intakeCheckpointLease, local, requireExisting bool) (_ *IntakeJournalLease, err error) {
+	if s.metrics != nil {
+		ctx = prommetrics.WithOperation(ctx, prommetrics.JournalLease)
+		defer func() { s.metrics.FinishObject(prommetrics.JournalLease, err) }()
+	}
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	out, err := s.get(ctx, "owner")
@@ -200,7 +211,11 @@ func (l *IntakeJournalLease) check(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, min(l.journal.timeout, intakeLeaseSafe-age))
 	defer cancel()
+	if l.journal.metrics != nil {
+		ctx = prommetrics.WithOperation(ctx, prommetrics.JournalLease)
+	}
 	err := l.update(ctx, "active")
+	l.journal.metrics.FinishObject(prommetrics.JournalLease, err)
 	if intakePrecondition(err) {
 		return ErrIntakeFenced
 	}
@@ -214,7 +229,11 @@ func (l *IntakeJournalLease) Close() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), l.journal.timeout)
 	defer cancel()
+	if l.journal.metrics != nil {
+		ctx = prommetrics.WithOperation(ctx, prommetrics.JournalLease)
+	}
 	err := l.update(ctx, "released")
+	l.journal.metrics.FinishObject(prommetrics.JournalLease, err)
 	if intakePrecondition(err) {
 		return ErrIntakeFenced
 	}

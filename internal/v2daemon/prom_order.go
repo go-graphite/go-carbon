@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/points"
 	publicprom "github.com/go-graphite/go-carbon/prom"
@@ -26,6 +27,8 @@ func promSubtract(timestamp, millis int64) int64 {
 }
 
 type promHeadAdmission struct {
+	metrics         *prommetrics.Owner
+	route           prommetrics.WriteRoute
 	tenant          string
 	receipt         promReceiptBatch
 	otlp            bool
@@ -52,6 +55,7 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted *promAccepte
 	head := p.headCensus(req.tenant)
 	previousMin, previousFloor := head.minimum, head.floor
 	a := promHeadAdmission{
+		metrics: p.metrics, route: req.writeRoute(),
 		tenant: req.tenant, receipt: p.latest.receiptBatch(req.tenant, req.arrival), otlp: req.otlp,
 		minimum: max(minimum, head.floor), cutoff: cutoff, maximum: maximum, hasMax: hasMax,
 		head: head, lateProbe: new(promLateProbe), accepted: accepted, batch: make([]prom.WriteSeries, 0, len(req.batch)),
@@ -74,6 +78,7 @@ func (p *PrometheusStore) admitPrometheus(req promRequest, accepted *promAccepte
 			if !req.otlp && !occupied && len(series.Data)+len(series.Samples) != 0 {
 				if err := p.checkSeriesLimit(census, limits, req.tenant, series.Name); err != nil {
 					a.reject(err)
+					a.metrics.Reject(a.route, prommetrics.SeriesLimit, len(series.Data)+len(series.Samples))
 					continue
 				}
 			}
@@ -114,8 +119,10 @@ func (a *promHeadAdmission) noteLatest(timestamp int64) {
 func (p *PrometheusStore) trimPromSeries(a *promHeadAdmission, series prom.WriteSeries) prom.WriteSeries {
 	if cutover, ok := p.cutover[a.tenant]; ok {
 		var rejected error
+		before := len(series.Data) + len(series.Samples)
 		series, rejected = freezePrometheusHistory(a.tenant, series, cutover)
 		a.reject(rejected)
+		a.metrics.Reject(a.route, prommetrics.HistoryCutover, before-len(series.Data)-len(series.Samples))
 	}
 	return series
 }
@@ -125,7 +132,7 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 	hadPoint := found
 	headAppend := newPromHeadAppend()
 	if len(series.Samples) != 0 {
-		admitted, last, ingested, rejected, err := p.admitTyped(a.tenant, series, key, previous, found, a.minimum, a.cutoff, a.accepted, a.receipt, a.otlp, &headAppend)
+		admitted, last, ingested, rejected, err := p.admitTyped(a.tenant, series, key, previous, found, a.minimum, a.cutoff, a.accepted, a.receipt, a.otlp, &headAppend, a)
 		a.reject(rejected)
 		if err != nil {
 			return err
@@ -162,6 +169,8 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 			if !latestHistogram && math.Float64bits(point.Value) == math.Float64bits(latest.Value) {
 				duplicate = true
 				a.ingested++
+			} else {
+				a.metrics.Reject(a.route, prommetrics.DuplicateTime, 1)
 			}
 			continue
 		case (point.Timestamp < a.minimum || found && point.Timestamp < latest.Timestamp) &&
@@ -169,6 +178,7 @@ func (p *PrometheusStore) appendPromSeries(a *promHeadAdmission, series prom.Wri
 			if a.rejected == nil {
 				a.rejected = p.promOutOfOrderError(a.tenant, series.Name, point.Timestamp, a.minimum, a.otlp)
 			}
+			a.metrics.Reject(a.route, prommetrics.OutOfOrder, 1)
 			headAppend.empty = p.window > 0
 			continue
 		case point.Timestamp >= a.minimum && (!found || point.Timestamp > latest.Timestamp):

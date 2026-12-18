@@ -7,6 +7,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -216,6 +219,12 @@ func TestS3SealPublicationAndRefresh(t *testing.T) {
 	var store publicationS3
 	cfg := store.endpoint(t)
 	cfg.RefreshInterval = 5 * time.Millisecond
+	reg := prometheus.NewPedanticRegistry()
+	var err error
+	cfg.Metrics, err = prommetrics.NewOwner(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	r := NewFloatReader(ReaderOptions{})
 	t.Cleanup(func() { _ = r.Close() })
 	writer, err := OpenS3BlockPublisher(S3BlockUploadConfig{Read: cfg}, r, ReaderOptions{})
@@ -325,6 +334,24 @@ func TestS3SealPublicationAndRefresh(t *testing.T) {
 			t.Fatalf("%s sample bounds: %v, %v", test.name, rows, err)
 		}
 	}
+	response := httptest.NewRecorder()
+	promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(response, httptest.NewRequest("GET", "/metrics", nil))
+	got := response.Body.String()
+	for _, metric := range []string{
+		`prom_s3_operation_attempts_total{method="get",operation="seal_upload",outcome="not_found"} 3`,
+		`prom_s3_operation_attempts_total{method="put",operation="seal_upload",outcome="success"} `,
+		`prom_s3_operation_attempts_total{method="list",operation="refresh",outcome="success"} `,
+		`prom_s3_operation_attempts_total{method="get",operation="reader",outcome="success"} `,
+		`prom_s3_operation_failures_total{operation="seal_upload",outcome="error"} 0`,
+		`prom_s3_operation_last_success_timestamp_seconds{operation="seal_upload"} `,
+		`prom_s3_operation_last_success_timestamp_seconds{operation="refresh"} `,
+		`prom_s3_operation_last_success_timestamp_seconds{operation="reader"} `,
+	} {
+		if !strings.Contains(got, metric) {
+			t.Errorf("missing %s in exposition", metric)
+		}
+	}
+
 }
 
 func TestS3BlockPublicationTimeout(t *testing.T) {

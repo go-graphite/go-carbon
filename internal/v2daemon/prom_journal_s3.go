@@ -10,9 +10,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
@@ -72,7 +74,9 @@ func (p *PrometheusStore) openJournalArchive(ctx context.Context, cfg *prompart.
 	if err := p.bindJournal(cfg); err != nil || cfg == nil {
 		return err
 	}
-	archive, err := prompart.OpenIntakeJournal(ctx, *cfg)
+	journal := *cfg
+	journal.Metrics = p.metrics
+	archive, err := prompart.OpenIntakeJournal(ctx, journal)
 	if err != nil {
 		return err
 	}
@@ -176,11 +180,19 @@ func (p *PrometheusStore) writePromJournal(first uint64, payloads [][]byte) erro
 		return p.writer.Write(path, first, payloads)
 	}
 	return p.writer.WriteBefore(path, first, payloads, func(frame []byte) error {
+		var start time.Time
+		if p.metrics != nil {
+			start = time.Now()
+		}
 		var err error
 		if p.checkpointPrefix == "" {
 			err = p.journalLease.Commit(context.Background(), name, frame)
 		} else {
 			err = p.journalLease.CommitCheckpointGroup(context.Background(), name, first, first+uint64(len(payloads))-1, frame)
+		}
+		if p.metrics != nil {
+			p.metrics.ObserveJournalReceipt(start, err)
+			p.metrics.FinishObject(prommetrics.Journal, err)
 		}
 		switch {
 		case err == nil:

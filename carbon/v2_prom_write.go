@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/v2daemon"
 	promreceiver "github.com/go-graphite/go-carbon/receiver/prometheus"
@@ -185,13 +186,20 @@ func (app *App) startV2PromWritable() error {
 			cfg.Cutover[tenant] = *mount.CutoverMS
 		}
 	}
+	if app.Config.Prometheus.Enabled && app.PromRegisterer != nil {
+		app.promWriteMetrics, err = prommetrics.NewOwner(app.PromRegisterer)
+		if err != nil {
+			return fmt.Errorf("register Prometheus owner metrics: %w", err)
+		}
+		cfg.Metrics = app.promWriteMetrics
+	}
 	ctx := context.Background()
 	owner, err := v2daemon.OpenPrometheusStore(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	app.promWriteOwner = owner
-	history, err := v.openPromHistory(ctx)
+	history, err := v.openPromHistory(ctx, cfg.Metrics)
 	if err != nil {
 		return err
 	}
@@ -200,6 +208,7 @@ func (app *App) startV2PromWritable() error {
 	}
 	receiverOptions := options.Options
 	receiverOptions.Limits = cfg.Limits
+	receiverOptions.Metrics = cfg.Metrics
 	app.promWriteReceiver, err = promreceiver.New(receiverOptions, owner)
 	if err != nil {
 		return err
@@ -231,5 +240,9 @@ func (app *App) stopV2PromWritable() {
 			zapwriter.Logger("app").Error("close writable Prometheus owner", zap.Error(err))
 		}
 		app.promWriteOwner = nil
+	}
+	if app.promWriteMetrics != nil {
+		app.promWriteMetrics.Unregister(app.PromRegisterer)
+		app.promWriteMetrics = nil
 	}
 }

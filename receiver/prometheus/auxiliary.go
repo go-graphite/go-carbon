@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -19,16 +20,19 @@ func (c *writeSeriesCollector) addTyped(ls []prom.Label, series prom.WriteSeries
 	}
 	name, ls := c.seriesName(ls)
 	if name == "" {
+		c.metrics.Reject(c.route, prommetrics.InvalidLabels, len(series.Data)+len(series.Samples))
 		return
 	}
 	series.Name = name
 	for _, point := range series.Data {
 		if !c.validTimestamp(ls, point.Timestamp) {
+			c.metrics.Reject(c.route, prommetrics.InvalidTime, len(series.Data)+len(series.Samples))
 			return
 		}
 	}
 	for _, sample := range series.Samples {
 		if !c.validTimestamp(ls, sample.Timestamp) {
+			c.metrics.Reject(c.route, prommetrics.InvalidTime, len(series.Data)+len(series.Samples))
 			return
 		}
 		if h := sample.Histogram; h != nil {
@@ -39,6 +43,7 @@ func (c *writeSeriesCollector) addTyped(ls []prom.Label, series prom.WriteSeries
 				schema = h.Float.Schema
 			}
 			if !histogram.IsExponentialSchema(schema) && !histogram.IsCustomBucketsSchema(schema) {
+				c.metrics.Reject(c.route, prommetrics.InvalidHistogram, len(series.Data)+len(series.Samples))
 				c.reject(fmt.Errorf("received a native histogram sample with an invalid schema: %d (err-mimir-invalid-native-histogram-schema)", schema))
 				return
 			}

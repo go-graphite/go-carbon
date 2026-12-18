@@ -18,6 +18,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"golang.org/x/sync/errgroup"
 )
@@ -53,6 +54,9 @@ func OpenS3BlockPublisher(cfg S3BlockUploadConfig, r *Reader, options ReaderOpti
 	source, err := newS3ReadSource(cfg.Read, r, options)
 	if err != nil {
 		return nil, err
+	}
+	if source.metrics != nil {
+		source.metrics.EnableObject(prommetrics.SealUpload)
 	}
 	workers := cfg.ConcurrentPuts
 	if workers == 0 {
@@ -136,7 +140,11 @@ func (p *S3BlockPublisher) sealKey(owner v2part.PartID, last uint64) string {
 
 // VerifySealCommit checks the original manifest pin when local retention has
 // already removed payloads that a first publication would need.
-func (p *S3BlockPublisher) VerifySealCommit(ctx context.Context, owner v2part.PartID, last uint64, pin v2part.Digest) error {
+func (p *S3BlockPublisher) VerifySealCommit(ctx context.Context, owner v2part.PartID, last uint64, pin v2part.Digest) (err error) {
+	if p.source.metrics != nil {
+		ctx = prommetrics.WithOperation(ctx, prommetrics.SealUpload)
+		defer func() { p.source.metrics.FinishObject(prommetrics.SealUpload, err) }()
+	}
 	ctx, cancel := context.WithTimeout(ctx, p.source.timeout)
 	defer cancel()
 	return p.verifyCommit(ctx, p.sealKey(owner, last), pin)
@@ -153,11 +161,15 @@ func (p *S3BlockPublisher) verifyCommit(ctx context.Context, key string, pin v2p
 	return nil
 }
 
-func (p *S3BlockPublisher) publish(ctx context.Context, root *os.Root, shard string, raw []byte, parts []publicationPart, fence func(context.Context) (context.Context, context.CancelFunc, error)) error {
+func (p *S3BlockPublisher) publish(ctx context.Context, root *os.Root, shard string, raw []byte, parts []publicationPart, fence func(context.Context) (context.Context, context.CancelFunc, error)) (err error) {
+	if p.source.metrics != nil {
+		ctx = prommetrics.WithOperation(ctx, prommetrics.SealUpload)
+		defer func() { p.source.metrics.FinishObject(prommetrics.SealUpload, err) }()
+	}
 	ctx, cancel := context.WithTimeout(ctx, p.limit)
 	defer cancel()
 	pin := sha256.Sum256(raw)
-	err := p.verifyCommit(ctx, shard, pin)
+	err = p.verifyCommit(ctx, shard, pin)
 	if err == nil {
 		return nil
 	}
@@ -271,7 +283,11 @@ var ErrUploadPublication = errors.New("Prometheus S3 upload publication unavaila
 
 // EnableS3 mounts remote commits before the upload API resumes accepted
 // finishes. A previously committed local upload is published under the same ID.
-func (s *UploadedBlocks) EnableS3(ctx context.Context, publisher *S3BlockPublisher) error {
+func (s *UploadedBlocks) EnableS3(ctx context.Context, publisher *S3BlockPublisher) (err error) {
+	if publisher.source.metrics != nil {
+		ctx = prommetrics.WithOperation(ctx, prommetrics.Refresh)
+		defer func() { publisher.source.metrics.FinishObject(prommetrics.Refresh, err) }()
+	}
 	ctx, cancel := context.WithTimeout(ctx, publisher.limit)
 	defer cancel()
 	for _, block := range s.reader.blocks {

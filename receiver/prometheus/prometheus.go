@@ -21,6 +21,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prom/rulergen"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/golang/snappy"
 )
@@ -59,11 +60,13 @@ type Options struct {
 	MaxLabels        uint32                  `toml:"max-label-names-per-series,omitempty"`
 	MaxExemplars     int                     `toml:"max-global-exemplars-per-user,omitempty"`
 	Limits           *prom.WriteLimitPolicy  `toml:"-"`
+	Metrics          *prommetrics.Owner      `toml:"-"`
 	MaxMessageSize   uint32                  `toml:"max-message-size,omitempty"`
 }
 
 type Receiver struct {
 	sink        Sink
+	metrics     *prommetrics.Owner
 	rulerSink   rulerGenerationSink
 	rulerTokens map[string][sha256.Size]byte
 	now         func() time.Time
@@ -166,16 +169,17 @@ func New(options Options, sink Sink) (*Receiver, error) {
 		maxLabels = 30
 	}
 	rcv := &Receiver{
-		sink: sink, now: time.Now, header: header, tokens: tokens, maxSize: maxSize, maxLabels: maxLabels, limits: options.Limits, exemplars: options.MaxExemplars > 0,
+		sink: sink, metrics: options.Metrics, now: time.Now, header: header, tokens: tokens, maxSize: maxSize, maxLabels: maxLabels, limits: options.Limits, exemplars: options.MaxExemplars > 0,
 		buffers: make(chan *writeBuffer, 8), requests: make(chan struct{}, 32),
 		listener: listener, done: make(chan struct{}),
 		rulerSink: rulerSink, rulerTokens: rulerTokens,
 	}
 	mux := http.NewServeMux()
-	mux.Handle("POST /api/v1/push", rcv)
-	mux.Handle("POST /api/v1/write", rcv)
+	write := rcv.observeWrite(prommetrics.RemoteWrite, rcv.ServeHTTP)
+	mux.HandleFunc("POST /api/v1/push", write)
+	mux.HandleFunc("POST /api/v1/write", write)
 	if otlp != nil {
-		mux.HandleFunc("/otlp/v1/metrics", rcv.otlpHandler(*otlp, otlpSink))
+		mux.HandleFunc("/otlp/v1/metrics", rcv.observeWrite(prommetrics.OTLP, rcv.otlpHandler(*otlp, otlpSink)))
 	}
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "ready\n")
@@ -332,7 +336,9 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	collector := newWriteCollector(tenant, rcv.now(), rcv.maxLabels, false, rcv.limits.Snapshot().ForTenant(tenant))
+	collector.metrics, collector.route = rcv.metrics, prommetrics.RemoteWrite
 	if stamp != nil {
+		excludeWriteSLI(w)
 		rcv.writeRuler(w, r, *stamp, buffer.raw, collector)
 		return
 	}
@@ -366,6 +372,9 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var rejected, err error
+		if collector.rule {
+			excludeWriteSLI(w)
+		}
 		if len(collector.batch) != 0 || !aux.Empty() {
 			rejected, err = appendWriteV1(r.Context(), typed, collector, aux)
 		}
@@ -375,6 +384,9 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	if collector.rule {
+		excludeWriteSLI(w)
 	}
 	var rejected, commitErr error
 	if len(collector.batch) != 0 {

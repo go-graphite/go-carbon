@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/carbonserver"
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"
@@ -197,7 +198,7 @@ func (app *App) startV2PromReadOnly() error {
 	if config.PromPartsS3 != nil && config.PromPartsS3.CacheBytes > 0 {
 		zapwriter.Logger("app").Info("Opened cached Prometheus S3 inventory", zap.Uint64("inventory_bytes_hashed", parts.S3StartupBytesHashed()))
 	}
-	history, err := config.openPromHistory(ctx)
+	history, err := config.openPromHistory(ctx, nil)
 	if err != nil {
 		if parts != nil {
 			err = errors.Join(err, parts.Close())
@@ -207,13 +208,18 @@ func (app *App) startV2PromReadOnly() error {
 	return app.startPromCarbonserver(parts, history, policy)
 }
 
-func (v *v2Config) openPromHistory(ctx context.Context) (*prompart.HistoryReader, error) {
+func (v *v2Config) openPromHistory(ctx context.Context, metrics *prommetrics.Owner) (*prompart.HistoryReader, error) {
 	if v.PromHistory == nil || len(v.PromHistory.Tenants) == 0 {
 		return nil, nil
 	}
 	sources := make(map[string]prompart.HistorySource, len(v.PromHistory.Tenants))
 	for tenant, mount := range v.PromHistory.Tenants {
-		sources[tenant] = mount.source()
+		source := mount.source()
+		if metrics != nil && source.S3Bucket != nil {
+			client := &source.S3Bucket.Client
+			client.APIOptions = append(client.APIOptions, metrics.S3APIOption(prommetrics.Reader), metrics.ObserveRead)
+		}
+		sources[tenant] = source
 	}
 	history, err := prompart.OpenHistorySources(ctx, sources)
 	if err != nil {

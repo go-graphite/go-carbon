@@ -40,7 +40,9 @@ func (p *PrometheusStore) openBlockPublication(cfg PrometheusConfig) error {
 	if cfg.BlockS3 == nil {
 		return nil
 	}
-	publisher, err := prompart.OpenS3BlockPublisher(*cfg.BlockS3, p.reader, cfg.Reader)
+	upload := *cfg.BlockS3
+	upload.Read.Metrics = p.metrics
+	publisher, err := prompart.OpenS3BlockPublisher(upload, p.reader, cfg.Reader)
 	if err != nil {
 		return err
 	}

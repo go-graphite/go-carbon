@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/klauspost/compress/zstd"
 	"github.com/pierrec/lz4/v4"
 	"github.com/prometheus/otlptranslator"
@@ -180,6 +181,7 @@ func (rcv *Receiver) serveOTLP(w http.ResponseWriter, r *http.Request, settings 
 	}
 
 	collector := newWriteCollector(tenant, rcv.now(), rcv.maxLabels, settings.AllowUTF8, nil)
+	collector.metrics, collector.route = rcv.metrics, prommetrics.OTLP
 	aux := app.collect(&collector)
 	var rejected error
 	if len(collector.batch) != 0 || !aux.Empty() {
@@ -199,6 +201,7 @@ func (rcv *Receiver) serveOTLP(w http.ResponseWriter, r *http.Request, settings 
 		fail(http.StatusBadRequest, codes.InvalidArgument, collector.rejected)
 	case rejected != nil:
 		writeOTLPPartial(w, contentType, rejected)
+		rcv.metrics.PartialSuccess()
 	case conversionErr != nil:
 		message := otlpConversionMessage(conversionErr)
 		fail(http.StatusBadRequest, codes.Code(http.StatusBadRequest), errors.New(message))
