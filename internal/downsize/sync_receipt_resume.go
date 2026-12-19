@@ -120,10 +120,18 @@ func (s *syncer) replayVerifyRound(ctx context.Context, round int, set syncNameS
 	work, cancel := context.WithCancel(ctx)
 	group, work := errgroup.WithContext(work)
 	jobs := make(chan repairJob)
+	ingest := s.o.verifyIngest
+	var stopIngest func()
+	defer func() {
+		if stopIngest != nil {
+			stopIngest()
+		}
+	}()
 	for range s.o.verifyConcurrency() {
 		group.Go(func() error {
 			for jb := range jobs {
 				if work.Err() != nil {
+					ingest.release()
 					return work.Err()
 				}
 				for i, n := range jb.names {
@@ -136,6 +144,7 @@ func (s *syncer) replayVerifyRound(ctx context.Context, round int, set syncNameS
 					s.masks.Delete(n)
 				}
 				if err != nil {
+					ingest.release()
 					return err
 				}
 				r.Kind, r.Round, r.Identity = "receipt-reverified", round, jb.key
@@ -143,9 +152,11 @@ func (s *syncer) replayVerifyRound(ctx context.Context, round int, set syncNameS
 				r.InvalidationReason = jb.reason
 				r.Work = s.redo.cleanWork(workCtx, r)
 				if err := s.j.append(r); err != nil {
+					ingest.release()
 					return err
 				}
 				collect(r)
+				ingest.release()
 			}
 			return nil
 		})
@@ -220,10 +231,12 @@ func (s *syncer) replayVerifyRound(ctx context.Context, round int, set syncNameS
 		}
 		for start := 0; start < len(names); start += max(1, s.o.batch) {
 			end := min(start+max(1, s.o.batch), len(names))
-			select {
-			case jobs <- repairJob{append([]string(nil), names[start:end]...), append([]int64(nil), ids[start:end]...), append([]uint64(nil), masks[start:end]...), key, reason}:
-			case <-work.Done():
-				return work.Err()
+			if stopIngest == nil {
+				stopIngest = ingest.start(work, s.o.verifyConcurrency())
+			}
+			batch := repairJob{append([]string(nil), names[start:end]...), append([]int64(nil), ids[start:end]...), append([]uint64(nil), masks[start:end]...), key, reason}
+			if err := dispatchVerifyBatch(work, ingest, jobs, batch); err != nil {
+				return err
 			}
 		}
 		return nil

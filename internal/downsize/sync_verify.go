@@ -1241,6 +1241,9 @@ func (s *syncer) progressLine() {
 	if live, ok := s.b.(*syncLiveBackend); ok {
 		fields["waiting_for_target_health"], fields["target_health_pause_seconds"] = live.health.snapshot()
 	}
+	if s.o.verifyIngest != nil {
+		fields["verify_ingest_held_seconds"] = s.o.verifyIngest.heldSeconds()
+	}
 	fields["verify_batches"] = p.batches.Load()
 	fields["batch_seconds"] = float64(p.batchNanos.Load()) / float64(time.Second)
 	fields["compare_seconds"] = float64(p.compareNanos.Load()) / float64(time.Second)

@@ -175,10 +175,16 @@ func readTargetHealth(ctx context.Context, client *http.Client, endpoint string)
 // The initial poll finishes before work starts. A failed or hung scrape opens
 // the gate within five seconds; polling continues so monitoring can recover.
 func (g *targetHealthGate) monitor(ctx context.Context, endpoint string, interval time.Duration) func() {
+	return monitorTargetMetrics(ctx, interval, func(ctx context.Context, client *http.Client) {
+		sample, err := readTargetHealth(ctx, client, endpoint)
+		g.update(sample, err)
+	})
+}
+
+func monitorTargetMetrics(ctx context.Context, interval time.Duration, poll func(context.Context, *http.Client)) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	poll := func() { sample, err := readTargetHealth(ctx, client, endpoint); g.update(sample, err) }
-	poll()
+	poll(ctx, client)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -189,7 +195,7 @@ func (g *targetHealthGate) monitor(ctx context.Context, endpoint string, interva
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				poll()
+				poll(ctx, client)
 			}
 		}
 	}()
@@ -197,11 +203,15 @@ func (g *targetHealthGate) monitor(ctx context.Context, endpoint string, interva
 }
 
 func targetHealthURL(target string, port int) string {
+	return targetMetricsURL(target, port, "cache_points", "cache_limit_points", "cache_overflow_dropped_points_total")
+}
+
+func targetMetricsURL(target string, port int, names ...string) string {
 	u, _ := url.Parse(target) // SyncMain has already normalized the target.
 	u.Host = net.JoinHostPort(u.Hostname(), strconv.Itoa(port))
 	u.Path, u.RawQuery = "/metrics", ""
 	q := u.Query()
-	for _, name := range []string{"cache_points", "cache_limit_points", "cache_overflow_dropped_points_total"} {
+	for _, name := range names {
 		q.Add("name[]", name)
 	}
 	u.RawQuery = q.Encode()
