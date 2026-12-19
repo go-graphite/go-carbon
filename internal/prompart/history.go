@@ -174,21 +174,16 @@ func (r *HistoryReader) visitSelect(ctx context.Context, req prom.SelectRequest,
 		if plan.labelsOnly {
 			accounting.limits.MaxSamples = 0
 		}
-		for _, block := range blocks {
-			if !block.Overlaps(plan.window.start, plan.window.end) {
-				continue
-			}
-			err := block.WithOpen(ctx, func(open *mimirblocks.Block) error {
-				rows, err := selectHistoryBlock(ctx, open, plan, accounting)
-				if err != nil {
-					return err
-				}
-				sets = append(sets, &importedSeriesSet{remaining: rows})
-				return nil
-			})
+		err := mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(open *mimirblocks.Block) error {
+			rows, err := selectHistoryBlock(ctx, open, plan, accounting)
 			if err != nil {
 				return err
 			}
+			sets = append(sets, &importedSeriesSet{remaining: rows})
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 		return visit(sets)
 	})
@@ -225,18 +220,9 @@ func (r *HistoryReader) SelectSourceChunks(ctx context.Context, req prom.SelectR
 	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
 	rows := newSelectChunkRows()
 	err := r.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
-		for _, block := range blocks {
-			if !block.Overlaps(plan.window.start, plan.window.end) {
-				continue
-			}
-			err := block.WithOpen(ctx, func(open *mimirblocks.Block) error {
-				return visitHistoryChunks(ctx, open, plan, &accounting, rows.append)
-			})
-			if err != nil {
-				return err
-			}
-		}
-		return nil
+		return mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(open *mimirblocks.Block) error {
+			return visitHistoryChunks(ctx, open, plan, &accounting, rows.append)
+		})
 	})
 	if err != nil {
 		return nil, 0, err

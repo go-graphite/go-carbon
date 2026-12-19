@@ -206,6 +206,98 @@ func TestLazyBlockConcurrentQueriesShareOpen(t *testing.T) {
 	}
 }
 
+func TestVisitOpenBlocksSharesWarmOpenWithinBound(t *testing.T) {
+	started := make(chan string, 4)
+	proceed := make(chan struct{})
+	f := newLazyFixture(t, 3, "series", func(r *http.Request) error {
+		if r.Method == http.MethodHead && strings.HasSuffix(r.URL.Path, "/index") {
+			started <- r.URL.Path
+			select {
+			case <-proceed:
+			case <-r.Context().Done():
+				return r.Context().Err()
+			}
+		}
+		return nil
+	})
+	s, snapshot := f.open(t)
+	var release sync.Once
+	defer release.Do(func() { close(proceed) })
+	ctx, cancel := context.WithTimeout(t.Context(), 750*time.Millisecond)
+	defer cancel()
+	readStart := func(index int) {
+		t.Helper()
+		select {
+		case key := <-started:
+			if !strings.Contains(key, f.files[index].id) {
+				t.Fatalf("open %d reached %s", index, key)
+			}
+		case <-ctx.Done():
+			t.Fatalf("no open for block %d", index)
+		}
+	}
+	warming := make(chan struct{})
+	go func() {
+		defer close(warming)
+		s.lazy.warmBlocks(ctx, snapshot.Blocks[1:2])
+	}()
+	readStart(1)
+	var visited []string
+	finished := make(chan error, 1)
+	go func() {
+		finished <- VisitOpenBlocks(ctx, snapshot.Blocks, 0, 29, func(b *Block) error {
+			values, err := b.Labels(ctx, "__name__")
+			visited = append(visited, values...)
+			return err
+		})
+	}()
+	readStart(0)
+	if active := len(s.lazy.slots); active != 2 {
+		t.Fatalf("%d active opens, want 2", active)
+	}
+	release.Do(func() { close(proceed) })
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	<-warming
+	readStart(2)
+	if len(started) != 0 || !slices.Equal(visited, []string{"series0", "series1", "series2"}) {
+		t.Fatalf("visited %v with %d extra opens", visited, len(started))
+	}
+}
+
+func TestVisitOpenBlocksWithTightHeaderBudget(t *testing.T) {
+	f := newLazyFixture(t, 4, "series", nil)
+	_, snapshot := f.open(t)
+	var allHeaders int64
+	for i, b := range snapshot.Blocks {
+		lazyMetric(t, b, fmt.Sprintf("series%d", i))
+		allHeaders += b.lazy.resident.Load().entry.size
+	}
+	f.cfg.CacheDir = t.TempDir()
+	budget := allHeaders - 1
+	f.cfg.HeaderCacheBytes = budget
+	f.cfg.BlockOpenConcurrency = 4
+	s, snapshot := f.open(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 750*time.Millisecond)
+	defer cancel()
+	var visited []string
+	err := VisitOpenBlocks(ctx, snapshot.Blocks, 0, 39, func(b *Block) error {
+		s.lazy.mu.Lock()
+		bytes := s.lazy.headerBytes
+		s.lazy.mu.Unlock()
+		if bytes > budget {
+			return fmt.Errorf("header bytes %d exceed budget %d", bytes, budget)
+		}
+		names, err := b.Labels(ctx, "__name__")
+		visited = append(visited, names...)
+		return err
+	})
+	if err != nil || !slices.Equal(visited, []string{"series0", "series1", "series2", "series3"}) {
+		t.Fatalf("visited %v under a %d-byte budget: %v", visited, budget, err)
+	}
+}
+
 func TestLazyBlockWarmsNewestFirstWithinBound(t *testing.T) {
 	started := make(chan string, 3)
 	proceed := make(chan struct{})

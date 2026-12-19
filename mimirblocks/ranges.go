@@ -154,10 +154,14 @@ func (b *Block) Overlaps(start, end int64) bool {
 // WithOpen pins a live block's index and segments across a visit. The passed
 // block is valid only until visit returns.
 func (b *Block) WithOpen(ctx context.Context, visit func(*Block) error) error {
+	return b.withOpen(ctx, nil, visit)
+}
+
+func (b *Block) withOpen(ctx context.Context, beforeWait func(), visit func(*Block) error) error {
 	if b.lazy == nil {
 		return visit(b)
 	}
-	open, err := b.lazy.source.acquire(ctx, b.lazy)
+	open, err := b.lazy.source.acquire(ctx, b.lazy, beforeWait)
 	if errors.Is(err, errMissingHistoryBlock) {
 		return nil
 	}
@@ -168,6 +172,31 @@ func (b *Block) WithOpen(ctx context.Context, visit func(*Block) error) error {
 	return visit(open.block)
 }
 
+// VisitOpenBlocks visits overlapping blocks in inventory order. While demand
+// waits for a block, it can start opening later blocks in the same window.
+func VisitOpenBlocks(ctx context.Context, blocks []*Block, start, end int64, visit func(*Block) error) error {
+	for i, block := range blocks {
+		if !block.Overlaps(start, end) {
+			continue
+		}
+		err := block.withOpen(ctx, func() {
+			source := block.lazy.source
+			for _, next := range blocks[i+1:] {
+				if next.lazy == nil || next.lazy.source != source || !next.Overlaps(start, end) || next.lazy.resident.Load() != nil {
+					continue
+				}
+				if !source.tryPrefetch(ctx, next.lazy) {
+					break
+				}
+			}
+		}, visit)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Chunk returns the raw, checksum-verified TSDB chunk at ref.
 func (b *Block) Chunk(ref chunks.ChunkRef) (chunkenc.Chunk, error) {
 	return b.ChunkContext(context.Background(), ref)
@@ -176,7 +205,7 @@ func (b *Block) Chunk(ref chunks.ChunkRef) (chunkenc.Chunk, error) {
 // ChunkContext retrieves the same chunk with cancellation for remote reads.
 func (b *Block) ChunkContext(ctx context.Context, ref chunks.ChunkRef) (chunkenc.Chunk, error) {
 	if b.lazy != nil {
-		open, err := b.lazy.source.acquire(ctx, b.lazy)
+		open, err := b.lazy.source.acquire(ctx, b.lazy, nil)
 		if err != nil {
 			return nil, err
 		}
