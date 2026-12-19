@@ -113,6 +113,7 @@ type s3ReadSource struct {
 	timeout            time.Duration
 	namespace          string
 	cache              *s3Cache
+	ranges             s3RangeMemo
 	startupBytesHashed atomic.Uint64
 	indexCache         localIndexCache
 }
@@ -207,6 +208,7 @@ func newS3ReadSource(cfg S3ReadConfig, r *Reader, options ReaderOptions) (*s3Rea
 		return nil, err
 	}
 	s := &s3ReadSource{metrics: cfg.Metrics, client: client, bucket: cfg.Bucket, slots: make(chan struct{}, cfg.ConcurrentGets), timeout: cfg.RequestTimeout}
+	s.ranges.budget = s3RangeMemoBytes
 	r.s3QueryWorkers = min(cfg.QueryReadWorkers, cfg.ConcurrentGets)
 	r.indexCache.sparseFrames = &byteCache[blockKey, []byte]{budget: SparseFrameCacheBytes}
 	if r.caches != nil && options.PostingsCacheBytes > 0 {
@@ -387,14 +389,14 @@ func (r *Reader) S3StartupBytesHashed() uint64 {
 	return r.s3StartupBytesHashed
 }
 
-func (p *s3PartData) readFrame(ctx context.Context, id uint64, off, size int64, dst []byte) ([]byte, error) {
-	if cap(dst) < int(size) {
-		dst = make([]byte, size)
-	}
-	dst = dst[:size]
+func (p *s3PartData) readFrame(ctx context.Context, id uint64, off, size int64, scratch *[]byte) ([]byte, error) {
 	s := p.source
 	var rangeKey v2part.Digest
 	if s.cache != nil {
+		if cap(*scratch) < int(size) {
+			*scratch = make([]byte, size)
+		}
+		dst := (*scratch)[:size]
 		if ok, err := s.cache.readAt(p.cacheKey, dst, off); err != nil || ok {
 			return dst, err
 		}
@@ -403,37 +405,20 @@ func (p *s3PartData) readFrame(ctx context.Context, id uint64, off, size int64, 
 			return dst, err
 		}
 	}
-	if err := p.fetchFrame(ctx, id, off, dst); err != nil {
+	f := s3FrameRange{offset: off, end: off + size, digest: p.digests[id]}
+	object := s3FrameObject{source: s, key: p.key, size: p.size, publication: p.publication}
+	data, err := object.verifiedRange(ctx, nil, off, off+size, func(data []byte) error {
+		return object.verifyFrame(f, data)
+	})
+	if err != nil {
 		return nil, err
 	}
 	if s.cache != nil {
-		if err := s.cache.saveRange(ctx, rangeKey, dst); err != nil {
+		if err := s.cache.saveRange(ctx, rangeKey, data); err != nil {
 			return nil, fmt.Errorf("cache S3 frame for %q: %w", p.key, err)
 		}
 	}
-	return dst, nil
-}
-
-func (p *s3PartData) fetchFrame(ctx context.Context, id uint64, off int64, dst []byte) (err error) {
-	body, err := p.source.get(ctx, p.key, off, int64(len(dst)), p.size)
-	if err != nil {
-		return err
-	}
-	defer func() { err = closeS3Body(body, err) }()
-	if _, err := io.ReadFull(body, dst); err != nil {
-		return fmt.Errorf("%w: read %q at offset %d: %w", ErrS3Corrupt, p.key, off, err)
-	}
-	var extra [1]byte
-	if _, err := io.ReadFull(body, extra[:]); err != io.EOF {
-		if err == nil {
-			err = errors.New("unexpected trailing frame bytes")
-		}
-		return fmt.Errorf("%w: read %q at offset %d: %w", ErrS3Corrupt, p.key, off, err)
-	}
-	if sha256.Sum256(dst) != p.digests[id] {
-		return fmt.Errorf("%w: frame digest mismatch for %q at offset %d", ErrS3Corrupt, p.key, off)
-	}
-	return nil
+	return data, nil
 }
 
 func (s *s3ReadSource) get(ctx context.Context, key string, off, size, total int64) (_ *s3ObjectBody, err error) {

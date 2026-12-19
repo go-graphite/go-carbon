@@ -233,16 +233,17 @@ func (o s3FrameObject) readRange(ctx context.Context, budget s3QueryBudget, ids 
 	}
 	if raw == nil {
 		var err error
-		raw, err = o.fetchRange(ctx, budget, start, end-start)
+		raw, err = o.verifiedRange(ctx, budget, start, end, func(data []byte) error {
+			for id := firstID; id <= lastID; id++ {
+				f := o.frame(id)
+				if err := o.verifyFrame(f, data[f.offset-start:f.end-start]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 		if err != nil {
 			return err
-		}
-		// Authenticate the whole span before the cache can issue a receipt.
-		for id := firstID; id <= lastID; id++ {
-			f := o.frame(id)
-			if !f.verifies(payload(f)) {
-				return fmt.Errorf("%w: frame digest mismatch for %q at offset %d", ErrS3Corrupt, o.key, f.offset)
-			}
 		}
 		if grouped {
 			if err := c.saveRange(ctx, key, raw); err != nil {
@@ -262,6 +263,29 @@ func (o s3FrameObject) readRange(ctx context.Context, budget s3QueryBudget, ids 
 		results[i].data = data
 	}
 	return nil
+}
+
+func (o s3FrameObject) verifyFrame(f s3FrameRange, data []byte) error {
+	if !f.verifies(data) {
+		return fmt.Errorf("%w: frame digest mismatch for %q at offset %d", ErrS3Corrupt, o.key, f.offset)
+	}
+	return nil
+}
+
+// Share only complete, verified byte ranges. Memo hits and waiters do not
+// take transport slots. The callers continue to own their ordered scans.
+func (o s3FrameObject) verifiedRange(ctx context.Context, budget s3QueryBudget, start, end int64, verify func([]byte) error) ([]byte, error) {
+	key := s3RangeKey{publication: o.publication, object: o.key, size: o.size, start: start, end: end}
+	return o.source.ranges.read(ctx, key, func() ([]byte, error) {
+		data, err := o.fetchRange(ctx, budget, start, end-start)
+		if err != nil {
+			return nil, err
+		}
+		if err := verify(data); err != nil {
+			return nil, err
+		}
+		return data, nil
+	})
 }
 
 func (o s3FrameObject) fetchRange(ctx context.Context, budget s3QueryBudget, off, size int64) (_ []byte, err error) {

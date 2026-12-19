@@ -260,11 +260,10 @@ func (c *partFrameCursor) readFrame(frame, size uint64, result s3FrameResult, pr
 				}
 			} else {
 				var err error
-				c.stored, err = remote.readFrame(c.ctx, frame, begin, end-begin, c.stored)
+				result.data, err = remote.readFrame(c.ctx, frame, begin, end-begin, &c.stored)
 				if err != nil {
 					return nil, err
 				}
-				result.data = c.stored
 			}
 		}
 		c.remote.Reset(result.data)
