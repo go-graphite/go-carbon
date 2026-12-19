@@ -49,6 +49,7 @@ type writer struct {
 	in         chan writeReq
 	stopped    chan struct{}
 	conn       net.Conn
+	lastWrite  time.Time
 	buf        []byte
 	bufPts     int
 	waiters    []chan error
@@ -207,6 +208,13 @@ func (w *writer) flush(ctx context.Context) error {
 // on a new connection: duplicate points carry the same value, so repeating
 // them is harmless.
 func (w *writer) send() error {
+	// The plaintext receiver has a two-minute read deadline. Reconnect before
+	// writing to a long-idle socket, where the first write after a peer close
+	// can return success even though the receiver has already exited.
+	if w.conn != nil && !w.lastWrite.IsZero() && time.Since(w.lastWrite) >= time.Minute {
+		_ = w.conn.Close()
+		w.conn = nil
+	}
 	if w.conn == nil {
 		c, err := net.DialTimeout("tcp", w.addr, w.timeout)
 		if err != nil {
@@ -217,7 +225,8 @@ func (w *writer) send() error {
 		}
 		w.conn = c
 	}
-	if err := w.conn.SetWriteDeadline(time.Now().Add(w.timeout)); err != nil {
+	w.lastWrite = time.Now()
+	if err := w.conn.SetWriteDeadline(w.lastWrite.Add(w.timeout)); err != nil {
 		return err
 	}
 	n, err := w.conn.Write(w.buf)
