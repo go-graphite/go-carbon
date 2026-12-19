@@ -44,7 +44,7 @@ func writeSourceBlockID(t *testing.T, id ulid.ULID, bounds blockBounds, series [
 	return writeSourceBlockIn(t, t.TempDir(), id, bounds, series, badRef)
 }
 
-func writeSourceBlockIn(t *testing.T, root string, id ulid.ULID, bounds blockBounds, series []testSeries, badRef *chunks.ChunkRef) string {
+func writeSourceBlockIn(t *testing.T, root string, id ulid.ULID, bounds blockBounds, series []testSeries, badRef *chunks.ChunkRef, chunkOptions ...chunks.WriterOption) string {
 	t.Helper()
 	dir := filepath.Join(root, id.String())
 	if err := os.Mkdir(dir, 0700); err != nil {
@@ -54,7 +54,9 @@ func writeSourceBlockIn(t *testing.T, root string, id ulid.ULID, bounds blockBou
 		"ulid": id, "version": 1, "minTime": bounds.min, "maxTime": bounds.max,
 	})
 
-	cw, err := chunks.NewWriter(filepath.Join(dir, "chunks"), chunks.WithSegmentSize(4096))
+	// Small segments exercise cross-segment reads in the ordinary fixtures.
+	options := append([]chunks.WriterOption{chunks.WithSegmentSize(4096)}, chunkOptions...)
+	cw, err := chunks.NewWriter(filepath.Join(dir, "chunks"), options...)
 	if err != nil {
 		t.Fatal(err)
 	}

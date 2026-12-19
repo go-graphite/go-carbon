@@ -24,7 +24,7 @@ type sealTestHTTP func(*http.Request) (*http.Response, error)
 
 func (f sealTestHTTP) Do(req *http.Request) (*http.Response, error) { return f(req) }
 
-func sealLookaheadFixture(t *testing.T, hook func(*http.Request, func() (*http.Response, error)) (*http.Response, error)) *Reader {
+func sealLookaheadFixture(t *testing.T, seals uint64, hook func(*http.Request, func() (*http.Response, error)) (*http.Response, error)) *Reader {
 	t.Helper()
 	var store publicationS3
 	cfg := store.endpoint(t)
@@ -37,7 +37,7 @@ func sealLookaheadFixture(t *testing.T, hook func(*http.Request, func() (*http.R
 	}
 	dir := t.TempDir()
 	owner := v2part.PartID{1}
-	for seq := uint64(1); seq <= 12; seq++ {
+	for seq := uint64(1); seq <= seals; seq++ {
 		var series []prom.WriteSeries
 		count := 3
 		if seq == 5 {
@@ -77,8 +77,8 @@ func sealLookaheadFixture(t *testing.T, hook func(*http.Request, func() (*http.R
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = r.Close() })
-	if len(r.blocks) != 12 {
-		t.Fatalf("mounted %d seals, want 12", len(r.blocks))
+	if uint64(len(r.blocks)) != seals {
+		t.Fatalf("mounted %d seals, want %d", len(r.blocks), seals)
 	}
 	return r
 }
@@ -111,7 +111,7 @@ func serialSealSelect(ctx context.Context, r *Reader, req prom.SelectRequest, li
 
 func TestS3SealLookaheadMatchesSerial(t *testing.T) {
 	var corrupt []string
-	r := sealLookaheadFixture(t, func(req *http.Request, send func() (*http.Response, error)) (*http.Response, error) {
+	r := sealLookaheadFixture(t, 12, func(req *http.Request, send func() (*http.Response, error)) (*http.Response, error) {
 		resp, err := send()
 		if err != nil {
 			return nil, err
@@ -176,7 +176,7 @@ func TestS3SealLookaheadMatchesSerial(t *testing.T) {
 
 func TestS3SealLookaheadStartsLaterPartsAndCancels(t *testing.T) {
 	started := make(chan string, 16)
-	r := sealLookaheadFixture(t, func(req *http.Request, _ func() (*http.Response, error)) (*http.Response, error) {
+	r := sealLookaheadFixture(t, 4, func(req *http.Request, _ func() (*http.Response, error)) (*http.Response, error) {
 		started <- req.URL.Path
 		<-req.Context().Done()
 		return nil, req.Context().Err()
