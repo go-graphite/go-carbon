@@ -379,17 +379,21 @@ func (c *byteCache[K, V]) removeMatching(match func(K) bool) {
 		if !match(key) {
 			continue
 		}
-		entry := element.Value.(*cacheEntry[K, V])
-		if entry.protected {
-			c.protectedBytes -= entry.bytes
-			if element == c.protectedTail {
-				c.protectedTail = element.Prev()
-			}
-		}
-		c.stats.bytes -= entry.bytes
-		delete(c.entries, key)
-		c.lru.Remove(element)
+		c.removeLocked(key, element)
 	}
+}
+
+func (c *byteCache[K, V]) removeLocked(key K, element *list.Element) {
+	entry := element.Value.(*cacheEntry[K, V])
+	if entry.protected {
+		c.protectedBytes -= entry.bytes
+		if element == c.protectedTail {
+			c.protectedTail = element.Prev()
+		}
+	}
+	c.stats.bytes -= entry.bytes
+	delete(c.entries, key)
+	c.lru.Remove(element)
 }
 
 func (c *byteCache[K, V]) snapshot() cacheStats {
