@@ -19,7 +19,10 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-const mimirSparseName = "sparse-index-header"
+const (
+	mimirSparseName      = "sparse-index-header"
+	mimirDefaultSampling = 32
+)
 
 var errMimirSparse = errors.New("invalid Mimir sparse index header")
 
@@ -391,14 +394,21 @@ func mimirPostings(h *sparseHeader, wire mimirWire, table *indexCursor, count ui
 	stride := postingStride / rate
 	var groups []mimirPostingGroup
 	var minCount, maxCount int64
+	var rateSeen bool
 	for wire.remaining() > 0 {
 		f, err := wire.next()
 		if err != nil {
 			return nil, err
 		}
-		if f.number == 2 {
-			// The first pass has already checked the sampling field.
+		switch {
+		case f.number == 2 && f.typ == protowire.VarintType && !rateSeen:
+			if f.value != uint64(rate) {
+				return nil, fmt.Errorf("%w: postings sampling %d, expected %d", errMimirSparse, f.value, rate)
+			}
+			rateSeen = true
 			continue
+		case f.number != 1 || f.typ != protowire.BytesType:
+			return nil, fmt.Errorf("%w: unexpected postings field %d (wire type %d)", errMimirSparse, f.number, f.typ)
 		}
 		group, keep, n, err := mimirLabel(f.data, h, table, stride, &used, budget)
 		if err != nil {
@@ -420,6 +430,9 @@ func mimirPostings(h *sparseHeader, wire mimirWire, table *indexCursor, count ui
 		}
 		h.Postings[group.name] = keep
 		groups = append(groups, group)
+	}
+	if !rateSeen {
+		return nil, fmt.Errorf("%w: missing postings sampling", errMimirSparse)
 	}
 	if int64(count) < minCount || int64(count) > maxCount || len(groups) == 0 {
 		return nil, fmt.Errorf("%w: postings count %d outside [%d,%d] (%d label groups, sampling %d)", errMimirSparse, count, minCount, maxCount, len(groups), rate)
@@ -466,39 +479,64 @@ func convertMimirSparseHeader(ctx context.Context, o *remoteObject, compressed [
 	defer gz.Close()
 	buffered := bufio.NewReaderSize(gz, 64<<10)
 
-	// Mimir can write the sampling rate after the postings groups.
-	// Skip their payloads in the first pass instead of buffering them.
-	var rate int
-	err = mimirHeaderFields(source, gz, buffered, limit, func(f mimirField) error {
-		if f.number == 1 {
-			return f.data.skip()
+	reset := func() error {
+		source.Reset(compressed)
+		if err := gz.Reset(source); err != nil {
+			return fmt.Errorf("%w: gzip reset: %w", errMimirSparse, err)
 		}
-		var err error
-		rate, err = mimirSampling(f.data)
-		return err
-	})
-	if err != nil {
-		return nil, err
+		return nil
 	}
-	source.Reset(compressed)
-	if err := gz.Reset(source); err != nil {
-		return nil, fmt.Errorf("%w: gzip reset: %w", errMimirSparse, err)
+	decode := func(rate int) (*sparseHeader, []mimirPostingGroup, error) {
+		h := newSparseHeader(toc, sym, count)
+		h.TableEnd = table.end
+		var groups []mimirPostingGroup
+		err := mimirHeaderFields(source, gz, buffered, limit, func(f mimirField) error {
+			var err error
+			if f.number == 1 {
+				h.SymbolOffsets, err = mimirSymbolOffsets(f.data, sym, count, restarts)
+			} else {
+				groups, err = mimirPostings(h, f.data, table, entries, rate, symbolBytes, budget)
+			}
+			return err
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return h, groups, nil
 	}
 
-	h := newSparseHeader(toc, sym, count)
-	h.TableEnd = table.end
-	var groups []mimirPostingGroup
-	err = mimirHeaderFields(source, gz, buffered, limit, func(f mimirField) error {
-		var err error
-		if f.number == 1 {
-			h.SymbolOffsets, err = mimirSymbolOffsets(f.data, sym, count, restarts)
-		} else {
-			groups, err = mimirPostings(h, f.data, table, entries, rate, symbolBytes, budget)
-		}
-		return err
-	})
+	// Mimir writes the rate after the postings groups. Try its default rate
+	// and verify it on the same pass, keeping only the anchors we will use.
+	rate := mimirDefaultSampling
+	h, groups, err := decode(rate)
 	if err != nil {
-		return nil, err
+		decodeErr := err
+		if err := reset(); err != nil {
+			return nil, err
+		}
+		// Sidecars with other sampling rates need the rate before decoding.
+		// Skip the groups without retaining them or expanding the budget.
+		err = mimirHeaderFields(source, gz, buffered, limit, func(f mimirField) error {
+			if f.number == 1 {
+				return f.data.skip()
+			}
+			var err error
+			rate, err = mimirSampling(f.data)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		if rate == mimirDefaultSampling {
+			return nil, decodeErr
+		}
+		if err := reset(); err != nil {
+			return nil, err
+		}
+		h, groups, err = decode(rate)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := normalizeMimirLastAnchors(ctx, o, h, groups, rate); err != nil {
 		return nil, err

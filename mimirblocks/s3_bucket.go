@@ -70,6 +70,12 @@ func (b *S3Bucket) Get(ctx context.Context, key string, offset, length int64) ([
 }
 
 func (b *S3Bucket) get(ctx context.Context, key, etag string, offset, length int64) ([]byte, error) {
+	return b.getRange(ctx, key, etag, offset, length, nil)
+}
+
+// getRange can capture the identity of the object that served a range. This
+// lets an initial range read establish the same pin as HeadObject.
+func (b *S3Bucket) getRange(ctx context.Context, key, etag string, offset, length int64, info *objectInfo) ([]byte, error) {
 	if _, err := objectName(key); err != nil {
 		return nil, err
 	}
@@ -111,6 +117,9 @@ func (b *S3Bucket) get(ctx context.Context, key, etag string, offset, length int
 			return nil, errors.New("invalid S3 content range")
 		}
 		limit = end - start + 1
+		if info != nil {
+			*info = objectInfo{size: size, etag: aws.ToString(out.ETag)}
+		}
 	}
 	if out.ContentLength != nil && (*out.ContentLength > limit ||
 		in.Range != nil && *out.ContentLength != limit) {

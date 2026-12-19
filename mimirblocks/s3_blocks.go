@@ -243,16 +243,9 @@ func finishS3Block(ctx context.Context, b *Block, meta blockFiles, object *remot
 func openS3BlockData(ctx context.Context, bucket *S3Bucket, pages *pageCache, b *Block, meta blockFiles) error {
 	b.remoteSegments = make([]*remoteObject, 0, len(meta.segments))
 	for _, name := range meta.segments {
-		obj, err := openRemoteObject(ctx, bucket, path.Join(meta.id, "chunks", name), pages)
+		obj, err := openS3Segment(ctx, bucket, path.Join(meta.id, "chunks", name), pages)
 		if err != nil {
 			return err
-		}
-		header, err := obj.get(ctx, 0, chunks.SegmentHeaderSize)
-		if err != nil {
-			return err
-		}
-		if !validSegmentHeader(header) {
-			return fmt.Errorf("invalid TSDB chunk segment %q", obj.key)
 		}
 		b.remoteSegments = append(b.remoteSegments, obj)
 	}
@@ -262,6 +255,26 @@ func openS3BlockData(ctx context.Context, bucket *S3Bucket, pages *pageCache, b 
 	}
 	b.stones = stones
 	return nil
+}
+
+// The segment header and the object identity come from the same response.
+// Subsequent byte ranges are pinned to this response's ETag.
+func openS3Segment(ctx context.Context, bucket *S3Bucket, key string, pages *pageCache) (*remoteObject, error) {
+	select {
+	case pages.gets <- struct{}{}:
+		defer func() { <-pages.gets }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	var info objectInfo
+	header, err := bucket.getRange(ctx, key, "", 0, chunks.SegmentHeaderSize, &info)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", key, err)
+	}
+	if !validSegmentHeader(header) {
+		return nil, fmt.Errorf("invalid TSDB chunk segment %q", key)
+	}
+	return newRemoteObject(bucket, key, pages, info)
 }
 
 func attachDiskPages(pages *pageCache, cfg S3Config, refs int) error {
@@ -282,6 +295,10 @@ func openRemoteObject(ctx context.Context, bucket *S3Bucket, key string, pages *
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", key, err)
 	}
+	return newRemoteObject(bucket, key, pages, info)
+}
+
+func newRemoteObject(bucket *S3Bucket, key string, pages *pageCache, info objectInfo) (*remoteObject, error) {
 	if info.etag == "" {
 		return nil, fmt.Errorf("%s: missing S3 ETag", key)
 	}

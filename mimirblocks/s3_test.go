@@ -1,11 +1,13 @@
 package mimirblocks
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +18,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/index"
 )
 
@@ -200,5 +203,46 @@ func TestS3RangeAndCacheLimits(t *testing.T) {
 	}
 	if p.Next() || p.Err() != nil || endpoint.MaxRange.Load() != scanBytes {
 		t.Fatalf("postings tail: err=%v max range=%d", p.Err(), endpoint.MaxRange.Load())
+	}
+}
+
+func TestS3SegmentOpenPinsHeaderRange(t *testing.T) {
+	root := t.TempDir()
+	key := "block/chunks/000001"
+	name := filepath.Join(root, "bucket", "tenant", key)
+	if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, chunks.SegmentHeaderSize+1)
+	binary.BigEndian.PutUint32(data, chunks.MagicChunks)
+	data[chunks.MagicChunksSize] = 1
+	data[chunks.SegmentHeaderSize] = 42
+	if err := os.WriteFile(name, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := s3fixture.Open(t, root).Client
+	client := cfg.HTTPClient
+	var requests []*http.Request
+	cfg.HTTPClient = testHTTPClient(func(r *http.Request) (*http.Response, error) {
+		requests = append(requests, r.Clone(r.Context()))
+		return client.Do(r)
+	})
+	ctx := t.Context()
+	bucket, err := NewS3Bucket(ctx, cfg, "bucket", "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := openS3Segment(ctx, bucket, key, newPageCache(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj.size != int64(len(data)) || obj.etag == "" || len(requests) != 1 ||
+		requests[0].Method != http.MethodGet || requests[0].Header.Get("Range") != "bytes=0-7" {
+		t.Fatalf("segment open did not pin the header GET: size %d, ETag %q, requests %v", obj.size, obj.etag, requests)
+	}
+	body, err := obj.get(ctx, chunks.SegmentHeaderSize, 1)
+	if err != nil || !bytes.Equal(body, data[chunks.SegmentHeaderSize:]) ||
+		len(requests) != 2 || requests[1].Header.Get("If-Match") != obj.etag {
+		t.Fatalf("subsequent read was not pinned: body %v, error %v, requests %v", body, err, requests)
 	}
 }
