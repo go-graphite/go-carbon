@@ -225,7 +225,7 @@ func (b *Block) labelMatching(ctx context.Context, name, prefix string, match fu
 func (b *Block) Visit(ctx context.Context, matchers []*labels.Matcher, withChunks bool,
 	visit func(labels.Labels, []chunks.Meta, tombstones.Intervals) error) (err error) {
 	if b.lazy != nil {
-		open, err := b.lazy.source.acquire(ctx, b.lazy)
+		open, err := b.lazy.source.acquire(ctx, b.lazy, nil)
 		if errors.Is(err, errMissingHistoryBlock) {
 			return nil
 		}

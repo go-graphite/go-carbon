@@ -1,9 +1,12 @@
 package prompart
 
 import (
+	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,11 +28,37 @@ func TestHistoryLazyS3MatchesEager(t *testing.T) {
 	cfg := mimirblocks.S3Config{
 		Client: endpoint.Client, Bucket: "bucket", Prefix: "tenant",
 		HeaderCacheBytes: 64 << 10, IndexSectionsCacheBytes: 1 << 20,
+		BlockOpenConcurrency: 2,
 	}
+	started := make(chan struct{}, 2)
+	proceed := make(chan struct{})
+	defer func() {
+		if proceed != nil {
+			close(proceed)
+		}
+	}()
 	open := func(syncInterval time.Duration) *HistoryReader {
 		t.Helper()
 		s3 := cfg
 		s3.CacheDir = t.TempDir()
+		if syncInterval != 0 {
+			client, ready := s3.Client.HTTPClient, proceed
+			s3.Client.HTTPClient = historyObjectClient(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodHead && strings.HasSuffix(r.URL.Path, "/index") {
+					select {
+					case <-ready:
+					default:
+						started <- struct{}{}
+						select {
+						case <-ready:
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						}
+					}
+				}
+				return client.Do(r)
+			})
+		}
 		reader, err := OpenHistorySources(t.Context(), map[string]HistorySource{
 			testTenant: {S3Bucket: &s3, Sync: mimirblocks.SyncConfig{SyncInterval: syncInterval}},
 		})
@@ -47,8 +76,34 @@ func TestHistoryLazyS3MatchesEager(t *testing.T) {
 	eager := open(0)
 	ctx := t.Context()
 	limits := prom.QueryLimits{}
+	wide := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 30, Label: prom.NameLabel}
+	queryCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	type result struct {
+		rows []prom.SelectSeries
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		rows, err := lazy.SelectWithLimits(queryCtx, wide, limits)
+		done <- result{rows, err}
+	}()
+	for range 2 {
+		select {
+		case <-started:
+		case <-queryCtx.Done():
+			t.Fatal("Select did not start both opens concurrently")
+		}
+	}
+	close(proceed)
+	proceed = nil
+	got := <-done
+	want, err := eager.SelectWithLimits(ctx, wide, limits)
+	if got.err != nil || err != nil || !reflect.DeepEqual(got.rows, want) {
+		t.Fatalf("cold select: lazy=%v, %v; eager=%v, %v", got.rows, got.err, want, err)
+	}
 	for _, req := range []prom.SelectRequest{
-		{Tenant: testTenant, Start: 0, End: 30, Label: prom.NameLabel},
+		wide,
 		{Tenant: testTenant, Start: 20, End: 20, Label: prom.NameLabel},
 		{Tenant: testTenant, Start: 21, End: 30, Label: prom.NameLabel},
 	} {

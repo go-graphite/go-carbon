@@ -235,7 +235,7 @@ func (f *blockOpen) release() {
 	}
 }
 
-func (s *lazyBlocks) acquire(ctx context.Context, descriptor *lazyBlock) (*blockOpen, error) {
+func (s *lazyBlocks) acquire(ctx context.Context, descriptor *lazyBlock, beforeWait func()) (*blockOpen, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -246,6 +246,10 @@ func (s *lazyBlocks) acquire(ctx context.Context, descriptor *lazyBlock) (*block
 		f, err := s.findOrStart(ctx, descriptor, false)
 		if err != nil {
 			return nil, err
+		}
+		if beforeWait != nil {
+			beforeWait()
+			beforeWait = nil
 		}
 		err = s.waitOpen(ctx, descriptor.files, f)
 		if err == nil {
@@ -318,11 +322,45 @@ func (s *lazyBlocks) findOrStart(ctx context.Context, descriptor *lazyBlock, war
 		s.releaseWarmSlot(warm)
 		return nil, errMissingHistoryBlock
 	}
-	f = &blockOpen{files: files, descriptor: descriptor, done: make(chan struct{})}
+	f = s.newOpen(descriptor)
 	f.users.Store(1)
-	s.blocks[files.id] = f
 	s.wg.Go(func() { s.open(f, warm) })
 	return f, nil
+}
+
+// tryPrefetch starts a shared open only when the warmer's capacity is free.
+// The open uses warm admission so it cannot evict other headers or wait for
+// the current visit to release its pin. A later demand can retry admission.
+func (s *lazyBlocks) tryPrefetch(ctx context.Context, descriptor *lazyBlock) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if descriptor.missing.Load() || s.blocks[descriptor.files.id] != nil {
+		return true
+	}
+	if ctx.Err() != nil || s.ctx.Err() != nil {
+		return false
+	}
+	select {
+	case s.warmSlots <- struct{}{}:
+	default:
+		return false
+	}
+	select {
+	case s.slots <- struct{}{}:
+	default:
+		s.releaseWarmSlot(true)
+		return false
+	}
+	f := s.newOpen(descriptor)
+	s.wg.Go(func() { s.open(f, true) })
+	return true
+}
+
+// newOpen registers an open under mu before the caller starts its goroutine.
+func (s *lazyBlocks) newOpen(descriptor *lazyBlock) *blockOpen {
+	f := &blockOpen{files: descriptor.files, descriptor: descriptor, done: make(chan struct{})}
+	s.blocks[f.files.id] = f
+	return f
 }
 
 func (s *lazyBlocks) pin(id string) *blockOpen {
