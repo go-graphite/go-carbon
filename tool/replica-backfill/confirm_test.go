@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 // quotaIngest applies a namespace throughput quota to a real TCP receiver.
@@ -288,21 +290,116 @@ func TestConfirmationRequiresExactValues(t *testing.T) {
 	}
 }
 
-func TestConfirmationBackoffReducesSharedRate(t *testing.T) {
-	w := newWriter("unused", 400, 1, nil, 0, 0, 0)
-	if got := w.reduceRate(); got != 200 {
-		t.Fatalf("rate after first quota event = %v", got)
+func TestConfirmationMissesShareRateCooldown(t *testing.T) {
+	w := newWriter(&options{writeRate: 400, confirmDelay: 2 * time.Second}, nil)
+	now := time.Now()
+	w.rateNow = func() time.Time { return now }
+
+	const workers = 48
+	start := make(chan struct{})
+	limits := make(chan rate.Limit, workers)
+	var ready sync.WaitGroup
+	ready.Add(workers)
+	for range workers {
+		go func() {
+			ready.Done()
+			<-start
+			limits <- w.observeConfirmation(false)
+		}()
 	}
-	if got := w.reduceRate(); got != 100 {
-		t.Fatalf("rate after second quota event = %v", got)
+	ready.Wait()
+	close(start)
+	for range workers {
+		if got := <-limits; got != 200 {
+			t.Errorf("rate returned to worker = %v, want 200", got)
+		}
 	}
-	for range 10 {
-		w.reduceRate()
+	if got := w.limiter.Limit(); got != 200 {
+		t.Fatalf("shared limit after concurrent misses = %v, want 200", got)
 	}
-	if got := w.limiter.Limit(); got != 1 {
-		t.Fatalf("rate floor = %v", got)
+	now = now.Add(2*time.Second - time.Nanosecond)
+	if got := w.observeConfirmation(false); got != 200 {
+		t.Fatalf("rate before cooldown elapsed = %v, want 200", got)
 	}
-	if got := newWriter("unused", 0, 1, nil, 0, 0, 0).reduceRate(); got != 50000 {
-		t.Fatalf("unlimited rate was not bounded on retry: %v", got)
+	now = now.Add(time.Nanosecond)
+	if got := w.observeConfirmation(false); got != 100 {
+		t.Fatalf("rate after cooldown elapsed = %v, want 100", got)
+	}
+}
+
+func TestConfirmationWriteRateFloor(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		rate, floor int
+		want        rate.Limit
+	}{
+		{name: "derived", rate: 400, want: 25},
+		{name: "at least one", rate: 3, want: 1},
+		{name: "explicit", rate: 100, floor: 30, want: 30},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newWriter(&options{writeRate: tt.rate, minWriteRate: tt.floor}, nil)
+			now := time.Now()
+			w.rateNow = func() time.Time { return now }
+			for range 6 {
+				if got := w.observeConfirmation(false); got < tt.want {
+					t.Fatalf("rate %v fell below the floor %v", got, tt.want)
+				}
+				now = now.Add(time.Second)
+			}
+			if got := w.limiter.Limit(); got != tt.want {
+				t.Fatalf("minimum shared limit = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestConfirmationWriteRateRecovery(t *testing.T) {
+	w := newWriter(&options{writeRate: 100, minWriteRate: 30, confirmDelay: 10 * time.Millisecond}, nil)
+	now := time.Now()
+	w.rateNow = func() time.Time { return now }
+	for _, step := range []struct {
+		advance   time.Duration
+		confirmed bool
+		want      rate.Limit
+	}{
+		{0, false, 50},
+		{time.Second, false, 30},
+		{500 * time.Millisecond, false, 30}, // a miss at the floor restarts recovery
+		{500 * time.Millisecond, true, 30},
+		{500 * time.Millisecond, true, 60},
+		{0, true, 60}, // concurrent successes share the recovery window
+		{time.Second, true, 100},
+		{time.Second, true, 100},
+		{0, false, 50},
+	} {
+		now = now.Add(step.advance)
+		got := w.observeConfirmation(step.confirmed)
+		if got != step.want || w.limiter.Limit() != step.want {
+			t.Fatalf("after %v (confirmed=%t) rate = %v, shared limit = %v, want %v",
+				step.advance, step.confirmed, got, w.limiter.Limit(), step.want)
+		}
+	}
+}
+
+func TestConfirmationKeepsUnlimitedWriteRate(t *testing.T) {
+	w := newWriter(&options{minWriteRate: 30}, nil)
+	for _, confirmed := range []bool{false, true} {
+		if got := w.observeConfirmation(confirmed); got != rate.Inf || w.limiter.Limit() != rate.Inf {
+			t.Fatalf("unlimited rate changed after confirmed=%t: %v", confirmed, got)
+		}
+	}
+}
+
+func TestMinWriteRateFlag(t *testing.T) {
+	base := []string{"-replica=unused", "-since=1h", "-write-rate=40"}
+	for _, flag := range []string{"-min-write-rate=-1", "-min-write-rate=41"} {
+		if _, err := parseFlags(append(base, flag)); err == nil {
+			t.Errorf("invalid flag accepted: %s", flag)
+		}
+	}
+	o, err := parseFlags(append(base, "-min-write-rate=30"))
+	if err != nil || o.minWriteRate != 30 {
+		t.Fatalf("explicit minimum rate: %+v, %v", o, err)
 	}
 }

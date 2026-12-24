@@ -493,7 +493,7 @@ func TestCacheGatePausesWrites(t *testing.T) {
 	writeHeartbeat(t, hb, heartbeat.State{Updated: time.Now(), IntervalSeconds: 10, CacheSize: 90, CacheMaxSize: 100})
 	in := newIngest(t, nil)
 	gate := &cacheGate{path: hb, pauseAt: 0.5, resumeAt: 0.4, poll: 5 * time.Millisecond, now: time.Now}
-	w := newWriter(in.ln.Addr().String(), 0, 1, gate, 3, time.Millisecond, time.Millisecond)
+	w := newWriter(&options{ingest: in.ln.Addr().String(), flushPt: 1, writeRetries: 3, backoff: time.Millisecond, maxBack: time.Millisecond}, gate)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _ = w.run(ctx) }()
@@ -537,7 +537,7 @@ func TestCacheGatePausesWrites(t *testing.T) {
 
 func TestWriterRateLimit(t *testing.T) {
 	in := newIngest(t, nil)
-	w := newWriter(in.ln.Addr().String(), 100, 10, nil, 3, time.Millisecond, time.Millisecond)
+	w := newWriter(&options{ingest: in.ln.Addr().String(), writeRate: 100, flushPt: 10, writeRetries: 3, backoff: time.Millisecond, maxBack: time.Millisecond}, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _ = w.run(ctx) }()
@@ -665,7 +665,7 @@ func TestWriterFailureStopsEngineWithoutSupervisor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := newWriter(o.ingest, o.writeRate, o.flushPt, nil, o.writeRetries, o.backoff, o.maxBack)
+	w := newWriter(o, nil)
 	e := &engine{
 		cfg:   engineConfig{from: base, until: base + 10*step, lookback: int64(o.lookback / time.Second), batch: o.batch, workers: o.workers},
 		local: local, replicas: []*client{newClient(o.replicas[0], o, nil)}, out: w,
