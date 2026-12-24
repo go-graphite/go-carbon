@@ -31,7 +31,7 @@ func (*capConnection) SetWriteDeadline(time.Time) error { return nil }
 
 func TestWriterPointCapIncludesAmbiguousRetries(t *testing.T) {
 	c := &capConnection{fail: true}
-	w := newWriter("127.0.0.1:0", 0, 2, nil, 5, 0, 0)
+	w := newWriter(&options{flushPt: 2, writeRetries: 5}, nil)
 	w.conn = c
 	w.maxPoints = 3
 	w.buf = []byte("a 1 1\nb 2 2\n")
@@ -47,7 +47,7 @@ func TestWriterPointCapIncludesAmbiguousRetries(t *testing.T) {
 
 func TestWriterPointCapIsCumulativeAndFailsBeforeSend(t *testing.T) {
 	c := &capConnection{}
-	w := newWriter("unused", 0, 2, nil, 0, 0, 0)
+	w := newWriter(&options{flushPt: 2}, nil)
 	w.conn = c
 	w.maxPoints = 3
 	for _, n := range []int{2, 1} {
@@ -69,7 +69,7 @@ func TestWriterPointCapIsCumulativeAndFailsBeforeSend(t *testing.T) {
 
 func TestWriterPointCapRejectsOversizedFirstFlush(t *testing.T) {
 	c := &capConnection{}
-	w := newWriter("unused", 0, 2, nil, 0, 0, 0)
+	w := newWriter(&options{flushPt: 2}, nil)
 	w.conn = c
 	w.maxPoints = 1
 	w.buf = []byte("fixture\n")

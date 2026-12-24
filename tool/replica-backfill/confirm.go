@@ -7,8 +7,6 @@ import (
 	"log"
 	"math"
 	"time"
-
-	"golang.org/x/time/rate"
 )
 
 var errUnconfirmed = errors.New("receiver confirmation failed")
@@ -61,16 +59,17 @@ func (e *engine) writeConfirmed(ctx context.Context, pts []point) (err error) {
 		e.stats.confirmed.Add(int64(len(pts) - len(missing)))
 		pts = missing
 		if len(pts) == 0 {
+			e.out.observeConfirmation(true)
 			return nil
 		}
 		e.stats.unconfirmedObservations.Add(int64(len(pts)))
 		log.Printf("ERROR: receiver has not confirmed %d points (possible quota drops); batch is not checkpointed, retry=%d/%d", len(pts), attempt, e.cfg.confirmRetries)
+		e.out.observeConfirmation(false)
 		if attempt >= e.cfg.confirmRetries {
 			return fmt.Errorf("receiver confirmation exhausted: %d points still unconfirmed; lower -write-rate and resume with the same checkpoint", len(pts))
 		}
-		limit := e.out.reduceRate()
 		delay = min(max(2*delay, time.Millisecond), e.cfg.maxBackoff)
-		log.Printf("receiver confirmation: retrying %d points in %s at %.0f points/s", len(pts), delay, limit)
+		log.Printf("receiver confirmation: retrying %d points in %s", len(pts), delay)
 		// Back off before resending as well as before the following read.
 		if err := waitConfirmation(ctx, delay); err != nil {
 			return err
@@ -89,18 +88,4 @@ func waitConfirmation(ctx context.Context, delay time.Duration) error {
 	case <-t.C:
 		return nil
 	}
-}
-
-// rate.Limiter is shared by workers and safe to update while the writer waits.
-// Serialize the read/halve/set so simultaneous failures each reduce the rate.
-func (w *writer) reduceRate() rate.Limit {
-	w.rateMu.Lock()
-	defer w.rateMu.Unlock()
-	limit := w.limiter.Limit()
-	if limit == rate.Inf {
-		limit = 100000
-	}
-	limit = max(1, limit/2)
-	w.limiter.SetLimit(limit)
-	return limit
 }

@@ -61,6 +61,7 @@ type options struct {
 	retries            int
 	backoff, maxBack   time.Duration
 	writeRate, flushPt int
+	minWriteRate       int
 	maxWritePoints     int64
 	writeRetries       int
 	confirmRetries     int
@@ -151,10 +152,11 @@ func parseFlags(args []string) (*options, error) {
 	fs.DurationVar(&o.backoff, "backoff", time.Second, "first retry delay, doubled per retry")
 	fs.DurationVar(&o.maxBack, "max-backoff", 30*time.Second, "retry delay cap")
 	fs.IntVar(&o.writeRate, "write-rate", 100000, "points per second sent to -ingest (0: unlimited)")
+	fs.IntVar(&o.minWriteRate, "min-write-rate", 0, "minimum adaptive write rate in points per second (0: one sixteenth of -write-rate, at least 1)")
 	fs.IntVar(&o.flushPt, "flush-points", 5000, "points per write to -ingest")
 	fs.Int64Var(&o.maxWritePoints, "max-write-points", 0, "maximum points attempted on the receiver socket, including retries (0: unlimited)")
 	fs.IntVar(&o.writeRetries, "write-retries", 20, "reconnect attempts per write to -ingest before giving up (backoff as for requests)")
-	fs.IntVar(&o.confirmRetries, "confirm-retries", 20, "retries of unconfirmed batches before failing; each retry backs off and halves the shared write rate")
+	fs.IntVar(&o.confirmRetries, "confirm-retries", 20, "retries of unconfirmed batches before failing")
 	fs.DurationVar(&o.confirmDelay, "confirm-delay", time.Second, "initial wait before reading back writes, doubled on missing points up to -max-backoff")
 	fs.DurationVar(&o.confirmTimeout, "confirm-timeout", 10*time.Minute, "maximum time per batch for writing, reading back and retrying")
 	fs.Float64Var(&o.cachePause, "cache-pause", 0.5, "pause writes while the local cache is above this fraction of max-size (needs -heartbeat-file; 0 disables)")
@@ -187,6 +189,8 @@ func parseFlags(args []string) (*options, error) {
 		return nil, errors.New("-confirm-timeout must be positive")
 	case o.confirmRetries < 0 || o.confirmDelay <= 0 || o.maxBack < o.confirmDelay:
 		return nil, errors.New("-confirm-retries must be nonnegative and 0 < -confirm-delay <= -max-backoff")
+	case o.minWriteRate < 0 || (o.writeRate > 0 && o.minWriteRate > o.writeRate):
+		return nil, errors.New("-min-write-rate must be nonnegative and cannot exceed a positive -write-rate")
 	case o.maxWritePoints < 0:
 		return nil, errors.New("-max-write-points must be nonnegative")
 	case o.cachePause < 0 || o.cachePause > 1 || o.cacheResume < 0 || o.cacheResume > 1:
@@ -467,8 +471,7 @@ func run(ctx context.Context, o *options, now time.Time) (report, error) {
 		case o.cachePause > 0:
 			log.Printf("no -heartbeat-file: local cache fill is not watched; only -write-rate limits writes")
 		}
-		e.out = newWriter(o.ingest, o.writeRate, o.flushPt, gate, o.writeRetries, o.backoff, o.maxBack)
-		e.out.maxPoints = o.maxWritePoints
+		e.out = newWriter(o, gate)
 		go func() {
 			err := e.out.run(runCtx)
 			writerDone <- err
