@@ -146,12 +146,14 @@ func (s *Store) stageProofRelease(ctx context.Context, batch *pebble.Batch, r Pr
 		}
 	}
 	if r.From == 0 || len(kept) == 0 {
+		s.absentMutationHistory.forget(m)
 		err = batch.Delete(mutationKey(m), nil)
 	} else if result.Released > 0 {
 		h.Scopes = kept
 		var data []byte
 		data, err = json.Marshal(h)
 		if err == nil {
+			s.absentMutationHistory.forget(m)
 			err = batch.Set(mutationKey(m), data, nil)
 		}
 	}
@@ -183,6 +185,7 @@ func (s *Store) ResetMutationProofs(ctx context.Context) (receipt ProofResetRece
 	if err = ctx.Err(); err != nil {
 		return
 	}
+	s.absentMutationHistory.reset()
 	if err = s.db.DeleteRange([]byte("proof/ranges/"), []byte("proof/ranges0"), pebble.Sync); err != nil {
 		return receipt, fmt.Errorf("reset mutation proofs: %w", err)
 	}
