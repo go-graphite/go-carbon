@@ -493,7 +493,7 @@ func openIndexSnapshot(fileListCache, root string) (_ *indexSnapshot, err error)
 			s.dirs, _ = newFSTCursor(s.dirsMap)
 		}
 	}
-	s.admissionMemo = new(snapshotAdmissionMemo)
+	s.admissionMemo = newSnapshotAdmissionMemo(manifest.Records)
 	s.cleanup = runtime.AddCleanup(s, func(m snapshotMappings) { _ = m.close() }, snapshotMappings{s.index, s.indexMap, s.metadataMap, s.dirsMap})
 	return s, nil
 }
@@ -536,6 +536,11 @@ func (s *indexSnapshot) close() error {
 // metric name. Unlike lookup it does not allocate: ingestion asks this for
 // every metric entering the cache.
 func (s *indexSnapshot) containsMetric(metric, fileExt string) (bool, error) {
+	found, _, err := s.metricRow(metric, fileExt)
+	return found, err
+}
+
+func (s *indexSnapshot) metricRow(metric, fileExt string) (bool, uint64, error) {
 	defer runtime.KeepAlive(s)
 	// Walk the existing immutable cursor directly: neither a key buffer nor
 	// vellum's per-reader traversal scratch is needed, even for long names.
@@ -545,15 +550,15 @@ func (s *indexSnapshot) containsMetric(metric, fileExt string) (bool, error) {
 		c := metric[i]
 		switch c {
 		case 0:
-			return false, fmt.Errorf("snapshot path contains NUL")
+			return false, 0, fmt.Errorf("snapshot path contains NUL")
 		case '.', '/':
 			c = 0
 		}
 		state = cursor.accept(state, c)
 	}
 	state = cursor.acceptString(state, fileExt)
-	found, _ := cursor.final(state)
-	return found, nil
+	found, row := cursor.final(state)
+	return found, row, nil
 }
 
 func (s *indexSnapshot) lookup(path string) (*FLCEntry, bool, error) {

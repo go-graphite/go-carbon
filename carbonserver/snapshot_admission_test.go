@@ -56,7 +56,7 @@ func newAdmissionTestTrie(t testing.TB, names []string, memo bool, estimateSize 
 	ti := newTrie(".wsp", 0, estimateSize)
 	ti.snapshot = &indexSnapshot{index: index, keys: cursor, metadata: rows, manifest: indexSnapshotManifest{Records: uint64(len(names))}}
 	if memo {
-		ti.snapshot.admissionMemo = new(snapshotAdmissionMemo)
+		ti.snapshot.admissionMemo = newSnapshotAdmissionMemo(uint64(len(names)))
 	}
 	throughputs, err := ti.applyQuotas(time.Hour, quotas...)
 	if err != nil {
@@ -220,34 +220,90 @@ func checkAdmissionTestState(t *testing.T, got, want *trieIndex) {
 }
 
 func TestSnapshotAdmissionMemoCollision(t *testing.T) {
-	const slots = snapshotAdmissionShards * snapshotAdmissionSlots
-	collisions := make(map[uint64][]string)
-	var names []string
-	for i := 0; len(names) < 3; i++ {
-		name := fmt.Sprintf("collision.metric.%d", i)
-		slot := helper.HashString(name) % slots
-		names = append(collisions[slot], name)
-		collisions[slot] = names
-	}
-	ti := newAdmissionTestTrie(t, names[:2], true, nil)
-	for _, name := range []string{names[0], names[2], names[1], names[2], names[0]} {
-		_, isNew := ti.metricPath(name, nil)
-		if isNew != (name == names[2]) {
-			t.Fatalf("membership for %q after a slot collision differs", name)
+	const stored = "collision.metric.one.latency"
+	const neighbor = "collision.metric.two.latency"
+	const missing = "collision.rubric.two.latency"
+	ti := newAdmissionTestTrie(t, []string{stored, neighbor}, true, nil)
+	snapshot := ti.snapshot
+	memo := snapshot.admissionMemo
+
+	// Publish both real snapshot names with the missing name's full hash.
+	// The second entry shares an anchor and differs from the missing name
+	// only in the shared prefix.
+	hash := helper.HashString(missing)
+	for _, name := range []string{stored, neighbor} {
+		found, row, err := snapshot.metricRow(name, ".wsp")
+		if !found || err != nil {
+			t.Fatalf("snapshot membership for %q: %t, %v", name, found, err)
 		}
+		memo.remember(name, hash, row)
 	}
-	// Force a tag collision after the last lookup stored names[0].
-	// Exact bytes still decide membership when the tag matches.
-	hash := helper.HashString(names[2])
-	ti.snapshot.admissionMemo.tags[hash%slots].Store(uint32(hash >> 32))
-	if _, isNew := ti.metricPath(names[2], nil); !isNew {
-		t.Fatal("tag collision was accepted as an exact match")
+	page := memo.page(hash).Load()
+	if _, hit := memo.probe(page, neighbor, hash); !hit {
+		t.Fatal("second name lost behind an identical fingerprint")
 	}
-	if found, err := ti.snapshot.containsMetricForAdmission(names[0], ".other"); found || err != nil {
+	if _, isNew := ti.metricPath(missing, nil); !isNew {
+		t.Fatal("fingerprint and middle collision with a different prefix was accepted")
+	}
+	if _, hit := memo.probe(page, "collision.metric.two.request", hash); hit {
+		t.Fatal("fingerprint and middle collision with a different suffix was accepted")
+	}
+	if found, err := snapshot.containsMetricForAdmission(stored, ".other"); found || err != nil {
 		t.Fatalf("membership reused across file extensions: %t, %v", found, err)
 	}
-	if _, err := ti.snapshot.containsMetricForAdmission("bad\x00name", ".wsp"); err == nil {
+	if _, err := snapshot.containsMetricForAdmission("bad\x00name", ".wsp"); err == nil {
 		t.Fatal("admission accepted an embedded NUL")
+	}
+}
+
+func TestSnapshotAdmissionMemoConcurrentFill(t *testing.T) {
+	names := make([]string, 512)
+	for i := range names {
+		names[i] = fmt.Sprintf("concurrent.metric.%04d.latency", i)
+	}
+	snapshot := newAdmissionTestTrie(t, names, true, nil).snapshot
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for worker := range 8 {
+		wg.Go(func() {
+			<-start
+			for i := range 2 * len(names) {
+				name := names[(i+worker*7)%len(names)]
+				found, err := snapshot.containsMetricForAdmission(name, ".wsp")
+				if !found || err != nil {
+					t.Errorf("stored name %q: found=%t, err=%v", name, found, err)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestSnapshotAdmissionMemoArenaLimit(t *testing.T) {
+	names := make([]string, 24)
+	for i := range names {
+		names[i] = string(rune('a'+i)) + strings.Repeat("x", snapshotAdmissionMaxName-1)
+	}
+	ti := newAdmissionTestTrie(t, names, true, nil)
+	listener := NewCarbonserverListener(nil)
+	listener.UpdateFileIndex(&fileIndex{trieIdx: ti})
+
+	// The small catalogue gets one 64 KiB chunk, which fills before every
+	// positive can be cached. Membership remains exact after it fills.
+	for range 2 {
+		for _, name := range names {
+			if _, isNew := ti.metricPath(name, nil); isNew {
+				t.Fatalf("stored name %c was lost at the arena limit", name[0])
+			}
+		}
+	}
+	hits := atomic.LoadUint64(&listener.metrics.SnapshotAdmissionMemoHit)
+	misses := atomic.LoadUint64(&listener.metrics.SnapshotAdmissionMemoMiss)
+	if hits == 0 || misses <= uint64(len(names)) || hits+misses != uint64(2*len(names)) {
+		t.Fatalf("expected hits and FST fallbacks at the arena limit, got %d hits and %d misses", hits, misses)
 	}
 }
 
