@@ -208,6 +208,8 @@ var migrationMetricSpecs = func() []metricSpec {
 		counter("pebble_transfer_batch_bytes_total", "Bytes of batch-committed transfers.", func(s *migrationSnapshot) float64 { return float64(s.stats.transferBatchBytes) }),
 		counter("pebble_mutation_proof_tracked_writes_total", "Mutation proof tracked writes, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.TrackedWrites) }),
 		counter("pebble_mutation_proof_untracked_writes_total", "Mutation proof untracked writes, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.UntrackedWrites) }),
+		counter("pebble_mutation_proof_history_cache_hits_total", "Write-path proof history lookups served by the cache of committed misses.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.HistoryCacheHits) }),
+		counter("pebble_mutation_proof_history_pebble_reads_total", "Write-path proof history lookups sent to Pebble, including indexed batches.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.HistoryPebbleReads) }),
 		counter("pebble_mutation_proof_scopes_registered_total", "Mutation proof scopes registered, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.Registered) }),
 		counter("pebble_mutation_proof_scopes_released_total", "Mutation proof scopes released, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.Released) }),
 		counter("pebble_mutation_proof_scopes_expired_total", "Mutation proof scopes expired for idleness, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.ExpiredScopes) }),

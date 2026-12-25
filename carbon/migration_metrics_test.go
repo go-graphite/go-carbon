@@ -62,6 +62,39 @@ func TestMigrationCollectorExportsFetchStages(t *testing.T) {
 	}
 }
 
+func TestMigrationCollectorExportsMutationHistoryLookups(t *testing.T) {
+	now := time.Unix(100000, 0)
+	db := expirationTestDB(t, &now)
+	m := createExpirationMetric(t, db, "proof.counter")
+	for i := range 2 {
+		if err := db.UpdateMany(t.Context(), m.Name, []store.Point{{Timestamp: now.Unix() - 2 + int64(i), Value: 1}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(&migrationCollector{app: &App{MetricStore: db}})
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"pebble_mutation_proof_history_cache_hits_total":   true,
+		"pebble_mutation_proof_history_pebble_reads_total": true,
+	}
+	for _, family := range families {
+		name := family.GetName()
+		if want[name] {
+			if got := family.GetMetric()[0].GetCounter().GetValue(); got != 1 {
+				t.Fatalf("%s = %v, want 1", name, got)
+			}
+			delete(want, name)
+		}
+	}
+	if len(want) > 0 {
+		t.Fatalf("missing proof lookup counters: %v", want)
+	}
+}
+
 func TestMigrationCollectorReportsStoreAndMigration(t *testing.T) {
 	if isolatedTestProcess(t) {
 		return

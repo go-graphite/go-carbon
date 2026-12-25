@@ -121,16 +121,15 @@ func readMutationHistory(reader pebble.Reader, m Metadata) (mutationHistory, err
 // so it cannot create history between a cached miss and point publication.
 // An indexed batch with staged operations can shadow the committed key.
 func (s *Store) readMutationHistoryForWrite(b *pebble.Batch, m Metadata) (mutationHistory, error) {
-	reader := bReader(b, s.db)
 	cache := s.absentMutationHistory
-	if cache == nil || b.Indexed() && !b.Empty() {
-		return readMutationHistory(reader, m)
-	}
-	if cache.contains(m) {
+	canCache := cache != nil && (!b.Indexed() || b.Empty())
+	if canCache && cache.contains(m) {
+		s.proofCounters.historyCacheHits.Add(1)
 		return mutationHistory{}, nil
 	}
-	h, err := readMutationHistory(reader, m)
-	if err == nil && h.Version == 0 {
+	s.proofCounters.historyPebbleReads.Add(1)
+	h, err := readMutationHistory(bReader(b, s.db), m)
+	if canCache && err == nil && h.Version == 0 {
 		cache.remember(m)
 	}
 	return h, err

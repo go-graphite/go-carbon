@@ -775,7 +775,7 @@ func Open(dir string, options Options) (*Store, error) {
 	if err := s.recoverNativeCombines(); err != nil {
 		return nil, s.openFailure(db, fmt.Errorf("recover native combine: %w", err))
 	}
-	s.absentMutationHistory = new(mutationHistoryCache)
+	s.initMutationHistoryCache()
 	if options.IngestFileStages {
 		if s.incrementalSource == "" || s.continuation == nil {
 			return nil, s.openFailure(db, errors.New("file stage ingestion requires incremental continuation migration"))
