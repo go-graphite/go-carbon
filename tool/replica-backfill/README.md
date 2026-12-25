@@ -19,6 +19,20 @@ checkpoints. Without `-names-file`, names come from the local `/metrics/list/`.
 Replicas can be repeated or comma-separated and are tried in order. A positive
 `-lookback` skips metrics with no local activity in the lookback or gap window.
 
+## Fill gaps from multiple replicas
+
+By default, the first usable replica supplies all points for a metric. Add
+`--all-replicas` to a dry run or replay to check the remaining slots on each
+successive replica. The first compatible value at each missing timestamp wins.
+Each batch has one local discovery read. For a metric with no local series,
+the first replica that supplies a point establishes the archive step and
+timestamp alignment.
+
+In this mode, `Metrics.fillable_points` counts unique timestamps across
+replicas for each metric, `Metrics.unfilled_metrics` counts metrics with
+remaining gaps, and `Replicas` includes `supplied_points` for each URL. Use
+a fresh checkpoint when switching modes.
+
 ## Receiver confirmation and quota drops
 
 **TCP success is not persistence.** The receiver can accept bytes and then drop
@@ -132,8 +146,9 @@ complete. The example below uses the same explicit bounds as the replay:
 For FNV-1a jump-hash rings, set `-replica-ring-size N` and list each ring's
 URLs in bucket order, first the preferred ring and then fallback rings. Each
 name is fetched only from its owning bucket in each ring, preserving ordered
-fallback and checkpoint confirmation. All rings must have N members. In this
-mode `-replica-rps` caps each host independently; concurrency remains global.
+fallback or ordered gap filling with `--all-replicas`. All rings must have N
+members. In this mode `-replica-rps` caps each host independently, and
+concurrency remains global.
 
 ```sh
 ./replica-backfill -local http://127.0.0.1:8080 -ingest 127.0.0.1:2003 \

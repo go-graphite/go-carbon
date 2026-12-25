@@ -44,6 +44,7 @@ type options struct {
 	local, ingest      string
 	replicas           urlList
 	replicaRingSize    int
+	allReplicas        bool
 	from, until        string
 	since, settle      time.Duration
 	uncleanStart       bool
@@ -130,6 +131,7 @@ func parseFlags(args []string) (*options, error) {
 	fs.StringVar(&o.ingest, "ingest", "127.0.0.1:2003", "local plaintext receiver address")
 	fs.Var(&o.replicas, "replica", "replica carbonserver URL; repeat or comma-separate, tried in order")
 	fs.IntVar(&o.replicaRingSize, "replica-ring-size", 0, "route by FNV-1a jump hash within consecutive rings of this size; replica-rps applies per host (0: ordered fallback)")
+	fs.BoolVar(&o.allReplicas, "all-replicas", false, "check remaining gaps against each replica in order")
 	fs.StringVar(&o.from, "from", "", "gap start: unix seconds or RFC3339")
 	fs.StringVar(&o.until, "until", "", "gap end: unix seconds or RFC3339 (default now minus -settle)")
 	fs.DurationVar(&o.since, "since", 0, "gap start relative to now, instead of -from")
@@ -393,7 +395,11 @@ func (e *engine) report(from, until int64, began time.Time, err error) report {
 		Seconds:  time.Since(began).Seconds(),
 	}
 	for _, c := range e.replicas {
-		r.Replicas[c.base] = clientReport(c)
+		stats := clientReport(c)
+		if e.cfg.allReplicas {
+			stats["supplied_points"] = r.Replicas[c.base]["supplied_points"] + c.stats.suppliedPoints.Load()
+		}
+		r.Replicas[c.base] = stats
 	}
 	if e.out != nil {
 		w := &e.out.stats
@@ -439,7 +445,8 @@ func run(ctx context.Context, o *options, now time.Time) (report, error) {
 		cfg: engineConfig{
 			from: from, until: until, lookback: int64(o.lookback / time.Second),
 			batch: o.batch, workers: o.workers, replicaRingSize: o.replicaRingSize, dryRun: o.dryRun, printGaps: o.printGaps,
-			checkpoint: o.checkpoint, progress: o.progress,
+			allReplicas: o.allReplicas,
+			checkpoint:  o.checkpoint, progress: o.progress,
 			confirmRetries: o.confirmRetries, confirmDelay: o.confirmDelay, maxBackoff: o.maxBack, confirmTimeout: o.confirmTimeout,
 			confirmSettle: o.confirmSettle,
 		},

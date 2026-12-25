@@ -22,6 +22,7 @@ type engineConfig struct {
 	lookback        int64 // seconds before from that prove a metric active; 0 disables the check
 	batch           int
 	replicaRingSize int
+	allReplicas     bool
 	workers         int
 	dryRun          bool
 	printGaps       int
@@ -291,6 +292,50 @@ func (e *engine) fill(name string, g gap, s series) (pts []point, ok, mismatch b
 	return pts, hasData, false
 }
 
+// replicaCoverage tracks what remains after a metric has a usable response.
+// Without a local series, the first donor establishes the archive grid.
+type replicaCoverage struct {
+	remaining                  []int64
+	first, step, slotsInWindow int64
+	seen                       map[int64]struct{}
+	supplied                   int
+}
+
+func (c *replicaCoverage) add(cfg engineConfig, g gap, s series, pts []point) (unique []point, complete bool) {
+	if g.step > 0 {
+		if len(pts) == len(g.slots) {
+			return pts, true
+		}
+		c.remaining = g.slots
+		if len(pts) > 0 {
+			c.remaining = make([]int64, 0, len(g.slots)-len(pts))
+			next := 0
+			for _, ts := range g.slots {
+				if next < len(pts) && ts == pts[next].ts {
+					next++
+				} else {
+					c.remaining = append(c.remaining, ts)
+				}
+			}
+		}
+		return pts, false
+	}
+
+	if c.seen == nil {
+		c.first, c.step = pts[0].ts, s.Step
+		c.slotsInWindow = (c.first-cfg.from)/c.step + (cfg.until-c.first)/c.step + 1
+		c.seen = make(map[int64]struct{}, len(pts))
+	}
+	unique = pts[:0]
+	for _, p := range pts {
+		if _, seen := c.seen[p.ts]; !seen && (p.ts-c.first)%c.step == 0 {
+			c.seen[p.ts] = struct{}{}
+			unique = append(unique, p)
+		}
+	}
+	return unique, int64(len(c.seen)) == c.slotsInWindow
+}
+
 // replicaBucket matches FNV-1a followed by jump consistent hashing.
 func replicaBucket(name string, size int) int {
 	h := fnv.New64a()
@@ -312,6 +357,18 @@ func (e *engine) process(ctx context.Context, b batch, write func([]point) error
 	if size == 0 {
 		return e.processReplicas(ctx, b, e.replicas, write)
 	}
+	process := e.processReplicas
+	if e.cfg.allReplicas {
+		// Share one local read across the owner groups in this batch.
+		names, local, err := e.readLocal(ctx, b)
+		if err != nil {
+			return err
+		}
+		b.names = names
+		process = func(ctx context.Context, b batch, replicas []*client, write func([]point) error) error {
+			return e.processGaps(ctx, b, local, replicas, write)
+		}
+	}
 	groups := make([][]string, size)
 	for _, n := range b.names {
 		i := replicaBucket(n, size)
@@ -325,7 +382,7 @@ func (e *engine) process(ctx context.Context, b batch, write func([]point) error
 		for j := i; j < len(e.replicas); j += size {
 			replicas = append(replicas, e.replicas[j])
 		}
-		if err := e.processReplicas(ctx, batch{seq: b.seq, names: names}, replicas, write); err != nil {
+		if err := process(ctx, batch{seq: b.seq, names: names}, replicas, write); err != nil {
 			return err
 		}
 	}
@@ -333,6 +390,15 @@ func (e *engine) process(ctx context.Context, b batch, write func([]point) error
 }
 
 func (e *engine) processReplicas(ctx context.Context, b batch, replicas []*client, write func([]point) error) error {
+	names, local, err := e.readLocal(ctx, b)
+	if err != nil || len(names) == 0 {
+		return err
+	}
+	b.names = names
+	return e.processGaps(ctx, b, local, replicas, write)
+}
+
+func (e *engine) readLocal(ctx context.Context, b batch) ([]string, map[string]series, error) {
 	names := make([]string, 0, len(b.names))
 	e.stats.scanned.Add(int64(len(b.names)))
 	for _, n := range b.names {
@@ -341,19 +407,24 @@ func (e *engine) processReplicas(ctx context.Context, b batch, replicas []*clien
 		} else {
 			e.stats.invalid.Add(1)
 			if e.cfg.confirmSettle > 0 {
-				return e.confirmationError(fmt.Errorf("batch %d has an invalid metric name %q", b.seq, n))
+				return nil, nil, e.confirmationError(fmt.Errorf("batch %d has an invalid metric name %q", b.seq, n))
 			}
 		}
 	}
 	if len(names) == 0 {
-		return nil
+		return nil, nil, nil
 	}
 	// carbonserver returns slots after the requested start, so ask from one
 	// second before the window to include a slot at exactly from.
 	local, err := e.local.fetchFresh(ctx, names, e.cfg.from-e.cfg.lookback-1, e.cfg.until)
 	if err != nil {
-		return fmt.Errorf("local fetch: %w", err)
+		return nil, nil, fmt.Errorf("local fetch: %w", err)
 	}
+	return names, local, nil
+}
+
+func (e *engine) processGaps(ctx context.Context, b batch, local map[string]series, replicas []*client, write func([]point) error) error {
+	names := b.names
 	gaps := e.localGaps(names, local)
 	if len(gaps) == 0 {
 		return nil
@@ -369,6 +440,12 @@ func (e *engine) processReplicas(ctx context.Context, b batch, replicas []*clien
 
 	var pts []point
 	mismatched := make(map[string]bool)
+	var coverage map[string]replicaCoverage
+	var supplied []int
+	if e.cfg.allReplicas {
+		coverage = make(map[string]replicaCoverage, len(gaps))
+		supplied = make([]int, len(replicas))
+	}
 	answered := false
 	var lastErr error
 	for i, r := range replicas {
@@ -390,8 +467,17 @@ func (e *engine) processReplicas(ctx context.Context, b batch, replicas []*clien
 		answered = true
 		next := pending[:0:0]
 		for _, n := range pending {
-			p, ok, mismatch := e.fill(n, gaps[n], got[n])
-			if mismatch {
+			g, donor := gaps[n], got[n]
+			c, accepted := coverage[n]
+			if accepted && g.step > 0 {
+				g.slots = c.remaining
+			}
+			if c.step > 0 && donor.Step > 0 && donor.Step != c.step {
+				next = append(next, n)
+				continue
+			}
+			p, ok, mismatch := e.fill(n, g, donor)
+			if mismatch && !accepted {
 				mismatched[n] = true
 			}
 			if !ok {
@@ -399,11 +485,28 @@ func (e *engine) processReplicas(ctx context.Context, b batch, replicas []*clien
 				continue
 			}
 			delete(mismatched, n)
+			if e.cfg.allReplicas {
+				var complete bool
+				p, complete = c.add(e.cfg, g, donor, p)
+				c.supplied += len(p)
+				coverage[n] = c
+				supplied[i] += len(p)
+				if !complete {
+					next = append(next, n)
+				}
+			} else {
+				_, localKnown := local[n]
+				e.printGap(n, g, len(p), localKnown)
+			}
 			pts = append(pts, p...)
-			_, localKnown := local[n]
-			e.printGap(n, gaps[n], len(p), localKnown)
 		}
 		pending = next
+	}
+	if e.cfg.allReplicas && e.cfg.printGaps > 0 {
+		for _, n := range names {
+			_, localKnown := local[n]
+			e.printGap(n, gaps[n], coverage[n].supplied, localKnown)
+		}
 	}
 	// Without any replica answer nothing is known: fail so a rerun repeats the
 	// batch. Metrics only a failed fallback could have filled count as unfilled.
@@ -421,6 +524,9 @@ func (e *engine) processReplicas(ctx context.Context, b batch, replicas []*clien
 				return e.confirmationError(fmt.Errorf("batch %d has %d metrics with incompatible archive steps, first=%q", b.seq, len(mismatched), name))
 			}
 		}
+	}
+	for i, n := range supplied {
+		replicas[i].stats.suppliedPoints.Add(int64(n))
 	}
 	e.stats.fillable.Add(int64(len(pts)))
 	if e.out == nil || len(pts) == 0 {
