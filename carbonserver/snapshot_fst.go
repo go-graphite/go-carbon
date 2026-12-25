@@ -403,6 +403,8 @@ type indexSnapshot struct {
 	keys    *fstCursor
 	dirsMap mmap.MMap
 	dirs    *fstCursor
+	// Admission remembers positive membership only for this generation.
+	admissionMemo *snapshotAdmissionMemo
 	// Namespace hashes computed for this generation, keyed by request prefix.
 	hashes       sync.Map
 	hashesCached atomic.Int32
@@ -491,6 +493,7 @@ func openIndexSnapshot(fileListCache, root string) (_ *indexSnapshot, err error)
 			s.dirs, _ = newFSTCursor(s.dirsMap)
 		}
 	}
+	s.admissionMemo = new(snapshotAdmissionMemo)
 	s.cleanup = runtime.AddCleanup(s, func(m snapshotMappings) { _ = m.close() }, snapshotMappings{s.index, s.indexMap, s.metadataMap, s.dirsMap})
 	return s, nil
 }
