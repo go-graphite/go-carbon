@@ -81,7 +81,7 @@ func (s *Store) updateContinuationFrom(ctx context.Context, m Metadata, state *m
 // state. The caller reserves its name until the enclosing batch commits.
 func (s *Store) prepareContinuationUpdate(ctx context.Context, batch *pebble.Batch, m Metadata, state *metricState, cache bool, input []Point, retention int, maintenance *ContinuationMaintenance, expiry *proofExpiry) (Metadata, *stateView, *SidecarSummary, bool, error) {
 	io := s.newContinuationIO(ctx, batch, batch, m)
-	history, err := readMutationHistory(batch, m)
+	history, err := s.readMutationHistoryForWrite(batch, m)
 	if err != nil {
 		return m, nil, nil, false, err
 	}
@@ -112,7 +112,7 @@ func (s *Store) prepareContinuationUpdate(ctx context.Context, batch *pebble.Bat
 		if m.Revision == math.MaxUint64 {
 			return m, nil, nil, false, errors.New("metric revision exhausted")
 		}
-		if err := stageMutationHistoryFrom(batch, m, history, io.mutationRanges, io.mutationComplete); err != nil {
+		if err := s.stageMutationHistoryFrom(batch, m, history, io.mutationRanges, io.mutationComplete); err != nil {
 			return m, nil, nil, false, err
 		}
 		m.Revision++

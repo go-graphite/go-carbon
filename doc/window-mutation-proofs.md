@@ -211,12 +211,23 @@ No saved history is ever restored. Missing or unusable metadata remains on the
 conservative revision/unknown path. Future verification re-registers scopes;
 retirement needs no data rollback.
 
+### Write-path miss cache
+
+The store caches confirmed absences by metric ID and generation. At open, the
+persisted catalog ID high watermark sizes the bitmap with roughly 12.5% headroom.
+Shards grow on demand when writes reach newer IDs. Per store, the page and slot
+budget is 1% of the Go memory limit at open, capped at 256 MiB. A watermark of
+512 million IDs gives an initial capacity of 68.7 MiB of bits and budgets
+85.9 MiB including overhead, subject to that cap. Pages allocate on demand.
+
 ### Counters
 
 Prometheus exposes cumulative process counters:
 
 - `pebble_mutation_proof_tracked_writes_total`
 - `pebble_mutation_proof_untracked_writes_total`
+- `pebble_mutation_proof_history_cache_hits_total`
+- `pebble_mutation_proof_history_pebble_reads_total`
 - `pebble_mutation_proof_scopes_registered_total`
 - `pebble_mutation_proof_scopes_released_total`
 - `pebble_mutation_proof_scopes_expired_total`
@@ -233,6 +244,12 @@ deleted by successfully committed lazy expiry batches, not current inventory.
 Release-error counts include generation conflicts and store
 release/reset errors; HTTP admission failures are logged separately. Errors are
 logged by buckyd and the client and leave cleanup state available for retry.
+To measure the miss cache hit rate, divide the rate of
+`pebble_mutation_proof_history_cache_hits_total` by the sum of that rate and
+the rate of `pebble_mutation_proof_history_pebble_reads_total`. Both counters
+cover write-path history lookups. The read counter includes indexed batches
+that must see their staged operations.
+
 Graphite's `storage` module reports deltas as `mutationProofTrackedWrites`,
 `mutationProofUntrackedWrites`, `mutationProofRegistered`, `mutationProofReleased`,
 `mutationProofExpiredScopes`, `mutationProofExpiredHistories`, `mutationProofResets`,

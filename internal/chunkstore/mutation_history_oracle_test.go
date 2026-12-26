@@ -104,7 +104,7 @@ func TestMutationHistoryReuseBitExact(t *testing.T) {
 				if err = s.stageMutationHistoryOracle(before, m, ranges, complete); err != nil {
 					t.Fatal(err)
 				}
-				if err = stageMutationHistoryFrom(after, m, history, ranges, complete); err != nil {
+				if err = s.stageMutationHistoryFrom(after, m, history, ranges, complete); err != nil {
 					t.Fatal(err)
 				}
 				if !bytes.Equal(before.Repr(), after.Repr()) {

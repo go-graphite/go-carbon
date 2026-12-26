@@ -263,6 +263,7 @@ type Store struct {
 	readParentNext        atomic.Uint64
 	nativeCounters        nativeCounters
 	proofCounters         proofCounters
+	absentMutationHistory *mutationHistoryCache
 	nativeReady           func() error // installed before listeners; native/shared ownership only
 	nativePendingSnapshot func() (map[string]struct{}, error)
 	nativePendingCheck    func(string) bool
@@ -774,6 +775,7 @@ func Open(dir string, options Options) (*Store, error) {
 	if err := s.recoverNativeCombines(); err != nil {
 		return nil, s.openFailure(db, fmt.Errorf("recover native combine: %w", err))
 	}
+	s.initMutationHistoryCache()
 	if options.IngestFileStages {
 		if s.incrementalSource == "" || s.continuation == nil {
 			return nil, s.openFailure(db, errors.New("file stage ingestion requires incremental continuation migration"))

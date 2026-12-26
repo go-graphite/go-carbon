@@ -116,6 +116,25 @@ func readMutationHistory(reader pebble.Reader, m Metadata) (mutationHistory, err
 	return h, nil
 }
 
+// Only write paths owning the metric stripe or its publication reservation
+// may use this cache. Registration owns the same fence through its commit,
+// so it cannot create history between a cached miss and point publication.
+// An indexed batch with staged operations can shadow the committed key.
+func (s *Store) readMutationHistoryForWrite(b *pebble.Batch, m Metadata) (mutationHistory, error) {
+	cache := s.absentMutationHistory
+	canCache := cache != nil && (!b.Indexed() || b.Empty())
+	if canCache && cache.contains(m) {
+		s.proofCounters.historyCacheHits.Add(1)
+		return mutationHistory{}, nil
+	}
+	s.proofCounters.historyPebbleReads.Add(1)
+	h, err := readMutationHistory(bReader(b, s.db), m)
+	if canCache && err == nil && h.Version == 0 {
+		cache.remember(m)
+	}
+	return h, err
+}
+
 // proofExpiry accumulates only within one staged transaction. Publish its
 // counters after a successful commit; failed or retried batches count nothing.
 type proofExpiry struct{ scopes, histories uint64 }
@@ -151,6 +170,7 @@ func (s *Store) expireMutationScopes(b *pebble.Batch, m Metadata, h mutationHist
 	if !dirty && len(kept) != 0 {
 		return h, false, nil
 	}
+	s.absentMutationHistory.forget(m)
 	if len(kept) == 0 {
 		if err := b.Delete(mutationKey(m), nil); err != nil {
 			return h, false, err
@@ -173,7 +193,7 @@ func (s *Store) expireMutationScopes(b *pebble.Batch, m Metadata, h mutationHist
 // stageMutationHistory is in the same atomic batch as the points and revision.
 // A missing revision in this chain is an UNKNOWN fence, never an empty delta.
 func (s *Store) stageMutationHistory(b *pebble.Batch, m Metadata, ranges []MutationRange, complete bool, expiry *proofExpiry) error {
-	h, err := readMutationHistory(bReader(b, s.db), m)
+	h, err := s.readMutationHistoryForWrite(b, m)
 	if err != nil {
 		return err
 	}
@@ -184,12 +204,12 @@ func (s *Store) stageMutationHistory(b *pebble.Batch, m Metadata, ranges []Mutat
 	if !m.Continuation {
 		s.recordProofWrite(h.Version == 1)
 	}
-	return stageMutationHistoryFrom(b, m, h, ranges, complete)
+	return s.stageMutationHistoryFrom(b, m, h, ranges, complete)
 }
 
 // The caller may reuse history read under the same metric mutation reservation.
 // No codec writes this key; points, proof history and revision commit atomically.
-func stageMutationHistoryFrom(b *pebble.Batch, m Metadata, h mutationHistory, ranges []MutationRange, complete bool) error {
+func (s *Store) stageMutationHistoryFrom(b *pebble.Batch, m Metadata, h mutationHistory, ranges []MutationRange, complete bool) error {
 	if h.Version == 0 {
 		return nil
 	}
@@ -239,6 +259,7 @@ func stageMutationHistoryFrom(b *pebble.Batch, m Metadata, h mutationHistory, ra
 		h.Entries = nil
 		data, _ = json.Marshal(h)
 	}
+	s.absentMutationHistory.forget(m)
 	return b.Set(mutationKey(m), data, nil)
 }
 
@@ -331,6 +352,7 @@ func (s *Store) mutationProof(ctx context.Context, name string, from, until int6
 				data, _ := json.Marshal(h)
 				// A clean process seal syncs these registrations before publishing.
 				// An unclean restart always rotates the proof era.
+				s.absentMutationHistory.forget(m)
 				if e = s.db.Set(mutationKey(m), data, pebble.NoSync); e != nil {
 					unlock()
 					return "", "", e

@@ -28,13 +28,27 @@ type ProofReleaseResult struct {
 
 type ProofResetReceipt struct{ Finished time.Time }
 
-type proofCounters struct{ tracked, untracked, registered, released, resets, errors, expiredScopes, expiredHistories atomic.Uint64 }
-type ProofStats struct{ TrackedWrites, UntrackedWrites, Registered, Released, Resets, Errors, ExpiredScopes, ExpiredHistories uint64 }
+type proofCounters struct {
+	tracked, untracked, registered, released, resets, errors, expiredScopes, expiredHistories atomic.Uint64
+	historyCacheHits, historyPebbleReads                                                      atomic.Uint64
+}
+
+type ProofStats struct {
+	TrackedWrites, UntrackedWrites, Registered, Released, Resets, Errors, ExpiredScopes, ExpiredHistories uint64
+	HistoryCacheHits, HistoryPebbleReads                                                                  uint64
+}
 
 func (s *Store) ProofStats() ProofStats {
 	c := &s.proofCounters
-	return ProofStats{c.tracked.Load(), c.untracked.Load(), c.registered.Load(), c.released.Load(), c.resets.Load(), c.errors.Load(), c.expiredScopes.Load(), c.expiredHistories.Load()}
+	return ProofStats{
+		TrackedWrites: c.tracked.Load(), UntrackedWrites: c.untracked.Load(),
+		Registered: c.registered.Load(), Released: c.released.Load(),
+		Resets: c.resets.Load(), Errors: c.errors.Load(),
+		ExpiredScopes: c.expiredScopes.Load(), ExpiredHistories: c.expiredHistories.Load(),
+		HistoryCacheHits: c.historyCacheHits.Load(), HistoryPebbleReads: c.historyPebbleReads.Load(),
+	}
 }
+
 func (s *Store) recordProofWrite(tracked bool) {
 	if tracked {
 		s.proofCounters.tracked.Add(1)
@@ -146,12 +160,14 @@ func (s *Store) stageProofRelease(ctx context.Context, batch *pebble.Batch, r Pr
 		}
 	}
 	if r.From == 0 || len(kept) == 0 {
+		s.absentMutationHistory.forget(m)
 		err = batch.Delete(mutationKey(m), nil)
 	} else if result.Released > 0 {
 		h.Scopes = kept
 		var data []byte
 		data, err = json.Marshal(h)
 		if err == nil {
+			s.absentMutationHistory.forget(m)
 			err = batch.Set(mutationKey(m), data, nil)
 		}
 	}
@@ -183,6 +199,7 @@ func (s *Store) ResetMutationProofs(ctx context.Context) (receipt ProofResetRece
 	if err = ctx.Err(); err != nil {
 		return
 	}
+	s.absentMutationHistory.reset()
 	if err = s.db.DeleteRange([]byte("proof/ranges/"), []byte("proof/ranges0"), pebble.Sync); err != nil {
 		return receipt, fmt.Errorf("reset mutation proofs: %w", err)
 	}
