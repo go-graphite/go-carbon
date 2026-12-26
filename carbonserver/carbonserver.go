@@ -87,6 +87,8 @@ type metricStruct struct {
 	DetailsRequests                      uint64
 	CacheHit                             uint64
 	CacheMiss                            uint64
+	SnapshotAdmissionMemoHit             uint64
+	SnapshotAdmissionMemoMiss            uint64
 	CacheRequestsTotal                   uint64
 	CacheWorkTimeNS                      uint64
 	CacheWaitTimeFetchNS                 uint64
@@ -1061,6 +1063,12 @@ func (listener *CarbonserverListener) CurrentFileIndex() *fileIndex {
 }
 
 func (listener *CarbonserverListener) UpdateFileIndex(fidx *fileIndex) {
+	if fidx != nil && fidx.trieIdx != nil && fidx.trieIdx.snapshot != nil {
+		if memo := fidx.trieIdx.snapshot.admissionMemo; memo != nil {
+			// Retired and current generations contribute to the same counters.
+			memo.metrics.CompareAndSwap(nil, listener.metrics)
+		}
+	}
 	listener.fileIdx.Store(fidx)
 	if fidx != nil && fidx.trieIdx != nil && listener.quotaIndexReady != nil {
 		listener.quotaIndexOnce.Do(func() { close(listener.quotaIndexReady) })
@@ -2454,6 +2462,8 @@ func (listener *CarbonserverListener) Stat(send helper.StatCallback) {
 	sender("details_requests", &listener.metrics.DetailsRequests, send)
 	sender("cache_hit", &listener.metrics.CacheHit, send)
 	sender("cache_miss", &listener.metrics.CacheMiss, send)
+	sender("snapshot_admission_memo_hit", &listener.metrics.SnapshotAdmissionMemoHit, send)
+	sender("snapshot_admission_memo_miss", &listener.metrics.SnapshotAdmissionMemoMiss, send)
 	sender("cache_work_time_ns", &listener.metrics.CacheWorkTimeNS, send)
 	sender("cache_wait_time_fetch_ns", &listener.metrics.CacheWaitTimeFetchNS, send)
 	sender("cache_requests", &listener.metrics.CacheRequestsTotal, send)
