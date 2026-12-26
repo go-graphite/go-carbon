@@ -106,6 +106,7 @@ type App struct {
 	mirrorState            *persister.MirrorState
 	migrationLifecycle     sync.Mutex
 	migrationCollectorOnce sync.Once
+	migrationMetricSources atomic.Pointer[migrationMetricSources]
 	liveStoreMigration     atomic.Pointer[liveStoreMigration]
 	incrementalMigration   atomic.Pointer[incrementalStoreMigration]
 	legacyWhisperDisabled  atomic.Bool
@@ -487,6 +488,7 @@ func (app *App) ReloadConfig() error {
 	app.Lock()
 	defer app.Unlock()
 	defer app.startLiveStoreMigration()
+	defer app.publishMigrationMetricSources()
 	if app.Config.PrometheusWritable() {
 		return app.reloadV2PromWriteLimits()
 	}
@@ -708,6 +710,7 @@ func (app *App) stopReadListeners() <-chan struct{} {
 }
 
 func (app *App) stopAll() {
+	defer app.publishMigrationMetricSources()
 	if app.promReadMemory != nil {
 		app.PromRegisterer.Unregister(app.promReadMemory)
 		app.promReadMemory = nil
@@ -949,6 +952,7 @@ func (app *App) startPersister() error {
 		return err
 	}
 	app.Persister = p
+	app.publishMigrationMetricSources()
 	return nil
 }
 
@@ -1378,6 +1382,7 @@ func (app *App) startStorage() (core *cache.Cache, err error) {
 	app.storeInfoMu.Lock()
 	app.storeInfoDB = app.MetricStore
 	app.storeInfoMu.Unlock()
+	app.publishMigrationMetricSources()
 	return core, nil
 }
 
@@ -1521,7 +1526,7 @@ func (app *App) configureCarbonserver(core *cache.Cache) (newMetricsQueue *helpe
 
 	if conf.Prometheus.Enabled {
 		carbonserver.InitPrometheus(app.PromRegisterer)
-		app.migrationCollectorOnce.Do(func() { app.PromRegisterer.MustRegister(&migrationCollector{app: app}) })
+		app.migrationCollectorOnce.Do(func() { app.PromRegisterer.MustRegister(newMigrationCollector(app)) })
 	}
 	if conf.Tracing.Enabled {
 		log.Printf("Otel tracing is removed in current verion, ignoring tracing.enabled=true")
@@ -2025,6 +2030,7 @@ func (app *App) startCarbonlink(core *cache.Cache) (err error) {
 }
 
 func (app *App) startBuckyd() (err error) {
+	defer app.publishMigrationMetricSources()
 	conf := app.Config
 	if conf.Buckyd.Enabled {
 		app.Buckyd, err = buckyd.New(conf.Buckyd, app.MetricStore)

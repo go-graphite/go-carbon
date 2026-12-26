@@ -99,7 +99,7 @@ func TestDeferredReclaimFallsBackInlineWhenBacklogIsFull(t *testing.T) {
 	ctx := context.Background()
 	p.SetDeferredReclaim(time.Hour)
 	defer p.StopDeferredReclaim()
-	p.reclaim.queued.Store(reclaimMaxQueued)
+	p.reclaimer().queued.Store(reclaimMaxQueued)
 	if _, err := p.ConvertFile(ctx, "metric"); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestDeferredReclaimFallsBackInlineWhenBacklogIsFull(t *testing.T) {
 	if p.DeferredReclaimStats().InlineFallback != 1 {
 		t.Fatal("inline fallback not counted")
 	}
-	if got := p.reclaim.queued.Load(); got != reclaimMaxQueued {
+	if got := p.reclaimer().queued.Load(); got != reclaimMaxQueued {
 		t.Fatalf("queued = %d", got)
 	}
 }
@@ -219,7 +219,8 @@ func (s *reclaimCompletionStore) CompleteFileCleanup(_ context.Context, m store.
 func TestDeferredReclaimBusyMetricRetriesWithoutBlockingOtherDirectories(t *testing.T) {
 	r := reclaimTestQueue()
 	db := &reclaimCompletionStore{}
-	p := &Whisper{rootPath: t.TempDir(), incrementalStore: db, reclaim: r}
+	p := &Whisper{rootPath: t.TempDir(), incrementalStore: db}
+	p.reclaim.Store(r)
 	busy := reclaimJob{name: "busy", path: filepath.Join(p.rootPath, "busy.wsp"), id: 1, generation: 2}
 	if !r.push(busy) {
 		t.Fatal("queue rejected job")
@@ -266,7 +267,7 @@ func TestDeferredReclaimSyncFailureLeavesCleanupPending(t *testing.T) {
 	if _, err := p.ConvertFile(ctx, "metric"); err != nil {
 		t.Fatal(err)
 	}
-	q, jobs := p.reclaim.due(time.Now().Add(2 * time.Hour))
+	q, jobs := p.reclaimer().due(time.Now().Add(2 * time.Hour))
 	if q == nil || len(jobs) != 1 {
 		t.Fatal("missing deferred job")
 	}
@@ -275,8 +276,8 @@ func TestDeferredReclaimSyncFailureLeavesCleanupPending(t *testing.T) {
 	if err := os.WriteFile(blocker, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	p.reclaimDirectory(p.reclaim, filepath.Join(blocker, "child"), jobs)
-	p.reclaim.finish(q)
+	p.reclaimDirectory(p.reclaimer(), filepath.Join(blocker, "child"), jobs)
+	p.reclaimer().finish(q)
 	assertOriginalsReclaimed(t, p, "metric")
 	pending, err := db.PendingFileCleanup(ctx, 10)
 	if err != nil || len(pending) != 1 || p.DeferredReclaimStats().Completed != 0 {
@@ -370,7 +371,7 @@ func TestDeferredReclaimKeepsUpWith10KProducer(t *testing.T) {
 		for i := 0; i < count; i += 500 {
 			<-ticker.C
 			for _, job := range jobs[i : i+500] {
-				if !p.reclaim.push(job) {
+				if !p.reclaimer().push(job) {
 					t.Fatal("producer fell back inline")
 				}
 			}
@@ -388,7 +389,7 @@ func TestDeferredReclaimKeepsUpWith10KProducer(t *testing.T) {
 			t.Fatalf("reclaim did not drain after producer stopped: completed=%d queued=%d stats=%+v", db.completed.Load(), p.DeferredReclaimQueued(), p.DeferredReclaimStats())
 		}
 		// Stop joins the last batch so counters and cleared queue are observable.
-		r := p.reclaim
+		r := p.reclaimer()
 		p.StopDeferredReclaim()
 		if r.completed.Load() != count || r.queued.Load() != 0 || r.inlineFallback.Load() != 0 {
 			t.Fatalf("completed=%d queued=%d fallback=%d", r.completed.Load(), r.queued.Load(), r.inlineFallback.Load())
@@ -409,7 +410,8 @@ func TestDeferredReclaimSlowDirectoryDoesNotStallOtherWorkers(t *testing.T) {
 	root := t.TempDir()
 	r := reclaimTestQueue()
 	r.workers = 2
-	p := &Whisper{rootPath: root, reclaim: r}
+	p := &Whisper{rootPath: root}
+	p.reclaim.Store(r)
 	entered, release := make(chan struct{}), make(chan struct{})
 	fast := make(chan string, 2)
 	p.incrementalStore = &reclaimCompletionStore{complete: func(m store.Metadata) error {

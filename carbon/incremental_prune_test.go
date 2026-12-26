@@ -40,7 +40,7 @@ func TestIncrementalCompletedUsesCatalogWithoutSourceWalkOnRestart(t *testing.T)
 	// A restart can die after writing its nonterminal cleanup receipt. Source
 	// completion must survive that receipt, so another restart never re-walks.
 	m.mu.Lock()
-	m.phase, m.failure = "files", "interrupted cleanup"
+	m.setPhase("files", "interrupted cleanup")
 	m.mu.Unlock()
 	if err := m.progress(sharedStorePath(cfg), true); err != nil {
 		t.Fatal(err)

@@ -107,13 +107,11 @@ func (p *Whisper) SetDeferredReclaim(delay time.Duration) {
 	}
 	p.reclaimMu.Lock()
 	defer p.reclaimMu.Unlock()
-	p.ioMu.Lock()
-	defer p.ioMu.Unlock()
-	if p.reclaim != nil {
-		p.reclaim.mu.Lock()
-		p.reclaim.delay = max(0, delay)
-		p.reclaim.disabled = delay <= 0
-		p.reclaim.mu.Unlock()
+	if r := p.reclaimer(); r != nil {
+		r.mu.Lock()
+		r.delay = max(0, delay)
+		r.disabled = delay <= 0
+		r.mu.Unlock()
 		return
 	}
 	if delay <= 0 {
@@ -121,10 +119,7 @@ func (p *Whisper) SetDeferredReclaim(delay time.Duration) {
 	}
 	// File syscalls can block OS threads. Match conversion I/O parallelism,
 	// capped at 512, with a CPU-derived default when no slots were configured.
-	workers := 0
-	if p.conversionIO != nil {
-		_, workers = p.conversionIO.status()
-	}
+	_, workers := p.ConversionIOSlots()
 	if workers == 0 {
 		workers = 4 * runtime.GOMAXPROCS(0)
 	}
@@ -139,7 +134,7 @@ func (p *Whisper) SetDeferredReclaim(delay time.Duration) {
 			r.root = os.NewFile(uintptr(fd), p.rootPath)
 		}
 	}
-	p.reclaim = r
+	p.reclaim.Store(r)
 	go p.runDeferredReclaim(r)
 }
 
@@ -149,14 +144,11 @@ func (p *Whisper) StopDeferredReclaim() {
 	p.reclaimMu.Lock()
 	defer p.reclaimMu.Unlock()
 	if r := p.reclaimer(); r != nil {
-		// Workers still use reclaimer() while pruning. Keep r available, but
-		// never hold ioMu while joining them. reclaimMu prevents a concurrent
-		// start, reload or second stop until this reclaimer has fully drained.
+		// Workers still use reclaimer() while pruning. Keep r published while
+		// reclaimMu serializes the stop with any other lifecycle operation.
 		close(r.stop)
 		<-r.done
-		p.ioMu.Lock()
-		p.reclaim = nil
-		p.ioMu.Unlock()
+		p.reclaim.Store(nil)
 	}
 }
 
@@ -404,8 +396,4 @@ func removeOriginals(path string) error {
 	return nil
 }
 
-func (p *Whisper) reclaimer() *deferredReclaim {
-	p.ioMu.RLock()
-	defer p.ioMu.RUnlock()
-	return p.reclaim
-}
+func (p *Whisper) reclaimer() *deferredReclaim { return p.reclaim.Load() }

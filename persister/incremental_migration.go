@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -505,7 +506,7 @@ func (d *directorySyncs) sync(path, root string) error {
 // cohort beyond the thread/I/O guard. A lower limit drains existing holders.
 type conversionSlot struct {
 	mu          sync.Mutex
-	used, limit int
+	used, limit atomic.Int64
 	changed     chan struct{}
 }
 
@@ -515,7 +516,12 @@ func (s *conversionSlot) wake() {
 		s.changed = nil
 	}
 }
-func (s *conversionSlot) Release() { s.mu.Lock(); s.used--; s.wake(); s.mu.Unlock() }
+func (s *conversionSlot) Release() {
+	s.mu.Lock()
+	s.used.Add(-1)
+	s.wake()
+	s.mu.Unlock()
+}
 func (s *conversionSlot) Acquire() { _ = s.acquire(context.Background()) }
 func (s *conversionSlot) acquire(ctx context.Context) error {
 	for {
@@ -523,8 +529,8 @@ func (s *conversionSlot) acquire(ctx context.Context) error {
 			return err
 		}
 		s.mu.Lock()
-		if s.limit <= 0 || s.used < s.limit {
-			s.used++
+		if limit := s.limit.Load(); limit <= 0 || s.used.Load() < limit {
+			s.used.Add(1)
 			s.mu.Unlock()
 			return nil
 		}
@@ -543,7 +549,7 @@ func (s *conversionSlot) acquire(ctx context.Context) error {
 func (s *conversionSlot) status() (int, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.used, s.limit
+	return int(s.used.Load()), int(s.limit.Load())
 }
 
 // ConversionIOSlots reports conversions inside file I/O and the slot count.
@@ -555,17 +561,10 @@ func (p *Whisper) SetConversionIOSlots(n int) {
 	slots := p.conversionSlots()
 	slots.mu.Lock()
 	defer slots.mu.Unlock()
-	if slots.limit != max(0, n) {
-		slots.limit = max(0, n)
+	if limit := int64(max(0, n)); slots.limit.Load() != limit {
+		slots.limit.Store(limit)
 		slots.wake()
 	}
 }
 
-func (p *Whisper) conversionSlots() *conversionSlot {
-	p.ioMu.Lock()
-	defer p.ioMu.Unlock()
-	if p.conversionIO == nil {
-		p.conversionIO = &conversionSlot{}
-	}
-	return p.conversionIO
-}
+func (p *Whisper) conversionSlots() *conversionSlot { return &p.conversionIO }
