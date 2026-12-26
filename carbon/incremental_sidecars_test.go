@@ -182,7 +182,7 @@ func TestIncrementalReadinessFailureRetriesOnReload(t *testing.T) {
 	// Recreate the terminal state left by the old final check. A config reload
 	// must discard it and retry using the same open store and source directory.
 	m.mu.Lock()
-	m.phase, m.failure = "failed", err.Error()
+	m.setPhase("failed", err.Error())
 	m.mu.Unlock()
 	if err := m.progress(sharedStorePath(cfg), true); err != nil {
 		t.Fatal(err)

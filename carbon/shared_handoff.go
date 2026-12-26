@@ -146,5 +146,6 @@ func (app *App) closeMetricStoreFor(forExit bool) error {
 		zap.Duration("periodic_sync", ct.PeriodicSync), zap.Duration("snapshot_release", ct.SnapshotRelease), zap.Duration("wal_syncer", ct.WALSyncer),
 		zap.Duration("pebble", ct.Pebble), zap.Strings("pebble_steps", ct.PebbleSteps), zap.Error(err))
 	app.MetricStore = nil
+	app.publishMigrationMetricSources()
 	return err
 }

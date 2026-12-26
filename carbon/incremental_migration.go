@@ -57,21 +57,36 @@ type incrementalStoreMigration struct {
 	diskFree                           func(string) (uint64, error)
 	receiptMu                          sync.Mutex
 	mu                                 sync.Mutex
-	phase, failure                     string
+	phaseState                         atomic.Pointer[incrementalMigrationPhase]
 	skippedMetrics                     map[string]string
 	lastReceipt                        time.Time
 }
 
+type incrementalMigrationPhase struct {
+	phase, failure string
+}
+
+func (m *incrementalStoreMigration) setPhase(phase, failure string) {
+	m.phaseState.Store(&incrementalMigrationPhase{phase: phase, failure: failure})
+}
+
+func (m *incrementalStoreMigration) currentPhase() incrementalMigrationPhase {
+	if state := m.phaseState.Load(); state != nil {
+		return *state
+	}
+	return incrementalMigrationPhase{}
+}
+
 func (m *incrementalStoreMigration) receipt() map[string]interface{} {
 	m.mu.Lock()
-	phase, failure := m.phase, m.failure
+	state := m.currentPhase()
 	skippedMetrics := maps.Clone(m.skippedMetrics)
 	m.mu.Unlock()
 	workers, active, generation := m.maximum, int(m.active.Load()), uint64(0)
 	if m.budget != nil {
 		workers, active, generation = m.budget.status()
 	}
-	return map[string]interface{}{"mode": "incremental", "phase": phase, "started": m.started,
+	return map[string]interface{}{"mode": "incremental", "phase": state.phase, "started": m.started,
 		"metrics": m.metrics.Load(), "points": m.points.Load(), "audited": uint64(0),
 		"resumed_cleanup": m.resumed.Load(), "unlinked_bytes": m.unlinked.Load(),
 		"archived_bytes": m.archived.Load(), "skipped": m.skipped.Load(),
@@ -79,7 +94,7 @@ func (m *incrementalStoreMigration) receipt() map[string]interface{} {
 		"source_complete": m.sourceComplete.Load(),
 		"workers":         workers, "in_flight": active, "control_generation": generation,
 		"working_bytes_reserved": m.working.Load(), "largest_working_estimate": m.largest.Load(),
-		"waiting_for_disk_space": m.spaceWaiting.Load() > 0, "error": failure,
+		"waiting_for_disk_space": m.spaceWaiting.Load() > 0, "error": state.failure,
 		"counter_scope": "this process; durable ownership and removed sources retain completed work across restarts"}
 }
 
@@ -132,7 +147,8 @@ func (app *App) startIncrementalStoreMigration() {
 	if conf.Whisper.StoreMigrationHintBurst != nil {
 		burst = *conf.Whisper.StoreMigrationHintBurst
 	}
-	m := &incrementalStoreMigration{cancel: cancel, done: make(chan struct{}), started: time.Now(), maximum: maximum, phase: "files", priority: newMigrationPriorityBurst(burst)}
+	m := &incrementalStoreMigration{cancel: cancel, done: make(chan struct{}), started: time.Now(), maximum: maximum, priority: newMigrationPriorityBurst(burst)}
+	m.setPhase("files", "")
 	m.completedAtStartup = app.legacyWhisperDisabled.Load()
 	p.SetIncrementalMigrationPriority(m.priority.offer)
 	if path := conf.Whisper.StoreMigrationControlFile; path != "" {
@@ -159,15 +175,14 @@ func (app *App) startIncrementalStoreMigration() {
 		m.mu.Lock()
 		switch {
 		case err == nil:
-			m.phase = "shared"
+			m.setPhase("shared", "")
 			if m.skipped.Load() == 0 {
 				m.sourceComplete.Store(true)
 			}
 		case errors.Is(err, context.Canceled):
-			m.phase = "cancelled"
+			m.setPhase("cancelled", "")
 		default:
-			m.phase = "failed"
-			m.failure = err.Error()
+			m.setPhase("failed", err.Error())
 		}
 		m.mu.Unlock()
 		// Source readers may still be draining. Never hold the migration
@@ -278,7 +293,7 @@ func (m *incrementalStoreMigration) run(ctx context.Context, p *persister.Whispe
 
 	if m.indexReady != nil {
 		m.mu.Lock()
-		m.phase = "index"
+		m.setPhase("index", "")
 		m.mu.Unlock()
 		if err := m.progress(directory, true); err != nil {
 			return err
@@ -293,7 +308,7 @@ func (m *incrementalStoreMigration) run(ctx context.Context, p *persister.Whispe
 			}
 		}
 		m.mu.Lock()
-		m.phase = "files"
+		m.setPhase("files", "")
 		m.mu.Unlock()
 	}
 	jobs := make(chan string, m.maximum*2)
@@ -358,7 +373,7 @@ func (m *incrementalStoreMigration) checkNoSidecars(ctx context.Context, db *sto
 	}
 	if !db.Sidecars().Ready {
 		m.mu.Lock()
-		m.phase = "sidecars"
+		m.setPhase("sidecars", "")
 		m.mu.Unlock()
 		if err := m.progress(directory, true); err != nil {
 			return err

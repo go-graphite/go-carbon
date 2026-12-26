@@ -215,7 +215,7 @@ func TestStartupSpoolReleaseMetrics(t *testing.T) {
 	app := &App{}
 	app.startupCaptureState.Store(s)
 	registry := prometheus.NewPedanticRegistry()
-	registry.MustRegister(&migrationCollector{app: app})
+	registry.MustRegister(newMigrationCollector(app))
 	families, err := registry.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -525,7 +525,7 @@ func assertReleaseReplayBits(t *testing.T, got, want []points.Point) {
 
 func TestStartupHistoryBacklogAbsentCapture(t *testing.T) {
 	registry := prometheus.NewPedanticRegistry()
-	registry.MustRegister(&migrationCollector{app: &App{}})
+	registry.MustRegister(newMigrationCollector(&App{}))
 	families, err := registry.Gather()
 	if err != nil {
 		t.Fatal(err)

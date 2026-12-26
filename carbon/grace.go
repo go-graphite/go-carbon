@@ -61,6 +61,7 @@ func (app *App) DumpStop() (err error) {
 	app.stopLiveStoreMigration()
 	app.Lock()
 	defer app.Unlock()
+	defer app.publishMigrationMetricSources()
 	if app.v2Mirror != nil {
 		defer app.stopV2Mirror()
 	}

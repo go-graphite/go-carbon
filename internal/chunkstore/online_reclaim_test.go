@@ -199,7 +199,7 @@ func TestOnlineReclaimPendingCompactionSurvivesRestart(t *testing.T) {
 	_ = b.Close()
 	// Drop all volatile job state, exactly as reopening after WAL recovery does.
 	s.onlineReclaim.mu.Lock()
-	s.onlineReclaim.status = nil
+	s.onlineReclaim.status.Store(nil)
 	s.onlineReclaim.mu.Unlock()
 	s.onlineReclaim.live = nil
 	st, err = s.OnlineReclaimStep(ctx, false)
@@ -444,7 +444,7 @@ func TestOnlineReclaimRateCheckpoint(t *testing.T) {
 			}
 			// Reload the synced record without any volatile job state.
 			s.onlineReclaim.mu.Lock()
-			s.onlineReclaim.status = nil
+			s.onlineReclaim.status.Store(nil)
 			s.onlineReclaim.mu.Unlock()
 			s.onlineReclaim.live = nil
 			got, err = s.OnlineReclaimStatus()

@@ -166,6 +166,10 @@ func (s *Store) Sidecars() SidecarInventory {
 	c := &s.sidecars
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.inventoryLocked()
+}
+
+func (c *sidecarCatalog) inventoryLocked() SidecarInventory {
 	result := SidecarInventory{Count: uint64(len(c.entries)), Points: c.points, Ready: c.ready}
 	if len(c.oldest) > 0 {
 		result.Oldest = c.oldest[0].Oldest
