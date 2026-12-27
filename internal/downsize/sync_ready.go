@@ -805,6 +805,11 @@ func readyChecks(ctx context.Context, o syncOptions, r syncReadyOptions, b syncR
 				return e
 			}
 			t := target[name]
+			if api.Step == 0 && len(api.Values) == 1 {
+				// CarbonAPI JSON has no step metadata. A single point has no
+				// spacing to check, so use the store step to compare its timestamp.
+				api.Step = t.Step
+			}
 			has := false
 			for i, v := range t.Values {
 				ts := t.Start + int64(i)*t.Step

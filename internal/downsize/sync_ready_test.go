@@ -280,6 +280,51 @@ func TestReadyProcessAndReadbackHTTP(t *testing.T) {
 		t.Fatal(s, e)
 	}
 }
+
+func TestReadyWindowReadbackSingleHourlyPoint(t *testing.T) {
+	t.Parallel()
+	const name = "metric.000"
+	const tail = syncTestNow - 3600
+	window := syncRange{"hourly", tail - 3600 + 1, tail + 300}
+	for _, tc := range []struct {
+		name    string
+		missing int
+	}{
+		{name: "matching"},
+		{name: "missing", missing: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f, o, r := newReadyFixture(t, 1)
+			r.scope = "windows"
+			r.recheck = []string{name}
+			f.read = func(s syncSeries) syncSeries {
+				// A singleton CarbonAPI JSON series has no timestamp spacing.
+				s.Step = 0
+				if tc.missing != 0 {
+					s.Values[0] = math.NaN()
+				}
+				return s
+			}
+			if err := os.WriteFile(filepath.Join(o.state, "union.tsv"), []byte(name+"\t7\t1\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			report := readyReport{Windows: syncRanges{window}, Counts: map[string]readyCount{}}
+			if err := readyChecks(context.Background(), o, r, f, o.state, &report); err != nil {
+				t.Fatal(err)
+			}
+			key := "readback window 0 hourly"
+			want := readyCount{Names: 1, Points: 1, Missing: tc.missing}
+			if got := report.Counts[key]; got != want {
+				t.Errorf("%s: got %+v, want %+v", key, got, want)
+			}
+			if len(report.Reasons) != tc.missing {
+				t.Errorf("got READY reasons %v, want %d", report.Reasons, tc.missing)
+			}
+		})
+	}
+}
+
 func TestSyncBlockExpandsScope(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(unsyncedStateDir(t), "block.json")
