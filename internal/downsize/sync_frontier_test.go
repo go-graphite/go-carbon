@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -218,6 +219,98 @@ func TestSyncFrontierWriteDuringVerification(t *testing.T) {
 	}
 	if _, ok := f.store(syncT).points["metric.02"][3600][syncTestNow-6*3600]; !ok {
 		t.Fatal("concurrent mutation was certified clean")
+	}
+}
+
+type frontierExpirationFixture struct {
+	*proofFixture
+	verified atomic.Bool
+	once     sync.Once
+	expire   func()
+}
+
+func (f *frontierExpirationFixture) WindowProofs(ctx context.Context, host string, names []string, from, until int64) ([]string, error) {
+	proofs, _, err := f.WindowProofsPresence(ctx, host, names, from, until)
+	return proofs, err
+}
+
+func (f *frontierExpirationFixture) WindowProofsPresence(ctx context.Context, host string, names []string, _, _ int64) ([]string, []bool, error) {
+	if f.verified.Load() {
+		f.once.Do(f.expire)
+	}
+	proofs, err := f.Proofs(ctx, host, names)
+	info, _ := f.Info(ctx, host, names)
+	missing := make([]bool, len(names))
+	for i, name := range names {
+		_, found := info[name]
+		missing[i] = !found
+	}
+	return proofs, missing, err
+}
+
+func TestSyncFrontierExpirationDuringVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		donorKeeps  bool
+		unknown     bool
+		wantResolve bool
+	}{
+		{name: "absent everywhere", wantResolve: true},
+		{name: "one donor still holds it", donorKeeps: true},
+		{name: "unknown ownership", unknown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const name = "metric.expiring"
+			f := &frontierExpirationFixture{proofFixture: &proofFixture{
+				fakeSync: newFakeSync(), seen: map[string]bool{}, unknown: map[string]bool{},
+			}}
+			window := syncRange{Name: "recent", From: syncTestNow - 6*3600, Until: syncTestNow - 3*3600}
+			hosts := []string{syncT, syncD1, syncD2}
+			for _, host := range hosts {
+				f.put(host, name, []syncArchive{{3600, 240}})
+			}
+			delete(f.store(syncT).points[name][3600], window.From+3600)
+			f.mutate = func(string, int64) { f.verified.Store(true) }
+			f.expire = func() {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				for _, host := range hosts {
+					if tc.donorKeeps && host == syncD2 {
+						continue
+					}
+					delete(f.store(host).archives, name)
+					delete(f.store(host).points, name)
+				}
+				f.unknown[name] = tc.unknown
+			}
+			file, err := os.Create(filepath.Join(t.TempDir(), "frontier.bin"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = file.Close() })
+			s := &syncer{b: f, frontier: &syncFrontier{file: file, key: "expiry"}, o: syncOptions{
+				to: syncT, from: hosts[1:], windows: syncRanges{window},
+				now: func() time.Time { return time.Unix(syncTestNow, 0) },
+			}}
+			s.frontier.scope.Now = syncTestNow
+			s.masks.Store(name, uint64(3))
+
+			row, err := s.verifyFrontierBatch(context.Background(), 1, []string{name}, []int64{0}, syncRow{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantResolve {
+				if len(row.Holes) != 0 || len(row.Skipped) != 0 || !slices.Equal(row.Resolved, []syncSkip{{name, "absent_all_sources"}}) {
+					t.Fatalf("expired name: holes=%v skips=%v resolved=%v", row.Holes, row.Skipped, row.Resolved)
+				}
+			} else if len(row.Holes) == 0 || len(row.Resolved) != 0 || !slices.Equal(row.Skipped, []syncSkip{{name, "store changed during verification"}}) {
+				t.Fatalf("unproven absence: holes=%v skips=%v resolved=%v", row.Holes, row.Skipped, row.Resolved)
+			}
+			var record [32]byte
+			if _, err := file.ReadAt(record[:], 0); err != nil || record != ([32]byte{}) || row.ObservationProof != "" {
+				t.Fatalf("changed fence was sealed: record=%x observation=%q err=%v", record, row.ObservationProof, err)
+			}
+		})
 	}
 }
 
