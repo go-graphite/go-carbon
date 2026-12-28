@@ -53,21 +53,64 @@ type writer struct {
 	bufPts     int
 	waiters    []chan error
 	stats      writerStats
-	rateMu     sync.Mutex
 	maxPoints  int64 // immutable cap on wire attempts, including reconnect retries
+
+	minRate, maxRate rate.Limit
+	rateWindow       time.Duration
+	rateNow          func() time.Time
+	rateMu           sync.Mutex
+	nextRateDecrease time.Time
+	nextRateIncrease time.Time
 }
 
-func newWriter(addr string, pointsPerSecond, flushPts int, gate *cacheGate, retries int, backoff, maxBackoff time.Duration) *writer {
-	flushPts = max(flushPts, 1)
-	lim := rate.NewLimiter(rate.Inf, flushPts)
-	if pointsPerSecond > 0 {
-		lim = rate.NewLimiter(rate.Limit(pointsPerSecond), max(flushPts, 1))
+func newWriter(o *options, gate *cacheGate) *writer {
+	flushPts := max(o.flushPt, 1)
+	maxRate := rate.Inf
+	if o.writeRate > 0 {
+		maxRate = rate.Limit(o.writeRate)
+	}
+	minRate := o.minWriteRate
+	if minRate == 0 {
+		minRate = max(1, o.writeRate/16)
 	}
 	return &writer{
-		addr: addr, flushPts: flushPts, limiter: lim, gate: gate,
-		timeout: 30 * time.Second, retries: retries, backoff: backoff, maxBackoff: maxBackoff,
+		addr: o.ingest, flushPts: flushPts, limiter: rate.NewLimiter(maxRate, flushPts), gate: gate,
+		timeout: 30 * time.Second, retries: o.writeRetries, backoff: o.backoff, maxBackoff: o.maxBack,
 		in: make(chan writeReq), stopped: make(chan struct{}),
+		maxPoints: o.maxWritePoints, minRate: rate.Limit(minRate), maxRate: maxRate,
+		rateWindow: max(time.Second, o.confirmDelay), rateNow: time.Now,
 	}
+}
+
+// observeConfirmation updates the shared limit and returns its current value.
+func (w *writer) observeConfirmation(confirmed bool) rate.Limit {
+	if w.maxRate == rate.Inf {
+		return rate.Inf
+	}
+	w.rateMu.Lock()
+	defer w.rateMu.Unlock()
+	now := w.rateNow()
+	old := w.limiter.Limit()
+	next := old
+	var reason string
+	if !confirmed {
+		// Even a miss during cooldown or at the floor delays recovery.
+		w.nextRateIncrease = now.Add(w.rateWindow)
+		if !now.Before(w.nextRateDecrease) && old > w.minRate {
+			next = max(w.minRate, old/2)
+			w.nextRateDecrease = now.Add(w.rateWindow)
+			reason = "receiver confirmation missed"
+		}
+	} else if !now.Before(w.nextRateIncrease) && old < w.maxRate {
+		next = min(w.maxRate, old*2)
+		w.nextRateIncrease = now.Add(w.rateWindow)
+		reason = "receiver confirmations succeeded"
+	}
+	if next != old {
+		w.limiter.SetLimitAt(now, next)
+		log.Printf("write rate: %g → %g points/s (%s)", old, next, reason)
+	}
+	return next
 }
 
 // write queues points and waits until they are written to the socket.

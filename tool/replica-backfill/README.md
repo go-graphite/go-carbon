@@ -33,14 +33,21 @@ reusing a cached pre-write response. Reads use the existing `-local-rps` limiter
 and HTTP retry/timeout settings.
 
 If points remain missing or different, the tool logs `ERROR`, retains the batch
-outside the checkpoint, halves the shared write rate (minimum 1 point/s; an
-unlimited rate first becomes 50000 points/s), backs off and rewrites only those
-points. The socket burst remains bounded by `-flush-points`; choose a small flush
-size as well as a low rate for small namespace quotas. Retries consume
+outside the checkpoint, backs off and rewrites only those points. For a finite
+`-write-rate`, a miss halves the shared rate at most once per window of
+`max(-confirm-delay, 1s)`, down to `-min-write-rate`. This groups concurrent
+readbacks and keeps short confirmation delays from rapidly cutting the rate.
+After a window without a miss, a successful confirmation doubles the rate up
+to `-write-rate`. Each further increase needs another window. The tool logs
+each rate change once. A `-write-rate` of `0` stays unlimited during retries.
+
+The socket burst remains bounded by `-flush-points`; choose a small flush size
+as well as a low rate for small namespace quotas. Retries consume
 `-max-write-points` just like initial sends and reconnect retries.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
+| `-min-write-rate` | `0` (automatic) | Minimum adaptive rate in points/s. The automatic floor is one sixteenth of `-write-rate` rounded down, with a minimum of 1. An explicit floor cannot exceed a positive `-write-rate`. |
 | `-confirm-delay` | `1s` | Wait before the first read; double on missing points up to `-max-backoff` (default `30s`). Also wait this backed-off delay before resending. |
 | `-confirm-retries` | `20` | Maximum retries after the initial send/read. Zero still requires confirmation. |
 | `-confirm-timeout` | `10m` | Deadline per batch, including writes, rate limiting, readback and backoff. |
