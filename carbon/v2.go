@@ -306,8 +306,9 @@ func (app *App) startV2() error {
 	// name needs a mask only when it is not visible, which is exactly a
 	// deleted entry. No part is read and owner hydration is not awaited.
 	// A glob's literal prefix answers find until the first publication.
+	var prefixFilter atomic.Pointer[v2dict.ScopePrefixFilter]
 	dictNames := func(prefix string) []string {
-		live, deleted := dict.Names(runtime.GOMAXPROCS(0), []byte(prefix))
+		live, deleted := dict.NamesWithScopePrefixFilter(runtime.GOMAXPROCS(0), []byte(prefix), prefixFilter.Load())
 		names := v2read.MergeNames(live...)
 		if len(classicNames) == 0 {
 			return names
@@ -321,6 +322,7 @@ func (app *App) startV2() error {
 		return withClassic(names, masks, prefix)
 	}
 	if dict != nil {
+		prefixFilter.Store(dict.PrepareScopePrefixFilter(runtime.GOMAXPROCS(0)))
 		v.catalog.early = dictNames
 	}
 	var moreQueued bool
@@ -334,6 +336,7 @@ func (app *App) startV2() error {
 			if err := publishV2Dict(&v.catalog.Catalog, old.Revision()+1, dict, classicNames); err != nil {
 				return err
 			}
+			prefixFilter.Store(nil)
 			// Owners hydrate on demand (find fence, seal, publication) and
 			// one per maintenance tick, as without a dictionary: hydrating
 			// them all here held every owner's rollups and their recovery

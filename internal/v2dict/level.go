@@ -145,6 +145,9 @@ type levelIter struct {
 	value   [valueSize]byte
 	data    []byte
 	scratch []byte
+
+	prefixFilter *ScopePrefixFilter
+	prefixHash   uint64
 }
 
 func (it *levelIter) next() bool {
@@ -206,19 +209,25 @@ func (l *level) seekBlock(key []byte) (b, end int, ok bool) {
 	if !ok {
 		return 0, 0, false
 	}
+	b, end = l.seekScopeBlock(sc, key)
+	return b, end, true
+}
+
+func (l *level) seekScopeBlock(sc scope, key []byte) (b, end int) {
 	lo, hi := int(sc.first)/l.blockN, (int(sc.first+sc.count)-1)/l.blockN+1
 	b = lo + sort.Search(hi-lo, func(j int) bool { return bytes.Compare(l.first(lo+j), key) > 0 }) - 1
-	return max(b, lo), int(sc.first + sc.count), true
+	return max(b, lo), int(sc.first + sc.count)
 }
 
 // seekGE positions the iterator on the first key >= key of key's scope;
 // false when the scope has none.
 func (it *levelIter) seekGE(key, upper []byte) bool {
-	b, end, ok := it.l.seekBlock(key)
-	if !ok {
+	i := it.l.scopeIndex(key[:scopeLen(key)])
+	if i < 0 || it.prefixFilter != nil && !bloomMayContain(it.prefixFilter.bits(i), it.prefixHash) {
 		it.valid = false
 		return false
 	}
+	b, end := it.l.seekScopeBlock(it.l.scopes[i], key)
 	it.off, it.i, it.end, it.key = 0, b*it.l.blockN, end, it.key[:0]
 	for it.nextInScope(upper) {
 		if bytes.Compare(it.key, key) >= 0 {
@@ -311,11 +320,18 @@ func (l *level) getHashed(key []byte, h uint64) (Entry, bool) {
 }
 
 func (l *level) scope(key []byte) (scope, bool) {
-	i := sort.Search(len(l.scopes), func(i int) bool { return l.scopes[i].key >= string(key) })
-	if i < len(l.scopes) && l.scopes[i].key == string(key) {
+	if i := l.scopeIndex(key); i >= 0 {
 		return l.scopes[i], true
 	}
 	return scope{}, false
+}
+
+func (l *level) scopeIndex(key []byte) int {
+	i := sort.Search(len(l.scopes), func(i int) bool { return l.scopes[i].key >= string(key) })
+	if i < len(l.scopes) && l.scopes[i].key == string(key) {
+		return i
+	}
+	return -1
 }
 
 // position returns the entry position of (scope, id), or -1.
@@ -770,14 +786,15 @@ func bloomAdd(filter []byte, h uint64) {
 func (l *level) mayContain(key []byte) bool { return l.mayContainHash(xxh3.Hash(key)) }
 
 func (l *level) mayContainHash(h uint64) bool {
-	if len(l.filter) == 0 {
-		return true
-	}
-	base := int((h>>32)%uint64(len(l.filter)/64)) * 64
+	return len(l.filter) == 0 || bloomMayContain(l.filter, h)
+}
+
+func bloomMayContain(filter []byte, h uint64) bool {
+	base := int((h>>32)%uint64(len(filter)/64)) * 64
 	x, delta := bits.RotateLeft64(h, 31), h|1
 	for range 7 {
 		bit := x & 511
-		if l.filter[base+int(bit/8)]&(1<<(bit%8)) == 0 {
+		if filter[base+int(bit/8)]&(1<<(bit%8)) == 0 {
 			return false
 		}
 		x += delta

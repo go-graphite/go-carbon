@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/go-graphite/go-carbon/internal/partsformat"
+	"github.com/zeebo/xxh3"
 )
 
 // Iter walks one vshard's names in sorted order over a fixed view: the
@@ -33,6 +34,9 @@ type Iter struct {
 	cur    []byte
 	val    [valueSize]byte
 	valid  bool
+
+	prefixFilter *ScopePrefixFilter
+	prefixHash   uint64
 }
 
 // NewIter returns an iterator over (group, vshard); position it with SeekGE.
@@ -105,6 +109,11 @@ func (it *Iter) reset(d *Dict, group string, vshard uint16, lo, hi []byte) {
 	for i, l := range s.levels {
 		it.lv[i].l = l
 		it.lv[i].data = nil
+		it.lv[i].prefixFilter = nil
+		if f := it.prefixFilter; f != nil && f.level == l {
+			it.lv[i].prefixFilter = f
+			it.lv[i].prefixHash = it.prefixHash
+		}
 	}
 }
 
@@ -514,6 +523,19 @@ func (d *Dict) writeMerge(in []*level) error {
 // that discovery is published. Up to procs scopes are scanned at once.
 // Names appended during the call may or may not be listed.
 func (d *Dict) Names(procs int, prefix []byte) (live [][]string, deleted []string) {
+	return d.NamesWithScopePrefixFilter(procs, prefix, nil)
+}
+
+// NamesWithScopePrefixFilter lists the same names as Names. The hint can
+// skip scopes before seeking blocks for the longest complete dotted prefix.
+func (d *Dict) NamesWithScopePrefixFilter(procs int, prefix []byte, filter *ScopePrefixFilter) (live [][]string, deleted []string) {
+	filterPrefixLen := bytes.LastIndexByte(prefix[:min(len(prefix), scopePrefixMaxBytes)], '.') + 1
+	var hash uint64
+	if filterPrefixLen == 0 {
+		filter = nil
+	} else if filter != nil {
+		hash = xxh3.Hash(prefix[:filterPrefixLen])
+	}
 	scopes := d.scopes()
 	live = make([][]string, len(scopes))
 	dead := make([][]string, max(1, procs))
@@ -525,7 +547,7 @@ func (d *Dict) Names(procs int, prefix []byte) (live [][]string, deleted []strin
 	}
 	for p := range dead {
 		wg.Go(func() {
-			var it Iter
+			it := Iter{prefixFilter: filter, prefixHash: hash}
 			for i := int(next.Add(1) - 1); i < len(scopes); i = int(next.Add(1) - 1) {
 				it.reset(d, scopes[i].group, scopes[i].vshard, prefix, upper)
 				for ok := it.SeekGE(prefix); ok && bytes.HasPrefix(it.Name(), prefix); ok = it.Next() {

@@ -161,3 +161,96 @@ func TestDictFindPrefixScopeWork(t *testing.T) {
 		}
 	}
 }
+
+// A narrow path lies inside every scope's lexical bounds, but only two
+// scopes contain it. The filter must preserve tombstone precedence and skip
+// the other scopes, including scopes that start inside a compression block.
+func TestDictFindScopePrefixFilter(t *testing.T) {
+	d, err := Open(t.TempDir(), Options{Shards: 4, NoMerge: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	const scopes = 64
+	var batch []NewName
+	for shard := range scopes {
+		for i := range blockEntries - 1 {
+			ns := "a"
+			if i >= blockEntries/2 {
+				ns = "z"
+			}
+			batch = append(batch, NewName{
+				Group: "placement", VShard: uint16(shard),
+				Name: fmt.Sprintf("parent.%s.%03d", ns, i),
+			})
+		}
+		if shard == 7 || shard == 61 {
+			batch = append(batch, NewName{
+				Group: "placement", VShard: uint16(shard),
+				Name: fmt.Sprintf("parent.middle.%02d", shard),
+			})
+		}
+	}
+	if err := d.AppendBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	d.Merge()
+	filter := d.PrepareScopePrefixFilter(3)
+	if filter == nil {
+		t.Fatal("filter was not built")
+	}
+	if ok, err := d.Delete("placement", 61, []byte("parent.middle.61")); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := d.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AppendBatch([]NewName{{Group: "placement", VShard: 33, Name: "parent.middle.new"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var decodes atomic.Int32
+	testHook = func(point string) error {
+		if point == "block-decode" {
+			decodes.Add(1)
+		}
+		return nil
+	}
+	defer func() { testHook = nil }()
+	names := func(filter *ScopePrefixFilter, prefix string) (live, deleted []string) {
+		byScope, deleted := d.NamesWithScopePrefixFilter(4, []byte(prefix), filter)
+		for _, scope := range byScope {
+			live = append(live, scope...)
+		}
+		slices.Sort(live)
+		slices.Sort(deleted)
+		return live, deleted
+	}
+	for _, prefix := range []string{"parent.middle.", "parent.middle.07", "parent.middle.missing", "parent.", ""} {
+		decodes.Store(0)
+		wantLive, wantDeleted := names(nil, prefix)
+		without := decodes.Swap(0)
+		live, deleted := names(filter, prefix)
+		if !slices.Equal(live, wantLive) || !slices.Equal(deleted, wantDeleted) {
+			t.Fatalf("prefix %q: got %v live and %v deleted, want %v live and %v deleted",
+				prefix, live, deleted, wantLive, wantDeleted)
+		}
+		if prefix == "parent.middle." {
+			t.Logf("decoded %d blocks with filter and %d without", decodes.Load(), without)
+			if without < scopes || decodes.Load() > without/4 {
+				t.Fatalf("decoded %d blocks with filter and %d without", decodes.Load(), without)
+			}
+		}
+	}
+	if err := d.MergeAll(); err != nil {
+		t.Fatal(err)
+	}
+	live, deleted := names(filter, "parent.middle.")
+	if !slices.Equal(live, []string{"parent.middle.07", "parent.middle.new"}) ||
+		!slices.Equal(deleted, []string{"parent.middle.61"}) {
+		t.Fatalf("replacement level: live %v, deleted %v", live, deleted)
+	}
+}
