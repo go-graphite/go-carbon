@@ -43,19 +43,29 @@ func canGroupRange(spec AggregateRequest, w ReadWindows) bool {
 // result with a nil error asks the caller to use the original rows for PromQL.
 // Empty evaluated series keep their labels for the caller's metadata phase.
 func EvaluateSelectRange(ctx context.Context, req SelectRequest, raw []SelectSeries) ([]SelectSeries, *RangeResult, error) {
-	return evaluateSelectRange(ctx, req, len(raw), false, rangeBatchRows(raw))
+	return evaluateSelectRange(ctx, req, len(raw), false, false, rangeBatchRows(raw))
 }
 
 // EvaluateSelectRangeInProcess is the unsigned form of EvaluateSelectRange.
 // Long, constant grouped rows can use XORChunks instead of decoded samples.
 func EvaluateSelectRangeInProcess(ctx context.Context, req SelectRequest, raw []SelectSeries) ([]SelectSeries, *RangeResult, error) {
-	return evaluateSelectRange(ctx, req, len(raw), true, rangeBatchRows(raw))
+	return evaluateSelectRange(ctx, req, len(raw), true, false, rangeBatchRows(raw))
 }
 
 // EvaluateSelectRangeRowsInProcess consumes the same ordered rows as the batch
 // evaluator. Each row's samples are borrowed until the next iteration.
 func EvaluateSelectRangeRowsInProcess(ctx context.Context, req SelectRequest, raw iter.Seq2[SelectSeries, error]) ([]SelectSeries, *RangeResult, error) {
-	return evaluateSelectRange(ctx, req, 0, true, raw)
+	return evaluateSelectRange(ctx, req, 0, true, false, raw)
+}
+
+// EvaluateSelectGroupedCounterRowsInProcess applies the work budget to each
+// streamed series. The caller must enforce source limits and a query deadline.
+// The ordinary batch and other streaming offers retain their query-wide budget.
+func EvaluateSelectGroupedCounterRowsInProcess(ctx context.Context, req SelectRequest, raw iter.Seq2[SelectSeries, error]) ([]SelectSeries, *RangeResult, error) {
+	if req.Aggregate.Op != AggregateSum || !isRangeCounter(req.Func) {
+		return nil, nil, nil
+	}
+	return evaluateSelectRange(ctx, req, 0, true, true, raw)
 }
 
 func rangeBatchRows(raw []SelectSeries) iter.Seq2[SelectSeries, error] {
@@ -68,7 +78,7 @@ func rangeBatchRows(raw []SelectSeries) iter.Seq2[SelectSeries, error] {
 	}
 }
 
-func evaluateSelectRange(ctx context.Context, req SelectRequest, rowCount int, compact bool, raw iter.Seq2[SelectSeries, error]) ([]SelectSeries, *RangeResult, error) {
+func evaluateSelectRange(ctx context.Context, req SelectRequest, rowCount int, compact, perSeriesBudget bool, raw iter.Seq2[SelectSeries, error]) ([]SelectSeries, *RangeResult, error) {
 	w, ok := rangeWindows(req)
 	if !ok || rowCount > maxRangeCells {
 		return nil, nil, nil
@@ -118,6 +128,9 @@ func evaluateSelectRange(ctx context.Context, req SelectRequest, rowCount int, c
 			return nil, nil, nil
 		}
 		previous = row.Labels
+		if perSeriesBudget {
+			eval.work = 0
+		}
 		scratch, ok = eval.add(ctx, row.Labels, row.Samples, scratch[:0])
 		if !ok {
 			return nil, nil, ctx.Err()

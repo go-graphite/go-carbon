@@ -5,9 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"testing"
@@ -15,11 +18,15 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/mimirblocks"
+	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/oklog/ulid/v2"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/index"
+	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
 
 func TestHistorySelectMatchesTSDB(t *testing.T) {
@@ -276,4 +283,168 @@ func TestMountedHistoryCloseWaitsForConcurrentQueries(t *testing.T) {
 	if _, err := history.SelectWithLimits(ctx, req, prom.QueryLimits{}); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("Select after closing = %v", err)
 	}
+}
+
+func TestHistoryGroupedCounterRange(t *testing.T) {
+	bucket := t.TempDir()
+	series := func(id, le string, chunks ...chunks.Meta) testSeries {
+		return testSeries{
+			labels: []prom.Label{{Name: prom.NameLabel, Value: "requests_bucket"}, {Name: "id", Value: id}, {Name: "le", Value: le}},
+			chunks: chunks,
+		}
+	}
+	floats := func(points ...pointBits) chunks.Meta {
+		return floatChunk(t, chunkenc.NewXORChunk(), points...)
+	}
+	point := func(ts int64, v float64) pointBits {
+		return pointBits{ts, math.Float64bits(v)}
+	}
+
+	left := writeSourceBlockIn(t, bucket, ulid.ULID{15: 1}, blockBounds{0, 100}, []testSeries{
+		series("a", "1", floats(point(0, 3), point(10, 5), point(30, 8), point(80, 14), point(90, 100))),
+		series("b", "1", floats(point(0, 0), point(20, 2), point(40, 4), point(80, 8))),
+	}, nil)
+	indexReader, err := index.NewFileReader(filepath.Join(left, "index"), index.DecodePostingsRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postings, err := indexReader.Postings(t.Context(), prom.NameLabel, "requests_bucket")
+	if err != nil || !postings.Next() {
+		t.Fatalf("fixture postings = %v, %v", err, postings.Err())
+	}
+	stones := tombstones.NewMemTombstones()
+	stones.AddInterval(postings.At(), tombstones.Interval{Mint: 90, Maxt: 90})
+	if _, err := tombstones.WriteFile(slog.Default(), left, stones); err != nil {
+		t.Fatal(err)
+	}
+	if err := indexReader.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	fh := chunkenc.NewFloatHistogramChunk()
+	app, err := fh.Appender()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := app.AppendFloatHistogram(nil, 0, 100, &histogram.FloatHistogram{Count: 1, ZeroCount: 1}, false); err != nil {
+		t.Fatal(err)
+	}
+	writeSourceBlockIn(t, bucket, ulid.ULID{15: 2}, blockBounds{70, 190}, []testSeries{
+		series("a", "1", floats(point(80, 15), point(100, 1), pointBits{110, value.StaleNaN}, point(120, 4), point(140, 10))),
+		series("c", "2", floats(point(90, 0), point(100, 1), point(125, 3), point(160, 5))),
+		series("hist", "3", chunks.Meta{MinTime: 100, MaxTime: 100, Chunk: fh}),
+	}, nil)
+	writeSourceBlockIn(t, bucket, ulid.ULID{15: 3}, blockBounds{130, 210}, []testSeries{
+		series("a", "1", floats(point(140, 11), point(170, 15), point(200, 19))),
+		series("c", "2", floats(point(160, 5), point(190, 8))),
+	}, nil)
+	history, err := OpenHistoryReader(t.Context(), map[string]string{testTenant: bucket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = history.Close() })
+
+	req := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 200,
+		Mode: publicprom.SelectWindow, EvalStart: 50, EvalEnd: 200, Step: 25, Range: 50,
+		Aggregate: publicprom.AggregateRequest{Op: publicprom.AggregateSum, Grouping: []string{"le"}, Start: 50, End: 200, Step: 25},
+		Matchers: []prom.Matcher{
+			{Name: prom.NameLabel, Value: "requests_bucket", Type: "="},
+			{Name: "__ignore_usage__", Type: "="},
+			{Name: "id", Value: "hist", Type: "!="},
+		},
+	}
+	limits := prom.QueryLimits{MaxFetchedChunks: 100}
+	verify := func(t *testing.T, req prom.SelectRequest, wantPush bool) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		rawReq := req
+		rawReq.Mode = 0
+		raw, err := history.SelectWithLimits(ctx, rawReq, limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, wantResult, err := publicprom.EvaluateSelectRangeInProcess(ctx, req, raw)
+		if err != nil || (wantResult != nil) != wantPush {
+			t.Fatalf("batch result = %+v, %v, want push %t", wantResult, err, wantPush)
+		}
+		if wantResult == nil {
+			want = raw
+		}
+		got, result, encoded, err := history.SelectGroupedRangeInProcess(ctx, req, limits, true)
+		if err != nil || !reflect.DeepEqual(wantResult, result) {
+			t.Fatalf("stream metadata = %+v, %v, want %+v", result, err, wantResult)
+		}
+		if encoded != !wantPush {
+			t.Fatalf("encoded fallback = %t, want %t", encoded, !wantPush)
+		}
+		if encoded {
+			if len(got) != len(want) {
+				t.Fatalf("encoded fallback returned %d rows, want %d", len(got), len(want))
+			}
+			for i, row := range got {
+				if !labels.Equal(row.Labels, want[i].Labels) || row.Encoded == nil || row.Samples != nil {
+					t.Fatalf("unexpected encoded fallback row %d: %+v", i, row)
+				}
+				checkEncodedHistoryIterator(t, row.Encoded.Iterator(nil), want[i].Samples)
+			}
+			return
+		}
+		var expected, observed bytes.Buffer
+		if err := prom.WriteSelectResponse(ctx, &expected, want); err != nil {
+			t.Fatal(err)
+		}
+		if err := prom.WriteSelectResponse(ctx, &observed, got); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(observed.Bytes(), expected.Bytes()) {
+			t.Fatalf("stream rows = %+v, want %+v", got, want)
+		}
+	}
+	for _, fn := range []string{"rate", "increase"} {
+		t.Run(fn, func(t *testing.T) {
+			req := req
+			req.Func = fn
+			verify(t, req, true)
+		})
+	}
+	t.Run("float histogram decline", func(t *testing.T) {
+		req := req
+		req.Func = "rate"
+		req.Matchers = req.Matchers[:2]
+		verify(t, req, false)
+	})
+	t.Run("cancel during merge", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err := history.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
+			var seen int
+			err := streamHistoryRows(ctx, blocks, plan, limits, func(row prom.SelectSeries, err error) bool {
+				seen++
+				if row.Labels.Get("id") != "a" || err != nil {
+					t.Fatalf("first merged row = %+v, %v", row, err)
+				}
+				cancel()
+				return true
+			})
+			if seen != 1 {
+				t.Fatalf("visited %d rows, want 1", seen)
+			}
+			return err
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("stream error = %v, want cancellation", err)
+		}
+	})
+	t.Run("source chunk limit", func(t *testing.T) {
+		req := req
+		req.Func = "rate"
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, result, _, err := history.SelectGroupedRangeInProcess(ctx, req, prom.QueryLimits{MaxFetchedChunks: 1}, true)
+		var limit *prom.QueryLimitError
+		if result != nil || !errors.As(err, &limit) || limit.Reason != prom.FetchedChunksLimit {
+			t.Fatalf("result = %+v, error = %v, want fetched-chunks limit", result, err)
+		}
+	})
 }

@@ -30,6 +30,7 @@ type HistoryReader struct {
 }
 
 type historyMount struct {
+	fileBucket bool
 	blocks     []*mimirblocks.Block
 	live       *historySync
 	cutoverMS  int64
@@ -65,6 +66,7 @@ func (s HistorySource) open(ctx context.Context, tenant string) (mount historyMo
 	if err := s.Sync.Validate(); err != nil {
 		return mount, err
 	}
+	mount.fileBucket = s.S3Bucket == nil
 	if s.CutoverMS != nil {
 		mount.cutoverMS, mount.hasCutover = *s.CutoverMS, true
 	}
@@ -169,24 +171,28 @@ func (r *HistoryReader) selectWithLimits(ctx context.Context, req prom.SelectReq
 }
 
 func (r *HistoryReader) visitSelect(ctx context.Context, req prom.SelectRequest, accounting *queryAccounting, visit func([]storage.SeriesSet) error) error {
-	var sets []storage.SeriesSet
 	return r.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
-		if plan.labelsOnly {
-			accounting.limits.MaxSamples = 0
-		}
-		err := mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(open *mimirblocks.Block) error {
-			rows, err := selectHistoryBlock(ctx, open, plan, accounting)
-			if err != nil {
-				return err
-			}
-			sets = append(sets, &importedSeriesSet{remaining: rows})
-			return nil
-		})
+		return visitHistoryBlockSets(ctx, blocks, plan, accounting, visit)
+	})
+}
+
+func visitHistoryBlockSets(ctx context.Context, blocks []*mimirblocks.Block, plan selectPlan, accounting *queryAccounting, visit func([]storage.SeriesSet) error) error {
+	if plan.labelsOnly {
+		accounting.limits.MaxSamples = 0
+	}
+	var sets []storage.SeriesSet
+	err := mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(open *mimirblocks.Block) error {
+		rows, err := selectHistoryBlock(ctx, open, plan, accounting)
 		if err != nil {
 			return err
 		}
-		return visit(sets)
+		sets = append(sets, &importedSeriesSet{remaining: rows})
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return visit(sets)
 }
 
 func (r *HistoryReader) visitSelectBlocks(ctx context.Context, req prom.SelectRequest, visit func(selectPlan, []*mimirblocks.Block) error) error {
@@ -276,11 +282,24 @@ func visitHistoryChunks(ctx context.Context, block *mimirblocks.Block, plan sele
 
 func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {
 	var rows []storage.Series
-	var decoder sampleDecoder
-	err := visitHistoryRuns(ctx, block, plan, accounting, func(key labels.Labels, run sourceRun) error {
+	err := visitHistoryBlockRows(ctx, block, plan, accounting, func(key labels.Labels, points []sample, chunks []sourceChunk) error {
 		if plan.labelsOnly {
 			rows = append(rows, &storage.SeriesEntry{Lset: key})
-			return nil
+		} else {
+			rows = append(rows, newHistoricalSeries(key, points, chunks))
+		}
+		return nil
+	})
+	return rows, err
+}
+
+// visitHistoryBlockRows borrows the decoded samples and chunk bounds until
+// the callback returns. It uses the same decoder for batch and streaming reads.
+func visitHistoryBlockRows(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting, visit func(labels.Labels, []sample, []sourceChunk) error) error {
+	var decoder sampleDecoder
+	return visitHistoryRuns(ctx, block, plan, accounting, func(key labels.Labels, run sourceRun) error {
+		if plan.labelsOnly {
+			return visit(key, nil, nil)
 		}
 		points, err := decoder.decode(ctx, run)
 		if err != nil {
@@ -290,10 +309,8 @@ func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan sele
 		if err := accounting.addSamples(int64(len(points))); err != nil {
 			return err
 		}
-		rows = append(rows, newHistoricalSeries(key, points, run.chunks))
-		return nil
+		return visit(key, points, run.chunks)
 	})
-	return rows, err
 }
 
 // visitHistoryRuns passes borrowed chunk bytes to visit while the block is open.
