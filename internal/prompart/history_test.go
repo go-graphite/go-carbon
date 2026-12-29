@@ -2,14 +2,19 @@ package prompart
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/mimirblocks"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -205,5 +210,70 @@ func TestHistoryPinsImmutableInput(t *testing.T) {
 	}
 	if _, err := history.SelectWithLimits(t.Context(), req, prom.QueryLimits{}); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("select after close = %v", err)
+	}
+}
+
+func TestMountedHistoryCloseWaitsForConcurrentQueries(t *testing.T) {
+	block := importFixture(t)
+	history, err := OpenHistoryReader(t.Context(), map[string]string{testTenant: filepath.Dir(block)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = history.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	req := prom.SelectRequest{Tenant: testTenant, Start: -10, End: 15}
+	const queries = 2
+	entered := make(chan struct{}, queries)
+	release := make(chan struct{})
+	done := make(chan error, queries)
+	for range queries {
+		go func() {
+			done <- history.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
+				entered <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				if len(blocks) != 1 {
+					return fmt.Errorf("got %d blocks", len(blocks))
+				}
+				rows, err := selectHistoryBlock(ctx, blocks[0], plan, &queryAccounting{})
+				if err == nil && len(rows) == 0 {
+					return errors.New("concurrent query returned no series")
+				}
+				return err
+			})
+		}()
+	}
+	for range queries {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- history.Close() }()
+	// TryRLock fails once Close is queued behind the existing readers.
+	for history.mu.TryRLock() {
+		history.mu.RUnlock()
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
+		runtime.Gosched()
+	}
+	close(release)
+	for range queries {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := history.SelectWithLimits(ctx, req, prom.QueryLimits{}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Select after closing = %v", err)
 	}
 }

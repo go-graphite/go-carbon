@@ -21,8 +21,8 @@ func (b *Block) matching(ctx context.Context, matchers []*labels.Matcher) (index
 		var p index.Postings
 		var err error
 		switch reader := b.index.(type) {
-		case fileIndex:
-			p, err = reader.candidatePostings(ctx, matchers)
+		case fileIndex, *mappedFileIndex:
+			p, err = fileCandidatePostings(ctx, reader, matchers)
 		case *sparseIndex:
 			p, err = reader.candidatePostings(ctx, matchers)
 		}
@@ -37,7 +37,7 @@ func (b *Block) matching(ctx context.Context, matchers []*labels.Matcher) (index
 // A broad predicate can open and checksum postings for millions of unrelated
 // series. When exact matchers already bound the intersection, check the
 // remaining predicates against those candidates' labels.
-func (f fileIndex) candidatePostings(ctx context.Context, matchers []*labels.Matcher) (index.Postings, error) {
+func fileCandidatePostings(ctx context.Context, f blockIndex, matchers []*labels.Matcher) (index.Postings, error) {
 	broad := false
 	for _, matcher := range matchers {
 		if matcher.Type != labels.MatchEqual && matcher.Type != labels.MatchNotEqual && len(matcher.SetMatches()) == 0 ||

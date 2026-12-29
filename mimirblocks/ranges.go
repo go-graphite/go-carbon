@@ -92,11 +92,10 @@ func openBlock(ctx context.Context, bucket *FileBucket, files blockFiles) (_ *Bl
 	if err != nil {
 		return nil, requiredBlockObject(err)
 	}
-	reader, err := index.NewReader(mappedBytes(b.indexMap), index.DecodePostingsRaw)
+	b.index, err = newFileBlockIndex(mappedBytes(b.indexMap))
 	if err != nil {
 		return nil, err
 	}
-	b.index = fileIndex{reader}
 	for _, name := range files.segments {
 		segment, err := bucket.mapObject(ctx, path.Join(files.id, "chunks", name))
 		if err != nil {
