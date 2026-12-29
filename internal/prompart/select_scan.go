@@ -166,9 +166,27 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		}
 		return rows, nil
 	}
+	skipThrough := -1
+	if batch := plan.s3Batch; batch != nil {
+		data.prefetched = batch.frames
+		for _, row := range batch.rows {
+			if err := consume(row.ordinal, row.run, nil); err != nil {
+				return nil, err
+			}
+			skipThrough = row.ordinal
+		}
+		if batch.complete {
+			return rows, ctx.Err()
+		}
+	}
 	var pending []selectSourceRow
 	if p.s3Data != nil && plan.s3Reads != nil {
-		pending = make([]selectSourceRow, 0, s3BatchRows)
+		if plan.s3Batch == nil {
+			pending = make([]selectSourceRow, 0, s3BatchRows)
+		} else {
+			// A partial lookahead stops on the original batch boundary.
+			pending = plan.s3Batch.rows[:0:s3BatchRows]
+		}
 	}
 	flush := func() error {
 		if len(pending) == 0 {
@@ -196,6 +214,9 @@ func (p *sealedPart) selectRows(ctx context.Context, plan selectPlan, caches *re
 		return rows, nil
 	}
 	err := p.visitSelectRows(ctx, plan, caches, func(ordinal int, row run) error {
+		if ordinal <= skipThrough {
+			return nil
+		}
 		if pending == nil {
 			return consume(ordinal, row, nil)
 		}

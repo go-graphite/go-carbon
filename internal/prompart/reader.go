@@ -659,6 +659,12 @@ func (r *Reader) visitPinnedBlocks(ctx context.Context, req prom.SelectRequest, 
 		}
 		accounting.uniqueRows = matching == 1
 	}
+	var ahead *s3SealLookahead
+	if !r.floatOwner && plan.s3Reads != nil {
+		readCtx, cancel := context.WithCancel(ctx)
+		ahead = &s3SealLookahead{ctx: readCtx, cancel: cancel}
+		defer ahead.close()
+	}
 	var fragments []sealedBlock
 	for i := 0; i < len(blocks); i++ {
 		if plan.activeSeals != nil && i == r.floatArchived {
@@ -685,7 +691,11 @@ func (r *Reader) visitPinnedBlocks(ctx context.Context, req prom.SelectRequest, 
 		if recent && req.LabelsOnly || !plan.matchesBlock(*b) {
 			continue
 		}
-		rows, err := r.selectBlock(ctx, b, plan, accounting)
+		blockPlan := plan
+		if ahead != nil {
+			blockPlan.s3Batch = ahead.batch(i, blocks, plan, r.caches)
+		}
+		rows, err := r.selectBlock(ctx, b, blockPlan, accounting)
 		if err != nil {
 			if !r.floatOwner {
 				return err

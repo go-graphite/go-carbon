@@ -27,6 +27,7 @@ type selectPlan struct {
 	fastRows        bool
 	postingsID      [sha256.Size]byte
 	s3Reads         s3QueryBudget
+	s3Batch         *s3SelectBatch
 	rowBatch        []selectSourceRow // Already matched, window-checked rows for a local scan lane.
 	activeSeals     *activeSealSelection
 	activeRows      []activeSelectRow
