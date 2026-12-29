@@ -117,7 +117,7 @@ func TestDictFindPrefixScopeWork(t *testing.T) {
 		if shard == 7 || shard == 61 {
 			namespace = "a"
 		}
-		for i := range blockEntries {
+		for i := range defaultBlockEntries {
 			batch = append(batch, NewName{
 				Group: "placement", VShard: uint16(shard),
 				Name: fmt.Sprintf("%s.%02d.%02d", namespace, i, shard),
@@ -131,6 +131,10 @@ func TestDictFindPrefixScopeWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.Merge()
+	filter := d.PrepareScopePrefixFilter(4)
+	if filter == nil {
+		t.Fatal("filter was not built")
+	}
 	var visited atomic.Int32
 	testHook = func(point string) error {
 		if point == "block-decode" {
@@ -148,7 +152,7 @@ func TestDictFindPrefixScopeWork(t *testing.T) {
 		{"*", "", scopes, len(batch)},
 	} {
 		visited.Store(0)
-		live, deleted := d.Names(4, []byte(tc.prefix))
+		live, deleted := d.NamesWithScopePrefixFilter(4, []byte(tc.prefix), filter)
 		names := 0
 		for _, scope := range live {
 			names += len(scope)
