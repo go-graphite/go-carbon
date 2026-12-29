@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 )
@@ -34,6 +35,7 @@ func TestS3IntakeSealCacheParityAndRepair(t *testing.T) {
 	cfg.CachePath, cfg.CacheBytes, cfg.CacheIntakeSealsOnly = t.TempDir(), 1<<20, true
 	r := openSealCacheReader(t, cfg)
 	defer closeSealCacheReader(t, r)
+	waitSealCacheReceipts(t, r)
 	if got := r.s3Cache.lru.Len(); got != 2 {
 		t.Fatalf("cache has %d entries, want one data object per seal", got)
 	}
@@ -62,6 +64,7 @@ func TestS3IntakeSealCacheParityAndRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw[len(raw)-1] ^= 0x80
+	waitSealCacheReceipts(t, r)
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -139,6 +142,26 @@ func countSealGETs(cfg S3ReadConfig, full, ranges *atomic.Int64) S3ReadConfig {
 func sealCacheDataPath(r *Reader, block int) string {
 	key := r.blocks[block].parts[0].s3Data.cacheKey
 	return filepath.Join(r.s3Cache.root.Name(), hex.EncodeToString(key[:]))
+}
+
+// The receipt sync rejects a cached file that changed before the sync
+// finished, so corrupt cached files only after their receipts are written.
+func waitSealCacheReceipts(t *testing.T, r *Reader) {
+	t.Helper()
+	c := r.s3Cache
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c.mu.Lock()
+		idle := c.receipts.Len() == 0 && c.pinnedBytes == 0
+		c.mu.Unlock()
+		if idle {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("seal cache receipts are still pending")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func openSealCacheReader(t *testing.T, cfg S3ReadConfig) *Reader {
