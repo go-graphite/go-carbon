@@ -125,10 +125,9 @@ func (t *memtable) put(key, val []byte) {
 		t.idUsed = len(t.recs)
 	}
 	i := t.slot(key)
-	newID := true
 	if r := t.byKey[i]; r != 0 {
 		_, v := t.rec(r - 1)
-		newID = binary.LittleEndian.Uint32(v) != binary.LittleEndian.Uint32(val)
+		newID := binary.LittleEndian.Uint32(v) != binary.LittleEndian.Uint32(val)
 		copy(v, val)
 		if !newID {
 			return

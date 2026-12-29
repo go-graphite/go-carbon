@@ -196,15 +196,16 @@ func appendSlotsOrder(out []byte, records []sealrollup.Record, table *[]uint64, 
 			dt = delta
 		}
 	}
-	if orders == SummaryOrders {
+	switch {
+	case orders == SummaryOrders:
 		var maximum uint64
 		for _, r := range records {
 			maximum = max(maximum, r.Order)
 		}
 		out = binary.AppendUvarint(out, maximum)
-	} else if predict {
+	case predict:
 		out = appendPredictedOrders(out, records)
-	} else {
+	default:
 		var prev uint64
 		for _, r := range records {
 			out = binary.AppendUvarint(out, r.Order^prev)
@@ -582,12 +583,13 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 	}
 	var order uint64
 	var pd int64
-	if summary {
+	switch {
+	case summary:
 		order, ok = take()
 		if !ok || order == 0 {
 			return nil, bad
 		}
-	} else if mode&denseModeOrderLinear != 0 {
+	case mode&denseModeOrderLinear != 0:
 		first, ok0 := take()
 		u, ok1 := take()
 		if !ok0 || !ok1 || first == 0 || len(rs) < 2 || len(p) == 0 {
@@ -613,7 +615,7 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 			}
 			rs[i].Sample.Sequence = rs[i].Order
 		}
-	} else {
+	default:
 		for i := range rs {
 			v, ok := take()
 			if !ok {

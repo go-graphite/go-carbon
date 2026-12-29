@@ -1,9 +1,10 @@
 package v2core
 
 import (
+	"testing"
+
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2dict"
-	"testing"
 )
 
 func TestPolicyRecoveryExact(t *testing.T) {

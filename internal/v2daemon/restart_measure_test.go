@@ -12,10 +12,6 @@ import (
 )
 
 func restartMeasureConfig() Config {
-	segment, _ := strconv.ParseInt(os.Getenv("V2_RESTART_MEASURE_SEGMENT"), 10, 64)
-	if segment == 0 {
-		segment = 1 << 20
-	}
 	shards, _ := strconv.Atoi(os.Getenv("V2_RESTART_MEASURE_SHARDS"))
 	if shards == 0 {
 		shards = 8

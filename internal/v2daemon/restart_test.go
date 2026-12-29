@@ -204,9 +204,9 @@ func (b *synchronizedBuffer) Write(p []byte) (int, error) {
 }
 func (b *synchronizedBuffer) String() string { b.mu.Lock(); defer b.mu.Unlock(); return string(b.b) }
 
-func checkRestartOracle(t *testing.T, s *Store, apps []Application, layer int) {
+func checkRestartOracle(t *testing.T, s *Store, apps []Application) {
 	t.Helper()
-	buildRestartOracle(t, apps).check(t, s, layer)
+	buildRestartOracle(t, apps).check(t, s, 3)
 }
 
 type restartMetric struct {
@@ -429,7 +429,7 @@ func TestRestartExclusionGeometryAndAppend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkRestartOracle(t, s, restartApps(t, 0, 12), 3)
+	checkRestartOracle(t, s, restartApps(t, 0, 12))
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
 	}

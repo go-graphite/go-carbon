@@ -19,11 +19,12 @@ var rollupMetadataMagic = []byte{'R', 'U', 'M', 1}
 // The caller owns dst through durable publication. Old JSON rows remain readable.
 func AppendRollupMetadata(dst []byte, m RollupMetadata) []byte {
 	dst = append(dst, rollupMetadataMagic...)
-	if m.Version >= 4 {
+	switch {
+	case m.Version >= 4:
 		dst[len(dst)-1] = 5
-	} else if m.Version >= 3 {
+	case m.Version >= 3:
 		dst[len(dst)-1] = 3
-	} else if m.BaselineOrder > 0 {
+	case m.BaselineOrder > 0:
 		dst[len(dst)-1] = 2
 	}
 	dst = append(dst, m.Version)

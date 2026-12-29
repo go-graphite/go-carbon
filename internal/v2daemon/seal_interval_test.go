@@ -111,5 +111,5 @@ func TestSealIntervalSIGKILLUnsealedReplay(t *testing.T) {
 	}
 	defer s.Close()
 	t.Logf("unsealed L0 load %s", time.Since(begin))
-	checkRestartOracle(t, s, restartApps(t, 0, 20), 3)
+	checkRestartOracle(t, s, restartApps(t, 0, 20))
 }

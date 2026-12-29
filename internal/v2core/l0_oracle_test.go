@@ -270,6 +270,7 @@ func (co *l0OracleCorpus) run(t *testing.T, dir string, k int, mode string) (l0O
 			}
 			func() {
 				defer func() {
+					//nolint:errorlint // Recover only the exact panic value injected at the L0 fence.
 					if r := recover(); r != errL0OracleKill {
 						panic(r)
 					}

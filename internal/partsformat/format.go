@@ -227,9 +227,9 @@ func EncodeID(k Key) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := append(prefix, k.Part[:]...)
-	b = binary.BigEndian.AppendUint32(b, k.Local)
-	return AppendIDTail(b, k.Archive, k.BlockStart, k.Ordinal)
+	prefix = append(prefix, k.Part[:]...)
+	prefix = binary.BigEndian.AppendUint32(prefix, k.Local)
+	return AppendIDTail(prefix, k.Archive, k.BlockStart, k.Ordinal)
 }
 
 // AppendIDTail appends a GCI2 key's archive and slot. It rejects what GCI2
