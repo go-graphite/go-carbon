@@ -499,6 +499,8 @@ func DecodeVersionsInto(dst []sealrollup.Version, records []sealrollup.Record, a
 	return dst, records, nil
 }
 
+var errInvalidDenseRun = errors.New("invalid dense archive run")
+
 // decodeRun decodes every record of a run, Upto included (0 for Raw, Ghost
 // and runs without kinds).
 func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []byte) ([]sealrollup.Record, error) {
@@ -509,21 +511,20 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 		}
 		return append(dst[:0], r), nil
 	}
-	bad := errors.New("invalid dense archive run")
 	if len(data) < 6 || archive == MetadataArchive || firstSlot < 0 {
-		return nil, bad
+		return nil, errInvalidDenseRun
 	}
 	// Mode bits are independent flags; the value column takes one of
 	// untagged planes, untagged integers or a tag.
 	mode := data[4]
 	if mode&^denseModes != 0 || mode&(denseInteger|denseTagged) == denseInteger|denseTagged || mode&(denseModeOrderDoD|denseModeOrderLinear) == denseModeOrderDoD|denseModeOrderLinear {
-		return nil, bad
+		return nil, errInvalidDenseRun
 	}
 	aligned, kinds, summary, p := mode&denseAligned != 0, false, false, data[5:]
 	if mode&denseExtended != 0 {
 		ext := p[0]
 		if ext == 0 || ext&^extKnown != 0 || ext&extKinds != 0 && (aligned || ext&extOrderMaximum != 0) || ext&extOrderMaximum != 0 && mode&(denseModeOrderDoD|denseModeOrderLinear) != 0 {
-			return nil, bad
+			return nil, errInvalidDenseRun
 		}
 		kinds, summary, p = ext&extKinds != 0, ext&extOrderMaximum != 0, p[1:]
 	}
@@ -537,7 +538,7 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 	}
 	count, ok := take()
 	if !ok || count == 0 || count > MaxDenseSlots || count > uint64(len(p)) {
-		return nil, bad
+		return nil, errInvalidDenseRun
 	}
 	dod := data[4]&denseModeOrderDoD != 0
 	var rs []sealrollup.Record
@@ -551,24 +552,24 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 	for i := range rs {
 		v, ok := take()
 		if !ok || v > math.MaxInt64 || slot > math.MaxInt64-int64(v) || (i > 0 && v == 0 && !kinds) {
-			return nil, bad
+			return nil, errInvalidDenseRun
 		}
 		slot += int64(v)
 		rs[i].Archive = int(archive)
 		rs[i].Slot = slot
 	}
 	if rs[0].Slot != firstSlot {
-		return nil, bad
+		return nil, errInvalidDenseRun
 	}
 	if aligned {
 		t0, ok0 := take()
 		step, ok1 := take()
 		if !ok0 || !ok1 || len(rs) < 2 || t0 == 0 || t0 > math.MaxUint32 || step == 0 || step > math.MaxUint32 {
-			return nil, bad
+			return nil, errInvalidDenseRun
 		}
 		// The last slot bounds every offset; slots strictly increase.
 		if uint64(rs[len(rs)-1].Slot-firstSlot) > (math.MaxUint32-t0)/step {
-			return nil, bad
+			return nil, errInvalidDenseRun
 		}
 		for i := range rs {
 			rs[i].Sample.Time = int64(t0) + (rs[i].Slot-firstSlot)*int64(step)
@@ -578,19 +579,19 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 		for i := range rs {
 			v, n := binary.Varint(p)
 			if n <= 0 {
-				return nil, bad
+				return nil, errInvalidDenseRun
 			}
 			p = p[n:]
 			if (v > 0 && dt > math.MaxInt64-v) || (v < 0 && dt < math.MinInt64-v) {
-				return nil, bad
+				return nil, errInvalidDenseRun
 			}
 			dt += v
 			if dt < -math.MaxUint32 || dt > math.MaxUint32 {
-				return nil, bad
+				return nil, errInvalidDenseRun
 			}
 			ts += dt
 			if ts <= 0 || ts > math.MaxUint32 {
-				return nil, bad
+				return nil, errInvalidDenseRun
 			}
 			rs[i].Sample.Time = ts
 		}
@@ -601,19 +602,19 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 	case summary:
 		order, ok = take()
 		if !ok || order == 0 {
-			return nil, bad
+			return nil, errInvalidDenseRun
 		}
 	case mode&denseModeOrderLinear != 0:
 		first, ok0 := take()
 		u, ok1 := take()
 		if !ok0 || !ok1 || first == 0 || len(rs) < 2 || len(p) == 0 {
-			return nil, bad
+			return nil, errInvalidDenseRun
 		}
 		step := int64(u>>1) ^ -int64(u&1)
 		width := int(p[0])
 		p = p[1:]
 		if width > 8 || len(p) < width*(len(rs)-1) {
-			return nil, bad
+			return nil, errInvalidDenseRun
 		}
 		for plane := 0; plane < width; plane++ {
 			for i := 1; i < len(rs); i++ {
@@ -625,7 +626,7 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 			u := rs[i].Order
 			rs[i].Order = first + uint64(step)*uint64(i) + uint64(int64(u>>1)^-int64(u&1))
 			if rs[i].Order == 0 {
-				return nil, bad
+				return nil, errInvalidDenseRun
 			}
 			rs[i].Sample.Sequence = rs[i].Order
 		}
@@ -633,7 +634,7 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 		for i := range rs {
 			v, ok := take()
 			if !ok {
-				return nil, bad
+				return nil, errInvalidDenseRun
 			}
 			if dod {
 				delta := pd + (int64(v>>1) ^ -int64(v&1))
@@ -644,7 +645,7 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 				order ^= v
 			}
 			if order == 0 {
-				return nil, bad
+				return nil, errInvalidDenseRun
 			}
 			rs[i].Order = order
 			rs[i].Sample.Sequence = order
@@ -652,12 +653,12 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 	}
 	nflags := (len(rs) + 7) / 8
 	if len(p) < nflags {
-		return nil, bad
+		return nil, errInvalidDenseRun
 	}
 	flags := p[:nflags]
 	p = p[nflags:]
 	if n := uint(len(rs) % 8); n != 0 && flags[len(flags)-1]>>n != 0 {
-		return nil, bad
+		return nil, errInvalidDenseRun
 	}
 	if summary {
 		// Fill the compatibility clocks with flags in the same record pass.
@@ -673,10 +674,10 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 	if kinds {
 		nkinds := (len(rs) + 3) / 4
 		if len(p) < nkinds {
-			return nil, bad
+			return nil, errInvalidDenseRun
 		}
 		if n := uint(len(rs) % 4); n != 0 && p[nkinds-1]>>(2*n) != 0 {
-			return nil, bad
+			return nil, errInvalidDenseRun
 		}
 		canonical := false // the writer sets the bit only for versions
 		for i := range rs {
@@ -684,7 +685,7 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 			canonical = canonical || rs[i].Kind != sealrollup.KindRaw || i > 0 && rs[i].Slot == rs[i-1].Slot
 		}
 		if !canonical {
-			return nil, bad
+			return nil, errInvalidDenseRun
 		}
 		p = p[nkinds:]
 		for i := range rs {
@@ -693,7 +694,7 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 			}
 			v, ok := take()
 			if !ok {
-				return nil, bad
+				return nil, errInvalidDenseRun
 			}
 			rs[i].Upto = v
 		}
@@ -705,16 +706,16 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 		tag = valueDelta1
 	case mode&denseTagged != 0:
 		if len(p) == 0 {
-			return nil, bad
+			return nil, errInvalidDenseRun
 		}
 		tag, p = p[0], p[1:]
 	}
 	var err error
 	if p, err = decodeValues(rs, tag, legacyInteger, p); err != nil {
-		return nil, bad
+		return nil, errInvalidDenseRun
 	}
 	if len(p) != 0 {
-		return nil, bad
+		return nil, errInvalidDenseRun
 	}
 	return rs, nil
 }
@@ -1405,14 +1406,15 @@ func ReadExpanded(ctx context.Context, path string, d *Descriptor, visit func(Ke
 	})
 }
 
+var errInvalidDenseValues = errors.New("invalid dense value column")
+
 // decodeValues fills rs' value bits from a value column coded as tag. legacy
 // selects the untagged integer run's signed varints.
 func decodeValues(rs []sealrollup.Record, tag byte, legacy bool, p []byte) ([]byte, error) {
-	bad := errors.New("invalid dense value column")
 	kind, e := tag&^31, int(tag&31)
 	if kind == valueWords {
 		if e != 0 || len(p) < 8*len(rs) {
-			return nil, bad
+			return nil, errInvalidDenseValues
 		}
 		for i := range rs {
 			rs[i].Sample.Bits = binary.LittleEndian.Uint64(p[8*i:])
@@ -1421,7 +1423,7 @@ func decodeValues(rs []sealrollup.Record, tag byte, legacy bool, p []byte) ([]by
 	}
 	if kind == valuePlanes {
 		if e != 0 || len(p) < 8*len(rs) {
-			return nil, bad
+			return nil, errInvalidDenseValues
 		}
 		for plane := uint(0); plane < 8; plane++ {
 			for i := range rs {
@@ -1431,7 +1433,7 @@ func decodeValues(rs []sealrollup.Record, tag byte, legacy bool, p []byte) ([]by
 		return p[8*len(rs):], nil
 	}
 	if (kind != valueDelta1 && kind != valueDelta2) || e > maxDecimalExp {
-		return nil, bad
+		return nil, errInvalidDenseValues
 	}
 	var prev, delta int64
 	for i := range rs {
@@ -1439,29 +1441,29 @@ func decodeValues(rs []sealrollup.Record, tag byte, legacy bool, p []byte) ([]by
 		if legacy {
 			x, n := binary.Varint(p)
 			if n <= 0 {
-				return nil, bad
+				return nil, errInvalidDenseValues
 			}
 			v, p = x, p[n:]
 		} else {
 			u, n := binary.Uvarint(p)
 			if n <= 0 {
-				return nil, bad
+				return nil, errInvalidDenseValues
 			}
 			v, p = int64(u>>1)^-int64(u&1), p[n:]
 		}
 		if kind == valueDelta2 {
 			if (v > 0 && delta > math.MaxInt64-v) || (v < 0 && delta < math.MinInt64-v) {
-				return nil, bad
+				return nil, errInvalidDenseValues
 			}
 			v += delta
 		}
 		if (v > 0 && prev > math.MaxInt64-v) || (v < 0 && prev < math.MinInt64-v) {
-			return nil, bad
+			return nil, errInvalidDenseValues
 		}
 		delta = v
 		prev += v
 		if prev < -(1<<53) || prev > 1<<53 {
-			return nil, bad
+			return nil, errInvalidDenseValues
 		}
 		rs[i].Sample.Bits = math.Float64bits(float64(prev) / pow10[e])
 	}
