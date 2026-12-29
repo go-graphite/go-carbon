@@ -103,6 +103,7 @@ func rawLines(path string, fn func(line []byte) error) error {
 	br := bufio.NewReaderSize(rc, 1<<20)
 	for {
 		l, err := br.ReadSlice('\n')
+		//nolint:errorlint // The exact buffer-full sentinel signals overflow, separately from reader errors.
 		if err == bufio.ErrBufferFull {
 			return fmt.Errorf("line longer than 1 MiB")
 		}

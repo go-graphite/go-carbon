@@ -530,6 +530,8 @@ var mergePartID = func(id *v2part.PartID) error {
 // retire is the owner's age-retirement clock (retireClock): a record is dropped
 // only when its expiry precedes it, as whole-part retirement would, so a merge
 // never removes a record the reader still returns.
+//
+//nolint:unparam // Keep the optional stop channel forwarded to mergeParts.
 func mergePartFiles(ctx context.Context, dir, path string, inputs []v2part.Descriptor, retire int64, stop <-chan struct{}) (v2part.Descriptor, error) {
 	return mergeParts(ctx, dir, path, inputs, retire, 0, true, stop, nil, nil)
 }

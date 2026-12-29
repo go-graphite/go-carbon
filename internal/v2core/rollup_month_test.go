@@ -82,7 +82,7 @@ func TestClosedWindowAcrossMonthPartitions(t *testing.T) {
 		}
 		coarse := policy.Config.Archives[1]
 		windowSlot := (ws / coarse.Step) % coarse.Count
-		check := func(stage string, wantOpen bool, minPartitions int) {
+		check := func(stage string, minPartitions int) {
 			t.Helper()
 			snap := core.DBs()[0].NewSnapshot()
 			defer snap.Close()
@@ -137,23 +137,23 @@ func TestClosedWindowAcrossMonthPartitions(t *testing.T) {
 		}
 		// Open window, November sources only.
 		write(dec-1800, hourly(ws, dec, func(ts int64) float64 { return float64(ts%7200) / 360 }))
-		check("nov-open", true, 1)
+		check("nov-open", 1)
 		reopen()
 		// Still open: projection merges November and December partitions.
 		write(dec+86400+1800, hourly(dec, dec+86400, func(ts int64) float64 { return -float64(ts%10800) / 3600 }))
-		check("dec-open", true, 2)
+		check("dec-open", 2)
 		// Idle closure past the window end, then restart.
 		clock.Store(ws + coarse.Step + 3600)
 		write(ws+coarse.Step+3600, nil)
-		check("idle-closed", false, 2)
+		check("idle-closed", 2)
 		reopen()
-		check("closed-reopen", false, 2)
+		check("closed-reopen", 2)
 		// Next window data, then a late November point recomputes the closed window.
 		write(ws+coarse.Step+7200, hourly(ws+coarse.Step+3600, ws+coarse.Step+7200, func(int64) float64 { return 5 }))
 		write(ws+coarse.Step+7200, []Row{{Time: dec - 12*3600, Bits: math.Float64bits(1e6)}})
-		check("late", false, 2)
+		check("late", 2)
 		reopen()
-		check("late-reopen", false, 2)
+		check("late-reopen", 2)
 		if err := core.Close(); err != nil {
 			t.Fatal(err)
 		}

@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"github.com/zeebo/xxh3"
 	"slices"
+
+	"github.com/zeebo/xxh3"
 )
 
 // NameID is an exact live-name assertion during catalog recovery.

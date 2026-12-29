@@ -187,8 +187,10 @@ func (f *Versions) merge() (dropped, materialized int) {
 			kept = append(kept, r)
 		}
 	}
-	f.recs = append(kept, mats...)
-	return len(keep) - len(kept), len(mats)
+	dropped = len(keep) - len(kept)
+	kept = append(kept, mats...)
+	f.recs = kept
+	return dropped, len(mats)
 }
 
 // ---- corpora ----
@@ -504,7 +506,7 @@ func fnBackground() fnCorpus {
 // within a run; late points beyond fine retention (direct coarse writes),
 // future points, corrections of one stamp, regressing admission clocks,
 // special float bits, several batches per seal, every method and XFF.
-func fnRandom(seed uint64, names int) fnCorpus {
+func fnRandom(seed uint64) fnCorpus {
 	out := fnCorpus{name: fmt.Sprintf("random-%d", seed)}
 	rng := randv2.New(randv2.NewPCG(seed, 99))
 	// The last two ladders have a coarse step close to the finer retention, so
@@ -513,7 +515,7 @@ func fnRandom(seed uint64, names int) fnCorpus {
 	xffs := []float32{0, .1, .3, .5, .75, 1}
 	specials := []uint64{0x7ff8000000000042, 0x7ff0000000000001, 1 << 63, 0, 0x7ff0000000000000, 0xfff0000000000000}
 	order := uint64(0)
-	for range names {
+	for range 60 {
 		c := fnConfig(ladders[rng.IntN(len(ladders))], Average+Method(rng.IntN(int(First))), xffs[rng.IntN(len(xffs))])
 		m := fnMetric{cfg: c}
 		fine := c.Archives[0]
@@ -904,7 +906,7 @@ func TestRollupAsFunctionProperty(t *testing.T) {
 		seeds = []uint64{3, 8} // both hit the chain rule
 	}
 	for _, seed := range seeds {
-		corpus := fnRandom(seed, 60)
+		corpus := fnRandom(seed)
 		t.Run(corpus.name, func(t *testing.T) {
 			t.Parallel()
 			runFnCorpus(t, corpus)
@@ -917,7 +919,7 @@ func TestRollupAsFunctionProperty(t *testing.T) {
 // keeping the older point instead of Whisper's ring winner) is allowed, while
 // changing one coarse slot outside them is an unexplained difference.
 func TestFutureRingLossRule(t *testing.T) {
-	corpus := fnRandom(8, 60) // seeds 3 and 7 each keep one older closed miss outside ring loss
+	corpus := fnRandom(8) // seeds 3 and 7 each keep one older closed miss outside ring loss
 	run := func(mutate func(map[key][2]uint64, map[key]bool)) fnStats {
 		st := fnStats{classes: map[string]int{}, examples: map[string]string{}}
 		rng := randv2.New(randv2.NewPCG(1, 2))
@@ -1102,7 +1104,7 @@ func TestRollupAsFunctionMinimize(t *testing.T) {
 	for kind, bad := range kinds {
 		found := 0
 		for seed := uint64(1); seed <= 8 && found < fnMinCases; seed++ {
-			for _, m := range fnRandom(seed, 60).metrics {
+			for _, m := range fnRandom(seed).metrics {
 				miss := func(m fnMetric) (hit bool) {
 					fnImages(m, 1, func(_ int, w, c, v, mg map[key][2]uint64, _ []Version) bool {
 						keys := map[key]bool{}
@@ -1191,7 +1193,7 @@ func TestOpenWindowRead(t *testing.T) {
 		seeds = []uint64{3, 8}
 	}
 	for _, seed := range seeds {
-		gens = append(gens, func() fnCorpus { return fnRandom(seed, 60) })
+		gens = append(gens, func() fnCorpus { return fnRandom(seed) })
 	}
 	for _, gen := range gens {
 		corpus := gen()
@@ -1463,7 +1465,7 @@ func TestOpenWindowMinimize(t *testing.T) {
 	bad := func(o openOutcome) bool { return !o.readOK() && (os.Getenv("FN_WORSE") == "" || o.projectOK()) }
 	found := 0
 	for seed := uint64(1); seed <= 8 && found < fnMinCases; seed++ {
-		for _, m := range fnRandom(seed, 60).metrics {
+		for _, m := range fnRandom(seed).metrics {
 			miss := func(m fnMetric) (hit bool) {
 				openWindowRead(t, m, store, new([2]int64), func(_, _ int, o openOutcome) { hit = hit || bad(o) })
 				return hit
@@ -1531,6 +1533,7 @@ func BenchmarkOpenSlotRead(b *testing.B) {
 				recs[i] = v.Record(c)
 			}
 			var loaded int
+			//nolint:unparam // OpenSlot requires a loader that can return an error.
 			load := func(l int, first, last int64, from uint64) ([]Record, error) {
 				var out []Record
 				for _, r := range recs {

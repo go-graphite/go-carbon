@@ -15,6 +15,7 @@ func TestWindowRecordsSparseAllocation(t *testing.T) {
 	meta := metricMetadata{Version: 3}
 	meta.Frontier.Order, meta.Frontier.MaxTime = 1, 1800000000
 	v := sealrollup.Version{Archive: 1, Time: 1799999990, Bits: math.Float64bits(42), Order: 16}
+	//nolint:unparam // windowRecords requires a loader that can return an error.
 	load := func(l int, first, last int64, _ uint64) ([]sealrollup.Version, error) {
 		if l == v.Archive && (v.Time/10)%c.Archives[1].Count >= first && (v.Time/10)%c.Archives[1].Count < last {
 			return []sealrollup.Version{v}, nil
@@ -54,6 +55,7 @@ func TestWindowRecordsSparseSlotDifferential(t *testing.T) {
 		meta.Frontier.Order, meta.Frontier.MaxTime = 13, frontier
 		for a := 1; a < len(c.Archives); a++ {
 			ar := c.Archives[a]
+			//nolint:unparam // windowRecords requires a loader that can return an error.
 			load := func(l int, first, last int64, _ uint64) ([]sealrollup.Version, error) {
 				var out []sealrollup.Version
 				for _, v := range versions {

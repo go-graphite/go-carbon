@@ -156,7 +156,7 @@ func TestReceiverRejectsBadNamesLocally(t *testing.T) {
 				t.Fatal(err)
 			}
 			var reply [1]byte
-			if _, err = c.Read(reply[:]); err != io.EOF {
+			if _, err = c.Read(reply[:]); !errors.Is(err, io.EOF) {
 				t.Fatalf("waiting for receiver EOF: %v", err)
 			}
 		}

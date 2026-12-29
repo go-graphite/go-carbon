@@ -46,6 +46,8 @@ func dictDir(root string) string {
 // admitted returns the identity and dictionary ID the producer's catalog
 // gave name, and checks the definition the dictionary alone serves against
 // the catalog's for that name.
+//
+//nolint:unparam // Keep the verified identity available for tests that inspect it.
 func admitted(t *testing.T, s *Store, name string) (*v2core.ApplicationPolicy, uint32) {
 	t.Helper()
 	p := s.Producers[0]

@@ -43,11 +43,7 @@ func TestSealedMergeDisjointEncodedRuns(t *testing.T) {
 			s := e.owners[0].db.NewSnapshot()
 			want := mergeRead(t, s)
 			_ = s.Close()
-			wantMerges := 1
-			if sealedMergeFanIn < sealedMergeFanIn {
-				wantMerges = sealedMergeFanIn/sealedMergeFanIn + 1
-			}
-			if n := mergeDrain(t, e.owners[0]); n != wantMerges || mergeCount(e.owners[0]) != 1 {
+			if n := mergeDrain(t, e.owners[0]); n != 1 || mergeCount(e.owners[0]) != 1 {
 				t.Fatalf("merges=%d", n)
 			}
 			s = e.owners[0].db.NewSnapshot()

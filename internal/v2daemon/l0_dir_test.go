@@ -54,7 +54,7 @@ func TestL0DirOutsideRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkRestartOracle(t, s, restartApps(t, 0, 6), 3)
+	checkRestartOracle(t, s, restartApps(t, 0, 6))
 	if err = s.Producers[0].AppendApplications(restartApps(t, 6, 12)); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestL0DirOutsideRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkRestartOracle(t, s, restartApps(t, 0, 12), 3)
+	checkRestartOracle(t, s, restartApps(t, 0, 12))
 	// Leave a run file behind, as a kill -9 would, then wipe the store: the
 	// new store at that root must not load the old store's rows.
 	stale := filepath.Join(cfg.L0Dir, "owner-000", "l0-00000000000000000099")

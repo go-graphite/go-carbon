@@ -60,7 +60,8 @@ func TestWriteDownUpgradesClosedWindow(t *testing.T) {
 				next = append(next, r)
 			}
 		}
-		recs = append(next, mats...)
+		next = append(next, mats...)
+		recs = next
 		return mats
 	}
 	check := func(mats []Version, want float64) {
