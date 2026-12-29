@@ -14,8 +14,12 @@ import (
 
 const requestGroupMagic = "GCPW\x02"
 
-// MaxRequestGroup bounds the number of ordered Prometheus requests in a segment.
-const MaxRequestGroup = 16
+// MaxRequestGroup fits the seven bits reserved for the request count in a
+// Prometheus checkpoint group descriptor.
+const MaxRequestGroup = 127
+
+// RequestGroupHeaderBytes is the fixed framing overhead per journal segment.
+const RequestGroupHeaderBytes = requestHeader
 
 // RequestGroupWriter reuses the frame buffer across ordered journal commits.
 type RequestGroupWriter struct {
