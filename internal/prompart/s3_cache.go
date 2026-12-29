@@ -42,11 +42,12 @@ type s3Cache struct {
 }
 
 type s3CacheEntry struct {
-	name    string
-	key     v2part.Digest
-	bytes   int64
-	readers int
-	invalid bool
+	name     string
+	key      v2part.Digest
+	bytes    int64
+	readers  int
+	invalid  bool
+	restored bool
 	// Read the receipt once per process, then check identity on each open.
 	receipt *s3Receipt
 	queued  *list.Element
@@ -114,17 +115,25 @@ func openS3Cache(dir string, budget int64) (_ *s3Cache, err error) {
 	return c, nil
 }
 
-func (c *s3Cache) close() error {
+func (c *s3Cache) close(discardStartup bool) error {
 	close(c.wake)
 	<-c.done
 	// Persist order at clean shutdown without touching data file identities
 	// or writing access times on the hot frame path.
 	at := time.Now().Add(-time.Duration(c.lru.Len()) * time.Millisecond)
 	var err error
-	for node := c.lru.Front(); node != nil; node = node.Next() {
+	for node := c.lru.Front(); node != nil; {
+		next := node.Next()
 		entry := node.Value.(*s3CacheEntry)
-		at = at.Add(time.Millisecond)
-		err = errors.Join(err, c.root.Chtimes(entry.name+s3ReceiptSuffix, at, at))
+		if discardStartup && !entry.restored {
+			// A failed open never exposes this cache to queries. The
+			// joined receipt worker can no longer pin or publish entries.
+			err = errors.Join(err, c.remove(node))
+		} else {
+			at = at.Add(time.Millisecond)
+			err = errors.Join(err, c.root.Chtimes(entry.name+s3ReceiptSuffix, at, at))
+		}
+		node = next
 	}
 	return errors.Join(err, c.syncErr, c.lock.Release(), c.root.Close())
 }
@@ -193,7 +202,7 @@ func (c *s3Cache) restore() error {
 		} else {
 			var key v2part.Digest
 			_, _ = hex.Decode(key[:], []byte(name))
-			saved = append(saved, restored{&s3CacheEntry{name: name, key: key, bytes: info.Size() + receipt.Size()}, receipt.ModTime()})
+			saved = append(saved, restored{&s3CacheEntry{name: name, key: key, bytes: info.Size() + receipt.Size(), restored: true}, receipt.ModTime()})
 		}
 		delete(receipts, name)
 	}

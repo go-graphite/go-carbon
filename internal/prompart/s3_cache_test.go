@@ -206,7 +206,7 @@ func TestS3CachePinsInFlightFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		if err := c.close(); err != nil {
+		if err := c.close(false); err != nil {
 			t.Error(err)
 		}
 	}()

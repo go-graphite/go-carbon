@@ -43,7 +43,7 @@ func (r *Reader) startPublicationRefresh(d *s3PublicationDiscovery, interval tim
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := d.refresh(ctx, r); err != nil && ctx.Err() == nil {
+				if err := d.refresh(ctx, r, 1); err != nil && ctx.Err() == nil {
 					slog.Warn("refresh Prometheus S3 publications", "error", err)
 				}
 			}
@@ -53,7 +53,7 @@ func (r *Reader) startPublicationRefresh(d *s3PublicationDiscovery, interval tim
 
 // Refresh opens all newly committed inventories before exposing any of them.
 // A failed refresh leaves the previous snapshot available to queries.
-func (d *s3PublicationDiscovery) refresh(ctx context.Context, r *Reader) (err error) {
+func (d *s3PublicationDiscovery) refresh(ctx context.Context, r *Reader, sealWorkers int) (err error) {
 	if d.source.metrics != nil {
 		ctx = prommetrics.WithOperation(ctx, prommetrics.Refresh)
 		defer func() { d.source.metrics.FinishObject(prommetrics.Refresh, err) }()
@@ -77,39 +77,35 @@ func (d *s3PublicationDiscovery) refresh(ctx context.Context, r *Reader) (err er
 			return err
 		}
 		slices.Sort(keys)
-		var owner string
-		var through uint64
 		for i, key := range keys {
 			if i != 0 && keys[i-1] == key {
 				return fmt.Errorf("%w: repeated publication key %q", ErrS3Corrupt, key)
 			}
-			identity, id, _ := strings.Cut(strings.TrimPrefix(key, prefix), "/")
-			if identity != owner {
-				owner, through = identity, 0
+		}
+		if seal {
+			opened, seals, err := d.openSeals(ctx, prefix, keys, sealWorkers)
+			if err != nil {
+				return err
 			}
-			if _, found := d.loaded[key]; !found {
-				pin, err := d.source.readUploadSlot(ctx, key)
-				if err != nil {
-					return err
-				}
-				if seal {
-					opened, err := d.source.openSealPublication(ctx, key, pin, owner, through+1, id)
-					if err != nil {
-						return err
-					}
-					blocks = append(blocks, opened...)
-				} else {
-					block, err := d.source.openUploadPublication(ctx, key, pin, owner, id)
-					if err != nil {
-						return err
-					}
-					blocks = append(blocks, block)
-				}
-				loaded = append(loaded, key)
+			blocks = append(blocks, opened...)
+			loaded = append(loaded, seals...)
+			continue
+		}
+		for _, key := range keys {
+			if _, found := d.loaded[key]; found {
+				continue
 			}
-			if seal {
-				through, _ = strconv.ParseUint(id, 10, 64)
+			owner, id, _ := strings.Cut(strings.TrimPrefix(key, prefix), "/")
+			pin, err := d.source.readUploadSlot(ctx, key)
+			if err != nil {
+				return err
 			}
+			block, err := d.source.openUploadPublication(ctx, key, pin, owner, id)
+			if err != nil {
+				return err
+			}
+			blocks = append(blocks, block)
+			loaded = append(loaded, key)
 		}
 	}
 	if len(loaded) == 0 {
@@ -150,6 +146,52 @@ func (d *s3PublicationDiscovery) refresh(ctx context.Context, r *Reader) (err er
 	return nil
 }
 
+func (d *s3PublicationDiscovery) openSeals(ctx context.Context, prefix string, keys []string, workers int) ([]sealedBlock, []string, error) {
+	type sealSlot struct {
+		key, owner  string
+		first, last uint64
+		blocks      []sealedBlock
+	}
+	var seals []sealSlot
+	var owner string
+	var through uint64
+	for _, key := range keys {
+		identity, id, _ := strings.Cut(strings.TrimPrefix(key, prefix), "/")
+		if identity != owner {
+			owner, through = identity, 0
+		}
+		last, _ := strconv.ParseUint(id, 10, 64) // The listing validates seal keys.
+		if _, found := d.loaded[key]; !found {
+			seals = append(seals, sealSlot{key: key, owner: owner, first: through + 1, last: last})
+		}
+		// The predecessor is part of the sorted inventory even if it is
+		// already mounted or finishes opening after this seal.
+		through = last
+	}
+	err := openParts(ctx, len(seals), workers, func(ctx context.Context, i int) error {
+		seal := &seals[i]
+		pin, err := d.source.readUploadSlot(ctx, seal.key)
+		if err != nil {
+			return err
+		}
+		seal.blocks, err = d.source.openSealPublication(ctx, seal.key, pin, seal.owner, seal.first, seal.last)
+		return err
+	})
+	var blocks []sealedBlock
+	loaded := make([]string, 0, len(seals))
+	for _, seal := range seals {
+		if err != nil {
+			for _, block := range seal.blocks {
+				err = errors.Join(err, block.close())
+			}
+		} else {
+			blocks = append(blocks, seal.blocks...)
+			loaded = append(loaded, seal.key)
+		}
+	}
+	return blocks, loaded, err
+}
+
 func (s *s3ReadSource) openUploadPublication(ctx context.Context, key string, pin v2part.Digest, tenantKey, id string) (sealedBlock, error) {
 	m, err := s.readManifest(ctx, key, pin)
 	if err != nil {
@@ -165,10 +207,9 @@ func (s *s3ReadSource) openUploadPublication(ctx context.Context, key string, pi
 	return block, err
 }
 
-func (s *s3ReadSource) openSealPublication(ctx context.Context, key string, pin v2part.Digest, owner string, first uint64, id string) (_ []sealedBlock, err error) {
+func (s *s3ReadSource) openSealPublication(ctx context.Context, key string, pin v2part.Digest, owner string, first, last uint64) (_ []sealedBlock, err error) {
 	var incarnation v2part.PartID
 	_, _ = hex.Decode(incarnation[:], []byte(owner))
-	last, _ := strconv.ParseUint(id, 10, 64)
 	raw, err := s.readPinned(ctx, pin, s3ObjectKey(key, "manifest", pin), pin, maxInventoryBytes)
 	if err != nil {
 		return nil, err

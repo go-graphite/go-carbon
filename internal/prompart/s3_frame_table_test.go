@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -348,10 +349,19 @@ func TestS3FrameTableBatchesLargeMatchedSets(t *testing.T) {
 	if len(reader.blocks[0].parts) != 1 {
 		t.Fatal("the fixture must cross the row budget within a single part")
 	}
-	local := openTestReader(t, inventory, ReaderOptions{})
 	req := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 7}
-	if got, want := selectImageResponse(t, reader, req), selectImageResponse(t, local, req); !bytes.Equal(got, want) {
-		t.Fatal("the batched response differs from the full-index response")
+	rows, err := reader.Select(t.Context(), req)
+	if err != nil || len(rows) != len(series) {
+		t.Fatalf("select returned %d rows, %v; want %d rows", len(rows), err, len(series))
+	}
+	for i, row := range rows {
+		if row.Labels.Len() != 2 || row.Labels.Get(prom.NameLabel) != "metric" || row.Labels.Get("row") != series[i].labels[1].Value {
+			t.Fatalf("row %d: unexpected labels %v", i, row.Labels)
+		}
+		if len(row.Samples) != 1 || row.Samples[0].Timestamp != 0 || row.Samples[0].StartTimestamp != 0 ||
+			math.Float64bits(row.Samples[0].Value) != 0 || row.Samples[0].Histogram != nil {
+			t.Fatalf("row %d: unexpected samples %v", i, row.Samples)
+		}
 	}
 	if got := reader.caches.postings.snapshot().bytes; got != 0 {
 		t.Fatalf("cached a partial match set with %d bytes", got)
