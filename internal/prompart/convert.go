@@ -123,6 +123,16 @@ func (d *sampleDecoder) decode(ctx context.Context, run sourceRun) ([]sample, er
 func (d *sampleDecoder) appendChunk(chunk sourceChunk, it chunkenc.Iterator, deleted tombstones.Intervals) (
 	result chunkenc.Iterator, remainder tombstones.Intervals, err error,
 ) {
+	return scanSourceChunk(chunk, it, deleted, func(it chunkenc.Iterator, typ chunkenc.ValueType) {
+		d.samples = append(d.samples, sampleFromIterator(it, typ))
+	})
+}
+
+// scanSourceChunk checks the encoded sample stream against the verified index.
+func scanSourceChunk(chunk sourceChunk, it chunkenc.Iterator, deleted tombstones.Intervals,
+	visit func(chunkenc.Iterator, chunkenc.ValueType)) (
+	result chunkenc.Iterator, remainder tombstones.Intervals, err error,
+) {
 	// Some chunk decoders assume a valid encoding header.
 	defer func() {
 		if p := recover(); p != nil {
@@ -151,7 +161,7 @@ func (d *sampleDecoder) appendChunk(chunk sourceChunk, it chunkenc.Iterator, del
 		if removed {
 			continue
 		}
-		d.samples = append(d.samples, sampleFromIterator(it, typ))
+		visit(it, typ)
 	}
 	if err := it.Err(); err != nil {
 		return nil, nil, err

@@ -277,8 +277,31 @@ func visitHistoryChunks(ctx context.Context, block *mimirblocks.Block, plan sele
 func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {
 	var rows []storage.Series
 	var decoder sampleDecoder
+	err := visitHistoryRuns(ctx, block, plan, accounting, func(key labels.Labels, run sourceRun) error {
+		if plan.labelsOnly {
+			rows = append(rows, &storage.SeriesEntry{Lset: key})
+			return nil
+		}
+		points, err := decoder.decode(ctx, run)
+		if err != nil {
+			return err
+		}
+		points = plan.window.samples(points)
+		if err := accounting.addSamples(int64(len(points))); err != nil {
+			return err
+		}
+		rows = append(rows, newHistoricalSeries(key, points, run.chunks))
+		return nil
+	})
+	return rows, err
+}
+
+// visitHistoryRuns passes borrowed chunk bytes to visit while the block is open.
+func visitHistoryRuns(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting,
+	visit func(labels.Labels, sourceRun) error,
+) error {
 	var run sourceRun
-	err := block.Visit(ctx, plan.matchers, true, func(key labels.Labels, metas []chunks.Meta, deleted tombstones.Intervals) error {
+	return block.Visit(ctx, plan.matchers, true, func(key labels.Labels, metas []chunks.Meta, deleted tombstones.Intervals) error {
 		var count int64
 		for _, meta := range metas {
 			if plan.window.includes(meta, deleted) {
@@ -292,8 +315,7 @@ func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan sele
 			return err
 		}
 		if plan.labelsOnly {
-			rows = append(rows, &storage.SeriesEntry{Lset: key})
-			return nil
+			return visit(key, sourceRun{})
 		}
 		clear(run.chunks)
 		run.chunks = run.chunks[:0]
@@ -317,18 +339,8 @@ func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan sele
 			}
 			run.chunks = append(run.chunks, sourceChunk{Meta: meta})
 		}
-		points, err := decoder.decode(ctx, run)
-		if err != nil {
-			return err
-		}
-		points = plan.window.samples(points)
-		if err := accounting.addSamples(int64(len(points))); err != nil {
-			return err
-		}
-		rows = append(rows, newHistoricalSeries(key, points, run.chunks))
-		return nil
+		return visit(key, run)
 	})
-	return rows, err
 }
 
 func (r *HistoryReader) DiscoverLabels(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]string, error) {

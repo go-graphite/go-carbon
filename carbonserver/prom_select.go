@@ -206,8 +206,18 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 				}
 			}
 		}
+		var encodedHistory bool
+		if local != nil && chunkMode == "" && !req.LabelsOnly && req.Mode == 0 &&
+			aggregateMode == "" && req.Aggregate.Op == prom.AggregateNone && !joinHint &&
+			r.Header.Get(prom.SelectSamplesHeader) == prom.SelectHistoryChunksMode {
+			if reader, ok := source.(interface {
+				SelectEncodedHistory(context.Context, prom.SelectRequest, promwire.QueryLimits, int64) ([]prom.SelectSeries, int64, bool, error)
+			}); ok {
+				series, chunkBytes, encodedHistory, err = reader.SelectEncodedHistory(ctx, req, limits, maxChunkBytes)
+			}
+		}
 		switch {
-		case chunkSeries != nil || err != nil:
+		case chunkSeries != nil || encodedHistory || err != nil:
 			// A successful offer or a query failure already supplied the result.
 		case maxChunkBytes > 0:
 			series, chunkBytes, err = source.SelectWithChunkBytes(ctx, req, limits, maxChunkBytes)
@@ -244,7 +254,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		if err == nil {
 			if chunkSeries != nil {
 				err = promwire.ValidateSelectChunkEncoding(ctx, chunkSeries)
-			} else {
+			} else if !encodedHistory {
 				histograms := local != nil || r.Header.Get(prom.SelectHistogramsHeader) == "1"
 				series, version, err = preparePromSelect(ctx, series, xor, histograms)
 			}
