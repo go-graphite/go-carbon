@@ -16,7 +16,6 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
-	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
 func exportS3Fixture(t *testing.T, inventory string) s3Fixture {
@@ -326,7 +325,7 @@ func TestS3FrameTablePrunesAndCachesMatchingRows(t *testing.T) {
 func TestS3FrameTableBatchesLargeMatchedSets(t *testing.T) {
 	t.Parallel()
 
-	singleSample := []chunks.Meta{floatChunk(t, chunkenc.NewXORChunk(), pointBits{Timestamp: 0, Bits: 0})}
+	singleSample := floatChunk(t, chunkenc.NewXORChunk(), pointBits{Timestamp: 0, Bits: 0})
 	series := make([]testSeries, maxSparseRows+1)
 	for i := range series {
 		series[i] = testSeries{
@@ -334,12 +333,11 @@ func TestS3FrameTableBatchesLargeMatchedSets(t *testing.T) {
 				{Name: prom.NameLabel, Value: "metric"},
 				{Name: "row", Value: fmt.Sprintf("%05d", i)},
 			},
-			chunks: singleSample,
 		}
 	}
 	// The row budget test needs all rows, but it does not need chunk
 	// segment rollovers or distinct encodings of the identical sample.
-	source := writeSourceBlockIn(t, t.TempDir(), testBlockID, blockBounds{0, 8}, series, nil, chunks.WithSegmentSize(1<<20))
+	source := writeSourceBlockIn(t, t.TempDir(), testBlockID, blockBounds{0, 8}, series, nil, singleSample)
 	inventory := runBatchFixture(t, source, len(series), DefaultPartBytes).Inventory
 	fixture := exportS3Fixture(t, inventory)
 	reader, err := OpenS3Reader(t.Context(), fixture.endpoint(t, nil), ReaderOptions{PostingsCacheBytes: 32 << 20})

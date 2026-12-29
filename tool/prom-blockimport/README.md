@@ -520,6 +520,12 @@ exported publication can reuse its cached frame tables and verified
 ranges. Matching rows share the configured postings budget, and the disk
 cache stores contiguous verified index frames together. A legacy
 publication rebuilds query indexes from the canonical index bytes.
+For a mount that discovers intake seals with `block-uploads-prefix`, set
+`cache-intake-seals-only = true` to reserve the budget for compressed seal
+data and its receipts. The mount caches data as it verifies the seals so
+matching queries can read from disk immediately. Indexes and other
+publication objects do not use that budget.
+
 Missing or invalid cache entries are fetched and verified against S3.
 Changing the budget or disabling the disk cache takes effect on restart.
 Omit both settings to stream directly from S3. To reclaim the cache

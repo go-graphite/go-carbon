@@ -91,7 +91,7 @@ func (s *s3ReadSource) openFrameTable(ctx context.Context, shard string, publica
 		return sealedPart{}, err
 	}
 	out := sealedPart{desc: d}
-	out.s3Data = s.partData(shard, publication, d.Files[0])
+	out.s3Data = s.partData(s.cache, shard, publication, d.Files[0])
 	built, err := readS3FrameTable(raw, d, out.s3Data, &out)
 	if err != nil {
 		return sealedPart{}, fmt.Errorf("%w: parse %q: %w", ErrS3Corrupt, key, err)
@@ -103,7 +103,7 @@ func (s *s3ReadSource) openFrameTable(ctx context.Context, shard string, publica
 	}
 	indexKey := s3ObjectKey(shard, "index", index.SHA256)
 	object := &s3FrameObject{
-		source: s, key: indexKey, size: int64(index.Bytes), publication: publication,
+		source: s, cache: s.cache, key: indexKey, size: int64(index.Bytes), publication: publication,
 		rangeDigest: index.SHA256,
 		frame: func(id uint64) s3FrameRange {
 			f := dir.frames[id]

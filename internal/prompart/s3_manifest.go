@@ -34,7 +34,7 @@ func (s *s3ReadSource) readPinned(ctx context.Context, publication v2part.Digest
 
 func (s *s3ReadSource) readPinnedSize(ctx context.Context, publication v2part.Digest, key string, digest v2part.Digest, size, limit int64) ([]byte, error) {
 	var b []byte
-	err := s.readStartupObject(ctx, publication, key, digest, size, limit, 0,
+	err := s.readStartupObject(ctx, s.cache, publication, key, digest, size, limit, 0,
 		func(src io.Reader, cached *s3CacheFile) ([]s3FrameRecordData, error) {
 			raw, err := io.ReadAll(io.LimitReader(src, limit+1))
 			if err != nil {

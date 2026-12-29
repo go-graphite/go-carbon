@@ -40,6 +40,7 @@ request-timeout = "20s"
 [v2.prom-parts-s3.manifests]
 sample = "` + strings.Repeat("12", 32) + `"
 `
+	const sealCache = "\ncache-path = '/var/cache/go-carbon'\ncache-bytes = 1048576\ncache-intake-seals-only = true"
 	path := filepath.Join(t.TempDir(), "carbon.conf")
 	for _, tc := range []struct{ name, v2, s3, wantErr string }{
 		{"valid", settings, base, ""},
@@ -53,6 +54,9 @@ sample = "` + strings.Repeat("12", 32) + `"
 		{"invalid query workers", settings, strings.Replace(base, "path-style = true", "path-style = true\nquery-read-workers = 33", 1), "query-read-workers must be"},
 		{"invalid timeout", settings, strings.Replace(base, `"20s"`, `"-1s"`, 1), "non-negative"},
 		{"disk cache enabled", settings, strings.Replace(base, "path-style = true", "path-style = true\ncache-path = '/var/cache/go-carbon'\ncache-bytes = 1048576", 1), ""},
+		{"intake-seal-only cache", settings, strings.Replace(base, "path-style = true", "path-style = true\nblock-uploads-prefix = 'owner'"+sealCache, 1), ""},
+		{"seal cache requires discovery", settings, strings.Replace(base, "path-style = true", "path-style = true"+sealCache, 1), "requires a disk cache and block-uploads-prefix"},
+		{"seal cache requires disk cache", settings, strings.Replace(base, "path-style = true", "path-style = true\nblock-uploads-prefix = 'owner'\ncache-intake-seals-only = true", 1), "requires a disk cache and block-uploads-prefix"},
 		{"disk cache budget required", settings, strings.Replace(base, "path-style = true", "path-style = true\ncache-path = '/var/cache/go-carbon'", 1), "positive cache-bytes"},
 		{"disk cache path required", settings, strings.Replace(base, "path-style = true", "path-style = true\ncache-bytes = 1048576", 1), "absolute cache-path"},
 		{"invalid pin", settings, base + `second = "` + strings.Repeat("12", 33) + "\"\n", "invalid committed manifest pin"},
@@ -80,6 +84,9 @@ sample = "` + strings.Repeat("12", 32) + `"
 			}
 			if tc.name == "disk cache enabled" && (options.CachePath != "/var/cache/go-carbon" || options.CacheBytes != 1048576) {
 				t.Fatalf("unexpected S3 cache config: %+v", options)
+			}
+			if options.CacheIntakeSealsOnly != (tc.name == "intake-seal-only cache") {
+				t.Fatalf("unexpected S3 seal cache admission: %+v", options)
 			}
 			if tc.name == "parallel ranges" && options.QueryReadWorkers != 4 {
 				t.Fatalf("unexpected S3 range config: %+v", options)

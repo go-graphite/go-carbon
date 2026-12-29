@@ -201,7 +201,7 @@ func (s *s3ReadSource) openSealPublication(ctx context.Context, key string, pin 
 		if err != nil {
 			return err
 		}
-		if err := s.openData(ctx, key, pin, &out); err != nil {
+		if err := s.openData(ctx, s.sealCache, key, pin, &out); err != nil {
 			return err
 		}
 		block := floatSealReadBlock(out, m.LabelBounds)

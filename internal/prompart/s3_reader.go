@@ -42,18 +42,19 @@ var (
 // only reads. StartupTimeout bounds the entire open and RequestTimeout bounds
 // each GET, including slot admission, SDK retries and reading the response.
 type S3ReadConfig struct {
-	Metrics            *prommetrics.Owner
-	Client             s3store.Config
-	Bucket             string
-	Manifests          map[string]string // Publication shard to manifest SHA-256.
-	BlockUploadsPrefix string            // Discover immutable upload and seal commits.
-	RefreshInterval    time.Duration     // Zero uses the default on a discovered inventory.
-	ConcurrentGets     int
-	QueryReadWorkers   int // Zero and one retain the original serial range path.
-	StartupTimeout     time.Duration
-	RequestTimeout     time.Duration
-	CachePath          string // Absolute directory. An empty path and zero budget disable disk caching.
-	CacheBytes         int64
+	Metrics              *prommetrics.Owner
+	Client               s3store.Config
+	Bucket               string
+	Manifests            map[string]string // Publication shard to manifest SHA-256.
+	BlockUploadsPrefix   string            // Discover immutable upload and seal commits.
+	RefreshInterval      time.Duration     // Zero uses the default on a discovered inventory.
+	ConcurrentGets       int
+	QueryReadWorkers     int // Zero and one retain the original serial range path.
+	StartupTimeout       time.Duration
+	RequestTimeout       time.Duration
+	CachePath            string // Absolute directory. An empty path and zero budget disable disk caching.
+	CacheBytes           int64
+	CacheIntakeSealsOnly bool // Reserve the disk cache for discovered intake-seal data.
 }
 
 func (c S3ReadConfig) Validate(options ReaderOptions) error {
@@ -93,6 +94,9 @@ func (c S3ReadConfig) Validate(options ReaderOptions) error {
 		c.CachePath != "" && !filepath.IsAbs(c.CachePath) {
 		return errors.New("Prometheus S3 cache requires an absolute cache-path and a positive cache-bytes budget")
 	}
+	if c.CacheIntakeSealsOnly && (c.CacheBytes == 0 || c.BlockUploadsPrefix == "") {
+		return errors.New("Prometheus S3 cache-intake-seals-only requires a disk cache and block-uploads-prefix")
+	}
 	for _, shard := range slices.Sorted(maps.Keys(c.Manifests)) {
 		if shard == "" || len(shard) > 160 || len(c.Manifests[shard]) != 2*sha256.Size {
 			return fmt.Errorf("invalid committed manifest pin for shard %q", shard)
@@ -113,6 +117,7 @@ type s3ReadSource struct {
 	timeout            time.Duration
 	namespace          string
 	cache              *s3Cache
+	sealCache          *s3Cache
 	ranges             s3RangeMemo
 	startupBytesHashed atomic.Uint64
 	indexCache         localIndexCache
@@ -120,6 +125,7 @@ type s3ReadSource struct {
 
 type s3PartData struct {
 	source      *s3ReadSource
+	cache       *s3Cache
 	key         string
 	size        int64
 	digests     []v2part.Digest
@@ -220,7 +226,10 @@ func newS3ReadSource(cfg S3ReadConfig, r *Reader, options ReaderOptions) (*s3Rea
 		if err != nil {
 			return nil, fmt.Errorf("open Prometheus S3 cache %q: %w", cfg.CachePath, err)
 		}
-		s.cache, r.s3Cache = cache, cache
+		s.sealCache, r.s3Cache = cache, cache
+		if !cfg.CacheIntakeSealsOnly {
+			s.cache = cache
+		}
 		s.namespace = fmt.Sprintf("%q %q %q %t", cfg.Client.Endpoint, cfg.Client.Region, cfg.Bucket, cfg.Client.PathStyle)
 	}
 	return s, nil
@@ -266,7 +275,7 @@ func (s *s3ReadSource) openPart(ctx context.Context, shard string, publication v
 	if err != nil {
 		return sealedPart{}, err
 	}
-	if err := s.openData(ctx, shard, publication, &out); err != nil {
+	if err := s.openData(ctx, s.cache, shard, publication, &out); err != nil {
 		return sealedPart{}, err
 	}
 	return out, nil
@@ -276,7 +285,7 @@ func (s *s3ReadSource) openIndex(ctx context.Context, shard string, publication 
 	ref := d.Files[1]
 	key := s3ObjectKey(shard, "index", ref.SHA256)
 	var part sealedPart
-	err := s.readStartupObject(ctx, publication, key, ref.SHA256, int64(ref.Bytes), 0, 0,
+	err := s.readStartupObject(ctx, s.cache, publication, key, ref.SHA256, int64(ref.Bytes), 0, 0,
 		func(src io.Reader, cached *s3CacheFile) ([]s3FrameRecordData, error) {
 			index, err := newPartInputWithVerification(src, ref, floatIndexMagic, true, nil, cached == nil)
 			if err != nil {
@@ -293,23 +302,23 @@ func (s *s3ReadSource) openIndex(ctx context.Context, shard string, publication 
 	return part, nil
 }
 
-func (s *s3ReadSource) partData(shard string, publication v2part.Digest, ref blob) *s3PartData {
+func (s *s3ReadSource) partData(cache *s3Cache, shard string, publication v2part.Digest, ref blob) *s3PartData {
 	remote := &s3PartData{
-		source: s, key: s3ObjectKey(shard, "data", ref.SHA256), size: int64(ref.Bytes), publication: publication,
+		source: s, cache: cache, key: s3ObjectKey(shard, "data", ref.SHA256), size: int64(ref.Bytes), publication: publication,
 	}
-	if s.cache != nil {
+	if cache != nil {
 		remote.cacheKey = s3CacheDigest(s, publication, remote.key, ref.SHA256, 0, 0)
 	}
 	return remote
 }
 
-func (s *s3ReadSource) openData(ctx context.Context, shard string, publication v2part.Digest, out *sealedPart) error {
+func (s *s3ReadSource) openData(ctx context.Context, cache *s3Cache, shard string, publication v2part.Digest, out *sealedPart) error {
 	ref := out.desc.Files[0]
-	remote := s.partData(shard, publication, ref)
+	remote := s.partData(cache, shard, publication, ref)
 	count := (out.desc.DataRawBytes-1)/dataBlockSize + 1
 	// Parts with too many frames still open normally, without a disk entry.
 	records := int(min(count, maxS3FrameRecords+1))
-	err := s.readStartupObject(ctx, publication, remote.key, ref.SHA256, remote.size, 0, records,
+	err := s.readStartupObject(ctx, cache, publication, remote.key, ref.SHA256, remote.size, 0, records,
 		func(src io.Reader, cached *s3CacheFile) ([]s3FrameRecordData, error) {
 			if cached != nil {
 				if err := remote.loadFrameTable(out, count, cached.frames); err != nil {
@@ -331,7 +340,7 @@ func (s *s3ReadSource) openData(ctx context.Context, shard string, publication v
 				return nil, err
 			}
 			out.frames, remote.digests = frames, digests
-			if s.cache == nil || records > maxS3FrameRecords {
+			if cache == nil || records > maxS3FrameRecords {
 				return nil, nil
 			}
 			table := make([]s3FrameRecordData, len(frames))
@@ -392,16 +401,16 @@ func (r *Reader) S3StartupBytesHashed() uint64 {
 func (p *s3PartData) readFrame(ctx context.Context, id uint64, off, size int64, scratch *[]byte) ([]byte, error) {
 	s := p.source
 	var rangeKey v2part.Digest
-	if s.cache != nil {
+	if p.cache != nil {
 		if cap(*scratch) < int(size) {
 			*scratch = make([]byte, size)
 		}
 		dst := (*scratch)[:size]
-		if ok, err := s.cache.readAt(p.cacheKey, dst, off); err != nil || ok {
+		if ok, err := p.cache.readAt(p.cacheKey, dst, off); err != nil || ok {
 			return dst, err
 		}
 		rangeKey = s3CacheDigest(s, p.publication, p.key, p.digests[id], off, size)
-		if ok, err := s.cache.readAt(rangeKey, dst, 0); err != nil || ok {
+		if ok, err := p.cache.readAt(rangeKey, dst, 0); err != nil || ok {
 			return dst, err
 		}
 	}
@@ -413,8 +422,8 @@ func (p *s3PartData) readFrame(ctx context.Context, id uint64, off, size int64, 
 	if err != nil {
 		return nil, err
 	}
-	if s.cache != nil {
-		if err := s.cache.saveRange(ctx, rangeKey, data); err != nil {
+	if p.cache != nil {
+		if err := p.cache.saveRange(ctx, rangeKey, data); err != nil {
 			return nil, fmt.Errorf("cache S3 frame for %q: %w", p.key, err)
 		}
 	}
