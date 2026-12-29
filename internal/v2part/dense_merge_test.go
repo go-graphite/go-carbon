@@ -10,6 +10,23 @@ import (
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 )
 
+func TestDenseDecodeReusedScratchDoesNotAllocate(t *testing.T) {
+	records := valueRun(floats(12.25)...)
+	encoded, err := EncodeSlots(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := make([]sealrollup.Record, 0, len(records))
+	if allocs := testing.AllocsPerRun(100, func() {
+		got, err := DecodeSlotsInto(scratch, uint32(records[0].Archive), records[0].Slot, encoded)
+		if err != nil || len(got) != 1 || got[0] != records[0] {
+			t.Fatalf("decode = %v, %v; want %v", got, err, records)
+		}
+	}); allocs != 0 {
+		t.Fatalf("dense decode allocated %.1f objects per run with caller-owned scratch", allocs)
+	}
+}
+
 func TestDenseCopiedRunsAndReusableDecode(t *testing.T) {
 	spec := fixtureSpec()
 	spec.Encoding = DenseEncoding
