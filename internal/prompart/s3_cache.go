@@ -460,13 +460,13 @@ func (c *s3Cache) saveRange(ctx context.Context, key v2part.Digest, data []byte)
 // The consumer either rebuilds the query index from canonical bytes or loads
 // previously computed frame locations. On a miss it must verify the whole
 // object before any staged bytes become visible to another reader.
-func (s *s3ReadSource) readStartupObject(ctx context.Context, publication v2part.Digest, key string, digest v2part.Digest,
+func (s *s3ReadSource) readStartupObject(ctx context.Context, cache *s3Cache, publication v2part.Digest, key string, digest v2part.Digest,
 	size, limit int64, frames int, consume func(io.Reader, *s3CacheFile) ([]s3FrameRecordData, error),
 ) (err error) {
 	var cacheKey v2part.Digest
-	if s.cache != nil {
+	if cache != nil {
 		cacheKey = s3CacheDigest(s, publication, key, digest, 0, 0)
-		f, err := s.cache.open(cacheKey)
+		f, err := cache.open(cacheKey)
 		if err != nil {
 			return fmt.Errorf("open cached S3 object %q: %w", key, err)
 		}
@@ -492,12 +492,12 @@ func (s *s3ReadSource) readStartupObject(ctx context.Context, publication v2part
 		return err
 	}
 	var w *s3CacheWrite
-	if s.cache != nil {
+	if cache != nil {
 		known := size
 		if known == 0 && body.length != nil && *body.length <= limit {
 			known = *body.length
 		}
-		w, err = s.cache.startWrite(cacheKey, known, frames)
+		w, err = cache.startWrite(cacheKey, known, frames)
 		if err != nil {
 			return closeS3Body(body, fmt.Errorf("stage S3 object %q: %w", key, err))
 		}

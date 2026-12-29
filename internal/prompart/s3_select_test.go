@@ -24,7 +24,7 @@ type sealTestHTTP func(*http.Request) (*http.Response, error)
 
 func (f sealTestHTTP) Do(req *http.Request) (*http.Response, error) { return f(req) }
 
-func sealLookaheadFixture(t *testing.T, seals uint64, hook func(*http.Request, func() (*http.Response, error)) (*http.Response, error)) *Reader {
+func publishTestSeals(t *testing.T, seals uint64) S3ReadConfig {
 	t.Helper()
 	var store publicationS3
 	cfg := store.endpoint(t)
@@ -65,6 +65,12 @@ func sealLookaheadFixture(t *testing.T, seals uint64, hook func(*http.Request, f
 			t.Fatal(err)
 		}
 	}
+	return cfg
+}
+
+func sealLookaheadFixture(t *testing.T, seals uint64, hook func(*http.Request, func() (*http.Response, error)) (*http.Response, error)) *Reader {
+	t.Helper()
+	cfg := publishTestSeals(t, seals)
 	client := cfg.Client.HTTPClient
 	cfg.Client.HTTPClient = sealTestHTTP(func(req *http.Request) (*http.Response, error) {
 		if req.Header.Get("Range") != "" {

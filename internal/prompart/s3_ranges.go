@@ -58,6 +58,7 @@ type s3FrameResult struct {
 
 type s3FrameObject struct {
 	source      *s3ReadSource
+	cache       *s3Cache
 	key         string
 	size        int64
 	publication v2part.Digest
@@ -68,7 +69,7 @@ type s3FrameObject struct {
 
 func (p *s3PartData) frameObject(offsets []int64) s3FrameObject {
 	return s3FrameObject{
-		source: p.source, key: p.key, size: p.size, publication: p.publication, cacheKey: p.cacheKey,
+		source: p.source, cache: p.cache, key: p.key, size: p.size, publication: p.publication, cacheKey: p.cacheKey,
 		frame: func(id uint64) s3FrameRange {
 			end := p.size
 			if id+1 < uint64(len(offsets)) {
@@ -145,7 +146,7 @@ func (o s3FrameObject) rangeCacheKey(f s3FrameRange) v2part.Digest {
 }
 
 func (o s3FrameObject) readCached(ctx context.Context, ids []uint64, results []s3FrameResult) {
-	c := o.source.cache
+	c := o.cache
 	if c == nil {
 		return
 	}
@@ -184,7 +185,7 @@ func (o s3FrameObject) readCached(ctx context.Context, ids []uint64, results []s
 }
 
 func (o s3FrameObject) readCachedRange(f s3FrameRange) ([]byte, error) {
-	entry, err := o.source.cache.open(o.rangeCacheKey(f))
+	entry, err := o.cache.open(o.rangeCacheKey(f))
 	if err != nil || entry == nil {
 		return nil, err
 	}
@@ -206,7 +207,7 @@ func (f s3FrameRange) readCached(entry *s3CacheFile, offset int64) []byte {
 func (o s3FrameObject) readRange(ctx context.Context, budget s3QueryBudget, ids []uint64, request []int, results []s3FrameResult) error {
 	firstID, lastID := ids[request[0]], ids[request[len(request)-1]]
 	start, end := o.frame(firstID).offset, o.frame(lastID).end
-	c := o.source.cache
+	c := o.cache
 	grouped := c != nil && o.rangeDigest != (v2part.Digest{})
 	var key v2part.Digest
 	var raw []byte
