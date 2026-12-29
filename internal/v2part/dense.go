@@ -29,7 +29,8 @@ var denseMagic = []byte{'G', 'C', 'D', 1}
 // run stores slots only: every timestamp is ts0 + (slot - slot0) * step, so the
 // header carries ts0 and step instead of a timestamp column. Ring wrap,
 // unaligned and single-slot runs keep the delta-of-delta timestamp column.
-// Older merged runs use denseModeOrderDoD; new merges use denseModeOrderLinear.
+// Old merges used denseModeOrderDoD. Current merges choose between XOR and
+// denseModeOrderLinear.
 // denseExtended marks a run with an extension byte right after the mode, the
 // one place later run formats add columns: the mode byte has no free bit.
 // Readers reject an extension byte of zero or with unknown bits.
@@ -166,13 +167,10 @@ func appendSlotsOrder(out []byte, records []sealrollup.Record, table *[]uint64, 
 	} else if step = alignedStep(records); step != 0 {
 		mode |= denseAligned
 	}
-	predict := orders == PredictedOrders && len(records) > 1
 	if orders == SummaryOrders {
 		mode |= denseExtended
 	}
-	if predict {
-		mode |= denseModeOrderLinear
-	}
+	modeOffset := len(out)
 	out = append(out, mode)
 	if kinds {
 		out = append(out, extKinds)
@@ -203,14 +201,12 @@ func appendSlotsOrder(out []byte, records []sealrollup.Record, table *[]uint64, 
 			maximum = max(maximum, r.Order)
 		}
 		out = binary.AppendUvarint(out, maximum)
-	case predict:
-		out = appendPredictedOrders(out, records)
+	case orders == MergedOrders && len(records) > 1:
+		var orderMode byte
+		out, orderMode = appendMergedOrders(out, records)
+		out[modeOffset] |= orderMode
 	default:
-		var prev uint64
-		for _, r := range records {
-			out = binary.AppendUvarint(out, r.Order^prev)
-			prev = r.Order
-		}
+		out = appendXOROrders(out, records)
 	}
 	flags := len(out)
 	out = append(out, make([]byte, (len(records)+7)/8)...)
@@ -234,16 +230,34 @@ func appendSlotsOrder(out []byte, records []sealrollup.Record, table *[]uint64, 
 	return appendValues(out, records, table), nil
 }
 
-func appendPredictedOrders(out []byte, records []sealrollup.Record) []byte {
+func appendXOROrders(out []byte, records []sealrollup.Record) []byte {
+	var prev uint64
+	for _, r := range records {
+		out = binary.AppendUvarint(out, r.Order^prev)
+		prev = r.Order
+	}
+	return out
+}
+
+func appendMergedOrders(out []byte, records []sealrollup.Record) ([]byte, byte) {
 	first := records[0].Order
 	step := int64(records[len(records)-1].Order-first) / int64(len(records)-1)
-	out = binary.AppendUvarint(out, first)
-	out = binary.AppendVarint(out, step)
 	var union uint64
+	prev, xorBytes := first, 0
 	for i, r := range records[1:] {
 		union |= zigzag(int64(r.Order - first - uint64(step)*uint64(i+1)))
+		xorBytes += uvarintLen(r.Order ^ prev)
+		prev = r.Order
 	}
 	width := (bits.Len64(union) + 7) / 8
+	// Both forms start with first. The predictor then pays for its step and
+	// width, and one residual of that width for every later point. Repeated
+	// orders within a batch can make XOR substantially smaller.
+	if xorBytes < uvarintLen(zigzag(step))+1+width*(len(records)-1) {
+		return appendXOROrders(out, records), 0
+	}
+	out = binary.AppendUvarint(out, first)
+	out = binary.AppendVarint(out, step)
 	out = append(out, byte(width))
 	for plane := 0; plane < width; plane++ {
 		for i, r := range records[1:] {
@@ -251,7 +265,7 @@ func appendPredictedOrders(out []byte, records []sealrollup.Record) []byte {
 			out = append(out, byte(v>>uint(plane*8)))
 		}
 	}
-	return out
+	return out, denseModeOrderLinear
 }
 
 // Value column codecs. A run's tag byte (mode bit denseTagged) names one codec
@@ -717,17 +731,12 @@ type DenseWriter struct {
 	legacyKinds bool
 }
 
-// PredictOrders replaces the seal order codec with endpoint-predicted byte planes,
-// including copied runs. Decoding is exact. Call before
-// the first Set.
-func (w *DenseWriter) PredictOrders() { w.orders = PredictedOrders }
-
 // OrderEncoding selects the exact seal, exact merge, or certified summary codec.
 type OrderEncoding uint8
 
 const (
 	ExactOrders OrderEncoding = iota
-	PredictedOrders
+	MergedOrders
 	SummaryOrders
 )
 
@@ -934,8 +943,8 @@ func (w *DenseWriter) SetSlotsEncoded(key, value []byte) error {
 		}
 	}
 	if err == nil {
-		// A re-encode for predicted orders keeps every version and kind.
-		if legacy || w.orders == SummaryOrders || w.orders == PredictedOrders && value[4]&denseModeOrderLinear == 0 && len(w.records) > 1 {
+		// The merge's exact order re-encode keeps every version and kind.
+		if legacy || w.orders == SummaryOrders || w.orders == MergedOrders && value[4]&denseModeOrderLinear == 0 && len(w.records) > 1 {
 			value, err = appendSlotsOrder(w.encoded[:0], w.records, &w.distinct, w.orders)
 			w.encoded = value
 		}

@@ -47,7 +47,7 @@ func BenchmarkOrderSummaryDecodeRender(b *testing.B) {
 		for _, codec := range []struct {
 			name string
 			mode v2part.OrderEncoding
-		}{{"exact", v2part.ExactOrders}, {"predicted", v2part.PredictedOrders}, {"summary", v2part.SummaryOrders}} {
+		}{{"exact", v2part.ExactOrders}, {"merged", v2part.MergedOrders}, {"summary", v2part.SummaryOrders}} {
 			records := make([]sealrollup.Record, n)
 			for i := range records {
 				stamp := base + int64(i) + 1

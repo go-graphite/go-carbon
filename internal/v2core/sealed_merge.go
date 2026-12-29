@@ -588,7 +588,6 @@ func mergeParts(ctx context.Context, dir, path string, inputs []v2part.Descripto
 			return v2part.Descriptor{}, err
 		}
 	}
-	writer.PredictOrders()
 	limit, err := mergeMaxBytes()
 	if err != nil {
 		return v2part.Descriptor{}, err
@@ -753,7 +752,7 @@ func mergeParts(ctx context.Context, dir, path string, inputs []v2part.Descripto
 		for i, r := range versioned {
 			summary = summary && r.Kind == sealrollup.KindRaw && r.Upto == 0 && (i == 0 || mergeSlotLess(versioned[i-1], r))
 		}
-		orders := v2part.PredictedOrders
+		orders := v2part.MergedOrders
 		if summary {
 			orders = v2part.SummaryOrders
 		}
