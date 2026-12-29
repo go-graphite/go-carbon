@@ -5,13 +5,18 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"runtime/metrics"
+	"runtime/pprof"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2core"
+	"github.com/go-graphite/go-carbon/internal/v2index"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
@@ -33,13 +38,19 @@ func TestDiscoverRestartTiming(t *testing.T) {
 	built := statErr == nil
 	cfg := testConfig()
 	cfg.Shards, cfg.Owners = owners, owners
+	// V2_DISCOVER_IDKEYS=1 times the daemon default: ID-keyed parts, whose
+	// owners hydrate their rollups on first demand (here: discovery).
+	idKeys := os.Getenv("V2_DISCOVER_IDKEYS") == "1"
+	if idKeys {
+		defer v2part.IDKeys.Store(v2part.IDKeys.Swap(true))
+	}
 	open := func() (*Reader, *v2core.Engine) {
 		r, err := New(owners, 256<<20, 16<<20)
 		if err != nil {
 			t.Fatal(err)
 		}
 		r.Identities = &v2core.PolicyCatalog{}
-		e, err := v2core.Open(dir, cfg, v2core.Hooks{Identities: r.Identities, PublishBatchesWithInventory: r.PublishWithInventory})
+		e, err := v2core.Open(dir, cfg, v2core.Hooks{Identities: r.Identities, PublishBatchesWithInventory: r.PublishWithInventory, IDKeys: idKeys})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -89,6 +100,68 @@ func TestDiscoverRestartTiming(t *testing.T) {
 			t.Error(err)
 		}
 	}()
+	// V2_DISCOVER_PUBLISH=1 times the daemon's first dictionary publication
+	// phase by phase, with owner hydration running beside it as in carbon.
+	if os.Getenv("V2_DISCOVER_PUBLISH") == "1" {
+		if pct, err := strconv.Atoi(os.Getenv("V2_DISCOVER_GOGC")); err == nil {
+			defer debug.SetGCPercent(debug.SetGCPercent(pct))
+		}
+		if path := os.Getenv("V2_DISCOVER_CPUPROF"); path != "" {
+			f, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := pprof.StartCPUProfile(f); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { pprof.StopCPUProfile(); f.Close() }()
+		}
+		t0 := time.Now()
+		hydrated := make(chan time.Duration, 1)
+		if os.Getenv("V2_DISCOVER_HYDRATE") != "0" {
+			go func() { _ = r.AwaitHydration(context.Background()); hydrated <- time.Since(t0) }()
+		} else {
+			hydrated <- 0
+		}
+		live, _ := e.DiscoveryDictionary().Names(runtime.GOMAXPROCS(0), nil)
+		t1 := time.Now()
+		merged := MergeNames(live...)
+		t2 := time.Now()
+		var c v2index.Catalog
+		if err := c.Publish(1, merged); err != nil {
+			t.Fatal(err)
+		}
+		t3 := time.Now()
+		hyd := <-hydrated
+		c.Close()
+		ref := slices.Concat(live...)
+		slices.Sort(ref)
+		if ref = slices.Compact(ref); !slices.Equal(ref, merged) {
+			t.Fatalf("merged names differ from a sort: %d vs %d", len(merged), len(ref))
+		}
+		h := sha256.New()
+		for _, name := range merged {
+			fmt.Fprintln(h, name)
+		}
+		t.Logf("PUBLISH digest=%x", h.Sum(nil)[:6])
+		t.Logf("PUBLISH names=%d scopes=%d names=%s merge=%s publish=%s total=%s hydration=%s", len(merged), len(live), t1.Sub(t0).Round(time.Millisecond), t2.Sub(t1).Round(time.Millisecond), t3.Sub(t2).Round(time.Millisecond), t3.Sub(t0).Round(time.Millisecond), hyd.Round(time.Millisecond))
+		return
+	}
+	// ID-keyed stores list discovery from the dictionary first (no part
+	// decode, no hydration); it must equal the part-derived names below.
+	var dictNames []string
+	var dictTook time.Duration
+	if d := e.DiscoveryDictionary(); d != nil {
+		start = time.Now()
+		live, deleted := d.Names(runtime.GOMAXPROCS(0), nil)
+		dictNames = MergeNames(live...)
+		dictTook = time.Since(start)
+		if len(deleted) != 0 {
+			t.Fatalf("deleted=%d", len(deleted))
+		}
+	} else if idKeys {
+		t.Fatal("ID-keyed store: dictionary does not cover discovery")
+	}
 	// Allocation and GC CPU of discovery alone, the costs that scale with names.
 	sample := []metrics.Sample{{Name: "/gc/heap/allocs:bytes"}, {Name: "/cpu/classes/gc/total:cpu-seconds"}}
 	metrics.Read(sample)
@@ -101,11 +174,14 @@ func TestDiscoverRestartTiming(t *testing.T) {
 	if err != nil || len(names) != n {
 		t.Fatalf("names=%d err=%v", len(names), err)
 	}
+	if dictNames != nil && !slices.Equal(dictNames, names) {
+		t.Fatalf("dictionary names differ: %d vs %d", len(dictNames), len(names))
+	}
 	h := sha256.New()
 	for _, name := range names {
 		fmt.Fprintf(h, "%s %v\n", name, masks[name])
 	}
-	t.Logf("DISCOVER names=%d seals=%d owners=%d open=%s discover=%s alloc=%dB/name gc_cpu=%.2fs digest=%x", n, seals, owners, opened.Round(time.Millisecond), took.Round(time.Millisecond), allocPerName, gcCPU, h.Sum(nil)[:6])
+	t.Logf("DISCOVER names=%d seals=%d owners=%d open=%s discover=%s dict=%s alloc=%dB/name gc_cpu=%.2fs digest=%x", n, seals, owners, opened.Round(time.Millisecond), took.Round(time.Millisecond), dictTook.Round(time.Millisecond), allocPerName, gcCPU, h.Sum(nil)[:6])
 }
 
 func btoi(b bool) int {

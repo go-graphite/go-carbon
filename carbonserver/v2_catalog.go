@@ -19,6 +19,12 @@ type v2CatalogBinding struct {
 }
 type v2CatalogImage struct{ snapshot *v2index.Snapshot }
 
+// v2PrefixSource is a Source that, before its first publication, lists the
+// names with a prefix that publication will hold (false once published).
+type v2PrefixSource interface {
+	PrefixNames(prefix string) ([]string, bool)
+}
+
 // SetV2Catalog attaches the published name projection. Requests only pin a
 // snapshot; the optional fence validates selected owners before returning names.
 // Neither attaching nor querying constructs another whole-name index.
@@ -73,9 +79,24 @@ func (l *CarbonserverListener) expandV2CatalogContext(ctx context.Context, bindi
 		return &ExpandedGlobResponse{Name: query, Err: err}
 	}
 	paths := make(map[string]struct{})
+	early, _ := binding.source.(v2PrefixSource)
 	for _, glob := range globs {
+		snapshot := image.snapshot
+		if snapshot.Revision() == 0 && early != nil {
+			// Not published yet: seek the glob's literal prefix in the source
+			// and match over those names only, with the same matcher.
+			if names, ok := early.PrefixNames(v2index.GlobPrefix(glob)); ok {
+				var prefixed v2index.Catalog
+				if err = prefixed.Publish(1, names); err != nil {
+					return &ExpandedGlobResponse{Name: query, Err: err}
+				}
+				snapshot = prefixed.Snapshot()
+			} else {
+				snapshot = binding.source.Snapshot() // published meanwhile
+			}
+		}
 		if !l.trieIndex {
-			err = image.snapshot.MatchPaths(ctx, glob, func(path string) error { paths[path] = struct{}{}; return nil })
+			err = snapshot.MatchPaths(ctx, glob, func(path string) error { paths[path] = struct{}{}; return nil })
 		} else {
 			parts := strings.Split(glob, "/")
 			matchers := make([]*gmatcher, len(parts))
@@ -85,7 +106,7 @@ func (l *CarbonserverListener) expandV2CatalogContext(ctx context.Context, bindi
 					return &ExpandedGlobResponse{Name: query, Err: err}
 				}
 			}
-			err = image.snapshot.VisitPaths(ctx, glob, func(path string) error {
+			err = snapshot.VisitPaths(ctx, glob, func(path string) error {
 				candidate := strings.TrimSuffix(strings.TrimPrefix(path, "/"), ".wsp")
 				components := strings.Split(candidate, "/")
 				if len(components) != len(matchers) {

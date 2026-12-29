@@ -109,7 +109,6 @@ func NewCollector(app *App) *Collector {
 		c.stats = append(c.stats, moduleCallback("v2.move", v2MoveStats{app.v2.moves}))
 	}
 	if app.v2 != nil {
-		c.stats = append(c.stats, moduleCallback("v2.catalog", &app.v2.catalog))
 		c.stats = append(c.stats, moduleCallback("v2.intake", app.v2.metrics))
 	}
 	if app.SocketStats != nil {

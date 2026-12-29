@@ -23,12 +23,7 @@ func (s *Snapshot) MatchPaths(ctx context.Context, glob string, yield func(strin
 // VisitPaths enumerates possible virtual paths for a glob without imposing a
 // matcher dialect. Carbonserver reuses its configured classic matcher.
 func (s *Snapshot) VisitPaths(ctx context.Context, glob string, yield func(string) error) error {
-	literal := glob
-	if i := strings.IndexAny(literal, "*?[\\"); i >= 0 {
-		literal = literal[:i]
-	}
-	literal = strings.TrimSuffix(literal, ".wsp")
-	prefix := strings.ReplaceAll(literal, "/", ".")
+	prefix := GlobPrefix(glob)
 	depth := strings.Count(glob, "/") + 1
 	c := s.seek(prefix)
 	var path strings.Builder
@@ -79,4 +74,15 @@ func (s *Snapshot) VisitPaths(ctx context.Context, glob string, yield func(strin
 		}
 	}
 	return ctx.Err()
+}
+
+// GlobPrefix is the name prefix every name a path glob can match starts with:
+// its literal part, as a dotted name.
+func GlobPrefix(glob string) string {
+	literal := glob
+	if i := strings.IndexAny(literal, "*?[\\"); i >= 0 {
+		literal = literal[:i]
+	}
+	literal = strings.TrimSuffix(literal, ".wsp")
+	return strings.ReplaceAll(literal, "/", ".")
 }
