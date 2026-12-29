@@ -22,14 +22,18 @@ import (
 // pacing: a synchronous barrier replaces each 10-second wall-clock seal.
 // Use -benchtime=1x. V2_PROD_SHAPE_PROFILE names an optional output directory.
 func BenchmarkProdShapeWrite(b *testing.B) {
+	b.Run("prod", func(b *testing.B) { benchmarkProdShapeWrite(b, 1_616_000) })
+	b.Run("dense", func(b *testing.B) { benchmarkProdShapeWrite(b, 30_000_000) })
+}
+
+func benchmarkProdShapeWrite(b *testing.B, pointsPerMinute int) {
 	const (
-		nameCount       = 1_000_000
-		pointsPerMinute = 1_616_000
-		sealsPerMinute  = 6
-		warmSeals       = 6
-		measuredSeals   = 36
-		owners          = 8
-		packetSize      = 512
+		nameCount      = 1_000_000
+		sealsPerMinute = 6
+		warmSeals      = 6
+		measuredSeals  = 36
+		owners         = 8
+		packetSize     = 512
 	)
 	names := make([]string, nameCount)
 	for i := range names {
@@ -50,10 +54,27 @@ func BenchmarkProdShapeWrite(b *testing.B) {
 		b.Fatal(err)
 	}
 	r.Identities = &v2core.PolicyCatalog{}
-	s, err := Open(b.TempDir(), Config{
+	root := b.TempDir()
+	l0Root := os.Getenv("V2_PROD_SHAPE_L0_TMPDIR")
+	var l0Dir string
+	if l0Root != "" {
+		scratch, err := os.MkdirTemp(l0Root, "l0-")
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() {
+			if err := os.RemoveAll(scratch); err != nil {
+				b.Error(err)
+			}
+		})
+		l0Dir = filepath.Join(scratch, "runs")
+	}
+	ledger := newProdShapeLedger()
+	s, err := Open(root, Config{
 		Layer: 3, Producers: 1, Shards: owners, MaxPendingRows: 4096,
 		GroupInterval: time.Hour, SealInterval: time.Hour, SealMaxRows: 2 << 20,
-		Hooks: v2core.Hooks{Identities: r.Identities, IDKeys: true, PublishPending: r.PublishPending},
+		L0Dir: l0Dir,
+		Hooks: v2core.Hooks{Identities: r.Identities, IDKeys: true, PublishPending: r.PublishPending, PartWritten: ledger.partWritten},
 	})
 	if err != nil {
 		r.Close()
@@ -71,19 +92,20 @@ func BenchmarkProdShapeWrite(b *testing.B) {
 	}}
 	batchNames := make([]string, packetSize)
 	batchPoints := make([]points.Point, packetSize)
-	startClock := time.Now().Truncate(time.Hour).Unix()
+	startClock := time.Now().Truncate(24 * time.Hour).Add(6 * time.Hour).Unix()
 	seal := func(tick int) {
 		clock := startClock + int64(tick)*10
 		end := (tick + 1) * pointsPerMinute / sealsPerMinute
 		for off := tick * pointsPerMinute / sealsPerMinute; off < end; off += packetSize {
 			n := min(packetSize, end-off)
 			for j := range n {
-				// Repeat one permutation roughly every 37 seconds. Each seal
-				// therefore has one point per active name and scopes overlap.
+				// The sparse shape repeats the permutation every 37 seconds.
+				// Dense seals make five passes, two event seconds apart.
 				i := off + j
 				name := int(int64(i%nameCount) * 707129 % nameCount)
 				batchNames[j] = names[name]
-				batchPoints[j] = points.Point{Timestamp: clock, Value: float64((name+13*tick)%997) / 4}
+				pass := (i - tick*pointsPerMinute/sealsPerMinute) / nameCount
+				batchPoints[j] = points.Point{Timestamp: clock + int64(2*pass), Value: float64((name+13*tick+17*pass)%997) / 4}
 			}
 			if err := o.Append(batchNames[:n], nil, batchPoints[:n], nil, clock); err != nil {
 				b.Fatal(err)
@@ -115,6 +137,9 @@ func BenchmarkProdShapeWrite(b *testing.B) {
 	}
 	b.ReportAllocs()
 	before := s.Core.Observe()
+	beforeParts := ledger.snapshot(b)
+	beforeFiles := prodShapeMetadataFiles(b, root)
+	beforeIO := prodShapeIO(b)
 	var m0, m1 runtime.MemStats
 	runtime.ReadMemStats(&m0)
 	cpuStart := prodShapeCPU(b)
@@ -128,15 +153,16 @@ func BenchmarkProdShapeWrite(b *testing.B) {
 	deadline := time.Now().Add(time.Minute)
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
-	var merges, mergeBytes uint64
+	var merges, mergeBytes, liveParts uint64
 	for {
-		merges, mergeBytes = 0, 0
+		merges, mergeBytes, liveParts = 0, 0, 0
 		for _, stat := range s.Core.PartGCStats() {
 			if stat.Error != "" {
 				b.Fatal(stat.Error)
 			}
 			merges += stat.MergeRuns
 			mergeBytes += stat.MergeReadBytes
+			liveParts += stat.LiveParts
 		}
 		if merges >= 2*owners {
 			break
@@ -148,6 +174,7 @@ func BenchmarkProdShapeWrite(b *testing.B) {
 	}
 	b.StopTimer()
 	cpu := prodShapeCPU(b) - cpuStart
+	afterIO := prodShapeIO(b)
 	runtime.ReadMemStats(&m1)
 	if profileDir != "" {
 		pprof.StopCPUProfile()
@@ -165,6 +192,9 @@ func BenchmarkProdShapeWrite(b *testing.B) {
 	b.ReportMetric(float64(after.DurableSeals-before.DurableSeals)/float64(b.N), "seals/op")
 	b.ReportMetric(float64(merges)/float64(b.N), "merges/op")
 	b.ReportMetric(float64(mergeBytes)/float64(n), "merge-read-B/point")
+	b.ReportMetric(float64(liveParts), "live-parts")
+	b.ReportMetric(float64(after.SealNames-before.SealNames)/float64(n), "seal-names/point")
+	ledger.report(b, n, beforeParts, beforeFiles, prodShapeMetadataFiles(b, root), before, after, beforeIO, afterIO)
 }
 
 func prodShapeCPU(b *testing.B) float64 {

@@ -975,6 +975,9 @@ func (o *coreOwner) mergeSealedParts(stop <-chan struct{}, full bool) (bool, err
 	if err != nil {
 		return false, err
 	}
+	if o.partWritten != nil {
+		o.partWritten(path, d, inputs)
+	}
 	if o.stage != nil {
 		o.stage("merge-written")
 	}

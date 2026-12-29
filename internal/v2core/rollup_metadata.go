@@ -68,7 +68,11 @@ func (h *PolicyIdentity) appendMetadata(dst []byte, m RollupMetadata) []byte {
 // Version 3 layout; readers rebuild the definition bit-exactly from the key's
 // name and group and the part policy table entry named by Frontier.Policy.
 // Binaries that predate it fail on such rows instead of misreading them.
-const rollupMetadataSlim = 4
+const (
+	rollupMetadataSlim = 4
+	// Compact envelopes use varints for scalars and retain the policy digest.
+	rollupMetadataCompact = 7
+)
 
 // appendRollupMetadataSlim writes m without its definition. Decoding returns
 // exactly what AppendRollupMetadata(m) decodes to, including the definition.
@@ -76,6 +80,17 @@ func appendRollupMetadataSlim(dst []byte, m RollupMetadata) []byte {
 	flags := byte(0)
 	if m.Expired {
 		flags = 1
+	}
+	if IsPackedID(m.ID) {
+		dst = append(dst, 'R', 'U', 'M', rollupMetadataCompact, m.Version, flags)
+		dst = append(dst, m.Frontier.Policy[:]...)
+		dst = binary.AppendUvarint(dst, m.ID&^packedIDBit)
+		dst = binary.AppendUvarint(dst, m.Frontier.Order)
+		dst = binary.AppendVarint(dst, m.Frontier.MaxTime)
+		dst = binary.AppendVarint(dst, m.LastUpdate-m.Frontier.MaxTime*1e9)
+		dst = binary.AppendUvarint(dst, m.Revision)
+		dst = binary.AppendUvarint(dst, m.ResetOrder)
+		return binary.AppendUvarint(dst, m.BaselineOrder)
 	}
 	encoding := byte(rollupMetadataSlim)
 	if m.Version >= 4 {
@@ -119,6 +134,10 @@ func decodeRollupMetadataView(name partsformat.ID, group partsformat.Group, data
 // decodeRollupMetadataHeader decodes every field except a slim row's
 // definition: slim rows return a nil Policy and slim true.
 func decodeRollupMetadataHeader(data []byte) (m RollupMetadata, slim bool, err error) {
+	if len(data) >= 4 && bytes.Equal(data[:3], rollupMetadataMagic[:3]) && data[3] == rollupMetadataCompact {
+		m, err = decodeRollupMetadataCompact(data)
+		return m, true, err
+	}
 	if len(data) < 4 || !bytes.Equal(data[:3], rollupMetadataMagic[:3]) || (data[3] < 1 || data[3] > 6) {
 		// A separate variable keeps m off the heap on the binary path.
 		var j RollupMetadata
@@ -157,6 +176,39 @@ func decodeRollupMetadataHeader(data []byte) (m RollupMetadata, slim bool, err e
 		m.Policy = data[header:]
 	}
 	return m, slim, nil
+}
+
+var errCompactRollupMetadata = errors.New("invalid compact rollup metadata")
+
+// A compact envelope is a version, expiry flag, policy digest and seven
+// varints. LastUpdate is relative to MaxTime in nanoseconds. Both sides use
+// the same modular int64 arithmetic, including for overflowing differences.
+func decodeRollupMetadataCompact(data []byte) (RollupMetadata, error) {
+	const prefix = 6 + 32
+	if len(data) < prefix || data[5] > 1 {
+		return RollupMetadata{}, errCompactRollupMetadata
+	}
+	m := RollupMetadata{Version: data[4], Expired: data[5] == 1}
+	copy(m.Frontier.Policy[:], data[6:prefix])
+	data = data[prefix:]
+	var values [7]uint64
+	for i := range values {
+		v, n := binary.Uvarint(data)
+		if n <= 0 {
+			return RollupMetadata{}, errCompactRollupMetadata
+		}
+		values[i], data = v, data[n:]
+	}
+	if len(data) != 0 || values[0] >= packedIDBit {
+		return RollupMetadata{}, errCompactRollupMetadata
+	}
+	unzigzag := func(x uint64) int64 { return int64(x>>1) ^ -int64(x&1) }
+	m.ID = values[0] | packedIDBit
+	m.Frontier.Order = values[1]
+	m.Frontier.MaxTime = unzigzag(values[2])
+	m.LastUpdate = m.Frontier.MaxTime*1e9 + unzigzag(values[3])
+	m.Revision, m.ResetOrder, m.BaselineOrder = values[4], values[5], values[6]
+	return m, nil
 }
 
 type rollupDefinitionKey struct {

@@ -123,6 +123,11 @@ type coreHooks struct {
 	// seal_total contains rollup_plan and publication; these are not additive quantiles.
 	SealTiming func(phase string, elapsed time.Duration)
 
+	// PartWritten observes a synced seal or merge output before publication.
+	// The path is staging, and inputs is borrowed (nil for a first seal).
+	// Calls can overlap across owners.
+	PartWritten func(path string, part v2part.Descriptor, inputs []v2part.Descriptor)
+
 	// Visible observes original batches after successful reader publication.
 	// Owners may call concurrently; batches are borrowed and can repeat.
 	Visible func(owner int, batches []coreBatch)

@@ -243,11 +243,12 @@ type coreOwner struct {
 	retireNow   func() time.Time
 	maintenance bool
 
-	stage      func(string)
-	visible    func(PendingView)
-	lookup     func(uint64) *ApplicationPolicy
-	rows       *PolicyCatalog // lookup's catalog: owner views translate row IDs by page
-	sealTiming func(string, time.Duration)
+	stage       func(string)
+	visible     func(PendingView)
+	lookup      func(uint64) *ApplicationPolicy
+	rows        *PolicyCatalog // lookup's catalog: owner views translate row IDs by page
+	sealTiming  func(string, time.Duration)
+	partWritten func(string, v2part.Descriptor, []v2part.Descriptor)
 
 	failure                      atomic.Pointer[coreFailure]
 	hook                         func(*pebble.Snapshot, []row) error
@@ -456,7 +457,7 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 					return errors.Join(err, db.Close())
 				}
 			}
-			o := &coreOwner{index: s, partSource: partSource, stage: hooks.Stage, sealTiming: hooks.SealTiming, db: db, dir: dir, cfg: cfg, dead: make(chan struct{}), done: make(chan error, 1), lookup: identities.rowLookup, rows: identities}
+			o := &coreOwner{index: s, partSource: partSource, stage: hooks.Stage, sealTiming: hooks.SealTiming, partWritten: hooks.PartWritten, db: db, dir: dir, cfg: cfg, dead: make(chan struct{}), done: make(chan error, 1), lookup: identities.rowLookup, rows: identities}
 			if hooks.VisiblePending != nil {
 				o.visible = func(v PendingView) { hooks.VisiblePending(s, v) }
 			} else if hooks.Visible != nil {
@@ -1945,6 +1946,9 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 		}
 		// The shared writer closes and syncs its SST exactly once before return.
 		o.syncCalls.Add(1)
+		if o.partWritten != nil {
+			o.partWritten(xp, d, nil)
+		}
 		kv, saved, e := retainSealedPart(o.dir, xp, d)
 		retained = append(retained, saved...)
 		if e != nil {
