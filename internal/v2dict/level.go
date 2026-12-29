@@ -45,7 +45,7 @@ const (
 	legacyLevelMagic    = "v2dictL1"
 	footerSize          = 4*8 + 8
 	blockEntries        = 32
-	defaultBlockEntries = 32
+	defaultBlockEntries = 64
 	filterVersion       = 3 << 16 // cache-line Bloom layout + LZ4; reject experimental Zstd L2
 	valueSize           = 7       // ID u32, policy u16, flags u8, little endian
 	// keyBuf is the stack buffer a lookup builds its key in; only a longer

@@ -180,3 +180,64 @@ func TestCompressedHeaderValidatedOnAccess(t *testing.T) {
 	}()
 	bad.at(0, nil)
 }
+
+func TestCompactMergeBlockSizeAfterReopen(t *testing.T) {
+	const entries = 257
+	const wantBlockEntries = 64
+	dir := t.TempDir()
+	for level := range 2 {
+		seq := uint64(level + 1)
+		_, err := writeLevel(levelPath(dir, seq, seq), seq, seq, func(w *levelWriter) {
+			w.blockN = 32 // existing L2 levels
+			for i := level; i < entries; i += 2 {
+				key := fmt.Appendf(scopeKey(nil, "group", 13), "metric.%04d", i)
+				w.add(key, (Entry{ID: uint32(i)}).put(nil))
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	check := func(want ...int) *Dict {
+		t.Helper()
+		d, err := Open(dir, Options{NoMerge: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = d.Close() })
+		levels := d.snap.Load().levels
+		if len(levels) != len(want) {
+			t.Fatalf("reopened %d levels, want %d", len(levels), len(want))
+		}
+		for i, l := range levels {
+			if !l.compact || l.blockN != want[i] {
+				t.Fatalf("reopened level %d: compact=%t block entries=%d, want compact with %d entries", i, l.compact, l.blockN, want[i])
+			}
+		}
+		var buf []byte
+		for i := range entries {
+			name := fmt.Appendf(nil, "metric.%04d", i)
+			entry := Entry{ID: uint32(i)}
+			if got, ok := d.Lookup("group", 13, name); !ok || got != entry {
+				t.Fatalf("forward lookup %q returned %+v, %t", name, got, ok)
+			}
+			var got Entry
+			var ok bool
+			buf, got, ok = d.LookupID("group", 13, entry.ID, buf[:0])
+			if !ok || got != entry || !bytes.Equal(buf, name) {
+				t.Fatalf("reverse lookup %d returned %q, %+v, %t", i, buf, got, ok)
+			}
+		}
+		return d
+	}
+
+	d := check(32, 32)
+	if err := d.MergeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check(wantBlockEntries)
+}
