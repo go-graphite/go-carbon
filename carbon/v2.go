@@ -617,11 +617,17 @@ func (v *v2Runtime) stopIntake() {
 		}
 	}
 }
-func (v *v2Runtime) close() {
+
+// closeV2 runs after the input and read listeners have stopped.
+func (app *App) closeV2() error {
+	v := app.v2
+	if v == nil {
+		return nil
+	}
+	app.v2 = nil
 	if v.cancel != nil {
 		v.cancel()
 	}
-	v.stopIntake()
 	if v.metrics.unregister != nil {
 		v.metrics.unregister()
 	}
@@ -630,10 +636,9 @@ func (v *v2Runtime) close() {
 	v.catalog.Close()
 	v.reader.Close()
 	if v.store != nil {
-		if err := v.store.Close(); err != nil {
-			zapwriter.Logger("v2").Error("v2 store shutdown failed", zap.Error(err))
-		}
+		return v.store.Close()
 	}
+	return nil
 }
 
 // v2PublishedCatalog exposes only the latest immutable publication to HTTP

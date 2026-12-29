@@ -300,6 +300,9 @@ func main() {
 	stopSignals := make(chan os.Signal, 1)
 	reloadSignals := make(chan os.Signal, 1)
 	signal.Notify(stopSignals, syscall.SIGUSR2)
+	if cfg.V2.Enabled {
+		signal.Notify(stopSignals, syscall.SIGTERM)
+	}
 	signal.Notify(reloadSignals, syscall.SIGHUP)
 	defer signal.Stop(stopSignals)
 	defer signal.Stop(reloadSignals)
@@ -339,7 +342,12 @@ func main() {
 	go func() {
 		for {
 			<-stopSignals
-			if err := app.DumpStop(); err == nil && release != nil && cfg.Dump.Enabled && !released {
+			err := app.DumpStop()
+			if err != nil && cfg.V2.Enabled {
+				mainLogger.Error("v2 shutdown failed", zap.Error(err))
+				os.Exit(1)
+			}
+			if err == nil && release != nil && cfg.Dump.Enabled && !released {
 				app.ReleaseForHandoff()
 				releaseToSupervisor()
 			}

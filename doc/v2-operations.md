@@ -246,3 +246,11 @@ The shorter publication cadence reduces visibility delay independently of the
 seal interval, at the cost of more frequent L0 publications. Measure CPU, device
 writes and restart time when qualifying that cadence.
 Changing this threshold does not change the on-disk format.
+
+A graceful v2 stop (SIGTERM or the bundled systemd unit's SIGUSR2) drains
+accepted TCP points and seals the remaining rows before exit. Wait for a
+successful exit before a planned reboot. If the process is killed, restart
+can replay published L0 files while they still exist. A power loss or a
+reboot after an unclean stop can discard everything since the last durable
+seal when L0 is on tmpfs. Dual-write modes also have classic input-log
+recovery on the classic read path.

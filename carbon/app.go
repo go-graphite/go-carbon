@@ -715,9 +715,8 @@ func (app *App) stopAll() {
 		_ = app.Cache.SetWriteoutBatching(0, 0)
 	}
 	<-app.stopListeners()
-	if app.v2 != nil {
-		app.v2.close()
-		app.v2 = nil
+	if err := app.closeV2(); err != nil {
+		zapwriter.Logger("v2").Error("v2 store shutdown failed", zap.Error(err))
 	}
 	if app.startupInput != nil {
 		if err := app.startupInput.close(); err != nil {
