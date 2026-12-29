@@ -805,7 +805,29 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 func (p *PrometheusStore) finishPromJournal(group *promJournalCommit, rejected []error) error {
 	if len(group.payloads) != 0 {
 		first := p.sequence + 1
-		if err := p.writePromJournal(first, group.payloads); err != nil {
+		type preparedHead struct {
+			view  prompart.FloatHead
+			count int
+			err   error
+		}
+		var preparing chan preparedHead
+		if p.pipelineJournal && len(group.payloads) > 1 && len(group.batches) != 0 {
+			// Build the immutable head while the journal is being written.
+			// Only this owner can publish it, after receiving the receipt.
+			preparing = make(chan preparedHead)
+			go func() {
+				view, count, err := p.preparePrometheusHead(group.batches)
+				preparing <- preparedHead{view, count, err}
+			}()
+		}
+		err := p.writePromJournal(first, group.payloads)
+		var head preparedHead
+		if preparing != nil {
+			// Join even after a failed PUT. Reconciliation owns the same
+			// batch and must never overlap a worker from the failed attempt.
+			head = <-preparing
+		}
+		if err != nil {
 			err = fmt.Errorf("commit Prometheus request group: %w", err)
 			if !errors.Is(err, errPromJournalRetry) {
 				// A failed local sync can have an uncertain outcome. Stop
@@ -818,7 +840,11 @@ func (p *PrometheusStore) finishPromJournal(group *promJournalCommit, rejected [
 		p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: group.hasAux})
 		p.delta.auxiliary = append(p.delta.auxiliary, group.auxiliary...)
 		p.bytes += len(group.auxiliary)
-		p.err = p.publishHead(group.batches)
+		if preparing == nil {
+			p.err = p.publishHead(group.batches)
+		} else if p.err = head.err; p.err == nil {
+			p.appendPrometheusHead(group.batches, head.view, head.count)
+		}
 		if p.err != nil {
 			return p.err
 		}
@@ -865,6 +891,11 @@ func (p *PrometheusStore) publishHead(batches map[string][]prom.WriteSeries) err
 	if err != nil {
 		return err
 	}
+	p.appendPrometheusHead(batches, view, count)
+	return nil
+}
+
+func (p *PrometheusStore) appendPrometheusHead(batches map[string][]prom.WriteSeries, view prompart.FloatHead, count int) {
 	p.reader.AppendFloatHead(view)
 	p.pendingBlocks += count
 	if p.pending == nil {
@@ -883,7 +914,6 @@ func (p *PrometheusStore) publishHead(batches map[string][]prom.WriteSeries) err
 		}
 		p.pending[tenant] = append(p.pending[tenant], batch...)
 	}
-	return nil
 }
 
 func (p *PrometheusStore) startSeal() {
