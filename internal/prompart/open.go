@@ -14,12 +14,16 @@ import (
 
 const maxPartOpenWorkers = 4
 
-// Open and verify all parts before publishing a reader. Workers claim an item
-// at a time so cancellation stops admission without abandoning a live open.
 func openLocalParts(ctx context.Context, count int, open func(context.Context, int) error) error {
+	return openParts(ctx, count, min(maxPartOpenWorkers, runtime.GOMAXPROCS(0)), open)
+}
+
+// Workers claim one item at a time and join before the caller can publish or
+// release the results.
+func openParts(ctx context.Context, count, workers int, open func(context.Context, int) error) error {
 	group, workCtx := errgroup.WithContext(ctx)
 	var next atomic.Int64
-	for range min(count, maxPartOpenWorkers, runtime.GOMAXPROCS(0)) {
+	for range min(count, workers) {
 		group.Go(func() error {
 			for workCtx.Err() == nil {
 				i := next.Add(1) - 1

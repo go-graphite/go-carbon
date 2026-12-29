@@ -478,6 +478,10 @@ func (r *Reader) unlockInventory() {
 // Close waits for selects that pinned the snapshot, then releases the data
 // files and mappings. Future selects fail with os.ErrClosed.
 func (r *Reader) Close() error {
+	return r.close(false)
+}
+
+func (r *Reader) close(discardS3Startup bool) error {
 	if r.stopPublicationRefresh != nil {
 		r.stopPublicationRefresh()
 	}
@@ -496,7 +500,7 @@ func (r *Reader) Close() error {
 	r.indexCache.close()
 	r.indexCache = localIndexCache{}
 	if r.s3Cache != nil {
-		err = errors.Join(err, r.s3Cache.close())
+		err = errors.Join(err, r.s3Cache.close(discardS3Startup))
 		r.s3Cache = nil
 	}
 	return err

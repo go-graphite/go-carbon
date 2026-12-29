@@ -144,7 +144,7 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 	r := newReader(options)
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, r.Close())
+			err = errors.Join(err, r.close(true))
 		}
 	}()
 	s, err := newS3ReadSource(cfg, r, options)
@@ -182,7 +182,12 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 	if cfg.BlockUploadsPrefix != "" {
 		discovery := &s3PublicationDiscovery{source: s, prefix: cfg.BlockUploadsPrefix, timeout: s3StartupTimeout(cfg),
 			loaded: make(map[string]struct{})}
-		if err := discovery.refresh(ctx, r); err != nil {
+		// All seal opens share the source's existing GET slots. Block
+		// uploads and periodic refresh retain their serial admission.
+		if err := discovery.refresh(ctx, r, cap(s.slots)); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		r.startPublicationRefresh(discovery, cfg.RefreshInterval)
