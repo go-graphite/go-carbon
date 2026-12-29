@@ -44,7 +44,7 @@ func writeSourceBlockID(t *testing.T, id ulid.ULID, bounds blockBounds, series [
 	return writeSourceBlockIn(t, t.TempDir(), id, bounds, series, badRef)
 }
 
-func writeSourceBlockIn(t *testing.T, root string, id ulid.ULID, bounds blockBounds, series []testSeries, badRef *chunks.ChunkRef, chunkOptions ...chunks.WriterOption) string {
+func writeSourceBlockIn(t *testing.T, root string, id ulid.ULID, bounds blockBounds, series []testSeries, badRef *chunks.ChunkRef, shared ...chunks.Meta) string {
 	t.Helper()
 	dir := filepath.Join(root, id.String())
 	if err := os.Mkdir(dir, 0700); err != nil {
@@ -55,8 +55,7 @@ func writeSourceBlockIn(t *testing.T, root string, id ulid.ULID, bounds blockBou
 	})
 
 	// Small segments exercise cross-segment reads in the ordinary fixtures.
-	options := append([]chunks.WriterOption{chunks.WithSegmentSize(4096)}, chunkOptions...)
-	cw, err := chunks.NewWriter(filepath.Join(dir, "chunks"), options...)
+	cw, err := chunks.NewWriter(filepath.Join(dir, "chunks"), chunks.WithSegmentSize(4096))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,6 +83,12 @@ func writeSourceBlockIn(t *testing.T, root string, id ulid.ULID, bounds blockBou
 		}
 	}
 
+	if len(shared) != 0 {
+		// Large index fixtures can reference a single encoded sample.
+		if err := cw.WriteChunks(shared...); err != nil {
+			t.Fatal(err)
+		}
+	}
 	builder := labels.NewScratchBuilder(8)
 	for i, s := range series {
 		metas := slices.Clone(s.chunks)
@@ -108,6 +113,12 @@ func writeSourceBlockIn(t *testing.T, root string, id ulid.ULID, bounds blockBou
 		for _, l := range s.labels {
 			// Preserve malformed label order and duplicates in the fixture.
 			builder.Add(l.Name, l.Value)
+		}
+		if len(shared) != 0 {
+			if len(metas) != 0 {
+				t.Fatal("fixture cannot mix shared and per-series chunks")
+			}
+			metas = shared
 		}
 		if err := writer.AddSeries(storage.SeriesRef(i), builder.Labels(), metas...); err != nil {
 			t.Fatal(err)
