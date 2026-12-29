@@ -83,7 +83,7 @@ func pipelineTestResult(t *testing.T, result <-chan promWriteResult) error {
 
 func TestPrometheusJournalPipelineOrderedDrainAndCrashRestore(t *testing.T) {
 	objects, cfg := checkpointStoreTest(t)
-	cfg.JournalS3.GroupWindow = 5 * time.Millisecond
+	cfg.JournalS3.GroupWindow = 25 * time.Millisecond
 	cfg.JournalS3.GroupPipeline = true
 	owner := openJournalTestStore(t, cfg)
 
@@ -110,6 +110,7 @@ func TestPrometheusJournalPipelineOrderedDrainAndCrashRestore(t *testing.T) {
 	first := enqueuePipelineTestPoint(t, owner, 1, 0)
 	pipelineTestWait(t, firstPUT)
 	second := enqueuePipelineTestPoint(t, owner, 2, 0)
+	third := enqueuePipelineTestPoint(t, owner, 3, 0)
 	journalTestSamples(t, owner)
 	select {
 	case result := <-first:
@@ -160,8 +161,10 @@ func TestPrometheusJournalPipelineOrderedDrainAndCrashRestore(t *testing.T) {
 	default:
 	}
 	close(secondReceipt)
-	if err := pipelineTestResult(t, second); err != nil {
-		t.Fatal(err)
+	for _, result := range []<-chan promWriteResult{second, third} {
+		if err := pipelineTestResult(t, result); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := <-closed; err != nil {
 		t.Fatal(err)
