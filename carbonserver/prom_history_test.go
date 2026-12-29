@@ -303,3 +303,40 @@ func TestPromHistoryCacheBeforeMutableCutover(t *testing.T) {
 		t.Fatalf("Select crossing into a mutable reader returned version %q", got)
 	}
 }
+
+func TestPromHistoryEncodedSelectIsInProcessOnly(t *testing.T) {
+	source, _, _ := newSelectFixtureBlock(t)
+	const tenant = "example.history"
+	history, err := prompart.OpenHistoryReader(t.Context(), map[string]string{tenant: filepath.Dir(source)})
+	selectMust(t, err)
+	listener := NewCarbonserverListener(nil)
+	listener.SetPromHistory(history)
+	t.Cleanup(func() { selectMust(t, listener.Stop()) })
+	selectMust(t, listener.Listen("127.0.0.1:0"))
+
+	req := prom.SelectRequest{Tenant: tenant, Start: 1, End: 100,
+		Matchers: []prom.Matcher{{Name: "__name__", Value: "demo_native", Type: "="}}}
+	headers := http.Header{}
+	headers.Set(prom.SelectSamplesHeader, prom.SelectHistoryChunksMode)
+	headers.Set(prom.SelectHistogramsHeader, "1")
+	local := httptest.NewRecorder()
+	response, limit := listener.SelectInProcess(local, windowSelectRequest(t.Context(), req, headers))
+	if local.Code != http.StatusOK || limit != nil || response == nil || len(response.Series) != 1 {
+		t.Fatalf("local history: status=%d response=%+v limit=%v", local.Code, response, limit)
+	}
+	row := response.Series[0]
+	if row.Encoded == nil || row.Samples != nil {
+		t.Fatalf("expected encoded local row: %+v", row)
+	}
+	defaultHeaders := headers.Clone()
+	defaultHeaders.Del(prom.SelectSamplesHeader)
+	wire := func(headers http.Header) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		listener.InProcessHandler().ServeHTTP(w, windowSelectRequest(t.Context(), req, headers))
+		return w
+	}
+	got, want := wire(headers), wire(defaultHeaders)
+	if got.Code != http.StatusOK || want.Code != got.Code || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) {
+		t.Fatalf("wire request with local offer changed reply: %d %x vs %d %x", got.Code, got.Body.Bytes(), want.Code, want.Body.Bytes())
+	}
+}

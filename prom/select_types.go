@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 )
 
 var ErrInvalidSelect = errors.New("invalid raw select")
@@ -91,6 +92,9 @@ type SelectSeries struct {
 	Packed    *SelectSampleBlock
 	XORChunks []byte
 
+	// Encoded is an owned in-process history row. It is never a wire representation.
+	Encoded storage.Series
+
 	// RangeOrder is present only for grouped range results. Each pair is
 	// the one-based last contributing input row ordinal and its run length.
 	RangeOrder []uint32
@@ -150,6 +154,7 @@ const (
 	SelectJoinSkippedHeader        = "X-Prom-Join-Skipped-Series"
 	SelectRangeSignatureHeader     = "X-Prom-Select-Range-Signature"
 	SelectSamplesHeader            = "X-Prom-Select-Samples" // "packed" accepts local packed floats.
+	SelectHistoryChunksMode        = "history-chunks"        // Offers owned iterators to an in-process caller.
 )
 
 // SelectCapabilities describes the optional response representations. An older

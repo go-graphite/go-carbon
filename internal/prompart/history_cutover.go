@@ -42,6 +42,14 @@ func (r CutoverReader) SelectSourceChunks(ctx context.Context, req prom.SelectRe
 	return nil, 0, nil
 }
 
+// SelectEncodedHistory applies only to reads wholly on the history side.
+func (r CutoverReader) SelectEncodedHistory(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, maxChunkBytes int64) ([]prom.SelectSeries, int64, bool, error) {
+	if req.End >= r.cutoverMS {
+		return nil, 0, false, nil
+	}
+	return r.history.SelectEncodedHistory(ctx, req, limits, maxChunkBytes)
+}
+
 func (r CutoverReader) SelectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]prom.SelectSeries, error) {
 	rows, _, err := r.selectWithLimits(ctx, req, limits, false, 0)
 	return rows, err
