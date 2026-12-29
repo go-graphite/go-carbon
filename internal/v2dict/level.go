@@ -25,10 +25,11 @@ import (
 // filter version + block entry count (u32) | data blocks | block offsets (u64) | ID column |
 // scope table | cache-line Bloom filter + CRC32C | footer
 //
-// A data block stores its first key uncompressed, its raw length, and an LZ4
+// A data block stores an uncompressed separator, its raw length, and an LZ4
 // block of front-coded entries (raw bytes when compression does not shrink it).
-// Binary search compares only uncompressed first
-// keys; a lookup decompresses one block. Iterators reuse the current block until
+// A separator is a prefix of the block's first key greater than the previous
+// block's last key. Binary search compares separators; a lookup decompresses
+// one block. Iterators reuse the current block until
 // they advance. Scratch buffers contain no cached blocks across lookups.
 // Entries store a tagged varint ID, with policy u16 / flags u8 only if nonzero.
 // Dense scopes store one base ID and direct reverse positions; sparse scopes
@@ -37,7 +38,7 @@ import (
 // and explicit reverse pairs. Publication, dictionary WAL and ID assignment are
 // common to both formats; an L1-only binary cannot read L2.
 // The footer stores data bytes, blocks, entries, scope-table bytes (u64 each),
-// then levelMagic. The first-key header uses the same 0 + length + key framing
+// then levelMagic. The separator uses the same 0 + length + key framing
 // as L1, so both versions share the binary-search index reader.
 const (
 	levelMagic          = "v2dictL2"
@@ -81,7 +82,8 @@ func levelPath(dir string, minSeq, maxSeq uint64) string {
 
 func (l *level) block(b int) int { return int(binary.LittleEndian.Uint64(l.m[l.dataLen+8*b:])) }
 
-// first returns block b's first key without copying it.
+// first returns block b's search key without copying it: its full first key
+// in L1 and a separator in L2.
 func (l *level) first(b int) []byte {
 	off, end := l.block(b), l.dataLen
 	if b+1 < l.nb {
@@ -109,10 +111,10 @@ func (l *level) readBlock(b int, dst []byte) []byte {
 		return l.m[off:end]
 	}
 	_ = hook("block-decode")
-	first := l.first(b) // validate this frame header on access, never by scanning data at open
+	separator := l.first(b) // validate this frame header on access, never by scanning data at open
 	off++
 	_, k := binary.Uvarint(l.m[off:end])
-	off += k + len(first)
+	off += k + len(separator)
 	raw, k := binary.Uvarint(l.m[off:end])
 	off += k
 	if k <= 0 || raw == 0 || raw > 64<<20 || off >= end {
@@ -237,7 +239,7 @@ func (it *levelIter) seekGE(key, upper []byte) bool {
 	return false
 }
 
-// nextInScope skips blocks whose first key is already past the prefix.
+// nextInScope skips blocks whose separator reaches the prefix's upper bound.
 // The previous block can straddle the lower bound, so it still needs a seek.
 func (it *levelIter) nextInScope(upper []byte) bool {
 	if it.i >= it.end || (len(upper) != 0 && it.i%it.l.blockN == 0 &&
@@ -368,7 +370,7 @@ type levelWriter struct {
 	blocks     []uint64
 	blockN     int
 	raw        []byte
-	firstKey   []byte
+	separator  []byte
 	compressed []byte
 	prev       []byte
 	enc        []byte
@@ -413,7 +415,12 @@ func (w *levelWriter) add(key, val []byte) {
 	shared := 0
 	if w.n%w.blockN == 0 {
 		w.flushBlock()
-		w.firstKey = append(w.firstKey[:0], key...)
+		if w.compact {
+			// The shortest prefix that sorts after the preceding block is
+			// enough for binary search. The data still stores the full key.
+			n := sharedPrefix(w.prev, key) + 1
+			w.separator = append(w.separator[:0], key[:n]...)
+		}
 	} else {
 		shared = sharedPrefix(w.prev, key)
 	}
@@ -465,8 +472,8 @@ func (w *levelWriter) flushBlock() {
 		return
 	}
 	header := binary.AppendUvarint(w.enc[:0], 0)
-	header = binary.AppendUvarint(header, uint64(len(w.firstKey)))
-	header = append(header, w.firstKey...)
+	header = binary.AppendUvarint(header, uint64(len(w.separator)))
+	header = append(header, w.separator...)
 	header = binary.AppendUvarint(header, uint64(len(w.raw)))
 	for _, data := range [][]byte{header, w.compressed} {
 		if w.err == nil {

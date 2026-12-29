@@ -83,6 +83,42 @@ func TestCompressedBlocks(t *testing.T) {
 	}
 }
 
+func TestCompactBlockSeparators(t *testing.T) {
+	var keys [][]byte
+	l, err := writeLevel(filepath.Join(t.TempDir(), "separators.lvl"), 1, 1, func(w *levelWriter) {
+		for i := range 2*w.blockN + 1 {
+			key := fmt.Appendf(scopeKey(nil, "group", 13), "production.requests.%04d.long.metric.suffix", i)
+			keys = append(keys, key)
+			w.add(key, (Entry{ID: uint32(i)}).put(nil))
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for block := range l.nb {
+		pos := block * l.blockN
+		key, separator := keys[pos], l.first(block)
+		if !bytes.HasPrefix(key, separator) || len(separator) >= len(key) {
+			t.Fatalf("block %d: separator %q is too long or unrelated to %q", block, separator, key)
+		}
+		if block == 0 {
+			if len(separator) != 1 {
+				t.Fatalf("first block: separator has %d bytes, want 1", len(separator))
+			}
+			continue
+		}
+		prev := keys[pos-1]
+		shorter := separator[:len(separator)-1]
+		if bytes.Compare(prev, separator) >= 0 || bytes.Compare(prev, shorter) < 0 {
+			t.Fatalf("block %d: %q is not the shortest separator after %q", block, separator, prev)
+		}
+		it := levelIter{l: l}
+		if !it.seekGE(separator, nil) || !bytes.Equal(it.key, key) {
+			t.Fatalf("block %d: seek from separator did not find %q", block, key)
+		}
+	}
+}
+
 func TestCompressedIndexValidation(t *testing.T) {
 	l, err := writeLevel(filepath.Join(t.TempDir(), "valid.lvl"), 1, 1, func(w *levelWriter) {
 		for i := 0; i < 100; i++ {
