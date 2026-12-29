@@ -20,17 +20,22 @@ type historicalSeries struct {
 }
 
 func newHistoricalSeries(ls labels.Labels, points []sample, chunks []sourceChunk) *historicalSeries {
-	row := &historicalSeries{labels: ls, points: slices.Clone(points)}
+	row := &historicalSeries{}
+	row.reset(ls, slices.Clone(points), chunks)
+	return row
+}
+
+func (s *historicalSeries) reset(ls labels.Labels, points []sample, chunks []sourceChunk) {
+	s.labels, s.points = ls, points
+	s.firstChunk = blockBounds{}
+	s.moreChunks = s.moreChunks[:0]
 	if len(chunks) != 0 {
-		row.firstChunk = blockBounds{min: chunks[0].MinTime, max: chunks[0].MaxTime}
-	}
-	if len(chunks) > 1 {
-		row.moreChunks = make([]blockBounds, 0, len(chunks)-1)
+		s.firstChunk = blockBounds{min: chunks[0].MinTime, max: chunks[0].MaxTime}
+		s.moreChunks = slices.Grow(s.moreChunks, len(chunks)-1)
 		for _, chunk := range chunks[1:] {
-			row.moreChunks = append(row.moreChunks, blockBounds{min: chunk.MinTime, max: chunk.MaxTime})
+			s.moreChunks = append(s.moreChunks, blockBounds{min: chunk.MinTime, max: chunk.MaxTime})
 		}
 	}
-	return row
 }
 
 func (s *historicalSeries) Labels() labels.Labels { return s.labels }

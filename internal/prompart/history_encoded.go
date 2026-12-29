@@ -23,28 +23,36 @@ func (r *HistoryReader) SelectEncodedHistory(ctx context.Context, req prom.Selec
 		return nil, 0, false, nil
 	}
 	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
+	var rows []prom.SelectSeries
+	var handled bool
+	err := r.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
+		var err error
+		rows, handled, err = selectEncodedHistoryBlocks(ctx, blocks, plan, &accounting, req.KeepSourceSeries)
+		return err
+	})
+	return rows, accounting.chunkBytes, handled || err != nil, err
+}
+
+func selectEncodedHistoryBlocks(ctx context.Context, blocks []*mimirblocks.Block, plan selectPlan, accounting *queryAccounting, keepSourceSeries bool) ([]prom.SelectSeries, bool, error) {
 	var sets []storage.SeriesSet
 	var verifier historyRunVerifier
-	err := r.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
-		return mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(block *mimirblocks.Block) error {
-			var rows []storage.Series
-			err := visitHistoryRuns(ctx, block, plan, &accounting, func(key labels.Labels, run sourceRun) error {
-				row, err := verifier.verify(ctx, key, run, plan.window, &accounting)
-				if err != nil {
-					return err
-				}
-				rows = append(rows, row)
-				return nil
-			})
-			sets = append(sets, &importedSeriesSet{remaining: rows})
-			return err
+	err := mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(block *mimirblocks.Block) error {
+		var rows []storage.Series
+		err := visitHistoryRuns(ctx, block, plan, accounting, func(key labels.Labels, run sourceRun) error {
+			row, err := verifier.verify(ctx, key, run, plan.window, accounting)
+			if err != nil {
+				return err
+			}
+			rows = append(rows, row)
+			return nil
 		})
+		sets = append(sets, &importedSeriesSet{remaining: rows})
+		return err
 	})
 	if err != nil {
-		return nil, 0, true, err
+		return nil, true, err
 	}
-	rows, ok, err := collectEncodedHistory(ctx, sets, req.KeepSourceSeries)
-	return rows, accounting.chunkBytes, ok, err
+	return collectEncodedHistory(ctx, sets, keepSourceSeries)
 }
 
 type historyRunVerifier struct {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/go-graphite/go-carbon/internal/prompart"
+
 	"github.com/go-graphite/go-carbon/prom"
 )
 
@@ -46,6 +48,16 @@ func (listener *CarbonserverListener) SelectCapabilities() prom.SelectCapabiliti
 		caps.RangePublicKey = listener.promRangePublicKey
 	}
 	return caps
+}
+
+// SupportsInProcessHistoryCounterRange lets an embedded frontend plan a
+// grouped counter read before its first Select. It is not a wire capability.
+func (listener *CarbonserverListener) SupportsInProcessHistoryCounterRange(tenant string) bool {
+	if listener.promHistory == nil || listener.promRangeKey == nil {
+		return false
+	}
+	history, ok := listener.promSource(tenant).(*prompart.HistoryReader)
+	return ok && history.SupportsGroupedRange(tenant, listener.promQueryLimits.ForTenant(tenant))
 }
 
 func (listener *CarbonserverListener) promSelectCapabilitiesHandler(w http.ResponseWriter, _ *http.Request) {
