@@ -104,6 +104,7 @@ type PrometheusStore struct {
 	writer             inputlog.RequestGroupWriter
 	journalLease       *prompart.IntakeJournalLease
 	journalGroupWindow time.Duration
+	pipelineJournal    bool
 	journalGroupBytes  int
 	archivePending     *promJournalCommit
 	writes             chan promWrite
@@ -544,36 +545,35 @@ func (p *PrometheusStore) run() {
 		defer archive.Stop()
 		archiveTicks = archive.C
 	}
-	writeSource := p.writes
+	writeSource, stop := p.writes, p.stop
+	var groups <-chan []promWrite
 	var pendingWrite chan promWrite
-	if p.journalGroupWindow > 0 {
+	if p.pipelineJournal {
+		collected := make(chan []promWrite)
+		go p.collectPromWriteGroups(collected)
+		// The collector stops intake and hands over every dequeued request
+		// before closing its output.
+		groups, writeSource, stop = collected, nil, nil
+	} else if p.journalGroupWindow > 0 {
 		pendingWrite = make(chan promWrite, 1)
 	}
+owner:
 	for {
+		var writes []promWrite
 		select {
-		case <-p.stop:
+		case <-stop:
 			select {
 			case write := <-pendingWrite:
 				// This request was already dequeued to size the previous group.
 				p.commit([]promWrite{write})
 			default:
 			}
-			if p.retention.pending != nil {
-				p.retention.cancel()
-				p.finishRetention(<-p.retention.pending)
+			break owner
+		case group, ok := <-groups:
+			if !ok {
+				break owner
 			}
-			if p.archive.pending != nil {
-				p.archive.cancel()
-				p.finishArchive(<-p.archive.pending)
-			}
-			if p.sealing != nil {
-				p.finishSeal(<-p.sealing)
-			}
-			p.startSeal()
-			if p.sealing != nil {
-				p.finishSeal(<-p.sealing)
-			}
-			return
+			writes = group
 		case <-journalTicks:
 			err := p.journalLease.Check(context.Background())
 			if err != nil {
@@ -599,21 +599,40 @@ func (p *PrometheusStore) run() {
 			p.startSeal()
 		case first := <-writeSource:
 			var buffer [promImmediateGroupSize]promWrite
-			writes, next := p.collectPromWrites(append(buffer[:0], first))
+			var next *promWrite
+			writes, next = p.collectPromWrites(append(buffer[:0], first))
 			writeSource = p.writes
 			if next != nil {
 				pendingWrite <- *next
 				writeSource = pendingWrite
 			}
-			if p.rulerEnabled {
-				p.commitWithRulerGenerations(writes)
-			} else {
-				p.commit(writes)
-			}
-			if p.rows >= p.maxRows || p.bytes >= promPendingBytes {
-				p.startSeal()
-			}
 		}
+		if writes == nil {
+			continue
+		}
+		if p.rulerEnabled {
+			p.commitWithRulerGenerations(writes)
+		} else {
+			p.commit(writes)
+		}
+		if p.rows >= p.maxRows || p.bytes >= promPendingBytes {
+			p.startSeal()
+		}
+	}
+	if p.retention.pending != nil {
+		p.retention.cancel()
+		p.finishRetention(<-p.retention.pending)
+	}
+	if p.archive.pending != nil {
+		p.archive.cancel()
+		p.finishArchive(<-p.archive.pending)
+	}
+	if p.sealing != nil {
+		p.finishSeal(<-p.sealing)
+	}
+	p.startSeal()
+	if p.sealing != nil {
+		p.finishSeal(<-p.sealing)
 	}
 }
 

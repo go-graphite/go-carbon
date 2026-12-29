@@ -52,6 +52,7 @@ type IntakeJournalConfig struct {
 	RequireExisting bool
 	GroupWindow     time.Duration
 	GroupMaxBytes   int
+	GroupPipeline   bool
 }
 
 func (cfg IntakeJournalConfig) Validate() error {
@@ -73,6 +74,9 @@ func (cfg IntakeJournalConfig) Validate() error {
 	}
 	if cfg.GroupMaxBytes < 0 || cfg.GroupMaxBytes > maxIntakeGroupBytes || cfg.GroupMaxBytes != 0 && cfg.GroupWindow == 0 {
 		return errors.New("Prometheus S3 journal group byte budget requires a group window and must be at most 256 MiB")
+	}
+	if cfg.GroupPipeline && cfg.GroupWindow == 0 {
+		return errors.New("Prometheus S3 journal group pipeline requires a group window")
 	}
 	return nil
 }

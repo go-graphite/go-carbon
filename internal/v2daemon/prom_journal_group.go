@@ -53,6 +53,36 @@ func (p *PrometheusStore) collectPromWrites(writes []promWrite) ([]promWrite, *p
 	return writes, nil
 }
 
+// collectPromWriteGroups is the only reader of writes in pipeline mode. The
+// unbuffered handoff backpressures collection while one group is committing
+// and another has closed. Only the owner admits requests and assigns offsets.
+func (p *PrometheusStore) collectPromWriteGroups(groups chan<- []promWrite) {
+	defer close(groups)
+	var next *promWrite
+	for {
+		var first promWrite
+		if next != nil {
+			// The previous group already dequeued this request for sizing,
+			// so it must be handed off even on shutdown.
+			first = *next
+		} else {
+			select {
+			case <-p.stop:
+				return
+			default:
+			}
+			select {
+			case <-p.stop:
+				return
+			case first = <-p.writes:
+			}
+		}
+		var writes []promWrite
+		writes, next = p.collectPromWrites(append(make([]promWrite, 0, promImmediateGroupSize), first))
+		groups <- writes
+	}
+}
+
 // Charge a conservative encoded bound before admission can mutate series or
 // clock state. Typed and auxiliary writes and oversized scalar requests use
 // the ordinary singleton commit path and the journal's object size limit.

@@ -15,6 +15,7 @@ type promJournalS3Config struct {
 	RequestTimeout  *Duration `toml:"request-timeout,omitempty"`
 	GroupWindow     *Duration `toml:"group-window,omitempty"`
 	GroupMaxBytes   int       `toml:"group-max-bytes,omitempty"`
+	GroupPipeline   bool      `toml:"group-pipeline,omitempty"`
 }
 
 func (s *promJournalS3Config) journalConfig() *prompart.IntakeJournalConfig {
@@ -25,6 +26,7 @@ func (s *promJournalS3Config) journalConfig() *prompart.IntakeJournalConfig {
 		Bucket: s.Bucket, Prefix: s.Prefix, RequireExisting: s.RequireExisting,
 		Client:        s3store.Config{Region: s.Region, Endpoint: s.Endpoint, PathStyle: s.PathStyle},
 		GroupMaxBytes: s.GroupMaxBytes,
+		GroupPipeline: s.GroupPipeline,
 	}
 	if s.RequestTimeout != nil {
 		cfg.Timeout = s.RequestTimeout.Value()
