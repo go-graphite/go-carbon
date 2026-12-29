@@ -51,12 +51,12 @@ func TestDenseBitExact(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			b, e := appendSlotsOrder(nil, rs, nil, PredictedOrders)
+			b, e := appendSlotsOrder(nil, rs, nil, MergedOrders)
 			if e != nil {
 				t.Fatal(e)
 			}
-			if predicted := b[4]&denseModeOrderLinear != 0; predicted != (n > 1) {
-				t.Fatalf("n=%d: predicted=%v", n, predicted)
+			if n == 1 && b[4]&denseModeOrderLinear != 0 {
+				t.Fatal("used prediction for a singleton")
 			}
 			got, e := DecodeSlots(2, rs[0].Slot, b)
 			if e != nil {
@@ -535,7 +535,7 @@ func TestDenseOrderSummaryCopyAndSwitch(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Switching must flush the pending summary, including a folded/raw copy.
-			if err = w.SetOrderEncoding(PredictedOrders); err != nil {
+			if err = w.SetOrderEncoding(MergedOrders); err != nil {
 				t.Fatal(err)
 			}
 			r := rs[0]

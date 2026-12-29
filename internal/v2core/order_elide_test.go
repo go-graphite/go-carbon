@@ -17,8 +17,8 @@ import (
 )
 
 // TestMergeOrderCodeExact writes two seals with regular large orders, merges
-// them (copied runs take the predicted order code), writes late duplicates
-// of two old slots with newer orders and merges again. Every merged record,
+// them, writes late duplicates of two old slots with newer orders and merges
+// again. Every merged record,
 // including Order and Sequence, equals the last-write-wins winner of the inputs.
 func TestMergeOrderCodeExact(t *testing.T) {
 	{
@@ -89,13 +89,10 @@ func TestMergeOrderCodeExact(t *testing.T) {
 		// Late duplicates of old slots 5 and 30: same timestamps, newer order.
 		late := write(2, 3, []int64{5, 30}, 9)
 		m2 := merge("m2", []v2part.Descriptor{m1, late})
-		read := func(d v2part.Descriptor) (lines []string, one int) {
+		read := func(d v2part.Descriptor) (lines []string) {
 			err := v2part.Read(context.Background(), filepath.Join(dir, "parts", hex.EncodeToString(d.SHA256[:])+".sst"), &d, func(k v2part.Key, b []byte) error {
 				if k.Archive == v2part.MetadataArchive {
 					return nil
-				}
-				if b[4]&0x10 != 0 {
-					one++
 				}
 				rs, e := v2part.DecodeSlots(k.Archive, k.BlockStart, b)
 				for _, r := range rs {
@@ -107,7 +104,7 @@ func TestMergeOrderCodeExact(t *testing.T) {
 				t.Fatal(err)
 			}
 			slices.Sort(lines)
-			return lines, one
+			return lines
 		}
 		want := func(late bool) (lines []string) {
 			for n, name := range names {
@@ -123,16 +120,13 @@ func TestMergeOrderCodeExact(t *testing.T) {
 			slices.Sort(lines)
 			return lines
 		}
-		got1, one1 := read(m1)
-		got2, one2 := read(m2)
+		got1 := read(m1)
+		got2 := read(m2)
 		if !slices.Equal(got1, want(false)) {
 			t.Fatalf("m1 records differ:\ngot  %q\nwant %q", got1, want(false))
 		}
 		if !slices.Equal(got2, want(true)) {
 			t.Fatalf("m2 records differ:\ngot  %q\nwant %q", got2, want(true))
-		}
-		if one1 == 0 || one2 == 0 {
-			t.Fatalf("predicted order runs: m1 %d, m2 %d, want both >0", one1, one2)
 		}
 	}
 }

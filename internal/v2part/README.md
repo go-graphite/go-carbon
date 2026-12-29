@@ -163,12 +163,13 @@ materialized source/compaction contract and is not inferred from filenames.
 The synthetic byte gate covers encoded SST bytes against native exact point
 blocks; it does not certify captured-data or whole-engine at-rest density.
 
-Merged runs encode arrival orders with mode bit `0x10`: first order (uvarint),
+Merged runs choose the smaller uncompressed arrival-order encoding. The
+endpoint predictor (mode bit `0x10`) stores the first order (uvarint),
 endpoint-derived signed step (varint), residual byte width (0–8), then that many
 little-endian byte planes for the remaining orders' zigzag residuals. The
 predictor is `first + step*i` modulo 2^64; adding the decoded signed residual
-preserves every order bit, including wrap and descending orders. This replaces
-the merge writer's XOR/delta-of-delta selection. Seals retain the inexpensive XOR
-codec. Readers accept the existing XOR and `0x04` delta-of-delta forms; merges
-rewrite copied older runs to `0x10`. Each run stores one order representation.
-Readers without `0x10` support cannot read newly merged parts.
+preserves every order bit, including wrap and descending orders. The other
+encoding is the seal writer's XOR with the previous order. It costs one byte
+when consecutive points carry the same application order. The predictor wins
+ties, and each run stores one representation. Readers also accept legacy
+`0x04` delta-of-delta runs.
