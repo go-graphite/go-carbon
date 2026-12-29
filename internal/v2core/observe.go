@@ -8,6 +8,7 @@ import "time"
 type Observation struct {
 	CommittedPoints, Seals, SealNanoseconds, CompactionDebtBytes uint64
 	CompactedBytes, ObsoleteBytes, LiveBytes, DispatchBytes      uint64
+	L0RunBytes, PebbleWALBytes, PebbleFlushBytes                 uint64
 	// DurableSeals, SealNames and SealPoints give names and points per seal.
 	DurableSeals, SealNames, SealPoints uint64
 	BufferedPoints                      int64
@@ -33,12 +34,15 @@ func (e *coreEngine) Observe() Observation {
 			s.SealLagSeconds = max(s.SealLagSeconds, now.Sub(time.Unix(0, since)).Seconds())
 		}
 		m := o.db.Metrics()
+		s.L0RunBytes += o.l0Bytes.Load()
+		s.PebbleWALBytes += m.WAL.BytesWritten
 		s.CompactionDebtBytes += m.Compact.EstimatedDebt
 		s.ObsoleteBytes += m.Table.ObsoleteSize
 		for level, l := range m.Levels {
 			s.Parts[level] += l.NumFiles
 			s.LiveBytes += uint64(l.Size)
 			s.CompactedBytes += l.BytesCompacted
+			s.PebbleFlushBytes += l.BytesFlushed
 		}
 	}
 	return s
