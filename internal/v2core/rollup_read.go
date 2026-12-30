@@ -68,7 +68,7 @@ type archiveRange struct {
 }
 type archiveResult struct {
 	records            []sealrollup.Record
-	origins            map[int64]partOrigin
+	origins            map[int64]partOrigin // Slots whose origin differs from origin.
 	origin             partOrigin
 	parts              map[string]struct{}
 	bytes              int64
@@ -470,8 +470,9 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 	}
 	if cached != nil && len(cached.parts) == len(parts) {
 		for _, record := range cached.records {
-			if s.recordVisible(m, cachedOrigin(cached.origins, record.Slot), record.Sample.Sequence, record.Order) {
-				if err := yield(record, cachedOrigin(cached.origins, record.Slot)); err != nil {
+			origin := cached.originAt(record.Slot)
+			if s.recordVisible(m, origin, record.Sample.Sequence, record.Order) {
+				if err := yield(record, origin); err != nil {
 					return err
 				}
 			}
@@ -481,11 +482,10 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 	// Each part is searched on its own and its visible records are kept in
 	// part order. A stable sort by slot then reduces every slot in the same
 	// order a merged scan would, with no per-slot map.
-	copied := s.moves[m] != nil && s.moves[m].copied
 	var found []slotCandidate
 	if cached != nil {
 		for _, record := range cached.records {
-			if origin := cachedOrigin(cached.origins, record.Slot); s.recordVisible(m, origin, record.Sample.Sequence, record.Order) {
+			if origin := cached.originAt(record.Slot); s.recordVisible(m, origin, record.Sample.Sequence, record.Order) {
 				found = append(found, slotCandidate{record, origin})
 			}
 		}
@@ -503,11 +503,7 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 	if !slices.IsSortedFunc(found, compareCandidateSlot) {
 		slices.SortStableFunc(found, compareCandidateSlot)
 	}
-	var origins map[int64]partOrigin
-	if copied {
-		origins = map[int64]partOrigin{}
-	}
-	result := &archiveResult{origin: s.metricOrigin(m), frontier: m.latest.meta.Frontier.Order, revision: m.latest.meta.Revision, parts: parts, origins: origins, records: make([]sealrollup.Record, 0, len(found))}
+	result := &archiveResult{origin: s.metricOrigin(m), frontier: m.latest.meta.Frontier.Order, revision: m.latest.meta.Revision, parts: parts, records: make([]sealrollup.Record, 0, len(found))}
 	for i := 0; i < len(found); {
 		winner := found[i]
 		for i++; i < len(found) && found[i].record.Slot == winner.record.Slot; i++ {
@@ -523,12 +519,15 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 			}
 		}
 		result.records = append(result.records, winner.record)
-		if origins != nil {
-			origins[winner.record.Slot] = winner.origin
+		if winner.origin != result.origin {
+			if result.origins == nil {
+				result.origins = map[int64]partOrigin{}
+			}
+			result.origins[winner.record.Slot] = winner.origin
 		}
 	}
 	result.bytes = int64(256+len(name)) + int64(len(result.records))*int64(unsafe.Sizeof(sealrollup.Record{}))
-	for _, origin := range origins {
+	for _, origin := range result.origins {
 		result.bytes += int64(unsafe.Sizeof(partOrigin{})) + 48 + int64(len(origin.Stream))
 	}
 	for id := range parts {
@@ -593,7 +592,7 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 	}
 	s.cache.mu.Unlock()
 	for _, record := range result.records {
-		if err := yield(record, cachedOrigin(result.origins, record.Slot)); err != nil {
+		if err := yield(record, result.originAt(record.Slot)); err != nil {
 			return err
 		}
 	}
@@ -1125,11 +1124,13 @@ type slotCandidate struct {
 
 func compareCandidateSlot(a, b slotCandidate) int { return cmp.Compare(a.record.Slot, b.record.Slot) }
 
-func cachedOrigin(origins map[int64]partOrigin, slot int64) partOrigin {
-	if origins == nil {
-		return partOrigin{Class: LivePart}
+func (a *archiveResult) originAt(slot int64) partOrigin {
+	if a.origins != nil {
+		if origin, ok := a.origins[slot]; ok {
+			return origin
+		}
 	}
-	return origins[slot]
+	return a.origin
 }
 
 func (s *RollupSnapshot) metricOrigin(m *snapshotMetric) partOrigin {
