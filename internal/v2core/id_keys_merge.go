@@ -11,9 +11,8 @@ import (
 
 // Merges of either key generation. A merge's inputs share one generation
 // (selectMergeLimit splits windows at a generation change), and the output
-// keeps it. The cursor keeps the metric's identity encoded: GCP3 the u32
-// length and the name, GCI2 the u32 big-endian ID, so comparing those bytes
-// orders metrics as their keys sort and merges never resolve a name per key.
+// keeps it. Cursors compare GCP3 identities by encoded length and name, and
+// GCI2 identities by numeric ID. Neither comparison needs a name lookup.
 
 // decodeMergeKey decodes a part record key of either generation without
 // building a name string: a GCP3 key returns its encoded name, a GCI2 key
@@ -147,9 +146,10 @@ func (n *mergeNames) live(k *v2part.Key, metaID uint64) (bool, error) {
 
 // definitionName returns metric k's name for a full metadata definition:
 // the encoded GCP3 name, or the dictionary name of a GCI2 ID.
-func (n *mergeNames) definitionName(k v2part.Key, encodedName []byte) (v2part.ID, error) {
+func (n *mergeNames) definitionName(c *mergeCursor) (v2part.ID, error) {
+	k := c.key
 	if !k.ByID {
-		return v2part.ID(encodedName), nil
+		return v2part.ID(c.ident[c.name+4:]), nil
 	}
 	name, err := keyName(k, n.dict, n.name)
 	n.name = n.name[:0]

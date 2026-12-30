@@ -314,10 +314,7 @@ func (d *youngPackedDecoder) readDenseRecord(archive uint32) (sealrollup.Record,
 }
 
 func (p *packedYoungPart) openPacked(output v2part.PartID) (*mergeCursor, error) {
-	c, err := newYoungMemoryCursor(p.descriptor, output)
-	if err != nil {
-		return nil, err
-	}
+	c := newYoungMemoryCursor(p.descriptor, output)
 	d := p.packedDecoder()
 	c.readMemoryMetric = func(c *mergeCursor) (bool, error) {
 		ok, err := d.readMetric()
@@ -353,24 +350,16 @@ func (p *packedYoungPart) packedMetric(target uint64) ([]sealrollup.Record, Roll
 	return d.rows, d.md, d.key == target, nil
 }
 
-func newYoungMemoryCursor(d v2part.Descriptor, output v2part.PartID) (*mergeCursor, error) {
+func newYoungMemoryCursor(d v2part.Descriptor, output v2part.PartID) *mergeCursor {
 	scope := d.Scope
-	ident, err := scopePrefix(scope.Group, 0, scope.Partition, true)
-	if err != nil {
-		return nil, err
-	}
-	ident = append(append(ident, scope.Part[:]...), 0, 0, 0, 0)
 	return &mergeCursor{
-		part: output, seq: d.Source.Seq, ident: ident,
-		name: len(ident) - 4, tail: partKeyTail(true),
+		seq: d.Source.Seq,
 		key: v2part.Key{Group: scope.Group, Part: output, Partition: scope.Partition, ByID: true},
-	}, nil
+	}
 }
 
 func setYoungCursorRows(c *mergeCursor, shard uint16, local uint32, records []sealrollup.Record) error {
 	c.key.VShard, c.key.Local = shard, local
-	binary.BigEndian.PutUint16(c.ident[c.name-len(c.key.Part)-10:], shard)
-	binary.BigEndian.PutUint32(c.ident[c.name:], local)
 	c.memoryRecords = records
 	// Match the native seal writer's run boundaries, including versions
 	// sharing a slot at the end of a full run.

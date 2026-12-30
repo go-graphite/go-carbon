@@ -264,7 +264,7 @@ func (o *coreOwner) installYoungPrefix(seals []*youngSeal, stop <-chan struct{})
 			if e != nil {
 				return e
 			}
-			d, err = mergePartStreams(context.Background(), path, inputs, retire, bound, o.oldestInScope(inputs), stop,
+			d, err = mergePartStreams(context.Background(), path, inputs, retire, bound, o.oldestInScope(inputs), true, stop,
 				o.rollups.identities.partDict(), o.rollups.identities, func(i int, output v2part.PartID) (*mergeCursor, error) {
 					return parts[i].openPacked(output)
 				})

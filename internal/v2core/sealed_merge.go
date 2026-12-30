@@ -369,9 +369,8 @@ type mergeCursor struct {
 	memoryWinners    []sealrollup.Record
 	// key is the current metric's identity with Metric left empty: the name
 	// stays encoded in ident, the validated key bytes before the archive, and
-	// ident[name:] is the GCP3 length-prefixed name or the GCI2 u32 ID.
-	// Merges compare and copy these bytes; they never build a name string per
-	// key. tail is the key generation's tail length after ident.
+	// ident[name:] is the GCP3 length-prefixed name or the GCI2 u32 ID on
+	// disk. Young parts have only the ID tuple. tail is the length after ident.
 	key         v2part.Key
 	ident       []byte
 	name        int
@@ -472,8 +471,17 @@ func (c *mergeCursor) readEnvelope(value []byte) error {
 	return nil
 }
 
-// metricName is the current metric's encoded length-prefixed name.
-func (c *mergeCursor) metricName() []byte { return c.ident[c.name:] }
+// compareMetric orders cursors within one group, partition and key generation.
+func (c *mergeCursor) compareMetric(other *mergeCursor) int {
+	if c.key.VShard != other.key.VShard {
+		return cmp.Compare(c.key.VShard, other.key.VShard)
+	}
+	if c.key.ByID {
+		return cmp.Compare(c.key.Local, other.key.Local)
+	}
+	// The GCP3 big-endian length and then name bytes are already in key order.
+	return bytes.Compare(c.ident[c.name:], other.ident[other.name:])
+}
 
 func (c *mergeCursor) advanceRecord(first bool) (bool, error) {
 	if !first {
@@ -507,21 +515,11 @@ func (c *mergeCursor) record() sealrollup.Record { return c.records[c.next] }
 
 type mergeHeap []*mergeCursor
 
-func (h mergeHeap) Len() int { return len(h) }
-func (h mergeHeap) Less(i, j int) bool {
-	// All inputs share group/partition and normalize to the output part. GCP3
-	// orders the remaining identity by vshard, name byte length, then name bytes:
-	// the encoded big-endian length followed by the name compares the same way.
-	// GCI2 orders it by vshard, then ID: the big-endian u32 ID compares so.
-	a, b := h[i], h[j]
-	if a.key.VShard != b.key.VShard {
-		return a.key.VShard < b.key.VShard
-	}
-	return bytes.Compare(a.metricName(), b.metricName()) < 0
-}
-func (h mergeHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *mergeHeap) Push(v any)   { *h = append(*h, v.(*mergeCursor)) }
-func (h *mergeHeap) Pop() any     { old := *h; v := old[len(old)-1]; *h = old[:len(old)-1]; return v }
+func (h mergeHeap) Len() int           { return len(h) }
+func (h mergeHeap) Less(i, j int) bool { return h[i].compareMetric(h[j]) < 0 }
+func (h mergeHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *mergeHeap) Push(v any)        { *h = append(*h, v.(*mergeCursor)) }
+func (h *mergeHeap) Pop() any          { old := *h; v := old[len(old)-1]; *h = old[:len(old)-1]; return v }
 
 type mergeRecordHeap []*mergeCursor
 
@@ -552,7 +550,7 @@ func mergeParts(ctx context.Context, dir, path string, inputs []v2part.Descripto
 	var readBuffers sstable.BufferPool
 	readBuffers.Init(2*len(inputs) + 2)
 	defer readBuffers.Release()
-	return mergePartStreams(ctx, path, inputs, retire, bound, prefix, stop, dict, identities, func(i int, output v2part.PartID) (*mergeCursor, error) {
+	return mergePartStreams(ctx, path, inputs, retire, bound, prefix, false, stop, dict, identities, func(i int, output v2part.PartID) (*mergeCursor, error) {
 		d := inputs[i]
 		f, err := os.Open(filepath.Join(dir, "parts", hex.EncodeToString(d.SHA256[:])+".sst"))
 		if err != nil {
@@ -576,7 +574,7 @@ func mergeParts(ctx context.Context, dir, path string, inputs []v2part.Descripto
 	}, excluded...)
 }
 
-func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descriptor, retire, bound int64, prefix bool, stop <-chan struct{}, dict *v2dict.Dict, identities *PolicyCatalog, open func(int, v2part.PartID) (*mergeCursor, error), excluded ...map[string]bool) (_ v2part.Descriptor, err error) {
+func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descriptor, retire, bound int64, prefix, plannedID bool, stop <-chan struct{}, dict *v2dict.Dict, identities *PolicyCatalog, open func(int, v2part.PartID) (*mergeCursor, error), excluded ...map[string]bool) (_ v2part.Descriptor, err error) {
 	generation, err := mergeGeneration(inputs)
 	if err != nil {
 		return v2part.Descriptor{}, err
@@ -690,7 +688,7 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 		}
 		c := heap.Pop(&h).(*mergeCursor)
 		members = append(members[:0], c)
-		for len(h) > 0 && h[0].key.VShard == c.key.VShard && bytes.Equal(h[0].metricName(), c.metricName()) {
+		for len(h) > 0 && c.compareMetric(h[0]) == 0 {
 			members = append(members, heap.Pop(&h).(*mergeCursor))
 		}
 		if live, e := names.live(&c.key, c.metadata.ID); e != nil {
@@ -717,7 +715,7 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 		lifecycle := compactMetadata(*metadata)
 		namePrefix := prefix
 		if len(excluded) > 0 && excluded[0] != nil {
-			name, e := names.definitionName(c.key, c.metricName()[4:])
+			name, e := names.definitionName(c)
 			if e != nil {
 				return v2part.Descriptor{}, e
 			}
@@ -737,21 +735,39 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 				expireAt = min(expireAt, metadata.LastUpdate/1e9)
 			}
 		}
-		// The output key is the input's validated identity with the output part:
-		// Encode(c.key) byte for byte, without a name string or route re-hash.
-		key = append(append(key[:0], c.ident...), make([]byte, c.tail)...)
-		copy(key[c.name-16:c.name], c.part[:])
-		tail := key[len(key)-c.tail:]
+		// Young cursors already hold the ID tuple. SST cursors keep the
+		// encoded identity so complete disk runs can retain their encoding.
+		var tail []byte
+		if !plannedID {
+			key = append(append(key[:0], c.ident...), make([]byte, c.tail)...)
+			copy(key[c.name-16:c.name], c.part[:])
+			tail = key[len(key)-c.tail:]
+		}
 		setSlot := func(archive uint32, slot int64) { putKeyTail(tail, archive, slot) }
+		appendVersions := func(rows []sealrollup.Record) error {
+			if !plannedID {
+				setSlot(uint32(rows[0].Archive), rows[0].Slot)
+				return writer.AppendVersions(key, rows)
+			}
+			for i := range rows {
+				if err := writer.SetPlannedIDRecord(c.key.VShard, c.key.Local, &rows[i]); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		var winner sealrollup.Record
 		occupied := false
 		flush := func() error {
 			if !occupied {
 				return nil
 			}
-			setSlot(uint32(winner.Archive), winner.Slot)
 			occupied = false
 			expiry.data(rollupRecordExpiry(config, winner))
+			if plannedID {
+				return writer.SetPlannedIDRecord(c.key.VShard, c.key.Local, &winner)
+			}
+			setSlot(uint32(winner.Archive), winner.Slot)
 			return writer.SetRecordEncoded(key, winner)
 		}
 		versioned, e := versions.merge(members, config, metadata, expireAt, namePrefix)
@@ -782,8 +798,7 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 			for _, r := range versioned[i:j] {
 				expiry.data(rollupRecordExpiry(config, r))
 			}
-			setSlot(uint32(versioned[i].Archive), versioned[i].Slot)
-			if err = writer.AppendVersions(key, versioned[i:j]); err != nil {
+			if err = appendVersions(versioned[i:j]); err != nil {
 				return v2part.Descriptor{}, err
 			}
 			i = j
@@ -828,11 +843,11 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 				for _, item := range input.records {
 					expiry.data(rollupRecordExpiry(config, item))
 				}
-				b := input.blocks[input.block-1]
-				setSlot(b.archive, b.slot)
-				if input.readMemoryMetric != nil {
-					err = writer.AppendVersions(key, input.records)
+				if plannedID {
+					err = appendVersions(input.records)
 				} else {
+					b := input.blocks[input.block-1]
+					setSlot(b.archive, b.slot)
 					err = writer.AppendSlots(key, input.arena[b.start:b.end], input.records)
 				}
 				if err != nil {
@@ -872,14 +887,13 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 		if err = flush(); err != nil {
 			return v2part.Descriptor{}, err
 		}
-		setSlot(v2part.MetadataArchive, 0)
 		expiry.envelope(rollupMetricExpiry(config, metadata.Frontier.MaxTime))
 		if tablePolicies[metadata.Frontier.Policy] && !rollupWriteDefinitions.Load() {
 			metaBytes = appendRollupMetadataSlim(metaBytes[:0], *metadata)
 		} else {
 			full := *metadata
 			if full.Policy == nil {
-				name, e := names.definitionName(c.key, c.metricName()[4:])
+				name, e := names.definitionName(c)
 				if e != nil {
 					return v2part.Descriptor{}, e
 				}
@@ -889,7 +903,13 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 			}
 			metaBytes = AppendRollupMetadata(metaBytes[:0], full)
 		}
-		if err = writer.SetEncoded(key, metaBytes); err != nil {
+		if plannedID {
+			err = writer.SetPlannedIDMetadata(c.key.VShard, c.key.Local, metaBytes)
+		} else {
+			setSlot(v2part.MetadataArchive, 0)
+			err = writer.SetEncoded(key, metaBytes)
+		}
+		if err != nil {
 			return v2part.Descriptor{}, err
 		}
 		if len(shards) == 0 || shards[len(shards)-1] != c.key.VShard {

@@ -75,10 +75,7 @@ func (p *youngPart) metric(i int) (youngPartMetric, []sealrollup.Record, []byte)
 }
 
 func (p *youngPart) openScalar(output v2part.PartID) (*mergeCursor, error) {
-	c, err := newYoungMemoryCursor(p.descriptor, output)
-	if err != nil {
-		return nil, err
-	}
+	c := newYoungMemoryCursor(p.descriptor, output)
 	i := 0
 	c.readMemoryMetric = func(c *mergeCursor) (bool, error) {
 		if i >= len(p.metrics) {
@@ -99,7 +96,7 @@ func mergeYoungParts(path string, parts []youngPart, retire, bound int64, prefix
 	for i := range parts {
 		inputs[i] = parts[i].descriptor
 	}
-	return mergePartStreams(context.Background(), path, inputs, retire, bound, prefix, nil, identities.partDict(), identities,
+	return mergePartStreams(context.Background(), path, inputs, retire, bound, prefix, true, nil, identities.partDict(), identities,
 		func(i int, output v2part.PartID) (*mergeCursor, error) {
 			p := &parts[i]
 			if p.packed != nil {
