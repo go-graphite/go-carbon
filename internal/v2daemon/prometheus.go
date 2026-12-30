@@ -50,6 +50,7 @@ type PrometheusConfig struct {
 	retentionStage        func(string)
 	reclaim               *promRemoteReclaim
 
+	WriterSealCacheBytes              int64
 	IntakeCheckpointPrefix            string
 	IntakeCheckpointIncrementalWrites bool
 }
@@ -155,6 +156,9 @@ type PrometheusStore struct {
 	checkpointScope             v2part.Digest
 	checkpointIncrementalWrites bool
 	checkpointRemote            uint64
+	writerCache                 *promWriterCache
+	remoteCheckpoints           map[uint64]promRemoteCheckpoint
+	recoveryCheckpointCodec     prompart.IntakeCheckpointCodec
 	fullCheckpoint              *promFullCheckpoint
 	retainedSealStarts          map[uint64]uint64 // Recovery only, when the pinned catalog can have holes.
 	recoveryArchivedThrough     uint64
@@ -169,6 +173,9 @@ type PrometheusStore struct {
 func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *PrometheusStore, err error) {
 	if !filepath.IsAbs(cfg.Path) || cfg.OutOfOrderWindow < 0 || cfg.SealInterval < 0 || cfg.SealMaxRows < 0 || cfg.MaxExemplars < 0 || cfg.ActivityTimeout < 0 {
 		return nil, errors.New("invalid writable Prometheus owner configuration")
+	}
+	if cfg.WriterSealCacheBytes < 0 || cfg.WriterSealCacheBytes > 0 && (cfg.IntakeCheckpointPrefix == "" || cfg.Archive != nil || cfg.RemoteRetention != "" && cfg.RemoteRetention != prompart.S3RetentionOff || cfg.reclaim != nil) {
+		return nil, errors.New("Prometheus writer seal cache requires S3 intake checkpoints without local archiving or remote retention")
 	}
 	if cfg.Archive != nil && (cfg.Archive.Interval <= 0 || cfg.Archive.MinAge < 0) || len(cfg.Cutover) != 0 && cfg.Archive == nil {
 		return nil, errors.New("invalid writable Prometheus archive policy")
@@ -324,6 +331,16 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 	}
+	if cfg.WriterSealCacheBytes > 0 {
+		archives, err := promCommittedFiles(p.archive.dir, "archive", true)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if len(archives) != 0 {
+			return nil, errors.New("Prometheus writer seal cache cannot open existing local archives")
+		}
+		p.writerCache = &promWriterCache{budget: uint64(cfg.WriterSealCacheBytes)}
+	}
 	if cfg.reclaim != nil {
 		outbox := p.blockPublication
 		guard := cfg.reclaim.guard
@@ -356,7 +373,11 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 	}
-	if err := p.recover(ctx); err != nil {
+	recoveryErr := p.recover(ctx)
+	p.recoveryCheckpointCodec.Close()
+	p.recoveryCheckpointCodec = prompart.IntakeCheckpointCodec{}
+	p.remoteCheckpoints = nil
+	if err := recoveryErr; err != nil {
 		return nil, err
 	}
 	if p.fullCheckpoint != nil {
@@ -1018,7 +1039,7 @@ func (p *PrometheusStore) startSeal() {
 			}
 		}
 		done <- result
-		if result.err == nil && p.blockPublication != nil {
+		if result.err == nil && p.blockPublication != nil && p.writerCache == nil {
 			p.blockPublication.noteSeal(last)
 		}
 	}(p.sealing)
@@ -1036,6 +1057,9 @@ func (p *PrometheusStore) finishSeal(result promSealResult) {
 		p.archive.recent = append(p.archive.recent, promArchiveInput{file, p.sealed + 1, result.seal})
 	}
 	p.sealed = result.last
+	if p.writerCache != nil {
+		p.blockPublication.noteSeal(result.last)
+	}
 	p.checkpointChain = result.checkpoint
 	if result.retired.through != 0 {
 		p.retired = result.retired

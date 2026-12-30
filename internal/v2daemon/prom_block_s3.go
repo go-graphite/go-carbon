@@ -63,6 +63,9 @@ func (p *PrometheusStore) openBlockPublication(cfg PrometheusConfig) error {
 		p.blockPublication.catalog = &promCatalogPublication{prefix: upload.CatalogPrefix}
 	}
 	p.blockPublication.checkpoint.Store(p.checkpointRemote)
+	if cfg.WriterSealCacheBytes > 0 {
+		p.blockPublication.through.Store(p.checkpointRemote)
+	}
 	return nil
 }
 
@@ -197,7 +200,12 @@ func (p *PrometheusStore) publishCompletedSeals(ctx context.Context, target uint
 		}
 	}
 	if p.checkpointPrefix != "" && outbox.checkpoint.Load() < target {
-		return p.publishIntakeCheckpoints(ctx, target)
+		if err := p.publishIntakeCheckpoints(ctx, target); err != nil {
+			return err
+		}
+	}
+	if p.writerCache != nil {
+		return p.trimWriterCache(ctx)
 	}
 	return nil
 }

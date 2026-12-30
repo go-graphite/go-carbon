@@ -188,7 +188,12 @@ func readOwnerMembership(ctx context.Context, root *os.Root, d partDescriptor, r
 	if err = errors.Join(err, f.Close()); err != nil {
 		return nil, err
 	}
-	if uint64(len(raw)) != ref.Bytes || string(raw[:len(ownerMembershipMagic)]) != ownerMembershipMagic || sha256.Sum256(raw) != ref.SHA256 {
+	return parseOwnerMembership(d, ref, raw)
+}
+
+func parseOwnerMembership(d partDescriptor, ref blob, raw []byte) (*ownerMembershipIndex, error) {
+	invalid := errors.New("invalid float seal membership index")
+	if len(raw) < len(ownerMembershipMagic) || d.SourceRows > uint64(len(raw)-len(ownerMembershipMagic)) || uint64(len(raw)) != ref.Bytes || string(raw[:len(ownerMembershipMagic)]) != ownerMembershipMagic || sha256.Sum256(raw) != ref.SHA256 {
 		return nil, invalid
 	}
 	start, end := len(ownerMembershipMagic), len(ownerMembershipMagic)+int(d.SourceRows)

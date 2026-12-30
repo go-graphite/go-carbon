@@ -142,7 +142,13 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 		}
 		p.fullCheckpoint = &full
 	}
-	if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, raw []byte) error {
+	if p.writerCache != nil {
+		p.remoteCheckpoints = make(map[uint64]promRemoteCheckpoint)
+	}
+	if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, increment prompart.IntakeCheckpointIncrement, raw []byte) error {
+		if p.writerCache != nil && ref.Through < frontier.Checkpoint {
+			return p.rememberRemoteCheckpoint(ref, increment, raw)
+		}
 		return p.installIntakeCheckpoint(ref.Through, raw)
 	}); err != nil {
 		return err
@@ -150,7 +156,7 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 	return p.restoreIntakeCheckpointSuffix(ctx, requireExisting, frontier)
 }
 
-func (p *PrometheusStore) walkIntakeCheckpoints(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, visit func(prompart.IntakeRetiredLink, []byte) error) error {
+func (p *PrometheusStore) walkIntakeCheckpoints(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, visit func(prompart.IntakeRetiredLink, prompart.IntakeCheckpointIncrement, []byte) error) error {
 	outbox := p.blockPublication
 	var codec prompart.IntakeCheckpointCodec
 	defer codec.Close()
@@ -166,7 +172,9 @@ func (p *PrometheusStore) walkIntakeCheckpoints(ctx context.Context, frontier pr
 		var raw []byte
 		var err error
 		ref := prompart.IntakeRetiredLink{Through: last, Digest: digest}
+		var current prompart.IntakeCheckpointIncrement
 		if last == increment.Through {
+			current = increment
 			ref.Digest, ref.Compressed = increment.Digest, true
 			var body []byte
 			body, err = outbox.publisher.ReadIntakeCheckpointIncrement(ctx, p.checkpointPrefix, p.id, increment, promCheckpointLimit)
@@ -183,7 +191,7 @@ func (p *PrometheusStore) walkIntakeCheckpoints(ctx context.Context, frontier pr
 		if err != nil || link.digest != digest || link.first-1 < floor || increment.Through >= link.first {
 			return fmt.Errorf("%w: S3 link through %d", errPromCheckpoint, last)
 		}
-		if err := visit(ref, raw); err != nil {
+		if err := visit(ref, current, raw); err != nil {
 			return err
 		}
 		last, digest = link.first-1, link.prior
@@ -256,8 +264,14 @@ func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, req
 			if err := outbox.publisher.VerifySealCommit(ctx, p.id, last, seal.ManifestDigest()); err != nil {
 				return err
 			}
-		} else if err := outbox.publisher.RestoreIntakeSeal(ctx, dir, p.id, through+1, last); err != nil {
-			return fmt.Errorf("restore S3 seal %d: %w", last, err)
+		} else {
+			restore := outbox.publisher.RestoreIntakeSeal
+			if p.writerCache != nil && last <= frontier.Checkpoint {
+				restore = outbox.publisher.RestoreIntakeSealReference
+			}
+			if err := restore(ctx, dir, p.id, through+1, last); err != nil {
+				return fmt.Errorf("restore S3 seal %d: %w", last, err)
+			}
 		}
 		through = last
 		foundCheckpoint = foundCheckpoint || last == frontier.Checkpoint

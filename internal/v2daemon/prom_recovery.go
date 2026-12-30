@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"sync"
@@ -350,8 +349,7 @@ func (p *PrometheusStore) openCheckpoints(ctx context.Context, pool *promRecover
 		if view.err != nil || coveredByBase {
 			return
 		}
-		view.checkpoint, view.compressed, view.err = readPromCheckpoint(
-			filepath.Join(p.checkpointDir(view.file.sequence), promCheckpointName))
+		view.checkpoint, view.compressed, view.err = p.readWriterCheckpoint(ctx, view.file.sequence)
 	}, func(view *promRecoveryView) error {
 		if full != nil && view.file.sequence <= full.Through {
 			if view.file.sequence == full.Through && view.seal.ManifestDigest() != full.manifest {

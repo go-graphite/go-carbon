@@ -163,7 +163,7 @@ func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.Flo
 		return zero, err
 	}
 	compact := p.compactLocalCheckpoints()
-	if !compact {
+	if !compact && p.writerCache == nil {
 		if err := prompart.WriteFloatSealIndexes(ctx, dir, seal, portable); err != nil {
 			return zero, err
 		}

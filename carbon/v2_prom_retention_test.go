@@ -68,6 +68,9 @@ path-style = true
 		{"reclaim expiry", common + checkpoint + stores + section + "'reclaim'\ncatalog-prefix = 'compact'\nretention-window = '720h'\n", "", prompart.S3RetentionReclaim},
 		{"off with expiry", common + checkpoint + stores + section + "'off'\nretention-window = '720h'\n", "retention-window requires a managed catalog", ""},
 		{"negative window", common + checkpoint + stores + section + "'observe'\ncatalog-prefix = 'compact'\nretention-window = '-1h'\n", "retention-window requires", ""},
+		{"writer cache while off", common + checkpoint + "writer-seal-cache-bytes = 1\n" + stores + section + "'off'\n", "", prompart.S3RetentionOff},
+		{"writer cache with observe", common + checkpoint + "writer-seal-cache-bytes = 1\n" + stores + section + "'observe'\n", "writer-seal-cache-bytes requires", ""},
+		{"writer cache with reclaim", common + checkpoint + "writer-seal-cache-bytes = 1\n" + stores + section + "'reclaim'\ncatalog-prefix = 'compact'\nretention-window = '720h'\n", "writer-seal-cache-bytes requires", ""},
 		{"mismatched buckets", common + checkpoint + strings.Replace(stores, `bucket = "test"`, `bucket = "other"`, 1) +
 			section + "'observe'\n", "must share an S3 destination", ""},
 	} {

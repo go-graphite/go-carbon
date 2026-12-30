@@ -19,6 +19,7 @@ type lazyFloatPart struct {
 	dir, index string
 	digest     v2part.Digest
 	indexed    bool
+	remote     *remoteFloatPart
 
 	gate   chan struct{}
 	opened *sealedPart
@@ -77,6 +78,14 @@ func (l *lazyFloatPart) open(ctx context.Context, d partDescriptor) (*sealedPart
 	}
 	if l.opened != nil {
 		return l.opened, ctx.Err()
+	}
+	if l.remote != nil {
+		part, err := l.remote.open(ctx, d)
+		if err != nil {
+			return nil, err
+		}
+		l.opened = &part
+		return l.opened, nil
 	}
 	root, err := os.OpenRoot(l.dir)
 	if err != nil {

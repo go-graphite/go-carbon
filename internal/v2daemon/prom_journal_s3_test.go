@@ -1,6 +1,7 @@
 package v2daemon
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -159,6 +160,10 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		}
 		w.Header().Set("ETag", current.etag)
 		w.Header().Set("Last-Modified", current.modified.UTC().Format(http.TimeFormat))
+		if r.Header.Get("Range") != "" {
+			http.ServeContent(w, r, key, current.modified, bytes.NewReader(current.data))
+			return
+		}
 		w.Header().Set("X-Amz-Checksum-Sha256", current.checksum)
 		_, _ = w.Write(current.data)
 	case http.MethodPut:

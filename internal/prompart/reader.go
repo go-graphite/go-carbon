@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
@@ -33,6 +34,7 @@ type Reader struct {
 	floatArchived          int              // Archived and uploaded prefix of the committed blocks.
 	floatSealEnds          map[string]int64 // Per-tenant exclusive high watermark across committed seals.
 	floatOwner             bool
+	trackSealAccess        bool
 	activePostings         byteCache[activePostingsKey, *activePostings]
 	activeRetireVersion    uint64
 	caches                 *readCaches
@@ -49,6 +51,7 @@ type Reader struct {
 }
 
 type sealedBlock struct {
+	sealAccess     *atomic.Int64
 	uploaded       bool     // Independent of the native journal and seal sequence.
 	archiveLease   *os.File // Pins local sparse fallbacks through a detach.
 	manifest       importedInventory
@@ -443,7 +446,10 @@ func (b sealedBlock) close() error {
 		}
 		if part.floatLazy != nil && part.floatLazy.opened != nil {
 			open := part.floatLazy.opened
-			err = errors.Join(err, open.data.Close(), open.floatIndex.close())
+			if open.data != nil {
+				err = errors.Join(err, open.data.Close())
+			}
+			err = errors.Join(err, open.floatIndex.close())
 		}
 		err = errors.Join(err, part.floatIndex.close())
 		if part.data != nil {
@@ -534,6 +540,15 @@ func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]seale
 	if blocks == nil {
 		r.mu.RUnlock()
 		return nil, selectPlan{}, os.ErrClosed
+	}
+	if r.trackSealAccess {
+		now := time.Now().UnixNano()
+		for _, block := range blocks {
+			if block.sealAccess != nil && plan.matchesBlock(block) {
+				for previous := block.sealAccess.Load(); previous < now && !block.sealAccess.CompareAndSwap(previous, now); previous = block.sealAccess.Load() {
+				}
+			}
+		}
 	}
 	if r.caches != nil && r.caches.postings.budget > 0 {
 		plan.postingsID = matcherKey(plan.matchers)
