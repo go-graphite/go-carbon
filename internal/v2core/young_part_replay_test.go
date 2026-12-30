@@ -45,11 +45,12 @@ func retainYoungPart(plan plannedRollupPart) (youngPart, error) {
 		}
 	}
 	p := youngPart{
-		descriptor: youngPlanDescriptor(plan),
+		descriptor: plan.Spec.Descriptor(),
 		metrics:    make([]youngPartMetric, 0, metrics),
 		records:    make([]sealrollup.Record, 0, records),
 		envelopes:  make([]byte, 0, envelopeBytes),
 	}
+	p.descriptor.DictGeneration = plan.Generation
 	for _, segment := range plan.Segments {
 		for _, kv := range segment {
 			if kv.record != nil {

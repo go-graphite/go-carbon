@@ -53,18 +53,6 @@ const youngIndexStride = 64
 
 func youngMetricID(shard uint16, local uint32) uint64 { return uint64(shard)<<32 | uint64(local) }
 
-func youngPlanDescriptor(plan plannedRollupPart) v2part.Descriptor {
-	spec := plan.Spec
-	return v2part.Descriptor{
-		Scope: spec.Scope, Encoding: spec.Encoding, Source: spec.Source, DictGeneration: plan.Generation,
-		Coverage: v2part.Coverage{
-			MinClock: spec.MinClock, MinTime: spec.MinTime, MaxTime: spec.MaxTime,
-			MinExpiry: spec.MinExpiry, MaxExpiry: spec.MaxExpiry,
-			Policies: slices.Clone(spec.Policies),
-		},
-	}
-}
-
 func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 	if plan.Generation == 0 {
 		return nil, errors.New("packed young part requires ID keys")
@@ -73,7 +61,9 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 		return nil, errYoungPacked
 	}
 	v2part.RegisterPolicies(plan.Spec.Policies)
-	d := youngPlanDescriptor(plan)
+	d := plan.Spec.Descriptor()
+	d.DictGeneration = plan.Generation
+	d.Coverage.Policies = slices.Clone(d.Coverage.Policies)
 	var tuples int
 	for _, segment := range plan.Segments {
 		tuples += len(segment)
@@ -119,8 +109,9 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 				d.VShards = append(d.VShards, kv.vshard)
 			}
 			slab = binary.AppendUvarint(slab, key-prior)
-			slab = binary.AppendUvarint(slab, uint64(i-start))
 			prior = key
+			countAt := len(slab)
+			slab = binary.AppendUvarint(slab, uint64(i-start)<<1)
 			config := &policy.Config
 			if md.Frontier.Policy == policy.Digest && md.ID == PackID(group, kv.vshard, kv.rank) {
 				slab = appendYoungPackedMetadata(slab, md, partTime, d.Source.MinOrder)
@@ -137,16 +128,23 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 				}
 			}
 			rows := segment[start:i]
-			summary := youngSummaryOrders(d.Source.Seq, config, &md, len(rows), func(j int) *sealrollup.Record {
-				return rows[j].record
-			})
+			var orders v2part.OrderEncoding
+			if len(rows) > 1 && d.Source.Seq != 0 && summaryPolicy(*config, &md) {
+				orders, _ = sealOrderEncoding(i-start+1, func(j int) (*sealrollup.Record, []byte) {
+					kv := segment[start+j]
+					return kv.record, kv.value
+				}, true)
+			}
+			if orders == v2part.SummaryOrders {
+				slab[countAt] |= 1 // Keep the native order encoding for spills.
+			}
 			var runOrder uint64
 			for j, row := range rows {
 				if row.record.Sample.Time < math.MinInt64/4 || row.record.Sample.Time > math.MaxInt64/4 {
 					return nil, errYoungPacked
 				}
 				order := row.record.Order
-				if summary {
+				if orders == v2part.SummaryOrders {
 					// Certified slots use fixed-size runs in the native first seal.
 					// Match its decoded orders for both readers and merge inputs.
 					if j%v2part.MaxDenseSlots == 0 {
@@ -174,21 +172,6 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 	}
 	d.Bytes = uint64(len(slab))
 	return &packedYoungPart{descriptor: d, slab: slab, group: group, policy: policy, checkpoints: checkpoints, hasExpiry: hasExpiry}, nil
-}
-
-func youngSummaryOrders(seq uint64, config *sealrollup.Config, md *RollupMetadata, n int, at func(int) *sealrollup.Record) bool {
-	if n < 2 || seq == 0 || !summaryPolicy(*config, md) {
-		return false // singletons have the same exact and summary encoding
-	}
-	var prior *sealrollup.Record
-	for i := range n {
-		r := at(i)
-		if !summarySealRecord(prior, r) {
-			return false
-		}
-		prior = r
-	}
-	return true
 }
 
 func appendYoungPackedMetadata(out []byte, md RollupMetadata, partTime int64, minOrder uint64) []byte {
@@ -256,6 +239,7 @@ type youngPackedDecoder struct {
 	config   *sealrollup.Config
 	md       RollupMetadata
 	rows     []sealrollup.Record
+	orders   v2part.OrderEncoding
 	bad      bool
 }
 
@@ -299,7 +283,12 @@ func (d *youngPackedDecoder) readMetric() (bool, error) {
 		return false, errYoungPacked
 	}
 	d.key += delta
-	n := d.uvarint()
+	count := d.uvarint()
+	n := count >> 1
+	d.orders = v2part.ExactOrders
+	if count&1 != 0 {
+		d.orders = v2part.SummaryOrders
+	}
 	tag := d.uvarint()
 	d.config = &d.policy.Config
 	if tag == 0 {
@@ -437,13 +426,12 @@ func setYoungCursorRows(c *mergeCursor, shard uint16, local uint32, records []se
 		for hi < len(records) && hi-lo < v2part.MaxDenseSlots && records[hi].Archive == r.Archive {
 			hi++
 		}
-		if hi < len(records) && records[hi].Archive == r.Archive && records[hi].Slot == records[hi-1].Slot {
-			for hi > lo && records[hi-1].Slot == records[hi].Slot {
-				hi--
+		if hi < len(records) && records[hi].Archive == r.Archive {
+			end, err := v2part.DenseRunBoundary(records[lo:hi], records[hi].Slot)
+			if err != nil {
+				return err
 			}
-			if hi == lo {
-				return errors.New("young-part slot versions exceed a dense run")
-			}
+			hi = lo + end
 		}
 		plain := r.Kind == sealrollup.KindRaw
 		for j := lo + 1; plain && j < hi; j++ {
@@ -458,12 +446,7 @@ func setYoungCursorRows(c *mergeCursor, shard uint16, local uint32, records []se
 // Spill uses the ordinary seal writer and its order encoding.
 func (p *packedYoungPart) writeSeal(path string) (v2part.Descriptor, error) {
 	d := p.descriptor
-	spec := v2part.Spec{
-		Scope: d.Scope, Encoding: d.Encoding, Source: d.Source,
-		MinClock: d.Coverage.MinClock, MinTime: d.Coverage.MinTime, MaxTime: d.Coverage.MaxTime,
-		MinExpiry: d.Coverage.MinExpiry, MaxExpiry: d.Coverage.MaxExpiry, Policies: d.Coverage.Policies,
-	}
-	w, err := newPlannedRollupWriter(path, spec, d.DictGeneration)
+	w, err := newPlannedRollupWriter(path, d.Spec(), d.DictGeneration)
 	if err != nil {
 		return v2part.Descriptor{}, err
 	}
@@ -480,13 +463,7 @@ func (p *packedYoungPart) writeSeal(path string) (v2part.Descriptor, error) {
 		}
 		key := decoder.key - 1
 		shard, local := uint16(key>>32), uint32(key)
-		orders := v2part.ExactOrders
-		if youngSummaryOrders(d.Source.Seq, decoder.config, &decoder.md, len(decoder.rows), func(i int) *sealrollup.Record {
-			return &decoder.rows[i]
-		}) {
-			orders = v2part.SummaryOrders
-		}
-		if err := w.SetOrderEncoding(orders); err != nil {
+		if err := w.SetOrderEncoding(decoder.orders); err != nil {
 			return v2part.Descriptor{}, err
 		}
 		for i := range decoder.rows {

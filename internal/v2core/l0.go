@@ -395,19 +395,19 @@ func l0FileSequence(path string) (uint64, error) {
 	return seq, nil
 }
 
-// retireCoveredL0 takes sequence-ordered paths and unlinks only the prefix
-// named by the synced owner frontier. A later seal may still need its L0.
-func retireCoveredL0(files []string, through uint64) error {
-	for i, path := range files {
-		seq, err := l0FileSequence(path)
+// discardCoveredL0 drops the ordered prefix covered by the synced frontier.
+func discardCoveredL0(files []string, through uint64) ([]string, error) {
+	i := 0
+	for ; i < len(files); i++ {
+		seq, err := l0FileSequence(files[i])
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if seq > through {
-			return unlinkL0(files[:i])
+			break
 		}
 	}
-	return unlinkL0(files)
+	return files[i:], unlinkL0(files[:i])
 }
 
 // writeL0 publishes one run file through a temporary name and a rename.
@@ -474,27 +474,15 @@ func (e *coreEngine) LoadL0(keep func(owner int, b *Batch) (bool, error)) error 
 	for owner, o := range e.owners {
 		files := o.l0Files
 		o.l0Files = nil
-		if len(files) == 0 {
-			continue
-		}
-		through := o.frontier.Load().L0Through
-		if through != 0 {
-			if err := retireCoveredL0(files, through); err != nil {
+		if through := o.frontier.Load().L0Through; through != 0 {
+			var err error
+			files, err = discardCoveredL0(files, through)
+			if err != nil {
 				return err
 			}
-			for len(files) != 0 {
-				seq, err := l0FileSequence(files[0])
-				if err != nil {
-					return err
-				}
-				if seq > through {
-					break
-				}
-				files = files[1:]
-			}
-			if len(files) == 0 {
-				continue
-			}
+		}
+		if len(files) == 0 {
+			continue
 		}
 		batches, err := readL0(files)
 		if err != nil {

@@ -43,9 +43,9 @@ func (p *packedYoungPart) release() {
 }
 
 type sealCoverage struct {
-	files    []string
-	replayed bool
-	young    bool
+	files   []string
+	through uint64 // zero when the head includes replayed applications
+	young   bool
 }
 
 type youngSeal struct {
@@ -64,7 +64,7 @@ func (o *coreOwner) tryPublishYoung(plan coreSealPlan, points int, next coreFron
 	inventory, moved := o.gc.inventory, o.gc.moveEpoch != 0
 	o.gc.mu.Unlock()
 	var charge uint64
-	if coverage != nil && len(coverage.files) != 0 && !coverage.replayed && !moved && len(plan.Parts) != 0 && len(plan.Baseline) == 0 {
+	if coverage != nil && coverage.through != 0 && !moved && len(plan.Parts) != 0 && len(plan.Baseline) == 0 {
 		// Copied and unrouted legacy bindings use a different read path.
 		for _, d := range inventory.bindings {
 			if len(d.VShards) == 0 {
@@ -86,7 +86,7 @@ func (o *coreOwner) tryPublishYoung(plan coreSealPlan, points int, next coreFron
 			seal.parts = append(seal.parts, p)
 			charge += p.charge
 		}
-		seal.files = coverage.files
+		seal.files, seal.next.L0Through = coverage.files, coverage.through
 		for {
 			if o.youngBudget.reserve(charge) {
 				for _, p := range seal.parts {
@@ -111,7 +111,7 @@ func (o *coreOwner) tryPublishYoung(plan coreSealPlan, points int, next coreFron
 			if len(o.youngSeals) == 0 {
 				break
 			}
-			if err := o.installYoungPrefix(1, nil, false); err != nil {
+			if err := o.installYoungPrefix(1, nil); err != nil {
 				return false, err
 			}
 		}
@@ -131,7 +131,7 @@ func (o *coreOwner) flushYoung() error {
 
 func (o *coreOwner) flushYoungLocked() error {
 	for len(o.youngSeals) != 0 {
-		if err := o.installYoungPrefix(1, nil, false); err != nil {
+		if err := o.installYoungPrefix(1, nil); err != nil {
 			return err
 		}
 	}
@@ -181,9 +181,9 @@ func (o *coreOwner) mergeYoung(stop <-chan struct{}, full bool) (bool, error) {
 	}
 	mergeInflight.Add(total)
 	defer mergeInflight.Add(0 - total)
-	err = o.installYoungPrefix(count, stop, count > 1)
+	err = o.installYoungPrefix(count, stop)
 	if errors.Is(err, v2part.ErrPartSizeLimit) {
-		err = o.installYoungPrefix(1, stop, false)
+		err = o.installYoungPrefix(1, stop)
 	}
 	if errors.Is(err, context.Canceled) {
 		return false, nil
@@ -191,38 +191,23 @@ func (o *coreOwner) mergeYoung(stop <-chan struct{}, full bool) (bool, error) {
 	return err == nil, err
 }
 
-type youngScope struct {
-	group     v2part.Group
-	partition int64
-}
-
 // installYoungPrefix requires fileMu. All output links precede the synced
 // binding and frontier batch. The inventory swap and reader pins share gc.mu.
-func (o *coreOwner) installYoungPrefix(count int, stop <-chan struct{}, merge bool) error {
+func (o *coreOwner) installYoungPrefix(count int, stop <-chan struct{}) error {
 	seals := o.youngSeals[:count]
 	frontier := o.frontier.Load()
 	next := seals[count-1].next
-	next.L0Through = frontier.L0Through
-	scopes := make(map[youngScope][]*packedYoungPart)
-	var ordered []youngScope
+	scopes := make(map[mergeScope][]*packedYoungPart)
+	var ordered []mergeScope
 	var partCount int
 	for i, seal := range seals {
 		if seal.next.NextPart != frontier.NextPart+uint64(i)+1 {
 			return errors.New("young seal coverage is not a frontier prefix")
 		}
-		for _, file := range seal.files {
-			seq, err := l0FileSequence(file)
-			if err != nil {
-				return err
-			}
-			if seq <= next.L0Through {
-				return fmt.Errorf("invalid young L0 coverage at %s", file)
-			}
-			next.L0Through = seq
-		}
+
 		for _, p := range seal.parts {
 			partCount++
-			key := youngScope{p.descriptor.Scope.Group, p.descriptor.Scope.Partition}
+			key := mergeScope{p.descriptor.Scope.Group, p.descriptor.Scope.Partition}
 			if len(scopes[key]) == 0 {
 				ordered = append(ordered, key)
 			}
@@ -230,6 +215,9 @@ func (o *coreOwner) installYoungPrefix(count int, stop <-chan struct{}, merge bo
 		}
 	}
 
+	if next.L0Through <= frontier.L0Through {
+		return errors.New("young L0 coverage did not advance")
+	}
 	stage, err := os.MkdirTemp(o.dir, ".merge-")
 	if err != nil {
 		return err
@@ -260,7 +248,7 @@ func (o *coreOwner) installYoungPrefix(count int, stop <-chan struct{}, merge bo
 		path := filepath.Join(stage, fmt.Sprintf("output-%03d.sst", i))
 		var d v2part.Descriptor
 		var inputs []v2part.Descriptor
-		if merge && len(parts) > 1 {
+		if len(parts) > 1 {
 			for _, p := range parts {
 				inputs = append(inputs, p.descriptor)
 			}
@@ -292,9 +280,6 @@ func (o *coreOwner) installYoungPrefix(count int, stop <-chan struct{}, merge bo
 		if err != nil {
 			return err
 		}
-		if err := batch.Set(binding.Key, binding.Value, nil); err != nil {
-			return err
-		}
 		bindings = append(bindings, binding)
 	}
 	if err := syncRetainedParts(o.dir); err != nil {
@@ -304,7 +289,7 @@ func (o *coreOwner) installYoungPrefix(count int, stop <-chan struct{}, merge bo
 	if err != nil {
 		return err
 	}
-	if err := batch.Set(coreMetaKey, meta, nil); err != nil {
+	if err := stageSealBindings(batch, bindings, meta); err != nil {
 		return err
 	}
 	o.gc.mu.Lock()
@@ -326,13 +311,8 @@ func (o *coreOwner) installYoungPrefix(count int, stop <-chan struct{}, merge bo
 	if o.stage != nil {
 		o.stage("young-output-installed")
 	}
-	var files []string
-	for _, seal := range o.youngSeals {
-		files = append(files, seal.files...)
-	}
-	// Queued suffix seals remain covered only by L0.
-	err = retireCoveredL0(files, next.L0Through)
 	for _, seal := range seals {
+		err = errors.Join(err, unlinkL0(seal.files))
 		o.durableSeals.Add(1)
 		o.sealNames.Add(seal.names)
 		o.sealPoints.Add(seal.points)
@@ -340,9 +320,7 @@ func (o *coreOwner) installYoungPrefix(count int, stop <-chan struct{}, merge bo
 			p.release()
 		}
 	}
-	copy(o.youngSeals, o.youngSeals[count:])
-	clear(o.youngSeals[len(o.youngSeals)-count:])
-	o.youngSeals = o.youngSeals[:len(o.youngSeals)-count]
+	o.youngSeals = slices.Delete(o.youngSeals, 0, count)
 	if err == nil && o.stage != nil {
 		o.stage("young-l0-retired")
 	}

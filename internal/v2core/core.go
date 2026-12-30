@@ -1151,7 +1151,11 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		frozen := o.view(&pend)
 		next.ArchiveClock = frozen.maxClock(next.ArchiveClock)
 		next.NextPart++
-		return sealFlight{rows: head, points: headPoints, oldest: headOldest, pending: frozen, next: next, coverage: sealCoverage{files: l0Cover, replayed: l0Loaded}, reported: min(publishedBatches, pend.n), expiries: headExpiries}, nil
+		coverage := sealCoverage{files: l0Cover}
+		if !l0Loaded && len(l0Cover) != 0 {
+			coverage.through = o.l0Next - 1
+		}
+		return sealFlight{rows: head, points: headPoints, oldest: headOldest, pending: frozen, next: next, coverage: coverage, reported: min(publishedBatches, pend.n), expiries: headExpiries}, nil
 	}
 	resetHead := func(rows []row) {
 		// Readers can pin the old pending prefix. The next head owns fresh slices.
@@ -1905,12 +1909,7 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 		// Descriptors and frontier only: one synced batch (one WAL fsync), as
 		// merges publish, instead of two staged SSTs, a directory and a
 		// manifest sync. The batch is atomic, like the single manifest edit.
-		for _, kv := range descriptors {
-			if err = batch.Set(kv.Key, kv.Value, nil); err != nil {
-				return 0, err
-			}
-		}
-		if err = batch.Set(coreMetaKey, meta, nil); err != nil {
+		if err = stageSealBindings(batch, descriptors, meta); err != nil {
 			return 0, err
 		}
 		total += uint64(len(batch.Repr()))

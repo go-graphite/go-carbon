@@ -94,6 +94,15 @@ func parseSealedBinding(key string, value []byte) (*v2part.Descriptor, error) {
 	return &d, nil
 }
 
+func stageSealBindings(batch *pebble.Batch, bindings []sealedPartBinding, meta []byte) error {
+	for _, b := range bindings {
+		if err := batch.Set(b.Key, b.Value, nil); err != nil {
+			return err
+		}
+	}
+	return batch.Set(coreMetaKey, meta, nil)
+}
+
 // retainSealedPart links a synced part into dir/parts and writes its sidecar.
 // The caller syncs dir/parts once (syncRetainedParts) before it binds any
 // returned descriptor; the owner open made the parts/ entry itself durable.

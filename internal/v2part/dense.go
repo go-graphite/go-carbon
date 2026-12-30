@@ -1062,6 +1062,19 @@ func (w *DenseWriter) set(key, value []byte) error {
 	return w.appendRecord(key, k, r, false)
 }
 
+// DenseRunBoundary leaves the next slot's versions together when a run is full.
+// The caller passes a nonempty prefix of one archive and the next slot.
+func DenseRunBoundary(records []sealrollup.Record, nextSlot int64) (int, error) {
+	n := len(records)
+	for n > 0 && records[n-1].Slot == nextSlot {
+		n--
+	}
+	if n == 0 {
+		return 0, errors.New("slot versions exceed a dense run")
+	}
+	return n, nil
+}
+
 // appendRecord starts a run at key, or at k's formatted key when key is nil.
 func (w *DenseWriter) appendRecord(key []byte, k Key, r sealrollup.Record, distinct bool) error {
 	if w.legacyKinds && !distinct {
@@ -1082,15 +1095,13 @@ func (w *DenseWriter) appendRecord(key []byte, k Key, r sealrollup.Record, disti
 	var carry []sealrollup.Record
 	if len(w.records) > 0 && (!SameMetric(k, w.key) || k.Archive != w.key.Archive || len(w.records) == MaxDenseSlots) {
 		// A full run never splits one slot's versions: they start the next run.
-		if g := len(w.records); g == MaxDenseSlots && SameMetric(k, w.key) && k.Archive == w.key.Archive && w.records[g-1].Slot == r.Slot {
-			for g > 0 && w.records[g-1].Slot == r.Slot {
-				g--
+		if len(w.records) == MaxDenseSlots && SameMetric(k, w.key) && k.Archive == w.key.Archive && w.records[len(w.records)-1].Slot == r.Slot {
+			end, err := DenseRunBoundary(w.records, r.Slot)
+			if err != nil {
+				return err
 			}
-			if g == 0 {
-				return errors.New("slot versions exceed a dense run")
-			}
-			carry = slices.Clone(w.records[g:])
-			w.records = w.records[:g]
+			carry = slices.Clone(w.records[end:])
+			w.records = w.records[:end]
 		}
 		if e := w.flush(); e != nil {
 			return e

@@ -137,7 +137,7 @@ func (d Descriptor) Validate() error {
 	if d.Version != wantVersion || d.KeyVersion != wantKey {
 		return errors.New("unsupported part schema/key version")
 	}
-	if err := validateSpec(d.spec()); err != nil {
+	if err := validateSpec(d.Spec()); err != nil {
 		return err
 	}
 	if d.Bytes == 0 || d.SHA256 == (Digest{}) || d.Coverage.Names == 0 || d.Coverage.Records < d.Coverage.Names {
@@ -170,8 +170,18 @@ func (d Descriptor) Validate() error {
 	return nil
 }
 
-func (d Descriptor) spec() Spec {
+// Spec returns the input coverage and identity for rewriting this part.
+func (d Descriptor) Spec() Spec {
 	return Spec{Scope: d.Scope, Encoding: d.Encoding, Source: d.Source, MinClock: d.Coverage.MinClock, MinTime: d.Coverage.MinTime, MaxTime: d.Coverage.MaxTime, Policies: d.Coverage.Policies, MinExpiry: d.Coverage.MinExpiry, MaxExpiry: d.Coverage.MaxExpiry}
+}
+
+// Descriptor starts the descriptor for a part before its records are written.
+// The writer owns validation, physical keys, counts and byte checksums.
+func (s Spec) Descriptor() Descriptor {
+	return Descriptor{Scope: s.Scope, Encoding: s.Encoding, Source: s.Source, Coverage: Coverage{
+		MinClock: s.MinClock, MinTime: s.MinTime, MaxTime: s.MaxTime,
+		Policies: s.Policies, MinExpiry: s.MinExpiry, MaxExpiry: s.MaxExpiry,
+	}}
 }
 
 func canonicalPolicies(in []ArchivePolicy) ([]ArchivePolicy, error) {

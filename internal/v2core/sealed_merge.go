@@ -218,13 +218,14 @@ func (e *coreEngine) ForceMerge() (int, error) {
 // ratio inputs; aged windows need only the size balance. The ratio is the fan-in, sixteen, at every size, so
 // new seals fold into a small part less often, cutting rewrite volume. The cheapest qualifying range merges first.
 
+type mergeScope struct {
+	group     v2part.Group
+	partition int64
+}
+
 // full keeps adjacency and the byte cap, but ignores background ratios and fan-in.
 func (o *coreOwner) selectMergeLimit(snapshot *pebble.Snapshot, limit uint64, full bool) ([]v2part.Descriptor, error) {
-	type scope struct {
-		group     v2part.Group
-		partition int64
-	}
-	scopes := map[scope][]v2part.Descriptor{}
+	scopes := map[mergeScope][]v2part.Descriptor{}
 	o.gc.mu.Lock()
 	inventory := o.gc.inventory
 	o.gc.mu.Unlock()
@@ -244,12 +245,12 @@ func (o *coreOwner) selectMergeLimit(snapshot *pebble.Snapshot, limit uint64, fu
 		if origin.Class != LivePart {
 			continue
 		}
-		s := scope{d.Scope.Group, d.Scope.Partition}
+		s := mergeScope{d.Scope.Group, d.Scope.Partition}
 		scopes[s] = append(scopes[s], *d)
 	}
 	var chosen []v2part.Descriptor
 	var best uint64
-	var bestScope scope
+	var bestScope mergeScope
 	for s, parts := range scopes {
 		slices.SortFunc(parts, seqCompare)
 		for i := range parts {
