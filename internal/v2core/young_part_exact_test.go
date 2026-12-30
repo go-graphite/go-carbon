@@ -49,9 +49,6 @@ func TestYoungPartReplayExact(t *testing.T) {
 		{name: "scalar", retain: retainYoungPart},
 		{name: "packed", retain: retainYoungPacked},
 	}
-	if writeYoungEncoded != nil {
-		arms = append(arms, replayArm{name: "encoded", retain: retainYoungEncoded})
-	}
 	for seal := range 3 {
 		seq := uint64(seal + 1)
 		var batches []Batch
@@ -127,13 +124,9 @@ func TestYoungPartReplayExact(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s seal %d: %v", arm.name, seq, err)
 			}
-			if seal == 0 && os.Getenv("V2_YOUNG_PART_MUTATE") == arm.name {
-				switch arm.name {
-				case "encoded":
-					retained.encoded[10] ^= 1
-				case "packed":
-					retained.packed.slab[len(retained.packed.slab)-1] ^= 1
-				}
+			if seal == 0 && arm.name == "packed" && os.Getenv("V2_YOUNG_PART_MUTATE") == "packed" {
+				slab := retained.packed.slab
+				slab[len(slab)-1] ^= 1
 			}
 			arm.parts = append(arm.parts, retained)
 		}
@@ -461,9 +454,6 @@ func scanYoungArchive(parts []youngPart, h *PolicyIdentity, archive int, end int
 }
 
 func (p *youngPart) renderMetric(target uint64) ([]sealrollup.Record, RollupMetadata, bool, error) {
-	if p.encoded != nil {
-		return p.encodedMetric(uint16(target>>32), uint32(target))
-	}
 	if p.packed != nil {
 		return p.packed.packedMetric(target)
 	}

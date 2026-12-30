@@ -97,7 +97,7 @@ func youngPartsHeap(owners []youngReplayOwner) (h youngHeldHeap) {
 		h.overhead += uint64(cap(owner.ram)) * uint64(unsafe.Sizeof(youngPart{}))
 		for _, p := range owner.ram {
 			h.payload += uint64(len(p.records))*uint64(unsafe.Sizeof(sealrollup.Record{})) +
-				uint64(len(p.envelopes)+len(p.encoded))
+				uint64(len(p.envelopes))
 			if p.packed != nil {
 				h.overhead += uint64(unsafe.Sizeof(*p.packed))
 				h.payload += uint64(len(p.packed.slab))
@@ -106,7 +106,7 @@ func youngPartsHeap(owners []youngReplayOwner) (h youngHeldHeap) {
 			h.index += uint64(len(p.metrics)) * uint64(unsafe.Sizeof(youngPartMetric{}))
 			h.slack += uint64(cap(p.records)-len(p.records))*uint64(unsafe.Sizeof(sealrollup.Record{})) +
 				uint64(cap(p.metrics)-len(p.metrics))*uint64(unsafe.Sizeof(youngPartMetric{})) +
-				uint64(cap(p.envelopes)-len(p.envelopes)+cap(p.encoded)-len(p.encoded))
+				uint64(cap(p.envelopes)-len(p.envelopes))
 			d := p.descriptor
 			h.overhead += uint64(cap(d.FirstKey)+cap(d.LastKey)+2*cap(d.VShards)) +
 				uint64(cap(d.Coverage.Policies))*uint64(unsafe.Sizeof(v2part.ArchivePolicy{}))
@@ -151,16 +151,13 @@ func youngReplayHeap() uint64 {
 func BenchmarkYoungPartReplay(b *testing.B) {
 	arm := os.Getenv("V2_YOUNG_PART_ARM")
 	if arm == "" {
-		b.Skip("set V2_YOUNG_PART_ARM=A, B, C or D and -benchtime=1x")
+		b.Skip("set V2_YOUNG_PART_ARM=A, B or D and -benchtime=1x")
 	}
-	if b.N != 1 || arm != "A" && arm != "B" && arm != "C" && arm != "D" {
-		b.Fatal("young-part replay requires arm A, B, C or D and -benchtime=1x")
+	if b.N != 1 || arm != "A" && arm != "B" && arm != "D" {
+		b.Fatal("young-part replay requires arm A, B or D and -benchtime=1x")
 	}
 	retain := retainYoungPart
-	switch arm {
-	case "C":
-		retain = retainYoungEncoded
-	case "D":
+	if arm == "D" {
 		retain = retainYoungPacked
 	}
 	fanin := 10

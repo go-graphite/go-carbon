@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"github.com/cockroachdb/pebble/sstable"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -24,7 +23,6 @@ type youngPart struct {
 	metrics    []youngPartMetric
 	records    []sealrollup.Record
 	envelopes  []byte
-	encoded    []byte
 	packed     *packedYoungPart
 }
 
@@ -98,25 +96,16 @@ func (p *youngPart) openScalar(output v2part.PartID) (*mergeCursor, error) {
 
 func mergeYoungParts(path string, parts []youngPart, retire, bound int64, prefix bool, identities *PolicyCatalog) (v2part.Descriptor, error) {
 	inputs := make([]v2part.Descriptor, len(parts))
-	var buffers sstable.BufferPool
-	if len(parts) != 0 && parts[0].encoded != nil {
-		buffers.Init(2*len(parts) + 2)
-		defer buffers.Release()
-	}
 	for i := range parts {
 		inputs[i] = parts[i].descriptor
 	}
 	return mergePartStreams(context.Background(), path, inputs, retire, bound, prefix, nil, identities.partDict(), identities,
 		func(i int, output v2part.PartID) (*mergeCursor, error) {
 			p := &parts[i]
-			switch {
-			case p.encoded != nil:
-				return p.openEncoded(output, &buffers)
-			case p.packed != nil:
+			if p.packed != nil {
 				return p.packed.openPacked(output)
-			default:
-				return p.openScalar(output)
 			}
+			return p.openScalar(output)
 		})
 }
 
