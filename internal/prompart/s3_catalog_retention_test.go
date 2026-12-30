@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -226,17 +227,90 @@ func TestS3CatalogOwnerRecordMaximumWidth(t *testing.T) {
 	}}
 	token := strings.Repeat("x", 26)
 	for _, first := range []uint64{0, c.Base.Through + 1} {
-		c.Base.FirstLoose = first
-		raw := c.appendOwner([]byte(token))
-		if len(raw)+len("released ") > intakeCheckpointOwnerLimit {
-			t.Fatalf("maximum owner record exceeds read limit: %d", len(raw))
-		}
-		parsed := &intakeCheckpointLease{binding: c.binding}
-		if got, err := parseIntakeCheckpointOwner(string(raw), parsed, false); err != nil || got != token ||
-			parsed.IntakeCheckpointFrontier != c.IntakeCheckpointFrontier {
-			t.Fatalf("owner catalog anchor round trip: %+v, %v", parsed.IntakeCheckpointFrontier, err)
+		for _, bound := range []int64{0, math.MaxInt64} {
+			c.Base.FirstLoose, c.RetainedBeforeMS = first, bound
+			raw := c.appendOwner([]byte(token))
+			if len(raw)+len("released ") > intakeCheckpointOwnerLimit {
+				t.Fatalf("maximum owner record exceeds read limit: %d", len(raw))
+			}
+			parsed := &intakeCheckpointLease{binding: c.binding}
+			if got, err := parseIntakeCheckpointOwner(string(raw), parsed, false); err != nil || got != token ||
+				parsed.IntakeCheckpointFrontier != c.IntakeCheckpointFrontier {
+				t.Fatalf("owner catalog anchor round trip: %+v, %v", parsed.IntakeCheckpointFrontier, err)
+			}
 		}
 	}
+}
+
+func TestS3CatalogExpiryKeepsReaderHoldThroughGrace(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newCatalogFixture(t)
+	var serverTime atomic.Int64
+	serverTime.Store(1_800_000_000)
+	f.store.mu.Lock()
+	f.store.now = func() time.Time { return time.Unix(serverTime.Load(), 0) }
+	f.store.mu.Unlock()
+	owner := v2part.PartID{1}
+	f.publish(t, owner, 1, 1, "one", points.Point{Timestamp: 10, Value: 1})
+	f.advance(t, owner, 1)
+	before, _, etag := f.current(t)
+	g := before.Owners[0].Generations[0]
+	pin, _ := catalogDigest(g.Manifest)
+	key := s3ObjectKey(catalogShard(testCatalog, before.Owners[0].Owner, g), "manifest", pin)
+	cfg := f.config
+	cfg.CatalogPrefix = testCatalog
+	openCatalogTestReader(t, cfg)
+	state, err := f.writer.source.readCatalogState(ctx, testCatalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var until time.Time
+	for _, hold := range state.state.Holds {
+		if hold.Kind == catalogHoldReader && slices.Contains(hold.Keys, key) {
+			until = hold.Until
+		}
+	}
+	if until.Before(time.Unix(serverTime.Load(), 0).Add(intakeRetentionMinimumGrace)) {
+		t.Fatalf("reader hold %v does not cover minimum grace", until)
+	}
+
+	after := before
+	after.Owners = slices.Clone(before.Owners)
+	after.Owners[0].RetainedBeforeMS = 11
+	after.Owners[0].Generations = nil
+	if !after.follows(before) || before.follows(after) {
+		t.Fatal("whole expiry is not a one-way catalog transition")
+	}
+	if err := f.writer.commitCatalog(ctx, testCatalog, etag, after, nil); err != nil {
+		t.Fatal(err)
+	}
+	c, err := f.writer.source.committedCatalog(ctx, testCatalog, cfg.BlockUploadsPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := IntakeCheckpointBase{Through: 1, Link: v2part.Digest{1}, Digest: v2part.Digest{2}, Catalog: c.anchor(testCatalog, owner)}
+	l := &IntakeJournalLease{checkpoint: &intakeCheckpointLease{IntakeCheckpointFrontier: IntakeCheckpointFrontier{
+		Owner: owner, Base: base, RetainedBeforeMS: 11,
+	}}}
+	plan := intakeDeletePlan{Expiry: &catalogExpiryIdentity{First: 1, Last: 1, MaxMS: 10, Manifest: g.Manifest},
+		Keys: []intakeDeleteKey{{Key: key}}}
+	guard := f.writer.catalogExpiryGuard(testCatalog, l)
+	check := func(want bool) {
+		t.Helper()
+		if err := guard(ctx, func(_ context.Context, roots IntakeRetentionRoots) error {
+			if blocked := retentionPlanBlocked(base, plan, roots); blocked != want {
+				t.Errorf("expiry blocked by old reader = %t, want %t", blocked, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	serverTime.Add(int64(intakeRetentionMinimumGrace / time.Second))
+	check(true)
+	serverTime.Store(until.Unix() + 1)
+	check(false)
 }
 
 func TestS3CatalogMigratesLooseReaderPin(t *testing.T) {

@@ -184,6 +184,11 @@ func (d *s3PublicationDiscovery) installCatalogMounts(ctx context.Context, r *Re
 ) (err error) {
 	c := d.catalog
 	through := make(map[string]uint64)
+	if managed != nil {
+		for _, floor := range managed.pointer.Floors {
+			through[floor.Owner] = floor.LooseAfter
+		}
+	}
 	for _, mount := range mounts {
 		through[mount.owner] = max(through[mount.owner], mount.last)
 	}

@@ -28,26 +28,27 @@ import (
 const promPendingBytes = 128 << 20
 
 type PrometheusConfig struct {
-	Metrics          *prommetrics.Owner
-	Path             string
-	SealInterval     time.Duration
-	SealMaxRows      int
-	OutOfOrderWindow time.Duration
-	Reader           prompart.ReaderOptions
-	MaxExemplars     int
-	Archive          *PrometheusArchivePolicy
-	JournalS3        *prompart.IntakeJournalConfig
-	RulerGenerations bool
-	rulerNow         func() time.Time
-	BlockS3          *prompart.S3BlockUploadConfig
-	RetireJournal    bool
-	RemoteRetention  prompart.S3RetentionMode
-	Cutover          map[string]int64 // Lower inclusive write bound for mounted tenants.
-	Limits           *prom.WriteLimitPolicy
-	ActivityTimeout  time.Duration
-	checkpointStage  func(string)
-	retentionStage   func(string)
-	reclaim          *promRemoteReclaim
+	Metrics               *prommetrics.Owner
+	Path                  string
+	SealInterval          time.Duration
+	SealMaxRows           int
+	OutOfOrderWindow      time.Duration
+	Reader                prompart.ReaderOptions
+	MaxExemplars          int
+	Archive               *PrometheusArchivePolicy
+	JournalS3             *prompart.IntakeJournalConfig
+	RulerGenerations      bool
+	rulerNow              func() time.Time
+	BlockS3               *prompart.S3BlockUploadConfig
+	RetireJournal         bool
+	RemoteRetention       prompart.S3RetentionMode
+	RemoteRetentionWindow time.Duration
+	Cutover               map[string]int64 // Lower inclusive write bound for mounted tenants.
+	Limits                *prom.WriteLimitPolicy
+	ActivityTimeout       time.Duration
+	checkpointStage       func(string)
+	retentionStage        func(string)
+	reclaim               *promRemoteReclaim
 
 	IntakeCheckpointPrefix            string
 	IntakeCheckpointIncrementalWrites bool
@@ -155,8 +156,12 @@ type PrometheusStore struct {
 	checkpointIncrementalWrites bool
 	checkpointRemote            uint64
 	fullCheckpoint              *promFullCheckpoint
+	retainedSealStarts          map[uint64]uint64 // Recovery only, when the pinned catalog can have holes.
+	recoveryArchivedThrough     uint64
 	remoteRetention             prompart.S3RetentionMode
 	reclaim                     *prompart.IntakeReclaimer
+	catalogExpiry               *prompart.IntakeReclaimer
+	remoteRetentionWindow       time.Duration
 }
 
 // OpenPrometheusStore replays the journal under the exclusive native root
@@ -187,6 +192,13 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err := cfg.RemoteRetention.Validate(cfg.IntakeCheckpointPrefix); err != nil {
 		return nil, err
 	}
+	var catalogPrefix string
+	if cfg.BlockS3 != nil {
+		catalogPrefix = cfg.BlockS3.CatalogPrefix
+	}
+	if err := prompart.ValidateCatalogExpiry(cfg.RemoteRetention, catalogPrefix, cfg.RemoteRetentionWindow); err != nil {
+		return nil, err
+	}
 	if cfg.reclaim != nil && cfg.IntakeCheckpointPrefix == "" {
 		return nil, errors.New("S3 proof reclamation requires an intake checkpoint")
 	}
@@ -211,11 +223,12 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		checkpointPrefix:   cfg.IntakeCheckpointPrefix, checkpointIncrementalWrites: cfg.IntakeCheckpointIncrementalWrites,
 		archive:   promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
 		retention: promRetention{stage: cfg.retentionStage}, remoteRetention: cfg.RemoteRetention,
-		cutover:   maps.Clone(cfg.Cutover),
-		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
-		tenantMax: make(map[string]int64),
-		heads:     make(map[string]*promHeadCensus),
-		limits:    cfg.Limits, activityTimeout: cfg.ActivityTimeout, rates: make(map[string]promTenantIngestionRates),
+		remoteRetentionWindow: cfg.RemoteRetentionWindow,
+		cutover:               maps.Clone(cfg.Cutover),
+		latest:                promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
+		tenantMax:             make(map[string]int64),
+		heads:                 make(map[string]*promHeadCensus),
+		limits:                cfg.Limits, activityTimeout: cfg.ActivityTimeout, rates: make(map[string]promTenantIngestionRates),
 		aux:    promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: cfg.MaxExemplars, recovering: true},
 		window: cfg.OutOfOrderWindow, interval: cfg.SealInterval, maxRows: cfg.SealMaxRows,
 		writes: make(chan promWrite), stop: make(chan struct{}), done: make(chan struct{}),
@@ -305,6 +318,12 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err := p.openBlockPublication(cfg); err != nil {
 		return nil, err
 	}
+	if cfg.RemoteRetention == prompart.S3RetentionReclaim && cfg.RemoteRetentionWindow > 0 {
+		p.catalogExpiry, err = p.blockPublication.publisher.EnableCatalogExpiry(ctx, catalogPrefix, p.journalLease)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if cfg.reclaim != nil {
 		outbox := p.blockPublication
 		guard := cfg.reclaim.guard
@@ -345,6 +364,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 		p.fullCheckpoint = nil
+		p.retainedSealStarts = nil
 	}
 	if p.checkpointPrefix != "" {
 		if err := p.journalLease.RecoverJournalFrontier(ctx, p.sequence); err != nil {
@@ -399,7 +419,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	}
 	manualRetention := cfg.reclaim != nil && cfg.reclaim.manual
 	p.startBlockPublication(manualRetention)
-	if cfg.RemoteRetention == prompart.S3RetentionObserve && !manualRetention {
+	if cfg.RemoteRetention.Enabled() && !manualRetention {
 		p.startRemoteRetention()
 	}
 	go p.run()

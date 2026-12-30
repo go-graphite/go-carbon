@@ -38,6 +38,7 @@ type promWriteConfig struct {
 type promRemoteRetentionConfig struct {
 	Mode          prompart.S3RetentionMode `toml:"mode,omitempty"`
 	CatalogPrefix string                   `toml:"catalog-prefix,omitempty"`
+	Window        *Duration                `toml:"retention-window,omitempty"`
 }
 
 func (c *promRemoteRetentionConfig) mode() prompart.S3RetentionMode {
@@ -45,6 +46,13 @@ func (c *promRemoteRetentionConfig) mode() prompart.S3RetentionMode {
 		return prompart.S3RetentionOff
 	}
 	return c.Mode
+}
+
+func (c *promRemoteRetentionConfig) window() time.Duration {
+	if c == nil || c.Window == nil {
+		return 0
+	}
+	return c.Window.Value()
 }
 
 // PrometheusWritable reports whether this daemon owns the remote-write intake and store.
@@ -113,6 +121,12 @@ func validateV2PromWritable(cfg *Config) error {
 	if p.RemoteRetention != nil {
 		if err := prompart.ValidateS3CatalogPublication(p.RemoteRetention.CatalogPrefix, p.RemoteRetention.mode()); err != nil {
 			return err
+		}
+		if err := prompart.ValidateCatalogExpiry(p.RemoteRetention.mode(), p.RemoteRetention.CatalogPrefix, p.RemoteRetention.window()); err != nil {
+			return err
+		}
+		if p.RemoteRetention.CatalogPrefix != "" && !v.PromBlockUpload {
+			return errors.New("remote-retention catalog-prefix requires v2.prom-block-upload")
 		}
 	}
 	if p.IntakeCheckpointPrefix != "" {
@@ -188,6 +202,7 @@ func (app *App) startV2PromWritable() error {
 	cfg.MaxExemplars = options.MaxExemplars
 	cfg.RetireJournal = options.RetireJournal
 	cfg.RemoteRetention = options.RemoteRetention.mode()
+	cfg.RemoteRetentionWindow = options.RemoteRetention.window()
 	cfg.RulerGenerations = options.RulerGenerations != nil
 	cfg.IntakeCheckpointPrefix = options.IntakeCheckpointPrefix
 	cfg.IntakeCheckpointIncrementalWrites = options.IntakeCheckpointWriteVersion != nil && *options.IntakeCheckpointWriteVersion == 2
@@ -219,7 +234,7 @@ func (app *App) startV2PromWritable() error {
 		if err != nil {
 			return fmt.Errorf("register Prometheus owner metrics: %w", err)
 		}
-		if cfg.RemoteRetention == prompart.S3RetentionObserve {
+		if cfg.RemoteRetention.Enabled() {
 			if err := app.promWriteMetrics.EnableRetention(app.PromRegisterer); err != nil {
 				app.promWriteMetrics.Unregister(app.PromRegisterer)
 				app.promWriteMetrics = nil

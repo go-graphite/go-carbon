@@ -63,7 +63,11 @@ path-style = true
 		{"catalog while off", common + checkpoint + stores + section + "'off'\ncatalog-prefix = 'compact'\n", "catalog-prefix requires remote retention observe mode", ""},
 		{"invalid catalog prefix", common + checkpoint + stores + section + "'observe'\ncatalog-prefix = 'other/scope'\n", "catalog-prefix requires", ""},
 		{"journal only", common + stores + section + "'observe'\n", "requires intake-checkpoint-prefix", ""},
-		{"reclaim", common + checkpoint + stores + section + "'reclaim'\n", "want off or observe", ""},
+		{"observe expiry", common + checkpoint + stores + section + "'observe'\ncatalog-prefix = 'compact'\nretention-window = '720h'\n", "", prompart.S3RetentionObserve},
+		{"reclaim without catalog", common + checkpoint + stores + section + "'reclaim'\n", "reclaim requires a catalog-prefix", ""},
+		{"reclaim expiry", common + checkpoint + stores + section + "'reclaim'\ncatalog-prefix = 'compact'\nretention-window = '720h'\n", "", prompart.S3RetentionReclaim},
+		{"off with expiry", common + checkpoint + stores + section + "'off'\nretention-window = '720h'\n", "retention-window requires a managed catalog", ""},
+		{"negative window", common + checkpoint + stores + section + "'observe'\ncatalog-prefix = 'compact'\nretention-window = '-1h'\n", "retention-window requires", ""},
 		{"mismatched buckets", common + checkpoint + strings.Replace(stores, `bucket = "test"`, `bucket = "other"`, 1) +
 			section + "'observe'\n", "must share an S3 destination", ""},
 	} {

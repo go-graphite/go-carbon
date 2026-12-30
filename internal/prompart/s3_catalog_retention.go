@@ -253,8 +253,67 @@ func (p *S3BlockPublisher) SetCatalogRetentionHold(ctx context.Context, prefix, 
 		if err != nil {
 			return fmt.Errorf("verify managed catalog hold %q: %w", key, err)
 		}
+		if root, ok := strings.CutPrefix(key, catalogRoot+prefix+"/root/"); ok {
+			// A formerly published root document can outlive its
+			// payload. The hold CAS must verify the whole named graph
+			// against the same registry version that fences deletion.
+			if err := s.verifyHeldCatalogRoot(ctx, prefix, root); err != nil {
+				return err
+			}
+		}
 	}
 	return s.installCatalogHold(ctx, prefix, p.prefix, name, hold, receipt)
+}
+
+func (s *s3ReadSource) verifyHeldCatalogRoot(ctx context.Context, prefix, root string) error {
+	catalog, err := s.readCatalogRoot(ctx, prefix, root)
+	if err != nil {
+		return err
+	}
+	for _, owner := range catalog.Owners {
+		for _, g := range owner.Generations {
+			blocks, err := s.openCatalogGeneration(ctx, prefix, owner.Owner, g)
+			if err != nil {
+				return err
+			}
+			if err := closeCatalogBlocks(blocks); err != nil {
+				return err
+			}
+			if g.Recovery == "" {
+				continue
+			}
+			inventory, err := s.readCatalogSealInventory(ctx, prefix, owner.Owner, g)
+			if err != nil {
+				return err
+			}
+			// The canonical recovery generation can be in a different
+			// shard after a query amendment.
+			canonical := g
+			canonical.Manifest = inventory.Query
+			keys := make(map[string]struct{})
+			if err := s.holdExpiryRecovery(ctx, prefix, owner.Owner, canonical, keys); err != nil {
+				return err
+			}
+			shard := catalogShard(prefix, owner.Owner, canonical)
+			pin, _ := catalogDigest(inventory.Canonical)
+			blocks, err = s.openFloatPublication(ctx, shard, pin, owner.Owner, g.First, g.Last, floatIntakeStream)
+			if err != nil {
+				return err
+			}
+			if err := closeCatalogBlocks(blocks); err != nil {
+				return err
+			}
+			for key := range keys {
+				call, cancel := context.WithTimeout(ctx, s.timeout)
+				_, err := s.client.HeadObject(call, &s3.HeadObjectInput{Bucket: &s.bucket, Key: &key})
+				cancel()
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // CatalogRetentionGuard is only wired to proof reclamation by the private

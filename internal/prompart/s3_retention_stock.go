@@ -111,7 +111,7 @@ func (s *intakeStock) commitJournal(key string, size uint64) error {
 	return nil
 }
 
-func (s *intakeStock) reservePlan(key string, size uint64) error {
+func (s *intakeStock) reservePlan(key string, size uint64, use stockUse) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	type reservation struct {
@@ -122,7 +122,7 @@ func (s *intakeStock) reservePlan(key string, size uint64) error {
 	var added [len(objects)]string
 	for i, obj := range objects {
 		_, exists := s.keys[obj.key]
-		if err := s.reserveLocked(obj.key, obj.size, stockReclamation); err != nil {
+		if err := s.reserveLocked(obj.key, obj.size, use); err != nil {
 			for _, addedKey := range added[:i] {
 				if addedKey != "" {
 					s.bytes -= s.keys[addedKey]
@@ -156,29 +156,34 @@ func (s *intakeStock) release(key string) {
 func (r *IntakeReclaimer) loadStock(ctx context.Context) error {
 	prefixes := append([]string{r.scope.journal}, r.publicationPrefixes...)
 	for _, prefix := range prefixes {
-		if err := r.list(ctx, prefix, "", func(obj types.Object) (bool, error) {
-			key, size := aws.ToString(obj.Key), aws.ToInt64(obj.Size)
-			if obj.Size == nil || size < 0 {
-				return false, fmt.Errorf("S3 stock listing lacks size for %q", key)
-			}
-			if uint64(size)+retentionCursorLimit+retentionMarkLimit+intakeCheckpointOwnerLimit > math.MaxUint64-r.stock.bytes {
-				return false, errors.New("S3 retention stock size overflow")
-			}
-			r.stock.add(key, uint64(size))
-			// A draft reserves its future receipt and cursor before activation.
-			if strings.HasPrefix(key, r.planPrefix) {
-				if validRetentionDigest(strings.TrimPrefix(key, r.planPrefix)) {
-					r.stock.add(key+"/cursor", retentionCursorLimit)
-					r.stock.add(key+"/mark", retentionMarkLimit)
-				}
-			}
-			return true, nil
-		}); err != nil {
+		if err := r.loadStockPrefix(ctx, prefix); err != nil {
 			return err
 		}
 	}
 	r.stock.add(r.scope.journal+"owner", intakeCheckpointOwnerLimit)
 	return nil
+}
+
+func (r *IntakeReclaimer) loadStockPrefix(ctx context.Context, prefix string) error {
+	return r.list(ctx, prefix, "", func(obj types.Object) (bool, error) {
+		key, size := aws.ToString(obj.Key), aws.ToInt64(obj.Size)
+		if obj.Size == nil || size < 0 {
+			return false, fmt.Errorf("S3 stock listing lacks size for %q", key)
+		}
+		if uint64(size)+retentionCursorLimit+retentionMarkLimit+intakeCheckpointOwnerLimit > math.MaxUint64-r.stock.bytes {
+			return false, errors.New("S3 retention stock size overflow")
+		}
+		r.stock.add(key, uint64(size))
+		// A draft reserves its future receipt and cursor before activation.
+		if strings.HasPrefix(key, r.planPrefix) && validRetentionDigest(strings.TrimPrefix(key, r.planPrefix)) {
+			r.stock.add(key+"/cursor", retentionCursorLimit)
+			r.stock.add(key+"/mark", retentionMarkLimit)
+		}
+		if r.expiryCatalog != "" && (uint64(len(r.stock.keys)) > r.stock.budget.Keys || r.stock.bytes > r.stock.budget.Bytes) {
+			return false, ErrIntakeStockCredit
+		}
+		return true, nil
+	})
 }
 
 // Inventory must follow the preceding claim's last possible PUT. In

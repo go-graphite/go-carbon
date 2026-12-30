@@ -42,6 +42,7 @@ type IntakeRetentionRoots struct {
 	CatalogThrough uint64
 	SealThrough    uint64 // Verified identical query coverage at both endpoints.
 	Catalog        IntakeCatalogAnchor
+	expiry         *catalogExpiryRoots
 }
 
 type IntakeRetentionGuard func(ctx context.Context, visit func(context.Context, IntakeRetentionRoots) error) error
@@ -66,6 +67,9 @@ type IntakeReclaimer struct {
 	checkpoint, basePrefix, planPrefix string
 	publicationPrefixes                []string
 	sealCatalog                        string
+	expiryCatalog                      string
+	expiryCursor                       string
+	orphanRootCursor                   string
 	sealDraft                          intakeDeletePlan
 	timeout                            time.Duration
 	guard                              IntakeRetentionGuard
@@ -143,8 +147,9 @@ type intakeDeletePlan struct {
 	After        IntakeCheckpointBase
 	Seal, Roots  v2part.Digest
 	OwnerRecord  v2part.Digest
-	SealSlot     string `json:",omitempty"`
-	SealManifest string `json:",omitempty"`
+	SealSlot     string                 `json:",omitempty"`
+	SealManifest string                 `json:",omitempty"`
+	Expiry       *catalogExpiryIdentity `json:",omitempty"`
 	Supersedes   string
 	Observed     time.Time // S3 owner observation while capturing the proof.
 	Grace        time.Duration
@@ -152,6 +157,9 @@ type intakeDeletePlan struct {
 }
 
 func (r *IntakeReclaimer) validPlan(p intakeDeletePlan) bool {
+	if p.Expiry != nil || r.expiryCatalog != "" {
+		return r.validExpiryPlan(p)
+	}
 	if p.Version != 1 || p.Scope != r.binding || p.Owner != r.owner ||
 		p.Epoch == (v2part.PartID{}) || p.Owner != p.Before.Owner ||
 		!p.After.Valid() || p.Before.Journal < p.Before.Checkpoint || p.Seal == (v2part.Digest{}) ||
@@ -323,16 +331,28 @@ func (r *IntakeReclaimer) writePlan(ctx context.Context, base IntakeCheckpointBa
 	if err != nil {
 		return err
 	}
-	if len(raw) > retentionPlanLimit {
+	limit := r.planLimit()
+	if int64(len(raw)) > limit {
 		return errors.New("S3 proof deletion plan exceeds size limit")
 	}
 	key := fmt.Sprintf("%s%x", r.planPrefix, sha256.Sum256(raw))
+	use := stockReclamation
+	if plan.Expiry != nil && plan.Supersedes == "" {
+		use = stockPublication
+	}
 	return r.fenced(ctx, base, func(call context.Context) error {
-		if err := r.stock.reservePlan(key, uint64(len(raw))); err != nil {
+		if err := r.stock.reservePlan(key, uint64(len(raw)), use); err != nil {
 			return err
 		}
-		return r.putImmutable(call, key, raw, retentionPlanLimit)
+		return r.putImmutable(call, key, raw, limit)
 	})
+}
+
+func (r *IntakeReclaimer) planLimit() int64 {
+	if r.expiryCatalog != "" {
+		return catalogExpiryPlanLimit
+	}
+	return retentionPlanLimit
 }
 
 func (r *IntakeReclaimer) withRoots(ctx context.Context, visit func(context.Context, IntakeRetentionRoots) error) error {

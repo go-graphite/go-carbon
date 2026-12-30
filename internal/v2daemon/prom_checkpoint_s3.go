@@ -224,13 +224,14 @@ func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, req
 	var through uint64
 	if frontier.Base.FirstLoose != 0 {
 		through = frontier.Base.FirstLoose - 1
-		err := outbox.publisher.RestoreRetiredCatalogSeals(ctx, outbox.catalog.prefix, p.id,
+		p.retainedSealStarts, err = outbox.publisher.RestoreRetiredCatalogSeals(ctx, outbox.catalog.prefix, p.id,
 			frontier.Base, p.fullCheckpoint.manifest, archivedThrough, func(last uint64) string {
 				return filepath.Join(p.parts, promSequence("seal", last))
 			})
 		if err != nil {
 			return err
 		}
+		p.recoveryArchivedThrough = archivedThrough
 	}
 	seals, err := outbox.publisher.ListIntakeSealTail(ctx, p.id, through)
 	if err != nil {

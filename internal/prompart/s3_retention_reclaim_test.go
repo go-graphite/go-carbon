@@ -42,7 +42,7 @@ func TestIntakeReclaimStockReservesUnknownPUT(t *testing.T) {
 	if err := r.stock.reserve("staged-seal", 100, stockPublication); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.stock.reservePlan("durable-plan", 500); err != nil {
+	if err := r.stock.reservePlan("durable-plan", 500, stockReclamation); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.ReserveJournalGroup(2, 1); !errors.Is(err, ErrIntakeStockCredit) {

@@ -1592,6 +1592,13 @@ encoding-duration = "seconds"
 # mode = "off"  # Use "observe" for read-only retirement plans and metrics.
 # Observe requires portable intake checkpoints. Legacy checkpoint and seal
 # readers still need their existing roots, so they have no retirement candidates.
-# catalog-prefix = "owner-a"  # Optional query catalog publication in observe mode.
-# This opt-in publishes query generations and a reader pointer. Remote
-# retirement still requires a protected recovery and reader frontier.
+# catalog-prefix = "owner-a"  # Optional in observe mode and required in reclaim mode.
+# retention-window = "720h"  # Unset or 0s disables catalog expiry.
+# With a window, "observe" reports the next batch of whole expired catalog
+# generations and bytes. "reclaim" commits an irreversible, forward-only
+# cutoff based on the S3 clock. Readers need the managed catalog. Use a
+# dedicated, never-versioned bucket with conditional DELETE support.
+# Expired generations leave the query catalog before their objects are
+# removed. Reader leases, recovery roots, rollback and pending-copy holds
+# delay deletion, which also waits for server-timed grace. Configure all
+# readers and replacement owners for managed catalogs before enabling reclaim.

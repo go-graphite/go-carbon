@@ -25,6 +25,7 @@ import (
 type promRecoveryFile struct {
 	path     string
 	sequence uint64
+	first    uint64
 }
 
 // promRecoveryFiles lists committed entries before the owner starts and
@@ -42,7 +43,7 @@ func promCommittedFiles(dir, prefix string, isDir bool) ([]promRecoveryFile, err
 func promSequenceFiles(dir, prefix string, isDir, recovering bool) ([]promRecoveryFile, error) {
 	var files []promRecoveryFile
 	err := promSequenceEntries(dir, prefix, isDir, recovering, func(path string, sequence uint64) error {
-		files = append(files, promRecoveryFile{path, sequence})
+		files = append(files, promRecoveryFile{path: path, sequence: sequence})
 		return nil
 	})
 	return files, err
@@ -115,7 +116,7 @@ func (pool *promRecoveryPool) recoverViews(files []promRecoveryFile, lanes int, 
 	first := uint64(1)
 	for batch := range slices.Chunk(files, lanes) {
 		for i, file := range batch {
-			views[i] = promRecoveryView{file: file, first: first}
+			views[i] = promRecoveryView{file: file, first: file.start(first)}
 			first = file.sequence + 1
 		}
 		pool.run(len(batch), func(i int) { open(&views[i]) })
@@ -141,6 +142,13 @@ func (pool *promRecoveryPool) recoverViews(files []promRecoveryFile, lanes int, 
 	return completed, nil
 }
 
+func (file promRecoveryFile) start(fallback uint64) uint64 {
+	if file.first != 0 {
+		return file.first
+	}
+	return fallback
+}
+
 func (p *PrometheusStore) recover(ctx context.Context) error {
 	logger := zapwriter.Logger("prometheus")
 	start := time.Now()
@@ -153,6 +161,28 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	generations, err := promRecoveryFiles(p.parts, "seal", true)
 	if err != nil {
 		return err
+	}
+	if p.retainedSealStarts != nil {
+		retained := generations[:0]
+		for _, file := range generations {
+			if file.sequence < p.fullCheckpoint.FirstLoose {
+				first, present := p.retainedSealStarts[file.sequence]
+				if !present {
+					if file.sequence > p.recoveryArchivedThrough {
+						continue
+					}
+					// A warm local archive can still refer to a retired
+					// stub. Its samples are independent of remote expiry.
+					first, err = prompart.LocalFloatGenerationFirst(file.path, p.id, file.sequence, false)
+					if err != nil {
+						return err
+					}
+				}
+				file.first = first
+			}
+			retained = append(retained, file)
+		}
+		generations = retained
 	}
 	if full := p.fullCheckpoint; full != nil {
 		for len(journal) != 0 && journal[0].sequence <= full.Through {
@@ -214,7 +244,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 
 	first := uint64(1)
 	for i, file := range generations[:valid] {
-		p.installRecoveredSeal(file, first, seals[i])
+		p.installRecoveredSeal(file, file.start(first), seals[i])
 		p.sealed, p.sequence = file.sequence, file.sequence
 		first = file.sequence + 1
 	}
@@ -231,6 +261,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	suffix := generations[valid:]
 	rebuild := make([]prompart.FloatSeal, len(suffix))
 	for i, file := range suffix {
+		first = file.start(first)
 		view, err := p.openRecoverySeal(ctx, file, first, false)
 		if err != nil {
 			return fmt.Errorf("recover Prometheus seal %d: %w", file.sequence, err)
