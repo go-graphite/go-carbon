@@ -27,6 +27,7 @@ func TestCatalogFoldDictOnlyL0Kill(t *testing.T) {
 	v2part.IDKeys.Store(true)
 	defer v2part.IDKeys.Store(false)
 	names := []string{"fold.a", "fold.b", "fold.c"}
+	lastOrder := uint64(len(names) + 1)
 	if root := os.Getenv("V2_FOLD_CHILD_ROOT"); root != "" {
 		var armed atomic.Bool
 		var once sync.Once
@@ -48,6 +49,8 @@ func TestCatalogFoldDictOnlyL0Kill(t *testing.T) {
 		for i, name := range names {
 			apps = append(apps, admitApp(t, name, uint64(i+1)))
 		}
+		// Replay resolves this packed ID before reaching its newest order.
+		apps = append(apps, admitApp(t, names[0], lastOrder))
 		if err = p.AppendApplications(apps); err != nil {
 			t.Fatal(err)
 		}
@@ -145,6 +148,9 @@ func TestCatalogFoldDictOnlyL0Kill(t *testing.T) {
 		}
 	}
 	p := s.Producers[0]
+	if p.applyOrder != lastOrder || p.cursor != lastOrder {
+		t.Fatalf("recovered order=%d cursor=%d, want %d", p.applyOrder, p.cursor, lastOrder)
+	}
 	if err = s.Core.AppendBatches(0, nil, p.cursor, true); err != nil {
 		t.Fatal(err)
 	}
@@ -155,9 +161,13 @@ func TestCatalogFoldDictOnlyL0Kill(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, name := range names {
+		order := uint64(i + 1)
+		if i == 0 {
+			order = lastOrder
+		}
 		_, meta, ok := snapshot.LookupMetadata(name)
-		if !ok || meta.ID != want[name] || meta.Frontier.Order != uint64(i+1) {
-			t.Fatalf("%s after kill and seal: ok=%v meta.ID=%#x want %#x order=%d", name, ok, meta.ID, want[name], meta.Frontier.Order)
+		if !ok || meta.ID != want[name] || meta.Frontier.Order != order {
+			t.Fatalf("%s after kill and seal: ok=%v meta.ID=%#x want %#x order=%d want %d", name, ok, meta.ID, want[name], meta.Frontier.Order, order)
 		}
 	}
 	// Re-admission after the catalogs are gone lands on the same identities.
