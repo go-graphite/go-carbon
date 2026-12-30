@@ -123,7 +123,12 @@ func EnvelopeKey(k Key) Key {
 // an event-time ring wrap. No arithmetic on float values is used unless exact
 // integer reconstruction has been checked bit for bit.
 func EncodeSlots(records []sealrollup.Record) ([]byte, error) {
-	return appendSlots(nil, records, nil)
+	return AppendSlots(nil, records)
+}
+
+// AppendSlots appends an exact-order dense run to dst.
+func AppendSlots(dst []byte, records []sealrollup.Record) ([]byte, error) {
+	return appendSlots(dst, records, nil)
 }
 
 func zigzag(v int64) uint64 { return uint64(v<<1) ^ uint64(v>>63) }
@@ -430,8 +435,13 @@ func DecodeSlotsInto(dst []sealrollup.Record, archive uint32, firstSlot int64, d
 	if err != nil {
 		return rs, err
 	}
-	live := rs[:0]
-	for _, r := range rs {
+	return SlotWinners(rs[:0], rs), nil
+}
+
+// SlotWinners appends the visible per-slot projection of sorted records.
+// The destination may be records[:0] for in-place projection.
+func SlotWinners(live, records []sealrollup.Record) []sealrollup.Record {
+	for _, r := range records {
 		kind := r.Kind
 		r.Kind = sealrollup.KindRaw
 		switch {
@@ -442,7 +452,7 @@ func DecodeSlotsInto(dst []sealrollup.Record, archive uint32, firstSlot int64, d
 			live = append(live, r)
 		}
 	}
-	return live, nil
+	return live
 }
 
 // PlainRunSpan reads a run's header and slot column only. ok reports a run
@@ -1057,6 +1067,19 @@ func (w *DenseWriter) set(key, value []byte) error {
 	return w.appendRecord(key, k, r, false)
 }
 
+// DenseRunBoundary leaves the next slot's versions together when a run is full.
+// The caller passes a nonempty prefix of one archive and the next slot.
+func DenseRunBoundary(records []sealrollup.Record, nextSlot int64) (int, error) {
+	n := len(records)
+	for n > 0 && records[n-1].Slot == nextSlot {
+		n--
+	}
+	if n == 0 {
+		return 0, errors.New("slot versions exceed a dense run")
+	}
+	return n, nil
+}
+
 // appendRecord starts a run at key, or at k's formatted key when key is nil.
 func (w *DenseWriter) appendRecord(key []byte, k Key, r sealrollup.Record, distinct bool) error {
 	if w.legacyKinds && !distinct {
@@ -1077,15 +1100,13 @@ func (w *DenseWriter) appendRecord(key []byte, k Key, r sealrollup.Record, disti
 	var carry []sealrollup.Record
 	if len(w.records) > 0 && (!SameMetric(k, w.key) || k.Archive != w.key.Archive || len(w.records) == MaxDenseSlots) {
 		// A full run never splits one slot's versions: they start the next run.
-		if g := len(w.records); g == MaxDenseSlots && SameMetric(k, w.key) && k.Archive == w.key.Archive && w.records[g-1].Slot == r.Slot {
-			for g > 0 && w.records[g-1].Slot == r.Slot {
-				g--
+		if len(w.records) == MaxDenseSlots && SameMetric(k, w.key) && k.Archive == w.key.Archive && w.records[len(w.records)-1].Slot == r.Slot {
+			end, err := DenseRunBoundary(w.records, r.Slot)
+			if err != nil {
+				return err
 			}
-			if g == 0 {
-				return errors.New("slot versions exceed a dense run")
-			}
-			carry = slices.Clone(w.records[g:])
-			w.records = w.records[:g]
+			carry = slices.Clone(w.records[end:])
+			w.records = w.records[:end]
 		}
 		if e := w.flush(); e != nil {
 			return e

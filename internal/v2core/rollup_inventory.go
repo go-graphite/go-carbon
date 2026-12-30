@@ -22,6 +22,7 @@ type RollupInventory struct {
 	// sets share the same once-only fence; no name state lives in this handle.
 	hydrate  func() error
 	bindings map[string]*v2part.Descriptor
+	young    []*youngSeal
 	bytes    int64
 	registry *partRegistry // opened parts, shared by every inventory derived from one load
 }
@@ -74,7 +75,7 @@ func (s *RollupInventory) with(added []sealedPartBinding, removed map[v2part.Dig
 	if len(added) == 0 && len(removed) == 0 {
 		return s
 	}
-	out := &RollupInventory{bindings: maps.Clone(s.bindings), bytes: s.bytes, registry: s.registry, hydrate: s.hydrate}
+	out := &RollupInventory{bindings: maps.Clone(s.bindings), bytes: s.bytes, registry: s.registry, hydrate: s.hydrate, young: s.young}
 	for _, kv := range added {
 		key := string(kv.Key)
 		if old := out.bindings[key]; old != nil {
@@ -91,6 +92,33 @@ func (s *RollupInventory) with(added []sealedPartBinding, removed map[v2part.Dig
 		delete(out.bindings, key)
 	}
 	return out
+}
+
+func (s *RollupInventory) youngParts(yield func(*packedYoungPart) bool) {
+	for _, seal := range s.young {
+		for _, p := range seal.parts {
+			if !yield(p) {
+				return
+			}
+		}
+	}
+}
+
+// The publisher holds the inventory fence while transferring these pins.
+func (s *RollupInventory) retainYoung() {
+	if s != nil {
+		for _, p := range s.young {
+			p.retain()
+		}
+	}
+}
+
+func (s *RollupInventory) releaseYoung() {
+	if s != nil {
+		for _, p := range s.young {
+			p.release()
+		}
+	}
 }
 
 func rollupInventory(ctx context.Context, snapshot *pebble.Snapshot, prior *RollupSnapshot, known *RollupInventory, selected ...map[string]v2part.Descriptor) (map[string][]string, []string, error) {
@@ -163,6 +191,17 @@ func rollupInventory(ctx context.Context, snapshot *pebble.Snapshot, prior *Roll
 		// Old parts share their immutable scopes. New seals carry exact shards
 		// in their descriptor, so inventory loading performs no archive seeks.
 		for id, d := range known.bindings {
+			if err := consume(id, d, nil); err != nil {
+				return nil, nil, err
+			}
+		}
+		for p := range known.youngParts {
+			d := &p.descriptor
+			key, err := scopePrefix(d.Scope.Group, 0, d.Scope.Partition, true)
+			if err != nil {
+				return nil, nil, err
+			}
+			id := string(append(key, d.Scope.Part[:]...))
 			if err := consume(id, d, nil); err != nil {
 				return nil, nil, err
 			}

@@ -34,9 +34,10 @@ import (
 // v2Config is restart-only. The experimental engine has its own mandatory log
 // underneath Path, independent of the classic dump/input-log switches.
 type v2Config struct {
-	BaselinePath string    `toml:"baseline-path"`
-	SealInterval *Duration `toml:"seal-interval"`
-	SealMaxRows  int       `toml:"seal-max-rows"`
+	BaselinePath   string    `toml:"baseline-path"`
+	SealInterval   *Duration `toml:"seal-interval"`
+	SealMaxRows    int       `toml:"seal-max-rows"`
+	YoungPartBytes uint64    `toml:"young-part-bytes"`
 	// FutureLimit refuses points stamped further ahead than this; 0 keeps all.
 	FutureLimit Duration `toml:"future-limit"`
 
@@ -215,7 +216,7 @@ func (app *App) startV2() error {
 	// v2 keeps no producer journal: core writes L0 run files before each
 	// publication. With no fsync to batch, producers hand rows to core every
 	// 100 ms, so the kill-loss window is about one publication.
-	storeConfig := v2daemon.Config{BaselinePath: c.V2.BaselinePath, Layer: 3, Producers: n, Shards: shards, GroupInterval: v2L0Drain, SealInterval: sealInterval, SealMaxRows: c.V2.SealMaxRows, L0Dir: l0Dir, Hooks: hooks}
+	storeConfig := v2daemon.Config{BaselinePath: c.V2.BaselinePath, Layer: 3, Producers: n, Shards: shards, GroupInterval: v2L0Drain, SealInterval: sealInterval, SealMaxRows: c.V2.SealMaxRows, YoungPartBytes: c.V2.YoungPartBytes, L0Dir: l0Dir, Hooks: hooks}
 	storeConfig.FutureLimit = c.V2.FutureLimit.Value()
 	storeConfig.Prepare = func() error {
 		if err := app.prepareV2Fallback(mode); err != nil {

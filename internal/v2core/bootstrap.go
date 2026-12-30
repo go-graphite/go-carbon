@@ -103,7 +103,7 @@ func BootstrapRollups(root string, cfg Config, rows []KV, source v2part.Provenan
 		o.plan = func(coreSealInput) (coreSealPlan, error) {
 			return coreSealPlan{Baseline: plan}, nil
 		}
-		_, err = o.sealBatches(nil, 0, 0, PendingView{}, next)
+		_, err = o.sealBatches(nil, 0, 0, PendingView{}, next, nil)
 		if err == nil {
 			err = db.Set(rollupDirectoryKey, []byte(dir), pebble.Sync)
 		}

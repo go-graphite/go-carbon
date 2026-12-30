@@ -26,7 +26,7 @@ import (
 // counted twice. Concurrent readers keep fetching through all seals.
 func TestBackgroundSealRendersMatchClassic(t *testing.T) {
 	t.Parallel()
-	testBackgroundSealRendersMatchClassic(t, 1<<20, 24, time.Hour)
+	testBackgroundSealRendersMatchClassic(t, 1<<20, 24, time.Hour, false, 0)
 }
 
 // TestBackgroundSealRendersMatchClassicLargeSeals repeats it with the largest
@@ -37,7 +37,7 @@ func TestBackgroundSealRendersMatchClassicLargeSeals(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits for time-only seals")
 	}
-	testBackgroundSealRendersMatchClassic(t, 2<<20, 2<<20, 2*time.Second)
+	testBackgroundSealRendersMatchClassic(t, 2<<20, 2<<20, 2*time.Second, false, 0)
 }
 
 // TestBackgroundSealRendersMatchClassicIDKeys repeats it with seals writing
@@ -45,10 +45,16 @@ func TestBackgroundSealRendersMatchClassicLargeSeals(t *testing.T) {
 func TestBackgroundSealRendersMatchClassicIDKeys(t *testing.T) {
 	v2part.IDKeys.Store(true)
 	t.Cleanup(func() { v2part.IDKeys.Store(false) })
-	testBackgroundSealRendersMatchClassic(t, 1<<20, 24, time.Hour, true)
+	testBackgroundSealRendersMatchClassic(t, 1<<20, 24, time.Hour, true, 0)
 }
 
-func testBackgroundSealRendersMatchClassic(t *testing.T, maxRows, sealRows int, interval time.Duration, idKeys ...bool) {
+func TestBackgroundSealRendersMatchClassicYoung(t *testing.T) {
+	old := v2part.IDKeys.Swap(true)
+	t.Cleanup(func() { v2part.IDKeys.Store(old) })
+	testBackgroundSealRendersMatchClassic(t, 1<<20, 24, time.Hour, true, 1<<20)
+}
+
+func testBackgroundSealRendersMatchClassic(t *testing.T, maxRows, sealRows int, interval time.Duration, byID bool, youngBytes uint64) {
 	rng := rand.New(rand.NewSource(1559))
 	now := int64(1794700800)
 	clock := now
@@ -58,6 +64,7 @@ func testBackgroundSealRendersMatchClassic(t *testing.T, maxRows, sealRows int, 
 	cfg.MaxRows = maxRows
 	cfg.SealMaxRows = sealRows
 	cfg.SealInterval = interval
+	cfg.L0, cfg.YoungPartBytes = youngBytes != 0, youngBytes
 	var orders sync.Map
 	var sealStarts, commits atomic.Int64
 	var armed, holdSeal, holdCommit atomic.Bool
@@ -71,7 +78,6 @@ func testBackgroundSealRendersMatchClassic(t *testing.T, maxRows, sealRows int, 
 		}
 	}
 	reader, _ := New(1, 1<<30, 64<<20)
-	byID := len(idKeys) > 0 && idKeys[0]
 	if byID {
 		reader.Identities = &v2core.PolicyCatalog{}
 	}
@@ -95,7 +101,7 @@ func testBackgroundSealRendersMatchClassic(t *testing.T, maxRows, sealRows int, 
 				if armed.Load() && holdSeal.CompareAndSwap(false, true) {
 					hold(atSeal, releaseSeal)
 				}
-			case "commit":
+			case "commit", "young-published":
 				commits.Add(1)
 				if holdSeal.Load() && holdCommit.CompareAndSwap(false, true) {
 					hold(atCommit, releaseCommit)
@@ -272,6 +278,9 @@ func testBackgroundSealRendersMatchClassic(t *testing.T, maxRows, sealRows int, 
 	}
 	if n := sealStarts.Load(); n < 4 {
 		t.Fatalf("seals %d, want at least 4", n)
+	}
+	if youngBytes != 0 && engine.Observe().YoungPartBytesHighWater == 0 {
+		t.Fatal("no packed parts published")
 	}
 }
 

@@ -9,6 +9,7 @@ type Observation struct {
 	CommittedPoints, Seals, SealNanoseconds, CompactionDebtBytes uint64
 	CompactedBytes, ObsoleteBytes, LiveBytes, DispatchBytes      uint64
 	L0RunBytes, PebbleWALBytes, PebbleFlushBytes                 uint64
+	YoungPartBytes, YoungPartBytesHighWater                      uint64
 	// DurableSeals, SealNames and SealPoints give names and points per seal.
 	DurableSeals, SealNames, SealPoints uint64
 	BufferedPoints                      int64
@@ -18,6 +19,10 @@ type Observation struct {
 
 func (e *coreEngine) Observe() Observation {
 	var s Observation
+	if e.youngBudget != nil {
+		s.YoungPartBytes = e.youngBudget.bytes.Load()
+		s.YoungPartBytesHighWater = e.youngBudget.peak.Load()
+	}
 	now := time.Now()
 	for i := range e.routers {
 		s.DispatchBytes += e.routers[i].bytes.Load()
