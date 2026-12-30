@@ -3,7 +3,6 @@ package recovery
 import (
 	"crypto/sha256"
 	"hash"
-	"io"
 	"runtime"
 	"slices"
 	"sync"
@@ -28,15 +27,6 @@ func (d *fileDigester) Write(p []byte) (int, error) {
 	_, _ = d.whole.Write(p)
 	return d.writeChunks(p)
 }
-
-type writerFunc func([]byte) (int, error)
-
-func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
-
-// wholeWriter and chunkWriter split the two digests so separate pipeline stages
-// can compute them concurrently; each must see every byte in file order.
-func (d *fileDigester) wholeWriter() io.Writer { return d.whole }
-func (d *fileDigester) chunkWriter() io.Writer { return writerFunc(d.writeChunks) }
 
 func (d *fileDigester) writeChunks(p []byte) (int, error) {
 	n := len(p)

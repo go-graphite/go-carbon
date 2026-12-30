@@ -21,15 +21,6 @@ func (r *dictionaryReader) u() uint64 {
 	r.b = r.b[k:]
 	return n
 }
-func (r *dictionaryReader) i() int64 {
-	n, k := binary.Varint(r.b)
-	if k <= 0 {
-		r.err = errDictionary
-		return 0
-	}
-	r.b = r.b[k:]
-	return n
-}
 func (r *dictionaryReader) bytes() []byte {
 	n := r.u()
 	if r.err != nil || n > uint64(len(r.b)) {
