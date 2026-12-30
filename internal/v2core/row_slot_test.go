@@ -18,8 +18,9 @@ func rowSlotCatalog(tb testing.TB, n int) (*PolicyCatalog, []*PolicyIdentity) {
 	for i := range hs {
 		id := PackID(g, uint16(i%partsformat.VirtualShards), uint32(i/partsformat.VirtualShards))
 		p := c.packedPage(id, true)
-		h := &PolicyIdentity{id: id, slot: p.slot | uint32(id&255), catalog: c}
-		p.ids[id&255].Store(h)
+		h := p.allocIdentity(uint32(id))
+		h.id, h.slot, h.catalog = id, p.slot|uint32(id&255), c
+		p.publishIdentity(uint32(id))
 		hs[i] = h
 	}
 	return c, hs

@@ -41,12 +41,43 @@ func UnpackID(id uint64) (group, vshard uint16, dict uint32) {
 // slot is its page's slot | its dictionary ID&255, so a slot maps back to
 // its durable ID as base | slot&255 without reading the identity.
 type policyVPage struct {
-	base uint64 // packed ID of the page's first entry
-	slot uint32 // page number << 8
-	ids  [256]atomic.Pointer[PolicyIdentity]
+	base      uint64 // packed ID of the page's first entry
+	slot      uint32 // page number << 8
+	slabs     [256 / policyIdentitySlabSize]*policyIdentitySlab
+	published [4]atomic.Uint64
 	// dictBound records the slots confirmed by the store dictionary. A
 	// dictionary ID is never reassigned, including after expiry and revival.
 	dictBound [4]atomic.Uint64
+}
+
+// Subdivide a page so sparse and partially filled pages reserve at most
+// eight handles per touched slab. The array never moves after publication.
+const policyIdentitySlabSize = 8
+
+type policyIdentitySlab [policyIdentitySlabSize]PolicyIdentity
+
+func (p *policyVPage) identity(id uint32) *PolicyIdentity {
+	i := id & 255
+	if p.published[i>>6].Load()&(uint64(1)<<(i&63)) == 0 {
+		return nil
+	}
+	return &p.slabs[i/policyIdentitySlabSize][i%policyIdentitySlabSize]
+}
+
+// Only the catalog's construction lock for this vshard writes the slab
+// pointer and initializes the slot. Readers acquire its publication bit
+// before reading either, and a slab pointer is never replaced.
+func (p *policyVPage) allocIdentity(id uint32) *PolicyIdentity {
+	i := id & 255
+	slab := &p.slabs[i/policyIdentitySlabSize]
+	if *slab == nil {
+		*slab = new(policyIdentitySlab)
+	}
+	return &(*slab)[i%policyIdentitySlabSize]
+}
+
+func (p *policyVPage) publishIdentity(id uint32) {
+	p.published[id>>6&3].Or(uint64(1) << (id & 63))
 }
 
 // maxRowPages bounds page numbers so every slot stays below 2^32.
@@ -115,15 +146,6 @@ func (c *PolicyCatalog) placeGroup(i uint16, group partsformat.Group) error {
 	}
 	if (*p.groups.Load())[i].group != group {
 		return errors.New("v2core: packed group index names another group")
-	}
-	return nil
-}
-
-// packedSlot returns the identity slot of packed ID id, creating its page
-// if create is set. Lookups take three atomic loads and no lock.
-func (c *PolicyCatalog) packedSlot(id uint64, create bool) *atomic.Pointer[PolicyIdentity] {
-	if p := c.packedPage(id, create); p != nil {
-		return &p.ids[id&255]
 	}
 	return nil
 }
@@ -210,11 +232,11 @@ func (c *PolicyCatalog) packedGroup(id uint64) (partsformat.Group, bool) {
 
 // packedMatches checks that a packed ID names the identity's own group and
 // vshard, so no identity is published under another dictionary range.
-func (c *PolicyCatalog) packedMatches(h *PolicyIdentity) bool {
-	group, ok := c.packedGroup(h.id)
-	g, v, _ := UnpackID(h.id)
+func (c *PolicyCatalog) packedMatches(id uint64, label partsformat.Group, vshard uint16) bool {
+	group, ok := c.packedGroup(id)
+	g, v, _ := UnpackID(id)
 	// A group known only to the dictionary gets its pages here.
-	return ok && group == h.policy.Group && v == h.vshard && c.placeGroup(g, group) == nil
+	return ok && group == label && v == vshard && c.placeGroup(g, group) == nil
 }
 
 // PackedName resolves a packed ID's name: from its registered identity, else

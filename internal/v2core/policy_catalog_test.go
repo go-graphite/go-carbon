@@ -169,10 +169,17 @@ func TestPolicyCatalogPublishPreservesWinner(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Publish directly to exercise a contender that reached publication
-			// before noticing the existing identity.
+			// A numeric contender can reach publication before noticing the
+			// existing identity. Packed IDs publish under the vshard
+			// construction lock, so their contender re-checks through intern.
+			publish := func(h *PolicyIdentity) (*PolicyIdentity, error) {
+				if IsPackedID(h.id) {
+					return c.intern(h.id, string(h.metricName()), h.definitionBytes())
+				}
+				return c.publishNumeric(h)
+			}
 			same := detachedPolicy(tc.id, p, raw, winner.policy.prepared)
-			if got, err := c.publish(same); err != nil || got != winner {
+			if got, err := publish(same); err != nil || got != winner {
 				t.Fatalf("same definition did not return the winner: %v", err)
 			}
 			changed, definition := rollupTestPolicy(t, name, "1s:1d", sealrollup.Sum, .5)
@@ -180,7 +187,7 @@ func TestPolicyCatalogPublishPreservesWinner(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := c.publish(detachedPolicy(tc.id, changed, definition, prepared)); err == nil {
+			if _, err := publish(detachedPolicy(tc.id, changed, definition, prepared)); err == nil {
 				t.Fatal("publication accepted a conflicting definition")
 			}
 			if c.lookup(tc.id) != winner {
@@ -200,7 +207,7 @@ func TestPolicyCatalogConcurrentPageGrowth(t *testing.T) {
 			for i := range 256 {
 				id := uint64((i*4+g)<<10) + uint64(g+1)
 				h := &PolicyIdentity{id: id, nameHash: id * 0x9e3779b97f4a7c15}
-				if got, err := c.publish(h); err != nil || got != h {
+				if got, err := c.publishNumeric(h); err != nil || got != h {
 					t.Errorf("publish id %d: %v", id, err)
 					return
 				}

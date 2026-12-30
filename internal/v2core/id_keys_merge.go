@@ -100,7 +100,7 @@ func (n *mergeNames) loadIdentity(k *v2part.Key, metaID uint64) *PolicyIdentity 
 	if n.page == nil {
 		return nil
 	}
-	return n.page.ids[k.Local&255].Load()
+	return n.page.identity(k.Local)
 }
 
 // live reports whether the merge keeps ID-keyed metric k: its ID is a
@@ -127,7 +127,7 @@ func (n *mergeNames) live(k *v2part.Key, metaID uint64) (bool, error) {
 			if n.sameDict && p.dictBound[k.Local>>6&3].Load()&(uint64(1)<<(k.Local&63)) != 0 {
 				return true, nil
 			}
-			h = p.ids[k.Local&255].Load()
+			h = p.identity(k.Local)
 		} else {
 			h = n.loadIdentity(k, metaID)
 		}

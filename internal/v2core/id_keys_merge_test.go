@@ -435,9 +435,9 @@ func TestMergeNamesPackedPage(t *testing.T) {
 	}
 	const shard, local = 123, 17
 	page := cat.packedPage(PackID(group, shard, local), true)
-	h := &PolicyIdentity{}
+	h := page.allocIdentity(local)
 	h.dictID.Store(local + 1)
-	page.ids[local].Store(h)
+	page.publishIdentity(local)
 	n := mergeNames{dict: cat.partDict(), identities: cat}
 	current := v2part.Key{Group: "test", VShard: shard, ByID: true, Local: local}
 	if live, err := n.live(&current, 0); err != nil || !live {
