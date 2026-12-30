@@ -82,6 +82,64 @@ func moveSample(time int64, value float64) sealrollup.Sample {
 	return sealrollup.Sample{Time: time, Bits: math.Float64bits(value)}
 }
 
+func TestCopiedRollupScopesSharePartBinding(t *testing.T) {
+	dir := t.TempDir()
+	db, err := pebble.Open(dir, &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	names := []v2part.ID{"move.metric", "move.other"}
+	var batches []Batch
+	for i, name := range names {
+		id := uint64(i + 1)
+		policy, err := EncodeRollupPolicy(RollupPolicy{Name: name, Group: "test", Config: sealrollup.Config{
+			Method: sealrollup.Sum, Archives: []sealrollup.Archive{{Step: 1, Count: 100}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		batches = append(batches, Batch{ID: id, Order: id, Clock: 1010, Policy: policy,
+			Points: []Row{{ID: id, Time: 1000, Bits: math.Float64bits(float64(id)), Seq: 1}}})
+	}
+	plan, err := newCoreRollups().plan(coreSealInput{Batches: batches})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Abort()
+	if len(plan.Files) != 1 {
+		t.Fatalf("want one physical part, got %d", len(plan.Files))
+	}
+	path := filepath.Join(t.TempDir(), "multi-shard.sst")
+	d, err := WriteDenseRollupPart(path, plan.Files[0], v2part.Provenance{Incarnation: v2part.PartID{1}, Stream: "donor"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.VShards) != len(names) {
+		t.Fatalf("want independent scopes, got %v", d.VShards)
+	}
+	if _, err := InstallCopiedPart(t.Context(), db, dir, path, d); err != nil {
+		t.Fatal(err)
+	}
+	index := moveIndex(t, db, nil)
+	var bindings []*partImport
+	for _, name := range names {
+		metric := index.metrics[string(name)]
+		if metric == nil {
+			t.Fatalf("copied metric %s is missing", name)
+		}
+		parts := index.metricParts(string(name), metric)
+		if len(parts) != 1 || parts[0].part.imported == nil {
+			t.Fatalf("expected a copied scope for %s, got %v", name, parts)
+		}
+		bindings = append(bindings, parts[0].part.imported)
+	}
+	if bindings[0] != bindings[1] {
+		t.Fatal("one physical part retained multiple decoded bindings")
+	}
+}
+
 func TestMoveCachedCopiedOnlyBecomesLive(t *testing.T) {
 	dir := t.TempDir()
 	db, err := pebble.Open(dir, &pebble.Options{})

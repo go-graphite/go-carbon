@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -919,12 +918,7 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 		}
 		return prior, nil
 	}
-	out := &RollupSnapshot{identities: identities, partOverrides: map[*snapshotMetric][]*readPartMetric{}, snapshot: snapshot, directory: directory, parts: map[string]*readPart{}, metrics: map[string]*snapshotMetric{}, moves: map[*snapshotMetric]*snapshotMove{}, routes: map[partRoute][]*readPart{}, sourceIdentities: map[partOrigin]*PolicyCatalog{}}
-	var err error
-	out.hasCopied, err = snapshotHasCopiedParts(snapshot)
-	if err != nil {
-		return nil, err
-	}
+	out := &RollupSnapshot{hasCopied: true, identities: identities, partOverrides: map[*snapshotMetric][]*readPartMetric{}, snapshot: snapshot, directory: directory, parts: map[string]*readPart{}, metrics: map[string]*snapshotMetric{}, moves: map[*snapshotMetric]*snapshotMove{}, routes: map[partRoute][]*readPart{}, sourceIdentities: map[partOrigin]*PolicyCatalog{}}
 	if prior != nil && prior.cache != nil && prior.cache.limit == limit {
 		out.cache = prior.cache
 	} else {
@@ -934,6 +928,9 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 	if _, _, err := rollupInventory(ctx, snapshot, nil, nil, selected); err != nil {
 		return nil, err
 	}
+	// Copy authority is per physical part. Several virtual-shard scopes
+	// in this snapshot can share the same descriptor and donor dictionary.
+	imports := map[v2part.Scope]*partImport{}
 	for _, prefix := range partKeyRanges {
 		it, err := newArchiveIter(ctx, snapshot, &pebble.IterOptions{LowerBound: prefix, UpperBound: v2part.PrefixEnd(prefix)})
 		if err != nil {
@@ -964,34 +961,21 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 			if part == nil {
 				part = &readPart{id: scopeID, key: key, metrics: map[string]*readPartMetric{}}
 				part.key.Metric, part.key.Local = "", 0
-				origin := partOrigin{Class: LivePart}
-				if out.hasCopied {
-					origin, err = readPartOrigin(snapshot, key)
+				physical := v2part.Scope{Group: key.Group, Partition: key.Partition, Part: key.Part}
+				binding, found := imports[physical]
+				if !found {
+					binding, err = readPartImport(snapshot, key)
 					if err != nil {
 						return nil, err
 					}
+					imports[physical] = binding
 				}
+				origin := binding.origin()
 				if origin.Class == hiddenPart {
 					valid = it.SeekGE(v2part.PrefixEnd(scope))
 					continue
 				}
-				if origin.Class == CopiedPart {
-					key, e := moveCatalogKey(key)
-					if e != nil {
-						return nil, e
-					}
-					b, closer, e := snapshot.Get(key)
-					if e != nil {
-						return nil, e
-					}
-					var binding partImport
-					e = json.Unmarshal(b, &binding)
-					_ = closer.Close()
-					if e != nil {
-						return nil, e
-					}
-					part.imported = &binding
-				}
+				part.imported = binding
 				if d, ok := selected[scopeID]; ok {
 					part.descriptor = &d
 				}
@@ -1023,15 +1007,9 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 					if !it.SeekGE(encoded) || !bytes.Equal(it.Key(), encoded) {
 						return nil, fmt.Errorf("missing rollup metadata for %s", key.Metric)
 					}
-					if origin.Class == CopiedPart {
-						visible, err := copiedNameVisible(snapshot, key)
-						if err != nil {
-							return nil, err
-						}
-						if !visible {
-							it.SeekGE(v2part.PrefixEnd(encoded[:len(encoded)-partKeyTail(key.ByID)]))
-							continue
-						}
+					if binding != nil && binding.Owners > 0 && int(v2part.Route(key.Metric))%binding.Owners != binding.Owner {
+						it.SeekGE(v2part.PrefixEnd(encoded[:len(encoded)-partKeyTail(key.ByID)]))
+						continue
 					}
 					meta, decodeErr := DecodeRollupMetadata(key.Metric, key.Group, it.Value())
 					if err = decodeErr; err != nil {
