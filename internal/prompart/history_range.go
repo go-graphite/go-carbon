@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"unsafe"
 
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/go-graphite/go-carbon/mimirblocks"
 	"github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/labels"
@@ -19,6 +21,11 @@ func (r *HistoryReader) SupportsGroupedRange(tenant string, limits promwire.Quer
 	if limits.MaxFetchedSeries != 0 || limits.MaxSamples != 0 {
 		return false
 	}
+	return r.FileBacked(tenant)
+}
+
+// FileBacked reports whether all the tenant's history is mounted locally.
+func (r *HistoryReader) FileBacked(tenant string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.tenants[tenant].fileBucket
@@ -74,26 +81,61 @@ func (r *HistoryReader) SelectGroupedRangeInProcess(ctx context.Context, req pro
 
 func streamHistoryRows(ctx context.Context, blocks []*mimirblocks.Block, plan selectPlan, limits promwire.QueryLimits, yield func(prom.SelectSeries, error) bool) error {
 	accounting := queryAccounting{limits: limits}
+	lease := selectmem.From(ctx)
+	return visitOrderedHistorySets(ctx, blocks, plan,
+		func(block *mimirblocks.Block, _ int, yield func(storage.Series) bool) error {
+			var row historicalSeries
+			return visitHistoryBlockRows(ctx, block, plan, &accounting, false, func(key labels.Labels, points []sample, chunks []sourceChunk) error {
+				if lease != nil {
+					n := int64(key.ByteSize()) + 2*int64(len(chunks))*int64(unsafe.Sizeof(blockBounds{}))
+					if err := lease.Charge(ctx, n); err != nil {
+						return err
+					}
+					defer func() {
+						row = historicalSeries{}
+						lease.Release(n)
+					}()
+				}
+				row.reset(key, points, chunks)
+				if !yield(&row) {
+					return errStopSelectRows
+				}
+				return nil
+			})
+		}, func(sets []storage.SeriesSet) error {
+			return visitImportedSeries(ctx, sets, false, func(key labels.Labels, points []sample, _ bool) error {
+				if !yield(prom.SelectSeries{Labels: key, Samples: points}, nil) {
+					return errStopSelectRows
+				}
+				return nil
+			})
+		})
+}
+
+func visitOrderedHistorySets(ctx context.Context, blocks []*mimirblocks.Block, plan selectPlan,
+	scan func(*mimirblocks.Block, int, func(storage.Series) bool) error,
+	visit func([]storage.SeriesSet) error,
+) error {
 	var sets []storage.SeriesSet
 	var stops []func()
+	lease := selectmem.From(ctx)
+	// Iterator states, the merge heap and cursor stacks are held together.
+	iterBytes := 4096 * int64(len(blocks))
+	if err := lease.Charge(ctx, iterBytes); err != nil {
+		return err
+	}
+	defer lease.Release(iterBytes)
 	defer func() {
 		for _, stop := range stops {
 			stop()
 		}
 	}()
-	for _, block := range blocks {
+	for i, block := range blocks {
 		if !block.Overlaps(plan.window.start, plan.window.end) {
 			continue
 		}
 		next, stop := iter.Pull2(func(yield func(storage.Series, error) bool) {
-			var row historicalSeries
-			err := visitHistoryBlockRows(ctx, block, plan, &accounting, func(key labels.Labels, points []sample, chunks []sourceChunk) error {
-				row.reset(key, points, chunks)
-				if !yield(&row, nil) {
-					return errStopSelectRows
-				}
-				return nil
-			})
+			err := scan(block, i, func(row storage.Series) bool { return yield(row, nil) })
 			if err != nil && !errors.Is(err, errStopSelectRows) {
 				yield(nil, err)
 			}
@@ -101,12 +143,7 @@ func streamHistoryRows(ctx context.Context, blocks []*mimirblocks.Block, plan se
 		sets = append(sets, &historyRangeSet{pull: next})
 		stops = append(stops, stop)
 	}
-	return visitImportedSeries(ctx, sets, false, func(key labels.Labels, points []sample, _ bool) error {
-		if !yield(prom.SelectSeries{Labels: key, Samples: points}, nil) {
-			return errStopSelectRows
-		}
-		return nil
-	})
+	return visit(sets)
 }
 
 // The merge consumes At before advancing this set. Its row and sample

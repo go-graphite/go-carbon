@@ -5,7 +5,9 @@ import (
 	"container/heap"
 	"context"
 	"slices"
+	"unsafe"
 
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -83,7 +85,12 @@ func (h *historicalHeap) Pop() any {
 }
 
 // Only label groups shared by several blocks need a sample heap.
-func appendHistoricalSamples(ctx context.Context, out []sample, sources []storage.Series) ([]sample, error) {
+func appendHistoricalSamples(ctx context.Context, out []sample, sources []storage.Series, lease *selectmem.Lease) ([]sample, error) {
+	scratch := int64(len(sources)) * int64(unsafe.Sizeof(historicalCursor{})+unsafe.Sizeof((*historicalCursor)(nil)))
+	if err := lease.Charge(ctx, scratch); err != nil {
+		return out, err
+	}
+	defer lease.Release(scratch)
 	cursors := make([]historicalCursor, len(sources))
 	queue := make(historicalHeap, 0, len(sources))
 	for i, source := range sources {
@@ -101,7 +108,7 @@ func appendHistoricalSamples(ctx context.Context, out []sample, sources []storag
 	var previousPoint int
 	for len(queue) != 0 {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return out, err
 		}
 		winner := *queue[0]
 		timestamp := winner.sample().Timestamp
@@ -121,6 +128,9 @@ func appendHistoricalSamples(ctx context.Context, out []sample, sources []storag
 		point := winner.sample()
 		if winner.row != previous || winner.point != previousPoint+1 {
 			point = withoutCounterResetHint(point)
+		}
+		if err := selectmem.Grow(ctx, lease, &out, 1); err != nil {
+			return out, err
 		}
 		out = append(out, point)
 		previous, previousPoint = winner.row, winner.point

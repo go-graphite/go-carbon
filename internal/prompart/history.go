@@ -11,8 +11,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/go-graphite/go-carbon/mimirblocks"
 	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/labels"
@@ -183,9 +185,16 @@ func visitHistoryBlockSets(ctx context.Context, blocks []*mimirblocks.Block, pla
 		accounting.limits.MaxSamples = 0
 	}
 	var sets []storage.SeriesSet
+	lease := selectmem.From(ctx)
 	err := mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(open *mimirblocks.Block) error {
 		rows, err := selectHistoryBlock(ctx, open, plan, accounting)
 		if err != nil {
+			return err
+		}
+		if err := selectmem.Grow(ctx, lease, &sets, 1); err != nil {
+			return err
+		}
+		if err := lease.Charge(ctx, int64(unsafe.Sizeof(importedSeriesSet{}))); err != nil {
 			return err
 		}
 		sets = append(sets, &importedSeriesSet{remaining: rows})
@@ -228,8 +237,11 @@ func (r *HistoryReader) SelectSourceChunks(ctx context.Context, req prom.SelectR
 	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
 	rows := newSelectChunkRows()
 	err := r.visitLimitedSelectBlocks(ctx, req, limits, func(plan selectPlan, blocks []*mimirblocks.Block) error {
+		lease := selectmem.From(ctx)
 		return mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(open *mimirblocks.Block) error {
-			return visitHistoryChunks(ctx, open, plan, &accounting, rows.append)
+			return visitHistoryChunks(ctx, open, plan, &accounting, true, func(key labels.Labels, chunks []prompb.Chunk) error {
+				return rows.append(ctx, key, chunks, lease)
+			})
 		})
 	})
 	if err != nil {
@@ -238,8 +250,12 @@ func (r *HistoryReader) SelectSourceChunks(ctx context.Context, req prom.SelectR
 	return rows.sorted(), accounting.chunkBytes, ctx.Err()
 }
 
-func visitHistoryChunks(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting, visit func(labels.Labels, []prompb.Chunk)) error {
+func visitHistoryChunks(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting, retain bool, visit func(labels.Labels, []prompb.Chunk) error) error {
 	var it chunkenc.Iterator
+	lease := selectmem.From(ctx)
+	var borrowed int64
+	reserve := historyChunkReservation(ctx, lease, &borrowed)
+	defer func() { lease.Release(borrowed) }()
 	return block.Visit(ctx, plan.matchers, true, func(key labels.Labels, metas []chunks.Meta, deleted tombstones.Intervals) error {
 		var count int64
 		for _, meta := range metas {
@@ -256,10 +272,28 @@ func visitHistoryChunks(ctx context.Context, block *mimirblocks.Block, plan sele
 		if count == 0 {
 			return nil
 		}
+		if retain {
+			if err := reserveHistoryLabels(ctx, lease, key); err != nil {
+				return err
+			}
+		}
 		if err := accounting.addSourceRun(key, count); err != nil {
 			return err
 		}
-		out := make([]prompb.Chunk, 0, count)
+		var out []prompb.Chunk
+		var ownedBytes int64
+		if visit != nil {
+			n := count * int64(unsafe.Sizeof(prompb.Chunk{}))
+			if !retain {
+				n += int64(key.ByteSize()) + 64
+				defer func() { lease.Release(ownedBytes) }()
+			}
+			if err := lease.Charge(ctx, n); err != nil {
+				return err
+			}
+			ownedBytes = n
+			out = make([]prompb.Chunk, 0, count)
+		}
 		for _, meta := range metas {
 			if !plan.window.includes(meta, deleted) {
 				continue
@@ -267,7 +301,7 @@ func visitHistoryChunks(ctx context.Context, block *mimirblocks.Block, plan sele
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			chunk, err := block.ChunkContext(ctx, meta.Ref)
+			chunk, err := block.ChunkWithReservation(ctx, meta.Ref, reserve)
 			if err != nil {
 				return err
 			}
@@ -275,19 +309,46 @@ func visitHistoryChunks(ctx context.Context, block *mimirblocks.Block, plan sele
 			if err := accountSelectChunk(meta, plan.window, accounting, &it); err != nil {
 				return err
 			}
-			out = append(out, ownedSelectChunk(meta))
+			if visit != nil {
+				n := int64(len(chunk.Bytes()))
+				if err := lease.Charge(ctx, n); err != nil {
+					return err
+				}
+				ownedBytes += n
+				out = append(out, ownedSelectChunk(meta))
+			}
+			// The output owns a copy of the payload.
+			if borrowed != 0 {
+				it, meta.Chunk, chunk = nil, nil, nil
+				lease.Release(borrowed)
+				borrowed = 0
+			}
 		}
-		visit(key, out)
+		if visit != nil {
+			return visit(key, out)
+		}
 		return nil
 	})
 }
 
 func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting) ([]storage.Series, error) {
 	var rows []storage.Series
-	err := visitHistoryBlockRows(ctx, block, plan, accounting, func(key labels.Labels, points []sample, chunks []sourceChunk) error {
+	lease := selectmem.From(ctx)
+	err := visitHistoryBlockRows(ctx, block, plan, accounting, true, func(key labels.Labels, points []sample, chunks []sourceChunk) error {
+		if err := selectmem.Grow(ctx, lease, &rows, 1); err != nil {
+			return err
+		}
 		if plan.labelsOnly {
+			if err := lease.Charge(ctx, int64(unsafe.Sizeof(storage.SeriesEntry{}))); err != nil {
+				return err
+			}
 			rows = append(rows, &storage.SeriesEntry{Lset: key})
 		} else {
+			n := int64(unsafe.Sizeof(historicalSeries{})) + int64(len(points))*int64(unsafe.Sizeof(sample{})) +
+				2*int64(max(0, len(chunks)-1))*int64(unsafe.Sizeof(blockBounds{}))
+			if err := lease.Charge(ctx, n); err != nil {
+				return err
+			}
 			rows = append(rows, newHistoricalSeries(key, points, chunks))
 		}
 		return nil
@@ -297,9 +358,10 @@ func selectHistoryBlock(ctx context.Context, block *mimirblocks.Block, plan sele
 
 // visitHistoryBlockRows borrows the decoded samples and chunk bounds until
 // the callback returns. It uses the same decoder for batch and streaming reads.
-func visitHistoryBlockRows(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting, visit func(labels.Labels, []sample, []sourceChunk) error) error {
-	var decoder sampleDecoder
-	return visitHistoryRuns(ctx, block, plan, accounting, func(key labels.Labels, run sourceRun) error {
+func visitHistoryBlockRows(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting, retain bool, visit func(labels.Labels, []sample, []sourceChunk) error) error {
+	decoder := sampleDecoder{memory: selectmem.From(ctx), borrowHistograms: !retain}
+	defer decoder.releaseMemory()
+	return visitHistoryRuns(ctx, block, plan, accounting, retain, func(key labels.Labels, run sourceRun) error {
 		if plan.labelsOnly {
 			return visit(key, nil, nil)
 		}
@@ -316,14 +378,25 @@ func visitHistoryBlockRows(ctx context.Context, block *mimirblocks.Block, plan s
 }
 
 // visitHistoryRuns passes borrowed chunk bytes to visit while the block is open.
-func visitHistoryRuns(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting,
+func visitHistoryRuns(ctx context.Context, block *mimirblocks.Block, plan selectPlan, accounting *queryAccounting, retain bool,
 	visit func(labels.Labels, sourceRun) error,
 ) error {
 	var run sourceRun
+	lease := selectmem.From(ctx)
+	var borrowed int64
+	reserve := historyChunkReservation(ctx, lease, &borrowed)
+	defer func() {
+		lease.Release(borrowed + int64(cap(run.chunks))*int64(unsafe.Sizeof(sourceChunk{})))
+	}()
 	return block.Visit(ctx, plan.matchers, true, func(key labels.Labels, metas []chunks.Meta, deleted tombstones.Intervals) error {
 		count := historyChunkCount(plan.window, metas, deleted)
 		if count == 0 {
 			return nil
+		}
+		if retain {
+			if err := reserveHistoryLabels(ctx, lease, key); err != nil {
+				return err
+			}
 		}
 		if err := accounting.addSourceRun(key, count); err != nil {
 			return err
@@ -334,6 +407,11 @@ func visitHistoryRuns(ctx context.Context, block *mimirblocks.Block, plan select
 		clear(run.chunks)
 		run.chunks = run.chunks[:0]
 		run.deleted = deleted
+		lease.Release(borrowed)
+		borrowed = 0
+		if err := selectmem.Grow(ctx, lease, &run.chunks, int(count)); err != nil {
+			return err
+		}
 		for _, meta := range metas {
 			if !plan.window.includes(meta, deleted) {
 				continue
@@ -341,7 +419,7 @@ func visitHistoryRuns(ctx context.Context, block *mimirblocks.Block, plan select
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			chunk, err := block.ChunkContext(ctx, meta.Ref)
+			chunk, err := block.ChunkWithReservation(ctx, meta.Ref, reserve)
 			if err != nil {
 				return err
 			}
@@ -355,6 +433,28 @@ func visitHistoryRuns(ctx context.Context, block *mimirblocks.Block, plan select
 		}
 		return visit(key, run)
 	})
+}
+
+// Row labels have just been decoded by the index. Account for their backing
+// and the query limit's possible label key and map entry before retaining them.
+func reserveHistoryLabels(ctx context.Context, lease *selectmem.Lease, key labels.Labels) error {
+	if lease == nil {
+		return nil
+	}
+	return lease.Charge(ctx, 2*int64(key.ByteSize())+64)
+}
+
+func historyChunkReservation(ctx context.Context, lease *selectmem.Lease, held *int64) func(int64) error {
+	if lease == nil {
+		return nil
+	}
+	return func(n int64) error {
+		if err := lease.Charge(ctx, n); err != nil {
+			return err
+		}
+		*held += n
+		return nil
+	}
 }
 
 func (r *HistoryReader) DiscoverLabels(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits) ([]string, error) {

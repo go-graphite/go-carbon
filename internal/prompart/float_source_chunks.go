@@ -28,7 +28,7 @@ func (r *Reader) selectOwnerSourceChunks(ctx context.Context, blocks []sealedBlo
 		}
 		owned, err := collectSelectChunks(selected, plan.window, accounting)
 		if err == nil {
-			out.append(key, owned)
+			return out.append(ctx, key, owned, nil)
 		}
 		return err
 	})

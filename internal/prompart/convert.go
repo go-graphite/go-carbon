@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"unsafe"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -90,9 +92,20 @@ func sourceDescriptor(tenant string, id ulid.ULID, bounds blockBounds, version s
 }
 
 type sampleDecoder struct {
-	source   sourceBlock
-	prepared sourceRun
-	samples  []sample
+	memory           *selectmem.Lease
+	borrowHistograms bool
+	histogramBytes   int64
+	source           sourceBlock
+	prepared         sourceRun
+	samples          []sample
+}
+
+func (d *sampleDecoder) releaseMemory() {
+	if d.memory != nil {
+		n := int64(cap(d.samples)) * int64(unsafe.Sizeof(sample{}))
+		d.samples = nil
+		d.memory.Release(n + d.histogramBytes)
+	}
 }
 
 func (d *sampleDecoder) read(ctx context.Context, s sourceSeries) ([]sample, error) {
@@ -105,6 +118,10 @@ func (d *sampleDecoder) read(ctx context.Context, s sourceSeries) ([]sample, err
 func (d *sampleDecoder) decode(ctx context.Context, run sourceRun) ([]sample, error) {
 	clear(d.samples)
 	d.samples = d.samples[:0]
+	if d.histogramBytes != 0 {
+		d.memory.Release(d.histogramBytes)
+		d.histogramBytes = 0
+	}
 	deleted := run.deleted
 	var it chunkenc.Iterator
 	for _, chunk := range run.chunks {
@@ -112,7 +129,7 @@ func (d *sampleDecoder) decode(ctx context.Context, run sourceRun) ([]sample, er
 			return nil, err
 		}
 		var err error
-		it, deleted, err = d.appendChunk(chunk, it, deleted)
+		it, deleted, err = d.appendChunk(ctx, chunk, it, deleted)
 		if err != nil {
 			return nil, fmt.Errorf("decode source chunk %d: %w", chunk.Ref, err)
 		}
@@ -120,17 +137,33 @@ func (d *sampleDecoder) decode(ctx context.Context, run sourceRun) ([]sample, er
 	return d.samples, nil
 }
 
-func (d *sampleDecoder) appendChunk(chunk sourceChunk, it chunkenc.Iterator, deleted tombstones.Intervals) (
+func (d *sampleDecoder) appendChunk(ctx context.Context, chunk sourceChunk, it chunkenc.Iterator, deleted tombstones.Intervals) (
 	result chunkenc.Iterator, remainder tombstones.Intervals, err error,
 ) {
-	return scanSourceChunk(chunk, it, deleted, func(it chunkenc.Iterator, typ chunkenc.ValueType) {
-		d.samples = append(d.samples, sampleFromIterator(it, typ))
+	return scanSourceChunk(chunk, it, deleted, func(it chunkenc.Iterator, typ chunkenc.ValueType) error {
+		if err := selectmem.Grow(ctx, d.memory, &d.samples, 1); err != nil {
+			return err
+		}
+		point := sampleFromIterator(it, typ)
+		if d.memory != nil && point.Histogram != nil {
+			// Iterator-owned histogram arrays can detach at the next
+			// sample. Keep the charge for rows that retain the pointers.
+			n := selectHistogramMemory(point.Histogram)
+			if err := d.memory.Charge(ctx, n); err != nil {
+				return err
+			}
+			if d.borrowHistograms {
+				d.histogramBytes += n
+			}
+		}
+		d.samples = append(d.samples, point)
+		return nil
 	})
 }
 
 // scanSourceChunk checks the encoded sample stream against the verified index.
 func scanSourceChunk(chunk sourceChunk, it chunkenc.Iterator, deleted tombstones.Intervals,
-	visit func(chunkenc.Iterator, chunkenc.ValueType)) (
+	visit func(chunkenc.Iterator, chunkenc.ValueType) error) (
 	result chunkenc.Iterator, remainder tombstones.Intervals, err error,
 ) {
 	// Some chunk decoders assume a valid encoding header.
@@ -161,7 +194,9 @@ func scanSourceChunk(chunk sourceChunk, it chunkenc.Iterator, deleted tombstones
 		if removed {
 			continue
 		}
-		visit(it, typ)
+		if err := visit(it, typ); err != nil {
+			return nil, nil, err
+		}
 	}
 	if err := it.Err(); err != nil {
 		return nil, nil, err
@@ -197,6 +232,17 @@ func sampleFromIterator(it chunkenc.Iterator, typ chunkenc.ValueType) sample {
 		panic(fmt.Sprintf("unsupported TSDB sample type %v", typ))
 	}
 	return point
+}
+
+func selectHistogramMemory(h *histogramwire.Histogram) int64 {
+	n := int64(unsafe.Sizeof(*h))
+	if p := h.Int; p != nil {
+		return n + int64(unsafe.Sizeof(*p)) + 8*int64(cap(p.PositiveSpans)+cap(p.NegativeSpans)+
+			cap(p.PositiveBuckets)+cap(p.NegativeBuckets)+cap(p.CustomValues))
+	}
+	p := h.Float
+	return n + int64(unsafe.Sizeof(*p)) + 8*int64(cap(p.PositiveSpans)+cap(p.NegativeSpans)+
+		cap(p.PositiveBuckets)+cap(p.NegativeBuckets)+cap(p.CustomValues))
 }
 
 // runByteLimit bounds the native wire size using the original TSDB samples.

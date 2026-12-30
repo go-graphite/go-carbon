@@ -237,7 +237,7 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 			default:
 				clear(merged)
 				var err error
-				merged, err = appendHistoricalSamples(ctx, merged[:0], rows)
+				merged, err = appendHistoricalSamples(ctx, merged[:0], rows, nil)
 				if err != nil {
 					return err
 				}

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"unsafe"
 
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/go-graphite/go-carbon/prom"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -33,6 +35,9 @@ func packSelectFloats(ctx context.Context, points []sample) (*prom.SelectSampleB
 	size := deltas + 8*len(points)
 	if size > promwire.MaxSelectFrame {
 		return nil, promwire.ErrSelectFrameSize
+	}
+	if err := selectmem.From(ctx).Charge(ctx, int64(size)+int64(unsafe.Sizeof(prom.SelectSampleBlock{}))); err != nil {
+		return nil, err
 	}
 	buf := make([]byte, size)
 	block := &prom.SelectSampleBlock{TimestampDeltas: buf[:0:deltas], Values: buf[deltas:]}

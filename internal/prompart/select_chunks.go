@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"unsafe"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/prompb"
@@ -68,7 +70,9 @@ func (r *Reader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest,
 					return err
 				}
 				row := set.At().(*selectChunkRow)
-				rows.append(row.Labels(), row.chunks)
+				if err := rows.append(ctx, row.Labels(), row.chunks, nil); err != nil {
+					return err
+				}
 			}
 			if err := set.Err(); err != nil {
 				return err
@@ -159,14 +163,26 @@ func newSelectChunkRows() selectChunkRows {
 	}
 }
 
-func (r *selectChunkRows) append(key labels.Labels, selected []prompb.Chunk) {
+func (r *selectChunkRows) append(ctx context.Context, key labels.Labels, selected []prompb.Chunk, lease *selectmem.Lease) error {
 	r.key = key.Bytes(r.key)
 	if ordinal, ok := r.ordinals[string(r.key)]; ok {
-		r.rows[ordinal].Chunks = append(r.rows[ordinal].Chunks, selected...)
-		return
+		dst := &r.rows[ordinal].Chunks
+		if err := selectmem.Grow(ctx, lease, dst, len(selected)); err != nil {
+			return err
+		}
+		*dst = append(*dst, selected...)
+		lease.Release(int64(cap(selected)) * int64(unsafe.Sizeof(prompb.Chunk{})))
+		return nil
+	}
+	if err := selectmem.Grow(ctx, lease, &r.rows, 1); err != nil {
+		return err
+	}
+	if err := lease.Charge(ctx, int64(len(r.key))+64); err != nil {
+		return err
 	}
 	r.ordinals[string(r.key)] = len(r.rows)
 	r.rows = append(r.rows, publicprom.SelectChunkSeries{Labels: key, Chunks: selected})
+	return nil
 }
 
 func (r *selectChunkRows) sorted() []publicprom.SelectChunkSeries {
@@ -174,9 +190,13 @@ func (r *selectChunkRows) sorted() []publicprom.SelectChunkSeries {
 		return labels.Compare(a.Labels, b.Labels)
 	})
 	for i := range r.rows {
-		slices.SortStableFunc(r.rows[i].Chunks, func(a, b prompb.Chunk) int {
-			return cmp.Or(cmp.Compare(a.MinTimeMs, b.MinTimeMs), cmp.Compare(a.MaxTimeMs, b.MaxTimeMs))
-		})
+		sortSelectChunks(r.rows[i].Chunks)
 	}
 	return r.rows
+}
+
+func sortSelectChunks(chunks []prompb.Chunk) {
+	slices.SortStableFunc(chunks, func(a, b prompb.Chunk) int {
+		return cmp.Or(cmp.Compare(a.MinTimeMs, b.MinTimeMs), cmp.Compare(a.MaxTimeMs, b.MaxTimeMs))
+	})
 }

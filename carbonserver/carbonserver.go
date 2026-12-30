@@ -60,6 +60,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/hostcapacity"
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/whisperpath"
 	"github.com/go-graphite/go-carbon/points"
@@ -339,6 +340,7 @@ type CarbonserverListener struct {
 	promHistory       *prompart.HistoryReader
 	promRangeKey      ed25519.PrivateKey
 	promQueryLimits   promwire.QueryLimitPolicy
+	promSelectMemory  *selectmem.Budget
 	promCloseErr      error
 	httpServer        *http.Server
 	grpcServer        *grpc.Server

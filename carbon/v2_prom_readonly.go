@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/carbonserver"
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/lomik/zapwriter"
@@ -37,6 +38,7 @@ type v2Config struct {
 	PromPartsS3            *promPartsS3Config   `toml:"prom-parts-s3"`
 	PromMmapIndexDir       string               `toml:"prom-mmap-index-dir"`
 	PromUseImportedIndexes bool                 `toml:"prom-use-imported-indexes"`
+	PromSelectMemoryBytes  int64                `toml:"prom-select-memory-budget-bytes,omitempty"`
 	PromSelectWorkers      int                  `toml:"prom-select-workers"`
 	PromCacheShards        int                  `toml:"prom-cache-shards"`
 	PromRowReadBytes       int                  `toml:"prom-row-read-bytes"`
@@ -105,6 +107,9 @@ func validateV2Config(cfg *Config) error {
 	if v == nil {
 		return nil
 	}
+	if v.PromSelectMemoryBytes < 0 {
+		return errors.New("v2.prom-select-memory-budget-bytes must be non-negative")
+	}
 	options := v.promReaderOptions()
 	if err := options.Validate(); err != nil {
 		return err
@@ -114,7 +119,7 @@ func validateV2Config(cfg *Config) error {
 	}
 	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromPartsS3 == nil && v.PromQuery == nil && v.PromHistory == nil &&
 		v.PromPostingsCacheBytes == 0 && v.PromBlocksCacheBytes == 0 && v.PromMmapIndexDir == "" &&
-		!v.PromUseImportedIndexes && v.PromIndexReceiptDir == "" && options.SparseIndexMinAge == 0 &&
+		!v.PromUseImportedIndexes && v.PromIndexReceiptDir == "" && v.PromSelectMemoryBytes == 0 && options.SparseIndexMinAge == 0 &&
 		options.CacheShards <= 1 && options.SelectWorkers == 0 && options.RowReadBytes == 0 && options.LabelResidentBytes == 0 {
 		return nil
 	}
@@ -234,6 +239,10 @@ func (app *App) startPromCarbonserver(parts *prompart.Reader, history *prompart.
 	listener.SetPromParts(parts)
 	listener.SetPromHistory(history)
 	listener.SetPromQueryLimits(policy)
+	if budget := selectmem.New(app.Config.V2.PromSelectMemoryBytes); budget != nil {
+		listener.SetPromSelectMemoryBudget(budget)
+		app.registerPromSelectMemory(budget)
+	}
 	query := app.Config.V2.PromQuery
 	listener.SetPromAuxiliaryEnabled(query != nil && query.AuxiliaryEnabled)
 	if app.promWriteOwner != nil {

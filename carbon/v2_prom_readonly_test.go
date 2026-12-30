@@ -80,6 +80,9 @@ func TestPromReadOnlyWriterSettings(t *testing.T) {
 		{"read budgets require read-only", func(c *Config) {
 			c.V2 = &v2Config{PromRowReadBytes: 8192}
 		}},
+		{"select memory budget requires Prometheus", func(c *Config) {
+			c.V2 = &v2Config{PromSelectMemoryBytes: 8192}
+		}},
 		{"sparse requires read-only", func(c *Config) {
 			c.V2 = &v2Config{PromSparseIndexMinAge: &Duration{time.Hour}}
 		}},
@@ -149,6 +152,7 @@ prom-read-only = true
 		sparseAge                 time.Duration
 		workers, rowBytes, shards int
 		residentBytes             int64
+		selectMemoryBytes         int64
 	}{
 		{name: "absent"},
 		{name: "both cache budgets", extra: "prom-postings-cache-bytes = 1024\nprom-blocks-cache-bytes = 2048\n", postings: 1024, blocks: 2048},
@@ -160,6 +164,8 @@ prom-read-only = true
 		{name: "negative workers", extra: "prom-select-workers = -1\n", wantErr: "read and worker budgets"},
 		{name: "negative read budget", extra: "prom-row-read-bytes = -1\n", wantErr: "read and worker budgets"},
 		{name: "negative resident budget", extra: "prom-label-resident-bytes = -1\n", wantErr: "read and worker budgets"},
+		{name: "shared select budget", extra: "prom-select-memory-budget-bytes = 1048576\n", selectMemoryBytes: 1048576},
+		{name: "negative select budget", extra: "prom-select-memory-budget-bytes = -1\n", wantErr: "prom-select-memory-budget-bytes must be non-negative"},
 		{name: "explicit zero budget", extra: "prom-postings-cache-bytes = 0\n"},
 		{name: "mmap directory", extra: "prom-mmap-index-dir = '" + root + "'\n", imageDir: root},
 		{name: "sparse age", extra: "prom-sparse-index-min-age = '72h'\n", sparseAge: 72 * time.Hour},
@@ -188,6 +194,9 @@ prom-read-only = true
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if cfg.V2.PromSelectMemoryBytes != tc.selectMemoryBytes {
+				t.Fatalf("Select memory budget = %d, want %d", cfg.V2.PromSelectMemoryBytes, tc.selectMemoryBytes)
 			}
 			options := cfg.V2.promReaderOptions()
 			if options.PostingsCacheBytes != tc.postings || options.BlocksCacheBytes != tc.blocks ||

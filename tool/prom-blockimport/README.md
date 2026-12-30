@@ -257,6 +257,7 @@ prom-select-workers = 4
 prom-cache-shards = 0
 prom-row-read-bytes = 131072
 prom-label-resident-bytes = 134217728
+prom-select-memory-budget-bytes = 0
 ```
 
 - `prom-select-workers` caps the lanes per wide Select, including its calling
@@ -287,6 +288,16 @@ prom-label-resident-bytes = 134217728
   and Darwin, the default label representation can use the same budget for
   up to 256 recently reused, decoded label sets per resident image. The
   reader releases the reservations with their mappings.
+- `prom-select-memory-budget-bytes` shares a byte budget across Prometheus
+  Select requests and defaults to `0` (disabled). Requests wait within their
+  existing deadline. Oversized sample and source-chunk HTTP Selects on file
+  mounts can encode one series at a time into an anonymous file in the
+  daemon's temporary directory. Use a disk-backed temporary directory with
+  room for the largest encoded response. If the bounded path cannot serve a request,
+  one Select at a time may exceed the budget to preserve its response. Size
+  cache budgets and process memory headroom separately. Observe
+  `prom_select_memory_exclusive_total` and
+  `prom_select_memory_oversized_total` to detect the fallback.
 
 A positive row-read or label-residency budget also enables reuse of scratch
 for sparse label tuples and sample runs. Unset settings have a zero budget.

@@ -144,7 +144,7 @@ func (s *activeSealSelection) merge(ctx context.Context) ([]storage.Series, bool
 				}
 			}
 			var err error
-			points, err = appendHistoricalSamples(ctx, nil, g.rows)
+			points, err = appendHistoricalSamples(ctx, nil, g.rows, nil)
 			if err != nil {
 				return nil, false, err
 			}
