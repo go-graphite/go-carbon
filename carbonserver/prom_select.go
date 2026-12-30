@@ -99,13 +99,27 @@ func (listener *CarbonserverListener) promSource(tenant string) promReadSource {
 	return listener.promParts
 }
 
-func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r *http.Request) {
+func (listener *CarbonserverListener) registerPromSelect(mux *http.ServeMux, sourceForTenant func(string) promReadSource) {
+	handler := listener.withPromWriteTimeout(func(w http.ResponseWriter, r *http.Request) {
+		listener.promSelectHandler(w, r, sourceForTenant)
+	})
+	for _, path := range []string{promSelectPath, promLabelsPath, promLabelValuesPath} {
+		mux.HandleFunc(path, handler)
+	}
+}
+
+func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r *http.Request, sourceForTenant func(string) promReadSource) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	requestWriter := w
+	if timed, ok := w.(*promWriteTimeoutWriter); ok {
+		// Preserve net/http's oversized request handling on the original writer.
+		requestWriter = timed.ResponseWriter
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(requestWriter, r.Body, 1<<20))
 	if err != nil {
 		http.Error(w, "invalid select request body", http.StatusBadRequest)
 		return
@@ -174,7 +188,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		}
 	}
 	limits := listener.promQueryLimits.ForTenant(req.Tenant)
-	source := listener.promSource(req.Tenant)
+	source := sourceForTenant(req.Tenant)
 	if isSelect {
 		if r.Header.Get("X-Prom-Select-Query-Engine") == "mimir" {
 			// The strict evaluator applies Mimir's engine limits. Its fetched

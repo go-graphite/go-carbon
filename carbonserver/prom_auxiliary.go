@@ -37,7 +37,7 @@ func (l *CarbonserverListener) SetPromAuxiliaryEnabled(enabled bool) {
 func (l *CarbonserverListener) registerPromAuxiliary(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+promExemplarsPath, l.promAuxiliaryHandler)
 	mux.HandleFunc("POST "+promMetadataPath, l.promAuxiliaryHandler)
-	mux.HandleFunc("GET "+promCardinalityPath, l.promCardinalityHandler)
+	mux.HandleFunc("GET "+promCardinalityPath, l.withPromWriteTimeout(l.promCardinalityHandler))
 	mux.HandleFunc("GET "+promUserStatsPath, l.promUserStatsHandler)
 	if l.promAuxiliaryReader != nil {
 		mux.HandleFunc("GET /prometheus/api/v1/metadata", l.promNativeMetadata)

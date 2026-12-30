@@ -47,8 +47,9 @@ var errPromActiveResponseTooLarge = errors.New("response too large: try increasi
 
 func (l *CarbonserverListener) registerPromOwnerAccounting(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/user_stats", l.promNativeUserStats)
+	cardinality := l.withPromWriteTimeout(l.promNativeCardinality)
 	for _, operation := range []string{"label_names", "label_values", "active_series", "active_native_histogram_metrics"} {
-		mux.HandleFunc(promNativeCardinalityPrefix+operation, l.promNativeCardinality)
+		mux.HandleFunc(promNativeCardinalityPrefix+operation, cardinality)
 	}
 }
 
