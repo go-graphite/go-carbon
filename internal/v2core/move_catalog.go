@@ -63,36 +63,52 @@ func moveCatalogKey(k v2part.Key) ([]byte, error) {
 }
 
 func readPartOrigin(snapshot *pebble.Snapshot, k v2part.Key) (partOrigin, error) {
+	binding, err := readPartImport(snapshot, k)
+	return binding.origin(), err
+}
+
+func (b *partImport) origin() partOrigin {
+	if b == nil {
+		return partOrigin{Class: LivePart}
+	}
+	origin := b.Origin
+	if b.Pending {
+		origin.Class = hiddenPart
+	}
+	return origin
+}
+
+func readPartImport(snapshot *pebble.Snapshot, k v2part.Key) (*partImport, error) {
 	key, err := moveCatalogKey(k)
 	if err != nil {
-		return partOrigin{}, err
+		return nil, err
 	}
 	b, closer, err := snapshot.Get(key)
 	if errors.Is(err, pebble.ErrNotFound) {
-		return partOrigin{Class: LivePart}, nil
+		return nil, nil
 	}
 	if err != nil {
-		return partOrigin{}, err
+		return nil, err
 	}
 	defer closer.Close()
 	var binding partImport
 	if err = json.Unmarshal(b, &binding); err != nil {
-		return partOrigin{}, err
+		return nil, err
 	}
 	origin := binding.Origin
 	if binding.Version != 1 || binding.Descriptor.Validate() != nil || binding.Dictionary.validate(binding.Descriptor) != nil {
-		return origin, errors.New("invalid copied part binding")
+		return nil, errors.New("invalid copied part binding")
 	}
 	if binding.Descriptor.Scope.Group != k.Group || binding.Descriptor.Scope.Partition != k.Partition || binding.Descriptor.Scope.Part != k.Part {
-		return origin, errors.New("copied part scope mismatch")
+		return nil, errors.New("copied part scope mismatch")
 	}
 	if origin.Class != CopiedPart || origin.Incarnation == (v2part.PartID{}) || origin.Stream == "" || origin.Incarnation != binding.Descriptor.Source.Incarnation || origin.Stream != binding.Descriptor.Source.Stream {
-		return origin, errors.New("invalid copied-part precedence")
+		return nil, errors.New("invalid copied-part precedence")
 	}
-	if binding.Pending {
-		origin.Class = hiddenPart
+	if binding.Owners < 0 || binding.Owner < 0 || (binding.Owners > 0 && binding.Owner >= binding.Owners) {
+		return nil, errors.New("invalid copied owner placement")
 	}
-	return origin, nil
+	return &binding, nil
 }
 
 // newerOrigin resolves one physical slot: the newest logical timestamp wins.
@@ -347,31 +363,6 @@ func snapshotHasCopiedParts(snapshot *pebble.Snapshot) (bool, error) {
 	}
 	found := it.First()
 	return found, errors.Join(it.Error(), it.Close())
-}
-
-// copiedNameVisible limits a shared immutable file to the receiving owner's
-// canonical placement. Hard links let owners share the unchanged physical bytes.
-func copiedNameVisible(snapshot *pebble.Snapshot, k v2part.Key) (bool, error) {
-	key, err := moveCatalogKey(k)
-	if err != nil {
-		return false, err
-	}
-	b, closer, err := snapshot.Get(key)
-	if errors.Is(err, pebble.ErrNotFound) {
-		return true, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	defer closer.Close()
-	var binding partImport
-	if err := json.Unmarshal(b, &binding); err != nil {
-		return false, err
-	}
-	if binding.Owners < 0 || binding.Owner < 0 || (binding.Owners > 0 && binding.Owner >= binding.Owners) {
-		return false, errors.New("invalid copied owner placement")
-	}
-	return binding.Owners == 0 || int(v2part.Route(k.Metric))%binding.Owners == binding.Owner, nil
 }
 
 // The comparison class occupies one bit in the query's order space. This is
