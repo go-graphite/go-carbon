@@ -107,9 +107,8 @@ type S3RetentionPlan struct {
 
 // PlanRetention observes the lease's in-memory verified journal tail, including
 // receipts newer than the last owner record, and its committed checkpoint.
-// Both supported owner formats still walk a chain to genesis and readers still
-// discover every seal. They have no full base or replacement catalog to supply
-// a retirement proof, so their sweep set is empty.
+// Report the full base pinned by the owner. Retirement still requires a
+// verified catalog and exact evidence for each released key.
 func (l *IntakeJournalLease) PlanRetention() (S3RetentionPlan, error) {
 	return planS3Retention(l.CheckpointFrontier(), nil)
 }
@@ -118,7 +117,7 @@ func planS3Retention(frontier IntakeCheckpointFrontier, proof *s3RetentionProof)
 	if frontier.Checkpoint > frontier.Journal {
 		return S3RetentionPlan{}, errors.New("invalid S3 retention checkpoint frontier")
 	}
-	plan := S3RetentionPlan{Journal: frontier.Journal, Checkpoint: frontier.Checkpoint}
+	plan := S3RetentionPlan{Journal: frontier.Journal, Checkpoint: frontier.Checkpoint, Base: frontier.Base.Through}
 	if proof == nil {
 		return plan, nil
 	}

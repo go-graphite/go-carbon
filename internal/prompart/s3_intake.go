@@ -141,7 +141,7 @@ func (s *IntakeJournal) claim(ctx context.Context, checkpoint *intakeCheckpointL
 	case err != nil:
 		return nil, err
 	default:
-		body, err := readIntakeObject(out, 384)
+		body, err := readIntakeObject(out, intakeCheckpointOwnerLimit)
 		if err != nil {
 			return nil, err
 		}

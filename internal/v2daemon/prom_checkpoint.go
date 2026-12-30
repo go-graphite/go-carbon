@@ -364,6 +364,10 @@ func (p *PrometheusStore) restoreCheckpoint(ctx context.Context, seal prompart.F
 }
 
 func (p *PrometheusStore) applyCheckpoint(ctx context.Context, seal prompart.FloatSeal, first, last uint64, journal []promRecoveryFile, auxiliary *promCheckpointAuxReplay, raw []byte, compressed bool) (int, error) {
+	return p.applyCheckpointManifest(ctx, seal.ManifestDigest(), first, last, journal, auxiliary, raw, compressed, nil)
+}
+
+func (p *PrometheusStore) applyCheckpointManifest(ctx context.Context, manifest v2part.Digest, first, last uint64, journal []promRecoveryFile, auxiliary *promCheckpointAuxReplay, raw []byte, compressed bool, boundary *promCheckpointBoundary) (int, error) {
 	const header = len(promCheckpointMagic) + len(v2part.PartID{}) + 16 + 2*sha256.Size
 	if len(raw) < header+sha256.Size || len(raw) > promCheckpointLimit {
 		return 0, errPromCheckpoint
@@ -374,7 +378,6 @@ func (p *PrometheusStore) applyCheckpoint(ctx context.Context, seal prompart.Flo
 		return 0, errPromCheckpoint
 	}
 	in := &promCheckpointInput{raw: body}
-	manifest := seal.ManifestDigest()
 	magic := string(in.bytes(len(promCheckpointMagic)))
 	portable := magic == promCheckpointRetirableMagic
 	if (!portable && (magic != promCheckpointMagic || p.retireJournal || p.checkpointPrefix != "" || first <= p.retired.through)) ||
@@ -443,6 +446,9 @@ func (p *PrometheusStore) applyCheckpoint(ctx context.Context, seal prompart.Flo
 			expected <= p.retired.through && size-1 > p.retired.through-expected {
 			return 0, errPromCheckpoint
 		}
+		if boundary != nil {
+			*boundary = promCheckpointBoundary{first: expected, size: size, bytes: binary.LittleEndian.Uint64(group[1:])}
+		}
 		groupAuxiliary := group[0]&promCheckpointAuxGroup != 0
 		hasAuxiliary = hasAuxiliary || groupAuxiliary
 		if covered < len(journal) && journal[covered].sequence == expected {
@@ -461,7 +467,10 @@ func (p *PrometheusStore) applyCheckpoint(ctx context.Context, seal prompart.Flo
 				}
 			}
 			covered++
-		} else if !portable || expected > p.retired.through ||
+			if p.fullCheckpoint != nil && covered < len(journal) && journal[covered].sequence != expected+size {
+				return 0, fmt.Errorf("%w: journal group %d crosses a checkpoint boundary", errPromCheckpoint, expected)
+			}
+		} else if p.fullCheckpoint != nil || !portable || expected > p.retired.through ||
 			covered < len(journal) && journal[covered].sequence < expected {
 			return 0, fmt.Errorf("%w: missing journal group %d", errPromCheckpoint, expected)
 		}

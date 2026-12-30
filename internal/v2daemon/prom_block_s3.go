@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,11 +20,12 @@ import (
 // completed frontier is eligible. The upload worker can lag the writable
 // owner's local head and journal.
 type promBlockPublication struct {
-	publisher  *prompart.S3BlockPublisher
-	target     atomic.Uint64
-	through    atomic.Uint64
-	checkpoint atomic.Uint64
-	stop       func()
+	publisher    *prompart.S3BlockPublisher
+	target       atomic.Uint64
+	through      atomic.Uint64
+	checkpoint   atomic.Uint64
+	checkpointMu sync.Mutex
+	stop         func()
 }
 
 // Notify the publisher after delivering the local seal result. A previous

@@ -153,6 +153,8 @@ type PrometheusStore struct {
 	checkpointScope             v2part.Digest
 	checkpointIncrementalWrites bool
 	checkpointRemote            uint64
+	fullCheckpoint              *promFullCheckpoint
+	remoteRetention             prompart.S3RetentionMode
 }
 
 // OpenPrometheusStore replays the journal under the exclusive native root
@@ -203,7 +205,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		portableCheckpoint: cfg.RetireJournal || cfg.IntakeCheckpointPrefix != "",
 		checkpointPrefix:   cfg.IntakeCheckpointPrefix, checkpointIncrementalWrites: cfg.IntakeCheckpointIncrementalWrites,
 		archive:   promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
-		retention: promRetention{stage: cfg.retentionStage},
+		retention: promRetention{stage: cfg.retentionStage}, remoteRetention: cfg.RemoteRetention,
 		cutover:   maps.Clone(cfg.Cutover),
 		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
 		tenantMax: make(map[string]int64),
@@ -299,7 +301,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		return nil, err
 	}
 	if p.checkpointPrefix != "" {
-		if bootstrap {
+		if bootstrap || p.journalLease.CheckpointFrontier().Base.Through != 0 {
 			if err := p.restoreIntakeCheckpoint(ctx, cfg.JournalS3.RequireExisting); err != nil {
 				return nil, fmt.Errorf("restore Prometheus S3 intake checkpoint: %w", err)
 			}
@@ -309,6 +311,12 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	}
 	if err := p.recover(ctx); err != nil {
 		return nil, err
+	}
+	if p.fullCheckpoint != nil {
+		if err := installVerifiedCheckpoint(filepath.Join(p.checkpoints, promFullCheckpointName), p.fullCheckpoint.raw); err != nil {
+			return nil, err
+		}
+		p.fullCheckpoint = nil
 	}
 	if p.checkpointPrefix != "" {
 		if err := p.journalLease.RecoverJournalFrontier(ctx, p.sequence); err != nil {

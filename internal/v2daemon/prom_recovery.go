@@ -154,6 +154,11 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if full := p.fullCheckpoint; full != nil {
+		for len(journal) != 0 && journal[0].sequence <= full.Through {
+			journal = journal[1:]
+		}
+	}
 	archivesStart := time.Now()
 	if err := p.recoverArchives(ctx, pool, generations); err != nil {
 		return err
@@ -275,6 +280,12 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 
 func (p *PrometheusStore) openCheckpoints(ctx context.Context, pool *promRecoveryPool, generations, journal []promRecoveryFile) (_ int, _ int, _ []prompart.FloatSeal, err error) {
 	var covered int
+	full := p.fullCheckpoint
+	if full != nil {
+		if err := p.applyFullCheckpoint(ctx, *full); err != nil {
+			return 0, 0, nil, err
+		}
+	}
 	var auxiliary promCheckpointAuxReplay
 	defer auxiliary.close()
 	seals := make([]prompart.FloatSeal, 0, len(generations))
@@ -299,13 +310,25 @@ func (p *PrometheusStore) openCheckpoints(ctx context.Context, pool *promRecover
 		if view.err = ctx.Err(); view.err != nil {
 			return
 		}
-		view.seal, view.err = p.openRecoverySeal(ctx, view.file, view.first, true)
-		if view.err != nil {
+		if full != nil && view.file.sequence > p.checkpointRemote {
+			view.err = errors.New("seal beyond verified S3 checkpoint")
+			return
+		}
+		coveredByBase := full != nil && view.file.sequence <= full.Through
+		view.seal, view.err = p.openRecoverySeal(ctx, view.file, view.first, !coveredByBase)
+		if view.err != nil || coveredByBase {
 			return
 		}
 		view.checkpoint, view.compressed, view.err = readPromCheckpoint(
 			filepath.Join(p.checkpointDir(view.file.sequence), promCheckpointName))
 	}, func(view *promRecoveryView) error {
+		if full != nil && view.file.sequence <= full.Through {
+			if view.file.sequence == full.Through && view.seal.ManifestDigest() != full.manifest {
+				return errPromCheckpoint
+			}
+			seals = append(seals, view.seal)
+			return nil
+		}
 		groups, err := p.applyCheckpoint(ctx, view.seal, view.first, view.file.sequence,
 			journal[covered:], &auxiliary, view.checkpoint, view.compressed)
 		if err != nil {

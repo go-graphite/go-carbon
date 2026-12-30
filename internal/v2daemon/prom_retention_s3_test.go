@@ -96,7 +96,7 @@ func TestPrometheusS3RetentionObserveParityAndColdRestore(t *testing.T) {
 			p.blockPublication.stop()
 			before := objects.snapshot()
 			if mode == prompart.S3RetentionObserve {
-				p.observeRemoteRetention()
+				p.observeRemoteRetention(t.Context())
 			}
 			after := objects.snapshot()
 			if !maps.EqualFunc(before, after, func(a, b journalObject) bool {

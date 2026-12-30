@@ -27,7 +27,7 @@ func (p *PrometheusStore) startRemoteRetention() {
 			if ctx.Err() != nil {
 				return
 			}
-			p.observeRemoteRetention()
+			p.observeRemoteRetention(ctx)
 			select {
 			case <-ctx.Done():
 				return
@@ -37,7 +37,7 @@ func (p *PrometheusStore) startRemoteRetention() {
 	}()
 }
 
-func (p *PrometheusStore) observeRemoteRetention() {
+func (p *PrometheusStore) observeRemoteRetention(ctx context.Context) {
 	start := time.Now()
 	plan, err := p.journalLease.PlanRetention()
 	if p.metrics != nil {
@@ -47,6 +47,9 @@ func (p *PrometheusStore) observeRemoteRetention() {
 	if err != nil {
 		logger.Warn("observe Prometheus S3 retention", zap.Error(err))
 		return
+	}
+	if err := p.publishFullCheckpoint(ctx, plan.Catalog); err != nil && ctx.Err() == nil {
+		logger.Warn("publish full Prometheus S3 checkpoint", zap.Error(err))
 	}
 	if p.metrics != nil {
 		plan.RecordMetrics(p.metrics.Retention)
