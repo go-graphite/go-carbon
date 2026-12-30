@@ -27,7 +27,7 @@ type envelopeImage struct {
 	Rows     int      // physical metadata rows, each checked against its canonical definition
 	Scanned  []string // restart scan (scanRollups)
 	Snapshot []string // reader snapshot metadata, lookups and records
-	Names    []string // ScanCatalogNames
+	Names    []string // scanCatalogNames
 	Slim     int      // physical rows without a stored definition
 }
 
@@ -256,7 +256,7 @@ func writeSlimEnvelopeImages(t *testing.T, full bool) {
 		}
 		out.Snapshot = append(out.Snapshot, lookups...)
 		slices.Sort(out.Snapshot)
-		if err = ScanCatalogNames(ctx, pin, func(name string) error {
+		if err = scanCatalogNames(ctx, pin, func(name string) error {
 			out.Names = append(out.Names, name)
 			return nil
 		}); err != nil {

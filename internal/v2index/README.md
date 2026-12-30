@@ -17,18 +17,9 @@ if err := listener.SetV2Catalog(catalog); err != nil { return err }
 return catalog.Apply(2, admittedNames, expiredNames)
 ```
 
-`PublishCore(ctx, revision, snapshots, live)` is the first core consumer of
-`v2core.ScanCatalogNames`. Supply pinned snapshots for **all** hosted owners and
-a visibility predicate from lifecycle metadata pinned with those snapshots.
-L3 core metadata preserves exact canonical names. L0/L1/L2 numeric raw keys do
-not; those layers cannot recover names with this adapter. `live == nil` is valid
-only when lifecycle deletion is disabled. The separate lifecycle checkpoint can
-also publish its `Snapshot.Metrics` names directly with `Publish`.
-
-The integration owner must attach this source and publish it at admission/seal,
-expiry and replay boundaries. This PR does not alter daemon/receiver ownership,
-automatically wire a new listener, implement expiry or create durable IDs.
-Never concurrently inspect a producer's mutable `partlog.NameCatalog`.
+The daemon publishes its initial live-name view from the store dictionary or
+the reader's lifecycle-aware name listing. Later publications apply accepted
+arrivals and committed expiry updates.
 
 Each query pins an immutable image. The first query after membership changes
 builds a replacement off the writer path; other builders serialize, existing
@@ -47,8 +38,7 @@ are copied out of the caller's strings, so the index holds no string headers.
 This deliberately reuses the earlier operational-parity prototype rather than
 introducing another glob engine. It is **not** an incremental 10M-name design:
 latency, old/new overlapping images and rebuild cost must be budgeted before
-activation. Core refresh scans keys but does not decode archive values; it has
-no dedicated metadata directory, so scan work scales with stored keys.
+activation.
 
 Run functional/race checks normally. The opt-in 10M measurement is reproducible:
 
