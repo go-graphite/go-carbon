@@ -34,7 +34,7 @@ func testRender(t testing.TB, source Source, archives []Archive, from, until, no
 func TestReaderAdmissionHeldUntilConsumed(t *testing.T) {
 	reader, _ := New(1, 1<<20, 1<<20)
 	reader.Now = func() time.Time { return time.Unix(1000, 0) }
-	engine, err := v2core.Open(t.TempDir(), testConfig(), v2core.Hooks{PublishBatchesWithInventory: reader.PublishWithInventory})
+	engine, err := v2core.Open(t.TempDir(), testConfig(), v2core.Hooks{PublishPending: reader.PublishPending})
 	if err != nil {
 		t.Fatal(err)
 	}

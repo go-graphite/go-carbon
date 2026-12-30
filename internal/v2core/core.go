@@ -460,8 +460,6 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 			o := &coreOwner{index: s, partSource: partSource, stage: hooks.Stage, sealTiming: hooks.SealTiming, partWritten: hooks.PartWritten, db: db, dir: dir, cfg: cfg, dead: make(chan struct{}), done: make(chan error, 1), lookup: identities.rowLookup, rows: identities}
 			if hooks.VisiblePending != nil {
 				o.visible = func(v PendingView) { hooks.VisiblePending(s, v) }
-			} else if hooks.Visible != nil {
-				o.visible = func(v PendingView) { hooks.Visible(s, v.Batches()) }
 			}
 			sealMaxRows := cfg.SealMaxRows
 			if sealMaxRows == 0 {
@@ -477,15 +475,7 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 			if hook != nil {
 				o.hook = func(snap *pebble.Snapshot, head []row) error { return hook(s, snap, head) }
 			}
-			// PublishPending hands readers the pointer-free view. The older
-			// []Batch hooks decode it per publication; they serve tests only.
-			publishInventory := hooks.PublishPending
-			if publishInventory == nil && hooks.PublishBatchesWithInventory != nil {
-				publishInventory = func(s int, pin *pebble.Snapshot, v PendingView, generation uint64, inventory *RollupInventory) error {
-					return hooks.PublishBatchesWithInventory(s, pin, v.Batches(), generation, inventory)
-				}
-			}
-			if publishInventory != nil {
+			if publish := hooks.PublishPending; publish != nil {
 				// The pin is captured with the binding set under the GC fence. A
 				// head-only publication (same sealed generation and binding set)
 				// pins nothing: the reader keeps the snapshot it holds for them.
@@ -505,13 +495,9 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 					if o.gc != nil {
 						o.gc.mu.Unlock()
 					}
-					err := publishInventory(s, pin, pending, generation, inventory)
+					err := publish(s, pin, pending, generation, inventory)
 					pinned, pinnedGeneration, pinnedInventory = err == nil, generation, inventory
 					return err
-				}
-			} else if hooks.PublishBatches != nil {
-				o.batchHook = func(pending PendingView, generation uint64) error {
-					return hooks.PublishBatches(s, o.db.NewSnapshot(), pending.Batches(), generation)
 				}
 			}
 			if hooks.PlanSeal != nil {

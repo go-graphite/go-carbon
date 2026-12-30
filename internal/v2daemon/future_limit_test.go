@@ -48,7 +48,7 @@ func TestFutureLimitAtIntake(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Identities = &v2core.PolicyCatalog{}
-	cfg := Config{Layer: 3, Producers: len(cases), Shards: 1, MaxCoreRows: 4096, GroupInterval: time.Hour, SealInterval: time.Hour, PublishInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishBatches: r.Publish}}
+	cfg := Config{Layer: 3, Producers: len(cases), Shards: 1, MaxCoreRows: 4096, GroupInterval: time.Hour, SealInterval: time.Hour, PublishInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishPending: r.PublishPending}}
 	s, err := Open(root, cfg)
 	if err != nil {
 		r.Close()

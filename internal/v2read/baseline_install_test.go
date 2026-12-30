@@ -166,11 +166,11 @@ func checkInstalledBaselineClassicInventory(t *testing.T, first, stride int) {
 			t.Fatal(err)
 		}
 		reader.Now = func() time.Time { return time.Unix(now, 0) }
-		cfg.Hooks = v2core.Hooks{PublishBatches: func(owner int, snapshot *pebble.Snapshot, pending []v2core.Batch, number uint64) error {
-			if len(pending) > 0 {
+		cfg.Hooks = v2core.Hooks{PublishPending: func(owner int, snapshot *pebble.Snapshot, pending v2core.PendingView, number uint64, inventory *v2core.RollupInventory) error {
+			if pending.Len() > 0 {
 				pendingObserved.Store(true)
 			}
-			return reader.Publish(owner, snapshot, pending, number)
+			return reader.PublishPending(owner, snapshot, pending, number, inventory)
 		}}
 		store, err = v2daemon.Open(root, cfg)
 		if err != nil {

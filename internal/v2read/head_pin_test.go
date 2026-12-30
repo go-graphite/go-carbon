@@ -28,14 +28,14 @@ func TestHeadOnlyPublishPinsNothing(t *testing.T) {
 	var pins, unpinned, published atomic.Int64
 	engine, err := v2core.Open(t.TempDir(), cfg, v2core.Hooks{
 		Now: func() time.Time { return time.Unix(clock, 0) },
-		PublishBatchesWithInventory: func(owner int, snap *pebble.Snapshot, pending []v2core.Batch, number uint64, inventory *v2core.RollupInventory) error {
+		PublishPending: func(owner int, snap *pebble.Snapshot, pending v2core.PendingView, number uint64, inventory *v2core.RollupInventory) error {
 			if snap == nil {
 				unpinned.Add(1)
 			} else {
 				pins.Add(1)
 			}
-			err := reader.PublishWithInventory(owner, snap, pending, number, inventory)
-			published.Store(int64(len(pending)))
+			err := reader.PublishPending(owner, snap, pending, number, inventory)
+			published.Store(int64(len(pending.Batches())))
 			return err
 		},
 	})

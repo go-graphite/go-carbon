@@ -79,8 +79,8 @@ func testBackgroundSealRendersMatchClassic(t *testing.T, maxRows, sealRows int, 
 		Identities:     reader.Identities,
 		IDKeys:         byID,
 		PublishPending: reader.PublishPending,
-		Visible: func(_ int, batches []v2core.Batch) {
-			for _, b := range batches {
+		VisiblePending: func(_ int, pending v2core.PendingView) {
+			for _, b := range pending.Batches() {
 				orders.Store(b.Order, true)
 			}
 		},
@@ -297,8 +297,8 @@ func TestBackgroundSealFullHeadKeepsPublishing(t *testing.T) {
 	reader, _ := New(1, 1<<30, 64<<20)
 	engine, err := v2core.Open(t.TempDir(), cfg, v2core.Hooks{
 		PublishPending: reader.PublishPending,
-		Visible: func(_ int, batches []v2core.Batch) {
-			for _, b := range batches {
+		VisiblePending: func(_ int, pending v2core.PendingView) {
+			for _, b := range pending.Batches() {
 				orders.Store(b.Order, true)
 			}
 		},

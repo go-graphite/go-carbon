@@ -120,7 +120,7 @@ func TestReceiverStoredRecordsAndReadsDifferential(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.Identities = &v2core.PolicyCatalog{}
-			s, err := Open(filepath.Join(root, mode), Config{Layer: 3, Producers: producers, Shards: 2, MaxCoreRows: 4096, GroupInterval: time.Hour, SealInterval: time.Hour, PublishInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishBatches: r.Publish}})
+			s, err := Open(filepath.Join(root, mode), Config{Layer: 3, Producers: producers, Shards: 2, MaxCoreRows: 4096, GroupInterval: time.Hour, SealInterval: time.Hour, PublishInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishPending: r.PublishPending}})
 			if err != nil {
 				r.Close()
 				t.Fatal(err)

@@ -86,9 +86,6 @@ type coreHooks struct {
 	// Zero uses the persisted journal identity (or an offline incarnation).
 	PartSource v2part.Provenance
 
-	// DenseRollups is retained for source compatibility; all rollup seals are dense.
-	DenseRollups bool
-
 	// IDKeys makes seals write ID-keyed (GCI2) parts through the store name
 	// dictionary under <root>/dict. It needs v2part.IDKeys on; parts already
 	// written with name keys stay readable.
@@ -118,28 +115,14 @@ type coreHooks struct {
 	// Calls can overlap across owners.
 	PartWritten func(path string, part v2part.Descriptor, inputs []v2part.Descriptor)
 
-	// Visible observes original batches after successful reader publication.
-	// Owners may call concurrently; batches are borrowed and can repeat.
-	Visible func(owner int, batches []coreBatch)
-	// VisiblePending is Visible over the pending view, without decoding
-	// points. When set it replaces Visible.
+	// VisiblePending observes borrowed applications after reader publication.
+	// Owners may call concurrently and applications can repeat.
 	VisiblePending func(owner int, pending PendingView)
 
 	Publish func(int, *pebble.Snapshot, []row) error
-	// PublishBatches transfers an immutable snapshot and detached original pending
-	// applications. The consumer owns snapshot.Close, including on errors.
-	// Point and policy arenas are immutable and must never be modified.
-	// The final argument identifies the sealed generation; pending-only updates
-	// retain it. It runs on the owner; readers never call back into owner state.
-	PublishBatches func(int, *pebble.Snapshot, []coreBatch, uint64) error
-	// PublishBatchesWithInventory is the same transfer with the immutable binding
-	// set captured atomically with snapshot. When set, it replaces PublishBatches.
-	// snapshot is nil when the generation and inventory equal the previous
-	// successful publication's: the consumer keeps the snapshot it holds.
-	PublishBatchesWithInventory func(int, *pebble.Snapshot, []coreBatch, uint64, *RollupInventory) error
-	// PublishPending is PublishBatchesWithInventory over the owner's
-	// pointer-free pending view (name-once S5a-2). When set it replaces both
-	// []Batch hooks, which otherwise receive a per-publication decode.
+	// PublishPending transfers a snapshot and coherent immutable part bindings
+	// with the pending view. The consumer owns snapshot.Close even on error.
+	// A head-only update has a nil snapshot and reuses the consumer's pin.
 	PublishPending func(int, *pebble.Snapshot, PendingView, uint64, *RollupInventory) error
 	// PlanSeal is pure: no publication/mutation until Commit. Input buffers are
 	// owner-local and valid only for this call. The planner must detach retained

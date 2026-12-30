@@ -50,7 +50,7 @@ func TestDiscoverRestartTiming(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Identities = &v2core.PolicyCatalog{}
-		e, err := v2core.Open(dir, cfg, v2core.Hooks{Identities: r.Identities, PublishBatchesWithInventory: r.PublishWithInventory, IDKeys: idKeys})
+		e, err := v2core.Open(dir, cfg, v2core.Hooks{Identities: r.Identities, PublishPending: r.PublishPending, IDKeys: idKeys})
 		if err != nil {
 			t.Fatal(err)
 		}
