@@ -13,26 +13,39 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-// S3RetentionMode controls observation of the remote owner's retention state.
+// S3RetentionMode controls remote retention observation and catalog expiry.
 type S3RetentionMode string
 
 const (
 	S3RetentionOff     S3RetentionMode = "off"
 	S3RetentionObserve S3RetentionMode = "observe"
+	S3RetentionReclaim S3RetentionMode = "reclaim"
 )
+
+func (m S3RetentionMode) Enabled() bool { return m == S3RetentionObserve || m == S3RetentionReclaim }
 
 func (m S3RetentionMode) Validate(checkpointPrefix string) error {
 	switch m {
 	case "", S3RetentionOff:
 		return nil
-	case S3RetentionObserve:
+	case S3RetentionObserve, S3RetentionReclaim:
 		if checkpointPrefix == "" {
-			return errors.New("remote-retention observe requires intake-checkpoint-prefix")
+			return fmt.Errorf("remote-retention %s requires intake-checkpoint-prefix", m)
 		}
 		return nil
 	default:
-		return fmt.Errorf("invalid remote-retention mode %q (want off or observe)", m)
+		return fmt.Errorf("invalid remote-retention mode %q (want off, observe or reclaim)", m)
 	}
+}
+
+func ValidateCatalogExpiry(mode S3RetentionMode, prefix string, window time.Duration) error {
+	if window < 0 || window != 0 && (!mode.Enabled() || prefix == "") {
+		return errors.New("remote-retention retention-window requires a managed catalog in observe or reclaim mode")
+	}
+	if mode == S3RetentionReclaim && prefix == "" {
+		return errors.New("remote-retention reclaim requires a catalog-prefix")
+	}
+	return nil
 }
 
 type s3RetentionKind uint8

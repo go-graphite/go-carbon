@@ -6,13 +6,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// Retention reports one writable owner's latest observe-mode plan.
+// Retention reports one writable owner's latest remote retention plan.
 type Retention struct {
 	frontier, objects, bytes *prometheus.GaugeVec
 	scan                     *prometheus.HistogramVec
+	expiry                   prometheus.Gauge
 }
 
-// EnableRetention registers the collectors only for observe mode.
+// EnableRetention registers the collectors for enabled remote retention.
 func (m *Owner) EnableRetention(reg prometheus.Registerer) error {
 	r := &Retention{
 		frontier: prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -32,8 +33,12 @@ func (m *Owner) EnableRetention(reg prometheus.Registerer) error {
 			Help:    "Time to compute a remote retention plan.",
 			Buckets: durationBuckets,
 		}, []string{"outcome"}),
+		expiry: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "prom_s3_retention_expiry_generations",
+			Help: "Whole catalog generations in the latest expiry plan.",
+		}),
 	}
-	collectors := []prometheus.Collector{r.frontier, r.objects, r.bytes, r.scan}
+	collectors := []prometheus.Collector{r.frontier, r.objects, r.bytes, r.scan, r.expiry}
 	for i, collector := range collectors {
 		if err := reg.Register(collector); err != nil {
 			for _, registered := range collectors[:i] {
@@ -45,6 +50,15 @@ func (m *Owner) EnableRetention(reg prometheus.Registerer) error {
 	m.collectors = append(m.collectors, collectors...)
 	m.Retention = r
 	return nil
+}
+
+func (r *Retention) SetCatalogExpiry(beforeMS int64, generations int, bytes uint64) {
+	if r == nil {
+		return
+	}
+	r.frontier.WithLabelValues("retained_before_ms").Set(float64(beforeMS))
+	r.bytes.WithLabelValues("catalog_expiry").Set(float64(bytes))
+	r.expiry.Set(float64(generations))
 }
 
 func (r *Retention) SetFrontiers(journal, checkpoint, base, catalog uint64) {

@@ -220,7 +220,7 @@ func TestS3CatalogReplacesCoveredSeals(t *testing.T) {
 	f.store.mu.Unlock()
 	if len(puts) != 12 || !strings.Contains(puts[2], "/descriptor/") || !strings.Contains(puts[5], "/descriptor/") ||
 		!strings.Contains(puts[6], "/manifest/") || !strings.Contains(puts[7], "/manifest/") ||
-		!strings.Contains(puts[8], "/root/") || puts[9] != catalogStateKey(testCatalog) ||
+		puts[8] != catalogStateKey(testCatalog) || !strings.Contains(puts[9], "/root/") ||
 		!strings.HasSuffix(puts[10], "/current") || puts[11] != catalogStateKey(testCatalog) {
 		t.Fatalf("unexpected publication order: %v", puts)
 	}

@@ -90,8 +90,9 @@ func (s *s3ReadSource) verifyCatalogAnchor(ctx context.Context, prefix string, c
 		return fmt.Errorf("%w: catalog regressed from the owner checkpoint root", ErrS3Incomplete)
 	}
 	j, _ := c.root.owner(name)
-	for n, g := range prior.Owners[i].Generations {
-		if g.Recovery != "" && c.root.Owners[j].Generations[n].Recovery != g.Recovery {
+	for _, g := range prior.Owners[i].Generations {
+		next, retained := c.root.Owners[j].generation(g.Last)
+		if retained && g.Recovery != "" && next.Recovery != g.Recovery {
 			return fmt.Errorf("%w: catalog changed a pinned seal recovery generation", ErrS3CatalogCoverage)
 		}
 	}

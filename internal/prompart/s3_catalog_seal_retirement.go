@@ -288,6 +288,7 @@ func (p *S3BlockPublisher) RetireCatalogSeals(ctx context.Context, prefix string
 // current query root has since amended that range.
 func (p *S3BlockPublisher) visitRetiredCatalogSeals(ctx context.Context, prefix string, owner v2part.PartID,
 	base IntakeCheckpointBase, seal v2part.Digest,
+	expiry func(),
 	visit func(catalogGeneration, string, v2part.Digest, []byte, floatSealManifest) error,
 ) error {
 	s := p.catalogReadback()
@@ -300,6 +301,9 @@ func (p *S3BlockPublisher) visitRetiredCatalogSeals(ctx context.Context, prefix 
 	if !ok || root.Seals != p.prefix || root.Owners[i].LooseAfter < base.Through ||
 		base.Catalog.Scope != catalogScope(prefix, root.Seals) {
 		return ErrS3CatalogCoverage
+	}
+	if expiry != nil && root.Owners[i].RetainedBeforeMS != 0 {
+		expiry()
 	}
 	var through uint64
 	for _, g := range root.Owners[i].Generations {
@@ -330,9 +334,15 @@ func (p *S3BlockPublisher) visitRetiredCatalogSeals(ctx context.Context, prefix 
 
 func (p *S3BlockPublisher) RestoreRetiredCatalogSeals(ctx context.Context, prefix string, owner v2part.PartID,
 	base IntakeCheckpointBase, seal v2part.Digest, archived uint64, dirFor func(uint64) string,
-) error {
-	return p.visitRetiredCatalogSeals(ctx, prefix, owner, base, seal,
+) (map[uint64]uint64, error) {
+	var firstByLast map[uint64]uint64
+	err := p.visitRetiredCatalogSeals(ctx, prefix, owner, base, seal, func() {
+		firstByLast = make(map[uint64]uint64)
+	},
 		func(g catalogGeneration, shard string, pin v2part.Digest, raw []byte, m floatSealManifest) error {
+			if firstByLast != nil {
+				firstByLast[g.Last] = g.First
+			}
 			dir := dirFor(g.Last)
 			if g.Last <= archived {
 				local, err := OpenRetiredFloatSeal(dir, owner, g.First, g.Last)
@@ -346,13 +356,14 @@ func (p *S3BlockPublisher) RestoreRetiredCatalogSeals(ctx context.Context, prefi
 			}
 			return p.restoreIntakeSeal(ctx, dir, shard, owner, g.First, g.Last, pin, raw, m)
 		})
+	return firstByLast, err
 }
 
 func (p *S3BlockPublisher) VerifyRetiredCatalogSeals(ctx context.Context, prefix string, owner v2part.PartID,
 	base IntakeCheckpointBase, seal v2part.Digest,
 ) error {
 	s := p.catalogReadback()
-	return p.visitRetiredCatalogSeals(ctx, prefix, owner, base, seal,
+	return p.visitRetiredCatalogSeals(ctx, prefix, owner, base, seal, nil,
 		func(g catalogGeneration, shard string, pin v2part.Digest, _ []byte, m floatSealManifest) error {
 			blocks, err := s.openFloatPublication(ctx, shard, pin, hex.EncodeToString(owner[:]), g.First, g.Last, floatIntakeStream)
 			if err != nil {

@@ -498,7 +498,7 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 // seal before it can enable root publication. Observe without catalog
 // coverage continues to use the legacy owner records.
 func (p *PrometheusStore) publishFullCheckpoint(ctx context.Context, catalogThrough uint64) error {
-	if (p.remoteRetention != prompart.S3RetentionObserve && p.reclaim == nil) || catalogThrough == 0 {
+	if (!p.remoteRetention.Enabled() && p.reclaim == nil) || catalogThrough == 0 {
 		return nil
 	}
 	outbox := p.blockPublication

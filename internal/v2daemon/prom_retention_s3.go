@@ -11,8 +11,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Only the package's tests can supply a coordinated root provider. Release
-// configuration accepts off and observe without enabling reclamation.
+// The general proof and loose-seal reclaim path remains separately gated.
 type promRemoteReclaim struct {
 	budget      prompart.IntakeStockBudget
 	destination *prompart.S3ReadConfig
@@ -34,7 +33,11 @@ func (p *PrometheusStore) startRemoteRetention() {
 	}
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(15 * time.Minute)
+		interval := 15 * time.Minute
+		if p.remoteRetentionWindow > 0 {
+			interval = time.Minute
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			if ctx.Err() != nil {
@@ -77,6 +80,44 @@ func (p *PrometheusStore) observeRemoteRetention(ctx context.Context) {
 		logger.Info("Prometheus S3 retention candidate", zap.String("key", candidate.Key),
 			zap.String("kind", candidate.Kind()), zap.Uint64("bytes", candidate.Bytes), zap.String("reason", candidate.Reason))
 	}
+	if p.remoteRetentionWindow > 0 {
+		if err := p.expireRemoteCatalog(ctx); err != nil && ctx.Err() == nil && !errors.Is(err, prompart.ErrS3Incomplete) {
+			logger.Warn("expire Prometheus S3 catalog generations", zap.Error(err))
+		}
+	}
+}
+
+func (p *PrometheusStore) expireRemoteCatalog(ctx context.Context) error {
+	outbox := p.blockPublication
+	publisher, prefix := outbox.publisher, outbox.catalog.prefix
+	if p.journalLease.CheckpointFrontier().Base.Through == 0 {
+		return nil
+	}
+	var reanchorErr error
+	if p.catalogExpiry != nil {
+		reanchorErr = publisher.ReanchorExpiredCatalog(ctx, p.catalogExpiry, p.verifyRemoteRecoveryBase)
+	}
+	plan, planErr := publisher.PlanCatalogExpiry(ctx, prefix, p.journalLease, p.remoteRetentionWindow)
+	if planErr == nil {
+		var bytes uint64
+		logger := zapwriter.Logger("prometheus")
+		for _, candidate := range plan.Generations {
+			bytes += candidate.Bytes
+			logger.Info("Prometheus S3 catalog expiry candidate", zap.String("manifest", candidate.Manifest),
+				zap.Uint64("first", candidate.First), zap.Uint64("last", candidate.Last), zap.Uint64("bytes", candidate.Bytes))
+		}
+		if p.metrics != nil {
+			p.metrics.Retention.SetCatalogExpiry(plan.RetainedBeforeMS, len(plan.Generations), bytes)
+		}
+		if p.catalogExpiry != nil && reanchorErr == nil {
+			planErr = publisher.CommitCatalogExpiry(ctx, p.catalogExpiry, plan)
+		}
+	}
+	if p.catalogExpiry == nil {
+		return planErr
+	}
+	return errors.Join(reanchorErr, planErr, p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase),
+		p.catalogExpiry.StageCatalogOrphanRoots(ctx))
 }
 
 func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
@@ -116,20 +157,22 @@ func (p *PrometheusStore) retireCatalogSeals(ctx context.Context) error {
 }
 
 func (p *PrometheusStore) sweepRemoteProofs(ctx context.Context) error {
-	return p.reclaim.Sweep(ctx, func(ctx context.Context, base prompart.IntakeCheckpointBase) (v2part.Digest, error) {
-		full, err := p.readFullCheckpoint(ctx, base)
-		if err != nil {
+	return p.reclaim.Sweep(ctx, p.verifyRemoteRecoveryBase)
+}
+
+func (p *PrometheusStore) verifyRemoteRecoveryBase(ctx context.Context, base prompart.IntakeCheckpointBase) (v2part.Digest, error) {
+	full, err := p.readFullCheckpoint(ctx, base)
+	if err != nil {
+		return v2part.Digest{}, err
+	}
+	outbox := p.blockPublication
+	if base.FirstLoose != 0 {
+		if err := outbox.publisher.VerifyRetiredCatalogSeals(ctx, outbox.catalog.prefix, p.id, base, full.manifest); err != nil {
 			return v2part.Digest{}, err
 		}
-		outbox := p.blockPublication
-		if base.FirstLoose != 0 {
-			if err := outbox.publisher.VerifyRetiredCatalogSeals(ctx, outbox.catalog.prefix, p.id, base, full.manifest); err != nil {
-				return v2part.Digest{}, err
-			}
-		}
-		if base.FirstLoose != base.Through+1 {
-			err = outbox.publisher.VerifySealCommit(ctx, p.id, base.Through, full.manifest)
-		}
-		return full.manifest, err
-	})
+	}
+	if base.FirstLoose != base.Through+1 {
+		err = outbox.publisher.VerifySealCommit(ctx, p.id, base.Through, full.manifest)
+	}
+	return full.manifest, err
 }

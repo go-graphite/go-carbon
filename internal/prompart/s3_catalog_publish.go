@@ -26,8 +26,8 @@ import (
 // ValidateS3CatalogPublication keeps catalog creation an independent
 // opt-in on a checkpointed retention stream.
 func ValidateS3CatalogPublication(prefix string, mode S3RetentionMode) error {
-	if prefix != "" && (mode != S3RetentionObserve || !validBlockUploadsPrefix(prefix)) {
-		return errors.New("Prometheus S3 catalog-prefix requires remote retention observe mode and letters, digits, hyphens or underscores")
+	if prefix != "" && (!mode.Enabled() || !validBlockUploadsPrefix(prefix)) {
+		return errors.New("Prometheus S3 catalog-prefix requires remote retention observe mode or reclaim mode and letters, digits, hyphens or underscores")
 	}
 	return nil
 }
@@ -158,25 +158,6 @@ func (p *S3BlockPublisher) catalogReadback() *s3ReadSource {
 func (p *S3BlockPublisher) commitCatalog(ctx context.Context, prefix, etag string, catalog queryCatalog,
 	fence func(context.Context) (context.Context, context.CancelFunc, error),
 ) error {
-	catalogRaw, catalogPin, err := catalogRootBytes(catalog)
-	if err != nil {
-		return err
-	}
-	catalogRef := hex.EncodeToString(catalogPin[:])
-	rootKey := catalogRoot + prefix + "/root/" + catalogRef
-	if err := p.put(ctx, rootKey, bytes.NewReader(catalogRaw), int64(len(catalogRaw)), catalogPin); err != nil {
-		return err
-	}
-	if _, err := p.catalogReadback().readPinned(ctx, catalogPin, rootKey, catalogPin, maxInventoryBytes); err != nil {
-		return err
-	}
-	pointer, err := json.Marshal(catalogPointer{Root: catalogRef, Floors: catalog.floors()})
-	if err != nil {
-		return err
-	}
-	commit := func(call context.Context, _ *catalogFence) error {
-		return p.advanceCatalog(call, prefix, etag, pointer, fence)
-	}
 	s := p.catalogReadback()
 	receipt, err := s.readCatalogState(ctx, prefix)
 	if err != nil {
@@ -188,7 +169,38 @@ func (p *S3BlockPublisher) commitCatalog(ctx context.Context, prefix, etag strin
 	if err := s.verifyCatalogFloor(ctx, prefix, receipt.state, catalog); err != nil {
 		return err
 	}
-	return s.withCatalogFence(ctx, prefix, p.prefix, receipt, commit)
+	return s.withCatalogFence(ctx, prefix, p.prefix, receipt, func(call context.Context, _ *catalogFence) error {
+		_, err := p.publishCatalogRoot(call, prefix, etag, catalog, fence)
+		return err
+	})
+}
+
+// Keep root creation within the same fence as the pointer CAS so an orphan
+// collector cannot remove a root between verification and publication.
+func (p *S3BlockPublisher) publishCatalogRoot(ctx context.Context, prefix, etag string, catalog queryCatalog,
+	fence func(context.Context) (context.Context, context.CancelFunc, error),
+) (catalogPointer, error) {
+	catalogRaw, catalogPin, err := catalogRootBytes(catalog)
+	if err != nil {
+		return catalogPointer{}, err
+	}
+	catalogRef := hex.EncodeToString(catalogPin[:])
+	rootKey := catalogRoot + prefix + "/root/" + catalogRef
+	if err := checkCatalogFence(ctx, 0); err != nil {
+		return catalogPointer{}, err
+	}
+	if err := p.put(ctx, rootKey, bytes.NewReader(catalogRaw), int64(len(catalogRaw)), catalogPin); err != nil {
+		return catalogPointer{}, err
+	}
+	if _, err := p.catalogReadback().readPinned(ctx, catalogPin, rootKey, catalogPin, maxInventoryBytes); err != nil {
+		return catalogPointer{}, err
+	}
+	pointer := catalogPointer{Root: catalogRef, Floors: catalog.floors()}
+	raw, err := json.Marshal(pointer)
+	if err != nil {
+		return catalogPointer{}, err
+	}
+	return pointer, p.advanceCatalog(ctx, prefix, etag, raw, fence)
 }
 
 // PublishCatalogSeals advances through a bounded batch of checkpointed

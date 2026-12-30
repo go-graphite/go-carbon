@@ -57,7 +57,14 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecover
 	}
 	p.archive.format = true
 	var next int
-	for _, file := range files {
+	for i, file := range files {
+		if p.retainedSealStarts != nil {
+			first, err := prompart.LocalFloatGenerationFirst(file.path, p.id, file.sequence, true)
+			if err != nil {
+				return err
+			}
+			files[i].first = first
+		}
 		for next < len(generations) && generations[next].sequence < file.sequence {
 			next++
 		}
@@ -129,7 +136,7 @@ func (p *PrometheusStore) pruneRecoveredArchives(generations []promRecoveryFile)
 		if file.sequence > p.archive.through {
 			break
 		}
-		p.retireArchiveInput(promArchiveInput{file: file, first: first})
+		p.retireArchiveInput(promArchiveInput{file: file, first: file.start(first)})
 		first = file.sequence + 1
 	}
 }

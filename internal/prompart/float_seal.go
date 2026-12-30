@@ -455,6 +455,30 @@ func readFloatSealManifest(root *os.Root, id v2part.PartID, first, last uint64, 
 	return m, sha256.Sum256(raw), nil
 }
 
+// LocalFloatGenerationFirst reads the explicit sequence start when a
+// recovered catalog has policy-authorized holes between local generations.
+func LocalFloatGenerationFirst(dir string, id v2part.PartID, last uint64, archive bool) (uint64, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	raw, err := readInventoryFile(root, floatManifest, maxInventoryBytes)
+	if err != nil {
+		return 0, err
+	}
+	var m struct{ Source v2part.Provenance }
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return 0, err
+	}
+	stream := floatIntakeStream
+	if archive {
+		stream = floatArchiveStream
+	}
+	_, err = parseFloatSealManifest(raw, id, m.Source.MinOrder, last, stream)
+	return m.Source.MinOrder, err
+}
+
 func parseFloatSealManifest(raw []byte, id v2part.PartID, first, last uint64, stream string) (floatSealManifest, error) {
 	var m floatSealManifest
 	if len(raw) > maxInventoryBytes {

@@ -40,8 +40,9 @@ type catalogGeneration struct {
 }
 
 type catalogFloor struct {
-	Owner      string
-	LooseAfter uint64 // Exclusive start boundary for listing loose seal slots.
+	Owner            string
+	LooseAfter       uint64 // Exclusive start boundary for listing loose seal slots.
+	RetainedBeforeMS int64  `json:",omitempty"`
 }
 
 type catalogOwner struct {
@@ -86,14 +87,15 @@ func (c queryCatalog) validate() error {
 	var previousOwner string
 	for _, owner := range c.Owners {
 		if owner.Owner <= previousOwner || !validPublicationKey(owner.Owner, sealSequence(1), true) ||
-			owner.LooseAfter == 0 || owner.LooseAfter == math.MaxUint64 || len(owner.Generations) == 0 {
+			owner.LooseAfter == 0 || owner.LooseAfter == math.MaxUint64 || owner.RetainedBeforeMS < 0 {
 			return fmt.Errorf("%w: invalid catalog owner or boundary", ErrS3Corrupt)
 		}
 		previousOwner = owner.Owner
 		var last uint64
 		for _, g := range owner.Generations {
 			_, ok := catalogDigest(g.Manifest)
-			if !ok || g.First != last+1 || g.Last < g.First || g.Last > owner.LooseAfter ||
+			if !ok || g.First <= last || owner.RetainedBeforeMS == 0 && g.First != last+1 ||
+				g.Last < g.First || g.Last > owner.LooseAfter ||
 				g.Precedence != g.Last || g.Revision == 0 {
 				return fmt.Errorf("%w: invalid catalog generation range", ErrS3Corrupt)
 			}
@@ -111,7 +113,7 @@ func (c queryCatalog) validate() error {
 				previousTenant = tenant.Tenant
 			}
 		}
-		if last != owner.LooseAfter {
+		if owner.RetainedBeforeMS == 0 && last != owner.LooseAfter {
 			return fmt.Errorf("%w: catalog does not cover its loose boundary", ErrS3Corrupt)
 		}
 	}
@@ -132,7 +134,8 @@ func (c queryCatalog) floors() []catalogFloor {
 	return floors
 }
 
-// A refresh or a publication can append coverage or replace an exact range.
+// A successor can append coverage, replace an exact range, or expire whole
+// generations. A gap in already committed coverage cannot be republished.
 // A reader that has seen a root refuses rollback, including a reused revision.
 func (c queryCatalog) follows(previous queryCatalog) bool {
 	if previous.Seals != "" && c.Seals != previous.Seals {
@@ -140,19 +143,50 @@ func (c queryCatalog) follows(previous queryCatalog) bool {
 	}
 	for _, old := range previous.Owners {
 		i, found := c.owner(old.Owner)
-		if !found || len(c.Owners[i].Generations) < len(old.Generations) {
+		if !found {
 			return false
 		}
-		for j, before := range old.Generations {
-			after := c.Owners[i].Generations[j]
+		next := c.Owners[i]
+		if next.LooseAfter < old.LooseAfter || next.RetainedBeforeMS < old.RetainedBeforeMS {
+			return false
+		}
+		j := 0
+		for _, before := range old.Generations {
+			if j == len(next.Generations) || next.Generations[j].First > before.First {
+				if !before.expiresBefore(next.RetainedBeforeMS) {
+					return false
+				}
+				continue
+			}
+			after := next.Generations[j]
+			j++
 			if after.First != before.First || after.Last != before.Last || after.Revision < before.Revision ||
 				after.Revision == before.Revision && (after.Manifest != before.Manifest ||
 					after.Seal != before.Seal || !slices.Equal(after.Tenants, before.Tenants)) {
 				return false
 			}
 		}
+		if j < len(next.Generations) && next.Generations[j].First <= old.LooseAfter {
+			return false
+		}
 	}
 	return true
+}
+
+func (g catalogGeneration) expiresBefore(beforeMS int64) bool {
+	return beforeMS > 0 && g.Revision == 1 && !slices.ContainsFunc(g.Tenants, func(t catalogTenant) bool {
+		return t.MaxMS >= beforeMS
+	})
+}
+
+func (o catalogOwner) generation(last uint64) (catalogGeneration, bool) {
+	i, found := slices.BinarySearchFunc(o.Generations, last, func(g catalogGeneration, last uint64) int {
+		return cmp.Compare(g.Last, last)
+	})
+	if !found {
+		return catalogGeneration{}, false
+	}
+	return o.Generations[i], true
 }
 
 func readCatalogPointer(ctx context.Context, s *s3ReadSource, prefix string) (catalogPointer, string, []byte, error) {

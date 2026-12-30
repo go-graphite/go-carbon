@@ -56,8 +56,20 @@ func (r *IntakeReclaimer) Sweep(ctx context.Context, verify func(context.Context
 	}
 	var seal v2part.Digest
 	var sweepErr error
-	err = r.list(ctx, r.planPrefix, "", func(obj types.Object) (bool, error) {
+	var visited int
+	err = r.list(ctx, r.planPrefix, r.expiryCursor, func(obj types.Object) (more bool, err error) {
 		key := aws.ToString(obj.Key)
+		if r.expiryCatalog != "" {
+			if visited == catalogExpirySweepKeys {
+				return false, nil
+			}
+			visited++
+			defer func() {
+				if err == nil {
+					r.expiryCursor = key
+				}
+			}()
+		}
 		id := strings.TrimPrefix(key, r.planPrefix)
 		if digest, child, found := strings.Cut(id, "/"); found && validRetentionDigest(digest) &&
 			(child == "cursor" || child == "mark") {
@@ -69,6 +81,18 @@ func (r *IntakeReclaimer) Sweep(ctx context.Context, verify func(context.Context
 		plan, planETag, err := r.readPlan(ctx, key, id)
 		if err != nil {
 			return false, err
+		}
+		if plan.Expiry != nil {
+			// A draft can outlive a crash before either CAS. The current
+			// catalog and the owner extent must both attest its omission.
+			err := r.sweepPlan(ctx, f.Base, key, planETag, plan, now)
+			if errors.Is(err, ErrIntakeFenced) || ctx.Err() != nil {
+				return false, err
+			}
+			if err != nil {
+				sweepErr = errors.Join(sweepErr, fmt.Errorf("sweep catalog expiry plan %s: %w", id, err))
+			}
+			return true, nil
 		}
 		if !plan.committed(f.Base) {
 			return true, r.discardUncommitted(ctx, f.Base, key, planETag, plan)
@@ -92,6 +116,9 @@ func (r *IntakeReclaimer) Sweep(ctx context.Context, verify func(context.Context
 		}
 		return true, nil
 	})
+	if err == nil && visited < catalogExpirySweepKeys {
+		r.expiryCursor = ""
+	}
 	return errors.Join(sweepErr, err)
 }
 
@@ -135,7 +162,7 @@ func (r *IntakeReclaimer) discardUncommitted(ctx context.Context, base IntakeChe
 
 func (r *IntakeReclaimer) readPlan(ctx context.Context, key, id string) (intakeDeletePlan, string, error) {
 	var plan intakeDeletePlan
-	raw, etag, err := r.read(ctx, key, retentionPlanLimit)
+	raw, etag, err := r.read(ctx, key, r.planLimit())
 	if err != nil {
 		return plan, "", err
 	}
@@ -169,6 +196,12 @@ func (r *IntakeReclaimer) sweepPlan(ctx context.Context, base IntakeCheckpointBa
 	}
 	if mark.At.IsZero() {
 		return r.withRoots(ctx, func(guarded context.Context, roots IntakeRetentionRoots) error {
+			if plan.Expiry != nil && roots.expiry != nil && roots.expiry.superseded(*plan.Expiry) {
+				return r.finishPlan(guarded, base, key, planETag, roots.Held)
+			}
+			if plan.Expiry != nil && retentionPlanBlocked(base, plan, roots) {
+				return nil // Begin grace after the recovery root and holds retire.
+			}
 			if !retentionPlanCovered(base, plan, roots) {
 				return ErrS3CatalogCoverage
 			}
@@ -222,6 +255,9 @@ func (r *IntakeReclaimer) activateMark(ctx context.Context, base IntakeCheckpoin
 }
 
 func retentionPlanCovered(base IntakeCheckpointBase, plan intakeDeletePlan, roots IntakeRetentionRoots) bool {
+	if plan.Expiry != nil {
+		return roots.expiry != nil && roots.expiry.covers(*plan.Expiry)
+	}
 	return roots.CatalogThrough >= base.Through &&
 		(plan.SealSlot == "" || base.FirstLoose >= plan.After.FirstLoose &&
 			roots.Catalog.Scope == plan.After.Catalog.Scope && roots.SealThrough >= plan.After.Through)
@@ -229,6 +265,9 @@ func retentionPlanCovered(base IntakeCheckpointBase, plan intakeDeletePlan, root
 
 func retentionPlanBlocked(base IntakeCheckpointBase, plan intakeDeletePlan, roots IntakeRetentionRoots) bool {
 	if !retentionPlanCovered(base, plan, roots) {
+		return true
+	}
+	if plan.Expiry != nil && roots.expiry.pins(*plan.Expiry) {
 		return true
 	}
 	if plan.SealSlot != "" {
@@ -255,7 +294,10 @@ func (r *IntakeReclaimer) remarkBlockedPlan(ctx context.Context, base IntakeChec
 		// plan can cover only its unresolved keys and needs fresh grace.
 		plan.Keys = plan.Keys[cursor.Next:]
 		plan.Supersedes = strings.TrimPrefix(key, r.planPrefix)
-		plan.Roots, plan.Observed = roots.Digest, cursor.BlockedAt
+		plan.Observed = cursor.BlockedAt
+		if plan.Expiry == nil {
+			plan.Roots = roots.Digest
+		}
 		if err := r.writePlan(guarded, base, plan); err != nil {
 			return err
 		}
