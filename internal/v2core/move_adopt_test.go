@@ -80,6 +80,40 @@ func adoptedRecords(t *testing.T, e *Engine) (RollupMetadata, []sealrollup.Recor
 	return meta, records
 }
 
+func TestCopiedRollupSnapshotReusesPinnedCatalog(t *testing.T) {
+	ctx := t.Context()
+	e, err := Open(t.TempDir(), adoptConfig(), Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	donor := adoptDonor(t, adoptPolicy(t, sealrollup.Sum), moveSample(1000, 1))
+	prepared, err := PrepareMove(ctx, t.TempDir(), []MovePart{donor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Close()
+	if err := e.AdoptMove(ctx, prepared, map[string]uint64{"move.metric": 7}, 1010); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := e.DBs()[0].NewSnapshot()
+	defer snapshot.Close()
+	first, err := NewRollupSnapshot(ctx, snapshot, nil, e.identities, nil)
+	if err != nil || !first.hasCopied || first.metrics["move.metric"] == nil {
+		t.Fatalf("copied catalog missing moved metric: %v", err)
+	}
+	again, err := NewRollupSnapshot(ctx, snapshot, first, e.identities, nil)
+	if err != nil || again != first {
+		t.Fatalf("pinned copied catalog was rebuilt: %v", err)
+	}
+	next := e.DBs()[0].NewSnapshot()
+	defer next.Close()
+	fresh, err := NewRollupSnapshot(ctx, next, first, e.identities, nil)
+	if err != nil || fresh == first || fresh.snapshot != next {
+		t.Fatalf("copied catalog reused for a different snapshot: %v", err)
+	}
+}
+
 func TestMoveAdoptIdentityReducerRestart(t *testing.T) {
 	for _, method := range []sealrollup.Method{sealrollup.Average, sealrollup.Sum, sealrollup.Last, sealrollup.Max, sealrollup.Min, sealrollup.First} {
 		t.Run(fmt.Sprint(method), func(t *testing.T) {
