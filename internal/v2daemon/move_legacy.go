@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 // A legacy request was published only after PrepareMove had verified every
@@ -50,11 +49,7 @@ func (a *MoveAdmin) importLegacy(id string) error {
 	m.PartsDone = m.PartsTotal
 	m.BytesDone = m.BytesTotal
 	if _, e = os.Stat(filepath.Join(dir, "done")); e == nil {
-		m.Done = true
-		m.Phase = "done"
-		m.Finished = time.Now().UnixNano()
-		m.Parts = nil
-		m.Request.Parts = nil
+		m.markDone()
 		for i := range m.Owners {
 			m.Owners[i].State = "active"
 			m.Owners[i].PartsDone = m.PartsTotal

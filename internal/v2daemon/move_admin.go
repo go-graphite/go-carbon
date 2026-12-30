@@ -245,6 +245,14 @@ func (m *moveRecord) setPartState(i int, state string) {
 	}
 }
 
+func (m *moveRecord) markDone() {
+	m.Done = true
+	m.Phase = "done"
+	m.Finished = time.Now().UnixNano()
+	m.Parts = nil
+	m.Request.Parts = nil
+}
+
 func (a *MoveAdmin) create(id string, now int64, files []MoveFileStatus) (*moveRecord, error) {
 	if m, e := a.load(id); e == nil {
 		if now != 0 && now != m.Request.Now {
@@ -493,11 +501,7 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return e
 			}
 			m.MoveStatus = m.status()
-			m.Done = true
-			m.Phase = "done"
-			m.Finished = time.Now().UnixNano()
-			m.Parts = nil
-			m.Request.Parts = nil
+			m.markDone()
 			if e = a.save(m); e != nil {
 				return e
 			}
@@ -599,7 +603,7 @@ func (a *MoveAdmin) receive(ctx context.Context, m *moveRecord, i int, body io.R
 }
 func (a *MoveAdmin) verifyReceived(ctx context.Context, m *moveRecord) error {
 	dir := filepath.Join(a.root, m.ID)
-	known := map[string]bool{}
+	known := make(map[string]bool, len(m.Request.Parts))
 	for _, p := range m.Request.Parts {
 		known[fmt.Sprintf("%x", p.Descriptor.SHA256)] = true
 	}
@@ -616,35 +620,25 @@ func (a *MoveAdmin) verifyReceived(ctx context.Context, m *moveRecord) error {
 			continue
 		}
 		name := fmt.Sprintf("%x", d.SHA256)
-		found := false
-		for _, q := range m.Parts {
-			if q.Name == name {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.ContainsFunc(m.Parts, func(q MoveFileStatus) bool { return q.Name == name }) {
 			return errors.New("move descriptor lacks SST")
 		}
 		if known[name] {
+			next, _ := json.Marshal(d)
 			for _, prior := range m.Request.Parts {
-				if fmt.Sprintf("%x", prior.Descriptor.SHA256) == name {
-					old, _ := json.Marshal(prior.Descriptor)
-					next, _ := json.Marshal(d)
-					if string(old) != string(next) {
-						return errors.New("move descriptor changed for immutable part")
-					}
+				if prior.Descriptor.SHA256 != d.SHA256 {
+					continue
+				}
+				old, _ := json.Marshal(prior.Descriptor)
+				if string(old) != string(next) {
+					return errors.New("move descriptor changed for immutable part")
 				}
 			}
-		}
-		if !known[name] {
+		} else {
 			var dictionary *v2core.MoveDictionary
 			if m.Snapshot != nil {
-				for _, file := range m.Snapshot.Parts {
-					if file.ID == name {
-						dictionary = file.Dictionary
-						break
-					}
+				if j := slices.IndexFunc(m.Snapshot.Parts, func(file v2core.SnapshotPart) bool { return file.ID == name }); j >= 0 {
+					dictionary = m.Snapshot.Parts[j].Dictionary
 				}
 			}
 			m.Request.Parts = append(m.Request.Parts, v2core.MovePart{Path: filepath.Join(dir, name+".part"), Descriptor: d, Dictionary: dictionary})
