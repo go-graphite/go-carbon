@@ -608,11 +608,10 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 		r.renumber()
 	}
 	// One stable sort of the frozen view's applications by ID makes each
-	// name's applications one run in arrival order; the sweep stages a name
-	// once per run and reads its points in place. The keys and the expiry
-	// bitset belong to this seal's borrowed scratch.
+	// name's applications one run in arrival order. The packet walk fills
+	// batches in that order, then the sweep stages each name once per run.
+	// The keys and the expiry bitset belong to this seal's borrowed scratch.
 	keys, spare, maxID, wide, sampleCount := view.sealKeys(r.sweepKeys, r.sweepSpare)
-	r.sweepKeys, r.sweepSpare = keys, spare
 	keyID := func(k uint64) uint64 {
 		if wide {
 			return view.idAt(int(k & sealKeyPosMask))
@@ -635,17 +634,19 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 	// Samples and application descriptors live in retained planner storage.
 	// Every original boundary/order/clock remains distinct.
 	r.samples = sealScratch(r.samples, sampleCount)[:sampleCount]
-	samples := r.samples
 	r.batches = sealScratch(r.batches, len(keys))[:len(keys)]
-	batchStorage := r.batches
-	offset, batch := 0, 0
+	spare, hasCold := view.sealBatches(keys, spare, r.samples, r.batches)
+	r.sweepKeys, r.sweepSpare = keys, spare
 	for i := 0; i < len(keys); {
 		id := keyID(keys[i])
 		j := i + 1
 		for j < len(keys) && keyID(keys[j]) == id {
 			j++
 		}
-		first := view.app(int(keys[i] & sealKeyPosMask))
+		var first *coreBatch
+		if hasCold {
+			first = view.sealCold(int(uint32(keys[i])))
+		}
 		// Row applications carry no handle: the catalog resolves it once per
 		// name. Cold applications keep their own.
 		var registered *ApplicationPolicy
@@ -657,12 +658,12 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 		row := id
 		if registered != nil {
 			id = registered.id
-		} else if first.cold != nil {
-			id = first.cold.ID
+		} else if first != nil {
+			id = first.ID
 		}
 		firstRegistered, firstPolicy := registered, []byte(nil)
-		if first.cold != nil {
-			firstRegistered, firstPolicy = first.cold.Registered, first.cold.Policy
+		if first != nil {
+			firstRegistered, firstPolicy = first.Registered, first.Policy
 		}
 		// A valid identity hint reaches either kind of owner slot directly.
 		// Missing or overwritten hints use the installed fingerprint table.
@@ -707,7 +708,7 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 			}
 			r.pendingNames.Put(fp, uint32(len(stages)))
 		}
-		stages = append(stages, rollupStage{next: meta, slot: slot, fresh: fresh, revive: meta.Expired, batch: uint32(batch), batches: uint32(j - i)})
+		stages = append(stages, rollupStage{next: meta, slot: slot, fresh: fresh, revive: meta.Expired, batch: uint32(i), batches: uint32(j - i)})
 		metrics = append(metrics, m)
 		s := &stages[len(stages)-1]
 		s.next.Expired = false
@@ -719,24 +720,22 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 		if len(seen) != 0 {
 			seen[row>>6] |= 1 << (row & 63)
 		}
-		for k := i; k < j; k++ {
-			a := first
-			if k > i {
-				a = view.app(int(keys[k] & sealKeyPosMask))
+		if hasCold || registered != m {
+			for k := i; k < j; k++ {
+				reg, policy := registered, []byte(nil)
+				if hasCold {
+					cold := first
+					if k > i {
+						cold = view.sealCold(int(uint32(keys[k])))
+					}
+					if cold != nil {
+						reg, policy = cold.Registered, cold.Policy
+					}
+				}
+				if reg != m && !m.definitionEqual(policy) {
+					return coreSealPlan{}, errors.New("stored rollup policy changed")
+				}
 			}
-			reg, policy := registered, []byte(nil)
-			if a.cold != nil {
-				reg, policy = a.cold.Registered, a.cold.Policy
-			}
-			if (reg == nil || reg != m) && !m.definitionEqual(policy) {
-				return coreSealPlan{}, errors.New("stored rollup policy changed")
-			}
-			n := a.points()
-			ps := samples[offset : offset+n : offset+n]
-			a.samples(ps)
-			offset += n
-			batchStorage[batch] = sealrollup.Batch{Order: a.Order, Now: a.Clock, Points: ps}
-			batch++
 		}
 		i = j
 	}
