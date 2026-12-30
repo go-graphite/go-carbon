@@ -128,7 +128,7 @@ func main() {
 			r.Stats, err = scans[i].Stats, scans[i].Err
 			r.Seconds = scans[i].Seconds
 		} else {
-			receipt, e := v2convert.ConvertSST(ctx, path, v2convert.Options{Directory: *output, PartBytes: *memory << 20, Adapter: v2convert.CoreRecords{}, Writer: v2convert.CoreWriter{Source: provenance}})
+			receipt, e := v2convert.ConvertSST(ctx, path, v2convert.Options{Directory: *output, PartBytes: *memory << 20, Writer: v2convert.CoreWriter{Source: provenance}})
 			err = e
 			r.Receipt = &receipt
 			r.Stats.Bytes = receipt.InputBytes

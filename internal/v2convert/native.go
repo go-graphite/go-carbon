@@ -44,8 +44,8 @@ func (b NativeBaseline) Validate() error {
 // input accepted by CoreWriter. It performs no archive reduction: existing
 // coarse values, occupied NaNs, signed zero and every stored timestamp survive.
 // A Snapshot must come from a coherent exclusive checkpoint reader, not loose
-// SST scans. The baseline changes ordering identity deliberately; use CoreRecords
-// when original GCP3 orders and correction flags are available and must survive.
+// SST scans. Use the GCP3 conversion path to preserve original orders and
+// correction flags where they are available.
 func NativeRecords(snapshot chunkstore.Snapshot, baseline NativeBaseline) ([]Record, error) {
 	if err := baseline.Validate(); err != nil {
 		return nil, err

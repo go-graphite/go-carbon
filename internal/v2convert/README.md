@@ -14,7 +14,7 @@ go run ./internal/v2convert/cmd -source /owned/gcp3-input -output /owned/output 
   -source-incarnation 09000000000000000000000000000000 -source-stream journal-0
 ```
 
-`CoreRecords` accepts published singleton and shared dense values. Metadata
+The GCP3 converter accepts published singleton and shared dense values. Metadata
 must accompany every metric in each original part. `CoreWriter` uses
 `v2core.WriteDenseRollupPart`, `v2part.NewDenseWriter` and
 `v2part.ReadExpanded`; there is no private output codec. It retains exact GCP3
@@ -84,7 +84,7 @@ and revisions. It never infers original application orders from SST sequences.
 Catch-up must be strictly after this authority; an arbitrary nonzero order or
 matching file hashes alone cannot establish that fence. This is staging output,
 with no live adoption, source reclamation or READY claim. Original GCP3 input
-continues through `CoreRecords`, retaining its actual original identity.
+uses the GCP3 converter, retaining its original identity.
 
 `NativeRecords` feeds the same `CoreWriter` as ordinary materialized input.
 Resolved slots from different source SSTs share one explicitly selected new part,
@@ -157,7 +157,7 @@ and revisions. It never infers original application orders from SST sequences.
 Catch-up must be strictly after this authority; an arbitrary nonzero order or
 matching file hashes alone cannot establish that fence. This is staging output,
 with no live adoption, source reclamation or READY claim. Original GCP3 input
-continues through `CoreRecords`, retaining its actual original identity.
+uses the GCP3 converter, retaining its original identity.
 
 `NativeRecords` feeds the same `CoreWriter` as ordinary materialized input.
 Resolved slots from different source SSTs share one explicitly selected new part,

@@ -1290,18 +1290,24 @@ func ReadExpanded(ctx context.Context, path string, d *Descriptor, visit func(Ke
 		if k.Ordinal != 0 {
 			return errors.New("unexpected dense ordinal")
 		}
-		rs, e := DecodeSlots(k.Archive, k.BlockStart, b)
-		if e != nil {
-			return e
-		}
-		for _, r := range rs {
-			k.BlockStart = r.Slot
-			if e = emit(k, sealrollup.EncodeRecord(r)); e != nil {
-				return e
-			}
-		}
-		return nil
+		return ExpandRun(k, b, emit)
 	})
+}
+
+// ExpandRun visits the singleton records in a decoded physical key's slot run.
+// Callers handle key validation, metadata, and folded headers at their boundary.
+func ExpandRun(k Key, data []byte, visit func(Key, []byte) error) error {
+	records, err := DecodeSlots(k.Archive, k.BlockStart, data)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		k.BlockStart = r.Slot
+		if err := visit(k, sealrollup.EncodeRecord(r)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var errInvalidDenseValues = errors.New("invalid dense value column")

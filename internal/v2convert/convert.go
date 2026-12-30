@@ -16,19 +16,6 @@ import (
 	"github.com/cockroachdb/pebble/sstable"
 )
 
-// Adapter owns source visibility/merge semantics and maps source entries to
-// current core records. A raw SST set cannot resolve overlapping versions or
-// range tombstones; adapters must reject unsupported input, never ignore it.
-type Adapter interface {
-	Format() string
-	Convert(Entry) (Record, error)
-}
-
-// ExpandingAdapter accepts a physical multi-slot source value and emits its
-// materialized logical records. The converter applies the same memory bound.
-type ExpandingAdapter interface {
-	Expand(Entry, func(Record) error) error
-}
 type Record struct{ Key, Value []byte }
 
 // Writer is the replacement boundary for the dense part writer. Write must
@@ -41,7 +28,6 @@ type Writer interface {
 type Options struct {
 	Directory  string
 	PartBytes  int
-	Adapter    Adapter
 	Writer     Writer
 	Checkpoint func(string) error
 }
@@ -67,24 +53,24 @@ func ConvertSST(ctx context.Context, source string, o Options) (receipt Receipt,
 	if err = ctx.Err(); err != nil {
 		return receipt, err
 	}
-	if o.Directory == "" || o.Adapter == nil || o.Writer == nil || o.PartBytes <= 0 {
+	if o.Directory == "" || o.Writer == nil || o.PartBytes <= 0 {
 		return receipt, errors.New("invalid conversion options")
 	}
-	if o.Adapter.Format() == "" || o.Writer.Format() == "" {
+	if o.Writer.Format() == "" {
 		return receipt, errors.New("empty format identity")
 	}
 	sum, n, err := FileSum(source)
 	if err != nil {
 		return receipt, err
 	}
-	identity := sha256.Sum256([]byte(sum + "\x00" + o.Adapter.Format() + "\x00" + o.Writer.Format()))
+	identity := sha256.Sum256([]byte(sum + "\x00" + coreRecordFormat + "\x00" + o.Writer.Format()))
 	name := hex.EncodeToString(identity[:])
 	final := filepath.Join(o.Directory, name)
 	if b, e := os.ReadFile(filepath.Join(final, "receipt.json")); e == nil {
 		if e = json.Unmarshal(b, &receipt); e != nil {
 			return receipt, e
 		}
-		if receipt.Version != 1 || receipt.SourceSHA != sum || receipt.Adapter != o.Adapter.Format() || receipt.Writer != o.Writer.Format() {
+		if receipt.Version != 1 || receipt.SourceSHA != sum || receipt.Adapter != coreRecordFormat || receipt.Writer != o.Writer.Format() {
 			return receipt, errors.New("receipt identity mismatch")
 		}
 		return receipt, Verify(ctx, final, receipt)
@@ -113,14 +99,7 @@ func ConvertSST(ctx context.Context, source string, o Options) (receipt Receipt,
 		if sstable.InternalKeyKind(e.Trailer&255) != sstable.InternalKeyKindSet {
 			return errors.New("unresolved non-SET input: adapter requires a materialized snapshot")
 		}
-		if expanded, ok := o.Adapter.(ExpandingAdapter); ok {
-			return expanded.Expand(e, accept)
-		}
-		r, err := o.Adapter.Convert(e)
-		if err != nil {
-			return err
-		}
-		return accept(r)
+		return expandCoreRecords(e, accept)
 	})
 	if err != nil {
 		return receipt, err
@@ -128,7 +107,7 @@ func ConvertSST(ctx context.Context, source string, o Options) (receipt Receipt,
 	if stats.RangeDeletes != 0 || stats.RangeKeys != 0 {
 		return receipt, errors.New("range records require a resolved source snapshot")
 	}
-	receipt = Receipt{Version: 1, Source: filepath.Base(source), SourceSHA: sum, Adapter: o.Adapter.Format(), Writer: o.Writer.Format(), InputBytes: n, Entries: uint64(len(records))}
+	receipt = Receipt{Version: 1, Source: filepath.Base(source), SourceSHA: sum, Adapter: coreRecordFormat, Writer: o.Writer.Format(), InputBytes: n, Entries: uint64(len(records))}
 	slices.SortFunc(records, compareRecords)
 	receipt.Files, receipt.LogicalDigest, err = writeVerified(ctx, stage, o.Writer, records)
 	if err != nil {

@@ -73,7 +73,7 @@ func fixture(t *testing.T) (string, []Record) {
 func TestConvertResumeAndReadback(t *testing.T) {
 	source, rows := fixture(t)
 	ctx := context.Background()
-	o := Options{Directory: t.TempDir(), PartBytes: 1 << 20, Adapter: CoreRecords{}, Writer: testWriter()}
+	o := Options{Directory: t.TempDir(), PartBytes: 1 << 20, Writer: testWriter()}
 	r, e := ConvertSST(ctx, source, o)
 	if e != nil {
 		t.Fatal(e)
@@ -114,7 +114,7 @@ func TestConversionCrashBeforePublish(t *testing.T) {
 	for _, point := range []string{"files", "receipt"} {
 		t.Run(point, func(t *testing.T) {
 			source, _ := fixture(t)
-			o := Options{Directory: t.TempDir(), PartBytes: 1 << 20, Adapter: CoreRecords{}, Writer: testWriter(), Checkpoint: func(p string) error {
+			o := Options{Directory: t.TempDir(), PartBytes: 1 << 20, Writer: testWriter(), Checkpoint: func(p string) error {
 				if p == point {
 					return errors.New("crash")
 				}
@@ -144,8 +144,8 @@ func (w droppingWriter) Write(ctx context.Context, dir string, r []Record) ([]st
 func TestRejectLossyWriterAndMemoryOverflow(t *testing.T) {
 	source, _ := fixture(t)
 	for _, o := range []Options{
-		{Directory: t.TempDir(), PartBytes: 1 << 20, Adapter: CoreRecords{}, Writer: droppingWriter{}},
-		{Directory: t.TempDir(), PartBytes: 8, Adapter: CoreRecords{}, Writer: testWriter()},
+		{Directory: t.TempDir(), PartBytes: 1 << 20, Writer: droppingWriter{}},
+		{Directory: t.TempDir(), PartBytes: 8, Writer: testWriter()},
 	} {
 		if _, e := ConvertSST(context.Background(), source, o); e == nil {
 			t.Fatal("invalid output accepted")
@@ -172,7 +172,7 @@ func (w changedReadbackWriter) Read(ctx context.Context, path string, yield func
 func TestConvertRefusesChangedReadbackWithMatchingKeys(t *testing.T) {
 	source, _ := fixture(t)
 	dir := t.TempDir()
-	o := Options{Directory: dir, PartBytes: 1 << 20, Adapter: CoreRecords{}, Writer: changedReadbackWriter{testWriter()}}
+	o := Options{Directory: dir, PartBytes: 1 << 20, Writer: changedReadbackWriter{testWriter()}}
 	_, err := ConvertSST(context.Background(), source, o)
 	if err == nil || err.Error() != "writer readback differs from transformed source" {
 		t.Fatalf("conversion accepted changed values: %v", err)
@@ -184,7 +184,7 @@ func TestConvertRefusesChangedReadbackWithMatchingKeys(t *testing.T) {
 }
 
 func TestRejectNativeAndUnresolvedInput(t *testing.T) {
-	if _, e := (CoreRecords{}).Convert(Entry{Key: []byte("m/native"), Value: []byte("native")}); e == nil {
+	if e := expandCoreRecords(Entry{Key: []byte("m/native"), Value: []byte("native")}, func(Record) error { return nil }); e == nil {
 		t.Fatal("native accepted as GCP3")
 	}
 	source, rows := fixture(t)
@@ -200,7 +200,7 @@ func TestRejectNativeAndUnresolvedInput(t *testing.T) {
 	if e = w.Close(); e != nil {
 		t.Fatal(e)
 	}
-	if _, e = ConvertSST(context.Background(), filepath.Join(dir, "merge.sst"), Options{Directory: t.TempDir(), PartBytes: 1 << 20, Adapter: CoreRecords{}, Writer: testWriter()}); e == nil {
+	if _, e = ConvertSST(context.Background(), filepath.Join(dir, "merge.sst"), Options{Directory: t.TempDir(), PartBytes: 1 << 20, Writer: testWriter()}); e == nil {
 		t.Fatal("merge accepted")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -234,14 +234,14 @@ func TestScanNativeMergeAndRangeInventory(t *testing.T) {
 	if stats.Entries != 1 || stats.RangeDeletes != 1 || stats.Kinds["MERGE"] != 1 {
 		t.Fatalf("lost native inventory: %+v", stats)
 	}
-	if _, err = ConvertSST(context.Background(), path, Options{Directory: t.TempDir(), PartBytes: 1 << 20, Adapter: CoreRecords{}, Writer: testWriter()}); err == nil {
+	if _, err = ConvertSST(context.Background(), path, Options{Directory: t.TempDir(), PartBytes: 1 << 20, Writer: testWriter()}); err == nil {
 		t.Fatal("unresolved native range accepted")
 	}
 }
 
 func TestConvertSharedDenseInput(t *testing.T) {
 	source, _ := fixture(t)
-	options := Options{Directory: t.TempDir(), PartBytes: 1 << 20, Adapter: CoreRecords{}, Writer: testWriter()}
+	options := Options{Directory: t.TempDir(), PartBytes: 1 << 20, Writer: testWriter()}
 	first, e := ConvertSST(context.Background(), source, options)
 	if e != nil {
 		t.Fatal(e)
@@ -305,7 +305,7 @@ func TestConvertGroupsVShardsAndRetainsOriginalParts(t *testing.T) {
 	if e = w.Close(); e != nil {
 		t.Fatal(e)
 	}
-	options := Options{Directory: t.TempDir(), PartBytes: 1 << 20, Adapter: CoreRecords{}, Writer: testWriter()}
+	options := Options{Directory: t.TempDir(), PartBytes: 1 << 20, Writer: testWriter()}
 	r, e := ConvertSST(context.Background(), source, options)
 	if e != nil {
 		t.Fatal(e)
@@ -319,7 +319,7 @@ func TestConvertResumeBindsProvenance(t *testing.T) {
 	source, _ := fixture(t)
 	dir := t.TempDir()
 	writer := testWriter()
-	options := Options{Directory: dir, PartBytes: 1 << 20, Adapter: CoreRecords{}, Writer: writer}
+	options := Options{Directory: dir, PartBytes: 1 << 20, Writer: writer}
 	first, e := ConvertSST(context.Background(), source, options)
 	if e != nil {
 		t.Fatal(e)
