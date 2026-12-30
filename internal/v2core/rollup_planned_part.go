@@ -97,10 +97,14 @@ func sealOrderEncoding(n int, at func(int) (*sealrollup.Record, []byte), native 
 			}
 			return v2part.ExactOrders, i + 1
 		}
-		unique = unique && r.Kind == sealrollup.KindRaw && r.Upto == 0 && (prior == nil || mergeSlotLess(*prior, *r))
+		unique = unique && summarySealRecord(prior, r)
 		prior = r
 	}
 	return v2part.ExactOrders, n
+}
+
+func summarySealRecord(prior, r *sealrollup.Record) bool {
+	return r.Kind == sealrollup.KindRaw && r.Upto == 0 && (prior == nil || mergeSlotLess(*prior, *r))
 }
 
 // A single archive has no propagation history clock; legacy resets still do.

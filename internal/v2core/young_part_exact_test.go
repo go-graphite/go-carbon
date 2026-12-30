@@ -213,6 +213,94 @@ func TestYoungPartReplayExact(t *testing.T) {
 	}
 }
 
+func TestYoungPartSingleArchiveOrders(t *testing.T) {
+	root := t.TempDir()
+	catalog := youngReplayCatalog(t, root)
+	if err := os.Mkdir(filepath.Join(root, "parts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	single := youngReplayAdmit(t, catalog, "single", sealrollup.Config{
+		Method: sealrollup.Last, Archives: []sealrollup.Archive{{Step: 1, Count: 86400}},
+	})
+	history := youngReplayAdmit(t, catalog, "history", youngPartHistory)
+	planner := newCoreRollups()
+	planner.identities = catalog
+	planner.parallelism = 1
+	// Two dense runs have different maxima, each covering different orders.
+	var batches [5]Batch
+	for i := range batches {
+		h := single
+		if i == 4 {
+			h = history
+		}
+		batches[i] = Batch{ID: h.id, Registered: h, Clock: youngEpoch + 8000, Order: uint64(i + 1)}
+	}
+	for slot := range v2part.MaxDenseSlots + 2 {
+		batch := 2*(slot/v2part.MaxDenseSlots) + slot%2
+		bits := math.Float64bits(float64(slot))
+		batches[batch].Points = append(batches[batch].Points, Row{Time: youngEpoch + int64(slot), Bits: bits, Seq: 1})
+	}
+	batches[4].Points = []Row{{Time: youngEpoch, Bits: 1 << 63, Seq: 1}}
+	var disk []v2part.Descriptor
+	var packed []youngPart
+	for i, input := range [][]Batch{batches[:], {
+		{ID: single.id, Registered: single, Clock: youngEpoch + 8010, Order: 6,
+			Points: []Row{{Time: youngEpoch + 1, Bits: math.Float64bits(99), Seq: 1}}},
+	}} {
+		seq := uint64(i + 1)
+		plan, err := planner.planParts(coreSealInput{Batches: input, Next: coreFrontier{NextPart: seq}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Parts) != 1 {
+			t.Fatalf("seal %d planned %d parts for mixed policies", seq, len(plan.Parts))
+		}
+		part := plan.Parts[0]
+		part.Spec.Source.Stream, part.Spec.Source.Incarnation, part.Spec.Source.Seq = "exact", v2part.PartID{1}, seq
+		want, err := writeYoungInput(root, part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := retainYoungPacked(part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		disk, packed = append(disk, want), append(packed, got)
+		plan.Commit()
+		spill, err := got.packed.writeSeal(filepath.Join(root, fmt.Sprintf("spill-%d.sst", seq)))
+		if err != nil || spill.SHA256 != want.SHA256 {
+			t.Fatalf("seal %d spill checksum %x, want %x: %v", seq, spill.SHA256, want.SHA256, err)
+		}
+	}
+	local, _ := single.DictID()
+	rows, _, found, err := packed[0].packed.packedMetric(uint64(single.vshard)<<32 | uint64(local))
+	if err != nil || !found || len(rows) != v2part.MaxDenseSlots+2 {
+		t.Fatalf("packed single-archive rows %d, found %t: %v", len(rows), found, err)
+	}
+	for i, row := range rows {
+		if want := uint64(2 + 2*(i/v2part.MaxDenseSlots)); row.Order != want {
+			t.Fatalf("row %d order %d, native run maximum %d", i, row.Order, want)
+		}
+	}
+	names := []*PolicyIdentity{single, history}
+	wantRender, n := youngSSTRenderDigest(t, root, disk, catalog, names)
+	if got, count := youngRAMRenderDigest(t, packed, names); n == 0 || got != wantRender || count != n {
+		t.Fatalf("mixed render %x (%d rows), want %x (%d rows)", got, count, wantRender, n)
+	}
+
+	saved := mergePartID
+	mergePartID = func(id *v2part.PartID) error { *id = v2part.PartID{0xff}; return nil }
+	defer func() { mergePartID = saved }()
+	want, err := mergeParts(t.Context(), root, filepath.Join(root, "classic.sst"), disk, 0, 0, false, nil, catalog.partDict(), catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := mergeYoungParts(filepath.Join(root, "young.sst"), packed, 0, 0, false, catalog)
+	if err != nil || got.SHA256 != want.SHA256 {
+		t.Fatalf("mixed merge checksum %x, want %x: %v", got.SHA256, want.SHA256, err)
+	}
+}
+
 // Expand all versions (including Ghost, None and Upto), not just live winners,
 // in decoded key order. Preserve metadata bytes and float bit patterns.
 func youngStoredRows(t *testing.T, path string, d v2part.Descriptor) []string {

@@ -2,6 +2,7 @@ package v2core
 
 import (
 	"context"
+	"errors"
 
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
@@ -28,9 +29,10 @@ type youngPart struct {
 }
 
 func retainYoungPart(plan plannedRollupPart) (youngPart, error) {
-	if err := checkYoungHistoryPlan(plan); err != nil {
-		return youngPart{}, err
+	if plan.Generation == 0 {
+		return youngPart{}, errors.New("scalar young part requires ID keys")
 	}
+	v2part.RegisterPolicies(plan.Spec.Policies)
 	var records, metrics, envelopeBytes int
 	for _, segment := range plan.Segments {
 		for _, kv := range segment {

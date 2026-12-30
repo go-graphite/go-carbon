@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/internal/v2read"
@@ -24,6 +25,16 @@ func TestYoungTierKillRecovery(t *testing.T) {
 
 	const seals = 17 // ForceMerge selects a sixteen-seal prefix, leaving one young seal.
 	apps := restartApps(t, 0, seals)
+	single, err := v2core.EncodeRollupPolicy(v2core.RollupPolicy{
+		Name: "replay.1", Group: "test",
+		Config: sealrollup.Config{Method: sealrollup.Sum, Archives: []sealrollup.Archive{{Step: 1, Count: 120}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < len(apps); i += 2 {
+		apps[i].Policy = single
+	}
 	apps[seals-1].Points[1].Timestamp = apps[0].Points[0].Timestamp
 	apps[seals-1].Points[1].Value = 99
 	open := func(root string, bytes uint64, stage func(string)) (*Store, *v2read.Reader) {

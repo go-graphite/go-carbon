@@ -51,19 +51,6 @@ type youngCheckpoint struct {
 
 const youngIndexStride = 64
 
-func checkYoungHistoryPlan(plan plannedRollupPart) error {
-	if plan.Generation == 0 {
-		return errors.New("packed young part requires ID keys")
-	}
-	for digest := range v2part.TablePolicies(plan.Spec.Policies) {
-		resolved, ok := v2part.ResolvePolicy(digest)
-		if !ok || len(resolved.Config.Archives) < 2 {
-			return errors.New("packed young part requires exact history orders")
-		}
-	}
-	return nil
-}
-
 func youngPlanDescriptor(plan plannedRollupPart) v2part.Descriptor {
 	spec := plan.Spec
 	return v2part.Descriptor{
@@ -77,12 +64,13 @@ func youngPlanDescriptor(plan plannedRollupPart) v2part.Descriptor {
 }
 
 func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
-	if err := checkYoungHistoryPlan(plan); err != nil {
-		return nil, err
+	if plan.Generation == 0 {
+		return nil, errors.New("packed young part requires ID keys")
 	}
 	if len(plan.Spec.Policies) == 0 || plan.Spec.MaxTime < 0 || plan.Spec.MaxTime > math.MaxUint32 {
 		return nil, errYoungPacked
 	}
+	v2part.RegisterPolicies(plan.Spec.Policies)
 	d := youngPlanDescriptor(plan)
 	var tuples int
 	for _, segment := range plan.Segments {
@@ -146,11 +134,28 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 					config = &resolved.Config
 				}
 			}
-			for _, row := range segment[start:i] {
+			rows := segment[start:i]
+			summary := youngSummaryOrders(d.Source.Seq, config, &md, len(rows), func(j int) *sealrollup.Record {
+				return rows[j].record
+			})
+			var runOrder uint64
+			for j, row := range rows {
 				if row.record.Sample.Time < math.MinInt64/4 || row.record.Sample.Time > math.MaxInt64/4 {
 					return nil, errYoungPacked
 				}
-				slab = appendYoungPackedRecord(slab, row.record, md.Frontier.Order, partTime, config.Archives[0])
+				order := row.record.Order
+				if summary {
+					// Certified slots use fixed-size runs in the native first seal.
+					// Match its decoded orders for both readers and merge inputs.
+					if j%v2part.MaxDenseSlots == 0 {
+						runOrder = 0
+						for _, item := range rows[j:min(j+v2part.MaxDenseSlots, len(rows))] {
+							runOrder = max(runOrder, item.record.Order)
+						}
+					}
+					order = runOrder
+				}
+				slab = appendYoungPackedRecord(slab, row.record, order, md.Frontier.Order, partTime, config.Archives[0])
 			}
 			start = i + 1
 		}
@@ -167,6 +172,21 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 	}
 	d.Bytes = uint64(len(slab))
 	return &packedYoungPart{descriptor: d, slab: slab, group: group, policy: policy, checkpoints: checkpoints, hasExpiry: hasExpiry}, nil
+}
+
+func youngSummaryOrders(seq uint64, config *sealrollup.Config, md *RollupMetadata, n int, at func(int) *sealrollup.Record) bool {
+	if n < 2 || seq == 0 || !summaryPolicy(*config, md) {
+		return false // singletons have the same exact and summary encoding
+	}
+	var prior *sealrollup.Record
+	for i := range n {
+		r := at(i)
+		if !summarySealRecord(prior, r) {
+			return false
+		}
+		prior = r
+	}
+	return true
 }
 
 func appendYoungPackedMetadata(out []byte, md RollupMetadata, partTime int64, minOrder uint64) []byte {
@@ -194,14 +214,14 @@ func appendYoungPackedMetadata(out []byte, md RollupMetadata, partTime int64, mi
 	return out
 }
 
-func appendYoungPackedRecord(out []byte, r *sealrollup.Record, order uint64, partTime int64, raw sealrollup.Archive) []byte {
+func appendYoungPackedRecord(out []byte, r *sealrollup.Record, order, frontierOrder uint64, partTime int64, raw sealrollup.Archive) []byte {
 	delta := r.Sample.Time - partTime
 	// SSTs omit Sample.Sequence and assign the source seal sequence on read.
 	// An ordinary raw record carries the metric's frontier order and occupies
 	// the policy slot derived from its time. Escape any other record verbatim.
 	tag := (uint64(delta<<1) ^ uint64(delta>>63)) << 1
 	if r.Archive == 0 && r.Kind == sealrollup.KindRaw && !r.Correction && r.Upto == 0 &&
-		r.Order == order && youngPackedSlot(r.Sample.Time, raw) == r.Slot {
+		order == frontierOrder && youngPackedSlot(r.Sample.Time, raw) == r.Slot {
 		out = binary.AppendUvarint(out, tag)
 	} else {
 		out = binary.AppendUvarint(out, tag|1)
@@ -214,7 +234,7 @@ func appendYoungPackedRecord(out []byte, r *sealrollup.Record, order uint64, par
 		}
 		out = binary.AppendUvarint(out, flags)
 		out = binary.AppendUvarint(out, uint64(r.Slot))
-		out = binary.AppendVarint(out, int64(r.Order-order))
+		out = binary.AppendVarint(out, int64(order-frontierOrder))
 		if r.Upto != 0 {
 			out = binary.AppendUvarint(out, r.Upto)
 		}
@@ -433,8 +453,7 @@ func setYoungCursorRows(c *mergeCursor, shard uint16, local uint32, records []se
 	return nil
 }
 
-// Spill uses the ordinary seal compressor, run builder and tuple writer. The
-// supported history policies always select exact record orders.
+// Spill uses the ordinary seal writer and its order encoding.
 func (p *packedYoungPart) writeSeal(path string) (v2part.Descriptor, error) {
 	d := p.descriptor
 	spec := v2part.Spec{
@@ -459,6 +478,15 @@ func (p *packedYoungPart) writeSeal(path string) (v2part.Descriptor, error) {
 		}
 		key := decoder.key - 1
 		shard, local := uint16(key>>32), uint32(key)
+		orders := v2part.ExactOrders
+		if youngSummaryOrders(d.Source.Seq, decoder.config, &decoder.md, len(decoder.rows), func(i int) *sealrollup.Record {
+			return &decoder.rows[i]
+		}) {
+			orders = v2part.SummaryOrders
+		}
+		if err := w.SetOrderEncoding(orders); err != nil {
+			return v2part.Descriptor{}, err
+		}
 		for i := range decoder.rows {
 			if err := w.SetPlannedIDRecord(shard, local, &decoder.rows[i]); err != nil {
 				return v2part.Descriptor{}, err
