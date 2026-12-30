@@ -93,7 +93,7 @@ type generation struct {
 type sealedCache struct {
 	ranges   *v2core.RollupReadCache
 	loadGate chan struct{}
-	mu       sync.Mutex // read-side only; Publish never acquires this lock
+	mu       sync.Mutex // protects the discovery directory
 	index    *v2core.RollupSnapshot
 	number   uint64
 	limit    int64
@@ -183,6 +183,23 @@ func (r *Reader) PublishPending(owner int, snapshot *pebble.Snapshot, pending v2
 			return err
 		}
 		g.parts, g.snapshot = parts, snapshot
+		if old == nil && parts == nil {
+			// Copy authority is fully checked on writable open. Prepare the
+			// same pinned directory discovery would load after readiness.
+			c := g.cache
+			index, err := v2core.OpenCopiedRollupSnapshot(context.Background(), snapshot, r.Identities, c.limit)
+			if err != nil {
+				_ = snapshot.Close()
+				return err
+			}
+			if index != nil {
+				c.mu.Lock()
+				if c.index == nil {
+					c.index, c.number = index, number
+				}
+				c.mu.Unlock()
+			}
+		}
 		if !parts.NeedsSnapshot() {
 			// Registry references keep the part files; the GC fence no
 			// longer waits for this snapshot.
@@ -220,6 +237,24 @@ func (g *generation) retain() bool {
 	}
 	return false
 }
+
+// HasPreparedCopiedView reports whether open warmed at least one owner's current copied view.
+func (r *Reader) HasPreparedCopiedView() bool {
+	for i := range r.owners {
+		g := r.owners[i].Load()
+		if g == nil || g.snapshot == nil {
+			continue
+		}
+		g.cache.mu.Lock()
+		copied := g.cache.index.MatchesCopiedSnapshot(g.snapshot)
+		g.cache.mu.Unlock()
+		if copied {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Reader) Close() {
 	r.closed.Store(true)
 	for i := range r.owners {

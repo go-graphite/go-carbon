@@ -479,6 +479,11 @@ func (app *App) startV2() error {
 	admin.Handle("/admin/v2/move/", v.moves)
 	admin.HandleFunc("/admin/v2/merge", v.forceMerge)
 	app.Carbonserver.SetV2Admin(admin)
+	// Copied recovery and initial view preparation leave temporary heap pages
+	// committed at the listener boundary. Return them once before admitting traffic.
+	if r.HasPreparedCopiedView() {
+		debug.FreeOSMemory()
+	}
 	if err = app.listenCarbonserver(core, queue); err != nil {
 		return err
 	}

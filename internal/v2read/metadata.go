@@ -134,12 +134,11 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 			}
 			d, err := g.discover(ctx)
 			if err == nil {
-				// Enumeration projects names and masks; it need not retain the
-				// all-name metadata directory. Ordinary renders build request-local
-				// directories, and fallback readers can rebuild on their next read.
+				// Ordinary renders already have direct part lookups. Copied
+				// renders reuse the directory prepared for this publication.
 				defer func() {
 					g.cache.mu.Lock()
-					if g.cache.index == d.sealed {
+					if g.cache.index == d.sealed && !d.sealed.MatchesCopiedSnapshot(g.snapshot) {
 						g.cache.index = nil
 					}
 					g.cache.mu.Unlock()

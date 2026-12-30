@@ -384,6 +384,9 @@ func (s *RollupSnapshot) ScanArchive(ctx context.Context, name string, archive i
 	}
 	return s.scanStoredArchive(ctx, name, archive, first, last, yield)
 }
+
+type rollupRecoveryScratchKey struct{}
+
 func (s *RollupSnapshot) scanStoredArchive(ctx context.Context, name string, archive int, first, last int64, yield func(sealrollup.Record) error) error {
 	m := s.metrics[name]
 	if m == nil || m.latest.meta.Expired || first >= last {
@@ -469,6 +472,18 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 	// part order. A stable sort by slot then reduces every slot in the same
 	// order a merged scan would, with no per-slot map.
 	var found []slotCandidate
+	if s.cache.limit == 0 {
+		// Copied recovery uses a private, one-owner context. Reuse its
+		// sort buffer across archives and release it with that context.
+		if scratch, ok := ctx.Value(rollupRecoveryScratchKey{}).(*[]slotCandidate); ok {
+			found, *scratch = *scratch, nil
+			defer func() {
+				if cap(found) > cap(*scratch) {
+					*scratch = found[:0]
+				}
+			}()
+		}
+	}
 	if cached != nil {
 		for _, record := range cached.records {
 			if origin := cached.originAt(record.Slot); s.recordVisible(m, origin, record.Sample.Sequence, record.Order) {
@@ -805,18 +820,27 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 // Records resolves the canonical full state needed by pending rollup planning.
 // Render without pending data uses ScanArchive directly and avoids this work.
 func (s *RollupSnapshot) Records(ctx context.Context, name string) ([]sealrollup.Record, error) {
-	m := s.metrics[name]
-	if m == nil {
-		return nil, nil
-	}
 	var records []sealrollup.Record
-	for archive, a := range m.latest.schema().Archives {
-		err := s.ScanArchive(ctx, name, archive, 0, a.Count, func(r sealrollup.Record) error { records = append(records, r); return nil })
-		if err != nil {
-			return nil, err
-		}
+	if err := s.scanRecords(ctx, name, func(r sealrollup.Record) error {
+		records = append(records, r)
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return records, nil
+}
+
+func (s *RollupSnapshot) scanRecords(ctx context.Context, name string, yield func(sealrollup.Record) error) error {
+	m := s.metrics[name]
+	if m == nil {
+		return nil
+	}
+	for archive, a := range m.latest.schema().Archives {
+		if err := s.ScanArchive(ctx, name, archive, 0, a.Count, yield); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // readRollupPart decodes metadata only for one newly visible routed part.
@@ -886,6 +910,25 @@ func readRollupPart(ctx context.Context, it *archiveIter, scope []byte, identiti
 	}
 	part.bytes = int64(unsafe.Sizeof(readPart{}) + uintptr(len(scope)) + 64)
 	return part, it.Error()
+}
+
+// OpenCopiedRollupSnapshot prepares the copied directory for an initial reader
+// publication. Stores without copied parts keep their ordinary exact views.
+func OpenCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, identities *PolicyCatalog, cacheLimit int64) (*RollupSnapshot, error) {
+	copied, err := snapshotHasCopiedParts(snapshot)
+	if err != nil || !copied {
+		return nil, err
+	}
+	if identities == nil {
+		identities = &PolicyCatalog{}
+	}
+	return newCopiedRollupSnapshot(ctx, snapshot, nil, identities, cacheLimit)
+}
+
+// MatchesCopiedSnapshot reports whether the copied directory uses the same
+// pinned authority and part bindings.
+func (s *RollupSnapshot) MatchesCopiedSnapshot(snapshot *pebble.Snapshot) bool {
+	return s != nil && s.hasCopied && s.snapshot == snapshot
 }
 
 func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, prior *RollupSnapshot, identities *PolicyCatalog, cacheLimit ...int64) (*RollupSnapshot, error) {
