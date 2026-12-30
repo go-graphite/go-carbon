@@ -357,7 +357,7 @@ func (c *cursor) skipTo(key string) {
 }
 
 // Catalog is a single-writer projection; Snapshot is safe concurrently.
-// Publish, PublishCore, Apply* and Close must not overlap: the writer state
+// Publish, Apply* and Close must not overlap: the writer state
 // (the background merge job) has no lock, and an overlapping writer panics
 // like a concurrent Go map write. Calls from different goroutines are fine
 // when they are ordered (one owner at a time).

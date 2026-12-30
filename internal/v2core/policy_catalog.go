@@ -244,9 +244,6 @@ var errNumericWithDict = errors.New("v2core: NumericID in a store with a name di
 
 func (c *PolicyCatalog) publish(h *PolicyIdentity) (*PolicyIdentity, error) {
 	var slot *atomic.Pointer[PolicyIdentity]
-	if !IsPackedID(h.id) && c.partDict() != nil {
-		return nil, errNumericWithDict
-	}
 	if IsPackedID(h.id) {
 		if !c.packedMatches(h) {
 			return nil, errors.New("v2core: packed ID names another group or vshard")
@@ -260,11 +257,10 @@ func (c *PolicyCatalog) publish(h *PolicyIdentity) (*PolicyIdentity, error) {
 		}
 		h.slot = page.slot | uint32(h.id&255)
 		slot = &page.ids[h.id&255]
-		if slot.CompareAndSwap(nil, h) {
-			return h, nil
-		}
-		return policyIdentityMatches(slot.Load(), string(h.metricName()), h.definitionBytes())
 	} else {
+		if c.partDict() != nil {
+			return nil, errNumericWithDict
+		}
 		slot = &c.idPage(h.id>>10, true)[h.id&1023]
 	}
 	if slot.CompareAndSwap(nil, h) {

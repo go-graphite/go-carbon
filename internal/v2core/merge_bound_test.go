@@ -208,7 +208,7 @@ func TestMergeBoundPartitionReadDropAndRestart(t *testing.T) {
 	// Every envelope expires no earlier than the data it masks; once all data
 	// expired the name leaves the catalog, as an expired whisper file would.
 	var count int
-	if err = ScanCatalogNames(context.Background(), s, func(string) error { count++; return nil }); err != nil || count != 0 {
+	if err = scanCatalogNames(context.Background(), s, func(string) error { count++; return nil }); err != nil || count != 0 {
 		t.Fatalf("expired name remains %d %v", count, err)
 	}
 	b, _ := json.Marshal(after)
