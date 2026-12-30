@@ -251,7 +251,6 @@ type coreOwner struct {
 	partWritten func(string, v2part.Descriptor, []v2part.Descriptor)
 
 	failure                      atomic.Pointer[coreFailure]
-	hook                         func(*pebble.Snapshot, []row) error
 	batchHook                    func(PendingView, uint64) error
 	plan                         func(coreSealInput) (coreSealPlan, error)
 	frontier                     atomic.Pointer[coreFrontier]
@@ -352,7 +351,6 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 	if readOnly {
 		mergeWorkers = 0
 	}
-	hook := hooks.Publish
 	if cfg.RawCodec == "" {
 		cfg.RawCodec = "run1"
 	} else if cfg.RawCodec == "legacy" {
@@ -472,9 +470,7 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 					return err
 				}
 			}
-			if hook != nil {
-				o.hook = func(snap *pebble.Snapshot, head []row) error { return hook(s, snap, head) }
-			}
+
 			if publish := hooks.PublishPending; publish != nil {
 				// The pin is captured with the binding set under the GC fence. A
 				// head-only publication (same sealed generation and binding set)
@@ -989,7 +985,7 @@ func (o *coreOwner) poller() func() (bool, bool) {
 	// Without base rows a rollup seal reads only the batches, which carry the
 	// same points. Its head keeps the point count (MaxRows, sealRows,
 	// telemetry) and the oldest time (late-point admission), not the rows.
-	keepRows := !o.cfg.Rollups || o.cfg.KeepBaseRows || o.hook != nil
+	keepRows := !o.cfg.Rollups || o.cfg.KeepBaseRows
 	if !keepRows {
 		headCapacity = 0
 	}
@@ -1018,7 +1014,7 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		maintenanceInterval = time.Second
 	}
 	maintenanceDeadline := time.Now().Add(maintenanceInterval)
-	var headPublication, batchPublication time.Time
+	var batchPublication time.Time
 	publishedBatches := 0
 	// L0: positions [0, l0Written) of pend are in the files l0Cover; l0Loaded
 	// marks a head holding rows LoadL0 restored, which the next seal covers.
@@ -1062,8 +1058,6 @@ func (o *coreOwner) poller() func() (bool, bool) {
 	var flight *sealFlight
 	var spareRows []row
 	var headSince int64
-	// Row-hook publication clones the head; it keeps synchronous seals.
-	asyncSeal := o.hook == nil
 	publishBatches := func() error {
 		if err := o.ensureHydrated(); err != nil {
 			return err
@@ -1289,9 +1283,6 @@ func (o *coreOwner) poller() func() (bool, bool) {
 			return err
 		}
 		sealVisible(sealedPending, reported, since)
-		if o.hook != nil {
-			return o.hook(o.db.NewSnapshot(), nil)
-		}
 		return nil
 	}
 	// thresholdSeal applies the size and time thresholds. A due seal never blocks on
@@ -1299,9 +1290,6 @@ func (o *coreOwner) poller() func() (bool, bool) {
 	// the frozen part is published. A packet that would pass the hard MaxRows
 	// limit stays queued until then, while the loop keeps publishing.
 	thresholdSeal := func() error {
-		if !asyncSeal {
-			return flush()
-		}
 		if err := pollFlight(); err != nil {
 			return err
 		}
@@ -1328,9 +1316,6 @@ func (o *coreOwner) poller() func() (bool, bool) {
 			o.readGeneration++
 			o.pub.publish(o.db.NewSnapshot())
 			failure = publishBatches()
-			if failure == nil && o.hook != nil {
-				failure = o.hook(o.db.NewSnapshot(), slices.Clone(head))
-			}
 		}
 		if left == 0 {
 			if failure == nil {
@@ -1361,7 +1346,7 @@ func (o *coreOwner) poller() func() (bool, bool) {
 			if stopped[producer] {
 				continue
 			}
-			if asyncSeal && failure == nil && flight != nil && fullHead(q.peek(), producer) {
+			if failure == nil && flight != nil && fullHead(q.peek(), producer) {
 				// Backpressure without blocking the loop: the packet stays queued
 				// and its producer waits on the full queue, as for any full queue.
 				// The loop keeps publishing the admitted head on its own cadence and
@@ -1393,9 +1378,6 @@ func (o *coreOwner) poller() func() (bool, bool) {
 					o.readGeneration++
 					o.pub.publish(o.db.NewSnapshot())
 					err = publishBatches()
-					if err == nil && o.hook != nil {
-						err = o.hook(o.db.NewSnapshot(), nil)
-					}
 				}
 				p.ack <- err
 				continue
@@ -1411,15 +1393,11 @@ func (o *coreOwner) poller() func() (bool, bool) {
 			if failure == nil && (p.cursor > pending[producer] || p.l0 != nil) {
 				points := p.points()
 				if headPoints+points > o.cfg.MaxRows {
-					if asyncSeal {
-						// The loop above left this packet queued while a flight ran;
-						// the flight is published, so freeze the full head now.
-						failure = awaitFlight()
-						if failure == nil {
-							failure = startSeal()
-						}
-					} else {
-						failure = flush()
+					// The loop above left this packet queued while a flight ran;
+					// the flight is published, so freeze the full head now.
+					failure = awaitFlight()
+					if failure == nil {
+						failure = startSeal()
 					}
 				}
 				if failure == nil {
@@ -1477,10 +1455,6 @@ func (o *coreOwner) poller() func() (bool, bool) {
 			if failure == nil && (headPoints >= o.sealRows || time.Now().After(deadline)) {
 				failure = thresholdSeal()
 			}
-			if failure == nil && o.hook != nil && !sealPending && time.Since(headPublication) >= time.Second {
-				failure = o.hook(o.db.NewSnapshot(), slices.Clone(head))
-				headPublication = time.Now()
-			}
 			if failure != nil {
 				o.failure.CompareAndSwap(nil, &coreFailure{err: failure})
 			}
@@ -1497,14 +1471,6 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		// FIFO, original apply batches and the dispatch byte budget are unchanged.
 		if failure == nil && sealPending {
 			failure = flush()
-			if failure == nil && o.hook != nil {
-				failure = o.hook(o.db.NewSnapshot(), slices.Clone(head))
-				headPublication = time.Now()
-			}
-		}
-		if failure == nil && !found && o.hook != nil && len(head) > 0 && time.Since(headPublication) >= time.Second {
-			failure = o.hook(o.db.NewSnapshot(), slices.Clone(head))
-			headPublication = time.Now()
 		}
 		if failure == nil && !sealPending && pend.n > publishedBatches && time.Since(batchPublication) >= publishInterval {
 			failure = publishBatches()
@@ -1524,12 +1490,7 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		completions = completions[:0]
 		if !found {
 			if failure == nil && time.Now().After(deadline) {
-				if asyncSeal {
-					failure = thresholdSeal()
-				} else {
-					failure = flush()
-					deadline = time.Now().Add(sealInterval)
-				}
+				failure = thresholdSeal()
 				if failure != nil {
 					o.failure.CompareAndSwap(nil, &coreFailure{err: failure})
 				}
@@ -1566,11 +1527,6 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		if headPoints > 0 {
 			if o.batchHook != nil && pend.n > publishedBatches {
 				if next := batchPublication.Add(publishInterval); next.Before(o.nextPoll) {
-					o.nextPoll = next
-				}
-			}
-			if o.hook != nil {
-				if next := headPublication.Add(time.Second); next.Before(o.nextPoll) {
 					o.nextPoll = next
 				}
 			}

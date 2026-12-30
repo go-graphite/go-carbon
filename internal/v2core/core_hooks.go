@@ -119,7 +119,6 @@ type coreHooks struct {
 	// Owners may call concurrently and applications can repeat.
 	VisiblePending func(owner int, pending PendingView)
 
-	Publish func(int, *pebble.Snapshot, []row) error
 	// PublishPending transfers a snapshot and coherent immutable part bindings
 	// with the pending view. The consumer owns snapshot.Close even on error.
 	// A head-only update has a nil snapshot and reuses the consumer's pin.

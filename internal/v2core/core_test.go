@@ -405,7 +405,10 @@ func TestCoreJournalKillReplay(t *testing.T) {
 	// The child performs real durable writes before signaling readiness. Keep
 	// subprocess crash tests outside the parallel disk-heavy fixture pool.
 	if root := os.Getenv("IMMUTABLE_CORE_JOURNAL_ROOT"); root != "" {
-		err := coreReplayWithHook(filepath.Join(root, "input.log"), filepath.Join(root, "crashed"), coreTestConfig(), func(shard int, snap *pebble.Snapshot, _ []row) error {
+		err := coreReplayWithHook(filepath.Join(root, "input.log"), filepath.Join(root, "crashed"), coreTestConfig(), func(shard int, snap *pebble.Snapshot, _ PendingView, _ uint64, _ *RollupInventory) error {
+			if snap == nil {
+				return nil
+			}
 			var meta coreFrontier
 			if b, c, e := snap.Get(coreMetaKey); e == nil {
 				_ = json.Unmarshal(b, &meta)
@@ -511,59 +514,67 @@ func TestCorePublishesDetachedFrozenHead(t *testing.T) {
 	cfg := coreTestConfig()
 	cfg.MaxRows = 1024
 	type view struct {
-		shard int
-		snap  *pebble.Snapshot
-		head  []row
+		shard   int
+		pending PendingView
 	}
 	views := make(chan view, 64)
-	e, err := openCoreWithHook(t.TempDir(), cfg, func(s int, snap *pebble.Snapshot, head []row) error { views <- view{s, snap, head}; return nil })
+	e, err := openCoreWithHooks(t.TempDir(), cfg, coreHooks{PublishPending: func(shard int, pin *pebble.Snapshot, pending PendingView, _ uint64, _ *RollupInventory) error {
+		if pin != nil {
+			if err := pin.Close(); err != nil {
+				return err
+			}
+		}
+		if pending.Len() != 0 {
+			views <- view{shard, pending}
+		}
+		return nil
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = e.submit(0, coreRows(0, 1), 1, false); err != nil {
+	defer e.close()
+	batches := func(cursor int) []coreBatch {
+		var result []coreBatch
+		for _, point := range coreRows(0, cursor) {
+			result = append(result, coreBatch{ID: point.ID, Order: point.Seq, Points: []row{point}})
+		}
+		return result
+	}
+	if err = e.submitBatches(0, batches(1), 1, false); err != nil {
 		t.Fatal(err)
 	}
-	var frozen []view
+	frozen := make(map[int]PendingView, cfg.Shards)
+	timeout := time.After(5 * time.Second)
 	for len(frozen) < cfg.Shards {
 		select {
 		case v := <-views:
-			frozen = append(frozen, v)
-		case <-time.After(5 * time.Second):
+			frozen[v.shard] = v.pending
+		case <-timeout:
 			t.Fatal("head not published")
 		}
 	}
-	var n int
-	for _, v := range frozen {
-		n += len(v.head)
+	count := 0
+	before := make(map[int][]row, len(frozen))
+	for shard, pending := range frozen {
+		for _, batch := range pending.Batches() {
+			before[shard] = append(before[shard], batch.Points...)
+		}
+		count += len(before[shard])
 	}
-	if n != 43 {
-		t.Fatal(n)
+	if count != 43 {
+		t.Fatal(count)
 	}
-	before := make([][]row, len(frozen))
-	for i, v := range frozen {
-		before[i] = slices.Clone(v.head)
-	}
-	if err = e.submit(0, coreRows(0, 2), 2, true); err != nil {
+	if err = e.submitBatches(0, batches(2), 2, true); err != nil {
 		t.Fatal(err)
 	}
-	for i, v := range frozen {
-		if !slices.Equal(before[i], v.head) {
+	for shard, pending := range frozen {
+		var after []row
+		for _, batch := range pending.Batches() {
+			after = append(after, batch.Points...)
+		}
+		if !slices.Equal(before[shard], after) {
 			t.Fatal("frozen head mutated")
 		}
-		_ = v.snap.Close()
-	}
-	// Hooks retain snapshots independently; release all before closing storage.
-	for {
-		select {
-		case v := <-views:
-			_ = v.snap.Close()
-		default:
-			goto drained
-		}
-	}
-drained:
-	if err = e.close(); err != nil {
-		t.Fatal(err)
 	}
 }
 

@@ -756,7 +756,7 @@ func sealedFrontier(f *os.File, size int64) (int64, error) {
 func coreReplay(journal, out string, cfg coreConfig) error {
 	return coreReplayWithHook(journal, out, cfg, nil)
 }
-func coreReplayWithHook(journal, out string, cfg coreConfig, hook func(int, *pebble.Snapshot, []row) error) error {
+func coreReplayWithHook(journal, out string, cfg coreConfig, hook func(int, *pebble.Snapshot, PendingView, uint64, *RollupInventory) error) error {
 	f, err := os.Open(journal)
 	if err != nil {
 		return err
@@ -768,7 +768,7 @@ func coreReplayWithHook(journal, out string, cfg coreConfig, hook func(int, *peb
 	}
 	cfg.JournalIdentity = fmt.Sprintf("%x", sha256.Sum256(header[:]))
 	cfg.Producers = 1
-	engine, err := openCoreWithHook(out, cfg, hook)
+	engine, err := openCoreWithHooks(out, cfg, coreHooks{PublishPending: hook})
 	if err != nil {
 		return err
 	}
