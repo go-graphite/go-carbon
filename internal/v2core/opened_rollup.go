@@ -32,7 +32,7 @@ type OpenedRollupParts struct {
 	legacyRows bool
 }
 type openedRollupPart struct {
-	descriptor v2part.Descriptor
+	descriptor *v2part.Descriptor
 	refs       int64 // guarded by partRegistry.mu
 	gate       chan struct{}
 	reader     *sstable.Reader
@@ -48,37 +48,25 @@ type partRegistry struct {
 	parts map[v2part.Digest]*openedRollupPart
 }
 
-// acquire references the part bound under key, parsing its descriptor only
-// when no publication holds it. A part without vshards returns nil.
-func (r *partRegistry) acquire(key string, value []byte) (*openedRollupPart, error) {
-	if len(key) != len(sealedPartPrefix)+32 {
-		return nil, errors.New("sealed descriptor binding mismatch")
+// acquire references a validated inventory part. A part without vshards
+// uses the legacy read path.
+func (r *partRegistry) acquire(d *v2part.Descriptor) *openedRollupPart {
+	if len(d.VShards) == 0 {
+		return nil
 	}
-	var id v2part.Digest
-	copy(id[:], key[len(sealedPartPrefix):])
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if p := r.parts[id]; p != nil {
+	if p := r.parts[d.SHA256]; p != nil {
 		p.refs++
-		return p, nil
-	}
-	d, err := v2part.ParseDescriptor(value)
-	if err != nil {
-		return nil, err
-	}
-	if d.SHA256 != id {
-		return nil, errors.New("sealed descriptor binding mismatch")
-	}
-	if len(d.VShards) == 0 {
-		return nil, nil
+		return p
 	}
 	p := &openedRollupPart{descriptor: d, gate: make(chan struct{}, 1), refs: 1}
 	p.gate <- struct{}{}
 	if r.parts == nil {
 		r.parts = map[v2part.Digest]*openedRollupPart{}
 	}
-	r.parts[id] = p
-	return p, nil
+	r.parts[d.SHA256] = p
+	return p
 }
 
 func (r *partRegistry) release(p *openedRollupPart) {
@@ -139,13 +127,13 @@ func OpenRollupParts(ctx context.Context, snapshot *pebble.Snapshot, inventory *
 			out.Close()
 		}
 	}()
-	for id, value := range inventory.bindings {
+	for id, d := range inventory.bindings {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		p, err := out.registry.acquire(id, value)
-		if err != nil || p == nil {
-			return nil, err
+		p := out.registry.acquire(d)
+		if p == nil {
+			return nil, nil
 		}
 		out.parts[id] = p
 		identity := archivePartIdentity{p.descriptor.Scope.Group, p.descriptor.Scope.Part}
@@ -242,7 +230,7 @@ func (s *OpenedRollupParts) SnapshotForNames(ctx context.Context, snapshot *pebb
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			key := v2part.Key{Group: p.descriptor.Scope.Group, VShard: shard, Partition: p.descriptor.Scope.Partition, Part: p.descriptor.Scope.Part, ByID: descriptorByID(p.descriptor)}
+			key := v2part.Key{Group: p.descriptor.Scope.Group, VShard: shard, Partition: p.descriptor.Scope.Partition, Part: p.descriptor.Scope.Part, ByID: descriptorByID(*p.descriptor)}
 			key, ok, err := ids.key(key, v2part.ID(name))
 			if err != nil {
 				return nil, err
@@ -288,7 +276,7 @@ func (s *OpenedRollupParts) SnapshotForNames(ctx context.Context, snapshot *pebb
 			id := string(scope)
 			if out.parts[id] == nil {
 				key.Metric, key.Local = "", 0
-				rp := &readPart{id: id, key: key, first: name, last: name, origin: partOrigin{Class: LivePart}, descriptor: &p.descriptor}
+				rp := &readPart{id: id, key: key, first: name, last: name, origin: partOrigin{Class: LivePart}, descriptor: p.descriptor}
 				out.parts[id] = rp
 				route := partRoute{key.Group, shard}
 				out.routes[route] = append(out.routes[route], rp)

@@ -112,7 +112,7 @@ func TestOpenedPartItersMatchMerged(t *testing.T) {
 		install(4-p, plan.Files[0])
 		planner.release()
 	}
-	inventory, err := loadRollupInventory(db)
+	inventory, err := loadRollupInventory(t.Context(), db)
 	if err != nil {
 		t.Fatal(err)
 	}

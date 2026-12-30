@@ -54,11 +54,8 @@ func TestSealedMergeDisjointEncodedRuns(t *testing.T) {
 			e.owners[0].gc.mu.Lock()
 			inventory := e.owners[0].gc.inventory
 			e.owners[0].gc.mu.Unlock()
-			for _, value := range inventory.bindings {
-				d, err := v2part.ParseDescriptor(value)
-				if err != nil {
-					t.Fatal(err)
-				}
+			for _, descriptor := range inventory.bindings {
+				d := *descriptor
 				// Surviving runs coalesce into one run that carries the envelope.
 				if d.Coverage.Records != 1 {
 					t.Fatalf("runs were not repacked or masked incorrectly: %d", d.Coverage.Records)

@@ -536,6 +536,17 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 				}
 			}
 			var moveEpoch uint64
+			if cfg.Rollups {
+				if !readOnly {
+					if err = cleanupSealedMerges(dir); err != nil {
+						return err
+					}
+				}
+				if o.gc, err = openSealedPartGC(db, dir, hooks.Stage); err != nil {
+					return err
+				}
+				o.gc.inventory.hydrate = o.ensureHydrated
+			}
 			if cfg.Rollups && !readOnly {
 				absolute, err := filepath.Abs(dir)
 				if err != nil {
@@ -544,7 +555,7 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 				if err = db.Set(rollupDirectoryKey, []byte(absolute), pebble.Sync); err != nil {
 					return err
 				}
-				lazy, covered, err := deferOwnerRollups(db, identities.partDict())
+				lazy, covered, err := deferOwnerRollups(db, identities.partDict(), o.gc.inventory)
 				if err != nil {
 					return err
 				}
@@ -558,11 +569,11 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 						if o.stage != nil {
 							o.stage("owner-hydration")
 						}
-						_, err := r.recover()
+						_, err := r.recover(o.gc)
 						return err
 					}
 				} else {
-					copied, err = r.recover()
+					copied, err = r.recover(o.gc)
 					o.hydrated.Store(err == nil)
 				}
 				if err != nil {
@@ -603,17 +614,8 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 					return err
 				}
 			}
-			if cfg.Rollups {
-				if !readOnly {
-					if err = cleanupSealedMerges(dir); err != nil {
-						return err
-					}
-				}
-				if o.gc, err = openSealedPartGC(db, dir, hooks.Stage); err != nil {
-					return err
-				}
+			if o.gc != nil {
 				o.gc.moveEpoch = moveEpoch
-				o.gc.inventory.hydrate = o.ensureHydrated
 			}
 			for range cfg.Producers {
 				// The producer lease budget bounds total admitted bytes. Let each
@@ -1813,7 +1815,7 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 	if err != nil {
 		return 0, err
 	}
-	var descriptors []coreKV
+	var descriptors []sealedPartBinding
 	var retained []string
 	defer func() {
 		if !durable {
@@ -1850,7 +1852,7 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 		if e := syncRetainedParts(o.dir); e != nil {
 			return 0, e
 		}
-		slices.SortFunc(descriptors, func(a, b coreKV) int { return bytes.Compare(a.Key, b.Key) })
+		slices.SortFunc(descriptors, func(a, b sealedPartBinding) int { return bytes.Compare(a.Key, b.Key) })
 	}
 	publish := func() error { return o.db.Ingest(paths) }
 	if len(paths) == 0 {

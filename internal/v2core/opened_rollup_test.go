@@ -117,7 +117,7 @@ func TestOpenedRollupTwentyThousandParts(t *testing.T) {
 	if err := batch.Commit(pebble.NoSync); err != nil {
 		t.Fatal(err)
 	}
-	inventory, err := loadRollupInventory(db)
+	inventory, err := loadRollupInventory(t.Context(), db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestOpenedRollupTwentyThousandParts(t *testing.T) {
 	for i := range 200 {
 		if i%20 == 0 {
 			bind(db, syntheticPart(backgroundParts+i))
-			inv, err := loadRollupInventory(db)
+			inv, err := loadRollupInventory(t.Context(), db)
 			if err != nil {
 				t.Fatal(err)
 			}

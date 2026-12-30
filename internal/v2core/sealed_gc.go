@@ -2,6 +2,7 @@ package v2core
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -64,7 +65,7 @@ func openSealedPartGC(db *pebble.DB, dir string, stage func(string)) (*sealedPar
 		return nil, errors.New("part GC must open before readers")
 	}
 	var err error
-	if g.inventory, err = loadRollupInventory(db); err != nil {
+	if g.inventory, err = loadRollupInventory(context.Background(), db); err != nil {
 		return nil, err
 	}
 	it, err := db.NewIter(&pebble.IterOptions{LowerBound: retiredPartPrefix, UpperBound: v2part.PrefixEnd(retiredPartPrefix)})
@@ -430,11 +431,7 @@ func (o *coreOwner) expireSealedParts(now int64) error {
 	inventory := o.gc.inventory
 	o.gc.mu.Unlock()
 	var ids []v2part.Digest
-	for _, value := range inventory.bindings {
-		d, err := v2part.ParseDescriptor(value)
-		if err != nil {
-			return err
-		}
+	for _, d := range inventory.bindings {
 		if d.Coverage.MaxExpiry == 0 || d.Coverage.MaxExpiry >= now || d.Source.Incarnation != o.partSource.Incarnation || d.Source.Stream != o.partSource.Stream {
 			continue
 		}

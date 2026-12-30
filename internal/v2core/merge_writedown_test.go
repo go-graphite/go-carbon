@@ -17,11 +17,8 @@ func partVersions(t *testing.T, o *coreOwner) []sealrollup.Version {
 	bindings := o.gc.inventory.bindings
 	o.gc.mu.Unlock()
 	var out []sealrollup.Version
-	for _, value := range bindings {
-		d, err := v2part.ParseDescriptor(value)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, descriptor := range bindings {
+		d := *descriptor
 		forEachPartKV(t, filepath.Join(o.dir, "parts", hex.EncodeToString(d.SHA256[:])+".sst"), func(key, value []byte) {
 			k, err := v2part.DecodeKey(key)
 			if err != nil {

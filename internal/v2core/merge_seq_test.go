@@ -18,11 +18,8 @@ func seqLiveParts(t *testing.T, o *coreOwner) []v2part.Descriptor {
 	o.gc.mu.Lock()
 	defer o.gc.mu.Unlock()
 	var out []v2part.Descriptor
-	for _, v := range o.gc.inventory.bindings {
-		d, err := v2part.ParseDescriptor(v)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, descriptor := range o.gc.inventory.bindings {
+		d := *descriptor
 		out = append(out, d)
 	}
 	slices.SortFunc(out, seqCompare)
@@ -54,13 +51,9 @@ func seqContiguous(t *testing.T, live, inputs []v2part.Descriptor) {
 // selection reads nothing else.
 func replaceDescriptors(t *testing.T, o *coreOwner, parts []v2part.Descriptor) {
 	t.Helper()
-	var added []coreKV
+	var added []sealedPartBinding
 	for _, d := range parts {
-		b, err := d.MarshalBinary()
-		if err != nil {
-			t.Fatal(err)
-		}
-		added = append(added, coreKV{Key: partBinding(sealedPartPrefix, d.SHA256), Value: b})
+		added = append(added, sealedPartBinding{Key: partBinding(sealedPartPrefix, d.SHA256), descriptor: &d})
 	}
 	o.gc.mu.Lock()
 	o.gc.inventory = o.gc.inventory.with(added, nil)

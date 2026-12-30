@@ -109,7 +109,7 @@ func TestMergeLifetimeFixture(t *testing.T) {
 				_ = os.Remove(path)
 				o.gc.mu.Lock()
 				err = o.db.Set(kv.Key, kv.Value, pebble.NoSync)
-				o.gc.inventory = o.gc.inventory.with([]coreKV{kv}, nil)
+				o.gc.inventory = o.gc.inventory.with([]sealedPartBinding{kv}, nil)
 				o.gc.mu.Unlock()
 				if err != nil {
 					t.Fatal(err)
@@ -152,11 +152,8 @@ func TestMergeLifetimeFixture(t *testing.T) {
 				r.MaxRewrites = max(r.MaxRewrites, next.depth)
 			}
 			o.gc.mu.Lock()
-			for _, v := range o.gc.inventory.bindings {
-				d, err := v2part.ParseDescriptor(v)
-				if err != nil {
-					t.Fatal(err)
-				}
+			for _, descriptor := range o.gc.inventory.bindings {
+				d := *descriptor
 				if _, ok := ancestry[d.SHA256]; !ok {
 					ancestry[d.SHA256] = next
 				}

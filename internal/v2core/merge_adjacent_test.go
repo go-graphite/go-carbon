@@ -40,11 +40,8 @@ func TestMergeSelectsSequenceAdjacentWindow(t *testing.T) {
 	o.gc.mu.Lock()
 	inventory := o.gc.inventory
 	o.gc.mu.Unlock()
-	for _, value := range inventory.bindings {
-		d, err := v2part.ParseDescriptor(value)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, descriptor := range inventory.bindings {
+		d := *descriptor
 		if !selected[d.SHA256] && d.Source.MaxOrder >= lo && d.Source.MinOrder <= hi {
 			t.Fatalf("live part [%d,%d] interleaves the merge window [%d,%d]", d.Source.MinOrder, d.Source.MaxOrder, lo, hi)
 		}

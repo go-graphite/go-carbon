@@ -1024,14 +1024,22 @@ func recoverCoreRollups(db *pebble.DB, catalogs ...*PolicyCatalog) (*coreRollups
 	if len(catalogs) > 0 {
 		r.identities = catalogs[0]
 	}
-	copied, err := r.recover()
+	copied, err := r.recover(nil)
 	return r, copied, err
 }
 
 // recover installs the sealed owner state before its first reader or mutation.
 // The caller excludes all other accesses to the owner-local planner until done.
-func (r *coreRollups) recover() (bool, error) {
+func (r *coreRollups) recover(gc *sealedPartGC) (bool, error) {
+	var inventory *RollupInventory
+	if gc != nil {
+		gc.mu.Lock()
+		inventory = gc.inventory
+	}
 	snapshot := r.db.NewSnapshot()
+	if gc != nil {
+		gc.mu.Unlock()
+	}
 	defer snapshot.Close()
 	copied, err := snapshotHasCopiedParts(snapshot)
 	if err != nil {
@@ -1052,7 +1060,7 @@ func (r *coreRollups) recover() (bool, error) {
 		err = scanRollups(snapshot, r.identities, r.installRecovered)
 		return true, err
 	}
-	iter, err := newArchiveIter(context.Background(), snapshot, rollupScanBounds())
+	iter, err := newArchiveIterSelected(context.Background(), snapshot, rollupScanBounds(), nil, inventory.descriptors()...)
 	if err != nil {
 		return false, err
 	}

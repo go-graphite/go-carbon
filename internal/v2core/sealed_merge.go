@@ -228,11 +228,7 @@ func (o *coreOwner) selectMergeLimit(snapshot *pebble.Snapshot, limit uint64, fu
 	o.gc.mu.Lock()
 	inventory := o.gc.inventory
 	o.gc.mu.Unlock()
-	for _, value := range inventory.bindings {
-		d, err := v2part.ParseDescriptor(value)
-		if err != nil {
-			return nil, err
-		}
+	for _, d := range inventory.bindings {
 		// Oversized parts stay in the sequence: a window stops at them.
 		if d.Encoding != v2part.DenseEncoding || d.Scope.VShard != v2part.GroupVShard || d.Source.Incarnation != o.partSource.Incarnation || d.Source.Stream != o.partSource.Stream {
 			continue
@@ -249,7 +245,7 @@ func (o *coreOwner) selectMergeLimit(snapshot *pebble.Snapshot, limit uint64, fu
 			continue
 		}
 		s := scope{d.Scope.Group, d.Scope.Partition}
-		scopes[s] = append(scopes[s], d)
+		scopes[s] = append(scopes[s], *d)
 	}
 	var chosen []v2part.Descriptor
 	var best uint64
@@ -329,11 +325,7 @@ func (o *coreOwner) selectTTLRewrite(snapshot *pebble.Snapshot, clock int64, lim
 	inventory := o.gc.inventory
 	o.gc.mu.Unlock()
 	var chosen []v2part.Descriptor
-	for _, value := range inventory.bindings {
-		d, err := v2part.ParseDescriptor(value)
-		if err != nil {
-			return nil, err
-		}
+	for _, d := range inventory.bindings {
 		c := d.Coverage
 		if c.MinExpiry == 0 || c.MinExpiry >= clock || c.MaxExpiry < clock || d.Bytes > limit || d.Encoding != v2part.DenseEncoding || d.Scope.VShard != v2part.GroupVShard || d.Source.Incarnation != o.partSource.Incarnation || d.Source.Stream != o.partSource.Stream {
 			continue
@@ -349,8 +341,8 @@ func (o *coreOwner) selectTTLRewrite(snapshot *pebble.Snapshot, clock int64, lim
 		if err != nil {
 			return nil, err
 		}
-		if origin.Class == LivePart && o.oldestInScope([]v2part.Descriptor{d}) {
-			chosen = []v2part.Descriptor{d}
+		if origin.Class == LivePart && o.oldestInScope([]v2part.Descriptor{*d}) {
+			chosen = []v2part.Descriptor{*d}
 		}
 	}
 	return chosen, nil
@@ -1059,7 +1051,7 @@ func (g *sealedPartGC) replaceMerged(inputs []v2part.Descriptor, path string, d 
 	if err = batch.Commit(pebble.Sync); err != nil {
 		return false, err
 	}
-	g.inventory = g.inventory.with([]coreKV{added}, removed)
+	g.inventory = g.inventory.with([]sealedPartBinding{added}, removed)
 	g.mergeRuns.Add(1)
 	g.mergeWrittenBytes.Add(d.Bytes)
 	for _, old := range inputs {
@@ -1123,12 +1115,8 @@ func (o *coreOwner) oldestInScope(inputs []v2part.Descriptor) bool {
 	o.gc.mu.Lock()
 	inventory := o.gc.inventory
 	o.gc.mu.Unlock()
-	for _, value := range inventory.bindings {
-		d, err := v2part.ParseDescriptor(value)
-		if err != nil {
-			return false
-		}
-		if d.Scope.Group == inputs[0].Scope.Group && d.Scope.Partition == inputs[0].Scope.Partition && d.Source.Incarnation == o.partSource.Incarnation && d.Source.Stream == o.partSource.Stream && seqCompare(d, first) < 0 {
+	for _, d := range inventory.bindings {
+		if d.Scope.Group == inputs[0].Scope.Group && d.Scope.Partition == inputs[0].Scope.Partition && d.Source.Incarnation == o.partSource.Incarnation && d.Source.Stream == o.partSource.Stream && seqCompare(*d, first) < 0 {
 			return false
 		}
 	}
@@ -1408,11 +1396,7 @@ func (o *coreOwner) mergeAdmissionBound(snapshot *pebble.Snapshot, inputs []v2pa
 	inventory := o.gc.inventory
 	o.gc.mu.Unlock()
 	bound := retire
-	for _, value := range inventory.bindings {
-		d, err := v2part.ParseDescriptor(value)
-		if err != nil {
-			return 0, err
-		}
+	for _, d := range inventory.bindings {
 		if slices.ContainsFunc(inputs, func(input v2part.Descriptor) bool { return input.SHA256 == d.SHA256 }) {
 			continue
 		}

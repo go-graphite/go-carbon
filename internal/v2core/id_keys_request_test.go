@@ -49,7 +49,7 @@ func TestIDKeysRequestName(t *testing.T) {
 		defer e.close()
 		pin := e.owners[0].db.NewSnapshot()
 		defer pin.Close()
-		inventory, err := loadRollupInventory(e.owners[0].db)
+		inventory, err := loadRollupInventory(t.Context(), e.owners[0].db)
 		if err != nil {
 			t.Fatal(err)
 		}
