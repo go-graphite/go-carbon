@@ -3,6 +3,7 @@ package v2core
 import (
 	"slices"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
