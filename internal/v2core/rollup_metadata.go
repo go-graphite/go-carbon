@@ -85,7 +85,7 @@ func appendRollupMetadataSlim(dst []byte, m RollupMetadata) []byte {
 		dst = append(dst, 'R', 'U', 'M', rollupMetadataCompact, m.Version, flags)
 		dst = append(dst, m.Frontier.Policy[:]...)
 		dst = binary.AppendUvarint(dst, m.ID&^packedIDBit)
-		dst = appendRollupScalars(dst, m, 0, 0)
+		dst = appendRollupScalars(dst, &m, 0, 0)
 		dst = binary.AppendUvarint(dst, m.ResetOrder)
 		return binary.AppendUvarint(dst, m.BaselineOrder)
 	}
@@ -104,7 +104,7 @@ func appendRollupMetadataSlim(dst []byte, m RollupMetadata) []byte {
 
 // The disk envelope is absolute. A young part predicts order and time
 // from its descriptor. Both encode the same four scalars.
-func appendRollupScalars(dst []byte, m RollupMetadata, orderBase uint64, timeBase int64) []byte {
+func appendRollupScalars(dst []byte, m *RollupMetadata, orderBase uint64, timeBase int64) []byte {
 	dst = binary.AppendUvarint(dst, m.Frontier.Order-orderBase)
 	dst = binary.AppendVarint(dst, m.Frontier.MaxTime-timeBase)
 	dst = binary.AppendVarint(dst, m.LastUpdate-m.Frontier.MaxTime*1e9)

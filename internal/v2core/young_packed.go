@@ -99,7 +99,7 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 			if md.Frontier.Policy == policy.Digest && md.ID == PackID(group, kv.vshard, kv.rank) &&
 				!md.Expired && md.ResetOrder == 0 && md.BaselineOrder == 0 {
 				slab = binary.AppendUvarint(slab, uint64(md.Version)+1)
-				slab = appendRollupScalars(slab, md, d.Source.MinOrder, partTime)
+				slab = appendRollupScalars(slab, &md, d.Source.MinOrder, partTime)
 			} else {
 				slab = append(slab, 0)
 				slab = binary.AppendUvarint(slab, uint64(len(kv.value)))
@@ -124,11 +124,14 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 				slab[countAt] |= 1 // Keep the native order encoding for spills.
 			}
 			var runOrder uint64
+			raw := config.Archives[0]
 			for j, row := range rows {
-				if row.record.Sample.Time < math.MinInt64/4 || row.record.Sample.Time > math.MaxInt64/4 {
+				r := row.record
+				stamp := r.Sample.Time
+				if stamp < math.MinInt64/4 || stamp > math.MaxInt64/4 {
 					return nil, errYoungPacked
 				}
-				order := row.record.Order
+				order := r.Order
 				if orders == v2part.SummaryOrders {
 					// Certified slots use fixed-size runs in the native first seal.
 					// Match its decoded orders for both readers and merge inputs.
@@ -140,7 +143,14 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 					}
 					order = runOrder
 				}
-				slab, err = appendYoungPackedRecord(slab, *row.record, order, md.Frontier.Order, partTime, config.Archives[0])
+				if r.Archive == 0 && r.Kind == sealrollup.KindRaw && !r.Correction && r.Upto == 0 &&
+					order == md.Frontier.Order && youngPackedSlot(stamp, raw) == r.Slot {
+					delta := stamp - partTime
+					slab = binary.AppendUvarint(slab, (uint64(delta<<1)^uint64(delta>>63))<<1)
+					slab = binary.LittleEndian.AppendUint64(slab, r.Sample.Bits)
+					continue
+				}
+				slab, err = appendYoungDenseRecord(slab, *r, order)
 				if err != nil {
 					return nil, err
 				}
@@ -162,15 +172,7 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 	return &packedYoungPart{descriptor: d, slab: slab, group: group, policy: policy, checkpoints: checkpoints, hasExpiry: hasExpiry}, nil
 }
 
-// A raw record matching the metric frontier and policy slot needs only
-// event time and value bits. All other records use the native dense codec.
-func appendYoungPackedRecord(out []byte, r sealrollup.Record, order, frontierOrder uint64, partTime int64, raw sealrollup.Archive) ([]byte, error) {
-	if r.Archive == 0 && r.Kind == sealrollup.KindRaw && !r.Correction && r.Upto == 0 &&
-		order == frontierOrder && youngPackedSlot(r.Sample.Time, raw) == r.Slot {
-		delta := r.Sample.Time - partTime
-		out = binary.AppendUvarint(out, (uint64(delta<<1)^uint64(delta>>63))<<1)
-		return binary.LittleEndian.AppendUint64(out, r.Sample.Bits), nil
-	}
+func appendYoungDenseRecord(out []byte, r sealrollup.Record, order uint64) ([]byte, error) {
 	out = binary.AppendUvarint(out, uint64(r.Archive)<<1|1)
 	out = binary.AppendUvarint(out, uint64(r.Slot))
 	size := len(out)
@@ -197,7 +199,6 @@ type youngPackedDecoder struct {
 	config   *sealrollup.Config
 	md       RollupMetadata
 	rows     []sealrollup.Record
-	one      [1]sealrollup.Record
 	orders   v2part.OrderEncoding
 	bad      bool
 }
@@ -284,16 +285,11 @@ func (d *youngPackedDecoder) readMetric() (bool, error) {
 				r.Sample.Bits = binary.LittleEndian.Uint64(bits)
 			}
 		} else {
-			slot, size := int64(d.uvarint()), d.take(1)
-			if d.bad {
-				return false, errYoungPacked
+			var err error
+			r, err = d.readDenseRecord(uint32(stamp >> 1))
+			if err != nil {
+				return false, err
 			}
-			rows, err := v2part.DecodeRecordsInto(d.one[:], uint32(stamp>>1), slot, d.take(uint64(size[0])))
-			if err != nil || len(rows) != 1 {
-				return false, errYoungPacked
-			}
-			r = rows[0]
-			r.Sample.Sequence = 0 // The containing seal supplies the sequence.
 		}
 		if d.bad {
 			return false, errYoungPacked
@@ -301,6 +297,21 @@ func (d *youngPackedDecoder) readMetric() (bool, error) {
 		d.rows = append(d.rows, r)
 	}
 	return true, nil
+}
+
+func (d *youngPackedDecoder) readDenseRecord(archive uint32) (sealrollup.Record, error) {
+	slot, size := int64(d.uvarint()), d.take(1)
+	if d.bad {
+		return sealrollup.Record{}, errYoungPacked
+	}
+	var one [1]sealrollup.Record
+	rows, err := v2part.DecodeRecordsInto(one[:], archive, slot, d.take(uint64(size[0])))
+	if err != nil || len(rows) != 1 {
+		return sealrollup.Record{}, errYoungPacked
+	}
+	r := rows[0]
+	r.Sample.Sequence = 0 // The containing seal supplies the sequence.
+	return r, nil
 }
 
 func (p *packedYoungPart) openPacked(output v2part.PartID) (*mergeCursor, error) {
