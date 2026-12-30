@@ -542,13 +542,6 @@ func hook(point string) error {
 	return nil
 }
 
-// writeLevel writes the entries fill adds to a new level file and maps it.
-//
-//nolint:unparam // Keep the explicit sequence range used by the level fixtures.
-func writeLevel(path string, minSeq, maxSeq uint64, fill func(*levelWriter)) (*level, error) {
-	return writeLevelKind(path, minSeq, maxSeq, true, fill)
-}
-
 // Flush runs are short-lived L1 files; merges publish compact L2 files.
 func writeLevelKind(path string, minSeq, maxSeq uint64, compact bool, fill func(*levelWriter)) (*level, error) {
 	tmp := path + ".tmp"

@@ -111,7 +111,7 @@ func testMoveAdoptRetiredDonorCoverage(t *testing.T, method sealrollup.Method) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			entries = append(entries, KV{Key: encoded, Record: &r})
+			entries = append(entries, KV{Key: encoded, Value: sealrollup.EncodeRecord(r)})
 		}
 		slices.SortFunc(entries, func(a, b KV) int { return bytes.Compare(a.Key, b.Key) })
 		dir := t.TempDir()
@@ -127,7 +127,7 @@ func testMoveAdoptRetiredDonorCoverage(t *testing.T, method sealrollup.Method) {
 			t.Fatal(err)
 		}
 		path = filepath.Join(dir, "retired-donor.sst")
-		d, err = mergePartFiles(context.Background(), dir, path, []v2part.Descriptor{d}, 1200, nil)
+		d, err = mergePartFiles(context.Background(), dir, path, []v2part.Descriptor{d}, 1200)
 		if err != nil {
 			t.Fatal(err)
 		}

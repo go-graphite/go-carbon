@@ -237,7 +237,7 @@ func TestIDKeyedMergeMatchesNameKeyed(t *testing.T) {
 		merges++
 		next = v2part.PartID{0xA5, byte(merges)}
 		path := filepath.Join(nameDir, "merged.sst")
-		d, err := mergePartFiles(context.Background(), nameDir, path, nameIn, retire, nil)
+		d, err := mergePartFiles(context.Background(), nameDir, path, nameIn, retire)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -87,10 +87,14 @@ func TestRollupGroupPackingArenaAndAbort(t *testing.T) {
 	if len(plan.Files) != 2 {
 		t.Fatalf("files %d want one month part per placement group", len(plan.Files))
 	}
-	if e = validateCoreSealPlan(coreSealPlan{Baseline: plan.Files}); e != nil {
+	baseline := make([][]KV, len(plan.Files))
+	for i, file := range plan.Files {
+		baseline[i] = file.encoded()
+	}
+	if e = validateCoreSealPlan(coreSealPlan{Baseline: baseline}); e != nil {
 		t.Fatal(e)
 	}
-	duplicate := append(slices.Clone(plan.Files), plan.Files[0])
+	duplicate := append(slices.Clone(baseline), baseline[0])
 	if validateCoreSealPlan(coreSealPlan{Baseline: duplicate}) == nil {
 		t.Fatal("accepted duplicate archive scope")
 	}
@@ -107,7 +111,7 @@ func TestRollupGroupPackingArenaAndAbort(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sd, err := WriteDenseRollupPart(slow, file, source)
+		sd, err := WriteDenseRollupPart(slow, baseline[i], source)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -241,10 +245,6 @@ func TestRollupIdentityMetadataEncoding(t *testing.T) {
 				slim, err := DecodeRollupMetadata(policy.Name, policy.Group, got[len(prefix):])
 				if err != nil || !reflect.DeepEqual(slim, full) || !bytes.Equal(slim.Policy, raw) {
 					t.Fatalf("slim decode differs for %q v%d baseline%d: %v\n%+v\n%+v", name, version, baseline, err, slim, full)
-				}
-				view, err := decodeRollupMetadataView(policy.Name, policy.Group, got[len(prefix):])
-				if err != nil || !reflect.DeepEqual(view, full) {
-					t.Fatalf("slim view differs for %q", name)
 				}
 				for n := 0; n < len(got)-len(prefix); n++ {
 					if _, e := DecodeRollupMetadata(policy.Name, policy.Group, got[len(prefix):len(prefix)+n]); e == nil {

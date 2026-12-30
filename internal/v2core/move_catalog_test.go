@@ -43,7 +43,7 @@ func movePart(t *testing.T, source byte, id, order uint64, samples ...sealrollup
 		t.Fatalf("files %d", len(plan.Files))
 	}
 	path := filepath.Join(t.TempDir(), "part.sst")
-	d, err := WriteDenseRollupPart(path, plan.Files[0], v2part.Provenance{Incarnation: v2part.PartID{source}, Stream: "producer-0"})
+	d, err := WriteDenseRollupPart(path, plan.Files[0].encoded(), v2part.Provenance{Incarnation: v2part.PartID{source}, Stream: "producer-0"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestCopiedRollupScopesSharePartBinding(t *testing.T) {
 		t.Fatalf("want one physical part, got %d", len(plan.Files))
 	}
 	path := filepath.Join(t.TempDir(), "multi-shard.sst")
-	d, err := WriteDenseRollupPart(path, plan.Files[0], v2part.Provenance{Incarnation: v2part.PartID{1}, Stream: "donor"})
+	d, err := WriteDenseRollupPart(path, plan.Files[0].encoded(), v2part.Provenance{Incarnation: v2part.PartID{1}, Stream: "donor"})
 	if err != nil {
 		t.Fatal(err)
 	}

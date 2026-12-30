@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"unsafe"
 
@@ -364,19 +363,6 @@ func (s *RollupSnapshot) MatchesName(name string, h *ApplicationPolicy) bool {
 		}
 	}
 	return h.matchesName(name)
-}
-
-// MetricVersion identifies an immutable name's complete part set and metadata.
-// It owns no snapshot; equality proves archive records are unchanged, including
-// reset, retirement and rewind. Consumers may retain it in bounded caches.
-func (s *RollupSnapshot) MetricVersion(name string) any {
-	if m := s.metrics[name]; m != nil {
-		if s.opened != nil {
-			return openedMetricVersion{state: m.latest, parts: s.metricPartIdentity(name, m)}
-		}
-		return m
-	}
-	return nil
 }
 
 // ScanArchive seeks only the named archive's physical interval in each part.
@@ -1138,23 +1124,4 @@ func (s *RollupSnapshot) metricOrigin(m *snapshotMetric) partOrigin {
 		return partOrigin{Class: LivePart}
 	}
 	return s.moves[m].origin
-}
-
-type openedMetricVersion struct {
-	state readMetricState
-	parts string
-}
-
-func (s *RollupSnapshot) metricPartIdentity(name string, m *snapshotMetric) string {
-	parts := s.metricParts(name, m)
-	ids := make([]string, 0, len(parts))
-	for _, p := range parts {
-		ids = append(ids, p.part.id)
-	}
-	slices.Sort(ids)
-	var b strings.Builder
-	for _, id := range ids {
-		b.WriteString(id)
-	}
-	return b.String()
 }

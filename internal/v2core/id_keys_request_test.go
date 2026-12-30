@@ -78,8 +78,8 @@ func TestIDKeysRequestName(t *testing.T) {
 		if !index.MatchesName(name, identity) {
 			t.Fatal("request identity lost its exact name")
 		}
-		if index.MetricVersion(name) == nil {
-			t.Fatal("missing part identity")
+		if len(index.metricParts(name, index.metrics[name])) == 0 {
+			t.Fatal("missing parts for request name")
 		}
 		got, err := index.Records(context.Background(), name)
 		if err != nil || !reflect.DeepEqual(got, want) {

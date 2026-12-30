@@ -175,6 +175,12 @@ func openWithRecoveryWorkers(root string, c Config, hooks v2core.Hooks, workers 
 		p.mirror = c.Mirror
 		s.Producers = append(s.Producers, p)
 	}
+	// Intake has not started, so journal and L0 recovery use the same
+	// committed owner cursors.
+	var frontiers [][]uint64
+	if c.Layer == 3 {
+		frontiers = e.DurableFrontiers()
+	}
 	group, ctx := errgroup.WithContext(context.Background())
 	group.SetLimit(max(1, min(workers, c.Producers)))
 	for i, p := range s.Producers {
@@ -188,7 +194,7 @@ func openWithRecoveryWorkers(root string, c Config, hooks v2core.Hooks, workers 
 			p.journalDir = filepath.Join(root, "placement-group-00000001", "journal", fmt.Sprintf("producer-%03d", i))
 			var err error
 			if c.Layer == 3 {
-				err = p.recoverL0(p.journalDir)
+				err = p.recoverL0(frontiers)
 			} else {
 				err = p.openCatalog()
 			}
@@ -207,7 +213,6 @@ func openWithRecoveryWorkers(root string, c Config, hooks v2core.Hooks, workers 
 	if c.Layer == 3 {
 		// Continue each producer's order above every loaded application. An
 		// owner's frontier is the last order of each producer it sealed.
-		frontiers := e.DurableFrontiers()
 		err := e.LoadL0(func(owner int, b *v2core.Batch) (bool, error) {
 			producer, err := l0Producer(e, b.ID, c.Producers)
 			if err != nil {

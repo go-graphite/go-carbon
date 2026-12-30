@@ -37,7 +37,7 @@ func TestMoveAdoptMatureHistoryKeepsPartsAndSparseRepairs(t *testing.T) {
 		}
 		defer plan.Abort()
 		path := filepath.Join(t.TempDir(), "part.sst")
-		entries := plan.Files[0]
+		entries := plan.Files[0].encoded()
 		d, err := WriteDenseRollupPart(path, entries, v2part.Provenance{Incarnation: v2part.PartID{1}, Stream: "donor"})
 		if err != nil {
 			t.Fatal(err)
@@ -74,7 +74,7 @@ func TestMoveAdoptMatureHistoryKeepsPartsAndSparseRepairs(t *testing.T) {
 				if e != nil {
 					t.Fatal(e)
 				}
-				settled = append(settled, KV{Key: encoded, Record: &r})
+				settled = append(settled, KV{Key: encoded, Value: sealrollup.EncodeRecord(r)})
 			}
 			slices.SortFunc(settled, func(a, b KV) int { return bytes.Compare(a.Key, b.Key) })
 			path = filepath.Join(t.TempDir(), "settled.sst")
@@ -84,12 +84,7 @@ func TestMoveAdoptMatureHistoryKeepsPartsAndSparseRepairs(t *testing.T) {
 			}
 			defer writer.Abort()
 			for _, entry := range settled {
-				if entry.Record != nil {
-					e = writer.SetRecordEncoded(entry.Key, *entry.Record)
-				} else {
-					e = writer.SetEncoded(entry.Key, entry.Value)
-				}
-				if e != nil {
+				if e := writer.SetEncoded(entry.Key, entry.Value); e != nil {
 					t.Fatal(e)
 				}
 			}

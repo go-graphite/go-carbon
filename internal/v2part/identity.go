@@ -6,7 +6,6 @@ package v2part
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"sync/atomic"
 
 	"github.com/go-graphite/go-carbon/internal/partsformat"
@@ -93,25 +92,6 @@ type Scope struct {
 
 func (s Scope) contains(k Key) bool {
 	return k.Group == s.Group && (k.VShard == s.VShard || s.VShard == GroupVShard) && k.Partition == s.Partition && k.Part == s.Part
-}
-
-// ValidateRange checks the physical file scope. GroupVShard is descriptor-only:
-// schema-2 dense files can span routed vshards of one group/partition/part.
-// Readers additionally inspect interior keys; min/max alone cannot validate an
-// untrusted file's contents.
-func (s Scope) ValidateRange(first, last []byte) error {
-	a, err := DecodeKey(first)
-	if err != nil {
-		return err
-	}
-	b, err := DecodeKey(last)
-	if err != nil {
-		return err
-	}
-	if !s.contains(a) || !s.contains(b) || a.ByID != b.ByID || bytes.Compare(first, last) > 0 {
-		return errors.New("part key range outside scope")
-	}
-	return nil
 }
 
 // keyDecoder retains only a fully validated immutable identity prefix. GCP3's

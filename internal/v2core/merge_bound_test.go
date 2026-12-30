@@ -514,7 +514,7 @@ func TestMergeAdmissionBound(t *testing.T) {
 		})
 	}
 	// Rewrites preserve the oldest admission, rather than inventing a new one.
-	d, err := mergePartFiles(context.Background(), o.dir, t.TempDir()+"/merged.sst", parts, 1030, nil)
+	d, err := mergePartFiles(context.Background(), o.dir, t.TempDir()+"/merged.sst", parts, 1030)
 	if err != nil || d.Coverage.MinClock != 1030 {
 		t.Fatalf("merged clock %d: %v", d.Coverage.MinClock, err)
 	}

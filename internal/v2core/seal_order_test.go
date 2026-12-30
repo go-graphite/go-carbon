@@ -54,7 +54,7 @@ func TestSealOrderSummaryCertificate(t *testing.T) {
 			for a := range config.Archives {
 				spec.Policies = append(spec.Policies, v2part.ArchivePolicy{Archive: uint32(a), Digest: sha256.Sum256(definition), Definition: definition})
 			}
-			var file []coreKV
+			var file byteSealFile
 			var tuples []plannedKV
 			for i := 0; i < v2part.MaxDenseSlots+2; i++ {
 				r := &sealrollup.Record{Delta: sealrollup.Delta{Slot: int64(i), Order: uint64(i + 2), Sample: sealrollup.Sample{Time: int64(i + 1000), Bits: uint64(i), Sequence: uint64(i + 2)}}}
@@ -76,7 +76,7 @@ func TestSealOrderSummaryCertificate(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				file = append(file, coreKV{Key: k, Record: r, Name: name})
+				file = append(file, byteSealKV{Key: k, Record: r, Name: name})
 				tuples = append(tuples, plannedKV{name: name, vshard: key.VShard, record: r})
 			}
 			key.Archive = v2part.MetadataArchive
@@ -84,7 +84,7 @@ func TestSealOrderSummaryCertificate(t *testing.T) {
 			key.Ordinal = 0
 			k, _ := v2part.Encode(key)
 			envelope := AppendRollupMetadata(nil, RollupMetadata{Version: tc.version, ID: 1, Policy: policy, ResetOrder: tc.reset, Frontier: sealrollup.Frontier{Policy: digest, Order: 10000, MaxTime: 10000}})
-			file = append(file, coreKV{Key: k, Value: envelope, Name: name})
+			file = append(file, byteSealKV{Key: k, Value: envelope, Name: name})
 			tuples = append(tuples, plannedKV{name: name, vshard: key.VShard, value: envelope})
 			if tc.duplicate {
 				orders, n := sealOrderEncoding(len(tuples), func(i int) (*sealrollup.Record, []byte) { return tuples[i].record, tuples[i].value }, true)
