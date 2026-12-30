@@ -15,7 +15,7 @@ const scopePrefixMaxBytes = 256
 type ScopePrefixFilter struct {
 	level   *level
 	offsets []int
-	data    []byte
+	data    []uint64
 }
 
 // PrepareScopePrefixFilter scans the base level once so narrow finds can skip
@@ -30,9 +30,9 @@ func (d *Dict) PrepareScopePrefixFilter(procs int) *ScopePrefixFilter {
 	f := &ScopePrefixFilter{level: l, offsets: make([]int, len(l.scopes)+1)}
 	for i, sc := range l.scopes {
 		// 16 bits per entry, rounded up to a whole Bloom cache line.
-		f.offsets[i+1] = f.offsets[i] + (int(sc.count)+31)/32*64
+		f.offsets[i+1] = f.offsets[i] + (int(sc.count)+31)/32*8
 	}
-	f.data = make([]byte, f.offsets[len(l.scopes)])
+	f.data = make([]uint64, f.offsets[len(l.scopes)])
 	procs = max(1, min(procs, len(l.scopes)))
 	var wg sync.WaitGroup
 	for p := range procs {
@@ -70,7 +70,7 @@ func (d *Dict) PrepareScopePrefixFilter(procs int) *ScopePrefixFilter {
 
 // Inherited complete prefixes were inserted for the preceding name. Limit
 // hashing work on very long names. The seek uses the same prefix limit.
-func addScopePrefixes(filter, key []byte, scopeLen, shared int) {
+func addScopePrefixes(filter []uint64, key []byte, scopeLen, shared int) {
 	end := min(len(key), scopeLen+scopePrefixMaxBytes)
 	for at := max(scopeLen, shared); at < end; {
 		dot := bytes.IndexByte(key[at:end], '.')
@@ -78,10 +78,24 @@ func addScopePrefixes(filter, key []byte, scopeLen, shared int) {
 			break
 		}
 		at += dot + 1
-		bloomAdd(filter, xxh3.Hash(key[scopeLen:at]))
+		i, mask := scopePrefixProbe(len(filter), xxh3.Hash(key[scopeLen:at]))
+		filter[i] |= mask
 	}
 }
 
-func (f *ScopePrefixFilter) bits(i int) []byte {
+func (f *ScopePrefixFilter) bits(i int) []uint64 {
 	return f.data[f.offsets[i]:f.offsets[i+1]]
+}
+
+// The transient filter sets four bits in one word per prefix. The high hash
+// bits choose the word; separate six-bit fields choose positions in it.
+func scopePrefixProbe(words int, h uint64) (int, uint64) {
+	return int((h >> 32) % uint64(words)),
+		1<<(h&63) | 1<<((h>>6)&63) | 1<<((h>>12)&63) | 1<<((h>>18)&63)
+}
+
+func (f *ScopePrefixFilter) mayContain(scope int, hash uint64) bool {
+	filter := f.bits(scope)
+	i, mask := scopePrefixProbe(len(filter), hash)
+	return filter[i]&mask == mask
 }
