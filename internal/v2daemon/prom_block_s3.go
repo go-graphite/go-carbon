@@ -108,6 +108,8 @@ func (p *PrometheusStore) startBlockPublication(manualCatalog bool) {
 	var compactDone chan struct{}
 	if p.archive.compact != nil {
 		p.noteCompactArchive(p.archive.through)
+	}
+	if p.archive.compact != nil && !manualCatalog {
 		compactDone = make(chan struct{})
 		go p.runCompactCatalog(ctx, compactDone)
 	}

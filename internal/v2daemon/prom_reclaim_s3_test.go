@@ -40,7 +40,7 @@ func (s *journalObjectTestServer) retentionTime() time.Time {
 func (s *journalObjectTestServer) proofDeleteKeys() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Clone(s.deleteKeys)
+	return slices.DeleteFunc(slices.Clone(s.deleteKeys), func(key string) bool { return strings.Contains(key, "/conditional-probe/") })
 }
 
 func reclaimTestJournal(n uint64) string {

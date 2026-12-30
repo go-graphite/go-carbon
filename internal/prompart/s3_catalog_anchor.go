@@ -194,8 +194,11 @@ func (p *S3BlockPublisher) CommitCatalogCheckpointBase(ctx context.Context, pref
 		return err
 	}
 	if base.Compact {
-		// Compact roots are append-only and cannot enter managed
-		// reclamation. Reader holds need not contend with an owner rebase.
+		// Managed scopes must commit through the registry cohort. Reader
+		// holds alone do not fence an unmanaged append-only scope.
+		if receipt.state.Compact != nil {
+			return ErrS3CatalogCoverage
+		}
 		if receipt.state.Floor.Root != "" || receipt.state.Seals != "" && receipt.state.Seals != p.prefix {
 			return ErrS3CatalogCoverage
 		}

@@ -37,19 +37,20 @@ type journalObject struct {
 }
 
 type journalObjectTestServer struct {
-	mu            sync.Mutex
-	objects       map[string]journalObject
-	put           func(http.ResponseWriter, *http.Request, func())
-	checkpointPut func(http.ResponseWriter, *http.Request, []byte, func())
-	gets          []string
-	lists         []string
-	deleteErrors  map[string]string
-	deleteOmit    map[string]bool
-	deleteReplace map[string]journalObject
-	deleteCalls   int
-	deleteKeys    []string
-	serverTime    time.Time
-	versioning    string
+	mu                sync.Mutex
+	objects           map[string]journalObject
+	put               func(http.ResponseWriter, *http.Request, func())
+	checkpointPut     func(http.ResponseWriter, *http.Request, []byte, func())
+	gets              []string
+	lists             []string
+	deleteErrors      map[string]string
+	deleteOmit        map[string]bool
+	deleteReplace     map[string]journalObject
+	ignoreDeleteETags bool
+	deleteCalls       int
+	deleteKeys        []string
+	serverTime        time.Time
+	versioning        string
 }
 
 // Snapshot only the object map. Fault cases clone any body they mutate.
@@ -92,6 +93,14 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 			fmt.Fprintf(w, "<Status>%s</Status>", s.versioning)
 		}
 		fmt.Fprint(w, "</VersioningConfiguration>")
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Query().Has("object-lock") {
+		journalObjectError(w, 404, "ObjectLockConfigurationNotFoundError")
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Query().Has("lifecycle") {
+		journalObjectError(w, 404, "NoSuchLifecycleConfiguration")
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {

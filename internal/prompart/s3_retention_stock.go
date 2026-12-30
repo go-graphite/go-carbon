@@ -111,14 +111,18 @@ func (s *intakeStock) commitJournal(key string, size uint64) error {
 	return nil
 }
 
-func (s *intakeStock) reservePlan(key string, size uint64, use stockUse) error {
+func (r *IntakeReclaimer) reservePlan(key string, size uint64, use stockUse) error {
+	return r.stock.reservePlan(key, size, uint64(r.markLimit()), use)
+}
+
+func (s *intakeStock) reservePlan(key string, size, markBytes uint64, use stockUse) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	type reservation struct {
 		key  string
 		size uint64
 	}
-	objects := [...]reservation{{key + "/cursor", retentionCursorLimit}, {key + "/mark", retentionMarkLimit}, {key, size}}
+	objects := [...]reservation{{key + "/cursor", retentionCursorLimit}, {key + "/mark", markBytes}, {key, size}}
 	var added [len(objects)]string
 	for i, obj := range objects {
 		_, exists := s.keys[obj.key]
@@ -177,9 +181,9 @@ func (r *IntakeReclaimer) loadStockPrefix(ctx context.Context, prefix string) er
 		// A draft reserves its future receipt and cursor before activation.
 		if strings.HasPrefix(key, r.planPrefix) && validRetentionDigest(strings.TrimPrefix(key, r.planPrefix)) {
 			r.stock.add(key+"/cursor", retentionCursorLimit)
-			r.stock.add(key+"/mark", retentionMarkLimit)
+			r.stock.add(key+"/mark", uint64(r.markLimit()))
 		}
-		if r.expiryCatalog != "" && (uint64(len(r.stock.keys)) > r.stock.budget.Keys || r.stock.bytes > r.stock.budget.Bytes) {
+		if (r.expiryCatalog != "" || r.compact != nil) && (uint64(len(r.stock.keys)) > r.stock.budget.Keys || r.stock.bytes > r.stock.budget.Bytes) {
 			return false, ErrIntakeStockCredit
 		}
 		return true, nil

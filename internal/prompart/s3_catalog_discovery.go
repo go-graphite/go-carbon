@@ -25,20 +25,22 @@ type catalogMount struct {
 }
 
 type s3CatalogDiscovery struct {
-	prefix   string
-	current  queryCatalog // Last verified coverage, including during legacy fallback.
-	pin      string       // Set only while that catalog is mounted.
-	mounted  map[string]catalogMount
-	static   map[string]struct{}
-	readerID string
-	managed  bool
+	prefix         string
+	current        queryCatalog // Last verified coverage, including during legacy fallback.
+	pin            string       // Set only while that catalog is mounted.
+	mounted        map[string]catalogMount
+	static         map[string]struct{}
+	readerID       string
+	managed        bool
+	compactManaged bool
 }
 
 func (d *s3PublicationDiscovery) refreshCatalog(ctx context.Context, r *Reader, workers int) (err error) {
 	c := d.catalog
 	state, err := d.source.readCatalogState(ctx, c.prefix)
 	// Once seen, retirement metadata cannot disappear and permit fallback.
-	c.managed = c.managed || state.state.Floor.Root != ""
+	c.compactManaged = c.compactManaged || state.state.Compact != nil
+	c.managed = c.managed || c.compactManaged || state.state.Floor.Root != ""
 	defer func() {
 		if err != nil && (c.managed || errors.Is(err, ErrS3CatalogCoverage)) {
 			err = errors.Join(ErrS3CatalogCoverage, err)
@@ -48,7 +50,7 @@ func (d *s3PublicationDiscovery) refreshCatalog(ctx context.Context, r *Reader, 
 	if err != nil {
 		return errors.Join(ErrS3CatalogCoverage, err)
 	}
-	if c.managed && state.etag == "" {
+	if c.managed && state.etag == "" || c.compactManaged && state.state.Compact == nil {
 		return ErrS3CatalogCoverage
 	}
 
@@ -64,6 +66,20 @@ func (d *s3PublicationDiscovery) refreshCatalog(ctx context.Context, r *Reader, 
 		}
 		if err == nil {
 			err = d.source.verifyCatalogFloor(ctx, c.prefix, state.state, required)
+		}
+		if err == nil && required.CompactOnly && d.prefix == "" && !c.compactManaged {
+			// Catalog-only primary readers do not list the loose namespace.
+			// Check its enrollment marker before accepting a missing registry.
+			marker, markerErr := d.source.compactCoverageMarker(ctx, required.Seals)
+			if markerErr != nil || marker == c.prefix {
+				err = errors.Join(ErrS3CatalogCoverage, markerErr)
+			}
+		}
+		if err == nil && c.compactManaged {
+			err = d.source.verifyManagedCompactRoot(ctx, c.prefix, state.state, required, d.prefix != "")
+			if len(c.static) != 0 {
+				err = ErrS3CatalogCoverage
+			}
 		}
 		if err == nil {
 			mounts, retired, openErr := d.catalogMounts(ctx, required)
@@ -191,6 +207,13 @@ func (d *s3PublicationDiscovery) installCatalogMounts(ctx context.Context, r *Re
 	}
 	for _, mount := range mounts {
 		through[mount.owner] = max(through[mount.owner], mount.last)
+	}
+	if c.compactManaged && d.prefix != "" {
+		proof := state.state.Compact
+		owner := fmt.Sprintf("%x", proof.Owner)
+		if len(through) != 1 || through[owner] < proof.SealedThrough {
+			return fmt.Errorf("%w: hybrid reader lost the enrolled seal tail", ErrS3CatalogCoverage)
+		}
 	}
 	for _, previous := range c.mounted {
 		if through[previous.owner] < previous.last {

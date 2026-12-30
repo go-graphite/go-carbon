@@ -44,9 +44,10 @@ const (
 )
 
 type catalogHold struct {
-	Kind  CatalogHoldKind
-	Keys  []string
-	Until time.Time // Reader lease plus grace, from S3 time.
+	Kind       CatalogHoldKind
+	Keys       []string
+	Until      time.Time  // Reader lease plus grace, from S3 time.
+	LeaseUntil *time.Time `json:",omitempty"` // Managed compact readers record the active lease separately.
 }
 
 type managedCatalogState struct {
@@ -56,6 +57,7 @@ type managedCatalogState struct {
 	Holds      map[string]catalogHold
 	Fence      string
 	FenceUntil time.Time
+	Compact    *compactProofRegistry `json:",omitempty"`
 }
 
 type catalogStateReceipt struct {
@@ -97,6 +99,9 @@ func (s *s3ReadSource) readCatalogState(ctx context.Context, prefix string) (cat
 		(state.Fence == "") != state.FenceUntil.IsZero() {
 		return catalogStateReceipt{}, fmt.Errorf("%w: invalid catalog retirement scope", ErrS3Corrupt)
 	}
+	if state.Compact != nil && !state.Compact.valid(state.Floor) {
+		return catalogStateReceipt{}, fmt.Errorf("%w: invalid compact retention state", ErrS3Corrupt)
+	}
 	for name, h := range state.Holds {
 		if !validBlockUploadsPrefix(name) || !h.valid() {
 			return catalogStateReceipt{}, fmt.Errorf("%w: invalid managed catalog hold", ErrS3Corrupt)
@@ -109,11 +114,11 @@ func (s *s3ReadSource) readCatalogState(ctx context.Context, prefix string) (cat
 func (h catalogHold) valid() bool {
 	switch h.Kind {
 	case catalogHoldReader:
-		if h.Until.IsZero() {
+		if h.Until.IsZero() || h.LeaseUntil != nil && (h.LeaseUntil.IsZero() || h.LeaseUntil.After(h.Until)) {
 			return false
 		}
 	case CatalogHoldRollback, CatalogHoldStatic, CatalogHoldPendingCopy:
-		if !h.Until.IsZero() {
+		if !h.Until.IsZero() || h.LeaseUntil != nil {
 			return false
 		}
 	default:
@@ -216,6 +221,15 @@ func (s *s3ReadSource) installCatalogHold(ctx context.Context, prefix, seals, na
 	if len(hold.Keys) == 0 {
 		delete(state.Holds, name)
 	} else {
+		if state.Compact != nil && hold.Kind != catalogHoldReader &&
+			(hold.Kind != state.Holds[name].Kind || !slices.Equal(hold.Keys, state.Holds[name].Keys)) {
+			proof := *state.Compact
+			if proof.HoldSerial == ^uint64(0) {
+				return ErrS3CatalogCoverage
+			}
+			proof.HoldSerial++
+			state.Compact = &proof
+		}
 		state.Holds[name] = hold
 	}
 	_, err := s.putCatalogState(ctx, prefix, receipt.etag, state)
@@ -247,6 +261,9 @@ func (p *S3BlockPublisher) SetCatalogRetentionHold(ctx context.Context, prefix, 
 		return errors.New("invalid managed catalog hold")
 	}
 	for _, key := range hold.Keys {
+		if compact := receipt.state.Compact; compact != nil && compact.closedProofKey(key) {
+			return fmt.Errorf("%w: proof %q can no longer acquire a hold", ErrS3CatalogCoverage, key)
+		}
 		call, cancel := context.WithTimeout(ctx, s.timeout)
 		_, err := s.client.HeadObject(call, &s3.HeadObjectInput{Bucket: &s.bucket, Key: &key})
 		cancel()
@@ -509,11 +526,19 @@ type catalogFence struct {
 }
 
 func (f *catalogFence) advanceFloor(ctx context.Context, floor catalogPointer) error {
-	if err := checkCatalogFence(ctx, 0); err != nil {
-		return err
-	}
 	state := f.state
 	state.Floor = floor
+	return f.update(ctx, state)
+}
+
+func (f *catalogFence) update(ctx context.Context, state managedCatalogState) error {
+	var requestTime time.Duration
+	if state.Compact != nil || f.state.Compact != nil {
+		requestTime = f.source.timeout
+	}
+	if err := checkCatalogFence(ctx, requestTime); err != nil {
+		return err
+	}
 	etag, err := f.source.putCatalogState(ctx, f.prefix, f.etag, state)
 	if err == nil {
 		f.state, f.etag = state, etag
@@ -522,6 +547,11 @@ func (f *catalogFence) advanceFloor(ctx context.Context, floor catalogPointer) e
 }
 
 type catalogFenceKey struct{}
+
+type catalogFenceWindow struct {
+	receipt catalogStateReceipt
+	parent  *catalogFenceWindow
+}
 
 func (r catalogStateReceipt) fenceRemaining() time.Duration {
 	now := intakeProofClock()
@@ -532,8 +562,12 @@ func (r catalogStateReceipt) fenceRemaining() time.Duration {
 }
 
 func checkCatalogFence(ctx context.Context, requestTime time.Duration) error {
-	if receipt, ok := ctx.Value(catalogFenceKey{}).(catalogStateReceipt); ok && receipt.fenceRemaining() <= requestTime {
-		return ErrIntakeFenced
+	if fence, ok := ctx.Value(catalogFenceKey{}).(*catalogFenceWindow); ok {
+		for ; fence != nil; fence = fence.parent {
+			if fence.receipt.fenceRemaining() <= requestTime {
+				return ErrIntakeFenced
+			}
+		}
 	}
 	return ctx.Err()
 }
@@ -544,6 +578,9 @@ func checkCatalogFence(ctx context.Context, requestTime time.Duration) error {
 func (s *s3ReadSource) withCatalogFence(ctx context.Context, prefix, seals string, receipt catalogStateReceipt,
 	run func(context.Context, *catalogFence) error,
 ) (err error) {
+	if err := checkCatalogFence(ctx, s.timeout); err != nil {
+		return err
+	}
 	if err := receipt.mutable(seals); err != nil {
 		return err
 	}
@@ -572,7 +609,8 @@ func (s *s3ReadSource) withCatalogFence(ctx context.Context, prefix, seals strin
 	}
 	call, cancel := context.WithTimeout(ctx, remaining)
 	defer cancel()
-	return run(context.WithValue(call, catalogFenceKey{}, receipt), &fence)
+	parent, _ := ctx.Value(catalogFenceKey{}).(*catalogFenceWindow)
+	return run(context.WithValue(call, catalogFenceKey{}, &catalogFenceWindow{receipt: receipt, parent: parent}), &fence)
 }
 
 func holdCatalogPublication(held map[string]struct{}, shard string, pin v2part.Digest, blocks []sealedBlock) error {

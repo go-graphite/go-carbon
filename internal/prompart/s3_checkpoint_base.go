@@ -53,6 +53,40 @@ func (p *S3BlockPublisher) PutIntakeCheckpointBase(ctx context.Context, prefix s
 	if err := p.verifyIntakeCheckpointSeal(ctx, owner, b.Through, manifest); err != nil {
 		return err
 	}
+	return p.putIntakeCheckpointBase(ctx, prefix, owner, b, raw)
+}
+
+// PutReboundCompactCheckpointBase publishes a same-P image whose admission
+// state and boundary were inherited from the authenticated compact base. A
+// compact-covered boundary need not have its original canonical slot.
+func (p *S3BlockPublisher) PutReboundCompactCheckpointBase(ctx context.Context, prefix, catalog string, owner v2part.PartID,
+	old, next IntakeCheckpointBase, raw []byte,
+) error {
+	if !old.Compact || !next.Compact || old.Through != next.Through || old.Link != next.Link ||
+		!canAdvanceCheckpointBase(old, next, 0) {
+		return ErrS3CatalogCoverage
+	}
+	if _, err := p.ReadIntakeCheckpointBase(ctx, prefix, owner, old, 256<<20); err != nil {
+		return err
+	}
+	s := p.catalogReadback()
+	current, err := s.committedCatalogMode(ctx, catalog, p.prefix, true)
+	if err != nil {
+		return err
+	}
+	if current.anchor(catalog, owner) != next.Catalog {
+		return ErrS3CatalogCoverage
+	}
+	if err := s.verifyCatalogAnchor(ctx, catalog, current, owner, old.Catalog); err != nil {
+		return err
+	}
+	if !next.Valid() || len(raw) == 0 || next.Digest != sha256.Sum256(raw) {
+		return ErrS3Corrupt
+	}
+	return p.putIntakeCheckpointBase(ctx, prefix, owner, next, raw)
+}
+
+func (p *S3BlockPublisher) putIntakeCheckpointBase(ctx context.Context, prefix string, owner v2part.PartID, b IntakeCheckpointBase, raw []byte) error {
 	key := intakeBaseKey(prefix, owner, b)
 	if len(raw) <= intakeBaseShardBytes {
 		return p.put(ctx, key, bytes.NewReader(raw), int64(len(raw)), b.Digest)

@@ -11,29 +11,30 @@ import (
 )
 
 type promPartsS3Config struct {
-	Bucket               string            `toml:"bucket"`
-	Region               string            `toml:"region"`
-	Endpoint             string            `toml:"endpoint"`
-	PathStyle            bool              `toml:"path-style"`
-	Manifests            map[string]string `toml:"manifests"`
-	BlockUploadsPrefix   string            `toml:"block-uploads-prefix"`
-	CatalogPrefix        string            `toml:"managed-retention-catalog-prefix,omitempty"`
-	RefreshInterval      *Duration         `toml:"refresh-interval"`
-	ConcurrentPuts       int               `toml:"concurrent-puts"`
-	QueryReadWorkers     int               `toml:"query-read-workers"`
-	ConcurrentGets       int               `toml:"concurrent-gets"`
-	StartupTimeout       *Duration         `toml:"startup-timeout"`
-	RequestTimeout       *Duration         `toml:"request-timeout"`
-	CachePath            string            `toml:"cache-path"`
-	CacheBytes           int64             `toml:"cache-bytes"`
-	CacheIntakeSealsOnly bool              `toml:"cache-intake-seals-only"`
+	Bucket                string            `toml:"bucket"`
+	Region                string            `toml:"region"`
+	Endpoint              string            `toml:"endpoint"`
+	PathStyle             bool              `toml:"path-style"`
+	Manifests             map[string]string `toml:"manifests"`
+	BlockUploadsPrefix    string            `toml:"block-uploads-prefix"`
+	CatalogPrefix         string            `toml:"managed-retention-catalog-prefix,omitempty"`
+	RequireManagedCompact bool              `toml:"require-managed-compact,omitempty"`
+	RefreshInterval       *Duration         `toml:"refresh-interval"`
+	ConcurrentPuts        int               `toml:"concurrent-puts"`
+	QueryReadWorkers      int               `toml:"query-read-workers"`
+	ConcurrentGets        int               `toml:"concurrent-gets"`
+	StartupTimeout        *Duration         `toml:"startup-timeout"`
+	RequestTimeout        *Duration         `toml:"request-timeout"`
+	CachePath             string            `toml:"cache-path"`
+	CacheBytes            int64             `toml:"cache-bytes"`
+	CacheIntakeSealsOnly  bool              `toml:"cache-intake-seals-only"`
 }
 
 func (s *promPartsS3Config) readerConfig() prompart.S3ReadConfig {
 	cfg := prompart.S3ReadConfig{
 		Bucket: s.Bucket, Manifests: s.Manifests, ConcurrentGets: s.ConcurrentGets, BlockUploadsPrefix: s.BlockUploadsPrefix,
-		CatalogPrefix: s.CatalogPrefix,
-		CachePath:     s.CachePath, CacheBytes: s.CacheBytes, CacheIntakeSealsOnly: s.CacheIntakeSealsOnly,
+		CatalogPrefix: s.CatalogPrefix, RequireManagedCompact: s.RequireManagedCompact,
+		CachePath: s.CachePath, CacheBytes: s.CacheBytes, CacheIntakeSealsOnly: s.CacheIntakeSealsOnly,
 		QueryReadWorkers: s.QueryReadWorkers,
 		Client:           s3store.Config{Region: s.Region, Endpoint: s.Endpoint, PathStyle: s.PathStyle},
 	}

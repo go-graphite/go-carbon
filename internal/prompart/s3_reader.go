@@ -42,20 +42,21 @@ var (
 // only reads. StartupTimeout bounds the entire open and RequestTimeout bounds
 // each GET, including slot admission, SDK retries and reading the response.
 type S3ReadConfig struct {
-	Metrics              *prommetrics.Owner
-	Client               s3store.Config
-	Bucket               string
-	Manifests            map[string]string // Publication shard to manifest SHA-256.
-	BlockUploadsPrefix   string            // Discover immutable upload and seal commits.
-	CatalogPrefix        string            // Discover verified compact generations.
-	RefreshInterval      time.Duration     // Zero uses the default on a discovered inventory.
-	ConcurrentGets       int
-	QueryReadWorkers     int // Zero and one retain the original serial range path.
-	StartupTimeout       time.Duration
-	RequestTimeout       time.Duration
-	CachePath            string // Absolute directory. An empty path and zero budget disable disk caching.
-	CacheBytes           int64
-	CacheIntakeSealsOnly bool // Reserve the disk cache for discovered intake-seal data.
+	Metrics               *prommetrics.Owner
+	Client                s3store.Config
+	Bucket                string
+	Manifests             map[string]string // Publication shard to manifest SHA-256.
+	BlockUploadsPrefix    string            // Discover immutable upload and seal commits.
+	CatalogPrefix         string            // Discover verified compact generations.
+	RequireManagedCompact bool              // Refuse to mount without the compact registry and a hold.
+	RefreshInterval       time.Duration     // Zero uses the default on a discovered inventory.
+	ConcurrentGets        int
+	QueryReadWorkers      int // Zero and one retain the original serial range path.
+	StartupTimeout        time.Duration
+	RequestTimeout        time.Duration
+	CachePath             string // Absolute directory. An empty path and zero budget disable disk caching.
+	CacheBytes            int64
+	CacheIntakeSealsOnly  bool // Reserve the disk cache for discovered intake-seal data.
 }
 
 func (c S3ReadConfig) Validate(options ReaderOptions) error {
@@ -75,6 +76,9 @@ func (c S3ReadConfig) Validate(options ReaderOptions) error {
 	}
 	if c.CatalogPrefix != "" && !validBlockUploadsPrefix(c.CatalogPrefix) {
 		return errors.New("Prometheus S3 managed-retention-catalog-prefix must be at most 160 letters, digits, hyphens or underscores")
+	}
+	if c.RequireManagedCompact && (c.CatalogPrefix == "" || len(c.Manifests) != 0) {
+		return errors.New("managed compact readers require a catalog prefix and no unregistered static manifests")
 	}
 	if c.RefreshInterval < 0 || c.RefreshInterval > 0 && !dynamic {
 		return errors.New("Prometheus S3 refresh interval requires a discovery prefix and must be non-negative")
@@ -197,7 +201,7 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 		discovery := &s3PublicationDiscovery{source: s, prefix: cfg.BlockUploadsPrefix, timeout: s3StartupTimeout(cfg),
 			loaded: make(map[string]struct{})}
 		if cfg.CatalogPrefix != "" {
-			discovery.catalog = &s3CatalogDiscovery{prefix: cfg.CatalogPrefix, static: static}
+			discovery.catalog = &s3CatalogDiscovery{prefix: cfg.CatalogPrefix, static: static, compactManaged: cfg.RequireManagedCompact}
 		}
 		// All seal opens share the source's existing GET slots. Block
 		// uploads and periodic refresh retain their serial admission.

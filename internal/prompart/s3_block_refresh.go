@@ -218,7 +218,13 @@ func (s *s3ReadSource) openSealPublication(ctx context.Context, key string, pin 
 	return s.openFloatPublication(ctx, key, pin, owner, first, last, floatIntakeStream)
 }
 
-func (s *s3ReadSource) openFloatPublication(ctx context.Context, key string, pin v2part.Digest, owner string, first, last uint64, stream string) (_ []sealedBlock, err error) {
+func (s *s3ReadSource) openFloatPublication(ctx context.Context, key string, pin v2part.Digest, owner string, first, last uint64, stream string) ([]sealedBlock, error) {
+	return s.openFloatPublicationMode(ctx, key, pin, owner, first, last, stream, false)
+}
+
+func (s *s3ReadSource) openFloatPublicationMode(ctx context.Context, key string, pin v2part.Digest,
+	owner string, first, last uint64, stream string, recovery bool,
+) (_ []sealedBlock, err error) {
 	var incarnation v2part.PartID
 	_, _ = hex.Decode(incarnation[:], []byte(owner))
 	raw, err := s.readPinned(ctx, pin, s3ObjectKey(key, "manifest", pin), pin, maxInventoryBytes)
@@ -263,6 +269,11 @@ func (s *s3ReadSource) openFloatPublication(ctx context.Context, key string, pin
 		block := floatSealReadBlock(out, m.LabelBounds)
 		block.manifestPin, block.publicationKey = pin, key
 		blocks[i] = block
+		if recovery {
+			if err := s.verifyFloatRecoveryPart(ctx, key, d, m.Membership[m.Parts[i]], m.LateObjects[m.Parts[i]]); err != nil {
+				return err
+			}
+		}
 		if archive {
 			return blocks[i].setArchiveBlock(m.ArchiveBlocks[m.Parts[i]])
 		}

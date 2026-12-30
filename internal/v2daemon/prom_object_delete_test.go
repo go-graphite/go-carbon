@@ -63,7 +63,7 @@ func (s *journalObjectTestServer) deleteObjects(w http.ResponseWriter, r *http.R
 			s.objects[object.Key] = replacement
 			delete(s.deleteReplace, object.Key)
 		}
-		if current, exists := s.objects[object.Key]; exists && object.ETag != "" && current.etag != object.ETag {
+		if current, exists := s.objects[object.Key]; exists && !s.ignoreDeleteETags && object.ETag != "" && current.etag != object.ETag {
 			code = "PreconditionFailed"
 		}
 		if code != "" {
