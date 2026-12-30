@@ -425,7 +425,7 @@ func TestMergeDuringLookup(t *testing.T) {
 	t.Logf("%+v", d.Stats())
 }
 
-func TestImportRekey(t *testing.T) {
+func TestImport(t *testing.T) {
 	src, _ := Open(t.TempDir(), Options{BufferBytes: 8 << 10})
 	defer src.Close()
 	for i := range 1000 {
@@ -446,31 +446,6 @@ func TestImportRekey(t *testing.T) {
 	})
 	if err := dst.Import("g", 9, src.Entries("g", 9)); err == nil {
 		t.Fatal("import into a non-empty vshard succeeded")
-	}
-	// Gap repair into a live owner with its own IDs: re-key.
-	live, _ := Open(t.TempDir(), Options{BufferBytes: 8 << 10})
-	defer live.Close()
-	for i := 999; i >= 500; i-- { // other admission order, other IDs
-		live.Append("g", 9, synthName(i), uint16(i%3))
-	}
-	m, err := live.Rekey("g", 9, src.Entries("g", 9))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m[5] != NoID {
-		t.Fatalf("deleted donor ID maps to %d", m[5])
-	}
-	for i := range 1000 {
-		if i == 5 {
-			continue
-		}
-		e, ok := live.Lookup("g", 9, synthName(i))
-		if !ok || m[i] != e.ID {
-			t.Fatalf("rekey %d -> %d, live has %+v %v", i, m[i], e, ok)
-		}
-	}
-	if m[600] != uint32(999-600) {
-		t.Fatalf("existing live name re-keyed to %d, want %d", m[600], 999-600)
 	}
 }
 

@@ -255,38 +255,6 @@ func (d *Dict) Import(group string, vshard uint16, entries iter.Seq2[[]byte, Ent
 	return err
 }
 
-// Rekey maps a donor vshard's IDs to this dictionary's IDs for the same
-// names, appending names this dictionary lacks: the re-key step for copying
-// a replica's parts into a live owner of the vshard. The result is indexed
-// by donor ID; donor IDs that are deleted or unassigned map to NoID.
-func (d *Dict) Rekey(group string, vshard uint16, donor iter.Seq2[[]byte, Entry]) ([]uint32, error) {
-	var m []uint32
-	var err error
-	donor(func(name []byte, de Entry) bool {
-		if int(de.ID) >= len(m) {
-			n := len(m)
-			m = append(m, make([]uint32, int(de.ID)+1-n)...)
-			for i := n; i < len(m); i++ {
-				m[i] = NoID
-			}
-		}
-		if de.Deleted() {
-			return true
-		}
-		var e Entry
-		if e, _, err = d.Append(group, vshard, name, de.Policy); err != nil {
-			return false
-		}
-		if e.Policy != de.Policy {
-			err = fmt.Errorf("v2dict: rekey %q: policy %d here, %d in donor", name, e.Policy, de.Policy)
-			return false
-		}
-		m[de.ID] = e.ID
-		return true
-	})
-	return m, err
-}
-
 // pickMerge returns the first of the newest levels to merge: the oldest
 // level i that the levels after it together reach 1/fanout of. -1: none.
 func pickMerge(levels []*level, fanout int) int {

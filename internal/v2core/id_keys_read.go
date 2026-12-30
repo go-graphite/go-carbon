@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/go-graphite/go-carbon/internal/partsformat"
 	"github.com/go-graphite/go-carbon/internal/v2dict"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -114,27 +113,6 @@ func (c *metricIDs) key(k v2part.Key, name v2part.ID) (v2part.Key, bool, error) 
 	}
 	k.Metric, k.Local = "", c.id
 	return k, true, nil
-}
-
-// snapshotHasIDKeyedParts reports whether any published descriptor in
-// snapshot is ID-keyed. It reads only the small descriptor namespace.
-func snapshotHasIDKeyedParts(snapshot *pebble.Snapshot) (bool, error) {
-	if snapshot == nil {
-		return false, nil
-	}
-	it, err := snapshot.NewIter(&pebble.IterOptions{LowerBound: sealedPartPrefix, UpperBound: v2part.PrefixEnd(sealedPartPrefix)})
-	if err != nil {
-		return false, err
-	}
-	found := false
-	for valid := it.First(); valid && !found; valid = it.Next() {
-		d, err := v2part.ParseDescriptor(it.Value())
-		if err != nil {
-			return false, errors.Join(err, it.Close())
-		}
-		found = descriptorByID(d)
-	}
-	return found, errors.Join(it.Error(), it.Close())
 }
 
 // keyNames fills in the names of decoded ID-keyed keys for scans that walk

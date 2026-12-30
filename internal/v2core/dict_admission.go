@@ -2,44 +2,13 @@ package v2core
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/json"
 	"errors"
-	"slices"
 	"unsafe"
 
 	"github.com/go-graphite/go-carbon/internal/v2dict"
 	partsformat "github.com/go-graphite/go-carbon/internal/v2part"
 )
-
-// AdmitNames gives every identity in hs that has no dictionary ID yet its
-// ID now, with its durable policy suffix, and writes the records to the
-// dictionary log without an fsync. The producer's drain calls it before
-// core sees the points, so a name's record reaches the log before any L0
-// run carries its points and survives a kill -9 as that run does (both sit
-// in the page cache); the seal's Sync (seal plan) makes it durable against
-// power loss before a part names its ID, and the seal finds the ID already
-// present. Syncing here cost one fsync per drain. Identities may repeat. It is a no-op without a store dictionary
-// (name-keyed parts). hs is reordered.
-func (e *coreEngine) AdmitNames(hs []*ApplicationPolicy) error {
-	d := e.identities.partDict()
-	if d == nil || len(hs) == 0 {
-		return nil
-	}
-	// AppendBatch takes one shard lock per run of one shard; a sort by
-	// vshard makes each shard's new names one run, and by identity puts a
-	// name's repeats next to each other, where dictAppend skips them.
-	slices.SortFunc(hs, func(a, b *ApplicationPolicy) int {
-		if a.vshard != b.vshard {
-			return int(a.vshard) - int(b.vshard)
-		}
-		return cmp.Compare(uintptr(unsafe.Pointer(a)), uintptr(unsafe.Pointer(b)))
-	})
-	if err := e.identities.dictAppend(d, hs); err != nil {
-		return err
-	}
-	return d.Write() // the seal syncs: one fsync per seal, not per drain
-}
 
 // dictAppend appends the names of ms that have no dictionary ID yet, each
 // with its policy suffix index, and remembers their IDs. The caller syncs.
@@ -115,8 +84,8 @@ func (h *PolicyIdentity) DictID() (uint32, bool) {
 	return id - 1, id != 0
 }
 
-// NeedsDictID reports a name the next AdmitNames must resolve: the store
-// writes ID-keyed parts and the name has no dictionary ID in this process.
+// NeedsDictID reports whether the identity belongs to a dictionary store
+// and has no dictionary ID in this process.
 func (h *PolicyIdentity) NeedsDictID() bool {
 	return h.dictID.Load() == 0 && h.catalog != nil && h.catalog.partDict() != nil
 }

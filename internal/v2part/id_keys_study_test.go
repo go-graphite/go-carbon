@@ -20,8 +20,8 @@ import (
 )
 
 // TestIDKeysRealParts rewrites captured name-keyed parts as ID-keyed parts
-// through the production writer (SetSlotsEncoded/SetEncoded, the RekeyDense
-// path) and reports bytes per stored point for both. The GCP3 rewrite must
+// through the production writer (SetSlotsEncoded/SetEncoded) and reports
+// bytes per stored point for both. The GCP3 rewrite must
 // reproduce the input file byte for byte (harness check), and the GCI2 part
 // must resolve through the dictionary to the same logical stream.
 //
