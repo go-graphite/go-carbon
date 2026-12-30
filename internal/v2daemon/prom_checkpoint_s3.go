@@ -134,8 +134,10 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 			if err := outbox.publisher.VerifyCheckpointCatalog(ctx, outbox.catalog.prefix, p.id, frontier.Base.Catalog); err != nil {
 				return err
 			}
-			if err := outbox.publisher.VerifySealCommit(ctx, p.id, floor, full.manifest); err != nil {
-				return err
+			if frontier.Base.FirstLoose != floor+1 {
+				if err := outbox.publisher.VerifySealCommit(ctx, p.id, floor, full.manifest); err != nil {
+					return err
+				}
 			}
 		}
 		p.fullCheckpoint = &full
@@ -209,10 +211,6 @@ func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, req
 	if err != nil {
 		return err
 	}
-	seals, err := outbox.publisher.ListIntakeSeals(ctx, p.id)
-	if err != nil {
-		return err
-	}
 	var archivedThrough uint64
 	if floor != 0 {
 		archives, err := promCommittedFiles(p.archive.dir, "archive", true)
@@ -224,7 +222,21 @@ func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, req
 		}
 	}
 	var through uint64
-	foundCheckpoint, foundBase := frontier.Checkpoint == 0, floor == 0
+	if frontier.Base.FirstLoose != 0 {
+		through = frontier.Base.FirstLoose - 1
+		err := outbox.publisher.RestoreRetiredCatalogSeals(ctx, outbox.catalog.prefix, p.id,
+			frontier.Base, p.fullCheckpoint.manifest, archivedThrough, func(last uint64) string {
+				return filepath.Join(p.parts, promSequence("seal", last))
+			})
+		if err != nil {
+			return err
+		}
+	}
+	seals, err := outbox.publisher.ListIntakeSealTail(ctx, p.id, through)
+	if err != nil {
+		return err
+	}
+	foundCheckpoint, foundBase := frontier.Checkpoint == through, floor == through
 	for _, last := range seals {
 		if last > journal {
 			return fmt.Errorf("S3 seal %d is ahead of verified Prometheus journal %d", last, journal)

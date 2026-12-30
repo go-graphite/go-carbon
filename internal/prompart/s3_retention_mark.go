@@ -40,6 +40,7 @@ type IntakeRetentionRoots struct {
 	Digest         v2part.Digest
 	Held           map[string]struct{}
 	CatalogThrough uint64
+	SealThrough    uint64 // Verified identical query coverage at both endpoints.
 	Catalog        IntakeCatalogAnchor
 }
 
@@ -64,6 +65,8 @@ type IntakeReclaimer struct {
 	owner                              v2part.PartID
 	checkpoint, basePrefix, planPrefix string
 	publicationPrefixes                []string
+	sealCatalog                        string
+	sealDraft                          intakeDeletePlan
 	timeout                            time.Duration
 	guard                              IntakeRetentionGuard
 	stock                              intakeStock
@@ -74,10 +77,10 @@ type IntakeReclaimer struct {
 
 // EnableIntakeReclaim is wired only by the daemon's private test constructor.
 // Its object namespace must be dedicated and never versioned.
-func (l *IntakeJournalLease) EnableIntakeReclaim(ctx context.Context, publisher *S3BlockPublisher, checkpoint string, binding v2part.Digest, budget IntakeStockBudget, guard IntakeRetentionGuard) (*IntakeReclaimer, error) {
+func (l *IntakeJournalLease) EnableIntakeReclaim(ctx context.Context, publisher *S3BlockPublisher, checkpoint string, binding v2part.Digest, budget IntakeStockBudget, guard IntakeRetentionGuard, sealCatalog string) (*IntakeReclaimer, error) {
 	if l.checkpoint == nil || l.reclaim != nil || publisher == nil || publisher.reclaim != nil ||
 		!validBlockUploadsPrefix(checkpoint) || binding == (v2part.Digest{}) || guard == nil ||
-		budget.ReclamationKeys < 3 || budget.Keys <= budget.ReclamationKeys ||
+		sealCatalog != "" && !validBlockUploadsPrefix(sealCatalog) || budget.ReclamationKeys < 3 || budget.Keys <= budget.ReclamationKeys ||
 		budget.PublicationKeys == 0 || budget.Keys-budget.ReclamationKeys <= budget.PublicationKeys ||
 		budget.ReclamationBytes < retentionCursorLimit+retentionMarkLimit || budget.Bytes <= budget.ReclamationBytes ||
 		budget.PublicationBytes == 0 || budget.Bytes-budget.ReclamationBytes <= budget.PublicationBytes {
@@ -86,7 +89,7 @@ func (l *IntakeJournalLease) EnableIntakeReclaim(ctx context.Context, publisher 
 	owner := l.CheckpointFrontier().Owner
 	ownerPrefix := hex.EncodeToString(owner[:]) + "/"
 	r := &IntakeReclaimer{lease: l, binding: binding, checkpoint: checkpoint, owner: owner,
-		timeout: max(l.journal.timeout, publisher.source.timeout), guard: guard,
+		timeout: max(l.journal.timeout, publisher.source.timeout), guard: guard, sealCatalog: sealCatalog,
 		scope: newS3RetentionScope(&s3RetentionProof{owner: owner, journalBase: l.journal.base,
 			checkpoint: checkpoint, seals: publisher.prefix}),
 		basePrefix: "prom-intake-checkpoint-base-v1/" + checkpoint + "/" + ownerPrefix,
@@ -95,6 +98,9 @@ func (l *IntakeJournalLease) EnableIntakeReclaim(ctx context.Context, publisher 
 	}
 	r.publicationPrefixes = []string{r.scope.checkpointV1, r.scope.checkpointV2, r.basePrefix,
 		r.scope.seals, "prom-pub-v1/" + hex.EncodeToString([]byte(r.scope.seals))}
+	if sealCatalog != "" {
+		r.publicationPrefixes = append(r.publicationPrefixes, catalogRoot+sealCatalog+"/retirement/"+ownerPrefix)
+	}
 	if err := r.verifyBucket(ctx); err != nil {
 		return nil, err
 	}
@@ -137,6 +143,8 @@ type intakeDeletePlan struct {
 	After        IntakeCheckpointBase
 	Seal, Roots  v2part.Digest
 	OwnerRecord  v2part.Digest
+	SealSlot     string `json:",omitempty"`
+	SealManifest string `json:",omitempty"`
 	Supersedes   string
 	Observed     time.Time // S3 owner observation while capturing the proof.
 	Grace        time.Duration
@@ -146,12 +154,23 @@ type intakeDeletePlan struct {
 func (r *IntakeReclaimer) validPlan(p intakeDeletePlan) bool {
 	if p.Version != 1 || p.Scope != r.binding || p.Owner != r.owner ||
 		p.Epoch == (v2part.PartID{}) || p.Owner != p.Before.Owner ||
-		!p.After.Valid() || p.Before.Base.Through >= p.After.Through ||
-		p.Before.Checkpoint != p.After.Through || p.Before.Journal < p.Before.Checkpoint ||
-		p.Before.Digest != p.After.Link || p.Seal == (v2part.Digest{}) ||
+		!p.After.Valid() || p.Before.Journal < p.Before.Checkpoint || p.Seal == (v2part.Digest{}) ||
 		p.Roots == (v2part.Digest{}) || p.OwnerRecord == (v2part.Digest{}) || p.Observed.IsZero() ||
 		p.Grace < intakeRetentionMinimumGrace || len(p.Keys) == 0 || len(p.Keys) > retentionPlanKeys ||
 		p.Supersedes != "" && !validRetentionDigest(p.Supersedes) {
+		return false
+	}
+	if p.SealSlot != "" {
+		last := retentionOrdinal(p.SealSlot, r.scope.seals)
+		kind, ordinal := r.scope.classify(p.SealManifest)
+		if last == 0 || kind != retentionManifest || ordinal != last ||
+			!p.Before.Base.Valid() || p.After.Through != p.Before.Base.Through ||
+			p.After.Digest != p.Before.Base.Digest || p.After.Link != p.Before.Base.Link ||
+			p.After.FirstLoose != p.After.Through+1 || p.After.FirstLoose <= p.Before.Base.FirstLoose {
+			return false
+		}
+	} else if p.SealManifest != "" || p.Before.Base.Through >= p.After.Through || p.Before.Checkpoint != p.After.Through ||
+		p.Before.Digest != p.After.Link || p.After.FirstLoose != p.Before.Base.FirstLoose {
 		return false
 	}
 	priorKey := ""
@@ -167,6 +186,11 @@ func (r *IntakeReclaimer) validPlan(p intakeDeletePlan) bool {
 
 func (r *IntakeReclaimer) retiredBy(p intakeDeletePlan, ref intakeDeleteKey) bool {
 	kind, ordinal := r.scope.classify(ref.Key)
+	if p.SealSlot != "" {
+		return kind >= retentionSlot && kind <= retentionLate && ref.First >= max(1, p.Before.Base.FirstLoose) &&
+			ref.First <= ref.Last && ref.Last == ordinal && ordinal < p.After.FirstLoose &&
+			p.SealSlot == r.scope.seals+sealSequence(ordinal)
+	}
 	proof := S3RetentionPlan{Base: p.After.Through}
 	switch kind {
 	case retentionJournal:

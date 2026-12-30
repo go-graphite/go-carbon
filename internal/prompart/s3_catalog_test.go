@@ -200,7 +200,7 @@ func TestS3CatalogReplacesCoveredSeals(t *testing.T) {
 	f.store.mu.Unlock()
 	if len(legacyGets) != 0 || len(legacyLists) != 2 || len(fallbackLists) != len(legacyLists) ||
 		!slices.Contains(fallbackLists, legacyLists[0]) || !slices.Contains(fallbackLists, legacyLists[1]) ||
-		!slices.Equal(fallbackGets, []string{catalogStateKey(testCatalog), catalogRoot + testCatalog + "/current"}) {
+		!slices.Equal(fallbackGets, []string{catalogStateKey(testCatalog), catalogRoot + testCatalog + "/current", catalogStateKey(testCatalog)}) {
 		t.Fatalf("unexpected discovery without a pointer: off=%v/%v opted-in=%v/%v", legacyLists, legacyGets, fallbackLists, fallbackGets)
 	}
 

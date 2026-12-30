@@ -36,6 +36,7 @@ type catalogGeneration struct {
 	Manifest   string // SHA-256 of the existing query manifest.
 	Seal       bool   `json:",omitempty"` // Preserve the canonical seal query layout.
 	Tenants    []catalogTenant
+	Recovery   string `json:",omitempty"` // Pins the original seal recovery and retirement inventory.
 }
 
 type catalogFloor struct {
@@ -95,6 +96,11 @@ func (c queryCatalog) validate() error {
 			if !ok || g.First != last+1 || g.Last < g.First || g.Last > owner.LooseAfter ||
 				g.Precedence != g.Last || g.Revision == 0 {
 				return fmt.Errorf("%w: invalid catalog generation range", ErrS3Corrupt)
+			}
+			if g.Recovery != "" {
+				if _, ok := catalogDigest(g.Recovery); !ok {
+					return fmt.Errorf("%w: invalid seal recovery inventory pin", ErrS3Corrupt)
+				}
 			}
 			last = g.Last
 			var previousTenant string

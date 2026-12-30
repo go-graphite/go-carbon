@@ -40,25 +40,37 @@ func (r *Reader) setCatalogCoverageError(err error) {
 // Keep one durable hold per reader and exact snapshot. A swap renews the new
 // snapshot and leaves the previous hold intact through its full lease and
 // grace, including when a reader stops without releasing anything.
-func (d *s3PublicationDiscovery) pinCatalogSnapshot(ctx context.Context, current committedCatalog, mounts []catalogMount,
+func (d *s3PublicationDiscovery) pinCatalogSnapshot(ctx context.Context, current *committedCatalog, mounts []catalogMount,
 	receipt catalogStateReceipt,
 ) (*catalogReadLease, error) {
 	c := d.catalog
+	// A catalog-only endpoint with no registry has no loose slots to pin.
+	if current != nil && d.prefix == "" && receipt.etag == "" {
+		return nil, nil
+	}
 	if receipt.clock == 0 {
 		return nil, errors.New("managed catalog readers require a suspend-aware clock")
 	}
-	if receipt.etag == "" {
-		return nil, ErrS3CatalogCoverage
-	}
-	if err := d.source.verifyCatalogFloor(ctx, c.prefix, receipt.state, current.root); err != nil {
-		return nil, err
-	}
-	if err := d.source.catalogStillCurrent(ctx, c.prefix, current); err != nil {
-		return nil, err
-	}
+	seals := d.prefix
 	held := make(map[string]struct{})
 	maps.Copy(held, c.static)
-	held[catalogRoot+c.prefix+"/root/"+current.pointer.Root] = struct{}{}
+	if current == nil {
+		if receipt.state.Floor.Root != "" {
+			return nil, ErrS3CatalogCoverage
+		}
+		if err := d.source.verifyUnretiredScope(ctx, c.prefix, seals, receipt.state); err != nil {
+			return nil, err
+		}
+	} else {
+		seals = current.root.Seals
+		if err := d.source.verifyCatalogFloor(ctx, c.prefix, receipt.state, current.root); err != nil {
+			return nil, err
+		}
+		if err := d.source.catalogStillCurrent(ctx, c.prefix, *current); err != nil {
+			return nil, err
+		}
+		held[catalogRoot+c.prefix+"/root/"+current.pointer.Root] = struct{}{}
+	}
 	for _, mount := range mounts {
 		if mount.generation.Manifest == "" {
 			held[mount.key] = struct{}{} // Loose commit slot.
@@ -66,6 +78,12 @@ func (d *s3PublicationDiscovery) pinCatalogSnapshot(ctx context.Context, current
 		if err := holdCatalogPublication(held, mount.key, mount.pin, mount.blocks); err != nil {
 			return nil, err
 		}
+	}
+	if len(held) == 0 {
+		return nil, nil
+	}
+	if receipt.now.IsZero() {
+		return nil, ErrS3CatalogCoverage
 	}
 	keys := slices.Sorted(maps.Keys(held))
 	keyBytes, err := json.Marshal(keys)
@@ -79,7 +97,7 @@ func (d *s3PublicationDiscovery) pinCatalogSnapshot(ctx context.Context, current
 	name := c.readerID + "-" + hex.EncodeToString(digest[:])
 	hold := catalogHold{Kind: catalogHoldReader, Keys: keys,
 		Until: receipt.now.Add(catalogReadLeaseTTL + intakeRetentionMinimumGrace + max(d.source.timeout, intakeLeaseSafe/2))}
-	if err := d.source.installCatalogHold(ctx, c.prefix, current.root.Seals, name, hold, receipt); err != nil {
+	if err := d.source.installCatalogHold(ctx, c.prefix, seals, name, hold, receipt); err != nil {
 		return nil, err
 	}
 	return &catalogReadLease{start: receipt.start, clock: receipt.clock}, nil

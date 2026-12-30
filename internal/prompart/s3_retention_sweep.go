@@ -70,7 +70,7 @@ func (r *IntakeReclaimer) Sweep(ctx context.Context, verify func(context.Context
 		if err != nil {
 			return false, err
 		}
-		if f.Base.Through < plan.After.Through || f.Base.Through == plan.After.Through && f.Base != plan.After {
+		if !plan.committed(f.Base) {
 			return true, r.discardUncommitted(ctx, f.Base, key, planETag, plan)
 		}
 		if seal == (v2part.Digest{}) {
@@ -79,7 +79,7 @@ func (r *IntakeReclaimer) Sweep(ctx context.Context, verify func(context.Context
 				return false, errors.Join(err, errors.New("S3 retention could not verify current base and seal"))
 			}
 		}
-		if f.Base == plan.After && seal != plan.Seal {
+		if f.Base.Through == plan.After.Through && seal != plan.Seal {
 			return false, errors.New("S3 retention plan differs from the committed seal")
 		}
 		err = r.sweepPlan(ctx, f.Base, key, planETag, plan, now)
@@ -93,6 +93,19 @@ func (r *IntakeReclaimer) Sweep(ctx context.Context, verify func(context.Context
 		return true, nil
 	})
 	return errors.Join(sweepErr, err)
+}
+
+func (plan intakeDeletePlan) committed(base IntakeCheckpointBase) bool {
+	if base.Through < plan.After.Through || plan.SealSlot != "" && base.FirstLoose < plan.After.FirstLoose {
+		return false
+	}
+	if base.Through > plan.After.Through || base == plan.After {
+		return true
+	}
+	// The separate seal CAS may have changed the binding of this exact
+	// full image after a proof draft was committed.
+	return base.FirstLoose >= plan.After.FirstLoose && base.FirstLoose != 0 &&
+		base.Digest == plan.After.Digest && base.Link == plan.After.Link
 }
 
 func (r *IntakeReclaimer) discardUncommitted(ctx context.Context, base IntakeCheckpointBase, key, planETag string, plan intakeDeletePlan) error {
@@ -156,7 +169,7 @@ func (r *IntakeReclaimer) sweepPlan(ctx context.Context, base IntakeCheckpointBa
 	}
 	if mark.At.IsZero() {
 		return r.withRoots(ctx, func(guarded context.Context, roots IntakeRetentionRoots) error {
-			if roots.CatalogThrough < base.Through {
+			if !retentionPlanCovered(base, plan, roots) {
 				return ErrS3CatalogCoverage
 			}
 			return r.activateMark(guarded, base, key, etag, plan.Observed)
@@ -208,9 +221,22 @@ func (r *IntakeReclaimer) activateMark(ctx context.Context, base IntakeCheckpoin
 	})
 }
 
+func retentionPlanCovered(base IntakeCheckpointBase, plan intakeDeletePlan, roots IntakeRetentionRoots) bool {
+	return roots.CatalogThrough >= base.Through &&
+		(plan.SealSlot == "" || base.FirstLoose >= plan.After.FirstLoose &&
+			roots.Catalog.Scope == plan.After.Catalog.Scope && roots.SealThrough >= plan.After.Through)
+}
+
 func retentionPlanBlocked(base IntakeCheckpointBase, plan intakeDeletePlan, roots IntakeRetentionRoots) bool {
-	if roots.CatalogThrough < base.Through {
+	if !retentionPlanCovered(base, plan, roots) {
 		return true
+	}
+	if plan.SealSlot != "" {
+		_, slot := roots.Held[plan.SealSlot]
+		_, manifest := roots.Held[plan.SealManifest]
+		if slot || manifest {
+			return true
+		}
 	}
 	for _, ref := range plan.Keys {
 		if _, held := roots.Held[ref.Key]; held {

@@ -417,7 +417,8 @@ func (p *PrometheusStore) readFullCheckpoint(ctx context.Context, base prompart.
 	if err != nil {
 		return promFullCheckpoint{}, err
 	}
-	full.Catalog = base.Catalog // GCPSFUL1 predates the catalog binding in the owner record.
+	// GCPSFUL1 predates catalog and loose-boundary bindings in the owner record.
+	full.Catalog, full.FirstLoose = base.Catalog, base.FirstLoose
 	if full.IntakeCheckpointBase != base {
 		return promFullCheckpoint{}, fmt.Errorf("%w: full checkpoint differs from owner anchor", errPromCheckpoint)
 	}
@@ -530,7 +531,7 @@ func (p *PrometheusStore) publishFullCheckpoint(ctx context.Context, catalogThro
 	if err != nil {
 		return err
 	}
-	base := prompart.IntakeCheckpointBase{Through: frontier.Checkpoint, Link: frontier.Digest, Digest: sha256.Sum256(raw), Catalog: anchor}
+	base := prompart.IntakeCheckpointBase{Through: frontier.Checkpoint, Link: frontier.Digest, Digest: sha256.Sum256(raw), Catalog: anchor, FirstLoose: frontier.Base.FirstLoose}
 	if retirement != nil {
 		var links []prompart.IntakeRetiredLink
 		if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, _ []byte) error {

@@ -84,9 +84,16 @@ func (s *s3ReadSource) verifyCatalogAnchor(ctx context.Context, prefix string, c
 	if err != nil {
 		return err
 	}
-	i, found := prior.owner(hex.EncodeToString(owner[:]))
+	name := hex.EncodeToString(owner[:])
+	i, found := prior.owner(name)
 	if !found || prior.Owners[i].LooseAfter != anchor.Through || !c.root.follows(prior) {
 		return fmt.Errorf("%w: catalog regressed from the owner checkpoint root", ErrS3Incomplete)
+	}
+	j, _ := c.root.owner(name)
+	for n, g := range prior.Owners[i].Generations {
+		if g.Recovery != "" && c.root.Owners[j].Generations[n].Recovery != g.Recovery {
+			return fmt.Errorf("%w: catalog changed a pinned seal recovery generation", ErrS3CatalogCoverage)
+		}
 	}
 	return nil
 }

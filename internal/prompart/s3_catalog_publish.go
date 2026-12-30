@@ -99,6 +99,7 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 			return fmt.Errorf("amend catalog range [%d,%d]: previous generation changed", first, last)
 		}
 		g.Revision = entry.Generations[j].Revision + 1
+		g.Recovery = entry.Generations[j].Recovery
 		entry.Generations[j] = g
 	}
 	if err := catalog.validate(); err != nil {
@@ -233,14 +234,13 @@ func (p *S3BlockPublisher) publishCatalogSeals(ctx context.Context, prefix strin
 		return committed, nil
 	}
 	slotPrefix := sealCommitRoot + p.prefix + "/" + identity + "/"
-	const batch = 8
-	keys, err := p.source.listSealTail(ctx, slotPrefix, committed, batch)
+	keys, err := p.source.listSealTail(ctx, slotPrefix, committed, catalogSealBatch)
 	if err != nil {
 		return committed, err
 	}
-	staged := make([]stagedCatalogSeal, 0, min(len(keys), batch))
+	staged := make([]stagedCatalogSeal, 0, min(len(keys), catalogSealBatch))
 	through := committed
-	for _, key := range keys[:min(len(keys), batch)] {
+	for _, key := range keys[:min(len(keys), catalogSealBatch)] {
 		last, _ := strconv.ParseUint(strings.TrimPrefix(key, slotPrefix), 10, 64)
 		if last > target {
 			break
@@ -270,6 +270,8 @@ func (p *S3BlockPublisher) publishCatalogSeals(ctx context.Context, prefix strin
 	return entry.LooseAfter, nil
 }
 
+const catalogSealBatch = 8
+
 type stagedCatalogSeal struct {
 	generation catalogGeneration
 	raw        []byte
@@ -290,11 +292,11 @@ func (p *S3BlockPublisher) copyCatalogSeal(ctx context.Context, prefix string, o
 	if err != nil {
 		return stagedCatalogSeal{}, err
 	}
-	raw, err = catalogSealManifest(m)
+	queryRaw, err := catalogSealManifest(m)
 	if err != nil {
 		return stagedCatalogSeal{}, err
 	}
-	queryPin := sha256.Sum256(raw)
+	queryPin := sha256.Sum256(queryRaw)
 	g := catalogGeneration{First: first, Last: last, Precedence: last, Revision: 1, Manifest: hex.EncodeToString(queryPin[:]), Seal: true}
 	identity := hex.EncodeToString(owner[:])
 	shard := catalogShard(prefix, identity, g)
@@ -310,7 +312,13 @@ func (p *S3BlockPublisher) copyCatalogSeal(ctx context.Context, prefix string, o
 	if err := group.Wait(); err != nil {
 		return stagedCatalogSeal{}, err
 	}
-	return stagedCatalogSeal{generation: g, shard: shard, pin: queryPin, raw: raw}, nil
+	if p.reclaim != nil && p.reclaim.sealCatalog == prefix {
+		g.Recovery, err = p.captureCatalogSeal(ctx, prefix, identity, g, source, pin, raw, m)
+		if err != nil {
+			return stagedCatalogSeal{}, err
+		}
+	}
+	return stagedCatalogSeal{generation: g, shard: shard, pin: queryPin, raw: queryRaw}, nil
 }
 
 func catalogSealManifest(m floatSealManifest) ([]byte, error) {

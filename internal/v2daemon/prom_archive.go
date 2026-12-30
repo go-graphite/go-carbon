@@ -114,7 +114,8 @@ func (p *PrometheusStore) openRecoverySeal(ctx context.Context, file promRecover
 	if err != nil {
 		return seal, err
 	}
-	if p.blockPublication != nil && !seal.ExpiredParts().Empty() {
+	coveredByCatalog := p.fullCheckpoint != nil && file.sequence < p.fullCheckpoint.FirstLoose
+	if p.blockPublication != nil && !coveredByCatalog && !seal.ExpiredParts().Empty() {
 		if err := p.blockPublication.publisher.VerifySealCommit(ctx, p.id, file.sequence, seal.ManifestDigest()); err != nil {
 			return prompart.FloatSeal{}, errors.Join(fmt.Errorf("verify expired Prometheus seal publication: %w", err), seal.Close())
 		}

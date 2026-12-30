@@ -19,16 +19,18 @@ const (
 // IntakeCheckpointBase binds the complete snapshot and the logical link
 // digest carried by the first incremental checkpoint after Through.
 type IntakeCheckpointBase struct {
-	Through uint64
-	Link    v2part.Digest
-	Digest  v2part.Digest
-	Catalog IntakeCatalogAnchor
+	Through    uint64
+	Link       v2part.Digest
+	Digest     v2part.Digest
+	Catalog    IntakeCatalogAnchor
+	FirstLoose uint64 `json:",omitempty"` // Zero retains the legacy seal dependency.
 }
 
 func (b IntakeCheckpointBase) Valid() bool {
 	return b.Through != 0 && b.Through != ^uint64(0) &&
 		b.Link != (v2part.Digest{}) && b.Digest != (v2part.Digest{}) &&
-		(b.Catalog == (IntakeCatalogAnchor{}) || b.Catalog.valid(b.Through))
+		(b.Catalog == (IntakeCatalogAnchor{}) || b.Catalog.valid(b.Through)) &&
+		(b.FirstLoose == 0 || b.FirstLoose > 1 && b.FirstLoose-1 <= b.Through && b.Catalog.valid(b.Through))
 }
 
 func intakeBaseKey(prefix string, owner v2part.PartID, b IntakeCheckpointBase) string {

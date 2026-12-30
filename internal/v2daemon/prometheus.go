@@ -314,8 +314,16 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 				return nil, err
 			}
 		}
+		var sealCatalog string
+		if cfg.reclaim.seals {
+			if outbox.catalog == nil {
+				return nil, errors.New("Prometheus seal retirement requires a managed catalog")
+			}
+			outbox.catalog.retireSeals = true
+			sealCatalog = outbox.catalog.prefix
+		}
 		p.reclaim, err = p.journalLease.EnableIntakeReclaim(ctx, outbox.publisher,
-			p.checkpointPrefix, p.checkpointScope, cfg.reclaim.budget, guard)
+			p.checkpointPrefix, p.checkpointScope, cfg.reclaim.budget, guard, sealCatalog)
 		if err != nil {
 			return nil, err
 		}
