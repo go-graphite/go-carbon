@@ -39,6 +39,34 @@ func (s FloatSeal) ArchiveEligible(cutoff int64) bool {
 // caller owns their lifetime through publication. Each output is confined to
 // a TSDB block range.
 func PublishFloatArchive(ctx context.Context, dir string, id v2part.PartID, first, last uint64, seals []FloatSeal, indexed bool, onStage func(string)) (FloatSeal, bool, error) {
+	return PublishFloatArchiveInputs(ctx, dir, id, first, last, floatArchiveInputs(seals), indexed, onStage)
+}
+
+// PublishVerifiedFloatArchive records an exact encoded-row readback and the
+// input seal boundaries in the committed local archive manifest.
+func PublishVerifiedFloatArchive(ctx context.Context, dir string, id v2part.PartID, first, last uint64, seals []FloatSeal, sealEnds []uint64, indexed bool, onStage func(string)) (FloatSeal, bool, error) {
+	verified := &verifiedFloatArchive{Version: 1, SealEnds: sealEnds}
+	if len(seals) != len(sealEnds) || !verified.valid(first, last) {
+		return FloatSeal{}, false, errors.New("invalid Prometheus archive inputs")
+	}
+	next := first
+	for i, seal := range seals {
+		if !seal.ExpiredParts().Empty() {
+			return FloatSeal{}, false, errors.New("cannot verify a Prometheus archive with expired input parts")
+		}
+		end := sealEnds[i]
+		want := v2part.Provenance{Incarnation: id, Stream: floatIntakeStream, MinOrder: next, MaxOrder: end, Seq: end}
+		for _, block := range seal.blocks {
+			if block.parts[0].desc.Source != want {
+				return FloatSeal{}, false, errors.New("cannot verify a Prometheus archive with discontinuous input seals")
+			}
+		}
+		next = end + 1
+	}
+	return publishFloatArchive(ctx, dir, id, first, last, floatArchiveInputs(seals), indexed, floatArchivePartBytes, onStage, verified)
+}
+
+func floatArchiveInputs(seals []FloatSeal) []FloatArchiveInput {
 	inputs := make([]FloatArchiveInput, len(seals))
 	for i, seal := range seals {
 		for _, block := range seal.blocks {
@@ -54,16 +82,16 @@ func PublishFloatArchive(ctx context.Context, dir string, id v2part.PartID, firs
 			}
 		}
 	}
-	return PublishFloatArchiveInputs(ctx, dir, id, first, last, inputs, indexed, onStage)
+	return inputs
 }
 
 // PublishFloatArchiveInputs compacts generations opened for merging without
 // populating their query indexes.
 func PublishFloatArchiveInputs(ctx context.Context, dir string, id v2part.PartID, first, last uint64, inputs []FloatArchiveInput, indexed bool, onStage func(string)) (FloatSeal, bool, error) {
-	return publishFloatArchive(ctx, dir, id, first, last, inputs, indexed, floatArchivePartBytes, onStage)
+	return publishFloatArchive(ctx, dir, id, first, last, inputs, indexed, floatArchivePartBytes, onStage, nil)
 }
 
-func publishFloatArchive(ctx context.Context, dir string, id v2part.PartID, first, last uint64, inputs []FloatArchiveInput, indexed bool, partBytes uint64, onStage func(string)) (FloatSeal, bool, error) {
+func publishFloatArchive(ctx context.Context, dir string, id v2part.PartID, first, last uint64, inputs []FloatArchiveInput, indexed bool, partBytes uint64, onStage func(string), verified *verifiedFloatArchive) (FloatSeal, bool, error) {
 	return publishFloatGeneration(ctx, dir, id, first, last, floatArchiveStream, func(root *os.Root, m *floatSealManifest, result *FloatSeal) error {
 		tenants := make(map[string][]archiveInputPart)
 		for _, seal := range inputs {
@@ -83,13 +111,14 @@ func publishFloatArchive(ctx context.Context, dir string, id v2part.PartID, firs
 					return errors.New("Prometheus archive timestamp outside whole-block range")
 				}
 				for _, late := range [...]bool{false, true} {
-					if err := mergeArchiveBlock(ctx, root, m, result, tenant, start, parts, indexed, late, partBytes); err != nil {
+					if err := mergeArchiveBlock(ctx, root, m, result, tenant, start, parts, indexed, late, partBytes, verified != nil); err != nil {
 						return fmt.Errorf("merge Prometheus archive block %d: %w", start, err)
 					}
 				}
 				start += ownerChunkRange
 			}
 		}
+		m.VerifiedArchive = verified
 		return nil
 	}, onStage)
 }
@@ -105,7 +134,7 @@ func nextArchiveBlock(parts []archiveInputPart, from int64) (int64, bool) {
 	return start, start != math.MaxInt64
 }
 
-func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest, result *FloatSeal, tenant string, start int64, parts []archiveInputPart, indexed, late bool, partBytes uint64) (err error) {
+func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest, result *FloatSeal, tenant string, start int64, parts []archiveInputPart, indexed, late bool, partBytes uint64, verify bool) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -143,6 +172,7 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 	var equal []*archiveRowCursor
 	var rows []storage.Series
 	var wireLabels []prom.Label
+	var readback archiveRowVerification
 	// Fill the next row before the writer starts a part. Runs whose chunk
 	// bounds straddle the block may contain no samples inside it.
 	next := func() error {
@@ -238,6 +268,11 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 				}
 				if n != 0 && estimate() > budget {
 					return n, errPartFull
+				}
+				if verify {
+					if err := readback.check(ctx, b, key, src, points); err != nil {
+						return n, err
+					}
 				}
 				if err := b.writeSourceRow(src, points); err != nil {
 					return n, err

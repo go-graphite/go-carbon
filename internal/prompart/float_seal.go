@@ -26,10 +26,11 @@ const floatIntakeStream = "prometheus-rw1"
 const floatManifest = "seal.json"
 
 type floatSealManifest struct {
-	Source        v2part.Provenance
-	Parts         []string
-	LabelBounds   map[string]sourceBounds    `json:",omitempty"`
-	ArchiveBlocks map[string]archiveBlockRef `json:",omitempty"`
+	Source          v2part.Provenance
+	Parts           []string
+	LabelBounds     map[string]sourceBounds    `json:",omitempty"`
+	ArchiveBlocks   map[string]archiveBlockRef `json:",omitempty"`
+	VerifiedArchive *verifiedFloatArchive      `json:",omitempty"`
 	// Late is the legacy inline metadata keyed by tenant.
 	Late        map[string]map[int][]int64 `json:",omitempty"`
 	Membership  map[string]blob            `json:",omitempty"`
@@ -458,25 +459,29 @@ func readFloatSealManifest(root *os.Root, id v2part.PartID, first, last uint64, 
 // LocalFloatGenerationFirst reads the explicit sequence start when a
 // recovered catalog has policy-authorized holes between local generations.
 func LocalFloatGenerationFirst(dir string, id v2part.PartID, last uint64, archive bool) (uint64, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return 0, err
-	}
-	defer root.Close()
-	raw, err := readInventoryFile(root, floatManifest, maxInventoryBytes)
-	if err != nil {
-		return 0, err
-	}
-	var m struct{ Source v2part.Provenance }
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return 0, err
-	}
 	stream := floatIntakeStream
 	if archive {
 		stream = floatArchiveStream
 	}
-	_, err = parseFloatSealManifest(raw, id, m.Source.MinOrder, last, stream)
+	m, err := localFloatGenerationManifest(dir, id, last, stream)
 	return m.Source.MinOrder, err
+}
+
+func localFloatGenerationManifest(dir string, id v2part.PartID, last uint64, stream string) (floatSealManifest, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return floatSealManifest{}, err
+	}
+	defer root.Close()
+	raw, err := readInventoryFile(root, floatManifest, maxInventoryBytes)
+	if err != nil {
+		return floatSealManifest{}, err
+	}
+	var m struct{ Source v2part.Provenance }
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return floatSealManifest{}, err
+	}
+	return parseFloatSealManifest(raw, id, m.Source.MinOrder, last, stream)
 }
 
 func parseFloatSealManifest(raw []byte, id v2part.PartID, first, last uint64, stream string) (floatSealManifest, error) {
@@ -521,6 +526,9 @@ func parseFloatSealManifest(raw []byte, id v2part.PartID, first, last uint64, st
 				return floatSealManifest{}, errors.New("archive block metadata without a part")
 			}
 		}
+	}
+	if m.VerifiedArchive != nil && (stream != floatArchiveStream || !m.VerifiedArchive.valid(first, last)) {
+		return floatSealManifest{}, errors.New("invalid Prometheus archive verification")
 	}
 	for name, ref := range m.Membership {
 		if _, ok := seen[name]; !ok || stream != floatIntakeStream {

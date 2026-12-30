@@ -1602,3 +1602,12 @@ encoding-duration = "seconds"
 # removed. Reader leases, recovery roots, rollback and pending-copy holds
 # delay deletion, which also waits for server-timed grace. Configure all
 # readers and replacement owners for managed catalogs before enabling reclaim.
+#
+# compact-catalog-prefix = "owner-a-archives"  # Optional in off or observe mode.
+# Requires archive-interval, intake-checkpoint-prefix, and S3 block upload.
+# Use a separate catalog prefix. Publication covers verified local archives
+# from owner genesis. Existing unpublished archives need a verified backfill.
+# Archive files and their inputs stay pinned until publication is confirmed.
+# Mount this prefix with managed-retention-catalog-prefix on read-only nodes.
+# Compact catalog publication cannot be used with writer-seal-cache-bytes or
+# managed reclamation.

@@ -105,11 +105,20 @@ func (p *PrometheusStore) startBlockPublication(manualCatalog bool) {
 		catalogDone = make(chan struct{})
 		go p.runCatalogPublication(ctx, catalogDone)
 	}
+	var compactDone chan struct{}
+	if p.archive.compact != nil {
+		p.noteCompactArchive(p.archive.through)
+		compactDone = make(chan struct{})
+		go p.runCompactCatalog(ctx, compactDone)
+	}
 	outbox.stop = func() {
 		cancel()
 		<-done
 		if catalogDone != nil {
 			<-catalogDone
+		}
+		if compactDone != nil {
+			<-compactDone
 		}
 	}
 	go func() {

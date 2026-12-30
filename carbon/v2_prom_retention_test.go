@@ -52,11 +52,20 @@ path-style = true
 `
 	const checkpoint = "intake-checkpoint-prefix = 'test-checkpoints'\n"
 	const section = "\n[v2.prometheus.remote-retention]\nmode = "
+	const archive = "archive-interval = '10m'\n"
+	const compact = "compact-catalog-prefix = 'archive'\n"
 	for _, tc := range []struct {
 		name, body, wantError string
 		mode                  prompart.S3RetentionMode
 	}{
 		{"default", common + stores, "", prompart.S3RetentionOff},
+		{"compact while off", common + checkpoint + archive + stores + section + "'off'\n" + compact, "", prompart.S3RetentionOff},
+		{"compact and per-seal observe", common + checkpoint + archive + stores + section + "'observe'\ncatalog-prefix = 'seals'\n" + compact, "", prompart.S3RetentionObserve},
+		{"compact needs archive", common + checkpoint + stores + section + "'off'\n" + compact, "requires local archiving", ""},
+		{"compact needs checkpoint", common + archive + stores + section + "'off'\n" + compact, "requires local archiving and S3 intake checkpoints", ""},
+		{"compact needs its own prefix", common + checkpoint + archive + stores + section + "'observe'\ncatalog-prefix = 'archive'\n" + compact, "must differ from catalog-prefix", ""},
+		{"compact rejects reclaim", common + checkpoint + archive + stores + section + "'reclaim'\ncatalog-prefix = 'seals'\n" + compact, "incompatible with the writer seal cache and managed reclamation", ""},
+		{"compact rejects writer cache", common + checkpoint + archive + "writer-seal-cache-bytes = 1\n" + stores + section + "'off'\n" + compact, "incompatible with the writer seal cache", ""},
 		{"off", common + stores + section + "'off'\n", "", prompart.S3RetentionOff},
 		{"observe", common + checkpoint + stores + section + "'observe'\n", "", prompart.S3RetentionObserve},
 		{"publish catalog", common + checkpoint + stores + section + "'observe'\ncatalog-prefix = 'compact'\n", "", prompart.S3RetentionObserve},

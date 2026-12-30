@@ -234,7 +234,7 @@ func (s *s3ReadSource) openFloatPublication(ctx context.Context, key string, pin
 		return nil, fmt.Errorf("%w: noncanonical seal manifest for %q", ErrS3Corrupt, key)
 	}
 	archive := stream == floatArchiveStream
-	if archive && (len(m.ArchiveBlocks) != len(m.Parts) || len(m.Late) != 0) {
+	if archive && (len(m.ArchiveBlocks) != len(m.Parts) || len(m.Late) != 0 || m.VerifiedArchive != nil) {
 		return nil, fmt.Errorf("%w: invalid archive metadata for %q", ErrS3Corrupt, key)
 	}
 	blocks := make([]sealedBlock, len(m.Parts))

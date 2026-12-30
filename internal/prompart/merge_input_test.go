@@ -108,12 +108,12 @@ func TestFloatArchiveStreamBytes(t *testing.T) {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			ctx := t.Context()
 			eagerDir, streamDir := filepath.Join(root, fmt.Sprintf("eager-%d", size)), filepath.Join(root, fmt.Sprintf("stream-%d", size))
-			eager, committed, err := publishFloatArchive(ctx, eagerDir, archiveMergeTestID, 1, 3, resident, false, size, nil)
+			eager, committed, err := publishFloatArchive(ctx, eagerDir, archiveMergeTestID, 1, 3, resident, false, size, nil, nil)
 			if err != nil || !committed {
 				t.Fatalf("eager committed=%v: %v", committed, err)
 			}
 			defer eager.Close()
-			stream, committed, err := publishFloatArchive(ctx, streamDir, archiveMergeTestID, 1, 3, streamed, false, size, nil)
+			stream, committed, err := publishFloatArchive(ctx, streamDir, archiveMergeTestID, 1, 3, streamed, false, size, nil, nil)
 			if err != nil || !committed {
 				t.Fatalf("streamed committed=%v: %v", committed, err)
 			}

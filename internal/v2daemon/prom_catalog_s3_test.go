@@ -60,9 +60,9 @@ func TestPrometheusCatalogPublicationOptIn(t *testing.T) {
 	}
 }
 
-func useCatalogJournalTestServer(t *testing.T, objects *journalObjectTestServer, cfg *PrometheusConfig) {
+func useCatalogJournalTestServer(t *testing.T, objects *journalObjectTestServer, cfg *PrometheusConfig, wrap ...func(http.Handler) http.Handler) {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(r.URL.Path, "/archive/")
 		if source := r.Header.Get("X-Amz-Copy-Source"); source != "" {
 			name, err := url.PathUnescape(source)
@@ -98,7 +98,11 @@ func useCatalogJournalTestServer(t *testing.T, objects *journalObjectTestServer,
 			return
 		}
 		objects.ServeHTTP(w, r)
-	}))
+	})
+	for _, with := range wrap {
+		handler = with(handler)
+	}
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	cfg.BlockS3.Read.Client.Endpoint, cfg.JournalS3.Client.Endpoint = server.URL, server.URL
 }

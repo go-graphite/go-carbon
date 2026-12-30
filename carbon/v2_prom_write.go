@@ -37,9 +37,10 @@ type promWriteConfig struct {
 }
 
 type promRemoteRetentionConfig struct {
-	Mode          prompart.S3RetentionMode `toml:"mode,omitempty"`
-	CatalogPrefix string                   `toml:"catalog-prefix,omitempty"`
-	Window        *Duration                `toml:"retention-window,omitempty"`
+	Mode                 prompart.S3RetentionMode `toml:"mode,omitempty"`
+	CatalogPrefix        string                   `toml:"catalog-prefix,omitempty"`
+	CompactCatalogPrefix string                   `toml:"compact-catalog-prefix,omitempty"`
+	Window               *Duration                `toml:"retention-window,omitempty"`
 }
 
 func (c *promRemoteRetentionConfig) mode() prompart.S3RetentionMode {
@@ -140,6 +141,9 @@ func validateV2PromWritable(cfg *Config) error {
 			return err
 		}
 	}
+	if err := v.promPublicationConfig().ValidateCompactCatalog(); err != nil {
+		return err
+	}
 	if p.WriterSealCacheBytes < 0 || p.WriterSealCacheBytes > 0 && (p.IntakeCheckpointPrefix == "" || p.ArchiveInterval != nil || p.RemoteRetention.mode().Enabled()) {
 		return errors.New("v2.prometheus.writer-seal-cache-bytes requires S3 intake checkpoints without local archiving or remote retention")
 	}
@@ -177,6 +181,34 @@ func validateV2PromWritable(cfg *Config) error {
 	return validatePromOnly(cfg, "writable Prometheus")
 }
 
+func (v *v2Config) promPublicationConfig() v2daemon.PrometheusConfig {
+	options := v.Prometheus
+	cfg := v2daemon.PrometheusConfig{
+		WriterSealCacheBytes:   options.WriterSealCacheBytes,
+		RemoteRetention:        options.RemoteRetention.mode(),
+		RemoteRetentionWindow:  options.RemoteRetention.window(),
+		IntakeCheckpointPrefix: options.IntakeCheckpointPrefix,
+		JournalS3:              v.PromJournalS3.journalConfig(),
+	}
+	if options.RemoteRetention != nil {
+		cfg.CompactCatalogPrefix = options.RemoteRetention.CompactCatalogPrefix
+	}
+	if v.PromBlockUpload {
+		upload := v.PromPartsS3.uploadConfig()
+		if options.RemoteRetention != nil {
+			upload.CatalogPrefix = options.RemoteRetention.CatalogPrefix
+		}
+		cfg.BlockS3 = &upload
+	}
+	if options.ArchiveInterval != nil {
+		cfg.Archive = &v2daemon.PrometheusArchivePolicy{Interval: options.ArchiveInterval.Value(), MinAge: 2 * time.Hour}
+		if options.ArchiveMinAge != nil {
+			cfg.Archive.MinAge = options.ArchiveMinAge.Value()
+		}
+	}
+	return cfg
+}
+
 func (app *App) startV2PromWritable() error {
 	v := app.Config.V2
 	options := v.Prometheus
@@ -188,7 +220,8 @@ func (app *App) startV2PromWritable() error {
 			return fmt.Errorf("v2.prom-query: %w", err)
 		}
 	}
-	cfg := v2daemon.PrometheusConfig{Path: v.Path, SealMaxRows: v.SealMaxRows, Reader: v.promReaderOptions()}
+	cfg := v.promPublicationConfig()
+	cfg.Path, cfg.SealMaxRows, cfg.Reader = v.Path, v.SealMaxRows, v.promReaderOptions()
 	if v.SealInterval != nil {
 		cfg.SealInterval = v.SealInterval.Value()
 	}
@@ -205,27 +238,11 @@ func (app *App) startV2PromWritable() error {
 	}
 	cfg.MaxExemplars = options.MaxExemplars
 	cfg.RetireJournal = options.RetireJournal
-	cfg.WriterSealCacheBytes = options.WriterSealCacheBytes
-	cfg.RemoteRetention = options.RemoteRetention.mode()
-	cfg.RemoteRetentionWindow = options.RemoteRetention.window()
 	cfg.RulerGenerations = options.RulerGenerations != nil
-	cfg.IntakeCheckpointPrefix = options.IntakeCheckpointPrefix
 	cfg.IntakeCheckpointIncrementalWrites = options.IntakeCheckpointWriteVersion != nil && *options.IntakeCheckpointWriteVersion == 2
-	cfg.JournalS3 = v.PromJournalS3.journalConfig()
-	if v.PromBlockUpload {
-		upload := v.PromPartsS3.uploadConfig()
-		if options.RemoteRetention != nil {
-			upload.CatalogPrefix = options.RemoteRetention.CatalogPrefix
-		}
-		if err := setPromPartsS3Credentials(&upload.Read); err != nil {
+	if cfg.BlockS3 != nil {
+		if err := setPromPartsS3Credentials(&cfg.BlockS3.Read); err != nil {
 			return err
-		}
-		cfg.BlockS3 = &upload
-	}
-	if options.ArchiveInterval != nil {
-		cfg.Archive = &v2daemon.PrometheusArchivePolicy{Interval: options.ArchiveInterval.Value(), MinAge: 2 * time.Hour}
-		if options.ArchiveMinAge != nil {
-			cfg.Archive.MinAge = options.ArchiveMinAge.Value()
 		}
 	}
 	if v.PromHistory != nil {
@@ -244,6 +261,13 @@ func (app *App) startV2PromWritable() error {
 				app.promWriteMetrics.Unregister(app.PromRegisterer)
 				app.promWriteMetrics = nil
 				return fmt.Errorf("register Prometheus remote retention metrics: %w", err)
+			}
+		}
+		if cfg.CompactCatalogPrefix != "" {
+			if err := app.promWriteMetrics.EnableCompactCatalog(app.PromRegisterer); err != nil {
+				app.promWriteMetrics.Unregister(app.PromRegisterer)
+				app.promWriteMetrics = nil
+				return fmt.Errorf("register Prometheus compact catalog metrics: %w", err)
 			}
 		}
 		cfg.Metrics = app.promWriteMetrics

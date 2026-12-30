@@ -51,8 +51,9 @@ type catalogOwner struct {
 }
 
 type queryCatalog struct {
-	Seals  string // The legacy seal publication prefix this root covers.
-	Owners []catalogOwner
+	Seals       string // The legacy seal publication prefix this root covers.
+	Owners      []catalogOwner
+	CompactOnly bool `json:",omitempty"`
 }
 
 type catalogPointer struct {
@@ -87,7 +88,8 @@ func (c queryCatalog) validate() error {
 	var previousOwner string
 	for _, owner := range c.Owners {
 		if owner.Owner <= previousOwner || !validPublicationKey(owner.Owner, sealSequence(1), true) ||
-			owner.LooseAfter == 0 || owner.LooseAfter == math.MaxUint64 || owner.RetainedBeforeMS < 0 {
+			owner.LooseAfter == 0 || owner.LooseAfter == math.MaxUint64 || owner.RetainedBeforeMS < 0 ||
+			c.CompactOnly && owner.RetainedBeforeMS != 0 {
 			return fmt.Errorf("%w: invalid catalog owner or boundary", ErrS3Corrupt)
 		}
 		previousOwner = owner.Owner
@@ -96,7 +98,8 @@ func (c queryCatalog) validate() error {
 			_, ok := catalogDigest(g.Manifest)
 			if !ok || g.First <= last || owner.RetainedBeforeMS == 0 && g.First != last+1 ||
 				g.Last < g.First || g.Last > owner.LooseAfter ||
-				g.Precedence != g.Last || g.Revision == 0 {
+				g.Precedence != g.Last || g.Revision == 0 ||
+				c.CompactOnly && (g.Seal || g.Recovery != "" || g.Revision != 1) {
 				return fmt.Errorf("%w: invalid catalog generation range", ErrS3Corrupt)
 			}
 			if g.Recovery != "" {
@@ -138,7 +141,7 @@ func (c queryCatalog) floors() []catalogFloor {
 // generations. A gap in already committed coverage cannot be republished.
 // A reader that has seen a root refuses rollback, including a reused revision.
 func (c queryCatalog) follows(previous queryCatalog) bool {
-	if previous.Seals != "" && c.Seals != previous.Seals {
+	if previous.Seals != "" && (c.Seals != previous.Seals || c.CompactOnly != previous.CompactOnly) {
 		return false
 	}
 	for _, old := range previous.Owners {

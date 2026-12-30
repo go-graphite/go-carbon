@@ -375,7 +375,7 @@ func TestS3CatalogAmendmentIsAtomic(t *testing.T) {
 		return false
 	})
 	amend := func() error {
-		return f.writer.publishCatalogGeneration(t.Context(), testCatalog, dir, owner, 1, 1, previous, true, nil)
+		return f.writer.publishCatalogGeneration(t.Context(), testCatalog, dir, owner, 1, 1, previous, true, false, nil)
 	}
 	if err := amend(); err == nil {
 		t.Fatal("published incomplete amendment")
@@ -487,7 +487,7 @@ func TestS3CatalogOpensMergedGeneration(t *testing.T) {
 	if err := view.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.writer.publishCatalogGeneration(t.Context(), testCatalog, dir, owner, 1, 5, v2part.Digest{}, false, nil); err != nil {
+	if err := f.writer.publishCatalogGeneration(t.Context(), testCatalog, dir, owner, 1, 5, v2part.Digest{}, false, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	root, _, _ := f.current(t)

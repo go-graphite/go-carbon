@@ -43,8 +43,8 @@ func (s *s3ReadSource) committedCatalog(ctx context.Context, prefix, seals strin
 	if err != nil {
 		return committedCatalog{}, err
 	}
-	if root.Seals != seals {
-		return committedCatalog{}, fmt.Errorf("%w: catalog has a different seal scope", ErrS3Corrupt)
+	if root.Seals != seals || root.CompactOnly {
+		return committedCatalog{}, fmt.Errorf("%w: catalog has a different seal scope or is compact-only", ErrS3Corrupt)
 	}
 	return committedCatalog{pointer: pointer, root: root, etag: etag}, nil
 }

@@ -43,6 +43,7 @@ type PrometheusConfig struct {
 	RetireJournal         bool
 	RemoteRetention       prompart.S3RetentionMode
 	RemoteRetentionWindow time.Duration
+	CompactCatalogPrefix  string
 	Cutover               map[string]int64 // Lower inclusive write bound for mounted tenants.
 	Limits                *prom.WriteLimitPolicy
 	ActivityTimeout       time.Duration
@@ -173,6 +174,9 @@ type PrometheusStore struct {
 func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *PrometheusStore, err error) {
 	if !filepath.IsAbs(cfg.Path) || cfg.OutOfOrderWindow < 0 || cfg.SealInterval < 0 || cfg.SealMaxRows < 0 || cfg.MaxExemplars < 0 || cfg.ActivityTimeout < 0 {
 		return nil, errors.New("invalid writable Prometheus owner configuration")
+	}
+	if err := cfg.ValidateCompactCatalog(); err != nil {
+		return nil, err
 	}
 	if cfg.WriterSealCacheBytes < 0 || cfg.WriterSealCacheBytes > 0 && (cfg.IntakeCheckpointPrefix == "" || cfg.Archive != nil || cfg.RemoteRetention != "" && cfg.RemoteRetention != prompart.S3RetentionOff || cfg.reclaim != nil) {
 		return nil, errors.New("Prometheus writer seal cache requires S3 intake checkpoints without local archiving or remote retention")
@@ -323,6 +327,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		return nil, err
 	}
 	if err := p.openBlockPublication(cfg); err != nil {
+		return nil, err
+	}
+	if err := p.openCompactCatalog(ctx, cfg.CompactCatalogPrefix); err != nil {
 		return nil, err
 	}
 	if cfg.RemoteRetention == prompart.S3RetentionReclaim && cfg.RemoteRetentionWindow > 0 {
