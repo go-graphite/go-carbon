@@ -47,45 +47,23 @@ func (s *s3ReadSource) checkUnmanagedSealPublication(ctx context.Context, prefix
 func (p *S3BlockPublisher) captureCatalogSeal(ctx context.Context, prefix, owner string, g catalogGeneration,
 	source string, pin v2part.Digest, raw []byte, m floatSealManifest,
 ) (string, error) {
-	want := map[string]uint64{source: sha256.Size, s3ObjectKey(source, "manifest", pin): uint64(len(raw))}
 	shard := catalogShard(prefix, owner, g)
-	for _, name := range m.Parts {
-		part, _ := catalogDigest(name)
-		key := s3ObjectKey(source, "descriptor", part)
-		descriptor, err := p.source.readPinned(ctx, pin, key, part, maxDescriptorBytes)
-		if err != nil {
-			return "", err
+	want, err := p.source.catalogSealObjects(ctx, source, pin, raw, m, func(kind string, ref blob) error {
+		key := s3ObjectKey(source, kind, ref.SHA256)
+		copyKey := s3ObjectKey(shard, kind, ref.SHA256)
+		if err := p.copyCatalogObject(ctx, key, copyKey); err != nil {
+			return err
 		}
-		d, err := parsePartDescriptor(descriptor)
-		if err != nil || d.Source != m.Source {
-			return "", errors.Join(ErrS3Corrupt, err)
-		}
-		want[key] = uint64(len(descriptor))
-		want[s3ObjectKey(source, "data", d.Files[0].SHA256)] = d.Files[0].Bytes
-		want[s3ObjectKey(source, "index", d.Files[1].SHA256)] = d.Files[1].Bytes
-		for _, sidecar := range []struct {
-			kind string
-			ref  blob
-		}{{"membership", m.Membership[name]}, {"late", m.LateObjects[name]}} {
-			if sidecar.ref == (blob{}) {
-				continue
-			}
-			key := s3ObjectKey(source, sidecar.kind, sidecar.ref.SHA256)
-			want[key] = sidecar.ref.Bytes
-			copyKey := s3ObjectKey(shard, sidecar.kind, sidecar.ref.SHA256)
-			if err := p.copyCatalogObject(ctx, key, copyKey); err != nil {
-				return "", err
-			}
-			if err := p.source.verifyCatalogSidecar(ctx, copyKey, sidecar.ref); err != nil {
-				return "", err
-			}
-		}
+		return p.source.verifyCatalogSidecar(ctx, copyKey, ref)
+	})
+	if err != nil {
+		return "", err
 	}
 	inventory := catalogSealInventory{Canonical: hex.EncodeToString(pin[:]), Query: g.Manifest,
 		Keys: make([]intakeDeleteKey, 0, len(want))}
-	for key, bytes := range want {
+	for key, object := range want {
 		if err := p.reclaim.addRetiredKey(ctx, key, func(ref intakeDeleteKey) error {
-			if ref.Bytes != bytes {
+			if ref.Bytes != object.Bytes {
 				return fmt.Errorf("%w: seal object length changed for %q", ErrS3Corrupt, key)
 			}
 			ref.First, ref.Last = g.First, g.Last
@@ -110,6 +88,47 @@ func (p *S3BlockPublisher) captureCatalogSeal(ctx context.Context, prefix, owner
 	name := hex.EncodeToString(digest[:])
 	key := catalogSealInventoryKey(prefix, owner, name)
 	return name, p.put(ctx, key, bytes.NewReader(body), int64(len(body)), digest)
+}
+
+// catalogSealObjects derives the canonical publication closure. Every key
+// is scoped to the seal slot and constructed from authenticated metadata.
+func (s *s3ReadSource) catalogSealObjects(ctx context.Context, slot string, pin v2part.Digest, raw []byte, m floatSealManifest,
+	sidecar func(string, blob) error,
+) (map[string]blob, error) {
+	want := map[string]blob{
+		slot:                               {Bytes: sha256.Size, SHA256: sha256.Sum256(pin[:])},
+		s3ObjectKey(slot, "manifest", pin): {Bytes: uint64(len(raw)), SHA256: pin},
+	}
+	for _, name := range m.Parts {
+		part, _ := catalogDigest(name)
+		key := s3ObjectKey(slot, "descriptor", part)
+		descriptor, err := s.readPinned(ctx, pin, key, part, maxDescriptorBytes)
+		if err != nil {
+			return nil, err
+		}
+		d, err := parsePartDescriptor(descriptor)
+		if err != nil || d.Source != m.Source {
+			return nil, errors.Join(ErrS3Corrupt, err)
+		}
+		want[key] = blob{Bytes: uint64(len(descriptor)), SHA256: part}
+		want[s3ObjectKey(slot, "data", d.Files[0].SHA256)] = d.Files[0]
+		want[s3ObjectKey(slot, "index", d.Files[1].SHA256)] = d.Files[1]
+		for _, ref := range []struct {
+			kind string
+			blob blob
+		}{{"membership", m.Membership[name]}, {"late", m.LateObjects[name]}} {
+			if ref.blob == (blob{}) {
+				continue
+			}
+			want[s3ObjectKey(slot, ref.kind, ref.blob.SHA256)] = ref.blob
+			if sidecar != nil {
+				if err := sidecar(ref.kind, ref.blob); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return want, nil
 }
 
 func (s *s3ReadSource) verifyCatalogSidecar(ctx context.Context, key string, ref blob) error {
