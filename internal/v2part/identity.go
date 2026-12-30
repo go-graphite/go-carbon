@@ -129,16 +129,7 @@ type keyDecoder struct {
 
 func (d *keyDecoder) decode(encoded []byte) (Key, error) {
 	if t := d.tail; t > 0 && len(d.prefix) == len(encoded)-t && bytes.Equal(d.prefix, encoded[:len(encoded)-t]) {
-		k := d.key
-		tail := encoded[len(encoded)-t:]
-		if k.ByID {
-			partsformat.DecodeIDTail(&k, tail)
-			return k, nil
-		}
-		k.Archive = binary.BigEndian.Uint32(tail)
-		k.BlockStart = int64(binary.BigEndian.Uint64(tail[4:]) ^ (1 << 63))
-		k.Ordinal = binary.BigEndian.Uint32(tail[12:])
-		return k, nil
+		return decodeKeyTail(d.key, encoded[len(encoded)-t:]), nil
 	}
 	k, _, err := partsformat.DecodeKey(encoded, d.key.Group, d.name)
 	if err != nil {
@@ -148,6 +139,18 @@ func (d *keyDecoder) decode(encoded []byte) (Key, error) {
 	d.prefix = append(d.prefix[:0], encoded[:len(encoded)-d.tail]...)
 	d.key = k
 	return k, nil
+}
+
+// decodeKeyTail keeps the validated identity and replaces the record position.
+func decodeKeyTail(k Key, tail []byte) Key {
+	if k.ByID {
+		partsformat.DecodeIDTail(&k, tail)
+		return k
+	}
+	k.Archive = binary.BigEndian.Uint32(tail)
+	k.BlockStart = int64(binary.BigEndian.Uint64(tail[4:]) ^ (1 << 63))
+	k.Ordinal = binary.BigEndian.Uint32(tail[12:])
+	return k
 }
 
 // KeyDecoder reuses the validated identity prefix across neighboring archive

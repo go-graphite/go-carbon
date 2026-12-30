@@ -787,7 +787,6 @@ func (w *DenseWriter) SetExpiry(minExpiry, maxExpiry int64) {
 }
 
 type denseWorkspace struct {
-	decoder keyDecoder
 	first   []byte
 	encoded []byte
 	key     Key
@@ -796,7 +795,12 @@ type denseWorkspace struct {
 	raw        []byte
 	rawPending bool
 	fold       bool
-	last       []byte
+	// Encoded input: last owns the key bytes used for order checks. Its
+	// identity is also the decoder's validated prefix. A run can advance
+	// the tail of last to its final slot without changing lastKey's identity.
+	last     []byte
+	lastKey  Key
+	nameHint ID
 	// Planned input: the previous tuple, its planner rank and the scope's
 	// group key prefix.
 	prev     Key
@@ -814,8 +818,7 @@ func (w *DenseWriter) releaseWorkspace() {
 	if b == nil {
 		return
 	}
-	b.decoder.key, b.decoder.name, b.key = Key{}, "", Key{}
-	b.decoder.prefix, b.decoder.tail = b.decoder.prefix[:0], 0
+	b.lastKey, b.nameHint, b.key = Key{}, "", Key{}
 	b.first, b.encoded, b.records, b.last = b.first[:0], b.encoded[:0], b.records[:0], b.last[:0]
 	b.raw, b.rawPending = b.raw[:0], false
 	b.prev, b.prevRank, b.havePrev, b.group = Key{}, 0, false, b.group[:0]
@@ -882,7 +885,7 @@ func (w *DenseWriter) setEnvelope(key []byte, k Key, value []byte) error {
 // NameHint names the metric of the following keys for a caller that already
 // holds that string: a matching key shares it instead of copying its name.
 // Every key is still fully validated; a stale hint only costs the copy.
-func (w *DenseWriter) NameHint(metric ID) { w.decoder.name = metric }
+func (w *DenseWriter) NameHint(metric ID) { w.nameHint = metric }
 
 func (w *DenseWriter) SetEncoded(key, value []byte) error {
 	if w.closed {
@@ -1020,7 +1023,18 @@ func validSlotRecord(r sealrollup.Record) bool {
 	return r.Archive >= 0 && r.Slot >= 0 && r.Order != 0 && r.Sample.Time > 0 && r.Sample.Time <= math.MaxUint32
 }
 func (w *DenseWriter) decodeInput(key []byte) (Key, error) {
-	k, err := w.decoder.decode(key)
+	if len(w.last) == len(key) && len(key) != 0 {
+		n := len(key) - keyTail(w.lastKey.ByID)
+		if bytes.Equal(w.last[:n], key[:n]) {
+			previous, next := w.last[n:], key[n:]
+			if bytes.Compare(previous, next) >= 0 {
+				return Key{}, errors.New("unordered or foreign dense input")
+			}
+			copy(previous, next)
+			return decodeKeyTail(w.lastKey, next), nil
+		}
+	}
+	k, _, err := partsformat.DecodeKey(key, w.lastKey.Group, w.nameHint)
 	if err != nil {
 		return Key{}, err
 	}
@@ -1028,6 +1042,7 @@ func (w *DenseWriter) decodeInput(key []byte) (Key, error) {
 		return Key{}, errors.New("unordered or foreign dense input")
 	}
 	w.last = append(w.last[:0], key...)
+	w.lastKey = k
 	return k, nil
 }
 func (w *DenseWriter) set(key, value []byte) error {
