@@ -2,9 +2,6 @@ package v2core
 
 import (
 	"context"
-	"encoding/binary"
-	"errors"
-	"slices"
 
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
@@ -22,27 +19,12 @@ type youngPartMetric struct {
 }
 
 type youngPart struct {
-	descriptor   v2part.Descriptor
-	metrics      []youngPartMetric
-	records      []sealrollup.Record
-	envelopes    []byte
-	encoded      []byte
-	packed       []byte
-	packedGroup  uint16
-	packedPolicy *v2part.SealedPolicy
-}
-
-func checkYoungHistoryPlan(plan plannedRollupPart) error {
-	if plan.Generation == 0 {
-		return errors.New("young-part replay requires ID keys")
-	}
-	for digest := range v2part.TablePolicies(plan.Spec.Policies) {
-		resolved, ok := v2part.ResolvePolicy(digest)
-		if !ok || len(resolved.Config.Archives) < 2 {
-			return errors.New("young-part replay requires exact history orders")
-		}
-	}
-	return nil
+	descriptor v2part.Descriptor
+	metrics    []youngPartMetric
+	records    []sealrollup.Record
+	envelopes  []byte
+	encoded    []byte
+	packed     *packedYoungPart
 }
 
 func retainYoungPart(plan plannedRollupPart) (youngPart, error) {
@@ -61,7 +43,7 @@ func retainYoungPart(plan plannedRollupPart) (youngPart, error) {
 		}
 	}
 	p := youngPart{
-		descriptor: youngReplayDescriptor(plan),
+		descriptor: youngPlanDescriptor(plan),
 		metrics:    make([]youngPartMetric, 0, metrics),
 		records:    make([]sealrollup.Record, 0, records),
 		envelopes:  make([]byte, 0, envelopeBytes),
@@ -82,18 +64,6 @@ func retainYoungPart(plan plannedRollupPart) (youngPart, error) {
 	return p, nil
 }
 
-func youngReplayDescriptor(plan plannedRollupPart) v2part.Descriptor {
-	spec := plan.Spec
-	return v2part.Descriptor{
-		Scope: spec.Scope, Source: spec.Source, DictGeneration: plan.Generation,
-		Coverage: v2part.Coverage{
-			MinClock: spec.MinClock, MinTime: spec.MinTime, MaxTime: spec.MaxTime,
-			MinExpiry: spec.MinExpiry, MaxExpiry: spec.MaxExpiry,
-			Policies: slices.Clone(spec.Policies),
-		},
-	}
-}
-
 func (p *youngPart) metric(i int) (youngPartMetric, []sealrollup.Record, []byte) {
 	m := p.metrics[i]
 	var recordStart, valueStart uint32
@@ -103,22 +73,8 @@ func (p *youngPart) metric(i int) (youngPartMetric, []sealrollup.Record, []byte)
 	return m, p.records[recordStart:m.recordEnd], p.envelopes[valueStart:m.valueEnd]
 }
 
-func (p *youngPart) newMemoryCursor(output v2part.PartID) (*mergeCursor, error) {
-	scope := p.descriptor.Scope
-	ident, err := scopePrefix(scope.Group, 0, scope.Partition, true)
-	if err != nil {
-		return nil, err
-	}
-	ident = append(append(ident, scope.Part[:]...), 0, 0, 0, 0)
-	return &mergeCursor{
-		part: output, seq: p.descriptor.Source.Seq, ident: ident,
-		name: len(ident) - 4, tail: partKeyTail(true),
-		key: v2part.Key{Group: scope.Group, Part: output, Partition: scope.Partition, ByID: true},
-	}, nil
-}
-
 func (p *youngPart) openScalar(output v2part.PartID) (*mergeCursor, error) {
-	c, err := p.newMemoryCursor(output)
+	c, err := newYoungMemoryCursor(p.descriptor, output)
 	if err != nil {
 		return nil, err
 	}
@@ -135,37 +91,6 @@ func (p *youngPart) openScalar(output v2part.PartID) (*mergeCursor, error) {
 		return true, c.readEnvelope(envelope)
 	}
 	return c, nil
-}
-
-func setYoungCursorRows(c *mergeCursor, shard uint16, local uint32, records []sealrollup.Record) error {
-	c.key.VShard, c.key.Local = shard, local
-	binary.BigEndian.PutUint16(c.ident[c.name-len(c.key.Part)-10:], shard)
-	binary.BigEndian.PutUint32(c.ident[c.name:], local)
-	c.memoryRecords = records
-	// Match the native seal writer's run boundaries, including versions
-	// sharing a slot at the end of a full run.
-	for lo := 0; lo < len(records); {
-		r := records[lo]
-		hi := lo + 1
-		for hi < len(records) && hi-lo < v2part.MaxDenseSlots && records[hi].Archive == r.Archive {
-			hi++
-		}
-		if hi < len(records) && records[hi].Archive == r.Archive && records[hi].Slot == records[hi-1].Slot {
-			for hi > lo && records[hi-1].Slot == records[hi].Slot {
-				hi--
-			}
-			if hi == lo {
-				return errors.New("young-part slot versions exceed a dense run")
-			}
-		}
-		plain := r.Kind == sealrollup.KindRaw
-		for j := lo + 1; plain && j < hi; j++ {
-			plain = records[j].Kind == sealrollup.KindRaw && records[j].Slot > records[j-1].Slot
-		}
-		c.blocks = append(c.blocks, mergeBlock{archive: uint32(r.Archive), slot: r.Slot, start: lo, end: hi, memoryPlain: plain})
-		lo = hi
-	}
-	return nil
 }
 
 func mergeYoungParts(path string, parts []youngPart, retire, bound int64, prefix bool, identities *PolicyCatalog) (v2part.Descriptor, error) {
@@ -185,9 +110,17 @@ func mergeYoungParts(path string, parts []youngPart, retire, bound int64, prefix
 			case p.encoded != nil:
 				return p.openEncoded(output, &buffers)
 			case p.packed != nil:
-				return p.openPacked(output)
+				return p.packed.openPacked(output)
 			default:
 				return p.openScalar(output)
 			}
 		})
+}
+
+func retainYoungPacked(plan plannedRollupPart) (youngPart, error) {
+	packed, err := packYoungPart(plan)
+	if err != nil {
+		return youngPart{}, err
+	}
+	return youngPart{descriptor: packed.descriptor, packed: packed}, nil
 }

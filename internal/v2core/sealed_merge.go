@@ -915,6 +915,15 @@ func (o *coreOwner) mergeSealedParts(stop <-chan struct{}, full bool) (bool, err
 		return false, nil
 	default:
 	}
+	if o.stage != nil {
+		o.stage("merge-start")
+		defer o.stage("merge-finished")
+	}
+	if o.youngBudget != nil {
+		if changed, err := o.mergeYoung(stop, full); changed || err != nil {
+			return changed, err
+		}
+	}
 	// Capture the pin and inventory under the same GC fence as publications.
 	o.gc.mu.Lock()
 	snapshot := o.db.NewSnapshot()
@@ -1454,6 +1463,13 @@ func (o *coreOwner) mergeAdmissionBound(snapshot *pebble.Snapshot, inputs []v2pa
 			return 0, err
 		}
 		if origin.Class == LivePart {
+			bound = min(bound, d.Coverage.MinClock)
+		}
+	}
+	for _, young := range inventory.young {
+		d := &young.descriptor
+		if d.Scope.Group == inputs[0].Scope.Group && d.Scope.Partition == inputs[0].Scope.Partition &&
+			!slices.ContainsFunc(inputs, func(input v2part.Descriptor) bool { return input.Scope == d.Scope }) {
 			bound = min(bound, d.Coverage.MinClock)
 		}
 	}

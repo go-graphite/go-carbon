@@ -374,9 +374,9 @@ func (o *coreOwner) openL0() ([]string, uint64, error) {
 			}
 			continue
 		}
-		seq, err := strconv.ParseUint(strings.TrimPrefix(name, "l0-"), 10, 64)
-		if err != nil || !strings.HasPrefix(name, "l0-") {
-			return nil, 0, fmt.Errorf("unexpected L0 file %s", name)
+		seq, err := l0FileSequence(name)
+		if err != nil {
+			return nil, 0, err
 		}
 		files = append(files, filepath.Join(dir, name))
 		next = max(next, seq+1)
@@ -384,6 +384,30 @@ func (o *coreOwner) openL0() ([]string, uint64, error) {
 	// Zero-padded names sort by number.
 	slices.Sort(files)
 	return files, next, nil
+}
+
+func l0FileSequence(path string) (uint64, error) {
+	name := filepath.Base(path)
+	seq, err := strconv.ParseUint(strings.TrimPrefix(name, "l0-"), 10, 64)
+	if err != nil || seq == 0 || !strings.HasPrefix(name, "l0-") {
+		return 0, fmt.Errorf("unexpected L0 file %s", name)
+	}
+	return seq, nil
+}
+
+// retireCoveredL0 takes sequence-ordered paths and unlinks only the prefix
+// named by the synced owner frontier. A later seal may still need its L0.
+func retireCoveredL0(files []string, through uint64) error {
+	for i, path := range files {
+		seq, err := l0FileSequence(path)
+		if err != nil {
+			return err
+		}
+		if seq > through {
+			return unlinkL0(files[:i])
+		}
+	}
+	return unlinkL0(files)
 }
 
 // writeL0 publishes one run file through a temporary name and a rename.
@@ -452,6 +476,25 @@ func (e *coreEngine) LoadL0(keep func(owner int, b *Batch) (bool, error)) error 
 		o.l0Files = nil
 		if len(files) == 0 {
 			continue
+		}
+		through := o.frontier.Load().L0Through
+		if through != 0 {
+			if err := retireCoveredL0(files, through); err != nil {
+				return err
+			}
+			for len(files) != 0 {
+				seq, err := l0FileSequence(files[0])
+				if err != nil {
+					return err
+				}
+				if seq > through {
+					break
+				}
+				files = files[1:]
+			}
+			if len(files) == 0 {
+				continue
+			}
 		}
 		batches, err := readL0(files)
 		if err != nil {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"sync"
 	"unsafe"
 
@@ -84,6 +85,7 @@ type readPart struct {
 	// Bare-snapshot reads reuse the descriptor validated while loading this
 	// immutable scope. Registry-backed reads already retain their opened parts.
 	descriptor  *v2part.Descriptor
+	young       *packedYoungPart
 	first, last string
 	id          string
 	key         v2part.Key // immutable part scope; names come from the metric policy
@@ -230,6 +232,14 @@ func NewRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, prior *Ro
 		var part *readPart
 		if prior != nil {
 			part = prior.parts[id]
+		}
+		if descriptor, ok := selected[id]; part == nil && ok && opened.HasYoungParts() {
+			if young := opened.youngByID[archivePartIdentity{descriptor.Scope.Group, descriptor.Scope.Part}]; young != nil {
+				part, err = readYoungRollupPart(ctx, id, young, identities)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 		if descriptor, ok := selected[id]; part == nil && ok {
 			if partIt == nil || partDigest != descriptor.SHA256 {
@@ -655,7 +665,22 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 		if part.part.origin.Class == CopiedPart {
 			ids = &metricIDs{known: part.PolicyIdentity}
 		}
-		if part.meta.Frontier.Order == 0 {
+		var youngRows []sealrollup.Record
+		if young := part.part.young; young != nil {
+			key, ok, err := ids.key(part.part.key, v2part.ID(name))
+			if err != nil || !ok {
+				return err
+			}
+			rows, meta, found, err := young.packedMetric(uint64(key.VShard)<<32 | uint64(key.Local))
+			if err != nil || !found {
+				return err
+			}
+			youngRows = rows
+			part.meta = compactMetadata(meta)
+			if skip != nil && skip(part) {
+				return nil
+			}
+		} else if part.meta.Frontier.Order == 0 {
 			key, ok, e := ids.key(part.part.key, v2part.ID(name))
 			if e != nil || !ok {
 				return e
@@ -685,22 +710,6 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 		if !s.recordVisible(m, origin, seq, part.meta.Frontier.Order) {
 			return nil
 		}
-		key, ok, err := ids.key(part.part.key, v2part.ID(name))
-		if err != nil || !ok {
-			return err
-		}
-		key.Archive = uint32(archive)
-		key.BlockStart = first
-		lower, err := v2part.Encode(key)
-		if err != nil {
-			return err
-		}
-		prefix := lower[:archivePrefixLen(lower, key.ByID)]
-		summaryAllowed := len(m.latest.schema().Archives) == 1 && (part.meta.Version >= 4 || part.meta.ResetOrder == 0) && (m.latest.meta.Version >= 4 || m.latest.meta.ResetOrder == 0)
-		if move := s.moves[m]; move != nil && move.copied {
-			meta := move.origins[origin]
-			summaryAllowed = summaryAllowed && (meta.Version >= 4 || meta.ResetOrder == 0)
-		}
 		emit := func(record sealrollup.Record) error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -724,6 +733,37 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 				}
 			}
 			return nil
+		}
+		if part.part.young != nil {
+			// A packed metric keeps all versions by archive and slot.
+			lo := sort.Search(len(youngRows), func(i int) bool { return youngRows[i].Archive >= archive })
+			hi := lo + sort.Search(len(youngRows)-lo, func(i int) bool { return youngRows[lo+i].Archive > archive })
+			rows := youngRows[lo:hi]
+			if !versions {
+				rows = v2part.SlotWinners(rows[:0], rows)
+			}
+			for _, row := range rows {
+				if err := emit(row); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		key, ok, err := ids.key(part.part.key, v2part.ID(name))
+		if err != nil || !ok {
+			return err
+		}
+		key.Archive = uint32(archive)
+		key.BlockStart = first
+		lower, err := v2part.Encode(key)
+		if err != nil {
+			return err
+		}
+		prefix := lower[:archivePrefixLen(lower, key.ByID)]
+		summaryAllowed := len(m.latest.schema().Archives) == 1 && (part.meta.Version >= 4 || part.meta.ResetOrder == 0) && (m.latest.meta.Version >= 4 || m.latest.meta.ResetOrder == 0)
+		if move := s.moves[m]; move != nil && move.copied {
+			meta := move.origins[origin]
+			summaryAllowed = summaryAllowed && (meta.Version >= 4 || meta.ResetOrder == 0)
 		}
 		// A run may straddle the lower bound. Never cross metric/archive/part.
 		valid := it.SeekLT(lower)
@@ -792,7 +832,7 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if shared != nil {
+		if part.part.young != nil || shared != nil {
 			if err := scan(shared, part); err != nil {
 				return err
 			}

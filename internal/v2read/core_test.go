@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/partsformat"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2core"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	whisper "github.com/go-graphite/go-whisper"
 )
 
@@ -30,7 +32,13 @@ func await(t *testing.T, f func() bool) {
 	}
 }
 func TestClassicPendingAndSealed(t *testing.T) {
-	t.Parallel()
+	young := os.Getenv("V2_TEST_YOUNG") == "1"
+	if young {
+		old := v2part.IDKeys.Swap(true)
+		t.Cleanup(func() { v2part.IDKeys.Store(old) })
+	} else {
+		t.Parallel()
+	}
 	for _, def := range []string{"1s:1d", "1s:1d,1m:30d,1h:1y,1d:10y", "1m:14d,30m:2y"} {
 		for method := sealrollup.Average; method <= sealrollup.First; method++ {
 			for _, xff := range []float32{0, .5, 1} {
@@ -58,7 +66,12 @@ func TestClassicPendingAndSealed(t *testing.T) {
 					// below the oracle's history to compare every slot it renders.
 					// It also holds idle closure below the data watermark: after each seal,
 					// all current coarse windows must still be projected from source slots.
-					engine, err := v2core.Open(t.TempDir(), testConfig(), v2core.Hooks{PublishPending: reader.PublishPending, Now: func() time.Time { return time.Unix(1, 0) }})
+					cfg := testConfig()
+					if young {
+						cfg.L0, cfg.YoungPartBytes = true, 1<<20
+						reader.Identities = &v2core.PolicyCatalog{}
+					}
+					engine, err := v2core.Open(t.TempDir(), cfg, v2core.Hooks{IDKeys: young, Identities: reader.Identities, PublishPending: reader.PublishPending, Now: func() time.Time { return time.Unix(1, 0) }})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -68,18 +81,19 @@ func TestClassicPendingAndSealed(t *testing.T) {
 							t.Error(err)
 						}
 					}()
+					id := admittedID(t, engine, 7, string(policy.Name), encoded)
 					step := policy.Config.Archives[0].Step
 					start := now - 120*step
 					dense := []v2core.Row{}
 					for i := int64(0); i < 90; i++ {
-						dense = append(dense, v2core.Row{ID: 7, Time: start + i*step, Bits: math.Float64bits(float64(i%17) - 8), Seq: uint64(i + 1)})
+						dense = append(dense, v2core.Row{ID: id, Time: start + i*step, Bits: math.Float64bits(float64(i%17) - 8), Seq: uint64(i + 1)})
 					}
-					special := []v2core.Row{{ID: 7, Time: start + step, Bits: math.Float64bits(9), Seq: 101}}
+					special := []v2core.Row{{ID: id, Time: start + step, Bits: math.Float64bits(9), Seq: 101}}
 					for i, b := range []uint64{0x7ff8000000000042, 1 << 63, 0, 0x7ff0000000000000, 0xfff0000000000000, 1} {
-						special = append(special, v2core.Row{ID: 7, Time: start + int64(i+2)*step, Bits: b, Seq: uint64(102 + i)})
+						special = append(special, v2core.Row{ID: id, Time: start + int64(i+2)*step, Bits: b, Seq: uint64(102 + i)})
 					}
 					advance := step * policy.Config.Archives[0].Count
-					groups := [][]v2core.Row{dense, special, {{ID: 7, Time: start + advance, Bits: math.Float64bits(17), Seq: 201}}, {{ID: 7, Time: start + step, Bits: math.Float64bits(127), Seq: 202}}, {{ID: 7, Time: now - 2*step, Bits: math.Float64bits(11), Seq: 203}}}
+					groups := [][]v2core.Row{dense, special, {{ID: id, Time: start + advance, Bits: math.Float64bits(17), Seq: 201}}, {{ID: id, Time: start + step, Bits: math.Float64bits(127), Seq: 202}}, {{ID: id, Time: now - 2*step, Bits: math.Float64bits(11), Seq: 203}}}
 					clocks := []int64{now, now, now + advance, now + advance, now - 10*step}
 					for i, rows := range groups {
 						clock = clocks[i]
@@ -90,7 +104,7 @@ func TestClassicPendingAndSealed(t *testing.T) {
 						if err = classic.UpdateMany(ptrs); err != nil {
 							t.Fatal(err)
 						}
-						b := v2core.Batch{ID: 7, Policy: encoded, Order: uint64(i + 1), Clock: clock, Points: rows}
+						b := v2core.Batch{ID: id, Policy: encoded, Order: uint64(i + 1), Clock: clock, Points: rows}
 						if err = engine.AppendBatches(0, []v2core.Batch{b}, uint64(i+1), false); err != nil {
 							t.Fatal(err)
 						}
@@ -147,6 +161,9 @@ func TestClassicPendingAndSealed(t *testing.T) {
 								}
 							}
 						}
+					}
+					if young && len(policy.Config.Archives) > 1 && engine.Observe().YoungPartBytesHighWater == 0 {
+						t.Fatal("no packed parts published")
 					}
 				})
 			}

@@ -621,7 +621,7 @@ func (g *generation) discover(ctx context.Context) (*generation, error) {
 	}
 	c.mu.Lock()
 	// An older pinned generation may finish after a newer publication.
-	if c.index == nil || g.number >= c.number {
+	if !g.parts.HasYoungParts() && (c.index == nil || g.number >= c.number) {
 		c.index, c.number = index, g.number
 	}
 	c.mu.Unlock()

@@ -24,6 +24,9 @@ type OpenedRollupParts struct {
 	parts      map[string]*openedRollupPart
 	routes     map[uint16][]*openedRollupPart
 	byIdentity map[archivePartIdentity]*openedRollupPart
+	young      []*packedYoungPart
+	youngRoute map[uint16][]*packedYoungPart
+	youngByID  map[archivePartIdentity]*packedYoungPart
 	directory  string
 	identities *PolicyCatalog
 	// legacyRows records whether the opening snapshot holds GCP3 rows in the
@@ -145,9 +148,25 @@ func OpenRollupParts(ctx context.Context, snapshot *pebble.Snapshot, inventory *
 			out.routes[v] = append(out.routes[v], p)
 		}
 	}
+	if len(inventory.young) != 0 {
+		out.young = inventory.young
+		out.youngRoute = make(map[uint16][]*packedYoungPart)
+		out.youngByID = make(map[archivePartIdentity]*packedYoungPart, len(out.young))
+		for _, p := range out.young {
+			p.retain()
+			scope := p.descriptor.Scope
+			out.youngByID[archivePartIdentity{scope.Group, scope.Part}] = p
+			for _, shard := range p.descriptor.VShards {
+				out.youngRoute[shard] = append(out.youngRoute[shard], p)
+			}
+		}
+	}
 	ok = true
 	return out, nil
 }
+
+// HasYoungParts reports whether this publication pins the in-memory tier.
+func (s *OpenedRollupParts) HasYoungParts() bool { return s != nil && len(s.young) != 0 }
 
 // NeedsSnapshot reports whether reads still go through the opening snapshot:
 // stores with legacy LSM rows, copied parts or no inventory (nil parts). Other
@@ -169,6 +188,9 @@ func (s *OpenedRollupParts) Retain() *OpenedRollupParts {
 	}
 	s.registry.mu.Unlock()
 	s.blockCache.Ref()
+	for _, p := range s.young {
+		p.retain()
+	}
 	return &out
 }
 
@@ -178,6 +200,9 @@ func (s *OpenedRollupParts) Close() {
 	}
 	for _, p := range s.parts {
 		s.registry.release(p)
+	}
+	for _, p := range s.young {
+		p.release()
 	}
 	s.blockCache.Unref()
 }
@@ -223,6 +248,34 @@ func (s *OpenedRollupParts) SnapshotForNames(ctx context.Context, snapshot *pebb
 	out := &RollupSnapshot{identities: s.identities, snapshot: snapshot, directory: s.directory, parts: map[string]*readPart{}, metrics: map[string]*snapshotMetric{}, routes: map[partRoute][]*readPart{}, opened: s, cache: cache}
 	out.directoryBytes = s.cacheBytes + int64(len(s.parts))*256
 	var definition []byte
+	record := func(key v2part.Key, meta RollupMetadata, slim bool, d *v2part.Descriptor, young *packedYoungPart) error {
+		h, err := s.identities.readIdentity(meta, slim, key, &definition)
+		if err != nil {
+			return err
+		}
+		name := string(key.Metric)
+		state := readMetricState{PolicyIdentity: h, meta: compactMetadata(meta)}
+		scope, _ := scopePrefix(key.Group, key.VShard, key.Partition, key.ByID)
+		scope = append(scope, key.Part[:]...)
+		id := string(scope)
+		if rp := out.parts[id]; rp == nil {
+			key.Metric, key.Local = "", 0
+			rp = &readPart{id: id, key: key, first: name, last: name, origin: partOrigin{Class: LivePart}, descriptor: d, young: young}
+			out.parts[id] = rp
+			route := partRoute{key.Group, key.VShard}
+			out.routes[route] = append(out.routes[route], rp)
+		} else {
+			rp.first, rp.last = min(name, rp.first), max(name, rp.last)
+		}
+		old := out.metrics[name]
+		if old != nil && old.latest.PolicyIdentity != h {
+			return errors.New("inconsistent rollup identity/policy")
+		}
+		if old == nil || state.meta.after(old.latest.meta) {
+			out.metrics[name] = &snapshotMetric{latest: state}
+		}
+		return nil
+	}
 	for _, name := range names {
 		shard := v2part.Route(v2part.ID(name))
 		ids := metricIDs{dict: s.identities.partDict()}
@@ -262,39 +315,35 @@ func (s *OpenedRollupParts) SnapshotForNames(ctx context.Context, snapshot *pebb
 				_ = c.Close()
 				return nil, err
 			}
-			h, err := s.identities.readIdentity(meta, slim, key, &definition)
-			if err != nil {
-				_ = c.Close()
-				return nil, err
-			}
-			state := readMetricState{PolicyIdentity: h, meta: compactMetadata(meta)}
 			if err = c.Close(); err != nil {
 				return nil, err
 			}
-			scope, _ := scopePrefix(key.Group, shard, key.Partition, key.ByID)
-			scope = append(scope, key.Part[:]...)
-			id := string(scope)
-			if out.parts[id] == nil {
-				key.Metric, key.Local = "", 0
-				rp := &readPart{id: id, key: key, first: name, last: name, origin: partOrigin{Class: LivePart}, descriptor: p.descriptor}
-				out.parts[id] = rp
-				route := partRoute{key.Group, shard}
-				out.routes[route] = append(out.routes[route], rp)
-			} else {
-				rp := out.parts[id]
-				if name < rp.first {
-					rp.first = name
-				}
-				if name > rp.last {
-					rp.last = name
-				}
+			if err := record(key, meta, slim, p.descriptor, nil); err != nil {
+				return nil, err
 			}
-			old := out.metrics[name]
-			if old != nil && old.latest.PolicyIdentity != h {
-				return nil, errors.New("inconsistent rollup identity/policy")
+		}
+		for _, p := range s.youngRoute[shard] {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			if old == nil || state.meta.after(old.latest.meta) {
-				out.metrics[name] = &snapshotMetric{latest: state}
+			d := &p.descriptor
+			key := v2part.Key{Group: d.Scope.Group, VShard: shard, Partition: d.Scope.Partition, Part: d.Scope.Part, ByID: true}
+			key, ok, err := ids.key(key, v2part.ID(name))
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			_, meta, found, err := p.packedMetric(uint64(shard)<<32 | uint64(key.Local))
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				key.Metric = v2part.ID(name)
+				if err := record(key, meta, true, d, p); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}

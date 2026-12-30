@@ -37,8 +37,10 @@ type coreConfig struct {
 	// PublishInterval spaces head-only pending publications; zero is 500 ms.
 	PublishInterval time.Duration `json:"-"`
 	// MaintenanceInterval spaces idle expiry checks; zero is one second.
-	MaintenanceInterval        time.Duration `json:"-"`
-	SealMaxRows                int           `json:"-"`
+	MaintenanceInterval time.Duration `json:"-"`
+	SealMaxRows         int           `json:"-"`
+	// YoungPartBytes caps retained packed parts across owners, including reader pins.
+	YoungPartBytes             uint64 `json:"-"`
 	Rollups                    bool
 	RollupRoutingVersion       uint8
 	AppendParts                bool
@@ -67,7 +69,8 @@ type coreConfig struct {
 }
 
 type coreFrontier struct {
-	ArchiveClock  int64 `json:",omitempty"`
+	ArchiveClock  int64  `json:",omitempty"`
+	L0Through     uint64 `json:",omitempty"`
 	Version       int
 	Config        coreConfig
 	Cursors       []uint64
@@ -284,14 +287,17 @@ type coreOwner struct {
 	sealDurable bool
 	// L0 files found at open (LoadL0 consumes them), the next file number,
 	// the owner goroutine's encode buffer and bytes written.
-	l0Files []string
-	l0Next  uint64
-	l0Buf   []byte
-	l0Bytes atomic.Uint64
+	youngBudget *youngPartBudget
+	youngSeals  []youngSeal // protected by gc.fileMu
+	l0Files     []string
+	l0Next      uint64
+	l0Buf       []byte
+	l0Bytes     atomic.Uint64
 }
 type coreFailure struct{ err error }
 type coreEngine struct {
-	identities *PolicyCatalog
+	identities  *PolicyCatalog
+	youngBudget *youngPartBudget
 	// dict is the store name dictionary of ID-keyed parts (nil: name keys).
 	dict *v2dict.Dict
 
@@ -325,6 +331,9 @@ func openCoreWithHooks(root string, cfg coreConfig, hooks coreHooks) (*coreEngin
 	return openCoreMode(root, cfg, hooks, false)
 }
 func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (*coreEngine, error) {
+	if !readOnly && cfg.YoungPartBytes != 0 && (!cfg.L0 || !cfg.Rollups || cfg.KeepBaseRows || !hooks.IDKeys) {
+		return nil, errors.New("young-part bytes require ID-keyed rollups with L0 and archive-only seals")
+	}
 	if cfg.Rollups && hooks.PlanSeal != nil {
 		return nil, errors.New("core rollups already own the seal planner")
 	}
@@ -380,6 +389,7 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 	diskConfig.PublishInterval = 0
 	diskConfig.MaintenanceInterval = 0
 	diskConfig.SealMaxRows = 0
+	diskConfig.YoungPartBytes = 0
 	diskConfig.DeferMerges = false
 	diskConfig.KeepBaseRows = false
 	identities := hooks.Identities
@@ -387,6 +397,9 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 		identities = &PolicyCatalog{}
 	}
 	e := &coreEngine{identities: identities, readOnly: readOnly, cfg: cfg, routers: make([]coreRouter, cfg.Producers), streamBytes: streamBytes}
+	if cfg.YoungPartBytes != 0 && !readOnly {
+		e.youngBudget = &youngPartBudget{limit: cfg.YoungPartBytes}
+	}
 	if hooks.IDKeys && cfg.Rollups && !readOnly {
 		if !v2part.IDKeys.Load() {
 			return nil, errors.New("ID-keyed seals need v2part.IDKeys on")
@@ -455,7 +468,7 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 					return errors.Join(err, db.Close())
 				}
 			}
-			o := &coreOwner{index: s, partSource: partSource, stage: hooks.Stage, sealTiming: hooks.SealTiming, partWritten: hooks.PartWritten, db: db, dir: dir, cfg: cfg, dead: make(chan struct{}), done: make(chan error, 1), lookup: identities.rowLookup, rows: identities}
+			o := &coreOwner{youngBudget: e.youngBudget, index: s, partSource: partSource, stage: hooks.Stage, sealTiming: hooks.SealTiming, partWritten: hooks.PartWritten, db: db, dir: dir, cfg: cfg, dead: make(chan struct{}), done: make(chan error, 1), lookup: identities.rowLookup, rows: identities}
 			if hooks.VisiblePending != nil {
 				o.visible = func(v PendingView) { hooks.VisiblePending(s, v) }
 			}
@@ -484,6 +497,7 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 					if o.gc != nil {
 						o.gc.mu.Lock()
 						inventory = o.gc.inventory
+						inventory.retainYoung()
 					}
 					if !pinned || generation != pinnedGeneration || inventory != pinnedInventory {
 						pin = o.db.NewSnapshot()
@@ -492,6 +506,7 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 						o.gc.mu.Unlock()
 					}
 					err := publish(s, pin, pending, generation, inventory)
+					inventory.releaseYoung()
 					pinned, pinnedGeneration, pinnedInventory = err == nil, generation, inventory
 					return err
 				}
@@ -520,6 +535,7 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 				return errors.New("owner format/config mismatch")
 			}
 			o.publishFrontier(o.meta)
+			o.l0Next = max(o.l0Next, o.meta.L0Through+1)
 			if cfg.Rollups && readOnly {
 				value, closer, err := db.Get(rollupDirectoryKey)
 				if err == nil {
@@ -1053,9 +1069,9 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		pending  PendingView
 		next     coreFrontier
 		done     chan sealResult
-		l0       []string // L0 files this seal covers
-		reported int      // pending positions [0, reported) already reached o.visible
-		expiries uint64   // o.expiries when this head began
+		coverage sealCoverage // L0 files this seal covers
+		reported int          // pending positions [0, reported) already reached o.visible
+		expiries uint64       // o.expiries when this head began
 	}
 	var flight *sealFlight
 	var spareRows []row
@@ -1135,7 +1151,7 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		frozen := o.view(&pend)
 		next.ArchiveClock = frozen.maxClock(next.ArchiveClock)
 		next.NextPart++
-		return sealFlight{rows: head, points: headPoints, oldest: headOldest, pending: frozen, next: next, l0: l0Cover, reported: min(publishedBatches, pend.n), expiries: headExpiries}, nil
+		return sealFlight{rows: head, points: headPoints, oldest: headOldest, pending: frozen, next: next, coverage: sealCoverage{files: l0Cover, replayed: l0Loaded}, reported: min(publishedBatches, pend.n), expiries: headExpiries}, nil
 	}
 	resetHead := func(rows []row) {
 		// Readers can pin the old pending prefix. The next head owns fresh slices.
@@ -1154,9 +1170,12 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		}
 		o.meta = f.next
 		o.readGeneration++
-		o.publishFrontier(f.next)
-		if err := unlinkL0(f.l0); err != nil {
-			return err
+		if !f.coverage.young {
+			o.meta.L0Through = o.frontier.Load().L0Through
+			o.publishFrontier(o.meta)
+			if err := unlinkL0(f.coverage.files); err != nil {
+				return err
+			}
 		}
 		if f.done == nil {
 			resetHead(f.rows[:0])
@@ -1226,7 +1245,7 @@ func (o *coreOwner) poller() func() (bool, bool) {
 			}
 			// The planner reads the frozen rows in place and copies samples
 			// into its own pointer-free scratch.
-			n, err := o.sealBatches(f.rows, f.points, f.oldest, f.pending, f.next)
+			n, err := o.sealBatches(f.rows, f.points, f.oldest, f.pending, f.next, &f.coverage)
 			f.done <- sealResult{n: n, err: err}
 			if work != nil {
 				select {
@@ -1259,7 +1278,7 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		if err != nil {
 			return err
 		}
-		n, err := o.sealBatches(f.rows, f.points, f.oldest, f.pending, f.next)
+		n, err := o.sealBatches(f.rows, f.points, f.oldest, f.pending, f.next, &f.coverage)
 		return completeSeal(&f, sealResult{n: n, err: err})
 	}
 	// thresholdSeal applies the size and time thresholds. A due seal never blocks on
@@ -1297,6 +1316,9 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		if left == 0 {
 			if failure == nil {
 				failure = flush()
+			}
+			if failure == nil {
+				failure = o.flushYoung()
 			}
 			if flight != nil {
 				// Never close the database under a background seal.
@@ -1347,6 +1369,9 @@ func (o *coreOwner) poller() func() (bool, bool) {
 				}
 				if err == nil {
 					err = flush()
+				}
+				if err == nil {
+					err = o.flushYoung()
 				}
 				if err == nil {
 					err = p.operation(o)
@@ -1618,7 +1643,7 @@ func sortCoreRows(head []row, seconds int64) {
 
 // sealBatches seals points admitted rows whose earliest time is oldest.
 // Without base rows the rollup planner reads pending directly and head is empty.
-func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending PendingView, next coreFrontier) (uint64, error) {
+func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending PendingView, next coreFrontier, coverage *sealCoverage) (uint64, error) {
 	if err := o.ensureHydrated(); err != nil {
 		return 0, err
 	}
@@ -1644,6 +1669,7 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 	}()
 	if o.stage != nil {
 		o.stage("seal")
+		defer o.stage("seal-finished")
 	}
 	o.sealing.Store(true)
 	defer func() {
@@ -1653,9 +1679,9 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 	}()
 	var plan coreSealPlan
 	var err error
-	durable := false
+	durable, publishedYoung := false, false
 	defer func() {
-		if !durable && plan.Abort != nil {
+		if !durable && !publishedYoung && plan.Abort != nil {
 			plan.Abort()
 		}
 		if durable {
@@ -1675,6 +1701,26 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 
 	}
 	planEnd = time.Now()
+	if o.youngBudget != nil {
+		if points > 0 && corePartition(oldest, o.cfg.PartitionSeconds) < next.ExpiredBefore {
+			return 0, errors.New("late point targets expired partition")
+		}
+		var retained bool
+		retained, err = o.tryPublishYoung(plan, points, next, coverage)
+		if err != nil {
+			return 0, err
+		}
+		if retained {
+			// The planner's state now belongs to the published seal. Its
+			// durability and L0 retirement are deferred to a prefix install.
+			coverage.young = true
+			publishedYoung = true
+			return 0, nil
+		}
+		// If we drained an earlier prefix, preserve its L0 fence in this
+		// seal's frontier even though this head uses the classic writer.
+		next.L0Through = o.frontier.Load().L0Through
+	}
 	rollupWrites := o.startRollupPartWrites(plan, next.NextPart)
 	defer rollupWrites.cleanup()
 	phaseStart := time.Now()

@@ -10,18 +10,11 @@ import (
 // starts, and the writer validates order and scope using the planner's route. The part
 // bytes and descriptor equal writePlannedRollupPart over the encoded keys.
 func writePlannedRollupTuples(path string, part plannedRollupPart) (v2part.Descriptor, error) {
-	w, err := v2part.NewDenseWriter(path, part.Spec)
+	w, err := newPlannedRollupWriter(path, part.Spec, part.Generation)
 	if err != nil {
 		return v2part.Descriptor{}, err
 	}
 	defer w.Abort()
-	// Size-tier merges rewrite fresh seal parts at the rest level.
-	w.SealCompression()
-	if part.Generation != 0 {
-		if err = w.IDKeyed(part.Generation); err != nil {
-			return v2part.Descriptor{}, err
-		}
-	}
 	var shards []uint16
 	for _, segment := range part.Segments {
 		next := 0
@@ -70,6 +63,22 @@ func writePlannedRollupTuples(path string, part plannedRollupPart) (v2part.Descr
 	}
 	d.VShards = shards
 	return d, d.Validate()
+}
+
+func newPlannedRollupWriter(path string, spec v2part.Spec, generation uint64) (*v2part.DenseWriter, error) {
+	w, err := v2part.NewDenseWriter(path, spec)
+	if err != nil {
+		return nil, err
+	}
+	// Size-tier merges rewrite fresh seal parts at the rest level.
+	w.SealCompression()
+	if generation != 0 {
+		if err := w.IDKeyed(generation); err != nil {
+			_ = w.Abort()
+			return nil, err
+		}
+	}
+	return w, nil
 }
 
 // Only the native planned-part handoff calls this selector, after the owner

@@ -108,6 +108,7 @@ type coreHooks struct {
 	// PublishPending transfers a snapshot and coherent immutable part bindings
 	// with the pending view. The consumer owns snapshot.Close even on error.
 	// A head-only update has a nil snapshot and reuses the consumer's pin.
+	// OpenRollupParts must acquire the inventory's young pins in this call.
 	PublishPending func(int, *pebble.Snapshot, PendingView, uint64, *RollupInventory) error
 	// PlanSeal is pure: no publication/mutation until Commit. Input buffers are
 	// owner-local and valid only for this call. The planner must detach retained

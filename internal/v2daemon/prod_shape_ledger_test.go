@@ -48,6 +48,10 @@ func (l *prodShapeLedger) partWritten(path string, d v2part.Descriptor, inputs [
 	}
 	level := 0
 	for _, input := range inputs {
+		if input.SHA256 == (v2part.Digest{}) {
+			level = max(level, 1) // an in-memory first-seal input has no file digest
+			continue
+		}
 		depth, ok := l.levels[input.SHA256]
 		if !ok {
 			l.err = fmt.Errorf("unobserved merge input %x", input.SHA256)
@@ -143,7 +147,7 @@ func prodShapeMetadataFiles(b *testing.B, root string) map[string]prodShapeFile 
 }
 
 type prodShapeIOBytes struct {
-	dirtied, cancelled uint64
+	dirtied, cancelled, written uint64
 }
 
 // Linux task I/O accounting attributes dirtying and discarded writes to the
@@ -162,15 +166,18 @@ func prodShapeIO(b *testing.B) prodShapeIOBytes {
 	for line := range strings.SplitSeq(string(data), "\n") {
 		key, value, _ := strings.Cut(line, ": ")
 		switch key {
-		case "write_bytes", "cancelled_write_bytes":
+		case "write_bytes", "cancelled_write_bytes", "wchar":
 			n, err := strconv.ParseUint(value, 10, 64)
 			if err != nil {
 				b.Fatal(err)
 			}
-			if key == "write_bytes" {
+			switch key {
+			case "write_bytes":
 				result.dirtied = n
-			} else {
+			case "cancelled_write_bytes":
 				result.cancelled = n
+			case "wchar":
+				result.written = n
 			}
 		}
 	}
@@ -206,6 +213,9 @@ func (l *prodShapeLedger) report(b *testing.B, points uint64, beforeParts map[in
 	}
 	for kind, n := range files {
 		report(kind, n)
+	}
+	if afterIO.written != 0 {
+		report("process-write", afterIO.written-beforeIO.written)
 	}
 	if afterIO.dirtied != 0 {
 		dirtied := afterIO.dirtied - beforeIO.dirtied

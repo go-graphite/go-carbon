@@ -132,7 +132,7 @@ func TestYoungPartReplayExact(t *testing.T) {
 				case "encoded":
 					retained.encoded[10] ^= 1
 				case "packed":
-					retained.packed[len(retained.packed)-1] ^= 1
+					retained.packed.slab[len(retained.packed.slab)-1] ^= 1
 				}
 			}
 			arm.parts = append(arm.parts, retained)
@@ -377,7 +377,7 @@ func (p *youngPart) renderMetric(target uint64) ([]sealrollup.Record, RollupMeta
 		return p.encodedMetric(uint16(target>>32), uint32(target))
 	}
 	if p.packed != nil {
-		return p.packedMetric(target)
+		return p.packed.packedMetric(target)
 	}
 	n, ok := slices.BinarySearchFunc(p.metrics, target, func(m youngPartMetric, key uint64) int {
 		return cmp.Compare(uint64(m.shard)<<32|uint64(m.local), key)

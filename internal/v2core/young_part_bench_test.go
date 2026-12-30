@@ -97,11 +97,16 @@ func youngPartsHeap(owners []youngReplayOwner) (h youngHeldHeap) {
 		h.overhead += uint64(cap(owner.ram)) * uint64(unsafe.Sizeof(youngPart{}))
 		for _, p := range owner.ram {
 			h.payload += uint64(len(p.records))*uint64(unsafe.Sizeof(sealrollup.Record{})) +
-				uint64(len(p.envelopes)+len(p.encoded)+len(p.packed))
+				uint64(len(p.envelopes)+len(p.encoded))
+			if p.packed != nil {
+				h.overhead += uint64(unsafe.Sizeof(*p.packed))
+				h.payload += uint64(len(p.packed.slab))
+				h.slack += uint64(cap(p.packed.slab) - len(p.packed.slab))
+			}
 			h.index += uint64(len(p.metrics)) * uint64(unsafe.Sizeof(youngPartMetric{}))
 			h.slack += uint64(cap(p.records)-len(p.records))*uint64(unsafe.Sizeof(sealrollup.Record{})) +
 				uint64(cap(p.metrics)-len(p.metrics))*uint64(unsafe.Sizeof(youngPartMetric{})) +
-				uint64(cap(p.envelopes)-len(p.envelopes)+cap(p.encoded)-len(p.encoded)+cap(p.packed)-len(p.packed))
+				uint64(cap(p.envelopes)-len(p.envelopes)+cap(p.encoded)-len(p.encoded))
 			d := p.descriptor
 			h.overhead += uint64(cap(d.FirstKey)+cap(d.LastKey)+2*cap(d.VShards)) +
 				uint64(cap(d.Coverage.Policies))*uint64(unsafe.Sizeof(v2part.ArchivePolicy{}))
