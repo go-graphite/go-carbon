@@ -122,12 +122,12 @@ func TestCatalogFoldDictOnlyL0Kill(t *testing.T) {
 		t.Fatalf("L0 files after the kill: %v", l0s)
 	}
 	raw, err := os.ReadFile(l0s[0])
-	if err != nil || len(raw) < 6 || string(raw[:5]) != "V2L0\x03" {
-		t.Fatalf("L0 file is not version 3: %q %v", raw[:min(len(raw), 6)], err)
+	if err != nil || len(raw) < 6 || string(raw[:5]) != "V2L0\x04" {
+		t.Fatalf("L0 file is not version 4: %q %v", raw[:min(len(raw), 6)], err)
 	}
 
 	// The torn tail of the next run file: a kill during its write, before
-	// the rename, leaves half a version-2 image.
+	// the rename, leaves half a run image.
 	if err = os.WriteFile(l0s[0][:len(l0s[0])-1]+"9.tmp", raw[:len(raw)/2], 0600); err != nil {
 		t.Fatal(err)
 	}

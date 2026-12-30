@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,7 +54,11 @@ func TestL0SIGKILL(t *testing.T) {
 			t.Fatal(err)
 		}
 		armed.Store(true)
-		if err = s.Producers[0].AppendApplications(restartApps(t, 6, 12)); err != nil {
+		from, to := 6, 12
+		if os.Getenv("V2_L0_CHILD_MIXED") == "1" {
+			from, to = 12, 16
+		}
+		if err = s.Producers[0].AppendApplications(restartApps(t, from, to)); err != nil {
 			t.Fatal(err)
 		}
 		if err = s.Producers[0].Drain(); err != nil {
@@ -71,11 +76,12 @@ func TestL0SIGKILL(t *testing.T) {
 	for _, count := range []int{6, 12, 16} {
 		oracles[count] = prefixes.forApps(apps[:count])
 	}
-	for _, stage := range []string{"l0-written", "l0-renamed", "seal", "commit", "l0-renamed/moved", "commit/moved"} {
+	for _, stage := range []string{"l0-written", "l0-renamed", "seal", "commit", "l0-renamed/moved", "commit/moved", "l0-renamed/mixed"} {
 		t.Run(stage, func(t *testing.T) {
 			root := t.TempDir()
 			cfg := l0Config()
 			stage, moved := strings.CutSuffix(stage, "/moved")
+			stage, mixed := strings.CutSuffix(stage, "/mixed")
 			if moved {
 				// L0 on its own directory, as v2.l0-dir puts it on tmpfs.
 				cfg.L0Dir = filepath.Join(t.TempDir(), "shm", "l0")
@@ -83,6 +89,10 @@ func TestL0SIGKILL(t *testing.T) {
 			copyRestartFixture(t, root, fixture)
 			cmd := exec.Command(os.Args[0], "-test.run=^TestL0SIGKILL$", "-test.timeout=30s")
 			cmd.Env = append(os.Environ(), "V2_L0_CHILD_ROOT="+root, "V2_L0_CHILD_STAGE="+stage, "V2_L0_CHILD_L0DIR="+cfg.L0Dir)
+			if mixed {
+				writeV3RestartRun(t, root, apps[6:12])
+				cmd.Env = append(cmd.Env, "V2_L0_CHILD_MIXED=1")
+			}
 			pipe, err := cmd.StdoutPipe()
 			if err != nil {
 				t.Fatal(err)
@@ -133,6 +143,18 @@ func TestL0SIGKILL(t *testing.T) {
 				if moved && (len(inRoot) != 0 || len(inDir) == 0) || !moved && len(inRoot) == 0 {
 					t.Fatalf("L0 files under root %v, under L0Dir %v (moved %v)", inRoot, inDir, moved)
 				}
+				if mixed {
+					count = 16
+					if len(inRoot) != 2 {
+						t.Fatalf("expected one old and one new run, found %v", inRoot)
+					}
+					for i, version := range []byte{3, 4} {
+						data, err := os.ReadFile(inRoot[i])
+						if err != nil || len(data) < 5 || data[4] != version {
+							t.Fatalf("run %d: want version %d, got %x (err %v)", i, version, data, err)
+						}
+					}
+				}
 			}
 			for restart := range 2 {
 				s, err := Open(root, cfg)
@@ -143,7 +165,7 @@ func TestL0SIGKILL(t *testing.T) {
 					t.Fatalf("restart %d continues at order %d, below loaded %d", restart, order, count)
 				}
 				oracles[count].check(t, s, 3)
-				if restart == 1 {
+				if restart == 1 && count < 16 {
 					// After checking the second recovery, keep accepting
 					// applications above the restored order.
 					if err = s.Producers[0].AppendApplications(restartApps(t, 12, 16)); err != nil {
@@ -167,6 +189,36 @@ func TestL0SIGKILL(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// writeV3RestartRun models the v3 binary's output for the two numeric
+// catalog IDs seeded by restartFixture. The layout is independent of the
+// current encoder so this fixture also checks the upgrade reader.
+func writeV3RestartRun(t *testing.T, root string, apps []Application) {
+	t.Helper()
+	data := binary.AppendUvarint([]byte("V2L0\x03"), uint64(len(apps)))
+	for _, a := range apps {
+		id := NumericID(1, 0, 1)
+		if a.Name == "replay.1" {
+			id++
+		}
+		data = binary.AppendUvarint(data, id<<1)
+		data = binary.AppendUvarint(data, a.Order)
+		data = binary.AppendVarint(data, a.Clock)
+		data = append(data, 0) // policy is in the catalog
+		data = binary.AppendUvarint(data, uint64(len(a.Points)))
+		for i, p := range a.Points {
+			data = append(data, 0) // row ID equals application ID
+			data = binary.AppendVarint(data, p.Timestamp)
+			data = binary.LittleEndian.AppendUint64(data, math.Float64bits(p.Value))
+			data = binary.AppendVarint(data, int64(a.Sequence[i]-a.Order))
+		}
+	}
+	data = binary.LittleEndian.AppendUint32(data, crc32.Checksum(data, applicationCRC))
+	path := filepath.Join(root, "placement-group-00000001", "core", "owner-000", "l0", "l0-00000000000000000001")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
 	}
 }
 

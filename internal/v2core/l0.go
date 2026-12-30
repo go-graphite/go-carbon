@@ -26,15 +26,26 @@ import (
 // So Config.L0Dir may put them on tmpfs, which keeps the same guarantee
 // without process or device writes.
 //
-// Version 3 files carry packed dictionary IDs in a compact wire form
-// (l0WireID): 5 uvarint bytes per application for up to 2^15 names per
-// vshard in the first 8 groups, where the packed ID itself takes 8. Version 1
-// files (catalog NumericIDs) stay readable; the daemon maps their IDs through
-// the producer catalog while it loads them, and core deletes them, like any
-// L0 file, once a durable seal covers them.
-const l0Magic = "V2L0\x03"
+// Version 4 predicts order, clock and sample time from the preceding
+// applications of the run. Versions 1 (catalog NumericIDs) and 3 (packed
+// dictionary IDs) remain readable through the same replay path.
+const (
+	l0Magic   = "V2L0\x04"
+	l0MagicV3 = "V2L0\x03"
+	l0MagicV1 = "V2L0\x01"
+)
 
-const l0MagicV1 = "V2L0\x01"
+// The low five tag bits hold an order delta of 1–31. Zero signals a
+// separate signed varint. Clock and time updates are signed varints too.
+// Without l0Full the application has no policy and consists of one row
+// with its application's ID and order. The full body uses the v3 layout
+// following the application header and leaves the time predictor alone.
+const (
+	l0OrderMask = 1<<5 - 1
+	l0Clock     = 1 << 5
+	l0Time      = 1 << 6
+	l0Full      = 1 << 7
+)
 
 // l0WireID reorders an engine ID so its uvarint is short: a NumericID is
 // id<<1; a packed ID sets bit 0, puts the vshard in bits 1-12, then a group
@@ -65,70 +76,91 @@ func l0ID(w uint64) (uint64, bool) {
 
 var l0Table = crc32.MakeTable(crc32.Castagnoli)
 
-// encodeL0 appends one file image of v's applications: magic, application
-// count, then per application ID, Order, Clock, policy bytes and points (ID
-// delta from the application, time, value bits, sequence delta from Order); a
-// CRC-32C of everything before it ends the file. Row segments encode straight
-// from their packed arrays: no row objects and no catalog lookups (LoadL0
-// resolves handles).
+// encodeL0 writes the magic, a fixed-width application count, the applications
+// and a CRC-32C. Row segments encode straight from their packed arrays:
+// no row objects and no catalog lookups (LoadL0 resolves handles).
 func encodeL0(dst []byte, v PendingView) []byte {
 	dst = append(dst[:0], l0Magic...)
-	apps := 0
-	for si := range v.segs {
-		s := &v.segs[si]
-		if s.cold != nil {
-			apps += len(s.cold)
-			continue
-		}
-		for pi := range s.packets {
-			pk := &s.packets[pi]
-			if pk.Flags&pendingMulti == 0 {
-				apps += int(pk.Rows)
-				continue
-			}
-			d := s.deltas[pk.Deltas : pk.Deltas+pk.Rows]
-			apps++
-			for k := 1; k < len(d); k++ {
-				if d[k] != d[k-1] {
-					apps++
-				}
-			}
-		}
-	}
-	dst = binary.AppendUvarint(dst, uint64(apps))
+	e := l0Encoder{dst: binary.LittleEndian.AppendUint64(dst, 0)}
 	for si := range v.segs {
 		s := &v.segs[si]
 		if s.cold != nil {
 			for i := range s.cold {
-				dst = appendL0Batch(dst, &s.cold[i])
+				e.batch(&s.cold[i])
 			}
 			continue
 		}
-		dst = s.appendL0(dst, v.durable)
+		s.appendL0(&e, v.durable)
 	}
-	return binary.LittleEndian.AppendUint32(dst, crc32.Checksum(dst, l0Table))
+	binary.LittleEndian.PutUint64(e.dst[len(l0Magic):], e.count)
+	return binary.LittleEndian.AppendUint32(e.dst, crc32.Checksum(e.dst, l0Table))
 }
 
-func appendL0Batch(dst []byte, b *coreBatch) []byte {
-	dst = binary.AppendUvarint(dst, l0WireID(b.ID))
-	dst = binary.AppendUvarint(dst, b.Order)
-	dst = binary.AppendVarint(dst, b.Clock)
-	dst = binary.AppendUvarint(dst, uint64(len(b.Policy)))
-	dst = append(dst, b.Policy...)
-	dst = binary.AppendUvarint(dst, uint64(len(b.Points)))
+type l0Encoder struct {
+	dst         []byte
+	count       uint64
+	order       uint64
+	clock, time int64
+}
+
+func (e *l0Encoder) header(id, order uint64, clock, t int64, full bool) {
+	dOrder := order - e.order
+	dClock := clock - e.clock
+	var tag byte
+	if dOrder <= l0OrderMask {
+		tag = byte(dOrder)
+	}
+	if dClock != 0 {
+		tag |= l0Clock
+	}
+	if full {
+		tag |= l0Full
+	} else if t != e.time {
+		tag |= l0Time
+	}
+	dst := binary.AppendUvarint(append(e.dst, tag), l0WireID(id))
+	if tag&l0OrderMask == 0 {
+		dst = binary.AppendVarint(dst, int64(dOrder))
+	}
+	if tag&l0Clock != 0 {
+		dst = binary.AppendVarint(dst, dClock)
+	}
+	if tag&l0Time != 0 {
+		dst = binary.AppendVarint(dst, t-e.time)
+		e.time = t
+	}
+	e.dst, e.order, e.clock = dst, order, clock
+	e.count++
+}
+
+func (e *l0Encoder) batch(b *coreBatch) {
+	if len(b.Policy) == 0 && len(b.Points) == 1 {
+		p := b.Points[0]
+		if p.ID == b.ID && p.Seq == b.Order {
+			e.header(b.ID, b.Order, b.Clock, p.Time, false)
+			e.dst = binary.LittleEndian.AppendUint64(e.dst, p.Bits)
+			return
+		}
+	}
+	e.header(b.ID, b.Order, b.Clock, 0, true)
+	e.dst = binary.AppendUvarint(e.dst, uint64(len(b.Policy)))
+	e.dst = append(e.dst, b.Policy...)
+	e.dst = binary.AppendUvarint(e.dst, uint64(len(b.Points)))
 	for _, p := range b.Points {
-		dst = binary.AppendVarint(dst, int64(p.ID-b.ID))
-		dst = binary.AppendVarint(dst, p.Time)
-		dst = binary.LittleEndian.AppendUint64(dst, p.Bits)
-		dst = binary.AppendVarint(dst, int64(p.Seq-b.Order))
+		e.row(b.ID, b.Order, p)
 	}
-	return dst
 }
 
-// appendL0 encodes a row segment's applications as appendL0Batch would their
-// decoded batches. Rows ascend, so one cursor walks the escapes. Head row
-// IDs (slots) are written as their durable IDs.
-func (s *pendingSegment) appendL0(dst []byte, durableOf func(uint64) uint64) []byte {
+func (e *l0Encoder) row(app, order uint64, p row) {
+	dst := binary.AppendVarint(e.dst, int64(p.ID-app))
+	dst = binary.AppendVarint(dst, p.Time)
+	dst = binary.LittleEndian.AppendUint64(dst, p.Bits)
+	e.dst = binary.AppendVarint(dst, int64(p.Seq-order))
+}
+
+// appendL0 encodes directly from a packed row segment. Rows ascend, so one
+// cursor walks the escapes. Head slots are written as durable IDs.
+func (s *pendingSegment) appendL0(e *l0Encoder, durableOf func(uint64) uint64) {
 	first := s.firstRow()
 	escape := sort.Search(len(s.escapes), func(i int) bool { return s.escapes[i].Row >= first })
 	var lastRaw, lastID uint64
@@ -159,28 +191,29 @@ func (s *pendingSegment) appendL0(dst []byte, durableOf func(uint64) uint64) []b
 			}
 			order := pk.FirstOrder + uint64(d)
 			app, t := idTime(pk, lo)
-			dst = binary.AppendUvarint(dst, l0WireID(app))
-			dst = binary.AppendUvarint(dst, order)
-			dst = binary.AppendVarint(dst, pk.Clock)
-			dst = append(dst, 0) // row applications carry no policy bytes
-			dst = binary.AppendUvarint(dst, uint64(hi-lo))
-			for k, id := lo, app; k < hi; k++ {
-				if k > lo {
-					id, t = idTime(pk, k)
-				}
-				seq := order
+			seq := func(k uint32) uint64 {
 				if pk.Flags&pendingSeq != 0 {
-					seq = s.seqs[pk.Seqs+k-pk.FirstRow]
+					return s.seqs[pk.Seqs+k-pk.FirstRow]
 				}
-				dst = binary.AppendVarint(dst, int64(id-app))
-				dst = binary.AppendVarint(dst, t)
-				dst = binary.LittleEndian.AppendUint64(dst, s.rows[k].Bits)
-				dst = binary.AppendVarint(dst, int64(seq-order))
+				return order
+			}
+			if hi-lo == 1 && seq(lo) == order {
+				e.header(app, order, pk.Clock, t, false)
+				e.dst = binary.LittleEndian.AppendUint64(e.dst, s.rows[lo].Bits)
+			} else {
+				e.header(app, order, pk.Clock, 0, true)
+				e.dst = binary.AppendUvarint(e.dst, 0) // no policy bytes
+				e.dst = binary.AppendUvarint(e.dst, uint64(hi-lo))
+				for k, id := lo, app; k < hi; k++ {
+					if k > lo {
+						id, t = idTime(pk, k)
+					}
+					e.row(app, order, row{ID: id, Time: t, Bits: s.rows[k].Bits, Seq: seq(k)})
+				}
 			}
 			lo = hi
 		}
 	}
-	return dst
 }
 
 var errL0Corrupt = errors.New("corrupt L0 run file")
@@ -188,10 +221,15 @@ var errL0Corrupt = errors.New("corrupt L0 run file")
 // decodeL0 returns the applications of one file image. Handles are left nil;
 // the owner resolves them through its catalog when it loads the rows.
 func decodeL0(b []byte) ([]coreBatch, error) {
-	if len(b) < len(l0Magic)+4 || (string(b[:len(l0Magic)]) != l0Magic && string(b[:len(l0Magic)]) != l0MagicV1) {
+	if len(b) < len(l0Magic)+4 {
 		return nil, errL0Corrupt
 	}
-	compact := b[len(l0Magic)-1] == l0Magic[len(l0Magic)-1]
+	version := string(b[:len(l0Magic)])
+	switch version {
+	case l0Magic, l0MagicV3, l0MagicV1:
+	default:
+		return nil, errL0Corrupt
+	}
 	body := b[:len(b)-4]
 	if crc32.Checksum(body, l0Table) != binary.LittleEndian.Uint32(b[len(b)-4:]) {
 		return nil, errL0Corrupt
@@ -216,19 +254,65 @@ func decodeL0(b []byte) ([]coreBatch, error) {
 		r = r[n:]
 		return v
 	}
-	count := uv()
-	if bad || count > uint64(len(r)) {
+	var count uint64
+	if version == l0Magic {
+		if len(r) < 8 {
+			return nil, errL0Corrupt
+		}
+		count, r = binary.LittleEndian.Uint64(r), r[8:]
+	} else {
+		count = uv()
+	}
+	// The shortest application is a full v4 header, ID and two zero
+	// lengths. Bound the allocation by bytes present in the file.
+	if bad || count > uint64(len(r)/4) {
 		return nil, errL0Corrupt
 	}
 	out := make([]coreBatch, count)
+	var order uint64
+	var clock, t int64
 	for i := range out {
 		b := &out[i]
-		b.ID, b.Order, b.Clock = uv(), uv(), sv()
-		if compact {
+		full := true
+		if version == l0Magic {
+			if len(r) == 0 {
+				return nil, errL0Corrupt
+			}
+			tag := r[0]
+			r = r[1:]
+			b.ID = uv()
+			delta := uint64(tag & l0OrderMask)
+			if delta == 0 {
+				delta = uint64(sv())
+			}
+			order += delta
+			if tag&l0Clock != 0 {
+				clock += sv()
+			}
+			full = tag&l0Full != 0
+			if tag&l0Time != 0 {
+				if full {
+					return nil, errL0Corrupt
+				}
+				t += sv()
+			}
+			b.Order, b.Clock = order, clock
+		} else {
+			b.ID, b.Order, b.Clock = uv(), uv(), sv()
+		}
+		if version != l0MagicV1 {
 			var ok bool
 			if b.ID, ok = l0ID(b.ID); !ok {
 				bad = true
 			}
+		}
+		if !full {
+			if bad || len(r) < 8 {
+				return nil, errL0Corrupt
+			}
+			b.Points = []row{{ID: b.ID, Time: t, Bits: binary.LittleEndian.Uint64(r), Seq: b.Order}}
+			r = r[8:]
+			continue
 		}
 		if n := uv(); !bad && n > 0 {
 			if n > uint64(len(r)) {
@@ -237,7 +321,7 @@ func decodeL0(b []byte) ([]coreBatch, error) {
 			b.Policy, r = slices.Clone(r[:n]), r[n:]
 		}
 		n := uv()
-		if bad || n > uint64(len(r)) {
+		if bad || n > uint64(len(r)/11) {
 			return nil, errL0Corrupt
 		}
 		b.Points = make([]row, n)
