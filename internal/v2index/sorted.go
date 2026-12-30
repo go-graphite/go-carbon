@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"sync"
 )
 
 // PublishSorted replaces all names, like Publish, from a sorted listing that
@@ -69,12 +68,4 @@ func invalidName[T string | []byte](name T) bool {
 		}
 	}
 	return false
-}
-
-func parallel(n int, fn func(i int)) {
-	var wg sync.WaitGroup
-	for i := range n {
-		wg.Go(func() { fn(i) })
-	}
-	wg.Wait()
 }

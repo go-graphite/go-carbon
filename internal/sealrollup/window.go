@@ -74,13 +74,6 @@ func NewVersions(c Config, recs []Version, timeFirst ...bool) *Versions {
 	return v
 }
 
-// WindowValue is the Whisper value of window w at coarse level a after every
-// event with order <= asOf. Sequence is the order the value was written at.
-func (f *Versions) WindowValue(a int, w int64, asOf uint64) (Sample, bool) {
-	v := f.valueAt(a, w, asOf)
-	return v.s, v.ok
-}
-
 // SlotValue is the content of physical slot s at coarse level a after every
 // stored version: the newest of its stored versions and of the computed values
 // of the windows that map to it.

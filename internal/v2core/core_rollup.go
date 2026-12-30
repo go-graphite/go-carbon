@@ -529,14 +529,6 @@ func (r *coreRollups) metric(id uint64, policy []byte) (*PolicyIdentity, error) 
 // freshMetadata is the committed state of a name no seal has installed yet.
 var freshMetadata = compactMetadata(RollupMetadata{Version: 1})
 
-// committed returns the scalars s starts from: its slot's, or fresh ones.
-func (r *coreRollups) committed(s *rollupStage) metricMetadata {
-	if s.fresh {
-		return freshMetadata
-	}
-	return r.meta[s.slot]
-}
-
 // rollupStage is one name's seal work. It is pointer-free, so the retained
 // stage buffer adds nothing for the GC to scan: the metric is
 // stageMetrics[i], the batches are batches[batch:batch+batches] of the
