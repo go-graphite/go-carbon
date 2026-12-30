@@ -45,9 +45,12 @@ func TestYoungPartReplayExact(t *testing.T) {
 		retain func(plannedRollupPart) (youngPart, error)
 		parts  []youngPart
 	}
+	var packedScratch []byte
 	arms := []replayArm{
 		{name: "scalar", retain: retainYoungPart},
-		{name: "packed", retain: retainYoungPacked},
+		{name: "packed", retain: func(plan plannedRollupPart) (youngPart, error) {
+			return retainYoungPackedWithScratch(plan, &packedScratch)
+		}},
 	}
 	for seal := range 3 {
 		seq := uint64(seal + 1)
@@ -92,20 +95,24 @@ func TestYoungPartReplayExact(t *testing.T) {
 		part.Spec.Source.Stream, part.Spec.Source.Incarnation, part.Spec.Source.Seq = "exact", v2part.PartID{1}, seq
 		deleted, _ := identities[1].DictID()
 		revived, _ := identities[2].DictID()
-		for _, segment := range part.Segments {
-			for i := range segment {
-				kv := &segment[i]
+		for i := range part.Segments {
+			segment := &part.Segments[i]
+			for j := range segment.tuples {
+				kv := &segment.tuples[j]
 				isDeleted := kv.vshard == identities[1].vshard && kv.rank == deleted
 				isRevived := kv.vshard == identities[2].vshard && kv.rank == revived
-				if kv.record != nil || seal != 2 || !isDeleted && !isRevived {
+				if kv.end == 0 || seal != 2 || !isDeleted && !isRevived {
 					continue
 				}
-				md, _, err := decodeRollupMetadataHeader(kv.value)
+				_, value := segment.payload(*kv)
+				md, _, err := decodeRollupMetadataHeader(value)
 				if err != nil {
 					t.Fatal(err)
 				}
 				md.Version, md.Expired, md.ResetOrder = 4, isDeleted, 2
-				kv.value = appendRollupMetadataSlim(nil, md)
+				kv.offset = len(segment.arena)
+				segment.arena = appendRollupMetadataSlim(segment.arena, md)
+				kv.end = len(segment.arena)
 			}
 		}
 		if seal == 2 {

@@ -11,6 +11,41 @@ import (
 	whisper "github.com/go-graphite/go-whisper"
 )
 
+func TestRouteIntoPreservesBatchPoints(t *testing.T) {
+	p, err := Prepare(config("10s:1h", Average, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const nanBits = 0x7ff8000000000030
+	points := []Sample{{Time: 103, Bits: nanBits, Sequence: 7}, {Time: 101, Bits: 1 << 63, Sequence: 2}}
+	original := slices.Clone(points)
+	var w Workspace
+	plan, err := p.RouteInto(nil, Frontier{}, []Batch{{Order: 1, Now: 110, Points: points}}, &w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(points, original) {
+		t.Fatalf("mutated batch points: got %+v, want %+v", points, original)
+	}
+	want := Record{Delta: Delta{Slot: 10, Order: 1, Sample: Sample{Time: 100, Bits: nanBits, Sequence: 1}}, Kind: KindRaw}
+	if !slices.Equal(plan.Records, []Record{want}) || plan.Versions != 0 || plan.Next.MaxTime != 103 {
+		t.Fatalf("unexpected multi-point plan: %+v", plan)
+	}
+
+	// Reuse the populated sorting workspace with a late singleton.
+	plan, err = p.RouteInto(plan.Records[:0], plan.Next, []Batch{
+		{Order: 2, Now: 111, Points: []Sample{points[1]}},
+		{Order: 3, Now: 112},
+	}, &w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Order, want.Sample.Sequence, want.Sample.Bits, want.Correction = 2, 2, 1<<63, true
+	if !slices.Equal(plan.Records, []Record{want}) || plan.Versions != 0 || plan.Next.Order != 3 || plan.Next.MaxTime != 103 {
+		t.Fatalf("unexpected singleton plan: %+v", plan)
+	}
+}
+
 func TestSealPlanFrontierCorrections(t *testing.T) {
 	c := config("1s:120,1m:1d", Sum, 0)
 	state := map[key]Sample{}

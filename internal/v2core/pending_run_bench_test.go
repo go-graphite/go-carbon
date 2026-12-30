@@ -100,7 +100,8 @@ func TestPendingRunSortByID(t *testing.T) {
 				keys[pos] = rng.Uint64N(span)<<32 | uint64(pos)
 			}
 			want := slices.Sorted(slices.Values(keys))
-			if got := sortByID(keys); !slices.Equal(got, want) {
+			sortByID(keys, make([]uint64, n))
+			if !slices.Equal(keys, want) {
 				t.Fatalf("n %d span %d: radix order differs from key order", n, span)
 			}
 		}

@@ -317,6 +317,8 @@ type pendingHead struct {
 	// runs cover positions [0, runEnd); view adds one for the rest.
 	runs   []pendingRun
 	runEnd int
+	// Radix scratch belongs to this head and never enters a PendingView.
+	sortScratch []uint64
 	// Identifies this head's outstanding merge. Resetting the head drops it;
 	// an owner may still finish that old merge, but cannot install its result.
 	merging <-chan []pendingRun
@@ -343,14 +345,14 @@ func (h *pendingHead) add(batches []coreBatch, lookup func(uint64) *ApplicationP
 	h.n += len(batches)
 }
 
-// pendingBlockRows caps one head block. A head's blocks start at 1,024 rows
-// and double up to this cap; every application packet fits one block.
-const pendingBlockRows = pendingPacketRows
+// pendingBlockRows bounds the usual head block. Blocks start at 1,024 rows
+// and double to this size. A larger packet gets a block sized to fit it.
+const pendingBlockRows = 8192
 
 // addRows copies applications a producer encoded as rows (Outbox) into fixed
 // blocks. Whole packets go into the open block; one that does not fit closes
 // it and starts the next. So each row is written once, a published block is
-// never reallocated, and a head allocates its rows plus at most one block.
+// never reallocated, and smaller blocks limit unused space at seal.
 func (h *pendingHead) addRows(src *pendingRows) {
 	if len(src.rows) == 0 {
 		return
@@ -368,7 +370,7 @@ func (h *pendingHead) addRows(src *pendingRows) {
 			if len(r.rows) > 0 {
 				h.closeOpen()
 			}
-			size := min(pendingBlockRows, 1024<<min(len(h.segs), 5))
+			size := pendingBlockRows >> max(0, 3-len(h.segs))
 			h.rows.rows = make([]pendingRow, 0, max(size, int(src.packets[lo].Rows)))
 			continue
 		}
@@ -425,18 +427,42 @@ func (h *pendingHead) addRun(v PendingView) {
 	if h.n >= 1<<32 {
 		panic("pending head beyond 2^32 positions")
 	}
-	r := pendingRun{hi: h.n}
-	v.IDs(h.runEnd, h.n, func(pos int, id uint64, cold *coreBatch) bool {
+	from := h.runEnd
+	h.runEnd = h.n
+	// Count the new row positions from segment lengths. Cold applications and
+	// wide-ID escapes are found directly and don't need space in the run.
+	n := 0
+	for i := len(v.segs) - 1; i >= 0; i-- {
+		s := &v.segs[i]
+		count := s.start + s.count - max(s.start, from)
+		if count <= 0 {
+			break
+		}
+		if s.cold != nil {
+			continue
+		}
+		n += count
+		first := s.firstRow() + uint32(s.count-count)
+		for j := len(s.escapes) - 1; j >= 0 && s.escapes[j].Row >= first; j-- {
+			if s.escapes[j].ID >= 1<<32 {
+				n--
+			}
+		}
+	}
+	if n == 0 {
+		return
+	}
+	r := pendingRun{hi: h.n, keys: make([]uint64, 0, n)}
+	v.IDs(from, h.n, func(pos int, id uint64, cold *coreBatch) bool {
 		if cold == nil && id < 1<<32 {
 			r.keys = append(r.keys, id<<32|uint64(pos))
 		}
 		return true
 	})
-	h.runEnd = h.n
-	if len(r.keys) == 0 {
-		return // cold applications and escapes only: Find reads them directly
+	if len(r.keys) >= pendingRadixMinKeys {
+		h.sortScratch = slices.Grow(h.sortScratch, len(r.keys))
 	}
-	r.keys = sortByID(r.keys)
+	sortByID(r.keys, h.sortScratch)
 	h.runs = append(h.runs, r)
 }
 
@@ -498,15 +524,17 @@ func (c *pendingCompaction) start(h *pendingHead) {
 	}
 }
 
-// sortByID orders keys that arrive in position order by their ID half with a
-// stable LSD radix (bytes that never vary are skipped), which leaves them in
-// full key order. It returns the slice holding the result.
-func sortByID(keys []uint64) []uint64 {
-	if len(keys) < 256 {
+const pendingRadixMinKeys = 256
+
+// sortByID orders keys that arrive in position order by their ID half using
+// stable radix passes. The result always stays in keys so views can pin it
+// while the head reuses scratch.
+func sortByID(keys, scratch []uint64) {
+	if len(keys) < pendingRadixMinKeys {
 		slices.Sort(keys)
-		return keys
+		return
 	}
-	src, dst := keys, make([]uint64, len(keys))
+	src, dst := keys, scratch[:len(keys)]
 	for shift := 32; shift < 64; shift += 8 {
 		var count [256]int
 		for _, k := range src {
@@ -526,7 +554,9 @@ func sortByID(keys []uint64) []uint64 {
 		}
 		src, dst = dst, src
 	}
-	return src
+	if &src[0] != &keys[0] {
+		copy(keys, src)
+	}
 }
 
 // mergeRuns joins an earlier run a and a later run b into new arrays.

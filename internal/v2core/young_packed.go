@@ -34,7 +34,7 @@ const youngIndexStride = 64
 
 func youngMetricID(shard uint16, local uint32) uint64 { return uint64(shard)<<32 | uint64(local) }
 
-func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
+func packYoungPart(plan plannedRollupPart, scratch *[]byte) (*packedYoungPart, error) {
 	if plan.Generation == 0 {
 		return nil, errors.New("packed young part requires ID keys")
 	}
@@ -47,9 +47,9 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 	d.Coverage.Policies = slices.Clone(d.Coverage.Policies)
 	var tuples int
 	for _, segment := range plan.Segments {
-		tuples += len(segment)
+		tuples += len(segment.tuples)
 	}
-	slab := make([]byte, 0, tuples*10)
+	slab := slices.Grow((*scratch)[:0], tuples*10)
 	partTime := d.Coverage.MaxTime
 	var prior uint64
 	var checkpoints []youngCheckpoint
@@ -59,8 +59,8 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 	var policy *v2part.SealedPolicy
 	for _, segment := range plan.Segments {
 		start := 0
-		for i, kv := range segment {
-			if kv.record != nil {
+		for i, kv := range segment.tuples {
+			if kv.end == 0 {
 				continue
 			}
 			// Reserve zero as the start of the delta stream. Dictionary ID
@@ -69,7 +69,8 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 			if key <= prior {
 				return nil, errYoungPacked
 			}
-			md, slim, err := decodeRollupMetadataHeader(kv.value)
+			_, value := segment.payload(kv)
+			md, slim, err := decodeRollupMetadataHeader(value)
 			if err != nil || !slim {
 				return nil, errors.New("packed young part requires slim metadata")
 			}
@@ -102,8 +103,8 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 				slab = appendRollupScalars(slab, &md, d.Source.MinOrder, partTime)
 			} else {
 				slab = append(slab, 0)
-				slab = binary.AppendUvarint(slab, uint64(len(kv.value)))
-				slab = append(slab, kv.value...)
+				slab = binary.AppendUvarint(slab, uint64(len(value)))
+				slab = append(slab, value...)
 				if md.Frontier.Policy != policy.Digest {
 					resolved, ok := v2part.ResolvePolicy(md.Frontier.Policy)
 					if !ok {
@@ -112,12 +113,11 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 					config = &resolved.Config
 				}
 			}
-			rows := segment[start:i]
+			rows := segment.tuples[start:i]
 			var orders v2part.OrderEncoding
 			if len(rows) > 1 && d.Source.Seq != 0 && summaryPolicy(*config, &md) {
 				orders, _ = sealOrderEncoding(i-start+1, func(j int) (*sealrollup.Record, []byte) {
-					kv := segment[start+j]
-					return kv.record, kv.value
+					return segment.payload(segment.tuples[start+j])
 				}, true)
 			}
 			if orders == v2part.SummaryOrders {
@@ -126,7 +126,7 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 			var runOrder uint64
 			raw := config.Archives[0]
 			for j, row := range rows {
-				r := row.record
+				r := &segment.records[row.offset]
 				stamp := r.Sample.Time
 				if stamp < math.MinInt64/4 || stamp > math.MaxInt64/4 {
 					return nil, errYoungPacked
@@ -138,7 +138,7 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 					if j%v2part.MaxDenseSlots == 0 {
 						runOrder = 0
 						for _, item := range rows[j:min(j+v2part.MaxDenseSlots, len(rows))] {
-							runOrder = max(runOrder, item.record.Order)
+							runOrder = max(runOrder, segment.records[item.offset].Order)
 						}
 					}
 					order = runOrder
@@ -157,17 +157,16 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 			}
 			start = i + 1
 		}
-		if start != len(segment) {
+		if start != len(segment.tuples) {
 			return nil, errors.New("packed young metric lacks an envelope")
 		}
-	}
-	// Release geometric append growth when the reservation missed the shape.
-	if cap(slab)-len(slab) > max(4096, len(slab)/16) {
-		slab = append(make([]byte, 0, len(slab)), slab...)
 	}
 	if policy == nil {
 		return nil, errYoungPacked
 	}
+	// The next part can reuse the workspace while readers pin this copy.
+	*scratch = slab[:0]
+	slab = append(make([]byte, 0, len(slab)), slab...)
 	d.Bytes = uint64(len(slab))
 	return &packedYoungPart{descriptor: d, slab: slab, group: group, policy: policy, checkpoints: checkpoints, hasExpiry: hasExpiry}, nil
 }
@@ -315,10 +314,7 @@ func (d *youngPackedDecoder) readDenseRecord(archive uint32) (sealrollup.Record,
 }
 
 func (p *packedYoungPart) openPacked(output v2part.PartID) (*mergeCursor, error) {
-	c, err := newYoungMemoryCursor(p.descriptor, output)
-	if err != nil {
-		return nil, err
-	}
+	c := newYoungMemoryCursor(p.descriptor, output)
 	d := p.packedDecoder()
 	c.readMemoryMetric = func(c *mergeCursor) (bool, error) {
 		ok, err := d.readMetric()
@@ -354,24 +350,16 @@ func (p *packedYoungPart) packedMetric(target uint64) ([]sealrollup.Record, Roll
 	return d.rows, d.md, d.key == target, nil
 }
 
-func newYoungMemoryCursor(d v2part.Descriptor, output v2part.PartID) (*mergeCursor, error) {
+func newYoungMemoryCursor(d v2part.Descriptor, output v2part.PartID) *mergeCursor {
 	scope := d.Scope
-	ident, err := scopePrefix(scope.Group, 0, scope.Partition, true)
-	if err != nil {
-		return nil, err
-	}
-	ident = append(append(ident, scope.Part[:]...), 0, 0, 0, 0)
 	return &mergeCursor{
-		part: output, seq: d.Source.Seq, ident: ident,
-		name: len(ident) - 4, tail: partKeyTail(true),
+		seq: d.Source.Seq,
 		key: v2part.Key{Group: scope.Group, Part: output, Partition: scope.Partition, ByID: true},
-	}, nil
+	}
 }
 
 func setYoungCursorRows(c *mergeCursor, shard uint16, local uint32, records []sealrollup.Record) error {
 	c.key.VShard, c.key.Local = shard, local
-	binary.BigEndian.PutUint16(c.ident[c.name-len(c.key.Part)-10:], shard)
-	binary.BigEndian.PutUint32(c.ident[c.name:], local)
 	c.memoryRecords = records
 	// Match the native seal writer's run boundaries, including versions
 	// sharing a slot at the end of a full run.

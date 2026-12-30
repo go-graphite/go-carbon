@@ -101,7 +101,7 @@ func BenchmarkSealSweep(b *testing.B) {
 					records := 0
 					for _, part := range plan.Parts {
 						for _, segment := range part.Segments {
-							for _, kv := range segment {
+							for kv := range segment.decoded() {
 								if kv.record != nil {
 									records++
 								}

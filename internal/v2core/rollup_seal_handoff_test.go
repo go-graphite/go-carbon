@@ -136,34 +136,96 @@ func TestSealHandoffByteDifferential(t *testing.T) {
 	t.Logf("parts=%d multi-lane parts=%d idle stages=%d multi-partition seals=%d mutations=%d", parts, multiSegment, idle, partitions, mutations)
 }
 
+func TestSealTupleOffsetsSurviveLaneGrowth(t *testing.T) {
+	drainRollupScratchPool()
+	defer drainRollupScratchPool()
+	const names = 32
+	r, batches := sealTimeOnlyFixture(t, names, 2, 1)
+	oldRecords := make([]sealrollup.Record, 2)
+	oldArena := make([]byte, 256)
+	rollupScratchPool <- &rollupScratch{lanes: []rollupLaneScratch{{
+		records: oldRecords[:0],
+		output:  rollupOutput{arena: oldArena[:0]},
+	}}}
+
+	plan, err := r.planParts(coreSealInput{Batches: batches})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Abort()
+	if len(plan.Parts) != 1 || len(plan.Parts[0].Segments) != 1 {
+		t.Fatal("expected one segment in one partition")
+	}
+	segment := plan.Parts[0].Segments[0]
+	if len(segment.records) != len(batches) || len(segment.arena) <= len(oldArena) ||
+		&segment.records[0] == &oldRecords[0] || &segment.arena[0] == &oldArena[0] {
+		t.Fatal("both lane buffers must grow")
+	}
+	clear(oldRecords)
+	clear(oldArena)
+
+	want := make(map[v2part.ID]map[int64]uint64, names)
+	for _, batch := range batches {
+		name := batch.Registered.metricName()
+		if want[name] == nil {
+			want[name] = map[int64]uint64{}
+		}
+		want[name][batch.Points[0].Time] = batch.Points[0].Bits
+	}
+	envelopes := 0
+	for kv := range segment.decoded() {
+		if kv.record == nil {
+			md, _, err := decodeRollupMetadataHeader(kv.value)
+			identity := r.identities.lookup(md.ID)
+			if err != nil || identity == nil || identity.metricName() != kv.name {
+				t.Fatalf("envelope offset for %s: ID=%d err=%v", kv.name, md.ID, err)
+			}
+			envelopes++
+			continue
+		}
+		point := kv.record.Sample
+		bits, ok := want[kv.name][point.Time]
+		if !ok || bits != point.Bits {
+			t.Fatalf("record offset for %s at %d: want %x, got %x", kv.name, point.Time, bits, point.Bits)
+		}
+		delete(want[kv.name], point.Time)
+	}
+	if envelopes != names || len(segment.tuples) != len(batches)+names {
+		t.Fatalf("got %d envelopes and %d tuples", envelopes, len(segment.tuples))
+	}
+}
+
 // checkHandoffMutations rewrites part with broken tuple order or key fields;
 // each must fail to write or change the part bytes. It returns the count run.
 func checkHandoffMutations(t *testing.T, dir string, part plannedRollupPart, want []byte) int {
 	t.Helper()
-	flat := slices.Concat(part.Segments...)
-	other := slices.IndexFunc(flat, func(kv plannedKV) bool { return kv.name != flat[0].name })
-	firstRecord := slices.IndexFunc(flat, func(kv plannedKV) bool { return kv.record != nil })
+	var flat []decodedPlannedKV
+	for _, segment := range part.Segments {
+		flat = slices.AppendSeq(flat, segment.decoded())
+	}
+	other := slices.IndexFunc(flat, func(kv decodedPlannedKV) bool { return kv.name != flat[0].name })
+	firstRecord := slices.IndexFunc(flat, func(kv decodedPlannedKV) bool { return kv.record != nil })
 	if other < 0 || firstRecord < 0 {
 		t.Fatal("mutation needs two metrics and a record")
 	}
-	mutate := map[string]func([]plannedKV){
-		"swap metrics": func(kvs []plannedKV) { kvs[0], kvs[other] = kvs[other], kvs[0] },
-		"swap last":    func(kvs []plannedKV) { n := len(kvs); kvs[n-1], kvs[n-2] = kvs[n-2], kvs[n-1] },
-		"slot":         func(kvs []plannedKV) { r := *kvs[firstRecord].record; r.Slot += 7; kvs[firstRecord].record = &r },
-		"archive":      func(kvs []plannedKV) { r := *kvs[firstRecord].record; r.Archive++; kvs[firstRecord].record = &r },
-		"metric": func(kvs []plannedKV) {
+	mutate := map[string]func([]decodedPlannedKV){
+		"swap metrics": func(kvs []decodedPlannedKV) { kvs[0], kvs[other] = kvs[other], kvs[0] },
+		"swap last":    func(kvs []decodedPlannedKV) { n := len(kvs); kvs[n-1], kvs[n-2] = kvs[n-2], kvs[n-1] },
+		"slot":         func(kvs []decodedPlannedKV) { r := *kvs[firstRecord].record; r.Slot += 7; kvs[firstRecord].record = &r },
+		"archive":      func(kvs []decodedPlannedKV) { r := *kvs[firstRecord].record; r.Archive++; kvs[firstRecord].record = &r },
+		"metric": func(kvs []decodedPlannedKV) {
 			kvs[firstRecord].name, kvs[firstRecord].vshard = flat[other].name, flat[other].vshard
 		},
-		"name":     func(kvs []plannedKV) { kvs[firstRecord].name = flat[other].name },
-		"vshard":   func(kvs []plannedKV) { kvs[firstRecord].vshard ^= 1 },
-		"envelope": func(kvs []plannedKV) { kvs[len(kvs)-1].value = append([]byte{1}, kvs[len(kvs)-1].value...) },
+		"name":     func(kvs []decodedPlannedKV) { kvs[firstRecord].name = flat[other].name },
+		"vshard":   func(kvs []decodedPlannedKV) { kvs[firstRecord].vshard ^= 1 },
+		"envelope": func(kvs []decodedPlannedKV) { kvs[len(kvs)-1].value = append([]byte{1}, kvs[len(kvs)-1].value...) },
 	}
 	n := 0
 	for name, f := range mutate {
 		kvs := slices.Clone(flat)
 		f(kvs)
 		path := filepath.Join(dir, "mutated.sst")
-		_, err := writePlannedRollupTuples(path, plannedRollupPart{Spec: part.Spec, Segments: [][]plannedKV{kvs}})
+		_, err := writePlannedRollupTuples(path, plannedRollupPart{Spec: part.Spec, Segments: []plannedSegment{testPlannedSegment(kvs)}})
 		if err == nil {
 			got, _ := os.ReadFile(path)
 			if bytes.Equal(got, want) {

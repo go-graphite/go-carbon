@@ -33,7 +33,7 @@ func retainYoungPart(plan plannedRollupPart) (youngPart, error) {
 	v2part.RegisterPolicies(plan.Spec.Policies)
 	var records, metrics, envelopeBytes int
 	for _, segment := range plan.Segments {
-		for _, kv := range segment {
+		for kv := range segment.decoded() {
 			if kv.record == nil {
 				metrics++
 				envelopeBytes += len(kv.value)
@@ -50,7 +50,7 @@ func retainYoungPart(plan plannedRollupPart) (youngPart, error) {
 	}
 	p.descriptor.DictGeneration = plan.Generation
 	for _, segment := range plan.Segments {
-		for _, kv := range segment {
+		for kv := range segment.decoded() {
 			if kv.record != nil {
 				p.records = append(p.records, *kv.record)
 				continue
@@ -75,10 +75,7 @@ func (p *youngPart) metric(i int) (youngPartMetric, []sealrollup.Record, []byte)
 }
 
 func (p *youngPart) openScalar(output v2part.PartID) (*mergeCursor, error) {
-	c, err := newYoungMemoryCursor(p.descriptor, output)
-	if err != nil {
-		return nil, err
-	}
+	c := newYoungMemoryCursor(p.descriptor, output)
 	i := 0
 	c.readMemoryMetric = func(c *mergeCursor) (bool, error) {
 		if i >= len(p.metrics) {
@@ -99,7 +96,7 @@ func mergeYoungParts(path string, parts []youngPart, retire, bound int64, prefix
 	for i := range parts {
 		inputs[i] = parts[i].descriptor
 	}
-	return mergePartStreams(context.Background(), path, inputs, retire, bound, prefix, nil, identities.partDict(), identities,
+	return mergePartStreams(context.Background(), path, inputs, retire, bound, prefix, true, nil, identities.partDict(), identities,
 		func(i int, output v2part.PartID) (*mergeCursor, error) {
 			p := &parts[i]
 			if p.packed != nil {
@@ -110,7 +107,12 @@ func mergeYoungParts(path string, parts []youngPart, retire, bound int64, prefix
 }
 
 func retainYoungPacked(plan plannedRollupPart) (youngPart, error) {
-	packed, err := packYoungPart(plan)
+	var scratch []byte
+	return retainYoungPackedWithScratch(plan, &scratch)
+}
+
+func retainYoungPackedWithScratch(plan plannedRollupPart, scratch *[]byte) (youngPart, error) {
+	packed, err := packYoungPart(plan, scratch)
 	if err != nil {
 		return youngPart{}, err
 	}

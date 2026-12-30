@@ -24,9 +24,10 @@ type rollupScratch struct {
 	stageMetrics []*PolicyIdentity
 	samples      []sealrollup.Sample
 	batches      []sealrollup.Batch
-	files        map[string][][]plannedKV
+	files        map[string][]plannedSegment
 	coverage     map[string]*rollupCoverage
 	arena        []byte
+	youngSlab    []byte // encoder workspace, copied before publication
 	lanes        []rollupLaneScratch
 }
 

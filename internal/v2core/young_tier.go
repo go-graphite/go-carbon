@@ -82,11 +82,15 @@ func (o *coreOwner) tryPublishYoung(plan coreSealPlan, points int, next coreFron
 				goto spill
 			}
 		}
+		scratch := plan.youngScratch
+		if scratch == nil {
+			scratch = new([]byte)
+		}
 		for _, part := range plan.Parts {
 			part.Spec.Source.Incarnation = o.partSource.Incarnation
 			part.Spec.Source.Stream = o.partSource.Stream
 			part.Spec.Source.Seq = next.NextPart
-			p, err := packYoungPart(part)
+			p, err := packYoungPart(part, scratch)
 			if err != nil || p.hasExpiry {
 				// Idle expiry is a state change without an L0 application.
 				// The disk writer also handles unsupported packed formats.
@@ -260,7 +264,7 @@ func (o *coreOwner) installYoungPrefix(seals []*youngSeal, stop <-chan struct{})
 			if e != nil {
 				return e
 			}
-			d, err = mergePartStreams(context.Background(), path, inputs, retire, bound, o.oldestInScope(inputs), stop,
+			d, err = mergePartStreams(context.Background(), path, inputs, retire, bound, o.oldestInScope(inputs), true, stop,
 				o.rollups.identities.partDict(), o.rollups.identities, func(i int, output v2part.PartID) (*mergeCursor, error) {
 					return parts[i].openPacked(output)
 				})

@@ -3,6 +3,7 @@ package v2core
 import (
 	"bytes"
 	"encoding/binary"
+	"iter"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -55,7 +56,7 @@ func (r *coreRollups) plan(in coreSealInput) (byteSealPlan, error) {
 // planner's stages: records by address, envelopes by name. The reference key
 // builder takes the name and vshard from that metric, not from the tuple, so a
 // tuple carrying the wrong name or vshard changes the reference bytes.
-func plannedOwners(r *coreRollups) func(plannedKV) *PolicyIdentity {
+func plannedOwners(r *coreRollups) func(decodedPlannedKV) *PolicyIdentity {
 	byRecord := map[*sealrollup.Record]*PolicyIdentity{}
 	byName := map[v2part.ID]*PolicyIdentity{}
 	for i := range r.lanes {
@@ -69,7 +70,7 @@ func plannedOwners(r *coreRollups) func(plannedKV) *PolicyIdentity {
 			byName[m.metricName()] = m
 		}
 	}
-	return func(kv plannedKV) *PolicyIdentity {
+	return func(kv decodedPlannedKV) *PolicyIdentity {
 		if kv.record != nil {
 			return byRecord[kv.record]
 		}
@@ -79,7 +80,7 @@ func plannedOwners(r *coreRollups) func(plannedKV) *PolicyIdentity {
 
 // expandPlannedParts is the pre-handoff key builder, kept as the reference
 // byte path: one full GCP3 key per record and per envelope.
-func expandPlannedParts(parts []plannedRollupPart, owner func(plannedKV) *PolicyIdentity) ([]byteSealFile, []v2part.Spec) {
+func expandPlannedParts(parts []plannedRollupPart, owner func(decodedPlannedKV) *PolicyIdentity) ([]byteSealFile, []v2part.Spec) {
 	var files []byteSealFile
 	var specs []v2part.Spec
 	for _, part := range parts {
@@ -90,7 +91,7 @@ func expandPlannedParts(parts []plannedRollupPart, owner func(plannedKV) *Policy
 		}
 		var file byteSealFile
 		for _, segment := range part.Segments {
-			for _, kv := range segment {
+			for kv := range segment.decoded() {
 				m := owner(kv)
 				if m == nil {
 					panic("planned tuple without a planner stage")
@@ -165,4 +166,47 @@ func writePlannedRollupPart(path string, file byteSealFile, spec v2part.Spec) (v
 	}
 	d.VShards = shards
 	return d, d.Validate()
+}
+
+// decodedPlannedKV is the logical tuple used by the independent key oracle.
+type decodedPlannedKV struct {
+	name   v2part.ID
+	record *sealrollup.Record
+	value  []byte
+	vshard uint16
+	rank   uint32
+}
+
+func (s plannedSegment) decoded() iter.Seq[decodedPlannedKV] {
+	return func(yield func(decodedPlannedKV) bool) {
+		for _, kv := range s.tuples {
+			record, value := s.payload(kv)
+			var name v2part.ID
+			if len(s.names) != 0 {
+				name = s.name(kv)
+			}
+			if !yield(decodedPlannedKV{name: name, record: record, value: value, vshard: kv.vshard, rank: kv.rank}) {
+				return
+			}
+		}
+	}
+}
+
+// testPlannedSegment builds hand-written or mutated tuples for writer tests.
+func testPlannedSegment(tuples []decodedPlannedKV) plannedSegment {
+	out := plannedSegment{tuples: make([]plannedKV, 0, len(tuples))}
+	for _, kv := range tuples {
+		tuple := plannedKV{name: uint32(len(out.names)), rank: kv.rank, vshard: kv.vshard}
+		out.names = append(out.names, kv.name)
+		if kv.record != nil {
+			tuple.offset = len(out.records)
+			out.records = append(out.records, *kv.record)
+		} else {
+			tuple.offset = len(out.arena)
+			out.arena = append(out.arena, kv.value...)
+			tuple.end = len(out.arena)
+		}
+		out.tuples = append(out.tuples, tuple)
+	}
+	return out
 }

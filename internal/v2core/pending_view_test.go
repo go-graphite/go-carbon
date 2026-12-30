@@ -137,6 +137,46 @@ func TestPendingCompactionLifetime(t *testing.T) {
 	checkPendingView(t, 19, v, s.packets[1])
 }
 
+func TestPendingRunScratchKeepsPublishedViews(t *testing.T) {
+	const n = 512
+	lookup := func(uint64) *ApplicationPolicy { return nil }
+	var h pendingHead
+	publish := func(firstID, firstOrder uint64) PendingView {
+		var src pendingRows
+		for i := range n {
+			order := firstOrder + uint64(i)
+			src.startApplication(order, 1, 1, 1)
+			// IDs vary in just one byte, so the radix result lands in scratch.
+			src.addRow(firstID+uint64(i%2), 1, uint64(i), order)
+		}
+		src.closePacket()
+		h.addRows(&src)
+		return h.view(lookup)
+	}
+	check := func(v PendingView, id uint64, start int) {
+		t.Helper()
+		got, err := v.Find([]uint64{id}, func(*Batch) (bool, error) { return false, nil })
+		if err != nil || len(got) != n/2 {
+			t.Fatalf("Find(%d): %d positions, want %d, error %v", id, len(got), n/2, err)
+		}
+		for i, pos := range got {
+			if want := start + 2*i; pos != want {
+				t.Fatalf("Find(%d) position %d: got %d, want %d", id, i, pos, want)
+			}
+		}
+	}
+	pinned := publish(1, 1)
+	check(pinned, 1, 0)
+	next := publish(3, n+1)
+	var compaction pendingCompaction
+	compaction.start(&h)
+	compaction.wait(&h)
+	check(pinned, 1, 0)
+	check(next, 3, n)
+	check(h.view(lookup), 1, 0)
+	check(h.view(lookup), 3, n)
+}
+
 func samePendingApp(got, want *coreBatch) bool {
 	return got.ID == want.ID && got.Order == want.Order && got.Clock == want.Clock &&
 		got.Registered == want.Registered &&

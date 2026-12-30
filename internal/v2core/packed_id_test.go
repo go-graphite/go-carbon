@@ -101,13 +101,20 @@ func TestPolicyCatalogPackedIdentities(t *testing.T) {
 			same = append(same, name)
 		}
 	}
-	for i, d := range []uint32{0, 255, 256, 511, 512, 70000} {
+	slots := []uint32{0, 255, 256, 511, 512, 70000}
+	for i, d := range slots {
 		_, raw := rollupTestPolicy(t, same[i], "1s:1d", sealrollup.Last, .5)
-		if _, err := c.intern(PackID(g, want, d), same[i], raw); err != nil {
-			t.Fatal(err)
+		for range 2 {
+			wg.Go(func() {
+				h, err := c.intern(PackID(g, want, d), same[i], raw)
+				if err != nil || c.lookup(PackID(g, want, d)) != h {
+					t.Errorf("publish ID %d: %v", d, err)
+				}
+			})
 		}
 	}
-	for i, d := range []uint32{0, 255, 256, 511, 512, 70000} {
+	wg.Wait()
+	for i, d := range slots {
 		if h := c.lookup(PackID(g, want, d)); h == nil || h.Name() != same[i] {
 			t.Fatalf("dict ID %d: page slot aliased (%v)", d, h)
 		}
@@ -118,7 +125,7 @@ func TestPolicyCatalogPackedIdentities(t *testing.T) {
 	if _, err := c.intern(7, "numeric.name", raw); !errors.Is(err, errNumericWithDict) {
 		t.Fatalf("NumericID with a dictionary: %v, want refusal", err)
 	}
-	for _, d := range []uint32{0, 255, 256, 511, 512, 70000} {
+	for _, d := range slots {
 		h := c.lookup(PackID(g, want, d))
 		if r := h.rowID(); r == 0 || r > math.MaxUint32 || c.rowLookup(r) != h || c.lookup(r) != nil || durableID(r, c.rowLookup) != h.id {
 			t.Fatalf("dict ID %d: row slot %d does not map back", d, r)
@@ -136,6 +143,26 @@ func TestPolicyCatalogPackedIdentities(t *testing.T) {
 	}
 	if label, ok := again.packedGroup(PackID(g, 0, 0)); !ok || label != "test" {
 		t.Fatalf("reopened label of %d: %q %v", g, label, ok)
+	}
+}
+
+func TestPackedIdentitySlabPublication(t *testing.T) {
+	var page policyVPage
+	var want [256]*PolicyIdentity
+	for _, id := range []uint32{7, 8, 63, 64, 255, 0} {
+		h := page.allocIdentity(id)
+		h.id = uint64(id) + 1
+		if got := page.identity(id); got != nil {
+			t.Fatalf("unpublished slot %d returned a handle", id)
+		}
+		want[id] = h
+		page.publishIdentity(id)
+		for i, expected := range want {
+			got := page.identity(uint32(i))
+			if got != expected || (got != nil && got.id != uint64(i)+1) {
+				t.Fatalf("slot %d after publishing %d: wrong identity", i, id)
+			}
+		}
 	}
 }
 
@@ -168,7 +195,7 @@ func TestPackedPagesHeap(t *testing.T) {
 		g, _ := c.GroupIndex("test")
 		for i := 0; i < n; i++ {
 			v := uint16(i % partsformat.VirtualShards)
-			_ = c.packedSlot(PackID(g, v, uint32(i/partsformat.VirtualShards)), true)
+			_ = c.packedPage(PackID(g, v, uint32(i/partsformat.VirtualShards)), true)
 		}
 	})
 	t.Log(fmt.Sprintf("names=%d numeric=%d B (%.2f B/name) packed=%d B (%.2f B/name) delta=%+d B (%+.2f B/name)",
@@ -183,7 +210,10 @@ func BenchmarkPolicyCatalogLookup(b *testing.B) {
 	h := &PolicyIdentity{}
 	for id := uint64(1); id <= n; id++ {
 		c.idPage(id>>10, true)[id&1023].Store(h)
-		c.packedSlot(PackID(g, uint16(id%partsformat.VirtualShards), uint32(id/partsformat.VirtualShards)), true).Store(h)
+		local := uint32(id / partsformat.VirtualShards)
+		p := c.packedPage(PackID(g, uint16(id%partsformat.VirtualShards), local), true)
+		p.allocIdentity(local)
+		p.publishIdentity(local)
 	}
 	// The same pseudo-random order for both: real lookups are not sequential.
 	at := func(i int) uint64 { return uint64(i)*2654435761%n + 1 }

@@ -4,6 +4,7 @@ import (
 	"unsafe"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 // sealScratchBytes is the transient memory a held plan uses, by element
@@ -26,13 +27,11 @@ func sealScratchBytes(r *coreRollups) (total, pointerful int) {
 		l := &r.lanes[i]
 		add(len(l.ranked), unsafe.Sizeof(rollupRankRef{}), false)
 		add(len(l.records), unsafe.Sizeof(sealrollup.Record{}), false)
-		for _, c := range l.chunks {
-			add(len(c), unsafe.Sizeof(sealrollup.Record{}), false)
-		}
 		for _, f := range l.output.files {
-			add(len(*f), unsafe.Sizeof(plannedKV{}), true)
+			add(len(*f), unsafe.Sizeof(plannedKV{}), false)
 		}
 		add(len(l.output.arena), 1, false)
+		add(len(l.output.names), unsafe.Sizeof(v2part.ID("")), true)
 	}
 	return total, pointerful
 }

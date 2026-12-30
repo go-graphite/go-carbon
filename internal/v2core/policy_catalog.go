@@ -96,8 +96,8 @@ type PolicyCatalog struct {
 }
 type policyCatalogShard struct {
 	mu        sync.Mutex
-	schemas   map[[32]byte]*PolicyIdentity
-	encodings map[string]*PolicyIdentity
+	schemas   map[[32]byte]*sealrollup.Prepared
+	encodings map[string]*policyDefinition
 }
 
 // Definition returns a caller-owned copy of the canonical journal definition.
@@ -210,10 +210,25 @@ func (h *PolicyIdentity) matchesNameBytes(name []byte) bool {
 	return ok && e.ID+1 == h.dictID.Load()
 }
 
-func detachedPolicy(id uint64, p RollupPolicy, raw []byte, prepared *sealrollup.Prepared) *PolicyIdentity {
+func newPolicyDefinition(p RollupPolicy, raw []byte, prepared *sealrollup.Prepared) *policyDefinition {
 	name, _ := json.Marshal(string(p.Name))
 	suffix := bytes.Clone(raw[len(`{"Name":`)+len(name)-1:])
-	return (&PolicyIdentity{id: id, policy: policyName{policyDefinition: &policyDefinition{suffix: suffix, prepared: prepared, Group: p.Group}}, plain: canonicalNameEnd(raw) > 0, vshard: partsformat.Route(p.Name), nameHash: namefp.Hash(string(p.Name)), route: uint32(namefp.Route(p.Name) >> 32)}).withName(string(p.Name))
+	return &policyDefinition{suffix: suffix, prepared: prepared, Group: p.Group}
+}
+
+func (h *PolicyIdentity) initIdentity(c *PolicyCatalog, id uint64, name string, def *policyDefinition, vshard uint16, plain bool) *PolicyIdentity {
+	h.catalog = c
+	h.id = id
+	h.policy = policyName{def}
+	h.plain = plain
+	h.vshard = vshard
+	h.nameHash = namefp.Hash(name)
+	h.route = uint32(namefp.Route(name) >> 32)
+	return h.withName(name)
+}
+
+func detachedPolicy(id uint64, p RollupPolicy, raw []byte, prepared *sealrollup.Prepared) *PolicyIdentity {
+	return new(PolicyIdentity).initIdentity(nil, id, string(p.Name), newPolicyDefinition(p, raw, prepared), partsformat.Route(p.Name), canonicalNameEnd(raw) > 0)
 }
 
 func policyIdentityMatches(old *PolicyIdentity, name string, definition []byte) (*PolicyIdentity, error) {
@@ -242,31 +257,35 @@ func policyIdentityMatches(old *PolicyIdentity, name string, definition []byte) 
 // identity that parts read back under the packed one.
 var errNumericWithDict = errors.New("v2core: NumericID in a store with a name dictionary; admit names with AdmitIdentity or PackedID")
 
-func (c *PolicyCatalog) publish(h *PolicyIdentity) (*PolicyIdentity, error) {
-	var slot *atomic.Pointer[PolicyIdentity]
-	if IsPackedID(h.id) {
-		if !c.packedMatches(h) {
-			return nil, errors.New("v2core: packed ID names another group or vshard")
-		}
-		// The row slot is fixed by the page before the identity is visible,
-		// so every head row a reader of h writes maps back; a publication
-		// that loses the race computed the winner's slot.
-		page := c.packedPage(h.id, true)
-		if page == nil {
-			return nil, errors.New("v2core: packed identity slots exhausted")
-		}
-		h.slot = page.slot | uint32(h.id&255)
-		slot = &page.ids[h.id&255]
-	} else {
-		if c.partDict() != nil {
-			return nil, errNumericWithDict
-		}
-		slot = &c.idPage(h.id>>10, true)[h.id&1023]
+func (c *PolicyCatalog) publishNumeric(h *PolicyIdentity) (*PolicyIdentity, error) {
+	if c.partDict() != nil {
+		return nil, errNumericWithDict
 	}
+	slot := &c.idPage(h.id>>10, true)[h.id&1023]
 	if slot.CompareAndSwap(nil, h) {
 		return h, nil
 	}
 	return policyIdentityMatches(slot.Load(), string(h.metricName()), h.definitionBytes())
+}
+
+// intern holds the construction lock for vshard and checked for an existing
+// identity. Every writer of a valid packed ID must hold this same lock.
+func (c *PolicyCatalog) registerIdentity(id uint64, name string, def *policyDefinition, vshard uint16, plain bool) (*PolicyIdentity, error) {
+	if !IsPackedID(id) {
+		return c.publishNumeric(new(PolicyIdentity).initIdentity(c, id, name, def, vshard, plain))
+	}
+	if !c.packedMatches(id, def.Group, vshard) {
+		return nil, errors.New("v2core: packed ID names another group or vshard")
+	}
+	page := c.packedPage(id, true)
+	if page == nil {
+		return nil, errors.New("v2core: packed identity slots exhausted")
+	}
+	local := uint32(id)
+	h := page.allocIdentity(local).initIdentity(c, id, name, def, vshard, plain)
+	h.slot = page.slot | local&255
+	page.publishIdentity(local)
+	return h, nil
 }
 
 func (c *PolicyCatalog) intern(id uint64, name string, definition []byte) (*PolicyIdentity, error) {
@@ -288,10 +307,11 @@ func (c *PolicyCatalog) intern(id uint64, name string, definition []byte) (*Poli
 			routeName = string(p.Name)
 		}
 	}
-	slot := &c.shards[partsformat.Route(partsformat.ID(routeName))]
+	vshard := partsformat.Route(partsformat.ID(routeName))
+	slot := &c.shards[vshard]
 	shard := slot.Load()
 	if shard == nil {
-		fresh := &policyCatalogShard{schemas: make(map[[32]byte]*PolicyIdentity), encodings: make(map[string]*PolicyIdentity)}
+		fresh := &policyCatalogShard{schemas: make(map[[32]byte]*sealrollup.Prepared), encodings: make(map[string]*policyDefinition)}
 		if slot.CompareAndSwap(nil, fresh) {
 			shard = fresh
 		} else {
@@ -312,9 +332,7 @@ func (c *PolicyCatalog) intern(id uint64, name string, definition []byte) (*Poli
 			if name != "" && name != string(definition[start:nameEnd]) {
 				return nil, errors.New("noncanonical rollup policy")
 			}
-			ownedName := string(definition[start:nameEnd])
-			h := (&PolicyIdentity{catalog: c, vshard: partsformat.Route(partsformat.ID(ownedName)), id: id, policy: policyName{policyDefinition: template.policy.policyDefinition}, plain: true, nameHash: namefp.Hash(ownedName), route: uint32(namefp.Route(ownedName) >> 32)}).withName(ownedName)
-			return c.publish(h)
+			return c.registerIdentity(id, string(definition[start:nameEnd]), template, vshard, true)
 		}
 	}
 	var p RollupPolicy
@@ -332,30 +350,25 @@ func (c *PolicyCatalog) intern(id uint64, name string, definition []byte) (*Poli
 	if err != nil {
 		return nil, err
 	}
-	var prepared *sealrollup.Prepared
-	if old := shard.schemas[digest]; old != nil {
-		p.Config = old.schema()
-		prepared = old.policy.prepared
-	} else {
+	prepared := shard.schemas[digest]
+	if prepared == nil {
 		prepared, err = sealrollup.Prepare(p.Config)
 		if err != nil {
 			return nil, err
 		}
 	}
-	h := detachedPolicy(id, p, canonical, prepared)
-	key := string(h.policy.suffix)
-	shared, _ := c.definitions.LoadOrStore(key, h.policy.policyDefinition)
-	h.policy.policyDefinition = shared.(*policyDefinition)
-	h.catalog = c
+	def := newPolicyDefinition(p, canonical, prepared)
+	shared, _ := c.definitions.LoadOrStore(string(def.suffix), def)
+	def = shared.(*policyDefinition)
 
 	if nameEnd > 0 && len(shard.encodings) < 64 {
-		shard.encodings[string(canonical[nameEnd:])] = h
+		shard.encodings[string(canonical[nameEnd:])] = def
 	}
 	// Schema reuse is bounded; it does not keep a second all-name directory.
 	if len(shard.schemas) < 64 {
-		shard.schemas[digest] = h
+		shard.schemas[digest] = def.prepared
 	}
-	return c.publish(h)
+	return c.registerIdentity(id, string(p.Name), def, vshard, nameEnd > 0)
 }
 
 // idPage returns an epoch-owned page. Directory growth copies pointers only;
@@ -446,7 +459,7 @@ func (c *PolicyCatalog) durableRow(id uint64) uint64 {
 func (c *PolicyCatalog) rowLookup(id uint64) *PolicyIdentity {
 	if id <= math.MaxUint32 {
 		if p := c.rowPage(id >> 8); p != nil {
-			if h := p.ids[id&255].Load(); h != nil {
+			if h := p.identity(uint32(id)); h != nil {
 				return h
 			}
 		}
@@ -456,8 +469,8 @@ func (c *PolicyCatalog) rowLookup(id uint64) *PolicyIdentity {
 
 func (c *PolicyCatalog) lookup(id uint64) *PolicyIdentity {
 	if IsPackedID(id) {
-		if slot := c.packedSlot(id, false); slot != nil {
-			return slot.Load()
+		if p := c.packedPage(id, false); p != nil {
+			return p.identity(uint32(id))
 		}
 		return nil
 	}

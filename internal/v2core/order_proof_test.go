@@ -400,7 +400,7 @@ func orderProofPlanned(r *coreRollups, out *coreSealPlan) {
 		p.begin()
 		for _, part := range parts {
 			for _, segment := range part.Segments {
-				for _, kv := range segment {
+				for kv := range segment.decoded() {
 					if kv.record != nil {
 						p.record(string(kv.name), *kv.record)
 						continue
