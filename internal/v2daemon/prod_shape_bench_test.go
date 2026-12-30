@@ -22,11 +22,18 @@ import (
 // pacing: a synchronous barrier replaces each 10-second wall-clock seal.
 // Use -benchtime=1x. V2_PROD_SHAPE_PROFILE names an optional output directory.
 func BenchmarkProdShapeWrite(b *testing.B) {
-	b.Run("prod", func(b *testing.B) { benchmarkProdShapeWrite(b, 1_616_000) })
-	b.Run("dense", func(b *testing.B) { benchmarkProdShapeWrite(b, 30_000_000) })
+	b.Run("prod", func(b *testing.B) { benchmarkProdShapeWrite(b, 1_616_000, false) })
+	b.Run("dense", func(b *testing.B) { benchmarkProdShapeWrite(b, 30_000_000, false) })
 }
 
-func benchmarkProdShapeWrite(b *testing.B, pointsPerMinute int) {
+func BenchmarkYoungPartCensus(b *testing.B) {
+	if os.Getenv("V2_YOUNG_PART_CENSUS") == "" {
+		b.Skip("set V2_YOUNG_PART_CENSUS=1 and -benchtime=1x for the paced replay")
+	}
+	benchmarkProdShapeWrite(b, 1_616_000, true)
+}
+
+func benchmarkProdShapeWrite(b *testing.B, pointsPerMinute int, paced bool) {
 	const (
 		nameCount      = 1_000_000
 		sealsPerMinute = 6
@@ -70,11 +77,26 @@ func benchmarkProdShapeWrite(b *testing.B, pointsPerMinute int) {
 		l0Dir = filepath.Join(scratch, "runs")
 	}
 	ledger := newProdShapeLedger()
+	startClock := time.Now().Truncate(24 * time.Hour).Add(6 * time.Hour).Unix()
+	sealInterval := time.Hour
+	partWritten := ledger.partWritten
+	var census *youngPartCensus
+	if paced {
+		if b.N != 1 {
+			b.Fatal("paced replay requires -benchtime=1x")
+		}
+		sealInterval = 10 * time.Second
+		census = newYoungPartCensus(startClock+warmSeals*10, 20)
+		partWritten = func(path string, d v2part.Descriptor, inputs []v2part.Descriptor) {
+			census.observe(d, inputs)
+			ledger.partWritten(path, d, inputs)
+		}
+	}
 	s, err := Open(root, Config{
 		Layer: 3, Producers: 1, Shards: owners, MaxPendingRows: 4096,
-		GroupInterval: time.Hour, SealInterval: time.Hour, SealMaxRows: 2 << 20,
+		GroupInterval: time.Hour, SealInterval: sealInterval, SealMaxRows: 2 << 20,
 		L0Dir: l0Dir,
-		Hooks: v2core.Hooks{Identities: r.Identities, IDKeys: true, PublishPending: r.PublishPending, PartWritten: ledger.partWritten},
+		Hooks: v2core.Hooks{Identities: r.Identities, IDKeys: true, PublishPending: r.PublishPending, PartWritten: partWritten},
 	})
 	if err != nil {
 		r.Close()
@@ -92,8 +114,11 @@ func benchmarkProdShapeWrite(b *testing.B, pointsPerMinute int) {
 	}}
 	batchNames := make([]string, packetSize)
 	batchPoints := make([]points.Point, packetSize)
-	startClock := time.Now().Truncate(24 * time.Hour).Add(6 * time.Hour).Unix()
+	startWall := time.Now()
 	seal := func(tick int) {
+		if paced {
+			time.Sleep(time.Until(startWall.Add(time.Duration(tick) * sealInterval)))
+		}
 		clock := startClock + int64(tick)*10
 		end := (tick + 1) * pointsPerMinute / sealsPerMinute
 		for off := tick * pointsPerMinute / sealsPerMinute; off < end; off += packetSize {
@@ -195,6 +220,9 @@ func benchmarkProdShapeWrite(b *testing.B, pointsPerMinute int) {
 	b.ReportMetric(float64(liveParts), "live-parts")
 	b.ReportMetric(float64(after.SealNames-before.SealNames)/float64(n), "seal-names/point")
 	ledger.report(b, n, beforeParts, beforeFiles, prodShapeMetadataFiles(b, root), before, after, beforeIO, afterIO)
+	if paced {
+		census.report(b)
+	}
 }
 
 func prodShapeCPU(b *testing.B) float64 {

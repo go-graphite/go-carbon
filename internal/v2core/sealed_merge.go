@@ -353,14 +353,19 @@ func (o *coreOwner) selectTTLRewrite(snapshot *pebble.Snapshot, clock int64, lim
 // SST iterator moves strictly forward: there is no per-name metadata iterator or
 // seek, and memory does not grow with the number of names in the part.
 type mergeBlock struct {
-	archive    uint32
-	slot       int64
-	start, end int
+	archive     uint32
+	slot        int64
+	start, end  int
+	memoryPlain bool
 }
 
 type mergeCursor struct {
 	reader *sstable.Reader
 	cursor *headerCursor
+	// The offline replay can supply decoded blocks instead of an SST cursor.
+	readMemoryMetric func(*mergeCursor) (bool, error)
+	memoryRecords    []sealrollup.Record
+	memoryWinners    []sealrollup.Record
 	// key is the current metric's identity with Metric left empty: the name
 	// stays encoded in ident, the validated key bytes before the archive, and
 	// ident[name:] is the GCP3 length-prefixed name or the GCI2 u32 ID.
@@ -385,6 +390,12 @@ type mergeCursor struct {
 }
 
 func (c *mergeCursor) readMetric(first bool) (bool, error) {
+	c.arena, c.blocks = c.arena[:0], c.blocks[:0]
+	c.records = c.records[:0]
+	c.block, c.next = 0, 0
+	if c.readMemoryMetric != nil {
+		return c.readMemoryMetric(c)
+	}
 	valid := c.cursor.Next
 	if first {
 		valid = c.cursor.First
@@ -392,9 +403,6 @@ func (c *mergeCursor) readMetric(first bool) (bool, error) {
 	if !valid() {
 		return false, c.cursor.Error()
 	}
-	c.arena, c.blocks = c.arena[:0], c.blocks[:0]
-	c.records = c.records[:0]
-	c.block, c.next = 0, 0
 	encoded := c.cursor.Key()
 	k, name, err := decodeMergeKey(encoded, c.key.Group)
 	if err != nil {
@@ -409,35 +417,14 @@ func (c *mergeCursor) readMetric(first bool) (bool, error) {
 	c.key.Archive, c.key.BlockStart, c.key.Ordinal = 0, 0, 0
 	for {
 		if k.Archive == v2part.MetadataArchive {
-			var slim bool
-			c.metadata, slim, err = decodeRollupMetadataHeader(c.cursor.Value())
-			if err != nil {
-				return false, err
-			}
-			if slim {
-				resolved, ok := v2part.ResolvePolicy(c.metadata.Frontier.Policy)
-				if !ok {
-					return false, errors.New("rollup metadata policy missing from part policy tables")
-				}
-				c.config = &resolved.Config
-				return true, nil
-			}
-			c.policyBytes = append(c.policyBytes[:0], c.metadata.Policy...)
-			c.metadata.Policy = c.policyBytes
-			var policy RollupPolicy
-			if err = json.Unmarshal(c.policyBytes, &policy); err != nil {
-				return false, err
-			}
-			c.legacyConfig = policy.Config
-			c.config = &c.legacyConfig
-			return true, nil
+			return true, c.readEnvelope(c.cursor.Value())
 		}
 		if k.Ordinal != 0 {
 			return false, errors.New("merge requires dense ordinal zero")
 		}
 		start := len(c.arena)
 		c.arena = append(c.arena, c.cursor.Value()...)
-		c.blocks = append(c.blocks, mergeBlock{k.Archive, k.BlockStart, start, len(c.arena)})
+		c.blocks = append(c.blocks, mergeBlock{archive: k.Archive, slot: k.BlockStart, start: start, end: len(c.arena)})
 		if !c.cursor.Next() {
 			if err = c.cursor.Error(); err != nil {
 				return false, err
@@ -458,6 +445,32 @@ func (c *mergeCursor) readMetric(first bool) (bool, error) {
 	}
 }
 
+func (c *mergeCursor) readEnvelope(value []byte) error {
+	var slim bool
+	var err error
+	c.metadata, slim, err = decodeRollupMetadataHeader(value)
+	if err != nil {
+		return err
+	}
+	if slim {
+		resolved, ok := v2part.ResolvePolicy(c.metadata.Frontier.Policy)
+		if !ok {
+			return errors.New("rollup metadata policy missing from part policy tables")
+		}
+		c.config = &resolved.Config
+		return nil
+	}
+	c.policyBytes = append(c.policyBytes[:0], c.metadata.Policy...)
+	c.metadata.Policy = c.policyBytes
+	var policy RollupPolicy
+	if err = json.Unmarshal(c.policyBytes, &policy); err != nil {
+		return err
+	}
+	c.legacyConfig = policy.Config
+	c.config = &c.legacyConfig
+	return nil
+}
+
 // metricName is the current metric's encoded length-prefixed name.
 func (c *mergeCursor) metricName() []byte { return c.ident[c.name:] }
 
@@ -473,9 +486,19 @@ func (c *mergeCursor) advanceRecord(first bool) (bool, error) {
 	}
 	b := c.blocks[c.block]
 	c.block++
+	c.next = 0
+	if c.readMemoryMetric != nil {
+		c.records = c.memoryRecords[b.start:b.end]
+		if !b.memoryPlain {
+			// A versions scan can fall back to per-slot winners. Apply
+			// the same projection as DecodeSlotsInto on that path.
+			c.memoryWinners = v2part.SlotWinners(c.memoryWinners[:0], c.records)
+			c.records = c.memoryWinners
+		}
+		return true, nil
+	}
 	var err error
 	c.records, err = v2part.DecodeSlotsInto(c.records[:0], b.archive, b.slot, c.arena[b.start:b.end])
-	c.next = 0
 	return err == nil, err
 }
 
@@ -522,6 +545,37 @@ var mergePartID = func(id *v2part.PartID) error {
 // Only those merges can write windows down and drop their versions (mergeVersions).
 // dict and identities resolve ID-keyed inputs through the store dictionary.
 func mergeParts(ctx context.Context, dir, path string, inputs []v2part.Descriptor, retire, bound int64, prefix bool, stop <-chan struct{}, dict *v2dict.Dict, identities *PolicyCatalog, excluded ...map[string]bool) (_ v2part.Descriptor, err error) {
+	// All compaction iterators run on one goroutine and share recycled
+	// compressed and decoded Pebble blocks.
+	var bytesIterated uint64
+	var readBuffers sstable.BufferPool
+	readBuffers.Init(2*len(inputs) + 2)
+	defer readBuffers.Release()
+	return mergePartStreams(ctx, path, inputs, retire, bound, prefix, stop, dict, identities, func(i int, output v2part.PartID) (*mergeCursor, error) {
+		d := inputs[i]
+		f, err := os.Open(filepath.Join(dir, "parts", hex.EncodeToString(d.SHA256[:])+".sst"))
+		if err != nil {
+			return nil, err
+		}
+		readable, err := sstable.NewSimpleReadable(f)
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		reader, err := sstable.NewReader(readable, sstable.ReaderOptions{})
+		if err != nil {
+			return nil, err
+		}
+		it, err := reader.NewCompactionIter(&bytesIterated, sstable.TrivialReaderProvider{Reader: reader}, &readBuffers)
+		if err != nil {
+			_ = reader.Close()
+			return nil, err
+		}
+		return &mergeCursor{reader: reader, cursor: newHeaderCursor(&tableCursor{it: it}, nil), part: output, seq: d.Source.Seq}, nil
+	}, excluded...)
+}
+
+func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descriptor, retire, bound int64, prefix bool, stop <-chan struct{}, dict *v2dict.Dict, identities *PolicyCatalog, open func(int, v2part.PartID) (*mergeCursor, error), excluded ...map[string]bool) (_ v2part.Descriptor, err error) {
 	generation, err := mergeGeneration(inputs)
 	if err != nil {
 		return v2part.Descriptor{}, err
@@ -574,41 +628,20 @@ func mergeParts(ctx context.Context, dir, path string, inputs []v2part.Descripto
 		return v2part.Descriptor{}, err
 	}
 	writer.LimitBytes(limit)
-	// Pebble's forward compaction iterator recycles compressed and decoded SST
-	// blocks. A normal read iterator allocates/frees C memory for every block.
-	// All inputs are advanced by this goroutine; this pool is never concurrent.
-	var readBuffers sstable.BufferPool
-	readBuffers.Init(2*len(inputs) + 2)
-	defer readBuffers.Release()
-	var bytesIterated uint64
 	var cursors []*mergeCursor
 	defer func() {
 		for _, c := range cursors {
-			err = errors.Join(err, c.cursor.Close(), c.reader.Close())
+			if c.reader != nil {
+				err = errors.Join(err, c.cursor.Close(), c.reader.Close())
+			}
 		}
 	}()
 	var h mergeHeap
-	for _, d := range inputs {
-		f, e := os.Open(filepath.Join(dir, "parts", hex.EncodeToString(d.SHA256[:])+".sst"))
+	for i := range inputs {
+		c, e := open(i, spec.Scope.Part)
 		if e != nil {
 			return v2part.Descriptor{}, e
 		}
-		readable, e := sstable.NewSimpleReadable(f)
-		if e != nil {
-			_ = f.Close()
-			return v2part.Descriptor{}, e
-		}
-		reader, e := sstable.NewReader(readable, sstable.ReaderOptions{})
-		if e != nil {
-			return v2part.Descriptor{}, e
-		}
-		it, e := reader.NewCompactionIter(&bytesIterated, sstable.TrivialReaderProvider{Reader: reader}, &readBuffers)
-		if e != nil {
-			_ = reader.Close()
-			return v2part.Descriptor{}, e
-		}
-
-		c := &mergeCursor{reader: reader, cursor: newHeaderCursor(&tableCursor{it: it}, nil), part: spec.Scope.Part, seq: d.Source.Seq}
 		cursors = append(cursors, c)
 		valid, e := c.readMetric(true)
 		if e != nil {
@@ -796,7 +829,12 @@ func mergeParts(ctx context.Context, dir, path string, inputs []v2part.Descripto
 				}
 				b := input.blocks[input.block-1]
 				setSlot(b.archive, b.slot)
-				if err = writer.AppendSlots(key, input.arena[b.start:b.end], input.records); err != nil {
+				if input.readMemoryMetric != nil {
+					err = writer.AppendVersions(key, input.records)
+				} else {
+					err = writer.AppendSlots(key, input.arena[b.start:b.end], input.records)
+				}
+				if err != nil {
 					return v2part.Descriptor{}, err
 				}
 				input.next = len(input.records) - 1
@@ -1156,14 +1194,20 @@ func (m *mergeVersions) merge(members []*mergeCursor, config sealrollup.Config, 
 	plain, sorted := true, true
 	for _, c := range members {
 		for _, b := range c.blocks {
-			if v2part.HasOrderSummary(c.arena[b.start:b.end]) && (len(config.Archives) != 1 || metadata.Version < 4 && metadata.ResetOrder != 0) {
-				return nil, errors.New("order summary under history policy or legacy reset")
+			var last int64
+			if c.readMemoryMetric != nil {
+				plain = plain && b.memoryPlain
+				last = c.memoryRecords[b.end-1].Slot
+			} else {
+				encoded := c.arena[b.start:b.end]
+				if v2part.HasOrderSummary(encoded) && (len(config.Archives) != 1 || metadata.Version < 4 && metadata.ResetOrder != 0) {
+					return nil, errors.New("order summary under history policy or legacy reset")
+				}
+				if plain {
+					last, plain = v2part.PlainRunSpan(b.slot, encoded)
+				}
 			}
 			if !plain {
-				continue
-			}
-			last, ok := v2part.PlainRunSpan(b.slot, c.arena[b.start:b.end])
-			if plain = ok; !plain {
 				continue
 			}
 			s := mergeSpan{b.archive, b.slot, last}
@@ -1190,18 +1234,27 @@ func (m *mergeVersions) merge(members []*mergeCursor, config sealrollup.Config, 
 	m.records, m.from = m.records[:0], m.from[:0]
 	for mi, c := range members {
 		for _, b := range c.blocks {
-			var err error
-			if m.block, err = v2part.DecodeRecordsInto(m.block[:0], b.archive, b.slot, c.arena[b.start:b.end]); err != nil {
-				return nil, err
+			var records []sealrollup.Record
+			if c.readMemoryMetric != nil {
+				records = c.memoryRecords[b.start:b.end]
+			} else {
+				var err error
+				if m.block, err = v2part.DecodeRecordsInto(m.block[:0], b.archive, b.slot, c.arena[b.start:b.end]); err != nil {
+					return nil, err
+				}
+				records = m.block
 			}
-			for i := range m.block {
-				if m.block[i].Archive >= len(config.Archives) {
+			for _, r := range records {
+				if r.Archive >= len(config.Archives) {
 					return nil, errors.New("merge archive outside policy")
 				}
-				m.block[i].Sample.Sequence = c.seq
 				m.from = append(m.from, mi)
 			}
-			m.records = append(m.records, m.block...)
+			start := len(m.records)
+			m.records = append(m.records, records...)
+			for i := start; i < len(m.records); i++ {
+				m.records[i].Sample.Sequence = c.seq
+			}
 		}
 	}
 	return m.resolve(config, metadata, retire, prefix)

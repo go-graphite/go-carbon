@@ -430,8 +430,13 @@ func DecodeSlotsInto(dst []sealrollup.Record, archive uint32, firstSlot int64, d
 	if err != nil {
 		return rs, err
 	}
-	live := rs[:0]
-	for _, r := range rs {
+	return SlotWinners(rs[:0], rs), nil
+}
+
+// SlotWinners appends the visible per-slot projection of sorted records.
+// The destination may be records[:0] for in-place projection.
+func SlotWinners(live, records []sealrollup.Record) []sealrollup.Record {
+	for _, r := range records {
 		kind := r.Kind
 		r.Kind = sealrollup.KindRaw
 		switch {
@@ -442,7 +447,7 @@ func DecodeSlotsInto(dst []sealrollup.Record, archive uint32, firstSlot int64, d
 			live = append(live, r)
 		}
 	}
-	return live, nil
+	return live
 }
 
 // PlainRunSpan reads a run's header and slot column only. ok reports a run
