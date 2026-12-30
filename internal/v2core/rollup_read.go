@@ -234,8 +234,8 @@ func NewRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, prior *Ro
 			part = prior.parts[id]
 		}
 		if descriptor, ok := selected[id]; part == nil && ok && opened.HasYoungParts() {
-			if young := opened.youngByID[archivePartIdentity{descriptor.Scope.Group, descriptor.Scope.Part}]; young != nil {
-				part, err = readYoungRollupPart(ctx, id, young, identities)
+			if p := opened.byIdentity[archivePartIdentity{descriptor.Scope.Group, descriptor.Scope.Part}]; p != nil && p.young != nil {
+				part, err = readYoungRollupPart(ctx, id, p.young, identities)
 				if err != nil {
 					return nil, err
 				}
@@ -671,7 +671,7 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 			if err != nil || !ok {
 				return err
 			}
-			rows, meta, found, err := young.packedMetric(uint64(key.VShard)<<32 | uint64(key.Local))
+			rows, meta, found, err := young.packedMetric(youngMetricID(key.VShard, key.Local))
 			if err != nil || !found {
 				return err
 			}
@@ -926,22 +926,9 @@ func readRollupPart(ctx context.Context, it *archiveIter, scope []byte, identiti
 		if err != nil {
 			return nil, err
 		}
-		h, err := identities.readIdentity(meta, slim, key, &definition)
-		if err != nil {
+		if err := part.addMetric(identities, key, meta, slim, &definition); err != nil {
 			return nil, err
 		}
-		if len(part.metrics) == 0 {
-			part.key = key
-			part.key.Metric, part.key.Local = "", 0
-		}
-		name := string(key.Metric)
-		if part.first == "" || name < part.first {
-			part.first = name
-		}
-		if name > part.last {
-			part.last = name
-		}
-		part.metrics[name] = &readPartMetric{part: part, readMetricState: readMetricState{PolicyIdentity: h, meta: compactMetadata(meta)}}
 		// The tail is archive, physical slot and (GCP3) ordinal.
 		it.Next()
 		if it.Valid() && bytes.HasPrefix(it.Key(), encoded[:len(encoded)-tail]) {
@@ -969,6 +956,23 @@ func OpenCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, id
 // pinned authority and part bindings.
 func (s *RollupSnapshot) MatchesCopiedSnapshot(snapshot *pebble.Snapshot) bool {
 	return s != nil && s.hasCopied && s.snapshot == snapshot
+}
+
+func (p *readPart) addMetric(identities *PolicyCatalog, key v2part.Key, meta RollupMetadata, slim bool, definition *[]byte) error {
+	h, err := identities.readIdentity(meta, slim, key, definition)
+	if err != nil {
+		return err
+	}
+	name := string(key.Metric)
+	if len(p.metrics) == 0 {
+		p.key = key
+		p.key.Metric, p.key.Local = "", 0
+		p.first, p.last = name, name
+	} else {
+		p.first, p.last = min(p.first, name), max(p.last, name)
+	}
+	p.metrics[name] = &readPartMetric{part: p, readMetricState: readMetricState{PolicyIdentity: h, meta: compactMetadata(meta)}}
+	return nil
 }
 
 func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, prior *RollupSnapshot, identities *PolicyCatalog, cacheLimit ...int64) (*RollupSnapshot, error) {

@@ -129,8 +129,8 @@ func TestOpenedRollupTwentyThousandParts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { parts.Close() }()
-	if len(parts.parts) != backgroundParts+1 {
-		t.Fatalf("opened inventory has %d bindings, want %d", len(parts.parts), backgroundParts+1)
+	if len(parts.byIdentity) != backgroundParts+1 {
+		t.Fatalf("opened inventory has %d bindings, want %d", len(parts.byIdentity), backgroundParts+1)
 	}
 	cache := NewRollupReadCache(1 << 20)
 	var samples []time.Duration
@@ -150,8 +150,8 @@ func TestOpenedRollupTwentyThousandParts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for id, p := range parts.parts {
-				if next.parts[id] != p {
+			for id, p := range parts.byIdentity {
+				if next.byIdentity[id] != p {
 					t.Fatal("reopened unchanged part")
 				}
 			}
@@ -175,7 +175,7 @@ func TestOpenedRollupTwentyThousandParts(t *testing.T) {
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
 	opened := 0
-	for _, p := range parts.parts {
+	for _, p := range parts.byIdentity {
 		if p.opened {
 			opened++
 		}
@@ -188,7 +188,7 @@ func TestOpenedRollupTwentyThousandParts(t *testing.T) {
 	if p99 > 50*time.Millisecond {
 		t.Fatalf("p99 %s exceeds 50ms", p99)
 	}
-	t.Logf("parts=%d opened=%d render p99=%s heap before=%d after=%d fixture=%s", len(parts.parts), opened, p99, before.HeapAlloc, after.HeapAlloc, time.Since(start))
+	t.Logf("parts=%d opened=%d render p99=%s heap before=%d after=%d fixture=%s", len(parts.byIdentity), opened, p99, before.HeapAlloc, after.HeapAlloc, time.Since(start))
 	// Cancellation while another caller owns the part-open token must return
 	// immediately; the next generation still owns exactly one reference.
 	p := parts.routes[v2part.Route(v2part.ID(name))][0]

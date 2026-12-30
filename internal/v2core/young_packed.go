@@ -51,6 +51,8 @@ type youngCheckpoint struct {
 
 const youngIndexStride = 64
 
+func youngMetricID(shard uint16, local uint32) uint64 { return uint64(shard)<<32 | uint64(local) }
+
 func youngPlanDescriptor(plan plannedRollupPart) v2part.Descriptor {
 	spec := plan.Spec
 	return v2part.Descriptor{
@@ -92,7 +94,7 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 			}
 			// Reserve zero as the start of the delta stream. Dictionary ID
 			// zero is valid, including on vshard zero.
-			key := (uint64(kv.vshard)<<32 | uint64(kv.rank)) + 1
+			key := youngMetricID(kv.vshard, kv.rank) + 1
 			if key <= prior {
 				return nil, errYoungPacked
 			}
@@ -521,7 +523,7 @@ func readYoungRollupPart(ctx context.Context, id string, young *packedYoungPart,
 		origin:  partOrigin{Class: LivePart},
 		metrics: make(map[string]*readPartMetric),
 	}
-	decoder := young.decoderAt(uint64(shard)<<32 | 1)
+	decoder := young.decoderAt(youngMetricID(shard, 0) + 1)
 	var definition []byte
 	for {
 		if err := ctx.Err(); err != nil {
@@ -547,17 +549,9 @@ func readYoungRollupPart(ctx context.Context, id string, young *packedYoungPart,
 		if err != nil {
 			return nil, err
 		}
-		h, err := identities.readIdentity(decoder.md, true, key, &definition)
-		if err != nil {
+		if err := part.addMetric(identities, key, decoder.md, true, &definition); err != nil {
 			return nil, err
 		}
-		name := string(key.Metric)
-		if len(part.metrics) == 0 {
-			part.first, part.last = name, name
-		} else {
-			part.first, part.last = min(part.first, name), max(part.last, name)
-		}
-		part.metrics[name] = &readPartMetric{part: part, readMetricState: readMetricState{PolicyIdentity: h, meta: compactMetadata(decoder.md)}}
 	}
 	part.bytes = int64(256 + len(id))
 	return part, nil
