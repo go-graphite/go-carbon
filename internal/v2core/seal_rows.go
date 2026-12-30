@@ -75,7 +75,8 @@ func (v PendingView) sealKeys(keys, spare []uint64) (sorted, tmp []uint64, maxID
 	const bits = 11
 	const mask = 1<<bits - 1
 	var count [1 << bits]int
-	tmp = sealScratch(spare, n)[:n]
+	// The packet walk reuses the spare by row position after sorting.
+	tmp = sealScratch(spare, v.n)[:n]
 	src := keys
 	for shift := uint(32); shift < 64 && maxID>>(shift-32) != 0; shift += bits {
 		clear(count[:])
@@ -120,71 +121,76 @@ func (v PendingView) idAt(pos int) uint64 {
 	return uint64(s.rows[row].ID)
 }
 
-// pendingApp is one application of a frozen view, read in place for seal
-// planning: a cold descriptor, or rows lo..hi of packet pk in segment s.
-type pendingApp struct {
-	ID, Order uint64
-	Clock     int64
-	cold      *coreBatch
-	s         *pendingSegment
-	pk        *pendingPacket
-	lo, hi    uint32
-}
+// sealBatches decodes rows in packet order and places one batch per sorted
+// key. The radix spare maps each application's first row to its destination,
+// so decoding never searches for a packet or rereads a row's ID.
+func (v PendingView) sealBatches(keys, spare []uint64, samples []sealrollup.Sample, batches []sealrollup.Batch) ([]uint64, bool) {
+	positions := sealScratch(spare, v.n)[:v.n]
+	for i, k := range keys {
+		positions[uint32(k)] = uint64(i)
+	}
 
-// app reads the application starting at pos.
-func (v PendingView) app(pos int) pendingApp {
-	s := v.seg(pos)
-	if s.cold != nil {
-		b := &s.cold[pos-s.start]
-		return pendingApp{ID: b.ID, Order: b.Order, Clock: b.Clock, cold: b}
-	}
-	lo := s.firstRow() + uint32(pos-s.start)
-	pk := &s.packets[s.packetAt(lo)]
-	d, hi := s.delta(pk, lo), lo+1
-	if pk.Flags&pendingMulti != 0 {
-		for end := pk.FirstRow + pk.Rows; hi < end && s.deltas[pk.Deltas+hi-pk.FirstRow] == d; hi++ {
+	offset := 0
+	hasCold := false
+	for si := range v.segs {
+		s := &v.segs[si]
+		if s.cold != nil {
+			hasCold = true
+			for i := range s.cold {
+				b := &s.cold[i]
+				end := offset + len(b.Points)
+				ps := samples[offset:end:end]
+				for k, p := range b.Points {
+					ps[k] = sealrollup.Sample{Time: p.Time, Bits: p.Bits, Sequence: p.Seq}
+				}
+				batches[positions[s.start+i]] = sealrollup.Batch{Order: b.Order, Now: b.Clock, Points: ps}
+				offset = end
+			}
+			continue
 		}
-	}
-	id := uint64(s.rows[lo].ID)
-	if len(s.escapes) != 0 {
-		if e, ok := s.escape(lo); ok {
-			id = e.ID
-		}
-	}
-	return pendingApp{ID: id, Order: pk.FirstOrder + uint64(d), Clock: pk.Clock, s: s, pk: pk, lo: lo, hi: hi}
-}
-
-func (a *pendingApp) points() int {
-	if a.cold != nil {
-		return len(a.cold.Points)
-	}
-	return int(a.hi - a.lo)
-}
-
-// samples writes the application's points as reducer samples;
-// len(dst) == a.points().
-func (a *pendingApp) samples(dst []sealrollup.Sample) {
-	if a.cold != nil {
-		for k, p := range a.cold.Points {
-			dst[k] = sealrollup.Sample{Time: p.Time, Bits: p.Bits, Sequence: p.Seq}
-		}
-		return
-	}
-	s, pk := a.s, a.pk
-	for k := a.lo; k < a.hi; k++ {
-		r := &s.rows[k]
-		t := pk.Base + int64(r.DT)
-		if len(s.escapes) != 0 {
-			if e, ok := s.escape(k); ok {
-				t = e.Time
+		base := s.firstRow()
+		esc := sort.Search(len(s.escapes), func(i int) bool { return s.escapes[i].Row >= base })
+		for pi := range s.packets {
+			pk := &s.packets[pi]
+			end := pk.FirstRow + pk.Rows
+			for lo := pk.FirstRow; lo < end; {
+				d, hi := s.delta(pk, lo), lo+1
+				if pk.Flags&pendingMulti != 0 {
+					for hi < end && s.deltas[pk.Deltas+hi-pk.FirstRow] == d {
+						hi++
+					}
+				}
+				order := pk.FirstOrder + uint64(d)
+				next := offset + int(hi-lo)
+				ps := samples[offset:next:next]
+				for k := lo; k < hi; k++ {
+					r := &s.rows[k]
+					t := pk.Base + int64(r.DT)
+					if esc < len(s.escapes) && s.escapes[esc].Row == k {
+						t = s.escapes[esc].Time
+						esc++
+					}
+					seq := order
+					if pk.Flags&pendingSeq != 0 {
+						seq = s.seqs[pk.Seqs+k-pk.FirstRow]
+					}
+					ps[k-lo] = sealrollup.Sample{Time: t, Bits: r.Bits, Sequence: seq}
+				}
+				batches[positions[s.start+int(lo-base)]] = sealrollup.Batch{Order: order, Now: pk.Clock, Points: ps}
+				offset, lo = next, hi
 			}
 		}
-		seq := a.Order
-		if pk.Flags&pendingSeq != 0 {
-			seq = s.seqs[pk.Seqs+k-pk.FirstRow]
-		}
-		dst[k-a.lo] = sealrollup.Sample{Time: t, Bits: r.Bits, Sequence: seq}
 	}
+	return positions[:0], hasCold
+}
+
+// sealCold returns the original descriptor if pos is a cold application.
+func (v PendingView) sealCold(pos int) *coreBatch {
+	s := v.seg(pos)
+	if s.cold != nil {
+		return &s.cold[pos-s.start]
+	}
+	return nil
 }
 
 // sealKeySeen reports whether this seal staged id: a bitset probe when the

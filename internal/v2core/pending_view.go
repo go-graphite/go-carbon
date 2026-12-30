@@ -89,8 +89,7 @@ func (v PendingView) Len() int { return v.n }
 
 func (s *pendingSegment) firstRow() uint32 { return s.packets[0].FirstRow }
 
-// packetAt finds the packet holding row. The seal calls it once per
-// application in ID order, so it is a plain loop rather than sort.Search.
+// packetAt finds the packet holding row.
 func (s *pendingSegment) packetAt(row uint32) int {
 	lo, hi := 0, len(s.packets)
 	for lo < hi {
