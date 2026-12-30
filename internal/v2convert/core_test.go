@@ -53,7 +53,7 @@ func TestConvertOrderSummaryReceipt(t *testing.T) {
 	if _, err = w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	opts := Options{Directory: t.TempDir(), PartBytes: 1 << 20, Adapter: CoreRecords{}, Writer: cw}
+	opts := Options{Directory: t.TempDir(), PartBytes: 1 << 20, Writer: cw}
 	first, err := ConvertSST(context.Background(), source, opts)
 	if err != nil {
 		t.Fatal(err)

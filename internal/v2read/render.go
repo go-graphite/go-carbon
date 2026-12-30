@@ -58,6 +58,31 @@ func SlotRanges(a Archive, from, until int64) ([2]SlotRange, int) {
 	return ranges, 1
 }
 
+// selectArchive clamps the request to retention and selects its Whisper archive.
+func selectArchive(archives []Archive, from, until, now int64) (int, int64, int64, error) {
+	if len(archives) == 0 {
+		return -1, 0, 0, errors.New("metric has no archives")
+	}
+	var retention int64
+	for _, a := range archives {
+		if a.Step <= 0 || a.Points <= 0 || a.Points > math.MaxUint32/a.Step {
+			return -1, 0, 0, errors.New("invalid archive")
+		}
+		retention = max(retention, a.Step*a.Points)
+	}
+	oldest := now - retention
+	if from > now || until < oldest {
+		return -1, 0, 0, nil
+	}
+	from, until = max(from, oldest), min(until, now)
+	for i, a := range archives {
+		if a.Step*a.Points >= now-from {
+			return i, from, until, nil
+		}
+	}
+	return len(archives) - 1, from, until, nil
+}
+
 // render follows Whisper archive selection, clamping and next-slot alignment.
 // Each archive is already resolved by the write/rollup engine; reads only choose
 // the latest authoritative version of each slot, preserving IEEE value bits.
@@ -75,29 +100,11 @@ func render(ctx context.Context, m Metric, source Source, from, until, now, work
 	if from > until {
 		return nil, nil, errors.New("invalid time interval")
 	}
-	if len(m.Archives) == 0 {
-		return nil, nil, errors.New("metric has no archives")
+	archive, from, until, err := selectArchive(m.Archives, from, until, now)
+	if err != nil || archive < 0 {
+		return nil, nil, err
 	}
-	var retention int64
-	for _, a := range m.Archives {
-		if a.Step <= 0 || a.Points <= 0 || a.Points > math.MaxUint32/a.Step {
-			return nil, nil, errors.New("invalid archive")
-		}
-		retention = max(retention, a.Step*a.Points)
-	}
-	oldest := now - retention
-	if from > now || until < oldest {
-		return nil, nil, nil
-	}
-	from = max(from, oldest)
-	until = min(until, now)
-	a := m.Archives[len(m.Archives)-1]
-	for _, candidate := range m.Archives {
-		if candidate.Step*candidate.Points >= now-from {
-			a = candidate
-			break
-		}
-	}
+	a := m.Archives[archive]
 	if from > math.MaxInt64-a.Step || until > math.MaxInt64-a.Step {
 		return nil, nil, errors.New("interval overflows")
 	}

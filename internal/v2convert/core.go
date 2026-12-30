@@ -6,99 +6,72 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
-
 	"strings"
 
-	"github.com/go-graphite/go-carbon/internal/partsformat"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-// CoreRecords accepts ONLY materialized current-core GCP3 records. Native
-// chunkstore values are deliberately rejected: they need an independently
-// verified physical-slot/continuation adapter before conversion is safe.
-type CoreRecords struct{}
-
-func (CoreRecords) Format() string { return "gcp3-materialized-sealrollup-v2" }
-func (CoreRecords) Convert(e Entry) (Record, error) {
-	if e.Trailer>>8 != 0 {
-		return Record{}, errors.New("nonzero materialized sequence")
-	}
-	k, err := partsformat.Decode(e.Key)
-	if err != nil {
-		return Record{}, fmt.Errorf("source is not current core GCP3: %w", err)
-	}
-	if !validPartition(k.Partition) {
-		return Record{}, errors.New("unsupported core rollup partition")
-	}
-	if k.Archive == math.MaxUint32 {
-		// Envelopes convert to the canonical encoding of their decoded record,
-		// so records and digests do not depend on how a source stored them
-		// (legacy JSON, full binary, or dense parts without the definition).
-		m, err := v2core.DecodeRollupMetadata(k.Metric, k.Group, e.Value)
-		if err != nil {
-			return Record{}, errors.New("invalid core metadata")
-		}
-		return Record{e.Key, v2core.AppendRollupMetadata(nil, m)}, nil
-	} else if _, err = sealrollup.DecodeRecord(int(k.Archive), k.BlockStart, e.Value); err != nil {
-		return Record{}, err
-	}
-	return Record{e.Key, e.Value}, nil
-}
+const coreRecordFormat = "gcp3-materialized-sealrollup-v2"
 
 // Live seals partition by UTC calendar month; zero is the pre-partition layout.
 func validPartition(p int64) bool { return p == 0 || v2core.RollupMonthPartition(p) == p }
 
-// Expand is the shared dense/source adapter. It reconstructs the same logical
-// singleton stream, so an already-dense part can be repacked and reverified.
-func (c CoreRecords) Expand(e Entry, emit func(Record) error) error {
+// canonicalEnvelope removes encoding differences between JSON, full binary,
+// and dense envelopes before computing the logical receipt.
+func canonicalEnvelope(k v2part.Key, value []byte) ([]byte, error) {
+	m, err := v2core.DecodeRollupMetadata(k.Metric, k.Group, value)
+	if err != nil {
+		return nil, errors.New("invalid core metadata")
+	}
+	return v2core.AppendRollupMetadata(nil, m), nil
+}
+
+// expandCoreRecords accepts only materialized GCP3 keys. Dense input uses the
+// same logical singleton stream as source tables that stored one slot per key.
+func expandCoreRecords(e Entry, emit func(Record) error) error {
 	k, err := v2part.Decode(e.Key)
 	if err != nil {
 		return err
 	}
+	if !validPartition(k.Partition) || e.Trailer>>8 != 0 || (k.Archive != v2part.MetadataArchive && k.Ordinal != 0) {
+		return errors.New("unsupported materialized source key/sequence")
+	}
 	if k.Archive == v2part.MetadataArchive {
-		r, err := c.Convert(e)
+		value, err := canonicalEnvelope(k, e.Value)
 		if err != nil {
 			return err
 		}
-		return emit(r)
-	}
-	if k.Ordinal != 0 || !validPartition(k.Partition) || e.Trailer>>8 != 0 {
-		return errors.New("unsupported materialized source key/sequence")
+		return emit(Record{Key: e.Key, Value: value})
 	}
 	envelope, run, err := v2part.SplitHeader(e.Value)
 	if err != nil {
 		return err
 	}
-	records, err := v2part.DecodeSlots(k.Archive, k.BlockStart, run)
-	if err != nil {
-		return err
-	}
-	for _, r := range records {
-		k.BlockStart = r.Slot
+	emitKey := func(k v2part.Key, value []byte) error {
 		key, err := v2part.Encode(k)
 		if err != nil {
 			return err
 		}
-		if err = emit(Record{Key: key, Value: sealrollup.EncodeRecord(r)}); err != nil {
-			return err
-		}
+		return emit(Record{Key: key, Value: value})
+	}
+	if err := v2part.ExpandRun(k, run, emitKey); err != nil {
+		return err
 	}
 	if envelope == nil {
 		return nil
 	}
-	// A folded envelope follows its metric's last run in the logical stream.
-	key, err := v2part.Encode(v2part.EnvelopeKey(k))
+	k = v2part.EnvelopeKey(k)
+	value, err := canonicalEnvelope(k, envelope)
 	if err != nil {
 		return err
 	}
-	return c.Expand(Entry{Key: key, Value: envelope, Trailer: e.Trailer}, emit)
+	return emitKey(k, value)
 }
 
 // CoreWriter uses the common dense part writer and verifies through its reader.
@@ -111,7 +84,7 @@ func (cw CoreWriter) Format() string {
 	return fmt.Sprintf("%s-sst-v1:%x", v2part.DenseEncoding, identity)
 }
 func (cw CoreWriter) Write(ctx context.Context, dir string, rows []Record) ([]string, error) {
-	slices.SortFunc(rows, func(a, b Record) int { return bytes.Compare(a.Key, b.Key) })
+	slices.SortFunc(rows, compareRecords)
 	type scope struct {
 		group     v2part.Group
 		partition int64
@@ -126,10 +99,20 @@ func (cw CoreWriter) Write(ctx context.Context, dir string, rows []Record) ([]st
 		if i > 0 && bytes.Equal(rows[i-1].Key, row.Key) {
 			return nil, errors.New("duplicate materialized key")
 		}
-		if _, e := (CoreRecords{}).Convert(Entry{Key: row.Key, Value: row.Value}); e != nil {
-			return nil, e
+		k, err := v2part.Decode(row.Key)
+		if err != nil {
+			return nil, fmt.Errorf("source is not current core GCP3: %w", err)
 		}
-		k, _ := v2part.Decode(row.Key)
+		if !validPartition(k.Partition) {
+			return nil, errors.New("unsupported core rollup partition")
+		}
+		if k.Archive == v2part.MetadataArchive {
+			if _, err := v2core.DecodeRollupMetadata(k.Metric, k.Group, row.Value); err != nil {
+				return nil, errors.New("invalid core metadata")
+			}
+		} else if _, err := sealrollup.DecodeRecord(int(k.Archive), k.BlockStart, row.Value); err != nil {
+			return nil, err
+		}
 		id := scope{k.Group, k.Partition, k.Part}
 		if _, ok := files[id]; !ok {
 			scopes = append(scopes, id)
@@ -156,13 +139,7 @@ func (cw CoreWriter) Write(ctx context.Context, dir string, rows []Record) ([]st
 			return nil, err
 		}
 		desc := name + ".descriptor"
-		f, err := os.OpenFile(filepath.Join(dir, desc), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return nil, err
-		}
-		_, err = f.Write(b)
-		err = errors.Join(err, f.Sync(), f.Close())
-		if err != nil {
+		if err := writeSynced(filepath.Join(dir, desc), b); err != nil {
 			return nil, err
 		}
 		paths = append(paths, name, desc)

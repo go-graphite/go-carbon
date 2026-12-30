@@ -74,8 +74,8 @@ func TestPendingPolicyCheckedAtAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	load := func(batches []v2core.Batch) error {
-		q := &generation{pending: batches, sealed: &v2core.RollupSnapshot{}, reader: r, cache: &r.caches[0]}
-		q.loadPendingContext(context.Background())
+		q := &generation{sealed: &v2core.RollupSnapshot{}, reader: r, cache: &r.caches[0]}
+		q.loadPendingContext(context.Background(), batches)
 		return q.err
 	}
 	// A detached handle with identical bytes takes the definition compare.

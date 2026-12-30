@@ -62,18 +62,14 @@ func writePortableRollupPart(path string, file []KV, source v2part.Provenance, d
 				expanded = append(expanded, kv)
 				continue
 			}
-			records, err := v2part.DecodeSlots(k.Archive, k.BlockStart, kv.Value)
-			if err != nil {
-				return v2part.Descriptor{}, err
-			}
-			for _, record := range records {
-				slotKey := k
-				slotKey.BlockStart = record.Slot
-				encoded, err := v2part.Encode(slotKey)
-				if err != nil {
-					return v2part.Descriptor{}, err
+			if err := v2part.ExpandRun(k, kv.Value, func(k v2part.Key, value []byte) error {
+				key, err := v2part.Encode(k)
+				if err == nil {
+					expanded = append(expanded, KV{Key: key, Value: value})
 				}
-				expanded = append(expanded, KV{Key: encoded, Value: sealrollup.EncodeRecord(record)})
+				return err
+			}); err != nil {
+				return v2part.Descriptor{}, err
 			}
 		}
 		file = expanded

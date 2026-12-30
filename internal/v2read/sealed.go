@@ -22,8 +22,12 @@ func (s *sealedSource) HasArchive(ctx context.Context, id uint64, step int64) (b
 	if archive < 0 || id != s.metric.meta.ID {
 		return false, nil
 	}
+	return s.metric.hasSealedArchive(ctx, archive)
+}
+
+func (m *metricState) hasSealedArchive(ctx context.Context, archive int) (bool, error) {
 	found := errors.New("archive found")
-	err := s.metric.sealed.ScanArchive(ctx, s.metric.name, archive, 0, s.metric.policy.Config.Archives[archive].Count, func(sealrollup.Record) error { return found })
+	err := m.sealed.ScanArchive(ctx, m.name, archive, 0, m.policy.Config.Archives[archive].Count, func(sealrollup.Record) error { return found })
 	if errors.Is(err, found) {
 		return true, nil
 	}

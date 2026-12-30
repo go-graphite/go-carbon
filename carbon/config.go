@@ -754,10 +754,15 @@ retentions = 60:43200,3600:43800`), 0600)
 	return configFile
 }
 
-func (c *Config) getCarbonserverQuotas(reportFrequency time.Duration) (quotas []*carbonserver.Quota) {
+func (c *Config) getCarbonserverQuotas(reportFrequency time.Duration) []*carbonserver.Quota {
+	ignorePhysical := c.Whisper.StorageBackend == "pebble-chunk" && c.Whisper.PebbleChunkIgnorePhysicalQuotas && !c.Whisper.StoreMirrorFiles
+	return carbonserverQuotas(c.Whisper.Quotas, reportFrequency, ignorePhysical)
+}
+
+func carbonserverQuotas(rules persister.WhisperQuotas, reportFrequency time.Duration, ignorePhysical bool) (quotas []*carbonserver.Quota) {
 	minutes := int64(reportFrequency / time.Minute)
-	for _, q := range c.Whisper.Quotas {
-		if c.Whisper.StorageBackend == "pebble-chunk" && c.Whisper.PebbleChunkIgnorePhysicalQuotas && !c.Whisper.StoreMirrorFiles {
+	for _, q := range rules {
+		if ignorePhysical {
 			q.PhysicalSize = 0
 		}
 		quotas = append(quotas, &carbonserver.Quota{

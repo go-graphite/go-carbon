@@ -1,7 +1,6 @@
 package v2convert
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -70,59 +69,13 @@ func ConvertNativeCheckpoint(ctx context.Context, source NativeSnapshotReader, p
 	}
 	defer os.RemoveAll(stage)
 	writer := CoreWriter{Source: plan.Baseline.Source}
-	paths, err := writer.Write(ctx, stage, rows)
-	if err != nil {
-		return receipt, err
-	}
 	receipt = NativeReceipt{Receipt: Receipt{Version: 1, Source: "native-checkpoint", SourceSHA: hex.EncodeToString(plan.Baseline.Snapshot[:]), Adapter: "native-baseline-v1", Writer: writer.Format(), Entries: uint64(len(rows))}, Baseline: plan.Baseline, Now: plan.Now, Names: plan.Names}
 	for _, file := range plan.Files {
 		receipt.InputBytes += file.Bytes
 	}
-	h := sha256.New()
-	for _, row := range rows {
-		hashEntry(h, Entry{Key: row.Key, Value: row.Value})
-	}
-	receipt.LogicalDigest = hex.EncodeToString(h.Sum(nil))
-	seen := make([]bool, len(rows))
-	count := 0
-	for _, path := range paths {
-		if err := writer.Read(ctx, filepath.Join(stage, path), func(row Record) error {
-			i, found := slices.BinarySearchFunc(rows, row, func(a, b Record) int { return bytes.Compare(a.Key, b.Key) })
-			if !found || seen[i] || !sameValue(row.Key, rows[i].Value, row.Value) {
-				return errors.New("native output readback mismatch")
-			}
-			seen[i] = true
-			count++
-			return nil
-		}); err != nil {
-			return receipt, err
-		}
-		sum, size, err := FileSum(filepath.Join(stage, path))
-		if err != nil {
-			return receipt, err
-		}
-		receipt.Files = append(receipt.Files, File{Name: path, SHA256: sum, Bytes: size})
-	}
-	if count != len(rows) {
-		return receipt, errors.New("native output has missing records")
-	}
-	data, err := json.MarshalIndent(receipt, "", "  ")
+	receipt.Files, receipt.LogicalDigest, err = writeVerified(ctx, stage, writer, rows)
 	if err != nil {
 		return receipt, err
 	}
-	f, err := os.OpenFile(filepath.Join(stage, "receipt.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return receipt, err
-	}
-	_, err = f.Write(data)
-	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return receipt, err
-	}
-	if err := syncDir(stage); err != nil {
-		return receipt, err
-	}
-	if err := os.Rename(stage, final); err != nil {
-		return receipt, err
-	}
-	return receipt, syncDir(output)
+	return receipt, publishReceipt(stage, final, receipt, nil)
 }
