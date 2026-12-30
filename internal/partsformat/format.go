@@ -4,7 +4,6 @@ package partsformat
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -368,64 +367,4 @@ func DecodeName(b []byte, group Group) (Key, []byte, error) {
 		return Key{}, nil, errors.New("invalid part key routing")
 	}
 	return k, name, nil
-}
-
-type Part struct {
-	ID     PartID
-	Bytes  uint64
-	SHA256 [32]byte // computed while streaming the immutable file once
-}
-type Manifest struct {
-	Group     Group
-	VShard    uint16
-	Partition int64
-	Policy    [32]byte // exact schema/aggregation/encoding compatibility digest
-	Parts     []Part
-}
-
-// Digest compares immutable part inventories without visiting metric names or
-// decoding blocks. Different sealing histories may mismatch conservatively;
-// this is deliberately not a claim of logical archive equality.
-func (m Manifest) Digest() ([32]byte, error) {
-	if m.VShard >= VirtualShards {
-		return [32]byte{}, errors.New("virtual shard out of range")
-	}
-	parts := slices.Clone(m.Parts)
-	slices.SortFunc(parts, func(a, b Part) int { return bytes.Compare(a.ID[:], b.ID[:]) })
-	h := sha256.New()
-	_, _ = h.Write([]byte("immutable-part-manifest-v3"))
-	prefix, err := PartitionPrefixForGroup(m.Group, m.VShard, m.Partition)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	_, _ = h.Write(prefix)
-	_, _ = h.Write(m.Policy[:])
-	for i, p := range parts {
-		if i > 0 && p.ID == parts[i-1].ID {
-			return [32]byte{}, errors.New("duplicate immutable part ID")
-		}
-		_, _ = h.Write(p.ID[:])
-		var n [8]byte
-		binary.BigEndian.PutUint64(n[:], p.Bytes)
-		_, _ = h.Write(n[:])
-		_, _ = h.Write(p.SHA256[:])
-	}
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out, nil
-}
-
-// ValidateFileRange prevents accidental ingestion of an SST spanning ownership
-// or retention boundaries. Writers must emit one file per (group,vshard,partition).
-// Merely prefixing keys does not make arbitrary mixed-range SSTs portable.
-func ValidateFileRange(m Manifest, smallest, largest []byte) error {
-	lo, err := PartitionPrefixForGroup(m.Group, m.VShard, m.Partition)
-	if err != nil {
-		return err
-	}
-	hi := PrefixEnd(lo)
-	if bytes.Compare(smallest, largest) > 0 || bytes.Compare(smallest, lo) < 0 || bytes.Compare(largest, hi) >= 0 {
-		return errors.New("SST crosses virtual shard/time partition boundary")
-	}
-	return nil
 }

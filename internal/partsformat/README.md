@@ -28,18 +28,11 @@ so copied keys need neither ID remapping nor a collision-resolution protocol.
 Repeated name prefixes cost bytes and must be measured with SST compression.
 
 A globally unique immutable part ID precedes metric ID so separate part files
-have non-overlapping ranges. Each file must stay within one virtual shard and
-time partition; `ValidateFileRange` checks that requirement. Merely adding a
-prefix to mixed SSTs does not enable whole-file transfer. Stock Pebble compaction
-can merge these boundaries, so a copy implementation must retain original
-logical part files or provide a separately proved boundary-preserving storage
-path. No vendor patch is proposed here.
-
-A manifest binds the partition, policy digest, immutable part IDs, lengths and
-streaming SHA256 hashes. Its deterministic inventory digest permits cheap
-partition comparison without per-name reads. It is deliberately conservative:
-equal logical archives sealed into different parts can have different inventory
-digests. It does not prove logical data equality.
+have non-overlapping ranges. The [v2part package](../v2part/README.md) defines
+the portable manifest and validates file ranges against each descriptor's
+scope. Stock Pebble compaction can merge these boundaries, so whole-file copy
+requires retaining the original part files or a separately proved
+boundary-preserving storage path.
 
 The format-1 atomic raw/frontier SST cannot simply be reused. Portable data SSTs
 must have bounded disjoint ranges; owner-global frontier metadata needs its own

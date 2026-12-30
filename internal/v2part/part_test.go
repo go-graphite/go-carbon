@@ -297,6 +297,33 @@ func TestReadRejectsInteriorForeignKeyAndMutations(t *testing.T) {
 	}
 }
 
+func TestDescriptorRejectsOutOfScopeLastKey(t *testing.T) {
+	_, d := writeFixture(t)
+	for _, tc := range []struct {
+		name   string
+		change func(*Key)
+	}{
+		{"group", func(k *Key) { k.Group += "-foreign" }},
+		{"partition", func(k *Key) { k.Partition++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := DecodeKey(d.LastKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.change(&key)
+			bad := d
+			bad.LastKey, err = Encode(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := bad.Validate(); err == nil {
+				t.Fatalf("descriptor accepted a key in another %s", tc.name)
+			}
+		})
+	}
+}
+
 func TestManifestAndCoverageReceipts(t *testing.T) {
 	_, d := writeFixture(t)
 	empty := sha256.Sum256(nil)
