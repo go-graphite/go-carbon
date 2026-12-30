@@ -95,6 +95,24 @@ func TestPartSequenceReadMergeHistoryRecovery(t *testing.T) {
 				}
 				check(rs)
 			}
+			// A cache-only read must reproduce the source part sequence used by
+			// reset and precedence logic, even when stored order differs.
+			cached := *index
+			cached.snapshot = nil
+			got := make(map[int64]uint64)
+			if err := cached.scanArchiveParts(t.Context(), string(policy.Name), 0, 0, 3600, func(r sealrollup.Record, _ partOrigin) error {
+				got[r.Sample.Time] = r.Sample.Sequence
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			want := uint64(2)
+			if reset != 0 {
+				want = 0
+			}
+			if got[999] != 3 || got[1000] != want {
+				t.Fatalf("cached source sequences %v, want 999:3 and 1000:%d", got, want)
+			}
 			if err := ScanRollups(snap, func(_ RollupPolicy, _ RollupMetadata, rs []sealrollup.Record) error { check(rs); return nil }); err != nil {
 				t.Fatal(err)
 			}

@@ -41,8 +41,8 @@ func (s *RollupSnapshot) scanWindows(ctx context.Context, name string, archive i
 			}
 		}
 	}
-	return windowRecords(c, meta, archive, first, last, stored, func(l int, first, last int64, from uint64) ([]sealrollup.Version, error) {
-		var out []sealrollup.Version
+	return windowRecords(c, meta, archive, first, last, stored, func(out []sealrollup.Version, l int, first, last int64, from uint64) ([]sealrollup.Version, error) {
+		before := len(out)
 		err := s.eachPartRecord(ctx, name, m, s.metricParts(name, m), l, first, last, true, func(part *readPartMetric) bool {
 			return s.moves[m] == nil && from > 0 && part.meta.Frontier.Order != 0 && part.meta.Frontier.Order < from
 		}, func(r sealrollup.Record, origin partOrigin) error {
@@ -58,8 +58,8 @@ func (s *RollupSnapshot) scanWindows(ctx context.Context, name string, archive i
 				}
 				// This Mat is the union at adopt, so its bound covers both
 				// classes. Original Mats describe only their source stream.
-				kept := out[:0]
-				for _, old := range out {
+				kept := out[:before]
+				for _, old := range out[before:] {
 					if old.Time != r.Sample.Time || !old.Mat && !old.None {
 						kept = append(kept, old)
 					}
@@ -91,7 +91,7 @@ func (s *RollupSnapshot) scanWindows(ctx context.Context, name string, archive i
 // range is read once. A slot keeps its stored per-slot winner (stored, the
 // winners of the range) when that equals the computed value (its order then
 // stays the stored one) or when its window has no value (an older epoch).
-func windowRecords(c sealrollup.Config, meta metricMetadata, archive int, first, last int64, stored []sealrollup.Record, load func(l int, first, last int64, from uint64) ([]sealrollup.Version, error), yield func(sealrollup.Record) error, timeFirst ...bool) error {
+func windowRecords(c sealrollup.Config, meta metricMetadata, archive int, first, last int64, stored []sealrollup.Record, load func(dst []sealrollup.Version, l int, first, last int64, from uint64) ([]sealrollup.Version, error), yield func(sealrollup.Record) error, timeFirst ...bool) error {
 	a := c.Archives[archive]
 	open := meta.Frontier.MaxTime - meta.Frontier.MaxTime%a.Step
 	phys := (open / a.Step) % a.Count
