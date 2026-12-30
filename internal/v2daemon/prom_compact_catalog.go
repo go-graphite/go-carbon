@@ -2,8 +2,10 @@ package v2daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"time"
@@ -14,8 +16,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// ValidateCompactCatalog is shared by check-config and store open. Compact
-// query coverage cannot yet serve a writable recovery anchor.
+// ValidateCompactCatalog is shared by check-config and store open.
 func (cfg PrometheusConfig) ValidateCompactCatalog() error {
 	if cfg.CompactCatalogPrefix == "" {
 		return nil
@@ -83,6 +84,9 @@ func (p *PrometheusStore) runCompactCatalog(ctx context.Context, done chan<- str
 	delay := time.Second
 	for ctx.Err() == nil {
 		err := p.publishCompletedArchives(ctx)
+		if err == nil {
+			err = p.publishCompactCheckpoint(ctx)
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -126,13 +130,19 @@ func (p *PrometheusStore) publishCompletedArchives(ctx context.Context) error {
 			return err
 		}
 		first, sealEnds, err := prompart.VerifiedFloatArchiveInputs(file.path, p.id, file.sequence)
-		if err != nil {
+		backfill := errors.Is(err, prompart.ErrUnverifiedFloatArchive)
+		if err != nil && !backfill {
 			return err
 		}
 		if first != after+1 {
 			return fmt.Errorf("append Prometheus compact archive [%d,%d] after frontier %d", first, file.sequence, after)
 		}
-		if err := p.blockPublication.publisher.PublishCatalogArchive(ctx, catalog.prefix, file.path, p.id, first, file.sequence, v2part.Digest{}, p.journalLease); err != nil {
+		if backfill {
+			sealEnds, err = p.backfillCompactArchive(ctx, file, first)
+		} else {
+			err = p.blockPublication.publisher.PublishCatalogArchive(ctx, catalog.prefix, file.path, p.id, first, file.sequence, v2part.Digest{}, p.journalLease)
+		}
+		if err != nil {
 			return err
 		}
 		after = file.sequence
@@ -152,4 +162,99 @@ func (p *PrometheusStore) publishCompletedArchives(ctx context.Context) error {
 		return fmt.Errorf("missing completed Prometheus compact archive at frontier %d", target)
 	}
 	return nil
+}
+
+func (p *PrometheusStore) backfillCompactArchive(ctx context.Context, file promRecoveryFile, first uint64) (_ []uint64, err error) {
+	outbox := p.blockPublication
+	stage := filepath.Join(filepath.Dir(p.archive.dir), ".compact-backfill")
+	if err := os.RemoveAll(stage); err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(stage, 0700); err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
+	seals, err := promCommittedFiles(p.parts, "seal", true)
+	if err != nil {
+		return nil, err
+	}
+	var views []prompart.FloatSeal
+	defer func() {
+		for _, view := range views {
+			err = errors.Join(err, view.Close())
+		}
+	}()
+	var ends []uint64
+	next := first
+	for _, seal := range seals {
+		if seal.sequence < first || seal.sequence > file.sequence {
+			continue
+		}
+		dir := filepath.Join(stage, promSequence("seal", seal.sequence))
+		if err := outbox.publisher.RestoreIntakeSeal(ctx, dir, p.id, next, seal.sequence); err != nil {
+			return nil, err
+		}
+		view, err := prompart.OpenFloatSeal(ctx, dir, p.id, next, seal.sequence, false)
+		if err != nil {
+			return nil, err
+		}
+		views = append(views, view)
+		ends = append(ends, seal.sequence)
+		next = seal.sequence + 1
+	}
+	if next-1 != file.sequence {
+		return nil, fmt.Errorf("missing canonical inputs for Prometheus archive [%d,%d]", first, file.sequence)
+	}
+	rebuilt := filepath.Join(stage, "archive")
+	view, _, err := prompart.PublishVerifiedFloatArchive(ctx, rebuilt, p.id, first, file.sequence, views, ends, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := view.Close(); err != nil {
+		return nil, err
+	}
+	if err := prompart.VerifyBackfilledFloatArchive(file.path, rebuilt, p.id, file.sequence); err != nil {
+		return nil, err
+	}
+	return ends, outbox.publisher.PublishCatalogArchive(ctx, p.archive.compact.prefix, rebuilt, p.id, first, file.sequence, v2part.Digest{}, p.journalLease)
+}
+
+// A compact checkpoint has separate admission and archive boundaries. The
+// archive may lag the latest sealed checkpoint if the writer is busy.
+func (p *PrometheusStore) publishCompactCheckpoint(ctx context.Context) error {
+	catalog := p.archive.compact
+	if catalog.through.Load() == 0 {
+		return nil
+	}
+	outbox := p.blockPublication
+	outbox.checkpointMu.Lock()
+	defer outbox.checkpointMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	frontier := p.journalLease.CheckpointFrontier()
+	if frontier.Base.Compact && catalog.through.Load() <= frontier.Base.Catalog.Through {
+		return nil
+	}
+	anchor, err := outbox.publisher.CompactCheckpointAnchor(ctx, catalog.prefix, p.id)
+	if err != nil {
+		return err
+	}
+	if anchor.Through != catalog.through.Load() || anchor.Through > frontier.Checkpoint {
+		return fmt.Errorf("%w: compact archive boundary %d disagrees with checkpoint %d", prompart.ErrS3CatalogCoverage, anchor.Through, frontier.Checkpoint)
+	}
+	raw, manifest, err := p.prepareFullCheckpoint(ctx, frontier, nil, anchor)
+	if err != nil {
+		return err
+	}
+	base := prompart.IntakeCheckpointBase{
+		Through: frontier.Checkpoint, Link: frontier.Digest, Digest: sha256.Sum256(raw),
+		Catalog: anchor, FirstLoose: anchor.Through + 1, Compact: true,
+	}
+	if err := outbox.publisher.PutIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, manifest, raw); err != nil {
+		return err
+	}
+	if _, err := p.readFullCheckpoint(ctx, base); err != nil {
+		return err
+	}
+	return outbox.publisher.CommitCatalogCheckpointBase(ctx, catalog.prefix, p.journalLease, frontier, base)
 }

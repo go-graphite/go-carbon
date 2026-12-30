@@ -47,22 +47,27 @@ type promArchive struct {
 	cancel   context.CancelFunc
 	disabled bool
 	format   bool
+
+	compactBaseThrough     uint64 // The pinned owner boundary omits earlier loose seals.
+	compactRestoredThrough uint64 // The latest downloaded compact archive boundary.
 }
 
 func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecoveryPool, generations []promRecoveryFile) error {
 	files, err := promRecoveryFiles(p.archive.dir, "archive", true)
-	if errors.Is(err, os.ErrNotExist) && p.archive.compact == nil {
+	if errors.Is(err, os.ErrNotExist) && p.archive.compact == nil && p.archive.compactBaseThrough == 0 {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	through := p.archive.compactBaseThrough
 	if catalog := p.archive.compact; catalog != nil {
-		if through := catalog.through.Load(); through != 0 && !slices.ContainsFunc(files, func(file promRecoveryFile) bool {
-			return file.sequence == through
-		}) {
-			return fmt.Errorf("Prometheus compact catalog frontier %d has no matching local archive", through)
-		}
+		through = catalog.through.Load()
+	}
+	if through != 0 && !slices.ContainsFunc(files, func(file promRecoveryFile) bool {
+		return file.sequence == through
+	}) {
+		return fmt.Errorf("Prometheus compact catalog frontier %d has no matching local archive", through)
 	}
 	p.archive.format = true
 	var next int
@@ -73,6 +78,9 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecover
 				return err
 			}
 			files[i].first = first
+		}
+		if file.sequence <= p.archive.compactBaseThrough {
+			continue
 		}
 		for next < len(generations) && generations[next].sequence < file.sequence {
 			next++
@@ -145,7 +153,7 @@ func (p *PrometheusStore) openRecoverySeal(ctx context.Context, file promRecover
 }
 
 func (p *PrometheusStore) pruneRecoveredArchives(generations []promRecoveryFile) {
-	var first uint64 = 1
+	first := p.archive.compactBaseThrough + 1
 	for _, file := range generations {
 		if file.sequence > p.archive.through || p.compactArchivePinned(file.sequence) {
 			break

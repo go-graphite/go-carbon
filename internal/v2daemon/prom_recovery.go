@@ -148,6 +148,63 @@ func (file promRecoveryFile) start(fallback uint64) uint64 {
 	return fallback
 }
 
+func afterCompactBase(files []promRecoveryFile, through uint64) []promRecoveryFile {
+	for len(files) != 0 && files[0].sequence <= through {
+		files = files[1:]
+	}
+	if len(files) != 0 {
+		files[0].first = through + 1
+	}
+	return files
+}
+
+const promJournalRenewInterval = 5 * time.Second
+
+func (p *PrometheusStore) restoreOwner(ctx context.Context, bootstrap, requireExisting bool) (err error) {
+	if p.archive.compact != nil {
+		// Copying and verifying a large compact archive can exceed a lease
+		// interval even when each individual object request is bounded.
+		var cancel context.CancelCauseFunc
+		ctx, cancel = context.WithCancelCause(ctx)
+		stop, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			renew := time.NewTicker(promJournalRenewInterval)
+			defer renew.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-stop:
+					return
+				case <-renew.C:
+					if err := p.journalLease.Check(ctx); err != nil {
+						cancel(err)
+						return
+					}
+				}
+			}
+		}()
+		defer func() {
+			close(stop)
+			<-done
+			err = errors.Join(err, context.Cause(ctx))
+			cancel(nil)
+		}()
+	}
+	if p.checkpointPrefix != "" {
+		if bootstrap || p.journalLease.CheckpointFrontier().Base.Through != 0 ||
+			p.archive.compact != nil && p.archive.compact.through.Load() != 0 {
+			if err := p.restoreIntakeCheckpoint(ctx, requireExisting); err != nil {
+				return fmt.Errorf("restore Prometheus S3 intake checkpoint: %w", err)
+			}
+		} else if _, err := p.restoreJournalArchive(ctx, requireExisting); err != nil {
+			return err
+		}
+	}
+	return p.recover(ctx)
+}
+
 func (p *PrometheusStore) recover(ctx context.Context) error {
 	logger := zapwriter.Logger("prometheus")
 	start := time.Now()
@@ -160,6 +217,9 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	generations, err := promRecoveryFiles(p.parts, "seal", true)
 	if err != nil {
 		return err
+	}
+	if floor := p.archive.compactBaseThrough; floor != 0 {
+		generations = afterCompactBase(generations, floor)
 	}
 	if p.retainedSealStarts != nil {
 		retained := generations[:0]
@@ -201,7 +261,7 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 		return err
 	}
 	var retirementIndex int
-	if p.retired.through != 0 {
+	if p.retired.through > p.archive.compactBaseThrough {
 		for retirementIndex < len(generations) && generations[retirementIndex].sequence < p.retired.through {
 			retirementIndex++
 		}
@@ -241,7 +301,8 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	checkpointTime := time.Since(checkpointStart)
 	openStart := time.Now()
 
-	first := uint64(1)
+	p.sealed, p.sequence = p.archive.compactBaseThrough, p.archive.compactBaseThrough
+	first := p.sealed + 1
 	for i, file := range generations[:valid] {
 		p.installRecoveredSeal(file, file.start(first), seals[i])
 		p.sealed, p.sequence = file.sequence, file.sequence

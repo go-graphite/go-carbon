@@ -31,6 +31,10 @@ func (v verifiedFloatArchive) valid(first, last uint64) bool {
 	return true
 }
 
+// ErrUnverifiedFloatArchive identifies old archives that must be rebuilt from
+// canonical inputs before they can be published to a compact catalog.
+var ErrUnverifiedFloatArchive = errors.New("Prometheus archive requires a verified backfill")
+
 // VerifiedFloatArchiveInputs returns the explicit archive start and the
 // seal boundaries authenticated by the committed local manifest.
 func VerifiedFloatArchiveInputs(dir string, owner v2part.PartID, last uint64) (uint64, []uint64, error) {
@@ -40,9 +44,34 @@ func VerifiedFloatArchiveInputs(dir string, owner v2part.PartID, last uint64) (u
 	}
 	first := m.Source.MinOrder
 	if m.VerifiedArchive == nil {
-		return 0, nil, fmt.Errorf("Prometheus archive [%d,%d] requires a verified backfill", first, last)
+		return first, nil, fmt.Errorf("%w: [%d,%d]", ErrUnverifiedFloatArchive, first, last)
 	}
 	return first, m.VerifiedArchive.SealEnds, nil
+}
+
+// VerifyBackfilledFloatArchive checks that a rebuilt archive is the same
+// publication as the one already serving local reads.
+func VerifyBackfilledFloatArchive(original, rebuilt string, owner v2part.PartID, last uint64) error {
+	prior, err := localFloatGenerationManifest(original, owner, last, floatArchiveStream)
+	if err != nil {
+		return err
+	}
+	next, err := localFloatGenerationManifest(rebuilt, owner, last, floatArchiveStream)
+	if err != nil {
+		return err
+	}
+	oldBody, err := compactCatalogManifest(prior)
+	if err != nil {
+		return err
+	}
+	newBody, err := compactCatalogManifest(next)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(oldBody, newBody) {
+		return fmt.Errorf("%w: archive %d differs from verified canonical inputs", ErrS3Corrupt, last)
+	}
+	return nil
 }
 
 type archiveRowVerification struct {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -35,6 +36,10 @@ type committedCatalog struct {
 }
 
 func (s *s3ReadSource) committedCatalog(ctx context.Context, prefix, seals string) (committedCatalog, error) {
+	return s.committedCatalogMode(ctx, prefix, seals, false)
+}
+
+func (s *s3ReadSource) committedCatalogMode(ctx context.Context, prefix, seals string, compact bool) (committedCatalog, error) {
 	pointer, etag, _, err := readCatalogPointer(ctx, s, prefix)
 	if err != nil {
 		return committedCatalog{}, err
@@ -43,8 +48,8 @@ func (s *s3ReadSource) committedCatalog(ctx context.Context, prefix, seals strin
 	if err != nil {
 		return committedCatalog{}, err
 	}
-	if root.Seals != seals || root.CompactOnly {
-		return committedCatalog{}, fmt.Errorf("%w: catalog has a different seal scope or is compact-only", ErrS3Corrupt)
+	if root.Seals != seals || root.CompactOnly != compact {
+		return committedCatalog{}, fmt.Errorf("%w: catalog has a different seal scope or publication mode", ErrS3Corrupt)
 	}
 	return committedCatalog{pointer: pointer, root: root, etag: etag}, nil
 }
@@ -102,6 +107,10 @@ func (s *s3ReadSource) verifyCatalogAnchor(ctx context.Context, prefix string, c
 // Verify the query closure through the committed boundary using a source
 // with no local cache or reused reader mounts.
 func (s *s3ReadSource) verifyCatalogClosure(ctx context.Context, prefix string, c committedCatalog, owner v2part.PartID, held map[string]struct{}) error {
+	return s.verifyCatalogClosureAfter(ctx, prefix, c, owner, held, 0)
+}
+
+func (s *s3ReadSource) verifyCatalogClosureAfter(ctx context.Context, prefix string, c committedCatalog, owner v2part.PartID, held map[string]struct{}, after uint64) error {
 	name := hex.EncodeToString(owner[:])
 	i, found := c.root.owner(name)
 	if !found {
@@ -111,6 +120,9 @@ func (s *s3ReadSource) verifyCatalogClosure(ctx context.Context, prefix string, 
 		held[catalogRoot+prefix+"/root/"+c.pointer.Root] = struct{}{}
 	}
 	for _, g := range c.root.Owners[i].Generations {
+		if g.Last <= after {
+			continue
+		}
 		blocks, err := s.openCatalogGeneration(ctx, prefix, name, g)
 		if err != nil {
 			return err
@@ -146,19 +158,24 @@ func (p *S3BlockPublisher) CommitCatalogCheckpointBase(ctx context.Context, pref
 	frontier IntakeCheckpointFrontier, base IntakeCheckpointBase,
 ) error {
 	s := p.catalogReadback()
-	c, err := s.committedCatalog(ctx, prefix, p.prefix)
+	c, err := s.committedCatalogMode(ctx, prefix, p.prefix, base.Compact)
 	if err != nil {
 		return err
 	}
 	if c.anchor(prefix, frontier.Owner) != base.Catalog {
 		return fmt.Errorf("%w: catalog changed before the full checkpoint CAS", ErrS3Incomplete)
 	}
-	if frontier.Base.Catalog != (IntakeCatalogAnchor{}) {
+	sameCatalog := frontier.Base.Compact == base.Compact && frontier.Base.Catalog != (IntakeCatalogAnchor{})
+	if sameCatalog {
 		if err := s.verifyCatalogAnchor(ctx, prefix, c, frontier.Owner, frontier.Base.Catalog); err != nil {
 			return err
 		}
 	}
-	if err := s.verifyCatalogClosure(ctx, prefix, c, frontier.Owner, nil); err != nil {
+	var verifiedThrough uint64
+	if sameCatalog && base.Compact {
+		verifiedThrough = frontier.Base.Catalog.Through
+	}
+	if err := s.verifyCatalogClosureAfter(ctx, prefix, c, frontier.Owner, nil, verifiedThrough); err != nil {
 		return err
 	}
 	receipt, err := s.readCatalogState(ctx, prefix)
@@ -170,11 +187,30 @@ func (p *S3BlockPublisher) CommitCatalogCheckpointBase(ctx context.Context, pref
 			return s.catalogStillCurrent(call, prefix, c)
 		})
 	}
-	if frontier.Base.Catalog != (IntakeCatalogAnchor{}) && receipt.etag == "" {
+	if sameCatalog && !base.Compact && receipt.etag == "" {
 		return ErrS3CatalogCoverage
 	}
 	if err := s.verifyUnretiredScope(ctx, prefix, p.prefix, receipt.state); err != nil {
 		return err
+	}
+	if base.Compact {
+		// Compact roots are append-only and cannot enter managed
+		// reclamation. Reader holds need not contend with an owner rebase.
+		if receipt.state.Floor.Root != "" || receipt.state.Seals != "" && receipt.state.Seals != p.prefix {
+			return ErrS3CatalogCoverage
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Shutdown joins this worker before releasing the owner. Complete
+		// the CAS and its receipt if cancellation races the final request.
+		deadline := time.Now().Add(3 * s.timeout)
+		if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+			deadline = limit
+		}
+		call, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+		defer cancel()
+		return commit(call, nil)
 	}
 	if err := s.verifyCatalogFloor(ctx, prefix, receipt.state, c.root); err != nil {
 		return err

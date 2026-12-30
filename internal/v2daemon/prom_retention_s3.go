@@ -68,7 +68,7 @@ func (p *PrometheusStore) observeRemoteRetention(ctx context.Context) {
 		if err := p.reclaimRemoteProofs(ctx); err != nil && ctx.Err() == nil {
 			logger.Warn("reclaim Prometheus S3 proofs", zap.Error(err))
 		}
-	} else if p.blockPublication.catalog != nil {
+	} else if p.blockPublication.catalog != nil && p.archive.compact == nil {
 		if err := p.publishFullCheckpoint(ctx, ^uint64(0)); err != nil && ctx.Err() == nil && !errors.Is(err, prompart.ErrS3Incomplete) {
 			logger.Warn("publish full Prometheus S3 checkpoint", zap.Error(err))
 		}
@@ -80,7 +80,7 @@ func (p *PrometheusStore) observeRemoteRetention(ctx context.Context) {
 		logger.Info("Prometheus S3 retention candidate", zap.String("key", candidate.Key),
 			zap.String("kind", candidate.Kind()), zap.Uint64("bytes", candidate.Bytes), zap.String("reason", candidate.Reason))
 	}
-	if p.remoteRetentionWindow > 0 {
+	if p.remoteRetentionWindow > 0 && p.archive.compact == nil {
 		if err := p.expireRemoteCatalog(ctx); err != nil && ctx.Err() == nil && !errors.Is(err, prompart.ErrS3Incomplete) {
 			logger.Warn("expire Prometheus S3 catalog generations", zap.Error(err))
 		}

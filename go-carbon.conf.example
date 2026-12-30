@@ -1606,8 +1606,11 @@ encoding-duration = "seconds"
 # compact-catalog-prefix = "owner-a-archives"  # Optional in off or observe mode.
 # Requires archive-interval, intake-checkpoint-prefix, and S3 block upload.
 # Use a separate catalog prefix. Publication covers verified local archives
-# from owner genesis. Existing unpublished archives need a verified backfill.
+# from owner genesis. Existing unpublished archives are backfilled from
+# their committed seals and verified against the local archive.
 # Archive files and their inputs stay pinned until publication is confirmed.
+# The writer pins the compact catalog in a full checkpoint. Configure the
+# same prefix on replacement writers to recover the archives and loose tail.
 # Mount this prefix with managed-retention-catalog-prefix on read-only nodes.
 # Compact catalog publication cannot be used with writer-seal-cache-bytes or
 # managed reclamation.

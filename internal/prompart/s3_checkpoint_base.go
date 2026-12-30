@@ -24,12 +24,17 @@ type IntakeCheckpointBase struct {
 	Digest     v2part.Digest
 	Catalog    IntakeCatalogAnchor
 	FirstLoose uint64 `json:",omitempty"` // Zero retains the legacy seal dependency.
+	Compact    bool   `json:",omitempty"`
 }
 
 func (b IntakeCheckpointBase) Valid() bool {
-	return b.Through != 0 && b.Through != ^uint64(0) &&
-		b.Link != (v2part.Digest{}) && b.Digest != (v2part.Digest{}) &&
-		(b.Catalog == (IntakeCatalogAnchor{}) || b.Catalog.valid(b.Through)) &&
+	if b.Through == 0 || b.Through == ^uint64(0) || b.Link == (v2part.Digest{}) || b.Digest == (v2part.Digest{}) {
+		return false
+	}
+	if b.Compact {
+		return b.Catalog.valid(1) && b.Catalog.Through <= b.Through && b.FirstLoose == b.Catalog.Through+1
+	}
+	return (b.Catalog == (IntakeCatalogAnchor{}) || b.Catalog.valid(b.Through)) &&
 		(b.FirstLoose == 0 || b.FirstLoose > 1 && b.FirstLoose-1 <= b.Through && b.Catalog.valid(b.Through))
 }
 

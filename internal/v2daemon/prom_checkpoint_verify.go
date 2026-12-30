@@ -73,7 +73,12 @@ func VerifyPrometheusCheckpoint(ctx context.Context, path string) (_ PrometheusC
 			journal = journal[1:]
 		}
 	}
-	if len(seals) == 0 {
+	if base.Compact {
+		p.archive.compactBaseThrough = base.Catalog.Through
+		report.Through = p.archive.compactBaseThrough
+		seals = afterCompactBase(seals, report.Through)
+	}
+	if len(seals) == 0 && report.Through == 0 {
 		return report, errors.New("no committed Prometheus seals")
 	}
 	pool := newPromRecoveryPool()
@@ -84,8 +89,8 @@ func VerifyPrometheusCheckpoint(ctx context.Context, path string) (_ PrometheusC
 	var auxiliary promCheckpointAuxReplay
 	defer auxiliary.close()
 	var covered int
-	foundBase := base.Through == 0
-	var foundRetired bool
+	foundBase := base.Through == report.Through
+	foundRetired := report.Through == p.retired.through
 	for _, file := range seals {
 		first := report.Through + 1
 		seal, err := p.openRecoverySeal(ctx, file, first, false)

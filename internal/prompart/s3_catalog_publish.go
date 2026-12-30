@@ -102,12 +102,10 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 		if m.VerifiedArchive == nil {
 			return errors.New("Prometheus compact catalog requires a verified local archive")
 		}
-		m.VerifiedArchive = nil
-		raw, err = json.Marshal(m)
+		raw, err = compactCatalogManifest(m)
 		if err != nil {
 			return err
 		}
-		raw = append(raw, '\n')
 	}
 	pin := sha256.Sum256(raw)
 	identity := hex.EncodeToString(owner[:])
