@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prompart"
@@ -39,6 +40,7 @@ type promArchiveResult struct {
 type promArchive struct {
 	dir      string
 	policy   *PrometheusArchivePolicy
+	compact  *promCompactCatalog
 	recent   []promArchiveInput
 	through  uint64
 	pending  chan promArchiveResult
@@ -49,11 +51,18 @@ type promArchive struct {
 
 func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecoveryPool, generations []promRecoveryFile) error {
 	files, err := promRecoveryFiles(p.archive.dir, "archive", true)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) && p.archive.compact == nil {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if catalog := p.archive.compact; catalog != nil {
+		if through := catalog.through.Load(); through != 0 && !slices.ContainsFunc(files, func(file promRecoveryFile) bool {
+			return file.sequence == through
+		}) {
+			return fmt.Errorf("Prometheus compact catalog frontier %d has no matching local archive", through)
+		}
 	}
 	p.archive.format = true
 	var next int
@@ -82,7 +91,7 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecover
 		if err := p.reader.InstallFloatArchive(view.seal, 0); err != nil {
 			return err
 		}
-		p.recoverExpiry(view.seal, view.file.path, "")
+		p.recoverExpiry(view.seal, view.file.sequence, view.file.path, "")
 		p.archive.through = view.file.sequence
 		return nil
 	})
@@ -94,7 +103,7 @@ func (p *PrometheusStore) installRecoveredSeal(file promRecoveryFile, first uint
 		return
 	}
 	p.reader.InstallFloatSeal(view, 0)
-	p.recoverExpiry(view, file.path, p.checkpointDir(file.sequence))
+	p.recoverExpiry(view, file.sequence, file.path, p.checkpointDir(file.sequence))
 	if p.archive.policy != nil {
 		p.archive.recent = append(p.archive.recent, promArchiveInput{file, first, view})
 	}
@@ -138,7 +147,7 @@ func (p *PrometheusStore) openRecoverySeal(ctx context.Context, file promRecover
 func (p *PrometheusStore) pruneRecoveredArchives(generations []promRecoveryFile) {
 	var first uint64 = 1
 	for _, file := range generations {
-		if file.sequence > p.archive.through {
+		if file.sequence > p.archive.through || p.compactArchivePinned(file.sequence) {
 			break
 		}
 		p.retireArchiveInput(promArchiveInput{file: file, first: file.start(first)})
@@ -187,7 +196,18 @@ func (p *PrometheusStore) startArchive(now time.Time) {
 	a.pending = make(chan promArchiveResult, 1)
 	go func(done chan<- promArchiveResult) {
 		start := time.Now()
-		view, committed, err := prompart.PublishFloatArchive(ctx, dir, p.id, first, last, views, p.indexed, a.policy.stage)
+		var view prompart.FloatSeal
+		var committed bool
+		var err error
+		if a.compact == nil {
+			view, committed, err = prompart.PublishFloatArchive(ctx, dir, p.id, first, last, views, p.indexed, a.policy.stage)
+		} else {
+			ends := make([]uint64, len(inputs))
+			for i, input := range inputs {
+				ends[i] = input.file.sequence
+			}
+			view, committed, err = prompart.PublishVerifiedFloatArchive(ctx, dir, p.id, first, last, views, ends, p.indexed, a.policy.stage)
+		}
 		done <- promArchiveResult{view, inputs, committed, time.Since(start), err}
 	}(a.pending)
 }
@@ -214,8 +234,12 @@ func (p *PrometheusStore) finishArchive(result promArchiveResult) {
 		logger.Warn("close archived Prometheus inputs", zap.Error(err))
 	}
 	a.through = result.inputs[len(result.inputs)-1].file.sequence
-	for _, input := range result.inputs {
-		p.retireArchiveInput(input)
+	if a.compact != nil {
+		p.noteCompactArchive(a.through)
+	} else {
+		for _, input := range result.inputs {
+			p.retireArchiveInput(input)
+		}
 	}
 	clear(a.recent[:len(result.inputs)])
 	a.recent = a.recent[len(result.inputs):]

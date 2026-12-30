@@ -32,17 +32,46 @@ func ValidateS3CatalogPublication(prefix string, mode S3RetentionMode) error {
 	return nil
 }
 
-// PublishCatalogArchive installs an existing compact archive after its caller
-// has verified query equivalence with the source coverage. An amendment
-// supplies the expected previous manifest pin for the same ordinal range.
+// ValidateCompactCatalogPrefix keeps compact and per-seal publication in
+// distinct catalog namespaces.
+func ValidateCompactCatalogPrefix(prefix, perSeal string) error {
+	if !validBlockUploadsPrefix(prefix) || prefix == perSeal {
+		return errors.New("Prometheus compact-catalog-prefix must differ from catalog-prefix and use only letters, digits, hyphens or underscores")
+	}
+	return nil
+}
+
+// CompactCatalogFrontier returns the committed boundary for this owner in
+// a compact-only catalog. A new catalog starts at owner genesis.
+func (p *S3BlockPublisher) CompactCatalogFrontier(ctx context.Context, prefix string, owner v2part.PartID) (uint64, error) {
+	if err := ValidateCompactCatalogPrefix(prefix, ""); err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.limit)
+	defer cancel()
+	catalog, _, err := p.catalogForUpdate(ctx, prefix, true)
+	if err != nil {
+		return 0, err
+	}
+	if i, ok := catalog.owner(hex.EncodeToString(owner[:])); ok {
+		return catalog.Owners[i].LooseAfter, nil
+	}
+	return 0, nil
+}
+
+// PublishCatalogArchive appends a locally verified compact archive under an
+// independent catalog frontier. Replacement of published ranges is disabled.
 func (p *S3BlockPublisher) PublishCatalogArchive(ctx context.Context, prefix, dir string, owner v2part.PartID, first, last uint64, replaces v2part.Digest, lease *IntakeJournalLease) error {
+	if replaces != (v2part.Digest{}) {
+		return errors.New("Prometheus compact catalog supports append only")
+	}
 	if err := validateCatalogLease(lease, owner, last); err != nil {
 		return err
 	}
-	return p.publishCatalogGeneration(ctx, prefix, dir, owner, first, last, replaces, false, lease.CatalogCommitContext)
+	return p.publishCatalogGeneration(ctx, prefix, dir, owner, first, last, replaces, false, true, lease.CatalogCommitContext)
 }
 
-func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix, dir string, owner v2part.PartID, first, last uint64, replaces v2part.Digest, seal bool,
+func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix, dir string, owner v2part.PartID, first, last uint64, replaces v2part.Digest, seal, compactOnly bool,
 	fence func(context.Context) (context.Context, context.CancelFunc, error),
 ) error {
 	if !validBlockUploadsPrefix(prefix) {
@@ -69,11 +98,21 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 		if err != nil {
 			return err
 		}
+	} else if compactOnly {
+		if m.VerifiedArchive == nil {
+			return errors.New("Prometheus compact catalog requires a verified local archive")
+		}
+		m.VerifiedArchive = nil
+		raw, err = json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		raw = append(raw, '\n')
 	}
 	pin := sha256.Sum256(raw)
 	identity := hex.EncodeToString(owner[:])
 	g.Manifest = hex.EncodeToString(pin[:])
-	catalog, etag, err := p.catalogForUpdate(ctx, prefix)
+	catalog, etag, err := p.catalogForUpdate(ctx, prefix, compactOnly)
 	if err != nil {
 		return err
 	}
@@ -135,7 +174,7 @@ func (p *S3BlockPublisher) AmendCatalogSeal(ctx context.Context, prefix, dir str
 	if err := validateCatalogLease(lease, owner, last); err != nil {
 		return err
 	}
-	return p.publishCatalogGeneration(ctx, prefix, dir, owner, first, last, replaces, true, lease.CatalogCommitContext)
+	return p.publishCatalogGeneration(ctx, prefix, dir, owner, first, last, replaces, true, false, lease.CatalogCommitContext)
 }
 
 func (p *S3BlockPublisher) finishCatalogGeneration(ctx context.Context, shard, owner string, pin v2part.Digest, raw []byte, g catalogGeneration) ([]catalogTenant, error) {
@@ -231,7 +270,7 @@ func (p *S3BlockPublisher) publishCatalogSeals(ctx context.Context, prefix strin
 ) (uint64, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.limit)
 	defer cancel()
-	catalog, etag, err := p.catalogForUpdate(ctx, prefix)
+	catalog, etag, err := p.catalogForUpdate(ctx, prefix, false)
 	if err != nil {
 		return 0, err
 	}
@@ -380,17 +419,17 @@ func (p *S3BlockPublisher) copyCatalogObject(ctx context.Context, sourceKey, key
 	return nil
 }
 
-func (p *S3BlockPublisher) catalogForUpdate(ctx context.Context, prefix string) (queryCatalog, string, error) {
+func (p *S3BlockPublisher) catalogForUpdate(ctx context.Context, prefix string, compactOnly bool) (queryCatalog, string, error) {
 	pointer, etag, _, err := readCatalogPointer(ctx, p.source, prefix)
 	if errors.Is(err, ErrS3Incomplete) {
-		return queryCatalog{Seals: p.prefix}, "", nil
+		return queryCatalog{Seals: p.prefix, CompactOnly: compactOnly}, "", nil
 	}
 	if err != nil {
 		return queryCatalog{}, "", err
 	}
 	catalog, err := p.source.readCatalog(ctx, prefix, pointer)
-	if err == nil && catalog.Seals != p.prefix {
-		err = fmt.Errorf("%w: catalog has a different seal prefix", ErrS3Corrupt)
+	if err == nil && (catalog.Seals != p.prefix || catalog.CompactOnly != compactOnly) {
+		err = fmt.Errorf("%w: catalog %q has a different seal prefix or publication mode", ErrS3Corrupt, prefix)
 	}
 	return catalog, etag, err
 }

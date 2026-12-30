@@ -57,7 +57,7 @@ func TestS3CatalogReaderPinSurvivesSwapAndGrace(t *testing.T) {
 	stateWritten := make(chan struct{})
 	rootDir := f.seal(t, id, 1, 1, "one", points.Point{Timestamp: 10, Value: 2})
 	r.mu.RLock()
-	if err := f.writer.publishCatalogGeneration(t.Context(), testCatalog, rootDir, id, 1, 1, pin, true, nil); err != nil {
+	if err := f.writer.publishCatalogGeneration(t.Context(), testCatalog, rootDir, id, 1, 1, pin, true, false, nil); err != nil {
 		r.mu.RUnlock()
 		t.Fatal(err)
 	}

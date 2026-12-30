@@ -29,6 +29,7 @@ type promRetention struct {
 type promExpiryCleanup struct {
 	dir, indexes string
 	parts        prompart.ExpiredFloatParts
+	last         uint64
 }
 
 type promRetentionResult struct {
@@ -69,7 +70,7 @@ func (p *PrometheusStore) expirePrometheus(ctx context.Context, now time.Time, l
 				p.retention.stage("visible")
 			}
 		}
-		result.reclaims = reclaimPrometheusExpiries(result.reclaims)
+		result.reclaims = p.reclaimPrometheusExpiries(result.reclaims)
 	}()
 	if lookup == nil {
 		return
@@ -93,6 +94,9 @@ func (p *PrometheusStore) expirePrometheus(ctx context.Context, now time.Time, l
 		if p.blockPublication != nil && !gen.Archive && gen.Last > p.blockPublication.through.Load() {
 			continue
 		}
+		if p.compactArchivePinned(gen.Last) {
+			continue
+		}
 		dir, indexes := p.expiryPaths(gen)
 		parts := pending[gen]
 		expired, uncertain, err := prompart.CommitFloatExpiry(dir, p.id, gen, parts, p.retention.stage)
@@ -107,7 +111,7 @@ func (p *PrometheusStore) expirePrometheus(ctx context.Context, now time.Time, l
 		if !gen.Archive {
 			result.seals[gen.Last] = true
 		}
-		result.reclaims = append(result.reclaims, promExpiryCleanup{dir, indexes, expired})
+		result.reclaims = append(result.reclaims, promExpiryCleanup{dir, indexes, expired, gen.Last})
 	}
 	return
 }
@@ -142,14 +146,17 @@ func (p *PrometheusStore) finishRetention(result promRetentionResult) {
 	}
 }
 
-func (p *PrometheusStore) recoverExpiry(seal prompart.FloatSeal, dir, indexes string) {
+func (p *PrometheusStore) recoverExpiry(seal prompart.FloatSeal, last uint64, dir, indexes string) {
 	if parts := seal.ExpiredParts(); !parts.Empty() {
-		p.retention.reclaims = append(p.retention.reclaims, promExpiryCleanup{dir, indexes, parts})
+		p.retention.reclaims = append(p.retention.reclaims, promExpiryCleanup{dir, indexes, parts, last})
 	}
 }
 
-func reclaimPrometheusExpiries(reclaims []promExpiryCleanup) []promExpiryCleanup {
+func (p *PrometheusStore) reclaimPrometheusExpiries(reclaims []promExpiryCleanup) []promExpiryCleanup {
 	return slices.DeleteFunc(reclaims, func(cleanup promExpiryCleanup) bool {
+		if p.compactArchivePinned(cleanup.last) {
+			return false
+		}
 		if err := cleanup.parts.Reclaim(cleanup.dir, cleanup.indexes); err != nil {
 			zapwriter.Logger("prometheus").Warn("reclaim expired Prometheus part", zap.String("generation", cleanup.dir), zap.Error(err))
 			return false
