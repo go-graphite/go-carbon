@@ -14,8 +14,10 @@ import (
 // Only the package's tests can supply a coordinated root provider. Release
 // configuration accepts off and observe without enabling reclamation.
 type promRemoteReclaim struct {
-	budget prompart.IntakeStockBudget
-	guard  prompart.IntakeRetentionGuard
+	budget      prompart.IntakeStockBudget
+	destination *prompart.S3ReadConfig
+	manual      bool                          // Tests drive catalog publication and sweep at exact cut points.
+	guard       prompart.IntakeRetentionGuard // Legacy proof fixtures only.
 }
 
 // The observer shares the publication worker's lifetime. Its scans run
@@ -62,9 +64,10 @@ func (p *PrometheusStore) observeRemoteRetention(ctx context.Context) {
 		if err := p.reclaimRemoteProofs(ctx); err != nil && ctx.Err() == nil {
 			logger.Warn("reclaim Prometheus S3 proofs", zap.Error(err))
 		}
-	}
-	if err := p.publishFullCheckpoint(ctx, plan.Catalog); err != nil && ctx.Err() == nil {
-		logger.Warn("publish full Prometheus S3 checkpoint", zap.Error(err))
+	} else if p.blockPublication.catalog != nil {
+		if err := p.publishFullCheckpoint(ctx, ^uint64(0)); err != nil && ctx.Err() == nil && !errors.Is(err, prompart.ErrS3Incomplete) {
+			logger.Warn("publish full Prometheus S3 checkpoint", zap.Error(err))
+		}
 	}
 	if p.metrics != nil {
 		plan.RecordMetrics(p.metrics.Retention)
@@ -76,9 +79,13 @@ func (p *PrometheusStore) observeRemoteRetention(ctx context.Context) {
 }
 
 func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
-	through, err := p.reclaim.CatalogThrough(ctx)
-	if err != nil {
-		return err
+	through := ^uint64(0)
+	if p.blockPublication.catalog == nil {
+		var err error
+		through, err = p.reclaim.CatalogThrough(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	rebaseErr := p.publishFullCheckpoint(ctx, through)
 	return errors.Join(rebaseErr, p.sweepRemoteProofs(ctx))

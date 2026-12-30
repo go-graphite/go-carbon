@@ -40,9 +40,10 @@ type IntakeRetentionRoots struct {
 	Digest         v2part.Digest
 	Held           map[string]struct{}
 	CatalogThrough uint64
+	Catalog        IntakeCatalogAnchor
 }
 
-type IntakeRetentionGuard func(ctx context.Context, visit func(IntakeRetentionRoots) error) error
+type IntakeRetentionGuard func(ctx context.Context, visit func(context.Context, IntakeRetentionRoots) error) error
 
 type IntakeRetiredGroup struct {
 	First, Last, Bytes uint64
@@ -200,8 +201,9 @@ func (r *IntakeReclaimer) Stage(ctx context.Context, before IntakeCheckpointFron
 	plan := intakeDeletePlan{Version: 1, Scope: r.binding, Owner: before.Owner, Epoch: r.lease.CheckpointEpoch(),
 		Before: before, After: after, Seal: seal, OwnerRecord: ownerRecord,
 		Observed: observed, Grace: intakeRetentionMinimumGrace + r.timeout}
-	if err := r.withRoots(ctx, func(roots IntakeRetentionRoots) error {
-		if roots.CatalogThrough < after.Through {
+	if err := r.withRoots(ctx, func(_ context.Context, roots IntakeRetentionRoots) error {
+		if roots.CatalogThrough < after.Through ||
+			after.Catalog != (IntakeCatalogAnchor{}) && roots.Catalog != after.Catalog {
 			return errors.New("S3 retention catalog does not cover the rebase")
 		}
 		plan.Roots = roots.Digest
@@ -309,10 +311,10 @@ func (r *IntakeReclaimer) writePlan(ctx context.Context, base IntakeCheckpointBa
 	})
 }
 
-func (r *IntakeReclaimer) withRoots(ctx context.Context, visit func(IntakeRetentionRoots) error) error {
+func (r *IntakeReclaimer) withRoots(ctx context.Context, visit func(context.Context, IntakeRetentionRoots) error) error {
 	seen := false
 	var visitErr error
-	err := r.guard(ctx, func(roots IntakeRetentionRoots) error {
+	err := r.guard(ctx, func(call context.Context, roots IntakeRetentionRoots) error {
 		if seen {
 			visitErr = errors.New("repeated external S3 retention roots")
 			return visitErr
@@ -322,7 +324,7 @@ func (r *IntakeReclaimer) withRoots(ctx context.Context, visit func(IntakeRetent
 			visitErr = errors.New("missing external S3 retention roots")
 			return visitErr
 		}
-		visitErr = visit(roots)
+		visitErr = visit(call, roots)
 		return visitErr
 	})
 	if !seen && err == nil && visitErr == nil {
@@ -332,7 +334,7 @@ func (r *IntakeReclaimer) withRoots(ctx context.Context, visit func(IntakeRetent
 }
 
 func (r *IntakeReclaimer) CatalogThrough(ctx context.Context) (through uint64, err error) {
-	err = r.withRoots(ctx, func(roots IntakeRetentionRoots) error {
+	err = r.withRoots(ctx, func(_ context.Context, roots IntakeRetentionRoots) error {
 		through = roots.CatalogThrough
 		return nil
 	})

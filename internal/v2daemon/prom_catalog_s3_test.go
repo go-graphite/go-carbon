@@ -22,45 +22,7 @@ func TestPrometheusCatalogPublicationOptIn(t *testing.T) {
 				cfg.RemoteRetention = prompart.S3RetentionObserve
 				cfg.BlockS3.CatalogPrefix = "compact"
 			}
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				key := strings.TrimPrefix(r.URL.Path, "/archive/")
-				if source := r.Header.Get("X-Amz-Copy-Source"); source != "" {
-					name, err := url.PathUnescape(source)
-					if err != nil {
-						journalObjectError(w, 400, "InvalidArgument")
-						return
-					}
-					name = strings.TrimPrefix(strings.TrimPrefix(name, "/"), "archive/")
-					objects.mu.Lock()
-					defer objects.mu.Unlock()
-					if _, exists := objects.objects[key]; exists {
-						journalObjectError(w, 412, "PreconditionFailed")
-						return
-					}
-					source, found := objects.objects[name]
-					if !found {
-						journalObjectError(w, 404, "NoSuchKey")
-						return
-					}
-					objects.objects[key] = source
-					fmt.Fprintf(w, "<CopyObjectResult><ETag>%s</ETag></CopyObjectResult>", source.etag)
-					return
-				}
-				if r.Method == http.MethodGet && r.Header.Get("Range") != "" {
-					objects.mu.Lock()
-					object, found := objects.objects[key]
-					objects.mu.Unlock()
-					if !found {
-						journalObjectError(w, 404, "NoSuchKey")
-						return
-					}
-					http.ServeContent(w, r, key, object.modified, bytes.NewReader(object.data))
-					return
-				}
-				objects.ServeHTTP(w, r)
-			}))
-			t.Cleanup(server.Close)
-			cfg.BlockS3.Read.Client.Endpoint, cfg.JournalS3.Client.Endpoint = server.URL, server.URL
+			useCatalogJournalTestServer(t, objects, &cfg)
 
 			owner := openJournalTestStore(t, cfg)
 			if err := appendJournalTestPoint(t, owner, 1, math.Float64bits(4)); err != nil {
@@ -96,4 +58,47 @@ func TestPrometheusCatalogPublicationOptIn(t *testing.T) {
 			}
 		})
 	}
+}
+
+func useCatalogJournalTestServer(t *testing.T, objects *journalObjectTestServer, cfg *PrometheusConfig) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/archive/")
+		if source := r.Header.Get("X-Amz-Copy-Source"); source != "" {
+			name, err := url.PathUnescape(source)
+			if err != nil {
+				journalObjectError(w, 400, "InvalidArgument")
+				return
+			}
+			name = strings.TrimPrefix(strings.TrimPrefix(name, "/"), "archive/")
+			objects.mu.Lock()
+			defer objects.mu.Unlock()
+			if _, exists := objects.objects[key]; exists {
+				journalObjectError(w, 412, "PreconditionFailed")
+				return
+			}
+			source, found := objects.objects[name]
+			if !found {
+				journalObjectError(w, 404, "NoSuchKey")
+				return
+			}
+			objects.objects[key] = source
+			fmt.Fprintf(w, "<CopyObjectResult><ETag>%s</ETag></CopyObjectResult>", source.etag)
+			return
+		}
+		if r.Method == http.MethodGet && r.Header.Get("Range") != "" {
+			objects.mu.Lock()
+			object, found := objects.objects[key]
+			objects.mu.Unlock()
+			if !found {
+				journalObjectError(w, 404, "NoSuchKey")
+				return
+			}
+			http.ServeContent(w, r, key, object.modified, bytes.NewReader(object.data))
+			return
+		}
+		objects.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	cfg.BlockS3.Read.Client.Endpoint, cfg.JournalS3.Client.Endpoint = server.URL, server.URL
 }

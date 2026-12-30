@@ -28,6 +28,11 @@ func (r *Reader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest,
 		return nil, 0, err
 	}
 	defer r.mu.RUnlock()
+	if plan.catalogLease != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = plan.catalogLease.readContext(ctx)
+		defer cancel()
+	}
 
 	for _, block := range blocks {
 		if plan.matchesBlock(block) && !block.native {

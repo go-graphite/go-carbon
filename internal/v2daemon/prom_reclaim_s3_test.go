@@ -65,8 +65,8 @@ func reclaimTestConfig(t *testing.T, count int) (*journalObjectTestServer, Prome
 			Bytes: 16 << 30, Keys: 1000, PublicationBytes: 1 << 30, PublicationKeys: 40,
 			ReclamationBytes: 1 << 30, ReclamationKeys: 40,
 		},
-		guard: func(_ context.Context, visit func(prompart.IntakeRetentionRoots) error) error {
-			return visit(prompart.IntakeRetentionRoots{
+		guard: func(ctx context.Context, visit func(context.Context, prompart.IntakeRetentionRoots) error) error {
+			return visit(ctx, prompart.IntakeRetentionRoots{
 				Digest: sha256.Sum256([]byte("verified roots")), Held: held, CatalogThrough: 100,
 			})
 		},

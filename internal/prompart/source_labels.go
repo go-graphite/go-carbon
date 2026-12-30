@@ -30,6 +30,11 @@ func (r *Reader) discoverLabels(ctx context.Context, req prom.SelectRequest, lim
 		return err
 	}
 	defer r.mu.RUnlock()
+	if plan.catalogLease != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = plan.catalogLease.readContext(ctx)
+		defer cancel()
+	}
 
 	// Filtered label names charge each source block's matching index rows.
 	// Unfiltered names and label values use the index without a series cap.

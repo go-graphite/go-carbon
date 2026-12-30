@@ -176,11 +176,22 @@ func readCatalogPointer(ctx context.Context, s *s3ReadSource, prefix string) (ca
 }
 
 func (s *s3ReadSource) readCatalog(ctx context.Context, prefix string, pointer catalogPointer) (queryCatalog, error) {
-	pin, ok := catalogDigest(pointer.Root)
+	catalog, err := s.readCatalogRoot(ctx, prefix, pointer.Root)
+	if err != nil {
+		return queryCatalog{}, err
+	}
+	if !slices.Equal(pointer.Floors, catalog.floors()) {
+		return queryCatalog{}, fmt.Errorf("%w: catalog and pointer boundaries differ", ErrS3Corrupt)
+	}
+	return catalog, nil
+}
+
+func (s *s3ReadSource) readCatalogRoot(ctx context.Context, prefix, root string) (queryCatalog, error) {
+	pin, ok := catalogDigest(root)
 	if !ok {
 		return queryCatalog{}, fmt.Errorf("%w: invalid catalog root pin", ErrS3Corrupt)
 	}
-	raw, err := s.readPinned(ctx, pin, catalogRoot+prefix+"/root/"+pointer.Root, pin, maxInventoryBytes)
+	raw, err := s.readPinned(ctx, pin, catalogRoot+prefix+"/root/"+root, pin, maxInventoryBytes)
 	if err != nil {
 		return queryCatalog{}, err
 	}
@@ -188,13 +199,7 @@ func (s *s3ReadSource) readCatalog(ctx context.Context, prefix string, pointer c
 	if err := catalogJSON(raw, &catalog); err != nil {
 		return queryCatalog{}, err
 	}
-	if err := catalog.validate(); err != nil {
-		return queryCatalog{}, err
-	}
-	if !slices.Equal(pointer.Floors, catalog.floors()) {
-		return queryCatalog{}, fmt.Errorf("%w: catalog and pointer boundaries differ", ErrS3Corrupt)
-	}
-	return catalog, nil
+	return catalog, catalog.validate()
 }
 
 func catalogShard(prefix, owner string, g catalogGeneration) string {

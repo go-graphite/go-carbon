@@ -39,7 +39,7 @@ func (p *S3BlockPublisher) PublishCatalogArchive(ctx context.Context, prefix, di
 	if err := validateCatalogLease(lease, owner, last); err != nil {
 		return err
 	}
-	return p.publishCatalogGeneration(ctx, prefix, dir, owner, first, last, replaces, false, lease.SealCommitContext)
+	return p.publishCatalogGeneration(ctx, prefix, dir, owner, first, last, replaces, false, lease.CatalogCommitContext)
 }
 
 func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix, dir string, owner v2part.PartID, first, last uint64, replaces v2part.Digest, seal bool,
@@ -134,7 +134,7 @@ func (p *S3BlockPublisher) AmendCatalogSeal(ctx context.Context, prefix, dir str
 	if err := validateCatalogLease(lease, owner, last); err != nil {
 		return err
 	}
-	return p.publishCatalogGeneration(ctx, prefix, dir, owner, first, last, replaces, true, lease.SealCommitContext)
+	return p.publishCatalogGeneration(ctx, prefix, dir, owner, first, last, replaces, true, lease.CatalogCommitContext)
 }
 
 func (p *S3BlockPublisher) finishCatalogGeneration(ctx context.Context, shard, owner string, pin v2part.Digest, raw []byte, g catalogGeneration) ([]catalogTenant, error) {
@@ -173,7 +173,21 @@ func (p *S3BlockPublisher) commitCatalog(ctx context.Context, prefix, etag strin
 	if err != nil {
 		return err
 	}
-	return p.advanceCatalog(ctx, prefix, etag, pointer, fence)
+	commit := func(call context.Context, _ *catalogFence) error {
+		return p.advanceCatalog(call, prefix, etag, pointer, fence)
+	}
+	s := p.catalogReadback()
+	receipt, err := s.readCatalogState(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	if err := s.verifyUnretiredScope(ctx, prefix, p.prefix, receipt.state); err != nil {
+		return err
+	}
+	if err := s.verifyCatalogFloor(ctx, prefix, receipt.state, catalog); err != nil {
+		return err
+	}
+	return s.withCatalogFence(ctx, prefix, p.prefix, receipt, commit)
 }
 
 // PublishCatalogSeals advances through a bounded batch of checkpointed
@@ -186,7 +200,7 @@ func (p *S3BlockPublisher) PublishCatalogSeals(ctx context.Context, prefix strin
 	if err := validateCatalogLease(lease, owner, target); err != nil {
 		return 0, err
 	}
-	return p.publishCatalogSeals(ctx, prefix, owner, target, lease.SealCommitContext)
+	return p.publishCatalogSeals(ctx, prefix, owner, target, lease.CatalogCommitContext)
 }
 
 func validateCatalogLease(lease *IntakeJournalLease, owner v2part.PartID, through uint64) error {
@@ -390,6 +404,9 @@ func (p *S3BlockPublisher) advanceCatalog(ctx context.Context, prefix, etag stri
 		input.IfNoneMatch = aws.String("*")
 	} else {
 		input.IfMatch = aws.String(etag)
+	}
+	if err := checkCatalogFence(call, 0); err != nil {
+		return err
 	}
 	_, putErr := p.source.client.PutObject(call, input)
 	// A lost response can mean this exact CAS committed. Verify the stored

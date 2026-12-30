@@ -43,6 +43,17 @@ func (r *IntakeReclaimer) Sweep(ctx context.Context, verify func(context.Context
 	if err != nil {
 		return err
 	}
+	// Check the catalog before attempting to remove even draft metadata.
+	// The guard can stage a rebase from a legacy base, but that base cannot
+	// authorize a managed sweep until its successor has committed.
+	if err := r.withRoots(ctx, func(_ context.Context, roots IntakeRetentionRoots) error {
+		if roots.Catalog != (IntakeCatalogAnchor{}) && f.Base.Catalog == (IntakeCatalogAnchor{}) {
+			return fmt.Errorf("%w: the committed base has no catalog anchor", ErrS3CatalogCoverage)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	var seal v2part.Digest
 	var sweepErr error
 	err = r.list(ctx, r.planPrefix, "", func(obj types.Object) (bool, error) {
@@ -104,7 +115,9 @@ func (r *IntakeReclaimer) discardUncommitted(ctx context.Context, base IntakeChe
 	if plan.Epoch == r.lease.CheckpointEpoch() {
 		return nil // The current owner may still publish this draft's target.
 	}
-	return r.finishPlan(ctx, base, key, planETag)
+	return r.withRoots(ctx, func(call context.Context, roots IntakeRetentionRoots) error {
+		return r.finishPlan(call, base, key, planETag, roots.Held)
+	})
 }
 
 func (r *IntakeReclaimer) readPlan(ctx context.Context, key, id string) (intakeDeletePlan, string, error) {
@@ -131,7 +144,9 @@ func (r *IntakeReclaimer) sweepPlan(ctx context.Context, base IntakeCheckpointBa
 		r.stock.release(ref.Key)
 	}
 	if cursor.Next == len(plan.Keys) {
-		return r.finishPlan(ctx, base, key, planETag)
+		return r.withRoots(ctx, func(call context.Context, roots IntakeRetentionRoots) error {
+			return r.finishPlan(call, base, key, planETag, roots.Held)
+		})
 	}
 	if cursor.Abandoned {
 		if cursor.BlockedAt.IsZero() {
@@ -140,14 +155,19 @@ func (r *IntakeReclaimer) sweepPlan(ctx context.Context, base IntakeCheckpointBa
 		return r.remarkBlockedPlan(ctx, base, key, planETag, plan, cursor)
 	}
 	if mark.At.IsZero() {
-		return r.activateMark(ctx, base, key, etag, plan.Observed)
+		return r.withRoots(ctx, func(guarded context.Context, roots IntakeRetentionRoots) error {
+			if roots.CatalogThrough < base.Through {
+				return ErrS3CatalogCoverage
+			}
+			return r.activateMark(guarded, base, key, etag, plan.Observed)
+		})
 	}
 	grace := max(plan.Grace, intakeRetentionMinimumGrace+r.timeout)
 	if now.Before(mark.At.Add(grace)) {
 		return nil
 	}
-	return r.withRoots(ctx, func(roots IntakeRetentionRoots) error {
-		return r.fenced(ctx, base, func(call context.Context) error {
+	return r.withRoots(ctx, func(guarded context.Context, roots IntakeRetentionRoots) error {
+		return r.fenced(guarded, base, func(call context.Context) error {
 			if retentionPlanBlocked(base, plan, roots) {
 				cursor.Abandoned, cursor.BlockedAt = true, now
 				_, err := r.putCursor(call, key+"/cursor", etag, cursor, nil)
@@ -201,7 +221,7 @@ func retentionPlanBlocked(base IntakeCheckpointBase, plan intakeDeletePlan, root
 }
 
 func (r *IntakeReclaimer) remarkBlockedPlan(ctx context.Context, base IntakeCheckpointBase, key, planETag string, plan intakeDeletePlan, cursor intakeSweepCursor) error {
-	return r.withRoots(ctx, func(roots IntakeRetentionRoots) error {
+	return r.withRoots(ctx, func(guarded context.Context, roots IntakeRetentionRoots) error {
 		if retentionPlanBlocked(base, plan, roots) {
 			return nil
 		}
@@ -210,10 +230,10 @@ func (r *IntakeReclaimer) remarkBlockedPlan(ctx context.Context, base IntakeChec
 		plan.Keys = plan.Keys[cursor.Next:]
 		plan.Supersedes = strings.TrimPrefix(key, r.planPrefix)
 		plan.Roots, plan.Observed = roots.Digest, cursor.BlockedAt
-		if err := r.writePlan(ctx, base, plan); err != nil {
+		if err := r.writePlan(guarded, base, plan); err != nil {
 			return err
 		}
-		return r.finishPlan(ctx, base, key, planETag)
+		return r.finishPlan(guarded, base, key, planETag, roots.Held)
 	})
 }
 
@@ -273,6 +293,9 @@ func (r *IntakeReclaimer) fenced(ctx context.Context, expected IntakeCheckpointB
 	if r.closed || l.elapsed() >= intakeLeaseSafe {
 		return ErrIntakeFenced
 	}
+	if err := checkCatalogFence(ctx, l.journal.timeout); err != nil {
+		return err
+	}
 	if c.Base != expected {
 		return errors.New("S3 retention base advanced during verification")
 	}
@@ -315,6 +338,9 @@ func (r *IntakeReclaimer) deleteBatch(ctx context.Context, keys []intakeDeleteKe
 	if r.lease.elapsed()+j.timeout >= intakeLeaseSafe {
 		return 0, false, ErrIntakeFenced
 	}
+	if err := checkCatalogFence(ctx, j.timeout); err != nil {
+		return 0, false, err
+	}
 	call, cancel := context.WithTimeout(ctx, j.timeout)
 	out, deleteErr := j.client.DeleteObjects(call, &s3.DeleteObjectsInput{
 		Bucket: &j.bucket, Delete: &types.Delete{Objects: objects},
@@ -348,13 +374,16 @@ func (r *IntakeReclaimer) deleteBatch(ctx context.Context, keys []intakeDeleteKe
 
 // The plan must disappear before its receipt and cursor. A crash can
 // leave an orphan child, which never authorizes deletion on its own.
-func (r *IntakeReclaimer) finishPlan(ctx context.Context, base IntakeCheckpointBase, key, etag string) error {
+func (r *IntakeReclaimer) finishPlan(ctx context.Context, base IntakeCheckpointBase, key, etag string, held map[string]struct{}) error {
+	if _, pinned := held[key]; pinned {
+		return nil
+	}
 	return r.fenced(ctx, base, func(call context.Context) error {
 		if err := r.deleteMetadata(call, key, etag); err != nil {
 			return err
 		}
 		for _, suffix := range [...]string{"/mark", "/cursor"} {
-			if err := r.deleteChild(call, key+suffix); err != nil {
+			if err := r.deleteChild(call, key+suffix, held); err != nil {
 				return err
 			}
 		}
@@ -367,16 +396,21 @@ func (r *IntakeReclaimer) removeOrphanMetadata(ctx context.Context, base IntakeC
 	if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return r.fenced(ctx, base, func(call context.Context) error {
-		if _, err := r.head(call, parent); !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		r.stock.release(parent)
-		return errors.Join(r.deleteChild(call, parent+"/mark"), r.deleteChild(call, parent+"/cursor"))
+	return r.withRoots(ctx, func(guarded context.Context, roots IntakeRetentionRoots) error {
+		return r.fenced(guarded, base, func(call context.Context) error {
+			if _, err := r.head(call, parent); !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			r.stock.release(parent)
+			return errors.Join(r.deleteChild(call, parent+"/mark", roots.Held), r.deleteChild(call, parent+"/cursor", roots.Held))
+		})
 	})
 }
 
-func (r *IntakeReclaimer) deleteChild(ctx context.Context, key string) error {
+func (r *IntakeReclaimer) deleteChild(ctx context.Context, key string, held map[string]struct{}) error {
+	if _, pinned := held[key]; pinned {
+		return nil
+	}
 	object, err := r.head(ctx, key)
 	if errors.Is(err, fs.ErrNotExist) {
 		r.stock.release(key)
@@ -393,6 +427,12 @@ func (r *IntakeReclaimer) deleteMetadata(ctx context.Context, key, etag string) 
 		return errors.New("S3 retention metadata lacks ETag")
 	}
 	j := r.lease.journal
+	if r.lease.elapsed()+j.timeout >= intakeLeaseSafe {
+		return ErrIntakeFenced
+	}
+	if err := checkCatalogFence(ctx, j.timeout); err != nil {
+		return err
+	}
 	call, cancel := context.WithTimeout(ctx, j.timeout)
 	_, err := j.client.DeleteObject(call, &s3.DeleteObjectInput{Bucket: &j.bucket, Key: &key, IfMatch: &etag})
 	cancel()

@@ -306,8 +306,16 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		return nil, err
 	}
 	if cfg.reclaim != nil {
-		p.reclaim, err = p.journalLease.EnableIntakeReclaim(ctx, p.blockPublication.publisher,
-			p.checkpointPrefix, p.checkpointScope, cfg.reclaim.budget, cfg.reclaim.guard)
+		outbox := p.blockPublication
+		guard := cfg.reclaim.guard
+		if outbox.catalog != nil {
+			guard, err = outbox.publisher.CatalogRetentionGuard(outbox.catalog.prefix, p.journalLease, cfg.reclaim.destination)
+			if err != nil {
+				return nil, err
+			}
+		}
+		p.reclaim, err = p.journalLease.EnableIntakeReclaim(ctx, outbox.publisher,
+			p.checkpointPrefix, p.checkpointScope, cfg.reclaim.budget, guard)
 		if err != nil {
 			return nil, err
 		}
@@ -381,8 +389,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	for tenant := range p.heads {
 		p.rates[tenant] = promTenantIngestionRates{}
 	}
-	p.startBlockPublication()
-	if cfg.RemoteRetention == prompart.S3RetentionObserve {
+	manualRetention := cfg.reclaim != nil && cfg.reclaim.manual
+	p.startBlockPublication(manualRetention)
+	if cfg.RemoteRetention == prompart.S3RetentionObserve && !manualRetention {
 		p.startRemoteRetention()
 	}
 	go p.run()

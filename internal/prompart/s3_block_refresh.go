@@ -45,6 +45,9 @@ func (r *Reader) startPublicationRefresh(d *s3PublicationDiscovery, interval tim
 				return
 			case <-ticker.C:
 				if err := d.refresh(ctx, r, 1); err != nil && ctx.Err() == nil {
+					if errors.Is(err, ErrS3CatalogCoverage) && d.catalog == nil {
+						r.setCatalogCoverageError(err)
+					}
 					slog.Warn("refresh Prometheus S3 publications", "error", err)
 				}
 			}

@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,12 +96,26 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		prefix, after := r.URL.Query().Get("prefix"), r.URL.Query().Get("start-after")
 		fmt.Fprint(w, "<ListBucketResult>")
 		var keys []string
+		delimiter := r.URL.Query().Get("delimiter")
+		common := make(map[string]bool)
 		for match := range s.objects {
-			if strings.HasPrefix(match, prefix) && match > after {
-				keys = append(keys, match)
+			if !strings.HasPrefix(match, prefix) || match <= after {
+				continue
 			}
+			if delimiter != "" {
+				if owner, _, found := strings.Cut(strings.TrimPrefix(match, prefix), delimiter); found {
+					common[prefix+owner+delimiter] = true
+					continue
+				}
+			}
+			keys = append(keys, match)
 		}
 		sort.Strings(keys)
+		for _, commonPrefix := range slices.Sorted(maps.Keys(common)) {
+			fmt.Fprint(w, "<CommonPrefixes><Prefix>")
+			_ = xml.EscapeText(w, []byte(commonPrefix))
+			fmt.Fprint(w, "</Prefix></CommonPrefixes>")
+		}
 		if maxKeys, err := strconv.Atoi(r.URL.Query().Get("max-keys")); err == nil && maxKeys >= 0 && maxKeys < len(keys) {
 			keys = keys[:maxKeys]
 			fmt.Fprint(w, "<IsTruncated>true</IsTruncated>")
@@ -127,6 +142,7 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		w.Header().Set("ETag", current.etag)
 		w.Header().Set("Last-Modified", current.modified.UTC().Format(http.TimeFormat))
 	case http.MethodDelete:
+		s.deleteCalls++
 		if match := r.Header.Get("If-Match"); exists && match != "" && current.etag != match {
 			journalObjectError(w, 412, "PreconditionFailed")
 			return

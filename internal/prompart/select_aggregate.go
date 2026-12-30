@@ -38,6 +38,11 @@ func (r *Reader) selectAggregate(ctx context.Context, req prom.SelectRequest, in
 		return nil, nil, err
 	}
 	defer r.mu.RUnlock()
+	if plan.catalogLease != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = plan.catalogLease.readContext(ctx)
+		defer cancel()
+	}
 
 	addSamples := func(ls labels.Labels, samples []sample) error {
 		if len(samples) > promwire.MaxSelectFrame/32 {

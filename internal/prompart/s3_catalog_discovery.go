@@ -12,27 +12,48 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 type catalogMount struct {
 	key, owner  string
 	first, last uint64
 	generation  catalogGeneration
+	pin         v2part.Digest
 	blocks      []sealedBlock
 	reused      bool
 }
 
 type s3CatalogDiscovery struct {
-	prefix  string
-	current queryCatalog // Last verified coverage, including during legacy fallback.
-	pin     string       // Set only while that catalog is mounted.
-	mounted map[string]catalogMount
+	prefix   string
+	current  queryCatalog // Last verified coverage, including during legacy fallback.
+	pin      string       // Set only while that catalog is mounted.
+	mounted  map[string]catalogMount
+	static   map[string]struct{}
+	readerID string
+	managed  bool
 }
 
-func (d *s3PublicationDiscovery) refreshCatalog(ctx context.Context, r *Reader, workers int) error {
+func (d *s3PublicationDiscovery) refreshCatalog(ctx context.Context, r *Reader, workers int) (err error) {
 	c := d.catalog
+	state, err := d.source.readCatalogState(ctx, c.prefix)
+	// Once seen, retirement metadata cannot disappear and permit fallback.
+	c.managed = c.managed || state.state.Floor.Root != ""
+	defer func() {
+		if err != nil && (c.managed || errors.Is(err, ErrS3CatalogCoverage)) {
+			err = errors.Join(ErrS3CatalogCoverage, err)
+			r.setCatalogCoverageError(err)
+		}
+	}()
+	if err != nil {
+		return errors.Join(ErrS3CatalogCoverage, err)
+	}
+	if c.managed && state.etag == "" {
+		return ErrS3CatalogCoverage
+	}
+
 	var required queryCatalog
-	pointer, _, _, err := readCatalogPointer(ctx, d.source, c.prefix)
+	pointer, etag, _, err := readCatalogPointer(ctx, d.source, c.prefix)
 	if err == nil {
 		required = c.current
 		if pointer.Root != c.pin || !slices.Equal(pointer.Floors, required.floors()) {
@@ -42,9 +63,23 @@ func (d *s3PublicationDiscovery) refreshCatalog(ctx context.Context, r *Reader, 
 			err = fmt.Errorf("%w: catalog coverage regressed or seal prefix changed", ErrS3Corrupt)
 		}
 		if err == nil {
-			mounts, openErr := d.catalogMounts(ctx, required)
+			err = d.source.verifyCatalogFloor(ctx, c.prefix, state.state, required)
+		}
+		if err == nil {
+			mounts, retired, openErr := d.catalogMounts(ctx, required)
+			if openErr == nil && retired {
+				if state.state.Floor.Root == "" {
+					openErr = ErrS3CatalogCoverage
+				} else if err := d.source.readCatalogRetiredMarker(ctx, c.prefix, required.Seals); err != nil {
+					openErr = errors.Join(ErrS3CatalogCoverage, err)
+				}
+			}
 			if openErr == nil {
-				openErr = d.installCatalogMounts(ctx, r, mounts, workers)
+				var managed *committedCatalog
+				if state.etag != "" {
+					managed = &committedCatalog{pointer: pointer, root: required, etag: etag}
+				}
+				openErr = d.installCatalogMounts(ctx, r, mounts, workers, managed, state)
 			}
 			if openErr == nil {
 				c.current, c.pin = required, pointer.Root
@@ -52,6 +87,9 @@ func (d *s3PublicationDiscovery) refreshCatalog(ctx context.Context, r *Reader, 
 			}
 			err = openErr
 		}
+	}
+	if c.managed || errors.Is(err, ErrS3CatalogCoverage) {
+		return err
 	}
 	if d.prefix == "" {
 		return fmt.Errorf("open catalog-only Prometheus inventory: %w", err)
@@ -63,7 +101,7 @@ func (d *s3PublicationDiscovery) refreshCatalog(ctx context.Context, r *Reader, 
 	// view with a short legacy inventory once covered slots are removed.
 	mounts, fallbackErr := d.legacyCatalogMounts(ctx, c.current, required)
 	if fallbackErr == nil {
-		fallbackErr = d.installCatalogMounts(ctx, r, mounts, workers)
+		fallbackErr = d.installCatalogMounts(ctx, r, mounts, workers, nil, catalogStateReceipt{})
 	}
 	if fallbackErr != nil {
 		return errors.Join(err, fallbackErr)
@@ -110,7 +148,7 @@ func (d *s3PublicationDiscovery) legacyCatalogMounts(ctx context.Context, previo
 	return mounts, nil
 }
 
-func (d *s3PublicationDiscovery) catalogMounts(ctx context.Context, catalog queryCatalog) ([]catalogMount, error) {
+func (d *s3PublicationDiscovery) catalogMounts(ctx context.Context, catalog queryCatalog) ([]catalogMount, bool, error) {
 	owners := make(map[string]uint64, len(catalog.Owners))
 	var mounts []catalogMount
 	for _, owner := range catalog.Owners {
@@ -121,19 +159,19 @@ func (d *s3PublicationDiscovery) catalogMounts(ctx context.Context, catalog quer
 		}
 	}
 	if d.prefix == "" {
-		return mounts, nil
+		return mounts, false, nil
 	}
 	prefix := sealCommitRoot + d.prefix + "/"
-	discovered, err := d.source.listSealOwners(ctx, prefix)
+	discovered, retired, err := d.source.listSealOwners(ctx, prefix)
 	if err != nil {
-		return nil, err
+		return nil, retired, err
 	}
 	for _, owner := range discovered {
 		through := owners[owner]
 		ownerPrefix := prefix + owner + "/"
 		keys, err := d.source.listSealTail(ctx, ownerPrefix, through, 0)
 		if err != nil {
-			return nil, err
+			return nil, retired, err
 		}
 		for _, key := range keys {
 			last, _ := strconv.ParseUint(strings.TrimPrefix(key, ownerPrefix), 10, 64)
@@ -141,10 +179,12 @@ func (d *s3PublicationDiscovery) catalogMounts(ctx context.Context, catalog quer
 			through = last
 		}
 	}
-	return mounts, nil
+	return mounts, retired, nil
 }
 
-func (d *s3PublicationDiscovery) installCatalogMounts(ctx context.Context, r *Reader, mounts []catalogMount, workers int) (err error) {
+func (d *s3PublicationDiscovery) installCatalogMounts(ctx context.Context, r *Reader, mounts []catalogMount, workers int,
+	managed *committedCatalog, state catalogStateReceipt,
+) (err error) {
 	c := d.catalog
 	through := make(map[string]uint64)
 	for _, mount := range mounts {
@@ -168,10 +208,11 @@ func (d *s3PublicationDiscovery) installCatalogMounts(ctx context.Context, r *Re
 		old, found := c.mounted[mount.key]
 		if found && old.first == mount.first && old.last == mount.last &&
 			old.generation.Seal == mount.generation.Seal && slices.Equal(old.generation.Tenants, mount.generation.Tenants) {
-			mount.blocks, mount.reused = old.blocks, true
+			mount.blocks, mount.pin, mount.reused = old.blocks, old.pin, true
 			return nil
 		}
 		if mount.generation.Manifest != "" {
+			mount.pin, _ = catalogDigest(mount.generation.Manifest)
 			blocks, err := d.source.openCatalogGeneration(ctx, c.prefix, mount.owner, mount.generation)
 			order := sealCommitRoot + d.prefix + "/" + mount.owner + "/" + sealSequence(mount.generation.Precedence)
 			for i := range blocks {
@@ -184,6 +225,7 @@ func (d *s3PublicationDiscovery) installCatalogMounts(ctx context.Context, r *Re
 		if err != nil {
 			return err
 		}
+		mount.pin = pin
 		mount.blocks, err = d.source.openSealPublication(ctx, mount.key, pin, mount.owner, mount.first, mount.last)
 		return err
 	})
@@ -209,7 +251,17 @@ func (d *s3PublicationDiscovery) installCatalogMounts(ctx context.Context, r *Re
 			return err
 		}
 	}
+	var lease *catalogReadLease
+	if managed != nil {
+		lease, err = d.pinCatalogSnapshot(ctx, *managed, mounts, state)
+		if err != nil {
+			return err
+		}
+	}
 	if !changed && len(loaded) == 0 {
+		r.mu.Lock()
+		r.catalogLease, r.catalogCoverageErr = lease, nil
+		r.mu.Unlock()
 		return nil
 	}
 	r.lockInventory()
@@ -243,6 +295,7 @@ func (d *s3PublicationDiscovery) installCatalogMounts(ctx context.Context, r *Re
 		return strings.Compare(a.publicationKey, b.publicationKey)
 	})
 	r.blocks = append(static, dynamic...)
+	r.catalogLease, r.catalogCoverageErr = lease, nil
 	r.versions = cacheVersions{enabled: r.versions.enabled}
 	r.unlockInventory()
 
@@ -292,13 +345,17 @@ func (d *s3PublicationDiscovery) openCatalogUploads(ctx context.Context) ([]seal
 	return blocks, loaded, nil
 }
 
-func (s *s3ReadSource) listSealOwners(ctx context.Context, prefix string) ([]string, error) {
+func (s *s3ReadSource) listSealOwners(ctx context.Context, prefix string) ([]string, bool, error) {
+	retired := false
 	seen := make(map[string]struct{})
 	err := s.listCatalogPages(ctx, &s3.ListObjectsV2Input{
 		Bucket: aws.String(s.bucket), Prefix: aws.String(prefix), Delimiter: aws.String("/"),
 	}, false, func(page *s3.ListObjectsV2Output) error {
-		if len(page.Contents) != 0 {
-			return fmt.Errorf("%w: unexpected objects above seal-owner prefixes", ErrS3Corrupt)
+		for _, object := range page.Contents {
+			if aws.ToString(object.Key) != prefix+catalogRetiredMarker {
+				return fmt.Errorf("%w: unexpected object above seal-owner prefixes", ErrS3Corrupt)
+			}
+			retired = true
 		}
 		for _, common := range page.CommonPrefixes {
 			owner, found := strings.CutPrefix(aws.ToString(common.Prefix), prefix)
@@ -310,7 +367,7 @@ func (s *s3ReadSource) listSealOwners(ctx context.Context, prefix string) ([]str
 		}
 		return nil
 	})
-	return slices.Sorted(maps.Keys(seen)), err
+	return slices.Sorted(maps.Keys(seen)), retired, err
 }
 
 func (s *s3ReadSource) listSealTail(ctx context.Context, prefix string, through uint64, batch int32) ([]string, error) {

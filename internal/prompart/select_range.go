@@ -26,6 +26,11 @@ func (r *Reader) SelectGroupedRangeInProcess(ctx context.Context, req prom.Selec
 		return nil, nil, true, err
 	}
 	defer r.mu.RUnlock()
+	if plan.catalogLease != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = plan.catalogLease.readContext(ctx)
+		defer cancel()
+	}
 	block := r.singleLocalSelectBlock(blocks, plan)
 	if block == nil {
 		return nil, nil, false, nil

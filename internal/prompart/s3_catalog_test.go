@@ -200,7 +200,7 @@ func TestS3CatalogReplacesCoveredSeals(t *testing.T) {
 	f.store.mu.Unlock()
 	if len(legacyGets) != 0 || len(legacyLists) != 2 || len(fallbackLists) != len(legacyLists) ||
 		!slices.Contains(fallbackLists, legacyLists[0]) || !slices.Contains(fallbackLists, legacyLists[1]) ||
-		!slices.Equal(fallbackGets, []string{catalogRoot + testCatalog + "/current"}) {
+		!slices.Equal(fallbackGets, []string{catalogStateKey(testCatalog), catalogRoot + testCatalog + "/current"}) {
 		t.Fatalf("unexpected discovery without a pointer: off=%v/%v opted-in=%v/%v", legacyLists, legacyGets, fallbackLists, fallbackGets)
 	}
 
@@ -217,9 +217,10 @@ func TestS3CatalogReplacesCoveredSeals(t *testing.T) {
 	f.store.lists = nil
 	f.store.gets = nil
 	f.store.mu.Unlock()
-	if len(puts) != 10 || !strings.Contains(puts[2], "/descriptor/") || !strings.Contains(puts[5], "/descriptor/") ||
+	if len(puts) != 12 || !strings.Contains(puts[2], "/descriptor/") || !strings.Contains(puts[5], "/descriptor/") ||
 		!strings.Contains(puts[6], "/manifest/") || !strings.Contains(puts[7], "/manifest/") ||
-		!strings.Contains(puts[8], "/root/") || !strings.HasSuffix(puts[9], "/current") {
+		!strings.Contains(puts[8], "/root/") || puts[9] != catalogStateKey(testCatalog) ||
+		!strings.HasSuffix(puts[10], "/current") || puts[11] != catalogStateKey(testCatalog) {
 		t.Fatalf("unexpected publication order: %v", puts)
 	}
 
@@ -262,6 +263,9 @@ func TestS3CatalogReplacesCoveredSeals(t *testing.T) {
 	copyConfig.BlockUploadsPrefix, copyConfig.CatalogPrefix = "", testCatalog
 	f.store.mu.Lock()
 	for _, key := range puts {
+		if key == catalogStateKey(testCatalog) {
+			continue // The destination owns its independent retirement state.
+		}
 		destination.objects[key] = bytes.Clone(f.store.objects[key])
 	}
 	f.store.mu.Unlock()

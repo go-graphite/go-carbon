@@ -37,6 +37,7 @@ type publicationS3 struct {
 	gets    []string
 	lists   []publicationList
 	fault   func(http.ResponseWriter, *http.Request, string, bool) bool
+	now     func() time.Time
 }
 
 type publicationList struct {
@@ -56,12 +57,18 @@ func (s *publicationS3) endpoint(t testing.TB) S3ReadConfig {
 }
 
 func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	now := s.now
+	s.mu.Unlock()
+	if now != nil {
+		w.Header().Set("Date", now().UTC().Format(http.TimeFormat))
+	}
 	key, ok := strings.CutPrefix(r.URL.Path, "/"+testS3Bucket+"/")
 	if !ok && r.URL.Path != "/"+testS3Bucket {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		s.mu.Lock()
 		raw := s.objects[key]
 		if r.URL.Query().Get("list-type") == "2" {
@@ -106,7 +113,8 @@ func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	match := r.Header.Get("If-Match")
-	if r.Method != http.MethodPut || (r.Header.Get("If-None-Match") != "*" && (match == "" || !strings.HasSuffix(key, "/current"))) {
+	if r.Method != http.MethodPut || (r.Header.Get("If-None-Match") != "*" &&
+		(match == "" || !strings.HasSuffix(key, "/current") && !strings.HasSuffix(key, "/retention"))) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}

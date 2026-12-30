@@ -126,6 +126,18 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 		if err != nil {
 			return fmt.Errorf("read full checkpoint through %d: %w", floor, err)
 		}
+		if frontier.Base.Catalog != (prompart.IntakeCatalogAnchor{}) {
+			outbox := p.blockPublication
+			if outbox.catalog == nil {
+				return fmt.Errorf("%w: the owner checkpoint requires a managed catalog", prompart.ErrS3CatalogCoverage)
+			}
+			if err := outbox.publisher.VerifyCheckpointCatalog(ctx, outbox.catalog.prefix, p.id, frontier.Base.Catalog); err != nil {
+				return err
+			}
+			if err := outbox.publisher.VerifySealCommit(ctx, p.id, floor, full.manifest); err != nil {
+				return err
+			}
+		}
 		p.fullCheckpoint = &full
 	}
 	if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, raw []byte) error {

@@ -81,7 +81,7 @@ func (p *PrometheusStore) verifyArchivedPublications(ctx context.Context) error 
 	return nil
 }
 
-func (p *PrometheusStore) startBlockPublication() {
+func (p *PrometheusStore) startBlockPublication(manualCatalog bool) {
 	outbox := p.blockPublication
 	if outbox == nil {
 		return
@@ -90,7 +90,7 @@ func (p *PrometheusStore) startBlockPublication() {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	var catalogDone chan struct{}
-	if outbox.catalog != nil {
+	if outbox.catalog != nil && !manualCatalog {
 		catalogDone = make(chan struct{})
 		go p.runCatalogPublication(ctx, catalogDone)
 	}

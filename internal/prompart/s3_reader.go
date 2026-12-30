@@ -156,6 +156,10 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 	if err != nil {
 		return nil, err
 	}
+	var static map[string]struct{}
+	if cfg.CatalogPrefix != "" && len(cfg.Manifests) != 0 {
+		static = make(map[string]struct{})
+	}
 	type blockID struct{ tenant, block string }
 	seen := make(map[blockID]struct{}, len(cfg.Manifests))
 	for _, shard := range slices.Sorted(maps.Keys(cfg.Manifests)) {
@@ -178,6 +182,11 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 		}
 		block.manifestPin = pin
 		r.blocks = append(r.blocks, block)
+		if static != nil {
+			if err := holdCatalogPublication(static, shard, pin, []sealedBlock{block}); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -188,7 +197,7 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 		discovery := &s3PublicationDiscovery{source: s, prefix: cfg.BlockUploadsPrefix, timeout: s3StartupTimeout(cfg),
 			loaded: make(map[string]struct{})}
 		if cfg.CatalogPrefix != "" {
-			discovery.catalog = &s3CatalogDiscovery{prefix: cfg.CatalogPrefix}
+			discovery.catalog = &s3CatalogDiscovery{prefix: cfg.CatalogPrefix, static: static}
 		}
 		// All seal opens share the source's existing GET slots. Block
 		// uploads and periodic refresh retain their serial admission.
@@ -459,6 +468,10 @@ func (s *s3ReadSource) get(ctx context.Context, key string, off, size, total int
 	case s.slots <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+	if lease, ok := ctx.Value(catalogReadLeaseKey{}).(*catalogReadLease); ok && lease.remaining() <= 0 {
+		<-s.slots
+		return nil, ErrS3CatalogCoverage
 	}
 	input := &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)}
 	wantRange, wantLength := "", total

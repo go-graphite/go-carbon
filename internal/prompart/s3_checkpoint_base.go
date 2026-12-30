@@ -22,11 +22,13 @@ type IntakeCheckpointBase struct {
 	Through uint64
 	Link    v2part.Digest
 	Digest  v2part.Digest
+	Catalog IntakeCatalogAnchor
 }
 
 func (b IntakeCheckpointBase) Valid() bool {
 	return b.Through != 0 && b.Through != ^uint64(0) &&
-		b.Link != (v2part.Digest{}) && b.Digest != (v2part.Digest{})
+		b.Link != (v2part.Digest{}) && b.Digest != (v2part.Digest{}) &&
+		(b.Catalog == (IntakeCatalogAnchor{}) || b.Catalog.valid(b.Through))
 }
 
 func intakeBaseKey(prefix string, owner v2part.PartID, b IntakeCheckpointBase) string {

@@ -1,0 +1,186 @@
+package prompart
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/points"
+)
+
+func TestS3CatalogReaderPinSurvivesSwapAndGrace(t *testing.T) {
+	f := newCatalogFixture(t)
+	var serverTime atomic.Int64
+	serverTime.Store(1_800_000_000)
+	f.store.mu.Lock()
+	f.store.now = func() time.Time { return time.Unix(serverTime.Load(), 0) }
+	f.store.mu.Unlock()
+
+	id := v2part.PartID{1}
+	f.publish(t, id, 1, 1, "one", points.Point{Timestamp: 10, Value: 1})
+	f.advance(t, id, 1)
+	first, previous, _ := f.current(t)
+	owner := hex.EncodeToString(id[:])
+	oldGeneration := first.Owners[0].Generations[0]
+	pin, _ := catalogDigest(oldGeneration.Manifest)
+	oldKey := s3ObjectKey(catalogShard(testCatalog, owner, oldGeneration), "manifest", pin)
+
+	s := f.writer.source
+	d := &s3PublicationDiscovery{source: s, prefix: f.config.BlockUploadsPrefix, timeout: time.Second,
+		loaded: make(map[string]struct{}), catalog: &s3CatalogDiscovery{prefix: testCatalog}}
+	r := newReader(ReaderOptions{})
+	defer r.Close()
+	if err := d.refresh(t.Context(), r, 1); err != nil {
+		t.Fatal(err)
+	}
+	req := prom.SelectRequest{Tenant: "one", Start: 10, End: 10}
+	rows, err := r.Select(t.Context(), req)
+	if err != nil || len(rows) != 1 || rows[0].Samples[0].Value != 1 {
+		t.Fatalf("initial catalog query: %+v, %v", rows, err)
+	}
+
+	// Simulate a reader pin across a publisher's amendment. Refresh can
+	// obtain the new remote lease while the old inventory is still in use.
+	swapped := make(chan error, 1)
+	stateWritten := make(chan struct{})
+	rootDir := f.seal(t, id, 1, 1, "one", points.Point{Timestamp: 10, Value: 2})
+	r.mu.RLock()
+	if err := f.writer.publishCatalogGeneration(t.Context(), testCatalog, rootDir, id, 1, 1, pin, true, nil); err != nil {
+		r.mu.RUnlock()
+		t.Fatal(err)
+	}
+	f.store.setFault(func(_ http.ResponseWriter, _ *http.Request, key string, persisted bool) bool {
+		if persisted && key == catalogStateKey(testCatalog) {
+			close(stateWritten)
+		}
+		return false
+	})
+	go func() { swapped <- d.refresh(t.Context(), r, 1) }()
+	select {
+	case <-stateWritten:
+		r.mu.RUnlock()
+	case err := <-swapped:
+		r.mu.RUnlock()
+		t.Fatalf("catalog refresh ended before acquiring its lease: %v", err)
+	case <-time.After(time.Second):
+		r.mu.RUnlock()
+		t.Fatal("catalog refresh did not pin the proposed root")
+	}
+	if err := <-swapped; err != nil {
+		t.Fatal(err)
+	}
+	f.store.setFault(nil)
+	if rows, err := r.Select(t.Context(), req); err != nil || len(rows) != 1 || rows[0].Samples[0].Value != 2 {
+		t.Fatalf("amended catalog query: %+v, %v", rows, err)
+	}
+	state, err := s.readCatalogState(t.Context(), testCatalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oldUntil time.Time
+	for _, hold := range state.state.Holds {
+		if hold.Kind == catalogHoldReader && slices.Contains(hold.Keys, oldKey) {
+			oldUntil = hold.Until
+		}
+	}
+	if oldUntil.IsZero() {
+		t.Fatal("amendment lost the old reader's exact publication hold")
+	}
+	if grace := oldUntil.Sub(time.Unix(serverTime.Load(), 0)); grace < catalogReadLeaseTTL+intakeRetentionMinimumGrace {
+		t.Fatalf("reader grace too short: %v", grace)
+	}
+
+	c, err := s.committedCatalog(t.Context(), testCatalog, f.config.BlockUploadsPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor := c.anchor(testCatalog, id)
+	l := &IntakeJournalLease{checkpoint: &intakeCheckpointLease{IntakeCheckpointFrontier: IntakeCheckpointFrontier{
+		Owner: id, Base: IntakeCheckpointBase{Through: 1, Link: v2part.Digest{1}, Digest: v2part.Digest{2}, Catalog: anchor},
+	}}}
+	guard, err := f.writer.CatalogRetentionGuard(testCatalog, l, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkHold := func(want bool) {
+		t.Helper()
+		err := guard(t.Context(), func(ctx context.Context, roots IntakeRetentionRoots) error {
+			if _, held := roots.Held[oldKey]; held != want {
+				t.Fatalf("old reader hold = %t, want %t", held, want)
+			}
+			// A second controller cannot add roots in the gap between
+			// this read and a guarded delete.
+			return f.writer.SetCatalogRetentionHold(ctx, testCatalog, "racing-static", CatalogHoldStatic, []string{oldKey})
+		})
+		if !errors.Is(err, ErrS3CatalogCoverage) {
+			t.Fatalf("racing hold crossed a live sweep fence: %v", err)
+		}
+	}
+	serverTime.Store(oldUntil.Unix())
+	checkHold(true)
+	staleState, err := s.readCatalogState(t.Context(), testCatalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkHold(true) // Same floor and live hold set, with a completed fence between reads.
+	if err := s.installCatalogHold(t.Context(), testCatalog, f.config.BlockUploadsPrefix, "stale-static",
+		catalogHold{Kind: CatalogHoldStatic, Keys: []string{oldKey}}, staleState); err == nil {
+		t.Fatal("an old hold registration crossed a completed sweep fence")
+	}
+	serverTime.Store(oldUntil.Unix() + 1)
+	checkHold(false)
+
+	// A durable floor also rejects a root with the same ordinal boundary
+	// and an older revision on a freshly started reader.
+	oldRaw, err := json.Marshal(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.mu.Lock()
+	currentKey := catalogRoot + testCatalog + "/current"
+	currentRaw := bytes.Clone(f.store.objects[currentKey])
+	f.store.objects[currentKey] = oldRaw
+	f.store.mu.Unlock()
+	t.Cleanup(func() {
+		f.store.mu.Lock()
+		defer f.store.mu.Unlock()
+		f.store.objects[currentKey] = currentRaw
+	})
+	cfg := f.config
+	cfg.CatalogPrefix = testCatalog
+	if cold, err := OpenS3Reader(t.Context(), cfg, ReaderOptions{}); !errors.Is(err, ErrS3CatalogCoverage) {
+		if cold != nil {
+			_ = cold.Close()
+		}
+		t.Fatalf("fresh reader accepted an ordinal-equal catalog rollback: %v", err)
+	}
+}
+
+func TestS3CatalogOwnerRecordMaximumWidth(t *testing.T) {
+	c := &intakeCheckpointLease{binding: v2part.Digest{1}, IntakeCheckpointFrontier: IntakeCheckpointFrontier{
+		Owner: v2part.PartID{2}, Journal: ^uint64(0) - 1, Checkpoint: ^uint64(0) - 2, Digest: v2part.Digest{3},
+		Increment: IntakeCheckpointIncrement{Through: ^uint64(0) - 3, Digest: v2part.Digest{4}, Epoch: v2part.PartID{5}},
+		Base: IntakeCheckpointBase{Through: ^uint64(0) - 4, Link: v2part.Digest{6}, Digest: v2part.Digest{7},
+			Catalog: IntakeCatalogAnchor{Scope: v2part.Digest{8}, Root: v2part.Digest{9}, Through: ^uint64(0) - 1}},
+	}}
+	token := strings.Repeat("x", 26)
+	raw := c.appendOwner([]byte(token))
+	if len(raw)+len("released ") > intakeCheckpointOwnerLimit {
+		t.Fatalf("maximum owner record exceeds read limit: %d", len(raw))
+	}
+	parsed := &intakeCheckpointLease{binding: c.binding}
+	if got, err := parseIntakeCheckpointOwner(string(raw), parsed, false); err != nil || got != token ||
+		parsed.IntakeCheckpointFrontier != c.IntakeCheckpointFrontier {
+		t.Fatalf("owner catalog anchor round trip: %+v, %v", parsed.IntakeCheckpointFrontier, err)
+	}
+}
