@@ -213,10 +213,21 @@ func openWithRecoveryWorkers(root string, c Config, hooks v2core.Hooks, workers 
 	if c.Layer == 3 {
 		// Continue each producer's order above every loaded application. An
 		// owner's frontier is the last order of each producer it sealed.
+		// Packed IDs keep the same producer throughout replay. Orders and
+		// durable frontiers still apply to every batch, including cache hits.
+		packedProducers := make(map[uint64]int)
 		err := e.LoadL0(func(owner int, b *v2core.Batch) (bool, error) {
-			producer, err := l0Producer(e, b.ID, c.Producers)
-			if err != nil {
-				return false, err
+			packed := v2core.IsPackedID(b.ID)
+			producer, cached := packedProducers[b.ID]
+			if !cached {
+				var err error
+				producer, err = l0Producer(e, b.ID, c.Producers)
+				if err != nil {
+					return false, err
+				}
+				if packed {
+					packedProducers[b.ID] = producer
+				}
 			}
 			p := s.Producers[producer]
 			p.applyOrder = max(p.applyOrder, b.Order)
@@ -224,7 +235,7 @@ func openWithRecoveryWorkers(root string, c Config, hooks v2core.Hooks, workers 
 			if b.Order <= frontiers[owner][producer] {
 				return false, nil
 			}
-			if v2core.IsPackedID(b.ID) {
+			if packed {
 				return true, nil
 			}
 			p.legacyL0 = true
