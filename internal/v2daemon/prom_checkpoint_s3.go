@@ -119,11 +119,7 @@ func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target u
 // chain backward, then verify the journal suffix before restoring seals.
 // A seal beyond the checkpoint is a replay boundary, not a second sample source.
 func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireExisting bool) error {
-	outbox := p.blockPublication
 	frontier := p.journalLease.CheckpointFrontier()
-	var codec prompart.IntakeCheckpointCodec
-	defer codec.Close()
-	increment := frontier.Increment
 	floor := frontier.Base.Through
 	if floor != 0 {
 		full, err := p.readFullCheckpoint(ctx, frontier.Base)
@@ -132,6 +128,19 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 		}
 		p.fullCheckpoint = &full
 	}
+	if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, raw []byte) error {
+		return p.installIntakeCheckpoint(ref.Through, raw)
+	}); err != nil {
+		return err
+	}
+	return p.restoreIntakeCheckpointSuffix(ctx, requireExisting, frontier)
+}
+
+func (p *PrometheusStore) walkIntakeCheckpoints(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, visit func(prompart.IntakeRetiredLink, []byte) error) error {
+	outbox := p.blockPublication
+	var codec prompart.IntakeCheckpointCodec
+	defer codec.Close()
+	increment, floor := frontier.Increment, frontier.Base.Through
 	last, digest := frontier.Checkpoint, frontier.Digest
 	for last > floor {
 		if err := p.journalLease.Check(ctx); err != nil {
@@ -142,7 +151,9 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 		}
 		var raw []byte
 		var err error
+		ref := prompart.IntakeRetiredLink{Through: last, Digest: digest}
 		if last == increment.Through {
+			ref.Digest, ref.Compressed = increment.Digest, true
 			var body []byte
 			body, err = outbox.publisher.ReadIntakeCheckpointIncrement(ctx, p.checkpointPrefix, p.id, increment, promCheckpointLimit)
 			if err == nil {
@@ -158,7 +169,7 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 		if err != nil || link.digest != digest || link.first-1 < floor || increment.Through >= link.first {
 			return fmt.Errorf("%w: S3 link through %d", errPromCheckpoint, last)
 		}
-		if err := p.installIntakeCheckpoint(last, raw); err != nil {
+		if err := visit(ref, raw); err != nil {
 			return err
 		}
 		last, digest = link.first-1, link.prior
@@ -166,6 +177,11 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 	if last != floor || digest != frontier.Base.Link || increment.Through != 0 {
 		return fmt.Errorf("%w: checkpoint suffix does not join the full base", errPromCheckpoint)
 	}
+	return nil
+}
+
+func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, requireExisting bool, frontier prompart.IntakeCheckpointFrontier) error {
+	outbox, floor := p.blockPublication, frontier.Base.Through
 	var journal uint64
 	var err error
 	if floor != 0 {

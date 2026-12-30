@@ -47,6 +47,7 @@ type PrometheusConfig struct {
 	ActivityTimeout  time.Duration
 	checkpointStage  func(string)
 	retentionStage   func(string)
+	reclaim          *promRemoteReclaim
 
 	IntakeCheckpointPrefix            string
 	IntakeCheckpointIncrementalWrites bool
@@ -155,6 +156,7 @@ type PrometheusStore struct {
 	checkpointRemote            uint64
 	fullCheckpoint              *promFullCheckpoint
 	remoteRetention             prompart.S3RetentionMode
+	reclaim                     *prompart.IntakeReclaimer
 }
 
 // OpenPrometheusStore replays the journal under the exclusive native root
@@ -184,6 +186,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	}
 	if err := cfg.RemoteRetention.Validate(cfg.IntakeCheckpointPrefix); err != nil {
 		return nil, err
+	}
+	if cfg.reclaim != nil && cfg.IntakeCheckpointPrefix == "" {
+		return nil, errors.New("S3 proof reclamation requires an intake checkpoint")
 	}
 	if err := cfg.Reader.Validate(); err != nil {
 		return nil, err
@@ -299,6 +304,13 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	}
 	if err := p.openBlockPublication(cfg); err != nil {
 		return nil, err
+	}
+	if cfg.reclaim != nil {
+		p.reclaim, err = p.journalLease.EnableIntakeReclaim(ctx, p.blockPublication.publisher,
+			p.checkpointPrefix, p.checkpointScope, cfg.reclaim.budget, cfg.reclaim.guard)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if p.checkpointPrefix != "" {
 		if bootstrap || p.journalLease.CheckpointFrontier().Base.Through != 0 {
@@ -698,6 +710,12 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 			// Duplicate-only writes have no new frame to publish, but an
 			// expired owner must still refuse them.
 			commitErr = p.journalLease.Check(context.Background())
+		}
+	}
+	if p.err == nil && commitErr == nil && p.reclaim != nil {
+		commitErr = p.reservePromJournalGroup(writes)
+		if commitErr == nil {
+			defer p.reclaim.ReleaseUnusedJournalCredit()
 		}
 	}
 	if p.err == nil && commitErr == nil {

@@ -42,10 +42,11 @@ func (c S3BlockUploadConfig) Validate(options ReaderOptions) error {
 
 // S3BlockPublisher shares one PUT limit across seals and uploaded blocks.
 type S3BlockPublisher struct {
-	source *s3ReadSource
-	prefix string
-	slots  chan struct{}
-	limit  time.Duration
+	source  *s3ReadSource
+	prefix  string
+	slots   chan struct{}
+	limit   time.Duration
+	reclaim *IntakeReclaimer
 }
 
 func OpenS3BlockPublisher(cfg S3BlockUploadConfig, r *Reader, options ReaderOptions) (*S3BlockPublisher, error) {
@@ -252,6 +253,21 @@ func (p *S3BlockPublisher) put(ctx context.Context, key string, body io.Reader, 
 		return call.Err()
 	}
 	defer func() { <-p.slots }()
+	if p.reclaim != nil && p.reclaim.ownsPublication(key) {
+		fenced, release, err := p.reclaim.publicationContext(call)
+		if err != nil {
+			return err
+		}
+		defer release()
+		call = fenced
+		use := stockPublication
+		if strings.HasPrefix(key, p.reclaim.basePrefix) {
+			use = stockReclamation
+		}
+		if err := p.reclaim.stock.reserve(key, uint64(size), use); err != nil {
+			return err
+		}
+	}
 	_, err := p.source.client.PutObject(call, &s3.PutObjectInput{
 		Bucket: aws.String(p.source.bucket), Key: aws.String(key), Body: body,
 		ContentLength: aws.Int64(size), IfNoneMatch: aws.String("*"),

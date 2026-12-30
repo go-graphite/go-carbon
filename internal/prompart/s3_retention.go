@@ -121,11 +121,10 @@ func planS3Retention(frontier IntakeCheckpointFrontier, proof *s3RetentionProof)
 	if proof == nil {
 		return plan, nil
 	}
-	const minimumGrace = 24*time.Hour + intakeLeaseSafe + time.Second // Include server timestamp rounding.
 	if frontier.Owner == (v2part.PartID{}) || proof.owner != frontier.Owner ||
 		proof.baseThrough > plan.Checkpoint || proof.catalogThrough > proof.baseThrough ||
 		proof.held == nil || proof.serverTime.IsZero() || proof.objectTimeout <= 0 ||
-		proof.grace < minimumGrace || proof.grace-minimumGrace < proof.objectTimeout ||
+		proof.grace < intakeRetentionMinimumGrace || proof.grace-intakeRetentionMinimumGrace < proof.objectTimeout ||
 		!validBlockUploadsPrefix(proof.checkpoint) || !validBlockUploadsPrefix(proof.seals) ||
 		!validRetentionJournalBase(proof.journalBase) {
 		return S3RetentionPlan{}, errors.New("invalid S3 retention proof")

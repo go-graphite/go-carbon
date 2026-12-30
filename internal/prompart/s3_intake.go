@@ -118,6 +118,13 @@ type IntakeJournalLease struct {
 	start      time.Time
 	proof      time.Duration
 	checkpoint *intakeCheckpointLease
+	reclaim    *IntakeReclaimer
+	previous   intakePreviousClaim
+}
+
+type intakePreviousClaim struct {
+	modified         time.Time
+	exists, released bool
 }
 
 func (s *IntakeJournal) Claim(ctx context.Context) (*IntakeJournalLease, error) {
@@ -133,6 +140,7 @@ func (s *IntakeJournal) claim(ctx context.Context, checkpoint *intakeCheckpointL
 	defer cancel()
 	out, err := s.get(ctx, "owner")
 	var etag string
+	var previous intakePreviousClaim
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		if checkpoint != nil && requireExisting {
@@ -153,6 +161,9 @@ func (s *IntakeJournal) claim(ctx context.Context, checkpoint *intakeCheckpointL
 		if etag == "" || !ok || len(token) != len(rand.Text()) || state != "active" && state != "released" {
 			return nil, errors.New("invalid Prometheus S3 journal owner record")
 		}
+		if checkpoint != nil {
+			previous = intakePreviousClaim{modified: aws.ToTime(out.LastModified), exists: true, released: state == "released"}
+		}
 		if state == "active" {
 			response, _ := awsmiddleware.GetRawResponse(out.ResultMetadata).(*smithyhttp.Response)
 			if response == nil || out.LastModified == nil {
@@ -167,7 +178,7 @@ func (s *IntakeJournal) claim(ctx context.Context, checkpoint *intakeCheckpointL
 			}
 		}
 	}
-	lease := &IntakeJournalLease{journal: s, etag: etag, checkpoint: checkpoint}
+	lease := &IntakeJournalLease{journal: s, etag: etag, checkpoint: checkpoint, previous: previous}
 	if err := lease.update(ctx, "active"); err != nil {
 		if intakePrecondition(err) {
 			return nil, ErrIntakeOwned
@@ -242,6 +253,9 @@ func (l *IntakeJournalLease) Close() error {
 	if l.checkpoint != nil {
 		l.checkpoint.mu.Lock()
 		defer l.checkpoint.mu.Unlock()
+	}
+	if l.reclaim != nil {
+		l.reclaim.closed = true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), l.journal.timeout)
 	defer cancel()
@@ -345,6 +359,10 @@ func (s *IntakeJournal) get(ctx context.Context, name string) (*s3.GetObjectOutp
 }
 
 func (s *IntakeJournal) put(ctx context.Context, name, etag string, frame []byte) (string, error) {
+	return s.putObserved(ctx, name, etag, frame, nil)
+}
+
+func (s *IntakeJournal) putObserved(ctx context.Context, name, etag string, frame []byte, observed *time.Time) (string, error) {
 	digest := sha256.Sum256(frame)
 	checksum := base64.StdEncoding.EncodeToString(digest[:])
 	in := &s3.PutObjectInput{
@@ -356,12 +374,26 @@ func (s *IntakeJournal) put(ctx context.Context, name, etag string, frame []byte
 	} else {
 		in.IfMatch = &etag
 	}
-	out, err := s.client.PutObject(ctx, in)
+	var out *s3.PutObjectOutput
+	var err error
+	if observed == nil {
+		out, err = s.client.PutObject(ctx, in)
+	} else {
+		out, err = s.client.PutObject(ctx, in, func(o *s3.Options) {
+			o.APIOptions = append(o.APIOptions, awsmiddleware.AddRawResponseToMetadata)
+		})
+	}
 	if err != nil {
 		return "", err
 	}
 	if aws.ToString(out.ChecksumSHA256) != checksum || aws.ToString(out.ETag) == "" {
 		return "", errors.New("S3 journal PUT lacks a matching SHA-256 receipt or ETag")
+	}
+	if observed != nil {
+		*observed, err = intakeS3Time(awsmiddleware.GetRawResponse(out.ResultMetadata))
+		if err != nil {
+			return "", err
+		}
 	}
 	return *out.ETag, nil
 }

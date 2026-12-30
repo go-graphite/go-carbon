@@ -367,7 +367,7 @@ func (p *PrometheusStore) applyCheckpoint(ctx context.Context, seal prompart.Flo
 	return p.applyCheckpointManifest(ctx, seal.ManifestDigest(), first, last, journal, auxiliary, raw, compressed, nil)
 }
 
-func (p *PrometheusStore) applyCheckpointManifest(ctx context.Context, manifest v2part.Digest, first, last uint64, journal []promRecoveryFile, auxiliary *promCheckpointAuxReplay, raw []byte, compressed bool, boundary *promCheckpointBoundary) (int, error) {
+func (p *PrometheusStore) applyCheckpointManifest(ctx context.Context, manifest v2part.Digest, first, last uint64, journal []promRecoveryFile, auxiliary *promCheckpointAuxReplay, raw []byte, compressed bool, boundary func(promCheckpointBoundary)) (int, error) {
 	const header = len(promCheckpointMagic) + len(v2part.PartID{}) + 16 + 2*sha256.Size
 	if len(raw) < header+sha256.Size || len(raw) > promCheckpointLimit {
 		return 0, errPromCheckpoint
@@ -447,7 +447,7 @@ func (p *PrometheusStore) applyCheckpointManifest(ctx context.Context, manifest 
 			return 0, errPromCheckpoint
 		}
 		if boundary != nil {
-			*boundary = promCheckpointBoundary{first: expected, size: size, bytes: binary.LittleEndian.Uint64(group[1:])}
+			boundary(promCheckpointBoundary{first: expected, size: size, bytes: binary.LittleEndian.Uint64(group[1:])})
 		}
 		groupAuxiliary := group[0]&promCheckpointAuxGroup != 0
 		hasAuxiliary = hasAuxiliary || groupAuxiliary

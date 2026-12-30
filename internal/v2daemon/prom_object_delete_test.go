@@ -18,6 +18,7 @@ import (
 type testObjectKey struct {
 	Key       string
 	VersionID *string `xml:"VersionId,omitempty"`
+	ETag      string  `xml:"ETag,omitempty"`
 }
 
 type testObjectDeleteError struct {
@@ -50,9 +51,20 @@ func (s *journalObjectTestServer) deleteObjects(w http.ResponseWriter, r *http.R
 		Errors  []testObjectDeleteError `xml:"Error"`
 	}{XMLNS: "http://s3.amazonaws.com/doc/2006-03-01/"}
 	for _, object := range request.Objects {
+		s.deleteKeys = append(s.deleteKeys, object.Key)
+		if s.deleteOmit[object.Key] {
+			continue
+		}
 		code := s.deleteErrors[object.Key]
 		if object.VersionID != nil {
 			code = "InvalidArgument"
+		}
+		if replacement, ok := s.deleteReplace[object.Key]; ok {
+			s.objects[object.Key] = replacement
+			delete(s.deleteReplace, object.Key)
+		}
+		if current, exists := s.objects[object.Key]; exists && object.ETag != "" && current.etag != object.ETag {
+			code = "PreconditionFailed"
 		}
 		if code != "" {
 			response.Errors = append(response.Errors, testObjectDeleteError{Key: object.Key, Code: code})
@@ -60,7 +72,7 @@ func (s *journalObjectTestServer) deleteObjects(w http.ResponseWriter, r *http.R
 		}
 		delete(s.objects, object.Key)
 		if !request.Quiet {
-			response.Deleted = append(response.Deleted, object)
+			response.Deleted = append(response.Deleted, testObjectKey{Key: object.Key})
 		}
 	}
 	w.Header().Set("Content-Type", "application/xml")

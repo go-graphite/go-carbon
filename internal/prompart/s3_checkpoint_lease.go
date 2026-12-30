@@ -153,6 +153,14 @@ func (l *IntakeJournalLease) CommitCheckpointGroup(ctx context.Context, name str
 	if first == 0 || first-1 != c.Journal || last < first || last == ^uint64(0) {
 		return ErrIntakeJournalConflict
 	}
+	if l.reclaim != nil {
+		if l.reclaim.closed {
+			return ErrIntakeFenced
+		}
+		if err := l.reclaim.stock.commitJournal(l.journal.base+name, uint64(len(frame))); err != nil {
+			return err
+		}
+	}
 	if err := l.commit(ctx, name, frame); err != nil {
 		return err
 	}

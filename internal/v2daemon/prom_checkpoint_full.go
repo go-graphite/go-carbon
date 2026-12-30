@@ -403,6 +403,11 @@ type promCheckpointBoundary struct {
 	first, size, bytes uint64
 }
 
+type promRetirementDraft struct {
+	groups   []prompart.IntakeRetiredGroup
+	previous []byte
+}
+
 func (p *PrometheusStore) readFullCheckpoint(ctx context.Context, base prompart.IntakeCheckpointBase) (promFullCheckpoint, error) {
 	raw, err := p.blockPublication.publisher.ReadIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, promFullCheckpointLimit)
 	if err != nil {
@@ -420,7 +425,7 @@ func (p *PrometheusStore) readFullCheckpoint(ctx context.Context, base prompart.
 
 // Prepare the state in isolation from the live head. The older base and all
 // succeeding sealed links must join the owner-pinned checkpoint digest.
-func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier prompart.IntakeCheckpointFrontier) ([]byte, v2part.Digest, error) {
+func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, retirement *promRetirementDraft) ([]byte, v2part.Digest, error) {
 	state := PrometheusStore{
 		id: p.id, checkpointPrefix: p.checkpointPrefix, checkpointRemote: frontier.Checkpoint,
 		retired:   promJournalRetirement{through: frontier.Checkpoint, digest: frontier.Digest},
@@ -435,6 +440,9 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 		}
 		if err := state.applyFullCheckpoint(ctx, full); err != nil {
 			return nil, v2part.Digest{}, err
+		}
+		if retirement != nil {
+			retirement.previous = full.raw
 		}
 	}
 	seals, err := promCommittedFiles(p.parts, "seal", true)
@@ -456,7 +464,14 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 		if err != nil {
 			return nil, v2part.Digest{}, err
 		}
-		if _, err := state.applyCheckpointManifest(ctx, link.manifest, last+1, file.sequence, nil, nil, raw, false, &boundary); err != nil {
+		if _, err := state.applyCheckpointManifest(ctx, link.manifest, last+1, file.sequence, nil, nil, raw, false, func(group promCheckpointBoundary) {
+			boundary = group
+			if retirement != nil {
+				retirement.groups = append(retirement.groups, prompart.IntakeRetiredGroup{
+					First: group.first, Last: group.first + group.size - 1, Bytes: group.bytes,
+				})
+			}
+		}); err != nil {
 			return nil, v2part.Digest{}, err
 		}
 		last, manifest = file.sequence, link.manifest
@@ -481,7 +496,7 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 // seal before it can enable root publication. Observe without catalog
 // coverage continues to use the legacy owner records.
 func (p *PrometheusStore) publishFullCheckpoint(ctx context.Context, catalogThrough uint64) error {
-	if p.remoteRetention != prompart.S3RetentionObserve || catalogThrough == 0 {
+	if (p.remoteRetention != prompart.S3RetentionObserve && p.reclaim == nil) || catalogThrough == 0 {
 		return nil
 	}
 	outbox := p.blockPublication
@@ -495,11 +510,27 @@ func (p *PrometheusStore) publishFullCheckpoint(ctx context.Context, catalogThro
 	if frontier.Checkpoint <= frontier.Base.Through || frontier.Checkpoint > catalogThrough {
 		return nil
 	}
-	raw, manifest, err := p.prepareFullCheckpoint(ctx, frontier)
+	var retirement *promRetirementDraft
+	if p.reclaim != nil {
+		retirement = new(promRetirementDraft)
+	}
+	raw, manifest, err := p.prepareFullCheckpoint(ctx, frontier, retirement)
 	if err != nil {
 		return err
 	}
 	base := prompart.IntakeCheckpointBase{Through: frontier.Checkpoint, Link: frontier.Digest, Digest: sha256.Sum256(raw)}
+	if retirement != nil {
+		var links []prompart.IntakeRetiredLink
+		if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, _ []byte) error {
+			links = append(links, ref)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := p.reclaim.Stage(ctx, frontier, base, manifest, retirement.groups, links, retirement.previous); err != nil {
+			return err
+		}
+	}
 	if err := outbox.publisher.PutIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, manifest, raw); err != nil {
 		return err
 	}
