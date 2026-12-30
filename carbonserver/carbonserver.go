@@ -1537,7 +1537,7 @@ func (u *fileListUpdate) loadFileListCache(cacheOnly bool) bool {
 	if !u.listener.trieIndex || u.fileIndex != nil || u.listener.fileListCache == "" {
 		return !cacheOnly
 	}
-	if u.listener.concurrentIndex {
+	if u.listener.concurrentIndex || u.listener.mapsV2ClassicIndex() {
 		started := time.Now()
 		pending := newTrie(".wsp", u.listener.maxCreatesPerSecond, u.listener.estimateSize)
 		pending.builder = &trieBulkBuilder{}
@@ -1689,9 +1689,10 @@ func (u *fileListUpdate) newFileListCacheWriter() FileListCache {
 		return nil
 	}
 	u.infos = append(u.infos, zap.Int("file_list_cache_version", int(flc.GetVersion())))
-	// Build restart snapshots only while a complete read index is already live.
-	// A first scan without a usable cache must not wait for snapshot construction.
-	if u.fileIndex != nil && u.listener.trieIndex && u.listener.concurrentIndex && flc.GetVersion() == FLCVersion2 {
+	// The v2 catalog already serves find during the initial classic scan.
+	// Otherwise build restart snapshots only when a read index is already live.
+	if flc.GetVersion() == FLCVersion2 && (u.listener.mapsV2ClassicIndex() ||
+		u.fileIndex != nil && u.listener.trieIndex && u.listener.concurrentIndex) {
 		if writer, err := newIndexSnapshotWriter(u.listener.fileListCache, u.listener.storageFilesystemPath()); err != nil {
 			u.logger.Warn("failed to prepare index snapshot", zap.Error(err))
 		} else {
