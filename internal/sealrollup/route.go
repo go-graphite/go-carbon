@@ -14,17 +14,22 @@ func (p *Prepared) RouteInto(records []Record, prior Frontier, batches []Batch, 
 	if prior.Policy != ([32]byte{}) && prior.Policy != p.policy || prior.Order != 0 && prior.Policy == ([32]byte{}) {
 		return SealPlan{}, fmt.Errorf("stored rollup policy changed")
 	}
-	if w == nil {
-		w = &Workspace{sparseOnly: true}
-	}
 	next := prior
 	next.Policy = p.policy
 	count := 0
 	for _, b := range batches {
 		count += len(b.Points)
 	}
-	w.keep, w.updates, w.versions = true, w.updates[:0], w.versions[:0]
-	w.preparePositions(p.config, count)
+	// With at most one point there can be no competing slot versions.
+	single := count <= 1
+	if !single {
+		if w == nil {
+			w = &Workspace{sparseOnly: true}
+		}
+		w.keep, w.updates, w.versions = true, w.updates[:0], w.versions[:0]
+		w.preparePositions(p.config, count)
+	}
+	plan := SealPlan{Records: records[:0]}
 	for _, b := range batches {
 		if b.Order <= next.Order {
 			return SealPlan{}, fmt.Errorf("rollup batch is not after frontier")
@@ -33,14 +38,19 @@ func (p *Prepared) RouteInto(records []Record, prior Frontier, batches []Batch, 
 			return SealPlan{}, fmt.Errorf("invalid batch clock")
 		}
 		next.Order = b.Order
-		w.points = append(w.points[:0], b.Points...)
-		slices.SortStableFunc(w.points, func(a, b Sample) int {
-			if c := cmp.Compare(a.Time, b.Time); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.Sequence, b.Sequence)
-		})
-		for _, point := range w.points {
+		points := b.Points
+		if len(points) > 1 {
+			// Only batches that need sorting need a writable copy.
+			w.points = append(w.points[:0], points...)
+			slices.SortStableFunc(w.points, func(a, b Sample) int {
+				if c := cmp.Compare(a.Time, b.Time); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.Sequence, b.Sequence)
+			})
+			points = w.points
+		}
+		for _, point := range points {
 			if point.Time <= 0 || point.Time > math.MaxUint32 {
 				return SealPlan{}, fmt.Errorf("timestamp outside storage range")
 			}
@@ -51,10 +61,20 @@ func (p *Prepared) RouteInto(records []Record, prior Frontier, batches []Batch, 
 				}
 				stamp := align(point.Time, a.Step)
 				k := key{archive, slot(stamp, a)}
-				w.replace(k, Record{Delta: Delta{archive, k.slot, b.Order, Sample{stamp, point.Bits, b.Order}}, Kind: KindRaw})
+				rec := Record{Delta: Delta{archive, k.slot, b.Order, Sample{stamp, point.Bits, b.Order}}, Kind: KindRaw}
+				if single {
+					rec.Correction = stamp <= prior.MaxTime
+					plan.Records = append(plan.Records, rec)
+				} else {
+					w.replace(k, rec)
+				}
 				break
 			}
 		}
+	}
+	plan.Next = next
+	if single {
+		return plan, nil
 	}
 	bySlot := func(a, b Record) int {
 		if c := cmp.Compare(a.Archive, b.Archive); c != 0 {
@@ -64,7 +84,7 @@ func (p *Prepared) RouteInto(records []Record, prior Frontier, batches []Batch, 
 	}
 	slices.SortFunc(w.updates, bySlot)
 	slices.SortStableFunc(w.versions, bySlot)
-	plan := SealPlan{Next: next, Records: records[:0], Versions: len(w.versions)}
+	plan.Versions = len(w.versions)
 	for _, list := range [][]Record{w.updates, w.versions} {
 		for _, r := range list {
 			r.Correction = r.Sample.Time <= prior.MaxTime
