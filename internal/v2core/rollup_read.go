@@ -910,6 +910,15 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 		limit = max(0, min(limit, cacheLimit[0]))
 	}
 	directory, _ := ctx.Value(archiveDirectoryContext{}).(string)
+	// A repeated read of the pinned snapshot has the same part bindings and
+	// move authority. Reuse its resolved catalog instead of walking every scope.
+	if prior != nil && prior.hasCopied && prior.snapshot == snapshot && prior.identities == identities &&
+		prior.directory == directory && prior.cache.limit == limit {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return prior, nil
+	}
 	out := &RollupSnapshot{identities: identities, partOverrides: map[*snapshotMetric][]*readPartMetric{}, snapshot: snapshot, directory: directory, parts: map[string]*readPart{}, metrics: map[string]*snapshotMetric{}, moves: map[*snapshotMetric]*snapshotMove{}, routes: map[partRoute][]*readPart{}, sourceIdentities: map[partOrigin]*PolicyCatalog{}}
 	var err error
 	out.hasCopied, err = snapshotHasCopiedParts(snapshot)
