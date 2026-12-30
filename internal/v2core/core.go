@@ -1113,12 +1113,40 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		}
 		return err
 	}
-	// completeFlight retires a background seal exactly like a synchronous one:
-	// frontier, counters, then one publication whose pin includes the part and
-	// whose pending set no longer carries the frozen batches.
-	completeFlight := func(r sealResult) error {
-		f := flight
-		flight = nil
+	// Empty cold seals leave recovery to demand or paced maintenance.
+	needsSeal := func() bool {
+		return !slices.Equal(pending, o.meta.Cursors) || o.maintenance && o.hydrated.Load() || l0Loaded
+	}
+	prepareSeal := func() (sealFlight, error) {
+		// Publish the last intake tail before rollup and disk work begins.
+		if pend.n > publishedBatches {
+			if err := publishBatches(); err != nil {
+				return sealFlight{}, err
+			}
+		}
+		next := o.meta
+		if o.maintenance {
+			// Fence older runtimes before expiry starts using reset authority.
+			next.Version = 2
+		}
+		next.Cursors = slices.Clone(pending)
+		frozen := o.view(&pend)
+		next.ArchiveClock = frozen.maxClock(next.ArchiveClock)
+		next.NextPart++
+		return sealFlight{rows: head, points: headPoints, oldest: headOldest, pending: frozen, next: next, l0: l0Cover, reported: min(publishedBatches, pend.n), expiries: headExpiries}, nil
+	}
+	resetHead := func(rows []row) {
+		// Readers can pin the old pending prefix. The next head owns fresh slices.
+		head, pend = rows, pendingHead{}
+		publishedBatches = 0
+		l0Cover, l0Written, l0Loaded = nil, 0, false
+		headExpiries = o.expiries.Load()
+		headPoints, headOldest, headSince = 0, math.MaxInt64, 0
+		deadline = time.Now().Add(sealInterval)
+	}
+	// Both seals advance the same frontier and replace the same publication.
+	// Only the synchronous seal still owns the live head at this point.
+	completeSeal := func(f *sealFlight, r sealResult) error {
 		if r.err != nil {
 			return r.err
 		}
@@ -1128,21 +1156,27 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		if err := unlinkL0(f.l0); err != nil {
 			return err
 		}
+		if f.done == nil {
+			resetHead(f.rows[:0])
+		} else {
+			spareRows = f.rows[:0]
+		}
 		o.committed.Add(uint64(f.points))
 		o.parts.Add(1)
 		o.bytes.Add(r.n)
 		o.bufferedPoints.Store(int64(headPoints))
 		o.bufferedSince.Store(headSince)
-		// The intake head is already separate; readers that still pin the
-		// frozen view keep it.
-		// The seal never retains its input rows; reuse them for the next head.
-		spareRows = f.rows[:0]
 		o.pub.publish(o.db.NewSnapshot())
 		if err := publishBatches(); err != nil {
 			return err
 		}
 		sealVisible(f.pending, f.reported, f.expiries)
 		return nil
+	}
+	completeFlight := func(r sealResult) error {
+		f := flight
+		flight = nil
+		return completeSeal(f, r)
 	}
 	awaitFlight := func() error {
 		if flight == nil {
@@ -1164,42 +1198,25 @@ func (o *coreOwner) poller() func() (bool, bool) {
 	// startSeal freezes the head and seals it in the background. The owner
 	// keeps admitting rows into a new head and publishing it on its own cadence.
 	// Callers ensure no seal is in flight.
-	// Empty cold seals leave recovery to demand or paced maintenance.
 	startSeal := func() error {
-		if slices.Equal(pending, o.meta.Cursors) && (!o.maintenance || !o.hydrated.Load()) && !l0Loaded {
+		if !needsSeal() {
 			deadline = time.Now().Add(sealInterval)
 			return nil
 		}
-		if pend.n > publishedBatches {
-			if err := publishBatches(); err != nil {
-				return err
-			}
+		f, err := prepareSeal()
+		if err != nil {
+			return err
 		}
-		next := o.meta
-		if o.maintenance {
-			next.Version = 2
-		}
-		next.Cursors = slices.Clone(pending)
-		frozen := o.view(&pend)
-		next.ArchiveClock = frozen.maxClock(next.ArchiveClock)
-		next.NextPart++
-		f := &sealFlight{rows: head, points: headPoints, oldest: headOldest, pending: frozen, next: next, done: make(chan sealResult, 1), l0: l0Cover, reported: min(publishedBatches, pend.n), expiries: headExpiries}
-		pend = pendingHead{}
-		publishedBatches = 0
-		l0Cover, l0Written, l0Loaded = nil, 0, false
-		headExpiries = o.expiries.Load()
+		f.done = make(chan sealResult, 1)
 		o.sealPubMu.Lock()
 		o.sealDurable = false
 		o.sealPubMu.Unlock()
-		flight = f
-		head = spareRows
-		if head == nil {
-			head = make([]row, 0, headCapacity)
+		flight = &f
+		if spareRows == nil {
+			spareRows = make([]row, 0, headCapacity)
 		}
+		resetHead(spareRows)
 		spareRows = nil
-		headPoints, headOldest = 0, math.MaxInt64
-		headSince = 0
-		deadline = time.Now().Add(sealInterval)
 		work := o.work
 		go func() {
 			if o.stage != nil {
@@ -1233,57 +1250,15 @@ func (o *coreOwner) poller() func() (bool, bool) {
 		if err := awaitFlight(); err != nil {
 			return err
 		}
-		if slices.Equal(pending, o.meta.Cursors) && (!o.maintenance || !o.hydrated.Load()) && !l0Loaded {
+		if !needsSeal() {
 			return nil
 		}
-		// Publish the last intake tail before synchronous rollup/disk work. A
-		// larger seal must not postpone visibility until that work completes.
-		if pend.n > publishedBatches {
-			if err := publishBatches(); err != nil {
-				return err
-			}
-		}
-		next := o.meta
-		if o.maintenance {
-			// An older runtime cannot preserve logical reset authority. Fence it
-			// through the atomically replaced owner frontier before expiry acts.
-			next.Version = 2
-		}
-		next.Cursors = slices.Clone(pending)
-		sealedPending := o.view(&pend)
-		next.ArchiveClock = sealedPending.maxClock(next.ArchiveClock)
-		next.NextPart++
-		reported, since := min(publishedBatches, pend.n), headExpiries
-		n, err := o.sealBatches(head, headPoints, headOldest, sealedPending, next)
+		f, err := prepareSeal()
 		if err != nil {
 			return err
 		}
-		headExpiries = o.expiries.Load()
-		o.meta = next
-		o.readGeneration++
-		o.publishFrontier(next)
-		if err := unlinkL0(l0Cover); err != nil {
-			return err
-		}
-		// Readers may still hold the published prefix of sealedPending. Never
-		// overwrite or clear it; the next head appends to fresh slices.
-		pend = pendingHead{}
-		publishedBatches = 0
-		l0Cover, l0Written, l0Loaded = nil, 0, false
-		o.committed.Add(uint64(headPoints))
-		o.parts.Add(1)
-		o.bytes.Add(n)
-		head = head[:0]
-		headPoints, headOldest = 0, math.MaxInt64
-		o.bufferedPoints.Store(0)
-		o.bufferedSince.Store(0)
-		deadline = time.Now().Add(sealInterval)
-		o.pub.publish(o.db.NewSnapshot())
-		if err := publishBatches(); err != nil {
-			return err
-		}
-		sealVisible(sealedPending, reported, since)
-		return nil
+		n, err := o.sealBatches(f.rows, f.points, f.oldest, f.pending, f.next)
+		return completeSeal(&f, sealResult{n: n, err: err})
 	}
 	// thresholdSeal applies the size and time thresholds. A due seal never blocks on
 	// the one in flight: intake continues and the next seal starts as soon as
@@ -1739,7 +1714,7 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 	batch := o.db.NewBatch()
 	defer batch.Close()
 	var writer *sstable.Writer
-	var paths, stagedPaths []string
+	var paths []string
 	var total uint64
 	stage := func(suffix string) (*sstable.Writer, string, error) {
 		path := filepath.Join(o.dir, fmt.Sprintf("stage-%020d-%s.sst", o.meta.NextPart, suffix))
@@ -1748,11 +1723,10 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 			return nil, "", err
 		}
 		paths = append(paths, path)
-		stagedPaths = append(stagedPaths, path)
 		return sstable.NewWriter(objstorageprovider.NewFileWritable(o.stageFile(f)), sstable.WriterOptions{Compression: sstable.SnappyCompression}), path, nil
 	}
 	defer func() {
-		for _, p := range stagedPaths {
+		for _, p := range paths {
 			_ = os.Remove(p)
 		}
 	}()
