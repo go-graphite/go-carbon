@@ -81,7 +81,7 @@ func TestRollupGroupPackingArenaAndAbort(t *testing.T) {
 	if len(plan.Files) != 2 {
 		t.Fatalf("files %d want one month part per placement group", len(plan.Files))
 	}
-	if e = validateCoreSealPlan(plan.coreSealPlan); e != nil {
+	if e = validateCoreSealPlan(coreSealPlan{Baseline: plan.Files}); e != nil {
 		t.Fatal(e)
 	}
 	duplicate := plan

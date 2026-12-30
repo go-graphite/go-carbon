@@ -1753,16 +1753,14 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 		if err = validateCoreSealPlan(plan); err != nil {
 			return 0, err
 		}
-		if plan.ReplaceRaw && points > 0 && len(plan.Files) == 0 {
-			return 0, errors.New("raw replacement requires output for nonempty input")
-		}
+
 	}
 	planEnd = time.Now()
 	rollupWrites := o.startRollupPartWrites(plan, next.NextPart)
 	defer rollupWrites.cleanup()
 	phaseStart := time.Now()
-	omitRaw := plan.ReplaceRaw || (o.cfg.Rollups && !o.cfg.KeepBaseRows)
-	if omitRaw && !plan.ReplaceRaw && points > 0 {
+	omitRaw := o.cfg.Rollups && !o.cfg.KeepBaseRows
+	if omitRaw && points > 0 {
 		// Keep the base-row admission rule without sorting or encoding rows.
 		// Partitions are monotonic in time, so the oldest row decides.
 		if corePartition(oldest, o.cfg.PartitionSeconds) < next.ExpiredBefore {
@@ -1771,8 +1769,7 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 	}
 	switch {
 	case omitRaw:
-		// The replacement planner owns ordering and retention in its format;
-		// without base rows the archive planner already consumed the input.
+		// Without base rows the archive planner already consumed the input.
 	case o.stage != nil:
 		observed := false
 		slices.SortFunc(head, func(a, b row) int {
@@ -1900,34 +1897,6 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 	if err != nil {
 		return 0, err
 	}
-	if o.cfg.BlindBatch && !o.cfg.Rollups {
-		for _, file := range plan.Files {
-			for _, kv := range file {
-				if err = batch.Set(kv.Key, kv.encodedValue(), nil); err != nil {
-					return 0, err
-				}
-			}
-		}
-		if err = batch.Set(coreMetaKey, meta, nil); err != nil {
-			return 0, err
-		}
-		n := uint64(len(batch.Repr()))
-		o.encodeNS.Add(uint64(time.Since(phaseStart)))
-		ingestStart := time.Now()
-		defer func() { o.ingestNS.Add(uint64(time.Since(ingestStart))) }()
-		o.sealPubMu.Lock()
-		err = batch.Commit(pebble.Sync)
-		o.sealDurable = err == nil
-		if err == nil && plan.Commit != nil {
-			plan.Commit() // installs under the lock the new-name pass holds
-		}
-		o.sealPubMu.Unlock()
-		if err != nil {
-			return 0, err
-		}
-		durable = true
-		return n, nil
-	}
 	var descriptors []coreKV
 	var retained []string
 	defer func() {
@@ -1937,12 +1906,11 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 			}
 		}
 	}()
-	retainPart := func(i int) error {
-		<-rollupWrites.done
-		result := rollupWrites.results[i]
+	<-rollupWrites.done
+	for _, result := range rollupWrites.results {
 		xp, d, e := result.path, result.descriptor, result.err
 		if e != nil {
-			return e
+			return 0, e
 		}
 		// The shared writer closes and syncs its SST exactly once before return.
 		o.syncCalls.Add(1)
@@ -1952,45 +1920,13 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 		kv, saved, e := retainSealedPart(o.dir, xp, d)
 		retained = append(retained, saved...)
 		if e != nil {
-			return e
+			return 0, e
 		}
 		descriptors = append(descriptors, kv)
 		total += d.Bytes
 		if o.stage != nil {
 			o.stage("part-retained")
 		}
-		return nil
-	}
-	for i := range plan.Parts {
-		if e := retainPart(len(plan.Files) + i); e != nil {
-			return 0, e
-		}
-	}
-	for i, file := range plan.Files {
-		if isRollupFile(file) {
-			if e := retainPart(i); e != nil {
-				return 0, e
-			}
-			continue
-		}
-		extra, xp, e := stage(fmt.Sprintf("extra-%03d", i))
-		if e != nil {
-			return 0, e
-		}
-		for _, kv := range file {
-			if e = extra.Set(kv.Key, kv.Value); e != nil {
-				break
-			}
-		}
-		e = errors.Join(e, extra.Close())
-		if e != nil {
-			return 0, e
-		}
-		st, e := os.Stat(xp)
-		if e != nil {
-			return 0, e
-		}
-		total += uint64(st.Size())
 	}
 	if len(descriptors) > 0 {
 		// One parts/ sync makes this seal's links and sidecars durable before
@@ -2015,7 +1951,7 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 		}
 		total += uint64(len(batch.Repr()))
 		publish = func() error {
-			if o.stage != nil {
+			if o.stage != nil && (!o.cfg.BlindBatch || o.cfg.Rollups) {
 				o.stage("ingest")
 			}
 			return batch.Commit(pebble.Sync)

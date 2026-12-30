@@ -61,15 +61,8 @@ func (kv coreKV) encodedValue() []byte {
 }
 
 type coreSealPlan struct {
-	// ReplaceRaw suppresses numeric sorting and raw output. The caller supplies
-	// the authoritative replacement, catalogue and receipt keys in Files. A
-	// nonempty input requires at least one file; empty cursor barriers need none.
-	ReplaceRaw bool
-	// Each file is nonempty and strictly sorted. Extension LSM files have
-	// disjoint key ranges; archive originals have distinct part scopes.
-	// Prefixes 0..2 are reserved for raw data. Prefix ff is reserved except
-	// ff V 2: this checkpoint namespace sorts strictly before frontier ff f.
-	Files [][]coreKV
+	// Baseline contains pre-encoded GCP3 archive files, one per part scope.
+	Baseline [][]coreKV
 	// Parts are rollup planner parts with trusted coverage, written from
 	// planned tuples into separate immutable files and never LSM-ingested.
 	Parts []plannedRollupPart
@@ -174,57 +167,27 @@ func validateCoreSealPlan(p coreSealPlan) error {
 		}
 		planned[part.Spec.Scope] = true
 	}
-	if len(p.Parts) > 0 && len(p.Files) > 0 {
-		return errors.New("planned rollup parts cannot share a seal with extension files")
+	if len(p.Parts) > 0 && len(p.Baseline) > 0 {
+		return errors.New("planned rollup parts cannot share a seal with baseline files")
 	}
-	// Archive originals are separate immutable files, never ingested as data
-	// into the LSM. Their vshard ranges may interleave across time partitions;
-	// distinct complete scopes establish disjointness instead of min/max keys.
-	archives := len(p.Files) > 1
-	if archives {
-		scopes := map[v2part.Scope]bool{}
-		// Every GCP3 file is written by
-		// WriteDenseRollupPart as one group-wide part whose scope is the first
-		// key's group/partition/part; it is retained, never LSM-ingested.
-		// Baseline bootstrap writes one such part per month partition, and
-		// their vshard ranges interleave just like planned archive parts.
-		archives = true
-		for _, file := range p.Files {
-			if !isRollupFile(file) {
-				archives = false
-				break
-			}
-			k, err := v2part.Decode(file[0].Key)
-			if err != nil {
-				return err
-			}
-			scope := v2part.Scope{Group: k.Group, VShard: v2part.GroupVShard, Partition: k.Partition, Part: k.Part}
-			if scopes[scope] {
-				return errors.New("duplicate seal archive scope")
-			}
-			scopes[scope] = true
-		}
-	}
-	var last []byte
-	for _, file := range p.Files {
+	for _, file := range p.Baseline {
 		if len(file) == 0 {
-			return errors.New("empty seal extension file")
+			return errors.New("empty baseline archive file")
 		}
-		for i, kv := range file {
-			if kv.Record != nil && !isRollupFile(file) {
-				return errors.New("typed rollup record requires GCP3 extension file")
-			}
-			if len(kv.Key) == 0 || kv.Key[0] < 3 || (kv.Key[0] == 255 && !bytes.HasPrefix(kv.Key, []byte{255, 'V', '2'})) {
-				return errors.New("reserved seal extension key")
-			}
-			if i > 0 && bytes.Compare(file[i-1].Key, kv.Key) >= 0 {
-				return errors.New("seal extension keys not strictly sorted")
+		k, err := v2part.Decode(file[0].Key)
+		if err != nil {
+			return err
+		}
+		scope := v2part.Scope{Group: k.Group, VShard: v2part.GroupVShard, Partition: k.Partition, Part: k.Part}
+		if planned[scope] {
+			return errors.New("duplicate seal archive scope")
+		}
+		planned[scope] = true
+		for i := 1; i < len(file); i++ {
+			if bytes.Compare(file[i-1].Key, file[i].Key) >= 0 {
+				return errors.New("baseline archive keys not strictly sorted")
 			}
 		}
-		if !archives && last != nil && bytes.Compare(last, file[0].Key) >= 0 {
-			return errors.New("seal extension file ranges overlap or are unordered")
-		}
-		last = file[len(file)-1].Key
 	}
 	return nil
 }

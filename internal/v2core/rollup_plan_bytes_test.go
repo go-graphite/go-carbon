@@ -10,6 +10,7 @@ import (
 
 type byteSealPlan struct {
 	coreSealPlan
+	Files     [][]coreKV
 	PartSpecs []v2part.Spec
 }
 
@@ -22,10 +23,9 @@ func (r *coreRollups) plan(in coreSealInput) (byteSealPlan, error) {
 		return byteSealPlan{}, err
 	}
 	orderProofPlanned(r, &out)
-	var specs []v2part.Spec
-	out.Files, specs = expandPlannedParts(out.Parts, plannedOwners(r))
+	files, specs := expandPlannedParts(out.Parts, plannedOwners(r))
 	out.Parts = nil
-	return byteSealPlan{out, specs}, nil
+	return byteSealPlan{coreSealPlan: out, Files: files, PartSpecs: specs}, nil
 }
 
 // plannedOwners maps each planned tuple back to its metric through the

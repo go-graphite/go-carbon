@@ -15,7 +15,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-func TestCoreOriginalBatchesAtomicExtension(t *testing.T) {
+func TestCoreOriginalBatchesCommit(t *testing.T) {
 	t.Parallel()
 	for _, blind := range []bool{false, true} {
 		cfg := coreTestConfig()
@@ -33,7 +33,7 @@ func TestCoreOriginalBatchesAtomicExtension(t *testing.T) {
 				b.Points = slices.Clone(b.Points)
 				got = append(got, b)
 			}
-			return coreSealPlan{Files: [][]coreKV{{{[]byte{'R', byte(in.Next.NextPart)}, []byte("archive"), nil, ""}}}, Commit: func() { committed++ }}, nil
+			return coreSealPlan{Commit: func() { committed++ }}, nil
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -49,14 +49,6 @@ func TestCoreOriginalBatchesAtomicExtension(t *testing.T) {
 			t.Fatal(g)
 		}
 		snap := e.owners[0].db.NewSnapshot()
-		v, c, err := snap.Get([]byte{'R', 1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if string(v) != "archive" {
-			t.Fatal(string(v))
-		}
-		c.Close()
 		rows, err := coreRead(snap, 7)
 		if err != nil || len(rows) != 3 {
 			t.Fatalf("raw rows %v %v", rows, err)
@@ -95,7 +87,7 @@ func TestCorePlanFailureDoesNotCommit(t *testing.T) {
 }
 func TestCorePlanValidation(t *testing.T) {
 	for _, files := range [][][]coreKV{{{}}, {{{[]byte{1}, nil, nil, ""}}}, {{{[]byte{255}, nil, nil, ""}}}, {{{[]byte{'R', 2}, nil, nil, ""}, {[]byte{'R', 1}, nil, nil, ""}}}, {{{[]byte{'R', 1}, nil, nil, ""}}, {{[]byte{'R', 1}, nil, nil, ""}}}} {
-		if validateCoreSealPlan(coreSealPlan{Files: files}) == nil {
+		if validateCoreSealPlan(coreSealPlan{Baseline: files}) == nil {
 			t.Fatal(files)
 		}
 	}
@@ -123,15 +115,15 @@ func TestCorePlanValidationSpeclessRollupParts(t *testing.T) {
 	file := func(partition int64, part byte) []coreKV {
 		return []coreKV{{Key: key(names[0], partition, part)}, {Key: key(names[1], partition, part)}}
 	}
-	if err := validateCoreSealPlan(coreSealPlan{Files: [][]coreKV{file(1, 1), file(2, 1)}}); err != nil {
+	if err := validateCoreSealPlan(coreSealPlan{Baseline: [][]coreKV{file(1, 1), file(2, 1)}}); err != nil {
 		t.Fatalf("interleaved month parts: %v", err)
 	}
-	if err := validateCoreSealPlan(coreSealPlan{Files: [][]coreKV{file(1, 1), file(1, 1)}}); err == nil {
+	if err := validateCoreSealPlan(coreSealPlan{Baseline: [][]coreKV{file(1, 1), file(1, 1)}}); err == nil {
 		t.Fatal("accepted duplicate spec-less part scope")
 	}
-	// A generic extension file keeps the strict LSM range ordering.
-	if err := validateCoreSealPlan(coreSealPlan{Files: [][]coreKV{file(1, 1), file(2, 1), {{Key: []byte{'R', 1}}}}}); err == nil {
-		t.Fatal("accepted unordered LSM extension files")
+	// Baseline files must start with an archive key.
+	if err := validateCoreSealPlan(coreSealPlan{Baseline: [][]coreKV{file(1, 1), file(2, 1), {{Key: []byte{'R', 1}}}}}); err == nil {
+		t.Fatal("accepted non-archive keys")
 	}
 }
 func TestCoreConcurrentDurableFrontier(t *testing.T) {
@@ -182,7 +174,7 @@ func TestCoreConcurrentDurableFrontier(t *testing.T) {
 	}
 }
 
-func TestCoreSealExtensionCrash(t *testing.T) {
+func TestCoreRawSealCrash(t *testing.T) {
 	// The child performs real durable writes before signaling readiness. Keep
 	// subprocess crash tests outside the parallel disk-heavy fixture pool.
 	cfg := coreTestConfig()
@@ -201,7 +193,7 @@ func TestCoreSealExtensionCrash(t *testing.T) {
 			if pause == "before" {
 				stop()
 			}
-			return coreSealPlan{Files: [][]coreKV{{{[]byte{'R', 1}, []byte("same-transaction"), nil, ""}}}, Commit: func() {
+			return coreSealPlan{Commit: func() {
 				if pause == "after" {
 					stop()
 				}
@@ -221,7 +213,7 @@ func TestCoreSealExtensionCrash(t *testing.T) {
 	for _, phase := range []string{"before", "after"} {
 		t.Run(phase, func(t *testing.T) {
 			root = t.TempDir()
-			cmd := exec.Command(os.Args[0], "-test.run=^TestCoreSealExtensionCrash$")
+			cmd := exec.Command(os.Args[0], "-test.run=^TestCoreRawSealCrash$")
 			cmd.Env = append(os.Environ(), "CORE_SEAL_CRASH_ROOT="+root, "CORE_SEAL_CRASH_PHASE="+phase)
 			log, err := os.Create(filepath.Join(t.TempDir(), "child.log"))
 			if err != nil {
@@ -269,17 +261,6 @@ func TestCoreSealExtensionCrash(t *testing.T) {
 			}
 			if want == 1 && (rs[0].Bits != 0x7ff8000000000042 || rs[1].Bits != 0x8000000000000000) {
 				t.Fatal("float bits changed", rs)
-			}
-			v, c, err := snap.Get([]byte{'R', 1})
-			if want == 0 {
-				if !errors.Is(err, pebble.ErrNotFound) {
-					t.Fatal("extension committed without frontier", err)
-				}
-			} else {
-				if err != nil || string(v) != "same-transaction" {
-					t.Fatal("missing extension", err)
-				}
-				c.Close()
 			}
 			snap.Close()
 			if err = e.close(); err != nil {
