@@ -10,8 +10,31 @@ import (
 
 type byteSealPlan struct {
 	coreSealPlan
-	Files     [][]coreKV
+	Files     []byteSealFile
 	PartSpecs []v2part.Spec
+}
+
+type byteSealKV struct {
+	Key, Value []byte
+	Record     *sealrollup.Record
+	Name       v2part.ID
+}
+
+func (kv byteSealKV) encodedValue() []byte {
+	if kv.Record != nil {
+		return sealrollup.EncodeRecord(*kv.Record)
+	}
+	return kv.Value
+}
+
+type byteSealFile []byteSealKV
+
+func (f byteSealFile) encoded() []KV {
+	out := make([]KV, len(f))
+	for i, kv := range f {
+		out[i] = KV{Key: kv.Key, Value: kv.encodedValue()}
+	}
+	return out
 }
 
 // plan is the test view of the production planner: planParts with every
@@ -56,8 +79,8 @@ func plannedOwners(r *coreRollups) func(plannedKV) *PolicyIdentity {
 
 // expandPlannedParts is the pre-handoff key builder, kept as the reference
 // byte path: one full GCP3 key per record and per envelope.
-func expandPlannedParts(parts []plannedRollupPart, owner func(plannedKV) *PolicyIdentity) ([][]coreKV, []v2part.Spec) {
-	var files [][]coreKV
+func expandPlannedParts(parts []plannedRollupPart, owner func(plannedKV) *PolicyIdentity) ([]byteSealFile, []v2part.Spec) {
+	var files []byteSealFile
 	var specs []v2part.Spec
 	for _, part := range parts {
 		s := part.Spec.Scope
@@ -65,7 +88,7 @@ func expandPlannedParts(parts []plannedRollupPart, owner func(plannedKV) *Policy
 		if err != nil {
 			panic(err)
 		}
-		var file []coreKV
+		var file byteSealFile
 		for _, segment := range part.Segments {
 			for _, kv := range segment {
 				m := owner(kv)
@@ -85,7 +108,7 @@ func expandPlannedParts(parts []plannedRollupPart, owner func(plannedKV) *Policy
 				key = binary.BigEndian.AppendUint32(key, archive)
 				key = binary.BigEndian.AppendUint64(key, uint64(slot)^(1<<63))
 				key = binary.BigEndian.AppendUint32(key, 0)
-				file = append(file, coreKV{Key: key, Value: kv.value, Record: kv.record, Name: m.metricName()})
+				file = append(file, byteSealKV{Key: key, Value: kv.value, Record: kv.record, Name: m.metricName()})
 			}
 		}
 		files = append(files, file)
@@ -95,7 +118,7 @@ func expandPlannedParts(parts []plannedRollupPart, owner func(plannedKV) *Policy
 }
 
 // writePlannedRollupPart is the full-key writer used by the byte oracle.
-func writePlannedRollupPart(path string, file []coreKV, spec v2part.Spec) (v2part.Descriptor, error) {
+func writePlannedRollupPart(path string, file byteSealFile, spec v2part.Spec) (v2part.Descriptor, error) {
 	w, err := v2part.NewDenseWriter(path, spec)
 	if err != nil {
 		return v2part.Descriptor{}, err
@@ -127,7 +150,6 @@ func writePlannedRollupPart(path string, file []coreKV, spec v2part.Spec) (v2par
 			}
 			shards = append(shards, key.VShard)
 		}
-		w.NameHint(kv.Name)
 		if kv.Record != nil {
 			err = w.SetRecordEncoded(kv.Key, *kv.Record)
 		} else {

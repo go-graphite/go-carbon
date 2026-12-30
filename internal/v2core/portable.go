@@ -6,83 +6,49 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-// WritePortableRollupPart is the one-way adapter from a current published GCP3
-// core seal file to the shared SST/descriptor contract. Keys and values remain
-// byte-identical; original source order, occupied NaNs, masks/flags and policy
-// metadata are never reconstructed from rendered points. source names the
-// original ordering stream; order bounds are derived from the stored values.
-//
-// This covers the archive/metadata extension file, not the engine's numeric raw
-// records, journal or owner frontier. The caller still owns pinning, manifest
-// installation, directory sync and receipt publication.
-func WritePortableRollupPart(path string, file []KV, source v2part.Provenance) (v2part.Descriptor, error) {
-	return writePortableRollupPart(path, file, source, false)
-}
-
-// WriteDenseRollupPart writes the same logical records using bounded multi-slot values.
+// WriteDenseRollupPart packs portable GCP3 records into a dense group part.
+// The caller owns manifest installation, directory sync and publication.
 func WriteDenseRollupPart(path string, file []KV, source v2part.Provenance) (v2part.Descriptor, error) {
-	return writePortableRollupPart(path, file, source, true)
-}
-
-func writePortableRollupPart(path string, file []KV, source v2part.Provenance, dense bool) (v2part.Descriptor, error) {
 	if len(file) == 0 {
 		return v2part.Descriptor{}, errors.New("empty rollup file")
 	}
 	if bytes.HasPrefix(file[0].Key, idKeyMagic) {
 		return v2part.Descriptor{}, errIDKeyedMove
 	}
-	// Portable compatibility exports materialize singleton values. Runtime seals
-	// pass typed records straight to writePlannedRollupTuples instead.
-	for i, kv := range file {
-		if kv.Record != nil {
-			file = slices.Clone(file)
-			for j := i; j < len(file); j++ {
-				file[j].Value = file[j].encodedValue()
-				file[j].Record = nil
+	// Runtime seals may already contain dense runs. Normalize their logical
+	// singleton stream before re-packing so conversion/export share one codec.
+	expanded := make([]KV, 0, len(file))
+	for _, kv := range file {
+		k, err := v2part.Decode(kv.Key)
+		if err != nil {
+			return v2part.Descriptor{}, err
+		}
+		if k.Archive == v2part.MetadataArchive {
+			expanded = append(expanded, kv)
+			continue
+		}
+		if err := v2part.ExpandRun(k, kv.Value, func(k v2part.Key, value []byte) error {
+			key, err := v2part.Encode(k)
+			if err == nil {
+				expanded = append(expanded, KV{Key: key, Value: value})
 			}
-			break
+			return err
+		}); err != nil {
+			return v2part.Descriptor{}, err
 		}
 	}
-	if dense {
-		// Runtime seals may already contain dense runs. Normalize their logical
-		// singleton stream before re-packing so conversion/export share one codec.
-		expanded := make([]KV, 0, len(file))
-		for _, kv := range file {
-			k, err := v2part.Decode(kv.Key)
-			if err != nil {
-				return v2part.Descriptor{}, err
-			}
-			if k.Archive == v2part.MetadataArchive {
-				expanded = append(expanded, kv)
-				continue
-			}
-			if err := v2part.ExpandRun(k, kv.Value, func(k v2part.Key, value []byte) error {
-				key, err := v2part.Encode(k)
-				if err == nil {
-					expanded = append(expanded, KV{Key: key, Value: value})
-				}
-				return err
-			}); err != nil {
-				return v2part.Descriptor{}, err
-			}
-		}
-		file = expanded
-	}
+	file = expanded
 
 	first, err := v2part.Decode(file[0].Key)
 	if err != nil {
 		return v2part.Descriptor{}, err
 	}
-	spec := v2part.Spec{Scope: v2part.Scope{Group: first.Group, VShard: first.VShard, Partition: first.Partition, Part: first.Part}, Encoding: "core-rollup-v1", Source: source, MinClock: math.MaxInt64, MinTime: math.MaxInt64, MaxTime: math.MinInt64}
-	if dense {
-		spec.Scope.VShard = v2part.GroupVShard
-	}
+	spec := v2part.Spec{Scope: v2part.Scope{Group: first.Group, VShard: v2part.GroupVShard, Partition: first.Partition, Part: first.Part}, Source: source, MinClock: math.MaxInt64, MinTime: math.MaxInt64, MaxTime: math.MinInt64}
 	spec.Source.MinOrder = math.MaxUint64
 	spec.Source.MaxOrder = 0
 	type definition struct {
@@ -190,41 +156,30 @@ func writePortableRollupPart(path string, file []KV, source v2part.Provenance, d
 		spec.Source.MinOrder = min(spec.Source.MinOrder, order)
 		spec.Source.MaxOrder = max(spec.Source.MaxOrder, order)
 	}
-	var w interface {
-		SetEncoded([]byte, []byte) error
-		Close() (v2part.Descriptor, error)
-		Abort() error
-	}
-	if dense {
-		spec.MinExpiry, spec.MaxExpiry = expiry.min, expiry.max
-		w, err = v2part.NewDenseWriter(path, spec)
-	} else {
-		w, err = v2part.NewWriter(path, spec)
-	}
+	spec.MinExpiry, spec.MaxExpiry = expiry.min, expiry.max
+	w, err := v2part.NewDenseWriter(path, spec)
 	if err != nil {
 		return v2part.Descriptor{}, err
 	}
 	defer w.Abort()
 	for _, kv := range file {
 		value := kv.Value
-		if dense {
-			// Dense parts store envelopes as live seals do, without the
-			// definition: this part's own policy table carries every policy,
-			// and each stored definition was checked canonical above.
-			k, e := v2part.Decode(kv.Key)
-			if e != nil {
-				return v2part.Descriptor{}, e
-			}
-			if k.Archive == v2part.MetadataArchive {
-				value = appendRollupMetadataSlim(nil, definitions[k.Metric].meta)
-			}
+		// Dense parts store envelopes as live seals do, without the
+		// definition: this part's own policy table carries every policy,
+		// and each stored definition was checked canonical above.
+		k, e := v2part.Decode(kv.Key)
+		if e != nil {
+			return v2part.Descriptor{}, e
+		}
+		if k.Archive == v2part.MetadataArchive {
+			value = appendRollupMetadataSlim(nil, definitions[k.Metric].meta)
 		}
 		if err = w.SetEncoded(kv.Key, value); err != nil {
 			return v2part.Descriptor{}, err
 		}
 	}
 	d, err := w.Close()
-	if err != nil || !dense {
+	if err != nil {
 		return d, err
 	}
 	// Like live seals and merges, dense group files record their exact routed

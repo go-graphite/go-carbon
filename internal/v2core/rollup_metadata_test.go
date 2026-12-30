@@ -87,10 +87,14 @@ func TestRollupGroupPackingArenaAndAbort(t *testing.T) {
 	if len(plan.Files) != 2 {
 		t.Fatalf("files %d want one month part per placement group", len(plan.Files))
 	}
-	if e = validateCoreSealPlan(coreSealPlan{Baseline: plan.Files}); e != nil {
+	baseline := make([][]KV, len(plan.Files))
+	for i, file := range plan.Files {
+		baseline[i] = file.encoded()
+	}
+	if e = validateCoreSealPlan(coreSealPlan{Baseline: baseline}); e != nil {
 		t.Fatal(e)
 	}
-	duplicate := append(slices.Clone(plan.Files), plan.Files[0])
+	duplicate := append(slices.Clone(baseline), baseline[0])
 	if validateCoreSealPlan(coreSealPlan{Baseline: duplicate}) == nil {
 		t.Fatal("accepted duplicate archive scope")
 	}
@@ -107,7 +111,7 @@ func TestRollupGroupPackingArenaAndAbort(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sd, err := WriteDenseRollupPart(slow, file, source)
+		sd, err := WriteDenseRollupPart(slow, baseline[i], source)
 		if err != nil {
 			t.Fatal(err)
 		}

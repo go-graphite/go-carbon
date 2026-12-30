@@ -111,7 +111,7 @@ func testMoveAdoptRetiredDonorCoverage(t *testing.T, method sealrollup.Method) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			entries = append(entries, KV{Key: encoded, Record: &r})
+			entries = append(entries, KV{Key: encoded, Value: sealrollup.EncodeRecord(r)})
 		}
 		slices.SortFunc(entries, func(a, b KV) int { return bytes.Compare(a.Key, b.Key) })
 		dir := t.TempDir()

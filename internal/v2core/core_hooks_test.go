@@ -86,7 +86,7 @@ func TestCorePlanFailureDoesNotCommit(t *testing.T) {
 	}
 }
 func TestCorePlanValidation(t *testing.T) {
-	for _, files := range [][][]coreKV{{{}}, {{{[]byte{1}, nil, nil, ""}}}, {{{[]byte{255}, nil, nil, ""}}}, {{{[]byte{'R', 2}, nil, nil, ""}, {[]byte{'R', 1}, nil, nil, ""}}}, {{{[]byte{'R', 1}, nil, nil, ""}}, {{[]byte{'R', 1}, nil, nil, ""}}}} {
+	for _, files := range [][][]coreKV{{{}}, {{{[]byte{1}, nil}}}, {{{[]byte{255}, nil}}}, {{{[]byte{'R', 2}, nil}, {[]byte{'R', 1}, nil}}}, {{{[]byte{'R', 1}, nil}}, {{[]byte{'R', 1}, nil}}}} {
 		if validateCoreSealPlan(coreSealPlan{Baseline: files}) == nil {
 			t.Fatal(files)
 		}

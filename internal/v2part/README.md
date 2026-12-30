@@ -3,10 +3,10 @@
 `v2part` is the common SST/identity/inventory boundary for core archive seals,
 offline conversion and whole-file transfer. It preserves the published
 `partsformat` GCP3 key bytes through type aliases and delegation, rather than
-introducing an incompatible second key codec. Core seals and native checkpoint
-conversion both write their stored archive parts through
-`v2core.WriteDenseRollupPart`; there is no runtime export/re-encoding step.
-`WritePortableRollupPart` remains a compatibility adapter for singleton parts.
+introducing an incompatible second key codec. Core seals pack planned tuples
+directly. Baseline installation and native checkpoint conversion pack encoded
+records with `v2core.WriteDenseRollupPart`. Readers also accept existing
+singleton parts.
 
 | Layer | Version / contract |
 | --- | --- |

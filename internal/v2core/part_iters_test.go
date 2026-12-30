@@ -40,7 +40,7 @@ func TestOpenedPartItersMatchMerged(t *testing.T) {
 	const name = "partiters.metric"
 	_, raw := rollupTestPolicy(t, name, "1s:1h,10s:1d", sealrollup.Last, .5)
 	var firstKV coreKV
-	install := func(number int, rows []coreKV) {
+	install := func(number int, rows []KV) {
 		t.Helper()
 		var part v2part.PartID
 		binary.BigEndian.PutUint64(part[:], uint64(number+1))
@@ -73,7 +73,7 @@ func TestOpenedPartItersMatchMerged(t *testing.T) {
 				firstKV = coreKV{Key: bytes.Clone(encoded)}
 			}
 			d.LastKey = bytes.Clone(encoded)
-			if err := w.Set(encoded, kv.encodedValue()); err != nil {
+			if err := w.Set(encoded, kv.Value); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -109,7 +109,7 @@ func TestOpenedPartItersMatchMerged(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Install the newest seals first so part order differs from slot order.
-		install(4-p, plan.Files[0])
+		install(4-p, plan.Files[0].encoded())
 		planner.release()
 	}
 	inventory, err := loadRollupInventory(t.Context(), db)

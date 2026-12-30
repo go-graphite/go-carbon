@@ -92,7 +92,7 @@ func TestSealCompressionDecodesAndMergesIdentically(t *testing.T) {
 		}
 		// Live seals and dense portable parts store envelopes without the
 		// definition; give the seal writer the rows a live seal emits.
-		planned := make([]coreKV, len(rows))
+		planned := make(byteSealFile, len(rows))
 		for i, kv := range rows {
 			value := kv.Value
 			k, err := v2part.Decode(kv.Key)
@@ -106,7 +106,7 @@ func TestSealCompressionDecodesAndMergesIdentically(t *testing.T) {
 				}
 				value = appendRollupMetadataSlim(nil, m)
 			}
-			planned[i] = coreKV{Key: kv.Key, Value: value}
+			planned[i] = byteSealKV{Key: kv.Key, Value: value}
 		}
 		spec := v2part.Spec{Scope: d.Scope, Encoding: d.Encoding, Source: d.Source, MinTime: d.Coverage.MinTime, MaxTime: d.Coverage.MaxTime, Policies: d.Coverage.Policies, MinExpiry: d.Coverage.MinExpiry, MaxExpiry: d.Coverage.MaxExpiry}
 		sealPath := filepath.Join(root, fmt.Sprintf("seal-%d.sst", part))

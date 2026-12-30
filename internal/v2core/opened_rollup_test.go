@@ -53,7 +53,7 @@ func TestOpenedRollupTwentyThousandParts(t *testing.T) {
 		}
 		defer plan.Abort()
 		path := filepath.Join(root, name+".sst")
-		d, err := WriteDenseRollupPart(path, plan.Files[0], v2part.Provenance{Incarnation: v2part.PartID{1}, Stream: "test"})
+		d, err := WriteDenseRollupPart(path, plan.Files[0].encoded(), v2part.Provenance{Incarnation: v2part.PartID{1}, Stream: "test"})
 		if err != nil {
 			t.Fatal(err)
 		}

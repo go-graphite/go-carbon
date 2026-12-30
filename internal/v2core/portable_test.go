@@ -16,6 +16,33 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
+// writeSingletonFixture uses the old scalar SST shape to exercise the readers.
+func writeSingletonFixture(t *testing.T, path string, file []KV, spec v2part.Spec) v2part.Descriptor {
+	t.Helper()
+	key, err := v2part.Decode(file[0].Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Scope = v2part.Scope{Group: key.Group, VShard: key.VShard, Partition: key.Partition, Part: key.Part}
+	spec.Encoding = "core-rollup-v1"
+	spec.MinExpiry, spec.MaxExpiry = 0, 0
+	w, err := v2part.NewWriter(path, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Abort()
+	for _, kv := range file {
+		if err := w.SetEncoded(kv.Key, kv.Value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, err := w.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 func TestPortableRollupPartPublishedGCP3Compatibility(t *testing.T) {
 	_, policy := rollupTestPolicy(t, "test.portable", "1s:1d,1m:30d", sealrollup.Last, .5)
 	rows := []Row{{ID: 7, Time: 1700000000, Bits: 0x7ff8000000000042, Seq: 1}, {ID: 7, Time: 1700000001, Bits: 1 << 63, Seq: 2}, {ID: 7, Time: 1700000002, Bits: math.Float64bits(3), Seq: 3}}
@@ -64,10 +91,9 @@ func TestPortableRollupPartPublishedGCP3Compatibility(t *testing.T) {
 	}
 	check(legacy, nil)
 	path := filepath.Join(t.TempDir(), "portable.sst")
-	d, err := WritePortableRollupPart(path, file, v2part.Provenance{Incarnation: v2part.PartID{9}, Stream: "journal-0"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	spec := plan.PartSpecs[0]
+	spec.Source.Incarnation, spec.Source.Stream = v2part.PartID{9}, "journal-0"
+	d := writeSingletonFixture(t, path, file.encoded(), spec)
 	if d.Coverage.MinTime != rows[0].Time || d.Coverage.MaxTime != rows[len(rows)-1].Time || d.Coverage.Names != 1 || d.Coverage.Records != uint64(len(file)) || len(d.Coverage.Policies) != 2 {
 		t.Fatalf("bad coverage %+v", d.Coverage)
 	}
@@ -102,16 +128,6 @@ func TestPortableRollupPartPublishedGCP3Compatibility(t *testing.T) {
 		return nil
 	}); err != nil || names != 1 {
 		t.Fatalf("recovered %d names: %v", names, err)
-	}
-	for _, kv := range file {
-		k, _ := v2part.Decode(kv.Key)
-		if k.Archive == v2part.MetadataArchive {
-			continue
-		}
-		if _, err := WritePortableRollupPart(filepath.Join(t.TempDir(), "bad.sst"), []KV{kv}, v2part.Provenance{Incarnation: v2part.PartID{9}, Stream: "journal-0"}); err == nil {
-			t.Fatal("accepted archive without metadata")
-		}
-		break
 	}
 }
 
@@ -163,7 +179,8 @@ func TestPortableDenseRollupPartPublishedGCP3Compatibility(t *testing.T) {
 	}
 	check(legacy, nil)
 	path := filepath.Join(t.TempDir(), "portable.sst")
-	d, err := WriteDenseRollupPart(path, file, v2part.Provenance{Incarnation: v2part.PartID{9}, Stream: "journal-0"})
+	source := v2part.Provenance{Incarnation: v2part.PartID{9}, Stream: "journal-0"}
+	d, err := WriteDenseRollupPart(path, file.encoded(), source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +224,7 @@ func TestPortableDenseRollupPartPublishedGCP3Compatibility(t *testing.T) {
 		if k.Archive == v2part.MetadataArchive {
 			continue
 		}
-		if _, err := WritePortableRollupPart(filepath.Join(t.TempDir(), "bad.sst"), []KV{kv}, v2part.Provenance{Incarnation: v2part.PartID{9}, Stream: "journal-0"}); err == nil {
+		if _, err := WriteDenseRollupPart(filepath.Join(t.TempDir(), "bad.sst"), []KV{{Key: kv.Key, Value: kv.encodedValue()}}, source); err == nil {
 			t.Fatal("accepted archive without metadata")
 		}
 		break
@@ -224,7 +241,7 @@ func TestPortableDenseNewestSingletonWins(t *testing.T) {
 	dir := t.TempDir()
 	older := filepath.Join(dir, "older.sst")
 	source := v2part.Provenance{Incarnation: v2part.PartID{9}, Stream: "original"}
-	if _, e = WriteDenseRollupPart(older, plan.Files[0], source); e != nil {
+	if _, e = WriteDenseRollupPart(older, plan.Files[0].encoded(), source); e != nil {
 		t.Fatal(e)
 	}
 	var latest []KV
@@ -260,9 +277,10 @@ func TestPortableDenseNewestSingletonWins(t *testing.T) {
 		latest = append(latest, KV{Key: key, Value: value})
 	}
 	newer := filepath.Join(dir, "newer.sst")
-	if _, e = WritePortableRollupPart(newer, latest, source); e != nil {
-		t.Fatal(e)
-	}
+	spec := plan.PartSpecs[0]
+	spec.Source = source
+	spec.Source.MinOrder, spec.Source.MaxOrder = 2, 2
+	writeSingletonFixture(t, newer, latest, spec)
 	db, e := pebble.Open(filepath.Join(dir, "db"), &pebble.Options{})
 	if e != nil {
 		t.Fatal(e)
@@ -308,13 +326,41 @@ func TestDenseRuntimeSealExport(t *testing.T) {
 		t.Fatalf("files %d", len(plan.Files))
 	}
 	source := v2part.Provenance{Incarnation: v2part.PartID{9}, Stream: "journal-0"}
-	path := filepath.Join(t.TempDir(), "runtime.sst")
-	d, err := WriteDenseRollupPart(path, plan.Files[0], source)
+	spec := plan.PartSpecs[0]
+	spec.Source.Incarnation, spec.Source.Stream = source.Incarnation, source.Stream
+	dir := t.TempDir()
+	input := filepath.Join(dir, "runtime.sst")
+	original, err := writePlannedRollupPart(input, plan.Files[0], spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	var encoded []KV
+	hasRun := false
+	if err := v2part.Read(ctx, input, &original, func(k v2part.Key, value []byte) error {
+		key, err := v2part.Encode(k)
+		if err != nil {
+			return err
+		}
+		if k.Archive != v2part.MetadataArchive {
+			last, plain := v2part.PlainRunSpan(k.BlockStart, value)
+			hasRun = hasRun || plain && last > k.BlockStart
+		}
+		encoded = append(encoded, KV{Key: key, Value: bytes.Clone(value)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !hasRun {
+		t.Fatal("runtime seal did not produce a multi-slot run")
+	}
+	path := filepath.Join(dir, "export.sst")
+	d, err := WriteDenseRollupPart(path, encoded, source)
 	if err != nil {
 		t.Fatal(err)
 	}
 	actual := map[string][]byte{}
-	if err := v2part.ReadExpanded(context.Background(), path, &d, func(k v2part.Key, value []byte) error {
+	if err := v2part.ReadExpanded(ctx, path, &d, func(k v2part.Key, value []byte) error {
 		key, err := v2part.Encode(k)
 		if err != nil {
 			return err
