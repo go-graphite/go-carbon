@@ -286,6 +286,23 @@ func TestL0RefusesUnsealedJournal(t *testing.T) {
 	}
 }
 
+func TestL0JournalChecksEveryOwnerFrontier(t *testing.T) {
+	root := t.TempDir()
+	writeLegacySegment(t, root, 12, 6)
+	p := Producer{journalDir: filepath.Join(root, "placement-group-00000001", "journal", "producer-000")}
+	frontiers := [][]uint64{{15}, {11}}
+	if err := p.recoverL0(frontiers); !errors.Is(err, ErrLegacyJournal) {
+		t.Fatalf("journal ahead of one owner: %v, want ErrLegacyJournal", err)
+	}
+	frontiers[1][0] = 12
+	if err := p.recoverL0(frontiers); err != nil {
+		t.Fatal(err)
+	}
+	if p.applyOrder != 15 || p.cursor != 15 {
+		t.Fatalf("order and cursor = %d, %d, want 15", p.applyOrder, p.cursor)
+	}
+}
+
 // TestL0KillFences is the production port of the B3-L0 oracle's SIGKILL
 // fences: rounds groups, each published then sealed, and a real SIGKILL at the
 // k-th L0 write, L0 rename, seal and seal commit for every k, plus one kill of
