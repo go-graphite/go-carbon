@@ -28,8 +28,9 @@ const (
 )
 
 type promJournalEncoder struct {
-	zstd *zstd.Encoder
-	raw  []byte
+	zstd  *zstd.Encoder
+	raw   []byte
+	spare []byte
 }
 
 const (
@@ -92,12 +93,49 @@ func (enc *promJournalEncoder) speculate(req promRequest, size int) *promJournal
 	return result
 }
 
-func (enc *promJournalEncoder) encodeAdmitted(w promWrite, req promRequest) ([]byte, error) {
+// promJournalCompression overlaps one admitted request's Zstd encoding
+// with the owner's next request. Only the owner assigns payload positions.
+type promJournalCompression struct {
+	done    chan []byte
+	pending int // One-based payload index. Zero means no compression is running.
+}
+
+func (c *promJournalCompression) finish(payloads [][]byte) {
+	if c.pending != 0 {
+		payloads[c.pending-1] = <-c.done
+		c.pending = 0
+	}
+}
+
+func (enc *promJournalEncoder) appendAdmitted(payloads [][]byte, w promWrite, req promRequest, compression *promJournalCompression) ([][]byte, error) {
 	if w.speculative != nil && req.unchangedScalarJournal(w.promRequest) {
 		<-w.speculative.done
-		return w.speculative.payload, nil
+		return append(payloads, w.speculative.payload), nil
 	}
-	return enc.encode(req)
+	if compression == nil {
+		payload, err := enc.encode(req)
+		if err != nil {
+			return payloads, err
+		}
+		return append(payloads, payload), nil
+	}
+
+	raw, err := enc.encodeRaw(req)
+	if err != nil {
+		return payloads, err
+	}
+	compression.finish(payloads)
+	if compression.done == nil {
+		compression.done = make(chan []byte, 1)
+	}
+
+	// The worker reads only raw. Frame the next request in the other buffer
+	// and reclaim this one after receiving the compressed payload.
+	enc.raw, enc.spare = enc.spare, raw
+	done := compression.done
+	go func() { done <- enc.zstd.EncodeAll(raw, nil) }()
+	compression.pending = len(payloads) + 1
+	return append(payloads, nil), nil
 }
 
 func (req promRequest) unchangedScalarJournal(submitted promRequest) bool {
