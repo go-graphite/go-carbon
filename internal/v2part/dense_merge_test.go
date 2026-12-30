@@ -27,6 +27,56 @@ func TestDenseDecodeReusedScratchDoesNotAllocate(t *testing.T) {
 	}
 }
 
+func TestDenseWriterEncodedRunBoundary(t *testing.T) {
+	old := IDKeys.Swap(true)
+	t.Cleanup(func() { IDKeys.Store(old) })
+	for name, byID := range map[string]bool{"name": false, "id": true} {
+		t.Run(name, func(t *testing.T) {
+			spec := fixtureSpec()
+			w, err := NewDenseWriter(filepath.Join(t.TempDir(), "boundary.sst"), spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Abort()
+			key := fixtureKey(spec, 0)
+			if byID {
+				if err = w.IDKeyed(1); err != nil {
+					t.Fatal(err)
+				}
+				key.ByID, key.Metric, key.Local = true, "", 42
+			}
+			var scratch []byte
+			at := func(slot int64) []byte {
+				key.BlockStart = slot
+				encoded, err := Encode(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				scratch = append(scratch[:0], encoded...)
+				return scratch
+			}
+			record := func(slot int64) sealrollup.Record {
+				return sealrollup.Record{Delta: sealrollup.Delta{
+					Slot: slot, Order: uint64(slot),
+					Sample: sealrollup.Sample{Time: 1700000000 + slot, Bits: 0x7ff8000000000042},
+				}}
+			}
+			if err = w.AppendVersions(at(1), []sealrollup.Record{record(1), record(4)}); err != nil {
+				t.Fatal(err)
+			}
+			if err = w.SetRecordEncoded(at(5), record(5)); err != nil {
+				t.Fatal(err)
+			}
+			if err = w.AppendVersions(at(7), []sealrollup.Record{record(7), record(10)}); err != nil {
+				t.Fatal(err)
+			}
+			if err = w.SetRecordEncoded(at(10), record(10)); err == nil {
+				t.Fatal("accepted the preceding run's final slot")
+			}
+		})
+	}
+}
+
 func TestDenseCopiedRunsAndReusableDecode(t *testing.T) {
 	spec := fixtureSpec()
 	spec.Encoding = DenseEncoding
