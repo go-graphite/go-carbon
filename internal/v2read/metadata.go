@@ -53,29 +53,36 @@ func (r *Reader) metadataWithMask(ctx context.Context, name string, includeExpir
 		if g == nil {
 			continue
 		}
-		m := g.metrics[name]
-		if m == nil {
-			m = g.lookup(name)
-		}
+		m := g.lookup(name)
 		if m != nil {
-			masked = masked || m.meta.BaselineOrder > 0 || m.meta.Expired || m.meta.ResetOrder > 0
+			masked = masked || masksClassic(m.meta)
 		}
 		if m != nil && (includeExpired || !m.meta.Expired) {
 			if found {
 				return Metric{}, masked, ErrNotFound
 			}
 			found = true
-			result = Metric{BaselineOrder: m.meta.BaselineOrder, ID: m.meta.ID, XFilesFactor: m.policy.Config.XFilesFactor, AggregationMethod: aggregationName(m.policy.Config.Method)}
-			for _, a := range m.policy.Config.Archives {
-				result.Archives = append(result.Archives, Archive{Step: a.Step, Points: a.Count})
-			}
+			result = m.renderMetric()
+			result.BaselineOrder = m.meta.BaselineOrder
 		}
 	}
 	if !found {
 		return Metric{}, masked, ErrNotFound
 	}
-	result.Archives = slices.Clone(result.Archives)
 	return result, masked, nil
+}
+
+func (m *metricState) renderMetric() Metric {
+	cfg := m.policy.Config
+	archives := make([]Archive, len(cfg.Archives))
+	for i, a := range cfg.Archives {
+		archives[i] = Archive{Step: a.Step, Points: a.Count}
+	}
+	return Metric{ID: m.meta.ID, Archives: archives, XFilesFactor: cfg.XFilesFactor, AggregationMethod: aggregationName(cfg.Method)}
+}
+
+func masksClassic(meta v2core.RollupMetadata) bool {
+	return meta.BaselineOrder > 0 || meta.Expired || meta.ResetOrder > 0
 }
 
 // Names projects the pinned reader publications, including admitted pending
@@ -118,7 +125,7 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 			}
 			o := &out[i]
 			visit := func(n string, meta v2core.RollupMetadata) {
-				if meta.BaselineOrder > 0 || meta.Expired || meta.ResetOrder > 0 {
+				if masksClassic(meta) {
 					o.masked = append(o.masked, n)
 				}
 				if !meta.Expired {

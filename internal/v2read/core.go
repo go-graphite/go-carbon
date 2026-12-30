@@ -86,7 +86,6 @@ type generation struct {
 	cache     *sealedCache
 	reader    *Reader
 	sealed    *v2core.RollupSnapshot // request views only
-	pending   []v2core.Batch
 	view      v2core.PendingView
 	metrics   map[string]*metricState
 	err       error
@@ -105,12 +104,10 @@ type metricState struct {
 	identity *v2core.ApplicationPolicy // last pending handle checked against meta
 	policy   v2core.RollupPolicy
 	meta     v2core.RollupMetadata
-	records  []sealrollup.Record
 	pending  []sealrollup.Batch
 	frozen   *resolvedSource
 	reader   *Reader
 	err      error
-	resource *generation
 }
 
 func New(owners int, budgetBytes, workBytes int64) (*Reader, error) {
@@ -241,23 +238,22 @@ func (r *Reader) Close() {
 	r.cacheMu.Unlock()
 }
 
-// lookup reads a request view's sealed directory.
+// lookup resolves pending metadata before the request view’s sealed directory.
 func (g *generation) lookup(name string) *metricState {
+	if m := g.metrics[name]; m != nil {
+		return m
+	}
 	p, meta, ok := g.sealed.LookupMetadata(name)
 	if !ok {
 		return nil
 	}
 	// Keep request state local; decoded sources and reductions already use
 	// the bounded sealedCache. A name sweep must not grow another permanent map.
-	return &metricState{policy: p, meta: meta, sealed: g.sealed, name: name, reader: g.reader, resource: g}
+	return &metricState{policy: p, meta: meta, sealed: g.sealed, name: name, reader: g.reader}
 }
 
-func (g *generation) loadPendingContext(ctx context.Context, names ...string) {
+func (g *generation) loadPendingContext(ctx context.Context, pending []v2core.Batch, names ...string) {
 	g.metrics = make(map[string]*metricState)
-	pending := g.pending
-	if pending == nil && g.view.Len() > 0 {
-		pending = g.view.Batches()
-	}
 	for _, b := range pending {
 		if g.err = ctx.Err(); g.err != nil {
 			return
@@ -283,7 +279,7 @@ func (g *generation) loadPendingContext(ctx context.Context, names ...string) {
 		}
 		m := g.metrics[name]
 		if m == nil {
-			m = &metricState{name: name, reader: g.reader, resource: g}
+			m = &metricState{name: name, reader: g.reader}
 			if base := g.lookup(name); base != nil {
 				m.policy, m.meta, m.sealed = base.policy, base.meta, base.sealed
 			} else {
@@ -318,7 +314,7 @@ func (g *generation) loadPendingContext(ctx context.Context, names ...string) {
 
 // resolveContext reduces pending batches over the sealed slots the render
 // window [from, until) at now and the reducer can observe.
-func (m *metricState) resolveContext(ctx context.Context, from, until, now int64) {
+func (m *metricState) resolveContext(ctx context.Context, archives []Archive, from, until, now int64) {
 	if m.err = ctx.Err(); m.err != nil {
 		return
 	}
@@ -326,16 +322,16 @@ func (m *metricState) resolveContext(ctx context.Context, from, until, now int64
 	switch {
 	case m.sealed != nil && m.reader.fullHistory:
 		var records []sealrollup.Record
-		if records, m.err = m.resource.sealed.Records(ctx, m.name); m.err != nil {
+		if records, m.err = m.sealed.Records(ctx, m.name); m.err != nil {
 			return
 		}
 		base = newResolvedSource(m.meta.ID, m.policy.Config.Archives, records)
 	case m.sealed != nil:
-		if base, m.err = m.resource.rangeBase(ctx, m, touchedRanges(m.policy.Config.Archives, m.pending, from, until, now)); m.err != nil {
+		if base, m.err = m.rangeBase(ctx, touchedRanges(archives, m.pending, from, until, now)); m.err != nil {
 			return
 		}
 	default:
-		base = newResolvedSource(m.meta.ID, m.policy.Config.Archives, m.records)
+		base = newResolvedSource(m.meta.ID, m.policy.Config.Archives, nil)
 	}
 	if len(m.pending) == 0 {
 		m.frozen = base
@@ -403,30 +399,12 @@ func (r *Reader) fetchMany(ctx context.Context, names []string, from, until, now
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pinned := make([]*generation, len(r.owners))
-	defer func() {
-		for _, g := range pinned {
-			if g != nil {
-				g.release()
-			}
-		}
-	}()
 	stage := time.Now()
-	for i := range r.owners {
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			g := r.owners[i].Load()
-			if g == nil {
-				break
-			}
-			if g.retain() {
-				pinned[i] = g
-				break
-			}
-		}
+	pinned, err := r.loadOwners(ctx)
+	if err != nil {
+		return err
 	}
+	defer releaseOwners(pinned)
 	r.stages.observe(StagePin, stage)
 	stage = time.Now()
 	views, errs := r.viewsForNames(ctx, pinned, names)
@@ -445,10 +423,7 @@ func (r *Reader) fetchMany(ctx context.Context, names []string, from, until, now
 			if g.err != nil {
 				return g.err
 			}
-			m := g.metrics[name]
-			if m == nil {
-				m = g.lookup(name)
-			}
+			m := g.lookup(name)
 			if m != nil {
 				if metric != nil {
 					return fmt.Errorf("multiple owners for %q", name)
@@ -460,15 +435,16 @@ func (r *Reader) fetchMany(ctx context.Context, names []string, from, until, now
 			return ErrNotFound
 		}
 		if mask != nil {
-			mask(metric.meta.BaselineOrder > 0 || metric.meta.Expired || metric.meta.ResetOrder > 0)
+			mask(masksClassic(metric.meta))
 		}
 		if metric.meta.Expired {
 			return ErrNotFound
 		}
+		m := metric.renderMetric()
 		var source Source
 		if len(metric.pending) > 0 || metric.sealed == nil {
 			stage = time.Now()
-			metric.resolveContext(ctx, from, until, now)
+			metric.resolveContext(ctx, m.Archives, from, until, now)
 			r.stages.observe(StageResolve, stage)
 			if metric.err != nil {
 				return metric.err
@@ -477,11 +453,6 @@ func (r *Reader) fetchMany(ctx context.Context, names []string, from, until, now
 		} else {
 			source = &sealedSource{metric: metric}
 		}
-		archives := make([]Archive, len(metric.policy.Config.Archives))
-		for i, a := range metric.policy.Config.Archives {
-			archives[i] = Archive{Step: a.Step, Points: a.Count}
-		}
-		m := Metric{ID: metric.meta.ID, Archives: archives, XFilesFactor: metric.policy.Config.XFilesFactor, AggregationMethod: aggregationName(metric.policy.Config.Method)}
 		select {
 		case r.renders <- struct{}{}:
 		default:
@@ -582,9 +553,9 @@ func (g *generation) forNames(ctx context.Context, names []string, st *stageCoun
 		return nil, err
 	}
 	st.observe(StagePending, stage)
-	q := &generation{pending: pending, sealed: index, reader: g.reader, cache: g.cache, number: g.number}
+	q := &generation{sealed: index, reader: g.reader, cache: g.cache, number: g.number}
 	stage = time.Now()
-	q.loadPendingContext(ctx, names...)
+	q.loadPendingContext(ctx, pending, names...)
 	st.observe(StageLoadPending, stage)
 	return q, q.err
 }
@@ -619,7 +590,7 @@ func (g *generation) discover(ctx context.Context) (*generation, error) {
 		c.index, c.number = index, g.number
 	}
 	c.mu.Unlock()
-	q := &generation{pending: g.view.Batches(), sealed: index, reader: g.reader, cache: c, number: g.number}
-	q.loadPendingContext(ctx)
+	q := &generation{sealed: index, reader: g.reader, cache: c, number: g.number}
+	q.loadPendingContext(ctx, g.view.Batches())
 	return q, q.err
 }

@@ -124,9 +124,6 @@ func (s *resolvedSource) Scan(ctx context.Context, id uint64, a Archive, from, u
 	}
 	return ctx.Err()
 }
-func (s *resolvedSource) RetainedBytes() int64 {
-	return 64 + int64(cap(s.records))*64 + int64(len(s.archives))*16
-}
 
 // orderSamples returns a stably time/sequence-ordered copy of one immutable
 // pending batch. The canonical reducer still owns admission and aggregation,
