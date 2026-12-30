@@ -29,14 +29,15 @@ type catalogTenant struct {
 }
 
 type catalogGeneration struct {
-	First      uint64
-	Last       uint64
-	Precedence uint64 // Position relative to loose seals and other generations.
-	Revision   uint64 // A replacement of this exact range increments the revision.
-	Manifest   string // SHA-256 of the existing query manifest.
-	Seal       bool   `json:",omitempty"` // Preserve the canonical seal query layout.
-	Tenants    []catalogTenant
-	Recovery   string `json:",omitempty"` // Pins the original seal recovery and retirement inventory.
+	First       uint64
+	Last        uint64
+	Precedence  uint64 // Position relative to loose seals and other generations.
+	Revision    uint64 // A replacement of this exact range increments the revision.
+	Manifest    string // SHA-256 of the existing query manifest.
+	Seal        bool   `json:",omitempty"` // Preserve the canonical seal query layout.
+	Tenants     []catalogTenant
+	Recovery    string `json:",omitempty"` // Pins the original seal recovery and retirement inventory.
+	SourceProof string `json:",omitempty"` // Compact archive's ordered canonical seal boundaries and pins.
 }
 
 type catalogFloor struct {
@@ -102,6 +103,9 @@ func (c queryCatalog) validate() error {
 				c.CompactOnly && (g.Seal || g.Recovery != "" || g.Revision != 1) {
 				return fmt.Errorf("%w: invalid catalog generation range", ErrS3Corrupt)
 			}
+			if g.SourceProof != "" && (!c.CompactOnly || !validRetentionDigest(g.SourceProof)) {
+				return fmt.Errorf("%w: invalid compact archive source pin", ErrS3Corrupt)
+			}
 			if g.Recovery != "" {
 				if _, ok := catalogDigest(g.Recovery); !ok {
 					return fmt.Errorf("%w: invalid seal recovery inventory pin", ErrS3Corrupt)
@@ -165,7 +169,8 @@ func (c queryCatalog) follows(previous queryCatalog) bool {
 			j++
 			if after.First != before.First || after.Last != before.Last || after.Revision < before.Revision ||
 				after.Revision == before.Revision && (after.Manifest != before.Manifest ||
-					after.Seal != before.Seal || !slices.Equal(after.Tenants, before.Tenants)) {
+					after.Seal != before.Seal || after.SourceProof != before.SourceProof ||
+					!slices.Equal(after.Tenants, before.Tenants)) {
 				return false
 			}
 		}

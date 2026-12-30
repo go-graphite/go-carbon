@@ -113,6 +113,9 @@ func (s *s3ReadSource) catalogSealObjects(ctx context.Context, slot string, pin 
 		want[key] = blob{Bytes: uint64(len(descriptor)), SHA256: part}
 		want[s3ObjectKey(slot, "data", d.Files[0].SHA256)] = d.Files[0]
 		want[s3ObjectKey(slot, "index", d.Files[1].SHA256)] = d.Files[1]
+		if ref := d.FrameTable; ref != nil {
+			want[s3ObjectKey(slot, "frames", ref.SHA256)] = *ref
+		}
 		for _, ref := range []struct {
 			kind string
 			blob blob

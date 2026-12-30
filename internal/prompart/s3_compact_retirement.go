@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -163,21 +162,27 @@ func (p *S3BlockPublisher) PlanCompactSealRetirement(ctx context.Context, prefix
 			return plan.refuse(g.First, g.Last, g.Manifest, "missing-archive-boundaries", err)
 		}
 		ends := archive.VerifiedArchive.SealEnds
-		// Compact publication strips the local verification record before
-		// hashing. Require the exact wire manifest committed by the catalog.
-		archive.VerifiedArchive = nil
-		raw, err := json.Marshal(archive)
-		pin, _ := catalogDigest(g.Manifest)
-		if err != nil || sha256.Sum256(append(raw, '\n')) != pin {
+		pins := archive.VerifiedArchive.SealPins
+		if err := verifyCompactArchiveManifest(archive, g); err != nil {
 			return plan.refuse(g.First, g.Last, g.Manifest, "archive-pin-changed", err)
+		}
+		if g.SourceProof != "" {
+			proof, err := archive.VerifiedArchive.sourceProof()
+			if err != nil || proof != g.SourceProof {
+				return plan.refuse(g.First, g.Last, g.Manifest, "archive-pin-changed", errors.Join(ErrS3Corrupt, err))
+			}
 		}
 		blocks, err := s.openCatalogGeneration(ctx, prefix, plan.Owner, g)
 		if err := errors.Join(err, closeCatalogBlocks(blocks)); err != nil {
 			return plan.refuse(g.First, g.Last, g.Manifest, "incomplete-archive", err)
 		}
 		first := g.First
-		for _, last := range ends {
-			seal, refused, err := s.observeCompactRetirementSeal(ctx, p.sealKey(owner, last), opts.SealPath(last), owner, first, last)
+		for i, last := range ends {
+			var expected v2part.Digest
+			if len(pins) != 0 {
+				expected = pins[i]
+			}
+			seal, refused, err := s.observeCompactRetirementSeal(ctx, p.sealKey(owner, last), opts.SealPath(last), owner, first, last, expected)
 			if refused != "" {
 				reason := "unverified-loose-object"
 				if errors.Is(err, errCompactSealPinChanged) {
@@ -203,7 +208,7 @@ func (p *S3BlockPublisher) PlanCompactSealRetirement(ctx context.Context, prefix
 		}
 	}
 	slotPrefix := sealCommitRoot + p.prefix + "/" + plan.Owner + "/"
-	if err := s.checkCompactRetirementSlots(ctx, slotPrefix, covered); err != nil {
+	if err := s.checkCompactRetirementSlots(ctx, slotPrefix, 0, covered); err != nil {
 		return plan.refuse(plan.First, plan.Last, slotPrefix, "loose-frontier", err)
 	}
 	for _, seal := range covered {
@@ -239,7 +244,17 @@ func (p *S3BlockPublisher) PlanCompactSealRetirement(ctx context.Context, prefix
 	return plan, nil
 }
 
+func verifyCompactArchiveManifest(archive floatSealManifest, g catalogGeneration) error {
+	raw, err := compactCatalogManifest(archive)
+	pin, _ := catalogDigest(g.Manifest)
+	if err != nil || sha256.Sum256(raw) != pin || archive.Source.MinOrder != g.First {
+		return errors.Join(ErrS3Corrupt, err)
+	}
+	return nil
+}
+
 func (s *s3ReadSource) observeCompactRetirementSeal(ctx context.Context, slot, path string, owner v2part.PartID, first, last uint64,
+	expected v2part.Digest,
 ) (CompactRetirementSeal, string, error) {
 	root, err := os.OpenRoot(path)
 	if err != nil {
@@ -250,34 +265,62 @@ func (s *s3ReadSource) observeCompactRetirementSeal(ctx context.Context, slot, p
 	if err != nil {
 		return CompactRetirementSeal{}, slot, err
 	}
-	m, err := parseFloatSealManifest(raw, owner, first, last, floatIntakeStream)
-	if err != nil {
-		return CompactRetirementSeal{}, slot, err
-	}
 	pin := sha256.Sum256(raw)
+	if expected != (v2part.Digest{}) && expected != pin {
+		return CompactRetirementSeal{}, slot, errCompactSealPinChanged
+	}
+	refs, refused, err := s.captureCompactRetirementSeal(ctx, slot, raw, owner, first, last, pin)
+	if err != nil {
+		return CompactRetirementSeal{}, refused, err
+	}
+	seal := CompactRetirementSeal{First: first, Last: last, Manifest: hex.EncodeToString(pin[:]), Objects: make([]CompactRetirementObject, 0, len(refs))}
+	for _, ref := range refs {
+		seal.Objects = append(seal.Objects, CompactRetirementObject{Key: ref.Key, ETag: ref.ETag, Bytes: ref.Bytes})
+	}
+	return seal, "", nil
+}
+
+// Capture the original canonical slot and exact immutable children. The
+// caller supplies the seal pin from the authenticated archive inputs.
+func (s *s3ReadSource) captureCompactRetirementSeal(ctx context.Context, slot string, raw []byte, owner v2part.PartID,
+	first, last uint64, pin v2part.Digest,
+) ([]intakeDeleteKey, string, error) {
 	committed, err := s.readUploadSlot(ctx, slot)
 	if err != nil {
-		return CompactRetirementSeal{}, slot, err
+		return nil, slot, err
 	}
 	if committed != pin {
-		return CompactRetirementSeal{}, slot, errCompactSealPinChanged
+		return nil, slot, errCompactSealPinChanged
+	}
+	if raw == nil {
+		raw, err = s.readPinned(ctx, pin, s3ObjectKey(slot, "manifest", pin), pin, maxInventoryBytes)
+		if err != nil {
+			return nil, slot, err
+		}
+	}
+	m, err := parseFloatSealManifest(raw, owner, first, last, floatIntakeStream)
+	if err != nil {
+		return nil, slot, err
 	}
 	objects, err := s.catalogSealObjects(ctx, slot, pin, raw, m, nil)
 	if err != nil {
-		return CompactRetirementSeal{}, slot, err
+		return nil, slot, err
 	}
-	seal := CompactRetirementSeal{First: first, Last: last, Manifest: hex.EncodeToString(pin[:]), Objects: make([]CompactRetirementObject, 0, len(objects))}
+	refs := make([]intakeDeleteKey, 0, len(objects))
 	for _, key := range slices.Sorted(maps.Keys(objects)) {
 		object, checksum, err := s.headCompactRetirementObject(ctx, key, true)
 		if err != nil {
-			return CompactRetirementSeal{}, key, err
+			return nil, key, err
 		}
-		if err := s.verifyCompactRetirementObject(ctx, object, checksum, objects[key]); err != nil {
-			return CompactRetirementSeal{}, key, err
+		want := objects[key]
+		if err := s.verifyCompactRetirementObject(ctx, object, checksum, want); err != nil {
+			return nil, key, err
 		}
-		seal.Objects = append(seal.Objects, object)
+		digest := want.SHA256
+		refs = append(refs, intakeDeleteKey{Key: key, ETag: object.ETag, Bytes: object.Bytes,
+			First: first, Last: last, SHA256: &digest})
 	}
-	return seal, "", nil
+	return refs, "", nil
 }
 
 func (s *s3ReadSource) headCompactRetirementObject(ctx context.Context, key string, checksum bool) (CompactRetirementObject, string, error) {
@@ -347,34 +390,56 @@ func compactRetirementInventoryChange(old, current []CompactRetirementSeal) (str
 
 // Only the authenticated manifests add candidates. The slot list detects
 // unexpected or missing commits within the exact covered prefix.
-func (s *s3ReadSource) checkCompactRetirementSlots(ctx context.Context, prefix string, seals []CompactRetirementSeal) error {
+func (s *s3ReadSource) checkCompactRetirementSlots(ctx context.Context, prefix string, after uint64, seals []CompactRetirementSeal) error {
 	if len(seals) == 0 {
 		return ErrS3CatalogCoverage
 	}
-	last := prefix + sealSequence(seals[len(seals)-1].Last)
-	input := &s3.ListObjectsV2Input{Bucket: &s.bucket, Prefix: &prefix}
-	end := errors.New("end of compact coverage")
 	var next int
-	err := s.listCatalogPages(ctx, input, false, func(page *s3.ListObjectsV2Output) error {
-		for _, object := range page.Contents {
-			key := aws.ToString(object.Key)
-			if key > last {
-				return end
-			}
-			if next >= len(seals) || key != prefix+sealSequence(seals[next].Last) {
-				return fmt.Errorf("%w: unexpected loose seal slot %q", ErrS3CatalogCoverage, key)
-			}
-			next++
+	err := s.walkCompactRetirementSlots(ctx, prefix, after, seals[len(seals)-1].Last, func(key string, ordinal uint64) error {
+		if next >= len(seals) || ordinal != seals[next].Last {
+			return fmt.Errorf("%w: unexpected loose seal slot %q", ErrS3CatalogCoverage, key)
 		}
+		next++
 		return nil
 	})
-	if err != nil && err != end {
+	if err != nil {
 		return err
 	}
 	if next != len(seals) {
 		return ErrS3CatalogCoverage
 	}
 	return nil
+}
+
+func (s *s3ReadSource) walkCompactRetirementSlots(ctx context.Context, prefix string, after, through uint64,
+	visit func(string, uint64) error,
+) error {
+	last := prefix + sealSequence(through)
+	input := &s3.ListObjectsV2Input{Bucket: &s.bucket, Prefix: &prefix}
+	if after != 0 {
+		input.StartAfter = aws.String(prefix + sealSequence(after))
+	}
+	end := errors.New("end of compact coverage")
+	err := s.listCatalogPages(ctx, input, false, func(page *s3.ListObjectsV2Output) error {
+		for _, object := range page.Contents {
+			key := aws.ToString(object.Key)
+			if key > last {
+				return end
+			}
+			ordinal := retentionOrdinal(key, prefix)
+			if ordinal <= after {
+				return ErrS3CatalogCoverage
+			}
+			if err := visit(key, ordinal); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == end {
+		return nil
+	}
+	return err
 }
 
 func (p *CompactSealRetirementPlan) checkCompactRetirementHolds(receipts []catalogStateReceipt, external map[string]struct{}) {

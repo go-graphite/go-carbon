@@ -339,15 +339,19 @@ func (r *IntakeReclaimer) readProgress(ctx context.Context, key string, plan int
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return mark, cursor, "", err
 	}
+	var initial intakeSweepCursor
+	if plan.Compact != nil && plan.Compact.Resume != nil {
+		initial.Next, initial.PageEnd = plan.Compact.Resume.Next, plan.Compact.Resume.PageEnd
+	}
 	raw, etag, err := r.read(ctx, key+"/cursor", retentionCursorLimit)
 	if errors.Is(err, fs.ErrNotExist) && mark.At.IsZero() {
-		return mark, cursor, "", nil
+		return mark, initial, "", nil
 	}
 	if err != nil {
 		return mark, cursor, "", err
 	}
 	if etag == "" || decodeProofProgress(raw, &cursor, version) != nil || cursor.Next < 0 || cursor.Version != version ||
-		cursor.Next > len(plan.Keys) || mark.At.IsZero() && (cursor.Next != 0 || cursor.Abandoned && version == 0 || cursor.PageEnd != 0) ||
+		cursor.Next > len(plan.Keys) || mark.At.IsZero() && (cursor.Next != initial.Next || cursor.Abandoned && version == 0 || cursor.PageEnd != initial.PageEnd) ||
 		cursor.PageEnd != 0 && (plan.Compact == nil || cursor.PageEnd <= cursor.Next ||
 			cursor.PageEnd > len(plan.Keys) || cursor.PageEnd-cursor.Next > retentionDeleteBatch) ||
 		!cursor.BlockedAt.IsZero() && (!cursor.Abandoned || cursor.BlockedAt.Before(mark.At)) {

@@ -43,9 +43,19 @@ func PublishFloatArchive(ctx context.Context, dir string, id v2part.PartID, firs
 }
 
 // PublishVerifiedFloatArchive records an exact encoded-row readback and the
-// input seal boundaries in the committed local archive manifest.
+// input seal boundaries and pins in the committed local archive manifest.
 func PublishVerifiedFloatArchive(ctx context.Context, dir string, id v2part.PartID, first, last uint64, seals []FloatSeal, sealEnds []uint64, indexed bool, onStage func(string)) (FloatSeal, bool, error) {
-	verified := &verifiedFloatArchive{Version: 1, SealEnds: sealEnds}
+	verified := &verifiedFloatArchive{Version: 1, SealEnds: sealEnds, SealPins: make([]v2part.Digest, len(seals))}
+	for i, seal := range seals {
+		pin := seal.ManifestDigest()
+		if pin == (v2part.Digest{}) {
+			// A caller may build an empty archive from virtual inputs.
+			// Such an archive cannot carry a canonical source pin.
+			verified.SealPins = nil
+			break
+		}
+		verified.SealPins[i] = pin
+	}
 	if len(seals) != len(sealEnds) || !verified.valid(first, last) {
 		return FloatSeal{}, false, errors.New("invalid Prometheus archive inputs")
 	}

@@ -40,13 +40,16 @@ type compactProofRegistry struct {
 	Ready         bool
 	Grace         time.Duration
 	Base          IntakeCheckpointBase
-	SealedThrough uint64                 `json:",omitempty"` // Known sealed tail, advanced only with the base CAS.
-	Pending       string                 `json:",omitempty"`
-	Abandon       bool                   `json:",omitempty"`
-	Committed     []compactProofProgress `json:",omitempty"`
-	ClosedThrough uint64                 `json:",omitempty"`
-	Complete      uint64                 `json:",omitempty"`
-	HoldSerial    uint64                 `json:",omitempty"`
+	SealedThrough uint64                     `json:",omitempty"` // Known sealed tail, advanced only with the base CAS.
+	Pending       string                     `json:",omitempty"`
+	Abandon       bool                       `json:",omitempty"`
+	Committed     []compactProofProgress     `json:",omitempty"`
+	ClosedThrough uint64                     `json:",omitempty"`
+	Complete      uint64                     `json:",omitempty"`
+	HoldSerial    uint64                     `json:",omitempty"`
+	LooseClosed   uint64                     `json:",omitempty"` // Reject new references at or below this ordinal.
+	LooseComplete uint64                     `json:",omitempty"` // Verified absence through this contiguous ordinal.
+	Mirror        *CompactCatalogCopyReceipt `json:",omitempty"`
 }
 
 type compactProofProgress struct {
@@ -58,6 +61,7 @@ type compactProofProgress struct {
 	Plan        string `json:",omitempty"` // A replacement mark plan for the current child.
 	Obsolete    string `json:",omitempty"` // The superseded plan awaiting metadata cleanup.
 	Closed      bool   `json:",omitempty"`
+	ProofDone   bool   `json:",omitempty"`
 	Done        bool   `json:",omitempty"`
 }
 
@@ -68,10 +72,11 @@ func (s compactProofRegistry) valid(floor catalogPointer) bool {
 		s.Base != (IntakeCheckpointBase{}) && (!s.Base.Valid() || !s.Base.Compact && (s.Base.FirstLoose != 0 || s.Base.Catalog != (IntakeCatalogAnchor{}))) ||
 		s.Pending != "" && !validRetentionDigest(s.Pending) || s.Abandon && s.Pending == "" ||
 		len(s.Committed)+btoi(s.Pending != "") > compactProofLimit ||
-		s.Complete > s.ClosedThrough || s.ClosedThrough > s.Base.Through || s.SealedThrough < s.Base.Through {
+		s.Complete > s.ClosedThrough || s.ClosedThrough > s.Base.Through || s.SealedThrough < s.Base.Through ||
+		s.LooseComplete > s.LooseClosed || s.LooseClosed > s.Base.Catalog.Through || s.Mirror != nil && !s.Mirror.valid() {
 		return false
 	}
-	if s.ReadOnly && (s.SealedThrough != 0 || s.Base != (IntakeCheckpointBase{}) || s.Pending != "" || len(s.Committed) != 0) {
+	if s.ReadOnly && (s.SealedThrough != 0 || s.Base != (IntakeCheckpointBase{}) || s.Pending != "" || len(s.Committed) != 0 || s.Mirror != nil) {
 		return false
 	}
 	seen := map[string]bool{s.Pending: true}
@@ -137,10 +142,8 @@ func (s *s3ReadSource) verifyManagedCompactRoot(ctx context.Context, prefix stri
 		hybrid && proof.ReadOnly {
 		return ErrS3CatalogCoverage
 	}
-	if !proof.ReadOnly {
-		if err := s.readCatalogRetiredMarker(ctx, prefix, root.Seals); err != nil {
-			return errors.Join(ErrS3CatalogCoverage, err)
-		}
+	if err := s.readCatalogRetiredMarker(ctx, prefix, root.Seals); err != nil {
+		return errors.Join(ErrS3CatalogCoverage, err)
 	}
 	return s.verifyCatalogFloor(ctx, prefix, state, root)
 }
@@ -214,6 +217,8 @@ type compactProofRoots struct {
 	catalog         committedCatalog
 	receipt         catalogStateReceipt
 	destinationRoot string
+	destination     committedCatalog
+	mirror          catalogStateReceipt
 	active          map[string]struct{} // Active leases and unbounded holds.
 }
 
@@ -398,6 +403,17 @@ func (m *compactProofReclaimer) enroll(ctx context.Context, s *s3ReadSource, pre
 			return ErrS3CatalogCoverage
 		}
 		if actual.Ready {
+			if actual.ReadOnly {
+				marker, err := s.compactCoverageMarker(ctx, seals)
+				if err != nil {
+					return err
+				}
+				if marker == "" {
+					return s.withCatalogFence(ctx, prefix, seals, receipt, func(call context.Context, f *catalogFence) error {
+						return m.finishEnrollment(call, c, f)
+					})
+				}
+			}
 			return s.verifyManagedCompactRoot(ctx, prefix, receipt.state, c.root, !wanted.ReadOnly)
 		}
 		if actual.Base != wanted.Base {
@@ -444,10 +460,12 @@ func (m *compactProofReclaimer) finishEnrollment(ctx context.Context, c committe
 	}
 	state := fence.state
 	proof := *state.Compact
-	if !proof.ReadOnly {
-		if err := m.publisher.verifyCatalogRetiredMarker(ctx, fence.prefix); err != nil {
-			return err
-		}
+	publisher := m.publisher
+	if proof.ReadOnly {
+		publisher = &S3BlockPublisher{source: fence.source, prefix: m.publisher.prefix, slots: make(chan struct{}, 1)}
+	}
+	if err := publisher.verifyCatalogRetiredMarker(ctx, fence.prefix); err != nil {
+		return err
 	}
 	proof.Ready = true
 	state.Compact = &proof
@@ -517,7 +535,8 @@ func (m *compactProofReclaimer) guard(l *IntakeJournalLease) IntakeRetentionGuar
 			}
 			return visit(call, IntakeRetentionRoots{Digest: v2part.Digest(digest.Sum(nil)), Held: held,
 				Catalog: anchor, CatalogThrough: anchor.Through,
-				compact: &compactProofRoots{fence: fence, catalog: c, receipt: receipt, destinationRoot: copied.pointer.Root, active: active}})
+				compact: &compactProofRoots{fence: fence, catalog: c, receipt: receipt,
+					destinationRoot: copied.pointer.Root, destination: copied, mirror: remote, active: active}})
 		}
 		// All compact proof operations use this order. The destination
 		// registry protects its read-only graph, never primary proof keys.

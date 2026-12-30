@@ -603,5 +603,9 @@ func (p *PrometheusStore) stageProofRebase(ctx context.Context, frontier prompar
 			return err
 		}
 	}
+	if base.Compact {
+		return p.reclaim.StageCompact(ctx, frontier, base, manifest, retirement.groups, links, retirement.previous,
+			func(last uint64) string { return filepath.Join(p.archive.dir, promSequence("archive", last)) })
+	}
 	return p.reclaim.Stage(ctx, frontier, base, manifest, retirement.groups, links, retirement.previous)
 }

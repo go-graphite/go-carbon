@@ -13,13 +13,16 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"golang.org/x/sync/errgroup"
 )
 
 type compactDeleteMark struct {
-	Version    int
-	Cohort     string
-	Scope      v2part.Digest
-	HoldSerial uint64
+	Version     int
+	Cohort      string
+	Scope       v2part.Digest
+	HoldSerial  uint64
+	PrimaryETag string `json:",omitempty"`
+	MirrorETag  string `json:",omitempty"`
 }
 
 var errCompactProofIdentity = errors.New("compact proof object missing or replaced")
@@ -48,7 +51,15 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 		}
 		return r.sweepCompactMetadata(ctx, f.Base)
 	}
+	// A stalled destination must not keep later recovery proofs alive.
+	// Retire loose cohorts in order after the ready proof work is drained.
 	progress := state.Committed[0]
+	for _, entry := range state.Committed {
+		if !entry.ProofDone && !entry.Done {
+			progress = entry
+			break
+		}
+	}
 	cohort, etag, err := r.readCompactCohort(ctx, progress.Cohort)
 	if errors.Is(err, fs.ErrNotExist) && progress.Done {
 		return r.dropFinishedCohort(ctx, f.Base, progress)
@@ -80,13 +91,15 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 		}
 		return r.cleanCompactPlan(ctx, f.Base, progress, id, false)
 	}
-	if progress.Next == len(cohort.Children) {
+	done := progress.Next == len(cohort.Children)
+	if done || !progress.ProofDone && cohort.Children[progress.Next].Phase == compactLooseSeals {
 		return r.updateCompactRegistry(ctx, f.Base, func(proof *compactProofRegistry) error {
-			if !sameCompactProgress(proof, progress) {
+			entry := findCompactProgress(proof, progress)
+			if entry == nil || proof.ClosedThrough < cohort.After.Through {
 				return ErrS3CatalogCoverage
 			}
 			proof.Complete = max(proof.Complete, cohort.After.Through)
-			proof.Committed[0].Done = true
+			entry.ProofDone, entry.Done = true, done
 			return nil
 		})
 	}
@@ -117,7 +130,7 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 	if err != nil {
 		return err
 	}
-	if mark.Compact != nil && (mark.Compact.Version != 3 || mark.Compact.Scope != r.binding || mark.Compact.Cohort != progress.Cohort) {
+	if mark.Compact != nil && !mark.Compact.valid(r.binding, progress.Cohort, plan.Compact.Loose != nil) {
 		return ErrS3Corrupt
 	}
 	if cursor.Abandoned {
@@ -128,10 +141,19 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 	}
 	if cursor.Next == len(plan.Keys) {
 		return r.updateCompactRegistry(ctx, f.Base, func(proof *compactProofRegistry) error {
-			if !sameCompactProgress(proof, progress) {
+			entry := findCompactProgress(proof, progress)
+			if entry == nil {
 				return ErrS3CatalogCoverage
 			}
-			proof.Committed[0].Next++
+			if loose := plan.Compact.Loose; loose != nil {
+				if loose.Last > proof.LooseClosed {
+					return ErrS3CatalogCoverage
+				}
+				if loose.First == proof.LooseComplete+1 {
+					proof.LooseComplete = loose.Last
+				}
+			}
+			entry.Next++
 			return nil
 		})
 	}
@@ -145,15 +167,20 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 	// Identity validation can read a whole bounded plan. Do it before
 	// acquiring the owner mutex, then check each page again before DELETE.
 	var identityErr error
-	if mark.At.IsZero() {
-		identityErr = r.verifyCompactPage(ctx, plan.Keys, false)
+	loose := plan.Compact.Loose != nil
+	grace := max(plan.Grace, state.Grace, intakeRetentionMinimumGrace+r.timeout)
+	checkBeforeSlot := loose && cursor.Next == 0 && !mark.At.IsZero() && !now.Before(mark.At.Add(grace)) &&
+		mark.Compact.HoldSerial == state.HoldSerial && mark.Compact.PrimaryETag == current.etag &&
+		state.Mirror != nil && mark.Compact.MirrorETag == state.Mirror.ETag
+	if mark.At.IsZero() || checkBeforeSlot {
+		identityErr = r.verifyCompactRemainder(ctx, plan, cursor)
 		if identityErr != nil && !errors.Is(identityErr, errCompactProofIdentity) {
 			return identityErr
 		}
 	}
 	verifiedRoots := func(roots IntakeRetentionRoots) bool {
 		proof := roots.compact.fence.state.Compact
-		return sameCompactProgress(proof, progress) && proof.Base == f.Base &&
+		return findCompactProgress(proof, progress) != nil && proof.Base == f.Base &&
 			roots.compact.catalog.etag == current.etag && roots.compact.catalog.pointer.Root == current.pointer.Root &&
 			r.compactClockAgrees(now, roots.compact.receipt.now) && roots.Catalog.Through >= f.Base.Catalog.Through
 	}
@@ -162,6 +189,10 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 		proof := roots.compact.fence.state.Compact
 		if !verifiedRoots(roots) {
 			return ErrS3CatalogCoverage
+		}
+		if loose && (!progress.ProofDone || proof.Complete < plan.After.Through || !compactLooseRootsReady(plan, roots)) {
+			waiting = true
+			return nil
 		}
 		if mark.At.IsZero() {
 			if identityErr != nil {
@@ -173,28 +204,36 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 				waiting = true
 				return nil
 			}
-			return r.activateCompactMark(call, f, key, cursorETag, progress, plan, proof.HoldSerial, now)
+			return r.activateCompactMark(call, f, key, cursorETag, progress, plan, cursor, roots, now)
 		}
 		held := compactPlanHeld(r.checkpoint, plan, roots.Held)
-		// Once this plan has issued a page, the registry has closed
-		// its proof keys to new holds. Unrelated holds can still change
-		// the registry and do not require re-marking that closed page.
-		if cursor.Next == 0 && cursor.PageEnd == 0 && mark.Compact.HoldSerial != proof.HoldSerial {
-			if held {
-				waiting = true
-				return nil
-			}
-			return r.replaceCompactMark(call, f.Base, roots, progress, id, plan, now)
+		// Proof keys cannot acquire new holds after closing. Loose plans
+		// also depend on a live copy receipt and its independently fenced root.
+		changed := (loose || cursor.Next == 0 && cursor.PageEnd == 0) && mark.Compact.HoldSerial != proof.HoldSerial
+		changed = changed || loose && (mark.Compact.PrimaryETag != roots.compact.catalog.etag ||
+			mark.Compact.MirrorETag != roots.compact.destination.etag)
+		if changed && !held {
+			return r.replaceCompactMark(call, f.Base, roots, progress, id, plan, cursor, now)
 		}
-		grace := max(plan.Grace, proof.Grace, intakeRetentionMinimumGrace+r.timeout)
+		grace := max(grace, proof.Grace)
 		if held || now.Before(mark.At.Add(grace)) || roots.compact.receipt.now.Before(mark.At.Add(grace)) {
 			waiting = true
 			return nil
 		}
+		if loose && cursor.Next == 0 {
+			if !checkBeforeSlot {
+				return nil // The next visit can verify this slot's newly eligible closure.
+			}
+			if identityErr != nil {
+				return r.fenced(call, f.Base, func(call context.Context) error {
+					return r.quarantineCompactProof(call, key, cursor, cursorETag, identityErr)
+				})
+			}
+		}
 		if err := r.verifyBucket(call); err != nil {
 			return err
 		}
-		return r.deleteCompactPage(call, f, key, plan, cursor, cursorETag, roots.compact.fence)
+		return r.deleteCompactPage(call, f, key, plan, cursor, cursorETag, roots.compact.fence, progress)
 	})
 	if err != nil || !waiting || progress.Next+1 == len(cohort.Children) {
 		return err
@@ -223,28 +262,52 @@ func (r *IntakeReclaimer) primeCompactMark(ctx context.Context, frontier IntakeC
 	if err != nil || !mark.At.IsZero() || cursor.Abandoned {
 		return err
 	}
-	if err := r.verifyCompactPage(ctx, plan.Keys, false); err != nil {
+	if err := r.verifyCompactRemainder(ctx, plan, cursor); err != nil {
+		if plan.Compact.Loose != nil && errors.Is(err, errCompactProofIdentity) {
+			return nil // Only the active child records a quarantined identity.
+		}
 		return err
 	}
 	return r.withRoots(ctx, func(call context.Context, roots IntakeRetentionRoots) error {
 		if !verifiedRoots(roots) {
 			return ErrS3CatalogCoverage
 		}
-		if compactPlanHeld(r.checkpoint, plan, roots.compact.active) {
+		if plan.Compact.Loose != nil && !compactLooseRootsReady(plan, roots) ||
+			compactPlanHeld(r.checkpoint, plan, roots.compact.active) {
 			return nil
 		}
-		return r.activateCompactMark(call, frontier, key, etag, progress, plan, roots.compact.fence.state.Compact.HoldSerial, now)
+		return r.activateCompactMark(call, frontier, key, etag, progress, plan, cursor, roots, now)
 	})
 }
 
-func sameCompactProgress(proof *compactProofRegistry, expected compactProofProgress) bool {
-	return len(proof.Committed) != 0 && proof.Committed[0] == expected
+func findCompactProgress(proof *compactProofRegistry, expected compactProofProgress) *compactProofProgress {
+	i := slices.Index(proof.Committed, expected)
+	if i < 0 {
+		return nil
+	}
+	return &proof.Committed[i]
+}
+
+func (m compactDeleteMark) valid(binding v2part.Digest, cohort string, loose bool) bool {
+	if m.Version != 3 || m.Scope != binding || m.Cohort != cohort {
+		return false
+	}
+	return loose && m.PrimaryETag != "" && m.MirrorETag != "" ||
+		!loose && m.PrimaryETag == "" && m.MirrorETag == ""
 }
 
 func compactPlanHeld(checkpoint string, plan intakeDeletePlan, held map[string]struct{}) bool {
 	if plan.Before.Base.Through != 0 {
 		if _, ok := held[intakeBaseKey(checkpoint, plan.Owner, plan.Before.Base)]; ok {
 			return true // A predecessor image protects its recovery chain and shards.
+		}
+	}
+	if plan.Compact.Loose != nil {
+		for key := range held {
+			if strings.HasPrefix(key, "prom-intake-checkpoint-") ||
+				strings.HasPrefix(key, "prom-journal-v1/") && strings.HasSuffix(key, "/owner") {
+				return true // A rollback recovery root can reference the canonical slot.
+			}
 		}
 	}
 	for _, ref := range plan.Keys {
@@ -256,19 +319,24 @@ func compactPlanHeld(checkpoint string, plan intakeDeletePlan, held map[string]s
 }
 
 func (r *IntakeReclaimer) activateCompactMark(ctx context.Context, frontier IntakeCheckpointFrontier, key, etag string,
-	progress compactProofProgress, plan intakeDeletePlan, holdSerial uint64, prior time.Time,
+	progress compactProofProgress, plan intakeDeletePlan, cursor intakeSweepCursor, roots IntakeRetentionRoots, prior time.Time,
 ) error {
 	return r.fencedCompactFrontier(ctx, frontier, func(call context.Context) error {
 		var observed time.Time
-		if _, err := r.putCursor(call, key+"/cursor", etag, intakeSweepCursor{}, &observed); err != nil {
+		if _, err := r.putCursor(call, key+"/cursor", etag, cursor, &observed); err != nil {
 			return err
 		}
 		if observed.Before(prior) || observed.Before(plan.Observed) || observed.Before(progress.Committed) {
 			return ErrS3CatalogCoverage
 		}
 		mark := intakeDeleteMark{Plan: strings.TrimPrefix(key, r.planPrefix),
-			At:      observed,
-			Compact: &compactDeleteMark{Version: 3, Cohort: progress.Cohort, Scope: r.binding, HoldSerial: holdSerial}}
+			At: observed,
+			Compact: &compactDeleteMark{Version: 3, Cohort: progress.Cohort, Scope: r.binding,
+				HoldSerial: roots.compact.fence.state.Compact.HoldSerial}}
+		if plan.Compact.Loose != nil {
+			mark.Compact.PrimaryETag = roots.compact.catalog.etag
+			mark.Compact.MirrorETag = roots.compact.destination.etag
+		}
 		raw, err := json.Marshal(mark)
 		if err != nil {
 			return err
@@ -278,9 +346,14 @@ func (r *IntakeReclaimer) activateCompactMark(ctx context.Context, frontier Inta
 }
 
 func (r *IntakeReclaimer) replaceCompactMark(ctx context.Context, base IntakeCheckpointBase, roots IntakeRetentionRoots,
-	progress compactProofProgress, id string, plan intakeDeletePlan, now time.Time,
+	progress compactProofProgress, id string, plan intakeDeletePlan, cursor intakeSweepCursor, now time.Time,
 ) error {
 	plan.Supersedes, plan.Observed, plan.Roots = id, now, roots.Digest
+	if plan.Compact.Loose != nil {
+		plan.Compact.Resume = &compactLooseResume{Next: cursor.Next, PageEnd: cursor.PageEnd}
+		plan.Compact.PointerETag = roots.compact.catalog.etag
+		plan.Compact.Destination = roots.compact.destination.pointer.Root
+	}
 	key, raw, err := r.encodePlan(plan)
 	if err != nil {
 		return err
@@ -296,10 +369,37 @@ func (r *IntakeReclaimer) replaceCompactMark(ctx context.Context, base IntakeChe
 		state := fence.state
 		proof := *state.Compact
 		proof.Committed = append([]compactProofProgress(nil), proof.Committed...)
-		proof.Committed[0].Plan, proof.Committed[0].Obsolete = strings.TrimPrefix(key, r.planPrefix), id
+		entry := findCompactProgress(&proof, progress)
+		if entry == nil {
+			return ErrS3CatalogCoverage
+		}
+		entry.Plan, entry.Obsolete = strings.TrimPrefix(key, r.planPrefix), id
 		state.Compact = &proof
 		return fence.update(call, state)
 	})
+}
+
+func (r *IntakeReclaimer) verifyCompactRemainder(ctx context.Context, plan intakeDeletePlan, cursor intakeSweepCursor) error {
+	keys := plan.Keys
+	next := cursor.Next
+	if cursor.PageEnd != 0 {
+		if err := r.verifyCompactPage(ctx, keys[next:cursor.PageEnd], true); err != nil {
+			return err
+		}
+		next = cursor.PageEnd
+	}
+	if plan.Compact.Loose == nil || len(keys)-next <= retentionDeleteBatch {
+		return r.verifyCompactPage(ctx, keys[next:], false)
+	}
+	group, work := errgroup.WithContext(ctx)
+	group.SetLimit(maxS3Uploads)
+	for page := range slices.Chunk(keys[next:], retentionDeleteBatch) {
+		if work.Err() != nil {
+			break
+		}
+		group.Go(func() error { return r.verifyCompactPage(work, page, false) })
+	}
+	return errors.Join(group.Wait(), ctx.Err())
 }
 
 func (r *IntakeReclaimer) verifyCompactPage(ctx context.Context, keys []intakeDeleteKey, attempted bool) error {
@@ -337,28 +437,53 @@ func (r *IntakeReclaimer) fencedCompactFrontier(ctx context.Context, expected In
 }
 
 func (r *IntakeReclaimer) deleteCompactPage(ctx context.Context, frontier IntakeCheckpointFrontier, key string, plan intakeDeletePlan,
-	cursor intakeSweepCursor, etag string, fence *catalogFence,
+	cursor intakeSweepCursor, etag string, fence *catalogFence, progress compactProofProgress,
 ) error {
 	return r.fencedCompactFrontier(ctx, frontier, func(call context.Context) error {
 		attempted := cursor.PageEnd != 0
 		end := cursor.PageEnd
 		if !attempted {
 			end = min(cursor.Next+retentionDeleteBatch, len(plan.Keys))
+			if plan.Compact.Loose != nil {
+				for i := cursor.Next + 1; i < end; i++ {
+					if compactLooseKeyRank(plan.SealSlot, plan.SealManifest, plan.Keys[i].Key) !=
+						compactLooseKeyRank(plan.SealSlot, plan.SealManifest, plan.Keys[cursor.Next].Key) {
+						end = i
+						break
+					}
+				}
+			}
 		}
 		page := plan.Keys[cursor.Next:end]
-		if err := r.verifyCompactPage(call, page, attempted); err != nil {
-			if errors.Is(err, errCompactProofIdentity) {
-				return r.quarantineCompactProof(call, key, cursor, etag, err)
-			}
-			return err
+		identityErr := r.verifyCompactPage(call, page, attempted)
+		if errors.Is(identityErr, errCompactProofIdentity) {
+			return r.quarantineCompactProof(call, key, cursor, etag, identityErr)
+		}
+		if identityErr != nil {
+			return identityErr
 		}
 		if !attempted {
 			state := fence.state
-			if !state.Compact.Committed[0].Closed {
-				proof := *state.Compact
+			proof := *state.Compact
+			if loose := plan.Compact.Loose; loose != nil {
+				if !progress.ProofDone || proof.Complete < plan.After.Through || loose.Last >= frontier.Base.FirstLoose {
+					return ErrS3CatalogCoverage
+				}
+				if proof.LooseClosed < loose.Last {
+					proof.LooseClosed = loose.Last
+					state.Compact = &proof
+					if err := fence.update(call, state); err != nil {
+						return err
+					}
+				}
+			} else if !progress.Closed {
 				proof.ClosedThrough = max(proof.ClosedThrough, plan.After.Through)
 				proof.Committed = slices.Clone(proof.Committed)
-				proof.Committed[0].Closed = true
+				entry := findCompactProgress(&proof, progress)
+				if entry == nil {
+					return ErrS3CatalogCoverage
+				}
+				entry.Closed = true
 				state.Compact = &proof
 				if err := fence.update(call, state); err != nil {
 					return err
@@ -398,14 +523,15 @@ func (r *IntakeReclaimer) cleanCompactPlan(ctx context.Context, base IntakeCheck
 		return err
 	}
 	return r.updateCompactRegistry(ctx, base, func(proof *compactProofRegistry) error {
-		if !sameCompactProgress(proof, progress) {
+		entry := findCompactProgress(proof, progress)
+		if entry == nil {
 			return ErrS3CatalogCoverage
 		}
 		if obsolete {
-			proof.Committed[0].Obsolete = ""
+			entry.Obsolete = ""
 		} else {
-			proof.Committed[0].Cleaned++
-			proof.Committed[0].Plan = ""
+			entry.Cleaned++
+			entry.Plan = ""
 		}
 		return nil
 	})
@@ -433,10 +559,11 @@ func (r *IntakeReclaimer) cleanCompactPlanMetadata(ctx context.Context, base Int
 
 func (r *IntakeReclaimer) dropFinishedCohort(ctx context.Context, base IntakeCheckpointBase, progress compactProofProgress) error {
 	return r.updateCompactRegistry(ctx, base, func(proof *compactProofRegistry) error {
-		if !sameCompactProgress(proof, progress) || !progress.Done {
+		i := slices.Index(proof.Committed, progress)
+		if i < 0 || !progress.Done {
 			return ErrS3CatalogCoverage
 		}
-		proof.Committed = proof.Committed[1:]
+		proof.Committed = slices.Delete(proof.Committed, i, i+1)
 		return nil
 	})
 }

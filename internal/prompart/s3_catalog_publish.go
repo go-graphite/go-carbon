@@ -114,6 +114,19 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 	if err != nil {
 		return err
 	}
+	var receipt catalogStateReceipt
+	if compactOnly {
+		receipt, err = p.catalogReadback().readCatalogState(ctx, prefix)
+		if err != nil {
+			return err
+		}
+		if receipt.state.Compact != nil {
+			g.SourceProof, err = m.VerifiedArchive.sourceProof()
+			if err != nil {
+				return err
+			}
+		}
+	}
 	i, found := catalog.owner(identity)
 	if !found {
 		catalog.Owners = slices.Insert(catalog.Owners, i, catalogOwner{catalogFloor: catalogFloor{Owner: identity}})
@@ -123,6 +136,9 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 		return cmp.Compare(g.First, first)
 	})
 	if existing && entry.Generations[j].Last == last && entry.Generations[j].Manifest == g.Manifest {
+		if receipt.state.Holds[compactPublishHoldPrefix+g.Manifest].Kind == catalogHoldPendingPublish {
+			return p.finishCompactPublication(ctx, prefix, identity, entry.Generations[j])
+		}
 		return nil
 	}
 	if replaces == (v2part.Digest{}) {
@@ -143,6 +159,12 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 		return err
 	}
 	shard := catalogShard(prefix, identity, g)
+	held := receipt.state.Compact != nil
+	if held {
+		if err := p.holdCompactPublication(ctx, prefix, shard, pin, catalog, root, m, receipt); err != nil {
+			return err
+		}
+	}
 	group, work := errgroup.WithContext(ctx)
 	group.SetLimit(cap(p.slots))
 	for _, name := range m.Parts {
@@ -160,7 +182,13 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 		return err
 	}
 	entry.Generations[j].Tenants = bounds
-	return p.commitCatalog(ctx, prefix, etag, catalog, fence)
+	if err := p.commitCatalog(ctx, prefix, etag, catalog, fence); err != nil {
+		return err
+	}
+	if held {
+		return p.finishCompactPublication(ctx, prefix, identity, g)
+	}
+	return nil
 }
 
 // AmendCatalogSeal replaces the query closure for an exact ordinal range.

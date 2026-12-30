@@ -30,6 +30,7 @@ const (
 	compactJournalProofs compactProofPhase = iota + 1
 	compactCheckpointProofs
 	compactBaseProofs
+	compactLooseSeals
 )
 
 type compactProofPlan struct {
@@ -39,7 +40,13 @@ type compactProofPlan struct {
 	PointerETag string
 	Revision    string
 	Floor       string
-	Destination string `json:",omitempty"` // Empty only in a single-bucket fixture.
+	Destination string              `json:",omitempty"` // Empty only in a single-bucket fixture.
+	Loose       *compactLooseSeal   `json:",omitempty"`
+	Resume      *compactLooseResume `json:",omitempty"`
+}
+
+type compactLooseResume struct {
+	Next, PageEnd int
 }
 
 type compactProofChild struct {
@@ -74,17 +81,23 @@ func (r *IntakeReclaimer) validCompactPlan(p intakeDeletePlan) bool {
 	if r.compact == nil || p.Compact == nil || p.Version != 3 || p.Scope != r.binding || p.Owner != r.owner ||
 		p.Epoch == (v2part.PartID{}) || p.OwnerRecord == (v2part.Digest{}) || p.Roots == (v2part.Digest{}) ||
 		p.Seal == (v2part.Digest{}) || p.Observed.IsZero() || p.Grace < intakeRetentionMinimumGrace ||
-		p.SealSlot != "" || p.SealManifest != "" || p.Expiry != nil || len(p.Keys) == 0 || len(p.Keys) > retentionPlanKeys ||
+		p.Expiry != nil || len(p.Keys) == 0 ||
 		p.Supersedes != "" && !validRetentionDigest(p.Supersedes) || !r.validCompactTransition(p.Before, p.After) {
 		return false
 	}
 	proof := p.Compact
-	if proof.Phase < compactJournalProofs || proof.Phase > compactBaseProofs ||
+	if proof.Phase < compactJournalProofs || proof.Phase > compactLooseSeals ||
 		proof.Position < 0 || proof.Position >= compactProofLimit || !validBlockUploadsPrefix(proof.Revision) ||
 		proof.PointerETag == "" || !validRetentionDigest(proof.Floor) ||
 		(proof.Position == 0) != (proof.Previous == "") || proof.Previous != "" && !validRetentionDigest(proof.Previous) ||
 		(r.compact.destination == nil) != (proof.Destination == "") ||
 		proof.Destination != "" && !validRetentionDigest(proof.Destination) {
+		return false
+	}
+	if proof.Phase == compactLooseSeals {
+		return r.validCompactLoosePlan(p)
+	}
+	if proof.Loose != nil || proof.Resume != nil || p.SealSlot != "" || p.SealManifest != "" || len(p.Keys) > retentionPlanKeys {
 		return false
 	}
 	prior := ""
@@ -135,7 +148,7 @@ func (r *IntakeReclaimer) readCompactCohort(ctx context.Context, id string) (com
 	var previous compactProofPhase
 	seen := make(map[string]bool, len(cohort.Children))
 	for _, child := range cohort.Children {
-		if child.Phase < compactJournalProofs || child.Phase > compactBaseProofs || child.Phase < previous ||
+		if child.Phase < compactJournalProofs || child.Phase > compactLooseSeals || child.Phase < previous ||
 			!validRetentionDigest(child.Plan) || seen[child.Plan] {
 			return cohort, "", errors.New("invalid compact proof order")
 		}
@@ -168,7 +181,7 @@ type compactPlanDraft struct {
 }
 
 func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase,
-	seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous []byte,
+	seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous []byte, archivePath func(uint64) string,
 ) error {
 	if !r.validCompactTransition(before, after) {
 		return ErrIntakeJournalConflict
@@ -181,6 +194,7 @@ func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeC
 		return err
 	}
 	var plan intakeDeletePlan
+	var catalog committedCatalog
 	if err := r.withRoots(ctx, func(_ context.Context, roots IntakeRetentionRoots) error {
 		proof := roots.compact
 		state := proof.receipt.state.Compact
@@ -188,6 +202,7 @@ func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeC
 			len(state.Committed) >= compactProofLimit || !r.compactClockAgrees(now, proof.receipt.now) {
 			return ErrS3CatalogCoverage
 		}
+		catalog = proof.catalog
 		plan = intakeDeletePlan{Version: 3, Scope: r.binding, Owner: r.owner, Epoch: r.lease.CheckpointEpoch(),
 			Before: before, After: after, Seal: seal, Roots: roots.Digest, Observed: now, OwnerRecord: ownerRecord,
 			Grace: max(state.Grace, intakeRetentionMinimumGrace+r.timeout),
@@ -200,25 +215,42 @@ func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeC
 	cohort := compactProofCohort{Version: 1, Scope: r.binding, Epoch: plan.Epoch, Before: before, After: after,
 		Seal: seal, Observed: now}
 	var children []compactPlanDraft
-	add := func(phase compactProofPhase, refs []intakeDeleteKey) error {
-		for batch := range slices.Chunk(refs, retentionPlanKeys) {
-			if len(children) == compactProofLimit {
-				return ErrIntakeStockCredit
-			}
-			slices.SortFunc(batch, func(a, b intakeDeleteKey) int { return strings.Compare(a.Key, b.Key) })
-			plan.Keys, plan.Compact.Phase, plan.Compact.Position = batch, phase, len(children)
-			key, raw, err := r.encodePlan(plan)
-			if err != nil {
-				return err
-			}
-			id := strings.TrimPrefix(key, r.planPrefix)
-			cohort.Children = append(cohort.Children, compactProofChild{Phase: phase, Plan: id})
-			children = append(children, compactPlanDraft{key: key, raw: raw})
-			plan.Compact.Previous = id
+	addChild := func(phase compactProofPhase, keys []intakeDeleteKey) error {
+		if len(children) == compactProofLimit {
+			return ErrIntakeStockCredit
 		}
+		plan.Keys, plan.Compact.Phase, plan.Compact.Position = keys, phase, len(children)
+		key, raw, err := r.encodePlan(plan)
+		if err != nil {
+			return err
+		}
+		id := strings.TrimPrefix(key, r.planPrefix)
+		cohort.Children = append(cohort.Children, compactProofChild{Phase: phase, Plan: id})
+		children = append(children, compactPlanDraft{key: key, raw: raw})
+		plan.Compact.Previous = id
 		return nil
 	}
-	if err := r.captureCompactProofs(ctx, before, after, groups, links, previous, add); err != nil {
+	if err := r.captureCompactProofs(ctx, before, after, groups, links, previous,
+		func(phase compactProofPhase, refs []intakeDeleteKey) error {
+			for batch := range slices.Chunk(refs, retentionPlanKeys) {
+				slices.SortFunc(batch, func(a, b intakeDeleteKey) int { return strings.Compare(a.Key, b.Key) })
+				if err := addChild(phase, batch); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+		return err
+	}
+	if err := r.captureCompactLoose(ctx, catalog, before.Base, after, archivePath, func(loose compactLooseSeal, refs []intakeDeleteKey) error {
+		plan.Compact.Loose = &loose
+		plan.SealSlot = r.compact.publisher.sealKey(r.owner, loose.Last)
+		plan.SealManifest = s3ObjectKey(plan.SealSlot, "manifest", loose.Manifest)
+		slices.SortFunc(refs, func(a, b intakeDeleteKey) int {
+			return compactLooseKeyOrder(plan.SealSlot, plan.SealManifest, a.Key, b.Key)
+		})
+		return addChild(compactLooseSeals, refs)
+	}); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(cohort)

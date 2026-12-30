@@ -119,7 +119,7 @@ func (p *S3BlockPublisher) restoreCompactCheckpointArchive(ctx context.Context, 
 
 // VerifyCompactRecoveryBase verifies the recovery-required byte graph with
 // a cache-empty client, including the still-loose interval F+1 through C.
-// Loose data are never candidates of compact proof reclamation.
+// The loose interval above the compact frontier is a recovery dependency.
 func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix string, owner v2part.PartID,
 	base IntakeCheckpointBase, checkpoint uint64, boundary v2part.Digest,
 ) error {
