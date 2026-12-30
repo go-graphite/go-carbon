@@ -12,11 +12,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/v2dict"
 	"github.com/go-graphite/go-carbon/internal/v2index"
 	"github.com/go-graphite/go-carbon/internal/v2read"
 	"github.com/go-graphite/go-carbon/persister"
 	"github.com/go-graphite/go-whisper"
 )
+
+func TestV2ScopePrefixFilterFinishesAfterPublication(t *testing.T) {
+	var catalog v2PublishedCatalog
+	if err := catalog.Publish(1, []string{"metric.live"}); err != nil {
+		t.Fatal(err)
+	}
+	catalog.setEarlyScopePrefixFilter(new(v2dict.ScopePrefixFilter))
+	if catalog.prefixFilter.Load() != nil {
+		t.Fatal("late scope prefix filter survived discovery publication")
+	}
+}
 
 // TestV2DictionaryDiscoveryMatchesParts: the startup projection listed from
 // the dictionary equals the part-derived one (the previous build's
