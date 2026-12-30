@@ -1,0 +1,161 @@
+package v2daemon
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync/atomic"
+	"time"
+
+	"github.com/go-graphite/go-carbon/internal/prompart"
+)
+
+type promWriterCache struct {
+	budget  uint64
+	through uint64
+	bytes   uint64
+	seals   []promCachedSeal
+}
+
+type promCachedSeal struct {
+	file   promRecoveryFile
+	first  uint64
+	bytes  uint64
+	access *atomic.Int64
+}
+
+func (c *promWriterCache) oldestSeal() int {
+	oldest := 0
+	for i := 1; i < len(c.seals); i++ {
+		if c.seals[i].access.Load() < c.seals[oldest].access.Load() {
+			oldest = i
+		}
+	}
+	return oldest
+}
+
+func promWriterSealBytes(dir string) (uint64, error) {
+	var size uint64
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		// The root holds the manifest and markers needed for recovery.
+		if entry.IsDir() || filepath.Dir(path) == dir {
+			return nil
+		}
+		info, err := entry.Info()
+		if err == nil {
+			size += (uint64(info.Size()) + 4095) &^ 4095
+		}
+		return err
+	})
+	return size, err
+}
+
+// Only the checkpoint's verified frontier can move bytes out of the outbox.
+// The publication worker owns the cache, including on its final close pass.
+func (p *PrometheusStore) trimWriterCache(ctx context.Context) error {
+	cache := p.writerCache
+	outbox := p.blockPublication
+	target := outbox.checkpoint.Load()
+	if cache.through < target {
+		files, err := promCommittedFiles(p.parts, "seal", true)
+		if err != nil {
+			return err
+		}
+		// Checkpoint directories share the seal sequences. Leave the journal
+		// retirement record and any full checkpoint in the checkpoint root.
+		for _, file := range files {
+			if file.sequence < cache.through {
+				continue
+			}
+			if file.sequence >= target {
+				break
+			}
+			if err := os.RemoveAll(p.checkpointDir(file.sequence)); err != nil {
+				return err
+			}
+		}
+		if err := syncPrometheusDir(p.checkpoints); err != nil {
+			return err
+		}
+
+		for _, file := range files {
+			if file.sequence <= cache.through {
+				continue
+			}
+			if file.sequence > target {
+				break
+			}
+			bytes, err := promWriterSealBytes(file.path)
+			if err != nil {
+				return err
+			}
+			if bytes != 0 {
+				access := new(atomic.Int64)
+				access.Store(time.Now().UnixNano())
+				p.reader.TrackCachedIntakeSeal(file.sequence, access)
+				cache.seals = append(cache.seals, promCachedSeal{file, cache.through + 1, bytes, access})
+				cache.bytes += bytes
+			}
+			cache.through = file.sequence
+		}
+	}
+	for cache.bytes > cache.budget {
+		i := cache.oldestSeal()
+		seal := cache.seals[i]
+		if err := outbox.publisher.EvictCachedIntakeSeal(ctx, p.reader, seal.file.path,
+			p.checkpointDir(seal.file.sequence), p.id, seal.first, seal.file.sequence, p.indexed); err != nil {
+			return err
+		}
+		cache.seals = slices.Delete(cache.seals, i, i+1)
+		cache.bytes -= seal.bytes
+	}
+	return nil
+}
+
+type promRemoteCheckpoint struct {
+	ref       prompart.IntakeRetiredLink
+	increment prompart.IntakeCheckpointIncrement
+}
+
+// A cold start discovers the small references from the authenticated chain.
+// Recovery consumes the actual checkpoint payloads in sequence.
+func (p *PrometheusStore) readWriterCheckpoint(ctx context.Context, last uint64) ([]byte, bool, error) {
+	raw, compressed, err := readPromCheckpoint(filepath.Join(p.checkpointDir(last), promCheckpointName))
+	if !errors.Is(err, os.ErrNotExist) || p.journalLease == nil || last > p.checkpointRemote {
+		return raw, compressed, err
+	}
+	if p.remoteCheckpoints == nil {
+		p.remoteCheckpoints = make(map[uint64]promRemoteCheckpoint)
+		frontier := p.journalLease.CheckpointFrontier()
+		if err := p.walkIntakeCheckpoints(ctx, frontier, p.rememberRemoteCheckpoint); err != nil {
+			p.remoteCheckpoints = nil
+			return nil, false, err
+		}
+	}
+	ref, ok := p.remoteCheckpoints[last]
+	if !ok {
+		return nil, false, err
+	}
+	pub := p.blockPublication.publisher
+	if ref.increment.Through == 0 {
+		raw, err = pub.ReadIntakeCheckpoint(ctx, p.checkpointPrefix, p.id, last, ref.ref.Digest, promCheckpointLimit)
+	} else {
+		var body []byte
+		body, err = pub.ReadIntakeCheckpointIncrement(ctx, p.checkpointPrefix, p.id, ref.increment, promCheckpointLimit)
+		if err == nil {
+			_, raw, err = p.recoveryCheckpointCodec.Decode(p.checkpointScope, ref.increment, body, promCheckpointLimit)
+		}
+	}
+	return raw, false, err
+}
+
+func (p *PrometheusStore) rememberRemoteCheckpoint(ref prompart.IntakeRetiredLink, increment prompart.IntakeCheckpointIncrement, _ []byte) error {
+	p.remoteCheckpoints[ref.Through] = promRemoteCheckpoint{ref, increment}
+	return nil
+}

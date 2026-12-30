@@ -104,11 +104,16 @@ func (p *PrometheusStore) openRecoverySeal(ctx context.Context, file promRecover
 	if file.sequence <= p.archive.through {
 		return prompart.OpenRetiredFloatSeal(file.path, p.id, first, file.sequence)
 	}
+	if p.blockPublication != nil && file.sequence <= p.checkpointRemote {
+		if seal, remote, err := p.blockPublication.publisher.OpenCachedIntakeSeal(ctx, file.path, p.id, first, file.sequence, p.indexed); remote || err != nil {
+			return seal, err
+		}
+	}
 	var seal prompart.FloatSeal
 	var err error
 	if checkpoint {
 		open := prompart.OpenCheckpointFloatSeal
-		if p.compactLocalCheckpoints() {
+		if p.compactLocalCheckpoints() || p.writerCache != nil {
 			open = prompart.OpenCompactCheckpointFloatSeal
 		}
 		seal, err = open(ctx, file.path, p.checkpointDir(file.sequence), p.id, first, file.sequence, p.indexed)

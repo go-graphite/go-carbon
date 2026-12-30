@@ -84,6 +84,10 @@ func readFloatLate(ctx context.Context, root *os.Root, rows uint64, ref blob) (m
 	if err = errors.Join(err, f.Close()); err != nil {
 		return nil, err
 	}
+	return parseFloatLate(ctx, rows, ref, raw)
+}
+
+func parseFloatLate(ctx context.Context, rows uint64, ref blob, raw []byte) (map[int]prom.LateSamples, error) {
 	if len(raw) <= len(floatLateMagic) || uint64(len(raw)) != ref.Bytes || sha256.Sum256(raw) != ref.SHA256 {
 		return nil, errFloatLate
 	}

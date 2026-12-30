@@ -304,6 +304,10 @@ func (s *s3ReadSource) openPart(ctx context.Context, shard string, publication v
 }
 
 func (s *s3ReadSource) openIndex(ctx context.Context, shard string, publication v2part.Digest, d partDescriptor) (sealedPart, error) {
+	return s.openIndexWithPolicy(ctx, shard, publication, d, true)
+}
+
+func (s *s3ReadSource) openIndexWithPolicy(ctx context.Context, shard string, publication v2part.Digest, d partDescriptor, indexed bool) (sealedPart, error) {
 	ref := d.Files[1]
 	key := s3ObjectKey(shard, "index", ref.SHA256)
 	var part sealedPart
@@ -315,7 +319,7 @@ func (s *s3ReadSource) openIndex(ctx context.Context, shard string, publication 
 			}
 			defer index.close()
 			p := &partReader{desc: d, index: index, offset: uint64(len(d.dataMagic())), rawBytes: d.DataRawBytes}
-			part, err = decodeSealedRows(ctx, p, nil, true)
+			part, err = decodeSealedRows(ctx, p, nil, indexed)
 			return nil, err
 		})
 	if err != nil {

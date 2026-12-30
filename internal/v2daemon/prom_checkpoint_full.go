@@ -534,7 +534,7 @@ func (p *PrometheusStore) publishFullCheckpoint(ctx context.Context, catalogThro
 	base := prompart.IntakeCheckpointBase{Through: frontier.Checkpoint, Link: frontier.Digest, Digest: sha256.Sum256(raw), Catalog: anchor, FirstLoose: frontier.Base.FirstLoose}
 	if retirement != nil {
 		var links []prompart.IntakeRetiredLink
-		if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, _ []byte) error {
+		if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, _ prompart.IntakeCheckpointIncrement, _ []byte) error {
 			links = append(links, ref)
 			return nil
 		}); err != nil {

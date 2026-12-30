@@ -32,6 +32,7 @@ type promWriteConfig struct {
 	IntakeCheckpointWriteVersion *int                       `toml:"intake-checkpoint-write-version,omitempty"`
 	RetireJournal                bool                       `toml:"checkpoint-retire-journal,omitempty"`
 	ArchiveInterval              *Duration                  `toml:"archive-interval,omitempty"`
+	WriterSealCacheBytes         int64                      `toml:"writer-seal-cache-bytes,omitempty"`
 	ArchiveMinAge                *Duration                  `toml:"archive-min-age,omitempty"`
 }
 
@@ -139,6 +140,9 @@ func validateV2PromWritable(cfg *Config) error {
 			return err
 		}
 	}
+	if p.WriterSealCacheBytes < 0 || p.WriterSealCacheBytes > 0 && (p.IntakeCheckpointPrefix == "" || p.ArchiveInterval != nil || p.RemoteRetention.mode().Enabled()) {
+		return errors.New("v2.prometheus.writer-seal-cache-bytes requires S3 intake checkpoints without local archiving or remote retention")
+	}
 	if p.ArchiveInterval != nil && p.ArchiveInterval.Value() <= 0 ||
 		p.ArchiveMinAge != nil && (p.ArchiveInterval == nil || p.ArchiveMinAge.Value() < 0) {
 		return errors.New("invalid writable Prometheus archive setting")
@@ -201,6 +205,7 @@ func (app *App) startV2PromWritable() error {
 	}
 	cfg.MaxExemplars = options.MaxExemplars
 	cfg.RetireJournal = options.RetireJournal
+	cfg.WriterSealCacheBytes = options.WriterSealCacheBytes
 	cfg.RemoteRetention = options.RemoteRetention.mode()
 	cfg.RemoteRetentionWindow = options.RemoteRetention.window()
 	cfg.RulerGenerations = options.RulerGenerations != nil
