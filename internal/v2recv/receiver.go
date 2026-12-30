@@ -43,10 +43,6 @@ type ByteOwner interface {
 type Config struct {
 	OnStopped func() // called once after Wait drains handlers and owners
 
-	PlacementKeys                           map[string][]byte
-	Placement                               PlacedSink
-	PlacementKey                            []byte
-	PlacementProducer                       string
 	BatchSize, MaxConnections, MaxLineBytes int
 	// BufferBytes bounds what one connection holds before handing it to the
 	// owners: name text plus rowBytes per point, summed over all owners.
@@ -164,7 +160,7 @@ type Server struct {
 }
 
 func Start(l net.Listener, owners []Owner, cfg Config) (*Server, error) {
-	if l == nil || (len(owners) == 0 && cfg.Placement == nil) {
+	if l == nil || len(owners) == 0 {
 		return nil, errors.New("receiver requires owners")
 	}
 	if cfg.BatchSize == 0 {
@@ -189,29 +185,6 @@ func Start(l net.Listener, owners []Owner, cfg Config) (*Server, error) {
 	// 32768-point limit.
 	if cfg.BatchSize < 1 || cfg.BatchSize > 16384 || cfg.MaxConnections < 1 || cfg.MaxLineBytes < 1 || cfg.BufferBytes < 1 || cfg.SyncInterval < 0 {
 		return nil, errors.New("invalid receiver bounds")
-	}
-	if cfg.Placement != nil {
-		if len(owners) != 0 {
-			return nil, errors.New("placed endpoint requires exclusive placed sink")
-		}
-		keys := make(map[string][]byte)
-		for producer, key := range cfg.PlacementKeys {
-			if producer == "" || len(key) < 32 || len(key) > 4096 {
-				return nil, errors.New("invalid placement producer key")
-			}
-			keys[producer] = append([]byte(nil), key...)
-		}
-		if len(cfg.PlacementKey) != 0 || cfg.PlacementProducer != "" {
-			if len(keys) != 0 || len(cfg.PlacementKey) < 32 || len(cfg.PlacementKey) > 4096 || cfg.PlacementProducer == "" {
-				return nil, errors.New("placed endpoint requires producer and exclusive credential configuration")
-			}
-			keys[cfg.PlacementProducer] = append([]byte(nil), cfg.PlacementKey...)
-		}
-		if len(keys) == 0 {
-			return nil, errors.New("placed endpoint requires producer keys")
-		}
-		cfg.PlacementKeys = keys
-		cfg.PlacementKey = nil
 	}
 	d, err := codec.NewDecoder(cfg.Stream)
 	if err != nil {
@@ -498,9 +471,6 @@ func (c *connBuffers) flushAll() error {
 // OwnerFor returns the stable producer used by unplaced TCP intake.
 func OwnerFor(name string, n int) int { return int(namefp.Route(name) % uint64(n)) }
 func (s *Server) read(c net.Conn) error {
-	if s.cfg.Placement != nil {
-		return s.readPlaced(c)
-	}
 	// One byte budget per connection, shared by its per-owner batches: a busy
 	// stream rarely ends a read on a line boundary, so without it every owner
 	// batch of every connection would fill to BatchSize names. A full owner
