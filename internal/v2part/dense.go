@@ -123,7 +123,12 @@ func EnvelopeKey(k Key) Key {
 // an event-time ring wrap. No arithmetic on float values is used unless exact
 // integer reconstruction has been checked bit for bit.
 func EncodeSlots(records []sealrollup.Record) ([]byte, error) {
-	return appendSlots(nil, records, nil)
+	return AppendSlots(nil, records)
+}
+
+// AppendSlots appends an exact-order dense run to dst.
+func AppendSlots(dst []byte, records []sealrollup.Record) ([]byte, error) {
+	return appendSlots(dst, records, nil)
 }
 
 func zigzag(v int64) uint64 { return uint64(v<<1) ^ uint64(v>>63) }

@@ -12,11 +12,6 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-const (
-	youngCorrection = 1 << 2 // the low two bits hold sealrollup.Kind
-	youngHasUpto    = 1 << 3
-)
-
 var errYoungPacked = errors.New("invalid packed young part")
 
 // packedYoungPart owns immutable packed records once published.
@@ -145,7 +140,10 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 					}
 					order = runOrder
 				}
-				slab = appendYoungPackedRecord(slab, row.record, order, md.Frontier.Order, partTime, config.Archives[0])
+				slab, err = appendYoungPackedRecord(slab, *row.record, order, md.Frontier.Order, partTime, config.Archives[0])
+				if err != nil {
+					return nil, err
+				}
 			}
 			start = i + 1
 		}
@@ -164,32 +162,27 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 	return &packedYoungPart{descriptor: d, slab: slab, group: group, policy: policy, checkpoints: checkpoints, hasExpiry: hasExpiry}, nil
 }
 
-func appendYoungPackedRecord(out []byte, r *sealrollup.Record, order, frontierOrder uint64, partTime int64, raw sealrollup.Archive) []byte {
-	delta := r.Sample.Time - partTime
-	// SSTs omit Sample.Sequence and assign the source seal sequence on read.
-	// An ordinary raw record carries the metric's frontier order and occupies
-	// the policy slot derived from its time. Escape any other record verbatim.
-	tag := (uint64(delta<<1) ^ uint64(delta>>63)) << 1
+// A raw record matching the metric frontier and policy slot needs only
+// event time and value bits. All other records use the native dense codec.
+func appendYoungPackedRecord(out []byte, r sealrollup.Record, order, frontierOrder uint64, partTime int64, raw sealrollup.Archive) ([]byte, error) {
 	if r.Archive == 0 && r.Kind == sealrollup.KindRaw && !r.Correction && r.Upto == 0 &&
 		order == frontierOrder && youngPackedSlot(r.Sample.Time, raw) == r.Slot {
-		out = binary.AppendUvarint(out, tag)
-	} else {
-		out = binary.AppendUvarint(out, tag|1)
-		flags := uint64(r.Archive)<<4 | uint64(r.Kind)
-		if r.Correction {
-			flags |= youngCorrection
-		}
-		if r.Upto != 0 {
-			flags |= youngHasUpto
-		}
-		out = binary.AppendUvarint(out, flags)
-		out = binary.AppendUvarint(out, uint64(r.Slot))
-		out = binary.AppendVarint(out, int64(order-frontierOrder))
-		if r.Upto != 0 {
-			out = binary.AppendUvarint(out, r.Upto)
-		}
+		delta := r.Sample.Time - partTime
+		out = binary.AppendUvarint(out, (uint64(delta<<1)^uint64(delta>>63))<<1)
+		return binary.LittleEndian.AppendUint64(out, r.Sample.Bits), nil
 	}
-	return binary.LittleEndian.AppendUint64(out, r.Sample.Bits)
+	out = binary.AppendUvarint(out, uint64(r.Archive)<<1|1)
+	out = binary.AppendUvarint(out, uint64(r.Slot))
+	size := len(out)
+	out = append(out, 0)
+	r.Order = order
+	out, err := v2part.AppendSlots(out, []sealrollup.Record{r})
+	if err != nil {
+		return out, err
+	}
+	// A singleton dense run is under 64 bytes.
+	out[size] = byte(len(out) - size - 1)
+	return out, nil
 }
 
 func youngPackedSlot(time int64, a sealrollup.Archive) int64 { return time / a.Step % a.Count }
@@ -204,6 +197,7 @@ type youngPackedDecoder struct {
 	config   *sealrollup.Config
 	md       RollupMetadata
 	rows     []sealrollup.Record
+	one      [1]sealrollup.Record
 	orders   v2part.OrderEncoding
 	bad      bool
 }
@@ -224,8 +218,6 @@ func (d *youngPackedDecoder) uvarint() uint64 {
 	d.rest = d.rest[n:]
 	return v
 }
-
-func (d *youngPackedDecoder) varint() int64 { return unzigzagRollup(d.uvarint()) }
 
 func (d *youngPackedDecoder) take(n uint64) []byte {
 	if n > uint64(len(d.rest)) {
@@ -283,25 +275,25 @@ func (d *youngPackedDecoder) readMetric() (bool, error) {
 	d.rows = d.rows[:0]
 	for range n {
 		stamp := d.uvarint()
-		time := d.partTime + unzigzagRollup(stamp>>1)
 		var r sealrollup.Record
-		r.Sample.Time = time
-		r.Order = d.md.Frontier.Order
 		if stamp&1 == 0 {
-			r.Slot = youngPackedSlot(time, raw)
-		} else {
-			flags := d.uvarint()
-			r.Archive = int(flags >> 4)
-			r.Kind = sealrollup.Kind(flags & 3)
-			r.Correction = flags&youngCorrection != 0
-			r.Slot = int64(d.uvarint())
-			r.Order += uint64(d.varint())
-			if flags&youngHasUpto != 0 {
-				r.Upto = d.uvarint()
+			r.Sample.Time = d.partTime + unzigzagRollup(stamp>>1)
+			r.Order = d.md.Frontier.Order
+			r.Slot = youngPackedSlot(r.Sample.Time, raw)
+			if bits := d.take(8); bits != nil {
+				r.Sample.Bits = binary.LittleEndian.Uint64(bits)
 			}
-		}
-		if bits := d.take(8); bits != nil {
-			r.Sample.Bits = binary.LittleEndian.Uint64(bits)
+		} else {
+			slot, size := int64(d.uvarint()), d.take(1)
+			if d.bad {
+				return false, errYoungPacked
+			}
+			rows, err := v2part.DecodeRecordsInto(d.one[:], uint32(stamp>>1), slot, d.take(uint64(size[0])))
+			if err != nil || len(rows) != 1 {
+				return false, errYoungPacked
+			}
+			r = rows[0]
+			r.Sample.Sequence = 0 // The containing seal supplies the sequence.
 		}
 		if d.bad {
 			return false, errYoungPacked
