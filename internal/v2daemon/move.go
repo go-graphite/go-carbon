@@ -47,7 +47,8 @@ func (p *Producer) AdoptMove(ctx context.Context, prepared *v2core.PreparedMove,
 }
 
 func (p *Producer) prepareMoveIDs(prepared *v2core.PreparedMove) (map[string]uint64, error) {
-	if !p.dictStore() {
+	dictStore := p.dictStore()
+	if !dictStore {
 		if err := p.openCatalog(); err != nil {
 			return nil, err
 		}
@@ -61,30 +62,28 @@ func (p *Producer) prepareMoveIDs(prepared *v2core.PreparedMove) (map[string]uin
 	}
 	slices.Sort(names)
 	ids := map[string]uint64{}
-	if p.dictStore() {
-		for _, name := range names {
+	for _, name := range names {
+		if dictStore {
 			h, err := p.engine.AdmitIdentity(name, policies[name])
 			if err != nil {
 				return nil, err
 			}
 			ids[name] = h.ID()
+			continue
 		}
-		if err := p.engine.Dictionary().Sync(); err != nil {
-			return nil, p.fail(err)
-		}
-		if err := p.Flush(); err != nil {
-			return nil, err
-		}
-		return ids, nil
-	}
-	for _, name := range names {
 		id, err := p.catalog.Intern(name, policies[name])
 		if err != nil {
 			return nil, err
 		}
 		ids[name] = p.applications[id].ID()
 	}
-	if err := p.catalog.Sync(); err != nil {
+	var err error
+	if dictStore {
+		err = p.engine.Dictionary().Sync()
+	} else {
+		err = p.catalog.Sync()
+	}
+	if err != nil {
 		return nil, p.fail(err)
 	}
 	if err := p.Flush(); err != nil {
