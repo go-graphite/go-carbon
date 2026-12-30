@@ -797,7 +797,6 @@ type denseWorkspace struct {
 	rawPending bool
 	fold       bool
 	last       []byte
-	slotKey    []byte // AppendVersions' per-record key
 	// Planned input: the previous tuple, its planner rank and the scope's
 	// group key prefix.
 	prev     Key
@@ -911,7 +910,7 @@ func (w *DenseWriter) SetRecordEncoded(key []byte, record sealrollup.Record) err
 		err = errors.New("dense scalar record does not match valid archive key")
 	}
 	if err == nil {
-		err = w.appendRecord(key, k, record)
+		err = w.appendRecord(key, k, record, false)
 	}
 	w.err = err
 	return err
@@ -974,91 +973,44 @@ func (w *DenseWriter) SetSlotsEncoded(key, value []byte) error {
 // splits one slot's versions. Every record is validated as SetRecordEncoded
 // validates it; caller buffers are not retained.
 func (w *DenseWriter) AppendVersions(key []byte, records []sealrollup.Record) error {
-	if w.closed {
-		return io.ErrClosedPipe
-	}
-	if w.err != nil {
-		return w.err
-	}
-	k, err := w.decodeInput(key)
-	if err == nil && (len(records) == 0 || k.Archive == MetadataArchive || k.Ordinal != 0 || records[0].Archive < 0 || uint64(records[0].Archive) != uint64(k.Archive) || records[0].Slot != k.BlockStart) {
-		err = errors.New("dense versions do not match valid archive key")
-	}
-	w.slotKey = append(w.slotKey[:0], key...)
-	for i := 0; err == nil && i < len(records); i++ {
-		r := records[i]
-		if r.Archive != records[0].Archive || !validSlotRecord(r) || i > 0 && r.Slot < records[i-1].Slot {
-			err = errors.New("invalid dense version record")
-			break
-		}
-		k.BlockStart = r.Slot
-		if !setKeySlot(w.slotKey, r.Slot) {
-			err = errors.New("dense version slot does not fit its key")
-			break
-		}
-		err = w.appendRecord(w.slotKey, k, r)
-	}
-	if err == nil && !setKeySlot(w.last, records[len(records)-1].Slot) {
-		// Future inputs must start after this run's last physical slot.
-		err = errors.New("dense run slot does not fit its key")
-	}
-	w.err = err
-	return err
+	return w.appendRun(key, nil, records, false)
 }
 
-// AppendSlots appends a decoded non-overlapping dense run (records, encoded as
-// value) after the pending output. A run that cannot grow, MaxDenseSlots long
-// with no pending run of its metric and archive, keeps its exact encoding as in
-// SetSlotsEncoded. Any shorter run joins the pending run, which re-encodes in
-// runs of up to MaxDenseSlots, so merges repack short runs instead of freezing
-// them. key is the first record's key. Every record is validated as
-// SetRecordEncoded validates it; caller buffers are not retained.
+// AppendSlots appends a non-overlapping run of distinct slots. A full run
+// keeps its encoding when it cannot join the pending metric and archive.
 func (w *DenseWriter) AppendSlots(key, value []byte, records []sealrollup.Record) error {
+	return w.appendRun(key, value, records, true)
+}
+
+func (w *DenseWriter) appendRun(key, value []byte, records []sealrollup.Record, distinct bool) error {
 	if w.closed {
 		return io.ErrClosedPipe
 	}
 	if w.err != nil {
 		return w.err
 	}
-	t := keyTail(w.writer.generation != 0)
-	if len(records) == MaxDenseSlots && (len(w.records) == 0 || len(w.records) == MaxDenseSlots || w.records[0].Archive != records[0].Archive || !bytes.Equal(w.first[:len(w.first)-t], key[:max(len(key)-t, 0)])) {
-		return w.SetSlotsEncoded(key, value)
+	if distinct && len(records) == MaxDenseSlots {
+		t := keyTail(w.writer.generation != 0)
+		if len(w.records) == 0 || len(w.records) == MaxDenseSlots || w.records[0].Archive != records[0].Archive || !bytes.Equal(w.first[:len(w.first)-t], key[:max(len(key)-t, 0)]) {
+			return w.SetSlotsEncoded(key, value)
+		}
 	}
 	k, err := w.decodeInput(key)
 	if err == nil && (len(records) == 0 || k.Archive == MetadataArchive || k.Ordinal != 0 || records[0].Archive < 0 || uint64(records[0].Archive) != uint64(k.Archive) || records[0].Slot != k.BlockStart) {
 		err = errors.New("dense run does not match valid archive key")
 	}
-	if err == nil && w.rawPending {
-		// A held copy is complete: write it before this run joins w.records.
-		err = w.flush()
-	}
 	for i := 0; err == nil && i < len(records); i++ {
 		r := records[i]
-		if r.Archive != records[0].Archive || !validSlotRecord(r) || (i > 0 && r.Slot <= records[i-1].Slot) {
+		if r.Archive != records[0].Archive || !validSlotRecord(r) || i > 0 && (r.Slot < records[i-1].Slot || distinct && r.Slot == records[i-1].Slot) {
 			err = errors.New("invalid dense run record")
 			break
 		}
-		if len(w.records) > 0 && (!SameMetric(k, w.key) || k.Archive != w.key.Archive || len(w.records) == MaxDenseSlots) {
-			if err = w.flush(); err != nil {
-				break
-			}
-		}
-		if len(w.records) == 0 {
-			k.BlockStart = r.Slot
-			w.key = k
-			w.first = append(w.first[:0], key...)
-			if !setKeySlot(w.first, r.Slot) {
-				err = errors.New("dense run slot does not fit its key")
-				break
-			}
-		}
-		w.records = append(w.records, r)
+		k.BlockStart = r.Slot
+		err = w.appendRecord(key, k, r, distinct)
 	}
-	if err == nil {
+	if err == nil && !setKeySlot(w.last, records[len(records)-1].Slot) {
 		// Future inputs must start after this run's last physical slot.
-		if !setKeySlot(w.last, records[len(records)-1].Slot) {
-			err = errors.New("dense run slot does not fit its key")
-		}
+		err = errors.New("dense run slot does not fit its key")
 	}
 	w.err = err
 	return err
@@ -1093,12 +1045,12 @@ func (w *DenseWriter) set(key, value []byte) error {
 	if e != nil {
 		return e
 	}
-	return w.appendRecord(key, k, r)
+	return w.appendRecord(key, k, r, false)
 }
 
 // appendRecord starts a run at key, or at k's formatted key when key is nil.
-func (w *DenseWriter) appendRecord(key []byte, k Key, r sealrollup.Record) error {
-	if w.legacyKinds {
+func (w *DenseWriter) appendRecord(key []byte, k Key, r sealrollup.Record, distinct bool) error {
+	if w.legacyKinds && !distinct {
 		if r.Kind != sealrollup.KindRaw && (r.Kind != sealrollup.KindMat || r.Upto != 0) {
 			return nil
 		}
@@ -1136,6 +1088,9 @@ func (w *DenseWriter) appendRecord(key []byte, k Key, r sealrollup.Record) error
 			w.first = w.appendKey(w.first[:0], k)
 		} else {
 			w.first = append(w.first[:0], key...)
+			if !setKeySlot(w.first, k.BlockStart) {
+				return errors.New("dense run slot does not fit its key")
+			}
 		}
 	}
 	w.records = append(append(w.records, carry...), r)
@@ -1177,7 +1132,7 @@ func (w *DenseWriter) setPlannedRecord(vshard uint16, order uint32, metric ID, r
 		err = errors.New("dense scalar record does not match valid archive key")
 	}
 	if err == nil {
-		err = w.appendRecord(nil, k, *r)
+		err = w.appendRecord(nil, k, *r, false)
 	}
 	w.err = err
 	return err
