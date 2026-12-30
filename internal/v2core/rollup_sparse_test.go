@@ -16,11 +16,11 @@ func TestWindowRecordsSparseAllocation(t *testing.T) {
 	meta.Frontier.Order, meta.Frontier.MaxTime = 1, 1800000000
 	v := sealrollup.Version{Archive: 1, Time: 1799999990, Bits: math.Float64bits(42), Order: 16}
 	//nolint:unparam // windowRecords requires a loader that can return an error.
-	load := func(l int, first, last int64, _ uint64) ([]sealrollup.Version, error) {
+	load := func(dst []sealrollup.Version, l int, first, last int64, _ uint64) ([]sealrollup.Version, error) {
 		if l == v.Archive && (v.Time/10)%c.Archives[1].Count >= first && (v.Time/10)%c.Archives[1].Count < last {
-			return []sealrollup.Version{v}, nil
+			dst = append(dst, v)
 		}
-		return nil, nil
+		return dst, nil
 	}
 	allocs := testing.AllocsPerRun(1, func() {
 		var got []sealrollup.Record
@@ -56,8 +56,7 @@ func TestWindowRecordsSparseSlotDifferential(t *testing.T) {
 		for a := 1; a < len(c.Archives); a++ {
 			ar := c.Archives[a]
 			//nolint:unparam // windowRecords requires a loader that can return an error.
-			load := func(l int, first, last int64, _ uint64) ([]sealrollup.Version, error) {
-				var out []sealrollup.Version
+			load := func(out []sealrollup.Version, l int, first, last int64, _ uint64) ([]sealrollup.Version, error) {
 				for _, v := range versions {
 					slot := (v.Time / c.Archives[l].Step) % c.Archives[l].Count
 					if v.Archive == l && slot >= first && slot < last {
@@ -86,7 +85,7 @@ func TestWindowRecordsSparseSlotDifferential(t *testing.T) {
 						}
 						slots = append(slots, p)
 						if err := sealrollup.WindowRanges(c, a, w, func(l int, lo, hi int64) error {
-							rs, err := load(l, lo, hi, 0)
+							rs, err := load(nil, l, lo, hi, 0)
 							for _, r := range rs {
 								if !seen[r] {
 									seen[r] = true

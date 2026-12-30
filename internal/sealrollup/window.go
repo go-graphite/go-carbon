@@ -541,13 +541,12 @@ func (f *Versions) slotAt(l int, s int64, o uint64) slotValue {
 func OpenSlot(c Config, a int, w int64, load func(l int, first, last int64, from uint64) ([]Record, error)) (Sample, bool, error) {
 	var out Sample
 	var found bool
-	err := ScanWindows(c, a, [][2]int64{{w, w + c.Archives[a].Step}}, func(l int, first, last int64, from uint64) ([]Version, error) {
+	err := ScanWindows(c, a, [][2]int64{{w, w + c.Archives[a].Step}}, func(dst []Version, l int, first, last int64, from uint64) ([]Version, error) {
 		rs, err := load(l, first, last, from)
-		out := make([]Version, len(rs))
-		for i, r := range rs {
-			out[i] = r.Version()
+		for _, r := range rs {
+			dst = append(dst, r.Version())
 		}
-		return out, err
+		return dst, err
 	}, func(p Sample) { out, found = p, true })
 	return out, found, err
 }
@@ -555,7 +554,7 @@ func OpenSlot(c Config, a int, w int64, load func(l int, first, last int64, from
 // ScanWindows resolves aligned time ranges [start, end) of coarse level a
 // (at most one window per physical slot), visiting only occupied slots in
 // physical slot order. Empty windows require no allocation or evaluation.
-// load(l, first, last, from) returns every stored record version of level l
+// load(dst, l, first, last, from) appends every stored record version of level l
 // in physical slots [first, last) from the parts that may hold a batch order
 // >= from (from 0: every part). The read loads the windows' own slots first
 // and descends only into windows that are not settled, level by level. A
@@ -567,7 +566,7 @@ func OpenSlot(c Config, a int, w int64, load func(l int, first, last int64, from
 // contiguous run of slots), and once more for the settle check. Every window
 // is computed by Versions, the function the seal and merges use, so the read
 // equals Versions over every version under the window (WindowRanges).
-func ScanWindows(c Config, a int, ranges [][2]int64, load func(l int, first, last int64, from uint64) ([]Version, error), visit func(p Sample), timeFirst ...bool) error {
+func ScanWindows(c Config, a int, ranges [][2]int64, load func(dst []Version, l int, first, last int64, from uint64) ([]Version, error), visit func(p Sample), timeFirst ...bool) error {
 	// The descent tracks time spans still open, not windows: a long range
 	// has few spans but a huge number of finer windows.
 	type span struct{ lo, hi int64 }
@@ -575,8 +574,8 @@ func ScanWindows(c Config, a int, ranges [][2]int64, load func(l int, first, las
 		i, _ := slices.BinarySearchFunc(spans, t, func(s span, t int64) int { return cmp.Compare(s.hi, t+1) })
 		return i < len(spans) && spans[i].lo <= t
 	}
-	// read loads level l under spans, one load per contiguous slot run.
-	read := func(l int, spans []span, from uint64, each func(Version)) error {
+	// Visit the union of physical slots for a level, one contiguous run at a time.
+	visitRuns := func(l int, spans []span, visit func(first, last int64) error) error {
 		al := c.Archives[l]
 		var runs [][2]int64
 		for _, s := range spans {
@@ -597,12 +596,8 @@ func ScanWindows(c Config, a int, ranges [][2]int64, load func(l int, first, las
 			for i++; i < len(runs) && runs[i][0] <= last; i++ {
 				last = max(last, runs[i][1])
 			}
-			rs, err := load(l, first, last, from)
-			if err != nil {
+			if err := visit(first, last); err != nil {
 				return err
-			}
-			for _, r := range rs {
-				each(r)
 			}
 		}
 		return nil
@@ -615,15 +610,25 @@ func ScanWindows(c Config, a int, ranges [][2]int64, load func(l int, first, las
 	}
 	slices.SortFunc(open, func(x, y span) int { return cmp.Compare(x.lo, y.lo) })
 	requested := open
-	var recs []Version
+	var recs, scratch []Version
 	for l := a; l >= 0 && len(open) > 0; l-- {
 		al := c.Archives[l]
 		upto := map[int64]uint64{}
-		if err := read(l, open, 0, func(r Version) {
-			if r.Mat && r.Upto > 0 && l > 0 && inside(open, r.Time) {
-				upto[r.Time] = max(upto[r.Time], r.Upto)
+		if err := visitRuns(l, open, func(first, last int64) error {
+			before := len(recs)
+			loaded, err := load(recs, l, first, last, 0)
+			if err != nil {
+				return err
 			}
-			recs = append(recs, r)
+			recs = loaded
+			if l > 0 {
+				for _, r := range recs[before:] {
+					if r.Mat && r.Upto > 0 && inside(open, r.Time) {
+						upto[r.Time] = max(upto[r.Time], r.Upto)
+					}
+				}
+			}
+			return nil
 		}); err != nil {
 			return err
 		}
@@ -639,11 +644,19 @@ func ScanWindows(c Config, a int, ranges [][2]int64, load func(l int, first, las
 			cand = append(cand, span{t, t + al.Step})
 		}
 		for j := l - 1; j >= 0 && len(upto) > 0; j-- {
-			if err := read(j, cand, from>>4, func(r Version) {
-				t := align(r.Time, al.Step)
-				if u, ok := upto[t]; ok && r.Order > u {
-					delete(upto, t)
+			if err := visitRuns(j, cand, func(first, last int64) error {
+				loaded, err := load(scratch[:0], j, first, last, from>>4)
+				if err != nil {
+					return err
 				}
+				scratch = loaded
+				for _, r := range scratch {
+					t := align(r.Time, al.Step)
+					if u, ok := upto[t]; ok && r.Order > u {
+						delete(upto, t)
+					}
+				}
+				return nil
 			}); err != nil {
 				return err
 			}

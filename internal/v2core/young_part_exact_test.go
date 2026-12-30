@@ -438,8 +438,7 @@ func scanYoungArchive(parts []youngPart, h *PolicyIdentity, archive int, end int
 		}
 		return nil
 	}
-	return windowRecords(h.schema(), latest, archive, 0, end, stored, func(l int, lo, hi int64, from uint64) ([]sealrollup.Version, error) {
-		var versions []sealrollup.Version
+	return windowRecords(h.schema(), latest, archive, 0, end, stored, func(versions []sealrollup.Version, l int, lo, hi int64, from uint64) ([]sealrollup.Version, error) {
 		for _, c := range chunks {
 			for _, r := range c.records {
 				if r.Archive == l && r.Slot >= lo && r.Slot < hi && !latest.beforeReset(c.seq, r.Order) {
