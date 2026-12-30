@@ -43,20 +43,22 @@ func TestCoreVisibleObserverCoversSealedAndPending(t *testing.T) {
 			publications := 0
 			seen := map[uint64]uint64{}
 			e, err := openCoreWithHooks(t.TempDir(), cfg, coreHooks{
-				PublishBatches: func(_ int, pin *pebble.Snapshot, _ []coreBatch, _ uint64) error {
-					defer pin.Close()
+				PublishPending: func(_ int, pin *pebble.Snapshot, _ PendingView, _ uint64, _ *RollupInventory) error {
+					if pin != nil {
+						defer pin.Close()
+					}
 					mu.Lock()
 					publications++
 					mu.Unlock()
 					return nil
 				},
-				Visible: func(_ int, batches []coreBatch) {
+				VisiblePending: func(_ int, pending PendingView) {
 					mu.Lock()
 					defer mu.Unlock()
 					if publications == 0 {
 						t.Error("observed before publication")
 					}
-					for _, b := range batches {
+					for _, b := range pending.Batches() {
 						seen[b.Order] = b.Points[0].Bits
 					}
 				},

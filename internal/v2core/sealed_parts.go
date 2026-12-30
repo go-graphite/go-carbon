@@ -21,10 +21,6 @@ import (
 // Files created before a failed ingest are never visible through this namespace.
 var sealedPartPrefix = []byte{255, 'V', '2', 'P', 0}
 
-func isRollupFile(file []coreKV) bool {
-	return len(file) > 0 && (bytes.HasPrefix(file[0].Key, partKeyMagic) || bytes.HasPrefix(file[0].Key, idKeyMagic))
-}
-
 func openPartSource(root, journal string, source v2part.Provenance) (v2part.Provenance, error) {
 	path := filepath.Join(root, "PARTSOURCE")
 	source.MinOrder, source.MaxOrder = 0, 0

@@ -35,7 +35,7 @@ func TestApplicationOwnerThresholdDifferential(t *testing.T) {
 			}
 			r.Identities = &v2core.PolicyCatalog{}
 			// Keep the historical seal-layout fixture independent of idle ticks.
-			s, err := Open(t.TempDir(), Config{Layer: 3, Producers: 3, Shards: 2, MaxCoreRows: 4096, GroupInterval: time.Hour, SealInterval: time.Hour, PublishInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishBatches: r.Publish, Now: func() time.Time { return time.Unix(1, 0) }}})
+			s, err := Open(t.TempDir(), Config{Layer: 3, Producers: 3, Shards: 2, MaxCoreRows: 4096, GroupInterval: time.Hour, SealInterval: time.Hour, PublishInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishPending: r.PublishPending, Now: func() time.Time { return time.Unix(1, 0) }}})
 			if err != nil {
 				r.Close()
 				t.Fatal(err)

@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
@@ -78,16 +79,19 @@ func TestRollupGroupPackingArenaAndAbort(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	defer func() {
+		if r.pending {
+			plan.Abort()
+		}
+	}()
 	if len(plan.Files) != 2 {
 		t.Fatalf("files %d want one month part per placement group", len(plan.Files))
 	}
-	if e = validateCoreSealPlan(plan); e != nil {
+	if e = validateCoreSealPlan(coreSealPlan{Baseline: plan.Files}); e != nil {
 		t.Fatal(e)
 	}
-	duplicate := plan
-	duplicate.Files = append(append([][]coreKV(nil), plan.Files...), plan.Files[0])
-	duplicate.PartSpecs = append(append([]v2part.Spec(nil), plan.PartSpecs...), plan.PartSpecs[0])
-	if validateCoreSealPlan(duplicate) == nil {
+	duplicate := append(slices.Clone(plan.Files), plan.Files[0])
+	if validateCoreSealPlan(coreSealPlan{Baseline: duplicate}) == nil {
 		t.Fatal("accepted duplicate archive scope")
 	}
 	var saved [][]byte

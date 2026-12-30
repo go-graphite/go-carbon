@@ -86,9 +86,11 @@ func TestCoreSealIntervalPublishesBeforePlan(t *testing.T) {
 	cfg.SealInterval = 10 * time.Second
 	var published uint64
 	e, err := openCoreWithHooks(t.TempDir(), cfg, coreHooks{
-		PublishBatches: func(_ int, pin *pebble.Snapshot, batches []coreBatch, _ uint64) error {
-			defer pin.Close()
-			for _, b := range batches {
+		PublishPending: func(_ int, pin *pebble.Snapshot, pending PendingView, _ uint64, _ *RollupInventory) error {
+			if pin != nil {
+				defer pin.Close()
+			}
+			for _, b := range pending.Batches() {
 				published = max(published, b.Order)
 			}
 			return nil

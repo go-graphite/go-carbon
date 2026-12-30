@@ -110,7 +110,7 @@ func TestBaselineInstallReplayAndExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	reader.Now = func() time.Time { return time.Unix(1794700860, 0) }
-	cfg.Hooks = v2core.Hooks{PublishBatches: reader.Publish}
+	cfg.Hooks = v2core.Hooks{PublishPending: reader.PublishPending}
 	store, err := Open(root, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +143,7 @@ func TestBaselineInstallReplayAndExpiry(t *testing.T) {
 			t.Fatal(err)
 		}
 		reader.Now = func() time.Time { return time.Unix(1794700860, 0) }
-		cfg.Hooks.PublishBatches = reader.Publish
+		cfg.Hooks.PublishPending = reader.PublishPending
 		store, err = Open(replayRoot, cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -317,7 +317,13 @@ func TestBaselineMissingPartNeverPublishes(t *testing.T) {
 		t.Fatal(err)
 	}
 	publications := 0
-	cfg := Config{Layer: 3, Producers: 1, Shards: 1, MaxCoreRows: 128, BaselinePath: directory, Hooks: v2core.Hooks{PublishBatches: func(_ int, s *pebble.Snapshot, _ []v2core.Batch, _ uint64) error { publications++; return s.Close() }}}
+	cfg := Config{Layer: 3, Producers: 1, Shards: 1, MaxCoreRows: 128, BaselinePath: directory, Hooks: v2core.Hooks{PublishPending: func(_ int, s *pebble.Snapshot, _ v2core.PendingView, _ uint64, _ *v2core.RollupInventory) error {
+		publications++
+		if s != nil {
+			return s.Close()
+		}
+		return nil
+	}}}
 	if store, err := Open(t.TempDir(), cfg); err == nil {
 		_ = store.Close()
 		t.Fatal("missing baseline part accepted")

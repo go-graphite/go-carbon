@@ -18,7 +18,7 @@ func TestParallelOwnerOpen(t *testing.T) {
 	cfg.Shards = 4
 	var opened atomic.Int32
 	ready := make(chan struct{})
-	e, err := openCoreWithHooks(root, cfg, coreHooks{PublishBatches: func(_ int, s *pebble.Snapshot, _ []coreBatch, _ uint64) error {
+	e, err := openCoreWithHooks(root, cfg, coreHooks{PublishPending: func(_ int, s *pebble.Snapshot, _ PendingView, _ uint64, _ *RollupInventory) error {
 		if err := s.Close(); err != nil {
 			return err
 		}
@@ -39,7 +39,7 @@ func TestParallelOwnerOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	sentinel := errors.New("initial publication failed")
-	if _, err = openCoreWithHooks(root, cfg, coreHooks{PublishBatches: func(owner int, s *pebble.Snapshot, _ []coreBatch, _ uint64) error {
+	if _, err = openCoreWithHooks(root, cfg, coreHooks{PublishPending: func(owner int, s *pebble.Snapshot, _ PendingView, _ uint64, _ *RollupInventory) error {
 		if err := s.Close(); err != nil {
 			return err
 		}

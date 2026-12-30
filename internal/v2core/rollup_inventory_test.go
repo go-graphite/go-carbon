@@ -102,7 +102,7 @@ func TestPublishedInventoryMatchesPinnedBindings(t *testing.T) {
 	}
 	var publications []publication
 	var mu sync.Mutex
-	e, err := openCoreWithHooks(t.TempDir(), cfg, coreHooks{PublishBatchesWithInventory: func(_ int, pin *pebble.Snapshot, _ []coreBatch, _ uint64, inventory *RollupInventory) error {
+	e, err := openCoreWithHooks(t.TempDir(), cfg, coreHooks{PublishPending: func(_ int, pin *pebble.Snapshot, _ PendingView, _ uint64, inventory *RollupInventory) error {
 		mu.Lock()
 		publications = append(publications, publication{pin, inventory})
 		mu.Unlock()

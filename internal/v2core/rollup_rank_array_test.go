@@ -352,7 +352,7 @@ func TestRollupSlotArraysScaleWithNames(t *testing.T) {
 	}
 }
 
-func rankBoundaryDecode(t *testing.T, plan coreSealPlan) [][][3]string {
+func rankBoundaryDecode(t *testing.T, plan byteSealPlan) [][][3]string {
 	t.Helper()
 	var files [][][3]string
 	for _, file := range plan.Files {

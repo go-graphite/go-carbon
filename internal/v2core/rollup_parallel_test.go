@@ -33,7 +33,7 @@ func TestRollupParallelPreparationMatchesSerial(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		normalize := func(p SealPlan) map[string][]byte {
+		normalize := func(p byteSealPlan) map[string][]byte {
 			out := map[string][]byte{}
 			for _, file := range p.Files {
 				for _, kv := range file {

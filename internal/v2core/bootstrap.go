@@ -101,7 +101,7 @@ func BootstrapRollups(root string, cfg Config, rows []KV, source v2part.Provenan
 			plan = append(plan, file)
 		}
 		o.plan = func(coreSealInput) (coreSealPlan, error) {
-			return coreSealPlan{Files: plan}, nil
+			return coreSealPlan{Baseline: plan}, nil
 		}
 		_, err = o.sealBatches(nil, 0, 0, PendingView{}, next)
 		if err == nil {

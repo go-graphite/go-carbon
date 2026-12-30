@@ -1,24 +1,31 @@
 package v2core
 
 import (
+	"bytes"
 	"encoding/binary"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
+type byteSealPlan struct {
+	coreSealPlan
+	Files     [][]coreKV
+	PartSpecs []v2part.Spec
+}
+
 // plan is the test view of the production planner: planParts with every
 // planned part expanded into the encoded Files/PartSpecs form that the planner
 // returned before the tuple handoff. Existing plan tests and goldens read it.
-func (r *coreRollups) plan(in coreSealInput) (coreSealPlan, error) {
+func (r *coreRollups) plan(in coreSealInput) (byteSealPlan, error) {
 	out, err := r.planParts(in)
 	if err != nil {
-		return out, err
+		return byteSealPlan{}, err
 	}
 	orderProofPlanned(r, &out)
-	out.Files, out.PartSpecs = expandPlannedParts(out.Parts, plannedOwners(r))
+	files, specs := expandPlannedParts(out.Parts, plannedOwners(r))
 	out.Parts = nil
-	return out, nil
+	return byteSealPlan{coreSealPlan: out, Files: files, PartSpecs: specs}, nil
 }
 
 // plannedOwners maps each planned tuple back to its metric through the
@@ -85,4 +92,55 @@ func expandPlannedParts(parts []plannedRollupPart, owner func(plannedKV) *Policy
 		specs = append(specs, part.Spec)
 	}
 	return files, specs
+}
+
+// writePlannedRollupPart is the full-key writer used by the byte oracle.
+func writePlannedRollupPart(path string, file []coreKV, spec v2part.Spec) (v2part.Descriptor, error) {
+	w, err := v2part.NewDenseWriter(path, spec)
+	if err != nil {
+		return v2part.Descriptor{}, err
+	}
+	defer w.Abort()
+	// Size-tier merges rewrite fresh seal parts at the rest level.
+	w.SealCompression()
+	var shards []uint16
+	var prefix []byte
+	next := 0
+	for i, kv := range file {
+		if i == next {
+			orders, n := sealOrderEncoding(len(file)-i, func(j int) (*sealrollup.Record, []byte) { return file[i+j].Record, file[i+j].Value }, spec.Source.Seq != 0)
+			next = i + n
+			if err = w.SetOrderEncoding(orders); err != nil {
+				return v2part.Descriptor{}, err
+			}
+		}
+		// Keys are sorted, so each routed shard occurs once. Decode only at
+		// shard boundaries; archive records need no extra name/route hashing.
+		if len(shards) == 0 || !bytes.HasPrefix(kv.Key, prefix) {
+			key, err := v2part.Decode(kv.Key)
+			if err != nil {
+				return v2part.Descriptor{}, err
+			}
+			prefix, err = v2part.PartitionPrefixForGroup(key.Group, key.VShard, key.Partition)
+			if err != nil {
+				return v2part.Descriptor{}, err
+			}
+			shards = append(shards, key.VShard)
+		}
+		w.NameHint(kv.Name)
+		if kv.Record != nil {
+			err = w.SetRecordEncoded(kv.Key, *kv.Record)
+		} else {
+			err = w.SetEncoded(kv.Key, kv.Value)
+		}
+		if err != nil {
+			return v2part.Descriptor{}, err
+		}
+	}
+	d, err := w.Close()
+	if err != nil {
+		return v2part.Descriptor{}, err
+	}
+	d.VShards = shards
+	return d, d.Validate()
 }

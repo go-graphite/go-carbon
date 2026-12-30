@@ -72,18 +72,18 @@ func testClassicCoarseOpenWindow(t *testing.T, retentions whisper.Retentions, me
 	// concurrent engine seal cannot replace it while it is being compared.
 	var mu sync.Mutex
 	var last coarsePublication
-	publish := func(owner int, snapshot *pebble.Snapshot, pending []v2core.Batch, number uint64, inventory *v2core.RollupInventory) error {
+	publish := func(owner int, snapshot *pebble.Snapshot, pending v2core.PendingView, number uint64, inventory *v2core.RollupInventory) error {
 		mu.Lock()
 		defer mu.Unlock()
-		if err := reader.PublishWithInventory(owner, snapshot, pending, number, inventory); err != nil {
+		if err := reader.PublishPending(owner, snapshot, pending, number, inventory); err != nil {
 			return err
 		}
-		last = coarsePublication{number, inventory, len(pending)}
+		last = coarsePublication{number, inventory, len(pending.Batches())}
 		return nil
 	}
 	cfg := testConfig()
 	cfg.SealInterval = time.Hour // only explicit and clock-driven closure seals
-	engine, err := v2core.Open(t.TempDir(), cfg, v2core.Hooks{PublishBatchesWithInventory: publish, Now: now})
+	engine, err := v2core.Open(t.TempDir(), cfg, v2core.Hooks{PublishPending: publish, Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func testClassicCoarseOpenWindow(t *testing.T, retentions whisper.Retentions, me
 		mu.Lock()
 		defer mu.Unlock()
 		sealed := reader.owners[0].Load().sealed
-		if err := reader.PublishWithInventory(0, engine.DBs()[0].NewSnapshot(), unsealed, last.number, last.inventory); err != nil {
+		if err := reader.PublishPending(0, engine.DBs()[0].NewSnapshot(), v2core.PendingBatches(unsealed), last.number, last.inventory); err != nil {
 			t.Fatal(err)
 		}
 		if reader.owners[0].Load().sealed != sealed {

@@ -797,7 +797,6 @@ type denseWorkspace struct {
 	rawPending bool
 	fold       bool
 	last       []byte
-	slotKey    []byte // AppendVersions' per-record key
 	// Planned input: the previous tuple, its planner rank and the scope's
 	// group key prefix.
 	prev     Key
@@ -873,6 +872,10 @@ func (w *DenseWriter) setEnvelope(key []byte, k Key, value []byte) error {
 	if e := w.flush(); e != nil {
 		return e
 	}
+	if key == nil {
+		w.first = w.appendKey(w.first[:0], k)
+		key = w.first
+	}
 	return w.writer.setDecoded(key, k, value)
 }
 
@@ -907,7 +910,7 @@ func (w *DenseWriter) SetRecordEncoded(key []byte, record sealrollup.Record) err
 		err = errors.New("dense scalar record does not match valid archive key")
 	}
 	if err == nil {
-		err = w.appendRecord(key, k, record)
+		err = w.appendRecord(key, k, record, false)
 	}
 	w.err = err
 	return err
@@ -970,91 +973,44 @@ func (w *DenseWriter) SetSlotsEncoded(key, value []byte) error {
 // splits one slot's versions. Every record is validated as SetRecordEncoded
 // validates it; caller buffers are not retained.
 func (w *DenseWriter) AppendVersions(key []byte, records []sealrollup.Record) error {
-	if w.closed {
-		return io.ErrClosedPipe
-	}
-	if w.err != nil {
-		return w.err
-	}
-	k, err := w.decodeInput(key)
-	if err == nil && (len(records) == 0 || k.Archive == MetadataArchive || k.Ordinal != 0 || records[0].Archive < 0 || uint64(records[0].Archive) != uint64(k.Archive) || records[0].Slot != k.BlockStart) {
-		err = errors.New("dense versions do not match valid archive key")
-	}
-	w.slotKey = append(w.slotKey[:0], key...)
-	for i := 0; err == nil && i < len(records); i++ {
-		r := records[i]
-		if r.Archive != records[0].Archive || !validSlotRecord(r) || i > 0 && r.Slot < records[i-1].Slot {
-			err = errors.New("invalid dense version record")
-			break
-		}
-		k.BlockStart = r.Slot
-		if !setKeySlot(w.slotKey, r.Slot) {
-			err = errors.New("dense version slot does not fit its key")
-			break
-		}
-		err = w.appendRecord(w.slotKey, k, r)
-	}
-	if err == nil && !setKeySlot(w.last, records[len(records)-1].Slot) {
-		// Future inputs must start after this run's last physical slot.
-		err = errors.New("dense run slot does not fit its key")
-	}
-	w.err = err
-	return err
+	return w.appendRun(key, nil, records, false)
 }
 
-// AppendSlots appends a decoded non-overlapping dense run (records, encoded as
-// value) after the pending output. A run that cannot grow, MaxDenseSlots long
-// with no pending run of its metric and archive, keeps its exact encoding as in
-// SetSlotsEncoded. Any shorter run joins the pending run, which re-encodes in
-// runs of up to MaxDenseSlots, so merges repack short runs instead of freezing
-// them. key is the first record's key. Every record is validated as
-// SetRecordEncoded validates it; caller buffers are not retained.
+// AppendSlots appends a non-overlapping run of distinct slots. A full run
+// keeps its encoding when it cannot join the pending metric and archive.
 func (w *DenseWriter) AppendSlots(key, value []byte, records []sealrollup.Record) error {
+	return w.appendRun(key, value, records, true)
+}
+
+func (w *DenseWriter) appendRun(key, value []byte, records []sealrollup.Record, distinct bool) error {
 	if w.closed {
 		return io.ErrClosedPipe
 	}
 	if w.err != nil {
 		return w.err
 	}
-	t := keyTail(w.writer.generation != 0)
-	if len(records) == MaxDenseSlots && (len(w.records) == 0 || len(w.records) == MaxDenseSlots || w.records[0].Archive != records[0].Archive || !bytes.Equal(w.first[:len(w.first)-t], key[:max(len(key)-t, 0)])) {
-		return w.SetSlotsEncoded(key, value)
+	if distinct && len(records) == MaxDenseSlots {
+		t := keyTail(w.writer.generation != 0)
+		if len(w.records) == 0 || len(w.records) == MaxDenseSlots || w.records[0].Archive != records[0].Archive || !bytes.Equal(w.first[:len(w.first)-t], key[:max(len(key)-t, 0)]) {
+			return w.SetSlotsEncoded(key, value)
+		}
 	}
 	k, err := w.decodeInput(key)
 	if err == nil && (len(records) == 0 || k.Archive == MetadataArchive || k.Ordinal != 0 || records[0].Archive < 0 || uint64(records[0].Archive) != uint64(k.Archive) || records[0].Slot != k.BlockStart) {
 		err = errors.New("dense run does not match valid archive key")
 	}
-	if err == nil && w.rawPending {
-		// A held copy is complete: write it before this run joins w.records.
-		err = w.flush()
-	}
 	for i := 0; err == nil && i < len(records); i++ {
 		r := records[i]
-		if r.Archive != records[0].Archive || !validSlotRecord(r) || (i > 0 && r.Slot <= records[i-1].Slot) {
+		if r.Archive != records[0].Archive || !validSlotRecord(r) || i > 0 && (r.Slot < records[i-1].Slot || distinct && r.Slot == records[i-1].Slot) {
 			err = errors.New("invalid dense run record")
 			break
 		}
-		if len(w.records) > 0 && (!SameMetric(k, w.key) || k.Archive != w.key.Archive || len(w.records) == MaxDenseSlots) {
-			if err = w.flush(); err != nil {
-				break
-			}
-		}
-		if len(w.records) == 0 {
-			k.BlockStart = r.Slot
-			w.key = k
-			w.first = append(w.first[:0], key...)
-			if !setKeySlot(w.first, r.Slot) {
-				err = errors.New("dense run slot does not fit its key")
-				break
-			}
-		}
-		w.records = append(w.records, r)
+		k.BlockStart = r.Slot
+		err = w.appendRecord(key, k, r, distinct)
 	}
-	if err == nil {
+	if err == nil && !setKeySlot(w.last, records[len(records)-1].Slot) {
 		// Future inputs must start after this run's last physical slot.
-		if !setKeySlot(w.last, records[len(records)-1].Slot) {
-			err = errors.New("dense run slot does not fit its key")
-		}
+		err = errors.New("dense run slot does not fit its key")
 	}
 	w.err = err
 	return err
@@ -1089,12 +1045,12 @@ func (w *DenseWriter) set(key, value []byte) error {
 	if e != nil {
 		return e
 	}
-	return w.appendRecord(key, k, r)
+	return w.appendRecord(key, k, r, false)
 }
 
 // appendRecord starts a run at key, or at k's formatted key when key is nil.
-func (w *DenseWriter) appendRecord(key []byte, k Key, r sealrollup.Record) error {
-	if w.legacyKinds {
+func (w *DenseWriter) appendRecord(key []byte, k Key, r sealrollup.Record, distinct bool) error {
+	if w.legacyKinds && !distinct {
 		if r.Kind != sealrollup.KindRaw && (r.Kind != sealrollup.KindMat || r.Upto != 0) {
 			return nil
 		}
@@ -1132,6 +1088,9 @@ func (w *DenseWriter) appendRecord(key []byte, k Key, r sealrollup.Record) error
 			w.first = w.appendKey(w.first[:0], k)
 		} else {
 			w.first = append(w.first[:0], key...)
+			if !setKeySlot(w.first, k.BlockStart) {
+				return errors.New("dense run slot does not fit its key")
+			}
 		}
 	}
 	w.records = append(append(w.records, carry...), r)
@@ -1150,6 +1109,15 @@ func (w *DenseWriter) appendRecord(key []byte, k Key, r sealrollup.Record) error
 // tuples the writer checks order by rank and never reads the names; the
 // caller must pass ranks of one planner epoch only.
 func (w *DenseWriter) SetPlannedRecord(vshard uint16, rank uint32, metric ID, r *sealrollup.Record) error {
+	return w.setPlannedRecord(vshard, rank, metric, r, false)
+}
+
+// SetPlannedIDRecord takes the vshard-local ID in place of a metric name.
+func (w *DenseWriter) SetPlannedIDRecord(vshard uint16, id uint32, r *sealrollup.Record) error {
+	return w.setPlannedRecord(vshard, id, "", r, true)
+}
+
+func (w *DenseWriter) setPlannedRecord(vshard uint16, order uint32, metric ID, r *sealrollup.Record, byID bool) error {
 	if w.closed {
 		return io.ErrClosedPipe
 	}
@@ -1159,12 +1127,12 @@ func (w *DenseWriter) SetPlannedRecord(vshard uint16, rank uint32, metric ID, r 
 	var k Key
 	var err error
 	if r.Archive >= 0 && int64(r.Archive) < int64(MetadataArchive) && validSlotRecord(*r) {
-		k, err = w.plannedKey(vshard, rank, metric, uint32(r.Archive), r.Slot)
+		k, err = w.plannedKey(vshard, order, metric, uint32(r.Archive), r.Slot, byID)
 	} else {
 		err = errors.New("dense scalar record does not match valid archive key")
 	}
 	if err == nil {
-		err = w.appendRecord(nil, k, *r)
+		err = w.appendRecord(nil, k, *r, false)
 	}
 	w.err = err
 	return err
@@ -1174,129 +1142,52 @@ func (w *DenseWriter) SetPlannedRecord(vshard uint16, rank uint32, metric ID, r 
 // The caller supplies a planner-validated route, as for SetPlannedRecord.
 // The caller's value is not retained.
 func (w *DenseWriter) SetPlannedMetadata(vshard uint16, rank uint32, metric ID, value []byte) error {
-	if w.closed {
-		return io.ErrClosedPipe
-	}
-	if w.err != nil {
-		return w.err
-	}
-	k, err := w.plannedKey(vshard, rank, metric, MetadataArchive, 0)
-	return w.setPlannedMetadata(k, err, value)
+	return w.setPlannedMetadata(vshard, rank, metric, value, false)
 }
 
-func (w *DenseWriter) setPlannedMetadata(k Key, err error, value []byte) error {
-	if err == nil && w.fold && len(value) > 0 && len(w.records) > 0 && SameMetric(w.key, k) {
-		err = w.flushWith(value)
-	} else if err == nil {
-		err = w.flush()
-		if err == nil {
-			w.first = w.appendKey(w.first[:0], k)
-			err = w.writer.setDecoded(w.first, k, value)
-		}
-	}
-	w.err = err
-	return err
-}
-
-// SetPlannedIDRecord is SetPlannedRecord for an ID-keyed writer (IDKeyed):
-// the metric is its vshard-local dictionary ID, and tuples sort by
-// (vshard, ID, archive, slot).
-func (w *DenseWriter) SetPlannedIDRecord(vshard uint16, id uint32, r *sealrollup.Record) error {
-	if w.closed {
-		return io.ErrClosedPipe
-	}
-	if w.err != nil {
-		return w.err
-	}
-	var k Key
-	var err error
-	if r.Archive >= 0 && int64(r.Archive) < int64(MetadataArchive) && validSlotRecord(*r) {
-		k, err = w.plannedIDKey(vshard, id, uint32(r.Archive), r.Slot)
-	} else {
-		err = errors.New("dense scalar record does not match valid archive key")
-	}
-	if err == nil {
-		err = w.appendRecord(nil, k, *r)
-	}
-	w.err = err
-	return err
-}
-
-// SetPlannedIDMetadata is SetPlannedMetadata for an ID-keyed writer.
+// SetPlannedIDMetadata takes the vshard-local ID in place of a metric name.
 func (w *DenseWriter) SetPlannedIDMetadata(vshard uint16, id uint32, value []byte) error {
+	return w.setPlannedMetadata(vshard, id, "", value, true)
+}
+
+func (w *DenseWriter) setPlannedMetadata(vshard uint16, order uint32, metric ID, value []byte, byID bool) error {
 	if w.closed {
 		return io.ErrClosedPipe
 	}
 	if w.err != nil {
 		return w.err
 	}
-	k, err := w.plannedIDKey(vshard, id, MetadataArchive, 0)
-	return w.setPlannedMetadata(k, err, value)
+	k, err := w.plannedKey(vshard, order, metric, MetadataArchive, 0, byID)
+	if err == nil {
+		err = w.setEnvelope(nil, k, value)
+	}
+	w.err = err
+	return err
 }
 
-// plannedIDKey is plannedKey for ID keys: tuples sort by vshard, ID, archive
-// and slot, and must fit GCI2 (archive below 255, slot below 2^32).
-func (w *DenseWriter) plannedIDKey(vshard uint16, id uint32, archive uint32, slot int64) (Key, error) {
-	s := w.writer.spec.Scope
-	if len(w.last) > 0 || w.writer.generation == 0 {
-		return Key{}, errors.New("planned ID input needs an ID-keyed writer without encoded input")
+// plannedKey validates and orders native tuples. In a name-keyed part, order
+// is the planner rank when available; the fallback compares length and name.
+// In an ID-keyed part, order is the vshard-local dictionary ID.
+func (w *DenseWriter) plannedKey(vshard uint16, order uint32, metric ID, archive uint32, slot int64, byID bool) (Key, error) {
+	if len(w.last) > 0 || byID != (w.writer.generation != 0) {
+		return Key{}, errors.New("planned dense input requires a matching writer without encoded input")
 	}
-	if _, err := partsformat.AppendIDTail(nil, archive, slot, 0); err != nil {
-		return Key{}, err
-	}
-	p := &w.prev
-	if w.havePrev {
-		c := cmp.Compare(vshard, p.VShard)
-		if c == 0 {
-			c = cmp.Compare(id, p.Local)
-		}
-		if c == 0 {
-			if c = cmp.Compare(archive, p.Archive); c == 0 {
-				c = cmp.Compare(slot, p.BlockStart)
-			}
-			if c < 0 || c == 0 && archive == MetadataArchive {
-				return Key{}, errors.New("unordered planned dense input")
-			}
-			p.Archive, p.BlockStart = archive, slot
-			return *p, nil
-		}
-		if c < 0 {
-			return Key{}, errors.New("unordered planned dense input")
-		}
-	}
-	if vshard >= VirtualShards || (s.VShard != GroupVShard && s.VShard != vshard) {
-		return Key{}, errors.New("invalid or foreign planned dense metric")
-	}
-	if len(w.group) == 0 {
-		group, _, err := partsformat.IDGroupRange(s.Group)
-		if err != nil {
+	if byID {
+		if _, err := partsformat.AppendIDTail(nil, archive, slot, 0); err != nil {
 			return Key{}, err
 		}
-		w.group = append(w.group[:0], group...)
-	}
-	*p = Key{Group: s.Group, VShard: vshard, Partition: s.Partition, Part: s.Part, ByID: true, Local: id, Archive: archive, BlockStart: slot}
-	w.havePrev = true
-	return *p, nil
-}
-
-// plannedKey checks that a tuple sorts strictly after the previous one in GCP3
-// key order (vshard, name length, name, archive, slot), or repeats its archive
-// slot (the next version of that slot), and validates each new name's length
-// and scope once. Routing comes from the planner, without hashing
-// the name again. Two ranked tuples compare by rank, which
-// follows that name order, so the check reads no name bytes.
-func (w *DenseWriter) plannedKey(vshard uint16, rank uint32, metric ID, archive uint32, slot int64) (Key, error) {
-	if len(w.last) > 0 {
-		return Key{}, errors.New("mixed encoded and planned dense input")
 	}
 	p := &w.prev
 	if w.havePrev {
 		c := cmp.Compare(vshard, p.VShard)
-		if c == 0 && rank != 0 && w.prevRank != 0 {
-			c = cmp.Compare(rank, w.prevRank)
-		} else if c == 0 {
-			if c = cmp.Compare(len(metric), len(p.Metric)); c == 0 {
-				c = strings.Compare(string(metric), string(p.Metric))
+		if c == 0 {
+			switch {
+			case byID || order != 0 && w.prevRank != 0:
+				c = cmp.Compare(order, w.prevRank)
+			default:
+				if c = cmp.Compare(len(metric), len(p.Metric)); c == 0 {
+					c = strings.Compare(string(metric), string(p.Metric))
+				}
 			}
 		}
 		if c == 0 {
@@ -1314,23 +1205,30 @@ func (w *DenseWriter) plannedKey(vshard uint16, rank uint32, metric ID, archive 
 		}
 	}
 	s := w.writer.spec.Scope
-	if len(metric) == 0 || len(metric) > MaxNameBytes || vshard >= VirtualShards || (s.VShard != GroupVShard && s.VShard != vshard) {
+	if (!byID && (len(metric) == 0 || len(metric) > MaxNameBytes)) || vshard >= VirtualShards || (s.VShard != GroupVShard && s.VShard != vshard) {
 		return Key{}, errors.New("invalid or foreign planned dense metric")
 	}
 	if len(w.group) == 0 {
-		group, _, err := GroupRange(s.Group)
+		groupRange := GroupRange
+		if byID {
+			groupRange = partsformat.IDGroupRange
+		}
+		group, _, err := groupRange(s.Group)
 		if err != nil {
 			return Key{}, err
 		}
 		w.group = append(w.group[:0], group...)
 	}
-	*p = Key{Group: s.Group, VShard: vshard, Partition: s.Partition, Part: s.Part, Metric: metric, Archive: archive, BlockStart: slot}
-	w.prevRank, w.havePrev = rank, true
+	*p = Key{Group: s.Group, VShard: vshard, Partition: s.Partition, Part: s.Part, Metric: metric, Archive: archive, BlockStart: slot, ByID: byID}
+	if byID {
+		p.Local = order
+	}
+	w.prevRank, w.havePrev = order, true
 	return *p, nil
 }
 
 // appendKey formats k exactly as Encode does, from the cached group prefix.
-// An ID key's archive and slot were checked by plannedIDKey.
+// An ID key's archive and slot were checked by plannedKey.
 func (w *DenseWriter) appendKey(dst []byte, k Key) []byte {
 	dst = append(dst, w.group...)
 	dst = binary.BigEndian.AppendUint16(dst, k.VShard)

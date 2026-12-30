@@ -9,12 +9,6 @@ import (
 
 // Engine helpers that only tests call.
 
-// The optional hook owns its snapshot and receives a detached immutable head.
-// It runs on the owner; callers must bound retained bytes and release snapshots.
-func openCoreWithHook(root string, cfg coreConfig, hook func(int, *pebble.Snapshot, []row) error) (*coreEngine, error) {
-	return openCoreWithHooks(root, cfg, coreHooks{Publish: hook})
-}
-
 // globalFrontier is conservative across shards and producers. Call only while
 // opening, before starting producers, or after a completed seal barrier.
 func (e *coreEngine) globalFrontier() []uint64 {

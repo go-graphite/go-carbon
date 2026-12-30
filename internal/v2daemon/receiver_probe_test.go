@@ -39,7 +39,7 @@ func openProbeStore(tb testing.TB) (*Store, PolicyResolver) {
 		tb.Fatal(err)
 	}
 	r.Identities = &v2core.PolicyCatalog{}
-	s, err := Open(tb.TempDir(), Config{Layer: 3, Producers: 1, Shards: 2, MaxCoreRows: 1 << 16, GroupInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishBatches: r.Publish}})
+	s, err := Open(tb.TempDir(), Config{Layer: 3, Producers: 1, Shards: 2, MaxCoreRows: 1 << 16, GroupInterval: time.Hour, Hooks: v2core.Hooks{Identities: r.Identities, PublishPending: r.PublishPending}})
 	if err != nil {
 		r.Close()
 		tb.Fatal(err)

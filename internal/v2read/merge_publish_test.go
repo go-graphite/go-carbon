@@ -26,12 +26,12 @@ func TestHeldMergeKeepsPublishing(t *testing.T) {
 	var sealing sync.Mutex
 	reader, _ := New(1, 1<<30, 64<<20)
 	engine, err := v2core.Open(t.TempDir(), cfg, v2core.Hooks{
-		PublishBatchesWithInventory: reader.PublishWithInventory,
+		PublishPending: reader.PublishPending,
 		// Idle closure stays below the data watermark, so no maintenance seal
 		// (a synchronous seal on the owner loop) starts during the hold.
 		Now: func() time.Time { return time.Unix(1, 0) },
-		Visible: func(_ int, batches []v2core.Batch) {
-			for _, b := range batches {
+		VisiblePending: func(_ int, pending v2core.PendingView) {
+			for _, b := range pending.Batches() {
 				orders.Store(b.Order, true)
 			}
 		},

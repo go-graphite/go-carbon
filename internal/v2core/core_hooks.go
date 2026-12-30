@@ -61,18 +61,8 @@ func (kv coreKV) encodedValue() []byte {
 }
 
 type coreSealPlan struct {
-	// ReplaceRaw suppresses numeric sorting and raw output. The caller supplies
-	// the authoritative replacement, catalogue and receipt keys in Files. A
-	// nonempty input requires at least one file; empty cursor barriers need none.
-	ReplaceRaw bool
-	// Each file is nonempty and strictly sorted. Extension LSM files have
-	// disjoint key ranges; external archive originals have distinct PartSpecs.
-	// Prefixes 0..2 are reserved for raw data. Prefix ff is reserved except
-	// ff V 2: this checkpoint namespace sorts strictly before frontier ff f.
-	Files [][]coreKV
-	// PartSpecs is optional trusted coverage prepared by the rollup planner.
-	// It avoids reconstructing immutable policies from every metadata row.
-	PartSpecs []v2part.Spec
+	// Baseline contains pre-encoded GCP3 archive files, one per part scope.
+	Baseline [][]coreKV
 	// Parts are rollup planner parts with trusted coverage, written from
 	// planned tuples into separate immutable files and never LSM-ingested.
 	Parts []plannedRollupPart
@@ -95,9 +85,6 @@ type coreHooks struct {
 	// PartSource identifies the durable original ordering stream for sealed parts.
 	// Zero uses the persisted journal identity (or an offline incarnation).
 	PartSource v2part.Provenance
-
-	// DenseRollups is retained for source compatibility; all rollup seals are dense.
-	DenseRollups bool
 
 	// IDKeys makes seals write ID-keyed (GCI2) parts through the store name
 	// dictionary under <root>/dict. It needs v2part.IDKeys on; parts already
@@ -128,28 +115,13 @@ type coreHooks struct {
 	// Calls can overlap across owners.
 	PartWritten func(path string, part v2part.Descriptor, inputs []v2part.Descriptor)
 
-	// Visible observes original batches after successful reader publication.
-	// Owners may call concurrently; batches are borrowed and can repeat.
-	Visible func(owner int, batches []coreBatch)
-	// VisiblePending is Visible over the pending view, without decoding
-	// points. When set it replaces Visible.
+	// VisiblePending observes borrowed applications after reader publication.
+	// Owners may call concurrently and applications can repeat.
 	VisiblePending func(owner int, pending PendingView)
 
-	Publish func(int, *pebble.Snapshot, []row) error
-	// PublishBatches transfers an immutable snapshot and detached original pending
-	// applications. The consumer owns snapshot.Close, including on errors.
-	// Point and policy arenas are immutable and must never be modified.
-	// The final argument identifies the sealed generation; pending-only updates
-	// retain it. It runs on the owner; readers never call back into owner state.
-	PublishBatches func(int, *pebble.Snapshot, []coreBatch, uint64) error
-	// PublishBatchesWithInventory is the same transfer with the immutable binding
-	// set captured atomically with snapshot. When set, it replaces PublishBatches.
-	// snapshot is nil when the generation and inventory equal the previous
-	// successful publication's: the consumer keeps the snapshot it holds.
-	PublishBatchesWithInventory func(int, *pebble.Snapshot, []coreBatch, uint64, *RollupInventory) error
-	// PublishPending is PublishBatchesWithInventory over the owner's
-	// pointer-free pending view (name-once S5a-2). When set it replaces both
-	// []Batch hooks, which otherwise receive a per-publication decode.
+	// PublishPending transfers a snapshot and coherent immutable part bindings
+	// with the pending view. The consumer owns snapshot.Close even on error.
+	// A head-only update has a nil snapshot and reuses the consumer's pin.
 	PublishPending func(int, *pebble.Snapshot, PendingView, uint64, *RollupInventory) error
 	// PlanSeal is pure: no publication/mutation until Commit. Input buffers are
 	// owner-local and valid only for this call. The planner must detach retained
@@ -158,9 +130,6 @@ type coreHooks struct {
 }
 
 func validateCoreSealPlan(p coreSealPlan) error {
-	if len(p.PartSpecs) != 0 && len(p.PartSpecs) != len(p.Files) {
-		return errors.New("seal part specs/files mismatch")
-	}
 	// Planned parts are validated key by key by their writer; their scopes
 	// must be complete, distinct and not shared with byte-path archive files.
 	planned := map[v2part.Scope]bool{}
@@ -180,67 +149,27 @@ func validateCoreSealPlan(p coreSealPlan) error {
 		}
 		planned[part.Spec.Scope] = true
 	}
-	if len(p.Parts) > 0 && len(p.Files) > 0 {
-		return errors.New("planned rollup parts cannot share a seal with extension files")
+	if len(p.Parts) > 0 && len(p.Baseline) > 0 {
+		return errors.New("planned rollup parts cannot share a seal with baseline files")
 	}
-	// Archive originals are separate immutable files, never ingested as data
-	// into the LSM. Their vshard ranges may interleave across time partitions;
-	// distinct complete scopes establish disjointness instead of min/max keys.
-	archives := len(p.PartSpecs) == len(p.Files)
-	scopes := map[v2part.Scope]bool{}
-	for i, spec := range p.PartSpecs {
-		if spec.Encoding != v2part.DenseEncoding || spec.Scope.VShard != v2part.GroupVShard || !isRollupFile(p.Files[i]) {
-			archives = false
-			break
+	for _, file := range p.Baseline {
+		if len(file) == 0 {
+			return errors.New("empty baseline archive file")
 		}
-		if scopes[spec.Scope] {
+		k, err := v2part.Decode(file[0].Key)
+		if err != nil {
+			return err
+		}
+		scope := v2part.Scope{Group: k.Group, VShard: v2part.GroupVShard, Partition: k.Partition, Part: k.Part}
+		if planned[scope] {
 			return errors.New("duplicate seal archive scope")
 		}
-		scopes[spec.Scope] = true
-	}
-	if len(p.PartSpecs) == 0 && len(p.Files) > 1 {
-		// Without planner specs, every GCP3 file is written by
-		// WriteDenseRollupPart as one group-wide part whose scope is the first
-		// key's group/partition/part; it is retained, never LSM-ingested.
-		// Baseline bootstrap writes one such part per month partition, and
-		// their vshard ranges interleave just like planned archive parts.
-		archives = true
-		for _, file := range p.Files {
-			if !isRollupFile(file) {
-				archives = false
-				break
-			}
-			k, err := v2part.Decode(file[0].Key)
-			if err != nil {
-				return err
-			}
-			scope := v2part.Scope{Group: k.Group, VShard: v2part.GroupVShard, Partition: k.Partition, Part: k.Part}
-			if scopes[scope] {
-				return errors.New("duplicate seal archive scope")
-			}
-			scopes[scope] = true
-		}
-	}
-	var last []byte
-	for _, file := range p.Files {
-		if len(file) == 0 {
-			return errors.New("empty seal extension file")
-		}
-		for i, kv := range file {
-			if kv.Record != nil && !isRollupFile(file) {
-				return errors.New("typed rollup record requires GCP3 extension file")
-			}
-			if len(kv.Key) == 0 || kv.Key[0] < 3 || (kv.Key[0] == 255 && !bytes.HasPrefix(kv.Key, []byte{255, 'V', '2'})) {
-				return errors.New("reserved seal extension key")
-			}
-			if i > 0 && bytes.Compare(file[i-1].Key, kv.Key) >= 0 {
-				return errors.New("seal extension keys not strictly sorted")
+		planned[scope] = true
+		for i := 1; i < len(file); i++ {
+			if bytes.Compare(file[i-1].Key, file[i].Key) >= 0 {
+				return errors.New("baseline archive keys not strictly sorted")
 			}
 		}
-		if !archives && last != nil && bytes.Compare(last, file[0].Key) >= 0 {
-			return errors.New("seal extension file ranges overlap or are unordered")
-		}
-		last = file[len(file)-1].Key
 	}
 	return nil
 }

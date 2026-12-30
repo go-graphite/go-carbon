@@ -127,20 +127,6 @@ func New(owners int, budgetBytes, workBytes int64) (*Reader, error) {
 	return r, nil
 }
 
-// Publish is the first consumer of v2core.Hooks.PublishBatches. Ownership of
-// snapshot and the detached batch arena transfers even when this returns an error.
-// It does no archive scan or reduction on the writer. Owners serialize callbacks.
-func (r *Reader) Publish(owner int, snapshot *pebble.Snapshot, pending []v2core.Batch, number uint64) error {
-	return r.PublishWithInventory(owner, snapshot, pending, number, nil)
-}
-
-// PublishWithInventory transfers the core's coherent immutable binding set.
-// A nil snapshot is a head-only publication: number and inventory equal the
-// current generation's, whose parts it takes its own references on.
-func (r *Reader) PublishWithInventory(owner int, snapshot *pebble.Snapshot, pending []v2core.Batch, number uint64, inventory *v2core.RollupInventory) error {
-	return r.PublishPending(owner, snapshot, v2core.PendingBatches(pending), number, inventory)
-}
-
 // PublishPending transfers an immutable owner publication and its sealed parts.
 // Head-only publications retain their own references on the sealed parts.
 func (r *Reader) PublishPending(owner int, snapshot *pebble.Snapshot, pending v2core.PendingView, number uint64, inventory *v2core.RollupInventory) error {

@@ -19,7 +19,7 @@ func TestDensePlannedKeyRouteOracle(t *testing.T) {
 	for i := range 4096 {
 		name := ID(fmt.Sprintf("%s.%d", strings.Repeat("metric.", i%40), i))
 		w.havePrev = false
-		k, err := w.plannedKey(Route(name), uint32(i+1), name, 0, int64(i))
+		k, err := w.plannedKey(Route(name), uint32(i+1), name, 0, int64(i), false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -58,7 +58,7 @@ func TestDensePlannedKeyBounds(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer w.Abort()
-			if _, err = w.plannedKey(shard, 1, name, 0, 0); err == nil {
+			if _, err = w.plannedKey(shard, 1, name, 0, 0, false); err == nil {
 				t.Fatal("accepted invalid planned key")
 			}
 		})

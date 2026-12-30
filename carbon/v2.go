@@ -164,7 +164,7 @@ func (app *App) startV2() error {
 	telemetry := newV2WriteTelemetry(shards, n)
 	updates := newV2CatalogUpdates(shards)
 	catalogTelemetry := &v2CatalogTelemetry{}
-	hooks := v2core.Hooks{Identities: r.Identities, PublishPending: r.PublishPending, DenseRollups: true, SealTiming: telemetry.observeStage, VisiblePending: func(owner int, pending v2core.PendingView) {
+	hooks := v2core.Hooks{Identities: r.Identities, PublishPending: r.PublishPending, SealTiming: telemetry.observeStage, VisiblePending: func(owner int, pending v2core.PendingView) {
 		telemetry.visiblePending(owner, pending)
 		updates.visiblePending(owner, pending)
 	}}

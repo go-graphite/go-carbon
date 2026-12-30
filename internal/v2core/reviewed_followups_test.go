@@ -99,15 +99,3 @@ func TestRollupRegisteredPolicyAfterReplay(t *testing.T) {
 		t.Fatal("committed matching seal did not bind recovered metric")
 	}
 }
-
-func TestCorePlanRejectsTypedRecordInGenericExtension(t *testing.T) {
-	record := &sealrollup.Record{}
-	for _, file := range [][]coreKV{
-		{{Key: []byte{'R', 1}, Value: []byte("ignored"), Record: record}},
-		{{Key: []byte{'R', 1}, Value: []byte("first")}, {Key: []byte{'R', 2}, Record: record}},
-	} {
-		if err := validateCoreSealPlan(coreSealPlan{Files: [][]coreKV{file}}); err == nil {
-			t.Fatal("accepted typed record on generic writer path")
-		}
-	}
-}

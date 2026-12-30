@@ -179,7 +179,7 @@ func TestRollupPlanRankDifferential(t *testing.T) {
 				Tail  string
 				Value string
 			}
-			decode := func(plan coreSealPlan) [][]out {
+			decode := func(plan byteSealPlan) [][]out {
 				var files [][]out
 				for _, file := range plan.Files {
 					var got []out

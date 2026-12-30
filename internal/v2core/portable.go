@@ -38,7 +38,7 @@ func writePortableRollupPart(path string, file []KV, source v2part.Provenance, d
 		return v2part.Descriptor{}, errIDKeyedMove
 	}
 	// Portable compatibility exports materialize singleton values. Runtime seals
-	// pass typed records straight to writePlannedRollupPart instead.
+	// pass typed records straight to writePlannedRollupTuples instead.
 	for i, kv := range file {
 		if kv.Record != nil {
 			file = slices.Clone(file)
