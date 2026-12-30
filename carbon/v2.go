@@ -66,7 +66,7 @@ type v2Runtime struct {
 	wg      sync.WaitGroup
 }
 
-const v2SteadyGCPercent = 100
+const v2SteadyGCPercent = 50
 
 // v2L0Dir is where v2 keeps L0 run files. They only need to outlive a kill -9:
 // the seal that covers them unlinks them about one seal interval later, before
