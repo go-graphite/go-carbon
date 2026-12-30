@@ -14,22 +14,16 @@ import (
 	"github.com/go-graphite/go-whisper"
 )
 
-// v2QuotaRules translates the storage-quotas.conf parser output with today's
-// report interval and shared-storage physical-quota semantics. The arithmetic
-// intentionally matches getCarbonserverQuotas.
+// v2QuotaRules checks shared-storage limits before translating the quotas.
 func v2QuotaRules(rules persister.WhisperQuotas, frequency time.Duration, ignorePhysical bool) ([]*carbonserver.Quota, error) {
-	var out []*carbonserver.Quota
-	for _, q := range rules {
-		if q.PhysicalSize > 0 && q.PhysicalSize != math.MaxInt64 && !ignorePhysical {
-			return nil, errors.New("physical-size quota unsupported for shared parts")
+	if !ignorePhysical {
+		for _, q := range rules {
+			if q.PhysicalSize > 0 && q.PhysicalSize != math.MaxInt64 {
+				return nil, errors.New("physical-size quota unsupported for shared parts")
+			}
 		}
-		physical := q.PhysicalSize
-		if ignorePhysical {
-			physical = 0
-		}
-		out = append(out, &carbonserver.Quota{Pattern: q.Pattern, Namespaces: q.Namespaces, Metrics: q.Metrics, DataPoints: q.DataPoints, LogicalSize: q.LogicalSize, PhysicalSize: physical, Throughput: q.Throughput * int64(frequency/time.Minute), DroppingPolicy: carbonserver.ParseQuotaDroppingPolicy(q.DroppingPolicy), StatMetricPrefix: q.StatMetricPrefix})
 	}
-	return out, nil
+	return carbonserverQuotas(rules, frequency, ignorePhysical), nil
 }
 
 func v2QuotaMetric(name string, archives int, count int64) carbonserver.V2QuotaMetric {
