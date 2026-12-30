@@ -32,7 +32,8 @@ func (cfg PrometheusConfig) ValidateCompactCatalog() error {
 	}
 	if (cfg.RequireManagedCompact || cfg.reclaim != nil) &&
 		(cfg.BlockS3.CatalogPrefix != "" || cfg.RemoteRetentionWindow != 0 ||
-			cfg.reclaim != nil && (cfg.reclaim.seals || cfg.reclaim.guard != nil || !cfg.reclaim.manual)) {
+			cfg.reclaim != nil && (cfg.reclaim.seals || cfg.reclaim.guard != nil || !cfg.reclaim.manual ||
+				cfg.reclaim.expiryWindow < 0 || cfg.reclaim.expiryWindow > 0 && cfg.reclaim.destination == nil)) {
 		return errors.New("Prometheus compact-catalog-prefix is incompatible with reclamation outside dedicated compact proof fixtures")
 	}
 	return prompart.ValidateCompactCatalogPrefix(cfg.CompactCatalogPrefix, cfg.BlockS3.CatalogPrefix)
@@ -245,7 +246,7 @@ func (p *PrometheusStore) publishCompactCheckpoint(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	frontier := p.journalLease.CheckpointFrontier()
-	if frontier.Base.Compact && catalog.through.Load() <= frontier.Base.Catalog.Through &&
+	if frontier.RetainedBeforeMS == 0 && frontier.Base.Compact && catalog.through.Load() <= frontier.Base.Catalog.Through &&
 		(!catalog.managed || frontier.Checkpoint == frontier.Base.Through) {
 		return nil
 	}
@@ -256,10 +257,19 @@ func (p *PrometheusStore) publishCompactCheckpoint(ctx context.Context) error {
 	if anchor.Through != catalog.through.Load() || anchor.Through > frontier.Checkpoint {
 		return fmt.Errorf("%w: compact archive boundary %d disagrees with checkpoint %d", prompart.ErrS3CatalogCoverage, anchor.Through, frontier.Checkpoint)
 	}
+	if frontier.Base.Compact && anchor == frontier.Base.Catalog && frontier.Checkpoint == frontier.Base.Through {
+		return nil
+	}
 	target := frontier
-	if catalog.managed && frontier.Base.Compact && anchor.Through > frontier.Base.Catalog.Through &&
+	if catalog.managed && frontier.Base.Compact && anchor != frontier.Base.Catalog &&
 		anchor.Through <= frontier.Base.Through {
 		target.Checkpoint, target.Digest = frontier.Base.Through, frontier.Base.Link
+	}
+	if p.catalogExpiry != nil && frontier.RetainedBeforeMS != 0 && target.Checkpoint > frontier.Base.Through {
+		held, err := p.catalogExpiry.HoldsCompactExpiryBase(ctx, frontier.Base)
+		if err != nil || held {
+			return err
+		}
 	}
 	var retirement *promRetirementDraft
 	if catalog.managed {

@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -38,34 +40,56 @@ func (p *S3BlockPublisher) CompactCheckpointAnchor(ctx context.Context, prefix s
 // ahead of the pinned boundary supplies query data but does not retire loose
 // dependencies before the owner CAS.
 func (p *S3BlockPublisher) RestoreCompactCheckpointArchives(ctx context.Context, prefix string, owner v2part.PartID,
-	checkpoint uint64, anchor IntakeCatalogAnchor, dir func(uint64) string,
-) (uint64, map[string]int64, error) {
+	checkpoint uint64, anchor IntakeCatalogAnchor, retainedBeforeMS int64, dir func(uint64) string,
+) (uint64, map[string]int64, map[uint64]struct{}, error) {
 	if !validBlockUploadsPrefix(prefix) {
-		return 0, nil, fmt.Errorf("%w: owner checkpoint requires its compact catalog", ErrS3CatalogCoverage)
+		return 0, nil, nil, fmt.Errorf("%w: owner checkpoint requires its compact catalog", ErrS3CatalogCoverage)
 	}
 	s := p.catalogReadback()
 	c, err := s.committedCatalogMode(ctx, prefix, p.prefix, true)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	current := c.anchor(prefix, owner)
 	if anchor != (IntakeCatalogAnchor{}) {
 		if err := s.verifyCatalogAnchor(ctx, prefix, c, owner, anchor); err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 	}
 	if current.Through == 0 || current.Through > checkpoint {
-		return 0, nil, fmt.Errorf("%w: compact catalog frontier %d disagrees with checkpoint %d", ErrS3CatalogCoverage, current.Through, checkpoint)
+		return 0, nil, nil, fmt.Errorf("%w: compact catalog frontier %d disagrees with checkpoint %d", ErrS3CatalogCoverage, current.Through, checkpoint)
 	}
 	name := hex.EncodeToString(owner[:])
 	i, _ := c.root.owner(name)
+	o := c.root.Owners[i]
+	if o.RetainedBeforeMS > retainedBeforeMS {
+		return 0, nil, nil, ErrS3CatalogCoverage
+	}
 	ends := make(map[string]int64)
-	for _, g := range c.root.Owners[i].Generations {
-		if err := ctx.Err(); err != nil {
-			return 0, nil, err
+	maps.Copy(ends, o.SealedEnds)
+	var kept map[uint64]struct{}
+	if o.RetainedBeforeMS != 0 {
+		state, err := s.readCatalogState(ctx, prefix)
+		if err != nil {
+			return 0, nil, nil, err
 		}
-		if err := p.restoreCompactCheckpointArchive(ctx, prefix, name, owner, g, dir(g.Last)); err != nil {
-			return 0, nil, err
+		if err := s.verifyManagedCompactRoot(ctx, prefix, state.state, c.root, true); err != nil {
+			return 0, nil, nil, err
+		}
+		kept = make(map[uint64]struct{}, len(o.Generations))
+	}
+	for _, g := range o.Generations {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, nil, err
+		}
+		if err := p.restoreCompactCheckpointArchive(ctx, prefix, name, owner, g, dir(g.Last), kept != nil); err != nil {
+			return 0, nil, nil, err
+		}
+		if kept != nil {
+			if err := s.verifyCompactRecoveryGeneration(ctx, prefix, name, g); err != nil {
+				return 0, nil, nil, err
+			}
+			kept[g.Last] = struct{}{}
 		}
 		for _, t := range g.Tenants {
 			end := min(t.MaxMS, math.MaxInt64-1) + 1
@@ -74,28 +98,42 @@ func (p *S3BlockPublisher) RestoreCompactCheckpointArchives(ctx context.Context,
 			}
 		}
 	}
-	// Compact roots and their generations are immutable. An append by a
-	// different owner need not restart this owner's archive downloads.
-	return current.Through, ends, nil
+	// Managed omission can change the visible extent during an open.
+	if kept != nil {
+		if err := s.catalogStillCurrent(ctx, prefix, c); err != nil {
+			return 0, nil, nil, err
+		}
+	}
+	return current.Through, ends, kept, nil
 }
 
-func (p *S3BlockPublisher) restoreCompactCheckpointArchive(ctx context.Context, prefix, name string, owner v2part.PartID, g catalogGeneration, dir string) error {
+func (p *S3BlockPublisher) restoreCompactCheckpointArchive(ctx context.Context, prefix, name string, owner v2part.PartID, g catalogGeneration, dir string, strict bool) error {
 	pin, _ := catalogDigest(g.Manifest)
 	root, err := os.OpenRoot(dir)
 	if err == nil {
-		m, _, err := readFloatSealManifest(root, owner, g.First, g.Last, floatArchiveStream)
-		if err = errors.Join(err, root.Close()); err != nil {
-			return err
+		m, _, readErr := readFloatSealManifest(root, owner, g.First, g.Last, floatArchiveStream)
+		readErr = errors.Join(readErr, root.Close())
+		if readErr == nil {
+			raw, err := compactCatalogManifest(m)
+			readErr = err
+			if readErr == nil && sha256.Sum256(raw) != pin {
+				readErr = fmt.Errorf("%w: local archive %d differs from compact catalog", ErrS3Corrupt, g.Last)
+			}
 		}
-		raw, err := compactCatalogManifest(m)
-		if err != nil {
-			return err
+		if readErr == nil && strict {
+			view, err := OpenFloatArchive(ctx, dir, owner, g.First, g.Last, false)
+			readErr = errors.Join(err, view.Close())
+			if readErr == nil && !view.ExpiredParts().Empty() {
+				readErr = ErrS3CatalogCoverage
+			}
 		}
-		if sha256.Sum256(raw) != pin {
-			return fmt.Errorf("%w: local archive %d differs from compact catalog", ErrS3Corrupt, g.Last)
+		if readErr == nil || !strict {
+			return readErr
 		}
-		// The normal local archive opener verifies cached parts and expiry.
-		return nil
+		if err := QuarantineCompactCache(dir); err != nil {
+			return errors.Join(readErr, err)
+		}
+		err = os.ErrNotExist
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -121,7 +159,7 @@ func (p *S3BlockPublisher) restoreCompactCheckpointArchive(ctx context.Context, 
 // a cache-empty client, including the still-loose interval F+1 through C.
 // The loose interval above the compact frontier is a recovery dependency.
 func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix string, owner v2part.PartID,
-	base IntakeCheckpointBase, checkpoint uint64, boundary v2part.Digest,
+	base IntakeCheckpointBase, checkpoint uint64, boundary v2part.Digest, retainedBeforeMS int64,
 ) error {
 	s := p.catalogReadback()
 	c, err := s.committedCatalogMode(ctx, prefix, p.prefix, true)
@@ -139,21 +177,15 @@ func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix
 	if err := s.verifyManagedCompactRoot(ctx, prefix, state.state, c.root, true); err != nil {
 		return err
 	}
+	if c.root.Owners[0].RetainedBeforeMS > retainedBeforeMS {
+		return ErrS3CatalogCoverage
+	}
 	if err := s.verifyCatalogAnchor(ctx, prefix, c, owner, base.Catalog); err != nil {
 		return err
 	}
 	name := hex.EncodeToString(owner[:])
 	for _, g := range c.root.Owners[0].Generations {
-		pin, _ := catalogDigest(g.Manifest)
-		shard := catalogShard(prefix, name, g)
-		blocks, err := s.openFloatPublicationMode(ctx, shard, pin, name, g.First, g.Last, g.stream(), true)
-		if err != nil {
-			return err
-		}
-		if !slices.Equal(catalogTenants(blocks), g.Tenants) {
-			return errors.Join(ErrS3Corrupt, closeCatalogBlocks(blocks))
-		}
-		if err := closeCatalogBlocks(blocks); err != nil {
+		if err := s.verifyCompactRecoveryGeneration(ctx, prefix, name, g); err != nil {
 			return err
 		}
 	}
@@ -196,6 +228,19 @@ func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix
 	return s.catalogStillCurrent(ctx, prefix, c)
 }
 
+func (s *s3ReadSource) verifyCompactRecoveryGeneration(ctx context.Context, prefix, name string, g catalogGeneration) error {
+	pin, _ := catalogDigest(g.Manifest)
+	shard := catalogShard(prefix, name, g)
+	blocks, err := s.openFloatPublicationMode(ctx, shard, pin, name, g.First, g.Last, g.stream(), true)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(catalogTenants(blocks), g.Tenants) {
+		return errors.Join(ErrS3Corrupt, closeCatalogBlocks(blocks))
+	}
+	return closeCatalogBlocks(blocks)
+}
+
 func (s *s3ReadSource) verifyFloatRecoveryPart(ctx context.Context, key string, d partDescriptor, membership, late blob) error {
 	// The uncached part open authenticated the index and data frames.
 	minimum := uint64(len(ownerMembershipMagic))
@@ -225,4 +270,44 @@ func (s *s3ReadSource) verifyFloatRecoveryPart(ctx context.Context, key string, 
 		}
 	}
 	return nil
+}
+
+// QuarantineCompactCache moves a local entry out of the committed inventory.
+func QuarantineCompactCache(dir string) error {
+	quarantine := filepath.Join(filepath.Dir(filepath.Dir(dir)), "stale-compact-cache")
+	if err := os.MkdirAll(quarantine, 0700); err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(quarantine, filepath.Base(dir)+"-")
+	if err != nil {
+		return err
+	}
+	return os.Rename(dir, filepath.Join(staging, filepath.Base(dir)))
+}
+
+// RestoreCompactTailSeal checks the authoritative closure even if the
+// local path exists. A mismatched cache can be replaced from that closure.
+func (p *S3BlockPublisher) RestoreCompactTailSeal(ctx context.Context, dir string, owner v2part.PartID, first, last uint64) error {
+	s, key := p.catalogReadback(), p.sealKey(owner, last)
+	pin, err := s.readUploadSlot(ctx, key)
+	if err != nil {
+		return err
+	}
+	blocks, err := s.openFloatPublicationMode(ctx, key, pin, hex.EncodeToString(owner[:]), first, last, floatIntakeStream, true)
+	if err := errors.Join(err, closeCatalogBlocks(blocks)); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(dir); err == nil {
+		view, openErr := OpenFloatSeal(ctx, dir, owner, first, last, false)
+		openErr = errors.Join(openErr, view.Close())
+		if openErr == nil && view.ManifestDigest() == pin && view.ExpiredParts().Empty() {
+			return nil
+		}
+		if err := QuarantineCompactCache(dir); err != nil {
+			return errors.Join(openErr, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return p.RestoreIntakeSeal(ctx, dir, owner, first, last)
 }

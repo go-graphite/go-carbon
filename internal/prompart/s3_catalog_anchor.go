@@ -131,6 +131,9 @@ func (s *s3ReadSource) verifyCatalogClosureAfter(ctx context.Context, prefix str
 			shard := catalogShard(prefix, name, g)
 			pin, _ := catalogDigest(g.Manifest)
 			err = holdCatalogPublication(held, shard, pin, blocks)
+			if err == nil && c.root.CompactOnly {
+				err = s.holdCompactRecoveryObjects(ctx, shard, name, g, held)
+			}
 		}
 		if err := errors.Join(err, closeCatalogBlocks(blocks)); err != nil {
 			return err

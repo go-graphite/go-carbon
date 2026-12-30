@@ -157,14 +157,14 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 			anchor = frontier.Base.Catalog
 			p.archive.compactBaseThrough = anchor.Through
 		}
-		through, ends, err := p.blockPublication.publisher.RestoreCompactCheckpointArchives(ctx, catalog.prefix, p.id,
-			frontier.Checkpoint, anchor, func(last uint64) string {
+		through, ends, kept, err := p.blockPublication.publisher.RestoreCompactCheckpointArchives(ctx, catalog.prefix, p.id,
+			frontier.Checkpoint, anchor, frontier.RetainedBeforeMS, func(last uint64) string {
 				return filepath.Join(p.archive.dir, promSequence("archive", last))
 			})
 		if err != nil {
 			return err
 		}
-		p.archive.compactRestoredThrough = through
+		p.archive.compactRestoredThrough, p.archive.compactRetained = through, kept
 		catalog.through.Store(through)
 		p.reader.RestoreFloatSealEnds(ends)
 	}
@@ -254,7 +254,10 @@ func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, req
 		return err
 	}
 	var archivedThrough uint64
-	if floor != 0 || p.archive.compactRestoredThrough != 0 {
+	if p.archive.compactRetained != nil {
+		archivedThrough = p.archive.compactRestoredThrough
+		p.archive.compactTail = make(map[uint64]struct{})
+	} else if floor != 0 || p.archive.compactRestoredThrough != 0 {
 		archives, err := promCommittedFiles(p.archive.dir, "archive", true)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -309,12 +312,17 @@ func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, req
 			}
 		} else {
 			restore := outbox.publisher.RestoreIntakeSeal
-			if p.writerCache != nil && last <= frontier.Checkpoint {
+			if p.archive.compactRetained != nil {
+				restore = outbox.publisher.RestoreCompactTailSeal
+			} else if p.writerCache != nil && last <= frontier.Checkpoint {
 				restore = outbox.publisher.RestoreIntakeSealReference
 			}
 			if err := restore(ctx, dir, p.id, through+1, last); err != nil {
 				return fmt.Errorf("restore S3 seal %d: %w", last, err)
 			}
+		}
+		if p.archive.compactTail != nil {
+			p.archive.compactTail[last] = struct{}{}
 		}
 		through = last
 		foundCheckpoint = foundCheckpoint || last == frontier.Checkpoint

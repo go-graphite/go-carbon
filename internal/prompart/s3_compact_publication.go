@@ -23,6 +23,10 @@ func (p *S3BlockPublisher) holdCompactPublication(ctx context.Context, prefix, s
 	if err := s.verifyManagedCompactRoot(ctx, prefix, receipt.state, catalog, true); err != nil {
 		return err
 	}
+	proof := receipt.state.Compact
+	if batch := proof.Expiry; batch != nil && proof.Base.Catalog.Root == mustCatalogPin(batch.Before) {
+		return ErrS3CatalogCoverage
+	}
 	held := map[string]struct{}{s3ObjectKey(shard, "manifest", pin): {}}
 	for _, end := range m.VerifiedArchive.SealEnds {
 		held[p.sealKey(m.Source.Incarnation, end)] = struct{}{}

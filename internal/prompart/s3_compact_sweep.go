@@ -11,18 +11,20 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"golang.org/x/sync/errgroup"
 )
 
 type compactDeleteMark struct {
-	Version     int
-	Cohort      string
-	Scope       v2part.Digest
-	HoldSerial  uint64
-	PrimaryETag string `json:",omitempty"`
-	MirrorETag  string `json:",omitempty"`
+	Version          int
+	Cohort           string
+	Scope            v2part.Digest
+	MirrorHoldSerial uint64 `json:",omitempty"`
+	HoldSerial       uint64
+	PrimaryETag      string `json:",omitempty"`
+	MirrorETag       string `json:",omitempty"`
 }
 
 var errCompactProofIdentity = errors.New("compact proof object missing or replaced")
@@ -403,8 +405,15 @@ func (r *IntakeReclaimer) verifyCompactRemainder(ctx context.Context, plan intak
 }
 
 func (r *IntakeReclaimer) verifyCompactPage(ctx context.Context, keys []intakeDeleteKey, attempted bool) error {
+	j := r.lease.journal
+	return verifyRetentionPage(ctx, j.client, j.bucket, j.timeout, keys, attempted)
+}
+
+func verifyRetentionPage(ctx context.Context, client *s3.Client, bucket string, timeout time.Duration,
+	keys []intakeDeleteKey, attempted bool,
+) error {
 	for _, ref := range keys {
-		object, err := r.head(ctx, ref.Key)
+		object, err := headRetentionObject(ctx, client, bucket, timeout, ref.Key)
 		if attempted && errors.Is(err, fs.ErrNotExist) {
 			continue // Only a recorded in-flight page can resume from absence.
 		}
@@ -444,6 +453,10 @@ func (r *IntakeReclaimer) deleteCompactPage(ctx context.Context, frontier Intake
 		end := cursor.PageEnd
 		if !attempted {
 			end = min(cursor.Next+retentionDeleteBatch, len(plan.Keys))
+			if plan.Compact.Phase == compactBaseProofs && plan.Before.Base.Through == plan.After.Through &&
+				plan.Keys[cursor.Next].Key == intakeBaseKey(r.checkpoint, r.owner, plan.Before.Base) {
+				end = cursor.Next + 1 // Close discovery before its shards.
+			}
 			if plan.Compact.Loose != nil {
 				for i := cursor.Next + 1; i < end; i++ {
 					if compactLooseKeyRank(plan.SealSlot, plan.SealManifest, plan.Keys[i].Key) !=

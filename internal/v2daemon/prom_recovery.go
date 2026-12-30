@@ -221,6 +221,17 @@ func (p *PrometheusStore) recover(ctx context.Context) error {
 	if floor := p.archive.compactBaseThrough; floor != 0 {
 		generations = afterCompactBase(generations, floor)
 	}
+	if p.archive.compactTail != nil {
+		kept := generations[:0]
+		for _, file := range generations {
+			if _, keep := p.archive.compactTail[file.sequence]; keep {
+				kept = append(kept, file)
+			} else if err := prompart.QuarantineCompactCache(file.path); err != nil {
+				return err
+			}
+		}
+		generations = kept
+	}
 	if p.retainedSealStarts != nil {
 		retained := generations[:0]
 		for _, file := range generations {

@@ -270,6 +270,12 @@ func (p *S3BlockPublisher) SetCatalogRetentionHold(ctx context.Context, prefix, 
 	if len(keys) != 0 && !hold.valid() {
 		return errors.New("invalid managed catalog hold")
 	}
+	if proof := receipt.state.Compact; proof != nil && len(hold.Keys) != 0 &&
+		(hold.Kind != receipt.state.Holds[name].Kind || !slices.Equal(hold.Keys, receipt.state.Holds[name].Keys)) {
+		if err := s.verifyNewCompactHold(ctx, prefix, p.prefix, receipt.state, hold); err != nil {
+			return err
+		}
+	}
 	for _, key := range hold.Keys {
 		if compact := receipt.state.Compact; compact != nil && (compact.closedProofKey(key) || compact.closedLooseKey(p.prefix, key)) {
 			return fmt.Errorf("%w: proof %q can no longer acquire a hold", ErrS3CatalogCoverage, key)
