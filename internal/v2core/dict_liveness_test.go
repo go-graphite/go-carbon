@@ -11,10 +11,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2dict"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -24,11 +26,12 @@ import (
 // dictLiveness is a one-owner ID-keyed store whose inactivity expiry
 // expires names under "dead." after a minute idle and never "keep." names.
 type dictLiveness struct {
-	t    *testing.T
-	root string
-	cfg  coreConfig
-	now  time.Time
-	e    *Engine
+	t       *testing.T
+	root    string
+	cfg     coreConfig
+	now     time.Time
+	e       *Engine
+	publish func(PendingView)
 	// bound holds the packed IDs this process admitted, as a producer
 	// caches them: a bound name writes without admission.
 	bound map[string]uint64
@@ -40,6 +43,11 @@ const (
 )
 
 func newDictLiveness(t *testing.T) *dictLiveness {
+	return newDictLivenessPublishing(t, nil)
+}
+
+func newDictLivenessPublishing(t *testing.T, publish func(PendingView)) *dictLiveness {
+	t.Helper()
 	v2part.IDKeys.Store(true)
 	t.Cleanup(func() { v2part.IDKeys.Store(false) })
 	t.Setenv("CORE_MERGE_WORKERS", "0")
@@ -47,7 +55,7 @@ func newDictLiveness(t *testing.T) *dictLiveness {
 	cfg.Shards, cfg.Producers, cfg.Owners = 1, 1, 1
 	cfg.Rollups = true
 	cfg.SealInterval = time.Hour
-	l := &dictLiveness{t: t, root: t.TempDir(), cfg: cfg, now: time.Unix(1794700800, 0)}
+	l := &dictLiveness{t: t, root: t.TempDir(), cfg: cfg, now: time.Unix(1794700800, 0), publish: publish}
 	l.open()
 	return l
 }
@@ -61,6 +69,15 @@ func (l *dictLiveness) open() {
 			return strings.HasPrefix(string(p.Name), "dead.")
 		},
 		ExpiryTTL: expiryWindow(time.Minute),
+	}
+	if l.publish != nil {
+		hooks.PublishPending = func(_ int, pin *pebble.Snapshot, v PendingView, _ uint64, _ *RollupInventory) error {
+			l.publish(v)
+			if pin != nil {
+				return pin.Close()
+			}
+			return nil
+		}
 	}
 	e, err := Open(l.root, l.cfg, hooks)
 	if err != nil {
@@ -195,11 +212,35 @@ func (l *dictLiveness) expiredInParts(name string) bool {
 // identity, the producer binding and every row stay the name's; it survives
 // a restart. A live name keeps its ID.
 func TestDictLivenessExpiry(t *testing.T) {
+	// Give the new name a slot in the expired name's packed row page.
+	var newName string
+	for i := 0; ; i++ {
+		newName = fmt.Sprintf("keep.new.%d", i)
+		if v2part.Route(v2part.ID(newName)) == v2part.Route(dictLiveDead) {
+			break
+		}
+	}
 	for _, revive := range []string{"in-process", "after-restart"} {
 		t.Run(revive, func(t *testing.T) {
-			l := newDictLiveness(t)
+			var mu sync.Mutex
+			fresh := make(map[uint64]bool)
+			l := newDictLivenessPublishing(t, func(v PendingView) {
+				mu.Lock()
+				defer mu.Unlock()
+				v.NewNames(func(_, id uint64) { fresh[id] = true })
+			})
 			defer l.cleanup()
+			checkFresh := func(want ...uint64) {
+				t.Helper()
+				mu.Lock()
+				defer mu.Unlock()
+				if len(fresh) != len(want) || slices.ContainsFunc(want, func(id uint64) bool { return !fresh[id] }) {
+					t.Fatalf("published fresh IDs %v, want %v", fresh, want)
+				}
+				clear(fresh)
+			}
 			l.write(dictLiveDead, dictLiveKeep)
+			checkFresh(l.packed(dictLiveDead), l.packed(dictLiveKeep))
 			old, ok := l.live("dead.a")
 			keep, keepOK := l.live("keep.b")
 			if !ok || !keepOK {
@@ -232,7 +273,14 @@ func TestDictLivenessExpiry(t *testing.T) {
 			} else if _, bound := l.bound["dead.a"]; !bound {
 				t.Fatal("the producer binding of dead.a was dropped")
 			}
-			l.write(dictLiveDead)
+			l.write(dictLiveDead, newName)
+			newID := l.packed(newName)
+			revivedSlot := l.e.ApplicationPolicy(identity).slot
+			newSlot := l.e.ApplicationPolicy(newID).slot
+			if revivedSlot>>8 != newSlot>>8 || revivedSlot == newSlot {
+				t.Fatalf("expected distinct slots in one packed page, got %d and %d", revivedSlot, newSlot)
+			}
+			checkFresh(newID)
 			revived := func(when string) {
 				t.Helper()
 				if id, ok := l.live("dead.a"); !ok || id != old {

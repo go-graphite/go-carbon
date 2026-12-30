@@ -77,6 +77,30 @@ type mergeNames struct {
 	// current dictionary ID; nil reads every ID from the dictionary.
 	identities *PolicyCatalog
 	name       []byte
+	// The merge visits packed IDs in order, reusing this catalog page
+	// across metric runs.
+	page     *policyVPage
+	group    v2part.Group
+	sameDict bool
+}
+
+func (n *mergeNames) loadIdentity(k *v2part.Key, metaID uint64) *PolicyIdentity {
+	c := n.identities
+	d := c.partDict()
+	if d == nil {
+		return c.lookup(metaID)
+	}
+	group, err := c.GroupIndex(k.Group)
+	if err != nil {
+		return c.lookup(metaID)
+	}
+	n.page = c.packedPage(PackID(group, k.VShard, k.Local), false)
+	n.group = k.Group
+	n.sameDict = d == n.dict
+	if n.page == nil {
+		return nil
+	}
+	return n.page.ids[k.Local&255].Load()
 }
 
 // live reports whether the merge keeps ID-keyed metric k: its ID is a
@@ -89,18 +113,25 @@ type mergeNames struct {
 // a lost or foreign dictionary must not delete data. Without a dictionary
 // every metric is kept.
 //
-// The common case reads no dictionary: the identity of the envelope's
-// numeric ID (metaID) holds k's ID as its current one, set by the seal that
-// appended the name or by a read that resolved it.
-func (n *mergeNames) live(k v2part.Key, metaID uint64) (bool, error) {
+// The common case uses the packed catalog page's dictionary binding bits.
+// Unconfirmed packed IDs and older numeric IDs retain the identity hint
+// and dictionary checks.
+func (n *mergeNames) live(k *v2part.Key, metaID uint64) (bool, error) {
 	if n.dict == nil || !k.ByID {
 		return true, nil
 	}
 	if n.identities != nil {
-		if id, err := n.identities.keyEngineID(metaID, k); err == nil {
-			metaID = id
+		var h *PolicyIdentity
+		base := uint64(k.VShard)<<32 | uint64(k.Local&^255)
+		if p := n.page; p != nil && p.base&(1<<48-1) == base && n.group == k.Group {
+			if n.sameDict && p.dictBound[k.Local>>6&3].Load()&(uint64(1)<<(k.Local&63)) != 0 {
+				return true, nil
+			}
+			h = p.ids[k.Local&255].Load()
+		} else {
+			h = n.loadIdentity(k, metaID)
 		}
-		if h := n.identities.lookup(metaID); h != nil && h.dictID.Load() == k.Local+1 {
+		if h != nil && h.dictID.Load() == k.Local+1 {
 			return true, nil
 		}
 	}

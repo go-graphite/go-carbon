@@ -670,7 +670,7 @@ func mergeParts(ctx context.Context, dir, path string, inputs []v2part.Descripto
 		for len(h) > 0 && h[0].key.VShard == c.key.VShard && bytes.Equal(h[0].metricName(), c.metricName()) {
 			members = append(members, heap.Pop(&h).(*mergeCursor))
 		}
-		if live, e := names.live(c.key, c.metadata.ID); e != nil {
+		if live, e := names.live(&c.key, c.metadata.ID); e != nil {
 			return v2part.Descriptor{}, e
 		} else if !live {
 			if err = nextMetric(); err != nil {

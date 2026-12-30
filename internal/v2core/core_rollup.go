@@ -101,6 +101,10 @@ type coreRollups struct {
 	// names maps installed fingerprints to owner slots without reading name
 	// bytes. pendingNames holds this plan's fresh fingerprints and stages.
 	names namefp.Table
+	// installedRows is the installed subset of the catalog's packed row
+	// pages. A page is present only if this owner has installed a name in
+	// it. Expiry preserves membership, just as it preserves owner metadata.
+	installedRows map[uint32][4]uint64
 	// stages is the seal's pointer-free work list; stageMetrics[i] is the
 	// metric of stages[i], the only pointer per stage.
 	stages       []rollupStage
@@ -186,6 +190,15 @@ func (r *coreRollups) install(id uint64, m *PolicyIdentity, meta metricMetadata)
 	m.ownerSlot.Store(s + 1)
 	if old != m {
 		r.names.Put(m.fingerprint(), s)
+		if m.slot != 0 && m.catalog == r.identities {
+			if r.installedRows == nil {
+				r.installedRows = make(map[uint32][4]uint64)
+			}
+			page := m.slot >> 8
+			bits := r.installedRows[page]
+			bits[m.slot>>6&3] |= uint64(1) << (m.slot & 63)
+			r.installedRows[page] = bits
+		}
 	}
 	if r.expire != nil {
 		r.resolveTTL(s, m, r.clock())
@@ -429,10 +442,9 @@ func (r *coreRollups) pendingMetadataDue(h *pendingHead, lookup func(uint64) *Ap
 	return false
 }
 
-// noteNewNames classifies only newly appended positions. The existing sorted
-// runs recognize IDs classified by earlier publications and keep first
-// catalog reads in numeric order. Metadata maintenance shares this result. Names
-// retain metadata through expiry; move adoption and renumber preserve membership.
+// noteNewNames classifies only newly appended positions. Packed row pages
+// skip installed names before catalog resolution. The sorted runs recognize
+// IDs classified by earlier publications. Metadata maintenance shares this result.
 // The caller excludes Commit (the owner loop, or sealPubMu).
 func (r *coreRollups) noteNewNames(h *pendingHead, lookup func(uint64) *ApplicationPolicy) {
 	if h.freshScanned == h.n {
@@ -467,6 +479,12 @@ func (r *coreRollups) noteNewNames(h *pendingHead, lookup func(uint64) *Applicat
 	// Cursors merge the new IDs against already classified runs. They are
 	// iterator positions only; the existing runs remain the sole pending index.
 	cursors := make([]int, len(v.runs))
+	var installedRows map[uint32][4]uint64
+	if r != nil {
+		installedRows = r.installedRows
+	}
+	var page uint32
+	var installed [4]uint64
 	for ri, run := range v.runs {
 		if run.hi <= h.freshScanned {
 			continue
@@ -475,6 +493,14 @@ func (r *coreRollups) noteNewNames(h *pendingHead, lookup func(uint64) *Applicat
 		var prev uint64
 		have := false
 		for _, key := range run.keys {
+			// Run keys sort on row ID, so rows in a page share one lookup.
+			slot := uint32(key >> 32)
+			if next := slot >> 8; next != page {
+				page, installed = next, installedRows[next]
+			}
+			if installed[slot>>6&3]&(uint64(1)<<(slot&63)) != 0 {
+				continue
+			}
 			pos, id := int(uint32(key)), key>>32
 			if have && prev == id {
 				continue

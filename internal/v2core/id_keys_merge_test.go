@@ -82,6 +82,23 @@ func TestIDKeyedMergeMatchesNameKeyed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	catalog := &PolicyCatalog{}
+	catalog.dict.Store(dict)
+	groupID, err := catalog.GroupIndex(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, local := range ids {
+		policy, err := EncodeRollupPolicy(RollupPolicy{Name: name, Group: group, Config: config})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := catalog.intern(PackID(groupID, v2part.Route(name), local), string(name), policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.rememberDictID(local)
+	}
 	nameDir, idDir := t.TempDir(), t.TempDir()
 	for _, dir := range []string{nameDir, idDir} {
 		if err = os.Mkdir(filepath.Join(dir, "parts"), 0700); err != nil {
@@ -226,9 +243,15 @@ func TestIDKeyedMergeMatchesNameKeyed(t *testing.T) {
 		}
 		install(nameDir, path, d)
 		path = filepath.Join(idDir, "merged.sst")
-		di, err := mergeParts(context.Background(), idDir, path, idIn, retire, 0, true, nil, dict, nil)
+		di, err := mergeParts(context.Background(), idDir, path, idIn, retire, 0, true, nil, dict, catalog)
 		if err != nil {
 			t.Fatalf("merge %d: %v", merges, err)
+		}
+		if merges == 1 {
+			direct, err := mergeParts(context.Background(), idDir, filepath.Join(idDir, "merged-direct.sst"), idIn, retire, 0, true, nil, dict, nil)
+			if err != nil || di.SHA256 != direct.SHA256 {
+				t.Fatalf("packed catalog merge SHA %x, dictionary-only merge SHA %x, error %v", di.SHA256, direct.SHA256, err)
+			}
 		}
 		install(idDir, path, di)
 		if di.DictGeneration != generation || !partsformat.IsIDKey(di.FirstKey) {
@@ -305,7 +328,7 @@ func TestIDKeyedMergeMatchesNameKeyed(t *testing.T) {
 	}
 	next = v2part.PartID{0xA5, 3} // m3i's part, so rows compare byte for byte
 	path := filepath.Join(idDir, "deleted.sst")
-	dd, err := mergeParts(context.Background(), idDir, path, []v2part.Descriptor{m1i, m2i, latei}, 0, 0, true, nil, dict, nil)
+	dd, err := mergeParts(context.Background(), idDir, path, []v2part.Descriptor{m1i, m2i, latei}, 0, 0, true, nil, dict, catalog)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +340,7 @@ func TestIDKeyedMergeMatchesNameKeyed(t *testing.T) {
 		t.Fatal("revive", e, err)
 	}
 	path = filepath.Join(idDir, "revived.sst")
-	dd, err = mergeParts(context.Background(), idDir, path, []v2part.Descriptor{m1i, m2i, latei}, 0, 0, true, nil, dict, nil)
+	dd, err = mergeParts(context.Background(), idDir, path, []v2part.Descriptor{m1i, m2i, latei}, 0, 0, true, nil, dict, catalog)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,8 +393,8 @@ func TestMergeNamesCatalogLive(t *testing.T) {
 	if err != nil || cur.ID != old.ID {
 		t.Fatalf("revival: ID %d -> %d, %v", old.ID, cur.ID, err)
 	}
-	key := func(id uint32) v2part.Key {
-		return v2part.Key{Group: h.policy.Group, VShard: vshard, ByID: true, Local: id}
+	key := func(id uint32) *v2part.Key {
+		return &v2part.Key{Group: h.policy.Group, VShard: vshard, ByID: true, Local: id}
 	}
 	n := mergeNames{dict: dict, identities: cat}
 	for _, c := range []struct {
@@ -401,5 +424,40 @@ func TestMergeNamesCatalogLive(t *testing.T) {
 	h.dictID.Store(cur.ID + 1)
 	if live, err := (&mergeNames{dict: empty, identities: cat}).live(key(cur.ID), 7); err != nil || !live {
 		t.Fatalf("catalog hint not used: %v %v", live, err)
+	}
+}
+
+func TestMergeNamesPackedPage(t *testing.T) {
+	cat := packedTestCatalog(t, t.TempDir())
+	group, err := cat.GroupIndex("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const shard, local = 123, 17
+	page := cat.packedPage(PackID(group, shard, local), true)
+	h := &PolicyIdentity{}
+	h.dictID.Store(local + 1)
+	page.ids[local].Store(h)
+	n := mergeNames{dict: cat.partDict(), identities: cat}
+	current := v2part.Key{Group: "test", VShard: shard, ByID: true, Local: local}
+	if live, err := n.live(&current, 0); err != nil || !live {
+		t.Fatalf("packed catalog hint not used: live=%v err=%v", live, err)
+	}
+	for _, k := range []v2part.Key{
+		{Group: "test", VShard: shard, ByID: true, Local: local + 1},
+		{Group: "test", VShard: shard, ByID: true, Local: local + 256},
+		{Group: "test", VShard: shard + 1, ByID: true, Local: local},
+		{Group: "other", VShard: shard, ByID: true, Local: local},
+	} {
+		if live, err := n.live(&k, 0); live || err == nil || !strings.Contains(err.Error(), "never assigned") {
+			t.Fatalf("unknown key %+v: live=%v err=%v", k, live, err)
+		}
+		if live, err := n.live(&current, 0); err != nil || !live {
+			t.Fatalf("packed catalog hint after page change: live=%v err=%v", live, err)
+		}
+	}
+	h.dictID.Store(0)
+	if live, err := n.live(&current, 0); live || err == nil || !strings.Contains(err.Error(), "never assigned") {
+		t.Fatalf("cached page reused a cleared hint: live=%v err=%v", live, err)
 	}
 }

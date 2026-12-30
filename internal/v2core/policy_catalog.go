@@ -38,9 +38,8 @@ type PolicyIdentity struct {
 	// dictID is 1 + the name's ID in the store dictionary (ID-keyed parts)
 	// once a seal or a read resolved it, 0 before. It fills the padding after
 	// route (0 B per name) and outlives the planner's per-owner state, so a
-	// name is appended to the dictionary once per process; cold reads
-	// resolve its bytes there. Merges treat it as the name's live ID,
-	// so a dictionary Delete of the name must clear it.
+	// name is appended to the dictionary once per process and cold reads
+	// resolve its bytes there. An expired name still owns its dictionary ID.
 	dictID atomic.Uint32
 	// slot is this process's dense head row ID for a packed identity, from
 	// 1, 0 for a NumericID identity (whose row ID is its ID). It fills the
@@ -139,7 +138,12 @@ func (h *PolicyIdentity) withName(name string) *PolicyIdentity {
 // A reader that loaded the old pointer keeps those bytes alive on its stack.
 func (h *PolicyIdentity) rememberDictID(id uint32) {
 	h.dictID.Store(id + 1)
-	if h.catalog.partDict() != nil {
+	if c := h.catalog; c.partDict() != nil {
+		if h.slot != 0 && id == uint32(h.id) {
+			// publish installed the page before exposing the identity.
+			p := c.rowPage(uint64(h.slot >> 8))
+			p.dictBound[id>>6&3].Or(uint64(1) << (id & 63))
+		}
 		h.name.Store(nil)
 	}
 }
