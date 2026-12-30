@@ -75,11 +75,8 @@ func (d *s3PublicationDiscovery) refreshCatalog(ctx context.Context, r *Reader, 
 				}
 			}
 			if openErr == nil {
-				var managed *committedCatalog
-				if state.etag != "" {
-					managed = &committedCatalog{pointer: pointer, root: required, etag: etag}
-				}
-				openErr = d.installCatalogMounts(ctx, r, mounts, workers, managed, state)
+				current := &committedCatalog{pointer: pointer, root: required, etag: etag}
+				openErr = d.installCatalogMounts(ctx, r, mounts, workers, current, state)
 			}
 			if openErr == nil {
 				c.current, c.pin = required, pointer.Root
@@ -101,7 +98,7 @@ func (d *s3PublicationDiscovery) refreshCatalog(ctx context.Context, r *Reader, 
 	// view with a short legacy inventory once covered slots are removed.
 	mounts, fallbackErr := d.legacyCatalogMounts(ctx, c.current, required)
 	if fallbackErr == nil {
-		fallbackErr = d.installCatalogMounts(ctx, r, mounts, workers, nil, catalogStateReceipt{})
+		fallbackErr = d.installCatalogMounts(ctx, r, mounts, workers, nil, state)
 	}
 	if fallbackErr != nil {
 		return errors.Join(err, fallbackErr)
@@ -251,12 +248,9 @@ func (d *s3PublicationDiscovery) installCatalogMounts(ctx context.Context, r *Re
 			return err
 		}
 	}
-	var lease *catalogReadLease
-	if managed != nil {
-		lease, err = d.pinCatalogSnapshot(ctx, *managed, mounts, state)
-		if err != nil {
-			return err
-		}
+	lease, err := d.pinCatalogSnapshot(ctx, managed, mounts, state)
+	if err != nil {
+		return err
 	}
 	if !changed && len(loaded) == 0 {
 		r.mu.Lock()

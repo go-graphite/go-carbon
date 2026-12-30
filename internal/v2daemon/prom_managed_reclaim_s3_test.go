@@ -70,6 +70,7 @@ func (s *journalObjectTestServer) catalogTestDeleteCalls() int {
 }
 
 func TestPrometheusS3ManagedReclaimRefusesInvalidCatalog(t *testing.T) {
+	t.Parallel()
 	objects, _, p, stale := managedReclaimFixture(t)
 	verified := objects.snapshot()[managedTestCurrent]
 	before := p.journalLease.CheckpointFrontier()
@@ -147,6 +148,7 @@ func managedReclaimWire(t *testing.T, r *prompart.Reader) []byte {
 }
 
 func TestPrometheusS3ManagedReclaimColdRestore(t *testing.T) {
+	t.Parallel()
 	objects, cfg, p, _ := managedReclaimFixture(t)
 	before := managedReclaimWire(t, p.Reader())
 	keys := reclaimTestProofs(objects.snapshot(), 2)
@@ -246,6 +248,7 @@ func managedTestObjectKind(key string) string {
 }
 
 func TestPrometheusS3ManagedReclaimVerifiesDestination(t *testing.T) {
+	t.Parallel()
 	objects, cfg, p, _ := managedReclaimFixture(t)
 	require(t, p.publishFullCheckpoint(t.Context(), 2))
 	require(t, p.sweepRemoteProofs(t.Context()))
@@ -297,6 +300,7 @@ func TestPrometheusS3ManagedReclaimVerifiesDestination(t *testing.T) {
 }
 
 func TestPrometheusS3ManagedReclaimAdoptsLegacyBase(t *testing.T) {
+	t.Parallel()
 	objects, cfg, p, _ := managedReclaimFixture(t)
 	require(t, p.Close())
 	objects.advanceRetentionTime(2 * time.Second)

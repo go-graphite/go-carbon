@@ -19,6 +19,7 @@ import (
 )
 
 func TestS3CatalogReaderPinSurvivesSwapAndGrace(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	var serverTime atomic.Int64
 	serverTime.Store(1_800_000_000)
@@ -166,6 +167,56 @@ func TestS3CatalogReaderPinSurvivesSwapAndGrace(t *testing.T) {
 	}
 }
 
+func TestS3CatalogOwnerAnchorPreservesRecovery(t *testing.T) {
+	f := newCatalogFixture(t)
+	id := v2part.PartID{1}
+	recovery := strings.Repeat("a", 64)
+	prior := queryCatalog{
+		Seals: f.config.BlockUploadsPrefix,
+		Owners: []catalogOwner{{
+			catalogFloor: catalogFloor{Owner: hex.EncodeToString(id[:]), LooseAfter: 1},
+			Generations: []catalogGeneration{{
+				First: 1, Last: 1, Precedence: 1, Revision: 1,
+				Manifest: strings.Repeat("b", 64), Recovery: recovery,
+			}},
+		}},
+	}
+	raw, pin, err := catalogRootBytes(prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.mu.Lock()
+	f.store.objects[catalogRoot+testCatalog+"/root/"+hex.EncodeToString(pin[:])] = raw
+	f.store.mu.Unlock()
+	anchor := IntakeCatalogAnchor{Scope: catalogScope(testCatalog, prior.Seals), Root: pin, Through: 1}
+
+	for _, tc := range []struct {
+		name, recovery string
+		want           error
+	}{
+		{name: "preserved", recovery: recovery},
+		{name: "changed", recovery: strings.Repeat("c", 64), want: ErrS3CatalogCoverage},
+		{name: "dropped", want: ErrS3CatalogCoverage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := queryCatalog{Seals: prior.Seals, Owners: slices.Clone(prior.Owners)}
+			current.Owners[0].Generations = slices.Clone(prior.Owners[0].Generations)
+			g := &current.Owners[0].Generations[0]
+			g.Revision++
+			g.Manifest = strings.Repeat("d", 64)
+			g.Recovery = tc.recovery
+			_, currentPin, err := catalogRootBytes(current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := committedCatalog{root: current, pointer: catalogPointer{Root: hex.EncodeToString(currentPin[:])}}
+			if err := f.writer.source.verifyCatalogAnchor(t.Context(), testCatalog, c, id, anchor); !errors.Is(err, tc.want) {
+				t.Fatalf("verify amended catalog against owner anchor: got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestS3CatalogOwnerRecordMaximumWidth(t *testing.T) {
 	c := &intakeCheckpointLease{binding: v2part.Digest{1}, IntakeCheckpointFrontier: IntakeCheckpointFrontier{
 		Owner: v2part.PartID{2}, Journal: ^uint64(0) - 1, Checkpoint: ^uint64(0) - 2, Digest: v2part.Digest{3},
@@ -174,13 +225,62 @@ func TestS3CatalogOwnerRecordMaximumWidth(t *testing.T) {
 			Catalog: IntakeCatalogAnchor{Scope: v2part.Digest{8}, Root: v2part.Digest{9}, Through: ^uint64(0) - 1}},
 	}}
 	token := strings.Repeat("x", 26)
-	raw := c.appendOwner([]byte(token))
-	if len(raw)+len("released ") > intakeCheckpointOwnerLimit {
-		t.Fatalf("maximum owner record exceeds read limit: %d", len(raw))
+	for _, first := range []uint64{0, c.Base.Through + 1} {
+		c.Base.FirstLoose = first
+		raw := c.appendOwner([]byte(token))
+		if len(raw)+len("released ") > intakeCheckpointOwnerLimit {
+			t.Fatalf("maximum owner record exceeds read limit: %d", len(raw))
+		}
+		parsed := &intakeCheckpointLease{binding: c.binding}
+		if got, err := parseIntakeCheckpointOwner(string(raw), parsed, false); err != nil || got != token ||
+			parsed.IntakeCheckpointFrontier != c.IntakeCheckpointFrontier {
+			t.Fatalf("owner catalog anchor round trip: %+v, %v", parsed.IntakeCheckpointFrontier, err)
+		}
 	}
-	parsed := &intakeCheckpointLease{binding: c.binding}
-	if got, err := parseIntakeCheckpointOwner(string(raw), parsed, false); err != nil || got != token ||
-		parsed.IntakeCheckpointFrontier != c.IntakeCheckpointFrontier {
-		t.Fatalf("owner catalog anchor round trip: %+v, %v", parsed.IntakeCheckpointFrontier, err)
+}
+
+func TestS3CatalogMigratesLooseReaderPin(t *testing.T) {
+	f := newCatalogFixture(t)
+	id := v2part.PartID{1}
+	f.publish(t, id, 1, 1, "one", points.Point{Timestamp: 10, Value: 1})
+	d := &s3PublicationDiscovery{source: f.writer.source, prefix: f.config.BlockUploadsPrefix, timeout: time.Second,
+		loaded: make(map[string]struct{}), catalog: &s3CatalogDiscovery{prefix: testCatalog}}
+	r := newReader(ReaderOptions{})
+	defer r.Close()
+	if err := d.refresh(t.Context(), r, 1); err != nil {
+		t.Fatal(err)
+	}
+	slot := f.writer.sealKey(id, 1)
+	if r.catalogLease == nil || d.catalog.pin != "" || len(d.catalog.mounted) != 1 {
+		t.Fatal("loose fallback mounted without exactly one reader lease")
+	}
+	state, err := d.source.readCatalogState(t.Context(), testCatalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.state.Holds) != 1 {
+		t.Fatalf("expected one initial remote reader pin, got %d", len(state.state.Holds))
+	}
+	for _, hold := range state.state.Holds {
+		if !slices.Contains(hold.Keys, slot) || len(hold.Keys) != 5 {
+			t.Fatalf("loose slot and its query closure were not pinned: %v", hold.Keys)
+		}
+	}
+	f.advance(t, id, 1)
+	if err := d.refresh(t.Context(), r, 1); err != nil {
+		t.Fatal(err)
+	}
+	state, err = d.source.readCatalogState(t.Context(), testCatalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := catalogRoot + testCatalog + "/root/" + d.catalog.pin
+	var old, current bool
+	for _, hold := range state.state.Holds {
+		old = old || slices.Contains(hold.Keys, slot)
+		current = current || slices.Contains(hold.Keys, root) && !slices.Contains(hold.Keys, slot)
+	}
+	if len(state.state.Holds) != 2 || !old || !current {
+		t.Fatalf("swap was missing the old or the new exact hold: %+v", state.state.Holds)
 	}
 }

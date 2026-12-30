@@ -30,8 +30,9 @@ type promBlockPublication struct {
 }
 
 type promCatalogPublication struct {
-	prefix  string
-	through uint64 // Owned by the publication worker, then by close.
+	prefix      string
+	through     uint64 // Owned by the publication worker, then by close.
+	retireSeals bool
 }
 
 // Notify the publisher after delivering the local seal result. A previous
@@ -74,10 +75,17 @@ func (p *PrometheusStore) verifyArchivedPublications(ctx context.Context) error 
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	outbox := p.blockPublication
-	if err := p.publishSeals(ctx, outbox.publisher, 0, p.archive.through, nil); err != nil {
+	var after uint64
+	if p.fullCheckpoint != nil && p.fullCheckpoint.FirstLoose != 0 {
+		after = p.fullCheckpoint.FirstLoose - 1
+	}
+	if p.archive.through <= after {
+		return nil
+	}
+	if err := p.publishSeals(ctx, outbox.publisher, after, p.archive.through, nil); err != nil {
 		return fmt.Errorf("open archived Prometheus seal publication: %w", err)
 	}
-	outbox.through.Store(p.archive.through)
+	outbox.through.Store(max(outbox.through.Load(), p.archive.through))
 	return nil
 }
 

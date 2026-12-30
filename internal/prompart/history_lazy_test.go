@@ -16,6 +16,7 @@ import (
 )
 
 func TestHistoryLazyS3MatchesEager(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dir := filepath.Join(root, "bucket", "tenant")
 	if err := os.MkdirAll(dir, 0700); err != nil {

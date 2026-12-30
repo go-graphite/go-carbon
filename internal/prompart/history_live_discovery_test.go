@@ -24,6 +24,7 @@ type historyObjectClient func(*http.Request) (*http.Response, error)
 func (f historyObjectClient) Do(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestHistoryLiveDiscovery(t *testing.T) {
+	t.Parallel()
 	objects := t.TempDir()
 	dir := filepath.Join(objects, "test", "tenant")
 	if err := os.MkdirAll(dir, 0700); err != nil {

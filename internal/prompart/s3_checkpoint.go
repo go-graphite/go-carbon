@@ -80,8 +80,12 @@ func (p *S3BlockPublisher) readIntakeCheckpoint(ctx context.Context, key string,
 }
 
 func (p *S3BlockPublisher) ListIntakeSeals(ctx context.Context, owner v2part.PartID) ([]uint64, error) {
+	return p.ListIntakeSealTail(ctx, owner, 0)
+}
+
+func (p *S3BlockPublisher) ListIntakeSealTail(ctx context.Context, owner v2part.PartID, through uint64) ([]uint64, error) {
 	prefix := sealCommitRoot + p.prefix + "/" + hex.EncodeToString(owner[:]) + "/"
-	keys, err := p.source.listSealTail(ctx, prefix, 0, 0)
+	keys, err := p.source.listSealTail(ctx, prefix, through, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +105,7 @@ func (p *S3BlockPublisher) RestoreIntakeSeal(ctx context.Context, dir string, ow
 	if err != nil {
 		return err
 	}
+
 	if seal, err := OpenFloatSeal(ctx, dir, owner, first, last, false); err == nil {
 		defer seal.Close()
 		if seal.ManifestDigest() != pin {
@@ -118,6 +123,27 @@ func (p *S3BlockPublisher) RestoreIntakeSeal(ctx context.Context, dir string, ow
 	if err != nil {
 		return err
 	}
+	return p.materializeIntakeSeal(ctx, dir, key, pin, raw, m)
+}
+
+func (p *S3BlockPublisher) restoreIntakeSeal(ctx context.Context, dir, key string, owner v2part.PartID,
+	first, last uint64, pin v2part.Digest, raw []byte, m floatSealManifest,
+) error {
+	if seal, err := OpenFloatSeal(ctx, dir, owner, first, last, false); err == nil {
+		defer seal.Close()
+		if seal.ManifestDigest() != pin {
+			return fmt.Errorf("%w: cache seal differs from %q", ErrS3Corrupt, key)
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return p.materializeIntakeSeal(ctx, dir, key, pin, raw, m)
+}
+
+func (p *S3BlockPublisher) materializeIntakeSeal(ctx context.Context, dir, key string, pin v2part.Digest,
+	raw []byte, m floatSealManifest,
+) error {
 	parent := filepath.Dir(dir)
 	staging := filepath.Join(parent, ".restore-"+filepath.Base(dir))
 	if err := os.RemoveAll(staging); err != nil {

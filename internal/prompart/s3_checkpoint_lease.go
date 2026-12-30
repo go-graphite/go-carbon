@@ -15,8 +15,8 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-// Allow the v4 catalog scope and root digests and maximum-width ordinals.
-const intakeCheckpointOwnerLimit = 704
+// Allow the catalog digests and maximum-width ordinals, including FirstLoose.
+const intakeCheckpointOwnerLimit = 736
 
 // IntakeCheckpointFrontier tracks the journal tail and the published
 // checkpoint chain. The owner record snapshots the journal tail when it is
@@ -33,6 +33,7 @@ type IntakeCheckpointFrontier struct {
 
 type intakeCheckpointLease struct {
 	mu      sync.Mutex
+	sealMu  sync.Mutex // Serializes seal publication with a namespace closure.
 	binding v2part.Digest
 	epoch   v2part.PartID
 	IntakeCheckpointFrontier
@@ -59,11 +60,17 @@ func (c *intakeCheckpointLease) appendOwner(body []byte) []byte {
 		if b.Catalog != (IntakeCatalogAnchor{}) {
 			version = 4
 		}
+		if b.FirstLoose != 0 {
+			version = 5
+		}
 		body = fmt.Appendf(body, " checkpoint-v%d %x %x %d %d %x %d %x %x %d %x %x", version,
 			c.binding, c.Owner, c.Journal, c.Checkpoint, c.Digest, a.Through, a.Digest, a.Epoch,
 			b.Through, b.Link, b.Digest)
-		if version == 4 {
+		if version >= 4 {
 			body = fmt.Appendf(body, " %x %x %d", b.Catalog.Scope, b.Catalog.Root, b.Catalog.Through)
+		}
+		if version == 5 {
+			body = fmt.Appendf(body, " %d", b.FirstLoose)
 		}
 		return body
 	}
@@ -90,7 +97,8 @@ func parseIntakeCheckpointOwner(token string, c *intakeCheckpointLease, local bo
 	v2 := len(fields) == 9 && fields[0] == "checkpoint-v2"
 	v3 := len(fields) == 12 && fields[0] == "checkpoint-v3"
 	v4 := len(fields) == 15 && fields[0] == "checkpoint-v4"
-	if (!v1 && !v2 && !v3 && !v4) || fields[1] != hex.EncodeToString(c.binding[:]) {
+	v5 := len(fields) == 16 && fields[0] == "checkpoint-v5"
+	if (!v1 && !v2 && !v3 && !v4 && !v5) || fields[1] != hex.EncodeToString(c.binding[:]) {
 		return "", errors.New("invalid or mismatched Prometheus S3 intake checkpoint binding")
 	}
 	var f IntakeCheckpointFrontier
@@ -104,7 +112,7 @@ func parseIntakeCheckpointOwner(token string, c *intakeCheckpointLease, local bo
 		(checkpoint == 0) != (f.Digest == (v2part.Digest{})) {
 		return "", errors.New("invalid Prometheus S3 intake checkpoint frontier or owner ID")
 	}
-	if v2 || v3 || v4 {
+	if v2 || v3 || v4 || v5 {
 		a := &f.Increment
 		through, err := strconv.ParseUint(fields[6], 10, 64)
 		a.Through = through
@@ -115,13 +123,13 @@ func parseIntakeCheckpointOwner(token string, c *intakeCheckpointLease, local bo
 			return "", errors.New("invalid Prometheus S3 incremental checkpoint anchor")
 		}
 	}
-	if v3 || v4 {
+	if v3 || v4 || v5 {
 		b := &f.Base
 		through, err := strconv.ParseUint(fields[9], 10, 64)
 		b.Through = through
 		n, linkErr := hex.Decode(b.Link[:], []byte(fields[10]))
 		m, digestErr := hex.Decode(b.Digest[:], []byte(fields[11]))
-		if v4 {
+		if v4 || v5 {
 			scope, scopeOK := catalogDigest(fields[12])
 			root, rootOK := catalogDigest(fields[13])
 			floor, floorErr := strconv.ParseUint(fields[14], 10, 64)
@@ -129,6 +137,13 @@ func parseIntakeCheckpointOwner(token string, c *intakeCheckpointLease, local bo
 			if !scopeOK || !rootOK || floorErr != nil || !b.Catalog.valid(through) {
 				return "", errors.New("invalid Prometheus S3 checkpoint catalog anchor")
 			}
+		}
+		if v5 {
+			first, err := strconv.ParseUint(fields[15], 10, 64)
+			if err != nil || first < 2 {
+				return "", errors.New("invalid Prometheus S3 first loose seal ordinal")
+			}
+			b.FirstLoose = first
 		}
 		if err != nil || linkErr != nil || n != len(b.Link) || digestErr != nil || m != len(b.Digest) ||
 			!b.Valid() || through > checkpoint || through == checkpoint && b.Link != f.Digest ||
@@ -240,7 +255,7 @@ func (l *IntakeJournalLease) commitCheckpointBase(ctx context.Context, expected 
 	if c.Owner != expected.Owner || c.Checkpoint != expected.Checkpoint || c.Digest != expected.Digest ||
 		c.Increment != expected.Increment || c.Base != expected.Base || !base.Valid() ||
 		base.Through <= c.Base.Through || base.Through != c.Checkpoint ||
-		base.Link != c.Digest || c.Checkpoint > c.Journal ||
+		base.Link != c.Digest || c.Checkpoint > c.Journal || base.FirstLoose != c.Base.FirstLoose ||
 		(base.Catalog != (IntakeCatalogAnchor{})) != (verify != nil) ||
 		c.Base.Catalog != (IntakeCatalogAnchor{}) &&
 			(base.Catalog.Scope != c.Base.Catalog.Scope || base.Catalog.Through < c.Base.Catalog.Through) {
@@ -262,6 +277,29 @@ func (l *IntakeJournalLease) commitCheckpointBase(ctx context.Context, expected 
 		c.Increment = IntakeCheckpointIncrement{}
 	})
 	if err != nil || verify == nil {
+		return err
+	}
+	return l.verifyCheckpointOwner(ctx)
+}
+
+// commitSealRetirement changes only the recovery and publication binding of
+// the existing full base. It preserves any checkpoint or journal suffix.
+func (l *IntakeJournalLease) commitSealRetirement(ctx context.Context, expected, base IntakeCheckpointBase, verify func(context.Context) error) error {
+	c := l.checkpoint
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Base != expected || !base.Valid() || base.Through != expected.Through ||
+		base.Link != expected.Link || base.Digest != expected.Digest ||
+		base.FirstLoose != base.Through+1 || base.FirstLoose <= expected.FirstLoose {
+		return ErrIntakeJournalConflict
+	}
+	if err := verify(ctx); err != nil {
+		return err
+	}
+	if err := checkCatalogFence(ctx, l.journal.timeout); err != nil {
+		return err
+	}
+	if err := l.advanceCheckpointOwner(ctx, func(c *intakeCheckpointLease) { c.Base = base }); err != nil {
 		return err
 	}
 	return l.verifyCheckpointOwner(ctx)

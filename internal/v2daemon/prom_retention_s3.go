@@ -16,6 +16,7 @@ import (
 type promRemoteReclaim struct {
 	budget      prompart.IntakeStockBudget
 	destination *prompart.S3ReadConfig
+	seals       bool                          // Enable seal retirement in managed fixtures.
 	manual      bool                          // Tests drive catalog publication and sweep at exact cut points.
 	guard       prompart.IntakeRetentionGuard // Legacy proof fixtures only.
 }
@@ -88,7 +89,30 @@ func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
 		}
 	}
 	rebaseErr := p.publishFullCheckpoint(ctx, through)
+	if rebaseErr == nil && p.blockPublication.catalog != nil {
+		rebaseErr = p.retireCatalogSeals(ctx)
+	}
 	return errors.Join(rebaseErr, p.sweepRemoteProofs(ctx))
+}
+
+func (p *PrometheusStore) retireCatalogSeals(ctx context.Context) error {
+	outbox := p.blockPublication
+	if !outbox.catalog.retireSeals {
+		return nil
+	}
+	outbox.checkpointMu.Lock()
+	defer outbox.checkpointMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	f := p.journalLease.CheckpointFrontier()
+	if f.Base.Through == 0 || f.Base.FirstLoose == f.Base.Through+1 {
+		return nil
+	}
+	full, err := p.readFullCheckpoint(ctx, f.Base)
+	if err != nil {
+		return err
+	}
+	return outbox.publisher.RetireCatalogSeals(ctx, outbox.catalog.prefix, p.journalLease, f, full.manifest)
 }
 
 func (p *PrometheusStore) sweepRemoteProofs(ctx context.Context) error {
@@ -97,7 +121,15 @@ func (p *PrometheusStore) sweepRemoteProofs(ctx context.Context) error {
 		if err != nil {
 			return v2part.Digest{}, err
 		}
-		err = p.blockPublication.publisher.VerifySealCommit(ctx, p.id, base.Through, full.manifest)
+		outbox := p.blockPublication
+		if base.FirstLoose != 0 {
+			if err := outbox.publisher.VerifyRetiredCatalogSeals(ctx, outbox.catalog.prefix, p.id, base, full.manifest); err != nil {
+				return v2part.Digest{}, err
+			}
+		}
+		if base.FirstLoose != base.Through+1 {
+			err = outbox.publisher.VerifySealCommit(ctx, p.id, base.Through, full.manifest)
+		}
 		return full.manifest, err
 	})
 }

@@ -155,6 +155,7 @@ func assertCatalogReplies(t *testing.T, r *Reader, requests []prom.SelectRequest
 }
 
 func TestS3CatalogReplacesCoveredSeals(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	owner, other := v2part.PartID{1}, v2part.PartID{2}
 	f.publish(t, owner, 1, 2, testTenant, points.Point{Timestamp: 10, Value: 1}, points.Point{Timestamp: 11, Value: 2})
@@ -200,7 +201,7 @@ func TestS3CatalogReplacesCoveredSeals(t *testing.T) {
 	f.store.mu.Unlock()
 	if len(legacyGets) != 0 || len(legacyLists) != 2 || len(fallbackLists) != len(legacyLists) ||
 		!slices.Contains(fallbackLists, legacyLists[0]) || !slices.Contains(fallbackLists, legacyLists[1]) ||
-		!slices.Equal(fallbackGets, []string{catalogStateKey(testCatalog), catalogRoot + testCatalog + "/current"}) {
+		!slices.Equal(fallbackGets, []string{catalogStateKey(testCatalog), catalogRoot + testCatalog + "/current", catalogStateKey(testCatalog)}) {
 		t.Fatalf("unexpected discovery without a pointer: off=%v/%v opted-in=%v/%v", legacyLists, legacyGets, fallbackLists, fallbackGets)
 	}
 
@@ -273,6 +274,7 @@ func TestS3CatalogReplacesCoveredSeals(t *testing.T) {
 }
 
 func TestS3CatalogRefusesPartialAndCorruptClosure(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	owner := v2part.PartID{1}
 	f.publish(t, owner, 1, 1, testTenant, points.Point{Timestamp: 10, Value: 1})
@@ -342,6 +344,7 @@ func TestS3CatalogRefusesPartialAndCorruptClosure(t *testing.T) {
 }
 
 func TestS3CatalogAmendmentIsAtomic(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	owner := v2part.PartID{1}
 	f.publish(t, owner, 1, 1, testTenant, points.Point{Timestamp: 10, Value: 1})
@@ -433,6 +436,7 @@ func TestS3CatalogAmendmentIsAtomic(t *testing.T) {
 }
 
 func TestS3CatalogRejectsInvalidCoverage(t *testing.T) {
+	t.Parallel()
 	digest := sha256.Sum256([]byte("manifest"))
 	generation := catalogGeneration{First: 1, Last: 2, Precedence: 2, Revision: 1, Manifest: hex.EncodeToString(digest[:]),
 		Tenants: []catalogTenant{{Tenant: testTenant, MinMS: 10, MaxMS: 12}}}
@@ -455,6 +459,7 @@ func TestS3CatalogRejectsInvalidCoverage(t *testing.T) {
 }
 
 func TestS3CatalogOpensMergedGeneration(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	owner := v2part.PartID{1}
 	dirs := []string{

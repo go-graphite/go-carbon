@@ -294,6 +294,7 @@ func (p *S3BlockPublisher) CatalogRetentionGuard(prefix string, l *IntakeJournal
 		if err := s.verifyCatalogClosure(ctx, prefix, c, f.Owner, held); err != nil {
 			return err
 		}
+		sealThrough := c.anchor(prefix, f.Owner).Through
 		var copied committedCatalog
 		if copySource != nil {
 			copied, err = copySource.committedCatalog(ctx, copyPrefix, p.prefix)
@@ -316,6 +317,7 @@ func (p *S3BlockPublisher) CatalogRetentionGuard(prefix string, l *IntakeJournal
 			if err := copySource.verifyCatalogClosure(ctx, copyPrefix, copied, f.Owner, nil); err != nil {
 				return err
 			}
+			sealThrough = matchingCatalogSeals(c.root, copied.root, hex.EncodeToString(f.Owner[:]))
 		}
 		var verifyDestination func(context.Context) error
 		if copySource != nil {
@@ -323,11 +325,34 @@ func (p *S3BlockPublisher) CatalogRetentionGuard(prefix string, l *IntakeJournal
 				return copySource.catalogStillCurrent(call, copyPrefix, copied)
 			}
 		}
-		return p.guardCatalogBatch(ctx, prefix, c, f, held, verifyDestination, visit)
+		return p.guardCatalogBatch(ctx, prefix, c, f, sealThrough, held, verifyDestination, visit)
 	}, nil
 }
 
-func (p *S3BlockPublisher) guardCatalogBatch(ctx context.Context, prefix string, c committedCatalog, f IntakeCheckpointFrontier,
+// A destination may be ahead, but retirement requires the same query
+// closure over the retired prefix. Higher revisions alone prove no parity.
+func matchingCatalogSeals(source, destination queryCatalog, owner string) uint64 {
+	i, local := source.owner(owner)
+	j, remote := destination.owner(owner)
+	if !local || !remote {
+		return 0
+	}
+	var through uint64
+	for n, a := range source.Owners[i].Generations {
+		if n >= len(destination.Owners[j].Generations) {
+			break
+		}
+		b := destination.Owners[j].Generations[n]
+		if a.First != b.First || a.Last != b.Last || a.Manifest != b.Manifest ||
+			a.Seal != b.Seal || !slices.Equal(a.Tenants, b.Tenants) {
+			break
+		}
+		through = a.Last
+	}
+	return through
+}
+
+func (p *S3BlockPublisher) guardCatalogBatch(ctx context.Context, prefix string, c committedCatalog, f IntakeCheckpointFrontier, sealThrough uint64,
 	held map[string]struct{}, verifyDestination func(context.Context) error, visit func(context.Context, IntakeRetentionRoots) error,
 ) error {
 	s := p.catalogReadback()
@@ -369,7 +394,7 @@ func (p *S3BlockPublisher) guardCatalogBatch(ctx context.Context, prefix string,
 	hash.Write(anchor.Root[:])
 	hash.Write(rootRaw)
 	roots := IntakeRetentionRoots{
-		Digest: v2part.Digest(hash.Sum(nil)), Held: held, CatalogThrough: anchor.Through, Catalog: anchor,
+		Digest: v2part.Digest(hash.Sum(nil)), Held: held, CatalogThrough: anchor.Through, Catalog: anchor, SealThrough: sealThrough,
 	}
 	return s.withCatalogFence(ctx, prefix, p.prefix, receipt, func(call context.Context, fence *catalogFence) error {
 		if err := s.catalogStillCurrent(call, prefix, c); err != nil {

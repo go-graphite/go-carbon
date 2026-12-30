@@ -104,10 +104,31 @@ func (p *S3BlockPublisher) uploadKey(tenant, id string) string {
 // PublishSeal publishes the canonical recovery manifest. Local checkpoint
 // and journal files have their own durability and are outside this inventory.
 func (p *S3BlockPublisher) PublishSeal(ctx context.Context, dir string, owner v2part.PartID, first, last uint64) error {
-	return p.publishSeal(ctx, dir, owner, first, last, nil)
+	call, cancel := context.WithTimeout(ctx, p.source.timeout)
+	err := p.source.checkUnmanagedSealPublication(call, p.prefix)
+	cancel()
+	if err != nil {
+		return err
+	}
+	return p.publishSeal(ctx, dir, owner, first, last, func(ctx context.Context) (context.Context, context.CancelFunc, error) {
+		call, cancel := context.WithTimeout(ctx, p.source.timeout)
+		if err := p.source.checkUnmanagedSealPublication(call, p.prefix); err != nil {
+			cancel()
+			return nil, nil, err
+		}
+		return call, cancel, nil
+	})
 }
 
 func (p *S3BlockPublisher) PublishIntakeSeal(ctx context.Context, dir string, owner v2part.PartID, first, last uint64, lease *IntakeJournalLease) error {
+	// No owner mutex is held during the payload uploads. The seal mutex
+	// drains concurrent publications before this lease closes their range.
+	lease.checkpoint.sealMu.Lock()
+	defer lease.checkpoint.sealMu.Unlock()
+	f := lease.CheckpointFrontier()
+	if owner != f.Owner || first < f.Base.FirstLoose {
+		return ErrIntakeFenced
+	}
 	return p.publishSeal(ctx, dir, owner, first, last, lease.SealCommitContext)
 }
 

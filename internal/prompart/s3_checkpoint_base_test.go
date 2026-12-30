@@ -15,6 +15,7 @@ import (
 )
 
 func TestS3FullCheckpointShards(t *testing.T) {
+	t.Parallel()
 	var store publicationS3
 	reader := NewFloatReader(ReaderOptions{})
 	defer reader.Close()
