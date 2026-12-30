@@ -123,11 +123,8 @@ func TestMergeBoundPartitionReadDropAndRestart(t *testing.T) {
 	}
 	seen := map[int64]bool{}
 	o.gc.mu.Lock()
-	for _, v := range o.gc.inventory.bindings {
-		d, err := v2part.ParseDescriptor(v)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, descriptor := range o.gc.inventory.bindings {
+		d := *descriptor
 		seen[d.Scope.Partition] = true
 	}
 	o.gc.mu.Unlock()
@@ -178,11 +175,8 @@ func TestMergeBoundPartitionReadDropAndRestart(t *testing.T) {
 	defer pin.Close()
 	var maxExpiry int64
 	o.gc.mu.Lock()
-	for _, v := range o.gc.inventory.bindings {
-		d, err := v2part.ParseDescriptor(v)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, descriptor := range o.gc.inventory.bindings {
+		d := *descriptor
 		if d.Coverage.MaxExpiry == 0 || d.Coverage.MinExpiry > d.Coverage.MaxExpiry {
 			t.Fatalf("expiry bounds %+v", d.Coverage)
 		}
@@ -237,11 +231,8 @@ func TestMergeBoundPartitionMove(t *testing.T) {
 	defer pin.Close()
 	var parts []MovePart
 	o.gc.mu.Lock()
-	for _, v := range o.gc.inventory.bindings {
-		d, err := v2part.ParseDescriptor(v)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, descriptor := range o.gc.inventory.bindings {
+		d := *descriptor
 		parts = append(parts, MovePart{Path: gcPath(o.gc, d), Descriptor: d})
 	}
 	o.gc.mu.Unlock()
@@ -346,11 +337,8 @@ func TestMergeBoundTTLRewrite(t *testing.T) {
 		t.Fatalf("coarse records changed: %+v want %+v", kept, wantKept)
 	}
 	o.gc.mu.Lock()
-	for _, v := range o.gc.inventory.bindings {
-		d, err := v2part.ParseDescriptor(v)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, descriptor := range o.gc.inventory.bindings {
+		d := *descriptor
 		if d.Coverage.MinExpiry != 0 && d.Coverage.MinExpiry < clock {
 			t.Fatalf("rewritten part still expired %+v", d.Coverage)
 		}
@@ -484,11 +472,8 @@ func TestMergeAdmissionBound(t *testing.T) {
 	original := o.gc.inventory
 	o.gc.mu.Unlock()
 	var parts []v2part.Descriptor
-	for _, value := range original.bindings {
-		d, err := v2part.ParseDescriptor(value)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, descriptor := range original.bindings {
+		d := *descriptor
 		if d.Coverage.MinClock != 1030 {
 			t.Fatalf("seal clock %d", d.Coverage.MinClock)
 		}
@@ -509,14 +494,10 @@ func TestMergeAdmissionBound(t *testing.T) {
 		{"legacy outside", []int64{100, 0, 300}, 1, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			inventory := &RollupInventory{bindings: map[string][]byte{}}
+			inventory := &RollupInventory{bindings: map[string]*v2part.Descriptor{}}
 			for i, d := range parts {
 				d.Coverage.MinClock = tc.clocks[i]
-				value, err := d.MarshalBinary()
-				if err != nil {
-					t.Fatal(err)
-				}
-				inventory.bindings[string(partBinding(sealedPartPrefix, d.SHA256))] = value
+				inventory.bindings[string(partBinding(sealedPartPrefix, d.SHA256))] = &d
 			}
 			o.gc.mu.Lock()
 			o.gc.inventory = inventory
@@ -558,11 +539,8 @@ func TestMergeAdmissionBoundIDKeys(t *testing.T) {
 	inventory := o.gc.inventory
 	o.gc.mu.Unlock()
 	var parts []v2part.Descriptor
-	for _, value := range inventory.bindings {
-		d, err := v2part.ParseDescriptor(value)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, descriptor := range inventory.bindings {
+		d := *descriptor
 		if !descriptorByID(d) {
 			t.Fatal("fixture did not write ID-keyed parts")
 		}

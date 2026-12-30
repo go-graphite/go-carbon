@@ -267,13 +267,9 @@ func TestIDKeyedMergeMatchesNameKeyed(t *testing.T) {
 	defer db.Close()
 	snapshot := db.NewSnapshot()
 	defer snapshot.Close()
-	bindings := map[string][]byte{}
+	bindings := map[string]*v2part.Descriptor{}
 	for _, d := range []v2part.Descriptor{s0, s1, s2, s3i, s4i} {
-		b, err := d.MarshalBinary()
-		if err != nil {
-			t.Fatal(err)
-		}
-		bindings[hex.EncodeToString(d.SHA256[:])] = b
+		bindings[string(partBinding(sealedPartPrefix, d.SHA256))] = &d
 	}
 	owner := &coreOwner{partSource: s0.Source, gc: &sealedPartGC{inventory: &RollupInventory{bindings: bindings}}}
 	chosen, err := owner.selectMergeLimit(snapshot, math.MaxUint64, true)

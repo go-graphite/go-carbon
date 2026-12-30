@@ -164,11 +164,8 @@ func TestSealedMergeRepacksRunsToCap(t *testing.T) {
 	if len(inventory.bindings) != 1 {
 		t.Fatalf("parts=%d", len(inventory.bindings))
 	}
-	for _, value := range inventory.bindings {
-		d, err := v2part.ParseDescriptor(value)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, descriptor := range inventory.bindings {
+		d := *descriptor
 		total := sealedMergeFanIn * perInput
 		runs := partRunLengths(t, gcPath(e.owners[0].gc, d))
 		if got, want := runs["merge.repack/0"], []int{v2part.MaxDenseSlots, total - v2part.MaxDenseSlots}; !slices.Equal(got, want) {

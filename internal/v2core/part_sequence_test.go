@@ -105,11 +105,8 @@ func TestPartSequenceReadMergeHistoryRecovery(t *testing.T) {
 			}
 			var rs []sealrollup.Record
 			var inputs []v2part.Descriptor
-			for _, b := range o.gc.inventory.bindings {
-				d, err := v2part.ParseDescriptor(b)
-				if err != nil {
-					t.Fatal(err)
-				}
+			for _, descriptor := range o.gc.inventory.bindings {
+				d := *descriptor
 				inputs = append(inputs, d)
 			}
 			out := filepath.Join(o.dir, "sequence-merged.sst")

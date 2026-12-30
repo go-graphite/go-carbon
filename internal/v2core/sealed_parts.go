@@ -78,18 +78,39 @@ func openPartSource(root, journal string, source v2part.Provenance) (v2part.Prov
 	return source, err
 }
 
+type sealedPartBinding struct {
+	Key, Value []byte
+	descriptor *v2part.Descriptor
+}
+
+func parseSealedBinding(key string, value []byte) (*v2part.Descriptor, error) {
+	d, err := v2part.ParseDescriptor(value)
+	if err != nil {
+		return nil, err
+	}
+	if len(key) != len(sealedPartPrefix)+len(d.SHA256) || key[len(sealedPartPrefix):] != string(d.SHA256[:]) {
+		return nil, errors.New("sealed descriptor binding mismatch")
+	}
+	return &d, nil
+}
+
 // retainSealedPart links a synced part into dir/parts and writes its sidecar.
 // The caller syncs dir/parts once (syncRetainedParts) before it binds any
 // returned descriptor; the owner open made the parts/ entry itself durable.
-func retainSealedPart(dir, path string, d v2part.Descriptor) (coreKV, []string, error) {
+func retainSealedPart(dir, path string, d v2part.Descriptor) (sealedPartBinding, []string, error) {
 	var saved []string
 	b, err := d.MarshalBinary()
 	if err != nil {
-		return coreKV{}, saved, err
+		return sealedPartBinding{}, saved, err
+	}
+	key := partBinding(sealedPartPrefix, d.SHA256)
+	descriptor, err := parseSealedBinding(string(key), b)
+	if err != nil {
+		return sealedPartBinding{}, saved, err
 	}
 	parts := filepath.Join(dir, "parts")
 	if err = os.MkdirAll(parts, 0750); err != nil {
-		return coreKV{}, saved, err
+		return sealedPartBinding{}, saved, err
 	}
 	id := hex.EncodeToString(d.SHA256[:])
 	target := filepath.Join(parts, id+".sst")
@@ -98,14 +119,14 @@ func retainSealedPart(dir, path string, d v2part.Descriptor) (coreKV, []string, 
 		// The filename binds complete bytes; verify before reusing the link.
 		old, e := os.Open(target)
 		if e != nil {
-			return coreKV{}, saved, e
+			return sealedPartBinding{}, saved, e
 		}
 		e = errors.Join(v2part.VerifyStream(context.Background(), io.Discard, old, d), old.Close())
 		if e != nil {
-			return coreKV{}, saved, e
+			return sealedPartBinding{}, saved, e
 		}
 	} else if err != nil {
-		return coreKV{}, saved, err
+		return sealedPartBinding{}, saved, err
 	} else {
 		saved = append(saved, target)
 	}
@@ -119,11 +140,10 @@ func retainSealedPart(dir, path string, d v2part.Descriptor) (coreKV, []string, 
 			saved = append(saved, sidecar)
 		}
 		if err = writeSidecar(sidecar, b, false); err != nil {
-			return coreKV{}, saved, err
+			return sealedPartBinding{}, saved, err
 		}
 	}
-	key := append(bytes.Clone(sealedPartPrefix), d.SHA256[:]...)
-	return coreKV{Key: key, Value: b}, saved, nil
+	return sealedPartBinding{Key: key, Value: b, descriptor: descriptor}, saved, nil
 }
 
 // repairSidecar rewrites path to want, synced, unless it already matches.

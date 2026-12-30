@@ -334,7 +334,7 @@ func installMergeRecords(t *testing.T, o *coreOwner, part byte, metas []RollupMe
 	if err = o.db.Set(kv.Key, kv.Value, pebble.Sync); err != nil {
 		t.Fatal(err)
 	}
-	o.gc.inventory = o.gc.inventory.with([]coreKV{kv}, nil)
+	o.gc.inventory = o.gc.inventory.with([]sealedPartBinding{kv}, nil)
 }
 
 func TestSealedMergeLifecycleAndRoutes(t *testing.T) {
@@ -398,15 +398,12 @@ func TestSealedMergeLifecycleAndRoutes(t *testing.T) {
 			o.gc.mu.Lock()
 			inventory := o.gc.inventory
 			o.gc.mu.Unlock()
-			for _, value := range inventory.bindings {
-				d, err := v2part.ParseDescriptor(value)
-				if err != nil {
-					t.Fatal(err)
-				}
+			for _, descriptor := range inventory.bindings {
+				d := *descriptor
 				if len(d.VShards) != 2 {
 					t.Fatalf("routes=%v", d.VShards)
 				}
-				if err = v2part.ReadExpanded(context.Background(), gcPath(o.gc, d), &d, nil); err != nil {
+				if err := v2part.ReadExpanded(context.Background(), gcPath(o.gc, d), &d, nil); err != nil {
 					t.Fatal(err)
 				}
 			}

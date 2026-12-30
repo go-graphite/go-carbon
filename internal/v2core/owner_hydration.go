@@ -1,12 +1,10 @@
 package v2core
 
 import (
-	"errors"
 	"runtime"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/go-graphite/go-carbon/internal/v2dict"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -33,7 +31,7 @@ func (o *coreOwner) ensureHydrated() error {
 // ID-keyed owners reuse the existing dictionary when their first demand arrives.
 // covered reports that the dictionary holds every name of the owner (no
 // copied, legacy or name-keyed part), so discovery may list it from there.
-func deferOwnerRollups(db *pebble.DB, dict *v2dict.Dict) (lazy, covered bool, err error) {
+func deferOwnerRollups(db *pebble.DB, dict *v2dict.Dict, inventory *RollupInventory) (lazy, covered bool, err error) {
 	if dict == nil {
 		return false, false, nil
 	}
@@ -47,20 +45,12 @@ func deferOwnerRollups(db *pebble.DB, dict *v2dict.Dict) (lazy, covered bool, er
 	if err != nil || legacy {
 		return false, false, err
 	}
-	it, err := snap.NewIter(&pebble.IterOptions{LowerBound: sealedPartPrefix, UpperBound: v2part.PrefixEnd(sealedPartPrefix)})
-	if err != nil {
-		return false, false, err
-	}
-	found, eligible := false, true
-	for ok := it.First(); ok; ok = it.Next() {
-		d, e := v2part.ParseDescriptor(it.Value())
-		if e != nil {
-			return false, false, errors.Join(e, it.Close())
+	for _, d := range inventory.bindings {
+		if !descriptorByID(*d) {
+			return false, false, nil
 		}
-		found = true
-		eligible = eligible && descriptorByID(d)
 	}
-	return found && eligible, eligible, errors.Join(it.Error(), it.Close())
+	return len(inventory.bindings) != 0, true, nil
 }
 
 // DiscoveryDictionary returns the store dictionary when it lists every name

@@ -173,11 +173,8 @@ func TestIDKeyedSealDifferential(t *testing.T) {
 					o.gc.mu.Lock()
 					defer o.gc.mu.Unlock()
 					n := 0
-					for _, value := range o.gc.inventory.bindings {
-						d, err := v2part.ParseDescriptor(value)
-						if err != nil {
-							t.Fatal(err)
-						}
+					for _, descriptor := range o.gc.inventory.bindings {
+						d := *descriptor
 						if !descriptorByID(d) {
 							t.Fatalf("name-keyed part %x in the ID-keyed store", d.SHA256)
 						}

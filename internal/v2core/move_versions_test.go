@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 // A pre-attach prefix merge has written only the receiver's partial window.
@@ -64,11 +63,8 @@ func moveVersionDonors(t *testing.T, policy []byte) (raw, materialized MovePart)
 	if len(binding) != 1 {
 		t.Fatalf("materialized donor has %d parts, want 1", len(binding))
 	}
-	for _, value := range binding {
-		d, err := v2part.ParseDescriptor(value)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, descriptor := range binding {
+		d := *descriptor
 		path := filepath.Join(t.TempDir(), "donor-mat.sst")
 		if err := os.Link(filepath.Join(donor.owners[0].dir, "parts", fmt.Sprintf("%x.sst", d.SHA256)), path); err != nil {
 			t.Fatal(err)

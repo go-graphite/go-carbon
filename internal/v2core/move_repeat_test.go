@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 // Incremental snapshots may add another name while this name has only donor
@@ -48,11 +47,8 @@ func TestMoveRepeatedRetiredHistory(t *testing.T) {
 	defer receiver.Close()
 	for pass := 0; pass < 3; pass++ {
 		var parts []MovePart
-		for _, b := range donor.owners[0].gc.inventory.bindings {
-			d, err := v2part.ParseDescriptor(b)
-			if err != nil {
-				t.Fatal(err)
-			}
+		for _, descriptor := range donor.owners[0].gc.inventory.bindings {
+			d := *descriptor
 			parts = append(parts, MovePart{Path: filepath.Join(donor.owners[0].dir, "parts", fmt.Sprintf("%x.sst", d.SHA256)), Descriptor: d})
 		}
 		prepared, err := PrepareMove(ctx, t.TempDir(), parts)
