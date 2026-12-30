@@ -1,0 +1,313 @@
+package v2core
+
+import (
+	"encoding/binary"
+	"errors"
+	"math"
+
+	"github.com/go-graphite/go-carbon/internal/sealrollup"
+	"github.com/go-graphite/go-carbon/internal/v2part"
+)
+
+// The slab streams one sorted metric at a time: ID delta, record count,
+// envelope, records. The common policy is already in the part descriptor,
+// and a packed metadata ID can be rebuilt from the group and sorted key.
+const (
+	youngExpired = 1 << iota
+	youngReset
+	youngBaseline
+)
+
+const (
+	youngCorrection = 1 << 2 // the low two bits hold sealrollup.Kind
+	youngHasUpto    = 1 << 3
+)
+
+var errYoungPacked = errors.New("invalid packed young part")
+
+func retainYoungPacked(plan plannedRollupPart) (youngPart, error) {
+	if err := checkYoungHistoryPlan(plan); err != nil {
+		return youngPart{}, err
+	}
+	if len(plan.Spec.Policies) == 0 || plan.Spec.MaxTime < 0 || plan.Spec.MaxTime > math.MaxUint32 {
+		return youngPart{}, errYoungPacked
+	}
+	d := youngReplayDescriptor(plan)
+	var tuples int
+	for _, segment := range plan.Segments {
+		tuples += len(segment)
+	}
+	slab := make([]byte, 0, tuples*10)
+	partTime := d.Coverage.MaxTime
+	var prior uint64
+	var group uint16
+	var policy *v2part.SealedPolicy
+	for _, segment := range plan.Segments {
+		start := 0
+		for i, kv := range segment {
+			if kv.record != nil {
+				continue
+			}
+			// Reserve zero as the start of the delta stream. Dictionary ID
+			// zero is valid, including on vshard zero.
+			key := (uint64(kv.vshard)<<32 | uint64(kv.rank)) + 1
+			if key <= prior {
+				return youngPart{}, errYoungPacked
+			}
+			md, slim, err := decodeRollupMetadataHeader(kv.value)
+			if err != nil || !slim {
+				return youngPart{}, errors.New("packed young replay requires slim metadata")
+			}
+			if policy == nil {
+				var ok bool
+				policy, ok = v2part.ResolvePolicy(md.Frontier.Policy)
+				if !ok {
+					return youngPart{}, errYoungPacked
+				}
+				group, _, _ = UnpackID(md.ID)
+			}
+			slab = binary.AppendUvarint(slab, key-prior)
+			slab = binary.AppendUvarint(slab, uint64(i-start))
+			prior = key
+			config := &policy.Config
+			if md.Frontier.Policy == policy.Digest && md.ID == PackID(group, kv.vshard, kv.rank) {
+				slab = appendYoungPackedMetadata(slab, md, partTime, d.Source.MinOrder)
+			} else {
+				slab = append(slab, 0) // uncommon envelope, retained verbatim
+				slab = binary.AppendUvarint(slab, uint64(len(kv.value)))
+				slab = append(slab, kv.value...)
+				if md.Frontier.Policy != policy.Digest {
+					resolved, ok := v2part.ResolvePolicy(md.Frontier.Policy)
+					if !ok {
+						return youngPart{}, errYoungPacked
+					}
+					config = &resolved.Config
+				}
+			}
+			for _, row := range segment[start:i] {
+				slab = appendYoungPackedRecord(slab, row.record, md.Frontier.Order, partTime, config.Archives[0])
+			}
+			start = i + 1
+		}
+		if start != len(segment) {
+			return youngPart{}, errors.New("packed young metric lacks an envelope")
+		}
+	}
+	// Release geometric append growth when the reservation missed the shape.
+	if cap(slab)-len(slab) > max(4096, len(slab)/16) {
+		slab = append(make([]byte, 0, len(slab)), slab...)
+	}
+	if policy == nil {
+		return youngPart{}, errYoungPacked
+	}
+	return youngPart{descriptor: d, packed: slab, packedGroup: group, packedPolicy: policy}, nil
+}
+
+func appendYoungPackedMetadata(out []byte, md RollupMetadata, partTime int64, minOrder uint64) []byte {
+	var flags uint64
+	if md.Expired {
+		flags |= youngExpired
+	}
+	if md.ResetOrder != 0 {
+		flags |= youngReset
+	}
+	if md.BaselineOrder != 0 {
+		flags |= youngBaseline
+	}
+	out = binary.AppendUvarint(out, (uint64(md.Version)<<3|flags)+1)
+	out = binary.AppendUvarint(out, md.Frontier.Order-minOrder)
+	out = binary.AppendVarint(out, md.Frontier.MaxTime-partTime)
+	out = binary.AppendVarint(out, md.LastUpdate-md.Frontier.MaxTime*1e9)
+	out = binary.AppendUvarint(out, md.Revision)
+	if md.ResetOrder != 0 {
+		out = binary.AppendUvarint(out, md.ResetOrder)
+	}
+	if md.BaselineOrder != 0 {
+		out = binary.AppendUvarint(out, md.BaselineOrder)
+	}
+	return out
+}
+
+func appendYoungPackedRecord(out []byte, r *sealrollup.Record, order uint64, partTime int64, raw sealrollup.Archive) []byte {
+	delta := r.Sample.Time - partTime
+	// SSTs omit Sample.Sequence and assign the source seal sequence on read.
+	// An ordinary raw record carries the metric's frontier order and occupies
+	// the policy slot derived from its time. Escape any other record verbatim.
+	tag := (uint64(delta<<1) ^ uint64(delta>>63)) << 1
+	if r.Archive == 0 && r.Kind == sealrollup.KindRaw && !r.Correction && r.Upto == 0 &&
+		r.Order == order && youngPackedSlot(r.Sample.Time, raw) == r.Slot {
+		out = binary.AppendUvarint(out, tag)
+	} else {
+		out = binary.AppendUvarint(out, tag|1)
+		flags := uint64(r.Archive)<<4 | uint64(r.Kind)
+		if r.Correction {
+			flags |= youngCorrection
+		}
+		if r.Upto != 0 {
+			flags |= youngHasUpto
+		}
+		out = binary.AppendUvarint(out, flags)
+		out = binary.AppendUvarint(out, uint64(r.Slot))
+		out = binary.AppendVarint(out, int64(r.Order-order))
+		if r.Upto != 0 {
+			out = binary.AppendUvarint(out, r.Upto)
+		}
+	}
+	return binary.LittleEndian.AppendUint64(out, r.Sample.Bits)
+}
+
+func youngPackedSlot(time int64, a sealrollup.Archive) int64 { return time / a.Step % a.Count }
+
+type youngPackedDecoder struct {
+	rest     []byte
+	key      uint64
+	partTime int64
+	minOrder uint64
+	group    uint16
+	policy   *v2part.SealedPolicy
+	config   *sealrollup.Config
+	md       RollupMetadata
+	rows     []sealrollup.Record
+	bad      bool
+}
+
+func (p *youngPart) packedDecoder() youngPackedDecoder {
+	return youngPackedDecoder{
+		rest: p.packed, partTime: p.descriptor.Coverage.MaxTime,
+		minOrder: p.descriptor.Source.MinOrder, group: p.packedGroup, policy: p.packedPolicy,
+	}
+}
+
+func (d *youngPackedDecoder) uvarint() uint64 {
+	v, n := binary.Uvarint(d.rest)
+	if n <= 0 {
+		d.bad = true
+		return 0
+	}
+	d.rest = d.rest[n:]
+	return v
+}
+
+func (d *youngPackedDecoder) varint() int64 { return youngUnzigzag(d.uvarint()) }
+
+func youngUnzigzag(v uint64) int64 { return int64(v>>1) ^ -int64(v&1) }
+
+func (d *youngPackedDecoder) take(n uint64) []byte {
+	if n > uint64(len(d.rest)) {
+		d.bad = true
+		return nil
+	}
+	b := d.rest[:n]
+	d.rest = d.rest[n:]
+	return b
+}
+
+func (d *youngPackedDecoder) readMetric() (bool, error) {
+	if len(d.rest) == 0 {
+		return false, nil
+	}
+	delta := d.uvarint()
+	if delta == 0 || delta > (1<<48)-d.key {
+		return false, errYoungPacked
+	}
+	d.key += delta
+	n := d.uvarint()
+	tag := d.uvarint()
+	d.config = &d.policy.Config
+	if tag == 0 {
+		raw := d.take(d.uvarint())
+		md, slim, err := decodeRollupMetadataHeader(raw)
+		if err != nil || !slim {
+			return false, errYoungPacked
+		}
+		d.md = md
+		if md.Frontier.Policy != d.policy.Digest {
+			policy, ok := v2part.ResolvePolicy(md.Frontier.Policy)
+			if !ok {
+				return false, errYoungPacked
+			}
+			d.config = &policy.Config
+		}
+	} else {
+		flags := tag - 1
+		key := d.key - 1
+		d.md = RollupMetadata{
+			ID: PackID(d.group, uint16(key>>32), uint32(key)), Version: uint8(flags >> 3),
+			Expired: flags&youngExpired != 0,
+			Frontier: sealrollup.Frontier{
+				Order: d.minOrder + d.uvarint(), MaxTime: d.partTime + d.varint(), Policy: d.policy.Digest,
+			},
+		}
+		d.md.LastUpdate = d.md.Frontier.MaxTime*1e9 + d.varint()
+		d.md.Revision = d.uvarint()
+		if flags&youngReset != 0 {
+			d.md.ResetOrder = d.uvarint()
+		}
+		if flags&youngBaseline != 0 {
+			d.md.BaselineOrder = d.uvarint()
+		}
+	}
+	if d.bad || n > uint64(len(d.rest))/9 {
+		return false, errYoungPacked
+	}
+	raw := d.config.Archives[0]
+	d.rows = d.rows[:0]
+	for range n {
+		stamp := d.uvarint()
+		time := d.partTime + youngUnzigzag(stamp>>1)
+		var r sealrollup.Record
+		r.Sample.Time = time
+		r.Order = d.md.Frontier.Order
+		if stamp&1 == 0 {
+			r.Slot = youngPackedSlot(time, raw)
+		} else {
+			flags := d.uvarint()
+			r.Archive = int(flags >> 4)
+			r.Kind = sealrollup.Kind(flags & 3)
+			r.Correction = flags&youngCorrection != 0
+			r.Slot = int64(d.uvarint())
+			r.Order += uint64(d.varint())
+			if flags&youngHasUpto != 0 {
+				r.Upto = d.uvarint()
+			}
+		}
+		if bits := d.take(8); bits != nil {
+			r.Sample.Bits = binary.LittleEndian.Uint64(bits)
+		}
+		if d.bad {
+			return false, errYoungPacked
+		}
+		d.rows = append(d.rows, r)
+	}
+	return true, nil
+}
+
+func (p *youngPart) openPacked(output v2part.PartID) (*mergeCursor, error) {
+	c, err := p.newMemoryCursor(output)
+	if err != nil {
+		return nil, err
+	}
+	d := p.packedDecoder()
+	c.readMemoryMetric = func(c *mergeCursor) (bool, error) {
+		ok, err := d.readMetric()
+		if !ok || err != nil {
+			return ok, err
+		}
+		c.metadata, c.config = d.md, d.config
+		key := d.key - 1
+		return true, setYoungCursorRows(c, uint16(key>>32), uint32(key), d.rows)
+	}
+	return c, nil
+}
+
+func (p *youngPart) packedMetric(target uint64) ([]sealrollup.Record, RollupMetadata, bool, error) {
+	d := p.packedDecoder()
+	target++ // The delta stream reserves zero.
+	for d.key < target {
+		ok, err := d.readMetric()
+		if !ok || err != nil {
+			return nil, RollupMetadata{}, false, err
+		}
+	}
+	return d.rows, d.md, d.key == target, nil
+}

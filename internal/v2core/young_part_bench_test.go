@@ -42,7 +42,6 @@ type youngReplayOwner struct {
 	disk    []v2part.Descriptor
 	ram     []youngPart
 	sealed  uint64
-	held    uint64
 }
 
 func youngReplayCatalog(t testing.TB, root string) *PolicyCatalog {
@@ -88,10 +87,41 @@ func writeYoungInput(dir string, plan plannedRollupPart) (v2part.Descriptor, err
 	return d, err
 }
 
-func youngPartHeap(p youngPart) uint64 {
-	return uint64(cap(p.records))*uint64(unsafe.Sizeof(sealrollup.Record{})) +
-		uint64(cap(p.metrics))*uint64(unsafe.Sizeof(youngPartMetric{})) + uint64(cap(p.envelopes)) +
-		uint64(cap(p.descriptor.Coverage.Policies))*uint64(unsafe.Sizeof(v2part.ArchivePolicy{}))
+type youngHeldHeap struct {
+	payload, index, overhead, slack uint64
+}
+
+func youngPartsHeap(owners []youngReplayOwner) (h youngHeldHeap) {
+	definitions := make(map[*byte]bool)
+	for _, owner := range owners {
+		h.overhead += uint64(cap(owner.ram)) * uint64(unsafe.Sizeof(youngPart{}))
+		for _, p := range owner.ram {
+			h.payload += uint64(len(p.records))*uint64(unsafe.Sizeof(sealrollup.Record{})) +
+				uint64(len(p.envelopes)+len(p.encoded)+len(p.packed))
+			h.index += uint64(len(p.metrics)) * uint64(unsafe.Sizeof(youngPartMetric{}))
+			h.slack += uint64(cap(p.records)-len(p.records))*uint64(unsafe.Sizeof(sealrollup.Record{})) +
+				uint64(cap(p.metrics)-len(p.metrics))*uint64(unsafe.Sizeof(youngPartMetric{})) +
+				uint64(cap(p.envelopes)-len(p.envelopes)+cap(p.encoded)-len(p.encoded)+cap(p.packed)-len(p.packed))
+			d := p.descriptor
+			h.overhead += uint64(cap(d.FirstKey)+cap(d.LastKey)+2*cap(d.VShards)) +
+				uint64(cap(d.Coverage.Policies))*uint64(unsafe.Sizeof(v2part.ArchivePolicy{}))
+			for _, policy := range d.Coverage.Policies {
+				if base := unsafe.SliceData(policy.Definition); base != nil && !definitions[base] {
+					definitions[base] = true
+					h.overhead += uint64(cap(policy.Definition))
+				}
+			}
+		}
+	}
+	return h
+}
+
+func youngSettledHeap() uint64 {
+	// Two collections also drain sync.Pool's victim cache. Do this in a
+	// separate retention-only run so it never changes the timed merge.
+	runtime.GC()
+	runtime.GC()
+	return youngReplayHeap()
 }
 
 func youngReplayCPU(b *testing.B) float64 {
@@ -116,10 +146,17 @@ func youngReplayHeap() uint64 {
 func BenchmarkYoungPartReplay(b *testing.B) {
 	arm := os.Getenv("V2_YOUNG_PART_ARM")
 	if arm == "" {
-		b.Skip("set V2_YOUNG_PART_ARM=A or B and -benchtime=1x")
+		b.Skip("set V2_YOUNG_PART_ARM=A, B, C or D and -benchtime=1x")
 	}
-	if b.N != 1 || arm != "A" && arm != "B" {
-		b.Fatal("young-part replay requires arm A or B and -benchtime=1x")
+	if b.N != 1 || arm != "A" && arm != "B" && arm != "C" && arm != "D" {
+		b.Fatal("young-part replay requires arm A, B, C or D and -benchtime=1x")
+	}
+	retain := retainYoungPart
+	switch arm {
+	case "C":
+		retain = retainYoungEncoded
+	case "D":
+		retain = retainYoungPacked
 	}
 	fanin := 10
 	if value := os.Getenv("V2_YOUNG_PART_FANIN"); value != "" {
@@ -270,13 +307,12 @@ func BenchmarkYoungPartReplay(b *testing.B) {
 				part.Spec.Source.Stream = o.source.Stream
 				part.Spec.Source.Incarnation = o.source.Incarnation
 				part.Spec.Source.Seq = uint64(tick + 1)
-				if arm == "B" {
-					m, err := retainYoungPart(part)
+				if arm != "A" {
+					m, err := retain(part)
 					if err != nil {
 						return err
 					}
 					o.ram = append(o.ram, m)
-					o.held += youngPartHeap(m)
 				} else {
 					d, err := writeYoungInput(o.dir, part)
 					if err != nil {
@@ -289,9 +325,29 @@ func BenchmarkYoungPartReplay(b *testing.B) {
 			})
 		})
 	}
-	var held, sealBytes uint64
+	perPoint := float64(totalPoints)
+	held := youngPartsHeap(owners[:])
+	reportHeld := func() {
+		b.ReportMetric(float64(held.payload)/perPoint, "held-payload-B/point")
+		b.ReportMetric(float64(held.index)/perPoint, "held-index-B/point")
+		b.ReportMetric(float64(held.overhead)/perPoint, "held-overhead-B/point")
+		b.ReportMetric(float64(held.slack)/perPoint, "held-slack-B/point")
+		b.ReportMetric(float64(held.payload+held.index+held.overhead+held.slack)/perPoint, "held-B/point")
+	}
+	if os.Getenv("V2_YOUNG_PART_HEAP") == "1" {
+		b.StopTimer()
+		with := youngSettledHeap()
+		for i := range owners {
+			owners[i].ram = nil
+		}
+		without := youngSettledHeap()
+		runtime.KeepAlive(&owners)
+		b.ReportMetric((float64(with)-float64(without))/perPoint, "released-heap-B/point")
+		reportHeld()
+		return
+	}
+	var sealBytes uint64
 	for _, o := range owners {
-		held += o.held
 		sealBytes += o.sealed
 	}
 	var merged [youngOwners]v2part.Descriptor
@@ -299,7 +355,7 @@ func BenchmarkYoungPartReplay(b *testing.B) {
 		runOwners(parallelMerges, func(i int, o *youngReplayOwner) error {
 			path := filepath.Join(o.dir, "merged.sst")
 			var err error
-			if arm == "B" {
+			if arm != "A" {
 				merged[i], err = mergeYoungParts(path, o.ram, 0, 0, true, catalog)
 				o.ram = nil
 			} else {
@@ -321,7 +377,7 @@ func BenchmarkYoungPartReplay(b *testing.B) {
 	b.ReportMetric(mergeCPU*million, "first-merge-CPU-s/1M")
 	b.ReportMetric(float64(sealBytes)/float64(totalPoints), "seal-SST-B/point")
 	b.ReportMetric(float64(mergedBytes)/float64(totalPoints), "merged-SST-B/point")
-	b.ReportMetric(float64(held)/float64(totalPoints), "held-B/point")
+	reportHeld()
 	b.ReportMetric(float64(baseHeap)/(1<<20), "base-heap-MiB")
 	b.ReportMetric(float64(peakHeap.Load())/(1<<20), "peak-heap-MiB")
 	b.ReportMetric(float64(totalPoints), "points/op")

@@ -40,7 +40,18 @@ func TestYoungPartReplayExact(t *testing.T) {
 	const base = youngEpoch
 	var nextOrder uint64
 	var disk []v2part.Descriptor
-	var ram []youngPart
+	type replayArm struct {
+		name   string
+		retain func(plannedRollupPart) (youngPart, error)
+		parts  []youngPart
+	}
+	arms := []replayArm{
+		{name: "scalar", retain: retainYoungPart},
+		{name: "packed", retain: retainYoungPacked},
+	}
+	if writeYoungEncoded != nil {
+		arms = append(arms, replayArm{name: "encoded", retain: retainYoungEncoded})
+	}
 	for seal := range 3 {
 		seq := uint64(seal + 1)
 		var batches []Batch
@@ -110,21 +121,37 @@ func TestYoungPartReplayExact(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		b, err := retainYoungPart(part)
-		if err != nil {
-			t.Fatal(err)
+		for i := range arms {
+			arm := &arms[i]
+			retained, err := arm.retain(part)
+			if err != nil {
+				t.Fatalf("%s seal %d: %v", arm.name, seq, err)
+			}
+			if seal == 0 && os.Getenv("V2_YOUNG_PART_MUTATE") == arm.name {
+				switch arm.name {
+				case "encoded":
+					retained.encoded[10] ^= 1
+				case "packed":
+					retained.packed[len(retained.packed)-1] ^= 1
+				}
+			}
+			arm.parts = append(arm.parts, retained)
 		}
-		disk, ram = append(disk, a), append(ram, b)
+		disk = append(disk, a)
 		plan.Commit()
 
 		// Compare actual SST renders with a RAM query over the same visible
 		// prefix before any first merge or RAM-side SST exists.
 		want, rows := youngSSTRenderDigest(t, root, disk, catalog, identities)
-		got, youngRows := youngRAMRenderDigest(t, ram, identities)
-		if rows == 0 || got != want || youngRows != rows {
-			t.Fatalf("young render seal %d: RAM %x (%d rows), SST %x (%d rows)", seq, got, youngRows, want, rows)
+		for _, arm := range arms {
+			t.Run(fmt.Sprintf("render/seal-%d/%s", seq, arm.name), func(t *testing.T) {
+				got, youngRows := youngRAMRenderDigest(t, arm.parts, identities)
+				if rows == 0 || got != want || youngRows != rows {
+					t.Fatalf("young render: %s %x (%d rows), SST %x (%d rows)", arm.name, got, youngRows, want, rows)
+				}
+				t.Logf("before first merge render %x rows=%d", got, rows)
+			})
 		}
-		t.Logf("before first merge, seal %d render %x rows=%d", seq, got, rows)
 	}
 
 	saved := mergePartID
@@ -140,23 +167,12 @@ func TestYoungPartReplayExact(t *testing.T) {
 		{"expiry", true, base + 10*youngPartHistory.Archives[0].Count + 120},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			aPath, bPath := filepath.Join(root, tt.name+"-a.sst"), filepath.Join(root, tt.name+"-b.sst")
+			aPath := filepath.Join(root, tt.name+"-a.sst")
 			a, err := mergeParts(ctx, root, aPath, disk, tt.retire, tt.retire, tt.prefix, nil, catalog.partDict(), catalog)
 			if err != nil {
 				t.Fatal(err)
 			}
-			b, err := mergeYoungParts(bPath, ram, tt.retire, tt.retire, tt.prefix, catalog)
-			if err != nil {
-				t.Fatal(err)
-			}
 			aRows := youngStoredRows(t, aPath, a)
-			bRows := youngStoredRows(t, bPath, b)
-			if !slices.Equal(aRows, bRows) {
-				t.Fatalf("merged rows differ: SST %x (%d), RAM %x (%d)", a.SHA256, len(aRows), b.SHA256, len(bRows))
-			}
-			if a.SHA256 != b.SHA256 {
-				t.Fatalf("merged SSTs differ with identical rows: %x vs %x", a.SHA256, b.SHA256)
-			}
 			if tt.retire > 0 && (disk[0].Coverage.MinExpiry >= tt.retire || a.Coverage.MinExpiry < tt.retire) {
 				t.Fatalf("TTL fixture did not retire the intended data: input min=%d, output min=%d, cutoff=%d", disk[0].Coverage.MinExpiry, a.Coverage.MinExpiry, tt.retire)
 			}
@@ -171,11 +187,28 @@ func TestYoungPartReplayExact(t *testing.T) {
 				}
 				return sum
 			}
-			ra, rb := compareDir(aPath, a), compareDir(bPath, b)
-			if ra != rb {
-				t.Fatalf("merged render SST %x, RAM %x", ra, rb)
+			ra := compareDir(aPath, a)
+			for _, arm := range arms {
+				t.Run(arm.name, func(t *testing.T) {
+					path := filepath.Join(root, tt.name+"-"+arm.name+".sst")
+					got, err := mergeYoungParts(path, arm.parts, tt.retire, tt.retire, tt.prefix, catalog)
+					if err != nil {
+						t.Fatal(err)
+					}
+					gotRows := youngStoredRows(t, path, got)
+					if !slices.Equal(aRows, gotRows) {
+						t.Fatalf("merged rows differ: SST %x (%d), %s %x (%d)", a.SHA256, len(aRows), arm.name, got.SHA256, len(gotRows))
+					}
+					if a.SHA256 != got.SHA256 {
+						t.Fatalf("merged SSTs differ with identical rows: %x vs %x", a.SHA256, got.SHA256)
+					}
+					rb := compareDir(path, got)
+					if ra != rb {
+						t.Fatalf("merged render SST %x, %s %x", ra, arm.name, rb)
+					}
+					t.Logf("merged rows=%d SST=%x render=%x", len(aRows), got.SHA256, ra)
+				})
 			}
-			t.Logf("merged rows=%d SST=%x RAM=%x render=%x", len(aRows), a.SHA256, b.SHA256, ra)
 		})
 	}
 }
@@ -273,16 +306,12 @@ func scanYoungArchive(parts []youngPart, h *PolicyIdentity, archive int, end int
 	var latest metricMetadata
 	for i := range parts {
 		p := &parts[i]
-		n, ok := slices.BinarySearchFunc(p.metrics, target, func(m youngPartMetric, key uint64) int {
-			return cmp.Compare(uint64(m.shard)<<32|uint64(m.local), key)
-		})
-		if !ok {
-			continue
-		}
-		_, rows, envelope := p.metric(n)
-		md, _, err := decodeRollupMetadataHeader(envelope)
+		rows, md, ok, err := p.renderMetric(target)
 		if err != nil {
 			return err
+		}
+		if !ok {
+			continue
 		}
 		if m := compactMetadata(md); m.after(latest) {
 			latest = m
@@ -341,4 +370,22 @@ func scanYoungArchive(parts []youngPart, h *PolicyIdentity, archive int, end int
 		}
 		return versions, nil
 	}, yield)
+}
+
+func (p *youngPart) renderMetric(target uint64) ([]sealrollup.Record, RollupMetadata, bool, error) {
+	if p.encoded != nil {
+		return p.encodedMetric(uint16(target>>32), uint32(target))
+	}
+	if p.packed != nil {
+		return p.packedMetric(target)
+	}
+	n, ok := slices.BinarySearchFunc(p.metrics, target, func(m youngPartMetric, key uint64) int {
+		return cmp.Compare(uint64(m.shard)<<32|uint64(m.local), key)
+	})
+	if !ok {
+		return nil, RollupMetadata{}, false, nil
+	}
+	_, rows, envelope := p.metric(n)
+	md, _, err := decodeRollupMetadataHeader(envelope)
+	return rows, md, true, err
 }
