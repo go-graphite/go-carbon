@@ -10,6 +10,10 @@ import (
 	"testing"
 )
 
+func writeLevel(path string, seq uint64, fill func(*levelWriter)) (*level, error) {
+	return writeLevelKind(path, seq, seq, true, fill)
+}
+
 // Exercise unequal scope and block boundaries, misses between blocks, and seeks
 // that advance into the next block. A separate L1 encoder is the merge oracle in
 // TestCompactLevelDifferential.
@@ -24,7 +28,7 @@ func TestCompressedBlocks(t *testing.T) {
 					keys = append(keys, key)
 				}
 			}
-			l, err := writeLevel(filepath.Join(t.TempDir(), "blocks.lvl"), 1, 1, func(w *levelWriter) {
+			l, err := writeLevel(filepath.Join(t.TempDir(), "blocks.lvl"), 1, func(w *levelWriter) {
 				w.blockN = count
 				for i, k := range keys {
 					w.add(k, (Entry{ID: uint32(i), Policy: uint16(i), Flags: uint8(i)}).put(nil))
@@ -85,7 +89,7 @@ func TestCompressedBlocks(t *testing.T) {
 
 func TestCompactBlockSeparators(t *testing.T) {
 	var keys [][]byte
-	l, err := writeLevel(filepath.Join(t.TempDir(), "separators.lvl"), 1, 1, func(w *levelWriter) {
+	l, err := writeLevel(filepath.Join(t.TempDir(), "separators.lvl"), 1, func(w *levelWriter) {
 		for i := range 2*w.blockN + 1 {
 			key := fmt.Appendf(scopeKey(nil, "group", 13), "production.requests.%04d.long.metric.suffix", i)
 			keys = append(keys, key)
@@ -120,7 +124,7 @@ func TestCompactBlockSeparators(t *testing.T) {
 }
 
 func TestCompressedIndexValidation(t *testing.T) {
-	l, err := writeLevel(filepath.Join(t.TempDir(), "valid.lvl"), 1, 1, func(w *levelWriter) {
+	l, err := writeLevel(filepath.Join(t.TempDir(), "valid.lvl"), 1, func(w *levelWriter) {
 		for i := 0; i < 100; i++ {
 			w.add(append(scopeKey(nil, "g", 1), fmt.Appendf(nil, "n%03d", i)...), (Entry{ID: uint32(i)}).put(nil))
 		}
@@ -157,7 +161,7 @@ func TestCompressedIndexValidation(t *testing.T) {
 // Compressed frame headers are validated only when read. Opening a level must
 // not scan the compressed data pages just to validate otherwise cold names.
 func TestCompressedHeaderValidatedOnAccess(t *testing.T) {
-	l, err := writeLevel(filepath.Join(t.TempDir(), "header.lvl"), 1, 1, func(w *levelWriter) { w.add(append(scopeKey(nil, "g", 1), "name"...), (Entry{ID: 1}).put(nil)) })
+	l, err := writeLevel(filepath.Join(t.TempDir(), "header.lvl"), 1, func(w *levelWriter) { w.add(append(scopeKey(nil, "g", 1), "name"...), (Entry{ID: 1}).put(nil)) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +191,7 @@ func TestCompactMergeBlockSizeAfterReopen(t *testing.T) {
 	dir := t.TempDir()
 	for level := range 2 {
 		seq := uint64(level + 1)
-		_, err := writeLevel(levelPath(dir, seq, seq), seq, seq, func(w *levelWriter) {
+		_, err := writeLevel(levelPath(dir, seq, seq), seq, func(w *levelWriter) {
 			w.blockN = 32 // existing L2 levels
 			for i := level; i < entries; i += 2 {
 				key := fmt.Appendf(scopeKey(nil, "group", 13), "metric.%04d", i)

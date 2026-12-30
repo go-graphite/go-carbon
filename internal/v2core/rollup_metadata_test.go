@@ -242,10 +242,6 @@ func TestRollupIdentityMetadataEncoding(t *testing.T) {
 				if err != nil || !reflect.DeepEqual(slim, full) || !bytes.Equal(slim.Policy, raw) {
 					t.Fatalf("slim decode differs for %q v%d baseline%d: %v\n%+v\n%+v", name, version, baseline, err, slim, full)
 				}
-				view, err := decodeRollupMetadataView(policy.Name, policy.Group, got[len(prefix):])
-				if err != nil || !reflect.DeepEqual(view, full) {
-					t.Fatalf("slim view differs for %q", name)
-				}
 				for n := 0; n < len(got)-len(prefix); n++ {
 					if _, e := DecodeRollupMetadata(policy.Name, policy.Group, got[len(prefix):len(prefix)+n]); e == nil {
 						t.Fatalf("accepted truncated slim row %d", n)

@@ -176,7 +176,7 @@ func TestSealedMergeRepacksRunsToCap(t *testing.T) {
 		}
 		// A second merge copies the full run and keeps the layout.
 		path := gcPath(e.owners[0].gc, d) + ".again"
-		again, err := mergePartFiles(t.Context(), e.owners[0].dir, path, []v2part.Descriptor{d}, 0, nil)
+		again, err := mergePartFiles(t.Context(), e.owners[0].dir, path, []v2part.Descriptor{d}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

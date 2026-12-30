@@ -110,7 +110,7 @@ func TestPartSequenceReadMergeHistoryRecovery(t *testing.T) {
 				inputs = append(inputs, d)
 			}
 			out := filepath.Join(o.dir, "sequence-merged.sst")
-			merged, err := mergePartFiles(context.Background(), o.dir, out, inputs, 0, nil)
+			merged, err := mergePartFiles(context.Background(), o.dir, out, inputs, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -34,7 +34,7 @@ func TestFilterNoFalseNegatives(t *testing.T) {
 	// Persist/reopen exercises the reader's independent membership path.
 	dir := t.TempDir()
 	path := levelPath(dir, 1, 1)
-	l, err := writeLevel(path, 1, 1, func(w *levelWriter) {
+	l, err := writeLevel(path, 1, func(w *levelWriter) {
 		for i := range 10000 {
 			w.add(append(scopeKey(nil, "g", uint16(i/1000)), fmt.Appendf(nil, "metric.%08d", i)...), (Entry{ID: uint32(i % 1000)}).put(nil))
 		}

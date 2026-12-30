@@ -127,7 +127,7 @@ func testMoveAdoptRetiredDonorCoverage(t *testing.T, method sealrollup.Method) {
 			t.Fatal(err)
 		}
 		path = filepath.Join(dir, "retired-donor.sst")
-		d, err = mergePartFiles(context.Background(), dir, path, []v2part.Descriptor{d}, 1200, nil)
+		d, err = mergePartFiles(context.Background(), dir, path, []v2part.Descriptor{d}, 1200)
 		if err != nil {
 			t.Fatal(err)
 		}

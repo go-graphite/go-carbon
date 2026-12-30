@@ -121,16 +121,6 @@ func DecodeRollupMetadata(name partsformat.ID, group partsformat.Group, data []b
 	return m, err
 }
 
-// The policy view is valid only until the iterator moves. Intern it before
-// retaining metadata; the catalog owns the immutable definition returned.
-func decodeRollupMetadataView(name partsformat.ID, group partsformat.Group, data []byte) (RollupMetadata, error) {
-	m, slim, err := decodeRollupMetadataHeader(data)
-	if err == nil && slim {
-		m.Policy, err = appendRollupDefinition(nil, name, group, m.Frontier.Policy)
-	}
-	return m, err
-}
-
 // decodeRollupMetadataHeader decodes every field except a slim row's
 // definition: slim rows return a nil Policy and slim true.
 func decodeRollupMetadataHeader(data []byte) (m RollupMetadata, slim bool, err error) {

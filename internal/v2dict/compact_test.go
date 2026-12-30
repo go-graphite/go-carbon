@@ -95,7 +95,7 @@ func TestCompactLevelDifferential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l2, err := writeLevel(filepath.Join(t.TempDir(), "compact.lvl"), 1, 1, func(w *levelWriter) {
+	l2, err := writeLevel(filepath.Join(t.TempDir(), "compact.lvl"), 1, func(w *levelWriter) {
 		for i, key := range keys {
 			w.add(key, entries[i].put(nil))
 		}
@@ -180,7 +180,7 @@ func TestCompactLevelDifferential(t *testing.T) {
 }
 
 func TestCompactDenseIDBoundaries(t *testing.T) {
-	l, err := writeLevel(filepath.Join(t.TempDir(), "dense.lvl"), 1, 1, func(w *levelWriter) {
+	l, err := writeLevel(filepath.Join(t.TempDir(), "dense.lvl"), 1, func(w *levelWriter) {
 		for i := 0; i < 64; i++ {
 			key := append(scopeKey(nil, "g", 2), []byte(fmt.Sprintf("n%02d", i))...)
 			w.add(key, (Entry{ID: uint32(100 + 63 - i)}).put(nil))

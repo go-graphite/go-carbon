@@ -70,7 +70,7 @@ func TestMergeOrderCodeExact(t *testing.T) {
 		}
 		merge := func(name string, inputs []v2part.Descriptor) v2part.Descriptor {
 			path := filepath.Join(dir, name+".sst")
-			d, e := mergePartFiles(context.Background(), dir, path, inputs, 0, nil)
+			d, e := mergePartFiles(context.Background(), dir, path, inputs, 0)
 			if e != nil {
 				t.Fatalf("%s: %v", name, e)
 			}

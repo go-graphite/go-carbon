@@ -516,21 +516,10 @@ var mergePartID = func(id *v2part.PartID) error {
 	return err
 }
 
-// Merge same-source local originals with the shared timestamp/class/order rule.
-// Resolved coarse records are copied, never aggregated. Publication and GC stay
-// outside this streaming rewrite and retain the ordinary snapshot fences.
-// retire is the owner's age-retirement clock (retireClock): a record is dropped
-// only when its expiry precedes it, as whole-part retirement would, so a merge
-// never removes a record the reader still returns.
-//
-//nolint:unparam // Keep the optional stop channel forwarded to mergeParts.
-func mergePartFiles(ctx context.Context, dir, path string, inputs []v2part.Descriptor, retire int64, stop <-chan struct{}) (v2part.Descriptor, error) {
-	return mergeParts(ctx, dir, path, inputs, retire, 0, true, stop, nil, nil)
-}
-
-// mergeParts is mergePartFiles; prefix says the inputs hold their scope's
-// oldest part, so every version up to their newest Seq: only such a
-// merge writes windows down and drops the versions they carry (mergeVersions).
+// mergeParts streams same-source local originals without changing publication
+// or GC. retire is the owner's retention clock. When prefix is true, the inputs
+// include their scope's oldest part and every version through their newest Seq.
+// Only those merges can write windows down and drop their versions (mergeVersions).
 // dict and identities resolve ID-keyed inputs through the store dictionary.
 func mergeParts(ctx context.Context, dir, path string, inputs []v2part.Descriptor, retire, bound int64, prefix bool, stop <-chan struct{}, dict *v2dict.Dict, identities *PolicyCatalog, excluded ...map[string]bool) (_ v2part.Descriptor, err error) {
 	generation, err := mergeGeneration(inputs)

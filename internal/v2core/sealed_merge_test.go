@@ -24,6 +24,10 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
+func mergePartFiles(ctx context.Context, dir, path string, inputs []v2part.Descriptor, retire int64) (v2part.Descriptor, error) {
+	return mergeParts(ctx, dir, path, inputs, retire, 0, true, nil, nil, nil)
+}
+
 func mergeFixture(t *testing.T, root string, stage func(string)) *coreEngine {
 	t.Helper()
 	e, err := openCoreWithHooks(root, adoptConfig(), coreHooks{Stage: stage})
