@@ -44,6 +44,9 @@ type policyVPage struct {
 	base uint64 // packed ID of the page's first entry
 	slot uint32 // page number << 8
 	ids  [256]atomic.Pointer[PolicyIdentity]
+	// dictBound records the slots confirmed by the store dictionary. A
+	// dictionary ID is never reassigned, including after expiry and revival.
+	dictBound [4]atomic.Uint64
 }
 
 // maxRowPages bounds page numbers so every slot stays below 2^32.
