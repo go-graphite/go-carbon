@@ -13,6 +13,23 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
+// ValidateWriterSealCache is shared by check-config and store open.
+func (cfg PrometheusConfig) ValidateWriterSealCache() error {
+	if cfg.WriterSealCacheBytes < 0 {
+		return errors.New("Prometheus writer-seal-cache-bytes must be non-negative")
+	}
+	if cfg.WriterSealCacheBytes == 0 {
+		return nil
+	}
+	if cfg.IntakeCheckpointPrefix == "" || cfg.RemoteRetention.Enabled() || cfg.reclaim != nil || cfg.RequireManagedCompact {
+		return errors.New("Prometheus writer-seal-cache-bytes requires S3 intake checkpoints without remote retention or managed reclamation")
+	}
+	if cfg.Archive != nil && cfg.CompactCatalogPrefix == "" {
+		return errors.New("Prometheus writer-seal-cache-bytes requires compact-catalog-prefix with local archiving")
+	}
+	return nil
+}
+
 type promWriterCache struct {
 	budget  uint64
 	through uint64
@@ -96,17 +113,35 @@ func (p *PrometheusStore) trimWriterCache(ctx context.Context) error {
 				return err
 			}
 			if bytes != 0 {
+				first := cache.through + 1
+				if p.archive.compact != nil {
+					// A restored compact owner may have no loose seal
+					// directories before its first local cache entry.
+					first, err = prompart.LocalFloatGenerationFirst(file.path, p.id, file.sequence, false)
+					if err != nil {
+						return err
+					}
+				}
 				access := new(atomic.Int64)
 				access.Store(time.Now().UnixNano())
 				p.reader.TrackCachedIntakeSeal(file.sequence, access)
-				cache.seals = append(cache.seals, promCachedSeal{file, cache.through + 1, bytes, access})
+				cache.seals = append(cache.seals, promCachedSeal{file, first, bytes, access})
 				cache.bytes += bytes
 			}
 			cache.through = file.sequence
 		}
 	}
-	for cache.bytes > cache.budget {
-		i := cache.oldestSeal()
+	// Only this worker removes native payloads in cache mode, including
+	// those made redundant by a successfully published compact archive.
+	var archived uint64
+	if p.archive.compact != nil {
+		archived = p.archive.compact.through.Load()
+	}
+	for len(cache.seals) != 0 && (cache.bytes > cache.budget || cache.seals[0].file.sequence <= archived) {
+		i := 0
+		if cache.seals[0].file.sequence > archived {
+			i = cache.oldestSeal()
+		}
 		seal := cache.seals[i]
 		if err := outbox.publisher.EvictCachedIntakeSeal(ctx, p.reader, seal.file.path,
 			p.checkpointDir(seal.file.sequence), p.id, seal.first, seal.file.sequence, p.indexed); err != nil {

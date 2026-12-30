@@ -27,8 +27,8 @@ func (cfg PrometheusConfig) ValidateCompactCatalog() error {
 	if cfg.Archive == nil || cfg.IntakeCheckpointPrefix == "" || cfg.BlockS3 == nil || cfg.JournalS3 == nil {
 		return errors.New("Prometheus compact-catalog-prefix requires local archiving and S3 intake checkpoints")
 	}
-	if cfg.WriterSealCacheBytes != 0 || cfg.RemoteRetention == prompart.S3RetentionReclaim {
-		return errors.New("Prometheus compact-catalog-prefix is incompatible with the writer seal cache and managed reclamation")
+	if cfg.RemoteRetention == prompart.S3RetentionReclaim {
+		return errors.New("Prometheus compact-catalog-prefix is incompatible with managed reclamation")
 	}
 	if (cfg.RequireManagedCompact || cfg.reclaim != nil) &&
 		(cfg.BlockS3.CatalogPrefix != "" || cfg.RemoteRetentionWindow != 0 ||
@@ -63,6 +63,9 @@ func (p *PrometheusStore) openCompactCatalog(ctx context.Context, prefix string,
 	managed, err := p.blockPublication.publisher.CheckCompactEnrollment(ctx, prefix, p.id, managedRequired)
 	if err != nil {
 		return fmt.Errorf("open Prometheus compact enrollment: %w", err)
+	}
+	if managed && p.writerCache != nil {
+		return errors.New("Prometheus writer-seal-cache-bytes is incompatible with managed compact enrollment")
 	}
 	catalog := &promCompactCatalog{prefix: prefix, managed: managed, wake: make(chan struct{}, 1)}
 	catalog.through.Store(frontier)
@@ -164,12 +167,14 @@ func (p *PrometheusStore) publishCompletedArchives(ctx context.Context) error {
 			p.metrics.SetCompactCatalogThrough(after)
 		}
 		catalog.through.Store(after)
-		for _, last := range sealEnds {
-			p.retireArchiveInput(promArchiveInput{
-				file:  promRecoveryFile{path: filepath.Join(p.parts, promSequence("seal", last)), sequence: last},
-				first: first,
-			})
-			first = last + 1
+		if p.writerCache == nil {
+			for _, last := range sealEnds {
+				p.retireArchiveInput(promArchiveInput{
+					file:  promRecoveryFile{path: filepath.Join(p.parts, promSequence("seal", last)), sequence: last},
+					first: first,
+				})
+				first = last + 1
+			}
 		}
 	}
 	if after != target {

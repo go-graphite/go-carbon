@@ -1582,6 +1582,7 @@ encoding-duration = "seconds"
 # [v2.prometheus]
 # intake-checkpoint-prefix = "owner-a"
 # intake-checkpoint-write-version = 1  # Default. Both formats can be read.
+# writer-seal-cache-bytes = 0  # Zero disables eviction of published seal payloads.
 #
 # Upgrade every replacement owner before setting the write version to 2.
 # Version 2 preserves the existing base and writes compact, authenticated
@@ -1608,9 +1609,12 @@ encoding-duration = "seconds"
 # Use a separate catalog prefix. Publication covers verified local archives
 # from owner genesis. Existing unpublished archives are backfilled from
 # their committed seals and verified against the local archive.
-# Archive files and their inputs stay pinned until publication is confirmed.
+# The archive files stay pinned until publication is confirmed. With the writer
+# seal cache, the merge downloads and verifies up to eight committed input
+# seals at a time. Allow temporary disk space for that batch in addition to
+# the writer seal cache budget and local archives.
 # The writer pins the compact catalog in a full checkpoint. Configure the
 # same prefix on replacement writers to recover the archives and loose tail.
 # Mount this prefix with managed-retention-catalog-prefix on read-only nodes.
-# Compact catalog publication cannot be used with writer-seal-cache-bytes or
-# managed reclamation.
+# Managed compact enrollment and remote retention require a disabled writer
+# seal cache. With local archiving, the writer seal cache requires this prefix.

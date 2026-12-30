@@ -105,7 +105,20 @@ func (p *S3BlockPublisher) RestoreIntakeSeal(ctx context.Context, dir string, ow
 	if err != nil {
 		return err
 	}
+	return p.restoreCommittedIntakeSeal(ctx, dir, key, owner, first, last, pin)
+}
 
+// RestorePinnedIntakeSeal materializes the exact seal selected by the owner
+// for compaction, even after its cached payload has been evicted.
+func (p *S3BlockPublisher) RestorePinnedIntakeSeal(ctx context.Context, dir string, owner v2part.PartID, first, last uint64, pin v2part.Digest) error {
+	key := p.sealKey(owner, last)
+	if err := p.verifyCommit(ctx, key, pin); err != nil {
+		return err
+	}
+	return p.restoreCommittedIntakeSeal(ctx, dir, key, owner, first, last, pin)
+}
+
+func (p *S3BlockPublisher) restoreCommittedIntakeSeal(ctx context.Context, dir, key string, owner v2part.PartID, first, last uint64, pin v2part.Digest) error {
 	if seal, err := OpenFloatSeal(ctx, dir, owner, first, last, false); err == nil {
 		defer seal.Close()
 		if seal.ManifestDigest() != pin {
