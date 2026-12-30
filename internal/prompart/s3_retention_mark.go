@@ -29,6 +29,7 @@ const (
 	retentionPlanLimit          = 256 << 10
 	retentionCursorLimit        = 1024
 	retentionMarkLimit          = 256
+	compactMarkBytes            = 1024
 )
 
 // IntakeRetentionRoots describes every external reference to proofs in the
@@ -43,6 +44,7 @@ type IntakeRetentionRoots struct {
 	SealThrough    uint64 // Verified identical query coverage at both endpoints.
 	Catalog        IntakeCatalogAnchor
 	expiry         *catalogExpiryRoots
+	compact        *compactProofRoots
 }
 
 type IntakeRetentionGuard func(ctx context.Context, visit func(context.Context, IntakeRetentionRoots) error) error
@@ -55,6 +57,9 @@ type IntakeRetiredLink struct {
 	Through    uint64
 	Digest     v2part.Digest
 	Compressed bool
+	BodyDigest v2part.Digest // SHA-256 of the authenticated stored representation.
+	First      uint64
+	Increment  IntakeCheckpointIncrement
 }
 
 // IntakeReclaimer is bound to the current checkpoint lease and publisher.
@@ -75,6 +80,7 @@ type IntakeReclaimer struct {
 	guard                              IntakeRetentionGuard
 	stock                              intakeStock
 	sweepMu                            sync.Mutex
+	compact                            *compactProofReclaimer
 	draft                              intakeDeletePlan // Stable inputs for retries of one rebase.
 	closed                             bool             // protected by the checkpoint lease mutex
 }
@@ -82,6 +88,12 @@ type IntakeReclaimer struct {
 // EnableIntakeReclaim is wired only by the daemon's private test constructor.
 // Its object namespace must be dedicated and never versioned.
 func (l *IntakeJournalLease) EnableIntakeReclaim(ctx context.Context, publisher *S3BlockPublisher, checkpoint string, binding v2part.Digest, budget IntakeStockBudget, guard IntakeRetentionGuard, sealCatalog string) (*IntakeReclaimer, error) {
+	return l.enableIntakeReclaim(ctx, publisher, checkpoint, binding, budget, guard, sealCatalog, nil)
+}
+
+func (l *IntakeJournalLease) enableIntakeReclaim(ctx context.Context, publisher *S3BlockPublisher, checkpoint string,
+	binding v2part.Digest, budget IntakeStockBudget, guard IntakeRetentionGuard, sealCatalog string, compact *compactProofReclaimer,
+) (*IntakeReclaimer, error) {
 	if l.checkpoint == nil || l.reclaim != nil || publisher == nil || publisher.reclaim != nil ||
 		!validBlockUploadsPrefix(checkpoint) || binding == (v2part.Digest{}) || guard == nil ||
 		sealCatalog != "" && !validBlockUploadsPrefix(sealCatalog) || budget.ReclamationKeys < 3 || budget.Keys <= budget.ReclamationKeys ||
@@ -93,7 +105,7 @@ func (l *IntakeJournalLease) EnableIntakeReclaim(ctx context.Context, publisher 
 	owner := l.CheckpointFrontier().Owner
 	ownerPrefix := hex.EncodeToString(owner[:]) + "/"
 	r := &IntakeReclaimer{lease: l, binding: binding, checkpoint: checkpoint, owner: owner,
-		timeout: max(l.journal.timeout, publisher.source.timeout), guard: guard, sealCatalog: sealCatalog,
+		timeout: max(l.journal.timeout, publisher.source.timeout), guard: guard, sealCatalog: sealCatalog, compact: compact,
 		scope: newS3RetentionScope(&s3RetentionProof{owner: owner, journalBase: l.journal.base,
 			checkpoint: checkpoint, seals: publisher.prefix}),
 		basePrefix: "prom-intake-checkpoint-base-v1/" + checkpoint + "/" + ownerPrefix,
@@ -104,6 +116,11 @@ func (l *IntakeJournalLease) EnableIntakeReclaim(ctx context.Context, publisher 
 		r.scope.seals, "prom-pub-v1/" + hex.EncodeToString([]byte(r.scope.seals))}
 	if sealCatalog != "" {
 		r.publicationPrefixes = append(r.publicationPrefixes, catalogRoot+sealCatalog+"/retirement/"+ownerPrefix)
+	}
+	if compact != nil {
+		root := catalogRoot + compact.prefix + "/"
+		shard := hex.EncodeToString([]byte(root + "generation/"))
+		r.publicationPrefixes = append(r.publicationPrefixes, root, "prom-pub-v1/"+shard)
 	}
 	if err := r.verifyBucket(ctx); err != nil {
 		return nil, err
@@ -120,6 +137,11 @@ func (l *IntakeJournalLease) EnableIntakeReclaim(ctx context.Context, publisher 
 
 func (r *IntakeReclaimer) verifyBucket(ctx context.Context) error {
 	j := r.lease.journal
+	if r.compact != nil {
+		if err := checkCatalogFence(ctx, j.timeout); err != nil {
+			return err
+		}
+	}
 	call, cancel := context.WithTimeout(ctx, j.timeout)
 	defer cancel()
 	out, err := j.client.GetBucketVersioning(call, &s3.GetBucketVersioningInput{Bucket: &j.bucket})
@@ -136,7 +158,9 @@ type intakeDeleteKey struct {
 	Key         string
 	ETag        string
 	Bytes       uint64
-	First, Last uint64 // Journal group bounds from the authenticated checkpoint.
+	First, Last uint64                     // Journal group bounds from the authenticated checkpoint.
+	SHA256      *v2part.Digest             `json:",omitempty"`
+	Increment   *IntakeCheckpointIncrement `json:",omitempty"`
 }
 
 type intakeDeletePlan struct {
@@ -150,6 +174,7 @@ type intakeDeletePlan struct {
 	SealSlot     string                 `json:",omitempty"`
 	SealManifest string                 `json:",omitempty"`
 	Expiry       *catalogExpiryIdentity `json:",omitempty"`
+	Compact      *compactProofPlan      `json:",omitempty"`
 	Supersedes   string
 	Observed     time.Time // S3 owner observation while capturing the proof.
 	Grace        time.Duration
@@ -157,6 +182,9 @@ type intakeDeletePlan struct {
 }
 
 func (r *IntakeReclaimer) validPlan(p intakeDeletePlan) bool {
+	if r.compact != nil || p.Compact != nil {
+		return r.validCompactPlan(p)
+	}
 	if p.Expiry != nil || r.expiryCatalog != "" {
 		return r.validExpiryPlan(p)
 	}
@@ -226,6 +254,9 @@ func (r *IntakeReclaimer) retiredBy(p intakeDeletePlan, ref intakeDeleteKey) boo
 func (r *IntakeReclaimer) Stage(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase, seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous []byte) error {
 	r.sweepMu.Lock()
 	defer r.sweepMu.Unlock()
+	if r.compact != nil {
+		return r.stageCompactProofs(ctx, before, after, seal, groups, links, previous)
+	}
 	observed, ownerRecord, err := r.observeOwner(ctx)
 	if err != nil {
 		return err
@@ -324,28 +355,41 @@ func (r *IntakeReclaimer) Stage(ctx context.Context, before IntakeCheckpointFron
 
 func (r *IntakeReclaimer) writePlan(ctx context.Context, base IntakeCheckpointBase, plan intakeDeletePlan) error {
 	slices.SortFunc(plan.Keys, func(a, b intakeDeleteKey) int { return strings.Compare(a.Key, b.Key) })
-	if !r.validPlan(plan) {
-		return errors.New("invalid S3 proof deletion plan")
-	}
-	raw, err := json.Marshal(plan)
+	key, raw, err := r.encodePlan(plan)
 	if err != nil {
 		return err
 	}
-	limit := r.planLimit()
-	if int64(len(raw)) > limit {
-		return errors.New("S3 proof deletion plan exceeds size limit")
-	}
-	key := fmt.Sprintf("%s%x", r.planPrefix, sha256.Sum256(raw))
 	use := stockReclamation
 	if plan.Expiry != nil && plan.Supersedes == "" {
 		use = stockPublication
 	}
 	return r.fenced(ctx, base, func(call context.Context) error {
-		if err := r.stock.reservePlan(key, uint64(len(raw)), use); err != nil {
+		if err := r.reservePlan(key, uint64(len(raw)), use); err != nil {
 			return err
 		}
-		return r.putImmutable(call, key, raw, limit)
+		return r.putImmutable(call, key, raw, r.planLimit())
 	})
+}
+
+func (r *IntakeReclaimer) encodePlan(plan intakeDeletePlan) (string, []byte, error) {
+	if !r.validPlan(plan) {
+		return "", nil, errors.New("invalid S3 proof deletion plan")
+	}
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		return "", nil, err
+	}
+	if int64(len(raw)) > r.planLimit() {
+		return "", nil, errors.New("S3 proof deletion plan exceeds size limit")
+	}
+	return fmt.Sprintf("%s%x", r.planPrefix, sha256.Sum256(raw)), raw, nil
+}
+
+func (r *IntakeReclaimer) markLimit() int64 {
+	if r.compact != nil {
+		return compactMarkBytes
+	}
+	return retentionMarkLimit
 }
 
 func (r *IntakeReclaimer) planLimit() int64 {
@@ -419,6 +463,11 @@ func (r *IntakeReclaimer) putImmutable(ctx context.Context, key string, raw []by
 		return errors.New("S3 retention metadata exceeds size limit")
 	}
 	j := r.lease.journal
+	if r.compact != nil {
+		if err := checkCatalogFence(ctx, j.timeout); err != nil {
+			return err
+		}
+	}
 	call, cancel := context.WithTimeout(ctx, j.timeout)
 	defer cancel()
 	name := strings.TrimPrefix(key, j.base)
@@ -435,6 +484,11 @@ func (r *IntakeReclaimer) putImmutable(ctx context.Context, key string, raw []by
 
 func (r *IntakeReclaimer) read(ctx context.Context, key string, limit int64) ([]byte, string, error) {
 	j := r.lease.journal
+	if r.compact != nil {
+		if err := checkCatalogFence(ctx, j.timeout); err != nil {
+			return nil, "", err
+		}
+	}
 	call, cancel := context.WithTimeout(ctx, j.timeout)
 	defer cancel()
 	out, err := j.get(call, strings.TrimPrefix(key, j.base))
@@ -447,6 +501,11 @@ func (r *IntakeReclaimer) read(ctx context.Context, key string, limit int64) ([]
 
 func (r *IntakeReclaimer) head(ctx context.Context, key string) (*s3.HeadObjectOutput, error) {
 	j := r.lease.journal
+	if r.compact != nil {
+		if err := checkCatalogFence(ctx, j.timeout); err != nil {
+			return nil, err
+		}
+	}
 	call, cancel := context.WithTimeout(ctx, j.timeout)
 	defer cancel()
 	out, err := j.client.HeadObject(call, &s3.HeadObjectInput{Bucket: &j.bucket, Key: &key})

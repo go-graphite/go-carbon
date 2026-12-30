@@ -463,6 +463,9 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 			return nil, v2part.Digest{}, err
 		}
 		if anchor != (prompart.IntakeCatalogAnchor{}) && frontier.Checkpoint == full.Through {
+			if retirement != nil {
+				retirement.previous = full.raw
+			}
 			// Several compact ranges can reach the same admission checkpoint.
 			// Rebind its existing snapshot without decoding or copying the head.
 			const bindingBytes = 2*sha256.Size + 8
@@ -569,14 +572,7 @@ func (p *PrometheusStore) publishFullCheckpoint(ctx context.Context, catalogThro
 	}
 	base := prompart.IntakeCheckpointBase{Through: frontier.Checkpoint, Link: frontier.Digest, Digest: sha256.Sum256(raw), Catalog: anchor, FirstLoose: frontier.Base.FirstLoose}
 	if retirement != nil {
-		var links []prompart.IntakeRetiredLink
-		if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, _ prompart.IntakeCheckpointIncrement, _ []byte) error {
-			links = append(links, ref)
-			return nil
-		}); err != nil {
-			return err
-		}
-		if err := p.reclaim.Stage(ctx, frontier, base, manifest, retirement.groups, links, retirement.previous); err != nil {
+		if err := p.stageProofRebase(ctx, frontier, base, manifest, retirement); err != nil {
 			return err
 		}
 	}
@@ -593,4 +589,19 @@ func (p *PrometheusStore) publishFullCheckpoint(ctx context.Context, catalogThro
 		return outbox.publisher.CommitCatalogCheckpointBase(ctx, outbox.catalog.prefix, p.journalLease, frontier, base)
 	}
 	return p.journalLease.CommitCheckpointBase(ctx, frontier, base)
+}
+
+func (p *PrometheusStore) stageProofRebase(ctx context.Context, frontier prompart.IntakeCheckpointFrontier,
+	base prompart.IntakeCheckpointBase, manifest v2part.Digest, retirement *promRetirementDraft,
+) error {
+	var links []prompart.IntakeRetiredLink
+	if base.Through > frontier.Base.Through {
+		if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, _ prompart.IntakeCheckpointIncrement, _ []byte) error {
+			links = append(links, ref)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return p.reclaim.Stage(ctx, frontier, base, manifest, retirement.groups, links, retirement.previous)
 }

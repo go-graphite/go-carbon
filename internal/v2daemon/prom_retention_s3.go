@@ -3,8 +3,11 @@ package v2daemon
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/lomik/zapwriter"
@@ -121,6 +124,9 @@ func (p *PrometheusStore) expireRemoteCatalog(ctx context.Context) error {
 }
 
 func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
+	if p.archive.compact != nil {
+		return errors.Join(p.publishCompactCheckpoint(ctx), p.sweepRemoteProofs(ctx))
+	}
 	through := ^uint64(0)
 	if p.blockPublication.catalog == nil {
 		var err error
@@ -166,6 +172,13 @@ func (p *PrometheusStore) verifyRemoteRecoveryBase(ctx context.Context, base pro
 		return v2part.Digest{}, err
 	}
 	outbox := p.blockPublication
+	if base.Compact {
+		frontier := p.journalLease.CheckpointFrontier()
+		if frontier.Base != base {
+			return v2part.Digest{}, prompart.ErrIntakeJournalConflict
+		}
+		return full.manifest, p.verifyCompactRecovery(ctx, frontier, full)
+	}
 	if base.FirstLoose != 0 {
 		if err := outbox.publisher.VerifyRetiredCatalogSeals(ctx, outbox.catalog.prefix, p.id, base, full.manifest); err != nil {
 			return v2part.Digest{}, err
@@ -175,4 +188,45 @@ func (p *PrometheusStore) verifyRemoteRecoveryBase(ctx context.Context, base pro
 		err = outbox.publisher.VerifySealCommit(ctx, p.id, base.Through, full.manifest)
 	}
 	return full.manifest, err
+}
+
+func (p *PrometheusStore) verifyCompactRecovery(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, full promFullCheckpoint) error {
+	catalog := p.archive.compact
+	if catalog == nil || !catalog.managed {
+		return prompart.ErrS3CatalogCoverage
+	}
+	publisher := p.blockPublication.publisher
+	if err := publisher.VerifyCompactRecoveryBase(ctx, catalog.prefix, p.id, frontier.Base, frontier.Checkpoint, full.manifest); err != nil {
+		return err
+	}
+	if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, _ prompart.IntakeCheckpointIncrement, raw []byte) error {
+		link, err := parsePromCheckpointLink(raw, p.id, ref.Through)
+		if err != nil {
+			return err
+		}
+		return publisher.VerifySealCommit(ctx, p.id, ref.Through, link.manifest)
+	}); err != nil {
+		return err
+	}
+	for first := frontier.Base.Through + 1; first != 0; {
+		name := promSequence("request", first)
+		raw, err := p.journalLease.Read(ctx, name)
+		if errors.Is(err, fs.ErrNotExist) {
+			if first <= frontier.Journal {
+				return fmt.Errorf("%w: missing compact recovery journal group %s", prompart.ErrS3Incomplete, name)
+			}
+			return p.journalLease.CheckTail(ctx, name)
+		}
+		if err != nil {
+			return err
+		}
+		records, err := inputlog.ParseRequestSegment(raw, first)
+		next := first + uint64(len(records))
+		if err != nil || next <= first || first <= frontier.Checkpoint && next-1 > frontier.Checkpoint ||
+			first <= frontier.Journal && next-1 > frontier.Journal {
+			return errors.Join(err, fmt.Errorf("%w: journal group crosses a compact recovery frontier", errPromCheckpoint))
+		}
+		first = next
+	}
+	return prompart.ErrS3Corrupt
 }

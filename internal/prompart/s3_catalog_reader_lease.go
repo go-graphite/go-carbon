@@ -45,7 +45,7 @@ func (d *s3PublicationDiscovery) pinCatalogSnapshot(ctx context.Context, current
 ) (*catalogReadLease, error) {
 	c := d.catalog
 	// A catalog-only endpoint with no registry has no loose slots to pin.
-	if current != nil && d.prefix == "" && receipt.etag == "" {
+	if !c.compactManaged && current != nil && d.prefix == "" && receipt.etag == "" {
 		return nil, nil
 	}
 	if receipt.clock == 0 {
@@ -97,6 +97,14 @@ func (d *s3PublicationDiscovery) pinCatalogSnapshot(ctx context.Context, current
 	name := c.readerID + "-" + hex.EncodeToString(digest[:])
 	hold := catalogHold{Kind: catalogHoldReader, Keys: keys,
 		Until: receipt.now.Add(catalogReadLeaseTTL + intakeRetentionMinimumGrace + max(d.source.timeout, intakeLeaseSafe/2))}
+	if c.compactManaged {
+		if intakeRetentionMinimumGrace+d.source.timeout > receipt.state.Compact.Grace {
+			return nil, ErrS3CatalogCoverage
+		}
+		active := receipt.now.Add(catalogReadLeaseTTL)
+		hold.LeaseUntil = &active
+		hold.Until = active.Add(receipt.state.Compact.Grace)
+	}
 	if err := d.source.installCatalogHold(ctx, c.prefix, seals, name, hold, receipt); err != nil {
 		return nil, err
 	}

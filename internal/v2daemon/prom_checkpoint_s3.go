@@ -140,6 +140,11 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 				}
 			}
 		}
+		if frontier.Base.Compact && p.archive.compact != nil && p.archive.compact.managed {
+			if err := p.verifyCompactRecovery(ctx, frontier, full); err != nil {
+				return err
+			}
+		}
 		p.fullCheckpoint = &full
 	}
 	catalog := p.archive.compact
@@ -191,11 +196,13 @@ func (p *PrometheusStore) walkIntakeCheckpoints(ctx context.Context, frontier pr
 			return fmt.Errorf("%w: compressed checkpoint anchor crosses the full base", errPromCheckpoint)
 		}
 		var raw []byte
+		var bodyDigest v2part.Digest
 		var err error
 		ref := prompart.IntakeRetiredLink{Through: last, Digest: digest}
 		var current prompart.IntakeCheckpointIncrement
 		if last == increment.Through {
 			current = increment
+			bodyDigest = increment.Digest
 			ref.Digest, ref.Compressed = increment.Digest, true
 			var body []byte
 			body, err = outbox.publisher.ReadIntakeCheckpointIncrement(ctx, p.checkpointPrefix, p.id, increment, promCheckpointLimit)
@@ -211,6 +218,12 @@ func (p *PrometheusStore) walkIntakeCheckpoints(ctx context.Context, frontier pr
 		link, err := parsePromCheckpointLink(raw, p.id, last)
 		if err != nil || link.digest != digest || link.first-1 < floor || increment.Through >= link.first {
 			return fmt.Errorf("%w: S3 link through %d", errPromCheckpoint, last)
+		}
+		if p.archive.compact != nil && p.reclaim != nil {
+			if !ref.Compressed {
+				bodyDigest = sha256.Sum256(raw)
+			}
+			ref.First, ref.BodyDigest, ref.Increment = link.first, bodyDigest, current
 		}
 		if err := visit(ref, current, raw); err != nil {
 			return err

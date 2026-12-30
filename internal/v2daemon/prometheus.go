@@ -44,6 +44,7 @@ type PrometheusConfig struct {
 	RemoteRetention       prompart.S3RetentionMode
 	RemoteRetentionWindow time.Duration
 	CompactCatalogPrefix  string
+	RequireManagedCompact bool
 	Cutover               map[string]int64 // Lower inclusive write bound for mounted tenants.
 	Limits                *prom.WriteLimitPolicy
 	ActivityTimeout       time.Duration
@@ -329,9 +330,6 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err := p.openBlockPublication(cfg); err != nil {
 		return nil, err
 	}
-	if err := p.openCompactCatalog(ctx, cfg.CompactCatalogPrefix); err != nil {
-		return nil, err
-	}
 	if cfg.RemoteRetention == prompart.S3RetentionReclaim && cfg.RemoteRetentionWindow > 0 {
 		p.catalogExpiry, err = p.blockPublication.publisher.EnableCatalogExpiry(ctx, catalogPrefix, p.journalLease)
 		if err != nil {
@@ -348,7 +346,13 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		}
 		p.writerCache = &promWriterCache{budget: uint64(cfg.WriterSealCacheBytes)}
 	}
-	if cfg.reclaim != nil {
+	if cfg.reclaim != nil && cfg.CompactCatalogPrefix != "" {
+		p.reclaim, err = p.journalLease.EnableCompactIntakeReclaim(ctx, p.blockPublication.publisher,
+			cfg.CompactCatalogPrefix, p.checkpointPrefix, p.checkpointScope, cfg.reclaim.budget, cfg.reclaim.destination)
+		if err != nil {
+			return nil, err
+		}
+	} else if cfg.reclaim != nil {
 		outbox := p.blockPublication
 		guard := cfg.reclaim.guard
 		if outbox.catalog != nil {
@@ -370,6 +374,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := p.openCompactCatalog(ctx, cfg.CompactCatalogPrefix, cfg.RequireManagedCompact || cfg.reclaim != nil && cfg.CompactCatalogPrefix != ""); err != nil {
+		return nil, err
 	}
 	requireExisting := cfg.JournalS3 != nil && cfg.JournalS3.RequireExisting
 	recoveryErr := p.restoreOwner(ctx, bootstrap, requireExisting)

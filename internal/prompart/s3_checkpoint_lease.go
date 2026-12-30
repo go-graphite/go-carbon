@@ -310,9 +310,11 @@ func (l *IntakeJournalLease) commitCheckpointBase(ctx context.Context, expected 
 	c := l.checkpoint
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	sameCompactBase := base.Compact && base.Through == c.Base.Through
+	atCheckpoint := base.Through == c.Checkpoint && base.Link == c.Digest
 	if c.Owner != expected.Owner || c.Checkpoint != expected.Checkpoint || c.Digest != expected.Digest ||
 		c.Increment != expected.Increment || c.Base != expected.Base || !base.Valid() ||
-		base.Through != c.Checkpoint || base.Link != c.Digest || c.Checkpoint > c.Journal ||
+		(!atCheckpoint && (!sameCompactBase || base.Link != c.Base.Link)) || c.Checkpoint > c.Journal ||
 		(base.Catalog != (IntakeCatalogAnchor{})) != (verify != nil) || !canAdvanceCheckpointBase(c.Base, base, c.RetainedBeforeMS) {
 		return ErrIntakeJournalConflict
 	}
@@ -329,7 +331,9 @@ func (l *IntakeJournalLease) commitCheckpointBase(ctx context.Context, expected 
 	}
 	err := l.advanceCheckpointOwner(ctx, func(c *intakeCheckpointLease) {
 		c.Base = base
-		c.Increment = IntakeCheckpointIncrement{}
+		if !sameCompactBase {
+			c.Increment = IntakeCheckpointIncrement{}
+		}
 	})
 	if err != nil || verify == nil {
 		return err
@@ -342,7 +346,9 @@ func canAdvanceCheckpointBase(old, next IntakeCheckpointBase, retainedBeforeMS i
 		if retainedBeforeMS != 0 || old.FirstLoose != 0 && !old.Compact || next.Through < old.Through {
 			return false
 		}
-		return !old.Compact || next.Catalog.Scope == old.Catalog.Scope && next.Catalog.Through > old.Catalog.Through
+		return !old.Compact || next.Catalog.Scope == old.Catalog.Scope &&
+			(next.Catalog.Through > old.Catalog.Through ||
+				next.Catalog == old.Catalog && next.Through > old.Through)
 	}
 	return !old.Compact && next.Through > old.Through && next.FirstLoose == old.FirstLoose &&
 		(old.Catalog == (IntakeCatalogAnchor{}) ||

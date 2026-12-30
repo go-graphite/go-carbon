@@ -203,6 +203,11 @@ func (p *S3BlockPublisher) commitCatalog(ctx context.Context, prefix, etag strin
 	if err := s.verifyUnretiredScope(ctx, prefix, p.prefix, receipt.state); err != nil {
 		return err
 	}
+	if receipt.state.Compact != nil {
+		if err := s.verifyManagedCompactRoot(ctx, prefix, receipt.state, catalog, true); err != nil {
+			return err
+		}
+	}
 	if err := s.verifyCatalogFloor(ctx, prefix, receipt.state, catalog); err != nil {
 		return err
 	}

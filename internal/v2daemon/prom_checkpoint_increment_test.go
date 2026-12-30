@@ -25,16 +25,20 @@ const checkpointIncrementKey = "prom-intake-checkpoint-v2/"
 
 func appendIncrementTestBatch(t *testing.T, p *PrometheusStore, ts int64, bits uint64) {
 	t.Helper()
+	rejected, err := p.AppendPrometheus(t.Context(), "one", incrementTestBatch(ts, bits))
+	if err := errors.Join(rejected, err); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func incrementTestBatch(ts int64, bits uint64) []prom.WriteSeries {
 	point := points.Point{Timestamp: ts, Value: math.Float64frombits(bits)}
 	rows := []prom.WriteSeries{{Name: string(prom.AppendValidatedName(nil, "one", "metric", nil)), Data: []points.Point{point}}}
 	for i := range 64 {
 		name := string(prom.AppendValidatedName(nil, "one", fmt.Sprintf("increment_%02d", i), nil))
 		rows = append(rows, prom.WriteSeries{Name: name, Data: []points.Point{point}})
 	}
-	rejected, err := p.AppendPrometheus(t.Context(), "one", rows)
-	if err := errors.Join(rejected, err); err != nil {
-		t.Fatal(err)
-	}
+	return rows
 }
 
 func writeIncrementTestSeal(t *testing.T, cfg PrometheusConfig, ts int64, bits uint64) {

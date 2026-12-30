@@ -23,11 +23,14 @@ type intakeSweepCursor struct {
 	BlockedAt time.Time
 	Next      int
 	Abandoned bool
+	PageEnd   int `json:",omitempty"`
+	Version   int `json:",omitempty"` // Compact proof cursor schema.
 }
 
 type intakeDeleteMark struct {
-	Plan string
-	At   time.Time
+	Plan    string
+	At      time.Time
+	Compact *compactDeleteMark `json:",omitempty"`
 }
 
 // Sweep verifies the current recovery base, then revisits exact immutable
@@ -35,6 +38,9 @@ type intakeDeleteMark struct {
 func (r *IntakeReclaimer) Sweep(ctx context.Context, verify func(context.Context, IntakeCheckpointBase) (v2part.Digest, error)) error {
 	r.sweepMu.Lock()
 	defer r.sweepMu.Unlock()
+	if r.compact != nil {
+		return r.sweepCompactProofs(ctx, verify)
+	}
 	f := r.lease.CheckpointFrontier()
 	if err := r.verifyBucket(ctx); err != nil {
 		return err
@@ -167,7 +173,12 @@ func (r *IntakeReclaimer) readPlan(ctx context.Context, key, id string) (intakeD
 		return plan, "", err
 	}
 	digest := sha256.Sum256(raw)
-	if etag == "" || hex.EncodeToString(digest[:]) != id || json.Unmarshal(raw, &plan) != nil || !r.validPlan(plan) {
+	version := 0
+	if r.compact != nil {
+		version = 3
+	}
+	decodeErr := decodeProofProgress(raw, &plan, version)
+	if etag == "" || hex.EncodeToString(digest[:]) != id || decodeErr != nil || !r.validPlan(plan) {
 		return plan, "", errors.New("corrupt S3 proof deletion plan")
 	}
 	return plan, etag, nil
@@ -315,10 +326,14 @@ func maxS3Time(a, b time.Time) time.Time {
 func (r *IntakeReclaimer) readProgress(ctx context.Context, key string, plan intakeDeletePlan) (intakeDeleteMark, intakeSweepCursor, string, error) {
 	var mark intakeDeleteMark
 	var cursor intakeSweepCursor
-	raw, _, err := r.read(ctx, key+"/mark", retentionMarkLimit)
+	version := 0
+	if plan.Compact != nil {
+		version = 3
+	}
+	raw, _, err := r.read(ctx, key+"/mark", r.markLimit())
 	if err == nil {
-		if json.Unmarshal(raw, &mark) != nil || mark.Plan != strings.TrimPrefix(key, r.planPrefix) ||
-			mark.At.IsZero() || mark.At.Before(plan.Observed) {
+		if decodeProofProgress(raw, &mark, version) != nil || mark.Plan != strings.TrimPrefix(key, r.planPrefix) ||
+			mark.At.IsZero() || mark.At.Before(plan.Observed) || (mark.Compact != nil) != (plan.Compact != nil) {
 			return mark, cursor, "", errors.New("corrupt S3 proof deletion mark")
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -331,15 +346,30 @@ func (r *IntakeReclaimer) readProgress(ctx context.Context, key string, plan int
 	if err != nil {
 		return mark, cursor, "", err
 	}
-	if etag == "" || json.Unmarshal(raw, &cursor) != nil || cursor.Next < 0 ||
-		cursor.Next > len(plan.Keys) || mark.At.IsZero() && (cursor.Next != 0 || cursor.Abandoned) ||
+	if etag == "" || decodeProofProgress(raw, &cursor, version) != nil || cursor.Next < 0 || cursor.Version != version ||
+		cursor.Next > len(plan.Keys) || mark.At.IsZero() && (cursor.Next != 0 || cursor.Abandoned && version == 0 || cursor.PageEnd != 0) ||
+		cursor.PageEnd != 0 && (plan.Compact == nil || cursor.PageEnd <= cursor.Next ||
+			cursor.PageEnd > len(plan.Keys) || cursor.PageEnd-cursor.Next > retentionDeleteBatch) ||
 		!cursor.BlockedAt.IsZero() && (!cursor.Abandoned || cursor.BlockedAt.Before(mark.At)) {
 		return mark, cursor, "", errors.New("corrupt S3 proof deletion cursor")
 	}
 	return mark, cursor, etag, nil
 }
 
+func decodeProofProgress[T any](raw []byte, out *T, version int) error {
+	if version == 3 {
+		return catalogJSON(raw, out)
+	}
+	return json.Unmarshal(raw, out)
+}
+
 func (r *IntakeReclaimer) putCursor(ctx context.Context, key, etag string, cursor intakeSweepCursor, observed *time.Time) (string, error) {
+	if r.compact != nil {
+		if err := checkCatalogFence(ctx, r.lease.journal.timeout); err != nil {
+			return "", err
+		}
+		cursor.Version = 3
+	}
 	raw, err := json.Marshal(cursor)
 	if err != nil {
 		return "", err
@@ -414,8 +444,19 @@ func (r *IntakeReclaimer) deleteBatch(ctx context.Context, keys []intakeDeleteKe
 		Bucket: &j.bucket, Delete: &types.Delete{Objects: objects},
 	})
 	cancel()
+	if r.compact != nil && intakePrecondition(deleteErr) {
+		changed = true
+	}
 	if out != nil && len(out.Errors) != 0 {
 		failed := out.Errors[0]
+		if r.compact != nil {
+			for _, failure := range out.Errors {
+				switch aws.ToString(failure.Code) {
+				case "PreconditionFailed", "ConditionalRequestConflict", "409", "412":
+					changed = true
+				}
+			}
+		}
 		deleteErr = errors.Join(deleteErr, fmt.Errorf("S3 rejected deletion of %q: %s", aws.ToString(failed.Key), aws.ToString(failed.Code)))
 	}
 	for i, ref := range keys {
@@ -434,7 +475,7 @@ func (r *IntakeReclaimer) deleteBatch(ctx context.Context, keys []intakeDeleteKe
 			deleteErr = errors.Join(deleteErr, fmt.Errorf("marked S3 object %q still exists", ref.Key))
 		}
 	}
-	if removed == len(keys) {
+	if removed == len(keys) && !(r.compact != nil && changed) {
 		return removed, false, nil
 	}
 	return removed, changed, deleteErr

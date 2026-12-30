@@ -37,10 +37,11 @@ type promWriteConfig struct {
 }
 
 type promRemoteRetentionConfig struct {
-	Mode                 prompart.S3RetentionMode `toml:"mode,omitempty"`
-	CatalogPrefix        string                   `toml:"catalog-prefix,omitempty"`
-	CompactCatalogPrefix string                   `toml:"compact-catalog-prefix,omitempty"`
-	Window               *Duration                `toml:"retention-window,omitempty"`
+	Mode                  prompart.S3RetentionMode `toml:"mode,omitempty"`
+	CatalogPrefix         string                   `toml:"catalog-prefix,omitempty"`
+	CompactCatalogPrefix  string                   `toml:"compact-catalog-prefix,omitempty"`
+	RequireManagedCompact bool                     `toml:"require-managed-compact,omitempty"`
+	Window                *Duration                `toml:"retention-window,omitempty"`
 }
 
 func (c *promRemoteRetentionConfig) mode() prompart.S3RetentionMode {
@@ -192,6 +193,7 @@ func (v *v2Config) promPublicationConfig() v2daemon.PrometheusConfig {
 	}
 	if options.RemoteRetention != nil {
 		cfg.CompactCatalogPrefix = options.RemoteRetention.CompactCatalogPrefix
+		cfg.RequireManagedCompact = options.RemoteRetention.RequireManagedCompact
 	}
 	if v.PromBlockUpload {
 		upload := v.PromPartsS3.uploadConfig()

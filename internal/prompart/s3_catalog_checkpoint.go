@@ -1,14 +1,17 @@
 package prompart
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
+	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -112,4 +115,114 @@ func (p *S3BlockPublisher) restoreCompactCheckpointArchive(ctx context.Context, 
 		return fmt.Errorf("%w: invalid compact archive manifest %d", ErrS3Corrupt, g.Last)
 	}
 	return p.materializeIntakeSeal(ctx, dir, shard, pin, raw, m)
+}
+
+// VerifyCompactRecoveryBase verifies the recovery-required byte graph with
+// a cache-empty client, including the still-loose interval F+1 through C.
+// Loose data are never candidates of compact proof reclamation.
+func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix string, owner v2part.PartID,
+	base IntakeCheckpointBase, checkpoint uint64, boundary v2part.Digest,
+) error {
+	s := p.catalogReadback()
+	c, err := s.committedCatalogMode(ctx, prefix, p.prefix, true)
+	if err != nil {
+		return err
+	}
+	state, err := s.readCatalogState(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	if !base.Valid() || !base.Compact || c.anchor(prefix, owner).Through > checkpoint ||
+		base.Through > checkpoint || state.state.Compact == nil || state.state.Compact.Owner != owner {
+		return ErrS3CatalogCoverage
+	}
+	if err := s.verifyManagedCompactRoot(ctx, prefix, state.state, c.root, true); err != nil {
+		return err
+	}
+	if err := s.verifyCatalogAnchor(ctx, prefix, c, owner, base.Catalog); err != nil {
+		return err
+	}
+	name := hex.EncodeToString(owner[:])
+	for _, g := range c.root.Owners[0].Generations {
+		pin, _ := catalogDigest(g.Manifest)
+		shard := catalogShard(prefix, name, g)
+		blocks, err := s.openFloatPublicationMode(ctx, shard, pin, name, g.First, g.Last, g.stream(), true)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(catalogTenants(blocks), g.Tenants) {
+			return errors.Join(ErrS3Corrupt, closeCatalogBlocks(blocks))
+		}
+		if err := closeCatalogBlocks(blocks); err != nil {
+			return err
+		}
+	}
+	// The catalog may be ahead of the owner-pinned F. Keep verifying
+	// canonical dependencies until the owner actually advances that pin.
+	first := base.FirstLoose
+	if first <= checkpoint {
+		seals, err := p.ListIntakeSealTail(ctx, owner, first-1)
+		if err != nil {
+			return err
+		}
+		for _, last := range seals {
+			if last > checkpoint {
+				break
+			}
+			if first <= base.Through && last > base.Through {
+				return ErrS3CatalogCoverage
+			}
+			key := p.sealKey(owner, last)
+			pin, err := s.readUploadSlot(ctx, key)
+			if err != nil {
+				return err
+			}
+			if last == base.Through && pin != boundary {
+				return ErrS3Corrupt
+			}
+			blocks, err := s.openFloatPublicationMode(ctx, key, pin, name, first, last, floatIntakeStream, true)
+			if err != nil {
+				return err
+			}
+			if err := closeCatalogBlocks(blocks); err != nil {
+				return err
+			}
+			first = last + 1
+		}
+		if first != checkpoint+1 {
+			return ErrS3CatalogCoverage
+		}
+	}
+	return s.catalogStillCurrent(ctx, prefix, c)
+}
+
+func (s *s3ReadSource) verifyFloatRecoveryPart(ctx context.Context, key string, d partDescriptor, membership, late blob) error {
+	// The uncached part open authenticated the index and data frames.
+	minimum := uint64(len(ownerMembershipMagic))
+	if membership != (blob{}) && (membership.Bytes < minimum || d.SourceRows > membership.Bytes-minimum) {
+		return ErrS3Corrupt
+	}
+	for _, entry := range [...]struct {
+		kind string
+		blob blob
+	}{{"membership", membership}, {"late", late}} {
+		ref := entry.blob
+		if ref == (blob{}) {
+			continue
+		}
+		object := s3ObjectKey(key, entry.kind, ref.SHA256)
+		body, err := s.get(ctx, object, 0, 0, int64(ref.Bytes))
+		if err != nil {
+			return err
+		}
+		hash := sha256.New()
+		got, err := io.Copy(hash, io.LimitReader(body, int64(ref.Bytes)+1))
+		if err := closeS3Body(body, err); err != nil {
+			return err
+		}
+		if uint64(got) != ref.Bytes || !bytes.Equal(hash.Sum(nil), ref.SHA256[:]) {
+			return fmt.Errorf("%w: compact recovery object %q differs", ErrS3Corrupt, object)
+		}
+	}
+	return nil
 }
