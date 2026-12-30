@@ -1081,10 +1081,19 @@ func (r *coreRollups) recover(gc *sealedPartGC) (bool, error) {
 				return false, errors.New("copied-part catalog requires live reducer and numeric identity adoption before writable open")
 			}
 		}
-	}
-	if copied {
-		err = scanRollups(snapshot, r.identities, r.installRecovered)
-		return true, err
+		var scratch []slotCandidate
+		ctx := context.WithValue(context.Background(), rollupRecoveryScratchKey{}, &scratch)
+		for name, m := range index.metrics {
+			// Validate the full copied record stream without accumulating records
+			// that the writable planner never uses.
+			if err := index.scanRecords(ctx, name, func(sealrollup.Record) error { return nil }); err != nil {
+				return true, err
+			}
+			if err := r.installRecovered(m.latest.metadata()); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
 	}
 	iter, err := newArchiveIterSelected(context.Background(), snapshot, rollupScanBounds(), nil, inventory.descriptors()...)
 	if err != nil {
@@ -1175,7 +1184,7 @@ func (r *coreRollups) reconcileExpired(expired []recoveredExpiry) {
 }
 
 // installRecovered installs one name rebuilt from parts.
-func (r *coreRollups) installRecovered(policy RollupPolicy, meta RollupMetadata, records []sealrollup.Record) error {
+func (r *coreRollups) installRecovered(meta RollupMetadata) error {
 	m, err := r.metric(meta.ID, meta.Policy)
 	if err != nil {
 		return err

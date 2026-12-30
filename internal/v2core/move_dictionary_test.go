@@ -158,6 +158,20 @@ func TestMoveIDKeyedSnapshot(t *testing.T) {
 	if len(records) == 0 {
 		t.Fatal("copied snapshot has no records")
 	}
+	targetPin := target.DBs()[0].NewSnapshot()
+	defer targetPin.Close()
+	opened, err := OpenCopiedRollupSnapshot(t.Context(), targetPin, target.identities, 0)
+	if err != nil || !opened.MatchesCopiedSnapshot(targetPin) {
+		t.Fatalf("copied startup view: %v", err)
+	}
+	got, err := opened.Records(t.Context(), "move.metric")
+	if err != nil || !slices.Equal(got, records) {
+		t.Fatalf("copied startup records = %+v, want %+v (%v)", got, records, err)
+	}
+	ordinary, err := OpenCopiedRollupSnapshot(t.Context(), pin, donor.identities, 0)
+	if err != nil || ordinary != nil {
+		t.Fatalf("ordinary parts produced a copied view: %v", err)
+	}
 	reader.Dictionary = nil
 	if _, err = reader.ReadPartFiles(t.Context()); err == nil {
 		t.Fatal("ID-keyed export without donor dictionary succeeded")
