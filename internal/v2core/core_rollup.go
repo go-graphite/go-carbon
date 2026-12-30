@@ -820,6 +820,7 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 	if err != nil {
 		return coreSealPlan{}, err
 	}
+	out.youngScratch = &r.scratch.youngSlab
 	out.Names = named
 	out.Abort = r.release
 	out.Commit = r.commitPlan

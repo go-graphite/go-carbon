@@ -52,6 +52,8 @@ type coreSealPlan struct {
 	// Parts are rollup planner parts with trusted coverage, written from
 	// planned tuples into separate immutable files and never LSM-ingested.
 	Parts []plannedRollupPart
+	// youngScratch is private to the seal until Commit or Abort.
+	youngScratch *[]byte
 	// Names counts the point-bearing names in this seal, excluding idle
 	// closures. It is telemetry only.
 	Names int

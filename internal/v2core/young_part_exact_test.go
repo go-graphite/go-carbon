@@ -45,9 +45,12 @@ func TestYoungPartReplayExact(t *testing.T) {
 		retain func(plannedRollupPart) (youngPart, error)
 		parts  []youngPart
 	}
+	var packedScratch []byte
 	arms := []replayArm{
 		{name: "scalar", retain: retainYoungPart},
-		{name: "packed", retain: retainYoungPacked},
+		{name: "packed", retain: func(plan plannedRollupPart) (youngPart, error) {
+			return retainYoungPackedWithScratch(plan, &packedScratch)
+		}},
 	}
 	for seal := range 3 {
 		seq := uint64(seal + 1)

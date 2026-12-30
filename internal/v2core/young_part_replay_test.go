@@ -110,7 +110,12 @@ func mergeYoungParts(path string, parts []youngPart, retire, bound int64, prefix
 }
 
 func retainYoungPacked(plan plannedRollupPart) (youngPart, error) {
-	packed, err := packYoungPart(plan)
+	var scratch []byte
+	return retainYoungPackedWithScratch(plan, &scratch)
+}
+
+func retainYoungPackedWithScratch(plan plannedRollupPart, scratch *[]byte) (youngPart, error) {
+	packed, err := packYoungPart(plan, scratch)
 	if err != nil {
 		return youngPart{}, err
 	}

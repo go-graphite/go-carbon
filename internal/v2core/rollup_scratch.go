@@ -27,6 +27,7 @@ type rollupScratch struct {
 	files        map[string][][]plannedKV
 	coverage     map[string]*rollupCoverage
 	arena        []byte
+	youngSlab    []byte // encoder workspace, copied before publication
 	lanes        []rollupLaneScratch
 }
 

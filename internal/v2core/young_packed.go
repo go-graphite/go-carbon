@@ -34,7 +34,7 @@ const youngIndexStride = 64
 
 func youngMetricID(shard uint16, local uint32) uint64 { return uint64(shard)<<32 | uint64(local) }
 
-func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
+func packYoungPart(plan plannedRollupPart, scratch *[]byte) (*packedYoungPart, error) {
 	if plan.Generation == 0 {
 		return nil, errors.New("packed young part requires ID keys")
 	}
@@ -49,7 +49,7 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 	for _, segment := range plan.Segments {
 		tuples += len(segment)
 	}
-	slab := make([]byte, 0, tuples*10)
+	slab := slices.Grow((*scratch)[:0], tuples*10)
 	partTime := d.Coverage.MaxTime
 	var prior uint64
 	var checkpoints []youngCheckpoint
@@ -161,13 +161,12 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 			return nil, errors.New("packed young metric lacks an envelope")
 		}
 	}
-	// Release geometric append growth when the reservation missed the shape.
-	if cap(slab)-len(slab) > max(4096, len(slab)/16) {
-		slab = append(make([]byte, 0, len(slab)), slab...)
-	}
 	if policy == nil {
 		return nil, errYoungPacked
 	}
+	// The next part can reuse the workspace while readers pin this copy.
+	*scratch = slab[:0]
+	slab = append(make([]byte, 0, len(slab)), slab...)
 	d.Bytes = uint64(len(slab))
 	return &packedYoungPart{descriptor: d, slab: slab, group: group, policy: policy, checkpoints: checkpoints, hasExpiry: hasExpiry}, nil
 }
