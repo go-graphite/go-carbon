@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -221,6 +222,29 @@ func (m *moveRecord) status() MoveStatus {
 	}
 	return s
 }
+
+func (a *MoveAdmin) newMoveRecord(id string, now int64, files []MoveFileStatus, phase string) *moveRecord {
+	m := &moveRecord{Version: MoveRecordVersion, MoveStatus: MoveStatus{ID: id, Phase: phase, Parts: files, PartsTotal: len(files)}, Request: MoveRequest{Now: now}, Started: time.Now().UnixNano()}
+	m.Owners = make([]MoveOwnerStatus, len(a.store.Core.DBs()))
+	for i := range m.Owners {
+		m.Owners[i].State = phase
+	}
+	for i := range m.Parts {
+		m.BytesTotal += m.Parts[i].Size
+		m.Parts[i].Owners = make([]string, len(m.Owners))
+		m.setPartState(i, phase)
+	}
+	return m
+}
+
+func (m *moveRecord) setPartState(i int, state string) {
+	part := &m.Parts[i]
+	part.State = state
+	for j := range part.Owners {
+		part.Owners[j] = state
+	}
+}
+
 func (a *MoveAdmin) create(id string, now int64, files []MoveFileStatus) (*moveRecord, error) {
 	if m, e := a.load(id); e == nil {
 		if now != 0 && now != m.Request.Now {
@@ -236,18 +260,8 @@ func (a *MoveAdmin) create(id string, now int64, files []MoveFileStatus) (*moveR
 	if now < 1 || now > 1<<32-1 {
 		return nil, errors.New("invalid move clock")
 	}
-	m := &moveRecord{Version: MoveRecordVersion, MoveStatus: MoveStatus{ID: id, Phase: "pending", Parts: files, PartsTotal: len(files)}, Request: MoveRequest{Now: now}, Started: time.Now().UnixNano()}
-	for range a.store.Core.DBs() {
-		m.Owners = append(m.Owners, MoveOwnerStatus{State: "pending"})
-	}
-	for i := range m.Parts {
-		m.BytesTotal += m.Parts[i].Size
-		for range m.Owners {
-			m.Parts[i].Owners = append(m.Parts[i].Owners, "pending")
-		}
-	}
-	// Upgrade the existing root format before publishing move state. Old
-	// daemons already reject this restart version before opening writable stores.
+	m := a.newMoveRecord(id, now, files, "pending")
+	// Upgrade the root before publishing move state so older writers refuse it.
 	if e := a.requireMoveVersion(); e != nil {
 		return nil, e
 	}
@@ -293,7 +307,7 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				request.Now = q.Now
 				b, _ = json.Marshal(q.Snapshot)
 				for _, p := range q.Snapshot.Parts {
-					files = append(files, MoveFileStatus{Name: p.ID, Size: p.Bytes, Checksum: p.SHA256, State: "pending"})
+					files = append(files, MoveFileStatus{Name: p.ID, Size: p.Bytes, Checksum: p.SHA256})
 				}
 			} else {
 				if e := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&request); e != nil {
@@ -312,7 +326,7 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						return e
 					}
 					id := fmt.Sprintf("%x", p.Descriptor.SHA256)
-					files = append(files, MoveFileStatus{Name: id, Size: st.Size(), Checksum: id, State: "pending"})
+					files = append(files, MoveFileStatus{Name: id, Size: st.Size(), Checksum: id})
 				}
 			}
 			digest := sha256.Sum256(b)
@@ -332,13 +346,13 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return a.cleanup(m)
 			}
 			if action == "prepare" {
-				request.Now = m.Request.Now
+				dir := filepath.Join(a.root, id)
+				staged := slices.Clone(request.Parts)
+				for i := range staged {
+					staged[i].Path = filepath.Join(dir, files[i].Name+".part")
+				}
 				if len(m.Request.Parts) == 0 {
-					m.Request = request
-					m.Request.Parts = append([]v2core.MovePart(nil), request.Parts...)
-					for i := range m.Request.Parts {
-						m.Request.Parts[i].Path = filepath.Join(a.root, id, files[i].Name+".part")
-					}
+					m.Request.Parts = staged
 					if e = a.save(m); e != nil {
 						return e
 					}
@@ -347,41 +361,31 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					if moveRank(m.Parts[i].State) >= 2 {
 						continue
 					}
-					target := filepath.Join(a.root, id, m.Parts[i].Name+".part")
+					target := filepath.Join(dir, m.Parts[i].Name+".part")
 					if e = os.Link(p.Path, target); e != nil && !errors.Is(e, os.ErrExist) {
 						return e
 					}
-					if e = syncDir(filepath.Dir(target)); e != nil {
+					if e = syncDir(dir); e != nil {
 						return e
 					}
-					m.Parts[i].State = "received"
+					m.setPartState(i, "received")
 					if m.Phase == "pending" {
 						m.Phase = "received"
-					}
-					for j := range m.Parts[i].Owners {
-						m.Parts[i].Owners[j] = "received"
 					}
 					if e = a.save(m); e != nil {
 						return e
 					}
-					if e = v2core.VerifyMovePart(r.Context(), target, p.Descriptor, p.Dictionary); e != nil {
-						return e
-					}
-					m.VerifyCount++
-					if e = a.verified(m, i); e != nil {
+					p.Path = target
+					if e = a.verifyPart(r.Context(), m, i, p); e != nil {
 						return e
 					}
 				}
-				for i := range request.Parts {
-					request.Parts[i].Path = filepath.Join(a.root, id, files[i].Name+".part")
-				}
-				m.Request.Parts = request.Parts
+				m.Request.Parts = staged
 				if e = a.save(m); e != nil {
 					return e
 				}
-				// Preserve prepare's original boundary: build the offline read index
-				// before returning, outside the serial owner's activation window.
-				prepared, e := v2core.PrepareVerifiedMove(r.Context(), filepath.Join(a.root, id), m.Request.Parts)
+				// Build the read index outside the serial owner's activation window.
+				prepared, e := v2core.PrepareVerifiedMove(r.Context(), dir, m.Request.Parts)
 				if e != nil {
 					return e
 				}
@@ -523,11 +527,17 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(m.status())
 }
-func (a *MoveAdmin) verified(m *moveRecord, i int) error {
-	m.Parts[i].State = "verified"
-	for j := range m.Parts[i].Owners {
-		m.Parts[i].Owners[j] = "verified"
+
+func (a *MoveAdmin) verifyPart(ctx context.Context, m *moveRecord, i int, part v2core.MovePart) error {
+	if err := v2core.VerifyMovePart(ctx, part.Path, part.Descriptor, part.Dictionary); err != nil {
+		return err
 	}
+	return a.verified(m, i)
+}
+
+func (a *MoveAdmin) verified(m *moveRecord, i int) error {
+	m.setPartState(i, "verified")
+	m.VerifyCount++
 	m.PartsDone++
 	m.BytesDone += m.Parts[i].Size
 	if m.PartsDone == m.PartsTotal {
@@ -573,10 +583,7 @@ func (a *MoveAdmin) receive(ctx context.Context, m *moveRecord, i int, body io.R
 		if e = syncDir(dir); e != nil {
 			return e
 		}
-		m.Parts[i].State = "received"
-		for j := range m.Parts[i].Owners {
-			m.Parts[i].Owners[j] = "received"
-		}
+		m.setPartState(i, "received")
 		if m.Phase == "pending" {
 			m.Phase = "received"
 			for j := range m.Owners {
@@ -643,7 +650,6 @@ func (a *MoveAdmin) verifyReceived(ctx context.Context, m *moveRecord) error {
 			m.Request.Parts = append(m.Request.Parts, v2core.MovePart{Path: filepath.Join(dir, name+".part"), Descriptor: d, Dictionary: dictionary})
 			known[name] = true
 		}
-		m.VerifyCount++
 		if e = a.verified(m, i); e != nil {
 			return e
 		}
@@ -654,11 +660,7 @@ func (a *MoveAdmin) verifyReceived(ctx context.Context, m *moveRecord) error {
 			if p.Name != name || p.State != "received" {
 				continue
 			}
-			if e := v2core.VerifyMovePart(ctx, part.Path, part.Descriptor, part.Dictionary); e != nil {
-				return e
-			}
-			m.VerifyCount++
-			if e := a.verified(m, i); e != nil {
+			if e := a.verifyPart(ctx, m, i, part); e != nil {
 				return e
 			}
 		}
