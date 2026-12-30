@@ -64,6 +64,9 @@ func (s *s3ReadSource) listUploadSlots(ctx context.Context, prefix string, seal 
 		}
 		for _, obj := range page.Contents {
 			key := aws.ToString(obj.Key)
+			if seal && key == prefix+catalogRetiredMarker {
+				return nil, ErrS3CatalogCoverage
+			}
 			rest, found := strings.CutPrefix(key, prefix)
 			owner, id, split := strings.Cut(rest, "/")
 			if !found || !split || !validPublicationKey(owner, id, seal) {

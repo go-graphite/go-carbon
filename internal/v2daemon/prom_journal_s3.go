@@ -117,24 +117,30 @@ func (p *PrometheusStore) restoreJournalArchive(ctx context.Context, requireExis
 	if err != nil {
 		return 0, err
 	}
+	return p.restoreJournalFrom(ctx, requireExisting, retired.through, 0)
+}
+
+// A v3 root starts verification at F+1, including the groups already
+// represented by surviving checkpoint links through the checkpoint frontier.
+func (p *PrometheusStore) restoreJournalFrom(ctx context.Context, requireExisting bool, through, checkpoint uint64) (uint64, error) {
 	local, err := promRecoveryFiles(p.journal, "request", false)
 	if err != nil {
 		return 0, err
 	}
-	for len(local) != 0 && local[0].sequence <= retired.through {
+	for len(local) != 0 && local[0].sequence <= through {
 		local = local[1:]
 	}
 	var frontier uint64
 	if p.checkpointPrefix != "" {
 		frontier = p.journalLease.CheckpointFrontier().Journal
 	}
-	if retired.through != 0 && p.checkpointPrefix == "" {
+	if through != 0 && p.checkpointPrefix == "" {
 		// Make sure a retired root still points at its original stream.
 		if _, err := p.journalLease.Read(ctx, promSequence("request", 1)); err != nil {
 			return 0, fmt.Errorf("verify retired Prometheus S3 journal stream: %w", err)
 		}
 	}
-	for first := retired.through + 1; first != 0; {
+	for first := through + 1; first != 0; {
 		name := promSequence("request", first)
 		frame, err := p.journalLease.Read(ctx, name)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -154,7 +160,7 @@ func (p *PrometheusStore) restoreJournalArchive(ctx context.Context, requireExis
 			return 0, fmt.Errorf("verify archived Prometheus journal group %s: %w", name, err)
 		}
 		next := first + uint64(len(records))
-		if next <= first || first <= frontier && next-1 > frontier {
+		if next <= first || first <= frontier && next-1 > frontier || first <= checkpoint && next-1 > checkpoint {
 			return 0, fmt.Errorf("archived Prometheus journal group %s crosses the recorded frontier", name)
 		}
 		if len(local) != 0 && local[0].sequence == first {

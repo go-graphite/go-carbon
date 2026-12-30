@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,6 +41,13 @@ type journalObjectTestServer struct {
 	put           func(http.ResponseWriter, *http.Request, func())
 	checkpointPut func(http.ResponseWriter, *http.Request, []byte, func())
 	gets          []string
+	deleteErrors  map[string]string
+	deleteOmit    map[string]bool
+	deleteReplace map[string]journalObject
+	deleteCalls   int
+	deleteKeys    []string
+	serverTime    time.Time
+	versioning    string
 }
 
 // Snapshot only the object map. Fault cases clone any body they mutate.
@@ -66,29 +74,81 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	key := strings.TrimPrefix(r.URL.Path, bucket)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.serverTime
+	if now.IsZero() {
+		now = time.Now()
+	} else {
+		w.Header().Set("Date", now.UTC().Format(http.TimeFormat))
+	}
+	if r.Method == http.MethodPost && (r.URL.Path == bucket || r.URL.Path+"/" == bucket) && r.URL.Query().Has("delete") {
+		s.deleteObjects(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Query().Has("versioning") {
+		fmt.Fprint(w, "<VersioningConfiguration>")
+		if s.versioning != "" {
+			fmt.Fprintf(w, "<Status>%s</Status>", s.versioning)
+		}
+		fmt.Fprint(w, "</VersioningConfiguration>")
+		return
+	}
 	if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
 		prefix, after := r.URL.Query().Get("prefix"), r.URL.Query().Get("start-after")
 		fmt.Fprint(w, "<ListBucketResult>")
 		var keys []string
+		delimiter := r.URL.Query().Get("delimiter")
+		common := make(map[string]bool)
 		for match := range s.objects {
-			if strings.HasPrefix(match, prefix) && match > after {
-				keys = append(keys, match)
+			if !strings.HasPrefix(match, prefix) || match <= after {
+				continue
 			}
+			if delimiter != "" {
+				if owner, _, found := strings.Cut(strings.TrimPrefix(match, prefix), delimiter); found {
+					common[prefix+owner+delimiter] = true
+					continue
+				}
+			}
+			keys = append(keys, match)
 		}
 		sort.Strings(keys)
+		for _, commonPrefix := range slices.Sorted(maps.Keys(common)) {
+			fmt.Fprint(w, "<CommonPrefixes><Prefix>")
+			_ = xml.EscapeText(w, []byte(commonPrefix))
+			fmt.Fprint(w, "</Prefix></CommonPrefixes>")
+		}
 		if maxKeys, err := strconv.Atoi(r.URL.Query().Get("max-keys")); err == nil && maxKeys >= 0 && maxKeys < len(keys) {
 			keys = keys[:maxKeys]
+			fmt.Fprint(w, "<IsTruncated>true</IsTruncated>")
 		}
 		for _, match := range keys {
+			object := s.objects[match]
 			fmt.Fprint(w, "<Contents><Key>")
 			_ = xml.EscapeText(w, []byte(match))
-			fmt.Fprint(w, "</Key></Contents>")
+			fmt.Fprintf(w, "</Key><Size>%d</Size><ETag>", len(object.data))
+			_ = xml.EscapeText(w, []byte(object.etag))
+			fmt.Fprint(w, "</ETag></Contents>")
 		}
 		fmt.Fprint(w, "</ListBucketResult>")
 		return
 	}
 	current, exists := s.objects[key]
 	switch r.Method {
+	case http.MethodHead:
+		if !exists {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(current.data)))
+		w.Header().Set("ETag", current.etag)
+		w.Header().Set("Last-Modified", current.modified.UTC().Format(http.TimeFormat))
+	case http.MethodDelete:
+		s.deleteCalls++
+		if match := r.Header.Get("If-Match"); exists && match != "" && current.etag != match {
+			journalObjectError(w, 412, "PreconditionFailed")
+			return
+		}
+		delete(s.objects, key)
+		w.WriteHeader(http.StatusNoContent)
 	case http.MethodGet:
 		s.gets = append(s.gets, key)
 		if !exists {
@@ -116,7 +176,7 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 			journalObjectError(w, 400, "BadDigest")
 			return
 		}
-		object := journalObject{data, checksum, "\"" + hex.EncodeToString(digest[:]) + "\"", time.Now()}
+		object := journalObject{data, checksum, "\"" + hex.EncodeToString(digest[:]) + "\"", now}
 		persist := func() {
 			s.mu.Lock()
 			defer s.mu.Unlock()

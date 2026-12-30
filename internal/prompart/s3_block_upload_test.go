@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -33,10 +34,17 @@ type publicationS3 struct {
 	mu      sync.Mutex
 	objects map[string][]byte
 	puts    []string
+	gets    []string
+	lists   []publicationList
 	fault   func(http.ResponseWriter, *http.Request, string, bool) bool
+	now     func() time.Time
 }
 
-func (s *publicationS3) endpoint(t *testing.T) S3ReadConfig {
+type publicationList struct {
+	prefix, delimiter, after string
+}
+
+func (s *publicationS3) endpoint(t testing.TB) S3ReadConfig {
 	t.Helper()
 	s.objects = make(map[string][]byte)
 	srv := httptest.NewServer(http.HandlerFunc(s.serve))
@@ -49,21 +57,36 @@ func (s *publicationS3) endpoint(t *testing.T) S3ReadConfig {
 }
 
 func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	now := s.now
+	s.mu.Unlock()
+	if now != nil {
+		w.Header().Set("Date", now().UTC().Format(http.TimeFormat))
+	}
 	key, ok := strings.CutPrefix(r.URL.Path, "/"+testS3Bucket+"/")
 	if !ok && r.URL.Path != "/"+testS3Bucket {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		s.mu.Lock()
 		raw := s.objects[key]
 		if r.URL.Query().Get("list-type") == "2" {
-			prefix := r.URL.Query().Get("prefix")
+			query := r.URL.Query()
+			list := publicationList{query.Get("prefix"), query.Get("delimiter"), query.Get("start-after")}
+			s.lists = append(s.lists, list)
 			var keys []string
+			common := make(map[string]bool)
 			for key := range s.objects {
-				if strings.HasPrefix(key, prefix) {
-					keys = append(keys, key)
+				relative, found := strings.CutPrefix(key, list.prefix)
+				if !found || key <= list.after {
+					continue
 				}
+				if before, _, found := strings.Cut(relative, list.delimiter); list.delimiter != "" && found {
+					common[list.prefix+before+list.delimiter] = true
+					continue
+				}
+				keys = append(keys, key)
 			}
 			s.mu.Unlock()
 			slices.Sort(keys)
@@ -71,19 +94,32 @@ func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
 			for _, name := range keys {
 				_, _ = fmt.Fprintf(w, "<Contents><Key>%s</Key></Contents>", name)
 			}
+			for name := range common {
+				_, _ = fmt.Fprintf(w, "<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes>", name)
+			}
 			_, _ = fmt.Fprint(w, "</ListBucketResult>")
 			return
+		}
+		if strings.HasPrefix(key, catalogRoot) {
+			s.gets = append(s.gets, key)
 		}
 		s.mu.Unlock()
 		if raw == nil {
 			publicationHTTPError(w, 404, "NoSuchKey")
 			return
 		}
+		w.Header().Set("ETag", publicationETag(raw))
 		http.ServeContent(w, r, key, time.Time{}, bytes.NewReader(raw))
 		return
 	}
-	if r.Method != http.MethodPut || r.Header.Get("If-None-Match") != "*" {
+	match := r.Header.Get("If-Match")
+	if r.Method != http.MethodPut || (r.Header.Get("If-None-Match") != "*" &&
+		(match == "" || !strings.HasSuffix(key, "/current") && !strings.HasSuffix(key, "/retention"))) {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if copyKey := r.Header.Get("X-Amz-Copy-Source"); copyKey != "" {
+		s.copyCatalogObject(w, key, copyKey)
 		return
 	}
 	raw, err := io.ReadAll(r.Body)
@@ -99,17 +135,43 @@ func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	_, exists := s.objects[key]
-	if !exists {
+	old, exists := s.objects[key]
+	precondition := !exists && match == "" || exists && match == publicationETag(old)
+	if precondition {
 		s.objects[key] = raw
 		s.puts = append(s.puts, key)
 	}
 	s.mu.Unlock()
-	if exists {
+	if !precondition {
 		publicationHTTPError(w, 412, "PreconditionFailed")
 	} else if fault == nil || !fault(w, r, key, true) {
 		w.WriteHeader(http.StatusOK)
 	}
+}
+
+func publicationETag(raw []byte) string { return fmt.Sprintf("\"%x\"", sha256.Sum256(raw)) }
+
+func (s *publicationS3) copyCatalogObject(w http.ResponseWriter, key, copySource string) {
+	source, err := url.PathUnescape(copySource)
+	source, found := strings.CutPrefix(strings.TrimPrefix(source, "/"), testS3Bucket+"/")
+	if err != nil || !found {
+		publicationHTTPError(w, 400, "InvalidArgument")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.objects[key] != nil {
+		publicationHTTPError(w, 412, "PreconditionFailed")
+		return
+	}
+	raw := s.objects[source]
+	if raw == nil {
+		publicationHTTPError(w, 404, "NoSuchKey")
+		return
+	}
+	s.objects[key] = bytes.Clone(raw)
+	s.puts = append(s.puts, key)
+	_, _ = fmt.Fprintf(w, "<CopyObjectResult><ETag>%s</ETag></CopyObjectResult>", publicationETag(raw))
 }
 
 func publicationHTTPError(w http.ResponseWriter, status int, code string) {

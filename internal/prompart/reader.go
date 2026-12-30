@@ -44,6 +44,8 @@ type Reader struct {
 	s3StartupBytesHashed   uint64
 	versions               cacheVersions
 	stopPublicationRefresh func()
+	catalogLease           *catalogReadLease // Protected by mu with the inventory.
+	catalogCoverageErr     error
 }
 
 type sealedBlock struct {
@@ -511,6 +513,14 @@ func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]seale
 		return nil, selectPlan{}, err
 	}
 	r.mu.RLock()
+	if r.catalogCoverageErr != nil || r.catalogLease != nil && r.catalogLease.remaining() <= 0 {
+		err := r.catalogCoverageErr
+		if err == nil {
+			err = ErrS3CatalogCoverage
+		}
+		r.mu.RUnlock()
+		return nil, selectPlan{}, err
+	}
 	var matchers *matcherCache
 	if r.caches != nil {
 		matchers = &r.caches.matchers
@@ -534,6 +544,7 @@ func (r *Reader) pinSelect(ctx context.Context, req prom.SelectRequest) ([]seale
 		plan.frameAdmission = &frameAdmission{}
 		plan.frameAdmission.remaining.Store(max(dataBlockSize+cacheEntryOverhead, r.caches.blocks.budget/32))
 	}
+	plan.catalogLease = r.catalogLease
 	plan.fastRows = r.fastRows
 	if r.s3QueryWorkers > 1 {
 		plan.s3Reads = make(s3QueryBudget, r.s3QueryWorkers)
@@ -581,6 +592,11 @@ func (r *Reader) visitSelect(ctx context.Context, req prom.SelectRequest, accoun
 		return err
 	}
 	defer r.mu.RUnlock()
+	if plan.catalogLease != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = plan.catalogLease.readContext(ctx)
+		defer cancel()
+	}
 	return r.visitPinnedSelect(ctx, req, blocks, plan, accounting, visit)
 }
 

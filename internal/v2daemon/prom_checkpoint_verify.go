@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
 	"github.com/go-graphite/go-carbon/internal/prompart"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/internal/v2root"
 )
 
@@ -62,6 +64,15 @@ func VerifyPrometheusCheckpoint(ctx context.Context, path string) (_ PrometheusC
 	if err != nil {
 		return report, err
 	}
+	base, err := p.openVerifiedFullCheckpoint(ctx)
+	if err != nil {
+		return report, err
+	}
+	if base.Through != 0 {
+		for len(journal) != 0 && journal[0].sequence <= base.Through {
+			journal = journal[1:]
+		}
+	}
 	if len(seals) == 0 {
 		return report, errors.New("no committed Prometheus seals")
 	}
@@ -73,6 +84,7 @@ func VerifyPrometheusCheckpoint(ctx context.Context, path string) (_ PrometheusC
 	var auxiliary promCheckpointAuxReplay
 	defer auxiliary.close()
 	var covered int
+	foundBase := base.Through == 0
 	var foundRetired bool
 	for _, file := range seals {
 		first := report.Through + 1
@@ -80,13 +92,25 @@ func VerifyPrometheusCheckpoint(ctx context.Context, path string) (_ PrometheusC
 		if err != nil {
 			return report, err
 		}
-		groups, err := p.restoreCheckpoint(ctx, seal, first, file.sequence, journal[covered:], &auxiliary)
+		var groups int
+		switch {
+		case file.sequence > base.Through:
+			groups, err = p.restoreCheckpoint(ctx, seal, first, file.sequence, journal[covered:], &auxiliary)
+		case file.sequence == base.Through:
+			if seal.ManifestDigest() != base.manifest {
+				err = errPromCheckpoint
+			}
+			foundBase = true
+		}
 		if err := errors.Join(err, seal.Close()); err != nil {
 			return report, fmt.Errorf("verify Prometheus seal %d: %w", file.sequence, err)
 		}
 		covered += groups
 		report.Through = file.sequence
 		foundRetired = foundRetired || report.Through == p.retired.through
+	}
+	if !foundBase {
+		return report, errors.New("Prometheus full checkpoint has no matching seal")
 	}
 	if p.retired.through != 0 && !foundRetired {
 		return report, errors.New("Prometheus journal retirement has no matching seal")
@@ -98,4 +122,44 @@ func VerifyPrometheusCheckpoint(ctx context.Context, path string) (_ PrometheusC
 	report.Seals = len(seals)
 	report.TailJournalGroups = len(journal) - covered
 	return report, nil
+}
+
+// The offline verifier checks the cache written by a completed online
+// restore. Writable startup always obtains the base from the scoped owner.
+func (p *PrometheusStore) openVerifiedFullCheckpoint(ctx context.Context) (promFullCheckpoint, error) {
+	f, err := os.Open(filepath.Join(p.checkpoints, promFullCheckpointName))
+	if errors.Is(err, os.ErrNotExist) {
+		return promFullCheckpoint{}, nil
+	}
+	if err != nil {
+		return promFullCheckpoint{}, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, promFullCheckpointLimit+1))
+	if err != nil {
+		return promFullCheckpoint{}, err
+	}
+	var scope v2part.Digest
+	if len(raw) < promFullCheckpointHeader {
+		return promFullCheckpoint{}, errPromCheckpoint
+	}
+	copy(scope[:], raw[len(promFullCheckpointMagic):])
+	base, err := parsePromFullCheckpoint(raw, scope, p.id)
+	if err != nil {
+		return promFullCheckpoint{}, err
+	}
+	if base.Through > p.retired.through || base.Through == p.retired.through && base.Link != p.retired.digest {
+		return promFullCheckpoint{}, errPromCheckpoint
+	}
+	in := &promCheckpointInput{raw: base.state}
+	capacity := in.uint64()
+	if in.err != nil || uint64(int(capacity)) != capacity || int(capacity) < 0 {
+		return promFullCheckpoint{}, errPromCheckpoint
+	}
+	p.aux.capacity = int(capacity)
+	p.checkpointRemote = p.retired.through
+	if err := p.applyFullCheckpoint(ctx, base); err != nil {
+		return promFullCheckpoint{}, err
+	}
+	return base, nil
 }

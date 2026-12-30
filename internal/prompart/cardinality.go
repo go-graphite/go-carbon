@@ -35,6 +35,11 @@ func (r *Reader) appendCardinalityLabels(ctx context.Context, req prom.SelectReq
 		return nil, err
 	}
 	defer r.mu.RUnlock()
+	if plan.catalogLease != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = plan.catalogLease.readContext(ctx)
+		defer cancel()
+	}
 
 	builder := labels.NewScratchBuilder(16)
 	for _, block := range blocks {

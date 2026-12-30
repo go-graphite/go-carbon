@@ -4,10 +4,25 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/inputlog"
+	"github.com/go-graphite/go-carbon/internal/prompart"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const promImmediateGroupSize = 16
+
+func (p *PrometheusStore) reservePromJournalGroup(writes []promWrite) error {
+	size := inputlog.RequestGroupHeaderBytes
+	for _, w := range writes {
+		remaining := prompart.MaxIntakeJournalBytes - size
+		charge := p.journalGroupCharge(w.promRequest, remaining)
+		if charge > remaining {
+			size = prompart.MaxIntakeJournalBytes
+			break
+		}
+		size += charge
+	}
+	return p.reclaim.ReserveJournalGroup(p.sequence+1, uint64(size))
+}
 
 // collectPromWrites runs before admission, outside the accounting lock. A
 // request dequeued past the byte boundary becomes the first of the next group.

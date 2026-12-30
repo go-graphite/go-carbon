@@ -50,6 +50,10 @@ func parsePromCheckpointLink(raw []byte, owner v2part.PartID, last uint64) (prom
 
 func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target uint64) error {
 	outbox := p.blockPublication
+	if !outbox.checkpointMu.TryLock() {
+		return nil // A full-base preparation is holding this frontier.
+	}
+	defer outbox.checkpointMu.Unlock()
 	frontier := p.journalLease.CheckpointFrontier()
 	if frontier.Checkpoint >= target {
 		return nil
@@ -115,18 +119,53 @@ func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target u
 // chain backward, then verify the journal suffix before restoring seals.
 // A seal beyond the checkpoint is a replay boundary, not a second sample source.
 func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireExisting bool) error {
-	outbox := p.blockPublication
 	frontier := p.journalLease.CheckpointFrontier()
+	floor := frontier.Base.Through
+	if floor != 0 {
+		full, err := p.readFullCheckpoint(ctx, frontier.Base)
+		if err != nil {
+			return fmt.Errorf("read full checkpoint through %d: %w", floor, err)
+		}
+		if frontier.Base.Catalog != (prompart.IntakeCatalogAnchor{}) {
+			outbox := p.blockPublication
+			if outbox.catalog == nil {
+				return fmt.Errorf("%w: the owner checkpoint requires a managed catalog", prompart.ErrS3CatalogCoverage)
+			}
+			if err := outbox.publisher.VerifyCheckpointCatalog(ctx, outbox.catalog.prefix, p.id, frontier.Base.Catalog); err != nil {
+				return err
+			}
+			if err := outbox.publisher.VerifySealCommit(ctx, p.id, floor, full.manifest); err != nil {
+				return err
+			}
+		}
+		p.fullCheckpoint = &full
+	}
+	if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, raw []byte) error {
+		return p.installIntakeCheckpoint(ref.Through, raw)
+	}); err != nil {
+		return err
+	}
+	return p.restoreIntakeCheckpointSuffix(ctx, requireExisting, frontier)
+}
+
+func (p *PrometheusStore) walkIntakeCheckpoints(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, visit func(prompart.IntakeRetiredLink, []byte) error) error {
+	outbox := p.blockPublication
 	var codec prompart.IntakeCheckpointCodec
 	defer codec.Close()
-	increment := frontier.Increment
-	for last, digest := frontier.Checkpoint, frontier.Digest; last != 0; {
+	increment, floor := frontier.Increment, frontier.Base.Through
+	last, digest := frontier.Checkpoint, frontier.Digest
+	for last > floor {
 		if err := p.journalLease.Check(ctx); err != nil {
 			return err
 		}
+		if increment.Through != 0 && increment.Through <= floor {
+			return fmt.Errorf("%w: compressed checkpoint anchor crosses the full base", errPromCheckpoint)
+		}
 		var raw []byte
 		var err error
+		ref := prompart.IntakeRetiredLink{Through: last, Digest: digest}
 		if last == increment.Through {
+			ref.Digest, ref.Compressed = increment.Digest, true
 			var body []byte
 			body, err = outbox.publisher.ReadIntakeCheckpointIncrement(ctx, p.checkpointPrefix, p.id, increment, promCheckpointLimit)
 			if err == nil {
@@ -139,20 +178,34 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 			return fmt.Errorf("read checkpoint through %d: %w", last, err)
 		}
 		link, err := parsePromCheckpointLink(raw, p.id, last)
-		if err != nil || link.digest != digest || increment.Through >= link.first {
+		if err != nil || link.digest != digest || link.first-1 < floor || increment.Through >= link.first {
 			return fmt.Errorf("%w: S3 link through %d", errPromCheckpoint, last)
 		}
-		if err := p.installIntakeCheckpoint(last, raw); err != nil {
+		if err := visit(ref, raw); err != nil {
 			return err
 		}
 		last, digest = link.first-1, link.prior
 	}
-	if frontier.Checkpoint != 0 {
-		if err := p.markJournalRetired(promJournalRetirement{through: frontier.Checkpoint, digest: frontier.Digest}); err != nil {
-			return err
-		}
+	if last != floor || digest != frontier.Base.Link || increment.Through != 0 {
+		return fmt.Errorf("%w: checkpoint suffix does not join the full base", errPromCheckpoint)
 	}
-	journal, err := p.restoreJournalArchive(ctx, requireExisting)
+	return nil
+}
+
+func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, requireExisting bool, frontier prompart.IntakeCheckpointFrontier) error {
+	outbox, floor := p.blockPublication, frontier.Base.Through
+	var journal uint64
+	var err error
+	if floor != 0 {
+		journal, err = p.restoreJournalFrom(ctx, requireExisting, floor, frontier.Checkpoint)
+	} else {
+		if frontier.Checkpoint != 0 {
+			if err := p.markJournalRetired(promJournalRetirement{through: frontier.Checkpoint, digest: frontier.Digest}); err != nil {
+				return err
+			}
+		}
+		journal, err = p.restoreJournalArchive(ctx, requireExisting)
+	}
 	if err != nil {
 		return err
 	}
@@ -160,8 +213,18 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 	if err != nil {
 		return err
 	}
+	var archivedThrough uint64
+	if floor != 0 {
+		archives, err := promCommittedFiles(p.archive.dir, "archive", true)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if len(archives) != 0 {
+			archivedThrough = archives[len(archives)-1].sequence
+		}
+	}
 	var through uint64
-	var foundCheckpoint = frontier.Checkpoint == 0
+	foundCheckpoint, foundBase := frontier.Checkpoint == 0, floor == 0
 	for _, last := range seals {
 		if last > journal {
 			return fmt.Errorf("S3 seal %d is ahead of verified Prometheus journal %d", last, journal)
@@ -170,14 +233,33 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 			return err
 		}
 		dir := filepath.Join(p.parts, promSequence("seal", last))
-		if err := outbox.publisher.RestoreIntakeSeal(ctx, dir, p.id, through+1, last); err != nil {
+		if last <= archivedThrough {
+			// Recovery verifies and installs the local archive separately.
+			// Its retired input keeps the manifest and remote publication pin.
+			seal, err := prompart.OpenRetiredFloatSeal(dir, p.id, through+1, last)
+			if err != nil {
+				return fmt.Errorf("restore archived S3 seal %d: %w", last, err)
+			}
+			if err := outbox.publisher.VerifySealCommit(ctx, p.id, last, seal.ManifestDigest()); err != nil {
+				return err
+			}
+		} else if err := outbox.publisher.RestoreIntakeSeal(ctx, dir, p.id, through+1, last); err != nil {
 			return fmt.Errorf("restore S3 seal %d: %w", last, err)
 		}
 		through = last
 		foundCheckpoint = foundCheckpoint || last == frontier.Checkpoint
+		foundBase = foundBase || last == floor
+	}
+	if !foundBase {
+		return fmt.Errorf("%w: missing S3 seal at full checkpoint frontier %d", errPromCheckpoint, floor)
 	}
 	if !foundCheckpoint {
 		return fmt.Errorf("missing S3 seal at Prometheus intake checkpoint frontier %d", frontier.Checkpoint)
+	}
+	if floor != 0 {
+		if err := p.markJournalRetired(promJournalRetirement{through: frontier.Checkpoint, digest: frontier.Digest}); err != nil {
+			return err
+		}
 	}
 	outbox.through.Store(through)
 	return nil
@@ -188,7 +270,15 @@ func (p *PrometheusStore) installIntakeCheckpoint(last uint64, raw []byte) error
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	path := filepath.Join(dir, promCheckpointName)
+	if err := installVerifiedCheckpoint(filepath.Join(dir, promCheckpointName), raw); err != nil {
+		return err
+	}
+	return syncPrometheusDir(p.checkpoints)
+}
+
+const promFullCheckpointName = "full-base"
+
+func installVerifiedCheckpoint(path string, raw []byte) error {
 	temp := path + ".tmp"
 	f, err := os.OpenFile(temp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
@@ -204,8 +294,5 @@ func (p *PrometheusStore) installIntakeCheckpoint(last uint64, raw []byte) error
 	if err := os.Rename(temp, path); err != nil {
 		return err
 	}
-	if err := syncPrometheusDir(dir); err != nil {
-		return err
-	}
-	return syncPrometheusDir(p.checkpoints)
+	return syncPrometheusDir(filepath.Dir(path))
 }

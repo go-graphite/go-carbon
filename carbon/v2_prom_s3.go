@@ -17,6 +17,7 @@ type promPartsS3Config struct {
 	PathStyle            bool              `toml:"path-style"`
 	Manifests            map[string]string `toml:"manifests"`
 	BlockUploadsPrefix   string            `toml:"block-uploads-prefix"`
+	CatalogPrefix        string            `toml:"managed-retention-catalog-prefix,omitempty"`
 	RefreshInterval      *Duration         `toml:"refresh-interval"`
 	ConcurrentPuts       int               `toml:"concurrent-puts"`
 	QueryReadWorkers     int               `toml:"query-read-workers"`
@@ -31,7 +32,8 @@ type promPartsS3Config struct {
 func (s *promPartsS3Config) readerConfig() prompart.S3ReadConfig {
 	cfg := prompart.S3ReadConfig{
 		Bucket: s.Bucket, Manifests: s.Manifests, ConcurrentGets: s.ConcurrentGets, BlockUploadsPrefix: s.BlockUploadsPrefix,
-		CachePath: s.CachePath, CacheBytes: s.CacheBytes, CacheIntakeSealsOnly: s.CacheIntakeSealsOnly,
+		CatalogPrefix: s.CatalogPrefix,
+		CachePath:     s.CachePath, CacheBytes: s.CacheBytes, CacheIntakeSealsOnly: s.CacheIntakeSealsOnly,
 		QueryReadWorkers: s.QueryReadWorkers,
 		Client:           s3store.Config{Region: s.Region, Endpoint: s.Endpoint, PathStyle: s.PathStyle},
 	}

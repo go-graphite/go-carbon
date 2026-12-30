@@ -41,11 +41,13 @@ type PrometheusConfig struct {
 	rulerNow         func() time.Time
 	BlockS3          *prompart.S3BlockUploadConfig
 	RetireJournal    bool
+	RemoteRetention  prompart.S3RetentionMode
 	Cutover          map[string]int64 // Lower inclusive write bound for mounted tenants.
 	Limits           *prom.WriteLimitPolicy
 	ActivityTimeout  time.Duration
 	checkpointStage  func(string)
 	retentionStage   func(string)
+	reclaim          *promRemoteReclaim
 
 	IntakeCheckpointPrefix            string
 	IntakeCheckpointIncrementalWrites bool
@@ -152,6 +154,9 @@ type PrometheusStore struct {
 	checkpointScope             v2part.Digest
 	checkpointIncrementalWrites bool
 	checkpointRemote            uint64
+	fullCheckpoint              *promFullCheckpoint
+	remoteRetention             prompart.S3RetentionMode
+	reclaim                     *prompart.IntakeReclaimer
 }
 
 // OpenPrometheusStore replays the journal under the exclusive native root
@@ -179,6 +184,12 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err := prompart.ValidateIntakeCheckpoint(cfg.IntakeCheckpointPrefix, cfg.JournalS3, cfg.BlockS3); err != nil {
 		return nil, err
 	}
+	if err := cfg.RemoteRetention.Validate(cfg.IntakeCheckpointPrefix); err != nil {
+		return nil, err
+	}
+	if cfg.reclaim != nil && cfg.IntakeCheckpointPrefix == "" {
+		return nil, errors.New("S3 proof reclamation requires an intake checkpoint")
+	}
 	if err := cfg.Reader.Validate(); err != nil {
 		return nil, err
 	}
@@ -199,7 +210,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		portableCheckpoint: cfg.RetireJournal || cfg.IntakeCheckpointPrefix != "",
 		checkpointPrefix:   cfg.IntakeCheckpointPrefix, checkpointIncrementalWrites: cfg.IntakeCheckpointIncrementalWrites,
 		archive:   promArchive{dir: filepath.Join(cfg.Path, "prometheus", "archive")},
-		retention: promRetention{stage: cfg.retentionStage},
+		retention: promRetention{stage: cfg.retentionStage}, remoteRetention: cfg.RemoteRetention,
 		cutover:   maps.Clone(cfg.Cutover),
 		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
 		tenantMax: make(map[string]int64),
@@ -294,8 +305,23 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err := p.openBlockPublication(cfg); err != nil {
 		return nil, err
 	}
+	if cfg.reclaim != nil {
+		outbox := p.blockPublication
+		guard := cfg.reclaim.guard
+		if outbox.catalog != nil {
+			guard, err = outbox.publisher.CatalogRetentionGuard(outbox.catalog.prefix, p.journalLease, cfg.reclaim.destination)
+			if err != nil {
+				return nil, err
+			}
+		}
+		p.reclaim, err = p.journalLease.EnableIntakeReclaim(ctx, outbox.publisher,
+			p.checkpointPrefix, p.checkpointScope, cfg.reclaim.budget, guard)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if p.checkpointPrefix != "" {
-		if bootstrap {
+		if bootstrap || p.journalLease.CheckpointFrontier().Base.Through != 0 {
 			if err := p.restoreIntakeCheckpoint(ctx, cfg.JournalS3.RequireExisting); err != nil {
 				return nil, fmt.Errorf("restore Prometheus S3 intake checkpoint: %w", err)
 			}
@@ -305,6 +331,12 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	}
 	if err := p.recover(ctx); err != nil {
 		return nil, err
+	}
+	if p.fullCheckpoint != nil {
+		if err := installVerifiedCheckpoint(filepath.Join(p.checkpoints, promFullCheckpointName), p.fullCheckpoint.raw); err != nil {
+			return nil, err
+		}
+		p.fullCheckpoint = nil
 	}
 	if p.checkpointPrefix != "" {
 		if err := p.journalLease.RecoverJournalFrontier(ctx, p.sequence); err != nil {
@@ -357,7 +389,11 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	for tenant := range p.heads {
 		p.rates[tenant] = promTenantIngestionRates{}
 	}
-	p.startBlockPublication()
+	manualRetention := cfg.reclaim != nil && cfg.reclaim.manual
+	p.startBlockPublication(manualRetention)
+	if cfg.RemoteRetention == prompart.S3RetentionObserve && !manualRetention {
+		p.startRemoteRetention()
+	}
 	go p.run()
 	return p, nil
 }
@@ -683,6 +719,12 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 			// Duplicate-only writes have no new frame to publish, but an
 			// expired owner must still refuse them.
 			commitErr = p.journalLease.Check(context.Background())
+		}
+	}
+	if p.err == nil && commitErr == nil && p.reclaim != nil {
+		commitErr = p.reservePromJournalGroup(writes)
+		if commitErr == nil {
+			defer p.reclaim.ReleaseUnusedJournalCredit()
 		}
 	}
 	if p.err == nil && commitErr == nil {

@@ -18,6 +18,7 @@ import (
 )
 
 type selectPlan struct {
+	catalogLease    *catalogReadLease
 	tenant          string
 	window          sourceWindow
 	windows         *publicprom.ReadWindows

@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -81,22 +80,15 @@ func (p *S3BlockPublisher) readIntakeCheckpoint(ctx context.Context, key string,
 }
 
 func (p *S3BlockPublisher) ListIntakeSeals(ctx context.Context, owner v2part.PartID) ([]uint64, error) {
-	prefix := sealCommitRoot + p.prefix + "/"
-	keys, err := p.source.listUploadSlots(ctx, prefix, true)
+	prefix := sealCommitRoot + p.prefix + "/" + hex.EncodeToString(owner[:]) + "/"
+	keys, err := p.source.listSealTail(ctx, prefix, 0, 0)
 	if err != nil {
 		return nil, err
 	}
-	slices.Sort(keys)
-	incarnation := prefix + hex.EncodeToString(owner[:]) + "/"
-	var seals []uint64
+	seals := make([]uint64, 0, len(keys))
 	for _, key := range keys {
-		if suffix, found := strings.CutPrefix(key, incarnation); found {
-			last, _ := strconv.ParseUint(suffix, 10, 64)
-			if len(seals) != 0 && last <= seals[len(seals)-1] {
-				return nil, fmt.Errorf("%w: repeated intake seal %q", ErrS3Corrupt, key)
-			}
-			seals = append(seals, last)
-		}
+		last, _ := strconv.ParseUint(strings.TrimPrefix(key, prefix), 10, 64)
+		seals = append(seals, last)
 	}
 	return seals, nil
 }

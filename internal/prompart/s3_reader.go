@@ -47,6 +47,7 @@ type S3ReadConfig struct {
 	Bucket               string
 	Manifests            map[string]string // Publication shard to manifest SHA-256.
 	BlockUploadsPrefix   string            // Discover immutable upload and seal commits.
+	CatalogPrefix        string            // Discover verified compact generations.
 	RefreshInterval      time.Duration     // Zero uses the default on a discovered inventory.
 	ConcurrentGets       int
 	QueryReadWorkers     int // Zero and one retain the original serial range path.
@@ -65,14 +66,18 @@ func (c S3ReadConfig) Validate(options ReaderOptions) error {
 		options.SparseIndexMinAge != 0 || options.RowReadBytes != 0 || options.LabelResidentBytes != 0 {
 		return errors.New("Prometheus S3 inventory does not support local index options")
 	}
-	if c.Bucket == "" || c.Client.Region == "" || len(c.Manifests) == 0 && c.BlockUploadsPrefix == "" {
-		return errors.New("Prometheus S3 inventory requires a bucket, region and manifest pins or an upload prefix")
+	dynamic := c.BlockUploadsPrefix != "" || c.CatalogPrefix != ""
+	if c.Bucket == "" || c.Client.Region == "" || len(c.Manifests) == 0 && !dynamic {
+		return errors.New("Prometheus S3 inventory requires a bucket, region and manifest pins or a discovery prefix")
 	}
 	if c.BlockUploadsPrefix != "" && !validBlockUploadsPrefix(c.BlockUploadsPrefix) {
 		return errors.New("Prometheus S3 block-uploads-prefix must be at most 160 letters, digits, hyphens or underscores")
 	}
-	if c.RefreshInterval < 0 || c.RefreshInterval > 0 && c.BlockUploadsPrefix == "" {
-		return errors.New("Prometheus S3 refresh interval requires a block-uploads-prefix and must be non-negative")
+	if c.CatalogPrefix != "" && !validBlockUploadsPrefix(c.CatalogPrefix) {
+		return errors.New("Prometheus S3 managed-retention-catalog-prefix must be at most 160 letters, digits, hyphens or underscores")
+	}
+	if c.RefreshInterval < 0 || c.RefreshInterval > 0 && !dynamic {
+		return errors.New("Prometheus S3 refresh interval requires a discovery prefix and must be non-negative")
 	}
 	if c.Client.Endpoint != "" {
 		u, err := url.Parse(c.Client.Endpoint)
@@ -94,8 +99,8 @@ func (c S3ReadConfig) Validate(options ReaderOptions) error {
 		c.CachePath != "" && !filepath.IsAbs(c.CachePath) {
 		return errors.New("Prometheus S3 cache requires an absolute cache-path and a positive cache-bytes budget")
 	}
-	if c.CacheIntakeSealsOnly && (c.CacheBytes == 0 || c.BlockUploadsPrefix == "") {
-		return errors.New("Prometheus S3 cache-intake-seals-only requires a disk cache and block-uploads-prefix")
+	if c.CacheIntakeSealsOnly && (c.CacheBytes == 0 || !dynamic) {
+		return errors.New("Prometheus S3 cache-intake-seals-only requires a disk cache and block-uploads-prefix or managed-retention-catalog-prefix")
 	}
 	for _, shard := range slices.Sorted(maps.Keys(c.Manifests)) {
 		if shard == "" || len(shard) > 160 || len(c.Manifests[shard]) != 2*sha256.Size {
@@ -151,6 +156,10 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 	if err != nil {
 		return nil, err
 	}
+	var static map[string]struct{}
+	if cfg.CatalogPrefix != "" && len(cfg.Manifests) != 0 {
+		static = make(map[string]struct{})
+	}
 	type blockID struct{ tenant, block string }
 	seen := make(map[blockID]struct{}, len(cfg.Manifests))
 	for _, shard := range slices.Sorted(maps.Keys(cfg.Manifests)) {
@@ -173,15 +182,23 @@ func OpenS3Reader(ctx context.Context, cfg S3ReadConfig, options ReaderOptions) 
 		}
 		block.manifestPin = pin
 		r.blocks = append(r.blocks, block)
+		if static != nil {
+			if err := holdCatalogPublication(static, shard, pin, []sealedBlock{block}); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	r.sortBlocks()
 	r.versions.enabled = true
-	if cfg.BlockUploadsPrefix != "" {
+	if cfg.BlockUploadsPrefix != "" || cfg.CatalogPrefix != "" {
 		discovery := &s3PublicationDiscovery{source: s, prefix: cfg.BlockUploadsPrefix, timeout: s3StartupTimeout(cfg),
 			loaded: make(map[string]struct{})}
+		if cfg.CatalogPrefix != "" {
+			discovery.catalog = &s3CatalogDiscovery{prefix: cfg.CatalogPrefix, static: static}
+		}
 		// All seal opens share the source's existing GET slots. Block
 		// uploads and periodic refresh retain their serial admission.
 		if err := discovery.refresh(ctx, r, cap(s.slots)); err != nil {
@@ -451,6 +468,10 @@ func (s *s3ReadSource) get(ctx context.Context, key string, off, size, total int
 	case s.slots <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+	if lease, ok := ctx.Value(catalogReadLeaseKey{}).(*catalogReadLease); ok && lease.remaining() <= 0 {
+		<-s.slots
+		return nil, ErrS3CatalogCoverage
 	}
 	input := &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)}
 	wantRange, wantLength := "", total

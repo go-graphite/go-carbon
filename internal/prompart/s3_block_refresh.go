@@ -22,6 +22,7 @@ type s3PublicationDiscovery struct {
 	prefix  string
 	timeout time.Duration
 	loaded  map[string]struct{}
+	catalog *s3CatalogDiscovery
 }
 
 func (r *Reader) startPublicationRefresh(d *s3PublicationDiscovery, interval time.Duration) {
@@ -44,6 +45,9 @@ func (r *Reader) startPublicationRefresh(d *s3PublicationDiscovery, interval tim
 				return
 			case <-ticker.C:
 				if err := d.refresh(ctx, r, 1); err != nil && ctx.Err() == nil {
+					if errors.Is(err, ErrS3CatalogCoverage) && d.catalog == nil {
+						r.setCatalogCoverageError(err)
+					}
 					slog.Warn("refresh Prometheus S3 publications", "error", err)
 				}
 			}
@@ -60,6 +64,9 @@ func (d *s3PublicationDiscovery) refresh(ctx context.Context, r *Reader, sealWor
 	}
 	ctx, cancel := context.WithTimeout(ctx, d.timeout)
 	defer cancel()
+	if d.catalog != nil {
+		return d.refreshCatalog(ctx, r, sealWorkers)
+	}
 	var blocks []sealedBlock
 	defer func() {
 		if err != nil {
@@ -208,19 +215,27 @@ func (s *s3ReadSource) openUploadPublication(ctx context.Context, key string, pi
 }
 
 func (s *s3ReadSource) openSealPublication(ctx context.Context, key string, pin v2part.Digest, owner string, first, last uint64) (_ []sealedBlock, err error) {
+	return s.openFloatPublication(ctx, key, pin, owner, first, last, floatIntakeStream)
+}
+
+func (s *s3ReadSource) openFloatPublication(ctx context.Context, key string, pin v2part.Digest, owner string, first, last uint64, stream string) (_ []sealedBlock, err error) {
 	var incarnation v2part.PartID
 	_, _ = hex.Decode(incarnation[:], []byte(owner))
 	raw, err := s.readPinned(ctx, pin, s3ObjectKey(key, "manifest", pin), pin, maxInventoryBytes)
 	if err != nil {
 		return nil, err
 	}
-	m, err := parseFloatSealManifest(raw, incarnation, first, last, floatIntakeStream)
+	m, err := parseFloatSealManifest(raw, incarnation, first, last, stream)
 	if err != nil {
 		return nil, fmt.Errorf("%w: seal manifest for %q: %w", ErrS3Corrupt, key, err)
 	}
 	canonical, err := json.Marshal(m)
 	if err != nil || !bytes.Equal(raw, append(canonical, '\n')) {
 		return nil, fmt.Errorf("%w: noncanonical seal manifest for %q", ErrS3Corrupt, key)
+	}
+	archive := stream == floatArchiveStream
+	if archive && (len(m.ArchiveBlocks) != len(m.Parts) || len(m.Late) != 0) {
+		return nil, fmt.Errorf("%w: invalid archive metadata for %q", ErrS3Corrupt, key)
 	}
 	blocks := make([]sealedBlock, len(m.Parts))
 	err = openLocalParts(ctx, len(blocks), func(ctx context.Context, i int) error {
@@ -248,13 +263,16 @@ func (s *s3ReadSource) openSealPublication(ctx context.Context, key string, pin 
 		block := floatSealReadBlock(out, m.LabelBounds)
 		block.manifestPin, block.publicationKey = pin, key
 		blocks[i] = block
+		if archive {
+			return blocks[i].setArchiveBlock(m.ArchiveBlocks[m.Parts[i]])
+		}
 		if err := validateFloatSealLabelBounds(d, m.LabelBounds); err != nil {
 			return fmt.Errorf("%w: seal %q: %w", ErrS3Corrupt, key, err)
 		}
 		return nil
 	})
 	seen := make(map[string]struct{}, len(blocks))
-	if err == nil {
+	if err == nil && !archive {
 		for _, block := range blocks {
 			tenant := block.manifest.Tenant
 			if _, exists := seen[tenant]; exists {

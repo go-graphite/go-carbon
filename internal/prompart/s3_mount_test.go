@@ -136,9 +136,17 @@ type blockedSealData struct {
 	ctx     context.Context
 	started chan struct{}
 	closed  chan struct{}
+	prefix  int
 }
 
-func (b *blockedSealData) Read(_ []byte) (int, error) {
+func (b *blockedSealData) Read(p []byte) (int, error) {
+	// Deliver the valid header before interrupting the body. The partial
+	// cache write is then exercised regardless of which worker exits first.
+	if b.prefix < len(compressedMagic) {
+		n, err := b.ReadCloser.Read(p[:min(len(p), len(compressedMagic)-b.prefix)])
+		b.prefix += n
+		return n, err
+	}
 	close(b.started)
 	<-b.ctx.Done()
 	return 0, b.ctx.Err()
