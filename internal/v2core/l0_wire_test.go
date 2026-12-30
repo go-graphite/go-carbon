@@ -36,3 +36,32 @@ func TestL0WireIDCompact(t *testing.T) {
 		}
 	}
 }
+
+// TestL0DeltaBits checks both the implicit row and the full body in a
+// single stream. Deltas may wrap at the integer boundaries, point times
+// and clocks may regress, and float payloads are uninterpreted bits.
+func TestL0DeltaBits(t *testing.T) {
+	id := PackID(13, 4095, 1<<32-1)
+	plain := func(order uint64, clock, time int64, bits uint64) Batch {
+		return Batch{ID: id, Order: order, Clock: clock, Points: []Row{{ID: id, Time: time, Bits: bits, Seq: order}}}
+	}
+	apps := []Batch{
+		plain(1<<64-2, 1<<63-1, -1<<63, 0x7ff8000000000042),
+		plain(1<<64-1, -1<<63, 1<<63-1, 0x8000000000000000),
+		{ID: id, Order: 0, Clock: -10, Policy: []byte("policy"), Points: []Row{{ID: id - 3, Time: -100, Bits: 0x7ff0000000000000, Seq: 9}}},
+		plain(0, -10, 1<<63-1, 0xfff0000000000000),
+		plain(31, -10, 1<<63-2, 0),
+		plain(63, -11, 1<<63-2, 1),
+		plain(10, -11, 0, 0x7ff0000000000001),
+	}
+	image := encodeL0(nil, PendingBatches(apps))
+	got, err := decodeL0(image)
+	if err != nil || len(got) != len(apps) {
+		t.Fatalf("decode: got %d apps, want %d, err=%v", len(got), len(apps), err)
+	}
+	for i := range apps {
+		if !samePendingApp(&got[i], &apps[i]) {
+			t.Fatalf("app %d: got %+v, want %+v", i, got[i], apps[i])
+		}
+	}
+}
