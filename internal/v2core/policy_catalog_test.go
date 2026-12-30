@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/partsformat"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2dict"
 )
@@ -144,6 +145,48 @@ func TestPolicyCatalogSharedSchemasAndPagedIDs(t *testing.T) {
 		if c.lookup(id) != h || c.lookup(id-1) == h {
 			t.Fatal("atomic page boundary aliased identity")
 		}
+	}
+}
+
+func TestPolicyCatalogPublishPreservesWinner(t *testing.T) {
+	const name = "shared.publish.metric"
+	p, raw := rollupTestPolicy(t, name, "1s:1d", sealrollup.Last, .5)
+	for _, tc := range []struct {
+		name string
+		id   uint64
+	}{
+		{"numeric", 7},
+		{"packed", PackID(1, partsformat.Route(p.Name), 257)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &PolicyCatalog{}
+			if IsPackedID(tc.id) {
+				if err := c.placeGroup(1, p.Group); err != nil {
+					t.Fatal(err)
+				}
+			}
+			winner, err := c.intern(tc.id, name, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Publish directly to exercise a contender that reached publication
+			// before noticing the existing identity.
+			same := detachedPolicy(tc.id, p, raw, winner.policy.prepared)
+			if got, err := c.publish(same); err != nil || got != winner {
+				t.Fatalf("same definition did not return the winner: %v", err)
+			}
+			changed, definition := rollupTestPolicy(t, name, "1s:1d", sealrollup.Sum, .5)
+			prepared, err := sealrollup.Prepare(changed.Config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.publish(detachedPolicy(tc.id, changed, definition, prepared)); err == nil {
+				t.Fatal("publication accepted a conflicting definition")
+			}
+			if c.lookup(tc.id) != winner {
+				t.Fatal("publication replaced the winner")
+			}
+		})
 	}
 }
 
