@@ -1573,6 +1573,9 @@ encoding-duration = "seconds"
 # block-uploads-prefix = "owner-a"
 # concurrent-puts = 4           # Writable owner only. Range 1 to 16.
 # refresh-interval = "1m"       # Read-only discovery. Defaults to one minute.
+# managed-retention-catalog-prefix = "owner-a"  # Optional read-only catalog.
+# Keep block-uploads-prefix for loose seals and uploaded blocks. A reader
+# mounting a compact-only copy can use the catalog prefix by itself.
 #
 # With an S3 journal and block publication configured for the same destination,
 # enable portable intake checkpoints on a writable owner:
@@ -1589,3 +1592,6 @@ encoding-duration = "seconds"
 # mode = "off"  # Use "observe" for read-only retirement plans and metrics.
 # Observe requires portable intake checkpoints. Legacy checkpoint and seal
 # readers still need their existing roots, so they have no retirement candidates.
+# catalog-prefix = "owner-a"  # Optional query catalog publication in observe mode.
+# This opt-in publishes query generations and a reader pointer. Remote
+# retirement still requires a protected recovery and reader frontier.

@@ -55,6 +55,8 @@ sample = "` + strings.Repeat("12", 32) + `"
 		{"invalid timeout", settings, strings.Replace(base, `"20s"`, `"-1s"`, 1), "non-negative"},
 		{"disk cache enabled", settings, strings.Replace(base, "path-style = true", "path-style = true\ncache-path = '/var/cache/go-carbon'\ncache-bytes = 1048576", 1), ""},
 		{"intake-seal-only cache", settings, strings.Replace(base, "path-style = true", "path-style = true\nblock-uploads-prefix = 'owner'"+sealCache, 1), ""},
+		{"managed catalog", settings, strings.Replace(base, "path-style = true", "path-style = true\nmanaged-retention-catalog-prefix = 'compact'", 1), ""},
+		{"invalid catalog prefix", settings, strings.Replace(base, "path-style = true", "path-style = true\nmanaged-retention-catalog-prefix = 'other/scope'", 1), "managed-retention-catalog-prefix"},
 		{"seal cache requires discovery", settings, strings.Replace(base, "path-style = true", "path-style = true"+sealCache, 1), "requires a disk cache and block-uploads-prefix"},
 		{"seal cache requires disk cache", settings, strings.Replace(base, "path-style = true", "path-style = true\nblock-uploads-prefix = 'owner'\ncache-intake-seals-only = true", 1), "requires a disk cache and block-uploads-prefix"},
 		{"disk cache budget required", settings, strings.Replace(base, "path-style = true", "path-style = true\ncache-path = '/var/cache/go-carbon'", 1), "positive cache-bytes"},
@@ -90,6 +92,9 @@ sample = "` + strings.Repeat("12", 32) + `"
 			}
 			if tc.name == "parallel ranges" && options.QueryReadWorkers != 4 {
 				t.Fatalf("unexpected S3 range config: %+v", options)
+			}
+			if tc.name == "managed catalog" && options.CatalogPrefix != "compact" {
+				t.Fatalf("unexpected S3 catalog config: %+v", options)
 			}
 			if tc.name == "valid" && options.QueryReadWorkers != 0 {
 				t.Fatalf("S3 range optimizations enabled by default: %+v", options)

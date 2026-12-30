@@ -26,6 +26,12 @@ type promBlockPublication struct {
 	checkpoint   atomic.Uint64
 	checkpointMu sync.Mutex
 	stop         func()
+	catalog      *promCatalogPublication
+}
+
+type promCatalogPublication struct {
+	prefix  string
+	through uint64 // Owned by the publication worker, then by close.
 }
 
 // Notify the publisher after delivering the local seal result. A previous
@@ -43,12 +49,18 @@ func (p *PrometheusStore) openBlockPublication(cfg PrometheusConfig) error {
 		return nil
 	}
 	upload := *cfg.BlockS3
+	if err := prompart.ValidateS3CatalogPublication(upload.CatalogPrefix, cfg.RemoteRetention); err != nil {
+		return err
+	}
 	upload.Read.Metrics = p.metrics
 	publisher, err := prompart.OpenS3BlockPublisher(upload, p.reader, cfg.Reader)
 	if err != nil {
 		return err
 	}
 	p.blockPublication = &promBlockPublication{publisher: publisher}
+	if upload.CatalogPrefix != "" {
+		p.blockPublication.catalog = &promCatalogPublication{prefix: upload.CatalogPrefix}
+	}
 	p.blockPublication.checkpoint.Store(p.checkpointRemote)
 	return nil
 }
@@ -77,9 +89,17 @@ func (p *PrometheusStore) startBlockPublication() {
 	outbox.target.Store(p.sealed)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	var catalogDone chan struct{}
+	if outbox.catalog != nil {
+		catalogDone = make(chan struct{})
+		go p.runCatalogPublication(ctx, catalogDone)
+	}
 	outbox.stop = func() {
 		cancel()
 		<-done
+		if catalogDone != nil {
+			<-catalogDone
+		}
 	}
 	go func() {
 		defer close(done)
@@ -96,6 +116,22 @@ func (p *PrometheusStore) startBlockPublication() {
 			}
 		}
 	}()
+}
+
+func (p *PrometheusStore) runCatalogPublication(ctx context.Context, done chan<- struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		if err := p.publishCompletedCatalog(ctx); err != nil && ctx.Err() == nil {
+			zapwriter.Logger("prometheus").Warn("publish Prometheus query catalog", zap.Error(err))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (p *PrometheusStore) publishSeals(ctx context.Context, publisher *prompart.S3BlockPublisher, after, target uint64, committed func(uint64)) error {
@@ -139,7 +175,10 @@ func (p *PrometheusStore) closeBlockPublication() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	// The owner loop has stopped and already consumed the final seal result.
-	return p.publishCompletedSeals(ctx, p.sealed)
+	if err := p.publishCompletedSeals(ctx, p.sealed); err != nil {
+		return err
+	}
+	return p.publishCompletedCatalog(ctx)
 }
 
 func (p *PrometheusStore) publishCompletedSeals(ctx context.Context, target uint64) error {
@@ -153,4 +192,19 @@ func (p *PrometheusStore) publishCompletedSeals(ctx context.Context, target uint
 		return p.publishIntakeCheckpoints(ctx, target)
 	}
 	return nil
+}
+
+func (p *PrometheusStore) publishCompletedCatalog(ctx context.Context) error {
+	outbox := p.blockPublication
+	catalog := outbox.catalog
+	if catalog == nil {
+		return nil
+	}
+	target := outbox.checkpoint.Load()
+	if catalog.through >= target {
+		return nil
+	}
+	through, err := outbox.publisher.PublishCatalogSeals(ctx, catalog.prefix, p.id, target, p.journalLease)
+	catalog.through = max(catalog.through, through)
+	return err
 }

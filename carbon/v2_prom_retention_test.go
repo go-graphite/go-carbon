@@ -59,6 +59,9 @@ path-style = true
 		{"default", common + stores, "", prompart.S3RetentionOff},
 		{"off", common + stores + section + "'off'\n", "", prompart.S3RetentionOff},
 		{"observe", common + checkpoint + stores + section + "'observe'\n", "", prompart.S3RetentionObserve},
+		{"publish catalog", common + checkpoint + stores + section + "'observe'\ncatalog-prefix = 'compact'\n", "", prompart.S3RetentionObserve},
+		{"catalog while off", common + checkpoint + stores + section + "'off'\ncatalog-prefix = 'compact'\n", "catalog-prefix requires remote retention observe mode", ""},
+		{"invalid catalog prefix", common + checkpoint + stores + section + "'observe'\ncatalog-prefix = 'other/scope'\n", "catalog-prefix requires", ""},
 		{"journal only", common + stores + section + "'observe'\n", "requires intake-checkpoint-prefix", ""},
 		{"reclaim", common + checkpoint + stores + section + "'reclaim'\n", "want off or observe", ""},
 		{"mismatched buckets", common + checkpoint + strings.Replace(stores, `bucket = "test"`, `bucket = "other"`, 1) +

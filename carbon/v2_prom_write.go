@@ -36,7 +36,8 @@ type promWriteConfig struct {
 }
 
 type promRemoteRetentionConfig struct {
-	Mode prompart.S3RetentionMode `toml:"mode,omitempty"`
+	Mode          prompart.S3RetentionMode `toml:"mode,omitempty"`
+	CatalogPrefix string                   `toml:"catalog-prefix,omitempty"`
 }
 
 func (c *promRemoteRetentionConfig) mode() prompart.S3RetentionMode {
@@ -89,6 +90,9 @@ func validateV2PromWritable(cfg *Config) error {
 		if v.PromPartsS3 == nil || v.PromPartsS3.RefreshInterval != nil {
 			return errors.New("v2.prom-block-upload requires v2.prom-parts-s3 without a refresh interval")
 		}
+		if v.PromPartsS3.CatalogPrefix != "" {
+			return errors.New("writable Prometheus configures catalog publication under v2.prometheus.remote-retention")
+		}
 		if err := v.PromPartsS3.uploadConfig().Validate(v.promReaderOptions()); err != nil {
 			return fmt.Errorf("v2.prom-parts-s3: %w", err)
 		}
@@ -105,6 +109,11 @@ func validateV2PromWritable(cfg *Config) error {
 	}
 	if err := p.RemoteRetention.mode().Validate(p.IntakeCheckpointPrefix); err != nil {
 		return err
+	}
+	if p.RemoteRetention != nil {
+		if err := prompart.ValidateS3CatalogPublication(p.RemoteRetention.CatalogPrefix, p.RemoteRetention.mode()); err != nil {
+			return err
+		}
 	}
 	if p.IntakeCheckpointPrefix != "" {
 		var upload *prompart.S3BlockUploadConfig
@@ -185,6 +194,9 @@ func (app *App) startV2PromWritable() error {
 	cfg.JournalS3 = v.PromJournalS3.journalConfig()
 	if v.PromBlockUpload {
 		upload := v.PromPartsS3.uploadConfig()
+		if options.RemoteRetention != nil {
+			upload.CatalogPrefix = options.RemoteRetention.CatalogPrefix
+		}
 		if err := setPromPartsS3Credentials(&upload.Read); err != nil {
 			return err
 		}

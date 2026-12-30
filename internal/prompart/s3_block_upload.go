@@ -27,6 +27,7 @@ import (
 type S3BlockUploadConfig struct {
 	Read           S3ReadConfig
 	ConcurrentPuts int
+	CatalogPrefix  string
 }
 
 func (c S3BlockUploadConfig) Validate(options ReaderOptions) error {
