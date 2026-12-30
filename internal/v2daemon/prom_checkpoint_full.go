@@ -25,6 +25,7 @@ import (
 
 const (
 	promFullCheckpointMagic  = "GCPSFUL1"
+	promCompactFullMagic     = "GCPSFUL2"
 	promFullCheckpointHeader = len(promFullCheckpointMagic) + len(v2part.PartID{}) + 8 + 3*sha256.Size
 	promFullCheckpointLimit  = 256 << 20
 )
@@ -50,16 +51,24 @@ func parsePromFullCheckpoint(raw []byte, scope v2part.Digest, owner v2part.PartI
 		return full, errPromCheckpoint
 	}
 	in := &promCheckpointInput{raw: body}
-	if string(in.bytes(len(promFullCheckpointMagic))) != promFullCheckpointMagic ||
+	magic := string(in.bytes(len(promFullCheckpointMagic)))
+	if (magic != promFullCheckpointMagic && magic != promCompactFullMagic) ||
 		!bytes.Equal(in.bytes(len(scope)), scope[:]) || !bytes.Equal(in.bytes(len(owner)), owner[:]) {
 		return full, fmt.Errorf("%w: full checkpoint scope", errPromCheckpoint)
 	}
 	full.Through = in.uint64()
 	copy(full.Link[:], in.bytes(sha256.Size))
 	copy(full.manifest[:], in.bytes(sha256.Size))
+	if magic == promCompactFullMagic {
+		full.Compact = true
+		copy(full.Catalog.Scope[:], in.bytes(sha256.Size))
+		copy(full.Catalog.Root[:], in.bytes(sha256.Size))
+		full.Catalog.Through = in.uint64()
+		full.FirstLoose = full.Catalog.Through + 1
+	}
 	full.Digest = sha256.Sum256(raw)
 	full.state, full.raw = in.raw, raw
-	if !full.Valid() || full.manifest == (v2part.Digest{}) {
+	if in.err != nil || !full.Valid() || full.manifest == (v2part.Digest{}) {
 		return promFullCheckpoint{}, errPromCheckpoint
 	}
 	return full, nil
@@ -80,12 +89,23 @@ func fullCheckpointSize(ctx context.Context, raw []byte) error {
 	return ctx.Err()
 }
 
-func (p *PrometheusStore) encodeFullCheckpoint(ctx context.Context, scope v2part.Digest, last uint64, manifest v2part.Digest) ([]byte, error) {
+func appendFullCheckpointCatalog(raw []byte, anchor prompart.IntakeCatalogAnchor) []byte {
+	if anchor == (prompart.IntakeCatalogAnchor{}) {
+		return raw
+	}
+	copy(raw, promCompactFullMagic)
+	raw = append(raw, anchor.Scope[:]...)
+	raw = append(raw, anchor.Root[:]...)
+	return binary.LittleEndian.AppendUint64(raw, anchor.Through)
+}
+
+func (p *PrometheusStore) encodeFullCheckpoint(ctx context.Context, scope v2part.Digest, last uint64, manifest v2part.Digest, anchor prompart.IntakeCatalogAnchor) ([]byte, error) {
 	raw := append([]byte(promFullCheckpointMagic), scope[:]...)
 	raw = append(raw, p.id[:]...)
 	raw = binary.LittleEndian.AppendUint64(raw, last)
 	raw = append(raw, p.checkpointChain[:]...)
 	raw = append(raw, manifest[:]...)
+	raw = appendFullCheckpointCatalog(raw, anchor)
 	raw = binary.LittleEndian.AppendUint64(raw, uint64(p.aux.capacity))
 
 	raw = binary.AppendUvarint(raw, uint64(len(p.latest.names)))
@@ -417,8 +437,10 @@ func (p *PrometheusStore) readFullCheckpoint(ctx context.Context, base prompart.
 	if err != nil {
 		return promFullCheckpoint{}, err
 	}
-	// GCPSFUL1 predates catalog and loose-boundary bindings in the owner record.
-	full.Catalog, full.FirstLoose = base.Catalog, base.FirstLoose
+	// Older managed bases keep the catalog binding only in the owner record.
+	if !full.Compact && !base.Compact {
+		full.Catalog, full.FirstLoose = base.Catalog, base.FirstLoose
+	}
 	if full.IntakeCheckpointBase != base {
 		return promFullCheckpoint{}, fmt.Errorf("%w: full checkpoint differs from owner anchor", errPromCheckpoint)
 	}
@@ -427,7 +449,7 @@ func (p *PrometheusStore) readFullCheckpoint(ctx context.Context, base prompart.
 
 // Prepare the state in isolation from the live head. The older base and all
 // succeeding sealed links must join the owner-pinned checkpoint digest.
-func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, retirement *promRetirementDraft) ([]byte, v2part.Digest, error) {
+func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, retirement *promRetirementDraft, anchor prompart.IntakeCatalogAnchor) ([]byte, v2part.Digest, error) {
 	state := PrometheusStore{
 		id: p.id, checkpointPrefix: p.checkpointPrefix, checkpointRemote: frontier.Checkpoint,
 		retired:   promJournalRetirement{through: frontier.Checkpoint, digest: frontier.Digest},
@@ -439,6 +461,20 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 		full, err := p.readFullCheckpoint(ctx, frontier.Base)
 		if err != nil {
 			return nil, v2part.Digest{}, err
+		}
+		if anchor != (prompart.IntakeCatalogAnchor{}) && frontier.Checkpoint == full.Through {
+			// Several compact ranges can reach the same admission checkpoint.
+			// Rebind its existing snapshot without decoding or copying the head.
+			const bindingBytes = 2*sha256.Size + 8
+			raw := make([]byte, promFullCheckpointHeader, promFullCheckpointHeader+bindingBytes+len(full.state)+sha256.Size)
+			copy(raw, full.raw[:promFullCheckpointHeader])
+			raw = appendFullCheckpointCatalog(raw, anchor)
+			raw = append(raw, full.state...)
+			if err := fullCheckpointSize(ctx, raw); err != nil {
+				return nil, v2part.Digest{}, err
+			}
+			sum := sha256.Sum256(raw)
+			return append(raw, sum[:]...), full.manifest, nil
 		}
 		if err := state.applyFullCheckpoint(ctx, full); err != nil {
 			return nil, v2part.Digest{}, err
@@ -490,7 +526,7 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 		boundary.first+boundary.size-1 != last {
 		return nil, v2part.Digest{}, fmt.Errorf("%w: full checkpoint splits a journal group", errPromCheckpoint)
 	}
-	raw, err := state.encodeFullCheckpoint(ctx, p.checkpointScope, last, manifest)
+	raw, err := state.encodeFullCheckpoint(ctx, p.checkpointScope, last, manifest, anchor)
 	return raw, manifest, err
 }
 
@@ -527,7 +563,7 @@ func (p *PrometheusStore) publishFullCheckpoint(ctx context.Context, catalogThro
 	if p.reclaim != nil {
 		retirement = new(promRetirementDraft)
 	}
-	raw, manifest, err := p.prepareFullCheckpoint(ctx, frontier, retirement)
+	raw, manifest, err := p.prepareFullCheckpoint(ctx, frontier, retirement, prompart.IntakeCatalogAnchor{})
 	if err != nil {
 		return err
 	}

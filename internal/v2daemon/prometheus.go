@@ -371,16 +371,8 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 	}
-	if p.checkpointPrefix != "" {
-		if bootstrap || p.journalLease.CheckpointFrontier().Base.Through != 0 {
-			if err := p.restoreIntakeCheckpoint(ctx, cfg.JournalS3.RequireExisting); err != nil {
-				return nil, fmt.Errorf("restore Prometheus S3 intake checkpoint: %w", err)
-			}
-		} else if _, err := p.restoreJournalArchive(ctx, cfg.JournalS3.RequireExisting); err != nil {
-			return nil, err
-		}
-	}
-	recoveryErr := p.recover(ctx)
+	requireExisting := cfg.JournalS3 != nil && cfg.JournalS3.RequireExisting
+	recoveryErr := p.restoreOwner(ctx, bootstrap, requireExisting)
 	p.recoveryCheckpointCodec.Close()
 	p.recoveryCheckpointCodec = prompart.IntakeCheckpointCodec{}
 	p.remoteCheckpoints = nil
@@ -627,7 +619,7 @@ func (p *PrometheusStore) run() {
 	}
 	var journalTicks <-chan time.Time
 	if p.journalLease != nil {
-		renew := time.NewTicker(5 * time.Second)
+		renew := time.NewTicker(promJournalRenewInterval)
 		defer renew.Stop()
 		journalTicks = renew.C
 	}

@@ -440,7 +440,7 @@ func TestPrometheusS3ReclaimReplacedBaseShards(t *testing.T) {
 	cfg.BlockS3.Read.RequestTimeout = time.Second
 	p := openJournalTestStore(t, cfg)
 	frontier := p.journalLease.CheckpointFrontier()
-	raw, manifest, err := p.prepareFullCheckpoint(t.Context(), frontier, nil)
+	raw, manifest, err := p.prepareFullCheckpoint(t.Context(), frontier, nil, prompart.IntakeCatalogAnchor{})
 	require(t, err)
 	full, err := parsePromFullCheckpoint(raw, p.checkpointScope, p.id)
 	require(t, err)
@@ -454,7 +454,7 @@ func TestPrometheusS3ReclaimReplacedBaseShards(t *testing.T) {
 	}
 	require(t, state.applyFullCheckpoint(t.Context(), full))
 	state.latest.intern(strings.Repeat("q", 16<<20))
-	raw, err = state.encodeFullCheckpoint(t.Context(), p.checkpointScope, frontier.Checkpoint, manifest)
+	raw, err = state.encodeFullCheckpoint(t.Context(), p.checkpointScope, frontier.Checkpoint, manifest, prompart.IntakeCatalogAnchor{})
 	require(t, err)
 	oldBase := prompart.IntakeCheckpointBase{Through: frontier.Checkpoint, Link: frontier.Digest, Digest: sha256.Sum256(raw)}
 	require(t, p.blockPublication.publisher.PutIntakeCheckpointBase(t.Context(), p.checkpointPrefix, p.id, oldBase, manifest, raw))

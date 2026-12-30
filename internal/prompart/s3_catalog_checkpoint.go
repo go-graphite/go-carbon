@@ -1,0 +1,115 @@
+package prompart
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+
+	"github.com/go-graphite/go-carbon/internal/v2part"
+)
+
+func compactCatalogManifest(m floatSealManifest) ([]byte, error) {
+	m.VerifiedArchive = nil
+	raw, err := json.Marshal(m)
+	return append(raw, '\n'), err
+}
+
+// CompactCheckpointAnchor selects the append-only root for a full owner
+// checkpoint. CommitCatalogCheckpointBase verifies its closure and rechecks
+// the pointer before installing the owner record.
+func (p *S3BlockPublisher) CompactCheckpointAnchor(ctx context.Context, prefix string, owner v2part.PartID) (IntakeCatalogAnchor, error) {
+	c, err := p.catalogReadback().committedCatalogMode(ctx, prefix, p.prefix, true)
+	if err != nil {
+		return IntakeCatalogAnchor{}, err
+	}
+	return c.anchor(prefix, owner), nil
+}
+
+// RestoreCompactCheckpointArchives verifies the pinned catalog and its
+// append-only successor. It restores only this owner's archives. A successor
+// ahead of the pinned boundary supplies query data but does not retire loose
+// dependencies before the owner CAS.
+func (p *S3BlockPublisher) RestoreCompactCheckpointArchives(ctx context.Context, prefix string, owner v2part.PartID,
+	checkpoint uint64, anchor IntakeCatalogAnchor, dir func(uint64) string,
+) (uint64, map[string]int64, error) {
+	if !validBlockUploadsPrefix(prefix) {
+		return 0, nil, fmt.Errorf("%w: owner checkpoint requires its compact catalog", ErrS3CatalogCoverage)
+	}
+	s := p.catalogReadback()
+	c, err := s.committedCatalogMode(ctx, prefix, p.prefix, true)
+	if err != nil {
+		return 0, nil, err
+	}
+	current := c.anchor(prefix, owner)
+	if anchor != (IntakeCatalogAnchor{}) {
+		if err := s.verifyCatalogAnchor(ctx, prefix, c, owner, anchor); err != nil {
+			return 0, nil, err
+		}
+	}
+	if current.Through == 0 || current.Through > checkpoint {
+		return 0, nil, fmt.Errorf("%w: compact catalog frontier %d disagrees with checkpoint %d", ErrS3CatalogCoverage, current.Through, checkpoint)
+	}
+	name := hex.EncodeToString(owner[:])
+	i, _ := c.root.owner(name)
+	ends := make(map[string]int64)
+	for _, g := range c.root.Owners[i].Generations {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, err
+		}
+		if err := p.restoreCompactCheckpointArchive(ctx, prefix, name, owner, g, dir(g.Last)); err != nil {
+			return 0, nil, err
+		}
+		for _, t := range g.Tenants {
+			end := min(t.MaxMS, math.MaxInt64-1) + 1
+			if previous, ok := ends[t.Tenant]; !ok || end > previous {
+				ends[t.Tenant] = end
+			}
+		}
+	}
+	// Compact roots and their generations are immutable. An append by a
+	// different owner need not restart this owner's archive downloads.
+	return current.Through, ends, nil
+}
+
+func (p *S3BlockPublisher) restoreCompactCheckpointArchive(ctx context.Context, prefix, name string, owner v2part.PartID, g catalogGeneration, dir string) error {
+	pin, _ := catalogDigest(g.Manifest)
+	root, err := os.OpenRoot(dir)
+	if err == nil {
+		m, _, err := readFloatSealManifest(root, owner, g.First, g.Last, floatArchiveStream)
+		if err = errors.Join(err, root.Close()); err != nil {
+			return err
+		}
+		raw, err := compactCatalogManifest(m)
+		if err != nil {
+			return err
+		}
+		if sha256.Sum256(raw) != pin {
+			return fmt.Errorf("%w: local archive %d differs from compact catalog", ErrS3Corrupt, g.Last)
+		}
+		// The normal local archive opener verifies cached parts and expiry.
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	shard := catalogShard(prefix, name, g)
+	raw, err := p.source.readPinned(ctx, pin, s3ObjectKey(shard, "manifest", pin), pin, maxInventoryBytes)
+	if err != nil {
+		return err
+	}
+	m, err := parseFloatSealManifest(raw, owner, g.First, g.Last, floatArchiveStream)
+	if err != nil {
+		return err
+	}
+	canonical, err := compactCatalogManifest(m)
+	if err != nil || sha256.Sum256(canonical) != pin {
+		return fmt.Errorf("%w: invalid compact archive manifest %d", ErrS3Corrupt, g.Last)
+	}
+	return p.materializeIntakeSeal(ctx, dir, shard, pin, raw, m)
+}

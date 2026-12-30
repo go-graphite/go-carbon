@@ -126,7 +126,7 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 		if err != nil {
 			return fmt.Errorf("read full checkpoint through %d: %w", floor, err)
 		}
-		if frontier.Base.Catalog != (prompart.IntakeCatalogAnchor{}) {
+		if !frontier.Base.Compact && frontier.Base.Catalog != (prompart.IntakeCatalogAnchor{}) {
 			outbox := p.blockPublication
 			if outbox.catalog == nil {
 				return fmt.Errorf("%w: the owner checkpoint requires a managed catalog", prompart.ErrS3CatalogCoverage)
@@ -141,6 +141,27 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 			}
 		}
 		p.fullCheckpoint = &full
+	}
+	catalog := p.archive.compact
+	if frontier.Base.Compact && catalog == nil {
+		return fmt.Errorf("%w: owner checkpoint requires compact-catalog-prefix", prompart.ErrS3CatalogCoverage)
+	}
+	if frontier.Base.Compact || catalog != nil && catalog.through.Load() != 0 {
+		var anchor prompart.IntakeCatalogAnchor
+		if frontier.Base.Compact {
+			anchor = frontier.Base.Catalog
+			p.archive.compactBaseThrough = anchor.Through
+		}
+		through, ends, err := p.blockPublication.publisher.RestoreCompactCheckpointArchives(ctx, catalog.prefix, p.id,
+			frontier.Checkpoint, anchor, func(last uint64) string {
+				return filepath.Join(p.archive.dir, promSequence("archive", last))
+			})
+		if err != nil {
+			return err
+		}
+		p.archive.compactRestoredThrough = through
+		catalog.through.Store(through)
+		p.reader.RestoreFloatSealEnds(ends)
 	}
 	if p.writerCache != nil {
 		p.remoteCheckpoints = make(map[uint64]promRemoteCheckpoint)
@@ -220,7 +241,7 @@ func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, req
 		return err
 	}
 	var archivedThrough uint64
-	if floor != 0 {
+	if floor != 0 || p.archive.compactRestoredThrough != 0 {
 		archives, err := promCommittedFiles(p.archive.dir, "archive", true)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -232,6 +253,8 @@ func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, req
 	var through uint64
 	if frontier.Base.FirstLoose != 0 {
 		through = frontier.Base.FirstLoose - 1
+	}
+	if frontier.Base.FirstLoose != 0 && !frontier.Base.Compact {
 		p.retainedSealStarts, err = outbox.publisher.RestoreRetiredCatalogSeals(ctx, outbox.catalog.prefix, p.id,
 			frontier.Base, p.fullCheckpoint.manifest, archivedThrough, func(last uint64) string {
 				return filepath.Join(p.parts, promSequence("seal", last))
@@ -255,6 +278,13 @@ func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, req
 		}
 		dir := filepath.Join(p.parts, promSequence("seal", last))
 		if last <= archivedThrough {
+			if last <= p.archive.compactRestoredThrough {
+				// A catalog commit can precede its owner CAS. Keep the
+				// canonical manifest as a proof until the owner pins it.
+				if err := outbox.publisher.RestoreIntakeSealReference(ctx, dir, p.id, through+1, last); err != nil {
+					return fmt.Errorf("restore compact input seal %d: %w", last, err)
+				}
+			}
 			// Recovery verifies and installs the local archive separately.
 			// Its retired input keeps the manifest and remote publication pin.
 			seal, err := prompart.OpenRetiredFloatSeal(dir, p.id, through+1, last)

@@ -655,6 +655,14 @@ func (r *Reader) InstallFloatSeal(seal FloatSeal, preserve int) {
 	r.blocks = append(r.blocks, kept...)
 }
 
+// RestoreFloatSealEnds seeds the writable label boundary when compact
+// archives replace the original seal manifests.
+func (r *Reader) RestoreFloatSealEnds(ends map[string]int64) {
+	r.lockInventory()
+	defer r.unlockInventory()
+	r.floatSealEnds = ends
+}
+
 func (r *Reader) noteFloatSealEnd(tenant string, end int64) {
 	if previous, ok := r.floatSealEnds[tenant]; !ok || previous < end {
 		r.floatSealEnds[tenant] = end

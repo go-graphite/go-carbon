@@ -78,9 +78,9 @@ func (p *PrometheusStore) verifyArchivedPublications(ctx context.Context) error 
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	outbox := p.blockPublication
-	var after uint64
+	after := p.archive.compactRestoredThrough
 	if p.fullCheckpoint != nil && p.fullCheckpoint.FirstLoose != 0 {
-		after = p.fullCheckpoint.FirstLoose - 1
+		after = max(after, p.fullCheckpoint.FirstLoose-1)
 	}
 	if p.archive.through <= after {
 		return nil
