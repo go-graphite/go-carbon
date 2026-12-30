@@ -41,6 +41,7 @@ type PrometheusConfig struct {
 	rulerNow         func() time.Time
 	BlockS3          *prompart.S3BlockUploadConfig
 	RetireJournal    bool
+	RemoteRetention  prompart.S3RetentionMode
 	Cutover          map[string]int64 // Lower inclusive write bound for mounted tenants.
 	Limits           *prom.WriteLimitPolicy
 	ActivityTimeout  time.Duration
@@ -177,6 +178,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		return nil, errors.New("incremental Prometheus checkpoint writes require an S3 intake checkpoint prefix")
 	}
 	if err := prompart.ValidateIntakeCheckpoint(cfg.IntakeCheckpointPrefix, cfg.JournalS3, cfg.BlockS3); err != nil {
+		return nil, err
+	}
+	if err := cfg.RemoteRetention.Validate(cfg.IntakeCheckpointPrefix); err != nil {
 		return nil, err
 	}
 	if err := cfg.Reader.Validate(); err != nil {
@@ -358,6 +362,9 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		p.rates[tenant] = promTenantIngestionRates{}
 	}
 	p.startBlockPublication()
+	if cfg.RemoteRetention == prompart.S3RetentionObserve {
+		p.startRemoteRetention()
+	}
 	go p.run()
 	return p, nil
 }

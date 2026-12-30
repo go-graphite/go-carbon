@@ -1584,3 +1584,8 @@ encoding-duration = "seconds"
 # Version 2 preserves the existing base and writes compact, authenticated
 # changes at subsequent seals. Returning to 1 stops incremental writes.
 # Keep the upgraded readers while the checkpoint chain contains increments.
+#
+# [v2.prometheus.remote-retention]
+# mode = "off"  # Use "observe" for read-only retirement plans and metrics.
+# Observe requires portable intake checkpoints. Legacy checkpoint and seal
+# readers still need their existing roots, so they have no retirement candidates.

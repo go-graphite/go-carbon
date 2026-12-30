@@ -22,16 +22,28 @@ import (
 
 type promWriteConfig struct {
 	promreceiver.Options
-	BlockUpload                  *promBlockUploadConfig `toml:"block-upload,omitempty"`
-	Limits                       prom.WriteLimits       `toml:"limits,omitempty"`
-	OverridesFile                string                 `toml:"overrides-file,omitempty"`
-	ActivityTimeout              *Duration              `toml:"active-series-idle-timeout,omitempty"`
-	OutOfOrderWindow             *Duration              `toml:"out-of-order-time-window,omitempty"`
-	IntakeCheckpointPrefix       string                 `toml:"intake-checkpoint-prefix,omitempty"`
-	IntakeCheckpointWriteVersion *int                   `toml:"intake-checkpoint-write-version,omitempty"`
-	RetireJournal                bool                   `toml:"checkpoint-retire-journal,omitempty"`
-	ArchiveInterval              *Duration              `toml:"archive-interval,omitempty"`
-	ArchiveMinAge                *Duration              `toml:"archive-min-age,omitempty"`
+	RemoteRetention              *promRemoteRetentionConfig `toml:"remote-retention,omitempty"`
+	BlockUpload                  *promBlockUploadConfig     `toml:"block-upload,omitempty"`
+	Limits                       prom.WriteLimits           `toml:"limits,omitempty"`
+	OverridesFile                string                     `toml:"overrides-file,omitempty"`
+	ActivityTimeout              *Duration                  `toml:"active-series-idle-timeout,omitempty"`
+	OutOfOrderWindow             *Duration                  `toml:"out-of-order-time-window,omitempty"`
+	IntakeCheckpointPrefix       string                     `toml:"intake-checkpoint-prefix,omitempty"`
+	IntakeCheckpointWriteVersion *int                       `toml:"intake-checkpoint-write-version,omitempty"`
+	RetireJournal                bool                       `toml:"checkpoint-retire-journal,omitempty"`
+	ArchiveInterval              *Duration                  `toml:"archive-interval,omitempty"`
+	ArchiveMinAge                *Duration                  `toml:"archive-min-age,omitempty"`
+}
+
+type promRemoteRetentionConfig struct {
+	Mode prompart.S3RetentionMode `toml:"mode,omitempty"`
+}
+
+func (c *promRemoteRetentionConfig) mode() prompart.S3RetentionMode {
+	if c == nil {
+		return prompart.S3RetentionOff
+	}
+	return c.Mode
 }
 
 // PrometheusWritable reports whether this daemon owns the remote-write intake and store.
@@ -90,6 +102,9 @@ func validateV2PromWritable(cfg *Config) error {
 		if *version == 2 && p.IntakeCheckpointPrefix == "" {
 			return errors.New("v2.prometheus.intake-checkpoint-write-version = 2 requires intake-checkpoint-prefix")
 		}
+	}
+	if err := p.RemoteRetention.mode().Validate(p.IntakeCheckpointPrefix); err != nil {
+		return err
 	}
 	if p.IntakeCheckpointPrefix != "" {
 		var upload *prompart.S3BlockUploadConfig
@@ -163,6 +178,7 @@ func (app *App) startV2PromWritable() error {
 	}
 	cfg.MaxExemplars = options.MaxExemplars
 	cfg.RetireJournal = options.RetireJournal
+	cfg.RemoteRetention = options.RemoteRetention.mode()
 	cfg.RulerGenerations = options.RulerGenerations != nil
 	cfg.IntakeCheckpointPrefix = options.IntakeCheckpointPrefix
 	cfg.IntakeCheckpointIncrementalWrites = options.IntakeCheckpointWriteVersion != nil && *options.IntakeCheckpointWriteVersion == 2
@@ -190,6 +206,13 @@ func (app *App) startV2PromWritable() error {
 		app.promWriteMetrics, err = prommetrics.NewOwner(app.PromRegisterer)
 		if err != nil {
 			return fmt.Errorf("register Prometheus owner metrics: %w", err)
+		}
+		if cfg.RemoteRetention == prompart.S3RetentionObserve {
+			if err := app.promWriteMetrics.EnableRetention(app.PromRegisterer); err != nil {
+				app.promWriteMetrics.Unregister(app.PromRegisterer)
+				app.promWriteMetrics = nil
+				return fmt.Errorf("register Prometheus remote retention metrics: %w", err)
+			}
 		}
 		cfg.Metrics = app.promWriteMetrics
 	}

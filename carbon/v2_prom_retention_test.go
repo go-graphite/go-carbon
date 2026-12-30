@@ -1,0 +1,86 @@
+package carbon
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/go-graphite/go-carbon/internal/prompart"
+)
+
+func TestValidatePromRemoteRetentionOptIn(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "carbon.conf")
+	common := fmt.Sprintf(`
+[whisper]
+enabled = false
+[tcp]
+enabled = false
+[udp]
+enabled = false
+[pickle]
+enabled = false
+[grpc]
+enabled = false
+[carbonlink]
+enabled = false
+[carbonserver]
+enabled = true
+[v2]
+enabled = true
+mode = "v2-only"
+path = %q
+prom-block-upload = true
+[v2.prometheus]
+listen = "127.0.0.1:0"
+`, filepath.Join(root, "owner"))
+	const stores = `
+[v2.prom-journal-s3]
+bucket = "test"
+region = "us-east-1"
+endpoint = "http://127.0.0.1:1"
+prefix = "test-stream"
+path-style = true
+[v2.prom-parts-s3]
+bucket = "test"
+region = "us-east-1"
+endpoint = "http://127.0.0.1:1"
+block-uploads-prefix = "test-blocks"
+path-style = true
+`
+	const checkpoint = "intake-checkpoint-prefix = 'test-checkpoints'\n"
+	const section = "\n[v2.prometheus.remote-retention]\nmode = "
+	for _, tc := range []struct {
+		name, body, wantError string
+		mode                  prompart.S3RetentionMode
+	}{
+		{"default", common + stores, "", prompart.S3RetentionOff},
+		{"off", common + stores + section + "'off'\n", "", prompart.S3RetentionOff},
+		{"observe", common + checkpoint + stores + section + "'observe'\n", "", prompart.S3RetentionObserve},
+		{"journal only", common + stores + section + "'observe'\n", "requires intake-checkpoint-prefix", ""},
+		{"reclaim", common + checkpoint + stores + section + "'reclaim'\n", "want off or observe", ""},
+		{"mismatched buckets", common + checkpoint + strings.Replace(stores, `bucket = "test"`, `bucket = "other"`, 1) +
+			section + "'observe'\n", "must share an S3 destination", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := ReadConfig(path)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("config error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode := cfg.V2.Prometheus.RemoteRetention.mode(); mode != tc.mode {
+				t.Fatalf("retention mode = %q, want %q", mode, tc.mode)
+			}
+		})
+	}
+}

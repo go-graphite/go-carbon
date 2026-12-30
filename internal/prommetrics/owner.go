@@ -33,6 +33,7 @@ const (
 
 // Owner holds the collectors shared by one owner's receiver and store.
 type Owner struct {
+	Retention       *Retention
 	requestDuration *prometheus.HistogramVec
 	rejected        *prometheus.CounterVec
 	partial         prometheus.Counter

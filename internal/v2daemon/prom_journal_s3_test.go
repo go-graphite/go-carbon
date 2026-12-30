@@ -40,6 +40,8 @@ type journalObjectTestServer struct {
 	put           func(http.ResponseWriter, *http.Request, func())
 	checkpointPut func(http.ResponseWriter, *http.Request, []byte, func())
 	gets          []string
+	deleteErrors  map[string]string
+	deleteCalls   int
 }
 
 // Snapshot only the object map. Fault cases clone any body they mutate.
@@ -66,6 +68,10 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	key := strings.TrimPrefix(r.URL.Path, bucket)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if r.Method == http.MethodPost && (r.URL.Path == bucket || r.URL.Path+"/" == bucket) && r.URL.Query().Has("delete") {
+		s.deleteObjects(w, r)
+		return
+	}
 	if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
 		prefix, after := r.URL.Query().Get("prefix"), r.URL.Query().Get("start-after")
 		fmt.Fprint(w, "<ListBucketResult>")
