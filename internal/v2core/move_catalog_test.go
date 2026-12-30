@@ -164,6 +164,43 @@ func TestMoveCachedCopiedOnlyBecomesLive(t *testing.T) {
 	}
 }
 
+func TestMoveRangeCacheReusesMixedOrigins(t *testing.T) {
+	dir := t.TempDir()
+	db, err := pebble.Open(dir, &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	donor := movePart(t, 1, 99, 100, moveSample(1000, 1), moveSample(1001, 1))
+	if _, err := InstallCopiedPart(ctx, db, dir, donor.path, donor.descriptor); err != nil {
+		t.Fatal(err)
+	}
+	ingestLiveMovePart(t, db, movePart(t, 2, 7, 1, moveSample(1000, 2)))
+	before := moveIndex(t, db, nil)
+	if got := moveRaw(t, before); len(got) != 2 || got[1000] != math.Float64bits(2) || got[1001] != math.Float64bits(1) {
+		t.Fatalf("mixed-origin cache fixture: %x", got)
+	}
+	ingestLiveMovePart(t, db, movePart(t, 2, 7, 2, moveSample(1002, 3)))
+	index := moveIndex(t, db, before)
+	want := []partOrigin{
+		{Class: LivePart},
+		{Class: CopiedPart, Incarnation: donor.descriptor.Source.Incarnation, Stream: donor.descriptor.Source.Stream},
+		{Class: LivePart},
+	}
+	i := 0
+	err = index.scanArchiveParts(ctx, "move.metric", 0, 0, 100, func(r sealrollup.Record, origin partOrigin) error {
+		if i >= len(want) || r.Sample.Time != int64(1000+i) || origin != want[i] {
+			t.Fatalf("winner %d: record %+v, origin %+v", i, r, origin)
+		}
+		i++
+		return nil
+	})
+	if err != nil || i != len(want) {
+		t.Fatalf("read %d winners: %v", i, err)
+	}
+}
+
 func TestMoveCatalogCopiedPrecedenceAndRepair(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

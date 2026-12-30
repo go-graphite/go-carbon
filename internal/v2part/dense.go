@@ -435,6 +435,10 @@ func DecodeSlotsInto(dst []sealrollup.Record, archive uint32, firstSlot int64, d
 	if err != nil {
 		return rs, err
 	}
+	// A valid singleton or run without kinds already has one Raw record per slot.
+	if !bytes.HasPrefix(data, denseMagic) || data[4]&denseExtended == 0 || data[5]&extKinds == 0 {
+		return rs, nil
+	}
 	return SlotWinners(rs[:0], rs), nil
 }
 

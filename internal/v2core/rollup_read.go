@@ -67,9 +67,8 @@ type archiveRange struct {
 	first, last int64
 }
 type archiveResult struct {
-	records            []sealrollup.Record
-	origins            map[int64]partOrigin // Slots whose origin differs from origin.
-	origin             partOrigin
+	records            []slotCandidate
+	origins            []partOrigin // Index zero is the origin of the metric metadata.
 	parts              map[string]struct{}
 	bytes              int64
 	frontier, revision uint64
@@ -447,7 +446,7 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 	for _, candidate := range candidates[:count] {
 		// Cache aging uses an order only inside the same original stream.
 		// Changing the winning class/source invalidates that age comparison.
-		if candidate.origin != s.metricOrigin(m) {
+		if candidate.origins[0] != s.metricOrigin(m) {
 			continue
 		}
 		if candidate.frontier > m.latest.meta.Frontier.Order || len(candidate.parts) > len(parts) {
@@ -468,8 +467,8 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 		}
 	}
 	if cached != nil && len(cached.parts) == len(parts) {
-		for _, record := range cached.records {
-			origin := cached.originAt(record.Slot)
+		for _, item := range cached.records {
+			origin, record := cached.origins[item.origin], item.record(archive)
 			if s.recordVisible(m, origin, record.Sample.Sequence, record.Order) {
 				if err := yield(record, origin); err != nil {
 					return err
@@ -494,10 +493,24 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 			}()
 		}
 	}
+	// Keep the growing candidate slice pointer-free. A part contributes one
+	// origin for all of its records, and the result normally has that origin.
+	origins := []partOrigin{s.metricOrigin(m)}
+	originIndex := 0
+	collect := func(record sealrollup.Record, origin partOrigin) {
+		if origins[originIndex] != origin {
+			originIndex = slices.Index(origins, origin)
+			if originIndex < 0 {
+				originIndex = len(origins)
+				origins = append(origins, origin)
+			}
+		}
+		found = append(found, makeSlotCandidate(record, originIndex))
+	}
 	if cached != nil {
-		for _, record := range cached.records {
-			if origin := cached.originAt(record.Slot); s.recordVisible(m, origin, record.Sample.Sequence, record.Order) {
-				found = append(found, slotCandidate{record, origin})
+		for _, item := range cached.records {
+			if origin, record := cached.origins[item.origin], item.record(archive); s.recordVisible(m, origin, record.Sample.Sequence, record.Order) {
+				collect(record, origin)
 			}
 		}
 	}
@@ -506,7 +519,7 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 		skip = func(part *readPartMetric) bool { _, ok := cached.parts[part.part.id]; return ok }
 	}
 	if err := s.eachPartRecord(ctx, name, m, partList, archive, first, last, false, skip, func(record sealrollup.Record, origin partOrigin) error {
-		found = append(found, slotCandidate{record, origin})
+		collect(record, origin)
 		return nil
 	}); err != nil {
 		return err
@@ -514,42 +527,46 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 	if !slices.IsSortedFunc(found, compareCandidateSlot) {
 		slices.SortStableFunc(found, compareCandidateSlot)
 	}
-	result := &archiveResult{origin: s.metricOrigin(m), frontier: m.latest.meta.Frontier.Order, revision: m.latest.meta.Revision, parts: parts, records: make([]sealrollup.Record, 0, len(found))}
+	winners := found[:0]
 	for i := 0; i < len(found); {
 		winner := found[i]
-		for i++; i < len(found) && found[i].record.Slot == winner.record.Slot; i++ {
+		for i++; i < len(found) && found[i].slot() == winner.slot(); i++ {
 			c := found[i]
-			newer, err := newerOrigin(c.origin, c.record, winner.origin, winner.record)
+			current, best := c.record(archive), winner.record(archive)
+			newer, err := newerOrigin(origins[c.origin], current, origins[winner.origin], best)
 			if err != nil {
 				return err
 			}
 			if newer {
 				winner = c
-			} else if c.origin == winner.origin && c.record.Sample.Sequence == winner.record.Sample.Sequence && c.record.Sample.Time == winner.record.Sample.Time && c.record.Order == winner.record.Order && c.record.Delta != winner.record.Delta {
+			} else if c.origin == winner.origin && current.Sample.Sequence == best.Sample.Sequence && current.Sample.Time == best.Sample.Time && current.Order == best.Order && current.Delta != best.Delta {
 				return errors.New("conflicting rollup replacement order")
 			}
 		}
-		result.records = append(result.records, winner.record)
-		if winner.origin != result.origin {
-			if result.origins == nil {
-				result.origins = map[int64]partOrigin{}
-			}
-			result.origins[winner.record.Slot] = winner.origin
-		}
+		winners = append(winners, winner)
 	}
-	result.bytes = int64(256+len(name)) + int64(len(result.records))*int64(unsafe.Sizeof(sealrollup.Record{}))
-	for _, origin := range result.origins {
-		result.bytes += int64(unsafe.Sizeof(partOrigin{})) + 48 + int64(len(origin.Stream))
+	frontier, revision := m.latest.meta.Frontier.Order, m.latest.meta.Revision
+	bytes := int64(256+len(name)) + int64(cap(origins))*int64(unsafe.Sizeof(partOrigin{}))
+	for _, origin := range origins {
+		bytes += int64(len(origin.Stream))
 	}
 	for id := range parts {
-		result.bytes += int64(64 + len(id))
+		bytes += int64(64 + len(id))
 	}
+	recordBytes := int64(unsafe.Sizeof(slotCandidate{}))
+	// Keep the scan allocation when the cache can retain it. A heavily
+	// superseded or nearly full archive may fit only after trimming slack.
+	if bytes+int64(cap(winners))*recordBytes > s.cache.limit &&
+		bytes+int64(len(winners))*recordBytes <= s.cache.limit {
+		winners = append(make([]slotCandidate, 0, len(winners)), winners...)
+	}
+	result := &archiveResult{origins: origins, frontier: frontier, revision: revision, parts: parts, records: winners, bytes: bytes + int64(cap(winners))*recordBytes}
 	s.cache.mu.Lock()
 	if result.bytes <= s.cache.limit {
 		entries := s.cache.entries[cacheKey]
 		duplicate := false
 		for _, old := range entries {
-			if old.origin == result.origin && old.frontier == result.frontier && old.revision == result.revision && len(old.parts) == len(parts) {
+			if old.origins[0] == result.origins[0] && old.frontier == result.frontier && old.revision == result.revision && len(old.parts) == len(parts) {
 				duplicate = true
 				for id := range old.parts {
 					if _, ok := parts[id]; !ok {
@@ -602,8 +619,8 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 		}
 	}
 	s.cache.mu.Unlock()
-	for _, record := range result.records {
-		if err := yield(record, result.originAt(record.Slot)); err != nil {
+	for _, item := range result.records {
+		if err := yield(item.record(archive), result.origins[item.origin]); err != nil {
 			return err
 		}
 	}
@@ -1189,21 +1206,35 @@ func (s *RollupSnapshot) recordVisible(m *snapshotMetric, origin partOrigin, seq
 	return !meta.Expired && !meta.metricMetadata.beforeReset(seq, order)
 }
 
-// slotCandidate is one visible stored record with the origin it came from.
+// The scan and its cache store only raw winners. The range identifies the
+// archive, the decoder validates 32-bit timestamps, and a slot fits in 31 bits.
+const slotCorrection = uint32(1 << 31)
+
 type slotCandidate struct {
-	record sealrollup.Record
-	origin partOrigin
+	bits, order, sequence uint64
+	origin                int
+	time, slotFlags       uint32
 }
 
-func compareCandidateSlot(a, b slotCandidate) int { return cmp.Compare(a.record.Slot, b.record.Slot) }
-
-func (a *archiveResult) originAt(slot int64) partOrigin {
-	if a.origins != nil {
-		if origin, ok := a.origins[slot]; ok {
-			return origin
-		}
+func makeSlotCandidate(r sealrollup.Record, origin int) slotCandidate {
+	slot := uint32(r.Slot)
+	if r.Correction {
+		slot |= slotCorrection
 	}
-	return a.origin
+	return slotCandidate{bits: r.Sample.Bits, order: r.Order, sequence: r.Sample.Sequence, time: uint32(r.Sample.Time), slotFlags: slot, origin: origin}
+}
+
+func (c slotCandidate) slot() int64 {
+	return int64(c.slotFlags &^ slotCorrection)
+}
+
+func (c slotCandidate) record(archive int) sealrollup.Record {
+	return sealrollup.Record{Delta: sealrollup.Delta{Archive: archive, Slot: c.slot(), Order: c.order,
+		Sample: sealrollup.Sample{Time: int64(c.time), Bits: c.bits, Sequence: c.sequence}}, Correction: c.slotFlags&slotCorrection != 0}
+}
+
+func compareCandidateSlot(a, b slotCandidate) int {
+	return cmp.Compare(a.slot(), b.slot())
 }
 
 func (s *RollupSnapshot) metricOrigin(m *snapshotMetric) partOrigin {
