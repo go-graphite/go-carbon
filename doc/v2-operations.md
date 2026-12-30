@@ -255,6 +255,10 @@ seals first and can write the new seal directly to disk. A young seal keeps its
 L0 runs until all its output SSTs and their frontier commit together. With L0
 on tmpfs, the interval vulnerable to host restart includes those young seals.
 
+Size the quota at about 100 B per active name. At 10M names with
+production-shaped traffic, 1 GiB cut daemon CPU per point by 21% and device
+writes by 68%; 512 MiB gave about half of that and 256 MiB gave none.
+
 A graceful v2 stop (SIGTERM or the bundled systemd unit's SIGUSR2) drains
 accepted TCP points and seals the remaining rows before exit. Wait for a
 successful exit before a planned reboot. If the process is killed, restart
