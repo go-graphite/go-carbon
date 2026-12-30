@@ -126,7 +126,10 @@ func TestCatalogLayoutScale(t *testing.T) {
 			b, a, out := before.(*Snapshot), after.(*Snapshot), 0
 			for _, l := range a.levels {
 				if !slices.Contains(b.levels, l) {
-					out += len(l.data) + 8*len(l.blocks)
+					out += 24 * cap(l.blocks)
+					for _, block := range l.blocks {
+						out += len(block)
+					}
 				}
 			}
 			return out

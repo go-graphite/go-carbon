@@ -13,6 +13,8 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"github.com/klauspost/compress/s2"
 )
 
 // Source returns a detached, immutable host-wide union of live catalog names.
@@ -69,17 +71,14 @@ func (s *Snapshot) EqualNames(names []string) bool {
 	return true
 }
 
-// blockNames is the number of names per front-coded block.
-const blockNames = 32
+// blockNames is the maximum number of names in one compressed block.
+const blockNames = 512
 
-// run is an immutable sorted run of unique names, front-coded like LevelDB
-// data blocks or VictoriaMetrics mergeset items: each entry stores the length
-// of the prefix it shares with the previous name, then the rest. The first
-// name of every block is stored whole, so a seek binary-searches block starts
-// and decodes at most one block of blockNames names.
+// A run stores immutable blocks. The first name is available directly to
+// binary search. The remaining names are front-coded and compressed in one
+// block so an iterator only decodes the blocks it visits.
 type run struct {
-	data   []byte // entries: uvarint shared, uvarint suffix length, suffix
-	blocks []int  // offset of each block's first (whole) name in data
+	blocks [][]byte
 	n      int
 }
 
@@ -94,22 +93,39 @@ func (l *level) live() int { return l.n - len(l.dead) }
 
 // levelWriter appends names in strictly increasing order.
 type levelWriter struct {
-	r    run
-	prev []byte
+	r        run
+	prev     []byte
+	block    []byte
+	firstEnd int
+	encoded  []byte
 }
 
 func (w *levelWriter) add(name []byte) {
-	shared := 0
 	if w.r.n%blockNames == 0 {
-		w.r.blocks = append(w.r.blocks, len(w.r.data))
+		w.flush()
+		w.block = binary.AppendUvarint(w.block[:0], uint64(len(name)))
+		w.block = append(w.block, name...)
+		w.firstEnd = len(w.block)
 	} else {
-		shared = sharedPrefix(w.prev, name)
+		shared := sharedPrefix(w.prev, name)
+		w.block = binary.AppendUvarint(w.block, uint64(shared))
+		w.block = binary.AppendUvarint(w.block, uint64(len(name)-shared))
+		w.block = append(w.block, name[shared:]...)
 	}
-	w.r.data = binary.AppendUvarint(w.r.data, uint64(shared))
-	w.r.data = binary.AppendUvarint(w.r.data, uint64(len(name)-shared))
-	w.r.data = append(w.r.data, name[shared:]...)
 	w.prev = append(w.prev[:0], name...)
 	w.r.n++
+}
+
+func (w *levelWriter) flush() {
+	if len(w.block) == 0 {
+		return
+	}
+	w.encoded = s2.Encode(w.encoded[:0], w.block[w.firstEnd:])
+	data := make([]byte, w.firstEnd+len(w.encoded))
+	copy(data, w.block[:w.firstEnd])
+	copy(data[w.firstEnd:], w.encoded)
+	w.r.blocks = append(w.r.blocks, data)
+	w.block = w.block[:0]
 }
 
 // sharedPrefix compares eight bytes at a time: names share long prefixes.
@@ -128,19 +144,18 @@ func sharedPrefix(a, b []byte) int {
 }
 
 func (w *levelWriter) finish() *run {
-	w.r.data = slices.Clip(w.r.data)
-	w.r.blocks = slices.Clip(w.r.blocks)
-	return &w.r
+	w.flush()
+	r := w.r
+	return &r
 }
 
-// newRun front-codes sorted names. Every block restarts its prefix, so the
-// startup publication encodes block-aligned spans in parallel and joins them.
+// newRun encodes sorted names in parallel spans aligned to block boundaries.
 func newRun(names []string) *run {
 	spans := parallelSpans(len(names), blockNames)
 	runs := make([]*run, len(spans))
 	eachSpan(spans, func(i int, lo, hi int) {
 		var w levelWriter
-		w.r.data = make([]byte, 0, (hi-lo)*16)
+		w.r.blocks = make([][]byte, 0, (hi-lo+blockNames-1)/blockNames)
 		for _, name := range names[lo:hi] {
 			w.add([]byte(name))
 		}
@@ -149,17 +164,9 @@ func newRun(names []string) *run {
 	if len(runs) == 1 {
 		return runs[0]
 	}
-	out := &run{n: len(names)}
-	size, blocks := 0, 0
+	out := &run{n: len(names), blocks: make([][]byte, 0, (len(names)+blockNames-1)/blockNames)}
 	for _, r := range runs {
-		size, blocks = size+len(r.data), blocks+len(r.blocks)
-	}
-	out.data, out.blocks = make([]byte, 0, size), make([]int, 0, blocks)
-	for _, r := range runs {
-		for _, b := range r.blocks {
-			out.blocks = append(out.blocks, len(out.data)+b)
-		}
-		out.data = append(out.data, r.data...)
+		out.blocks = append(out.blocks, r.blocks...)
 	}
 	return out
 }
@@ -199,22 +206,39 @@ func newLevel(names []string) *level { return &level{run: newRun(names)} }
 // levelIter decodes one level forward, skipping removed names; key is valid
 // after a true step.
 type levelIter struct {
-	l     *level
-	off   int // offset of entry i
-	i     int // entries consumed
-	d     int // first dead position >= i
-	key   []byte
-	valid bool
+	l       *level
+	i       int // entries consumed
+	d       int // first dead position >= i
+	off     int // offset in decoded
+	payload []byte
+	decoded []byte
+	key     []byte
+	valid   bool
 }
 
 func (it *levelIter) next() bool {
 	for it.i < it.l.n {
-		shared, k := binary.Uvarint(it.l.data[it.off:])
-		it.off += k
-		size, k := binary.Uvarint(it.l.data[it.off:])
-		it.off += k
-		it.key = append(it.key[:shared], it.l.data[it.off:it.off+int(size)]...)
-		it.off += int(size)
+		switch it.i % blockNames {
+		case 0:
+			first, payload := splitBlock(it.l.blocks[it.i/blockNames])
+			it.key = append(it.key[:0], first...)
+			it.payload = payload
+		case 1:
+			var err error
+			it.decoded, err = s2.Decode(it.decoded[:0], it.payload)
+			if err != nil {
+				panic(err) // blocks are encoded in memory by levelWriter
+			}
+			it.off = 0
+			fallthrough
+		default:
+			shared, k := binary.Uvarint(it.decoded[it.off:])
+			it.off += k
+			size, k := binary.Uvarint(it.decoded[it.off:])
+			it.off += k
+			it.key = append(it.key[:shared], it.decoded[it.off:it.off+int(size)]...)
+			it.off += int(size)
+		}
 		p := uint32(it.i)
 		it.i++
 		for it.d < len(it.l.dead) && it.l.dead[it.d] < p {
@@ -230,17 +254,22 @@ func (it *levelIter) next() bool {
 	return false
 }
 
-// first returns block b's first name without copying it.
+func splitBlock(block []byte) (first, payload []byte) {
+	size, n := binary.Uvarint(block)
+	end := n + int(size)
+	return block[n:end], block[end:]
+}
+
+// first returns block b's first name without decoding its payload.
 func (r *run) first(b int) []byte {
-	off := r.blocks[b] + 1 // shared length is always 0
-	size, k := binary.Uvarint(r.data[off:])
-	return r.data[off+k : off+k+int(size)]
+	first, _ := splitBlock(r.blocks[b])
+	return first
 }
 
 // at appends name i to dst[:0]. Blocks hold a fixed number of names, so a
 // position decodes at most one block (no scan), like a mergeset item lookup.
 func (r *run) at(i int, dst []byte) []byte {
-	it := levelIter{l: &level{run: r}, off: r.blocks[i/blockNames], i: i / blockNames * blockNames, key: dst[:0]}
+	it := levelIter{l: &level{run: r}, i: i / blockNames * blockNames, key: dst[:0]}
 	for it.i <= i {
 		it.next()
 	}
@@ -265,7 +294,7 @@ func (it *levelIter) skipTo(key string) bool {
 	hi = min(hi, len(it.l.blocks))
 	b := lo + sort.Search(hi-lo, func(j int) bool { return string(it.l.first(lo+j)) > key }) - 1
 	if b >= start && b*blockNames > it.i {
-		it.off, it.i = it.l.blocks[b], b*blockNames
+		it.i = b * blockNames
 		p := uint32(it.i)
 		it.d = sort.Search(len(it.l.dead), func(j int) bool { return it.l.dead[j] >= p })
 	}
@@ -554,7 +583,6 @@ func compact(ctx context.Context, levels []*level, floor int) ([]*level, error) 
 			continue
 		}
 		var w levelWriter
-		w.r.data = make([]byte, 0, len(levels[i-1].data)+len(levels[i].data))
 		if err := mergeInto(ctx, &w, levels[i-1], levels[i]); err != nil {
 			return nil, err
 		}
@@ -611,7 +639,6 @@ func (c *Catalog) startBaseMerge(levels []*level) {
 			b = j.inputs[1]
 		}
 		var w levelWriter
-		w.r.data = make([]byte, 0, len(j.inputs[0].data))
 		if mergeInto(ctx, &w, j.inputs[0], b) == nil {
 			j.out = w.finish()
 		}
