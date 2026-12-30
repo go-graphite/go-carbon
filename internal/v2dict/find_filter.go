@@ -62,6 +62,9 @@ func (d *Dict) PrepareScopePrefixFilter(procs int) *ScopePrefixFilter {
 		})
 	}
 	wg.Wait()
+	// The completed filter owns its bits. Release the mapping pages read
+	// by its full scan so early queries fault only the blocks they need.
+	_ = releaseLevelPages(l.m)
 	return f
 }
 

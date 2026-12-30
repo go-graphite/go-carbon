@@ -8,8 +8,8 @@ import (
 	"testing"
 )
 
-// TestPublishSortedMatchesPublish checks newRun's bytes, block offsets and
-// positions, including a partial final block and an empty catalog.
+// TestPublishSortedMatchesPublish compares block bytes and name positions,
+// including a partial final block and an empty catalog.
 func TestPublishSortedMatchesPublish(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	var names []string
@@ -27,7 +27,7 @@ func TestPublishSortedMatchesPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, want := c.Snapshot().levels[0].run, newRun(names)
-	if !bytes.Equal(got.data, want.data) || !slices.Equal(got.blocks, want.blocks) || got.n != want.n || !c.Snapshot().EqualNames(names) {
+	if !slices.EqualFunc(got.blocks, want.blocks, bytes.Equal) || got.n != want.n || !c.Snapshot().EqualNames(names) {
 		t.Fatal("run differs from newRun")
 	}
 	if err := c.PublishSorted(2, func(func([]byte)) {}); err != nil || c.Snapshot().Len() != 0 {
@@ -45,10 +45,10 @@ func TestPublishSortedMatchesPublish(t *testing.T) {
 	calls := 0
 	if err := c.PublishSorted(3, func(add func([]byte)) {
 		calls++
-		for _, n := range names[:calls*40] {
+		for _, n := range names[:40] {
 			add([]byte(n))
 		}
-	}); err == nil {
-		t.Fatal("a listing that changed between passes published")
+	}); err != nil || calls != 1 || !c.Snapshot().EqualNames(names[:40]) {
+		t.Fatalf("single-pass publication: calls=%d err=%v", calls, err)
 	}
 }

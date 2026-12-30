@@ -1,6 +1,7 @@
 package v2index
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"runtime"
@@ -23,7 +24,7 @@ func serialPublishA(names []string) *run {
 
 func serialRun(names []string) *run {
 	var w levelWriter
-	w.r.data = make([]byte, 0, len(names)*16)
+	w.r.blocks = make([][]byte, 0, (len(names)+blockNames-1)/blockNames)
 	for _, name := range names {
 		w.add([]byte(name))
 	}
@@ -48,8 +49,8 @@ func TestParallelRunMatchesSerial(t *testing.T) {
 			t.Fatalf("n=%d not split: %v", n, spans)
 		}
 		got, want := newRun(names), serialRun(names)
-		if got.n != want.n || !slices.Equal(got.data, want.data) || !slices.Equal(got.blocks, want.blocks) {
-			t.Fatalf("n=%d parallel run differs from serial (n %d/%d, data %d/%d, blocks %d/%d)", n, got.n, want.n, len(got.data), len(want.data), len(got.blocks), len(want.blocks))
+		if got.n != want.n || !slices.EqualFunc(got.blocks, want.blocks, bytes.Equal) {
+			t.Fatalf("n=%d parallel run differs from serial (n %d/%d, blocks %d/%d)", n, got.n, want.n, len(got.blocks), len(want.blocks))
 		}
 		var c Catalog
 		if err := c.Publish(1, names); err != nil {

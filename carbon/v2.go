@@ -683,8 +683,7 @@ func (v *v2Runtime) forceMerge(w http.ResponseWriter, r *http.Request) {
 }
 
 // publishV2Dict publishes the dictionary's live names as the startup
-// discovery view. The sizing and writing passes reuse one merge and one
-// set of dictionary cursors, including their block and append-level buffers.
+// discovery view in one ordered pass.
 func publishV2Dict(c *v2index.Catalog, revision uint64, dict *v2dict.Dict, classic []string) error {
 	scan := dict.ScanSorted()
 	return c.PublishSorted(revision, func(add func([]byte)) {
