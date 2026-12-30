@@ -1956,22 +1956,15 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 	o.encodeNS.Add(uint64(time.Since(phaseStart)))
 	ingestStart := time.Now()
 	defer func() { o.ingestNS.Add(uint64(time.Since(ingestStart))) }()
-	o.sealPubMu.Lock()
-	if o.gc != nil {
-		o.gc.mu.Lock()
-	}
-	err = publish()
-	if o.gc != nil {
-		if err == nil {
+	err = o.publishSeal(plan.Commit, func() error {
+		if err := publish(); err != nil {
+			return err
+		}
+		if o.gc != nil {
 			o.gc.inventory = o.gc.inventory.with(descriptors, nil)
 		}
-		o.gc.mu.Unlock()
-	}
-	o.sealDurable = err == nil
-	if err == nil && plan.Commit != nil {
-		plan.Commit() // installs under the lock the new-name pass holds
-	}
-	o.sealPubMu.Unlock()
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -1980,6 +1973,24 @@ func (o *coreOwner) sealBatches(head []row, points int, oldest int64, pending Pe
 		o.stage("commit")
 	}
 	return total, nil
+}
+
+// Publish a seal and its planner state under the reader's seal fence.
+func (o *coreOwner) publishSeal(commit func(), publish func() error) error {
+	o.sealPubMu.Lock()
+	defer o.sealPubMu.Unlock()
+	if o.gc != nil {
+		o.gc.mu.Lock()
+	}
+	err := publish()
+	if o.gc != nil {
+		o.gc.mu.Unlock()
+	}
+	o.sealDurable = err == nil
+	if err == nil && commit != nil {
+		commit()
+	}
+	return err
 }
 
 func (e *coreEngine) close() error {

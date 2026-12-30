@@ -101,17 +101,12 @@ func (o *coreOwner) tryPublishYoung(plan coreSealPlan, points int, next coreFron
 		for {
 			if o.youngBudget.reserve(seal.charge) {
 				seal.refs.Store(1)
-				o.sealPubMu.Lock()
-				o.gc.mu.Lock()
-				inventory := *o.gc.inventory
-				inventory.young = append(slices.Clone(inventory.young), seal)
-				o.gc.inventory = &inventory
-				o.gc.mu.Unlock()
-				o.sealDurable = true
-				if plan.Commit != nil {
-					plan.Commit()
-				}
-				o.sealPubMu.Unlock()
+				_ = o.publishSeal(plan.Commit, func() error {
+					inventory := *o.gc.inventory
+					inventory.young = append(slices.Clone(inventory.young), seal)
+					o.gc.inventory = &inventory
+					return nil
+				})
 				if o.stage != nil {
 					o.stage("young-published")
 				}

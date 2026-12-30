@@ -12,15 +12,6 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-// The slab streams one sorted metric at a time: ID delta, record count,
-// envelope, records. The common policy is already in the part descriptor,
-// and a packed metadata ID can be rebuilt from the group and sorted key.
-const (
-	youngExpired = 1 << iota
-	youngReset
-	youngBaseline
-)
-
 const (
 	youngCorrection = 1 << 2 // the low two bits hold sealrollup.Kind
 	youngHasUpto    = 1 << 3
@@ -108,10 +99,14 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 			countAt := len(slab)
 			slab = binary.AppendUvarint(slab, uint64(i-start)<<1)
 			config := &policy.Config
-			if md.Frontier.Policy == policy.Digest && md.ID == PackID(group, kv.vshard, kv.rank) {
-				slab = appendYoungPackedMetadata(slab, md, partTime, d.Source.MinOrder)
+			// Exceptional lifecycle state and alternate policies use the ordinary
+			// SST envelope. The common path omits the inferred policy and ID.
+			if md.Frontier.Policy == policy.Digest && md.ID == PackID(group, kv.vshard, kv.rank) &&
+				!md.Expired && md.ResetOrder == 0 && md.BaselineOrder == 0 {
+				slab = binary.AppendUvarint(slab, uint64(md.Version)+1)
+				slab = appendRollupScalars(slab, md, d.Source.MinOrder, partTime)
 			} else {
-				slab = append(slab, 0) // uncommon envelope, retained verbatim
+				slab = append(slab, 0)
 				slab = binary.AppendUvarint(slab, uint64(len(kv.value)))
 				slab = append(slab, kv.value...)
 				if md.Frontier.Policy != policy.Digest {
@@ -167,31 +162,6 @@ func packYoungPart(plan plannedRollupPart) (*packedYoungPart, error) {
 	}
 	d.Bytes = uint64(len(slab))
 	return &packedYoungPart{descriptor: d, slab: slab, group: group, policy: policy, checkpoints: checkpoints, hasExpiry: hasExpiry}, nil
-}
-
-func appendYoungPackedMetadata(out []byte, md RollupMetadata, partTime int64, minOrder uint64) []byte {
-	var flags uint64
-	if md.Expired {
-		flags |= youngExpired
-	}
-	if md.ResetOrder != 0 {
-		flags |= youngReset
-	}
-	if md.BaselineOrder != 0 {
-		flags |= youngBaseline
-	}
-	out = binary.AppendUvarint(out, (uint64(md.Version)<<3|flags)+1)
-	out = binary.AppendUvarint(out, md.Frontier.Order-minOrder)
-	out = binary.AppendVarint(out, md.Frontier.MaxTime-partTime)
-	out = binary.AppendVarint(out, md.LastUpdate-md.Frontier.MaxTime*1e9)
-	out = binary.AppendUvarint(out, md.Revision)
-	if md.ResetOrder != 0 {
-		out = binary.AppendUvarint(out, md.ResetOrder)
-	}
-	if md.BaselineOrder != 0 {
-		out = binary.AppendUvarint(out, md.BaselineOrder)
-	}
-	return out
 }
 
 func appendYoungPackedRecord(out []byte, r *sealrollup.Record, order, frontierOrder uint64, partTime int64, raw sealrollup.Archive) []byte {
@@ -255,9 +225,7 @@ func (d *youngPackedDecoder) uvarint() uint64 {
 	return v
 }
 
-func (d *youngPackedDecoder) varint() int64 { return youngUnzigzag(d.uvarint()) }
-
-func youngUnzigzag(v uint64) int64 { return int64(v>>1) ^ -int64(v&1) }
+func (d *youngPackedDecoder) varint() int64 { return unzigzagRollup(d.uvarint()) }
 
 func (d *youngPackedDecoder) take(n uint64) []byte {
 	if n > uint64(len(d.rest)) {
@@ -301,23 +269,12 @@ func (d *youngPackedDecoder) readMetric() (bool, error) {
 			d.config = &policy.Config
 		}
 	} else {
-		flags := tag - 1
 		key := d.key - 1
 		d.md = RollupMetadata{
-			ID: PackID(d.group, uint16(key>>32), uint32(key)), Version: uint8(flags >> 3),
-			Expired: flags&youngExpired != 0,
-			Frontier: sealrollup.Frontier{
-				Order: d.minOrder + d.uvarint(), MaxTime: d.partTime + d.varint(), Policy: d.policy.Digest,
-			},
+			ID: PackID(d.group, uint16(key>>32), uint32(key)), Version: uint8(tag - 1),
+			Frontier: sealrollup.Frontier{Policy: d.policy.Digest},
 		}
-		d.md.LastUpdate = d.md.Frontier.MaxTime*1e9 + d.varint()
-		d.md.Revision = d.uvarint()
-		if flags&youngReset != 0 {
-			d.md.ResetOrder = d.uvarint()
-		}
-		if flags&youngBaseline != 0 {
-			d.md.BaselineOrder = d.uvarint()
-		}
+		d.md.setRollupScalars([4]uint64{d.uvarint(), d.uvarint(), d.uvarint(), d.uvarint()}, d.minOrder, d.partTime)
 	}
 	if d.bad || n > uint64(len(d.rest))/9 {
 		return false, errYoungPacked
@@ -326,7 +283,7 @@ func (d *youngPackedDecoder) readMetric() (bool, error) {
 	d.rows = d.rows[:0]
 	for range n {
 		stamp := d.uvarint()
-		time := d.partTime + youngUnzigzag(stamp>>1)
+		time := d.partTime + unzigzagRollup(stamp>>1)
 		var r sealrollup.Record
 		r.Sample.Time = time
 		r.Order = d.md.Frontier.Order

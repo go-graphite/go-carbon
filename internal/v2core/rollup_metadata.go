@@ -85,10 +85,7 @@ func appendRollupMetadataSlim(dst []byte, m RollupMetadata) []byte {
 		dst = append(dst, 'R', 'U', 'M', rollupMetadataCompact, m.Version, flags)
 		dst = append(dst, m.Frontier.Policy[:]...)
 		dst = binary.AppendUvarint(dst, m.ID&^packedIDBit)
-		dst = binary.AppendUvarint(dst, m.Frontier.Order)
-		dst = binary.AppendVarint(dst, m.Frontier.MaxTime)
-		dst = binary.AppendVarint(dst, m.LastUpdate-m.Frontier.MaxTime*1e9)
-		dst = binary.AppendUvarint(dst, m.Revision)
+		dst = appendRollupScalars(dst, m, 0, 0)
 		dst = binary.AppendUvarint(dst, m.ResetOrder)
 		return binary.AppendUvarint(dst, m.BaselineOrder)
 	}
@@ -104,6 +101,24 @@ func appendRollupMetadataSlim(dst []byte, m RollupMetadata) []byte {
 	dst = append(dst, m.Frontier.Policy[:]...)
 	return binary.BigEndian.AppendUint32(dst, 0)
 }
+
+// The disk envelope is absolute. A young part predicts order and time
+// from its descriptor. Both encode the same four scalars.
+func appendRollupScalars(dst []byte, m RollupMetadata, orderBase uint64, timeBase int64) []byte {
+	dst = binary.AppendUvarint(dst, m.Frontier.Order-orderBase)
+	dst = binary.AppendVarint(dst, m.Frontier.MaxTime-timeBase)
+	dst = binary.AppendVarint(dst, m.LastUpdate-m.Frontier.MaxTime*1e9)
+	return binary.AppendUvarint(dst, m.Revision)
+}
+
+func (m *RollupMetadata) setRollupScalars(values [4]uint64, orderBase uint64, timeBase int64) {
+	m.Frontier.Order = orderBase + values[0]
+	m.Frontier.MaxTime = timeBase + unzigzagRollup(values[1])
+	m.LastUpdate = m.Frontier.MaxTime*1e9 + unzigzagRollup(values[2])
+	m.Revision = values[3]
+}
+
+func unzigzagRollup(v uint64) int64 { return int64(v>>1) ^ -int64(v&1) }
 
 // DecodeRollupMetadata accepts binary rows and legacy JSON metadata stored
 // under the metadata key of name in group. Returned policy bytes are detached
@@ -192,12 +207,9 @@ func decodeRollupMetadataCompact(data []byte) (RollupMetadata, error) {
 	if len(data) != 0 || values[0] >= packedIDBit {
 		return RollupMetadata{}, errCompactRollupMetadata
 	}
-	unzigzag := func(x uint64) int64 { return int64(x>>1) ^ -int64(x&1) }
 	m.ID = values[0] | packedIDBit
-	m.Frontier.Order = values[1]
-	m.Frontier.MaxTime = unzigzag(values[2])
-	m.LastUpdate = m.Frontier.MaxTime*1e9 + unzigzag(values[3])
-	m.Revision, m.ResetOrder, m.BaselineOrder = values[4], values[5], values[6]
+	m.setRollupScalars([4]uint64(values[1:5]), 0, 0)
+	m.ResetOrder, m.BaselineOrder = values[5], values[6]
 	return m, nil
 }
 
