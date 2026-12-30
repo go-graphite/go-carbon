@@ -27,6 +27,17 @@ func (listener *CarbonserverListener) SetIncrementalIndexScratch(directory strin
 	listener.incrementalIndexDir = directory
 }
 
+// While v2 serves find from its catalog, the classic inventory still backs
+// the list and details APIs. Use the existing mapped index for immutable
+// incremental history, including its initial scan.
+func (l *CarbonserverListener) mapsV2ClassicIndex() bool {
+	if !l.v2Union || l.v2Catalog.Load() == nil || !l.trieIndex || l.fileListCacheVersion != FLCVersion2 {
+		return false
+	}
+	db := l.getMetricStore()
+	return db != nil && db.ReadOnly() && db.IncrementalSource() != ""
+}
+
 func (u *fileListUpdate) scanIncrementalFiles(dir string, ticker <-chan time.Time) (ok bool) {
 	db := u.listener.getMetricStore()
 	if db == nil || db.IncrementalSource() == "" || !u.listener.trieIndex || u.listener.incrementalIndexDir == "" {
@@ -89,14 +100,20 @@ func (u *fileListUpdate) scanIncrementalFiles(dir string, ticker <-chan time.Tim
 	}
 	u.metricsKnown = uint64(len(u.cacheMetricNames))
 	u.filesLen = 0
-	err = mergeIncrementalEntries(append([]string{source}, runs...), func(entry *FLCEntry) error {
+	inputs := append([]string{source}, runs...)
+	mapped := u.snapshotWriter != nil && u.trieIdx.snapshot == nil && u.listener.mapsV2ClassicIndex()
+	firstSeen := time.Now().Unix()
+	err = mergeIncrementalEntries(inputs, func(entry *FLCEntry) error {
 		if u.cancelled() {
 			return context.Canceled
 		}
 		u.refreshQuotaAndRealtimeMetrics(ticker)
 		u.filesLen++
-		firstSeen := u.indexFile(entry.Path, true, entry.LogicalSize, entry.PhysicalSize, entry.DataPoints)
-		u.cacheFile(entry.Path, true, entry.DataPoints, entry.LogicalSize, entry.PhysicalSize, firstSeen)
+		seen := firstSeen
+		if !mapped {
+			seen = u.indexFile(entry.Path, true, entry.LogicalSize, entry.PhysicalSize, entry.DataPoints)
+		}
+		u.cacheFile(entry.Path, true, entry.DataPoints, entry.LogicalSize, entry.PhysicalSize, seen)
 		if u.listener.fileListCache != "" && u.fileListCache == nil {
 			return errors.New("write combined file-list cache failed")
 		}
@@ -112,6 +129,30 @@ func (u *fileListUpdate) scanIncrementalFiles(dir string, ticker <-chan time.Tim
 	if err != nil {
 		u.logger.Error("merge source and shared indexes", zap.Error(err))
 		return false
+	}
+	if mapped {
+		u.closeFileListCaches()
+		if u.snapshotReady {
+			old := u.trieIdx
+			u.replaceSnapshot()
+			u.snapshotReady = false
+			if u.trieIdx != old {
+				return true
+			}
+		}
+		// If writing or opening the map failed, replay the same ordered names
+		// into a complete trie before publishing the classic index.
+		err = mergeIncrementalEntries(inputs, func(entry *FLCEntry) error {
+			if u.cancelled() {
+				return context.Canceled
+			}
+			u.indexFile(entry.Path, true, entry.LogicalSize, entry.PhysicalSize, entry.DataPoints)
+			return nil
+		})
+		if err != nil {
+			u.logger.Error("rebuild classic trie after snapshot error", zap.Error(err))
+			return false
+		}
 	}
 	return true
 }
