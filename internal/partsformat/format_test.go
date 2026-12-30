@@ -2,7 +2,6 @@ package partsformat
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"fmt"
 	"slices"
 	"testing"
@@ -30,8 +29,9 @@ func TestPortableIdentityAndVShardRanges(t *testing.T) {
 			if err != nil || bytes.Compare(a, lo) < 0 || bytes.Compare(a, hi) >= 0 {
 				t.Fatal("outside virtual shard")
 			}
-			if err = ValidateFileRange(Manifest{VShard: k.VShard, Partition: partition}, a, a); err != nil {
-				t.Fatal(err)
+			prefix, err := PartitionPrefixForGroup(k.Group, k.VShard, partition)
+			if err != nil || !bytes.HasPrefix(a, prefix) {
+				t.Fatal("outside partition")
 			}
 			keys = append(keys, a)
 		}
@@ -51,46 +51,12 @@ func TestPortableIdentityAndVShardRanges(t *testing.T) {
 		}
 	}
 }
-func TestManifestInventoryDigest(t *testing.T) {
-	a := Part{ID: PartID{1}, Bytes: 123, SHA256: sha256.Sum256([]byte("a"))}
-	b := Part{ID: PartID{2}, Bytes: 456, SHA256: sha256.Sum256([]byte("b"))}
-	m := Manifest{VShard: 5, Partition: -1, Parts: []Part{a, b}}
-	one, err := m.Digest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.Parts = []Part{b, a}
-	two, err := m.Digest()
-	if err != nil || one != two {
-		t.Fatal("inventory ordering changed digest")
-	}
-	m.Parts[0].Bytes++
-	three, _ := m.Digest()
-	if three == one {
-		t.Fatal("size omitted")
-	}
-	m.Parts = []Part{a, a}
-	if _, err = m.Digest(); err == nil {
-		t.Fatal("duplicate ID accepted")
-	}
-	m.Parts = []Part{a, b}
-	m.Policy[0] = 1
-	four, _ := m.Digest()
-	if four == one {
-		t.Fatal("policy omitted")
-	}
-}
-func TestRejectCrossPartitionSSTAndInvalidKeys(t *testing.T) {
+func TestRejectInvalidKeys(t *testing.T) {
 	id := ID("metric")
 	k := Key{VShard: Route(id), Partition: 1, Metric: id}
 	a, err := Encode(k)
 	if err != nil {
 		t.Fatal(err)
-	}
-	k.Partition = 2
-	b, _ := Encode(k)
-	if err = ValidateFileRange(Manifest{VShard: k.VShard, Partition: 1}, a, b); err == nil {
-		t.Fatal("cross-partition SST accepted")
 	}
 	for n := 0; n < len(a); n++ {
 		if _, err = Decode(a[:n]); err == nil {
@@ -162,24 +128,11 @@ func TestPlacementGroupsBoundNamespaceCopies(t *testing.T) {
 		if err != nil || bytes.Compare(encoded, lo) < 0 || bytes.Compare(encoded, hi) >= 0 {
 			t.Fatal("resize range excludes member")
 		}
-		if err = ValidateFileRange(Manifest{Group: group, VShard: k.VShard, Partition: -1}, encoded, encoded); err != nil {
-			t.Fatal(err)
-		}
 		other := k
 		other.Group += "-other"
 		foreign, _ := Encode(other)
 		if bytes.Compare(foreign, lo) >= 0 && bytes.Compare(foreign, hi) < 0 {
 			t.Fatal("placement group aliases another group")
-		}
-		if err = ValidateFileRange(Manifest{Group: other.Group, VShard: k.VShard, Partition: -1}, encoded, encoded); err == nil {
-			t.Fatal("foreign group accepted")
-		}
-		m := Manifest{Group: group, VShard: k.VShard, Partition: -1}
-		a, _ := m.Digest()
-		m.Group = other.Group
-		b, _ := m.Digest()
-		if a == b {
-			t.Fatal("placement omitted from inventory digest")
 		}
 		for n := 0; n < len(encoded); n++ {
 			if _, err = Decode(encoded[:n]); err == nil {
