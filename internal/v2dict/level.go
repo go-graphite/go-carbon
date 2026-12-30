@@ -225,7 +225,7 @@ func (l *level) seekScopeBlock(sc scope, key []byte) (b, end int) {
 // false when the scope has none.
 func (it *levelIter) seekGE(key, upper []byte) bool {
 	i := it.l.scopeIndex(key[:scopeLen(key)])
-	if i < 0 || it.prefixFilter != nil && !bloomMayContain(it.prefixFilter.bits(i), it.prefixHash) {
+	if i < 0 || it.prefixFilter != nil && !it.prefixFilter.mayContain(i, it.prefixHash) {
 		it.valid = false
 		return false
 	}
