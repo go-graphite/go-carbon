@@ -35,6 +35,7 @@ import (
 const fullTestOwner = "prom-journal-v1/stream/owner"
 
 func TestPrometheusS3FullCheckpointSuffix(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Truncate(time.Millisecond)
 	type restoreResult struct {
 		samples []string
@@ -303,6 +304,7 @@ func fullTestPriorKey(key string, floor uint64) bool {
 }
 
 func TestPrometheusS3FullCheckpointCAS(t *testing.T) {
+	t.Parallel()
 	for _, outcome := range []string{"fenced", "ambiguous", "normal"} {
 		t.Run(outcome, func(t *testing.T) {
 			objects, cfg := checkpointStoreTest(t)
@@ -458,6 +460,7 @@ func fullTestObject(raw []byte) journalObject {
 }
 
 func TestPrometheusS3FullCheckpointReplacesPreviousBase(t *testing.T) {
+	t.Parallel()
 	objects, cfg := checkpointStoreTest(t)
 	cfg.RemoteRetention = prompart.S3RetentionObserve
 	cfg.IntakeCheckpointIncrementalWrites = true
@@ -501,6 +504,7 @@ func TestPrometheusS3FullCheckpointReplacesPreviousBase(t *testing.T) {
 }
 
 func TestPrometheusS3FullCheckpointStaleArchive(t *testing.T) {
+	t.Parallel()
 	objects, cfg := checkpointStoreTest(t)
 	cfg.RemoteRetention = prompart.S3RetentionObserve
 	cfg.Archive = &PrometheusArchivePolicy{Interval: time.Hour}

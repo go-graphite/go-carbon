@@ -134,6 +134,7 @@ func reclaimTestReply(t *testing.T, p *PrometheusStore, ts int64) (int, string, 
 }
 
 func TestPrometheusS3ReclaimGraceAndHolds(t *testing.T) {
+	t.Parallel()
 	objects, cfg, held := reclaimTestConfig(t, 2)
 	retired := reclaimTestProofs(objects.snapshot(), 2)
 	p := openJournalTestStore(t, cfg)
@@ -188,6 +189,7 @@ func TestPrometheusS3ReclaimGraceAndHolds(t *testing.T) {
 }
 
 func TestPrometheusS3ReclaimRestartPartialAndStock(t *testing.T) {
+	t.Parallel()
 	objects, cfg, _ := reclaimTestConfig(t, 2)
 	initial := objects.snapshot()
 	retired := reclaimTestProofs(initial, 2)
@@ -278,6 +280,7 @@ func TestPrometheusS3ReclaimRestartPartialAndStock(t *testing.T) {
 }
 
 func TestPrometheusS3ReclaimFencesOldOwnerAndReplacedBase(t *testing.T) {
+	t.Parallel()
 	objects, cfg, _ := reclaimTestConfig(t, 2)
 	old := openJournalTestStore(t, cfg)
 	require(t, old.publishFullCheckpoint(t.Context(), 2))
@@ -431,6 +434,7 @@ func TestPrometheusS3ReclaimAbandonsChangedKey(t *testing.T) {
 }
 
 func TestPrometheusS3ReclaimReplacedBaseShards(t *testing.T) {
+	t.Parallel()
 	objects, cfg, _ := reclaimTestConfig(t, 1)
 	cfg.JournalS3.Timeout = time.Second
 	cfg.BlockS3.Read.RequestTimeout = time.Second

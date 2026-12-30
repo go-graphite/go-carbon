@@ -379,6 +379,7 @@ func equalFloatIndexSelect(a, b []prom.SelectSeries) bool {
 // Keep publishing a stable label set across generations. Every generation
 // must retain its row data without retaining another heap label dictionary.
 func TestFloatIndexMappingRepeatedSeries(t *testing.T) {
+	t.Parallel()
 	const seals = 16
 	ctx := t.Context()
 	root := t.TempDir()

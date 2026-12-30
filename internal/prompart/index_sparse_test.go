@@ -104,6 +104,7 @@ func checkSparseParity(t *testing.T, sparse, mapped *Reader, req prom.SelectRequ
 }
 
 func TestSparseIndexCrossesFrames(t *testing.T) {
+	t.Parallel()
 	series := make([]testSeries, 320)
 	for i := range series {
 		metric := "alpha"

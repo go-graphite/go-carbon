@@ -43,6 +43,7 @@ func prepareS5TestImage(t *testing.T, inventory, images string) {
 }
 
 func TestPackedImageSelectParity(t *testing.T) {
+	t.Parallel()
 	const day = -2000
 	cross := int64(day + imageRunWindowMS)
 	var manyChunks [][]int64

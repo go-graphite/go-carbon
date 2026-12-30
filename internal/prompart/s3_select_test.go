@@ -116,6 +116,7 @@ func serialSealSelect(ctx context.Context, r *Reader, req prom.SelectRequest, li
 }
 
 func TestS3SealLookaheadMatchesSerial(t *testing.T) {
+	t.Parallel()
 	var corrupt []string
 	r := sealLookaheadFixture(t, 12, func(req *http.Request, send func() (*http.Response, error)) (*http.Response, error) {
 		resp, err := send()

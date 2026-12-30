@@ -85,6 +85,7 @@ func crashRetirementOwner(t *testing.T, objects *journalObjectTestServer, p *Pro
 }
 
 func TestPrometheusS3SealRetirementEndToEnd(t *testing.T) {
+	t.Parallel()
 	objects, cfg := checkpointStoreTest(t)
 	useCatalogJournalTestServer(t, objects, &cfg)
 	objects.mu.Lock()

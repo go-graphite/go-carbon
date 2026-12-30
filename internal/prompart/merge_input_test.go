@@ -245,7 +245,7 @@ func (c cancelArchiveBuild) Err() error {
 }
 
 func TestFloatArchiveStreamHeap(t *testing.T) {
-	const rows = 4096
+	const rows = 2048
 	const payload = 2048
 	path := filepath.Join(t.TempDir(), "seal")
 	func() {

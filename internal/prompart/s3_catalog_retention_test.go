@@ -19,6 +19,7 @@ import (
 )
 
 func TestS3CatalogReaderPinSurvivesSwapAndGrace(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	var serverTime atomic.Int64
 	serverTime.Store(1_800_000_000)
