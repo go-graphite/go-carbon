@@ -33,15 +33,6 @@ func (b *youngPartBudget) reserve(n uint64) bool {
 	return false
 }
 
-func (p *packedYoungPart) retain() { p.refs.Add(1) }
-
-func (p *packedYoungPart) release() {
-	if p.refs.Add(-1) == 0 {
-		p.slab, p.checkpoints = nil, nil
-		p.budget.bytes.Add(0 - p.charge)
-	}
-}
-
 type sealCoverage struct {
 	files   []string
 	through uint64 // zero when the head includes replayed applications
@@ -54,16 +45,36 @@ type youngSeal struct {
 	files         []string
 	created       time.Time
 	points, names uint64
+	budget        *youngPartBudget
+	charge        uint64
+	refs          atomic.Int64
+}
+
+// Every generation pins complete seals, the same unit installed durably.
+func (s *youngSeal) retain() { s.refs.Add(1) }
+
+func (s *youngSeal) release() {
+	if s.refs.Add(-1) == 0 {
+		for _, p := range s.parts {
+			p.slab, p.checkpoints = nil, nil
+		}
+		s.budget.bytes.Add(0 - s.charge)
+	}
+}
+
+func (g *sealedPartGC) youngSeals() []*youngSeal {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.inventory.young
 }
 
 // The seal owns fileMu. Drain earlier coverage before using the classic writer,
 // so a synced classic frontier never jumps over an undurable seal.
 func (o *coreOwner) tryPublishYoung(plan coreSealPlan, points int, next coreFrontier, coverage *sealCoverage) (bool, error) {
-	seal := youngSeal{next: next, created: time.Now(), points: uint64(points), names: uint64(plan.Names)}
+	seal := &youngSeal{next: next, created: time.Now(), points: uint64(points), names: uint64(plan.Names), budget: o.youngBudget}
 	o.gc.mu.Lock()
 	inventory, moved := o.gc.inventory, o.gc.moveEpoch != 0
 	o.gc.mu.Unlock()
-	var charge uint64
 	if coverage != nil && coverage.through != 0 && !moved && len(plan.Parts) != 0 && len(plan.Baseline) == 0 {
 		// Copied and unrouted legacy bindings use a different read path.
 		for _, d := range inventory.bindings {
@@ -81,22 +92,20 @@ func (o *coreOwner) tryPublishYoung(plan coreSealPlan, points int, next coreFron
 				// The disk writer also handles unsupported packed formats.
 				goto spill
 			}
-			p.charge = uint64(bindingBytes("", &p.descriptor)) + uint64(cap(p.slab)) + uint64(unsafe.Sizeof(*p)-unsafe.Sizeof(p.descriptor)) +
+			seal.charge += uint64(bindingBytes("", &p.descriptor)) + uint64(cap(p.slab)) + uint64(unsafe.Sizeof(*p)-unsafe.Sizeof(p.descriptor)) +
 				uint64(cap(p.checkpoints))*uint64(unsafe.Sizeof(youngCheckpoint{}))
 			seal.parts = append(seal.parts, p)
-			charge += p.charge
 		}
 		seal.files, seal.next.L0Through = coverage.files, coverage.through
+		seal.charge += uint64(unsafe.Sizeof(*seal)) + uint64(cap(seal.parts))*uint64(unsafe.Sizeof(seal.parts[0]))
 		for {
-			if o.youngBudget.reserve(charge) {
-				for _, p := range seal.parts {
-					p.budget = o.youngBudget
-					p.refs.Store(1)
-				}
-				o.youngSeals = append(o.youngSeals, seal)
+			if o.youngBudget.reserve(seal.charge) {
+				seal.refs.Store(1)
 				o.sealPubMu.Lock()
 				o.gc.mu.Lock()
-				o.gc.inventory = o.gc.inventory.withYoung(append(slices.Clone(o.gc.inventory.young), seal.parts...))
+				inventory := *o.gc.inventory
+				inventory.young = append(slices.Clone(inventory.young), seal)
+				o.gc.inventory = &inventory
 				o.gc.mu.Unlock()
 				o.sealDurable = true
 				if plan.Commit != nil {
@@ -108,10 +117,11 @@ func (o *coreOwner) tryPublishYoung(plan coreSealPlan, points int, next coreFron
 				}
 				return true, nil
 			}
-			if len(o.youngSeals) == 0 {
+			seals := o.gc.youngSeals()
+			if len(seals) == 0 {
 				break
 			}
-			if err := o.installYoungPrefix(1, nil); err != nil {
+			if err := o.installYoungPrefix(seals[:1], nil); err != nil {
 				return false, err
 			}
 		}
@@ -130,8 +140,8 @@ func (o *coreOwner) flushYoung() error {
 }
 
 func (o *coreOwner) flushYoungLocked() error {
-	for len(o.youngSeals) != 0 {
-		if err := o.installYoungPrefix(1, nil); err != nil {
+	for _, seal := range o.gc.youngSeals() {
+		if err := o.installYoungPrefix([]*youngSeal{seal}, nil); err != nil {
 			return err
 		}
 	}
@@ -143,7 +153,8 @@ func (o *coreOwner) flushYoungLocked() error {
 func (o *coreOwner) mergeYoung(stop <-chan struct{}, full bool) (bool, error) {
 	o.gc.fileMu.Lock()
 	defer o.gc.fileMu.Unlock()
-	if len(o.youngSeals) == 0 {
+	seals := o.gc.youngSeals()
+	if len(seals) == 0 {
 		return false, nil
 	}
 	limit, _, err := effectiveMergeLimit(o.dir)
@@ -157,7 +168,7 @@ func (o *coreOwner) mergeYoung(stop <-chan struct{}, full bool) (bool, error) {
 		interval = 10 * time.Second
 	}
 	old := time.Now().Add(-2 * interval)
-	for i, seal := range o.youngSeals[:min(len(o.youngSeals), sealedMergeFanIn)] {
+	for i, seal := range seals[:min(len(seals), sealedMergeFanIn)] {
 		var n uint64
 		for _, p := range seal.parts {
 			n += p.descriptor.Bytes
@@ -181,9 +192,9 @@ func (o *coreOwner) mergeYoung(stop <-chan struct{}, full bool) (bool, error) {
 	}
 	mergeInflight.Add(total)
 	defer mergeInflight.Add(0 - total)
-	err = o.installYoungPrefix(count, stop)
+	err = o.installYoungPrefix(seals[:count], stop)
 	if errors.Is(err, v2part.ErrPartSizeLimit) {
-		err = o.installYoungPrefix(1, stop)
+		err = o.installYoungPrefix(seals[:1], stop)
 	}
 	if errors.Is(err, context.Canceled) {
 		return false, nil
@@ -193,20 +204,17 @@ func (o *coreOwner) mergeYoung(stop <-chan struct{}, full bool) (bool, error) {
 
 // installYoungPrefix requires fileMu. All output links precede the synced
 // binding and frontier batch. The inventory swap and reader pins share gc.mu.
-func (o *coreOwner) installYoungPrefix(count int, stop <-chan struct{}) error {
-	seals := o.youngSeals[:count]
+func (o *coreOwner) installYoungPrefix(seals []*youngSeal, stop <-chan struct{}) error {
 	frontier := o.frontier.Load()
-	next := seals[count-1].next
+	next := seals[len(seals)-1].next
 	scopes := make(map[mergeScope][]*packedYoungPart)
 	var ordered []mergeScope
-	var partCount int
 	for i, seal := range seals {
 		if seal.next.NextPart != frontier.NextPart+uint64(i)+1 {
 			return errors.New("young seal coverage is not a frontier prefix")
 		}
 
 		for _, p := range seal.parts {
-			partCount++
 			key := mergeScope{p.descriptor.Scope.Group, p.descriptor.Scope.Partition}
 			if len(scopes[key]) == 0 {
 				ordered = append(ordered, key)
@@ -297,7 +305,9 @@ func (o *coreOwner) installYoungPrefix(count int, stop <-chan struct{}) error {
 	err = batch.Commit(pebble.Sync)
 	if err == nil {
 		current := o.gc.inventory
-		o.gc.inventory = current.with(bindings, nil).withYoung(slices.Clone(current.young[partCount:]))
+		updated := current.with(bindings, nil)
+		updated.young = slices.Clone(current.young[len(seals):])
+		o.gc.inventory = updated
 	}
 	o.gc.mu.Unlock()
 	if err != nil {
@@ -316,11 +326,8 @@ func (o *coreOwner) installYoungPrefix(count int, stop <-chan struct{}) error {
 		o.durableSeals.Add(1)
 		o.sealNames.Add(seal.names)
 		o.sealPoints.Add(seal.points)
-		for _, p := range seal.parts {
-			p.release()
-		}
+		seal.release()
 	}
-	o.youngSeals = slices.Delete(o.youngSeals, 0, count)
 	if err == nil && o.stage != nil {
 		o.stage("young-l0-retired")
 	}

@@ -288,7 +288,6 @@ type coreOwner struct {
 	// L0 files found at open (LoadL0 consumes them), the next file number,
 	// the owner goroutine's encode buffer and bytes written.
 	youngBudget *youngPartBudget
-	youngSeals  []youngSeal // protected by gc.fileMu
 	l0Files     []string
 	l0Next      uint64
 	l0Buf       []byte
@@ -497,16 +496,18 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 					if o.gc != nil {
 						o.gc.mu.Lock()
 						inventory = o.gc.inventory
-						inventory.retainYoung()
 					}
 					if !pinned || generation != pinnedGeneration || inventory != pinnedInventory {
 						pin = o.db.NewSnapshot()
+						inventory.retainYoung()
 					}
 					if o.gc != nil {
 						o.gc.mu.Unlock()
 					}
 					err := publish(s, pin, pending, generation, inventory)
-					inventory.releaseYoung()
+					if pin != nil {
+						inventory.releaseYoung()
+					}
 					pinned, pinnedGeneration, pinnedInventory = err == nil, generation, inventory
 					return err
 				}

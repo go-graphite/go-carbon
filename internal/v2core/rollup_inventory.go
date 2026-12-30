@@ -22,7 +22,7 @@ type RollupInventory struct {
 	// sets share the same once-only fence; no name state lives in this handle.
 	hydrate  func() error
 	bindings map[string]*v2part.Descriptor
-	young    []*packedYoungPart
+	young    []*youngSeal
 	bytes    int64
 	registry *partRegistry // opened parts, shared by every inventory derived from one load
 }
@@ -94,10 +94,14 @@ func (s *RollupInventory) with(added []sealedPartBinding, removed map[v2part.Dig
 	return out
 }
 
-func (s *RollupInventory) withYoung(parts []*packedYoungPart) *RollupInventory {
-	out := *s
-	out.young = parts
-	return &out
+func (s *RollupInventory) youngParts(yield func(*packedYoungPart) bool) {
+	for _, seal := range s.young {
+		for _, p := range seal.parts {
+			if !yield(p) {
+				return
+			}
+		}
+	}
 }
 
 // The publisher holds the inventory fence while transferring these pins.
@@ -191,7 +195,7 @@ func rollupInventory(ctx context.Context, snapshot *pebble.Snapshot, prior *Roll
 				return nil, nil, err
 			}
 		}
-		for _, p := range known.young {
+		for p := range known.youngParts {
 			d := &p.descriptor
 			key, err := scopePrefix(d.Scope.Group, 0, d.Scope.Partition, true)
 			if err != nil {

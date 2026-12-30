@@ -23,7 +23,7 @@ type OpenedRollupParts struct {
 	cacheBytes int64
 	routes     map[uint16][]*openedRollupPart
 	byIdentity map[archivePartIdentity]*openedRollupPart
-	young      int
+	inventory  *RollupInventory
 	directory  string
 	identities *PolicyCatalog
 	// legacyRows records whether the opening snapshot holds GCP3 rows in the
@@ -120,7 +120,8 @@ func OpenRollupParts(ctx context.Context, snapshot *pebble.Snapshot, inventory *
 	if err != nil {
 		return nil, err
 	}
-	out := &OpenedRollupParts{registry: inventory.registry, blockCache: cache, cacheBytes: accountBytes, routes: map[uint16][]*openedRollupPart{}, byIdentity: make(map[archivePartIdentity]*openedRollupPart, len(inventory.bindings)+len(inventory.young)), directory: directory, identities: identities, legacyRows: legacyRows}
+	out := &OpenedRollupParts{inventory: inventory, registry: inventory.registry, blockCache: cache, cacheBytes: accountBytes, routes: map[uint16][]*openedRollupPart{}, byIdentity: make(map[archivePartIdentity]*openedRollupPart, len(inventory.bindings)+len(inventory.young)), directory: directory, identities: identities, legacyRows: legacyRows}
+	inventory.retainYoung()
 	cache.Ref()
 	ok := false
 	defer func() {
@@ -141,12 +142,10 @@ func OpenRollupParts(ctx context.Context, snapshot *pebble.Snapshot, inventory *
 			return nil, err
 		}
 	}
-	for _, young := range inventory.young {
+	for young := range inventory.youngParts {
 		if err := out.add(&openedRollupPart{descriptor: &young.descriptor, young: young}); err != nil {
 			return nil, err
 		}
-		young.retain()
-		out.young++
 	}
 	ok = true
 	return out, nil
@@ -166,7 +165,9 @@ func (s *OpenedRollupParts) add(p *openedRollupPart) error {
 }
 
 // HasYoungParts reports whether this publication pins the in-memory tier.
-func (s *OpenedRollupParts) HasYoungParts() bool { return s != nil && s.young != 0 }
+func (s *OpenedRollupParts) HasYoungParts() bool {
+	return s != nil && s.inventory != nil && len(s.inventory.young) != 0
+}
 
 // NeedsSnapshot reports whether reads still go through the opening snapshot:
 // stores with legacy LSM rows, copied parts or no inventory (nil parts). Other
@@ -184,13 +185,12 @@ func (s *OpenedRollupParts) Retain() *OpenedRollupParts {
 	out := *s
 	s.registry.mu.Lock()
 	for _, p := range s.byIdentity {
-		if p.young != nil {
-			p.young.retain()
-		} else {
+		if p.young == nil {
 			p.refs++
 		}
 	}
 	s.registry.mu.Unlock()
+	s.inventory.retainYoung()
 	s.blockCache.Ref()
 	return &out
 }
@@ -200,12 +200,11 @@ func (s *OpenedRollupParts) Close() {
 		return
 	}
 	for _, p := range s.byIdentity {
-		if p.young != nil {
-			p.young.release()
-		} else {
+		if p.young == nil {
 			s.registry.release(p)
 		}
 	}
+	s.inventory.releaseYoung()
 	s.blockCache.Unref()
 }
 func (p *openedRollupPart) open(ctx context.Context, directory string, cache *pebble.Cache) (_ *sstable.Reader, err error) {
@@ -248,7 +247,7 @@ func (p *openedRollupPart) open(ctx context.Context, directory string, cache *pe
 // vshard. It owns no shared maps and borrows the caller's generation pin.
 func (s *OpenedRollupParts) SnapshotForNames(ctx context.Context, snapshot *pebble.Snapshot, names []string, cache *RollupReadCache) (*RollupSnapshot, error) {
 	out := &RollupSnapshot{identities: s.identities, snapshot: snapshot, directory: s.directory, parts: map[string]*readPart{}, metrics: map[string]*snapshotMetric{}, routes: map[partRoute][]*readPart{}, opened: s, cache: cache}
-	out.directoryBytes = s.cacheBytes + int64(len(s.byIdentity)-s.young)*256
+	out.directoryBytes = s.cacheBytes + int64(len(s.inventory.bindings))*256
 	var definition []byte
 	record := func(key v2part.Key, meta RollupMetadata, slim bool, d *v2part.Descriptor, young *packedYoungPart) error {
 		h, err := s.identities.readIdentity(meta, slim, key, &definition)

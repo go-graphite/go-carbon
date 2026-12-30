@@ -1467,7 +1467,7 @@ func (o *coreOwner) mergeAdmissionBound(snapshot *pebble.Snapshot, inputs []v2pa
 			bound = min(bound, d.Coverage.MinClock)
 		}
 	}
-	for _, young := range inventory.young {
+	for young := range inventory.youngParts {
 		d := &young.descriptor
 		if d.Scope.Group == inputs[0].Scope.Group && d.Scope.Partition == inputs[0].Scope.Partition &&
 			!slices.ContainsFunc(inputs, func(input v2part.Descriptor) bool { return input.Scope == d.Scope }) {

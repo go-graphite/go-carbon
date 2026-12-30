@@ -7,7 +7,6 @@ import (
 	"math"
 	"slices"
 	"sort"
-	"sync/atomic"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -37,10 +36,6 @@ type packedYoungPart struct {
 	policy      *v2part.SealedPolicy
 	checkpoints []youngCheckpoint
 	hasExpiry   bool
-
-	budget *youngPartBudget
-	charge uint64
-	refs   atomic.Int64
 }
 
 // A checkpoint restores the decoder's previous ID immediately before key.
