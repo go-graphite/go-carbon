@@ -212,6 +212,24 @@ func TestMoveCatalogCopiedPrecedenceAndRepair(t *testing.T) {
 	if got[1001] != math.Float64bits(3) || got[1002] != 0x7ff8000000000042 || got[1003] != 1<<63 {
 		t.Fatalf("fresh-slot repair/bits %x", got)
 	}
+	metric := repaired.metrics["move.metric"]
+	for range 2 {
+		seen := 0
+		err := repaired.scanArchiveParts(ctx, "move.metric", 0, 0, 100, func(r sealrollup.Record, got partOrigin) error {
+			want := repaired.metricOrigin(metric)
+			if r.Sample.Time != 1000 {
+				want = partOrigin{Class: CopiedPart, Incarnation: missing.descriptor.Source.Incarnation, Stream: missing.descriptor.Source.Stream}
+			}
+			if got != want {
+				t.Errorf("slot %d origin = %+v, want %+v", r.Slot, got, want)
+			}
+			seen++
+			return nil
+		})
+		if err != nil || seen != 4 {
+			t.Fatalf("read %d winners: %v", seen, err)
+		}
+	}
 	// A dropped overwrite of an occupied slot deliberately remains as B saw it.
 	correction := movePart(t, 1, 99, 102, moveSample(1000, 3))
 	install(correction)
