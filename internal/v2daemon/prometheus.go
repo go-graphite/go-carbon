@@ -693,6 +693,10 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 		}
 		accepted := promAcceptedPoints{points: make(map[string][]points.Point)}
 		var metadata promMetadataAdmission
+		var compression *promJournalCompression
+		if p.pipelineJournal && len(writes) > 1 {
+			compression = new(promJournalCompression)
+		}
 		for i, w := range writes {
 			if w.ruler != nil {
 				done, reject := p.checkRulerReceipt(w.ruler)
@@ -772,13 +776,16 @@ func (p *PrometheusStore) commit(writes []promWrite) {
 				group.hasAux = true
 				group.auxRequests = append(group.auxRequests, promJournalAux{i, req})
 			}
-			payload, err := p.encoder.encodeAdmitted(w, req)
-			if err != nil {
-				p.err = err
+			group.payloads, p.err = p.encoder.appendAdmitted(group.payloads, w, req, compression)
+			if p.err != nil {
 				break
 			}
-			group.payloads = append(group.payloads, payload)
 			group.batches[req.tenant] = append(group.batches[req.tenant], req.batch...)
+		}
+		if compression != nil {
+			// Even on admission or encoding error, release the worker's
+			// buffer before the owner can reuse the encoder.
+			compression.finish(group.payloads)
 		}
 		if p.err == nil {
 			commitErr = p.finishPromJournal(&group, rejected)
