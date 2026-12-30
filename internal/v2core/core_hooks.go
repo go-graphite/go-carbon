@@ -66,13 +66,10 @@ type coreSealPlan struct {
 	// nonempty input requires at least one file; empty cursor barriers need none.
 	ReplaceRaw bool
 	// Each file is nonempty and strictly sorted. Extension LSM files have
-	// disjoint key ranges; external archive originals have distinct PartSpecs.
+	// disjoint key ranges; archive originals have distinct part scopes.
 	// Prefixes 0..2 are reserved for raw data. Prefix ff is reserved except
 	// ff V 2: this checkpoint namespace sorts strictly before frontier ff f.
 	Files [][]coreKV
-	// PartSpecs is optional trusted coverage prepared by the rollup planner.
-	// It avoids reconstructing immutable policies from every metadata row.
-	PartSpecs []v2part.Spec
 	// Parts are rollup planner parts with trusted coverage, written from
 	// planned tuples into separate immutable files and never LSM-ingested.
 	Parts []plannedRollupPart
@@ -158,9 +155,6 @@ type coreHooks struct {
 }
 
 func validateCoreSealPlan(p coreSealPlan) error {
-	if len(p.PartSpecs) != 0 && len(p.PartSpecs) != len(p.Files) {
-		return errors.New("seal part specs/files mismatch")
-	}
 	// Planned parts are validated key by key by their writer; their scopes
 	// must be complete, distinct and not shared with byte-path archive files.
 	planned := map[v2part.Scope]bool{}
@@ -186,20 +180,10 @@ func validateCoreSealPlan(p coreSealPlan) error {
 	// Archive originals are separate immutable files, never ingested as data
 	// into the LSM. Their vshard ranges may interleave across time partitions;
 	// distinct complete scopes establish disjointness instead of min/max keys.
-	archives := len(p.PartSpecs) == len(p.Files)
-	scopes := map[v2part.Scope]bool{}
-	for i, spec := range p.PartSpecs {
-		if spec.Encoding != v2part.DenseEncoding || spec.Scope.VShard != v2part.GroupVShard || !isRollupFile(p.Files[i]) {
-			archives = false
-			break
-		}
-		if scopes[spec.Scope] {
-			return errors.New("duplicate seal archive scope")
-		}
-		scopes[spec.Scope] = true
-	}
-	if len(p.PartSpecs) == 0 && len(p.Files) > 1 {
-		// Without planner specs, every GCP3 file is written by
+	archives := len(p.Files) > 1
+	if archives {
+		scopes := map[v2part.Scope]bool{}
+		// Every GCP3 file is written by
 		// WriteDenseRollupPart as one group-wide part whose scope is the first
 		// key's group/partition/part; it is retained, never LSM-ingested.
 		// Baseline bootstrap writes one such part per month partition, and

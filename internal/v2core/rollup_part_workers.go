@@ -58,12 +58,6 @@ func (o *coreOwner) startRollupPartWrites(plan coreSealPlan, seq uint64) *rollup
 						part.Spec.Source.Stream = o.partSource.Stream
 						part.Spec.Source.Seq = seq
 						r.descriptor, r.err = writePlannedRollupTuples(r.path, part)
-					case len(plan.PartSpecs) == len(plan.Files):
-						spec := plan.PartSpecs[i]
-						spec.Source.Incarnation = o.partSource.Incarnation
-						spec.Source.Stream = o.partSource.Stream
-						spec.Source.Seq = seq
-						r.descriptor, r.err = writePlannedRollupPart(r.path, plan.Files[i], spec)
 					default:
 						source := o.partSource
 						source.Seq = seq
