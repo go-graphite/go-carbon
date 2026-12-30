@@ -16,20 +16,21 @@ func fixture(t *testing.T) Document {
 	t.Helper()
 	r := Routing{NameVersion: NameVersion, JumpSizes: []uint32{3, 4}, Span: 4096, Namespaces: []Namespace{{ID: "metrics", Prefix: ""}}}
 	b := []BootstrapReplica{{ID: "site-a", JumpSize: 3, Slots: []string{"a", "b", "c"}}, {ID: "site-b", JumpSize: 4, Slots: []string{"a", "b", "c", "a"}}}
-	groups, e := Bootstrap(r, b)
-	if e != nil {
-		t.Fatal(e)
-	}
-	d := Document{Schema: 1, Domain: "example", Revision: 1, Operation: "bootstrap", Routing: r, Bootstrap: b, Groups: groups}
+	d := Document{Schema: 1, Domain: "example", Revision: 1, Operation: "bootstrap", Routing: r, Bootstrap: b}
 	for _, id := range []string{"a", "b", "c", "d"} {
 		d.Stores = append(d.Stores, Store{ID: id, Write: id + ":2003", Read: id + ":8080", Copy: id + ":8081"})
 	}
-	for i := range d.Groups {
-		for j := range d.Groups[i].Replicas {
-			d.Groups[i].Replicas[j].Producers = []Lane{{Producer: "relay-1/inc-1", Stream: "lane-0"}, {Producer: "relay-1/inc-1", Stream: "lane-1"}}
+	// Each size-3 slot is either retained or moves to the new size-4 slot.
+	for _, cell := range [][]uint32{{0, 0}, {0, 3}, {1, 1}, {1, 3}, {2, 2}, {2, 3}} {
+		g := Group{Selector: Selector{Namespace: "metrics", Cell: cell, End: VShards}}
+		for i, replica := range b {
+			id := replica.Slots[cell[i]]
+			lanes := []Lane{{Producer: "relay-1/inc-1", Stream: "lane-0"}, {Producer: "relay-1/inc-1", Stream: "lane-1"}}
+			g.Replicas = append(g.Replicas, Replica{ID: replica.ID, Epoch: 1, Writer: id, Read: []string{id}, CopySources: []string{id}, Producers: lanes})
 		}
+		d.Groups = append(d.Groups, g)
 	}
-	if e = d.Validate(); e != nil {
+	if e := d.Validate(); e != nil {
 		t.Fatal(e)
 	}
 	return d
