@@ -38,14 +38,28 @@ func PlainLine(p []byte) ([]byte, float64, int64, error) {
 	}
 	i2 += i1 + 1
 
-	i3 := len(p)
-
 	value, err := strconv.ParseFloat(unsafeString(p[i1+1:i2]), 64)
 	if err != nil || math.IsNaN(value) {
 		return nil, 0, 0, fmt.Errorf("bad message: %#v", string(p))
 	}
 
-	tsf, err := strconv.ParseFloat(unsafeString(p[i2+1:i3]), 64)
+	stamp := p[i2+1:]
+	// An unsigned decimal with up to 15 digits is exact in float64. Other
+	// forms still use ParseFloat, including its rounding before truncation.
+	if len(stamp) > 0 && len(stamp) <= 15 {
+		var ts int64
+		for _, c := range stamp {
+			digit := c - '0'
+			if digit > 9 {
+				goto floatTimestamp
+			}
+			ts = ts*10 + int64(digit)
+		}
+		return p[:i1], value, ts, nil
+	}
+
+floatTimestamp:
+	tsf, err := strconv.ParseFloat(unsafeString(stamp), 64)
 	if err != nil || math.IsNaN(tsf) {
 		return nil, 0, 0, fmt.Errorf("bad message: %#v", string(p))
 	}
