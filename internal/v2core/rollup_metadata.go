@@ -275,12 +275,6 @@ func (r *coreRollups) release() {
 		lane := &r.lanes[i]
 		lane.output.release()
 		lane.ranked = lane.ranked[:0]
-		// One chunk for this seal's records, so the next one plans in place.
-		if len(lane.chunks) != 0 {
-			lane.records = make([]sealrollup.Record, 0, int(lane.base)+cap(lane.records))
-		}
-		clear(lane.chunks)
-		lane.chunks, lane.bases, lane.base = lane.chunks[:0], lane.bases[:0], 0
 	}
 	for _, coverage := range r.coverage {
 		clear(coverage.seen)

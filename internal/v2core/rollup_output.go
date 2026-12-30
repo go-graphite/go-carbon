@@ -16,26 +16,39 @@ import (
 	partsformat "github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-// plannedKV is one planned archive record, or with a nil record the metric's
-// envelope, of a rollup part. The part writer formats its key from the name,
-// vshard and record; the planner keeps no key bytes. The tuple carries the
-// name and vshard so the writer never dereferences the metric's scattered
-// planner state.
+// plannedKV references a record or envelope in the lane's arenas. A nonzero
+// end marks envelope bytes in [offset,end); otherwise offset indexes records.
 type plannedKV struct {
-	name   partsformat.ID
-	record *sealrollup.Record
-	value  []byte
-	vshard uint16
-	// rank is the metric's planner rank (stageKey), or 0 when unranked. The
-	// writer checks order by rank instead of comparing names.
-	rank uint32
+	offset, end int
+	name        uint32 // index in the lane's name list for name-keyed parts
+	rank        uint32
+	vshard      uint16
+}
+
+// A segment borrows the final lane slices through Commit or Abort.
+type plannedSegment struct {
+	tuples  []plannedKV
+	records []sealrollup.Record
+	arena   []byte
+	names   []partsformat.ID
+}
+
+func (s plannedSegment) payload(kv plannedKV) (*sealrollup.Record, []byte) {
+	if kv.end != 0 {
+		return nil, s.arena[kv.offset:kv.end:kv.end]
+	}
+	return &s.records[kv.offset], nil
+}
+
+func (s plannedSegment) name(kv plannedKV) partsformat.ID {
+	return s.names[kv.name]
 }
 
 // plannedRollupPart is one group/partition part: lane segments in lane order,
 // which is key order because lanes own ascending disjoint vshard ranges.
 type plannedRollupPart struct {
 	Spec     partsformat.Spec
-	Segments [][]plannedKV
+	Segments []plannedSegment
 	// Generation is the dictionary generation of an ID-keyed part (each
 	// tuple's rank is then its dictionary ID), 0 for a name-keyed part.
 	Generation uint64
@@ -46,6 +59,7 @@ type rollupOutput struct {
 	byID        bool
 	files       map[string]*[]plannedKV
 	arena       []byte
+	names       []partsformat.ID
 	definitions map[[32]byte][]partsformat.ArchivePolicy
 	coverage    map[string]*rollupCoverage
 	partitions  []int64
@@ -109,9 +123,10 @@ func (r *rollupOutput) appendStage(s *rollupStage, m *PolicyIdentity, batches []
 		r.coverage = map[string]*rollupCoverage{}
 	}
 	group := string(m.policy.Group)
-	var name partsformat.ID
+	var name uint32
 	if !r.byID {
-		name = m.metricName()
+		name = uint32(len(r.names))
+		r.names = append(r.names, m.metricName())
 	}
 	vshard := m.vshard
 	var rank uint32
@@ -164,7 +179,8 @@ func (r *rollupOutput) appendStage(s *rollupStage, m *PolicyIdentity, batches []
 	r.partitions = partitions
 	start := len(r.arena)
 	r.arena = m.appendMetadata(r.arena, m.metadataScalars(s.next))
-	metadata := r.arena[start:len(r.arena):len(r.arena)]
+	end := len(r.arena)
+	base := int(s.record)
 	for _, partition := range partitions {
 		filePtr, coverage := r.file(r.fileID(group, partition))
 		physicalPart := part
@@ -208,10 +224,10 @@ func (r *rollupOutput) appendStage(s *rollupStage, m *PolicyIdentity, batches []
 			}
 			for ; v < len(versions) && (versions[v].Archive < record.Archive || versions[v].Archive == record.Archive && versions[v].Slot <= record.Slot); v++ {
 				if versions[v].Archive == record.Archive && versions[v].Slot == record.Slot {
-					file = append(file, plannedKV{name: name, record: &versions[v], vshard: vshard, rank: rank})
+					file = append(file, plannedKV{name: name, offset: base + len(records) + v, vshard: vshard, rank: rank})
 				}
 			}
-			file = append(file, plannedKV{name: name, record: record, vshard: vshard, rank: rank})
+			file = append(file, plannedKV{name: name, offset: base + i, vshard: vshard, rank: rank})
 			expiry.data(rollupRecordExpiry(schema, *record))
 			coverage.spec.MinTime = min(coverage.spec.MinTime, record.Sample.Time)
 			coverage.spec.MaxTime = max(coverage.spec.MaxTime, record.Sample.Time)
@@ -219,7 +235,7 @@ func (r *rollupOutput) appendStage(s *rollupStage, m *PolicyIdentity, batches []
 			coverage.spec.Source.MaxOrder = max(coverage.spec.Source.MaxOrder, record.Order)
 		}
 		coverage.spec.MinExpiry, coverage.spec.MaxExpiry = expiry.min, expiry.max
-		file = append(file, plannedKV{name: name, value: metadata, vshard: vshard, rank: rank})
+		file = append(file, plannedKV{name: name, offset: start, end: end, vshard: vshard, rank: rank})
 		*filePtr = file
 	}
 
@@ -228,7 +244,6 @@ func (r *rollupOutput) appendStage(s *rollupStage, m *PolicyIdentity, batches []
 
 func (r *rollupOutput) release() {
 	for _, file := range r.files {
-		clear(*file)
 		*file = (*file)[:0]
 	}
 	r.curFileID, r.curFile, r.curCoverage = "", nil, nil
@@ -237,6 +252,8 @@ func (r *rollupOutput) release() {
 		c.spec.Policies = nil
 	}
 	r.arena = r.arena[:0]
+	clear(r.names)
+	r.names = r.names[:0]
 }
 
 // Each lane owns a disjoint routed key range, planner workspace and output
@@ -282,24 +299,19 @@ func (r *coreRollups) planStages(part partsformat.PartID) (coreSealPlan, error) 
 					return
 				}
 				s.next.Frontier.Order, s.next.Frontier.MaxTime = plan.Next.Order, plan.Next.MaxTime
-				// A plan that fit was written in place. Otherwise the full
-				// chunk stays put (tuples point into it) and a chunk twice as
-				// large takes this plan.
 				n := len(plan.Records)
-				if n > cap(lane.records)-start {
-					lane.chunks, lane.bases = append(lane.chunks, lane.records), append(lane.bases, lane.base)
-					lane.base += uint32(start)
-					lane.records = append(make([]sealrollup.Record, 0, max(2*cap(lane.records), n, 1024)), plan.Records...)
-					start = 0
-				} else {
-					lane.records = lane.records[:start+n]
-				}
-				if uint64(lane.base)+uint64(start+n) > math.MaxUint32 {
+				if uint64(start)+uint64(n) > math.MaxUint32 {
 					lane.err = errors.New("too many planned rollup records")
 					return
 				}
+				// RouteInto writes in place if the remaining capacity fits.
+				if n <= cap(lane.records)-start {
+					lane.records = lane.records[:start+n]
+				} else {
+					lane.records = append(lane.records, plan.Records...)
+				}
 				winners := n - plan.Versions
-				s.record, s.records, s.versions = lane.base+uint32(start), uint32(winners), uint32(plan.Versions)
+				s.record, s.records, s.versions = uint32(start), uint32(winners), uint32(plan.Versions)
 				// Build while this metric's policy, metadata and batches are hot.
 				// The lane still retains all arenas until the owner joins ingest.
 				if lane.err = lane.output.appendStage(s, m, batches, lane.records[start:start+winners:start+winners], lane.records[start+winners:start+n:start+n], part, r.stage); lane.err != nil {
@@ -320,7 +332,7 @@ func (r *coreRollups) planStages(part partsformat.PartID) (coreSealPlan, error) 
 		}
 	}
 	if r.files == nil {
-		r.files = map[string][][]plannedKV{}
+		r.files = map[string][]plannedSegment{}
 	}
 	if r.coverage == nil {
 		r.coverage = map[string]*rollupCoverage{}
@@ -334,7 +346,9 @@ func (r *coreRollups) planStages(part partsformat.PartID) (coreSealPlan, error) 
 				continue
 			}
 			// Segments reference lane storage, valid through Commit/Abort.
-			r.files[group] = append(r.files[group], *file)
+			r.files[group] = append(r.files[group], plannedSegment{
+				tuples: *file, records: lane.records, arena: lane.output.arena, names: lane.output.names,
+			})
 			src := lane.output.coverage[group]
 			dst := r.coverage[group]
 			if dst == nil {

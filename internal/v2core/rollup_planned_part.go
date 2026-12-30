@@ -18,9 +18,11 @@ func writePlannedRollupTuples(path string, part plannedRollupPart) (v2part.Descr
 	var shards []uint16
 	for _, segment := range part.Segments {
 		next := 0
-		for i, kv := range segment {
+		for i, kv := range segment.tuples {
 			if i == next {
-				orders, n := sealOrderEncoding(len(segment)-i, func(j int) (*sealrollup.Record, []byte) { return segment[i+j].record, segment[i+j].value }, part.Spec.Source.Seq != 0)
+				orders, n := sealOrderEncoding(len(segment.tuples)-i, func(j int) (*sealrollup.Record, []byte) {
+					return segment.payload(segment.tuples[i+j])
+				}, part.Spec.Source.Seq != 0)
 				next = i + n
 				if err = w.SetOrderEncoding(orders); err != nil {
 					return v2part.Descriptor{}, err
@@ -32,12 +34,13 @@ func writePlannedRollupTuples(path string, part plannedRollupPart) (v2part.Descr
 			// Ranks order tuples within a segment; each segment's first tuple
 			// is checked against the previous segment by name.
 			rank := kv.rank
+			record, value := segment.payload(kv)
 			if part.Generation != 0 {
 				// An ID-keyed tuple's rank is its dictionary ID.
-				if kv.record != nil {
-					err = w.SetPlannedIDRecord(kv.vshard, rank, kv.record)
+				if record != nil {
+					err = w.SetPlannedIDRecord(kv.vshard, rank, record)
 				} else {
-					err = w.SetPlannedIDMetadata(kv.vshard, rank, kv.value)
+					err = w.SetPlannedIDMetadata(kv.vshard, rank, value)
 				}
 				if err != nil {
 					return v2part.Descriptor{}, err
@@ -47,10 +50,11 @@ func writePlannedRollupTuples(path string, part plannedRollupPart) (v2part.Descr
 			if i == 0 {
 				rank = 0
 			}
-			if kv.record != nil {
-				err = w.SetPlannedRecord(kv.vshard, rank, kv.name, kv.record)
+			name := segment.name(kv)
+			if record != nil {
+				err = w.SetPlannedRecord(kv.vshard, rank, name, record)
 			} else {
-				err = w.SetPlannedMetadata(kv.vshard, rank, kv.name, kv.value)
+				err = w.SetPlannedMetadata(kv.vshard, rank, name, value)
 			}
 			if err != nil {
 				return v2part.Descriptor{}, err

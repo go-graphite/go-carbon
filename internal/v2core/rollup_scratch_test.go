@@ -259,6 +259,7 @@ func (r *coreRollups) retainedScratchBytes() int {
 		for _, file := range lane.output.files {
 			n += cap(*file) * int(unsafe.Sizeof(plannedKV{}))
 		}
+		n += cap(lane.output.names) * int(unsafe.Sizeof(v2part.ID("")))
 	}
 	return n
 }
@@ -290,7 +291,7 @@ func TestSealScratchOutstandingPlans(t *testing.T) {
 				var buf bytes.Buffer
 				for _, part := range p.Parts {
 					for _, segment := range part.Segments {
-						for _, kv := range segment {
+						for kv := range segment.decoded() {
 							fmt.Fprintf(&buf, "%s:%x;", kv.name, kv.value)
 							if kv.record != nil {
 								fmt.Fprintf(&buf, "%+v;", *kv.record)

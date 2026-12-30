@@ -33,7 +33,7 @@ func retainYoungPart(plan plannedRollupPart) (youngPart, error) {
 	v2part.RegisterPolicies(plan.Spec.Policies)
 	var records, metrics, envelopeBytes int
 	for _, segment := range plan.Segments {
-		for _, kv := range segment {
+		for kv := range segment.decoded() {
 			if kv.record == nil {
 				metrics++
 				envelopeBytes += len(kv.value)
@@ -50,7 +50,7 @@ func retainYoungPart(plan plannedRollupPart) (youngPart, error) {
 	}
 	p.descriptor.DictGeneration = plan.Generation
 	for _, segment := range plan.Segments {
-		for _, kv := range segment {
+		for kv := range segment.decoded() {
 			if kv.record != nil {
 				p.records = append(p.records, *kv.record)
 				continue

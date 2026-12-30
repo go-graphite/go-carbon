@@ -47,7 +47,7 @@ func packYoungPart(plan plannedRollupPart, scratch *[]byte) (*packedYoungPart, e
 	d.Coverage.Policies = slices.Clone(d.Coverage.Policies)
 	var tuples int
 	for _, segment := range plan.Segments {
-		tuples += len(segment)
+		tuples += len(segment.tuples)
 	}
 	slab := slices.Grow((*scratch)[:0], tuples*10)
 	partTime := d.Coverage.MaxTime
@@ -59,8 +59,8 @@ func packYoungPart(plan plannedRollupPart, scratch *[]byte) (*packedYoungPart, e
 	var policy *v2part.SealedPolicy
 	for _, segment := range plan.Segments {
 		start := 0
-		for i, kv := range segment {
-			if kv.record != nil {
+		for i, kv := range segment.tuples {
+			if kv.end == 0 {
 				continue
 			}
 			// Reserve zero as the start of the delta stream. Dictionary ID
@@ -69,7 +69,8 @@ func packYoungPart(plan plannedRollupPart, scratch *[]byte) (*packedYoungPart, e
 			if key <= prior {
 				return nil, errYoungPacked
 			}
-			md, slim, err := decodeRollupMetadataHeader(kv.value)
+			_, value := segment.payload(kv)
+			md, slim, err := decodeRollupMetadataHeader(value)
 			if err != nil || !slim {
 				return nil, errors.New("packed young part requires slim metadata")
 			}
@@ -102,8 +103,8 @@ func packYoungPart(plan plannedRollupPart, scratch *[]byte) (*packedYoungPart, e
 				slab = appendRollupScalars(slab, &md, d.Source.MinOrder, partTime)
 			} else {
 				slab = append(slab, 0)
-				slab = binary.AppendUvarint(slab, uint64(len(kv.value)))
-				slab = append(slab, kv.value...)
+				slab = binary.AppendUvarint(slab, uint64(len(value)))
+				slab = append(slab, value...)
 				if md.Frontier.Policy != policy.Digest {
 					resolved, ok := v2part.ResolvePolicy(md.Frontier.Policy)
 					if !ok {
@@ -112,12 +113,11 @@ func packYoungPart(plan plannedRollupPart, scratch *[]byte) (*packedYoungPart, e
 					config = &resolved.Config
 				}
 			}
-			rows := segment[start:i]
+			rows := segment.tuples[start:i]
 			var orders v2part.OrderEncoding
 			if len(rows) > 1 && d.Source.Seq != 0 && summaryPolicy(*config, &md) {
 				orders, _ = sealOrderEncoding(i-start+1, func(j int) (*sealrollup.Record, []byte) {
-					kv := segment[start+j]
-					return kv.record, kv.value
+					return segment.payload(segment.tuples[start+j])
 				}, true)
 			}
 			if orders == v2part.SummaryOrders {
@@ -126,7 +126,7 @@ func packYoungPart(plan plannedRollupPart, scratch *[]byte) (*packedYoungPart, e
 			var runOrder uint64
 			raw := config.Archives[0]
 			for j, row := range rows {
-				r := row.record
+				r := &segment.records[row.offset]
 				stamp := r.Sample.Time
 				if stamp < math.MinInt64/4 || stamp > math.MaxInt64/4 {
 					return nil, errYoungPacked
@@ -138,7 +138,7 @@ func packYoungPart(plan plannedRollupPart, scratch *[]byte) (*packedYoungPart, e
 					if j%v2part.MaxDenseSlots == 0 {
 						runOrder = 0
 						for _, item := range rows[j:min(j+v2part.MaxDenseSlots, len(rows))] {
-							runOrder = max(runOrder, item.record.Order)
+							runOrder = max(runOrder, segment.records[item.offset].Order)
 						}
 					}
 					order = runOrder
@@ -157,7 +157,7 @@ func packYoungPart(plan plannedRollupPart, scratch *[]byte) (*packedYoungPart, e
 			}
 			start = i + 1
 		}
-		if start != len(segment) {
+		if start != len(segment.tuples) {
 			return nil, errors.New("packed young metric lacks an envelope")
 		}
 	}

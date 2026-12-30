@@ -327,7 +327,7 @@ func sealSweepCapture(plan coreSealPlan, err error, dir, side string, seal int, 
 		o.specs, o.scopes = append(o.specs, fmt.Sprintf("%+v", spec)), append(o.scopes, spec.Scope)
 		nonEmpty := 0
 		for _, seg := range part.Segments {
-			if len(seg) > 0 {
+			if len(seg.tuples) > 0 {
 				nonEmpty++
 			}
 		}
@@ -336,7 +336,11 @@ func sealSweepCapture(plan coreSealPlan, err error, dir, side string, seal int, 
 		}
 		var names []string
 		var recs, envs []sealSweepTuple
-		for _, kv := range slices.Concat(part.Segments...) {
+		var tuples []decodedPlannedKV
+		for _, segment := range part.Segments {
+			tuples = slices.AppendSeq(tuples, segment.decoded())
+		}
+		for _, kv := range tuples {
 			if len(names) == 0 || names[len(names)-1] != string(kv.name) {
 				names = append(names, string(kv.name))
 			}

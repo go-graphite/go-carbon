@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 
@@ -118,7 +117,7 @@ type coreRollups struct {
 	seen       []uint64
 	samples    []sealrollup.Sample
 	batches    []sealrollup.Batch
-	files      map[string][][]plannedKV
+	files      map[string][]plannedSegment
 	arena      []byte
 	scratch    *rollupScratch // held from planParts through Commit/Abort
 	pending    bool
@@ -584,28 +583,16 @@ type rollupPlannerLane struct {
 	counts    []int
 	output    rollupOutput
 	workspace sealrollup.Workspace
-	// records is the current chunk of the lane's record arena; tuples point
-	// into it, so a chunk never moves during a plan. A plan that does not fit
-	// starts a chunk twice as large; full chunks wait in chunks, base is the
-	// arena index of records[0], and release sizes one chunk for the total.
+	// Tuple offsets keep this arena free to grow until the plan is complete.
 	records []sealrollup.Record
-	chunks  [][]sealrollup.Record
-	bases   []uint32
-	base    uint32
 	err     error
 }
 
 // stageRecords returns the slot winners this lane planned for s. Its capacity
 // extends over the stage's superseded versions, which only part files hold.
 func (l *rollupPlannerLane) stageRecords(s *rollupStage) []sealrollup.Record {
-	i, c := s.record, l.records
-	if i < l.base {
-		k := sort.Search(len(l.bases), func(k int) bool { return l.bases[k] > i }) - 1
-		i, c = i-l.bases[k], l.chunks[k]
-	} else {
-		i -= l.base
-	}
-	return c[i : i+s.records : i+s.records+s.versions]
+	i := s.record
+	return l.records[i : i+s.records : i+s.records+s.versions]
 }
 
 func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {

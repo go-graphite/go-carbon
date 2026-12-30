@@ -125,7 +125,7 @@ func validateCoreSealPlan(p coreSealPlan) error {
 	for _, part := range p.Parts {
 		empty := true
 		for _, segment := range part.Segments {
-			empty = empty && len(segment) == 0
+			empty = empty && len(segment.tuples) == 0
 		}
 		if empty {
 			return errors.New("empty planned rollup part")
