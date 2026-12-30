@@ -25,7 +25,7 @@ func (r *HistoryReader) SelectEncodedHistory(ctx context.Context, req prom.Selec
 	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
 	var rows []prom.SelectSeries
 	var handled bool
-	err := r.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
+	err := r.visitLimitedSelectBlocks(ctx, req, limits, func(plan selectPlan, blocks []*mimirblocks.Block) error {
 		var err error
 		rows, handled, err = selectEncodedHistoryBlocks(ctx, blocks, plan, &accounting, req.KeepSourceSeries)
 		return err

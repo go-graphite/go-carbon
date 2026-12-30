@@ -33,7 +33,7 @@ func (r *HistoryReader) SelectGroupedRangeInProcess(ctx context.Context, req pro
 	var rows []prom.SelectSeries
 	var result *prom.RangeResult
 	var encoded bool
-	err := r.visitSelectBlocks(ctx, raw, func(plan selectPlan, blocks []*mimirblocks.Block) error {
+	err := r.visitLimitedSelectBlocks(ctx, raw, limits, func(plan selectPlan, blocks []*mimirblocks.Block) error {
 		matching := 0
 		for _, block := range blocks {
 			if block.Overlaps(plan.window.start, plan.window.end) {

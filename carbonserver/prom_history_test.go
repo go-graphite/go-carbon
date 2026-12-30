@@ -258,7 +258,9 @@ func TestPromHistoryCacheSelectLimits(t *testing.T) {
 	}
 	before, after := limited(""), limited("1")
 	if before.Code != http.StatusBadRequest || after.Code != before.Code ||
-		!bytes.Equal(before.Body.Bytes(), after.Body.Bytes()) || after.Header().Get(promCacheVersionHeader) != "" {
+		!bytes.Equal(before.Body.Bytes(), after.Body.Bytes()) || after.Header().Get(promCacheVersionHeader) != "" ||
+		before.Header().Get("X-History-Rejected-Chunk-Series-Index") != "" ||
+		after.Header().Get("X-History-Rejected-Chunk-Series-Index") != "" {
 		t.Fatalf("versioned Select bypassed the fetch limit: %d %q vs %d %q", before.Code, before.Body, after.Code, after.Body)
 	}
 }
