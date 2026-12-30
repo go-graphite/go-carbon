@@ -487,7 +487,8 @@ func (app *App) startV2() error {
 	}
 	if dict != nil {
 		v.wg.Go(func() {
-			v.catalog.setEarlyScopePrefixFilter(dict.PrepareScopePrefixFilter(runtime.GOMAXPROCS(0)))
+			// Leave CPU for the listener and discovery while this scan runs.
+			v.catalog.setEarlyScopePrefixFilter(dict.PrepareScopePrefixFilter(runtime.GOMAXPROCS(0) / 2))
 		})
 	}
 	l, err := net.Listen("tcp", c.Tcp.Listen)
