@@ -111,7 +111,7 @@ func (cw CoreWriter) Format() string {
 	return fmt.Sprintf("%s-sst-v1:%x", v2part.DenseEncoding, identity)
 }
 func (cw CoreWriter) Write(ctx context.Context, dir string, rows []Record) ([]string, error) {
-	slices.SortFunc(rows, func(a, b Record) int { return bytes.Compare(a.Key, b.Key) })
+	slices.SortFunc(rows, compareRecords)
 	type scope struct {
 		group     v2part.Group
 		partition int64
@@ -156,13 +156,7 @@ func (cw CoreWriter) Write(ctx context.Context, dir string, rows []Record) ([]st
 			return nil, err
 		}
 		desc := name + ".descriptor"
-		f, err := os.OpenFile(filepath.Join(dir, desc), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return nil, err
-		}
-		_, err = f.Write(b)
-		err = errors.Join(err, f.Sync(), f.Close())
-		if err != nil {
+		if err := writeSynced(filepath.Join(dir, desc), b); err != nil {
 			return nil, err
 		}
 		paths = append(paths, name, desc)

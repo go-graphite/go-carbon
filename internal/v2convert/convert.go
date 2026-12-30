@@ -128,81 +128,100 @@ func ConvertSST(ctx context.Context, source string, o Options) (receipt Receipt,
 	if stats.RangeDeletes != 0 || stats.RangeKeys != 0 {
 		return receipt, errors.New("range records require a resolved source snapshot")
 	}
-	receipt = Receipt{Version: 1, Source: filepath.Base(source), SourceSHA: sum, Adapter: o.Adapter.Format(), Writer: o.Writer.Format(), InputBytes: n, Entries: uint64(len(records)), LogicalDigest: stats.Digest}
-	slices.SortFunc(records, func(a, b Record) int { return bytes.Compare(a.Key, b.Key) })
+	receipt = Receipt{Version: 1, Source: filepath.Base(source), SourceSHA: sum, Adapter: o.Adapter.Format(), Writer: o.Writer.Format(), InputBytes: n, Entries: uint64(len(records))}
+	slices.SortFunc(records, compareRecords)
+	receipt.Files, receipt.LogicalDigest, err = writeVerified(ctx, stage, o.Writer, records)
+	if err != nil {
+		return receipt, err
+	}
+	if o.Checkpoint != nil {
+		if err := o.Checkpoint("files"); err != nil {
+			return receipt, err
+		}
+	}
+	return receipt, publishReceipt(stage, final, receipt, o.Checkpoint)
+}
+
+func compareRecords(a, b Record) int { return bytes.Compare(a.Key, b.Key) }
+
+// writeVerified proves an exact, duplicate-free readback of the sorted logical
+// records and returns the immutable files and digest for the conversion receipt.
+func writeVerified(ctx context.Context, stage string, writer Writer, records []Record) ([]File, string, error) {
 	expected := sha256.New()
 	for _, r := range records {
 		hashEntry(expected, Entry{Key: r.Key, Value: r.Value})
 	}
-	receipt.LogicalDigest = hex.EncodeToString(expected.Sum(nil))
-	paths, err := o.Writer.Write(ctx, stage, records)
+	paths, err := writer.Write(ctx, stage, records)
 	if err != nil {
-		return receipt, err
+		return nil, "", err
 	}
 	if len(records) > 0 && len(paths) == 0 {
-		return receipt, errors.New("writer produced no files")
+		return nil, "", errors.New("writer produced no files")
 	}
+	var files []File
 	seen := map[string]bool{}
 	for _, path := range paths {
 		if filepath.Base(path) != path || path == "." || path == "receipt.json" || strings.HasPrefix(path, ".") || seen[path] {
-			return receipt, errors.New("invalid or duplicate writer path")
+			return nil, "", errors.New("invalid or duplicate writer path")
 		}
 		seen[path] = true
-		sum, size, e := FileSum(filepath.Join(stage, path))
-		if e != nil {
-			return receipt, e
+		sum, size, err := FileSum(filepath.Join(stage, path))
+		if err != nil {
+			return nil, "", err
 		}
-		receipt.Files = append(receipt.Files, File{path, sum, size})
+		files = append(files, File{path, sum, size})
 	}
 	seenRows := make([]bool, len(records))
-	var count uint64
-	for _, file := range receipt.Files {
-		if err = o.Writer.Read(ctx, filepath.Join(stage, file.Name), func(r Record) error {
-			i, ok := slices.BinarySearchFunc(records, r, func(a, b Record) int { return bytes.Compare(a.Key, b.Key) })
+	count := 0
+	mismatch := errors.New("writer readback differs from transformed source")
+	for _, file := range files {
+		if err := writer.Read(ctx, filepath.Join(stage, file.Name), func(r Record) error {
+			i, ok := slices.BinarySearchFunc(records, r, compareRecords)
 			if !ok || seenRows[i] || !sameValue(r.Key, records[i].Value, r.Value) {
-				return errors.New("writer readback differs from transformed source")
+				return mismatch
 			}
 			seenRows[i] = true
 			count++
 			return nil
 		}); err != nil {
-			return receipt, err
+			return nil, "", err
 		}
 	}
-	if count != receipt.Entries {
-		return receipt, errors.New("writer readback differs from transformed source")
+	if count != len(records) {
+		return nil, "", mismatch
 	}
-	if o.Checkpoint != nil {
-		if err = o.Checkpoint("files"); err != nil {
-			return receipt, err
-		}
-	}
+	return files, hex.EncodeToString(expected.Sum(nil)), nil
+}
+
+func publishReceipt(stage, final string, receipt any, checkpoint func(string) error) error {
 	data, err := json.MarshalIndent(receipt, "", "  ")
 	if err != nil {
-		return receipt, err
+		return err
 	}
-	f, err := os.OpenFile(filepath.Join(stage, "receipt.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return receipt, err
+	if err := writeSynced(filepath.Join(stage, "receipt.json"), data); err != nil {
+		return err
 	}
-	_, err = f.Write(data)
-	err = errors.Join(err, f.Sync(), f.Close())
-	if err != nil {
-		return receipt, err
+	if err := syncDir(stage); err != nil {
+		return err
 	}
-	if err = syncDir(stage); err != nil {
-		return receipt, err
-	}
-	if o.Checkpoint != nil {
-		if err = o.Checkpoint("receipt"); err != nil {
-			return receipt, err
+	if checkpoint != nil {
+		if err := checkpoint("receipt"); err != nil {
+			return err
 		}
 	}
-	if err = os.Rename(stage, final); err != nil {
-		return receipt, err
+	if err := os.Rename(stage, final); err != nil {
+		return err
 	}
-	err = syncDir(o.Directory)
-	return receipt, err
+	return syncDir(filepath.Dir(final))
+}
+
+func writeSynced(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Sync(), f.Close())
 }
 func syncDir(path string) error {
 	f, e := os.Open(path)

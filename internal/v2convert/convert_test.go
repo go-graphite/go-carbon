@@ -152,6 +152,37 @@ func TestRejectLossyWriterAndMemoryOverflow(t *testing.T) {
 		}
 	}
 }
+
+type changedReadbackWriter struct{ CoreWriter }
+
+func (w changedReadbackWriter) Read(ctx context.Context, path string, yield func(Record) error) error {
+	return w.CoreWriter.Read(ctx, path, func(r Record) error {
+		key, err := v2part.Decode(r.Key)
+		if err != nil {
+			return err
+		}
+		if key.Archive != v2part.MetadataArchive {
+			r.Value = bytes.Clone(r.Value)
+			r.Value[len(r.Value)-1] ^= 1
+		}
+		return yield(r)
+	})
+}
+
+func TestConvertRefusesChangedReadbackWithMatchingKeys(t *testing.T) {
+	source, _ := fixture(t)
+	dir := t.TempDir()
+	o := Options{Directory: dir, PartBytes: 1 << 20, Adapter: CoreRecords{}, Writer: changedReadbackWriter{testWriter()}}
+	_, err := ConvertSST(context.Background(), source, o)
+	if err == nil || err.Error() != "writer readback differs from transformed source" {
+		t.Fatalf("conversion accepted changed values: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("failed conversion left output: %v, %v", entries, err)
+	}
+}
+
 func TestRejectNativeAndUnresolvedInput(t *testing.T) {
 	if _, e := (CoreRecords{}).Convert(Entry{Key: []byte("m/native"), Value: []byte("native")}); e == nil {
 		t.Fatal("native accepted as GCP3")
