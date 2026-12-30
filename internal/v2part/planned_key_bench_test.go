@@ -37,7 +37,7 @@ func BenchmarkDensePlannedKey(b *testing.B) {
 				if j == 0 {
 					w.havePrev = false
 				}
-				if _, err := w.plannedKey(shards[j], uint32(j+1), names[j], 0, 0); err != nil {
+				if _, err := w.plannedKey(shards[j], uint32(j+1), names[j], 0, 0, false); err != nil {
 					b.Fatal(err)
 				}
 			}
