@@ -263,6 +263,54 @@ func TestColdArchiveSamplesAlternateOrigins(t *testing.T) {
 	}
 }
 
+func TestWrappedArchiveSamplesReuseCopiedPredecessor(t *testing.T) {
+	dir := t.TempDir()
+	db, err := pebble.Open(dir, &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Set(rollupDirectoryKey, []byte(dir), pebble.NoSync); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	donor := movePart(t, 1, 99, 100, moveSample(1000, 1), sealrollup.Sample{Time: 1001, Bits: 1 << 63},
+		moveSample(1002, 2), moveSample(1003, 3), moveSample(1004, 4))
+	if _, err := InstallCopiedPart(ctx, db, dir, donor.path, donor.descriptor); err != nil {
+		t.Fatal(err)
+	}
+	ingestLiveMovePart(t, db, movePart(t, 2, 7, 1, moveSample(1000, 10), moveSample(1004, 40)))
+	view := moveIndex(t, db, nil)
+	const name = "move.metric"
+	var got []sealrollup.Sample
+	visit := func(sample sealrollup.Sample) error {
+		got = append(got, sample)
+		return nil
+	}
+	for _, pass := range []string{"cold", "warm"} {
+		got = got[:0]
+		if err := view.ScanWrappedRawArchiveSamples(ctx, name, 4, 2, visit); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 3 || got[0].Time != 1004 || got[0].Bits != math.Float64bits(40) ||
+			got[1].Time != 1000 || got[1].Bits != math.Float64bits(10) ||
+			got[2].Time != 1001 || got[2].Bits != 1<<63 {
+			t.Fatalf("%s wrapped winners = %+v", pass, got)
+		}
+	}
+	if view.cache.count != 2 || len(view.cache.entries[archiveRange{name, 0, 4, 100}]) != 1 ||
+		len(view.cache.entries[archiveRange{name, 0, 0, 2}]) != 1 {
+		t.Fatal("wrapped read did not publish the two ordinary range entries")
+	}
+	got = got[:0]
+	if err := view.ScanArchiveSamples(ctx, name, 0, 1, 3, visit); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Time != 1001 || got[0].Bits != 1<<63 || got[1].Time != 1002 {
+		t.Fatalf("interior of copied block = %+v", got)
+	}
+}
+
 func TestMoveRangeCacheReusesMixedOrigins(t *testing.T) {
 	dir := t.TempDir()
 	db, err := pebble.Open(dir, &pebble.Options{})
