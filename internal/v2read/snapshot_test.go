@@ -138,7 +138,7 @@ func TestColdSealedRenderMasksOlderSlotEpoch(t *testing.T) {
 		// Slot zero's winner is from a different epoch. It still occupies the
 		// slot and masks the older physical row at the requested timestamp.
 		s, err := testRender(t, source, []Archive{{1, 10}}, 9, 10, 10, 1<<20)
-		if err != nil || s == nil || len(s.Values) != 1 || !s.Occupied[0] || !math.IsNaN(s.Values[0]) {
+		if err != nil || s == nil || len(s.Values) != 1 || !s.Occupied[0] || math.Float64bits(s.Values[0]) != math.Float64bits(math.NaN()) {
 			t.Fatalf("%s render: %+v, %v", pass, s, err)
 		}
 		// The same stale winner also masks slot zero on a wrapping read,
@@ -155,6 +155,98 @@ func TestColdSealedRenderMasksOlderSlotEpoch(t *testing.T) {
 			t.Fatalf("%s expired wrapped winner: %+v, %v", pass, s, err)
 		}
 	}
+}
+
+func TestWinnerScatterAcrossRenderSources(t *testing.T) {
+	t.Parallel()
+	const name = "scatter.metric"
+	const payloadNaN = 0x7ff8000000000042
+	const negativeZero = 1 << 63
+	canonicalNaN := math.Float64bits(math.NaN())
+	policy, err := v2core.EncodeRollupPolicy(v2core.RollupPolicy{
+		Name: name, Group: "test",
+		Config: sealrollup.Config{Method: sealrollup.Last, Archives: []sealrollup.Archive{{Step: 1, Count: 10}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := New(1, 1<<20, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := v2core.Open(t.TempDir(), testConfig(), v2core.Hooks{
+		PublishPending: reader.PublishPending,
+		Now:            func() time.Time { return time.Unix(1, 0) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		reader.Close()
+		if err := engine.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	id := admittedID(t, engine, 7, name, policy)
+	appendPending := func(order uint64, clock int64, rows ...v2core.Row) {
+		t.Helper()
+		for i := range rows {
+			rows[i].ID = id
+			rows[i].Seq = uint64(i + 1)
+		}
+		batch := v2core.Batch{ID: id, Policy: policy, Order: order, Clock: clock, Points: rows}
+		if err := engine.AppendBatches(0, []v2core.Batch{batch}, order, false); err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool {
+			group := reader.owners[0].Load()
+			if group == nil {
+				return false
+			}
+			found := false
+			group.view.Each(func(app *v2core.PendingApplication) bool {
+				found = app.Order == order
+				return !found
+			})
+			return found
+		})
+	}
+	check := func(label string) {
+		t.Helper()
+		// Slots 8, 9, 0, 1, 2, 3 cross the physical ring boundary.
+		// The winner at 28 still occupies slot 8 when rendering the old epoch.
+		want := [...]uint64{canonicalNaN, canonicalNaN, negativeZero, 0, payloadNaN, canonicalNaN}
+		err := reader.FetchMany(t.Context(), []string{name}, 17, 23, 23, func(_ string, s *Series) error {
+			if s == nil || s.From != 18 || s.Until != 24 || s.Step != 1 || len(s.Values) != len(want) || len(s.Occupied) != len(want) {
+				return fmt.Errorf("unexpected series shape: %+v", s)
+			}
+			for i, bits := range want {
+				occupied := i < len(want)-1
+				if got := math.Float64bits(s.Values[i]); got != bits || s.Occupied[i] != occupied {
+					return fmt.Errorf("slot %d: bits=%016x occupied=%t, want %016x/%t", i, got, s.Occupied[i], bits, occupied)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+	}
+	appendPending(1, 22,
+		v2core.Row{Time: 18, Bits: math.Float64bits(1)},
+		v2core.Row{Time: 19, Bits: canonicalNaN},
+		v2core.Row{Time: 20, Bits: negativeZero},
+		v2core.Row{Time: 21, Bits: 0},
+		v2core.Row{Time: 22, Bits: payloadNaN})
+	appendPending(2, 28, v2core.Row{Time: 28, Bits: math.Float64bits(2)})
+	check("pending")
+	if err := engine.AppendBatches(0, nil, 2, true); err != nil {
+		t.Fatal(err)
+	}
+	check("sealed cold")
+	check("sealed warm")
+	appendPending(3, 28, v2core.Row{Time: 20, Bits: negativeZero})
+	check("mixed")
 }
 
 func TestHeadPartBlockMergeExactBits(t *testing.T) {
