@@ -492,6 +492,8 @@ func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logg
 
 	var multiv3 protov3.MultiFetchResponse
 	var multiv2 protov2.MultiFetchResponse
+	var responsesV2 []response
+	var wireSizeV2 int
 
 	metricNames := getUniqueMetricNames(targets)
 	// TODO: pipeline?
@@ -507,9 +509,12 @@ func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logg
 	// than the typical single-series fetch they would overlap with.
 	prepareT0 := time.Now()
 	listener.fetchTargets(ctx, format, targets, metricGlobMap, func(r response) {
-		if format == protoV2Format || format == jsonFormat {
+		switch format {
+		case protoV2Format:
+			responsesV2 = append(responsesV2, r)
+		case jsonFormat:
 			multiv2.Metrics = append(multiv2.Metrics, r.proto2())
-		} else {
+		default:
 			multiv3.Metrics = append(multiv3.Metrics, r.proto3())
 		}
 	})
@@ -522,18 +527,28 @@ func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logg
 		return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
 	}
 
-	if format == protoV2Format || format == jsonFormat {
-		if len(multiv2.Metrics) == 0 && format == protoV2Format {
+	switch format {
+	case protoV2Format:
+		if len(responsesV2) == 0 {
 			return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
 		}
-
+		metricsFetched = len(responsesV2)
+		for i := range responsesV2 {
+			r := &responsesV2[i]
+			size := renderProtoV2MetricSize(r)
+			metrics = append(metrics, r.Name)
+			valuesFetched += len(r.Values)
+			memoryUsed += size
+			wireSizeV2 += renderProtoV2DelimitedSize(size)
+		}
+	case jsonFormat:
 		metricsFetched = len(multiv2.Metrics)
 		for i := range multiv2.Metrics {
 			metrics = append(metrics, multiv2.Metrics[i].Name)
 			memoryUsed += multiv2.Metrics[i].SizeVT()
 			valuesFetched += len(multiv2.Metrics[i].Values)
 		}
-	} else {
+	default:
 		if len(multiv3.Metrics) == 0 && format == protoV3Format {
 			return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
 		}
@@ -554,7 +569,7 @@ func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logg
 		b, err = marshalRenderJSON(&multiv2)
 	case protoV2Format:
 		contentType = httpHeaders.ContentTypeCarbonAPIv2PB
-		b, err = multiv2.MarshalVT()
+		b, err = marshalRenderProtoV2(responsesV2, wireSizeV2), nil
 	case protoV3Format:
 		contentType = httpHeaders.ContentTypeCarbonAPIv3PB
 		b, err = multiv3.MarshalVT()
