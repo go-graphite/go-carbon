@@ -25,7 +25,7 @@ func copyMoveJournal(client *http.Client, endpoint, source, token string, status
 		if err != nil {
 			return err
 		}
-		err = moveHTTP(client, endpoint, http.MethodPost, "manifest"+query+"&start="+offset, response.Body, &status)
+		err = moveHTTP(context.Background(), client, endpoint, http.MethodPost, "manifest"+query+"&start="+offset, response.Body, &status)
 		if err = errors.Join(err, response.Body.Close()); err != nil {
 			return err
 		}
@@ -35,7 +35,7 @@ func copyMoveJournal(client *http.Client, endpoint, source, token string, status
 	}
 	for status.Journal.TransferFiles < status.PartsTotal {
 		var batch v2daemon.MoveBatch
-		if err := moveHTTP(client, endpoint, http.MethodGet, "batch"+query, nil, &batch); err != nil {
+		if err := moveHTTP(context.Background(), client, endpoint, http.MethodGet, "batch"+query, nil, &batch); err != nil {
 			return err
 		}
 		if len(batch.Files) == 0 {
@@ -55,7 +55,7 @@ func copyMoveJournal(client *http.Client, endpoint, source, token string, status
 		if err != nil {
 			return err
 		}
-		err = moveHTTP(client, endpoint, http.MethodPut, "batch"+query+"&start="+strconv.Itoa(batch.Start), response.Body, &status)
+		err = moveHTTP(context.Background(), client, endpoint, http.MethodPut, "batch"+query+"&start="+strconv.Itoa(batch.Start), response.Body, &status)
 		if err = errors.Join(err, response.Body.Close()); err != nil {
 			return err
 		}
@@ -63,7 +63,7 @@ func copyMoveJournal(client *http.Client, endpoint, source, token string, status
 			return errors.New("move transfer did not advance")
 		}
 	}
-	if err := moveHTTP(client, endpoint, http.MethodPost, "adopt"+query, nil, &status); err != nil {
+	if err := moveHTTP(context.Background(), client, endpoint, http.MethodPost, "adopt"+query, nil, &status); err != nil {
 		return err
 	}
 	return json.NewEncoder(out).Encode(status)

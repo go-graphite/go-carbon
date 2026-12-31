@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,12 +13,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2daemon"
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"golang.org/x/sync/errgroup"
 )
 
 func copiedMoveParts(dir string) ([]v2core.MovePart, error) {
@@ -127,14 +130,15 @@ func moveAdmin(args []string, out io.Writer) error {
 
 func copyMoveWithToken(endpoint, source, id, token string, now int64, mount bool, out io.Writer) error {
 	client := &http.Client{Timeout: 2 * time.Minute}
-	call := func(method, action string, body io.Reader) (status v2daemon.MoveStatus, err error) {
-		err = moveHTTP(client, endpoint, method, action, body, &status)
+	ctx := context.Background()
+	call := func(ctx context.Context, method, action string, body io.Reader) (status v2daemon.MoveStatus, err error) {
+		err = moveHTTP(ctx, client, endpoint, method, action, body, &status)
 		return status, err
 	}
 	var status v2daemon.MoveStatus
 	var err error
 	if id != "" {
-		status, err = call(http.MethodGet, "status?id="+url.QueryEscape(id), nil)
+		status, err = call(ctx, http.MethodGet, "status?id="+url.QueryEscape(id), nil)
 	} else {
 		if source == "" {
 			return errors.New("copy requires --from")
@@ -143,13 +147,13 @@ func copyMoveWithToken(endpoint, source, id, token string, now int64, mount bool
 		err = readMoveSource(client, source, token, "/move-manifest", &manifest)
 		var statusCode partHTTPStatus
 		if errors.As(err, &statusCode) && statusCode == http.StatusNotFound {
-			status, err = beginLegacyMove(client, source, token, now, mount, call)
+			status, err = beginLegacyMove(ctx, client, source, token, now, mount, call)
 		} else if err == nil {
 			body, encodeErr := json.Marshal(v2daemon.MoveJournalRequest{MoveManifest: manifest, Now: now, Mount: mount})
 			if encodeErr != nil {
 				return encodeErr
 			}
-			status, err = call(http.MethodPost, "start", bytes.NewReader(body))
+			status, err = call(ctx, http.MethodPost, "start", bytes.NewReader(body))
 		}
 	}
 	if err != nil {
@@ -165,39 +169,45 @@ func copyMoveWithToken(endpoint, source, id, token string, now int64, mount bool
 	if status.Journal != nil {
 		return copyMoveJournal(client, endpoint, source, token, status, out)
 	}
-	for _, p := range status.Parts {
+	send := func(ctx context.Context, p v2daemon.MoveFileStatus) error {
 		if p.State == "verified" || p.State == "staged" || p.State == "active" {
-			continue
+			return nil
 		}
 		var body io.Reader
-		var response *http.Response
 		if p.State != "received" {
 			if source == "" {
 				return errors.New("unfinished copy requires --from")
 			}
-			response, err = partGet(context.Background(), client, source, "/parts/"+p.Name, token)
+			response, err := partGet(ctx, client, source, "/parts/"+p.Name, token)
 			if err != nil {
 				return err
 			}
+			defer response.Body.Close()
 			body = response.Body
 		}
-		_, err = call(http.MethodPut, "part?id="+url.QueryEscape(status.ID)+"&part="+p.Name, body)
-		if response != nil {
-			response.Body.Close()
-		}
-		if err != nil {
+		_, err := call(ctx, http.MethodPut, "part?id="+url.QueryEscape(status.ID)+"&part="+p.Name, body)
+		return err
+	}
+	if status.CoverageMount {
+		if err = copyCoverageFiles(ctx, status.Parts, send); err != nil {
 			return err
 		}
+	} else {
+		for _, p := range status.Parts {
+			if err = send(ctx, p); err != nil {
+				return err
+			}
+		}
 	}
-	status, err = call(http.MethodPost, "adopt?id="+url.QueryEscape(status.ID), nil)
+	status, err = call(ctx, http.MethodPost, "adopt?id="+url.QueryEscape(status.ID), nil)
 	if err != nil {
 		return err
 	}
 	return json.NewEncoder(out).Encode(status)
 }
 
-func moveHTTP(client *http.Client, endpoint, method, action string, body io.Reader, dst any) error {
-	r, err := http.NewRequest(method, strings.TrimRight(endpoint, "/")+"/admin/v2/move/"+action, body)
+func moveHTTP(ctx context.Context, client *http.Client, endpoint, method, action string, body io.Reader, dst any) error {
+	r, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(endpoint, "/")+"/admin/v2/move/"+action, body)
 	if err != nil {
 		return err
 	}
@@ -222,7 +232,7 @@ func readMoveSource(client *http.Client, source, token, path string, dst any) er
 	return json.NewDecoder(io.LimitReader(response.Body, v2daemon.MoveManifestBytes)).Decode(dst)
 }
 
-func beginLegacyMove(client *http.Client, source, token string, now int64, mount bool, call func(string, string, io.Reader) (v2daemon.MoveStatus, error)) (v2daemon.MoveStatus, error) {
+func beginLegacyMove(ctx context.Context, client *http.Client, source, token string, now int64, mount bool, call func(context.Context, string, string, io.Reader) (v2daemon.MoveStatus, error)) (v2daemon.MoveStatus, error) {
 	var snapshot v2core.PartSnapshot
 	if err := readMoveSource(client, source, token, "/snapshot.json", &snapshot); err != nil {
 		return v2daemon.MoveStatus{}, err
@@ -234,5 +244,27 @@ func beginLegacyMove(client *http.Client, source, token string, now int64, mount
 	if err != nil {
 		return v2daemon.MoveStatus{}, err
 	}
-	return call(http.MethodPost, "begin", bytes.NewReader(b))
+	return call(ctx, http.MethodPost, "begin", bytes.NewReader(b))
+}
+
+// Keep later uploads moving while the receiver verifies a completed SST.
+func copyCoverageFiles(ctx context.Context, files []v2daemon.MoveFileStatus, send func(context.Context, v2daemon.MoveFileStatus) error) error {
+	// Most descriptors are small. Send those early and give the larger
+	// remaining files more time to validate. Either arrival order is valid.
+	const smallFile = 64 << 10
+	slices.SortStableFunc(files, func(a, b v2daemon.MoveFileStatus) int {
+		if a.Size <= smallFile || b.Size <= smallFile {
+			return cmp.Compare(a.Size, b.Size)
+		}
+		return cmp.Compare(b.Size, a.Size)
+	})
+	group, uploadCtx := errgroup.WithContext(ctx)
+	group.SetLimit(4)
+	for _, file := range files {
+		if uploadCtx.Err() != nil {
+			break
+		}
+		group.Go(func() error { return send(uploadCtx, file) })
+	}
+	return group.Wait()
 }

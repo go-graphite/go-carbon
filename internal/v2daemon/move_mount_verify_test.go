@@ -20,7 +20,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func coverageMoveFiles(t *testing.T) ([]byte, v2part.Descriptor) {
+func coverageMoveFiles(t *testing.T, prefix string) ([]byte, v2part.Descriptor) {
 	t.Helper()
 	root := t.TempDir()
 	donor, err := Open(root, Config{Layer: 3, Producers: 1, Shards: 1, SealInterval: time.Hour})
@@ -29,7 +29,8 @@ func coverageMoveFiles(t *testing.T) ([]byte, v2part.Descriptor) {
 	}
 	t.Cleanup(func() { _ = donor.Close() })
 	var apps []Application
-	for i, name := range []v2part.ID{"mount.a", "mount.b", "mount.c"} {
+	for i, suffix := range []string{"a", "b", "c"} {
+		name := v2part.ID(prefix + "." + suffix)
 		policy, err := v2core.EncodeRollupPolicy(v2core.RollupPolicy{
 			Name: name, Group: "test",
 			Config: sealrollup.Config{Method: sealrollup.Sum, Archives: []sealrollup.Archive{{Step: 10, Count: 120}}},
@@ -74,7 +75,12 @@ func coverageMoveFiles(t *testing.T) ([]byte, v2part.Descriptor) {
 }
 
 func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
-	sst, descriptor := coverageMoveFiles(t)
+	sst, descriptor := coverageMoveFiles(t, "mount")
+	goodSST, goodDescriptor := coverageMoveFiles(t, "other")
+	goodSidecar, err := goodDescriptor.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name      string
 		uploadErr string
@@ -86,12 +92,14 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 		{name: "archive-policy", uploadErr: "invalid mounted rollup metadata"},
 		{name: "truncation", uploadErr: "checksum or size mismatch"},
 		{name: "record-order", uploadErr: "mounted record outside source frontier or policy"},
+		{name: "bad-first", uploadErr: "part vshard inventory mismatch"},
+		{name: "bad-last", uploadErr: "part vshard inventory mismatch"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			d := descriptor
 			switch tc.name {
-			case "undeclared-vshard":
+			case "undeclared-vshard", "bad-first", "bad-last":
 				// Keep both key bounds valid so the full walk must find the omitted interior shard.
 				d.VShards = []uint16{d.VShards[0], d.VShards[2]}
 			case "archive-policy":
@@ -143,9 +151,14 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 				return v2core.SnapshotPart{ID: id, SHA256: id, Bytes: int64(len(body))}
 			}
 			sstFile, sidecarFile := file(sst), file(sidecar)
+			files := []v2core.SnapshotPart{sstFile, sidecarFile}
+			goodFile, goodSidecarFile := file(goodSST), file(goodSidecar)
+			if tc.name == "bad-first" || tc.name == "bad-last" {
+				files = append(files, goodFile, goodSidecarFile)
+			}
 			begin, err := json.Marshal(MoveCopyRequest{
 				Now: 1010, Mount: true,
-				Snapshot: v2core.PartSnapshot{Version: 1, Parts: []v2core.SnapshotPart{sstFile, sidecarFile}},
+				Snapshot: v2core.PartSnapshot{Version: 1, Parts: files},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -155,11 +168,46 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 			if err := json.Unmarshal(response.Body.Bytes(), &status); response.Code != http.StatusOK || err != nil {
 				t.Fatalf("begin: %d %s", response.Code, response.Body)
 			}
-			response = send(http.MethodPut, "part?id="+status.ID+"&part="+sidecarFile.ID, sidecar)
-			if response.Code != http.StatusOK {
-				t.Fatalf("descriptor receipt: %d %s", response.Code, response.Body)
+			upload := func(part v2core.SnapshotPart, body []byte) *httptest.ResponseRecorder {
+				return send(http.MethodPut, "part?id="+status.ID+"&part="+part.ID, body)
 			}
-			response = send(http.MethodPut, "part?id="+status.ID+"&part="+sstFile.ID, body)
+			uploadOK := func(part v2core.SnapshotPart, body []byte, want string) {
+				t.Helper()
+				response := upload(part, body)
+				var receipt MoveStatus
+				if err := json.Unmarshal(response.Body.Bytes(), &receipt); response.Code != http.StatusOK || err != nil {
+					t.Fatalf("upload: %d %s", response.Code, response.Body)
+				}
+				for _, f := range receipt.Parts {
+					if f.Name == part.ID && (want == "" || f.State == want) {
+						return
+					}
+				}
+				t.Fatalf("file %s did not reach %s: %+v", part.ID, want, receipt.Parts)
+			}
+			uploadGood := func() {
+				t.Helper()
+				// An SST can arrive before its descriptor. The descriptor
+				// receipt must verify the waiting SST while other files remain.
+				uploadOK(goodFile, goodSST, "received")
+				uploadOK(goodSidecarFile, goodSidecar, "verified")
+				response := send(http.MethodGet, "status?id="+status.ID, nil)
+				var receipt MoveStatus
+				if err := json.Unmarshal(response.Body.Bytes(), &receipt); response.Code != http.StatusOK || err != nil {
+					t.Fatalf("status: %d %s", response.Code, response.Body)
+				}
+				if !slices.ContainsFunc(receipt.Parts, func(file MoveFileStatus) bool {
+					return file.Name == goodFile.ID && file.State == "verified"
+				}) {
+					t.Fatalf("descriptor left the valid SST unverified: %+v", receipt.Parts)
+				}
+			}
+
+			uploadOK(sidecarFile, sidecar, "")
+			if tc.name == "bad-last" {
+				uploadGood()
+			}
+			response = upload(sstFile, body)
 			if tc.uploadErr == "" {
 				if response.Code != http.StatusOK {
 					t.Fatalf("SST receipt: %d %s", response.Code, response.Body)
@@ -168,6 +216,9 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 				t.Fatalf("expected %q, got %d %s", tc.uploadErr, response.Code, response.Body)
 			}
 
+			if tc.name == "bad-first" {
+				uploadGood()
+			}
 			response = send(http.MethodPost, "adopt?id="+status.ID, nil)
 			if tc.name == "valid" {
 				if response.Code != http.StatusOK || !fenced {

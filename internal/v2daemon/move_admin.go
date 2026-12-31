@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -84,15 +85,16 @@ type moveRecord struct {
 // The operation mutex excludes concurrent writers. Status reads the latest
 // published checkpoint without acquiring that mutex.
 type MoveAdmin struct {
-	mu           sync.Mutex
-	root         string
-	store        *Store
-	onOwner      func(int, func() error) error
-	namesVisible func([]string)
-	mountFence   func(func() error) error
-	mountVisible func()
-	rejected     atomic.Uint64
-	journal      *moveJournal
+	mu            sync.Mutex
+	root          string
+	store         *Store
+	onOwner       func(int, func() error) error
+	namesVisible  func([]string)
+	mountFence    func(func() error) error
+	mountVisible  func()
+	rejected      atomic.Uint64
+	coverageScans chan struct{}
+	journal       *moveJournal
 }
 
 // SetNamesVisible attaches the application's discovery projection. Notifications
@@ -112,7 +114,10 @@ func (a *MoveAdmin) EnableCoverageMount(fence func(func() error) error, visible 
 }
 
 func NewMoveAdmin(root string, store *Store, onOwner func(int, func() error) error) *MoveAdmin {
-	a := &MoveAdmin{root: filepath.Join(root, "moves"), store: store, onOwner: onOwner}
+	a := &MoveAdmin{
+		root: filepath.Join(root, "moves"), store: store, onOwner: onOwner,
+		coverageScans: make(chan struct{}, min(8, runtime.GOMAXPROCS(0))),
+	}
 	entries, _ := os.ReadDir(a.root)
 	for _, entry := range entries {
 		if !entry.IsDir() || !validMoveID(entry.Name()) {
@@ -594,16 +599,6 @@ func (a *MoveAdmin) verifyPart(ctx context.Context, m *moveRecord, i int, part v
 	return a.verified(m, i)
 }
 
-func verifyMoveFile(ctx context.Context, m *moveRecord, part v2core.MovePart) error {
-	if m.CoverageMount {
-		started := time.Now()
-		err := v2core.VerifyCoverageMovePart(ctx, part)
-		m.ValidationNanos += time.Since(started).Nanoseconds()
-		return err
-	}
-	return v2core.VerifyMovePart(ctx, part.Path, part.Descriptor, part.Dictionary)
-}
-
 func (a *MoveAdmin) verified(m *moveRecord, i int) error {
 	m.setPartState(i, "verified")
 	m.VerifyCount++
@@ -664,16 +659,17 @@ func (a *MoveAdmin) receive(ctx context.Context, m *moveRecord, i int, body io.R
 		}
 		a.boundary("move-received-part")
 	}
-	return a.verifyReceived(ctx, m)
+	return a.verifyReceived(ctx, m, i)
 }
-func (a *MoveAdmin) verifyReceived(ctx context.Context, m *moveRecord) error {
+func (a *MoveAdmin) verifyReceived(ctx context.Context, m *moveRecord, uploaded int) error {
+	coverageName := m.Parts[uploaded].Name
 	dir := filepath.Join(a.root, m.ID)
 	known := make(map[string]bool, len(m.Request.Parts))
 	for _, p := range m.Request.Parts {
 		known[fmt.Sprintf("%x", p.Descriptor.SHA256)] = true
 	}
 	for i, p := range m.Parts {
-		if p.State != "received" || known[p.Name] || p.Size > v2part.MaxDescriptorBytes {
+		if p.State != "received" || known[p.Name] || p.Size > v2part.MaxDescriptorBytes || m.CoverageMount && i != uploaded {
 			continue
 		}
 		b, e := os.ReadFile(filepath.Join(dir, p.Name+".part"))
@@ -685,6 +681,9 @@ func (a *MoveAdmin) verifyReceived(ctx context.Context, m *moveRecord) error {
 			continue
 		}
 		name := fmt.Sprintf("%x", d.SHA256)
+		if i == uploaded {
+			coverageName = name
+		}
 		if !slices.ContainsFunc(m.Parts, func(q MoveFileStatus) bool { return q.Name == name }) {
 			return errors.New("move descriptor lacks SST")
 		}
@@ -713,14 +712,17 @@ func (a *MoveAdmin) verifyReceived(ctx context.Context, m *moveRecord) error {
 			return e
 		}
 	}
-	if m.CoverageMount {
-		return a.verifyCoverageReceived(ctx, m)
-	}
 	for _, part := range m.Request.Parts {
 		name := fmt.Sprintf("%x", part.Descriptor.SHA256)
+		if m.CoverageMount && name != coverageName {
+			continue
+		}
 		for i, p := range m.Parts {
 			if p.Name != name || p.State != "received" {
 				continue
+			}
+			if m.CoverageMount {
+				return a.verifyCoveragePart(ctx, m, i, part)
 			}
 			if e := a.verifyPart(ctx, m, i, part); e != nil {
 				return e

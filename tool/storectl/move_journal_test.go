@@ -138,13 +138,13 @@ func TestMoveJournalProcessResume(t *testing.T) {
 				client := &http.Client{Timeout: 20 * time.Second}
 				replay := "manifest?id=" + initial.ID + "&start=0"
 				var retried v2daemon.MoveStatus
-				if err := moveHTTP(client, target.addr.HTTP, http.MethodPost, replay, bytes.NewReader(pages["0"]), &retried); err != nil {
+				if err := moveHTTP(t.Context(), client, target.addr.HTTP, http.MethodPost, replay, bytes.NewReader(pages["0"]), &retried); err != nil {
 					t.Fatal(err)
 				}
 				if retried.Journal == nil || *retried.Journal != *before.Journal {
 					t.Fatalf("manifest retry changed progress: %+v", retried.Journal)
 				}
-				if err := moveHTTP(client, target.addr.HTTP, http.MethodPut, "batch?id="+initial.ID+"&start=0", nil, &retried); err != nil {
+				if err := moveHTTP(t.Context(), client, target.addr.HTTP, http.MethodPut, "batch?id="+initial.ID+"&start=0", nil, &retried); err != nil {
 					t.Fatal(err)
 				}
 				if retried.Journal == nil || *retried.Journal != *before.Journal || retried.VerifyCount != before.VerifyCount {
@@ -208,7 +208,7 @@ func TestMoveChunkManifestBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := moveHTTP(source.Client(), target.addr.HTTP, http.MethodPost, action, bytes.NewReader(b), &started); err == nil {
+	if err := moveHTTP(t.Context(), source.Client(), target.addr.HTTP, http.MethodPost, action, bytes.NewReader(b), &started); err == nil {
 		t.Fatal("receiver accepted mutated manifest")
 	}
 	if err := copyMoveWithToken(target.addr.HTTP, source.URL, started.ID, "secret", 0, false, io.Discard); err != nil {

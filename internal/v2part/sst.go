@@ -236,6 +236,7 @@ func VerifyStream(ctx context.Context, dst io.Writer, src io.Reader, d Descripto
 
 func verifyStream(ctx context.Context, dst io.Writer, src io.Reader, d Descriptor) error {
 	h := sha256.New()
+	out := io.MultiWriter(dst, h)
 	buf := make([]byte, 256<<10)
 	var total uint64
 	for {
@@ -247,7 +248,7 @@ func verifyStream(ctx context.Context, dst io.Writer, src io.Reader, d Descripto
 			if uint64(n) > d.Bytes-total {
 				return errors.New("part exceeds declared size")
 			}
-			if _, e := io.Copy(io.MultiWriter(dst, h), bytes.NewReader(buf[:n])); e != nil {
+			if _, e := out.Write(buf[:n]); e != nil {
 				return e
 			}
 			total += uint64(n)
