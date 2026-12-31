@@ -44,16 +44,50 @@ type Versions struct {
 	timeFirst bool
 	c         Config
 	recs      []Version
-	orders    []uint64                   // distinct stored orders, ascending
-	bySlot    []map[int64][]int          // level -> physical slot -> stored versions
-	wins      []map[int64]map[int64]bool // level -> physical slot -> window starts with events/versions
-	events    []map[int64][]int          // level -> window start -> raw-version indices below the level, one per order
-	absent    map[[2]int64]uint64        // (level, window) -> newest absence marker
-	passes    map[uint64][]Version       // order -> raw versions (and ghosts) its pass wrote
-	memoC     map[[2]uint64]bool         // (order, level) -> the pass wrote at that level
-	memoV     map[[3]int64]slotValue     // (level, window, asOf)
-	memoS     map[[3]int64]slotValue     // (level, slot, asOf)
+	orders    []uint64                // distinct stored orders, ascending
+	slots     []map[int64]versionSlot // level -> physical slot
+	events    []map[int64][]int       // level -> window start -> raw-version indices below the level, one per order
+	absent    map[[2]int64]uint64     // (level, window) -> newest absence marker
+	passes    map[uint64][]Version    // order -> raw versions (and ghosts) its pass wrote
+	memoC     map[[2]uint64]bool      // (order, level) -> the pass wrote at that level
+	memoV     map[[3]int64]slotValue  // (level, window, asOf)
+	memoS     map[[3]int64]slotValue  // (level, slot, asOf)
 	stats     struct{ walks, deepWalks int }
+}
+
+// Most slots hold one stored version and one window epoch. Keep those
+// inline and allocate overflow only for another version or epoch.
+type versionSlot struct {
+	window int64
+	record int // index into recs plus one, or zero when no version is stored
+	more   *versionSlotOverflow
+}
+
+type versionSlotOverflow struct {
+	records []int
+	windows map[int64]struct{}
+}
+
+func (s versionSlot) recordIndices(yield func(int) bool) {
+	if s.record != 0 && yield(s.record-1) && s.more != nil {
+		for _, i := range s.more.records {
+			if !yield(i) {
+				return
+			}
+		}
+	}
+}
+
+// windows visits the window starts with events or versions. The caller has
+// already found this entry in the slot map.
+func (s versionSlot) windows(yield func(int64) bool) {
+	if yield(s.window) && s.more != nil {
+		for w := range s.more.windows {
+			if !yield(w) {
+				return
+			}
+		}
+	}
 }
 
 type slotValue struct {
@@ -179,10 +213,10 @@ func WriteDown(c Config, recs []Version, gone func(int) bool) (keep []bool, mats
 		keep[i] = true
 	}
 	dropped := false
-	for _, m := range f.bySlot {
-		for _, idx := range m {
-			win := idx[0]
-			for _, i := range idx[1:] {
+	for _, m := range f.slots {
+		for _, entry := range m {
+			win := entry.record - 1
+			for i := range entry.recordIndices {
 				r, b := recs[i], recs[win]
 				if r.Class == b.Class && r.Seq == b.Seq && r.Time == b.Time && r.Order == b.Order {
 					if r.Mat && !b.Mat {
@@ -192,7 +226,7 @@ func WriteDown(c Config, recs []Version, gone func(int) bool) (keep []bool, mats
 					win = i
 				}
 			}
-			for _, i := range idx {
+			for i := range entry.recordIndices {
 				if i != win {
 					drop(i)
 					dropped = true
@@ -262,8 +296,10 @@ func WriteDown(c Config, recs []Version, gone func(int) bool) (keep []bool, mats
 	for len(queue) > 0 {
 		k := queue[0]
 		queue = queue[1:]
-		for w := range f.wins[k.l][k.s] {
-			addParents(k.l, w)
+		if entry, ok := f.slots[k.l][k.s]; ok {
+			for w := range entry.windows {
+				addParents(k.l, w)
+			}
 		}
 	}
 	top := uint64(math.MaxUint64)
@@ -327,18 +363,39 @@ func newer(ao uint64, as bool, at int64, bo uint64, bs bool, bt int64) bool {
 
 func (f *Versions) index() {
 	n := len(f.c.Archives)
-	f.bySlot = make([]map[int64][]int, n)
-	f.wins = make([]map[int64]map[int64]bool, n)
+	f.slots = make([]map[int64]versionSlot, n)
 	f.events = make([]map[int64][]int, n)
 	for l := range n {
-		f.bySlot[l], f.wins[l], f.events[l] = map[int64][]int{}, map[int64]map[int64]bool{}, map[int64][]int{}
+		f.slots[l], f.events[l] = map[int64]versionSlot{}, map[int64][]int{}
 	}
-	addWin := func(l int, w int64) {
+	addWindow := func(l int, w int64, record int) {
 		s := slot(w, f.c.Archives[l])
-		if f.wins[l][s] == nil {
-			f.wins[l][s] = map[int64]bool{}
+		slots := f.slots[l]
+		entry, ok := slots[s]
+		if !ok {
+			slots[s] = versionSlot{window: w, record: record}
+			return
 		}
-		f.wins[l][s][w] = true
+		if record != 0 && entry.record == 0 {
+			entry.record, record = record, 0
+			slots[s] = entry
+		}
+		if record == 0 && w == entry.window {
+			return
+		}
+		if entry.more == nil {
+			entry.more = &versionSlotOverflow{}
+			slots[s] = entry
+		}
+		if record != 0 {
+			entry.more.records = append(entry.more.records, record-1)
+		}
+		if w != entry.window {
+			if entry.more.windows == nil {
+				entry.more.windows = map[int64]struct{}{}
+			}
+			entry.more.windows[w] = struct{}{}
+		}
 	}
 	f.orders = f.orders[:0]
 	f.absent = map[[2]int64]uint64{}
@@ -348,22 +405,20 @@ func (f *Versions) index() {
 		if !r.Mat && !r.None {
 			f.passes[r.Order] = append(f.passes[r.Order], r)
 		}
-		s := slot(r.Time, f.c.Archives[r.Archive])
 		if r.None {
 			k := [2]int64{int64(r.Archive), r.Time}
 			f.absent[k] = max(f.absent[k], r.Upto)
 			f.orders = append(f.orders, r.Upto)
-			addWin(r.Archive, r.Time)
+			addWindow(r.Archive, r.Time, 0)
 			continue
 		}
 		if !r.Ghost {
-			f.bySlot[r.Archive][s] = append(f.bySlot[r.Archive][s], i)
-			addWin(r.Archive, r.Time)
+			addWindow(r.Archive, r.Time, i+1)
 		}
 		f.orders = append(f.orders, r.Order)
 		for a := r.Archive + 1; a < n; a++ {
 			w := align(r.Time, f.c.Archives[a].Step)
-			addWin(a, w)
+			addWindow(a, w, 0)
 			if !r.Mat {
 				f.events[a][w] = append(f.events[a][w], i)
 			}
@@ -398,7 +453,7 @@ func (f *Versions) norm(asOf uint64) uint64 {
 func (f *Versions) stored(a int, w int64, asOf uint64) (Version, bool) {
 	var best Version
 	has := false
-	for _, i := range f.bySlot[a][slot(w, f.c.Archives[a])] {
+	for i := range f.slots[a][slot(w, f.c.Archives[a])].recordIndices {
 		r := f.recs[i]
 		if r.Time != w || r.Order > asOf {
 			continue
@@ -521,15 +576,16 @@ func (f *Versions) slotAt(l int, s int64, o uint64) slotValue {
 			best = v
 		}
 	}
-	for _, i := range f.bySlot[l][s] {
+	entry, occupied := f.slots[l][s]
+	for i := range entry.recordIndices {
 		// A materialized value competes for its slot as the computed value it
 		// stands for; a raw direct write of the same batch was applied later.
 		if r := f.recs[i]; r.Order <= o {
 			consider(slotValue{Sample{r.Time, r.Bits, r.Order}, !r.Mat, true, r.Seq, r.Class})
 		}
 	}
-	if l > 0 {
-		for w := range f.wins[l][s] {
+	if l > 0 && occupied {
+		for w := range entry.windows {
 			consider(f.valueAt(l, w, o))
 		}
 	}
@@ -681,7 +737,7 @@ func ScanWindows(c Config, a int, ranges [][2]int64, load func(dst []Version, l 
 	}
 	versions := NewVersions(c, recs, timeFirst...)
 	al := c.Archives[a]
-	for _, s := range slices.Sorted(maps.Keys(versions.wins[a])) {
+	for _, s := range slices.Sorted(maps.Keys(versions.slots[a])) {
 		for _, r := range requested {
 			w := r.lo + ((s-slot(r.lo, al)+al.Count)%al.Count)*al.Step
 			if w < r.hi {
