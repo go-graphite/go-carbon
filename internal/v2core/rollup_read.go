@@ -399,9 +399,26 @@ func (s *RollupSnapshot) ScanArchive(ctx context.Context, name string, archive i
 	return s.scanStoredArchive(ctx, name, archive, first, last, yield)
 }
 
+// ScanArchiveSamples visits the same physical winners as ScanArchive, with
+// each sample's sequence set to the winner's order.
+func (s *RollupSnapshot) ScanArchiveSamples(ctx context.Context, name string, archive int, first, last int64, yield func(sealrollup.Sample) error) error {
+	visit := func(record sealrollup.Record) error {
+		record.Sample.Sequence = record.Order
+		return yield(record.Sample)
+	}
+	if archive == 0 {
+		return s.scanStoredArchiveRows(ctx, name, archive, first, last, visit, yield)
+	}
+	return s.ScanArchive(ctx, name, archive, first, last, visit)
+}
+
 type rollupRecoveryScratchKey struct{}
 
 func (s *RollupSnapshot) scanStoredArchive(ctx context.Context, name string, archive int, first, last int64, yield func(sealrollup.Record) error) error {
+	return s.scanStoredArchiveRows(ctx, name, archive, first, last, yield, nil)
+}
+
+func (s *RollupSnapshot) scanStoredArchiveRows(ctx context.Context, name string, archive int, first, last int64, yield func(sealrollup.Record) error, samples func(sealrollup.Sample) error) error {
 	m := s.metrics[name]
 	if m == nil || m.latest.meta.Expired || first >= last {
 		return ctx.Err()
@@ -409,15 +426,19 @@ func (s *RollupSnapshot) scanStoredArchive(ctx context.Context, name string, arc
 	if archive < 0 || archive >= len(m.latest.schema().Archives) || first < 0 || last > m.latest.schema().Archives[archive].Count {
 		return errors.New("invalid archive range")
 	}
-	return s.scanArchiveParts(ctx, name, archive, first, last, func(record sealrollup.Record, _ partOrigin) error {
+	return s.scanArchiveRows(ctx, name, archive, first, last, func(record sealrollup.Record, _ partOrigin) error {
 		record.Sample.Sequence = record.Order
 		return yield(record)
-	})
+	}, samples)
 }
 
 // scanArchiveParts resolves immutable parts without applying move repairs. The
 // move reader overlays its small repair set on this same cached range resolver.
 func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, archive int, first, last int64, yield func(sealrollup.Record, partOrigin) error) error {
+	return s.scanArchiveRows(ctx, name, archive, first, last, yield, nil)
+}
+
+func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archive int, first, last int64, yield func(sealrollup.Record, partOrigin) error, samples func(sealrollup.Sample) error) error {
 	m := s.metrics[name]
 	// Reuse a cached full archive for covered ranges, preserving origins for
 	// the move repair resolver as well as ordinary reads.
@@ -483,16 +504,24 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 		}
 	}
 	if cached != nil && len(cached.parts) == len(parts) {
-		for _, item := range cached.records {
-			source := cached.sources[item.source]
+		for i := range cached.records {
+			item := &cached.records[i]
+			source := &cached.sources[item.source]
 			meta := &m.latest.meta
 			if cachedMetadata != nil {
 				meta = &cachedMetadata[item.source]
 			}
-			if meta.recordVisible(source.sequence, item.order) {
-				if err := yield(item.record(archive, source.sequence), source.origin); err != nil {
-					return err
-				}
+			if !meta.recordVisible(source.sequence, item.order) {
+				continue
+			}
+			var err error
+			if samples != nil {
+				err = samples(sealrollup.Sample{Time: int64(item.time), Bits: item.bits, Sequence: item.order})
+			} else {
+				err = yield(item.record(archive, source.sequence), source.origin)
+			}
+			if err != nil {
+				return err
 			}
 		}
 		return ctx.Err()

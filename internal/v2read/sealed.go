@@ -40,9 +40,7 @@ func (s *sealedSource) Scan(ctx context.Context, id uint64, a Archive, from, unt
 	}
 	ranges, n := SlotRanges(a, from, until)
 	for _, r := range ranges[:n] {
-		err := s.metric.sealed.ScanArchive(ctx, s.metric.name, archive, r.From, r.Until, func(record sealrollup.Record) error {
-			return yield(Sample{Time: record.Sample.Time, Bits: record.Sample.Bits, Sequence: record.Order})
-		})
+		err := s.metric.sealed.ScanArchiveSamples(ctx, s.metric.name, archive, r.From, r.Until, yield)
 		if err != nil {
 			return err
 		}
