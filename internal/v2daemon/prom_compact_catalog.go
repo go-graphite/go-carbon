@@ -2,9 +2,9 @@ package v2daemon
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -355,7 +355,8 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 		}
 	}
 
-	var raw, previous []byte
+	var image, previous *promCheckpointImage
+	defer func() { image.close() }()
 	var manifest v2part.Digest
 	w := catalog.preparation
 	if target.Checkpoint == frontier.Base.Through {
@@ -363,8 +364,9 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 		if err != nil {
 			return err
 		}
-		previous = full.raw
-		raw, manifest, err = rebindFullCheckpoint(ctx, full, anchor)
+		previous = full.image
+		defer previous.close()
+		image, manifest, err = p.rebindFullCheckpoint(ctx, full, anchor)
 		if err != nil {
 			return err
 		}
@@ -378,7 +380,7 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 		if err := p.verifyFullCheckpointBoundary(ctx, target.Checkpoint, w.boundary); err != nil {
 			return err
 		}
-		raw, err = w.state.encodeFullCheckpoint(ctx, p.checkpointScope, w.applied.Through, w.manifest, anchor)
+		image, err = w.state.encodeFullCheckpoint(ctx, p.checkpointScope, w.applied.Through, w.manifest, anchor)
 		if err != nil {
 			return err
 		}
@@ -388,11 +390,11 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 			if err != nil {
 				return err
 			}
-			w.previous, previous = full.raw, full.raw
+			w.previous, previous = full.image, full.image
 		}
 	}
 	base := prompart.IntakeCheckpointBase{
-		Through: target.Checkpoint, Link: target.Digest, Digest: sha256.Sum256(raw),
+		Through: target.Checkpoint, Link: target.Digest, Digest: image.digest,
 		Catalog: anchor, FirstLoose: anchor.Through + 1, Compact: true,
 	}
 	if catalog.managed {
@@ -405,27 +407,31 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 				links[len(links)-1-i] = ref
 			}
 		}
-		if err := p.reclaim.StageCompact(ctx, frontier, base, manifest, groups, links, previous,
+		var previousReader *io.SectionReader
+		if previous != nil {
+			previousReader = previous.SectionReader
+		}
+		if err := p.reclaim.StageCompact(ctx, frontier, base, manifest, groups, links, previousReader,
 			func(last uint64) string { return filepath.Join(p.archive.dir, promSequence("archive", last)) }); err != nil {
 			return err
 		}
 	}
 	if catalog.managed && frontier.Base.Compact && base.Through == frontier.Base.Through {
-		err = outbox.publisher.PutReboundCompactCheckpointBase(ctx, p.checkpointPrefix, catalog.prefix, p.id, frontier.Base, base, raw)
+		err = outbox.publisher.PutReboundCompactCheckpointBase(ctx, p.checkpointPrefix, catalog.prefix, p.id, frontier.Base, base, image.SectionReader)
 	} else {
-		err = outbox.publisher.PutIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, manifest, raw)
+		err = outbox.publisher.PutIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, manifest, image.SectionReader)
 	}
 	if err != nil {
 		return err
 	}
-	var full promFullCheckpoint
 	useWriterBase := p.writerCache != nil && !catalog.managed
-	if useWriterBase {
-		// PUT has already confirmed this exact image and each shard.
-		full, err = p.parseFullCheckpointBase(raw, base)
-	} else {
-		full, err = p.readFullCheckpoint(ctx, base)
+	if !useWriterBase {
+		if err := outbox.publisher.ReadIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, io.Discard); err != nil {
+			return err
+		}
 	}
+	// PUT and any required origin readback pin the same bytes as the spool.
+	full, err := p.parseFullCheckpointBase(ctx, image, base)
 	if err != nil {
 		return err
 	}
@@ -447,15 +453,17 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 		return err
 	}
 	if useWriterBase {
-		if err := installVerifiedCheckpoint(filepath.Join(p.checkpoints, promWriterFullCheckpointName), raw); err != nil {
+		if err := installVerifiedCheckpoint(filepath.Join(p.checkpoints, promWriterFullCheckpointName), image.SectionReader); err != nil {
 			zapwriter.Logger("prometheus").Warn("cache Prometheus compact checkpoint", zap.Error(err))
 		}
 	}
 	if w != nil && w.base == frontier.Base {
-		if !catalog.managed {
-			raw = nil
+		if catalog.managed {
+			w.committed(base, image)
+			image = nil // The preparer owns the image for the next retirement proof.
+		} else {
+			w.committed(base, nil)
 		}
-		w.committed(base, raw)
 	}
 	p.removeCompactPreparation()
 	return nil

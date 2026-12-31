@@ -293,6 +293,9 @@ func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	}
 	defer func() {
 		if err != nil {
+			if p.fullCheckpoint != nil {
+				p.fullCheckpoint.image.close()
+			}
 			if p.journalLease != nil {
 				err = errors.Join(err, p.journalLease.Close())
 			}
@@ -457,9 +460,10 @@ func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		return nil, err
 	}
 	if p.fullCheckpoint != nil {
-		if err := installVerifiedCheckpoint(filepath.Join(p.checkpoints, promFullCheckpointName), p.fullCheckpoint.raw); err != nil {
+		if err := installVerifiedCheckpoint(filepath.Join(p.checkpoints, promFullCheckpointName), p.fullCheckpoint.image.SectionReader); err != nil {
 			return nil, err
 		}
+		p.fullCheckpoint.image.close()
 		p.fullCheckpoint = nil
 		p.retainedSealStarts = nil
 	}
@@ -1164,6 +1168,9 @@ func (p *PrometheusStore) Close() error {
 		close(p.stop)
 		<-p.done
 		p.err = errors.Join(p.err, p.closeBlockPublication())
+		if catalog := p.archive.compact; catalog != nil {
+			catalog.preparation.close()
+		}
 		p.encoder.zstd.Close()
 		if p.journalLease != nil {
 			p.err = errors.Join(p.err, p.journalLease.Close())

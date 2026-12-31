@@ -301,6 +301,7 @@ func TestPrometheusCompactCatalogReusesWriterFiles(t *testing.T) {
 
 	full, err := p.readWriterFullCheckpoint(t.Context(), base)
 	require(t, err)
+	full.image.close()
 	objects.mu.Lock()
 	gets = slices.Clone(objects.gets)
 	objects.gets = nil
@@ -316,7 +317,8 @@ func TestPrometheusCompactCatalogReusesWriterFiles(t *testing.T) {
 	require(t, os.WriteFile(cache, []byte("damaged local cache"), 0600))
 	recovered, err := p.readWriterFullCheckpoint(t.Context(), base)
 	require(t, err)
-	if !slices.Equal(recovered.raw, full.raw) {
+	recovered.image.close()
+	if recovered.Digest != full.Digest {
 		t.Fatal("damaged local checkpoint cache changed the pinned image")
 	}
 	objects.mu.Lock()

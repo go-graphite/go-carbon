@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net/http"
@@ -31,6 +32,7 @@ func TestS3FullCheckpointShards(t *testing.T) {
 
 	raw := make([]byte, intakeBaseShardBytes+1)
 	raw[len(raw)-1] = 3
+	image := io.NewSectionReader(bytes.NewReader(raw), 0, int64(len(raw)))
 	base := IntakeCheckpointBase{Through: 1, Link: v2part.Digest{4}, Digest: sha256.Sum256(raw)}
 	const prefix = "checkpoint"
 	key := intakeBaseKey(prefix, owner, base)
@@ -42,7 +44,7 @@ func TestS3FullCheckpointShards(t *testing.T) {
 		publicationHTTPError(w, 403, "AccessDenied")
 		return true
 	})
-	if err := p.PutIntakeCheckpointBase(ctx, prefix, owner, base, manifest, raw); err == nil {
+	if err := p.PutIntakeCheckpointBase(ctx, prefix, owner, base, manifest, image); err == nil {
 		t.Fatal("incomplete shard upload succeeded")
 	}
 	store.mu.Lock()
@@ -53,20 +55,34 @@ func TestS3FullCheckpointShards(t *testing.T) {
 	}
 
 	store.setFault(nil)
-	if err := p.PutIntakeCheckpointBase(ctx, prefix, owner, base, manifest, raw); err != nil {
+	if err := p.PutIntakeCheckpointBase(ctx, prefix, owner, base, manifest, image); err != nil {
 		t.Fatal(err)
 	}
-	restored, err := p.ReadIntakeCheckpointBase(ctx, prefix, owner, base, int64(len(raw)))
-	if err != nil || !bytes.Equal(restored, raw) {
+	var restored bytes.Buffer
+	if err := p.ReadIntakeCheckpointBase(ctx, prefix, owner, base, &restored); err != nil || !bytes.Equal(restored.Bytes(), raw) {
 		t.Fatalf("snapshot did not round-trip: %v", err)
 	}
-	if _, err := p.ReadIntakeCheckpointBase(ctx, prefix, owner, base, int64(len(raw)-1)); !errors.Is(err, ErrS3Corrupt) {
+
+	store.mu.Lock()
+	manifestBytes := bytes.Clone(store.objects[key])
+	binary.LittleEndian.PutUint64(store.objects[key][len(intakeBaseManifestMagic):], uint64(MaxIntakeCheckpointBaseBytes)+1)
+	store.mu.Unlock()
+	if err := p.ReadIntakeCheckpointBase(ctx, prefix, owner, base, io.Discard); !errors.Is(err, ErrS3Corrupt) {
 		t.Fatalf("oversized manifest was accepted: %v", err)
 	}
+
+	store.mu.Lock()
+	store.objects[key] = manifestBytes
+	store.objects[lastShard] = []byte{3, 5}
+	store.mu.Unlock()
+	if err := p.ReadIntakeCheckpointBase(ctx, prefix, owner, base, io.Discard); !errors.Is(err, ErrS3Corrupt) {
+		t.Fatalf("oversized shard was accepted: %v", err)
+	}
+
 	store.mu.Lock()
 	store.objects[lastShard] = []byte{5}
 	store.mu.Unlock()
-	if _, err := p.ReadIntakeCheckpointBase(ctx, prefix, owner, base, int64(len(raw))); !errors.Is(err, ErrS3Corrupt) {
+	if err := p.ReadIntakeCheckpointBase(ctx, prefix, owner, base, io.Discard); !errors.Is(err, ErrS3Corrupt) {
 		t.Fatalf("corrupt shard was accepted: %v", err)
 	}
 }

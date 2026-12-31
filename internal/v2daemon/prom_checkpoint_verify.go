@@ -140,23 +140,23 @@ func (p *PrometheusStore) openVerifiedFullCheckpoint(ctx context.Context) (promF
 		return promFullCheckpoint{}, err
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, promFullCheckpointLimit+1))
+	info, err := f.Stat()
 	if err != nil {
 		return promFullCheckpoint{}, err
 	}
 	var scope v2part.Digest
-	if len(raw) < promFullCheckpointHeader {
-		return promFullCheckpoint{}, errPromCheckpoint
+	if _, err := f.ReadAt(scope[:], int64(len(promFullCheckpointMagic))); err != nil {
+		return promFullCheckpoint{}, err
 	}
-	copy(scope[:], raw[len(promFullCheckpointMagic):])
-	base, err := parsePromFullCheckpoint(raw, scope, p.id)
+	image := &promCheckpointImage{SectionReader: io.NewSectionReader(f, 0, info.Size())}
+	base, err := parsePromFullCheckpoint(ctx, image, scope, p.id)
 	if err != nil {
 		return promFullCheckpoint{}, err
 	}
 	if base.Through > p.retired.through || base.Through == p.retired.through && base.Link != p.retired.digest {
 		return promFullCheckpoint{}, errPromCheckpoint
 	}
-	in := &promCheckpointInput{raw: base.state}
+	in := newPromCheckpointImageInput(base.stateReader())
 	capacity := in.uint64()
 	if in.err != nil || uint64(int(capacity)) != capacity || int(capacity) < 0 {
 		return promFullCheckpoint{}, errPromCheckpoint

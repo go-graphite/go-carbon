@@ -7,8 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"maps"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,10 +26,10 @@ import (
 )
 
 const (
-	promFullCheckpointMagic  = "GCPSFUL1"
-	promCompactFullMagic     = "GCPSFUL2"
-	promFullCheckpointHeader = len(promFullCheckpointMagic) + len(v2part.PartID{}) + 8 + 3*sha256.Size
-	promFullCheckpointLimit  = 256 << 20
+	promFullCheckpointMagic        = "GCPSFUL1"
+	promCompactFullMagic           = "GCPSFUL2"
+	promFullCheckpointHeader       = len(promFullCheckpointMagic) + len(v2part.PartID{}) + 8 + 3*sha256.Size
+	promFullCheckpointCatalogBytes = 2*sha256.Size + 8
 )
 
 // A full base restores the same durable state as replaying the portable
@@ -36,21 +38,25 @@ const (
 type promFullCheckpoint struct {
 	prompart.IntakeCheckpointBase
 	manifest v2part.Digest
-	state    []byte
-	raw      []byte
+	image    *promCheckpointImage
+	offset   int64
 }
 
-func parsePromFullCheckpoint(raw []byte, scope v2part.Digest, owner v2part.PartID) (promFullCheckpoint, error) {
+func (full promFullCheckpoint) stateReader() *io.SectionReader {
+	return io.NewSectionReader(full.image, full.offset, full.image.Size()-full.offset-sha256.Size)
+}
+
+func parsePromFullCheckpoint(ctx context.Context, image *promCheckpointImage, scope v2part.Digest, owner v2part.PartID) (promFullCheckpoint, error) {
 	var full promFullCheckpoint
-	if len(raw) <= promFullCheckpointHeader+sha256.Size || len(raw) > promFullCheckpointLimit {
+	size := image.Size()
+	if size <= int64(promFullCheckpointHeader+sha256.Size) || size > prompart.MaxIntakeCheckpointBaseBytes {
 		return full, errPromCheckpoint
 	}
-	body := raw[:len(raw)-sha256.Size]
-	sum := sha256.Sum256(body)
-	if !bytes.Equal(sum[:], raw[len(body):]) {
-		return full, errPromCheckpoint
+	var header [promFullCheckpointHeader + promFullCheckpointCatalogBytes]byte
+	if _, err := image.ReadAt(header[:promFullCheckpointHeader], 0); err != nil {
+		return full, err
 	}
-	in := &promCheckpointInput{raw: body}
+	in := &promCheckpointInput{raw: header[:promFullCheckpointHeader]}
 	magic := string(in.bytes(len(promFullCheckpointMagic)))
 	if (magic != promFullCheckpointMagic && magic != promCompactFullMagic) ||
 		!bytes.Equal(in.bytes(len(scope)), scope[:]) || !bytes.Equal(in.bytes(len(owner)), owner[:]) {
@@ -59,15 +65,39 @@ func parsePromFullCheckpoint(raw []byte, scope v2part.Digest, owner v2part.PartI
 	full.Through = in.uint64()
 	copy(full.Link[:], in.bytes(sha256.Size))
 	copy(full.manifest[:], in.bytes(sha256.Size))
+	full.offset = int64(promFullCheckpointHeader)
 	if magic == promCompactFullMagic {
+		if size <= int64(len(header))+sha256.Size {
+			return full, errPromCheckpoint
+		}
+		raw := header[promFullCheckpointHeader:]
+		if _, err := image.ReadAt(raw, full.offset); err != nil {
+			return full, err
+		}
+		full.offset += promFullCheckpointCatalogBytes
+		in.raw = raw
 		full.Compact = true
 		copy(full.Catalog.Scope[:], in.bytes(sha256.Size))
 		copy(full.Catalog.Root[:], in.bytes(sha256.Size))
 		full.Catalog.Through = in.uint64()
 		full.FirstLoose = full.Catalog.Through + 1
 	}
-	full.Digest = sha256.Sum256(raw)
-	full.state, full.raw = in.raw, raw
+
+	bodyBytes := size - sha256.Size
+	hash := sha256.New()
+	if _, err := io.Copy(promCheckpointContextWriter{ctx, hash}, io.NewSectionReader(image, 0, bodyBytes)); err != nil {
+		return full, err
+	}
+	var trailer [sha256.Size]byte
+	if _, err := image.ReadAt(trailer[:], bodyBytes); err != nil {
+		return full, err
+	}
+	if !bytes.Equal(hash.Sum(nil), trailer[:]) {
+		return full, errPromCheckpoint
+	}
+	hash.Write(trailer[:])
+	full.Digest = v2part.Digest(hash.Sum(nil))
+	full.image = image
 	if in.err != nil || !full.Valid() || full.manifest == (v2part.Digest{}) {
 		return promFullCheckpoint{}, errPromCheckpoint
 	}
@@ -82,165 +112,160 @@ func (in *promCheckpointInput) uint64() uint64 {
 	return binary.LittleEndian.Uint64(raw)
 }
 
-func fullCheckpointSize(ctx context.Context, raw []byte) error {
-	if len(raw) > promFullCheckpointLimit-sha256.Size {
-		return fmt.Errorf("%w: full checkpoint exceeds size limit", errPromCheckpoint)
-	}
-	return ctx.Err()
-}
-
-func appendFullCheckpointCatalog(raw []byte, anchor prompart.IntakeCatalogAnchor) []byte {
+func writeFullCheckpointHeader(out *promCheckpointImageOutput, scope v2part.Digest, owner v2part.PartID,
+	last uint64, link, manifest v2part.Digest, anchor prompart.IntakeCatalogAnchor,
+) {
 	if anchor == (prompart.IntakeCatalogAnchor{}) {
-		return raw
+		out.bytes([]byte(promFullCheckpointMagic))
+	} else {
+		out.bytes([]byte(promCompactFullMagic))
 	}
-	copy(raw, promCompactFullMagic)
-	raw = append(raw, anchor.Scope[:]...)
-	raw = append(raw, anchor.Root[:]...)
-	return binary.LittleEndian.AppendUint64(raw, anchor.Through)
+	out.bytes(scope[:])
+	out.bytes(owner[:])
+	out.uint64(last)
+	out.bytes(link[:])
+	out.bytes(manifest[:])
+	if anchor != (prompart.IntakeCatalogAnchor{}) {
+		out.bytes(anchor.Scope[:])
+		out.bytes(anchor.Root[:])
+		out.uint64(anchor.Through)
+	}
 }
 
-func (p *PrometheusStore) encodeFullCheckpoint(ctx context.Context, scope v2part.Digest, last uint64, manifest v2part.Digest, anchor prompart.IntakeCatalogAnchor) ([]byte, error) {
-	raw := append([]byte(promFullCheckpointMagic), scope[:]...)
-	raw = append(raw, p.id[:]...)
-	raw = binary.LittleEndian.AppendUint64(raw, last)
-	raw = append(raw, p.checkpointChain[:]...)
-	raw = append(raw, manifest[:]...)
-	raw = appendFullCheckpointCatalog(raw, anchor)
-	raw = binary.LittleEndian.AppendUint64(raw, uint64(p.aux.capacity))
+func (p *PrometheusStore) encodeFullCheckpoint(ctx context.Context, scope v2part.Digest, last uint64, manifest v2part.Digest, anchor prompart.IntakeCatalogAnchor) (*promCheckpointImage, error) {
+	return writePromCheckpointImage(ctx, p.checkpoints, func(out *promCheckpointImageOutput) {
+		writeFullCheckpointHeader(out, scope, p.id, last, p.checkpointChain, manifest, anchor)
+		p.writeFullCheckpointState(out)
+	})
+}
 
-	raw = binary.AppendUvarint(raw, uint64(len(p.latest.names)))
+func (p *PrometheusStore) writeFullCheckpointState(out *promCheckpointImageOutput) {
+	out.uint64(uint64(p.aux.capacity))
+	out.count(len(p.latest.names))
 	for _, token := range p.latest.names {
-		raw = protowire.AppendString(raw, token)
-		if err := fullCheckpointSize(ctx, raw); err != nil {
-			return nil, err
+		out.text(token)
+		if out.err != nil {
+			return
 		}
 	}
-	raw = binary.AppendUvarint(raw, uint64(len(p.latest.keys)))
+	out.count(len(p.latest.keys))
 	for _, key := range p.latest.keys {
 		last := p.latest.points[key]
-		raw = protowire.AppendString(raw, key)
-		raw = binary.LittleEndian.AppendUint64(raw, uint64(last.Timestamp))
-		raw = binary.LittleEndian.AppendUint64(raw, math.Float64bits(last.Value))
+		out.text(key)
+		out.uint64(uint64(last.Timestamp))
+		out.uint64(math.Float64bits(last.Value))
 		var encoded []byte
 		if h := p.latest.histograms[key]; h != nil {
 			var err error
 			encoded, err = h.Marshal()
 			if err != nil {
-				return nil, err
+				out.err = err
+				return
 			}
 		}
-		raw = protowire.AppendBytes(raw, encoded)
-		if err := fullCheckpointSize(ctx, raw); err != nil {
-			return nil, err
+		out.data(encoded)
+		if out.err != nil {
+			return
 		}
 	}
 
-	raw = binary.AppendUvarint(raw, uint64(len(p.tenantMax)))
+	out.count(len(p.tenantMax))
 	for _, tenant := range slices.Sorted(maps.Keys(p.tenantMax)) {
-		raw = protowire.AppendString(raw, tenant)
-		raw = binary.LittleEndian.AppendUint64(raw, uint64(p.tenantMax[tenant]))
+		out.text(tenant)
+		out.uint64(uint64(p.tenantMax[tenant]))
 	}
-	raw = binary.AppendUvarint(raw, uint64(len(p.heads)))
+	out.count(len(p.heads))
 	for _, tenant := range slices.Sorted(maps.Keys(p.heads)) {
 		head := p.heads[tenant]
-		raw = protowire.AppendString(raw, tenant)
-		raw = binary.LittleEndian.AppendUint64(raw, uint64(head.minimum))
-		raw = binary.LittleEndian.AppendUint64(raw, uint64(head.floor))
-		raw = binary.AppendUvarint(raw, uint64(len(head.exceptions)))
+		out.text(tenant)
+		out.uint64(uint64(head.minimum))
+		out.uint64(uint64(head.floor))
+		out.count(len(head.exceptions))
 		for _, key := range slices.Sorted(maps.Keys(head.exceptions)) {
 			state := head.exceptions[key]
-			raw = protowire.AppendString(raw, key)
-			raw = append(raw, byte(state.kind))
-			raw = binary.LittleEndian.AppendUint64(raw, uint64(state.ordered))
-			raw = binary.LittleEndian.AppendUint64(raw, uint64(state.latest))
-			if err := fullCheckpointSize(ctx, raw); err != nil {
-				return nil, err
+			out.text(key)
+			out.byte(byte(state.kind))
+			out.uint64(uint64(state.ordered))
+			out.uint64(uint64(state.latest))
+			if out.err != nil {
+				return
 			}
 		}
 	}
 
-	var err error
-	raw, err = p.appendFullCheckpointAux(ctx, raw)
-	if err != nil {
-		return nil, err
+	p.writeFullCheckpointAux(out)
+	if out.err == nil {
+		p.writeFullCheckpointRuler(out)
 	}
-	raw, err = p.appendFullCheckpointRuler(ctx, raw)
-	if err != nil {
-		return nil, err
-	}
-	sum := sha256.Sum256(raw)
-	return append(raw, sum[:]...), nil
 }
 
-func (p *PrometheusStore) appendFullCheckpointAux(ctx context.Context, raw []byte) ([]byte, error) {
-	raw = binary.AppendUvarint(raw, uint64(len(p.aux.tenants)))
+func (p *PrometheusStore) writeFullCheckpointAux(out *promCheckpointImageOutput) {
+	out.count(len(p.aux.tenants))
 	for _, tenant := range slices.Sorted(maps.Keys(p.aux.tenants)) {
 		t := p.aux.tenants[tenant]
-		raw = protowire.AppendString(raw, tenant)
-		raw = binary.LittleEndian.AppendUint64(raw, uint64(t.swept))
+		out.text(tenant)
+		out.uint64(uint64(t.swept))
 		count := 0
 		for _, variants := range t.metadata {
 			count += len(variants)
 		}
-		raw = binary.AppendUvarint(raw, uint64(count))
+		out.count(count)
 		for _, name := range slices.Sorted(maps.Keys(t.metadata)) {
 			variants := t.metadata[name]
 			metadata := slices.SortedFunc(maps.Keys(variants), func(a, b publicprom.MetricMetadata) int {
 				return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.Help, b.Help), cmp.Compare(a.Unit, b.Unit))
 			})
 			for _, m := range metadata {
-				raw = binary.LittleEndian.AppendUint64(raw, uint64(variants[m].arrival))
-				raw = protowire.AppendBytes(raw, publicprom.AppendAuxiliary(nil,
-					publicprom.AuxiliaryBatch{Metadata: []publicprom.MetricMetadata{m}}))
-				if err := fullCheckpointSize(ctx, raw); err != nil {
-					return nil, err
+				out.uint64(uint64(variants[m].arrival))
+				out.data(publicprom.AppendAuxiliary(nil, publicprom.AuxiliaryBatch{Metadata: []publicprom.MetricMetadata{m}}))
+				if out.err != nil {
+					return
 				}
 			}
 		}
 
 		// Encode the ring in eviction order. Rebuild the per-series index
 		// directly since historical exemplars need not pass fresh admission.
-		raw = binary.AppendUvarint(raw, uint64(len(t.exemplars)))
+		out.count(len(t.exemplars))
 		for i := range t.exemplars {
 			ex := t.exemplars[(t.next+i)%len(t.exemplars)]
-			raw = protowire.AppendBytes(raw, publicprom.AppendAuxiliary(nil, publicprom.AuxiliaryBatch{
+			out.data(publicprom.AppendAuxiliary(nil, publicprom.AuxiliaryBatch{
 				Series: []publicprom.ExemplarSeries{{Labels: ex.labels, Exemplars: []publicprom.Exemplar{ex.value}}},
 			}))
-			if err := fullCheckpointSize(ctx, raw); err != nil {
-				return nil, err
+			if out.err != nil {
+				return
 			}
 		}
 	}
-	return raw, nil
 }
 
-func (p *PrometheusStore) appendFullCheckpointRuler(ctx context.Context, raw []byte) ([]byte, error) {
+func (p *PrometheusStore) writeFullCheckpointRuler(out *promCheckpointImageOutput) {
 	groups := slices.SortedFunc(maps.Keys(p.rulerGenerations), func(a, b promRulerGroup) int {
 		return cmp.Or(strings.Compare(a.tenant, b.tenant), bytes.Compare(a.group[:], b.group[:]))
 	})
-	raw = binary.AppendUvarint(raw, uint64(len(groups)))
+	out.count(len(groups))
 	for _, group := range groups {
 		generation := p.rulerGenerations[group]
-		raw = protowire.AppendString(raw, group.tenant)
+		out.text(group.tenant)
 		batches := slices.SortedFunc(maps.Keys(generation.batches), func(a, b promRulerBatch) int {
 			return cmp.Or(cmp.Compare(a.tick, b.tick), cmp.Compare(a.ordinal, b.ordinal))
 		})
-		raw = binary.AppendUvarint(raw, uint64(len(batches)))
+		out.count(len(batches))
 		for _, batch := range batches {
 			r := promRulerReceipt{result: generation.batches[batch]}
 			r.stamp.Group, r.stamp.Epoch = group.group, generation.epoch
 			r.stamp.Tick, r.stamp.Batch = batch.tick, batch.ordinal
-			raw = protowire.AppendBytes(raw, appendPromRulerReceipt(nil, &r))
-			if err := fullCheckpointSize(ctx, raw); err != nil {
-				return nil, err
+			out.data(appendPromRulerReceipt(nil, &r))
+			if out.err != nil {
+				return
 			}
 		}
 	}
-	return raw, fullCheckpointSize(ctx, raw)
 }
 
 func (p *PrometheusStore) applyFullCheckpoint(ctx context.Context, full promFullCheckpoint) error {
-	in := &promCheckpointInput{raw: full.state}
+	in := newPromCheckpointImageInput(full.stateReader())
+	var key, data []byte
 	if in.uint64() != uint64(p.aux.capacity) {
 		return fmt.Errorf("%w: full checkpoint exemplar capacity differs", errPromCheckpoint)
 	}
@@ -248,7 +273,8 @@ func (p *PrometheusStore) applyFullCheckpoint(ctx context.Context, full promFull
 		if i%4096 == 0 && ctx.Err() != nil {
 			return ctx.Err()
 		}
-		token := string(in.text())
+		data = in.data(data)
+		token := string(data)
 		if _, exists := p.latest.tokens[token]; in.err != nil || exists {
 			return errPromCheckpoint
 		}
@@ -258,9 +284,9 @@ func (p *PrometheusStore) applyFullCheckpoint(ctx context.Context, full promFull
 		if i%4096 == 0 && ctx.Err() != nil {
 			return ctx.Err()
 		}
-		key := in.text()
+		key = in.data(key)
 		ts, value := int64(in.uint64()), math.Float64frombits(in.uint64())
-		data := in.text()
+		data = in.data(data)
 		if _, exists := p.latest.points[string(key)]; in.err != nil || exists || !p.validFullCheckpointKey(key) {
 			return errPromCheckpoint
 		}
@@ -274,7 +300,8 @@ func (p *PrometheusStore) applyFullCheckpoint(ctx context.Context, full promFull
 		}
 	}
 	for range in.count(9) {
-		tenant := string(in.text())
+		data = in.data(data)
+		tenant := string(data)
 		ts := int64(in.uint64())
 		if _, exists := p.tenantMax[tenant]; in.err != nil || tenant == "" || exists {
 			return errPromCheckpoint
@@ -282,7 +309,8 @@ func (p *PrometheusStore) applyFullCheckpoint(ctx context.Context, full promFull
 		p.tenantMax[tenant] = ts
 	}
 	for range in.count(18) {
-		tenant := string(in.text())
+		data = in.data(data)
+		tenant := string(data)
 		minimum, floor := int64(in.uint64()), int64(in.uint64())
 		if in.err != nil || tenant == "" || p.heads[tenant] != nil || minimum < floor {
 			return errPromCheckpoint
@@ -290,14 +318,18 @@ func (p *PrometheusStore) applyFullCheckpoint(ctx context.Context, full promFull
 		head := &promHeadCensus{recorded: true, minimum: minimum, floor: floor}
 		p.heads[tenant] = head
 		for range in.count(18) {
-			key, kind := in.text(), in.bytes(1)
+			key = in.data(key)
+			kind, err := in.ReadByte()
+			if err != nil {
+				return errPromCheckpoint
+			}
 			state := promHeadSeries{ordered: int64(in.uint64()), latest: int64(in.uint64())}
 			if in.err != nil || !p.validFullCheckpointKey(key) ||
 				!activityTenantKey(string(key), promTenantPrefix(tenant), p.latest.names) ||
 				head.exceptions[string(key)].kind != promHeadOrdinary {
 				return errPromCheckpoint
 			}
-			state.kind = promHeadSeriesKind(kind[0])
+			state.kind = promHeadSeriesKind(kind)
 			if state.kind == 0 || state.kind > promHeadCompacted {
 				return errPromCheckpoint
 			}
@@ -310,7 +342,7 @@ func (p *PrometheusStore) applyFullCheckpoint(ctx context.Context, full promFull
 	if err := p.readFullCheckpointRuler(ctx, in); err != nil {
 		return err
 	}
-	if in.err != nil || len(in.raw) != 0 {
+	if in.err != nil || in.remaining != 0 {
 		return errPromCheckpoint
 	}
 	p.checkpointChain = full.Link
@@ -331,12 +363,14 @@ func (p *PrometheusStore) validFullCheckpointKey(key []byte) bool {
 	return true
 }
 
-func (p *PrometheusStore) readFullCheckpointAux(ctx context.Context, in *promCheckpointInput) error {
+func (p *PrometheusStore) readFullCheckpointAux(ctx context.Context, in *promCheckpointImageInput) error {
+	var data []byte
 	for range in.count(11) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		tenant := string(in.text())
+		data = in.data(data)
+		tenant := string(data)
 		swept := int64(in.uint64())
 		if in.err != nil || tenant == "" || p.aux.tenants[tenant] != nil {
 			return errPromCheckpoint
@@ -344,7 +378,8 @@ func (p *PrometheusStore) readFullCheckpointAux(ctx context.Context, in *promChe
 		t := &promAuxTenant{metadata: make(map[string]map[publicprom.MetricMetadata]promMetadataSeen), swept: swept}
 		for range in.count(9) {
 			arrival := int64(in.uint64())
-			batch, err := publicprom.DecodeAuxiliary(in.text())
+			data = in.data(data)
+			batch, err := publicprom.DecodeAuxiliary(data)
 			if in.err != nil || err != nil || len(batch.Metadata) != 1 || len(batch.Series) != 0 {
 				return errPromCheckpoint
 			}
@@ -369,7 +404,8 @@ func (p *PrometheusStore) readFullCheckpointAux(ctx context.Context, in *promChe
 			t.latest = make(map[string]int)
 		}
 		for range count {
-			batch, err := publicprom.DecodeAuxiliary(in.text())
+			data = in.data(data)
+			batch, err := publicprom.DecodeAuxiliary(data)
 			if in.err != nil || err != nil || len(batch.Metadata) != 0 ||
 				len(batch.Series) != 1 || len(batch.Series[0].Exemplars) != 1 {
 				return errPromCheckpoint
@@ -387,19 +423,22 @@ func (p *PrometheusStore) readFullCheckpointAux(ctx context.Context, in *promChe
 	return nil
 }
 
-func (p *PrometheusStore) readFullCheckpointRuler(ctx context.Context, in *promCheckpointInput) error {
+func (p *PrometheusStore) readFullCheckpointRuler(ctx context.Context, in *promCheckpointImageInput) error {
+	var data []byte
 	for range in.count(2) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		tenant := string(in.text())
+		data = in.data(data)
+		tenant := string(data)
 		count := in.count(1)
 		if in.err != nil || tenant == "" || count == 0 {
 			return errPromCheckpoint
 		}
 		var previous *promRulerReceipt
 		for range count {
-			r, err := decodePromRulerReceipt(in.text())
+			data = in.data(data)
+			r, err := decodePromRulerReceipt(data)
 			if in.err != nil || err != nil {
 				return errPromCheckpoint
 			}
@@ -425,19 +464,32 @@ type promCheckpointBoundary struct {
 
 type promRetirementDraft struct {
 	groups   []prompart.IntakeRetiredGroup
-	previous []byte
+	previous *promCheckpointImage
 }
 
-func (p *PrometheusStore) readFullCheckpoint(ctx context.Context, base prompart.IntakeCheckpointBase) (promFullCheckpoint, error) {
-	raw, err := p.blockPublication.publisher.ReadIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, promFullCheckpointLimit)
+func (p *PrometheusStore) readFullCheckpoint(ctx context.Context, base prompart.IntakeCheckpointBase) (_ promFullCheckpoint, err error) {
+	file, err := createPromCheckpointImage(p.checkpoints)
 	if err != nil {
 		return promFullCheckpoint{}, err
 	}
-	return p.parseFullCheckpointBase(raw, base)
+	defer func() {
+		if err != nil {
+			file.Close()
+		}
+	}()
+	if err := p.blockPublication.publisher.ReadIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, file); err != nil {
+		return promFullCheckpoint{}, err
+	}
+	size, err := file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return promFullCheckpoint{}, err
+	}
+	image := &promCheckpointImage{SectionReader: io.NewSectionReader(file, 0, size), file: file, digest: base.Digest}
+	return p.parseFullCheckpointBase(ctx, image, base)
 }
 
-func (p *PrometheusStore) parseFullCheckpointBase(raw []byte, base prompart.IntakeCheckpointBase) (promFullCheckpoint, error) {
-	full, err := parsePromFullCheckpoint(raw, p.checkpointScope, p.id)
+func (p *PrometheusStore) parseFullCheckpointBase(ctx context.Context, image *promCheckpointImage, base prompart.IntakeCheckpointBase) (promFullCheckpoint, error) {
+	full, err := parsePromFullCheckpoint(ctx, image, p.checkpointScope, p.id)
 	if err != nil {
 		return promFullCheckpoint{}, err
 	}
@@ -460,13 +512,21 @@ const promWriterFullCheckpointName = "writer-full-base"
 func (p *PrometheusStore) readWriterFullCheckpoint(ctx context.Context, base prompart.IntakeCheckpointBase) (promFullCheckpoint, error) {
 	if p.writerCache != nil && base.Compact {
 		for _, name := range [...]string{promWriterFullCheckpointName, promFullCheckpointName} {
-			raw, _, err := readPromCheckpoint(filepath.Join(p.checkpoints, name))
+			if err := ctx.Err(); err != nil {
+				return promFullCheckpoint{}, err
+			}
+			file, err := os.Open(filepath.Join(p.checkpoints, name))
 			if err != nil {
 				continue
 			}
-			if full, err := p.parseFullCheckpointBase(raw, base); err == nil {
-				return full, nil
+			info, err := file.Stat()
+			if err == nil && info.Mode().IsRegular() {
+				image := &promCheckpointImage{SectionReader: io.NewSectionReader(file, 0, info.Size()), file: file}
+				if full, err := p.parseFullCheckpointBase(ctx, image, base); err == nil {
+					return full, nil
+				}
 			}
+			file.Close()
 		}
 	}
 	return p.readFullCheckpoint(ctx, base)
@@ -483,7 +543,7 @@ func (p *PrometheusStore) newFullCheckpointState() *PrometheusStore {
 
 // Prepare the state in isolation from the live head. The older base and all
 // succeeding sealed links must join the owner-pinned checkpoint digest.
-func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, retirement *promRetirementDraft, anchor prompart.IntakeCatalogAnchor) ([]byte, v2part.Digest, error) {
+func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, retirement *promRetirementDraft, anchor prompart.IntakeCatalogAnchor) (*promCheckpointImage, v2part.Digest, error) {
 	state := p.newFullCheckpointState()
 	state.checkpointRemote = frontier.Checkpoint
 	state.retired = promJournalRetirement{through: frontier.Checkpoint, digest: frontier.Digest}
@@ -500,17 +560,16 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 		if err != nil {
 			return nil, v2part.Digest{}, err
 		}
+		if retirement != nil {
+			retirement.previous = full.image
+		} else {
+			defer full.image.close()
+		}
 		if anchor != (prompart.IntakeCatalogAnchor{}) && frontier.Checkpoint == full.Through {
-			if retirement != nil {
-				retirement.previous = full.raw
-			}
-			return rebindFullCheckpoint(ctx, full, anchor)
+			return p.rebindFullCheckpoint(ctx, full, anchor)
 		}
 		if err := state.applyFullCheckpoint(ctx, full); err != nil {
 			return nil, v2part.Digest{}, err
-		}
-		if retirement != nil {
-			retirement.previous = full.raw
 		}
 	}
 	seals, err := promCommittedFiles(p.parts, "seal", true)
@@ -550,23 +609,20 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 	if err := p.verifyFullCheckpointBoundary(ctx, last, boundary); err != nil {
 		return nil, v2part.Digest{}, err
 	}
-	raw, err := state.encodeFullCheckpoint(ctx, p.checkpointScope, last, manifest, anchor)
-	return raw, manifest, err
+	image, err := state.encodeFullCheckpoint(ctx, p.checkpointScope, last, manifest, anchor)
+	return image, manifest, err
 }
 
 // Several catalog ranges can reach the same admission checkpoint. Rebind
 // the existing snapshot without decoding or copying the head.
-func rebindFullCheckpoint(ctx context.Context, full promFullCheckpoint, anchor prompart.IntakeCatalogAnchor) ([]byte, v2part.Digest, error) {
-	const bindingBytes = 2*sha256.Size + 8
-	raw := make([]byte, promFullCheckpointHeader, promFullCheckpointHeader+bindingBytes+len(full.state)+sha256.Size)
-	copy(raw, full.raw[:promFullCheckpointHeader])
-	raw = appendFullCheckpointCatalog(raw, anchor)
-	raw = append(raw, full.state...)
-	if err := fullCheckpointSize(ctx, raw); err != nil {
-		return nil, v2part.Digest{}, err
-	}
-	sum := sha256.Sum256(raw)
-	return append(raw, sum[:]...), full.manifest, nil
+func (p *PrometheusStore) rebindFullCheckpoint(ctx context.Context, full promFullCheckpoint, anchor prompart.IntakeCatalogAnchor) (*promCheckpointImage, v2part.Digest, error) {
+	image, err := writePromCheckpointImage(ctx, p.checkpoints, func(out *promCheckpointImageOutput) {
+		writeFullCheckpointHeader(out, p.checkpointScope, p.id, full.Through, full.Link, full.manifest, anchor)
+		if out.err == nil {
+			_, out.err = io.Copy(out.buf, full.stateReader())
+		}
+	})
+	return image, full.manifest, err
 }
 
 func (p *PrometheusStore) verifyFullCheckpointBoundary(ctx context.Context, last uint64, boundary promCheckpointBoundary) error {
@@ -614,21 +670,23 @@ func (p *PrometheusStore) publishFullCheckpoint(ctx context.Context, catalogThro
 	var retirement *promRetirementDraft
 	if p.reclaim != nil {
 		retirement = new(promRetirementDraft)
+		defer func() { retirement.previous.close() }()
 	}
-	raw, manifest, err := p.prepareFullCheckpoint(ctx, frontier, retirement, prompart.IntakeCatalogAnchor{})
+	image, manifest, err := p.prepareFullCheckpoint(ctx, frontier, retirement, prompart.IntakeCatalogAnchor{})
 	if err != nil {
 		return err
 	}
-	base := prompart.IntakeCheckpointBase{Through: frontier.Checkpoint, Link: frontier.Digest, Digest: sha256.Sum256(raw), Catalog: anchor, FirstLoose: frontier.Base.FirstLoose}
+	defer image.close()
+	base := prompart.IntakeCheckpointBase{Through: frontier.Checkpoint, Link: frontier.Digest, Digest: image.digest, Catalog: anchor, FirstLoose: frontier.Base.FirstLoose}
 	if retirement != nil {
 		if err := p.stageProofRebase(ctx, frontier, base, manifest, retirement); err != nil {
 			return err
 		}
 	}
-	if err := outbox.publisher.PutIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, manifest, raw); err != nil {
+	if err := outbox.publisher.PutIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, manifest, image.SectionReader); err != nil {
 		return err
 	}
-	if _, err := p.readFullCheckpoint(ctx, base); err != nil {
+	if err := outbox.publisher.ReadIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, io.Discard); err != nil {
 		return err
 	}
 	if err := p.journalLease.Check(ctx); err != nil {
@@ -652,5 +710,9 @@ func (p *PrometheusStore) stageProofRebase(ctx context.Context, frontier prompar
 			return err
 		}
 	}
-	return p.reclaim.Stage(ctx, frontier, base, manifest, retirement.groups, links, retirement.previous)
+	var previous *io.SectionReader
+	if retirement.previous != nil {
+		previous = retirement.previous.SectionReader
+	}
+	return p.reclaim.Stage(ctx, frontier, base, manifest, retirement.groups, links, previous)
 }

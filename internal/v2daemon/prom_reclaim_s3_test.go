@@ -456,24 +456,26 @@ func TestPrometheusS3ReclaimReplacedBaseShards(t *testing.T) {
 	objects.advanceRetentionTime(shardedReclaimTestSettle)
 	p := openJournalTestStore(t, cfg)
 	frontier := p.journalLease.CheckpointFrontier()
-	raw, manifest, err := p.prepareFullCheckpoint(t.Context(), frontier, nil, prompart.IntakeCatalogAnchor{})
+	image, manifest, err := p.prepareFullCheckpoint(t.Context(), frontier, nil, prompart.IntakeCatalogAnchor{})
 	require(t, err)
-	full, err := parsePromFullCheckpoint(raw, p.checkpointScope, p.id)
+	t.Cleanup(image.close)
+	full, err := parsePromFullCheckpoint(t.Context(), image, p.checkpointScope, p.id)
 	require(t, err)
 
 	// Seed a previously installed sharded base with a dictionary entry that
 	// does not change any sample or label. Its old journal stays protected.
 	state := PrometheusStore{
-		id: p.id, latest: promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
+		id: p.id, checkpoints: p.checkpoints, latest: promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
 		tenantMax: make(map[string]int64), heads: make(map[string]*promHeadCensus),
 		aux: promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: p.aux.capacity, recovering: true},
 	}
 	require(t, state.applyFullCheckpoint(t.Context(), full))
 	state.latest.intern(strings.Repeat("q", 16<<20))
-	raw, err = state.encodeFullCheckpoint(t.Context(), p.checkpointScope, frontier.Checkpoint, manifest, prompart.IntakeCatalogAnchor{})
+	image, err = state.encodeFullCheckpoint(t.Context(), p.checkpointScope, frontier.Checkpoint, manifest, prompart.IntakeCatalogAnchor{})
 	require(t, err)
-	oldBase := prompart.IntakeCheckpointBase{Through: frontier.Checkpoint, Link: frontier.Digest, Digest: sha256.Sum256(raw)}
-	require(t, p.blockPublication.publisher.PutIntakeCheckpointBase(t.Context(), p.checkpointPrefix, p.id, oldBase, manifest, raw))
+	t.Cleanup(image.close)
+	oldBase := prompart.IntakeCheckpointBase{Through: frontier.Checkpoint, Link: frontier.Digest, Digest: image.digest}
+	require(t, p.blockPublication.publisher.PutIntakeCheckpointBase(t.Context(), p.checkpointPrefix, p.id, oldBase, manifest, image.SectionReader))
 	require(t, p.journalLease.CommitCheckpointBase(t.Context(), frontier, oldBase))
 	require(t, p.Close())
 	objects.advanceRetentionTime(shardedReclaimTestSettle)

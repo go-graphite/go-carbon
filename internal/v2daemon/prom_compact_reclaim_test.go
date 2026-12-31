@@ -2,7 +2,6 @@ package v2daemon
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -50,12 +49,13 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options .
 	if sharded {
 		p := openJournalTestStore(t, cfg)
 		f := p.journalLease.CheckpointFrontier()
-		raw, manifest, err := p.prepareFullCheckpoint(t.Context(), f, nil, prompart.IntakeCatalogAnchor{})
+		image, manifest, err := p.prepareFullCheckpoint(t.Context(), f, nil, prompart.IntakeCatalogAnchor{})
 		require(t, err)
-		full, err := parsePromFullCheckpoint(raw, p.checkpointScope, p.id)
+		t.Cleanup(image.close)
+		full, err := parsePromFullCheckpoint(t.Context(), image, p.checkpointScope, p.id)
 		require(t, err)
 		state := PrometheusStore{
-			id: p.id, latest: promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
+			id: p.id, checkpoints: p.checkpoints, latest: promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
 			tenantMax: make(map[string]int64), heads: make(map[string]*promHeadCensus),
 			aux: promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: p.aux.capacity, recovering: true},
 		}
@@ -67,10 +67,11 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options .
 		require(t, state.aux.apply("one", publicprom.AuxiliaryBatch{
 			Metadata: []publicprom.MetricMetadata{metadata},
 		}, now.Add(-2*promMetadataTTL).UnixMilli()))
-		raw, err = state.encodeFullCheckpoint(t.Context(), p.checkpointScope, f.Checkpoint, manifest, prompart.IntakeCatalogAnchor{})
+		image, err = state.encodeFullCheckpoint(t.Context(), p.checkpointScope, f.Checkpoint, manifest, prompart.IntakeCatalogAnchor{})
 		require(t, err)
-		prior = prompart.IntakeCheckpointBase{Through: f.Checkpoint, Link: f.Digest, Digest: sha256.Sum256(raw)}
-		require(t, p.blockPublication.publisher.PutIntakeCheckpointBase(t.Context(), p.checkpointPrefix, p.id, prior, manifest, raw))
+		t.Cleanup(image.close)
+		prior = prompart.IntakeCheckpointBase{Through: f.Checkpoint, Link: f.Digest, Digest: image.digest}
+		require(t, p.blockPublication.publisher.PutIntakeCheckpointBase(t.Context(), p.checkpointPrefix, p.id, prior, manifest, image.SectionReader))
 		require(t, p.journalLease.CommitCheckpointBase(t.Context(), f, prior))
 		require(t, p.Close())
 		objects.advanceRetentionTime(2 * time.Second)
