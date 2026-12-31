@@ -94,7 +94,13 @@ func TestPendingIndexMatchesLinearScan(t *testing.T) {
 	var head []v2core.Batch
 	var published []v2core.Batch
 	order := uint64(0)
-	for step := 0; step < 400; step++ {
+	steps := 400
+	if raceEnabled {
+		// The selection oracle is single-goroutine: -race adds only
+		// instrumentation (16 s → 391 s on 31 Dec). Keep every case kind.
+		steps = 40
+	}
+	for step := 0; step < steps; step++ {
 		switch r := rng.Intn(20); {
 		case r == 0:
 			head = head[:0] // seal

@@ -47,6 +47,13 @@ func TestInstalledBaselineClassicInventory(t *testing.T) {
 	const schemasPerInventory = 4
 	inventories := (len(boundarySchemas) + schemasPerInventory - 1) / schemasPerInventory
 	for first := 0; first < inventories; first++ {
+		if raceEnabled && first%4 != 0 {
+			// Pebble records a leak-detection stack on each table iterator
+			// open under -race; the full matrix ran past an 8-minute package
+			// budget on 31 Dec. The race run keeps every fourth inventory with
+			// the full pipeline; the normal run keeps the whole matrix.
+			continue
+		}
 		t.Run(fmt.Sprintf("inventory=%d", first), func(t *testing.T) {
 			t.Parallel()
 			// Advance publication/seal timers when the owners are idle; keep
