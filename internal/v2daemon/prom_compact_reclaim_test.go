@@ -23,6 +23,7 @@ import (
 )
 
 type compactReclaimTestOptions struct {
+	inProcess               bool
 	wrap                    func(http.Handler) http.Handler
 	configure               func(*PrometheusConfig)
 	laterOffsetMS           int64
@@ -31,23 +32,35 @@ type compactReclaimTestOptions struct {
 
 func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options ...compactReclaimTestOptions) (*journalObjectTestServer, PrometheusConfig, prompart.IntakeCheckpointBase) {
 	t.Helper()
-	var laterOffsetMS int64
-	var wrap []func(http.Handler) http.Handler
+	var opts compactReclaimTestOptions
 	if len(options) != 0 {
-		laterOffsetMS = options[0].laterOffsetMS
-		if options[0].wrap != nil {
-			wrap = append(wrap, options[0].wrap)
-		}
+		opts = options[0]
 	}
-	objects, cfg := compactCheckpointTestConfig(t, wrap...)
-	if len(options) != 0 && options[0].configure != nil {
-		options[0].configure(&cfg)
+	var wraps []func(http.Handler) http.Handler
+	if opts.wrap != nil {
+		wraps = append(wraps, opts.wrap)
+	}
+	var handler http.Handler
+	if opts.inProcess {
+		wraps = append(wraps, func(next http.Handler) http.Handler {
+			handler = next
+			return next
+		})
+	}
+	objects, cfg := compactCheckpointTestConfig(t, wraps...)
+	if opts.inProcess {
+		client := compactReclaimHTTPClient(handler)
+		cfg.JournalS3.Client.HTTPClient, cfg.BlockS3.Read.Client.HTTPClient = client, client
+	}
+	if opts.configure != nil {
+		opts.configure(&cfg)
 	}
 	predecessorSettle := 2 * time.Second
 	if sharded {
 		setShardedReclaimTestTimeouts(&cfg)
 		predecessorSettle = shardedReclaimTestSettle
 	}
+	laterOffsetMS := opts.laterOffsetMS
 	now := time.Unix(1_800_000_000, 0).UTC()
 	objects.mu.Lock()
 	objects.serverTime = now
@@ -120,10 +133,8 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options .
 		require(t, err)
 	}
 	publishCompactReclaimArchive(t, p, 1, covered)
-	if len(options) != 0 {
-		for i := range options[0].additionalJournalGroups {
-			archiveTestWrite(t, p, laterOffsetMS+60+int64(i), 0x4014000000000000)
-		}
+	for i := range opts.additionalJournalGroups {
+		archiveTestWrite(t, p, laterOffsetMS+60+int64(i), 0x4014000000000000)
 	}
 	require(t, p.Close())
 	objects.advanceRetentionTime(predecessorSettle)
@@ -133,6 +144,52 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options .
 		ReclamationBytes: 1 << 30, ReclamationKeys: 40,
 	}}
 	return objects, cfg, prior
+}
+
+// Keep the signed SDK requests and the object handlers for fixture state
+// transitions that do not depend on network timing.
+func compactReclaimHTTPClient(handler http.Handler) retirementListTestClient {
+	return func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer r.Body.Close()
+		}
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, r.Clone(r.Context()))
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		return response.Result(), nil
+	}
+}
+
+func compactReclaimMirrorFixture(t *testing.T, laterOffsetMS int64) (*journalObjectTestServer, *journalObjectTestServer, PrometheusConfig) {
+	t.Helper()
+	var destination atomic.Pointer[journalObjectTestServer]
+	wrapMirror := func(primary http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/mirror" && !strings.HasPrefix(r.URL.Path, "/mirror/") {
+				primary.ServeHTTP(w, r)
+				return
+			}
+			replica := destination.Load()
+			r.URL.Path = "/archive" + strings.TrimPrefix(r.URL.Path, "/mirror")
+			replica.ServeHTTP(w, r)
+		})
+	}
+	source, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{
+		inProcess: true, wrap: wrapMirror, laterOffsetMS: laterOffsetMS,
+	})
+	mirror := cloneCompactLooseMirror(source)
+	destination.Store(mirror)
+	read := cfg.BlockS3.Read
+	read.Bucket, read.BlockUploadsPrefix, read.CatalogPrefix = "mirror", "", "mirror-compact"
+	read.RequireManagedCompact = true
+	cfg.reclaim.destination = &read
+
+	return source, mirror, cfg
 }
 
 func publishCompactReclaimArchive(t *testing.T, p *PrometheusStore, first, last uint64) {
@@ -198,8 +255,7 @@ func drainCompactReclaim(t *testing.T, objects *journalObjectTestServer, p *Prom
 }
 
 func TestPrometheusCompactProofSweepBatch(t *testing.T) {
-	objects, cfg, _ := compactReclaimFixture(t, 2, false)
-	mirror, _ := compactLooseMirror(t, objects, &cfg)
+	objects, mirror, cfg := compactReclaimMirrorFixture(t, 0)
 	advance := func() {
 		objects.advanceRetentionTime(reclaimTestGrace)
 		mirror.advanceRetentionTime(reclaimTestGrace)
@@ -270,7 +326,7 @@ func TestPrometheusCompactProofRecovery(t *testing.T) {
 	t.Parallel()
 	for _, covered := range []uint64{2, 4} {
 		t.Run(fmt.Sprintf("F=%d", covered), func(t *testing.T) {
-			objects, cfg, prior := compactReclaimFixture(t, covered, false)
+			objects, cfg, prior := compactReclaimFixture(t, covered, false, compactReclaimTestOptions{inProcess: true})
 			stale := t.TempDir()
 			require(t, os.CopyFS(filepath.Join(stale, "prometheus"), os.DirFS(filepath.Join(cfg.Path, "prometheus"))))
 			initial := objects.snapshot()
@@ -431,7 +487,7 @@ func TestPrometheusCompactProofHoldsAndIdentity(t *testing.T) {
 
 func TestPrometheusCompactProofSamePDraftAfterTakeover(t *testing.T) {
 	t.Parallel()
-	objects, cfg, _ := compactReclaimFixture(t, 2, false)
+	objects, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{inProcess: true})
 	p := openJournalTestStore(t, cfg)
 	require(t, p.publishCompactCheckpoint(t.Context()))
 	drainCompactReclaim(t, objects, p, reclaimTestGrace)
@@ -565,7 +621,7 @@ func TestPrometheusCompactProofRejectsUnsafeEndpoint(t *testing.T) {
 
 func TestPrometheusCompactProofDestination(t *testing.T) {
 	t.Parallel()
-	objects, cfg, _ := compactReclaimFixture(t, 2, false)
+	objects, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{inProcess: true})
 	mirror := &journalObjectTestServer{objects: make(map[string]journalObject), serverTime: objects.retentionTime()}
 	catalogPrefix := "prom-query-catalog-v1/" + compactTestPrefix + "/"
 	blobPrefix := "prom-pub-v1/" + hex.EncodeToString([]byte(catalogPrefix))
@@ -581,13 +637,12 @@ func TestPrometheusCompactProofDestination(t *testing.T) {
 	if missing == "" {
 		t.Fatal("fixture is missing a destination index")
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	read := cfg.BlockS3.Read
+	read.Client.HTTPClient = compactReclaimHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = "/archive" + strings.TrimPrefix(r.URL.Path, "/mirror")
 		mirror.ServeHTTP(w, r)
 	}))
-	t.Cleanup(server.Close)
-	read := cfg.BlockS3.Read
-	read.Bucket, read.BlockUploadsPrefix, read.CatalogPrefix, read.Client.Endpoint = "mirror", "", compactTestPrefix, server.URL
+	read.Bucket, read.BlockUploadsPrefix, read.CatalogPrefix = "mirror", "", compactTestPrefix
 	read.RequireManagedCompact = true
 	cfg.reclaim.destination = &read
 	p := openJournalTestStore(t, cfg)
@@ -698,7 +753,7 @@ func TestPrometheusCompactProofResumePartialPage(t *testing.T) {
 		return forward()
 	}
 	objects, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{
-		additionalJournalGroups: journalKeys - 4,
+		inProcess: true, additionalJournalGroups: journalKeys - 4,
 		configure: func(cfg *PrometheusConfig) {
 			client := retirementListTestEndpoint(t, cfg.JournalS3.Client, hook)
 			cfg.JournalS3.Client, cfg.BlockS3.Read.Client = client, client
@@ -842,7 +897,7 @@ func TestPrometheusCompactProofResumePartialPage(t *testing.T) {
 
 func TestPrometheusCompactProofAdvancesPWhileArchiveLags(t *testing.T) {
 	t.Parallel()
-	objects, cfg, _ := compactReclaimFixture(t, 2, false)
+	objects, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{inProcess: true})
 	p := openJournalTestStore(t, cfg)
 	require(t, p.publishCompactCheckpoint(t.Context()))
 	first := p.journalLease.CheckpointFrontier().Base
