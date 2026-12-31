@@ -1439,6 +1439,9 @@ func mergeArchiveRuns(rows []slotCandidate, ends []int, scratch []slotCandidate)
 }
 
 func mergeArchiveRunPair(left, right, rows, scratch []slotCandidate) {
+	if len(left) == 0 || len(right) == 0 {
+		return
+	}
 	disjoint := right[len(right)-1].slot() < left[0].slot()
 	if len(left) <= len(right) {
 		copy(scratch, left)
@@ -1447,16 +1450,29 @@ func mergeArchiveRunPair(left, right, rows, scratch []slotCandidate) {
 			copy(rows[len(right):], scratch)
 			return
 		}
+		// Probe the fourth row before searching for a winning prefix.
+		takePrefix := func(dst, run []slotCandidate, limit int64) int {
+			if len(run) < 4 || run[3].slot() > limit {
+				dst[0] = run[0]
+				return 1
+			}
+			n := 4 + sort.Search(len(run)-4, func(i int) bool {
+				return run[i+4].slot() > limit
+			})
+			return copy(dst, run[:n])
+		}
 		i, j, dst := 0, 0, 0
 		for i < len(scratch) && j < len(right) {
-			if scratch[i].slot() <= right[j].slot() {
-				rows[dst] = scratch[i]
-				i++
+			leftSlot, rightSlot := scratch[i].slot(), right[j].slot()
+			var n int
+			if leftSlot <= rightSlot {
+				n = takePrefix(rows[dst:], scratch[i:], rightSlot)
+				i += n
 			} else {
-				rows[dst] = right[j]
-				j++
+				n = takePrefix(rows[dst:], right[j:], leftSlot-1)
+				j += n
 			}
-			dst++
+			dst += n
 		}
 		copy(rows[dst:], scratch[i:])
 		return
@@ -1467,18 +1483,34 @@ func mergeArchiveRunPair(left, right, rows, scratch []slotCandidate) {
 		copy(rows, scratch)
 		return
 	}
-	i, j, dst := len(left)-1, len(scratch)-1, len(rows)-1
-	for i >= 0 && j >= 0 {
-		if left[i].slot() > scratch[j].slot() {
-			rows[dst] = left[i]
-			i--
-		} else {
-			rows[dst] = scratch[j]
-			j--
+	// Write from the end when the right run is buffered. On equal slots take
+	// right first so rows from the left still precede rows from the right.
+	takeSuffix := func(dst, run []slotCandidate, limit int64) int {
+		last := len(run) - 1
+		if len(run) < 4 || run[last-3].slot() <= limit {
+			dst[len(dst)-1] = run[last]
+			return 1
 		}
-		dst--
+		start := sort.Search(len(run)-4, func(i int) bool {
+			return run[i].slot() > limit
+		})
+		n := len(run) - start
+		return copy(dst[len(dst)-n:], run[start:])
 	}
-	copy(rows[:dst+1], scratch[:j+1])
+	i, j, dst := len(left), len(scratch), len(rows)
+	for i > 0 && j > 0 {
+		leftSlot, rightSlot := left[i-1].slot(), scratch[j-1].slot()
+		var n int
+		if leftSlot > rightSlot {
+			n = takeSuffix(rows[:dst], left[:i], rightSlot)
+			i -= n
+		} else {
+			n = takeSuffix(rows[:dst], scratch[:j], leftSlot-1)
+			j -= n
+		}
+		dst -= n
+	}
+	copy(rows[:dst], scratch[:j])
 }
 
 // Keep unique ranges in place until the first tie, then compact the remaining
