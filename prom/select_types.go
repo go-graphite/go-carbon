@@ -132,7 +132,8 @@ const (
 	SelectPath                     = "/prom/v1/select"
 	SelectCapabilitiesPath         = SelectPath + "/capabilities"
 	SelectChunkBytesHeader         = "X-Prom-Select-Chunk-Bytes" // positive request cap and response count
-	SelectChunksHeader             = "X-Prom-Select-Chunks"      // Offer "xor" or SelectSourceChunksMode.
+	SelectChunksHeader             = "X-Prom-Select-Chunks"      // Offer an optional chunk representation.
+	SelectXORSourceSeriesMode      = "xor-source-series"         // Echoed on v5 responses retaining source-series metadata.
 	SelectSourceChunksMode         = "source"                    // Echoed only when source chunks were selected.
 	SelectHistogramsHeader         = "X-Prom-Select-Histograms"  // "1" accepts v3 native histograms.
 	SelectAggregateHeader          = "X-Prom-Select-Aggregate"

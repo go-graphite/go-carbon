@@ -25,44 +25,77 @@ func SelectRangeXOR(ctx context.Context, rows []prom.SelectSeries) ([]prom.Selec
 
 func selectXOR(ctx context.Context, rows []prom.SelectSeries, minPoints, chunkSize int) ([]prom.SelectSeries, error) {
 	for _, row := range rows {
-		for i, sample := range row.Samples {
-			if i%4096 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			if sample.Histogram != nil || sample.StartTimestamp != 0 {
-				return nil, nil
-			}
+		if ok, err := selectRowSupportsXOR(ctx, row); !ok || err != nil {
+			return nil, err
 		}
 	}
 	out := slices.Clone(rows)
-	chunk := chunkenc.NewXORChunk()
+	var encoder SelectXORRowEncoder
 	for i := range out {
 		row := &out[i]
 		if len(row.Samples) < minPoints {
 			continue
 		}
-		// Use bounded chunks and reuse their backing storage across rows.
-		for points := range slices.Chunk(row.Samples, chunkSize) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			header := chunk.Bytes()[:2]
-			clear(header)
-			chunk.Reset(header)
-			app, err := chunk.Appender()
-			if err != nil {
-				return nil, err
-			}
-			for _, point := range points {
-				app.Append(0, point.Timestamp, point.Value)
-			}
-			data := chunk.Bytes()
-			row.XORChunks = binary.AppendUvarint(row.XORChunks, uint64(len(data)))
-			row.XORChunks = append(row.XORChunks, data...)
+		if err := encoder.encode(ctx, row, chunkSize); err != nil {
+			return nil, err
 		}
-		row.Samples = nil
 	}
 	return out, ctx.Err()
+}
+
+// SelectXORRowEncoder encodes a borrowed scalar row. The encoded chunk bytes
+// are valid until the next call. A labels-only row has no chunk field.
+type SelectXORRowEncoder struct {
+	chunk *chunkenc.XORChunk
+	data  []byte
+}
+
+func (e *SelectXORRowEncoder) Encode(ctx context.Context, row *prom.SelectSeries) (bool, error) {
+	if ok, err := selectRowSupportsXOR(ctx, *row); !ok || err != nil {
+		return false, err
+	}
+	row.XORChunks = e.data[:0]
+	err := e.encode(ctx, row, 120)
+	e.data = row.XORChunks
+	return err == nil, err
+}
+
+func selectRowSupportsXOR(ctx context.Context, row prom.SelectSeries) (bool, error) {
+	for i, sample := range row.Samples {
+		if i%4096 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		if sample.Histogram != nil || sample.StartTimestamp != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (e *SelectXORRowEncoder) encode(ctx context.Context, row *prom.SelectSeries, chunkSize int) error {
+	if e.chunk == nil {
+		e.chunk = chunkenc.NewXORChunk()
+	}
+	for points := range slices.Chunk(row.Samples, chunkSize) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		header := e.chunk.Bytes()[:2]
+		clear(header)
+		e.chunk.Reset(header)
+		app, err := e.chunk.Appender()
+		if err != nil {
+			return err
+		}
+		for _, point := range points {
+			app.Append(0, point.Timestamp, point.Value)
+		}
+		data := e.chunk.Bytes()
+		row.XORChunks = binary.AppendUvarint(row.XORChunks, uint64(len(data)))
+		row.XORChunks = append(row.XORChunks, data...)
+	}
+	row.Samples = nil
+	return nil
 }

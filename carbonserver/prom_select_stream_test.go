@@ -80,6 +80,16 @@ func TestPromHistoryStreamWireParity(t *testing.T) {
 				t.Fatalf("Select differs: got %d %v %x, want %d %v %x",
 					got.Code, got.Header(), got.Body.Bytes(), want.Code, want.Header(), want.Body.Bytes())
 			}
+			if tc.histograms {
+				headers.Set(prom.SelectChunksHeader, prom.SelectXORSourceSeriesMode)
+				headers.Set(prom.SelectMetadataHeader, "chunks")
+				fallback := httptest.NewRecorder()
+				stream.ServeHTTP(fallback, windowSelectRequest(ctx, req, headers))
+				if fallback.Code != want.Code || !bytes.Equal(fallback.Body.Bytes(), want.Body.Bytes()) ||
+					fallback.Header().Get(prom.SelectChunksHeader) != "" {
+					t.Fatalf("XOR histogram fallback differs: %d %v %x", fallback.Code, fallback.Header(), fallback.Body.Bytes())
+				}
+			}
 		})
 	}
 }
@@ -105,7 +115,7 @@ func TestPromHistoryStreamBorrowedRows(t *testing.T) {
 		}
 		var want, got bytes.Buffer
 		selectMust(t, promwire.WriteSelectResponse(t.Context(), &want, packed))
-		spool, _, _, err := spoolHistorySelect(t.Context(), history, req, promwire.QueryLimits{}, 0, false, false, 0)
+		spool, _, _, err := spoolHistorySelect(t.Context(), history, req, promwire.QueryLimits{}, 0, false, "", 0)
 		selectMust(t, err)
 		selectMust(t, spool.writeResponse(t.Context(), &got))
 		spool.close()

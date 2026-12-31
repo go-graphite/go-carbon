@@ -180,7 +180,8 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	var series []prom.SelectSeries
 	var chunkSeries []prom.SelectChunkSeries
 	var spooled *selectSpool
-	var spooledChunks bool
+	var responseChunkMode string
+	var xorSourceSeries bool
 	var rangeResult *prom.RangeResult
 	var aggregate *prom.AggregateResult
 	var join prom.SelectJoinStats
@@ -207,21 +208,24 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			limits.MaxSamples = 0
 		}
 		chunkMode := r.Header.Get(prom.SelectChunksHeader)
-		xor := chunkMode == "xor"
 		compressionBytes := selectCompressionBytes(r.Header.Values("Accept-Encoding"), zstd, local == nil)
-		pack := local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed"
 		parts, imported := source.(*prompart.Reader)
 		history, mounted := source.(*prompart.HistoryReader)
 		joinHint := req.JoinPeer || len(req.JoinKeys) != 0
-		offerChunks := chunkMode == prom.SelectSourceChunksMode && !req.LabelsOnly && req.Mode == 0 &&
-			aggregateMode == "" && req.Aggregate.Op == prom.AggregateNone && !joinHint
+		ordinary := !req.LabelsOnly && req.Mode == 0 && aggregateMode == "" && req.Aggregate.Op == prom.AggregateNone && !joinHint
+		offerChunks := chunkMode == prom.SelectSourceChunksMode && ordinary
+		requestMetadata := r.Header.Get(prom.SelectMetadataHeader) == "chunks"
+		xorSourceSeries = chunkMode == prom.SelectXORSourceSeriesMode && requestMetadata &&
+			ordinary && inProcess == nil && (imported || mounted)
+		xor := chunkMode == "xor" || xorSourceSeries
+		// Native selection can include chunks whose windows contain no samples.
+		sampleRemoteRead := local != nil && r.Header.Get(prom.SelectRemoteReadHeader) == "1"
+		chunkMetadata := requestMetadata && !req.LabelsOnly &&
+			(xorSourceSeries || !xor && (imported || sampleRemoteRead))
+		req.KeepSourceSeries = chunkMetadata && req.Mode == 0
+		pack := local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed"
 		run := func(ctx context.Context) error {
 			var err error
-			// Mimir includes series whose chunks overlap the window even when
-			// the window contains no sample. Preserve those rows for local sample remote reads.
-			sampleRemoteRead := local != nil && r.Header.Get(prom.SelectRemoteReadHeader) == "1"
-			chunkMetadata := (imported || sampleRemoteRead) && !xor && !req.LabelsOnly && r.Header.Get(prom.SelectMetadataHeader) == "chunks"
-			req.KeepSourceSeries = chunkMetadata && req.Mode == 0
 			demand := imported && !xor && !req.LabelsOnly && req.Mode == 0 && limits == (promwire.QueryLimits{})
 			if offerChunks {
 				if reader, ok := source.(promSourceChunkReader); ok {
@@ -299,12 +303,21 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			}
 			return err
 		}
-		bounded := mounted && local == nil && !xor && aggregateMode == "" &&
+		bounded := mounted && local == nil && (!xor || xorSourceSeries) && aggregateMode == "" &&
 			req.Aggregate.Op == prom.AggregateNone && history.FileBacked(req.Tenant)
 		runBounded := func(ctx context.Context) error {
+			var mode string
+			if offerChunks || xorSourceSeries {
+				mode = chunkMode
+			}
 			var err error
-			spooled, chunkBytes, spooledChunks, err = spoolHistorySelect(ctx, history, req, limits, maxChunkBytes,
-				r.Header.Get(prom.SelectHistogramsHeader) == "1", offerChunks, compressionBytes)
+			histograms := r.Header.Get(prom.SelectHistogramsHeader) == "1"
+			spooled, chunkBytes, responseChunkMode, err = spoolHistorySelect(ctx, history, req, limits, maxChunkBytes,
+				histograms, mode, compressionBytes)
+			if errors.Is(err, errSelectXORSpoolDeclined) {
+				spooled, chunkBytes, responseChunkMode, err = spoolHistorySelect(ctx, history, req, limits, maxChunkBytes,
+					histograms, "", compressionBytes)
+			}
 			return err
 		}
 		defer func() {
@@ -431,8 +444,13 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		return
 	}
 	w.Header().Set("Content-Type", promwire.SelectContentType)
-	if chunkSeries != nil || spooledChunks {
-		w.Header().Set(prom.SelectChunksHeader, prom.SelectSourceChunksMode)
+	if chunkSeries != nil {
+		responseChunkMode = prom.SelectSourceChunksMode
+	} else if xorSourceSeries && version == promwire.SelectXORVersion {
+		responseChunkMode = prom.SelectXORSourceSeriesMode
+	}
+	if responseChunkMode != "" {
+		w.Header().Set(prom.SelectChunksHeader, responseChunkMode)
 	}
 	if maxChunkBytes > 0 {
 		w.Header().Set(prom.SelectChunkBytesHeader, strconv.FormatInt(chunkBytes, 10))

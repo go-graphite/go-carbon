@@ -20,7 +20,7 @@ const SelectContentType = "application/x-carbon-prometheus-protobuf"
 const (
 	selectVersion          = 1
 	selectHistogramVersion = 3
-	selectXORVersion       = 5
+	SelectXORVersion       = 5
 )
 
 // MaxSelectFrame is the largest supported series payload.
@@ -333,7 +333,7 @@ func ValidateSelectEncoding(ctx context.Context, series []SelectSeries, histogra
 			size += protowire.SizeTag(8) + protowire.SizeBytes(rangeOrderSize(row.RangeOrder))
 		}
 		if len(row.XORChunks) != 0 {
-			version = selectXORVersion
+			version = SelectXORVersion
 			if len(row.XORChunks) > MaxSelectFrame || size+protowire.SizeTag(6)+protowire.SizeBytes(len(row.XORChunks)) > MaxSelectFrame {
 				return 0, ErrSelectFrameSize
 			}
@@ -414,8 +414,8 @@ func WriteSelectEncoding(ctx context.Context, dst io.Writer, series []SelectSeri
 			return err
 		}
 	}
-	if version == selectXORVersion {
-		if _, err := w.Write([]byte{0x20, 1}); err != nil {
+	if version == SelectXORVersion {
+		if err := FinishSelectChunkEncoding(w); err != nil {
 			return err
 		}
 	}
@@ -561,7 +561,7 @@ func (e *SelectChunkFrameEncoder) Write(ctx context.Context, w io.Writer, series
 	return err
 }
 
-// FinishSelectChunkEncoding writes the required v6 end marker.
+// FinishSelectChunkEncoding writes the required v5 or v6 end marker.
 func FinishSelectChunkEncoding(w io.Writer) error {
 	_, err := w.Write([]byte{0x20, 1})
 	return err
