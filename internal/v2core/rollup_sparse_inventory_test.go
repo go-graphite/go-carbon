@@ -60,7 +60,7 @@ func TestSparseRollupInventoryWorkBound(t *testing.T) {
 		defer pin.Close()
 		ctx, cancel := context.WithCancel(context.Background())
 		work := &inventoryWorkContext{Context: ctx, cancel: cancel}
-		inventory, scopes, err := rollupInventory(work, pin, prior, nil)
+		inventory, scopes, err := rollupInventory(work, pin, prior, nil, nil)
 		cancel()
 		if err != nil {
 			t.Fatalf("generation %d inventory exceeded actual-shard work bound (%d context checks): %v", order, work.checks.Load(), err)

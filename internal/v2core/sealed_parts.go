@@ -197,8 +197,18 @@ func (r SealedSnapshotReader) ReadPartFiles(ctx context.Context) ([]SnapshotPart
 	if r.Snapshot == nil {
 		return nil, errors.New("sealed snapshot required")
 	}
+	retired, err := loadMoveRetirements(r.Snapshot)
+	if err != nil {
+		return nil, err
+	}
 	var out []SnapshotPart
-	err := VisitSealedParts(ctx, r.Snapshot, func(d *v2part.Descriptor, encoded []byte) error {
+	err = VisitSealedParts(ctx, r.Snapshot, func(d *v2part.Descriptor, encoded []byte) error {
+		if retired.covers(d) {
+			return nil
+		}
+		if retired.intersects(d) {
+			return errors.New("retained part needs rewriting before it can be exported")
+		}
 		v2part.RegisterPolicies(d.Coverage.Policies)
 		id := hex.EncodeToString(d.SHA256[:])
 		path := filepath.Join(r.Directory, "parts", id+".sst")

@@ -231,7 +231,7 @@ func (o *coreOwner) selectMergeLimit(snapshot *pebble.Snapshot, limit uint64, fu
 	o.gc.mu.Unlock()
 	for _, d := range inventory.bindings {
 		// Oversized parts stay in the sequence: a window stops at them.
-		if d.Encoding != v2part.DenseEncoding || d.Scope.VShard != v2part.GroupVShard || d.Source.Incarnation != o.partSource.Incarnation || d.Source.Stream != o.partSource.Stream {
+		if d.Encoding != v2part.DenseEncoding || d.Scope.VShard != v2part.GroupVShard || d.Source.Incarnation != o.partSource.Incarnation || d.Source.Stream != o.partSource.Stream || inventory.retired.covers(d) {
 			continue
 		}
 		k, err := v2part.DecodeKey(d.FirstKey)
@@ -328,7 +328,7 @@ func (o *coreOwner) selectTTLRewrite(snapshot *pebble.Snapshot, clock int64, lim
 	var chosen []v2part.Descriptor
 	for _, d := range inventory.bindings {
 		c := d.Coverage
-		if c.MinExpiry == 0 || c.MinExpiry >= clock || c.MaxExpiry < clock || d.Bytes > limit || d.Encoding != v2part.DenseEncoding || d.Scope.VShard != v2part.GroupVShard || d.Source.Incarnation != o.partSource.Incarnation || d.Source.Stream != o.partSource.Stream {
+		if c.MinExpiry == 0 || c.MinExpiry >= clock || c.MaxExpiry < clock || d.Bytes > limit || d.Encoding != v2part.DenseEncoding || d.Scope.VShard != v2part.GroupVShard || d.Source.Incarnation != o.partSource.Incarnation || d.Source.Stream != o.partSource.Stream || inventory.retired.covers(d) {
 			continue
 		}
 		if chosen != nil && (c.MinExpiry > chosen[0].Coverage.MinExpiry || c.MinExpiry == chosen[0].Coverage.MinExpiry && bytes.Compare(d.SHA256[:], chosen[0].SHA256[:]) > 0) {
@@ -598,12 +598,17 @@ var mergePartID = func(id *v2part.PartID) error {
 	return err
 }
 
+type mergeFilter struct {
+	copied  map[string]bool
+	retired moveRetirements
+}
+
 // mergeParts streams same-source local originals without changing publication
 // or GC. retire is the owner's retention clock. When prefix is true, the inputs
 // include their scope's oldest part and every version through their newest Seq.
 // Only those merges can write windows down and drop their versions (mergeVersions).
 // dict and identities resolve ID-keyed inputs through the store dictionary.
-func mergeParts(ctx context.Context, dir, path string, inputs []v2part.Descriptor, retire, bound int64, prefix bool, stop <-chan struct{}, dict *v2dict.Dict, identities *PolicyCatalog, excluded ...map[string]bool) (_ v2part.Descriptor, err error) {
+func mergeParts(ctx context.Context, dir, path string, inputs []v2part.Descriptor, retire, bound int64, prefix bool, stop <-chan struct{}, dict *v2dict.Dict, identities *PolicyCatalog, filters ...mergeFilter) (_ v2part.Descriptor, err error) {
 	// All compaction iterators run on one goroutine and share recycled
 	// compressed and decoded Pebble blocks.
 	var bytesIterated uint64
@@ -631,15 +636,19 @@ func mergeParts(ctx context.Context, dir, path string, inputs []v2part.Descripto
 			return nil, err
 		}
 		return &mergeCursor{reader: reader, cursor: newHeaderCursor(&tableCursor{it: it}, nil), part: output, seq: d.Source.Seq}, nil
-	}, excluded...)
+	}, filters...)
 }
 
-func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descriptor, retire, bound int64, prefix, plannedID bool, stop <-chan struct{}, dict *v2dict.Dict, identities *PolicyCatalog, open func(int, v2part.PartID) (*mergeCursor, error), excluded ...map[string]bool) (_ v2part.Descriptor, err error) {
+func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descriptor, retire, bound int64, prefix, plannedID bool, stop <-chan struct{}, dict *v2dict.Dict, identities *PolicyCatalog, open func(int, v2part.PartID) (*mergeCursor, error), filters ...mergeFilter) (_ v2part.Descriptor, err error) {
 	generation, err := mergeGeneration(inputs)
 	if err != nil {
 		return v2part.Descriptor{}, err
 	}
 	names := mergeNames{dict: dict, identities: identities}
+	var filter mergeFilter
+	if len(filters) != 0 {
+		filter = filters[0]
+	}
 
 	spec := v2part.Spec{Scope: inputs[0].Scope, Source: inputs[0].Source, MinClock: inputs[0].Coverage.MinClock, MinTime: inputs[0].Coverage.MinTime, MaxTime: inputs[0].Coverage.MaxTime}
 	if err = mergePartID(&spec.Scope.Part); err != nil {
@@ -752,6 +761,12 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 		for len(h) > 0 && first.same(h[0]) {
 			members = append(members, h.pop().cursor)
 		}
+		if filter.retired.contains(c.key.Group, c.key.VShard) {
+			if err = nextMetric(); err != nil {
+				return v2part.Descriptor{}, err
+			}
+			continue
+		}
 		if live, e := names.live(&c.key, c.metadata.ID); e != nil {
 			return v2part.Descriptor{}, e
 		} else if !live {
@@ -775,12 +790,12 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 		config = *chosen.config
 		lifecycle := compactMetadata(*metadata)
 		namePrefix := prefix
-		if len(excluded) > 0 && excluded[0] != nil {
+		if filter.copied != nil {
 			name, e := names.definitionName(c)
 			if e != nil {
 				return v2part.Descriptor{}, e
 			}
-			if excluded[0][string(name)] {
+			if filter.copied[string(name)] {
 				namePrefix = false
 			}
 		}
@@ -981,6 +996,10 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 			return v2part.Descriptor{}, err
 		}
 	}
+	if len(shards) == 0 && len(filter.retired) != 0 {
+		// An older descriptor may lack its shard inventory.
+		return v2part.Descriptor{}, context.Canceled
+	}
 	writer.SetExpiry(expiry.min, expiry.max)
 	d, err := writer.Close()
 	if err != nil {
@@ -1011,6 +1030,7 @@ func (o *coreOwner) mergeSealedParts(stop <-chan struct{}, full bool) (bool, err
 	o.gc.mu.Lock()
 	snapshot := o.db.NewSnapshot()
 	moveEpoch := o.gc.moveEpoch
+	filter := mergeFilter{retired: o.gc.inventory.retired}
 	o.gc.mu.Unlock()
 	defer snapshot.Close()
 	limit, configured, err := effectiveMergeLimit(o.dir)
@@ -1063,22 +1083,21 @@ func (o *coreOwner) mergeSealedParts(stop <-chan struct{}, full bool) (bool, err
 	if err != nil {
 		return false, err
 	}
-	var excluded map[string]bool
 	if moveEpoch != 0 {
 		index, e := NewRollupSnapshot(context.Background(), snapshot, nil, identities, nil, 0)
 		if e != nil {
 			return false, e
 		}
-		excluded = map[string]bool{}
+		filter.copied = map[string]bool{}
 		for name, m := range index.metrics {
 			if index.moves[m] != nil && index.moves[m].copied {
-				excluded[name] = true
+				filter.copied[name] = true
 			}
 		}
 	}
 	// Copied parts are outside the local merge inventory. Until they join its
 	// lifecycle, retain this name's dependencies and do no partial write-down.
-	d, err := mergeParts(context.Background(), o.dir, path, inputs, retire, bound, o.oldestInScope(inputs), stop, dict, identities, excluded)
+	d, err := mergeParts(context.Background(), o.dir, path, inputs, retire, bound, o.oldestInScope(inputs), stop, dict, identities, filter)
 
 	if errors.Is(err, context.Canceled) || errors.Is(err, v2part.ErrPartSizeLimit) {
 		return false, nil
@@ -1121,9 +1140,9 @@ func (g *sealedPartGC) replaceMerged(inputs []v2part.Descriptor, path string, d 
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.moveEpoch != moveEpoch {
-		// Attachment changed which streams this merge must include. Keep the
-		// original dependencies; the retained proposal is an ordinary orphan.
+	if g.moveEpoch != moveEpoch || g.inventory.retired.intersects(&d) {
+		// An attachment or retirement invalidated the proposal. Keep its
+		// inputs live and let ordinary GC remove the unbound output.
 		g.pending[d.SHA256] = retiredPart{at: g.now()}
 		g.pendingCount.Store(uint64(len(g.pending)))
 		return false, nil
@@ -1235,7 +1254,7 @@ func (o *coreOwner) oldestInScope(inputs []v2part.Descriptor) bool {
 	inventory := o.gc.inventory
 	o.gc.mu.Unlock()
 	for _, d := range inventory.bindings {
-		if d.Scope.Group == inputs[0].Scope.Group && d.Scope.Partition == inputs[0].Scope.Partition && d.Source.Incarnation == o.partSource.Incarnation && d.Source.Stream == o.partSource.Stream && seqCompare(*d, first) < 0 {
+		if d.Scope.Group == inputs[0].Scope.Group && d.Scope.Partition == inputs[0].Scope.Partition && d.Source.Incarnation == o.partSource.Incarnation && d.Source.Stream == o.partSource.Stream && seqCompare(*d, first) < 0 && !inventory.retired.covers(d) {
 			return false
 		}
 	}
