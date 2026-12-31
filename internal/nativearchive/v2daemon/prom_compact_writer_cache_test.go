@@ -301,6 +301,7 @@ func TestPrometheusCompactCatalogReusesWriterFiles(t *testing.T) {
 
 	full, err := p.readWriterFullCheckpoint(t.Context(), base)
 	require(t, err)
+	full.image.close()
 	objects.mu.Lock()
 	gets = slices.Clone(objects.gets)
 	objects.gets = nil
@@ -316,7 +317,8 @@ func TestPrometheusCompactCatalogReusesWriterFiles(t *testing.T) {
 	require(t, os.WriteFile(cache, []byte("damaged local cache"), 0600))
 	recovered, err := p.readWriterFullCheckpoint(t.Context(), base)
 	require(t, err)
-	if !slices.Equal(recovered.raw, full.raw) {
+	recovered.image.close()
+	if recovered.Digest != full.Digest {
 		t.Fatal("damaged local checkpoint cache changed the pinned image")
 	}
 	objects.mu.Lock()
@@ -346,7 +348,7 @@ func TestPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t *testing.T) 
 	mirror, mirrorRead := compactLooseMirror(t, source, &cfg)
 	p := openJournalTestStore(t, cfg)
 	p.blockPublication.stop()
-	fixture := compactExpiryFixture{p: p, source: source, mirror: mirror, mirrorRead: mirrorRead}
+	fixture := compactExpiryFixture{p: p, cfg: cfg, source: source, mirror: mirror, mirrorRead: mirrorRead}
 	initial := fixture.copy(t, "initial", false)
 	require(t, p.trimWriterCache(t.Context()))
 	if len(p.writerCache.seals) != 2 || len(p.archive.recent) != 2 {

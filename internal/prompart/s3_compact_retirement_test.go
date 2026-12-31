@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -33,13 +35,27 @@ type compactRetirementFixture struct {
 	observe atomic.Bool
 }
 
-func newCompactRetirementFixture(t *testing.T) *compactRetirementFixture {
+func newCompactRetirementFixture(t *testing.T, awsLists bool) *compactRetirementFixture {
 	t.Helper()
 	f := &compactRetirementFixture{catalogFixture: newCatalogFixture(t), owner: v2part.PartID{1}}
 	client := f.config.Client.HTTPClient
+	endpoint, err := url.Parse(f.config.Client.Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if awsLists {
+		f.config.Client.Endpoint = ""
+	}
 	f.config.Client.HTTPClient = compactRetirementClient(func(r *http.Request) (*http.Response, error) {
 		if f.observe.Load() && r.Method != http.MethodGet && r.Method != http.MethodHead {
 			f.writes.Add(1)
+		}
+		if awsLists {
+			if r.URL.Host != "s3.us-east-1.amazonaws.com" {
+				return nil, fmt.Errorf("unexpected S3 fixture host %q", r.URL.Host)
+			}
+			r = r.Clone(r.Context())
+			r.URL.Scheme, r.URL.Host = endpoint.Scheme, endpoint.Host
 		}
 		resp, err := client.Do(r)
 		if err == nil && f.changed != "" && strings.TrimPrefix(r.URL.Path, "/"+testS3Bucket+"/") == f.changed &&
@@ -54,38 +70,44 @@ func newCompactRetirementFixture(t *testing.T) *compactRetirementFixture {
 		}
 		return resp, err
 	})
-	var err error
 	f.writer, err = OpenS3BlockPublisher(S3BlockUploadConfig{Read: f.config}, f.local, ReaderOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	dirs := make(map[uint64]string)
 	var seals []FloatSeal
-	for _, span := range [][2]uint64{{1, 2}, {3, 5}, {6, 8}} {
+	var ends []uint64
+	covered := uint64(5)
+	spans := [][2]uint64{{1, 2}, {3, 5}, {6, 8}}
+	if awsLists {
+		covered = 11
+		spans = append(spans, [2]uint64{9, 11}, [2]uint64{12, 14})
+	}
+	for _, span := range spans {
 		first, last := span[0], span[1]
 		dir := f.seal(t, f.owner, first, last, testTenant, points.Point{Timestamp: int64(last), Value: float64(last)})
 		dirs[last] = dir
 		if err := f.writer.PublishSeal(t.Context(), dir, f.owner, first, last); err != nil {
 			t.Fatal(err)
 		}
-		if last <= 5 {
+		if last <= covered {
 			seal, err := OpenFloatSeal(t.Context(), dir, f.owner, first, last, true)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = seal.Close() })
-			seals = append(seals, seal)
+			seals, ends = append(seals, seal), append(ends, last)
 		}
 	}
 	archive := filepath.Join(t.TempDir(), "archive")
-	view, _, err := PublishVerifiedFloatArchive(t.Context(), archive, f.owner, 1, 5, seals, []uint64{2, 5}, true, nil)
+	view, _, err := PublishVerifiedFloatArchive(t.Context(), archive, f.owner, 1, covered, seals, ends, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := view.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.writer.publishCatalogGeneration(t.Context(), testCatalog, archive, f.owner, 1, 5, v2part.Digest{}, false, true, nil); err != nil {
+	if err := f.writer.publishCatalogGeneration(t.Context(), testCatalog, archive, f.owner, 1, covered, v2part.Digest{}, false, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	root, pointer, etag := f.current(t)
@@ -111,22 +133,23 @@ func (f *compactRetirementFixture) plan(t *testing.T) (CompactSealRetirementPlan
 }
 
 func TestCompactSealRetirementCoverageAndReplan(t *testing.T) {
-	f := newCompactRetirementFixture(t)
+	f := newCompactRetirementFixture(t, true)
 	// An unrelated object in a covered seal namespace must never be selected.
 	slot := f.writer.sealKey(f.owner, 2)
 	orphan := s3ObjectKey(slot, "data", sha256.Sum256([]byte("unreferenced")))
 	f.store.mu.Lock()
 	f.store.objects[orphan] = []byte("unreferenced")
 	objects := maps.Clone(f.store.objects)
+	f.store.lists = nil
 	f.store.mu.Unlock()
 
 	plan, err := f.plan(t)
-	if err != nil || plan.Version != 1 || plan.First != 1 || plan.Last != 5 || len(plan.Candidates()) != 2 || plan.RefusedBytes != 0 {
+	if err != nil || plan.Version != 1 || plan.First != 1 || plan.Last != 11 || len(plan.Candidates()) != 4 || plan.RefusedBytes != 0 {
 		t.Fatalf("plan %+v: %v", plan, err)
 	}
 	var expectedBytes uint64
 	keys := make(map[string]bool)
-	for _, last := range []uint64{2, 5} {
+	for _, last := range []uint64{2, 5, 8, 11} {
 		slot := f.writer.sealKey(f.owner, last)
 		dataPrefix := "prom-pub-v1/" + hex.EncodeToString([]byte(slot)) + "/"
 		for key, raw := range objects {
@@ -137,7 +160,7 @@ func TestCompactSealRetirementCoverageAndReplan(t *testing.T) {
 		}
 	}
 	for i, seal := range plan.Candidates() {
-		if want := [][2]uint64{{1, 2}, {3, 5}}[i]; seal.First != want[0] || seal.Last != want[1] {
+		if want := [][2]uint64{{1, 2}, {3, 5}, {6, 8}, {9, 11}}[i]; seal.First != want[0] || seal.Last != want[1] {
 			t.Fatalf("wrong seal bounds: %+v", seal)
 		}
 		for _, object := range seal.Objects {
@@ -150,6 +173,21 @@ func TestCompactSealRetirementCoverageAndReplan(t *testing.T) {
 	}
 	if len(keys) != 0 || expectedBytes != plan.CoveredBytes || plan.EligibleBytes != expectedBytes {
 		t.Fatalf("coverage: missing %v, bytes %d, plan %+v", keys, expectedBytes, plan)
+	}
+
+	slotScope := slot[:strings.LastIndexByte(slot, '/')+1]
+	payloadScope := fmt.Sprintf("%s%x", s3PublicationRoot, slotScope)
+	f.store.mu.Lock()
+	reads := slices.Clone(f.store.lists)
+	f.store.mu.Unlock()
+	intervalLists := make(map[string]int)
+	for _, call := range reads {
+		if call.after != "" {
+			intervalLists[call.prefix]++
+		}
+	}
+	if !maps.Equal(intervalLists, map[string]int{payloadScope: 1}) {
+		t.Fatalf("second observation LISTs: %v", intervalLists)
 	}
 
 	f.options.Previous = &plan
@@ -256,7 +294,7 @@ func TestCompactSealRetirementRefusesUnverifiedCoverage(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newCompactRetirementFixture(t)
+			f := newCompactRetirementFixture(t, false)
 			test.mutate(t, f)
 			plan, err := f.plan(t)
 			if len(plan.Candidates()) != 0 || plan.EligibleBytes != 0 || len(plan.Refused) != 1 || plan.Refused[0].Reason != test.reason ||

@@ -22,8 +22,8 @@ type promCompactPreparation struct {
 	manifest    v2part.Digest
 	boundary    promCheckpointBoundary
 	state       *PrometheusStore
-	snapshot    *promFullCheckpoint // Apply only after the saved cursor joins the chain.
-	previous    []byte              // The owner-pinned base required by managed retirement.
+	snapshot    *promFullCheckpoint  // Apply only after the saved cursor joins the chain.
+	previous    *promCheckpointImage // The owner-pinned base required by managed retirement.
 	known       map[uint64]promCheckpointStep
 	tip, cursor promCheckpointCursor
 	pending     []uint64
@@ -37,17 +37,26 @@ func newCompactPreparation(base prompart.IntakeCheckpointBase) *promCompactPrepa
 	return &promCompactPreparation{base: base, applied: at, tip: at, cursor: at, known: make(map[uint64]promCheckpointStep)}
 }
 
+func (w *promCompactPreparation) close() {
+	if w != nil {
+		w.previous.close()
+		if w.snapshot != nil {
+			w.snapshot.image.close()
+		}
+	}
+}
+
 // Called with checkpointMu held, after the owner CAS and before cache trim.
 // The writer can extend an idle preparer using the bytes it just committed.
 // If the preparer is busy, hand off only the verified link and its addresses.
 func (p *PrometheusStore) noteCompactCheckpoint(ctx context.Context, before prompart.IntakeCheckpointFrontier,
-	link promCheckpointLink, increment prompart.IntakeCheckpointIncrement, raw []byte,
+	link promCheckpointLink, increment prompart.IntakeCheckpointIncrement, raw []byte, storedBytes int,
 ) {
 	catalog := p.archive.compact
 	if catalog == nil || catalog.managed && p.reclaim == nil {
 		return
 	}
-	step := checkpointStep(link, before.Increment, increment, raw, catalog.managed)
+	step := checkpointStep(link, before.Increment, increment, raw, storedBytes, catalog.managed)
 	if catalog.prepareMu.TryLock() {
 		defer catalog.prepareMu.Unlock()
 		w := catalog.preparation
@@ -63,6 +72,7 @@ func (p *PrometheusStore) noteCompactCheckpoint(ctx context.Context, before prom
 				return
 			}
 			// Applying a malformed link can mutate the scratch state.
+			w.close()
 			catalog.preparation = nil
 			zapwriter.Logger("prometheus").Warn("extend Prometheus compact checkpoint", zap.Error(err))
 		}
@@ -84,7 +94,8 @@ func (p *PrometheusStore) advanceCompactPreparation(ctx context.Context, frontie
 	catalog := p.archive.compact
 	w := catalog.preparation
 	if w == nil || w.base != frontier.Base {
-		w = p.loadCompactPreparation(frontier.Base)
+		w.close()
+		w = p.loadCompactPreparation(ctx, frontier.Base)
 		catalog.preparation = w
 	}
 	w.remember(steps)
@@ -93,6 +104,7 @@ func (p *PrometheusStore) advanceCompactPreparation(ctx context.Context, frontie
 		// The saved applied state is on a different chain. Restart from the
 		// owner-pinned base; no state or proof from the fork can be published.
 		p.removeCompactPreparation()
+		w.close()
 		w = newCompactPreparation(frontier.Base)
 		catalog.preparation = w
 		w.remember(steps)
@@ -152,6 +164,10 @@ func (p *PrometheusStore) advanceCompactLinks(ctx context.Context, w *promCompac
 			if err != nil {
 				return err
 			}
+			if step.Proof.BodyBytes == 0 {
+				// Pre-upgrade preparation receipts lack the stored length.
+				step.Proof.BodyBytes = fetched.Proof.BodyBytes
+			}
 			if fetched != step {
 				return errPromCheckpoint
 			}
@@ -162,6 +178,7 @@ func (p *PrometheusStore) advanceCompactLinks(ctx context.Context, w *promCompac
 		}
 		if err := w.apply(ctx, step, raw, managed); err != nil {
 			// Do not retain a state that may have partially applied a link.
+			w.close()
 			p.archive.compact.preparation = nil
 			return err
 		}
@@ -199,6 +216,7 @@ func (p *PrometheusStore) restoreCompactPreparation(ctx context.Context, w *prom
 			}
 			return errCompactPreparationJoin
 		}
+		w.snapshot.image.close()
 		w.snapshot = nil
 	case w.base.Through != 0:
 		full, err := p.readWriterFullCheckpoint(ctx, w.base)
@@ -206,10 +224,13 @@ func (p *PrometheusStore) restoreCompactPreparation(ctx context.Context, w *prom
 			return err
 		}
 		if err := state.applyFullCheckpoint(ctx, full); err != nil {
+			full.image.close()
 			return err
 		}
 		if p.archive.compact.managed {
-			w.previous = full.raw
+			w.previous = full.image
+		} else {
+			full.image.close()
 		}
 	}
 	w.state = state
@@ -230,7 +251,7 @@ func (w *promCompactPreparation) apply(ctx context.Context, step promCheckpointS
 			w.boundary = group
 			if managed {
 				w.groups = append(w.groups, prompart.IntakeRetiredGroup{
-					First: group.first, Last: group.first + group.size - 1, Bytes: group.bytes,
+					First: group.first, Last: group.first + group.size - 1, Bytes: group.bytes, BodyDigest: group.pin,
 				})
 			}
 		})
@@ -245,12 +266,13 @@ func (w *promCompactPreparation) apply(ctx context.Context, step promCheckpointS
 	return nil
 }
 
-func (w *promCompactPreparation) committed(base prompart.IntakeCheckpointBase, raw []byte) {
+func (w *promCompactPreparation) committed(base prompart.IntakeCheckpointBase, image *promCheckpointImage) {
 	if w.applied.Through == base.Through {
 		at := checkpointBaseCursor(base)
 		w.applied, w.tip, w.cursor = at, at, at
 		w.groups, w.proofs, w.pending = nil, nil, nil
 		clear(w.known)
 	}
-	w.base, w.previous, w.dirty = base, raw, false
+	w.previous.close()
+	w.base, w.previous, w.dirty = base, image, false
 }

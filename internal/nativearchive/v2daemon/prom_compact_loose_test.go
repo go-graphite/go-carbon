@@ -23,9 +23,8 @@ const (
 	compactMirrorCurrent = "prom-query-catalog-v1/mirror-compact/current"
 )
 
-func compactLooseMirror(t *testing.T, src *journalObjectTestServer, cfg *PrometheusConfig) (*journalObjectTestServer, prompart.S3ReadConfig) {
-	t.Helper()
-	mirror := &journalObjectTestServer{objects: make(map[string]journalObject), serverTime: src.retentionTime()}
+func cloneCompactLooseMirror(src *journalObjectTestServer) *journalObjectTestServer {
+	mirror := &journalObjectTestServer{objects: make(map[string]journalObject), serverTime: src.retentionTime(), copyFrom: src}
 	sourcePrefix := "prom-query-catalog-v1/" + compactTestPrefix + "/"
 	destinationPrefix := "prom-query-catalog-v1/mirror-compact/"
 	sourceParts := "prom-pub-v1/" + hex.EncodeToString([]byte(sourcePrefix))
@@ -41,6 +40,12 @@ func compactLooseMirror(t *testing.T, src *journalObjectTestServer, cfg *Prometh
 		object.etag = `"mirror-` + strings.Trim(object.etag, `"`) + `"`
 		mirror.objects[key] = object
 	}
+	return mirror
+}
+
+func compactLooseMirror(t *testing.T, src *journalObjectTestServer, cfg *PrometheusConfig) (*journalObjectTestServer, prompart.S3ReadConfig) {
+	t.Helper()
+	mirror := cloneCompactLooseMirror(src)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = "/archive" + strings.TrimPrefix(r.URL.Path, "/mirror")
 		mirror.ServeHTTP(w, r)

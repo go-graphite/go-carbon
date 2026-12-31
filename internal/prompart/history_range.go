@@ -50,7 +50,13 @@ func (r *HistoryReader) SelectGroupedRangeInProcess(ctx context.Context, req pro
 		_, hasDeadline := ctx.Deadline()
 		if matching > 1 && hasDeadline {
 			rows, result, _ = prom.EvaluateSelectGroupedCounterRowsInProcess(ctx, req, func(yield func(prom.SelectSeries, error) bool) {
-				if err := streamHistoryRows(ctx, blocks, plan, limits, yield); err != nil && !errors.Is(err, errStopSelectRows) {
+				visit := func(row prom.SelectSeries) error {
+					if !yield(row, nil) {
+						return errStopSelectRows
+					}
+					return nil
+				}
+				if err := streamHistoryRows(ctx, blocks, plan, limits, false, nil, visit); err != nil && !errors.Is(err, errStopSelectRows) {
 					yield(prom.SelectSeries{}, err)
 				}
 			})
@@ -79,7 +85,7 @@ func (r *HistoryReader) SelectGroupedRangeInProcess(ctx context.Context, req pro
 	return rows, result, encoded, err
 }
 
-func streamHistoryRows(ctx context.Context, blocks []*mimirblocks.Block, plan selectPlan, limits promwire.QueryLimits, yield func(prom.SelectSeries, error) bool) error {
+func streamHistoryRows(ctx context.Context, blocks []*mimirblocks.Block, plan selectPlan, limits promwire.QueryLimits, keepSourceSeries bool, windows *prom.ReadWindows, visit func(prom.SelectSeries) error) error {
 	accounting := queryAccounting{limits: limits}
 	lease := selectmem.From(ctx)
 	return visitOrderedHistorySets(ctx, blocks, plan,
@@ -103,11 +109,8 @@ func streamHistoryRows(ctx context.Context, blocks []*mimirblocks.Block, plan se
 				return nil
 			})
 		}, func(sets []storage.SeriesSet) error {
-			return visitImportedSeries(ctx, sets, false, func(key labels.Labels, points []sample, _ bool) error {
-				if !yield(prom.SelectSeries{Labels: key, Samples: points}, nil) {
-					return errStopSelectRows
-				}
-				return nil
+			return visitMergedSelectRows(ctx, sets, plan.labelsOnly, keepSourceSeries, windows, func(row prom.SelectSeries, _ bool) error {
+				return visit(row)
 			})
 		})
 }

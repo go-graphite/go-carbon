@@ -28,9 +28,10 @@ import (
 
 // S3BlockUploadConfig enables immutable publication for a writable owner.
 type S3BlockUploadConfig struct {
-	Read           S3ReadConfig
-	ConcurrentPuts int
-	CatalogPrefix  string
+	Read                    S3ReadConfig
+	ConcurrentPuts          int
+	CatalogPrefix           string
+	CompactDataStorageClass types.StorageClass
 	// VerifyWriterChecksums is used by the unmanaged compact writer cache.
 	VerifyWriterChecksums bool
 }
@@ -42,17 +43,29 @@ func (c S3BlockUploadConfig) Validate(options ReaderOptions) error {
 	if c.ConcurrentPuts < 0 || c.ConcurrentPuts > maxS3Uploads {
 		return fmt.Errorf("Prometheus S3 concurrent-puts must be between 0 and %d", maxS3Uploads)
 	}
+	if err := ValidateCompactDataStorageClass(c.CompactDataStorageClass); err != nil {
+		return err
+	}
 	return c.Read.Validate(options)
+}
+
+// ValidateCompactDataStorageClass allows an archive tier that supports GET without restore.
+func ValidateCompactDataStorageClass(class types.StorageClass) error {
+	if class != "" && class != types.StorageClassGlacierIr {
+		return fmt.Errorf("Prometheus compact-data-storage-class must be empty or %s", types.StorageClassGlacierIr)
+	}
+	return nil
 }
 
 // S3BlockPublisher shares one PUT limit across seals and uploaded blocks.
 type S3BlockPublisher struct {
-	source          *s3ReadSource
-	prefix          string
-	slots           chan struct{}
-	limit           time.Duration
-	reclaim         *IntakeReclaimer
-	writerChecksums bool
+	source           *s3ReadSource
+	prefix           string
+	slots            chan struct{}
+	limit            time.Duration
+	reclaim          *IntakeReclaimer
+	writerChecksums  bool
+	compactDataClass types.StorageClass
 }
 
 func OpenS3BlockPublisher(cfg S3BlockUploadConfig, r *Reader, options ReaderOptions) (*S3BlockPublisher, error) {
@@ -71,7 +84,7 @@ func OpenS3BlockPublisher(cfg S3BlockUploadConfig, r *Reader, options ReaderOpti
 		workers = 4
 	}
 	return &S3BlockPublisher{source: source, prefix: cfg.Read.BlockUploadsPrefix, slots: make(chan struct{}, workers),
-		limit: s3StartupTimeout(cfg.Read), writerChecksums: cfg.VerifyWriterChecksums}, nil
+		limit: s3StartupTimeout(cfg.Read), writerChecksums: cfg.VerifyWriterChecksums, compactDataClass: cfg.CompactDataStorageClass}, nil
 }
 
 type publicationPart struct {
@@ -211,7 +224,7 @@ func (p *S3BlockPublisher) publish(ctx context.Context, root *os.Root, shard str
 		if work.Err() != nil {
 			break
 		}
-		group.Go(func() error { return p.putPart(work, root, shard, part) })
+		group.Go(func() error { return p.putPart(work, root, shard, part, "") })
 	}
 	if err := group.Wait(); err != nil {
 		return err
@@ -230,7 +243,7 @@ func (p *S3BlockPublisher) publish(ctx context.Context, root *os.Root, shard str
 	return p.put(ctx, shard, bytes.NewReader(pin[:]), int64(len(pin)), sha256.Sum256(pin[:]))
 }
 
-func (p *S3BlockPublisher) putPart(ctx context.Context, root *os.Root, shard string, entry publicationPart) error {
+func (p *S3BlockPublisher) putPart(ctx context.Context, root *os.Root, shard string, entry publicationPart, dataClass types.StorageClass) error {
 	part, err := root.OpenRoot(entry.name)
 	if err != nil {
 		return err
@@ -261,7 +274,11 @@ func (p *S3BlockPublisher) putPart(ctx context.Context, root *os.Root, shard str
 		if err != nil {
 			return err
 		}
-		err = p.put(ctx, s3ObjectKey(shard, kind, ref.SHA256), f, int64(ref.Bytes), ref.SHA256)
+		var class types.StorageClass
+		if kind == "data" {
+			class = dataClass
+		}
+		err = p.putObject(ctx, s3ObjectKey(shard, kind, ref.SHA256), f, int64(ref.Bytes), ref.SHA256, class)
 		if err = errors.Join(err, f.Close()); err != nil {
 			return err
 		}
@@ -269,9 +286,15 @@ func (p *S3BlockPublisher) putPart(ctx context.Context, root *os.Root, shard str
 	return p.put(ctx, s3ObjectKey(shard, "descriptor", entry.pin), bytes.NewReader(raw), int64(len(raw)), entry.pin)
 }
 
+func (p *S3BlockPublisher) put(ctx context.Context, key string, body io.Reader, size int64, digest v2part.Digest) error {
+	return p.putObject(ctx, key, body, size, digest, "")
+}
+
+type compactArchiveWriteKey struct{}
+
 // Conditional creation prevents retries and concurrent publishers from
 // replacing any object. Verify an existing object before counting it as sent.
-func (p *S3BlockPublisher) put(ctx context.Context, key string, body io.Reader, size int64, digest v2part.Digest) error {
+func (p *S3BlockPublisher) putObject(ctx context.Context, key string, body io.Reader, size int64, digest v2part.Digest, class types.StorageClass) error {
 	call, cancel := context.WithTimeout(ctx, p.source.timeout)
 	defer cancel()
 	select {
@@ -296,22 +319,44 @@ func (p *S3BlockPublisher) put(ctx context.Context, key string, body io.Reader, 
 		}
 	}
 	checksum := base64.StdEncoding.EncodeToString(digest[:])
+	archive, _ := ctx.Value(compactArchiveWriteKey{}).(bool)
 	out, err := p.source.client.PutObject(call, &s3.PutObjectInput{
 		Bucket: aws.String(p.source.bucket), Key: aws.String(key), Body: body,
 		ContentLength: aws.Int64(size), IfNoneMatch: aws.String("*"), ChecksumSHA256: &checksum,
+		StorageClass: class,
 	})
 	if err == nil {
-		if !p.writerChecksums || aws.ToString(out.ChecksumSHA256) == checksum {
-			return nil
+		if tags, ok := ctx.Value(compactWriteTagsKey{}).(*compactWriteTags); ok {
+			tags.record(key, out.ETag, out.ChecksumSHA256, out.ChecksumType, out.ServerSideEncryption,
+				out.SSECustomerAlgorithm != nil || out.SSEKMSKeyId != nil)
 		}
-		if aws.ToString(out.ChecksumSHA256) != "" {
+		putSum := aws.ToString(out.ChecksumSHA256)
+		switch {
+		case archive:
+			if putSum != "" && putSum != checksum && (out.ChecksumType == "" || out.ChecksumType == types.ChecksumTypeFullObject) {
+				return fmt.Errorf("%w: PUT checksum differs for %q", ErrS3Corrupt, key)
+			}
+			confirmed, err := p.source.confirmCompactArchiveWrite(call, key, size, digest, out)
+			if err != nil {
+				slog.DebugContext(call, "compact archive object verification", "key", key, "evidence", "refused", "err", err)
+				return err
+			}
+			if confirmed {
+				return nil
+			}
+		case !p.writerChecksums || putSum == checksum:
+			return nil
+		case putSum != "":
 			return fmt.Errorf("%w: PUT checksum differs for %q", ErrS3Corrupt, key)
 		}
-		// An endpoint without checksum receipts still needs body verification.
 	} else if !uploadConflict(err) {
 		return fmt.Errorf("PUT %q: %w", key, err)
 	}
-	if p.writerChecksums {
+	if archive {
+		// Missing evidence includes a conflict on an interrupted attempt,
+		// which cannot supply the version from the original PUT.
+		slog.DebugContext(call, "compact archive object verification", "key", key, "evidence", "body-readback")
+	} else if p.writerChecksums {
 		confirmed, err := p.source.confirmObjectChecksum(call, key, size, digest)
 		if err != nil || confirmed {
 			return err
@@ -332,33 +377,12 @@ func (p *S3BlockPublisher) put(ctx context.Context, key string, body io.Reader, 
 	return nil
 }
 
-// confirmObjectChecksum checks the store's full-object SHA-256, never its
-// ETag. Missing checksum metadata leaves verification to the body reader.
+// confirmObjectChecksum checks publication receipts, treating an unexpected
+// supplied checksum as a conflict with the object we attempted to publish.
 func (s *s3ReadSource) confirmObjectChecksum(ctx context.Context, key string, size int64, digest v2part.Digest) (bool, error) {
-	call, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	select {
-	case s.slots <- struct{}{}:
-	case <-call.Done():
-		return false, call.Err()
-	}
-	defer func() { <-s.slots }()
-	out, err := s.client.HeadObject(call, &s3.HeadObjectInput{
-		Bucket: &s.bucket, Key: &key, ChecksumMode: types.ChecksumModeEnabled,
-	})
-	if err != nil {
-		var response *smithyhttp.ResponseError
-		if errors.As(err, &response) {
-			switch response.HTTPStatusCode() {
-			case http.StatusBadRequest, http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusNotImplemented:
-				// Some stores or KMS policies allow ordinary GETs but
-				// do not support checksum mode on HEAD requests.
-				return false, nil
-			case http.StatusNotFound:
-				return false, fmt.Errorf("%w: missing object %q", ErrS3Incomplete, key)
-			}
-		}
-		return false, fmt.Errorf("HEAD %q: %w", key, err)
+	out, err := s.headObjectChecksum(ctx, key)
+	if err != nil || out == nil {
+		return false, err
 	}
 	if aws.ToInt64(out.ContentLength) != size {
 		return false, fmt.Errorf("%w: object length differs for %q", ErrS3Corrupt, key)
@@ -371,6 +395,81 @@ func (s *s3ReadSource) confirmObjectChecksum(ctx context.Context, key string, si
 		return false, fmt.Errorf("%w: object checksum differs for %q", ErrS3Corrupt, key)
 	}
 	return true, nil
+}
+
+// A normal PUT has no object length in its response. Check the current
+// representation, which is the one catalog readers will fetch. A version
+// ID or a strong ETag binds the HEAD to the successful conditional PUT.
+func (s *s3ReadSource) confirmCompactArchiveWrite(ctx context.Context, key string, size int64, digest v2part.Digest, put *s3.PutObjectOutput) (bool, error) {
+	version, tag := aws.ToString(put.VersionId), aws.ToString(put.ETag)
+	versioned := version != "" && version != "null"
+	strongTag := len(tag) > 2 && tag[0] == '"' && tag[len(tag)-1] == '"' && !strings.ContainsAny(tag[1:len(tag)-1], `" `+"\t")
+	if !versioned && !strongTag {
+		return false, nil
+	}
+	var match *string
+	if strongTag {
+		match = &tag
+	}
+	head, err := s.headObjectChecksumMatching(ctx, key, match)
+	if err != nil || head == nil {
+		return false, err
+	}
+	headVersion, headTag := aws.ToString(head.VersionId), aws.ToString(head.ETag)
+	if headVersion != "" && headVersion != "null" && headVersion != version ||
+		strongTag && headTag != "" && headTag != tag {
+		return false, fmt.Errorf("%w: object identity changed after PUT for %q", ErrS3Corrupt, key)
+	}
+	if head.ContentLength != nil && *head.ContentLength != size {
+		return false, fmt.Errorf("%w: object length differs for %q", ErrS3Corrupt, key)
+	}
+	sum, full := fullObjectSHA256(head)
+	if full && sum != digest {
+		return false, fmt.Errorf("%w: object checksum differs for %q", ErrS3Corrupt, key)
+	}
+	same := versioned && headVersion == version || !versioned && strongTag && headTag == tag
+	if same && full && head.ContentLength != nil {
+		slog.DebugContext(ctx, "compact archive object verification", "key", key, "evidence", "checksum-head")
+		return true, nil
+	}
+	return false, nil
+}
+
+func (s *s3ReadSource) headObjectChecksum(ctx context.Context, key string) (*s3.HeadObjectOutput, error) {
+	return s.headObjectChecksumMatching(ctx, key, nil)
+}
+
+func (s *s3ReadSource) headObjectChecksumMatching(ctx context.Context, key string, etag *string) (*s3.HeadObjectOutput, error) {
+	call, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	select {
+	case s.slots <- struct{}{}:
+	case <-call.Done():
+		return nil, call.Err()
+	}
+	defer func() { <-s.slots }()
+	out, err := s.client.HeadObject(call, &s3.HeadObjectInput{
+		Bucket: &s.bucket, Key: &key, ChecksumMode: types.ChecksumModeEnabled, IfMatch: etag,
+	})
+	if err != nil {
+		var response *smithyhttp.ResponseError
+		if errors.As(err, &response) {
+			switch response.HTTPStatusCode() {
+			case http.StatusBadRequest, http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+				// Some stores or KMS policies allow ordinary GETs but
+				// do not support checksum mode on HEAD requests.
+				return nil, nil
+			case http.StatusNotFound:
+				return nil, fmt.Errorf("%w: missing object %q", ErrS3Incomplete, key)
+			case http.StatusPreconditionFailed:
+				if etag != nil {
+					return nil, fmt.Errorf("%w: object identity changed after PUT for %q", ErrS3Corrupt, key)
+				}
+			}
+		}
+		return nil, fmt.Errorf("HEAD %q: %w", key, err)
+	}
+	return out, nil
 }
 
 // ErrUploadPublication keeps an accepted upload retryable when S3 is

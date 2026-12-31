@@ -105,7 +105,11 @@ func (f *continuationFile) referencedClassicGroup(archive, index int, mutable bo
 	}
 	group, err := f.readReferencedClassicGroup(archive, index, key)
 	if err == nil && buffer != nil {
-		buffer.remember(key, group)
+		if !mutable && buffer.scratch != nil {
+			buffer.rememberRead(key, group)
+		} else {
+			buffer.remember(key, group)
+		}
 	}
 	return group, err
 }
@@ -120,13 +124,14 @@ func (f *continuationFile) readReferencedClassicGroup(archive, index int, key []
 		read = f.fs.probe
 	}
 	data, err := read(key)
-	group := new(store.PointBlock)
+	group := f.fs.updateScratch.pointBlock()
 	if err == nil {
 		return group, store.DecodePointBlock(data, group)
 	}
 	if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
+	*group = store.PointBlock{}
 	data, err = read(continuationBodyKey(f.data.id, 'a', archive, 0, index))
 	if errors.Is(err, store.ErrNotFound) {
 		return group, nil

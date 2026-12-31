@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -72,9 +73,10 @@ func TestPrometheusCompactPreparationResumes(t *testing.T) {
 
 			// A locally checksummed state for the right owner and ordinal
 			// still has to join the currently committed checkpoint digest.
-			raw, manifest, err := p.prepareFullCheckpoint(ctx, frontier, nil, prompart.IntakeCatalogAnchor{})
+			image, manifest, err := p.prepareFullCheckpoint(ctx, frontier, nil, prompart.IntakeCatalogAnchor{})
 			require(t, err)
-			full, err := parsePromFullCheckpoint(raw, p.checkpointScope, p.id)
+			defer image.close()
+			full, err := parsePromFullCheckpoint(ctx, image, p.checkpointScope, p.id)
 			require(t, err)
 			fork := newCompactPreparation(frontier.Base)
 			fork.state = p.newFullCheckpointState()
@@ -84,6 +86,7 @@ func TestPrometheusCompactPreparationResumes(t *testing.T) {
 			fork.state.checkpointChain = fork.applied.Digest
 			fork.tip, fork.cursor, fork.manifest = fork.applied, fork.applied, manifest
 			require(t, p.saveCompactPreparation(ctx, fork))
+			catalog.preparation.close()
 			catalog.preparation, catalog.committed = nil, nil
 			progressPath := filepath.Join(p.checkpoints, promCompactPreparationName)
 			resetCheckpointGets(objects)
@@ -119,10 +122,12 @@ func TestPrometheusCompactPreparationResumes(t *testing.T) {
 				t.Fatalf("detached progress was retained: %v", err)
 			}
 			expectStopped(batch(2, nil), 4, 0)
+			catalog.preparation.close()
 			catalog.preparation = nil // Force the next call to read the saved backward cursor.
 			expectStopped(batch(2, func() { appendCompactPreparationSeal(t, p, 7) }), 2, 0)
 			appendCompactPreparationSeal(t, p, 8)
 			expectStopped(batch(3, nil), 1, 1)
+			catalog.preparation.close()
 			catalog.preparation = nil // Restore the complete first link before applying more.
 			call, cancel := context.WithCancel(ctx)
 			interrupt.Store(&cancel)
@@ -279,7 +284,10 @@ func compactPreparationReference(t *testing.T, p *PrometheusStore, frontier prom
 	t.Helper()
 	anchor, err := p.blockPublication.publisher.CompactCheckpointAnchor(t.Context(), p.archive.compact.prefix, p.id)
 	require(t, err)
-	raw, _, err := p.prepareFullCheckpoint(t.Context(), frontier, nil, anchor)
+	image, _, err := p.prepareFullCheckpoint(t.Context(), frontier, nil, anchor)
+	require(t, err)
+	defer image.close()
+	raw, err := io.ReadAll(image.SectionReader)
 	require(t, err)
 	return raw
 }
@@ -288,7 +296,10 @@ func requireCompactPreparationParity(t *testing.T, p *PrometheusStore, base prom
 	t.Helper()
 	got, err := p.readFullCheckpoint(t.Context(), base)
 	require(t, err)
-	if !bytes.Equal(got.raw, want) {
+	defer got.image.close()
+	gotRaw, err := io.ReadAll(got.image.SectionReader)
+	require(t, err)
+	if !bytes.Equal(gotRaw, want) {
 		t.Fatal("resumed admission image differs from the one-shot reference")
 	}
 }

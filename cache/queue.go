@@ -88,12 +88,16 @@ func (m *itemMap) readyAtRegion(region int, now time.Time, s *cacheSettings, yie
 	}
 	deadline = time.Time{}
 	ready := false
+	deadlineFor := writeoutDeadline
+	if s.batching() && s.writeoutPhase == time.Unix(0, 0) {
+		deadlineFor = pacedQueueDeadline
+	}
 	start := region << queueRegionBits
 	for _, slot := range m.slots[start:min(start+(1<<queueRegionBits), len(m.slots))] {
 		if slot.item == nil {
 			continue
 		}
-		at := writeoutDeadline(slot.item, s)
+		at := deadlineFor(slot.item, s)
 		if !now.Before(at) {
 			ready = true
 			yield(slot.item)

@@ -2,8 +2,10 @@ package v2daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"slices"
 	"sync"
@@ -160,36 +162,44 @@ func afterCompactBase(files []promRecoveryFile, through uint64) []promRecoveryFi
 
 const promJournalRenewInterval = 5 * time.Second
 
-func (p *PrometheusStore) restoreOwner(ctx context.Context, bootstrap, requireExisting bool) (err error) {
-	if p.archive.compact != nil {
-		// Copying and verifying a large compact archive can exceed a lease
-		// interval even when each individual object request is bounded.
-		var cancel context.CancelCauseFunc
-		ctx, cancel = context.WithCancelCause(ctx)
-		stop, done := make(chan struct{}), make(chan struct{})
-		go func() {
-			defer close(done)
-			renew := time.NewTicker(promJournalRenewInterval)
-			defer renew.Stop()
-			for {
-				select {
-				case <-ctx.Done():
+// Opening and verifying large compact inventories can exceed an owner lease
+// interval even when each object request is bounded.
+func (p *PrometheusStore) keepJournalLease(ctx context.Context) (context.Context, func() error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		renew := time.NewTicker(promJournalRenewInterval)
+		defer renew.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			case <-renew.C:
+				if err := p.journalLease.Check(ctx); err != nil {
+					cancel(err)
 					return
-				case <-stop:
-					return
-				case <-renew.C:
-					if err := p.journalLease.Check(ctx); err != nil {
-						cancel(err)
-						return
-					}
 				}
 			}
-		}()
+		}
+	}()
+	return ctx, func() error {
+		close(stop)
+		<-done
+		err := context.Cause(ctx)
+		cancel(nil)
+		return err
+	}
+}
+
+func (p *PrometheusStore) restoreOwner(ctx context.Context, bootstrap, requireExisting bool) (err error) {
+	if p.archive.compact != nil {
+		var finish func() error
+		ctx, finish = p.keepJournalLease(ctx)
 		defer func() {
-			close(stop)
-			<-done
-			err = errors.Join(err, context.Cause(ctx))
-			cancel(nil)
+			err = errors.Join(err, finish())
 		}()
 	}
 	if p.checkpointPrefix != "" {
@@ -474,7 +484,11 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 		if first != p.sequence+1 {
 			return fmt.Errorf("expected Prometheus request offset %d, found %d", p.sequence+1, first)
 		}
-		records, err := inputlog.ReadRequestSegment(file.path, first)
+		frame, err := os.ReadFile(file.path)
+		if err != nil {
+			return fmt.Errorf("recover Prometheus request %d: %w", first, err)
+		}
+		records, err := inputlog.ParseRequestSegment(frame, first)
 		if err != nil {
 			return fmt.Errorf("recover Prometheus request %d: %w", first, err)
 		}
@@ -528,7 +542,12 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 				series[ordinal].Late = late
 			}
 		}
-		p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: hasAux})
+		group := promCheckpointGroup{first: first, auxiliary: hasAux}
+		// Managed recovery already reconciled this exact frame with S3.
+		if p.reclaim != nil && p.archive.compact != nil && p.archive.compact.managed {
+			group.pin = sha256.Sum256(frame)
+		}
+		p.delta.groups = append(p.delta.groups, group)
 		p.sequence = last
 		if batches == nil {
 			if last == generations[rebuilding].sequence {

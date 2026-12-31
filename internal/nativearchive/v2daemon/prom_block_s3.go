@@ -50,6 +50,7 @@ func (p *PrometheusStore) openBlockPublication(cfg PrometheusConfig) error {
 		return nil
 	}
 	upload := *cfg.BlockS3
+	upload.CompactDataStorageClass = cfg.CompactDataStorageClass
 	if err := prompart.ValidateS3CatalogPublication(upload.CatalogPrefix, cfg.RemoteRetention); err != nil {
 		return err
 	}

@@ -528,6 +528,9 @@ func (s *s3ReadSource) readStartupObject(ctx context.Context, cache *s3Cache, pu
 	if err := w.commit(ctx, table); err != nil {
 		return fmt.Errorf("cache S3 object %q: %w", key, err)
 	}
+	if reads, ok := ctx.Value(compactCoverageReadsKey{}).(*sync.Map); ok {
+		reads.Store(key, body.etag)
+	}
 	return nil
 }
 

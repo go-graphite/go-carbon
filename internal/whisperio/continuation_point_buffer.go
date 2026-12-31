@@ -12,7 +12,8 @@ import (
 // The indexed batch still sees every final value before the store commits.
 type continuationPointBuffer struct {
 	store.ContinuationIO
-	blocks map[string]*store.PointBlock
+	blocks  map[string]*store.PointBlock
+	scratch *continuationUpdateScratch
 	// reads belongs to this metric update's indexed batch, never a later
 	// revision or snapshot. Keep unchanged rollup/base groups too: unlike
 	// blocks, these must not be written by flush.
@@ -87,13 +88,30 @@ func (b *continuationPointBuffer) Visit(prefix []byte, visit func([]byte, []byte
 	return b.ContinuationIO.Visit(prefix, visit)
 }
 
+func (b *continuationPointBuffer) VisitBorrowed(prefix []byte, visit func([]byte, []byte) error) error {
+	kv, ok := b.ContinuationIO.(store.ContinuationBorrowedVisitor)
+	if !ok {
+		return b.Visit(prefix, visit)
+	}
+	if err := b.flush(prefix); err != nil {
+		return err
+	}
+	return kv.VisitBorrowed(prefix, visit)
+}
+
 func (b *continuationPointBuffer) set(key []byte, block *store.PointBlock) error {
 	delete(b.reads, string(key))
 	if b.writeThrough {
 		if err := b.Set(key, store.EncodePointBlock(block)); err != nil {
 			return err
 		}
-		b.remember(key, block)
+		// In an update the caller gives up its block here, and a later
+		// mutable access to the clean cache always gets a copy.
+		if b.scratch != nil {
+			b.rememberRead(key, block)
+		} else {
+			b.remember(key, block)
+		}
 		return nil
 	}
 	// Bound scratch memory even during a whole-file rewrite.
@@ -126,11 +144,23 @@ func (b *continuationPointBuffer) point(key []byte, mutable bool) *store.PointBl
 	if !mutable {
 		return block
 	}
-	owned := *block
-	return &owned
+	owned := b.scratch.pointBlock()
+	*owned = *block
+	return owned
 }
 
 func (b *continuationPointBuffer) remember(key []byte, block *store.PointBlock) {
+	if !b.cacheReads {
+		return
+	}
+	owned := b.scratch.pointBlock()
+	*owned = *block
+	b.rememberRead(key, owned)
+}
+
+// rememberRead takes ownership of a decoded group returned to a read-only
+// caller. point copies it if a subsequent write needs to modify it.
+func (b *continuationPointBuffer) rememberRead(key []byte, block *store.PointBlock) {
 	if !b.cacheReads {
 		return
 	}
@@ -143,12 +173,12 @@ func (b *continuationPointBuffer) remember(key []byte, block *store.PointBlock) 
 	if b.reads == nil {
 		b.reads = make(map[string]*store.PointBlock)
 	}
-	owned := *block
-	b.reads[string(key)] = &owned
+	b.reads[string(key)] = block
 }
 
 func (b *continuationPointBuffer) flush(prefix []byte) error {
-	var keys []string
+	var scratch [64]string // set caps the dirty map at 64 entries
+	keys := scratch[:0]
 	for key := range b.blocks {
 		if bytes.HasPrefix([]byte(key), prefix) {
 			keys = append(keys, key)

@@ -35,6 +35,20 @@ func (s FloatSeal) ArchiveEligible(cutoff int64) bool {
 	return true
 }
 
+// ArchiveInputBytes reports the encoded sample and index bytes of a seal,
+// including parts whose payloads have been evicted from the writer cache.
+func (s FloatSeal) ArchiveInputBytes() uint64 {
+	var size uint64
+	for _, block := range s.blocks {
+		for i := range block.parts {
+			for _, file := range block.parts[i].desc.Files {
+				size += file.Bytes
+			}
+		}
+	}
+	return size
+}
+
 // PublishFloatArchive merges a contiguous range of sealed generations. The
 // caller owns their lifetime through publication. Each output is confined to
 // a TSDB block range.
@@ -121,7 +135,7 @@ func publishFloatArchive(ctx context.Context, dir string, id v2part.PartID, firs
 					return errors.New("Prometheus archive timestamp outside whole-block range")
 				}
 				for _, late := range [...]bool{false, true} {
-					if err := mergeArchiveBlock(ctx, root, m, result, tenant, start, parts, indexed, late, partBytes, verified != nil); err != nil {
+					if err := mergeArchiveBlock(ctx, root, m, result, tenant, start, parts, indexed, archiveBlockRef{OutOfOrder: late}, partBytes, verified != nil, false); err != nil {
 						return fmt.Errorf("merge Prometheus archive block %d: %w", start, err)
 					}
 				}
@@ -144,11 +158,18 @@ func nextArchiveBlock(parts []archiveInputPart, from int64) (int64, bool) {
 	return start, start != math.MaxInt64
 }
 
-func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest, result *FloatSeal, tenant string, start int64, parts []archiveInputPart, indexed, late bool, partBytes uint64, verify bool) (err error) {
+func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest, result *FloatSeal, tenant string, start int64, parts []archiveInputPart, indexed bool, ref archiveBlockRef, partBytes uint64, verify, compact bool) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	window := sourceWindow{start: start, end: start + ownerChunkRange - 1}
+	late := ref.OutOfOrder
+	scan := window
+	if compact {
+		// Check every source row against its descriptor, even if an
+		// inconsistent row would otherwise fall outside the logical block.
+		scan = sourceWindow{start: math.MinInt64, end: math.MaxInt64}
+	}
 	cursors := make([]archiveRowCursor, 0, len(parts))
 	haveSamples := false
 	for i := range parts {
@@ -169,7 +190,7 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 		if err := cur.open(ctx); err != nil {
 			return err
 		}
-		if ok, err := cur.advance(ctx, window); err != nil {
+		if ok, err := cur.advance(ctx, scan); err != nil {
 			return err
 		} else if ok {
 			queue = append(queue, cur)
@@ -183,6 +204,7 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 	var rows []storage.Series
 	var wireLabels []prom.Label
 	var readback archiveRowVerification
+	var compactRow compactArchiveRow
 	// Fill the next row before the writer starts a part. Runs whose chunk
 	// bounds straddle the block may contain no samples inside it.
 	next := func() error {
@@ -197,7 +219,7 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 			clear(rows)
 			rows = rows[:0]
 			for _, cur := range equal {
-				ok, err := cur.advance(ctx, window)
+				ok, err := cur.advance(ctx, scan)
 				if err != nil {
 					return err
 				}
@@ -222,6 +244,9 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 						lateOrder = append(lateOrder, stamp)
 					}
 				}
+				if compact {
+					continue
+				}
 				row, err := cur.read(ctx, window)
 				if err != nil {
 					return err
@@ -229,6 +254,11 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 				if row != nil {
 					rows = append(rows, row)
 				}
+			}
+			if compact {
+				var err error
+				points, err = compactRow.read(ctx, equal)
+				return err
 			}
 			switch len(rows) {
 			case 0:
@@ -267,9 +297,17 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 		_, digest, _, _, err := buildSourcePart(part, d, partBytes, func(b *partBuilder, estimate func() uint64) (int, error) {
 			var n int
 			for len(points) != 0 {
-				src, err := archiveSourceRun(ctx, points, storage.SeriesRef(n+1), lateOrder)
-				if err != nil {
-					return n, err
+				src := compactRow.run
+				if !compact {
+					var err error
+					src, err = archiveSourceRun(ctx, points, 0, lateOrder)
+					if err != nil {
+						return n, err
+					}
+				}
+				src.ref = storage.SeriesRef(n + 1)
+				if ref.Reassembled {
+					src.ref = storage.SeriesRef(compactRow.sourceRows)
 				}
 				wireLabels = wireLabels[:0]
 				key.Range(func(l labels.Label) { wireLabels = append(wireLabels, prom.Label{Name: l.Name, Value: l.Value}) })
@@ -302,7 +340,7 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 			opened, err = openFloatPart(ctx, part, digest, m.Source, indexed, nil)
 			if err == nil {
 				block := floatReadBlock(tenant, opened.desc.SourceBounds, opened)
-				if err = block.setArchiveBlock(archiveBlockRef{OutOfOrder: late}); err == nil {
+				if err = block.setArchiveBlock(ref); err == nil {
 					result.blocks = append(result.blocks, block)
 				} else {
 					err = errors.Join(err, block.close())
@@ -320,7 +358,7 @@ func mergeArchiveBlock(ctx context.Context, root *os.Root, m *floatSealManifest,
 		if m.ArchiveBlocks == nil {
 			m.ArchiveBlocks = make(map[string]archiveBlockRef)
 		}
-		m.ArchiveBlocks[name] = archiveBlockRef{OutOfOrder: late}
+		m.ArchiveBlocks[name] = ref
 	}
 	return nil
 }
@@ -465,13 +503,7 @@ func (c *archiveRowCursor) read(ctx context.Context, window sourceWindow) (*hist
 	if !window.overlaps(c.row.MinMS, c.row.MaxMS) {
 		return nil, nil
 	}
-	var err error
-	if c.disk != nil {
-		err = c.disk.read(ctx, c.row, &c.run)
-	} else {
-		err = readSealedSourceRun(&c.data, c.row, &c.raw, &c.source, &c.run, true, nil)
-	}
-	if err != nil {
+	if err := c.readRun(ctx); err != nil {
 		return nil, err
 	}
 	points, err := c.decoder.decode(ctx, c.run)
@@ -502,6 +534,13 @@ func (c *archiveRowCursor) read(ctx context.Context, window sourceWindow) (*hist
 		return nil, nil
 	}
 	return newHistoricalSeries(c.key, points, c.run.chunks), nil
+}
+
+func (c *archiveRowCursor) readRun(ctx context.Context) error {
+	if c.disk != nil {
+		return c.disk.read(ctx, c.row, &c.run)
+	}
+	return readSealedSourceRun(&c.data, c.row, &c.raw, &c.source, &c.run, true, nil)
 }
 
 type archiveRowHeap []*archiveRowCursor

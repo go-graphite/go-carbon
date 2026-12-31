@@ -21,7 +21,7 @@ import (
 func TestPromHistoryChunkLimitHeader(t *testing.T) {
 	const rows = 5002
 	root := t.TempDir()
-	writeHistoryChunkLimitBlock(t, root, rows)
+	writeHistoryChunkLimitBlock(t, root, rows, 1)
 	history, err := prompart.OpenHistoryReader(t.Context(), map[string]string{selectFixtureTenant: root})
 	selectMust(t, err)
 	t.Cleanup(func() { selectMust(t, history.Close()) })
@@ -34,6 +34,7 @@ func TestPromHistoryChunkLimitHeader(t *testing.T) {
 		chunks     int64
 		series     int64
 		labelsOnly bool
+		source     bool
 		wantBody   string
 		wantIndex  string
 	}{
@@ -43,6 +44,10 @@ func TestPromHistoryChunkLimitHeader(t *testing.T) {
 		{name: "first chunk batch", chunks: 4999, series: rows,
 			wantBody: "per-tenant limit exceeded: max_fetched_chunks_per_query (limit: 4999)\n", wantIndex: "0"},
 		{name: "series phase wins", chunks: 5000, series: 5001,
+			wantBody: "per-tenant limit exceeded: max_fetched_series_per_query (limit: 5001)\n"},
+		{name: "source chunks second batch", chunks: 5000, series: rows, source: true,
+			wantBody: "per-tenant limit exceeded: max_fetched_chunks_per_query (limit: 5000)\n", wantIndex: "5000"},
+		{name: "source chunks series phase wins", chunks: 5000, series: 5001, source: true,
 			wantBody: "per-tenant limit exceeded: max_fetched_series_per_query (limit: 5001)\n"},
 		{name: "labels only", chunks: 5000, series: rows, labelsOnly: true,
 			wantBody: "per-tenant limit exceeded: max_fetched_chunks_per_query (limit: 5000)\n"},
@@ -55,8 +60,12 @@ func TestPromHistoryChunkLimitHeader(t *testing.T) {
 			listener.SetPromQueryLimits(policy)
 			req := prom.SelectRequest{Tenant: selectFixtureTenant, Start: 1, End: 10, LabelsOnly: tc.labelsOnly,
 				Matchers: []prom.Matcher{{Name: promwire.NameLabel, Value: "demo_metric", Type: "="}}}
+			headers := http.Header{}
+			if tc.source {
+				headers.Set(prom.SelectChunksHeader, prom.SelectSourceChunksMode)
+			}
 			res := httptest.NewRecorder()
-			mux.ServeHTTP(res, windowSelectRequest(t.Context(), req, nil))
+			mux.ServeHTTP(res, windowSelectRequest(t.Context(), req, headers))
 			if got := res.Header().Get("X-History-Rejected-Chunk-Series-Index"); got != tc.wantIndex {
 				t.Errorf("index %q, want %q", got, tc.wantIndex)
 			}
@@ -71,20 +80,22 @@ func TestPromHistoryChunkLimitHeader(t *testing.T) {
 	}
 }
 
-func writeHistoryChunkLimitBlock(t *testing.T, root string, rows int) {
+func writeHistoryChunkLimitBlock(t *testing.T, root string, rows, samples int) {
 	t.Helper()
 	const id = "00000000000000000000000001"
 	dir := filepath.Join(root, id)
 	selectMust(t, os.Mkdir(dir, 0700))
-	selectMust(t, os.WriteFile(filepath.Join(dir, "meta.json"), []byte(`{"ulid":"`+id+`","version":1,"minTime":1,"maxTime":11}`), 0600))
+	selectMust(t, os.WriteFile(filepath.Join(dir, "meta.json"), []byte(`{"ulid":"`+id+`","version":1,"minTime":1,"maxTime":`+strconv.Itoa(max(samples+1, 11))+`}`), 0600))
 	cw, err := chunks.NewWriter(filepath.Join(dir, "chunks"))
 	selectMust(t, err)
 	t.Cleanup(func() { _ = cw.Close() })
 	xor := chunkenc.NewXORChunk()
 	app, err := xor.Appender()
 	selectMust(t, err)
-	app.Append(0, 5, 1)
-	meta := []chunks.Meta{{Chunk: xor, MinTime: 5, MaxTime: 5}}
+	for i := 1; i <= samples; i++ {
+		app.Append(0, int64(i), float64(i))
+	}
+	meta := []chunks.Meta{{Chunk: xor, MinTime: 1, MaxTime: int64(samples)}}
 	selectMust(t, cw.WriteChunks(meta...))
 	selectMust(t, cw.Close())
 

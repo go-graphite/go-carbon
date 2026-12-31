@@ -1,7 +1,9 @@
 package chunkstore
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"sync/atomic"
 )
 
@@ -28,8 +30,9 @@ func (s *Store) MetadataCacheEnabledForTest() bool { return s.stateCache != nil 
 // countStoreReads enables storeReads, the LSM point lookups and walks that
 // fetches and continuation updates issue, for tests and benchmarks.
 var (
-	countStoreReads atomic.Bool
-	storeReads      atomic.Uint64
+	countStoreReads  atomic.Bool
+	storeReads       atomic.Uint64
+	continuationGets atomic.Uint64
 )
 
 // CountStoreReadsForTest starts counting LSM reads and returns a function
@@ -47,6 +50,39 @@ func countStoreRead() {
 	if countStoreReads.Load() {
 		storeReads.Add(1)
 	}
+}
+
+// CountContinuationGetsForTest counts fresh Pebble Gets from continuation I/O,
+// excluding iterator probes and walks. Like CountStoreReadsForTest it is global
+// and must not overlap another measurement.
+func CountContinuationGetsForTest() func() uint64 {
+	continuationGets.Store(0)
+	stop := CountStoreReadsForTest()
+	return func() uint64 {
+		stop()
+		return continuationGets.Load()
+	}
+}
+
+func countContinuationGet() {
+	if countStoreReads.Load() {
+		storeReads.Add(1)
+		continuationGets.Add(1)
+	}
+}
+
+// RawKeysForTest copies the visible Pebble keyspace, including system keys
+// and mutation proofs that are not part of a metric export.
+func (s *Store) RawKeysForTest() ([]RelayoutKV, error) {
+	iter, err := s.db.NewIter(nil)
+	if err != nil {
+		return nil, err
+	}
+	var keys []RelayoutKV
+	for iter.First(); iter.Valid(); iter.Next() {
+		keys = append(keys, RelayoutKV{Key: bytes.Clone(iter.Key()), Value: bytes.Clone(iter.Value())})
+	}
+	return keys, errors.Join(iter.Error(), iter.Close())
 }
 
 // prewarmBeforeFill, when set by a test, runs after a prewarm read a name's

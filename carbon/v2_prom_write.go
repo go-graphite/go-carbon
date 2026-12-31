@@ -11,10 +11,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/prompart"
+	"github.com/go-graphite/go-carbon/internal/s3store"
 	promreceiver "github.com/go-graphite/go-carbon/receiver/prometheus"
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"
@@ -37,11 +39,39 @@ type promWriteConfig struct {
 }
 
 type promRemoteRetentionConfig struct {
-	Mode                  prompart.S3RetentionMode `toml:"mode,omitempty"`
-	CatalogPrefix         string                   `toml:"catalog-prefix,omitempty"`
-	CompactCatalogPrefix  string                   `toml:"compact-catalog-prefix,omitempty"`
-	RequireManagedCompact bool                     `toml:"require-managed-compact,omitempty"`
-	Window                *Duration                `toml:"retention-window,omitempty"`
+	Mode                    prompart.S3RetentionMode    `toml:"mode,omitempty"`
+	CatalogPrefix           string                      `toml:"catalog-prefix,omitempty"`
+	CompactCatalogPrefix    string                      `toml:"compact-catalog-prefix,omitempty"`
+	CompactDataStorageClass types.StorageClass          `toml:"compact-data-storage-class,omitempty"`
+	RequireManagedCompact   bool                        `toml:"require-managed-compact,omitempty"`
+	CompactCascade          bool                        `toml:"compact-cascade,omitempty"`
+	Window                  *Duration                   `toml:"retention-window,omitempty"`
+	CompactExpiryWindow     *Duration                   `toml:"compact-expiry-window,omitempty"`
+	CompactMirror           *promCompactMirrorConfig    `toml:"compact-mirror,omitempty"`
+	CompactStock            *prompart.IntakeStockBudget `toml:"compact-stock,omitempty"`
+}
+
+type promCompactMirrorConfig struct {
+	Bucket         string    `toml:"bucket"`
+	Region         string    `toml:"region"`
+	Endpoint       string    `toml:"endpoint,omitempty"`
+	PathStyle      bool      `toml:"path-style,omitempty"`
+	CatalogPrefix  string    `toml:"catalog-prefix"`
+	RequestTimeout *Duration `toml:"request-timeout,omitempty"`
+}
+
+func (c *promCompactMirrorConfig) readConfig() *prompart.S3ReadConfig {
+	if c == nil {
+		return nil
+	}
+	cfg := &prompart.S3ReadConfig{
+		Bucket: c.Bucket, CatalogPrefix: c.CatalogPrefix, RequireManagedCompact: true,
+		Client: s3store.Config{Region: c.Region, Endpoint: c.Endpoint, PathStyle: c.PathStyle},
+	}
+	if c.RequestTimeout != nil {
+		cfg.RequestTimeout = c.RequestTimeout.Value()
+	}
+	return cfg
 }
 
 func (c *promRemoteRetentionConfig) mode() prompart.S3RetentionMode {
@@ -131,8 +161,10 @@ func validateV2PromWritable(cfg *Config) error {
 		if err := prompart.ValidateS3CatalogPublication(p.RemoteRetention.CatalogPrefix, p.RemoteRetention.mode()); err != nil {
 			return err
 		}
-		if err := prompart.ValidateCatalogExpiry(p.RemoteRetention.mode(), p.RemoteRetention.CatalogPrefix, p.RemoteRetention.window()); err != nil {
-			return err
+		if p.RemoteRetention.CompactCatalogPrefix == "" || p.RemoteRetention.mode() != prompart.S3RetentionReclaim {
+			if err := prompart.ValidateCatalogExpiry(p.RemoteRetention.mode(), p.RemoteRetention.CatalogPrefix, p.RemoteRetention.window()); err != nil {
+				return err
+			}
 		}
 		if p.RemoteRetention.CatalogPrefix != "" && !v.PromBlockUpload {
 			return errors.New("remote-retention catalog-prefix requires v2.prom-block-upload")
@@ -200,7 +232,14 @@ func (v *v2Config) promPublicationConfig() v2daemon.PrometheusConfig {
 	}
 	if options.RemoteRetention != nil {
 		cfg.CompactCatalogPrefix = options.RemoteRetention.CompactCatalogPrefix
+		cfg.CompactDataStorageClass = options.RemoteRetention.CompactDataStorageClass
 		cfg.RequireManagedCompact = options.RemoteRetention.RequireManagedCompact
+		cfg.CompactCascade = options.RemoteRetention.CompactCascade
+		cfg.CompactMirror = options.RemoteRetention.CompactMirror.readConfig()
+		cfg.CompactStock = options.RemoteRetention.CompactStock
+		if window := options.RemoteRetention.CompactExpiryWindow; window != nil {
+			cfg.CompactExpiryWindow = window.Value()
+		}
 	}
 	if v.PromBlockUpload {
 		upload := v.PromPartsS3.uploadConfig()
@@ -252,6 +291,11 @@ func (app *App) startV2PromWritable(ctx context.Context) error {
 	if cfg.BlockS3 != nil {
 		if err := setPromPartsS3Credentials(&cfg.BlockS3.Read); err != nil {
 			return err
+		}
+	}
+	if cfg.CompactMirror != nil {
+		if err := setPromPartsS3Credentials(cfg.CompactMirror); err != nil {
+			return fmt.Errorf("Prometheus compact-mirror: %w", err)
 		}
 	}
 	if v.PromHistory != nil {

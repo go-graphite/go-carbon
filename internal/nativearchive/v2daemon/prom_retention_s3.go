@@ -14,7 +14,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// The general proof and loose-seal reclaim path remains separately gated.
+// Fixtures can enroll disposable scopes and step the scheduler manually.
 type promRemoteReclaim struct {
 	budget       prompart.IntakeStockBudget
 	destination  *prompart.S3ReadConfig
@@ -22,6 +22,25 @@ type promRemoteReclaim struct {
 	expiryWindow time.Duration                 // Compact expiry is enrolled only by private fixtures.
 	manual       bool                          // Tests drive catalog publication and sweep at exact cut points.
 	guard        prompart.IntakeRetentionGuard // Legacy proof fixtures only.
+}
+
+func (p *PrometheusStore) openManagedCompactRetention(ctx context.Context, cfg PrometheusConfig) (err error) {
+	ctx, finish := p.keepJournalLease(ctx)
+	defer func() { err = errors.Join(err, finish()) }()
+	p.reclaim, err = p.journalLease.OpenCompactIntakeReclaim(ctx, p.blockPublication.publisher,
+		cfg.CompactCatalogPrefix, p.checkpointPrefix, p.checkpointScope, *cfg.CompactStock, *cfg.CompactMirror, p.checkpoints)
+	if err != nil {
+		return fmt.Errorf("enable Prometheus managed compact retention: %w", err)
+	}
+	// The separate plan namespace also sweeps obsolete root documents
+	// when compact generation expiry is disabled.
+	p.catalogExpiry, err = p.reclaim.EnableCompactCatalogExpiry(ctx)
+	if err != nil {
+		return fmt.Errorf("open Prometheus compact catalog maintenance: %w", err)
+	}
+	p.remoteRetentionWindow = cfg.CompactExpiryWindow
+	p.copyCompact = true
+	return nil
 }
 
 // The observer shares the publication worker's lifetime. Its scans run
@@ -140,20 +159,36 @@ func (p *PrometheusStore) expireManagedCompact(ctx context.Context) error {
 	}
 	outbox.checkpointMu.Unlock()
 	if planErr != nil {
-		return errors.Join(planErr, p.sweepRemoteProofs(ctx), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
+		return errors.Join(planErr, p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
 	}
 	if err := p.publishCompactCheckpoint(ctx); err != nil {
-		return errors.Join(err, p.sweepRemoteProofs(ctx))
+		return errors.Join(err, p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase))
 	}
-	return errors.Join(p.sweepRemoteProofs(ctx), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
+	return errors.Join(p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
 }
 
 func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
-	if p.archive.compact != nil {
-		if p.catalogExpiry != nil && p.remoteRetentionWindow > 0 {
-			return p.expireManagedCompact(ctx)
+	if catalog := p.archive.compact; catalog != nil {
+		if catalog.cascade {
+			if !catalog.cascadeMu.TryLock() {
+				return nil
+			}
+			defer catalog.cascadeMu.Unlock()
+			defer catalog.notify()
 		}
-		err := errors.Join(p.publishCompactCheckpoint(ctx), p.sweepRemoteProofs(ctx))
+		var copyErr error
+		if p.copyCompact {
+			if err := p.reclaim.SyncCompactCatalog(ctx); err != nil {
+				copyErr = fmt.Errorf("sync Prometheus compact mirror: %w", err)
+			}
+		}
+		if catalog.replacing {
+			return errors.Join(copyErr, p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase))
+		}
+		if p.catalogExpiry != nil && p.remoteRetentionWindow > 0 {
+			return errors.Join(copyErr, p.expireManagedCompact(ctx))
+		}
+		err := errors.Join(copyErr, p.publishCompactCheckpoint(ctx), p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase))
 		if p.catalogExpiry != nil {
 			return errors.Join(err, p.catalogExpiry.SweepCompactOrphanRoots(ctx, p.verifyRemoteRecoveryBase))
 		}
@@ -191,6 +226,7 @@ func (p *PrometheusStore) retireCatalogSeals(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	full.image.close()
 	return outbox.publisher.RetireCatalogSeals(ctx, outbox.catalog.prefix, p.journalLease, f, full.manifest)
 }
 
@@ -203,13 +239,14 @@ func (p *PrometheusStore) verifyRemoteRecoveryBase(ctx context.Context, base pro
 	if err != nil {
 		return v2part.Digest{}, err
 	}
+	full.image.close()
 	outbox := p.blockPublication
 	if base.Compact {
 		frontier := p.journalLease.CheckpointFrontier()
 		if frontier.Base != base {
 			return v2part.Digest{}, prompart.ErrIntakeJournalConflict
 		}
-		return full.manifest, p.verifyCompactRecovery(ctx, frontier, full, nil)
+		return full.manifest, p.verifyCompactRecovery(ctx, frontier, full)
 	}
 	if base.FirstLoose != 0 {
 		if err := outbox.publisher.VerifyRetiredCatalogSeals(ctx, outbox.catalog.prefix, p.id, base, full.manifest); err != nil {
@@ -223,14 +260,14 @@ func (p *PrometheusStore) verifyRemoteRecoveryBase(ctx context.Context, base pro
 }
 
 func (p *PrometheusStore) verifyCompactRecovery(ctx context.Context, frontier prompart.IntakeCheckpointFrontier,
-	full promFullCheckpoint, verification *prompart.CompactRecoveryVerification,
+	full promFullCheckpoint,
 ) error {
 	catalog := p.archive.compact
 	if catalog == nil || !catalog.managed {
 		return prompart.ErrS3CatalogCoverage
 	}
 	publisher := p.blockPublication.publisher
-	if err := publisher.VerifyCompactRecoveryBase(ctx, catalog.prefix, p.id, frontier.Base, frontier.Checkpoint, full.manifest, frontier.RetainedBeforeMS, verification); err != nil {
+	if err := publisher.VerifyCompactRecoveryBase(ctx, catalog.prefix, p.id, frontier.Base, frontier.Checkpoint, full.manifest, frontier.RetainedBeforeMS); err != nil {
 		return err
 	}
 	if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, _ prompart.IntakeCheckpointIncrement, raw []byte) error {

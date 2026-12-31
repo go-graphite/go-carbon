@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"slices"
@@ -51,6 +52,7 @@ type IntakeRetentionGuard func(ctx context.Context, visit func(context.Context, 
 
 type IntakeRetiredGroup struct {
 	First, Last, Bytes uint64
+	BodyDigest         v2part.Digest `json:",omitzero"` // Zero for a legacy checkpoint without a journal pin.
 }
 
 type IntakeRetiredLink struct {
@@ -58,6 +60,7 @@ type IntakeRetiredLink struct {
 	Digest     v2part.Digest
 	Compressed bool
 	BodyDigest v2part.Digest // SHA-256 of the authenticated stored representation.
+	BodyBytes  int64         `json:",omitempty"`
 	First      uint64
 	Increment  IntakeCheckpointIncrement
 }
@@ -83,6 +86,7 @@ type IntakeReclaimer struct {
 	compact                            *compactProofReclaimer
 	managedExpiry                      *compactProofReclaimer
 	compactOrphanCursors               [2]string
+	compactChildrenAbsent              map[string]bool
 	draft                              intakeDeletePlan // Stable inputs for retries of one rebase.
 	closed                             bool             // protected by the checkpoint lease mutex
 }
@@ -98,11 +102,11 @@ func (l *IntakeJournalLease) enableIntakeReclaim(ctx context.Context, publisher 
 ) (*IntakeReclaimer, error) {
 	if l.checkpoint == nil || l.reclaim != nil || publisher == nil || publisher.reclaim != nil ||
 		!validBlockUploadsPrefix(checkpoint) || binding == (v2part.Digest{}) || guard == nil ||
-		sealCatalog != "" && !validBlockUploadsPrefix(sealCatalog) || budget.ReclamationKeys < 3 || budget.Keys <= budget.ReclamationKeys ||
-		budget.PublicationKeys == 0 || budget.Keys-budget.ReclamationKeys <= budget.PublicationKeys ||
-		budget.ReclamationBytes < retentionCursorLimit+retentionMarkLimit || budget.Bytes <= budget.ReclamationBytes ||
-		budget.PublicationBytes == 0 || budget.Bytes-budget.ReclamationBytes <= budget.PublicationBytes {
+		sealCatalog != "" && !validBlockUploadsPrefix(sealCatalog) {
 		return nil, errors.New("invalid Prometheus S3 proof reclamation configuration")
+	}
+	if err := budget.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid Prometheus S3 proof reclamation configuration: %w", err)
 	}
 	owner := l.CheckpointFrontier().Owner
 	ownerPrefix := hex.EncodeToString(owner[:]) + "/"
@@ -253,7 +257,7 @@ func (r *IntakeReclaimer) retiredBy(p intakeDeletePlan, ref intakeDeleteKey) boo
 // Stage records bounded, exact-key drafts before the owner can publish the
 // rebase. No draft grants deletion. A mark becomes active only once a verified
 // current root covers the replacement and S3 has timestamped the activation.
-func (r *IntakeReclaimer) Stage(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase, seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous []byte) error {
+func (r *IntakeReclaimer) Stage(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase, seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous *io.SectionReader) error {
 	r.sweepMu.Lock()
 	defer r.sweepMu.Unlock()
 	if r.compact != nil {
@@ -336,20 +340,19 @@ func (r *IntakeReclaimer) Stage(ctx context.Context, before IntakeCheckpointFron
 		}
 	}
 	if before.Base.Valid() {
-		if sha256.Sum256(previous) != before.Base.Digest {
-			return errors.New("S3 retirement proof lacks the previous full checkpoint")
-		}
 		key := intakeBaseKey(r.checkpoint, before.Owner, before.Base)
 		if err := r.addRetiredKey(ctx, key, add); err != nil {
 			return err
 		}
-		if len(previous) > intakeBaseShardBytes {
-			for offset := 0; offset < len(previous); offset += intakeBaseShardBytes {
-				shard := previous[offset:min(len(previous), offset+intakeBaseShardBytes)]
-				if err := r.addRetiredKey(ctx, intakeBaseShardKey(key, offset/intakeBaseShardBytes, sha256.Sum256(shard)), add); err != nil {
-					return err
+		if err := walkIntakeBaseObjects(ctx, key, before.Base, previous,
+			func(name string, _ []byte, _ v2part.Digest) error {
+				if name == key {
+					return nil
 				}
-			}
+				return r.addRetiredKey(ctx, name, add)
+			},
+		); err != nil {
+			return err
 		}
 	}
 	return flush()
@@ -388,6 +391,16 @@ func (r *IntakeReclaimer) sortRetirementKeys(plan intakeDeletePlan) {
 	})
 }
 
+const compactChildPlanSubdir = "children/"
+
+func (r *IntakeReclaimer) deletePlanName(key string) string {
+	name := strings.TrimPrefix(key, r.planPrefix)
+	if r.managedExpiry != nil {
+		name = strings.TrimPrefix(name, compactChildPlanSubdir)
+	}
+	return name
+}
+
 func (r *IntakeReclaimer) encodePlan(plan intakeDeletePlan) (string, []byte, error) {
 	if !r.validPlan(plan) {
 		return "", nil, errors.New("invalid S3 proof deletion plan")
@@ -399,13 +412,17 @@ func (r *IntakeReclaimer) encodePlan(plan intakeDeletePlan) (string, []byte, err
 	if int64(len(raw)) > r.planLimit() {
 		return "", nil, errors.New("S3 proof deletion plan exceeds size limit")
 	}
-	return fmt.Sprintf("%s%x", r.planPrefix, sha256.Sum256(raw)), raw, nil
+	prefix := r.planPrefix
+	if plan.Expiry != nil && plan.Expiry.Replacement != "" {
+		prefix += compactChildPlanSubdir // Older binaries skip this subtree.
+	}
+	return fmt.Sprintf("%s%x", prefix, sha256.Sum256(raw)), raw, nil
 }
 
 // StageCompact records the same recovery cohort as Stage, including exact
 // loose closures when a verified archive proof is available.
 func (r *IntakeReclaimer) StageCompact(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase,
-	seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous []byte, archivePath func(uint64) string,
+	seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous *io.SectionReader, archivePath func(uint64) string,
 ) error {
 	r.sweepMu.Lock()
 	defer r.sweepMu.Unlock()

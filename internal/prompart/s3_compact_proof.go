@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,12 +15,14 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
-const compactCohortBytes = 32 << 10
+const (
+	compactCohortBytes           = 32 << 10
+	compactCheckpointObjectBytes = 257 << 20 // Includes the stored compression header.
+)
 
 type compactProofPhase uint8
 
@@ -68,13 +68,46 @@ type compactProofCohort struct {
 func (r *IntakeReclaimer) validCompactTransition(before IntakeCheckpointFrontier, after IntakeCheckpointBase) bool {
 	if before.Owner != r.owner || before.Checkpoint > before.Journal ||
 		!after.Valid() || !after.Compact || after.Catalog.Scope != catalogScope(r.compact.prefix, r.compact.publisher.prefix) ||
-		!canAdvanceCheckpointBase(before.Base, after, before.RetainedBeforeMS) {
+		!canAdvanceCheckpointBase(before.Base, after, before.RetainedBeforeMS) && !sameCompactRootBoundary(before.Base, after) {
 		return false
 	}
 	if after.Through == before.Base.Through {
-		return after.Link == before.Base.Link && (after.Catalog.Through > before.Base.Catalog.Through || sameCompactExpiryBoundary(before.Base, after))
+		return after.Link == before.Base.Link && (after.Catalog.Through > before.Base.Catalog.Through || sameCompactRootBoundary(before.Base, after))
 	}
 	return after.Through == before.Checkpoint && after.Link == before.Digest
+}
+
+func (p *compactProofRoots) verifyRootRebind(before IntakeCheckpointFrontier, after IntakeCheckpointBase) (replacement bool, err error) {
+	if !sameCompactRootBoundary(before.Base, after) {
+		return false, nil
+	}
+	proof := p.fence.state.Compact
+	if batch := proof.Expiry; batch != nil {
+		if mustCatalogPin(batch.Before) == before.Base.Catalog.Root && mustCatalogPin(batch.After) == after.Catalog.Root &&
+			before.RetainedBeforeMS >= batch.CutoffMS {
+			return false, nil
+		}
+	} else if p.catalog.root.replacesRoot(fmt.Sprintf("%x", before.Base.Catalog.Root)) {
+		if p.destinationRoot == "" {
+			return true, nil
+		}
+		if proof.Mirror == nil || !proof.Mirror.matches(p.destination, p.mirror) {
+			return false, ErrS3CatalogCoverage
+		}
+		if !p.finalMirror {
+			if p.destinationRoot != p.catalog.pointer.Root {
+				return false, ErrS3CatalogCoverage
+			}
+			return true, nil
+		}
+		o := p.catalog.root.Owners[0]
+		merged := o.Replacements[len(o.Replacements)-1].Merged
+		mirrored, ok := p.destination.root.Owners[0].generation(merged.Last)
+		if ok && sameCatalogGeneration(mirrored, merged) {
+			return true, nil
+		}
+	}
+	return false, ErrS3CatalogCoverage
 }
 
 func (r *IntakeReclaimer) validCompactPlan(p intakeDeletePlan) bool {
@@ -97,7 +130,7 @@ func (r *IntakeReclaimer) validCompactPlan(p intakeDeletePlan) bool {
 	if proof.Phase == compactLooseSeals {
 		return r.validCompactLoosePlan(p)
 	}
-	if proof.Loose != nil || proof.Resume != nil || p.SealSlot != "" || p.SealManifest != "" || len(p.Keys) > retentionPlanKeys {
+	if proof.Loose != nil || proof.Resume != nil || p.SealSlot != "" || p.SealManifest != "" || len(p.Keys) > compactDeletePageLimit {
 		return false
 	}
 	prior := ""
@@ -133,28 +166,43 @@ func (r *IntakeReclaimer) validCompactProofKey(plan intakeDeletePlan, ref intake
 }
 
 func (r *IntakeReclaimer) readCompactCohort(ctx context.Context, id string) (compactProofCohort, string, error) {
+	cohort, packed, etag, err := r.readCompactEntry(ctx, id)
+	if packed != nil {
+		return cohort, "", ErrS3CatalogCoverage
+	}
+	return cohort, etag, err
+}
+
+func (r *IntakeReclaimer) readCompactEntry(ctx context.Context, id string) (compactProofCohort, *compactProofPair, string, error) {
 	var cohort compactProofCohort
 	raw, etag, err := r.read(ctx, r.compact.cohortBase+id, compactCohortBytes)
 	if err != nil {
-		return cohort, "", err
+		return cohort, nil, "", err
 	}
-	if etag == "" || fmt.Sprintf("%x", sha256.Sum256(raw)) != id || catalogJSON(raw, &cohort) != nil ||
-		cohort.Version != 1 || cohort.Scope != r.binding || cohort.Epoch == (v2part.PartID{}) ||
+	if etag == "" || fmt.Sprintf("%x", sha256.Sum256(raw)) != id {
+		return cohort, nil, "", ErrS3Corrupt
+	}
+	packed, err := decodeCompactPair(raw, r.binding)
+	if packed != nil || err != nil {
+		return cohort, packed, etag, err
+	}
+	if catalogJSON(raw, &cohort) != nil || cohort.Version != 1 ||
+		cohort.Scope != r.binding || cohort.Epoch == (v2part.PartID{}) ||
 		cohort.Observed.IsZero() || cohort.Seal == (v2part.Digest{}) ||
 		len(cohort.Children) == 0 || len(cohort.Children) > compactProofLimit ||
 		!r.validCompactTransition(cohort.Before, cohort.After) {
-		return cohort, "", errors.New("invalid compact proof cohort")
+		return cohort, nil, "", errors.New("invalid compact proof cohort")
 	}
 	var previous compactProofPhase
 	seen := make(map[string]bool, len(cohort.Children))
 	for _, child := range cohort.Children {
 		if child.Phase < compactJournalProofs || child.Phase > compactLooseSeals || child.Phase < previous ||
 			!validRetentionDigest(child.Plan) || seen[child.Plan] {
-			return cohort, "", errors.New("invalid compact proof order")
+			return cohort, nil, "", errors.New("invalid compact proof order")
 		}
 		previous, seen[child.Plan] = child.Phase, true
 	}
-	return cohort, etag, nil
+	return cohort, nil, etag, nil
 }
 
 func (r *IntakeReclaimer) readCompactChild(ctx context.Context, cohort compactProofCohort, index int, id string) (intakeDeletePlan, string, error) {
@@ -181,7 +229,7 @@ type compactPlanDraft struct {
 }
 
 func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase,
-	seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous []byte, archivePath func(uint64) string,
+	seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous *io.SectionReader, archivePath func(uint64) string,
 ) error {
 	if !r.validCompactTransition(before, after) {
 		return ErrIntakeJournalConflict
@@ -199,8 +247,11 @@ func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeC
 		proof := roots.compact
 		state := proof.receipt.state.Compact
 		if roots.Catalog != after.Catalog || state.Pending != "" || state.Base != before.Base ||
-			len(state.Committed) >= compactProofLimit || !r.compactClockAgrees(now, proof.receipt.now) {
+			!r.compactClockAgrees(now, proof.receipt.now) {
 			return ErrS3CatalogCoverage
+		}
+		if _, err := proof.verifyRootRebind(before, after); err != nil {
+			return err
 		}
 		catalog = proof.catalog
 		plan = intakeDeletePlan{Version: 3, Scope: r.binding, Owner: r.owner, Epoch: r.lease.CheckpointEpoch(),
@@ -232,7 +283,7 @@ func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeC
 	}
 	if err := r.captureCompactProofs(ctx, before, after, groups, links, previous,
 		func(phase compactProofPhase, refs []intakeDeleteKey) error {
-			for batch := range slices.Chunk(refs, retentionPlanKeys) {
+			for batch := range slices.Chunk(refs, compactDeletePageLimit) {
 				slices.SortFunc(batch, func(a, b intakeDeleteKey) int { return strings.Compare(a.Key, b.Key) })
 				if err := addChild(phase, batch); err != nil {
 					return err
@@ -269,6 +320,11 @@ func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeC
 			return ErrS3CatalogCoverage
 		}
 		return r.fenced(call, before.Base, func(call context.Context) error {
+			if len(proof.Committed) == compactProofLimit {
+				if err := r.packCompactPair(call, &proof, -1, maxS3Time(now, roots.compact.receipt.now)); err != nil {
+					return err
+				}
+			}
 			if err := r.stock.reserve(key, uint64(len(raw)), stockReclamation); err != nil {
 				return err
 			}
@@ -298,7 +354,7 @@ func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeC
 }
 
 func (r *IntakeReclaimer) captureCompactProofs(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase,
-	groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous []byte, add func(compactProofPhase, []intakeDeleteKey) error,
+	groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous *io.SectionReader, add func(compactProofPhase, []intakeDeleteKey) error,
 ) error {
 	if len(groups)+len(links) > compactProofLimit*retentionPlanKeys {
 		return ErrIntakeStockCredit
@@ -307,21 +363,16 @@ func (r *IntakeReclaimer) captureCompactProofs(ctx context.Context, before Intak
 	journal := make([]intakeDeleteKey, 0, len(groups))
 	for _, group := range groups {
 		if group.First != first || group.Last < first || group.Last > after.Through ||
-			group.Bytes == 0 || group.Bytes > MaxIntakeJournalBytes {
+			group.Last-first >= inputlog.MaxRequestGroup || group.Bytes == 0 || group.Bytes > MaxIntakeJournalBytes {
 			return errors.New("compact proof splits or skips a journal group")
 		}
 		key := fmt.Sprintf("%srequest-%020d", r.scope.journal, first)
-		raw, etag, err := r.read(ctx, key, int64(group.Bytes))
+		ref, err := r.captureCompactJournal(ctx, key, group)
 		if err != nil {
 			return err
 		}
-		records, err := inputlog.ParseRequestSegment(raw, first)
-		if err != nil || uint64(len(records)) != group.Last-first+1 || uint64(len(raw)) != group.Bytes || etag == "" {
-			return errors.Join(err, errors.New("compact proof differs from the committed journal frame"))
-		}
-		digest := sha256.Sum256(raw)
-		journal = append(journal, intakeDeleteKey{Key: key, ETag: etag, Bytes: group.Bytes,
-			First: first, Last: group.Last, SHA256: &digest})
+		ref.First, ref.Last = first, group.Last
+		journal = append(journal, ref)
 		first = group.Last + 1
 	}
 	if first != after.Through+1 {
@@ -334,7 +385,7 @@ func (r *IntakeReclaimer) captureCompactProofs(ctx context.Context, before Intak
 	last := after.Through
 	for _, link := range links {
 		if link.Through != last || link.First <= before.Base.Through || link.First > last ||
-			link.BodyDigest == (v2part.Digest{}) {
+			link.BodyDigest == (v2part.Digest{}) || link.BodyBytes < 0 || link.BodyBytes > compactCheckpointObjectBytes {
 			return errors.New("compact proof does not join the predecessor checkpoint chain")
 		}
 		key := intakeCheckpointKey(r.checkpoint, r.owner, last, link.Digest)
@@ -343,7 +394,11 @@ func (r *IntakeReclaimer) captureCompactProofs(ctx context.Context, before Intak
 			increment = &link.Increment
 			key = intakeIncrementKey(r.checkpoint, r.owner, *increment)
 		}
-		ref, err := r.captureCompactObject(ctx, key, link.BodyDigest, -1)
+		size := link.BodyBytes
+		if size == 0 {
+			size = -1 // A legacy preparation receipt still pins the body digest.
+		}
+		ref, err := r.captureCompactObject(ctx, key, link.BodyDigest, size)
 		if err != nil {
 			return err
 		}
@@ -360,50 +415,89 @@ func (r *IntakeReclaimer) captureCompactProofs(ctx context.Context, before Intak
 	if !before.Base.Valid() {
 		return nil
 	}
-	if sha256.Sum256(previous) != before.Base.Digest {
-		return errors.New("compact proof lacks the previous full checkpoint")
-	}
 	key := intakeBaseKey(r.checkpoint, r.owner, before.Base)
-	header := previous
-	var refs []intakeDeleteKey
-	if len(previous) > intakeBaseShardBytes {
-		header = binary.LittleEndian.AppendUint64([]byte(intakeBaseManifestMagic), uint64(len(previous)))
-		for i, offset := 0, 0; offset < len(previous); i, offset = i+1, offset+intakeBaseShardBytes {
-			shard := previous[offset:min(len(previous), offset+intakeBaseShardBytes)]
-			digest := sha256.Sum256(shard)
-			ref, err := r.captureCompactObject(ctx, intakeBaseShardKey(key, i, digest), digest, int64(len(shard)))
-			if err != nil {
-				return err
-			}
-			refs = append(refs, ref)
-			header = append(header, digest[:]...)
+	refs := make([]intakeDeleteKey, 1)
+	if err := walkIntakeBaseObjects(ctx, key, before.Base, previous, func(name string, raw []byte, digest v2part.Digest) error {
+		ref, err := r.captureCompactObject(ctx, name, digest, int64(len(raw)))
+		if err != nil {
+			return err
 		}
-	}
-	ref, err := r.captureCompactObject(ctx, key, sha256.Sum256(header), int64(len(header)))
-	if err != nil {
+		if name == key {
+			refs[0] = ref
+		} else {
+			refs = append(refs, ref)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	return add(compactBaseProofs, append([]intakeDeleteKey{ref}, refs...))
+	return add(compactBaseProofs, refs)
 }
 
-func (r *IntakeReclaimer) captureCompactObject(ctx context.Context, key string, digest v2part.Digest, want int64) (intakeDeleteKey, error) {
-	j := r.lease.journal
-	call, cancel := context.WithTimeout(ctx, j.timeout)
-	defer cancel()
-	out, err := j.client.GetObject(call, &s3.GetObjectInput{Bucket: &j.bucket, Key: &key, ChecksumMode: types.ChecksumModeEnabled})
+func (r *IntakeReclaimer) captureCompactJournal(ctx context.Context, key string, group IntakeRetiredGroup) (intakeDeleteKey, error) {
+	if group.BodyDigest != (v2part.Digest{}) {
+		return r.captureCompactObject(ctx, key, group.BodyDigest, int64(group.Bytes))
+	}
+	// Older links pin the frame boundaries but have no independent body
+	// digest. Establish the initial identity by reading and parsing the frame.
+	raw, etag, err := r.read(ctx, key, int64(group.Bytes))
 	if err != nil {
 		return intakeDeleteKey{}, err
 	}
+	records, err := inputlog.ParseRequestSegment(raw, group.First)
+	if err != nil || uint64(len(records)) != group.Last-group.First+1 || uint64(len(raw)) != group.Bytes || etag == "" {
+		return intakeDeleteKey{}, errors.Join(err, errors.New("compact proof differs from the committed journal frame"))
+	}
+	digest := sha256.Sum256(raw)
+	return intakeDeleteKey{Key: key, ETag: etag, Bytes: group.Bytes, SHA256: &digest}, nil
+}
+
+func (r *IntakeReclaimer) captureCompactObject(ctx context.Context, key string, digest v2part.Digest, want int64) (intakeDeleteKey, error) {
 	limit := want
 	if limit < 0 {
-		limit = 257 << 20 // Bound the stored checkpoint and its compression header.
+		limit = compactCheckpointObjectBytes
+	}
+	// The catalog publisher and the journal are bound to the same primary S3 scope.
+	source := r.compact.publisher.source
+	if err := checkCatalogFence(ctx, source.timeout); err != nil {
+		return intakeDeleteKey{}, err
+	}
+	head, err := source.headObjectChecksum(ctx, key)
+	if err != nil {
+		return intakeDeleteKey{}, err
+	}
+	input := &s3.GetObjectInput{Bucket: &source.bucket, Key: &key}
+	if head != nil {
+		length, etag := aws.ToInt64(head.ContentLength), aws.ToString(head.ETag)
+		if pin, ok := fullObjectSHA256(head); ok && pin == digest && etag != "" && head.ContentLength != nil {
+			if length <= 0 || length > limit || want >= 0 && length != want {
+				return intakeDeleteKey{}, fmt.Errorf("%w: compact proof length differs at %q", ErrS3Corrupt, key)
+			}
+			return intakeDeleteKey{Key: key, ETag: etag, Bytes: uint64(length), SHA256: &digest}, nil
+		}
+		if etag != "" {
+			input.IfMatch = head.ETag
+		}
+	}
+
+	// A full-body hash verifies the pin even on endpoints without checksum
+	// headers. A conditional GET binds the stream to any ETag seen on HEAD.
+	j := r.lease.journal
+	if err := checkCatalogFence(ctx, j.timeout); err != nil {
+		return intakeDeleteKey{}, err
+	}
+	call, cancel := context.WithTimeout(ctx, j.timeout)
+	defer cancel()
+	out, err := j.client.GetObject(call, input)
+	if err != nil {
+		return intakeDeleteKey{}, err
 	}
 	hash := sha256.New()
 	length, err := io.Copy(hash, io.LimitReader(out.Body, limit+1))
 	err = errors.Join(err, out.Body.Close())
 	etag := aws.ToString(out.ETag)
 	if err != nil || length <= 0 || length > limit || want >= 0 && length != want || etag == "" ||
-		!bytes.Equal(hash.Sum(nil), digest[:]) || aws.ToString(out.ChecksumSHA256) != base64.StdEncoding.EncodeToString(digest[:]) {
+		input.IfMatch != nil && etag != *input.IfMatch || !bytes.Equal(hash.Sum(nil), digest[:]) {
 		return intakeDeleteKey{}, errors.Join(err, fmt.Errorf("%w: compact proof identity differs at %q", ErrS3Corrupt, key))
 	}
 	return intakeDeleteKey{Key: key, ETag: etag, Bytes: uint64(length), SHA256: &digest}, nil
@@ -452,14 +546,11 @@ func (r *IntakeReclaimer) CommitCompactCheckpoint(ctx context.Context, before In
 			proof.destinationRoot != first.Compact.Destination {
 			return ErrS3CatalogCoverage
 		}
-		if sameCompactExpiryBoundary(before.Base, after) {
-			batch := actual.Expiry
-			if batch == nil || mustCatalogPin(batch.Before) != before.Base.Catalog.Root ||
-				mustCatalogPin(batch.After) != after.Catalog.Root || before.RetainedBeforeMS < batch.CutoffMS {
-				return ErrS3CatalogCoverage
-			}
+		replacement, err := proof.verifyRootRebind(before, after)
+		if err != nil {
+			return err
 		}
-		if err := r.lease.commitCheckpointBase(call, before, after, func(ctx context.Context) error {
+		if err := r.lease.commitCheckpointBase(call, before, after, replacement, func(ctx context.Context) error {
 			return r.compact.publisher.source.catalogStillCurrent(ctx, r.compact.prefix, proof.catalog)
 		}); err != nil {
 			return err

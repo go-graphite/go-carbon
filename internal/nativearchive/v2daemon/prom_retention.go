@@ -63,6 +63,13 @@ func (p *PrometheusStore) startRetention(now time.Time) {
 
 func (p *PrometheusStore) expirePrometheus(ctx context.Context, now time.Time, lookup func(string) time.Duration, reclaims []promExpiryCleanup) (result promRetentionResult) {
 	result.reclaims = reclaims
+	catalog := p.archive.compact
+	if catalog != nil && catalog.cascade {
+		if !catalog.cascadeMu.TryLock() {
+			return
+		}
+		defer catalog.cascadeMu.Unlock()
+	}
 	defer func() {
 		if len(result.retired) != 0 {
 			result.err = errors.Join(result.err, p.reader.ExpireFloatParts(result.retired))
@@ -94,7 +101,7 @@ func (p *PrometheusStore) expirePrometheus(ctx context.Context, now time.Time, l
 		if p.blockPublication != nil && !gen.Archive && gen.Last > p.blockPublication.through.Load() {
 			continue
 		}
-		if p.compactArchivePinned(gen.Last) {
+		if p.compactArchivePinned(gen.Last) || gen.Archive && catalog != nil && catalog.replacing {
 			continue
 		}
 		dir, indexes := p.expiryPaths(gen)
@@ -118,6 +125,9 @@ func (p *PrometheusStore) expirePrometheus(ctx context.Context, now time.Time, l
 
 func (p *PrometheusStore) expiryPaths(generation prompart.FloatGeneration) (dir, indexes string) {
 	if generation.Archive {
+		if path := p.archive.replacementPaths[generation]; path != "" {
+			return path, ""
+		}
 		return filepath.Join(p.archive.dir, promSequence("archive", generation.Last)), ""
 	}
 	return filepath.Join(p.parts, promSequence("seal", generation.Last)), p.checkpointDir(generation.Last)

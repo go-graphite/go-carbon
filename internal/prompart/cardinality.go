@@ -2,7 +2,10 @@ package prompart
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
+	"math"
 	"os"
 	"slices"
 
@@ -51,8 +54,27 @@ func (r *Reader) appendCardinalityLabels(ctx context.Context, req prom.SelectReq
 				return nil, err
 			}
 			err := block.parts[i].visitQueryParts(ctx, plan, func(part *sealedPart) error {
+				cursor := partFrameCursor{ctx: ctx, part: part, s3Reads: plan.s3Reads}
+				defer cursor.close()
+				var prefix [binary.MaxVarintLen64]byte
 				return part.visitMatchingRows(ctx, plan, nil, r.caches, func(row int, _ run) error {
-					if err := chargeQueryLimit(count, 1, maxRows, prom.FetchedSeriesLimit); err != nil {
+					weight := int64(1)
+					if block.archiveBlock != nil && block.archiveBlock.Reassembled {
+						source := part.runAt(row)
+						if err := cursor.seek(source.Offset); err != nil {
+							return err
+						}
+						header := prefix[:min(source.Bytes, uint64(len(prefix)))]
+						if _, err := io.ReadFull(&cursor, header); err != nil {
+							return err
+						}
+						n, consumed := binary.Uvarint(header)
+						if consumed <= 0 || n == 0 || n > math.MaxInt64 {
+							return errors.New("invalid reassembled archive row count")
+						}
+						weight = int64(n)
+					}
+					if err := chargeQueryLimit(count, weight, maxRows, prom.FetchedSeriesLimit); err != nil {
 						return err
 					}
 					rows = append(rows, part.labelsAt(row, &builder))

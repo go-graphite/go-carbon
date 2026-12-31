@@ -45,10 +45,11 @@ const (
 )
 
 type catalogHold struct {
-	Kind       CatalogHoldKind
-	Keys       []string
-	Until      time.Time  // Reader lease plus grace, from S3 time.
-	LeaseUntil *time.Time `json:",omitempty"` // Managed compact readers record the active lease separately.
+	Kind        CatalogHoldKind
+	Keys        []string
+	Until       time.Time           // Reader lease plus grace, from S3 time.
+	LeaseUntil  *time.Time          `json:",omitempty"` // Managed compact readers record the active lease separately.
+	Replacement *catalogReplacement `json:",omitempty"`
 }
 
 type managedCatalogState struct {
@@ -113,6 +114,9 @@ func (s *s3ReadSource) readCatalogState(ctx context.Context, prefix string) (cat
 }
 
 func (h catalogHold) valid() bool {
+	if h.Replacement != nil && (h.Kind != catalogHoldPendingPublish || !h.Replacement.valid()) {
+		return false
+	}
 	switch h.Kind {
 	case catalogHoldReader:
 		if h.Until.IsZero() || h.LeaseUntil != nil && (h.LeaseUntil.IsZero() || h.LeaseUntil.After(h.Until)) {
@@ -226,20 +230,25 @@ func (r catalogStateReceipt) mutable(seals string) error {
 }
 
 func (s *s3ReadSource) verifyCatalogFloor(ctx context.Context, prefix string, state managedCatalogState, current queryCatalog) error {
+	_, err := s.catalogRetentionFloor(ctx, prefix, state, current)
+	return err
+}
+
+func (s *s3ReadSource) catalogRetentionFloor(ctx context.Context, prefix string, state managedCatalogState, current queryCatalog) (queryCatalog, error) {
 	if state.Seals != "" && state.Seals != current.Seals {
-		return fmt.Errorf("%w: catalog seal scope differs", ErrS3CatalogCoverage)
+		return queryCatalog{}, fmt.Errorf("%w: catalog seal scope differs", ErrS3CatalogCoverage)
 	}
 	if state.Floor.Root == "" {
-		return nil
+		return queryCatalog{}, nil
 	}
 	floor, err := s.readCatalog(ctx, prefix, state.Floor)
 	if err != nil {
-		return errors.Join(ErrS3CatalogCoverage, err)
+		return queryCatalog{}, errors.Join(ErrS3CatalogCoverage, err)
 	}
 	if !current.follows(floor) {
-		return fmt.Errorf("%w: current catalog regressed from the retirement floor", ErrS3CatalogCoverage)
+		return queryCatalog{}, fmt.Errorf("%w: current catalog regressed from the retirement floor", ErrS3CatalogCoverage)
 	}
-	return nil
+	return floor, nil
 }
 
 func (s *s3ReadSource) installCatalogHold(ctx context.Context, prefix, seals, name string, hold catalogHold, receipt catalogStateReceipt) error {
@@ -312,8 +321,14 @@ func (p *S3BlockPublisher) SetCatalogRetentionHold(ctx context.Context, prefix, 
 		}
 	}
 	for _, key := range hold.Keys {
-		if compact := receipt.state.Compact; compact != nil && (compact.closedProofKey(key) || compact.closedLooseKey(p.prefix, key)) {
-			return fmt.Errorf("%w: proof %q can no longer acquire a hold", ErrS3CatalogCoverage, key)
+		if compact := receipt.state.Compact; compact != nil {
+			closed, err := compact.closedProofKey(ctx, s, key)
+			if err != nil {
+				return err
+			}
+			if closed || compact.closedLooseKey(p.prefix, key) {
+				return fmt.Errorf("%w: proof %q can no longer acquire a hold", ErrS3CatalogCoverage, key)
+			}
 		}
 		call, cancel := context.WithTimeout(ctx, s.timeout)
 		_, err := s.client.HeadObject(call, &s3.HeadObjectInput{Bucket: &s.bucket, Key: &key})

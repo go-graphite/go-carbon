@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,8 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/go-graphite/go-carbon/carbonserver"
+	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
+	"github.com/go-graphite/go-carbon/internal/s3store"
+	"github.com/go-graphite/go-carbon/points"
 	wire "github.com/go-graphite/go-carbon/prom"
 )
 
@@ -34,9 +40,13 @@ type compactExpiryFixture struct {
 	stale          string
 }
 
-func makeCompactExpiryFixture(t *testing.T, looseTail bool) compactExpiryFixture {
+func makeCompactExpiryFixture(t *testing.T, looseTail bool, class types.StorageClass, awsLists, coverage bool) compactExpiryFixture {
 	t.Helper()
 	source, cfg := compactCheckpointTestConfig(t)
+	if awsLists {
+		client := retirementListTestEndpoint(t, cfg.JournalS3.Client, nil)
+		cfg.JournalS3.Client, cfg.BlockS3.Read.Client = client, client
+	}
 	source.mu.Lock()
 	source.serverTime = time.Unix(1_800_000_000, 0).UTC()
 	source.mu.Unlock()
@@ -45,12 +55,31 @@ func makeCompactExpiryFixture(t *testing.T, looseTail bool) compactExpiryFixture
 	if looseTail {
 		times = append(times, compactExpiryLiveMS+30)
 	}
-	// The archives below require one seal per sample. Close each writer to
-	// flush its pending seal before the next write can join that generation.
 	for _, ts := range times {
-		writeCompactTestSeal(t, cfg, archiveBitSample{ts, 0x4014000000000000})
+		// Close at each intended boundary. Sealing by row count can
+		// coalesce adjacent writes while the previous seal is finishing.
+		writer := openJournalTestStore(t, cfg)
+		if !awsLists || ts != 40 {
+			archiveTestWrite(t, writer, ts, 0x4014000000000000)
+		} else {
+			// Five archive blocks in one seal keep the logical frontier and
+			// cutoff fixed while the expired generation needs a LIST page.
+			name := string(prom.AppendValidatedName(nil, "one", "metric", nil))
+			var samples []points.Point
+			for i := int64(0); i < 5; i++ {
+				samples = append(samples, points.Point{Timestamp: ts + i*(4*time.Hour).Milliseconds(), Value: 5})
+			}
+			rejected, err := writer.AppendPrometheus(t.Context(), "one", []prom.WriteSeries{{Name: name, Data: samples}})
+			require(t, err)
+			require(t, rejected)
+		}
+		require(t, writer.Close())
+		source.advanceRetentionTime(2 * time.Second)
 	}
-	source.advanceRetentionTime(2 * time.Second)
+	if class != "" {
+		cfg.CompactCatalogPrefix = compactTestPrefix
+		cfg.CompactDataStorageClass = class
+	}
 	p := openJournalTestStore(t, cfg)
 	publishCompactReclaimArchive(t, p, 1, 2)
 	publishCompactReclaimArchive(t, p, 3, 4)
@@ -62,13 +91,56 @@ func makeCompactExpiryFixture(t *testing.T, looseTail bool) compactExpiryFixture
 		ReclamationBytes: 1 << 30, ReclamationKeys: 40,
 	}}
 	mirror, mirrorRead := compactLooseMirror(t, source, &cfg)
+	if awsLists {
+		mirrorRead.Client.HTTPClient = nil
+		mirrorRead.Client = retirementListTestEndpoint(t, mirrorRead.Client, nil)
+		cfg.reclaim.destination = &mirrorRead
+	}
 	cfg.reclaim.expiryWindow = source.retentionTime().Sub(time.UnixMilli(compactExpiryCutoff))
 	stale := t.TempDir()
 	require(t, os.CopyFS(filepath.Join(stale, "prometheus"), os.DirFS(filepath.Join(cfg.Path, "prometheus"))))
+	if class != "" {
+		mirror.mu.Lock()
+		mirror.lifecycle = `<LifecycleConfiguration><Rule><ID>expire</ID><Filter><Prefix>other/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>`
+		mirror.mu.Unlock()
+		unexpected, err := OpenPrometheusStore(t.Context(), cfg)
+		if unexpected != nil {
+			_ = unexpected.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "without lifecycle rules") {
+			t.Fatalf("managed enrollment with expiration returned %v", err)
+		}
+		mirror.mu.Lock()
+		mirror.lifecycle = ""
+		mirror.mu.Unlock()
+		source.advanceRetentionTime(2 * time.Second)
+		mirror.advanceRetentionTime(2 * time.Second)
+	}
 	p = openJournalTestStore(t, cfg)
 	t.Cleanup(func() { _ = p.Close() })
 	x := compactExpiryFixture{p: p, cfg: cfg, source: source, mirror: mirror, mirrorRead: mirrorRead, stale: stale}
-	x.copy(t, "initial", false)
+	if coverage {
+		for i, endpoint := range []*journalObjectTestServer{source, mirror} {
+			prefix := [2]string{compactTestPrefix, mirrorRead.CatalogPrefix}[i]
+			endpoint.mu.Lock()
+			endpoint.checksumHeadPrefix = fmt.Sprintf("prom-pub-v1/%x", "prom-query-catalog-v1/"+prefix+"/generation/")
+			endpoint.mu.Unlock()
+		}
+	}
+	if class != "" {
+		// Enrollment needs an initial mirror. Recreate its immutable data
+		// over HTTP to exercise the copy plan on an empty destination key.
+		prefix := "prom-pub-v1/" + hex.EncodeToString([]byte("prom-query-catalog-v1/"+mirrorRead.CatalogPrefix+"/generation/"))
+		mirror.mu.Lock()
+		for key := range mirror.objects {
+			if strings.HasPrefix(key, prefix) {
+				delete(mirror.objects, key)
+			}
+		}
+		mirror.mu.Unlock()
+	}
+	x.copy(t, "initial", class != "")
+	x.checkStorageClasses(t, class)
 	require(t, p.publishCompactCheckpoint(t.Context()))
 	for range 64 {
 		if !bytes.Contains(source.snapshot()[compactLooseRegistry].data, []byte(`"Committed"`)) {
@@ -87,6 +159,31 @@ func makeCompactExpiryFixture(t *testing.T, looseTail bool) compactExpiryFixture
 	return x
 }
 
+func (x compactExpiryFixture) checkStorageClasses(t *testing.T, class types.StorageClass) {
+	t.Helper()
+	for _, bucket := range []struct {
+		server *journalObjectTestServer
+		prefix string
+	}{{x.source, compactTestPrefix}, {x.mirror, x.mirrorRead.CatalogPrefix}} {
+		prefix := "prom-pub-v1/" + hex.EncodeToString([]byte("prom-query-catalog-v1/"+bucket.prefix+"/generation/"))
+		found := false
+		for key, object := range bucket.server.snapshot() {
+			want := ""
+			kind := strings.SplitN(strings.TrimPrefix(key, prefix), "/", 3)
+			if strings.HasPrefix(key, prefix) && len(kind) == 3 && kind[1] == "data" {
+				want = string(class)
+				found = true
+			}
+			if object.storageClass != want {
+				t.Fatalf("object %s class = %q, want %q", key, object.storageClass, want)
+			}
+		}
+		if !found {
+			t.Fatal("fixture has no compact sample objects")
+		}
+	}
+}
+
 func (x compactExpiryFixture) advance(d time.Duration) {
 	x.source.advanceRetentionTime(d)
 	x.mirror.advanceRetentionTime(d)
@@ -97,11 +194,30 @@ func (x compactExpiryFixture) copy(t *testing.T, attempt string, upload bool) pr
 	plan, err := x.p.reclaim.BeginCompactCatalogCopy(t.Context(), attempt)
 	require(t, err)
 	if upload {
-		origin := x.source.snapshot()
-		target := x.mirror.snapshot()
+		client, err := s3store.NewClient(x.mirrorRead.Client)
+		require(t, err)
+		target, origin := x.mirror.snapshot(), x.source.snapshot()
+		retried := false
 		for _, object := range plan.Objects {
-			if _, exists := target[object.Destination]; !exists {
-				x.mirror.replaceCatalogTestObject(object.Destination, origin[object.Source])
+			if _, exists := target[object.Destination]; exists {
+				continue
+			}
+			input := object.CopyObjectInput(x.cfg.BlockS3.Read.Bucket, x.mirrorRead.Bucket)
+			_, err := client.CopyObject(t.Context(), input)
+			require(t, err)
+			got := x.mirror.snapshot()[object.Destination]
+			want := origin[object.Source]
+			if !bytes.Equal(got.data, want.data) || got.checksum != want.checksum || got.storageClass != string(object.StorageClass) {
+				t.Fatalf("copy changed object content or class for %s", object.Destination)
+			}
+			if !retried && object.StorageClass != "" {
+				input.StorageClass = ""
+				_, err := client.CopyObject(t.Context(), input)
+				var api smithy.APIError
+				if !errors.As(err, &api) || api.ErrorCode() != "PreconditionFailed" {
+					t.Fatalf("copy retried over an existing object: %v", err)
+				}
+				retried = true
 			}
 		}
 	}
@@ -175,9 +291,44 @@ func compactExpiryReplies(t *testing.T, r *prompart.Reader, tail bool) []sealRet
 	return out
 }
 
+func TestPrometheusManagedCompactExpiryUsesCoverage(t *testing.T) {
+	x := makeCompactExpiryFixture(t, true, "", true, true)
+	before := compactExpiryReplies(t, x.p.Reader(), true)
+	endpoints := [2]*journalObjectTestServer{x.source, x.mirror}
+	for _, endpoint := range endpoints {
+		endpoint.mu.Lock()
+		endpoint.gets = nil
+		endpoint.mu.Unlock()
+	}
+	plan, err := x.p.catalogExpiry.PlanCompactCatalogExpiry(t.Context(), x.p.remoteRetentionWindow)
+	require(t, err)
+	if len(plan.Generations) != 1 {
+		t.Fatalf("expected one expiry generation, got %d", len(plan.Generations))
+	}
+	var bodyBytes [2]int
+	for i, endpoint := range endpoints {
+		endpoint.mu.Lock()
+		for _, key := range endpoint.gets {
+			if strings.HasPrefix(key, endpoint.checksumHeadPrefix) {
+				bodyBytes[i] += len(endpoint.objects[key].data)
+			}
+		}
+		endpoint.mu.Unlock()
+	}
+	if bodyBytes != [2]int{} {
+		t.Fatalf("expiry discovery reread archive bytes on primary/mirror: %v", bodyBytes)
+	}
+	t.Logf("expiry discovery archive bodies primary/mirror: %v B", bodyBytes)
+	require(t, x.p.catalogExpiry.CommitCompactCatalogExpiry(t.Context(), plan, x.p.Reader()))
+	after := compactExpiryReplies(t, x.p.Reader(), true)
+	if !slices.Equal(before[:4], after[:4]) || before[4] == after[4] {
+		t.Fatal("expiry changed the HTTP bytes or statuses for retained data")
+	}
+}
+
 func TestPrometheusManagedCompactExpiryRecoveryAndHolds(t *testing.T) {
 	t.Parallel()
-	x := makeCompactExpiryFixture(t, true)
+	x := makeCompactExpiryFixture(t, true, types.StorageClassGlacierIr, true, false)
 	p := x.p
 	base := p.journalLease.CheckpointFrontier()
 	hybrid := x.cfg.BlockS3.Read
@@ -187,6 +338,9 @@ func TestPrometheusManagedCompactExpiryRecoveryAndHolds(t *testing.T) {
 	defer func() { require(t, old.Close()) }()
 	original := compactExpiryReplies(t, old, true)
 	originalCompact := compactExpiryReplies(t, p.Reader(), false)
+	if got := compactExpiryReplies(t, p.Reader(), true); !slices.Equal(got, original) {
+		t.Fatal("tiered primary changed HTTP replies from the local reader")
+	}
 	stalled, err := p.reclaim.BeginCompactCatalogCopy(t.Context(), "old-copy")
 	require(t, err)
 	publisher := p.blockPublication.publisher
@@ -219,9 +373,25 @@ func TestPrometheusManagedCompactExpiryRecoveryAndHolds(t *testing.T) {
 	primary := expiryGenerationKeys(src, compactTestPrefix, owner, plan.Generations[0].Manifest)
 	mirror := expiryGenerationKeys(dst, x.mirrorRead.CatalogPrefix, owner, plan.Generations[0].Manifest)
 	tail := retirementSourceKeys(src, owner, 5)
-	if len(primary) < 4 || len(primary) != len(mirror) || len(tail) == 0 {
+	if len(primary) < 16 || len(primary) != len(mirror) || len(tail) == 0 {
 		t.Fatalf("incomplete test inventory: primary %v, mirror %v, tail %v", primary, mirror, tail)
 	}
+	var expiryLists [2]atomic.Int64
+	for i, endpoint := range []*journalObjectTestServer{x.source, x.mirror} {
+		catalog := []string{compactTestPrefix, x.mirrorRead.CatalogPrefix}[i]
+		scope := fmt.Sprintf("prom-pub-v1/%x", "prom-query-catalog-v1/"+catalog+"/generation/"+owner+"/")
+		generation := scope + hex.EncodeToString([]byte(plan.Generations[0].Manifest))
+		endpoint.mu.Lock()
+		endpoint.listHook = func(_ http.ResponseWriter, r *http.Request) bool {
+			q := r.URL.Query()
+			if q.Get("prefix") == scope && strings.HasPrefix(q.Get("start-after"), generation) {
+				expiryLists[i].Add(1)
+			}
+			return false
+		}
+		endpoint.mu.Unlock()
+	}
+
 	x.sweep(t)
 	requireLoosePresent(t, x.source, src, primary)
 	require(t, p.publishCompactCheckpoint(t.Context()))
@@ -280,6 +450,9 @@ func TestPrometheusManagedCompactExpiryRecoveryAndHolds(t *testing.T) {
 	require(t, err)
 	t.Cleanup(func() { require(t, mirrorOld.Close()) })
 	oldCopyReplies := compactExpiryReplies(t, mirrorOld, false)
+	if !slices.Equal(oldCopyReplies, originalCompact) {
+		t.Fatal("tiered mirror changed HTTP replies from the local reader")
+	}
 	_, err = p.reclaim.CommitCompactCatalogCopy(t.Context(), "expiry")
 	require(t, err)
 	if got := compactExpiryReplies(t, mirrorOld, false); !slices.Equal(got, oldCopyReplies) {
@@ -311,6 +484,9 @@ func TestPrometheusManagedCompactExpiryRecoveryAndHolds(t *testing.T) {
 		}
 	}
 	for i, endpoint := range []*journalObjectTestServer{x.source, x.mirror} {
+		if got := expiryLists[i].Load(); got != 5 {
+			t.Fatalf("endpoint %d performed %d interval LISTs, want 5", i, got)
+		}
 		keys := []map[string]string{primary, mirror}[i]
 		got := looseDeletes(endpoint, keys)
 		if len(got) != len(keys) || keys[got[0]] != "manifest" {
@@ -378,7 +554,7 @@ func TestPrometheusManagedCompactExpiryRecoveryAndHolds(t *testing.T) {
 
 func TestPrometheusManagedCompactExpiryQuarantinesChangedGeneration(t *testing.T) {
 	t.Parallel()
-	x := makeCompactExpiryFixture(t, false)
+	x := makeCompactExpiryFixture(t, false, "", true, false)
 	p := x.p
 	before := p.journalLease.CheckpointFrontier().Base
 	if before.Through != 4 || before.Catalog.Through != 4 {
@@ -450,7 +626,7 @@ func TestPrometheusManagedCompactExpiryQuarantinesChangedGeneration(t *testing.T
 
 func TestPrometheusManagedCompactExpiryPreservesLiveSuffix(t *testing.T) {
 	t.Parallel()
-	x := makeCompactExpiryFixture(t, true)
+	x := makeCompactExpiryFixture(t, true, "", false, false)
 	appendIncrementTestBatch(t, x.p, compactExpiryLiveMS+40, 0x4014000000000000)
 	require(t, x.p.Close())
 	x.advance(2 * time.Second)

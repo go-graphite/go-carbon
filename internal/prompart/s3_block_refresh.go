@@ -222,16 +222,25 @@ func (s *s3ReadSource) openFloatPublication(ctx context.Context, key string, pin
 	return s.openFloatPublicationMode(ctx, key, pin, owner, first, last, stream, false)
 }
 
+type floatPublicationVerification uint8
+
+const (
+	floatVerifyBodies floatPublicationVerification = iota
+	floatVerifyArchiveReceipts
+	floatVerifySampleReceipt
+	floatVerifyRetainedArchive
+)
+
 func (s *s3ReadSource) openFloatPublicationMode(ctx context.Context, key string, pin v2part.Digest,
 	owner string, first, last uint64, stream string, recovery bool,
 ) ([]sealedBlock, error) {
-	return s.openFloatPublicationWithVerification(ctx, key, pin, owner, first, last, stream, recovery, false, nil)
+	return s.openFloatPublicationWithVerification(ctx, key, pin, owner, first, last, stream, recovery, floatVerifyBodies, nil)
 }
 
-// checksumReceipts is for verifying an already published archive closure.
-// It does not construct an index or data reader when both receipts match.
+// Retained archives can authenticate index and sample objects independently
+// using their descriptor. Manifest and descriptor bodies supply the inventory.
 func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context, key string, pin v2part.Digest,
-	owner string, first, last uint64, stream string, recovery, checksumReceipts bool, archiveObjects *[]compactRecoveryObject,
+	owner string, first, last uint64, stream string, recovery bool, verification floatPublicationVerification, archiveObjects *[]compactArchiveObject,
 ) (_ []sealedBlock, err error) {
 	var incarnation v2part.PartID
 	_, _ = hex.Decode(incarnation[:], []byte(owner))
@@ -253,12 +262,12 @@ func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context,
 	}
 	// Compact archive manifests cannot reference loose-seal sidecars, and
 	// the descriptors below reject frame tables. Record the exact closure
-	// while reading its bodies; each worker writes its own part's entries.
-	const objectsPerArchivePart = 3
-	var objects []compactRecoveryObject
-	if archiveObjects != nil && recovery && archive && !checksumReceipts {
-		objects = make([]compactRecoveryObject, 1+len(m.Parts)*objectsPerArchivePart)
-		objects[0] = compactRecoveryObject{s3ObjectKey(key, "manifest", pin), int64(len(raw)), pin}
+	// while opening the inventory; each worker writes its own part's entries.
+	const objectsPerArchivePart = len(compactArchivePartKinds)
+	var objects []compactArchiveObject
+	if archiveObjects != nil && archive && verification != floatVerifyArchiveReceipts {
+		objects = make([]compactArchiveObject, 1+len(m.Parts)*objectsPerArchivePart)
+		objects[0] = compactArchiveObject{Pin: pin, Size: int64(len(raw))}
 	}
 	blocks := make([]sealedBlock, len(m.Parts))
 	err = openLocalParts(ctx, len(blocks), func(ctx context.Context, i int) error {
@@ -278,26 +287,38 @@ func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context,
 		}
 		if objects != nil {
 			o := objects[1+i*objectsPerArchivePart:]
-			o[0] = compactRecoveryObject{s3ObjectKey(key, "descriptor", digest), int64(len(raw)), digest}
-			for j, kind := range [...]string{"data", "index"} {
-				ref := d.Files[j]
-				o[j+1] = compactRecoveryObject{s3ObjectKey(key, kind, ref.SHA256), int64(ref.Bytes), ref.SHA256}
+			o[0] = compactArchiveObject{Pin: digest, Size: int64(len(raw))}
+			for j, ref := range d.Files[:2] {
+				o[j+1] = compactArchiveObject{Pin: ref.SHA256, Size: int64(ref.Bytes)}
 			}
 		}
 		var confirmed bool
-		if checksumReceipts && archive {
+		if verification == floatVerifyArchiveReceipts && archive {
 			confirmed, err = s.confirmArchivePart(ctx, key, d)
 			if err != nil {
 				return err
 			}
 		}
 		out := sealedPart{desc: d}
-		if !confirmed {
+		if verification == floatVerifyRetainedArchive && archive {
+			for j, kind := range compactArchivePartKinds[1:] {
+				ref := d.Files[j]
+				object := compactRecoveryObject{s3ObjectKey(key, kind, ref.SHA256), int64(ref.Bytes), ref.SHA256}
+				if err := s.checkCompactArchiveObject(ctx, object); err != nil {
+					return err
+				}
+			}
+		} else if !confirmed {
 			out, err = s.openIndex(ctx, key, pin, d)
 			if err != nil {
 				return err
 			}
-			if err := s.openData(ctx, s.sealCache, key, pin, &out); err != nil {
+			if verification == floatVerifySampleReceipt {
+				err = s.verifyCompactCopyData(ctx, key, pin, &out)
+			} else {
+				err = s.openData(ctx, s.sealCache, key, pin, &out)
+			}
+			if err != nil {
 				return err
 			}
 		}

@@ -56,8 +56,8 @@ func TestItemMapBytesLookupLongNameNoAllocation(t *testing.T) {
 	}
 }
 
-// Run the same deterministic workflow against the pinned original items.go via
-// a Go overlay and compare its receipt byte-for-byte with the optimized build.
+// Run the same seeded workflow against the original implementation via a Go
+// overlay. Compare receipts byte-for-byte with CACHE_INSERT_BATCH=1 for batches.
 func TestCacheInsertDifferentialReceipt(t *testing.T) {
 	path := os.Getenv("CACHE_INSERT_ORACLE")
 	if path == "" {
@@ -127,8 +127,15 @@ func TestCacheInsertDifferentialReceipt(t *testing.T) {
 			put(uint64(batch.Len()))
 		}
 	}
+	var repeatedName string
 	for step := range 12000 {
 		name := names[rng.IntN(len(names))]
+		switch step % 17 {
+		case 0:
+			repeatedName = name
+		case 1, 2, 3:
+			name = repeatedName
+		}
 		ts := int64(step/3 - 2000)
 		value := float64(rng.IntN(41) - 2)
 		if step%97 == 0 {
@@ -185,7 +192,13 @@ func TestCacheInsertDifferentialReceipt(t *testing.T) {
 	put(uint64(c.Len()))
 	put(uint64(c.EstimatedBytes()))
 	put(uint64(c.PointBytes()))
-	put(uint64(c.stat.overflowCnt))
+	if stats := c.AdmissionStats(); stats.Overflow == 0 || stats.Throttled == 0 || c.Size() == 0 {
+		t.Fatalf("need accepted, overflowed and throttled points: size=%d, stats=%+v", c.Size(), stats)
+	}
+	c.Stat(func(name string, value float64) {
+		text(name)
+		put(math.Float64bits(value))
+	})
 	put(c.LogDropped())
 	slices.Sort(names)
 	for _, name := range names {

@@ -34,6 +34,7 @@ const (
 	promCheckpointName           = "latest"
 	promCheckpointMagic          = "GCPSEAL1"
 	promCheckpointRetirableMagic = "GCPSEAL2"
+	promCheckpointPinnedMagic    = "GCPSEAL3" // Portable groups also carry their journal SHA-256.
 	promCheckpointLimit          = 256 << 20
 
 	// Compress the local representation without changing the link digest or
@@ -61,6 +62,7 @@ type promCheckpointDelta struct {
 type promCheckpointGroup struct {
 	first     uint64
 	auxiliary bool
+	pin       v2part.Digest
 }
 
 func (p *PrometheusStore) takeCheckpoint() promCheckpointDelta {
@@ -90,6 +92,9 @@ func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.Flo
 	magic := promCheckpointMagic
 	if portable {
 		magic = promCheckpointRetirableMagic
+		if p.reclaim != nil && p.archive.compact != nil && p.archive.compact.managed {
+			magic = promCheckpointPinnedMagic
+		}
 	}
 	header := append([]byte(magic), p.id[:]...)
 	header = binary.LittleEndian.AppendUint64(header, first)
@@ -133,6 +138,9 @@ func (p *PrometheusStore) writeCheckpoint(ctx context.Context, seal prompart.Flo
 		footer = append(footer, size)
 		footer = binary.LittleEndian.AppendUint64(footer, uint64(info.Size()))
 		footer = binary.LittleEndian.AppendUint64(footer, uint64(info.ModTime().UnixNano()))
+		if magic == promCheckpointPinnedMagic {
+			footer = append(footer, group.pin[:]...)
+		}
 	}
 	if portable {
 		footer = protowire.AppendBytes(footer, delta.auxiliary)
@@ -379,7 +387,8 @@ func (p *PrometheusStore) applyCheckpointManifest(ctx context.Context, manifest 
 	}
 	in := &promCheckpointInput{raw: body}
 	magic := string(in.bytes(len(promCheckpointMagic)))
-	portable := magic == promCheckpointRetirableMagic
+	pinned := magic == promCheckpointPinnedMagic
+	portable := pinned || magic == promCheckpointRetirableMagic
 	if (!portable && (magic != promCheckpointMagic || p.retireJournal || p.checkpointPrefix != "" || first <= p.retired.through)) ||
 		last == math.MaxUint64 || !bytes.Equal(in.bytes(len(p.id)), p.id[:]) ||
 		binary.LittleEndian.Uint64(in.bytes(8)) != first ||
@@ -429,7 +438,11 @@ func (p *PrometheusStore) applyCheckpointManifest(ctx context.Context, manifest 
 		p.noteTenantMax(tenant, int64(binary.LittleEndian.Uint64(b)), false)
 	}
 
-	groups := in.count(17)
+	groupBytes := 17
+	if pinned {
+		groupBytes += sha256.Size
+	}
+	groups := in.count(groupBytes)
 	if in.err != nil || groups == 0 {
 		return 0, errPromCheckpoint
 	}
@@ -437,7 +450,7 @@ func (p *PrometheusStore) applyCheckpointManifest(ctx context.Context, manifest 
 	var covered int
 	var hasAuxiliary bool
 	for range groups {
-		group := in.bytes(17)
+		group := in.bytes(groupBytes)
 		if in.err != nil {
 			return 0, errPromCheckpoint
 		}
@@ -447,7 +460,11 @@ func (p *PrometheusStore) applyCheckpointManifest(ctx context.Context, manifest 
 			return 0, errPromCheckpoint
 		}
 		if boundary != nil {
-			boundary(promCheckpointBoundary{first: expected, size: size, bytes: binary.LittleEndian.Uint64(group[1:])})
+			b := promCheckpointBoundary{first: expected, size: size, bytes: binary.LittleEndian.Uint64(group[1:])}
+			if pinned {
+				copy(b.pin[:], group[17:])
+			}
+			boundary(b)
 		}
 		groupAuxiliary := group[0]&promCheckpointAuxGroup != 0
 		hasAuxiliary = hasAuxiliary || groupAuxiliary

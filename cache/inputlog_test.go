@@ -752,9 +752,8 @@ func TestInputLogWaitingLiveDiversion(t *testing.T) {
 	}
 }
 
-// Independent names exercise AddPointBatch's warm lookup hints, including a
-// full shard between validation and intake; consecutive names use AddPoints.
-func TestInputLogHintBatchCrashReplay(t *testing.T) {
+// Alternating cached names fill one shard's journal during a point batch.
+func TestInputLogPointBatchCrashReplay(t *testing.T) {
 	t.Parallel()
 	c := New()
 	c.SetMaxSize(0)

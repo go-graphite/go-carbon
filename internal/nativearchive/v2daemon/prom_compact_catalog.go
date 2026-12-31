@@ -2,9 +2,9 @@ package v2daemon
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -17,19 +17,54 @@ import (
 	"go.uber.org/zap"
 )
 
+func (cfg PrometheusConfig) managedCompactReclaim() bool {
+	return cfg.CompactCatalogPrefix != "" && cfg.RemoteRetention == prompart.S3RetentionReclaim
+}
+
 // ValidateCompactCatalog is shared by check-config and store open.
 func (cfg PrometheusConfig) ValidateCompactCatalog() error {
+	if err := prompart.ValidateCompactDataStorageClass(cfg.CompactDataStorageClass); err != nil {
+		return err
+	}
+	if cfg.CompactExpiryWindow < 0 {
+		return errors.New("Prometheus compact-expiry-window must be non-negative")
+	}
+	if cfg.CompactCascade && !cfg.managedCompactReclaim() &&
+		(cfg.CompactCatalogPrefix == "" || cfg.reclaim == nil || !cfg.reclaim.manual || cfg.reclaim.destination == nil) {
+		return errors.New("Prometheus compact-cascade requires managed compact reclamation")
+	}
+	if !cfg.managedCompactReclaim() && (cfg.CompactMirror != nil || cfg.CompactStock != nil || cfg.CompactExpiryWindow != 0) {
+		return errors.New("Prometheus compact-mirror, compact-stock and compact-expiry-window require compact-catalog-prefix in reclaim mode")
+	}
 	if cfg.CompactCatalogPrefix == "" {
 		if cfg.RequireManagedCompact {
 			return errors.New("managed compact enrollment requires compact-catalog-prefix")
+		}
+		if cfg.CompactDataStorageClass != "" {
+			return errors.New("Prometheus compact-data-storage-class requires compact-catalog-prefix")
 		}
 		return nil
 	}
 	if cfg.Archive == nil || cfg.IntakeCheckpointPrefix == "" || cfg.BlockS3 == nil || cfg.JournalS3 == nil {
 		return errors.New("Prometheus compact-catalog-prefix requires local archiving and S3 intake checkpoints")
 	}
-	if cfg.RemoteRetention == prompart.S3RetentionReclaim {
-		return errors.New("Prometheus compact-catalog-prefix is incompatible with managed reclamation")
+	if err := prompart.ValidateCompactCatalogPrefix(cfg.CompactCatalogPrefix, cfg.BlockS3.CatalogPrefix); err != nil {
+		return err
+	}
+	if cfg.managedCompactReclaim() {
+		if cfg.BlockS3.CatalogPrefix != "" || cfg.RemoteRetentionWindow != 0 || cfg.reclaim != nil {
+			return errors.New("Prometheus compact reclamation is incompatible with per-seal catalog-prefix and retention-window")
+		}
+		if !cfg.RequireManagedCompact || cfg.CompactMirror == nil || cfg.CompactStock == nil {
+			return errors.New("Prometheus compact-catalog-prefix in reclaim mode requires require-managed-compact, compact-mirror and compact-stock")
+		}
+		if err := prompart.ValidateCompactReclaimMirror(cfg.BlockS3.Read, *cfg.CompactMirror); err != nil {
+			return fmt.Errorf("Prometheus compact-mirror: %w", err)
+		}
+		if err := cfg.CompactStock.Validate(); err != nil {
+			return fmt.Errorf("Prometheus compact-stock: %w", err)
+		}
+		return nil
 	}
 	if (cfg.RequireManagedCompact || cfg.reclaim != nil) &&
 		(cfg.BlockS3.CatalogPrefix != "" || cfg.RemoteRetentionWindow != 0 ||
@@ -37,7 +72,7 @@ func (cfg PrometheusConfig) ValidateCompactCatalog() error {
 				cfg.reclaim.expiryWindow < 0 || cfg.reclaim.expiryWindow > 0 && cfg.reclaim.destination == nil)) {
 		return errors.New("Prometheus compact-catalog-prefix is incompatible with reclamation outside dedicated compact proof fixtures")
 	}
-	return prompart.ValidateCompactCatalogPrefix(cfg.CompactCatalogPrefix, cfg.BlockS3.CatalogPrefix)
+	return nil
 }
 
 // The committed archive directories retain pending catalog work across
@@ -48,15 +83,17 @@ type promCompactCatalog struct {
 	wake    chan struct{}
 	target  atomic.Uint64
 	through atomic.Uint64
-	// Seeded during owner recovery, then updated under checkpointMu.
-	recovery prompart.CompactRecoveryVerification
+
+	cascade   bool
+	cascadeMu sync.Mutex // Serializes replacement, mirror/proof maintenance and local expiry.
+	replacing bool       // Protect archive payloads until the driver checks the durable hold.
 
 	prepareMu   sync.Mutex
 	preparation *promCompactPreparation // Owned by prepareMu.
 	committed   []promCheckpointStep    // Pending handoff, owned by checkpointMu.
 }
 
-func (p *PrometheusStore) openCompactCatalog(ctx context.Context, prefix string, managedRequired bool) error {
+func (p *PrometheusStore) openCompactCatalog(ctx context.Context, prefix string, managedRequired, cascade bool) error {
 	if prefix == "" {
 		return nil
 	}
@@ -71,7 +108,12 @@ func (p *PrometheusStore) openCompactCatalog(ctx context.Context, prefix string,
 	if err != nil {
 		return fmt.Errorf("open Prometheus compact enrollment: %w", err)
 	}
-	catalog := &promCompactCatalog{prefix: prefix, managed: managed, wake: make(chan struct{}, 1)}
+	if cascade {
+		if err := os.RemoveAll(filepath.Join(filepath.Dir(p.archive.dir), compactCascadeStage)); err != nil {
+			return err
+		}
+	}
+	catalog := &promCompactCatalog{prefix: prefix, managed: managed, wake: make(chan struct{}, 1), cascade: cascade, replacing: cascade}
 	catalog.through.Store(frontier)
 	p.archive.compact = catalog
 	if p.metrics != nil {
@@ -86,10 +128,14 @@ func (p *PrometheusStore) noteCompactArchive(last uint64) {
 			p.metrics.SetCompactCatalogTarget(last)
 		}
 		catalog.target.Store(last)
-		select {
-		case catalog.wake <- struct{}{}:
-		default:
-		}
+		catalog.notify()
+	}
+}
+
+func (catalog *promCompactCatalog) notify() {
+	select {
+	case catalog.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -107,15 +153,16 @@ func (p *PrometheusStore) runCompactCatalog(ctx context.Context, done chan<- str
 	}
 	delay := retryDelay
 	for ctx.Err() == nil {
-		err := p.publishCompletedArchives(ctx)
-		if err == nil {
-			err = p.publishCompactCheckpoint(ctx)
-		}
+		err := p.publishCompactCatalog(ctx)
 		if ctx.Err() != nil {
 			return
 		}
 		if err == nil {
 			delay = retryDelay
+			if catalog.through.Load() < catalog.target.Load() &&
+				(p.reclaim == nil || p.journalLease.CheckpointFrontier().Base.Catalog.Through >= catalog.through.Load()) {
+				continue
+			}
 			select {
 			case <-ctx.Done():
 			case <-catalog.wake:
@@ -134,6 +181,25 @@ func (p *PrometheusStore) runCompactCatalog(ctx context.Context, done chan<- str
 		timer.Stop()
 		delay = min(2*delay, time.Minute)
 	}
+}
+
+func (p *PrometheusStore) publishCompactCatalog(ctx context.Context) error {
+	catalog := p.archive.compact
+	if catalog.cascade {
+		catalog.cascadeMu.Lock()
+		defer catalog.cascadeMu.Unlock()
+		if handled, err := p.cascadeCompactArchives(ctx); handled || err != nil {
+			return err
+		}
+	}
+	// Give a managed checkpoint room to cover the previous publication
+	// before advancing the catalog again, including after a restart.
+	if p.reclaim == nil || p.journalLease.CheckpointFrontier().Base.Catalog.Through >= catalog.through.Load() {
+		if err := p.publishCompletedArchives(ctx); err != nil {
+			return err
+		}
+	}
+	return p.publishCompactCheckpoint(ctx)
 }
 
 func (p *PrometheusStore) publishCompletedArchives(ctx context.Context) error {
@@ -182,6 +248,9 @@ func (p *PrometheusStore) publishCompletedArchives(ctx context.Context) error {
 				})
 				first = last + 1
 			}
+		}
+		if p.reclaim != nil {
+			return nil // Leave room for journal, checkpoint and base proof children.
 		}
 	}
 	if after != target {
@@ -282,7 +351,7 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 
 	outbox := p.blockPublication
 	frontier := p.journalLease.CheckpointFrontier()
-	if frontier.RetainedBeforeMS == 0 && frontier.Base.Compact && catalog.through.Load() <= frontier.Base.Catalog.Through &&
+	if !catalog.cascade && frontier.RetainedBeforeMS == 0 && frontier.Base.Compact && catalog.through.Load() <= frontier.Base.Catalog.Through &&
 		(!catalog.managed || frontier.Checkpoint == frontier.Base.Through) {
 		return nil
 	}
@@ -324,7 +393,8 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 		}
 	}
 
-	var raw, previous []byte
+	var image, previous *promCheckpointImage
+	defer func() { image.close() }()
 	var manifest v2part.Digest
 	w := catalog.preparation
 	if target.Checkpoint == frontier.Base.Through {
@@ -332,8 +402,9 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 		if err != nil {
 			return err
 		}
-		previous = full.raw
-		raw, manifest, err = rebindFullCheckpoint(ctx, full, anchor)
+		previous = full.image
+		defer previous.close()
+		image, manifest, err = p.rebindFullCheckpoint(ctx, full, anchor)
 		if err != nil {
 			return err
 		}
@@ -347,7 +418,7 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 		if err := p.verifyFullCheckpointBoundary(ctx, target.Checkpoint, w.boundary); err != nil {
 			return err
 		}
-		raw, err = w.state.encodeFullCheckpoint(ctx, p.checkpointScope, w.applied.Through, w.manifest, anchor)
+		image, err = w.state.encodeFullCheckpoint(ctx, p.checkpointScope, w.applied.Through, w.manifest, anchor)
 		if err != nil {
 			return err
 		}
@@ -357,11 +428,11 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 			if err != nil {
 				return err
 			}
-			w.previous, previous = full.raw, full.raw
+			w.previous, previous = full.image, full.image
 		}
 	}
 	base := prompart.IntakeCheckpointBase{
-		Through: target.Checkpoint, Link: target.Digest, Digest: sha256.Sum256(raw),
+		Through: target.Checkpoint, Link: target.Digest, Digest: image.digest,
 		Catalog: anchor, FirstLoose: anchor.Through + 1, Compact: true,
 	}
 	if catalog.managed {
@@ -374,27 +445,31 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 				links[len(links)-1-i] = ref
 			}
 		}
-		if err := p.reclaim.StageCompact(ctx, frontier, base, manifest, groups, links, previous,
+		var previousReader *io.SectionReader
+		if previous != nil {
+			previousReader = previous.SectionReader
+		}
+		if err := p.reclaim.StageCompact(ctx, frontier, base, manifest, groups, links, previousReader,
 			func(last uint64) string { return filepath.Join(p.archive.dir, promSequence("archive", last)) }); err != nil {
 			return err
 		}
 	}
 	if catalog.managed && frontier.Base.Compact && base.Through == frontier.Base.Through {
-		err = outbox.publisher.PutReboundCompactCheckpointBase(ctx, p.checkpointPrefix, catalog.prefix, p.id, frontier.Base, base, raw)
+		err = outbox.publisher.PutReboundCompactCheckpointBase(ctx, p.checkpointPrefix, catalog.prefix, p.id, frontier.Base, base, image.SectionReader)
 	} else {
-		err = outbox.publisher.PutIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, manifest, raw)
+		err = outbox.publisher.PutIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, manifest, image.SectionReader)
 	}
 	if err != nil {
 		return err
 	}
-	var full promFullCheckpoint
 	useWriterBase := p.writerCache != nil && !catalog.managed
-	if useWriterBase {
-		// PUT has already confirmed this exact image and each shard.
-		full, err = p.parseFullCheckpointBase(raw, base)
-	} else {
-		full, err = p.readFullCheckpoint(ctx, base)
+	if !useWriterBase {
+		if err := outbox.publisher.ReadIntakeCheckpointBase(ctx, p.checkpointPrefix, p.id, base, io.Discard); err != nil {
+			return err
+		}
 	}
+	// PUT and any required origin readback pin the same bytes as the spool.
+	full, err := p.parseFullCheckpointBase(ctx, image, base)
 	if err != nil {
 		return err
 	}
@@ -404,27 +479,27 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 		if base.Through > frontier.Base.Through {
 			proposed.Increment = prompart.IntakeCheckpointIncrement{}
 		}
-		verified := catalog.recovery
-		if err := p.verifyCompactRecovery(ctx, proposed, full, &verified); err != nil {
+		if err := p.verifyCompactRecovery(ctx, proposed, full); err != nil {
 			return err
 		}
 		if err := p.reclaim.CommitCompactCheckpoint(ctx, frontier, base); err != nil {
 			return err
 		}
-		catalog.recovery = verified
 	} else if err := outbox.publisher.CommitCatalogCheckpointBase(ctx, catalog.prefix, p.journalLease, frontier, base); err != nil {
 		return err
 	}
 	if useWriterBase {
-		if err := installVerifiedCheckpoint(filepath.Join(p.checkpoints, promWriterFullCheckpointName), raw); err != nil {
+		if err := installVerifiedCheckpoint(filepath.Join(p.checkpoints, promWriterFullCheckpointName), image.SectionReader); err != nil {
 			zapwriter.Logger("prometheus").Warn("cache Prometheus compact checkpoint", zap.Error(err))
 		}
 	}
 	if w != nil && w.base == frontier.Base {
-		if !catalog.managed {
-			raw = nil
+		if catalog.managed {
+			w.committed(base, image)
+			image = nil // The preparer owns the image for the next retirement proof.
+		} else {
+			w.committed(base, nil)
 		}
-		w.committed(base, raw)
 	}
 	p.removeCompactPreparation()
 	return nil

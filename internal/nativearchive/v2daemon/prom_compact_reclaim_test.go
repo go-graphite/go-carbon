@@ -2,15 +2,18 @@ package v2daemon
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"encoding/xml"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,9 +22,27 @@ import (
 	publicprom "github.com/go-graphite/go-carbon/prom"
 )
 
-func compactReclaimFixture(t *testing.T, covered uint64, sharded bool) (*journalObjectTestServer, PrometheusConfig, prompart.IntakeCheckpointBase) {
+type compactReclaimTestOptions struct {
+	wrap                    func(http.Handler) http.Handler
+	configure               func(*PrometheusConfig)
+	laterOffsetMS           int64
+	additionalJournalGroups int
+}
+
+func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options ...compactReclaimTestOptions) (*journalObjectTestServer, PrometheusConfig, prompart.IntakeCheckpointBase) {
 	t.Helper()
-	objects, cfg := compactCheckpointTestConfig(t)
+	var laterOffsetMS int64
+	var wrap []func(http.Handler) http.Handler
+	if len(options) != 0 {
+		laterOffsetMS = options[0].laterOffsetMS
+		if options[0].wrap != nil {
+			wrap = append(wrap, options[0].wrap)
+		}
+	}
+	objects, cfg := compactCheckpointTestConfig(t, wrap...)
+	if len(options) != 0 && options[0].configure != nil {
+		options[0].configure(&cfg)
+	}
 	predecessorSettle := 2 * time.Second
 	if sharded {
 		setShardedReclaimTestTimeouts(&cfg)
@@ -39,12 +60,13 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool) (*journal
 	if sharded {
 		p := openJournalTestStore(t, cfg)
 		f := p.journalLease.CheckpointFrontier()
-		raw, manifest, err := p.prepareFullCheckpoint(t.Context(), f, nil, prompart.IntakeCatalogAnchor{})
+		image, manifest, err := p.prepareFullCheckpoint(t.Context(), f, nil, prompart.IntakeCatalogAnchor{})
 		require(t, err)
-		full, err := parsePromFullCheckpoint(raw, p.checkpointScope, p.id)
+		t.Cleanup(image.close)
+		full, err := parsePromFullCheckpoint(t.Context(), image, p.checkpointScope, p.id)
 		require(t, err)
 		state := PrometheusStore{
-			id: p.id, latest: promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
+			id: p.id, checkpoints: p.checkpoints, latest: promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
 			tenantMax: make(map[string]int64), heads: make(map[string]*promHeadCensus),
 			aux: promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: p.aux.capacity, recovering: true},
 		}
@@ -56,10 +78,11 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool) (*journal
 		require(t, state.aux.apply("one", publicprom.AuxiliaryBatch{
 			Metadata: []publicprom.MetricMetadata{metadata},
 		}, now.Add(-2*promMetadataTTL).UnixMilli()))
-		raw, err = state.encodeFullCheckpoint(t.Context(), p.checkpointScope, f.Checkpoint, manifest, prompart.IntakeCatalogAnchor{})
+		image, err = state.encodeFullCheckpoint(t.Context(), p.checkpointScope, f.Checkpoint, manifest, prompart.IntakeCatalogAnchor{})
 		require(t, err)
-		prior = prompart.IntakeCheckpointBase{Through: f.Checkpoint, Link: f.Digest, Digest: sha256.Sum256(raw)}
-		require(t, p.blockPublication.publisher.PutIntakeCheckpointBase(t.Context(), p.checkpointPrefix, p.id, prior, manifest, raw))
+		t.Cleanup(image.close)
+		prior = prompart.IntakeCheckpointBase{Through: f.Checkpoint, Link: f.Digest, Digest: image.digest}
+		require(t, p.blockPublication.publisher.PutIntakeCheckpointBase(t.Context(), p.checkpointPrefix, p.id, prior, manifest, image.SectionReader))
 		require(t, p.journalLease.CommitCheckpointBase(t.Context(), f, prior))
 		require(t, p.Close())
 		objects.advanceRetentionTime(2 * time.Second)
@@ -76,10 +99,18 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool) (*journal
 		writeIncrementTestSeal(t, cfg, 40, archiveTestStale)
 	}
 	objects.advanceRetentionTime(2 * time.Second)
-	writeIncrementTestSeal(t, cfg, 20, 0x7ff800000000003a)
+	writeIncrementTestSeal(t, cfg, laterOffsetMS+20, 0x7ff800000000003a)
 	objects.advanceRetentionTime(2 * time.Second)
-	writeIncrementTestSeal(t, cfg, 50, 0x4014000000000000)
+	writeIncrementTestSeal(t, cfg, laterOffsetMS+50, 0x4014000000000000)
 	objects.advanceRetentionTime(2 * time.Second)
+	if len(options) != 0 && options[0].additionalJournalGroups > 0 {
+		p := openJournalTestStore(t, cfg)
+		for i := range options[0].additionalJournalGroups {
+			archiveTestWrite(t, p, laterOffsetMS+60+int64(i), 0x4014000000000000)
+		}
+		require(t, p.Close())
+		objects.advanceRetentionTime(2 * time.Second)
+	}
 	p := openJournalTestStore(t, cfg)
 	publishCompactReclaimArchive(t, p, 1, covered)
 	require(t, p.Close())
@@ -152,6 +183,75 @@ func drainCompactReclaim(t *testing.T, objects *journalObjectTestServer, p *Prom
 		}
 	}
 	t.Fatal("proof cohort did not drain")
+}
+
+func TestPrometheusCompactProofSweepBatch(t *testing.T) {
+	objects, cfg, _ := compactReclaimFixture(t, 2, false)
+	mirror, _ := compactLooseMirror(t, objects, &cfg)
+	advance := func() {
+		objects.advanceRetentionTime(reclaimTestGrace)
+		mirror.advanceRetentionTime(reclaimTestGrace)
+	}
+	p := openJournalTestStore(t, cfg)
+	const attempt = "batch-proof"
+	copyPlan, err := p.reclaim.BeginCompactCatalogCopy(t.Context(), attempt)
+	require(t, err)
+	require(t, p.publishCompactCheckpoint(t.Context()))
+	sweep := func() {
+		t.Helper()
+		require(t, p.reclaim.SweepCompactProofs(t.Context(), p.verifyRemoteRecoveryBase))
+	}
+	before := objects.snapshot()
+	replies := retirementReplies(t, p.Reader())
+	want := compactReclaimKeys(before, 0, 4, prompart.IntakeCheckpointBase{})
+	if len(want) != 8 {
+		t.Fatalf("expected journal and checkpoint proof children, got %v", want)
+	}
+	publisher := p.blockPublication.publisher
+	require(t, publisher.SetCatalogRetentionHold(t.Context(), compactTestPrefix, "batch-rollback",
+		prompart.CatalogHoldRollback, []string{reclaimTestJournal(1)}))
+	sweep()
+	advance()
+	sweep()
+	if got := objects.proofDeleteKeys(); len(got) != 0 {
+		t.Fatalf("sweep passed a hold: %v", got)
+	}
+	require(t, publisher.SetCatalogRetentionHold(t.Context(), compactTestPrefix, "batch-rollback",
+		prompart.CatalogHoldRollback, nil))
+	sweep()
+	if got := objects.proofDeleteKeys(); len(got) != 0 {
+		t.Fatalf("sweep bypassed grace after hold release: %v", got)
+	}
+	advance()
+	sweep()
+	got := objects.proofDeleteKeys()
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("one ready visit deleted %v, want %v", got, want)
+	}
+	owner := fmt.Sprintf("%x", p.id)
+	all, covered := retirementSourceKeys(before, owner, 4), retirementSourceKeys(before, owner, 2)
+	requireLoosePresent(t, objects, before, all)
+	receipt, err := p.reclaim.CommitCompactCatalogCopy(t.Context(), attempt)
+	require(t, err)
+	if receipt.Root != copyPlan.Root || receipt.Through != 2 {
+		t.Fatalf("copy receipt does not cover the planned seals: %+v", receipt)
+	}
+	sweep()
+	requireLoosePresent(t, objects, before, all)
+	advance()
+	sweep()
+	after := objects.snapshot()
+	for key := range covered {
+		if _, present := after[key]; present {
+			t.Fatalf("eligible loose key survived the scheduled visit: %q", key)
+		}
+		delete(all, key)
+	}
+	requireLoosePresent(t, objects, before, all)
+	if got := retirementReplies(t, p.Reader()); !slices.Equal(got, replies) {
+		t.Fatal("retirement changed Select responses")
+	}
 }
 
 func TestPrometheusCompactProofRecovery(t *testing.T) {
@@ -516,45 +616,214 @@ func TestPrometheusCompactProofDestination(t *testing.T) {
 
 func TestPrometheusCompactProofResumePartialPage(t *testing.T) {
 	t.Parallel()
-	objects, cfg, _ := compactReclaimFixture(t, 2, false)
+	const prefix = "prom-journal-v1/stream/request-"
+	const journalKeys = 16
+	const (
+		normal = iota
+		loseBeforeDelete
+		loseAfterDelete
+	)
+	var initial map[string]journalObject
+	var tracking atomic.Bool
+	var fault atomic.Int32
+	var dispatched atomic.Bool
+	var lists, heads, deletes atomic.Int64
+	denied := func() (*http.Response, error) {
+		w := httptest.NewRecorder()
+		journalObjectError(w, http.StatusForbidden, "AccessDenied")
+		return w.Result(), nil
+	}
+	hook := func(r *http.Request, forward func() (*http.Response, error)) (*http.Response, error) {
+		if !tracking.Load() {
+			return forward()
+		}
+		q := r.URL.Query()
+		cut := fault.Load()
+		switch {
+		case q.Get("list-type") == "2" && q.Get("prefix") == prefix && len(q.Get("start-after")) == len(prefix)+19:
+			lists.Add(1)
+			if cut == loseAfterDelete && dispatched.Load() {
+				return denied()
+			}
+		case r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/archive/"+prefix):
+			heads.Add(1)
+			if cut == loseAfterDelete && dispatched.Load() {
+				return denied()
+			}
+		case r.Method == http.MethodPost && q.Has("delete"):
+			raw, err := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			if err != nil {
+				return nil, err
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			var batch struct {
+				Objects []testObjectKey `xml:"Object"`
+			}
+			if err := xml.Unmarshal(raw, &batch); err != nil {
+				return nil, err
+			}
+			if len(batch.Objects) == 0 || !strings.HasPrefix(batch.Objects[0].Key, prefix) {
+				return forward()
+			}
+			for _, ref := range batch.Objects {
+				if want := initial[ref.Key].etag; want == "" || ref.ETag != want {
+					t.Errorf("conditional DELETE %q carried ETag %q, want raw ETag %q", ref.Key, ref.ETag, want)
+				}
+			}
+			deletes.Add(1)
+			if cut == loseBeforeDelete {
+				return denied()
+			}
+			response, err := forward()
+			if cut == loseAfterDelete && err == nil && response.StatusCode == http.StatusOK {
+				_ = response.Body.Close()
+				dispatched.Store(true)
+				return denied()
+			}
+			return response, err
+		}
+		return forward()
+	}
+	objects, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{
+		additionalJournalGroups: journalKeys - 4,
+		configure: func(cfg *PrometheusConfig) {
+			client := retirementListTestEndpoint(t, cfg.JournalS3.Client, hook)
+			cfg.JournalS3.Client, cfg.BlockS3.Read.Client = client, client
+		},
+	})
+	initial = objects.snapshot()
 	p := openJournalTestStore(t, cfg)
 	before := retirementReplies(t, p.Reader())
+	tracking.Store(true)
+	restart := func() {
+		crashRetirementOwner(t, objects, p)
+		cfg.Path = t.TempDir()
+		p = openJournalTestStore(t, cfg)
+		lists.Store(0)
+		heads.Store(0)
+		deletes.Store(0)
+	}
+	assertCursor := func(next, pageEnd int) {
+		t.Helper()
+		mark, got, abandoned := reclaimTestCursor(t, objects)
+		if mark.IsZero() || got != next || abandoned {
+			t.Fatalf("cursor next=%d marked=%s abandoned=%t, want next=%d", got, mark, abandoned, next)
+		}
+		for key, object := range objects.snapshot() {
+			if strings.HasSuffix(key, "/cursor") {
+				var cursor struct{ PageEnd int }
+				require(t, json.Unmarshal(object.data, &cursor))
+				if cursor.PageEnd != pageEnd {
+					t.Fatalf("cursor intent end=%d, want %d", cursor.PageEnd, pageEnd)
+				}
+			}
+		}
+		if compactProofDone(objects) {
+			t.Fatal("proof advanced across an unresolved journal interval")
+		}
+	}
+	assertCounts := func(wantList, wantHead, wantDelete int64) {
+		t.Helper()
+		l, h, d := lists.Swap(0), heads.Swap(0), deletes.Swap(0)
+		if l != wantList || h != wantHead || d != wantDelete {
+			t.Fatalf("journal LIST/HEAD/DELETE=%d/%d/%d, want %d/%d/%d", l, h, d, wantList, wantHead, wantDelete)
+		}
+	}
 	require(t, p.publishCompactCheckpoint(t.Context()))
+	lists.Store(0)
+	heads.Store(0)
 	require(t, p.sweepRemoteProofs(t.Context()))
+	assertCounts(1, 0, 0)
 	objects.advanceRetentionTime(reclaimTestGrace)
+
+	// Persist the intent and lose its reply, so no DELETE can be issued yet.
+	setCheckpointTestHook(objects, func(w http.ResponseWriter, r *http.Request, raw []byte, persist func()) {
+		persist()
+		if strings.HasSuffix(r.URL.Path, "/cursor") && bytes.Contains(raw, []byte(fmt.Sprintf(`"PageEnd":%d`, journalKeys))) {
+			journalObjectError(w, 403, "AccessDenied")
+		}
+	})
+	if err := p.sweepRemoteProofs(t.Context()); err == nil {
+		t.Fatal("lost intent reply was accepted")
+	}
+	setCheckpointTestHook(objects, nil)
+	assertCursor(0, journalKeys)
+	assertCounts(1, 0, 0)
+	restart()
+
+	// An unsuccessful dispatch returns no credit even though the intent exists.
+	fault.Store(loseBeforeDelete)
+	if err := p.sweepRemoteProofs(t.Context()); err == nil {
+		t.Fatal("dispatch lost before effect was reported complete")
+	}
+	assertCursor(0, journalKeys)
+	assertCounts(2, 0, 1)
+	if got := objects.proofDeleteKeys(); len(got) != 0 {
+		t.Fatalf("a lost pre-dispatch response had an effect: %v", got)
+	}
+
+	// Leave key 2 in place, lose the DELETE reply, and cut the subsequent
+	// absence read. No key earns credit until a fresh observation succeeds.
 	missing := reclaimTestJournal(2)
 	objects.mu.Lock()
 	objects.deleteOmit = map[string]bool{missing: true}
 	objects.mu.Unlock()
+	fault.Store(loseAfterDelete)
+	if err := p.sweepRemoteProofs(t.Context()); err == nil || !dispatched.Load() {
+		t.Fatalf("missing absence observation after dispatch: %v", err)
+	}
+	assertCursor(0, journalKeys)
+	assertCounts(2, 1, 1)
+	fault.Store(normal)
+	restart()
+
+	// The resumed page can observe absences but cannot advance past key 2.
+	// Lose the reply to its successful prefix CAS, then reopen again.
+	setCheckpointTestHook(objects, func(w http.ResponseWriter, r *http.Request, raw []byte, persist func()) {
+		persist()
+		if strings.HasSuffix(r.URL.Path, "/cursor") && bytes.Contains(raw, []byte(`"Next":1`)) {
+			journalObjectError(w, 403, "AccessDenied")
+		}
+	})
 	if err := p.sweepRemoteProofs(t.Context()); err == nil {
 		t.Fatal("partial page was reported complete")
 	}
-	mark, next, abandoned := reclaimTestCursor(t, objects)
-	if mark.IsZero() || next != 1 || abandoned {
-		t.Fatalf("expected the verified contiguous prefix of one, got %v %d %v", mark, next, abandoned)
-	}
+	setCheckpointTestHook(objects, nil)
+	assertCursor(1, journalKeys)
+	assertCounts(2, 0, 1)
 	if err := p.blockPublication.publisher.SetCatalogRetentionHold(t.Context(), compactTestPrefix, "late", prompart.CatalogHoldStatic, []string{missing}); err == nil {
 		t.Fatal("closed proof page acquired a new static hold")
 	}
-	require(t, p.Close())
-	objects.advanceRetentionTime(2 * time.Second)
 	objects.mu.Lock()
 	objects.deleteOmit = nil
 	objects.mu.Unlock()
-	cfg.Path = t.TempDir()
-	p = openJournalTestStore(t, cfg)
+	restart()
 	if got := retirementReplies(t, p.Reader()); !slices.Equal(got, before) {
 		t.Fatal("partial proof sweep changed exact owner recovery")
 	}
 	drainCompactReclaim(t, objects, p, reclaimTestGrace)
-	attempts := objects.proofDeleteKeys()
-	if got := len(slices.DeleteFunc(slices.Clone(attempts), func(key string) bool { return key != missing })); got != 2 {
+	var attempts []string
+	for _, key := range objects.proofDeleteKeys() {
+		if strings.HasPrefix(key, prefix) {
+			attempts = append(attempts, key)
+		}
+	}
+	var want []string
+	for i := uint64(1); i <= journalKeys; i++ {
+		want = append(want, reclaimTestJournal(i))
+	}
+	want = append(want, missing, missing)
+	if !slices.Equal(attempts, want) {
 		t.Fatalf("resume did not retry exactly the unresolved journal group: %v", attempts)
 	}
-	for i := uint64(1); i <= 4; i++ {
+	for i := uint64(1); i <= journalKeys; i++ {
 		if _, exists := objects.snapshot()[reclaimTestJournal(i)]; exists {
 			t.Fatalf("journal group %d survived drain", i)
 		}
+	}
+	if got := retirementReplies(t, p.Reader()); !slices.Equal(got, before) {
+		t.Fatal("proof sweep changed exact HTTP statuses or bodies")
 	}
 	require(t, p.Close())
 }

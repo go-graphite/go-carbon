@@ -211,10 +211,19 @@ func (p *S3BlockPublisher) PlanCompactSealRetirement(ctx context.Context, prefix
 	if err := s.checkCompactRetirementSlots(ctx, slotPrefix, 0, covered); err != nil {
 		return plan.refuse(plan.First, plan.Last, slotPrefix, "loose-frontier", err)
 	}
+	var refs []intakeDeleteKey
 	for _, seal := range covered {
 		for _, object := range seal.Objects {
-			current, _, err := s.headCompactRetirementObject(ctx, object.Key, false)
-			if err != nil || current != object {
+			refs = append(refs, intakeDeleteKey{Key: object.Key, ETag: object.ETag, Bytes: object.Bytes})
+		}
+	}
+	observe := retentionKeyObserver{s.client, s.bucket, s.timeout,
+		[]string{slotPrefix, s3PublicationRoot + hex.EncodeToString([]byte(slotPrefix))}}
+	lookup := observe.page(ctx, refs)
+	for _, seal := range covered {
+		for _, object := range seal.Objects {
+			current, err := lookup(object.Key)
+			if err != nil || aws.ToString(current.ETag) != object.ETag || aws.ToInt64(current.Size) != int64(object.Bytes) {
 				return plan.refuse(seal.First, seal.Last, object.Key, "loose-object-changed", err)
 			}
 		}
@@ -324,13 +333,7 @@ func (s *s3ReadSource) captureCompactRetirementSeal(ctx context.Context, slot st
 }
 
 func (s *s3ReadSource) headCompactRetirementObject(ctx context.Context, key string, checksum bool) (CompactRetirementObject, string, error) {
-	call, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	input := &s3.HeadObjectInput{Bucket: &s.bucket, Key: &key}
-	if checksum {
-		input.ChecksumMode = types.ChecksumModeEnabled
-	}
-	out, err := s.client.HeadObject(call, input)
+	out, err := s.headCompactObject(ctx, key, checksum)
 	if err != nil {
 		return CompactRetirementObject{}, "", err
 	}
@@ -339,6 +342,16 @@ func (s *s3ReadSource) headCompactRetirementObject(ctx context.Context, key stri
 		return CompactRetirementObject{}, "", fmt.Errorf("%w: invalid loose object size or ETag for %q", ErrS3Corrupt, key)
 	}
 	return CompactRetirementObject{Key: key, Bytes: uint64(size), ETag: etag}, aws.ToString(out.ChecksumSHA256), nil
+}
+
+func (s *s3ReadSource) headCompactObject(ctx context.Context, key string, checksum bool) (*s3.HeadObjectOutput, error) {
+	call, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	input := &s3.HeadObjectInput{Bucket: &s.bucket, Key: &key}
+	if checksum {
+		input.ChecksumMode = types.ChecksumModeEnabled
+	}
+	return s.client.HeadObject(call, input)
 }
 
 func (s *s3ReadSource) verifyCompactRetirementObject(ctx context.Context, object CompactRetirementObject, checksum string, want blob) error {

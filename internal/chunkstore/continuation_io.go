@@ -53,6 +53,12 @@ type ContinuationIO interface {
 	Visit([]byte, func([]byte, []byte) error) error
 }
 
+// ContinuationBorrowedVisitor walks a prefix in key order. The callback may
+// read its key and value until it returns, and must not call back into the IO.
+type ContinuationBorrowedVisitor interface {
+	VisitBorrowed(prefix []byte, visit func(key, value []byte) error) error
+}
+
 // ContinuationRangeReader visits a half-open suffix range on an immutable view.
 // Callback bytes are borrowed until the callback returns. It lets adapters read
 // adjacent physical groups with one seek instead of a point lookup per group.
@@ -486,7 +492,11 @@ func (io *continuationIO) readStore(key []byte, probe bool) ([]byte, error) {
 		found = iter.SeekPrefixGE(full)
 	}
 	if found && bytes.Equal(iter.Key(), full) {
-		return append([]byte(nil), iter.Value()...), nil
+		value, err := iter.ValueAndErr()
+		if err != nil {
+			return nil, err
+		}
+		return append([]byte(nil), value...), nil
 	}
 	if err := iter.Error(); err != nil {
 		return nil, err
@@ -496,7 +506,7 @@ func (io *continuationIO) readStore(key []byte, probe bool) ([]byte, error) {
 
 // lookup reads key with a fresh LSM lookup.
 func (io *continuationIO) lookup(key []byte) ([]byte, error) {
-	countStoreRead()
+	countContinuationGet()
 	value, closer, err := io.reader.Get(io.key(key))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, ErrNotFound
@@ -656,6 +666,14 @@ func (io *continuationIO) visibleKeysUpTo(start []byte, limit int) ([][]byte, bo
 }
 
 func (io *continuationIO) Visit(prefix []byte, visit func([]byte, []byte) error) error {
+	return io.visit(prefix, visit, false)
+}
+
+func (io *continuationIO) VisitBorrowed(prefix []byte, visit func([]byte, []byte) error) error {
+	return io.visit(prefix, visit, true)
+}
+
+func (io *continuationIO) visit(prefix []byte, visit func([]byte, []byte) error, borrowed bool) error {
 	if err := io.ctx.Err(); err != nil {
 		return err
 	}
@@ -688,15 +706,33 @@ func (io *continuationIO) Visit(prefix []byte, visit func([]byte, []byte) error)
 		return nil
 	}
 	if v := io.state; v != nil && v.keys.StatePrefix(prefix) {
-		return io.visitState(v, prefix, visit)
+		return io.visitState(v, prefix, visit, borrowed)
 	}
-	return io.visitStore(prefix, visit)
+	return io.visitStore(prefix, visit, borrowed)
 }
 
 // visitState walks a cacheable prefix from the view when it holds all of it,
 // else from the store, recording the result.
-func (io *continuationIO) visitState(v *stateView, prefix []byte, visit func([]byte, []byte) error) error {
+func (io *continuationIO) visitState(v *stateView, prefix []byte, visit func([]byte, []byte) error, borrowed bool) error {
 	if st := v.view(); st != nil && st.isComplete(prefix) {
+		if borrowed && st.keys == nil {
+			kenc := st.kenc
+			for i, n := stateSearch(kenc, prefix), stateKeyCount(kenc); i < n; i++ {
+				key, p := stateKeyAt(kenc, i)
+				if !bytes.HasPrefix(key, prefix) {
+					break
+				}
+				if value := stateValueAt(kenc, p); value != nil {
+					if err := io.ctx.Err(); err != nil {
+						return err
+					}
+					if err := visit(key, value); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
 		// Freeze the view before invoking callbacks, as an iterator does.
 		keys, values := st.walk(prefix)
 		for i, key := range keys {
@@ -713,7 +749,7 @@ func (io *continuationIO) visitState(v *stateView, prefix []byte, visit func([]b
 	err := io.visitStore(prefix, func(key, value []byte) error {
 		found[string(key)] = append([]byte(nil), value...)
 		return visit(key, value)
-	})
+	}, borrowed)
 	if err == nil {
 		v.mutable().replacePrefix(prefix, found)
 	}
@@ -721,7 +757,7 @@ func (io *continuationIO) visitState(v *stateView, prefix []byte, visit func([]b
 }
 
 // visitStore walks prefix in the io's reader (see Visit).
-func (io *continuationIO) visitStore(prefix []byte, visit func([]byte, []byte) error) error {
+func (io *continuationIO) visitStore(prefix []byte, visit func([]byte, []byte) error, borrowed bool) error {
 	countStoreRead()
 	start := io.key(prefix)
 	if shared, err := io.sharedIter(prefix); err != nil {
@@ -733,7 +769,11 @@ func (io *continuationIO) visitStore(prefix []byte, visit func([]byte, []byte) e
 			if err := io.ctx.Err(); err != nil {
 				return err
 			}
-			if err := visit(io.suffix(shared.Key()), append([]byte(nil), shared.Value()...)); err != nil {
+			value := shared.Value()
+			if !borrowed {
+				value = append([]byte(nil), value...)
+			}
+			if err := visit(io.suffix(shared.Key()), value); err != nil {
 				return err
 			}
 		}
@@ -748,7 +788,11 @@ func (io *continuationIO) visitStore(prefix []byte, visit func([]byte, []byte) e
 		if err := io.ctx.Err(); err != nil {
 			return err
 		}
-		if err := visit(io.suffix(iter.Key()), append([]byte(nil), iter.Value()...)); err != nil {
+		value := iter.Value()
+		if !borrowed {
+			value = append([]byte(nil), value...)
+		}
+		if err := visit(io.suffix(iter.Key()), value); err != nil {
 			return err
 		}
 	}

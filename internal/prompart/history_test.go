@@ -419,13 +419,13 @@ func TestHistoryGroupedCounterRange(t *testing.T) {
 		defer cancel()
 		err := history.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
 			var seen int
-			err := streamHistoryRows(ctx, blocks, plan, limits, func(row prom.SelectSeries, err error) bool {
+			err := streamHistoryRows(ctx, blocks, plan, limits, false, nil, func(row prom.SelectSeries) error {
 				seen++
-				if row.Labels.Get("id") != "a" || err != nil {
-					t.Fatalf("first merged row = %+v, %v", row, err)
+				if row.Labels.Get("id") != "a" {
+					t.Fatalf("first merged row = %+v", row)
 				}
 				cancel()
-				return true
+				return nil
 			})
 			if seen != 1 {
 				t.Fatalf("visited %d rows, want 1", seen)

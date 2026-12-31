@@ -819,8 +819,7 @@ enabled = true
 # Optional internal queue between receiver and cache
 buffer-size = 0
 # Experimental, default off; unbuffered TCP plaintext (including compression).
-# Warm exact cache-name lookups in bounded batches, then admit points in order.
-# Intended for cold individual names; repeated-name runs may use more CPU.
+# Pass bounded batches to the cache, preserving point admission order.
 # Restart the receiver to change this setting.
 cache-lookup-batch = false
 # Empty compression autodetects plaintext, independent zstd frames or stream.
@@ -1658,8 +1657,14 @@ id-keys = true
 # delay deletion, which also waits for server-timed grace. Configure all
 # readers and replacement owners for managed catalogs before enabling reclaim.
 #
-# compact-catalog-prefix = "owner-a-archives"  # Optional in off or observe mode.
+# compact-catalog-prefix = "owner-a-archives"
+# compact-cascade = false  # Managed compact reclamation only.
+# Enable after every reader and replacement owner can read catalog replacements.
+# Finish pending replacements before disabling cascade.
 # Requires archive-interval, intake-checkpoint-prefix, and S3 block upload.
+# compact-data-storage-class = "GLACIER_IR"  # Optional for new compact sample objects.
+# Mirrors use the same class for new copies. S3 charges for retrieval and
+# at least 90 days of storage per object. Existing objects are left in place.
 # Use a separate catalog prefix. Publication covers verified local archives
 # from owner genesis. Existing unpublished archives are backfilled from
 # their committed seals and verified against the local archive.
@@ -1672,3 +1677,34 @@ id-keys = true
 # Mount this prefix with managed-retention-catalog-prefix on read-only nodes.
 # With local archiving, the writer seal cache requires this prefix. Managed
 # compact enrollment can use the cache and retires covered loose payloads.
+#
+# To run proof and loose-seal reclamation, set mode = "reclaim" and
+# require-managed-compact = true in the remote-retention table above.
+# Use compact-catalog-prefix and leave catalog-prefix and retention-window
+# unset. The primary and mirror must already be enrolled for this owner.
+# Both must be dedicated, never-versioned buckets without Object Lock or
+# lifecycle rules. Startup checks conditional deletes and cross-bucket
+# conditional CopyObject. The owner copies to the mirror using its AWS
+# credentials and verifies the copy before it can retire loose seals.
+#
+# compact-expiry-window = "0s"  # Default. Keeps all compact generations.
+# Set a positive window only after all readers and rollback targets support
+# checkpoint v8. The window applies across all tenants owned by this writer.
+#
+# [v2.prometheus.remote-retention.compact-mirror]
+# bucket = "metrics-replica"
+# region = "us-west-2"
+# catalog-prefix = "owner-a-archives"
+# Use the same S3 service as the primary. With a custom endpoint, set
+# endpoint and path-style as needed. request-timeout bounds each operation.
+#
+# [v2.prometheus.remote-retention.compact-stock]
+# bytes = 17179869184
+# keys = 100000
+# publication-bytes = 1073741824
+# publication-keys = 10000
+# reclamation-bytes = 1073741824
+# reclamation-keys = 10000
+# Size these limits for the owner's live stock, workloads and recovery lag.
+# The two reserves are inside the total. Intake is retryable when it runs
+# out of credit. Queries and recovery still use the verified replacement.

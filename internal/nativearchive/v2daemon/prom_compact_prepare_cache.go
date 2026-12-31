@@ -38,16 +38,17 @@ type promCompactProgress struct {
 }
 
 func (p *PrometheusStore) saveCompactPreparation(ctx context.Context, w *promCompactPreparation) error {
-	var image []byte
+	var image io.Reader
 	if w.applied.Through > w.base.Through {
 		if w.snapshot != nil {
-			image = w.snapshot.raw
+			image = io.NewSectionReader(w.snapshot.image, 0, w.snapshot.image.Size())
 		} else {
-			var err error
-			image, err = w.state.encodeFullCheckpoint(ctx, p.checkpointScope, w.applied.Through, w.manifest, prompart.IntakeCatalogAnchor{})
+			spool, err := w.state.encodeFullCheckpoint(ctx, p.checkpointScope, w.applied.Through, w.manifest, prompart.IntakeCatalogAnchor{})
 			if err != nil {
 				return err
 			}
+			defer spool.close()
+			image = spool.SectionReader
 		}
 	}
 	meta, err := json.Marshal(promCompactProgress{
@@ -63,66 +64,93 @@ func (p *PrometheusStore) saveCompactPreparation(ctx context.Context, w *promCom
 		return err
 	}
 	header := binary.LittleEndian.AppendUint32(nil, uint32(len(meta)))
-	hash := sha256.New()
-	for _, raw := range [][]byte{header, meta, image} {
-		_, _ = hash.Write(raw)
+	readers := []io.Reader{bytes.NewReader(header), bytes.NewReader(meta)}
+	if image != nil {
+		readers = append(readers, image)
 	}
-	return installVerifiedCheckpoint(filepath.Join(p.checkpoints, promCompactPreparationName), header, meta, image, hash.Sum(nil))
+	return writeVerifiedCheckpoint(filepath.Join(p.checkpoints, promCompactPreparationName), func(dst io.Writer) error {
+		hash := sha256.New()
+		if _, err := io.Copy(promCheckpointContextWriter{ctx, io.MultiWriter(dst, hash)}, io.MultiReader(readers...)); err != nil {
+			return err
+		}
+		_, err := dst.Write(hash.Sum(nil))
+		return err
+	})
 }
 
-func (p *PrometheusStore) loadCompactPreparation(base prompart.IntakeCheckpointBase) *promCompactPreparation {
+func (p *PrometheusStore) loadCompactPreparation(ctx context.Context, base prompart.IntakeCheckpointBase) *promCompactPreparation {
 	if p.writerCache != nil {
-		if w, err := p.readCompactPreparation(base); err == nil {
+		if w, err := p.readCompactPreparation(ctx, base); err == nil {
 			return w
-		} else if !errors.Is(err, os.ErrNotExist) {
+		} else if !errors.Is(err, os.ErrNotExist) && ctx.Err() == nil {
 			p.removeCompactPreparation()
 		}
 	}
 	return newCompactPreparation(base)
 }
 
-func (p *PrometheusStore) readCompactPreparation(base prompart.IntakeCheckpointBase) (*promCompactPreparation, error) {
+func (p *PrometheusStore) readCompactPreparation(ctx context.Context, base prompart.IntakeCheckpointBase) (*promCompactPreparation, error) {
 	file, err := os.Open(filepath.Join(p.checkpoints, promCompactPreparationName))
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	keepFile := false
+	defer func() {
+		if !keepFile {
+			file.Close()
+		}
+	}()
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
-	const header = 4
-	if info.Size() <= header+sha256.Size || info.Size() > header+promCompactProgressLimit+promFullCheckpointLimit+sha256.Size {
+	var header [4]byte
+	bodySize := info.Size() - sha256.Size
+	if bodySize <= int64(len(header)) || bodySize > int64(len(header))+promCompactProgressLimit+prompart.MaxIntakeCheckpointBaseBytes {
 		return nil, errPromCheckpoint
 	}
-	raw := make([]byte, info.Size())
-	if _, err := io.ReadFull(file, raw); err != nil {
+	if _, err := file.ReadAt(header[:], 0); err != nil {
 		return nil, err
 	}
-	body := raw[:len(raw)-sha256.Size]
-	sum := sha256.Sum256(body)
-	size := int(binary.LittleEndian.Uint32(body))
-	if !bytes.Equal(sum[:], raw[len(body):]) || size <= 0 || size > min(promCompactProgressLimit, len(body)-header) {
+	size := int64(binary.LittleEndian.Uint32(header[:]))
+	if size == 0 || size > min(promCompactProgressLimit, bodySize-int64(len(header))) {
 		return nil, errPromCheckpoint
 	}
+	hash := sha256.New()
+	if _, err := io.Copy(promCheckpointContextWriter{ctx, hash}, io.NewSectionReader(file, 0, bodySize)); err != nil {
+		return nil, err
+	}
+	var trailer [sha256.Size]byte
+	if _, err := file.ReadAt(trailer[:], bodySize); err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(hash.Sum(nil), trailer[:]) {
+		return nil, errPromCheckpoint
+	}
+	meta := make([]byte, size)
+	if _, err := file.ReadAt(meta, int64(len(header))); err != nil {
+		return nil, err
+	}
 	var saved promCompactProgress
-	if err := json.Unmarshal(body[header:header+size], &saved); err != nil ||
+	if err := json.Unmarshal(meta, &saved); err != nil ||
 		saved.Scope != p.checkpointScope || saved.Owner != p.id || saved.Base != base || saved.Managed != p.archive.compact.managed ||
 		saved.Applied.Through < base.Through || saved.Cursor.Through < saved.Applied.Through {
 		return nil, errPromCheckpoint
 	}
 	w := newCompactPreparation(base)
-	image := body[header+size:]
+	offset := int64(len(header)) + size
+	imageSize := bodySize - offset
 	if saved.Applied != w.applied {
-		full, err := parsePromFullCheckpoint(image, p.checkpointScope, p.id)
+		image := &promCheckpointImage{SectionReader: io.NewSectionReader(file, offset, imageSize), file: file}
+		full, err := parsePromFullCheckpoint(ctx, image, p.checkpointScope, p.id)
 		if err != nil || full.Compact || full.Through != saved.Applied.Through || full.Link != saved.Applied.Digest || full.manifest != saved.Manifest ||
 			saved.Applied.Through == base.Through {
 			return nil, errPromCheckpoint
 		}
 		w.applied, w.manifest, w.snapshot = saved.Applied, saved.Manifest, &full
-		w.boundary = promCheckpointBoundary{saved.Boundary[0], saved.Boundary[1], saved.Boundary[2]}
+		w.boundary = promCheckpointBoundary{first: saved.Boundary[0], size: saved.Boundary[1], bytes: saved.Boundary[2]}
 		w.groups, w.proofs = saved.Groups, saved.Proofs
-	} else if len(image) != 0 {
+	} else if imageSize != 0 {
 		return nil, errPromCheckpoint
 	}
 	// Reconstruct the path to the saved backward cursor from local
@@ -140,6 +168,7 @@ func (p *PrometheusStore) readCompactPreparation(base prompart.IntakeCheckpointB
 	if saved.Known != nil {
 		w.known = saved.Known
 	}
+	keepFile = w.snapshot != nil
 	return w, nil
 }
 

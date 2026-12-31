@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/go-graphite/go-carbon/internal/prom"
@@ -45,6 +46,10 @@ type PrometheusConfig struct {
 	RemoteRetentionWindow time.Duration
 	CompactCatalogPrefix  string
 	RequireManagedCompact bool
+	CompactCascade        bool
+	CompactMirror         *prompart.S3ReadConfig
+	CompactStock          *prompart.IntakeStockBudget
+	CompactExpiryWindow   time.Duration
 	Cutover               map[string]int64 // Lower inclusive write bound for mounted tenants.
 	Limits                *prom.WriteLimitPolicy
 	ActivityTimeout       time.Duration
@@ -55,6 +60,7 @@ type PrometheusConfig struct {
 	blockPublishInterval  time.Duration
 	compactRetryDelay     time.Duration
 
+	CompactDataStorageClass           types.StorageClass
 	WriterSealCacheBytes              int64
 	IntakeCheckpointPrefix            string
 	IntakeCheckpointIncrementalWrites bool
@@ -171,6 +177,7 @@ type PrometheusStore struct {
 	reclaim                     *prompart.IntakeReclaimer
 	catalogExpiry               *prompart.IntakeReclaimer
 	remoteRetentionWindow       time.Duration
+	copyCompact                 bool
 }
 
 // OpenPrometheusStore replays the journal under the exclusive native root
@@ -246,8 +253,10 @@ func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if cfg.BlockS3 != nil {
 		catalogPrefix = cfg.BlockS3.CatalogPrefix
 	}
-	if err := prompart.ValidateCatalogExpiry(cfg.RemoteRetention, catalogPrefix, cfg.RemoteRetentionWindow); err != nil {
-		return nil, err
+	if !cfg.managedCompactReclaim() {
+		if err := prompart.ValidateCatalogExpiry(cfg.RemoteRetention, catalogPrefix, cfg.RemoteRetentionWindow); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.reclaim != nil && cfg.IntakeCheckpointPrefix == "" {
 		return nil, errors.New("S3 proof reclamation requires an intake checkpoint")
@@ -285,6 +294,9 @@ func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	}
 	defer func() {
 		if err != nil {
+			if p.fullCheckpoint != nil {
+				p.fullCheckpoint.image.close()
+			}
 			if p.journalLease != nil {
 				err = errors.Join(err, p.journalLease.Close())
 			}
@@ -362,7 +374,13 @@ func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if cfg.BlockS3 != nil {
 		blockPrefix = cfg.BlockS3.Read.BlockUploadsPrefix
 	}
-	if err := p.openJournalArchive(ctx, cfg.JournalS3, blockPrefix); err != nil {
+	journal := cfg.JournalS3
+	if cfg.managedCompactReclaim() {
+		existing := *journal
+		existing.RequireExisting = true
+		journal = &existing
+	}
+	if err := p.openJournalArchive(ctx, journal, blockPrefix); err != nil {
 		return nil, err
 	}
 	if err := p.openBlockPublication(cfg); err != nil {
@@ -391,7 +409,12 @@ func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			}
 		}
 	}
-	if cfg.reclaim != nil && cfg.CompactCatalogPrefix != "" {
+	switch {
+	case cfg.managedCompactReclaim():
+		if err := p.openManagedCompactRetention(ctx, cfg); err != nil {
+			return nil, err
+		}
+	case cfg.reclaim != nil && cfg.CompactCatalogPrefix != "":
 		p.reclaim, err = p.journalLease.EnableCompactIntakeReclaim(ctx, p.blockPublication.publisher,
 			cfg.CompactCatalogPrefix, p.checkpointPrefix, p.checkpointScope, cfg.reclaim.budget, cfg.reclaim.destination)
 		if err != nil {
@@ -404,7 +427,7 @@ func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 				return nil, err
 			}
 		}
-	} else if cfg.reclaim != nil {
+	case cfg.reclaim != nil:
 		outbox := p.blockPublication
 		guard := cfg.reclaim.guard
 		if outbox.catalog != nil {
@@ -427,10 +450,13 @@ func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 	}
-	if err := p.openCompactCatalog(ctx, cfg.CompactCatalogPrefix, cfg.RequireManagedCompact || cfg.reclaim != nil && cfg.CompactCatalogPrefix != ""); err != nil {
+	if cfg.CompactCascade {
+		p.reclaim.UseFinalCompactMirror()
+	}
+	if err := p.openCompactCatalog(ctx, cfg.CompactCatalogPrefix, cfg.RequireManagedCompact || cfg.reclaim != nil && cfg.CompactCatalogPrefix != "", cfg.CompactCascade); err != nil {
 		return nil, err
 	}
-	requireExisting := cfg.JournalS3 != nil && cfg.JournalS3.RequireExisting
+	requireExisting := journal != nil && journal.RequireExisting
 	recoveryErr := p.restoreOwner(ctx, bootstrap, requireExisting)
 	p.recoveryCheckpointCodec.Close()
 	p.recoveryCheckpointCodec = prompart.IntakeCheckpointCodec{}
@@ -439,9 +465,10 @@ func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		return nil, err
 	}
 	if p.fullCheckpoint != nil {
-		if err := installVerifiedCheckpoint(filepath.Join(p.checkpoints, promFullCheckpointName), p.fullCheckpoint.raw); err != nil {
+		if err := installVerifiedCheckpoint(filepath.Join(p.checkpoints, promFullCheckpointName), p.fullCheckpoint.image.SectionReader); err != nil {
 			return nil, err
 		}
+		p.fullCheckpoint.image.close()
 		p.fullCheckpoint = nil
 		p.retainedSealStarts = nil
 	}
@@ -696,6 +723,7 @@ func (p *PrometheusStore) run() {
 	writeSource, stop := p.writes, p.stop
 	var groups <-chan []promWrite
 	var pendingWrite chan promWrite
+	var retentionDue time.Time
 	if p.pipelineJournal {
 		collected := make(chan []promWrite)
 		go p.collectPromWriteGroups(collected)
@@ -732,15 +760,23 @@ owner:
 				zapwriter.Logger("prometheus").Warn("reload tenant write limits", zap.Error(err))
 			}
 		case now := <-retentionTicks:
-			p.startRetention(now)
+			if p.archive.pending != nil {
+				retentionDue = now
+			} else {
+				p.startRetention(now)
+			}
 		case result := <-p.retention.pending:
 			p.finishRetention(result)
+			p.continueArchive()
 		case result := <-p.archive.pending:
 			p.finishArchive(result)
-		case now := <-archiveTicks:
-			if p.retention.pending == nil {
-				p.startArchive(now)
+			if !retentionDue.IsZero() {
+				p.startRetention(retentionDue)
+				retentionDue = time.Time{}
 			}
+			p.continueArchive()
+		case now := <-archiveTicks:
+			p.startArchive(now)
 		case result := <-p.sealing:
 			p.finishSeal(result)
 		case <-t.C:
@@ -981,7 +1017,7 @@ func (p *PrometheusStore) finishPromJournal(group *promJournalCommit, rejected [
 				preparing <- preparedHead{view, count, err}
 			}()
 		}
-		err := p.writePromJournal(first, group.payloads)
+		pin, err := p.writePromJournal(first, group.payloads)
 		var head preparedHead
 		if preparing != nil {
 			// Join even after a failed PUT. Reconciliation owns the same
@@ -998,7 +1034,7 @@ func (p *PrometheusStore) finishPromJournal(group *promJournalCommit, rejected [
 			return err
 		}
 		p.sequence += uint64(len(group.payloads))
-		p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: group.hasAux})
+		p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: group.hasAux, pin: pin})
 		p.delta.auxiliary = append(p.delta.auxiliary, group.auxiliary...)
 		p.bytes += len(group.auxiliary)
 		if preparing == nil {
@@ -1146,6 +1182,9 @@ func (p *PrometheusStore) Close() error {
 		close(p.stop)
 		<-p.done
 		p.err = errors.Join(p.err, p.closeBlockPublication())
+		if catalog := p.archive.compact; catalog != nil {
+			catalog.preparation.close()
+		}
 		p.encoder.zstd.Close()
 		if p.journalLease != nil {
 			p.err = errors.Join(p.err, p.journalLease.Close())

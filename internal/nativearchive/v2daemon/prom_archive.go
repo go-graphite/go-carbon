@@ -38,6 +38,20 @@ type promArchiveResult struct {
 	err       error
 }
 
+const (
+	promArchiveBatchInputs = 8
+	promArchiveTickInputs  = 1792
+	promArchiveTickBytes   = 32 << 30
+	promArchiveTickTime    = 8 * time.Minute
+)
+
+type promArchiveWindow struct {
+	deadline  time.Time
+	cutoff    int64
+	remaining int
+	bytes     uint64
+}
+
 type promArchive struct {
 	dir      string
 	policy   *PrometheusArchivePolicy
@@ -48,11 +62,18 @@ type promArchive struct {
 	cancel   context.CancelFunc
 	disabled bool
 	format   bool
+	window   promArchiveWindow
 
-	compactBaseThrough     uint64              // The pinned owner boundary omits earlier loose seals.
-	compactRestoredThrough uint64              // The latest downloaded compact archive boundary.
-	compactRetained        map[uint64]struct{} // The authoritative compact-only view after an omission.
-	compactTail            map[uint64]struct{} // Authoritative loose tail in that same recovery.
+	compactBaseThrough     uint64                              // The pinned owner boundary omits earlier loose seals.
+	compactRestoredThrough uint64                              // The latest downloaded compact archive boundary.
+	compactFiles           []promRecoveryFile                  // Exact catalog inventory selected at recovery.
+	replacementPaths       map[prompart.FloatGeneration]string // Keyed local generations recovered from the catalog.
+	compactRetained        map[uint64]struct{}                 // Local paths to preserve after an omission.
+	compactTail            map[uint64]struct{}                 // Authoritative loose tail in that same recovery.
+}
+
+func (a *promArchive) identityPath(id prompart.CompactArchiveIdentity) string {
+	return filepath.Join(filepath.Dir(a.dir), "archive-identities", fmt.Sprintf("%020d-%020d-%x", id.First, id.Last, id.Manifest))
 }
 
 func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecoveryPool, generations []promRecoveryFile) error {
@@ -67,16 +88,21 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecover
 	if catalog := p.archive.compact; catalog != nil {
 		through = catalog.through.Load()
 	}
-	if p.archive.compactRetained != nil {
-		kept := files[:0]
+	if p.archive.compactRestoredThrough != 0 {
+		visible := p.archive.compactFiles
 		for _, file := range files {
-			if _, keep := p.archive.compactRetained[file.sequence]; keep {
-				kept = append(kept, file)
-			} else if err := prompart.QuarantineCompactCache(file.path); err != nil {
-				return err
+			if p.archive.compactRetained != nil {
+				if _, keep := p.archive.compactRetained[file.sequence]; !keep {
+					if err := prompart.QuarantineCompactCache(file.path); err != nil {
+						return err
+					}
+				}
+			} else if file.sequence > p.archive.compactRestoredThrough {
+				visible = append(visible, file)
 			}
 		}
-		files = kept
+		files = visible
+		p.archive.compactFiles = nil
 	}
 	if p.archive.compactRetained == nil && through != 0 && !slices.ContainsFunc(files, func(file promRecoveryFile) bool {
 		return file.sequence == through
@@ -86,7 +112,7 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecover
 	p.archive.format = true
 	var next int
 	for i, file := range files {
-		if p.retainedSealStarts != nil || p.archive.compactRetained != nil {
+		if file.first == 0 && (p.retainedSealStarts != nil || p.archive.compactRetained != nil) {
 			first, err := prompart.LocalFloatGenerationFirst(file.path, p.id, file.sequence, true)
 			if err != nil {
 				return err
@@ -190,31 +216,52 @@ func (p *PrometheusStore) retireArchiveInput(input promArchiveInput) {
 	}
 }
 
-// Select adjacent input generations so replacement preserves their priority
-// relative to the live head and every seal outside the transaction.
 func (p *PrometheusStore) startArchive(now time.Time) {
 	a := &p.archive
-	if a.disabled || a.pending != nil || len(a.recent) < 2 {
+	if a.disabled || a.pending != nil {
 		return
 	}
-	const maxInputs = 8
-	n := 0
 	if a.policy.now != nil {
 		now = a.policy.now()
 	}
-	cutoff := now.Add(-a.policy.MinAge).UnixMilli()
-	for n < min(len(a.recent), maxInputs) && a.recent[n].view.ArchiveEligible(cutoff) {
+	a.window = promArchiveWindow{
+		deadline:  time.Now().Add(min(promArchiveTickTime, max(time.Second, a.policy.Interval))),
+		cutoff:    now.Add(-a.policy.MinAge).UnixMilli(),
+		remaining: promArchiveTickInputs,
+		bytes:     promArchiveTickBytes,
+	}
+	p.continueArchive()
+}
+
+// Select adjacent input generations so replacement preserves their priority
+// relative to the live head and every seal outside the transaction. Only the
+// owner starts another build after installing the preceding result.
+func (p *PrometheusStore) continueArchive() {
+	a := &p.archive
+	w := &a.window
+	if a.disabled || a.pending != nil || p.retention.pending != nil || w.remaining < 2 || w.bytes == 0 || !time.Now().Before(w.deadline) {
+		return
+	}
+	var n int
+	var size uint64
+	for n < min(len(a.recent), promArchiveBatchInputs) && a.recent[n].view.ArchiveEligible(w.cutoff) {
 		if publication := p.blockPublication; publication != nil {
 			last := a.recent[n].file.sequence
 			if last > publication.through.Load() || p.checkpointPrefix != "" && last > publication.checkpoint.Load() {
 				break
 			}
 		}
+		size += a.recent[n].view.ArchiveInputBytes()
 		n++
 	}
-	if n < 2 {
+	// Retain the existing transaction boundaries, including one large
+	// transaction at the head of the queue. Charge it the whole byte budget.
+	if n < 2 || n > w.remaining || w.remaining != promArchiveTickInputs && size > w.bytes {
+		w.remaining = 0
 		return
 	}
+	w.remaining -= n
+	w.bytes -= min(w.bytes, size)
 	inputs := a.recent[:n:n]
 	var views []prompart.FloatSeal
 	if p.writerCache == nil {
@@ -225,7 +272,7 @@ func (p *PrometheusStore) startArchive(now time.Time) {
 	}
 	first, last := inputs[0].first, inputs[n-1].file.sequence
 	dir := filepath.Join(a.dir, promSequence("archive", last))
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithDeadline(context.Background(), w.deadline)
 	a.cancel = cancel
 	a.pending = make(chan promArchiveResult, 1)
 	go func(done chan<- promArchiveResult) {
@@ -317,10 +364,11 @@ func (p *PrometheusStore) finishArchive(result promArchiveResult) {
 	a.pending, a.cancel = nil, nil
 	logger := zapwriter.Logger("prometheus")
 	if result.err != nil {
+		a.window.remaining = 0
 		// If rename won but directory sync failed, leave the original
 		// inventory live and let startup reconcile the uncertain commit.
 		a.disabled = result.committed
-		if !errors.Is(result.err, context.Canceled) {
+		if !errors.Is(result.err, context.Canceled) && !errors.Is(result.err, context.DeadlineExceeded) {
 			logger.Warn("publish Prometheus archive", zap.Error(result.err), zap.Bool("committed", result.committed))
 		}
 		return

@@ -162,11 +162,11 @@ func (w *indexSnapshotWriter) addDirs() (err error) {
 // encodeSnapshotPath uses a separator smaller than every legal filename byte.
 // This preserves filepath.Walk's directory-first lexical order without retaining
 // and sorting the entire file list. FST builders require strictly ordered keys.
-func encodeSnapshotPath(dst []byte, path string) ([]byte, error) {
-	if strings.IndexByte(path, 0) >= 0 {
+func encodeSnapshotPath[P string | []byte](dst []byte, path P) ([]byte, error) {
+	dst = append(dst[:0], path...)
+	if bytes.IndexByte(dst, 0) >= 0 {
 		return nil, fmt.Errorf("snapshot path contains NUL")
 	}
-	dst = append(dst[:0], path...)
 	for i, b := range dst {
 		if b == '/' {
 			dst[i] = 0
@@ -175,7 +175,13 @@ func encodeSnapshotPath(dst []byte, path string) ([]byte, error) {
 	return dst, nil
 }
 
-func (w *indexSnapshotWriter) append(entry *FLCEntry) (err error) {
+func (w *indexSnapshotWriter) append(entry *FLCEntry) error {
+	return w.appendWithKey(entry, nil)
+}
+
+// appendWithKey reuses a key prepared by the sorted catalog merge. If key is
+// nil, encode the filesystem path from entry.
+func (w *indexSnapshotWriter) appendWithKey(entry *FLCEntry, key []byte) (err error) {
 	if w.closed {
 		return os.ErrClosed
 	}
@@ -187,23 +193,26 @@ func (w *indexSnapshotWriter) append(entry *FLCEntry) (err error) {
 			w.failed = err
 		}
 	}()
-	w.key, err = encodeSnapshotPath(w.key, entry.Path)
-	if err != nil {
-		return err
+	if key == nil {
+		w.key, err = encodeSnapshotPath(w.key, entry.Path)
+		if err != nil {
+			return err
+		}
+		key = w.key
 	}
-	if len(w.key) == 0 || entry.Path[0] != '/' || !strings.HasSuffix(entry.Path, ".wsp") || strings.HasSuffix(entry.Path, "/.wsp") {
+	if len(key) == 0 || key[0] != 0 || !bytes.HasSuffix(key, []byte(".wsp")) || bytes.HasSuffix(key, []byte("\x00.wsp")) {
 		return fmt.Errorf("snapshot requires a complete metric path")
 	}
-	if w.manifest.Records != 0 && bytes.Compare(w.previous, w.key) >= 0 {
+	if w.manifest.Records != 0 && bytes.Compare(w.previous, key) >= 0 {
 		return fmt.Errorf("snapshot scan paths are not strictly ordered")
 	}
-	if err := w.builder.Insert(w.key, w.manifest.Records); err != nil {
+	if err := w.builder.Insert(key, w.manifest.Records); err != nil {
 		return err
 	}
 	if err := w.metadata.append([4]int64{entry.LogicalSize, entry.PhysicalSize, entry.DataPoints, entry.FirstSeenAt}); err != nil {
 		return err
 	}
-	w.previous = append(w.previous[:0], w.key...)
+	w.previous = append(w.previous[:0], key...)
 	w.manifest.Records++
 	return nil
 }

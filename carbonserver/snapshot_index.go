@@ -60,6 +60,13 @@ func (ti *trieIndex) metricPath(metric string, dirs []*trieNode) ([]*trieNode, b
 	if dirs == nil {
 		return nil, true
 	}
+	prefix, next := ti.snapshotDirectoryPrefix(metric, dirs)
+	return ti.snapshotOverlayDirs(metric, next, prefix), true
+}
+
+// snapshotDirectoryPrefix returns the consecutive directories proved by the
+// snapshot and the byte offset of the first separator that needs the overlay.
+func (ti *trieIndex) snapshotDirectoryPrefix(metric string, dirs []*trieNode) ([]*trieNode, int) {
 	defer runtime.KeepAlive(ti.snapshot)
 	dirs = append(dirs, ti.root)
 	// Walk shared prefixes with the scanner cursor. Vellum's Accept allocates
@@ -84,14 +91,25 @@ func (ti *trieIndex) metricPath(metric string, dirs []*trieNode) ([]*trieNode, b
 			exists = root.ok
 		}
 		if !exists {
-			exists = ti.mutableDirectory(name) != nil
+			return dirs, end
 		}
-		if !exists {
+		dirs = append(dirs, ti.snapshot.directoryNode(name))
+	}
+	return dirs, len(metric)
+}
+
+func (ti *trieIndex) snapshotOverlayDirs(metric string, start int, dirs []*trieNode) []*trieNode {
+	for end := start; end < len(metric); end++ {
+		if metric[end] != '.' {
+			continue
+		}
+		name := metric[:end]
+		if ti.mutableDirectory(name) == nil {
 			break
 		}
 		dirs = append(dirs, ti.snapshot.directoryNode(name))
 	}
-	return dirs, true
+	return dirs
 }
 
 type snapshotResult struct {

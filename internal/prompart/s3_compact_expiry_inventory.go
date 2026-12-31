@@ -11,7 +11,7 @@ import (
 )
 
 // A negative inventory can only defer work. Any uncertainty leaves
-// discovery and deletion to the fenced sweep, with fresh body verification.
+// discovery and deletion to the fenced sweep, with fresh closure verification.
 func (r *IntakeReclaimer) compactExpiryInventoryEmpty(ctx context.Context, f IntakeCheckpointFrontier, state catalogStateReceipt) bool {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -37,9 +37,12 @@ func (r *IntakeReclaimer) compactExpiryInventoryEmpty(ctx context.Context, f Int
 		s.verifyCatalogAnchor(ctx, m.prefix, current, f.Owner, f.Base.Catalog) != nil {
 		return false
 	}
-	destination, mirror, err := m.readDestinationCatalog(ctx, seals, f.Owner)
+	destination, mirror, _, err := m.readDestinationCatalog(ctx, seals, f.Owner)
 	if err != nil || mirror.mutable(seals) != nil ||
 		mirror.state.Floor.Root != destination.pointer.Root || !proof.Mirror.matches(destination, mirror) {
+		return false
+	}
+	for range r.compactChildCandidates(current, destination) {
 		return false
 	}
 	pin := hex.EncodeToString(f.Base.Catalog.Root[:])

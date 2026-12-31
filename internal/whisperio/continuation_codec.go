@@ -59,6 +59,10 @@ type ContinuationCodec struct {
 	// keepTailReads retains the previous read-per-propagation path as an
 	// oracle for tests and benchmarks.
 	keepTailReads bool
+	// keepClassicGroupGets uses the previous fresh lookups for classic updates.
+	keepClassicGroupGets bool
+	// keepUpdateAllocations runs updates with the previous allocation paths.
+	keepUpdateAllocations bool
 	// keepClassicSnapshotReads retains the Whisper byte reader as a test oracle.
 	keepClassicSnapshotReads bool
 }
@@ -657,18 +661,30 @@ func (c *ContinuationCodec) updateAttempt(ctx context.Context, kv store.Continua
 		return err
 	}
 	base := kv
+	var scratch *continuationUpdateScratch
+	if !c.keepUpdateAllocations {
+		scratch = continuationUpdateScratchPool.Get().(*continuationUpdateScratch)
+		defer scratch.release()
+	}
 	var buffer *continuationPointBuffer
 	// Even a batch shorter than one rollup interval can repeatedly update the
 	// same 128-point group. Flushing each intermediate value multiplies encode
 	// and commit work precisely when writeout batches are small.
 	coalesce := coalescePointWrites && len(m.Retentions) > 1 && len(input) > 1
 	if coalesce || !c.keepTailReads {
-		buffer = &continuationPointBuffer{ContinuationIO: kv, cacheReads: !c.keepTailReads, writeThrough: !coalesce}
+		buffer = new(continuationPointBuffer)
+		if scratch != nil {
+			buffer = &scratch.buffer
+		}
+		buffer.ContinuationIO = kv
+		buffer.scratch = scratch
+		buffer.cacheReads, buffer.writeThrough = !c.keepTailReads, !coalesce
 		kv = buffer
 	}
 	timer := stagetime.FromContext(ctx)
 	timer.Enter(stagetime.Load)
 	fs := newContinuationFiles(kv, false).withClock(clock)
+	fs.updateScratch = scratch
 	fs.reuseBlockKeys = c.ReuseBlockKeys
 	fs.guardClassicWrites = true
 	fs.protectFutureSlots = retention >= 0
@@ -694,6 +710,7 @@ func (c *ContinuationCodec) updateAttempt(ctx context.Context, kv store.Continua
 	}
 	defer w.Close()
 	if !w.IsCompressed() {
+		fs.reuseClassicGroupReads = !c.keepClassicGroupGets
 		*attempt = newContinuationOverlay(base)
 		if buffer != nil {
 			buffer.editDirty = true
@@ -703,7 +720,7 @@ func (c *ContinuationCodec) updateAttempt(ctx context.Context, kv store.Continua
 		}
 	}
 	timer.Enter(stagetime.Decode)
-	points := make([]*whisper.TimeSeriesPoint, 0, len(input))
+	points, values := scratch.inputBuffers(len(input))
 	for _, point := range input {
 		// Whisper timestamps are 32-bit. Drop a point outside that range (often
 		// milliseconds sent as seconds) instead of failing the update: the
@@ -715,7 +732,13 @@ func (c *ContinuationCodec) updateAttempt(ctx context.Context, kv store.Continua
 			}
 			continue
 		}
-		points = append(points, &whisper.TimeSeriesPoint{Time: int(point.Timestamp), Value: point.Value})
+		if values == nil {
+			points = append(points, &whisper.TimeSeriesPoint{Time: int(point.Timestamp), Value: point.Value})
+		} else {
+			i := len(points)
+			values[i] = whisper.TimeSeriesPoint{Time: int(point.Timestamp), Value: point.Value}
+			points = append(points, &values[i])
+		}
 	}
 	// An empty update may still request sidecar maintenance.
 	if len(points) == 0 && maintenance == nil {
