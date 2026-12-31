@@ -266,7 +266,7 @@ func (s *s3ReadSource) openCatalogGenerationVerified(ctx context.Context, prefix
 ) ([]sealedBlock, error) {
 	pin, _ := catalogDigest(g.Manifest)
 	shard := catalogShard(prefix, owner, g)
-	blocks, err := s.openFloatPublicationWithVerification(ctx, shard, pin, owner, g.First, g.Last, g.stream(), false, checksumReceipts)
+	blocks, err := s.openFloatPublicationWithVerification(ctx, shard, pin, owner, g.First, g.Last, g.stream(), false, checksumReceipts, nil)
 	if err != nil {
 		return nil, err
 	}

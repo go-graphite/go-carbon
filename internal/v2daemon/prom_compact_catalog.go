@@ -47,6 +47,8 @@ type promCompactCatalog struct {
 	wake    chan struct{}
 	target  atomic.Uint64
 	through atomic.Uint64
+	// Seeded during owner recovery, then updated under checkpointMu.
+	recovery prompart.CompactRecoveryVerification
 }
 
 func (p *PrometheusStore) openCompactCatalog(ctx context.Context, prefix string, managedRequired bool) error {
@@ -318,10 +320,15 @@ func (p *PrometheusStore) publishCompactCheckpoint(ctx context.Context) error {
 		if base.Through > frontier.Base.Through {
 			proposed.Increment = prompart.IntakeCheckpointIncrement{}
 		}
-		if err := p.verifyCompactRecovery(ctx, proposed, full); err != nil {
+		verified := catalog.recovery
+		if err := p.verifyCompactRecovery(ctx, proposed, full, &verified); err != nil {
 			return err
 		}
-		return p.reclaim.CommitCompactCheckpoint(ctx, frontier, base)
+		if err := p.reclaim.CommitCompactCheckpoint(ctx, frontier, base); err != nil {
+			return err
+		}
+		catalog.recovery = verified
+		return nil
 	}
 	if err := outbox.publisher.CommitCatalogCheckpointBase(ctx, catalog.prefix, p.journalLease, frontier, base); err != nil {
 		return err

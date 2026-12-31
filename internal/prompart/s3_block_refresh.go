@@ -225,13 +225,13 @@ func (s *s3ReadSource) openFloatPublication(ctx context.Context, key string, pin
 func (s *s3ReadSource) openFloatPublicationMode(ctx context.Context, key string, pin v2part.Digest,
 	owner string, first, last uint64, stream string, recovery bool,
 ) ([]sealedBlock, error) {
-	return s.openFloatPublicationWithVerification(ctx, key, pin, owner, first, last, stream, recovery, false)
+	return s.openFloatPublicationWithVerification(ctx, key, pin, owner, first, last, stream, recovery, false, nil)
 }
 
 // checksumReceipts is for verifying an already published archive closure.
 // It does not construct an index or data reader when both receipts match.
 func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context, key string, pin v2part.Digest,
-	owner string, first, last uint64, stream string, recovery, checksumReceipts bool,
+	owner string, first, last uint64, stream string, recovery, checksumReceipts bool, archiveObjects *[]compactRecoveryObject,
 ) (_ []sealedBlock, err error) {
 	var incarnation v2part.PartID
 	_, _ = hex.Decode(incarnation[:], []byte(owner))
@@ -251,6 +251,15 @@ func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context,
 	if archive && (len(m.ArchiveBlocks) != len(m.Parts) || len(m.Late) != 0 || m.VerifiedArchive != nil) {
 		return nil, fmt.Errorf("%w: invalid archive metadata for %q", ErrS3Corrupt, key)
 	}
+	// Compact archive manifests cannot reference loose-seal sidecars, and
+	// the descriptors below reject frame tables. Record the exact closure
+	// while reading its bodies; each worker writes its own part's entries.
+	const objectsPerArchivePart = 3
+	var objects []compactRecoveryObject
+	if archiveObjects != nil && recovery && archive && !checksumReceipts {
+		objects = make([]compactRecoveryObject, 1+len(m.Parts)*objectsPerArchivePart)
+		objects[0] = compactRecoveryObject{s3ObjectKey(key, "manifest", pin), int64(len(raw)), pin}
+	}
 	blocks := make([]sealedBlock, len(m.Parts))
 	err = openLocalParts(ctx, len(blocks), func(ctx context.Context, i int) error {
 		var digest v2part.Digest
@@ -266,6 +275,14 @@ func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context,
 		if d.Source != m.Source || d.Version != compactSourceVersion || d.Group != intakeGroup ||
 			d.Series == 0 || d.Series != d.SourceRows || d.FrameTable != nil {
 			return fmt.Errorf("%w: descriptor does not match seal %q", ErrS3Corrupt, key)
+		}
+		if objects != nil {
+			o := objects[1+i*objectsPerArchivePart:]
+			o[0] = compactRecoveryObject{s3ObjectKey(key, "descriptor", digest), int64(len(raw)), digest}
+			for j, kind := range [...]string{"data", "index"} {
+				ref := d.Files[j]
+				o[j+1] = compactRecoveryObject{s3ObjectKey(key, kind, ref.SHA256), int64(ref.Bytes), ref.SHA256}
+			}
 		}
 		var confirmed bool
 		if checksumReceipts && archive {
@@ -316,6 +333,9 @@ func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context,
 			err = errors.Join(err, block.close())
 		}
 		return nil, err
+	}
+	if archiveObjects != nil {
+		*archiveObjects = objects
 	}
 	return blocks, nil
 }
