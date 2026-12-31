@@ -135,6 +135,9 @@ func (p *PrometheusStore) restoreJournalFrom(ctx context.Context, requireExistin
 	if p.checkpointPrefix != "" {
 		frontier = p.journalLease.CheckpointFrontier().Journal
 	}
+	// A checkpointed claim already verified that the owner exists. Its
+	// journal can be empty until the first group is acknowledged.
+	requireFirstGroup := requireExisting && p.checkpointPrefix == ""
 	if through != 0 && p.checkpointPrefix == "" {
 		// Make sure a retired root still points at its original stream.
 		if _, err := p.journalLease.Read(ctx, promSequence("request", 1)); err != nil {
@@ -145,7 +148,7 @@ func (p *PrometheusStore) restoreJournalFrom(ctx context.Context, requireExistin
 		name := promSequence("request", first)
 		frame, err := p.journalLease.Read(ctx, name)
 		if errors.Is(err, fs.ErrNotExist) {
-			if first <= frontier || !strict && len(local) != 0 || first == 1 && requireExisting {
+			if first <= frontier || !strict && len(local) != 0 || first == 1 && requireFirstGroup {
 				return 0, fmt.Errorf("missing archived Prometheus journal group %s", name)
 			}
 			if err := p.journalLease.CheckTail(ctx, name); err != nil {

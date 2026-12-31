@@ -38,6 +38,87 @@ func setCheckpointTestHook(objects *journalObjectTestServer, hook func(http.Resp
 	objects.checkpointPut = hook
 }
 
+func TestPrometheusS3CheckpointRestartBeforeFirstGroup(t *testing.T) {
+	objects, cfg := checkpointStoreTest(t)
+	objects.mu.Lock()
+	objects.serverTime = time.Unix(1_800_000_000, 0)
+	objects.mu.Unlock()
+	p := openJournalTestStore(t, cfg)
+	const ownerKey = "prom-journal-v1/stream/owner"
+	if bucket := objects.snapshot(); len(bucket) != 1 || !bytes.HasPrefix(bucket[ownerKey].data, []byte("active ")) {
+		t.Fatal("expected only the first active owner record")
+	}
+	crashRetirementOwner(t, objects, p)
+
+	cfg.Path = t.TempDir()
+	cfg.JournalS3.RequireExisting = true
+	restarted := openJournalTestStore(t, cfg)
+	if restarted.id != p.id || restarted.sequence != 0 {
+		t.Fatal("restart changed the empty owner or its sequence")
+	}
+	journalTestSamples(t, restarted)
+	const negativeZero = 1 << 63
+	setCheckpointTestHook(objects, func(w http.ResponseWriter, r *http.Request, _ []byte, persist func()) {
+		if r.URL.Path == "/archive/"+ownerKey {
+			journalObjectError(w, 403, "AccessDenied")
+			return
+		}
+		persist()
+	})
+	if err := appendJournalTestPoint(t, restarted, 1, negativeZero); !errors.Is(err, errPromJournalRetry) {
+		t.Fatalf("journal receipt without the initial owner advance: %v", err)
+	}
+	journalTestSamples(t, restarted)
+
+	setCheckpointTestHook(objects, nil)
+	require(t, appendJournalTestPoint(t, restarted, 1, negativeZero))
+	journalTestSamples(t, restarted, negativeZero)
+}
+
+func TestPrometheusS3CheckpointRejectsMissingFirstGroup(t *testing.T) {
+	const prefix = "prom-journal-v1/stream/"
+	for _, laterGroup := range []bool{false, true} {
+		name := "recorded-first-group"
+		if laterGroup {
+			name = "later-group-with-empty-owner-frontier"
+		}
+		t.Run(name, func(t *testing.T) {
+			objects, cfg := checkpointStoreTest(t)
+			objects.mu.Lock()
+			objects.serverTime = time.Unix(1_800_000_000, 0)
+			objects.mu.Unlock()
+			p := openJournalTestStore(t, cfg)
+			initial := objects.snapshot()[prefix+"owner"]
+			require(t, appendJournalTestPoint(t, p, 1, 0))
+			if laterGroup {
+				require(t, appendJournalTestPoint(t, p, 2, 1<<63))
+			}
+			bucket := objects.snapshot()
+			require(t, p.Close())
+			delete(bucket, prefix+promSequence("request", 1))
+			want := "missing archived Prometheus journal group"
+			if laterGroup {
+				bucket[prefix+"owner"] = initial
+				want = "missing Prometheus S3 journal group before end of stream"
+			}
+			objects.mu.Lock()
+			objects.objects = bucket
+			objects.mu.Unlock()
+			objects.advanceRetentionTime(31 * time.Second)
+
+			cfg.Path = t.TempDir()
+			cfg.JournalS3.RequireExisting = true
+			restarted, err := OpenPrometheusStore(t.Context(), cfg)
+			if restarted != nil {
+				_ = restarted.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("want %q, got %v", want, err)
+			}
+		})
+	}
+}
+
 func TestPrometheusS3CheckpointCommitBoundaries(t *testing.T) {
 	t.Parallel()
 	const stale = 0x7ff0000000000002
