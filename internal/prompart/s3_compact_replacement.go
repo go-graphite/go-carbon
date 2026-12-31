@@ -52,6 +52,9 @@ func (r *IntakeReclaimer) PublishCompactReplacement(ctx context.Context, dir str
 	if i < 0 || n > len(o.Generations)-i || !slices.EqualFunc(o.Generations[i:i+n], plan.children, matches) {
 		return ErrS3CatalogCoverage
 	}
+	if m.finalMirror && i != o.finalCompactPrefix() {
+		return FloatArchiveCompactionRefusal("earlier archive span is unfinished")
+	}
 	children := o.Generations[i : i+n]
 	eligible := func(proof *compactProofRegistry) bool {
 		return r.compactReplacementReady(proof, expected, last)
@@ -121,7 +124,7 @@ func (r *IntakeReclaimer) PublishCompactReplacement(ctx context.Context, dir str
 		pinned := roots.compact
 		proof := pinned.fence.state.Compact
 		if roots.Catalog != expected || pinned.catalog.etag != current.etag || !eligible(proof) ||
-			m.destination != nil && (pinned.destinationRoot != prior || proof.Mirror == nil || !proof.Mirror.matches(pinned.destination, pinned.mirror)) {
+			!m.finalMirror && m.destination != nil && (pinned.destinationRoot != prior || proof.Mirror == nil || !proof.Mirror.matches(pinned.destination, pinned.mirror)) {
 			return ErrS3CatalogCoverage
 		}
 		fence := func(ctx context.Context) (context.Context, context.CancelFunc, error) {

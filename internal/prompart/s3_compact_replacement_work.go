@@ -61,9 +61,13 @@ func (r *IntakeReclaimer) CompactReplacementWork(ctx context.Context) (work Comp
 			work.Inputs = append(work.Inputs, child.archiveIdentity())
 		}
 	} else if !publishing && r.compactReplacementReady(proof, work.Anchor, 0) &&
-		(m.destination == nil || proof.Mirror != nil && proof.Mirror.Root == current.pointer.Root) {
-		for _, g := range o.Generations {
-			if g.Last > proof.LooseComplete {
+		(m.finalMirror || m.destination == nil || proof.Mirror != nil && proof.Mirror.Root == current.pointer.Root) {
+		start, through := 0, proof.LooseComplete
+		if m.finalMirror {
+			start, through = o.finalCompactPrefix(), work.Anchor.Through
+		}
+		for _, g := range o.Generations[start:] {
+			if g.Last > through {
 				break
 			}
 			work.Inputs = append(work.Inputs, g.archiveIdentity())
@@ -73,8 +77,20 @@ func (r *IntakeReclaimer) CompactReplacementWork(ctx context.Context) (work Comp
 }
 
 func (r *IntakeReclaimer) compactReplacementReady(proof *compactProofRegistry, anchor IntakeCatalogAnchor, last uint64) bool {
-	return proof != nil && proof.Binding == r.binding && proof.Base.Catalog == anchor &&
-		proof.LooseComplete >= last && proof.Pending == "" && len(proof.Committed) == 0 && proof.Expiry == nil
+	if proof == nil || proof.Binding != r.binding || proof.Base.Catalog != anchor || proof.Pending != "" || proof.Expiry != nil {
+		return false
+	}
+	if r.compact.finalMirror {
+		// The outstanding loose cohorts still name the children. They
+		// can retire once the exact replacement covers them in the mirror.
+		for _, cohort := range proof.Committed {
+			if !cohort.ProofDone {
+				return false
+			}
+		}
+		return true
+	}
+	return proof.LooseComplete >= last && len(proof.Committed) == 0
 }
 
 // RestoreCompactReplacement finishes any hold left after the primary CAS

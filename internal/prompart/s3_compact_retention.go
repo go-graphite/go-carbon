@@ -221,6 +221,7 @@ type compactProofReclaimer struct {
 	binding                  v2part.Digest
 	destination              *s3ReadSource
 	copyPrefix               string
+	finalMirror              bool
 	primaryClosure           compactClosureCache
 	mirrorClosure            compactClosureCache
 	orphanCohort, orphanPlan string // Bounded metadata scans, protected by sweepMu.
@@ -229,6 +230,7 @@ type compactProofReclaimer struct {
 }
 
 type compactProofRoots struct {
+	finalMirror     bool
 	fence           *catalogFence
 	catalog         committedCatalog
 	receipt         catalogStateReceipt
@@ -236,6 +238,12 @@ type compactProofRoots struct {
 	destination     committedCatalog
 	mirror          catalogStateReceipt
 	active          map[string]struct{} // Active leases and unbounded holds.
+}
+
+// UseFinalCompactMirror enables the managed cascade's copy and retirement
+// ordering. Call before starting catalog or retention workers.
+func (r *IntakeReclaimer) UseFinalCompactMirror() {
+	r.compact.finalMirror = true
 }
 
 // ValidateCompactReclaimMirror checks the catalog-only destination used for
@@ -608,7 +616,7 @@ func (m *compactProofReclaimer) guard(l *IntakeJournalLease) IntakeRetentionGuar
 			}
 			return visit(call, IntakeRetentionRoots{Digest: v2part.Digest(digest.Sum(nil)), Held: held,
 				Catalog: anchor, CatalogThrough: anchor.Through,
-				compact: &compactProofRoots{fence: fence, catalog: c, receipt: receipt,
+				compact: &compactProofRoots{finalMirror: m.finalMirror, fence: fence, catalog: c, receipt: receipt,
 					destinationRoot: copied.pointer.Root, destination: copied, mirror: remote, active: active}})
 		}
 		// All compact proof operations use this order. The destination

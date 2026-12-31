@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -254,10 +255,11 @@ func compactLooseKeyRank(slot, manifest, key string) int {
 func compactLooseRootsReady(plan intakeDeletePlan, roots IntakeRetentionRoots) bool {
 	proof := roots.compact.fence.state.Compact
 	loose := plan.Compact.Loose
+	finalMirror := roots.compact.finalMirror
 	if proof.Base.FirstLoose <= loose.Last || proof.Mirror == nil ||
 		!proof.Mirror.matches(roots.compact.destination, roots.compact.mirror) ||
-		!matchesCompactLooseGeneration(roots.compact.catalog, loose) ||
-		!matchesCompactLooseGeneration(roots.compact.destination, loose) {
+		!matchesCompactLooseGeneration(roots.compact.catalog, loose, finalMirror) ||
+		!matchesCompactLooseGeneration(roots.compact.destination, loose, finalMirror) {
 		return false
 	}
 	for _, h := range roots.compact.fence.state.Holds {
@@ -268,10 +270,26 @@ func compactLooseRootsReady(plan intakeDeletePlan, roots IntakeRetentionRoots) b
 	return true
 }
 
-func matchesCompactLooseGeneration(c committedCatalog, loose *compactLooseSeal) bool {
+func matchesCompactLooseGeneration(c committedCatalog, loose *compactLooseSeal, finalMirror bool) bool {
 	if len(c.root.Owners) != 1 || c.root.Owners[0].LooseAfter < loose.ArchiveLast {
 		return false
 	}
-	g, ok := c.root.Owners[0].generation(loose.ArchiveLast)
-	return ok && g.First == loose.ArchiveFirst && g.Manifest == loose.ArchiveManifest
+	o := c.root.Owners[0]
+	matches := func(g catalogGeneration) bool {
+		return g.First == loose.ArchiveFirst && g.Last == loose.ArchiveLast && g.Manifest == loose.ArchiveManifest
+	}
+	if g, ok := o.generation(loose.ArchiveLast); ok && matches(g) {
+		return true
+	}
+	if !finalMirror {
+		return false
+	}
+	for _, replacement := range o.Replacements {
+		if slices.ContainsFunc(replacement.Children, matches) {
+			if g, ok := o.generation(replacement.Merged.Last); ok && sameCatalogGeneration(g, replacement.Merged) {
+				return true
+			}
+		}
+	}
+	return false
 }

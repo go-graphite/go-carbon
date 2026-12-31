@@ -87,10 +87,25 @@ func (p *compactProofRoots) verifyRootRebind(before IntakeCheckpointFrontier, af
 			before.RetainedBeforeMS >= batch.CutoffMS {
 			return false, nil
 		}
-	} else if p.catalog.root.replacesRoot(fmt.Sprintf("%x", before.Base.Catalog.Root)) &&
-		(p.destinationRoot == "" || p.destinationRoot == p.catalog.pointer.Root &&
-			proof.Mirror != nil && proof.Mirror.matches(p.destination, p.mirror)) {
-		return true, nil
+	} else if p.catalog.root.replacesRoot(fmt.Sprintf("%x", before.Base.Catalog.Root)) {
+		if p.destinationRoot == "" {
+			return true, nil
+		}
+		if proof.Mirror == nil || !proof.Mirror.matches(p.destination, p.mirror) {
+			return false, ErrS3CatalogCoverage
+		}
+		if !p.finalMirror {
+			if p.destinationRoot != p.catalog.pointer.Root {
+				return false, ErrS3CatalogCoverage
+			}
+			return true, nil
+		}
+		o := p.catalog.root.Owners[0]
+		merged := o.Replacements[len(o.Replacements)-1].Merged
+		mirrored, ok := p.destination.root.Owners[0].generation(merged.Last)
+		if ok && sameCatalogGeneration(mirrored, merged) {
+			return true, nil
+		}
 	}
 	return false, ErrS3CatalogCoverage
 }
