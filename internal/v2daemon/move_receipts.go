@@ -2,22 +2,27 @@ package v2daemon
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/go-graphite/go-carbon/internal/filestamp"
 	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"golang.org/x/sync/errgroup"
 )
 
-func (a *MoveAdmin) receiveMoveBatch(ctx context.Context, j *moveJournal, start int, body io.Reader) (err error) {
+func (a *MoveAdmin) receiveMoveBatch(ctx context.Context, j *moveJournal, start int, body io.Reader, stream bool) (err error) {
 	m := j.record
 	if start < m.Journal.TransferFiles {
 		_, closer, err := j.db.Get(ordinalKey('t', start))
@@ -39,19 +44,113 @@ func (a *MoveAdmin) receiveMoveBatch(ctx context.Context, j *moveJournal, start 
 	batch := j.db.NewIndexedBatch()
 	defer func() { err = errors.Join(err, batch.Close()) }()
 	input := bufio.NewReaderSize(body, 64<<10)
-	scratch := make([]byte, 64<<10)
+	scratchSize := 64 << 10
+	if stream {
+		scratchSize = moveSyncWindow
+	}
+	scratch := make([]byte, scratchSize)
 	descriptors := make(map[string]v2part.Descriptor)
-	for i, f := range files {
+	var seen [MoveBatchFiles]bool
+	// Only the receiving goroutine touches the journal batch. Coverage scans
+	// read immutable files while it receives the remaining bytes. All scans
+	// must finish successfully before any receipt in this batch is committed.
+	scanParent, cancel := context.WithCancel(ctx)
+	scans, scanCtx := errgroup.WithContext(scanParent)
+	scans.SetLimit(cap(a.coverageScans))
+	defer func() {
+		cancel()
+		_ = scans.Wait()
+	}()
+	var validationNanos atomic.Int64
+	verify := func(part v2core.MovePart, stamp filestamp.Stamp) error {
+		if !m.CoverageMount {
+			return v2core.VerifyMovePart(ctx, part.Path, part.Descriptor, part.Dictionary)
+		}
+		scans.Go(func() error {
+			nanos, err := a.scanCoverageFile(scanCtx, part, stamp)
+			validationNanos.Add(nanos)
+			return err
+		})
+		return nil
+	}
+	for i := range files {
 		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if scanCtx.Err() != nil {
+			return errors.Join(scans.Wait(), ctx.Err())
+		}
+		index, tailSize := i, 0
+		if stream {
+			index, tailSize, err = readMoveFrame(input)
+			if err != nil {
+				return err
+			}
+			if index >= len(files) || seen[index] || tailSize < 0 || tailSize > v2part.MaxMoveSSTTail {
+				return errors.New("invalid move stream frame")
+			}
+			seen[index] = true
+		}
+		f := files[index]
+		if tailSize > 0 && int64(tailSize) >= f.size {
+			return errors.New("invalid move SST tail size")
+		}
+		var tail []byte
+		if tailSize > 0 {
+			tail = make([]byte, tailSize)
+			if _, err := io.ReadFull(input, tail); err != nil {
+				return err
+			}
+		}
+		d, known, err := j.journalSSTDescriptor(batch, descriptors, f.digest)
+		if err != nil {
 			return err
 		}
 		prefix, _ := input.Peek(1)
 		couldBeDescriptor := f.size > 0 && f.size <= v2part.MaxDescriptorBytes && len(prefix) == 1 && prefix[0] == '{'
-		if err := receiveJournalFile(j.filePath(f.digest), f, input, scratch); err != nil {
+		path := j.filePath(f.digest)
+		fileBody := io.LimitReader(input, f.size-int64(tailSize))
+		var (
+			n     int64
+			stamp filestamp.Stamp
+		)
+		fileVerify := verify
+		if known && tailSize != 0 {
+			if d.Bytes != uint64(f.size) || hex.EncodeToString(d.SHA256[:]) != f.digest {
+				return errors.New("move SST differs from its descriptor")
+			}
+			part := v2core.MovePart{Path: path, Descriptor: d}
+			stamp, err = a.receiveStreamedMoveFile(scanCtx, scans, &validationNanos, part, fileBody, tail, scratch)
+			n, fileVerify = f.size, nil
+		} else {
+			if tailSize != 0 {
+				fileBody = io.MultiReader(fileBody, bytes.NewReader(tail))
+			}
+			n, stamp, err = receiveMoveFile(path, fileBody, scratch, f.size, f.digest, m.CoverageMount)
+		}
+		if err != nil {
+			if scanCtx.Err() != nil {
+				return errors.Join(scans.Wait(), err)
+			}
 			return err
 		}
-		m.BytesTransferred += f.size
-		if err := j.checkJournalFile(ctx, batch, descriptors, f, couldBeDescriptor); err != nil {
+		m.BytesTransferred += n
+		if stamp != (filestamp.Stamp{}) {
+			// A descriptor and its SST may land in separate batches.
+			b, err := json.Marshal(stamp)
+			if err != nil {
+				return err
+			}
+			if err := batch.Set(digestKey('r', f.digest), b, nil); err != nil {
+				return err
+			}
+		}
+		if known {
+			err = j.verifyJournalSST(batch, f, d, fileVerify)
+		} else {
+			err = j.checkJournalDescriptor(batch, descriptors, f, stamp, couldBeDescriptor, verify)
+		}
+		if err != nil {
 			return err
 		}
 		if i == 0 {
@@ -64,6 +163,13 @@ func (a *MoveAdmin) receiveMoveBatch(ctx context.Context, j *moveJournal, start 
 	if err := syncDir(filepath.Join(j.dir, "files")); err != nil {
 		return err
 	}
+	if err := scans.Wait(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.ValidationNanos += validationNanos.Load()
 	if err := batch.Set(ordinalKey('t', start), nil, nil); err != nil {
 		return err
 	}
@@ -82,27 +188,51 @@ func (a *MoveAdmin) receiveMoveBatch(ctx context.Context, j *moveJournal, start 
 	return nil
 }
 
-func receiveJournalFile(path string, file moveJournalFile, body io.Reader, scratch []byte) error {
+// receiveMoveFile writes a fresh staging file and binds the upload checksum to
+// the same open inode after syncing and renaming it. The caller syncs the
+// directory before making its receipt durable.
+func receiveMoveFile(path string, body io.Reader, scratch []byte, size int64, checksum string, coverage bool) (n int64, stamp filestamp.Stamp, err error) {
 	stage := path + ".partial"
-	f, err := os.OpenFile(stage, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
+	if err := os.Remove(stage); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, stamp, err
 	}
+	mode := os.FileMode(0600)
+	if coverage {
+		mode = 0400
+	}
+	f, err := os.OpenFile(stage, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return 0, stamp, err
+	}
+	defer func() {
+		err = errors.Join(err, f.Close())
+		if err != nil {
+			_ = os.Remove(stage)
+		}
+	}()
 	h := sha256.New()
-	n, err := io.CopyBuffer(io.MultiWriter(f, h), io.LimitReader(body, file.size), scratch)
-	if err == nil && (n != file.size || hex.EncodeToString(h.Sum(nil)) != file.digest) {
-		err = errors.New("move part checksum or size mismatch")
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if err = errors.Join(err, f.Close()); err == nil {
-		err = os.Rename(stage, path)
-	}
+	n, err = io.CopyBuffer(io.MultiWriter(f, h), body, scratch)
 	if err != nil {
-		_ = os.Remove(stage)
+		return n, stamp, err
 	}
-	return err
+	if n != size || hex.EncodeToString(h.Sum(nil)) != checksum {
+		return n, stamp, errors.New("move part checksum or size mismatch")
+	}
+	if err := f.Sync(); err != nil {
+		return n, stamp, err
+	}
+	if err := os.Rename(stage, path); err != nil {
+		return n, stamp, err
+	}
+	if coverage {
+		info, err := f.Stat()
+		if err != nil {
+			return n, stamp, err
+		}
+		// If the platform cannot supply an identity, use full verification.
+		stamp, _ = filestamp.FromInfo(info)
+	}
+	return n, stamp, nil
 }
 
 func (j *moveJournal) setJournalFileState(batch *pebble.Batch, f moveJournalFile, state byte) error {
@@ -133,29 +263,27 @@ func (j *moveJournal) markJournalVerified(batch *pebble.Batch, f moveJournalFile
 	return nil
 }
 
-func (j *moveJournal) checkJournalFile(ctx context.Context, batch *pebble.Batch, descriptors map[string]v2part.Descriptor, f moveJournalFile, couldBeDescriptor bool) error {
-	if d, ok := descriptors[f.digest]; ok {
-		return j.verifyJournalSST(ctx, batch, f, d)
+func (j *moveJournal) journalSSTDescriptor(batch *pebble.Batch, descriptors map[string]v2part.Descriptor, digest string) (v2part.Descriptor, bool, error) {
+	if d, ok := descriptors[digest]; ok {
+		return d, true, nil
 	}
-	binding, err := journalBinding(batch, digestKey('s', f.digest))
-	if err != nil {
-		return err
+	binding, err := journalBinding(batch, digestKey('s', digest))
+	if err != nil || binding == "" {
+		return v2part.Descriptor{}, false, err
 	}
-	if binding != "" {
-		d, err := j.readJournalDescriptor(binding)
-		if err != nil {
-			return err
-		}
-		return j.verifyJournalSST(ctx, batch, f, d)
-	}
+	d, err := j.readJournalDescriptor(batch, binding)
+	return d, true, err
+}
+
+func (j *moveJournal) checkJournalDescriptor(batch *pebble.Batch, descriptors map[string]v2part.Descriptor, f moveJournalFile, stamp filestamp.Stamp, couldBeDescriptor bool, verify func(v2core.MovePart, filestamp.Stamp) error) error {
 	if !couldBeDescriptor {
 		return j.setJournalFileState(batch, f, journalReceived)
 	}
-	b, err := os.ReadFile(j.filePath(f.digest))
+	b, err := readReceivedDescriptor(j.filePath(f.digest), stamp)
 	if err != nil {
 		return err
 	}
-	d, err := v2part.ParseDescriptor(b)
+	d, err := parseJournalDescriptor(b, f.digest, stamp)
 	if err != nil {
 		// An SST can precede its descriptor. Its receipt remains received
 		// until the opposite half arrives and the existing verifier accepts it.
@@ -185,7 +313,7 @@ func (j *moveJournal) checkJournalFile(ctx context.Context, batch *pebble.Batch,
 		return err
 	}
 	if part.state == journalReceived {
-		return j.verifyJournalSST(ctx, batch, part, d)
+		return j.verifyJournalSST(batch, part, d, verify)
 	}
 	if part.state != journalPending {
 		return errors.New("move descriptor target is not an SST")
@@ -205,15 +333,45 @@ func journalBinding(reader pebble.Reader, key []byte) (string, error) {
 	return hex.EncodeToString(b), c.Close()
 }
 
-func (j *moveJournal) readJournalDescriptor(binding string) (v2part.Descriptor, error) {
-	b, err := os.ReadFile(j.filePath(binding))
+func (j *moveJournal) receivedStamp(reader pebble.Reader, digest string) (stamp filestamp.Stamp, err error) {
+	if !j.record.CoverageMount {
+		return stamp, nil
+	}
+	value, closer, err := reader.Get(digestKey('r', digest))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return stamp, nil
+	}
+	if err != nil {
+		return stamp, err
+	}
+	err = json.Unmarshal(value, &stamp)
+	return stamp, errors.Join(err, closer.Close())
+}
+
+func (j *moveJournal) readJournalDescriptor(reader pebble.Reader, binding string) (v2part.Descriptor, error) {
+	stamp, err := j.receivedStamp(reader, binding)
 	if err != nil {
 		return v2part.Descriptor{}, err
 	}
-	return v2part.ParseDescriptor(b)
+	b, err := readReceivedDescriptor(j.filePath(binding), stamp)
+	if err != nil {
+		return v2part.Descriptor{}, err
+	}
+	return parseJournalDescriptor(b, binding, stamp)
 }
 
-func (j *moveJournal) verifyJournalSST(ctx context.Context, batch *pebble.Batch, f moveJournalFile, descriptor v2part.Descriptor) error {
+func parseJournalDescriptor(b []byte, digest string, stamp filestamp.Stamp) (v2part.Descriptor, error) {
+	if stamp == (filestamp.Stamp{}) {
+		return v2part.ParseDescriptor(b)
+	}
+	var sum v2part.Digest
+	if n, err := hex.Decode(sum[:], []byte(digest)); err != nil || n != len(sum) {
+		return v2part.Descriptor{}, errors.New("invalid move descriptor digest")
+	}
+	return v2part.ParseDescriptorWithDigest(b, sum)
+}
+
+func (j *moveJournal) verifyJournalSST(batch *pebble.Batch, f moveJournalFile, descriptor v2part.Descriptor, verify func(v2core.MovePart, filestamp.Stamp) error) error {
 	var dictionary *v2core.MoveDictionary
 	if j.record.ManifestHasDictionaries {
 		file, err := lookupMoveFile(batch, f.digest, true)
@@ -223,8 +381,19 @@ func (j *moveJournal) verifyJournalSST(ctx context.Context, batch *pebble.Batch,
 		dictionary = file.dictionary
 	}
 	part := v2core.MovePart{Path: j.filePath(f.digest), Descriptor: descriptor, Dictionary: dictionary}
-	if err := verifyMoveFile(ctx, j.record, part); err != nil {
+	stamp, err := j.receivedStamp(batch, f.digest)
+	if err != nil {
 		return err
+	}
+	if verify != nil {
+		if err := verify(part, stamp); err != nil {
+			return err
+		}
+	}
+	if stamp != (filestamp.Stamp{}) {
+		if err := batch.Delete(digestKey('r', f.digest), nil); err != nil {
+			return err
+		}
 	}
 	return j.markJournalVerified(batch, f)
 }
@@ -241,7 +410,7 @@ func (j *moveJournal) adoptionParts() (parts []v2core.MovePart, err error) {
 			return nil, err
 		}
 		digest := hex.EncodeToString(iter.Key()[1:])
-		descriptor, err := j.readJournalDescriptor(hex.EncodeToString(value))
+		descriptor, err := j.readJournalDescriptor(j.db, hex.EncodeToString(value))
 		if err != nil {
 			return nil, err
 		}

@@ -10,6 +10,8 @@ import (
 	"slices"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/sstable"
+	"github.com/go-graphite/go-carbon/internal/filestamp"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -113,6 +115,26 @@ func (e *coreEngine) MountVerifiedMove(ctx context.Context, id string, parts []M
 // format. The ordered SST permits the validation to retain just one name's
 // frontier and a decoding buffer. The full walk stays off the owner queue.
 func VerifyCoverageMovePart(ctx context.Context, part MovePart) error {
+	return VerifyCoverageMovePartWithReceipt(ctx, part, filestamp.Stamp{})
+}
+
+// VerifyCoverageMovePartWithReceipt binds a successful upload checksum to the
+// file the verifier scans. A zero stamp selects full checksum verification.
+func VerifyCoverageMovePartWithReceipt(ctx context.Context, part MovePart, stamp filestamp.Stamp) error {
+	return verifyCoverageMovePart(part, func(visit func(uint32, int64, uint32, []byte, bool) error) error {
+		return v2part.ReadNameRecords(ctx, part.Path, part.Descriptor, stamp, visit)
+	})
+}
+
+// VerifyCoverageMovePartFrom applies the same coverage checks to a streamed
+// SST. A successful scan still requires the caller's whole-file checksum.
+func VerifyCoverageMovePartFrom(ctx context.Context, part MovePart, file sstable.ReadableFile) error {
+	return verifyCoverageMovePart(part, func(visit func(uint32, int64, uint32, []byte, bool) error) error {
+		return v2part.ReadNameRecordsFrom(ctx, file, part.Descriptor, visit)
+	})
+}
+
+func verifyCoverageMovePart(part MovePart, read func(func(uint32, int64, uint32, []byte, bool) error) error) error {
 	d := part.Descriptor
 	if d.DictGeneration != 0 || part.Dictionary != nil || len(d.VShards) == 0 {
 		return errors.New("coverage mount requires exact name-keyed parts")
@@ -121,50 +143,61 @@ func VerifyCoverageMovePart(ctx context.Context, part MovePart) error {
 	if err != nil {
 		return err
 	}
-	var name v2part.Key
 	var records []sealrollup.Record
 	var order uint64
-	var envelope, summary bool
-	err = v2part.Read(ctx, part.Path, &d, func(key v2part.Key, data []byte) error {
-		if !v2part.SameMetric(name, key) {
-			if name.Metric != "" && !envelope {
+	var seenName, envelope, summary bool
+	minOrder, maxOrder := d.Source.MinOrder, d.Source.MaxOrder
+	err = read(func(archive uint32, slot int64, ordinal uint32, data []byte, newName bool) error {
+		if newName {
+			if seenName && !envelope {
 				return errors.New("mounted record lacks metadata")
 			}
-			name, order, envelope, summary = key, 0, false, false
+			seenName, order, envelope, summary = true, 0, false, false
 		}
-		if envelope || key.Ordinal != 0 {
+		if envelope || ordinal != 0 {
 			return errors.New("invalid mounted rollup key")
 		}
-		if key.Archive == v2part.MetadataArchive {
-			meta, slim, err := decodeRollupMetadataHeader(data)
+		metadata := data
+		if archive != v2part.MetadataArchive {
+			if uint64(archive) >= uint64(len(schema.Archives)) {
+				return errors.New("mounted archive outside policy")
+			}
+			header, run, err := v2part.SplitHeader(data)
 			if err != nil {
 				return err
 			}
-			if !slim || key.BlockStart != 0 || meta.Version < 1 || meta.Version > 4 || meta.ID == 0 ||
-				meta.Frontier.Policy != digest || meta.Frontier.Order < d.Source.MinOrder || meta.Frontier.Order > d.Source.MaxOrder || meta.Frontier.Order < order ||
-				meta.Version < 4 && meta.ResetOrder > meta.Frontier.Order ||
-				meta.Version == 1 && (meta.ResetOrder != 0 || meta.Expired) ||
-				meta.Expired && meta.Version < 4 && meta.ResetOrder != meta.Frontier.Order ||
-				summary && (len(schema.Archives) != 1 || meta.Version < 4 && meta.ResetOrder != 0) {
-				return errors.New("invalid mounted rollup metadata")
+			summary = summary || v2part.HasOrderSummary(run)
+			records, err = v2part.VerifySlotsInto(records[:0], archive, slot, run)
+			if err != nil {
+				return err
 			}
-			envelope = true
-			return nil
+			count := schema.Archives[archive].Count
+			for i := range records {
+				record := &records[i]
+				if record.Order < minOrder || record.Order > maxOrder || record.Slot >= count {
+					return errors.New("mounted record outside source frontier or policy")
+				}
+				order = max(order, record.Order)
+			}
+			if header == nil {
+				return nil
+			}
+			metadata = header
+			slot = 0 // The logical envelope key of a folded header.
 		}
-		if uint64(key.Archive) >= uint64(len(schema.Archives)) {
-			return errors.New("mounted archive outside policy")
-		}
-		summary = summary || v2part.HasOrderSummary(data)
-		records, err = v2part.DecodeSlotsInto(records[:0], key.Archive, key.BlockStart, data)
+		meta, slim, err := decodeRollupMetadataHeader(metadata)
 		if err != nil {
 			return err
 		}
-		for _, record := range records {
-			if record.Order < d.Source.MinOrder || record.Order > d.Source.MaxOrder || record.Slot >= schema.Archives[key.Archive].Count {
-				return errors.New("mounted record outside source frontier or policy")
-			}
-			order = max(order, record.Order)
+		if !slim || slot != 0 || meta.Version < 1 || meta.Version > 4 || meta.ID == 0 ||
+			meta.Frontier.Policy != digest || meta.Frontier.Order < minOrder || meta.Frontier.Order > maxOrder || meta.Frontier.Order < order ||
+			meta.Version < 4 && meta.ResetOrder > meta.Frontier.Order ||
+			meta.Version == 1 && (meta.ResetOrder != 0 || meta.Expired) ||
+			meta.Expired && meta.Version < 4 && meta.ResetOrder != meta.Frontier.Order ||
+			summary && (len(schema.Archives) != 1 || meta.Version < 4 && meta.ResetOrder != 0) {
+			return errors.New("invalid mounted rollup metadata")
 		}
+		envelope = true
 		return nil
 	})
 	if err == nil && !envelope {

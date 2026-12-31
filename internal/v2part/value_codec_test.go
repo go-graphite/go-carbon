@@ -161,6 +161,9 @@ func TestDenseValueCodecRejectsCorruptTags(t *testing.T) {
 		if _, err := DecodeSlots(0, 1, bad); err == nil {
 			t.Fatalf("tag %#x accepted", tag)
 		}
+		if _, err := VerifySlotsInto(nil, 0, 1, bad); err == nil {
+			t.Fatalf("verification accepted tag %#x", tag)
+		}
 	}
 	if _, err := DecodeSlots(0, 1, v[:tagAt]); err == nil {
 		t.Fatal("missing tag accepted")
@@ -174,6 +177,9 @@ func TestDenseValueCodecRejectsCorruptTags(t *testing.T) {
 	}
 	if _, err := DecodeSlots(0, 1, words[:len(words)-1]); err == nil {
 		t.Fatal("truncated words accepted")
+	}
+	if _, err := VerifySlotsInto(nil, 0, 1, words[:len(words)-1]); err == nil {
+		t.Fatal("verification accepted truncated words")
 	}
 }
 
@@ -237,7 +243,7 @@ func BenchmarkDenseValues(b *testing.B) {
 			b.Run(fmt.Sprintf("decode/%s/%d", kind, n), func(b *testing.B) {
 				for b.Loop() {
 					clear(dst)
-					if _, err := decodeValues(dst, enc[0], false, enc[1:]); err != nil {
+					if _, err := decodeValues(dst, enc[0], false, enc[1:], true); err != nil {
 						b.Fatal(err)
 					}
 				}

@@ -296,7 +296,11 @@ func (a *MoveAdmin) moveJournalAction(w http.ResponseWriter, r *http.Request, ac
 			a.boundary("move-manifest-batch")
 		}
 	case "batch":
-		err = a.receiveMoveBatch(r.Context(), j, start, r.Body)
+		stream := r.URL.Query().Get("stream") == "1"
+		if stream && !j.canStream() {
+			return nil, errors.New("move batch does not support streamed coverage")
+		}
+		err = a.receiveMoveBatch(r.Context(), j, start, r.Body, stream)
 	case "adopt":
 		err = a.adoptJournal(r.Context(), j)
 	}
@@ -427,6 +431,7 @@ func lookupMoveFile(reader pebble.Reader, digest string, withDictionary bool) (f
 func (j *moveJournal) plan() (plan MoveBatch, files []moveJournalFile, err error) {
 	m := j.record
 	plan.Start = m.Journal.TransferFiles
+	plan.Stream = j.canStream()
 	if m.Journal.ManifestFiles != m.PartsTotal {
 		return plan, nil, errors.New("move manifest incomplete")
 	}
@@ -465,6 +470,10 @@ func (j *moveJournal) plan() (plan MoveBatch, files []moveJournalFile, err error
 		return plan, nil, errors.New("missing move ordinal index")
 	}
 	return plan, files, iter.Error()
+}
+
+func (j *moveJournal) canStream() bool {
+	return j.record.CoverageMount && !j.record.ManifestHasDictionaries
 }
 
 func (j *moveJournal) filePath(digest string) string {

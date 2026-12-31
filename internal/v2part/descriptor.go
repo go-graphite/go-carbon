@@ -290,7 +290,17 @@ func MoveDescriptor(descriptor, index []byte) []byte {
 // ParseDescriptor accepts only the canonical representation, rejecting unknown
 // versions, extra/trailing fields, duplicate fields and noncanonical encodings.
 func ParseDescriptor(b []byte) (Descriptor, error) {
-	d, err := InspectDescriptor(b)
+	return parseDescriptor(b, nil)
+}
+
+// ParseDescriptorWithDigest reuses the whole-file checksum of an already
+// verified descriptor. The caller must pass the digest of exactly b.
+func ParseDescriptorWithDigest(b []byte, digest Digest) (Descriptor, error) {
+	return parseDescriptor(b, &digest)
+}
+
+func parseDescriptor(b []byte, digest *Digest) (Descriptor, error) {
+	d, err := inspectDescriptor(b, digest)
 	if err == nil {
 		RegisterPolicies(d.Coverage.Policies)
 	}
@@ -300,6 +310,10 @@ func ParseDescriptor(b []byte) (Descriptor, error) {
 // InspectDescriptor validates a descriptor without adding its policies to the
 // process-wide registry. Use it for offline metadata inspection.
 func InspectDescriptor(b []byte) (Descriptor, error) {
+	return inspectDescriptor(b, nil)
+}
+
+func inspectDescriptor(b []byte, digest *Digest) (Descriptor, error) {
 	if len(b) > MaxDescriptorBytes {
 		return Descriptor{}, errors.New("descriptor too large")
 	}
@@ -323,7 +337,13 @@ func InspectDescriptor(b []byte) (Descriptor, error) {
 	if d.NameIndex != (NameIndexRange{}) {
 		return Descriptor{}, errors.New("move descriptor already has a name index")
 	}
-	d.NameIndex = NameIndexRange{Offset: uint64(len(b) - len(index)), Bytes: uint64(len(index)), File: sha256.Sum256(b)}
+	var sum Digest
+	if digest == nil {
+		sum = sha256.Sum256(b)
+	} else {
+		sum = *digest
+	}
+	d.NameIndex = NameIndexRange{Offset: uint64(len(b) - len(index)), Bytes: uint64(len(index)), File: sum}
 	return d, d.validate()
 }
 
