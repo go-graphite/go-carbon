@@ -763,8 +763,28 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 	return s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, versions, skip, nil, nil, nil, visit)
 }
 
+// copiedCoverageMisses projects the part's inclusive event-time coverage onto
+// the archive ring. A span of at least one rotation can contain every slot.
+// Coverage without data expiry bounds may come from an older producer.
+func copiedCoverageMisses(c *v2part.Coverage, a sealrollup.Archive, first, last int64) bool {
+	if first == 0 && last == a.Count || c.MinExpiry == 0 || c.MinTime <= 0 ||
+		c.MaxTime < c.MinTime || c.MaxTime > 1<<32-1 {
+		return false
+	}
+	start, end := c.MinTime/a.Step, c.MaxTime/a.Step
+	if end-start >= a.Count-1 {
+		return false
+	}
+	lo, hi := start%a.Count, end%a.Count
+	if lo <= hi {
+		return hi < first || lo >= last
+	}
+	return hi < first && lo >= last
+}
+
 func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, beginRun func(), wrap *archiveWrapRead, collect func(slotCandidate, archiveSource), visit func(sealrollup.Record, partOrigin) error) error {
-	archiveCount := m.latest.schema().Archives[archive].Count
+	retention := m.latest.schema().Archives[archive]
+	archiveCount := retention.Count
 	move := s.moves[m]
 	if s.directory != "" {
 		ctx = WithRollupDirectory(ctx, s.directory)
@@ -823,6 +843,12 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 		origin := part.part.origin
 		var seq uint64
 		if b := part.part.imported; b != nil {
+			// The pinned copy's descriptor covers its stored slot winners.
+			// Superseded epochs and write-down markers need the version scan.
+			if !versions && s.copiedLSMOnly && b.Mount == "" &&
+				copiedCoverageMisses(&b.Descriptor.Coverage, retention, first, last) {
+				return nil
+			}
 			seq = b.Descriptor.Source.Seq
 		} else if d := part.part.descriptor; d != nil {
 			seq = d.Source.Seq
