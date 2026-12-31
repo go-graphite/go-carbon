@@ -134,9 +134,16 @@ func NewRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, prior *Ro
 	// parts and the inventory, so snapshot may be nil.
 	opened, _ := ctx.Value(openedPartsContext{}).(*OpenedRollupParts)
 	if opened == nil {
-		if found, err := snapshotHasCopiedParts(snapshot); err != nil {
-			return nil, err
-		} else if found {
+		// Copy presence is fixed for the lifetime of a pinned snapshot.
+		copied := prior.MatchesCopiedSnapshot(snapshot)
+		if !copied {
+			var err error
+			copied, err = snapshotHasCopiedParts(snapshot)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if copied {
 			return newCopiedRollupSnapshot(ctx, snapshot, prior, identities, cacheLimit...)
 		}
 	}
