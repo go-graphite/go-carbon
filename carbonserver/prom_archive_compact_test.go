@@ -71,6 +71,9 @@ func compareArchiveCompaction(t *testing.T, tenant string, start int64, batches 
 		require.NoError(t, err)
 		require.True(t, committed)
 		require.NoError(t, old.InstallFloatArchive(child, 0))
+		cloned, err := prompart.OpenFloatArchive(ctx, path, owner, seq, seq, true)
+		require.NoError(t, err)
+		require.NoError(t, next.InstallFloatArchive(cloned, 0))
 		input, err := prompart.OpenFloatArchiveForMerge(ctx, path, owner, seq, seq)
 		require.NoError(t, err)
 		inputs = append(inputs, input)
@@ -90,14 +93,8 @@ func compareArchiveCompaction(t *testing.T, tenant string, start int64, batches 
 	require.NoError(t, err)
 	require.True(t, committed)
 	require.NoError(t, out.Close())
-	out, err = prompart.OpenFloatArchive(ctx, path, owner, first, last, true)
-	require.NoError(t, err)
-	require.NoError(t, next.InstallFloatArchive(out, 0))
-	if n < len(batches) {
-		suffix, err := prompart.OpenFloatArchive(ctx, filepath.Join(root, fmt.Sprintf("archive-%d", n+1)), owner, uint64(n+1), uint64(n+1), true)
-		require.NoError(t, err)
-		require.NoError(t, next.InstallFloatArchive(suffix, 0))
-	}
+	merged := prompart.CompactArchiveIdentity{First: first, Last: last, Manifest: out.ManifestDigest()}
+	require.NoError(t, next.ReplaceFloatArchives(ctx, path, owner, merged, plan.Children(), true))
 	req := prom.SelectRequest{Tenant: tenant, Start: start, End: start + int64(archiveFixtureWindow) - 1}
 	if n < len(batches) {
 		req.End += int64(archiveFixtureWindow)

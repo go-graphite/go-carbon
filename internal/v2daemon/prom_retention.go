@@ -118,6 +118,9 @@ func (p *PrometheusStore) expirePrometheus(ctx context.Context, now time.Time, l
 
 func (p *PrometheusStore) expiryPaths(generation prompart.FloatGeneration) (dir, indexes string) {
 	if generation.Archive {
+		if path := p.archive.replacementPaths[generation]; path != "" {
+			return path, ""
+		}
 		return filepath.Join(p.archive.dir, promSequence("archive", generation.Last)), ""
 	}
 	return filepath.Join(p.parts, promSequence("seal", generation.Last)), p.checkpointDir(generation.Last)

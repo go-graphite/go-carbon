@@ -31,7 +31,7 @@ type FloatArchiveCompaction struct {
 	source   v2part.Provenance
 	start    int64
 	groups   map[string][]archiveInputPart
-	children []string
+	children []CompactArchiveIdentity
 }
 
 // PlanFloatArchiveCompaction chooses the first eligible span in journal
@@ -109,7 +109,7 @@ func planFloatArchiveSpan(children []FloatArchiveInput, start, closedBefore int6
 			}
 			plan.groups[d.Tenant] = append(plan.groups[d.Tenant], part)
 		}
-		plan.children = append(plan.children, child.catalogManifest)
+		plan.children = append(plan.children, CompactArchiveIdentity{src.MinOrder, src.MaxOrder, child.catalogManifest})
 		plan.source.MaxOrder, plan.source.Seq = src.MaxOrder, src.Seq
 		maxTime = childMax
 	}
@@ -141,6 +141,9 @@ func planFloatArchiveSpan(children []FloatArchiveInput, start, closedBefore int6
 func (p FloatArchiveCompaction) Ordinals() (first, last uint64) {
 	return p.source.MinOrder, p.source.MaxOrder
 }
+
+// Children returns the exact archived generations in replacement order.
+func (p FloatArchiveCompaction) Children() []CompactArchiveIdentity { return slices.Clone(p.children) }
 
 // Write streams and verifies the replacement in a new local generation
 // directory. Its manifest covers the same inclusive journal ordinals as the

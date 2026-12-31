@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -22,7 +21,7 @@ type FloatArchiveInput struct {
 	parts           []archiveInputPart
 	source          v2part.Provenance
 	expired         bool
-	catalogManifest string
+	catalogManifest v2part.Digest
 }
 
 type archiveInputPart struct {
@@ -73,7 +72,7 @@ func openFloatArchiveInput(ctx context.Context, dir string, id v2part.PartID, fi
 		if err != nil {
 			return FloatArchiveInput{}, err
 		}
-		out.catalogManifest = fmt.Sprintf("%x", sha256.Sum256(raw))
+		out.catalogManifest = sha256.Sum256(raw)
 	}
 	seen := make(map[string]bool)
 	for _, name := range m.Parts {

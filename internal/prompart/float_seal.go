@@ -172,6 +172,9 @@ func publishFloatGeneration(ctx context.Context, dir string, id v2part.PartID, f
 	if err := ctx.Err(); err != nil {
 		return FloatSeal{}, false, err
 	}
+	if err := seal.bindArchive(m); err != nil {
+		return FloatSeal{}, false, err
+	}
 	raw, err := json.Marshal(m)
 	if err != nil {
 		return FloatSeal{}, false, err
@@ -436,6 +439,9 @@ func openFloatSealWithIndexPolicy(ctx context.Context, dir, indexes string, id v
 			return FloatSeal{}, errors.New("duplicate tenant in Prometheus seal")
 		}
 		seen[p.desc.Tenant] = true
+	}
+	if err := seal.bindArchive(m); err != nil {
+		return FloatSeal{}, err
 	}
 	return seal, nil
 }

@@ -37,7 +37,7 @@ func (r *IntakeReclaimer) PublishCompactReplacement(ctx context.Context, dir str
 	}
 	o := current.root.Owners[0]
 	prior := fmt.Sprintf("%x", expected.Root)
-	matches := func(g catalogGeneration, pin string) bool { return g.Manifest == pin }
+	matches := func(g catalogGeneration, id CompactArchiveIdentity) bool { return g.archiveIdentity() == id }
 	if current.anchor(prefix, r.owner) != expected {
 		for _, published := range o.Replacements {
 			if published.Previous == prior && published.Merged.First == first && published.Merged.Last == last &&

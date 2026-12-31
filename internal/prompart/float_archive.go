@@ -2,6 +2,7 @@ package prompart
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"math"
@@ -18,6 +19,7 @@ type archiveBlockRef struct {
 	// Reassembled blocks keep the limit accounting order of their fragments.
 	// Their unused on-disk series refs record how many source rows each row replaces.
 	Reassembled bool `json:",omitempty"`
+	mount       *floatArchiveMount
 }
 
 func archiveStorageBounds(t int64) sourceBounds {
@@ -178,6 +180,109 @@ func (r *Reader) InstallFloatArchive(archive FloatSeal, count int) error {
 		err = errors.Join(err, block.close())
 	}
 	return err
+}
+
+// A mount records the exact manifest and full part count, including parts
+// that may later be removed by retention. It is shared by the read blocks.
+type floatArchiveMount struct {
+	id    CompactArchiveIdentity
+	count int
+}
+
+func (s FloatSeal) bindArchive(m floatSealManifest) error {
+	if len(s.blocks) == 0 || len(m.ArchiveBlocks) == 0 {
+		return nil
+	}
+	raw, err := compactCatalogManifest(m)
+	if err != nil {
+		return err
+	}
+	mount := &floatArchiveMount{CompactArchiveIdentity{m.Source.MinOrder, m.Source.MaxOrder, sha256.Sum256(raw)}, len(m.Parts)}
+	for i := range s.blocks {
+		s.blocks[i].archiveBlock.mount = mount
+	}
+	return nil
+}
+
+// ReplaceFloatArchives opens and authenticates a merged archive before
+// changing the reader. The catalog caller supplies the exact child identities
+// in journal order and keeps their committed directories available.
+func (r *Reader) ReplaceFloatArchives(ctx context.Context, dir string, owner v2part.PartID,
+	merged CompactArchiveIdentity, children []CompactArchiveIdentity, indexed bool,
+) (err error) {
+	if len(children) < 2 || children[0].First != merged.First || children[len(children)-1].Last != merged.Last {
+		return ErrS3CatalogCoverage
+	}
+	archive, err := OpenFloatArchive(ctx, dir, owner, merged.First, merged.Last, indexed)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, archive.Close()) }()
+	if mountedArchiveParts(archive.blocks, owner, merged) != len(archive.blocks) || len(archive.blocks) == 0 {
+		return ErrS3Corrupt
+	}
+	r.lockInventory()
+	defer r.unlockInventory()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.blocks == nil {
+		return os.ErrClosed
+	}
+	archived := r.blocks[:r.floatArchived]
+	start, end := len(archived), 0
+	for i, block := range archived {
+		source := block.parts[0].desc.Source
+		if !block.uploaded && source.Incarnation == owner && source.MinOrder <= merged.Last && source.MaxOrder >= merged.First {
+			start, end = min(start, i), i+1
+		}
+	}
+	if start >= end {
+		return ErrS3CatalogCoverage
+	}
+	if mountedArchiveParts(archived[start:end], owner, merged) == end-start {
+		return nil // A retry after the reader already adopted this manifest.
+	}
+	next, last := start, merged.First-1
+	for _, child := range children {
+		n := mountedArchiveParts(archived[next:end], owner, child)
+		if child.First-1 != last || n == 0 {
+			return ErrS3CatalogCoverage
+		}
+		next, last = next+n, child.Last
+	}
+	if next != end {
+		return ErrS3CatalogCoverage
+	}
+
+	retired := slices.Clone(archived[start:end])
+	r.blocks = slices.Replace(r.blocks, start, end, archive.blocks...)
+	delta := len(archive.blocks) - (end - start)
+	r.floatArchived += delta
+	r.floatSealed += delta
+	r.activeRetireVersion++
+	if r.caches != nil {
+		r.caches.expireFloatParts(retired)
+	}
+	archive.blocks = retired // Release the previous mounts after unlocking.
+	return nil
+}
+
+func mountedArchiveParts(blocks []sealedBlock, owner v2part.PartID, id CompactArchiveIdentity) int {
+	if len(blocks) == 0 || blocks[0].archiveBlock == nil {
+		return 0
+	}
+	mount := blocks[0].archiveBlock.mount
+	if mount == nil || mount.id != id || mount.count > len(blocks) {
+		return 0
+	}
+	for _, block := range blocks[:mount.count] {
+		if block.uploaded || block.parts[0].desc.Source.Incarnation != owner ||
+			block.archiveBlock == nil || block.archiveBlock.mount != mount {
+			return 0
+		}
+	}
+	return mount.count
 }
 
 // HasSamplesBefore checks whether adopting a cutover would mask native

@@ -1,17 +1,22 @@
 package prompart
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
+	wire "github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/histogram"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/require"
 )
 
@@ -91,4 +96,84 @@ func TestFloatArchiveCompactionRefusals(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, view.Close())
 	}
+}
+
+func TestFloatArchiveReplacementKeepsPinnedReadAndWritableTail(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root, owner := t.TempDir(), archiveMergeTestID
+	reader := NewFloatReader(ReaderOptions{BlocksCacheBytes: 1 << 20})
+	t.Cleanup(func() { require.NoError(t, reader.Close()) })
+	name := string(prom.AppendValidatedName(nil, testTenant, "counter", nil))
+	batch := func(ts int64) map[string][]prom.WriteSeries {
+		return map[string][]prom.WriteSeries{testTenant: {{Name: name, Data: []points.Point{{Timestamp: ts, Value: 1}}}}}
+	}
+	var inputs []FloatArchiveInput
+	for i, ts := range []int64{1, 21, ownerChunkRange + 1} {
+		seq := uint64(i + 1)
+		path := filepath.Join(root, fmt.Sprintf("seal-%d", seq))
+		putMergeTestSeal(t, path, seq, batch(ts))
+		seal, err := OpenFloatSeal(ctx, path, owner, seq, seq, true)
+		require.NoError(t, err)
+		if i == 2 {
+			reader.InstallFloatSeal(seal, 0)
+			break
+		}
+		dir := path + "-archive"
+		view, _, err := PublishFloatArchive(ctx, dir, owner, seq, seq, []FloatSeal{seal}, true, nil)
+		require.NoError(t, seal.Close())
+		require.NoError(t, err)
+		require.NoError(t, reader.InstallFloatArchive(view, 0))
+		in, err := OpenFloatArchiveForMerge(ctx, dir, owner, seq, seq)
+		require.NoError(t, err)
+		inputs = append(inputs, in)
+	}
+	head, _, err := PrepareArchiveFloatHead(batch(ownerChunkRange + 2))
+	require.NoError(t, err)
+	reader.AppendFloatHead(head)
+	plan, err := PlanFloatArchiveCompaction(inputs, nil, ownerChunkRange)
+	require.NoError(t, err)
+	dir := filepath.Join(root, "merged")
+	merged, _, err := plan.Write(ctx, dir, true)
+	require.NoError(t, err)
+	require.NoError(t, merged.Close())
+	id := CompactArchiveIdentity{1, 2, merged.ManifestDigest()}
+	bad := plan.Children()
+	bad[0].Manifest[0] ^= 1
+	require.ErrorIs(t, reader.ReplaceFloatArchives(ctx, dir, owner, id, bad, true), ErrS3CatalogCoverage)
+
+	req := prom.SelectRequest{Tenant: testTenant, Start: 0, End: ownerChunkRange + 3}
+	before, err := reader.Select(ctx, req)
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	require.Len(t, before[0].Samples, 4)
+	swapped := make(chan error, 1)
+	err = reader.visitSelect(ctx, req, &queryAccounting{}, func(sets []storage.SeriesSet, _ selectPlan, windows *wire.ReadWindows) error {
+		go func() { swapped <- reader.ReplaceFloatArchives(ctx, dir, owner, id, plan.Children(), true) }()
+		// Once a writer is queued, a new reader cannot acquire a pin.
+		// The current reader must still be able to finish using its parts.
+		for reader.mu.TryRLock() {
+			reader.mu.RUnlock()
+			select {
+			case err := <-swapped:
+				t.Fatalf("swap returned before the read released its pin: %v", err)
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+				runtime.Gosched()
+			}
+		}
+		during, err := collectSelectRows(ctx, sets, req, false, windows)
+		require.NoError(t, err)
+		require.Equal(t, before, during)
+		return nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, <-swapped)
+	require.NoError(t, reader.ReplaceFloatArchives(ctx, dir, owner, id, plan.Children(), true))
+	after, err := reader.Select(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.Equal(t, 1, reader.floatArchived)
+	require.Equal(t, 2, reader.floatSealed)
 }
