@@ -29,6 +29,8 @@ const (
 	promLabelValuesPath = "/prom/v1/label_values"
 )
 
+const promSelectDecodedBytesHeader = "X-Prom-Select-Decoded-Bytes"
+
 // SetPromParts selects the read-only Prometheus listener. Call it before
 // Listen. The listener owns the reader and closes it after draining requests.
 func (listener *CarbonserverListener) SetPromParts(reader *prompart.Reader) {
@@ -474,6 +476,9 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		listener.logger.Error("Prometheus select failed", zap.Error(err))
 		http.Error(w, "sealed Prometheus data unavailable", http.StatusInternalServerError)
 		return
+	}
+	if spooled != nil {
+		w.Header().Set(promSelectDecodedBytesHeader, strconv.FormatInt(spooled.decodedBytes, 10))
 	}
 	w.Header().Set("Content-Type", promwire.SelectContentType)
 	if chunkSeries != nil {

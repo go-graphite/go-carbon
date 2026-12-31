@@ -31,7 +31,7 @@ func spoolHistorySelect(ctx context.Context, history *prompart.HistoryReader, re
 	if err := lease.Charge(ctx, selectBatchBytes+compressionBytes); err != nil {
 		return nil, 0, "", err
 	}
-	spool := &selectSpool{batch: make([]byte, 2, selectBatchBytes)}
+	spool := &selectSpool{batch: make([]byte, 2, selectBatchBytes), decodedBytes: 2}
 	spool.batch[0] = 0x08
 	keep := false
 	defer func() {
@@ -159,12 +159,14 @@ func finishSelectSpoolRow(err error, spool *selectSpool) error {
 // A frame larger than the batch is written straight to the spool. The wire
 // protocol already bounds the size of one frame.
 type selectSpool struct {
-	file  *os.File
-	batch []byte
-	rows  int
+	file         *os.File
+	batch        []byte
+	rows         int
+	decodedBytes int64
 }
 
 func (s *selectSpool) Write(p []byte) (int, error) {
+	s.decodedBytes += int64(len(p))
 	if len(p) > cap(s.batch)-len(s.batch) {
 		if err := s.flush(); err != nil {
 			return 0, err

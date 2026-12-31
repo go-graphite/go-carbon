@@ -2,14 +2,17 @@ package carbonserver
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -20,6 +23,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/prom"
+	"github.com/klauspost/compress/zstd"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
@@ -98,6 +102,9 @@ func TestPromSelectMemoryBudgetParity(t *testing.T) {
 			want := fetch(legacy, nil)
 			budget := selectmem.New(tc.budget)
 			got := fetch(mux, budget)
+			if tc.streamed != 0 {
+				want.Header().Set(promSelectDecodedBytesHeader, strconv.FormatInt(decodedSelectFixtureSize(t, want), 10))
+			}
 			if want.Code != tc.wantCode || got.Code != want.Code || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) ||
 				!reflect.DeepEqual(got.Header(), want.Header()) {
 				t.Fatalf("Select differs: codes %d/%d, headers %v/%v, body lengths %d/%d",
@@ -123,6 +130,7 @@ func TestPromSelectMemoryBudgetParity(t *testing.T) {
 		listener.SetPromSelectMemoryBudget(budget)
 		out := httptest.NewRecorder()
 		mux.ServeHTTP(out, windowSelectRequest(t.Context(), req, headers))
+		want.Header().Set(promSelectDecodedBytesHeader, strconv.Itoa(want.Body.Len()))
 		if want.Code != http.StatusOK || out.Code != want.Code || !bytes.Equal(out.Body.Bytes(), want.Body.Bytes()) ||
 			!reflect.DeepEqual(out.Header(), want.Header()) {
 			t.Fatalf("oversized Select differs: codes %d/%d, headers %v/%v, body lengths %d/%d",
@@ -132,6 +140,29 @@ func TestPromSelectMemoryBudgetParity(t *testing.T) {
 			t.Fatalf("oversized budget outcome: %+v", s)
 		}
 	})
+}
+
+func decodedSelectFixtureSize(t *testing.T, response *httptest.ResponseRecorder) int64 {
+	t.Helper()
+	raw := bytes.NewReader(response.Body.Bytes())
+	var decoded io.Reader
+	switch response.Header().Get("Content-Encoding") {
+	case "gzip":
+		reader, err := gzip.NewReader(raw)
+		selectMust(t, err)
+		defer reader.Close()
+		decoded = reader
+	case "zstd":
+		reader, err := zstd.NewReader(raw)
+		selectMust(t, err)
+		defer reader.Close()
+		decoded = reader
+	default:
+		return int64(raw.Len())
+	}
+	n, err := io.Copy(io.Discard, decoded)
+	selectMust(t, err)
+	return n
 }
 
 // Hide the concrete history type to exercise the materializing HTTP path.

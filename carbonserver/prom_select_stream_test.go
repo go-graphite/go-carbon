@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -75,6 +76,15 @@ func TestPromHistoryStreamWireParity(t *testing.T) {
 			want, got := httptest.NewRecorder(), httptest.NewRecorder()
 			legacy.ServeHTTP(want, windowSelectRequest(ctx, req, headers))
 			stream.ServeHTTP(got, windowSelectRequest(ctx, req, headers))
+			size := got.Header().Get(promSelectDecodedBytesHeader)
+			var wantSize string
+			if tc.code == http.StatusOK {
+				wantSize = strconv.Itoa(got.Body.Len())
+			}
+			if size != wantSize {
+				t.Fatalf("prepared size %q, want %q", size, wantSize)
+			}
+			got.Header().Del(promSelectDecodedBytesHeader)
 			if got.Code != tc.code || got.Code != want.Code ||
 				!bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) || !reflect.DeepEqual(got.Header(), want.Header()) {
 				t.Fatalf("Select differs: got %d %v %x, want %d %v %x",
@@ -86,7 +96,8 @@ func TestPromHistoryStreamWireParity(t *testing.T) {
 				fallback := httptest.NewRecorder()
 				stream.ServeHTTP(fallback, windowSelectRequest(ctx, req, headers))
 				if fallback.Code != want.Code || !bytes.Equal(fallback.Body.Bytes(), want.Body.Bytes()) ||
-					fallback.Header().Get(prom.SelectChunksHeader) != "" {
+					fallback.Header().Get(prom.SelectChunksHeader) != "" ||
+					fallback.Header().Get(promSelectDecodedBytesHeader) != strconv.Itoa(fallback.Body.Len()) {
 					t.Fatalf("XOR histogram fallback differs: %d %v %x", fallback.Code, fallback.Header(), fallback.Body.Bytes())
 				}
 			}
@@ -224,13 +235,15 @@ func TestPromHistoryStreamSpoolUnavailable(t *testing.T) {
 		return out
 	}
 	want := fetch()
-	if want.Code != http.StatusOK || want.Body.Len() <= selectBatchBytes {
+	if want.Code != http.StatusOK || want.Body.Len() <= selectBatchBytes ||
+		want.Header().Get(promSelectDecodedBytesHeader) != strconv.Itoa(want.Body.Len()) {
 		t.Fatalf("fixture did not exceed the batch: status %d, bytes %d", want.Code, want.Body.Len())
 	}
 
 	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
 	got := fetch()
-	if got.Code != want.Code || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) {
+	if got.Code != want.Code || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) ||
+		got.Header().Get(promSelectDecodedBytesHeader) != "" {
 		t.Fatalf("spool failure: status %d/%d, bytes %d/%d", got.Code, want.Code, got.Body.Len(), want.Body.Len())
 	}
 }
