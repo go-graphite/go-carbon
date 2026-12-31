@@ -75,7 +75,7 @@ func pinMoveDescriptor(ctx context.Context, stage, data, id string, size int64) 
 }
 
 func buildMoveNameIndex(ctx context.Context, data string, d v2part.Descriptor) ([]byte, error) {
-	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
 	if err != nil {
 		return nil, err
 	}
