@@ -39,6 +39,9 @@ func (s *sealedSource) Scan(ctx context.Context, id uint64, a Archive, from, unt
 		return nil
 	}
 	ranges, n := SlotRanges(a, from, until)
+	if n == 2 && archive == 0 {
+		return s.metric.sealed.ScanWrappedRawArchiveSamples(ctx, s.metric.name, ranges[0].From, ranges[1].Until, yield)
+	}
 	for _, r := range ranges[:n] {
 		err := s.metric.sealed.ScanArchiveSamples(ctx, s.metric.name, archive, r.From, r.Until, yield)
 		if err != nil {
