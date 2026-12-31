@@ -58,10 +58,13 @@ func marshalRenderProtoV2(metrics []response, wireSize int) []byte {
 			out = protowire.AppendVarint(out, uint64(n))
 			start = len(out)
 			out = out[:start+n]
-			if multi {
-				writeRenderProtoV2ValueBlocks(r.Values, packed, out[start:])
-			} else {
+			switch {
+			case !multi:
 				writeRenderProtoV2Values(r.Values, packed, out[start:])
+			case r.occupied != nil:
+				writeRenderProtoV2OccupiedBlocks(r.Values, r.occupied, packed, out[start:])
+			default:
+				writeRenderProtoV2ValueBlocks(r.Values, packed, out[start:])
 			}
 		}
 	}
@@ -94,6 +97,21 @@ func writeRenderProtoV2ValueBlocks(values []float64, packed, absent []byte) {
 			writeRenderProtoV2Values(values[:n], packed[:n*8], absent[:n])
 		}
 		values, packed, absent = values[n:], packed[n*8:], absent[n:]
+	}
+	writeRenderProtoV2Values(values, packed, absent)
+}
+
+// Occupied slots may also hold NaNs. An untouched block can be encoded
+// without loading its values, while touched blocks still use the NaN check.
+func writeRenderProtoV2OccupiedBlocks(values []float64, occupied []bool, packed, absent []byte) {
+	const n = renderProtoV2BlockPoints
+	for len(values) >= n {
+		if *(*[n]bool)(occupied) == ([n]bool{}) {
+			copy(absent[:n], renderProtoV2AbsentBlock.absent[:])
+		} else {
+			writeRenderProtoV2Values(values[:n], packed[:n*8], absent[:n])
+		}
+		values, occupied, packed, absent = values[n:], occupied[n:], packed[n*8:], absent[n:]
 	}
 	writeRenderProtoV2Values(values, packed, absent)
 }
