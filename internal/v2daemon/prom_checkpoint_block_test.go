@@ -1,10 +1,10 @@
 package v2daemon
 
 import (
+	"io"
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
@@ -19,13 +19,14 @@ import (
 )
 
 // Set GO_CARBON_TEST_PROM_BLOCK to a real TSDB block with enough distinct
-// float series to cross the previous aggregate checkpoint limit.
+// float series to cross the previous aggregate checkpoint limit. Set
+// GO_CARBON_TEST_PROM_IMAGE to reuse an image prepared from that series set.
 func TestPrometheusS3FullCheckpointRealBlock(t *testing.T) {
 	block := os.Getenv("GO_CARBON_TEST_PROM_BLOCK")
-	if block == "" {
-		t.Skip("set GO_CARBON_TEST_PROM_BLOCK to a TSDB block")
+	fixture := os.Getenv("GO_CARBON_TEST_PROM_IMAGE")
+	if block == "" && fixture == "" {
+		t.Skip("set GO_CARBON_TEST_PROM_BLOCK or GO_CARBON_TEST_PROM_IMAGE")
 	}
-	state := checkpointBlockState(t, block, 256<<20)
 
 	_, cfg := checkpointStoreTest(t)
 	writeIncrementTestSeal(t, cfg, 10, math.Float64bits(1))
@@ -36,9 +37,21 @@ func TestPrometheusS3FullCheckpointRealBlock(t *testing.T) {
 	require(t, err)
 	prior.close()
 
-	state.id, state.checkpointChain = p.id, frontier.Digest
 	anchor := prompart.IntakeCatalogAnchor{Scope: v2part.Digest{1}, Root: v2part.Digest{2}, Through: frontier.Checkpoint}
-	image, err := state.encodeFullCheckpoint(t.Context(), p.checkpointScope, frontier.Checkpoint, manifest, anchor)
+	var image *promCheckpointImage
+	if fixture == "" {
+		state := checkpointBlockState(t, block, 256<<20)
+		state.id, state.checkpointChain = p.id, frontier.Digest
+		image, err = state.encodeFullCheckpoint(t.Context(), p.checkpointScope, frontier.Checkpoint, manifest, anchor)
+	} else {
+		state := openCheckpointBlockFixture(t, fixture)
+		image, err = writePromCheckpointImage(t.Context(), p.checkpoints, func(out *promCheckpointImageOutput) {
+			writeFullCheckpointHeader(out, p.checkpointScope, p.id, frontier.Checkpoint, frontier.Digest, manifest, anchor)
+			if out.err == nil {
+				_, out.err = io.Copy(out.buf, state.stateReader())
+			}
+		})
+	}
 	require(t, err)
 	defer image.close()
 	if image.Size() <= 256<<20 {
@@ -53,18 +66,39 @@ func TestPrometheusS3FullCheckpointRealBlock(t *testing.T) {
 	require(t, err)
 	defer full.image.close()
 	restored := checkpointBlockStore(t.TempDir())
+	restored.id = p.id
 	require(t, restored.applyFullCheckpoint(t.Context(), full))
-	if !slices.Equal(restored.latest.names, state.latest.names) || !slices.Equal(restored.latest.keys, state.latest.keys) ||
-		restored.tenantMax["tenant"] != state.tenantMax["tenant"] || restored.checkpointChain != state.checkpointChain {
-		t.Fatal("restored dictionary, series order, tenant watermark or checkpoint link differs")
+	encoded, err := restored.encodeFullCheckpoint(t.Context(), p.checkpointScope, frontier.Checkpoint, manifest, anchor)
+	require(t, err)
+	defer encoded.close()
+	if encoded.Size() != image.Size() || encoded.digest != image.digest {
+		t.Fatal("restored state and boundary do not encode to the original image")
 	}
-	for i, key := range state.latest.keys {
-		want, got := state.latest.points[key], restored.latest.points[key]
-		if want.ref != got.ref || want.Timestamp != got.Timestamp || math.Float64bits(want.Value) != math.Float64bits(got.Value) {
-			t.Fatalf("restored point differs at series %d", i)
+	for i, key := range restored.latest.keys {
+		if restored.latest.points[key].ref != uint64(i+1) {
+			t.Fatalf("restored series reference differs at position %d", i)
 		}
 	}
-	t.Logf("published and restored %d bytes, %d distinct series and %d dictionary entries", image.Size(), len(state.latest.keys), len(state.latest.names))
+	t.Logf("published and restored %d bytes, %d distinct series and %d dictionary entries", image.Size(), len(restored.latest.keys), len(restored.latest.names))
+}
+
+func openCheckpointBlockFixture(t *testing.T, path string) promFullCheckpoint {
+	t.Helper()
+	file, err := os.Open(path)
+	require(t, err)
+	t.Cleanup(func() { require(t, file.Close()) })
+	info, err := file.Stat()
+	require(t, err)
+	var scope v2part.Digest
+	var owner v2part.PartID
+	_, err = file.ReadAt(scope[:], int64(len(promFullCheckpointMagic)))
+	require(t, err)
+	_, err = file.ReadAt(owner[:], int64(len(promFullCheckpointMagic)+len(scope)))
+	require(t, err)
+	image := &promCheckpointImage{SectionReader: io.NewSectionReader(file, 0, info.Size())}
+	full, err := parsePromFullCheckpoint(t.Context(), image, scope, owner)
+	require(t, err)
+	return full
 }
 
 func checkpointBlockStore(dir string) *PrometheusStore {
