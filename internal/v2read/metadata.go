@@ -133,6 +133,10 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 				}
 			}
 			d, err := g.discover(ctx)
+			var mounted map[string]bool
+			if err == nil && g.parts.HasMounts() {
+				mounted, err = g.discoverMounted(ctx, d, visit)
+			}
 			if err == nil {
 				// Ordinary renders already have direct part lookups. Copied
 				// renders reuse the directory prepared for this publication.
@@ -144,6 +148,9 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 					g.cache.mu.Unlock()
 				}()
 				err = d.sealed.MetadataContext(ctx, func(n string, _ v2core.RollupPolicy, meta v2core.RollupMetadata) {
+					if _, seen := mounted[n]; seen {
+						return
+					}
 					if pending := d.metrics[n]; pending != nil {
 						meta = pending.meta
 					}
@@ -156,7 +163,9 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 				return
 			}
 			for n, m := range d.metrics {
-				visit(n, m.meta)
+				if _, seen := mounted[n]; !seen {
+					visit(n, m.meta)
+				}
 			}
 			slices.Sort(o.names)
 			o.names = slices.Compact(o.names)
@@ -182,6 +191,49 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 		}
 	}
 	return MergeNames(lists...), masks, nil
+}
+
+func (g *generation) discoverMounted(ctx context.Context, local *generation, visit func(string, v2core.RollupMetadata)) (map[string]bool, error) {
+	names, err := g.parts.MountedNames(ctx, g.snapshot)
+	if err != nil {
+		return nil, err
+	}
+	// Most moved names are visible without any lifecycle work. A pending
+	// write or a donor lifecycle flag sends just that name to exact lookup.
+	lookup := make([]string, 0, 256)
+	flush := func() error {
+		if len(lookup) == 0 {
+			return nil
+		}
+		exact, err := g.forNames(ctx, lookup, &g.reader.stages)
+		if err != nil {
+			return err
+		}
+		for _, name := range lookup {
+			if m := exact.lookup(name); m != nil {
+				visit(name, m.meta)
+			}
+		}
+		lookup = lookup[:0]
+		return nil
+	}
+	for name, lifecycle := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if local.metrics[name] != nil || lifecycle {
+			lookup = append(lookup, name)
+			if len(lookup) == cap(lookup) {
+				if err := flush(); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		_, meta, _ := local.sealed.LookupMetadata(name)
+		visit(name, meta)
+	}
+	return names, flush()
 }
 
 // MergeNames merges sorted, duplicate-free lists into one sorted list, keeping

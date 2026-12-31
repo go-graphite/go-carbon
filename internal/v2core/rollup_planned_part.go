@@ -84,8 +84,15 @@ func newPlannedRollupWriter(path string, spec v2part.Spec, generation uint64) (*
 			_ = w.Abort()
 			return nil, err
 		}
+	} else {
+		w.IndexNames(rollupNameLifecycle)
 	}
 	return w, nil
+}
+
+func rollupNameLifecycle(value []byte) (bool, error) {
+	meta, _, err := decodeRollupMetadataHeader(value)
+	return meta.Expired || meta.ResetOrder != 0 || meta.BaselineOrder != 0, err
 }
 
 func summarySealRecord(prior, r *sealrollup.Record) bool {

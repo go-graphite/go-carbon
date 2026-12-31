@@ -118,8 +118,8 @@ func TestRollupGroupPackingArenaAndAbort(t *testing.T) {
 		// Planned sealing adds the exact inventory and expiry bounds to the
 		// descriptor; the generic portable writer (no expiry: never retired by
 		// age) stays backward compatible. Seals use the fast Zstd level and
-		// portable parts the rest level, so only size and hash differ, and
-		// both decode to the same records.
+		// portable parts the rest level, so their physical coordinates, size
+		// and hash differ. Both decode to the same records.
 		if fd.Coverage.MaxExpiry == 0 {
 			t.Fatal("planned seal omitted expiry bounds")
 		}
@@ -127,6 +127,11 @@ func TestRollupGroupPackingArenaAndAbort(t *testing.T) {
 		sd.VShards = fd.VShards
 		sd.Coverage.MinExpiry, sd.Coverage.MaxExpiry = fd.Coverage.MinExpiry, fd.Coverage.MaxExpiry
 		sd.SHA256, sd.Bytes = fd.SHA256, fd.Bytes
+		if sd.NameIndex != nil && fd.NameIndex != nil {
+			index := *sd.NameIndex
+			index.Offset = fd.NameIndex.Offset
+			sd.NameIndex = &index
+		}
 		if !same || !reflect.DeepEqual(fd, sd) {
 			t.Fatal("planned spec changed portable part records/descriptor")
 		}

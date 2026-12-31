@@ -162,9 +162,8 @@ func NewRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, prior *Ro
 	if identities == nil {
 		identities = &PolicyCatalog{}
 	}
-	// Opened parts exist only for stores without copied parts. With them and
-	// no legacy rows, the directory and its record reads use only registry-held
-	// parts and the inventory, so snapshot may be nil.
+	// With opened parts, this directory enumerates the local sealed inventory.
+	// Indexed mounts use a separate name projection over the same publication.
 	opened, _ := ctx.Value(openedPartsContext{}).(*OpenedRollupParts)
 	if opened == nil {
 		// Copy presence is fixed for the lifetime of a pinned snapshot.
@@ -855,7 +854,7 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 					seen[d.SHA256] = true
 					exact = append(exact, *d)
 				}
-			} else {
+			} else if part.part.imported == nil {
 				complete = false
 			}
 		}
@@ -1362,46 +1361,18 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 					if err = decodeErr; err != nil {
 						return nil, err
 					}
-					catalog := out.sourceIdentities[origin]
-					if catalog == nil && prior != nil {
-						catalog = prior.sourceIdentities[origin]
-					}
-					if catalog == nil {
-						catalog = &PolicyCatalog{numericSlots: make(map[uint64]int)}
-					}
-					out.sourceIdentities[origin] = catalog
-					// A donor's packed ID names its group by the donor's index.
-					if IsPackedID(meta.ID) {
-						gi, _, _ := UnpackID(meta.ID)
-						if err = catalog.placeGroup(gi, key.Group); err != nil {
-							return nil, err
-						}
-					}
-					h, err := catalog.intern(meta.ID, string(key.Metric), meta.Policy)
+					state, err := out.copiedMetric(part, key, meta, prior)
 					if err != nil {
 						return nil, err
 					}
-					if key.ByID {
-						h.dictID.Store(key.Local + 1)
-					}
-					policy := h.rollupPolicy()
-					if (meta.Version < 1 || meta.Version > 4) || meta.ID == 0 || meta.Frontier.Order == 0 || policy.Name != key.Metric || policy.Group != key.Group {
-						return nil, errors.New("invalid rollup metadata")
-					}
-					if (meta.Version == 1 && (meta.ResetOrder != 0 || meta.Expired)) || meta.Version < 4 && meta.ResetOrder > meta.Frontier.Order || (meta.Expired && meta.Version < 4 && meta.ResetOrder != meta.Frontier.Order) {
-						return nil, errors.New("invalid rollup reset frontier")
-					}
-					if h.policy.prepared.Digest() != meta.Frontier.Policy {
-						return nil, errors.New("rollup policy/frontier mismatch")
-					}
-					name := string(policy.Name)
+					name := string(key.Metric)
 					if part.first == "" || name < part.first {
 						part.first = name
 					}
 					if name > part.last {
 						part.last = name
 					}
-					part.metrics[name] = &readPartMetric{part: part, readMetricState: readMetricState{PolicyIdentity: h, meta: compactMetadata(meta)}}
+					part.metrics[name] = &readPartMetric{part: part, readMetricState: state}
 					// The last 16 bytes are archive, physical slot and ordinal.
 					it.SeekGE(v2part.PrefixEnd(encoded[:len(encoded)-partKeyTail(key.ByID)]))
 				}
@@ -1412,33 +1383,8 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 			mounted := part.imported != nil && part.imported.Mount != ""
 			out.hasMounted = out.hasMounted || mounted
 			for name, p := range part.metrics {
-				m := out.metrics[name]
-				if m == nil {
-					m = &snapshotMetric{latest: p.readMetricState}
-					out.moves[m] = &snapshotMove{origin: p.part.origin, origins: map[partOrigin]sourceMetadata{}}
-					out.metrics[name] = m
-				}
-				out.partOverrides[m] = append(out.partOverrides[m], p)
-				if m.latest.policy.Group != p.policy.Group || !bytes.Equal(m.latest.definitionBytes(), p.definitionBytes()) {
-					return nil, errors.New("inconsistent rollup identity/policy")
-				}
-				out.moves[m].copied = out.moves[m].copied || p.part.origin.Class == CopiedPart
-				if mounted {
-					out.moves[m].mounted = true
-				}
-				old, seen := out.moves[m].origins[p.part.origin]
-				if seen && old.ID != p.id {
-					return nil, errors.New("source changed numeric metric identity")
-				}
-				if !seen || p.meta.after(old.metricMetadata) {
-					out.moves[m].origins[p.part.origin] = sourceMetadata{ID: p.id, metricMetadata: p.meta}
-				}
-				newer, err := newerSource(p.part.origin, p.meta.Frontier.Order, out.moves[m].origin, m.latest.meta.Frontier.Order)
-				if err != nil {
+				if err := out.addCopiedMetric(name, p); err != nil {
 					return nil, err
-				}
-				if newer || (p.part.origin == out.moves[m].origin && p.meta.Frontier.Order == m.latest.meta.Frontier.Order && p.meta.after(m.latest.meta)) {
-					m.latest, out.moves[m].origin = p.readMetricState, p.part.origin
 				}
 			}
 			part.metrics = nil
@@ -1454,6 +1400,74 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 		return nil, err
 	}
 	return out, nil
+}
+
+func (s *RollupSnapshot) copiedMetric(part *readPart, key v2part.Key, meta RollupMetadata, prior *RollupSnapshot) (readMetricState, error) {
+	catalog := s.sourceIdentities[part.origin]
+	if catalog == nil && prior != nil {
+		catalog = prior.sourceIdentities[part.origin]
+	}
+	if catalog == nil {
+		catalog = &PolicyCatalog{numericSlots: make(map[uint64]int)}
+	}
+	s.sourceIdentities[part.origin] = catalog
+	// A donor's packed ID names its group by the donor's index.
+	if IsPackedID(meta.ID) {
+		gi, _, _ := UnpackID(meta.ID)
+		if err := catalog.placeGroup(gi, key.Group); err != nil {
+			return readMetricState{}, err
+		}
+	}
+	h, err := catalog.intern(meta.ID, string(key.Metric), meta.Policy)
+	if err != nil {
+		return readMetricState{}, err
+	}
+	if key.ByID {
+		h.dictID.Store(key.Local + 1)
+	}
+	policy := h.rollupPolicy()
+	if (meta.Version < 1 || meta.Version > 4) || meta.ID == 0 || meta.Frontier.Order == 0 || policy.Name != key.Metric || policy.Group != key.Group {
+		return readMetricState{}, errors.New("invalid rollup metadata")
+	}
+	if (meta.Version == 1 && (meta.ResetOrder != 0 || meta.Expired)) || meta.Version < 4 && meta.ResetOrder > meta.Frontier.Order || (meta.Expired && meta.Version < 4 && meta.ResetOrder != meta.Frontier.Order) {
+		return readMetricState{}, errors.New("invalid rollup reset frontier")
+	}
+	if h.policy.prepared.Digest() != meta.Frontier.Policy {
+		return readMetricState{}, errors.New("rollup policy/frontier mismatch")
+	}
+	return readMetricState{PolicyIdentity: h, meta: compactMetadata(meta)}, nil
+}
+
+func (s *RollupSnapshot) addCopiedMetric(name string, p *readPartMetric) error {
+	m := s.metrics[name]
+	if m == nil {
+		m = &snapshotMetric{latest: p.readMetricState}
+		s.moves[m] = &snapshotMove{origin: p.part.origin, origins: map[partOrigin]sourceMetadata{}}
+		s.metrics[name] = m
+	}
+	s.partOverrides[m] = append(s.partOverrides[m], p)
+	if m.latest.policy.Group != p.policy.Group || !bytes.Equal(m.latest.definitionBytes(), p.definitionBytes()) {
+		return errors.New("inconsistent rollup identity/policy")
+	}
+	s.moves[m].copied = s.moves[m].copied || p.part.origin.Class == CopiedPart
+	if p.part.imported != nil && p.part.imported.Mount != "" {
+		s.moves[m].mounted = true
+	}
+	old, seen := s.moves[m].origins[p.part.origin]
+	if seen && old.ID != p.id {
+		return errors.New("source changed numeric metric identity")
+	}
+	if !seen || p.meta.after(old.metricMetadata) {
+		s.moves[m].origins[p.part.origin] = sourceMetadata{ID: p.id, metricMetadata: p.meta}
+	}
+	newer, err := newerSource(p.part.origin, p.meta.Frontier.Order, s.moves[m].origin, m.latest.meta.Frontier.Order)
+	if err != nil {
+		return err
+	}
+	if newer || (p.part.origin == s.moves[m].origin && p.meta.Frontier.Order == m.latest.meta.Frontier.Order && p.meta.after(m.latest.meta)) {
+		m.latest, s.moves[m].origin = p.readMetricState, p.part.origin
+	}
+	return nil
 }
 
 // Resets are source-local counters too. A receiver reset also masks all donor

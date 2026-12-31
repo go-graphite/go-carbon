@@ -1088,7 +1088,14 @@ func (r *coreRollups) recover(gc *sealedPartGC) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	var mounts []*partImport
 	if copied {
+		mounts, err = readIndexedMounts(snapshot)
+		if err != nil {
+			return false, err
+		}
+	}
+	if copied && len(mounts) == 0 {
 		r.mounts, err = readMounts(snapshot)
 		if err != nil {
 			return false, err
@@ -1119,7 +1126,16 @@ func (r *coreRollups) recover(gc *sealedPartGC) (bool, error) {
 		}
 		return true, nil
 	}
-	iter, err := newArchiveIterSelected(context.Background(), snapshot, rollupScanBounds(), nil, inventory.descriptors()...)
+	ctx := context.Background()
+	if len(mounts) != 0 {
+		// The receipt verified the mounted records. Only the receiver's
+		// external seals contain local reducer state.
+		for _, mount := range mounts {
+			r.mounts = append(r.mounts, mount.Descriptor)
+		}
+		ctx = context.WithValue(ctx, archiveExternalOnlyContext{}, true)
+	}
+	iter, err := newArchiveIterSelected(ctx, snapshot, rollupScanBounds(), nil, inventory.descriptors()...)
 	if err != nil {
 		return false, err
 	}

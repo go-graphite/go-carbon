@@ -245,11 +245,13 @@ func ingestCopiedPart(ctx context.Context, db *pebble.DB, dir, path string, key,
 
 type copiedPartIngest struct {
 	coreKV
-	path string
+	path    string
+	indexed *v2part.Descriptor
 }
 
 // Every input data SST must have a disjoint key range. A single catalog SST
-// records all their bindings in the same manifest edit as the data files.
+// records all their bindings in the same manifest edit as the data files and
+// the optional mounted name index SST.
 func ingestCopiedParts(ctx context.Context, db *pebble.DB, dir string, parts []copiedPartIngest, firstLinked func()) (int64, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return 0, err
@@ -259,7 +261,8 @@ func ingestCopiedParts(ctx context.Context, db *pebble.DB, dir string, parts []c
 		return 0, err
 	}
 	defer os.RemoveAll(stage)
-	paths := make([]string, 0, len(parts)+1)
+	paths := make([]string, 0, len(parts)+2)
+	var indexes []copiedPartIngest
 	for i, p := range parts {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -269,6 +272,10 @@ func ingestCopiedParts(ctx context.Context, db *pebble.DB, dir string, parts []c
 			return 0, err
 		}
 		paths = append(paths, data)
+		if p.indexed != nil && p.indexed.NameIndex != nil {
+			p.path = data
+			indexes = append(indexes, p)
+		}
 		if i == 0 && firstLinked != nil {
 			firstLinked()
 		}
@@ -292,11 +299,46 @@ func ingestCopiedParts(ctx context.Context, db *pebble.DB, dir string, parts []c
 	if err != nil {
 		return 0, err
 	}
+	paths = append(paths, catalog)
+	n := info.Size()
+	if len(indexes) != 0 {
+		index := filepath.Join(stage, "mount-names.sst")
+		size, err := writeMountNameIndexes(ctx, index, indexes)
+		if err != nil {
+			return 0, err
+		}
+		paths = append(paths, index)
+		n += size
+	}
 	if err = ctx.Err(); err != nil {
 		return 0, err
 	}
-	if err = db.Ingest(append(paths, catalog)); err != nil {
+	if err = db.Ingest(paths); err != nil {
 		return 0, fmt.Errorf("install copied part: %w", err)
+	}
+	return n, nil
+}
+
+func writeMountNameIndexes(ctx context.Context, path string, parts []copiedPartIngest) (int64, error) {
+	slices.SortFunc(parts, func(a, b copiedPartIngest) int {
+		return bytes.Compare(a.indexed.SHA256[:], b.indexed.SHA256[:])
+	})
+	f, err := vfs.Default.Create(path)
+	if err != nil {
+		return 0, err
+	}
+	w := sstable.NewWriter(objstorageprovider.NewFileWritable(f), sstable.WriterOptions{})
+	for _, part := range parts {
+		if err := copyMountNameIndex(ctx, w, part.path, *part.indexed); err != nil {
+			return 0, errors.Join(err, w.Close())
+		}
+	}
+	if err := w.Close(); err != nil {
+		return 0, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
 	}
 	return info.Size(), nil
 }

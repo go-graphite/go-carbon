@@ -18,6 +18,7 @@ import (
 var rollupDirectoryKey = []byte{255, 'V', '2', 'D', 0}
 
 type archiveDirectoryContext struct{}
+type archiveExternalOnlyContext struct{}
 
 // WithRollupDirectory selects the local installation of a pinned manifest.
 // This is useful for read-only copies; portable descriptors contain no paths.
@@ -97,15 +98,17 @@ func newArchiveIterSelected(ctx context.Context, snapshot *pebble.Snapshot, opts
 			_ = out.Close()
 		}
 	}()
-	legacy, err := snapshot.NewIter(opts)
-	if err != nil {
-		return nil, err
-	}
 	var upper []byte
 	if opts != nil {
 		upper = opts.UpperBound
 	}
-	out.iterators = append(out.iterators, newHeaderCursor(legacy, upper))
+	if ctx.Value(archiveExternalOnlyContext{}) == nil {
+		legacy, err := snapshot.NewIter(opts)
+		if err != nil {
+			return nil, err
+		}
+		out.iterators = append(out.iterators, newHeaderCursor(legacy, upper))
+	}
 	directory, _ := ctx.Value(archiveDirectoryContext{}).(string)
 	if directory == "" {
 		value, closer, e := snapshot.Get(rollupDirectoryKey)

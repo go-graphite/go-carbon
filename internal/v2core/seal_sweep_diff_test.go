@@ -374,7 +374,11 @@ func sealSweepCapture(plan coreSealPlan, err error, dir, side string, seal int, 
 			return o, rerr
 		}
 		_ = os.Remove(path)
-		o.bytes, o.descs = append(o.bytes, b), append(o.descs, fmt.Sprintf("%+v", d))
+		descriptor, err := d.MarshalBinary()
+		if err != nil {
+			return o, err
+		}
+		o.bytes, o.descs = append(o.bytes, b), append(o.descs, string(descriptor))
 	}
 	return o, nil
 }

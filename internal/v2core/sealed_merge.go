@@ -690,6 +690,8 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 		if err = writer.IDKeyed(generation); err != nil {
 			return v2part.Descriptor{}, err
 		}
+	} else {
+		writer.IndexNames(rollupNameLifecycle)
 	}
 	limit, err := mergeMaxBytes()
 	if err != nil {

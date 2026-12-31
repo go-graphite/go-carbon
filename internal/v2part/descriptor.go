@@ -83,6 +83,14 @@ type Descriptor struct {
 	// DictGeneration is the name dictionary generation an ID-keyed part (schema
 	// IDFileVersion) needs; zero for name-keyed parts.
 	DictGeneration uint64 `json:",omitempty"`
+	// NameIndex is an optional byte range in the immutable SST. It carries
+	// discovery names and a bit identifying envelopes with lifecycle state.
+	NameIndex *NameIndexRange `json:",omitempty"`
+}
+
+type NameIndexRange struct {
+	Offset uint64
+	Bytes  uint64
 }
 
 func validateSpec(s Spec) error {
@@ -150,6 +158,10 @@ func (d Descriptor) validate() error {
 	}
 	if d.Bytes == 0 || d.SHA256 == (Digest{}) || d.Coverage.Names == 0 || d.Coverage.Records < d.Coverage.Names {
 		return errors.New("empty part descriptor")
+	}
+	if index := d.NameIndex; index != nil && (byID || d.Encoding != DenseEncoding || index.Offset == 0 ||
+		index.Offset >= d.Bytes || index.Bytes < d.Coverage.Names || index.Bytes >= d.Bytes-index.Offset) {
+		return errors.New("invalid part name index range")
 	}
 	first, err := DecodeKey(d.FirstKey)
 	if err != nil {

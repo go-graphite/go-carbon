@@ -104,6 +104,8 @@ type denseSSTWriter struct {
 	blocks                      uint64
 	level, blockSize            int
 	err                         error
+	nameIndex                   []byte
+	nameIndexRange              NameIndexRange
 }
 
 func newDenseSSTWriter(out *hashedOutput) (*denseSSTWriter, error) {
@@ -211,6 +213,15 @@ func (w *denseSSTWriter) Close() (err error) {
 		return err
 	}
 	dataSize := w.out.n
+	if len(w.nameIndex) != 0 {
+		// Pebble ignores this auxiliary block. The descriptor addresses its
+		// bytes, so opening the SST never reads them into its block cache.
+		offset, length, err := w.block(w.nameIndex, false)
+		if err != nil {
+			return err
+		}
+		w.nameIndexRange = NameIndexRange{Offset: offset, Bytes: length}
+	}
 	indexOffset, indexLength, err := w.block(w.work.index.finish(), true)
 	if err != nil {
 		return err

@@ -782,6 +782,13 @@ type DenseWriter struct {
 	closed      bool
 	orders      OrderEncoding
 	legacyKinds bool
+	nameIndex   func([]byte) (bool, error)
+}
+
+// IndexNames records GCP3 names and the caller's lifecycle bit in the part.
+// Call before adding records. ID-keyed parts already have a dictionary.
+func (w *DenseWriter) IndexNames(lifecycle func([]byte) (bool, error)) {
+	w.nameIndex = lifecycle
 }
 
 // OrderEncoding selects the exact seal, exact merge, or certified summary codec.
@@ -920,6 +927,19 @@ func (w *DenseWriter) flushWith(envelope []byte) error {
 // setEnvelope writes metric's envelope k: folded into the pending run when
 // that run is the metric's last, else as its own KV at key.
 func (w *DenseWriter) setEnvelope(key []byte, k Key, value []byte) error {
+	if w.nameIndex != nil && !k.ByID {
+		lifecycle, err := w.nameIndex(value)
+		if err != nil {
+			return err
+		}
+		word := uint64(len(k.Metric)) << 1
+		if lifecycle {
+			word |= 1
+		}
+		table := w.writer.sst.(*denseSSTWriter)
+		table.nameIndex = binary.AppendUvarint(table.nameIndex, word)
+		table.nameIndex = append(table.nameIndex, k.Metric...)
+	}
 	if w.fold && len(value) > 0 && (len(w.records) > 0 || w.rawPending) && SameMetric(w.key, k) {
 		return w.flushWith(value)
 	}
@@ -1379,7 +1399,11 @@ func (w *DenseWriter) Close() (Descriptor, error) {
 	if w.err != nil {
 		return Descriptor{}, errors.Join(w.err, w.Abort())
 	}
-	return w.writer.Close()
+	d, err := w.writer.Close()
+	if index := w.writer.sst.(*denseSSTWriter).nameIndexRange; err == nil && index.Bytes != 0 {
+		d.NameIndex = &index
+	}
+	return d, err
 }
 
 // ReadExpanded reconstructs the exact published singleton keys/values for

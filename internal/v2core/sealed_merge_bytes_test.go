@@ -167,7 +167,11 @@ func mergeByteDifferentialCase(t *testing.T, seed uint64, group v2part.Group, su
 			t.Fatal(e)
 		}
 		_, _ = sum.Write(b)
-		_, _ = fmt.Fprintf(sum, "%+v\n", d)
+		descriptor, e := d.MarshalBinary()
+		if e != nil {
+			t.Fatal(e)
+		}
+		_, _ = sum.Write(descriptor)
 		writeDecodedPart(t, decoded, path, d)
 		if e = os.Rename(path, filepath.Join(dir, "parts", hex.EncodeToString(d.SHA256[:])+".sst")); e != nil {
 			t.Fatal(e)
