@@ -1276,10 +1276,25 @@ uloop:
 			})
 		}
 
-		if listener.updateFileList(dir, cacheMetricNames, quotaAndUsageStatTicker) {
-			listener.logger.Info("file list updated with cache, starting a new scan immediately")
-			listener.updateFileList(dir, cacheMetricNames, quotaAndUsageStatTicker)
-		}
+		listener.updateScheduledFileList(dir, cacheMetricNames, quotaAndUsageStatTicker)
+	}
+}
+
+func (listener *CarbonserverListener) updateScheduledFileList(dir string, cacheMetricNames map[string]struct{}, quotaAndUsageStatTicker <-chan time.Time) {
+	previous := listener.CurrentFileIndex()
+	if listener.updateFileList(dir, cacheMetricNames, quotaAndUsageStatTicker) {
+		listener.logger.Info("file list updated with cache, starting a new scan immediately")
+		listener.updateFileList(dir, cacheMetricNames, quotaAndUsageStatTicker)
+	}
+	if listener.scanTicker == nil || !listener.UsesSharedCatalogIndex() {
+		return
+	}
+	current := listener.CurrentFileIndex()
+	if current != nil && current.trieIdx != nil && current.trieIdx.snapshot != nil &&
+		(previous == nil || current.trieIdx != previous.trieIdx) {
+		// A full mapped build can outlast scan-frequency. Let quota/accounting
+		// ticks run and wait a full interval before the next periodic scan.
+		listener.scanTicker.Reset(listener.scanFrequency)
 	}
 }
 
@@ -3407,13 +3422,13 @@ func getWithCache(logger *zap.Logger, cache expireCache, key string, expire int3
 func (listener *CarbonserverListener) PauseIndexUpdates() {
 	listener.indexPaused.Store(true)
 	listener.indexStopOnce.Do(func() {
-		if listener.scanTicker != nil {
-			listener.scanTicker.Stop()
-		}
 		if listener.exitChan != nil {
 			close(listener.exitChan)
 		}
 		listener.indexWorkers.Wait()
+		if listener.scanTicker != nil {
+			listener.scanTicker.Stop()
+		}
 	})
 }
 

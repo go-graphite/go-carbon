@@ -2,6 +2,7 @@ package carbonserver
 
 import (
 	"bytes"
+	"compress/gzip"
 	"container/heap"
 	"context"
 	"errors"
@@ -22,6 +23,16 @@ import (
 // as the filesystem walk, so the existing compact FST stays usable at scale.
 const incrementalIndexRunBytes = 64 << 20
 const incrementalIndexFanIn = 32
+
+// Runs are private to a single rebuild and can be compressed faster than the
+// published cache. They are read back by the normal FLCv2 parser.
+func newIncrementalIndexRun(path string) (*fileListCacheV2, error) {
+	cache, err := newFileListCache(path, FLCVersion2, 'w', gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+	return cache.(*fileListCacheV2), nil
+}
 
 func (listener *CarbonserverListener) SetIncrementalIndexScratch(directory string) {
 	listener.incrementalIndexDir = directory
@@ -122,15 +133,15 @@ func (u *fileListUpdate) compactIncrementalRuns(runs []string, directory string)
 		for first := 0; first < len(runs); first += incrementalIndexFanIn {
 			group := runs[first:min(first+incrementalIndexFanIn, len(runs))]
 			name := filepath.Join(directory, fmt.Sprintf("merge-%d-%d.flc", len(runs), first))
-			writer, err := NewFileListCache(name, FLCVersion2, 'w')
+			writer, err := newIncrementalIndexRun(name)
 			if err != nil {
 				return nil, err
 			}
-			err = mergeIncrementalEntries(group, func(entry *FLCEntry) error {
+			err = mergeIncrementalRecords(group, func(record *incrementalIndexCursor) error {
 				if u.cancelled() {
 					return context.Canceled
 				}
-				return writer.Write(entry)
+				return writeFLCv2Record(writer, record.path, &record.entry)
 			})
 			err = errors.Join(err, writer.Close())
 			if err != nil {
@@ -146,8 +157,8 @@ func (u *fileListUpdate) compactIncrementalRuns(runs []string, directory string)
 	return runs, nil
 }
 
-func metricFromVirtualPath(path string) string {
-	result := []byte(path[1 : len(path)-4])
+func metricFromVirtualPath[P string | []byte](path P) string {
+	result := append([]byte(nil), path[1:len(path)-4]...)
 	for i, b := range result {
 		if b == '/' {
 			result[i] = '.'
@@ -172,7 +183,7 @@ func (u *fileListUpdate) incrementalCatalogRuns(db *store.Store, directory strin
 		}
 		sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].key, entries[j].key) < 0 })
 		path := filepath.Join(directory, fmt.Sprintf("catalog-%06d.flc", len(paths)))
-		writer, err := NewFileListCache(path, FLCVersion2, 'w')
+		writer, err := newIncrementalIndexRun(path)
 		if err != nil {
 			return err
 		}
@@ -243,13 +254,16 @@ func (u *fileListUpdate) incrementalCatalogRuns(db *store.Store, directory strin
 type incrementalIndexCursor struct {
 	reader   FileListCache
 	entry    FLCEntry
+	path     []byte
 	key      []byte
 	priority int
 }
 
 func (c *incrementalIndexCursor) next() error {
-	if reader, ok := c.reader.(interface{ readInto(*FLCEntry) error }); ok {
-		if err := reader.readInto(&c.entry); err != nil {
+	if reader, ok := c.reader.(*fileListCacheV2); ok {
+		var err error
+		c.path, err = reader.readRecord(&c.entry)
+		if err != nil {
 			return err
 		}
 	} else {
@@ -258,9 +272,10 @@ func (c *incrementalIndexCursor) next() error {
 			return err
 		}
 		c.entry = *entry
+		c.path = append(c.path[:0], entry.Path...)
 	}
 	var err error
-	c.key, err = encodeSnapshotPath(c.key, c.entry.Path)
+	c.key, err = encodeSnapshotPath(c.key, c.path)
 	return err
 }
 
@@ -285,7 +300,16 @@ func (h *incrementalIndexHeap) Pop() any {
 
 // Inputs are sorted by encodeSnapshotPath. Later inputs win duplicate paths,
 // so a durable shared entry replaces an original pending asynchronous unlink.
-func mergeIncrementalEntries(paths []string, emit func(*FLCEntry) error) (err error) {
+func mergeIncrementalEntries(paths []string, emit func(*FLCEntry) error) error {
+	return mergeIncrementalRecords(paths, func(record *incrementalIndexCursor) error {
+		record.entry.Path = string(record.path)
+		return emit(&record.entry)
+	})
+}
+
+// mergeIncrementalRecords lends each record to emit until it returns, including
+// the reader's path buffer and the encoded key already used by the merge.
+func mergeIncrementalRecords(paths []string, emit func(*incrementalIndexCursor) error) (err error) {
 	var readers []FileListCache
 	defer func() {
 		for _, reader := range readers {
@@ -309,19 +333,20 @@ func mergeIncrementalEntries(paths []string, emit func(*FLCEntry) error) (err er
 	}
 	var previous []byte
 	for len(queue) > 0 {
-		cursor := heap.Pop(&queue).(*incrementalIndexCursor)
+		cursor := queue[0]
 		if !bytes.Equal(previous, cursor.key) {
-			if err := emit(&cursor.entry); err != nil {
+			if err := emit(cursor); err != nil {
 				return err
 			}
 			previous = append(previous[:0], cursor.key...)
 		}
 		if err := cursor.next(); errors.Is(err, io.EOF) {
-			continue
+			heap.Pop(&queue)
 		} else if err != nil {
 			return err
+		} else {
+			heap.Fix(&queue, 0)
 		}
-		heap.Push(&queue, cursor)
 	}
 	return nil
 }

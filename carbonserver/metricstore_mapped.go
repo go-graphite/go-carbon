@@ -145,23 +145,24 @@ func (l *CarbonserverListener) loadMappedMetricStoreCatalog(db *store.Store) (_ 
 		return nil, err
 	}
 	defer cache.Abort()
+	cacheV2 := cache.(*fileListCacheV2)
 	writer, err := newIndexSnapshotWriter(l.fileListCache, l.storageFilesystemPath())
 	if err != nil {
 		return nil, err
 	}
 	defer writer.abort()
 	index := &fileIndex{details: make(map[string]*protov3.MetricDetails), accessTimes: make(map[string]int64)}
-	err = mergeIncrementalEntries(runs, func(entry *FLCEntry) error {
+	err = mergeIncrementalRecords(runs, func(record *incrementalIndexCursor) error {
 		if u.cancelled() {
 			return context.Canceled
 		}
-		if err := cache.Write(entry); err != nil {
+		if err := writeFLCv2Record(cacheV2, record.path, &record.entry); err != nil {
 			return err
 		}
 		if l.internalStatsDir != "" {
-			index.details[metricFromVirtualPath(entry.Path)] = &protov3.MetricDetails{Size: entry.LogicalSize}
+			index.details[metricFromVirtualPath(record.path)] = &protov3.MetricDetails{Size: record.entry.LogicalSize}
 		}
-		return writer.append(entry)
+		return writer.appendWithKey(&record.entry, record.key)
 	})
 	if err != nil {
 		return nil, err
