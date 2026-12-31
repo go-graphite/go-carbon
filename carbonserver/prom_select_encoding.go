@@ -59,6 +59,12 @@ var selectZstdWriters = sync.Pool{New: func() any {
 }}
 
 func writePromSelectResponse(ctx context.Context, w http.ResponseWriter, compressed bool, write func(io.Writer) error) error {
+	if timed, ok := w.(*promWriteTimeoutWriter); ok {
+		// A Select can take several write windows to send. Bound each write
+		// and keep the request deadline as the ceiling for the whole stream.
+		timed.streaming = true
+		timed.requestDeadline, _ = ctx.Deadline()
+	}
 	if !compressed {
 		return write(w)
 	}

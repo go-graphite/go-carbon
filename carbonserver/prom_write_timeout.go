@@ -42,13 +42,22 @@ func (listener *CarbonserverListener) withPromWriteTimeout(next http.HandlerFunc
 
 type promWriteTimeoutWriter struct {
 	http.ResponseWriter
-	controller *http.ResponseController
-	timeout    time.Duration
+	controller      *http.ResponseController
+	timeout         time.Duration
+	streaming       bool
+	requestDeadline time.Time
 }
 
 func (w *promWriteTimeoutWriter) start() {
-	if w.controller != nil {
-		_ = w.controller.SetWriteDeadline(time.Now().Add(w.timeout))
+	if w.controller == nil {
+		return
+	}
+	deadline := time.Now().Add(w.timeout)
+	if !w.requestDeadline.IsZero() && w.requestDeadline.Before(deadline) {
+		deadline = w.requestDeadline
+	}
+	_ = w.controller.SetWriteDeadline(deadline)
+	if !w.streaming {
 		w.controller = nil
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NYTimes/gziphandler"
@@ -232,6 +233,91 @@ func TestPromWriteTimeoutStalledClient(t *testing.T) {
 	}
 	if _, err := io.Copy(io.Discard, res.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("truncated response returned %v", err)
+	}
+}
+
+type promTimeoutTestPipeWriter struct {
+	*httptest.ResponseRecorder
+	conn net.Conn
+}
+
+func (w promTimeoutTestPipeWriter) SetWriteDeadline(deadline time.Time) error {
+	return w.conn.SetWriteDeadline(deadline)
+}
+
+func (w promTimeoutTestPipeWriter) Write(body []byte) (int, error) {
+	return w.conn.Write(body)
+}
+
+func TestPromWriteTimeoutProgressingSelect(t *testing.T) {
+	key := labels.FromStrings("__name__", "test", "job", strings.Repeat("x", 48<<10))
+	rows := make([]prom.SelectSeries, 8)
+	for i := range rows {
+		rows[i] = prom.SelectSeries{Labels: key, Samples: []prom.SelectSample{{Timestamp: 1, Value: 1}}}
+	}
+	var want bytes.Buffer
+	selectMust(t, promwire.WriteSelectResponse(t.Context(), &want, rows))
+	source := promTimeoutTestSource{selectRows: func(context.Context) ([]prom.SelectSeries, error) {
+		return rows, nil
+	}}
+
+	for _, tc := range []struct {
+		name           string
+		requestTimeout time.Duration
+	}{
+		{name: "progressing reader"},
+		{name: "request deadline", requestTimeout: 2 * promTestWriteTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				listener := NewCarbonserverListener(nil)
+				listener.SetWriteTimeout(promTestWriteTimeout)
+				listener.SetRequestTimeout(tc.requestTimeout)
+				server := &http.Server{}
+				listener.httpServer = server
+				handler := promTimeoutTestMux(listener, source)
+				ctx := context.WithValue(t.Context(), http.ServerContextKey, server)
+				req := promTimeoutTestRequest(t, ctx, "http://localhost", promSelectPath, "identity")
+				client, conn := net.Pipe()
+				defer client.Close()
+				stopped := make(chan any, 1)
+				go func() {
+					defer conn.Close()
+					defer func() { stopped <- recover() }()
+					handler.ServeHTTP(promTimeoutTestPipeWriter{httptest.NewRecorder(), conn}, req)
+				}()
+
+				started := time.Now()
+				var got bytes.Buffer
+				buf := make([]byte, 16<<10)
+				for {
+					time.Sleep(promTestWriteTimeout / 8)
+					n, err := client.Read(buf)
+					got.Write(buf[:n])
+					if err == io.EOF {
+						break
+					}
+					selectMust(t, err)
+				}
+				stoppedWith := <-stopped
+				if tc.requestTimeout == 0 {
+					if stoppedWith != nil || !bytes.Equal(got.Bytes(), want.Bytes()) {
+						t.Fatalf("Select returned %d of %d bytes, panic = %v", got.Len(), want.Len(), stoppedWith)
+					}
+					if time.Since(started) <= promTestWriteTimeout {
+						t.Fatal("response completed within the initial write deadline")
+					}
+					return
+				}
+				if stoppedWith != http.ErrAbortHandler || got.Len() == 0 ||
+					got.Len() >= want.Len() || !bytes.HasPrefix(want.Bytes(), got.Bytes()) {
+					t.Fatalf("request deadline returned %d of %d bytes, panic = %v", got.Len(), want.Len(), stoppedWith)
+				}
+				if elapsed := time.Since(started); elapsed < tc.requestTimeout || elapsed > tc.requestTimeout+promTestWriteTimeout/8 {
+					t.Fatalf("response stopped at %v, request deadline %v", elapsed, tc.requestTimeout)
+				}
+			})
+		})
 	}
 }
 
