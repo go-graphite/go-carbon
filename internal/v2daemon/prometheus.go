@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prommetrics"
@@ -58,6 +59,7 @@ type PrometheusConfig struct {
 	blockPublishInterval  time.Duration
 	compactRetryDelay     time.Duration
 
+	CompactDataStorageClass           types.StorageClass
 	WriterSealCacheBytes              int64
 	IntakeCheckpointPrefix            string
 	IntakeCheckpointIncrementalWrites bool

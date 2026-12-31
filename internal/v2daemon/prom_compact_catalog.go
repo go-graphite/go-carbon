@@ -23,6 +23,9 @@ func (cfg PrometheusConfig) managedCompactReclaim() bool {
 
 // ValidateCompactCatalog is shared by check-config and store open.
 func (cfg PrometheusConfig) ValidateCompactCatalog() error {
+	if err := prompart.ValidateCompactDataStorageClass(cfg.CompactDataStorageClass); err != nil {
+		return err
+	}
 	if cfg.CompactExpiryWindow < 0 {
 		return errors.New("Prometheus compact-expiry-window must be non-negative")
 	}
@@ -32,6 +35,9 @@ func (cfg PrometheusConfig) ValidateCompactCatalog() error {
 	if cfg.CompactCatalogPrefix == "" {
 		if cfg.RequireManagedCompact {
 			return errors.New("managed compact enrollment requires compact-catalog-prefix")
+		}
+		if cfg.CompactDataStorageClass != "" {
+			return errors.New("Prometheus compact-data-storage-class requires compact-catalog-prefix")
 		}
 		return nil
 	}

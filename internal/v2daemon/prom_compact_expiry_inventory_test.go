@@ -16,7 +16,7 @@ import (
 )
 
 func TestPrometheusManagedCompactOrphanInventory(t *testing.T) {
-	x := makeCompactExpiryFixture(t, false)
+	x := makeCompactExpiryFixture(t, false, "")
 	p := x.p
 	sweep := func() error {
 		return p.catalogExpiry.SweepCompactOrphanRoots(t.Context(), p.verifyRemoteRecoveryBase)

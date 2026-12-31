@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/prompart"
@@ -38,14 +39,15 @@ type promWriteConfig struct {
 }
 
 type promRemoteRetentionConfig struct {
-	Mode                  prompart.S3RetentionMode    `toml:"mode,omitempty"`
-	CatalogPrefix         string                      `toml:"catalog-prefix,omitempty"`
-	CompactCatalogPrefix  string                      `toml:"compact-catalog-prefix,omitempty"`
-	RequireManagedCompact bool                        `toml:"require-managed-compact,omitempty"`
-	Window                *Duration                   `toml:"retention-window,omitempty"`
-	CompactExpiryWindow   *Duration                   `toml:"compact-expiry-window,omitempty"`
-	CompactMirror         *promCompactMirrorConfig    `toml:"compact-mirror,omitempty"`
-	CompactStock          *prompart.IntakeStockBudget `toml:"compact-stock,omitempty"`
+	Mode                    prompart.S3RetentionMode    `toml:"mode,omitempty"`
+	CatalogPrefix           string                      `toml:"catalog-prefix,omitempty"`
+	CompactCatalogPrefix    string                      `toml:"compact-catalog-prefix,omitempty"`
+	CompactDataStorageClass types.StorageClass          `toml:"compact-data-storage-class,omitempty"`
+	RequireManagedCompact   bool                        `toml:"require-managed-compact,omitempty"`
+	Window                  *Duration                   `toml:"retention-window,omitempty"`
+	CompactExpiryWindow     *Duration                   `toml:"compact-expiry-window,omitempty"`
+	CompactMirror           *promCompactMirrorConfig    `toml:"compact-mirror,omitempty"`
+	CompactStock            *prompart.IntakeStockBudget `toml:"compact-stock,omitempty"`
 }
 
 type promCompactMirrorConfig struct {
@@ -229,6 +231,7 @@ func (v *v2Config) promPublicationConfig() v2daemon.PrometheusConfig {
 	}
 	if options.RemoteRetention != nil {
 		cfg.CompactCatalogPrefix = options.RemoteRetention.CompactCatalogPrefix
+		cfg.CompactDataStorageClass = options.RemoteRetention.CompactDataStorageClass
 		cfg.RequireManagedCompact = options.RemoteRetention.RequireManagedCompact
 		cfg.CompactMirror = options.RemoteRetention.CompactMirror.readConfig()
 		cfg.CompactStock = options.RemoteRetention.CompactStock

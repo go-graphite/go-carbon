@@ -24,7 +24,7 @@ const (
 )
 
 func cloneCompactLooseMirror(src *journalObjectTestServer) *journalObjectTestServer {
-	mirror := &journalObjectTestServer{objects: make(map[string]journalObject), serverTime: src.retentionTime()}
+	mirror := &journalObjectTestServer{objects: make(map[string]journalObject), serverTime: src.retentionTime(), copyFrom: src}
 	sourcePrefix := "prom-query-catalog-v1/" + compactTestPrefix + "/"
 	destinationPrefix := "prom-query-catalog-v1/mirror-compact/"
 	sourceParts := "prom-pub-v1/" + hex.EncodeToString([]byte(sourcePrefix))

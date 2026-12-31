@@ -1614,6 +1614,9 @@ encoding-duration = "seconds"
 #
 # compact-catalog-prefix = "owner-a-archives"
 # Requires archive-interval, intake-checkpoint-prefix, and S3 block upload.
+# compact-data-storage-class = "GLACIER_IR"  # Optional for new compact sample objects.
+# Mirrors use the same class for new copies. S3 charges for retrieval and
+# at least 90 days of storage per object. Existing objects are left in place.
 # Use a separate catalog prefix. Publication covers verified local archives
 # from owner genesis. Existing unpublished archives are backfilled from
 # their committed seals and verified against the local archive.

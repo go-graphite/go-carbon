@@ -16,12 +16,14 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"golang.org/x/sync/errgroup"
 )
 
 // CompactCatalogCopy lists the exact immutable objects to copy. The caller
-// creates the objects without overwriting existing keys and then calls
+// creates the objects with CopyObjectInput (or equivalent conditional
+// writes using the specified storage classes) and then calls
 // CommitCompactCatalogCopy with the same attempt.
 type CompactCatalogCopy struct {
 	Root    string
@@ -31,6 +33,14 @@ type CompactCatalogCopy struct {
 
 type CompactCatalogCopyObject struct {
 	Source, Destination string
+	StorageClass        types.StorageClass
+}
+
+// CopyObjectInput creates the destination object without replacing an
+// existing key. CommitCompactCatalogCopy verifies the resulting closure,
+// including any objects left by an earlier attempt.
+func (o CompactCatalogCopyObject) CopyObjectInput(sourceBucket, destinationBucket string) *s3.CopyObjectInput {
+	return catalogCopyInput(sourceBucket, destinationBucket, o.Source, o.Destination, o.StorageClass)
 }
 
 // CompactCatalogCopyReceipt binds the source root to the independently
@@ -194,20 +204,24 @@ func (r *IntakeReclaimer) BeginCompactCatalogCopy(ctx context.Context, attempt s
 	ordered := slices.Sorted(maps.Keys(keys))
 	sourceRoot := catalogRoot + prefix + "/"
 	targetRoot := catalogRoot + m.copyPrefix + "/"
-	sourceShard := s3PublicationRoot + hex.EncodeToString([]byte(sourceRoot))
-	targetShard := s3PublicationRoot + hex.EncodeToString([]byte(targetRoot))
+	sourceShard := s3PublicationRoot + hex.EncodeToString([]byte(sourceRoot+"generation/"))
+	targetShard := s3PublicationRoot + hex.EncodeToString([]byte(targetRoot+"generation/"))
 	copyPlan = CompactCatalogCopy{Root: root.pointer.Root, Through: root.anchor(prefix, r.owner).Through,
 		Objects: make([]CompactCatalogCopyObject, 0, len(ordered))}
 	for _, key := range ordered {
-		var target string
+		object := CompactCatalogCopyObject{Source: key}
 		if suffix, ok := strings.CutPrefix(key, sourceRoot); ok {
-			target = targetRoot + suffix
+			object.Destination = targetRoot + suffix
 		} else if suffix, ok := strings.CutPrefix(key, sourceShard); ok {
-			target = targetShard + suffix
+			object.Destination = targetShard + suffix
+			// The encoded shard comes before the object kind and digest.
+			if _, path, ok := strings.Cut(suffix, "/"); ok && strings.HasPrefix(path, "data/") {
+				object.StorageClass = m.publisher.compactDataClass
+			}
 		} else {
 			return CompactCatalogCopy{}, ErrS3CatalogCoverage
 		}
-		copyPlan.Objects = append(copyPlan.Objects, CompactCatalogCopyObject{Source: key, Destination: target})
+		copyPlan.Objects = append(copyPlan.Objects, object)
 	}
 	if old := state.state.Holds[name]; old.Kind != "" && (old.Kind != CatalogHoldPendingCopy || !slices.Equal(old.Keys, ordered)) {
 		return CompactCatalogCopy{}, ErrS3CatalogCoverage

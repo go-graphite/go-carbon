@@ -54,6 +54,7 @@ path-style = true
 	const section = "\n[v2.prometheus.remote-retention]\nmode = "
 	const archive = "archive-interval = '10m'\n"
 	const compact = "compact-catalog-prefix = 'archive'\n"
+	const storageClass = "compact-data-storage-class = 'GLACIER_IR'\n"
 	const enrollment = "require-managed-compact = true\n"
 	const mirror = `[v2.prometheus.remote-retention.compact-mirror]
 bucket = "replica"
@@ -77,6 +78,10 @@ reclamation-keys = 40
 	}{
 		{"default", common + stores, "", prompart.S3RetentionOff},
 		{"compact while off", common + checkpoint + archive + stores + section + "'off'\n" + compact, "", prompart.S3RetentionOff},
+		{"compact Glacier Instant Retrieval", common + checkpoint + archive + stores + section + "'off'\n" + compact + storageClass, "", prompart.S3RetentionOff},
+		{"compact rejects restore-required class", common + checkpoint + archive + stores + section + "'off'\n" + compact +
+			"compact-data-storage-class = 'GLACIER'\n", "must be empty or GLACIER_IR", ""},
+		{"compact class requires prefix", common + checkpoint + archive + stores + section + "'off'\n" + storageClass, "requires compact-catalog-prefix", ""},
 		{"compact and per-seal observe", common + checkpoint + archive + stores + section + "'observe'\ncatalog-prefix = 'seals'\n" + compact, "", prompart.S3RetentionObserve},
 		{"compact needs archive", common + checkpoint + stores + section + "'off'\n" + compact, "requires local archiving", ""},
 		{"compact needs checkpoint", common + archive + stores + section + "'off'\n" + compact, "requires local archiving and S3 intake checkpoints", ""},
@@ -151,6 +156,10 @@ reclamation-keys = 40
 				if publication.CompactMirror != nil || publication.CompactStock != nil || publication.CompactExpiryWindow != 0 {
 					t.Fatalf("unexpected managed compact reclamation settings: %+v", publication)
 				}
+			}
+			class := publication.CompactDataStorageClass
+			if (class == "GLACIER_IR") != strings.Contains(tc.body, storageClass) {
+				t.Fatalf("compact storage class = %q", class)
 			}
 		})
 	}

@@ -121,7 +121,12 @@ func TestPrometheusManagedCompactPublicStartup(t *testing.T) {
 				s.versioning = "Enabled"
 			}
 		}},
-		{"primary lifecycle", "without lifecycle rules", source, func(s *journalObjectTestServer, b bool) { s.lifecycle = b }},
+		{"primary lifecycle", "without lifecycle rules", source, func(s *journalObjectTestServer, b bool) {
+			s.lifecycle = ""
+			if b {
+				s.lifecycle = "<LifecycleConfiguration><Rule><ID>retain</ID><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"
+			}
+		}},
 		{"mirror object lock", "without Object Lock", mirror, func(s *journalObjectTestServer, b bool) { s.objectLock = b }},
 		{"primary ignores batch ETags", "did not reject a wrong per-object delete ETag", source, func(s *journalObjectTestServer, b bool) {
 			s.ignoreDeleteETags = b

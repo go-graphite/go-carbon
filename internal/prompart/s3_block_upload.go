@@ -28,9 +28,10 @@ import (
 
 // S3BlockUploadConfig enables immutable publication for a writable owner.
 type S3BlockUploadConfig struct {
-	Read           S3ReadConfig
-	ConcurrentPuts int
-	CatalogPrefix  string
+	Read                    S3ReadConfig
+	ConcurrentPuts          int
+	CatalogPrefix           string
+	CompactDataStorageClass types.StorageClass
 	// VerifyWriterChecksums is used by the unmanaged compact writer cache.
 	VerifyWriterChecksums bool
 }
@@ -42,17 +43,29 @@ func (c S3BlockUploadConfig) Validate(options ReaderOptions) error {
 	if c.ConcurrentPuts < 0 || c.ConcurrentPuts > maxS3Uploads {
 		return fmt.Errorf("Prometheus S3 concurrent-puts must be between 0 and %d", maxS3Uploads)
 	}
+	if err := ValidateCompactDataStorageClass(c.CompactDataStorageClass); err != nil {
+		return err
+	}
 	return c.Read.Validate(options)
+}
+
+// ValidateCompactDataStorageClass allows an archive tier that supports GET without restore.
+func ValidateCompactDataStorageClass(class types.StorageClass) error {
+	if class != "" && class != types.StorageClassGlacierIr {
+		return fmt.Errorf("Prometheus compact-data-storage-class must be empty or %s", types.StorageClassGlacierIr)
+	}
+	return nil
 }
 
 // S3BlockPublisher shares one PUT limit across seals and uploaded blocks.
 type S3BlockPublisher struct {
-	source          *s3ReadSource
-	prefix          string
-	slots           chan struct{}
-	limit           time.Duration
-	reclaim         *IntakeReclaimer
-	writerChecksums bool
+	source           *s3ReadSource
+	prefix           string
+	slots            chan struct{}
+	limit            time.Duration
+	reclaim          *IntakeReclaimer
+	writerChecksums  bool
+	compactDataClass types.StorageClass
 }
 
 func OpenS3BlockPublisher(cfg S3BlockUploadConfig, r *Reader, options ReaderOptions) (*S3BlockPublisher, error) {
@@ -71,7 +84,7 @@ func OpenS3BlockPublisher(cfg S3BlockUploadConfig, r *Reader, options ReaderOpti
 		workers = 4
 	}
 	return &S3BlockPublisher{source: source, prefix: cfg.Read.BlockUploadsPrefix, slots: make(chan struct{}, workers),
-		limit: s3StartupTimeout(cfg.Read), writerChecksums: cfg.VerifyWriterChecksums}, nil
+		limit: s3StartupTimeout(cfg.Read), writerChecksums: cfg.VerifyWriterChecksums, compactDataClass: cfg.CompactDataStorageClass}, nil
 }
 
 type publicationPart struct {
@@ -211,7 +224,7 @@ func (p *S3BlockPublisher) publish(ctx context.Context, root *os.Root, shard str
 		if work.Err() != nil {
 			break
 		}
-		group.Go(func() error { return p.putPart(work, root, shard, part) })
+		group.Go(func() error { return p.putPart(work, root, shard, part, "") })
 	}
 	if err := group.Wait(); err != nil {
 		return err
@@ -230,7 +243,7 @@ func (p *S3BlockPublisher) publish(ctx context.Context, root *os.Root, shard str
 	return p.put(ctx, shard, bytes.NewReader(pin[:]), int64(len(pin)), sha256.Sum256(pin[:]))
 }
 
-func (p *S3BlockPublisher) putPart(ctx context.Context, root *os.Root, shard string, entry publicationPart) error {
+func (p *S3BlockPublisher) putPart(ctx context.Context, root *os.Root, shard string, entry publicationPart, dataClass types.StorageClass) error {
 	part, err := root.OpenRoot(entry.name)
 	if err != nil {
 		return err
@@ -261,7 +274,11 @@ func (p *S3BlockPublisher) putPart(ctx context.Context, root *os.Root, shard str
 		if err != nil {
 			return err
 		}
-		err = p.put(ctx, s3ObjectKey(shard, kind, ref.SHA256), f, int64(ref.Bytes), ref.SHA256)
+		var class types.StorageClass
+		if kind == "data" {
+			class = dataClass
+		}
+		err = p.putObject(ctx, s3ObjectKey(shard, kind, ref.SHA256), f, int64(ref.Bytes), ref.SHA256, class)
 		if err = errors.Join(err, f.Close()); err != nil {
 			return err
 		}
@@ -269,9 +286,13 @@ func (p *S3BlockPublisher) putPart(ctx context.Context, root *os.Root, shard str
 	return p.put(ctx, s3ObjectKey(shard, "descriptor", entry.pin), bytes.NewReader(raw), int64(len(raw)), entry.pin)
 }
 
+func (p *S3BlockPublisher) put(ctx context.Context, key string, body io.Reader, size int64, digest v2part.Digest) error {
+	return p.putObject(ctx, key, body, size, digest, "")
+}
+
 // Conditional creation prevents retries and concurrent publishers from
 // replacing any object. Verify an existing object before counting it as sent.
-func (p *S3BlockPublisher) put(ctx context.Context, key string, body io.Reader, size int64, digest v2part.Digest) error {
+func (p *S3BlockPublisher) putObject(ctx context.Context, key string, body io.Reader, size int64, digest v2part.Digest, class types.StorageClass) error {
 	call, cancel := context.WithTimeout(ctx, p.source.timeout)
 	defer cancel()
 	select {
@@ -299,6 +320,7 @@ func (p *S3BlockPublisher) put(ctx context.Context, key string, body io.Reader, 
 	out, err := p.source.client.PutObject(call, &s3.PutObjectInput{
 		Bucket: aws.String(p.source.bucket), Key: aws.String(key), Body: body,
 		ContentLength: aws.Int64(size), IfNoneMatch: aws.String("*"), ChecksumSHA256: &checksum,
+		StorageClass: class,
 	})
 	if err == nil {
 		if !p.writerChecksums || aws.ToString(out.ChecksumSHA256) == checksum {
