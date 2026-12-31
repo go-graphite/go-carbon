@@ -667,6 +667,7 @@ func ScanWindows(c Config, a int, ranges [][2]int64, load func(dst []Version, l 
 	slices.SortFunc(open, func(x, y span) int { return cmp.Compare(x.lo, y.lo) })
 	requested := open
 	var recs, scratch []Version
+	var top int
 	for l := a; l >= 0 && len(open) > 0; l-- {
 		al := c.Archives[l]
 		upto := map[int64]uint64{}
@@ -687,6 +688,9 @@ func ScanWindows(c Config, a int, ranges [][2]int64, load func(dst []Version, l 
 			return nil
 		}); err != nil {
 			return err
+		}
+		if l == a {
+			top = len(recs)
 		}
 		if len(upto) == 0 {
 			continue
@@ -735,16 +739,52 @@ func ScanWindows(c Config, a int, ranges [][2]int64, load func(dst []Version, l 
 		}
 		open = next
 	}
-	versions := NewVersions(c, recs, timeFirst...)
 	al := c.Archives[a]
-	for _, s := range slices.Sorted(maps.Keys(versions.slots[a])) {
+	requestsSlot := func(s int64) bool {
 		for _, r := range requested {
 			w := r.lo + ((s-slot(r.lo, al)+al.Count)%al.Count)*al.Step
 			if w < r.hi {
-				if p, ok := versions.SlotValue(a, s); ok {
-					visit(p)
-				}
+				return true
+			}
+		}
+		return false
+	}
+	// Wrapped finer slots can contain events whose parent slot was not
+	// requested. In requested slots, require coverage by every stored value
+	// of the same epoch. An uncovered event may read any of the finer inputs,
+	// so keep the full history in that case.
+	eval := recs[:top]
+	if top < len(recs) {
+		covered := make(map[int64]uint64, top)
+		for _, r := range eval {
+			if r.None || r.Ghost {
+				continue
+			}
+			if upto, ok := covered[r.Time]; ok {
+				covered[r.Time] = min(upto, r.Upto)
+			} else {
+				covered[r.Time] = r.Upto
+			}
+		}
+		for _, r := range recs[top:] {
+			if r.None || r.Mat {
+				continue
+			}
+			w := align(r.Time, al.Step)
+			if r.Order > covered[w] && requestsSlot(slot(w, al)) {
+				eval = recs
 				break
+			}
+		}
+	}
+	if len(eval) == 0 {
+		return nil
+	}
+	versions := NewVersions(c, eval, timeFirst...)
+	for _, s := range slices.Sorted(maps.Keys(versions.slots[a])) {
+		if requestsSlot(s) {
+			if p, ok := versions.SlotValue(a, s); ok {
+				visit(p)
 			}
 		}
 	}
