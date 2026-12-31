@@ -234,9 +234,14 @@ func TestColdArchiveSamplesAlternateOrigins(t *testing.T) {
 	if _, err := InstallCopiedPart(t.Context(), db, dir, donor.path, donor.descriptor); err != nil {
 		t.Fatal(err)
 	}
+	const name = "move.metric"
+	prior := moveIndex(t, db, nil)
+	if err := prior.ScanArchiveSamples(t.Context(), name, 0, 0, 4, func(sealrollup.Sample) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
 	ingestLiveMovePart(t, db, movePart(t, 2, 7, 1, moveSample(1001, 2), moveSample(1003, 3)))
 	view := moveIndex(t, db, nil)
-	const name = "move.metric"
+	replayed := moveIndex(t, db, prior)
 	var cold, warm []sealrollup.Sample
 	for _, out := range []*[]sealrollup.Sample{&cold, &warm} {
 		err := view.ScanArchiveSamples(t.Context(), name, 0, 0, 4, func(sample sealrollup.Sample) error {
@@ -272,6 +277,14 @@ func TestColdArchiveSamplesAlternateOrigins(t *testing.T) {
 	}
 	if !slices.Equal(cold, want) || !slices.Equal(warm, want) {
 		t.Fatalf("cold = %+v, warm = %+v, want %+v", cold, warm, want)
+	}
+	var replayedWinners []sealrollup.Sample
+	err = replayed.ScanArchiveSamples(t.Context(), name, 0, 0, 4, func(sample sealrollup.Sample) error {
+		replayedWinners = append(replayedWinners, sample)
+		return nil
+	})
+	if err != nil || !slices.Equal(replayedWinners, want) {
+		t.Fatalf("replayed with copied history = %+v, %v; want %+v", replayedWinners, err, want)
 	}
 }
 

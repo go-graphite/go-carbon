@@ -585,42 +585,25 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 		return ctx.Err()
 	}
 	// The cached winners and each added part contribute ordered slot runs.
-	var found []slotCandidate
-	var mergeScratch []slotCandidate
+	// All rows from one part share its origin and sequence. Keep both out of
+	// the growing candidate slice so large adjacent ranges fit in the cache.
+	collector := archiveCandidates{sources: []archiveSource{{origin: s.metricOrigin(m)}}}
 	if s.cache.limit == 0 {
 		// Copied recovery uses a private, one-owner context. Reuse its
 		// sort buffer across archives and release it with that context.
 		if scratch, ok := ctx.Value(rollupRecoveryScratchKey{}).(*[]slotCandidate); ok {
-			found, *scratch = *scratch, nil
+			collector.rows, *scratch = (*scratch)[:0], nil
 			defer func() {
-				if cap(found) > cap(*scratch) {
-					*scratch = found[:0]
+				if cap(collector.rows) > cap(*scratch) {
+					*scratch = collector.rows[:0]
 				}
 			}()
 		}
 	}
-	// All rows from one part share its origin and sequence. Keep both out of
-	// the growing candidate slice so large adjacent ranges fit in the cache.
-	sources := []archiveSource{{origin: s.metricOrigin(m)}}
-	sourceIndex := 0
-	collect := func(candidate slotCandidate, source archiveSource) {
-		if sources[sourceIndex] != source {
-			sourceIndex = slices.Index(sources, source)
-			if sourceIndex < 0 {
-				sourceIndex = len(sources)
-				sources = append(sources, source)
-			}
-		}
-		if len(found) == cap(found) {
-			// The backing array discarded by append can buffer a merge run.
-			mergeScratch = found
-		}
-		candidate.source = sourceIndex
-		found = append(found, candidate)
-	}
 	var localEnds [32]int
 	runEnds := localEnds[:0]
 	finishRun := func() {
+		found := collector.rows
 		end := len(found)
 		if len(runEnds) != 0 {
 			prev := runEnds[len(runEnds)-1]
@@ -644,7 +627,10 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 				meta = &cachedMetadata[item.source]
 			}
 			if meta.recordVisible(source.sequence, item.order) {
-				collect(item, source)
+				dst, index := collector.reserve(source, 1)
+				item.source = index
+				dst[0] = item
+				collector.rows = collector.rows[:len(collector.rows)+1]
 			}
 		}
 	}
@@ -652,12 +638,13 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 	if cached != nil {
 		skip = func(part *readPartMetric) bool { _, ok := cached.parts[part.part.id]; return ok }
 	}
-	if err := s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, false, skip, finishRun, wrap, collect, nil); err != nil {
+	if err := s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, false, skip, finishRun, wrap, &collector, nil); err != nil {
 		return err
 	}
 	finishRun()
+	found, sources := collector.rows, collector.sources
 	if len(runEnds) > 1 {
-		mergeArchiveRuns(found, runEnds, mergeScratch)
+		mergeArchiveRuns(found, runEnds, collector.mergeScratch)
 	}
 	winners, err := reduceArchiveWinners(found, sources, archive)
 	if err != nil {
@@ -782,7 +769,7 @@ func copiedCoverageMisses(c *v2part.Coverage, a sealrollup.Archive, first, last 
 	return hi < first && lo >= last
 }
 
-func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, beginRun func(), wrap *archiveWrapRead, collect func(slotCandidate, archiveSource), visit func(sealrollup.Record, partOrigin) error) error {
+func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, beginRun func(), wrap *archiveWrapRead, collect *archiveCandidates, visit func(sealrollup.Record, partOrigin) error) error {
 	retention := m.latest.schema().Archives[archive]
 	archiveCount := retention.Count
 	move := s.moves[m]
@@ -904,22 +891,33 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 			return nil
 		}
 		source := archiveSource{origin, seq}
-		emit := func(decoded *sealrollup.Record) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if decoded.Slot >= archiveCount || decoded.Order > part.meta.Frontier.Order {
-				return errors.New("invalid rollup slot/frontier")
-			}
-			if decoded.Slot >= first && decoded.Slot < last && meta.recordVisible(seq, decoded.Order) {
+		emit := func(rows []sealrollup.Record) error {
+			var dst []slotCandidate
+			var sourceIndex, reserved int
+			for i := range rows {
+				decoded := &rows[i]
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if decoded.Slot >= archiveCount || decoded.Order > part.meta.Frontier.Order {
+					return errors.New("invalid rollup slot/frontier")
+				}
+				if decoded.Slot < first || decoded.Slot >= last || !meta.recordVisible(seq, decoded.Order) {
+					continue
+				}
 				if collect != nil {
+					if reserved == 0 {
+						reserved = len(rows) - i
+						dst, sourceIndex = collect.reserve(source, reserved)
+					}
 					slot := uint32(decoded.Slot)
 					if decoded.Correction {
 						slot |= slotCorrection
 					}
-					collect(slotCandidate{bits: decoded.Sample.Bits, order: decoded.Order,
-						time: uint32(decoded.Sample.Time), slotFlags: slot}, source)
-					return nil
+					dst[0] = slotCandidate{bits: decoded.Sample.Bits, order: decoded.Order,
+						source: sourceIndex, time: uint32(decoded.Sample.Time), slotFlags: slot}
+					dst = dst[1:]
+					continue
 				}
 				record := *decoded
 				if versions && s.hasCopied {
@@ -934,6 +932,9 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 					return err
 				}
 			}
+			if reserved != 0 {
+				collect.rows = collect.rows[:len(collect.rows)+(reserved-len(dst))]
+			}
 			return nil
 		}
 		if part.part.young != nil {
@@ -944,12 +945,7 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 			if !versions {
 				rows = v2part.SlotWinners(rows[:0], rows)
 			}
-			for i := range rows {
-				if err := emit(&rows[i]); err != nil {
-					return err
-				}
-			}
-			return nil
+			return emit(rows)
 		}
 		key, ok, err := ids.key(part.part.key, v2part.ID(name))
 		if err != nil || !ok {
@@ -1020,17 +1016,15 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 						return errors.New("order summary outside source frontier")
 					}
 				}
-				for i := range records {
-					if err = emit(&records[i]); err != nil {
-						return err
-					}
+				if err = emit(records); err != nil {
+					return err
 				}
 			} else {
 				record, err := sealrollup.DecodeRecord(archive, key.BlockStart, value)
 				if err != nil {
 					return err
 				}
-				if err = emit(&record); err != nil {
+				if err = emit([]sealrollup.Record{record}); err != nil {
 					return err
 				}
 			}
@@ -1438,6 +1432,29 @@ func (c slotCandidate) slot() int64 {
 func (c slotCandidate) record(archive int, sequence uint64) sealrollup.Record {
 	return sealrollup.Record{Delta: sealrollup.Delta{Archive: archive, Slot: c.slot(), Order: c.order,
 		Sample: sealrollup.Sample{Time: int64(c.time), Bits: c.bits, Sequence: sequence}}, Correction: c.slotFlags&slotCorrection != 0}
+}
+
+type archiveCandidates struct {
+	rows, mergeScratch []slotCandidate
+	sources            []archiveSource
+	sourceIndex        int
+}
+
+// reserve exposes a writable span without adding it to the candidate list.
+func (c *archiveCandidates) reserve(source archiveSource, n int) ([]slotCandidate, int) {
+	if c.sources[c.sourceIndex] != source {
+		c.sourceIndex = slices.Index(c.sources, source)
+		if c.sourceIndex < 0 {
+			c.sourceIndex = len(c.sources)
+			c.sources = append(c.sources, source)
+		}
+	}
+	if n > cap(c.rows)-len(c.rows) {
+		// The old backing array can buffer a merge run.
+		c.mergeScratch = c.rows
+		c.rows = slices.Grow(c.rows, n)
+	}
+	return c.rows[len(c.rows) : len(c.rows)+n], c.sourceIndex
 }
 
 // Merge adjacent runs in balanced passes. Buffer only the smaller side so the
