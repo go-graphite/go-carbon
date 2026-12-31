@@ -83,6 +83,13 @@ func (s FloatSeal) WithoutExpiredFloatParts(expired map[v2part.PartID]struct{}) 
 // lock waits for queries that still hold the previous view, including lazy
 // reads that may not yet have opened the files.
 func (r *Reader) ExpireFloatParts(expired map[v2part.PartID]struct{}) error {
+	return r.expireFloatParts(func(block sealedBlock) bool {
+		_, dropped := expired[block.parts[0].desc.Part]
+		return dropped
+	})
+}
+
+func (r *Reader) expireFloatParts(drop func(sealedBlock) bool) error {
 	r.lockInventory()
 	var retired []sealedBlock
 	kept := r.blocks[:0]
@@ -91,7 +98,7 @@ func (r *Reader) ExpireFloatParts(expired map[v2part.PartID]struct{}) error {
 			kept = append(kept, r.blocks[i:]...)
 			break
 		}
-		if _, dropped := expired[block.parts[0].desc.Part]; !dropped {
+		if !drop(block) {
 			kept = append(kept, block)
 			continue
 		}

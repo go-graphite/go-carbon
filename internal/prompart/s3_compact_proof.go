@@ -72,7 +72,7 @@ func (r *IntakeReclaimer) validCompactTransition(before IntakeCheckpointFrontier
 		return false
 	}
 	if after.Through == before.Base.Through {
-		return after.Link == before.Base.Link && after.Catalog.Through > before.Base.Catalog.Through
+		return after.Link == before.Base.Link && (after.Catalog.Through > before.Base.Catalog.Through || sameCompactExpiryBoundary(before.Base, after))
 	}
 	return after.Through == before.Checkpoint && after.Link == before.Digest
 }
@@ -451,6 +451,13 @@ func (r *IntakeReclaimer) CommitCompactCheckpoint(ctx context.Context, before In
 			roots.Catalog != after.Catalog || proof.catalog.etag != first.Compact.PointerETag ||
 			proof.destinationRoot != first.Compact.Destination {
 			return ErrS3CatalogCoverage
+		}
+		if sameCompactExpiryBoundary(before.Base, after) {
+			batch := actual.Expiry
+			if batch == nil || mustCatalogPin(batch.Before) != before.Base.Catalog.Root ||
+				mustCatalogPin(batch.After) != after.Catalog.Root || before.RetainedBeforeMS < batch.CutoffMS {
+				return ErrS3CatalogCoverage
+			}
 		}
 		if err := r.lease.commitCheckpointBase(call, before, after, func(ctx context.Context) error {
 			return r.compact.publisher.source.catalogStillCurrent(ctx, r.compact.prefix, proof.catalog)

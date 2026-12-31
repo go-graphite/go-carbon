@@ -49,6 +49,7 @@ type compactProofRegistry struct {
 	HoldSerial    uint64                     `json:",omitempty"`
 	LooseClosed   uint64                     `json:",omitempty"` // Reject new references at or below this ordinal.
 	LooseComplete uint64                     `json:",omitempty"` // Verified absence through this contiguous ordinal.
+	Expiry        *compactExpiryBatch        `json:",omitempty"`
 	Mirror        *CompactCatalogCopyReceipt `json:",omitempty"`
 }
 
@@ -73,10 +74,10 @@ func (s compactProofRegistry) valid(floor catalogPointer) bool {
 		s.Pending != "" && !validRetentionDigest(s.Pending) || s.Abandon && s.Pending == "" ||
 		len(s.Committed)+btoi(s.Pending != "") > compactProofLimit ||
 		s.Complete > s.ClosedThrough || s.ClosedThrough > s.Base.Through || s.SealedThrough < s.Base.Through ||
-		s.LooseComplete > s.LooseClosed || s.LooseClosed > s.Base.Catalog.Through || s.Mirror != nil && !s.Mirror.valid() {
+		s.LooseComplete > s.LooseClosed || s.LooseClosed > s.Base.Catalog.Through || s.Mirror != nil && !s.Mirror.valid() || s.Expiry != nil && !s.Expiry.valid() {
 		return false
 	}
-	if s.ReadOnly && (s.SealedThrough != 0 || s.Base != (IntakeCheckpointBase{}) || s.Pending != "" || len(s.Committed) != 0 || s.Mirror != nil) {
+	if s.ReadOnly && (s.SealedThrough != 0 || s.Base != (IntakeCheckpointBase{}) || s.Pending != "" || len(s.Committed) != 0 || s.Mirror != nil || s.Expiry != nil) {
 		return false
 	}
 	seen := map[string]bool{s.Pending: true}

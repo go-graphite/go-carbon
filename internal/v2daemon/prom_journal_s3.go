@@ -130,6 +130,7 @@ func (p *PrometheusStore) restoreJournalFrom(ctx context.Context, requireExistin
 	for len(local) != 0 && local[0].sequence <= through {
 		local = local[1:]
 	}
+	strict := p.archive.compactRetained != nil
 	var frontier uint64
 	if p.checkpointPrefix != "" {
 		frontier = p.journalLease.CheckpointFrontier().Journal
@@ -144,11 +145,16 @@ func (p *PrometheusStore) restoreJournalFrom(ctx context.Context, requireExistin
 		name := promSequence("request", first)
 		frame, err := p.journalLease.Read(ctx, name)
 		if errors.Is(err, fs.ErrNotExist) {
-			if first <= frontier || len(local) != 0 || first == 1 && requireExisting {
+			if first <= frontier || !strict && len(local) != 0 || first == 1 && requireExisting {
 				return 0, fmt.Errorf("missing archived Prometheus journal group %s", name)
 			}
 			if err := p.journalLease.CheckTail(ctx, name); err != nil {
 				return 0, err
+			}
+			for _, file := range local {
+				if err := prompart.QuarantineCompactCache(file.path); err != nil {
+					return 0, err
+				}
 			}
 			return first - 1, nil
 		}
@@ -163,20 +169,36 @@ func (p *PrometheusStore) restoreJournalFrom(ctx context.Context, requireExistin
 		if next <= first || first <= frontier && next-1 > frontier || first <= checkpoint && next-1 > checkpoint {
 			return 0, fmt.Errorf("archived Prometheus journal group %s crosses the recorded frontier", name)
 		}
+		matched := false
 		if len(local) != 0 && local[0].sequence == first {
 			data, err := os.ReadFile(local[0].path)
 			if err != nil {
 				return 0, err
 			}
-			if !bytes.Equal(data, frame) {
-				return 0, fmt.Errorf("local Prometheus journal differs from S3 at %s", name)
+			matched = bytes.Equal(data, frame)
+			if !matched {
+				if !strict {
+					return 0, fmt.Errorf("local Prometheus journal differs from S3 at %s", name)
+				}
+				if err := prompart.QuarantineCompactCache(local[0].path); err != nil {
+					return 0, err
+				}
 			}
 			local = local[1:]
-		} else if err := inputlog.RestoreRequestSegment(filepath.Join(p.journal, name), frame); err != nil {
-			return 0, err
 		}
-		if len(local) != 0 && local[0].sequence < next {
-			return 0, fmt.Errorf("local Prometheus journal overlaps archived group %s", name)
+		if !matched {
+			if err := inputlog.RestoreRequestSegment(filepath.Join(p.journal, name), frame); err != nil {
+				return 0, err
+			}
+		}
+		for len(local) != 0 && local[0].sequence < next {
+			if !strict {
+				return 0, fmt.Errorf("local Prometheus journal overlaps archived group %s", name)
+			}
+			if err := prompart.QuarantineCompactCache(local[0].path); err != nil {
+				return 0, err
+			}
+			local = local[1:]
 		}
 		first = next
 	}

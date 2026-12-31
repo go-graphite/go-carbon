@@ -69,6 +69,9 @@ func (c *intakeCheckpointLease) appendOwner(body []byte) []byte {
 		}
 		if b.Compact {
 			version = 7
+			if c.RetainedBeforeMS != 0 {
+				version = 8
+			}
 		}
 		body = fmt.Appendf(body, " checkpoint-v%d %x %x %d %d %x %d %x %x %d %x %x", version,
 			c.binding, c.Owner, c.Journal, c.Checkpoint, c.Digest, a.Through, a.Digest, a.Epoch,
@@ -79,7 +82,7 @@ func (c *intakeCheckpointLease) appendOwner(body []byte) []byte {
 		if version >= 5 {
 			body = fmt.Appendf(body, " %d", b.FirstLoose)
 		}
-		if version == 6 {
+		if version == 6 || version == 8 {
 			body = fmt.Appendf(body, " %d", c.RetainedBeforeMS)
 		}
 		return body
@@ -110,7 +113,8 @@ func parseIntakeCheckpointOwner(token string, c *intakeCheckpointLease, local bo
 	v5 := len(fields) == 16 && fields[0] == "checkpoint-v5"
 	v6 := len(fields) == 17 && fields[0] == "checkpoint-v6"
 	v7 := len(fields) == 16 && fields[0] == "checkpoint-v7"
-	if (!v1 && !v2 && !v3 && !v4 && !v5 && !v6 && !v7) || fields[1] != hex.EncodeToString(c.binding[:]) {
+	v8 := len(fields) == 17 && fields[0] == "checkpoint-v8"
+	if (!v1 && !v2 && !v3 && !v4 && !v5 && !v6 && !v7 && !v8) || fields[1] != hex.EncodeToString(c.binding[:]) {
 		return "", errors.New("invalid or mismatched Prometheus S3 intake checkpoint binding")
 	}
 	var f IntakeCheckpointFrontier
@@ -135,13 +139,13 @@ func parseIntakeCheckpointOwner(token string, c *intakeCheckpointLease, local bo
 			return "", errors.New("invalid Prometheus S3 incremental checkpoint anchor")
 		}
 	}
-	if v3 || v4 || v5 || v6 || v7 {
+	if v3 || v4 || v5 || v6 || v7 || v8 {
 		b := &f.Base
 		through, err := strconv.ParseUint(fields[9], 10, 64)
-		b.Through, b.Compact = through, v7
+		b.Through, b.Compact = through, v7 || v8
 		n, linkErr := hex.Decode(b.Link[:], []byte(fields[10]))
 		m, digestErr := hex.Decode(b.Digest[:], []byte(fields[11]))
-		if v4 || v5 || v6 || v7 {
+		if v4 || v5 || v6 || v7 || v8 {
 			scope, scopeOK := catalogDigest(fields[12])
 			root, rootOK := catalogDigest(fields[13])
 			floor, floorErr := strconv.ParseUint(fields[14], 10, 64)
@@ -150,14 +154,14 @@ func parseIntakeCheckpointOwner(token string, c *intakeCheckpointLease, local bo
 				return "", errors.New("invalid Prometheus S3 checkpoint catalog anchor")
 			}
 		}
-		if v5 || v6 || v7 {
+		if v5 || v6 || v7 || v8 {
 			first, err := strconv.ParseUint(fields[15], 10, 64)
 			if err != nil || first == 1 || v5 && first == 0 {
 				return "", errors.New("invalid Prometheus S3 first loose seal ordinal")
 			}
 			b.FirstLoose = first
 		}
-		if v6 {
+		if v6 || v8 {
 			retained, err := strconv.ParseInt(fields[16], 10, 64)
 			if err != nil || retained <= 0 {
 				return "", errors.New("invalid Prometheus S3 retained extent")
@@ -177,11 +181,11 @@ func parseIntakeCheckpointOwner(token string, c *intakeCheckpointLease, local bo
 
 // commitCatalogExpiry preserves the recovery base while making the policy
 // decision durable. The catalog fence serializes subsequent pointer swaps.
-func (l *IntakeJournalLease) commitCatalogExpiry(ctx context.Context, expected IntakeCheckpointFrontier, beforeMS int64) error {
+func (l *IntakeJournalLease) commitCatalogExpiry(ctx context.Context, expected IntakeCheckpointFrontier, beforeMS int64, compact bool) error {
 	c := l.checkpoint
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.Base.Compact || c.Base != expected.Base || c.RetainedBeforeMS != expected.RetainedBeforeMS ||
+	if c.Base.Compact != compact || c.Base != expected.Base || c.RetainedBeforeMS != expected.RetainedBeforeMS ||
 		c.Base.Catalog == (IntakeCatalogAnchor{}) || beforeMS < c.RetainedBeforeMS {
 		return ErrIntakeJournalConflict
 	}
@@ -312,7 +316,7 @@ func (l *IntakeJournalLease) commitCheckpointBase(ctx context.Context, expected 
 	defer c.mu.Unlock()
 	sameCompactBase := base.Compact && base.Through == c.Base.Through
 	atCheckpoint := base.Through == c.Checkpoint && base.Link == c.Digest
-	if c.Owner != expected.Owner || c.Checkpoint != expected.Checkpoint || c.Digest != expected.Digest ||
+	if c.Owner != expected.Owner || c.RetainedBeforeMS != expected.RetainedBeforeMS || c.Checkpoint != expected.Checkpoint || c.Digest != expected.Digest ||
 		c.Increment != expected.Increment || c.Base != expected.Base || !base.Valid() ||
 		(!atCheckpoint && (!sameCompactBase || base.Link != c.Base.Link)) || c.Checkpoint > c.Journal ||
 		(base.Catalog != (IntakeCatalogAnchor{})) != (verify != nil) || !canAdvanceCheckpointBase(c.Base, base, c.RetainedBeforeMS) {
@@ -343,16 +347,24 @@ func (l *IntakeJournalLease) commitCheckpointBase(ctx context.Context, expected 
 
 func canAdvanceCheckpointBase(old, next IntakeCheckpointBase, retainedBeforeMS int64) bool {
 	if next.Compact {
-		if retainedBeforeMS != 0 || old.FirstLoose != 0 && !old.Compact || next.Through < old.Through {
+		if old.FirstLoose != 0 && !old.Compact || next.Through < old.Through {
 			return false
 		}
 		return !old.Compact || next.Catalog.Scope == old.Catalog.Scope &&
 			(next.Catalog.Through > old.Catalog.Through ||
-				next.Catalog == old.Catalog && next.Through > old.Through)
+				next.Catalog == old.Catalog && next.Through > old.Through ||
+				sameCompactExpiryBoundary(old, next) && retainedBeforeMS > 0)
 	}
 	return !old.Compact && next.Through > old.Through && next.FirstLoose == old.FirstLoose &&
 		(old.Catalog == (IntakeCatalogAnchor{}) ||
 			next.Catalog.Scope == old.Catalog.Scope && next.Catalog.Through >= old.Catalog.Through)
+}
+
+func sameCompactExpiryBoundary(old, next IntakeCheckpointBase) bool {
+	return old.Compact && next.Compact && old.Through == next.Through && old.Link == next.Link &&
+		old.Digest != next.Digest && old.FirstLoose == next.FirstLoose &&
+		old.Catalog.Scope == next.Catalog.Scope && old.Catalog.Through == next.Catalog.Through &&
+		old.Catalog.Root != next.Catalog.Root
 }
 
 // commitSealRetirement changes only the recovery and publication binding of

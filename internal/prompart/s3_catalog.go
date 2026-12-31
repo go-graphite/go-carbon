@@ -49,6 +49,8 @@ type catalogFloor struct {
 type catalogOwner struct {
 	catalogFloor
 	Generations []catalogGeneration
+	Omitted     []compactOmission `json:",omitempty"`
+	SealedEnds  map[string]int64  `json:",omitempty"`
 }
 
 type queryCatalog struct {
@@ -90,7 +92,7 @@ func (c queryCatalog) validate() error {
 	for _, owner := range c.Owners {
 		if owner.Owner <= previousOwner || !validPublicationKey(owner.Owner, sealSequence(1), true) ||
 			owner.LooseAfter == 0 || owner.LooseAfter == math.MaxUint64 || owner.RetainedBeforeMS < 0 ||
-			c.CompactOnly && owner.RetainedBeforeMS != 0 {
+			!c.CompactOnly && (len(owner.Omitted) != 0 || len(owner.SealedEnds) != 0) {
 			return fmt.Errorf("%w: invalid catalog owner or boundary", ErrS3Corrupt)
 		}
 		previousOwner = owner.Owner
@@ -120,7 +122,7 @@ func (c queryCatalog) validate() error {
 				previousTenant = tenant.Tenant
 			}
 		}
-		if owner.RetainedBeforeMS == 0 && last != owner.LooseAfter {
+		if owner.RetainedBeforeMS == 0 && last != owner.LooseAfter || c.CompactOnly && !owner.validCompactCoverage() {
 			return fmt.Errorf("%w: catalog does not cover its loose boundary", ErrS3Corrupt)
 		}
 	}
@@ -154,13 +156,14 @@ func (c queryCatalog) follows(previous queryCatalog) bool {
 			return false
 		}
 		next := c.Owners[i]
-		if next.LooseAfter < old.LooseAfter || next.RetainedBeforeMS < old.RetainedBeforeMS {
+		if next.LooseAfter < old.LooseAfter || next.RetainedBeforeMS < old.RetainedBeforeMS ||
+			c.CompactOnly && !next.preservesOmissions(old) {
 			return false
 		}
 		j := 0
 		for _, before := range old.Generations {
 			if j == len(next.Generations) || next.Generations[j].First > before.First {
-				if !before.expiresBefore(next.RetainedBeforeMS) {
+				if !before.expiresBefore(next.RetainedBeforeMS) || c.CompactOnly && !next.omitsGeneration(before) {
 					return false
 				}
 				continue

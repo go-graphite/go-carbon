@@ -48,8 +48,10 @@ type promArchive struct {
 	disabled bool
 	format   bool
 
-	compactBaseThrough     uint64 // The pinned owner boundary omits earlier loose seals.
-	compactRestoredThrough uint64 // The latest downloaded compact archive boundary.
+	compactBaseThrough     uint64              // The pinned owner boundary omits earlier loose seals.
+	compactRestoredThrough uint64              // The latest downloaded compact archive boundary.
+	compactRetained        map[uint64]struct{} // The authoritative compact-only view after an omission.
+	compactTail            map[uint64]struct{} // Authoritative loose tail in that same recovery.
 }
 
 func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecoveryPool, generations []promRecoveryFile) error {
@@ -64,7 +66,18 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecover
 	if catalog := p.archive.compact; catalog != nil {
 		through = catalog.through.Load()
 	}
-	if through != 0 && !slices.ContainsFunc(files, func(file promRecoveryFile) bool {
+	if p.archive.compactRetained != nil {
+		kept := files[:0]
+		for _, file := range files {
+			if _, keep := p.archive.compactRetained[file.sequence]; keep {
+				kept = append(kept, file)
+			} else if err := prompart.QuarantineCompactCache(file.path); err != nil {
+				return err
+			}
+		}
+		files = kept
+	}
+	if p.archive.compactRetained == nil && through != 0 && !slices.ContainsFunc(files, func(file promRecoveryFile) bool {
 		return file.sequence == through
 	}) {
 		return fmt.Errorf("Prometheus compact catalog frontier %d has no matching local archive", through)
@@ -72,7 +85,7 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecover
 	p.archive.format = true
 	var next int
 	for i, file := range files {
-		if p.retainedSealStarts != nil {
+		if p.retainedSealStarts != nil || p.archive.compactRetained != nil {
 			first, err := prompart.LocalFloatGenerationFirst(file.path, p.id, file.sequence, true)
 			if err != nil {
 				return err
@@ -103,6 +116,9 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecover
 		p.archive.through = view.file.sequence
 		return nil
 	})
+	if err == nil && p.archive.compactRetained != nil {
+		p.archive.through = through // The last covered archive can itself be omitted.
+	}
 	return err
 }
 

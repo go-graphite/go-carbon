@@ -38,6 +38,9 @@ type intakeDeleteMark struct {
 func (r *IntakeReclaimer) Sweep(ctx context.Context, verify func(context.Context, IntakeCheckpointBase) (v2part.Digest, error)) error {
 	r.sweepMu.Lock()
 	defer r.sweepMu.Unlock()
+	if r.managedExpiry != nil {
+		return r.sweepManagedCompactExpiry(ctx, verify)
+	}
 	if r.compact != nil {
 		return r.sweepCompactProofs(ctx, verify)
 	}
@@ -174,7 +177,7 @@ func (r *IntakeReclaimer) readPlan(ctx context.Context, key, id string) (intakeD
 	}
 	digest := sha256.Sum256(raw)
 	version := 0
-	if r.compact != nil {
+	if r.compact != nil || r.managedExpiry != nil {
 		version = 3
 	}
 	decodeErr := decodeProofProgress(raw, &plan, version)
@@ -327,13 +330,13 @@ func (r *IntakeReclaimer) readProgress(ctx context.Context, key string, plan int
 	var mark intakeDeleteMark
 	var cursor intakeSweepCursor
 	version := 0
-	if plan.Compact != nil {
+	if plan.Compact != nil || r.managedExpiry != nil {
 		version = 3
 	}
 	raw, _, err := r.read(ctx, key+"/mark", r.markLimit())
 	if err == nil {
 		if decodeProofProgress(raw, &mark, version) != nil || mark.Plan != strings.TrimPrefix(key, r.planPrefix) ||
-			mark.At.IsZero() || mark.At.Before(plan.Observed) || (mark.Compact != nil) != (plan.Compact != nil) {
+			mark.At.IsZero() || mark.At.Before(plan.Observed) || (mark.Compact != nil) != (version == 3) {
 			return mark, cursor, "", errors.New("corrupt S3 proof deletion mark")
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -352,7 +355,7 @@ func (r *IntakeReclaimer) readProgress(ctx context.Context, key string, plan int
 	}
 	if etag == "" || decodeProofProgress(raw, &cursor, version) != nil || cursor.Next < 0 || cursor.Version != version ||
 		cursor.Next > len(plan.Keys) || mark.At.IsZero() && (cursor.Next != initial.Next || cursor.Abandoned && version == 0 || cursor.PageEnd != initial.PageEnd) ||
-		cursor.PageEnd != 0 && (plan.Compact == nil || cursor.PageEnd <= cursor.Next ||
+		cursor.PageEnd != 0 && (version != 3 || cursor.PageEnd <= cursor.Next ||
 			cursor.PageEnd > len(plan.Keys) || cursor.PageEnd-cursor.Next > retentionDeleteBatch) ||
 		!cursor.BlockedAt.IsZero() && (!cursor.Abandoned || cursor.BlockedAt.Before(mark.At)) {
 		return mark, cursor, "", errors.New("corrupt S3 proof deletion cursor")
@@ -368,7 +371,7 @@ func decodeProofProgress[T any](raw []byte, out *T, version int) error {
 }
 
 func (r *IntakeReclaimer) putCursor(ctx context.Context, key, etag string, cursor intakeSweepCursor, observed *time.Time) (string, error) {
-	if r.compact != nil {
+	if r.compact != nil || r.managedExpiry != nil {
 		if err := checkCatalogFence(ctx, r.lease.journal.timeout); err != nil {
 			return "", err
 		}
@@ -420,9 +423,16 @@ func (r *IntakeReclaimer) fenced(ctx context.Context, expected IntakeCheckpointB
 // proves absence. A journal retry can never reuse an ordinal at or below F.
 func (r *IntakeReclaimer) deleteBatch(ctx context.Context, keys []intakeDeleteKey) (removed int, changed bool, err error) {
 	j := r.lease.journal
+	return r.deleteRetentionBatch(ctx, j.client, j.bucket, j.timeout, keys)
+}
+
+func (r *IntakeReclaimer) deleteRetentionBatch(ctx context.Context, client *s3.Client, bucket string, timeout time.Duration,
+	keys []intakeDeleteKey,
+) (removed int, changed bool, err error) {
+	strict := r.compact != nil || r.managedExpiry != nil
 	objects := make([]types.ObjectIdentifier, 0, len(keys))
 	for _, ref := range keys {
-		object, err := r.head(ctx, ref.Key)
+		object, err := headRetentionObject(ctx, client, bucket, timeout, ref.Key)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -437,23 +447,23 @@ func (r *IntakeReclaimer) deleteBatch(ctx context.Context, keys []intakeDeleteKe
 	if len(objects) == 0 {
 		return len(keys), false, nil
 	}
-	if r.lease.elapsed()+j.timeout >= intakeLeaseSafe {
+	if r.lease.elapsed()+timeout >= intakeLeaseSafe {
 		return 0, false, ErrIntakeFenced
 	}
-	if err := checkCatalogFence(ctx, j.timeout); err != nil {
+	if err := checkCatalogFence(ctx, timeout); err != nil {
 		return 0, false, err
 	}
-	call, cancel := context.WithTimeout(ctx, j.timeout)
-	out, deleteErr := j.client.DeleteObjects(call, &s3.DeleteObjectsInput{
-		Bucket: &j.bucket, Delete: &types.Delete{Objects: objects},
+	call, cancel := context.WithTimeout(ctx, timeout)
+	out, deleteErr := client.DeleteObjects(call, &s3.DeleteObjectsInput{
+		Bucket: &bucket, Delete: &types.Delete{Objects: objects},
 	})
 	cancel()
-	if r.compact != nil && intakePrecondition(deleteErr) {
+	if strict && intakePrecondition(deleteErr) {
 		changed = true
 	}
 	if out != nil && len(out.Errors) != 0 {
 		failed := out.Errors[0]
-		if r.compact != nil {
+		if strict {
 			for _, failure := range out.Errors {
 				switch aws.ToString(failure.Code) {
 				case "PreconditionFailed", "ConditionalRequestConflict", "409", "412":
@@ -464,7 +474,7 @@ func (r *IntakeReclaimer) deleteBatch(ctx context.Context, keys []intakeDeleteKe
 		deleteErr = errors.Join(deleteErr, fmt.Errorf("S3 rejected deletion of %q: %s", aws.ToString(failed.Key), aws.ToString(failed.Code)))
 	}
 	for i, ref := range keys {
-		object, err := r.head(ctx, ref.Key)
+		object, err := headRetentionObject(ctx, client, bucket, timeout, ref.Key)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			if i == removed {
@@ -479,7 +489,7 @@ func (r *IntakeReclaimer) deleteBatch(ctx context.Context, keys []intakeDeleteKe
 			deleteErr = errors.Join(deleteErr, fmt.Errorf("marked S3 object %q still exists", ref.Key))
 		}
 	}
-	if removed == len(keys) && !(r.compact != nil && changed) {
+	if removed == len(keys) && !(strict && changed) {
 		return removed, false, nil
 	}
 	return removed, changed, deleteErr

@@ -29,6 +29,7 @@ type catalogExpiryIdentity struct {
 	Recovery    string
 	MaxMS       int64
 	OrphanRoot  string `json:",omitempty"`
+	Mirror      bool   `json:",omitempty"`
 }
 
 // CatalogExpiryGeneration is an exact whole-generation candidate. Bytes
@@ -45,17 +46,25 @@ type CatalogExpiryPlan struct {
 
 	current  committedCatalog
 	frontier IntakeCheckpointFrontier
+
+	compactReceipt, compactMirror catalogStateReceipt
+	compactDestination            committedCatalog
+	mirrorGenerations             []CatalogExpiryGeneration
 }
 
 // EnableCatalogExpiry opens a bounded, separate plan namespace. Expiry
 // needs DeleteObject access but does not enable journal or loose-seal GC.
 func (p *S3BlockPublisher) EnableCatalogExpiry(ctx context.Context, prefix string, l *IntakeJournalLease) (*IntakeReclaimer, error) {
+	return p.enableCatalogExpiry(ctx, prefix, l, nil)
+}
+
+func (p *S3BlockPublisher) enableCatalogExpiry(ctx context.Context, prefix string, l *IntakeJournalLease, managed *compactProofReclaimer) (*IntakeReclaimer, error) {
 	if !validBlockUploadsPrefix(prefix) || l == nil || l.checkpoint == nil {
 		return nil, errors.New("catalog expiry requires a managed catalog and owner lease")
 	}
 	r := &IntakeReclaimer{
 		lease: l, owner: l.CheckpointFrontier().Owner, binding: l.checkpoint.binding,
-		expiryCatalog: prefix, timeout: max(p.source.timeout, l.journal.timeout),
+		expiryCatalog: prefix, managedExpiry: managed, timeout: max(p.source.timeout, l.journal.timeout),
 		stock: intakeStock{
 			budget: IntakeStockBudget{
 				Bytes: catalogExpiryStockBytes, Keys: catalogExpiryStockKeys,
@@ -68,6 +77,12 @@ func (p *S3BlockPublisher) EnableCatalogExpiry(ctx context.Context, prefix strin
 	}
 	r.planPrefix = fmt.Sprintf("%sretention-v1/%x/expiry/%s/", l.journal.base, r.owner, prefix)
 	r.guard = p.catalogExpiryGuard(prefix, l)
+	if managed != nil {
+		r.binding = managed.binding
+		r.planPrefix = fmt.Sprintf("%sretention-v1/%x/compact-expiry/%s/", l.journal.base, r.owner, prefix)
+		r.timeout = max(r.timeout, managed.destination.timeout)
+		r.guard = managed.guard(l)
+	}
 	if err := r.verifyBucket(ctx); err != nil {
 		return nil, err
 	}
@@ -151,6 +166,14 @@ func (s *s3ReadSource) captureExpiryGeneration(ctx context.Context, prefix, owne
 	if err := errors.Join(holdCatalogPublication(keys, shard, pin, blocks), closeCatalogBlocks(blocks)); err != nil {
 		return CatalogExpiryGeneration{}, err
 	}
+	if probe.managedExpiry != nil {
+		if len(blocks) == 0 {
+			return CatalogExpiryGeneration{}, ErrS3CatalogCoverage
+		}
+		if err := s.holdCompactRecoveryObjects(ctx, shard, owner, g, keys); err != nil {
+			return CatalogExpiryGeneration{}, err
+		}
+	}
 	if g.Recovery != "" {
 		if err := s.holdExpiryRecovery(ctx, prefix, owner, g, keys); err != nil {
 			return CatalogExpiryGeneration{}, err
@@ -164,18 +187,41 @@ func (s *s3ReadSource) captureExpiryGeneration(ctx context.Context, prefix, owne
 		keys:                  make([]intakeDeleteKey, 0, len(keys)),
 	}
 	for key := range keys {
-		if err := probe.addRetiredKey(ctx, key, func(ref intakeDeleteKey) error {
-			if ref.Bytes > math.MaxUint64-item.Bytes {
-				return ErrS3Corrupt
+		var ref intakeDeleteKey
+		if probe.managedExpiry != nil {
+			var err error
+			ref, err = s.captureCompactExpiryKey(ctx, key)
+			if err != nil {
+				return CatalogExpiryGeneration{}, err
 			}
-			item.Bytes += ref.Bytes
-			item.keys = append(item.keys, ref)
+		} else if err := captureRetentionKey(ctx, s.client, s.bucket, s.timeout, key, func(key intakeDeleteKey) error {
+			ref = key
 			return nil
 		}); err != nil {
 			return CatalogExpiryGeneration{}, err
 		}
+		if ref.Bytes > math.MaxUint64-item.Bytes {
+			return CatalogExpiryGeneration{}, ErrS3Corrupt
+		}
+		item.Bytes += ref.Bytes
+		item.keys = append(item.keys, ref)
 	}
 	return item, nil
+}
+
+func (s *s3ReadSource) captureCompactExpiryKey(ctx context.Context, key string) (intakeDeleteKey, error) {
+	pin, ok := catalogDigest(key[strings.LastIndexByte(key, '/')+1:])
+	if !ok {
+		return intakeDeleteKey{}, ErrS3Corrupt
+	}
+	object, checksum, err := s.headCompactRetirementObject(ctx, key, true)
+	if err != nil {
+		return intakeDeleteKey{}, err
+	}
+	if err := s.verifyCompactRetirementObject(ctx, object, checksum, blob{SHA256: pin, Bytes: object.Bytes}); err != nil {
+		return intakeDeleteKey{}, err
+	}
+	return intakeDeleteKey{Key: object.Key, ETag: object.ETag, Bytes: object.Bytes, SHA256: &pin}, nil
 }
 
 func (s *s3ReadSource) holdExpiryRecovery(ctx context.Context, prefix, owner string, g catalogGeneration, keys map[string]struct{}) error {
@@ -251,7 +297,7 @@ func (p *S3BlockPublisher) CommitCatalogExpiry(ctx context.Context, r *IntakeRec
 		}
 		// Record policy progress without rewriting the immutable catalog
 		// solely to advance a clock. The query floor changes on omission.
-		return r.lease.commitCatalogExpiry(ctx, f, plan.RetainedBeforeMS)
+		return r.lease.commitCatalogExpiry(ctx, f, plan.RetainedBeforeMS, false)
 	}
 	for i, item := range plan.Generations {
 		draft := intakeDeletePlan{
@@ -302,7 +348,7 @@ func (p *S3BlockPublisher) CommitCatalogExpiry(ctx context.Context, r *IntakeRec
 		if err := s.catalogStillCurrent(call, prefix, current); err != nil {
 			return err
 		}
-		if err := r.lease.commitCatalogExpiry(call, f, plan.RetainedBeforeMS); err != nil {
+		if err := r.lease.commitCatalogExpiry(call, f, plan.RetainedBeforeMS, false); err != nil {
 			return err
 		}
 		if fence.state.Floor.Root == "" {
@@ -328,9 +374,17 @@ func (r *IntakeReclaimer) validExpiryPlan(p intakeDeletePlan) bool {
 		p.Supersedes != "" && !validRetentionDigest(p.Supersedes) {
 		return false
 	}
+	prefix := r.expiryCatalog
+	if g.Mirror {
+		if r.managedExpiry == nil || r.managedExpiry.destination == nil {
+			return false
+		}
+		prefix = r.managedExpiry.copyPrefix
+	}
 	if g.OrphanRoot != "" {
 		return validRetentionDigest(g.OrphanRoot) && len(p.Keys) == 1 &&
-			p.Keys[0].Key == catalogRoot+r.expiryCatalog+"/root/"+g.OrphanRoot &&
+			p.Keys[0].Key == catalogRoot+prefix+"/root/"+g.OrphanRoot &&
+			(r.managedExpiry == nil || p.Keys[0].SHA256 != nil && *p.Keys[0].SHA256 == mustCatalogPin(g.OrphanRoot)) &&
 			p.Keys[0].ETag != "" && len(p.Keys[0].ETag) <= 256 && p.Keys[0].Bytes != 0
 	}
 	if g.First == 0 || g.Last < g.First || !validRetentionDigest(g.Manifest) ||
@@ -338,12 +392,12 @@ func (r *IntakeReclaimer) validExpiryPlan(p intakeDeletePlan) bool {
 		return false
 	}
 	owner := hex.EncodeToString(r.owner[:])
-	shard := catalogShard(r.expiryCatalog, owner, catalogGeneration{Manifest: g.Manifest})
+	shard := catalogShard(prefix, owner, catalogGeneration{Manifest: g.Manifest})
 	objectPrefix := "prom-pub-v1/" + hex.EncodeToString([]byte(shard)) + "/"
-	recoveryKey := catalogSealInventoryKey(r.expiryCatalog, owner, g.Recovery)
+	recoveryKey := catalogSealInventoryKey(prefix, owner, g.Recovery)
 	priorKey := ""
-	for _, ref := range p.Keys {
-		if ref.Key <= priorKey || ref.ETag == "" || len(ref.ETag) > 256 || ref.Bytes == 0 || ref.First != 0 || ref.Last != 0 {
+	for i, ref := range p.Keys {
+		if (r.managedExpiry == nil || i > 1) && ref.Key <= priorKey || ref.ETag == "" || len(ref.ETag) > 256 || ref.Bytes == 0 || ref.First != 0 || ref.Last != 0 {
 			return false
 		}
 		priorKey = ref.Key
@@ -352,13 +406,17 @@ func (r *IntakeReclaimer) validExpiryPlan(p intakeDeletePlan) bool {
 		}
 		suffix, ok := strings.CutPrefix(ref.Key, objectPrefix)
 		kind, pin, split := strings.Cut(suffix, "/")
-		if !ok || !split || !validRetentionDigest(pin) {
+		if !ok || !split || !validRetentionDigest(pin) ||
+			r.managedExpiry != nil && (ref.SHA256 == nil || *ref.SHA256 != mustCatalogPin(pin)) {
+			return false
+		}
+		if r.managedExpiry != nil && (i == 0) != (kind == "manifest" && pin == g.Manifest) {
 			return false
 		}
 		switch kind {
 		case "manifest", "descriptor", "data", "index", "frames":
 		case "membership", "late":
-			if g.Recovery == "" {
+			if g.Recovery == "" && r.managedExpiry == nil {
 				return false
 			}
 		default:

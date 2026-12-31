@@ -81,6 +81,8 @@ type IntakeReclaimer struct {
 	stock                              intakeStock
 	sweepMu                            sync.Mutex
 	compact                            *compactProofReclaimer
+	managedExpiry                      *compactProofReclaimer
+	compactOrphanCursors               [2]string
 	draft                              intakeDeletePlan // Stable inputs for retries of one rebase.
 	closed                             bool             // protected by the checkpoint lease mutex
 }
@@ -354,7 +356,7 @@ func (r *IntakeReclaimer) Stage(ctx context.Context, before IntakeCheckpointFron
 }
 
 func (r *IntakeReclaimer) writePlan(ctx context.Context, base IntakeCheckpointBase, plan intakeDeletePlan) error {
-	slices.SortFunc(plan.Keys, func(a, b intakeDeleteKey) int { return strings.Compare(a.Key, b.Key) })
+	r.sortRetirementKeys(plan)
 	key, raw, err := r.encodePlan(plan)
 	if err != nil {
 		return err
@@ -368,6 +370,21 @@ func (r *IntakeReclaimer) writePlan(ctx context.Context, base IntakeCheckpointBa
 			return err
 		}
 		return r.putImmutable(call, key, raw, r.planLimit())
+	})
+}
+
+func (r *IntakeReclaimer) sortRetirementKeys(plan intakeDeletePlan) {
+	slices.SortFunc(plan.Keys, func(a, b intakeDeleteKey) int {
+		if r.managedExpiry != nil && plan.Expiry.OrphanRoot == "" {
+			suffix := "/manifest/" + plan.Expiry.Manifest
+			if first, second := strings.HasSuffix(a.Key, suffix), strings.HasSuffix(b.Key, suffix); first != second {
+				if first {
+					return -1
+				}
+				return 1
+			}
+		}
+		return strings.Compare(a.Key, b.Key)
 	})
 }
 
@@ -399,7 +416,7 @@ func (r *IntakeReclaimer) StageCompact(ctx context.Context, before IntakeCheckpo
 }
 
 func (r *IntakeReclaimer) markLimit() int64 {
-	if r.compact != nil {
+	if r.compact != nil || r.managedExpiry != nil {
 		return compactMarkBytes
 	}
 	return retentionMarkLimit
@@ -464,7 +481,12 @@ func (r *IntakeReclaimer) publicationContext(ctx context.Context) (context.Conte
 }
 
 func (r *IntakeReclaimer) addRetiredKey(ctx context.Context, key string, add func(intakeDeleteKey) error) error {
-	out, err := r.head(ctx, key)
+	j := r.lease.journal
+	return captureRetentionKey(ctx, j.client, j.bucket, j.timeout, key, add)
+}
+
+func captureRetentionKey(ctx context.Context, client *s3.Client, bucket string, timeout time.Duration, key string, add func(intakeDeleteKey) error) error {
+	out, err := headRetentionObject(ctx, client, bucket, timeout, key)
 	if err != nil {
 		return err
 	}
@@ -517,14 +539,16 @@ func (r *IntakeReclaimer) read(ctx context.Context, key string, limit int64) ([]
 
 func (r *IntakeReclaimer) head(ctx context.Context, key string) (*s3.HeadObjectOutput, error) {
 	j := r.lease.journal
-	if r.compact != nil {
-		if err := checkCatalogFence(ctx, j.timeout); err != nil {
-			return nil, err
-		}
+	return headRetentionObject(ctx, j.client, j.bucket, j.timeout, key)
+}
+
+func headRetentionObject(ctx context.Context, client *s3.Client, bucket string, timeout time.Duration, key string) (*s3.HeadObjectOutput, error) {
+	if err := checkCatalogFence(ctx, timeout); err != nil {
+		return nil, err
 	}
-	call, cancel := context.WithTimeout(ctx, j.timeout)
+	call, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	out, err := j.client.HeadObject(call, &s3.HeadObjectInput{Bucket: &j.bucket, Key: &key})
+	out, err := client.HeadObject(call, &s3.HeadObjectInput{Bucket: &bucket, Key: &key})
 	var response *smithyhttp.ResponseError
 	if errors.As(err, &response) && response.HTTPStatusCode() == http.StatusNotFound {
 		return nil, fs.ErrNotExist

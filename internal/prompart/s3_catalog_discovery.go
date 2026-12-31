@@ -67,6 +67,10 @@ func (d *s3PublicationDiscovery) refreshCatalog(ctx context.Context, r *Reader, 
 		if err == nil {
 			err = d.source.verifyCatalogFloor(ctx, c.prefix, state.state, required)
 		}
+		if err == nil && required.CompactOnly && !c.compactManaged &&
+			slices.ContainsFunc(required.Owners, func(o catalogOwner) bool { return o.RetainedBeforeMS != 0 }) {
+			err = ErrS3CatalogCoverage
+		}
 		if err == nil && required.CompactOnly && d.prefix == "" && !c.compactManaged {
 			// Catalog-only primary readers do not list the loose namespace.
 			// Check its enrollment marker before accepting a missing registry.

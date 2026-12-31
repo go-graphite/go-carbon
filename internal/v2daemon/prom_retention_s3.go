@@ -16,11 +16,12 @@ import (
 
 // The general proof and loose-seal reclaim path remains separately gated.
 type promRemoteReclaim struct {
-	budget      prompart.IntakeStockBudget
-	destination *prompart.S3ReadConfig
-	seals       bool                          // Enable seal retirement in managed fixtures.
-	manual      bool                          // Tests drive catalog publication and sweep at exact cut points.
-	guard       prompart.IntakeRetentionGuard // Legacy proof fixtures only.
+	budget       prompart.IntakeStockBudget
+	destination  *prompart.S3ReadConfig
+	seals        bool                          // Enable seal retirement in managed fixtures.
+	expiryWindow time.Duration                 // Compact expiry is enrolled only by private fixtures.
+	manual       bool                          // Tests drive catalog publication and sweep at exact cut points.
+	guard        prompart.IntakeRetentionGuard // Legacy proof fixtures only.
 }
 
 // The observer shares the publication worker's lifetime. Its scans run
@@ -123,8 +124,35 @@ func (p *PrometheusStore) expireRemoteCatalog(ctx context.Context) error {
 		p.catalogExpiry.StageCatalogOrphanRoots(ctx))
 }
 
+func (p *PrometheusStore) expireManagedCompact(ctx context.Context) error {
+	outbox := p.blockPublication
+	outbox.checkpointMu.Lock()
+	plan, planErr := p.catalogExpiry.PlanCompactCatalogExpiry(ctx, p.remoteRetentionWindow)
+	if planErr == nil {
+		if p.metrics != nil {
+			var bytes uint64
+			for _, g := range plan.Generations {
+				bytes += g.Bytes
+			}
+			p.metrics.Retention.SetCatalogExpiry(plan.RetainedBeforeMS, len(plan.Generations), bytes)
+		}
+		planErr = p.catalogExpiry.CommitCompactCatalogExpiry(ctx, plan, p.reader)
+	}
+	outbox.checkpointMu.Unlock()
+	if planErr != nil {
+		return errors.Join(planErr, p.sweepRemoteProofs(ctx), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
+	}
+	if err := p.publishCompactCheckpoint(ctx); err != nil {
+		return errors.Join(err, p.sweepRemoteProofs(ctx))
+	}
+	return errors.Join(p.sweepRemoteProofs(ctx), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
+}
+
 func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
 	if p.archive.compact != nil {
+		if p.catalogExpiry != nil {
+			return p.expireManagedCompact(ctx)
+		}
 		return errors.Join(p.publishCompactCheckpoint(ctx), p.sweepRemoteProofs(ctx))
 	}
 	through := ^uint64(0)
@@ -196,7 +224,7 @@ func (p *PrometheusStore) verifyCompactRecovery(ctx context.Context, frontier pr
 		return prompart.ErrS3CatalogCoverage
 	}
 	publisher := p.blockPublication.publisher
-	if err := publisher.VerifyCompactRecoveryBase(ctx, catalog.prefix, p.id, frontier.Base, frontier.Checkpoint, full.manifest); err != nil {
+	if err := publisher.VerifyCompactRecoveryBase(ctx, catalog.prefix, p.id, frontier.Base, frontier.Checkpoint, full.manifest, frontier.RetainedBeforeMS); err != nil {
 		return err
 	}
 	if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, _ prompart.IntakeCheckpointIncrement, raw []byte) error {
