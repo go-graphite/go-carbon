@@ -108,6 +108,7 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 		{name: "valid"},
 		{name: "SST-body", uploadErr: "checksum or size mismatch"},
 		{name: "SST-data-block", uploadErr: "checksum mismatch at"},
+		{name: "SST-after-receipt", uploadErr: "received move file changed since checksum"},
 		{name: "descriptor"},
 		{name: "undeclared-vshard", uploadErr: "part vshard inventory mismatch"},
 		{name: "archive-policy", uploadErr: "invalid mounted rollup metadata"},
@@ -122,7 +123,7 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 			transfer := sst
 			switch tc.name {
 			case "SST-data-block":
-				// Both SHA-256 checks must pass. The original Pebble block
+				// The transfer SHA-256 must pass. The original Pebble block
 				// checksum must still reject the changed data.
 				transfer = bytes.Clone(sst)
 				transfer[dataOffset] ^= 1
@@ -231,11 +232,18 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 				}
 			}
 
-			uploadOK(sidecarFile, sidecar, "")
-			if tc.name == "bad-last" {
-				uploadGood()
+			if tc.name == "SST-after-receipt" {
+				uploadOK(sstFile, sst, "received")
+				path := filepath.Join(admin.root, status.ID, sstFile.ID+".part")
+				alterSSTAfterReceipt(t, path, sst)
+				response = upload(sidecarFile, sidecar)
+			} else {
+				uploadOK(sidecarFile, sidecar, "")
+				if tc.name == "bad-last" {
+					uploadGood()
+				}
+				response = upload(sstFile, body)
 			}
-			response = upload(sstFile, body)
 			if tc.uploadErr == "" {
 				if response.Code != http.StatusOK {
 					t.Fatalf("SST receipt: %d %s", response.Code, response.Body)
@@ -265,6 +273,153 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 			})
 			if err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func alterSSTAfterReceipt(t *testing.T, path string, sst []byte) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The last padding byte of a RocksDBv2 footer is outside
+	// every block checksum and leaves all records unchanged.
+	tampered := bytes.Clone(sst)
+	tampered[len(tampered)-13] ^= 1
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, tampered, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCoverageMoveJournalValidation(t *testing.T) {
+	sst, descriptor, dataOffset := coverageMoveFiles(t, "journal")
+	for _, tc := range []struct {
+		name      string
+		split     bool
+		uploadErr string
+	}{
+		{name: "valid-after-restart", split: true},
+		{name: "block-checksum", uploadErr: "checksum mismatch at"},
+		{name: "changed-after-restart", split: true, uploadErr: "received move file changed since checksum"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, body := descriptor, sst
+			if !tc.split {
+				body = bytes.Clone(sst)
+				body[dataOffset] ^= 1
+				d.SHA256 = sha256.Sum256(body)
+			}
+			sidecar, err := d.MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := func(body []byte) v2core.SnapshotPart {
+				digest := fmt.Sprintf("%x", sha256.Sum256(body))
+				return v2core.SnapshotPart{ID: digest, SHA256: digest, Bytes: int64(len(body))}
+			}
+			sstFile, descriptorFile := file(body), file(sidecar)
+			pages := []MoveManifestChunk{{Parts: []v2core.SnapshotPart{sstFile, descriptorFile}}}
+			if tc.split {
+				pages = []MoveManifestChunk{{Parts: []v2core.SnapshotPart{sstFile}}, {Parts: []v2core.SnapshotPart{descriptorFile}}}
+			}
+			root := ""
+			for i := len(pages) - 1; i >= 0; i-- {
+				pages[i].Next = root
+				_, root, err = pages[i].Encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			admin, store, _ := moveProgressFixture(t)
+			t.Cleanup(func() { _ = admin.Close() })
+			fenced := false
+			fence := func(run func() error) error {
+				fenced = true
+				return run()
+			}
+			admin.EnableCoverageMount(fence, nil)
+			m, err := admin.startMoveJournal(MoveJournalRequest{MoveManifest: MoveManifest{Root: root, Files: 2}, Now: 1010, Mount: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			j, err := admin.openMoveJournal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, page := range pages {
+				if err := j.addManifest(i, page); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restart := func() {
+				t.Helper()
+				if err := admin.Close(); err != nil {
+					t.Fatal(err)
+				}
+				admin = NewMoveAdmin(filepath.Dir(admin.root), store, admin.onOwner)
+				admin.EnableCoverageMount(fence, nil)
+			}
+			send := func(method, path string, body []byte) *httptest.ResponseRecorder {
+				response := httptest.NewRecorder()
+				admin.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), method, "/admin/v2/move/"+path, bytes.NewReader(body)))
+				return response
+			}
+			start, upload := 0, bytes.Join([][]byte{body, sidecar}, nil)
+			if tc.split {
+				response := send(http.MethodPut, "batch?id="+m.ID+"&start=0", body)
+				if response.Code != http.StatusOK {
+					t.Fatalf("first batch: %d %s", response.Code, response.Body)
+				}
+				if tc.uploadErr != "" {
+					alterSSTAfterReceipt(t, j.filePath(sstFile.ID), sst)
+				}
+				restart()
+				start, upload = 1, sidecar
+			}
+
+			response := send(http.MethodPut, fmt.Sprintf("batch?id=%s&start=%d", m.ID, start), upload)
+			if tc.uploadErr == "" {
+				if response.Code != http.StatusOK {
+					t.Fatalf("valid batch: %d %s", response.Code, response.Body)
+				}
+				response = send(http.MethodPost, "adopt?id="+m.ID, nil)
+				if response.Code != http.StatusOK || !fenced {
+					t.Fatalf("valid adoption did not publish: %d %s", response.Code, response.Body)
+				}
+				return
+			}
+			if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), tc.uploadErr) {
+				t.Fatalf("expected %q, got %d %s", tc.uploadErr, response.Code, response.Body)
+			}
+
+			restart()
+			got, err := admin.load(m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Journal.TransferFiles != start || got.PartsDone != 0 || got.VerifyCount != 0 || got.Done {
+				t.Fatalf("rejected batch advanced the restart checkpoint: %+v progress=%+v", got, got.Journal)
+			}
+			j, err = admin.openMoveJournal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parts, err := j.adoptionParts()
+			if err != nil || len(parts) != 0 {
+				t.Fatalf("rejected batch left adoptable parts: %v, %v", parts, err)
+			}
+			response = send(http.MethodPost, "adopt?id="+m.ID, nil)
+			if response.Code != http.StatusBadRequest || fenced {
+				t.Fatalf("rejected batch reached the mount: %d %s", response.Code, response.Body)
 			}
 		})
 	}

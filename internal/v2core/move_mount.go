@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/go-graphite/go-carbon/internal/filestamp"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -113,6 +114,12 @@ func (e *coreEngine) MountVerifiedMove(ctx context.Context, id string, parts []M
 // format. The ordered SST permits the validation to retain just one name's
 // frontier and a decoding buffer. The full walk stays off the owner queue.
 func VerifyCoverageMovePart(ctx context.Context, part MovePart) error {
+	return VerifyCoverageMovePartWithReceipt(ctx, part, filestamp.Stamp{})
+}
+
+// VerifyCoverageMovePartWithReceipt binds a successful upload checksum to the
+// file the verifier scans. A zero stamp selects full checksum verification.
+func VerifyCoverageMovePartWithReceipt(ctx context.Context, part MovePart, stamp filestamp.Stamp) error {
 	d := part.Descriptor
 	if d.DictGeneration != 0 || part.Dictionary != nil || len(d.VShards) == 0 {
 		return errors.New("coverage mount requires exact name-keyed parts")
@@ -125,7 +132,7 @@ func VerifyCoverageMovePart(ctx context.Context, part MovePart) error {
 	var order uint64
 	var seenName, envelope, summary bool
 	minOrder, maxOrder := d.Source.MinOrder, d.Source.MaxOrder
-	err = v2part.ReadNameRecords(ctx, part.Path, d, func(archive uint32, slot int64, ordinal uint32, data []byte, newName bool) error {
+	err = v2part.ReadNameRecords(ctx, part.Path, d, stamp, func(archive uint32, slot int64, ordinal uint32, data []byte, newName bool) error {
 		if newName {
 			if seenName && !envelope {
 				return errors.New("mounted record lacks metadata")

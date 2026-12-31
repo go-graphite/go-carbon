@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/filestamp"
 	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/lomik/zapwriter"
@@ -79,6 +80,7 @@ type moveRecord struct {
 	ManifestHasDictionaries bool                 `json:",omitempty"`
 	MoveStatus
 	Request           MoveRequest
+	ReceivedFiles     map[string]filestamp.Stamp `json:",omitempty"`
 	Started, Finished int64
 }
 
@@ -286,6 +288,7 @@ func (m *moveRecord) markDone() {
 	m.Finished = time.Now().UnixNano()
 	m.Parts = nil
 	m.Request.Parts = nil
+	m.ReceivedFiles = nil
 }
 
 func (a *MoveAdmin) create(id string, now int64, files []MoveFileStatus, mount bool) (*moveRecord, error) {
@@ -601,6 +604,7 @@ func (a *MoveAdmin) verifyPart(ctx context.Context, m *moveRecord, i int, part v
 
 func (a *MoveAdmin) verified(m *moveRecord, i int) error {
 	m.setPartState(i, "verified")
+	delete(m.ReceivedFiles, m.Parts[i].Name)
 	m.VerifyCount++
 	m.PartsDone++
 	m.BytesDone += m.Parts[i].Size
@@ -625,27 +629,20 @@ func (a *MoveAdmin) receive(ctx context.Context, m *moveRecord, i int, body io.R
 	p := m.Parts[i]
 	dir := filepath.Join(a.root, m.ID)
 	path := filepath.Join(dir, p.Name+".part")
-	stage := path + ".partial"
 	if p.State != "received" {
-		f, e := os.OpenFile(stage, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-		if e != nil {
-			return e
-		}
-		h := sha256.New()
-		n, e := io.Copy(io.MultiWriter(f, h), io.LimitReader(body, p.Size+1))
-		e = errors.Join(e, f.Sync(), f.Close())
+		n, stamp, err := receiveMoveFile(path, io.LimitReader(body, p.Size+1), nil, p.Size, p.Checksum, m.CoverageMount)
 		m.BytesTransferred += n
-		if e != nil {
-			return e
+		if err != nil {
+			return err
 		}
-		if n != p.Size || hex.EncodeToString(h.Sum(nil)) != p.Checksum {
-			return errors.New("move part checksum or size mismatch")
+		if err := syncDir(dir); err != nil {
+			return err
 		}
-		if e = os.Rename(stage, path); e != nil {
-			return e
-		}
-		if e = syncDir(dir); e != nil {
-			return e
+		if stamp != (filestamp.Stamp{}) {
+			if m.ReceivedFiles == nil {
+				m.ReceivedFiles = make(map[string]filestamp.Stamp)
+			}
+			m.ReceivedFiles[p.Name] = stamp
 		}
 		m.setPartState(i, "received")
 		if m.Phase == "pending" {
@@ -654,8 +651,8 @@ func (a *MoveAdmin) receive(ctx context.Context, m *moveRecord, i int, body io.R
 				m.Owners[j].State = "received"
 			}
 		}
-		if e = a.save(m); e != nil {
-			return e
+		if err := a.save(m); err != nil {
+			return err
 		}
 		a.boundary("move-received-part")
 	}
@@ -672,7 +669,7 @@ func (a *MoveAdmin) verifyReceived(ctx context.Context, m *moveRecord, uploaded 
 		if p.State != "received" || known[p.Name] || p.Size > v2part.MaxDescriptorBytes || m.CoverageMount && i != uploaded {
 			continue
 		}
-		b, e := os.ReadFile(filepath.Join(dir, p.Name+".part"))
+		b, e := readReceivedDescriptor(filepath.Join(dir, p.Name+".part"), m.ReceivedFiles[p.Name])
 		if e != nil {
 			return e
 		}
@@ -722,6 +719,9 @@ func (a *MoveAdmin) verifyReceived(ctx context.Context, m *moveRecord, uploaded 
 				continue
 			}
 			if m.CoverageMount {
+				if p.Checksum != name {
+					return errors.New("move receipt checksum differs from descriptor")
+				}
 				return a.verifyCoveragePart(ctx, m, i, part)
 			}
 			if e := a.verifyPart(ctx, m, i, part); e != nil {

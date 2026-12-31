@@ -14,6 +14,7 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/sstable"
+	"github.com/go-graphite/go-carbon/internal/filestamp"
 )
 
 // Writer accepts strictly sorted GCP3 SET records in exactly one scope. It owns
@@ -277,25 +278,26 @@ func verifyStream(ctx context.Context, dst io.Writer, src io.Reader, d Descripto
 // it still rejects mixed scopes, tombstones and nonzero internal sequences.
 // With an expected descriptor, physical SHA256 is verified before callbacks.
 func Read(ctx context.Context, path string, expected *Descriptor, visit func(Key, []byte) error) error {
-	return read(ctx, path, expected, visit, nil, nil)
+	return read(ctx, path, expected, filestamp.Stamp{}, visit, nil, nil)
 }
 
 // ReadKeys verifies a portable part and walks its physical keys. This avoids
 // decoding values or registering any archive policies during offline inspection.
 func ReadKeys(ctx context.Context, path string, expected *Descriptor, visit func(Key) error) error {
-	return read(ctx, path, expected, nil, visit, nil)
+	return read(ctx, path, expected, filestamp.Stamp{}, nil, visit, nil)
 }
 
 // ReadNameRecords verifies the file and walks its physical name-keyed records.
+// A nonzero stamp identifies the file previously hashed against expected.SHA256.
 // The callback receives the borrowed value, key suffix and first-record flag.
-func ReadNameRecords(ctx context.Context, path string, expected Descriptor, visit func(archive uint32, slot int64, ordinal uint32, value []byte, first bool) error) error {
+func ReadNameRecords(ctx context.Context, path string, expected Descriptor, stamp filestamp.Stamp, visit func(archive uint32, slot int64, ordinal uint32, value []byte, first bool) error) error {
 	if expected.DictGeneration != 0 {
 		return errors.New("expected a name-keyed part")
 	}
-	return read(ctx, path, &expected, nil, nil, visit)
+	return read(ctx, path, &expected, stamp, nil, nil, visit)
 }
 
-func read(ctx context.Context, path string, expected *Descriptor, visit func(Key, []byte) error, visitKey func(Key) error, visitName func(uint32, int64, uint32, []byte, bool) error) (err error) {
+func read(ctx context.Context, path string, expected *Descriptor, stamp filestamp.Stamp, visit func(Key, []byte) error, visitKey func(Key) error, visitName func(uint32, int64, uint32, []byte, bool) error) (err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -308,14 +310,24 @@ func read(ctx context.Context, path string, expected *Descriptor, visit func(Key
 		if err = validate(); err != nil {
 			return errors.Join(err, f.Close())
 		}
-		if err = verifyStream(ctx, io.Discard, f, *expected); err != nil {
-			return errors.Join(err, f.Close())
-		}
-		if _, err = f.Seek(0, io.SeekStart); err != nil {
-			return errors.Join(err, f.Close())
+		if stamp == (filestamp.Stamp{}) {
+			if err = verifyStream(ctx, io.Discard, f, *expected); err != nil {
+				return errors.Join(err, f.Close())
+			}
+		} else {
+			if uint64(stamp.Size) != expected.Bytes {
+				return errors.Join(errors.New("part size differs from receipt"), f.Close())
+			}
+			if err = stamp.CheckReadOnly(f); err != nil {
+				return errors.Join(err, f.Close())
+			}
 		}
 	}
-	readable, err := sstable.NewSimpleReadable(f)
+	var file sstable.ReadableFile = f
+	if visitName != nil {
+		file = &sequentialPartFile{File: f}
+	}
+	readable, err := sstable.NewSimpleReadable(file)
 	if err != nil {
 		return errors.Join(err, f.Close())
 	}
@@ -324,9 +336,18 @@ func read(ctx context.Context, path string, expected *Descriptor, visit func(Key
 		return err
 	}
 	defer func() { err = errors.Join(err, r.Close()) }()
+	if stamp != (filestamp.Stamp{}) {
+		defer func() {
+			if err == nil {
+				err = stamp.CheckReadOnly(f)
+			}
+		}()
+	}
 	if r.Properties.NumRangeDeletions != 0 || r.Properties.NumRangeKeys() != 0 {
 		return errors.New("range mutations in portable part")
 	}
+	// Pebble uses these scratch buffers for iterator blocks and skips
+	// inserting them into its block cache. It still checks their trailers.
 	var buffers sstable.BufferPool
 	buffers.Init(4)
 	defer buffers.Release()
@@ -432,6 +453,34 @@ func read(ctx context.Context, path string, expected *Descriptor, visit func(Key
 		return errors.New("part vshard inventory mismatch")
 	}
 	return nil
+}
+
+// sequentialPartFile batches adjacent Pebble reads on the already opened file.
+// Pebble still decodes and checksums each block separately.
+type sequentialPartFile struct {
+	*os.File
+	data  []byte
+	start int64
+}
+
+func (f *sequentialPartFile) ReadAt(p []byte, off int64) (int, error) {
+	const window = 128 << 10
+	if len(p) > window {
+		return f.File.ReadAt(p, off)
+	}
+	delta := off - f.start
+	if delta >= 0 && delta <= int64(len(f.data)-len(p)) {
+		return copy(p, f.data[delta:]), nil
+	}
+	if f.data == nil {
+		f.data = make([]byte, window)
+	}
+	n, err := f.File.ReadAt(f.data[:window], off)
+	f.start, f.data = off, f.data[:n]
+	if n < len(p) {
+		return copy(p, f.data), err
+	}
+	return copy(p, f.data), nil
 }
 
 // visitLogical visits a record as the logical stream: a run with a folded
