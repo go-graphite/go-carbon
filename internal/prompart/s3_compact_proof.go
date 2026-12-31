@@ -166,28 +166,43 @@ func (r *IntakeReclaimer) validCompactProofKey(plan intakeDeletePlan, ref intake
 }
 
 func (r *IntakeReclaimer) readCompactCohort(ctx context.Context, id string) (compactProofCohort, string, error) {
+	cohort, packed, etag, err := r.readCompactEntry(ctx, id)
+	if packed != nil {
+		return cohort, "", ErrS3CatalogCoverage
+	}
+	return cohort, etag, err
+}
+
+func (r *IntakeReclaimer) readCompactEntry(ctx context.Context, id string) (compactProofCohort, *compactProofPair, string, error) {
 	var cohort compactProofCohort
 	raw, etag, err := r.read(ctx, r.compact.cohortBase+id, compactCohortBytes)
 	if err != nil {
-		return cohort, "", err
+		return cohort, nil, "", err
 	}
-	if etag == "" || fmt.Sprintf("%x", sha256.Sum256(raw)) != id || catalogJSON(raw, &cohort) != nil ||
-		cohort.Version != 1 || cohort.Scope != r.binding || cohort.Epoch == (v2part.PartID{}) ||
+	if etag == "" || fmt.Sprintf("%x", sha256.Sum256(raw)) != id {
+		return cohort, nil, "", ErrS3Corrupt
+	}
+	packed, err := decodeCompactPair(raw, r.binding)
+	if packed != nil || err != nil {
+		return cohort, packed, etag, err
+	}
+	if catalogJSON(raw, &cohort) != nil || cohort.Version != 1 ||
+		cohort.Scope != r.binding || cohort.Epoch == (v2part.PartID{}) ||
 		cohort.Observed.IsZero() || cohort.Seal == (v2part.Digest{}) ||
 		len(cohort.Children) == 0 || len(cohort.Children) > compactProofLimit ||
 		!r.validCompactTransition(cohort.Before, cohort.After) {
-		return cohort, "", errors.New("invalid compact proof cohort")
+		return cohort, nil, "", errors.New("invalid compact proof cohort")
 	}
 	var previous compactProofPhase
 	seen := make(map[string]bool, len(cohort.Children))
 	for _, child := range cohort.Children {
 		if child.Phase < compactJournalProofs || child.Phase > compactLooseSeals || child.Phase < previous ||
 			!validRetentionDigest(child.Plan) || seen[child.Plan] {
-			return cohort, "", errors.New("invalid compact proof order")
+			return cohort, nil, "", errors.New("invalid compact proof order")
 		}
 		previous, seen[child.Plan] = child.Phase, true
 	}
-	return cohort, etag, nil
+	return cohort, nil, etag, nil
 }
 
 func (r *IntakeReclaimer) readCompactChild(ctx context.Context, cohort compactProofCohort, index int, id string) (intakeDeletePlan, string, error) {
@@ -232,7 +247,7 @@ func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeC
 		proof := roots.compact
 		state := proof.receipt.state.Compact
 		if roots.Catalog != after.Catalog || state.Pending != "" || state.Base != before.Base ||
-			len(state.Committed) >= compactProofLimit || !r.compactClockAgrees(now, proof.receipt.now) {
+			!r.compactClockAgrees(now, proof.receipt.now) {
 			return ErrS3CatalogCoverage
 		}
 		if _, err := proof.verifyRootRebind(before, after); err != nil {
@@ -305,6 +320,11 @@ func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeC
 			return ErrS3CatalogCoverage
 		}
 		return r.fenced(call, before.Base, func(call context.Context) error {
+			if len(proof.Committed) == compactProofLimit {
+				if err := r.packCompactPair(call, &proof, -1, maxS3Time(now, roots.compact.receipt.now)); err != nil {
+					return err
+				}
+			}
 			if err := r.stock.reserve(key, uint64(len(raw)), stockReclamation); err != nil {
 				return err
 			}

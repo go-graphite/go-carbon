@@ -93,12 +93,15 @@ func (r *IntakeReclaimer) sweepCompactProofStep(ctx context.Context, verify func
 			break
 		}
 	}
-	cohort, etag, err := r.readCompactCohort(ctx, progress.Cohort)
+	cohort, packed, etag, err := r.readCompactEntry(ctx, progress.Cohort)
 	if errors.Is(err, fs.ErrNotExist) && progress.Done {
 		return compactSweepAdvance(r.dropFinishedCohort(ctx, f.Base, progress))
 	}
 	if err != nil {
 		return false, err
+	}
+	if packed != nil {
+		return compactSweepAdvance(r.unpackCompactPair(ctx, f.Base, progress, *packed, etag))
 	}
 	if progress.Done {
 		if err := r.withRoots(ctx, func(call context.Context, roots IntakeRetentionRoots) error {
@@ -215,7 +218,8 @@ func (r *IntakeReclaimer) sweepCompactProofStep(ctx context.Context, verify func
 	var identityErr error
 	loose := plan.Compact.Loose != nil
 	grace := max(plan.Grace, state.Grace, intakeRetentionMinimumGrace+r.timeout)
-	checkBeforeSlot := loose && cursor.Next == 0 && !mark.At.IsZero() && !now.Before(mark.At.Add(grace)) &&
+	markFrom := maxS3Time(mark.At, progress.Committed)
+	checkBeforeSlot := loose && cursor.Next == 0 && !mark.At.IsZero() && !now.Before(markFrom.Add(grace)) &&
 		mark.Compact.HoldSerial == state.HoldSerial && mark.Compact.PrimaryETag == current.etag &&
 		state.Mirror != nil && mark.Compact.MirrorETag == state.Mirror.ETag
 	if mark.At.IsZero() || checkBeforeSlot {
@@ -264,7 +268,7 @@ func (r *IntakeReclaimer) sweepCompactProofStep(ctx context.Context, verify func
 			return r.replaceCompactMark(call, f.Base, roots, progress, id, plan, cursor, now)
 		}
 		grace := max(grace, proof.Grace)
-		if held || now.Before(mark.At.Add(grace)) || roots.compact.receipt.now.Before(mark.At.Add(grace)) {
+		if held || now.Before(markFrom.Add(grace)) || roots.compact.receipt.now.Before(markFrom.Add(grace)) {
 			waiting = true
 			return nil
 		}
@@ -670,7 +674,7 @@ func (r *IntakeReclaimer) cleanCompactOrphan(ctx context.Context, base IntakeChe
 	parent := r.planPrefix + id
 	switch {
 	case cohort && suffix == "":
-		_, tag, err = r.readCompactCohort(ctx, id)
+		_, _, tag, err = r.readCompactEntry(ctx, id)
 	case !cohort && suffix == "":
 		// A namespace can retain earlier v1 evidence. Its metadata belongs
 		// to the legacy path and stays charged here.

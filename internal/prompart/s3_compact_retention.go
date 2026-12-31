@@ -83,19 +83,21 @@ func (s compactProofRegistry) valid(floor catalogPointer) bool {
 	}
 	seen := map[string]bool{s.Pending: true}
 	for _, entry := range s.Committed {
-		if !validRetentionDigest(entry.Cohort) || seen[entry.Cohort] ||
-			entry.Predecessor != (IntakeCheckpointBase{}) && !entry.Predecessor.Valid() ||
-			entry.Predecessor.Through > s.Base.Through || entry.Next > 0 && !entry.Closed ||
-			entry.Next < 0 || entry.Next > compactProofLimit || entry.Cleaned < 0 ||
-			entry.Cleaned > entry.Next || entry.Next-entry.Cleaned > 1 || entry.Committed.IsZero() ||
-			entry.Plan != "" && !validRetentionDigest(entry.Plan) ||
-			entry.Obsolete != "" && (entry.Plan == "" || !validRetentionDigest(entry.Obsolete) || entry.Obsolete == entry.Plan) ||
-			entry.Done && (entry.Next != entry.Cleaned || entry.Plan != "" || entry.Obsolete != "") {
+		if seen[entry.Cohort] || !entry.valid() || entry.Predecessor.Through > s.Base.Through {
 			return false
 		}
 		seen[entry.Cohort] = true
 	}
 	return true
+}
+
+func (p compactProofProgress) valid() bool {
+	return validRetentionDigest(p.Cohort) && (p.Predecessor == (IntakeCheckpointBase{}) || p.Predecessor.Valid()) &&
+		p.Next >= 0 && p.Next <= compactProofLimit && (p.Next == 0 || p.Closed) &&
+		p.Cleaned >= 0 && p.Cleaned <= p.Next && p.Next-p.Cleaned <= 1 && !p.Committed.IsZero() &&
+		(p.Plan == "" || validRetentionDigest(p.Plan)) &&
+		(p.Obsolete == "" || p.Plan != "" && validRetentionDigest(p.Obsolete) && p.Obsolete != p.Plan) &&
+		(!p.Done || p.Next == p.Cleaned && p.Plan == "" && p.Obsolete == "")
 }
 
 func btoi(value bool) int {
@@ -105,15 +107,15 @@ func btoi(value bool) int {
 	return 0
 }
 
-func (s compactProofRegistry) closedProofKey(key string) bool {
+func (s compactProofRegistry) closedProofKey(ctx context.Context, source *s3ReadSource, key string) (bool, error) {
 	if s.ClosedThrough == 0 {
-		return false
+		return false, nil
 	}
 	scope := newS3RetentionScope(&s3RetentionProof{owner: s.Owner, journalBase: "prom-journal-v1/" + s.Journal + "/",
 		checkpoint: s.Checkpoint})
 	kind, ordinal := scope.classify(key)
 	if kind == retentionJournal || kind == retentionCheckpoint {
-		return ordinal <= s.ClosedThrough
+		return ordinal <= s.ClosedThrough, nil
 	}
 	prefix := fmt.Sprintf("prom-intake-checkpoint-base-v1/%s/%x/", s.Checkpoint, s.Owner)
 	if suffix, exists := strings.CutPrefix(key, prefix); exists {
@@ -122,19 +124,12 @@ func (s compactProofRegistry) closedProofKey(key string) bool {
 		current := intakeBaseKey(s.Checkpoint, s.Owner, s.Base)
 		inside := func(baseKey string) bool { return key == baseKey || strings.HasPrefix(key, baseKey+"/") }
 		if ordinal == 0 || ordinal > s.ClosedThrough || inside(current) {
-			return false
+			return false, nil
 		}
-		// A second base at the same ordinal has its own closure. An
-		// earlier cohort at that ordinal cannot close its predecessor.
-		for _, progress := range s.Committed {
-			if !progress.Closed && progress.Predecessor.Through == ordinal &&
-				inside(intakeBaseKey(s.Checkpoint, s.Owner, progress.Predecessor)) {
-				return false
-			}
-		}
-		return true
+		open, err := s.openCompactPredecessor(ctx, source, s.Committed, ordinal, inside)
+		return !open, err
 	}
-	return false
+	return false, nil
 }
 
 func (s *s3ReadSource) verifyManagedCompactRoot(ctx context.Context, prefix string, state managedCatalogState, root queryCatalog, hybrid bool) error {
