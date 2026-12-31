@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -88,10 +89,7 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 	if err != nil {
 		return err
 	}
-	var localPin v2part.Digest
-	if compactOnly && p.writerChecksums {
-		localPin = sha256.Sum256(raw)
-	}
+	localPin := sha256.Sum256(raw)
 	g := catalogGeneration{First: first, Last: last, Precedence: last, Revision: 1, Seal: seal}
 	m, err := parseFloatSealManifest(raw, owner, first, last, g.stream())
 	if err != nil {
@@ -185,6 +183,7 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 	var dataClass types.StorageClass
 	if compactOnly {
 		dataClass = p.compactDataClass
+		ctx = context.WithValue(ctx, compactArchiveWriteKey{}, true)
 	}
 	if err := p.putCatalogParts(ctx, root, shard, m.Parts, dataClass); err != nil {
 		return err
@@ -194,10 +193,10 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 	if held {
 		verified = &verifiedCompactArchive{Bodies: true}
 	}
-	if compactOnly && p.writerChecksums && !held {
-		bounds, err = p.finishCachedCatalogArchive(ctx, shard, pin, raw, g, dir, owner, localPin)
+	if compactOnly {
+		bounds, err = p.finishLocalCatalogArchive(ctx, root, dir, shard, pin, raw, m, localPin, verified)
 	} else {
-		bounds, err = p.finishCatalogGeneration(ctx, shard, identity, pin, raw, g, verified)
+		bounds, err = p.finishCatalogGeneration(ctx, shard, identity, pin, raw, g)
 	}
 	if err != nil {
 		return err
@@ -242,51 +241,61 @@ func (p *S3BlockPublisher) putCatalogParts(ctx context.Context, root *os.Root, s
 }
 
 func (p *S3BlockPublisher) finishCatalogGeneration(ctx context.Context, shard, owner string, pin v2part.Digest, raw []byte,
-	g catalogGeneration, verified *verifiedCompactArchive,
+	g catalogGeneration,
 ) ([]catalogTenant, error) {
 	if err := p.put(ctx, s3ObjectKey(shard, "manifest", pin), bytes.NewReader(raw), int64(len(raw)), pin); err != nil {
 		return nil, err
 	}
 	// Verify the complete new query closure from its final namespace.
-	var objects *[]compactArchiveObject
-	if verified != nil {
-		objects = &verified.Objects
-	}
-	blocks, err := p.catalogReadback().openFloatPublicationWithVerification(ctx, shard, pin, owner, g.First, g.Last,
-		g.stream(), false, floatVerifyBodies, objects)
+	blocks, err := p.catalogReadback().openFloatPublication(ctx, shard, pin, owner, g.First, g.Last, g.stream())
 	if err != nil {
 		return nil, err
 	}
 	return catalogTenants(blocks), closeCatalogBlocks(blocks)
 }
 
-// Verify the archive layout from the same immutable files that were uploaded.
-// Each PUT above has a checksum receipt or a verified readback of its exact bytes.
-func (p *S3BlockPublisher) finishCachedCatalogArchive(ctx context.Context, shard string, pin v2part.Digest, raw []byte, g catalogGeneration,
-	dir string, owner v2part.PartID, localPin v2part.Digest,
-) ([]catalogTenant, error) {
+// The local verifier opens the exact content-addressed parts acknowledged
+// by the store. Only the local verification proof is stripped from the manifest.
+func (p *S3BlockPublisher) finishLocalCatalogArchive(ctx context.Context, root *os.Root, dir, shard string, pin v2part.Digest, raw []byte,
+	m floatSealManifest, localPin v2part.Digest, verified *verifiedCompactArchive,
+) (_ []catalogTenant, err error) {
+	canonical, err := compactCatalogManifest(m)
+	if err != nil || !bytes.Equal(raw, canonical) || len(m.ArchiveBlocks) != len(m.Parts) {
+		return nil, errors.Join(err, ErrS3Corrupt)
+	}
 	if err := p.put(ctx, s3ObjectKey(shard, "manifest", pin), bytes.NewReader(raw), int64(len(raw)), pin); err != nil {
 		return nil, err
 	}
-	archive, err := openFloatSeal(ctx, dir, "", owner, g.First, g.Last, false, floatArchiveStream)
+	archive, err := openFloatSeal(ctx, dir, "", m.Source.Incarnation, m.Source.MinOrder, m.Source.MaxOrder, false, floatArchiveStream)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { err = errors.Join(err, archive.Close()) }()
 	if archive.ManifestDigest() != localPin || !archive.ExpiredParts().Empty() {
-		return nil, errors.Join(ErrS3Corrupt, archive.Close())
+		return nil, ErrS3Corrupt
 	}
-	for i := range archive.blocks {
-		block := &archive.blocks[i]
-		if block.parts[0].desc.FrameTable != nil {
-			return nil, errors.Join(ErrS3Corrupt, archive.Close())
+	if verified != nil {
+		verified.Objects = make([]compactArchiveObject, 1, 1+len(m.Parts)*len(compactArchivePartKinds))
+		verified.Objects[0] = compactArchiveObject{Pin: pin, Size: int64(len(raw))}
+	}
+	for i, block := range archive.blocks {
+		d := block.parts[0].desc
+		if d.Version != compactSourceVersion || d.Group != intakeGroup || d.FrameTable != nil || block.archiveBlock == nil {
+			return nil, ErrS3Corrupt
 		}
-		if block.archiveBlock == nil {
-			if err := block.setArchiveBlock(archiveBlockRef{}); err != nil {
-				return nil, errors.Join(err, archive.Close())
+		if verified != nil {
+			name := m.Parts[i]
+			info, err := root.Stat(filepath.Join(name, descriptorName))
+			if err != nil {
+				return nil, err
+			}
+			verified.Objects = append(verified.Objects, compactArchiveObject{Pin: mustCatalogPin(name), Size: info.Size()})
+			for _, ref := range d.Files[:2] {
+				verified.Objects = append(verified.Objects, compactArchiveObject{Pin: ref.SHA256, Size: int64(ref.Bytes)})
 			}
 		}
 	}
-	return catalogTenants(archive.blocks), archive.Close()
+	return catalogTenants(archive.blocks), nil
 }
 
 func (p *S3BlockPublisher) catalogReadback() *s3ReadSource {
@@ -336,7 +345,7 @@ func (p *S3BlockPublisher) publishCatalogRoot(ctx context.Context, prefix, etag 
 	if err := p.put(ctx, rootKey, bytes.NewReader(catalogRaw), int64(len(catalogRaw)), catalogPin); err != nil {
 		return catalogPointer{}, err
 	}
-	if !p.writerChecksums {
+	if recording, _ := ctx.Value(compactArchiveWriteKey{}).(bool); !recording && !p.writerChecksums {
 		if _, err := p.catalogReadback().readPinned(ctx, catalogPin, rootKey, catalogPin, maxInventoryBytes); err != nil {
 			return catalogPointer{}, err
 		}
@@ -415,7 +424,7 @@ func (p *S3BlockPublisher) publishCatalogSeals(ctx context.Context, prefix strin
 	}
 	for _, seal := range staged {
 		g := seal.generation
-		g.Tenants, err = p.finishCatalogGeneration(ctx, seal.shard, identity, seal.pin, seal.raw, g, nil)
+		g.Tenants, err = p.finishCatalogGeneration(ctx, seal.shard, identity, seal.pin, seal.raw, g)
 		if err != nil {
 			return committed, err
 		}

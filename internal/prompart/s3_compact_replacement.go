@@ -98,13 +98,17 @@ func (r *IntakeReclaimer) PublishCompactReplacement(ctx context.Context, dir str
 	if err := p.holdCompactPublication(ctx, prefix, shard, pin, current.root, root, inventory, receipt, &replacement); err != nil {
 		return err
 	}
+	ctx = context.WithValue(ctx, compactArchiveWriteKey{}, true)
 	if err := p.putCatalogParts(ctx, root, shard, inventory.Parts, p.compactDataClass); err != nil {
 		return err
 	}
 	verified := &verifiedCompactArchive{Bodies: true}
-	observed, err := p.finishCatalogGeneration(ctx, shard, o.Owner, pin, raw, g, verified)
-	if err != nil || !slices.Equal(observed, tenants) {
-		return errors.Join(err, ErrS3CatalogCoverage)
+	observed, err := p.finishLocalCatalogArchive(ctx, root, dir, shard, pin, raw, inventory, pin, verified)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(observed, tenants) {
+		return ErrS3CatalogCoverage
 	}
 	next, exact := o.applyReplacement(replacement)
 	if !exact {

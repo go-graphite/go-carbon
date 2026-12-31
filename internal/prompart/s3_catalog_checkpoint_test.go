@@ -282,6 +282,14 @@ func TestCompactClosureReceipts(t *testing.T) {
 
 func publishCompactReceiptGeneration(t *testing.T, ctx context.Context, f catalogFixture, owner v2part.PartID, g uint64) {
 	t.Helper()
+	archive := compactReceiptArchive(t, f, owner, g)
+	if err := f.writer.publishCatalogGeneration(ctx, testCatalog, archive, owner, 2*g-1, 2*g, v2part.Digest{}, false, true, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func compactReceiptArchive(t *testing.T, f catalogFixture, owner v2part.PartID, g uint64) string {
+	t.Helper()
 	first, last := 2*g-1, 2*g
 	seals := make([]FloatSeal, 0, 2)
 	for _, i := range []uint64{first, last} {
@@ -297,7 +305,5 @@ func publishCompactReceiptGeneration(t *testing.T, ctx context.Context, f catalo
 	if err := errors.Join(err, seals[0].Close(), seals[1].Close(), view.Close()); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.writer.publishCatalogGeneration(ctx, testCatalog, archive, owner, first, last, v2part.Digest{}, false, true, nil); err != nil {
-		t.Fatal(err)
-	}
+	return archive
 }
