@@ -188,6 +188,9 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		}
 	}
 	limits := listener.promQueryLimits.ForTenant(req.Tenant)
+	if isSelect && !req.LabelsOnly && maxChunkBytes == 0 && limits.MaxFetchedChunks > 0 {
+		ctx = prompart.WithHistoryChunkLimitIndex(ctx)
+	}
 	source := sourceForTenant(req.Tenant)
 	if isSelect {
 		if r.Header.Get("X-Prom-Select-Query-Engine") == "mimir" {
@@ -309,6 +312,10 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 				source = "head,store"
 			}
 			w.Header().Set("X-Prom-Select-Limit-Source", source)
+		}
+		var historyLimit *prompart.HistoryChunkLimitError
+		if isSelect && errors.As(err, &historyLimit) {
+			w.Header().Set("X-History-Rejected-Chunk-Series-Index", strconv.Itoa(historyLimit.SeriesIndex))
 		}
 		if local != nil {
 			local.limit = limitError

@@ -162,10 +162,12 @@ func (r *HistoryReader) SelectWithChunkBytes(ctx context.Context, req prom.Selec
 func (r *HistoryReader) selectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, packFloats bool, maxChunkBytes int64) ([]prom.SelectSeries, int64, error) {
 	var rows []prom.SelectSeries
 	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
-	err := r.visitSelect(ctx, req, &accounting, func(sets []storage.SeriesSet) error {
-		var err error
-		rows, err = collectSelectRows(ctx, sets, req, packFloats, selectReadWindows(req))
-		return err
+	err := r.visitLimitedSelectBlocks(ctx, req, limits, func(plan selectPlan, blocks []*mimirblocks.Block) error {
+		return visitHistoryBlockSets(ctx, blocks, plan, &accounting, func(sets []storage.SeriesSet) error {
+			var err error
+			rows, err = collectSelectRows(ctx, sets, req, packFloats, selectReadWindows(req))
+			return err
+		})
 	})
 	return rows, accounting.chunkBytes, err
 }
@@ -225,7 +227,7 @@ var ErrSelectSourceChunksDeclined = errors.New("source chunks require tombstone 
 func (r *HistoryReader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, maxChunkBytes int64) ([]publicprom.SelectChunkSeries, int64, error) {
 	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
 	rows := newSelectChunkRows()
-	err := r.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
+	err := r.visitLimitedSelectBlocks(ctx, req, limits, func(plan selectPlan, blocks []*mimirblocks.Block) error {
 		return mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(open *mimirblocks.Block) error {
 			return visitHistoryChunks(ctx, open, plan, &accounting, rows.append)
 		})
@@ -319,12 +321,7 @@ func visitHistoryRuns(ctx context.Context, block *mimirblocks.Block, plan select
 ) error {
 	var run sourceRun
 	return block.Visit(ctx, plan.matchers, true, func(key labels.Labels, metas []chunks.Meta, deleted tombstones.Intervals) error {
-		var count int64
-		for _, meta := range metas {
-			if plan.window.includes(meta, deleted) {
-				count++
-			}
-		}
+		count := historyChunkCount(plan.window, metas, deleted)
 		if count == 0 {
 			return nil
 		}
