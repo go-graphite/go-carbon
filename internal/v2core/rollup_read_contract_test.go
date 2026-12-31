@@ -172,7 +172,7 @@ func TestArchiveRunMergeStable(t *testing.T) {
 func TestArchiveSampleScanContracts(t *testing.T) {
 	record := func(slot int64, order uint64) sealrollup.Record {
 		return sealrollup.Record{Delta: sealrollup.Delta{
-			Slot: slot, Order: order, Sample: sealrollup.Sample{Time: slot, Bits: order},
+			Slot: slot, Order: order, Sample: sealrollup.Sample{Time: 100 + slot, Bits: order},
 		}, Correction: order%2 != 0}
 	}
 	for _, tc := range []struct {
@@ -185,12 +185,21 @@ func TestArchiveSampleScanContracts(t *testing.T) {
 		sourceMax  uint64
 		cancel     bool
 		versions   bool
+		first      int64
+		last       int64
+		reuse      bool
 		wantErr    string
 		wantOrders []uint64
 	}{
 		{name: "slot", rows: []sealrollup.Record{record(1, 6), record(100, 7)},
 			wantErr: "invalid rollup slot/frontier", wantOrders: []uint64{6}},
 		{name: "frontier", rows: []sealrollup.Record{record(1, 11)}, wantErr: "invalid rollup slot/frontier"},
+		{name: "frontier after visible row", rows: []sealrollup.Record{record(1, 7), record(2, 11)},
+			first: 1, last: 2, wantErr: "invalid rollup slot/frontier", wantOrders: []uint64{7}},
+		{name: "filtered span in reused scratch", rows: []sealrollup.Record{
+			record(0, 10), record(1, 7), record(2, 5), record(3, 9), record(8, 10),
+		}, first: 1, last: 8, resetOrder: 5, reuse: true, wantOrders: []uint64{7, 9}},
+		{name: "one visible row", rows: []sealrollup.Record{record(1, 7)}, wantOrders: []uint64{7}},
 		{name: "ordinal", rows: []sealrollup.Record{record(1, 7)}, ordinal: 1, wantErr: "unexpected rollup ordinal"},
 		{name: "summary under history", rows: []sealrollup.Record{record(1, 7)}, summary: true, history: true,
 			wantErr: "order summary under history policy or legacy reset"},
@@ -204,6 +213,10 @@ func TestArchiveSampleScanContracts(t *testing.T) {
 		{name: "slot winner", rows: []sealrollup.Record{record(1, 6), record(1, 7), record(2, 8)}, wantOrders: []uint64{7, 8}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			first, last := tc.first, tc.last
+			if last == 0 {
+				last = 100
+			}
 			config := sealrollup.Config{Method: sealrollup.Last, Archives: []sealrollup.Archive{{Step: 1, Count: 100}}}
 			if tc.history {
 				config.Archives = append(config.Archives, sealrollup.Archive{Step: 10, Count: 100})
@@ -288,7 +301,7 @@ func TestArchiveSampleScanContracts(t *testing.T) {
 				}
 			}
 			var visited []sealrollup.Record
-			err = view.eachPartRecord(ctx, name, m, parts, 0, 0, 100, tc.versions, nil,
+			err = view.eachPartRecord(ctx, name, m, parts, 0, first, last, tc.versions, nil,
 				func(r sealrollup.Record, _ partOrigin) error {
 					visited = append(visited, r)
 					if tc.cancel {
@@ -331,11 +344,26 @@ func TestArchiveSampleScanContracts(t *testing.T) {
 				got = append(got, p)
 				return nil
 			}
-			checkError(view.ScanArchiveSamples(ctx, name, 0, 0, 100, collect))
+			var stale [8]slotCandidate
+			if tc.reuse {
+				for i := range stale {
+					stale[i] = slotCandidate{bits: 42, slotFlags: uint32(9 + i)}
+				}
+				scratch := stale[:0]
+				view.cache.limit = 0
+				ctx = context.WithValue(ctx, rollupRecoveryScratchKey{}, &scratch)
+				checkError(view.ScanArchiveSamples(ctx, name, 0, first, last, collect))
+				if !slices.Equal(got, want) || len(scratch) != 0 || cap(scratch) != len(stale) {
+					t.Fatalf("reused scratch: samples %+v, want %+v; scratch %d/%d",
+						got, want, len(scratch), cap(scratch))
+				}
+				got = nil
+			}
+			checkError(view.ScanArchiveSamples(ctx, name, 0, first, last, collect))
 			if !slices.Equal(got, want) {
 				t.Fatalf("first samples %+v, want %+v", got, want)
 			}
-			if tc.wantErr != "" {
+			if tc.wantErr != "" || tc.reuse {
 				return
 			}
 			view.snapshot = nil // only the populated cache can serve subsequent scans
