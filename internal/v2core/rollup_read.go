@@ -893,7 +893,7 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 		source := archiveSource{origin, seq}
 		emit := func(rows []sealrollup.Record) error {
 			var dst []slotCandidate
-			var sourceIndex, reserved int
+			var sourceIndex, written int
 			for i := range rows {
 				decoded := &rows[i]
 				if err := ctx.Err(); err != nil {
@@ -906,17 +906,20 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 					continue
 				}
 				if collect != nil {
-					if reserved == 0 {
-						reserved = len(rows) - i
-						dst, sourceIndex = collect.reserve(source, reserved)
+					if written == 0 {
+						dst, sourceIndex = collect.reserve(source, len(rows)-i)
 					}
 					slot := uint32(decoded.Slot)
 					if decoded.Correction {
 						slot |= slotCorrection
 					}
-					dst[0] = slotCandidate{bits: decoded.Sample.Bits, order: decoded.Order,
-						source: sourceIndex, time: uint32(decoded.Sample.Time), slotFlags: slot}
-					dst = dst[1:]
+					candidate := &dst[written]
+					candidate.bits = decoded.Sample.Bits
+					candidate.order = decoded.Order
+					candidate.source = sourceIndex
+					candidate.time = uint32(decoded.Sample.Time)
+					candidate.slotFlags = slot
+					written++
 					continue
 				}
 				record := *decoded
@@ -932,8 +935,8 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 					return err
 				}
 			}
-			if reserved != 0 {
-				collect.rows = collect.rows[:len(collect.rows)+(reserved-len(dst))]
+			if written != 0 {
+				collect.rows = collect.rows[:len(collect.rows)+written]
 			}
 			return nil
 		}
