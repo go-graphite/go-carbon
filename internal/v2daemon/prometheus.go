@@ -50,6 +50,7 @@ type PrometheusConfig struct {
 	ActivityTimeout       time.Duration
 	checkpointStage       func(string)
 	retentionStage        func(string)
+	waitCatalogFence      func(context.Context, time.Duration) error
 	reclaim               *promRemoteReclaim
 	blockPublishInterval  time.Duration
 	compactRetryDelay     time.Duration
@@ -174,7 +175,42 @@ type PrometheusStore struct {
 
 // OpenPrometheusStore replays the journal under the exclusive native root
 // lock before the caller can start its listener.
-func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *PrometheusStore, err error) {
+func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (*PrometheusStore, error) {
+	p, err := openPrometheusStore(ctx, cfg)
+	delay := prompart.CatalogFenceWait(err)
+	if delay == 0 {
+		return p, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// The failed attempt has released its lease and root lock. Reopen with
+	// fresh ownership and catalog receipts once the short fence can expire.
+	zapwriter.Logger("prometheus").Info("waiting for Prometheus catalog retention fence", zap.Duration("wait", delay))
+	wait := cfg.waitCatalogFence
+	if wait == nil {
+		wait = waitPrometheusCatalogFence
+	}
+	if err := wait(ctx, delay); err != nil {
+		return nil, err
+	}
+	return openPrometheusStore(ctx, cfg)
+}
+
+func waitPrometheusCatalogFence(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	return ctx.Err()
+}
+
+func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *PrometheusStore, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !filepath.IsAbs(cfg.Path) || cfg.OutOfOrderWindow < 0 || cfg.SealInterval < 0 || cfg.SealMaxRows < 0 || cfg.MaxExemplars < 0 || cfg.ActivityTimeout < 0 {
 		return nil, errors.New("invalid writable Prometheus owner configuration")
 	}

@@ -212,7 +212,7 @@ func (v *v2Config) promPublicationConfig() v2daemon.PrometheusConfig {
 	return cfg
 }
 
-func (app *App) startV2PromWritable() error {
+func (app *App) startV2PromWritable(ctx context.Context) error {
 	v := app.Config.V2
 	options := v.Prometheus
 	var policy prom.QueryLimitPolicy
@@ -275,7 +275,6 @@ func (app *App) startV2PromWritable() error {
 		}
 		cfg.Metrics = app.promWriteMetrics
 	}
-	ctx := context.Background()
 	owner, err := v2daemon.OpenPrometheusStore(ctx, cfg)
 	if err != nil {
 		return err

@@ -358,3 +358,39 @@ func TestS3CatalogMigratesLooseReaderPin(t *testing.T) {
 		t.Fatalf("swap was missing the old or the new exact hold: %+v", state.state.Holds)
 	}
 }
+
+func TestCatalogFenceWait(t *testing.T) {
+	source := s3ReadSource{timeout: 5 * time.Second}
+	now := time.Unix(1_800_000_000, 0)
+	for _, tc := range []struct {
+		name      string
+		remaining time.Duration
+		seals     string
+		clock     time.Duration
+		want      time.Duration
+	}{
+		{"at deadline", 0, "blocks", 1, time.Second},
+		{"at bound", 41 * time.Second, "blocks", 1, 41 * time.Second},
+		{"over bound", 41*time.Second + time.Nanosecond, "blocks", 1, 0},
+		{"wrong scope", time.Second, "other", 1, 0},
+		{"missing clock", time.Second, "blocks", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			receipt := catalogStateReceipt{now: now, clock: tc.clock, etag: "revision",
+				state: managedCatalogState{Seals: tc.seals, Fence: "held", FenceUntil: now.Add(tc.remaining)}}
+			err := source.withCatalogFence(t.Context(), "catalog", "blocks", receipt, func(context.Context, *catalogFence) error {
+				t.Fatal("an active fence permitted catalog mutation")
+				return nil
+			})
+			if !errors.Is(err, ErrS3CatalogCoverage) {
+				t.Fatalf("error = %v, want catalog coverage refusal", err)
+			}
+			if wait := CatalogFenceWait(errors.Join(err)); wait != tc.want {
+				t.Fatalf("wait = %s, want %s", wait, tc.want)
+			}
+			if wait := CatalogFenceWait(errors.Join(err, errors.New("release failed"))); wait != 0 {
+				t.Fatalf("wait = %s after a concurrent failure, want no retry", wait)
+			}
+		})
+	}
+}

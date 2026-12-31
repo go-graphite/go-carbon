@@ -170,7 +170,7 @@ listen = "127.0.0.1:0"
 			t.Setenv("AWS_SECRET_ACCESS_KEY", "")
 			app := New("")
 			app.Config = cfg
-			if err := app.startV2PromWritable(); err == nil || !strings.Contains(err.Error(), "AWS_ACCESS_KEY_ID") {
+			if err := app.startV2PromWritable(t.Context()); err == nil || !strings.Contains(err.Error(), "AWS_ACCESS_KEY_ID") {
 				t.Fatalf("unexpected owner startup without explicit credentials: %v", err)
 			}
 			if _, err := os.Stat(cfg.V2.Path); !os.IsNotExist(err) {
