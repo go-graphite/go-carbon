@@ -210,8 +210,12 @@ func TestMarshalRenderProtoV2ReaderOccupancy(t *testing.T) {
 		{ID: 1, Time: from + n, Bits: 0x7ff8000000000042, Seq: 2},
 	}
 	for i := 2 * n; i <= 3*n; i++ {
+		bits := math.Float64bits(float64(i))
+		if i == 2*n+1 {
+			bits = 0xfff8000000000042
+		}
 		rows = append(rows, v2core.Row{ID: 1, Time: from + 1 + int64(i),
-			Bits: math.Float64bits(float64(i)), Seq: uint64(len(rows) + 1)})
+			Bits: bits, Seq: uint64(len(rows) + 1)})
 	}
 	if err := engine.AppendBatches(0, []v2core.Batch{{ID: 1, Order: 1, Clock: now, Policy: policy, Points: rows}}, 1, true); err != nil {
 		t.Fatal(err)
@@ -231,14 +235,27 @@ func TestMarshalRenderProtoV2ReaderOccupancy(t *testing.T) {
 		}
 	}
 
-	series := []response{unknown, known}
-	expected := protov2.MultiFetchResponse{Metrics: []*protov2.FetchResponse{unknown.proto2(), known.proto2()}}
-	want, err := expected.MarshalVT()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := marshalRenderProtoV2(series, len(want)); !bytes.Equal(got, want) {
-		t.Fatal("classic and native v2 wire bytes differ from MarshalVT")
+	for _, tc := range []struct {
+		name   string
+		series []response
+	}{
+		{"classic singleton", []response{unknown}},
+		{"native singleton", []response{known}},
+		{"mixed readers", []response{unknown, known}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expected := protov2.MultiFetchResponse{}
+			for i := range tc.series {
+				expected.Metrics = append(expected.Metrics, tc.series[i].proto2())
+			}
+			want, err := expected.MarshalVT()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := marshalRenderProtoV2(tc.series, len(want)); !bytes.Equal(got, want) {
+				t.Fatal("wire bytes differ from MarshalVT")
+			}
+		})
 	}
 }
 
