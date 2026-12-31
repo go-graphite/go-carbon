@@ -260,3 +260,38 @@ func planBoth(t *testing.T, c Config, prior Frontier, state map[key]Sample, batc
 	}
 	return got, err
 }
+
+func TestRouteIntoSingletonPolicyChange(t *testing.T) {
+	schema := config("10s:1h,1m:1d", Average, 0)
+	prepared, err := Prepare(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := make([]Record, 0, 1)
+	batches := []Batch{{Order: 1, Now: 1800000000, Points: []Sample{sample(1799996201, 17, 91)}}}
+	first, err := prepared.RouteInto(dst, Frontier{}, batches, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Record{Delta: Delta{Archive: 1, Slot: (1799996160 / 60) % (24 * 60), Order: 1,
+		Sample: Sample{Time: 1799996160, Bits: math.Float64bits(17), Sequence: 1}}, Kind: KindRaw}
+	if len(first.Records) != 1 || first.Records[0] != want || first.Next.MaxTime != 1799996201 ||
+		&first.Records[0] != &dst[:1][0] {
+		t.Fatalf("unexpected first seal: %+v", first)
+	}
+
+	schema.Archives[1].Count++
+	changed, err := Prepare(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batches[0].Order++
+	if _, err := changed.RouteInto(dst, first.Next, batches, nil); err == nil || err.Error() != "stored rollup policy changed" {
+		t.Fatalf("second seal with a new schema: %v", err)
+	}
+	next, err := prepared.RouteInto(dst, first.Next, batches, nil)
+	want.Correction, want.Order, want.Sample.Sequence = true, 2, 2
+	if err != nil || len(next.Records) != 1 || next.Records[0] != want || next.Next.Order != 2 {
+		t.Fatalf("second seal under the original schema: %+v, %v", next, err)
+	}
+}

@@ -11,9 +11,31 @@ import (
 // It reads no history and computes no windows; merges own write-down.
 // Records uses caller storage and is valid until that storage is reused.
 func (p *Prepared) RouteInto(records []Record, prior Frontier, batches []Batch, w *Workspace) (SealPlan, error) {
-	if prior.Policy != ([32]byte{}) && prior.Policy != p.policy || prior.Order != 0 && prior.Policy == ([32]byte{}) {
+	if prior.Policy != p.policy && (prior.Order != 0 || prior.Policy != ([32]byte{})) {
 		return SealPlan{}, fmt.Errorf("stored rollup policy changed")
 	}
+	if len(batches) == 1 && len(batches[0].Points) == 1 {
+		b := &batches[0]
+		point := b.Points[0]
+		if b.Order > prior.Order && b.Now > 0 && b.Now <= math.MaxUint32 && point.Time > 0 && point.Time <= math.MaxUint32 {
+			next := Frontier{Order: b.Order, MaxTime: max(prior.MaxTime, point.Time), Policy: p.policy}
+			records = records[:0]
+			for archive, a := range p.config.Archives {
+				if point.Time >= b.Now-a.Step*a.Count {
+					record := rawRecord(archive, a, point, b.Order)
+					record.Correction = record.Sample.Time <= prior.MaxTime
+					records = append(records, record)
+					break
+				}
+			}
+			return SealPlan{Records: records, Next: next}, nil
+		}
+	}
+	return p.routeBatches(records, prior, batches, w)
+}
+
+// routeBatches also reports validation errors for singleton input.
+func (p *Prepared) routeBatches(records []Record, prior Frontier, batches []Batch, w *Workspace) (SealPlan, error) {
 	next := prior
 	next.Policy = p.policy
 	count := 0
@@ -59,14 +81,12 @@ func (p *Prepared) RouteInto(records []Record, prior Frontier, batches []Batch, 
 				if point.Time < b.Now-a.Step*a.Count {
 					continue
 				}
-				stamp := align(point.Time, a.Step)
-				k := key{archive, slot(stamp, a)}
-				rec := Record{Delta: Delta{archive, k.slot, b.Order, Sample{stamp, point.Bits, b.Order}}, Kind: KindRaw}
+				rec := rawRecord(archive, a, point, b.Order)
 				if single {
-					rec.Correction = stamp <= prior.MaxTime
+					rec.Correction = rec.Sample.Time <= prior.MaxTime
 					plan.Records = append(plan.Records, rec)
 				} else {
-					w.replace(k, rec)
+					w.replace(key{archive, rec.Slot}, rec)
 				}
 				break
 			}
@@ -92,6 +112,12 @@ func (p *Prepared) RouteInto(records []Record, prior Frontier, batches []Batch, 
 		}
 	}
 	return plan, nil
+}
+
+// The archive's step quotient gives both the ring slot and aligned timestamp.
+func rawRecord(archive int, a Archive, point Sample, order uint64) Record {
+	bucket := point.Time / a.Step
+	return Record{Delta: Delta{archive, bucket % a.Count, order, Sample{bucket * a.Step, point.Bits, order}}, Kind: KindRaw}
 }
 
 // AggregateWindow consumes exact, time-ordered source winners. Failed XFF is

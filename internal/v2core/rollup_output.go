@@ -296,6 +296,11 @@ func (r *coreRollups) planStages(part partsformat.PartID) (coreSealPlan, error) 
 		work := func() {
 			lane := &r.lanes[i]
 			lane.records, lane.err = lane.records[:0], nil
+			// A sparse seal commonly has one record per name. Reserve once
+			// before routing, while there are no live records to copy.
+			if cap(lane.records) < len(lane.ranked) {
+				lane.records = make([]sealrollup.Record, 0, len(lane.ranked))
+			}
 			lane.ranked, lane.spare = sortRollupRanks(lane.ranked, lane.spare, &lane.counts, metrics)
 			for _, ref := range lane.ranked {
 				s, m := &stages[ref.stage], metrics[ref.stage]

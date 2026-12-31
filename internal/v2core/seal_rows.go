@@ -102,10 +102,11 @@ func (v PendingView) sealKeys(keys, spare []uint64) (sorted, tmp []uint64, maxID
 // seals is sized by the current seal: a buffer over twice that (a first-wave
 // or catch-up seal) is dropped, so one large seal does not pin its peak.
 func sealScratch[S ~[]E, E any](s S, n int) S {
-	if cap(s) > 2*max(n, 4096) {
-		s = nil
+	if cap(s) < n || cap(s) > 2*max(n, 4096) {
+		// This scratch is overwritten, so growing it need not copy old rows.
+		return make(S, 0, n)
 	}
-	return slices.Grow(s[:0], n)
+	return s[:0]
 }
 
 // idAt returns the ID of the application holding pos.
