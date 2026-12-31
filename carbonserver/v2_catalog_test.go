@@ -94,6 +94,63 @@ func TestV2FindDifferential(t *testing.T) {
 	t.Logf("%d names, %d queries/backend, %d differential queries", len(names), len(queries), 2*len(queries))
 }
 
+func TestV2CatalogGlobScratch(t *testing.T) {
+	names := []string{
+		"metrics.ab.leaf", "metrics.aba.leaf", "metrics.aaaabx.leaf", "metrics.aaaac.leaf",
+		"metrics.pre.host0.load", "metrics.pre.host2extra.load", "metrics.pre.host3.load",
+		"metrics.pre.idle.load", "metrics.zabz.leaf",
+	}
+	catalog := &v2index.Catalog{}
+	if err := catalog.Publish(1, names); err != nil {
+		t.Fatal(err)
+	}
+	listener := &CarbonserverListener{trieIndex: true, maxGlobs: 100, maxMetricsGlobbed: 100}
+	if err := listener.SetV2Catalog(catalog); err != nil {
+		t.Fatal(err)
+	}
+	files := make([]string, len(names))
+	for i, name := range names {
+		files[i] = metricStoreVirtualPath(name)
+	}
+	legacy := newTrieServer(files, t)
+	cases := []struct {
+		name, query string
+		want        []string
+	}{
+		{"nested braces and classes", "metrics.{{pre}}.{host[0-2]*,idle}.load",
+			[]string{"metrics.pre.host0.load:true", "metrics.pre.host2extra.load:true", "metrics.pre.idle.load:true"}},
+		{"leading and trailing star", "metrics.*ab*.leaf",
+			[]string{"metrics.aaaabx.leaf:true", "metrics.ab.leaf:true", "metrics.aba.leaf:true", "metrics.zabz.leaf:true"}},
+		{"state vector growth", "metrics.*a*a*b*.leaf", []string{"metrics.aaaabx.leaf:true"}},
+		{"no matches", "metrics.*q[0-2]*.leaf", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := listener.expandV2Catalog(listener.v2Catalog.Load(), tc.query)
+			if got.Err != nil || !slices.Equal(v2Found(got.Files, got.Leafs), tc.want) {
+				t.Fatalf("catalog: got %v, %v; want %v", v2Found(got.Files, got.Leafs), got.Err, tc.want)
+			}
+			names, leaves, _, _, err := legacy.expandGlobsTrie(tc.query)
+			if err != nil || !slices.Equal(v2Found(names, leaves), tc.want) {
+				t.Fatalf("legacy: got %v, %v; want %v", v2Found(names, leaves), err, tc.want)
+			}
+		})
+	}
+}
+
+func TestGlobStepAppendEpsilonChain(t *testing.T) {
+	m, err := newGlobState("a{{,b},c}*", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := m.dstates[0]
+	dest := initial.appendStep([]*gstate{m.root}, 'a')
+	if len(dest) != 5 || dest[0] != m.root || dest[2] != endGstate ||
+		!dest[1].hasChar('*') || !dest[3].hasChar('b') || !dest[4].hasChar('c') {
+		t.Fatalf("epsilon expansion did not append the expected ordered states: %v", gdstate{gstates: dest})
+	}
+}
+
 // Prove real handler expansion observes arrivals, expiry, recreation, and the
 // removal of the last descendant, even with both discovery caches enabled.
 func TestV2LiveCatalogAndCaches(t *testing.T) {

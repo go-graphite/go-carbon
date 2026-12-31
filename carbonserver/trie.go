@@ -115,21 +115,20 @@ func (g gdstate) String() string {
 }
 
 func (g *gdstate) step(c byte) *gdstate {
-	// if g.next[c] != nil {
-	// 	g.cacheHit++
-	// 	return g.next[c]
-	// }
+	return &gdstate{gstates: g.appendStep(nil, c)}
+}
 
-	var ng gdstate
+// appendStep appends the next active states to dst, which must have separate
+// backing storage from g.gstates.
+func (g *gdstate) appendStep(dst []*gstate, c byte) []*gstate {
 	for _, s := range g.gstates {
 		if s.hasChar(int(c)) || s.hasChar('*') {
 			for _, ns := range s.next {
-				ng.gstates = g.add(ng.gstates, ns)
+				dst = g.add(dst, ns)
 			}
 		}
 	}
-	// g.next[c] = &ng
-	return &ng
+	return dst
 }
 
 func (g *gdstate) add(list []*gstate, s *gstate) []*gstate {
