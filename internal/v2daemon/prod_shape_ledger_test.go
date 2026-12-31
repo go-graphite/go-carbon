@@ -153,7 +153,7 @@ type prodShapeIOBytes struct {
 // Linux task I/O accounting attributes dirtying and discarded writes to the
 // test process. It is an aggregate estimate, excluding filesystem journals
 // and device firmware amplification.
-func prodShapeIO(b *testing.B) prodShapeIOBytes {
+func prodShapeIO(b testing.TB) prodShapeIOBytes {
 	b.Helper()
 	data, err := os.ReadFile("/proc/self/io")
 	if errors.Is(err, os.ErrNotExist) {

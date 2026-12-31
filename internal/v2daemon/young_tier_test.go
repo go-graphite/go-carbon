@@ -37,46 +37,6 @@ func TestYoungTierKillRecovery(t *testing.T) {
 	}
 	apps[seals-1].Points[1].Timestamp = apps[0].Points[0].Timestamp
 	apps[seals-1].Points[1].Value = 99
-	open := func(root string, bytes uint64, stage func(string)) (*Store, *v2read.Reader) {
-		t.Helper()
-		reader, err := v2read.New(1, 16<<20, 1<<20)
-		if err != nil {
-			t.Fatal(err)
-		}
-		reader.Identities = &v2core.PolicyCatalog{}
-		cfg := l0Config()
-		cfg.YoungPartBytes = bytes
-		cfg.Hooks = v2core.Hooks{IDKeys: true, Identities: reader.Identities, PublishPending: reader.PublishPending,
-			Stage: stage, Now: func() time.Time { return time.Unix(1, 0) }}
-		store, err := Open(root, cfg)
-		if err != nil {
-			reader.Close()
-			t.Fatal(err)
-		}
-		return store, reader
-	}
-	appendSeals := func(store *Store) {
-		t.Helper()
-		p := store.Producers[0]
-		for _, app := range apps {
-			if err := p.AppendApplications([]Application{app}); err != nil {
-				t.Fatal(err)
-			}
-			if err := p.Drain(); err != nil {
-				t.Fatal(err)
-			}
-			if err := store.Core.AppendBatches(0, nil, p.cursor, true); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	closeStore := func(store *Store, reader *v2read.Reader) {
-		t.Helper()
-		reader.Close()
-		if err := store.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
 	render := func(reader *v2read.Reader) []uint64 {
 		t.Helper()
 		ctx := context.Background()
@@ -107,7 +67,7 @@ func TestYoungTierKillRecovery(t *testing.T) {
 	if root := os.Getenv("V2_YOUNG_KILL_ROOT"); root != "" {
 		cut := os.Getenv("V2_YOUNG_KILL_STAGE")
 		published := 0
-		store, _ := open(root, 1<<20, func(stage string) {
+		store, _ := openYoungRecovery(t, root, 1<<20, v2core.Hooks{Stage: func(stage string) {
 			if stage == "young-published" {
 				published++
 			}
@@ -115,8 +75,10 @@ func TestYoungTierKillRecovery(t *testing.T) {
 				_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 				select {}
 			}
-		})
-		appendSeals(store)
+		}})
+		for _, app := range apps {
+			appendYoungRecoverySeal(t, store, []Application{app})
+		}
 		if got := store.Core.DurableFrontier(0); got != 0 {
 			t.Fatalf("young publication advanced durable frontier to %d", got)
 		}
@@ -124,10 +86,12 @@ func TestYoungTierKillRecovery(t *testing.T) {
 		t.Fatalf("missed crash stage %q after %d young publications and %d merges: %v", cut, published, n, err)
 	}
 
-	control, reader := open(t.TempDir(), 0, nil)
-	appendSeals(control)
+	control, reader := openYoungRecovery(t, t.TempDir(), 0, v2core.Hooks{})
+	for _, app := range apps {
+		appendYoungRecoverySeal(t, control, []Application{app})
+	}
 	want := render(reader)
-	closeStore(control, reader)
+	closeYoungRecovery(t, control, reader)
 	if len(want) < 20 {
 		t.Fatal("empty render oracle")
 	}
@@ -157,12 +121,50 @@ func TestYoungTierKillRecovery(t *testing.T) {
 			for pass := range 2 {
 				// Reopen with the option disabled, exercising the normal L0
 				// replay path and the persisted covered prefix on the first pass.
-				store, reader := open(root, 0, nil)
+				store, reader := openYoungRecovery(t, root, 0, v2core.Hooks{})
 				if got := render(reader); !slices.Equal(got, want) {
 					t.Fatalf("restart %d changed the raw or coarse render", pass+1)
 				}
-				closeStore(store, reader)
+				closeYoungRecovery(t, store, reader)
 			}
 		})
+	}
+}
+
+func openYoungRecovery(t *testing.T, root string, quota uint64, hooks v2core.Hooks) (*Store, *v2read.Reader) {
+	t.Helper()
+	reader, err := v2read.New(1, 16<<20, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.Identities = &v2core.PolicyCatalog{}
+	hooks.IDKeys, hooks.Identities, hooks.PublishPending = true, reader.Identities, reader.PublishPending
+	hooks.Now = func() time.Time { return time.Unix(1, 0) }
+	cfg := l0Config()
+	cfg.YoungPartBytes, cfg.Hooks = quota, hooks
+	store, err := Open(root, cfg)
+	if err != nil {
+		reader.Close()
+		t.Fatal(err)
+	}
+	return store, reader
+}
+
+func appendYoungRecoverySeal(t *testing.T, store *Store, apps []Application) {
+	t.Helper()
+	p := store.Producers[0]
+	if err := p.AppendApplications(apps); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Flush(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func closeYoungRecovery(t *testing.T, store *Store, reader *v2read.Reader) {
+	t.Helper()
+	reader.Close()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
