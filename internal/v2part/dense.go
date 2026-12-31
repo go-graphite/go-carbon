@@ -681,8 +681,12 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 			rs[i].Correction = flags[i/8]&(1<<uint(i%8)) != 0
 		}
 	} else {
-		for i := range rs {
-			rs[i].Correction = flags[i/8]&(1<<uint(i%8)) != 0
+		// The records are already zeroed.
+		for i, pending := range flags {
+			for pending != 0 {
+				rs[8*i+bits.TrailingZeros8(pending)].Correction = true
+				pending &= pending - 1
+			}
 		}
 	}
 	if kinds {
