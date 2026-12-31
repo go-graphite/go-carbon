@@ -201,6 +201,87 @@ func TestMoveRangeCacheReusesMixedOrigins(t *testing.T) {
 	}
 }
 
+func TestMoveScanFiltersExpiredOriginAcrossCache(t *testing.T) {
+	dir := t.TempDir()
+	db, err := pebble.Open(dir, &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	donor := movePart(t, 1, 99, 100, moveSample(1000, 1))
+	if _, err := InstallCopiedPart(t.Context(), db, dir, donor.path, donor.descriptor); err != nil {
+		t.Fatal(err)
+	}
+	ingestLiveMovePart(t, db, movePart(t, 2, 7, 1, moveSample(1001, 2)))
+	before := moveIndex(t, db, nil)
+	if got := moveRaw(t, before); len(got) != 2 || got[1000] != math.Float64bits(1) || got[1001] != math.Float64bits(2) {
+		t.Fatalf("mixed-origin fixture: %x", got)
+	}
+
+	for _, tt := range []struct {
+		name  string
+		prior *RollupSnapshot
+	}{{"first", nil}, {"warm", before}} {
+		t.Run(tt.name, func(t *testing.T) {
+			after := moveIndex(t, db, tt.prior)
+			m := after.metrics["move.metric"]
+			move := after.moves[m]
+			origin := partOrigin{Class: CopiedPart, Incarnation: donor.descriptor.Source.Incarnation, Stream: donor.descriptor.Source.Stream}
+			meta, ok := move.origins[origin]
+			if !ok || !move.copied || m == before.metrics["move.metric"] {
+				t.Fatal("expected a fresh copied-history directory")
+			}
+			// Model source-local expiry before the first scan of this directory.
+			meta.Expired = true
+			move.origins[origin] = meta
+
+			if got := moveRaw(t, after); len(got) != 1 || got[1001] != math.Float64bits(2) {
+				t.Fatalf("expired donor remained visible: %x", got)
+			}
+		})
+	}
+	if got := moveRaw(t, before); len(got) != 2 || got[1000] != math.Float64bits(1) {
+		t.Fatalf("prior move state changed: %x", got)
+	}
+}
+
+func TestMoveRecordVisibilityReset(t *testing.T) {
+	live, donor := partOrigin{Class: LivePart}, partOrigin{Class: CopiedPart}
+	legacy := metricMetadata{Version: 3, ResetOrder: 5}
+	current := metricMetadata{Version: 4, ResetOrder: 5}
+	expired := metricMetadata{Version: 4, Expired: true}
+	copied := &snapshotMove{copied: true, origin: live, origins: map[partOrigin]sourceMetadata{
+		live:  {metricMetadata: current},
+		donor: {metricMetadata: legacy},
+	}}
+	for _, tt := range []struct {
+		name       string
+		move       *snapshotMove
+		latest     metricMetadata
+		origin     partOrigin
+		seq, order uint64
+		visible    bool
+	}{
+		{"missing entry legacy order at reset", nil, legacy, live, 50, 5, false},
+		{"nil entry legacy order after reset", nil, legacy, live, 1, 6, true},
+		{"missing entry expired", nil, expired, live, 50, 50, false},
+		{"noncopied sequence at reset", &snapshotMove{}, current, live, 5, 50, false},
+		{"donor order at reset", copied, metricMetadata{}, donor, 50, 5, false},
+		{"donor order after reset", copied, metricMetadata{}, donor, 1, 6, true},
+		{"local sequence at reset", copied, current, live, 5, 50, false},
+		{"local sequence after reset", copied, current, live, 6, 1, true},
+		{"local reset masks donor history", copied, current, donor, 50, 50, false},
+		{"missing origin retains zero-value metadata", copied, metricMetadata{}, partOrigin{Class: CopiedPart, Stream: "absent"}, 0, 1, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &snapshotMetric{latest: readMetricState{meta: tt.latest}}
+			if got := tt.move.recordVisible(m, tt.origin, tt.seq, tt.order); got != tt.visible {
+				t.Fatalf("recordVisible = %t, want %t", got, tt.visible)
+			}
+		})
+	}
+}
+
 func TestMoveCatalogCopiedPrecedenceAndRepair(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
