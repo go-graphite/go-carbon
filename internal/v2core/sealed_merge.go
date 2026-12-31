@@ -752,12 +752,7 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 				setSlot(uint32(rows[0].Archive), rows[0].Slot)
 				return writer.AppendVersions(key, rows)
 			}
-			for i := range rows {
-				if err := writer.SetPlannedIDRecord(c.key.VShard, c.key.Local, &rows[i]); err != nil {
-					return err
-				}
-			}
-			return nil
+			return writer.AppendPlannedIDRecords(c.key.VShard, c.key.Local, rows)
 		}
 		var winner sealrollup.Record
 		occupied := false

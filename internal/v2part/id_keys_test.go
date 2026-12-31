@@ -127,6 +127,90 @@ func idFixtureRecords(i int) []sealrollup.Record {
 	return rs
 }
 
+func TestPlannedIDRecordBatch(t *testing.T) {
+	old := IDKeys.Swap(true)
+	t.Cleanup(func() { IDKeys.Store(old) })
+	spec := idFixtureSpec()
+	regular := idFixtureRecords(1)
+	full := make([]sealrollup.Record, MaxDenseSlots+2)
+	for i := range full {
+		full[i] = regular[0]
+		full[i].Slot = int64(i)
+		full[i].Order = uint64(i + 1)
+	}
+	full[MaxDenseSlots].Slot-- // versions move together to the next run
+
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			old := LegacyKinds.Swap(legacy)
+			t.Cleanup(func() { LegacyKinds.Store(old) })
+			write := func(batched bool) []byte {
+				t.Helper()
+				path := filepath.Join(t.TempDir(), "part.sst")
+				w, err := NewDenseWriter(path, spec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer w.Abort()
+				if err := w.IDKeyed(1); err != nil {
+					t.Fatal(err)
+				}
+				batches := [][][]sealrollup.Record{
+					{regular[:3], regular[3:4], regular[4:]},
+					{full[:MaxDenseSlots], full[MaxDenseSlots:]},
+				}
+				for id, metric := range batches {
+					for _, batch := range metric {
+						if batched {
+							// The caller can reuse its scratch before the run is flushed.
+							scratch := slices.Clone(batch)
+							if err := w.AppendPlannedIDRecords(1, uint32(id), scratch); err != nil {
+								t.Fatal(err)
+							}
+							clear(scratch)
+						} else {
+							for i := range batch {
+								if err := w.SetPlannedIDRecord(1, uint32(id), &batch[i]); err != nil {
+									t.Fatal(err)
+								}
+							}
+						}
+					}
+					if err := w.SetPlannedIDMetadata(1, uint32(id), []byte("envelope")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return data
+			}
+			if scalar, batch := write(false), write(true); !bytes.Equal(scalar, batch) {
+				t.Fatalf("batch changed SST SHA-256 from %x to %x", sha256.Sum256(scalar), sha256.Sum256(batch))
+			}
+		})
+	}
+
+	w, err := NewDenseWriter(filepath.Join(t.TempDir(), "unordered.sst"), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Abort()
+	if err := w.IDKeyed(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AppendPlannedIDRecords(1, 0, regular[:3]); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SetPlannedIDRecord(1, 0, &regular[1]); err == nil {
+		t.Fatal("accepted a slot before the batch's final slot")
+	}
+}
+
 // writeIDFixture writes ms (in its order) as a name-keyed part, or as an
 // ID-keyed part when generation is nonzero.
 func writeIDFixture(path string, spec Spec, ms []idFixtureMetric, generation uint64) (Descriptor, error) {

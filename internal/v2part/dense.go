@@ -1151,6 +1151,51 @@ func (w *DenseWriter) SetPlannedIDRecord(vshard uint16, id uint32, r *sealrollup
 	return w.setPlannedRecord(vshard, id, "", r, true)
 }
 
+// AppendPlannedIDRecords takes consecutive planned records of one metric.
+// A batch that starts an empty run and fits in one archive needs only one
+// planned key check. Other batches use the scalar writer's run boundaries.
+func (w *DenseWriter) AppendPlannedIDRecords(vshard uint16, id uint32, records []sealrollup.Record) error {
+	if w.closed {
+		return io.ErrClosedPipe
+	}
+	if w.err != nil {
+		return w.err
+	}
+	if len(records) > 1 && len(records) <= MaxDenseSlots && len(w.records) == 0 && !w.rawPending && !w.legacyKinds {
+		first, last := &records[0], &records[len(records)-1]
+		archive, slot := first.Archive, first.Slot
+		valid := archive >= 0 && archive < partsformat.IDEnvelope && last.Slot <= math.MaxUint32
+		if valid {
+			for i := range records {
+				r := &records[i]
+				if r.Archive != archive || r.Slot < slot || !validSlotRecord(*r) {
+					valid = false
+					break
+				}
+				slot = r.Slot
+			}
+		}
+		if valid {
+			k, err := w.plannedKey(vshard, id, "", uint32(archive), first.Slot, true)
+			if err != nil {
+				w.err = err
+				return err
+			}
+			w.prev.BlockStart = last.Slot
+			w.key = k
+			w.first = w.appendKey(w.first[:0], k)
+			w.records = append(w.records[:0], records...)
+			return nil
+		}
+	}
+	for i := range records {
+		if err := w.SetPlannedIDRecord(vshard, id, &records[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (w *DenseWriter) setPlannedRecord(vshard uint16, order uint32, metric ID, r *sealrollup.Record, byID bool) error {
 	if w.closed {
 		return io.ErrClosedPipe
