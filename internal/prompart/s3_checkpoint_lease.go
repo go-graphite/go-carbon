@@ -240,7 +240,7 @@ func (l *IntakeJournalLease) CheckpointFrontier() IntakeCheckpointFrontier {
 }
 
 // CommitCheckpointGroup obtains the immutable journal receipt within the
-// owner proof window. The next owner update records the verified tail.
+// owner proof window. The first group also advances the owner record.
 func (l *IntakeJournalLease) CommitCheckpointGroup(ctx context.Context, name string, first, last uint64, frame []byte) error {
 	c := l.checkpoint
 	c.mu.Lock()
@@ -259,12 +259,11 @@ func (l *IntakeJournalLease) CommitCheckpointGroup(ctx context.Context, name str
 	if err := l.commit(ctx, name, frame); err != nil {
 		return err
 	}
-	c.Journal = last
-	return nil
+	return l.setJournalFrontier(ctx, last)
 }
 
 // RecoverJournalFrontier adopts the contiguous tail after archive verification
-// and replay. The next owner update records it alongside any new groups.
+// and replay.
 func (l *IntakeJournalLease) RecoverJournalFrontier(ctx context.Context, last uint64) error {
 	l.checkpoint.mu.Lock()
 	defer l.checkpoint.mu.Unlock()
@@ -273,6 +272,16 @@ func (l *IntakeJournalLease) RecoverJournalFrontier(ctx context.Context, last ui
 	}
 	if err := l.check(ctx); err != nil {
 		return err
+	}
+	return l.setJournalFrontier(ctx, last)
+}
+
+func (l *IntakeJournalLease) setJournalFrontier(ctx context.Context, last uint64) error {
+	// Persist the transition out of the empty journal before acknowledging
+	// it. Recovery can then distinguish a missing first group from empty
+	// startup, even when no local copy or later group exists.
+	if l.checkpoint.Journal == 0 && last != 0 {
+		return l.advanceCheckpointOwner(ctx, func(c *intakeCheckpointLease) { c.Journal = last })
 	}
 	l.checkpoint.Journal = last
 	return nil
