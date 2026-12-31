@@ -1038,8 +1038,12 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 		if move != nil && move.copied {
 			summaryAllowed = summaryAllowed && (meta.Version >= 4 || meta.ResetOrder == 0)
 		}
-		// A run may straddle the lower bound. Never cross metric/archive/part.
-		valid := it.SeekLT(lower)
+		// Runs start at nonnegative physical slots. Only a nonzero lower
+		// bound can be straddled by a run with an earlier key.
+		var valid bool
+		if first != 0 {
+			valid = it.SeekLT(lower)
+		}
 		if !valid || !bytes.HasPrefix(it.Key(), prefix) {
 			valid = it.SeekGE(lower)
 		}
