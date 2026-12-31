@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+
+	"github.com/go-graphite/go-carbon/internal/v2core"
 )
 
 // Series borrows read-only Values and Occupied from the render workspace until
@@ -156,7 +158,7 @@ func render(ctx context.Context, m Metric, source Source, from, until, now, work
 	}
 	// Archive zero's sealed scan has already resolved each physical slot.
 	if sealed, ok := source.(*sealedSource); ok && sealed.archive(a.Step) == 0 {
-		err := sealed.Scan(ctx, m.ID, a, start, end, func(p Sample) error {
+		writeWinner := func(p Sample) error {
 			tick := p.Time / a.Step
 			if p.Time-tick*a.Step != 0 {
 				return errors.New("source returned unaligned archive slot")
@@ -166,7 +168,41 @@ func render(ctx context.Context, m Metric, source Source, from, until, now, work
 				workspace.writeWinner(i, start+i*a.Step, p)
 			}
 			return nil
-		})
+		}
+		if n >= v2core.RawArchiveStreamMinSlots {
+			period := a.Step * a.Points
+			write := func(slot, stamp int64, value uint64) bool {
+				i := slot - firstSlot
+				if i < 0 {
+					i += a.Points
+				}
+				if i >= n || seen[i] {
+					return false
+				}
+				when := start + i*a.Step
+				if stamp != when && (stamp-when)%period != 0 {
+					return false
+				}
+				seen[i] = true
+				workspace.touched = append(workspace.touched, uint32(i))
+				if stamp == when {
+					out.Values[i] = math.Float64frombits(value)
+				}
+				return true
+			}
+			err := sealed.scan(ctx, m.ID, a, start, end, writeWinner, write)
+			if err == nil || !errors.Is(err, v2core.ErrRawArchiveReplay) {
+				return out, workspace, err
+			}
+			// A repeated slot needs the existing precedence resolver. Discard
+			// provisional output from both intervals before it writes winners.
+			for _, i := range workspace.touched {
+				out.Values[i] = math.NaN()
+				seen[i] = false
+			}
+			workspace.touched = workspace.touched[:0]
+		}
+		err := sealed.Scan(ctx, m.ID, a, start, end, writeWinner)
 		if err != nil {
 			return nil, workspace, err
 		}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"slices"
 	"sort"
 	"sync"
@@ -53,6 +54,8 @@ type RollupReadCache struct {
 	bytes, limit int64
 	clock        uint64
 	count        int
+	streamed     [rollupReadCacheEntries]uint64
+	streamedNext int
 }
 
 // NewRollupReadCache owns only bounded scalar records, never a generation pin.
@@ -63,11 +66,37 @@ func NewRollupReadCache(limit int64) *RollupReadCache {
 const rollupReadCacheBytes = 16 << 20
 const rollupReadCacheEntries = 64
 
+// RawArchiveStreamMinSlots keeps small raw ranges on the ordinary cache path.
+const RawArchiveStreamMinSlots = 2 * v2part.MaxDenseSlots
+
+var rawArchiveStreamSeed = maphash.MakeSeed()
+
+// ErrRawArchiveReplay asks a render to discard provisional writes and use
+// the normal resolver. A render may have put an earlier interval into its output.
+var ErrRawArchiveReplay = errors.New("raw archive needs precedence resolution")
+
 type archiveRange struct {
 	name        string
 	archive     int
 	first, last int64
 }
+
+// A second use can build an ordinary cache entry. Only keep fingerprints of
+// first-use ranges so streaming itself does not allocate or retain names.
+// The caller holds mu. A collision only admits the range to the normal cache.
+func (c *RollupReadCache) firstStream(key archiveRange) bool {
+	if c.limit == 0 {
+		return true
+	}
+	fingerprint := maphash.Comparable(rawArchiveStreamSeed, key) | 1
+	if slices.Contains(c.streamed[:], fingerprint) {
+		return false
+	}
+	c.streamed[c.streamedNext] = fingerprint
+	c.streamedNext = (c.streamedNext + 1) % len(c.streamed)
+	return true
+}
+
 type archiveResult struct {
 	records            []slotCandidate
 	sources            []archiveSource // Index zero carries the origin of the metric metadata.
@@ -440,7 +469,7 @@ func (s *RollupSnapshot) ScanArchiveSamples(ctx context.Context, name string, ar
 		return yield(record.Sample)
 	}
 	if archive == 0 {
-		return s.scanStoredArchiveRows(ctx, name, archive, first, last, visit, yield, nil)
+		return s.scanStoredArchiveRows(ctx, name, archive, first, last, visit, yield, nil, nil)
 	}
 	return s.ScanArchive(ctx, name, archive, first, last, visit)
 }
@@ -448,6 +477,21 @@ func (s *RollupSnapshot) ScanArchiveSamples(ctx context.Context, name string, ar
 // ScanWrappedRawArchiveSamples visits the high then low physical interval of
 // a wrapped raw-archive request. Each interval keeps its normal cache entry.
 func (s *RollupSnapshot) ScanWrappedRawArchiveSamples(ctx context.Context, name string, first, last int64, yield func(sealrollup.Sample) error) error {
+	return s.ScanRawArchiveRender(ctx, name, first, last, true, yield, nil)
+}
+
+// ScanRawArchiveRender lets a render place unique physical slots as they are
+// decoded. write returns false if the slot needs the normal winner resolver,
+// in which case the caller discards the provisional output and retries without
+// write. A successful streamed interval can visit disjoint parts in any order.
+func (s *RollupSnapshot) ScanRawArchiveRender(ctx context.Context, name string, first, last int64, wrapped bool, yield func(sealrollup.Sample) error, write func(slot, stamp int64, bits uint64) bool) error {
+	visit := func(record sealrollup.Record) error {
+		record.Sample.Sequence = record.Order
+		return yield(record.Sample)
+	}
+	if !wrapped {
+		return s.scanStoredArchiveRows(ctx, name, 0, first, last, visit, yield, nil, write)
+	}
 	m := s.metrics[name]
 	if m == nil || m.latest.meta.Expired {
 		return ctx.Err()
@@ -458,23 +502,19 @@ func (s *RollupSnapshot) ScanWrappedRawArchiveSamples(ctx context.Context, name 
 	}
 	wrap := archiveWrapRead{lowUntil: last}
 	defer wrap.release()
-	visit := func(record sealrollup.Record) error {
-		record.Sample.Sequence = record.Order
-		return yield(record.Sample)
-	}
-	if err := s.scanStoredArchiveRows(ctx, name, 0, first, count, visit, yield, &wrap); err != nil {
+	if err := s.scanStoredArchiveRows(ctx, name, 0, first, count, visit, yield, &wrap, write); err != nil {
 		return err
 	}
-	return s.scanStoredArchiveRows(ctx, name, 0, 0, last, visit, yield, &wrap)
+	return s.scanStoredArchiveRows(ctx, name, 0, 0, last, visit, yield, &wrap, write)
 }
 
 type rollupRecoveryScratchKey struct{}
 
 func (s *RollupSnapshot) scanStoredArchive(ctx context.Context, name string, archive int, first, last int64, yield func(sealrollup.Record) error) error {
-	return s.scanStoredArchiveRows(ctx, name, archive, first, last, yield, nil, nil)
+	return s.scanStoredArchiveRows(ctx, name, archive, first, last, yield, nil, nil, nil)
 }
 
-func (s *RollupSnapshot) scanStoredArchiveRows(ctx context.Context, name string, archive int, first, last int64, yield func(sealrollup.Record) error, samples func(sealrollup.Sample) error, wrap *archiveWrapRead) error {
+func (s *RollupSnapshot) scanStoredArchiveRows(ctx context.Context, name string, archive int, first, last int64, yield func(sealrollup.Record) error, samples func(sealrollup.Sample) error, wrap *archiveWrapRead, write func(slot, stamp int64, bits uint64) bool) error {
 	m := s.metrics[name]
 	if m == nil || m.latest.meta.Expired || first >= last {
 		return ctx.Err()
@@ -485,16 +525,16 @@ func (s *RollupSnapshot) scanStoredArchiveRows(ctx context.Context, name string,
 	return s.scanArchiveRows(ctx, name, archive, first, last, func(record sealrollup.Record, _ partOrigin) error {
 		record.Sample.Sequence = record.Order
 		return yield(record)
-	}, samples, wrap)
+	}, samples, wrap, write)
 }
 
 // scanArchiveParts resolves immutable parts without applying move repairs. The
 // move reader overlays its small repair set on this same cached range resolver.
 func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, archive int, first, last int64, yield func(sealrollup.Record, partOrigin) error) error {
-	return s.scanArchiveRows(ctx, name, archive, first, last, yield, nil, nil)
+	return s.scanArchiveRows(ctx, name, archive, first, last, yield, nil, nil, nil)
 }
 
-func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archive int, first, last int64, yield func(sealrollup.Record, partOrigin) error, samples func(sealrollup.Sample) error, wrap *archiveWrapRead) error {
+func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archive int, first, last int64, yield func(sealrollup.Record, partOrigin) error, samples func(sealrollup.Sample) error, wrap *archiveWrapRead, write func(slot, stamp int64, bits uint64) bool) error {
 	m := s.metrics[name]
 	// Reuse a cached full archive for covered ranges, preserving origins for
 	// the move repair resolver as well as ordinary reads.
@@ -519,9 +559,23 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 	var candidates [8]*archiveResult
 	s.cache.mu.Lock()
 	count := copy(candidates[:], s.cache.entries[cacheKey])
+	stream := write != nil && count == 0 && last-first >= RawArchiveStreamMinSlots &&
+		s.opened == nil && s.cache.firstStream(cacheKey)
 	s.cache.mu.Unlock()
 	var cached *archiveResult
 	partList := s.metricParts(name, m)
+	if stream {
+		visit := func(record sealrollup.Record, _ partOrigin) error {
+			if !write(record.Slot, record.Sample.Time, record.Sample.Bits) {
+				return ErrRawArchiveReplay
+			}
+			return nil
+		}
+		if err := s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, false, nil, nil, wrap, nil, visit); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
 	parts := make(map[string]struct{}, len(partList))
 	for _, part := range partList {
 		parts[part.part.id] = struct{}{}
