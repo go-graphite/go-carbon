@@ -121,16 +121,15 @@ func VerifyCoverageMovePart(ctx context.Context, part MovePart) error {
 	if err != nil {
 		return err
 	}
-	var name v2part.Key
 	var records []sealrollup.Record
 	var order uint64
-	var envelope, summary bool
-	err = v2part.Read(ctx, part.Path, &d, func(key v2part.Key, data []byte) error {
-		if !v2part.SameMetric(name, key) {
-			if name.Metric != "" && !envelope {
+	var seenName, envelope, summary bool
+	err = v2part.ReadNameRecords(ctx, part.Path, d, func(key v2part.Key, data []byte, newName bool) error {
+		if newName {
+			if seenName && !envelope {
 				return errors.New("mounted record lacks metadata")
 			}
-			name, order, envelope, summary = key, 0, false, false
+			seenName, order, envelope, summary = true, 0, false, false
 		}
 		if envelope || key.Ordinal != 0 {
 			return errors.New("invalid mounted rollup key")
@@ -155,7 +154,7 @@ func VerifyCoverageMovePart(ctx context.Context, part MovePart) error {
 			return errors.New("mounted archive outside policy")
 		}
 		summary = summary || v2part.HasOrderSummary(data)
-		records, err = v2part.DecodeSlotsInto(records[:0], key.Archive, key.BlockStart, data)
+		records, err = v2part.VerifySlotsInto(records[:0], key.Archive, key.BlockStart, data)
 		if err != nil {
 			return err
 		}

@@ -148,7 +148,7 @@ func TestValueCodecStudy(t *testing.T) {
 			rs := dst[:len(r)]
 			clear(rs)
 			t0 := time.Now()
-			rest, err := decodeValues(rs, v[0], false, v[1:])
+			rest, err := decodeValues(rs, v[0], false, v[1:], true)
 			decodeNs += time.Since(t0)
 			if err != nil || len(rest) != 0 {
 				t.Fatalf("decode: %v", err)

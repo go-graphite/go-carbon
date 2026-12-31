@@ -588,7 +588,7 @@ func (m *moveRecord) recordFailure(err error) {
 }
 
 func (a *MoveAdmin) verifyPart(ctx context.Context, m *moveRecord, i int, part v2core.MovePart) error {
-	if err := verifyMoveFile(ctx, m, part); err != nil {
+	if err := v2core.VerifyMovePart(ctx, part.Path, part.Descriptor, part.Dictionary); err != nil {
 		return err
 	}
 	return a.verified(m, i)
@@ -712,6 +712,9 @@ func (a *MoveAdmin) verifyReceived(ctx context.Context, m *moveRecord) error {
 		if e = a.verified(m, i); e != nil {
 			return e
 		}
+	}
+	if m.CoverageMount {
+		return a.verifyCoverageReceived(ctx, m)
 	}
 	for _, part := range m.Request.Parts {
 		name := fmt.Sprintf("%x", part.Descriptor.SHA256)

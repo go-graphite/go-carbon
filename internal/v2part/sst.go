@@ -276,16 +276,25 @@ func verifyStream(ctx context.Context, dst io.Writer, src io.Reader, d Descripto
 // it still rejects mixed scopes, tombstones and nonzero internal sequences.
 // With an expected descriptor, physical SHA256 is verified before callbacks.
 func Read(ctx context.Context, path string, expected *Descriptor, visit func(Key, []byte) error) error {
-	return read(ctx, path, expected, visit, nil)
+	return read(ctx, path, expected, visit, nil, nil)
 }
 
 // ReadKeys verifies a portable part and walks its physical keys. This avoids
 // decoding values or registering any archive policies during offline inspection.
 func ReadKeys(ctx context.Context, path string, expected *Descriptor, visit func(Key) error) error {
-	return read(ctx, path, expected, nil, visit)
+	return read(ctx, path, expected, nil, visit, nil)
 }
 
-func read(ctx context.Context, path string, expected *Descriptor, visit func(Key, []byte) error, visitKey func(Key) error) (err error) {
+// ReadNameRecords verifies a name-keyed part as Read does. The callback
+// receives a first-record flag for each name, with Key.Metric left empty.
+func ReadNameRecords(ctx context.Context, path string, expected Descriptor, visit func(Key, []byte, bool) error) error {
+	if expected.DictGeneration != 0 {
+		return errors.New("expected a name-keyed part")
+	}
+	return read(ctx, path, &expected, nil, nil, visit)
+}
+
+func read(ctx context.Context, path string, expected *Descriptor, visit func(Key, []byte) error, visitKey func(Key) error, visitName func(Key, []byte, bool) error) (err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -317,7 +326,11 @@ func read(ctx context.Context, path string, expected *Descriptor, visit func(Key
 	if r.Properties.NumRangeDeletions != 0 || r.Properties.NumRangeKeys() != 0 {
 		return errors.New("range mutations in portable part")
 	}
-	it, err := r.NewIter(nil, nil)
+	var buffers sstable.BufferPool
+	buffers.Init(4)
+	defer buffers.Release()
+	var bytesIterated uint64
+	it, err := r.NewCompactionIter(&bytesIterated, sstable.TrivialReaderProvider{Reader: r}, &buffers)
 	if err != nil {
 		return err
 	}
@@ -327,6 +340,7 @@ func read(ctx context.Context, path string, expected *Descriptor, visit func(Key
 	var lastName Key
 	var names, records uint64
 	var shards []uint16
+	var decoder keyDecoder
 	for ik, value := it.First(); ik != nil; ik, value = it.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -334,7 +348,23 @@ func read(ctx context.Context, path string, expected *Descriptor, visit func(Key
 		if ik.Kind() != pebble.InternalKeyKindSet || ik.SeqNum() != 0 {
 			return errors.New("non-SET or nonzero-sequence part record")
 		}
-		k, e := DecodeKey(ik.UserKey)
+		var k Key
+		var e error
+		newName := true
+		previous, current := last, ik.UserKey
+		end := len(last) - keyTail(false)
+		switch {
+		case visitName == nil:
+			k, e = decoder.decode(ik.UserKey)
+			newName = records == 0 || !SameMetric(lastName, k)
+		case end > 0 && len(last) == len(ik.UserKey) && bytes.Equal(last[:end], ik.UserKey[:end]):
+			// The preceding physical key already validated this identity.
+			previous, current = last[end:], ik.UserKey[end:]
+			k = decodeKeyTail(lastName, current)
+			newName = false
+		default:
+			k, _, e = DecodeName(ik.UserKey, expected.Scope.Group)
+		}
 		if e != nil {
 			return e
 		}
@@ -348,20 +378,24 @@ func read(ctx context.Context, path string, expected *Descriptor, visit func(Key
 			}
 			first = bytes.Clone(ik.UserKey)
 		}
-		if !scope.contains(k) || (records > 0 && bytes.Compare(last, ik.UserKey) >= 0) {
+		if !scope.contains(k) || (records > 0 && bytes.Compare(previous, current) >= 0) {
 			return errors.New("mixed or unsorted part scope")
 		}
-		if expected != nil && (!expected.Scope.contains(k) || !hasArchive(expected.Coverage.Policies, k.Archive)) {
+		if expected != nil && !hasArchive(expected.Coverage.Policies, k.Archive) {
 			return errors.New("record outside descriptor")
 		}
-		if records == 0 || !SameMetric(lastName, k) {
+		if newName {
 			names++
 			lastName = k
 		}
 		if expected != nil && len(expected.VShards) > 0 && (len(shards) == 0 || shards[len(shards)-1] != k.VShard) {
 			shards = append(shards, k.VShard)
 		}
-		last = append(last[:0], ik.UserKey...)
+		if visitName != nil && !newName {
+			copy(previous, current) // The name prefix is already in last.
+		} else {
+			last = append(last[:0], ik.UserKey...)
+		}
 		records++
 		if visitKey != nil {
 			if e := visitKey(k); e != nil {
@@ -375,6 +409,15 @@ func read(ctx context.Context, path string, expected *Descriptor, visit func(Key
 		}
 		if visit != nil {
 			if e = visitLogical(k, data, visit); e != nil {
+				return e
+			}
+		}
+		if visitName != nil {
+			if e = visitLogical(k, data, func(key Key, value []byte) error {
+				err := visitName(key, value, newName)
+				newName = false // A folded envelope belongs to the same name.
+				return err
+			}); e != nil {
 				return e
 			}
 		}
