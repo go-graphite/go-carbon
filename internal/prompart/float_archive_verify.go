@@ -3,6 +3,8 @@ package prompart
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -15,20 +17,36 @@ import (
 type verifiedFloatArchive struct {
 	Version  uint8
 	SealEnds []uint64
+	SealPins []v2part.Digest `json:",omitempty"`
 }
 
 func (v verifiedFloatArchive) valid(first, last uint64) bool {
-	if v.Version != 1 || first == 0 || len(v.SealEnds) < 2 || v.SealEnds[len(v.SealEnds)-1] != last {
+	pinned := len(v.SealPins) != 0
+	if v.Version != 1 || pinned && len(v.SealPins) != len(v.SealEnds) {
+		return false
+	}
+	if first == 0 || len(v.SealEnds) < 2 || v.SealEnds[len(v.SealEnds)-1] != last {
 		return false
 	}
 	previous := first - 1
-	for _, end := range v.SealEnds {
-		if end <= previous {
+	for i, end := range v.SealEnds {
+		if end <= previous || pinned && v.SealPins[i] == (v2part.Digest{}) {
 			return false
 		}
 		previous = end
 	}
 	return true
+}
+
+func (v verifiedFloatArchive) sourceProof() (string, error) {
+	if len(v.SealPins) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(raw)), nil
 }
 
 // ErrUnverifiedFloatArchive identifies old archives that must be rebuilt from

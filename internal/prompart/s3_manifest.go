@@ -10,10 +10,12 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
+const s3PublicationRoot = "prom-pub-v1/"
+
 // The configured digest pins the manifest, which pins the descriptors and
 // their data, index and optional frame table objects.
 func s3ObjectKey(shard, kind string, digest v2part.Digest) string {
-	return "prom-pub-v1/" + hex.EncodeToString([]byte(shard)) + "/" + kind + "/" + hex.EncodeToString(digest[:])
+	return s3PublicationRoot + hex.EncodeToString([]byte(shard)) + "/" + kind + "/" + hex.EncodeToString(digest[:])
 }
 
 func (s *s3ReadSource) readManifest(ctx context.Context, shard string, pin v2part.Digest) (importedInventory, error) {

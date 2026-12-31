@@ -37,10 +37,11 @@ var ErrS3CatalogCoverage = fmt.Errorf("%w: incomplete managed catalog coverage",
 type CatalogHoldKind string
 
 const (
-	CatalogHoldRollback    CatalogHoldKind = "rollback"
-	CatalogHoldStatic      CatalogHoldKind = "static"
-	CatalogHoldPendingCopy CatalogHoldKind = "pending-copy"
-	catalogHoldReader      CatalogHoldKind = "reader"
+	CatalogHoldRollback       CatalogHoldKind = "rollback"
+	CatalogHoldStatic         CatalogHoldKind = "static"
+	CatalogHoldPendingCopy    CatalogHoldKind = "pending-copy"
+	catalogHoldPendingPublish CatalogHoldKind = "pending-publish"
+	catalogHoldReader         CatalogHoldKind = "reader"
 )
 
 type catalogHold struct {
@@ -117,7 +118,7 @@ func (h catalogHold) valid() bool {
 		if h.Until.IsZero() || h.LeaseUntil != nil && (h.LeaseUntil.IsZero() || h.LeaseUntil.After(h.Until)) {
 			return false
 		}
-	case CatalogHoldRollback, CatalogHoldStatic, CatalogHoldPendingCopy:
+	case CatalogHoldRollback, CatalogHoldStatic, CatalogHoldPendingCopy, catalogHoldPendingPublish:
 		if !h.Until.IsZero() || h.LeaseUntil != nil {
 			return false
 		}
@@ -221,6 +222,13 @@ func (s *s3ReadSource) installCatalogHold(ctx context.Context, prefix, seals, na
 	if len(hold.Keys) == 0 {
 		delete(state.Holds, name)
 	} else {
+		if proof := state.Compact; proof != nil {
+			for _, key := range hold.Keys {
+				if proof.closedLooseKey(seals, key) {
+					return fmt.Errorf("%w: loose seal %q can no longer acquire a hold", ErrS3CatalogCoverage, key)
+				}
+			}
+		}
 		if state.Compact != nil && hold.Kind != catalogHoldReader &&
 			(hold.Kind != state.Holds[name].Kind || !slices.Equal(hold.Keys, state.Holds[name].Keys)) {
 			proof := *state.Compact
@@ -240,7 +248,9 @@ func (s *s3ReadSource) installCatalogHold(ctx context.Context, prefix, seals, na
 // external rollback, static inventory or pending destination copy. An empty
 // key set releases that named root. Its CAS cannot cross a sweep batch.
 func (p *S3BlockPublisher) SetCatalogRetentionHold(ctx context.Context, prefix, name string, kind CatalogHoldKind, keys []string) error {
-	if !validBlockUploadsPrefix(prefix) || !validBlockUploadsPrefix(name) || strings.HasPrefix(name, "reader-") || kind == catalogHoldReader {
+	if !validBlockUploadsPrefix(prefix) || !validBlockUploadsPrefix(name) || strings.HasPrefix(name, "reader-") ||
+		strings.HasPrefix(name, compactCopyHoldPrefix) || strings.HasPrefix(name, compactPublishHoldPrefix) ||
+		kind == catalogHoldReader || kind == catalogHoldPendingPublish {
 		return errors.New("invalid managed catalog hold")
 	}
 	s := p.catalogReadback()
@@ -261,7 +271,7 @@ func (p *S3BlockPublisher) SetCatalogRetentionHold(ctx context.Context, prefix, 
 		return errors.New("invalid managed catalog hold")
 	}
 	for _, key := range hold.Keys {
-		if compact := receipt.state.Compact; compact != nil && compact.closedProofKey(key) {
+		if compact := receipt.state.Compact; compact != nil && (compact.closedProofKey(key) || compact.closedLooseKey(p.prefix, key)) {
 			return fmt.Errorf("%w: proof %q can no longer acquire a hold", ErrS3CatalogCoverage, key)
 		}
 		call, cancel := context.WithTimeout(ctx, s.timeout)

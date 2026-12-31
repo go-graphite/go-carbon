@@ -449,7 +449,6 @@ func TestPrometheusS3ReclaimAbandonsChangedKey(t *testing.T) {
 }
 
 func TestPrometheusS3ReclaimReplacedBaseShards(t *testing.T) {
-	t.Parallel()
 	objects, cfg, _ := reclaimTestConfig(t, 1)
 	setShardedReclaimTestTimeouts(&cfg)
 	// Let the released predecessor settle on the emulator's clock.

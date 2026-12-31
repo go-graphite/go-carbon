@@ -94,6 +94,15 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool) (*journal
 
 func publishCompactReclaimArchive(t *testing.T, p *PrometheusStore, first, last uint64) {
 	t.Helper()
+	path := buildCompactReclaimArchive(t, p, first, last)
+	require(t, p.blockPublication.publisher.PublishCatalogArchive(t.Context(), compactTestPrefix, path, p.id, first, last, v2part.Digest{}, p.journalLease))
+	if p.archive.compact != nil {
+		p.archive.compact.through.Store(last)
+	}
+}
+
+func buildCompactReclaimArchive(t *testing.T, p *PrometheusStore, first, last uint64) string {
+	t.Helper()
 	var views []prompart.FloatSeal
 	var ends []uint64
 	for end := first; end <= last; end++ {
@@ -103,14 +112,11 @@ func publishCompactReclaimArchive(t *testing.T, p *PrometheusStore, first, last 
 		views = append(views, view)
 		ends = append(ends, end)
 	}
-	path := filepath.Join(t.TempDir(), "archive")
+	path := filepath.Join(p.archive.dir, promSequence("archive", last))
 	view, _, err := prompart.PublishVerifiedFloatArchive(t.Context(), path, p.id, first, last, views, ends, false, nil)
 	require(t, err)
 	require(t, view.Close())
-	require(t, p.blockPublication.publisher.PublishCatalogArchive(t.Context(), compactTestPrefix, path, p.id, first, last, v2part.Digest{}, p.journalLease))
-	if p.archive.compact != nil {
-		p.archive.compact.through.Store(last)
-	}
+	return path
 }
 
 func compactReclaimKeys(snapshot map[string]journalObject, after, through uint64, prior prompart.IntakeCheckpointBase) []string {
@@ -134,7 +140,7 @@ func compactReclaimKeys(snapshot map[string]journalObject, after, through uint64
 
 func drainCompactReclaim(t *testing.T, objects *journalObjectTestServer, p *PrometheusStore, grace time.Duration) {
 	t.Helper()
-	for range 24 {
+	for range 40 {
 		require(t, p.sweepRemoteProofs(t.Context()))
 		objects.advanceRetentionTime(grace)
 		pending := false
@@ -382,7 +388,6 @@ func TestPrometheusCompactProofSamePDraftAfterTakeover(t *testing.T) {
 }
 
 func TestPrometheusCompactProofShardedPredecessor(t *testing.T) {
-	t.Parallel()
 	objects, cfg, prior := compactReclaimFixture(t, 2, true)
 	p := openJournalTestStore(t, cfg)
 	initial := objects.snapshot()
@@ -493,6 +498,10 @@ func TestPrometheusCompactProofDestination(t *testing.T) {
 	r, err := prompart.OpenS3Reader(t.Context(), read, prompart.ReaderOptions{})
 	require(t, err)
 	verified := retirementReplies(t, r)
+	_, err = p.reclaim.BeginCompactCatalogCopy(t.Context(), "baseline")
+	require(t, err)
+	_, err = p.reclaim.CommitCompactCatalogCopy(t.Context(), "baseline")
+	require(t, err)
 	drainCompactReclaim(t, objects, p, reclaimTestGrace)
 	if got := retirementReplies(t, r); !slices.Equal(got, verified) {
 		t.Fatal("primary proof sweep changed independent destination responses")

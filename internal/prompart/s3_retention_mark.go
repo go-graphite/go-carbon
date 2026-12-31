@@ -255,7 +255,7 @@ func (r *IntakeReclaimer) Stage(ctx context.Context, before IntakeCheckpointFron
 	r.sweepMu.Lock()
 	defer r.sweepMu.Unlock()
 	if r.compact != nil {
-		return r.stageCompactProofs(ctx, before, after, seal, groups, links, previous)
+		return r.stageCompactProofs(ctx, before, after, seal, groups, links, previous, nil)
 	}
 	observed, ownerRecord, err := r.observeOwner(ctx)
 	if err != nil {
@@ -385,6 +385,19 @@ func (r *IntakeReclaimer) encodePlan(plan intakeDeletePlan) (string, []byte, err
 	return fmt.Sprintf("%s%x", r.planPrefix, sha256.Sum256(raw)), raw, nil
 }
 
+// StageCompact records the same recovery cohort as Stage, including exact
+// loose closures when a verified archive proof is available.
+func (r *IntakeReclaimer) StageCompact(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase,
+	seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous []byte, archivePath func(uint64) string,
+) error {
+	r.sweepMu.Lock()
+	defer r.sweepMu.Unlock()
+	if r.compact == nil {
+		return ErrS3CatalogCoverage
+	}
+	return r.stageCompactProofs(ctx, before, after, seal, groups, links, previous, archivePath)
+}
+
 func (r *IntakeReclaimer) markLimit() int64 {
 	if r.compact != nil {
 		return compactMarkBytes
@@ -395,6 +408,9 @@ func (r *IntakeReclaimer) markLimit() int64 {
 func (r *IntakeReclaimer) planLimit() int64 {
 	if r.expiryCatalog != "" {
 		return catalogExpiryPlanLimit
+	}
+	if r.compact != nil {
+		return 4 << 20
 	}
 	return retentionPlanLimit
 }
