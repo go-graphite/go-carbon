@@ -98,6 +98,9 @@ file-list-cache-version = 2
 [tcp]
 enabled = true
 
+[prometheus]
+enabled = true
+
 [input-log]
 enabled = false
 
@@ -121,23 +124,33 @@ and active-mode verification. [Startup checks](../carbon/v2.go) · [CLI](../go-c
 
 ## Sequence and abort gates
 
-1. **Capture a coherent starting point while classic serves — UNTESTED.** Use
-   a storage-qualified snapshot or previously certified closed checkpoint,
+1. **Capture a coherent starting point while classic serves.** Use a
+   storage-qualified snapshot or previously certified closed checkpoint,
    including required WAL and sidecars. Record the last included durable input
-   position and capture time. Preserve or arrange capture of the ordered
-   input beyond that position before starting. Abort if coverage or classic
-   availability cannot be proved. The kit expects a stopped input copy and
-   refuses a held store lock. Copying a directory that Pebble is updating cannot
-   substitute for a coherent snapshot.
+   position and capture time. Preserve or arrange capture of the ordered input
+   beyond that position before starting. Abort if coverage or classic
+   availability cannot be proved. The small live rehearsal used classic's
+   store-copy endpoint to pin its input log and take a Pebble checkpoint.
+   Delivery paused at a whole batch while classic kept serving reads and
+   the independent queue retained input. The large-store kit starts from
+   a closed copy and refuses a held store lock. Copying a directory that Pebble
+   is updating cannot substitute for a coherent snapshot.
 2. **Stage and qualify the isolated union.** Inventory the closed snapshot
    and hash its file list, `CURRENT`, `MANIFEST` and `OPTIONS`. Make a private
-   reflink work copy on a verified reflink filesystem. Start v2 with loopback
-   listeners on free ports, with upstream intake disconnected. Point its
+   reflink work copy on a verified reflink filesystem. If the checkpoint
+   export omits the Pebble runtime `LOCK` file, create an empty regular
+   `LOCK` in the private work copy before starting its read-only holder.
+   Start v2 with loopback listeners and upstream intake disconnected. Point its
    historical reader at the copy and let it publish discovery. Verify the
    active mode, known-name find, info and nonempty render. Compare the copy's
    before/after list and manifest hashes. Keep the original snapshot separate.
    Abort on format, binding or path errors, changes to the historical copy,
    resource breaches or failure to become ready within the qualified budget.
+   The small live rehearsal hit this abort gate. With incremental storage and
+   file-list cache version 2, the candidate created `.incremental-index` in
+   the historical copy even with a separate `file-list-cache` path. Cutover
+   with this configuration remains blocked until the read-only reader can
+   put its index scratch outside the historical store and pass this check.
 3. **Verify history against classic.** Use an independent classic instance on
    a matched copy. Compare sorted complete leaf-name sets and check both
    one-sided counts. On a shared fixed capture clock, compare a digest for
