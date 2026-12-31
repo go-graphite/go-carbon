@@ -179,7 +179,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	}
 	var series []prom.SelectSeries
 	var chunkSeries []prom.SelectChunkSeries
-	var spooled io.ReadCloser
+	var spooled *selectSpool
 	var spooledChunks bool
 	var rangeResult *prom.RangeResult
 	var aggregate *prom.AggregateResult
@@ -299,13 +299,31 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			}
 			return err
 		}
+		bounded := mounted && local == nil && !xor && aggregateMode == "" &&
+			req.Aggregate.Op == prom.AggregateNone && history.FileBacked(req.Tenant)
+		runBounded := func(ctx context.Context) error {
+			var err error
+			spooled, chunkBytes, spooledChunks, err = spoolHistorySelect(ctx, history, req, limits, maxChunkBytes,
+				r.Header.Get(prom.SelectHistogramsHeader) == "1", offerChunks, compressionBytes)
+			return err
+		}
+		defer func() {
+			if spooled != nil {
+				spooled.close()
+			}
+		}()
 		if listener.promSelectMemory == nil {
 			var release func()
 			ctx, cacheVersion, release = promSelectCacheVersion(ctx, source, r.Header.Get(promCacheReadHeader), req.Tenant, req.End, limits)
 			if release != nil {
 				defer release()
 			}
-			err = run(ctx)
+			if bounded {
+				err = runBounded(ctx)
+			}
+			if !bounded || errors.Is(err, selectmem.ErrRetry) {
+				err = run(ctx)
+			}
 		} else {
 			// Native and cutover fetches can use additional, unmetered
 			// worker and aggregate scratch. Admit them alone until their
@@ -314,9 +332,6 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			if !mounted || aggregateMode != "" {
 				mode = selectmem.Exclusive
 			}
-			bounded := mounted && local == nil && !xor &&
-				aggregateMode == "" && req.Aggregate.Op == prom.AggregateNone && req.Mode == 0 &&
-				!req.LabelsOnly && history.FileBacked(req.Tenant)
 			var lease *selectmem.Lease
 			var release func()
 			defer func() {
@@ -333,13 +348,9 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 				}
 				attempt, cacheVersion, release = promSelectCacheVersion(attempt, source, r.Header.Get(promCacheReadHeader), req.Tenant, req.End, limits)
 				saved := req
-				if mode == selectmem.Bounded {
-					file, count, chunks, spoolErr := spoolHistorySelect(attempt, history, req, limits, maxChunkBytes,
-						r.Header.Get(prom.SelectHistogramsHeader) == "1", offerChunks, compressionBytes)
-					err = spoolErr
+				if bounded && mode != selectmem.Exclusive {
+					err = runBounded(attempt)
 					if err == nil {
-						spooled, chunkBytes, spooledChunks = file, count, chunks
-						defer file.Close()
 						if release != nil {
 							release()
 							release = nil
@@ -482,8 +493,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		}
 		err = writePromSelectResponse(ctx, w, zstd, func(dst io.Writer) error {
 			if spooled != nil {
-				_, err := io.Copy(dst, selectSpoolReader{ctx: ctx, Reader: spooled})
-				return err
+				return spooled.writeResponse(ctx, dst)
 			}
 			if chunkSeries != nil {
 				return promwire.WriteSelectChunkEncoding(ctx, dst, chunkSeries)

@@ -30,14 +30,17 @@ import (
 func TestPromSelectMemoryBudgetParity(t *testing.T) {
 	block, _, _ := newSelectFixtureBlock(t)
 	bucket := filepath.Dir(block)
-	writeSelectMemoryBlock(t, bucket, "00000000000000000000000003", 0)
-	writeSelectMemoryBlock(t, bucket, "00000000000000000000000004", 1)
+	writeSelectMemoryBlock(t, bucket, "00000000000000000000000003", 64, 0)
+	writeSelectMemoryBlock(t, bucket, "00000000000000000000000004", 64, 1)
 	history, err := prompart.OpenHistoryReader(t.Context(), map[string]string{selectFixtureTenant: bucket})
 	selectMust(t, err)
 	listener := NewCarbonserverListener(nil)
 	listener.SetPromHistory(history)
 	t.Cleanup(func() { selectMust(t, listener.Stop()) })
 	mux := gziphandler.GzipHandler(listener.newHTTPMux())
+	legacyMux := http.NewServeMux()
+	listener.registerPromSelect(legacyMux, func(string) promReadSource { return materializedHistory{history} })
+	legacy := gziphandler.GzipHandler(legacyMux)
 	req := prom.SelectRequest{Tenant: selectFixtureTenant, Start: 1, End: 100}
 
 	for _, tc := range []struct {
@@ -51,13 +54,13 @@ func TestPromSelectMemoryBudgetParity(t *testing.T) {
 		streamed  uint64
 		exclusive uint64
 	}{
-		{name: "shared", budget: 8 << 20, wantCode: http.StatusOK},
+		{name: "shared", budget: 8 << 20, wantCode: http.StatusOK, streamed: 1},
 		{name: "bounded", budget: 192 << 10, wantCode: http.StatusOK, streamed: 1},
 		{name: "bounded with original chunk byte count", budget: 192 << 10, chunkCap: "10000000", wantCode: http.StatusOK, streamed: 1},
 		{name: "over-envelope row", budget: 1, wantCode: http.StatusOK, exclusive: 1},
-		{name: "source chunks", budget: 8 << 20, chunkMode: prom.SelectSourceChunksMode, wantCode: http.StatusOK},
+		{name: "source chunks", budget: 8 << 20, chunkMode: prom.SelectSourceChunksMode, wantCode: http.StatusOK, streamed: 1},
 		{name: "bounded source chunks", budget: 132 << 10, chunkMode: prom.SelectSourceChunksMode, chunkCap: "10000000", wantCode: http.StatusOK, streamed: 1},
-		{name: "zstd", budget: 8 << 20, compress: "zstd", wantCode: http.StatusOK},
+		{name: "zstd", budget: 8 << 20, compress: "zstd", wantCode: http.StatusOK, streamed: 1},
 		{name: "bounded zstd", budget: (4 << 20) + (192 << 10), compress: "zstd", wantCode: http.StatusOK, streamed: 1},
 		{name: "bounded gzip", budget: (1 << 20) + (192 << 10), compress: "gzip", wantCode: http.StatusOK, streamed: 1},
 		{name: "late sample limit", budget: 192 << 10, limits: promwire.QueryLimits{MaxSamples: 7000}, wantCode: http.StatusBadRequest},
@@ -80,15 +83,15 @@ func TestPromSelectMemoryBudgetParity(t *testing.T) {
 			if tc.compress != "" {
 				h.Set("Accept-Encoding", tc.compress)
 			}
-			fetch := func(b *selectmem.Budget) *httptest.ResponseRecorder {
+			fetch := func(handler http.Handler, b *selectmem.Budget) *httptest.ResponseRecorder {
 				listener.SetPromSelectMemoryBudget(b)
 				out := httptest.NewRecorder()
-				mux.ServeHTTP(out, windowSelectRequest(t.Context(), req, h))
+				handler.ServeHTTP(out, windowSelectRequest(t.Context(), req, h))
 				return out
 			}
-			want := fetch(nil)
+			want := fetch(legacy, nil)
 			budget := selectmem.New(tc.budget)
-			got := fetch(budget)
+			got := fetch(mux, budget)
 			if want.Code != tc.wantCode || got.Code != want.Code || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) ||
 				!reflect.DeepEqual(got.Header(), want.Header()) {
 				t.Fatalf("Select differs: codes %d/%d, headers %v/%v, body lengths %d/%d",
@@ -105,7 +108,10 @@ func TestPromSelectMemoryBudgetParity(t *testing.T) {
 	}
 }
 
-func writeSelectMemoryBlock(t *testing.T, bucket, id string, offset float64) {
+// Hide the concrete history type to exercise the materializing HTTP path.
+type materializedHistory struct{ *prompart.HistoryReader }
+
+func writeSelectMemoryBlock(t *testing.T, bucket, id string, seriesCount int, offset float64) {
 	t.Helper()
 	root := filepath.Join(bucket, id)
 	selectMust(t, os.Mkdir(root, 0700))
@@ -119,9 +125,8 @@ func writeSelectMemoryBlock(t *testing.T, bucket, id string, offset float64) {
 	for _, symbol := range []string{"__name__", metric, "fixture_id"} {
 		selectMust(t, iw.AddSymbol(symbol))
 	}
-	const seriesCount = 64
 	for i := range seriesCount {
-		selectMust(t, iw.AddSymbol(fmt.Sprintf("series-%02d", i)))
+		selectMust(t, iw.AddSymbol(fmt.Sprintf("series-%03d", i)))
 	}
 	for i := range seriesCount {
 		c := chunkenc.NewXORChunk()
@@ -143,7 +148,7 @@ func writeSelectMemoryBlock(t *testing.T, bucket, id string, offset float64) {
 		}
 		m := []chunks.Meta{{Chunk: c, MinTime: 1, MaxTime: 80}}
 		selectMust(t, cw.WriteChunks(m...))
-		ls := labels.FromStrings("__name__", metric, "fixture_id", fmt.Sprintf("series-%02d", i))
+		ls := labels.FromStrings("__name__", metric, "fixture_id", fmt.Sprintf("series-%03d", i))
 		selectMust(t, iw.AddSeries(storage.SeriesRef(i+1), ls, m...))
 	}
 	selectMust(t, iw.Close())

@@ -16,51 +16,85 @@ import (
 	"github.com/prometheus/prometheus/storage"
 )
 
-// VisitSelectRows streams the merged rows of a mounted file tenant. Rows
-// borrow their sample arrays until visit returns. Like batch Select, it checks
-// source data and charges limits in block order before validating the merged
-// response. The two passes share the same history snapshot.
+// VisitSelectRows visits merged rows from a file-backed history mount. The
+// callback borrows each row through its return. Callers must stage the reply
+// until this method succeeds: a later row can reject the entire query.
 func (r *HistoryReader) VisitSelectRows(ctx context.Context, req prom.SelectRequest, limits promwire.QueryLimits, maxChunkBytes int64, visit func(prom.SelectSeries) error) (int64, error) {
 	var chunkBytes int64
-	err := r.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
-		var err error
-		chunkBytes, err = checkHistorySelectSources(ctx, blocks, plan, limits, maxChunkBytes)
+	windows := selectReadWindows(req)
+	err := r.visitLimitedSelectBlocks(ctx, req, limits, func(plan selectPlan, blocks []*mimirblocks.Block) error {
+		if plan.labelsOnly {
+			limits.MaxSamples = 0
+		}
+		accounting := queryAccounting{
+			limits: limits, maxChunkBytes: maxChunkBytes,
+			memory: selectmem.From(ctx), memoryContext: ctx,
+		}
+		defer func() {
+			accounting.series, accounting.key = nil, nil
+			accounting.memory.Release(accounting.memoryBytes)
+		}()
+
+		// A single block already yields rows in response order. Validate
+		// source limits and encode in one pass, without a merge cursor.
+		if block, one := singleHistoryBlock(blocks, plan.window); one {
+			if block == nil {
+				return ctx.Err()
+			}
+			accounting.uniqueRows = true
+			var wireErr error
+			err := visitHistoryBlockRows(ctx, block, plan, &accounting, false, func(key labels.Labels, points []sample, _ []sourceChunk) error {
+				if wireErr != nil {
+					return nil
+				}
+				row, keep := selectSampleRow(key, points, windows, req.KeepSourceSeries || plan.labelsOnly)
+				if !keep {
+					return nil
+				}
+				err := visit(row)
+				if errors.Is(err, promwire.ErrUnsupportedValue) || errors.Is(err, promwire.ErrSelectFrameSize) {
+					// Source failures have precedence over wire validation.
+					wireErr = err
+					return nil
+				}
+				return err
+			})
+			chunkBytes = accounting.chunkBytes
+			if err != nil {
+				return err
+			}
+			return wireErr
+		}
+
+		// Overlapping blocks can discover different failures in merge
+		// order. Check in source order on the same pin first.
+		err := mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(block *mimirblocks.Block) error {
+			return visitHistoryBlockRows(ctx, block, plan, &accounting, false, func(labels.Labels, []sample, []sourceChunk) error { return nil })
+		})
+		chunkBytes = accounting.chunkBytes
 		if err != nil {
 			return err
 		}
-		var visitErr error
-		err = streamHistoryRows(ctx, blocks, plan, promwire.QueryLimits{}, func(row prom.SelectSeries, rowErr error) bool {
-			visitErr = rowErr
-			if visitErr == nil {
-				visitErr = visit(row)
-			}
-			return visitErr == nil
-		})
-		if visitErr != nil {
-			return visitErr
-		}
-		if errors.Is(err, errStopSelectRows) {
-			return nil
-		}
-		return err
+		accounting.series, accounting.key = nil, nil
+		accounting.memory.Release(accounting.memoryBytes)
+		accounting.memoryBytes = 0
+		return streamHistoryRows(ctx, blocks, plan, promwire.QueryLimits{}, req.KeepSourceSeries, windows, visit)
 	})
 	return chunkBytes, err
 }
 
-func checkHistorySelectSources(ctx context.Context, blocks []*mimirblocks.Block, plan selectPlan, limits promwire.QueryLimits, maxChunkBytes int64) (int64, error) {
-	accounting := queryAccounting{
-		limits: limits, maxChunkBytes: maxChunkBytes,
-		memory: selectmem.From(ctx), memoryContext: ctx,
+func singleHistoryBlock(blocks []*mimirblocks.Block, window sourceWindow) (*mimirblocks.Block, bool) {
+	var only *mimirblocks.Block
+	for _, block := range blocks {
+		if !block.Overlaps(window.start, window.end) {
+			continue
+		}
+		if only != nil {
+			return nil, false
+		}
+		only = block
 	}
-	defer func() {
-		accounting.series = nil
-		accounting.key = nil
-		accounting.memory.Release(accounting.memoryBytes)
-	}()
-	err := mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(block *mimirblocks.Block) error {
-		return visitHistoryBlockRows(ctx, block, plan, &accounting, false, func(labels.Labels, []sample, []sourceChunk) error { return nil })
-	})
-	return accounting.chunkBytes, err
+	return only, true
 }
 
 // VisitSelectChunkRows is the bounded equivalent of SelectSourceChunks on a
@@ -68,7 +102,7 @@ func checkHistorySelectSources(ctx context.Context, blocks []*mimirblocks.Block,
 // before any rows are returned. The merge retains only the current label group.
 func (r *HistoryReader) VisitSelectChunkRows(ctx context.Context, req prom.SelectRequest, limits promwire.QueryLimits, maxChunkBytes int64, visit func(prom.SelectChunkSeries) error) (int64, error) {
 	var chunkBytes int64
-	err := r.visitSelectBlocks(ctx, req, func(plan selectPlan, blocks []*mimirblocks.Block) error {
+	err := r.visitLimitedSelectBlocks(ctx, req, limits, func(plan selectPlan, blocks []*mimirblocks.Block) error {
 		accounting := queryAccounting{
 			limits: limits, maxChunkBytes: maxChunkBytes,
 			memory: selectmem.From(ctx), memoryContext: ctx,
