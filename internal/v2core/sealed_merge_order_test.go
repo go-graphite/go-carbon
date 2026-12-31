@@ -128,7 +128,7 @@ func TestMergeOrderSummaryCertificate(t *testing.T) {
 			}
 			out := filepath.Join(dir, "output.sst")
 			excluded := map[string]bool{string(name): tc.copied}
-			merged, err := mergeParts(context.Background(), dir, out, []v2part.Descriptor{d}, 0, 0, tc.prefix, nil, nil, nil, excluded)
+			merged, err := mergeParts(context.Background(), dir, out, []v2part.Descriptor{d}, 0, 0, tc.prefix, nil, nil, nil, mergeFilter{copied: excluded})
 			if err != nil {
 				t.Fatal(err)
 			}

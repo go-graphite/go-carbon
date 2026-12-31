@@ -79,6 +79,9 @@ func (l *CarbonserverListener) expandV2CatalogContext(ctx context.Context, bindi
 		return &ExpandedGlobResponse{Name: query, Err: err}
 	}
 	paths := make(map[string]struct{})
+	// Keep any grown capacity for the next component, path, or brace expansion.
+	var stateBuf, spareBuf [2]*gstate
+	state, spare := gdstate{gstates: stateBuf[:0]}, gdstate{gstates: spareBuf[:0]}
 	early, _ := binding.source.(v2PrefixSource)
 	for _, glob := range globs {
 		snapshot := image.snapshot
@@ -113,14 +116,16 @@ func (l *CarbonserverListener) expandV2CatalogContext(ctx context.Context, bindi
 					return nil
 				}
 				for i, component := range components {
-					state := matchers[i].dstates[0]
+					active := matchers[i].dstates[0]
 					for j := 0; j < len(component); j++ {
-						state = state.step(component[j])
+						spare.gstates = active.appendStep(spare.gstates[:0], component[j])
+						state, spare = spare, state
 						if len(state.gstates) == 0 {
 							return nil
 						}
+						active = &state
 					}
-					if !state.matched() {
+					if !active.matched() {
 						return nil
 					}
 				}

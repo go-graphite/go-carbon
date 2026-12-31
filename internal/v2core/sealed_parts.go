@@ -84,7 +84,15 @@ type sealedPartBinding struct {
 }
 
 func parseSealedBinding(key string, value []byte) (*v2part.Descriptor, error) {
-	d, err := v2part.ParseDescriptor(value)
+	d, err := inspectSealedBinding(key, value)
+	if err == nil {
+		v2part.RegisterPolicies(d.Coverage.Policies)
+	}
+	return d, err
+}
+
+func inspectSealedBinding(key string, value []byte) (*v2part.Descriptor, error) {
+	d, err := v2part.InspectDescriptor(value)
 	if err != nil {
 		return nil, err
 	}
@@ -189,36 +197,60 @@ func (r SealedSnapshotReader) ReadPartFiles(ctx context.Context) ([]SnapshotPart
 	if r.Snapshot == nil {
 		return nil, errors.New("sealed snapshot required")
 	}
-	it, err := r.Snapshot.NewIter(&pebble.IterOptions{LowerBound: sealedPartPrefix, UpperBound: v2part.PrefixEnd(sealedPartPrefix)})
+	retired, err := loadMoveRetirements(r.Snapshot)
 	if err != nil {
 		return nil, err
 	}
-	defer it.Close()
 	var out []SnapshotPart
-	for it.First(); it.Valid(); it.Next() {
-		if err = ctx.Err(); err != nil {
-			return nil, err
+	err = VisitSealedParts(ctx, r.Snapshot, func(d *v2part.Descriptor, encoded []byte) error {
+		if retired.covers(d) {
+			return nil
 		}
-		d, e := v2part.ParseDescriptor(it.Value())
-		if e != nil {
-			return nil, e
+		if retired.intersects(d) {
+			return errors.New("retained part needs rewriting before it can be exported")
 		}
-		if !bytes.Equal(it.Key(), append(bytes.Clone(sealedPartPrefix), d.SHA256[:]...)) {
-			return nil, errors.New("sealed descriptor binding mismatch")
-		}
+		v2part.RegisterPolicies(d.Coverage.Policies)
 		id := hex.EncodeToString(d.SHA256[:])
 		path := filepath.Join(r.Directory, "parts", id+".sst")
-		names, e := ExportMoveDictionary(d, r.Dictionary)
+		names, e := ExportMoveDictionary(*d, r.Dictionary)
 		if e != nil {
-			return nil, e
+			return e
 		}
 		out = append(out, SnapshotPart{Path: path, ID: id, SHA256: id, Bytes: int64(d.Bytes), Dictionary: names})
 		// Bind each descriptor too, so an opaque receiver can recover the one reader.
-		sum := sha256.Sum256(it.Value())
+		sum := sha256.Sum256(encoded)
 		did := hex.EncodeToString(sum[:])
-		out = append(out, SnapshotPart{Path: path + ".descriptor", ID: did, SHA256: did, Bytes: int64(len(it.Value()))})
+		out = append(out, SnapshotPart{Path: path + ".descriptor", ID: did, SHA256: did, Bytes: int64(len(encoded))})
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return out, it.Error()
+	return out, nil
+}
+
+// VisitSealedParts walks the authoritative retained-part bindings in an owner's
+// snapshot or offline DB without registering its policies. The encoded descriptor
+// is borrowed until visit returns.
+func VisitSealedParts(ctx context.Context, reader pebble.Reader, visit func(*v2part.Descriptor, []byte) error) (err error) {
+	it, err := reader.NewIter(&pebble.IterOptions{LowerBound: sealedPartPrefix, UpperBound: v2part.PrefixEnd(sealedPartPrefix)})
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, it.Close()) }()
+	for valid := it.First(); valid; valid = it.Next() {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		d, err := inspectSealedBinding(string(it.Key()), it.Value())
+		if err != nil {
+			return err
+		}
+		if err = visit(d, it.Value()); err != nil {
+			return err
+		}
+	}
+	return it.Error()
 }
 
 // syncRetainedParts makes every link retained in dir/parts durable with one

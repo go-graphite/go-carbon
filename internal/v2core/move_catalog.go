@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
@@ -36,6 +38,7 @@ type partImport struct {
 	Pending    bool            `json:",omitempty"`
 	Owner      int             `json:",omitempty"`
 	Owners     int             `json:",omitempty"`
+	Mount      string          `json:",omitempty"`
 }
 
 type partOrigin struct {
@@ -230,38 +233,72 @@ func installCopiedPartVerified(ctx context.Context, db *pebble.DB, dir, path str
 	if err = ctx.Err(); err != nil {
 		return false, err
 	}
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return false, err
+	_, err = ingestCopiedPart(ctx, db, dir, path, key, value)
+	return err == nil, err
+}
+
+// ingestCopiedPart atomically adds the pinned immutable data and its binding.
+// The caller has verified the file and excluded conflicting scope identities.
+func ingestCopiedPart(ctx context.Context, db *pebble.DB, dir, path string, key, value []byte) (int64, error) {
+	return ingestCopiedParts(ctx, db, dir, []copiedPartIngest{{path: path, coreKV: coreKV{Key: key, Value: value}}}, nil)
+}
+
+type copiedPartIngest struct {
+	coreKV
+	path string
+}
+
+// Every input data SST must have a disjoint key range. A single catalog SST
+// records all their bindings in the same manifest edit as the data files.
+func ingestCopiedParts(ctx context.Context, db *pebble.DB, dir string, parts []copiedPartIngest, firstLinked func()) (int64, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return 0, err
 	}
 	stage, err := os.MkdirTemp(dir, ".move-install-")
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	defer os.RemoveAll(stage)
-	data := filepath.Join(stage, "data.sst")
-	if err = os.Link(path, data); err != nil {
-		return false, err
+	paths := make([]string, 0, len(parts)+1)
+	for i, p := range parts {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		data := filepath.Join(stage, strconv.Itoa(i)+".sst")
+		if err := os.Link(p.path, data); err != nil {
+			return 0, err
+		}
+		paths = append(paths, data)
+		if i == 0 && firstLinked != nil {
+			firstLinked()
+		}
 	}
+	slices.SortFunc(parts, func(a, b copiedPartIngest) int { return bytes.Compare(a.Key, b.Key) })
 	catalog := filepath.Join(stage, "catalog.sst")
 	f, err := vfs.Default.Create(catalog)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	w := sstable.NewWriter(objstorageprovider.NewFileWritable(f), sstable.WriterOptions{})
-	if err = w.Set(key, value); err != nil {
-		_ = w.Close()
-		return false, err
+	for _, p := range parts {
+		if err := w.Set(p.Key, p.Value); err != nil {
+			return 0, errors.Join(err, w.Close())
+		}
 	}
 	if err = w.Close(); err != nil {
-		return false, err
+		return 0, err
+	}
+	info, err := os.Stat(catalog)
+	if err != nil {
+		return 0, err
 	}
 	if err = ctx.Err(); err != nil {
-		return false, err
+		return 0, err
 	}
-	if err = db.Ingest([]string{data, catalog}); err != nil {
-		return false, fmt.Errorf("install copied part: %w", err)
+	if err = db.Ingest(append(paths, catalog)); err != nil {
+		return 0, fmt.Errorf("install copied part: %w", err)
 	}
-	return true, nil
+	return info.Size(), nil
 }
 
 // A valid transport checksum alone cannot certify archive/frontier semantics.

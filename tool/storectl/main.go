@@ -90,6 +90,7 @@ func upstreamCommands() map[string]func([]string) error {
 			return moveMain(args, os.Stdout)
 		},
 		"move-stage":        func(args []string) error { return moveStage(args, os.Stdout) },
+		"resize-plan":       func(args []string) error { return resizePlan(args, os.Stdout) },
 		"native":            nativeMain,
 		"verify-checkpoint": verifyPrometheusCheckpoint,
 		"clone":             cloneMain,

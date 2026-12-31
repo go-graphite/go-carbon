@@ -317,6 +317,10 @@ func (g *generation) loadPendingContext(ctx context.Context, pending []v2core.Ba
 			m = &metricState{name: name, reader: g.reader}
 			if base := g.lookup(name); base != nil {
 				m.policy, m.meta, m.sealed = base.policy, base.meta, base.sealed
+				if base.sealed.MountedDonorOnly(name) {
+					m.meta.ID = b.ID
+					m.meta.Frontier.Order = 0
+				}
 			} else {
 				m.policy, m.meta, m.identity = h.RollupPolicy(), v2core.RollupMetadata{ID: b.ID, Policy: h.Definition()}, h
 			}

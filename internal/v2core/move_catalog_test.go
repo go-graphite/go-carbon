@@ -230,13 +230,18 @@ func TestColdArchiveSamplesAlternateOrigins(t *testing.T) {
 	if err := db.Set(rollupDirectoryKey, []byte(dir), pebble.NoSync); err != nil {
 		t.Fatal(err)
 	}
-	donor := movePart(t, 1, 99, 100, moveSample(1000, 1), sealrollup.Sample{Time: 1002, Bits: 1 << 63})
+	donor := movePart(t, 1, 99, 100, moveSample(1000, 1), moveSample(1001, 99), sealrollup.Sample{Time: 1002, Bits: 1 << 63})
 	if _, err := InstallCopiedPart(t.Context(), db, dir, donor.path, donor.descriptor); err != nil {
+		t.Fatal(err)
+	}
+	const name = "move.metric"
+	prior := moveIndex(t, db, nil)
+	if err := prior.ScanArchiveSamples(t.Context(), name, 0, 0, 4, func(sealrollup.Sample) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	ingestLiveMovePart(t, db, movePart(t, 2, 7, 1, moveSample(1001, 2), moveSample(1003, 3)))
 	view := moveIndex(t, db, nil)
-	const name = "move.metric"
+	replayed := moveIndex(t, db, prior)
 	var cold, warm []sealrollup.Sample
 	for _, out := range []*[]sealrollup.Sample{&cold, &warm} {
 		err := view.ScanArchiveSamples(t.Context(), name, 0, 0, 4, func(sample sealrollup.Sample) error {
@@ -247,19 +252,39 @@ func TestColdArchiveSamplesAlternateOrigins(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var want []sealrollup.Sample
-	var classes []uint8
+	want := []sealrollup.Sample{
+		{Time: 1000, Bits: math.Float64bits(1), Sequence: 100},
+		{Time: 1001, Bits: math.Float64bits(2), Sequence: 1},
+		{Time: 1002, Bits: 1 << 63, Sequence: 100},
+		{Time: 1003, Bits: math.Float64bits(3), Sequence: 1},
+	}
+	var winners []sealrollup.Sample
+	var sources []archiveSource
 	err = view.scanArchiveParts(t.Context(), name, 0, 0, 4, func(row sealrollup.Record, origin partOrigin) error {
+		sources = append(sources, archiveSource{origin, row.Sample.Sequence})
 		row.Sample.Sequence = row.Order
-		want = append(want, row.Sample)
-		classes = append(classes, origin.Class)
+		winners = append(winners, row.Sample)
 		return nil
 	})
-	if err != nil || !slices.Equal(classes, []uint8{CopiedPart, LivePart, CopiedPart, LivePart}) {
-		t.Fatalf("fixture classes = %v, %v", classes, err)
+	copied := archiveSource{
+		origin:   partOrigin{Class: CopiedPart, Incarnation: donor.descriptor.Source.Incarnation, Stream: donor.descriptor.Source.Stream},
+		sequence: donor.descriptor.Source.Seq,
+	}
+	if err != nil || !slices.Equal(winners, want) ||
+		len(sources) != 4 || sources[0] != copied || sources[1].origin.Class != LivePart ||
+		sources[2] != copied || sources[3] != sources[1] {
+		t.Fatalf("winners = %+v, sources = %+v, error = %v; want %+v", winners, sources, err, want)
 	}
 	if !slices.Equal(cold, want) || !slices.Equal(warm, want) {
 		t.Fatalf("cold = %+v, warm = %+v, want %+v", cold, warm, want)
+	}
+	var replayedWinners []sealrollup.Sample
+	err = replayed.ScanArchiveSamples(t.Context(), name, 0, 0, 4, func(sample sealrollup.Sample) error {
+		replayedWinners = append(replayedWinners, sample)
+		return nil
+	})
+	if err != nil || !slices.Equal(replayedWinners, want) {
+		t.Fatalf("replayed with copied history = %+v, %v; want %+v", replayedWinners, err, want)
 	}
 }
 

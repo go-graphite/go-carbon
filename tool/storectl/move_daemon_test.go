@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,8 +51,10 @@ func TestMoveDaemonProcess(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "target")); err == nil {
 		count = 4
 	}
+	cutAfter, _ := strconv.ParseInt(os.Getenv("MOVE_PROGRESS_CUT_AFTER"), 10, 64)
+	var cuts atomic.Int64
 	s, err := v2daemon.Open(root, v2daemon.Config{Layer: 3, Producers: count, Shards: count, GroupInterval: time.Second, Hooks: v2core.Hooks{Stage: func(stage string) {
-		if cut := os.Getenv("MOVE_PROGRESS_CUT"); cut != "" && stage == cut {
+		if cut := os.Getenv("MOVE_PROGRESS_CUT"); cut != "" && stage == cut && cuts.Add(1) > cutAfter {
 			marker := filepath.Join(root, "cut-fired")
 			if _, err := os.Stat(marker); os.IsNotExist(err) {
 				_ = os.WriteFile(marker, []byte(stage), 0600)
@@ -168,7 +171,9 @@ func TestMoveDaemonProcess(t *testing.T) {
 		}
 		respond(w, result, err)
 	})
-	mux.Handle("/admin/v2/move/", v2daemon.NewMoveAdmin(root, s, receiver.OnOwner))
+	admin := v2daemon.NewMoveAdmin(root, s, receiver.OnOwner)
+	defer admin.Close()
+	mux.Handle("/admin/v2/move/", admin)
 	mux.HandleFunc("/read", func(w http.ResponseWriter, r *http.Request) {
 		out := map[string]map[string]uint64{}
 

@@ -123,6 +123,14 @@ func validateSpec(s Spec) error {
 }
 
 func (d Descriptor) Validate() error {
+	if err := d.validate(); err != nil {
+		return err
+	}
+	RegisterPolicies(d.Coverage.Policies)
+	return nil
+}
+
+func (d Descriptor) validate() error {
 	wantVersion, wantKey := uint32(SchemaVersion), uint32(KeyVersion)
 	if d.Encoding == DenseEncoding {
 		wantVersion = GroupFileVersion
@@ -185,7 +193,6 @@ func (s Spec) Descriptor() Descriptor {
 }
 
 func canonicalPolicies(in []ArchivePolicy) ([]ArchivePolicy, error) {
-	RegisterPolicies(in)
 	out := slices.Clone(in)
 	slices.SortFunc(out, func(a, b ArchivePolicy) int {
 		if a.Archive < b.Archive {
@@ -209,7 +216,15 @@ func canonicalPolicies(in []ArchivePolicy) ([]ArchivePolicy, error) {
 // are JSON integer arrays and byte slices are base64, as in encoding/json.
 // No maps, floating point, whitespace or unknown fields enter the digest.
 func (d Descriptor) MarshalBinary() ([]byte, error) {
-	if err := d.Validate(); err != nil {
+	b, err := d.marshalBinary()
+	if err == nil {
+		RegisterPolicies(d.Coverage.Policies)
+	}
+	return b, err
+}
+
+func (d Descriptor) marshalBinary() ([]byte, error) {
+	if err := d.validate(); err != nil {
 		return nil, err
 	}
 	policies, err := canonicalPolicies(d.Coverage.Policies)
@@ -236,6 +251,16 @@ const MaxDescriptorBytes = 16 << 20
 // ParseDescriptor accepts only the canonical representation, rejecting unknown
 // versions, extra/trailing fields, duplicate fields and noncanonical encodings.
 func ParseDescriptor(b []byte) (Descriptor, error) {
+	d, err := InspectDescriptor(b)
+	if err == nil {
+		RegisterPolicies(d.Coverage.Policies)
+	}
+	return d, err
+}
+
+// InspectDescriptor validates a descriptor without adding its policies to the
+// process-wide registry. Use it for offline metadata inspection.
+func InspectDescriptor(b []byte) (Descriptor, error) {
 	var d Descriptor
 	if len(b) > MaxDescriptorBytes {
 		return d, errors.New("descriptor too large")
@@ -243,7 +268,7 @@ func ParseDescriptor(b []byte) (Descriptor, error) {
 	if err := json.Unmarshal(b, &d); err != nil {
 		return d, err
 	}
-	canonical, err := d.MarshalBinary()
+	canonical, err := d.marshalBinary()
 	if err != nil {
 		return Descriptor{}, err
 	}

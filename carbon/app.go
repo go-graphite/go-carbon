@@ -1480,7 +1480,11 @@ func (app *App) configureCarbonserver(core *cache.Cache) (newMetricsQueue *helpe
 	carbonserver.SetMetricStoreFileIndex(conf.Whisper.StoreMirrorFiles || conf.Whisper.StoreIncrementalMigration && !app.legacyWhisperDisabled.Load())
 	carbonserver.SetLegacyWhisperDisabled(app.legacyWhisperDisabled.Load())
 	if conf.Whisper.StoreIncrementalMigration {
-		carbonserver.SetIncrementalIndexScratch(filepath.Join(sharedStorePath(conf), ".incremental-index"))
+		scratchRoot := sharedStorePath(conf)
+		if app.v2 != nil && app.MetricStore != nil && app.MetricStore.ReadOnly() {
+			scratchRoot = conf.V2.Path
+		}
+		carbonserver.SetIncrementalIndexScratch(filepath.Join(scratchRoot, ".incremental-index"))
 	}
 	carbonserver.SetMaxGlobs(conf.Carbonserver.MaxGlobs)
 	carbonserver.SetEmptyResultOk(conf.Carbonserver.EmptyResultOk)

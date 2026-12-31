@@ -28,6 +28,7 @@ type RollupSnapshot struct {
 	sourceIdentities map[partOrigin]*PolicyCatalog
 	partOverrides    map[*snapshotMetric][]*readPartMetric
 	copiedLSMOnly    bool // the pinned manifest has no external parts
+	hasMounted       bool // the pinned manifest includes mounted coverage
 
 	snapshot       *pebble.Snapshot
 	directory      string
@@ -39,6 +40,7 @@ type RollupSnapshot struct {
 	bindingSet     *RollupInventory
 	inventory      map[string][]string // descriptor binding -> immutable routed part scopes
 	hasCopied      bool
+	hasRetirements bool
 }
 
 // Shared only by readers. Entries own scalar records and scope strings, never
@@ -118,6 +120,7 @@ type snapshotMove struct {
 	origin    partOrigin
 	origins   map[partOrigin]sourceMetadata
 	copied    bool
+	mounted   bool
 	authority *moveAuthority
 }
 
@@ -152,8 +155,21 @@ func NewRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, prior *Ro
 	if len(cacheLimit) > 0 {
 		limit = max(0, min(limit, cacheLimit[0]))
 	}
+	retired, err := snapshotMoveRetirements(snapshot, bindings)
+	if err != nil {
+		return nil, err
+	}
+	hasRetirements := len(retired) != 0
+	if prior != nil && (hasRetirements || prior.hasRetirements) {
+		// Owner publications share the retirement slice until its coverage changes.
+		// A standalone snapshot with retirements rebuilds its directory.
+		if !hasRetirements || prior.bindingSet == nil || len(prior.bindingSet.retired) != len(retired) ||
+			&prior.bindingSet.retired[0] != &retired[0] {
+			prior = nil
+		}
+	}
 	directory, _ := ctx.Value(archiveDirectoryContext{}).(string)
-	out := &RollupSnapshot{opened: opened, identities: identities, snapshot: snapshot, directory: directory, bindingSet: bindings, parts: map[string]*readPart{}, metrics: map[string]*snapshotMetric{}}
+	out := &RollupSnapshot{hasRetirements: hasRetirements, opened: opened, identities: identities, snapshot: snapshot, directory: directory, bindingSet: bindings, parts: map[string]*readPart{}, metrics: map[string]*snapshotMetric{}}
 	if prior != nil && prior.cache != nil && prior.cache.limit == limit {
 		out.cache = prior.cache
 	} else {
@@ -163,7 +179,7 @@ func NewRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, prior *Ro
 	// The descriptor namespace is published atomically with the data. Walking
 	// these small adjacent keys avoids seeking every old scope through the SSTs.
 	selected := map[string]v2part.Descriptor{}
-	inventory, scopes, err := rollupInventory(ctx, snapshot, prior, bindings, selected)
+	inventory, scopes, err := rollupInventory(ctx, snapshot, prior, bindings, retired, selected)
 	if err != nil {
 		return nil, err
 	}
@@ -374,6 +390,16 @@ func (s *RollupSnapshot) LookupMetadata(name string) (RollupPolicy, RollupMetada
 	return policy, meta, true
 }
 
+// MountedDonorOnly reports whether metadata still belongs to the mounted
+// stream. The receiver's first pending write starts its own ID and frontier.
+func (s *RollupSnapshot) MountedDonorOnly(name string) bool {
+	if s == nil || !s.hasMounted {
+		return false
+	}
+	m := s.moves[s.metrics[name]]
+	return m != nil && m.mounted && m.origin.Class == CopiedPart
+}
+
 // MatchesName checks a pending identity against the request's exact name.
 // Sealed metadata already holds the canonical handle; pending-only identities
 // compare through the dictionary's forward index without reconstructing names.
@@ -534,10 +560,12 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 		}
 	}
 	if cached != nil && len(cached.parts) == len(parts) {
-		for i := range cached.records {
-			item := &cached.records[i]
-			source := &cached.sources[item.source]
-			meta := &m.latest.meta
+		records, sources := cached.records, cached.sources
+		latest := &m.latest.meta
+		for i := range records {
+			item := &records[i]
+			source := &sources[item.source]
+			meta := latest
 			if cachedMetadata != nil {
 				meta = &cachedMetadata[item.source]
 			}
@@ -557,42 +585,25 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 		return ctx.Err()
 	}
 	// The cached winners and each added part contribute ordered slot runs.
-	var found []slotCandidate
-	var mergeScratch []slotCandidate
+	// All rows from one part share its origin and sequence. Keep both out of
+	// the growing candidate slice so large adjacent ranges fit in the cache.
+	collector := archiveCandidates{sources: []archiveSource{{origin: s.metricOrigin(m)}}}
 	if s.cache.limit == 0 {
 		// Copied recovery uses a private, one-owner context. Reuse its
 		// sort buffer across archives and release it with that context.
 		if scratch, ok := ctx.Value(rollupRecoveryScratchKey{}).(*[]slotCandidate); ok {
-			found, *scratch = *scratch, nil
+			collector.rows, *scratch = (*scratch)[:0], nil
 			defer func() {
-				if cap(found) > cap(*scratch) {
-					*scratch = found[:0]
+				if cap(collector.rows) > cap(*scratch) {
+					*scratch = collector.rows[:0]
 				}
 			}()
 		}
 	}
-	// All rows from one part share its origin and sequence. Keep both out of
-	// the growing candidate slice so large adjacent ranges fit in the cache.
-	sources := []archiveSource{{origin: s.metricOrigin(m)}}
-	sourceIndex := 0
-	collect := func(record sealrollup.Record, origin partOrigin) {
-		source := archiveSource{origin, record.Sample.Sequence}
-		if sources[sourceIndex] != source {
-			sourceIndex = slices.Index(sources, source)
-			if sourceIndex < 0 {
-				sourceIndex = len(sources)
-				sources = append(sources, source)
-			}
-		}
-		if len(found) == cap(found) {
-			// The backing array discarded by append can buffer a merge run.
-			mergeScratch = found
-		}
-		found = append(found, makeSlotCandidate(record, sourceIndex))
-	}
 	var localEnds [32]int
 	runEnds := localEnds[:0]
 	finishRun := func() {
+		found := collector.rows
 		end := len(found)
 		if len(runEnds) != 0 {
 			prev := runEnds[len(runEnds)-1]
@@ -616,7 +627,10 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 				meta = &cachedMetadata[item.source]
 			}
 			if meta.recordVisible(source.sequence, item.order) {
-				collect(item.record(archive, source.sequence), source.origin)
+				dst, index := collector.reserve(source, 1)
+				item.source = index
+				dst[0] = item
+				collector.rows = collector.rows[:len(collector.rows)+1]
 			}
 		}
 	}
@@ -624,15 +638,13 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 	if cached != nil {
 		skip = func(part *readPartMetric) bool { _, ok := cached.parts[part.part.id]; return ok }
 	}
-	if err := s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, false, skip, finishRun, wrap, func(record sealrollup.Record, origin partOrigin) error {
-		collect(record, origin)
-		return nil
-	}); err != nil {
+	if err := s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, false, skip, finishRun, wrap, &collector, nil); err != nil {
 		return err
 	}
 	finishRun()
+	found, sources := collector.rows, collector.sources
 	if len(runEnds) > 1 {
-		mergeArchiveRuns(found, runEnds, mergeScratch)
+		mergeArchiveRuns(found, runEnds, collector.mergeScratch)
 	}
 	winners, err := reduceArchiveWinners(found, sources, archive)
 	if err != nil {
@@ -735,11 +747,31 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 // order: each slot's per-slot winner per part, or with versions every stored
 // version (kinds and Upto included).
 func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, visit func(sealrollup.Record, partOrigin) error) error {
-	return s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, versions, skip, nil, nil, visit)
+	return s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, versions, skip, nil, nil, nil, visit)
 }
 
-func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, beginRun func(), wrap *archiveWrapRead, visit func(sealrollup.Record, partOrigin) error) error {
-	archiveCount := m.latest.schema().Archives[archive].Count
+// copiedCoverageMisses projects the part's inclusive event-time coverage onto
+// the archive ring. A span of at least one rotation can contain every slot.
+// Coverage without data expiry bounds may come from an older producer.
+func copiedCoverageMisses(c *v2part.Coverage, a sealrollup.Archive, first, last int64) bool {
+	if first == 0 && last == a.Count || c.MinExpiry == 0 || c.MinTime <= 0 ||
+		c.MaxTime < c.MinTime || c.MaxTime > 1<<32-1 {
+		return false
+	}
+	start, end := c.MinTime/a.Step, c.MaxTime/a.Step
+	if end-start >= a.Count-1 {
+		return false
+	}
+	lo, hi := start%a.Count, end%a.Count
+	if lo <= hi {
+		return hi < first || lo >= last
+	}
+	return hi < first && lo >= last
+}
+
+func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, beginRun func(), wrap *archiveWrapRead, collect *archiveCandidates, visit func(sealrollup.Record, partOrigin) error) error {
+	retention := m.latest.schema().Archives[archive]
+	archiveCount := retention.Count
 	move := s.moves[m]
 	if s.directory != "" {
 		ctx = WithRollupDirectory(ctx, s.directory)
@@ -798,6 +830,12 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 		origin := part.part.origin
 		var seq uint64
 		if b := part.part.imported; b != nil {
+			// The pinned copy's descriptor covers its stored slot winners.
+			// Superseded epochs and write-down markers need the version scan.
+			if !versions && s.copiedLSMOnly && b.Mount == "" &&
+				copiedCoverageMisses(&b.Descriptor.Coverage, retention, first, last) {
+				return nil
+			}
 			seq = b.Descriptor.Source.Seq
 		} else if d := part.part.descriptor; d != nil {
 			seq = d.Source.Seq
@@ -852,14 +890,39 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 		if !meta.recordVisible(seq, part.meta.Frontier.Order) {
 			return nil
 		}
-		emit := func(record sealrollup.Record) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if record.Slot >= archiveCount || record.Order > part.meta.Frontier.Order {
-				return errors.New("invalid rollup slot/frontier")
-			}
-			if record.Slot >= first && record.Slot < last && meta.recordVisible(seq, record.Order) {
+		source := archiveSource{origin, seq}
+		emit := func(rows []sealrollup.Record) error {
+			var dst []slotCandidate
+			var sourceIndex, written int
+			for i := range rows {
+				decoded := &rows[i]
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if decoded.Slot >= archiveCount || decoded.Order > part.meta.Frontier.Order {
+					return errors.New("invalid rollup slot/frontier")
+				}
+				if decoded.Slot < first || decoded.Slot >= last || !meta.recordVisible(seq, decoded.Order) {
+					continue
+				}
+				if collect != nil {
+					if written == 0 {
+						dst, sourceIndex = collect.reserve(source, len(rows)-i)
+					}
+					slot := uint32(decoded.Slot)
+					if decoded.Correction {
+						slot |= slotCorrection
+					}
+					candidate := &dst[written]
+					candidate.bits = decoded.Sample.Bits
+					candidate.order = decoded.Order
+					candidate.source = sourceIndex
+					candidate.time = uint32(decoded.Sample.Time)
+					candidate.slotFlags = slot
+					written++
+					continue
+				}
+				record := *decoded
 				if versions && s.hasCopied {
 					if err := moveVersionRecord(&record, part.part.imported); err != nil {
 						return err
@@ -872,6 +935,9 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 					return err
 				}
 			}
+			if written != 0 {
+				collect.rows = collect.rows[:len(collect.rows)+written]
+			}
 			return nil
 		}
 		if part.part.young != nil {
@@ -882,12 +948,7 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 			if !versions {
 				rows = v2part.SlotWinners(rows[:0], rows)
 			}
-			for _, row := range rows {
-				if err := emit(row); err != nil {
-					return err
-				}
-			}
-			return nil
+			return emit(rows)
 		}
 		key, ok, err := ids.key(part.part.key, v2part.ID(name))
 		if err != nil || !ok {
@@ -958,17 +1019,15 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 						return errors.New("order summary outside source frontier")
 					}
 				}
-				for _, record := range records {
-					if err = emit(record); err != nil {
-						return err
-					}
+				if err = emit(records); err != nil {
+					return err
 				}
 			} else {
 				record, err := sealrollup.DecodeRecord(archive, key.BlockStart, value)
 				if err != nil {
 					return err
 				}
-				if err = emit(record); err != nil {
+				if err = emit([]sealrollup.Record{record}); err != nil {
 					return err
 				}
 			}
@@ -1148,7 +1207,12 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 		out.cache = &RollupReadCache{entries: map[archiveRange][]*archiveResult{}, limit: limit}
 	}
 	selected := map[string]v2part.Descriptor{}
-	inventory, _, err := rollupInventory(ctx, snapshot, nil, nil, selected)
+	retired, err := loadMoveRetirements(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	out.hasRetirements = len(retired) != 0
+	inventory, _, err := rollupInventory(ctx, snapshot, nil, nil, retired, selected)
 	if err != nil {
 		return nil, err
 	}
@@ -1175,6 +1239,10 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 				return nil, err
 			}
 			scope = append(scope, key.Part[:]...)
+			if retired.contains(key.Group, key.VShard) {
+				valid = it.SeekGE(v2part.PrefixEnd(scope))
+				continue
+			}
 			scopeID := string(scope)
 			var part *readPart
 			if prior != nil {
@@ -1287,6 +1355,8 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 			out.parts[scopeID] = part
 			out.routes[partRoute{part.key.Group, part.key.VShard}] = append(out.routes[partRoute{part.key.Group, part.key.VShard}], part)
 			out.directoryBytes += int64(unsafe.Sizeof(readPart{}) + uintptr(len(scopeID)) + 64)
+			mounted := part.imported != nil && part.imported.Mount != ""
+			out.hasMounted = out.hasMounted || mounted
 			for name, p := range part.metrics {
 				m := out.metrics[name]
 				if m == nil {
@@ -1299,6 +1369,9 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 					return nil, errors.New("inconsistent rollup identity/policy")
 				}
 				out.moves[m].copied = out.moves[m].copied || p.part.origin.Class == CopiedPart
+				if mounted {
+					out.moves[m].mounted = true
+				}
 				old, seen := out.moves[m].origins[p.part.origin]
 				if seen && old.ID != p.id {
 					return nil, errors.New("source changed numeric metric identity")
@@ -1355,14 +1428,6 @@ type slotCandidate struct {
 	time, slotFlags uint32
 }
 
-func makeSlotCandidate(r sealrollup.Record, source int) slotCandidate {
-	slot := uint32(r.Slot)
-	if r.Correction {
-		slot |= slotCorrection
-	}
-	return slotCandidate{bits: r.Sample.Bits, order: r.Order, time: uint32(r.Sample.Time), slotFlags: slot, source: source}
-}
-
 func (c slotCandidate) slot() int64 {
 	return int64(c.slotFlags &^ slotCorrection)
 }
@@ -1370,6 +1435,29 @@ func (c slotCandidate) slot() int64 {
 func (c slotCandidate) record(archive int, sequence uint64) sealrollup.Record {
 	return sealrollup.Record{Delta: sealrollup.Delta{Archive: archive, Slot: c.slot(), Order: c.order,
 		Sample: sealrollup.Sample{Time: int64(c.time), Bits: c.bits, Sequence: sequence}}, Correction: c.slotFlags&slotCorrection != 0}
+}
+
+type archiveCandidates struct {
+	rows, mergeScratch []slotCandidate
+	sources            []archiveSource
+	sourceIndex        int
+}
+
+// reserve exposes a writable span without adding it to the candidate list.
+func (c *archiveCandidates) reserve(source archiveSource, n int) ([]slotCandidate, int) {
+	if c.sources[c.sourceIndex] != source {
+		c.sourceIndex = slices.Index(c.sources, source)
+		if c.sourceIndex < 0 {
+			c.sourceIndex = len(c.sources)
+			c.sources = append(c.sources, source)
+		}
+	}
+	if n > cap(c.rows)-len(c.rows) {
+		// The old backing array can buffer a merge run.
+		c.mergeScratch = c.rows
+		c.rows = slices.Grow(c.rows, n)
+	}
+	return c.rows[len(c.rows) : len(c.rows)+n], c.sourceIndex
 }
 
 // Merge adjacent runs in balanced passes. Buffer only the smaller side so the
@@ -1397,6 +1485,9 @@ func mergeArchiveRuns(rows []slotCandidate, ends []int, scratch []slotCandidate)
 }
 
 func mergeArchiveRunPair(left, right, rows, scratch []slotCandidate) {
+	if len(left) == 0 || len(right) == 0 {
+		return
+	}
 	disjoint := right[len(right)-1].slot() < left[0].slot()
 	if len(left) <= len(right) {
 		copy(scratch, left)
@@ -1405,16 +1496,29 @@ func mergeArchiveRunPair(left, right, rows, scratch []slotCandidate) {
 			copy(rows[len(right):], scratch)
 			return
 		}
+		// Probe the fourth row before searching for a winning prefix.
+		takePrefix := func(dst, run []slotCandidate, limit int64) int {
+			if len(run) < 4 || run[3].slot() > limit {
+				dst[0] = run[0]
+				return 1
+			}
+			n := 4 + sort.Search(len(run)-4, func(i int) bool {
+				return run[i+4].slot() > limit
+			})
+			return copy(dst, run[:n])
+		}
 		i, j, dst := 0, 0, 0
 		for i < len(scratch) && j < len(right) {
-			if scratch[i].slot() <= right[j].slot() {
-				rows[dst] = scratch[i]
-				i++
+			leftSlot, rightSlot := scratch[i].slot(), right[j].slot()
+			var n int
+			if leftSlot <= rightSlot {
+				n = takePrefix(rows[dst:], scratch[i:], rightSlot)
+				i += n
 			} else {
-				rows[dst] = right[j]
-				j++
+				n = takePrefix(rows[dst:], right[j:], leftSlot-1)
+				j += n
 			}
-			dst++
+			dst += n
 		}
 		copy(rows[dst:], scratch[i:])
 		return
@@ -1425,18 +1529,34 @@ func mergeArchiveRunPair(left, right, rows, scratch []slotCandidate) {
 		copy(rows, scratch)
 		return
 	}
-	i, j, dst := len(left)-1, len(scratch)-1, len(rows)-1
-	for i >= 0 && j >= 0 {
-		if left[i].slot() > scratch[j].slot() {
-			rows[dst] = left[i]
-			i--
-		} else {
-			rows[dst] = scratch[j]
-			j--
+	// Write from the end when the right run is buffered. On equal slots take
+	// right first so rows from the left still precede rows from the right.
+	takeSuffix := func(dst, run []slotCandidate, limit int64) int {
+		last := len(run) - 1
+		if len(run) < 4 || run[last-3].slot() <= limit {
+			dst[len(dst)-1] = run[last]
+			return 1
 		}
-		dst--
+		start := sort.Search(len(run)-4, func(i int) bool {
+			return run[i].slot() > limit
+		})
+		n := len(run) - start
+		return copy(dst[len(dst)-n:], run[start:])
 	}
-	copy(rows[:dst+1], scratch[:j+1])
+	i, j, dst := len(left), len(scratch), len(rows)
+	for i > 0 && j > 0 {
+		leftSlot, rightSlot := left[i-1].slot(), scratch[j-1].slot()
+		var n int
+		if leftSlot > rightSlot {
+			n = takeSuffix(rows[:dst], left[:i], rightSlot)
+			i -= n
+		} else {
+			n = takeSuffix(rows[:dst], scratch[:j], leftSlot-1)
+			j -= n
+		}
+		dst -= n
+	}
+	copy(rows[:dst], scratch[:j])
 }
 
 // Keep unique ranges in place until the first tie, then compact the remaining

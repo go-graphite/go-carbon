@@ -132,6 +132,69 @@ func TestSealOrderSummaryCertificate(t *testing.T) {
 	}
 }
 
+func TestPlannerCarriesOrderEncodingPerPartition(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		retention   string
+		version     uint8
+		reset       uint64
+		wantSummary int
+	}{
+		{name: "single", retention: "1s:90d", version: 3, wantSummary: 1},
+		{name: "legacy-reset", retention: "1s:90d", version: 3, reset: 1},
+		{name: "numbered-reset", retention: "1s:90d", version: 4, reset: 1, wantSummary: 1},
+		{name: "multi", retention: "1s:90d,1m:180d", version: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newCoreRollups()
+			_, raw := rollupTestPolicy(t, "seal.summary.partition", tc.retention, sealrollup.Last, 0)
+			m, err := r.metric(1, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rollupTestInstall(r, 1, m, metricMetadata{Version: tc.version, ResetOrder: tc.reset})
+			const month = 1706745600 // 2024-02-01 UTC
+			plan, err := r.planParts(SealInput{Batches: []Batch{
+				{ID: 1, Registered: m, Order: 2, Clock: month, Points: []Row{{ID: 1, Time: month - 1, Seq: 2}}},
+				{ID: 1, Registered: m, Order: 3, Clock: month + 2, Points: []Row{{ID: 1, Time: month - 1, Seq: 3}, {ID: 1, Time: month, Seq: 4}, {ID: 1, Time: month + 1, Seq: 5}}},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer plan.Abort()
+			if len(plan.Parts) != 2 {
+				t.Fatalf("parts=%d, want two months", len(plan.Parts))
+			}
+			summaries := 0
+			for i, part := range plan.Parts {
+				part.Spec.Source.Stream = "seal"
+				part.Spec.Source.Incarnation = v2part.PartID{1}
+				part.Spec.Source.Seq = 2
+				path := filepath.Join(t.TempDir(), fmt.Sprintf("%d.sst", i))
+				d, err := writePlannedRollupTuples(path, part)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = v2part.Read(context.Background(), path, &d, func(_ v2part.Key, data []byte) error {
+					if v2part.HasOrderSummary(data) {
+						if part.Spec.Scope.Partition != month {
+							t.Error("summary orders in partition with competing versions")
+						}
+						summaries++
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if summaries != tc.wantSummary {
+				t.Fatalf("summary runs=%d, want %d", summaries, tc.wantSummary)
+			}
+		})
+	}
+}
+
 func TestSealOrderSummaryFirstSealRestart(t *testing.T) {
 	t.Setenv("CORE_MERGE_WORKERS", "0")
 	root := t.TempDir()

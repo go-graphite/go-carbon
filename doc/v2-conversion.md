@@ -35,7 +35,9 @@ release pair, actual storage policies, and routing configuration before use.
   for them. Full historical parity alone therefore cannot clear the write
   gate. **UNTESTED** at full-store scale. If overlap needs seeding, qualify
   installation via `baseline-path` with the installer bounds and verified
-  source identity, or stop before switching. [Admission guard](../carbonserver/v2_union.go) · [Baseline installer](../internal/v2daemon/baseline.go) · [Native checkpoint converter](../internal/v2convert/README.md)
+  source identity, or stop before switching. Set `baseline-path` to the
+  committed transaction directory containing `receipt.json`. The converter's
+  `-output` specifies its parent directory. [Admission guard](../carbonserver/v2_union.go) · [Baseline installer](../internal/v2daemon/baseline.go) · [Native checkpoint converter](../internal/v2convert/README.md)
 
 ### Disk and memory budget
 
@@ -98,6 +100,9 @@ file-list-cache-version = 2
 [tcp]
 enabled = true
 
+[prometheus]
+enabled = true
+
 [input-log]
 enabled = false
 
@@ -121,23 +126,31 @@ and active-mode verification. [Startup checks](../carbon/v2.go) · [CLI](../go-c
 
 ## Sequence and abort gates
 
-1. **Capture a coherent starting point while classic serves — UNTESTED.** Use
-   a storage-qualified snapshot or previously certified closed checkpoint,
+1. **Capture a coherent starting point while classic serves.** Use a
+   storage-qualified snapshot or previously certified closed checkpoint,
    including required WAL and sidecars. Record the last included durable input
-   position and capture time. Preserve or arrange capture of the ordered
-   input beyond that position before starting. Abort if coverage or classic
-   availability cannot be proved. The kit expects a stopped input copy and
-   refuses a held store lock. Copying a directory that Pebble is updating cannot
-   substitute for a coherent snapshot.
+   position and capture time. Preserve or arrange capture of the ordered input
+   beyond that position before starting. Abort if coverage or classic
+   availability cannot be proved. The small live rehearsal used classic's
+   store-copy endpoint to pin its input log and take a Pebble checkpoint.
+   Delivery paused at a whole batch while classic kept serving reads and
+   the independent queue retained input. The large-store kit starts from
+   a closed copy and refuses a held store lock. Copying a directory that Pebble
+   is updating cannot substitute for a coherent snapshot.
 2. **Stage and qualify the isolated union.** Inventory the closed snapshot
    and hash its file list, `CURRENT`, `MANIFEST` and `OPTIONS`. Make a private
-   reflink work copy on a verified reflink filesystem. Start v2 with loopback
-   listeners on free ports, with upstream intake disconnected. Point its
+   reflink work copy on a verified reflink filesystem. If the checkpoint
+   export omits the Pebble runtime `LOCK` file, create an empty regular
+   `LOCK` in the private work copy before starting its read-only holder.
+   Start v2 with loopback listeners and upstream intake disconnected. Point its
    historical reader at the copy and let it publish discovery. Verify the
    active mode, known-name find, info and nonempty render. Compare the copy's
    before/after list and manifest hashes. Keep the original snapshot separate.
    Abort on format, binding or path errors, changes to the historical copy,
    resource breaches or failure to become ready within the qualified budget.
+   The read-only incremental reader uses `v2.path/.incremental-index` for
+   scratch. The eight-name live rehearsal verified the staged history
+   inventory after the first index build.
 3. **Verify history against classic.** Use an independent classic instance on
    a matched copy. Compare sorted complete leaf-name sets and check both
    one-sided counts. On a shared fixed capture clock, compare a digest for
@@ -149,7 +162,7 @@ and active-mode verification. [Startup checks](../carbon/v2.go) · [CLI](../go-c
    coverage and any retention clipping on each arm. Investigate clipped ranges
    before using parity as a gate. Count actual new-write tests separately.
    Abort on missing coverage, stale caches or any unexplained difference.
-4. **Catch up to the final classic frontier — UNTESTED.** Track source progress
+4. **Catch up to the final classic frontier — UNTESTED at full-store scale.** Track source progress
    by durable input position, including late arrivals and corrections. Fence
    new delivery and direct it into a verified queue, then drain the classic
    persister and account for every point admitted before the fence. Record the
@@ -158,10 +171,10 @@ and active-mode verification. [Startup checks](../carbon/v2.go) · [CLI](../go-c
    Revalidate the final inventory, changed names and archive windows. If the
    delta or retention changes cannot be enumerated reliably, repeat the full
    compare. Preserve queued input strictly after the frontier for the new
-   writer. The rehearsal kit does not advance a stale snapshot or replay the
-   delta. Abort and resume classic routing if the queue, drain time, or parity
+   writer. The live rehearsal kit takes a fresh checkpoint at the final fence.
+   Abort and resume classic routing if the queue, drain time, or parity
    exceeds the approved bounds.
-5. **Switch live admission and reads — UNTESTED.** Keep client reads and new
+5. **Switch live admission and reads — UNTESTED at full-store scale.** Keep client reads and new
    delivery off the candidate until the classic process has stopped, released
    its locks and closed all writers to the historical store. Confirm candidate
    history points at the verified final frontier and its v2 root has served no
@@ -175,7 +188,7 @@ and active-mode verification. [Startup checks](../carbon/v2.go) · [CLI](../go-c
    queue lag, disk and RSS against the approved bounds before sending client
    reads. A correct TCP connection or HTTP success alone does not clear the
    gates. On failure, fence admission and follow rollback below.
-6. **Restart and hold — UNTESTED for the live conversion.** Gracefully stop
+6. **Restart and hold — UNTESTED at full-store scale.** Gracefully stop
    and wait for exit and listener release. Restart with the same roots, geometry
    and policies. Time start-to-discovery, first nonempty render, first exact
    historical and new-point renders, then fresh intake and commit. Check the
@@ -227,7 +240,7 @@ for successful discovery, nonempty historical renders and fresh commits before
 restoring normal routing. The rehearsal passed this reopen and checked frozen
 history. Live route restoration is **UNTESTED**.
 
-After v2 has accepted writes, **UNTESTED**, fence input and record the time and
+After v2 has accepted writes, fence input and record the time and
 last durable frontier of each writer, the v2 pending tail and the queued range.
 Drain and stop v2. Retain its root and L0 files. Reopen classic at its recorded
 path. Replay only the proven missing interval from the independent retained
@@ -256,6 +269,15 @@ compatible classic configuration and a fresh, tracked root. Starting
 `v2-only` finalizes the fallback receipt. [Reopen and comparison receipts](#rehearsal-sources)
 
 ## Rehearsal measurements
+
+The [live fixture](../test/live-cutover/README.md) ran eight names at eight
+points per second for ten minutes before the final classic input fence. V2
+rendered all 4,816 points at that fence and retained all 4,864 distinct points
+at the restart fence. Classic logged all 81 lines replayed after rollback and
+rendered all 4,896 distinct points through the rollback fence. The queue
+included one exact duplicate. The measured switch, restart and rollback
+service gaps were 2.379 s, 1.367 s and 2.342 s, respectively. Replaying and
+draining the rollback interval took 0.211 s.
 
 The full run used an already closed exact incremental store. Its native leaf
 catalogs and fixed-clock digests covered the whole retained history. These are

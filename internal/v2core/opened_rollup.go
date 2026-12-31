@@ -158,8 +158,17 @@ func (s *OpenedRollupParts) add(p *openedRollupPart) error {
 		return errors.New("duplicate sealed part identity")
 	}
 	s.byIdentity[id] = p
+	retired := s.inventory.retired
+	if len(retired) == 0 {
+		for _, shard := range p.descriptor.VShards {
+			s.routes[shard] = append(s.routes[shard], p)
+		}
+		return nil
+	}
 	for _, shard := range p.descriptor.VShards {
-		s.routes[shard] = append(s.routes[shard], p)
+		if !retired.contains(scope.Group, shard) {
+			s.routes[shard] = append(s.routes[shard], p)
+		}
 	}
 	return nil
 }

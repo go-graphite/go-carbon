@@ -562,18 +562,36 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 	} else {
 		rs = make([]sealrollup.Record, int(count))
 	}
-	var slot int64
-	for i := range rs {
-		v, ok := take()
-		if !ok || v > math.MaxInt64 || slot > math.MaxInt64-int64(v) || (i > 0 && v == 0 && !kinds) {
-			return nil, errInvalidDenseRun
-		}
-		slot += int64(v)
-		rs[i].Archive = int(archive)
-		rs[i].Slot = slot
-	}
-	if rs[0].Slot != firstSlot {
+	first, ok := take()
+	if !ok || first != uint64(firstSlot) {
 		return nil, errInvalidDenseRun
+	}
+	slot := firstSlot
+	rs[0].Archive = int(archive)
+	rs[0].Slot = slot
+	tail := rs[1:]
+	// Each one-byte delta adds at most 127. Bound the total before accumulating.
+	if len(tail) != 0 && len(p) >= len(tail) && slot <= math.MaxInt64-127*int64(len(tail)) && shortSlotDeltas(p[:len(tail)]) {
+		deltas := p[:len(tail)]
+		for i, v := range deltas {
+			if v == 0 && !kinds {
+				return nil, errInvalidDenseRun
+			}
+			slot += int64(v)
+			tail[i].Archive = int(archive)
+			tail[i].Slot = slot
+		}
+		p = p[len(deltas):]
+	} else {
+		for i := range tail {
+			v, ok := take()
+			if !ok || v > math.MaxInt64 || slot > math.MaxInt64-int64(v) || (v == 0 && !kinds) {
+				return nil, errInvalidDenseRun
+			}
+			slot += int64(v)
+			tail[i].Archive = int(archive)
+			tail[i].Slot = slot
+		}
 	}
 	if aligned {
 		t0, ok0 := take()
@@ -681,8 +699,12 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 			rs[i].Correction = flags[i/8]&(1<<uint(i%8)) != 0
 		}
 	} else {
-		for i := range rs {
-			rs[i].Correction = flags[i/8]&(1<<uint(i%8)) != 0
+		// The records are already zeroed.
+		for i, pending := range flags {
+			for pending != 0 {
+				rs[8*i+bits.TrailingZeros8(pending)].Correction = true
+				pending &= pending - 1
+			}
 		}
 	}
 	if kinds {
@@ -732,6 +754,22 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 		return nil, errInvalidDenseRun
 	}
 	return rs, nil
+}
+
+// shortSlotDeltas checks eight varint continuation bits at a time.
+func shortSlotDeltas(deltas []byte) bool {
+	for len(deltas) >= 8 {
+		if binary.LittleEndian.Uint64(deltas)&0x8080808080808080 != 0 {
+			return false
+		}
+		deltas = deltas[8:]
+	}
+	for _, v := range deltas {
+		if v >= 128 {
+			return false
+		}
+	}
+	return true
 }
 
 // DenseWriter groups a sorted singleton stream into bounded runs. It reuses

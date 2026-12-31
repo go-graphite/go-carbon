@@ -25,10 +25,15 @@ type RollupInventory struct {
 	young    []*youngSeal
 	bytes    int64
 	registry *partRegistry // opened parts, shared by every inventory derived from one load
+	retired  moveRetirements
 }
 
 func loadRollupInventory(ctx context.Context, reader pebble.Reader) (*RollupInventory, error) {
-	out := &RollupInventory{bindings: map[string]*v2part.Descriptor{}, registry: &partRegistry{}}
+	retired, err := loadMoveRetirements(reader)
+	if err != nil {
+		return nil, err
+	}
+	out := &RollupInventory{bindings: map[string]*v2part.Descriptor{}, registry: &partRegistry{}, retired: retired}
 	it, err := reader.NewIter(&pebble.IterOptions{LowerBound: sealedPartPrefix, UpperBound: v2part.PrefixEnd(sealedPartPrefix)})
 	if err != nil {
 		return nil, err
@@ -75,7 +80,8 @@ func (s *RollupInventory) with(added []sealedPartBinding, removed map[v2part.Dig
 	if len(added) == 0 && len(removed) == 0 {
 		return s
 	}
-	out := &RollupInventory{bindings: maps.Clone(s.bindings), bytes: s.bytes, registry: s.registry, hydrate: s.hydrate, young: s.young}
+	out := *s
+	out.bindings = maps.Clone(s.bindings)
 	for _, kv := range added {
 		key := string(kv.Key)
 		if old := out.bindings[key]; old != nil {
@@ -91,7 +97,7 @@ func (s *RollupInventory) with(added []sealedPartBinding, removed map[v2part.Dig
 		}
 		delete(out.bindings, key)
 	}
-	return out
+	return &out
 }
 
 func (s *RollupInventory) youngParts(yield func(*packedYoungPart) bool) {
@@ -121,7 +127,7 @@ func (s *RollupInventory) releaseYoung() {
 	}
 }
 
-func rollupInventory(ctx context.Context, snapshot *pebble.Snapshot, prior *RollupSnapshot, known *RollupInventory, selected ...map[string]v2part.Descriptor) (map[string][]string, []string, error) {
+func rollupInventory(ctx context.Context, snapshot *pebble.Snapshot, prior *RollupSnapshot, known *RollupInventory, retired moveRetirements, selected ...map[string]v2part.Descriptor) (map[string][]string, []string, error) {
 	inventory := map[string][]string{}
 	var scopes []string
 	var legacy map[string][]string
@@ -156,6 +162,9 @@ func rollupInventory(ctx context.Context, snapshot *pebble.Snapshot, prior *Roll
 			shards = []uint16{d.Scope.VShard}
 		}
 		for _, v := range shards {
+			if retired.contains(d.Scope.Group, v) {
+				continue
+			}
 			scope, err := scopePrefix(d.Scope.Group, v, d.Scope.Partition, descriptorByID(*d))
 			if err != nil {
 				return err
@@ -168,15 +177,12 @@ func rollupInventory(ctx context.Context, snapshot *pebble.Snapshot, prior *Roll
 			// actual physical scopes once, never every absent vshard per part.
 			if legacy == nil {
 				var err error
-				legacy, err = initialRollupInventory(ctx, snapshot, known)
+				legacy, err = initialRollupInventory(ctx, snapshot, known, retired)
 				if err != nil {
 					return err
 				}
 			}
 			added = legacy[id]
-		}
-		if len(added) == 0 {
-			return errors.New("sealed descriptor has no rollup scopes")
 		}
 		inventory[id] = added
 		if len(selected) > 0 {
@@ -241,7 +247,7 @@ func rollupInventory(ctx context.Context, snapshot *pebble.Snapshot, prior *Roll
 // Legacy descriptors walk physical scopes in key order once. Probing every virtual shard
 // separately for every descriptor rereads SST blocks after the working set grows
 // beyond the block cache. Atomic bindings still decide which scopes are live.
-func initialRollupInventory(ctx context.Context, snapshot *pebble.Snapshot, known *RollupInventory) (map[string][]string, error) {
+func initialRollupInventory(ctx context.Context, snapshot *pebble.Snapshot, known *RollupInventory, retired moveRetirements) (map[string][]string, error) {
 	type identity struct {
 		group     v2part.Group
 		partition int64
@@ -269,9 +275,8 @@ func initialRollupInventory(ctx context.Context, snapshot *pebble.Snapshot, know
 		}
 		k := identity{d.Scope.Group, d.Scope.Partition, d.Scope.Part}
 		pending[k] = append(pending[k], binding{id, d.Scope})
-		inventory[id] = nil
 	}
-	if len(inventory) == 0 {
+	if len(pending) == 0 {
 		_, closer, err := snapshot.Get(coreMetaKey)
 		if err == nil {
 			return inventory, closer.Close()
@@ -302,8 +307,11 @@ func initialRollupInventory(ctx context.Context, snapshot *pebble.Snapshot, know
 		scope = append(scope, key.Part[:]...)
 		for _, b := range pending[identity{key.Group, key.Partition, key.Part}] {
 			if b.scope.VShard == v2part.GroupVShard || b.scope.VShard == key.VShard {
-				id := string(scope)
-				inventory[b.id] = append(inventory[b.id], id)
+				scopes := inventory[b.id]
+				if !retired.contains(key.Group, key.VShard) {
+					scopes = append(scopes, string(scope))
+				}
+				inventory[b.id] = scopes
 			}
 		}
 		valid = data.SeekGE(v2part.PrefixEnd(scope))
@@ -311,9 +319,11 @@ func initialRollupInventory(ctx context.Context, snapshot *pebble.Snapshot, know
 	if err := data.Error(); err != nil {
 		return nil, err
 	}
-	for _, scopes := range inventory {
-		if len(scopes) == 0 {
-			return nil, errors.New("sealed descriptor has no rollup scopes")
+	for _, bindings := range pending {
+		for _, b := range bindings {
+			if _, found := inventory[b.id]; !found {
+				return nil, errors.New("sealed descriptor has no rollup scopes")
+			}
 		}
 	}
 	return inventory, nil

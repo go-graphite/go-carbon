@@ -23,6 +23,7 @@ type plannedKV struct {
 	name        uint32 // index in the lane's name list for name-keyed parts
 	rank        uint32
 	vshard      uint16
+	summary     bool // first tuple of a metric eligible for native summary orders
 }
 
 // A segment borrows the final lane slices through Commit or Abort.
@@ -178,9 +179,11 @@ func (r *rollupOutput) appendStage(s *rollupStage, m *PolicyIdentity, batches []
 	}
 	r.partitions = partitions
 	start := len(r.arena)
-	r.arena = m.appendMetadata(r.arena, m.metadataScalars(s.next))
+	metadata := m.metadataScalars(s.next)
+	r.arena = m.appendMetadata(r.arena, metadata)
 	end := len(r.arena)
 	base := int(s.record)
+	eligible := summaryPolicy(schema, &metadata)
 	for _, partition := range partitions {
 		filePtr, coverage := r.file(r.fileID(group, partition))
 		physicalPart := part
@@ -216,6 +219,8 @@ func (r *rollupOutput) appendStage(s *rollupStage, m *PolicyIdentity, batches []
 		coverage.spec.Source.MaxOrder = max(coverage.spec.Source.MaxOrder, s.next.Frontier.Order)
 		// Physical dense packing belongs exclusively to the shared v2part writer.
 		file := *filePtr
+		first, summary := len(file), eligible
+		var prior *sealrollup.Record
 		v := 0
 		for i := range records {
 			record := &records[i]
@@ -224,8 +229,13 @@ func (r *rollupOutput) appendStage(s *rollupStage, m *PolicyIdentity, batches []
 			}
 			for ; v < len(versions) && (versions[v].Archive < record.Archive || versions[v].Archive == record.Archive && versions[v].Slot <= record.Slot); v++ {
 				if versions[v].Archive == record.Archive && versions[v].Slot == record.Slot {
+					summary = false // A superseded version repeats the winner's slot.
 					file = append(file, plannedKV{name: name, offset: base + len(records) + v, vshard: vshard, rank: rank})
 				}
+			}
+			if summary {
+				summary = summarySealRecord(prior, record)
+				prior = record
 			}
 			file = append(file, plannedKV{name: name, offset: base + i, vshard: vshard, rank: rank})
 			expiry.data(rollupRecordExpiry(schema, *record))
@@ -236,6 +246,7 @@ func (r *rollupOutput) appendStage(s *rollupStage, m *PolicyIdentity, batches []
 		}
 		coverage.spec.MinExpiry, coverage.spec.MaxExpiry = expiry.min, expiry.max
 		file = append(file, plannedKV{name: name, offset: start, end: end, vshard: vshard, rank: rank})
+		file[first].summary = summary
 		*filePtr = file
 	}
 

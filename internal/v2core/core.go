@@ -79,6 +79,7 @@ type coreFrontier struct {
 }
 type corePacket struct {
 	operation  func(*coreOwner) error
+	checkOnly  bool // operation checks admission without publishing a generation
 	rows       []row
 	batches    []coreBatch
 	pending    *pendingRows // rollup applications, encoded by the producer (Outbox)
@@ -313,6 +314,7 @@ type coreEngine struct {
 	stalls      atomic.Uint64
 	streamBytes uint64
 	readOnly    bool
+	retireMu    sync.Mutex
 }
 
 // Hash only the canonical numeric ID, with stable distribution independent of
@@ -432,6 +434,11 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 			return nil, err
 		}
 	}
+	if a := hooks.RecoverMove; a != nil {
+		if err := validateMoveRetirement(*a, partSource.Incarnation, cfg, hooks.IDKeys); err != nil {
+			return fail(err)
+		}
+	}
 	e.owners = make([]*coreOwner, cfg.Shards)
 	// Limit concurrent Pebble opens, rollup reconstruction and part validation.
 	// No owner/merge/GC workers start until every owner has opened successfully.
@@ -439,7 +446,7 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 	var opening errgroup.Group
 	opening.SetLimit(min(48, runtime.GOMAXPROCS(0)))
 	for s := 0; s < cfg.Shards; s++ {
-		opening.Go(func() error {
+		openOwner := func() error {
 			dir := filepath.Join(root, fmt.Sprintf("owner-%03d", s))
 			opts := &pebble.Options{ReadOnly: readOnly, FS: ownerMetadataFS{ownerFS}, MemTableSize: 16 << 20, MaxConcurrentCompactions: func() int { return 2 }}
 
@@ -563,6 +570,16 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 					return err
 				}
 				o.gc.inventory.hydrate = o.ensureHydrated
+				for _, a := range o.gc.inventory.retired {
+					if err = validateMoveRetirement(a, partSource.Incarnation, cfg, hooks.IDKeys); err != nil {
+						return err
+					}
+				}
+				if a := hooks.RecoverMove; a != nil {
+					if err = o.gc.retireMove(*a); err != nil {
+						return err
+					}
+				}
 			}
 			if cfg.Rollups && !readOnly {
 				absolute, err := filepath.Abs(dir)
@@ -595,6 +612,9 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 				}
 				if err != nil {
 					return err
+				}
+				if len(r.mounts) != 0 && (hooks.Expire != nil || identities.partDict() != nil) {
+					return errors.New("mounted coverage requires name-keyed writes without inactivity expiry")
 				}
 				if copied {
 					moveEpoch = 1
@@ -648,7 +668,16 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 				}
 			}
 			return nil
-		})
+		}
+		if hooks.RecoverMove != nil && s == 0 {
+			// Resolve the first record's epoch before touching other owners
+			// after an interrupted retirement.
+			if err := openOwner(); err != nil {
+				return fail(err)
+			}
+		} else {
+			opening.Go(openOwner)
+		}
 	}
 	if err := opening.Wait(); err != nil {
 		return fail(err)
@@ -1381,7 +1410,7 @@ func (o *coreOwner) poller() func() (bool, bool) {
 				if err == nil {
 					err = p.operation(o)
 				}
-				if err == nil {
+				if err == nil && !p.checkOnly {
 					o.readGeneration++
 					o.pub.publish(o.db.NewSnapshot())
 					err = publishBatches()

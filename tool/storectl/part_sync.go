@@ -18,12 +18,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/v2core"
+	"github.com/go-graphite/go-carbon/internal/v2daemon"
 )
 
 const partManifestLimit = 64 << 20
@@ -41,7 +43,7 @@ func readPartSnapshot(path string) (v2core.PartSnapshot, error) {
 		return s, err
 	}
 	defer f.Close()
-	err = json.NewDecoder(io.LimitReader(f, partManifestLimit)).Decode(&s)
+	err = json.NewDecoder(f).Decode(&s)
 	return s, err
 }
 
@@ -142,11 +144,14 @@ func partSyncMain(args []string) error {
 }
 
 func partSnapshotHandler(dir string, s v2core.PartSnapshot, token string) http.Handler {
-	manifest, _ := json.Marshal(s)
-	parts := make(map[string]v2core.SnapshotPart, len(s.Parts))
+	parts := make(map[string]int64, len(s.Parts))
 	for _, p := range s.Parts {
-		parts[p.ID] = p
+		parts[p.ID] = p.Bytes
 	}
+	var once sync.Once
+	var manifest v2daemon.MoveManifest
+	var chunks map[int]donorManifestPage
+	var manifestErr error
 	want := sha256.Sum256([]byte(token))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got := sha256.Sum256([]byte(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")))
@@ -154,38 +159,57 @@ func partSnapshotHandler(dir string, s v2core.PartSnapshot, token string) http.H
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		if r.URL.Path == "/move-parts" && r.Method == http.MethodPost {
+			serveMoveFiles(w, r, dir, parts)
+			return
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if r.URL.Path == "/snapshot.json" {
+		switch r.URL.Path {
+		case "/snapshot.json":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(manifest)
+			_ = v2core.WritePartSnapshot(w, s)
+			return
+		case "/move-manifest", "/move-manifest/chunk":
+			once.Do(func() { manifest, chunks, manifestErr = donorManifest(s) })
+			if manifestErr != nil {
+				http.Error(w, manifestErr.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/move-manifest" {
+				_ = json.NewEncoder(w).Encode(manifest)
+				return
+			}
+			start, err := strconv.Atoi(r.URL.Query().Get("start"))
+			chunk, ok := chunks[start]
+			if err != nil || !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(v2daemon.MoveManifestChunk{Parts: s.Parts[start:chunk.end], Next: chunk.next})
 			return
 		}
 		id := strings.TrimPrefix(r.URL.Path, "/parts/")
-		p, ok := parts[id]
+		size, ok := parts[id]
 		if !ok || r.URL.Path != "/parts/"+id {
 			http.NotFound(w, r)
 			return
 		}
-		f, e := os.Open(filepath.Join(dir, id+".part"))
+		f, e := openPinnedPart(dir, id, size)
 		if e != nil {
-			http.Error(w, "part unavailable", 500)
+			http.Error(w, e.Error(), http.StatusInternalServerError)
 			return
 		}
 		defer f.Close()
-		st, e := f.Stat()
-		if e != nil || st.Size() != p.Bytes {
-			http.Error(w, "pinned part changed", 500)
-			return
-		}
 		w.Header().Set("ETag", `"`+id+`"`)
-		w.Header().Set("Content-Length", fmt.Sprint(p.Bytes))
+		w.Header().Set("Content-Length", fmt.Sprint(size))
 		if r.Method == http.MethodHead {
 			return
 		}
-		_, _ = io.CopyN(w, f, p.Bytes)
+		_, _ = io.CopyN(w, f, size)
 	})
 }
 
@@ -197,8 +221,16 @@ type canonicalPartCopyResult struct {
 	GBps    float64
 }
 
+type partHTTPStatus int
+
+func (e partHTTPStatus) Error() string { return fmt.Sprintf("part HTTP status %d", e) }
+
 func canonicalPartGet(ctx context.Context, client *http.Client, base, path, token string) (*http.Response, error) {
-	req, e := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+path, nil)
+	return partRequest(ctx, client, base, path, token, http.MethodGet, nil)
+}
+
+func partRequest(ctx context.Context, client *http.Client, base, path, token, method string, body io.Reader) (*http.Response, error) {
+	req, e := http.NewRequestWithContext(ctx, method, strings.TrimRight(base, "/")+path, body)
 	if e != nil {
 		return nil, e
 	}
@@ -211,7 +243,7 @@ func canonicalPartGet(ctx context.Context, client *http.Client, base, path, toke
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("part HTTP status %d", resp.StatusCode)
+		return nil, partHTTPStatus(resp.StatusCode)
 	}
 	return resp, nil
 }

@@ -313,6 +313,31 @@ store-copy and maintenance, return 405 after authorization (403 without a valid
 root read JWT). The store's read-only filesystem also rejects writes beneath
 the HTTP layer, including WAL, manifest, options, and digest-cache writes.
 
+## Plan retained v2 parts for a resize
+
+Use an offline private checkpoint for one placement group's `core` directory.
+Pebble opens the owner DBs read-only and acquires their lock files.
+
+```bash
+storectl resize-plan --core /path/to/checkpoint/core --old-shards 8 --new-shards 16 > grow.ndjson
+storectl resize-plan --core /path/to/checkpoint/core --old-shards 8 --new-shards 8 --move-owners-from 4 > split.ndjson
+```
+
+In the first plan a virtual shard moves when its modulo owner changes. In the
+second, owners 4–7 move to another store and keep their owner ordinals. Each
+sealed part record has its source owner, checksum, byte sizes, dictionary
+generation when applicable, name count, and disjoint moved and kept virtual
+shards. Counts are per part, so a name appearing in multiple parts is counted
+in each. The inventory covers retained sealed bindings. Pending data, journals,
+adopted records without retained originals, and dictionary contents need their
+own coverage before an actual move.
+
+The stream starts with the selection and format version, followed by JSON lines
+with a `parts` array. The final line contains `complete: true`, the total part
+count and the number of part chunks. Require a successful exit and that final
+line before using the plan. Each line including its newline is at most 8 MiB.
+The command writes chunks as it walks the bindings.
+
 ## Controller progress metrics
 
 Sync protects the target's live ingest by default. Before starting work and every

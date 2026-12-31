@@ -42,7 +42,7 @@ func validateMoveRecords(root string) error {
 			return e
 		}
 		var version struct{ Version int }
-		if json.Unmarshal(b, &version) != nil || version.Version != MoveRecordVersion {
+		if json.Unmarshal(b, &version) != nil || (version.Version != MoveRecordVersion && version.Version != moveJournalVersion) {
 			return errors.New("unsupported move record version")
 		}
 	}

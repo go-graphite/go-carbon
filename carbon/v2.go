@@ -310,10 +310,10 @@ func (app *App) startV2() error {
 		return withClassic(names, masks, prefix)
 	}
 	if dict != nil {
-		prefixFilter.Store(dict.PrepareScopePrefixFilter(runtime.GOMAXPROCS(0)))
 		v.catalog.early = dictNames
 	}
 	var moreQueued bool
+	var coverageChanged atomic.Bool
 	refreshOnce := func() (refreshErr error) {
 		var quotaFence uint64
 		if v.quotas != nil {
@@ -332,7 +332,15 @@ func (app *App) startV2() error {
 			initialized = true
 			return nil
 		}
-		if !initialized {
+		mounted := coverageChanged.Swap(false)
+		if mounted {
+			defer func() {
+				if refreshErr != nil {
+					coverageChanged.Store(true)
+				}
+			}()
+		}
+		if !initialized || mounted {
 			parts, masks, err := r.NamesWithMasks(ctx)
 			if err != nil {
 				return err
@@ -463,6 +471,15 @@ func (app *App) startV2() error {
 		return receiver.OnOwner(index, run)
 	})
 	v.moves.SetNamesVisible(updates.changed)
+	if v.quotas == nil && !hooks.IDKeys && hooks.Expire == nil {
+		v.moves.EnableCoverageMount(func(run func() error) error {
+			receiver := intake.Load()
+			if receiver == nil {
+				return errors.New("v2 intake not ready")
+			}
+			return receiver.Fence(run)
+		}, func() { coverageChanged.Store(true) })
+	}
 	admin := http.NewServeMux()
 	admin.Handle("/admin/v2/move/", v.moves)
 	admin.HandleFunc("/admin/v2/merge", v.forceMerge)
@@ -504,6 +521,14 @@ func (app *App) startV2() error {
 	v.wg.Add(1)
 	go func() {
 		defer v.wg.Done()
+		if dict != nil && !initialized {
+			// A find can seek the dictionary while the optional hint builds.
+			// Recovery and exact renders do not need the scan.
+			if hooks.Stage != nil {
+				hooks.Stage("startup-prefix-filter")
+			}
+			prefixFilter.Store(dict.PrepareScopePrefixFilter(runtime.GOMAXPROCS(0)))
+		}
 		failed := func(err error) bool {
 			if err != nil && ctx.Err() == nil {
 				zapwriter.Logger("v2").Error("v2 discovery publication failed", zap.Error(err))
@@ -628,10 +653,14 @@ func (app *App) closeV2() error {
 	v.wg.Wait()
 	v.catalog.Close()
 	v.reader.Close()
-	if v.store != nil {
-		return v.store.Close()
+	var err error
+	if v.moves != nil {
+		err = v.moves.Close()
 	}
-	return nil
+	if v.store != nil {
+		err = errors.Join(err, v.store.Close())
+	}
+	return err
 }
 
 // v2PublishedCatalog exposes only the latest immutable publication to HTTP

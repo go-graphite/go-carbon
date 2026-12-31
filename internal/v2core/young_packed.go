@@ -114,13 +114,8 @@ func packYoungPart(plan plannedRollupPart, scratch *[]byte) (*packedYoungPart, e
 				}
 			}
 			rows := segment.tuples[start:i]
-			var orders v2part.OrderEncoding
-			if len(rows) > 1 && d.Source.Seq != 0 && summaryPolicy(*config, &md) {
-				orders, _ = sealOrderEncoding(i-start+1, func(j int) (*sealrollup.Record, []byte) {
-					return segment.payload(segment.tuples[start+j])
-				}, true)
-			}
-			if orders == v2part.SummaryOrders {
+			summary := len(rows) > 1 && d.Source.Seq != 0 && rows[0].summary
+			if summary {
 				slab[countAt] |= 1 // Keep the native order encoding for spills.
 			}
 			var runOrder uint64
@@ -132,7 +127,7 @@ func packYoungPart(plan plannedRollupPart, scratch *[]byte) (*packedYoungPart, e
 					return nil, errYoungPacked
 				}
 				order := r.Order
-				if orders == v2part.SummaryOrders {
+				if summary {
 					// Certified slots use fixed-size runs in the native first seal.
 					// Match its decoded orders for both readers and merge inputs.
 					if j%v2part.MaxDenseSlots == 0 {

@@ -98,6 +98,7 @@ func NewWriter(path string, spec Spec) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
+	RegisterPolicies(policies)
 	spec.Policies = policies
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -230,6 +231,10 @@ func VerifyStream(ctx context.Context, dst io.Writer, src io.Reader, d Descripto
 	if err := d.Validate(); err != nil {
 		return err
 	}
+	return verifyStream(ctx, dst, src, d)
+}
+
+func verifyStream(ctx context.Context, dst io.Writer, src io.Reader, d Descriptor) error {
 	h := sha256.New()
 	buf := make([]byte, 256<<10)
 	var total uint64
@@ -270,13 +275,30 @@ func VerifyStream(ctx context.Context, dst io.Writer, src io.Reader, d Descripto
 // A nil expected descriptor enables the one-way adapter for existing core SSTs;
 // it still rejects mixed scopes, tombstones and nonzero internal sequences.
 // With an expected descriptor, physical SHA256 is verified before callbacks.
-func Read(ctx context.Context, path string, expected *Descriptor, visit func(Key, []byte) error) (err error) {
+func Read(ctx context.Context, path string, expected *Descriptor, visit func(Key, []byte) error) error {
+	return read(ctx, path, expected, visit, nil)
+}
+
+// ReadKeys verifies a portable part and walks its physical keys. This avoids
+// decoding values or registering any archive policies during offline inspection.
+func ReadKeys(ctx context.Context, path string, expected *Descriptor, visit func(Key) error) error {
+	return read(ctx, path, expected, nil, visit)
+}
+
+func read(ctx context.Context, path string, expected *Descriptor, visit func(Key, []byte) error, visitKey func(Key) error) (err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	if expected != nil {
-		if err = VerifyStream(ctx, io.Discard, f, *expected); err != nil {
+		validate := expected.Validate
+		if visitKey != nil {
+			validate = expected.validate
+		}
+		if err = validate(); err != nil {
+			return errors.Join(err, f.Close())
+		}
+		if err = verifyStream(ctx, io.Discard, f, *expected); err != nil {
 			return errors.Join(err, f.Close())
 		}
 		if _, err = f.Seek(0, io.SeekStart); err != nil {
@@ -341,6 +363,12 @@ func Read(ctx context.Context, path string, expected *Descriptor, visit func(Key
 		}
 		last = append(last[:0], ik.UserKey...)
 		records++
+		if visitKey != nil {
+			if e := visitKey(k); e != nil {
+				return e
+			}
+			continue
+		}
 		data, _, e := value.Value(nil)
 		if e != nil {
 			return e

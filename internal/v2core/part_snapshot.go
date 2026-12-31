@@ -3,6 +3,7 @@ package v2core
 // Immutable-part transport boundary. A format owner supplies a coherent,
 // retained inventory; this code never walks a live database or decodes rows.
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -30,6 +31,8 @@ type SnapshotPart struct {
 type PartSnapshot struct {
 	Version int
 	Parts   []SnapshotPart
+	// Epoch opts a complete, fenced export into coverage activation.
+	Epoch uint64 `json:",omitempty"`
 }
 
 // PartSnapshotReader is implemented by the format's retained snapshot reader.
@@ -41,18 +44,85 @@ type PartSnapshotReader interface {
 
 // Validate rejects ambiguous identities and all receiver-controlled paths.
 func (s PartSnapshot) Validate() error {
-	if s.Version != 1 || len(s.Parts) > 1<<20 {
-		return errors.New("invalid part snapshot version or size")
+	if s.Version != 1 {
+		return errors.New("invalid part snapshot version")
 	}
 	seen := make(map[string]bool, len(s.Parts))
 	for _, p := range s.Parts {
-		b, err := hex.DecodeString(p.ID)
-		if err != nil || len(b) != sha256.Size || p.ID != p.SHA256 || p.ID != hex.EncodeToString(b) || p.Bytes < 0 || p.Bytes > 1<<40 || p.Path != "" || seen[p.ID] {
+		if !p.Valid() || seen[p.ID] {
 			return errors.New("invalid or duplicate immutable part")
 		}
 		seen[p.ID] = true
 	}
 	return nil
+}
+
+// Valid checks the wire identity and size of one immutable file.
+func (p SnapshotPart) Valid() bool {
+	if len(p.ID) != 2*sha256.Size || p.ID != p.SHA256 || p.Bytes < 0 || p.Bytes > 1<<40 || p.Path != "" {
+		return false
+	}
+	for i := range len(p.ID) {
+		c := p.ID[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// WritePartSnapshot writes the canonical JSON envelope without a second copy
+// of the inventory in memory.
+func WritePartSnapshot(dst io.Writer, s PartSnapshot) error {
+	if s.Parts == nil {
+		b, err := json.Marshal(s)
+		if err != nil {
+			return err
+		}
+		_, err = dst.Write(b)
+		return err
+	}
+	w := bufio.NewWriter(dst)
+	if _, err := fmt.Fprintf(w, "{\"Version\":%d,\"Parts\":[", s.Version); err != nil {
+		return err
+	}
+	for i, p := range s.Parts {
+		if i > 0 {
+			if err := w.WriteByte(','); err != nil {
+				return err
+			}
+		}
+		b, err := json.Marshal(p)
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(b); err != nil {
+			return err
+		}
+	}
+	if err := w.WriteByte(']'); err != nil {
+		return err
+	}
+	if s.Epoch != 0 {
+		if _, err := fmt.Fprintf(w, ",\"Epoch\":%d", s.Epoch); err != nil {
+			return err
+		}
+	}
+	if err := w.WriteByte('}'); err != nil {
+		return err
+	}
+	return w.Flush()
+}
+
+// Digest returns the manifest identity used in move activation receipts.
+func (s PartSnapshot) Digest() ([sha256.Size]byte, error) {
+	h := sha256.New()
+	if err := WritePartSnapshot(h, s); err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	var digest [sha256.Size]byte
+	h.Sum(digest[:0])
+	return digest, nil
 }
 
 // LinkPartSnapshot pins whole files with hard links, hashes encoded bytes once,
@@ -62,9 +132,6 @@ func LinkPartSnapshot(ctx context.Context, dir string, reader PartSnapshotReader
 	files, err := reader.ReadPartFiles(ctx)
 	if err != nil {
 		return out, err
-	}
-	if len(files) > 1<<20 {
-		return out, errors.New("too many parts")
 	}
 	if err = os.Mkdir(dir, 0700); err != nil {
 		return out, err
@@ -118,18 +185,11 @@ func LinkPartSnapshot(ctx context.Context, dir string, reader PartSnapshotReader
 		}
 		out.Parts = append(out.Parts, SnapshotPart{ID: id, Bytes: n, SHA256: id, Dictionary: p.Dictionary})
 	}
-	if err = out.Validate(); err != nil {
-		return out, err
-	}
-	b, err := json.Marshal(out)
-	if err != nil {
-		return out, err
-	}
 	f, err := os.OpenFile(filepath.Join(dir, "snapshot.json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return out, err
 	}
-	_, err = f.Write(b)
+	err = WritePartSnapshot(f, out)
 	if err == nil {
 		err = f.Sync()
 	}

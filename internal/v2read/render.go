@@ -149,14 +149,26 @@ func render(ctx context.Context, m Metric, source Source, from, until, now, work
 				if j < 0 {
 					j += a.Points
 				}
-				seen[j] = true
-				workspace.touched = append(workspace.touched, uint32(j))
-				value := math.NaN()
-				if record.Sample.Time == start+j*a.Step {
-					value = math.Float64frombits(record.Sample.Bits)
-				}
-				out.Values[j] = value
+				workspace.writeWinner(j, start+j*a.Step, record.Sample)
 			}
+		}
+		return out, workspace, ctx.Err()
+	}
+	// Archive zero's sealed scan has already resolved each physical slot.
+	if sealed, ok := source.(*sealedSource); ok && sealed.archive(a.Step) == 0 {
+		err := sealed.Scan(ctx, m.ID, a, start, end, func(p Sample) error {
+			tick := p.Time / a.Step
+			if p.Time-tick*a.Step != 0 {
+				return errors.New("source returned unaligned archive slot")
+			}
+			i := renderSlot(tick, a.Points, firstSlot)
+			if i < n {
+				workspace.writeWinner(i, start+i*a.Step, p)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, workspace, err
 		}
 		return out, workspace, ctx.Err()
 	}
@@ -167,14 +179,7 @@ func render(ctx context.Context, m Metric, source Source, from, until, now, work
 		if p.Time-tick*a.Step != 0 {
 			return errors.New("source returned unaligned archive slot")
 		}
-		slot := tick % a.Points
-		if slot < 0 {
-			slot += a.Points
-		}
-		i := slot - firstSlot
-		if i < 0 {
-			i += a.Points
-		}
+		i := renderSlot(tick, a.Points, firstSlot)
 		if i >= n {
 			return nil
 		}
@@ -206,6 +211,18 @@ func render(ctx context.Context, m Metric, source Source, from, until, now, work
 	return out, workspace, nil
 }
 
+func renderSlot(tick, points, firstSlot int64) int64 {
+	slot := tick % points
+	if slot < 0 {
+		slot += points
+	}
+	i := slot - firstSlot
+	if i < 0 {
+		i += points
+	}
+	return i
+}
+
 // Idle caches are bounded by size class, independently of active admission.
 // Each workspace allocates exactly its query length; a size class reuses only
 // exact matches, preserving the public 32B/slot active admission bound.
@@ -216,6 +233,16 @@ type renderWorkspace struct {
 	times     []int64
 	seen      []bool
 	touched   []uint32
+}
+
+func (w *renderWorkspace) writeWinner(i, when int64, p Sample) {
+	w.seen[i] = true
+	w.touched = append(w.touched, uint32(i))
+	value := math.NaN()
+	if p.Time == when {
+		value = math.Float64frombits(p.Bits)
+	}
+	w.values[i] = value
 }
 
 var renderWorkspaces = func() [12]chan *renderWorkspace {
