@@ -78,15 +78,10 @@ func (o *remoteObject) get(ctx context.Context, offset, length int64) ([]byte, e
 }
 
 func (o *remoteObject) getRange(ctx context.Context, offset, length, limit int64) ([]byte, error) {
-	if offset < 0 || offset > o.size || length <= 0 || length > o.size-offset || length > limit {
-		return nil, fmt.Errorf("%s: invalid range %d+%d", o.key, offset, length)
+	if err := o.acquireRange(ctx, offset, length, limit); err != nil {
+		return nil, err
 	}
-	select {
-	case o.pages.gets <- struct{}{}:
-		defer func() { <-o.pages.gets }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	defer func() { <-o.pages.gets }()
 	data, err := o.bucket.get(ctx, o.key, o.etag, offset, length)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", o.key, err)
@@ -95,6 +90,18 @@ func (o *remoteObject) getRange(ctx context.Context, offset, length, limit int64
 		return nil, fmt.Errorf("%s: %w", o.key, io.ErrUnexpectedEOF)
 	}
 	return data, nil
+}
+
+func (o *remoteObject) acquireRange(ctx context.Context, offset, length, limit int64) error {
+	if offset < 0 || offset > o.size || length <= 0 || length > o.size-offset || length > limit {
+		return fmt.Errorf("%s: invalid range %d+%d", o.key, offset, length)
+	}
+	select {
+	case o.pages.gets <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *pageCache) lookup(key pageKey) []byte {

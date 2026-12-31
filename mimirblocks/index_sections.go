@@ -7,6 +7,7 @@ import (
 	"errors"
 	"hash/crc32"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 
@@ -15,9 +16,11 @@ import (
 )
 
 const (
-	sectionsMagic = "MBIDX002"
-	sectionsFixed = 40
-	sectionsExt   = ".sections"
+	sectionsMagic   = "MBIDX002"
+	sectionsFixed   = 40
+	sectionsExt     = ".sections"
+	sectionCRCChunk = 16 << 20
+	sectionRunBytes = 128 << 20
 )
 
 // indexSections holds the original symbol records, their dense position table,
@@ -158,7 +161,7 @@ func sectionsCRC(ctx context.Context, f *os.File, size int64, layout []byte, o *
 
 // buildIndexSections downloads the two TOC-bounded payloads, verifies their
 // checksums and publishes the compact sidecar when it is complete.
-func buildIndexSections(ctx context.Context, name string, o *remoteObject, h *mappedHeader) error {
+func buildIndexSections(ctx context.Context, name string, o *remoteObject, h *mappedHeader, runBytes int64) error {
 	toc, err := readIndexTOC(ctx, o)
 	if err != nil {
 		return err
@@ -199,16 +202,13 @@ func buildIndexSections(ctx context.Context, name string, o *remoteObject, h *ma
 		{symbols.pos, symbols.end, sectionsFixed},
 		{postings.pos, postings.end, postStart},
 	} {
-		for start := section.start; start < section.end && download.Err() == nil; start += sectionReadBytes {
-			length := min(sectionReadBytes, section.end-start)
+		for start, length := range sectionRuns(section.start, section.end, runBytes) {
+			if download.Err() != nil {
+				break
+			}
 			off := section.dst + start - section.start
 			g.Go(func() error {
-				data, err := o.getRange(download, start, length, sectionReadBytes)
-				if err != nil {
-					return err
-				}
-				_, err = f.WriteAt(data, off)
-				return err
+				return o.writeSectionRange(download, f, off, start, length)
 			})
 		}
 	}
@@ -244,7 +244,17 @@ func buildIndexSections(ctx context.Context, name string, o *remoteObject, h *ma
 	return os.Rename(f.Name(), name)
 }
 
-const sectionReadBytes = 16 << 20
+func sectionRuns(start, end, limit int64) iter.Seq2[int64, int64] {
+	return func(yield func(int64, int64) bool) {
+		for offset := start; offset < end; {
+			length := min(limit, end-offset)
+			if !yield(offset, length) {
+				return
+			}
+			offset += length
+		}
+	}
+}
 
 func finishIndexSections(ctx context.Context, f *os.File, o *remoteObject, h *mappedHeader, symbols, postings *indexCursor, postCount uint32) (int64, error) {
 	file, err := fileutil.OpenMmapFile(f.Name())
@@ -302,7 +312,7 @@ func verifySectionBytes(ctx context.Context, o *remoteObject, end int64, count u
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n := min(len(data), sectionReadBytes)
+		n := min(len(data), sectionCRCChunk)
 		crc = crc32.Update(crc, crcTable, data[:n])
 		data = data[n:]
 	}

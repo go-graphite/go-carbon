@@ -1,6 +1,7 @@
 package mimirblocks
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +23,196 @@ import (
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
+
+func TestIndexSectionRuns(t *testing.T) {
+	const mib = 1 << 20
+	for _, tt := range []struct {
+		start, end int64
+		want       [][2]int64
+	}{
+		{17, 17, nil},
+		{17, 29, [][2]int64{{17, 12}}},
+		{101, 101 + 128*mib, [][2]int64{{101, 128 * mib}}},
+		{101, 101 + 270*mib, [][2]int64{{101, 128 * mib}, {101 + 128*mib, 128 * mib}, {101 + 256*mib, 14 * mib}}},
+	} {
+		var got [][2]int64
+		for offset, length := range sectionRuns(tt.start, tt.end, sectionRunBytes) {
+			got = append(got, [2]int64{offset, length})
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("section [%d,%d) split into %v, want %v", tt.start, tt.end, got, tt.want)
+		}
+	}
+}
+
+func TestIndexSectionStreamMatches16MiBRuns(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	path := s3TestBlock(t, filepath.Join(root, "examples", "archive"), "sample")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	w, err := index.NewWriter(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	for _, symbol := range []string{"__name__", "sample"} {
+		if err := w.AddSymbol(symbol); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Cross the old request boundary with a short tail. Unused symbols keep
+	// the postings table small and make the sections deliberately asymmetric.
+	padding := strings.Repeat("x", maxIndexString-3)
+	for i := range 17 {
+		if err := w.AddSymbol(fmt.Sprintf("z%02d%s", i, padding)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(w.AddSeries(0, labels.FromStrings("__name__", "sample")), w.Close()); err != nil {
+		t.Fatal(err)
+	}
+	idx, cfg := openSectionTestIndex(t, root)
+	dir := t.TempDir()
+	reference := filepath.Join(dir, "reference")
+	if err := buildIndexSections(ctx, reference, idx.object, idx.mappedHeader, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+
+	start := idx.symbolOffset(0)
+	length := idx.SymbolEnd - start
+	if length <= 16<<20 || length >= sectionRunBytes {
+		t.Fatalf("fixture symbol section is %d bytes", length)
+	}
+	var attempts atomic.Int32
+	obj := sectionTestObject(t, idx.object, cfg, start, length, func(resp *http.Response) {
+		if attempts.Add(1) != 1 {
+			return
+		}
+		// Commit one incorrect chunk to the temp file, then fail mid-run.
+		// The successful retry must request and overwrite the entire run.
+		var first [1]byte
+		if _, err := io.ReadFull(resp.Body, first[:]); err != nil {
+			t.Error(err)
+			return
+		}
+		first[0] ^= 0xff
+		resp.Body = sectionTestBody{
+			Reader: io.MultiReader(bytes.NewReader(first[:]), io.LimitReader(resp.Body, sectionCopyBuffer)),
+			Closer: resp.Body,
+		}
+	})
+	candidate := filepath.Join(dir, "candidate")
+	if err := buildIndexSections(ctx, candidate, obj, idx.mappedHeader, sectionRunBytes); err != nil {
+		t.Fatal(err)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("full symbol-range attempts = %d, want 2", got)
+	}
+	want, err := os.ReadFile(reference)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("streamed and 16 MiB sidecars differ (%d and %d bytes)", len(got), len(want))
+	}
+}
+
+func TestIndexSectionStreamRejectsInvalidResponses(t *testing.T) {
+	root := t.TempDir()
+	s3TestBlock(t, filepath.Join(root, "examples", "archive"), "sample")
+	idx, cfg := openSectionTestIndex(t, root)
+	start := idx.symbolOffset(0)
+	for _, tt := range []struct {
+		name, message string
+		attempts      int32
+		change        func(*http.Response)
+	}{
+		{"short", "unexpected EOF", 2, func(r *http.Response) {
+			r.Body = sectionTestBody{Reader: io.LimitReader(r.Body, 1), Closer: r.Body}
+		}},
+		{"range", "invalid S3 content range", 1, func(r *http.Response) {
+			r.Header.Set("Content-Range", "bytes 0-1/2")
+		}},
+		{"length", "invalid S3 content length", 1, func(r *http.Response) {
+			r.Header.Set("Content-Length", "1")
+			r.ContentLength = 1
+		}},
+		{"etag", "S3 object ETag changed", 1, func(r *http.Response) {
+			r.Header.Set("ETag", `"changed"`)
+		}},
+		{"excess", "S3 body exceeds content length", 1, func(r *http.Response) {
+			r.Body = sectionTestBody{Reader: io.MultiReader(r.Body, strings.NewReader("x")), Closer: r.Body}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			obj := sectionTestObject(t, idx.object, cfg, start, idx.SymbolEnd-start, func(resp *http.Response) {
+				attempts.Add(1)
+				tt.change(resp)
+			})
+			dir := t.TempDir()
+			name := filepath.Join(dir, "index"+sectionsExt)
+			if err := buildIndexSections(t.Context(), name, obj, idx.mappedHeader, sectionRunBytes); err == nil ||
+				!strings.Contains(err.Error(), tt.message) {
+				t.Fatalf("build error = %v, want %q", err, tt.message)
+			}
+			if got := attempts.Load(); got != tt.attempts {
+				t.Fatalf("range attempts = %d, want %d", got, tt.attempts)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("failed build left entries %v, error %v", entries, err)
+			}
+		})
+	}
+}
+
+type sectionTestBody struct {
+	io.Reader
+	io.Closer
+}
+
+func openSectionTestIndex(t *testing.T, root string) (*sparseIndex, S3Config) {
+	t.Helper()
+	cfg := S3Config{
+		Client: s3fixture.Open(t, root).Client, Bucket: "examples", Prefix: "archive", CacheDir: t.TempDir(),
+		HeaderCacheBytes: 64 << 10, PageCacheBytes: pageBytes,
+	}
+	blocks, err := OpenS3Blocks(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeBlocks(blocks) })
+	return blocks[0].index.(*sparseIndex), cfg
+}
+
+func sectionTestObject(t *testing.T, original *remoteObject, cfg S3Config, start, length int64, change func(*http.Response)) *remoteObject {
+	t.Helper()
+	span := boundedObjectRange(start, length)
+	client := cfg.Client.HTTPClient
+	cfg.Client.HTTPClient = pageHTTPClient(func(r *http.Request) (*http.Response, error) {
+		resp, err := client.Do(r)
+		if err == nil && r.Method == http.MethodGet && r.Header.Get("Range") == span {
+			if r.Header.Get("If-Match") != original.etag {
+				t.Errorf("If-Match = %q, want %q", r.Header.Get("If-Match"), original.etag)
+			}
+			change(resp)
+		}
+		return resp, err
+	})
+	bucket, err := NewS3Bucket(t.Context(), cfg.Client, cfg.Bucket, cfg.Prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj := *original
+	obj.bucket = bucket
+	return &obj
+}
 
 func TestIndexSectionsCache(t *testing.T) {
 	ctx := t.Context()
