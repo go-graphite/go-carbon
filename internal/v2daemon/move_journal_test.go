@@ -40,7 +40,7 @@ func TestMoveJournalRecoversUnpublishedCheckpoint(t *testing.T) {
 	if err = j.addManifest(0, page); err != nil {
 		t.Fatal(err)
 	}
-	if err = admin.receiveMoveBatch(t.Context(), j, 0, strings.NewReader(payload)); err != nil {
+	if err = admin.receiveMoveBatch(t.Context(), j, 0, strings.NewReader(payload), false); err != nil {
 		t.Fatal(err)
 	}
 	if err = writeMoveFile(dir, "record.json", old); err != nil {

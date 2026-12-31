@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/sstable"
 	"github.com/go-graphite/go-carbon/internal/filestamp"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2part"
@@ -120,6 +121,20 @@ func VerifyCoverageMovePart(ctx context.Context, part MovePart) error {
 // VerifyCoverageMovePartWithReceipt binds a successful upload checksum to the
 // file the verifier scans. A zero stamp selects full checksum verification.
 func VerifyCoverageMovePartWithReceipt(ctx context.Context, part MovePart, stamp filestamp.Stamp) error {
+	return verifyCoverageMovePart(part, func(visit func(uint32, int64, uint32, []byte, bool) error) error {
+		return v2part.ReadNameRecords(ctx, part.Path, part.Descriptor, stamp, visit)
+	})
+}
+
+// VerifyCoverageMovePartFrom applies the same coverage checks to a streamed
+// SST. A successful scan still requires the caller's whole-file checksum.
+func VerifyCoverageMovePartFrom(ctx context.Context, part MovePart, file sstable.ReadableFile) error {
+	return verifyCoverageMovePart(part, func(visit func(uint32, int64, uint32, []byte, bool) error) error {
+		return v2part.ReadNameRecordsFrom(ctx, file, part.Descriptor, visit)
+	})
+}
+
+func verifyCoverageMovePart(part MovePart, read func(func(uint32, int64, uint32, []byte, bool) error) error) error {
 	d := part.Descriptor
 	if d.DictGeneration != 0 || part.Dictionary != nil || len(d.VShards) == 0 {
 		return errors.New("coverage mount requires exact name-keyed parts")
@@ -132,7 +147,7 @@ func VerifyCoverageMovePartWithReceipt(ctx context.Context, part MovePart, stamp
 	var order uint64
 	var seenName, envelope, summary bool
 	minOrder, maxOrder := d.Source.MinOrder, d.Source.MaxOrder
-	err = v2part.ReadNameRecords(ctx, part.Path, d, stamp, func(archive uint32, slot int64, ordinal uint32, data []byte, newName bool) error {
+	err = read(func(archive uint32, slot int64, ordinal uint32, data []byte, newName bool) error {
 		if newName {
 			if seenName && !envelope {
 				return errors.New("mounted record lacks metadata")

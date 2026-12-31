@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2daemon"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 type donorManifestPage struct {
@@ -89,6 +90,14 @@ func serveMoveFiles(w http.ResponseWriter, r *http.Request, dir string, sizes ma
 		}
 		total += n
 	}
+	if r.URL.Query().Get("stream") == "1" {
+		w.Header().Set("Content-Type", v2daemon.MoveStreamType)
+		w.Header().Set("Content-Length", strconv.FormatInt(total+int64(len(ids)*v2daemon.MoveStreamFrameBytes), 10))
+		if err := serveStreamedMoveFiles(w, dir, ids, sizes); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return
+	}
 	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
 	for _, id := range ids {
 		n := sizes[id]
@@ -101,4 +110,59 @@ func serveMoveFiles(w http.ResponseWriter, r *http.Request, dir string, sizes ma
 			panic(http.ErrAbortHandler)
 		}
 	}
+}
+
+func serveStreamedMoveFiles(w io.Writer, dir string, ids []string, sizes map[string]int64) (err error) {
+	type moveFile struct {
+		file  *os.File
+		size  int64
+		index int
+	}
+	var data []moveFile
+	defer func() {
+		for _, entry := range data {
+			err = errors.Join(err, entry.file.Close())
+		}
+	}()
+	for index, id := range ids {
+		size := sizes[id]
+		file, err := openPinnedPart(dir, id, size)
+		if err != nil {
+			return err
+		}
+		var first [1]byte
+		if size > 0 && size <= v2part.MaxDescriptorBytes {
+			if _, err := file.ReadAt(first[:], 0); err != nil {
+				return errors.Join(err, file.Close())
+			}
+		}
+		if first[0] == '{' {
+			// Bind descriptors before sending the corresponding data files.
+			err := v2daemon.WriteMoveFrame(w, index, 0)
+			if err == nil {
+				_, err = io.CopyN(w, file, size)
+			}
+			if err := errors.Join(err, file.Close()); err != nil {
+				return err
+			}
+			continue
+		}
+		data = append(data, moveFile{file, size, index})
+	}
+	for _, entry := range data {
+		tail := v2part.MoveSSTTail(entry.file, entry.size)
+		if err := v2daemon.WriteMoveFrame(w, entry.index, tail); err != nil {
+			return err
+		}
+		end := entry.size - int64(tail)
+		if tail != 0 {
+			if _, err := io.CopyN(w, io.NewSectionReader(entry.file, end, int64(tail)), int64(tail)); err != nil {
+				return err
+			}
+		}
+		if _, err := io.CopyN(w, entry.file, end); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -21,7 +21,11 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func coverageMoveFiles(t *testing.T, prefix string) ([]byte, v2part.Descriptor, uint64) {
+type coverageMoveLayout struct {
+	first, last, tail int
+}
+
+func coverageMoveFiles(t *testing.T, prefix string, count int) ([]byte, v2part.Descriptor, coverageMoveLayout) {
 	t.Helper()
 	root := t.TempDir()
 	donor, err := Open(root, Config{Layer: 3, Producers: 1, Shards: 1, SealInterval: time.Hour})
@@ -30,7 +34,11 @@ func coverageMoveFiles(t *testing.T, prefix string) ([]byte, v2part.Descriptor, 
 	}
 	t.Cleanup(func() { _ = donor.Close() })
 	var apps []Application
-	for i, suffix := range []string{"a", "b", "c"} {
+	for i := range count {
+		suffix := fmt.Sprintf("%04d", i)
+		if count == 3 {
+			suffix = string(rune('a' + i))
+		}
 		name := v2part.ID(prefix + "." + suffix)
 		policy, err := v2core.EncodeRollupPolicy(v2core.RollupPolicy{
 			Name: name, Group: "test",
@@ -69,8 +77,8 @@ func coverageMoveFiles(t *testing.T, prefix string) ([]byte, v2part.Descriptor, 
 		t.Fatal(err)
 	}
 	d, err := v2part.ParseDescriptor(b)
-	if err != nil || len(d.VShards) != 3 {
-		t.Fatalf("want three distinct vshards, got %v: %v", d.VShards, err)
+	if err != nil || count == 3 && len(d.VShards) != 3 {
+		t.Fatalf("unexpected descriptor vshards %v: %v", d.VShards, err)
 	}
 	f, err := os.Open(files[0].Path)
 	if err != nil {
@@ -87,16 +95,21 @@ func coverageMoveFiles(t *testing.T, prefix string) ([]byte, v2part.Descriptor, 
 	}
 	defer table.Close()
 	layout, err := table.Layout()
-	if err != nil || len(layout.Data) == 0 {
+	if err != nil || len(layout.Data) == 0 || count > 3 && len(layout.Data) < 2 {
 		t.Fatalf("want at least one SST data block: %v", err)
 	}
-	first := layout.Data[0]
-	return sst, d, first.Offset + first.Length/2
+	first, last := layout.Data[0], layout.Data[len(layout.Data)-1]
+	tail := len(sst) - int(table.Properties.DataSize)
+	return sst, d, coverageMoveLayout{
+		first: int(first.Offset + first.Length/2),
+		last:  int(last.Offset + last.Length/2),
+		tail:  tail,
+	}
 }
 
 func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
-	sst, descriptor, dataOffset := coverageMoveFiles(t, "mount")
-	goodSST, goodDescriptor, _ := coverageMoveFiles(t, "other")
+	sst, descriptor, layout := coverageMoveFiles(t, "mount", 3)
+	goodSST, goodDescriptor, _ := coverageMoveFiles(t, "other", 3)
 	goodSidecar, err := goodDescriptor.MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
@@ -119,50 +132,7 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			d := descriptor
-			transfer := sst
-			switch tc.name {
-			case "SST-data-block":
-				// The transfer SHA-256 must pass. The original Pebble block
-				// checksum must still reject the changed data.
-				transfer = bytes.Clone(sst)
-				transfer[dataOffset] ^= 1
-				d.SHA256 = sha256.Sum256(transfer)
-			case "undeclared-vshard", "bad-first", "bad-last":
-				// Keep both key bounds valid so the full walk must find the omitted interior shard.
-				d.VShards = []uint16{d.VShards[0], d.VShards[2]}
-			case "archive-policy":
-				d.Coverage.Policies = slices.Clone(d.Coverage.Policies)
-				policy := &d.Coverage.Policies[0]
-				var config sealrollup.Config
-				if err := json.Unmarshal(policy.Definition, &config); err != nil {
-					t.Fatal(err)
-				}
-				config.Method = sealrollup.Last
-				var err error
-				policy.Definition, err = json.Marshal(config)
-				if err != nil {
-					t.Fatal(err)
-				}
-				policy.Digest = sha256.Sum256(policy.Definition)
-			case "record-order":
-				d.Source.MinOrder++
-			}
-			sidecar, err := d.MarshalBinary()
-			if err != nil {
-				t.Fatal(err)
-			}
-			body := transfer
-			switch tc.name {
-			case "SST-body":
-				body = bytes.Clone(sst)
-				body[len(body)/4] ^= 1
-			case "truncation":
-				body = sst[:len(sst)-1]
-			case "descriptor":
-				// Give the corrupted file a matching transfer digest. It must still fail descriptor admission.
-				sidecar[0] ^= 1
-			}
+			transfer, body, sidecar := corruptCoverageMove(t, tc.name, sst, descriptor, layout.first)
 
 			admin, target, _ := moveProgressFixture(t)
 			fenced := false
@@ -278,6 +248,57 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 	}
 }
 
+func corruptCoverageMove(t *testing.T, name string, sst []byte, d v2part.Descriptor, offset int) (transfer, body, sidecar []byte) {
+	t.Helper()
+	transfer = sst
+	switch name {
+	case "SST-data-block", "last-block-last-file":
+		// The transfer SHA-256 must pass. The original Pebble block
+		// checksum must still reject the changed data.
+		transfer = bytes.Clone(sst)
+		transfer[offset] ^= 1
+		d.SHA256 = sha256.Sum256(transfer)
+	case "undeclared-vshard", "bad-first", "bad-last":
+		// Keep both key bounds valid so the full walk must find the omitted interior shard.
+		d.VShards = []uint16{d.VShards[0], d.VShards[2]}
+	case "archive-policy":
+		d.Coverage.Policies = slices.Clone(d.Coverage.Policies)
+		policy := &d.Coverage.Policies[0]
+		var config sealrollup.Config
+		if err := json.Unmarshal(policy.Definition, &config); err != nil {
+			t.Fatal(err)
+		}
+		config.Method = sealrollup.Last
+		var err error
+		policy.Definition, err = json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy.Digest = sha256.Sum256(policy.Definition)
+	case "record-order":
+		d.Source.MinOrder++
+	}
+	sidecar, err := d.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = transfer
+	switch name {
+	case "SST-body":
+		body = bytes.Clone(sst)
+		body[len(body)/4] ^= 1
+	case "truncation":
+		body = sst[:len(sst)-1]
+	case "wire-digest":
+		body = bytes.Clone(transfer)
+		body[len(body)-13] ^= 1 // Footer padding is outside Pebble's block checksums.
+	case "descriptor":
+		// Give the corrupted file a matching transfer digest. It must still fail descriptor admission.
+		sidecar[0] ^= 1
+	}
+	return transfer, body, sidecar
+}
+
 func alterSSTAfterReceipt(t *testing.T, path string, sst []byte) {
 	t.Helper()
 	info, err := os.Stat(path)
@@ -300,7 +321,7 @@ func alterSSTAfterReceipt(t *testing.T, path string, sst []byte) {
 }
 
 func TestCoverageMoveJournalValidation(t *testing.T) {
-	sst, descriptor, dataOffset := coverageMoveFiles(t, "journal")
+	sst, descriptor, layout := coverageMoveFiles(t, "journal", 3)
 	for _, tc := range []struct {
 		name      string
 		split     bool
@@ -314,7 +335,7 @@ func TestCoverageMoveJournalValidation(t *testing.T) {
 			d, body := descriptor, sst
 			if !tc.split {
 				body = bytes.Clone(sst)
-				body[dataOffset] ^= 1
+				body[layout.first] ^= 1
 				d.SHA256 = sha256.Sum256(body)
 			}
 			sidecar, err := d.MarshalBinary()

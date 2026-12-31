@@ -297,6 +297,31 @@ func ReadNameRecords(ctx context.Context, path string, expected Descriptor, stam
 	return read(ctx, path, &expected, stamp, nil, nil, visit)
 }
 
+// ReadNameRecordsFrom walks a staged name-keyed SST through a caller-supplied
+// reader. The caller must bind all bytes read here to the transfer checksum.
+func ReadNameRecordsFrom(ctx context.Context, file sstable.ReadableFile, expected Descriptor, visit func(uint32, int64, uint32, []byte, bool) error) (err error) {
+	if expected.DictGeneration != 0 {
+		return errors.Join(errors.New("expected a name-keyed part"), file.Close())
+	}
+	if err := expected.Validate(); err != nil {
+		return errors.Join(err, file.Close())
+	}
+	r, err := openPartReader(file)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, r.Close()) }()
+	return scanPartRecords(ctx, r, &expected, nil, nil, visit)
+}
+
+func openPartReader(file sstable.ReadableFile) (*sstable.Reader, error) {
+	readable, err := sstable.NewSimpleReadable(file)
+	if err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	return sstable.NewReader(readable, sstable.ReaderOptions{})
+}
+
 func read(ctx context.Context, path string, expected *Descriptor, stamp filestamp.Stamp, visit func(Key, []byte) error, visitKey func(Key) error, visitName func(uint32, int64, uint32, []byte, bool) error) (err error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -327,11 +352,7 @@ func read(ctx context.Context, path string, expected *Descriptor, stamp filestam
 	if visitName != nil {
 		file = &sequentialPartFile{File: f}
 	}
-	readable, err := sstable.NewSimpleReadable(file)
-	if err != nil {
-		return errors.Join(err, f.Close())
-	}
-	r, err := sstable.NewReader(readable, sstable.ReaderOptions{})
+	r, err := openPartReader(file)
 	if err != nil {
 		return err
 	}
@@ -343,6 +364,10 @@ func read(ctx context.Context, path string, expected *Descriptor, stamp filestam
 			}
 		}()
 	}
+	return scanPartRecords(ctx, r, expected, visit, visitKey, visitName)
+}
+
+func scanPartRecords(ctx context.Context, r *sstable.Reader, expected *Descriptor, visit func(Key, []byte) error, visitKey func(Key) error, visitName func(uint32, int64, uint32, []byte, bool) error) (err error) {
 	if r.Properties.NumRangeDeletions != 0 || r.Properties.NumRangeKeys() != 0 {
 		return errors.New("range mutations in portable part")
 	}
@@ -454,6 +479,35 @@ func read(ctx context.Context, path string, expected *Descriptor, stamp filestam
 	}
 	return nil
 }
+
+const MaxMoveSSTTail = 4 << 20
+
+// MoveSSTTail gets the size of the index and metadata following the point
+// blocks in a portable RocksDBv2 table. Older or unfamiliar layouts use the
+// ordinary whole-file transfer. The caller retains the file.
+func MoveSSTTail(f *os.File, size int64) int {
+	r, err := openPartReader(borrowedPartFile{f})
+	if err != nil {
+		return 0
+	}
+	defer r.Close()
+	format, err := r.TableFormat()
+	data := r.Properties.DataSize
+	if err != nil || format != sstable.TableFormatRocksDBv2 || r.Properties.IndexPartitions != 0 ||
+		r.Properties.NumRangeDeletions != 0 || r.Properties.NumRangeKeys() != 0 ||
+		data == 0 || data >= uint64(size) {
+		return 0
+	}
+	tail := size - int64(data)
+	if tail < 53 || tail > MaxMoveSSTTail {
+		return 0
+	}
+	return int(tail)
+}
+
+type borrowedPartFile struct{ *os.File }
+
+func (borrowedPartFile) Close() error { return nil }
 
 // sequentialPartFile batches adjacent Pebble reads on the already opened file.
 // Pebble still decodes and checksums each block separately.
