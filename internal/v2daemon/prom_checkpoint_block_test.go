@@ -1,6 +1,8 @@
 package v2daemon
 
 import (
+	"bufio"
+	"crypto/sha256"
 	"io"
 	"math"
 	"os"
@@ -65,13 +67,21 @@ func TestPrometheusS3FullCheckpointRealBlock(t *testing.T) {
 	full, err := p.readFullCheckpoint(t.Context(), base)
 	require(t, err)
 	defer full.image.close()
-	restored := checkpointBlockStore(t.TempDir())
+	restored := checkpointBlockStore("")
 	restored.id = p.id
 	require(t, restored.applyFullCheckpoint(t.Context(), full))
-	encoded, err := restored.encodeFullCheckpoint(t.Context(), p.checkpointScope, frontier.Checkpoint, manifest, anchor)
+	// Check the canonical restored body against the original image trailer.
+	// The publisher and reader have already checked the complete image digest.
+	hash := sha256.New()
+	out := &promCheckpointImageOutput{buf: bufio.NewWriterSize(hash, promCheckpointImageBuffer)}
+	writeFullCheckpointHeader(out, p.checkpointScope, restored.id, frontier.Checkpoint, restored.checkpointChain, manifest, anchor)
+	restored.writeFullCheckpointState(out)
+	require(t, out.err)
+	require(t, out.buf.Flush())
+	var want v2part.Digest
+	_, err = image.ReadAt(want[:], image.Size()-sha256.Size)
 	require(t, err)
-	defer encoded.close()
-	if encoded.Size() != image.Size() || encoded.digest != image.digest {
+	if v2part.Digest(hash.Sum(nil)) != want {
 		t.Fatal("restored state and boundary do not encode to the original image")
 	}
 	for i, key := range restored.latest.keys {
