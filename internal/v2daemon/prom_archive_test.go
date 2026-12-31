@@ -99,15 +99,18 @@ func TestPrometheusArchiveCrash(t *testing.T) {
 
 	t.Parallel()
 	base := []archiveBitSample{{archiveTestDay - 1, 1 << 63}, {archiveTestDay, archiveTestStale}}
+	seed := archiveTestConfig(t.TempDir())
+	for _, sample := range base {
+		p := openArchiveTest(t, seed)
+		archiveTestWrite(t, p, sample.ts, sample.bits)
+		closeArchiveTest(t, p)
+	}
 	for _, boundary := range []string{"head", "sealed", "before-rename", "after-rename", "term-before-rename", "term-after-rename"} {
 		t.Run(boundary, func(t *testing.T) {
 			root := t.TempDir()
+			// Each child mutates a private copy of the same two sealed inputs.
+			require(t, os.CopyFS(filepath.Join(root, "prometheus"), os.DirFS(filepath.Join(seed.Path, "prometheus"))))
 			cfg := archiveTestConfig(root)
-			for _, sample := range base {
-				p := openArchiveTest(t, cfg)
-				archiveTestWrite(t, p, sample.ts, sample.bits)
-				closeArchiveTest(t, p)
-			}
 			log, err := os.Create(filepath.Join(t.TempDir(), "child.log"))
 			if err != nil {
 				t.Fatal(err)

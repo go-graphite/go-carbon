@@ -178,6 +178,7 @@ func compactExpiryReplies(t *testing.T, r *prompart.Reader, tail bool) []sealRet
 }
 
 func TestPrometheusManagedCompactExpiryRecoveryAndHolds(t *testing.T) {
+	t.Parallel()
 	x := makeCompactExpiryFixture(t, true)
 	p := x.p
 	base := p.journalLease.CheckpointFrontier()
@@ -378,6 +379,7 @@ func TestPrometheusManagedCompactExpiryRecoveryAndHolds(t *testing.T) {
 }
 
 func TestPrometheusManagedCompactExpiryQuarantinesChangedGeneration(t *testing.T) {
+	t.Parallel()
 	x := makeCompactExpiryFixture(t, false)
 	p := x.p
 	before := p.journalLease.CheckpointFrontier().Base
@@ -449,6 +451,7 @@ func TestPrometheusManagedCompactExpiryQuarantinesChangedGeneration(t *testing.T
 }
 
 func TestPrometheusManagedCompactExpiryPreservesLiveSuffix(t *testing.T) {
+	t.Parallel()
 	x := makeCompactExpiryFixture(t, true)
 	appendIncrementTestBatch(t, x.p, compactExpiryLiveMS+40, 0x4014000000000000)
 	require(t, x.p.Close())

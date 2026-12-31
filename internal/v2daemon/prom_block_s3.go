@@ -92,7 +92,7 @@ func (p *PrometheusStore) verifyArchivedPublications(ctx context.Context) error 
 	return nil
 }
 
-func (p *PrometheusStore) startBlockPublication(manualCatalog bool) {
+func (p *PrometheusStore) startBlockPublication(manualCatalog bool, interval, compactRetryDelay time.Duration) {
 	outbox := p.blockPublication
 	if outbox == nil {
 		return
@@ -111,7 +111,7 @@ func (p *PrometheusStore) startBlockPublication(manualCatalog bool) {
 	}
 	if p.archive.compact != nil && !manualCatalog {
 		compactDone = make(chan struct{})
-		go p.runCompactCatalog(ctx, compactDone)
+		go p.runCompactCatalog(ctx, compactDone, compactRetryDelay)
 	}
 	outbox.stop = func() {
 		cancel()
@@ -123,9 +123,12 @@ func (p *PrometheusStore) startBlockPublication(manualCatalog bool) {
 			<-compactDone
 		}
 	}
+	if interval == 0 {
+		interval = time.Second
+	}
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(time.Second)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			if err := p.publishCompletedSeals(ctx, outbox.target.Load()); err != nil && ctx.Err() == nil {

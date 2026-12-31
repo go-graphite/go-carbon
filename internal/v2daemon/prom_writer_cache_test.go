@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
@@ -89,8 +90,10 @@ func TestPrometheusWriterSealCacheRecovery(t *testing.T) {
 }
 
 func TestPrometheusWriterSealCacheReadsEvictedLiveSeal(t *testing.T) {
+	t.Parallel()
 	objects, cfg := checkpointStoreTest(t)
 	cfg.SealMaxRows = 1
+	cfg.blockPublishInterval = time.Millisecond
 	cfg.RetireJournal = true
 	cfg.WriterSealCacheBytes = 1
 	p := openJournalTestStore(t, cfg)

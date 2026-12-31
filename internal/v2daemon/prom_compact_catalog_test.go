@@ -23,6 +23,7 @@ const compactTestPrefix = "compact-test"
 const compactTestPointer = "prom-query-catalog-v1/" + compactTestPrefix + "/current"
 
 func TestPrometheusCompactCatalogRestart(t *testing.T) {
+	t.Parallel()
 	objects, cfg := checkpointStoreTest(t)
 	cfg.CompactCatalogPrefix = compactTestPrefix
 	cfg.Archive = &PrometheusArchivePolicy{Interval: time.Hour}
@@ -127,6 +128,7 @@ func TestPrometheusCompactCatalogRestart(t *testing.T) {
 	third := writeSeal(want[3])
 	fourth := writeSeal(want[4])
 	failNext.Store(true)
+	fast.compactRetryDelay = time.Millisecond
 	p = openJournalTestStore(t, fast)
 	waitCompactCatalog(t, p, fourth)
 	archiveTestRead(t, p, want...)
