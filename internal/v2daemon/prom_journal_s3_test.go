@@ -39,25 +39,27 @@ type journalObject struct {
 }
 
 type journalObjectTestServer struct {
-	mu                 sync.Mutex
-	objects            map[string]journalObject
-	put                func(http.ResponseWriter, *http.Request, func())
-	checkpointPut      func(http.ResponseWriter, *http.Request, []byte, func())
-	gets               []string
-	lists              []string
-	listHook           func(http.ResponseWriter, *http.Request) bool // Runs with mu held.
-	deleteErrors       map[string]string
-	deleteOmit         map[string]bool
-	deleteReplace      map[string]journalObject
-	ignoreDeleteETags  bool
-	checksumHeadPrefix string
-	deleteCalls        int
-	deleteKeys         []string
-	serverTime         time.Time
-	versioning         string
-	objectLock         bool
-	lifecycle          string
-	copyFrom           *journalObjectTestServer
+	mu                  sync.Mutex
+	objects             map[string]journalObject
+	put                 func(http.ResponseWriter, *http.Request, func())
+	checkpointPut       func(http.ResponseWriter, *http.Request, []byte, func())
+	gets                []string
+	lists               []string
+	listHook            func(http.ResponseWriter, *http.Request) bool // Runs with mu held.
+	deleteErrors        map[string]string
+	deleteOmit          map[string]bool
+	deleteReplace       map[string]journalObject
+	ignoreDeleteETags   bool
+	ignoreCopyCondition bool
+	checksumHeadPrefix  string
+	checksumHeads       []string
+	deleteCalls         int
+	deleteKeys          []string
+	serverTime          time.Time
+	versioning          string
+	objectLock          bool
+	lifecycle           string
+	copyFrom            *journalObjectTestServer
 }
 
 // Snapshot only the object map. Fault cases clone any body they mutate.
@@ -176,6 +178,7 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 			r.Header.Get("X-Amz-Checksum-Mode") == "ENABLED" {
 			w.Header().Set("X-Amz-Checksum-Sha256", current.checksum)
 			w.Header().Set("X-Amz-Checksum-Type", "FULL_OBJECT")
+			s.checksumHeads = append(s.checksumHeads, key)
 		}
 		w.Header().Set("ETag", current.etag)
 		w.Header().Set("Last-Modified", current.modified.UTC().Format(http.TimeFormat))
@@ -209,7 +212,7 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		_, _ = w.Write(current.data)
 	case http.MethodPut:
 		if match := r.Header.Get("If-Match"); match != "" && (!exists || current.etag != match) ||
-			r.Header.Get("If-None-Match") == "*" && exists {
+			r.Header.Get("If-None-Match") == "*" && exists && (r.Header.Get("X-Amz-Copy-Source") == "" || !s.ignoreCopyCondition) {
 			journalObjectError(w, 412, "PreconditionFailed")
 			return
 		}

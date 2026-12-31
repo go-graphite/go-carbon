@@ -108,7 +108,7 @@ func (r *IntakeReclaimer) SyncCompactCatalog(ctx context.Context) error {
 			break
 		}
 		group.Go(func() error {
-			_, err := m.publisher.copyCatalogObjectTo(work, m.destination, obj.Source, obj.Destination)
+			_, err := m.publisher.copyCatalogObjectTo(work, m.destination, obj.Source, obj.Destination, obj.StorageClass)
 			if err != nil && !compactPreconditionFailed(err) {
 				return fmt.Errorf("copy compact catalog object %q: %w", obj.Destination, err)
 			}
@@ -127,7 +127,7 @@ func (r *IntakeReclaimer) SyncCompactCatalog(ctx context.Context) error {
 func (m *compactProofReclaimer) probeConditionalCopy(ctx context.Context, source string) (err error) {
 	token := source[strings.LastIndexByte(source, '/')+1:]
 	key := catalogRoot + m.copyPrefix + "/conditional-probe/" + token
-	out, err := m.publisher.copyCatalogObjectTo(ctx, m.destination, source, key)
+	out, err := m.publisher.copyCatalogObjectTo(ctx, m.destination, source, key, "")
 	if err != nil {
 		return fmt.Errorf("probe compact mirror CopyObject: %w", err)
 	}
@@ -159,7 +159,7 @@ func (m *compactProofReclaimer) probeConditionalCopy(ctx context.Context, source
 	if string(raw) != token {
 		return errors.New("compact mirror copy probe identity changed")
 	}
-	_, err = m.publisher.copyCatalogObjectTo(ctx, m.destination, source, key)
+	_, err = m.publisher.copyCatalogObjectTo(ctx, m.destination, source, key, "")
 	if !compactPreconditionFailed(err) {
 		return errors.Join(errors.New("compact mirror CopyObject did not enforce If-None-Match"), err)
 	}

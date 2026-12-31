@@ -2,11 +2,11 @@ package v2daemon
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -14,14 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
-func compactDriverFixture(t *testing.T) (source, mirror *journalObjectTestServer, fixture, public PrometheusConfig, ignoreCopyCondition *atomic.Bool) {
+func compactDriverFixture(t *testing.T) (source, mirror *journalObjectTestServer, fixture, public PrometheusConfig) {
 	t.Helper()
 	var destination atomic.Pointer[journalObjectTestServer]
-	ignoreCopyCondition = &atomic.Bool{}
 	wrapMirror := func(primary http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/mirror" && !strings.HasPrefix(r.URL.Path, "/mirror/") {
@@ -30,32 +30,6 @@ func compactDriverFixture(t *testing.T) (source, mirror *journalObjectTestServer
 			}
 			replica := destination.Load()
 			r.URL.Path = "/archive" + strings.TrimPrefix(r.URL.Path, "/mirror")
-			if copySource := r.Header.Get("X-Amz-Copy-Source"); copySource != "" {
-				from, err := url.PathUnescape(copySource)
-				if err != nil || !strings.HasPrefix(from, "archive/") {
-					journalObjectError(w, 400, "InvalidArgument")
-					return
-				}
-				source.mu.Lock()
-				object, found := source.objects[strings.TrimPrefix(from, "archive/")]
-				source.mu.Unlock()
-				if !found {
-					journalObjectError(w, 404, "NoSuchKey")
-					return
-				}
-				key := strings.TrimPrefix(r.URL.Path, "/archive/")
-				replica.mu.Lock()
-				defer replica.mu.Unlock()
-				if _, exists := replica.objects[key]; exists && r.Header.Get("If-None-Match") == "*" && !ignoreCopyCondition.Load() {
-					journalObjectError(w, 412, "PreconditionFailed")
-					return
-				}
-				object.etag = `"mirror-` + strings.Trim(object.etag, `"`) + `"`
-				object.modified = replica.serverTime
-				replica.objects[key] = object
-				fmt.Fprintf(w, "<CopyObjectResult><ETag>%s</ETag></CopyObjectResult>", object.etag)
-				return
-			}
 			replica.ServeHTTP(w, r)
 		})
 	}
@@ -74,11 +48,11 @@ func compactDriverFixture(t *testing.T) (source, mirror *journalObjectTestServer
 	public.RequireManagedCompact = true
 	public.CompactMirror, public.CompactStock = &read, &fixture.reclaim.budget
 	public.reclaim = nil
-	return source, mirror, fixture, public, ignoreCopyCondition
+	return source, mirror, fixture, public
 }
 
 func TestPrometheusManagedCompactPublicStartup(t *testing.T) {
-	source, mirror, fixture, public, ignoreCopyCondition := compactDriverFixture(t)
+	source, mirror, fixture, public := compactDriverFixture(t)
 	advance := func() {
 		source.advanceRetentionTime(2 * time.Second)
 		mirror.advanceRetentionTime(2 * time.Second)
@@ -131,8 +105,8 @@ func TestPrometheusManagedCompactPublicStartup(t *testing.T) {
 		{"primary ignores batch ETags", "did not reject a wrong per-object delete ETag", source, func(s *journalObjectTestServer, b bool) {
 			s.ignoreDeleteETags = b
 		}},
-		{"mirror ignores conditional copy", "did not enforce If-None-Match", mirror, func(_ *journalObjectTestServer, b bool) {
-			ignoreCopyCondition.Store(b)
+		{"mirror ignores conditional copy", "did not enforce If-None-Match", mirror, func(s *journalObjectTestServer, b bool) {
+			s.ignoreCopyCondition = b
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -163,7 +137,7 @@ func TestPrometheusManagedCompactPublicStartup(t *testing.T) {
 }
 
 func TestPrometheusManagedCompactPublicDriver(t *testing.T) {
-	source, mirror, fixture, public, _ := compactDriverFixture(t)
+	source, mirror, fixture, public := compactDriverFixture(t)
 	advance := func(d time.Duration) {
 		source.advanceRetentionTime(d)
 		mirror.advanceRetentionTime(d)
@@ -314,5 +288,110 @@ func TestPrometheusManagedCompactPublicDriver(t *testing.T) {
 		}) {
 			t.Fatalf("compact expiry changed the live suffix: %v", series.Samples)
 		}
+	}
+}
+
+func TestPrometheusScheduledCompactCopyPreservesTier(t *testing.T) {
+	source, mirror, fixture, _ := compactDriverFixture(t)
+	fixture.CompactDataStorageClass = types.StorageClassGlacierIr
+	p := openJournalTestStore(t, fixture)
+	publishCompactReclaimArchive(t, p, 3, 4)
+	require(t, p.publishCompactCheckpoint(t.Context()))
+
+	type reads struct{ gets, heads []string }
+	type bucket struct {
+		server *journalObjectTestServer
+		prefix string
+	}
+	buckets := []bucket{
+		{source, compactTestPrefix},
+		{mirror, fixture.reclaim.destination.CatalogPrefix},
+	}
+	for i := range buckets {
+		b := &buckets[i]
+		b.prefix = "prom-pub-v1/" + hex.EncodeToString([]byte("prom-query-catalog-v1/"+b.prefix+"/generation/"))
+		b.server.mu.Lock()
+		b.server.checksumHeadPrefix = b.prefix
+		b.server.gets = nil
+		b.server.checksumHeads = nil
+		b.server.mu.Unlock()
+	}
+	isSample := func(key, prefix string) bool {
+		shard, ok := strings.CutPrefix(key, prefix)
+		_, kind, hasKind := strings.Cut(shard, "/")
+		return ok && hasKind && strings.HasPrefix(kind, "data/")
+	}
+	mirrorBeforeCopy := mirror.snapshot()
+	copied := make(chan []reads, 1)
+	var once sync.Once
+	setCheckpointTestHook(source, func(_ http.ResponseWriter, r *http.Request, raw []byte, persist func()) {
+		persist()
+		if r.URL.Path != "/archive/"+compactLooseRegistry {
+			return
+		}
+		var receipt struct {
+			Compact struct {
+				Mirror prompart.CompactCatalogCopyReceipt
+			}
+		}
+		if json.Unmarshal(raw, &receipt) == nil && receipt.Compact.Mirror.Through == 4 {
+			once.Do(func() {
+				var observed []reads
+				for _, b := range buckets {
+					b.server.mu.Lock()
+					observed = append(observed, reads{slices.Clone(b.server.gets), slices.Clone(b.server.checksumHeads)})
+					b.server.mu.Unlock()
+				}
+				copied <- observed
+			})
+		}
+	})
+	t.Cleanup(func() { setCheckpointTestHook(source, nil) })
+	// Start the same maintenance worker after fixture recovery, so its
+	// receipt brackets the copy independently of startup and later sweeps.
+	p.copyCompact = true
+	p.startRemoteRetention()
+	var observed []reads
+	select {
+	case observed = <-copied:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduled retention did not copy and verify the new mirror root")
+	}
+	p.blockPublication.stop()
+	for i, b := range buckets {
+		for _, key := range observed[i].gets {
+			if isSample(key, b.prefix) {
+				t.Errorf("mirror verification fetched sample body %s", key)
+			}
+		}
+		found := false
+		for key := range b.server.snapshot() {
+			if isSample(key, b.prefix) {
+				found = true
+				if !slices.Contains(observed[i].heads, key) {
+					t.Errorf("mirror verification missed checksum HEAD for %s", key)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("fixture has no compact sample objects")
+		}
+	}
+	var copiedSamples int
+	for key, object := range mirror.snapshot() {
+		if _, exists := mirrorBeforeCopy[key]; exists {
+			continue
+		}
+		want := ""
+		if isSample(key, buckets[1].prefix) {
+			want = string(types.StorageClassGlacierIr)
+			copiedSamples++
+		}
+		if object.storageClass != want {
+			t.Errorf("mirror object %s storage class = %q, want %q", key, object.storageClass, want)
+		}
+	}
+	if copiedSamples == 0 {
+		t.Fatal("scheduled copy did not create any mirror sample objects")
 	}
 }

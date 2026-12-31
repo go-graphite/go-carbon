@@ -475,14 +475,14 @@ func (p *S3BlockPublisher) copyCatalogPart(ctx context.Context, source, shard st
 }
 
 func (p *S3BlockPublisher) copyCatalogObject(ctx context.Context, sourceKey, key string) error {
-	_, err := p.copyCatalogObjectTo(ctx, p.source, sourceKey, key)
+	_, err := p.copyCatalogObjectTo(ctx, p.source, sourceKey, key, "")
 	if err != nil && !uploadConflict(err) {
 		return fmt.Errorf("copy catalog object %q: %w", key, err)
 	}
 	return nil
 }
 
-func (p *S3BlockPublisher) copyCatalogObjectTo(ctx context.Context, destination *s3ReadSource, sourceKey, key string) (*s3.CopyObjectOutput, error) {
+func (p *S3BlockPublisher) copyCatalogObjectTo(ctx context.Context, destination *s3ReadSource, sourceKey, key string, class types.StorageClass) (*s3.CopyObjectOutput, error) {
 	call, cancel := context.WithTimeout(ctx, destination.timeout)
 	defer cancel()
 	select {
@@ -491,7 +491,7 @@ func (p *S3BlockPublisher) copyCatalogObjectTo(ctx context.Context, destination 
 		return nil, call.Err()
 	}
 	defer func() { <-p.slots }()
-	return destination.client.CopyObject(call, catalogCopyInput(p.source.bucket, destination.bucket, sourceKey, key, ""))
+	return destination.client.CopyObject(call, catalogCopyInput(p.source.bucket, destination.bucket, sourceKey, key, class))
 }
 
 func catalogCopyInput(sourceBucket, destinationBucket, sourceKey, key string, class types.StorageClass) *s3.CopyObjectInput {
