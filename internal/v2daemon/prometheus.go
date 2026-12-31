@@ -51,6 +51,8 @@ type PrometheusConfig struct {
 	checkpointStage       func(string)
 	retentionStage        func(string)
 	reclaim               *promRemoteReclaim
+	blockPublishInterval  time.Duration
+	compactRetryDelay     time.Duration
 
 	WriterSealCacheBytes              int64
 	IntakeCheckpointPrefix            string
@@ -459,7 +461,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		p.rates[tenant] = promTenantIngestionRates{}
 	}
 	manualRetention := cfg.reclaim != nil && cfg.reclaim.manual
-	p.startBlockPublication(manualRetention)
+	p.startBlockPublication(manualRetention, cfg.blockPublishInterval, cfg.compactRetryDelay)
 	if cfg.RemoteRetention.Enabled() && !manualRetention {
 		p.startRemoteRetention()
 	}

@@ -94,6 +94,7 @@ func compactProofDone(s *journalObjectTestServer) bool {
 }
 
 func TestPrometheusCompactLooseSlotFirstAndRecovery(t *testing.T) {
+	t.Parallel()
 	source, cfg, _ := compactReclaimFixture(t, 2, false)
 	mirror, mirrorRead := compactLooseMirror(t, source, &cfg)
 	stale := t.TempDir()
@@ -324,6 +325,7 @@ func TestPrometheusCompactLooseRetainsChangedChild(t *testing.T) {
 }
 
 func TestPrometheusCompactLooseCopyRootLastAndOldReader(t *testing.T) {
+	t.Parallel()
 	source, cfg, _ := compactReclaimFixture(t, 2, false)
 	mirror, mirrorRead := compactLooseMirror(t, source, &cfg)
 	p := openJournalTestStore(t, cfg)

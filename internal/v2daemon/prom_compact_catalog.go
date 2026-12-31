@@ -95,10 +95,13 @@ func (p *PrometheusStore) compactArchivePinned(last uint64) bool {
 	return p.archive.compact != nil && last > p.archive.compact.through.Load()
 }
 
-func (p *PrometheusStore) runCompactCatalog(ctx context.Context, done chan<- struct{}) {
+func (p *PrometheusStore) runCompactCatalog(ctx context.Context, done chan<- struct{}, retryDelay time.Duration) {
 	defer close(done)
 	catalog := p.archive.compact
-	delay := time.Second
+	if retryDelay == 0 {
+		retryDelay = time.Second
+	}
+	delay := retryDelay
 	for ctx.Err() == nil {
 		err := p.publishCompletedArchives(ctx)
 		if err == nil {
@@ -108,7 +111,7 @@ func (p *PrometheusStore) runCompactCatalog(ctx context.Context, done chan<- str
 			return
 		}
 		if err == nil {
-			delay = time.Second
+			delay = retryDelay
 			select {
 			case <-ctx.Done():
 			case <-catalog.wake:

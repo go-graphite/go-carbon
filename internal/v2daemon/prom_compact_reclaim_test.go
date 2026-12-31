@@ -388,6 +388,7 @@ func TestPrometheusCompactProofSamePDraftAfterTakeover(t *testing.T) {
 }
 
 func TestPrometheusCompactProofShardedPredecessor(t *testing.T) {
+	t.Parallel()
 	objects, cfg, prior := compactReclaimFixture(t, 2, true)
 	p := openJournalTestStore(t, cfg)
 	initial := objects.snapshot()
