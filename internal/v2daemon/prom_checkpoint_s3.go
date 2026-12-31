@@ -104,6 +104,7 @@ func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target u
 			return err
 		}
 		outbox.checkpoint.Store(last)
+		p.noteCompactCheckpoint(ctx, frontier, link, increment, raw)
 		frontier.Checkpoint, frontier.Digest = last, link.digest
 		if increment.Through != 0 {
 			frontier.Increment = increment
@@ -182,55 +183,120 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 	return p.restoreIntakeCheckpointSuffix(ctx, requireExisting, frontier)
 }
 
+// A cursor names both representations of the checkpoint chain. Legacy
+// links leave the newest compressed anchor unchanged.
+type promCheckpointCursor struct {
+	Through   uint64
+	Digest    v2part.Digest
+	Increment prompart.IntakeCheckpointIncrement
+}
+
+func checkpointCursor(frontier prompart.IntakeCheckpointFrontier) promCheckpointCursor {
+	return promCheckpointCursor{frontier.Checkpoint, frontier.Digest, frontier.Increment}
+}
+
+func checkpointBaseCursor(base prompart.IntakeCheckpointBase) promCheckpointCursor {
+	return promCheckpointCursor{Through: base.Through, Digest: base.Link}
+}
+
+type promCheckpointStep struct {
+	Before, After promCheckpointCursor
+	Manifest      v2part.Digest
+	Proof         prompart.IntakeRetiredLink
+}
+
+func checkpointStep(link promCheckpointLink, prior, current prompart.IntakeCheckpointIncrement, raw []byte, proof bool) promCheckpointStep {
+	step := promCheckpointStep{
+		Before:   promCheckpointCursor{link.first - 1, link.prior, prior},
+		After:    promCheckpointCursor{link.last, link.digest, prior},
+		Manifest: link.manifest,
+		Proof:    prompart.IntakeRetiredLink{Through: link.last, Digest: link.digest},
+	}
+	if current.Through != 0 {
+		step.After.Increment = current
+		step.Proof.Digest, step.Proof.Compressed = current.Digest, true
+	}
+	if proof {
+		step.Proof.First, step.Proof.Increment = link.first, current
+		if current.Through != 0 {
+			step.Proof.BodyDigest = current.Digest
+		} else {
+			step.Proof.BodyDigest = sha256.Sum256(raw)
+		}
+	}
+	return step
+}
+
+func (p *PrometheusStore) readCheckpointStep(ctx context.Context, at promCheckpointCursor, floor uint64,
+	codec *prompart.IntakeCheckpointCodec, local, proof bool,
+) (promCheckpointStep, []byte, error) {
+	if err := p.journalLease.Check(ctx); err != nil {
+		return promCheckpointStep{}, nil, err
+	}
+	if at.Increment.Through != 0 && at.Increment.Through <= floor {
+		return promCheckpointStep{}, nil, fmt.Errorf("%w: compressed checkpoint anchor crosses the full base", errPromCheckpoint)
+	}
+	last, prior := at.Through, at.Increment
+	pub := p.blockPublication.publisher
+	var current prompart.IntakeCheckpointIncrement
+	var raw []byte
+	var err error
+	if last == prior.Through {
+		current = prior
+		var body []byte
+		body, err = pub.ReadIntakeCheckpointIncrement(ctx, p.checkpointPrefix, p.id, current, promCheckpointLimit)
+		if err == nil {
+			prior, raw, err = codec.Decode(p.checkpointScope, current, body, promCheckpointLimit)
+		}
+	} else {
+		if local {
+			raw = p.readLocalCheckpointStep(at)
+		}
+		if raw == nil {
+			raw, err = pub.ReadIntakeCheckpoint(ctx, p.checkpointPrefix, p.id, last, at.Digest, promCheckpointLimit)
+		}
+	}
+	if err != nil {
+		return promCheckpointStep{}, nil, fmt.Errorf("read checkpoint through %d: %w", last, err)
+	}
+	link, err := parsePromCheckpointLink(raw, p.id, last)
+	if err != nil || link.digest != at.Digest || link.first-1 < floor || prior.Through >= link.first {
+		return promCheckpointStep{}, nil, fmt.Errorf("%w: S3 link through %d", errPromCheckpoint, last)
+	}
+	return checkpointStep(link, prior, current, raw, proof), raw, nil
+}
+
+func (p *PrometheusStore) readLocalCheckpointStep(at promCheckpointCursor) []byte {
+	raw, _, err := readPromCheckpoint(filepath.Join(p.checkpointDir(at.Through), promCheckpointName))
+	if err != nil {
+		return nil
+	}
+	link, err := parsePromCheckpointLink(raw, p.id, at.Through)
+	if err != nil || link.digest != at.Digest {
+		return nil
+	}
+	return raw
+}
+
 func (p *PrometheusStore) walkIntakeCheckpoints(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, visit func(prompart.IntakeRetiredLink, prompart.IntakeCheckpointIncrement, []byte) error) error {
-	outbox := p.blockPublication
 	var codec prompart.IntakeCheckpointCodec
 	defer codec.Close()
-	increment, floor := frontier.Increment, frontier.Base.Through
-	last, digest := frontier.Checkpoint, frontier.Digest
-	for last > floor {
-		if err := p.journalLease.Check(ctx); err != nil {
-			return err
-		}
-		if increment.Through != 0 && increment.Through <= floor {
-			return fmt.Errorf("%w: compressed checkpoint anchor crosses the full base", errPromCheckpoint)
-		}
-		var raw []byte
-		var bodyDigest v2part.Digest
-		var err error
-		ref := prompart.IntakeRetiredLink{Through: last, Digest: digest}
-		var current prompart.IntakeCheckpointIncrement
-		if last == increment.Through {
-			current = increment
-			bodyDigest = increment.Digest
-			ref.Digest, ref.Compressed = increment.Digest, true
-			var body []byte
-			body, err = outbox.publisher.ReadIntakeCheckpointIncrement(ctx, p.checkpointPrefix, p.id, increment, promCheckpointLimit)
-			if err == nil {
-				increment, raw, err = codec.Decode(p.checkpointScope, increment, body, promCheckpointLimit)
-			}
-		} else {
-			raw, err = outbox.publisher.ReadIntakeCheckpoint(ctx, p.checkpointPrefix, p.id, last, digest, promCheckpointLimit)
-		}
+	at, base := checkpointCursor(frontier), checkpointBaseCursor(frontier.Base)
+	for at.Through > base.Through {
+		step, raw, err := p.readCheckpointStep(ctx, at, base.Through, &codec, false, p.archive.compact != nil && p.reclaim != nil)
 		if err != nil {
-			return fmt.Errorf("read checkpoint through %d: %w", last, err)
-		}
-		link, err := parsePromCheckpointLink(raw, p.id, last)
-		if err != nil || link.digest != digest || link.first-1 < floor || increment.Through >= link.first {
-			return fmt.Errorf("%w: S3 link through %d", errPromCheckpoint, last)
-		}
-		if p.archive.compact != nil && p.reclaim != nil {
-			if !ref.Compressed {
-				bodyDigest = sha256.Sum256(raw)
-			}
-			ref.First, ref.BodyDigest, ref.Increment = link.first, bodyDigest, current
-		}
-		if err := visit(ref, current, raw); err != nil {
 			return err
 		}
-		last, digest = link.first-1, link.prior
+		var current prompart.IntakeCheckpointIncrement
+		if step.Proof.Compressed {
+			current = step.After.Increment
+		}
+		if err := visit(step.Proof, current, raw); err != nil {
+			return err
+		}
+		at = step.Before
 	}
-	if last != floor || digest != frontier.Base.Link || increment.Through != 0 {
+	if at != base {
 		return fmt.Errorf("%w: checkpoint suffix does not join the full base", errPromCheckpoint)
 	}
 	return nil
@@ -356,14 +422,14 @@ func (p *PrometheusStore) installIntakeCheckpoint(last uint64, raw []byte) error
 
 const promFullCheckpointName = "full-base"
 
-func installVerifiedCheckpoint(path string, raw []byte) error {
+func installVerifiedCheckpoint(path string, chunks ...[]byte) error {
 	temp := path + ".tmp"
 	f, err := os.OpenFile(temp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(temp)
-	if _, err = f.Write(raw); err == nil {
+	if err = writePromCheckpointChunks(f, chunks); err == nil {
 		err = filesync.File(f)
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
