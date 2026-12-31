@@ -788,55 +788,62 @@ func selectReadWindows(req prom.SelectRequest) *publicprom.ReadWindows {
 func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, req prom.SelectRequest, packFloats bool, windows *publicprom.ReadWindows) ([]prom.SelectSeries, error) {
 	var out []prom.SelectSeries
 	lease := selectmem.From(ctx)
-	if req.LabelsOnly {
-		merged := storage.NewMergeSeriesSet(sets, 0, storage.ChainedSeriesMerge)
-		for merged.Next() {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if err := selectmem.Grow(ctx, lease, &out, 1); err != nil {
-				return nil, err
-			}
-			out = append(out, prom.SelectSeries{Labels: merged.At().Labels()})
-		}
-		if err := errors.Join(ctx.Err(), merged.Err()); err != nil {
-			return nil, err
-		}
-		return out, nil
-	}
-	err := visitImportedSeries(ctx, sets, req.KeepSourceSeries, func(ls labels.Labels, points []sample, owned bool) error {
-		if windows != nil {
-			points = clipReadWindows(points, *windows)
-			if len(points) == 0 && !req.KeepSourceSeries {
-				return nil
-			}
-		}
+	err := visitMergedSelectRows(ctx, sets, req.LabelsOnly, req.KeepSourceSeries, windows, func(row prom.SelectSeries, owned bool) error {
 		if err := selectmem.Grow(ctx, lease, &out, 1); err != nil {
 			return err
 		}
 		if packFloats {
-			block, err := packSelectFloats(ctx, points)
+			block, err := packSelectFloats(ctx, row.Samples)
 			if err != nil {
 				return err
 			}
 			if block != nil {
-				out = append(out, prom.SelectSeries{Labels: ls, Packed: block})
+				row.Packed, row.Samples = block, nil
+				out = append(out, row)
 				return nil
 			}
 		}
-		// The decoder already detached single-source rows from its
-		// scratch. Copy only rows backed by the reusable merge buffer.
+		// Copy only rows backed by the reusable merge buffer.
 		if !owned {
-			if err := lease.Charge(ctx, int64(len(points))*int64(unsafe.Sizeof(sample{}))); err != nil {
+			if err := lease.Charge(ctx, int64(len(row.Samples))*int64(unsafe.Sizeof(sample{}))); err != nil {
 				return err
 			}
-			points = slices.Clone(points)
+			row.Samples = slices.Clone(row.Samples)
 		}
-		out = append(out, prom.SelectSeries{Labels: ls, Samples: points[:len(points):len(points)]})
+		out = append(out, row)
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+func visitMergedSelectRows(ctx context.Context, sets []storage.SeriesSet, labelsOnly, keepSourceSeries bool, windows *publicprom.ReadWindows, visit func(prom.SelectSeries, bool) error) error {
+	if labelsOnly {
+		merged := storage.NewMergeSeriesSet(sets, 0, storage.ChainedSeriesMerge)
+		for merged.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := visit(prom.SelectSeries{Labels: merged.At().Labels()}, true); err != nil {
+				return err
+			}
+		}
+		return errors.Join(ctx.Err(), merged.Err())
+	}
+	return visitImportedSeries(ctx, sets, keepSourceSeries, func(key labels.Labels, points []sample, owned bool) error {
+		row, keep := selectSampleRow(key, points, windows, keepSourceSeries)
+		if !keep {
+			return nil
+		}
+		return visit(row, owned)
+	})
+}
+
+func selectSampleRow(key labels.Labels, points []sample, windows *publicprom.ReadWindows, keepSourceSeries bool) (prom.SelectSeries, bool) {
+	if windows != nil {
+		points = clipReadWindows(points, *windows)
+	}
+	return prom.SelectSeries{Labels: key, Samples: points[:len(points):len(points)]}, len(points) != 0 || keepSourceSeries
 }
