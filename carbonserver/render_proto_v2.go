@@ -32,6 +32,7 @@ func renderProtoV2MetricSize(r *response) int {
 // MultiFetchResponse.MarshalVT. wireSize includes the enclosing metrics fields.
 func marshalRenderProtoV2(metrics []response, wireSize int) []byte {
 	out := make([]byte, 0, wireSize)
+	multi := len(metrics) > 1
 	for i := range metrics {
 		r := &metrics[i]
 		out = append(out, 0x0a) // MultiFetchResponse.metrics (field 1)
@@ -57,10 +58,44 @@ func marshalRenderProtoV2(metrics []response, wireSize int) []byte {
 			out = protowire.AppendVarint(out, uint64(n))
 			start = len(out)
 			out = out[:start+n]
-			writeRenderProtoV2Values(r.Values, packed, out[start:])
+			if multi {
+				writeRenderProtoV2ValueBlocks(r.Values, packed, out[start:])
+			} else {
+				writeRenderProtoV2Values(r.Values, packed, out[start:])
+			}
 		}
 	}
 	return out
+}
+
+const renderProtoV2BlockPoints = 64
+
+var renderProtoV2AbsentBlock = func() (block struct {
+	values [renderProtoV2BlockPoints]float64
+	absent [renderProtoV2BlockPoints]byte
+}) {
+	for i := range block.values {
+		block.values[i] = math.NaN()
+		block.absent[i] = 1
+	}
+	return block
+}()
+
+// Render workspaces fill gaps with math.NaN(). A native byte comparison can
+// recognize a whole block of gaps. Its zeroed fixed64 field is already complete.
+func writeRenderProtoV2ValueBlocks(values []float64, packed, absent []byte) {
+	const n = renderProtoV2BlockPoints
+	gaps := (*[n * 8]byte)(unsafe.Pointer(&renderProtoV2AbsentBlock.values))
+	for len(values) >= n {
+		block := (*[n * 8]byte)(unsafe.Pointer(unsafe.SliceData(values)))
+		if *block == *gaps {
+			copy(absent[:n], renderProtoV2AbsentBlock.absent[:])
+		} else {
+			writeRenderProtoV2Values(values[:n], packed[:n*8], absent[:n])
+		}
+		values, packed, absent = values[n:], packed[n*8:], absent[n:]
+	}
+	writeRenderProtoV2Values(values, packed, absent)
 }
 
 // Both output slices are freshly zeroed. Leave the fixed64 zero for NaNs

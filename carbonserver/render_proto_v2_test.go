@@ -124,6 +124,35 @@ func TestWriteRenderProtoV2Values(t *testing.T) {
 	}
 }
 
+func TestMarshalRenderProtoV2AbsentBlocks(t *testing.T) {
+	const n = renderProtoV2BlockPoints
+	values := make([]float64, 3*n+1)
+	for i := range values {
+		values[i] = math.NaN()
+	}
+	values[n] = math.Copysign(0, -1)
+	values[2*n-1] = math.Inf(1)
+	values[3*n] = math.Float64frombits(0xfff0000000000001)
+	series := []response{
+		{Name: "short", Values: []float64{1}},
+		{Name: "blocks", Values: values},
+	}
+	expected := protov2.MultiFetchResponse{}
+	size := 0
+	for i := range series {
+		metric := series[i].proto2()
+		expected.Metrics = append(expected.Metrics, metric)
+		size += renderProtoV2DelimitedSize(metric.SizeVT())
+	}
+	want, err := expected.MarshalVT()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := marshalRenderProtoV2(series, size); !bytes.Equal(got, want) {
+		t.Fatal("wire bytes differ for complete gaps, mixed blocks and a partial tail")
+	}
+}
+
 func TestWriteRenderProtoV2ValuesRandomized(t *testing.T) {
 	const (
 		trials   = 1_000_000
