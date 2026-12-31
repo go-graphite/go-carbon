@@ -43,6 +43,7 @@ type journalObjectTestServer struct {
 	checkpointPut      func(http.ResponseWriter, *http.Request, []byte, func())
 	gets               []string
 	lists              []string
+	listHook           func(http.ResponseWriter, *http.Request) bool // Runs with mu held.
 	deleteErrors       map[string]string
 	deleteOmit         map[string]bool
 	deleteReplace      map[string]journalObject
@@ -107,6 +108,9 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
 		prefix, after := r.URL.Query().Get("prefix"), r.URL.Query().Get("start-after")
 		s.lists = append(s.lists, prefix)
+		if s.listHook != nil && s.listHook(w, r) {
+			return
+		}
 		fmt.Fprint(w, "<ListBucketResult>")
 		var keys []string
 		delimiter := r.URL.Query().Get("delimiter")
@@ -129,10 +133,13 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 			_ = xml.EscapeText(w, []byte(commonPrefix))
 			fmt.Fprint(w, "</Prefix></CommonPrefixes>")
 		}
+		truncated := false
 		if maxKeys, err := strconv.Atoi(r.URL.Query().Get("max-keys")); err == nil && maxKeys >= 0 && maxKeys < len(keys) {
 			keys = keys[:maxKeys]
-			fmt.Fprint(w, "<IsTruncated>true</IsTruncated>")
+			truncated = true
 		}
+		fmt.Fprintf(w, "<IsTruncated>%t</IsTruncated><KeyCount>%d</KeyCount>",
+			truncated, len(keys)+len(common))
 		for _, match := range keys {
 			object := s.objects[match]
 			fmt.Fprint(w, "<Contents><Key>")

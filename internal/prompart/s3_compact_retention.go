@@ -551,6 +551,14 @@ func (m *compactProofReclaimer) guard(l *IntakeJournalLease) IntakeRetentionGuar
 }
 
 func (m *compactProofReclaimer) verifyDestination(ctx context.Context, seals string, owner v2part.PartID) (committedCatalog, catalogStateReceipt, error) {
+	c, receipt, err := m.readDestinationCatalog(ctx, seals, owner)
+	if err != nil {
+		return c, receipt, err
+	}
+	return c, receipt, m.destination.verifyCatalogClosure(ctx, m.copyPrefix, c, owner, nil)
+}
+
+func (m *compactProofReclaimer) readDestinationCatalog(ctx context.Context, seals string, owner v2part.PartID) (committedCatalog, catalogStateReceipt, error) {
 	s := m.destination
 	if err := verifyCompactBucket(ctx, s); err != nil {
 		return committedCatalog{}, catalogStateReceipt{}, err
@@ -567,8 +575,5 @@ func (m *compactProofReclaimer) verifyDestination(ctx context.Context, seals str
 	if state == nil || !state.ReadOnly || state.Owner != owner || state.Binding != m.binding {
 		return c, receipt, ErrS3CatalogCoverage
 	}
-	if err := s.verifyManagedCompactRoot(ctx, m.copyPrefix, receipt.state, c.root, false); err != nil {
-		return c, receipt, err
-	}
-	return c, receipt, s.verifyCatalogClosure(ctx, m.copyPrefix, c, owner, nil)
+	return c, receipt, s.verifyManagedCompactRoot(ctx, m.copyPrefix, receipt.state, c.root, false)
 }
