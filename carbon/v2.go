@@ -325,7 +325,6 @@ func (app *App) startV2() error {
 		return withClassic(names, masks, prefix)
 	}
 	if dict != nil {
-		prefixFilter.Store(dict.PrepareScopePrefixFilter(runtime.GOMAXPROCS(0)))
 		v.catalog.early = dictNames
 	}
 	var moreQueued bool
@@ -519,6 +518,14 @@ func (app *App) startV2() error {
 	v.wg.Add(1)
 	go func() {
 		defer v.wg.Done()
+		if dict != nil && !initialized {
+			// A find can seek the dictionary while the optional hint builds.
+			// Recovery and exact renders do not need the scan.
+			if hooks.Stage != nil {
+				hooks.Stage("startup-prefix-filter")
+			}
+			prefixFilter.Store(dict.PrepareScopePrefixFilter(runtime.GOMAXPROCS(0)))
+		}
 		failed := func(err error) bool {
 			if err != nil && ctx.Err() == nil {
 				zapwriter.Logger("v2").Error("v2 discovery publication failed", zap.Error(err))
