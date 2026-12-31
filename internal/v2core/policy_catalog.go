@@ -74,13 +74,18 @@ type policyIDPages struct {
 const denseIDPages = 1 << 20 // one billion IDs; at most 8 MiB of directory
 
 // PolicyCatalog is scoped to one journal epoch. Published pages and handles are
-// immutable; reads take no construction mutex, including during page growth.
+// immutable. The ordinary paged directory is read without a mutex.
 type PolicyCatalog struct {
-	pages       atomic.Pointer[policyIDPages]
-	pagesMu     sync.Mutex
-	ids         sync.Map // sparse overflow pages for IDs at or above 2^30
-	definitions sync.Map // canonical suffix -> *policyDefinition
-	shards      [partsformat.VirtualShards]atomic.Pointer[policyCatalogShard]
+	pages   atomic.Pointer[policyIDPages]
+	pagesMu sync.Mutex
+	ids     sync.Map // sparse overflow pages for IDs at or above 2^30
+	// Copied parts carry another store's numeric IDs, which can span the
+	// entire ID space even when only a few names were copied. Index those
+	// IDs by occupied slot. pagesMu guards the index and its handles.
+	numericSlots   map[uint64]int // immutable map reference, one-based slots
+	numericHandles []*PolicyIdentity
+	definitions    sync.Map // canonical suffix -> *policyDefinition
+	shards         [partsformat.VirtualShards]atomic.Pointer[policyCatalogShard]
 	// dict is the store name dictionary that ID-keyed parts resolve through
 	// (id_keys.go); nil while the store writes name-keyed parts only.
 	dict atomic.Pointer[v2dict.Dict]
@@ -261,11 +266,26 @@ func (c *PolicyCatalog) publishNumeric(h *PolicyIdentity) (*PolicyIdentity, erro
 	if c.partDict() != nil {
 		return nil, errNumericWithDict
 	}
-	slot := &c.idPage(h.id>>10, true)[h.id&1023]
-	if slot.CompareAndSwap(nil, h) {
+	var old *PolicyIdentity
+	if c.numericSlots != nil {
+		c.pagesMu.Lock()
+		if index := c.numericSlots[h.id]; index != 0 {
+			old = c.numericHandles[index-1]
+		} else {
+			c.numericHandles = append(c.numericHandles, h)
+			c.numericSlots[h.id] = len(c.numericHandles)
+		}
+		c.pagesMu.Unlock()
+	} else {
+		slot := &c.idPage(h.id>>10, true)[h.id&1023]
+		if !slot.CompareAndSwap(nil, h) {
+			old = slot.Load()
+		}
+	}
+	if old == nil {
 		return h, nil
 	}
-	return policyIdentityMatches(slot.Load(), string(h.metricName()), h.definitionBytes())
+	return policyIdentityMatches(old, string(h.metricName()), h.definitionBytes())
 }
 
 // intern holds the construction lock for vshard and checked for an existing
@@ -473,6 +493,15 @@ func (c *PolicyCatalog) lookup(id uint64) *PolicyIdentity {
 			return p.identity(uint32(id))
 		}
 		return nil
+	}
+	if c.numericSlots != nil {
+		c.pagesMu.Lock()
+		var h *PolicyIdentity
+		if index := c.numericSlots[id]; index != 0 {
+			h = c.numericHandles[index-1]
+		}
+		c.pagesMu.Unlock()
+		return h
 	}
 	if p := c.idPage(id>>10, false); p != nil {
 		return p[id&1023].Load()
