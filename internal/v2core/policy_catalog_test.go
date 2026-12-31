@@ -152,14 +152,19 @@ func TestPolicyCatalogPublishPreservesWinner(t *testing.T) {
 	const name = "shared.publish.metric"
 	p, raw := rollupTestPolicy(t, name, "1s:1d", sealrollup.Last, .5)
 	for _, tc := range []struct {
-		name string
-		id   uint64
+		name   string
+		id     uint64
+		sparse bool
 	}{
-		{"numeric", 7},
-		{"packed", PackID(1, partsformat.Route(p.Name), 257)},
+		{name: "numeric", id: 7},
+		{name: "sparse", id: 1<<62 + 7, sparse: true},
+		{name: "packed", id: PackID(1, partsformat.Route(p.Name), 257)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &PolicyCatalog{}
+			if tc.sparse {
+				c.numericSlots = make(map[uint64]int)
+			}
 			if IsPackedID(tc.id) {
 				if err := c.placeGroup(1, p.Group); err != nil {
 					t.Fatal(err)
@@ -192,6 +197,9 @@ func TestPolicyCatalogPublishPreservesWinner(t *testing.T) {
 			}
 			if c.lookup(tc.id) != winner {
 				t.Fatal("publication replaced the winner")
+			}
+			if c.lookup(tc.id+1) != nil {
+				t.Fatal("unregistered neighbor resolved to a handle")
 			}
 		})
 	}

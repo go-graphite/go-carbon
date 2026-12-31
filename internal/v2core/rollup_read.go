@@ -1204,7 +1204,7 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 						catalog = prior.sourceIdentities[origin]
 					}
 					if catalog == nil {
-						catalog = &PolicyCatalog{}
+						catalog = &PolicyCatalog{numericSlots: make(map[uint64]int)}
 					}
 					out.sourceIdentities[origin] = catalog
 					// A donor's packed ID names its group by the donor's index.

@@ -103,6 +103,19 @@ func TestCopiedRollupSnapshotReusesPinnedCatalog(t *testing.T) {
 	if err != nil || !first.hasCopied || first.metrics["move.metric"] == nil {
 		t.Fatalf("copied catalog missing moved metric: %v", err)
 	}
+	var donorCatalog *PolicyCatalog
+	for origin, catalog := range first.sourceIdentities {
+		if origin.Class == CopiedPart {
+			donorCatalog = catalog
+			break
+		}
+	}
+	if donorCatalog == nil || donorCatalog.lookup(99) == nil {
+		t.Fatal("copied catalog lost the donor identity")
+	}
+	if donorCatalog.pages.Load() != nil || len(donorCatalog.numericHandles) != 1 {
+		t.Fatal("copied catalog allocated a dense numeric ID directory")
+	}
 	allocs := testing.AllocsPerRun(25, func() {
 		again, err := NewRollupSnapshot(ctx, snapshot, first, e.identities, nil)
 		if err != nil || again != first {
@@ -122,6 +135,11 @@ func TestCopiedRollupSnapshotReusesPinnedCatalog(t *testing.T) {
 	fresh, err := NewRollupSnapshot(ctx, next, first, e.identities, nil)
 	if err != nil || fresh == first || fresh.snapshot != next {
 		t.Fatalf("copied catalog reused for a different snapshot: %v", err)
+	}
+	for origin, catalog := range first.sourceIdentities {
+		if catalog == donorCatalog && fresh.sourceIdentities[origin] != donorCatalog {
+			t.Fatal("rebuilding the view lost the donor identity catalog")
+		}
 	}
 }
 
