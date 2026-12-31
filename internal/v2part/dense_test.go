@@ -87,6 +87,93 @@ func TestDenseBitExact(t *testing.T) {
 	}
 }
 
+func TestDenseSlotDeltas(t *testing.T) {
+	const start = 1 << 40
+	short := []int64{1, 2, 127, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	withDelta := func(i int, delta int64) []int64 {
+		result := slices.Clone(short)
+		result[i] = delta
+		return result
+	}
+	tests := []struct {
+		name   string
+		start  int64
+		deltas []int64
+	}{
+		{"all short", start, short},
+		{"long at start", start, withDelta(0, 128)},
+		{"long in middle", start, withDelta(8, 255)},
+		{"long at end", start, withDelta(len(short)-1, 256)},
+		{"zero with kinds", start, withDelta(8, 0)},
+		{"at overflow bound", math.MaxInt64 - 2*127, []int64{127, 127}},
+		{"above fast path bound", math.MaxInt64 - 2*127 + 1, []int64{126, 127}},
+		{"single row", math.MaxInt64, nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			data, want := denseSlotDeltaFixture(t, test.start, test.deltas)
+			got, err := DecodeRecordsInto(nil, 2, test.start, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("decoded records differ:\ngot  %v\nwant %v", got, want)
+			}
+		})
+	}
+
+	data, _ := denseSlotDeltaFixture(t, start, short)
+	_, countWidth := binary.Uvarint(data[5:])
+	_, firstWidth := binary.Uvarint(data[5+countWidth:])
+	deltaStart := 5 + countWidth + firstWidth
+
+	zero := slices.Clone(data)
+	zero[deltaStart+8] = 0
+
+	overflowStart := int64(math.MaxInt64 - 2*127)
+	overflow, _ := denseSlotDeltaFixture(t, overflowStart, []int64{127, 127})
+	binary.PutUvarint(overflow[6:], uint64(overflowStart+1))
+
+	for _, test := range []struct {
+		name  string
+		start int64
+		data  []byte
+	}{
+		{"zero without kinds", start, zero},
+		{"truncated slots", start, data[:deltaStart+len(short)-1]},
+		{"slot overflow", overflowStart + 1, overflow},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := DecodeRecordsInto(nil, 2, test.start, test.data); !errors.Is(err, errInvalidDenseRun) {
+				t.Fatalf("got error %v, want %v", err, errInvalidDenseRun)
+			}
+		})
+	}
+}
+
+func denseSlotDeltaFixture(t *testing.T, start int64, deltas []int64) ([]byte, []sealrollup.Record) {
+	t.Helper()
+	records := make([]sealrollup.Record, len(deltas)+1)
+	slot := start
+	for i := range records {
+		if i > 0 {
+			slot += deltas[i-1]
+		}
+		order := uint64(i + 1)
+		records[i] = sealrollup.Record{
+			Delta: sealrollup.Delta{Archive: 2, Slot: slot, Order: order, Sample: sealrollup.Sample{
+				Time: 1700000000 + int64(i), Sequence: order, Bits: math.Float64bits(float64(i)),
+			}},
+			Correction: i%3 == 0,
+		}
+	}
+	data, err := EncodeSlots(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data, records
+}
+
 // Compare full SST bytes with the existing native exact 128-slot block encoder,
 // using standard Zstd outer SST compression. This is a local synthetic density
 // qualification, not a native source-visibility adapter or captured-data proof.
