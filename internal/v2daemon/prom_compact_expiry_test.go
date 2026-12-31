@@ -327,7 +327,6 @@ func TestPrometheusManagedCompactExpiryUsesCoverage(t *testing.T) {
 }
 
 func TestPrometheusManagedCompactExpiryRecoveryAndHolds(t *testing.T) {
-	t.Parallel()
 	x := makeCompactExpiryFixture(t, true, types.StorageClassGlacierIr, true, false)
 	p := x.p
 	base := p.journalLease.CheckpointFrontier()
