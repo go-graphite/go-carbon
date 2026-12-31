@@ -534,10 +534,12 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 		}
 	}
 	if cached != nil && len(cached.parts) == len(parts) {
-		for i := range cached.records {
-			item := &cached.records[i]
-			source := &cached.sources[item.source]
-			meta := &m.latest.meta
+		records, sources := cached.records, cached.sources
+		latest := &m.latest.meta
+		for i := range records {
+			item := &records[i]
+			source := &sources[item.source]
+			meta := latest
 			if cachedMetadata != nil {
 				meta = &cachedMetadata[item.source]
 			}
@@ -575,8 +577,7 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 	// the growing candidate slice so large adjacent ranges fit in the cache.
 	sources := []archiveSource{{origin: s.metricOrigin(m)}}
 	sourceIndex := 0
-	collect := func(record sealrollup.Record, origin partOrigin) {
-		source := archiveSource{origin, record.Sample.Sequence}
+	collect := func(candidate slotCandidate, source archiveSource) {
 		if sources[sourceIndex] != source {
 			sourceIndex = slices.Index(sources, source)
 			if sourceIndex < 0 {
@@ -588,7 +589,8 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 			// The backing array discarded by append can buffer a merge run.
 			mergeScratch = found
 		}
-		found = append(found, makeSlotCandidate(record, sourceIndex))
+		candidate.source = sourceIndex
+		found = append(found, candidate)
 	}
 	var localEnds [32]int
 	runEnds := localEnds[:0]
@@ -616,7 +618,7 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 				meta = &cachedMetadata[item.source]
 			}
 			if meta.recordVisible(source.sequence, item.order) {
-				collect(item.record(archive, source.sequence), source.origin)
+				collect(item, source)
 			}
 		}
 	}
@@ -624,10 +626,7 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 	if cached != nil {
 		skip = func(part *readPartMetric) bool { _, ok := cached.parts[part.part.id]; return ok }
 	}
-	if err := s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, false, skip, finishRun, wrap, func(record sealrollup.Record, origin partOrigin) error {
-		collect(record, origin)
-		return nil
-	}); err != nil {
+	if err := s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, false, skip, finishRun, wrap, collect, nil); err != nil {
 		return err
 	}
 	finishRun()
@@ -735,10 +734,10 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 // order: each slot's per-slot winner per part, or with versions every stored
 // version (kinds and Upto included).
 func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, visit func(sealrollup.Record, partOrigin) error) error {
-	return s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, versions, skip, nil, nil, visit)
+	return s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, versions, skip, nil, nil, nil, visit)
 }
 
-func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, beginRun func(), wrap *archiveWrapRead, visit func(sealrollup.Record, partOrigin) error) error {
+func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, beginRun func(), wrap *archiveWrapRead, collect func(slotCandidate, archiveSource), visit func(sealrollup.Record, partOrigin) error) error {
 	archiveCount := m.latest.schema().Archives[archive].Count
 	move := s.moves[m]
 	if s.directory != "" {
@@ -852,14 +851,25 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 		if !meta.recordVisible(seq, part.meta.Frontier.Order) {
 			return nil
 		}
-		emit := func(record sealrollup.Record) error {
+		source := archiveSource{origin, seq}
+		emit := func(decoded *sealrollup.Record) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if record.Slot >= archiveCount || record.Order > part.meta.Frontier.Order {
+			if decoded.Slot >= archiveCount || decoded.Order > part.meta.Frontier.Order {
 				return errors.New("invalid rollup slot/frontier")
 			}
-			if record.Slot >= first && record.Slot < last && meta.recordVisible(seq, record.Order) {
+			if decoded.Slot >= first && decoded.Slot < last && meta.recordVisible(seq, decoded.Order) {
+				if collect != nil {
+					slot := uint32(decoded.Slot)
+					if decoded.Correction {
+						slot |= slotCorrection
+					}
+					collect(slotCandidate{bits: decoded.Sample.Bits, order: decoded.Order,
+						time: uint32(decoded.Sample.Time), slotFlags: slot}, source)
+					return nil
+				}
+				record := *decoded
 				if versions && s.hasCopied {
 					if err := moveVersionRecord(&record, part.part.imported); err != nil {
 						return err
@@ -882,8 +892,8 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 			if !versions {
 				rows = v2part.SlotWinners(rows[:0], rows)
 			}
-			for _, row := range rows {
-				if err := emit(row); err != nil {
+			for i := range rows {
+				if err := emit(&rows[i]); err != nil {
 					return err
 				}
 			}
@@ -958,8 +968,8 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 						return errors.New("order summary outside source frontier")
 					}
 				}
-				for _, record := range records {
-					if err = emit(record); err != nil {
+				for i := range records {
+					if err = emit(&records[i]); err != nil {
 						return err
 					}
 				}
@@ -968,7 +978,7 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 				if err != nil {
 					return err
 				}
-				if err = emit(record); err != nil {
+				if err = emit(&record); err != nil {
 					return err
 				}
 			}
@@ -1353,14 +1363,6 @@ type slotCandidate struct {
 	bits, order     uint64
 	source          int
 	time, slotFlags uint32
-}
-
-func makeSlotCandidate(r sealrollup.Record, source int) slotCandidate {
-	slot := uint32(r.Slot)
-	if r.Correction {
-		slot |= slotCorrection
-	}
-	return slotCandidate{bits: r.Sample.Bits, order: r.Order, time: uint32(r.Sample.Time), slotFlags: slot, source: source}
 }
 
 func (c slotCandidate) slot() int64 {

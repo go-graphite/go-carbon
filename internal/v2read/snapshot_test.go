@@ -115,7 +115,11 @@ func TestColdSealedRenderMasksOlderSlotEpoch(t *testing.T) {
 		rows := []sealrollup.Record{{Delta: sealrollup.Delta{
 			Order: order, Sample: sealrollup.Sample{Time: stamp, Bits: math.Float64bits(float64(order))},
 		}}}
-		if i == 1 {
+		if i == 0 {
+			rows = append(rows, sealrollup.Record{Delta: sealrollup.Delta{
+				Slot: 2, Order: order, Sample: sealrollup.Sample{Time: 12, Bits: math.Float64bits(3)},
+			}})
+		} else {
 			rows = append(rows,
 				sealrollup.Record{Delta: sealrollup.Delta{Slot: 1, Order: order, Sample: sealrollup.Sample{Time: 11, Bits: 1 << 63}}},
 				sealrollup.Record{Delta: sealrollup.Delta{Slot: 9, Order: order, Sample: sealrollup.Sample{Time: 9, Bits: math.Float64bits(9)}}},
@@ -143,9 +147,10 @@ func TestColdSealedRenderMasksOlderSlotEpoch(t *testing.T) {
 		}
 		// The same stale winner also masks slot zero on a wrapping read,
 		// where both physical scans visit the newer part's dense block.
-		s, err = testRender(t, source, []Archive{{1, 10}}, 8, 11, 11, 1<<20)
-		if err != nil || s == nil || len(s.Values) != 3 || s.Values[0] != 9 ||
-			!s.Occupied[1] || !math.IsNaN(s.Values[1]) || math.Float64bits(s.Values[2]) != 1<<63 {
+		s, err = testRender(t, source, []Archive{{1, 10}}, 8, 12, 12, 1<<20)
+		if err != nil || s == nil || len(s.Values) != 4 || s.Values[0] != 9 ||
+			!s.Occupied[1] || !math.IsNaN(s.Values[1]) || math.Float64bits(s.Values[2]) != 1<<63 ||
+			!s.Occupied[3] || s.Values[3] != 3 {
 			t.Fatalf("%s wrapped render: %+v, %v", pass, s, err)
 		}
 		// The same physical cache entries can serve a later epoch. The now

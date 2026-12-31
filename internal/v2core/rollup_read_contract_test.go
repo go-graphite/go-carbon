@@ -152,8 +152,11 @@ func TestArchiveRunMergeStable(t *testing.T) {
 		var ends []int
 		for i, run := range slots {
 			for j, slot := range run {
-				r := sealrollup.Record{Delta: sealrollup.Delta{Slot: slot, Order: uint64(j + 1)}, Correction: i%2 == 0}
-				rows = append(rows, makeSlotCandidate(r, i))
+				flags := uint32(slot)
+				if i%2 == 0 {
+					flags |= slotCorrection
+				}
+				rows = append(rows, slotCandidate{order: uint64(j + 1), slotFlags: flags, source: i})
 			}
 			ends = append(ends, len(rows))
 		}
