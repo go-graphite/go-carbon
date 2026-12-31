@@ -1,0 +1,347 @@
+package prompart
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	"github.com/go-graphite/go-carbon/internal/v2part"
+)
+
+// A compact closure receipt records the results of parsing immutable archive
+// generations. A retained generation still needs a fresh check at its own
+// endpoint. Only callers in the same verification may share that check.
+type compactClosureReceipt struct {
+	Version int
+	Binding v2part.Digest
+	Mirror  bool
+	Root    string
+	Catalog queryCatalog
+	Archive []verifiedCompactArchive // In the order of the single owner's generations.
+}
+
+type verifiedCompactArchive struct {
+	Bodies  bool // The sample stream was opened, beyond the mirror's checksum check.
+	Objects []compactArchiveObject
+}
+
+type compactArchiveObject struct {
+	Pin  v2part.Digest
+	Size int64
+}
+
+// Compact archive manifests cannot reference loose sidecars and compact
+// descriptors cannot reference frame tables. Store the manifest followed by
+// the descriptor, data and index of each part, without duplicating S3 keys.
+var compactArchivePartKinds = [...]string{"descriptor", "data", "index"}
+
+func (a verifiedCompactArchive) key(shard string, i int) string {
+	kind := "manifest"
+	if i != 0 {
+		kind = compactArchivePartKinds[(i-1)%len(compactArchivePartKinds)]
+	}
+	return s3ObjectKey(shard, kind, a.Objects[i].Pin)
+}
+
+type compactClosureCache struct {
+	latest atomic.Pointer[compactClosureReceipt]
+	mu     sync.Mutex
+	path   string
+}
+
+// Leave space for the bounded catalog root plus the receipt records. This is
+// an acceleration file. A missing, oversized or damaged file takes the walk.
+const compactClosureReceiptLimit = 64 << 20
+
+func (cache *compactClosureCache) load(path string, binding v2part.Digest, mirror bool) {
+	cache.path = path
+	if r := readCompactClosureReceipt(path, binding, mirror); r != nil {
+		cache.latest.Store(r)
+	}
+}
+
+func readCompactClosureReceipt(path string, binding v2part.Digest, mirror bool) *compactClosureReceipt {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, compactClosureReceiptLimit+1))
+	if err != nil || len(raw) <= sha256.Size || len(raw) > compactClosureReceiptLimit {
+		return nil
+	}
+	payload := raw[sha256.Size:]
+	if digest := sha256.Sum256(payload); !bytes.Equal(raw[:sha256.Size], digest[:]) {
+		return nil
+	}
+	var r compactClosureReceipt
+	if json.Unmarshal(payload, &r) != nil || r.Version != 1 || r.Binding != binding || r.Mirror != mirror ||
+		!r.Catalog.CompactOnly || len(r.Catalog.Owners) != 1 {
+		return nil
+	}
+	_, pin, err := catalogRootBytes(r.Catalog)
+	generations := r.Catalog.Owners[0].Generations
+	if err != nil || hex.EncodeToString(pin[:]) != r.Root || len(r.Archive) != len(generations) {
+		return nil
+	}
+	for i, a := range r.Archive {
+		if len(a.Objects) == 0 || (len(a.Objects)-1)%len(compactArchivePartKinds) != 0 ||
+			a.Objects[0].Pin != mustCatalogPin(generations[i].Manifest) {
+			return nil
+		}
+		for _, o := range a.Objects {
+			if o.Size <= 0 || o.Pin == (v2part.Digest{}) {
+				return nil
+			}
+		}
+	}
+	return &r
+}
+
+func (cache *compactClosureCache) store(r *compactClosureReceipt) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if old := cache.latest.Load(); old != nil {
+		if !r.Catalog.follows(old.Catalog) {
+			// A paused operation can finish after a later root was verified.
+			return
+		}
+		if r.Root == old.Root {
+			upgraded := false
+			for i := range r.Archive {
+				if old.Archive[i].Bodies {
+					r.Archive[i] = old.Archive[i]
+				} else if r.Archive[i].Bodies {
+					upgraded = true
+				}
+			}
+			if !upgraded {
+				return
+			}
+		}
+	}
+	cache.latest.Store(r)
+	if cache.path != "" {
+		if err := writeCompactClosureReceipt(cache.path, r); err != nil {
+			slog.Warn("write Prometheus compact closure receipt", "error", err)
+		}
+	}
+}
+
+func writeCompactClosureReceipt(path string, r *compactClosureReceipt) error {
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if len(raw) > compactClosureReceiptLimit-sha256.Size {
+		return nil
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".compact-closure-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	digest := sha256.Sum256(raw)
+	_, err = f.Write(digest[:])
+	if err == nil {
+		_, err = f.Write(raw)
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+// compactClosureArchive returns a receipt only for the exact generation
+// pinned by this root. An amendment or altered tenant bounds must be parsed.
+func compactClosureArchive(r *compactClosureReceipt, g catalogGeneration) (verifiedCompactArchive, bool) {
+	if r == nil {
+		return verifiedCompactArchive{}, false
+	}
+	o := r.Catalog.Owners[0]
+	i, ok := slices.BinarySearchFunc(o.Generations, g.Last, func(a catalogGeneration, last uint64) int {
+		return cmp.Compare(a.Last, last)
+	})
+	if !ok {
+		return verifiedCompactArchive{}, false
+	}
+	a := o.Generations[i]
+	if a.First != g.First || a.Manifest != g.Manifest || !slices.Equal(a.Tenants, g.Tenants) {
+		return verifiedCompactArchive{}, false
+	}
+	return r.Archive[i], true
+}
+
+type compactClosureAuditKey struct{}
+
+type compactClosureAudit struct {
+	after, through uint64
+}
+
+func auditCompactClosure(ctx context.Context, after, through uint64) context.Context {
+	return context.WithValue(ctx, compactClosureAuditKey{}, compactClosureAudit{after, through})
+}
+
+func auditEntireCompactClosure(ctx context.Context) context.Context {
+	return auditCompactClosure(ctx, 0, ^uint64(0))
+}
+
+type compactClosureInputs struct {
+	previous   *compactClosureReceipt // Structural evidence at this endpoint.
+	checked    *compactClosureReceipt // Already checked in this same operation.
+	copiedFrom *compactClosureReceipt // Structural evidence from the source bucket.
+}
+
+func (s *s3ReadSource) verifyCompactClosure(ctx context.Context, prefix string, c committedCatalog, owner v2part.PartID,
+	binding v2part.Digest, mirror bool, input compactClosureInputs, held map[string]struct{}, verification floatPublicationVerification,
+) (*compactClosureReceipt, error) {
+	name := hex.EncodeToString(owner[:])
+	if !c.root.CompactOnly || len(c.root.Owners) != 1 || c.root.Owners[0].Owner != name || c.pointer.Root == "" {
+		return nil, ErrS3CatalogCoverage
+	}
+	generations := c.root.Owners[0].Generations
+	r := &compactClosureReceipt{Version: 1, Binding: binding, Mirror: mirror, Root: c.pointer.Root, Catalog: c.root,
+		Archive: make([]verifiedCompactArchive, len(generations))}
+	usable := func(prior *compactClosureReceipt) bool {
+		return prior != nil && prior.Binding == binding && prior.Mirror == mirror && c.root.follows(prior.Catalog)
+	}
+	if !usable(input.previous) {
+		input.previous = nil
+	}
+	if !usable(input.checked) {
+		input.checked = nil
+	}
+	if p := input.copiedFrom; p == nil || !mirror || p.Mirror || p.Binding != binding || p.Root != c.pointer.Root {
+		input.copiedFrom = nil
+	}
+	audit, _ := ctx.Value(compactClosureAuditKey{}).(compactClosureAudit)
+	bodies := verification == floatVerifyBodies
+	// Overlap small generations while the source limits endpoint requests.
+	// Join all workers before adding any keys to a copy hold.
+	if err := openLocalParts(ctx, len(generations), func(ctx context.Context, i int) error {
+		g := generations[i]
+		var a verifiedCompactArchive
+		var err error
+		if audit.through > audit.after && g.Last > audit.after && g.First <= audit.through {
+			// A byte check also catches damage hidden by stale endpoint
+			// metadata. Reclaim reads the archives covering its proof.
+			a, err = s.readCompactArchive(ctx, prefix, name, g, floatVerifyBodies)
+		} else {
+			a, err = s.verifyCompactArchive(ctx, prefix, name, g, input, bodies, verification)
+		}
+		r.Archive[i] = a
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	if held != nil {
+		held[catalogRoot+prefix+"/root/"+c.pointer.Root] = struct{}{}
+		for i, g := range generations {
+			shard := catalogShard(prefix, name, g)
+			a := r.Archive[i]
+			for j := range a.Objects {
+				held[a.key(shard, j)] = struct{}{}
+			}
+		}
+	}
+	return r, ctx.Err()
+}
+
+func (s *s3ReadSource) verifyCompactArchive(ctx context.Context, prefix, name string, g catalogGeneration,
+	input compactClosureInputs, bodies bool, verification floatPublicationVerification,
+) (verifiedCompactArchive, error) {
+	if a, ok := compactClosureArchive(input.checked, g); ok && (a.Bodies || !bodies) {
+		return a, nil
+	}
+	a, retained := compactClosureArchive(input.previous, g)
+	if !retained || bodies && !a.Bodies {
+		// The root pins the same structure in both buckets. The
+		// destination still checks every object in its own namespace.
+		a, retained = compactClosureArchive(input.copiedFrom, g)
+	}
+	if retained && (a.Bodies || !bodies) {
+		return a, s.checkCompactArchiveObjects(ctx, catalogShard(prefix, name, g), a)
+	}
+	return s.readCompactArchive(ctx, prefix, name, g, verification)
+}
+
+func (s *s3ReadSource) checkCompactArchiveObjects(ctx context.Context, shard string, a verifiedCompactArchive) error {
+	return openParts(ctx, len(a.Objects), cap(s.slots), func(ctx context.Context, i int) error {
+		ref := a.Objects[i]
+		key := a.key(shard, i)
+		ok, err := s.confirmObjectChecksum(ctx, key, ref.Size, ref.Pin)
+		if err != nil || ok {
+			return err
+		}
+		return s.verifyCompactRecoveryObject(ctx, compactRecoveryObject{key, ref.Size, ref.Pin})
+	})
+}
+
+func (s *s3ReadSource) readCompactArchive(ctx context.Context, prefix, name string, g catalogGeneration,
+	verification floatPublicationVerification,
+) (verifiedCompactArchive, error) {
+	pin := mustCatalogPin(g.Manifest)
+	shard := catalogShard(prefix, name, g)
+	a := verifiedCompactArchive{Bodies: verification == floatVerifyBodies}
+	blocks, err := s.openFloatPublicationWithVerification(ctx, shard, pin, name, g.First, g.Last, floatArchiveStream, false, verification, &a.Objects)
+	if err != nil {
+		return verifiedCompactArchive{}, err
+	}
+	if !slices.Equal(catalogTenants(blocks), g.Tenants) {
+		err = fmt.Errorf("%w: catalog tenant bounds differ from %q", ErrS3Corrupt, shard)
+	}
+	return a, errors.Join(err, closeCatalogBlocks(blocks))
+}
+
+func (m *compactProofReclaimer) verifyClosure(ctx context.Context, c committedCatalog, owner v2part.PartID, mirror bool,
+	held map[string]struct{}, verification floatPublicationVerification,
+) (*compactClosureReceipt, error) {
+	cache, source, prefix := &m.primaryClosure, m.publisher.catalogReadback(), m.prefix
+	if mirror {
+		cache, source, prefix = &m.mirrorClosure, m.destination, m.copyPrefix
+	}
+	r, err := source.verifyCompactClosure(ctx, prefix, c, owner, m.binding, mirror, compactClosureInputs{previous: cache.latest.Load()}, held, verification)
+	if err != nil {
+		return nil, err
+	}
+	cache.store(r)
+	return r, nil
+}
+
+// A verified publication can extend the structural receipt without probing
+// retained objects. They will be checked when a caller uses the receipt.
+func (m *compactProofReclaimer) rememberPublishedArchive(c committedCatalog, last uint64, a verifiedCompactArchive) {
+	if len(c.root.Owners) != 1 {
+		return
+	}
+	cache := &m.primaryClosure
+	old := cache.latest.Load()
+	if old != nil && !c.root.follows(old.Catalog) {
+		return
+	}
+	generations := c.root.Owners[0].Generations
+	r := &compactClosureReceipt{Version: 1, Binding: m.binding, Root: c.pointer.Root, Catalog: c.root,
+		Archive: make([]verifiedCompactArchive, len(generations))}
+	for i, g := range generations {
+		if g.Last == last {
+			r.Archive[i] = a
+		} else if retained, ok := compactClosureArchive(old, g); ok {
+			r.Archive[i] = retained
+		} else {
+			return
+		}
+	}
+	cache.store(r)
+}

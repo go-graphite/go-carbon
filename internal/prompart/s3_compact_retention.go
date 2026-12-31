@@ -13,6 +13,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -208,6 +209,8 @@ type compactProofReclaimer struct {
 	binding                  v2part.Digest
 	destination              *s3ReadSource
 	copyPrefix               string
+	primaryClosure           compactClosureCache
+	mirrorClosure            compactClosureCache
 	orphanCohort, orphanPlan string // Bounded metadata scans, protected by sweepMu.
 	primingCohort            string
 	primingChild             int
@@ -239,20 +242,20 @@ func ValidateCompactReclaimMirror(primary, mirror S3ReadConfig) error {
 // OpenCompactIntakeReclaim attaches to a previously enrolled primary and
 // mirror. Opening a production owner cannot enroll a new scope.
 func (l *IntakeJournalLease) OpenCompactIntakeReclaim(ctx context.Context, p *S3BlockPublisher, prefix, checkpoint string,
-	scope v2part.Digest, budget IntakeStockBudget, destination S3ReadConfig,
+	scope v2part.Digest, budget IntakeStockBudget, destination S3ReadConfig, receiptDir string,
 ) (*IntakeReclaimer, error) {
-	return l.openCompactIntakeReclaim(ctx, p, prefix, checkpoint, scope, budget, &destination, true)
+	return l.openCompactIntakeReclaim(ctx, p, prefix, checkpoint, scope, budget, &destination, receiptDir, true)
 }
 
 // EnableCompactIntakeReclaim also permits initial enrollment for fixtures.
 func (l *IntakeJournalLease) EnableCompactIntakeReclaim(ctx context.Context, p *S3BlockPublisher, prefix, checkpoint string,
 	scope v2part.Digest, budget IntakeStockBudget, destination *S3ReadConfig,
 ) (*IntakeReclaimer, error) {
-	return l.openCompactIntakeReclaim(ctx, p, prefix, checkpoint, scope, budget, destination, false)
+	return l.openCompactIntakeReclaim(ctx, p, prefix, checkpoint, scope, budget, destination, "", false)
 }
 
 func (l *IntakeJournalLease) openCompactIntakeReclaim(ctx context.Context, p *S3BlockPublisher, prefix, checkpoint string,
-	scope v2part.Digest, budget IntakeStockBudget, destination *S3ReadConfig, enrolledOnly bool,
+	scope v2part.Digest, budget IntakeStockBudget, destination *S3ReadConfig, receiptDir string, enrolledOnly bool,
 ) (*IntakeReclaimer, error) {
 	if l.checkpoint == nil || p == nil || !validBlockUploadsPrefix(prefix) || l.journal.bucket != p.source.bucket {
 		return nil, errors.New("invalid compact proof reclamation scope")
@@ -289,6 +292,10 @@ func (l *IntakeJournalLease) openCompactIntakeReclaim(ctx context.Context, p *S3
 		return nil, err
 	}
 	mode.binding = sha256.Sum256(raw)
+	if receiptDir != "" {
+		mode.primaryClosure.load(filepath.Join(receiptDir, "compact-primary-closure"), mode.binding, false)
+		mode.mirrorClosure.load(filepath.Join(receiptDir, "compact-mirror-closure"), mode.binding, true)
+	}
 	state := compactProofRegistry{Version: 1, Binding: mode.binding, Owner: owner, Journal: journal, Checkpoint: checkpoint,
 		Grace: intakeRetentionMinimumGrace + timeout}
 	guard := mode.guard(l)
@@ -435,7 +442,7 @@ func (m *compactProofReclaimer) enroll(ctx context.Context, s *s3ReadSource, pre
 	if len(c.root.Owners) != 1 || c.anchor(prefix, wanted.Owner).Through == 0 {
 		return ErrS3CatalogCoverage
 	}
-	if err := s.verifyCatalogClosure(ctx, prefix, c, wanted.Owner, nil); err != nil {
+	if _, err := m.verifyClosure(ctx, c, wanted.Owner, wanted.ReadOnly, nil, floatVerifyBodies); err != nil {
 		return err
 	}
 	if !wanted.ReadOnly && wanted.Base.Compact {
@@ -600,7 +607,8 @@ func (m *compactProofReclaimer) verifyDestination(ctx context.Context, seals str
 	if err != nil {
 		return c, receipt, err
 	}
-	return c, receipt, m.destination.verifyCatalogClosureAfter(ctx, m.copyPrefix, c, owner, nil, 0, verification)
+	_, err = m.verifyClosure(ctx, c, owner, true, nil, verification)
+	return c, receipt, err
 }
 
 func (m *compactProofReclaimer) readDestinationCatalog(ctx context.Context, seals string, owner v2part.PartID) (committedCatalog, catalogStateReceipt, error) {

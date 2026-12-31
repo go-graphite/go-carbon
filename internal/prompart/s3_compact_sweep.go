@@ -112,6 +112,13 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 	if err != nil {
 		return err
 	}
+	// Read the archive bytes that replaced this cohort's loose coverage.
+	// Older generations still undergo live identity checks at both endpoints.
+	var previouslyCovered uint64
+	if cohort.Before.Base.Compact {
+		previouslyCovered = cohort.Before.Base.Catalog.Through
+	}
+	ctx = auditCompactClosure(ctx, previouslyCovered, cohort.After.Catalog.Through)
 	seal, err := verify(ctx, f.Base)
 	if err != nil {
 		return err

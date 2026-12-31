@@ -2,73 +2,226 @@ package prompart
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"maps"
+	"net/http"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func TestCompactRecoveryArchiveReceipts(t *testing.T) {
+func TestCompactClosureReceipts(t *testing.T) {
 	f := newCatalogFixture(t)
 	owner := v2part.PartID{1}
-	dir := f.seal(t, owner, 1, 1, testTenant, points.Point{Timestamp: 10, Value: 1})
-	seal, err := OpenFloatSeal(t.Context(), dir, owner, 1, 1, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer seal.Close()
-	archive := filepath.Join(t.TempDir(), "archive")
-	view, _, err := PublishFloatArchive(t.Context(), archive, owner, 1, 1, []FloatSeal{seal}, false, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := view.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.writer.publishCatalogGeneration(t.Context(), testCatalog, archive, owner, 1, 1, v2part.Digest{}, false, false, nil); err != nil {
-		t.Fatal(err)
-	}
-	root, _, _ := f.current(t)
-	g := root.Owners[0].Generations[0]
-	source := f.writer.catalogReadback()
+	binding := v2part.Digest{2}
 	name := hex.EncodeToString(owner[:])
-	verified := make(map[string]verifiedCompactArchive)
-	if err := source.verifyCompactRecoveryArchives(t.Context(), testCatalog, name, []catalogGeneration{g}, nil, verified); err != nil {
+	const delta = 33
+	publish := func(g uint64) {
+		t.Helper()
+		first, last := 2*g-1, 2*g
+		seals := make([]FloatSeal, 0, 2)
+		for _, i := range []uint64{first, last} {
+			dir := f.seal(t, owner, i, i, testTenant, points.Point{Timestamp: int64(i), Value: float64(i)})
+			seal, err := OpenFloatSeal(t.Context(), dir, owner, i, i, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seals = append(seals, seal)
+		}
+		archive := filepath.Join(t.TempDir(), "archive")
+		view, _, err := PublishVerifiedFloatArchive(t.Context(), archive, owner, first, last, seals, []uint64{first, last}, false, nil)
+		if err := errors.Join(err, seals[0].Close(), seals[1].Close(), view.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.writer.publishCatalogGeneration(t.Context(), testCatalog, archive, owner, first, last, v2part.Digest{}, false, true, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := uint64(1); i < delta; i++ {
+		publish(i)
+	}
+	root, pointer, etag := f.current(t)
+	before := committedCatalog{root: root, pointer: pointer, etag: etag}
+	source := f.writer.catalogReadback()
+	verified, err := source.verifyCompactClosure(t.Context(), testCatalog, before, owner, binding, false, compactClosureInputs{}, nil, floatVerifyBodies)
+	if err != nil {
 		t.Fatal(err)
 	}
-	objects := verified[g.Manifest].objects
-	if len(objects) != 4 {
-		t.Fatalf("want manifest, descriptor, data and index receipts, got %v", objects)
-	}
-	key := s3ObjectKey(catalogShard(testCatalog, name, g), "data", objects[2].pin)
-	if objects[2].key != key {
-		t.Fatalf("expected the data receipt, got %s", objects[2].key)
-	}
-	// This endpoint omits SHA-256 on HEAD. It must fall back to reading the body.
-	check := func(g catalogGeneration) error {
-		return source.verifyCompactRecoveryArchives(t.Context(), testCatalog, name, []catalogGeneration{g}, verified, make(map[string]verifiedCompactArchive))
-	}
-	if err := check(g); err != nil {
+	path := filepath.Join(t.TempDir(), "receipt")
+	if err := writeCompactClosureReceipt(path, verified); err != nil {
 		t.Fatal(err)
 	}
+	var cache compactClosureCache
+	cache.load(path, binding, false)
+	verified = cache.latest.Load()
+	if verified == nil || verified.Root != pointer.Root || readCompactClosureReceipt(path, binding, true) != nil ||
+		readCompactClosureReceipt(path, v2part.Digest{3}, false) != nil {
+		t.Fatal("restart did not recover exactly the endpoint's receipt")
+	}
+
+	publish(delta)
+	root, pointer, etag = f.current(t)
+	after := committedCatalog{root: root, pointer: pointer, etag: etag}
+
+	var gets, heads, readBytes atomic.Int64
+	var checksum atomic.Bool
+	var checksumOverride atomic.Pointer[struct{ key, sum string }]
+	checksum.Store(true)
+	f.store.mu.Lock()
+	f.store.read = func(w http.ResponseWriter, r *http.Request, key string, raw []byte) {
+		if !strings.HasPrefix(key, s3PublicationRoot) {
+			return
+		}
+		if r.Method == http.MethodHead {
+			heads.Add(1)
+			if checksum.Load() && r.Header.Get("X-Amz-Checksum-Mode") == "ENABLED" {
+				sum := sha256.Sum256(raw)
+				w.Header().Set("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(sum[:]))
+				if override := checksumOverride.Load(); override != nil && key == override.key {
+					w.Header().Set("X-Amz-Checksum-Sha256", override.sum)
+				}
+				w.Header().Set("X-Amz-Checksum-Type", "FULL_OBJECT")
+			}
+			return
+		}
+		gets.Add(1)
+		readBytes.Add(int64(len(raw)))
+	}
+	f.store.mu.Unlock()
+
+	legacyKeys := make(map[string]struct{})
+	if err := source.verifyCatalogClosure(t.Context(), testCatalog, after, owner, legacyKeys); err != nil {
+		t.Fatal(err)
+	}
+	// The legacy copy inventory rereads each manifest for sidecars.
+	t.Logf("full copy inventory: GET=%d HEAD=%d bytes=%d", gets.Load(), heads.Load(), readBytes.Load())
+	if gets.Swap(0) != 5*delta || heads.Swap(0) != 0 || readBytes.Swap(0) == 0 {
+		t.Fatal("full walk did not cover all retained generations")
+	}
+	cachedKeys := make(map[string]struct{})
+	next, err := source.verifyCompactClosure(t.Context(), testCatalog, after, owner, binding, false, compactClosureInputs{previous: verified}, cachedKeys, floatVerifyBodies)
+	if err != nil || !maps.Equal(cachedKeys, legacyKeys) {
+		t.Fatalf("receipt changed the verified copy inventory: %v", err)
+	}
+	t.Logf("retained receipt and one new generation: GET=%d HEAD=%d bytes=%d", gets.Load(), heads.Load(), readBytes.Load())
+	if gets.Swap(0) != 4 || heads.Swap(0) != 4*(delta-1) || readBytes.Swap(0) == 0 {
+		t.Fatal("expected only the new manifest, descriptor, index and data to be read")
+	}
+	if _, err := source.verifyCompactClosure(t.Context(), testCatalog, after, owner, binding, false, compactClosureInputs{previous: next}, nil, floatVerifyBodies); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("unchanged receipt: GET=%d HEAD=%d bytes=%d", gets.Load(), heads.Load(), readBytes.Load())
+	if gets.Swap(0) != 0 || heads.Swap(0) != 4*delta || readBytes.Swap(0) != 0 {
+		t.Fatal("unchanged root should only check stored object identities")
+	}
+
+	for _, which := range []struct {
+		name  string
+		i     int
+		prior *compactClosureReceipt
+	}{{"retained", 0, next}, {"new", delta - 1, verified}} {
+		t.Run(which.name, func(t *testing.T) {
+			g := root.Owners[0].Generations[which.i]
+			key := next.Archive[which.i].key(catalogShard(testCatalog, name, g), 3) // Index.
+			f.store.mu.Lock()
+			good := f.store.objects[key]
+			f.store.mu.Unlock()
+			bad := bytes.Clone(good)
+			bad[len(bad)-1] ^= 1
+			for _, fault := range []struct {
+				name string
+				body []byte
+				err  error
+			}{{"missing", nil, ErrS3Incomplete}, {"resized", good[:len(good)-1], ErrS3Corrupt}, {"corrupt", bad, ErrS3Corrupt}} {
+				t.Run(fault.name, func(t *testing.T) {
+					f.store.mu.Lock()
+					if fault.body == nil {
+						delete(f.store.objects, key)
+					} else {
+						f.store.objects[key] = fault.body
+					}
+					f.store.mu.Unlock()
+					t.Cleanup(func() {
+						f.store.mu.Lock()
+						f.store.objects[key] = good
+						f.store.mu.Unlock()
+					})
+					fullErr := source.verifyCatalogClosure(t.Context(), testCatalog, after, owner, nil)
+					_, err := source.verifyCompactClosure(t.Context(), testCatalog, after, owner, binding, false, compactClosureInputs{previous: which.prior}, nil, floatVerifyBodies)
+					if !errors.Is(fullErr, fault.err) || !errors.Is(err, fault.err) {
+						t.Fatalf("full walk: %v, receipt: %v, want %v", fullErr, err, fault.err)
+					}
+				})
+			}
+		})
+	}
+
+	// No comparable checksum requires a body. The previous receipt cannot
+	// hide a same-length replacement on that endpoint.
+	g := root.Owners[0].Generations[0]
+	key := next.Archive[0].key(catalogShard(testCatalog, name, g), 2)
 	f.store.mu.Lock()
 	good := f.store.objects[key]
 	bad := bytes.Clone(good)
 	bad[len(bad)-1] ^= 1
 	f.store.objects[key] = bad
 	f.store.mu.Unlock()
-	if err := check(g); !errors.Is(err, ErrS3Corrupt) {
+	checksum.Store(false)
+	if _, err := source.verifyCompactClosure(t.Context(), testCatalog, after, owner, binding, false, compactClosureInputs{previous: next}, nil, floatVerifyBodies); !errors.Is(err, ErrS3Corrupt) {
 		t.Fatalf("same-length replacement with no checksum: %v", err)
 	}
+
+	// A stale checksum for an older retained body escapes a check of the
+	// new cohort, but must be rejected when the whole closure is audited.
+	sum := sha256.Sum256(good)
+	checksumOverride.Store(&struct{ key, sum string }{key, base64.StdEncoding.EncodeToString(sum[:])})
+	checksum.Store(true)
+	input := compactClosureInputs{previous: next}
+	if _, err := source.verifyCompactClosure(auditCompactClosure(t.Context(), 2*(delta-1), 2*delta),
+		testCatalog, after, owner, binding, false, input, nil, floatVerifyBodies); err != nil {
+		t.Fatalf("scope audit read an older retained body: %v", err)
+	}
+	if _, err := source.verifyCompactClosure(auditEntireCompactClosure(t.Context()),
+		testCatalog, after, owner, binding, false, input, nil, floatVerifyBodies); !errors.Is(err, ErrS3Corrupt) {
+		t.Fatalf("full audit accepted an older corrupted body with a stale checksum: %v", err)
+	}
+	checksumOverride.Store(nil)
 	f.store.mu.Lock()
 	f.store.objects[key] = good
 	f.store.mu.Unlock()
+
+	changed := after
+	changed.root.Owners = append([]catalogOwner(nil), root.Owners...)
+	changed.root.Owners[0].Generations = append([]catalogGeneration(nil), root.Owners[0].Generations...)
+	g = changed.root.Owners[0].Generations[0]
 	g.Tenants = append([]catalogTenant(nil), g.Tenants...)
 	g.Tenants[0].MaxMS++
-	if err := check(g); !errors.Is(err, ErrS3Corrupt) {
+	changed.root.Owners[0].Generations[0] = g
+	_, pin, err := catalogRootBytes(changed.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed.pointer.Root = hex.EncodeToString(pin[:])
+	if _, err := source.verifyCompactClosure(t.Context(), testCatalog, changed, owner, binding, false, compactClosureInputs{previous: next}, nil, floatVerifyBodies); !errors.Is(err, ErrS3Corrupt) {
 		t.Fatalf("receipt reused despite changed catalog bounds: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)-1] ^= 1
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if readCompactClosureReceipt(path, binding, false) != nil {
+		t.Fatal("damaged receipt accepted")
 	}
 }

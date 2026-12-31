@@ -200,7 +200,7 @@ func (r *IntakeReclaimer) BeginCompactCatalogCopy(ctx context.Context, attempt s
 		root = current
 	}
 	keys := make(map[string]struct{})
-	if err := s.verifyCatalogClosureAfter(ctx, prefix, root, r.owner, keys, 0, floatVerifySampleReceipt); err != nil {
+	if _, err := m.verifyClosure(ctx, root, r.owner, false, keys, floatVerifySampleReceipt); err != nil {
 		return copyPlan, err
 	}
 	ordered := slices.Sorted(maps.Keys(keys))
@@ -301,7 +301,11 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 	if err := s.verifyManagedCompactRoot(ctx, m.prefix, primary.state, current.root, true); err != nil {
 		return result, err
 	}
-	previous, remote, err := m.verifyDestination(ctx, seals, r.owner, floatVerifySampleReceipt)
+	previous, remote, err := m.readDestinationCatalog(ctx, seals, r.owner)
+	if err != nil {
+		return result, err
+	}
+	verified, err := m.verifyClosure(ctx, previous, r.owner, true, nil, floatVerifySampleReceipt)
 	if err != nil {
 		return result, err
 	}
@@ -324,7 +328,9 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 		return result, ErrS3CatalogCoverage
 	}
 	copied := committedCatalog{root: root, pointer: catalogPointer{Root: held.pointer.Root, Floors: root.floors()}}
-	if err := d.verifyCatalogClosureAfter(ctx, m.copyPrefix, copied, r.owner, nil, 0, floatVerifySampleReceipt); err != nil {
+	input := compactClosureInputs{checked: verified, copiedFrom: m.primaryClosure.latest.Load()}
+	closure, err := d.verifyCompactClosure(ctx, m.copyPrefix, copied, r.owner, m.binding, true, input, nil, floatVerifySampleReceipt)
+	if err != nil {
 		return result, err
 	}
 	err = d.withCatalogFence(ctx, m.copyPrefix, seals, remote, func(call context.Context, destination *catalogFence) error {
@@ -368,6 +374,7 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 	if err != nil {
 		return CompactCatalogCopyReceipt{}, err
 	}
+	m.mirrorClosure.store(closure)
 	return result, nil
 }
 

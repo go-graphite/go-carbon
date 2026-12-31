@@ -38,7 +38,7 @@ func TestPrometheusCompactCheckpointIncrementalVerification(t *testing.T) {
 	resetReads := func() {
 		objects.mu.Lock()
 		defer objects.mu.Unlock()
-		objects.gets = nil
+		objects.gets, objects.checksumHeads = nil, nil
 	}
 	reads := func() []string {
 		objects.mu.Lock()
@@ -54,9 +54,24 @@ func TestPrometheusCompactCheckpointIncrementalVerification(t *testing.T) {
 			}
 		}
 	}
+	requireCheckedArchives := func() {
+		t.Helper()
+		got := reads()
+		objects.mu.Lock()
+		heads := slices.Clone(objects.checksumHeads)
+		objects.mu.Unlock()
+		for key := range objects.snapshot() {
+			if !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			if slices.Contains(got, key) || !slices.Contains(heads, key) {
+				t.Fatalf("checkpoint did not use a live checksum check for %s", key)
+			}
+		}
+	}
 	resetReads()
 	require(t, p.publishCompactCheckpoint(t.Context()))
-	requireFullWalk()
+	requireCheckedArchives()
 
 	// Reclaim still verifies the actual bytes, including corruption behind
 	// unchanged checksum metadata, before it dispatches a DELETE.
@@ -105,17 +120,9 @@ func TestPrometheusCompactCheckpointIncrementalVerification(t *testing.T) {
 	if got := p.journalLease.CheckpointFrontier().Base; got.Catalog.Through != 4 || got == frontier.Base {
 		t.Fatalf("incremental checkpoint did not commit: %+v", got)
 	}
-	got := reads()
-	for key := range prior {
-		if slices.Contains(got, key) {
-			t.Fatalf("incremental checkpoint downloaded old object %s", key)
-		}
-	}
-	for key := range objects.snapshot() {
-		if _, old := prior[key]; !old && strings.HasPrefix(key, prefix) && !slices.Contains(got, key) {
-			t.Fatalf("incremental checkpoint missed new object %s", key)
-		}
-	}
+	// The new archive was parsed before publishing its root. The rebase
+	// must check both generations, without opening their bodies again.
+	requireCheckedArchives()
 
 	for _, cold := range []bool{false, true} {
 		require(t, p.Close())

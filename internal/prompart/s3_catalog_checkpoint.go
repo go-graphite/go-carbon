@@ -13,7 +13,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -76,6 +75,9 @@ func (p *S3BlockPublisher) RestoreCompactCheckpointArchives(ctx context.Context,
 		if err := s.verifyManagedCompactRoot(ctx, prefix, state.state, c.root, true); err != nil {
 			return 0, nil, nil, err
 		}
+		if err := p.verifyCompactRecoveryClosure(ctx, s, prefix, c, owner); err != nil {
+			return 0, nil, nil, err
+		}
 		kept = make(map[uint64]struct{}, len(o.Generations))
 	}
 	for _, g := range o.Generations {
@@ -86,9 +88,6 @@ func (p *S3BlockPublisher) RestoreCompactCheckpointArchives(ctx context.Context,
 			return 0, nil, nil, err
 		}
 		if kept != nil {
-			if err := s.verifyCompactRecoveryGeneration(ctx, prefix, name, g, nil); err != nil {
-				return 0, nil, nil, err
-			}
 			kept[g.Last] = struct{}{}
 		}
 		for _, t := range g.Tenants {
@@ -155,21 +154,6 @@ func (p *S3BlockPublisher) restoreCompactCheckpointArchive(ctx context.Context, 
 	return p.materializeIntakeSeal(ctx, dir, shard, pin, raw, m)
 }
 
-// CompactRecoveryVerification holds the archive closures authenticated by the
-// current owner. Its zero value requires a full walk. Callers keep it in memory
-// and install a new value only after the full recovery check and owner commit.
-type CompactRecoveryVerification struct {
-	publisher *S3BlockPublisher
-	prefix    string
-	owner     v2part.PartID
-	archives  map[string]verifiedCompactArchive
-}
-
-type verifiedCompactArchive struct {
-	generation catalogGeneration
-	objects    []compactRecoveryObject
-}
-
 type compactRecoveryObject struct {
 	key  string
 	size int64
@@ -177,12 +161,10 @@ type compactRecoveryObject struct {
 }
 
 // VerifyCompactRecoveryBase verifies the recovery-required byte graph, including
-// the still-loose interval F+1 through C. With a previous verification, retained
-// archive objects can be rechecked by checksum and size. A nil verification
-// requires fresh body reads and is used before reclaim.
+// the still-loose interval F+1 through C. Compact archives can reuse structural
+// verification, but the live tail is always read from the endpoint.
 func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix string, owner v2part.PartID,
 	base IntakeCheckpointBase, checkpoint uint64, boundary v2part.Digest, retainedBeforeMS int64,
-	verification *CompactRecoveryVerification,
 ) error {
 	s := p.catalogReadback()
 	c, err := s.committedCatalogMode(ctx, prefix, p.prefix, true)
@@ -207,14 +189,7 @@ func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix
 		return err
 	}
 	name := hex.EncodeToString(owner[:])
-	var previous, next map[string]verifiedCompactArchive
-	if verification != nil {
-		if verification.publisher == p && verification.prefix == prefix && verification.owner == owner {
-			previous = verification.archives
-		}
-		next = make(map[string]verifiedCompactArchive, len(c.root.Owners[0].Generations))
-	}
-	if err := s.verifyCompactRecoveryArchives(ctx, prefix, name, c.root.Owners[0].Generations, previous, next); err != nil {
+	if err := p.verifyCompactRecoveryClosure(ctx, s, prefix, c, owner); err != nil {
 		return err
 	}
 	// The catalog may be ahead of the owner-pinned F. Keep verifying
@@ -253,61 +228,19 @@ func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix
 			return ErrS3CatalogCoverage
 		}
 	}
-	if err := s.catalogStillCurrent(ctx, prefix, c); err != nil {
-		return err
-	}
-	if verification != nil {
-		*verification = CompactRecoveryVerification{publisher: p, prefix: prefix, owner: owner, archives: next}
-	}
-	return nil
+	return s.catalogStillCurrent(ctx, prefix, c)
 }
 
-func (s *s3ReadSource) verifyCompactRecoveryArchives(ctx context.Context, prefix, name string, generations []catalogGeneration,
-	previous, next map[string]verifiedCompactArchive,
+func (p *S3BlockPublisher) verifyCompactRecoveryClosure(ctx context.Context, s *s3ReadSource, prefix string,
+	c committedCatalog, owner v2part.PartID,
 ) error {
-	for _, g := range generations {
-		archive, ok := previous[g.Manifest]
-		if ok && len(archive.objects) != 0 && archive.generation.First == g.First && archive.generation.Last == g.Last &&
-			slices.Equal(archive.generation.Tenants, g.Tenants) {
-			if err := openLocalParts(ctx, len(archive.objects), func(ctx context.Context, i int) error {
-				object := archive.objects[i]
-				confirmed, err := s.confirmObjectChecksum(ctx, object.key, object.size, object.pin)
-				if err != nil || confirmed {
-					return err
-				}
-				return s.verifyCompactRecoveryObject(ctx, object)
-			}); err != nil {
-				return err
-			}
-			next[g.Manifest] = archive
-			continue
-		}
-		var objects *[]compactRecoveryObject
-		if next != nil {
-			objects = &archive.objects
-		}
-		if err := s.verifyCompactRecoveryGeneration(ctx, prefix, name, g, objects); err != nil {
-			return err
-		}
-		if next != nil {
-			archive.generation = g
-			next[g.Manifest] = archive
-		}
-	}
-	return nil
-}
-
-func (s *s3ReadSource) verifyCompactRecoveryGeneration(ctx context.Context, prefix, name string, g catalogGeneration, objects *[]compactRecoveryObject) error {
-	pin, _ := catalogDigest(g.Manifest)
-	shard := catalogShard(prefix, name, g)
-	blocks, err := s.openFloatPublicationWithVerification(ctx, shard, pin, name, g.First, g.Last, g.stream(), true, floatVerifyBodies, objects)
-	if err != nil {
+	if r := p.reclaim; r != nil && r.compact != nil && r.compact.prefix == prefix {
+		_, err := r.compact.verifyClosure(ctx, c, owner, false, nil, floatVerifyBodies)
 		return err
 	}
-	if !slices.Equal(catalogTenants(blocks), g.Tenants) {
-		return errors.Join(ErrS3Corrupt, closeCatalogBlocks(blocks))
-	}
-	return closeCatalogBlocks(blocks)
+	// A restore-only writer can recover a managed root without operating
+	// its reclaimer. It has no endpoint receipt and verifies every body.
+	return s.verifyCatalogClosure(ctx, prefix, c, owner, nil)
 }
 
 func (s *s3ReadSource) verifyFloatRecoveryPart(ctx context.Context, key string, d partDescriptor, membership, late blob) error {

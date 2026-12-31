@@ -144,7 +144,7 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 			}
 		}
 		if frontier.Base.Compact && p.archive.compact != nil && p.archive.compact.managed {
-			if err := p.verifyCompactRecovery(ctx, frontier, full, &p.archive.compact.recovery); err != nil {
+			if err := p.verifyCompactRecovery(ctx, frontier, full); err != nil {
 				return err
 			}
 		}

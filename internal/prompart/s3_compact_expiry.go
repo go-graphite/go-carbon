@@ -90,7 +90,7 @@ func (r *IntakeReclaimer) PlanCompactCatalogExpiry(ctx context.Context, window t
 	if err := s.verifyManagedCompactRoot(ctx, m.prefix, receipt.state, current.root, true); err != nil {
 		return CatalogExpiryPlan{}, err
 	}
-	destination, mirror, err := m.verifyDestination(ctx, m.publisher.prefix, r.owner, floatVerifyBodies)
+	destination, mirror, err := m.verifyDestination(auditEntireCompactClosure(ctx), m.publisher.prefix, r.owner, floatVerifyBodies)
 	if err != nil {
 		return CatalogExpiryPlan{}, err
 	}
@@ -160,6 +160,7 @@ func (r *IntakeReclaimer) CommitCompactCatalogExpiry(ctx context.Context, plan C
 	if batchInProgress == nil && len(plan.Generations) == 0 {
 		return nil
 	}
+	ctx = auditEntireCompactClosure(ctx)
 	// The writable query route waits for the committed inventory before
 	// serving another snapshot. Existing queries drain at the inventory swap.
 	reader.setCatalogCoverageError(ErrS3CatalogCoverage)

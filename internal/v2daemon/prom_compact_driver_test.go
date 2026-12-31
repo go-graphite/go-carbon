@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -133,6 +136,48 @@ func TestPrometheusManagedCompactPublicStartup(t *testing.T) {
 	require(t, p.Close())
 	if got := source.catalogTestDeleteCalls() + mirror.catalogTestDeleteCalls(); got != before {
 		t.Fatal("default retention deleted objects in an enrolled scope")
+	}
+}
+
+func TestPrometheusManagedCompactClosureRestart(t *testing.T) {
+	source, mirror, fixture, public := compactDriverFixture(t)
+	closeAndAdvance := func(p *PrometheusStore) {
+		t.Helper()
+		require(t, p.Close())
+		source.advanceRetentionTime(2 * time.Second)
+		mirror.advanceRetentionTime(2 * time.Second)
+	}
+	closeAndAdvance(openJournalTestStore(t, fixture))
+	p := openJournalTestStore(t, public)
+	closeAndAdvance(p)
+	for _, name := range []string{"compact-primary-closure", "compact-mirror-closure"} {
+		_, err := os.Stat(filepath.Join(p.checkpoints, name))
+		require(t, err)
+	}
+
+	prefix := "prom-pub-v1/" + hex.EncodeToString([]byte("prom-query-catalog-v1/"+public.CompactMirror.CatalogPrefix+"/generation/"))
+	mirror.mu.Lock()
+	mirror.gets = nil
+	mirror.checksumHeads = nil
+	mirror.checksumHeadPrefix = prefix
+	mirror.mu.Unlock()
+	closeAndAdvance(openJournalTestStore(t, public))
+	mirror.mu.Lock()
+	gets, heads := slices.Clone(mirror.gets), slices.Clone(mirror.checksumHeads)
+	mirror.mu.Unlock()
+	if slices.ContainsFunc(gets, func(key string) bool { return strings.HasPrefix(key, prefix) }) || len(heads) == 0 {
+		t.Fatalf("warm mirror startup got archive bodies or lacked checksum checks: GET %v, HEAD %v", gets, heads)
+	}
+
+	mirror.mu.Lock()
+	delete(mirror.objects, heads[0])
+	mirror.mu.Unlock()
+	p, err := OpenPrometheusStore(t.Context(), public)
+	if p != nil {
+		require(t, p.Close())
+	}
+	if !errors.Is(err, prompart.ErrS3Incomplete) {
+		t.Fatalf("warm startup accepted a missing mirror archive object: %v", err)
 	}
 }
 

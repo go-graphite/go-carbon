@@ -39,6 +39,7 @@ type publicationS3 struct {
 	lists   []publicationList
 	fault   func(http.ResponseWriter, *http.Request, string, bool) bool
 	now     func() time.Time
+	read    func(http.ResponseWriter, *http.Request, string, []byte)
 }
 
 type publicationList struct {
@@ -104,10 +105,14 @@ func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(key, catalogRoot) {
 			s.gets = append(s.gets, key)
 		}
+		read := s.read
 		s.mu.Unlock()
 		if raw == nil {
 			publicationHTTPError(w, 404, "NoSuchKey")
 			return
+		}
+		if read != nil {
+			read(w, r, key, raw)
 		}
 		w.Header().Set("ETag", publicationETag(raw))
 		http.ServeContent(w, r, key, time.Time{}, bytes.NewReader(raw))

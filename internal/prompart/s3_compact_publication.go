@@ -66,7 +66,9 @@ func (p *S3BlockPublisher) holdCompactPublication(ctx context.Context, prefix, s
 	return s.installCatalogHold(ctx, prefix, p.prefix, name, catalogHold{Kind: catalogHoldPendingPublish, Keys: keys}, receipt)
 }
 
-func (p *S3BlockPublisher) finishCompactPublication(ctx context.Context, prefix, owner string, g catalogGeneration) error {
+func (p *S3BlockPublisher) finishCompactPublication(ctx context.Context, prefix, owner string, g catalogGeneration,
+	verified *verifiedCompactArchive,
+) error {
 	s := p.catalogReadback()
 	receipt, err := s.readCatalogState(ctx, prefix)
 	if err != nil {
@@ -85,15 +87,27 @@ func (p *S3BlockPublisher) finishCompactPublication(ctx context.Context, prefix,
 		return ErrS3CatalogCoverage
 	}
 	published, ok := current.root.Owners[i].generation(g.Last)
-	if !ok || published.First != g.First || published.Manifest != g.Manifest {
+	if !ok || published.First != g.First || published.Manifest != g.Manifest ||
+		verified != nil && !slices.Equal(published.Tenants, g.Tenants) {
 		return ErrS3CatalogCoverage
 	}
-	blocks, err := s.openCatalogGeneration(ctx, prefix, owner, published)
-	if err := errors.Join(err, closeCatalogBlocks(blocks)); err != nil {
+	if verified == nil {
+		a, err := s.readCompactArchive(ctx, prefix, owner, published, floatVerifyBodies)
+		if err != nil {
+			return err
+		}
+		verified = &a
+	} else if err := s.checkCompactArchiveObjects(ctx, catalogShard(prefix, owner, published), *verified); err != nil {
 		return err
 	}
 	if err := s.catalogStillCurrent(ctx, prefix, current); err != nil {
 		return err
 	}
-	return s.installCatalogHold(ctx, prefix, p.prefix, name, catalogHold{}, receipt)
+	if err := s.installCatalogHold(ctx, prefix, p.prefix, name, catalogHold{}, receipt); err != nil {
+		return err
+	}
+	if p.reclaim != nil && p.reclaim.compact != nil && p.reclaim.compact.prefix == prefix {
+		p.reclaim.compact.rememberPublishedArchive(current, published.Last, *verified)
+	}
+	return nil
 }
