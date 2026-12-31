@@ -68,14 +68,19 @@ func marshalRenderProtoV2(metrics []response, wireSize int) []byte {
 	return out
 }
 
-const renderProtoV2BlockPoints = 64
+const (
+	renderProtoV2BlockPoints = 64
+	renderProtoV2GroupPoints = 8 * renderProtoV2BlockPoints
+)
 
 var renderProtoV2AbsentBlock = func() (block struct {
 	values [renderProtoV2BlockPoints]float64
-	absent [renderProtoV2BlockPoints]byte
+	absent [renderProtoV2GroupPoints]byte
 }) {
 	for i := range block.values {
 		block.values[i] = math.NaN()
+	}
+	for i := range block.absent {
 		block.absent[i] = 1
 	}
 	return block
@@ -106,14 +111,21 @@ func writeRenderProtoV2Blocks(values []float64, occupied []bool, packed, absent 
 		return
 	}
 
-	const n = renderProtoV2BlockPoints
+	const n, group = renderProtoV2BlockPoints, renderProtoV2GroupPoints
 	for len(values) >= n {
-		if *(*[n]bool)(occupied) == ([n]bool{}) {
-			copy(absent[:n], renderProtoV2AbsentBlock.absent[:])
-		} else {
-			writeRenderProtoV2Values(values[:n], packed[:n*8], absent[:n])
+		if len(values) >= group && *(*[group]bool)(occupied) == ([group]bool{}) {
+			copy(absent[:group], renderProtoV2AbsentBlock.absent[:])
+			values, occupied, packed, absent = values[group:], occupied[group:], packed[group*8:], absent[group:]
+			continue
 		}
-		values, occupied, packed, absent = values[n:], occupied[n:], packed[n*8:], absent[n:]
+		for points := min(len(values), group); points >= n; points -= n {
+			if *(*[n]bool)(occupied) == ([n]bool{}) {
+				copy(absent[:n], renderProtoV2AbsentBlock.absent[:])
+			} else {
+				writeRenderProtoV2Values(values[:n], packed[:n*8], absent[:n])
+			}
+			values, occupied, packed, absent = values[n:], occupied[n:], packed[n*8:], absent[n:]
+		}
 	}
 	writeRenderProtoV2Values(values, packed, absent)
 }
