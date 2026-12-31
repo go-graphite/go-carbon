@@ -550,7 +550,13 @@ func TestPrometheusS3FullCheckpointStaleArchive(t *testing.T) {
 	objects.mu.Unlock()
 
 	cfg.Path = stalePath
+	// A stopped proof rebuild can leave a partial seal beside the archive.
+	proof := filepath.Join(cache.archive.dir, ".compact-proof-123")
+	require(t, os.MkdirAll(filepath.Join(proof, promSequence("seal", 1)), 0700))
 	p = openJournalTestStore(t, cfg)
 	journalTestSamples(t, p, 1, 2, 3)
+	if _, err := os.Stat(proof); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("recovery kept compact proof staging: %v", err)
+	}
 	require(t, p.Close())
 }

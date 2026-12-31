@@ -527,8 +527,7 @@ func promSequence(prefix string, n uint64) string { return fmt.Sprintf("%s-%020d
 // promSequenceEntries visits committed journal, seal or archive entries in
 // sequence order. Recovery runs before any writer starts, so it removes the
 // staging leftovers of an earlier process and syncs the directory. A running
-// owner lists without recovering: its seal, journal and archive workers still
-// own their staging entries.
+// owner lists without recovering: its workers can still own staging entries.
 func promSequenceEntries(dir, prefix string, isDir, recovering bool, visit func(string, uint64) error) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -538,8 +537,14 @@ func promSequenceEntries(dir, prefix string, isDir, recovering bool, visit func(
 		name, temporary := strings.CutSuffix(entry.Name(), ".tmp")
 		text, ok := strings.CutPrefix(name, prefix+"-")
 		sequence, err := strconv.ParseUint(text, 10, 64)
-		if !ok || err != nil || sequence == 0 || name != promSequence(prefix, sequence) || entry.IsDir() != isDir ||
-			!isDir && !entry.Type().IsRegular() {
+		proofSuffix, proof := strings.CutPrefix(entry.Name(), ".compact-proof-")
+		switch {
+		case prefix == "archive" && isDir && entry.IsDir() && proof &&
+			proofSuffix != "" && strings.Trim(proofSuffix, "0123456789") == "":
+			// A compact proof rebuild stages seals beside the archives.
+			temporary = true
+		case !ok || err != nil || sequence == 0 || name != promSequence(prefix, sequence) || entry.IsDir() != isDir ||
+			!isDir && !entry.Type().IsRegular():
 			return fmt.Errorf("invalid Prometheus journal or seal entry %q", entry.Name())
 		}
 		path := filepath.Join(dir, entry.Name())

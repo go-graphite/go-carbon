@@ -81,3 +81,52 @@ func TestPromSequenceEntriesRecoveryRemovesStaging(t *testing.T) {
 		t.Fatalf("recovery kept staging: %v", err)
 	}
 }
+
+func TestPromSequenceEntriesLeavesActiveCompactProof(t *testing.T) {
+	dir := t.TempDir()
+	committed := filepath.Join(dir, promSequence("archive", 1))
+	proof := filepath.Join(dir, ".compact-proof-123")
+	require(t, os.Mkdir(committed, 0700))
+	require(t, os.Mkdir(proof, 0700))
+	staged := filepath.Join(proof, "seal")
+	require(t, os.WriteFile(staged, []byte("proof rebuild staging"), 0600))
+
+	live, err := promCommittedFiles(dir, "archive", true)
+	require(t, err)
+	if len(live) != 1 || live[0].path != committed || live[0].sequence != 1 {
+		t.Fatalf("live listing = %+v, want archive 1", live)
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Fatalf("live listing removed compact proof staging: %v", err)
+	}
+}
+
+func TestPromSequenceEntriesRejectsUnexpectedEntries(t *testing.T) {
+	for _, test := range []struct {
+		name, prefix string
+		file         bool
+	}{
+		{name: "unexpected", prefix: "archive"},
+		{name: ".compact-proof-", prefix: "archive"},
+		{name: ".compact-proof-other", prefix: "archive"},
+		{name: ".compact-proof-123", prefix: "archive", file: true},
+		{name: ".compact-proof-123", prefix: "seal"},
+	} {
+		t.Run(test.prefix+"/"+test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, test.name)
+			if test.file {
+				require(t, os.WriteFile(path, nil, 0600))
+			} else {
+				require(t, os.Mkdir(path, 0700))
+			}
+			for _, recovering := range []bool{false, true} {
+				_, err := promSequenceFiles(dir, test.prefix, true, recovering)
+				if err == nil || !strings.Contains(err.Error(), "invalid Prometheus journal or seal entry") {
+					t.Fatalf("recovering=%t: accepted unexpected entry %q: %v", recovering, test.name, err)
+				}
+			}
+			require(t, os.Remove(path))
+		})
+	}
+}
