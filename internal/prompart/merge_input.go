@@ -17,11 +17,14 @@ import (
 // descriptors only. The caller must keep the generation on disk until the
 // merge returns.
 type FloatArchiveInput struct {
-	parts []archiveInputPart
+	parts   []archiveInputPart
+	source  v2part.Provenance
+	expired bool
 }
 
 type archiveInputPart struct {
 	desc     *partDescriptor
+	archive  *archiveBlockRef
 	resident *sealedPart
 	dir      string
 	late     map[int]prom.LateSamples
@@ -61,7 +64,7 @@ func openFloatArchiveInput(ctx context.Context, dir string, id v2part.PartID, fi
 	if err != nil {
 		return FloatArchiveInput{}, err
 	}
-	var out FloatArchiveInput
+	out := FloatArchiveInput{source: m.Source, expired: len(expired.names) != 0}
 	seen := make(map[string]bool)
 	for _, name := range m.Parts {
 		if err := ctx.Err(); err != nil {
@@ -83,11 +86,13 @@ func openFloatArchiveInput(ctx context.Context, dir string, id v2part.PartID, fi
 		if err := validateFloatSealLabelBounds(desc, m.LabelBounds); err != nil {
 			return FloatArchiveInput{}, err
 		}
+		var archive *archiveBlockRef
 		if ref, ok := m.ArchiveBlocks[name]; ok {
 			block := floatSealReadBlock(sealedPart{desc: desc}, nil)
 			if err := block.setArchiveBlock(ref); err != nil {
 				return FloatArchiveInput{}, err
 			}
+			archive = &ref
 		}
 		if stream == floatIntakeStream && seen[desc.Tenant] {
 			return FloatArchiveInput{}, errors.New("duplicate tenant in Prometheus seal")
@@ -98,7 +103,7 @@ func openFloatArchiveInput(ctx context.Context, dir string, id v2part.PartID, fi
 			return FloatArchiveInput{}, err
 		}
 		out.parts = append(out.parts, archiveInputPart{
-			desc: &desc, dir: filepath.Join(dir, name), late: late, lateRef: m.LateObjects[name],
+			desc: &desc, archive: archive, dir: filepath.Join(dir, name), late: late, lateRef: m.LateObjects[name],
 		})
 	}
 	return out, nil

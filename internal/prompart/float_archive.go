@@ -15,6 +15,9 @@ import (
 // generation manifest identifies parts written as narrower TSDB read blocks.
 type archiveBlockRef struct {
 	OutOfOrder bool `json:",omitempty"`
+	// Reassembled blocks keep the limit accounting order of their fragments.
+	// Their unused on-disk series refs record how many source rows each row replaces.
+	Reassembled bool `json:",omitempty"`
 }
 
 func archiveStorageBounds(t int64) sourceBounds {
@@ -73,14 +76,13 @@ func archiveFragmentRanges(blocks, writable []sealedBlock, plan selectPlan) (map
 		}
 		start := block.manifest.SourceBounds.MinTime
 		seq := block.parts[0].desc.Source.Seq
-		if previous, ok := first[start]; !ok {
-			first[start] = seq
-		} else if previous != seq {
+		if previous, ok := first[start]; block.archiveBlock.Reassembled || ok && previous != seq {
 			if split == nil {
 				split = make(map[int64]bool)
 			}
 			split[start] = true
 		}
+		first[start] = seq
 	}
 	joinWritable := false
 	for start := range first {

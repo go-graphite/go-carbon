@@ -69,7 +69,9 @@ func (r *Reader) singleLocalSelectBlock(blocks []sealedBlock, plan selectPlan) *
 			block = &blocks[i]
 		}
 	}
-	if block != nil && block.manifestPin != (v2part.Digest{}) {
+	// A reassembled block retains the dispatch of its original fragments.
+	if block != nil && (block.manifestPin != (v2part.Digest{}) ||
+		block.archiveBlock != nil && block.archiveBlock.Reassembled) {
 		return nil
 	}
 
