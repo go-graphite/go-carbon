@@ -93,8 +93,10 @@ const v2L0Drain = 100 * time.Millisecond
 
 func (app *App) startV2() error {
 	c := app.Config
-	// v2 does not enter the classic startup path that applies these rates.
+	// v2 does not enter the classic startup path that applies these rates
+	// and the periodic malloc_trim.
 	app.applyRuntimeProfiling()
+	app.applyMallocTrim()
 	mode, err := v2StorageMode(c.V2)
 	if err != nil {
 		return err
