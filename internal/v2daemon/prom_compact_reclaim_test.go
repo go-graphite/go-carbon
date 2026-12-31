@@ -53,11 +53,11 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options .
 	objects.serverTime = now
 	objects.mu.Unlock()
 	cfg.CompactCatalogPrefix = ""
-	cfg.IntakeCheckpointIncrementalWrites = false
-	writeIncrementTestSeal(t, cfg, 10, 1<<63)
-	objects.advanceRetentionTime(2 * time.Second)
 	var prior prompart.IntakeCheckpointBase
 	if sharded {
+		cfg.IntakeCheckpointIncrementalWrites = false
+		writeIncrementTestSeal(t, cfg, 10, 1<<63)
+		objects.advanceRetentionTime(2 * time.Second)
 		p := openJournalTestStore(t, cfg)
 		f := p.journalLease.CheckpointFrontier()
 		image, manifest, err := p.prepareFullCheckpoint(t.Context(), f, nil, prompart.IntakeCatalogAnchor{})
@@ -88,6 +88,18 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options .
 		objects.advanceRetentionTime(2 * time.Second)
 	}
 	cfg.IntakeCheckpointIncrementalWrites = true
+	writePair := func(first, second archiveBitSample) {
+		t.Helper()
+		// The row limit starts the first seal before the owner can dequeue
+		// the second batch. Close drains both seals and their checkpoints.
+		seed := cfg
+		seed.SealMaxRows = 1
+		p := openJournalTestStore(t, seed)
+		appendIncrementTestBatch(t, p, first.ts, first.bits)
+		objects.advanceRetentionTime(2 * time.Second)
+		appendIncrementTestBatch(t, p, second.ts, second.bits)
+		require(t, p.Close())
+	}
 	if sharded {
 		p := openJournalTestStore(t, cfg)
 		rejected, err := p.AppendPrometheusTyped(t.Context(), "one", incrementTestBatch(40, archiveTestStale),
@@ -96,14 +108,17 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options .
 		require(t, err)
 		require(t, p.Close())
 	} else {
-		writeIncrementTestSeal(t, cfg, 40, archiveTestStale)
+		// Even with incremental writes enabled, the first link is legacy.
+		writePair(archiveBitSample{10, 1 << 63}, archiveBitSample{40, archiveTestStale})
 	}
 	objects.advanceRetentionTime(2 * time.Second)
-	writeIncrementTestSeal(t, cfg, laterOffsetMS+20, 0x7ff800000000003a)
-	objects.advanceRetentionTime(2 * time.Second)
-	writeIncrementTestSeal(t, cfg, laterOffsetMS+50, 0x4014000000000000)
+	writePair(archiveBitSample{laterOffsetMS + 20, 0x7ff800000000003a}, archiveBitSample{laterOffsetMS + 50, 0x4014000000000000})
 	objects.advanceRetentionTime(2 * time.Second)
 	p := openJournalTestStore(t, cfg)
+	for last := uint64(1); last <= 4; last++ {
+		_, err := os.Stat(filepath.Join(p.parts, promSequence("seal", last)))
+		require(t, err)
+	}
 	publishCompactReclaimArchive(t, p, 1, covered)
 	if len(options) != 0 {
 		for i := range options[0].additionalJournalGroups {
