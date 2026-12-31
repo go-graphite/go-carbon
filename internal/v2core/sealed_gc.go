@@ -138,11 +138,16 @@ func openSealedPartGC(db *pebble.DB, dir string, stage func(string)) (*sealedPar
 // descriptor. It is run for all candidates before any change is committed.
 // File publication must go through the seal owner, which excludes concurrent unlink.
 func (g *sealedPartGC) retire(ids []v2part.Digest, authorize func(v2part.Descriptor) error) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
 	if authorize == nil {
 		return errors.New("part retirement authority required")
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.retireLocked(ids, authorize)
+}
+
+// A nil authorizer means the caller selected the IDs under this same lock.
+func (g *sealedPartGC) retireLocked(ids []v2part.Digest, authorize func(v2part.Descriptor) error) error {
 	batch := g.db.NewBatch()
 	defer batch.Close()
 	selected := map[v2part.Digest]bool{}
@@ -166,8 +171,10 @@ func (g *sealedPartGC) retire(ids []v2part.Digest, authorize func(v2part.Descrip
 		if d.SHA256 != id {
 			return errors.New("part retirement binding mismatch")
 		}
-		if err = authorize(d); err != nil {
-			return err
+		if authorize != nil {
+			if err = authorize(d); err != nil {
+				return err
+			}
 		}
 		if err = batch.Delete(key, nil); err != nil {
 			return err
@@ -421,36 +428,68 @@ func (o *coreOwner) retireClock() int64 {
 	return clock
 }
 
-// A part whose latest record and envelope expiry precede the durable owner
-// ArchiveClock holds nothing a reader may still return: drop it whole, as
-// ClickHouse drops a part past its max TTL. The newest envelope of a metric
-// expires no earlier than any record it can mask. Imported parts keep their
-// move-catalog authority and are not retired here.
+// Drop fully expired parts as a batch, keeping any whose envelopes may still
+// mask older envelopes in surviving local parts. A mixed-age part can retain an
+// older envelope past its TTL. Imported parts keep their move-catalog authority.
 func (o *coreOwner) expireSealedParts(now int64) error {
 	o.gc.mu.Lock()
+	defer o.gc.mu.Unlock()
 	inventory := o.gc.inventory
-	o.gc.mu.Unlock()
-	var ids []v2part.Digest
+	local := func(d *v2part.Descriptor) bool {
+		return d.Source.Incarnation == o.partSource.Incarnation && d.Source.Stream == o.partSource.Stream
+	}
+	eligible := make(map[*v2part.Descriptor]bool)
 	for _, d := range inventory.bindings {
-		if d.Coverage.MaxExpiry == 0 || d.Coverage.MaxExpiry >= now || d.Source.Incarnation != o.partSource.Incarnation || d.Source.Stream != o.partSource.Stream {
-			continue
+		if d.Coverage.MaxExpiry != 0 && d.Coverage.MaxExpiry < now && local(d) {
+			eligible[d] = true
 		}
+	}
+	if len(eligible) == 0 {
+		return nil
+	}
+	var keep []*v2part.Descriptor
+	for _, d := range inventory.bindings {
+		if !eligible[d] && local(d) {
+			keep = append(keep, d)
+		}
+	}
+	// Each newly retained part can in turn require a later mask.
+	for i := 0; i < len(keep) && len(eligible) != 0; i++ {
+		for d := range eligible {
+			if ageMayMask(d, keep[i]) {
+				delete(eligible, d)
+				keep = append(keep, d)
+			}
+		}
+	}
+	if len(eligible) == 0 {
+		return nil
+	}
+	ids := make([]v2part.Digest, 0, len(eligible))
+	for d := range eligible {
 		ids = append(ids, d.SHA256)
 	}
-	if len(ids) == 0 {
-		return nil
-	}
-	if err := o.gc.retire(ids, func(d v2part.Descriptor) error {
-		if d.Coverage.MaxExpiry == 0 || d.Coverage.MaxExpiry >= now {
-			return errors.New("part overlaps retained time")
-		}
-		return nil
-	}); err != nil {
+	if err := o.gc.retireLocked(ids, nil); err != nil {
 		return err
 	}
 	o.gcDirty.Store(true)
 	coreWake(o.work)
 	return nil
+}
+
+func ageMayMask(d, older *v2part.Descriptor) bool {
+	if older.Scope.Group != d.Scope.Group || older.Source.MinOrder > d.Source.MaxOrder {
+		return false
+	}
+	// Within one partition merges preserve seal adjacency. Across partitions
+	// a later merge can still contain an older envelope.
+	if older.Scope.Partition == d.Scope.Partition && older.Scope.VShard == d.Scope.VShard && d.Source.Seq != 0 && older.Source.Seq > d.Source.Seq {
+		return false
+	}
+	// Both key formats put the routed shard immediately after the group.
+	shard := 8 + len(d.Scope.Group)
+	return bytes.Compare(d.FirstKey[shard:shard+2], older.LastKey[shard:shard+2]) <= 0 &&
+		bytes.Compare(older.FirstKey[shard:shard+2], d.LastKey[shard:shard+2]) <= 0
 }
 
 // PartGCStats reports original-link removal, not physical filesystem space:

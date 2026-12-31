@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -159,6 +160,91 @@ func TestSealedGCWholePartRetentionAtomicity(t *testing.T) {
 	if _, err := os.Stat(gcPath(g, mixed)); err != nil {
 		t.Fatalf("retained boundary deleted: %v", err)
 	}
+}
+
+func TestSealedGCAgeRetainsExpiryReset(t *testing.T) {
+	t.Setenv("CORE_MERGE_WORKERS", "0")
+	const (
+		name  = "lifecycle.cohort-000.metric-08192"
+		start = 1_700_006_400
+	)
+	var clock atomic.Int64
+	clock.Store(start)
+	cfg := coreTestConfig()
+	cfg.Shards, cfg.Producers, cfg.Rollups = 1, 1, true
+	cfg.SealInterval = time.Hour
+	e, err := Open(t.TempDir(), cfg, Hooks{
+		Now:       func() time.Time { return time.Unix(clock.Load(), 0) },
+		Expire:    func(p RollupPolicy, _ RollupMetadata, _ time.Time) bool { return p.Name == name },
+		ExpiryTTL: expiryWindow(time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := e.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	o := e.owners[0]
+	write := func(t *testing.T, name string, id, order uint64, at int64) {
+		t.Helper()
+		_, policy := rollupTestPolicy(t, name, "1s:120", sealrollup.Last, .5)
+		id = writerID(t, e.identities, id, policy)
+		clock.Store(at)
+		if err := e.AppendBatches(0, []Batch{{ID: id, Order: order, Clock: at, Policy: policy,
+			Points: []Row{{ID: id, Time: at, Bits: 1, Seq: order}}}}, order, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lookup := func(t *testing.T) (RollupMetadata, bool) {
+		t.Helper()
+		s := o.db.NewSnapshot()
+		defer s.Close()
+		index, err := NewRollupSnapshot(t.Context(), s, nil, e.identities, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, m, found := index.LookupMetadata(name)
+		return m, found
+	}
+	write(t, name, 1, 1, start)
+	write(t, "lifecycle.newer", 2, 2, start+50)
+	if n, err := e.ForceMerge(); err != nil || n != 1 {
+		t.Fatalf("prefix merge: %d %v", n, err)
+	}
+	clock.Store(start + 61)
+	if err := e.AppendBatches(0, nil, 2, true); err != nil {
+		t.Fatal(err)
+	}
+	if m, found := lookup(t); !found || !m.Expired || m.ResetOrder == 0 {
+		t.Fatalf("missing expiry reset: %+v", m)
+	}
+	write(t, "lifecycle.newer", 2, 3, start+121)
+	if err := o.db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.expireSealedParts(o.retireClock()); err != nil {
+		t.Fatal(err)
+	}
+	if m, found := lookup(t); found && !m.Expired {
+		t.Fatalf("expired name %q still fetchable: <nil>", name)
+	}
+	t.Run("releases_after_overlap_expires", func(t *testing.T) {
+		if got := e.PartGCStats()[0].LiveParts; got != 3 {
+			t.Fatalf("want mixed, reset and newer parts, got %d", got)
+		}
+		write(t, "lifecycle.newer", 2, 4, start+171)
+		if err := o.expireSealedParts(o.retireClock()); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.PartGCStats()[0].LiveParts; got != 2 {
+			t.Fatalf("mixed and reset parts should retire together, %d parts remain", got)
+		}
+		if _, found := lookup(t); found {
+			t.Fatalf("expired name %q remains after both parts retired", name)
+		}
+	})
 }
 
 func gcMoveCertificate(t *testing.T) (v2placement.Document, v2placement.Document, v2placement.Activation) {
