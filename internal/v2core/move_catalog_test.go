@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -217,6 +218,49 @@ func TestCopiedArchiveScanWithAndWithoutExternalPart(t *testing.T) {
 			t.Fatalf("pinned copied archive = %x", got)
 		}
 	})
+}
+
+func TestColdArchiveSamplesAlternateOrigins(t *testing.T) {
+	dir := t.TempDir()
+	db, err := pebble.Open(dir, &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Set(rollupDirectoryKey, []byte(dir), pebble.NoSync); err != nil {
+		t.Fatal(err)
+	}
+	donor := movePart(t, 1, 99, 100, moveSample(1000, 1), sealrollup.Sample{Time: 1002, Bits: 1 << 63})
+	if _, err := InstallCopiedPart(t.Context(), db, dir, donor.path, donor.descriptor); err != nil {
+		t.Fatal(err)
+	}
+	ingestLiveMovePart(t, db, movePart(t, 2, 7, 1, moveSample(1001, 2), moveSample(1003, 3)))
+	view := moveIndex(t, db, nil)
+	const name = "move.metric"
+	var cold, warm []sealrollup.Sample
+	for _, out := range []*[]sealrollup.Sample{&cold, &warm} {
+		err := view.ScanArchiveSamples(t.Context(), name, 0, 0, 4, func(sample sealrollup.Sample) error {
+			*out = append(*out, sample)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var want []sealrollup.Sample
+	var classes []uint8
+	err = view.scanArchiveParts(t.Context(), name, 0, 0, 4, func(row sealrollup.Record, origin partOrigin) error {
+		row.Sample.Sequence = row.Order
+		want = append(want, row.Sample)
+		classes = append(classes, origin.Class)
+		return nil
+	})
+	if err != nil || !slices.Equal(classes, []uint8{CopiedPart, LivePart, CopiedPart, LivePart}) {
+		t.Fatalf("fixture classes = %v, %v", classes, err)
+	}
+	if !slices.Equal(cold, want) || !slices.Equal(warm, want) {
+		t.Fatalf("cold = %+v, warm = %+v, want %+v", cold, warm, want)
+	}
 }
 
 func TestMoveRangeCacheReusesMixedOrigins(t *testing.T) {

@@ -689,6 +689,15 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 		}
 	}
 	s.cache.mu.Unlock()
+	if samples != nil {
+		for i := range result.records {
+			item := &result.records[i]
+			if err := samples(sealrollup.Sample{Time: int64(item.time), Bits: item.bits, Sequence: item.order}); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
 	for _, item := range result.records {
 		source := result.sources[item.source]
 		if err := yield(item.record(archive, source.sequence), source.origin); err != nil {
