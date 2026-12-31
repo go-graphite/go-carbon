@@ -65,7 +65,7 @@ func (app *App) startPromReadMemoryBudget() {
 
 func (app *App) reportPromReadMemoryBudget(limit int64, logger *zap.Logger) {
 	cfg := app.Config
-	if !cfg.promReadOnly() && !cfg.PrometheusWritable() {
+	if !cfg.PrometheusReadOnly() && !cfg.PrometheusWritable() {
 		return
 	}
 	total, budgets := cfg.promReadCacheBudgets()

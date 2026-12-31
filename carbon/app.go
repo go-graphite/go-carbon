@@ -242,7 +242,7 @@ func (app *App) configure() error {
 	if app.Cache != nil && cfg.PrometheusWritable() {
 		return errors.New("writable Prometheus startup requires a restart")
 	}
-	if app.Cache != nil && cfg.promReadOnly() {
+	if app.Cache != nil && cfg.PrometheusReadOnly() {
 		return errors.New("prom-read-only startup requires a restart")
 	}
 	if app.Cache != nil && app.Config.graphiteReadConfig() != cfg.graphiteReadConfig() {
@@ -491,7 +491,7 @@ func (app *App) ReloadConfig() error {
 	if app.Config.PrometheusWritable() {
 		return app.reloadV2PromWriteLimits()
 	}
-	if app.Config.promReadOnly() {
+	if app.Config.PrometheusReadOnly() {
 		return errors.New("prom-read-only configuration requires a restart")
 	}
 	if app.copyInputSealed || app.Buckyd != nil && app.Buckyd.StoreCopyActive() {
@@ -1005,7 +1005,7 @@ func (app *App) Start() (err error) {
 	if conf.PrometheusWritable() {
 		return app.startV2PromWritable()
 	}
-	if conf.promReadOnly() {
+	if conf.PrometheusReadOnly() {
 		return app.startV2PromReadOnly()
 	}
 	if native := conf.graphiteReadConfig(); native.GraphiteRead {

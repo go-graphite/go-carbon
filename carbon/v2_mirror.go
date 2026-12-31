@@ -39,7 +39,7 @@ func validateV2Mirror(cfg *Config) error {
 	switch {
 	case !filepath.IsAbs(cfg.V2.MirrorPath):
 		return errors.New("v2.mirror-path must be absolute")
-	case cfg.V2.GraphiteRead || cfg.promReadOnly():
+	case cfg.V2.GraphiteRead || cfg.PrometheusReadOnly():
 		return errors.New("v2.mirror-writes shadow requires classic reads")
 	case !cfg.Whisper.Enabled || cfg.Whisper.StorageBackend != "files":
 		return errors.New("v2.mirror-writes shadow requires classic Whisper files")

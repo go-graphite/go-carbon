@@ -33,7 +33,7 @@ func validateV2GraphiteRead(cfg *Config) error {
 		return errors.New("v2.graphite-path must be absolute")
 	case !cfg.Carbonserver.Enabled:
 		return errors.New("v2.graphite-read requires carbonserver")
-	case cfg.promReadOnly():
+	case cfg.PrometheusReadOnly():
 		return errors.New("v2.graphite-read cannot share a listener with v2.prom-read-only")
 	}
 	return nil
