@@ -75,7 +75,6 @@ func TestPrometheusCompactCheckpointIncrementalVerification(t *testing.T) {
 		t.Fatal("reclaim dispatched a DELETE with a corrupt archive")
 	}
 	objects.replaceCatalogTestObject(indexKey, original)
-	drainCompactReclaim(t, objects, p, reclaimTestGrace)
 
 	publishCompactReclaimArchive(t, p, 3, 4)
 	frontier := p.journalLease.CheckpointFrontier()
