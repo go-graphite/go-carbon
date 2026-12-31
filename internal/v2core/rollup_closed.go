@@ -65,11 +65,10 @@ func (s *RollupSnapshot) scanWindows(ctx context.Context, name string, archive i
 					}
 				}
 				out = kept
-				mapped, e := moveVersionRecord(r, nil)
-				if e != nil {
-					return nil, e
+				if err := moveVersionRecord(&r, nil); err != nil {
+					return nil, err
 				}
-				v := mapped.Version()
+				v := r.Version()
 				v.Seq, v.Class = move.authority.AtSeq, LivePart
 				out = append(out, v)
 			}

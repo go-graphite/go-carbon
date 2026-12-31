@@ -653,11 +653,10 @@ func TestMoveCrossBoundaryRollupRebuild(t *testing.T) {
 				if r.Order == 100 {
 					binding = &partImport{BaseOrder: 100, Descriptor: v2part.Descriptor{Source: v2part.Provenance{MinOrder: 100}}}
 				}
-				mapped, err := moveVersionRecord(r, binding)
-				if err != nil {
+				if err := moveVersionRecord(&r, binding); err != nil {
 					t.Fatal(err)
 				}
-				versions = append(versions, mapped)
+				versions = append(versions, r)
 			}
 			var got []sealrollup.Record
 			meta := metricMetadata{Version: 3}
