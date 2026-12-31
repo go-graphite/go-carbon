@@ -422,27 +422,26 @@ func (r *IntakeReclaimer) fenced(ctx context.Context, expected IntakeCheckpointB
 }
 
 // deleteBatch deletes only the recorded key and ETag pairs. The response is
-// advisory: even a successful or missing entry returns no credit until HEAD
-// proves absence. A journal retry can never reuse an ordinal at or below F.
+// advisory: even a successful or missing entry returns no credit until a fresh
+// observation proves absence. A journal retry can never reuse an ordinal at or below F.
 func (r *IntakeReclaimer) deleteBatch(ctx context.Context, keys []intakeDeleteKey) (removed int, changed bool, err error) {
-	j := r.lease.journal
-	return r.deleteRetentionBatch(ctx, j.client, j.bucket, j.timeout, keys)
+	return r.deleteRetentionBatch(ctx, r.retentionKeyObserver(), keys)
 }
 
-func (r *IntakeReclaimer) deleteRetentionBatch(ctx context.Context, client *s3.Client, bucket string, timeout time.Duration,
-	keys []intakeDeleteKey,
+func (r *IntakeReclaimer) deleteRetentionBatch(ctx context.Context, observe retentionKeyObserver, keys []intakeDeleteKey,
 ) (removed int, changed bool, err error) {
 	strict := r.compact != nil || r.managedExpiry != nil
 	objects := make([]types.ObjectIdentifier, 0, len(keys))
+	lookup := observe.page(ctx, keys)
 	for _, ref := range keys {
-		object, err := headRetentionObject(ctx, client, bucket, timeout, ref.Key)
+		object, err := lookup(ref.Key)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return 0, false, err
 		}
-		if aws.ToString(object.ETag) != ref.ETag || aws.ToInt64(object.ContentLength) != int64(ref.Bytes) {
+		if aws.ToString(object.ETag) != ref.ETag || aws.ToInt64(object.Size) != int64(ref.Bytes) {
 			return 0, true, fmt.Errorf("marked S3 object %q changed", ref.Key)
 		}
 		objects = append(objects, types.ObjectIdentifier{Key: aws.String(ref.Key), ETag: aws.String(ref.ETag)})
@@ -450,6 +449,7 @@ func (r *IntakeReclaimer) deleteRetentionBatch(ctx context.Context, client *s3.C
 	if len(objects) == 0 {
 		return len(keys), false, nil
 	}
+	client, bucket, timeout := observe.client, observe.bucket, observe.timeout
 	if r.lease.elapsed()+timeout >= intakeLeaseSafe {
 		return 0, false, ErrIntakeFenced
 	}
@@ -476,8 +476,9 @@ func (r *IntakeReclaimer) deleteRetentionBatch(ctx context.Context, client *s3.C
 		}
 		deleteErr = errors.Join(deleteErr, fmt.Errorf("S3 rejected deletion of %q: %s", aws.ToString(failed.Key), aws.ToString(failed.Code)))
 	}
+	lookup = observe.page(ctx, keys)
 	for i, ref := range keys {
-		object, err := headRetentionObject(ctx, client, bucket, timeout, ref.Key)
+		object, err := lookup(ref.Key)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			if i == removed {
@@ -485,7 +486,7 @@ func (r *IntakeReclaimer) deleteRetentionBatch(ctx context.Context, client *s3.C
 			}
 		case err != nil:
 			return removed, changed, errors.Join(deleteErr, err)
-		case aws.ToString(object.ETag) != ref.ETag || aws.ToInt64(object.ContentLength) != int64(ref.Bytes):
+		case aws.ToString(object.ETag) != ref.ETag || aws.ToInt64(object.Size) != int64(ref.Bytes):
 			changed = true
 			deleteErr = errors.Join(deleteErr, fmt.Errorf("marked S3 object %q changed", ref.Key))
 		default:

@@ -211,10 +211,19 @@ func (p *S3BlockPublisher) PlanCompactSealRetirement(ctx context.Context, prefix
 	if err := s.checkCompactRetirementSlots(ctx, slotPrefix, 0, covered); err != nil {
 		return plan.refuse(plan.First, plan.Last, slotPrefix, "loose-frontier", err)
 	}
+	var refs []intakeDeleteKey
 	for _, seal := range covered {
 		for _, object := range seal.Objects {
-			current, _, err := s.headCompactRetirementObject(ctx, object.Key, false)
-			if err != nil || current != object {
+			refs = append(refs, intakeDeleteKey{Key: object.Key, ETag: object.ETag, Bytes: object.Bytes})
+		}
+	}
+	observe := retentionKeyObserver{s.client, s.bucket, s.timeout,
+		[]string{slotPrefix, s3PublicationRoot + hex.EncodeToString([]byte(slotPrefix))}}
+	lookup := observe.page(ctx, refs)
+	for _, seal := range covered {
+		for _, object := range seal.Objects {
+			current, err := lookup(object.Key)
+			if err != nil || aws.ToString(current.ETag) != object.ETag || aws.ToInt64(current.Size) != int64(object.Bytes) {
 				return plan.refuse(seal.First, seal.Last, object.Key, "loose-object-changed", err)
 			}
 		}

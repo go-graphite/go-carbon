@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"golang.org/x/sync/errgroup"
@@ -447,15 +446,13 @@ func (r *IntakeReclaimer) verifyCompactRemainder(ctx context.Context, plan intak
 }
 
 func (r *IntakeReclaimer) verifyCompactPage(ctx context.Context, keys []intakeDeleteKey, attempted bool) error {
-	j := r.lease.journal
-	return verifyRetentionPage(ctx, j.client, j.bucket, j.timeout, keys, attempted)
+	return verifyRetentionPage(ctx, r.retentionKeyObserver(), keys, attempted)
 }
 
-func verifyRetentionPage(ctx context.Context, client *s3.Client, bucket string, timeout time.Duration,
-	keys []intakeDeleteKey, attempted bool,
-) error {
+func verifyRetentionPage(ctx context.Context, observe retentionKeyObserver, keys []intakeDeleteKey, attempted bool) error {
+	lookup := observe.page(ctx, keys)
 	for _, ref := range keys {
-		object, err := headRetentionObject(ctx, client, bucket, timeout, ref.Key)
+		object, err := lookup(ref.Key)
 		if attempted && errors.Is(err, fs.ErrNotExist) {
 			continue // Only a recorded in-flight page can resume from absence.
 		}
@@ -465,7 +462,7 @@ func verifyRetentionPage(ctx context.Context, client *s3.Client, bucket string, 
 		if err != nil {
 			return err
 		}
-		if aws.ToString(object.ETag) != ref.ETag || aws.ToInt64(object.ContentLength) != int64(ref.Bytes) {
+		if aws.ToString(object.ETag) != ref.ETag || aws.ToInt64(object.Size) != int64(ref.Bytes) {
 			return fmt.Errorf("%w: %q", errCompactProofIdentity, ref.Key)
 		}
 	}
