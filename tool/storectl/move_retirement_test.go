@@ -200,6 +200,7 @@ type retirementFixture struct {
 	donor, target           *retirementStore
 	now                     int64
 	manifest                v2core.PartSnapshot
+	source                  v2part.PartID
 	export                  *httptest.Server
 	all, moved, retained    []string
 	movedWant, retainedWant [2]retirementRender
@@ -256,6 +257,7 @@ func openRetirementFixture(t *testing.T, stage func(string)) *retirementFixture 
 			t.Fatal("fixture export is missing a descriptor")
 		}
 		inventory.parts = append(inventory.parts, p, parts[index])
+		f.source = d.Source.Incarnation
 	}
 	if len(inventory.parts) != 6 {
 		t.Fatalf("fixture pinned %d files, want six", len(inventory.parts))
@@ -323,6 +325,11 @@ func (f *retirementFixture) assertView(t *testing.T, donorMoved bool) {
 
 func (f *retirementFixture) copy(t *testing.T, beforeAck bool) v2daemon.MoveStatus {
 	t.Helper()
+	return f.copyFrom(t, f.export.URL, "", false, beforeAck)
+}
+
+func (f *retirementFixture) copyFrom(t *testing.T, source, id string, mount, beforeAck bool) v2daemon.MoveStatus {
+	t.Helper()
 	calls := 0
 	admin := v2daemon.NewMoveAdmin(f.target.root, f.target.Store, func(_ int, run func() error) error {
 		err := run()
@@ -334,10 +341,18 @@ func (f *retirementFixture) copy(t *testing.T, beforeAck bool) v2daemon.MoveStat
 		}
 		return err
 	})
+	defer func() {
+		if err := admin.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if mount {
+		admin.EnableCoverageMount(func(run func() error) error { return run() }, nil)
+	}
 	server := httptest.NewServer(admin)
 	defer server.Close()
 	var out bytes.Buffer
-	err := copyMove(server.URL, f.export.URL, "", f.now, &out)
+	err := copyMoveWithToken(server.URL, source, id, "", f.now, mount, &out)
 	if beforeAck {
 		if err == nil || !strings.Contains(err.Error(), "fixture stopped before acknowledgement") {
 			t.Fatalf("expected interruption before acknowledgement, got %v", err)
@@ -388,7 +403,7 @@ func (f *retirementFixture) activation(t *testing.T, status v2daemon.MoveStatus)
 		t.Fatal(err)
 	}
 	a := status.Activation
-	if !status.Done || a == nil || a.Epoch != f.manifest.Epoch || a.Group != "resize" ||
+	if !status.Done || a == nil || a.Source != f.source || a.Epoch != f.manifest.Epoch || a.Group != "resize" ||
 		a.Manifest != sha256.Sum256(b) || !slices.Equal(a.VShards, shards) {
 		t.Fatalf("wrong activation for installed coverage: %+v", a)
 	}
@@ -463,6 +478,41 @@ func TestMoveRetiresCoverageAfterDonorMerge(t *testing.T) {
 	f.assertView(t, false)
 }
 
+func TestMoveActivationCopyPaths(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		legacy, mount bool
+	}{
+		{name: "journal"},
+		{name: "legacy", legacy: true},
+		{name: "journal_mount", mount: true},
+		{name: "legacy_mount", legacy: true, mount: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := openRetirementFixture(t, nil)
+			source := f.export.URL
+			if tt.legacy {
+				legacy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/move-manifest" {
+						http.NotFound(w, r)
+						return
+					}
+					f.export.Config.Handler.ServeHTTP(w, r)
+				}))
+				t.Cleanup(legacy.Close)
+				source = legacy.URL
+			}
+			status := f.copyFrom(t, source, "", tt.mount, false)
+			if (status.Journal == nil) != tt.legacy || status.CoverageMount != tt.mount {
+				t.Fatalf("unexpected copy path: %+v", status)
+			}
+			f.activation(t, status)
+			f.activation(t, f.reopen(t, status.ID, false))
+			f.assertView(t, true)
+		})
+	}
+}
+
 func TestMoveRetirementInterruptions(t *testing.T) {
 	t.Run("before_acknowledgement", func(t *testing.T) {
 		f := openRetirementFixture(t, nil)
@@ -472,6 +522,13 @@ func TestMoveRetirementInterruptions(t *testing.T) {
 		if status.Done || status.Activation != nil || status.PartsDone != status.PartsTotal || status.Phase != "active" {
 			t.Fatalf("expected installed files without activation: %+v", status)
 		}
+		f.assertView(t, true)
+		resumed := f.copyFrom(t, "", first.ID, false, false)
+		if resumed.Journal == nil || resumed.ID != first.ID {
+			t.Fatalf("expected to resume journal move %s: %+v", first.ID, resumed)
+		}
+		f.activation(t, resumed)
+		f.activation(t, f.reopen(t, first.ID, false))
 		f.assertView(t, true)
 	})
 	t.Run("after_acknowledgement_before_record", func(t *testing.T) {

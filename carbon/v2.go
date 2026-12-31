@@ -668,10 +668,14 @@ func (app *App) closeV2() error {
 	v.wg.Wait()
 	v.catalog.Close()
 	v.reader.Close()
-	if v.store != nil {
-		return v.store.Close()
+	var err error
+	if v.moves != nil {
+		err = v.moves.Close()
 	}
-	return nil
+	if v.store != nil {
+		err = errors.Join(err, v.store.Close())
+	}
+	return err
 }
 
 // v2PublishedCatalog exposes only the latest immutable publication to HTTP

@@ -43,19 +43,57 @@ func (p *PreparedMove) Activation(epoch uint64, manifest v2part.Digest) (MoveAct
 	if p == nil || p.snapshot == nil || len(p.parts) == 0 {
 		return MoveActivation{}, errors.New("move activation requires open preparation")
 	}
-	first := p.parts[0].Descriptor
-	a := MoveActivation{Source: first.Source.Incarnation, Group: first.Scope.Group, Epoch: epoch, Manifest: manifest}
-	for _, part := range p.parts {
-		d := part.Descriptor
-		if d.Scope.Group != a.Group || d.Source.Incarnation != a.Source || d.Source.Stream != first.Source.Stream {
-			return MoveActivation{}, errors.New("scoped activation requires one group and source")
-		}
+	a, err := newMoveActivation(p.parts, epoch, manifest)
+	if err != nil {
+		return MoveActivation{}, err
 	}
 	for route := range p.index.routes {
 		a.VShards = append(a.VShards, route.shard)
 	}
 	slices.Sort(a.VShards)
 	return a, a.validate()
+}
+
+// MoveMountActivation takes the exact vshard inventory from verified coverage
+// parts. The receiver acknowledges it after mounting succeeds on every owner.
+func MoveMountActivation(parts []MovePart, epoch uint64, manifest v2part.Digest) (MoveActivation, error) {
+	a, err := newMoveActivation(parts, epoch, manifest)
+	if err != nil {
+		return MoveActivation{}, err
+	}
+	var covered [v2part.VirtualShards]bool
+	for _, part := range parts {
+		if len(part.Descriptor.VShards) == 0 {
+			return MoveActivation{}, errors.New("move activation requires exact mounted coverage")
+		}
+		for _, shard := range part.Descriptor.VShards {
+			if shard >= v2part.VirtualShards {
+				return MoveActivation{}, errors.New("invalid activated vshard coverage")
+			}
+			covered[shard] = true
+		}
+	}
+	for shard, present := range covered {
+		if present {
+			a.VShards = append(a.VShards, uint16(shard))
+		}
+	}
+	return a, a.validate()
+}
+
+func newMoveActivation(parts []MovePart, epoch uint64, manifest v2part.Digest) (MoveActivation, error) {
+	if len(parts) == 0 {
+		return MoveActivation{}, errors.New("move activation requires parts")
+	}
+	first := parts[0].Descriptor
+	a := MoveActivation{Source: first.Source.Incarnation, Group: first.Scope.Group, Epoch: epoch, Manifest: manifest}
+	for _, part := range parts {
+		d := part.Descriptor
+		if d.Scope.Group != a.Group || d.Source.Incarnation != a.Source || d.Source.Stream != first.Source.Stream {
+			return MoveActivation{}, errors.New("scoped activation requires one group and source")
+		}
+	}
+	return a, nil
 }
 
 type moveRetirements []MoveActivation
