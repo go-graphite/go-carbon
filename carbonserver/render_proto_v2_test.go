@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
+	"unsafe"
 
 	protov2 "github.com/go-graphite/protocol/carbonapi_v2_pb"
 )
@@ -104,18 +105,101 @@ func TestMarshalRenderProtoV2Differential(t *testing.T) {
 	}
 }
 
-func TestWriteRenderProtoV2ValuesPortable(t *testing.T) {
-	values := []float64{math.NaN(), math.Inf(-1), math.Copysign(0, -1), math.SmallestNonzeroFloat64}
+func TestWriteRenderProtoV2Values(t *testing.T) {
+	values := []float64{
+		math.NaN(), math.Inf(-1), math.Copysign(0, -1), math.SmallestNonzeroFloat64,
+		math.Float64frombits(0xfff0000000000001),
+	}
 	packed := make([]byte, len(values)*8)
 	absent := make([]byte, len(values))
-	writeRenderProtoV2Values(values, packed, absent, false)
-	if !bytes.Equal(absent, []byte{1, 0, 0, 0}) {
+	writeRenderProtoV2Values(values, packed, absent)
+	if !bytes.Equal(absent, []byte{1, 0, 0, 0, 1}) {
 		t.Fatalf("absence bytes %v", absent)
 	}
-	wantBits := []uint64{0, 0xfff0000000000000, 1 << 63, 1}
+	wantBits := []uint64{0, 0xfff0000000000000, 1 << 63, 1, 0}
 	for i, want := range wantBits {
 		if got := binary.LittleEndian.Uint64(packed[i*8:]); got != want {
 			t.Fatalf("point %d: got bits %016x, want %016x", i, got, want)
 		}
+	}
+}
+
+func TestWriteRenderProtoV2ValuesRandomized(t *testing.T) {
+	const (
+		trials   = 1_000_000
+		maxLen   = 4096
+		exponent = uint64(0x7ff0000000000000)
+		mantissa = uint64(0x000fffffffffffff)
+	)
+	rng := rand.New(rand.NewPCG(0x2d165b, 0x761f86))
+	special := []uint64{0, 1 << 63, exponent, 1<<63 | exponent, 1, 1<<63 | 1}
+	values := make([]float64, maxLen)
+	got, want := make([]byte, 9*maxLen+1), make([]byte, 9*maxLen+1)
+	littleEndian := binary.NativeEndian.Uint16([]byte{1, 0}) == 1
+	for trial := range trials {
+		// Exercise every length, with longer random slices interspersed
+		// among the short ones for the remainder of the differential.
+		n := rng.IntN(65)
+		if trial <= maxLen {
+			n = trial
+		} else if trial%8 == 0 {
+			n = rng.IntN(maxLen + 1)
+		}
+		pattern := rng.IntN(4)
+		for i := range n {
+			bits := rng.Uint64()
+			absent := pattern == 1 || pattern == 2 && i%2 == 0 || pattern == 3 && bits&3 == 0
+			switch {
+			case absent:
+				// Generate both signs and quiet and signaling payloads.
+				bits = (bits & (1<<63 | mantissa)) | exponent
+				if bits&mantissa == 0 {
+					bits |= 1
+				}
+			case bits>>60 == 0:
+				bits = special[bits%uint64(len(special))]
+			case bits&exponent == exponent && bits&mantissa != 0:
+				bits &^= 1 << 52
+			}
+			values[i] = math.Float64frombits(bits)
+		}
+
+		// Protobuf tags and lengths can leave the fixed64 field unaligned.
+		offset := trial & 1
+		gotBytes, wantBytes := got[offset:offset+9*n], want[offset:offset+9*n]
+		clear(gotBytes)
+		clear(wantBytes)
+		writeRenderProtoV2Values(values[:n], gotBytes[:8*n], gotBytes[8*n:])
+		writeOriginalRenderProtoV2Values(values[:n], wantBytes[:8*n], wantBytes[8*n:], littleEndian && trial&2 == 0)
+		if !bytes.Equal(gotBytes[8*n:], wantBytes[8*n:]) {
+			t.Fatalf("trial %d, length %d, pattern %d: absence bytes differ", trial, n, pattern)
+		}
+		if !bytes.Equal(gotBytes[:8*n], wantBytes[:8*n]) {
+			t.Fatalf("trial %d, length %d, pattern %d: fixed64 bytes differ", trial, n, pattern)
+		}
+	}
+	t.Logf("%d randomized value slices matched the original encoder", trials)
+}
+
+// writeOriginalRenderProtoV2Values is the original encoder, including its portable path.
+func writeOriginalRenderProtoV2Values(values []float64, packed, absent []byte, littleEndian bool) {
+	if littleEndian {
+		// Fixed64 protobuf fields have the same byte order as native float64
+		// on little-endian hosts. Only the copy is patched for absent points.
+		copy(packed, unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(values))), len(packed)))
+		for i, v := range values {
+			if math.IsNaN(v) {
+				binary.LittleEndian.PutUint64(packed[i*8:], 0)
+				absent[i] = 1
+			}
+		}
+		return
+	}
+	for i, v := range values {
+		if math.IsNaN(v) {
+			v = 0
+			absent[i] = 1
+		}
+		binary.LittleEndian.PutUint64(packed[i*8:], math.Float64bits(v))
 	}
 }
