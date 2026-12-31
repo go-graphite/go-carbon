@@ -64,9 +64,6 @@ func (p *PrometheusStore) openCompactCatalog(ctx context.Context, prefix string,
 	if err != nil {
 		return fmt.Errorf("open Prometheus compact enrollment: %w", err)
 	}
-	if managed && p.writerCache != nil {
-		return errors.New("Prometheus writer-seal-cache-bytes is incompatible with managed compact enrollment")
-	}
 	catalog := &promCompactCatalog{prefix: prefix, managed: managed, wake: make(chan struct{}, 1)}
 	catalog.through.Store(frontier)
 	p.archive.compact = catalog

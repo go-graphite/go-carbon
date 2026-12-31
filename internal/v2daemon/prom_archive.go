@@ -256,6 +256,9 @@ func (p *PrometheusStore) cachedArchiveInputsDir() string {
 // pinned by links and evicted inputs are restored from their committed pins.
 // Once the verified archive is durable, catalog retries need only its files.
 func (p *PrometheusStore) buildCachedArchive(ctx context.Context, dir string, inputs []promArchiveInput) (archive prompart.FloatSeal, committed bool, err error) {
+	if catalog := p.archive.compact; catalog.managed && inputs[0].first <= catalog.through.Load() {
+		return archive, false, prompart.ErrS3CatalogCoverage
+	}
 	stage := p.cachedArchiveInputsDir()
 	if err := os.RemoveAll(stage); err != nil {
 		return archive, false, err

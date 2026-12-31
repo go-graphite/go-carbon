@@ -339,3 +339,81 @@ func TestPrometheusCompactCatalogReusesWriterFiles(t *testing.T) {
 		t.Fatal("compact reader changed HTTP statuses or wire bytes")
 	}
 }
+
+func TestPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t *testing.T) {
+	source, cfg, _ := compactReclaimFixture(t, 2, false)
+	cfg.WriterSealCacheBytes = 1 << 20
+	mirror, mirrorRead := compactLooseMirror(t, source, &cfg)
+	p := openJournalTestStore(t, cfg)
+	p.blockPublication.stop()
+	fixture := compactExpiryFixture{p: p, source: source, mirror: mirror, mirrorRead: mirrorRead}
+	fixture.copy(t, "initial", false)
+	require(t, p.trimWriterCache(t.Context()))
+	if len(p.writerCache.seals) != 2 || len(p.archive.recent) != 2 {
+		t.Fatalf("expected two cached loose seals, got %d cached and %d loose", len(p.writerCache.seals), len(p.archive.recent))
+	}
+	cached := slices.Clone(p.writerCache.seals)
+	inputs := slices.Clone(p.archive.recent)
+	beforeAccess := cached[0].access.Load()
+	want := retirementReplies(t, p.Reader())
+	if cached[0].access.Load() <= beforeAccess {
+		t.Fatal("the writable query did not access a cached seal")
+	}
+
+	dir := filepath.Join(p.archive.dir, promSequence("archive", 4))
+	view, committed, err := p.buildCachedArchive(t.Context(), dir, inputs)
+	require(t, err)
+	if !committed {
+		t.Fatal("did not build compact archive from the cached seals")
+	}
+	blocks := inputs[0].view.BlockCount() + inputs[1].view.BlockCount()
+	require(t, p.Reader().InstallFloatArchive(view, blocks))
+	p.noteCompactArchive(4)
+	require(t, p.publishCompletedArchives(t.Context()))
+	require(t, p.publishCompactCheckpoint(t.Context()))
+	fixture.copy(t, "compacted", true)
+	covered := retirementSourceKeys(source.snapshot(), fmt.Sprintf("%x", p.id), 4)
+	if len(covered) == 0 {
+		t.Fatal("no loose keys to reclaim")
+	}
+	for range 40 {
+		require(t, p.sweepRemoteProofs(t.Context()))
+		fixture.advance(reclaimTestGrace)
+		if state := source.snapshot()[compactLooseRegistry].data; strings.Contains(string(state), `"LooseComplete":4`) {
+			break
+		}
+	}
+	for key := range source.snapshot() {
+		if covered[key] != "" {
+			t.Fatalf("cached seal kept remote object %q alive", key)
+		}
+	}
+	// The seal manifests and native files are still present because the
+	// cache worker was stopped. Neither the query nor the merge may use them.
+	if got := retirementReplies(t, p.Reader()); !slices.Equal(got, want) {
+		t.Fatal("reclaimed loose objects changed query statuses or wire bytes")
+	}
+	if _, committed, err := p.buildCachedArchive(t.Context(), filepath.Join(p.archive.dir, "stale"), inputs); committed || !errors.Is(err, prompart.ErrS3CatalogCoverage) {
+		t.Fatalf("the merge accepted retired cache entries: committed=%t err=%v", committed, err)
+	}
+	require(t, p.trimWriterCache(t.Context()))
+	if len(p.writerCache.seals) != 0 || p.writerCache.bytes != 0 {
+		t.Fatalf("reclaimed seals charged %d bytes in %d entries", p.writerCache.bytes, len(p.writerCache.seals))
+	}
+	for _, seal := range cached {
+		payload, err := promWriterSealBytes(seal.file.path)
+		require(t, err)
+		if payload != 0 {
+			t.Fatalf("covered seal %d retains %d payload bytes", seal.file.sequence, payload)
+		}
+	}
+	require(t, p.Close())
+
+	cfg.reclaim = nil
+	cfg.RequireManagedCompact = true
+	p = openJournalTestStore(t, cfg)
+	if got := retirementReplies(t, p.Reader()); !slices.Equal(got, want) {
+		t.Fatal("configured managed reopen changed query statuses or wire bytes")
+	}
+	require(t, p.Close())
+}

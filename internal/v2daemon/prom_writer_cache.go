@@ -21,8 +21,8 @@ func (cfg PrometheusConfig) ValidateWriterSealCache() error {
 	if cfg.WriterSealCacheBytes == 0 {
 		return nil
 	}
-	if cfg.IntakeCheckpointPrefix == "" || cfg.RemoteRetention.Enabled() || cfg.reclaim != nil || cfg.RequireManagedCompact {
-		return errors.New("Prometheus writer-seal-cache-bytes requires S3 intake checkpoints without remote retention or managed reclamation")
+	if cfg.IntakeCheckpointPrefix == "" || cfg.RemoteRetention.Enabled() || cfg.reclaim != nil && cfg.CompactCatalogPrefix == "" {
+		return errors.New("Prometheus writer-seal-cache-bytes requires S3 intake checkpoints and supports reclamation only through managed compact enrollment")
 	}
 	if cfg.Archive != nil && cfg.CompactCatalogPrefix == "" {
 		return errors.New("Prometheus writer-seal-cache-bytes requires compact-catalog-prefix with local archiving")
@@ -143,14 +143,33 @@ func (p *PrometheusStore) trimWriterCache(ctx context.Context) error {
 			i = cache.oldestSeal()
 		}
 		seal := cache.seals[i]
-		if err := outbox.publisher.EvictCachedIntakeSeal(ctx, p.reader, seal.file.path,
-			p.checkpointDir(seal.file.sequence), p.id, seal.first, seal.file.sequence, p.indexed); err != nil {
+		if err := p.evictWriterSeal(ctx, seal); err != nil {
 			return err
 		}
 		cache.seals = slices.Delete(cache.seals, i, i+1)
 		cache.bytes -= seal.bytes
 	}
 	return nil
+}
+
+func (p *PrometheusStore) evictWriterSeal(ctx context.Context, seal promCachedSeal) error {
+	last := seal.file.sequence
+	indexes := p.checkpointDir(last)
+	catalog := p.archive.compact
+	if catalog != nil && catalog.managed {
+		// The reader switched to the archive before this frontier moved.
+		// The loose objects can now disappear independently of the cache.
+		if last <= catalog.through.Load() {
+			return prompart.RetireFloatSeal(seal.file.path, indexes, p.id, seal.first, last)
+		}
+	}
+	err := p.blockPublication.publisher.EvictCachedIntakeSeal(ctx, p.reader, seal.file.path,
+		indexes, p.id, seal.first, last, p.indexed)
+	if err != nil && catalog != nil && catalog.managed && last <= catalog.through.Load() {
+		// Publication can win while an LRU eviction is verifying the seal.
+		return prompart.RetireFloatSeal(seal.file.path, indexes, p.id, seal.first, last)
+	}
+	return err
 }
 
 type promRemoteCheckpoint struct {

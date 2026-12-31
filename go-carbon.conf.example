@@ -1624,5 +1624,5 @@ encoding-duration = "seconds"
 # The writer pins the compact catalog in a full checkpoint. Configure the
 # same prefix on replacement writers to recover the archives and loose tail.
 # Mount this prefix with managed-retention-catalog-prefix on read-only nodes.
-# Managed compact enrollment and remote retention require a disabled writer
-# seal cache. With local archiving, the writer seal cache requires this prefix.
+# With local archiving, the writer seal cache requires this prefix. Managed
+# compact enrollment can use the cache and retires covered loose payloads.
