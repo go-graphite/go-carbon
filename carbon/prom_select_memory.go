@@ -35,7 +35,7 @@ var (
 	promSelectOverflow = prometheus.NewDesc("prom_select_memory_overflow_bytes",
 		"Accounted bytes over the reservation limit in an exclusive Select.", nil, nil)
 	promSelectExclusive = prometheus.NewDesc("prom_select_memory_exclusive_total",
-		"Select attempts admitted to exclusive materialization with overflow permitted.", nil, nil)
+		"Select attempts admitted without other active readers.", nil, nil)
 	promSelectStreamed = prometheus.NewDesc("prom_select_memory_streamed_total",
 		"Selects that completed bounded wire materialization.", nil, nil)
 	promSelectOversized = prometheus.NewDesc("prom_select_memory_oversized_total",

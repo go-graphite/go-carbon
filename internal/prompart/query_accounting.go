@@ -66,6 +66,12 @@ func (a *queryAccounting) recordSeries(key labels.Labels) error {
 	return nil
 }
 
+func (a *queryAccounting) releaseMemory() {
+	a.series, a.key = nil, nil
+	a.memory.Release(a.memoryBytes)
+	a.memoryBytes = 0
+}
+
 // Charge metadata in source order before decoding samples. The series limit
 // wins if this row crosses both metadata limits.
 func (a *queryAccounting) addSourceRun(key labels.Labels, chunks int64) error {

@@ -30,10 +30,7 @@ func (r *HistoryReader) VisitSelectRows(ctx context.Context, req prom.SelectRequ
 			limits: limits, maxChunkBytes: maxChunkBytes,
 			memory: selectmem.From(ctx), memoryContext: ctx,
 		}
-		defer func() {
-			accounting.series, accounting.key = nil, nil
-			accounting.memory.Release(accounting.memoryBytes)
-		}()
+		defer accounting.releaseMemory()
 
 		// A single block already yields rows in response order. Validate
 		// source limits and encode in one pass, without a merge cursor.
@@ -75,9 +72,7 @@ func (r *HistoryReader) VisitSelectRows(ctx context.Context, req prom.SelectRequ
 		if err != nil {
 			return err
 		}
-		accounting.series, accounting.key = nil, nil
-		accounting.memory.Release(accounting.memoryBytes)
-		accounting.memoryBytes = 0
+		accounting.releaseMemory()
 		return streamHistoryRows(ctx, blocks, plan, promwire.QueryLimits{}, req.KeepSourceSeries, windows, visit)
 	})
 	return chunkBytes, err
@@ -111,8 +106,7 @@ func (r *HistoryReader) VisitSelectChunkRows(ctx context.Context, req prom.Selec
 			return visitHistoryChunks(ctx, block, plan, &accounting, false, nil)
 		})
 		chunkBytes = accounting.chunkBytes
-		accounting.series, accounting.key = nil, nil
-		accounting.memory.Release(accounting.memoryBytes)
+		accounting.releaseMemory()
 		if err != nil {
 			return err
 		}

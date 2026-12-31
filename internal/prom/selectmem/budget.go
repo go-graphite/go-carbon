@@ -15,24 +15,29 @@ const (
 	quantum      = 64 << 10
 )
 
-// ErrRetry indicates that a Select must drop its current working set and
-// reenter the queue for an exclusive reservation before producing a response.
+// ErrRetry indicates that a Select must drop its working set and retry as
+// the only reader before producing a response.
 var ErrRetry = errors.New("select memory reservation requires exclusive admission")
 
-// Budget admits Selects to a common byte envelope. A request can grow while
-// running, but it never waits while holding a partial reservation.
+// Budget admits Selects to a common byte envelope. A reader can wait for
+// bytes from writers, which no longer grow, without a hold-and-wait cycle.
 type Budget struct {
 	mu        sync.Mutex
 	limit     int64
 	reserved  int64
+	writing   int64
+	readers   int
+	sole      bool
+	changed   chan struct{}
 	peak      int64
-	overflow  int64
 	oversized uint64
 	exclusive uint64
 	streamed  uint64
 	queue     list.List
 }
 
+// Stats reports reservations within the limit and any live excess separately.
+// Reserved plus Overflow is the total charge.
 type Stats struct {
 	Limit, Reserved, Waiting, Peak, Overflow int64
 	Oversized, Exclusive, Streamed           uint64
@@ -54,19 +59,21 @@ func (b *Budget) Stats() Stats {
 		waiting += min(n, math.MaxInt64-waiting)
 	}
 	return Stats{
-		Limit: b.limit, Reserved: b.reserved, Waiting: waiting,
-		Peak: b.peak, Overflow: b.overflow, Oversized: b.oversized,
-		Exclusive: b.exclusive, Streamed: b.streamed,
+		Limit: b.limit, Reserved: min(b.limit, b.reserved), Waiting: waiting,
+		Peak: min(b.limit, b.peak), Overflow: max(0, b.reserved-b.limit),
+		Oversized: b.oversized, Exclusive: b.exclusive, Streamed: b.streamed,
 	}
 }
 
-// Mode chooses the initial reservation and whether it may overflow.
+// Mode chooses whether a read can share its workspace.
 type Mode uint8
 
 const (
 	Shared Mode = iota
-	Bounded
+	// Exclusive retries a metered read without competing readers.
 	Exclusive
+	// Unmetered isolates readers whose working sets are not fully instrumented.
+	Unmetered
 )
 
 type waiter struct {
@@ -82,6 +89,8 @@ type Lease struct {
 	reserved  int64
 	used      int64
 	mode      Mode
+	writing   bool
+	closed    bool
 	oversized bool
 }
 
@@ -96,13 +105,13 @@ func (b *Budget) Acquire(ctx context.Context, mode Mode) (context.Context, *Leas
 	if err := ctx.Err(); err != nil {
 		return ctx, nil, err
 	}
-	n := min(b.limit, int64(initialBytes))
-	if mode != Shared {
+	n := min(int64(initialBytes), max(1, b.limit/2))
+	if mode == Unmetered {
 		n = b.limit
 	}
 	l := &Lease{budget: b, base: n, reserved: n, mode: mode}
 	b.mu.Lock()
-	if b.queue.Len() == 0 && n <= b.limit-b.reserved {
+	if b.queue.Len() == 0 && b.canGrant(l) {
 		b.grant(l)
 		b.mu.Unlock()
 		return context.WithValue(ctx, leaseKey{}, l), l, nil
@@ -120,7 +129,8 @@ func (b *Budget) Acquire(ctx context.Context, mode Mode) (context.Context, *Leas
 	case <-w.ready:
 		// If cancellation raced the grant, return those bytes to the queue.
 		if err := ctx.Err(); err != nil {
-			b.reserved -= n
+			l.close()
+			b.wakeGrowth()
 			b.admit()
 			b.mu.Unlock()
 			return ctx, nil, err
@@ -140,9 +150,15 @@ func (b *Budget) reserve(n int64) {
 	b.peak = max(b.peak, b.reserved)
 }
 
+func (b *Budget) canGrant(l *Lease) bool {
+	return !b.sole && (l.mode == Shared || b.readers == 0) && l.reserved <= b.limit-b.reserved
+}
+
 func (b *Budget) grant(l *Lease) {
 	b.reserve(l.reserved)
-	if l.mode == Exclusive {
+	b.readers++
+	if l.mode != Shared {
+		b.sole = true
 		b.exclusive++
 	}
 }
@@ -156,8 +172,7 @@ func (b *Budget) RecordStream() {
 func (b *Budget) admit() {
 	for el := b.queue.Front(); el != nil; el = b.queue.Front() {
 		w := el.Value.(waiter)
-		n := w.lease.reserved
-		if n > b.limit-b.reserved {
+		if !b.canGrant(w.lease) {
 			return
 		}
 		b.queue.Remove(el)
@@ -166,45 +181,69 @@ func (b *Budget) admit() {
 	}
 }
 
+// wakeGrowth notifies readers blocked on memory held by writers. Allocate a
+// channel only when a growth actually has to wait.
+func (b *Budget) wakeGrowth() {
+	if b.changed != nil {
+		close(b.changed)
+		b.changed = nil
+	}
+}
+
 // Charge reserves working-set bytes before retaining data. A nil lease leaves
-// the ordinary Select path unmetered. Only a sole holder can exceed the
-// envelope, since the current complete-response path cannot flush early.
+// the ordinary Select path unmetered.
 func (l *Lease) Charge(ctx context.Context, n int64) error {
 	if l == nil || n == 0 {
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	b := l.budget
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	used := l.used + n
-	if used > l.reserved {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		b.mu.Lock()
+		used := l.used + n
 		need := used - l.reserved
-		if used > b.limit {
-			if l.mode != Exclusive {
-				return ErrRetry
+		free := b.limit - b.reserved
+		oversized := used > b.limit
+		if oversized && l.mode != Shared {
+			// A sole reader can exceed the limit once earlier writers
+			// have released their reservations. Charge the exact excess.
+			if b.writing == 0 {
+				free = need
 			}
-			need = b.limit - l.reserved
-			if !l.oversized {
+		} else if need > free+b.writing {
+			// Writers cannot free enough. Unwind and retry without other
+			// readers, including when this working set alone needs overflow.
+			b.mu.Unlock()
+			return ErrRetry
+		}
+		if need <= free {
+			if need > 0 {
+				need = min(max(need, quantum), free)
+				l.reserved += need
+				b.reserve(need)
+			}
+			l.used = used
+			if oversized && !l.oversized {
 				l.oversized = true
 				b.oversized++
 			}
-		} else if need > b.limit-b.reserved {
-			return ErrRetry
-		} else {
-			// Amortize small releases and avoid taking more than is free.
-			need = min(max(need, quantum), b.limit-b.reserved)
+			b.mu.Unlock()
+			return nil
 		}
-		l.reserved += need
-		b.reserve(need)
+
+		if b.changed == nil {
+			b.changed = make(chan struct{})
+		}
+		changed := b.changed
+		b.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
 	}
-	l.used = used
-	if l.mode == Exclusive {
-		b.overflow = max(0, l.used-b.limit)
-	}
-	return nil
 }
 
 // Release returns scratch charges after the last reference is dropped.
@@ -216,31 +255,67 @@ func (l *Lease) Release(n int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	l.used -= n
-	if l.mode != Shared {
-		if l.mode == Exclusive {
-			b.overflow = max(0, l.used-b.limit)
-		}
-		return
-	}
-	if give := l.reserved - max(l.base, l.used); give >= quantum {
-		l.reserved -= give
-		b.reserved -= give
+	l.trim()
+}
+
+func (l *Lease) trim() {
+	b := l.budget
+	// Report live overflow exactly, including releases smaller than a quantum.
+	if give := l.reserved - max(l.base, l.used); give >= quantum || give > 0 && l.reserved > b.limit {
+		l.give(give)
+		b.wakeGrowth()
 		b.admit()
 	}
 }
 
-// FinishBounded returns unused bytes once the bounded iterator and encoder
-// have finished. The lease still owns the scratch needed to send the spool.
-func (l *Lease) FinishBounded() {
+func (l *Lease) give(n int64) {
+	l.reserved -= n
+	l.budget.reserved -= n
+	if l.writing {
+		l.budget.writing -= n
+	}
+}
+
+// Retain replaces the read charge with the known footprint of a newly built
+// response after the materialized input has been discarded and workers joined.
+func (l *Lease) Retain(ctx context.Context, bytes int64) error {
+	if l == nil {
+		return nil
+	}
+	b := l.budget
+	b.mu.Lock()
+	n := bytes - l.used
+	if n <= 0 {
+		l.used = bytes
+		if l.reserved > b.limit {
+			l.trim()
+		}
+	}
+	b.mu.Unlock()
+	if n > 0 {
+		return l.Charge(ctx, n)
+	}
+	return nil
+}
+
+// Finish drops unused capacity and lets the next read start while this
+// response is written. The writer may release bytes but must not grow.
+func (l *Lease) Finish() {
+	if l == nil {
+		return
+	}
 	b := l.budget
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if l.mode != Bounded || l.reserved == 0 {
-		return
+	l.base = 0
+	l.give(l.reserved - l.used)
+	b.readers--
+	if l.mode != Shared {
+		b.sole = false
 	}
-	keep := max(1, l.used)
-	b.reserved -= l.reserved - keep
-	l.reserved = keep
+	l.writing = true
+	b.writing += l.reserved
+	b.wakeGrowth()
 	b.admit()
 }
 
@@ -251,15 +326,22 @@ func (l *Lease) Close() {
 	b := l.budget
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if l.reserved == 0 {
-		return
+	if !l.closed {
+		l.close()
+		b.wakeGrowth()
+		b.admit()
 	}
-	if l.mode == Exclusive {
-		b.overflow = 0
+}
+
+func (l *Lease) close() {
+	l.give(l.reserved)
+	if !l.writing {
+		l.budget.readers--
+		if l.mode != Shared {
+			l.budget.sole = false
+		}
 	}
-	b.reserved -= l.reserved
-	l.reserved = 0
-	b.admit()
+	l.closed = true
 }
 
 // Grow accounts for both arrays while a tracked backing slice is copied.

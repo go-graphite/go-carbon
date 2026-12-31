@@ -163,8 +163,12 @@ func (r *HistoryReader) SelectWithChunkBytes(ctx context.Context, req prom.Selec
 
 func (r *HistoryReader) selectWithLimits(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, packFloats bool, maxChunkBytes int64) ([]prom.SelectSeries, int64, error) {
 	var rows []prom.SelectSeries
-	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
+	accounting := queryAccounting{
+		limits: limits, maxChunkBytes: maxChunkBytes,
+		memory: selectmem.From(ctx), memoryContext: ctx,
+	}
 	err := r.visitLimitedSelectBlocks(ctx, req, limits, func(plan selectPlan, blocks []*mimirblocks.Block) error {
+		defer accounting.releaseMemory()
 		return visitHistoryBlockSets(ctx, blocks, plan, &accounting, func(sets []storage.SeriesSet) error {
 			var err error
 			rows, err = collectSelectRows(ctx, sets, req, packFloats, selectReadWindows(req))
@@ -234,10 +238,14 @@ var ErrSelectSourceChunksDeclined = errors.New("source chunks require tombstone 
 // SelectSourceChunks returns the original chunks intersecting a raw Select.
 // It copies payloads before releasing the mounted snapshot.
 func (r *HistoryReader) SelectSourceChunks(ctx context.Context, req prom.SelectRequest, limits prom.QueryLimits, maxChunkBytes int64) ([]publicprom.SelectChunkSeries, int64, error) {
-	accounting := queryAccounting{limits: limits, maxChunkBytes: maxChunkBytes}
+	lease := selectmem.From(ctx)
+	accounting := queryAccounting{
+		limits: limits, maxChunkBytes: maxChunkBytes,
+		memory: lease, memoryContext: ctx,
+	}
 	rows := newSelectChunkRows()
 	err := r.visitLimitedSelectBlocks(ctx, req, limits, func(plan selectPlan, blocks []*mimirblocks.Block) error {
-		lease := selectmem.From(ctx)
+		defer accounting.releaseMemory()
 		return mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(open *mimirblocks.Block) error {
 			return visitHistoryChunks(ctx, open, plan, &accounting, true, func(key labels.Labels, chunks []prompb.Chunk) error {
 				return rows.append(ctx, key, chunks, lease)

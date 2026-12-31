@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
@@ -181,7 +182,8 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	var chunkSeries []prom.SelectChunkSeries
 	var spooled *selectSpool
 	var responseChunkMode string
-	var xorSourceSeries bool
+	var xorSourceSeries, retainedXOR, releaseRows bool
+	var lease *selectmem.Lease
 	var rangeResult *prom.RangeResult
 	var aggregate *prom.AggregateResult
 	var join prom.SelectJoinStats
@@ -223,6 +225,13 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		chunkMetadata := requestMetadata && !req.LabelsOnly &&
 			(xorSourceSeries || !xor && (imported || sampleRemoteRead))
 		req.KeepSourceSeries = chunkMetadata && req.Mode == 0
+		groupedRange := !xor && listener.promRangeKey != nil && local != nil && mounted &&
+			aggregateMode == prom.SelectRangePushdownMode && req.Aggregate.Op == prom.AggregateSum &&
+			(req.Func == "rate" || req.Func == "increase") && prom.CanPushSelectRange(req) &&
+			history.SupportsGroupedRange(req.Tenant, limits)
+		rangePushdown := !xor && listener.promRangeKey != nil && limits == (promwire.QueryLimits{}) &&
+			aggregateMode == prom.SelectRangePushdownMode &&
+			(imported || req.Aggregate.Op == prom.AggregateNone) && prom.CanPushSelectRange(req)
 		pack := local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed"
 		run := func(ctx context.Context) error {
 			var err error
@@ -249,15 +258,10 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 				// A successful offer or a query failure already supplied the result.
 			case maxChunkBytes > 0:
 				series, chunkBytes, err = source.SelectWithChunkBytes(ctx, req, limits, maxChunkBytes)
-			case !xor && listener.promRangeKey != nil && local != nil && mounted &&
-				aggregateMode == prom.SelectRangePushdownMode && req.Aggregate.Op == prom.AggregateSum &&
-				(req.Func == "rate" || req.Func == "increase") && prom.CanPushSelectRange(req) &&
-				history.SupportsGroupedRange(req.Tenant, limits):
+			case groupedRange:
 				req.KeepSourceSeries = chunkMetadata
 				series, rangeResult, encodedHistory, err = history.SelectGroupedRangeInProcess(ctx, req, limits, acceptEncoded)
-			case !xor && listener.promRangeKey != nil && limits == (promwire.QueryLimits{}) &&
-				aggregateMode == prom.SelectRangePushdownMode &&
-				(imported || req.Aggregate.Op == prom.AggregateNone) && prom.CanPushSelectRange(req):
+			case rangePushdown:
 				series, rangeResult, err = listener.selectPromRange(ctx, source, req, local == nil)
 				if err == nil && local == nil && rangeResult != nil && req.Aggregate.Op != prom.AggregateNone {
 					series, err = prompart.SelectRangeXOR(ctx, series)
@@ -290,25 +294,48 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			default:
 				series, err = selectPromSamples(ctx, source, req, limits, pack)
 			}
-			if err == nil {
-				err = reserveSelectEncoding(ctx, series, chunkSeries, xor, local == nil, compressionBytes)
+			if err != nil {
+				return err
 			}
-			if err == nil {
-				if chunkSeries != nil {
-					err = promwire.ValidateSelectChunkEncoding(ctx, chunkSeries)
-				} else if !encodedHistory {
-					histograms := local != nil || r.Header.Get(prom.SelectHistogramsHeader) == "1"
-					series, version, err = preparePromSelect(ctx, series, xor, histograms)
+			if chunkSeries != nil || encodedHistory {
+				if err := reserveSelectEncoding(ctx, series, chunkSeries, local == nil, compressionBytes); err != nil {
+					return err
 				}
+				if chunkSeries != nil {
+					return promwire.ValidateSelectChunkEncoding(ctx, chunkSeries)
+				}
+				return nil
+			}
+			histograms := local != nil || r.Header.Get(prom.SelectHistogramsHeader) == "1"
+			series, version, retainedXOR, err = preparePromSelect(ctx, series, xor, histograms, local == nil, compressionBytes)
+			if err == nil && retainedXOR && lease != nil && local == nil {
+				// The scalar response and any remaining source scratch
+				// have gone out of scope. Only the XOR response is owned.
+				if err := lease.Retain(ctx, selectXORResponseBytes(series)); err != nil {
+					return err
+				}
+				err = reserveSelectEncoding(ctx, series, nil, true, compressionBytes)
 			}
 			return err
 		}
-		bounded := mounted && local == nil && (!xor || xorSourceSeries) && aggregateMode == "" &&
-			req.Aggregate.Op == prom.AggregateNone && history.FileBacked(req.Tenant)
+		boundedOffer := aggregateMode == "" && req.Aggregate.Op == prom.AggregateNone
+		boundedXOR := !xor || xorSourceSeries
+		if listener.promSelectMemory != nil {
+			// A file mount can use the same spool for an ordinary XOR
+			// request or for an aggregate offer this reader declines.
+			boundedOffer = boundedOffer || aggregateMode != "" && !rangePushdown && !groupedRange
+			boundedXOR = boundedXOR || chunkMode == "xor" && ordinary
+		}
+		bounded := mounted && local == nil && boundedXOR && boundedOffer && history.FileBacked(req.Tenant)
 		runBounded := func(ctx context.Context) error {
 			var mode string
-			if offerChunks || xorSourceSeries {
+			if offerChunks || xor {
 				mode = chunkMode
+			}
+			if optionalMode {
+				req.Mode = 0
+				req.RangeRateInfo = false
+				req.KeepSourceSeries = chunkMetadata
 			}
 			var err error
 			histograms := r.Header.Get(prom.SelectHistogramsHeader) == "1"
@@ -320,6 +347,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			}
 			return err
 		}
+
 		defer func() {
 			if spooled != nil {
 				spooled.close()
@@ -334,18 +362,16 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			if bounded {
 				err = runBounded(ctx)
 			}
-			if !bounded || errors.Is(err, selectmem.ErrRetry) {
+			if !bounded || errors.Is(err, errSelectSpoolUnavailable) {
 				err = run(ctx)
 			}
 		} else {
-			// Native and cutover fetches can use additional, unmetered
-			// worker and aggregate scratch. Admit them alone until their
-			// materializers participate in the byte accounting.
+			// Native, cutover and actual range evaluation can hold
+			// scratch that does not participate in the byte accounting.
 			mode := selectmem.Shared
-			if !mounted || aggregateMode != "" {
-				mode = selectmem.Exclusive
+			if !mounted || groupedRange || rangePushdown {
+				mode = selectmem.Unmetered
 			}
-			var lease *selectmem.Lease
 			var release func()
 			defer func() {
 				if release != nil {
@@ -361,37 +387,43 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 				}
 				attempt, cacheVersion, release = promSelectCacheVersion(attempt, source, r.Header.Get(promCacheReadHeader), req.Tenant, req.End, limits)
 				saved := req
-				if bounded && mode != selectmem.Exclusive {
+				if bounded {
 					err = runBounded(attempt)
-					if err == nil {
-						if release != nil {
-							release()
-							release = nil
-						}
-						lease.FinishBounded()
-						listener.promSelectMemory.RecordStream()
-					}
 				} else {
 					err = run(attempt)
 				}
-				if mode == selectmem.Exclusive || !errors.Is(err, selectmem.ErrRetry) {
+				if err == nil {
+					if spooled != nil && release != nil {
+						release()
+						release = nil
+					}
+					if local == nil && (mode != selectmem.Unmetered || retainedXOR) {
+						lease.Finish()
+						releaseRows = spooled == nil
+					}
+					if spooled != nil {
+						listener.promSelectMemory.RecordStream()
+					}
 					break
+				}
+				if errors.Is(err, errSelectSpoolUnavailable) {
+					bounded = false
+				} else if mode != selectmem.Shared || !errors.Is(err, selectmem.ErrRetry) {
+					break
+				} else {
+					mode = selectmem.Exclusive
 				}
 				if release != nil {
 					release()
 					release = nil
 				}
-				// Neither the result nor its typed limits have been sent.
-				// Unwind all materialization before admitting a retry.
+				// Nothing has been published. Drop all materialized
+				// state before reentering the admission queue.
 				series, chunkSeries, aggregate, rangeResult = nil, nil, nil, nil
 				req, join, version, chunkBytes = saved, prom.SelectJoinStats{}, 0, 0
+				retainedXOR = false
 				lease.Close()
 				lease = nil
-				if bounded && mode == selectmem.Shared {
-					mode = selectmem.Bounded
-				} else {
-					mode = selectmem.Exclusive
-				}
 			}
 		}
 	} else {
@@ -511,10 +543,20 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		}
 		err = writePromSelectResponse(ctx, w, zstd, func(dst io.Writer) error {
 			if spooled != nil {
-				return spooled.writeResponse(ctx, dst)
+				return spooled.writeResponse(ctx, dst, lease)
 			}
 			if chunkSeries != nil {
+				if releaseRows {
+					return promwire.WriteSelectChunkEncodingAndRelease(ctx, dst, chunkSeries, func(row prom.SelectChunkSeries) {
+						lease.Release(selectChunkRowBytes(row))
+					})
+				}
 				return promwire.WriteSelectChunkEncoding(ctx, dst, chunkSeries)
+			}
+			if releaseRows {
+				return promwire.WriteSelectEncodingAndRelease(ctx, dst, series, version, func(row prom.SelectSeries) {
+					lease.Release(selectSampleRowBytes(row))
+				})
 			}
 			return promwire.WriteSelectEncoding(ctx, dst, series, version)
 		})
@@ -535,23 +577,34 @@ func selectPromSamples(ctx context.Context, source promReadSource, req prom.Sele
 	return source.SelectWithLimits(ctx, req, limits)
 }
 
-// Decide the representation only after the common reader has merged and
-// charged the result. Fallback uses those same rows and never repeats a query.
-func preparePromSelect(ctx context.Context, rows []prom.SelectSeries, xor, histograms bool) ([]prom.SelectSeries, byte, error) {
+// Decide the representation after the common reader has merged and charged
+// the result. A declined XOR offer validates and uses the same scalar rows.
+func preparePromSelect(ctx context.Context, rows []prom.SelectSeries, xor, histograms, wire bool, compressionBytes int64) ([]prom.SelectSeries, byte, bool, error) {
 	if xor {
 		packed, err := prompart.SelectXOR(ctx, rows)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		if packed != nil {
 			version, err := promwire.ValidateSelectEncoding(ctx, packed, false)
 			if !errors.Is(err, promwire.ErrSelectFrameSize) {
-				return packed, version, err
+				return packed, version, true, err
 			}
+			// The declined output is no longer retained. Labels and the
+			// original scalar rows still belong to the response.
+			n := int64(cap(packed)) * int64(unsafe.Sizeof(prom.SelectSeries{}))
+			for _, row := range packed {
+				n += int64(cap(row.XORChunks))
+			}
+			packed = nil
+			selectmem.From(ctx).Release(n)
 		}
 	}
+	if err := reserveSelectEncoding(ctx, rows, nil, wire, compressionBytes); err != nil {
+		return nil, 0, false, err
+	}
 	version, err := promwire.ValidateSelectEncoding(ctx, rows, histograms)
-	return rows, version, err
+	return rows, version, false, err
 }
 
 // The source counts and the caller's fallback both use the same raw fetch.

@@ -18,7 +18,10 @@ const (
 	selectCopyBytes  = 32 << 10
 )
 
-var errSelectXORSpoolDeclined = errors.New("select rows require the ordinary sample encoding")
+var (
+	errSelectXORSpoolDeclined = errors.New("select rows require the ordinary sample encoding")
+	errSelectSpoolUnavailable = errors.New("select spool unavailable")
+)
 
 // spoolHistorySelect encodes borrowed merge rows before the reader advances.
 // A late source or wire rejection discards the staged reply before any header
@@ -74,20 +77,9 @@ func spoolHistorySelect(ctx context.Context, history *prompart.HistoryReader, re
 	if err == nil && encodedMode == "" {
 		var encoder promwire.SelectFrameEncoder
 		var xor prompart.SelectXORRowEncoder
+		encodeXOR := mode == "xor" || mode == prom.SelectXORSourceSeriesMode
 		chunkBytes, err = history.VisitSelectRows(ctx, req, limits, maxChunkBytes, func(row prom.SelectSeries) error {
-			if lease != nil {
-				n, err := selectFrameBytes(ctx, row)
-				if err != nil {
-					return err
-				}
-				if mode == prom.SelectXORSourceSeriesMode {
-					n += 24 * int64(len(row.Samples))
-				}
-				if err := reserveFrame(n); err != nil {
-					return err
-				}
-			}
-			if mode == prom.SelectXORSourceSeriesMode {
+			if encodeXOR {
 				ok, err := xor.Encode(ctx, &row)
 				if err != nil {
 					return err
@@ -96,8 +88,17 @@ func spoolHistorySelect(ctx context.Context, history *prompart.HistoryReader, re
 					return errSelectXORSpoolDeclined
 				}
 			}
+			if lease != nil {
+				n, err := selectFrameBytes(ctx, row)
+				if err != nil {
+					return err
+				}
+				if err := reserveFrame(n); err != nil {
+					return err
+				}
+			}
 			v, err := promwire.ValidateSelectEncoding(ctx, []prom.SelectSeries{row}, histograms)
-			if mode == prom.SelectXORSourceSeriesMode && errors.Is(err, promwire.ErrSelectFrameSize) {
+			if encodeXOR && errors.Is(err, promwire.ErrSelectFrameSize) {
 				return errSelectXORSpoolDeclined
 			}
 			if err != nil {
@@ -106,13 +107,17 @@ func spoolHistorySelect(ctx context.Context, history *prompart.HistoryReader, re
 			version = max(version, v)
 			return finishSelectSpoolRow(encoder.Write(ctx, spool, row), spool)
 		})
+		xor.Release(ctx)
 		if err == nil && version == promwire.SelectXORVersion {
-			encodedMode = mode
+			if mode == prom.SelectXORSourceSeriesMode {
+				encodedMode = mode
+			}
 			err = selectSpoolError(promwire.FinishSelectChunkEncoding(spool))
 		}
 	}
 	if err != nil {
 		if errors.Is(err, errSelectXORSpoolDeclined) {
+			spool.batch = nil
 			lease.Release(selectBatchBytes + compressionBytes + frameBytes)
 		}
 		return nil, 0, "", err
@@ -200,22 +205,25 @@ func (s *selectSpool) close() {
 	}
 }
 
-func (s *selectSpool) writeResponse(ctx context.Context, dst io.Writer) error {
+func (s *selectSpool) writeResponse(ctx context.Context, dst io.Writer, lease *selectmem.Lease) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if s.file == nil {
 		_, err := dst.Write(s.batch)
+		s.batch = nil
+		lease.Release(selectBatchBytes)
 		return err
 	}
 	_, err := io.CopyBuffer(dst, selectSpoolReader{ctx: ctx, Reader: s.file}, make([]byte, selectCopyBytes))
+	lease.Release(selectCopyBytes)
 	return err
 }
 
 func selectSpoolError(err error) error {
 	var disk *os.PathError
 	if errors.As(err, &disk) {
-		return selectmem.ErrRetry
+		return errors.Join(errSelectSpoolUnavailable, err)
 	}
 	return err
 }

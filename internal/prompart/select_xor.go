@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/binary"
 	"slices"
+	"unsafe"
 
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 )
@@ -29,8 +31,19 @@ func selectXOR(ctx context.Context, rows []prom.SelectSeries, minPoints, chunkSi
 			return nil, err
 		}
 	}
-	out := slices.Clone(rows)
+	lease := selectmem.From(ctx)
+	var out []prom.SelectSeries
+	if lease == nil {
+		out = slices.Clone(rows)
+	} else {
+		if err := lease.Charge(ctx, int64(len(rows))*int64(unsafe.Sizeof(prom.SelectSeries{}))); err != nil {
+			return nil, err
+		}
+		out = make([]prom.SelectSeries, len(rows))
+		copy(out, rows)
+	}
 	var encoder SelectXORRowEncoder
+	defer encoder.Release(ctx)
 	for i := range out {
 		row := &out[i]
 		if len(row.Samples) < minPoints {
@@ -46,8 +59,9 @@ func selectXOR(ctx context.Context, rows []prom.SelectSeries, minPoints, chunkSi
 // SelectXORRowEncoder encodes a borrowed scalar row. The encoded chunk bytes
 // are valid until the next call. A labels-only row has no chunk field.
 type SelectXORRowEncoder struct {
-	chunk *chunkenc.XORChunk
-	data  []byte
+	chunk     *chunkenc.XORChunk
+	chunkSize int
+	data      []byte
 }
 
 func (e *SelectXORRowEncoder) Encode(ctx context.Context, row *prom.SelectSeries) (bool, error) {
@@ -74,9 +88,37 @@ func selectRowSupportsXOR(ctx context.Context, row prom.SelectSeries) (bool, err
 	return true, nil
 }
 
+// Release returns the encoder's reusable scratch. Materialized output rows
+// own their encoded slices separately.
+func (e *SelectXORRowEncoder) Release(ctx context.Context) {
+	n := int64(e.chunkSize) + int64(cap(e.data))
+	*e = SelectXORRowEncoder{}
+	selectmem.From(ctx).Release(n)
+}
+
 func (e *SelectXORRowEncoder) encode(ctx context.Context, row *prom.SelectSeries, chunkSize int) error {
-	if e.chunk == nil {
-		e.chunk = chunkenc.NewXORChunk()
+	lease := selectmem.From(ctx)
+	if lease == nil {
+		if e.chunk == nil {
+			e.chunk = chunkenc.NewXORChunk()
+		}
+	} else if len(row.Samples) != 0 {
+		// A full timestamp delta and value each take fewer than 80 bits.
+		// Preallocate one reusable chunk so the appender cannot grow it
+		// outside the lease. Charge the result by its actual byte capacity.
+		n := 2 + 20*min(chunkSize, len(row.Samples))
+		if n > e.chunkSize {
+			if err := lease.Charge(ctx, int64(n)); err != nil {
+				return err
+			}
+			previous := e.chunkSize
+			if e.chunk == nil {
+				e.chunk = new(chunkenc.XORChunk)
+			}
+			e.chunk.Reset(make([]byte, 2, n))
+			e.chunkSize = n
+			lease.Release(int64(previous))
+		}
 	}
 	for points := range slices.Chunk(row.Samples, chunkSize) {
 		if err := ctx.Err(); err != nil {
@@ -93,6 +135,9 @@ func (e *SelectXORRowEncoder) encode(ctx context.Context, row *prom.SelectSeries
 			app.Append(0, point.Timestamp, point.Value)
 		}
 		data := e.chunk.Bytes()
+		if err := selectmem.Grow(ctx, lease, &row.XORChunks, binary.MaxVarintLen64+len(data)); err != nil {
+			return err
+		}
 		row.XORChunks = binary.AppendUvarint(row.XORChunks, uint64(len(data)))
 		row.XORChunks = append(row.XORChunks, data...)
 	}

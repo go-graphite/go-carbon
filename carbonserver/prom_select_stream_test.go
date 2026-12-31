@@ -117,7 +117,7 @@ func TestPromHistoryStreamBorrowedRows(t *testing.T) {
 		selectMust(t, promwire.WriteSelectResponse(t.Context(), &want, packed))
 		spool, _, _, err := spoolHistorySelect(t.Context(), history, req, promwire.QueryLimits{}, 0, false, "", 0)
 		selectMust(t, err)
-		selectMust(t, spool.writeResponse(t.Context(), &got))
+		selectMust(t, spool.writeResponse(t.Context(), &got, nil))
 		spool.close()
 		if !bytes.Equal(want.Bytes(), got.Bytes()) {
 			t.Fatalf("packed and streamed differ: %d vs %d bytes for %+v", want.Len(), got.Len(), req)

@@ -290,14 +290,19 @@ prom-select-memory-budget-bytes = 0
   reader releases the reservations with their mappings.
 - `prom-select-memory-budget-bytes` shares a byte budget across Prometheus
   Select requests and defaults to `0` (disabled). Requests wait within their
-  existing deadline. Oversized sample and source-chunk HTTP Selects on file
-  mounts can encode one series at a time into an anonymous file in the
-  daemon's temporary directory. Use a disk-backed temporary directory with
-  room for the largest encoded response. If the bounded path cannot serve a request,
-  one Select at a time may exceed the budget to preserve its response. Size
-  cache budgets and process memory headroom separately. Observe
-  `prom_select_memory_exclusive_total` and
-  `prom_select_memory_oversized_total` to detect the fallback.
+  existing deadline. Metered reads reserve an initial allowance and grow it
+  with their retained data. If a reader would have to wait for other readers
+  to release memory, it retries as the only reader, sharing the budget with
+  responses already being written. Sample, XOR and source-chunk HTTP Selects
+  on file mounts can encode one series at a time into an anonymous file in
+  the daemon's temporary directory. Use a disk-backed temporary directory
+  with room for the largest encoded response. A working set that exceeds the
+  budget can grow past it after all other reservations drain. Reads with
+  unmetered materialization still reserve the full allowance. Size caches
+  and process memory headroom separately. Observe
+  `prom_select_memory_exclusive_total` for sole-reader admissions and
+  `prom_select_memory_overflow_bytes` and `prom_select_memory_oversized_total`
+  for live overflow and its frequency.
 
 A positive row-read or label-residency budget also enables reuse of scratch
 for sparse label tuples and sample runs. Unset settings have a zero budget.
