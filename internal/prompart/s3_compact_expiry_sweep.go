@@ -53,6 +53,9 @@ func (r *IntakeReclaimer) sweepManagedCompactExpiry(ctx context.Context,
 	if err := r.verifyBucket(ctx); err != nil {
 		return err
 	}
+	if batch == nil && r.compactExpiryInventoryEmpty(ctx, f, state) {
+		return nil
+	}
 	if !rootsOnly && batch == nil && f.RetainedBeforeMS == 0 {
 		return r.discardCompactExpiryDrafts(ctx, f)
 	}
