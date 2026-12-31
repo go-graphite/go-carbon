@@ -33,23 +33,28 @@ const (
 
 // Owner holds the collectors shared by one owner's receiver and store.
 type Owner struct {
-	Retention       *Retention
-	compact         *compactCatalogMetrics
-	requestDuration *prometheus.HistogramVec
-	rejected        *prometheus.CounterVec
-	partial         prometheus.Counter
-	journalReceipt  *prometheus.HistogramVec
-	visible         *prometheus.HistogramVec
-	objectAttempts  *prometheus.CounterVec
-	objectFailures  *prometheus.CounterVec
-	objectSuccess   *prometheus.GaugeVec
-	collectors      []prometheus.Collector
+	Retention            *Retention
+	compact              *compactCatalogMetrics
+	inflightRequestLimit prometheus.Gauge
+	requestDuration      *prometheus.HistogramVec
+	rejected             *prometheus.CounterVec
+	partial              prometheus.Counter
+	journalReceipt       *prometheus.HistogramVec
+	visible              *prometheus.HistogramVec
+	objectAttempts       *prometheus.CounterVec
+	objectFailures       *prometheus.CounterVec
+	objectSuccess        *prometheus.GaugeVec
+	collectors           []prometheus.Collector
 }
 
 var durationBuckets = []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30}
 
 func NewOwner(reg prometheus.Registerer) (*Owner, error) {
 	m := &Owner{
+		inflightRequestLimit: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "prom_write_inflight_request_limit",
+			Help: "Maximum number of concurrent remote-write and OTLP requests admitted by the receiver.",
+		}),
 		requestDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "prom_write_request_duration_seconds",
 			Help:    "Time from public Prometheus write handler entry through its final HTTP response.",
@@ -86,7 +91,7 @@ func NewOwner(reg prometheus.Registerer) (*Owner, error) {
 			Help: "Unix time of the last successful S3 operation. A missing series means no success observed.",
 		}, []string{"operation"}),
 	}
-	m.collectors = []prometheus.Collector{m.requestDuration, m.rejected, m.partial, m.journalReceipt,
+	m.collectors = []prometheus.Collector{m.inflightRequestLimit, m.requestDuration, m.rejected, m.partial, m.journalReceipt,
 		m.visible, m.objectAttempts, m.objectFailures, m.objectSuccess}
 	for i, c := range m.collectors {
 		if err := reg.Register(c); err != nil {
@@ -108,6 +113,12 @@ func NewOwner(reg prometheus.Registerer) (*Owner, error) {
 func (m *Owner) Unregister(reg prometheus.Registerer) {
 	for _, c := range m.collectors {
 		reg.Unregister(c)
+	}
+}
+
+func (m *Owner) SetInflightRequestLimit(limit int) {
+	if m != nil {
+		m.inflightRequestLimit.Set(float64(limit))
 	}
 }
 

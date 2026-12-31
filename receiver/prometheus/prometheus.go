@@ -52,16 +52,28 @@ type RulerGenerationOptions struct {
 }
 
 type Options struct {
-	RulerGenerations *RulerGenerationOptions `toml:"ruler-generations,omitempty"`
-	OTLP             *OTLPOptions            `toml:"otlp,omitempty"`
-	Listen           string                  `toml:"listen"`
-	TenantHeader     string                  `toml:"tenant-header,omitempty"`
-	TokenFiles       map[string]string       `toml:"token-files,omitempty"`
-	MaxLabels        uint32                  `toml:"max-label-names-per-series,omitempty"`
-	MaxExemplars     int                     `toml:"max-global-exemplars-per-user,omitempty"`
-	Limits           *prom.WriteLimitPolicy  `toml:"-"`
-	Metrics          *prommetrics.Owner      `toml:"-"`
-	MaxMessageSize   uint32                  `toml:"max-message-size,omitempty"`
+	RulerGenerations    *RulerGenerationOptions `toml:"ruler-generations,omitempty"`
+	OTLP                *OTLPOptions            `toml:"otlp,omitempty"`
+	Listen              string                  `toml:"listen"`
+	TenantHeader        string                  `toml:"tenant-header,omitempty"`
+	TokenFiles          map[string]string       `toml:"token-files,omitempty"`
+	MaxLabels           uint32                  `toml:"max-label-names-per-series,omitempty"`
+	MaxExemplars        int                     `toml:"max-global-exemplars-per-user,omitempty"`
+	Limits              *prom.WriteLimitPolicy  `toml:"-"`
+	Metrics             *prommetrics.Owner      `toml:"-"`
+	MaxMessageSize      uint32                  `toml:"max-message-size,omitempty"`
+	MaxInflightRequests *int                    `toml:"max-inflight-requests,omitempty"`
+}
+
+// InflightRequestLimit returns the effective shared remote-write and OTLP limit.
+func (options Options) InflightRequestLimit() (int, error) {
+	if options.MaxInflightRequests == nil {
+		return 32, nil
+	}
+	if *options.MaxInflightRequests <= 0 {
+		return 0, errors.New("max-inflight-requests must be positive")
+	}
+	return *options.MaxInflightRequests, nil
 }
 
 type Receiver struct {
@@ -95,6 +107,10 @@ type writeBuffer struct {
 func New(options Options, sink Sink) (*Receiver, error) {
 	if options.Listen == "" || sink == nil {
 		return nil, errors.New("Prometheus listener and durable sink are required")
+	}
+	inflightLimit, err := options.InflightRequestLimit()
+	if err != nil {
+		return nil, err
 	}
 	header := options.TenantHeader
 	if header == "" {
@@ -170,10 +186,11 @@ func New(options Options, sink Sink) (*Receiver, error) {
 	}
 	rcv := &Receiver{
 		sink: sink, metrics: options.Metrics, now: time.Now, header: header, tokens: tokens, maxSize: maxSize, maxLabels: maxLabels, limits: options.Limits, exemplars: options.MaxExemplars > 0,
-		buffers: make(chan *writeBuffer, 8), requests: make(chan struct{}, 32),
+		buffers: make(chan *writeBuffer, 8), requests: make(chan struct{}, inflightLimit),
 		listener: listener, done: make(chan struct{}),
 		rulerSink: rulerSink, rulerTokens: rulerTokens,
 	}
+	options.Metrics.SetInflightRequestLimit(inflightLimit)
 	mux := http.NewServeMux()
 	write := rcv.observeWrite(prommetrics.RemoteWrite, rcv.ServeHTTP)
 	mux.HandleFunc("POST /api/v1/push", write)

@@ -81,6 +81,9 @@ func validateV2PromWritable(cfg *Config) error {
 		p.OutOfOrderWindow != nil && p.OutOfOrderWindow.Value() < 0 {
 		return errors.New("invalid writable Prometheus seal or out-of-order setting")
 	}
+	if _, err := p.InflightRequestLimit(); err != nil {
+		return fmt.Errorf("v2.prometheus: %w", err)
+	}
 	if err := p.BlockUpload.validate(); err != nil {
 		return err
 	}
