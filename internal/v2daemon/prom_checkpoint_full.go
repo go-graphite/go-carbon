@@ -452,10 +452,18 @@ func (p *PrometheusStore) readFullCheckpoint(ctx context.Context, base prompart.
 func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, retirement *promRetirementDraft, anchor prompart.IntakeCatalogAnchor) ([]byte, v2part.Digest, error) {
 	state := PrometheusStore{
 		id: p.id, checkpointPrefix: p.checkpointPrefix, checkpointRemote: frontier.Checkpoint,
+		checkpoints: p.checkpoints, checkpointScope: p.checkpointScope,
 		retired:   promJournalRetirement{through: frontier.Checkpoint, digest: frontier.Digest},
 		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
 		tenantMax: make(map[string]int64), heads: make(map[string]*promHeadCensus),
 		aux: promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: p.aux.capacity, recovering: true},
+	}
+	if p.writerCache != nil {
+		// The cache can prune older links before the compact base covers
+		// them. Reuse the authenticated checkpoint reader with private
+		// recovery state and the frontier pinned by checkpointMu.
+		state.blockPublication, state.journalLease = p.blockPublication, p.journalLease
+		defer state.recoveryCheckpointCodec.Close()
 	}
 	if frontier.Base.Through != 0 {
 		full, err := p.readFullCheckpoint(ctx, frontier.Base)
@@ -497,7 +505,7 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 		if file.sequence <= last || file.sequence > frontier.Checkpoint {
 			continue
 		}
-		raw, _, err := readPromCheckpoint(filepath.Join(p.checkpointDir(file.sequence), promCheckpointName))
+		raw, _, err := state.readWriterCheckpoint(ctx, file.sequence)
 		if err != nil {
 			return nil, v2part.Digest{}, err
 		}

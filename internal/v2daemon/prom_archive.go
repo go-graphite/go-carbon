@@ -21,6 +21,7 @@ type PrometheusArchivePolicy struct {
 	MinAge   time.Duration
 
 	stage func(string)
+	now   func() time.Time
 }
 
 type promArchiveInput struct {
@@ -169,6 +170,9 @@ func (p *PrometheusStore) openRecoverySeal(ctx context.Context, file promRecover
 }
 
 func (p *PrometheusStore) pruneRecoveredArchives(generations []promRecoveryFile) {
+	if p.writerCache != nil {
+		return // The publication worker owns native payload retirement.
+	}
 	first := p.archive.compactBaseThrough + 1
 	for _, file := range generations {
 		if file.sequence > p.archive.through || p.compactArchivePinned(file.sequence) {
@@ -195,6 +199,9 @@ func (p *PrometheusStore) startArchive(now time.Time) {
 	}
 	const maxInputs = 8
 	n := 0
+	if a.policy.now != nil {
+		now = a.policy.now()
+	}
 	cutoff := now.Add(-a.policy.MinAge).UnixMilli()
 	for n < min(len(a.recent), maxInputs) && a.recent[n].view.ArchiveEligible(cutoff) {
 		if publication := p.blockPublication; publication != nil {
@@ -209,9 +216,12 @@ func (p *PrometheusStore) startArchive(now time.Time) {
 		return
 	}
 	inputs := a.recent[:n:n]
-	views := make([]prompart.FloatSeal, n)
-	for i, input := range inputs {
-		views[i] = input.view
+	var views []prompart.FloatSeal
+	if p.writerCache == nil {
+		views = make([]prompart.FloatSeal, n)
+		for i, input := range inputs {
+			views[i] = input.view
+		}
 	}
 	first, last := inputs[0].first, inputs[n-1].file.sequence
 	dir := filepath.Join(a.dir, promSequence("archive", last))
@@ -223,7 +233,9 @@ func (p *PrometheusStore) startArchive(now time.Time) {
 		var view prompart.FloatSeal
 		var committed bool
 		var err error
-		if a.compact == nil {
+		if p.writerCache != nil {
+			view, committed, err = p.buildCachedArchive(ctx, dir, inputs)
+		} else if a.compact == nil {
 			view, committed, err = prompart.PublishFloatArchive(ctx, dir, p.id, first, last, views, p.indexed, a.policy.stage)
 		} else {
 			ends := make([]uint64, len(inputs))
@@ -234,6 +246,55 @@ func (p *PrometheusStore) startArchive(now time.Time) {
 		}
 		done <- promArchiveResult{view, inputs, committed, time.Since(start), err}
 	}(a.pending)
+}
+
+func (p *PrometheusStore) cachedArchiveInputsDir() string {
+	return filepath.Join(filepath.Dir(p.archive.dir), ".compact-inputs")
+}
+
+// The cache may evict every input while this merge runs. Stage one batch
+// from the committed seal manifests, independently of the reader inventory.
+// Once the verified archive is durable, catalog retries need only its files.
+func (p *PrometheusStore) buildCachedArchive(ctx context.Context, dir string, inputs []promArchiveInput) (archive prompart.FloatSeal, committed bool, err error) {
+	stage := p.cachedArchiveInputsDir()
+	if err := os.RemoveAll(stage); err != nil {
+		return archive, false, err
+	}
+	if err := os.Mkdir(stage, 0700); err != nil {
+		return archive, false, err
+	}
+	views := make([]prompart.FloatSeal, 0, len(inputs))
+	defer func() {
+		for _, view := range views {
+			err = errors.Join(err, view.Close())
+		}
+		err = errors.Join(err, os.RemoveAll(stage))
+		if err != nil {
+			err = errors.Join(err, archive.Close())
+			archive = prompart.FloatSeal{}
+		}
+	}()
+	ends := make([]uint64, 0, len(inputs))
+	pub := p.blockPublication.publisher
+	for _, input := range inputs {
+		last := input.file.sequence
+		if !input.view.ExpiredParts().Empty() {
+			return archive, false, fmt.Errorf("cannot verify a Prometheus archive with expired input seal %d", last)
+		}
+		seal := filepath.Join(stage, promSequence("seal", last))
+		if err := pub.RestorePinnedIntakeSeal(ctx, seal, p.id, input.first, last, input.view.ManifestDigest()); err != nil {
+			return archive, false, fmt.Errorf("restore Prometheus compact input %d: %w", last, err)
+		}
+		// Defer query-index construction. The merge streams the verified
+		// canonical files in the staged seal.
+		view, err := prompart.OpenCompactCheckpointFloatSeal(ctx, seal, filepath.Join(stage, "indexes"), p.id, input.first, last, false)
+		if err != nil {
+			return archive, false, err
+		}
+		views = append(views, view)
+		ends = append(ends, last)
+	}
+	return prompart.PublishVerifiedFloatArchive(ctx, dir, p.id, inputs[0].first, ends[len(ends)-1], views, ends, p.indexed, p.archive.policy.stage)
 }
 
 func (p *PrometheusStore) finishArchive(result promArchiveResult) {

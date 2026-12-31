@@ -179,8 +179,8 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 	if err := cfg.ValidateCompactCatalog(); err != nil {
 		return nil, err
 	}
-	if cfg.WriterSealCacheBytes < 0 || cfg.WriterSealCacheBytes > 0 && (cfg.IntakeCheckpointPrefix == "" || cfg.Archive != nil || cfg.RemoteRetention != "" && cfg.RemoteRetention != prompart.S3RetentionOff || cfg.reclaim != nil) {
-		return nil, errors.New("Prometheus writer seal cache requires S3 intake checkpoints without local archiving or remote retention")
+	if err := cfg.ValidateWriterSealCache(); err != nil {
+		return nil, err
 	}
 	if cfg.Archive != nil && (cfg.Archive.Interval <= 0 || cfg.Archive.MinAge < 0) || len(cfg.Cutover) != 0 && cfg.Archive == nil {
 		return nil, errors.New("invalid writable Prometheus archive policy")
@@ -336,7 +336,7 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 	}
-	if cfg.WriterSealCacheBytes > 0 {
+	if cfg.WriterSealCacheBytes > 0 && cfg.CompactCatalogPrefix == "" {
 		archives, err := promCommittedFiles(p.archive.dir, "archive", true)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
@@ -344,7 +344,14 @@ func OpenPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		if len(archives) != 0 {
 			return nil, errors.New("Prometheus writer seal cache cannot open existing local archives")
 		}
+	}
+	if cfg.WriterSealCacheBytes > 0 {
 		p.writerCache = &promWriterCache{budget: uint64(cfg.WriterSealCacheBytes)}
+		if cfg.CompactCatalogPrefix != "" {
+			if err := os.RemoveAll(p.cachedArchiveInputsDir()); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if cfg.reclaim != nil && cfg.CompactCatalogPrefix != "" {
 		p.reclaim, err = p.journalLease.EnableCompactIntakeReclaim(ctx, p.blockPublication.publisher,

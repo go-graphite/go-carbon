@@ -292,15 +292,22 @@ func TestPrometheusCompactCatalogRejectsIncompatibleStore(t *testing.T) {
 		"no checkpoint":      func(c *PrometheusConfig) { c.IntakeCheckpointPrefix = "" },
 		"no block publisher": func(c *PrometheusConfig) { c.BlockS3 = nil },
 		"no journal":         func(c *PrometheusConfig) { c.JournalS3 = nil },
-		"writer seal cache":  func(c *PrometheusConfig) { c.WriterSealCacheBytes = 1 },
 		"reclaim mode":       func(c *PrometheusConfig) { c.RemoteRetention = prompart.S3RetentionReclaim },
 		"reclamation":        func(c *PrometheusConfig) { c.reclaim = &promRemoteReclaim{} },
-		"invalid prefix":     func(c *PrometheusConfig) { c.CompactCatalogPrefix = "bad/scope" },
+		"managed with cache": func(c *PrometheusConfig) {
+			c.WriterSealCacheBytes = 1
+			c.RequireManagedCompact = true
+		},
+		"invalid prefix": func(c *PrometheusConfig) { c.CompactCatalogPrefix = "bad/scope" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			bad := cfg
 			incompatible(&bad)
-			if p, err := OpenPrometheusStore(t.Context(), bad); err == nil || !strings.Contains(err.Error(), "compact-catalog-prefix") {
+			want := "compact-catalog-prefix"
+			if bad.WriterSealCacheBytes > 0 {
+				want = "writer-seal-cache-bytes"
+			}
+			if p, err := OpenPrometheusStore(t.Context(), bad); err == nil || !strings.Contains(err.Error(), want) {
 				if p != nil {
 					require(t, p.Close())
 				}

@@ -1,0 +1,251 @@
+package v2daemon
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-graphite/go-carbon/internal/prompart"
+)
+
+func compactWriterCacheFixture(t *testing.T) (*journalObjectTestServer, PrometheusConfig, uint64, map[string]string) {
+	t.Helper()
+	objects, cfg := compactCheckpointTestConfig(t)
+	objects.mu.Lock()
+	objects.serverTime = time.Unix(1_800_000_000, 0)
+	objects.mu.Unlock()
+	cfg.RetireJournal = true
+	cfg.WriterSealCacheBytes = 1
+	var owner string
+	var last uint64
+	for _, samples := range [][]archiveBitSample{
+		{{10, 1 << 63}, {40, archiveTestStale}},
+		{{20, 0x7ff800000000003a}, {50, math.Float64bits(5)}},
+	} {
+		p := openJournalTestStore(t, cfg)
+		for _, sample := range samples {
+			archiveTestWrite(t, p, sample.ts, sample.bits)
+		}
+		require(t, p.Close())
+		owner, last = fmt.Sprintf("%x", p.id), p.sealed
+		dir := filepath.Join(p.parts, promSequence("seal", last))
+		_, err := os.Stat(filepath.Join(dir, "remote"))
+		require(t, err)
+		bytes, err := promWriterSealBytes(dir)
+		require(t, err)
+		if bytes != 0 || p.writerCache.bytes > p.writerCache.budget {
+			t.Fatalf("seal %d retains %d bytes, cache charge %d/%d", last, bytes, p.writerCache.bytes, p.writerCache.budget)
+		}
+	}
+	return objects, cfg, last, retirementSourceKeys(objects.snapshot(), owner, last)
+}
+
+func TestPrometheusCompactCatalogWithWriterSealCache(t *testing.T) {
+	objects, cfg, last, sourceKeys := compactWriterCacheFixture(t)
+	rejected := make(chan struct{}, 1)
+	setCheckpointTestHook(objects, func(w http.ResponseWriter, r *http.Request, _ []byte, persist func()) {
+		if r.URL.Path != "/archive/"+compactTestPointer {
+			persist()
+			return
+		}
+		journalObjectError(w, 403, "AccessDenied")
+		select {
+		case rejected <- struct{}{}:
+		default:
+		}
+	})
+
+	read := cfg.BlockS3.Read
+	read.CachePath, read.CacheBytes = t.TempDir(), 1<<20
+	oldReader, err := prompart.OpenS3Reader(t.Context(), read, prompart.ReaderOptions{})
+	require(t, err)
+	t.Cleanup(func() { _ = oldReader.Close() })
+	// Populate the old reader's disk cache and record the replies from
+	// the original, unmerged seal objects.
+	loose := retirementReplies(t, oldReader)
+	require(t, oldReader.Close())
+
+	var payload uint64
+	for key, object := range objects.snapshot() {
+		switch sourceKeys[key] {
+		case "descriptor", "data", "index", "membership", "late":
+			payload += (uint64(len(object.data)) + 4095) &^ 4095
+		}
+	}
+	if payload == 0 {
+		t.Fatal("fixture has no canonical payload")
+	}
+	fast := cfg
+	stage := filepath.Join(cfg.Path, "prometheus", ".compact-inputs")
+	fast.Archive = &PrometheusArchivePolicy{
+		Interval: time.Millisecond,
+		MinAge:   2 * time.Hour,
+		now:      func() time.Time { return time.Unix(1_800_000_000, 0) },
+		stage: func(at string) {
+			if at != "before-rename" {
+				return
+			}
+			seals, err := os.ReadDir(stage)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			var held uint64
+			for _, seal := range seals {
+				n, err := promWriterSealBytes(filepath.Join(stage, seal.Name()))
+				if err != nil {
+					t.Error(err)
+				}
+				held += n
+			}
+			if len(seals) != 2 || held != payload {
+				t.Errorf("merge stages %d seals and %d payload bytes, want two seals and %d bytes", len(seals), held, payload)
+			}
+		},
+	}
+	p := openJournalTestStore(t, fast)
+	select {
+	case <-rejected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("compact publication did not reach the catalog commit")
+	}
+	before := retirementReplies(t, p.Reader())
+	if !slices.Equal(before, loose) {
+		t.Fatal("compact merge changed loose-reader HTTP statuses or wire bytes")
+	}
+	require(t, p.Close())
+	if p.writerCache.bytes > p.writerCache.budget || len(objects.snapshot()[compactTestPointer].data) != 0 {
+		t.Fatal("a rejected catalog commit changed the cache bound or catalog pointer")
+	}
+	if _, err := os.Stat(p.checkpointDir(2)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("test needs a pruned checkpoint link: %v", err)
+	}
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("merge scratch survived the archive build: %v", err)
+	}
+
+	// Simulate staging left by a process that exited during a later merge.
+	require(t, os.MkdirAll(filepath.Join(stage, "partial"), 0700))
+	setCheckpointTestHook(objects, nil)
+	objects.mu.Lock()
+	objects.gets = nil
+	objects.mu.Unlock()
+	p = openJournalTestStore(t, cfg)
+	base := waitCompactCheckpoint(t, p, last)
+	if base.Through != last || base.FirstLoose != last+1 {
+		t.Fatalf("unexpected compact checkpoint: %+v", base)
+	}
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("restart did not remove merge scratch: %v", err)
+	}
+	objects.mu.Lock()
+	gets := slices.Clone(objects.gets)
+	objects.mu.Unlock()
+	for _, key := range gets {
+		if sourceKeys[key] == "data" {
+			t.Fatalf("catalog retry fetched an already merged seal payload: %q", key)
+		}
+	}
+	if got := retirementReplies(t, p.Reader()); !slices.Equal(got, before) {
+		t.Fatal("old-disk owner changed HTTP statuses or wire bytes")
+	}
+	require(t, p.Close())
+	cfg.Path = t.TempDir()
+	p = openJournalTestStore(t, cfg)
+	if got := retirementReplies(t, p.Reader()); !slices.Equal(got, before) {
+		t.Fatal("fresh owner changed HTTP statuses or wire bytes")
+	}
+	// The cold owner starts after the compact base and has no older
+	// native directories to establish the first ordinal of its new seal.
+	archiveTestWrite(t, p, 60, math.Float64bits(6))
+	require(t, p.Close())
+	if p.writerCache.bytes > p.writerCache.budget {
+		t.Fatalf("fresh owner left cache charge %d/%d", p.writerCache.bytes, p.writerCache.budget)
+	}
+
+	for _, withOldCache := range []bool{false, true} {
+		readerCfg := read
+		readerCfg.CatalogPrefix = compactTestPrefix
+		// Query only the published extent. The fresh owner added a loose
+		// seal above the extent after the reference replies were collected.
+		readerCfg.BlockUploadsPrefix = ""
+		if !withOldCache {
+			readerCfg.CachePath = t.TempDir()
+		}
+		reader, err := prompart.OpenS3Reader(t.Context(), readerCfg, prompart.ReaderOptions{})
+		require(t, err)
+		got := retirementReplies(t, reader)
+		require(t, reader.Close())
+		if !slices.Equal(got, before) {
+			t.Fatalf("catalog reader with old cache %t changed HTTP statuses or wire bytes", withOldCache)
+		}
+	}
+}
+
+func TestPrometheusCompactCatalogRejectsInvalidEvictedInput(t *testing.T) {
+	objects, cfg, last, sourceKeys := compactWriterCacheFixture(t)
+	p := openJournalTestStore(t, cfg)
+	slot := fmt.Sprintf("prom-pub-v1/committed-seals/blocks/%x/%020d", p.id, last)
+	dataPrefix := fmt.Sprintf("prom-pub-v1/%x/data/", slot)
+	var dataKey string
+	for key := range sourceKeys {
+		if strings.HasPrefix(key, dataPrefix) {
+			dataKey = key
+			break
+		}
+	}
+	if dataKey == "" {
+		t.Fatal("fixture has no canonical data object for the second seal")
+	}
+	original := objects.snapshot()[dataKey]
+	dir := filepath.Join(p.archive.dir, promSequence("archive", last))
+	if len(p.archive.recent) != 2 {
+		t.Fatalf("recovered %d loose seals, want two", len(p.archive.recent))
+	}
+	for _, test := range []struct {
+		name string
+		want error
+	}{
+		{"missing", prompart.ErrS3Incomplete},
+		{"corrupt", prompart.ErrS3Corrupt},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			objects.mu.Lock()
+			if test.want == prompart.ErrS3Incomplete {
+				delete(objects.objects, dataKey)
+			} else {
+				corrupt := original
+				corrupt.data = slices.Clone(original.data)
+				corrupt.data[len(corrupt.data)-1] ^= 1
+				sum := sha256.Sum256(corrupt.data)
+				corrupt.checksum = base64.StdEncoding.EncodeToString(sum[:])
+				objects.objects[dataKey] = corrupt
+			}
+			objects.mu.Unlock()
+			t.Cleanup(func() { objects.replaceCatalogTestObject(dataKey, original) })
+
+			view, committed, err := p.buildCachedArchive(t.Context(), dir, p.archive.recent)
+			require(t, view.Close())
+			if committed || !errors.Is(err, test.want) {
+				t.Fatalf("invalid evicted input: archive committed %t, error %v", committed, err)
+			}
+			for _, path := range []string{dir, p.cachedArchiveInputsDir()} {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("failed merge left %q: %v", path, err)
+				}
+			}
+			if p.archive.compact.target.Load() != 0 || len(objects.snapshot()[compactTestPointer].data) != 0 {
+				t.Fatal("invalid source input advanced compact publication")
+			}
+		})
+	}
+}

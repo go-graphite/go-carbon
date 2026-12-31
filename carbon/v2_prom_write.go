@@ -142,11 +142,12 @@ func validateV2PromWritable(cfg *Config) error {
 			return err
 		}
 	}
-	if err := v.promPublicationConfig().ValidateCompactCatalog(); err != nil {
+	publication := v.promPublicationConfig()
+	if err := publication.ValidateCompactCatalog(); err != nil {
 		return err
 	}
-	if p.WriterSealCacheBytes < 0 || p.WriterSealCacheBytes > 0 && (p.IntakeCheckpointPrefix == "" || p.ArchiveInterval != nil || p.RemoteRetention.mode().Enabled()) {
-		return errors.New("v2.prometheus.writer-seal-cache-bytes requires S3 intake checkpoints without local archiving or remote retention")
+	if err := publication.ValidateWriterSealCache(); err != nil {
+		return err
 	}
 	if p.ArchiveInterval != nil && p.ArchiveInterval.Value() <= 0 ||
 		p.ArchiveMinAge != nil && (p.ArchiveInterval == nil || p.ArchiveMinAge.Value() < 0) {
