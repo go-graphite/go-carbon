@@ -64,6 +64,8 @@ func run(args []string) error {
 		switch args[0] {
 		case "move":
 			return moveAdmin(args[1:], os.Stdout)
+		case "resize-plan":
+			return resizePlan(args[1:], os.Stdout)
 		case "move-stage":
 			return moveStage(args[1:], os.Stdout)
 		case "placement":
