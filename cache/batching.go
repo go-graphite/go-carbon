@@ -277,6 +277,12 @@ func (s *cacheSettings) minPointsFor(values *item) int {
 	return s.writeoutMinPoints - int(float64(s.writeoutMinPoints)*s.spreadShare(values))
 }
 
+func (s *cacheSettings) reachedWriteoutThreshold(values *item) bool {
+	// Spread is at most one half, so small batches need no threshold calculation.
+	n := values.count()
+	return n >= s.writeoutMinPoints>>1 && n >= s.minPointsFor(values)
+}
+
 // delayFor returns values' max delay since its first arrival.
 func (s *cacheSettings) delayFor(values *item) time.Duration {
 	if values.has(itemSparse) && s.writeoutSparseSpread && values.count() <= sparseMaxPoints {
@@ -378,17 +384,46 @@ func (c *Cache) SetWriteoutPacing(on bool) {
 }
 
 func (s *cacheSettings) phaseDeadline(values *item) time.Time {
-	period := s.writeoutMaxDelay
-	elapsed := values.firstArrival.Sub(s.writeoutPhase) % period
+	first := values.firstArrival
+	return phaseDeadlineAt(first, first.Sub(s.writeoutPhase), s.writeoutMaxDelay, values.sparseShare())
+}
+
+func phaseDeadlineAt(first time.Time, sincePhase, period time.Duration, share uint16) time.Time {
+	elapsed := sincePhase % period
 	if elapsed < 0 {
 		elapsed += period
 	}
-	phase := time.Duration(float64(period) * float64(values.sparseShare()) / (1 << 16))
+	phase := time.Duration(float64(period) * float64(share) / (1 << 16))
 	left := phase - elapsed
 	if left <= 0 {
 		left += period
 	}
-	return values.firstArrival.Add(left)
+	return first.Add(left)
+}
+
+// pacedQueueDeadline is used when batching is phased against the Unix epoch.
+func pacedQueueDeadline(values *item, s *cacheSettings) time.Time {
+	if s.reachedWriteoutThreshold(values) {
+		return time.Time{}
+	}
+	first := values.firstArrival
+	if first.IsZero() {
+		return time.Time{}
+	}
+
+	// Sub uses wall time when either operand lacks a monotonic reading.
+	// Whole seconds strictly inside these bounds leave room for nanoseconds.
+	// Keep Sub's saturation at either boundary and outside the UnixNano range.
+	sec := first.Unix()
+	const minSeconds = math.MinInt64 / int64(time.Second)
+	const maxSeconds = math.MaxInt64 / int64(time.Second)
+	var sinceEpoch time.Duration
+	if sec > minSeconds && sec < maxSeconds {
+		sinceEpoch = time.Duration(sec)*time.Second + time.Duration(first.Nanosecond())
+	} else {
+		sinceEpoch = first.Sub(s.writeoutPhase)
+	}
+	return phaseDeadlineAt(first, sinceEpoch, s.writeoutMaxDelay, values.sparseShare())
 }
 
 // Called with the shard locked. Zero means immediately eligible.
@@ -400,7 +435,7 @@ func writeoutDeadline(values *item, s *cacheSettings) time.Time {
 func writeoutDeadlineClock(values *item, s *cacheSettings) time.Time {
 	first := values.firstArrival
 	if s.batching() && !s.writeoutPhase.IsZero() && !first.IsZero() {
-		if values.count() >= s.minPointsFor(values) {
+		if s.reachedWriteoutThreshold(values) {
 			return time.Time{}
 		}
 		return s.phaseDeadline(values)
@@ -408,7 +443,7 @@ func writeoutDeadlineClock(values *item, s *cacheSettings) time.Time {
 	if values.has(itemStartup) && (s.writeoutStartupSpread || s.startupWriteout != nil) && !first.IsZero() {
 		return first.Add(s.delayFor(values))
 	}
-	if values.count() >= s.minPointsFor(values) || first.IsZero() {
+	if first.IsZero() || s.reachedWriteoutThreshold(values) {
 		return time.Time{}
 	}
 	return first.Add(s.delayFor(values))
