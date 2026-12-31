@@ -1,6 +1,7 @@
 package carbon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -15,6 +17,86 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/v2index"
 )
+
+func TestV2RestartServesWhilePreparingScopeFilter(t *testing.T) {
+	if isolatedTestProcess(t) {
+		return
+	}
+	root := t.TempDir()
+	newApp := func() *App {
+		app := v2TestApp(t, root)
+		app.Config.V2.L0Dir = filepath.Join(root, "l0")
+		app.Config.V2.IDKeys = true
+		return app
+	}
+	name := "restart.metric"
+	now := time.Now().Unix()
+	stamp := now - now%60 - 120
+	render := fmt.Sprintf("/render/?format=json&target=%s&from=%d&until=%d", name, stamp-60, stamp+60)
+	before := func() []byte {
+		seed := newApp()
+		if err := seed.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer seed.Stop()
+		conn, err := net.Dial("tcp", seed.v2.server.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = fmt.Fprintf(conn, "%s 17.25 %d\n", name, stamp)
+		closeErr := conn.Close()
+		if err != nil || closeErr != nil {
+			t.Fatalf("seed input: write %v, close %v", err, closeErr)
+		}
+		waitV2CatalogName(t, seed, name)
+		dict := seed.v2.store.Core.DiscoveryDictionary()
+		if dict == nil {
+			t.Fatal("seed lacks a discovery dictionary")
+		}
+		if err := dict.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		dict.Merge()
+		return v2HTTP(t, seed, render)
+	}()
+	if !bytes.Contains(before, []byte("17.25")) {
+		t.Fatalf("seed render missing value: %s", before)
+	}
+
+	app := newApp()
+	preparing, release := make(chan bool, 1), make(chan struct{})
+	app.v2Stage = func(stage string) {
+		if stage != "startup-prefix-filter" {
+			return
+		}
+		listening := app.Carbonserver != nil && app.Carbonserver.HTTPListener() != nil
+		preparing <- listening
+		if listening {
+			<-release
+		}
+	}
+	if err := app.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		close(release)
+		app.Stop()
+	}()
+	select {
+	case listening := <-preparing:
+		if !listening {
+			t.Fatal("scope filter started before HTTP was listening")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("scope filter preparation did not start")
+	}
+	if got := v2HTTP(t, app, render); !bytes.Equal(got, before) {
+		t.Fatalf("render during startup: got %s, want %s", got, before)
+	}
+	if got := v2HTTP(t, app, "/metrics/find/?format=json&query=restart.*"); !bytes.Contains(got, []byte(name)) {
+		t.Fatalf("find during startup: %s", got)
+	}
+}
 
 func TestV2SlowCatalogPublicationDoesNotBlockHTTP(t *testing.T) {
 	if isolatedTestProcess(t) {
