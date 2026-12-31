@@ -509,7 +509,9 @@ def native_baseline(root, converter, checkpoint_dir, files):
         subprocess.run([converter, "-source", checkpoint_dir, "-native-plan", plan,
                         "-output", output, "-native-workers", "2", "-part-mib", "64"],
                        check=True, stdout=log, stderr=subprocess.STDOUT, timeout=120)
-    return output
+    receipts = list(output.glob("*/receipt.json"))
+    need(len(receipts) == 1, f"expected one native baseline receipt in {output}")
+    return receipts[0].parent
 
 
 def emit(event, **details):
