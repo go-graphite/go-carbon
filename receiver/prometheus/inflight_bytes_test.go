@@ -109,9 +109,12 @@ func inflightTestResponse(rcv *Receiver, req *http.Request) *httptest.ResponseRe
 	return w
 }
 
-func expectInflightBytesRejection(t *testing.T, w *httptest.ResponseRecorder, status int, limit int64, message string) {
+func expectInflightBytesRejection(t *testing.T, w *httptest.ResponseRecorder, status int, message string) {
 	t.Helper()
-	want := fmt.Sprintf("in-flight request bodies exceed max-inflight-request-bytes (%d bytes, err-mimir-distributor-max-inflight-push-requests-bytes)", limit)
+	want := "the write request has been rejected because the distributor exceeded the allowed total size in bytes of inflight push requests (err-mimir-distributor-max-inflight-push-requests-bytes). To adjust the related limit, configure -distributor.instance-limits.max-inflight-push-requests-bytes, or contact your service administrator."
+	if status == http.StatusInternalServerError {
+		want += "\n"
+	}
 	if w.Code != status || message != want {
 		t.Fatalf("byte rejection = %d %q, want %d %q", w.Code, message, status, want)
 	}
@@ -165,19 +168,19 @@ func TestWriteInflightBytesAdmission(t *testing.T) {
 	bigWire.ContentLength = limit + 1
 	bigWire.Body = unreadInflightBody{}
 	w := reject(bigWire)
-	expectInflightBytesRejection(t, w, http.StatusInternalServerError, limit, strings.TrimSuffix(w.Body.String(), "\n"))
+	expectInflightBytesRejection(t, w, http.StatusInternalServerError, w.Body.String())
 
 	// The compressed body fits in the remaining budget, but the declared
 	// decoded length does not. Its truncated frame must never be decoded.
 	oversized := snappy.Encode(nil, make([]byte, limit+1))
 	w = reject(writeRequest("one", "", oversized[:2]))
-	expectInflightBytesRejection(t, w, http.StatusInternalServerError, limit, strings.TrimSuffix(w.Body.String(), "\n"))
+	expectInflightBytesRejection(t, w, http.StatusInternalServerError, w.Body.String())
 
 	// An unknown-length upload cannot bypass the wire reservation.
 	chunked := writeRequest("one", "", make([]byte, limit+1))
 	chunked.ContentLength = -1
 	w = reject(chunked)
-	expectInflightBytesRejection(t, w, http.StatusInternalServerError, limit, strings.TrimSuffix(w.Body.String(), "\n"))
+	expectInflightBytesRejection(t, w, http.StatusInternalServerError, w.Body.String())
 	expectInflightBytesGauge(t, reg, inflightBytesMetric, charge)
 
 	second := start()
@@ -321,7 +324,7 @@ func TestOTLPAndRemoteWriteShareInflightBytes(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil || status.Code != codes.Internal {
 			t.Fatalf("OTLP body = %q, want Internal status: %v", w.Body, err)
 		}
-		expectInflightBytesRejection(t, w, http.StatusServiceUnavailable, limit, status.Message)
+		expectInflightBytesRejection(t, w, http.StatusServiceUnavailable, status.Message)
 	}
 
 	exact := []byte(strings.Repeat(" ", room-2) + "{}")

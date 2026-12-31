@@ -2,12 +2,13 @@ package prometheus
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 )
 
 var errInflightRequestBytes = errors.New("in-flight request byte budget exhausted")
+
+var errInflightRequestBytesReply = errors.New("the write request has been rejected because the distributor exceeded the allowed total size in bytes of inflight push requests (err-mimir-distributor-max-inflight-push-requests-bytes). To adjust the related limit, configure -distributor.instance-limits.max-inflight-push-requests-bytes, or contact your service administrator.")
 
 // requestBodyBytes owns the wire and decompressed byte reservations for one
 // request. The receiver's shared total covers both remote-write and OTLP.
@@ -83,5 +84,5 @@ func (r *requestBodyReader) Read(p []byte) (int, error) {
 func (rcv *Receiver) inflightBytesRejection(w http.ResponseWriter, r *http.Request) error {
 	rcv.metrics.RejectInflightRequestBytes()
 	w.Header().Set("Retry-After", retryAfter(r.Header.Get("Retry-Attempt")))
-	return fmt.Errorf("in-flight request bodies exceed max-inflight-request-bytes (%d bytes, err-mimir-distributor-max-inflight-push-requests-bytes)", rcv.maxInflightRequestBytes)
+	return errInflightRequestBytesReply
 }
