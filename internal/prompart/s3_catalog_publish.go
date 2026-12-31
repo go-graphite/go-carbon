@@ -88,6 +88,10 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 	if err != nil {
 		return err
 	}
+	var localPin v2part.Digest
+	if compactOnly && p.writerChecksums {
+		localPin = sha256.Sum256(raw)
+	}
 	g := catalogGeneration{First: first, Last: last, Precedence: last, Revision: 1, Seal: seal}
 	m, err := parseFloatSealManifest(raw, owner, first, last, g.stream())
 	if err != nil {
@@ -177,7 +181,12 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 	if err := group.Wait(); err != nil {
 		return err
 	}
-	bounds, err := p.finishCatalogGeneration(ctx, shard, identity, pin, raw, g)
+	var bounds []catalogTenant
+	if compactOnly && p.writerChecksums && !held {
+		bounds, err = p.finishCachedCatalogArchive(ctx, shard, pin, raw, g, dir, owner, localPin)
+	} else {
+		bounds, err = p.finishCatalogGeneration(ctx, shard, identity, pin, raw, g)
+	}
 	if err != nil {
 		return err
 	}
@@ -213,6 +222,35 @@ func (p *S3BlockPublisher) finishCatalogGeneration(ctx context.Context, shard, o
 		return nil, err
 	}
 	return catalogTenants(blocks), closeCatalogBlocks(blocks)
+}
+
+// Verify the archive layout from the same immutable files that were uploaded.
+// Each PUT above has a checksum receipt or a verified readback of its exact bytes.
+func (p *S3BlockPublisher) finishCachedCatalogArchive(ctx context.Context, shard string, pin v2part.Digest, raw []byte, g catalogGeneration,
+	dir string, owner v2part.PartID, localPin v2part.Digest,
+) ([]catalogTenant, error) {
+	if err := p.put(ctx, s3ObjectKey(shard, "manifest", pin), bytes.NewReader(raw), int64(len(raw)), pin); err != nil {
+		return nil, err
+	}
+	archive, err := openFloatSeal(ctx, dir, "", owner, g.First, g.Last, false, floatArchiveStream)
+	if err != nil {
+		return nil, err
+	}
+	if archive.ManifestDigest() != localPin || !archive.ExpiredParts().Empty() {
+		return nil, errors.Join(ErrS3Corrupt, archive.Close())
+	}
+	for i := range archive.blocks {
+		block := &archive.blocks[i]
+		if block.parts[0].desc.FrameTable != nil {
+			return nil, errors.Join(ErrS3Corrupt, archive.Close())
+		}
+		if block.archiveBlock == nil {
+			if err := block.setArchiveBlock(archiveBlockRef{}); err != nil {
+				return nil, errors.Join(err, archive.Close())
+			}
+		}
+	}
+	return catalogTenants(archive.blocks), archive.Close()
 }
 
 func (p *S3BlockPublisher) catalogReadback() *s3ReadSource {
@@ -262,8 +300,10 @@ func (p *S3BlockPublisher) publishCatalogRoot(ctx context.Context, prefix, etag 
 	if err := p.put(ctx, rootKey, bytes.NewReader(catalogRaw), int64(len(catalogRaw)), catalogPin); err != nil {
 		return catalogPointer{}, err
 	}
-	if _, err := p.catalogReadback().readPinned(ctx, catalogPin, rootKey, catalogPin, maxInventoryBytes); err != nil {
-		return catalogPointer{}, err
+	if !p.writerChecksums {
+		if _, err := p.catalogReadback().readPinned(ctx, catalogPin, rootKey, catalogPin, maxInventoryBytes); err != nil {
+			return catalogPointer{}, err
+		}
 	}
 	pointer := catalogPointer{Root: catalogRef, Floors: catalog.floors()}
 	raw, err := json.Marshal(pointer)

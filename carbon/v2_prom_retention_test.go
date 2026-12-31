@@ -67,7 +67,7 @@ path-style = true
 		{"compact rejects reclaim", common + checkpoint + archive + stores + section + "'reclaim'\ncatalog-prefix = 'seals'\n" + compact, "incompatible with managed reclamation", ""},
 		{"compact with writer cache", common + checkpoint + archive + "writer-seal-cache-bytes = 1\n" + stores + section + "'off'\n" + compact, "", prompart.S3RetentionOff},
 		{"writer cache and archive without compact", common + checkpoint + archive + "writer-seal-cache-bytes = 1\n" + stores, "requires compact-catalog-prefix", ""},
-		{"managed compact with writer cache", common + checkpoint + archive + "writer-seal-cache-bytes = 1\n" + stores + section + "'off'\n" + compact + "require-managed-compact = true\n", "without remote retention or managed reclamation", ""},
+		{"managed compact with writer cache", common + checkpoint + archive + "writer-seal-cache-bytes = 1\n" + stores + section + "'off'\n" + compact + "require-managed-compact = true\n", "", prompart.S3RetentionOff},
 		{"off", common + stores + section + "'off'\n", "", prompart.S3RetentionOff},
 		{"observe", common + checkpoint + stores + section + "'observe'\n", "", prompart.S3RetentionObserve},
 		{"publish catalog", common + checkpoint + stores + section + "'observe'\ncatalog-prefix = 'compact'\n", "", prompart.S3RetentionObserve},

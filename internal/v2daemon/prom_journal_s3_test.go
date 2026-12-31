@@ -37,20 +37,21 @@ type journalObject struct {
 }
 
 type journalObjectTestServer struct {
-	mu                sync.Mutex
-	objects           map[string]journalObject
-	put               func(http.ResponseWriter, *http.Request, func())
-	checkpointPut     func(http.ResponseWriter, *http.Request, []byte, func())
-	gets              []string
-	lists             []string
-	deleteErrors      map[string]string
-	deleteOmit        map[string]bool
-	deleteReplace     map[string]journalObject
-	ignoreDeleteETags bool
-	deleteCalls       int
-	deleteKeys        []string
-	serverTime        time.Time
-	versioning        string
+	mu                 sync.Mutex
+	objects            map[string]journalObject
+	put                func(http.ResponseWriter, *http.Request, func())
+	checkpointPut      func(http.ResponseWriter, *http.Request, []byte, func())
+	gets               []string
+	lists              []string
+	deleteErrors       map[string]string
+	deleteOmit         map[string]bool
+	deleteReplace      map[string]journalObject
+	ignoreDeleteETags  bool
+	checksumHeadPrefix string
+	deleteCalls        int
+	deleteKeys         []string
+	serverTime         time.Time
+	versioning         string
 }
 
 // Snapshot only the object map. Fault cases clone any body they mutate.
@@ -151,6 +152,10 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		w.Header().Set("Content-Length", strconv.Itoa(len(current.data)))
+		if s.checksumHeadPrefix != "" && strings.HasPrefix(key, s.checksumHeadPrefix) &&
+			r.Header.Get("X-Amz-Checksum-Mode") == "ENABLED" {
+			w.Header().Set("X-Amz-Checksum-Sha256", current.checksum)
+		}
 		w.Header().Set("ETag", current.etag)
 		w.Header().Set("Last-Modified", current.modified.UTC().Format(http.TimeFormat))
 	case http.MethodDelete:

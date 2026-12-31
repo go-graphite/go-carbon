@@ -296,20 +296,12 @@ func TestPrometheusCompactCatalogRejectsIncompatibleStore(t *testing.T) {
 		"no journal":         func(c *PrometheusConfig) { c.JournalS3 = nil },
 		"reclaim mode":       func(c *PrometheusConfig) { c.RemoteRetention = prompart.S3RetentionReclaim },
 		"reclamation":        func(c *PrometheusConfig) { c.reclaim = &promRemoteReclaim{} },
-		"managed with cache": func(c *PrometheusConfig) {
-			c.WriterSealCacheBytes = 1
-			c.RequireManagedCompact = true
-		},
-		"invalid prefix": func(c *PrometheusConfig) { c.CompactCatalogPrefix = "bad/scope" },
+		"invalid prefix":     func(c *PrometheusConfig) { c.CompactCatalogPrefix = "bad/scope" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			bad := cfg
 			incompatible(&bad)
-			want := "compact-catalog-prefix"
-			if bad.WriterSealCacheBytes > 0 {
-				want = "writer-seal-cache-bytes"
-			}
-			if p, err := OpenPrometheusStore(t.Context(), bad); err == nil || !strings.Contains(err.Error(), want) {
+			if p, err := OpenPrometheusStore(t.Context(), bad); err == nil || !strings.Contains(err.Error(), "compact-catalog-prefix") {
 				if p != nil {
 					require(t, p.Close())
 				}

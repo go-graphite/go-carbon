@@ -86,7 +86,7 @@ func (p *S3BlockPublisher) RestoreCompactCheckpointArchives(ctx context.Context,
 			return 0, nil, nil, err
 		}
 		if kept != nil {
-			if err := s.verifyCompactRecoveryGeneration(ctx, prefix, name, g); err != nil {
+			if err := s.verifyCompactRecoveryGeneration(ctx, prefix, name, g, nil); err != nil {
 				return 0, nil, nil, err
 			}
 			kept[g.Last] = struct{}{}
@@ -155,11 +155,34 @@ func (p *S3BlockPublisher) restoreCompactCheckpointArchive(ctx context.Context, 
 	return p.materializeIntakeSeal(ctx, dir, shard, pin, raw, m)
 }
 
-// VerifyCompactRecoveryBase verifies the recovery-required byte graph with
-// a cache-empty client, including the still-loose interval F+1 through C.
-// The loose interval above the compact frontier is a recovery dependency.
+// CompactRecoveryVerification holds the archive closures authenticated by the
+// current owner. Its zero value requires a full walk. Callers keep it in memory
+// and install a new value only after the full recovery check and owner commit.
+type CompactRecoveryVerification struct {
+	publisher *S3BlockPublisher
+	prefix    string
+	owner     v2part.PartID
+	archives  map[string]verifiedCompactArchive
+}
+
+type verifiedCompactArchive struct {
+	generation catalogGeneration
+	objects    []compactRecoveryObject
+}
+
+type compactRecoveryObject struct {
+	key  string
+	size int64
+	pin  v2part.Digest
+}
+
+// VerifyCompactRecoveryBase verifies the recovery-required byte graph, including
+// the still-loose interval F+1 through C. With a previous verification, retained
+// archive objects can be rechecked by checksum and size. A nil verification
+// requires fresh body reads and is used before reclaim.
 func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix string, owner v2part.PartID,
 	base IntakeCheckpointBase, checkpoint uint64, boundary v2part.Digest, retainedBeforeMS int64,
+	verification *CompactRecoveryVerification,
 ) error {
 	s := p.catalogReadback()
 	c, err := s.committedCatalogMode(ctx, prefix, p.prefix, true)
@@ -184,10 +207,15 @@ func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix
 		return err
 	}
 	name := hex.EncodeToString(owner[:])
-	for _, g := range c.root.Owners[0].Generations {
-		if err := s.verifyCompactRecoveryGeneration(ctx, prefix, name, g); err != nil {
-			return err
+	var previous, next map[string]verifiedCompactArchive
+	if verification != nil {
+		if verification.publisher == p && verification.prefix == prefix && verification.owner == owner {
+			previous = verification.archives
 		}
+		next = make(map[string]verifiedCompactArchive, len(c.root.Owners[0].Generations))
+	}
+	if err := s.verifyCompactRecoveryArchives(ctx, prefix, name, c.root.Owners[0].Generations, previous, next); err != nil {
+		return err
 	}
 	// The catalog may be ahead of the owner-pinned F. Keep verifying
 	// canonical dependencies until the owner actually advances that pin.
@@ -225,13 +253,54 @@ func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix
 			return ErrS3CatalogCoverage
 		}
 	}
-	return s.catalogStillCurrent(ctx, prefix, c)
+	if err := s.catalogStillCurrent(ctx, prefix, c); err != nil {
+		return err
+	}
+	if verification != nil {
+		*verification = CompactRecoveryVerification{publisher: p, prefix: prefix, owner: owner, archives: next}
+	}
+	return nil
 }
 
-func (s *s3ReadSource) verifyCompactRecoveryGeneration(ctx context.Context, prefix, name string, g catalogGeneration) error {
+func (s *s3ReadSource) verifyCompactRecoveryArchives(ctx context.Context, prefix, name string, generations []catalogGeneration,
+	previous, next map[string]verifiedCompactArchive,
+) error {
+	for _, g := range generations {
+		archive, ok := previous[g.Manifest]
+		if ok && len(archive.objects) != 0 && archive.generation.First == g.First && archive.generation.Last == g.Last &&
+			slices.Equal(archive.generation.Tenants, g.Tenants) {
+			if err := openLocalParts(ctx, len(archive.objects), func(ctx context.Context, i int) error {
+				object := archive.objects[i]
+				confirmed, err := s.confirmObjectChecksum(ctx, object.key, object.size, object.pin)
+				if err != nil || confirmed {
+					return err
+				}
+				return s.verifyCompactRecoveryObject(ctx, object)
+			}); err != nil {
+				return err
+			}
+			next[g.Manifest] = archive
+			continue
+		}
+		var objects *[]compactRecoveryObject
+		if next != nil {
+			objects = &archive.objects
+		}
+		if err := s.verifyCompactRecoveryGeneration(ctx, prefix, name, g, objects); err != nil {
+			return err
+		}
+		if next != nil {
+			archive.generation = g
+			next[g.Manifest] = archive
+		}
+	}
+	return nil
+}
+
+func (s *s3ReadSource) verifyCompactRecoveryGeneration(ctx context.Context, prefix, name string, g catalogGeneration, objects *[]compactRecoveryObject) error {
 	pin, _ := catalogDigest(g.Manifest)
 	shard := catalogShard(prefix, name, g)
-	blocks, err := s.openFloatPublicationMode(ctx, shard, pin, name, g.First, g.Last, g.stream(), true)
+	blocks, err := s.openFloatPublicationWithVerification(ctx, shard, pin, name, g.First, g.Last, g.stream(), true, false, objects)
 	if err != nil {
 		return err
 	}
@@ -255,19 +324,26 @@ func (s *s3ReadSource) verifyFloatRecoveryPart(ctx context.Context, key string, 
 		if ref == (blob{}) {
 			continue
 		}
-		object := s3ObjectKey(key, entry.kind, ref.SHA256)
-		body, err := s.get(ctx, object, 0, 0, int64(ref.Bytes))
-		if err != nil {
+		object := compactRecoveryObject{s3ObjectKey(key, entry.kind, ref.SHA256), int64(ref.Bytes), ref.SHA256}
+		if err := s.verifyCompactRecoveryObject(ctx, object); err != nil {
 			return err
 		}
-		hash := sha256.New()
-		got, err := io.Copy(hash, io.LimitReader(body, int64(ref.Bytes)+1))
-		if err := closeS3Body(body, err); err != nil {
-			return err
-		}
-		if uint64(got) != ref.Bytes || !bytes.Equal(hash.Sum(nil), ref.SHA256[:]) {
-			return fmt.Errorf("%w: compact recovery object %q differs", ErrS3Corrupt, object)
-		}
+	}
+	return nil
+}
+
+func (s *s3ReadSource) verifyCompactRecoveryObject(ctx context.Context, object compactRecoveryObject) error {
+	body, err := s.get(ctx, object.key, 0, 0, object.size)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	got, err := io.Copy(hash, io.LimitReader(body, object.size+1))
+	if err := closeS3Body(body, err); err != nil {
+		return err
+	}
+	if got != object.size || !bytes.Equal(hash.Sum(nil), object.pin[:]) {
+		return fmt.Errorf("%w: compact recovery object %q differs", ErrS3Corrupt, object.key)
 	}
 	return nil
 }

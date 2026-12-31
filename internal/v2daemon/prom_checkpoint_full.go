@@ -433,6 +433,10 @@ func (p *PrometheusStore) readFullCheckpoint(ctx context.Context, base prompart.
 	if err != nil {
 		return promFullCheckpoint{}, err
 	}
+	return p.parseFullCheckpointBase(raw, base)
+}
+
+func (p *PrometheusStore) parseFullCheckpointBase(raw []byte, base prompart.IntakeCheckpointBase) (promFullCheckpoint, error) {
 	full, err := parsePromFullCheckpoint(raw, p.checkpointScope, p.id)
 	if err != nil {
 		return promFullCheckpoint{}, err
@@ -447,17 +451,43 @@ func (p *PrometheusStore) readFullCheckpoint(ctx context.Context, base prompart.
 	return full, nil
 }
 
-// Prepare the state in isolation from the live head. The older base and all
-// succeeding sealed links must join the owner-pinned checkpoint digest.
-func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, retirement *promRetirementDraft, anchor prompart.IntakeCatalogAnchor) ([]byte, v2part.Digest, error) {
-	state := PrometheusStore{
-		id: p.id, checkpointPrefix: p.checkpointPrefix, checkpointRemote: frontier.Checkpoint,
-		checkpoints: p.checkpoints, checkpointScope: p.checkpointScope,
-		retired:   promJournalRetirement{through: frontier.Checkpoint, digest: frontier.Digest},
+// The offline verifier's full-base is installed with the recovery state.
+// Keep the writer's newer cache independent of that recovery snapshot.
+const promWriterFullCheckpointName = "writer-full-base"
+
+// A warm writer may use its local copy only for the exact owner-pinned
+// base. An interrupted install or a damaged cache falls back to the origin.
+func (p *PrometheusStore) readWriterFullCheckpoint(ctx context.Context, base prompart.IntakeCheckpointBase) (promFullCheckpoint, error) {
+	if p.writerCache != nil && base.Compact {
+		for _, name := range [...]string{promWriterFullCheckpointName, promFullCheckpointName} {
+			raw, _, err := readPromCheckpoint(filepath.Join(p.checkpoints, name))
+			if err != nil {
+				continue
+			}
+			if full, err := p.parseFullCheckpointBase(raw, base); err == nil {
+				return full, nil
+			}
+		}
+	}
+	return p.readFullCheckpoint(ctx, base)
+}
+
+func (p *PrometheusStore) newFullCheckpointState() *PrometheusStore {
+	return &PrometheusStore{
+		id: p.id, checkpointPrefix: p.checkpointPrefix, checkpoints: p.checkpoints, checkpointScope: p.checkpointScope,
 		latest:    promLatest{tokens: make(map[string]uint64), points: make(map[string]promLatestPoint)},
 		tenantMax: make(map[string]int64), heads: make(map[string]*promHeadCensus),
 		aux: promAuxiliary{tenants: make(map[string]*promAuxTenant), capacity: p.aux.capacity, recovering: true},
 	}
+}
+
+// Prepare the state in isolation from the live head. The older base and all
+// succeeding sealed links must join the owner-pinned checkpoint digest.
+func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier prompart.IntakeCheckpointFrontier, retirement *promRetirementDraft, anchor prompart.IntakeCatalogAnchor) ([]byte, v2part.Digest, error) {
+	state := p.newFullCheckpointState()
+	state.checkpointRemote = frontier.Checkpoint
+	state.retired = promJournalRetirement{through: frontier.Checkpoint, digest: frontier.Digest}
+
 	if p.writerCache != nil {
 		// The cache can prune older links before the compact base covers
 		// them. Reuse the authenticated checkpoint reader with private
@@ -466,7 +496,7 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 		defer state.recoveryCheckpointCodec.Close()
 	}
 	if frontier.Base.Through != 0 {
-		full, err := p.readFullCheckpoint(ctx, frontier.Base)
+		full, err := p.readWriterFullCheckpoint(ctx, frontier.Base)
 		if err != nil {
 			return nil, v2part.Digest{}, err
 		}
@@ -474,18 +504,7 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 			if retirement != nil {
 				retirement.previous = full.raw
 			}
-			// Several compact ranges can reach the same admission checkpoint.
-			// Rebind its existing snapshot without decoding or copying the head.
-			const bindingBytes = 2*sha256.Size + 8
-			raw := make([]byte, promFullCheckpointHeader, promFullCheckpointHeader+bindingBytes+len(full.state)+sha256.Size)
-			copy(raw, full.raw[:promFullCheckpointHeader])
-			raw = appendFullCheckpointCatalog(raw, anchor)
-			raw = append(raw, full.state...)
-			if err := fullCheckpointSize(ctx, raw); err != nil {
-				return nil, v2part.Digest{}, err
-			}
-			sum := sha256.Sum256(raw)
-			return append(raw, sum[:]...), full.manifest, nil
+			return rebindFullCheckpoint(ctx, full, anchor)
 		}
 		if err := state.applyFullCheckpoint(ctx, full); err != nil {
 			return nil, v2part.Digest{}, err
@@ -528,17 +547,39 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 	if last != frontier.Checkpoint || state.checkpointChain != frontier.Digest {
 		return nil, v2part.Digest{}, fmt.Errorf("%w: full checkpoint did not reach committed seal", errPromCheckpoint)
 	}
+	if err := p.verifyFullCheckpointBoundary(ctx, last, boundary); err != nil {
+		return nil, v2part.Digest{}, err
+	}
+	raw, err := state.encodeFullCheckpoint(ctx, p.checkpointScope, last, manifest, anchor)
+	return raw, manifest, err
+}
+
+// Several catalog ranges can reach the same admission checkpoint. Rebind
+// the existing snapshot without decoding or copying the head.
+func rebindFullCheckpoint(ctx context.Context, full promFullCheckpoint, anchor prompart.IntakeCatalogAnchor) ([]byte, v2part.Digest, error) {
+	const bindingBytes = 2*sha256.Size + 8
+	raw := make([]byte, promFullCheckpointHeader, promFullCheckpointHeader+bindingBytes+len(full.state)+sha256.Size)
+	copy(raw, full.raw[:promFullCheckpointHeader])
+	raw = appendFullCheckpointCatalog(raw, anchor)
+	raw = append(raw, full.state...)
+	if err := fullCheckpointSize(ctx, raw); err != nil {
+		return nil, v2part.Digest{}, err
+	}
+	sum := sha256.Sum256(raw)
+	return append(raw, sum[:]...), full.manifest, nil
+}
+
+func (p *PrometheusStore) verifyFullCheckpointBoundary(ctx context.Context, last uint64, boundary promCheckpointBoundary) error {
 	frame, err := p.journalLease.Read(ctx, promSequence("request", boundary.first))
 	if err != nil {
-		return nil, v2part.Digest{}, err
+		return err
 	}
 	records, err := inputlog.ParseRequestSegment(frame, boundary.first)
 	if err != nil || uint64(len(records)) != boundary.size || uint64(len(frame)) != boundary.bytes ||
 		boundary.first+boundary.size-1 != last {
-		return nil, v2part.Digest{}, fmt.Errorf("%w: full checkpoint splits a journal group", errPromCheckpoint)
+		return fmt.Errorf("%w: full checkpoint splits a journal group", errPromCheckpoint)
 	}
-	raw, err := state.encodeFullCheckpoint(ctx, p.checkpointScope, last, manifest, anchor)
-	return raw, manifest, err
+	return nil
 }
 
 // A managed catalog must have verified the entire range through the target
@@ -610,10 +651,6 @@ func (p *PrometheusStore) stageProofRebase(ctx context.Context, frontier prompar
 		}); err != nil {
 			return err
 		}
-	}
-	if base.Compact {
-		return p.reclaim.StageCompact(ctx, frontier, base, manifest, retirement.groups, links, retirement.previous,
-			func(last uint64) string { return filepath.Join(p.archive.dir, promSequence("archive", last)) })
 	}
 	return p.reclaim.Stage(ctx, frontier, base, manifest, retirement.groups, links, retirement.previous)
 }

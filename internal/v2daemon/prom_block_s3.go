@@ -54,6 +54,7 @@ func (p *PrometheusStore) openBlockPublication(cfg PrometheusConfig) error {
 		return err
 	}
 	upload.Read.Metrics = p.metrics
+	upload.VerifyWriterChecksums = cfg.WriterSealCacheBytes > 0 && cfg.CompactCatalogPrefix != ""
 	publisher, err := prompart.OpenS3BlockPublisher(upload, p.reader, cfg.Reader)
 	if err != nil {
 		return err

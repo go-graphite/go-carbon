@@ -39,7 +39,7 @@ func (r *IntakeReclaimer) Sweep(ctx context.Context, verify func(context.Context
 	r.sweepMu.Lock()
 	defer r.sweepMu.Unlock()
 	if r.managedExpiry != nil {
-		return r.sweepManagedCompactExpiry(ctx, verify)
+		return r.sweepManagedCompactExpiry(ctx, verify, false)
 	}
 	if r.compact != nil {
 		return r.sweepCompactProofs(ctx, verify)

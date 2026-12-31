@@ -397,7 +397,7 @@ func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 		if err != nil {
 			return nil, err
 		}
-		if cfg.reclaim.expiryWindow > 0 {
+		if cfg.reclaim.destination != nil {
 			p.remoteRetentionWindow = cfg.reclaim.expiryWindow
 			p.catalogExpiry, err = p.reclaim.EnableCompactCatalogExpiry(ctx)
 			if err != nil {
