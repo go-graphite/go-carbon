@@ -1,6 +1,7 @@
 package v2core
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,159 @@ import (
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
+
+func TestArchiveMissMergesPartsAndCachedWinners(t *testing.T) {
+	ctx := t.Context()
+	config := sealrollup.Config{Method: sealrollup.Last, Archives: []sealrollup.Archive{{Step: 1, Count: 100}}}
+	policy := RollupPolicy{Name: "merge.metric", Group: "test", Config: config}
+	name := string(policy.Name)
+	encoded, err := EncodeRollupPolicy(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := sealrollup.PolicyDigest(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	putPart := func(id byte, rows ...sealrollup.Record) {
+		t.Helper()
+		key := v2part.Key{Group: policy.Group, VShard: v2part.Route(policy.Name), Metric: policy.Name, Part: v2part.PartID{id}}
+		put := func(archive uint32, slot int64, value []byte) {
+			t.Helper()
+			key.Archive, key.BlockStart = archive, slot
+			k, err := v2part.Encode(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Set(k, value, pebble.NoSync); err != nil {
+				t.Fatal(err)
+			}
+		}
+		meta := RollupMetadata{Version: 1, ID: 1, Policy: encoded,
+			Frontier: sealrollup.Frontier{Order: uint64(20 + id), Policy: digest}}
+		value, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(v2part.MetadataArchive, 0, value)
+		value, err = v2part.EncodeSlots(rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(0, rows[0].Slot, value)
+	}
+	row := func(slot int64, order uint64) sealrollup.Record {
+		return sealrollup.Record{Delta: sealrollup.Delta{
+			Slot: slot, Order: order, Sample: sealrollup.Sample{Time: 100 + slot, Bits: order},
+		}}
+	}
+	open := func(prior *RollupSnapshot) *RollupSnapshot {
+		t.Helper()
+		snapshot := db.NewSnapshot()
+		t.Cleanup(func() {
+			if err := snapshot.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		view, err := NewRollupSnapshot(ctx, snapshot, prior, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return view
+	}
+	scan := func(view *RollupSnapshot) ([]sealrollup.Record, error) {
+		var got []sealrollup.Record
+		err := view.scanArchiveParts(ctx, name, 0, 0, 100, func(r sealrollup.Record, _ partOrigin) error {
+			got = append(got, r)
+			return nil
+		})
+		return got, err
+	}
+	check := func(view *RollupSnapshot, want []sealrollup.Record) {
+		t.Helper()
+		got, err := scan(view)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("scan = %+v, %v; want %+v", got, err, want)
+		}
+	}
+
+	tied := row(50, 11)
+	newer := row(40, 12)
+	same := tied
+	same.Correction = true
+	putPart(1, row(40, 7), tied, row(60, 10))
+	prior := open(nil)
+	check(prior, []sealrollup.Record{row(40, 7), tied, row(60, 10)})
+
+	putPart(2, row(10, 8), row(40, 9), newer, same)
+	putPart(3, row(20, 13), row(70, 14))
+	want := []sealrollup.Record{row(10, 8), row(20, 13), newer, tied, row(60, 10), row(70, 14)}
+	cold, extended := open(nil), open(prior)
+	if extended.cache != prior.cache || extended.cache.count != 1 {
+		t.Fatal("extended snapshot should have one cached run")
+	}
+	check(cold, want)
+	check(extended, want)
+	check(extended, want) // Complete cache hit retains the same winner and flags.
+
+	var all []uint64
+	m := extended.metrics[name]
+	err = extended.eachPartRecord(ctx, name, m, extended.metricParts(name, m), 0, 0, 100, true, nil,
+		func(r sealrollup.Record, _ partOrigin) error {
+			if r.Slot == 40 {
+				all = append(all, r.Order)
+			}
+			return nil
+		})
+	if err != nil || !slices.Equal(all, []uint64{7, 9, 12}) {
+		t.Fatalf("all versions = %v, %v", all, err)
+	}
+
+	conflict := tied
+	conflict.Sample.Bits++
+	putPart(4, row(30, 15), conflict)
+	for _, view := range []*RollupSnapshot{open(nil), open(extended)} {
+		count := view.cache.count
+		got, err := scan(view)
+		if err == nil || err.Error() != "conflicting rollup replacement order" || len(got) != 0 || view.cache.count != count {
+			t.Fatalf("conflicting scan = %+v, %v; cache count %d (was %d)", got, err, view.cache.count, count)
+		}
+	}
+}
+
+func TestArchiveRunMergeStable(t *testing.T) {
+	for _, slots := range [][][]int64{
+		{{4, 6}, {0, 1, 2}},
+		{{4, 5, 6}, {0, 1}},
+		{{0, 2, 4}, {1, 2}},
+		{{0, 2}, {1, 2, 4}, {0, 2, 3}, {1, 2}, {0, 6}},
+	} {
+		var rows []slotCandidate
+		var ends []int
+		for i, run := range slots {
+			for j, slot := range run {
+				r := sealrollup.Record{Delta: sealrollup.Delta{Slot: slot, Order: uint64(j + 1)}, Correction: i%2 == 0}
+				rows = append(rows, makeSlotCandidate(r, i))
+			}
+			ends = append(ends, len(rows))
+		}
+		want := slices.Clone(rows)
+		slices.SortStableFunc(want, func(a, b slotCandidate) int { return cmp.Compare(a.slot(), b.slot()) })
+		mergeArchiveRuns(rows, ends, nil)
+		if !slices.Equal(rows, want) {
+			t.Fatalf("merge %v = %+v; want %+v", slots, rows, want)
+		}
+	}
+}
 
 func TestArchiveSampleScanContracts(t *testing.T) {
 	record := func(slot int64, order uint64) sealrollup.Record {

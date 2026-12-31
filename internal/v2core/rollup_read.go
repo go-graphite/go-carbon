@@ -2,7 +2,6 @@ package v2core
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -526,10 +525,9 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 		}
 		return ctx.Err()
 	}
-	// Each part is searched on its own and its visible records are kept in
-	// part order. A stable sort by slot then reduces every slot in the same
-	// order a merged scan would, with no per-slot map.
+	// The cached winners and each added part contribute ordered slot runs.
 	var found []slotCandidate
+	var mergeScratch []slotCandidate
 	if s.cache.limit == 0 {
 		// Copied recovery uses a private, one-owner context. Reuse its
 		// sort buffer across archives and release it with that context.
@@ -555,7 +553,29 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 				sources = append(sources, source)
 			}
 		}
+		if len(found) == cap(found) {
+			// The backing array discarded by append can buffer a merge run.
+			mergeScratch = found
+		}
 		found = append(found, makeSlotCandidate(record, sourceIndex))
+	}
+	var localEnds [32]int
+	runEnds := localEnds[:0]
+	finishRun := func() {
+		end := len(found)
+		if len(runEnds) != 0 {
+			prev := runEnds[len(runEnds)-1]
+			if prev == end {
+				return
+			}
+			if found[prev-1].slot() <= found[prev].slot() {
+				runEnds[len(runEnds)-1] = end
+				return
+			}
+		}
+		if end != 0 {
+			runEnds = append(runEnds, end)
+		}
 	}
 	if cached != nil {
 		for _, item := range cached.records {
@@ -573,33 +593,19 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 	if cached != nil {
 		skip = func(part *readPartMetric) bool { _, ok := cached.parts[part.part.id]; return ok }
 	}
-	if err := s.eachPartRecord(ctx, name, m, partList, archive, first, last, false, skip, func(record sealrollup.Record, origin partOrigin) error {
+	if err := s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, false, skip, finishRun, func(record sealrollup.Record, origin partOrigin) error {
 		collect(record, origin)
 		return nil
 	}); err != nil {
 		return err
 	}
-	if !slices.IsSortedFunc(found, compareCandidateSlot) {
-		slices.SortStableFunc(found, compareCandidateSlot)
+	finishRun()
+	if len(runEnds) > 1 {
+		mergeArchiveRuns(found, runEnds, mergeScratch)
 	}
-	winners := found[:0]
-	for i := 0; i < len(found); {
-		winner := found[i]
-		for i++; i < len(found) && found[i].slot() == winner.slot(); i++ {
-			c := found[i]
-			currentSource, bestSource := sources[c.source], sources[winner.source]
-			current, best := c.record(archive, currentSource.sequence), winner.record(archive, bestSource.sequence)
-			newer, err := newerOrigin(currentSource.origin, current, bestSource.origin, best)
-			if err != nil {
-				return err
-			}
-			if newer {
-				winner = c
-			} else if c.source == winner.source && c.time == winner.time && c.order == winner.order && c.bits != winner.bits {
-				return errors.New("conflicting rollup replacement order")
-			}
-		}
-		winners = append(winners, winner)
+	winners, err := reduceArchiveWinners(found, sources, archive)
+	if err != nil {
+		return err
 	}
 	frontier, revision := m.latest.meta.Frontier.Order, m.latest.meta.Revision
 	bytes := int64(256+len(name)) + int64(cap(sources))*int64(unsafe.Sizeof(archiveSource{}))
@@ -689,6 +695,10 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 // order: each slot's per-slot winner per part, or with versions every stored
 // version (kinds and Upto included).
 func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, visit func(sealrollup.Record, partOrigin) error) error {
+	return s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, versions, skip, nil, visit)
+}
+
+func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, beginRun func(), visit func(sealrollup.Record, partOrigin) error) error {
 	archiveCount := m.latest.schema().Archives[archive].Count
 	move := s.moves[m]
 	if s.directory != "" {
@@ -730,6 +740,9 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 	ids := metricIDs{dict: s.identities.partDict(), known: m.latest.PolicyIdentity}
 	var decoded []sealrollup.Record
 	scan := func(it archiveCursor, part *readPartMetric) error {
+		if beginRun != nil {
+			beginRun()
+		}
 		origin := part.part.origin
 		var seq uint64
 		if b := part.part.imported; b != nil {
@@ -1296,8 +1309,111 @@ func (c slotCandidate) record(archive int, sequence uint64) sealrollup.Record {
 		Sample: sealrollup.Sample{Time: int64(c.time), Bits: c.bits, Sequence: sequence}}, Correction: c.slotFlags&slotCorrection != 0}
 }
 
-func compareCandidateSlot(a, b slotCandidate) int {
-	return cmp.Compare(a.slot(), b.slot())
+// Merge adjacent runs in balanced passes. Buffer only the smaller side so the
+// caller keeps the original backing array and capacity for its cache entry.
+func mergeArchiveRuns(rows []slotCandidate, ends []int, scratch []slotCandidate) {
+	var small [16]slotCandidate
+	if cap(scratch) < len(small) {
+		scratch = small[:]
+	}
+	for width := 1; width < len(ends); width *= 2 {
+		for right := width; right < len(ends); right += 2 * width {
+			start := 0
+			if right > width {
+				start = ends[right-width-1]
+			}
+			mid, end := ends[right-1], ends[min(right+width, len(ends))-1]
+			if rows[mid-1].slot() <= rows[mid].slot() {
+				continue
+			}
+			size := min(mid-start, end-mid)
+			scratch = slices.Grow(scratch[:0], size)[:size]
+			mergeArchiveRunPair(rows[start:mid], rows[mid:end], rows[start:end], scratch)
+		}
+	}
+}
+
+func mergeArchiveRunPair(left, right, rows, scratch []slotCandidate) {
+	disjoint := right[len(right)-1].slot() < left[0].slot()
+	if len(left) <= len(right) {
+		copy(scratch, left)
+		if disjoint {
+			copy(rows, right)
+			copy(rows[len(right):], scratch)
+			return
+		}
+		i, j, dst := 0, 0, 0
+		for i < len(scratch) && j < len(right) {
+			if scratch[i].slot() <= right[j].slot() {
+				rows[dst] = scratch[i]
+				i++
+			} else {
+				rows[dst] = right[j]
+				j++
+			}
+			dst++
+		}
+		copy(rows[dst:], scratch[i:])
+		return
+	}
+	copy(scratch, right)
+	if disjoint {
+		copy(rows[len(right):], left)
+		copy(rows, scratch)
+		return
+	}
+	i, j, dst := len(left)-1, len(scratch)-1, len(rows)-1
+	for i >= 0 && j >= 0 {
+		if left[i].slot() > scratch[j].slot() {
+			rows[dst] = left[i]
+			i--
+		} else {
+			rows[dst] = scratch[j]
+			j--
+		}
+		dst--
+	}
+	copy(rows[:dst+1], scratch[:j+1])
+}
+
+// Keep unique ranges in place until the first tie, then compact the remaining
+// unique ranges in bulk. Resolve ties in input order before publishing the entry.
+func reduceArchiveWinners(rows []slotCandidate, sources []archiveSource, archive int) ([]slotCandidate, error) {
+	start, write := 0, 0
+	for i := 1; i < len(rows); i++ {
+		slot := rows[i].slot()
+		if rows[i-1].slot() != slot {
+			continue
+		}
+		write += copy(rows[write:], rows[start:i-1])
+		winner := rows[i-1]
+		for {
+			c := rows[i]
+			currentSource, bestSource := sources[c.source], sources[winner.source]
+			current, best := c.record(archive, currentSource.sequence), winner.record(archive, bestSource.sequence)
+			newer, err := newerOrigin(currentSource.origin, current, bestSource.origin, best)
+			if err != nil {
+				return nil, err
+			}
+			if newer {
+				winner = c
+			} else if c.source == winner.source && c.time == winner.time && c.order == winner.order && c.bits != winner.bits {
+				return nil, errors.New("conflicting rollup replacement order")
+			}
+			i++
+			if i == len(rows) || rows[i].slot() != slot {
+				break
+			}
+		}
+		rows[write] = winner
+		write++
+		start = i
+	}
+	if start == 0 {
+		return rows, nil
+	}
+	write += copy(rows[write:], rows[start:])
+	return rows[:write], nil
 }
 
 func (s *RollupSnapshot) metricOrigin(m *snapshotMetric) partOrigin {
