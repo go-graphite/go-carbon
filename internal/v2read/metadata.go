@@ -135,7 +135,11 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 			d, err := g.discover(ctx)
 			var mounted map[string]bool
 			if err == nil && g.parts.HasMounts() {
-				mounted, err = g.discoverMounted(ctx, d, visit)
+				mounted, err = g.parts.MountedNames(ctx, g.snapshot)
+				if err == nil {
+					o.names = make([]string, 0, len(mounted))
+					err = g.discoverMounted(ctx, d, mounted, visit)
+				}
 			}
 			if err == nil {
 				// Ordinary renders already have direct part lookups. Copied
@@ -193,11 +197,7 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 	return MergeNames(lists...), masks, nil
 }
 
-func (g *generation) discoverMounted(ctx context.Context, local *generation, visit func(string, v2core.RollupMetadata)) (map[string]bool, error) {
-	names, err := g.parts.MountedNames(ctx, g.snapshot)
-	if err != nil {
-		return nil, err
-	}
+func (g *generation) discoverMounted(ctx context.Context, local *generation, names map[string]bool, visit func(string, v2core.RollupMetadata)) error {
 	// Most moved names are visible without any lifecycle work. A pending
 	// write or a donor lifecycle flag sends just that name to exact lookup.
 	lookup := make([]string, 0, 256)
@@ -219,13 +219,13 @@ func (g *generation) discoverMounted(ctx context.Context, local *generation, vis
 	}
 	for name, lifecycle := range names {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		if local.metrics[name] != nil || lifecycle {
 			lookup = append(lookup, name)
 			if len(lookup) == cap(lookup) {
 				if err := flush(); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			continue
@@ -233,7 +233,7 @@ func (g *generation) discoverMounted(ctx context.Context, local *generation, vis
 		_, meta, _ := local.sealed.LookupMetadata(name)
 		visit(name, meta)
 	}
-	return names, flush()
+	return flush()
 }
 
 // MergeNames merges sorted, duplicate-free lists into one sorted list, keeping
