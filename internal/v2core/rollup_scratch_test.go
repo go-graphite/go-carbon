@@ -2,6 +2,8 @@ package v2core
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"reflect"
@@ -115,6 +117,47 @@ func TestSealScratchReuseAcrossGC(t *testing.T) {
 	defer r.release()
 	if r.scratch != s || cap(r.stages) != 1024 {
 		t.Fatal("GC discarded reusable seal buffers")
+	}
+}
+
+func TestSealScratchPolicyAcrossSeals(t *testing.T) {
+	drainRollupScratchPool()
+	defer drainRollupScratchPool()
+	r, batches := sealTimeOnlyFixture(t, 1, 1, 1)
+	batch := batches[0]
+	original := batch.Registered
+	schema, err := json.Marshal(original.schema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256(schema)
+	for order := uint64(1); order <= 2; order++ {
+		batch.Order = order
+		plan, err := r.planParts(coreSealInput{Batches: []Batch{batch}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Parts) != 1 || len(plan.Parts[0].Spec.Policies) != 1 || plan.Parts[0].Spec.Policies[0].Digest != want {
+			plan.Abort()
+			t.Fatalf("seal %d did not include its policy", order)
+		}
+		plan.Commit()
+	}
+
+	changed := original.rollupPolicy()
+	changed.Config.Method = sealrollup.Max
+	raw, err := EncodeRollupPolicy(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch.Order, batch.Registered, batch.Policy = 3, nil, raw
+	plan, err := r.planParts(coreSealInput{Batches: []Batch{batch}})
+	if err == nil {
+		plan.Abort()
+		t.Fatal("seal accepted a changed policy for an installed name")
+	}
+	if !strings.Contains(err.Error(), "stored rollup policy changed") {
+		t.Fatal(err)
 	}
 }
 

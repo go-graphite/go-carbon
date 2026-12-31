@@ -102,9 +102,17 @@ func (v PendingView) sealKeys(keys, spare []uint64) (sorted, tmp []uint64, maxID
 // seals is sized by the current seal: a buffer over twice that (a first-wave
 // or catch-up seal) is dropped, so one large seal does not pin its peak.
 func sealScratch[S ~[]E, E any](s S, n int) S {
-	if cap(s) < n || cap(s) > 2*max(n, 4096) {
-		// This scratch is overwritten, so growing it need not copy old rows.
+	if cap(s) > 2*max(n, 4096) {
 		return make(S, 0, n)
+	}
+	return reserveSealScratch(s, n)
+}
+
+// The old contents are dead at a seal boundary. Leave room for normal
+// variation in seal size without copying or clearing the old storage.
+func reserveSealScratch[S ~[]E, E any](s S, n int) S {
+	if cap(s) < n {
+		return make(S, 0, n+n/8)
 	}
 	return s[:0]
 }

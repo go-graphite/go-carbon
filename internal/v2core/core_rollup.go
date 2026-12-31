@@ -66,8 +66,9 @@ type RollupMetadata struct {
 }
 
 type rollupCoverage struct {
-	spec partsformat.Spec
-	seen map[[32]byte]bool
+	spec       partsformat.Spec
+	seen       map[[32]byte]bool
+	lastPolicy *policyDefinition
 }
 type coreRollups struct {
 	db          *pebble.DB // nil only for standalone, non-durable planner fixtures
@@ -643,13 +644,15 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 		}
 		return k >> 32
 	}
-	runs := 0
-	for i := range keys {
-		if i == 0 || keyID(keys[i]) != keyID(keys[i-1]) {
-			runs++
+	if len(keys) > min(cap(stages), cap(metrics)) {
+		runs := 0
+		for i := range keys {
+			if i == 0 || keyID(keys[i]) != keyID(keys[i-1]) {
+				runs++
+			}
 		}
+		stages, metrics = reserveSealScratch(stages, runs), reserveSealScratch(metrics, runs)
 	}
-	stages, metrics = slices.Grow(stages, runs), slices.Grow(metrics, runs)
 	r.stages, r.stageMetrics = stages, metrics
 	seen := r.seen[:0]
 	if words := sealSeenWords(maxID, len(keys)); r.expire != nil && words != 0 {
@@ -662,6 +665,7 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 	r.batches = sealScratch(r.batches, len(keys))[:len(keys)]
 	spare, hasCold := view.sealBatches(keys, spare, r.samples, r.batches)
 	r.sweepKeys, r.sweepSpare = keys, spare
+	needsDictKeys := false
 	for i := 0; i < len(keys); {
 		id := keyID(keys[i])
 		j := i + 1
@@ -744,8 +748,8 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 		s.next.Expired = false
 		if rk != 0 && dict == nil {
 			s.vshard, s.sortKey = m.vshard, uint64(rk)<<1
-		} else {
-			r.stageKey(s, m, dict)
+		} else if r.stageKey(s, m, dict) {
+			needsDictKeys = true
 		}
 		if len(seen) != 0 {
 			seen[row>>6] |= 1 << (row & 63)
@@ -792,7 +796,9 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 		for _, slot := range r.due {
 			m := r.slotMetric(slot)
 			stages, metrics = append(stages, rollupStage{next: r.meta[slot], slot: slot}), append(metrics, m)
-			r.stageKey(&stages[len(stages)-1], m, dict)
+			if r.stageKey(&stages[len(stages)-1], m, dict) {
+				needsDictKeys = true
+			}
 		}
 	}
 	r.stages, r.stageMetrics = stages, metrics
@@ -802,8 +808,10 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 	// Every ID this seal's parts carry is durable before a part is written.
 	r.generation = 0
 	if dict != nil && len(stages) > 0 {
-		if err := r.dictKeys(dict); err != nil {
-			return coreSealPlan{}, err
+		if needsDictKeys {
+			if err := r.dictKeys(dict); err != nil {
+				return coreSealPlan{}, err
+			}
 		}
 		// This syncs the names admission wrote since the last seal and
 		// those dictKeys appended; it costs nothing when nothing is new.
