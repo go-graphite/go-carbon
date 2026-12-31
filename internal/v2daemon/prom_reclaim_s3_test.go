@@ -23,7 +23,22 @@ import (
 	"github.com/prometheus/prometheus/prompb"
 )
 
-const reclaimTestGrace = 24*time.Hour + 26*time.Second // 24s safety, 500ms timeout, whole-second rounding.
+const (
+	reclaimTestGraceFloor = 24*time.Hour + 25*time.Second // Lease safety and whole-second rounding.
+	reclaimTestGrace      = reclaimTestGraceFloor + time.Second
+
+	shardedReclaimTestTimeout = 5 * time.Second
+	shardedReclaimTestGrace   = reclaimTestGraceFloor + shardedReclaimTestTimeout
+	shardedReclaimTestSettle  = shardedReclaimTestTimeout + time.Second
+)
+
+func setShardedReclaimTestTimeouts(cfg *PrometheusConfig) {
+	// The loopback server must read and checksum a full 16 MiB shard
+	// while other tests are running under the race detector.
+	cfg.JournalS3.Timeout = shardedReclaimTestTimeout
+	cfg.BlockS3.Read.RequestTimeout = shardedReclaimTestTimeout
+	cfg.BlockS3.Read.StartupTimeout = shardedReclaimTestTimeout
+}
 
 func (s *journalObjectTestServer) advanceRetentionTime(d time.Duration) {
 	s.mu.Lock()
@@ -436,8 +451,9 @@ func TestPrometheusS3ReclaimAbandonsChangedKey(t *testing.T) {
 func TestPrometheusS3ReclaimReplacedBaseShards(t *testing.T) {
 	t.Parallel()
 	objects, cfg, _ := reclaimTestConfig(t, 1)
-	cfg.JournalS3.Timeout = time.Second
-	cfg.BlockS3.Read.RequestTimeout = time.Second
+	setShardedReclaimTestTimeouts(&cfg)
+	// Let the released predecessor settle on the emulator's clock.
+	objects.advanceRetentionTime(shardedReclaimTestSettle)
 	p := openJournalTestStore(t, cfg)
 	frontier := p.journalLease.CheckpointFrontier()
 	raw, manifest, err := p.prepareFullCheckpoint(t.Context(), frontier, nil, prompart.IntakeCatalogAnchor{})
@@ -460,13 +476,13 @@ func TestPrometheusS3ReclaimReplacedBaseShards(t *testing.T) {
 	require(t, p.blockPublication.publisher.PutIntakeCheckpointBase(t.Context(), p.checkpointPrefix, p.id, oldBase, manifest, raw))
 	require(t, p.journalLease.CommitCheckpointBase(t.Context(), frontier, oldBase))
 	require(t, p.Close())
-	objects.advanceRetentionTime(2 * time.Second)
+	objects.advanceRetentionTime(shardedReclaimTestSettle)
 	cfg.Path = t.TempDir()
 	p = openJournalTestStore(t, cfg)
 	require(t, appendJournalTestPoint(t, p, 2, math.Float64bits(2)))
 	require(t, p.Close())
 
-	objects.advanceRetentionTime(2 * time.Second)
+	objects.advanceRetentionTime(shardedReclaimTestSettle)
 	cfg.Path = t.TempDir()
 	p = openJournalTestStore(t, cfg)
 	want := make([]string, 0, 5)
@@ -482,7 +498,7 @@ func TestPrometheusS3ReclaimReplacedBaseShards(t *testing.T) {
 	}
 	require(t, p.publishFullCheckpoint(t.Context(), 2))
 	require(t, p.sweepRemoteProofs(t.Context()))
-	objects.advanceRetentionTime(reclaimTestGrace)
+	objects.advanceRetentionTime(shardedReclaimTestGrace)
 	require(t, p.sweepRemoteProofs(t.Context()))
 	if got := objects.proofDeleteKeys(); !slices.Equal(got, want) {
 		t.Fatalf("sharded rebase deleted %v, want %v", got, want)
