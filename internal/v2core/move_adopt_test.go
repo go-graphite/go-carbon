@@ -3,6 +3,7 @@ package v2core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -102,9 +103,19 @@ func TestCopiedRollupSnapshotReusesPinnedCatalog(t *testing.T) {
 	if err != nil || !first.hasCopied || first.metrics["move.metric"] == nil {
 		t.Fatalf("copied catalog missing moved metric: %v", err)
 	}
-	again, err := NewRollupSnapshot(ctx, snapshot, first, e.identities, nil)
-	if err != nil || again != first {
-		t.Fatalf("pinned copied catalog was rebuilt: %v", err)
+	allocs := testing.AllocsPerRun(25, func() {
+		again, err := NewRollupSnapshot(ctx, snapshot, first, e.identities, nil)
+		if err != nil || again != first {
+			t.Fatalf("pinned copied catalog was rebuilt: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("reusing pinned copied catalog allocated %.1f objects per call", allocs)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := NewRollupSnapshot(canceled, snapshot, first, e.identities, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("reusing pinned copied catalog ignored cancellation: %v", err)
 	}
 	next := e.DBs()[0].NewSnapshot()
 	defer next.Close()
