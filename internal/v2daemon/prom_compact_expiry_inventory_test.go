@@ -2,6 +2,8 @@ package v2daemon
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -40,6 +42,53 @@ func TestPrometheusManagedCompactOrphanInventory(t *testing.T) {
 		t.Fatal("expected a warmed checkpoint retaining two archive generations")
 	}
 	older := root.Owners[0].Generations[0].Manifest
+	newer := root.Owners[0].Generations[1].Manifest
+
+	t.Run("expiry planning", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, manifest string
+			wantGET        bool
+		}{
+			{"retained archive", newer, false},
+			{"expiring cohort", older, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mirror := x.mirror.snapshot()
+				for key, kind := range expiryGenerationKeys(mirror, x.mirrorRead.CatalogPrefix, fmt.Sprintf("%x", p.id), tc.manifest) {
+					if kind != "index" {
+						continue
+					}
+					original := mirror[key]
+					damaged := original
+					damaged.data = bytes.Clone(original.data)
+					damaged.data[len(damaged.data)-1] ^= 1
+					if !tc.wantGET {
+						sum := sha256.Sum256(damaged.data)
+						damaged.checksum = base64.StdEncoding.EncodeToString(sum[:])
+					}
+					x.mirror.replaceCatalogTestObject(key, damaged)
+					defer x.mirror.replaceCatalogTestObject(key, original)
+					x.mirror.mu.Lock()
+					x.mirror.checksumHeadPrefix = "prom-pub-v1/"
+					x.mirror.gets, x.mirror.checksumHeads = nil, nil
+					x.mirror.mu.Unlock()
+					plan, err := p.catalogExpiry.PlanCompactCatalogExpiry(t.Context(), p.remoteRetentionWindow)
+					if len(plan.Generations) != 0 || !errors.Is(err, prompart.ErrS3Corrupt) {
+						t.Fatalf("expiry planned around a damaged mirror index: %+v, %v", plan.Generations, err)
+					}
+					x.mirror.mu.Lock()
+					head := slices.Contains(x.mirror.checksumHeads, key)
+					get := slices.Contains(x.mirror.gets, key)
+					x.mirror.mu.Unlock()
+					if !head || get != tc.wantGET {
+						t.Fatalf("mirror index HEAD=%t GET=%t, want HEAD=true GET=%t", head, get, tc.wantGET)
+					}
+					return
+				}
+				t.Fatal("mirror generation has no index")
+			})
+		}
+	})
 
 	require(t, sweep()) // Stage and mark a strict predecessor.
 	var plan struct {
@@ -62,7 +111,7 @@ func TestPrometheusManagedCompactOrphanInventory(t *testing.T) {
 	}
 	x.advance(reclaimTestGrace)
 	for _, e := range endpoints {
-		t.Run(e.name+" corrupt surviving archive", func(t *testing.T) {
+		t.Run(e.name, func(t *testing.T) {
 			var key string
 			for candidate, kind := range expiryGenerationKeys(e.server.snapshot(), e.prefix, fmt.Sprintf("%x", p.id), older) {
 				if kind == "index" {
@@ -76,25 +125,38 @@ func TestPrometheusManagedCompactOrphanInventory(t *testing.T) {
 			damaged := original
 			damaged.data = bytes.Clone(original.data)
 			damaged.data[len(damaged.data)-1] ^= 1
-			e.server.replaceCatalogTestObject(key, damaged)
-			defer e.server.replaceCatalogTestObject(key, original)
-			e.server.mu.Lock()
-			e.server.checksumHeadPrefix = "prom-pub-v1/"
-			e.server.gets = nil
-			e.server.mu.Unlock()
-			primary, mirror := x.source.snapshot(), x.mirror.snapshot()
-			sourceDeletes, mirrorDeletes := x.source.catalogTestDeleteCalls(), x.mirror.catalogTestDeleteCalls()
-			if err := sweep(); !errors.Is(err, prompart.ErrS3Corrupt) {
-				t.Fatalf("orphan sweep accepted corrupt surviving bytes: %v", err)
+			sum := sha256.Sum256(damaged.data)
+			for _, fault := range []struct {
+				name, checksum string
+				wantGET        bool
+			}{
+				{"reuploaded", base64.StdEncoding.EncodeToString(sum[:]), false},
+				{"checksum unavailable", "", true},
+			} {
+				t.Run(fault.name, func(t *testing.T) {
+					damaged.checksum = fault.checksum
+					e.server.replaceCatalogTestObject(key, damaged)
+					defer e.server.replaceCatalogTestObject(key, original)
+					e.server.mu.Lock()
+					e.server.checksumHeadPrefix = "prom-pub-v1/"
+					e.server.gets, e.server.checksumHeads = nil, nil
+					e.server.mu.Unlock()
+					primary, mirror := x.source.snapshot(), x.mirror.snapshot()
+					sourceDeletes, mirrorDeletes := x.source.catalogTestDeleteCalls(), x.mirror.catalogTestDeleteCalls()
+					if err := sweep(); !errors.Is(err, prompart.ErrS3Corrupt) {
+						t.Fatalf("orphan sweep accepted a replaced surviving index: %v", err)
+					}
+					e.server.mu.Lock()
+					get := slices.Contains(e.server.gets, key)
+					head := slices.Contains(e.server.checksumHeads, key)
+					e.server.mu.Unlock()
+					if !head || get != fault.wantGET {
+						t.Fatalf("surviving index HEAD=%t GET=%t, want HEAD=true GET=%t", head, get, fault.wantGET)
+					}
+					requireInventoryUnchanged(t, x.source, primary, sourceDeletes)
+					requireInventoryUnchanged(t, x.mirror, mirror, mirrorDeletes)
+				})
 			}
-			e.server.mu.Lock()
-			read := slices.Contains(e.server.gets, key)
-			e.server.mu.Unlock()
-			if !read {
-				t.Fatal("orphan sweep did not fetch the damaged index")
-			}
-			requireInventoryUnchanged(t, x.source, primary, sourceDeletes)
-			requireInventoryUnchanged(t, x.mirror, mirror, mirrorDeletes)
 		})
 	}
 
@@ -146,19 +208,20 @@ func TestPrometheusManagedCompactOrphanInventory(t *testing.T) {
 	resetReads := func() {
 		for _, e := range endpoints {
 			e.server.mu.Lock()
-			e.server.gets, e.server.lists = nil, nil
+			e.server.gets, e.server.lists, e.server.checksumHeads = nil, nil, nil
 			e.server.mu.Unlock()
 		}
 	}
-	checkArchiveReads := func(t *testing.T, want bool) {
+	checkArchiveReads := func(t *testing.T, wantHEAD bool) {
 		t.Helper()
 		for _, e := range endpoints {
 			prefix := "prom-pub-v1/" + hex.EncodeToString([]byte("prom-query-catalog-v1/"+e.prefix+"/generation/"))
 			e.server.mu.Lock()
 			read := slices.ContainsFunc(e.server.gets, func(key string) bool { return strings.HasPrefix(key, prefix) })
+			head := slices.ContainsFunc(e.server.checksumHeads, func(key string) bool { return strings.HasPrefix(key, prefix) })
 			e.server.mu.Unlock()
-			if read != want {
-				t.Errorf("%s archive bodies read = %t, want %t", e.name, read, want)
+			if read || head != wantHEAD {
+				t.Errorf("%s archives GET=%t HEAD=%t, want GET=false HEAD=%t", e.name, read, head, wantHEAD)
 			}
 		}
 	}

@@ -227,20 +227,25 @@ func (r catalogStateReceipt) mutable(seals string) error {
 }
 
 func (s *s3ReadSource) verifyCatalogFloor(ctx context.Context, prefix string, state managedCatalogState, current queryCatalog) error {
+	_, err := s.catalogRetentionFloor(ctx, prefix, state, current)
+	return err
+}
+
+func (s *s3ReadSource) catalogRetentionFloor(ctx context.Context, prefix string, state managedCatalogState, current queryCatalog) (queryCatalog, error) {
 	if state.Seals != "" && state.Seals != current.Seals {
-		return fmt.Errorf("%w: catalog seal scope differs", ErrS3CatalogCoverage)
+		return queryCatalog{}, fmt.Errorf("%w: catalog seal scope differs", ErrS3CatalogCoverage)
 	}
 	if state.Floor.Root == "" {
-		return nil
+		return queryCatalog{}, nil
 	}
 	floor, err := s.readCatalog(ctx, prefix, state.Floor)
 	if err != nil {
-		return errors.Join(ErrS3CatalogCoverage, err)
+		return queryCatalog{}, errors.Join(ErrS3CatalogCoverage, err)
 	}
 	if !current.follows(floor) {
-		return fmt.Errorf("%w: current catalog regressed from the retirement floor", ErrS3CatalogCoverage)
+		return queryCatalog{}, fmt.Errorf("%w: current catalog regressed from the retirement floor", ErrS3CatalogCoverage)
 	}
-	return nil
+	return floor, nil
 }
 
 func (s *s3ReadSource) installCatalogHold(ctx context.Context, prefix, seals, name string, hold catalogHold, receipt catalogStateReceipt) error {

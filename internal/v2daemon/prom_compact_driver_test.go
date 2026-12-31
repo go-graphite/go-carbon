@@ -149,6 +149,8 @@ func TestPrometheusManagedCompactClosureRestart(t *testing.T) {
 	}
 	closeAndAdvance(openJournalTestStore(t, fixture))
 	p := openJournalTestStore(t, public)
+	p.blockPublication.stop()
+	want := retirementReplies(t, p.Reader())
 	closeAndAdvance(p)
 	for _, name := range []string{"compact-primary-closure", "compact-mirror-closure"} {
 		_, err := os.Stat(filepath.Join(p.checkpoints, name))
@@ -157,27 +159,50 @@ func TestPrometheusManagedCompactClosureRestart(t *testing.T) {
 
 	prefix := "prom-pub-v1/" + hex.EncodeToString([]byte("prom-query-catalog-v1/"+public.CompactMirror.CatalogPrefix+"/generation/"))
 	mirror.mu.Lock()
-	mirror.gets = nil
-	mirror.checksumHeads = nil
 	mirror.checksumHeadPrefix = prefix
 	mirror.mu.Unlock()
-	closeAndAdvance(openJournalTestStore(t, public))
-	mirror.mu.Lock()
-	gets, heads := slices.Clone(mirror.gets), slices.Clone(mirror.checksumHeads)
-	mirror.mu.Unlock()
-	if slices.ContainsFunc(gets, func(key string) bool { return strings.HasPrefix(key, prefix) }) || len(heads) == 0 {
-		t.Fatalf("warm mirror startup got archive bodies or lacked checksum checks: GET %v, HEAD %v", gets, heads)
+	payload := func(key string) bool {
+		suffix, ok := strings.CutPrefix(key, prefix)
+		_, kind, hasKind := strings.Cut(suffix, "/")
+		return ok && hasKind && (strings.HasPrefix(kind, "data/") || strings.HasPrefix(kind, "index/"))
+	}
+	var checked string
+	for _, cold := range []bool{false, true, false} {
+		if cold {
+			for _, name := range []string{"compact-primary-closure", "compact-mirror-closure"} {
+				require(t, os.Remove(filepath.Join(p.checkpoints, name)))
+			}
+		}
+		mirror.mu.Lock()
+		mirror.gets, mirror.checksumHeads = nil, nil
+		mirror.mu.Unlock()
+		p = openJournalTestStore(t, public)
+		p.blockPublication.stop()
+		if got := retirementReplies(t, p.Reader()); !slices.Equal(got, want) {
+			t.Fatalf("startup with receipt loss=%t changed HTTP replies", cold)
+		}
+		closeAndAdvance(p)
+		mirror.mu.Lock()
+		gets, heads := slices.Clone(mirror.gets), slices.Clone(mirror.checksumHeads)
+		mirror.mu.Unlock()
+		metadataGET := slices.ContainsFunc(gets, func(key string) bool { return strings.HasPrefix(key, prefix) })
+		i := slices.IndexFunc(heads, payload)
+		if slices.ContainsFunc(gets, payload) || metadataGET != cold || i < 0 {
+			t.Fatalf("startup with receipt loss=%t: GET %v, HEAD %v", cold, gets, heads)
+		}
+		checked = heads[i]
 	}
 
+	require(t, os.Remove(filepath.Join(p.checkpoints, "compact-mirror-closure")))
 	mirror.mu.Lock()
-	delete(mirror.objects, heads[0])
+	delete(mirror.objects, checked)
 	mirror.mu.Unlock()
 	p, err := OpenPrometheusStore(t.Context(), public)
 	if p != nil {
 		require(t, p.Close())
 	}
 	if !errors.Is(err, prompart.ErrS3Incomplete) {
-		t.Fatalf("warm startup accepted a missing mirror archive object: %v", err)
+		t.Fatalf("startup without a receipt accepted a missing mirror archive object: %v", err)
 	}
 }
 

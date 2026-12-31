@@ -59,9 +59,8 @@ func (r *IntakeReclaimer) sweepManagedCompactExpiry(ctx context.Context,
 	if !rootsOnly && batch == nil && f.RetainedBeforeMS == 0 {
 		return r.discardCompactExpiryDrafts(ctx, f)
 	}
-	// Root and generation expiry keep their full byte audit. The empty
-	// inventory path above has no candidate and needs no archive read.
-	ctx = auditEntireCompactClosure(ctx)
+	// Check recovery and the retained closure before entering the guarded
+	// visitor. Only the empty inventory path can skip the closure check.
 	if seal, err := verify(ctx, f.Base); err != nil || seal == (v2part.Digest{}) {
 		return errors.Join(ErrS3CatalogCoverage, err)
 	}

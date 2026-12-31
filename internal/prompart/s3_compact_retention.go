@@ -138,6 +138,18 @@ func (s compactProofRegistry) closedProofKey(key string) bool {
 }
 
 func (s *s3ReadSource) verifyManagedCompactRoot(ctx context.Context, prefix string, state managedCatalogState, root queryCatalog, hybrid bool) error {
+	_, err := s.managedCompactFloor(ctx, prefix, state, root, hybrid)
+	return err
+}
+
+func (s *s3ReadSource) managedCompactFloor(ctx context.Context, prefix string, state managedCatalogState, root queryCatalog, hybrid bool) (queryCatalog, error) {
+	if err := s.verifyManagedCompactMarker(ctx, prefix, state, root, hybrid); err != nil {
+		return queryCatalog{}, err
+	}
+	return s.catalogRetentionFloor(ctx, prefix, state, root)
+}
+
+func (s *s3ReadSource) verifyManagedCompactMarker(ctx context.Context, prefix string, state managedCatalogState, root queryCatalog, hybrid bool) error {
 	proof := state.Compact
 	if proof == nil || !proof.Ready || !root.CompactOnly || len(root.Owners) != 1 ||
 		root.Owners[0].Owner != hex.EncodeToString(proof.Owner[:]) || root.Seals != state.Seals ||
@@ -147,7 +159,7 @@ func (s *s3ReadSource) verifyManagedCompactRoot(ctx context.Context, prefix stri
 	if err := s.readCatalogRetiredMarker(ctx, prefix, root.Seals); err != nil {
 		return errors.Join(ErrS3CatalogCoverage, err)
 	}
-	return s.verifyCatalogFloor(ctx, prefix, state, root)
+	return nil
 }
 
 // CheckCompactEnrollment is also called when sweeping is paused. The
@@ -442,7 +454,18 @@ func (m *compactProofReclaimer) enroll(ctx context.Context, s *s3ReadSource, pre
 	if len(c.root.Owners) != 1 || c.anchor(prefix, wanted.Owner).Through == 0 {
 		return ErrS3CatalogCoverage
 	}
-	if _, err := m.verifyClosure(ctx, c, wanted.Owner, wanted.ReadOnly, nil, floatVerifyBodies); err != nil {
+	var floor queryCatalog
+	if actual != nil {
+		if actual.Binding != wanted.Binding || actual.Owner != wanted.Owner || actual.ReadOnly != wanted.ReadOnly ||
+			actual.Journal != wanted.Journal || actual.Checkpoint != wanted.Checkpoint {
+			return ErrS3CatalogCoverage
+		}
+		floor, err = s.catalogRetentionFloor(ctx, prefix, receipt.state, c.root)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := m.verifyClosure(ctx, c, wanted.Owner, wanted.ReadOnly, nil, floatVerifyBodies, floor); err != nil {
 		return err
 	}
 	if !wanted.ReadOnly && wanted.Base.Compact {
@@ -451,10 +474,6 @@ func (m *compactProofReclaimer) enroll(ctx context.Context, s *s3ReadSource, pre
 		}
 	}
 	if actual != nil {
-		if actual.Binding != wanted.Binding || actual.Owner != wanted.Owner || actual.ReadOnly != wanted.ReadOnly ||
-			actual.Journal != wanted.Journal || actual.Checkpoint != wanted.Checkpoint {
-			return ErrS3CatalogCoverage
-		}
 		if actual.Ready {
 			if actual.ReadOnly && !enrolledOnly {
 				marker, err := s.compactCoverageMarker(ctx, seals)
@@ -467,7 +486,7 @@ func (m *compactProofReclaimer) enroll(ctx context.Context, s *s3ReadSource, pre
 					})
 				}
 			}
-			return s.verifyManagedCompactRoot(ctx, prefix, receipt.state, c.root, !wanted.ReadOnly)
+			return s.verifyManagedCompactMarker(ctx, prefix, receipt.state, c.root, !wanted.ReadOnly)
 		}
 		if actual.Base != wanted.Base {
 			return ErrS3CatalogCoverage
@@ -603,30 +622,31 @@ func (m *compactProofReclaimer) guard(l *IntakeJournalLease) IntakeRetentionGuar
 }
 
 func (m *compactProofReclaimer) verifyDestination(ctx context.Context, seals string, owner v2part.PartID, verification floatPublicationVerification) (committedCatalog, catalogStateReceipt, error) {
-	c, receipt, err := m.readDestinationCatalog(ctx, seals, owner)
+	c, receipt, floor, err := m.readDestinationCatalog(ctx, seals, owner)
 	if err != nil {
 		return c, receipt, err
 	}
-	_, err = m.verifyClosure(ctx, c, owner, true, nil, verification)
+	_, err = m.verifyClosure(ctx, c, owner, true, nil, verification, floor)
 	return c, receipt, err
 }
 
-func (m *compactProofReclaimer) readDestinationCatalog(ctx context.Context, seals string, owner v2part.PartID) (committedCatalog, catalogStateReceipt, error) {
+func (m *compactProofReclaimer) readDestinationCatalog(ctx context.Context, seals string, owner v2part.PartID) (committedCatalog, catalogStateReceipt, queryCatalog, error) {
 	s := m.destination
 	if err := verifyCompactBucket(ctx, s); err != nil {
-		return committedCatalog{}, catalogStateReceipt{}, err
+		return committedCatalog{}, catalogStateReceipt{}, queryCatalog{}, err
 	}
 	c, err := s.committedCatalogMode(ctx, m.copyPrefix, seals, true)
 	if err != nil {
-		return c, catalogStateReceipt{}, err
+		return c, catalogStateReceipt{}, queryCatalog{}, err
 	}
 	receipt, err := s.readCatalogState(ctx, m.copyPrefix)
 	if err != nil {
-		return c, receipt, err
+		return c, receipt, queryCatalog{}, err
 	}
 	state := receipt.state.Compact
 	if state == nil || !state.ReadOnly || state.Owner != owner || state.Binding != m.binding {
-		return c, receipt, ErrS3CatalogCoverage
+		return c, receipt, queryCatalog{}, ErrS3CatalogCoverage
 	}
-	return c, receipt, s.verifyManagedCompactRoot(ctx, m.copyPrefix, receipt.state, c.root, false)
+	floor, err := s.managedCompactFloor(ctx, m.copyPrefix, receipt.state, c.root, false)
+	return c, receipt, floor, err
 }

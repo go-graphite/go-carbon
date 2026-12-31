@@ -73,7 +73,8 @@ func TestCompactClosureReceipts(t *testing.T) {
 
 	var gets, heads, readBytes atomic.Int64
 	var checksum atomic.Bool
-	var checksumOverride atomic.Pointer[struct{ key, sum string }]
+	type checksumHeader struct{ key, sum, kind string }
+	var checksumOverride atomic.Pointer[checksumHeader]
 	checksum.Store(true)
 	f.store.mu.Lock()
 	f.store.read = func(w http.ResponseWriter, r *http.Request, key string, raw []byte) {
@@ -85,10 +86,11 @@ func TestCompactClosureReceipts(t *testing.T) {
 			if checksum.Load() && r.Header.Get("X-Amz-Checksum-Mode") == "ENABLED" {
 				sum := sha256.Sum256(raw)
 				w.Header().Set("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(sum[:]))
+				w.Header().Set("X-Amz-Checksum-Type", "FULL_OBJECT")
 				if override := checksumOverride.Load(); override != nil && key == override.key {
 					w.Header().Set("X-Amz-Checksum-Sha256", override.sum)
+					w.Header().Set("X-Amz-Checksum-Type", override.kind)
 				}
-				w.Header().Set("X-Amz-Checksum-Type", "FULL_OBJECT")
 			}
 			return
 		}
@@ -123,6 +125,26 @@ func TestCompactClosureReceipts(t *testing.T) {
 		t.Fatal("unchanged root should only check stored object identities")
 	}
 
+	floor := before.root
+	coldInput := compactClosureInputs{floor: floor}
+	coldKeys := make(map[string]struct{})
+	cold, err := source.verifyCompactClosure(t.Context(), testCatalog, after, owner, binding, false, coldInput, coldKeys, floatVerifyBodies)
+	if err != nil || !maps.Equal(coldKeys, legacyKeys) {
+		t.Fatalf("receipt loss changed the verified copy inventory: %v", err)
+	}
+	t.Logf("cold floor and one new generation: GET=%d HEAD=%d bytes=%d", gets.Load(), heads.Load(), readBytes.Load())
+	if gets.Swap(0) != 2*(delta-1)+4 || heads.Swap(0) != 2*(delta-1) || readBytes.Swap(0) == 0 ||
+		cold.Archive[0].Bodies || !cold.Archive[delta-1].Bodies {
+		t.Fatal("expected inventory GETs plus HEADs for retained parts, and full validation for the new generation")
+	}
+	coldInput.previous = cold
+	if _, err := source.verifyCompactClosure(t.Context(), testCatalog, after, owner, binding, false, coldInput, nil, floatVerifyBodies); err != nil {
+		t.Fatal(err)
+	}
+	if gets.Swap(0) != 0 || heads.Swap(0) != 4*delta || readBytes.Swap(0) != 0 {
+		t.Fatal("a receipt rebuilt from the floor should support a warm check")
+	}
+
 	for _, which := range []struct {
 		name  string
 		i     int
@@ -140,7 +162,7 @@ func TestCompactClosureReceipts(t *testing.T) {
 				name string
 				body []byte
 				err  error
-			}{{"missing", nil, ErrS3Incomplete}, {"resized", good[:len(good)-1], ErrS3Corrupt}, {"corrupt", bad, ErrS3Corrupt}} {
+			}{{"missing", nil, ErrS3Incomplete}, {"resized", good[:len(good)-1], ErrS3Corrupt}, {"reuploaded", bad, ErrS3Corrupt}} {
 				t.Run(fault.name, func(t *testing.T) {
 					f.store.mu.Lock()
 					if fault.body == nil {
@@ -156,8 +178,40 @@ func TestCompactClosureReceipts(t *testing.T) {
 					})
 					fullErr := source.verifyCatalogClosure(t.Context(), testCatalog, after, owner, nil)
 					_, err := source.verifyCompactClosure(t.Context(), testCatalog, after, owner, binding, false, compactClosureInputs{previous: which.prior}, nil, floatVerifyBodies)
-					if !errors.Is(fullErr, fault.err) || !errors.Is(err, fault.err) {
-						t.Fatalf("full walk: %v, receipt: %v, want %v", fullErr, err, fault.err)
+					_, coldErr := source.verifyCompactClosure(t.Context(), testCatalog, after, owner, binding, false, compactClosureInputs{floor: floor}, nil, floatVerifyBodies)
+					if !errors.Is(fullErr, fault.err) || !errors.Is(err, fault.err) || !errors.Is(coldErr, fault.err) {
+						t.Fatalf("full walk: %v, warm: %v, cold: %v, want %v", fullErr, err, coldErr, fault.err)
+					}
+				})
+			}
+			for _, header := range []struct{ name, sum, kind string }{
+				{"absent", "", ""},
+				{"composite", strings.Repeat("x", 43) + "=-2", "COMPOSITE"},
+				{"malformed", strings.Repeat("!", 44), "FULL_OBJECT"},
+			} {
+				t.Run(header.name, func(t *testing.T) {
+					checksumOverride.Store(&checksumHeader{key, header.sum, header.kind})
+					defer checksumOverride.Store(nil)
+					input := compactClosureInputs{floor: floor}
+					gets.Store(0)
+					_, err := source.verifyCompactClosure(t.Context(), testCatalog, after, owner, binding, false, input, nil, floatVerifyBodies)
+					want := int64(2*(delta-1) + 4)
+					if which.i == 0 {
+						want++
+					}
+					if err != nil || gets.Load() != want {
+						t.Fatalf("GETs with unusable checksum = %d, want %d: %v", gets.Load(), want, err)
+					}
+					f.store.mu.Lock()
+					f.store.objects[key] = bad
+					f.store.mu.Unlock()
+					t.Cleanup(func() {
+						f.store.mu.Lock()
+						f.store.objects[key] = good
+						f.store.mu.Unlock()
+					})
+					if _, err := source.verifyCompactClosure(t.Context(), testCatalog, after, owner, binding, false, input, nil, floatVerifyBodies); !errors.Is(err, ErrS3Corrupt) {
+						t.Fatalf("unusable checksum hid a replacement body: %v", err)
 					}
 				})
 			}
@@ -179,19 +233,23 @@ func TestCompactClosureReceipts(t *testing.T) {
 		t.Fatalf("same-length replacement with no checksum: %v", err)
 	}
 
-	// A stale checksum for an older retained body escapes a check of the
-	// new cohort, but must be rejected when the whole closure is audited.
+	// A stale endpoint checksum can hide body damage in a retained object.
+	// The same generation must fail if it belongs to a deletion proof.
 	sum := sha256.Sum256(good)
-	checksumOverride.Store(&struct{ key, sum string }{key, base64.StdEncoding.EncodeToString(sum[:])})
+	checksumOverride.Store(&checksumHeader{key, base64.StdEncoding.EncodeToString(sum[:]), "FULL_OBJECT"})
 	checksum.Store(true)
 	input := compactClosureInputs{previous: next}
 	if _, err := source.verifyCompactClosure(auditCompactClosure(t.Context(), 2*(delta-1), 2*delta),
 		testCatalog, after, owner, binding, false, input, nil, floatVerifyBodies); err != nil {
 		t.Fatalf("scope audit read an older retained body: %v", err)
 	}
-	if _, err := source.verifyCompactClosure(auditEntireCompactClosure(t.Context()),
-		testCatalog, after, owner, binding, false, input, nil, floatVerifyBodies); !errors.Is(err, ErrS3Corrupt) {
-		t.Fatalf("full audit accepted an older corrupted body with a stale checksum: %v", err)
+	if _, err := source.verifyCompactClosure(t.Context(),
+		testCatalog, after, owner, binding, false, compactClosureInputs{floor: floor}, nil, floatVerifyBodies); err != nil {
+		t.Fatalf("retained checksum verification did not trust the endpoint metadata: %v", err)
+	}
+	if _, err := source.verifyCompactClosure(auditCompactClosure(t.Context(), 0, 2),
+		testCatalog, after, owner, binding, false, coldInput, nil, floatVerifyBodies); !errors.Is(err, ErrS3Corrupt) {
+		t.Fatalf("cohort audit accepted a corrupted body with a stale checksum: %v", err)
 	}
 	checksumOverride.Store(nil)
 	f.store.mu.Lock()

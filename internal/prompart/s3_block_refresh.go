@@ -228,6 +228,7 @@ const (
 	floatVerifyBodies floatPublicationVerification = iota
 	floatVerifyArchiveReceipts
 	floatVerifySampleReceipt
+	floatVerifyRetainedArchive
 )
 
 func (s *s3ReadSource) openFloatPublicationMode(ctx context.Context, key string, pin v2part.Digest,
@@ -236,8 +237,8 @@ func (s *s3ReadSource) openFloatPublicationMode(ctx context.Context, key string,
 	return s.openFloatPublicationWithVerification(ctx, key, pin, owner, first, last, stream, recovery, floatVerifyBodies, nil)
 }
 
-// Archive receipt verification skips index and sample readers when both
-// checksums match. Mirror copies still open the index to validate coverage.
+// Retained archives can authenticate index and sample objects independently
+// using their descriptor. Manifest and descriptor bodies supply the inventory.
 func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context, key string, pin v2part.Digest,
 	owner string, first, last uint64, stream string, recovery bool, verification floatPublicationVerification, archiveObjects *[]compactArchiveObject,
 ) (_ []sealedBlock, err error) {
@@ -261,7 +262,7 @@ func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context,
 	}
 	// Compact archive manifests cannot reference loose-seal sidecars, and
 	// the descriptors below reject frame tables. Record the exact closure
-	// while reading its bodies; each worker writes its own part's entries.
+	// while opening the inventory; each worker writes its own part's entries.
 	const objectsPerArchivePart = len(compactArchivePartKinds)
 	var objects []compactArchiveObject
 	if archiveObjects != nil && archive && verification != floatVerifyArchiveReceipts {
@@ -299,7 +300,15 @@ func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context,
 			}
 		}
 		out := sealedPart{desc: d}
-		if !confirmed {
+		if verification == floatVerifyRetainedArchive && archive {
+			for j, kind := range compactArchivePartKinds[1:] {
+				ref := d.Files[j]
+				object := compactRecoveryObject{s3ObjectKey(key, kind, ref.SHA256), int64(ref.Bytes), ref.SHA256}
+				if err := s.checkCompactArchiveObject(ctx, object); err != nil {
+					return err
+				}
+			}
+		} else if !confirmed {
 			out, err = s.openIndex(ctx, key, pin, d)
 			if err != nil {
 				return err

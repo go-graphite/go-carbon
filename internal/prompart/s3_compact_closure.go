@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
@@ -33,7 +37,7 @@ type compactClosureReceipt struct {
 }
 
 type verifiedCompactArchive struct {
-	Bodies  bool // The sample stream was opened, beyond the mirror's checksum check.
+	Bodies  bool // The index and sample stream were opened and validated.
 	Objects []compactArchiveObject
 }
 
@@ -170,18 +174,22 @@ func compactClosureArchive(r *compactClosureReceipt, g catalogGeneration) (verif
 	if r == nil {
 		return verifiedCompactArchive{}, false
 	}
-	o := r.Catalog.Owners[0]
-	i, ok := slices.BinarySearchFunc(o.Generations, g.Last, func(a catalogGeneration, last uint64) int {
-		return cmp.Compare(a.Last, last)
-	})
+	i, ok := compactGenerationIndex(r.Catalog.Owners[0].Generations, g)
 	if !ok {
 		return verifiedCompactArchive{}, false
 	}
-	a := o.Generations[i]
-	if a.First != g.First || a.Manifest != g.Manifest || !slices.Equal(a.Tenants, g.Tenants) {
-		return verifiedCompactArchive{}, false
-	}
 	return r.Archive[i], true
+}
+
+func compactGenerationIndex(generations []catalogGeneration, g catalogGeneration) (int, bool) {
+	i, ok := slices.BinarySearchFunc(generations, g.Last, func(a catalogGeneration, last uint64) int {
+		return cmp.Compare(a.Last, last)
+	})
+	if !ok {
+		return 0, false
+	}
+	a := generations[i]
+	return i, a.First == g.First && a.Revision == g.Revision && a.Manifest == g.Manifest && slices.Equal(a.Tenants, g.Tenants)
 }
 
 type compactClosureAuditKey struct{}
@@ -194,14 +202,11 @@ func auditCompactClosure(ctx context.Context, after, through uint64) context.Con
 	return context.WithValue(ctx, compactClosureAuditKey{}, compactClosureAudit{after, through})
 }
 
-func auditEntireCompactClosure(ctx context.Context) context.Context {
-	return auditCompactClosure(ctx, 0, ^uint64(0))
-}
-
 type compactClosureInputs struct {
 	previous   *compactClosureReceipt // Structural evidence at this endpoint.
 	checked    *compactClosureReceipt // Already checked in this same operation.
 	copiedFrom *compactClosureReceipt // Structural evidence from the source bucket.
+	floor      queryCatalog           // This endpoint's authenticated retirement floor.
 }
 
 func (s *s3ReadSource) verifyCompactClosure(ctx context.Context, prefix string, c committedCatalog, owner v2part.PartID,
@@ -226,8 +231,11 @@ func (s *s3ReadSource) verifyCompactClosure(ctx context.Context, prefix string, 
 	if p := input.copiedFrom; p == nil || !mirror || p.Mirror || p.Binding != binding || p.Root != c.pointer.Root {
 		input.copiedFrom = nil
 	}
+	var retained []catalogGeneration
+	if floor := input.floor; floor.CompactOnly && len(floor.Owners) == 1 && floor.Owners[0].Owner == name {
+		retained = floor.Owners[0].Generations
+	}
 	audit, _ := ctx.Value(compactClosureAuditKey{}).(compactClosureAudit)
-	bodies := verification == floatVerifyBodies
 	// Overlap small generations while the source limits endpoint requests.
 	// Join all workers before adding any keys to a copy hold.
 	if err := openLocalParts(ctx, len(generations), func(ctx context.Context, i int) error {
@@ -239,7 +247,8 @@ func (s *s3ReadSource) verifyCompactClosure(ctx context.Context, prefix string, 
 			// metadata. Reclaim reads the archives covering its proof.
 			a, err = s.readCompactArchive(ctx, prefix, name, g, floatVerifyBodies)
 		} else {
-			a, err = s.verifyCompactArchive(ctx, prefix, name, g, input, bodies, verification)
+			_, committed := compactGenerationIndex(retained, g)
+			a, err = s.verifyCompactArchive(ctx, prefix, name, g, input, committed, verification)
 		}
 		r.Archive[i] = a
 		return err
@@ -260,19 +269,24 @@ func (s *s3ReadSource) verifyCompactClosure(ctx context.Context, prefix string, 
 }
 
 func (s *s3ReadSource) verifyCompactArchive(ctx context.Context, prefix, name string, g catalogGeneration,
-	input compactClosureInputs, bodies bool, verification floatPublicationVerification,
+	input compactClosureInputs, committed bool, verification floatPublicationVerification,
 ) (verifiedCompactArchive, error) {
-	if a, ok := compactClosureArchive(input.checked, g); ok && (a.Bodies || !bodies) {
+	bodies := verification == floatVerifyBodies
+	requireBodies := bodies && !committed
+	if a, ok := compactClosureArchive(input.checked, g); ok && (a.Bodies || !requireBodies) {
 		return a, nil
 	}
 	a, retained := compactClosureArchive(input.previous, g)
-	if !retained || bodies && !a.Bodies {
+	if !retained || requireBodies && !a.Bodies {
 		// The root pins the same structure in both buckets. The
 		// destination still checks every object in its own namespace.
 		a, retained = compactClosureArchive(input.copiedFrom, g)
 	}
-	if retained && (a.Bodies || !bodies) {
+	if retained && (a.Bodies || !requireBodies) {
 		return a, s.checkCompactArchiveObjects(ctx, catalogShard(prefix, name, g), a)
+	}
+	if committed && bodies {
+		verification = floatVerifyRetainedArchive
 	}
 	return s.readCompactArchive(ctx, prefix, name, g, verification)
 }
@@ -280,13 +294,45 @@ func (s *s3ReadSource) verifyCompactArchive(ctx context.Context, prefix, name st
 func (s *s3ReadSource) checkCompactArchiveObjects(ctx context.Context, shard string, a verifiedCompactArchive) error {
 	return openParts(ctx, len(a.Objects), cap(s.slots), func(ctx context.Context, i int) error {
 		ref := a.Objects[i]
-		key := a.key(shard, i)
-		ok, err := s.confirmObjectChecksum(ctx, key, ref.Size, ref.Pin)
-		if err != nil || ok {
-			return err
-		}
-		return s.verifyCompactRecoveryObject(ctx, compactRecoveryObject{key, ref.Size, ref.Pin})
+		return s.checkCompactArchiveObject(ctx, compactRecoveryObject{a.key(shard, i), ref.Size, ref.Pin})
 	})
+}
+
+func (s *s3ReadSource) checkCompactArchiveObject(ctx context.Context, object compactRecoveryObject) error {
+	out, err := s.headObjectChecksum(ctx, object.key)
+	if err != nil {
+		return err
+	}
+	if out != nil {
+		if out.ContentLength != nil && *out.ContentLength != object.size {
+			return fmt.Errorf("%w: object length differs for %q", ErrS3Corrupt, object.key)
+		}
+		if digest, ok := fullObjectSHA256(out); ok {
+			if digest != object.pin {
+				return fmt.Errorf("%w: object checksum differs for %q", ErrS3Corrupt, object.key)
+			}
+			if out.ContentLength != nil {
+				return nil
+			}
+		}
+	}
+	return s.verifyCompactRecoveryObject(ctx, object)
+}
+
+func fullObjectSHA256(out *s3.HeadObjectOutput) (v2part.Digest, bool) {
+	if out.ChecksumType != "" && out.ChecksumType != types.ChecksumTypeFullObject {
+		return v2part.Digest{}, false
+	}
+	sum := aws.ToString(out.ChecksumSHA256)
+	if len(sum) != base64.StdEncoding.EncodedLen(sha256.Size) {
+		return v2part.Digest{}, false
+	}
+	var decoded [sha256.Size + 1]byte // DecodedLen also allows the final padding byte.
+	n, err := base64.StdEncoding.Strict().Decode(decoded[:], []byte(sum))
+	if err != nil || n != sha256.Size {
+		return v2part.Digest{}, false
+	}
+	return v2part.Digest(decoded[:sha256.Size]), true
 }
 
 func (s *s3ReadSource) readCompactArchive(ctx context.Context, prefix, name string, g catalogGeneration,
@@ -306,13 +352,14 @@ func (s *s3ReadSource) readCompactArchive(ctx context.Context, prefix, name stri
 }
 
 func (m *compactProofReclaimer) verifyClosure(ctx context.Context, c committedCatalog, owner v2part.PartID, mirror bool,
-	held map[string]struct{}, verification floatPublicationVerification,
+	held map[string]struct{}, verification floatPublicationVerification, floor queryCatalog,
 ) (*compactClosureReceipt, error) {
 	cache, source, prefix := &m.primaryClosure, m.publisher.catalogReadback(), m.prefix
 	if mirror {
 		cache, source, prefix = &m.mirrorClosure, m.destination, m.copyPrefix
 	}
-	r, err := source.verifyCompactClosure(ctx, prefix, c, owner, m.binding, mirror, compactClosureInputs{previous: cache.latest.Load()}, held, verification)
+	input := compactClosureInputs{previous: cache.latest.Load(), floor: floor}
+	r, err := source.verifyCompactClosure(ctx, prefix, c, owner, m.binding, mirror, input, held, verification)
 	if err != nil {
 		return nil, err
 	}

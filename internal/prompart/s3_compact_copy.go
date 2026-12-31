@@ -89,7 +89,7 @@ func (r *IntakeReclaimer) SyncCompactCatalog(ctx context.Context) error {
 	}
 	if proof.Mirror != nil && proof.Mirror.Root == current.pointer.Root &&
 		state.state.Holds[compactCopyHoldPrefix+attempt].Kind == "" {
-		mirror, receipt, err := m.readDestinationCatalog(ctx, m.publisher.prefix, r.owner)
+		mirror, receipt, _, err := m.readDestinationCatalog(ctx, m.publisher.prefix, r.owner)
 		if err != nil {
 			return err
 		}
@@ -200,7 +200,7 @@ func (r *IntakeReclaimer) BeginCompactCatalogCopy(ctx context.Context, attempt s
 		root = current
 	}
 	keys := make(map[string]struct{})
-	if _, err := m.verifyClosure(ctx, root, r.owner, false, keys, floatVerifySampleReceipt); err != nil {
+	if _, err := m.verifyClosure(ctx, root, r.owner, false, keys, floatVerifySampleReceipt, queryCatalog{}); err != nil {
 		return copyPlan, err
 	}
 	ordered := slices.Sorted(maps.Keys(keys))
@@ -301,11 +301,11 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 	if err := s.verifyManagedCompactRoot(ctx, m.prefix, primary.state, current.root, true); err != nil {
 		return result, err
 	}
-	previous, remote, err := m.readDestinationCatalog(ctx, seals, r.owner)
+	previous, remote, _, err := m.readDestinationCatalog(ctx, seals, r.owner)
 	if err != nil {
 		return result, err
 	}
-	verified, err := m.verifyClosure(ctx, previous, r.owner, true, nil, floatVerifySampleReceipt)
+	verified, err := m.verifyClosure(ctx, previous, r.owner, true, nil, floatVerifySampleReceipt, queryCatalog{})
 	if err != nil {
 		return result, err
 	}

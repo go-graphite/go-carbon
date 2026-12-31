@@ -72,10 +72,11 @@ func (p *S3BlockPublisher) RestoreCompactCheckpointArchives(ctx context.Context,
 		if err != nil {
 			return 0, nil, nil, err
 		}
-		if err := s.verifyManagedCompactRoot(ctx, prefix, state.state, c.root, true); err != nil {
+		floor, err := s.managedCompactFloor(ctx, prefix, state.state, c.root, true)
+		if err != nil {
 			return 0, nil, nil, err
 		}
-		if err := p.verifyCompactRecoveryClosure(ctx, s, prefix, c, owner); err != nil {
+		if err := p.verifyCompactRecoveryClosure(ctx, s, prefix, c, owner, floor); err != nil {
 			return 0, nil, nil, err
 		}
 		kept = make(map[uint64]struct{}, len(o.Generations))
@@ -179,7 +180,8 @@ func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix
 		base.Through > checkpoint || state.state.Compact == nil || state.state.Compact.Owner != owner {
 		return ErrS3CatalogCoverage
 	}
-	if err := s.verifyManagedCompactRoot(ctx, prefix, state.state, c.root, true); err != nil {
+	floor, err := s.managedCompactFloor(ctx, prefix, state.state, c.root, true)
+	if err != nil {
 		return err
 	}
 	if c.root.Owners[0].RetainedBeforeMS > retainedBeforeMS {
@@ -189,7 +191,7 @@ func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix
 		return err
 	}
 	name := hex.EncodeToString(owner[:])
-	if err := p.verifyCompactRecoveryClosure(ctx, s, prefix, c, owner); err != nil {
+	if err := p.verifyCompactRecoveryClosure(ctx, s, prefix, c, owner, floor); err != nil {
 		return err
 	}
 	// The catalog may be ahead of the owner-pinned F. Keep verifying
@@ -232,10 +234,10 @@ func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix
 }
 
 func (p *S3BlockPublisher) verifyCompactRecoveryClosure(ctx context.Context, s *s3ReadSource, prefix string,
-	c committedCatalog, owner v2part.PartID,
+	c committedCatalog, owner v2part.PartID, floor queryCatalog,
 ) error {
 	if r := p.reclaim; r != nil && r.compact != nil && r.compact.prefix == prefix {
-		_, err := r.compact.verifyClosure(ctx, c, owner, false, nil, floatVerifyBodies)
+		_, err := r.compact.verifyClosure(ctx, c, owner, false, nil, floatVerifyBodies, floor)
 		return err
 	}
 	// A restore-only writer can recover a managed root without operating

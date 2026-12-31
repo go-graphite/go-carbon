@@ -40,31 +40,19 @@ func TestPrometheusCompactCheckpointIncrementalVerification(t *testing.T) {
 		defer objects.mu.Unlock()
 		objects.gets, objects.checksumHeads = nil, nil
 	}
-	reads := func() []string {
+	requests := func() (gets, heads []string) {
 		objects.mu.Lock()
 		defer objects.mu.Unlock()
-		return slices.Clone(objects.gets)
-	}
-	requireFullWalk := func() {
-		t.Helper()
-		got := reads()
-		for key := range prior {
-			if !slices.Contains(got, key) {
-				t.Fatalf("full walk did not read %s", key)
-			}
-		}
+		return slices.Clone(objects.gets), slices.Clone(objects.checksumHeads)
 	}
 	requireCheckedArchives := func() {
 		t.Helper()
-		got := reads()
-		objects.mu.Lock()
-		heads := slices.Clone(objects.checksumHeads)
-		objects.mu.Unlock()
+		gets, heads := requests()
 		for key := range objects.snapshot() {
 			if !strings.HasPrefix(key, prefix) {
 				continue
 			}
-			if slices.Contains(got, key) || !slices.Contains(heads, key) {
+			if slices.Contains(gets, key) || !slices.Contains(heads, key) {
 				t.Fatalf("checkpoint did not use a live checksum check for %s", key)
 			}
 		}
@@ -132,6 +120,15 @@ func TestPrometheusCompactCheckpointIncrementalVerification(t *testing.T) {
 		}
 		resetReads()
 		p = openJournalTestStore(t, cfg)
-		requireFullWalk()
+		gets, heads := requests()
+		for key := range prior {
+			_, object, _ := strings.Cut(strings.TrimPrefix(key, prefix), "/")
+			isPayload := strings.HasPrefix(object, "index/") || strings.HasPrefix(object, "data/")
+			gotBody, gotChecksum := slices.Contains(gets, key), slices.Contains(heads, key)
+			// A new store still downloads the archive it materializes.
+			if cold && !gotBody || isPayload && (!gotChecksum || gotBody != cold) {
+				t.Fatalf("restart with an empty store=%t: GET %v, checksum HEAD %v for %s", cold, gotBody, gotChecksum, key)
+			}
+		}
 	}
 }
