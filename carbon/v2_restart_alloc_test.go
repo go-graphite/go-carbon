@@ -24,6 +24,9 @@ func TestV2RestartAllocationBound(t *testing.T) {
 	if testing.Short() {
 		t.Skip("100k names")
 	}
+	if raceEnabled {
+		t.Skip("allocation bound does not hold under race instrumentation")
+	}
 	const n = 100_000
 	root := t.TempDir()
 	name := func(i int) string {
