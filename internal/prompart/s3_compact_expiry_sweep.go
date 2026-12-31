@@ -317,7 +317,7 @@ func (r *IntakeReclaimer) sweepCompactExpiryPlan(ctx context.Context, f IntakeCh
 				return err
 			}
 		}
-		removed, changed, deleteErr := r.deleteRetentionBatch(call, observe, page)
+		removed, changed, deleteErr := r.deleteRetentionBatch(call, observe, page, nil)
 		if removed == 0 && !changed {
 			return deleteErr
 		}

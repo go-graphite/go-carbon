@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"golang.org/x/sync/errgroup"
 )
 
 // A Standard LIST costs roughly thirteen HEAD requests. Spend at most one
@@ -52,7 +53,7 @@ func (o retentionKeyObserver) page(ctx context.Context, keys []intakeDeleteKey) 
 			}
 		}
 	}
-	return func(key string) (types.Object, error) {
+	lookup := func(key string) (types.Object, error) {
 		if object, known := listed[key]; known {
 			if object.Key == nil {
 				return object, fs.ErrNotExist
@@ -64,6 +65,33 @@ func (o retentionKeyObserver) page(ctx context.Context, keys []intakeDeleteKey) 
 			return types.Object{}, err
 		}
 		return types.Object{ETag: head.ETag, Size: head.ContentLength}, nil
+	}
+	if len(keys) <= retentionDeleteBatch {
+		return lookup
+	}
+	type observation struct {
+		object types.Object
+		err    error
+	}
+	index := make(map[string]int)
+	heads := make([]observation, len(keys))
+	var group errgroup.Group
+	group.SetLimit(maxS3Uploads)
+	for i, ref := range keys {
+		if _, known := listed[ref.Key]; !known {
+			index[ref.Key] = i
+			group.Go(func() error {
+				heads[i].object, heads[i].err = lookup(ref.Key)
+				return nil
+			})
+		}
+	}
+	_ = group.Wait()
+	return func(key string) (types.Object, error) {
+		if i, ok := index[key]; ok {
+			return heads[i].object, heads[i].err
+		}
+		return lookup(key)
 	}
 }
 

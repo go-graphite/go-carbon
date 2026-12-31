@@ -29,14 +29,14 @@ type compactDeleteMark struct {
 var errCompactProofIdentity = errors.New("compact proof object missing or replaced")
 
 const (
-	compactSweepTime  = time.Minute
-	compactSweepSteps = 16_384
+	compactSweepTime       = time.Minute
+	compactSweepSteps      = 16_384
+	compactDeletePageLimit = 1000
 )
 
 // SweepCompactProofs drains ready proof work until blocked or out of budget.
 // Each step rechecks authority and releases the sweep lock, so publication
-// can make progress between durable transitions. The delete page size (and
-// therefore the size of a single owner-fenced operation) is unchanged.
+// can make progress between durable transitions.
 func (r *IntakeReclaimer) SweepCompactProofs(ctx context.Context, verify func(context.Context, IntakeCheckpointBase) (v2part.Digest, error)) error {
 	if r.compact == nil {
 		return ErrS3CatalogCoverage
@@ -488,33 +488,16 @@ func (r *IntakeReclaimer) deleteCompactPage(ctx context.Context, frontier Intake
 	cursor intakeSweepCursor, etag string, fence *catalogFence, progress compactProofProgress,
 ) error {
 	return r.fencedCompactFrontier(ctx, frontier, func(call context.Context) error {
-		attempted := cursor.PageEnd != 0
 		end := cursor.PageEnd
-		if !attempted {
-			end = min(cursor.Next+retentionDeleteBatch, len(plan.Keys))
-			if plan.Compact.Phase == compactBaseProofs && plan.Before.Base.Through == plan.After.Through &&
-				plan.Keys[cursor.Next].Key == intakeBaseKey(r.checkpoint, r.owner, plan.Before.Base) {
-				end = cursor.Next + 1 // Close discovery before its shards.
+		if end == 0 {
+			end = r.compactDeletePageEnd(plan, cursor.Next)
+			identityErr := r.verifyCompactPage(call, plan.Keys[cursor.Next:end], false)
+			if errors.Is(identityErr, errCompactProofIdentity) {
+				return r.quarantineCompactProof(call, key, cursor, etag, identityErr)
 			}
-			if plan.Compact.Loose != nil {
-				for i := cursor.Next + 1; i < end; i++ {
-					if compactLooseKeyRank(plan.SealSlot, plan.SealManifest, plan.Keys[i].Key) !=
-						compactLooseKeyRank(plan.SealSlot, plan.SealManifest, plan.Keys[cursor.Next].Key) {
-						end = i
-						break
-					}
-				}
+			if identityErr != nil {
+				return identityErr
 			}
-		}
-		page := plan.Keys[cursor.Next:end]
-		identityErr := r.verifyCompactPage(call, page, attempted)
-		if errors.Is(identityErr, errCompactProofIdentity) {
-			return r.quarantineCompactProof(call, key, cursor, etag, identityErr)
-		}
-		if identityErr != nil {
-			return identityErr
-		}
-		if !attempted {
 			state := fence.state
 			proof := *state.Compact
 			if loose := plan.Compact.Loose; loose != nil {
@@ -541,18 +524,18 @@ func (r *IntakeReclaimer) deleteCompactPage(ctx context.Context, frontier Intake
 					return err
 				}
 			}
-			cursor.PageEnd = end
+			cursor.PageEnd, cursor.ResultsFrom, cursor.Results = end, 0, nil
 			var err error
 			etag, err = r.putCursor(call, key+"/cursor", etag, cursor, nil)
 			if err != nil {
 				return err
 			}
 		}
-		removed, changed, deleteErr := r.deleteBatch(call, page)
-		if removed == 0 && !changed {
-			return deleteErr
-		}
 		old := cursor.Next
+		outcomes := make([]retirementDeleteOutcome, end-old)
+		removed, changed, deleteErr := r.deleteRetentionBatch(call, r.retentionKeyObserver(), plan.Keys[old:end], outcomes)
+		cursor.ResultsFrom = old
+		cursor.Results = packRetirementOutcomes(outcomes)
 		cursor.Next += removed
 		if cursor.Next == end {
 			cursor.PageEnd = 0
@@ -566,6 +549,23 @@ func (r *IntakeReclaimer) deleteCompactPage(ctx context.Context, frontier Intake
 		}
 		return deleteErr
 	})
+}
+
+func (r *IntakeReclaimer) compactDeletePageEnd(plan intakeDeletePlan, next int) int {
+	end := min(next+compactDeletePageLimit, len(plan.Keys))
+	if plan.Compact.Phase == compactBaseProofs && plan.Before.Base.Through == plan.After.Through &&
+		plan.Keys[next].Key == intakeBaseKey(r.checkpoint, r.owner, plan.Before.Base) {
+		return next + 1 // Close discovery before its shards.
+	}
+	if plan.Compact.Loose != nil {
+		rank := compactLooseKeyRank(plan.SealSlot, plan.SealManifest, plan.Keys[next].Key)
+		for i := next + 1; i < end; i++ {
+			if compactLooseKeyRank(plan.SealSlot, plan.SealManifest, plan.Keys[i].Key) != rank {
+				return i
+			}
+		}
+	}
+	return end
 }
 
 func (r *IntakeReclaimer) cleanCompactPlan(ctx context.Context, base IntakeCheckpointBase, progress compactProofProgress, id string, obsolete bool) error {

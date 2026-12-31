@@ -115,7 +115,7 @@ func (r *IntakeReclaimer) validCompactPlan(p intakeDeletePlan) bool {
 	if proof.Phase == compactLooseSeals {
 		return r.validCompactLoosePlan(p)
 	}
-	if proof.Loose != nil || proof.Resume != nil || p.SealSlot != "" || p.SealManifest != "" || len(p.Keys) > retentionPlanKeys {
+	if proof.Loose != nil || proof.Resume != nil || p.SealSlot != "" || p.SealManifest != "" || len(p.Keys) > compactDeletePageLimit {
 		return false
 	}
 	prior := ""
@@ -253,7 +253,7 @@ func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeC
 	}
 	if err := r.captureCompactProofs(ctx, before, after, groups, links, previous,
 		func(phase compactProofPhase, refs []intakeDeleteKey) error {
-			for batch := range slices.Chunk(refs, retentionPlanKeys) {
+			for batch := range slices.Chunk(refs, compactDeletePageLimit) {
 				slices.SortFunc(batch, func(a, b intakeDeleteKey) int { return strings.Compare(a.Key, b.Key) })
 				if err := addChild(phase, batch); err != nil {
 					return err

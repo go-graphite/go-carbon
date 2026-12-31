@@ -758,7 +758,7 @@ func TestPrometheusCompactProofResumePartialPage(t *testing.T) {
 		t.Fatal("dispatch lost before effect was reported complete")
 	}
 	assertCursor(0, journalKeys)
-	assertCounts(3, 0, 1)
+	assertCounts(2, 0, 1)
 	if got := objects.proofDeleteKeys(); len(got) != 0 {
 		t.Fatalf("a lost pre-dispatch response had an effect: %v", got)
 	}
@@ -774,7 +774,7 @@ func TestPrometheusCompactProofResumePartialPage(t *testing.T) {
 		t.Fatalf("missing absence observation after dispatch: %v", err)
 	}
 	assertCursor(0, journalKeys)
-	assertCounts(3, 1, 1)
+	assertCounts(2, 1, 1)
 	fault.Store(normal)
 	restart()
 
@@ -791,7 +791,7 @@ func TestPrometheusCompactProofResumePartialPage(t *testing.T) {
 	}
 	setCheckpointTestHook(objects, nil)
 	assertCursor(1, journalKeys)
-	assertCounts(3, 0, 1)
+	assertCounts(2, 0, 1)
 	if err := p.blockPublication.publisher.SetCatalogRetentionHold(t.Context(), compactTestPrefix, "late", prompart.CatalogHoldStatic, []string{missing}); err == nil {
 		t.Fatal("closed proof page acquired a new static hold")
 	}
