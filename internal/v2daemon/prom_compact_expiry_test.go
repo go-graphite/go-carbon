@@ -45,13 +45,11 @@ func makeCompactExpiryFixture(t *testing.T, looseTail bool) compactExpiryFixture
 	if looseTail {
 		times = append(times, compactExpiryLiveMS+30)
 	}
-	seed := cfg
-	seed.SealMaxRows = 1
-	writer := openJournalTestStore(t, seed)
+	// The archives below require one seal per sample. Close each writer to
+	// flush its pending seal before the next write can join that generation.
 	for _, ts := range times {
-		archiveTestWrite(t, writer, ts, 0x4014000000000000)
+		writeCompactTestSeal(t, cfg, archiveBitSample{ts, 0x4014000000000000})
 	}
-	require(t, writer.Close())
 	source.advanceRetentionTime(2 * time.Second)
 	p := openJournalTestStore(t, cfg)
 	publishCompactReclaimArchive(t, p, 1, 2)
