@@ -161,8 +161,17 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 			p.archive.compactBaseThrough = anchor.Through
 		}
 		through, ends, kept, err := p.blockPublication.publisher.RestoreCompactCheckpointArchives(ctx, catalog.prefix, p.id,
-			frontier.Checkpoint, anchor, frontier.RetainedBeforeMS, func(last uint64) string {
-				return filepath.Join(p.archive.dir, promSequence("archive", last))
+			frontier.Checkpoint, anchor, frontier.RetainedBeforeMS, func(id prompart.CompactArchiveIdentity, keyed bool) string {
+				dir := filepath.Join(p.archive.dir, promSequence("archive", id.Last))
+				if keyed {
+					dir = p.archive.identityPath(id)
+					if p.archive.replacementPaths == nil {
+						p.archive.replacementPaths = make(map[prompart.FloatGeneration]string)
+					}
+					p.archive.replacementPaths[prompart.FloatGeneration{First: id.First, Last: id.Last, Archive: true}] = dir
+				}
+				p.archive.compactFiles = append(p.archive.compactFiles, promRecoveryFile{path: dir, sequence: id.Last, first: id.First})
+				return dir
 			})
 		if err != nil {
 			return err
@@ -324,9 +333,8 @@ func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, req
 	if err != nil {
 		return err
 	}
-	var archivedThrough uint64
+	archivedThrough := p.archive.compactRestoredThrough
 	if p.archive.compactRetained != nil {
-		archivedThrough = p.archive.compactRestoredThrough
 		p.archive.compactTail = make(map[uint64]struct{})
 	} else if floor != 0 || p.archive.compactRestoredThrough != 0 {
 		archives, err := promCommittedFiles(p.archive.dir, "archive", true)
@@ -334,7 +342,7 @@ func (p *PrometheusStore) restoreIntakeCheckpointSuffix(ctx context.Context, req
 			return err
 		}
 		if len(archives) != 0 {
-			archivedThrough = archives[len(archives)-1].sequence
+			archivedThrough = max(archivedThrough, archives[len(archives)-1].sequence)
 		}
 	}
 	var through uint64

@@ -45,10 +45,11 @@ const (
 )
 
 type catalogHold struct {
-	Kind       CatalogHoldKind
-	Keys       []string
-	Until      time.Time  // Reader lease plus grace, from S3 time.
-	LeaseUntil *time.Time `json:",omitempty"` // Managed compact readers record the active lease separately.
+	Kind        CatalogHoldKind
+	Keys        []string
+	Until       time.Time           // Reader lease plus grace, from S3 time.
+	LeaseUntil  *time.Time          `json:",omitempty"` // Managed compact readers record the active lease separately.
+	Replacement *catalogReplacement `json:",omitempty"`
 }
 
 type managedCatalogState struct {
@@ -113,6 +114,9 @@ func (s *s3ReadSource) readCatalogState(ctx context.Context, prefix string) (cat
 }
 
 func (h catalogHold) valid() bool {
+	if h.Replacement != nil && (h.Kind != catalogHoldPendingPublish || !h.Replacement.valid()) {
+		return false
+	}
 	switch h.Kind {
 	case catalogHoldReader:
 		if h.Until.IsZero() || h.LeaseUntil != nil && (h.LeaseUntil.IsZero() || h.LeaseUntil.After(h.Until)) {

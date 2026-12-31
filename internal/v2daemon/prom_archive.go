@@ -64,10 +64,16 @@ type promArchive struct {
 	format   bool
 	window   promArchiveWindow
 
-	compactBaseThrough     uint64              // The pinned owner boundary omits earlier loose seals.
-	compactRestoredThrough uint64              // The latest downloaded compact archive boundary.
-	compactRetained        map[uint64]struct{} // The authoritative compact-only view after an omission.
-	compactTail            map[uint64]struct{} // Authoritative loose tail in that same recovery.
+	compactBaseThrough     uint64                              // The pinned owner boundary omits earlier loose seals.
+	compactRestoredThrough uint64                              // The latest downloaded compact archive boundary.
+	compactFiles           []promRecoveryFile                  // Exact catalog inventory selected at recovery.
+	replacementPaths       map[prompart.FloatGeneration]string // Keyed local generations recovered from the catalog.
+	compactRetained        map[uint64]struct{}                 // Local paths to preserve after an omission.
+	compactTail            map[uint64]struct{}                 // Authoritative loose tail in that same recovery.
+}
+
+func (a *promArchive) identityPath(id prompart.CompactArchiveIdentity) string {
+	return filepath.Join(filepath.Dir(a.dir), "archive-identities", fmt.Sprintf("%020d-%020d-%x", id.First, id.Last, id.Manifest))
 }
 
 func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecoveryPool, generations []promRecoveryFile) error {
@@ -82,16 +88,21 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecover
 	if catalog := p.archive.compact; catalog != nil {
 		through = catalog.through.Load()
 	}
-	if p.archive.compactRetained != nil {
-		kept := files[:0]
+	if p.archive.compactRestoredThrough != 0 {
+		visible := p.archive.compactFiles
 		for _, file := range files {
-			if _, keep := p.archive.compactRetained[file.sequence]; keep {
-				kept = append(kept, file)
-			} else if err := prompart.QuarantineCompactCache(file.path); err != nil {
-				return err
+			if p.archive.compactRetained != nil {
+				if _, keep := p.archive.compactRetained[file.sequence]; !keep {
+					if err := prompart.QuarantineCompactCache(file.path); err != nil {
+						return err
+					}
+				}
+			} else if file.sequence > p.archive.compactRestoredThrough {
+				visible = append(visible, file)
 			}
 		}
-		files = kept
+		files = visible
+		p.archive.compactFiles = nil
 	}
 	if p.archive.compactRetained == nil && through != 0 && !slices.ContainsFunc(files, func(file promRecoveryFile) bool {
 		return file.sequence == through
@@ -101,7 +112,7 @@ func (p *PrometheusStore) recoverArchives(ctx context.Context, pool *promRecover
 	p.archive.format = true
 	var next int
 	for i, file := range files {
-		if p.retainedSealStarts != nil || p.archive.compactRetained != nil {
+		if file.first == 0 && (p.retainedSealStarts != nil || p.archive.compactRetained != nil) {
 			first, err := prompart.LocalFloatGenerationFirst(file.path, p.id, file.sequence, true)
 			if err != nil {
 				return err

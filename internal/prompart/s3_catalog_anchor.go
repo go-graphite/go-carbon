@@ -190,7 +190,7 @@ func (p *S3BlockPublisher) CommitCatalogCheckpointBase(ctx context.Context, pref
 		return err
 	}
 	commit := func(call context.Context, _ *catalogFence) error {
-		return l.commitCheckpointBase(call, frontier, base, func(call context.Context) error {
+		return l.commitCheckpointBase(call, frontier, base, false, func(call context.Context) error {
 			return s.catalogStillCurrent(call, prefix, c)
 		})
 	}

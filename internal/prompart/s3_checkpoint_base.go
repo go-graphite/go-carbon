@@ -72,7 +72,7 @@ func (p *S3BlockPublisher) PutReboundCompactCheckpointBase(ctx context.Context, 
 	old, next IntakeCheckpointBase, image *io.SectionReader,
 ) error {
 	if !old.Compact || !next.Compact || old.Through != next.Through || old.Link != next.Link ||
-		!canAdvanceCheckpointBase(old, next, 0) && !sameCompactExpiryBoundary(old, next) {
+		!canAdvanceCheckpointBase(old, next, 0) && !sameCompactRootBoundary(old, next) {
 		return ErrS3CatalogCoverage
 	}
 	if err := p.ReadIntakeCheckpointBase(ctx, prefix, owner, old, io.Discard); err != nil {

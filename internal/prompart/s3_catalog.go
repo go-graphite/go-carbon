@@ -48,9 +48,10 @@ type catalogFloor struct {
 
 type catalogOwner struct {
 	catalogFloor
-	Generations []catalogGeneration
-	Omitted     []compactOmission `json:",omitempty"`
-	SealedEnds  map[string]int64  `json:",omitempty"`
+	Generations  []catalogGeneration
+	Omitted      []compactOmission    `json:",omitempty"`
+	SealedEnds   map[string]int64     `json:",omitempty"`
+	Replacements []catalogReplacement `json:",omitempty"`
 }
 
 type queryCatalog struct {
@@ -92,10 +93,15 @@ func (c queryCatalog) validate() error {
 	for _, owner := range c.Owners {
 		if owner.Owner <= previousOwner || !validPublicationKey(owner.Owner, sealSequence(1), true) ||
 			owner.LooseAfter == 0 || owner.LooseAfter == math.MaxUint64 || owner.RetainedBeforeMS < 0 ||
-			!c.CompactOnly && (len(owner.Omitted) != 0 || len(owner.SealedEnds) != 0) {
+			!c.CompactOnly && (len(owner.Omitted) != 0 || len(owner.SealedEnds) != 0 || len(owner.Replacements) != 0) {
 			return fmt.Errorf("%w: invalid catalog owner or boundary", ErrS3Corrupt)
 		}
 		previousOwner = owner.Owner
+		for _, replacement := range owner.Replacements {
+			if replacement.Merged.Last > owner.LooseAfter || !replacement.valid() {
+				return fmt.Errorf("%w: invalid catalog replacement", ErrS3Corrupt)
+			}
+		}
 		var last uint64
 		for _, g := range owner.Generations {
 			_, ok := catalogDigest(g.Manifest)
@@ -159,6 +165,16 @@ func (c queryCatalog) follows(previous queryCatalog) bool {
 		if next.LooseAfter < old.LooseAfter || next.RetainedBeforeMS < old.RetainedBeforeMS ||
 			c.CompactOnly && !next.preservesOmissions(old) {
 			return false
+		}
+		known := len(old.Replacements)
+		if len(next.Replacements) < known || !slices.EqualFunc(next.Replacements[:known], old.Replacements, sameCatalogReplacement) {
+			return false
+		}
+		for _, replacement := range next.Replacements[known:] {
+			var ok bool
+			if old, ok = old.applyReplacement(replacement); !ok {
+				return false
+			}
 		}
 		j := 0
 		for _, before := range old.Generations {
@@ -294,6 +310,10 @@ func catalogTenants(blocks []sealedBlock) []catalogTenant {
 		t.MinMS, t.MaxMS = min(t.MinMS, d.MinMS), max(t.MaxMS, d.MaxMS)
 		bounds[d.Tenant] = t
 	}
+	return sortedCatalogTenants(bounds)
+}
+
+func sortedCatalogTenants(bounds map[string]catalogTenant) []catalogTenant {
 	tenants := make([]catalogTenant, 0, len(bounds))
 	for _, tenant := range bounds {
 		tenants = append(tenants, tenant)

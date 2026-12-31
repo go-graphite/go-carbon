@@ -34,12 +34,22 @@ func (p *S3BlockPublisher) CompactCheckpointAnchor(ctx context.Context, prefix s
 	return c.anchor(prefix, owner), nil
 }
 
+// CompactArchiveIdentity pins the journal span and canonical query manifest.
+type CompactArchiveIdentity struct {
+	First, Last uint64
+	Manifest    v2part.Digest
+}
+
+func (g catalogGeneration) archiveIdentity() CompactArchiveIdentity {
+	return CompactArchiveIdentity{g.First, g.Last, mustCatalogPin(g.Manifest)}
+}
+
 // RestoreCompactCheckpointArchives verifies the pinned catalog and its
-// append-only successor. It restores only this owner's archives. A successor
-// ahead of the pinned boundary supplies query data but does not retire loose
-// dependencies before the owner CAS.
+// successor. The path mapper receives each active archive's exact identity and
+// whether it is a replacement. A successor ahead of the pinned boundary
+// supplies query data without retiring loose dependencies before the owner CAS.
 func (p *S3BlockPublisher) RestoreCompactCheckpointArchives(ctx context.Context, prefix string, owner v2part.PartID,
-	checkpoint uint64, anchor IntakeCatalogAnchor, retainedBeforeMS int64, dir func(uint64) string,
+	checkpoint uint64, anchor IntakeCatalogAnchor, retainedBeforeMS int64, dir func(id CompactArchiveIdentity, replacement bool) string,
 ) (uint64, map[string]int64, map[uint64]struct{}, error) {
 	if !validBlockUploadsPrefix(prefix) {
 		return 0, nil, nil, fmt.Errorf("%w: owner checkpoint requires its compact catalog", ErrS3CatalogCoverage)
@@ -81,11 +91,27 @@ func (p *S3BlockPublisher) RestoreCompactCheckpointArchives(ctx context.Context,
 		}
 		kept = make(map[uint64]struct{}, len(o.Generations))
 	}
+	merged := make(map[string]bool, len(o.Replacements))
+	for _, replacement := range o.Replacements {
+		merged[replacement.Merged.Manifest] = true
+		if kept != nil {
+			for _, child := range replacement.Children {
+				kept[child.Last] = struct{}{}
+			}
+		}
+	}
 	for _, g := range o.Generations {
 		if err := ctx.Err(); err != nil {
 			return 0, nil, nil, err
 		}
-		if err := p.restoreCompactCheckpointArchive(ctx, prefix, name, owner, g, dir(g.Last), kept != nil); err != nil {
+		keyed := merged[g.Manifest]
+		path := dir(g.archiveIdentity(), keyed)
+		if keyed {
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				return 0, nil, nil, err
+			}
+		}
+		if err := p.restoreCompactCheckpointArchive(ctx, prefix, name, owner, g, path, kept != nil); err != nil {
 			return 0, nil, nil, err
 		}
 		if kept != nil {
@@ -98,8 +124,8 @@ func (p *S3BlockPublisher) RestoreCompactCheckpointArchives(ctx context.Context,
 			}
 		}
 	}
-	// Managed omission can change the visible extent during an open.
-	if kept != nil {
+	// Omission and replacement can change the visible inventory at the same frontier.
+	if kept != nil || len(merged) != 0 {
 		if err := s.catalogStillCurrent(ctx, prefix, c); err != nil {
 			return 0, nil, nil, err
 		}

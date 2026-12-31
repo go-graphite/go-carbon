@@ -319,10 +319,10 @@ func (l *IntakeJournalLease) CommitCheckpoint(ctx context.Context, first, last u
 // seal. The expected checkpoint fences preparers while the current journal
 // tail (which can advance during preparation) supplies the new owner record.
 func (l *IntakeJournalLease) CommitCheckpointBase(ctx context.Context, expected IntakeCheckpointFrontier, base IntakeCheckpointBase) error {
-	return l.commitCheckpointBase(ctx, expected, base, nil)
+	return l.commitCheckpointBase(ctx, expected, base, false, nil)
 }
 
-func (l *IntakeJournalLease) commitCheckpointBase(ctx context.Context, expected IntakeCheckpointFrontier, base IntakeCheckpointBase,
+func (l *IntakeJournalLease) commitCheckpointBase(ctx context.Context, expected IntakeCheckpointFrontier, base IntakeCheckpointBase, replacement bool,
 	verify func(context.Context) error,
 ) error {
 	c := l.checkpoint
@@ -333,7 +333,8 @@ func (l *IntakeJournalLease) commitCheckpointBase(ctx context.Context, expected 
 	if c.Owner != expected.Owner || c.RetainedBeforeMS != expected.RetainedBeforeMS || c.Checkpoint != expected.Checkpoint || c.Digest != expected.Digest ||
 		c.Increment != expected.Increment || c.Base != expected.Base || !base.Valid() ||
 		(!atCheckpoint && (!sameCompactBase || base.Link != c.Base.Link)) || c.Checkpoint > c.Journal ||
-		(base.Catalog != (IntakeCatalogAnchor{})) != (verify != nil) || !canAdvanceCheckpointBase(c.Base, base, c.RetainedBeforeMS) {
+		(base.Catalog != (IntakeCatalogAnchor{})) != (verify != nil) ||
+		!canAdvanceCheckpointBase(c.Base, base, c.RetainedBeforeMS) && !(replacement && sameCompactRootBoundary(c.Base, base)) {
 		return ErrIntakeJournalConflict
 	}
 	if verify != nil {
@@ -367,14 +368,14 @@ func canAdvanceCheckpointBase(old, next IntakeCheckpointBase, retainedBeforeMS i
 		return !old.Compact || next.Catalog.Scope == old.Catalog.Scope &&
 			(next.Catalog.Through > old.Catalog.Through ||
 				next.Catalog == old.Catalog && next.Through > old.Through ||
-				sameCompactExpiryBoundary(old, next) && retainedBeforeMS > 0)
+				sameCompactRootBoundary(old, next) && retainedBeforeMS > 0)
 	}
 	return !old.Compact && next.Through > old.Through && next.FirstLoose == old.FirstLoose &&
 		(old.Catalog == (IntakeCatalogAnchor{}) ||
 			next.Catalog.Scope == old.Catalog.Scope && next.Catalog.Through >= old.Catalog.Through)
 }
 
-func sameCompactExpiryBoundary(old, next IntakeCheckpointBase) bool {
+func sameCompactRootBoundary(old, next IntakeCheckpointBase) bool {
 	return old.Compact && next.Compact && old.Through == next.Through && old.Link == next.Link &&
 		old.Digest != next.Digest && old.FirstLoose == next.FirstLoose &&
 		old.Catalog.Scope == next.Catalog.Scope && old.Catalog.Through == next.Catalog.Through &&
