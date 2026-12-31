@@ -41,7 +41,7 @@ func parsePromCheckpointLink(raw []byte, owner v2part.PartID, last uint64) (prom
 	link.last = binary.LittleEndian.Uint64(in.bytes(8))
 	copy(link.prior[:], in.bytes(sha256.Size))
 	copy(link.manifest[:], in.bytes(sha256.Size))
-	if magic != promCheckpointRetirableMagic || !bytes.Equal(id, owner[:]) ||
+	if (magic != promCheckpointRetirableMagic && magic != promCheckpointPinnedMagic) || !bytes.Equal(id, owner[:]) ||
 		link.first == 0 || last < link.first || last == ^uint64(0) || link.last != last ||
 		(link.first == 1) != (link.prior == (v2part.Digest{})) || link.manifest == (v2part.Digest{}) {
 		return link, errPromCheckpoint
@@ -83,6 +83,7 @@ func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target u
 			return fmt.Errorf("%w: S3 checkpoint link through %d does not extend the published chain", errPromCheckpoint, last)
 		}
 		var increment prompart.IntakeCheckpointIncrement
+		storedBytes := len(raw)
 		if p.checkpointIncrementalWrites && link.first != 1 {
 			anchor, body, err := codec.Encode(p.checkpointScope, p.journalLease.CheckpointEpoch(), last, frontier.Increment, raw)
 			if err != nil {
@@ -93,7 +94,7 @@ func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target u
 				if err := outbox.publisher.PutIntakeCheckpointIncrement(ctx, p.checkpointPrefix, p.id, anchor, link.manifest, body); err != nil {
 					return err
 				}
-				increment = anchor
+				increment, storedBytes = anchor, len(body)
 			}
 		}
 		if increment.Through == 0 {
@@ -105,7 +106,7 @@ func (p *PrometheusStore) publishIntakeCheckpoints(ctx context.Context, target u
 			return err
 		}
 		outbox.checkpoint.Store(last)
-		p.noteCompactCheckpoint(ctx, frontier, link, increment, raw)
+		p.noteCompactCheckpoint(ctx, frontier, link, increment, raw, storedBytes)
 		frontier.Checkpoint, frontier.Digest = last, link.digest
 		if increment.Through != 0 {
 			frontier.Increment = increment
@@ -144,7 +145,7 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 			}
 		}
 		if frontier.Base.Compact && p.archive.compact != nil && p.archive.compact.managed {
-			if err := p.verifyCompactRecovery(ctx, frontier, full, &p.archive.compact.recovery); err != nil {
+			if err := p.verifyCompactRecovery(ctx, frontier, full); err != nil {
 				return err
 			}
 		}
@@ -206,7 +207,7 @@ type promCheckpointStep struct {
 	Proof         prompart.IntakeRetiredLink
 }
 
-func checkpointStep(link promCheckpointLink, prior, current prompart.IntakeCheckpointIncrement, raw []byte, proof bool) promCheckpointStep {
+func checkpointStep(link promCheckpointLink, prior, current prompart.IntakeCheckpointIncrement, raw []byte, storedBytes int, proof bool) promCheckpointStep {
 	step := promCheckpointStep{
 		Before:   promCheckpointCursor{link.first - 1, link.prior, prior},
 		After:    promCheckpointCursor{link.last, link.digest, prior},
@@ -218,7 +219,7 @@ func checkpointStep(link promCheckpointLink, prior, current prompart.IntakeCheck
 		step.Proof.Digest, step.Proof.Compressed = current.Digest, true
 	}
 	if proof {
-		step.Proof.First, step.Proof.Increment = link.first, current
+		step.Proof.First, step.Proof.Increment, step.Proof.BodyBytes = link.first, current, int64(storedBytes)
 		if current.Through != 0 {
 			step.Proof.BodyDigest = current.Digest
 		} else {
@@ -241,11 +242,13 @@ func (p *PrometheusStore) readCheckpointStep(ctx context.Context, at promCheckpo
 	pub := p.blockPublication.publisher
 	var current prompart.IntakeCheckpointIncrement
 	var raw []byte
+	var storedBytes int
 	var err error
 	if last == prior.Through {
 		current = prior
 		var body []byte
 		body, err = pub.ReadIntakeCheckpointIncrement(ctx, p.checkpointPrefix, p.id, current, promCheckpointLimit)
+		storedBytes = len(body)
 		if err == nil {
 			prior, raw, err = codec.Decode(p.checkpointScope, current, body, promCheckpointLimit)
 		}
@@ -256,6 +259,7 @@ func (p *PrometheusStore) readCheckpointStep(ctx context.Context, at promCheckpo
 		if raw == nil {
 			raw, err = pub.ReadIntakeCheckpoint(ctx, p.checkpointPrefix, p.id, last, at.Digest, promCheckpointLimit)
 		}
+		storedBytes = len(raw)
 	}
 	if err != nil {
 		return promCheckpointStep{}, nil, fmt.Errorf("read checkpoint through %d: %w", last, err)
@@ -264,7 +268,7 @@ func (p *PrometheusStore) readCheckpointStep(ctx context.Context, at promCheckpo
 	if err != nil || link.digest != at.Digest || link.first-1 < floor || prior.Through >= link.first {
 		return promCheckpointStep{}, nil, fmt.Errorf("%w: S3 link through %d", errPromCheckpoint, last)
 	}
-	return checkpointStep(link, prior, current, raw, proof), raw, nil
+	return checkpointStep(link, prior, current, raw, storedBytes, proof), raw, nil
 }
 
 func (p *PrometheusStore) readLocalCheckpointStep(at promCheckpointCursor) []byte {

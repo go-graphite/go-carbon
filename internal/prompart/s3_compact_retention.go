@@ -13,6 +13,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -137,6 +138,18 @@ func (s compactProofRegistry) closedProofKey(key string) bool {
 }
 
 func (s *s3ReadSource) verifyManagedCompactRoot(ctx context.Context, prefix string, state managedCatalogState, root queryCatalog, hybrid bool) error {
+	_, err := s.managedCompactFloor(ctx, prefix, state, root, hybrid)
+	return err
+}
+
+func (s *s3ReadSource) managedCompactFloor(ctx context.Context, prefix string, state managedCatalogState, root queryCatalog, hybrid bool) (queryCatalog, error) {
+	if err := s.verifyManagedCompactMarker(ctx, prefix, state, root, hybrid); err != nil {
+		return queryCatalog{}, err
+	}
+	return s.catalogRetentionFloor(ctx, prefix, state, root)
+}
+
+func (s *s3ReadSource) verifyManagedCompactMarker(ctx context.Context, prefix string, state managedCatalogState, root queryCatalog, hybrid bool) error {
 	proof := state.Compact
 	if proof == nil || !proof.Ready || !root.CompactOnly || len(root.Owners) != 1 ||
 		root.Owners[0].Owner != hex.EncodeToString(proof.Owner[:]) || root.Seals != state.Seals ||
@@ -146,7 +159,7 @@ func (s *s3ReadSource) verifyManagedCompactRoot(ctx context.Context, prefix stri
 	if err := s.readCatalogRetiredMarker(ctx, prefix, root.Seals); err != nil {
 		return errors.Join(ErrS3CatalogCoverage, err)
 	}
-	return s.verifyCatalogFloor(ctx, prefix, state, root)
+	return nil
 }
 
 // CheckCompactEnrollment is also called when sweeping is paused. The
@@ -208,6 +221,8 @@ type compactProofReclaimer struct {
 	binding                  v2part.Digest
 	destination              *s3ReadSource
 	copyPrefix               string
+	primaryClosure           compactClosureCache
+	mirrorClosure            compactClosureCache
 	orphanCohort, orphanPlan string // Bounded metadata scans, protected by sweepMu.
 	primingCohort            string
 	primingChild             int
@@ -239,20 +254,20 @@ func ValidateCompactReclaimMirror(primary, mirror S3ReadConfig) error {
 // OpenCompactIntakeReclaim attaches to a previously enrolled primary and
 // mirror. Opening a production owner cannot enroll a new scope.
 func (l *IntakeJournalLease) OpenCompactIntakeReclaim(ctx context.Context, p *S3BlockPublisher, prefix, checkpoint string,
-	scope v2part.Digest, budget IntakeStockBudget, destination S3ReadConfig,
+	scope v2part.Digest, budget IntakeStockBudget, destination S3ReadConfig, receiptDir string,
 ) (*IntakeReclaimer, error) {
-	return l.openCompactIntakeReclaim(ctx, p, prefix, checkpoint, scope, budget, &destination, true)
+	return l.openCompactIntakeReclaim(ctx, p, prefix, checkpoint, scope, budget, &destination, receiptDir, true)
 }
 
 // EnableCompactIntakeReclaim also permits initial enrollment for fixtures.
 func (l *IntakeJournalLease) EnableCompactIntakeReclaim(ctx context.Context, p *S3BlockPublisher, prefix, checkpoint string,
 	scope v2part.Digest, budget IntakeStockBudget, destination *S3ReadConfig,
 ) (*IntakeReclaimer, error) {
-	return l.openCompactIntakeReclaim(ctx, p, prefix, checkpoint, scope, budget, destination, false)
+	return l.openCompactIntakeReclaim(ctx, p, prefix, checkpoint, scope, budget, destination, "", false)
 }
 
 func (l *IntakeJournalLease) openCompactIntakeReclaim(ctx context.Context, p *S3BlockPublisher, prefix, checkpoint string,
-	scope v2part.Digest, budget IntakeStockBudget, destination *S3ReadConfig, enrolledOnly bool,
+	scope v2part.Digest, budget IntakeStockBudget, destination *S3ReadConfig, receiptDir string, enrolledOnly bool,
 ) (*IntakeReclaimer, error) {
 	if l.checkpoint == nil || p == nil || !validBlockUploadsPrefix(prefix) || l.journal.bucket != p.source.bucket {
 		return nil, errors.New("invalid compact proof reclamation scope")
@@ -289,6 +304,10 @@ func (l *IntakeJournalLease) openCompactIntakeReclaim(ctx context.Context, p *S3
 		return nil, err
 	}
 	mode.binding = sha256.Sum256(raw)
+	if receiptDir != "" {
+		mode.primaryClosure.load(filepath.Join(receiptDir, "compact-primary-closure"), mode.binding, false)
+		mode.mirrorClosure.load(filepath.Join(receiptDir, "compact-mirror-closure"), mode.binding, true)
+	}
 	state := compactProofRegistry{Version: 1, Binding: mode.binding, Owner: owner, Journal: journal, Checkpoint: checkpoint,
 		Grace: intakeRetentionMinimumGrace + timeout}
 	guard := mode.guard(l)
@@ -435,7 +454,18 @@ func (m *compactProofReclaimer) enroll(ctx context.Context, s *s3ReadSource, pre
 	if len(c.root.Owners) != 1 || c.anchor(prefix, wanted.Owner).Through == 0 {
 		return ErrS3CatalogCoverage
 	}
-	if err := s.verifyCatalogClosure(ctx, prefix, c, wanted.Owner, nil); err != nil {
+	var floor queryCatalog
+	if actual != nil {
+		if actual.Binding != wanted.Binding || actual.Owner != wanted.Owner || actual.ReadOnly != wanted.ReadOnly ||
+			actual.Journal != wanted.Journal || actual.Checkpoint != wanted.Checkpoint {
+			return ErrS3CatalogCoverage
+		}
+		floor, err = s.catalogRetentionFloor(ctx, prefix, receipt.state, c.root)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := m.verifyClosure(ctx, c, wanted.Owner, wanted.ReadOnly, nil, floatVerifyBodies, floor); err != nil {
 		return err
 	}
 	if !wanted.ReadOnly && wanted.Base.Compact {
@@ -444,10 +474,6 @@ func (m *compactProofReclaimer) enroll(ctx context.Context, s *s3ReadSource, pre
 		}
 	}
 	if actual != nil {
-		if actual.Binding != wanted.Binding || actual.Owner != wanted.Owner || actual.ReadOnly != wanted.ReadOnly ||
-			actual.Journal != wanted.Journal || actual.Checkpoint != wanted.Checkpoint {
-			return ErrS3CatalogCoverage
-		}
 		if actual.Ready {
 			if actual.ReadOnly && !enrolledOnly {
 				marker, err := s.compactCoverageMarker(ctx, seals)
@@ -460,7 +486,7 @@ func (m *compactProofReclaimer) enroll(ctx context.Context, s *s3ReadSource, pre
 					})
 				}
 			}
-			return s.verifyManagedCompactRoot(ctx, prefix, receipt.state, c.root, !wanted.ReadOnly)
+			return s.verifyManagedCompactMarker(ctx, prefix, receipt.state, c.root, !wanted.ReadOnly)
 		}
 		if actual.Base != wanted.Base {
 			return ErrS3CatalogCoverage
@@ -596,29 +622,31 @@ func (m *compactProofReclaimer) guard(l *IntakeJournalLease) IntakeRetentionGuar
 }
 
 func (m *compactProofReclaimer) verifyDestination(ctx context.Context, seals string, owner v2part.PartID, verification floatPublicationVerification) (committedCatalog, catalogStateReceipt, error) {
-	c, receipt, err := m.readDestinationCatalog(ctx, seals, owner)
+	c, receipt, floor, err := m.readDestinationCatalog(ctx, seals, owner)
 	if err != nil {
 		return c, receipt, err
 	}
-	return c, receipt, m.destination.verifyCatalogClosureAfter(ctx, m.copyPrefix, c, owner, nil, 0, verification)
+	_, err = m.verifyClosure(ctx, c, owner, true, nil, verification, floor)
+	return c, receipt, err
 }
 
-func (m *compactProofReclaimer) readDestinationCatalog(ctx context.Context, seals string, owner v2part.PartID) (committedCatalog, catalogStateReceipt, error) {
+func (m *compactProofReclaimer) readDestinationCatalog(ctx context.Context, seals string, owner v2part.PartID) (committedCatalog, catalogStateReceipt, queryCatalog, error) {
 	s := m.destination
 	if err := verifyCompactBucket(ctx, s); err != nil {
-		return committedCatalog{}, catalogStateReceipt{}, err
+		return committedCatalog{}, catalogStateReceipt{}, queryCatalog{}, err
 	}
 	c, err := s.committedCatalogMode(ctx, m.copyPrefix, seals, true)
 	if err != nil {
-		return c, catalogStateReceipt{}, err
+		return c, catalogStateReceipt{}, queryCatalog{}, err
 	}
 	receipt, err := s.readCatalogState(ctx, m.copyPrefix)
 	if err != nil {
-		return c, receipt, err
+		return c, receipt, queryCatalog{}, err
 	}
 	state := receipt.state.Compact
 	if state == nil || !state.ReadOnly || state.Owner != owner || state.Binding != m.binding {
-		return c, receipt, ErrS3CatalogCoverage
+		return c, receipt, queryCatalog{}, ErrS3CatalogCoverage
 	}
-	return c, receipt, s.verifyManagedCompactRoot(ctx, m.copyPrefix, receipt.state, c.root, false)
+	floor, err := s.managedCompactFloor(ctx, m.copyPrefix, receipt.state, c.root, false)
+	return c, receipt, floor, err
 }

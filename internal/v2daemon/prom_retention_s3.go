@@ -28,7 +28,7 @@ func (p *PrometheusStore) openManagedCompactRetention(ctx context.Context, cfg P
 	ctx, finish := p.keepJournalLease(ctx)
 	defer func() { err = errors.Join(err, finish()) }()
 	p.reclaim, err = p.journalLease.OpenCompactIntakeReclaim(ctx, p.blockPublication.publisher,
-		cfg.CompactCatalogPrefix, p.checkpointPrefix, p.checkpointScope, *cfg.CompactStock, *cfg.CompactMirror)
+		cfg.CompactCatalogPrefix, p.checkpointPrefix, p.checkpointScope, *cfg.CompactStock, *cfg.CompactMirror, p.checkpoints)
 	if err != nil {
 		return fmt.Errorf("enable Prometheus managed compact retention: %w", err)
 	}
@@ -159,12 +159,12 @@ func (p *PrometheusStore) expireManagedCompact(ctx context.Context) error {
 	}
 	outbox.checkpointMu.Unlock()
 	if planErr != nil {
-		return errors.Join(planErr, p.sweepRemoteProofs(ctx), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
+		return errors.Join(planErr, p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
 	}
 	if err := p.publishCompactCheckpoint(ctx); err != nil {
-		return errors.Join(err, p.sweepRemoteProofs(ctx))
+		return errors.Join(err, p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase))
 	}
-	return errors.Join(p.sweepRemoteProofs(ctx), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
+	return errors.Join(p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
 }
 
 func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
@@ -178,7 +178,7 @@ func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
 		if p.catalogExpiry != nil && p.remoteRetentionWindow > 0 {
 			return errors.Join(copyErr, p.expireManagedCompact(ctx))
 		}
-		err := errors.Join(copyErr, p.publishCompactCheckpoint(ctx), p.sweepRemoteProofs(ctx))
+		err := errors.Join(copyErr, p.publishCompactCheckpoint(ctx), p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase))
 		if p.catalogExpiry != nil {
 			return errors.Join(err, p.catalogExpiry.SweepCompactOrphanRoots(ctx, p.verifyRemoteRecoveryBase))
 		}
@@ -236,7 +236,7 @@ func (p *PrometheusStore) verifyRemoteRecoveryBase(ctx context.Context, base pro
 		if frontier.Base != base {
 			return v2part.Digest{}, prompart.ErrIntakeJournalConflict
 		}
-		return full.manifest, p.verifyCompactRecovery(ctx, frontier, full, nil)
+		return full.manifest, p.verifyCompactRecovery(ctx, frontier, full)
 	}
 	if base.FirstLoose != 0 {
 		if err := outbox.publisher.VerifyRetiredCatalogSeals(ctx, outbox.catalog.prefix, p.id, base, full.manifest); err != nil {
@@ -250,14 +250,14 @@ func (p *PrometheusStore) verifyRemoteRecoveryBase(ctx context.Context, base pro
 }
 
 func (p *PrometheusStore) verifyCompactRecovery(ctx context.Context, frontier prompart.IntakeCheckpointFrontier,
-	full promFullCheckpoint, verification *prompart.CompactRecoveryVerification,
+	full promFullCheckpoint,
 ) error {
 	catalog := p.archive.compact
 	if catalog == nil || !catalog.managed {
 		return prompart.ErrS3CatalogCoverage
 	}
 	publisher := p.blockPublication.publisher
-	if err := publisher.VerifyCompactRecoveryBase(ctx, catalog.prefix, p.id, frontier.Base, frontier.Checkpoint, full.manifest, frontier.RetainedBeforeMS, verification); err != nil {
+	if err := publisher.VerifyCompactRecoveryBase(ctx, catalog.prefix, p.id, frontier.Base, frontier.Checkpoint, full.manifest, frontier.RetainedBeforeMS); err != nil {
 		return err
 	}
 	if err := p.walkIntakeCheckpoints(ctx, frontier, func(ref prompart.IntakeRetiredLink, _ prompart.IntakeCheckpointIncrement, raw []byte) error {

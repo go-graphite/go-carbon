@@ -2,6 +2,7 @@ package v2daemon
 
 import (
 	"bytes"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -51,6 +52,7 @@ type journalObjectTestServer struct {
 	deleteReplace       map[string]journalObject
 	ignoreDeleteETags   bool
 	ignoreCopyCondition bool
+	md5ETags            bool
 	checksumHeadPrefix  string
 	checksumHeads       []string
 	deleteCalls         int
@@ -236,6 +238,9 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		persist := func() {
 			s.mu.Lock()
 			defer s.mu.Unlock()
+			if s.md5ETags {
+				object.etag = fmt.Sprintf(`"%x"`, md5.Sum(data))
+			}
 			s.objects[key] = object
 			w.Header().Set("ETag", object.etag)
 			w.Header().Set("X-Amz-Checksum-Sha256", object.checksum)
@@ -272,6 +277,9 @@ func (s *journalObjectTestServer) copyObject(w http.ResponseWriter, r *http.Requ
 	}
 	object.storageClass = r.Header.Get("X-Amz-Storage-Class")
 	object.etag = `"copy-` + strings.Trim(object.etag, `"`) + `"`
+	if s.md5ETags {
+		object.etag = fmt.Sprintf(`"%x"`, md5.Sum(object.data))
+	}
 	object.modified = now
 	s.objects[key] = object
 	fmt.Fprintf(w, "<CopyObjectResult><ETag>%s</ETag><ChecksumSHA256>%s</ChecksumSHA256></CopyObjectResult>", object.etag, object.checksum)

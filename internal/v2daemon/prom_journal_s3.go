@@ -16,6 +16,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/prompart"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 const promJournalBinding = "journal-archive.json"
@@ -210,13 +211,14 @@ func (p *PrometheusStore) restoreJournalFrom(ctx context.Context, requireExistin
 
 var errPromJournalRetry = errors.New("Prometheus S3 journal receipt unavailable")
 
-func (p *PrometheusStore) writePromJournal(first uint64, payloads [][]byte) error {
+func (p *PrometheusStore) writePromJournal(first uint64, payloads [][]byte) (v2part.Digest, error) {
 	name := promSequence("request", first)
 	path := filepath.Join(p.journal, name)
+	var pin v2part.Digest
 	if p.journalLease == nil {
-		return p.writer.Write(path, first, payloads)
+		return pin, p.writer.Write(path, first, payloads)
 	}
-	return p.writer.WriteBefore(path, first, payloads, func(frame []byte) error {
+	err := p.writer.WriteBefore(path, first, payloads, func(frame []byte) error {
 		var start time.Time
 		if p.metrics != nil {
 			start = time.Now()
@@ -225,7 +227,7 @@ func (p *PrometheusStore) writePromJournal(first uint64, payloads [][]byte) erro
 		if p.checkpointPrefix == "" {
 			err = p.journalLease.Commit(context.Background(), name, frame)
 		} else {
-			err = p.journalLease.CommitCheckpointGroup(context.Background(), name, first, first+uint64(len(payloads))-1, frame)
+			pin, err = p.journalLease.CommitCheckpointGroup(context.Background(), name, first, first+uint64(len(payloads))-1, frame)
 		}
 		if p.metrics != nil {
 			p.metrics.ObserveJournalReceipt(start, err)
@@ -240,4 +242,5 @@ func (p *PrometheusStore) writePromJournal(first uint64, payloads [][]byte) erro
 			return errors.Join(errPromJournalRetry, err)
 		}
 	})
+	return pin, err
 }

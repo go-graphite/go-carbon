@@ -2,8 +2,10 @@ package v2daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"slices"
 	"sync"
@@ -482,7 +484,11 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 		if first != p.sequence+1 {
 			return fmt.Errorf("expected Prometheus request offset %d, found %d", p.sequence+1, first)
 		}
-		records, err := inputlog.ReadRequestSegment(file.path, first)
+		frame, err := os.ReadFile(file.path)
+		if err != nil {
+			return fmt.Errorf("recover Prometheus request %d: %w", first, err)
+		}
+		records, err := inputlog.ParseRequestSegment(frame, first)
 		if err != nil {
 			return fmt.Errorf("recover Prometheus request %d: %w", first, err)
 		}
@@ -536,7 +542,12 @@ func (p *PrometheusStore) replayJournal(ctx context.Context, journal, generation
 				series[ordinal].Late = late
 			}
 		}
-		p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: hasAux})
+		group := promCheckpointGroup{first: first, auxiliary: hasAux}
+		// Managed recovery already reconciled this exact frame with S3.
+		if p.reclaim != nil && p.archive.compact != nil && p.archive.compact.managed {
+			group.pin = sha256.Sum256(frame)
+		}
+		p.delta.groups = append(p.delta.groups, group)
 		p.sequence = last
 		if batches == nil {
 			if last == generations[rebuilding].sequence {

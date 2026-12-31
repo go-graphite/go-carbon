@@ -141,7 +141,7 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 	})
 	if existing && entry.Generations[j].Last == last && entry.Generations[j].Manifest == g.Manifest {
 		if receipt.state.Holds[compactPublishHoldPrefix+g.Manifest].Kind == catalogHoldPendingPublish {
-			return p.finishCompactPublication(ctx, prefix, identity, entry.Generations[j])
+			return p.finishCompactPublication(ctx, prefix, identity, entry.Generations[j], nil)
 		}
 		return nil
 	}
@@ -169,6 +169,11 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 			return err
 		}
 	}
+	var tags *compactWriteTags
+	if held && p.source.supportsCompactContentETags() {
+		tags = &compactWriteTags{}
+		ctx = context.WithValue(ctx, compactWriteTagsKey{}, tags)
+	}
 	group, work := errgroup.WithContext(ctx)
 	group.SetLimit(cap(p.slots))
 	var dataClass types.StorageClass
@@ -186,20 +191,28 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 		return err
 	}
 	var bounds []catalogTenant
+	var verified *verifiedCompactArchive
+	if held {
+		verified = &verifiedCompactArchive{Bodies: true}
+	}
 	if compactOnly && p.writerChecksums && !held {
 		bounds, err = p.finishCachedCatalogArchive(ctx, shard, pin, raw, g, dir, owner, localPin)
 	} else {
-		bounds, err = p.finishCatalogGeneration(ctx, shard, identity, pin, raw, g)
+		bounds, err = p.finishCatalogGeneration(ctx, shard, identity, pin, raw, g, verified)
 	}
 	if err != nil {
 		return err
 	}
-	entry.Generations[j].Tenants = bounds
+	if tags != nil {
+		tags.attach(shard, verified)
+	}
+	g.Tenants = bounds
+	entry.Generations[j] = g
 	if err := p.commitCatalog(ctx, prefix, etag, catalog, fence); err != nil {
 		return err
 	}
 	if held {
-		return p.finishCompactPublication(ctx, prefix, identity, g)
+		return p.finishCompactPublication(ctx, prefix, identity, g, verified)
 	}
 	return nil
 }
@@ -216,12 +229,19 @@ func (p *S3BlockPublisher) AmendCatalogSeal(ctx context.Context, prefix, dir str
 	return p.publishCatalogGeneration(ctx, prefix, dir, owner, first, last, replaces, true, false, lease.CatalogCommitContext)
 }
 
-func (p *S3BlockPublisher) finishCatalogGeneration(ctx context.Context, shard, owner string, pin v2part.Digest, raw []byte, g catalogGeneration) ([]catalogTenant, error) {
+func (p *S3BlockPublisher) finishCatalogGeneration(ctx context.Context, shard, owner string, pin v2part.Digest, raw []byte,
+	g catalogGeneration, verified *verifiedCompactArchive,
+) ([]catalogTenant, error) {
 	if err := p.put(ctx, s3ObjectKey(shard, "manifest", pin), bytes.NewReader(raw), int64(len(raw)), pin); err != nil {
 		return nil, err
 	}
 	// Verify the complete new query closure from its final namespace.
-	blocks, err := p.catalogReadback().openFloatPublication(ctx, shard, pin, owner, g.First, g.Last, g.stream())
+	var objects *[]compactArchiveObject
+	if verified != nil {
+		objects = &verified.Objects
+	}
+	blocks, err := p.catalogReadback().openFloatPublicationWithVerification(ctx, shard, pin, owner, g.First, g.Last,
+		g.stream(), false, floatVerifyBodies, objects)
 	if err != nil {
 		return nil, err
 	}
@@ -383,7 +403,7 @@ func (p *S3BlockPublisher) publishCatalogSeals(ctx context.Context, prefix strin
 	}
 	for _, seal := range staged {
 		g := seal.generation
-		g.Tenants, err = p.finishCatalogGeneration(ctx, seal.shard, identity, seal.pin, seal.raw, g)
+		g.Tenants, err = p.finishCatalogGeneration(ctx, seal.shard, identity, seal.pin, seal.raw, g, nil)
 		if err != nil {
 			return committed, err
 		}

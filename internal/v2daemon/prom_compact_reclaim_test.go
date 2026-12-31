@@ -20,6 +20,7 @@ import (
 
 type compactReclaimTestOptions struct {
 	wrap          func(http.Handler) http.Handler
+	configure     func(*PrometheusConfig)
 	laterOffsetMS int64
 }
 
@@ -29,9 +30,14 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options .
 	var wrap []func(http.Handler) http.Handler
 	if len(options) != 0 {
 		laterOffsetMS = options[0].laterOffsetMS
-		wrap = append(wrap, options[0].wrap)
+		if options[0].wrap != nil {
+			wrap = append(wrap, options[0].wrap)
+		}
 	}
 	objects, cfg := compactCheckpointTestConfig(t, wrap...)
+	if len(options) != 0 && options[0].configure != nil {
+		options[0].configure(&cfg)
+	}
 	predecessorSettle := 2 * time.Second
 	if sharded {
 		setShardedReclaimTestTimeouts(&cfg)
@@ -164,6 +170,75 @@ func drainCompactReclaim(t *testing.T, objects *journalObjectTestServer, p *Prom
 		}
 	}
 	t.Fatal("proof cohort did not drain")
+}
+
+func TestPrometheusCompactProofSweepBatch(t *testing.T) {
+	objects, cfg, _ := compactReclaimFixture(t, 2, false)
+	mirror, _ := compactLooseMirror(t, objects, &cfg)
+	advance := func() {
+		objects.advanceRetentionTime(reclaimTestGrace)
+		mirror.advanceRetentionTime(reclaimTestGrace)
+	}
+	p := openJournalTestStore(t, cfg)
+	const attempt = "batch-proof"
+	copyPlan, err := p.reclaim.BeginCompactCatalogCopy(t.Context(), attempt)
+	require(t, err)
+	require(t, p.publishCompactCheckpoint(t.Context()))
+	sweep := func() {
+		t.Helper()
+		require(t, p.reclaim.SweepCompactProofs(t.Context(), p.verifyRemoteRecoveryBase))
+	}
+	before := objects.snapshot()
+	replies := retirementReplies(t, p.Reader())
+	want := compactReclaimKeys(before, 0, 4, prompart.IntakeCheckpointBase{})
+	if len(want) != 8 {
+		t.Fatalf("expected journal and checkpoint proof children, got %v", want)
+	}
+	publisher := p.blockPublication.publisher
+	require(t, publisher.SetCatalogRetentionHold(t.Context(), compactTestPrefix, "batch-rollback",
+		prompart.CatalogHoldRollback, []string{reclaimTestJournal(1)}))
+	sweep()
+	advance()
+	sweep()
+	if got := objects.proofDeleteKeys(); len(got) != 0 {
+		t.Fatalf("sweep passed a hold: %v", got)
+	}
+	require(t, publisher.SetCatalogRetentionHold(t.Context(), compactTestPrefix, "batch-rollback",
+		prompart.CatalogHoldRollback, nil))
+	sweep()
+	if got := objects.proofDeleteKeys(); len(got) != 0 {
+		t.Fatalf("sweep bypassed grace after hold release: %v", got)
+	}
+	advance()
+	sweep()
+	got := objects.proofDeleteKeys()
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("one ready visit deleted %v, want %v", got, want)
+	}
+	owner := fmt.Sprintf("%x", p.id)
+	all, covered := retirementSourceKeys(before, owner, 4), retirementSourceKeys(before, owner, 2)
+	requireLoosePresent(t, objects, before, all)
+	receipt, err := p.reclaim.CommitCompactCatalogCopy(t.Context(), attempt)
+	require(t, err)
+	if receipt.Root != copyPlan.Root || receipt.Through != 2 {
+		t.Fatalf("copy receipt does not cover the planned seals: %+v", receipt)
+	}
+	sweep()
+	requireLoosePresent(t, objects, before, all)
+	advance()
+	sweep()
+	after := objects.snapshot()
+	for key := range covered {
+		if _, present := after[key]; present {
+			t.Fatalf("eligible loose key survived the scheduled visit: %q", key)
+		}
+		delete(all, key)
+	}
+	requireLoosePresent(t, objects, before, all)
+	if got := retirementReplies(t, p.Reader()); !slices.Equal(got, replies) {
+		t.Fatal("retirement changed Select responses")
+	}
 }
 
 func TestPrometheusCompactProofRecovery(t *testing.T) {

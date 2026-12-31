@@ -29,29 +29,61 @@ type compactDeleteMark struct {
 
 var errCompactProofIdentity = errors.New("compact proof object missing or replaced")
 
-func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(context.Context, IntakeCheckpointBase) (v2part.Digest, error)) error {
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+const (
+	compactSweepTime  = time.Minute
+	compactSweepSteps = 16_384
+)
+
+// SweepCompactProofs drains ready proof work until blocked or out of budget.
+// Each step rechecks authority and releases the sweep lock, so publication
+// can make progress between durable transitions. The delete page size (and
+// therefore the size of a single owner-fenced operation) is unchanged.
+func (r *IntakeReclaimer) SweepCompactProofs(ctx context.Context, verify func(context.Context, IntakeCheckpointBase) (v2part.Digest, error)) error {
+	if r.compact == nil {
+		return ErrS3CatalogCoverage
+	}
+	work, cancel := context.WithTimeout(ctx, compactSweepTime)
 	defer cancel()
+	for range compactSweepSteps {
+		if work.Err() != nil {
+			break
+		}
+		r.sweepMu.Lock()
+		advanced, err := r.sweepCompactProofStep(work, verify)
+		r.sweepMu.Unlock()
+		if err != nil {
+			return err
+		}
+		if !advanced {
+			break
+		}
+	}
+	return ctx.Err()
+}
+
+func compactSweepAdvance(err error) (bool, error) { return err == nil, err }
+
+func (r *IntakeReclaimer) sweepCompactProofStep(ctx context.Context, verify func(context.Context, IntakeCheckpointBase) (v2part.Digest, error)) (bool, error) {
 	if err := r.verifyBucket(ctx); err != nil {
-		return err
+		return false, err
 	}
 	if err := r.reconcileCompactPending(ctx, false); err != nil {
-		return err
+		return false, err
 	}
 	f := r.lease.CheckpointFrontier()
 	receipt, err := r.compact.publisher.source.readCatalogState(ctx, r.compact.prefix)
 	if err != nil {
-		return err
+		return false, err
 	}
 	state := receipt.state.Compact
 	if state == nil || !state.Ready || state.ReadOnly || state.Binding != r.binding || state.Base != f.Base {
-		return ErrS3CatalogCoverage
+		return false, ErrS3CatalogCoverage
 	}
 	if len(state.Committed) == 0 {
 		if state.Pending != "" {
-			return nil
+			return false, nil
 		}
-		return r.sweepCompactMetadata(ctx, f.Base)
+		return false, r.sweepCompactMetadata(ctx, f.Base)
 	}
 	// A stalled destination must not keep later recovery proofs alive.
 	// Retire loose cohorts in order after the ready proof work is drained.
@@ -64,38 +96,38 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 	}
 	cohort, etag, err := r.readCompactCohort(ctx, progress.Cohort)
 	if errors.Is(err, fs.ErrNotExist) && progress.Done {
-		return r.dropFinishedCohort(ctx, f.Base, progress)
+		return compactSweepAdvance(r.dropFinishedCohort(ctx, f.Base, progress))
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if progress.Done {
 		if err := r.withRoots(ctx, func(call context.Context, roots IntakeRetentionRoots) error {
 			return r.removeCompactCohort(call, f.Base, progress.Cohort, etag, roots.Held)
 		}); err != nil {
-			return err
+			return false, err
 		}
-		return r.dropFinishedCohort(ctx, f.Base, progress)
+		return compactSweepAdvance(r.dropFinishedCohort(ctx, f.Base, progress))
 	}
 	if progress.Predecessor != cohort.Before.Base ||
 		f.Base.Through < cohort.After.Through || f.Base.Catalog.Scope != cohort.After.Catalog.Scope ||
 		f.Base.Catalog.Through < cohort.After.Catalog.Through || f.Base == cohort.Before.Base ||
 		progress.Next > len(cohort.Children) {
-		return ErrS3CatalogCoverage
+		return false, ErrS3CatalogCoverage
 	}
 	if progress.Obsolete != "" {
-		return r.cleanCompactPlan(ctx, f.Base, progress, progress.Obsolete, true)
+		return compactSweepAdvance(r.cleanCompactPlan(ctx, f.Base, progress, progress.Obsolete, true))
 	}
 	if progress.Cleaned < progress.Next {
 		id := progress.Plan
 		if id == "" {
 			id = cohort.Children[progress.Cleaned].Plan
 		}
-		return r.cleanCompactPlan(ctx, f.Base, progress, id, false)
+		return compactSweepAdvance(r.cleanCompactPlan(ctx, f.Base, progress, id, false))
 	}
 	done := progress.Next == len(cohort.Children)
 	if done || !progress.ProofDone && cohort.Children[progress.Next].Phase == compactLooseSeals {
-		return r.updateCompactRegistry(ctx, f.Base, func(proof *compactProofRegistry) error {
+		return compactSweepAdvance(r.updateCompactRegistry(ctx, f.Base, func(proof *compactProofRegistry) error {
 			entry := findCompactProgress(proof, progress)
 			if entry == nil || proof.ClosedThrough < cohort.After.Through {
 				return ErrS3CatalogCoverage
@@ -103,21 +135,28 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 			proof.Complete = max(proof.Complete, cohort.After.Through)
 			entry.ProofDone, entry.Done = true, done
 			return nil
-		})
+		}))
 	}
 	// The receipt authorizes only this specific descendant. Validate
 	// recovery, including the live journal/loose tail, without the fence.
 	source := r.compact.publisher.catalogReadback()
 	current, err := source.committedCatalogMode(ctx, r.compact.prefix, r.compact.publisher.prefix, true)
 	if err != nil {
-		return err
+		return false, err
 	}
+	// Read the archive bytes that replaced this cohort's loose coverage.
+	// Older generations still undergo live identity checks at both endpoints.
+	var previouslyCovered uint64
+	if cohort.Before.Base.Compact {
+		previouslyCovered = cohort.Before.Base.Catalog.Through
+	}
+	ctx = auditCompactClosure(ctx, previouslyCovered, cohort.After.Catalog.Through)
 	seal, err := verify(ctx, f.Base)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if seal == (v2part.Digest{}) || f.Base.Through == cohort.After.Through && cohort.Seal != seal {
-		return ErrS3CatalogCoverage
+		return false, ErrS3CatalogCoverage
 	}
 	id := progress.Plan
 	if id == "" {
@@ -125,24 +164,24 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 	}
 	plan, _, err := r.readCompactChild(ctx, cohort, progress.Next, id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	key := r.planPrefix + id
 	mark, cursor, cursorETag, err := r.readProgress(ctx, key, plan)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if mark.Compact != nil && !mark.Compact.valid(r.binding, progress.Cohort, plan.Compact.Loose != nil) {
-		return ErrS3Corrupt
+		return false, ErrS3Corrupt
 	}
 	if cursor.Abandoned {
-		return ErrS3CatalogCoverage // Preserve the receipt for the quarantined identity.
+		return false, ErrS3CatalogCoverage // Preserve the receipt for the quarantined identity.
 	}
 	for _, ref := range plan.Keys[:cursor.Next] {
 		r.stock.release(ref.Key)
 	}
 	if cursor.Next == len(plan.Keys) {
-		return r.updateCompactRegistry(ctx, f.Base, func(proof *compactProofRegistry) error {
+		return compactSweepAdvance(r.updateCompactRegistry(ctx, f.Base, func(proof *compactProofRegistry) error {
 			entry := findCompactProgress(proof, progress)
 			if entry == nil {
 				return ErrS3CatalogCoverage
@@ -157,14 +196,14 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 			}
 			entry.Next++
 			return nil
-		})
+		}))
 	}
 	now, _, err := r.observeOwner(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if now.Before(progress.Committed) || now.Before(mark.At) {
-		return ErrS3CatalogCoverage
+		return false, ErrS3CatalogCoverage
 	}
 	// Identity validation can read a whole bounded plan. Do it before
 	// acquiring the owner mutex, then check each page again before DELETE.
@@ -177,7 +216,7 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 	if mark.At.IsZero() || checkBeforeSlot {
 		identityErr = r.verifyCompactRemainder(ctx, plan, cursor)
 		if identityErr != nil && !errors.Is(identityErr, errCompactProofIdentity) {
-			return identityErr
+			return false, identityErr
 		}
 	}
 	verifiedRoots := func(roots IntakeRetentionRoots) bool {
@@ -186,7 +225,7 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 			roots.compact.catalog.etag == current.etag && roots.compact.catalog.pointer.Root == current.pointer.Root &&
 			r.compactClockAgrees(now, roots.compact.receipt.now) && roots.Catalog.Through >= f.Base.Catalog.Through
 	}
-	var waiting bool
+	var waiting, advanced bool
 	err = r.withRoots(ctx, func(call context.Context, roots IntakeRetentionRoots) error {
 		proof := roots.compact.fence.state.Compact
 		if !verifiedRoots(roots) {
@@ -206,6 +245,7 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 				waiting = true
 				return nil
 			}
+			advanced = true
 			return r.activateCompactMark(call, f, key, cursorETag, progress, plan, cursor, roots, now)
 		}
 		held := compactPlanHeld(r.checkpoint, plan, roots.Held)
@@ -215,6 +255,7 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 		changed = changed || loose && (mark.Compact.PrimaryETag != roots.compact.catalog.etag ||
 			mark.Compact.MirrorETag != roots.compact.destination.etag)
 		if changed && !held {
+			advanced = true
 			return r.replaceCompactMark(call, f.Base, roots, progress, id, plan, cursor, now)
 		}
 		grace := max(grace, proof.Grace)
@@ -235,14 +276,15 @@ func (r *IntakeReclaimer) sweepCompactProofs(ctx context.Context, verify func(co
 		if err := r.verifyBucket(call); err != nil {
 			return err
 		}
+		advanced = true
 		return r.deleteCompactPage(call, f, key, plan, cursor, cursorETag, roots.compact.fence, progress)
 	})
 	if err != nil || !waiting || progress.Next+1 == len(cohort.Children) {
-		return err
+		return advanced && err == nil, err
 	}
 	// Only the next unfinished child can dispatch DELETE. Independently
 	// mark one later child while that child waits, so grace overlaps.
-	return r.primeCompactMark(ctx, f, cohort, progress, now, verifiedRoots)
+	return false, r.primeCompactMark(ctx, f, cohort, progress, now, verifiedRoots)
 }
 
 func (r *IntakeReclaimer) primeCompactMark(ctx context.Context, frontier IntakeCheckpointFrontier, cohort compactProofCohort,

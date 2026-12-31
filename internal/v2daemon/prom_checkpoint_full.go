@@ -460,6 +460,7 @@ func (p *PrometheusStore) readFullCheckpointRuler(ctx context.Context, in *promC
 
 type promCheckpointBoundary struct {
 	first, size, bytes uint64
+	pin                v2part.Digest
 }
 
 type promRetirementDraft struct {

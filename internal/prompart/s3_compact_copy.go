@@ -89,7 +89,7 @@ func (r *IntakeReclaimer) SyncCompactCatalog(ctx context.Context) error {
 	}
 	if proof.Mirror != nil && proof.Mirror.Root == current.pointer.Root &&
 		state.state.Holds[compactCopyHoldPrefix+attempt].Kind == "" {
-		mirror, receipt, err := m.readDestinationCatalog(ctx, m.publisher.prefix, r.owner)
+		mirror, receipt, _, err := m.readDestinationCatalog(ctx, m.publisher.prefix, r.owner)
 		if err != nil {
 			return err
 		}
@@ -101,6 +101,10 @@ func (r *IntakeReclaimer) SyncCompactCatalog(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var tags *compactWriteTags
+	if m.destination.supportsCompactContentETags() {
+		tags = &compactWriteTags{}
+	}
 	group, work := errgroup.WithContext(ctx)
 	group.SetLimit(cap(m.publisher.slots))
 	for _, obj := range plan.Objects {
@@ -108,7 +112,12 @@ func (r *IntakeReclaimer) SyncCompactCatalog(ctx context.Context) error {
 			break
 		}
 		group.Go(func() error {
-			_, err := m.publisher.copyCatalogObjectTo(work, m.destination, obj.Source, obj.Destination, obj.StorageClass)
+			out, err := m.publisher.copyCatalogObjectTo(work, m.destination, obj.Source, obj.Destination, obj.StorageClass)
+			if err == nil && tags != nil && out.CopyObjectResult != nil {
+				result := out.CopyObjectResult
+				tags.record(obj.Destination, result.ETag, result.ChecksumSHA256, result.ChecksumType, out.ServerSideEncryption,
+					out.SSECustomerAlgorithm != nil || out.SSEKMSKeyId != nil)
+			}
 			if err != nil && !compactPreconditionFailed(err) {
 				return fmt.Errorf("copy compact catalog object %q: %w", obj.Destination, err)
 			}
@@ -118,7 +127,7 @@ func (r *IntakeReclaimer) SyncCompactCatalog(ctx context.Context) error {
 	if err := group.Wait(); err != nil {
 		return err
 	}
-	_, err = r.CommitCompactCatalogCopy(ctx, attempt)
+	_, err = r.commitCompactCatalogCopy(ctx, attempt, tags)
 	return err
 }
 
@@ -200,7 +209,7 @@ func (r *IntakeReclaimer) BeginCompactCatalogCopy(ctx context.Context, attempt s
 		root = current
 	}
 	keys := make(map[string]struct{})
-	if err := s.verifyCatalogClosureAfter(ctx, prefix, root, r.owner, keys, 0, floatVerifySampleReceipt); err != nil {
+	if _, err := m.verifyClosure(ctx, root, r.owner, false, keys, floatVerifySampleReceipt, queryCatalog{}); err != nil {
 		return copyPlan, err
 	}
 	ordered := slices.Sorted(maps.Keys(keys))
@@ -279,6 +288,10 @@ func (m *compactProofReclaimer) heldCopyRoot(ctx context.Context, s *s3ReadSourc
 // destination bucket, advances its pointer under the destination fence, then
 // records the primary receipt and releases the hold in one registry CAS.
 func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt string) (CompactCatalogCopyReceipt, error) {
+	return r.commitCompactCatalogCopy(ctx, attempt, nil)
+}
+
+func (r *IntakeReclaimer) commitCompactCatalogCopy(ctx context.Context, attempt string, tags *compactWriteTags) (CompactCatalogCopyReceipt, error) {
 	var result CompactCatalogCopyReceipt
 	m := r.compact
 	name := compactCopyHoldPrefix + attempt
@@ -301,7 +314,11 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 	if err := s.verifyManagedCompactRoot(ctx, m.prefix, primary.state, current.root, true); err != nil {
 		return result, err
 	}
-	previous, remote, err := m.verifyDestination(ctx, seals, r.owner, floatVerifySampleReceipt)
+	previous, remote, _, err := m.readDestinationCatalog(ctx, seals, r.owner)
+	if err != nil {
+		return result, err
+	}
+	verified, err := m.verifyClosure(ctx, previous, r.owner, true, nil, floatVerifySampleReceipt, queryCatalog{})
 	if err != nil {
 		return result, err
 	}
@@ -324,8 +341,15 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 		return result, ErrS3CatalogCoverage
 	}
 	copied := committedCatalog{root: root, pointer: catalogPointer{Root: held.pointer.Root, Floors: root.floors()}}
-	if err := d.verifyCatalogClosureAfter(ctx, m.copyPrefix, copied, r.owner, nil, 0, floatVerifySampleReceipt); err != nil {
+	input := compactClosureInputs{checked: verified, copiedFrom: m.primaryClosure.latest.Load()}
+	closure, err := d.verifyCompactClosure(ctx, m.copyPrefix, copied, r.owner, m.binding, true, input, nil, floatVerifySampleReceipt)
+	if err != nil {
 		return result, err
+	}
+	if tags != nil {
+		for i, g := range root.Owners[0].Generations {
+			tags.attach(catalogShard(m.copyPrefix, hex.EncodeToString(r.owner[:]), g), &closure.Archive[i])
+		}
 	}
 	err = d.withCatalogFence(ctx, m.copyPrefix, seals, remote, func(call context.Context, destination *catalogFence) error {
 		return s.withCatalogFence(call, m.prefix, seals, primary, func(call context.Context, source *catalogFence) error {
@@ -368,6 +392,7 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 	if err != nil {
 		return CompactCatalogCopyReceipt{}, err
 	}
+	m.mirrorClosure.store(closure)
 	return result, nil
 }
 

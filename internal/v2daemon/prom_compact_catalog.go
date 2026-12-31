@@ -79,8 +79,6 @@ type promCompactCatalog struct {
 	wake    chan struct{}
 	target  atomic.Uint64
 	through atomic.Uint64
-	// Seeded during owner recovery, then updated under checkpointMu.
-	recovery prompart.CompactRecoveryVerification
 
 	prepareMu   sync.Mutex
 	preparation *promCompactPreparation // Owned by prepareMu.
@@ -138,7 +136,13 @@ func (p *PrometheusStore) runCompactCatalog(ctx context.Context, done chan<- str
 	}
 	delay := retryDelay
 	for ctx.Err() == nil {
-		err := p.publishCompletedArchives(ctx)
+		var err error
+		// A managed checkpoint stages one child per loose seal. Let it
+		// cover the previous publication before advancing the catalog again,
+		// including after an interrupted rebase or a restart.
+		if p.reclaim == nil || p.journalLease.CheckpointFrontier().Base.Catalog.Through >= catalog.through.Load() {
+			err = p.publishCompletedArchives(ctx)
+		}
 		if err == nil {
 			err = p.publishCompactCheckpoint(ctx)
 		}
@@ -147,6 +151,10 @@ func (p *PrometheusStore) runCompactCatalog(ctx context.Context, done chan<- str
 		}
 		if err == nil {
 			delay = retryDelay
+			if catalog.through.Load() < catalog.target.Load() &&
+				(p.reclaim == nil || p.journalLease.CheckpointFrontier().Base.Catalog.Through >= catalog.through.Load()) {
+				continue
+			}
 			select {
 			case <-ctx.Done():
 			case <-catalog.wake:
@@ -213,6 +221,9 @@ func (p *PrometheusStore) publishCompletedArchives(ctx context.Context) error {
 				})
 				first = last + 1
 			}
+		}
+		if p.reclaim != nil {
+			return nil // Leave room for journal, checkpoint and base proof children.
 		}
 	}
 	if after != target {
@@ -441,14 +452,12 @@ func (p *PrometheusStore) publishCompactCheckpointBatch(ctx context.Context, tak
 		if base.Through > frontier.Base.Through {
 			proposed.Increment = prompart.IntakeCheckpointIncrement{}
 		}
-		verified := catalog.recovery
-		if err := p.verifyCompactRecovery(ctx, proposed, full, &verified); err != nil {
+		if err := p.verifyCompactRecovery(ctx, proposed, full); err != nil {
 			return err
 		}
 		if err := p.reclaim.CommitCompactCheckpoint(ctx, frontier, base); err != nil {
 			return err
 		}
-		catalog.recovery = verified
 	} else if err := outbox.publisher.CommitCatalogCheckpointBase(ctx, catalog.prefix, p.journalLease, frontier, base); err != nil {
 		return err
 	}

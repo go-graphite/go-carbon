@@ -23,6 +23,7 @@ import (
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/s3store"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 const (
@@ -277,35 +278,37 @@ func (l *IntakeJournalLease) Commit(ctx context.Context, name string, frame []by
 	if l.checkpoint != nil {
 		return errors.New("Prometheus S3 journal group requires a checkpoint frontier")
 	}
-	return l.commit(ctx, name, frame)
+	_, err := l.commit(ctx, name, frame)
+	return err
 }
 
-func (l *IntakeJournalLease) commit(ctx context.Context, name string, frame []byte) error {
+func (l *IntakeJournalLease) commit(ctx context.Context, name string, frame []byte) (v2part.Digest, error) {
 	if int64(len(frame)) > MaxIntakeJournalBytes {
-		return fmt.Errorf("%w: journal group exceeds the object size limit", ErrIntakeJournalConflict)
+		return v2part.Digest{}, fmt.Errorf("%w: journal group exceeds the object size limit", ErrIntakeJournalConflict)
 	}
 	ctx, cancel := context.WithTimeout(ctx, l.journal.timeout)
 	defer cancel()
 	if err := l.check(ctx); err != nil {
-		return err
+		return v2part.Digest{}, err
 	}
-	if _, err := l.journal.put(ctx, name, "", frame); err != nil {
+	pin := sha256.Sum256(frame)
+	if _, err := l.journal.putFrame(ctx, name, "", frame, pin, nil); err != nil {
 		out, readErr := l.journal.get(ctx, name)
 		if readErr != nil {
-			return errors.Join(err, readErr)
+			return v2part.Digest{}, errors.Join(err, readErr)
 		}
 		actual, readErr := readIntakeObject(out, MaxIntakeJournalBytes)
 		if readErr != nil {
-			return errors.Join(err, readErr)
+			return v2part.Digest{}, errors.Join(err, readErr)
 		}
 		if !bytes.Equal(actual, frame) {
-			return fmt.Errorf("%w: %s", ErrIntakeJournalConflict, name)
+			return v2part.Digest{}, fmt.Errorf("%w: %s", ErrIntakeJournalConflict, name)
 		}
 	}
 	if l.elapsed() >= intakeLeaseSafe {
-		return ErrIntakeFenced
+		return v2part.Digest{}, ErrIntakeFenced
 	}
-	return ctx.Err()
+	return pin, ctx.Err()
 }
 
 func (l *IntakeJournalLease) Read(ctx context.Context, name string) ([]byte, error) {
@@ -363,7 +366,10 @@ func (s *IntakeJournal) put(ctx context.Context, name, etag string, frame []byte
 }
 
 func (s *IntakeJournal) putObserved(ctx context.Context, name, etag string, frame []byte, observed *time.Time) (string, error) {
-	digest := sha256.Sum256(frame)
+	return s.putFrame(ctx, name, etag, frame, sha256.Sum256(frame), observed)
+}
+
+func (s *IntakeJournal) putFrame(ctx context.Context, name, etag string, frame []byte, digest v2part.Digest, observed *time.Time) (string, error) {
 	checksum := base64.StdEncoding.EncodeToString(digest[:])
 	in := &s3.PutObjectInput{
 		Bucket: &s.bucket, Key: aws.String(s.base + name), Body: bytes.NewReader(frame),

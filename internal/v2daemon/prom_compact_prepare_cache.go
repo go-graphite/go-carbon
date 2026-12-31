@@ -148,7 +148,7 @@ func (p *PrometheusStore) readCompactPreparation(ctx context.Context, base promp
 			return nil, errPromCheckpoint
 		}
 		w.applied, w.manifest, w.snapshot = saved.Applied, saved.Manifest, &full
-		w.boundary = promCheckpointBoundary{saved.Boundary[0], saved.Boundary[1], saved.Boundary[2]}
+		w.boundary = promCheckpointBoundary{first: saved.Boundary[0], size: saved.Boundary[1], bytes: saved.Boundary[2]}
 		w.groups, w.proofs = saved.Groups, saved.Proofs
 	} else if imageSize != 0 {
 		return nil, errPromCheckpoint

@@ -59,6 +59,8 @@ func (r *IntakeReclaimer) sweepManagedCompactExpiry(ctx context.Context,
 	if !rootsOnly && batch == nil && f.RetainedBeforeMS == 0 {
 		return r.discardCompactExpiryDrafts(ctx, f)
 	}
+	// Check recovery and the retained closure before entering the guarded
+	// visitor. Only the empty inventory path can skip the closure check.
 	if seal, err := verify(ctx, f.Base); err != nil || seal == (v2part.Digest{}) {
 		return errors.Join(ErrS3CatalogCoverage, err)
 	}

@@ -323,6 +323,10 @@ func (p *S3BlockPublisher) putObject(ctx context.Context, key string, body io.Re
 		StorageClass: class,
 	})
 	if err == nil {
+		if tags, ok := ctx.Value(compactWriteTagsKey{}).(*compactWriteTags); ok {
+			tags.record(key, out.ETag, out.ChecksumSHA256, out.ChecksumType, out.ServerSideEncryption,
+				out.SSECustomerAlgorithm != nil || out.SSEKMSKeyId != nil)
+		}
 		if !p.writerChecksums || aws.ToString(out.ChecksumSHA256) == checksum {
 			return nil
 		}
@@ -354,33 +358,12 @@ func (p *S3BlockPublisher) putObject(ctx context.Context, key string, body io.Re
 	return nil
 }
 
-// confirmObjectChecksum checks the store's full-object SHA-256, never its
-// ETag. Missing checksum metadata leaves verification to the body reader.
+// confirmObjectChecksum checks publication receipts, treating an unexpected
+// supplied checksum as a conflict with the object we attempted to publish.
 func (s *s3ReadSource) confirmObjectChecksum(ctx context.Context, key string, size int64, digest v2part.Digest) (bool, error) {
-	call, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	select {
-	case s.slots <- struct{}{}:
-	case <-call.Done():
-		return false, call.Err()
-	}
-	defer func() { <-s.slots }()
-	out, err := s.client.HeadObject(call, &s3.HeadObjectInput{
-		Bucket: &s.bucket, Key: &key, ChecksumMode: types.ChecksumModeEnabled,
-	})
-	if err != nil {
-		var response *smithyhttp.ResponseError
-		if errors.As(err, &response) {
-			switch response.HTTPStatusCode() {
-			case http.StatusBadRequest, http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusNotImplemented:
-				// Some stores or KMS policies allow ordinary GETs but
-				// do not support checksum mode on HEAD requests.
-				return false, nil
-			case http.StatusNotFound:
-				return false, fmt.Errorf("%w: missing object %q", ErrS3Incomplete, key)
-			}
-		}
-		return false, fmt.Errorf("HEAD %q: %w", key, err)
+	out, err := s.headObjectChecksum(ctx, key)
+	if err != nil || out == nil {
+		return false, err
 	}
 	if aws.ToInt64(out.ContentLength) != size {
 		return false, fmt.Errorf("%w: object length differs for %q", ErrS3Corrupt, key)
@@ -393,6 +376,35 @@ func (s *s3ReadSource) confirmObjectChecksum(ctx context.Context, key string, si
 		return false, fmt.Errorf("%w: object checksum differs for %q", ErrS3Corrupt, key)
 	}
 	return true, nil
+}
+
+func (s *s3ReadSource) headObjectChecksum(ctx context.Context, key string) (*s3.HeadObjectOutput, error) {
+	call, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	select {
+	case s.slots <- struct{}{}:
+	case <-call.Done():
+		return nil, call.Err()
+	}
+	defer func() { <-s.slots }()
+	out, err := s.client.HeadObject(call, &s3.HeadObjectInput{
+		Bucket: &s.bucket, Key: &key, ChecksumMode: types.ChecksumModeEnabled,
+	})
+	if err != nil {
+		var response *smithyhttp.ResponseError
+		if errors.As(err, &response) {
+			switch response.HTTPStatusCode() {
+			case http.StatusBadRequest, http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+				// Some stores or KMS policies allow ordinary GETs but
+				// do not support checksum mode on HEAD requests.
+				return nil, nil
+			case http.StatusNotFound:
+				return nil, fmt.Errorf("%w: missing object %q", ErrS3Incomplete, key)
+			}
+		}
+		return nil, fmt.Errorf("HEAD %q: %w", key, err)
+	}
+	return out, nil
 }
 
 // ErrUploadPublication keeps an accepted upload retryable when S3 is

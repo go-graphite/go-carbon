@@ -268,7 +268,8 @@ func (r *IntakeReclaimer) publishCompactExpiry(ctx context.Context, batch compac
 			return err
 		}
 	}
-	if err := s.verifyCatalogClosure(ctx, prefix, committedCatalog{root: next}, r.owner, nil); err != nil {
+	successor := committedCatalog{root: next, pointer: catalogPointer{Root: batch.After, Floors: next.floors()}}
+	if err := m.verifyExpiryClosure(ctx, successor, r.owner); err != nil {
 		return err
 	}
 	return r.withRoots(ctx, func(call context.Context, roots IntakeRetentionRoots) error {
@@ -392,7 +393,7 @@ func (r *IntakeReclaimer) refreshWritableCompactExpiry(ctx context.Context, read
 	if err := s.verifyCatalogAnchor(ctx, m.prefix, current, f.Owner, f.Base.Catalog); err != nil {
 		return err
 	}
-	if err := s.verifyCatalogClosure(ctx, m.prefix, current, f.Owner, nil); err != nil {
+	if err := m.verifyExpiryClosure(ctx, current, f.Owner); err != nil {
 		return err
 	}
 	if err := s.catalogStillCurrent(ctx, m.prefix, current); err != nil {
@@ -407,6 +408,28 @@ func (r *IntakeReclaimer) refreshWritableCompactExpiry(ctx context.Context, read
 	}
 	reader.setCatalogCoverageError(nil)
 	return nil
+}
+
+// Verify the surviving graph. Discovery still reads the bodies of the
+// generations selected for expiry, and delete pages check their exact identities.
+func (m *compactProofReclaimer) verifyExpiryClosure(ctx context.Context, c committedCatalog, owner v2part.PartID) error {
+	s := m.publisher.catalogReadback()
+	receipt, err := s.readCatalogState(ctx, m.prefix)
+	if err != nil {
+		return err
+	}
+	if proof := receipt.state.Compact; proof == nil || proof.Binding != m.binding {
+		return ErrS3CatalogCoverage
+	}
+	floor, err := s.managedCompactFloor(ctx, m.prefix, receipt.state, c.root, true)
+	if err != nil {
+		return err
+	}
+	// A successor can be verified before its pointer CAS. Keep the receipt
+	// for the committed catalog until publication succeeds.
+	input := compactClosureInputs{previous: m.primaryClosure.latest.Load(), floor: floor}
+	_, err = s.verifyCompactClosure(ctx, m.prefix, c, owner, m.binding, false, input, nil, floatVerifyBodies)
+	return err
 }
 
 // Once an omission is published, a new hold cannot revive that graph.
