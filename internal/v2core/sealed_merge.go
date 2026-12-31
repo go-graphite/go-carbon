@@ -487,28 +487,31 @@ func (c *mergeCursor) advanceRecord(first bool) (bool, error) {
 	if !first {
 		c.next++
 	}
-	if c.next < len(c.records) {
-		return true, nil
-	}
-	if c.block == len(c.blocks) {
-		return false, nil
-	}
-	b := c.blocks[c.block]
-	c.block++
-	c.next = 0
-	if c.readMemoryMetric != nil {
-		c.records = c.memoryRecords[b.start:b.end]
-		if !b.memoryPlain {
-			// A versions scan can fall back to per-slot winners. Apply
-			// the same projection as DecodeSlotsInto on that path.
-			c.memoryWinners = v2part.SlotWinners(c.memoryWinners[:0], c.records)
-			c.records = c.memoryWinners
+	// A versioned block can project to zero visible slots.
+	for c.next >= len(c.records) {
+		if c.block == len(c.blocks) {
+			return false, nil
 		}
-		return true, nil
+		b := c.blocks[c.block]
+		c.block++
+		c.next = 0
+		if c.readMemoryMetric != nil {
+			c.records = c.memoryRecords[b.start:b.end]
+			if !b.memoryPlain {
+				// A versions scan can fall back to per-slot winners. Apply
+				// the same projection as DecodeSlotsInto on that path.
+				c.memoryWinners = v2part.SlotWinners(c.memoryWinners[:0], c.records)
+				c.records = c.memoryWinners
+			}
+			continue
+		}
+		var err error
+		c.records, err = v2part.DecodeSlotsInto(c.records[:0], b.archive, b.slot, c.arena[b.start:b.end])
+		if err != nil {
+			return false, err
+		}
 	}
-	var err error
-	c.records, err = v2part.DecodeSlotsInto(c.records[:0], b.archive, b.slot, c.arena[b.start:b.end])
-	return err == nil, err
+	return true, nil
 }
 
 func (c *mergeCursor) record() sealrollup.Record { return c.records[c.next] }

@@ -298,7 +298,7 @@ func benchmarkProdShapeWrite(b *testing.B, pointsPerMinute int, paced, youngTria
 	}
 }
 
-func prodShapeCPU(b *testing.B) float64 {
+func prodShapeCPU(b testing.TB) float64 {
 	b.Helper()
 	var usage syscall.Rusage
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
