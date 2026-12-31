@@ -82,23 +82,20 @@ func (b *S3Bucket) getRange(ctx context.Context, key, etag string, offset, lengt
 	if offset < 0 || length > maxObjectRead || length > 0 && offset > math.MaxInt64-(length-1) {
 		return nil, errors.New("invalid or oversized object range")
 	}
-	in := &s3.GetObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(b.prefix + key)}
-	if etag != "" {
-		in.IfMatch = aws.String(etag)
-	}
+	var span string
 	switch {
 	case length == 0:
 		_, err := b.Size(ctx, key)
 		return nil, err
 	case length > 0:
-		in.Range = aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+		span = boundedObjectRange(offset, length)
 	case offset > 0:
-		in.Range = aws.String(fmt.Sprintf("bytes=%d-", offset))
+		span = fmt.Sprintf("bytes=%d-", offset)
 	}
-	out, err := b.client.GetObject(ctx, in)
+	out, err := b.readObject(ctx, key, etag, span)
 	if err != nil {
 		var api smithy.APIError
-		if in.Range != nil && errors.As(err, &api) && api.ErrorCode() == "InvalidRange" {
+		if span != "" && errors.As(err, &api) && api.ErrorCode() == "InvalidRange" {
 			return nil, ctx.Err()
 		}
 		return nil, objectError(err)
@@ -106,7 +103,7 @@ func (b *S3Bucket) getRange(ctx context.Context, key, etag string, offset, lengt
 	defer out.Body.Close()
 
 	limit := int64(maxObjectRead)
-	if in.Range != nil {
+	if span != "" {
 		var start, end, size int64
 		cr := aws.ToString(out.ContentRange)
 		if _, err := fmt.Sscanf(cr, "bytes %d-%d/%d", &start, &end, &size); err != nil ||
@@ -122,7 +119,7 @@ func (b *S3Bucket) getRange(ctx context.Context, key, etag string, offset, lengt
 		}
 	}
 	if out.ContentLength != nil && (*out.ContentLength > limit ||
-		in.Range != nil && *out.ContentLength != limit) {
+		span != "" && *out.ContentLength != limit) {
 		return nil, errors.New("invalid S3 content length")
 	}
 	if out.ContentLength != nil {
@@ -134,12 +131,7 @@ func (b *S3Bucket) getRange(ctx context.Context, key, etag string, offset, lengt
 		if _, err := io.ReadFull(out.Body, data); err != nil {
 			return nil, err
 		}
-		// Read through EOF for SDK checksum validation and reject excess data.
-		var extra [1]byte
-		if _, err := io.ReadFull(out.Body, extra[:]); err != io.EOF {
-			if err == nil {
-				err = errors.New("S3 body exceeds content length")
-			}
+		if err := checkObjectEOF(out.Body); err != nil {
 			return nil, err
 		}
 		return data, nil
@@ -148,10 +140,39 @@ func (b *S3Bucket) getRange(ctx context.Context, key, etag string, offset, lengt
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > limit || in.Range != nil && int64(len(data)) != limit {
+	if int64(len(data)) > limit || span != "" && int64(len(data)) != limit {
 		return nil, errors.New("S3 body does not match object range")
 	}
 	return data, nil
+}
+
+func boundedObjectRange(offset, length int64) string {
+	return fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
+}
+
+func (b *S3Bucket) readObject(ctx context.Context, key, etag, span string) (*s3.GetObjectOutput, error) {
+	in := &s3.GetObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(b.prefix + key)}
+	if etag != "" {
+		in.IfMatch = aws.String(etag)
+	}
+	if span != "" {
+		in.Range = aws.String(span)
+	}
+	return b.client.GetObject(ctx, in)
+}
+
+// Read through EOF for SDK checksum validation and reject excess data.
+func checkObjectEOF(body io.Reader) error {
+	var extra [1]byte
+	_, err := io.ReadFull(body, extra[:])
+	switch err {
+	case io.EOF:
+		return nil
+	case nil:
+		return errors.New("S3 body exceeds content length")
+	default:
+		return err
+	}
 }
 
 type objectInfo struct {

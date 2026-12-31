@@ -234,7 +234,7 @@ func (c *sectionsCache) materialize(ctx context.Context, timeout time.Duration, 
 	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	err := buildIndexSections(ctx, name, s.object, s.mappedHeader)
+	err := buildIndexSections(ctx, name, s.object, s.mappedHeader, sectionRunBytes)
 	if err == nil {
 		var loaded *indexSections
 		loaded, err = openIndexSections(ctx, name, s.object, s.mappedHeader)
