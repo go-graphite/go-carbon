@@ -159,12 +159,12 @@ func (p *PrometheusStore) expireManagedCompact(ctx context.Context) error {
 	}
 	outbox.checkpointMu.Unlock()
 	if planErr != nil {
-		return errors.Join(planErr, p.sweepRemoteProofs(ctx), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
+		return errors.Join(planErr, p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
 	}
 	if err := p.publishCompactCheckpoint(ctx); err != nil {
-		return errors.Join(err, p.sweepRemoteProofs(ctx))
+		return errors.Join(err, p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase))
 	}
-	return errors.Join(p.sweepRemoteProofs(ctx), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
+	return errors.Join(p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase), p.catalogExpiry.Sweep(ctx, p.verifyRemoteRecoveryBase))
 }
 
 func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
@@ -178,7 +178,7 @@ func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
 		if p.catalogExpiry != nil && p.remoteRetentionWindow > 0 {
 			return errors.Join(copyErr, p.expireManagedCompact(ctx))
 		}
-		err := errors.Join(copyErr, p.publishCompactCheckpoint(ctx), p.sweepRemoteProofs(ctx))
+		err := errors.Join(copyErr, p.publishCompactCheckpoint(ctx), p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase))
 		if p.catalogExpiry != nil {
 			return errors.Join(err, p.catalogExpiry.SweepCompactOrphanRoots(ctx, p.verifyRemoteRecoveryBase))
 		}

@@ -35,6 +35,20 @@ func (s FloatSeal) ArchiveEligible(cutoff int64) bool {
 	return true
 }
 
+// ArchiveInputBytes reports the encoded sample and index bytes of a seal,
+// including parts whose payloads have been evicted from the writer cache.
+func (s FloatSeal) ArchiveInputBytes() uint64 {
+	var size uint64
+	for _, block := range s.blocks {
+		for i := range block.parts {
+			for _, file := range block.parts[i].desc.Files {
+				size += file.Bytes
+			}
+		}
+	}
+	return size
+}
+
 // PublishFloatArchive merges a contiguous range of sealed generations. The
 // caller owns their lifetime through publication. Each output is confined to
 // a TSDB block range.

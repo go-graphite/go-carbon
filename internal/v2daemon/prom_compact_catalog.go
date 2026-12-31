@@ -136,7 +136,13 @@ func (p *PrometheusStore) runCompactCatalog(ctx context.Context, done chan<- str
 	}
 	delay := retryDelay
 	for ctx.Err() == nil {
-		err := p.publishCompletedArchives(ctx)
+		var err error
+		// A managed checkpoint stages one child per loose seal. Let it
+		// cover the previous publication before advancing the catalog again,
+		// including after an interrupted rebase or a restart.
+		if p.reclaim == nil || p.journalLease.CheckpointFrontier().Base.Catalog.Through >= catalog.through.Load() {
+			err = p.publishCompletedArchives(ctx)
+		}
 		if err == nil {
 			err = p.publishCompactCheckpoint(ctx)
 		}
@@ -145,6 +151,10 @@ func (p *PrometheusStore) runCompactCatalog(ctx context.Context, done chan<- str
 		}
 		if err == nil {
 			delay = retryDelay
+			if catalog.through.Load() < catalog.target.Load() &&
+				(p.reclaim == nil || p.journalLease.CheckpointFrontier().Base.Catalog.Through >= catalog.through.Load()) {
+				continue
+			}
 			select {
 			case <-ctx.Done():
 			case <-catalog.wake:
@@ -211,6 +221,9 @@ func (p *PrometheusStore) publishCompletedArchives(ctx context.Context) error {
 				})
 				first = last + 1
 			}
+		}
+		if p.reclaim != nil {
+			return nil // Leave room for journal, checkpoint and base proof children.
 		}
 	}
 	if after != target {

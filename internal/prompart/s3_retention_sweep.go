@@ -42,7 +42,10 @@ func (r *IntakeReclaimer) Sweep(ctx context.Context, verify func(context.Context
 		return r.sweepManagedCompactExpiry(ctx, verify, false)
 	}
 	if r.compact != nil {
-		return r.sweepCompactProofs(ctx, verify)
+		ctx, cancel := context.WithTimeout(ctx, compactSweepTime)
+		defer cancel()
+		_, err := r.sweepCompactProofStep(ctx, verify)
+		return err
 	}
 	f := r.lease.CheckpointFrontier()
 	if err := r.verifyBucket(ctx); err != nil {

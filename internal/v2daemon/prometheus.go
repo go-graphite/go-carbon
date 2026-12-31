@@ -718,6 +718,7 @@ func (p *PrometheusStore) run() {
 	writeSource, stop := p.writes, p.stop
 	var groups <-chan []promWrite
 	var pendingWrite chan promWrite
+	var retentionDue time.Time
 	if p.pipelineJournal {
 		collected := make(chan []promWrite)
 		go p.collectPromWriteGroups(collected)
@@ -754,15 +755,23 @@ owner:
 				zapwriter.Logger("prometheus").Warn("reload tenant write limits", zap.Error(err))
 			}
 		case now := <-retentionTicks:
-			p.startRetention(now)
+			if p.archive.pending != nil {
+				retentionDue = now
+			} else {
+				p.startRetention(now)
+			}
 		case result := <-p.retention.pending:
 			p.finishRetention(result)
+			p.continueArchive()
 		case result := <-p.archive.pending:
 			p.finishArchive(result)
-		case now := <-archiveTicks:
-			if p.retention.pending == nil {
-				p.startArchive(now)
+			if !retentionDue.IsZero() {
+				p.startRetention(retentionDue)
+				retentionDue = time.Time{}
 			}
+			p.continueArchive()
+		case now := <-archiveTicks:
+			p.startArchive(now)
 		case result := <-p.sealing:
 			p.finishSeal(result)
 		case <-t.C:

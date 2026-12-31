@@ -1,6 +1,7 @@
 package v2daemon
 
 import (
+	"bytes"
 	"math"
 	"os"
 	"os/exec"
@@ -16,9 +17,126 @@ import (
 	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/prometheus/prometheus/model/histogram"
 )
+
+func TestPrometheusArchiveCatchUp(t *testing.T) {
+	const backlog = 256
+	root := t.TempDir()
+	p := &PrometheusStore{
+		id:          v2part.PartID{1},
+		parts:       filepath.Join(root, "seals"),
+		checkpoints: filepath.Join(root, "checkpoints"),
+		reader:      prompart.NewFloatReader(prompart.ReaderOptions{}),
+		archive: promArchive{
+			dir:    filepath.Join(root, "archives"),
+			policy: &PrometheusArchivePolicy{Interval: 15 * time.Minute, MinAge: 2 * time.Hour},
+		},
+	}
+	t.Cleanup(func() { require(t, p.reader.Close()) })
+	for _, dir := range []string{p.parts, p.archive.dir, filepath.Join(root, "reference")} {
+		require(t, os.Mkdir(dir, 0700))
+	}
+	now := time.UnixMilli(archiveTestDay + int64((3*time.Hour)/time.Millisecond))
+	name := string(prom.AppendValidatedName(nil, "one", "metric", nil))
+	for last := uint64(1); last <= backlog+2; last++ {
+		ms := archiveTestDay + int64(last)
+		if last > backlog {
+			ms = now.UnixMilli() + int64(last)
+		}
+		batch := []prom.WriteSeries{{Name: name, Data: []points.Point{{Timestamp: ms, Value: float64(last)}}}}
+		head, _, err := prompart.PrepareFloatHead(map[string][]prom.WriteSeries{"one": batch})
+		require(t, err)
+		file := promRecoveryFile{path: filepath.Join(p.parts, promSequence("seal", last)), sequence: last}
+		seal, err := prompart.PublishFloatSeal(t.Context(), file.path, p.id, last, last, head, false)
+		require(t, err)
+		p.installRecoveredSeal(file, last, seal)
+	}
+	read := func() []byte {
+		rows, err := p.reader.Select(t.Context(), prom.SelectRequest{Tenant: "one", Start: archiveTestDay, End: now.UnixMilli() + backlog + 2})
+		require(t, err)
+		if len(rows) != 1 || len(rows[0].Samples) != backlog+2 {
+			t.Fatalf("unexpected Select result: %d series", len(rows))
+		}
+		var body bytes.Buffer
+		require(t, prom.WriteSelectResponse(t.Context(), &body, rows))
+		return body.Bytes()
+	}
+	want := read()
+	step := func() {
+		t.Helper()
+		if p.archive.pending == nil {
+			t.Fatal("expected another archive build")
+		}
+		result := <-p.archive.pending
+		require(t, result.err)
+		if len(result.inputs) != 8 {
+			t.Fatalf("original batch size changed: %d", len(result.inputs))
+		}
+		if !bytes.Equal(read(), want) {
+			t.Fatal("Select changed before archive install")
+		}
+		inputs := make([]prompart.FloatSeal, len(result.inputs))
+		for i, input := range result.inputs {
+			inputs[i] = input.view
+		}
+		last := result.inputs[len(inputs)-1].file.sequence
+		ref, committed, err := prompart.PublishFloatArchive(t.Context(), filepath.Join(root, "reference", promSequence("archive", last)),
+			p.id, result.inputs[0].first, last, inputs, p.indexed, nil)
+		require(t, err)
+		require(t, ref.Close())
+		if !committed || ref.ManifestDigest() != result.view.ManifestDigest() {
+			t.Fatal("catch-up changed the archive identity for the same seals")
+		}
+		p.finishArchive(result)
+		if !bytes.Equal(read(), want) {
+			t.Fatal("Select changed after archive install")
+		}
+		p.continueArchive()
+	}
+	p.startArchive(now)
+	p.archive.window.remaining = backlog/2 - promArchiveBatchInputs // Force a second tick.
+	for range backlog / (2 * promArchiveBatchInputs) {
+		step()
+	}
+	if p.archive.pending != nil || p.archive.through != backlog/2 {
+		t.Fatal("archive exceeded its input budget")
+	}
+	p.startArchive(now)
+	p.archive.window.bytes = 1
+	step()
+	if p.archive.pending != nil || p.archive.through != backlog/2+promArchiveBatchInputs {
+		t.Fatal("archive exceeded its byte budget")
+	}
+	p.startArchive(now)
+	p.archive.window.deadline = time.Now().Add(-time.Second)
+	step()
+	if p.archive.pending != nil || p.archive.through != backlog/2+2*promArchiveBatchInputs {
+		t.Fatal("archive started more work after the tick deadline")
+	}
+	p.startArchive(now)
+	for p.archive.pending != nil {
+		step()
+	}
+	if p.archive.through != backlog || len(p.archive.recent) != 2 {
+		t.Fatal("catch-up removed live seals or left eligible seals")
+	}
+	for last := uint64(1); last <= backlog+2; last++ {
+		entries, err := os.ReadDir(filepath.Join(p.parts, promSequence("seal", last)))
+		require(t, err)
+		dirs := 0
+		for _, entry := range entries {
+			if entry.IsDir() {
+				dirs++
+			}
+		}
+		if (dirs == 0) != (last <= backlog) {
+			t.Fatalf("seal %d: unexpected retained payload", last)
+		}
+	}
+}
 
 const archiveTestDay = 86400000
 const archiveTestStale = 0x7ff0000000000002
