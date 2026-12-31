@@ -773,9 +773,15 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 			setSlot(uint32(winner.Archive), winner.Slot)
 			return writer.SetRecordEncoded(key, winner)
 		}
-		versioned, e := versions.merge(members, config, metadata, expireAt, namePrefix)
-		if e != nil {
-			return v2part.Descriptor{}, e
+		var versioned []sealrollup.Record
+		if plannedID {
+			versioned = versions.youngSingletons(members, config, metadata, expireAt)
+		}
+		if versioned == nil {
+			versioned, err = versions.merge(members, config, metadata, expireAt, namePrefix)
+			if err != nil {
+				return v2part.Descriptor{}, err
+			}
 		}
 		// The plain stream resolves one Raw winner per slot. Buffered versions
 		// must certify the complete name, including output run boundaries.
@@ -1210,6 +1216,41 @@ type mergeVersions struct {
 type mergeSpan struct {
 	archive     uint32
 	first, last int64
+}
+
+// youngSingletons orders ordinary one-record young runs once. A tie, mask or
+// non-Raw record needs the full version merge.
+func (m *mergeVersions) youngSingletons(members []*mergeCursor, config sealrollup.Config, metadata *RollupMetadata, retire int64) []sealrollup.Record {
+	if m.ttl || metadata.Expired || metadata.ResetOrder != 0 || len(members) > sealedMergeFanIn {
+		return nil
+	}
+	var ordered [sealedMergeFanIn]*mergeCursor
+	for i, input := range members {
+		if len(input.memoryRecords) != 1 {
+			return nil
+		}
+		r := &input.memoryRecords[0]
+		if r.Archive != 0 || r.Kind != sealrollup.KindRaw || r.Upto != 0 ||
+			(metadata.Version < 4 && r.Order == 0) || rollupRecordExpiry(config, *r) < retire {
+			return nil
+		}
+		j := i
+		for j > 0 && ordered[j-1].memoryRecords[0].Slot > r.Slot {
+			ordered[j] = ordered[j-1]
+			j--
+		}
+		if j > 0 && ordered[j-1].memoryRecords[0].Slot == r.Slot {
+			return nil
+		}
+		ordered[j] = input
+	}
+	m.out = m.out[:0]
+	for _, input := range ordered[:len(members)] {
+		r := input.memoryRecords[0]
+		r.Sample.Sequence = input.seq
+		m.out = append(m.out, r)
+	}
+	return m.out
 }
 
 // spanBefore reports that run a ends before run b starts.
