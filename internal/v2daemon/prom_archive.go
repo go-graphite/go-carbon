@@ -252,8 +252,8 @@ func (p *PrometheusStore) cachedArchiveInputsDir() string {
 	return filepath.Join(filepath.Dir(p.archive.dir), ".compact-inputs")
 }
 
-// The cache may evict every input while this merge runs. Stage one batch
-// from the committed seal manifests, independently of the reader inventory.
+// Stage one batch independently of the reader inventory. Native files are
+// pinned by links and evicted inputs are restored from their committed pins.
 // Once the verified archive is durable, catalog retries need only its files.
 func (p *PrometheusStore) buildCachedArchive(ctx context.Context, dir string, inputs []promArchiveInput) (archive prompart.FloatSeal, committed bool, err error) {
 	stage := p.cachedArchiveInputsDir()
@@ -282,14 +282,24 @@ func (p *PrometheusStore) buildCachedArchive(ctx context.Context, dir string, in
 			return archive, false, fmt.Errorf("cannot verify a Prometheus archive with expired input seal %d", last)
 		}
 		seal := filepath.Join(stage, promSequence("seal", last))
-		if err := pub.RestorePinnedIntakeSeal(ctx, seal, p.id, input.first, last, input.view.ManifestDigest()); err != nil {
-			return archive, false, fmt.Errorf("restore Prometheus compact input %d: %w", last, err)
+		pin := input.view.ManifestDigest()
+		staged, err := prompart.StageCachedIntakeSeal(ctx, input.file.path, seal, p.id, input.first, last, pin)
+		if err != nil {
+			return archive, false, fmt.Errorf("stage Prometheus compact input %d: %w", last, err)
+		}
+		if !staged {
+			if err := pub.RestorePinnedIntakeSeal(ctx, seal, p.id, input.first, last, pin); err != nil {
+				return archive, false, fmt.Errorf("restore Prometheus compact input %d: %w", last, err)
+			}
 		}
 		// Defer query-index construction. The merge streams the verified
 		// canonical files in the staged seal.
 		view, err := prompart.OpenCompactCheckpointFloatSeal(ctx, seal, filepath.Join(stage, "indexes"), p.id, input.first, last, false)
 		if err != nil {
 			return archive, false, err
+		}
+		if view.ManifestDigest() != pin {
+			return archive, false, errors.Join(prompart.ErrS3Corrupt, view.Close())
 		}
 		views = append(views, view)
 		ends = append(ends, last)

@@ -304,7 +304,14 @@ func (p *PrometheusStore) publishCompactCheckpoint(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	full, err := p.readFullCheckpoint(ctx, base)
+	var full promFullCheckpoint
+	useWriterBase := p.writerCache != nil && !catalog.managed
+	if useWriterBase {
+		// PUT has already confirmed this exact image and each shard.
+		full, err = p.parseFullCheckpointBase(raw, base)
+	} else {
+		full, err = p.readFullCheckpoint(ctx, base)
+	}
 	if err != nil {
 		return err
 	}
@@ -319,5 +326,13 @@ func (p *PrometheusStore) publishCompactCheckpoint(ctx context.Context) error {
 		}
 		return p.reclaim.CommitCompactCheckpoint(ctx, frontier, base)
 	}
-	return outbox.publisher.CommitCatalogCheckpointBase(ctx, catalog.prefix, p.journalLease, frontier, base)
+	if err := outbox.publisher.CommitCatalogCheckpointBase(ctx, catalog.prefix, p.journalLease, frontier, base); err != nil {
+		return err
+	}
+	if useWriterBase {
+		if err := installVerifiedCheckpoint(filepath.Join(p.checkpoints, promWriterFullCheckpointName), raw); err != nil {
+			zapwriter.Logger("prometheus").Warn("cache Prometheus compact checkpoint", zap.Error(err))
+		}
+	}
+	return nil
 }

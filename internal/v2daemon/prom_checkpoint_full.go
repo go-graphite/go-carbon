@@ -433,6 +433,10 @@ func (p *PrometheusStore) readFullCheckpoint(ctx context.Context, base prompart.
 	if err != nil {
 		return promFullCheckpoint{}, err
 	}
+	return p.parseFullCheckpointBase(raw, base)
+}
+
+func (p *PrometheusStore) parseFullCheckpointBase(raw []byte, base prompart.IntakeCheckpointBase) (promFullCheckpoint, error) {
 	full, err := parsePromFullCheckpoint(raw, p.checkpointScope, p.id)
 	if err != nil {
 		return promFullCheckpoint{}, err
@@ -445,6 +449,27 @@ func (p *PrometheusStore) readFullCheckpoint(ctx context.Context, base prompart.
 		return promFullCheckpoint{}, fmt.Errorf("%w: full checkpoint differs from owner anchor", errPromCheckpoint)
 	}
 	return full, nil
+}
+
+// The offline verifier's full-base is installed with the recovery state.
+// Keep the writer's newer cache independent of that recovery snapshot.
+const promWriterFullCheckpointName = "writer-full-base"
+
+// A warm writer may use its local copy only for the exact owner-pinned
+// base. An interrupted install or a damaged cache falls back to the origin.
+func (p *PrometheusStore) readWriterFullCheckpoint(ctx context.Context, base prompart.IntakeCheckpointBase) (promFullCheckpoint, error) {
+	if p.writerCache != nil && base.Compact {
+		for _, name := range [...]string{promWriterFullCheckpointName, promFullCheckpointName} {
+			raw, _, err := readPromCheckpoint(filepath.Join(p.checkpoints, name))
+			if err != nil {
+				continue
+			}
+			if full, err := p.parseFullCheckpointBase(raw, base); err == nil {
+				return full, nil
+			}
+		}
+	}
+	return p.readFullCheckpoint(ctx, base)
 }
 
 // Prepare the state in isolation from the live head. The older base and all
@@ -466,7 +491,7 @@ func (p *PrometheusStore) prepareFullCheckpoint(ctx context.Context, frontier pr
 		defer state.recoveryCheckpointCodec.Close()
 	}
 	if frontier.Base.Through != 0 {
-		full, err := p.readFullCheckpoint(ctx, frontier.Base)
+		full, err := p.readWriterFullCheckpoint(ctx, frontier.Base)
 		if err != nil {
 			return nil, v2part.Digest{}, err
 		}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"golang.org/x/sync/errgroup"
@@ -28,6 +31,8 @@ type S3BlockUploadConfig struct {
 	Read           S3ReadConfig
 	ConcurrentPuts int
 	CatalogPrefix  string
+	// VerifyWriterChecksums is used by the unmanaged compact writer cache.
+	VerifyWriterChecksums bool
 }
 
 func (c S3BlockUploadConfig) Validate(options ReaderOptions) error {
@@ -42,11 +47,12 @@ func (c S3BlockUploadConfig) Validate(options ReaderOptions) error {
 
 // S3BlockPublisher shares one PUT limit across seals and uploaded blocks.
 type S3BlockPublisher struct {
-	source  *s3ReadSource
-	prefix  string
-	slots   chan struct{}
-	limit   time.Duration
-	reclaim *IntakeReclaimer
+	source          *s3ReadSource
+	prefix          string
+	slots           chan struct{}
+	limit           time.Duration
+	reclaim         *IntakeReclaimer
+	writerChecksums bool
 }
 
 func OpenS3BlockPublisher(cfg S3BlockUploadConfig, r *Reader, options ReaderOptions) (*S3BlockPublisher, error) {
@@ -65,7 +71,7 @@ func OpenS3BlockPublisher(cfg S3BlockUploadConfig, r *Reader, options ReaderOpti
 		workers = 4
 	}
 	return &S3BlockPublisher{source: source, prefix: cfg.Read.BlockUploadsPrefix, slots: make(chan struct{}, workers),
-		limit: s3StartupTimeout(cfg.Read)}, nil
+		limit: s3StartupTimeout(cfg.Read), writerChecksums: cfg.VerifyWriterChecksums}, nil
 }
 
 type publicationPart struct {
@@ -289,16 +295,27 @@ func (p *S3BlockPublisher) put(ctx context.Context, key string, body io.Reader, 
 			return err
 		}
 	}
-	_, err := p.source.client.PutObject(call, &s3.PutObjectInput{
+	checksum := base64.StdEncoding.EncodeToString(digest[:])
+	out, err := p.source.client.PutObject(call, &s3.PutObjectInput{
 		Bucket: aws.String(p.source.bucket), Key: aws.String(key), Body: body,
-		ContentLength: aws.Int64(size), IfNoneMatch: aws.String("*"),
-		ChecksumSHA256: aws.String(base64.StdEncoding.EncodeToString(digest[:])),
+		ContentLength: aws.Int64(size), IfNoneMatch: aws.String("*"), ChecksumSHA256: &checksum,
 	})
 	if err == nil {
-		return nil
-	}
-	if !uploadConflict(err) {
+		if !p.writerChecksums || aws.ToString(out.ChecksumSHA256) == checksum {
+			return nil
+		}
+		if aws.ToString(out.ChecksumSHA256) != "" {
+			return fmt.Errorf("%w: PUT checksum differs for %q", ErrS3Corrupt, key)
+		}
+		// An endpoint without checksum receipts still needs body verification.
+	} else if !uploadConflict(err) {
 		return fmt.Errorf("PUT %q: %w", key, err)
+	}
+	if p.writerChecksums {
+		confirmed, err := p.source.confirmObjectChecksum(call, key, size, digest)
+		if err != nil || confirmed {
+			return err
+		}
 	}
 	remote, err := p.source.get(call, key, 0, 0, size)
 	if err != nil {
@@ -310,9 +327,50 @@ func (p *S3BlockPublisher) put(ctx context.Context, key string, body io.Reader, 
 		return err
 	}
 	if n != size || !bytes.Equal(h.Sum(nil), digest[:]) {
-		return fmt.Errorf("%w: conditional PUT conflict for %q", ErrS3Corrupt, key)
+		return fmt.Errorf("%w: published object differs for %q", ErrS3Corrupt, key)
 	}
 	return nil
+}
+
+// confirmObjectChecksum checks the store's full-object SHA-256, never its
+// ETag. Missing checksum metadata leaves verification to the body reader.
+func (s *s3ReadSource) confirmObjectChecksum(ctx context.Context, key string, size int64, digest v2part.Digest) (bool, error) {
+	call, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	select {
+	case s.slots <- struct{}{}:
+	case <-call.Done():
+		return false, call.Err()
+	}
+	defer func() { <-s.slots }()
+	out, err := s.client.HeadObject(call, &s3.HeadObjectInput{
+		Bucket: &s.bucket, Key: &key, ChecksumMode: types.ChecksumModeEnabled,
+	})
+	if err != nil {
+		var response *smithyhttp.ResponseError
+		if errors.As(err, &response) {
+			switch response.HTTPStatusCode() {
+			case http.StatusBadRequest, http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+				// Some stores or KMS policies allow ordinary GETs but
+				// do not support checksum mode on HEAD requests.
+				return false, nil
+			case http.StatusNotFound:
+				return false, fmt.Errorf("%w: missing object %q", ErrS3Incomplete, key)
+			}
+		}
+		return false, fmt.Errorf("HEAD %q: %w", key, err)
+	}
+	if aws.ToInt64(out.ContentLength) != size {
+		return false, fmt.Errorf("%w: object length differs for %q", ErrS3Corrupt, key)
+	}
+	sum := aws.ToString(out.ChecksumSHA256)
+	if sum == "" || out.ChecksumType == types.ChecksumTypeComposite {
+		return false, nil
+	}
+	if sum != base64.StdEncoding.EncodeToString(digest[:]) {
+		return false, fmt.Errorf("%w: object checksum differs for %q", ErrS3Corrupt, key)
+	}
+	return true, nil
 }
 
 // ErrUploadPublication keeps an accepted upload retryable when S3 is

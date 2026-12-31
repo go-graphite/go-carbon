@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -497,5 +498,91 @@ func TestS3BlockPublicationSharedSlots(t *testing.T) {
 	}
 	if len(entered) != 0 || store.putCount() != 0 {
 		t.Fatal("an extra PUT reached the endpoint while both slots were held")
+	}
+}
+
+func TestS3WriterChecksumReceipts(t *testing.T) {
+	payload := []byte("verified payload")
+	pin := sha256.Sum256(payload)
+	checksum := base64.StdEncoding.EncodeToString(pin[:])
+	for _, tc := range []struct {
+		name      string
+		put, head string
+		conflict  bool
+		composite bool
+		shortHead bool
+		wantGets  int
+		wantErr   bool
+	}{
+		{name: "put receipt", put: checksum},
+		{name: "conflict receipt", head: checksum, conflict: true},
+		{name: "missing put and head receipts", wantGets: 1},
+		{name: "missing put receipt", head: checksum},
+		{name: "missing conflict receipt", conflict: true, wantGets: 1},
+		{name: "composite receipt", head: checksum, conflict: true, composite: true, wantGets: 1},
+		{name: "wrong object length", head: checksum, conflict: true, shortHead: true, wantErr: true},
+		{name: "wrong put receipt", put: "wrong", wantErr: true},
+		{name: "wrong conflict receipt", head: "wrong", conflict: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gets atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodPut:
+					raw, err := io.ReadAll(r.Body)
+					if err != nil || !bytes.Equal(raw, payload) || r.Header.Get("X-Amz-Checksum-Sha256") != checksum ||
+						r.Header.Get("If-None-Match") != "*" {
+						publicationHTTPError(w, 400, "BadDigest")
+						return
+					}
+					if tc.conflict {
+						publicationHTTPError(w, 412, "PreconditionFailed")
+						return
+					}
+					w.Header().Set("X-Amz-Checksum-Sha256", tc.put)
+				case http.MethodHead:
+					if r.Header.Get("X-Amz-Checksum-Mode") != "ENABLED" {
+						publicationHTTPError(w, 400, "InvalidArgument")
+						return
+					}
+					w.Header().Set("X-Amz-Checksum-Sha256", tc.head)
+					if tc.composite {
+						w.Header().Set("X-Amz-Checksum-Type", "COMPOSITE")
+					}
+					body := payload
+					if tc.shortHead {
+						body = body[:len(body)-1]
+					}
+					http.ServeContent(w, r, "object", time.Time{}, bytes.NewReader(body))
+				case http.MethodGet:
+					gets.Add(1)
+					http.ServeContent(w, r, "object", time.Time{}, bytes.NewReader(payload))
+				default:
+					t.Errorf("unexpected method %s", r.Method)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer server.Close()
+			reader := NewFloatReader(ReaderOptions{})
+			defer reader.Close()
+			cfg := S3BlockUploadConfig{
+				Read: S3ReadConfig{Bucket: "test", BlockUploadsPrefix: "upload", Client: s3store.Config{
+					Region: "us-east-1", Endpoint: server.URL, PathStyle: true, HTTPClient: server.Client(),
+					Credentials: credentials.NewStaticCredentialsProvider("upload", "fixture", ""),
+				}},
+				VerifyWriterChecksums: true,
+			}
+			p, err := OpenS3BlockPublisher(cfg, reader, ReaderOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = p.put(t.Context(), "object", bytes.NewReader(payload), int64(len(payload)), pin)
+			if tc.wantErr && !errors.Is(err, ErrS3Corrupt) || !tc.wantErr && err != nil {
+				t.Fatalf("put returned %v, want corrupt=%t", err, tc.wantErr)
+			}
+			if got := int(gets.Load()); got != tc.wantGets {
+				t.Fatalf("got %d body reads, want %d", got, tc.wantGets)
+			}
+		})
 	}
 }

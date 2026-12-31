@@ -107,10 +107,10 @@ func (s *s3ReadSource) verifyCatalogAnchor(ctx context.Context, prefix string, c
 // Verify the query closure through the committed boundary using a source
 // with no local cache or reused reader mounts.
 func (s *s3ReadSource) verifyCatalogClosure(ctx context.Context, prefix string, c committedCatalog, owner v2part.PartID, held map[string]struct{}) error {
-	return s.verifyCatalogClosureAfter(ctx, prefix, c, owner, held, 0)
+	return s.verifyCatalogClosureAfter(ctx, prefix, c, owner, held, 0, false)
 }
 
-func (s *s3ReadSource) verifyCatalogClosureAfter(ctx context.Context, prefix string, c committedCatalog, owner v2part.PartID, held map[string]struct{}, after uint64) error {
+func (s *s3ReadSource) verifyCatalogClosureAfter(ctx context.Context, prefix string, c committedCatalog, owner v2part.PartID, held map[string]struct{}, after uint64, checksumReceipts bool) error {
 	name := hex.EncodeToString(owner[:])
 	i, found := c.root.owner(name)
 	if !found {
@@ -123,7 +123,7 @@ func (s *s3ReadSource) verifyCatalogClosureAfter(ctx context.Context, prefix str
 		if g.Last <= after {
 			continue
 		}
-		blocks, err := s.openCatalogGeneration(ctx, prefix, name, g)
+		blocks, err := s.openCatalogGenerationVerified(ctx, prefix, name, g, checksumReceipts)
 		if err != nil {
 			return err
 		}
@@ -178,7 +178,7 @@ func (p *S3BlockPublisher) CommitCatalogCheckpointBase(ctx context.Context, pref
 	if sameCatalog && base.Compact {
 		verifiedThrough = frontier.Base.Catalog.Through
 	}
-	if err := s.verifyCatalogClosureAfter(ctx, prefix, c, frontier.Owner, nil, verifiedThrough); err != nil {
+	if err := s.verifyCatalogClosureAfter(ctx, prefix, c, frontier.Owner, nil, verifiedThrough, base.Compact && p.writerChecksums); err != nil {
 		return err
 	}
 	receipt, err := s.readCatalogState(ctx, prefix)

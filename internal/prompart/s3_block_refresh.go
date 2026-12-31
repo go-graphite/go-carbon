@@ -224,6 +224,14 @@ func (s *s3ReadSource) openFloatPublication(ctx context.Context, key string, pin
 
 func (s *s3ReadSource) openFloatPublicationMode(ctx context.Context, key string, pin v2part.Digest,
 	owner string, first, last uint64, stream string, recovery bool,
+) ([]sealedBlock, error) {
+	return s.openFloatPublicationWithVerification(ctx, key, pin, owner, first, last, stream, recovery, false)
+}
+
+// checksumReceipts is for verifying an already published archive closure.
+// It does not construct an index or data reader when both receipts match.
+func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context, key string, pin v2part.Digest,
+	owner string, first, last uint64, stream string, recovery, checksumReceipts bool,
 ) (_ []sealedBlock, err error) {
 	var incarnation v2part.PartID
 	_, _ = hex.Decode(incarnation[:], []byte(owner))
@@ -259,12 +267,22 @@ func (s *s3ReadSource) openFloatPublicationMode(ctx context.Context, key string,
 			d.Series == 0 || d.Series != d.SourceRows || d.FrameTable != nil {
 			return fmt.Errorf("%w: descriptor does not match seal %q", ErrS3Corrupt, key)
 		}
-		out, err := s.openIndex(ctx, key, pin, d)
-		if err != nil {
-			return err
+		var confirmed bool
+		if checksumReceipts && archive {
+			confirmed, err = s.confirmArchivePart(ctx, key, d)
+			if err != nil {
+				return err
+			}
 		}
-		if err := s.openData(ctx, s.sealCache, key, pin, &out); err != nil {
-			return err
+		out := sealedPart{desc: d}
+		if !confirmed {
+			out, err = s.openIndex(ctx, key, pin, d)
+			if err != nil {
+				return err
+			}
+			if err := s.openData(ctx, s.sealCache, key, pin, &out); err != nil {
+				return err
+			}
 		}
 		block := floatSealReadBlock(out, m.LabelBounds)
 		block.manifestPin, block.publicationKey = pin, key
@@ -300,4 +318,15 @@ func (s *s3ReadSource) openFloatPublicationMode(ctx context.Context, key string,
 		return nil, err
 	}
 	return blocks, nil
+}
+
+func (s *s3ReadSource) confirmArchivePart(ctx context.Context, shard string, d partDescriptor) (bool, error) {
+	for i, kind := range [...]string{"data", "index"} {
+		ref := d.Files[i]
+		ok, err := s.confirmObjectChecksum(ctx, s3ObjectKey(shard, kind, ref.SHA256), int64(ref.Bytes), ref.SHA256)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
 }

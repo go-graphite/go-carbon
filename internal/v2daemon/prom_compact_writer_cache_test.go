@@ -249,3 +249,93 @@ func TestPrometheusCompactCatalogRejectsInvalidEvictedInput(t *testing.T) {
 		})
 	}
 }
+
+func TestPrometheusCompactCatalogReusesWriterFiles(t *testing.T) {
+	objects, cfg := compactCheckpointTestConfig(t)
+	cfg.WriterSealCacheBytes = 1 << 20
+	writeCompactTestSeal(t, cfg, archiveBitSample{10, 1 << 63})
+	last := writeCompactTestSeal(t, cfg, archiveBitSample{20, archiveTestStale})
+	cfg.Archive = &PrometheusArchivePolicy{Interval: time.Hour}
+	p := openJournalTestStore(t, cfg)
+	p.blockPublication.stop()
+	loose := retirementReplies(t, p.Reader())
+	owner := fmt.Sprintf("%x", p.id)
+	sourceKeys := retirementSourceKeys(objects.snapshot(), owner, last)
+	objects.mu.Lock()
+	objects.gets = nil
+	objects.mu.Unlock()
+
+	if len(p.archive.recent) != 2 {
+		t.Fatalf("recovered %d loose seals, want two", len(p.archive.recent))
+	}
+	dir := filepath.Join(p.archive.dir, promSequence("archive", last))
+	view, committed, err := p.buildCachedArchive(t.Context(), dir, p.archive.recent)
+	require(t, err)
+	require(t, view.Close())
+	if !committed {
+		t.Fatal("did not commit the archive")
+	}
+	p.archive.compact.target.Store(last)
+	require(t, p.publishCompletedArchives(t.Context()))
+	require(t, p.publishCompactCheckpoint(t.Context()))
+	base := p.journalLease.CheckpointFrontier().Base
+	if !base.Compact || base.Catalog.Through != last {
+		t.Fatalf("expected a committed compact checkpoint, got %+v", base)
+	}
+
+	// There was no origin read of native inputs or the newly written base.
+	// The catalog closure may read its payload when HEAD lacks a checksum.
+	objects.mu.Lock()
+	gets := slices.Clone(objects.gets)
+	objects.gets = nil
+	objects.mu.Unlock()
+	for _, key := range gets {
+		switch sourceKeys[key] {
+		case "manifest", "descriptor", "data", "index", "membership", "late":
+			t.Fatalf("warm merge fetched its local %q", key)
+		}
+		if strings.HasPrefix(key, "prom-intake-checkpoint-base-v1/") {
+			t.Fatalf("warm publisher fetched the checkpoint image %q", key)
+		}
+	}
+
+	full, err := p.readWriterFullCheckpoint(t.Context(), base)
+	require(t, err)
+	objects.mu.Lock()
+	gets = slices.Clone(objects.gets)
+	objects.gets = nil
+	objects.mu.Unlock()
+	if len(gets) != 0 {
+		t.Fatalf("warm writer fetched a base it held locally: %v", gets)
+	}
+	// The origin still wins over a damaged local checkpoint cache.
+	if _, err := os.Stat(filepath.Join(p.checkpoints, promFullCheckpointName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("publishing a base changed the offline recovery snapshot: %v", err)
+	}
+	cache := filepath.Join(p.checkpoints, promWriterFullCheckpointName)
+	require(t, os.WriteFile(cache, []byte("damaged local cache"), 0600))
+	recovered, err := p.readWriterFullCheckpoint(t.Context(), base)
+	require(t, err)
+	if !slices.Equal(recovered.raw, full.raw) {
+		t.Fatal("damaged local checkpoint cache changed the pinned image")
+	}
+	objects.mu.Lock()
+	gotRemote := slices.ContainsFunc(objects.gets, func(key string) bool {
+		return strings.HasPrefix(key, "prom-intake-checkpoint-base-v1/")
+	})
+	objects.mu.Unlock()
+	if !gotRemote {
+		t.Fatal("corrupt local base did not fall back to origin")
+	}
+	require(t, p.Close())
+
+	read := cfg.BlockS3.Read
+	read.BlockUploadsPrefix = ""
+	read.CatalogPrefix = cfg.CompactCatalogPrefix
+	r, err := prompart.OpenS3Reader(t.Context(), read, prompart.ReaderOptions{})
+	require(t, err)
+	defer r.Close()
+	if got := retirementReplies(t, r); !slices.Equal(got, loose) {
+		t.Fatal("compact reader changed HTTP statuses or wire bytes")
+	}
+}

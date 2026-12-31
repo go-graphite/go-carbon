@@ -6,16 +6,93 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 const remoteFloatSealMarker = "remote"
+
+// StageCachedIntakeSeal pins the native files for an archive merge. Cache
+// eviction can unlink their original names while the merge holds these links.
+// The merge still authenticates the manifest, descriptors and canonical data.
+func StageCachedIntakeSeal(ctx context.Context, src, dst string, owner v2part.PartID, first, last uint64, pin v2part.Digest) (staged bool, err error) {
+	err = linkCachedIntakeSeal(ctx, src, dst, owner, first, last, pin)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.EXDEV) {
+		return false, nil
+	}
+	return false, err
+}
+
+func linkCachedIntakeSeal(ctx context.Context, src, dst string, owner v2part.PartID, first, last uint64, pin v2part.Digest) (err error) {
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if _, err := root.Stat(remoteFloatSealMarker); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return os.ErrNotExist
+		}
+		return err
+	}
+	m, digest, err := readFloatSealManifest(root, owner, first, last, floatIntakeStream)
+	if err != nil {
+		return err
+	}
+	if digest != pin {
+		return fmt.Errorf("%w: cached seal manifest differs at %d", ErrS3Corrupt, last)
+	}
+	if err := os.Mkdir(dst, 0700); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			if cleanupErr := os.RemoveAll(dst); cleanupErr != nil {
+				err = fmt.Errorf("remove partial cached seal stage after %v: %w", err, cleanupErr)
+			}
+		}
+	}()
+	for _, name := range m.Parts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var partPin v2part.Digest
+		_, _ = hex.Decode(partPin[:], []byte(name))
+		part, err := root.OpenRoot(name)
+		if err != nil {
+			return err
+		}
+		d, err := readFloatPartDescriptor(part, partPin, m.Source)
+		if err := errors.Join(err, part.Close()); err != nil {
+			return err
+		}
+		if err := os.Mkdir(filepath.Join(dst, name), 0700); err != nil {
+			return err
+		}
+		files := []string{descriptorName, d.Files[0].Name, d.Files[1].Name}
+		for _, ref := range [...]blob{m.Membership[name], m.LateObjects[name]} {
+			if ref.Name != "" {
+				files = append(files, ref.Name)
+			}
+		}
+		for _, file := range files {
+			if err := os.Link(filepath.Join(src, name, file), filepath.Join(dst, name, file)); err != nil {
+				return err
+			}
+		}
+	}
+	return os.Link(filepath.Join(src, floatManifest), filepath.Join(dst, floatManifest))
+}
 
 // OpenCachedIntakeSeal opens a manifest-only seal. The local marker records
 // that the remote commit was verified before reclaiming the native files.
