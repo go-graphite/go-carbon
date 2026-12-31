@@ -125,30 +125,11 @@ func moveAdmin(args []string, out io.Writer) error {
 	return err
 }
 
-// copyMove bridges the existing immutable whole-file HTTP protocol to the
-// receiving daemon's durable move inventory. The client has no progress store.
-func copyMove(endpoint, source, id string, now int64, out io.Writer) error {
-	return copyMoveWithToken(endpoint, source, id, "", now, false, out)
-}
 func copyMoveWithToken(endpoint, source, id, token string, now int64, mount bool, out io.Writer) error {
 	client := &http.Client{Timeout: 2 * time.Minute}
-	call := func(method, action string, body io.Reader) (v2daemon.MoveStatus, error) {
-		var status v2daemon.MoveStatus
-		r, e := http.NewRequest(method, strings.TrimRight(endpoint, "/")+"/admin/v2/move/"+action, body)
-		if e != nil {
-			return status, e
-		}
-		response, e := client.Do(r)
-		if e != nil {
-			return status, e
-		}
-		defer response.Body.Close()
-		if response.StatusCode != http.StatusOK {
-			b, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-			return status, fmt.Errorf("move: %s", b)
-		}
-		e = json.NewDecoder(response.Body).Decode(&status)
-		return status, e
+	call := func(method, action string, body io.Reader) (status v2daemon.MoveStatus, err error) {
+		err = moveHTTP(client, endpoint, method, action, body, &status)
+		return status, err
 	}
 	var status v2daemon.MoveStatus
 	var err error
@@ -158,35 +139,31 @@ func copyMoveWithToken(endpoint, source, id, token string, now int64, mount bool
 		if source == "" {
 			return errors.New("copy requires --from")
 		}
-		response, e := partGet(context.Background(), client, source, "/snapshot.json", token)
-		if e != nil {
-			return e
+		var manifest v2daemon.MoveManifest
+		err = readMoveSource(client, source, token, "/move-manifest", &manifest)
+		var statusCode partHTTPStatus
+		if errors.As(err, &statusCode) && statusCode == http.StatusNotFound {
+			status, err = beginLegacyMove(client, source, token, now, mount, call)
+		} else if err == nil {
+			body, encodeErr := json.Marshal(v2daemon.MoveJournalRequest{MoveManifest: manifest, Now: now, Mount: mount})
+			if encodeErr != nil {
+				return encodeErr
+			}
+			status, err = call(http.MethodPost, "start", bytes.NewReader(body))
 		}
-		var snapshot v2core.PartSnapshot
-		e = json.NewDecoder(io.LimitReader(response.Body, partManifestLimit+1)).Decode(&snapshot)
-		response.Body.Close()
-		if e != nil {
-			return e
-		}
-		if e = snapshot.Validate(); e != nil {
-			return e
-		}
-		b, e := json.Marshal(v2daemon.MoveCopyRequest{Snapshot: snapshot, Now: now, Mount: mount})
-		if e != nil {
-			return e
-		}
-		status, err = call(http.MethodPost, "begin", bytes.NewReader(b))
 	}
 	if err != nil {
 		return err
 	}
-	// Expose the stable move id before any large request, including to a client
-	// killed mid-file. A replacement client needs only this id and donor URL.
+	// Publish the move ID before sending either inventory pages or file bytes.
 	if err = json.NewEncoder(out).Encode(status); err != nil {
 		return err
 	}
 	if status.Done {
 		return nil
+	}
+	if status.Journal != nil {
+		return copyMoveJournal(client, endpoint, source, token, status, out)
 	}
 	for _, p := range status.Parts {
 		if p.State == "verified" || p.State == "staged" || p.State == "active" {
@@ -217,4 +194,45 @@ func copyMoveWithToken(endpoint, source, id, token string, now int64, mount bool
 		return err
 	}
 	return json.NewEncoder(out).Encode(status)
+}
+
+func moveHTTP(client *http.Client, endpoint, method, action string, body io.Reader, dst any) error {
+	r, err := http.NewRequest(method, strings.TrimRight(endpoint, "/")+"/admin/v2/move/"+action, body)
+	if err != nil {
+		return err
+	}
+	response, err := client.Do(r)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		return fmt.Errorf("move %s: %s", action, b)
+	}
+	return json.NewDecoder(response.Body).Decode(dst)
+}
+
+func readMoveSource(client *http.Client, source, token, path string, dst any) error {
+	response, err := partGet(context.Background(), client, source, path, token)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	return json.NewDecoder(io.LimitReader(response.Body, v2daemon.MoveManifestBytes)).Decode(dst)
+}
+
+func beginLegacyMove(client *http.Client, source, token string, now int64, mount bool, call func(string, string, io.Reader) (v2daemon.MoveStatus, error)) (v2daemon.MoveStatus, error) {
+	var snapshot v2core.PartSnapshot
+	if err := readMoveSource(client, source, token, "/snapshot.json", &snapshot); err != nil {
+		return v2daemon.MoveStatus{}, err
+	}
+	if err := snapshot.Validate(); err != nil {
+		return v2daemon.MoveStatus{}, err
+	}
+	b, err := json.Marshal(v2daemon.MoveCopyRequest{Snapshot: snapshot, Now: now, Mount: mount})
+	if err != nil {
+		return v2daemon.MoveStatus{}, err
+	}
+	return call(http.MethodPost, "begin", bytes.NewReader(b))
 }

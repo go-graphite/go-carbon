@@ -23,7 +23,10 @@ import (
 	"go.uber.org/zap"
 )
 
-const MoveRecordVersion = 1
+const (
+	MoveRecordVersion  = 1
+	moveJournalVersion = 2
+)
 
 type MoveRequest struct {
 	Parts []v2core.MovePart
@@ -63,19 +66,23 @@ type MoveStatus struct {
 	MountStats            *v2core.MoveMountStats `json:",omitempty"`
 	Failures              []string
 	Owners                []MoveOwnerStatus
+	Journal               *MoveJournalProgress   `json:",omitempty"`
 	Parts                 []MoveFileStatus       `json:",omitempty"`
 	Activation            *v2core.MoveActivation `json:",omitempty"`
 }
 type moveRecord struct {
-	Version  int
-	Snapshot *v2core.PartSnapshot `json:",omitempty"`
+	Version                 int
+	Snapshot                *v2core.PartSnapshot `json:",omitempty"`
+	JournalExport           *MoveExport          `json:",omitempty"`
+	ManifestNext            string               `json:",omitempty"`
+	ManifestHasDictionaries bool                 `json:",omitempty"`
 	MoveStatus
 	Request           MoveRequest
 	Started, Finished int64
 }
 
-// The operation mutex excludes concurrent writers. Readers use atomic disk
-// snapshots, so status and collection remain available during long transfers.
+// The operation mutex excludes concurrent writers. Status reads the latest
+// published checkpoint without acquiring that mutex.
 type MoveAdmin struct {
 	mu           sync.Mutex
 	root         string
@@ -85,6 +92,7 @@ type MoveAdmin struct {
 	mountFence   func(func() error) error
 	mountVisible func()
 	rejected     atomic.Uint64
+	journal      *moveJournal
 }
 
 // SetNamesVisible attaches the application's discovery projection. Notifications
@@ -116,6 +124,12 @@ func NewMoveAdmin(root string, store *Store, onOwner func(int, func() error) err
 				m, e = a.load(entry.Name())
 			} else if !errors.Is(importErr, os.ErrNotExist) {
 				zapwriter.Logger("v2-move").Error("legacy move import failed", zap.Error(importErr))
+			}
+		}
+		if e == nil && m.Version == moveJournalVersion && !m.Done {
+			e = a.recoverMoveJournal(m)
+			if e != nil {
+				zapwriter.Logger("v2-move").Error("move journal recovery failed", zap.String("move", m.ID), zap.Error(e))
 			}
 		}
 		if e == nil && m.Done {
@@ -157,7 +171,7 @@ func (a *MoveAdmin) load(id string) (*moveRecord, error) {
 	if e = json.Unmarshal(b, &m); e != nil {
 		return nil, e
 	}
-	if m.Version != MoveRecordVersion || m.ID != id {
+	if (m.Version != MoveRecordVersion && m.Version != moveJournalVersion) || m.ID != id || m.Version == moveJournalVersion && m.Journal == nil {
 		return nil, errors.New("unsupported move record version or identity")
 	}
 	return &m, nil
@@ -306,6 +320,9 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if action != "status" {
 		a.mu.Lock()
 		defer a.mu.Unlock()
+	}
+	if a.serveMoveJournal(w, r, action) {
+		return
 	}
 	var m *moveRecord
 	err := func() error {
@@ -474,17 +491,9 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if e != nil {
 				return e
 			}
-			var activation *v2core.MoveActivation
-			if m.Snapshot != nil && m.Snapshot.Epoch != 0 {
-				var manifest v2part.Digest
-				if _, e = hex.Decode(manifest[:], []byte(m.ID)); e != nil {
-					return errors.Join(e, p.Close())
-				}
-				receipt, err := p.Activation(m.Snapshot.Epoch, manifest)
-				if err != nil {
-					return errors.Join(err, p.Close())
-				}
-				activation = &receipt
+			activation, e := m.activation(p.Activation)
+			if e != nil {
+				return errors.Join(e, p.Close())
 			}
 			p.SkipOwner = func(owner int) bool { return m.Owners[owner].State == "active" }
 			p.Progress = func(owner int, checksum [32]byte, state string) error {
@@ -554,17 +563,7 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 	if err != nil {
 		if m != nil && action != "status" {
-			m.FailureCount++
-			m.Failures = append(m.Failures, err.Error())
-			if len(m.Failures) > 16 {
-				m.Failures = m.Failures[len(m.Failures)-16:]
-			}
-			for i := range m.Owners {
-				if m.Owners[i].State != "active" {
-					m.Owners[i].Reason = err.Error()
-					break
-				}
-			}
+			m.recordFailure(err)
 			_ = a.save(m)
 		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -574,19 +573,35 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(m.status())
 }
 
-func (a *MoveAdmin) verifyPart(ctx context.Context, m *moveRecord, i int, part v2core.MovePart) error {
-	started := time.Now()
-	var err error
-	if m.CoverageMount {
-		err = v2core.VerifyCoverageMovePart(ctx, part)
-		m.ValidationNanos += time.Since(started).Nanoseconds()
-	} else {
-		err = v2core.VerifyMovePart(ctx, part.Path, part.Descriptor, part.Dictionary)
+func (m *moveRecord) recordFailure(err error) {
+	m.FailureCount++
+	m.Failures = append(m.Failures, err.Error())
+	if len(m.Failures) > 16 {
+		m.Failures = m.Failures[len(m.Failures)-16:]
 	}
-	if err != nil {
+	for i := range m.Owners {
+		if m.Owners[i].State != "active" {
+			m.Owners[i].Reason = err.Error()
+			break
+		}
+	}
+}
+
+func (a *MoveAdmin) verifyPart(ctx context.Context, m *moveRecord, i int, part v2core.MovePart) error {
+	if err := verifyMoveFile(ctx, m, part); err != nil {
 		return err
 	}
 	return a.verified(m, i)
+}
+
+func verifyMoveFile(ctx context.Context, m *moveRecord, part v2core.MovePart) error {
+	if m.CoverageMount {
+		started := time.Now()
+		err := v2core.VerifyCoverageMovePart(ctx, part)
+		m.ValidationNanos += time.Since(started).Nanoseconds()
+		return err
+	}
+	return v2core.VerifyMovePart(ctx, part.Path, part.Descriptor, part.Dictionary)
 }
 
 func (a *MoveAdmin) verified(m *moveRecord, i int) error {
@@ -713,6 +728,12 @@ func (a *MoveAdmin) verifyReceived(ctx context.Context, m *moveRecord) error {
 }
 func (a *MoveAdmin) cleanup(m *moveRecord) error {
 	dir := filepath.Join(a.root, m.ID)
+	if m.Version == moveJournalVersion {
+		if err := errors.Join(os.RemoveAll(filepath.Join(dir, "files")), os.RemoveAll(filepath.Join(dir, "journal"))); err != nil {
+			return err
+		}
+		return syncDir(dir)
+	}
 	entries, e := os.ReadDir(dir)
 	if e != nil {
 		return e
@@ -729,17 +750,7 @@ func (a *MoveAdmin) cleanup(m *moveRecord) error {
 }
 
 func (a *MoveAdmin) mount(ctx context.Context, m *moveRecord) error {
-	if a.store.cfg.Layer != 3 || a.mountFence == nil {
-		return errors.New("coverage mounting requires a fenced L3 receiver")
-	}
-	err := a.mountFence(func() error {
-		started := time.Now()
-		stats, err := a.store.Core.MountVerifiedMove(ctx, m.ID, m.Request.Parts)
-		m.InstallNanos += time.Since(started).Nanoseconds()
-		m.MountStats = &stats
-		return err
-	})
-	if err != nil {
+	if err := a.mountParts(ctx, m, m.Request.Parts); err != nil {
 		return err
 	}
 	for i := range m.Parts {
@@ -757,6 +768,54 @@ func (a *MoveAdmin) mount(ctx context.Context, m *moveRecord) error {
 		a.mountVisible()
 	}
 	return a.cleanup(m)
+}
+
+func (a *MoveAdmin) mountParts(ctx context.Context, m *moveRecord, parts []v2core.MovePart) error {
+	if a.store.cfg.Layer != 3 || a.mountFence == nil {
+		return errors.New("coverage mounting requires a fenced L3 receiver")
+	}
+	activation, err := m.activation(func(epoch uint64, digest v2part.Digest) (v2core.MoveActivation, error) {
+		return v2core.MoveMountActivation(parts, epoch, digest)
+	})
+	if err != nil {
+		return err
+	}
+	if err := a.mountFence(func() error {
+		started := time.Now()
+		stats, err := a.store.Core.MountVerifiedMove(ctx, m.ID, parts)
+		m.InstallNanos += time.Since(started).Nanoseconds()
+		m.MountStats = &stats
+		return err
+	}); err != nil {
+		return err
+	}
+	m.Activation = activation
+	return nil
+}
+
+func (m *moveRecord) activation(build func(uint64, v2part.Digest) (v2core.MoveActivation, error)) (*v2core.MoveActivation, error) {
+	export := m.JournalExport
+	if m.Snapshot != nil && m.Snapshot.Epoch != 0 {
+		var manifest v2part.Digest
+		var err error
+		if m.CoverageMount {
+			manifest, err = m.Snapshot.Digest()
+		} else {
+			_, err = hex.Decode(manifest[:], []byte(m.ID))
+		}
+		if err != nil {
+			return nil, err
+		}
+		export = &MoveExport{Epoch: m.Snapshot.Epoch, Manifest: manifest}
+	}
+	if export == nil {
+		return nil, nil
+	}
+	activation, err := build(export.Epoch, export.Manifest)
+	if err != nil {
+		return nil, err
+	}
+	return &activation, nil
 }
 
 func (a *MoveAdmin) adopt(ctx context.Context, p *v2core.PreparedMove, now int64) error {

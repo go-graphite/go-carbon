@@ -24,7 +24,7 @@ func TestMoveProgressCopierProcess(t *testing.T) {
 	if os.Getenv("MOVE_PROGRESS_COPY") != "1" {
 		return
 	}
-	if e := copyMove(os.Getenv("MOVE_PROGRESS_TARGET"), os.Getenv("MOVE_PROGRESS_SOURCE"), os.Getenv("MOVE_PROGRESS_ID"), 0, io.Discard); e != nil {
+	if e := copyMoveWithToken(os.Getenv("MOVE_PROGRESS_TARGET"), os.Getenv("MOVE_PROGRESS_SOURCE"), os.Getenv("MOVE_PROGRESS_ID"), "", 0, false, io.Discard); e != nil {
 		t.Fatal(e)
 	}
 }
@@ -172,7 +172,7 @@ func TestMoveProgressProcessResume(t *testing.T) {
 				block = false
 				mu.Unlock()
 				var output bytes.Buffer
-				if e := copyMove(target.addr.HTTP, source.URL, initial.ID, 0, &output); e != nil {
+				if e := copyMoveWithToken(target.addr.HTTP, source.URL, initial.ID, "", 0, false, &output); e != nil {
 					t.Fatal(e)
 				}
 				after := progressCall(t, target.addr.HTTP, "status?id="+initial.ID, nil)
@@ -201,7 +201,7 @@ func TestMoveProgressProcessResume(t *testing.T) {
 				}
 				count := after.VerifyCount
 				sent := after.BytesTransferred
-				if e := copyMove(target.addr.HTTP, "", initial.ID, 0, io.Discard); e != nil {
+				if e := copyMoveWithToken(target.addr.HTTP, "", initial.ID, "", 0, false, io.Discard); e != nil {
 					t.Fatal(e)
 				}
 				again := progressCall(t, target.addr.HTTP, "status?id="+initial.ID, nil)
