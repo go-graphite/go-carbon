@@ -171,12 +171,13 @@ func render(ctx context.Context, m Metric, source Source, from, until, now, work
 		}
 		if n >= v2core.RawArchiveStreamMinSlots {
 			period := a.Step * a.Points
+			values := workspace.values
 			write := func(slot, stamp int64, value uint64) bool {
 				i := slot - firstSlot
 				if i < 0 {
 					i += a.Points
 				}
-				if i >= n || seen[i] {
+				if uint64(i) >= uint64(len(seen)) || seen[i] {
 					return false
 				}
 				when := start + i*a.Step
@@ -186,7 +187,7 @@ func render(ctx context.Context, m Metric, source Source, from, until, now, work
 				seen[i] = true
 				workspace.touched = append(workspace.touched, uint32(i))
 				if stamp == when {
-					out.Values[i] = math.Float64frombits(value)
+					values[i] = math.Float64frombits(value)
 				}
 				return true
 			}
