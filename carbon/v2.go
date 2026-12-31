@@ -309,9 +309,8 @@ func (app *App) startV2() error {
 	// name needs a mask only when it is not visible, which is exactly a
 	// deleted entry. No part is read and owner hydration is not awaited.
 	// A glob's literal prefix answers find until the first publication.
-	var prefixFilter atomic.Pointer[v2dict.ScopePrefixFilter]
 	dictNames := func(prefix string) []string {
-		live, deleted := dict.NamesWithScopePrefixFilter(runtime.GOMAXPROCS(0), []byte(prefix), prefixFilter.Load())
+		live, deleted := dict.NamesWithScopePrefixFilter(runtime.GOMAXPROCS(0), []byte(prefix), v.catalog.prefixFilter.Load())
 		names := v2read.MergeNames(live...)
 		if len(classicNames) == 0 {
 			return names
@@ -339,7 +338,7 @@ func (app *App) startV2() error {
 			if err := publishV2Dict(&v.catalog.Catalog, old.Revision()+1, dict, classicNames); err != nil {
 				return err
 			}
-			prefixFilter.Store(nil)
+			v.catalog.prefixFilter.Store(nil)
 			// Owners hydrate on demand (find fence, seal, publication) and
 			// one per maintenance tick, as without a dictionary: hydrating
 			// them all here held every owner's rollups and their recovery
@@ -506,6 +505,12 @@ func (app *App) startV2() error {
 	}
 	if err = app.listenCarbonserver(core, queue); err != nil {
 		return err
+	}
+	if dict != nil {
+		v.wg.Go(func() {
+			// Leave CPU for the listener and discovery while this scan runs.
+			v.catalog.setEarlyScopePrefixFilter(dict.PrepareScopePrefixFilter(runtime.GOMAXPROCS(0) / 2))
+		})
 	}
 	l, err := net.Listen("tcp", c.Tcp.Listen)
 	if err != nil {
@@ -683,8 +688,20 @@ func (app *App) closeV2() error {
 // Its single background owner performs refresh and quota fencing.
 type v2PublishedCatalog struct {
 	v2index.Catalog
-	early   func(prefix string) []string // set before HTTP serves; nil without a dictionary
-	earlyMu sync.Mutex                   // one early listing at a time bounds its memory
+	early        func(prefix string) []string // set before HTTP serves; nil without a dictionary
+	earlyMu      sync.Mutex                   // one early listing at a time bounds its memory
+	prefixFilter atomic.Pointer[v2dict.ScopePrefixFilter]
+}
+
+func (c *v2PublishedCatalog) setEarlyScopePrefixFilter(filter *v2dict.ScopePrefixFilter) {
+	if c.Snapshot().Revision() != 0 {
+		return
+	}
+	c.prefixFilter.Store(filter)
+	// Publication may have cleared the pointer between the check and store.
+	if c.Snapshot().Revision() != 0 {
+		c.prefixFilter.Store(nil)
+	}
 }
 
 // PrefixNames answers find before the first publication: the names with
