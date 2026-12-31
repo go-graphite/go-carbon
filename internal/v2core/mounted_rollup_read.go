@@ -10,33 +10,6 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-// MountedNames returns the union of the mounted names. A true value means
-// at least one source envelope has lifecycle state, so discovery must ask
-// the exact reader which revision wins. Pending and local names also use
-// their normal reader authority.
-func (s *OpenedRollupParts) MountedNames(ctx context.Context, snapshot *pebble.Snapshot) (map[string]bool, error) {
-	if !s.HasMounts() {
-		return nil, nil
-	}
-	var capacity uint64
-	for _, part := range s.mounts {
-		capacity = max(capacity, part.Descriptor.Coverage.Names)
-	}
-	names := make(map[string]bool, int(capacity))
-	for _, part := range s.mounts {
-		err := visitMountNameIndex(ctx, snapshot, part.Descriptor, func(name []byte, lifecycle bool) {
-			old, present := names[string(name)]
-			if !present || lifecycle && !old {
-				names[string(name)] = lifecycle
-			}
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	return names, nil
-}
-
 func (s *OpenedRollupParts) mountedSnapshotForNames(ctx context.Context, snapshot *pebble.Snapshot, names []string, cache *RollupReadCache) (_ *RollupSnapshot, err error) {
 	out := &RollupSnapshot{
 		hasCopied: true, hasMounted: true, copiedLSMOnly: len(s.byIdentity) == 0,

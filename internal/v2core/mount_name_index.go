@@ -2,6 +2,7 @@ package v2core
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"hash/crc32"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 
@@ -308,7 +310,140 @@ func lsmContainsOnlyMounts(snapshot *pebble.Snapshot) (bool, error) {
 	return true, it.Error()
 }
 
-func visitMountNameIndex(ctx context.Context, snapshot *pebble.Snapshot, d v2part.Descriptor, visit func([]byte, bool)) error {
+// MountedNameCountHint estimates the union size for the caller's result.
+func (s *OpenedRollupParts) MountedNameCountHint() int {
+	var largest uint64
+	for _, part := range s.mounts {
+		largest = max(largest, part.Descriptor.Coverage.Names)
+	}
+	return int(largest)
+}
+
+// VisitMountedNames merges the name-keyed part streams. Each name is visited
+// once. Any lifecycle flag on a contributing part requires exact resolution.
+func (s *OpenedRollupParts) VisitMountedNames(ctx context.Context, snapshot *pebble.Snapshot, visit func(string, bool) error) error {
+	queue := make(mountNameHeap, 0, len(s.mounts))
+	var decoder *zstd.Decoder
+	for _, part := range s.mounts {
+		// Only the stream being advanced decodes a frame.
+		if part.Descriptor.NameIndex.File != (v2part.Digest{}) && decoder == nil {
+			var err error
+			decoder, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecodeAllCapLimit(true))
+			if err != nil {
+				return err
+			}
+			defer decoder.Close()
+		}
+		next, stop := iter.Pull2(mountNameBlocks(ctx, snapshot, part.Descriptor, decoder))
+		defer stop()
+		names, err, _ := next()
+		if err != nil {
+			return err
+		}
+		if len(names) != 0 {
+			queue = append(queue, &mountNameStream{names: names, next: next})
+		}
+	}
+	heap.Init(&queue)
+	for len(queue) != 0 {
+		name := string(queue[0].names[0].name)
+		lifecycle := false
+		for len(queue) != 0 && string(queue[0].names[0].name) == name {
+			stream := queue[0]
+			lifecycle = lifecycle || stream.names[0].lifecycle
+			stream.names = stream.names[1:]
+			if len(stream.names) == 0 {
+				var err error
+				stream.names, err, _ = stream.next()
+				if err != nil {
+					return err
+				}
+				if len(stream.names) == 0 {
+					heap.Pop(&queue)
+					continue
+				}
+			}
+			heap.Fix(&queue, 0)
+		}
+		if err := visit(name, lifecycle); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+type mountName struct {
+	name      []byte
+	order     uint32
+	lifecycle bool
+}
+
+type mountNameStream struct {
+	names []mountName
+	next  func() ([]mountName, error, bool)
+}
+
+type mountNameHeap []*mountNameStream
+
+func (h mountNameHeap) Len() int      { return len(h) }
+func (h mountNameHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h mountNameHeap) Less(i, j int) bool {
+	a, b := h[i].names[0], h[j].names[0]
+	return a.order < b.order || a.order == b.order && bytes.Compare(a.name, b.name) < 0
+}
+func (h *mountNameHeap) Push(stream any) { *h = append(*h, stream.(*mountNameStream)) }
+func (h *mountNameHeap) Pop() any {
+	last := len(*h) - 1
+	stream := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	return stream
+}
+
+// Batch the handoff so the merge can pause any source with bounded memory.
+// The storage key orders names by shard, byte length, then name.
+func mountNameBlocks(ctx context.Context, snapshot *pebble.Snapshot, d v2part.Descriptor, decoder *zstd.Decoder) iter.Seq2[[]mountName, error] {
+	return func(yield func([]mountName, error) bool) {
+		const blockNames = 256
+		names := make([]mountName, 0, blockNames)
+		var scratch, previous []byte
+		var order uint32
+		err := visitMountNameIndex(ctx, snapshot, d, decoder, func(name []byte, lifecycle bool) error {
+			nextOrder := uint32(partsformat.RouteBytes(name))*partsformat.MaxNameBytes + uint32(len(name)-1)
+			if previous != nil && (nextOrder < order || nextOrder == order && bytes.Compare(name, previous) < 0) {
+				return errors.New("unordered mounted name index")
+			}
+			order = nextOrder
+			start := len(scratch)
+			scratch = append(scratch, name...)
+			previous = scratch[start:]
+			names = append(names, mountName{previous, order, lifecycle})
+			if len(names) == cap(names) {
+				if !yield(names, nil) {
+					return errMountNameStreamStopped
+				}
+				// Keep the final name across the next block's buffer reuse.
+				scratch = append(scratch[:0], previous...)
+				previous = scratch
+				names = names[:0]
+			}
+			return nil
+		})
+		if err != nil {
+			if !errors.Is(err, errMountNameStreamStopped) {
+				yield(nil, err)
+			}
+			return
+		}
+		if len(names) != 0 {
+			yield(names, nil)
+		}
+	}
+}
+
+var errMountNameStreamStopped = errors.New("mounted name stream stopped")
+
+func visitMountNameIndex(ctx context.Context, snapshot *pebble.Snapshot, d v2part.Descriptor, decoder *zstd.Decoder, visit func([]byte, bool) error) error {
 	index := d.NameIndex
 	if index.Bytes == 0 {
 		return visitLegacyMountNames(ctx, snapshot, d, visit)
@@ -320,13 +455,8 @@ func visitMountNameIndex(ctx context.Context, snapshot *pebble.Snapshot, d v2par
 	}
 	defer it.Close()
 	var scratch, decoded []byte
-	var decoder *zstd.Decoder
-	if index.File != (v2part.Digest{}) {
-		decoder, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecodeAllCapLimit(true))
-		if err != nil {
-			return err
-		}
-		defer decoder.Close()
+	compressed := index.File != (v2part.Digest{})
+	if compressed {
 		decoded = make([]byte, 0, mountIndexChunkSize)
 	}
 	var offset, count uint64
@@ -338,7 +468,7 @@ func visitMountNameIndex(ctx context.Context, snapshot *pebble.Snapshot, d v2par
 		if len(key) != len(prefix)+8 || binary.BigEndian.Uint64(key[len(prefix):]) != offset || offset >= index.Bytes {
 			return errors.New("invalid mounted name index chunk")
 		}
-		if decoder != nil {
+		if compressed {
 			width := uint64(len(data)) + 4
 			if len(data) == 0 || len(data) > mountIndexFrameLimit || width > index.Bytes-offset {
 				return errors.New("invalid mounted name index frame size")
@@ -356,7 +486,8 @@ func visitMountNameIndex(ctx context.Context, snapshot *pebble.Snapshot, d v2par
 			offset += uint64(len(data))
 		}
 		if len(scratch) > 0 {
-			data = append(scratch, data...)
+			scratch = append(scratch, data...)
+			data = scratch
 		}
 		for len(data) > 0 {
 			word, header := binary.Uvarint(data)
@@ -368,7 +499,9 @@ func visitMountNameIndex(ctx context.Context, snapshot *pebble.Snapshot, d v2par
 				break // a name crossing the chunk boundary
 			}
 			end := header + int(size)
-			visit(data[header:end], word&1 != 0)
+			if err := visit(data[header:end], word&1 != 0); err != nil {
+				return err
+			}
 			count++
 			data = data[end:]
 		}
@@ -382,7 +515,7 @@ func visitMountNameIndex(ctx context.Context, snapshot *pebble.Snapshot, d v2par
 
 // Original parts made before the name index are still mountable. Their
 // discovery is a streaming envelope scan, while exact reads still point seek.
-func visitLegacyMountNames(ctx context.Context, snapshot *pebble.Snapshot, d v2part.Descriptor, visit func([]byte, bool)) error {
+func visitLegacyMountNames(ctx context.Context, snapshot *pebble.Snapshot, d v2part.Descriptor, visit func([]byte, bool) error) error {
 	it, err := snapshot.NewIter(nil)
 	if err != nil {
 		return err
@@ -410,7 +543,9 @@ func visitLegacyMountNames(ctx context.Context, snapshot *pebble.Snapshot, d v2p
 			if err != nil {
 				return err
 			}
-			visit([]byte(k.Metric), lifecycle)
+			if err := visit([]byte(k.Metric), lifecycle); err != nil {
+				return err
+			}
 		}
 	}
 	return cursor.Error()
