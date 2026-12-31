@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -163,6 +164,59 @@ func TestMoveCachedCopiedOnlyBecomesLive(t *testing.T) {
 	if moveRaw(t, before)[1000] != math.Float64bits(1) {
 		t.Fatal("old copied-only snapshot changed")
 	}
+}
+
+func TestCopiedArchiveScanWithAndWithoutExternalPart(t *testing.T) {
+	dir := t.TempDir()
+	db, err := pebble.Open(filepath.Join(dir, "manifest"), &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Set(rollupDirectoryKey, []byte(dir), pebble.NoSync); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	donor := movePart(t, 1, 99, 100, moveSample(1000, 1), sealrollup.Sample{Time: 1001, Bits: 0x8000000000000000})
+	if _, err := InstallCopiedPart(ctx, db, dir, donor.path, donor.descriptor); err != nil {
+		t.Fatal(err)
+	}
+	before := moveIndex(t, db, nil)
+	t.Run("range starts inside copied run", func(t *testing.T) {
+		var got []sealrollup.Sample
+		err := before.ScanArchiveSamples(t.Context(), "move.metric", 0, 1, 2, func(sample sealrollup.Sample) error {
+			got = append(got, sample)
+			return nil
+		})
+		if err != nil || len(got) != 1 || got[0].Time != 1001 || got[0].Bits != 0x8000000000000000 {
+			t.Fatalf("copied range = %+v, %v", got, err)
+		}
+	})
+	t.Run("new pin includes the external part", func(t *testing.T) {
+		live := movePart(t, 2, 7, 2, moveSample(1002, 2))
+		parts := filepath.Join(dir, "parts")
+		if err := os.Mkdir(parts, 0700); err != nil {
+			t.Fatal(err)
+		}
+		d := live.descriptor
+		if err := os.Link(live.path, filepath.Join(parts, hex.EncodeToString(d.SHA256[:])+".sst")); err != nil {
+			t.Fatal(err)
+		}
+		value, err := d.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Set(partBinding(sealedPartPrefix, d.SHA256), value, pebble.NoSync); err != nil {
+			t.Fatal(err)
+		}
+		after := moveIndex(t, db, before)
+		if got := moveRaw(t, after); len(got) != 3 || got[1001] != 0x8000000000000000 || got[1002] != math.Float64bits(2) {
+			t.Fatalf("mixed archive = %x", got)
+		}
+		if got := moveRaw(t, before); len(got) != 2 || got[1001] != 0x8000000000000000 {
+			t.Fatalf("pinned copied archive = %x", got)
+		}
+	})
 }
 
 func TestMoveRangeCacheReusesMixedOrigins(t *testing.T) {
