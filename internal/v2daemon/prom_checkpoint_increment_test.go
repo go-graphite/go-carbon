@@ -273,13 +273,22 @@ func TestPrometheusS3CheckpointIncrementRecoversUnrecordedGroups(t *testing.T) {
 			cfg.JournalS3.RequireExisting = true
 			replacement := openJournalTestStore(t, cfg)
 			journalTestSamples(t, replacement, 0, negativeZero, staleNaN, 17)
+			// Open finishes replay before starting the publisher. The live
+			// checkpoint can already cover the tail, so check the anchor
+			// claimed and read during recovery.
 			frontier := replacement.journalLease.CheckpointFrontier()
-			if frontier.Journal != 4 || frontier.Checkpoint != 2 || frontier.Increment != checkpoint.Increment {
-				t.Fatalf("restore did not adopt the tail over the existing anchor: %+v", frontier)
+			if frontier.Journal != 4 || replacement.checkpointRemote != checkpoint.Checkpoint {
+				t.Fatalf("restore did not adopt the tail over the existing anchor: claimed checkpoint %d, frontier %+v",
+					replacement.checkpointRemote, frontier)
 			}
 			objects.mu.Lock()
 			gets := slices.Clone(objects.gets)
 			objects.mu.Unlock()
+			anchorKey := fmt.Sprintf("%s%s/%x/%020d/%x", checkpointIncrementKey, cfg.IntakeCheckpointPrefix,
+				checkpoint.Owner, checkpoint.Increment.Through, checkpoint.Increment.Digest)
+			if !slices.Contains(gets, anchorKey) {
+				t.Fatalf("restore did not read incremental anchor %q: %v", anchorKey, gets)
+			}
 			const requestPrefix = "prom-journal-v1/stream/"
 			for seq := uint64(1); seq <= 4; seq++ {
 				if slices.Contains(gets, requestPrefix+promSequence("request", seq)) != (seq > 2) {

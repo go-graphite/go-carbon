@@ -103,16 +103,13 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options .
 	objects.advanceRetentionTime(2 * time.Second)
 	writeIncrementTestSeal(t, cfg, laterOffsetMS+50, 0x4014000000000000)
 	objects.advanceRetentionTime(2 * time.Second)
-	if len(options) != 0 && options[0].additionalJournalGroups > 0 {
-		p := openJournalTestStore(t, cfg)
+	p := openJournalTestStore(t, cfg)
+	publishCompactReclaimArchive(t, p, 1, covered)
+	if len(options) != 0 {
 		for i := range options[0].additionalJournalGroups {
 			archiveTestWrite(t, p, laterOffsetMS+60+int64(i), 0x4014000000000000)
 		}
-		require(t, p.Close())
-		objects.advanceRetentionTime(2 * time.Second)
 	}
-	p := openJournalTestStore(t, cfg)
-	publishCompactReclaimArchive(t, p, 1, covered)
 	require(t, p.Close())
 	objects.advanceRetentionTime(predecessorSettle)
 	cfg.CompactCatalogPrefix = compactTestPrefix
