@@ -71,7 +71,8 @@ func TestSealedMergeDisjointEncodedRuns(t *testing.T) {
 // The name heap must match the canonical encoded order, including GCP3's
 // length-prefixed name ordering. Most live names differ in length.
 func TestSealedMergeMetricOrder(t *testing.T) {
-	var cursors mergeHeap
+	var cursors []*mergeCursor
+	var pending mergeHeap
 	for i := 0; i < 1024; i++ {
 		name := v2part.ID(fmt.Sprintf("namespace.%s.%d", strings.Repeat("a", i%47), i))
 		// The merge decodes the key once and keeps the name in its bytes.
@@ -83,6 +84,7 @@ func TestSealedMergeMetricOrder(t *testing.T) {
 		c := &mergeCursor{key: key, ident: enc[:len(enc)-16]}
 		c.name = len(c.ident) - len(name) - 4
 		cursors = append(cursors, c)
+		pending.push(c)
 	}
 	slices.SortFunc(cursors, func(a, b *mergeCursor) int {
 		x, err := v2part.Encode(a.key)
@@ -95,8 +97,8 @@ func TestSealedMergeMetricOrder(t *testing.T) {
 		}
 		return bytes.Compare(x, y)
 	})
-	for i := 1; i < len(cursors); i++ {
-		if !cursors.Less(i-1, i) || cursors.Less(i, i-1) {
+	for i, want := range cursors {
+		if got := pending.pop().cursor; got != want {
 			t.Fatalf("metric heap differs from encoded order at %d", i)
 		}
 	}

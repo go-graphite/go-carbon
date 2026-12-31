@@ -471,18 +471,6 @@ func (c *mergeCursor) readEnvelope(value []byte) error {
 	return nil
 }
 
-// compareMetric orders cursors within one group, partition and key generation.
-func (c *mergeCursor) compareMetric(other *mergeCursor) int {
-	if c.key.VShard != other.key.VShard {
-		return cmp.Compare(c.key.VShard, other.key.VShard)
-	}
-	if c.key.ByID {
-		return cmp.Compare(c.key.Local, other.key.Local)
-	}
-	// The GCP3 big-endian length and then name bytes are already in key order.
-	return bytes.Compare(c.ident[c.name:], other.ident[other.name:])
-}
-
 func (c *mergeCursor) advanceRecord(first bool) (bool, error) {
 	if !first {
 		c.next++
@@ -516,13 +504,82 @@ func (c *mergeCursor) advanceRecord(first bool) (bool, error) {
 
 func (c *mergeCursor) record() sealrollup.Record { return c.records[c.next] }
 
-type mergeHeap []*mergeCursor
+const mergeMetricID = 1 << 32
 
-func (h mergeHeap) Len() int           { return len(h) }
-func (h mergeHeap) Less(i, j int) bool { return h[i].compareMetric(h[j]) < 0 }
-func (h mergeHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *mergeHeap) Push(v any)        { *h = append(*h, v.(*mergeCursor)) }
-func (h *mergeHeap) Pop() any          { old := *h; v := old[len(old)-1]; *h = old[:len(old)-1]; return v }
+// Each merge stays within one group, partition and key generation. Cache the
+// shard and local ID together so heap comparisons only touch heap entries.
+type mergeMetric struct {
+	order  uint64
+	cursor *mergeCursor
+}
+
+func (m mergeMetric) less(other mergeMetric) bool {
+	if m.order != other.order || m.order&mergeMetricID != 0 {
+		return m.order < other.order
+	}
+	// GCP3's big-endian length and then name bytes are already in key order.
+	a, b := m.cursor, other.cursor
+	return bytes.Compare(a.ident[a.name:], b.ident[b.name:]) < 0
+}
+
+func (m mergeMetric) same(other mergeMetric) bool {
+	if m.order != other.order || m.order&mergeMetricID != 0 {
+		return m.order == other.order
+	}
+	a, b := m.cursor, other.cursor
+	return bytes.Equal(a.ident[a.name:], b.ident[b.name:])
+}
+
+type mergeHeap []mergeMetric
+
+func (h *mergeHeap) push(c *mergeCursor) {
+	order := uint64(c.key.VShard) << 33
+	if c.key.ByID {
+		order |= mergeMetricID | uint64(c.key.Local)
+	}
+	item := mergeMetric{order: order, cursor: c}
+	i := len(*h)
+	entries := append(*h, item)
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !item.less(entries[parent]) {
+			break
+		}
+		entries[i] = entries[parent]
+		i = parent
+	}
+	entries[i] = item
+	*h = entries
+}
+
+func (h *mergeHeap) pop() mergeMetric {
+	entries := *h
+	head := entries[0]
+	n := len(entries) - 1
+	last := entries[n]
+	entries[n] = mergeMetric{}
+	entries = entries[:n]
+	*h = entries
+	if n == 0 {
+		return head
+	}
+	// Move children into the hole as container/heap.Pop would swap them,
+	// including which child wins a tie. The first equal metric owns metadata
+	// when all members have the same frontier order and revision.
+	i := 0
+	for child := 1; child < n; child = 2*i + 1 {
+		if right := child + 1; right < n && entries[right].less(entries[child]) {
+			child = right
+		}
+		if !entries[child].less(last) {
+			break
+		}
+		entries[i] = entries[child]
+		i = child
+	}
+	entries[i] = last
+	return head
+}
 
 type mergeRecordHeap []*mergeCursor
 
@@ -650,7 +707,7 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 			return v2part.Descriptor{}, e
 		}
 		if valid {
-			heap.Push(&h, c)
+			h.push(c)
 		}
 	}
 
@@ -675,7 +732,7 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 				return e
 			}
 			if valid {
-				heap.Push(&h, input)
+				h.push(input)
 			}
 		}
 		return nil
@@ -689,10 +746,11 @@ func mergePartStreams(ctx context.Context, path string, inputs []v2part.Descript
 			return v2part.Descriptor{}, context.Canceled
 		default:
 		}
-		c := heap.Pop(&h).(*mergeCursor)
+		first := h.pop()
+		c := first.cursor
 		members = append(members[:0], c)
-		for len(h) > 0 && c.compareMetric(h[0]) == 0 {
-			members = append(members, heap.Pop(&h).(*mergeCursor))
+		for len(h) > 0 && first.same(h[0]) {
+			members = append(members, h.pop().cursor)
 		}
 		if live, e := names.live(&c.key, c.metadata.ID); e != nil {
 			return v2part.Descriptor{}, e

@@ -21,20 +21,25 @@ func TestYoungMergeSingletons(t *testing.T) {
 	single := youngReplayAdmit(t, catalog, "single.source", youngPartHistory)
 	disjoint := youngReplayAdmit(t, catalog, "disjoint.sources", youngPartHistory)
 	overlap := youngReplayAdmit(t, catalog, "overlap.versions", youngPartHistory)
+	interleaved := []*PolicyIdentity{
+		youngReplayAdmit(t, catalog, "interleaved.first", youngPartHistory),
+		youngReplayAdmit(t, catalog, "interleaved.second", youngPartHistory),
+		youngReplayAdmit(t, catalog, "interleaved.third", youngPartHistory),
+	}
 	planner := newCoreRollups()
 	planner.identities = catalog
 	planner.parallelism = 1
-	planner.now = func() time.Time { return time.Unix(youngEpoch+90, 0) }
+	planner.now = func() time.Time { return time.Unix(youngEpoch+120, 0) }
 
 	var disk []v2part.Descriptor
 	var packed []youngPart
 	var order uint64
-	for i, offset := range []int64{30, 10, 20} {
+	for i, offset := range []int64{30, 10, 20, 80, 60, 90, 50, 70} {
 		var batches []Batch
 		add := func(h *PolicyIdentity, offset int64, bits uint64) {
 			order++
 			batches = append(batches, Batch{
-				ID: h.id, Registered: h, Clock: youngEpoch + 90, Order: order,
+				ID: h.id, Registered: h, Clock: youngEpoch + 120, Order: order,
 				Points: []Row{{Time: youngEpoch + offset, Bits: bits, Seq: 1}},
 			})
 		}
@@ -43,6 +48,7 @@ func TestYoungMergeSingletons(t *testing.T) {
 		}
 		add(disjoint, offset, uint64(i+1))
 		add(overlap, 40, 0x7ff8000000000030+uint64(i))
+		add(interleaved[i%len(interleaved)], offset, uint64(i+1)<<52)
 		seq := uint64(i + 1)
 		plan, err := planner.planParts(coreSealInput{Batches: batches, Next: coreFrontier{NextPart: seq}})
 		if err != nil {
@@ -102,8 +108,8 @@ func TestYoungMergeSingletons(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if names != 3 {
-				t.Fatalf("merged part contains %d of 3 envelopes", names)
+			if names != 6 {
+				t.Fatalf("merged part contains %d of 6 envelopes", names)
 			}
 		})
 	}
