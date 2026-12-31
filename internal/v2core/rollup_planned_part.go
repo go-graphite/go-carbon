@@ -16,18 +16,21 @@ func writePlannedRollupTuples(path string, part plannedRollupPart) (v2part.Descr
 	}
 	defer w.Abort()
 	var shards []uint16
+	native := part.Spec.Source.Seq != 0
+	var orders v2part.OrderEncoding
 	for _, segment := range part.Segments {
-		next := 0
+		first := true
 		for i, kv := range segment.tuples {
-			if i == next {
-				orders, n := sealOrderEncoding(len(segment.tuples)-i, func(j int) (*sealrollup.Record, []byte) {
-					return segment.payload(segment.tuples[i+j])
-				}, part.Spec.Source.Seq != 0)
-				next = i + n
+			if first && native && kv.summary != (orders == v2part.SummaryOrders) {
+				orders = v2part.ExactOrders
+				if kv.summary {
+					orders = v2part.SummaryOrders
+				}
 				if err = w.SetOrderEncoding(orders); err != nil {
 					return v2part.Descriptor{}, err
 				}
 			}
+			first = kv.end != 0
 			if len(shards) == 0 || shards[len(shards)-1] != kv.vshard {
 				shards = append(shards, kv.vshard)
 			}
@@ -83,28 +86,6 @@ func newPlannedRollupWriter(path string, spec v2part.Spec, generation uint64) (*
 		}
 	}
 	return w, nil
-}
-
-// Only the native planned-part handoff calls this selector, after the owner
-// assigns Seq. Copy/repack writers retain exact orders. The envelope terminates
-// the whole name, so uniqueness is checked across dense-run boundaries too.
-func sealOrderEncoding(n int, at func(int) (*sealrollup.Record, []byte), native bool) (v2part.OrderEncoding, int) {
-	unique := true
-	var prior *sealrollup.Record
-	for i := 0; i < n; i++ {
-		r, envelope := at(i)
-		if r == nil {
-			m, _, err := decodeRollupMetadataHeader(envelope)
-			policy, ok := v2part.ResolvePolicy(m.Frontier.Policy)
-			if native && unique && err == nil && ok && summaryPolicy(policy.Config, &m) {
-				return v2part.SummaryOrders, i + 1
-			}
-			return v2part.ExactOrders, i + 1
-		}
-		unique = unique && summarySealRecord(prior, r)
-		prior = r
-	}
-	return v2part.ExactOrders, n
 }
 
 func summarySealRecord(prior, r *sealrollup.Record) bool {

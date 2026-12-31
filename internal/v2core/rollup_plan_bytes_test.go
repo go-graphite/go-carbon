@@ -168,6 +168,27 @@ func writePlannedRollupPart(path string, file byteSealFile, spec v2part.Spec) (v
 	return d, d.Validate()
 }
 
+// sealOrderEncoding is the original writer-side selector, retained as the
+// byte oracle independently of the planner's carried choice.
+func sealOrderEncoding(n int, at func(int) (*sealrollup.Record, []byte), native bool) (v2part.OrderEncoding, int) {
+	unique := true
+	var prior *sealrollup.Record
+	for i := 0; i < n; i++ {
+		r, envelope := at(i)
+		if r == nil {
+			m, _, err := decodeRollupMetadataHeader(envelope)
+			policy, ok := v2part.ResolvePolicy(m.Frontier.Policy)
+			if native && unique && err == nil && ok && summaryPolicy(policy.Config, &m) {
+				return v2part.SummaryOrders, i + 1
+			}
+			return v2part.ExactOrders, i + 1
+		}
+		unique = unique && summarySealRecord(prior, r)
+		prior = r
+	}
+	return v2part.ExactOrders, n
+}
+
 // decodedPlannedKV is the logical tuple used by the independent key oracle.
 type decodedPlannedKV struct {
 	name   v2part.ID
@@ -207,6 +228,14 @@ func testPlannedSegment(tuples []decodedPlannedKV) plannedSegment {
 			tuple.end = len(out.arena)
 		}
 		out.tuples = append(out.tuples, tuple)
+	}
+	for first := 0; first < len(tuples); {
+		orders, n := sealOrderEncoding(len(tuples)-first, func(i int) (*sealrollup.Record, []byte) {
+			kv := tuples[first+i]
+			return kv.record, kv.value
+		}, true)
+		out.tuples[first].summary = orders == v2part.SummaryOrders
+		first += n
 	}
 	return out
 }
