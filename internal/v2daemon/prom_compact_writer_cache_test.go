@@ -346,7 +346,7 @@ func TestPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t *testing.T) 
 	mirror, mirrorRead := compactLooseMirror(t, source, &cfg)
 	p := openJournalTestStore(t, cfg)
 	p.blockPublication.stop()
-	fixture := compactExpiryFixture{p: p, source: source, mirror: mirror, mirrorRead: mirrorRead}
+	fixture := compactExpiryFixture{p: p, cfg: cfg, source: source, mirror: mirror, mirrorRead: mirrorRead}
 	initial := fixture.copy(t, "initial", false)
 	require(t, p.trimWriterCache(t.Context()))
 	if len(p.writerCache.seals) != 2 || len(p.archive.recent) != 2 {

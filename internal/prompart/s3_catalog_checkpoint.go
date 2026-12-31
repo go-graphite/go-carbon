@@ -300,7 +300,7 @@ func (s *s3ReadSource) verifyCompactRecoveryArchives(ctx context.Context, prefix
 func (s *s3ReadSource) verifyCompactRecoveryGeneration(ctx context.Context, prefix, name string, g catalogGeneration, objects *[]compactRecoveryObject) error {
 	pin, _ := catalogDigest(g.Manifest)
 	shard := catalogShard(prefix, name, g)
-	blocks, err := s.openFloatPublicationWithVerification(ctx, shard, pin, name, g.First, g.Last, g.stream(), true, false, objects)
+	blocks, err := s.openFloatPublicationWithVerification(ctx, shard, pin, name, g.First, g.Last, g.stream(), true, floatVerifyBodies, objects)
 	if err != nil {
 		return err
 	}

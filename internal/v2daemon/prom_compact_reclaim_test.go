@@ -19,9 +19,20 @@ import (
 	publicprom "github.com/go-graphite/go-carbon/prom"
 )
 
-func compactReclaimFixture(t *testing.T, covered uint64, sharded bool) (*journalObjectTestServer, PrometheusConfig, prompart.IntakeCheckpointBase) {
+type compactReclaimTestOptions struct {
+	wrap          func(http.Handler) http.Handler
+	laterOffsetMS int64
+}
+
+func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options ...compactReclaimTestOptions) (*journalObjectTestServer, PrometheusConfig, prompart.IntakeCheckpointBase) {
 	t.Helper()
-	objects, cfg := compactCheckpointTestConfig(t)
+	var laterOffsetMS int64
+	var wrap []func(http.Handler) http.Handler
+	if len(options) != 0 {
+		laterOffsetMS = options[0].laterOffsetMS
+		wrap = append(wrap, options[0].wrap)
+	}
+	objects, cfg := compactCheckpointTestConfig(t, wrap...)
 	predecessorSettle := 2 * time.Second
 	if sharded {
 		setShardedReclaimTestTimeouts(&cfg)
@@ -76,9 +87,9 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool) (*journal
 		writeIncrementTestSeal(t, cfg, 40, archiveTestStale)
 	}
 	objects.advanceRetentionTime(2 * time.Second)
-	writeIncrementTestSeal(t, cfg, 20, 0x7ff800000000003a)
+	writeIncrementTestSeal(t, cfg, laterOffsetMS+20, 0x7ff800000000003a)
 	objects.advanceRetentionTime(2 * time.Second)
-	writeIncrementTestSeal(t, cfg, 50, 0x4014000000000000)
+	writeIncrementTestSeal(t, cfg, laterOffsetMS+50, 0x4014000000000000)
 	objects.advanceRetentionTime(2 * time.Second)
 	p := openJournalTestStore(t, cfg)
 	publishCompactReclaimArchive(t, p, 1, covered)

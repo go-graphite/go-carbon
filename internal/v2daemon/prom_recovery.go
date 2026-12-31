@@ -160,36 +160,44 @@ func afterCompactBase(files []promRecoveryFile, through uint64) []promRecoveryFi
 
 const promJournalRenewInterval = 5 * time.Second
 
-func (p *PrometheusStore) restoreOwner(ctx context.Context, bootstrap, requireExisting bool) (err error) {
-	if p.archive.compact != nil {
-		// Copying and verifying a large compact archive can exceed a lease
-		// interval even when each individual object request is bounded.
-		var cancel context.CancelCauseFunc
-		ctx, cancel = context.WithCancelCause(ctx)
-		stop, done := make(chan struct{}), make(chan struct{})
-		go func() {
-			defer close(done)
-			renew := time.NewTicker(promJournalRenewInterval)
-			defer renew.Stop()
-			for {
-				select {
-				case <-ctx.Done():
+// Opening and verifying large compact inventories can exceed an owner lease
+// interval even when each object request is bounded.
+func (p *PrometheusStore) keepJournalLease(ctx context.Context) (context.Context, func() error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		renew := time.NewTicker(promJournalRenewInterval)
+		defer renew.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			case <-renew.C:
+				if err := p.journalLease.Check(ctx); err != nil {
+					cancel(err)
 					return
-				case <-stop:
-					return
-				case <-renew.C:
-					if err := p.journalLease.Check(ctx); err != nil {
-						cancel(err)
-						return
-					}
 				}
 			}
-		}()
+		}
+	}()
+	return ctx, func() error {
+		close(stop)
+		<-done
+		err := context.Cause(ctx)
+		cancel(nil)
+		return err
+	}
+}
+
+func (p *PrometheusStore) restoreOwner(ctx context.Context, bootstrap, requireExisting bool) (err error) {
+	if p.archive.compact != nil {
+		var finish func() error
+		ctx, finish = p.keepJournalLease(ctx)
 		defer func() {
-			close(stop)
-			<-done
-			err = errors.Join(err, context.Cause(ctx))
-			cancel(nil)
+			err = errors.Join(err, finish())
 		}()
 	}
 	if p.checkpointPrefix != "" {

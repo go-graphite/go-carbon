@@ -14,7 +14,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// The general proof and loose-seal reclaim path remains separately gated.
+// Fixtures can enroll disposable scopes and step the scheduler manually.
 type promRemoteReclaim struct {
 	budget       prompart.IntakeStockBudget
 	destination  *prompart.S3ReadConfig
@@ -22,6 +22,25 @@ type promRemoteReclaim struct {
 	expiryWindow time.Duration                 // Compact expiry is enrolled only by private fixtures.
 	manual       bool                          // Tests drive catalog publication and sweep at exact cut points.
 	guard        prompart.IntakeRetentionGuard // Legacy proof fixtures only.
+}
+
+func (p *PrometheusStore) openManagedCompactRetention(ctx context.Context, cfg PrometheusConfig) (err error) {
+	ctx, finish := p.keepJournalLease(ctx)
+	defer func() { err = errors.Join(err, finish()) }()
+	p.reclaim, err = p.journalLease.OpenCompactIntakeReclaim(ctx, p.blockPublication.publisher,
+		cfg.CompactCatalogPrefix, p.checkpointPrefix, p.checkpointScope, *cfg.CompactStock, *cfg.CompactMirror)
+	if err != nil {
+		return fmt.Errorf("enable Prometheus managed compact retention: %w", err)
+	}
+	// The separate plan namespace also sweeps obsolete root documents
+	// when compact generation expiry is disabled.
+	p.catalogExpiry, err = p.reclaim.EnableCompactCatalogExpiry(ctx)
+	if err != nil {
+		return fmt.Errorf("open Prometheus compact catalog maintenance: %w", err)
+	}
+	p.remoteRetentionWindow = cfg.CompactExpiryWindow
+	p.copyCompact = true
+	return nil
 }
 
 // The observer shares the publication worker's lifetime. Its scans run
@@ -150,10 +169,16 @@ func (p *PrometheusStore) expireManagedCompact(ctx context.Context) error {
 
 func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
 	if p.archive.compact != nil {
-		if p.catalogExpiry != nil && p.remoteRetentionWindow > 0 {
-			return p.expireManagedCompact(ctx)
+		var copyErr error
+		if p.copyCompact {
+			if err := p.reclaim.SyncCompactCatalog(ctx); err != nil {
+				copyErr = fmt.Errorf("sync Prometheus compact mirror: %w", err)
+			}
 		}
-		err := errors.Join(p.publishCompactCheckpoint(ctx), p.sweepRemoteProofs(ctx))
+		if p.catalogExpiry != nil && p.remoteRetentionWindow > 0 {
+			return errors.Join(copyErr, p.expireManagedCompact(ctx))
+		}
+		err := errors.Join(copyErr, p.publishCompactCheckpoint(ctx), p.sweepRemoteProofs(ctx))
 		if p.catalogExpiry != nil {
 			return errors.Join(err, p.catalogExpiry.SweepCompactOrphanRoots(ctx, p.verifyRemoteRecoveryBase))
 		}

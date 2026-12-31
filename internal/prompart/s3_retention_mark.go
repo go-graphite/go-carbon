@@ -98,11 +98,11 @@ func (l *IntakeJournalLease) enableIntakeReclaim(ctx context.Context, publisher 
 ) (*IntakeReclaimer, error) {
 	if l.checkpoint == nil || l.reclaim != nil || publisher == nil || publisher.reclaim != nil ||
 		!validBlockUploadsPrefix(checkpoint) || binding == (v2part.Digest{}) || guard == nil ||
-		sealCatalog != "" && !validBlockUploadsPrefix(sealCatalog) || budget.ReclamationKeys < 3 || budget.Keys <= budget.ReclamationKeys ||
-		budget.PublicationKeys == 0 || budget.Keys-budget.ReclamationKeys <= budget.PublicationKeys ||
-		budget.ReclamationBytes < retentionCursorLimit+retentionMarkLimit || budget.Bytes <= budget.ReclamationBytes ||
-		budget.PublicationBytes == 0 || budget.Bytes-budget.ReclamationBytes <= budget.PublicationBytes {
+		sealCatalog != "" && !validBlockUploadsPrefix(sealCatalog) {
 		return nil, errors.New("invalid Prometheus S3 proof reclamation configuration")
+	}
+	if err := budget.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid Prometheus S3 proof reclamation configuration: %w", err)
 	}
 	owner := l.CheckpointFrontier().Owner
 	ownerPrefix := hex.EncodeToString(owner[:]) + "/"

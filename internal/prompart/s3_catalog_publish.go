@@ -171,12 +171,16 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 	}
 	group, work := errgroup.WithContext(ctx)
 	group.SetLimit(cap(p.slots))
+	var dataClass types.StorageClass
+	if compactOnly {
+		dataClass = p.compactDataClass
+	}
 	for _, name := range m.Parts {
 		if work.Err() != nil {
 			break
 		}
 		part, _ := catalogDigest(name)
-		group.Go(func() error { return p.putPart(work, root, shard, publicationPart{name: name, pin: part}) })
+		group.Go(func() error { return p.putPart(work, root, shard, publicationPart{name: name, pin: part}, dataClass) })
 	}
 	if err := group.Wait(); err != nil {
 		return err
@@ -471,23 +475,32 @@ func (p *S3BlockPublisher) copyCatalogPart(ctx context.Context, source, shard st
 }
 
 func (p *S3BlockPublisher) copyCatalogObject(ctx context.Context, sourceKey, key string) error {
-	call, cancel := context.WithTimeout(ctx, p.source.timeout)
-	defer cancel()
-	select {
-	case p.slots <- struct{}{}:
-	case <-call.Done():
-		return call.Err()
-	}
-	defer func() { <-p.slots }()
-	_, err := p.source.client.CopyObject(call, &s3.CopyObjectInput{
-		Bucket: aws.String(p.source.bucket), Key: aws.String(key), IfNoneMatch: aws.String("*"),
-		CopySource:        aws.String(url.PathEscape(p.source.bucket + "/" + sourceKey)),
-		ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
-	})
+	_, err := p.copyCatalogObjectTo(ctx, p.source, sourceKey, key, "")
 	if err != nil && !uploadConflict(err) {
 		return fmt.Errorf("copy catalog object %q: %w", key, err)
 	}
 	return nil
+}
+
+func (p *S3BlockPublisher) copyCatalogObjectTo(ctx context.Context, destination *s3ReadSource, sourceKey, key string, class types.StorageClass) (*s3.CopyObjectOutput, error) {
+	call, cancel := context.WithTimeout(ctx, destination.timeout)
+	defer cancel()
+	select {
+	case p.slots <- struct{}{}:
+	case <-call.Done():
+		return nil, call.Err()
+	}
+	defer func() { <-p.slots }()
+	return destination.client.CopyObject(call, catalogCopyInput(p.source.bucket, destination.bucket, sourceKey, key, class))
+}
+
+func catalogCopyInput(sourceBucket, destinationBucket, sourceKey, key string, class types.StorageClass) *s3.CopyObjectInput {
+	return &s3.CopyObjectInput{
+		Bucket: aws.String(destinationBucket), Key: aws.String(key), IfNoneMatch: aws.String("*"),
+		CopySource:        aws.String(url.PathEscape(sourceBucket + "/" + sourceKey)),
+		ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+		StorageClass:      class,
+	}
 }
 
 func (p *S3BlockPublisher) catalogForUpdate(ctx context.Context, prefix string, compactOnly bool) (queryCatalog, string, error) {

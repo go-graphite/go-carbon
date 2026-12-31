@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,25 +35,31 @@ type journalObject struct {
 	data           []byte
 	checksum, etag string
 	modified       time.Time
+	storageClass   string
 }
 
 type journalObjectTestServer struct {
-	mu                 sync.Mutex
-	objects            map[string]journalObject
-	put                func(http.ResponseWriter, *http.Request, func())
-	checkpointPut      func(http.ResponseWriter, *http.Request, []byte, func())
-	gets               []string
-	lists              []string
-	listHook           func(http.ResponseWriter, *http.Request) bool // Runs with mu held.
-	deleteErrors       map[string]string
-	deleteOmit         map[string]bool
-	deleteReplace      map[string]journalObject
-	ignoreDeleteETags  bool
-	checksumHeadPrefix string
-	deleteCalls        int
-	deleteKeys         []string
-	serverTime         time.Time
-	versioning         string
+	mu                  sync.Mutex
+	objects             map[string]journalObject
+	put                 func(http.ResponseWriter, *http.Request, func())
+	checkpointPut       func(http.ResponseWriter, *http.Request, []byte, func())
+	gets                []string
+	lists               []string
+	listHook            func(http.ResponseWriter, *http.Request) bool // Runs with mu held.
+	deleteErrors        map[string]string
+	deleteOmit          map[string]bool
+	deleteReplace       map[string]journalObject
+	ignoreDeleteETags   bool
+	ignoreCopyCondition bool
+	checksumHeadPrefix  string
+	checksumHeads       []string
+	deleteCalls         int
+	deleteKeys          []string
+	serverTime          time.Time
+	versioning          string
+	objectLock          bool
+	lifecycle           string
+	copyFrom            *journalObjectTestServer
 }
 
 // Snapshot only the object map. Fault cases clone any body they mutate.
@@ -98,11 +105,19 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Query().Has("object-lock") {
+		if s.objectLock {
+			fmt.Fprint(w, "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>")
+			return
+		}
 		journalObjectError(w, 404, "ObjectLockConfigurationNotFoundError")
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Query().Has("lifecycle") {
-		journalObjectError(w, 404, "NoSuchLifecycleConfiguration")
+		if s.lifecycle == "" {
+			journalObjectError(w, 404, "NoSuchLifecycleConfiguration")
+		} else {
+			fmt.Fprint(w, s.lifecycle)
+		}
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
@@ -162,9 +177,14 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		if s.checksumHeadPrefix != "" && strings.HasPrefix(key, s.checksumHeadPrefix) &&
 			r.Header.Get("X-Amz-Checksum-Mode") == "ENABLED" {
 			w.Header().Set("X-Amz-Checksum-Sha256", current.checksum)
+			w.Header().Set("X-Amz-Checksum-Type", "FULL_OBJECT")
+			s.checksumHeads = append(s.checksumHeads, key)
 		}
 		w.Header().Set("ETag", current.etag)
 		w.Header().Set("Last-Modified", current.modified.UTC().Format(http.TimeFormat))
+		if current.storageClass != "" {
+			w.Header().Set("X-Amz-Storage-Class", current.storageClass)
+		}
 	case http.MethodDelete:
 		s.deleteCalls++
 		if match := r.Header.Get("If-Match"); exists && match != "" && current.etag != match {
@@ -181,6 +201,9 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		}
 		w.Header().Set("ETag", current.etag)
 		w.Header().Set("Last-Modified", current.modified.UTC().Format(http.TimeFormat))
+		if current.storageClass != "" {
+			w.Header().Set("X-Amz-Storage-Class", current.storageClass)
+		}
 		if r.Header.Get("Range") != "" {
 			http.ServeContent(w, r, key, current.modified, bytes.NewReader(current.data))
 			return
@@ -188,14 +211,18 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		w.Header().Set("X-Amz-Checksum-Sha256", current.checksum)
 		_, _ = w.Write(current.data)
 	case http.MethodPut:
+		if match := r.Header.Get("If-Match"); match != "" && (!exists || current.etag != match) ||
+			r.Header.Get("If-None-Match") == "*" && exists && (r.Header.Get("X-Amz-Copy-Source") == "" || !s.ignoreCopyCondition) {
+			journalObjectError(w, 412, "PreconditionFailed")
+			return
+		}
+		if copySource := r.Header.Get("X-Amz-Copy-Source"); copySource != "" {
+			s.copyObject(w, r, key, copySource, now)
+			return
+		}
 		data, err := io.ReadAll(r.Body)
 		if err != nil {
 			journalObjectError(w, 400, "InvalidRequest")
-			return
-		}
-		if match := r.Header.Get("If-Match"); match != "" && (!exists || current.etag != match) ||
-			r.Header.Get("If-None-Match") == "*" && exists {
-			journalObjectError(w, 412, "PreconditionFailed")
 			return
 		}
 		digest := sha256.Sum256(data)
@@ -204,7 +231,8 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 			journalObjectError(w, 400, "BadDigest")
 			return
 		}
-		object := journalObject{data, checksum, "\"" + hex.EncodeToString(digest[:]) + "\"", now}
+		object := journalObject{data: data, checksum: checksum, etag: "\"" + hex.EncodeToString(digest[:]) + "\"",
+			modified: now, storageClass: r.Header.Get("X-Amz-Storage-Class")}
 		persist := func() {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -225,6 +253,28 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+func (s *journalObjectTestServer) copyObject(w http.ResponseWriter, r *http.Request, key, copySource string, now time.Time) {
+	source, err := url.PathUnescape(copySource)
+	originKey, valid := strings.CutPrefix(source, "archive/")
+	if err != nil || !valid || s.copyFrom == nil || r.Header.Get("If-None-Match") != "*" ||
+		r.Header.Get("X-Amz-Checksum-Algorithm") != "SHA256" {
+		journalObjectError(w, 400, "InvalidRequest")
+		return
+	}
+	s.copyFrom.mu.Lock()
+	object, exists := s.copyFrom.objects[originKey]
+	s.copyFrom.mu.Unlock()
+	if !exists {
+		journalObjectError(w, 404, "NoSuchKey")
+		return
+	}
+	object.storageClass = r.Header.Get("X-Amz-Storage-Class")
+	object.etag = `"copy-` + strings.Trim(object.etag, `"`) + `"`
+	object.modified = now
+	s.objects[key] = object
+	fmt.Fprintf(w, "<CopyObjectResult><ETag>%s</ETag><ChecksumSHA256>%s</ChecksumSHA256></CopyObjectResult>", object.etag, object.checksum)
 }
 
 func journalStoreTest(t *testing.T) (*journalObjectTestServer, PrometheusConfig) {

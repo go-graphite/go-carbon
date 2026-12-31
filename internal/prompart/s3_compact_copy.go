@@ -2,17 +2,30 @@ package prompart
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"io/fs"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/go-graphite/go-carbon/internal/v2part"
+	"golang.org/x/sync/errgroup"
 )
 
 // CompactCatalogCopy lists the exact immutable objects to copy. The caller
-// creates the objects without overwriting existing keys and then calls
+// creates the objects with CopyObjectInput (or equivalent conditional
+// writes using the specified storage classes) and then calls
 // CommitCompactCatalogCopy with the same attempt.
 type CompactCatalogCopy struct {
 	Root    string
@@ -22,6 +35,14 @@ type CompactCatalogCopy struct {
 
 type CompactCatalogCopyObject struct {
 	Source, Destination string
+	StorageClass        types.StorageClass
+}
+
+// CopyObjectInput creates the destination object without replacing an
+// existing key. CommitCompactCatalogCopy verifies the resulting closure,
+// including any objects left by an earlier attempt.
+func (o CompactCatalogCopyObject) CopyObjectInput(sourceBucket, destinationBucket string) *s3.CopyObjectInput {
+	return catalogCopyInput(sourceBucket, destinationBucket, o.Source, o.Destination, o.StorageClass)
 }
 
 // CompactCatalogCopyReceipt binds the source root to the independently
@@ -40,6 +61,115 @@ func (c CompactCatalogCopyReceipt) valid() bool {
 }
 
 const compactCopyHoldPrefix = "compact-copy-"
+
+// SyncCompactCatalog resumes the owner's pending copy or verifies a new
+// root. One scheduled worker uses these two attempt names. The committed
+// receipt selects the other name, even after an uncertain commit or restart.
+func (r *IntakeReclaimer) SyncCompactCatalog(ctx context.Context) error {
+	m := r.compact
+	if m == nil || m.destination == nil {
+		return ErrS3CatalogCoverage
+	}
+	source := m.publisher.catalogReadback()
+	current, err := source.committedCatalogMode(ctx, m.prefix, m.publisher.prefix, true)
+	if err != nil {
+		return err
+	}
+	state, err := source.readCatalogState(ctx, m.prefix)
+	if err != nil {
+		return err
+	}
+	proof := state.state.Compact
+	if proof == nil || !proof.Ready || proof.ReadOnly || proof.Binding != r.binding {
+		return ErrS3CatalogCoverage
+	}
+	attempt := "owner-sync-a"
+	if proof.Mirror != nil && proof.Mirror.Attempt == attempt {
+		attempt = "owner-sync-b"
+	}
+	if proof.Mirror != nil && proof.Mirror.Root == current.pointer.Root &&
+		state.state.Holds[compactCopyHoldPrefix+attempt].Kind == "" {
+		mirror, receipt, err := m.readDestinationCatalog(ctx, m.publisher.prefix, r.owner)
+		if err != nil {
+			return err
+		}
+		if proof.Mirror.matches(mirror, receipt) {
+			return nil
+		}
+	}
+	plan, err := r.BeginCompactCatalogCopy(ctx, attempt)
+	if err != nil {
+		return err
+	}
+	group, work := errgroup.WithContext(ctx)
+	group.SetLimit(cap(m.publisher.slots))
+	for _, obj := range plan.Objects {
+		if work.Err() != nil {
+			break
+		}
+		group.Go(func() error {
+			_, err := m.publisher.copyCatalogObjectTo(work, m.destination, obj.Source, obj.Destination, obj.StorageClass)
+			if err != nil && !compactPreconditionFailed(err) {
+				return fmt.Errorf("copy compact catalog object %q: %w", obj.Destination, err)
+			}
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	_, err = r.CommitCompactCatalogCopy(ctx, attempt)
+	return err
+}
+
+// Probe conditional creation across the configured buckets without changing
+// a catalog key. The source probe supplies the disposable object.
+func (m *compactProofReclaimer) probeConditionalCopy(ctx context.Context, source string) (err error) {
+	token := source[strings.LastIndexByte(source, '/')+1:]
+	key := catalogRoot + m.copyPrefix + "/conditional-probe/" + token
+	out, err := m.publisher.copyCatalogObjectTo(ctx, m.destination, source, key, "")
+	if err != nil {
+		return fmt.Errorf("probe compact mirror CopyObject: %w", err)
+	}
+	if out.CopyObjectResult == nil || aws.ToString(out.CopyObjectResult.ETag) == "" {
+		return errors.New("compact mirror CopyObject did not report an ETag")
+	}
+	etag := out.CopyObjectResult.ETag
+	defer func() {
+		d := m.destination
+		call, cancel := context.WithTimeout(ctx, d.timeout)
+		_, deleteErr := d.client.DeleteObject(call, &s3.DeleteObjectInput{Bucket: &d.bucket, Key: &key, IfMatch: etag})
+		cancel()
+		err = errors.Join(err, deleteErr)
+		if deleteErr == nil {
+			_, headErr := headRetentionObject(ctx, d.client, d.bucket, d.timeout, key)
+			if !errors.Is(headErr, fs.ErrNotExist) {
+				err = errors.Join(err, errors.New("compact mirror copy probe did not become absent"), headErr)
+			}
+		}
+	}()
+	body, err := m.destination.get(ctx, key, 0, 0, int64(len(token)))
+	if err != nil {
+		return err
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, int64(len(token)+1)))
+	if err := closeS3Body(body, err); err != nil {
+		return err
+	}
+	if string(raw) != token {
+		return errors.New("compact mirror copy probe identity changed")
+	}
+	_, err = m.publisher.copyCatalogObjectTo(ctx, m.destination, source, key, "")
+	if !compactPreconditionFailed(err) {
+		return errors.Join(errors.New("compact mirror CopyObject did not enforce If-None-Match"), err)
+	}
+	return nil
+}
+
+func compactPreconditionFailed(err error) bool {
+	var response *smithyhttp.ResponseError
+	return errors.As(err, &response) && response.HTTPStatusCode() == http.StatusPreconditionFailed
+}
 
 func (r *IntakeReclaimer) BeginCompactCatalogCopy(ctx context.Context, attempt string) (CompactCatalogCopy, error) {
 	var copyPlan CompactCatalogCopy
@@ -70,26 +200,30 @@ func (r *IntakeReclaimer) BeginCompactCatalogCopy(ctx context.Context, attempt s
 		root = current
 	}
 	keys := make(map[string]struct{})
-	if err := s.verifyCatalogClosure(ctx, prefix, root, r.owner, keys); err != nil {
+	if err := s.verifyCatalogClosureAfter(ctx, prefix, root, r.owner, keys, 0, floatVerifySampleReceipt); err != nil {
 		return copyPlan, err
 	}
 	ordered := slices.Sorted(maps.Keys(keys))
 	sourceRoot := catalogRoot + prefix + "/"
 	targetRoot := catalogRoot + m.copyPrefix + "/"
-	sourceShard := s3PublicationRoot + hex.EncodeToString([]byte(sourceRoot))
-	targetShard := s3PublicationRoot + hex.EncodeToString([]byte(targetRoot))
+	sourceShard := s3PublicationRoot + hex.EncodeToString([]byte(sourceRoot+"generation/"))
+	targetShard := s3PublicationRoot + hex.EncodeToString([]byte(targetRoot+"generation/"))
 	copyPlan = CompactCatalogCopy{Root: root.pointer.Root, Through: root.anchor(prefix, r.owner).Through,
 		Objects: make([]CompactCatalogCopyObject, 0, len(ordered))}
 	for _, key := range ordered {
-		var target string
+		object := CompactCatalogCopyObject{Source: key}
 		if suffix, ok := strings.CutPrefix(key, sourceRoot); ok {
-			target = targetRoot + suffix
+			object.Destination = targetRoot + suffix
 		} else if suffix, ok := strings.CutPrefix(key, sourceShard); ok {
-			target = targetShard + suffix
+			object.Destination = targetShard + suffix
+			// The encoded shard comes before the object kind and digest.
+			if _, path, ok := strings.Cut(suffix, "/"); ok && strings.HasPrefix(path, "data/") {
+				object.StorageClass = m.publisher.compactDataClass
+			}
 		} else {
 			return CompactCatalogCopy{}, ErrS3CatalogCoverage
 		}
-		copyPlan.Objects = append(copyPlan.Objects, CompactCatalogCopyObject{Source: key, Destination: target})
+		copyPlan.Objects = append(copyPlan.Objects, object)
 	}
 	if old := state.state.Holds[name]; old.Kind != "" && (old.Kind != CatalogHoldPendingCopy || !slices.Equal(old.Keys, ordered)) {
 		return CompactCatalogCopy{}, ErrS3CatalogCoverage
@@ -167,7 +301,7 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 	if err := s.verifyManagedCompactRoot(ctx, m.prefix, primary.state, current.root, true); err != nil {
 		return result, err
 	}
-	previous, remote, err := m.verifyDestination(ctx, seals, r.owner)
+	previous, remote, err := m.verifyDestination(ctx, seals, r.owner, floatVerifySampleReceipt)
 	if err != nil {
 		return result, err
 	}
@@ -190,7 +324,7 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 		return result, ErrS3CatalogCoverage
 	}
 	copied := committedCatalog{root: root, pointer: catalogPointer{Root: held.pointer.Root, Floors: root.floors()}}
-	if err := d.verifyCatalogClosure(ctx, m.copyPrefix, copied, r.owner, nil); err != nil {
+	if err := d.verifyCatalogClosureAfter(ctx, m.copyPrefix, copied, r.owner, nil, 0, floatVerifySampleReceipt); err != nil {
 		return result, err
 	}
 	err = d.withCatalogFence(ctx, m.copyPrefix, seals, remote, func(call context.Context, destination *catalogFence) error {
@@ -235,6 +369,38 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 		return CompactCatalogCopyReceipt{}, err
 	}
 	return result, nil
+}
+
+// Publication already checked the sample frames at this digest. Copy
+// verification needs to prove the same bytes are present, without building
+// frame locations and digests for a reader that will never serve queries.
+func (s *s3ReadSource) verifyCompactCopyData(ctx context.Context, shard string, pin v2part.Digest, part *sealedPart) error {
+	ref := part.desc.Files[0]
+	key := s3ObjectKey(shard, "data", ref.SHA256)
+	head, err := s.headCompactObject(ctx, key, true)
+	if err != nil {
+		return s3ReadError("HEAD", key, err)
+	}
+	if head.ContentLength != nil && *head.ContentLength != int64(ref.Bytes) {
+		return fmt.Errorf("%w: sample object length differs for %q", ErrS3Corrupt, key)
+	}
+	// Some stores omit the checksum type, or return a multipart checksum
+	// which cannot be compared to the descriptor's full-object SHA-256.
+	if head.ChecksumType == "" || head.ChecksumType == types.ChecksumTypeFullObject {
+		checksum := aws.ToString(head.ChecksumSHA256)
+		if len(checksum) == base64.StdEncoding.EncodedLen(len(ref.SHA256)) {
+			decoded, err := base64.StdEncoding.Strict().DecodeString(checksum)
+			if err == nil && len(decoded) == len(ref.SHA256) {
+				if v2part.Digest(decoded) != ref.SHA256 {
+					return fmt.Errorf("%w: sample object checksum differs for %q", ErrS3Corrupt, key)
+				}
+				if head.ContentLength != nil {
+					return nil
+				}
+			}
+		}
+	}
+	return s.openData(ctx, nil, shard, pin, part)
 }
 
 func (c CompactCatalogCopyReceipt) matches(root committedCatalog, receipt catalogStateReceipt) bool {
