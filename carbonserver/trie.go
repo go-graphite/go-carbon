@@ -308,6 +308,7 @@ type trieIndex struct {
 
 	// qau: Quota And Usage
 	qauMetrics       []points.Points
+	rejectedPaths    atomic.Pointer[rejectedMetricPaths]
 	estimateSize     func(metric string) (logicalSize, physicalSize, dataPoints int64)
 	maxCreatesTicker *helper.ThrottleTicker
 	throttledCreates atomic.Uint64

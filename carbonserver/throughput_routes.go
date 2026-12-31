@@ -89,7 +89,7 @@ func (listener *CarbonserverListener) ShouldThrottleMetricWithHash(ps *points.Po
 		if ti.throughputThrottleHashed(ps, hash) {
 			return true
 		}
-		return !inCache && ti.throttleMetric(ps)
+		return !inCache && ti.throttleMetricHashed(ps, hash)
 	}
 	route, _ := (*state).(*throughputRoute)
 	if route == nil || route.owner != routes {
@@ -99,7 +99,7 @@ func (listener *CarbonserverListener) ShouldThrottleMetricWithHash(ps *points.Po
 	if ti.checkThroughput(ps, route.namespaces, hash) {
 		return true
 	}
-	return !inCache && ti.throttleMetric(ps)
+	return !inCache && ti.throttleMetricHashed(ps, hash)
 }
 
 func (ti *trieIndex) checkThroughput(ps *points.Points, namespaces []*throughputUsagePerNamespace, stripe uint64) bool {

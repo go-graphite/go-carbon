@@ -143,6 +143,10 @@ func ReadFileListCache(p string, version FLCVersion, writer io.Writer) error {
 //
 // Supported mode values are: 'r' for read only, 'w' for write only.
 func NewFileListCache(p string, version FLCVersion, mode byte) (FileListCache, error) {
+	return newFileListCache(p, version, mode, gzip.DefaultCompression)
+}
+
+func newFileListCache(p string, version FLCVersion, mode byte, compression int) (FileListCache, error) {
 	var flc FileListCache
 	var flcc = &fileListCacheCommon{
 		version: version,
@@ -183,7 +187,11 @@ func NewFileListCache(p string, version FLCVersion, mode byte) (FileListCache, e
 		if err != nil {
 			return nil, err
 		}
-		flcc.writer = gzip.NewWriter(flcc.file)
+		flcc.writer, err = gzip.NewWriterLevel(flcc.file, compression)
+		if err != nil {
+			_ = flcc.Abort()
+			return nil, err
+		}
 
 		// FLCVersionUnspecified is not supported here because go-carbon
 		// need to know what version of flc it needs to generate.
@@ -299,7 +307,11 @@ func newFileListCacheV2ReadOnly(flcc *fileListCacheCommon) (*fileListCacheV2, er
 }
 
 func (flc *fileListCacheV2) Write(entry *FLCEntry) error {
-	flc.entryBuffer = appendFLCv2Entry(flc.entryBuffer[:0], entry.Path, entry.LogicalSize, entry.PhysicalSize, entry.DataPoints, entry.FirstSeenAt)
+	return writeFLCv2Record(flc, entry.Path, entry)
+}
+
+func writeFLCv2Record[P string | []byte](flc *fileListCacheV2, path P, entry *FLCEntry) error {
+	flc.entryBuffer = appendFLCv2Entry(flc.entryBuffer[:0], path, entry.LogicalSize, entry.PhysicalSize, entry.DataPoints, entry.FirstSeenAt)
 	_, err := flc.writer.Write(flc.entryBuffer)
 
 	return err

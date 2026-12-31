@@ -86,3 +86,62 @@ func TestMetricStoreRebuildMetricsExcludeIncrementalUpdates(t *testing.T) {
 		})
 	}
 }
+
+func TestMappedCatalogRebuildResetsScanInterval(t *testing.T) {
+	root := t.TempDir()
+	db, err := store.Open(filepath.Join(root, "store"), store.Options{SyncInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	l, _ := newScanTestListener(root, filepath.Join(root, "files.flc"), 2)
+	l.logger = zap.NewNop()
+	l.SetMetricStore(db)
+	l.scanTicker = time.NewTicker(time.Hour)
+	defer l.Stop()
+
+	const interval = 5 * time.Millisecond
+	l.SetScanFrequency(interval)
+	l.updateScheduledFileList(root, nil, nil)
+	initial := l.CurrentFileIndex().trieIdx
+	defer initial.snapshot.close()
+	waitForScan := func() {
+		t.Helper()
+		select {
+		case <-l.scanTicker.C:
+		case <-time.After(time.Second):
+			t.Fatal("expected the short periodic scan interval")
+		}
+	}
+	waitForScan()
+
+	l.SetScanFrequency(time.Hour)
+	l.updateScheduledFileList(root, nil, nil) // Idle refresh leaves the schedule alone.
+	waitForScan()
+	ctx := context.Background()
+	if _, err := db.Create(ctx, store.MetricConfig{
+		Name: "a.metric", Retentions: []store.Retention{{Step: 1, Count: 60}}, AggregationMethod: store.Average,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	l.updateScheduledFileList(root, nil, nil)
+	if l.CurrentFileIndex().trieIdx != initial || !l.MetricExists("a.metric") {
+		t.Fatal("expected an incremental addition")
+	}
+	waitForScan()
+
+	if err := db.Delete(ctx, "a.metric"); err != nil {
+		t.Fatal(err)
+	}
+	l.updateScheduledFileList(root, nil, nil)
+	current := l.CurrentFileIndex().trieIdx
+	if current == initial || l.MetricExists("a.metric") {
+		t.Fatal("expected a full rebuild after deletion")
+	}
+	defer current.snapshot.close()
+	select {
+	case <-l.scanTicker.C:
+		t.Fatal("periodic tick arrived before the new interval")
+	case <-time.After(4 * interval):
+	}
+}

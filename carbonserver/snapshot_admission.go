@@ -64,34 +64,40 @@ func newSnapshotAdmissionMemo(records uint64) *snapshotAdmissionMemo {
 // Only the existence check populates the memo. Bulk catalogue walks and the
 // prefix walk for creation quotas still use the FST directly.
 func (s *indexSnapshot) containsMetricForAdmission(metric, fileExt string) (bool, error) {
+	found, _, err := s.lookupAdmission(metric, fileExt, nil, 0)
+	return found, err
+}
+
+func (s *indexSnapshot) lookupAdmission(metric, fileExt string, rejected *rejectedMetricPaths, hash uint64) (bool, *rejectedMetricPath, error) {
 	memo := s.admissionMemo
-	if memo == nil || fileExt != ".wsp" {
-		return s.containsMetric(metric, fileExt)
-	}
-	metrics := memo.metrics.Load()
-	cacheable := len(metric) > 0 && len(metric) <= snapshotAdmissionMaxName
-	var hash uint64
-	if cacheable {
-		hash = helper.HashString(metric)
-		page := memo.page(hash).Load()
-		if page != nil {
-			if _, hit := memo.probe(page, metric, hash); hit {
-				if metrics != nil {
-					atomic.AddUint64(&metrics.SnapshotAdmissionMemoHit, 1)
+	var memoHash uint64
+	cacheable := memo != nil && fileExt == ".wsp" && len(metric) > 0 && len(metric) <= snapshotAdmissionMaxName
+	if memo != nil && fileExt == ".wsp" {
+		metrics := memo.metrics.Load()
+		if cacheable {
+			memoHash = helper.HashString(metric)
+			if page := memo.page(memoHash).Load(); page != nil {
+				if _, hit := memo.probe(page, metric, memoHash); hit {
+					if metrics != nil {
+						atomic.AddUint64(&metrics.SnapshotAdmissionMemoHit, 1)
+					}
+					return true, nil, nil
 				}
-				return true, nil
 			}
+		}
+		if metrics != nil {
+			atomic.AddUint64(&metrics.SnapshotAdmissionMemoMiss, 1)
 		}
 	}
 
-	if metrics != nil {
-		atomic.AddUint64(&metrics.SnapshotAdmissionMemoMiss, 1)
+	if path := rejected.lookup(metric, hash); path != nil {
+		return false, path, nil
 	}
 	found, row, err := s.metricRow(metric, fileExt)
 	if found && err == nil && cacheable && !memo.full.Load() {
-		memo.remember(metric, hash, row)
+		memo.remember(metric, memoHash, row)
 	}
-	return found, err
+	return found, nil, err
 }
 
 func (m *snapshotAdmissionMemo) page(hash uint64) *atomic.Pointer[snapshotAdmissionPage] {
