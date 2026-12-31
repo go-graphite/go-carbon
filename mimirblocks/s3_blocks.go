@@ -306,7 +306,7 @@ func newRemoteObject(bucket *S3Bucket, key string, pages *pageCache, info object
 	return &remoteObject{bucket: bucket, key: key, objectInfo: info, id: id, pages: pages}, nil
 }
 
-func (b *Block) remoteChunk(ctx context.Context, segment uint64, offset int64, ref chunks.ChunkRef) (chunkenc.Chunk, error) {
+func (b *Block) remoteChunk(ctx context.Context, segment uint64, offset int64, ref chunks.ChunkRef, reserve func(int64) error) (chunkenc.Chunk, error) {
 	if segment >= uint64(len(b.remoteSegments)) {
 		return nil, fmt.Errorf("TSDB chunk reference %d is out of bounds", ref)
 	}
@@ -323,7 +323,15 @@ func (b *Block) remoteChunk(ctx context.Context, segment uint64, offset int64, r
 	if k <= 0 || left < 0 || n > uint64(left) || n > maxObjectRead-binary.MaxVarintLen64-chunkOverhead {
 		return nil, fmt.Errorf("TSDB chunk reference %d has invalid length", ref)
 	}
-	data, err := obj.read(ctx, offset, int64(k)+int64(n)+chunkOverhead)
+	length := int64(k) + int64(n) + chunkOverhead
+	if reserve != nil {
+		// A slice into the page can pin its entire backing array. A
+		// cross-page record assembles its own contiguous backing array.
+		if err := reserve(max(pageBytes, length)); err != nil {
+			return nil, err
+		}
+	}
+	data, err := obj.read(ctx, offset, length)
 	if err != nil {
 		return nil, err
 	}

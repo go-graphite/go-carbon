@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
@@ -24,6 +25,9 @@ type queryAccounting struct {
 	samples       int64
 	chunkBytes    int64
 	maxChunkBytes int64
+	memory        *selectmem.Lease
+	memoryContext context.Context
+	memoryBytes   int64
 }
 
 func (a *queryAccounting) addSeries(key labels.Labels) error {
@@ -47,6 +51,13 @@ func (a *queryAccounting) addSeries(key labels.Labels) error {
 func (a *queryAccounting) recordSeries(key labels.Labels) error {
 	if int64(len(a.series)) >= a.limits.MaxFetchedSeries {
 		return &prom.QueryLimitError{Reason: prom.FetchedSeriesLimit, Limit: a.limits.MaxFetchedSeries}
+	}
+	if a.memory != nil {
+		n := int64(len(a.key)) + int64(key.ByteSize()) + 64
+		if err := a.memory.Charge(a.memoryContext, n); err != nil {
+			return err
+		}
+		a.memoryBytes += n
 	}
 	if a.series == nil {
 		a.series = make(map[string]labels.Labels)

@@ -138,7 +138,7 @@ func (p *sourceChunkPlan) decode(ctx context.Context, source *sourceChunkReader,
 		if points != nil {
 			deleted, err = decoder.appendPackedXOR(chunk, points, deleted)
 		} else {
-			it, deleted, err = decoder.appendChunk(chunk, it, deleted)
+			it, deleted, err = decoder.appendChunk(ctx, chunk, it, deleted)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("decode source chunk %d: %w", chunk.Ref, err)

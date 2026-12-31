@@ -84,6 +84,7 @@ type App struct {
 	promWriteReceiver *promreceiver.Receiver
 	promWriteMetrics  *prommetrics.Owner
 	promReadMemory    *promReadMemoryMetrics
+	promSelectMemory  *promSelectMemoryMetrics
 
 	// inputCleanupNotice is how long DumpStop waits for input cleanup before
 	// it logs that reads stay available; zero means five seconds.
@@ -711,6 +712,10 @@ func (app *App) stopAll() {
 	if app.promReadMemory != nil {
 		app.PromRegisterer.Unregister(app.promReadMemory)
 		app.promReadMemory = nil
+	}
+	if app.promSelectMemory != nil {
+		app.PromRegisterer.Unregister(app.promSelectMemory)
+		app.promSelectMemory = nil
 	}
 	app.stopV2PromWritable()
 	if app.restartBudgetStop != nil {

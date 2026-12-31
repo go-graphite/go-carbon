@@ -12,8 +12,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/internal/v2root"
 	"github.com/go-graphite/go-carbon/points"
@@ -785,10 +787,14 @@ func selectReadWindows(req prom.SelectRequest) *publicprom.ReadWindows {
 
 func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, req prom.SelectRequest, packFloats bool, windows *publicprom.ReadWindows) ([]prom.SelectSeries, error) {
 	var out []prom.SelectSeries
+	lease := selectmem.From(ctx)
 	if req.LabelsOnly {
 		merged := storage.NewMergeSeriesSet(sets, 0, storage.ChainedSeriesMerge)
 		for merged.Next() {
 			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := selectmem.Grow(ctx, lease, &out, 1); err != nil {
 				return nil, err
 			}
 			out = append(out, prom.SelectSeries{Labels: merged.At().Labels()})
@@ -805,6 +811,9 @@ func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, req prom.S
 				return nil
 			}
 		}
+		if err := selectmem.Grow(ctx, lease, &out, 1); err != nil {
+			return err
+		}
 		if packFloats {
 			block, err := packSelectFloats(ctx, points)
 			if err != nil {
@@ -818,6 +827,9 @@ func collectSelectRows(ctx context.Context, sets []storage.SeriesSet, req prom.S
 		// The decoder already detached single-source rows from its
 		// scratch. Copy only rows backed by the reusable merge buffer.
 		if !owned {
+			if err := lease.Charge(ctx, int64(len(points))*int64(unsafe.Sizeof(sample{}))); err != nil {
+				return err
+			}
 			points = slices.Clone(points)
 		}
 		out = append(out, prom.SelectSeries{Labels: ls, Samples: points[:len(points):len(points)]})

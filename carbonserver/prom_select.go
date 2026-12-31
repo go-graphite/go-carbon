@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/mimirblocks"
 	"github.com/go-graphite/go-carbon/prom"
@@ -37,6 +38,11 @@ func (listener *CarbonserverListener) SetPromParts(reader *prompart.Reader) {
 // SetPromQueryLimits binds the limit policy before the listener starts.
 func (listener *CarbonserverListener) SetPromQueryLimits(policy promwire.QueryLimitPolicy) {
 	listener.promQueryLimits = policy
+}
+
+// SetPromSelectMemoryBudget binds the shared budget before Listen.
+func (listener *CarbonserverListener) SetPromSelectMemoryBudget(budget *selectmem.Budget) {
+	listener.promSelectMemory = budget
 }
 
 // SetPromHistory mounts read-only history buckets for specific tenants. Call
@@ -173,6 +179,8 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 	}
 	var series []prom.SelectSeries
 	var chunkSeries []prom.SelectChunkSeries
+	var spooled io.ReadCloser
+	var spooledChunks bool
 	var rangeResult *prom.RangeResult
 	var aggregate *prom.AggregateResult
 	var join prom.SelectJoinStats
@@ -200,91 +208,166 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		}
 		chunkMode := r.Header.Get(prom.SelectChunksHeader)
 		xor := chunkMode == "xor"
+		compressionBytes := selectCompressionBytes(r.Header.Values("Accept-Encoding"), zstd, local == nil)
 		pack := local != nil && !xor && r.Header.Get(prom.SelectSamplesHeader) == "packed"
 		parts, imported := source.(*prompart.Reader)
 		history, mounted := source.(*prompart.HistoryReader)
-		var releaseCacheRead func()
-		ctx, cacheVersion, releaseCacheRead = promSelectCacheVersion(ctx, source, r.Header.Get(promCacheReadHeader), req.Tenant, req.End, limits)
-		if releaseCacheRead != nil {
-			defer releaseCacheRead()
-		}
-		// Mimir includes series whose chunks overlap the window even when
-		// the window contains no sample. Preserve those rows for local sample remote reads.
-		sampleRemoteRead := local != nil && r.Header.Get(prom.SelectRemoteReadHeader) == "1"
-		chunkMetadata := (imported || sampleRemoteRead) && !xor && !req.LabelsOnly && r.Header.Get(prom.SelectMetadataHeader) == "chunks"
-		req.KeepSourceSeries = chunkMetadata && req.Mode == 0
-		demand := imported && !xor && !req.LabelsOnly && req.Mode == 0 && limits == (promwire.QueryLimits{})
 		joinHint := req.JoinPeer || len(req.JoinKeys) != 0
-		if chunkMode == prom.SelectSourceChunksMode && !req.LabelsOnly && req.Mode == 0 &&
-			aggregateMode == "" && req.Aggregate.Op == prom.AggregateNone && !joinHint {
-			if reader, ok := source.(promSourceChunkReader); ok {
-				chunkSeries, chunkBytes, err = reader.SelectSourceChunks(ctx, req, limits, maxChunkBytes)
-				if errors.Is(err, prompart.ErrSelectSourceChunksDeclined) {
-					err = nil
+		offerChunks := chunkMode == prom.SelectSourceChunksMode && !req.LabelsOnly && req.Mode == 0 &&
+			aggregateMode == "" && req.Aggregate.Op == prom.AggregateNone && !joinHint
+		run := func(ctx context.Context) error {
+			var err error
+			// Mimir includes series whose chunks overlap the window even when
+			// the window contains no sample. Preserve those rows for local sample remote reads.
+			sampleRemoteRead := local != nil && r.Header.Get(prom.SelectRemoteReadHeader) == "1"
+			chunkMetadata := (imported || sampleRemoteRead) && !xor && !req.LabelsOnly && r.Header.Get(prom.SelectMetadataHeader) == "chunks"
+			req.KeepSourceSeries = chunkMetadata && req.Mode == 0
+			demand := imported && !xor && !req.LabelsOnly && req.Mode == 0 && limits == (promwire.QueryLimits{})
+			if offerChunks {
+				if reader, ok := source.(promSourceChunkReader); ok {
+					chunkSeries, chunkBytes, err = reader.SelectSourceChunks(ctx, req, limits, maxChunkBytes)
+					if errors.Is(err, prompart.ErrSelectSourceChunksDeclined) {
+						err = nil
+					}
 				}
 			}
-		}
-		var encodedHistory bool
-		acceptEncoded := local != nil && chunkMode == "" && !req.LabelsOnly && !joinHint &&
-			r.Header.Get(prom.SelectSamplesHeader) == prom.SelectHistoryChunksMode
-		encodedReader, _ := source.(interface {
-			SelectEncodedHistory(context.Context, prom.SelectRequest, promwire.QueryLimits, int64) ([]prom.SelectSeries, int64, bool, error)
-		})
-		if acceptEncoded && req.Mode == 0 && aggregateMode == "" && req.Aggregate.Op == prom.AggregateNone && encodedReader != nil {
-			series, chunkBytes, encodedHistory, err = encodedReader.SelectEncodedHistory(ctx, req, limits, maxChunkBytes)
-		}
-		switch {
-		case chunkSeries != nil || encodedHistory || err != nil:
-			// A successful offer or a query failure already supplied the result.
-		case maxChunkBytes > 0:
-			series, chunkBytes, err = source.SelectWithChunkBytes(ctx, req, limits, maxChunkBytes)
-		case !xor && listener.promRangeKey != nil && local != nil && mounted &&
-			aggregateMode == prom.SelectRangePushdownMode && req.Aggregate.Op == prom.AggregateSum &&
-			(req.Func == "rate" || req.Func == "increase") && prom.CanPushSelectRange(req) &&
-			history.SupportsGroupedRange(req.Tenant, limits):
-			req.KeepSourceSeries = chunkMetadata
-			series, rangeResult, encodedHistory, err = history.SelectGroupedRangeInProcess(ctx, req, limits, acceptEncoded)
-		case !xor && listener.promRangeKey != nil && limits == (promwire.QueryLimits{}) &&
-			aggregateMode == prom.SelectRangePushdownMode &&
-			(imported || req.Aggregate.Op == prom.AggregateNone) && prom.CanPushSelectRange(req):
-			series, rangeResult, err = listener.selectPromRange(ctx, source, req, local == nil)
-			if err == nil && local == nil && rangeResult != nil && req.Aggregate.Op != prom.AggregateNone {
-				series, err = prompart.SelectRangeXOR(ctx, series)
-			}
-		case optionalMode:
-			// A declined offer returns the ordinary fetch and its limits.
-			req.Mode = 0
-			req.RangeRateInfo = false
-			req.KeepSourceSeries = chunkMetadata
-			if acceptEncoded && aggregateMode == prom.SelectRangePushdownMode && encodedReader != nil {
+			var encodedHistory bool
+			acceptEncoded := local != nil && chunkMode == "" && !req.LabelsOnly && !joinHint &&
+				r.Header.Get(prom.SelectSamplesHeader) == prom.SelectHistoryChunksMode
+			encodedReader, _ := source.(interface {
+				SelectEncodedHistory(context.Context, prom.SelectRequest, promwire.QueryLimits, int64) ([]prom.SelectSeries, int64, bool, error)
+			})
+			if acceptEncoded && req.Mode == 0 && aggregateMode == "" && req.Aggregate.Op == prom.AggregateNone && encodedReader != nil {
 				series, chunkBytes, encodedHistory, err = encodedReader.SelectEncodedHistory(ctx, req, limits, maxChunkBytes)
 			}
-			if !encodedHistory && err == nil {
+			switch {
+			case chunkSeries != nil || encodedHistory || err != nil:
+				// A successful offer or a query failure already supplied the result.
+			case maxChunkBytes > 0:
+				series, chunkBytes, err = source.SelectWithChunkBytes(ctx, req, limits, maxChunkBytes)
+			case !xor && listener.promRangeKey != nil && local != nil && mounted &&
+				aggregateMode == prom.SelectRangePushdownMode && req.Aggregate.Op == prom.AggregateSum &&
+				(req.Func == "rate" || req.Func == "increase") && prom.CanPushSelectRange(req) &&
+				history.SupportsGroupedRange(req.Tenant, limits):
+				req.KeepSourceSeries = chunkMetadata
+				series, rangeResult, encodedHistory, err = history.SelectGroupedRangeInProcess(ctx, req, limits, acceptEncoded)
+			case !xor && listener.promRangeKey != nil && limits == (promwire.QueryLimits{}) &&
+				aggregateMode == prom.SelectRangePushdownMode &&
+				(imported || req.Aggregate.Op == prom.AggregateNone) && prom.CanPushSelectRange(req):
+				series, rangeResult, err = listener.selectPromRange(ctx, source, req, local == nil)
+				if err == nil && local == nil && rangeResult != nil && req.Aggregate.Op != prom.AggregateNone {
+					series, err = prompart.SelectRangeXOR(ctx, series)
+				}
+			case optionalMode:
+				// A declined offer returns the ordinary fetch and its limits.
+				req.Mode = 0
+				req.RangeRateInfo = false
+				req.KeepSourceSeries = chunkMetadata
+				if acceptEncoded && aggregateMode == prom.SelectRangePushdownMode && encodedReader != nil {
+					series, chunkBytes, encodedHistory, err = encodedReader.SelectEncodedHistory(ctx, req, limits, maxChunkBytes)
+				}
+				if !encodedHistory && err == nil {
+					series, err = selectPromSamples(ctx, source, req, limits, pack)
+				}
+			case demand && !joinHint && aggregateMode == prom.SelectAggregateMode && req.Aggregate.Op != prom.AggregateNone:
+				if local != nil {
+					series, aggregate, err = parts.SelectAggregateInProcess(ctx, req)
+				} else {
+					series, aggregate, err = parts.SelectAggregate(ctx, req)
+				}
+				if errors.Is(err, prom.ErrAggregateDecline) {
+					series, err = selectPromSamples(ctx, source, req, limits, pack)
+				}
+			case demand && req.KeepSourceSeries && joinHint && req.Aggregate.Op == prom.AggregateNone:
+				series, err = selectPromSamples(ctx, source, req, limits, false)
+				if err == nil {
+					join, err = prompart.ApplyJoinKeys(ctx, req, series)
+				}
+			default:
 				series, err = selectPromSamples(ctx, source, req, limits, pack)
 			}
-		case demand && !joinHint && aggregateMode == prom.SelectAggregateMode && req.Aggregate.Op != prom.AggregateNone:
-			if local != nil {
-				series, aggregate, err = parts.SelectAggregateInProcess(ctx, req)
-			} else {
-				series, aggregate, err = parts.SelectAggregate(ctx, req)
-			}
-			if errors.Is(err, prom.ErrAggregateDecline) {
-				series, err = selectPromSamples(ctx, source, req, limits, pack)
-			}
-		case demand && req.KeepSourceSeries && joinHint && req.Aggregate.Op == prom.AggregateNone:
-			series, err = selectPromSamples(ctx, source, req, limits, false)
 			if err == nil {
-				join, err = prompart.ApplyJoinKeys(ctx, req, series)
+				err = reserveSelectEncoding(ctx, series, chunkSeries, xor, local == nil, compressionBytes)
 			}
-		default:
-			series, err = selectPromSamples(ctx, source, req, limits, pack)
+			if err == nil {
+				if chunkSeries != nil {
+					err = promwire.ValidateSelectChunkEncoding(ctx, chunkSeries)
+				} else if !encodedHistory {
+					histograms := local != nil || r.Header.Get(prom.SelectHistogramsHeader) == "1"
+					series, version, err = preparePromSelect(ctx, series, xor, histograms)
+				}
+			}
+			return err
 		}
-		if err == nil {
-			if chunkSeries != nil {
-				err = promwire.ValidateSelectChunkEncoding(ctx, chunkSeries)
-			} else if !encodedHistory {
-				histograms := local != nil || r.Header.Get(prom.SelectHistogramsHeader) == "1"
-				series, version, err = preparePromSelect(ctx, series, xor, histograms)
+		if listener.promSelectMemory == nil {
+			var release func()
+			ctx, cacheVersion, release = promSelectCacheVersion(ctx, source, r.Header.Get(promCacheReadHeader), req.Tenant, req.End, limits)
+			if release != nil {
+				defer release()
+			}
+			err = run(ctx)
+		} else {
+			// Native and cutover fetches can use additional, unmetered
+			// worker and aggregate scratch. Admit them alone until their
+			// materializers participate in the byte accounting.
+			mode := selectmem.Shared
+			if !mounted || aggregateMode != "" {
+				mode = selectmem.Exclusive
+			}
+			bounded := mounted && local == nil && !xor &&
+				aggregateMode == "" && req.Aggregate.Op == prom.AggregateNone && req.Mode == 0 &&
+				!req.LabelsOnly && history.FileBacked(req.Tenant)
+			var lease *selectmem.Lease
+			var release func()
+			defer func() {
+				if release != nil {
+					release()
+				}
+				lease.Close()
+			}()
+			for {
+				var attempt context.Context
+				attempt, lease, err = listener.promSelectMemory.Acquire(ctx, mode)
+				if err != nil {
+					break
+				}
+				attempt, cacheVersion, release = promSelectCacheVersion(attempt, source, r.Header.Get(promCacheReadHeader), req.Tenant, req.End, limits)
+				saved := req
+				if mode == selectmem.Bounded {
+					file, count, chunks, spoolErr := spoolHistorySelect(attempt, history, req, limits, maxChunkBytes,
+						r.Header.Get(prom.SelectHistogramsHeader) == "1", offerChunks, compressionBytes)
+					err = spoolErr
+					if err == nil {
+						spooled, chunkBytes, spooledChunks = file, count, chunks
+						defer file.Close()
+						if release != nil {
+							release()
+							release = nil
+						}
+						lease.FinishBounded()
+						listener.promSelectMemory.RecordStream()
+					}
+				} else {
+					err = run(attempt)
+				}
+				if mode == selectmem.Exclusive || !errors.Is(err, selectmem.ErrRetry) {
+					break
+				}
+				if release != nil {
+					release()
+					release = nil
+				}
+				// Neither the result nor its typed limits have been sent.
+				// Unwind all materialization before admitting a retry.
+				series, chunkSeries, aggregate, rangeResult = nil, nil, nil, nil
+				req, join, version, chunkBytes = saved, prom.SelectJoinStats{}, 0, 0
+				lease.Close()
+				lease = nil
+				if bounded && mode == selectmem.Shared {
+					mode = selectmem.Bounded
+				} else {
+					mode = selectmem.Exclusive
+				}
 			}
 		}
 	} else {
@@ -337,7 +420,7 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 		return
 	}
 	w.Header().Set("Content-Type", promwire.SelectContentType)
-	if chunkSeries != nil {
+	if chunkSeries != nil || spooledChunks {
 		w.Header().Set(prom.SelectChunksHeader, prom.SelectSourceChunksMode)
 	}
 	if maxChunkBytes > 0 {
@@ -398,6 +481,10 @@ func (listener *CarbonserverListener) promSelectHandler(w http.ResponseWriter, r
 			w.Header().Add("Vary", "Accept-Encoding")
 		}
 		err = writePromSelectResponse(ctx, w, zstd, func(dst io.Writer) error {
+			if spooled != nil {
+				_, err := io.Copy(dst, selectSpoolReader{ctx: ctx, Reader: spooled})
+				return err
+			}
 			if chunkSeries != nil {
 				return promwire.WriteSelectChunkEncoding(ctx, dst, chunkSeries)
 			}

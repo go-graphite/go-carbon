@@ -408,62 +408,9 @@ func WriteSelectEncoding(ctx context.Context, dst io.Writer, series []SelectSeri
 	if _, err := w.Write([]byte{0x08, version}); err != nil {
 		return err
 	}
-	var frame, label, deltaBuffer, valueBuffer []byte
+	var encoder SelectFrameEncoder
 	for _, row := range series {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		frame = frame[:0]
-		deltas, values := deltaBuffer[:0], valueBuffer[:0]
-		row.Labels.Range(func(l labels.Label) {
-			label = wireString(label[:0], 1, l.Name)
-			label = wireString(label, 2, l.Value)
-			frame = wireMessage(frame, 1, label)
-		})
-		var previous int64
-		for i, point := range row.Samples {
-			if i%4096 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			if point.Histogram != nil {
-				data, err := selectHistogram(point)
-				if err != nil {
-					return err
-				}
-				frame = wireMessage(frame, 5, data)
-				continue
-			}
-			deltas = protowire.AppendVarint(deltas, protowire.EncodeZigZag(point.Timestamp-previous))
-			values = protowire.AppendFixed64(values, math.Float64bits(point.Value))
-			previous = point.Timestamp
-		}
-		if len(row.XORChunks) != 0 {
-			frame = wireMessage(frame, 6, row.XORChunks)
-		}
-		if len(row.RangeOrder) != 0 {
-			frame = protowire.AppendTag(frame, 8, protowire.BytesType)
-			frame = protowire.AppendVarint(frame, uint64(rangeOrderSize(row.RangeOrder)))
-			for _, entry := range row.RangeOrder {
-				frame = protowire.AppendVarint(frame, uint64(entry))
-			}
-		}
-		deltaBuffer, valueBuffer = deltas, values
-		if block := row.Packed; block != nil {
-			deltas, values = block.TimestampDeltas, block.Values
-		}
-		if len(values) != 0 {
-			frame = wireMessage(frame, 3, deltas)
-			frame = wireMessage(frame, 4, values)
-		}
-		var header [20]byte
-		t := protowire.AppendTag(header[:0], 2, protowire.BytesType)
-		t = protowire.AppendVarint(t, uint64(len(frame)))
-		if _, err := w.Write(t); err != nil {
-			return err
-		}
-		if _, err := w.Write(frame); err != nil {
+		if err := encoder.Write(ctx, w, row); err != nil {
 			return err
 		}
 	}
@@ -473,6 +420,73 @@ func WriteSelectEncoding(ctx context.Context, dst io.Writer, series []SelectSeri
 		}
 	}
 	return w.Flush()
+}
+
+// SelectFrameEncoder writes prevalidated individual sample frames. Its caller
+// writes the response version and any terminator. The buffers are reused.
+type SelectFrameEncoder struct {
+	frame, label, deltas, values []byte
+}
+
+func (e *SelectFrameEncoder) Write(ctx context.Context, w io.Writer, row SelectSeries) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	frame, label := e.frame[:0], e.label[:0]
+	deltas, values := e.deltas[:0], e.values[:0]
+	row.Labels.Range(func(l labels.Label) {
+		label = wireString(label[:0], 1, l.Name)
+		label = wireString(label, 2, l.Value)
+		frame = wireMessage(frame, 1, label)
+	})
+	var previous int64
+	for i, point := range row.Samples {
+		if i%4096 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if point.Histogram != nil {
+			data, err := selectHistogram(point)
+			if err != nil {
+				return err
+			}
+			frame = wireMessage(frame, 5, data)
+			continue
+		}
+		deltas = protowire.AppendVarint(deltas, protowire.EncodeZigZag(point.Timestamp-previous))
+		values = protowire.AppendFixed64(values, math.Float64bits(point.Value))
+		previous = point.Timestamp
+	}
+	if len(row.XORChunks) != 0 {
+		frame = wireMessage(frame, 6, row.XORChunks)
+	}
+	if len(row.RangeOrder) != 0 {
+		frame = protowire.AppendTag(frame, 8, protowire.BytesType)
+		frame = protowire.AppendVarint(frame, uint64(rangeOrderSize(row.RangeOrder)))
+		for _, entry := range row.RangeOrder {
+			frame = protowire.AppendVarint(frame, uint64(entry))
+		}
+	}
+	e.deltas, e.values = deltas, values
+	if block := row.Packed; block != nil {
+		deltas, values = block.TimestampDeltas, block.Values
+	}
+	if len(values) != 0 {
+		frame = wireMessage(frame, 3, deltas)
+		frame = wireMessage(frame, 4, values)
+	}
+	e.frame, e.label = frame, label
+	var header [20]byte
+	t := protowire.AppendTag(header[:0], 2, protowire.BytesType)
+	t = protowire.AppendVarint(t, uint64(len(frame)))
+	if _, err := w.Write(t); err != nil {
+		return err
+	}
+	if _, err := w.Write(frame); err != nil {
+		return err
+	}
+	return nil
 }
 
 // ValidateSelectChunkEncoding checks source chunk frame sizes before the
@@ -499,37 +513,56 @@ func WriteSelectChunkEncoding(ctx context.Context, dst io.Writer, rows []publicp
 	if _, err := w.Write([]byte{0x08, publicprom.SelectSourceChunksVersion}); err != nil {
 		return err
 	}
-	var row prompb.ChunkedSeries
-	var frame []byte
+	var encoder SelectChunkFrameEncoder
 	for _, series := range rows {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		row.Labels = prompb.FromLabels(series.Labels, row.Labels)
-		row.Chunks = series.Chunks
-		size := row.Size()
-		if cap(frame) < size {
-			frame = make([]byte, size)
-		}
-		frame = frame[:size]
-		if _, err := row.MarshalToSizedBuffer(frame); err != nil {
-			return err
-		}
-		var header [20]byte
-		field := protowire.AppendTag(header[:0], 2, protowire.BytesType)
-		field = protowire.AppendVarint(field, uint64(size))
-		if _, err := w.Write(field); err != nil {
-			return err
-		}
-		if _, err := w.Write(frame); err != nil {
+		if err := encoder.Write(ctx, w, series); err != nil {
 			return err
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := w.Write([]byte{0x20, 1}); err != nil {
+	if err := FinishSelectChunkEncoding(w); err != nil {
 		return err
 	}
 	return w.Flush()
+}
+
+// SelectChunkFrameEncoder reuses protobuf scratch across source chunk rows.
+type SelectChunkFrameEncoder struct {
+	labels []prompb.Label
+	frame  []byte
+}
+
+func (e *SelectChunkFrameEncoder) Write(ctx context.Context, w io.Writer, series publicprom.SelectChunkSeries) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	e.labels = prompb.FromLabels(series.Labels, e.labels)
+	row := prompb.ChunkedSeries{Labels: e.labels, Chunks: series.Chunks}
+	size := row.Size()
+	if size > MaxSelectFrame {
+		return ErrSelectFrameSize
+	}
+	if cap(e.frame) < size {
+		e.frame = make([]byte, size)
+	}
+	e.frame = e.frame[:size]
+	if _, err := row.MarshalToSizedBuffer(e.frame); err != nil {
+		return err
+	}
+	var header [20]byte
+	field := protowire.AppendTag(header[:0], 2, protowire.BytesType)
+	field = protowire.AppendVarint(field, uint64(size))
+	if _, err := w.Write(field); err != nil {
+		return err
+	}
+	_, err := w.Write(e.frame)
+	return err
+}
+
+// FinishSelectChunkEncoding writes the required v6 end marker.
+func FinishSelectChunkEncoding(w io.Writer) error {
+	_, err := w.Write([]byte{0x20, 1})
+	return err
 }

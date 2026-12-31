@@ -5,8 +5,10 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"unsafe"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/go-graphite/go-carbon/mimirblocks"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
@@ -35,19 +37,32 @@ func (r *HistoryReader) SelectEncodedHistory(ctx context.Context, req prom.Selec
 
 func selectEncodedHistoryBlocks(ctx context.Context, blocks []*mimirblocks.Block, plan selectPlan, accounting *queryAccounting, keepSourceSeries bool) ([]prom.SelectSeries, bool, error) {
 	var sets []storage.SeriesSet
+	lease := selectmem.From(ctx)
 	var verifier historyRunVerifier
 	err := mimirblocks.VisitOpenBlocks(ctx, blocks, plan.window.start, plan.window.end, func(block *mimirblocks.Block) error {
 		var rows []storage.Series
-		err := visitHistoryRuns(ctx, block, plan, accounting, func(key labels.Labels, run sourceRun) error {
+		err := visitHistoryRuns(ctx, block, plan, accounting, true, func(key labels.Labels, run sourceRun) error {
 			row, err := verifier.verify(ctx, key, run, plan.window, accounting)
 			if err != nil {
+				return err
+			}
+			if err := selectmem.Grow(ctx, lease, &rows, 1); err != nil {
 				return err
 			}
 			rows = append(rows, row)
 			return nil
 		})
+		if err != nil {
+			return err
+		}
+		if err := selectmem.Grow(ctx, lease, &sets, 1); err != nil {
+			return err
+		}
+		if err := lease.Charge(ctx, int64(unsafe.Sizeof(importedSeriesSet{}))); err != nil {
+			return err
+		}
 		sets = append(sets, &importedSeriesSet{remaining: rows})
-		return err
+		return nil
 	})
 	if err != nil {
 		return nil, true, err
@@ -74,13 +89,17 @@ type encodedHistoryRun struct {
 func (v *historyRunVerifier) verify(ctx context.Context, key labels.Labels, run sourceRun, window sourceWindow,
 	accounting *queryAccounting,
 ) (*encodedHistoryRun, error) {
+	lease := selectmem.From(ctx)
+	if err := lease.Charge(ctx, int64(unsafe.Sizeof(encodedHistoryRun{}))); err != nil {
+		return nil, err
+	}
 	row := &encodedHistoryRun{labels: key, window: window, floatOnly: true}
 	deleted := run.deleted
 	var count int64
-	visit := func(it chunkenc.Iterator, typ chunkenc.ValueType) {
+	visit := func(it chunkenc.Iterator, typ chunkenc.ValueType) error {
 		t := it.AtT()
 		if t < window.start || t > window.end {
-			return
+			return nil
 		}
 		count++
 		switch typ {
@@ -98,6 +117,7 @@ func (v *historyRunVerifier) verify(ctx context.Context, key labels.Labels, run 
 				len(h.PositiveBuckets)+len(h.NegativeBuckets)+len(h.CustomValues))
 			row.floatOnly = false
 		}
+		return nil
 	}
 	for _, chunk := range run.chunks {
 		if err := ctx.Err(); err != nil {
@@ -113,6 +133,14 @@ func (v *historyRunVerifier) verify(ctx context.Context, key labels.Labels, run 
 		return nil, err
 	}
 	if count != 0 {
+		n := int64(len(run.chunks))*int64(unsafe.Sizeof(sourceChunk{})) +
+			int64(len(run.deleted))*int64(unsafe.Sizeof(tombstones.Interval{}))
+		for _, chunk := range run.chunks {
+			n += int64(len(chunk.Chunk.Bytes()))
+		}
+		if err := lease.Charge(ctx, n); err != nil {
+			return nil, err
+		}
 		row.nonempty = true
 		row.chunks = make([]sourceChunk, 0, len(run.chunks))
 		row.deleted = slices.Clone(run.deleted)
@@ -126,6 +154,7 @@ func (v *historyRunVerifier) verify(ctx context.Context, key labels.Labels, run 
 }
 
 func collectEncodedHistory(ctx context.Context, sets []storage.SeriesSet, keepEmpty bool) ([]prom.SelectSeries, bool, error) {
+	lease := selectmem.From(ctx)
 	var next func() bool
 	var at func() (storage.Series, []storage.Series)
 	switch len(sets) {
@@ -155,6 +184,10 @@ func collectEncodedHistory(ctx context.Context, sets []storage.SeriesSet, keepEm
 			}
 		} else {
 			frameBytes = 0
+			n := int64(unsafe.Sizeof(encodedHistoryGroup{})) + 2*int64(len(overlap))*int64(unsafe.Sizeof((*encodedHistoryRun)(nil)))
+			if err := lease.Charge(ctx, n); err != nil {
+				return nil, true, err
+			}
 			group := &encodedHistoryGroup{labels: row.labels, floatOnly: true}
 			for _, source := range overlap {
 				run := source.(*encodedHistoryRun)
@@ -181,6 +214,9 @@ func collectEncodedHistory(ctx context.Context, sets []storage.SeriesSet, keepEm
 		})
 		if frameBytes > prom.MaxSelectFrame {
 			return nil, false, nil
+		}
+		if err := selectmem.Grow(ctx, lease, &out, 1); err != nil {
+			return nil, true, err
 		}
 		out = append(out, series)
 	}

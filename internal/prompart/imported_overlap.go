@@ -1,12 +1,15 @@
 package prompart
 
 import (
+	"unsafe"
+
 	"bytes"
 	"cmp"
 	"container/heap"
 	"context"
 	"errors"
 	"fmt"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"math"
 	"os"
 	"slices"
@@ -231,7 +234,9 @@ func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, keepEmpt
 			return series, overlap
 		}
 	}
+	lease := selectmem.From(ctx)
 	var scratch []sample
+	defer func() { lease.Release(int64(cap(scratch)) * int64(unsafe.Sizeof(sample{}))) }()
 	for next() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -247,7 +252,7 @@ func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, keepEmpt
 			scratch = scratch[:0]
 			if overlap != nil {
 				var err error
-				scratch, err = appendHistoricalSamples(ctx, scratch, overlap)
+				scratch, err = appendHistoricalSamples(ctx, scratch, overlap, lease)
 				if err != nil {
 					return err
 				}
@@ -255,6 +260,9 @@ func visitImportedSeries(ctx context.Context, sets []storage.SeriesSet, keepEmpt
 				it := series.Iterator(nil)
 				for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
 					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if err := selectmem.Grow(ctx, lease, &scratch, 1); err != nil {
 						return err
 					}
 					scratch = append(scratch, sampleFromIterator(it, typ))

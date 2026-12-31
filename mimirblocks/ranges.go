@@ -203,6 +203,12 @@ func (b *Block) Chunk(ref chunks.ChunkRef) (chunkenc.Chunk, error) {
 
 // ChunkContext retrieves the same chunk with cancellation for remote reads.
 func (b *Block) ChunkContext(ctx context.Context, ref chunks.ChunkRef) (chunkenc.Chunk, error) {
+	return b.ChunkWithReservation(ctx, ref, nil)
+}
+
+// ChunkWithReservation calls reserve before allocating or pinning a remote
+// chunk's backing range. The caller owns the charge while it borrows the chunk.
+func (b *Block) ChunkWithReservation(ctx context.Context, ref chunks.ChunkRef, reserve func(int64) error) (chunkenc.Chunk, error) {
 	if b.lazy != nil {
 		open, err := b.lazy.source.acquire(ctx, b.lazy, nil)
 		if err != nil {
@@ -215,7 +221,7 @@ func (b *Block) ChunkContext(ctx context.Context, ref chunks.ChunkRef) (chunkenc
 	raw := uint64(ref)
 	segment, offset := raw>>32, raw&0xffffffff
 	if b.remoteSegments != nil {
-		return b.remoteChunk(ctx, segment, int64(offset), ref)
+		return b.remoteChunk(ctx, segment, int64(offset), ref, reserve)
 	}
 	if segment >= uint64(len(b.segments)) || offset < chunks.SegmentHeaderSize ||
 		offset >= uint64(len(b.segments[segment])) {
