@@ -3,9 +3,11 @@ package v2core
 import (
 	"cmp"
 	"context"
+	"math"
 	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 // scanWindows yields archive's physical slots [first, last), each as its
@@ -17,6 +19,7 @@ func (s *RollupSnapshot) scanWindows(ctx context.Context, name string, archive i
 	if meta.Version < 3 || meta.Frontier.Order == 0 && s.moves[m] == nil {
 		return s.scanStoredArchive(ctx, name, archive, first, last, yield)
 	}
+	move := s.moves[m]
 	var stored []sealrollup.Record
 	if err := s.scanStoredArchive(ctx, name, archive, first, last, func(r sealrollup.Record) error {
 		stored = append(stored, r)
@@ -24,7 +27,7 @@ func (s *RollupSnapshot) scanWindows(ctx context.Context, name string, archive i
 	}); err != nil {
 		return err
 	}
-	if move := s.moves[m]; move != nil && move.authority != nil && moveAuthorityVisible(meta, move.authority) {
+	if move != nil && move.authority != nil && moveAuthorityVisible(meta, move.authority) {
 		for _, r := range move.authority.Coarse {
 			if r.Archive != archive || r.Slot < first || r.Slot >= last {
 				continue
@@ -41,19 +44,30 @@ func (s *RollupSnapshot) scanWindows(ctx context.Context, name string, archive i
 			}
 		}
 	}
-	return windowRecords(c, meta, archive, first, last, stored, func(out []sealrollup.Version, l int, first, last int64, from uint64) ([]sealrollup.Version, error) {
+	parts := s.metricParts(name, m)
+	checkFine := archive == 1 && (move == nil || move.authority == nil || len(move.authority.Coarse) == 0)
+	var top []sealrollup.Version
+	var skipFine bool
+	return windowRecords(c, meta, archive, first, last, stored, func(out []sealrollup.Version, l int, lo, hi int64, from uint64) ([]sealrollup.Version, error) {
+		if l == 0 && checkFine {
+			checkFine = false
+			skipFine = fineHistorySettled(c, parts, top, first, last, meta.Frontier.MaxTime, s.hasCopied)
+		}
+		if l == 0 && skipFine {
+			return out, ctx.Err()
+		}
 		before := len(out)
-		err := s.eachPartRecord(ctx, name, m, s.metricParts(name, m), l, first, last, true, func(part *readPartMetric) bool {
-			return s.moves[m] == nil && from > 0 && part.meta.Frontier.Order != 0 && part.meta.Frontier.Order < from
+		err := s.eachPartRecord(ctx, name, m, parts, l, lo, hi, true, func(part *readPartMetric) bool {
+			return move == nil && from > 0 && part.meta.Frontier.Order != 0 && part.meta.Frontier.Order < from
 		}, func(r sealrollup.Record, origin partOrigin) error {
 			v := r.Version()
 			v.Seq, v.Class = r.Sample.Sequence, origin.Class
 			out = append(out, v)
 			return nil
 		})
-		if move := s.moves[m]; move != nil && move.authority != nil && moveAuthorityVisible(meta, move.authority) {
+		if move != nil && move.authority != nil && moveAuthorityVisible(meta, move.authority) {
 			for _, r := range move.authority.Coarse {
-				if r.Archive != l || r.Slot < first || r.Slot >= last {
+				if r.Archive != l || r.Slot < lo || r.Slot >= hi {
 					continue
 				}
 				// This Mat is the union at adopt, so its bound covers both
@@ -73,14 +87,87 @@ func (s *RollupSnapshot) scanWindows(ctx context.Context, name string, archive i
 				out = append(out, v)
 			}
 		}
+		if checkFine && l == 1 {
+			top = out
+		}
 		return out, err
 	}, func(r sealrollup.Record) error {
-		if s.moves[m] != nil && r.Order >= moveLiveOrder {
+		if move != nil && r.Order >= moveLiveOrder {
 			r.Order -= moveLiveOrder
 			r.Sample.Sequence = r.Order
 		}
 		return yield(r)
-	}, s.moves[m] != nil)
+	}, move != nil)
+}
+
+// At the first coarse level, finer history is unnecessary when every possible
+// event in the requested parent slots has already been covered at its epoch.
+// Check the union of all parts: a wrapped fine slot can still be an input to
+// an event from a different part.
+func fineHistorySettled(c sealrollup.Config, parts []*readPartMetric, top []sealrollup.Version, first, last, newest int64, translated bool) bool {
+	fine, coarse := c.Archives[0], c.Archives[1]
+	open := newest / coarse.Step % coarse.Count
+	if first <= open && open < last {
+		return false
+	}
+	if len(parts) == 0 {
+		return true
+	}
+	coverage := v2part.Coverage{MinTime: math.MaxInt64}
+	var maxOrder uint64
+	for _, p := range parts {
+		d := p.part.descriptor
+		if imported := p.part.imported; imported != nil {
+			d = &imported.Descriptor
+		}
+		if d == nil || d.Coverage.MinClock == 0 || d.Coverage.MinExpiry == 0 || d.Coverage.MinTime <= 0 ||
+			d.Coverage.MaxTime < d.Coverage.MinTime || d.Coverage.MaxTime > math.MaxUint32 {
+			return false
+		}
+		// Native seals bound all admissions, including ghosts and older
+		// versions. Portable parts bound their rows by event time instead.
+		// Merge descriptors preserve both bounds from their inputs.
+		cut := d.Coverage.MinClock - fine.Step*fine.Count
+		if cut < fine.Step {
+			return false
+		}
+		coverage.MinTime = min(coverage.MinTime, d.Coverage.MinTime, cut-cut%fine.Step)
+		coverage.MaxTime = max(coverage.MaxTime, d.Coverage.MaxTime)
+		coverage.MinExpiry = d.Coverage.MinExpiry
+		order := sealrollup.Record{Delta: sealrollup.Delta{Order: d.Source.MaxOrder}}
+		if translated && moveVersionRecord(&order, p.part.imported) != nil {
+			return false
+		}
+		maxOrder = max(maxOrder, order.Order)
+	}
+	if copiedCoverageMisses(&coverage, coarse, first, last) {
+		return true
+	}
+	lo, hi := coverage.MinTime/coarse.Step, coverage.MaxTime/coarse.Step
+	base, end := lo%coarse.Count, hi%coarse.Count
+	if lo/coarse.Count != hi/coarse.Count || maxOrder == 0 || maxOrder > math.MaxUint64>>4 {
+		return false
+	}
+	start := max(first, base)
+	end = min(last, end+1)
+	if end-start > int64(len(top)) {
+		return false
+	}
+	// Verify a complete run of covered epochs without scratch. Duplicates,
+	// aliases and unsorted versions can use the regular descent.
+	bound := sealrollup.Tick(maxOrder, 0)
+	next := start
+	for _, v := range top {
+		s := v.Time / coarse.Step % coarse.Count
+		if s < start || s >= end {
+			continue
+		}
+		if s != next || v.Time != (lo+s-base)*coarse.Step || v.None || v.Ghost || v.Upto < bound {
+			return false
+		}
+		next++
+	}
+	return next == end
 }
 
 // windowRecords yields archive's physical slots [first, last) in slot order,
