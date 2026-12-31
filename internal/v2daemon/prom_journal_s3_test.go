@@ -123,17 +123,19 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
-		prefix, after := r.URL.Query().Get("prefix"), r.URL.Query().Get("start-after")
+		query := r.URL.Query()
+		prefix, after := query.Get("prefix"), query.Get("start-after")
+		token := query.Get("continuation-token")
 		s.lists = append(s.lists, prefix)
 		if s.listHook != nil && s.listHook(w, r) {
 			return
 		}
 		fmt.Fprint(w, "<ListBucketResult>")
 		var keys []string
-		delimiter := r.URL.Query().Get("delimiter")
+		delimiter := query.Get("delimiter")
 		common := make(map[string]bool)
 		for match := range s.objects {
-			if !strings.HasPrefix(match, prefix) || match <= after {
+			if !strings.HasPrefix(match, prefix) || match <= max(after, token) {
 				continue
 			}
 			if delimiter != "" {
@@ -150,13 +152,25 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 			_ = xml.EscapeText(w, []byte(commonPrefix))
 			fmt.Fprint(w, "</Prefix></CommonPrefixes>")
 		}
-		truncated := false
-		if maxKeys, err := strconv.Atoi(r.URL.Query().Get("max-keys")); err == nil && maxKeys >= 0 && maxKeys < len(keys) {
-			keys = keys[:maxKeys]
-			truncated = true
+		maxKeys := 1000
+		if requested, err := strconv.Atoi(query.Get("max-keys")); err == nil && requested >= 0 {
+			maxKeys = min(maxKeys, requested)
 		}
-		fmt.Fprintf(w, "<IsTruncated>%t</IsTruncated><KeyCount>%d</KeyCount>",
-			truncated, len(keys)+len(common))
+		next := ""
+		if len(keys) > maxKeys {
+			keys = keys[:maxKeys]
+			if maxKeys > 0 {
+				next = keys[maxKeys-1]
+			}
+		}
+		fmt.Fprintf(w, "<IsTruncated>%t</IsTruncated><KeyCount>%d</KeyCount>", next != "", len(keys)+len(common))
+		for _, field := range []struct{ name, value string }{{"ContinuationToken", token}, {"NextContinuationToken", next}} {
+			if field.value != "" {
+				fmt.Fprintf(w, "<%s>", field.name)
+				_ = xml.EscapeText(w, []byte(field.value))
+				fmt.Fprintf(w, "</%s>", field.name)
+			}
+		}
 		for _, match := range keys {
 			object := s.objects[match]
 			fmt.Fprint(w, "<Contents><Key>")

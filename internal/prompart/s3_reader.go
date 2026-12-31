@@ -497,7 +497,7 @@ func (s *s3ReadSource) get(ctx context.Context, key string, off, size, total int
 		<-s.slots
 		return nil, s3ReadError("GET", key, err)
 	}
-	body := &s3ObjectBody{ReadCloser: out.Body, slots: s.slots, cancel: cancel, length: out.ContentLength}
+	body := &s3ObjectBody{ReadCloser: out.Body, slots: s.slots, cancel: cancel, length: out.ContentLength, etag: aws.ToString(out.ETag)}
 	if aws.ToString(out.ContentRange) != wantRange || wantLength > 0 && body.length != nil && *body.length != wantLength {
 		return nil, closeS3Body(body, fmt.Errorf("%w: invalid length or Content-Range for %q", ErrS3Corrupt, key))
 	}
@@ -521,6 +521,7 @@ type s3ObjectBody struct {
 	slots   chan struct{}
 	cancel  context.CancelFunc
 	length  *int64
+	etag    string
 }
 
 func closeS3Body(body *s3ObjectBody, err error) error {

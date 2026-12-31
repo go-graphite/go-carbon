@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"golang.org/x/sync/errgroup"
@@ -30,14 +29,14 @@ type compactDeleteMark struct {
 var errCompactProofIdentity = errors.New("compact proof object missing or replaced")
 
 const (
-	compactSweepTime  = time.Minute
-	compactSweepSteps = 16_384
+	compactSweepTime       = time.Minute
+	compactSweepSteps      = 16_384
+	compactDeletePageLimit = 1000
 )
 
 // SweepCompactProofs drains ready proof work until blocked or out of budget.
 // Each step rechecks authority and releases the sweep lock, so publication
-// can make progress between durable transitions. The delete page size (and
-// therefore the size of a single owner-fenced operation) is unchanged.
+// can make progress between durable transitions.
 func (r *IntakeReclaimer) SweepCompactProofs(ctx context.Context, verify func(context.Context, IntakeCheckpointBase) (v2part.Digest, error)) error {
 	if r.compact == nil {
 		return ErrS3CatalogCoverage
@@ -144,13 +143,19 @@ func (r *IntakeReclaimer) sweepCompactProofStep(ctx context.Context, verify func
 	if err != nil {
 		return false, err
 	}
-	// Read the archive bytes that replaced this cohort's loose coverage.
-	// Older generations still undergo live identity checks at both endpoints.
-	var previouslyCovered uint64
-	if cohort.Before.Base.Compact {
-		previouslyCovered = cohort.Before.Base.Catalog.Through
+	// Journal/checkpoint retirement and newly covered loose seals can
+	// advance independently. A generation may intersect either interval.
+	before, after := cohort.Before.Base, cohort.After
+	var coveredBefore uint64
+	if before.Compact {
+		coveredBefore = before.Catalog.Through
 	}
-	ctx = auditCompactClosure(ctx, previouslyCovered, cohort.After.Catalog.Through)
+	authority := compactCoverageScope(current, receipt)
+	audit := compactClosureAudit{primary: authority, intervals: [2]compactOrdinalInterval{
+		{before.Through, after.Through},
+		{coveredBefore, after.Catalog.Through},
+	}}
+	ctx = context.WithValue(ctx, compactClosureAuditKey{}, audit)
 	seal, err := verify(ctx, f.Base)
 	if err != nil {
 		return false, err
@@ -222,7 +227,7 @@ func (r *IntakeReclaimer) sweepCompactProofStep(ctx context.Context, verify func
 	verifiedRoots := func(roots IntakeRetentionRoots) bool {
 		proof := roots.compact.fence.state.Compact
 		return findCompactProgress(proof, progress) != nil && proof.Base == f.Base &&
-			roots.compact.catalog.etag == current.etag && roots.compact.catalog.pointer.Root == current.pointer.Root &&
+			compactCoverageScope(roots.compact.catalog, roots.compact.receipt) == authority &&
 			r.compactClockAgrees(now, roots.compact.receipt.now) && roots.Catalog.Through >= f.Base.Catalog.Through
 	}
 	var waiting, advanced bool
@@ -447,15 +452,13 @@ func (r *IntakeReclaimer) verifyCompactRemainder(ctx context.Context, plan intak
 }
 
 func (r *IntakeReclaimer) verifyCompactPage(ctx context.Context, keys []intakeDeleteKey, attempted bool) error {
-	j := r.lease.journal
-	return verifyRetentionPage(ctx, j.client, j.bucket, j.timeout, keys, attempted)
+	return verifyRetentionPage(ctx, r.retentionKeyObserver(), keys, attempted)
 }
 
-func verifyRetentionPage(ctx context.Context, client *s3.Client, bucket string, timeout time.Duration,
-	keys []intakeDeleteKey, attempted bool,
-) error {
+func verifyRetentionPage(ctx context.Context, observe retentionKeyObserver, keys []intakeDeleteKey, attempted bool) error {
+	lookup := observe.page(ctx, keys)
 	for _, ref := range keys {
-		object, err := headRetentionObject(ctx, client, bucket, timeout, ref.Key)
+		object, err := lookup(ref.Key)
 		if attempted && errors.Is(err, fs.ErrNotExist) {
 			continue // Only a recorded in-flight page can resume from absence.
 		}
@@ -465,7 +468,7 @@ func verifyRetentionPage(ctx context.Context, client *s3.Client, bucket string, 
 		if err != nil {
 			return err
 		}
-		if aws.ToString(object.ETag) != ref.ETag || aws.ToInt64(object.ContentLength) != int64(ref.Bytes) {
+		if aws.ToString(object.ETag) != ref.ETag || aws.ToInt64(object.Size) != int64(ref.Bytes) {
 			return fmt.Errorf("%w: %q", errCompactProofIdentity, ref.Key)
 		}
 	}
@@ -491,33 +494,16 @@ func (r *IntakeReclaimer) deleteCompactPage(ctx context.Context, frontier Intake
 	cursor intakeSweepCursor, etag string, fence *catalogFence, progress compactProofProgress,
 ) error {
 	return r.fencedCompactFrontier(ctx, frontier, func(call context.Context) error {
-		attempted := cursor.PageEnd != 0
 		end := cursor.PageEnd
-		if !attempted {
-			end = min(cursor.Next+retentionDeleteBatch, len(plan.Keys))
-			if plan.Compact.Phase == compactBaseProofs && plan.Before.Base.Through == plan.After.Through &&
-				plan.Keys[cursor.Next].Key == intakeBaseKey(r.checkpoint, r.owner, plan.Before.Base) {
-				end = cursor.Next + 1 // Close discovery before its shards.
+		if end == 0 {
+			end = r.compactDeletePageEnd(plan, cursor.Next)
+			identityErr := r.verifyCompactPage(call, plan.Keys[cursor.Next:end], false)
+			if errors.Is(identityErr, errCompactProofIdentity) {
+				return r.quarantineCompactProof(call, key, cursor, etag, identityErr)
 			}
-			if plan.Compact.Loose != nil {
-				for i := cursor.Next + 1; i < end; i++ {
-					if compactLooseKeyRank(plan.SealSlot, plan.SealManifest, plan.Keys[i].Key) !=
-						compactLooseKeyRank(plan.SealSlot, plan.SealManifest, plan.Keys[cursor.Next].Key) {
-						end = i
-						break
-					}
-				}
+			if identityErr != nil {
+				return identityErr
 			}
-		}
-		page := plan.Keys[cursor.Next:end]
-		identityErr := r.verifyCompactPage(call, page, attempted)
-		if errors.Is(identityErr, errCompactProofIdentity) {
-			return r.quarantineCompactProof(call, key, cursor, etag, identityErr)
-		}
-		if identityErr != nil {
-			return identityErr
-		}
-		if !attempted {
 			state := fence.state
 			proof := *state.Compact
 			if loose := plan.Compact.Loose; loose != nil {
@@ -544,18 +530,18 @@ func (r *IntakeReclaimer) deleteCompactPage(ctx context.Context, frontier Intake
 					return err
 				}
 			}
-			cursor.PageEnd = end
+			cursor.PageEnd, cursor.ResultsFrom, cursor.Results = end, 0, nil
 			var err error
 			etag, err = r.putCursor(call, key+"/cursor", etag, cursor, nil)
 			if err != nil {
 				return err
 			}
 		}
-		removed, changed, deleteErr := r.deleteBatch(call, page)
-		if removed == 0 && !changed {
-			return deleteErr
-		}
 		old := cursor.Next
+		outcomes := make([]retirementDeleteOutcome, end-old)
+		removed, changed, deleteErr := r.deleteRetentionBatch(call, r.retentionKeyObserver(), plan.Keys[old:end], outcomes)
+		cursor.ResultsFrom = old
+		cursor.Results = packRetirementOutcomes(outcomes)
 		cursor.Next += removed
 		if cursor.Next == end {
 			cursor.PageEnd = 0
@@ -569,6 +555,23 @@ func (r *IntakeReclaimer) deleteCompactPage(ctx context.Context, frontier Intake
 		}
 		return deleteErr
 	})
+}
+
+func (r *IntakeReclaimer) compactDeletePageEnd(plan intakeDeletePlan, next int) int {
+	end := min(next+compactDeletePageLimit, len(plan.Keys))
+	if plan.Compact.Phase == compactBaseProofs && plan.Before.Base.Through == plan.After.Through &&
+		plan.Keys[next].Key == intakeBaseKey(r.checkpoint, r.owner, plan.Before.Base) {
+		return next + 1 // Close discovery before its shards.
+	}
+	if plan.Compact.Loose != nil {
+		rank := compactLooseKeyRank(plan.SealSlot, plan.SealManifest, plan.Keys[next].Key)
+		for i := next + 1; i < end; i++ {
+			if compactLooseKeyRank(plan.SealSlot, plan.SealManifest, plan.Keys[i].Key) != rank {
+				return i
+			}
+		}
+	}
+	return end
 }
 
 func (r *IntakeReclaimer) cleanCompactPlan(ctx context.Context, base IntakeCheckpointBase, progress compactProofProgress, id string, obsolete bool) error {

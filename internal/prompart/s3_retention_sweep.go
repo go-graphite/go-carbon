@@ -8,23 +8,29 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"golang.org/x/sync/errgroup"
 )
 
 const retentionDeleteBatch = 16
 
 type intakeSweepCursor struct {
-	BlockedAt time.Time
-	Next      int
-	Abandoned bool
-	PageEnd   int `json:",omitempty"`
-	Version   int `json:",omitempty"` // Compact proof cursor schema.
+	BlockedAt   time.Time
+	Next        int
+	Abandoned   bool
+	PageEnd     int    `json:",omitempty"`
+	ResultsFrom int    `json:",omitempty"`
+	Results     []byte `json:",omitempty"` // Two bits per response outcome, in plan order.
+	Version     int    `json:",omitempty"` // Compact proof cursor schema.
 }
 
 type intakeDeleteMark struct {
@@ -359,7 +365,11 @@ func (r *IntakeReclaimer) readProgress(ctx context.Context, key string, plan int
 	if etag == "" || decodeProofProgress(raw, &cursor, version) != nil || cursor.Next < 0 || cursor.Version != version ||
 		cursor.Next > len(plan.Keys) || mark.At.IsZero() && (cursor.Next != initial.Next || cursor.Abandoned && version == 0 || cursor.PageEnd != initial.PageEnd) ||
 		cursor.PageEnd != 0 && (version != 3 || cursor.PageEnd <= cursor.Next ||
-			cursor.PageEnd > len(plan.Keys) || cursor.PageEnd-cursor.Next > retentionDeleteBatch) ||
+			cursor.PageEnd > len(plan.Keys) || plan.Compact == nil && cursor.PageEnd-cursor.Next > retentionDeleteBatch ||
+			plan.Compact != nil && cursor.PageEnd > r.compactDeletePageEnd(plan, cursor.Next)) ||
+		len(cursor.Results) != 0 && (plan.Compact == nil || cursor.ResultsFrom < 0 || cursor.ResultsFrom > cursor.Next ||
+			len(cursor.Results) > (compactDeletePageLimit+3)/4 ||
+			len(cursor.Results) != (max(cursor.PageEnd, cursor.Next)-cursor.ResultsFrom+3)/4) ||
 		!cursor.BlockedAt.IsZero() && (!cursor.Abandoned || cursor.BlockedAt.Before(mark.At)) {
 		return mark, cursor, "", errors.New("corrupt S3 proof deletion cursor")
 	}
@@ -422,71 +432,114 @@ func (r *IntakeReclaimer) fenced(ctx context.Context, expected IntakeCheckpointB
 }
 
 // deleteBatch deletes only the recorded key and ETag pairs. The response is
-// advisory: even a successful or missing entry returns no credit until HEAD
-// proves absence. A journal retry can never reuse an ordinal at or below F.
+// advisory: even a successful or missing entry returns no credit until a fresh
+// observation proves absence. A journal retry can never reuse an ordinal at or below F.
 func (r *IntakeReclaimer) deleteBatch(ctx context.Context, keys []intakeDeleteKey) (removed int, changed bool, err error) {
-	j := r.lease.journal
-	return r.deleteRetentionBatch(ctx, j.client, j.bucket, j.timeout, keys)
+	return r.deleteRetentionBatch(ctx, r.retentionKeyObserver(), keys, nil)
 }
 
-func (r *IntakeReclaimer) deleteRetentionBatch(ctx context.Context, client *s3.Client, bucket string, timeout time.Duration,
-	keys []intakeDeleteKey,
+type retirementDeleteOutcome byte
+
+const (
+	retirementDeleteError retirementDeleteOutcome = iota
+	retirementDeleted
+	retirementAlreadyAbsent
+	retirementPreconditionFailed
+)
+
+func packRetirementOutcomes(outcomes []retirementDeleteOutcome) []byte {
+	packed := make([]byte, (len(outcomes)+3)/4)
+	for i, outcome := range outcomes {
+		packed[i/4] |= byte(outcome) << (2 * (i % 4))
+	}
+	return packed
+}
+
+func (r *IntakeReclaimer) deleteRetentionBatch(ctx context.Context, observe retentionKeyObserver, keys []intakeDeleteKey,
+	outcomes []retirementDeleteOutcome,
 ) (removed int, changed bool, err error) {
 	strict := r.compact != nil || r.managedExpiry != nil
 	objects := make([]types.ObjectIdentifier, 0, len(keys))
-	for _, ref := range keys {
-		object, err := headRetentionObject(ctx, client, bucket, timeout, ref.Key)
+	dispatched := make(map[string]int, len(keys))
+	lookup := observe.page(ctx, keys)
+	for i, ref := range keys {
+		object, err := lookup(ref.Key)
 		if errors.Is(err, fs.ErrNotExist) {
+			if outcomes != nil {
+				outcomes[i] = retirementAlreadyAbsent
+			}
 			continue
 		}
 		if err != nil {
-			return 0, false, err
+			return 0, changed, err
 		}
-		if aws.ToString(object.ETag) != ref.ETag || aws.ToInt64(object.ContentLength) != int64(ref.Bytes) {
-			return 0, true, fmt.Errorf("marked S3 object %q changed", ref.Key)
+		if aws.ToString(object.ETag) != ref.ETag || aws.ToInt64(object.Size) != int64(ref.Bytes) {
+			cause := fmt.Errorf("marked S3 object %q changed", ref.Key)
+			if outcomes == nil {
+				return 0, true, cause
+			}
+			outcomes[i], changed = retirementPreconditionFailed, true
+			continue
 		}
+		dispatched[ref.Key] = i
 		objects = append(objects, types.ObjectIdentifier{Key: aws.String(ref.Key), ETag: aws.String(ref.ETag)})
 	}
-	if len(objects) == 0 {
-		return len(keys), false, nil
-	}
-	if r.lease.elapsed()+timeout >= intakeLeaseSafe {
-		return 0, false, ErrIntakeFenced
-	}
-	if err := checkCatalogFence(ctx, timeout); err != nil {
-		return 0, false, err
-	}
-	call, cancel := context.WithTimeout(ctx, timeout)
-	out, deleteErr := client.DeleteObjects(call, &s3.DeleteObjectsInput{
-		Bucket: &bucket, Delete: &types.Delete{Objects: objects},
-	})
-	cancel()
-	if strict && intakePrecondition(deleteErr) {
-		changed = true
-	}
-	if out != nil && len(out.Errors) != 0 {
-		failed := out.Errors[0]
-		if strict {
+	var deleteErr error
+	if len(objects) != 0 {
+		var out *s3.DeleteObjectsOutput
+		out, deleteErr = r.deleteRetentionObjects(ctx, observe, objects)
+		if strict && intakePrecondition(deleteErr) {
+			changed = true
+		}
+		if out != nil {
+			for _, success := range out.Deleted {
+				if i, ok := dispatched[aws.ToString(success.Key)]; ok && outcomes != nil {
+					outcomes[i] = retirementDeleted
+				}
+			}
 			for _, failure := range out.Errors {
-				switch aws.ToString(failure.Code) {
+				key, code := aws.ToString(failure.Key), aws.ToString(failure.Code)
+				if deleteErr == nil {
+					deleteErr = fmt.Errorf("S3 rejected deletion of %q: %s", key, code)
+				}
+				i, ok := dispatched[key]
+				if !ok {
+					continue
+				}
+				if outcomes != nil {
+					outcomes[i] = retirementDeleteError
+				}
+				switch code {
+				case "NoSuchKey", "NotFound", "404":
+					if outcomes != nil {
+						outcomes[i] = retirementAlreadyAbsent
+					}
 				case "PreconditionFailed", "ConditionalRequestConflict", "409", "412":
-					changed = true
+					changed = changed || strict
+					if outcomes != nil {
+						outcomes[i] = retirementPreconditionFailed
+					}
 				}
 			}
 		}
-		deleteErr = errors.Join(deleteErr, fmt.Errorf("S3 rejected deletion of %q: %s", aws.ToString(failed.Key), aws.ToString(failed.Code)))
+		lookup = observe.page(ctx, keys)
 	}
 	for i, ref := range keys {
-		object, err := headRetentionObject(ctx, client, bucket, timeout, ref.Key)
+		object, err := lookup(ref.Key)
 		switch {
+		case outcomes != nil && outcomes[i] == retirementPreconditionFailed:
+			deleteErr = errors.Join(deleteErr, fmt.Errorf("marked S3 object %q changed", ref.Key))
 		case errors.Is(err, fs.ErrNotExist):
 			if i == removed {
 				removed++
 			}
 		case err != nil:
 			return removed, changed, errors.Join(deleteErr, err)
-		case aws.ToString(object.ETag) != ref.ETag || aws.ToInt64(object.ContentLength) != int64(ref.Bytes):
+		case aws.ToString(object.ETag) != ref.ETag || aws.ToInt64(object.Size) != int64(ref.Bytes):
 			changed = true
+			if outcomes != nil {
+				outcomes[i] = retirementPreconditionFailed
+			}
 			deleteErr = errors.Join(deleteErr, fmt.Errorf("marked S3 object %q changed", ref.Key))
 		default:
 			deleteErr = errors.Join(deleteErr, fmt.Errorf("marked S3 object %q still exists", ref.Key))
@@ -496,6 +549,79 @@ func (r *IntakeReclaimer) deleteRetentionBatch(ctx context.Context, client *s3.C
 		return removed, false, nil
 	}
 	return removed, changed, deleteErr
+}
+
+func (r *IntakeReclaimer) deleteRetentionObjects(ctx context.Context, observe retentionKeyObserver,
+	objects []types.ObjectIdentifier,
+) (*s3.DeleteObjectsOutput, error) {
+	call, cancel, err := r.retentionDeleteContext(ctx, observe.timeout)
+	if err != nil {
+		return nil, err
+	}
+	var options []func(*s3.Options)
+	if r.compact != nil {
+		options = append(options, func(o *s3.Options) { o.Retryer = aws.NopRetryer{} })
+	}
+	out, err := observe.client.DeleteObjects(call, &s3.DeleteObjectsInput{
+		Bucket: &observe.bucket, Delete: &types.Delete{Objects: objects},
+	}, options...)
+	cancel()
+	if r.compact == nil && r.managedExpiry == nil || !conditionalBulkUnavailable(err) {
+		return out, err
+	}
+	results := make([]error, len(objects))
+	var group errgroup.Group
+	group.SetLimit(maxS3Uploads)
+	for i, object := range objects {
+		group.Go(func() error {
+			call, cancel, err := r.retentionDeleteContext(ctx, observe.timeout)
+			if err == nil {
+				_, err = observe.client.DeleteObject(call, &s3.DeleteObjectInput{
+					Bucket: &observe.bucket, Key: object.Key, IfMatch: object.ETag,
+				})
+				cancel()
+			}
+			results[i] = err
+			return nil
+		})
+	}
+	_ = group.Wait()
+	out = &s3.DeleteObjectsOutput{}
+	for i, err := range results {
+		object := objects[i]
+		switch {
+		case err == nil:
+			out.Deleted = append(out.Deleted, types.DeletedObject{Key: object.Key})
+		case intakePrecondition(err) || compactPreconditionFailed(err):
+			out.Errors = append(out.Errors, types.Error{Key: object.Key, Code: aws.String("PreconditionFailed")})
+		default:
+			out.Errors = append(out.Errors, types.Error{Key: object.Key, Code: aws.String(err.Error())})
+		}
+	}
+	return out, nil
+}
+
+func (r *IntakeReclaimer) retentionDeleteContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc, error) {
+	if r.lease.elapsed()+timeout >= intakeLeaseSafe {
+		return nil, nil, ErrIntakeFenced
+	}
+	if err := checkCatalogFence(ctx, timeout); err != nil {
+		return nil, nil, err
+	}
+	call, cancel := context.WithTimeout(ctx, timeout)
+	return call, cancel, nil
+}
+
+func conditionalBulkUnavailable(err error) bool {
+	var response *smithyhttp.ResponseError
+	if errors.As(err, &response) {
+		switch response.HTTPStatusCode() {
+		case http.StatusNotImplemented, http.StatusMethodNotAllowed:
+			return true
+		}
+	}
+	var api smithy.APIError
+	return errors.As(err, &api) && (api.ErrorCode() == "NotImplemented" || api.ErrorCode() == "UnsupportedOperation")
 }
 
 // The plan must disappear before its receipt and cursor. A crash can

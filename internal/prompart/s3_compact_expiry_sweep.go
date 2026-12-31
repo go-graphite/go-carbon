@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"slices"
 	"strings"
 	"time"
 
@@ -248,13 +249,13 @@ func (r *IntakeReclaimer) sweepCompactExpiryPlan(ctx context.Context, f IntakeCh
 	if mark.Compact != nil && !mark.Compact.valid(r.binding, identity, true) {
 		return false, ErrS3Corrupt
 	}
-	source := p.fence.source
+	source, prefix := p.fence.source, r.managedExpiry.prefix
 	if plan.Expiry.Mirror {
-		source = r.managedExpiry.destination
+		source, prefix = r.managedExpiry.destination, r.managedExpiry.copyPrefix
 	}
-	verify := func(call context.Context, keys []intakeDeleteKey, attempted bool) error {
-		return verifyRetentionPage(call, source.client, source.bucket, source.timeout, keys, attempted)
-	}
+	shard := catalogShard(prefix, hex.EncodeToString(r.owner[:]), catalogGeneration{})
+	observe := retentionKeyObserver{source.client, source.bucket, source.timeout,
+		[]string{s3PublicationRoot + hex.EncodeToString([]byte(shard))}}
 	grace := max(plan.Grace, intakeRetentionMinimumGrace+r.timeout)
 	remark := mark.At.IsZero() || *mark.Compact != guard
 	if !remark && (p.receipt.now.Before(mark.At.Add(grace)) || p.mirror.now.Before(mark.At.Add(grace))) {
@@ -266,8 +267,12 @@ func (r *IntakeReclaimer) sweepCompactExpiryPlan(ctx context.Context, f IntakeCh
 		// immediately before the conditional delete.
 		group, check := errgroup.WithContext(ctx)
 		group.SetLimit(max(1, min(16, cap(source.slots))))
-		for i := range plan.Keys {
-			group.Go(func() error { return verify(check, plan.Keys[i:i+1], false) })
+		batch := 1
+		if len(plan.Keys) >= retentionListMinKeys && supportsOrderedS3List(source.client, source.bucket) {
+			batch = len(plan.Keys)
+		}
+		for page := range slices.Chunk(plan.Keys, batch) {
+			group.Go(func() error { return verifyRetentionPage(check, observe, page, false) })
 		}
 		if err := group.Wait(); err != nil {
 			if errors.Is(err, errCompactProofIdentity) {
@@ -295,7 +300,7 @@ func (r *IntakeReclaimer) sweepCompactExpiryPlan(ctx context.Context, f IntakeCh
 			}
 		}
 		page := plan.Keys[cursor.Next:end]
-		if err := verify(call, page, attempted); err != nil {
+		if err := verifyRetentionPage(call, observe, page, attempted); err != nil {
 			if errors.Is(err, errCompactProofIdentity) {
 				return r.quarantineCompactProof(call, key, cursor, etag, err)
 			}
@@ -312,7 +317,7 @@ func (r *IntakeReclaimer) sweepCompactExpiryPlan(ctx context.Context, f IntakeCh
 				return err
 			}
 		}
-		removed, changed, deleteErr := r.deleteRetentionBatch(call, source.client, source.bucket, source.timeout, page)
+		removed, changed, deleteErr := r.deleteRetentionBatch(call, observe, page, nil)
 		if removed == 0 && !changed {
 			return deleteErr
 		}

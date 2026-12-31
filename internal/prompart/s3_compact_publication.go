@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -123,10 +124,14 @@ func (p *S3BlockPublisher) finishCompactPublication(ctx context.Context, prefix,
 // Only general-purpose AWS buckets have the required LIST ordering and
 // single-write content MD5 contract. Custom endpoints keep checksum checks.
 func (s *s3ReadSource) supportsCompactContentETags() bool {
-	o := s.client.Options()
+	return supportsOrderedS3List(s.client, s.bucket)
+}
+
+func supportsOrderedS3List(client *s3.Client, bucket string) bool {
+	o := client.Options()
 	return (o.BaseEndpoint == nil || *o.BaseEndpoint == "https://s3."+o.Region+".amazonaws.com") &&
-		!strings.ContainsAny(s.bucket, ":/") && !strings.HasSuffix(s.bucket, "--x-s3") &&
-		!strings.HasSuffix(s.bucket, "-s3alias") && !strings.HasSuffix(s.bucket, "--ol-s3") && !strings.HasSuffix(s.bucket, ".mrap")
+		!strings.ContainsAny(bucket, ":/") && !strings.HasSuffix(bucket, "--x-s3") &&
+		!strings.HasSuffix(bucket, "-s3alias") && !strings.HasSuffix(bucket, "--ol-s3") && !strings.HasSuffix(bucket, ".mrap")
 }
 
 func validCompactContentETag(tag string) bool {

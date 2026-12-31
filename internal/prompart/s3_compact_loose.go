@@ -177,7 +177,7 @@ func (r *IntakeReclaimer) validCompactLoosePlan(plan intakeDeletePlan) bool {
 	}
 	if resume := plan.Compact.Resume; resume != nil && (plan.Supersedes == "" || resume.Next < 0 ||
 		resume.Next >= len(plan.Keys) || resume.PageEnd != 0 && (resume.PageEnd <= resume.Next ||
-		resume.PageEnd > len(plan.Keys) || resume.PageEnd-resume.Next > retentionDeleteBatch)) {
+		resume.PageEnd > len(plan.Keys) || resume.PageEnd-resume.Next > compactDeletePageLimit)) {
 		return false
 	}
 	for i, ref := range plan.Keys {

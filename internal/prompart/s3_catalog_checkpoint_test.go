@@ -9,16 +9,25 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/s3store"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
 )
+
+func auditCompactClosure(ctx context.Context, after, through uint64) context.Context {
+	audit := compactClosureAudit{intervals: [2]compactOrdinalInterval{{after, through}}}
+	return context.WithValue(ctx, compactClosureAuditKey{}, audit)
+}
 
 func TestCompactClosureReceipts(t *testing.T) {
 	f := newCatalogFixture(t)
@@ -278,14 +287,133 @@ func TestCompactClosureReceipts(t *testing.T) {
 	if readCompactClosureReceipt(path, binding, false) != nil {
 		t.Fatal("damaged receipt accepted")
 	}
+
+	t.Run("destructive", func(t *testing.T) {
+		cfg := f.config
+		endpoint, err := url.Parse(cfg.Client.Endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Client.Endpoint = ""
+		cfg.Client.HTTPClient = compactRetirementClient(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host != "s3.us-east-1.amazonaws.com" {
+				return nil, ErrS3CatalogCoverage
+			}
+			r = r.Clone(r.Context())
+			r.URL.Scheme, r.URL.Host = endpoint.Scheme, endpoint.Host
+			return f.config.Client.HTTPClient.Do(r)
+		})
+		publisher, err := OpenS3BlockPublisher(S3BlockUploadConfig{Read: cfg}, f.local, ReaderOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		source := publisher.catalogReadback()
+		receipt := catalogStateReceipt{state: managedCatalogState{Floor: before.pointer, Compact: &compactProofRegistry{Owner: owner}}}
+		// These separated ranges each slice through a two-ordinal generation.
+		intervals := [2]compactOrdinalInterval{{1, 2}, {2 * (delta - 1), 2*delta - 1}}
+		prove := func(c committedCatalog, receipt catalogStateReceipt, prior *compactClosureReceipt) (*compactClosureReceipt, int64, int64) {
+			t.Helper()
+			audit := compactClosureAudit{intervals: intervals, primary: compactCoverageScope(c, receipt)}
+			ctx, err := bindCompactCoverage(context.WithValue(t.Context(), compactClosureAuditKey{}, audit), c, receipt, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gets.Store(0)
+			readBytes.Store(0)
+			r, err := source.verifyCompactClosure(ctx, testCatalog, c, owner, binding, false,
+				compactClosureInputs{previous: prior, floor: c.root}, nil, floatVerifyBodies)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r, gets.Load(), readBytes.Load()
+		}
+		gets.Store(0)
+		readBytes.Store(0)
+		if _, err := source.verifyCompactClosure(auditCompactClosure(t.Context(), 0, 2*delta), testCatalog, after, owner, binding, false,
+			compactClosureInputs{previous: next}, nil, floatVerifyBodies); err != nil {
+			t.Fatal(err)
+		}
+		fullBytes := readBytes.Load()
+		proved, n, scopedBytes := prove(after, receipt, next)
+		if n != 8 || scopedBytes <= 0 || scopedBytes >= fullBytes || proved.Archive[1].Coverage != nil {
+			t.Fatalf("scoped proof GETs=%d bytes=%d full=%d", n, scopedBytes, fullBytes)
+		}
+		cache.store(proved)
+		var restarted compactClosureCache
+		restarted.load(path, binding, false)
+		restored := restarted.latest.Load()
+		if restored == nil || restored.Archive[0].Coverage == nil || restored.Archive[delta-1].Coverage == nil {
+			t.Fatal("destructive receipt did not survive restart")
+		}
+		if _, n, b := prove(after, receipt, restored); n != 0 || b != 0 {
+			t.Fatalf("unchanged receipt GETs=%d bytes=%d", n, b)
+		}
+		uncached := context.WithValue(t.Context(), compactClosureAuditKey{}, compactClosureAudit{intervals: intervals})
+		if _, err := source.verifyCompactClosure(uncached, testCatalog, after, owner, binding, false,
+			compactClosureInputs{previous: restored}, nil, floatVerifyBodies); err != nil {
+			t.Fatal(err)
+		}
+		if readBytes.Load() != scopedBytes {
+			t.Fatalf("forced-fresh proof read %d B, want %d", readBytes.Load(), scopedBytes)
+		}
+		withHold := receipt
+		withHold.state.Holds = map[string]catalogHold{"hold": {Kind: CatalogHoldStatic, Keys: []string{key}}}
+		if _, n, _ := prove(after, withHold, restored); n != 8 {
+			t.Fatalf("changed hold GETs=%d", n)
+		}
+
+		publish(delta + 1)
+		newRoot, newPointer, newETag := f.current(t)
+		advanced := committedCatalog{root: newRoot, pointer: newPointer, etag: newETag}
+		if _, n, _ := prove(advanced, receipt, restored); n != 10 {
+			t.Fatalf("changed root GETs=%d, want 8 audited + 2 new metadata", n)
+		}
+		f.store.mu.Lock()
+		f.store.opaqueETags = map[string]string{key: `"replaced-identity"`}
+		f.store.mu.Unlock()
+		if _, n, _ := prove(after, receipt, restored); n != 4 {
+			t.Fatalf("changed raw identity GETs=%d", n)
+		}
+		f.store.mu.Lock()
+		f.store.opaqueETags = nil
+		f.store.mu.Unlock()
+
+		r := IntakeReclaimer{managedExpiry: &compactProofReclaimer{publisher: publisher, prefix: testCatalog, binding: binding}}
+		g := advanced.root.Owners[0].Generations[0]
+		gets.Store(0)
+		readBytes.Store(0)
+		original, err := source.captureExpiryGeneration(t.Context(), testCatalog, name, g, &r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expiryBytes := readBytes.Swap(0)
+		fromProof, err := r.captureProvedExpiryGeneration(t.Context(), restored, advanced, receipt, g, false)
+		sortKeys := func(keys []intakeDeleteKey) {
+			slices.SortFunc(keys, func(a, b intakeDeleteKey) int { return strings.Compare(a.Key, b.Key) })
+		}
+		sortKeys(original.keys)
+		sortKeys(fromProof.keys)
+		if err != nil || expiryBytes <= 0 || readBytes.Load() != 0 || !reflect.DeepEqual(original, fromProof) {
+			t.Fatalf("expiry receipt changed capture: original=%+v receipt=%+v bytes=%d: %v", original, fromProof, readBytes.Load(), err)
+		}
+		t.Logf("whole history %d B, forced-fresh union proof %d B, restart proof 0 B, expiry capture %d -> 0 B", fullBytes, scopedBytes, expiryBytes)
+	})
 }
 
 func publishCompactReceiptGeneration(t *testing.T, ctx context.Context, f catalogFixture, owner v2part.PartID, g uint64) {
 	t.Helper()
+	archive := compactReceiptArchive(t, f, owner, g)
+	if err := f.writer.publishCatalogGeneration(ctx, testCatalog, archive, owner, 2*g-1, 2*g, v2part.Digest{}, false, true, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func compactReceiptArchive(t *testing.T, f catalogFixture, owner v2part.PartID, g uint64) string {
+	t.Helper()
 	first, last := 2*g-1, 2*g
 	seals := make([]FloatSeal, 0, 2)
 	for _, i := range []uint64{first, last} {
-		dir := f.seal(t, owner, i, i, testTenant, points.Point{Timestamp: int64(i), Value: float64(i)})
+		dir := f.seal(t, owner, i, i, testTenant, points.Point{Timestamp: int64(g)*(24*time.Hour).Milliseconds() + int64(i), Value: float64(i)})
 		seal, err := OpenFloatSeal(t.Context(), dir, owner, i, i, false)
 		if err != nil {
 			t.Fatal(err)
@@ -297,7 +425,5 @@ func publishCompactReceiptGeneration(t *testing.T, ctx context.Context, f catalo
 	if err := errors.Join(err, seals[0].Close(), seals[1].Close(), view.Close()); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.writer.publishCatalogGeneration(ctx, testCatalog, archive, owner, first, last, v2part.Digest{}, false, true, nil); err != nil {
-		t.Fatal(err)
-	}
+	return archive
 }

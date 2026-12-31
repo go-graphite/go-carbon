@@ -402,7 +402,8 @@ func verifyCompactConditionalDelete(ctx context.Context, s *s3ReadSource, prefix
 		Objects: []types.ObjectIdentifier{{Key: &key, ETag: wrong}},
 	}})
 	cancel()
-	if err != nil || len(batch.Errors) != 1 || aws.ToString(batch.Errors[0].Key) != key || aws.ToString(batch.Errors[0].Code) != "PreconditionFailed" {
+	if !conditionalBulkUnavailable(err) &&
+		(err != nil || len(batch.Errors) != 1 || aws.ToString(batch.Errors[0].Key) != key || aws.ToString(batch.Errors[0].Code) != "PreconditionFailed") {
 		return errors.Join(errors.New("S3 did not reject a wrong per-object delete ETag"), err)
 	}
 	call, cancel = context.WithTimeout(ctx, s.timeout)
@@ -623,6 +624,10 @@ func (m *compactProofReclaimer) guard(l *IntakeJournalLease) IntakeRetentionGuar
 
 func (m *compactProofReclaimer) verifyDestination(ctx context.Context, seals string, owner v2part.PartID, verification floatPublicationVerification) (committedCatalog, catalogStateReceipt, error) {
 	c, receipt, floor, err := m.readDestinationCatalog(ctx, seals, owner)
+	if err != nil {
+		return c, receipt, err
+	}
+	ctx, err = bindCompactCoverage(ctx, c, receipt, true)
 	if err != nil {
 		return c, receipt, err
 	}
