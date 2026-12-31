@@ -58,7 +58,8 @@ type MoveStatus struct {
 	VerifyCount           uint64
 	Failures              []string
 	Owners                []MoveOwnerStatus
-	Parts                 []MoveFileStatus `json:",omitempty"`
+	Parts                 []MoveFileStatus       `json:",omitempty"`
+	Activation            *v2core.MoveActivation `json:",omitempty"`
 }
 type moveRecord struct {
 	Version  int
@@ -445,6 +446,18 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if e != nil {
 				return e
 			}
+			var activation *v2core.MoveActivation
+			if m.Snapshot != nil && m.Snapshot.Epoch != 0 {
+				var manifest v2part.Digest
+				if _, e = hex.Decode(manifest[:], []byte(m.ID)); e != nil {
+					return errors.Join(e, p.Close())
+				}
+				receipt, err := p.Activation(m.Snapshot.Epoch, manifest)
+				if err != nil {
+					return errors.Join(err, p.Close())
+				}
+				activation = &receipt
+			}
 			p.SkipOwner = func(owner int) bool { return m.Owners[owner].State == "active" }
 			p.Progress = func(owner int, checksum [32]byte, state string) error {
 				if state == "active" {
@@ -501,6 +514,7 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return e
 			}
 			m.MoveStatus = m.status()
+			m.Activation = activation
 			m.markDone()
 			if e = a.save(m); e != nil {
 				return e

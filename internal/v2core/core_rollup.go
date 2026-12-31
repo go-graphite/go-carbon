@@ -1055,6 +1055,10 @@ func (r *coreRollups) recover(gc *sealedPartGC) (bool, error) {
 		gc.mu.Unlock()
 	}
 	defer snapshot.Close()
+	retired, err := snapshotMoveRetirements(snapshot, inventory)
+	if err != nil {
+		return false, err
+	}
 	copied, err := snapshotHasCopiedParts(snapshot)
 	if err != nil {
 		return false, err
@@ -1097,7 +1101,7 @@ func (r *coreRollups) recover(gc *sealedPartGC) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if k.Archive != rollupMetadataArchive {
+		if k.Archive != rollupMetadataArchive || retired.contains(k.Group, k.VShard) {
 			continue
 		}
 		if err = names.resolve(&k); err != nil {

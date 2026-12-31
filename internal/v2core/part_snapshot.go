@@ -30,6 +30,8 @@ type SnapshotPart struct {
 type PartSnapshot struct {
 	Version int
 	Parts   []SnapshotPart
+	// Epoch opts a complete, fenced export into coverage activation.
+	Epoch uint64 `json:",omitempty"`
 }
 
 // PartSnapshotReader is implemented by the format's retained snapshot reader.

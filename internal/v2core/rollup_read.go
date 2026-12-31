@@ -39,6 +39,7 @@ type RollupSnapshot struct {
 	bindingSet     *RollupInventory
 	inventory      map[string][]string // descriptor binding -> immutable routed part scopes
 	hasCopied      bool
+	hasRetirements bool
 }
 
 // Shared only by readers. Entries own scalar records and scope strings, never
@@ -152,8 +153,21 @@ func NewRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, prior *Ro
 	if len(cacheLimit) > 0 {
 		limit = max(0, min(limit, cacheLimit[0]))
 	}
+	retired, err := snapshotMoveRetirements(snapshot, bindings)
+	if err != nil {
+		return nil, err
+	}
+	hasRetirements := len(retired) != 0
+	if prior != nil && (hasRetirements || prior.hasRetirements) {
+		// Owner publications share the retirement slice until its coverage changes.
+		// A standalone snapshot with retirements rebuilds its directory.
+		if !hasRetirements || prior.bindingSet == nil || len(prior.bindingSet.retired) != len(retired) ||
+			&prior.bindingSet.retired[0] != &retired[0] {
+			prior = nil
+		}
+	}
 	directory, _ := ctx.Value(archiveDirectoryContext{}).(string)
-	out := &RollupSnapshot{opened: opened, identities: identities, snapshot: snapshot, directory: directory, bindingSet: bindings, parts: map[string]*readPart{}, metrics: map[string]*snapshotMetric{}}
+	out := &RollupSnapshot{hasRetirements: hasRetirements, opened: opened, identities: identities, snapshot: snapshot, directory: directory, bindingSet: bindings, parts: map[string]*readPart{}, metrics: map[string]*snapshotMetric{}}
 	if prior != nil && prior.cache != nil && prior.cache.limit == limit {
 		out.cache = prior.cache
 	} else {
@@ -163,7 +177,7 @@ func NewRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, prior *Ro
 	// The descriptor namespace is published atomically with the data. Walking
 	// these small adjacent keys avoids seeking every old scope through the SSTs.
 	selected := map[string]v2part.Descriptor{}
-	inventory, scopes, err := rollupInventory(ctx, snapshot, prior, bindings, selected)
+	inventory, scopes, err := rollupInventory(ctx, snapshot, prior, bindings, retired, selected)
 	if err != nil {
 		return nil, err
 	}
@@ -1148,7 +1162,12 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 		out.cache = &RollupReadCache{entries: map[archiveRange][]*archiveResult{}, limit: limit}
 	}
 	selected := map[string]v2part.Descriptor{}
-	inventory, _, err := rollupInventory(ctx, snapshot, nil, nil, selected)
+	retired, err := loadMoveRetirements(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	out.hasRetirements = len(retired) != 0
+	inventory, _, err := rollupInventory(ctx, snapshot, nil, nil, retired, selected)
 	if err != nil {
 		return nil, err
 	}
@@ -1175,6 +1194,10 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 				return nil, err
 			}
 			scope = append(scope, key.Part[:]...)
+			if retired.contains(key.Group, key.VShard) {
+				valid = it.SeekGE(v2part.PrefixEnd(scope))
+				continue
+			}
 			scopeID := string(scope)
 			var part *readPart
 			if prior != nil {

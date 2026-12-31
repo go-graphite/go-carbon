@@ -74,6 +74,11 @@ type coreHooks struct {
 	// Zero uses the persisted journal identity (or an offline incarnation).
 	PartSource v2part.Provenance
 
+	// RecoverMove replays a durable receiver acknowledgement before the donor
+	// publishes its first reader generation. The caller fetches it from the
+	// receiver before reopening a donor with an interrupted transfer.
+	RecoverMove *MoveActivation
+
 	// IDKeys makes seals write ID-keyed (GCI2) parts through the store name
 	// dictionary under <root>/dict. It needs v2part.IDKeys on; parts already
 	// written with name keys stay readable.
