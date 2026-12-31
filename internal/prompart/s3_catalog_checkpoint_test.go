@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-graphite/go-carbon/internal/s3store"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
 )
@@ -53,30 +54,44 @@ func TestCompactClosureReceipts(t *testing.T) {
 	after := committedCatalog{root: root, pointer: pointer, etag: etag}
 
 	var gets, heads, readBytes atomic.Int64
+	// A cancelled verification can leave handlers running after its workers
+	// join. Count responses on the client so those handlers cannot affect
+	// the next verification's counters.
+	clientWithStore := f.config.Client.HTTPClient
+	f.config.Client.HTTPClient = sealTestHTTP(func(r *http.Request) (*http.Response, error) {
+		resp, err := clientWithStore.Do(r)
+		if err == nil && resp.StatusCode == http.StatusOK && strings.HasPrefix(r.URL.Path, "/"+testS3Bucket+"/"+s3PublicationRoot) {
+			switch r.Method {
+			case http.MethodHead:
+				heads.Add(1)
+			case http.MethodGet:
+				gets.Add(1)
+				readBytes.Add(resp.ContentLength)
+			}
+		}
+		return resp, err
+	})
+	source.client, err = s3store.NewClient(f.config.Client)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var checksum atomic.Bool
 	type checksumHeader struct{ key, sum, kind string }
 	var checksumOverride atomic.Pointer[checksumHeader]
 	checksum.Store(true)
 	f.store.mu.Lock()
 	f.store.read = func(w http.ResponseWriter, r *http.Request, key string, raw []byte) {
-		if !strings.HasPrefix(key, s3PublicationRoot) {
+		if r.Method != http.MethodHead || !strings.HasPrefix(key, s3PublicationRoot) ||
+			!checksum.Load() || r.Header.Get("X-Amz-Checksum-Mode") != "ENABLED" {
 			return
 		}
-		if r.Method == http.MethodHead {
-			heads.Add(1)
-			if checksum.Load() && r.Header.Get("X-Amz-Checksum-Mode") == "ENABLED" {
-				sum := sha256.Sum256(raw)
-				w.Header().Set("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(sum[:]))
-				w.Header().Set("X-Amz-Checksum-Type", "FULL_OBJECT")
-				if override := checksumOverride.Load(); override != nil && key == override.key {
-					w.Header().Set("X-Amz-Checksum-Sha256", override.sum)
-					w.Header().Set("X-Amz-Checksum-Type", override.kind)
-				}
-			}
-			return
+		sum := sha256.Sum256(raw)
+		w.Header().Set("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(sum[:]))
+		w.Header().Set("X-Amz-Checksum-Type", "FULL_OBJECT")
+		if override := checksumOverride.Load(); override != nil && key == override.key {
+			w.Header().Set("X-Amz-Checksum-Sha256", override.sum)
+			w.Header().Set("X-Amz-Checksum-Type", override.kind)
 		}
-		gets.Add(1)
-		readBytes.Add(int64(len(raw)))
 	}
 	f.store.mu.Unlock()
 
