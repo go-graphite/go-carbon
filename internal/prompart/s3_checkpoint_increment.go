@@ -7,7 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -110,7 +110,7 @@ func (c *IntakeCheckpointCodec) Decode(scope v2part.Digest, anchor IntakeCheckpo
 	}
 	raw, err := c.decoder.DecodeAll(body[intakeIncrementHeader:], make([]byte, 0, rawSize))
 	if err != nil || len(raw) != rawSize {
-		return prior, nil, fmt.Errorf("%w: decode incremental checkpoint (decoded %d of %d bytes): %v", ErrS3Corrupt, len(raw), rawSize, err)
+		return prior, nil, fmt.Errorf("%w: decode incremental checkpoint (decoded %d of %d bytes): %s", ErrS3Corrupt, len(raw), rawSize, fmt.Sprint(err))
 	}
 	return prior, raw, nil
 }

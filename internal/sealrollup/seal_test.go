@@ -1,10 +1,9 @@
 package sealrollup
 
 import (
-	"fmt"
 	"math"
 	"path/filepath"
-	"runtime"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -12,212 +11,252 @@ import (
 	whisper "github.com/go-graphite/go-whisper"
 )
 
-func sample(ts int64, value float64) Sample {
-	return Sample{Time: ts, Bits: math.Float64bits(value)}
+func TestRouteIntoPreservesBatchPoints(t *testing.T) {
+	p, err := Prepare(config("10s:1h", Average, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const nanBits = 0x7ff8000000000030
+	points := []Sample{{Time: 103, Bits: nanBits, Sequence: 7}, {Time: 101, Bits: 1 << 63, Sequence: 2}}
+	original := slices.Clone(points)
+	var w Workspace
+	plan, err := p.RouteInto(nil, Frontier{}, []Batch{{Order: 1, Now: 110, Points: points}}, &w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(points, original) {
+		t.Fatalf("mutated batch points: got %+v, want %+v", points, original)
+	}
+	want := Record{Delta: Delta{Slot: 10, Order: 1, Sample: Sample{Time: 100, Bits: nanBits, Sequence: 1}}, Kind: KindRaw}
+	if !slices.Equal(plan.Records, []Record{want}) || plan.Versions != 0 || plan.Next.MaxTime != 103 {
+		t.Fatalf("unexpected multi-point plan: %+v", plan)
+	}
+
+	// Reuse the populated sorting workspace with a late singleton.
+	plan, err = p.RouteInto(plan.Records[:0], plan.Next, []Batch{
+		{Order: 2, Now: 111, Points: []Sample{points[1]}},
+		{Order: 3, Now: 112},
+	}, &w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Order, want.Sample.Sequence, want.Sample.Bits, want.Correction = 2, 2, 1<<63, true
+	if !slices.Equal(plan.Records, []Record{want}) || plan.Versions != 0 || plan.Next.Order != 3 || plan.Next.MaxTime != 103 {
+		t.Fatalf("unexpected singleton plan: %+v", plan)
+	}
 }
 
-func TestSealMatchesClassicWhisper(t *testing.T) {
-	const fence = int64(1728000000)
-	negativeZero := math.Copysign(0, -1)
-	signaling := math.Float64frombits(0xfff000000000001e)
-	quiet := math.Float64frombits(0x7ff800000000003a)
-	windows := [][]float64{
-		{3, -7, 9, 6},               // full window, distinct result for each method
-		{negativeZero, 0},           // exact 50% coverage, signed zero
-		{quiet, signaling},          // all occupied NaNs
-		{math.Inf(1), math.Inf(-1)}, // invalid arithmetic and stable NaN sign
-		{12},                        // below 50% coverage
-		nil,                         // absence even with XFF zero
+func TestSealPlanFrontierCorrections(t *testing.T) {
+	c := config("1s:120,1m:1d", Sum, 0)
+	state := map[key]Sample{}
+	original := []Batch{{Order: 1, Now: 1800000060, Points: []Sample{sample(1800000001, 2, 1), sample(1800000002, 3, 2)}}}
+	saved := append([]Sample(nil), original[0].Points...)
+	p, err := Plan(c, Frontier{}, nil, original)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for method := Average; method <= First; method++ {
-		for _, xff := range []float32{0, .5, math.Nextafter32(.5, 1), 1} {
-			t.Run(fmt.Sprintf("%d/xff=%g", method, xff), func(t *testing.T) {
-				cfg := Config{Archives: []Archive{{1, 200}, {4, 100}}, Method: method, XFilesFactor: xff}
-				var source []Sample
-				for i, values := range windows {
-					for j, v := range values {
-						source = append(source, sample(fence-40+int64(i*4+j), v))
+	if !reflect.DeepEqual(saved, original[0].Points) {
+		t.Fatal("mutated input")
+	}
+	if p.Next.Order != 1 || p.Next.MaxTime != 1800000002 || p.Next.Policy == ([32]byte{}) {
+		t.Fatalf("bad frontier %+v", p.Next)
+	}
+	for _, r := range p.Records {
+		install(state, []Delta{r.Delta})
+	}
+	before := cloneState(state)
+	correction := []Batch{{Order: 2, Now: 1800000061, Points: []Sample{sample(1800000001, 7, 3)}}}
+	q, err := Plan(c, p.Next, view(state), correction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, state) {
+		t.Fatal("published before commit")
+	}
+	for _, r := range q.Records {
+		if !r.Correction {
+			t.Fatal("late replacement not marked")
+		}
+		if r.Archive == 1 && r.Sample.Bits != math.Float64bits(10) {
+			t.Fatal("correction did not recompute full bucket")
+		}
+		got, e := DecodeRecord(r.Archive, r.Slot, EncodeRecord(r))
+		if got.Kind = r.Kind; e != nil || got != r {
+			t.Fatalf("record round trip %+v %+v %v", r, got, e)
+		}
+	}
+	if _, err = Plan(c, q.Next, view(state), correction); err == nil {
+		t.Fatal("replayed correction accepted")
+	}
+	altered := c
+	altered.Archives = append([]Archive(nil), c.Archives...)
+	altered.Archives[1].Count++
+	if _, err = Plan(altered, p.Next, view(state), nil); err == nil {
+		t.Fatal("changed retention accepted")
+	}
+	invalid := c
+	invalid.Method = 99
+	if _, err = Plan(invalid, p.Next, view(state), nil); err == nil {
+		t.Fatal("unsupported policy accepted")
+	}
+}
+
+func TestSealPlanMatrix(t *testing.T) {
+	// Full production shape catalogue, all six methods and XFF thresholds. Test
+	// incremental seal boundaries against whole-history ordered reduction through
+	// wrap, direct old-archive writes, late duplicates and occupied NaNs.
+	for _, def := range schemas {
+		for m := Average; m <= First; m++ {
+			for _, xff := range []float32{0, .5, 1} {
+				c := config(def, m, xff)
+				step := c.Archives[0].Step
+				now := int64(1794700800)
+				state := map[key]Sample{}
+				prior := Frontier{}
+				var history []Batch
+				for i := uint64(1); i <= 6; i++ {
+					clock := now
+					if i >= 5 {
+						clock += step * c.Archives[0].Count
 					}
+					start := align(clock-60*step, step)
+					points := []Sample{sample(start, 1, i), sample(start+step, 2, i+1), {Time: start + 2*step, Bits: 0x7ff80000000000ab, Sequence: i + 2}, sample(start+step, 7, i+3)}
+					if i == 3 || i == 6 {
+						points = []Sample{sample(now-60*step, math.Copysign(0, -1), i), sample(now-59*step, math.SmallestNonzeroFloat64, i+1)}
+					}
+					batch := Batch{Order: i, Now: clock, Points: points}
+					history = append(history, batch)
+					p, err := planBoth(t, c, prior, state, []Batch{batch})
+					if err != nil {
+						t.Fatalf("%s %d %g: %v", def, m, xff, err)
+					}
+					for _, r := range p.Records {
+						got, e := DecodeRecord(r.Archive, r.Slot, EncodeRecord(r))
+						if got.Kind = r.Kind; e != nil || got != r {
+							t.Fatal("codec", e)
+						}
+						install(state, []Delta{got.Delta})
+					}
+					prior = p.Next
 				}
-				got, err := Seal(cfg, fence, [][]Sample{source, nil})
+				all, err := Reduce(c, nil, history)
 				if err != nil {
 					t.Fatal(err)
 				}
-				want := classicArchives(t, cfg, fence, source)[1]
-				if len(got[1]) != len(want) {
-					t.Fatalf("got %v, want %v", got[1], want)
-				}
-				for i, p := range want {
-					// Hardware arithmetic in original Whisper can select a
-					// different NaN on other architectures. The portable
-					// format uses its amd64 bits, asserted separately below.
-					same := got[1][i].Bits == p.Bits
-					if runtime.GOARCH != "amd64" && (method == Average || method == Sum) {
-						same = same || (isNaN(p) && isNaN(got[1][i]))
-					}
-					if got[1][i].Time != p.Time || !same {
-						t.Fatalf("got %+v, want %+v", got[1][i], p)
-					}
-				}
-				slices.Reverse(source)
-				again, err := Seal(cfg, fence, [][]Sample{source, nil})
-				if err != nil || !slices.Equal(again[0], got[0]) || !slices.Equal(again[1], got[1]) {
-					t.Fatalf("reordered input changed seal: %v, %v", again, err)
-				}
-			})
+				want := map[key]Sample{}
+				install(want, all)
+				compare(t, want, state, def)
+			}
 		}
 	}
 }
 
-func isNaN(p Sample) bool { return math.IsNaN(math.Float64frombits(p.Bits)) }
+func TestSealRecordRejectsCorruption(t *testing.T) {
+	for _, b := range [][]byte{nil, make([]byte, 26), {1, 0}} {
+		if _, err := DecodeRecord(0, 0, b); err == nil {
+			t.Fatal("accepted corrupt record")
+		}
+	}
+	for _, bits := range []uint64{0, 1 << 63, 0x7ff80000000000ab, 0xfff0000000000000, 1} {
+		r := Record{Delta: Delta{Archive: 1, Slot: 3, Order: 7, Sample: Sample{Time: 1800000000, Bits: bits, Sequence: 7}}, Correction: true}
+		q, err := DecodeRecord(1, 3, EncodeRecord(r))
+		if err != nil || q != r {
+			t.Fatal(q, err)
+		}
+	}
+}
 
-// classicArchives uses the original Whisper writer and reads the raw stored
-// archive points. Fetch would hide the difference between NaN and absence.
-func classicArchives(t *testing.T, cfg Config, now int64, source []Sample) [][]Sample {
+// Plan + durable record codec against actual classic Whisper physical archives.
+// Includes wrap and direct retained-coarse corrections; this must not inherit
+// the continuation oracle's currently documented wrap exemptions.
+func TestSealPlanClassic(t *testing.T) {
+	for _, def := range schemas {
+		for m := Average; m <= First; m++ {
+			for _, xff := range []float32{0, .5, 1} {
+				c := config(def, m, xff)
+				clock := int64(1794700800)
+				step := c.Archives[0].Step
+				path := filepath.Join(t.TempDir(), "oracle.wsp")
+				w, err := whisper.CreateWithOptions(path, whisper.MustParseRetentionDefs(def), whisper.AggregationMethod(m), xff, &whisper.Options{Sparse: true, Now: func() time.Time { return time.Unix(clock, 0) }})
+				if err != nil {
+					t.Fatal(err)
+				}
+				state := map[key]Sample{}
+				candidates := map[key]bool{}
+				prior := Frontier{}
+				var dense []Sample
+				start := align(clock-120*step, step)
+				for i := int64(0); i < 90; i++ {
+					dense = append(dense, sample(start+i*step, float64(i%17)-8, uint64(i+1)))
+				}
+				batches := []Batch{{Order: 1, Now: clock, Points: dense}, {Order: 2, Now: clock, Points: []Sample{sample(start+step, 7, 3), sample(start+step, 9, 4), {Time: start + 2*step, Bits: 0x7ff80000000000ab, Sequence: 5}, sample(start+3*step, math.Copysign(0, -1), 6)}}}
+				advanced := clock + step*c.Archives[0].Count
+				batches = append(batches, Batch{Order: 3, Now: advanced, Points: []Sample{sample(start+step*c.Archives[0].Count, 17, 7)}}, Batch{Order: 4, Now: advanced, Points: []Sample{sample(start+step, 127, 8)}})
+				for bi, b := range batches {
+					clock = b.Now
+					p, e := planBoth(t, c, prior, state, []Batch{b})
+					if e != nil {
+						t.Fatal(e)
+					}
+					for _, r := range p.Records {
+						got, e := DecodeRecord(r.Archive, r.Slot, EncodeRecord(r))
+						if e != nil {
+							t.Fatal(e)
+						}
+						install(state, []Delta{got.Delta})
+					}
+					prior = p.Next
+					ptrs := make([]*whisper.TimeSeriesPoint, len(b.Points))
+					for i, p := range b.Points {
+						ptrs[i] = &whisper.TimeSeriesPoint{Time: int(p.Time), Value: math.Float64frombits(p.Bits)}
+						for ai, a := range c.Archives {
+							candidates[key{ai, slot(align(p.Time, a.Step), a)}] = true
+						}
+					}
+					if e = w.UpdateMany(ptrs); e != nil {
+						t.Fatal(e)
+					}
+					checkClassic(t, path, c, state, candidates, bi)
+				}
+				if err = w.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}
+
+// Compare both planning paths before the existing classic physical-slot oracle.
+func planBoth(t *testing.T, c Config, prior Frontier, state map[key]Sample, batches []Batch) (SealPlan, error) {
 	t.Helper()
-	var retentions []whisper.Retention
-	for _, arc := range cfg.Archives {
-		retentions = append(retentions, whisper.NewRetention(int(arc.Step), int(arc.Count)))
-	}
-	w, err := whisper.CreateWithOptions(filepath.Join(t.TempDir(), "oracle.wsp"), whisper.NewRetentionsNoPointer(retentions),
-		whisper.AggregationMethod(cfg.Method), cfg.XFilesFactor, &whisper.Options{
-			Sparse: true, Now: func() time.Time { return time.Unix(now, 0) },
-		})
+	want, err := Plan(c, prior, view(state), batches)
 	if err != nil {
-		t.Fatal(err)
+		return want, err
 	}
-	defer w.Close()
-	points := make([]*whisper.TimeSeriesPoint, len(source))
-	for i, p := range source {
-		points[i] = &whisper.TimeSeriesPoint{Time: int(p.Time), Value: math.Float64frombits(p.Bits)}
-	}
-	if err := w.UpdateMany(points); err != nil {
-		t.Fatal(err)
-	}
-	result := make([][]Sample, len(cfg.Archives))
-	for i := range result {
-		stored, err := w.ArchivePoints(i)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, p := range stored {
-			result[i] = append(result[i], sample(int64(p.Time), p.Value))
-		}
-	}
-	return result
-}
-
-func TestSealRetentionLaddersMatchClassicWhisper(t *testing.T) {
-	const fence = int64(1728000000)
-	for _, shape := range []string{"10s:1d,1m:30d,1h:1y", "1m:14d,30m:2y,1d:10y"} {
-		t.Run(shape, func(t *testing.T) {
-			cfg := Config{Method: Average, XFilesFactor: .55}
-			for _, r := range whisper.MustParseRetentionDefs(shape) {
-				cfg.Archives = append(cfg.Archives, Archive{int64(r.SecondsPerPoint()), int64(r.NumberOfPoints())})
-			}
-			src := make([][]Sample, len(cfg.Archives))
-			start := fence - 2*cfg.Archives[len(cfg.Archives)-1].Step
-			for i, ts := int64(0), start; ts < fence; i, ts = i+1, ts+cfg.Archives[0].Step {
-				if i%5 != 0 {
-					src[0] = append(src[0], sample(ts, float64(i%13-6)))
-				}
-			}
-			want := classicArchives(t, cfg, fence, src[0])
-			got, err := Seal(cfg, fence, src)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for i := range want {
-				if len(want[i]) == 0 || !slices.Equal(got[i], want[i]) {
-					t.Fatalf("archive %d: got %d cells, want %d with identical bits", i, len(got[i]), len(want[i]))
-				}
-			}
-		})
-	}
-}
-
-func TestSealPortableNaNBits(t *testing.T) {
-	for _, method := range []Method{Average, Sum} {
-		c := Config{Archives: []Archive{{1, 20}, {4, 20}}, Method: method, XFilesFactor: .5}
-		got, err := Seal(c, 124, [][]Sample{{
-			{112, 0xfff0000000000041}, {113, 0x7ff8000000000042},
-			{116, 0x7ff8000000000043}, {117, 0xfff0000000000044},
-			sample(120, math.Inf(1)), sample(121, math.Inf(-1)), {122, 0x7ff8000000000045},
-		}, nil})
-		want := []Sample{{112, 0xfff8000000000041}, {116, 0x7ff8000000000043}, {120, 0xfff8000000000000}}
-		if err != nil || !slices.Equal(got[1], want) {
-			t.Fatalf("method %d: got %x, want %x, err %v", method, got, want, err)
-		}
-	}
-}
-
-func TestSealRetentionLadderAndFence(t *testing.T) {
-	cfg := Config{Archives: []Archive{{1, 16}, {4, 16}, {8, 24}}, Method: Sum, XFilesFactor: .5}
-	// At 130 the first source window straddles the retention cutoff.
-	// At both coarse levels, the window starting at 128 remains open.
-	source := [][]Sample{
-		{sample(114, -9), sample(115, -9), sample(116, 2), sample(117, 3),
-			sample(120, 17), sample(124, 7), sample(127, 11), sample(128, 1), sample(129, 1)},
-		{sample(60, -8), sample(68, 20), sample(112, 40), sample(120, 80), sample(128, 160)},
-		{sample(56, 23), sample(128, 320), sample(136, 640)},
-	}
-	want := [][]Sample{
-		source[0],
-		// New slot 124 supersedes the archived cell at 60.
-		{sample(68, 20), sample(112, 40), sample(116, 5), sample(120, 80), sample(124, 18)},
-		// The 64–72 window straddles the next level's retention cutoff.
-		{sample(56, 23), sample(112, 45), sample(120, 98)},
-	}
-	got, err := Seal(cfg, 130, source)
+	prepared, err := Prepare(c)
 	if err != nil {
-		t.Fatal(err)
+		return SealPlan{}, err
 	}
-	for i := range want {
-		if !slices.Equal(got[i], want[i]) {
-			t.Fatalf("archive %d: got %v, want %v", i, got[i], want[i])
+	ranges := func(a int, start, end int64, dst []Sample) []Sample {
+		for k, p := range state {
+			if k.archive == a && p.Time >= start && p.Time < end {
+				dst = append(dst, p)
+			}
 		}
+		slices.SortFunc(dst, func(a, b Sample) int {
+			if a.Time < b.Time {
+				return -1
+			}
+			if a.Time > b.Time {
+				return 1
+			}
+			return 0
+		})
+		return dst
 	}
-	// Both lower intervals ending exactly at the fence become eligible.
-	closed, err := Seal(cfg, 136, source)
-	if err != nil || !slices.Contains(closed[1], sample(128, 2)) ||
-		!slices.Contains(closed[2], sample(128, 2)) {
-		t.Fatalf("window ending at the fence: %v, %v", closed, err)
+	got, err := prepared.Plan(prior, view(state), ranges, batches)
+	if err == nil && !reflect.DeepEqual(want, got) {
+		t.Fatalf("sparse plan differs: got%+v want%+v", got, want)
 	}
-}
-
-func TestSealRejectsInvalidIntervals(t *testing.T) {
-	good := Config{Archives: []Archive{{2, 8}, {4, 9}}, Method: Average, XFilesFactor: .5}
-	for _, cfg := range []Config{
-		{},
-		{Archives: []Archive{{0, 8}}, Method: Average},
-		{Archives: []Archive{{1, -8}}, Method: Average},
-		{Archives: []Archive{{math.MaxInt64, 2}}, Method: Average},
-		{Archives: []Archive{{2, 8}, {3, 10}}, Method: Average},
-		{Archives: []Archive{{2, 8}, {4, 4}}, Method: Average},
-		{Archives: []Archive{{2, 8}, {32, 4}}, Method: Average},
-		{Archives: good.Archives, Method: First + 1},
-		{Archives: good.Archives, Method: Max, XFilesFactor: float32(math.NaN())},
-		{Archives: good.Archives, Method: Min, XFilesFactor: -1},
-		{Archives: good.Archives, Method: Sum, XFilesFactor: 1.01},
-	} {
-		if _, err := Seal(cfg, 40, [][]Sample{nil, nil}); err == nil {
-			t.Fatalf("accepted invalid policy %+v", cfg)
-		}
-	}
-	for _, tc := range []struct {
-		fence int64
-		data  [][]Sample
-	}{
-		{0, [][]Sample{nil, nil}},
-		{math.MaxUint32 + 1, [][]Sample{nil, nil}},
-		{40, nil},
-		{40, [][]Sample{{sample(19, 3)}, nil}},
-		{40, [][]Sample{{sample(0, 3)}, nil}},
-		{40, [][]Sample{{sample(math.MaxUint32+1, 3)}, nil}},
-		{40, [][]Sample{{sample(18, 3), sample(34, 8)}, nil}},
-	} {
-		if _, err := Seal(good, tc.fence, tc.data); err == nil {
-			t.Fatalf("accepted invalid fence or slots %+v", tc)
-		}
-	}
+	return got, err
 }

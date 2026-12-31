@@ -55,7 +55,12 @@ func setup(t *testing.T, archive bool) fixture {
 	}
 	p := proof{Version: 1, Roots: roots}
 	for name, value := range markerBytes(roots) {
+		// Chmod after the write: a strict umask (0077) would otherwise leave
+		// 0600, which rebind preserves, failing the 0640 mode check.
 		if err = os.WriteFile(markers(p)[name], value, 0640); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Chmod(markers(p)[name], 0640); err != nil {
 			t.Fatal(err)
 		}
 	}

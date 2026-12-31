@@ -2,103 +2,92 @@ package v2core
 
 import (
 	"errors"
+	"path/filepath"
 
 	"github.com/go-graphite/go-carbon/internal/partsformat"
+	"github.com/go-graphite/go-carbon/internal/v2dict"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-func (c *packedCatalog) keyPolicy(k v2part.Key) (ApplicationPolicy, error) {
-	if c == nil || !k.ByID || k.Group != c.header.Group {
-		return ApplicationPolicy{}, errors.New("part key has no matching packed catalog")
-	}
-	p, ok := c.byID[packID(packedGroup, k.VShard, k.Local)]
-	if !ok {
-		return ApplicationPolicy{}, errors.New("unknown packed dictionary ID")
-	}
-	return p, nil
-}
+// ID-keyed (GCI2) parts key each metric by its vshard-local ID in the store's
+// name dictionary instead of its name. The dictionary hangs off the store's
+// PolicyCatalog, the in-memory name interner, so every reader that already
+// resolves names through the catalog resolves IDs through the same handle.
+// A nil dictionary means name keys (GCP3) only: the seal writes GCP3 parts
+// and a reader that meets a GCI2 key fails loudly.
 
-func (c *packedCatalog) checkDescriptor(d v2part.Descriptor) error {
+// storeDictDir is the dictionary directory under the core root.
+func storeDictDir(root string) string { return filepath.Join(root, "dict") }
+
+// errNoPartDict reports an ID-keyed part met by a reader without the store
+// dictionary.
+var errNoPartDict = errors.New("ID-keyed part needs the store name dictionary")
+
+// partDict returns the dictionary ID-keyed parts resolve through, or nil.
+func (c *PolicyCatalog) partDict() *v2dict.Dict {
 	if c == nil {
-		if d.DictionarySHA256 != "" {
-			return errors.New("ID-keyed part requires its packed catalog")
-		}
 		return nil
 	}
-	if d.Scope.Group != c.header.Group || d.DictionarySHA256 != c.header.DictionarySHA256 {
-		return errors.New("part dictionary differs from its packed catalog")
-	}
-	return nil
+	return c.dict.Load()
 }
 
-type archiveDefinition struct {
-	archive uint32
-	digest  v2part.Digest
+// partKeyTail is the length of an encoded key after the metric identity:
+// archive, slot and (GCP3) ordinal.
+func partKeyTail(byID bool) int {
+	if byID {
+		return partsformat.IDKeyTail
+	}
+	return partsformat.NameKeyTail
 }
 
-// packedRows verifies that every occupied name in a part has the policy
-// envelope and archive coverage declared by its admitted catalog binding.
-type packedRows struct {
-	catalog     *packedCatalog
-	names       map[string]bool
-	definitions map[archiveDefinition]struct{}
+// scopePrefix is the partition prefix of either key generation.
+func scopePrefix(group v2part.Group, vshard uint16, partition int64, byID bool) ([]byte, error) {
+	if byID {
+		return partsformat.IDPartitionPrefixForGroup(group, vshard, partition)
+	}
+	return v2part.PartitionPrefixForGroup(group, vshard, partition)
 }
 
-func (r *packedRows) name(k v2part.Key, value []byte) (string, error) {
-	policy, err := r.catalog.keyPolicy(k)
-	if err != nil {
-		return "", err
+// descriptorByID reports whether d describes an ID-keyed part.
+func descriptorByID(d v2part.Descriptor) bool { return d.DictGeneration != 0 }
+
+// metricKey sets the metric of scope key k (Group, VShard, Partition, Part
+// and ByID set) to name: the name for a GCP3 part, the name's dictionary ID
+// for a GCI2 part. ok is false when the dictionary has no ID for the name,
+// so no GCI2 part holds it. A deleted (expired) name keeps its ID for life:
+// its rows carry the expiry, which masks older and classic data.
+func metricKey(k v2part.Key, name v2part.ID, dict *v2dict.Dict) (v2part.Key, bool, error) {
+	if !k.ByID {
+		k.Metric, k.Local = name, 0
+		return k, true, nil
 	}
-	if err := policy.checkRow(k, value); err != nil {
-		return "", err
+	if dict == nil {
+		return k, false, errNoPartDict
 	}
-	if k.Archive == v2part.MetadataArchive {
-		r.names[policy.Name] = true
-		for i := range policy.config.Archives {
-			r.definitions[archiveDefinition{uint32(i), policy.definitionDigest}] = struct{}{}
-		}
-	} else if _, exists := r.names[policy.Name]; !exists {
-		r.names[policy.Name] = false
+	e, ok := dict.Lookup(string(k.Group), k.VShard, []byte(name))
+	if !ok {
+		return k, false, nil
 	}
-	return policy.Name, nil
+	k.Metric, k.Local = "", e.ID
+	return k, true, nil
 }
 
-func (r *packedRows) checkCoverage(coverage v2part.Coverage) error {
-	for _, found := range r.names {
-		if !found {
-			return errors.New("packed part lacks a policy envelope")
-		}
+// keyName returns the name of decoded key k: k.Metric for a GCP3 key, the
+// dictionary name of k.Local for a GCI2 key. A deleted name (expired or
+// moved out) still resolves; an unknown ID is an error: a published part
+// only holds IDs synced before it.
+func keyName(k v2part.Key, dict *v2dict.Dict, dst []byte) (v2part.ID, error) {
+	if !k.ByID {
+		return k.Metric, nil
 	}
-	for _, policy := range coverage.Policies {
-		key := archiveDefinition{policy.Archive, policy.Digest}
-		if _, ok := r.definitions[key]; !ok {
-			return errors.New("packed archive coverage disagrees with catalog policy")
-		}
-		delete(r.definitions, key)
+	if dict == nil {
+		return "", errNoPartDict
 	}
-	if len(r.definitions) != 0 {
-		return errors.New("packed part lacks archive policy coverage")
+	name, _, ok := dict.LookupID(string(k.Group), k.VShard, k.Local, dst[:0])
+	if !ok {
+		return "", errUnknownPartID
 	}
-	return nil
+	return v2part.ID(name), nil
 }
 
-// namedRows restores name keys at the snapshot boundary for consumers of the
-// existing logical row format. Visit order is still the packed SST order.
-func (c *packedCatalog) namedRows(visit func(v2part.Row) error) func(v2part.Row) error {
-	return func(row v2part.Row) error {
-		k, err := v2part.Decode(row.Key)
-		if err != nil {
-			return err
-		}
-		p, err := c.keyPolicy(k)
-		if err != nil {
-			return err
-		}
-		k.ByID, k.Local, k.Metric = false, 0, v2part.ID(p.Name)
-		row.Key, err = partsformat.Encode(k)
-		if err != nil {
-			return err
-		}
-		return visit(row)
-	}
-}
+var errUnknownPartID = errors.New("ID-keyed part holds an unknown dictionary ID")

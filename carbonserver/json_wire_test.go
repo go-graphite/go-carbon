@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	protov2 "github.com/go-graphite/protocol/carbonapi_v2_pb"
-	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // The deployed encoder uses a space after commas. Upstream deliberately makes
@@ -17,7 +16,7 @@ func TestJSONMatchesLegacyWireFormatting(t *testing.T) {
 		Name: "a,b\"c\\d", StartTime: 1, StopTime: 4, StepTime: 1,
 		Values: []float64{0.1, math.Copysign(0, -1), 1e100}, IsAbsent: []bool{false, false, true},
 	}}}
-	got, err := protojson.Marshal(response)
+	got, err := marshalRenderJSON(response)
 	if err != nil {
 		t.Fatal(err)
 	}

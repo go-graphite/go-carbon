@@ -57,7 +57,7 @@ func TestStartupHistoryPipelineStoredDifferential(t *testing.T) {
 			}
 			var e error
 			if pipeline {
-				_, e = recovery.ReadCaptureFramesPipeline(bytes.NewReader(epoch), 4096, func(raw []byte, n int, stop <-chan struct{}) (int64, error) { return captureMetricBytes(raw, core) }, apply)
+				_, e = recovery.ReadCaptureFramesPipeline(bytes.NewReader(epoch), 4096, func(raw []byte, _ int, _ <-chan struct{}) (int64, error) { return captureMetricBytes(raw, core) }, apply)
 			} else {
 				_, e = recovery.ReadCaptureFramesBuffer(bytes.NewReader(epoch), 4096, func(raw []byte, n int) error {
 					cost, e := captureMetricBytes(raw, core)

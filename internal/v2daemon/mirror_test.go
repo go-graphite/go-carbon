@@ -1,117 +1,82 @@
 package v2daemon
 
 import (
-	"bufio"
+	"bytes"
 	"errors"
-	"fmt"
-	"math"
-	"os"
-	"os/exec"
-	"slices"
-	"strconv"
-	"syscall"
 	"testing"
+	"time"
 
-	"github.com/go-graphite/go-carbon/internal/v2recv"
+	"github.com/go-graphite/go-carbon/internal/sealrollup"
+	"github.com/go-graphite/go-carbon/internal/v2core"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
 )
 
-const shadowTestName = "fixture.daemon"
-
-var shadowTestPoints = []v2recv.Point{
-	{Name: shadowTestName, Point: points.Point{Timestamp: 1740000040, Value: math.Copysign(0, -1)}},
-	{Name: shadowTestName, Point: points.Point{Timestamp: 1740000030, Value: 7}},
-	{Name: shadowTestName, Point: points.Point{Timestamp: 1740000020, Value: 8}},
-}
-
-func TestMirrorCrashLeavesDurablePrefix(t *testing.T) {
-	if root := os.Getenv("CARBON_SHADOW_TEST_ROOT"); root != "" {
-		step, err := strconv.Atoi(os.Getenv("CARBON_SHADOW_TEST_STEP"))
-		require(t, err)
-		m, err := OpenMirror(t.Context(), root)
-		require(t, err)
-		require(t, m.ClaimLive())
-		require(t, m.Apply(shadowTestPoints[:1]))
-		m.intake.observe = func(at intakeStep) {
-			if at == intakeStep(step) {
-				fmt.Fprintln(os.Stdout, "fault reached")
-				select {}
-			}
+// TestMirrorAtDrain: the classic mirror sees each drained application with
+// its canonical policy before core does, and never on recovery: classic
+// replays its own input log. A mirror failure fails the producer.
+func TestMirrorAtDrain(t *testing.T) {
+	root := t.TempDir()
+	policy, err := v2core.EncodeRollupPolicy(v2core.RollupPolicy{Name: v2part.ID("mirror.metric"), Group: "test", Config: sealrollup.Config{Method: sealrollup.Sum, Archives: []sealrollup.Archive{{Step: 1, Count: 120}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	cfg := Config{Layer: 3, Producers: 1, Shards: 1, GroupInterval: time.Hour, MaxCoreRows: 256}
+	prepared := false
+	cfg.Prepare = func() error { prepared = true; return nil }
+	cfg.Mirror = func(producer int, b []v2core.Batch) error {
+		if !prepared || producer != 0 || len(b) != 1 || len(b[0].Points) != 1 || b[0].Order != 1 {
+			t.Fatal("invalid mirror application")
 		}
-		require(t, m.Apply(shadowTestPoints[1:2]))
-		t.Fatal("mirror proceeded beyond fault")
+		if !bytes.Equal(b[0].Policy, policy) {
+			t.Fatal("mirror must receive the canonical policy")
+		}
+		calls++
+		return nil
 	}
-
-	for _, step := range []intakeStep{requestDurable, ownerCommitted, checkpointDurable, requestRetired} {
-		t.Run(strconv.Itoa(int(step)), func(t *testing.T) {
-			root, _ := createArchive(t)
-			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestMirrorCrashLeavesDurablePrefix$")
-			cmd.Env = append(os.Environ(), "CARBON_SHADOW_TEST_ROOT="+root, fmt.Sprintf("CARBON_SHADOW_TEST_STEP=%d", step))
-			cmd.Stderr = os.Stderr
-			stdout, err := cmd.StdoutPipe()
-			require(t, err)
-			require(t, cmd.Start())
-			t.Cleanup(func() {
-				if cmd.ProcessState == nil {
-					_ = cmd.Process.Kill()
-					_ = cmd.Wait()
-				}
-			})
-			line, err := bufio.NewReader(stdout).ReadString('\n')
-			if err != nil || line != "fault reached\n" {
-				t.Fatalf("child did not reach crash point: %q, %v", line, err)
-			}
-			require(t, cmd.Process.Kill())
-			if err := cmd.Wait(); err == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
-				t.Fatalf("child did not die from SIGKILL: %v", err)
-			}
-
-			m, err := OpenMirror(t.Context(), root)
-			require(t, err)
-			t.Cleanup(func() { require(t, m.Close()) })
-			var prefix MirrorCheckpoint
-			for _, p := range shadowTestPoints[:2] {
-				prefix.Add(p)
-			}
-			if got := m.Checkpoint(); got != prefix {
-				t.Fatalf("recovered %+v, want %+v", got, prefix)
-			}
-			if err := m.ClaimLive(); err == nil {
-				t.Fatal("unclean session resumed without catch-up")
-			}
-			require(t, m.Close())
-			owner, reader, err := OpenServing(t.Context(), root)
-			require(t, err)
-			defer func() { require(t, errors.Join(reader.Close(), owner.Close())) }()
-			series, err := reader.Fetch(t.Context(), shadowTestName, 1740000010, 1740000050, 1740000060)
-			require(t, err)
-			var got []uint64
-			for _, v := range series.Values {
-				if !math.IsNaN(v) {
-					got = append(got, math.Float64bits(v))
-				}
-			}
-			want := []uint64{math.Float64bits(7), 1 << 63, math.Float64bits(1)}
-			if !slices.Equal(got, want) {
-				t.Fatalf("native values %x, want prefix plus baseline %x", got, want)
-			}
-		})
+	s, err := Open(root, cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestMirrorRejectsWholeUnsupportedBatch(t *testing.T) {
-	root, _ := createArchive(t)
-	m, err := OpenMirror(t.Context(), root)
-	require(t, err)
-	defer func() { require(t, m.Close()) }()
-	require(t, m.ClaimLive())
-	bad := shadowTestPoints[1]
-	bad.Name = "fixture.unknown"
-	err = m.Apply([]v2recv.Point{shadowTestPoints[0], bad})
-	if !errors.Is(err, v2recv.ErrRequest) || m.Checkpoint() != (MirrorCheckpoint{}) {
-		t.Fatalf("unknown catalog entry crossed the durable prefix: %v %v", err, m.Checkpoint())
+	p := s.Producers[0]
+	app := []Application{{Name: "mirror.metric", Policy: policy, Order: 1, Clock: 10000, Points: []points.Point{{Timestamp: 9990, Value: 3}}, Sequence: []uint64{1}}}
+	if err := p.AppendApplications(app); err != nil {
+		t.Fatal(err)
 	}
-	if err := m.Apply(shadowTestPoints[:1]); !errors.Is(err, v2recv.ErrRequest) {
-		t.Fatalf("failed session continued: %v", err)
+	if calls != 0 {
+		t.Fatal("mirror ran before the drain")
 	}
+	if err := p.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("mirror calls=%d", calls)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	prepared = false
+	s, err = Open(root, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("recovery mirrored again: %d", calls)
+	}
+	sentinel := errors.New("classic unavailable")
+	s.Producers[0].mirror = func(int, []v2core.Batch) error { return sentinel }
+	app[0].Order = s.Producers[0].applyOrder + 1
+	app[0].Name, app[0].Policy = "", nil
+	app[0].Registered, app[0].LocalID, err = s.Producers[0].RegisterApplication("mirror.metric", policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Producers[0].AppendApplications(app); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Producers[0].Drain(); !errors.Is(err, sentinel) {
+		t.Fatalf("mirror failure ignored: %v", err)
+	}
+	_ = s.Close()
 }

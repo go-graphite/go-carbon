@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/v2placement"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2placement"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
 )

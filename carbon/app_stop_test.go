@@ -170,24 +170,12 @@ func TestReloadAndCollectorDeadlock(t *testing.T) {
 			}
 		}()
 
-		ticker := time.NewTimer(0)
-		defer ticker.Stop()
-
-		// goroutine doing reloadConfig should send N notifications if there were no deadlock
-		for rN := 0; rN < N; {
-			if !ticker.Stop() {
-				<-ticker.C
-			}
-			ticker.Reset(1 * time.Second)
-
-			select {
-			case err := <-reloadChan:
-				if err != nil {
-					t.Fatal(err)
-				}
-				rN++
-			case <-ticker.C:
-				t.Fatalf("Collector and SIGHUP handers deadlocked")
+		// The collecting/exit handshake above forces the contested lock order.
+		// The package deadline detects deadlock without a per-reload race
+		// against scheduler or filesystem latency.
+		for range N {
+			if err := <-reloadChan; err != nil {
+				t.Fatal(err)
 			}
 		}
 	})

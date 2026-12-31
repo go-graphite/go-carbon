@@ -9,7 +9,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 // A packed entry pins two adjacent progress records. Only unpacked plans can

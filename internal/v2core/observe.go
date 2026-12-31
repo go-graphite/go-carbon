@@ -1,66 +1,54 @@
 package v2core
 
-import (
-	"sync/atomic"
-	"time"
+import "time"
 
-	"github.com/go-graphite/go-carbon/internal/v2observe"
-)
-
-// Observation contains process-lifetime counters and catalog gauges.
-// A concurrent collection can see operations at different stages.
+// Observation contains process-lifetime counters and current LSM gauges. It
+// reads only atomics and Pebble's metrics; it never walks names or data parts.
+// Parts are physical SST files, not logical rollup archives.
 type Observation struct {
-	SealAttempts, Seals, SealErrors, SealNanoseconds       uint64
-	Flushes, FlushedPoints, FlushedBytes, FlushNanoseconds uint64
-	Pending                                                L0Stats
-	Rollup                                                 RollupObservation
+	CommittedPoints, Seals, SealNanoseconds, CompactionDebtBytes uint64
+	CompactedBytes, ObsoleteBytes, LiveBytes, DispatchBytes      uint64
+	L0RunBytes, PebbleWALBytes, PebbleFlushBytes                 uint64
+	YoungPartBytes, YoungPartBytesHighWater                      uint64
+	// DurableSeals, SealNames and SealPoints give names and points per seal.
+	DurableSeals, SealNames, SealPoints uint64
+	BufferedPoints                      int64
+	SealLagSeconds                      float64
+	Parts                               [7]int64
 }
 
-// WriterObservation supplies scrape-safe statistics without pinning the
-// owner. Its last sample remains available after the writer closes.
-type WriterObservation struct {
-	now func() time.Time
-
-	sealAttempts, seals, sealErrors, sealNanoseconds       v2observe.Counter
-	flushes, flushedPoints, flushedBytes, flushNanoseconds v2observe.Counter
-	pending                                                atomic.Pointer[L0Stats]
-	rollup                                                 RollupObservation
-}
-
-func newWriterObservation(view *ownerView, now func() time.Time) *WriterObservation {
-	o := &WriterObservation{now: now, rollup: observeRollups(view)}
-	pending := view.l0Stats
-	o.pending.Store(&pending)
-	return o
-}
-
-// Snapshot reads atomics and the fixed rollup state recovered at open.
-func (o *WriterObservation) Snapshot() Observation {
-	return Observation{
-		SealAttempts: o.sealAttempts.Load(), Seals: o.seals.Load(),
-		SealErrors: o.sealErrors.Load(), SealNanoseconds: o.sealNanoseconds.Load(),
-		Flushes: o.flushes.Load(), FlushedPoints: o.flushedPoints.Load(),
-		FlushedBytes: o.flushedBytes.Load(), FlushNanoseconds: o.flushNanoseconds.Load(),
-		Pending: *o.pending.Load(), Rollup: o.rollup,
+func (e *coreEngine) Observe() Observation {
+	var s Observation
+	if e.youngBudget != nil {
+		s.YoungPartBytes = e.youngBudget.bytes.Load()
+		s.YoungPartBytesHighWater = e.youngBudget.peak.Load()
 	}
-}
-
-func (o *WriterObservation) startSeal() func(error) {
-	o.sealAttempts.Add(1)
-	started := o.now()
-	return func(err error) {
-		o.sealNanoseconds.Add(uint64(max(0, o.now().Sub(started))))
-		if err != nil {
-			o.sealErrors.Add(1)
+	now := time.Now()
+	for i := range e.routers {
+		s.DispatchBytes += e.routers[i].bytes.Load()
+	}
+	for _, o := range e.owners {
+		s.CommittedPoints += o.committed.Load()
+		s.Seals += o.sealCalls.Load()
+		s.DurableSeals += o.durableSeals.Load()
+		s.SealNames += o.sealNames.Load()
+		s.SealPoints += o.sealPoints.Load()
+		s.SealNanoseconds += o.sealNS.Load()
+		s.BufferedPoints += o.bufferedPoints.Load()
+		if since := o.bufferedSince.Load(); since != 0 {
+			s.SealLagSeconds = max(s.SealLagSeconds, now.Sub(time.Unix(0, since)).Seconds())
+		}
+		m := o.db.Metrics()
+		s.L0RunBytes += o.l0Bytes.Load()
+		s.PebbleWALBytes += m.WAL.BytesWritten
+		s.CompactionDebtBytes += m.Compact.EstimatedDebt
+		s.ObsoleteBytes += m.Table.ObsoleteSize
+		for level, l := range m.Levels {
+			s.Parts[level] += l.NumFiles
+			s.LiveBytes += uint64(l.Size)
+			s.CompactedBytes += l.BytesCompacted
+			s.PebbleFlushBytes += l.BytesFlushed
 		}
 	}
-}
-
-func (o *WriterObservation) flush(started time.Time, segment l0Segment, err error) {
-	o.flushNanoseconds.Add(uint64(max(0, o.now().Sub(started))))
-	if err == nil {
-		o.flushes.Add(1)
-		o.flushedPoints.Add(uint64(segment.Rows))
-		o.flushedBytes.Add(uint64(segment.Bytes))
-	}
+	return s
 }

@@ -1,62 +1,124 @@
-# Portable placement v1
+# Placement contract v1
 
-A bootstrap spec freezes the legacy slot array for each replica domain. Store
-IDs identify storage incarnations independently of their endpoints. Repeated
-incarnations preserve their multiple slots. Explicit blackholes preserve holes
-and carry empty read, copy and producer authority at bootstrap. Every live
-replica has an explicit census of producer-incarnation and stream pairs.
+This package is the shared go-carbon contract for an explicit placement map.
+It does not change relay routing or claim that the current experimental core's
+numeric files are portable between hosts. The daemon consumes its admission
+interface; `storectl placement` consumes the same selector for read-only planning.
 
-The routing key is the exact UTF-8 name after relay rewrites. The longest
-configured byte prefix selects the namespace. One empty prefix is required for
-the default namespace. Every producer must agree on the routing bytes.
+## Frozen identity and golden vectors
 
-The frozen selector is the product of:
+Input is the exact post-rewrite routing name. No tag sorting, alias rewriting,
+case folding or Unicode normalization occurs here. `name_version` is
+`post-rewrite-bytes-v1`. Longest byte-prefix match chooses a frozen namespace,
+including a mandatory empty fallback. Aliases must already have their agreed
+routing bytes; these vectors do not qualify a relay's rewrite configuration.
 
-- The namespace.
-- A cell containing one legacy slot for every distinct bootstrap ring size,
-  in increasing ring-size order. The legacy selector is FNV-1a 64-bit followed
-  by jump consistent hash with multiplier 2862933555777941757, unsigned
-  overflow and IEEE-754 binary64 arithmetic. A larger ring retains the previous
-  slot or selects one of its new slots.
-- A half-open vshard range. The vshard is the low 12 bits of CRC32C
-  (Castagnoli) over the routing key. The span divides 4096.
+Legacy selection is 64-bit FNV-1a (offset 14695981039346656037, prime
+1099511628211, unsigned overflow), then jump consistent hash with multiplier
+2862933555777941757 and IEEE-754 binary64 arithmetic. For sorted frozen bootstrap
+ring lengths, the cell contains each legacy slot. A larger ring's slot either
+matches the preceding slot or is in the larger ring's new suffix. Maps enumerate
+all such cells, including empty cells, crossed with every namespace and range.
 
-The group ID is the unpadded base64url namespace, followed by
-`/cell-<decimal-slots-separated-by-hyphens>/v<start>-<end>`. An explicit map
-contains every feasible cell/range in every namespace, even if it is empty.
-The routing vectors in `testdata/routing-v1.json` include two names with the
-same vshard and different legacy cells, plus literal, UTF-8 and tagged inputs.
+Routing vshard is CRC32C/Castagnoli of the same bytes, low 12 bits. Span divides
+4096; ranges are half open. The persistent PG ID is:
 
-Derivation orders stores, namespaces and replica domains by byte-sorted ID,
-producer lanes by producer then stream, and groups by numeric cell, namespace
-ID and range start. Slot order is preserved. The portable document digest is
-lowercase SHA-256 of Go's compact JSON encoding of the typed document in struct
-field order. Arrays retain their document order and nil arrays encode as
-`null`. Typed decoding accepts JSON whitespace and key order, and rejects
-unknown or duplicate fields, trailing content and malformed Unicode. It uses
-Go's standard JSON string escaping. The document and digest are frozen by the
-map fixture. Readers and derivation limit documents to 16 MiB.
+```text
+base64url_without_padding(namespace) + "/cell-" + decimal_slots_joined_by_hyphen
+    + "/v" + decimal_start + "-" + decimal_end
+```
 
-## Authority files
+`testdata/routing-v1.json` freezes independently calculated selectors for three
+ring sizes, aliases/prefixes, UTF-8 and tagged names. It includes two names with
+the same vshard and different legacy owners, so a vshard-only bootstrap fails.
+`testdata/map-v1.json` freezes a complete map with repeated bootstrap destinations.
+Consumers must compare these fixtures before sharing placement documents.
+Explicit legacy holes are `blackhole:true` store entries without endpoints;
+they preserve bootstrap slots but provide no historical coverage. Their replica
+read/source lists are empty. Repeated slots may use the same incarnation ID.
 
-A selection identifies the writer, readers and copy sources for one group and
-replica, pinned by the document digest and write epoch. An optional authority
-file supplies the local incarnation, its closed epoch, a pending or completed
-fence, and its map and receipt history.
+Document digest is lowercase SHA-256 of Go `encoding/json.Marshal(Document)`:
+compact struct fields in the declared source order, arrays preserved, `nil`
+arrays encoded as `null`, and Go JSON string escaping (including HTML escaping).
+Hash decoded typed documents, never arbitrary input formatting. Schema v1 rejects
+unknown and duplicate fields. The map fixture and digest test freeze this byte
+contract for other implementations; changes require a schema version bump.
 
-A fence binds the previous map, group, replica domain, writer incarnation,
-operation and epoch. Its producer census must match and every stream's final
-and durable sequence must agree. Coverage binds the next map, target writer and
-exact fence digest, with a dominating owner frontier and all the historical
-roots required by the next map. These files are content-addressed attestations.
-Trusted storage adapters are responsible for issuing them and verifying the
-underlying store data.
+## Map and receipt rules
 
-Inspection checks the complete history from revision one. Each successor
-preserves bootstrap routing and advances its revision by one. Writer or
-producer changes require a new epoch, and every new epoch needs one matching
-activation. The inspection reports evidence for the selected group and replica.
-Part transfer, fencing, map adoption and retirement have separate lifecycles.
+Maps contain explicit write, read, and copy-source authorities. Store IDs name
+storage incarnations, independently from addresses. Every group/replica includes
+a unique authenticated producer-incarnation/stream inventory. Revision one must
+exactly match every legacy slot at epoch one. Successors preserve all selectors,
+bootstrap slots and replica identities; require revision +1, predecessor digest,
+a new operation ID and a forward epoch step for a writer change. Read/source
+changes preserve the epoch. Producer census changes require a fenced epoch.
+Read/source retirement is deliberately rejected until a separate coverage and
+reader-pin retirement protocol is integrated.
 
-The [storectl placement usage](../../tool/storectl/README.md#inspect-native-placement)
-describes the offline entry points.
+`ValidateSuccessor` only checks structural compatibility. Adoption uses
+`ValidateTransition`, requiring exactly one activation for every changed epoch.
+A fence binds the predecessor map, PG, replica, old store incarnation, operation,
+epoch, complete producer census and final durable sequence for each lane, plus
+owner frontier vector and part/catalog/policy/tombstone roots. Coverage binds the
+new map/epoch, target incarnation, exact fence digest, dominating frontier and
+all declared historical coverage roots. An activation cannot be inferred from a
+phase string, elapsed time, an empty queue or a successful socket write.
+
+These are content-addressed attestations, not signatures or proofs derived from
+raw bytes. An authenticated trusted storage/transport adapter must issue them.
+The receipt validator checks identities and complete declared coverage, not the
+truth of an external adapter's attestation. No per-name digest is introduced.
+
+## Durable authority and daemon integration
+
+`OpenAuthority` binds a private durable root to one PG/replica/store incarnation.
+A fresh root starts at revision one. Reopening requires the persisted map digest;
+a stale supplied document fails. Control updates use temp file, fsync, rename,
+and directory fsync. The owning daemon must enforce exclusive process ownership
+of that root and keep it durable; do not instantiate two live authorities there.
+
+`Register` creates a serial sink admission lane. `Begin` checks an immutable map,
+store, epoch and authenticated producer identity; one local atomic counter covers
+the batch until release. Writers take no shared mutex. A fence first blocks and
+persists the closed-epoch floor, waits for active batches, and invokes a durable
+seal callback. Failure or interruption keeps the epoch closed across restart.
+Completed fences and accepted maps are persisted; a config rollback never lowers
+the floor. Adoption requires quiescent sinks and verified activation receipts.
+
+Configure `v2daemon.Config.Placement` with this authority. Use `AppendPlaced` or
+`AppendApplicationsPlaced`; the old append APIs and numeric append reject an
+unversioned request when placement is configured. Entire batches are checked
+before catalog/journal mutation. `FencePlacement` drains accepted journals,
+synchronously seals each core producer and gives its durable owner cursor vector
+to the coverage certifier. The certifier must check real durable stream ACKs,
+pin a coherent immutable manifest, and return roots. A nil/failed certifier emits
+no receipt and leaves intake closed. Producer lifecycle calls must be quiescent
+during this control operation. Direct core APIs remain trusted internal APIs.
+
+Placed journal application envelopes retain the original group, replica, map
+digest, epoch and authenticated lane under the record checksum. Startup validates
+each retained record against the persisted authority and checks that its names
+belong to the group before submitting the original applications to core. Reopen
+requires placement for placed records; enabling placement on legacy unstamped
+records is rejected. Replay can recover the accepted prefix of a closed current
+epoch while fresh intake stays fenced. A changed map, epoch or writer incarnation
+is rejected; historical replay through certified activation coverage remains a
+separate integration seam. Replay never restamps a record with the current map.
+
+Duplicate receipt/ACK storage, actual transport authentication, whole-part
+coverage attestation and ordered-tail integration are remaining seams. Plain TCP
+does not authenticate a producer lane and remains unavailable for placed L3
+intake. This package does not fabricate those proofs or authorize online moves.
+
+## Storectl use
+
+```sh
+storectl placement --map placement.json --name metric.path --replica site-a \
+  --expect-digest <document-sha256> --expect-epoch 1
+```
+
+Output separates writer, readers and copy sources and includes the stable PG,
+vshard, map digest and revision. Expected digest and epoch are mandatory; stale
+selection fails before output. This command selects exact names only; it does
+not infer groups from globs, run a copy or make `storectl sync` epoch-safe.

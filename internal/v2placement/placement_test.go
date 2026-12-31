@@ -1,21 +1,239 @@
 package v2placement
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
-	"slices"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
-func TestGoldenRoutingAndMap(t *testing.T) {
-	raw, err := os.ReadFile("testdata/routing-v1.json")
-	if err != nil {
-		t.Fatal(err)
+func fixture(t *testing.T) Document {
+	t.Helper()
+	r := Routing{NameVersion: NameVersion, JumpSizes: []uint32{3, 4}, Span: 4096, Namespaces: []Namespace{{ID: "metrics", Prefix: ""}}}
+	b := []BootstrapReplica{{ID: "site-a", JumpSize: 3, Slots: []string{"a", "b", "c"}}, {ID: "site-b", JumpSize: 4, Slots: []string{"a", "b", "c", "a"}}}
+	d := Document{Schema: 1, Domain: "example", Revision: 1, Operation: "bootstrap", Routing: r, Bootstrap: b}
+	for _, id := range []string{"a", "b", "c", "d"} {
+		d.Stores = append(d.Stores, Store{ID: id, Write: id + ":2003", Read: id + ":8080", Copy: id + ":8081"})
 	}
-	var data struct {
+	// Each size-3 slot is either retained or moves to the new size-4 slot.
+	for _, cell := range [][]uint32{{0, 0}, {0, 3}, {1, 1}, {1, 3}, {2, 2}, {2, 3}} {
+		g := Group{Selector: Selector{Namespace: "metrics", Cell: cell, End: VShards}}
+		for i, replica := range b {
+			id := replica.Slots[cell[i]]
+			lanes := []Lane{{Producer: "relay-1/inc-1", Stream: "lane-0"}, {Producer: "relay-1/inc-1", Stream: "lane-1"}}
+			g.Replicas = append(g.Replicas, Replica{ID: replica.ID, Epoch: 1, Writer: id, Read: []string{id}, CopySources: []string{id}, Producers: lanes})
+		}
+		d.Groups = append(d.Groups, g)
+	}
+	if e := d.Validate(); e != nil {
+		t.Fatal(e)
+	}
+	return d
+}
+func certificate(t *testing.T, d Document) (Document, Activation) {
+	t.Helper()
+	next := cloneDocument(d)
+	next.Revision++
+	next.Predecessor = d.Digest()
+	next.Operation = "move-1"
+	r := d.Groups[0].Replicas[0]
+	n := &next.Groups[0].Replicas[0]
+	n.Writer = "d"
+	n.Epoch++
+	n.Read = append(n.Read, "d")
+	h := digest("coherent snapshot")
+	roots := Roots{h, h, h, h}
+	f := Fence{Group: d.Groups[0].Selector.GroupID(), Replica: r.ID, Store: r.Writer, Epoch: r.Epoch, MapDigest: d.Digest(), Operation: next.Operation, WriterSet: digest(r.Producers), Frontier: Frontier{{Owner: "owner-0", Cursor: 7}, {Owner: "owner-1", Cursor: 8}}, Roots: roots}
+	for _, l := range r.Producers {
+		f.Ends = append(f.Ends, EndMarker{Lane: l, Final: 5, Durable: 5})
+	}
+	c := Coverage{Group: f.Group, Replica: f.Replica, Store: n.Writer, Epoch: n.Epoch, MapDigest: next.Digest(), Operation: next.Operation, FenceDigest: f.Digest(), Frontier: append(Frontier(nil), f.Frontier...), Roots: roots, Required: n.Required}
+	a := Activation{Fence: f, Coverage: c}
+	if e := d.ValidateTransition(next, []Activation{a}); e != nil {
+		t.Fatal(e)
+	}
+	return next, a
+}
+func TestMapAndReceiptValidation(t *testing.T) {
+	d := fixture(t)
+	next, a := certificate(t, d)
+	for _, tc := range []struct {
+		name   string
+		change func(*Document)
+	}{
+		{"missing group", func(d *Document) { d.Groups = d.Groups[1:] }},
+		{"duplicate group", func(d *Document) { d.Groups[1] = d.Groups[0] }},
+		{"impossible cell", func(d *Document) { d.Groups[0].Selector.Cell = []uint32{0, 1} }},
+		{"bootstrap reshuffle", func(d *Document) { d.Groups[0].Replicas[0].Writer = "d" }},
+		{"duplicate lane", func(d *Document) { r := &d.Groups[0].Replicas[0]; r.Producers = append(r.Producers, r.Producers[0]) }},
+		{"unknown reader", func(d *Document) { d.Groups[0].Replicas[0].Read = []string{"absent"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := cloneDocument(d)
+			tc.change(&bad)
+			if bad.Validate() == nil {
+				t.Fatal("accepted invalid map")
+			}
+		})
+	}
+	if d.ValidateTransition(next, nil) == nil {
+		t.Fatal("activation without receipts")
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Activation)
+	}{
+		{"missing lane", func(a *Activation) { a.Fence.Ends = a.Fence.Ends[:1] }},
+		{"lane undrained", func(a *Activation) { a.Fence.Ends[0].Durable-- }},
+		{"missing owner", func(a *Activation) { a.Coverage.Frontier = a.Coverage.Frontier[:1] }},
+		{"target behind", func(a *Activation) { a.Coverage.Frontier[0].Cursor-- }},
+		{"wrong incarnation", func(a *Activation) { a.Coverage.Store = "a" }},
+		{"wrong map", func(a *Activation) { a.Coverage.MapDigest = d.Digest() }},
+		{"wrong metadata", func(a *Activation) { a.Coverage.Roots.Tombstones = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := json.Marshal(a)
+			var bad Activation
+			_ = json.Unmarshal(b, &bad)
+			tc.change(&bad)
+			if d.ValidateTransition(next, []Activation{bad}) == nil {
+				t.Fatal("accepted invalid activation")
+			}
+		})
+	}
+	stale := cloneDocument(next)
+	stale.Revision = d.Revision
+	if d.ValidateSuccessor(stale) == nil {
+		t.Fatal("accepted same revision different content")
+	}
+	retired := cloneDocument(next)
+	retired.Groups[0].Replicas[0].Read = []string{"d"}
+	if d.ValidateSuccessor(retired) == nil {
+		t.Fatal("retired historical reader")
+	}
+}
+func TestDecodeRejectsAmbiguity(t *testing.T) {
+	d := fixture(t)
+	b, _ := json.Marshal(d)
+	if _, e := Decode(strings.NewReader(string(b))); e != nil {
+		t.Fatal(e)
+	}
+	for _, b := range []string{strings.Replace(string(b), `"schema":1`, `"schema":1,"schema":1`, 1), string(b) + "{}", strings.Replace(string(b), `"schema":1`, `"unknown":1,"schema":1`, 1)} {
+		if _, e := Decode(strings.NewReader(b)); e == nil {
+			t.Fatal("ambiguous JSON accepted")
+		}
+	}
+}
+func TestFenceRestartAndActivation(t *testing.T) {
+	d := fixture(t)
+	next, act := certificate(t, d)
+	f := act.Fence
+	root := t.TempDir()
+	a, e := OpenAuthority(root, d, f.Group, f.Replica, f.Store)
+	if e != nil {
+		t.Fatal(e)
+	}
+	l := a.Register()
+	stamp := Stamp{Group: f.Group, Replica: f.Replica, MapDigest: d.Digest(), Epoch: 1, Lane: f.Ends[0].Lane}
+	release, e := l.Begin(stamp)
+	if e != nil {
+		t.Fatal(e)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, e := a.Fence(context.Background(), next.Operation, f.Ends, func() (Frontier, Roots, error) { return f.Frontier, f.Roots, nil })
+		done <- e
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		r, e := l.Begin(stamp)
+		if errors.Is(e, ErrStaleEpoch) {
+			break
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+		r()
+		if time.Now().After(deadline) {
+			t.Fatal("intake never closed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-done:
+		t.Fatal("fence completed with active batch")
+	default:
+	}
+	release()
+	if e = <-done; e != nil {
+		t.Fatal(e)
+	}
+	reopened, e := OpenAuthority(root, d, f.Group, f.Replica, f.Store)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = reopened.Register().Begin(stamp); !errors.Is(e, ErrStaleEpoch) {
+		t.Fatal("restart reopened fenced epoch", e)
+	}
+	if e = reopened.Adopt(next, []Activation{act}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = OpenAuthority(root, d, f.Group, f.Replica, f.Store); e == nil {
+		t.Fatal("stale config accepted after restart")
+	}
+	target, e := OpenAuthority(t.TempDir(), d, f.Group, f.Replica, "d")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = target.Adopt(next, []Activation{act}); e != nil {
+		t.Fatal(e)
+	}
+	stamp.Epoch = 2
+	stamp.MapDigest = next.Digest()
+	r, e := target.Register().Begin(stamp)
+	if e != nil {
+		t.Fatal(e)
+	}
+	r()
+	if _, e = OpenAuthority(root, next, f.Group, f.Replica, "d"); e == nil {
+		t.Fatal("authority scope changed")
+	}
+}
+func TestIncompleteFenceFailsClosed(t *testing.T) {
+	d := fixture(t)
+	next, act := certificate(t, d)
+	f := act.Fence
+	root := t.TempDir()
+	a, e := OpenAuthority(root, d, f.Group, f.Replica, f.Store)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = a.Fence(context.Background(), next.Operation, f.Ends, func() (Frontier, Roots, error) { return nil, Roots{}, errors.New("seal failed") }); e == nil {
+		t.Fatal("expected seal failure")
+	}
+	a, e = OpenAuthority(root, d, f.Group, f.Replica, f.Store)
+	if e != nil {
+		t.Fatal(e)
+	}
+	stamp := Stamp{Group: f.Group, Replica: f.Replica, MapDigest: d.Digest(), Epoch: 1, Lane: f.Ends[0].Lane}
+	if _, e = a.Register().Begin(stamp); !errors.Is(e, ErrStaleEpoch) {
+		t.Fatal("failed fence reopened on restart")
+	}
+	if _, e = a.Fence(context.Background(), "different-operation", f.Ends, nil); e == nil {
+		t.Fatal("claim changed")
+	}
+}
+func TestGoldenRouting(t *testing.T) {
+	b, e := os.ReadFile("testdata/routing-v1.json")
+	if e != nil {
+		t.Fatal(e)
+	}
+	var v struct {
 		Routing Routing `json:"routing"`
 		Vectors []struct {
 			Name   string   `json:"name"`
@@ -24,215 +242,178 @@ func TestGoldenRoutingAndMap(t *testing.T) {
 			Cell   []uint32 `json:"cell"`
 		} `json:"vectors"`
 	}
-	if err := json.Unmarshal(raw, &data); err != nil {
-		t.Fatal(err)
+	if e = json.Unmarshal(b, &v); e != nil {
+		t.Fatal(e)
 	}
-	for _, v := range data.Vectors {
-		s, shard, err := data.Routing.Select(v.Name)
-		if err != nil || shard != v.VShard || s.GroupID() != v.Group || !slices.Equal(s.Cell, v.Cell) {
-			t.Fatalf("%q = %+v, shard %d, err %v", v.Name, s, shard, err)
+	for _, x := range v.Vectors {
+		s, shard, e := v.Routing.Select(x.Name)
+		if e != nil || shard != x.VShard || s.GroupID() != x.Group {
+			t.Fatalf("golden %q: %v %d %v", x.Name, s, shard, e)
 		}
-	}
-	raw, err = os.ReadFile("testdata/map-v1.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	doc, err := Decode(bytes.NewReader(raw))
-	const want = "943319b0cc9be1b2061acf9db29fa03bbbe56d24e51112207b06e723d4988354"
-	if err != nil || doc.Digest() != want {
-		t.Fatalf("v1 digest = %s, err = %v", doc.Digest(), err)
-	}
-}
-
-func exampleSpec() BootstrapSpec {
-	lanes := []Lane{{Producer: "relay-b", Stream: "west"}, {Producer: "relay-a", Stream: "east"}}
-	return BootstrapSpec{
-		Domain: "example", Operation: "bootstrap", Span: 1024,
-		Namespaces: []Namespace{{ID: "private", Prefix: "tenant-a/internal/"}, {ID: "default"}, {ID: "tenant-a", Prefix: "tenant-a/"}},
-		Replicas:   []ReplicaSpec{{ID: "east", Slots: []string{"a", "hole"}, Producers: slices.Clone(lanes)}, {ID: "west", Slots: []string{"b", "b", "a"}, Producers: lanes}},
-		Stores: []Store{
-			{ID: "b", Write: "b:2003", Read: "b:8080", Copy: "b:8081"},
-			{ID: "hole", Blackhole: true},
-			{ID: "a", Write: "a:2003", Read: "a:8080", Copy: "a:8081"},
-		},
-	}
-}
-
-func testDerive(t *testing.T, data BootstrapSpec) Document {
-	t.Helper()
-	doc, err := Derive(bytes.NewReader(marshal(t, data)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return doc
-}
-
-func marshal(t *testing.T, data any) []byte {
-	t.Helper()
-	b, err := json.Marshal(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
-
-func TestDeriveCanonicalAndPreserveSlots(t *testing.T) {
-	spec := exampleSpec()
-	doc := testDerive(t, spec)
-	slices.Reverse(spec.Namespaces)
-	slices.Reverse(spec.Replicas)
-	slices.Reverse(spec.Stores)
-	for _, r := range spec.Replicas {
-		slices.Reverse(r.Producers)
-	}
-	again := testDerive(t, spec)
-	if !bytes.Equal(marshal(t, doc), marshal(t, again)) {
-		t.Fatal("reordering unordered inputs changed map bytes")
-	}
-	checks := map[string]string{"metric": "default", "tenant-ab/metric": "default", "tenant-a/metric": "tenant-a", "tenant-a/internal/metric": "private"}
-	for _, replica := range spec.Replicas {
-		resolver, err := NewResolver(doc, replica.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for name, namespace := range checks {
-			t.Run(replica.ID+"/"+name, func(t *testing.T) {
-				t.Parallel()
-				s, err := resolver.Select(name)
-				slot, slotErr := LegacySlot(name, uint32(len(replica.Slots)))
-				if err != nil || slotErr != nil || s.Namespace != namespace || s.Replica.Writer != replica.Slots[slot] || s.Replica.Epoch != 1 {
-					t.Fatalf("%q = %+v, slot %d, errors %v %v", name, s, slot, err, slotErr)
-				}
-				if s.Replica.Writer == "hole" && (len(s.Replica.Read) != 0 || len(s.Replica.CopySources) != 0 || len(s.Replica.Producers) != 0) {
-					t.Fatalf("blackhole has authorities: %+v", s)
-				}
-			})
-		}
-	}
-	if len(doc.Groups) != 48 {
-		t.Fatalf("groups = %d, want all 48 feasible cells and ranges", len(doc.Groups))
-	}
-}
-
-func TestRejectAmbiguousMap(t *testing.T) {
-	for _, input := range []string{
-		`{"schema":1,"schema":1}`, `{"schema":1,"Schema":1}`, `{"unknown":0}`, `{} {}`, "\xff",
-	} {
-		if _, err := Decode(strings.NewReader(input)); err == nil {
-			t.Errorf("accepted corrupt/ambiguous map %q", input)
-		}
-	}
-	raw := marshal(t, testDerive(t, exampleSpec()))
-	valid := bytes.Replace(raw, []byte(`"example"`), []byte(`"\ud83d\udc27\\ud800"`), 1)
-	if d, err := Decode(bytes.NewReader(valid)); err != nil || d.Domain != `🐧\ud800` {
-		t.Fatalf("valid surrogate pair and literal backslash: got %q, err=%v", d.Domain, err)
-	}
-	for _, invalid := range []string{`"\udc00"`, `"\ud800"`, `"\ud800\ud800"`} {
-		broken := bytes.Replace(raw, []byte(`"example"`), []byte(invalid), 1)
-		if _, err := Decode(bytes.NewReader(broken)); err == nil || !strings.Contains(err.Error(), "unpaired UTF-16") {
-			t.Errorf("unpaired surrogate %s: got %v", invalid, err)
-		}
-	}
-}
-
-func authorityFixture(t *testing.T) (authorityFile, Selection) {
-	t.Helper()
-	old := testDerive(t, exampleSpec())
-	next, err := Decode(bytes.NewReader(marshal(t, old)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	const selected = "tenant-a/metric"
-	selectedOld, err := old.Select(selected, "west")
-	if err != nil {
-		t.Fatal(err)
-	}
-	before := selectedOld.Replica
-	next.Revision, next.Predecessor, next.Operation = 2, old.Digest(), "move-1"
-	root := strings.Repeat("a", 64)
-	req := Requirement{Source: before.Writer, Root: root}
-	for i := range next.Groups {
-		g := &next.Groups[i]
-		if g.Selector.GroupID() != selectedOld.Group {
-			continue
-		}
-		for j := range g.Replicas {
-			replica := &g.Replicas[j]
-			if replica.ID == before.ID {
-				target := "a"
-				if before.Writer == target {
-					target = "b"
-				}
-				replica.Writer, replica.Epoch = target, replica.Epoch+1
-				replica.Read = append(replica.Read, target)
-				replica.CopySources = append(replica.CopySources, target)
-				replica.Required = []Requirement{req}
+		for i, n := range s.Cell {
+			if n != x.Cell[i] {
+				t.Fatalf("golden legacy slot %q", x.Name)
 			}
 		}
 	}
-	sel, err := next.Select(selected, "west")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fence := Fence{
-		Group: sel.Group, Replica: before.ID, Store: before.Writer, Epoch: before.Epoch,
-		MapDigest: old.Digest(), Operation: next.Operation, WriterSet: digest(before.Producers),
-		Frontier: Frontier{{Owner: "owner", Cursor: 4}}, Roots: Roots{root, root, root, root},
-	}
-	for _, lane := range before.Producers {
-		fence.Ends = append(fence.Ends, EndMarker{Lane: lane, Final: 3, Durable: 3})
-	}
-	activation := Activation{Fence: fence, Coverage: Coverage{
-		Group: sel.Group, Replica: before.ID, Store: sel.Replica.Writer, Epoch: sel.Replica.Epoch,
-		MapDigest: next.Digest(), Operation: next.Operation, FenceDigest: fence.Digest(),
-		Frontier: Frontier{{Owner: "owner", Cursor: 4}}, Roots: fence.Roots, Required: []Requirement{req},
-	}}
-	return authorityFile{
-		Document: next, Group: fence.Group, Replica: fence.Replica, Store: fence.Store,
-		ClosedEpoch: 1, Claim: next.Operation, Fence: &fence,
-		History:     []replayHistory{{Document: old, Activations: []Activation{activation}}},
-		Activations: []Activation{activation},
-	}, sel
 }
 
-func TestInspectAuthority(t *testing.T) {
-	f, selected := authorityFixture(t)
-	want := f.Fence.Digest()
-	info, err := InspectAuthority(bytes.NewReader(marshal(t, f)), selected, f.Store)
-	if err != nil || info.ClosedEpoch != 1 || info.FenceDigest != want || len(info.ActivationDigests) != 1 {
-		t.Fatalf("inspect = %+v, err %v", info, err)
+func TestGoldenMapDigest(t *testing.T) {
+	b, e := os.ReadFile("testdata/map-v1.json")
+	if e != nil {
+		t.Fatal(e)
 	}
+	d, e := Decode(strings.NewReader(string(b)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if d.Digest() != fixture(t).Digest() {
+		t.Fatal("map golden differs from contract fixture")
+	}
+	const expected = "943319b0cc9be1b2061acf9db29fa03bbbe56d24e51112207b06e723d4988354"
+	if d.Digest() != expected {
+		t.Fatalf("map digest %s", d.Digest())
+	}
+}
+func TestBlackholesAndBootstrapIdentity(t *testing.T) {
+	d := fixture(t)
+	for i := range d.Stores {
+		if d.Stores[i].ID == "a" {
+			d.Stores[i] = Store{ID: "a", Blackhole: true}
+		}
+	}
+	for i := range d.Groups {
+		for j := range d.Groups[i].Replicas {
+			r := &d.Groups[i].Replicas[j]
+			if r.Writer == "a" {
+				r.Read = nil
+				r.CopySources = nil
+				r.Producers = nil
+			}
+		}
+	}
+	if e := d.Validate(); e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < 10000; i++ {
+		name := fmt.Sprintf("probe.metric.%d", i)
+		s, e := d.Select(name, "site-b")
+		if e != nil {
+			t.Fatal(e)
+		}
+		slot, _ := LegacySlot(name, 4)
+		if s.Replica.Writer != d.Bootstrap[1].Slots[slot] {
+			t.Fatal("bootstrap moved ownership")
+		}
+	}
+}
 
-	for _, tc := range []struct {
-		label, diagnostic string
-		change            func(*authorityFile)
-	}{
-		{"wrong namespace", "scope differs", func(f *authorityFile) { f.Group = "different/tenant" }},
-		{"future floor", "floor or claim", func(f *authorityFile) { f.ClosedEpoch = 3 }},
-		{"map advanced", "stale placement", func(f *authorityFile) { f.Document.Operation += "-advanced" }},
-		{"missing history", "start at revision one", func(f *authorityFile) { f.History = nil }},
-		{"damaged index", "differs from validated history", func(f *authorityFile) { f.Activations[0].Coverage.FenceDigest = "" }},
-		{"missing receipts", "requires fence and coverage", func(f *authorityFile) { f.History[0].Activations = nil }},
-		{"stale receipt", "stale placement", func(f *authorityFile) { f.History[0].Activations[0].Coverage.Epoch-- }},
-		{"coverage gap", "frontier has gaps", func(f *authorityFile) { f.History[0].Activations[0].Coverage.Frontier[0].Cursor-- }},
-		{"missing historical root", "historical coverage differs", func(f *authorityFile) { f.History[0].Activations[0].Coverage.Required = nil }},
-		{"corrupt root", "invalid coverage root", func(f *authorityFile) { f.History[0].Activations[0].Coverage.Roots.Parts = "damaged" }},
-		{"undrained lane", "undrained producer lane", func(f *authorityFile) { f.History[0].Activations[0].Fence.Ends[0].Durable-- }},
-		{"lost local fence", "local fence differs", func(f *authorityFile) { f.Fence = nil }},
-	} {
-		t.Run(tc.label, func(t *testing.T) {
-			var other authorityFile
-			if err := json.Unmarshal(marshal(t, f), &other); err != nil {
-				t.Fatal(err)
-			}
-			tc.change(&other)
-			_, err := InspectAuthority(bytes.NewReader(marshal(t, other)), selected, f.Store)
-			if err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
-				t.Fatalf("err = %v, want %q", err, tc.diagnostic)
-			}
-			if tc.diagnostic == "stale placement" && !errors.Is(err, ErrStaleEpoch) {
-				t.Fatalf("err = %v, want stale error", err)
-			}
-		})
+func TestAuthorityOwnFenceAndDetachedState(t *testing.T) {
+	d := fixture(t)
+	next, activation := certificate(t, d)
+	f := activation.Fence
+	a, e := OpenAuthority(t.TempDir(), d, f.Group, f.Replica, f.Store)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = a.Adopt(next, []Activation{activation}); e == nil {
+		t.Fatal("old writer adopted an external fence without local durable fence")
+	}
+	stamp := Stamp{Group: f.Group, Replica: f.Replica, MapDigest: d.Digest(), Epoch: 1, Lane: f.Ends[0].Lane}
+	// Mutating caller-owned map data after opening must not alter admissions.
+	d.Groups[0].Replicas[0].Producers[0].Producer = "mutated"
+	release, e := a.Register().Begin(stamp)
+	if e != nil {
+		t.Fatal("caller mutated authority", e)
+	}
+	release()
+	got, e := a.Fence(context.Background(), next.Operation, f.Ends, func() (Frontier, Roots, error) { return f.Frontier, f.Roots, nil })
+	if e != nil {
+		t.Fatal(e)
+	}
+	got.Ends[0].Durable = 999
+	got.Frontier[0].Cursor = 999
+	again, e := a.Fence(context.Background(), next.Operation, f.Ends, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if again.Ends[0].Durable != 5 || again.Frontier[0].Cursor != 7 {
+		t.Fatal("caller mutated persisted fence")
+	}
+}
+func TestCoverageRequirementsAndFrozenInventory(t *testing.T) {
+	d := fixture(t)
+	q := Requirement{Source: d.Groups[0].Replicas[0].Writer, Root: digest("historical gap window")}
+	d.Groups[0].Replicas[0].Required = []Requirement{q}
+	next, a := certificate(t, d)
+	a.Coverage.Required = nil
+	if d.ValidateTransition(next, []Activation{a}) == nil {
+		t.Fatal("missing historical source coverage accepted")
+	}
+	next = cloneDocument(d)
+	next.Revision++
+	next.Predecessor = d.Digest()
+	next.Operation = "inventory-edit"
+	next.Groups[0].Replicas[0].Producers = next.Groups[0].Replicas[0].Producers[:1]
+	if d.ValidateSuccessor(next) == nil {
+		t.Fatal("old producer silently removed")
+	}
+}
+
+func TestHistoricalReplayIsPersistedAndNeverAuthorizesLiveIntake(t *testing.T) {
+	d := fixture(t)
+	next, act := certificate(t, d)
+	group, replica, store := act.Fence.Group, act.Fence.Replica, act.Fence.Store
+	root := t.TempDir()
+	a, e := OpenAuthority(root, d, group, replica, store)
+	if e != nil {
+		t.Fatal(e)
+	}
+	before, _ := d.Lookup(group, replica)
+	stamp := Stamp{Group: group, Replica: replica, MapDigest: d.Digest(), Epoch: before.Epoch, Lane: before.Producers[0]}
+	// A no-owner-change revision is enough to change every map stamp. Its exact
+	// predecessor must remain readable from retained journals after restart.
+	metadata := cloneDocument(d)
+	metadata.Revision++
+	metadata.Predecessor = d.Digest()
+	metadata.Operation = "metadata"
+	if e = a.Adopt(metadata, nil); e != nil {
+		t.Fatal(e)
+	}
+	a, e = OpenAuthority(root, metadata, group, replica, store)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = a.Replay(stamp); e != nil {
+		t.Fatal("lost historical replay authority", e)
+	}
+	if _, e = a.Register().Begin(stamp); !errors.Is(e, ErrStaleEpoch) {
+		t.Fatal("historical map reopened intake", e)
+	}
+	other := stamp
+	other.MapDigest = digest("other-map")
+	if e = a.Replay(other); !errors.Is(e, ErrStaleEpoch) {
+		t.Fatal("arbitrary old map accepted", e)
+	}
+	// The separately validated move certificate still belongs to d -> next;
+	// it cannot be inserted as a successor of metadata with a different digest.
+	if e = a.Adopt(next, []Activation{act}); e == nil {
+		t.Fatal("unrelated history appended")
+	}
+	stateBytes, e := os.ReadFile(filepath.Join(root, "placement.json"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	var state durableState
+	if e = json.Unmarshal(stateBytes, &state); e != nil {
+		t.Fatal(e)
+	}
+	state.History[0].Document.Operation = "tampered"
+	stateBytes, _ = json.Marshal(state)
+	if e = os.WriteFile(filepath.Join(root, "placement.json"), stateBytes, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = OpenAuthority(root, metadata, group, replica, store); e == nil {
+		t.Fatal("corrupt replay history accepted")
 	}
 }

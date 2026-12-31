@@ -21,8 +21,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/go-graphite/go-carbon/internal/prommetrics"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -331,7 +331,8 @@ func (p *S3BlockPublisher) putObject(ctx context.Context, key string, body io.Re
 				out.SSECustomerAlgorithm != nil || out.SSEKMSKeyId != nil)
 		}
 		putSum := aws.ToString(out.ChecksumSHA256)
-		if archive {
+		switch {
+		case archive:
 			if putSum != "" && putSum != checksum && (out.ChecksumType == "" || out.ChecksumType == types.ChecksumTypeFullObject) {
 				return fmt.Errorf("%w: PUT checksum differs for %q", ErrS3Corrupt, key)
 			}
@@ -343,9 +344,9 @@ func (p *S3BlockPublisher) putObject(ctx context.Context, key string, body io.Re
 			if confirmed {
 				return nil
 			}
-		} else if !p.writerChecksums || putSum == checksum {
+		case !p.writerChecksums || putSum == checksum:
 			return nil
-		} else if putSum != "" {
+		case putSum != "":
 			return fmt.Errorf("%w: PUT checksum differs for %q", ErrS3Corrupt, key)
 		}
 	} else if !uploadConflict(err) {

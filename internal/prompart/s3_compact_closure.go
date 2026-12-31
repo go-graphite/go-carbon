@@ -22,7 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 // A compact closure receipt records the results of parsing immutable archive

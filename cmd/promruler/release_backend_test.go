@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/carbonserver"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
 	"github.com/go-graphite/go-carbon/internal/promruler/rulesapi"
-	"github.com/go-graphite/go-carbon/internal/v2daemon"
 	"github.com/go-graphite/go-carbon/prom"
 	promreceiver "github.com/go-graphite/go-carbon/receiver/prometheus"
 	"github.com/prometheus/prometheus/model/labels"

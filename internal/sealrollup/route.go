@@ -1,54 +1,104 @@
 package sealrollup
 
 import (
+	"cmp"
 	"fmt"
 	"math"
+	"slices"
 )
 
-type Method uint32
-
-const (
-	Average Method = iota + 1
-	Sum
-	Last
-	Max
-	Min
-	First
-)
-
-type Archive struct{ Step, Count int64 }
-
-type Config struct {
-	Archives     []Archive
-	Method       Method
-	XFilesFactor float32
-}
-
-func (c Config) Validate() error {
-	if len(c.Archives) == 0 {
-		return fmt.Errorf("no archives")
+// RouteInto retains the admission-routed raw versions of each original batch.
+// It reads no history and computes no windows; merges own write-down.
+// Records uses caller storage and is valid until that storage is reused.
+func (p *Prepared) RouteInto(records []Record, prior Frontier, batches []Batch, w *Workspace) (SealPlan, error) {
+	if prior.Policy != ([32]byte{}) && prior.Policy != p.policy || prior.Order != 0 && prior.Policy == ([32]byte{}) {
+		return SealPlan{}, fmt.Errorf("stored rollup policy changed")
 	}
-	if c.Method < Average || c.Method > First {
-		return fmt.Errorf("unsupported aggregation method %d", c.Method)
+	next := prior
+	next.Policy = p.policy
+	count := 0
+	for _, b := range batches {
+		count += len(b.Points)
 	}
-	if math.IsNaN(float64(c.XFilesFactor)) || c.XFilesFactor < 0 || c.XFilesFactor > 1 {
-		return fmt.Errorf("invalid xFilesFactor")
-	}
-	for i, a := range c.Archives {
-		if a.Step <= 0 || a.Count <= 0 || a.Step > math.MaxInt32/a.Count {
-			return fmt.Errorf("invalid retention for archive %d", i)
+	// With at most one point there can be no competing slot versions.
+	single := count <= 1
+	if !single {
+		if w == nil {
+			w = &Workspace{sparseOnly: true}
 		}
-		if i > 0 {
-			fine := c.Archives[i-1]
-			if a.Step <= fine.Step || a.Step%fine.Step != 0 ||
-				a.Step*a.Count <= fine.Step*fine.Count || a.Step/fine.Step > fine.Count {
-				return fmt.Errorf("invalid retention ladder at archive %d", i)
+		w.keep, w.updates, w.versions = true, w.updates[:0], w.versions[:0]
+		w.preparePositions(p.config, count)
+	}
+	plan := SealPlan{Records: records[:0]}
+	for _, b := range batches {
+		if b.Order <= next.Order {
+			return SealPlan{}, fmt.Errorf("rollup batch is not after frontier")
+		}
+		if b.Now <= 0 || b.Now > math.MaxUint32 {
+			return SealPlan{}, fmt.Errorf("invalid batch clock")
+		}
+		next.Order = b.Order
+		points := b.Points
+		if len(points) > 1 {
+			// Only batches that need sorting need a writable copy.
+			w.points = append(w.points[:0], points...)
+			slices.SortStableFunc(w.points, func(a, b Sample) int {
+				if c := cmp.Compare(a.Time, b.Time); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.Sequence, b.Sequence)
+			})
+			points = w.points
+		}
+		for _, point := range points {
+			if point.Time <= 0 || point.Time > math.MaxUint32 {
+				return SealPlan{}, fmt.Errorf("timestamp outside storage range")
+			}
+			next.MaxTime = max(next.MaxTime, point.Time)
+			for archive, a := range p.config.Archives {
+				if point.Time < b.Now-a.Step*a.Count {
+					continue
+				}
+				stamp := align(point.Time, a.Step)
+				k := key{archive, slot(stamp, a)}
+				rec := Record{Delta: Delta{archive, k.slot, b.Order, Sample{stamp, point.Bits, b.Order}}, Kind: KindRaw}
+				if single {
+					rec.Correction = stamp <= prior.MaxTime
+					plan.Records = append(plan.Records, rec)
+				} else {
+					w.replace(k, rec)
+				}
+				break
 			}
 		}
 	}
-	return nil
+	plan.Next = next
+	if single {
+		return plan, nil
+	}
+	bySlot := func(a, b Record) int {
+		if c := cmp.Compare(a.Archive, b.Archive); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Slot, b.Slot)
+	}
+	slices.SortFunc(w.updates, bySlot)
+	slices.SortStableFunc(w.versions, bySlot)
+	plan.Versions = len(w.versions)
+	for _, list := range [][]Record{w.updates, w.versions} {
+		for _, r := range list {
+			r.Correction = r.Sample.Time <= prior.MaxTime
+			plan.Records = append(plan.Records, r)
+		}
+	}
+	return plan, nil
 }
 
-func align(t, step int64) int64 { return t - t%step }
-
-func (a Archive) slot(t int64) int64 { return t / a.Step % a.Count }
+// AggregateWindow consumes exact, time-ordered source winners. Failed XFF is
+// absence of a replacement, so callers retain any older coarse physical slot.
+func AggregateWindow(c Config, archive int, start int64, samples []Sample) (Sample, bool) {
+	if len(samples) == 0 || float32(len(samples))/float32(c.Archives[archive].Step/c.Archives[archive-1].Step) < c.XFilesFactor {
+		return Sample{}, false
+	}
+	return Sample{Time: start, Bits: math.Float64bits(aggregateSamples(c.Method, samples))}, true
+}

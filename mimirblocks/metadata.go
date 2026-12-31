@@ -129,7 +129,7 @@ func openFileBlocks(ctx context.Context, bucket *FileBucket, files []blockFiles,
 	for _, meta := range files {
 		block, err := openBlock(ctx, bucket, meta)
 		if err != nil {
-			if _, missing := err.(*missingBlockObject); missing && discovery.skip(meta.id, err) {
+			if _, missing := errors.AsType[*missingBlockObject](err); missing && discovery.skip(meta.id, err) {
 				blocks = append(blocks, nil)
 				continue
 			}

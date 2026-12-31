@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/labels"

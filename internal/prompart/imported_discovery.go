@@ -16,7 +16,7 @@ import (
 	"strings"
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"

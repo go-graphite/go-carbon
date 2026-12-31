@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/sealrollup"
-	"github.com/go-graphite/go-carbon/internal/v2daemon"
-	"github.com/go-graphite/go-carbon/internal/v2read"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/sealrollup"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2read"
 	"github.com/go-graphite/go-carbon/tags"
 	"github.com/go-graphite/go-whisper"
 )

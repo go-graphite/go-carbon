@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 // A process restart invalidates all results, even if it reopens the same files.

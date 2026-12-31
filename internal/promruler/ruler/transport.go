@@ -58,12 +58,13 @@ func queryThrough(ctx context.Context, endpoint string, opts Options) (rules.Que
 		if err == nil {
 			err = checkQueryProbe(res)
 		}
-		if err == nil {
+		switch {
+		case err == nil:
 			accept = queryProtobufMediaType
 			opts.Logger.Info("rule query protobuf capability probe passed")
-		} else if ctx.Err() != nil {
+		case ctx.Err() != nil:
 			return nil, ctx.Err()
-		} else {
+		default:
 			opts.Logger.Warn("rule query protobuf capability probe failed, falling back to JSON", "err", err)
 		}
 	default:

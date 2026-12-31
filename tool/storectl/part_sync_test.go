@@ -3,287 +3,352 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
-	"errors"
-	"maps"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
-	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/v2placement"
-	"golang.org/x/time/rate"
+	"github.com/go-graphite/go-carbon/internal/sealrollup"
+	"github.com/go-graphite/go-carbon/internal/v2part"
+
+	"github.com/go-graphite/go-carbon/internal/v2core"
 )
 
-const partTestSpec = `{
-	"domain":"fixture", "operation":"bootstrap", "span":1024,
-	"namespaces":[{"id":"graphite","prefix":""},{"id":"prom","prefix":"example/"}],
-	"replicas":[{"id":"site","slots":["source","target"],"producers":[{"producer":"relay","stream":"lane"}]}],
-	"stores":[
-		{"id":"source","write":"source:2003","read":"source:8080","copy":"source:8081"},
-		{"id":"target","write":"target:2003","read":"target:8080","copy":"target:8081"}
-	]
-}`
-
-func partTestPlacement(s partSnapshot) (partPlacement, error) {
-	doc, err := v2placement.Derive(strings.NewReader(partTestSpec))
-	if err != nil {
-		return partPlacement{}, err
-	}
-	return mapPartKeys(doc, "site", "graphite", "target", s)
-}
-
-func partTestSource(t *testing.T, data map[string][]byte) *partSource {
+func partFixture(t *testing.T, count int) (string, v2core.PartSnapshot) {
 	t.Helper()
-	dir := t.TempDir()
-	root, err := os.OpenRoot(dir)
-	requirePlacement(t, err)
-	t.Cleanup(func() { _ = root.Close() })
-	st, err := os.Stat(dir)
-	requirePlacement(t, err)
-	source := &partSource{root: root, rootInfo: st, manifest: partSnapshot{
-		Version: 1, Format: inventoryGCP3, Names: []string{"metric.example"}, Parts: len(data),
-	}}
-	files := make(map[string]partFile, len(data))
-	for name, b := range data {
-		path := filepath.Join(dir, name)
-		requirePlacement(t, os.MkdirAll(filepath.Dir(path), 0700))
-		requirePlacement(t, os.WriteFile(path, b, 0600))
-		files[name] = partFile{name, int64(len(b)), partDigest(b)}
-	}
-	requirePlacement(t, source.pinFiles(t.Context(), files))
-	requirePlacement(t, source.manifest.validate())
-	source.encoded, err = json.Marshal(source.manifest)
-	requirePlacement(t, err)
-	source.digest = partDigest(source.encoded)
-	return source
-}
-
-func partTestCopy(t *testing.T, server *httptest.Server, dest string, streams int) (partCopyResult, error) {
-	t.Helper()
-	return receivePartSnapshot(t.Context(), server.Client(), server.URL, "", dest, streams, partDefaultRate, partTestPlacement)
-}
-
-func TestPartCopyResumeAfterKill(t *testing.T) {
-	source := partTestSource(t, map[string][]byte{"parts/first": []byte{1, 2, 3}, "parts/second": []byte{4, 5, 6, 7}})
-	handler := source.handler("")
-	hit := make(chan struct{})
-	var firstGets, secondGets atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/files/0":
-			firstGets.Add(1)
-		case "/files/1":
-			if secondGets.Add(1) == 1 {
-				close(hit)
-				<-r.Context().Done()
-				return
-			}
+	root := t.TempDir()
+	var files []v2core.SnapshotPart
+	for i := range count {
+		path := filepath.Join(root, string(rune('a'+i)))
+		if e := os.WriteFile(path, bytes.Repeat([]byte{byte(i + 1)}, 1<<20), 0600); e != nil {
+			t.Fatal(e)
 		}
-		handler(w, r)
+		files = append(files, v2core.SnapshotPart{Path: path})
+	}
+	dir := filepath.Join(root, "snap")
+	s, e := v2core.LinkPartSnapshot(context.Background(), dir, partManifestReader{files})
+	if e != nil {
+		t.Fatal(e)
+	}
+	return dir, s
+}
+
+func TestPartSyncIncrementalSnapshot(t *testing.T) {
+	dir, s := partFixture(t, 3)
+	var mu sync.Mutex
+	requests := map[string]int{}
+	h := partSnapshotHandler(dir, s, "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests[r.URL.Path]++
+		mu.Unlock()
+		h.ServeHTTP(w, r)
 	}))
 	defer server.Close()
-	dest := filepath.Join(t.TempDir(), "target")
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPartCopyProcess$")
-	cmd.Env = append(os.Environ(), "STORECTL_TEST_PART_SOURCE="+server.URL, "STORECTL_TEST_PART_TARGET="+dest)
-	var diagnostics bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &diagnostics, &diagnostics
-	requirePlacement(t, cmd.Start())
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case <-hit:
-	case err := <-done:
-		t.Fatalf("child exited before interruption: %v: %s", err, &diagnostics)
-	case <-ctx.Done():
-		<-done
-		t.Fatalf("child failed to request second part: %s", &diagnostics)
+	target := t.TempDir()
+	first := s
+	first.Parts = s.Parts[:2]
+	seed := httptest.NewServer(partSnapshotHandler(dir, first, ""))
+	defer seed.Close()
+	r, e := receiveCanonicalSnapshot(context.Background(), seed.Client(), seed.URL, "", target, 2)
+	if e != nil || r.Parts != 2 {
+		t.Fatalf("%+v %v", r, e)
 	}
-	err := cmd.Process.Kill()
-	waitErr := <-done
-	requirePlacement(t, err)
-	if waitErr == nil {
-		t.Fatal("aborted child returned success")
+	r, e = receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "", target, 2)
+	if e != nil || r.Parts != 1 || r.Skipped != 2 || r.Bytes != 1<<20 {
+		t.Fatalf("%+v %v", r, e)
 	}
-	if _, err := os.Stat(filepath.Join(dest, "complete")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("published before completion: %v", err)
+	for _, p := range s.Parts[:2] {
+		if requests["/parts/"+p.ID] != 0 {
+			t.Fatal("verified part resent")
+		}
 	}
-	if _, err := os.Stat(filepath.Join(dest, "pending", "store", "parts", "first")); err != nil {
-		t.Fatalf("first file not committed to staging: %v", err)
+	r, e = receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "", target, 8)
+	if e != nil || r.Bytes != 0 || r.Skipped != 3 {
+		t.Fatalf("%+v %v", r, e)
 	}
-	// A restarted source with different bytes cannot be substituted even if
-	// it serves the same filenames and scopes.
-	changed := partTestSource(t, map[string][]byte{"parts/first": []byte{1, 2, 3}, "parts/second": []byte{4, 5, 6, 8}})
-	other := httptest.NewServer(changed.handler(""))
-	defer other.Close()
-	if _, err := partTestCopy(t, other, dest, 1); err == nil || !strings.Contains(err.Error(), "source snapshot differs") {
-		t.Fatalf("resume with another snapshot: %v", err)
+	// Completed objects are locally reconciled, including the crash edge before
+	// manifest publication. Corrupt finals fail loudly, never count as skipped.
+	if e = os.WriteFile(filepath.Join(target, s.Parts[0].ID+".part"), []byte("corrupt"), 0600); e != nil {
+		t.Fatal(e)
 	}
-	got, err := partTestCopy(t, server, dest, 2)
-	requirePlacement(t, err)
-	if got.CopiedFiles != 1 || got.CopiedBytes != 4 || got.SkippedFiles != 1 || got.SkippedBytes != 3 ||
-		firstGets.Load() != 1 || secondGets.Load() != 2 {
-		t.Fatalf("resume=%+v requests=%d/%d", got, firstGets.Load(), secondGets.Load())
-	}
-	again, err := partTestCopy(t, server, dest, 2)
-	requirePlacement(t, err)
-	if again.CopiedFiles != 0 || again.SkippedFiles != 2 || firstGets.Load() != 1 || secondGets.Load() != 2 {
-		t.Fatalf("completed retry=%+v requests=%d/%d", again, firstGets.Load(), secondGets.Load())
+	if _, e = receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "", target, 1); e == nil {
+		t.Fatal("corruption accepted")
 	}
 }
 
-func TestPartCopyProcess(t *testing.T) {
-	base := os.Getenv("STORECTL_TEST_PART_SOURCE")
-	if base == "" {
+func TestPartSyncRejectsCorruptionAndAuth(t *testing.T) {
+	dir, s := partFixture(t, 1)
+	server := httptest.NewServer(partSnapshotHandler(dir, s, "secret"))
+	defer server.Close()
+	if _, e := receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "wrong", t.TempDir(), 1); e == nil {
+		t.Fatal("unauthorized accepted")
+	}
+	if e := os.WriteFile(filepath.Join(dir, s.Parts[0].ID+".part"), bytes.Repeat([]byte{99}, 1<<20), 0600); e != nil {
+		t.Fatal(e)
+	}
+	target := t.TempDir()
+	if _, e := receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "secret", target, 1); e == nil {
+		t.Fatal("bad transfer accepted")
+	}
+	if _, e := os.Stat(filepath.Join(target, "snapshot.json")); !os.IsNotExist(e) {
+		t.Fatal("bad snapshot published")
+	}
+}
+
+// Run the real receiver in a separate process so SIGKILL bypasses deferred
+// cleanup and releases the OS target lock without an orderly Close.
+func TestPartReceiverProcess(_ *testing.T) {
+	if os.Getenv("PART_COPY_CHILD") != "1" {
 		return
 	}
-	_, err := receivePartSnapshot(t.Context(), http.DefaultClient, base, "", os.Getenv("STORECTL_TEST_PART_TARGET"), 1, partDefaultRate, partTestPlacement)
-	requirePlacement(t, err)
-}
-
-func TestPartCopyRejectsDamagedOrChangedSource(t *testing.T) {
-	for _, tc := range []struct {
-		name, diagnostic string
-		intercept        func(*testing.T, *partSource, http.ResponseWriter, *http.Request)
-	}{
-		{"digest", "checksum", func(_ *testing.T, _ *partSource, w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte("def"))
-		}},
-		{"truncated", "unexpected EOF", func(_ *testing.T, _ *partSource, w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Length", "3")
-			_, _ = w.Write([]byte("ab"))
-		}},
-		{"changed after streaming", "changed", func(t *testing.T, s *partSource, w http.ResponseWriter, r *http.Request) {
-			s.handler("").ServeHTTP(w, r)
-			if err := s.root.WriteFile("part", []byte("defg"), 0600); err != nil {
-				t.Error(err)
-			}
-		}},
-		{"same size and mtime", "checksum", func(t *testing.T, s *partSource, w http.ResponseWriter, r *http.Request) {
-			s.handler("").ServeHTTP(w, r)
-			if err := s.root.WriteFile("part", []byte("def"), 0600); err != nil {
-				t.Error(err)
-			}
-			ts := s.files[0].ModTime()
-			if err := os.Chtimes(filepath.Join(s.root.Name(), "part"), ts, ts); err != nil {
-				t.Error(err)
-			}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := partTestSource(t, map[string][]byte{"part": []byte("abc")})
-			h := s.handler("")
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/files/0" {
-					tc.intercept(t, s, w, r)
-					return
-				}
-				h(w, r)
-			}))
-			defer server.Close()
-			dest := filepath.Join(t.TempDir(), "dst")
-			if _, err := partTestCopy(t, server, dest, 1); err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
-				t.Fatalf("copy error = %v, want %q", err, tc.diagnostic)
-			}
-			if _, err := os.Stat(filepath.Join(dest, "complete")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("invalid source published: %v", err)
-			}
-			if tc.name == "digest" || tc.name == "truncated" {
-				if _, err := os.Stat(filepath.Join(dest, "pending", "store", "part")); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("invalid file visible in stage: %v", err)
-				}
-			}
-		})
+	_, e := receiveCanonicalSnapshot(context.Background(), http.DefaultClient, os.Getenv("PART_COPY_URL"), "", os.Getenv("PART_COPY_DIR"), 1)
+	if e != nil {
+		os.Exit(2)
 	}
+	os.Exit(0)
 }
 
-func TestPartCopyGraphiteAndPlacement(t *testing.T) {
-	base := t.TempDir()
-	names := []string{"metric.alpha", "metric.beta"}
-	source := placementOwner(t, base, names)
-	lockPlacementFixture(t, source)
-	before := placementFixtureState(t, source)
-	s, err := openPartSource(t.Context(), source, "")
-	requirePlacement(t, err)
-	defer s.root.Close()
-	server := httptest.NewServer(s.handler(""))
+func TestPartSyncSIGKILLResume(t *testing.T) {
+	dir, s := partFixture(t, 3)
+	target := t.TempDir()
+	blocked := make(chan struct{}, 1)
+	release := make(chan struct{})
+	defer close(release)
+	var mu sync.Mutex
+	counts := map[string]int{}
+	block := true
+	h := partSnapshotHandler(dir, s, "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		counts[r.URL.Path]++
+		wait := block && r.URL.Path == "/parts/"+s.Parts[1].ID
+		mu.Unlock()
+		if wait {
+			w.Header().Set("Content-Length", "1048576")
+			_, _ = w.Write([]byte{2})
+			w.(http.Flusher).Flush()
+			select {
+			case blocked <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
 	defer server.Close()
-	dest := filepath.Join(base, "dst")
-	got, err := partTestCopy(t, server, dest, 4)
-	requirePlacement(t, err)
-	if got.Parts == 0 || got.CopiedFiles != len(s.manifest.Files) {
-		t.Fatalf("copy=%+v", got)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPartReceiverProcess$")
+	cmd.Env = append(os.Environ(), "PART_COPY_CHILD=1", "PART_COPY_URL="+server.URL, "PART_COPY_DIR="+target)
+	if e := cmd.Start(); e != nil {
+		t.Fatal(e)
 	}
-	copiedRoot := filepath.Join(dest, "complete", "store")
-	gotNames, err := packedPlacementNames(t.Context(), copiedRoot)
-	requirePlacement(t, err)
-	slices.Sort(gotNames)
-	if !slices.Equal(names, gotNames) {
-		t.Fatalf("compatible copied catalog names=%v, want %v", gotNames, names)
+	defer func() { _ = cmd.Process.Kill() }()
+	select {
+	case <-blocked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("receiver did not reach interrupted part")
 	}
-	raw, err := os.ReadFile(filepath.Join(dest, "complete", "placement.json"))
-	requirePlacement(t, err)
-	var keys partPlacement
-	requirePlacement(t, json.Unmarshal(raw, &keys))
-	doc, err := v2placement.Derive(strings.NewReader(partTestSpec))
-	requirePlacement(t, err)
-	if keys.Destination != "target" || keys.MapDigest != doc.Digest() || len(keys.Keys) != len(names) {
-		t.Fatalf("placement=%+v", keys)
+	if _, e := os.Stat(filepath.Join(target, s.Parts[0].ID+".part")); e != nil {
+		t.Fatal("first part was not durable", e)
 	}
-	for i, k := range keys.Keys {
-		sel, err := doc.Select(names[i], "site")
-		requirePlacement(t, err)
-		want := placedPartKey{names[i], sel.Group, sel.VShard, sel.Replica.Epoch}
-		if k != want {
-			t.Fatalf("remapped %+v, want %+v", k, want)
-		}
+	if e := cmd.Process.Kill(); e != nil {
+		t.Fatal(e)
 	}
-	alternate, err := v2placement.Derive(strings.NewReader(strings.Replace(partTestSpec, "1024", "4096", 1)))
-	requirePlacement(t, err)
-	alternateKeys, err := mapPartKeys(alternate, "site", "graphite", "target", s.manifest)
-	requirePlacement(t, err)
-	if keys.Keys[0].Group == alternateKeys.Keys[0].Group {
-		t.Fatal("routing change did not change the destination key")
+	_ = cmd.Wait()
+	mu.Lock()
+	block = false
+	mu.Unlock()
+	r, e := receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "", target, 1)
+	if e != nil || r.Parts != 2 || r.Skipped != 1 {
+		t.Fatalf("%+v %v", r, e)
 	}
-	if !maps.Equal(before, placementFixtureState(t, source)) {
-		t.Fatal("source files changed during the copy")
+	mu.Lock()
+	defer mu.Unlock()
+	if counts["/parts/"+s.Parts[0].ID] != 1 || counts["/parts/"+s.Parts[1].ID] != 2 {
+		t.Fatalf("request audit %+v", counts)
+	}
+	b, e := os.ReadFile(filepath.Join(target, "snapshot.json"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	var got v2core.PartSnapshot
+	if e = json.Unmarshal(b, &got); e != nil || len(got.Parts) != 3 {
+		t.Fatal("final inventory", e)
 	}
 }
 
-func TestPartCopyAggregateRate(t *testing.T) {
-	limiter := rate.NewLimiter(0.001, 5)
-	for _, received := range []int{2, 3} {
-		r := partRateReader{t.Context(), bytes.NewReader(make([]byte, received)), limiter}
-		n, err := r.Read(make([]byte, 12))
-		if err != nil || n != received {
-			t.Fatalf("read %d, %v", n, err)
+func TestPartSyncPortableDenseFormat(t *testing.T) {
+	ctx := context.Background()
+	source := t.TempDir()
+	path := filepath.Join(source, "building.sst")
+	definition := []byte(`{"step":86400,"count":3650}`)
+	sourceID := v2part.PartID{9}
+	spec := v2part.Spec{Scope: v2part.Scope{Group: "fixture", VShard: v2part.GroupVShard, Part: v2part.PartID{1}}, Source: v2part.Provenance{Incarnation: sourceID, Stream: "fixture", MinOrder: 1, MaxOrder: 1}, MinTime: 1700000000, MaxTime: 1700000000 + 255*86400, Policies: []v2part.ArchivePolicy{{Archive: 0, Definition: definition, Digest: sha256.Sum256(definition)}}}
+	w, e := v2part.NewDenseWriter(path, spec)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer w.Abort()
+	bits := []uint64{0, 1 << 63, 1, 0x7ff8000000000042, 0xfff8000000000017, 0x7ff0000000000000, 0xfff0000000000000, 0x3ff4000000000000}
+	for i := int64(0); i < 256; i++ {
+		k := v2part.Key{Group: "fixture", VShard: v2part.Route("fixture.metric"), Part: spec.Scope.Part, Metric: "fixture.metric", BlockStart: i}
+		key, _ := v2part.Encode(k)
+		r := sealrollup.Record{Delta: sealrollup.Delta{Archive: 0, Slot: i, Order: 1, Sample: sealrollup.Sample{Time: 1700000000 + i*86400, Bits: bits[int(i)%len(bits)]}}, Correction: i%3 == 0}
+		if e = w.SetEncoded(key, sealrollup.EncodeRecord(r)); e != nil {
+			t.Fatal(e)
 		}
 	}
-	// The second stream has consumed the same limiter's burst. A deadline
-	// shorter than the per-byte refill proves throttling without sleeping.
-	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-	defer cancel()
-	r := partRateReader{ctx, bytes.NewReader([]byte{1}), limiter}
-	if n, err := r.Read(make([]byte, 12)); n != 0 || err == nil || !strings.Contains(err.Error(), "deadline") {
-		t.Fatalf("shared rate limiter read = %d, %v", n, err)
+	d, e := w.Close()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Rename(path, filepath.Join(source, fmt.Sprintf("%x.sst", d.SHA256))); e != nil {
+		t.Fatal(e)
+	}
+	root := sha256.Sum256([]byte("empty-fixture-authority"))
+	m := v2part.Manifest{Version: 1, Group: "fixture", Generation: 1, CatalogRoot: root, PolicyRoot: root, TombstoneRoot: root, Frontiers: []v2part.StreamFrontier{{Incarnation: sourceID, Stream: "fixture", Cursor: 1}}, Parts: []v2part.Descriptor{d}}
+	b, e := m.MarshalBinary()
+	if e != nil {
+		t.Fatal(e)
+	}
+	manifest := filepath.Join(source, "manifest.json")
+	if e = os.WriteFile(manifest, b, 0600); e != nil {
+		t.Fatal(e)
+	}
+	snapDir := filepath.Join(t.TempDir(), "snapshot")
+	if e = partSyncMain([]string{"--parts", "--portable-manifest", manifest, "--snapshot-dir", snapDir}); e != nil {
+		t.Fatal(e)
+	}
+	snapshot, e := readPartSnapshot(filepath.Join(snapDir, "snapshot.json"))
+	if e != nil || len(snapshot.Parts) != 2 {
+		t.Fatalf("snapshot: %+v %v", snapshot, e)
+	}
+	server := httptest.NewServer(partSnapshotHandler(snapDir, snapshot, ""))
+	defer server.Close()
+	target := t.TempDir()
+	result, e := receiveCanonicalSnapshot(ctx, server.Client(), server.URL, "", target, 2)
+	if e != nil || result.Parts != 2 {
+		t.Fatalf("copy %+v %v", result, e)
+	}
+	result, e = receiveCanonicalSnapshot(ctx, server.Client(), server.URL, "", target, 2)
+	if e != nil || result.Bytes != 0 || result.Skipped != 2 {
+		t.Fatalf("resume %+v %v", result, e)
+	}
+	// Both the SST and its retained descriptor-bearing manifest must transfer
+	// byte-for-byte; a successful decoded read alone could conceal a repack.
+	for _, part := range snapshot.Parts {
+		original, err := os.ReadFile(filepath.Join(snapDir, part.ID+".part"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		copied, err := os.ReadFile(filepath.Join(target, part.ID+".part"))
+		if err != nil || !bytes.Equal(original, copied) {
+			t.Fatalf("part %s changed bytes: %v", part.ID, err)
+		}
+	}
+	copied := filepath.Join(target, fmt.Sprintf("%x.part", d.SHA256))
+	n := 0
+	e = v2part.ReadExpanded(ctx, copied, &d, func(k v2part.Key, b []byte) error {
+		r, e := sealrollup.DecodeRecord(0, k.BlockStart, b)
+		if e != nil {
+			return e
+		}
+		if r.Sample.Bits != bits[n%len(bits)] || r.Sample.Time != 1700000000+int64(n)*86400 || r.Order != 1 || r.Correction != (n%3 == 0) || k.BlockStart != int64(n) {
+			t.Fatal("record bits, time, order or correction changed in transfer")
+		}
+		n++
+		return nil
+	})
+	if e != nil || n != 256 {
+		t.Fatalf("readback %d: %v", n, e)
+	}
+	// The physical checksum binds the descriptor supplied by the format reader.
+	f, e := os.OpenFile(filepath.Join(source, fmt.Sprintf("%x.sst", d.SHA256)), os.O_WRONLY, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = f.WriteAt([]byte("corrupt"), 0)
+	f.Close()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = v2core.LinkPartSnapshot(ctx, filepath.Join(t.TempDir(), "bad"), v2core.PortableSnapshotReader{ManifestPath: manifest, Directory: source}); e == nil {
+		t.Fatal("descriptor checksum mismatch accepted")
 	}
 }
 
-func TestPartManifestRejectsPathConflicts(t *testing.T) {
-	s := partSnapshot{Version: 1, Format: inventoryGCP3, Parts: 1, Names: []string{"a"},
-		Files: []partFile{{"a", 0, partDigest(nil)}, {"a/b", 0, partDigest(nil)}}}
-	for _, name := range []string{"a/b", "../escape", "/absolute", "a\\escape"} {
-		s.Files[1].Name = name
-		if err := s.validate(); err == nil {
-			t.Fatalf("accepted conflicting name %q", name)
+// A re-snapshot must retain its own inodes after the producer retires the
+// original files. Copy only newly introduced IDs and keep unrelated target data.
+func TestPartSyncResnapshotAfterSourceRetirement(t *testing.T) {
+	original, inventory := partFixture(t, 3)
+	makeSnapshot := func(count int) (string, v2core.PartSnapshot) {
+		t.Helper()
+		var files []v2core.SnapshotPart
+		for _, p := range inventory.Parts[:count] {
+			p.Path = filepath.Join(original, p.ID+".part")
+			files = append(files, p)
 		}
+		dir := filepath.Join(t.TempDir(), "snapshot")
+		snapshot, err := v2core.LinkPartSnapshot(context.Background(), dir, partManifestReader{files})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dir, snapshot
+	}
+	firstDir, first := makeSnapshot(2)
+	nextDir, next := makeSnapshot(3)
+	if err := os.RemoveAll(filepath.Dir(original)); err != nil {
+		t.Fatal(err)
+	}
+	target := t.TempDir()
+	unrelated := []byte("another snapshot owns this part")
+	id := fmt.Sprintf("%x", sha256.Sum256(unrelated))
+	retained := filepath.Join(target, id+".part")
+	if err := os.WriteFile(retained, unrelated, 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(partSnapshotHandler(firstDir, first, ""))
+	defer server.Close()
+	result, err := receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "", target, 2)
+	if err != nil || result.Parts != 2 {
+		t.Fatalf("first: %+v %v", result, err)
+	}
+	var mu sync.Mutex
+	requests := map[string]int{}
+	handler := partSnapshotHandler(nextDir, next, "")
+	nextServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests[r.URL.Path]++
+		mu.Unlock()
+		handler.ServeHTTP(w, r)
+	}))
+	defer nextServer.Close()
+	result, err = receiveCanonicalSnapshot(context.Background(), nextServer.Client(), nextServer.URL, "", target, 2)
+	if err != nil || result.Parts != 1 || result.Skipped != 2 || result.Bytes != 1<<20 {
+		t.Fatalf("resnapshot: %+v %v", result, err)
+	}
+	for _, p := range first.Parts {
+		if requests["/parts/"+p.ID] != 0 {
+			t.Fatal("retained part requested again")
+		}
+	}
+	data, err := os.ReadFile(retained)
+	if err != nil || !bytes.Equal(data, unrelated) {
+		t.Fatalf("target-only part changed: %v", err)
+	}
+	published, err := readPartSnapshot(filepath.Join(target, "snapshot.json"))
+	if err != nil || len(published.Parts) != 3 {
+		t.Fatalf("published: %+v %v", published, err)
 	}
 }

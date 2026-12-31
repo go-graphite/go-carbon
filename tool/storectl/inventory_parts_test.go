@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/go-graphite/go-carbon/internal/v2convert"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2convert"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 func copyPartFixture(t *testing.T, dir, file, source string) {

@@ -93,6 +93,9 @@ scanCatalog:
 		default:
 			return errors.New("restart catalog journal has no discovery boundary")
 		}
+		if row.Kind == "discovered" {
+			break
+		}
 	}
 	if !fixedInventory {
 		return errors.New("restart catalog lacks a complete explicit-name inventory")

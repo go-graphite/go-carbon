@@ -12,11 +12,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/s3store"
-	"github.com/go-graphite/go-carbon/internal/v2daemon"
 	promreceiver "github.com/go-graphite/go-carbon/receiver/prometheus"
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"

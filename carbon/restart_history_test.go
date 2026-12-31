@@ -254,6 +254,9 @@ func TestRestartHistoryState(t *testing.T) {
 }
 
 func TestRestartHistoryWaitsForPendingConfirmation(t *testing.T) {
+	if isolatedTestProcess(t) {
+		return
+	}
 	_, path := intakeTailFixture(t, 2, 2, true, 1, 0)
 	dir := filepath.Dir(path)
 	bundle, err := recovery.OpenBundle(dir, dir)

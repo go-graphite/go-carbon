@@ -13,8 +13,8 @@ import (
 	"strconv"
 	"syscall"
 
-	"github.com/go-graphite/go-carbon/internal/v2daemon"
-	"github.com/go-graphite/go-carbon/internal/v2recv"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2recv"
 	"github.com/go-graphite/go-carbon/points"
 )
 

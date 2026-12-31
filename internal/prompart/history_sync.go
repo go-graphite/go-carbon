@@ -142,11 +142,12 @@ func (h *historySync) refresh(ctx context.Context, now time.Time) {
 	h.closeRetired(retired)
 	h.source.Warm(next)
 	fields = append(fields, zap.Int("blocks", len(next.Blocks)))
-	if previous == nil {
+	switch {
+	case previous == nil:
 		h.logger.Info("Published first history generation", fields...)
-	} else if counts.MissingBlocks != before.MissingBlocks {
+	case counts.MissingBlocks != before.MissingBlocks:
 		h.logger.Info("Refreshed history bucket with missing blocks", fields...)
-	} else {
+	default:
 		h.logger.Debug("Refreshed history bucket", fields...)
 	}
 }

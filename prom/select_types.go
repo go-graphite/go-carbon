@@ -77,7 +77,7 @@ func (r SelectRequest) CompileMatchers() ([]*labels.Matcher, error) {
 	for _, m := range r.Matchers {
 		matcher, err := m.Compile()
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidSelect, err)
+			return nil, fmt.Errorf("%w: %s", ErrInvalidSelect, err.Error())
 		}
 		matchers = append(matchers, matcher)
 	}

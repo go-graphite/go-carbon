@@ -738,7 +738,7 @@ func testStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 				out, err := cmd.CombinedOutput()
 				var processExit *exec.ExitError
 				if !errors.As(err, &processExit) || processExit.ExitCode() != 99 {
-					return fmt.Errorf("crash child: %v\n%s", err, out)
+					return fmt.Errorf("crash child: %w\n%s", err, out)
 				}
 				return nil
 			}

@@ -8,9 +8,9 @@ import (
 	"io"
 	"os"
 
-	"github.com/go-graphite/go-carbon/internal/v2core"
-	"github.com/go-graphite/go-carbon/internal/v2daemon"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2core"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 func replayNativeRows(ctx context.Context, root, path string, out io.Writer) (err error) {

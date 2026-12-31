@@ -298,6 +298,15 @@ func (c *syncCommand) policy(streams int) *effectiveSyncPolicy {
 }
 
 func SyncMain(ctx context.Context, args []string) error {
+	err := syncMain(ctx, args)
+	if errors.Is(err, ErrSyncResidual) && !errors.Is(err, ErrSyncQuarantined) {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(exitSyncResidual)
+	}
+	return err
+}
+
+func syncMain(ctx context.Context, args []string) error {
 	c, err := parseSyncCommand(args)
 	if err != nil {
 		return err

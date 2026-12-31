@@ -82,10 +82,10 @@ func incrementalLease(t *testing.T, cfg *Config, generation uint64, workers int)
 }
 
 // Refresh the real control file without waiting for the operator polling tick.
-func updateIncrementalTestLease(t *testing.T, app *App, generation uint64, workers int) {
+func updateIncrementalTestLease(t *testing.T, app *App, workers int) {
 	t.Helper()
 	cfg := app.Config
-	incrementalLease(t, cfg, generation, workers)
+	incrementalLease(t, cfg, 2, workers)
 	app.incrementalMigration.Load().budget.refresh(cfg.Whisper.StoreMigrationControlFile, time.Now())
 }
 
@@ -142,7 +142,7 @@ func TestIncrementalPriorityConvertsLiveMetricBeforeBlockedColdSource(t *testing
 	if _, err := app.MetricStore.Metadata(ctx, "third"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("paused conversion published ownership: %v", err)
 	}
-	updateIncrementalTestLease(t, app, 2, 1)
+	updateIncrementalTestLease(t, app, 1)
 	waitMigration(t, func() bool {
 		_, err := app.MetricStore.Metadata(ctx, "third")
 		return err == nil
@@ -248,7 +248,7 @@ func TestIncrementalAppContinuesFromRemovedFilesAcrossRestart(t *testing.T) {
 			t.Fatalf("restart lost mixed discovery for %s", name)
 		}
 	}
-	updateIncrementalTestLease(t, app, 2, 4)
+	updateIncrementalTestLease(t, app, 4)
 	waitMigration(t, func() bool { return app.incrementalMigration.Load().receipt()["phase"] == "shared" })
 	if err := app.MetricStore.CheckNoSidecars(); err != nil {
 		t.Fatal(err)
@@ -396,7 +396,7 @@ func TestIncrementalMigrationSkipsRejectedSourceAndKeepsIt(t *testing.T) {
 	}
 	app := startIncrementalApp(t, path)
 	defer app.Stop()
-	updateIncrementalTestLease(t, app, 2, 4)
+	updateIncrementalTestLease(t, app, 4)
 	m := app.incrementalMigration.Load()
 	waitMigration(t, func() bool { phase := m.receipt()["phase"]; return phase == "shared" || phase == "failed" })
 	if r := m.receipt(); r["phase"] != "shared" {
@@ -484,7 +484,7 @@ func TestCompletedIncrementalAppRestartsWithoutSource(t *testing.T) {
 	if app.legacyWhisperDisabled.Load() || app.Carbonserver.UsesSharedCatalogIndex() {
 		t.Fatal("incomplete migration disabled source")
 	}
-	updateIncrementalTestLease(t, app, 2, 4)
+	updateIncrementalTestLease(t, app, 4)
 	m := app.incrementalMigration.Load()
 	select {
 	case <-m.done:

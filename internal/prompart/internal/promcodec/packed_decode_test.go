@@ -2,6 +2,7 @@ package promcodec
 
 import (
 	"encoding/binary"
+	"errors"
 	"math"
 	"testing"
 
@@ -64,7 +65,7 @@ func TestPackedTimestampOverflow(t *testing.T) {
 		wire = binary.AppendUvarint(wire, 1)
 		wire = append(wire, remainingDeltas...)
 		wire = appendPromXORFrames(wire, make([]Point, 3))
-		if out, err := Decode(wire); out != nil || err != errInvalidChunk {
+		if out, err := Decode(wire); out != nil || !errors.Is(err, errInvalidChunk) {
 			t.Fatalf("timestamp overflow returned %v, %v", out, err)
 		}
 	}

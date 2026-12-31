@@ -1,192 +1,153 @@
 package v2core
 
+// Immutable-part transport boundary. A format owner supplies a coherent,
+// retained inventory; this code never walks a live database or decodes rows.
 import (
-	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
-	"slices"
-	"sync"
-
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"path/filepath"
 )
 
-// PartInfo describes a verified file in the pinned catalog. Header.Records
-// counts physical SST rows before dense-slot expansion.
-type PartInfo struct {
-	Name       string
-	Encoding   string
-	Source     v2part.Provenance
-	Descriptor v2part.Digest
-	v2part.Header
+// SnapshotPart identifies an immutable file by its complete encoded bytes.
+// Path is local input only and is removed from the published snapshot.
+type SnapshotPart struct {
+	ID         string
+	Bytes      int64
+	SHA256     string
+	Path       string          `json:",omitempty"`
+	Dictionary *MoveDictionary `json:",omitempty"`
 }
 
-// Snapshot keeps the opened inventory and part descriptors live through owner
-// close. Close must be called after all reads. Row visitors must return before
-// closing the snapshot or owner.
-type Snapshot struct {
-	mu    sync.RWMutex
-	owner *Engine
-	view  *ownerView
+// PartSnapshot is a file inventory, not an installed or READY certificate.
+// Metadata files (catalogue, policies, tombstones, frontiers) must be included
+// by the format owner in the same coherent inventory as the data files.
+type PartSnapshot struct {
+	Version int
+	Parts   []SnapshotPart
 }
 
-func (s *Snapshot) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.owner != nil {
-		e := s.owner
-		if e.maintenance {
-			e.mu.Lock()
-			e.snapshots[s.view]--
-			if e.snapshots[s.view] == 0 {
-				delete(e.snapshots, s.view)
-			}
-			e.mu.Unlock()
+// PartSnapshotReader is implemented by the format's retained snapshot reader.
+// Its file set and bytes must remain immutable until LinkPartSnapshot returns.
+// The caller must release the reader's lease after this call, including errors.
+type PartSnapshotReader interface {
+	ReadPartFiles(context.Context) ([]SnapshotPart, error)
+}
+
+// Validate rejects ambiguous identities and all receiver-controlled paths.
+func (s PartSnapshot) Validate() error {
+	if s.Version != 1 || len(s.Parts) > 1<<20 {
+		return errors.New("invalid part snapshot version or size")
+	}
+	seen := make(map[string]bool, len(s.Parts))
+	for _, p := range s.Parts {
+		b, err := hex.DecodeString(p.ID)
+		if err != nil || len(b) != sha256.Size || p.ID != p.SHA256 || p.ID != hex.EncodeToString(b) || p.Bytes < 0 || p.Bytes > 1<<40 || p.Path != "" || seen[p.ID] {
+			return errors.New("invalid or duplicate immutable part")
 		}
-		e.readers.Done()
-		s.owner, s.view = nil, nil
+		seen[p.ID] = true
 	}
 	return nil
 }
 
-func (s *Snapshot) Parts() ([]PartInfo, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.owner == nil {
-		return nil, os.ErrClosed
+// LinkPartSnapshot pins whole files with hard links, hashes encoded bytes once,
+// and publishes only after file and directory sync. There is no copy fallback:
+// crossing filesystems fails rather than silently rewriting the history.
+func LinkPartSnapshot(ctx context.Context, dir string, reader PartSnapshotReader) (out PartSnapshot, err error) {
+	files, err := reader.ReadPartFiles(ctx)
+	if err != nil {
+		return out, err
 	}
-	out := make([]PartInfo, len(s.view.parts))
-	for i, p := range s.view.parts {
-		out[i] = p.info
+	if len(files) > 1<<20 {
+		return out, errors.New("too many parts")
 	}
-	return out, nil
-}
-
-// Lookup resolves an exact scoped part identity in the pinned catalog.
-func (s *Snapshot) Lookup(scope v2part.Scope) (PartInfo, bool, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.owner == nil {
-		return PartInfo{}, false, os.ErrClosed
+	if err = os.Mkdir(dir, 0700); err != nil {
+		return out, err
 	}
-	i, ok := s.view.byScope[scope]
-	if !ok {
-		return PartInfo{}, false, nil
-	}
-	return s.view.parts[i].info, true, nil
-}
-
-// LookupName resolves a converter dictionary binding admitted at bootstrap.
-func (s *Snapshot) LookupName(group v2part.Group, shard uint16, id uint32) (string, bool, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.owner == nil {
-		return "", false, os.ErrClosed
-	}
-	if c := s.view.packed; c != nil {
-		p, ok := c.byID[packID(packedGroup, shard, id)]
-		if group != c.header.Group || !ok {
-			return "", false, nil
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(dir)
 		}
-		return p.Name, true, nil
+	}()
+	out.Version = 1
+	seen := make(map[string]bool)
+	for i, p := range files {
+		if err = ctx.Err(); err != nil {
+			return out, err
+		}
+		stage := filepath.Join(dir, fmt.Sprintf("pin-%08d", i))
+		st, e := os.Lstat(p.Path)
+		if e != nil {
+			return out, e
+		}
+		if !st.Mode().IsRegular() {
+			return out, errors.New("part is not a regular file")
+		}
+		if err = os.Link(p.Path, stage); err != nil {
+			return out, err
+		}
+		f, e := os.Open(stage)
+		if e != nil {
+			return out, e
+		}
+		h := sha256.New()
+		n, e := io.Copy(h, f)
+		if e == nil {
+			e = f.Sync()
+		}
+		e = errors.Join(e, f.Close())
+		if e != nil {
+			return out, e
+		}
+		id := hex.EncodeToString(h.Sum(nil))
+		if (p.ID != "" && p.ID != id) || (p.SHA256 != "" && p.SHA256 != id) || (p.Bytes != 0 && p.Bytes != n) {
+			return out, errors.New("source part checksum or size mismatch")
+		}
+		if seen[id] {
+			_ = os.Remove(stage)
+			continue
+		}
+		seen[id] = true
+		if err = os.Rename(stage, filepath.Join(dir, id+".part")); err != nil {
+			return out, err
+		}
+		out.Parts = append(out.Parts, SnapshotPart{ID: id, Bytes: n, SHA256: id, Dictionary: p.Dictionary})
 	}
-	name, ok := s.view.names[nameID{Group: group, Shard: shard, ID: id}]
-	return name, ok, nil
+	if err = out.Validate(); err != nil {
+		return out, err
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return out, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "snapshot.json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return out, err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil {
+		err = SyncPartDirectory(dir)
+	}
+	if err == nil {
+		err = SyncPartDirectory(filepath.Dir(dir))
+	}
+	return out, err
 }
 
-// PackedID resolves a name in an owner created with the packed key policy.
-func (s *Snapshot) PackedID(group v2part.Group, name string) (uint64, bool, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.owner == nil {
-		return 0, false, os.ErrClosed
-	}
-	c := s.view.packed
-	if c == nil || group != c.header.Group {
-		return 0, false, nil
-	}
-	id, ok := c.byName[name]
-	return id, ok, nil
-}
-
-// LookupApplicationPolicy resolves the exact policy bound to a packed ID.
-func (s *Snapshot) LookupApplicationPolicy(id uint64) (ApplicationPolicy, bool, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.owner == nil {
-		return ApplicationPolicy{}, false, os.ErrClosed
-	}
-	if s.view.packed == nil {
-		return ApplicationPolicy{}, false, nil
-	}
-	p, ok := s.view.packed.byID[id]
-	return p, ok, nil
-}
-
-// L0 reports the committed pending segment inventory.
-func (s *Snapshot) L0() (L0Stats, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.owner == nil {
-		return L0Stats{}, os.ErrClosed
-	}
-	return s.view.l0Stats, nil
-}
-
-// Scan visits the merged logical rows of a committed scope in part key order.
-// Values and keys are borrowed for the duration of a visitor call.
-func (s *Snapshot) Scan(ctx context.Context, scope v2part.Scope, visit func(v2part.Row) error) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.owner == nil {
-		return os.ErrClosed
-	}
-	i, ok := s.view.byScope[scope]
-	if !ok {
-		return os.ErrNotExist
-	}
-	if visit == nil {
-		return errors.New("part scan requires a row visitor")
-	}
-	if s.view.packed != nil {
-		visit = s.view.packed.namedRows(visit)
-	}
-	pending, err := s.view.pendingScopeRows(ctx, scope)
+// SyncPartDirectory makes renamed files durable before publishing completion.
+func SyncPartDirectory(dir string) error {
+	f, err := ownerFS.OpenDir(dir)
 	if err != nil {
 		return err
 	}
-	return mergeArchive(ctx, s.view.parts[i].pin, pending, func(row v2part.ArchiveRow) error {
-		return visit(row.Row)
-	})
-}
-
-// Save creates an independently reopenable owner from the pinned snapshot.
-// SSTs, descriptors, admitted IDs and the committed L0 segments are preserved.
-func (s *Snapshot) Save(ctx context.Context, dest string) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.owner == nil {
-		return os.ErrClosed
-	}
-	dest, err := ownerDestination(dest)
-	if err != nil {
-		return err
-	}
-	if containsPath(s.owner.path, dest) || containsPath(dest, s.owner.path) {
-		return errors.New("snapshot and source owner must be disjoint")
-	}
-	names := make([]nameBinding, 0, len(s.view.names))
-	for id, name := range s.view.names {
-		names = append(names, nameBinding{nameID: id, Name: name})
-	}
-	slices.SortFunc(names, func(a, b nameBinding) int {
-		if c := cmp.Compare(a.Group, b.Group); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.Shard, b.Shard); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.ID, b.ID)
-	})
-	return publish(ctx, dest, s.view.parts, names, s.view.packed, s.view, s.owner.root, nil)
+	return errors.Join(f.Sync(), f.Close())
 }

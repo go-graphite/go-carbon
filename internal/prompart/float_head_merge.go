@@ -137,7 +137,8 @@ func mergeFloatHeadRows(tenant string, parts []*sealedPart, batch []prom.WriteSe
 				prev = prev[:len(prev):len(prev)]
 			}
 			joined[len(joined)-1].extras++
-			combined := append(prev, data...)
+			combined := prev
+			combined = append(combined, data...)
 			if !overlaps {
 				if prev[len(prev)-1].Timestamp >= data[0].Timestamp {
 					slices.SortFunc(combined, comparePointTime)

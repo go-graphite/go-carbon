@@ -9,9 +9,10 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/golang-jwt/jwt/v5"
+
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
-	"github.com/golang-jwt/jwt/v5"
 )
 
 func TestSidecarsAdmin(t *testing.T) {

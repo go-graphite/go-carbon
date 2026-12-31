@@ -7,7 +7,7 @@ import (
 	"errors"
 	"io"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/klauspost/compress/zstd"
 )
 

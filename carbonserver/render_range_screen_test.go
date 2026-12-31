@@ -83,7 +83,7 @@ var singleSeriesRangeSeed struct {
 	names []string
 }
 
-func newRangeScreenTestFixture(t *testing.T, series int) (*CarbonserverListener, *store.Store, *rangeScreenCodec, []string, *atomic.Int64) {
+func newRangeScreenTestFixture(t *testing.T, series int) (*CarbonserverListener, *store.Store, []string, *atomic.Int64) {
 	t.Helper()
 	const cacheBytes = 8 << 20
 	fs := vfs.NewMem()
@@ -105,11 +105,11 @@ func newRangeScreenTestFixture(t *testing.T, series int) (*CarbonserverListener,
 		if ok, err := vfs.Clone(s.fs, fs, "seed", "store"); err != nil || !ok {
 			t.Fatalf("copy range screen fixture: copied=%t error=%v", ok, err)
 		}
-		l, db, codec, stamp := openRangeScreenStore(t, fs, "store", cacheBytes)
-		return l, db, codec, s.names, stamp
+		l, db, _, stamp := openRangeScreenStore(t, fs, "store", cacheBytes)
+		return l, db, s.names, stamp
 	}
-	l, db, codec, stamp := openRangeScreenStore(t, fs, "store", cacheBytes)
-	return l, db, codec, seedRangeScreenStore(t, db, 1, series), stamp
+	l, db, _, stamp := openRangeScreenStore(t, fs, "store", cacheBytes)
+	return l, db, seedRangeScreenStore(t, db, 1, series), stamp
 }
 
 func seedRangeScreenStore(t testing.TB, db *store.Store, step, series int) []string {

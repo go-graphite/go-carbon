@@ -388,9 +388,8 @@ func TestStartupSpoolReleaseCrashBitDifferential(t *testing.T) {
 			parallelTestMatrix(t)
 			limitCrashTest(t)
 			root := t.TempDir()
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupSpoolReleaseCrashProcess$")
+			ctx := t.Context()
+			cmd := testCommand(t, "-test.run=^TestStartupSpoolReleaseCrashProcess$")
 			cmd.Env = append(os.Environ(), "SPOOL_RELEASE_CRASH_STAGE="+stage, "SPOOL_RELEASE_CRASH_ROOT="+root)
 			out, err := cmd.CombinedOutput()
 			var exit *exec.ExitError

@@ -211,14 +211,14 @@ func cacheFixtureImport(t *testing.T, root, source, tenant string) string {
 	return report.Inventory
 }
 
-func cacheFixtureMux(t *testing.T, root string) (*prompart.Reader, http.Handler) {
+func cacheFixtureMux(t *testing.T, root string) http.Handler {
 	t.Helper()
 	reader, err := prompart.OpenReader(t.Context(), root)
 	selectMust(t, err)
 	listener := NewCarbonserverListener(nil)
 	listener.SetPromParts(reader)
 	t.Cleanup(func() { selectMust(t, listener.Stop()) })
-	return reader, listener.newHTTPMux()
+	return listener.newHTTPMux()
 }
 
 func TestPromCacheInventoryChanges(t *testing.T) {
@@ -233,7 +233,7 @@ func TestPromCacheInventoryChanges(t *testing.T) {
 	selectMust(t, os.Rename(b, source))
 	selectMust(t, os.WriteFile(filepath.Join(source, "meta.json"), []byte(`{"ulid":"`+id+`","version":1,"minTime":1,"maxTime":101}`), 0600))
 
-	_, before := cacheFixtureMux(t, root)
+	before := cacheFixtureMux(t, root)
 	originalOther, _ := cacheFixtureToken(t, before, other, "2")
 	empty, _ := cacheFixtureToken(t, before, selectFixtureTenant, "2")
 	emptyRead := cacheFixtureBody(t, empty)
@@ -241,7 +241,7 @@ func TestPromCacheInventoryChanges(t *testing.T) {
 
 	dir := cacheFixtureImport(t, root, source, selectFixtureTenant)
 	checkCacheStatus(t, before, http.MethodPost, selectFixtureTenant, emptyRead, http.StatusNoContent)
-	_, added := cacheFixtureMux(t, root)
+	added := cacheFixtureMux(t, root)
 	checkCacheStatus(t, added, http.MethodPost, selectFixtureTenant, emptyRead, http.StatusConflict)
 	checkCacheStatus(t, added, http.MethodPost, other, otherRead, http.StatusNoContent)
 	present, presentBody := cacheFixtureToken(t, added, selectFixtureTenant, "2")
@@ -250,7 +250,7 @@ func TestPromCacheInventoryChanges(t *testing.T) {
 
 	stash := filepath.Join(t.TempDir(), id)
 	selectMust(t, os.Rename(dir, stash))
-	_, removed := cacheFixtureMux(t, root)
+	removed := cacheFixtureMux(t, root)
 	checkCacheStatus(t, removed, http.MethodPost, selectFixtureTenant, presentRead, http.StatusConflict)
 	checkCacheStatus(t, removed, http.MethodPost, other, otherRead, http.StatusNoContent)
 
@@ -268,7 +268,7 @@ func TestPromCacheInventoryChanges(t *testing.T) {
 	selectMust(t, err)
 
 	cacheFixtureImport(t, root, source, selectFixtureTenant)
-	_, deleted := cacheFixtureMux(t, root)
+	deleted := cacheFixtureMux(t, root)
 	checkCacheStatus(t, deleted, http.MethodPost, selectFixtureTenant, presentRead, http.StatusConflict)
 	checkCacheStatus(t, deleted, http.MethodPost, other, otherRead, http.StatusNoContent)
 	newVersion, newBody := cacheFixtureToken(t, deleted, selectFixtureTenant, "2")
@@ -280,7 +280,7 @@ func TestPromCacheInventoryChanges(t *testing.T) {
 
 func TestPromCacheRestart(t *testing.T) {
 	if root := os.Getenv("GO_CARBON_TEST_CACHE_RESTART"); root != "" {
-		_, mux := cacheFixtureMux(t, root)
+		mux := cacheFixtureMux(t, root)
 		body, err := os.ReadFile(filepath.Join(root, "dependencies.json"))
 		selectMust(t, err)
 		checkCacheStatus(t, mux, http.MethodPost, selectFixtureTenant, body, http.StatusConflict)
@@ -292,7 +292,7 @@ func TestPromCacheRestart(t *testing.T) {
 	root := t.TempDir()
 	source, _, _ := newSelectFixtureBlock(t)
 	cacheFixtureImport(t, root, source, selectFixtureTenant)
-	_, mux := cacheFixtureMux(t, root)
+	mux := cacheFixtureMux(t, root)
 	token, _ := cacheFixtureToken(t, mux, selectFixtureTenant, "1")
 	body := cacheFixtureBody(t, token)
 	checkCacheStatus(t, mux, http.MethodPost, selectFixtureTenant, body, http.StatusNoContent)

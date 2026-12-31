@@ -445,6 +445,6 @@ func readPromPackedSection(data []byte, out []int64, packed bool) ([]byte, error
 	if packed {
 		return readPromPackedInts(data, out)
 	}
-	_, rest, err := readPromIntsInto(data, out)
+	rest, err := readPromIntsInto(data, out)
 	return rest, err
 }

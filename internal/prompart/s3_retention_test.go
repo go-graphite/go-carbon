@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/go-graphite/go-carbon/internal/prommetrics"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/prometheus/client_golang/prometheus"
 )
 

@@ -79,12 +79,13 @@ func (r *IntakeReclaimer) sweepCompactExpiryMetadata(ctx context.Context, f Inta
 			}
 			g := *plan.Expiry
 			identity := g.OrphanRoot
-			if g.Replacement != "" {
+			switch {
+			case g.Replacement != "":
 				identity = g.Replacement
 				if _, ok := children[g]; !ok {
 					return true, nil
 				}
-			} else if identity == "" {
+			case identity == "":
 				if proof.Expiry != nil || len(proof.Committed) != 0 {
 					return true, nil
 				}
@@ -94,7 +95,7 @@ func (r *IntakeReclaimer) sweepCompactExpiryMetadata(ctx context.Context, f Inta
 				}
 				acted = true
 				return false, r.finishPlan(call, f.Base, key, etag, roots.Held)
-			} else {
+			default:
 				current, _, _ := r.compactOrphanEndpoint(roots, g.Mirror)
 				if !rootsEnabled || identity == current.pointer.Root || identity == hex.EncodeToString(f.Base.Catalog.Root[:]) {
 					return true, nil

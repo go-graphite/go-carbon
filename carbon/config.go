@@ -635,6 +635,7 @@ func NewConfig() *Config {
 // PrintDefaultConfig ...
 func PrintDefaultConfig() error {
 	cfg := NewConfig()
+	cfg.V2 = defaultGraphiteV2Config()
 	buf := new(bytes.Buffer)
 
 	if cfg.Logging == nil {
@@ -673,6 +674,14 @@ func ReadConfig(filename string) (*Config, error) {
 
 		if defined, err = toml.Decode(body, readableConfig(cfg)); err != nil {
 			return nil, err
+		}
+		if cfg.V2 != nil {
+			if !defined.IsDefined("v2", "id-keys") {
+				cfg.V2.IDKeys = true
+			}
+			if !defined.IsDefined("v2", "future-limit") {
+				cfg.V2.FutureLimit = Duration{48 * time.Hour}
+			}
 		}
 		cfg.unknownKeys = unknownConfigKeys(defined)
 		for _, key := range cfg.unknownKeys {
@@ -761,10 +770,15 @@ retentions = 60:43200,3600:43800`), 0600)
 	return configFile
 }
 
-func (c *Config) getCarbonserverQuotas(reportFrequency time.Duration) (quotas []*carbonserver.Quota) {
+func (c *Config) getCarbonserverQuotas(reportFrequency time.Duration) []*carbonserver.Quota {
+	ignorePhysical := c.Whisper.StorageBackend == "pebble-chunk" && c.Whisper.PebbleChunkIgnorePhysicalQuotas && !c.Whisper.StoreMirrorFiles
+	return carbonserverQuotas(c.Whisper.Quotas, reportFrequency, ignorePhysical)
+}
+
+func carbonserverQuotas(rules persister.WhisperQuotas, reportFrequency time.Duration, ignorePhysical bool) (quotas []*carbonserver.Quota) {
 	minutes := int64(reportFrequency / time.Minute)
-	for _, q := range c.Whisper.Quotas {
-		if c.Whisper.StorageBackend == "pebble-chunk" && c.Whisper.PebbleChunkIgnorePhysicalQuotas && !c.Whisper.StoreMirrorFiles {
+	for _, q := range rules {
+		if ignorePhysical {
 			q.PhysicalSize = 0
 		}
 		quotas = append(quotas, &carbonserver.Quota{

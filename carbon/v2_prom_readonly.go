@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/go-graphite/go-carbon/carbonserver"
@@ -20,6 +21,19 @@ import (
 )
 
 type v2Config struct {
+	BaselinePath   string `toml:"baseline-path"`
+	YoungPartBytes uint64 `toml:"young-part-bytes"`
+	// FutureLimit refuses points stamped further ahead than this; 0 keeps all.
+	FutureLimit Duration `toml:"future-limit"`
+
+	// L0Dir holds the L0 run files (v2L0Dir); empty selects the default.
+	L0Dir           string `toml:"l0-dir"`
+	Producers       int    `toml:"producers"`
+	Shards          int    `toml:"shards"`
+	ReadBudgetBytes int64  `toml:"read-budget-bytes"`
+	// IDKeys makes seals write ID-keyed parts through the store name
+	// dictionary. Vshard moves of ID-keyed parts are not supported yet.
+	IDKeys                 bool                 `toml:"id-keys"`
 	MirrorWrites           string               `toml:"mirror-writes,omitempty"`
 	MirrorPath             string               `toml:"mirror-path,omitempty"`
 	GraphiteRead           bool                 `toml:"graphite-read"`
@@ -74,6 +88,15 @@ type promQueryConfig struct {
 	AuxiliaryEnabled bool   `toml:"auxiliary-enabled"`
 }
 
+func defaultGraphiteV2Config() *v2Config {
+	return &v2Config{IDKeys: true, FutureLimit: Duration{48 * time.Hour}}
+}
+
+// GraphiteV2Enabled reports whether the canonical Graphite owner is selected.
+func (cfg *Config) GraphiteV2Enabled() bool {
+	return cfg.V2 != nil && cfg.V2.Enabled && !cfg.PrometheusWritable() && !cfg.PrometheusReadOnly()
+}
+
 // PrometheusReadOnly reports whether this daemon runs the dedicated Prometheus reader.
 func (cfg *Config) PrometheusReadOnly() bool {
 	return cfg.V2 != nil && cfg.V2.Enabled && cfg.V2.PromReadOnly
@@ -115,10 +138,13 @@ func validateV2Config(cfg *Config) error {
 	if err := options.Validate(); err != nil {
 		return err
 	}
-	if v.PromBlockUpload || v.PromJournalS3 != nil || v.Prometheus != nil || v.Mode != "" || v.Path != "" || v.SealInterval != nil || v.SealMaxRows != 0 {
+	if v.PromBlockUpload || v.PromJournalS3 != nil || v.Prometheus != nil {
 		return validateV2PromWritable(cfg)
 	}
-	if !v.Enabled && !v.PromReadOnly && v.PromPartsPath == "" && v.PromPartsS3 == nil && v.PromQuery == nil && v.PromHistory == nil &&
+	if cfg.GraphiteV2Enabled() && (v.GraphiteRead || cfg.mirrorPath() != "") {
+		return errors.New("the canonical Graphite owner cannot share a daemon with the native Graphite reader or mirror")
+	}
+	if !v.PromReadOnly && v.PromPartsPath == "" && v.PromPartsS3 == nil && v.PromQuery == nil && v.PromHistory == nil &&
 		v.PromPostingsCacheBytes == 0 && v.PromBlocksCacheBytes == 0 && v.PromMmapIndexDir == "" &&
 		!v.PromUseImportedIndexes && v.PromIndexReceiptDir == "" && v.PromSelectMemoryBytes == 0 && options.SparseIndexMinAge == 0 &&
 		options.CacheShards <= 1 && options.SelectWorkers == 0 && options.RowReadBytes == 0 && options.LabelResidentBytes == 0 {

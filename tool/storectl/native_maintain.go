@@ -9,9 +9,9 @@ import (
 	"io"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/v2convert"
-	"github.com/go-graphite/go-carbon/internal/v2core"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2convert"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2core"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 func nativeMaintain(ctx context.Context, args []string, out io.Writer) (err error) {

@@ -146,13 +146,14 @@ func decodeCheckpoint(data []byte) (Checkpoint, error) {
 		if err != nil {
 			return Checkpoint{}, fmt.Errorf("decode Alertmanager fullstate: %w", err)
 		}
-		if field.number == 1 {
+		switch {
+		case field.number == 1:
 			if err := (proto.UnmarshalOptions{Merge: true}).Unmarshal(field.value, out.State); err != nil {
 				return Checkpoint{}, fmt.Errorf("decode Alertmanager state parts: %w", err)
 			}
-		} else if field.number == checkpointRevision {
+		case field.number == checkpointRevision:
 			out.revision = append(out.revision, field.wire...)
-		} else {
+		default:
 			out.unknown = append(out.unknown, field.wire...)
 		}
 		data = next

@@ -72,8 +72,8 @@ func (rcv *Receiver) writeRuler(w http.ResponseWriter, r *http.Request, stamp ru
 	// samples that validation discarded. Compression is not part of it.
 	rejected, err := rcv.rulerSink.AppendPrometheusRuler(r.Context(), collector.tenant,
 		collector.batch, collector.now, stamp, sha256.Sum256(body), collector.rejected)
-	switch rejected {
-	case rulergen.ErrStale, rulergen.ErrExpired, rulergen.ErrChanged, rulergen.ErrTick:
+	switch {
+	case errors.Is(rejected, rulergen.ErrStale), errors.Is(rejected, rulergen.ErrExpired), errors.Is(rejected, rulergen.ErrChanged), errors.Is(rejected, rulergen.ErrTick):
 		if err == nil {
 			http.Error(w, rejected.Error(), http.StatusConflict)
 			return

@@ -2,6 +2,7 @@ package prompart
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
 
@@ -132,7 +133,7 @@ func (a *s3SealLookahead) batch(i int, blocks []sealedBlock, plan selectPlan, ca
 			}
 			return nil
 		})
-		if err != nil && err != errStopSelectRows {
+		if err != nil && !errors.Is(err, errStopSelectRows) {
 			// Let the ordinary visitor reach and report this error in order.
 			a.next++
 			continue

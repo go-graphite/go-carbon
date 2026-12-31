@@ -15,8 +15,8 @@ import (
 
 	"github.com/dgryski/go-trigram"
 	"github.com/go-graphite/carbonzipper/zipper/httpHeaders"
-	"github.com/go-graphite/go-carbon/internal/v2core"
-	"github.com/go-graphite/go-carbon/internal/v2read"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2core"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2read"
 	protov2 "github.com/go-graphite/protocol/carbonapi_v2_pb"
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
 	pickle "github.com/lomik/og-rek"

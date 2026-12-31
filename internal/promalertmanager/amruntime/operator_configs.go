@@ -94,7 +94,7 @@ func safeOperatorConfig(raw string) bool {
 	}
 	d := yaml.NewDecoder(strings.NewReader(raw))
 	d.KnownFields(true)
-	if d.Decode(&shape) != nil || d.Decode(new(any)) != io.EOF || !safeReceiverName(shape.Route.Receiver) || len(shape.Receivers) == 0 {
+	if d.Decode(&shape) != nil || !errors.Is(d.Decode(new(any)), io.EOF) || !safeReceiverName(shape.Route.Receiver) || len(shape.Receivers) == 0 {
 		return false
 	}
 	return !slices.ContainsFunc(shape.Receivers, func(recv namedReceiver) bool { return !safeReceiverName(recv.Name) })

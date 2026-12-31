@@ -13,16 +13,16 @@ func TestRunRequiresExplicitOwner(t *testing.T) {
 	dir := t.TempDir()
 	for _, args := range [][]string{nil, {"-root", dir, "extra"}} {
 		var out, stderr bytes.Buffer
-		if err := run(t.Context(), args, &out, &stderr); err == nil || out.Len() != 0 {
-			t.Fatalf("run(%v): output=%q err=%v", args, &out, err)
+		if err := runNative(t.Context(), args, &out, &stderr); err == nil || out.Len() != 0 {
+			t.Fatalf("runNative(%v): output=%q err=%v", args, &out, err)
 		}
 	}
 	var out, stderr bytes.Buffer
-	if err := run(t.Context(), []string{"-help"}, &out, &stderr); !errors.Is(err, flag.ErrHelp) {
+	if err := runNative(t.Context(), []string{"-help"}, &out, &stderr); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("help: %v", err)
 	}
 	for _, root := range []string{dir, filepath.Join(dir, "absent")} {
-		if err := run(t.Context(), []string{"-root", root}, &out, &stderr); !errors.Is(err, os.ErrNotExist) {
+		if err := runNative(t.Context(), []string{"-root", root}, &out, &stderr); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("startup with no committed owner: %v", err)
 		}
 	}

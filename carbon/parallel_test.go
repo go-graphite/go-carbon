@@ -23,7 +23,7 @@ const (
 
 // Storage integration processes are memory intensive. Bound their fanout even
 // when the test binary inherits a large GOMAXPROCS or -test.parallel setting.
-var isolatedTestSlots = make(chan struct{}, 8)
+var isolatedTestSlots = make(chan struct{}, 6)
 var isolatedTestStorage sync.RWMutex
 var isolatedFallbackSlots = make(chan struct{}, 3)
 
@@ -201,4 +201,15 @@ func runCarbonTestProcess(t *testing.T, args []string, parallel bool, slots chan
 	cmd.Stdout = t.Output()
 	cmd.Stderr = cmd.Stdout
 	return cmd.Run()
+}
+
+// testCommand gives nested crash children the same cancellation and deadlock
+// bound as their test. A separate wall-clock timer can expire during useful
+// disk work, and the default child timeout could outlive its parent.
+func testCommand(t *testing.T, args ...string) *exec.Cmd {
+	t.Helper()
+	if deadline, ok := t.Deadline(); ok {
+		args = append(args, "-test.timeout="+time.Until(deadline).String())
+	}
+	return exec.CommandContext(t.Context(), os.Args[0], args...)
 }

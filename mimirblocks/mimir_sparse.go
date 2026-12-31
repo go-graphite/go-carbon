@@ -110,7 +110,7 @@ func (w mimirWire) uvarint() (uint64, error) {
 	if n < 0 || len(b) == binary.MaxVarintLen64 {
 		return 0, errors.New("protobuf varint overflows uint64")
 	}
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return 0, err
 	}
 	return 0, io.ErrUnexpectedEOF
@@ -226,7 +226,7 @@ func mimirSymbolOffsets(wire mimirWire, section *indexCursor, count uint32, rest
 				value, err := f.data.uvarint()
 				if err != nil || int64(len(offsets)) == restarts || value < 8 ||
 					value >= uint64(section.end-base) {
-					return nil, fmt.Errorf("%w: symbol restart %d offset %d (want %d restarts, section length %d, varint error %v)", errMimirSparse, len(offsets), value, restarts, section.end-base, err)
+					return nil, fmt.Errorf("%w: symbol restart %d offset %d (want %d restarts, section length %d, varint error %s)", errMimirSparse, len(offsets), value, restarts, section.end-base, fmt.Sprint(err))
 				}
 				offset := base + int64(value)
 				if len(offsets) == 0 && value != 8 || len(offsets) > 0 && offset <= offsets[len(offsets)-1] {
@@ -560,7 +560,7 @@ func normalizeMimirLastAnchors(ctx context.Context, o *remoteObject, h *sparseHe
 		for c.pos < c.end && steps < rate {
 			name, _, _, err := c.posting()
 			if err != nil || string(name) != group.name {
-				return fmt.Errorf("%w: invalid final postings stride for label %.128q at %d before %d (index label %.128q, error %v)", errMimirSparse, group.name, c.pos, c.end, name, err)
+				return fmt.Errorf("%w: invalid final postings stride for label %.128q at %d before %d (index label %.128q, error %s)", errMimirSparse, group.name, c.pos, c.end, name, fmt.Sprint(err))
 			}
 			steps++
 		}

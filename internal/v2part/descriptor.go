@@ -3,14 +3,12 @@ package v2part
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
 	"unicode/utf8"
 )
 
-// Digest identifies the exact bytes of an immutable object.
 type Digest = [32]byte
 
 // ArchivePolicy carries the exact immutable schema/aggregation/encoding bytes.
@@ -30,7 +28,9 @@ type Provenance struct {
 	MinOrder    uint64
 	MaxOrder    uint64
 	// Seq is the owner's seal number (its frontier NextPart) at publish; a
-	// merged part takes its inputs' maximum. Older producers omit it.
+	// merged part takes its inputs' maximum. Merges take only Seq-adjacent
+	// parts. Older producers omit it (zero): such parts sort before every
+	// numbered part, among themselves by MinOrder, which was their order.
 	Seq uint64 `json:",omitempty"`
 }
 
@@ -50,6 +50,22 @@ type Coverage struct {
 	MaxExpiry int64 `json:",omitempty"`
 }
 
+// Spec is supplied before a sorted stream is written. Coverage times and policy
+// definitions must be derived from authoritative stored records by the producer;
+// the generic SST layer treats values as opaque and never reinterprets history.
+type Spec struct {
+	Scope    Scope
+	Encoding string
+	Source   Provenance
+	MinTime  int64
+	MaxTime  int64
+	Policies []ArchivePolicy
+	MinClock int64 // See Coverage.MinClock.
+	// See Coverage.MinExpiry/MaxExpiry.
+	MinExpiry int64
+	MaxExpiry int64
+}
+
 type Descriptor struct {
 	Version    uint32
 	KeyVersion uint32
@@ -64,83 +80,81 @@ type Descriptor struct {
 	// VShards is the sorted, exact routed inventory recorded by the seal
 	// writer. Omitted by older producers; readers retain their scan fallback.
 	VShards []uint16 `json:",omitempty"`
-	// DictionarySHA256 binds GCI2 keys to the exact admitted catalog.
-	DictionarySHA256 string `json:",omitempty"`
+	// DictGeneration is the name dictionary generation an ID-keyed part (schema
+	// IDFileVersion) needs; zero for name-keyed parts.
+	DictGeneration uint64 `json:",omitempty"`
 }
 
-func (d Descriptor) validateMetadata() error {
-	if d.Scope.Group == "" || d.Scope.Part == (PartID{}) || d.Source.Incarnation == (PartID{}) || d.Source.Stream == "" || d.Encoding == "" {
+func validateSpec(s Spec) error {
+	if s.Scope.Group == "" || s.Scope.Part == (PartID{}) || s.Source.Incarnation == (PartID{}) || s.Source.Stream == "" || s.Encoding == "" {
 		return errors.New("part identity, encoding and source required")
 	}
-	if !utf8.ValidString(string(d.Scope.Group)) || !utf8.ValidString(d.Encoding) || !utf8.ValidString(d.Source.Stream) {
+	if !utf8.ValidString(string(s.Scope.Group)) || !utf8.ValidString(s.Encoding) || !utf8.ValidString(s.Source.Stream) {
 		return errors.New("invalid UTF-8 descriptor identity")
 	}
-	vshard := d.Scope.VShard
+	vshard := s.Scope.VShard
 	if vshard == GroupVShard {
-		if d.Encoding != DenseEncoding {
+		if s.Encoding != DenseEncoding {
 			return errors.New("group files require dense encoding")
 		}
 		vshard = 0
 	}
-	if vshard >= VirtualShards || len(d.Scope.Group) > MaxNameBytes {
-		return errors.New("invalid part scope")
+	if _, err := PartitionPrefixForGroup(s.Scope.Group, vshard, s.Scope.Partition); err != nil {
+		return err
 	}
-	if d.Coverage.MinClock < 0 {
+	if s.MinClock < 0 {
 		return errors.New("invalid part admission clock")
 	}
-	if d.Coverage.MinTime > d.Coverage.MaxTime || d.Source.MinOrder > d.Source.MaxOrder {
+	if s.MinTime > s.MaxTime || s.Source.MinOrder > s.Source.MaxOrder {
 		return errors.New("inverted part coverage")
 	}
-	if d.Coverage.MinExpiry < 0 || d.Coverage.MaxExpiry < 0 || (d.Coverage.MinExpiry != 0 && (d.Coverage.MaxExpiry == 0 || d.Coverage.MinExpiry > d.Coverage.MaxExpiry)) {
+	if s.MinExpiry < 0 || s.MaxExpiry < 0 || (s.MinExpiry != 0 && (s.MaxExpiry == 0 || s.MinExpiry > s.MaxExpiry)) {
 		return errors.New("invalid part expiry bounds")
 	}
-	for _, p := range d.Coverage.Policies {
+	for _, p := range s.Policies {
 		if p.Archive == MetadataArchive || len(p.Definition) == 0 || sha256.Sum256(p.Definition) != p.Digest {
 			return errors.New("invalid archive policy")
 		}
 	}
-	if _, err := canonicalPolicies(d.Coverage.Policies); err != nil {
+	if _, err := canonicalPolicies(s.Policies); err != nil {
 		return err
 	}
 	return nil
 }
 
-func (d Descriptor) validKeyFormat() bool {
-	if d.DictionarySHA256 != "" {
-		digest, err := hex.DecodeString(d.DictionarySHA256)
-		return err == nil && len(digest) == sha256.Size && hex.EncodeToString(digest) == d.DictionarySHA256 &&
-			d.Version == IDFileVersion && d.KeyVersion == IDKeyVersion
-	}
-	version := uint32(SchemaVersion)
-	if d.Encoding == DenseEncoding {
-		version = GroupFileVersion
-	}
-	return d.Version == version && d.KeyVersion == KeyVersion
-}
-
-func (d Descriptor) contains(k Key) bool {
-	return d.Scope.contains(k) && k.ByID == (d.DictionarySHA256 != "")
-}
-
 func (d Descriptor) Validate() error {
-	if !d.validKeyFormat() {
+	wantVersion, wantKey := uint32(SchemaVersion), uint32(KeyVersion)
+	if d.Encoding == DenseEncoding {
+		wantVersion = GroupFileVersion
+	}
+	byID := d.DictGeneration != 0
+	if byID {
+		if d.Encoding != DenseEncoding || !IDKeys.Load() {
+			return errors.New("ID-keyed parts are switched off or not dense")
+		}
+		wantVersion, wantKey = IDFileVersion, IDKeyVersion
+	}
+	if d.Version != wantVersion || d.KeyVersion != wantKey {
 		return errors.New("unsupported part schema/key version")
 	}
-	if err := d.validateMetadata(); err != nil {
+	if err := validateSpec(d.Spec()); err != nil {
 		return err
 	}
 	if d.Bytes == 0 || d.SHA256 == (Digest{}) || d.Coverage.Names == 0 || d.Coverage.Records < d.Coverage.Names {
 		return errors.New("empty part descriptor")
 	}
-	first, err := Decode(d.FirstKey)
+	first, err := DecodeKey(d.FirstKey)
 	if err != nil {
 		return err
 	}
-	last, err := Decode(d.LastKey)
+	last, err := DecodeKey(d.LastKey)
 	if err != nil {
 		return err
 	}
-	if !d.contains(first) || !d.contains(last) || bytes.Compare(d.FirstKey, d.LastKey) > 0 {
+	if first.ByID != byID || last.ByID != byID {
+		return errors.New("part key generation does not match its schema")
+	}
+	if !d.Scope.contains(first) || !d.Scope.contains(last) || bytes.Compare(d.FirstKey, d.LastKey) > 0 {
 		return errors.New("part key range outside scope")
 	}
 	if len(d.VShards) > 0 {
@@ -156,7 +170,22 @@ func (d Descriptor) Validate() error {
 	return nil
 }
 
+// Spec returns the input coverage and identity for rewriting this part.
+func (d Descriptor) Spec() Spec {
+	return Spec{Scope: d.Scope, Encoding: d.Encoding, Source: d.Source, MinClock: d.Coverage.MinClock, MinTime: d.Coverage.MinTime, MaxTime: d.Coverage.MaxTime, Policies: d.Coverage.Policies, MinExpiry: d.Coverage.MinExpiry, MaxExpiry: d.Coverage.MaxExpiry}
+}
+
+// Descriptor starts the descriptor for a part before its records are written.
+// The writer owns validation, physical keys, counts and byte checksums.
+func (s Spec) Descriptor() Descriptor {
+	return Descriptor{Scope: s.Scope, Encoding: s.Encoding, Source: s.Source, Coverage: Coverage{
+		MinClock: s.MinClock, MinTime: s.MinTime, MaxTime: s.MaxTime,
+		Policies: s.Policies, MinExpiry: s.MinExpiry, MaxExpiry: s.MaxExpiry,
+	}}
+}
+
 func canonicalPolicies(in []ArchivePolicy) ([]ArchivePolicy, error) {
+	RegisterPolicies(in)
 	out := slices.Clone(in)
 	slices.SortFunc(out, func(a, b ArchivePolicy) int {
 		if a.Archive < b.Archive {

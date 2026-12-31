@@ -58,7 +58,7 @@ func TestOTLPGaugeGroupingWithReorderedAttributes(t *testing.T) {
 	if !ok || len(app.gauges) != 140 {
 		t.Fatalf("direct decode: ok=%v series=%d, want 140", ok, len(app.gauges))
 	}
-	compareOTLPReceivers(t, body, otlpProtobuf, "", OTLPOptions{})
+	compareOTLPReceivers(t, body, "", OTLPOptions{})
 
 	// A literal raw spelling and a normalized spelling can refer to the
 	// same Prometheus name. Preserve the converter's collision handling.
@@ -70,7 +70,7 @@ func TestOTLPGaugeGroupingWithReorderedAttributes(t *testing.T) {
 	if _, ok := decodeOTLPGauges(context.Background(), body, settings); ok {
 		t.Fatal("expected a normalized label collision to use the converter")
 	}
-	compareOTLPReceivers(t, body, otlpProtobuf, "", OTLPOptions{})
+	compareOTLPReceivers(t, body, "", OTLPOptions{})
 }
 
 func TestOTLPGaugeSeriesHashCollision(t *testing.T) {
@@ -112,14 +112,17 @@ func TestOTLPKnownLengthBodyRead(t *testing.T) {
 			req := &http.Request{Body: io.NopCloser(tc.reader), ContentLength: int64(len(body))}
 			got, err := readOTLPBody(nil, req, otlpProtobuf, "", tc.limit, nil)
 			var tooLarge *http.MaxBytesError
-			switch tc.wantErr.(type) {
-			case *http.MaxBytesError:
-				if !errors.As(err, &tooLarge) || tooLarge.Limit != tc.limit {
-					t.Fatalf("expected limit error for %d bytes, got %v", tc.limit, err)
-				}
-			default:
-				if !errors.Is(err, tc.wantErr) || !bytes.Equal(got, body) {
-					t.Fatalf("read returned %d bytes, %v", len(got), err)
+			{
+				var errCase0 *http.MaxBytesError
+				switch {
+				case errors.As(tc.wantErr, &errCase0):
+					if !errors.As(err, &tooLarge) || tooLarge.Limit != tc.limit {
+						t.Fatalf("expected limit error for %d bytes, got %v", tc.limit, err)
+					}
+				default:
+					if !errors.Is(err, tc.wantErr) || !bytes.Equal(got, body) {
+						t.Fatalf("read returned %d bytes, %v", len(got), err)
+					}
 				}
 			}
 		})

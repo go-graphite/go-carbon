@@ -17,9 +17,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2core"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/go-graphite/go-carbon/internal/prompart"
-	"github.com/go-graphite/go-carbon/internal/v2core"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 type partSnapshot struct {

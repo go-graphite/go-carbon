@@ -13,11 +13,11 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
-	"github.com/go-graphite/go-carbon/internal/v2convert"
-	"github.com/go-graphite/go-carbon/internal/v2core"
-	"github.com/go-graphite/go-carbon/internal/v2daemon"
-	"github.com/go-graphite/go-carbon/internal/v2part"
-	"github.com/go-graphite/go-carbon/internal/v2recv"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2convert"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2core"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2recv"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-whisper"
 )
@@ -95,7 +95,7 @@ func TestParityReportsValueAndMissingName(t *testing.T) {
 	native, classic := makeParityFixture(t)
 	var out, stderr bytes.Buffer
 	args := []string{"-root", native, "-whisper", classic, "-now", fmt.Sprint(fixtureNow)}
-	must(t, run(t.Context(), args, &out, &stderr))
+	must(t, runNative(t.Context(), args, &out, &stderr))
 	var result parityResult
 	must(t, json.Unmarshal(out.Bytes(), &result))
 	if result.ComparedNames != 1 || result.Slots != 12 || result.Occupied != 1 || result.SlotDiffs != 0 {
@@ -105,7 +105,7 @@ func TestParityReportsValueAndMissingName(t *testing.T) {
 	writeFixtureWhisper(t, filepath.Join(classic, "example", "metric.wsp"), math.Copysign(0, -1))
 	writeFixtureWhisper(t, filepath.Join(classic, "only", "classic.wsp"), 2)
 	out.Reset()
-	if err := run(t.Context(), args, &out, &stderr); err == nil {
+	if err := runNative(t.Context(), args, &out, &stderr); err == nil {
 		t.Fatal("parity accepted a changed value and an absent native name")
 	}
 	must(t, json.Unmarshal(out.Bytes(), &result))

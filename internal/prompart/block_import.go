@@ -14,7 +14,7 @@ import (
 	"runtime"
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/go-graphite/go-carbon/internal/v2root"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/index"
@@ -269,16 +269,17 @@ func importBatchParts(ctx context.Context, root *os.Root, src sourceBlock, desc 
 		span, found := saved[first]
 		var report ImportReport
 		var err error
-		if found {
+		switch {
+		case found:
 			if span.End-first > uint64(len(refs)) {
 				return nil, 0, errors.New("sealed checkpoint crosses a source batch boundary")
 			}
 			src.refs = refs[:int(span.End-first)]
 			report, err = reuseImportedPart(ctx, root, src, desc, span, limit, indexes)
 			reused++
-		} else if complete {
+		case complete:
 			return nil, 0, errors.New("completed inventory is missing a source range")
-		} else {
+		default:
 			src.refs = refs
 			span.First = first
 			report, err = stagePart(ctx, root, desc, src, limit, indexes, func(n int) string {

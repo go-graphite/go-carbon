@@ -1,451 +1,318 @@
 package v2core
 
 import (
-	"bytes"
-	"errors"
+	"context"
+	"encoding/binary"
 	"fmt"
-	"maps"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/partsformat"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
-	"github.com/go-graphite/go-carbon/internal/v2convert"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	whisper "github.com/go-graphite/go-whisper"
 )
 
-type rollupFixture struct {
-	source, root string
-	plan         v2convert.Plan
-	metrics      []chunkstore.Snapshot
+func rollupTestPolicy(t *testing.T, name, def string, method sealrollup.Method, xff float32) (RollupPolicy, []byte) {
+	t.Helper()
+	p := RollupPolicy{Name: partsformat.ID(name), Group: "test", Config: sealrollup.Config{Method: method, XFilesFactor: xff}}
+	for _, r := range whisper.MustParseRetentionDefs(def) {
+		p.Config.Archives = append(p.Config.Archives, sealrollup.Archive{Step: int64(r.SecondsPerPoint()), Count: int64(r.NumberOfPoints())})
+	}
+	encoded, err := EncodeRollupPolicy(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, encoded
 }
 
-func makeRollupFixture(t *testing.T, n int) rollupFixture {
-	t.Helper()
-	dir := t.TempDir()
-	f := rollupFixture{source: filepath.Join(dir, "checkpoint"), root: filepath.Join(dir, "owner")}
-	month := time.Date(2024, time.February, 1, 0, 0, 0, 0, time.UTC).Unix()
-	now := month + 128
-	store, err := chunkstore.Open(filepath.Join(dir, "writer"), chunkstore.Options{
-		ExactBlocks: true, Now: func() time.Time { return time.Unix(now, 0) },
-	})
-	check(t, err)
-	var names []string
-	for i := range n {
-		grid := [][3]int{{1, 5, 20}, {2, 8, 32}, {5, 15, 60}}[i%3]
-		r := []chunkstore.Retention{{Step: grid[0], Count: 512}, {Step: grid[1], Count: 384}, {Step: grid[2], Count: 192}}
-		name := fmt.Sprintf("fixture.rollup.%02d", i)
-		names = append(names, name)
-		method := chunkstore.AggregationMethod(1 + i%6)
-		s := chunkstore.Snapshot{Metadata: chunkstore.Metadata{MetricConfig: chunkstore.MetricConfig{
-			Name: name, Retentions: r, AggregationMethod: method, XFilesFactor: 0.5,
-		}}}
-		for _, arc := range r {
-			s.Archives = append(s.Archives, chunkstore.Archive{Retention: arc})
-		}
-		for j := -2 * grid[2]; j < 2*grid[2]; j += grid[0] {
-			if j%7 != 2 {
-				value := float64((j+3)%13 - i)
-				if j%11 == 0 {
-					value = math.Copysign(0, -1)
-				}
-				s.Archives[0].Points = append(s.Archives[0].Points, chunkstore.Point{Timestamp: month + int64(j), Value: value})
+func TestCoreRollupClassicRestart(t *testing.T) {
+	t.Parallel()
+	for _, def := range []string{"1s:1d", "1s:1d,1m:30d,1h:1y,1d:10y", "1m:30d,1h:1y,1d:10y", "1m:14d,30m:2y"} {
+		for method := sealrollup.Average; method <= sealrollup.First; method++ {
+			for _, xff := range []float32{0, .5, 1} {
+				t.Run(fmt.Sprintf("%s/%d/%g", def, method, xff), func(t *testing.T) {
+					t.Parallel()
+					policy, encoded := rollupTestPolicy(t, "test.metric", def, method, xff)
+					clock := int64(1794700800)
+					root := t.TempDir()
+					path := filepath.Join(t.TempDir(), "classic.wsp")
+					classic, err := whisper.CreateWithOptions(path, whisper.MustParseRetentionDefs(def), whisper.AggregationMethod(method), xff, &whisper.Options{Sparse: true, Now: func() time.Time { return time.Unix(clock, 0) }})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer classic.Close()
+					// Existing engine supplies the independent creation/activity/revision oracle.
+					native, err := chunkstore.Open("native", chunkstore.Options{ExactBlocks: true, Now: func() time.Time { return time.Unix(clock, 0) }, CacheSize: 1 << 20, MemTableSize: 1 << 20}.WithFS(vfs.NewMem()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer native.Close()
+					cfgNative := chunkstore.MetricConfig{Name: "test.metric", AggregationMethod: chunkstore.AggregationMethod(method), XFilesFactor: xff}
+					for _, a := range policy.Config.Archives {
+						cfgNative.Retentions = append(cfgNative.Retentions, chunkstore.Retention{Step: int(a.Step), Count: int(a.Count)})
+					}
+					if _, err = native.Create(context.Background(), cfgNative); err != nil {
+						t.Fatal(err)
+					}
+					cfg := coreTestConfig()
+					cfg.Shards = 1
+					cfg.Producers = 1
+					cfg.Rollups = true
+					cfg.MaxRows = 1024
+					cfg.SealInterval, cfg.MaintenanceInterval = time.Hour, time.Hour
+					core, err := Open(root, cfg, Hooks{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() {
+						if core != nil {
+							_ = core.Close()
+						}
+					}()
+					step := policy.Config.Archives[0].Step
+					start := clock - 120*step
+					var dense []Row
+					for i := int64(0); i < 90; i++ {
+						dense = append(dense, Row{ID: 7, Time: start + i*step, Bits: math.Float64bits(float64(i%17) - 8), Seq: uint64(i + 1)})
+					}
+					bits := []uint64{0x7ff8000000000042, 1 << 63, 0, 0x7ff0000000000000, 0xfff0000000000000, 1}
+					late := []Row{{ID: 7, Time: start + step, Bits: math.Float64bits(7), Seq: 100}, {ID: 7, Time: start + step, Bits: math.Float64bits(9), Seq: 101}}
+					for i, b := range bits {
+						late = append(late, Row{ID: 7, Time: start + int64(i+2)*step, Bits: b, Seq: uint64(i + 102)})
+					}
+					advance := policy.Config.Archives[0].Step * policy.Config.Archives[0].Count
+					groups := [][]Row{dense, late, {{ID: 7, Time: start + advance, Bits: math.Float64bits(17), Seq: 201}}, {{ID: 7, Time: start + step, Bits: math.Float64bits(127), Seq: 202}}, {{ID: 7, Time: clock - 2*step, Bits: math.Float64bits(11), Seq: 203}}}
+					clocks := []int64{clock, clock, clock + advance, clock + advance, clock - 10*step}
+					archiveClock := int64(0)
+					for i, rows := range groups {
+						clock = clocks[i]
+						archiveClock = max(archiveClock, clock)
+						ptrs := make([]*whisper.TimeSeriesPoint, len(rows))
+						np := make([]chunkstore.Point, len(rows))
+						for j, p := range rows {
+							ptrs[j] = &whisper.TimeSeriesPoint{Time: int(p.Time), Value: math.Float64frombits(p.Bits)}
+							np[j] = chunkstore.Point{Timestamp: p.Time, Value: math.Float64frombits(p.Bits)}
+						}
+						if err = classic.UpdateMany(ptrs); err != nil {
+							t.Fatal(err)
+						}
+						if err = native.UpdateMany(context.Background(), "test.metric", np); err != nil {
+							t.Fatal(err)
+						}
+						if err = core.AppendBatchesPipelined(0, []Batch{{ID: 7, Order: uint64(i + 1), Clock: clock, Policy: encoded, Points: rows}}, uint64(i+1), false); err != nil {
+							t.Fatal(err)
+						}
+						// Original grouping stays unchanged while seal and restart cuts vary.
+						if i%2 == 0 || i == len(groups)-1 {
+							if err = core.AppendBatches(0, nil, uint64(i+1), true); err != nil {
+								t.Fatal(err)
+							}
+							snap := core.DBs()[0].NewSnapshot()
+							err = ScanRollups(snap, func(p RollupPolicy, m RollupMetadata, records []sealrollup.Record) error {
+								checkCoreClassicSlots(t, path, p.Config, records, archiveClock)
+								for _, span := range []int64{120 * step, p.Config.Archives[0].Step*p.Config.Archives[0].Count + step} {
+									from, until := clock-span, clock
+									series, err := classic.Fetch(int(from), int(until))
+									if err != nil {
+										return err
+									}
+									if series == nil {
+										continue
+									}
+									archive := 0
+									for archive < len(p.Config.Archives)-1 && p.Config.Archives[archive].Step*p.Config.Archives[archive].Count < clock-max(from, clock-p.Config.Archives[len(p.Config.Archives)-1].Step*p.Config.Archives[len(p.Config.Archives)-1].Count) {
+										archive++
+									}
+									lookup := map[int64]uint64{}
+									for _, r := range records {
+										if r.Archive == archive {
+											lookup[r.Sample.Time] = r.Sample.Bits
+										}
+									}
+									for j, value := range series.Values() {
+										stamp := int64(series.FromTime() + j*series.Step())
+										// A rewound classic clock still renders slots v2 retired.
+										if rollupRecordExpiry(p.Config, sealrollup.Record{Delta: sealrollup.Delta{Archive: archive, Sample: sealrollup.Sample{Time: stamp}}}) < archiveClock {
+											continue
+										}
+										bits, ok := lookup[stamp]
+										if !ok {
+											bits = math.Float64bits(math.NaN())
+										}
+										if bits != math.Float64bits(value) {
+											t.Fatalf("render archive%d at%d classic%x core%x", archive, stamp, math.Float64bits(value), bits)
+										}
+									}
+								}
+								ns, err := native.Snapshot(context.Background(), "test.metric")
+								if err != nil {
+									return err
+								}
+								if m.Revision != ns.Metadata.Revision || m.LastUpdate != ns.Metadata.LastUpdate.UnixNano() {
+									t.Fatalf("activity got revision%d last%d want revision%d last%d", m.Revision, m.LastUpdate, ns.Metadata.Revision, ns.Metadata.LastUpdate.UnixNano())
+								}
+								if m.Frontier.Order != uint64(i+1) {
+									t.Fatal("lost original order", m)
+								}
+								return nil
+							})
+							_ = snap.Close()
+							if err != nil {
+								t.Fatal(err)
+							}
+							if err = core.Close(); err != nil {
+								t.Fatal(err)
+							}
+							core = nil
+							if i < len(groups)-1 {
+								core, err = Open(root, cfg, Hooks{})
+								if err != nil {
+									t.Fatal(err)
+								}
+							}
+						}
+					}
+				})
 			}
 		}
-		_, err := store.CreateFromSnapshot(t.Context(), s)
-		check(t, err)
-		f.metrics = append(f.metrics, s)
 	}
-	check(t, store.Flush())
-	check(t, store.Checkpoint(f.source))
-	check(t, store.Close())
-	f.plan = checkpointPlan(t, f.source, names, now)
-	f.convert(t, f.root, "")
-	return f
 }
 
-func (f rollupFixture) convert(t *testing.T, root, policy string) {
+// Classic keeps expired slots physically; v2 age retirement may drop them, or
+// expose an older copy, once their expiry precedes the durable ArchiveClock.
+// Neither is readable, so only retained slots are compared.
+func checkCoreClassicSlots(t *testing.T, path string, c sealrollup.Config, records []sealrollup.Record, archiveClock int64) {
 	t.Helper()
-	plan := f.plan
-	plan.RollupPolicy = policy
-	export, dict := root+"-export", root+"-dict"
-	_, err := v2convert.ConvertWithKeyPolicy(t.Context(), f.source, export, dict, v2convert.DenseLayout, v2convert.PackedKeys, plan, 8<<20)
-	check(t, err)
-	check(t, BootstrapWithKeyPolicy(t.Context(), root, export, dict, v2convert.PackedKeys))
-}
-
-type rollupTestKey struct {
-	name    string
-	archive uint32
-	time    int64
-}
-
-func projectedRollups(t *testing.T, s *Snapshot, names []string, group v2part.Group) (int64, map[rollupTestKey]uint64) {
-	t.Helper()
-	out := make(map[rollupTestKey]uint64)
-	byID := make(map[uint64]string, len(names))
-	for _, name := range names {
-		id, ok, err := s.PackedID(group, name)
-		check(t, err)
-		if !ok {
-			t.Fatalf("no ID for %q", name)
-		}
-		byID[id] = name
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	through, err := s.ScanRollups(t.Context(), func(c RollupCell) error {
-		k := rollupTestKey{byID[c.ID], c.Archive, c.Time}
-		if _, ok := out[k]; ok || k.name == "" {
-			return fmt.Errorf("duplicate or foreign rollup cell %+v", k)
+	type key struct {
+		a    int
+		slot int64
+	}
+	stored := map[key]sealrollup.Record{}
+	for _, r := range records {
+		stored[key{r.Archive, r.Slot}] = r
+	}
+	seen := 0
+	for ai, a := range c.Archives {
+		off := int(binary.BigEndian.Uint32(data[16+ai*12:]))
+		raw := data[off : off+int(a.Count)*12]
+		for i := 0; i < len(raw); i += 12 {
+			ts := int64(binary.BigEndian.Uint32(raw[i:]))
+			if ts == 0 {
+				continue
+			}
+			bits := binary.BigEndian.Uint64(raw[i+4:])
+			slot := (ts / a.Step) % a.Count
+			expired := func(ts int64) bool {
+				return rollupRecordExpiry(c, sealrollup.Record{Delta: sealrollup.Delta{Archive: ai, Sample: sealrollup.Sample{Time: ts}}}) < archiveClock
+			}
+			r, ok := stored[key{ai, slot}]
+			if expired(ts) && (!ok || expired(r.Sample.Time)) {
+				delete(stored, key{ai, slot})
+				continue
+			}
+			if !ok || r.Sample.Time != ts || r.Sample.Bits != bits {
+				t.Fatalf("archive%d slot%d classic(%d,%x) core%+v", ai, slot, ts, bits, r)
+			}
+			seen++
 		}
-		out[k] = c.Bits
+	}
+	if seen != len(stored) {
+		t.Fatalf("occupied core slots%d classic%d", len(stored), seen)
+	}
+}
+
+func TestCoreRollupFailureDoesNotPublish(t *testing.T) {
+	policy, encoded := rollupTestPolicy(t, "test.metric", "1s:120,1m:1d", sealrollup.Sum, 0)
+	r := newCoreRollups()
+	valid := Batch{ID: 7, Order: 1, Clock: 10000, Policy: encoded, Points: []Row{{ID: 7, Time: 9990, Bits: math.Float64bits(1), Seq: 1}}}
+	plan, err := r.plan(SealInput{Batches: []Batch{valid}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Interned immutable definitions may be shared before ingest. Mutable
+	// slots/frontiers are published only by the successful commit callback.
+	if len(rollupTestIDs(r)) != 0 {
+		t.Fatal("planner published before ingest")
+	}
+	if plan.Abort != nil {
+		plan.Abort()
+	}
+	if len(rollupTestIDs(r)) != 0 {
+		t.Fatal("abort published state")
+	}
+	plan, err = r.plan(SealInput{Batches: []Batch{valid}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.Commit()
+	before := r.metaOf(7)
+	changed := policy
+	changed.Config.Method = sealrollup.Max
+	wrong, err := EncodeRollupPolicy(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []Batch{valid, {ID: 7, Order: 2, Clock: 10000, Policy: wrong, Points: valid.Points}, {ID: 8, Order: 2, Clock: 10000, Policy: encoded, Points: []Row{{ID: 8, Time: -1}}}} {
+		if _, err = r.plan(SealInput{Batches: []Batch{bad}}); err == nil {
+			t.Fatal("invalid application accepted")
+		}
+		if r.metaOf(7).Frontier != before.Frontier || r.metaOf(7).Revision != before.Revision || len(rollupTestIDs(r)) != 1 {
+			t.Fatal("failed planner changed durable view")
+		}
+	}
+}
+
+func TestCoreRollupIngestFailureDoesNotPublish(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	dir := filepath.Join(root, "db")
+	db, err := pebble.Open(dir, &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = pebble.Open(dir, &pebble.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r := newCoreRollups()
+	_, policy := rollupTestPolicy(t, "test.metric", "1s:120,1m:1d", sealrollup.Sum, 0)
+	cfg := coreTestConfig()
+	cfg.Shards = 1
+	cfg.Producers = 1
+	owner := &coreOwner{db: db, dir: root, cfg: cfg, plan: r.planParts, partSource: v2part.Provenance{Incarnation: v2part.PartID{1}, Stream: "test"}}
+	rows := []Row{{ID: 7, Time: 9990, Bits: math.Float64bits(3), Seq: 1}}
+	batches := []Batch{{ID: 7, Order: 1, Clock: 10000, Policy: policy, Points: rows}}
+	if _, err = owner.sealBatches(rows, len(rows), rows[0].Time, PendingBatches(batches), Frontier{Version: 1, Config: cfg, Cursors: []uint64{1}, NextPart: 1}, nil); err == nil {
+		t.Fatal("read-only ingest succeeded")
+	}
+	if len(rollupTestIDs(r)) != 0 {
+		t.Fatal("ingest failure published slots/frontier/activity")
+	}
+	snapshot := db.NewSnapshot()
+	defer snapshot.Close()
+	if err = ScanRollups(snapshot, func(RollupPolicy, RollupMetadata, []sealrollup.Record) error {
+		t.Fatal("failed ingest persisted archives")
 		return nil
-	})
-	check(t, err)
-	return through, out
-}
-
-func rollupOptions(through int64, batches int) MaintenanceOptions {
-	return MaintenanceOptions{MaxPartBytes: 8 << 20, Rollup: &RollupOptions{Through: through, Workers: 4, MaxBatches: batches}}
-}
-
-func testWhisperRollups(t *testing.T, f rollupFixture) map[rollupTestKey]uint64 {
-	t.Helper()
-	out := make(map[rollupTestKey]uint64)
-	for i, m := range f.metrics {
-		var retentions []whisper.Retention
-		for _, a := range m.Archives {
-			retentions = append(retentions, whisper.NewRetention(a.Retention.Step, a.Retention.Count))
-		}
-		w, err := whisper.CreateWithOptions(filepath.Join(t.TempDir(), "oracle.wsp"), whisper.NewRetentionsNoPointer(retentions),
-			whisper.AggregationMethod(m.Metadata.AggregationMethod), m.Metadata.XFilesFactor, &whisper.Options{
-				Sparse: true, Now: func() time.Time { return time.Unix(f.plan.Now, 0) },
-			})
-		check(t, err)
-		var points []*whisper.TimeSeriesPoint
-		for _, p := range m.Archives[0].Points {
-			points = append(points, &whisper.TimeSeriesPoint{Time: int(p.Timestamp), Value: p.Value})
-		}
-		check(t, w.UpdateMany(points))
-		for a := 1; a < len(m.Archives); a++ {
-			coarse, err := w.ArchivePoints(a)
-			check(t, err)
-			for _, p := range coarse {
-				if int64(p.Time+m.Archives[a].Retention.Step) > f.plan.Now {
-					continue
-				}
-				out[rollupTestKey{f.plan.Names[i], uint32(a), int64(p.Time)}] = math.Float64bits(p.Value)
-			}
-		}
-		check(t, w.Close())
+	}); err != nil {
+		t.Fatal(err)
 	}
-	return out
-}
-
-func TestNativeRollupDifferential(t *testing.T) {
-	f := makeRollupFixture(t, 12)
-	converted := filepath.Join(t.TempDir(), "classic")
-	f.convert(t, converted, v2convert.ClassicClosed)
-	classic := make(map[rollupTestKey]uint64)
-	for key, value := range ownerRows(t, openSnapshot(t, converted)) {
-		k, err := v2part.Decode([]byte(key))
-		check(t, err)
-		if k.Archive > 0 && k.Archive != v2part.MetadataArchive {
-			p, _, _, err := sealrollup.ReadRecord(value)
-			check(t, err)
-			classic[rollupTestKey{string(k.Metric), k.Archive, p.Time}] = p.Bits
-		}
-	}
-	whisper := testWhisperRollups(t, f)
-	if len(classic) == 0 || !maps.Equal(classic, whisper) {
-		t.Fatalf("converter and Whisper differ: converter %d, Whisper %d", len(classic), len(whisper))
-	}
-
-	progress := runMaintenance(t, f.root, rollupOptions(f.plan.Now, 1)).Rollup
-	if progress.Complete || progress.Batches != 1 || progress.Chunks < 2 || progress.Windows == 0 {
-		t.Fatalf("expected a partitioned progress checkpoint: %+v", progress)
-	}
-	saved := filepath.Join(t.TempDir(), "partial")
-	readReplay(t, f.root, saved)
-	final := runMaintenance(t, saved, rollupOptions(f.plan.Now, 0)).Rollup
-	if !final.Complete || final.Cursor <= progress.Cursor || final.Batches != 1 || final.Windows+progress.Windows != len(classic) {
-		t.Fatalf("resume did not write exactly the remaining cells: start %+v, end %+v", progress, final)
-	}
-	s := openSnapshot(t, saved)
-	fence, actual := projectedRollups(t, s, f.plan.Names, f.plan.Group)
-	if fence != f.plan.Now || !maps.Equal(classic, actual) {
-		t.Fatalf("owner and converter differ at %d: owner %d, converter %d", fence, len(actual), len(classic))
-	}
-	// The finished snapshot remains independently readable on reopen.
-	complete := filepath.Join(t.TempDir(), "complete")
-	check(t, s.Save(t.Context(), complete))
-	reopened, savedCells := projectedRollups(t, openSnapshot(t, complete), f.plan.Names, f.plan.Group)
-	if reopened != fence || !maps.Equal(actual, savedCells) {
-		t.Fatal("snapshot changed the completed rollup checkpoint")
-	}
-}
-
-func TestNativeRollupActiveWindow(t *testing.T) {
-	f := makeRollupFixture(t, 1)
-	now := f.plan.Now
-	runMaintenance(t, f.root, rollupOptions(now, 0))
-	data, _, _ := maintenanceView(t, f.root)
-	var key v2part.Key
-	for raw := range data {
-		k, err := v2part.Decode([]byte(raw))
-		check(t, err)
-		if k.Partition == v2part.MonthPartition(now) && k.Archive == 0 {
-			key = k
-			break
-		}
-	}
-	if key.Metric == "" {
-		t.Fatal("missing fixture scope")
-	}
-	var arrivals []v2part.Row
-	for i, offset := range []int64{-1, 0, 1} {
-		stamp := now + offset
-		key.BlockStart = stamp % 512
-		encoded, err := partsformat.Encode(key)
-		check(t, err)
-		point := sealrollup.Sample{Time: stamp, Bits: math.Float64bits(float64(i + 1))}
-		arrivals = append(arrivals, v2part.Row{Key: encoded, Value: sealrollup.EncodeRecord(point, 11)})
-	}
-	commitReplayRows(t, f.root, arrivals...)
-	want := rollupTestKey{f.plan.Names[0], 1, now - now%5}
-	owner, err := OpenMaintenance(t.Context(), f.root)
-	check(t, err)
-	defer func() { check(t, owner.Close()) }()
-	pinned, err := owner.Snapshot()
-	check(t, err)
-	defer func() { check(t, pinned.Close()) }()
-
-	first, err := owner.Maintain(t.Context(), rollupOptions(now, 0))
-	check(t, err)
-	if first.ScopesCompacted == 0 || !first.Rollup.Complete {
-		t.Fatalf("pending input was not compacted before seal: %+v", first)
-	}
-	current, err := owner.Snapshot()
-	check(t, err)
-	_, cells := projectedRollups(t, current, f.plan.Names, f.plan.Group)
-	if _, early := cells[want]; early {
-		t.Fatal("active coarse window appeared before its end")
-	}
-	rows := ownerRows(t, current)
-	check(t, current.Close())
-	for _, a := range arrivals {
-		if !bytes.Equal(rows[string(a.Key)], a.Value) {
-			t.Fatal("maintenance lost an active-window arrival")
-		}
-	}
-
-	next := want.time + 5
-	_, err = owner.Maintain(t.Context(), rollupOptions(next, 0))
-	check(t, err)
-	current, err = owner.Snapshot()
-	check(t, err)
-	fence, cells := projectedRollups(t, current, f.plan.Names, f.plan.Group)
-	check(t, current.Close())
-	if fence != next || cells[want] != math.Float64bits(2) {
-		t.Fatalf("closing window: fence %d, coarse value %g", fence, math.Float64frombits(cells[want]))
-	}
-	earlier, old := projectedRollups(t, pinned, f.plan.Names, f.plan.Group)
-	if _, exists := old[want]; earlier != now || exists {
-		t.Fatal("pinned checkpoint changed after publication")
-	}
-	check(t, pinned.Close())
-	retry, err := owner.Maintain(t.Context(), rollupOptions(next, 0))
-	check(t, err)
-	if retry.Rollup.Batches != 0 || retry.Rollup.Windows != 0 || !retry.Rollup.Complete || retry.DeferredFiles != 0 {
-		t.Fatalf("repeat was not a no-op after reclaim: %+v", retry)
-	}
-
-	// Fine retention has passed, but the committed coarse winner still
-	// supplies the wider archive on the next checkpoint.
-	_, err = owner.Maintain(t.Context(), rollupOptions(next+520, 0))
-	check(t, err)
-	current, err = owner.Snapshot()
-	check(t, err)
-	_, carried := projectedRollups(t, current, f.plan.Names, f.plan.Group)
-	check(t, current.Close())
-	if carried[want] != cells[want] {
-		t.Fatal("advancing the fence dropped a closed cell still in the coarse archive")
-	}
-}
-
-func TestNativeRollupSupersedesStaleProgress(t *testing.T) {
-	f := makeRollupFixture(t, 9)
-	now, next := f.plan.Now, f.plan.Now+120
-	runMaintenance(t, f.root, rollupOptions(now, 0))
-	first := runMaintenance(t, f.root, rollupOptions(next, 1)).Rollup
-	if first.Complete || first.Chunks == 0 {
-		t.Fatalf("expected a staged generation: %+v", first)
-	}
-
-	owner, err := OpenReadOnly(t.Context(), f.root)
-	check(t, err)
-	var obsolete []string
-	for _, chunk := range owner.rollups.building {
-		obsolete = append(obsolete, filepath.Join(f.root, chunk.file().path()))
-	}
-	s, err := owner.Snapshot()
-	check(t, err)
-	fence, cells := projectedRollups(t, s, f.plan.Names, f.plan.Group)
-	if fence != now || len(cells) == 0 {
-		t.Fatal("staged generation replaced the last complete checkpoint")
-	}
-
-	// Choose a fine archive in the committed prefix of the new generation.
-	rows := ownerRows(t, s)
-	var key v2part.Key
-	for raw := range rows {
-		k, err := v2part.Decode([]byte(raw))
-		check(t, err)
-		if k.Archive != 0 || k.Partition != v2part.MonthPartition(now) {
-			continue
-		}
-		id, ok, err := s.PackedID(f.plan.Group, string(k.Metric))
-		check(t, err)
-		if ok && id <= first.Cursor {
-			key = k
-			break
-		}
-	}
-	check(t, s.Close())
-	check(t, owner.Close())
-	if key.Metric == "" {
-		t.Fatal("fixture has no fine key in the committed prefix")
-	}
-	var policy chunkstore.MetricConfig
-	for _, m := range f.metrics {
-		if m.Metadata.Name == string(key.Metric) {
-			policy = m.Metadata.MetricConfig
-			break
-		}
-	}
-	fine, coarse := policy.Retentions[0], policy.Retentions[1]
-	step := int64(coarse.Step)
-	start := now - now%step + step
-	var arrivals []v2part.Row
-	for stamp := start; stamp < start+step; stamp += int64(fine.Step) {
-		key.BlockStart = stamp / int64(fine.Step) % int64(fine.Count)
-		raw, err := partsformat.Encode(key)
-		check(t, err)
-		point := sealrollup.Sample{Time: stamp, Bits: math.Float64bits(2)}
-		arrivals = append(arrivals, v2part.Row{Key: raw, Value: sealrollup.EncodeRecord(point, 11)})
-	}
-	commitReplayRows(t, f.root, arrivals...)
-	restart := runMaintenance(t, f.root, rollupOptions(next, 1))
-	if restart.ScopesCompacted == 0 || restart.Rollup.Complete || restart.Rollup.Cursor != first.Cursor {
-		t.Fatalf("changed input did not restart from the first batch: %+v", restart)
-	}
-	for _, path := range obsolete {
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("stale staged chunk was not reclaimed: %v", err)
-		}
-	}
-
-	runMaintenance(t, f.root, rollupOptions(next, 0))
-	fence, cells = projectedRollups(t, openSnapshot(t, f.root), f.plan.Names, f.plan.Group)
-	want := float64(2)
-	if policy.AggregationMethod == chunkstore.Sum {
-		want *= float64(len(arrivals))
-	}
-	if fence != next || cells[rollupTestKey{policy.Name, 1, start}] != math.Float64bits(want) {
-		t.Fatal("restarted checkpoint omitted an arrival in the old prefix")
-	}
-}
-
-func TestNativeRollupCrash(t *testing.T) {
-	if root := os.Getenv("NATIVE_ROLLUP_CRASH_ROOT"); root != "" {
-		stop, err := strconv.Atoi(os.Getenv("NATIVE_ROLLUP_CRASH_STEP"))
-		check(t, err)
-		fence, err := strconv.ParseInt(os.Getenv("NATIVE_ROLLUP_CRASH_FENCE"), 10, 64)
-		check(t, err)
-		owner, err := OpenMaintenance(t.Context(), root)
-		check(t, err)
-		_, err = owner.maintain(t.Context(), maintenanceOptions{
-			MaintenanceOptions: rollupOptions(fence, 0),
-			now:                time.Now,
-			observe: func(step maintenanceStep) error {
-				if int(step) == stop {
-					return syscall.Kill(os.Getpid(), syscall.SIGKILL)
-				}
-				return nil
-			},
-		})
-		check(t, err)
-		t.Fatal("test process did not reach crash point")
-	}
-	f := makeRollupFixture(t, 9)
-	start := runMaintenance(t, f.root, rollupOptions(f.plan.Now, 1)).Rollup
-	prefix := openSnapshot(t, f.root)
-	control := filepath.Join(t.TempDir(), "control")
-	check(t, prefix.Save(t.Context(), control))
-	wantStats := runMaintenance(t, control, rollupOptions(f.plan.Now, 0)).Rollup
-	_, want := projectedRollups(t, openSnapshot(t, control), f.plan.Names, f.plan.Group)
-
-	for _, point := range []struct {
-		name string
-		step maintenanceStep
-	}{
-		{"chunks-written", rollupChunksWritten},
-		{"chunks-synced", rollupChunksSynced},
-		{"directory-synced", rollupDirectorySynced},
-		{"catalog-prepared", rollupCatalogPrepared},
-		{"checkpoint-committed", rollupCheckpointCommitted},
-	} {
-		t.Run(point.name, func(t *testing.T) {
-			// Save before pausing for parallel execution. A child in
-			// fork/exec can inherit a sibling's open lock even though
-			// Save has closed it by the time the sibling starts.
-			root := filepath.Join(t.TempDir(), "recover")
-			check(t, prefix.Save(t.Context(), root))
-			t.Parallel()
-			exe, err := os.Executable()
-			check(t, err)
-			cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestNativeRollupCrash$")
-			cmd.Env = append(os.Environ(), "NATIVE_ROLLUP_CRASH_ROOT="+root,
-				"NATIVE_ROLLUP_CRASH_STEP="+strconv.Itoa(int(point.step)), "NATIVE_ROLLUP_CRASH_FENCE="+strconv.FormatInt(f.plan.Now, 10))
-			output, err := cmd.CombinedOutput()
-			var exit *exec.ExitError
-			if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
-				t.Fatalf("worker did not die at %s: %v\n%s", point.name, err, output)
-			}
-			owner, err := OpenReadOnly(t.Context(), root)
-			check(t, err)
-			s, err := owner.Snapshot()
-			check(t, err)
-			fence, cells := projectedRollups(t, s, f.plan.Names, f.plan.Group)
-			check(t, s.Close())
-			committed := point.step == rollupCheckpointCommitted
-			if !committed && (fence != 0 || owner.meta.Rollups.Building.Cursor != start.Cursor || len(cells) != 0) {
-				t.Fatal("uncommitted output appeared after reopening")
-			}
-			if committed && (fence != f.plan.Now || !maps.Equal(cells, want)) {
-				t.Fatal("committed output did not survive reopen")
-			}
-			check(t, owner.Close())
-			retry := runMaintenance(t, root, rollupOptions(f.plan.Now, 0)).Rollup
-			// Peak worker overlap depends on scheduling. The retry must
-			// finish the same work with a valid peak, regardless of overlap.
-			wantRetry := *wantStats
-			wantRetry.PeakWorkers = retry.PeakWorkers
-			if !committed && (*retry != wantRetry || retry.PeakWorkers < 1 || retry.PeakWorkers > retry.WorkerLimit) ||
-				committed && (!retry.Complete || retry.Batches != 0 || retry.Windows != 0) {
-				t.Fatalf("retry differed from the completed prefix: got %+v want %+v", retry, wantStats)
-			}
-			fence, cells = projectedRollups(t, openSnapshot(t, root), f.plan.Names, f.plan.Group)
-			if fence != f.plan.Now || !maps.Equal(cells, want) {
-				t.Fatal("resumed output differs from uninterrupted checkpoint")
-			}
-		})
+	if _, closer, err := db.Get(coreMetaKey); err == nil {
+		_ = closer.Close()
+		t.Fatal("failed ingest persisted core frontier")
 	}
 }

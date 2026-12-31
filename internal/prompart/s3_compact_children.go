@@ -7,7 +7,7 @@ import (
 	"io/fs"
 	"iter"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 // The two current roots can differ when the primary has an unfinished

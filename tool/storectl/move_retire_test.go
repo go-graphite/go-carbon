@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/v2placement"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2placement"
 )
 
 func TestMoveRetireGraphiteReaderLease(t *testing.T) {

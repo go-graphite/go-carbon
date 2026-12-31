@@ -58,12 +58,13 @@ func (c *indexCursor) take(n int) ([]byte, error) {
 	if len(c.buf) < n {
 		var b []byte
 		var err error
-		if c.local != nil {
+		switch {
+		case c.local != nil:
 			b, err = c.local.read(c.ctx, c.pos-c.base, n)
-		} else if c.checksum != nil {
+		case c.checksum != nil:
 			c.hashConsumed()
 			b, err = c.object.get(c.ctx, c.pos, min(c.end-c.pos, scanBytes))
-		} else {
+		default:
 			b, err = c.object.page(c.ctx, c.pos)
 			if err == nil && len(b) < n {
 				b, err = c.object.read(c.ctx, c.pos, int64(n))

@@ -12,7 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 type catalogMount struct {
@@ -297,11 +297,12 @@ func (d *s3PublicationDiscovery) installCatalogMounts(ctx context.Context, r *Re
 	dynamic := uploads
 	known := make(map[[2]string]struct{})
 	for _, block := range r.blocks {
-		if block.publicationKey == "" {
+		switch {
+		case block.publicationKey == "":
 			static = append(static, block)
-		} else if !block.uploaded {
+		case !block.uploaded:
 			continue
-		} else {
+		default:
 			dynamic = append(dynamic, block)
 		}
 		if block.manifest.Block != "" {
@@ -320,7 +321,8 @@ func (d *s3PublicationDiscovery) installCatalogMounts(ctx context.Context, r *Re
 	slices.SortStableFunc(dynamic, func(a, b sealedBlock) int {
 		return strings.Compare(a.publicationKey, b.publicationKey)
 	})
-	r.blocks = append(static, dynamic...)
+	static = append(static, dynamic...)
+	r.blocks = static
 	r.catalogLease, r.catalogCoverageErr = lease, nil
 	r.versions = cacheVersions{enabled: r.versions.enabled}
 	r.unlockInventory()

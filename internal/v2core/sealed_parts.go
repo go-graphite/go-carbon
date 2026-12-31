@@ -3,192 +3,226 @@ package v2core
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"slices"
 
-	"github.com/go-graphite/go-carbon/internal/hostcapacity"
-	"github.com/go-graphite/go-carbon/internal/sealrollup"
+	"github.com/cockroachdb/pebble"
+	"github.com/go-graphite/go-carbon/internal/v2dict"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-var partStage = filepath.Join(firstOwner, "parts", ".compact-stage.sst")
+// Descriptor bindings live in the same atomic manifest edit as data/frontier.
+// Files created before a failed ingest are never visible through this namespace.
+var sealedPartPrefix = []byte{255, 'V', '2', 'P', 0}
 
-func partDigest(sum v2part.Digest) string { return hex.EncodeToString(sum[:]) }
-
-func partBinding(sum v2part.Digest) []byte {
-	return append(bytes.Clone(partPrefix), sum[:]...)
+func openPartSource(root, journal string, source v2part.Provenance) (v2part.Provenance, error) {
+	path := filepath.Join(root, "PARTSOURCE")
+	source.MinOrder, source.MaxOrder = 0, 0
+	if b, err := os.ReadFile(path); err == nil {
+		var old v2part.Provenance
+		if err = json.Unmarshal(b, &old); err != nil {
+			return source, err
+		}
+		if old.Incarnation == (v2part.PartID{}) || old.Stream == "" {
+			return source, errors.New("invalid persisted part source")
+		}
+		if source.Incarnation != (v2part.PartID{}) && source != old {
+			return source, errors.New("part source changed")
+		}
+		return old, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return source, err
+	}
+	if source.Incarnation == (v2part.PartID{}) && source.Stream == "" {
+		// JournalIdentity can be a shared configuration label. It must never
+		// make two independent roots claim the same original ordering stream.
+		if _, err := rand.Read(source.Incarnation[:]); err != nil {
+			return source, err
+		}
+		source.Stream = journal
+		if source.Stream == "" {
+			source.Stream = "offline"
+		}
+	}
+	if source.Incarnation == (v2part.PartID{}) || source.Stream == "" {
+		return source, errors.New("incomplete part source")
+	}
+	b, err := json.Marshal(source)
+	if err != nil {
+		return source, err
+	}
+	f, err := os.CreateTemp(root, ".PARTSOURCE-")
+	if err != nil {
+		return source, err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil {
+		// Publish only the fully synced identity. A partial initial write must
+		// not leave an unreadable PARTSOURCE that prevents journal recovery.
+		err = os.Link(f.Name(), path)
+	}
+	if err == nil {
+		err = SyncPartDirectory(root)
+	}
+	return source, err
 }
 
-func comparePartDigest(a, b part) int { return bytes.Compare(a.info.SHA256[:], b.info.SHA256[:]) }
+type sealedPartBinding struct {
+	Key, Value []byte
+	descriptor *v2part.Descriptor
+}
 
-// An unpublished digest link can outlive a crash. The durable stage link
-// proves that this operation created it. Never sweep unknown SST paths.
-func (e *Engine) clearPartStage(ctx context.Context) error {
-	dir := filepath.Dir(partStage)
-	st, err := e.root.Lstat(dir)
+func parseSealedBinding(key string, value []byte) (*v2part.Descriptor, error) {
+	d, err := v2part.ParseDescriptor(value)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if !st.IsDir() {
-		return errors.New("native parts path must be a directory")
+	if len(key) != len(sealedPartPrefix)+len(d.SHA256) || key[len(sealedPartPrefix):] != string(d.SHA256[:]) {
+		return nil, errors.New("sealed descriptor binding mismatch")
 	}
-	st, err = e.root.Lstat(partStage)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !st.Mode().IsRegular() {
-		return errors.New("native part stage must be a regular file")
-	}
-	_, digest, err := v2part.FingerprintFile(ctx, e.root, partStage)
-	if err != nil {
-		return err
-	}
-	file := retiredFile{retiredPart, partDigest(digest)}
-	path := file.path()
-	_, live := e.files[path]
-	if !live && e.retired[file] == 0 {
-		info, err := e.root.Lstat(path)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-		case err != nil:
+	return &d, nil
+}
+
+func stageSealBindings(batch *pebble.Batch, bindings []sealedPartBinding, meta []byte) error {
+	for _, b := range bindings {
+		if err := batch.Set(b.Key, b.Value, nil); err != nil {
 			return err
-		case os.SameFile(st, info):
-			if err := e.root.Remove(path); err != nil {
-				return err
-			}
-			// Persist the removal before dropping its proof.
-			if err := syncL0Dir(ownerL0FS{e.root}, dir); err != nil {
-				return err
-			}
 		}
 	}
-	if err := e.root.Remove(partStage); err != nil {
-		return err
-	}
-	return syncL0Dir(ownerL0FS{e.root}, dir)
+	return batch.Set(coreMetaKey, meta, nil)
 }
 
-func (e *Engine) stageCompactedPart(ctx context.Context, old part, opts maintenanceOptions) (part, error) {
-	// Leave most available space for the owner and other filesystem users.
-	free, _, err := hostcapacity.DiskSpace(e.path)
+// retainSealedPart links a synced part into dir/parts and writes its sidecar.
+// The caller syncs dir/parts once (syncRetainedParts) before it binds any
+// returned descriptor; the owner open made the parts/ entry itself durable.
+func retainSealedPart(dir, path string, d v2part.Descriptor) (sealedPartBinding, []string, error) {
+	var saved []string
+	b, err := d.MarshalBinary()
 	if err != nil {
-		return part{}, err
+		return sealedPartBinding{}, saved, err
 	}
-	limit := min(opts.MaxPartBytes, free/4)
-	if limit == 0 {
-		return part{}, v2part.ErrPartLimit
-	}
-	d, err := v2part.ParseDescriptor(old.raw)
+	key := partBinding(sealedPartPrefix, d.SHA256)
+	descriptor, err := parseSealedBinding(string(key), b)
 	if err != nil {
-		return part{}, err
+		return sealedPartBinding{}, saved, err
 	}
-	d.Encoding = v2part.DenseEncoding
-	d.VShards = nil
-	coverage, source := d.Coverage, d.Source
-	policies := make(map[archiveDefinition]bool, len(coverage.Policies))
-	for _, p := range coverage.Policies {
-		policies[archiveDefinition{p.Archive, p.Digest}] = true
+	parts := filepath.Join(dir, "parts")
+	if err = os.MkdirAll(parts, 0750); err != nil {
+		return sealedPartBinding{}, saved, err
 	}
-	// The catalog owns policy bindings even when replay adds a row for a
-	// metric with no envelope in this particular scope.
-	var extra []v2part.ArchivePolicy
-	var shards [v2part.VirtualShards]bool
-	sealed, err := v2part.StageDenseArchive(ctx, e.root, partStage, d, limit, func(visit func(v2part.ArchiveRow) error) error {
-		return mergeArchive(ctx, old.pin, e.pending[d.Scope], func(row v2part.ArchiveRow) error {
-			key, err := v2part.Decode(row.Key)
-			if err != nil {
-				return err
-			}
-			shards[key.VShard] = true
-			if row.Replayed {
-				policy, err := e.packed.keyPolicy(key)
-				if err != nil {
-					return err
-				}
-				p, order, _, err := sealrollup.ReadRecord(row.Value)
-				if err != nil {
-					return err
-				}
-				coverage.MinTime = min(coverage.MinTime, p.Time)
-				coverage.MaxTime = max(coverage.MaxTime, p.Time)
-				// Resolved replay supplies neither an admission clock nor an
-				// expiry proof. Do not copy those claims to rewritten data.
-				coverage.MinClock, coverage.MinExpiry, coverage.MaxExpiry = 0, 0, 0
-				source.MinOrder = min(source.MinOrder, order)
-				source.MaxOrder = max(source.MaxOrder, order)
-				id := archiveDefinition{key.Archive, policy.definitionDigest}
-				if !policies[id] {
-					policies[id] = true
-					extra = append(extra, v2part.ArchivePolicy{Archive: id.archive, Digest: id.digest, Definition: policy.definition})
-				}
-			}
-			return visit(row)
-		})
-	})
-	if err != nil {
-		return part{}, fmt.Errorf("stage native scope %+v: %w", d.Scope, err)
+	id := hex.EncodeToString(d.SHA256[:])
+	target := filepath.Join(parts, id+".sst")
+	if err = os.Link(path, target); errors.Is(err, os.ErrExist) {
+		// Replay can encounter an unpublished original still in its GC grace.
+		// The filename binds complete bytes; verify before reusing the link.
+		old, e := os.Open(target)
+		if e != nil {
+			return sealedPartBinding{}, saved, e
+		}
+		e = errors.Join(v2part.VerifyStream(context.Background(), io.Discard, old, d), old.Close())
+		if e != nil {
+			return sealedPartBinding{}, saved, e
+		}
+	} else if err != nil {
+		return sealedPartBinding{}, saved, err
+	} else {
+		saved = append(saved, target)
 	}
-	if err := opts.reach(partWritten); err != nil {
-		return part{}, err
-	}
-	f, err := e.root.OpenFile(partStage, os.O_RDWR, 0)
-	if err != nil {
-		return part{}, err
-	}
-	if err := errors.Join(f.Sync(), f.Close()); err != nil {
-		return part{}, err
-	}
-	dir := filepath.Dir(partStage)
-	if err := syncL0Dir(ownerL0FS{e.root}, dir); err != nil {
-		return part{}, err
-	}
-	if err := opts.reach(partSynced); err != nil {
-		return part{}, err
-	}
-	if sealed.SHA256 == d.SHA256 {
-		// All overlapping replay can lose to an original seal. The
-		// catalog still consumes those records without replacing the SST.
-		return part{info: PartInfo{Header: v2part.Header{Bytes: sealed.Bytes}}}, nil
-	}
-	coverage.Records, coverage.Names = sealed.Coverage.Records, sealed.Coverage.Names
-	coverage.Policies = append(slices.Clone(coverage.Policies), extra...)
-	sealed.Coverage, sealed.Source = coverage, source
-	for shard, present := range shards {
-		if present {
-			sealed.VShards = append(sealed.VShards, uint16(shard))
+	// The sidecar is a copy of the binding value, not a durability step: the
+	// owner open rewrites any bound part's sidecar that a crash left short.
+	sidecar := target + ".descriptor"
+	// A matching one can outlive an interrupted data-link deletion and is
+	// reused; an unbound leftover (a crash before publication) is rewritten.
+	if old, e := os.ReadFile(sidecar); e != nil || !bytes.Equal(old, b) {
+		if errors.Is(e, os.ErrNotExist) {
+			saved = append(saved, sidecar)
+		}
+		if err = writeSidecar(sidecar, b, false); err != nil {
+			return sealedPartBinding{}, saved, err
 		}
 	}
-	raw, err := sealed.MarshalBinary()
+	return sealedPartBinding{Key: key, Value: b, descriptor: descriptor}, saved, nil
+}
+
+// repairSidecar rewrites path to want, synced, unless it already matches.
+func repairSidecar(path string, want []byte) (bool, error) {
+	if b, err := os.ReadFile(path); err == nil && bytes.Equal(b, want) {
+		return false, nil
+	}
+	return true, writeSidecar(path, want, true)
+}
+
+func writeSidecar(path string, b []byte, sync bool) error {
+	f, err := ownerFS.Create(path)
 	if err != nil {
-		return part{}, err
+		return err
 	}
-	descriptor, err := sealed.Digest()
+	_, err = f.Write(b)
+	if err == nil && sync {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
+}
+
+// SealedSnapshotReader enumerates original part bytes bound to one immutable
+// owner snapshot. The caller retains Snapshot and Directory until hard-linking
+// completes. Uncommitted files and Pebble compaction outputs are never exported.
+// This is archive coverage only; callers separately bind catalog and log roots.
+type SealedSnapshotReader struct {
+	Snapshot   *pebble.Snapshot
+	Directory  string       // owner directory, containing parts/
+	Dictionary *v2dict.Dict // required when the snapshot contains ID-keyed parts
+}
+
+func (r SealedSnapshotReader) ReadPartFiles(ctx context.Context) ([]SnapshotPart, error) {
+	if r.Snapshot == nil {
+		return nil, errors.New("sealed snapshot required")
+	}
+	it, err := r.Snapshot.NewIter(&pebble.IterOptions{LowerBound: sealedPartPrefix, UpperBound: v2part.PrefixEnd(sealedPartPrefix)})
 	if err != nil {
-		return part{}, err
+		return nil, err
 	}
-	path := filepath.Join(dir, partFilename(sealed))
-	if err := e.root.Link(partStage, path); err != nil {
-		return part{}, err
+	defer it.Close()
+	var out []SnapshotPart
+	for it.First(); it.Valid(); it.Next() {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		d, e := v2part.ParseDescriptor(it.Value())
+		if e != nil {
+			return nil, e
+		}
+		if !bytes.Equal(it.Key(), append(bytes.Clone(sealedPartPrefix), d.SHA256[:]...)) {
+			return nil, errors.New("sealed descriptor binding mismatch")
+		}
+		id := hex.EncodeToString(d.SHA256[:])
+		path := filepath.Join(r.Directory, "parts", id+".sst")
+		names, e := ExportMoveDictionary(d, r.Dictionary)
+		if e != nil {
+			return nil, e
+		}
+		out = append(out, SnapshotPart{Path: path, ID: id, SHA256: id, Bytes: int64(d.Bytes), Dictionary: names})
+		// Bind each descriptor too, so an opaque receiver can recover the one reader.
+		sum := sha256.Sum256(it.Value())
+		did := hex.EncodeToString(sum[:])
+		out = append(out, SnapshotPart{Path: path + ".descriptor", ID: did, SHA256: did, Bytes: int64(len(it.Value()))})
 	}
-	if err := syncL0Dir(ownerL0FS{e.root}, dir); err != nil {
-		return part{}, err
-	}
-	if err := opts.reach(partLinked); err != nil {
-		return part{}, err
-	}
-	pin, err := v2part.Pin(ctx, e.root, path, sealed)
-	if err != nil {
-		return part{}, err
-	}
-	return part{
-		info: PartInfo{Name: path, Encoding: sealed.Encoding, Source: sealed.Source, Descriptor: descriptor, Header: pin.Header()},
-		raw:  raw, pin: pin,
-	}, nil
+	return out, it.Error()
+}
+
+// syncRetainedParts makes every link retained in dir/parts durable with one
+// directory sync, before the caller publishes their descriptors.
+func syncRetainedParts(dir string) error {
+	return SyncPartDirectory(filepath.Join(dir, "parts"))
 }

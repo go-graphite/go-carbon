@@ -2,6 +2,7 @@ package rulestore
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"time"
 
@@ -52,8 +53,9 @@ func scan(data []byte, names []string, visit func(wireField) error) error {
 		}
 		end := tag + size
 		if err := visit(wireField{number, kind, data[:end], data[tag:end]}); err != nil {
-			if kind, wrong := err.(wrongWireType); wrong && int(number) < len(names) {
-				return fmt.Errorf("%s for field %s", kind, names[number])
+			var kind wrongWireType
+			if int(number) < len(names) && errors.As(err, &kind) {
+				return fmt.Errorf("%w for field %s", kind, names[number])
 			}
 			return err
 		}

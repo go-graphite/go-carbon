@@ -9,7 +9,7 @@ import (
 	"os"
 	"slices"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 // Archive data retains its UTC-day envelope for encoding and expiry. The

@@ -9,9 +9,6 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"github.com/go-graphite/go-carbon/internal/prommetrics"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -26,10 +23,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/s3store"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
 )
 

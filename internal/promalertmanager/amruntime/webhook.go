@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 
@@ -73,7 +74,8 @@ func (n *shadowWebhook) Notify(ctx context.Context, alerts ...*types.Alert) (boo
 	if err != nil {
 		return true, notify.RedactURL(err)
 	}
-	defer notify.Drain(response)
+	defer response.Body.Close()
+	defer io.Copy(io.Discard, response.Body)
 	retry, err := n.retrier.Check(response.StatusCode, response.Body)
 	if err != nil {
 		err = notify.NewErrorWithReason(notify.GetFailureReasonFromStatusCode(response.StatusCode), err)

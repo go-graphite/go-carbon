@@ -9,14 +9,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"math"
 	"os"
 	"slices"
 	"sort"
 	"strconv"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
+
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"

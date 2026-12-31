@@ -16,7 +16,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 // The image is a local derivative of a sealed source part. The descriptor

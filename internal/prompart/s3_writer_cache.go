@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 const remoteFloatSealMarker = "remote"
@@ -58,7 +58,7 @@ func linkCachedIntakeSeal(ctx context.Context, src, dst string, owner v2part.Par
 	defer func() {
 		if err != nil {
 			if cleanupErr := os.RemoveAll(dst); cleanupErr != nil {
-				err = fmt.Errorf("remove partial cached seal stage after %v: %w", err, cleanupErr)
+				err = fmt.Errorf("remove partial cached seal stage after %s: %w", err.Error(), cleanupErr)
 			}
 		}
 	}()

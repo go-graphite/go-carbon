@@ -111,7 +111,8 @@ func (e *rangeEvaluator) add(ctx context.Context, ls labels.Labels, samples []Se
 	if firstStale != len(samples) {
 		// Rows without stale markers can use the original samples. Only
 		// copy when the evaluator needs to skip an interior sample.
-		kept := append(e.filtered[:0], samples[:firstStale]...)
+		kept := e.filtered[:0]
+		kept = append(kept, samples[:firstStale]...)
 		for i, p := range samples[firstStale+1:] {
 			if i%4096 == 0 && ctx.Err() != nil {
 				return dst, false

@@ -8,11 +8,8 @@ import (
 	"fmt"
 	"io"
 	"reflect"
-	"slices"
 	"unicode/utf8"
 )
-
-var ErrStaleEpoch = errors.New("stale placement epoch or map")
 
 type Store struct {
 	ID        string `json:"id"`
@@ -82,8 +79,28 @@ func validDigest(s string) bool {
 func (d Document) Digest() string { return digest(d) }
 func Decode(r io.Reader) (Document, error) {
 	var d Document
-	if err := decodeJSON(r, &d); err != nil {
-		return Document{}, err
+	b, e := io.ReadAll(io.LimitReader(r, (16<<20)+1))
+	if e != nil {
+		return d, e
+	}
+	if !utf8.Valid(b) {
+		return d, fmt.Errorf("invalid UTF-8 placement JSON")
+	}
+	if len(b) > 16<<20 {
+		return d, fmt.Errorf("placement exceeds 16 MiB")
+	}
+	// Duplicate object fields have ambiguous cross-language meaning: reject them.
+	if e = uniqueFields(b); e != nil {
+		return d, e
+	}
+	dec := json.NewDecoder(bytesReader(b))
+	dec.DisallowUnknownFields()
+	if e = dec.Decode(&d); e != nil {
+		return d, e
+	}
+	var extra any
+	if e = dec.Decode(&extra); !errors.Is(e, io.EOF) {
+		return d, fmt.Errorf("trailing placement content")
 	}
 	return d, d.Validate()
 }
@@ -122,7 +139,11 @@ func (d Document) Validate() error {
 		if _, ok := boot[b.ID]; ok {
 			return fmt.Errorf("duplicate bootstrap replica")
 		}
-		if !slices.Contains(d.Routing.JumpSizes, b.JumpSize) {
+		found := false
+		for _, n := range d.Routing.JumpSizes {
+			found = found || n == b.JumpSize
+		}
+		if !found {
 			return fmt.Errorf("unknown bootstrap size")
 		}
 		for _, id := range b.Slots {
@@ -155,12 +176,12 @@ func (d Document) Validate() error {
 			}
 			replicas[r.ID] = true
 			if d.Revision == 1 {
-				idx, _ := slices.BinarySearch(d.Routing.JumpSizes, b.JumpSize)
+				idx := 0
+				for d.Routing.JumpSizes[idx] != b.JumpSize {
+					idx++
+				}
 				if r.Epoch != 1 || r.Writer != b.Slots[s.Cell[idx]] {
 					return fmt.Errorf("bootstrap reshuffles legacy ownership")
-				}
-				if stores[r.Writer].Blackhole && (len(r.Read) != 0 || len(r.CopySources) != 0 || len(r.Producers) != 0) {
-					return fmt.Errorf("bootstrap blackhole has read, copy or producer authority")
 				}
 			}
 			if err := validateLanes(r.Producers); err != nil {
@@ -233,7 +254,6 @@ func (d Document) Lookup(group, replica string) (Replica, error) {
 
 type Selection struct {
 	Group     string  `json:"group"`
-	Namespace string  `json:"namespace"`
 	VShard    uint32  `json:"vshard"`
 	Replica   Replica `json:"replica"`
 	MapDigest string  `json:"map_digest"`
@@ -249,25 +269,12 @@ func (d Document) Select(name, replica string) (Selection, error) {
 		return Selection{}, e
 	}
 	r, e := d.Lookup(s.GroupID(), replica)
-	return Selection{s.GroupID(), s.Namespace, v, r, d.Digest(), d.Revision}, e
+	return Selection{s.GroupID(), v, r, d.Digest(), d.Revision}, e
 }
 
-type replicaKey struct{ group, replica string }
-
-func (d Document) replicaIndex() map[replicaKey]Replica {
-	replicas := make(map[replicaKey]Replica)
-	for _, g := range d.Groups {
-		group := g.Selector.GroupID()
-		for _, r := range g.Replicas {
-			replicas[replicaKey{group, r.ID}] = r
-		}
-	}
-	return replicas
-}
-
-// validateSuccessor checks identity and monotonicity against the new replicas.
-// ValidateTransition additionally checks the evidence for every epoch change.
-func (d Document) validateSuccessor(next Document, replicas map[replicaKey]Replica) error {
+// ValidateSuccessor checks structure and monotonicity. Use ValidateTransition for
+// adoption: topology validation alone never authorizes an ownership change.
+func (d Document) ValidateSuccessor(next Document) error {
 	if err := d.Validate(); err != nil {
 		return err
 	}
@@ -277,25 +284,25 @@ func (d Document) validateSuccessor(next Document, replicas map[replicaKey]Repli
 	if d.Revision == ^uint64(0) || next.Revision != d.Revision+1 || next.Predecessor != d.Digest() || next.Operation == d.Operation || next.Domain != d.Domain || !reflect.DeepEqual(next.Routing, d.Routing) || !reflect.DeepEqual(next.Bootstrap, d.Bootstrap) || len(next.Groups) != len(d.Groups) {
 		return fmt.Errorf("stale predecessor or changed frozen routing")
 	}
-	stores := make(map[string]Store, len(next.Stores))
-	for _, s := range next.Stores {
-		stores[s.ID] = s
-	}
 	for _, s := range d.Stores {
-		n, ok := stores[s.ID]
-		if !ok {
-			return fmt.Errorf("removed historical store incarnation")
+		found := false
+		for _, n := range next.Stores {
+			if n.ID == s.ID {
+				found = true
+				if n.Blackhole != s.Blackhole {
+					return fmt.Errorf("changed store incarnation kind")
+				}
+			}
 		}
-		if n.Blackhole != s.Blackhole {
-			return fmt.Errorf("changed store incarnation kind")
+		if !found {
+			return fmt.Errorf("removed historical store incarnation")
 		}
 	}
 	for _, g := range d.Groups {
-		group := g.Selector.GroupID()
 		for _, r := range g.Replicas {
-			n, ok := replicas[replicaKey{group, r.ID}]
-			if !ok {
-				return fmt.Errorf("unmapped group/replica %s/%s", group, r.ID)
+			n, e := next.Lookup(g.Selector.GroupID(), r.ID)
+			if e != nil {
+				return e
 			}
 			if n.Epoch < r.Epoch || (n.Epoch > r.Epoch && (r.Epoch == ^uint64(0) || n.Epoch != r.Epoch+1)) || (n.Writer != r.Writer && n.Epoch == r.Epoch) {
 				return fmt.Errorf("invalid epoch transition")

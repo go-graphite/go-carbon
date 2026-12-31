@@ -29,11 +29,11 @@ import (
 	"github.com/go-graphite/go-carbon/internal/handoff"
 	"github.com/go-graphite/go-carbon/internal/hostcapacity"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
 	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/recovery"
 	"github.com/go-graphite/go-carbon/internal/restartcpu"
-	"github.com/go-graphite/go-carbon/internal/v2daemon"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 	"github.com/go-graphite/go-carbon/persister"
 	"github.com/go-graphite/go-carbon/points"
@@ -79,6 +79,13 @@ func (r *wspConfigRetriever) MetricAggrConf(metric string) (whisper.AggregationM
 }
 
 type App struct {
+	v2              *v2Runtime
+	v2CollectorOnce sync.Once
+	// v2Now replaces the v2 core's rollup clock (window closure, idle
+	// maintenance) in tests; nil uses wall time.
+	v2Now func() time.Time
+	// v2Stage observes v2 core stages in tests (e.g. holds owner hydration).
+	v2Stage           func(string)
 	promWriteOwner    *v2daemon.PrometheusStore
 	promBlockUpload   *promBlockUpload
 	promWriteReceiver *promreceiver.Receiver
@@ -233,6 +240,9 @@ func (app *App) configure() error {
 	if err != nil {
 		return err
 	}
+	if app.v2 != nil {
+		return errors.New("v2 runtime policy changes require restart")
+	}
 	if err := validateRuntimeProfiling(cfg); err != nil {
 		return err
 	}
@@ -250,6 +260,9 @@ func (app *App) configure() error {
 	}
 	if app.Cache != nil && app.Config.mirrorPath() != cfg.mirrorPath() {
 		return errors.New("native Graphite mirror configuration requires a restart")
+	}
+	if app.Cache != nil && (cfg.GraphiteV2Enabled() || graphiteV2Path(app.Config) != graphiteV2Path(cfg)) {
+		return errors.New("v2 configuration changes require restart")
 	}
 	if app.Cache != nil && storageSettingsChanged(app.Config, cfg) {
 		return errors.New("storage and buckyd settings require a restart")
@@ -487,6 +500,9 @@ func (app *App) ReloadConfig() error {
 	app.stopLiveStoreMigration()
 	app.Lock()
 	defer app.Unlock()
+	if app.Config.GraphiteV2Enabled() {
+		return errors.New("v2 configuration is restart-only")
+	}
 	defer app.startLiveStoreMigration()
 	if app.Config.PrometheusWritable() {
 		return app.reloadV2PromWriteLimits()
@@ -637,6 +653,9 @@ func (app *App) stopListeners() <-chan struct{} {
 // Keep reads available while receivers and other input cleanup finish.
 // Assumes we are holding app.Lock().
 func (app *App) stopInputListeners() {
+	if app.v2 != nil {
+		app.v2.stopIntake()
+	}
 	if app.SocketStats != nil {
 		app.SocketStats.Stop()
 		if app.PromRegisterer != nil {
@@ -748,6 +767,9 @@ func (app *App) stopAll() {
 		_ = app.Cache.SetWriteoutBatching(0, 0)
 	}
 	<-app.stopListeners()
+	if err := app.closeV2(); err != nil {
+		zapwriter.Logger("v2").Error("v2 store shutdown failed", zap.Error(err))
+	}
 	app.stopV2Metrics()
 	if app.v2Graphite != nil {
 		if err := app.v2Graphite.close(); err != nil {
@@ -978,6 +1000,18 @@ func (app *App) StartContext(ctx context.Context) (err error) {
 	conf := app.Config
 	if err = validateV2Config(conf); err != nil {
 		return err
+	}
+	if conf.GraphiteV2Enabled() {
+		return app.startV2()
+	}
+	if graphiteV2Path(conf) != "" {
+		entries, e := os.ReadDir(conf.V2.Path)
+		if e != nil && !os.IsNotExist(e) {
+			return e
+		}
+		if len(entries) > 0 {
+			return errors.New("classic-only startup would hide retained v2 history; use v2.mode=shadow during a dual-write hold, or restore and verify classic after v2-only")
+		}
 	}
 	// ParseConfig already took this snapshot. Embedded callers may supply or
 	// clone Config directly; snapshot their receipt before source validation.
@@ -1420,7 +1454,7 @@ func (app *App) configureCarbonserver(core *cache.Cache) (newMetricsQueue *helpe
 		return nil, nil
 	}
 
-	if app.MetricStore == nil && (conf.Carbonserver.TrigramIndex || conf.Carbonserver.TrieIndex) {
+	if app.v2 == nil && app.MetricStore == nil && (conf.Carbonserver.TrigramIndex || conf.Carbonserver.TrieIndex) {
 		if fi, err := os.Lstat(conf.Whisper.DataDir); err != nil {
 			return nil, fmt.Errorf("failed to stat whisper data directory: %w", err)
 		} else if fi.Mode()&os.ModeSymlink == 1 {
@@ -1602,6 +1636,10 @@ func (app *App) carbonserverRateLimiters() (map[string]*carbonserver.ApiPerPathR
 }
 
 func (app *App) configureCarbonserverQuotas(listener *carbonserver.CarbonserverListener) error {
+	// v2 owns one catalog + pending admission authority.
+	if app.Config.GraphiteV2Enabled() {
+		return nil
+	}
 	conf := app.Config
 	if app.Config.Whisper.Quotas != nil {
 		if !conf.Carbonserver.ConcurrentIndex || conf.Carbonserver.RealtimeIndex <= 0 {

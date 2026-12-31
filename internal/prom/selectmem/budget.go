@@ -182,7 +182,8 @@ func (l *Lease) Charge(ctx context.Context, n int64) error {
 	used := l.used + n
 	if used > l.reserved {
 		need := used - l.reserved
-		if used > b.limit {
+		switch {
+		case used > b.limit:
 			if l.mode != Exclusive {
 				return ErrRetry
 			}
@@ -191,9 +192,9 @@ func (l *Lease) Charge(ctx context.Context, n int64) error {
 				l.oversized = true
 				b.oversized++
 			}
-		} else if need > b.limit-b.reserved {
+		case need > b.limit-b.reserved:
 			return ErrRetry
-		} else {
+		default:
 			// Amortize small releases and avoid taking more than is free.
 			need = min(max(need, quantum), b.limit-b.reserved)
 		}

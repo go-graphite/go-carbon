@@ -15,8 +15,8 @@ import (
 	"slices"
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/go-graphite/go-carbon/internal/prom"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 const (
@@ -120,7 +120,7 @@ func readFloatLateRows[R floatLateReader](ctx context.Context, in R, rows uint64
 			return nil, err
 		}
 		gap, err := binary.ReadUvarint(in)
-		if err == io.EOF && ordinal != 0 {
+		if errors.Is(err, io.EOF) && ordinal != 0 {
 			return late, nil
 		}
 		if err != nil || gap == 0 || gap > rows-ordinal || gap > math.MaxInt-ordinal {

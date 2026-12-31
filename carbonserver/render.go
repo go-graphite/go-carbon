@@ -3,6 +3,7 @@ package carbonserver
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -15,10 +16,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
+
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protojson"
 
 	"go.uber.org/zap"
 
@@ -257,7 +259,8 @@ func (listener *CarbonserverListener) renderHandler(wr http.ResponseWriter, req 
 
 	wr.Header().Set("Content-Type", response.contentType)
 	if err != nil {
-		if _, globFailure := err.(nativeRenderGlobError); listener.nativeArchive != nil && !globFailure {
+		var globError nativeRenderGlobError
+		if listener.nativeArchive != nil && !errors.As(err, &globError) {
 			http.Error(wr, err.Error(), nativeReadStatus(err))
 			return
 		}
@@ -508,11 +511,17 @@ func (listener *CarbonserverListener) prepareDataProtoAt(ctx context.Context, lo
 
 	var multiv3 protov3.MultiFetchResponse
 	var multiv2 protov2.MultiFetchResponse
+	var responsesV2 []response
+	var wireSizeV2 int
 
+	fastV2 := format == protoV2Format && listener.v2Reader != nil
 	collect := func(r response) {
-		if format == protoV2Format || format == jsonFormat {
+		switch {
+		case fastV2:
+			responsesV2 = append(responsesV2, r)
+		case format == protoV2Format || format == jsonFormat:
 			multiv2.Metrics = append(multiv2.Metrics, r.proto2())
-		} else {
+		default:
 			multiv3.Metrics = append(multiv3.Metrics, r.proto3())
 		}
 	}
@@ -524,7 +533,8 @@ func (listener *CarbonserverListener) prepareDataProtoAt(ctx context.Context, lo
 			err = native.fetchTargets(ctx, targets, collect)
 		}
 		if err != nil {
-			if _, globFailure := err.(nativeRenderGlobError); globFailure {
+			var globError nativeRenderGlobError
+			if errors.As(err, &globError) {
 				return fetchResponse{contentType: contentType}, err
 			}
 			return fetchResponse{}, err
@@ -553,18 +563,31 @@ func (listener *CarbonserverListener) prepareDataProtoAt(ctx context.Context, lo
 		return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
 	}
 
-	if format == protoV2Format || format == jsonFormat {
+	switch {
+	case fastV2:
+		if len(responsesV2) == 0 {
+			return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
+		}
+		metricsFetched = len(responsesV2)
+		for i := range responsesV2 {
+			r := &responsesV2[i]
+			size := renderProtoV2MetricSize(r)
+			metrics = append(metrics, r.Name)
+			valuesFetched += len(r.Values)
+			memoryUsed += size
+			wireSizeV2 += renderProtoV2DelimitedSize(size)
+		}
+	case format == jsonFormat || format == protoV2Format:
 		if len(multiv2.Metrics) == 0 && format == protoV2Format {
 			return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
 		}
-
 		metricsFetched = len(multiv2.Metrics)
 		for i := range multiv2.Metrics {
 			metrics = append(metrics, multiv2.Metrics[i].Name)
 			memoryUsed += multiv2.Metrics[i].SizeVT()
 			valuesFetched += len(multiv2.Metrics[i].Values)
 		}
-	} else {
+	default:
 		if len(multiv3.Metrics) == 0 && format == protoV3Format {
 			return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
 		}
@@ -582,10 +605,18 @@ func (listener *CarbonserverListener) prepareDataProtoAt(ctx context.Context, lo
 	// We still keep old json format, because it's painful to deal with math.NaN that can occur in new format.
 	case jsonFormat:
 		contentType = "application/json"
-		b, err = protojson.Marshal(multiv2.ProtoReflect().Interface())
+		if listener.v2Reader != nil {
+			b, err = marshalRenderJSON(&multiv2)
+		} else {
+			b, err = protojson.Marshal(multiv2.ProtoReflect().Interface())
+		}
 	case protoV2Format:
 		contentType = httpHeaders.ContentTypeCarbonAPIv2PB
-		b, err = multiv2.MarshalVT()
+		if fastV2 {
+			b, err = marshalRenderProtoV2(responsesV2, wireSizeV2), nil
+		} else {
+			b, err = multiv2.MarshalVT()
+		}
 	case protoV3Format:
 		contentType = httpHeaders.ContentTypeCarbonAPIv3PB
 		b, err = multiv3.MarshalVT()

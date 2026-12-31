@@ -10,7 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/labels"
 )
@@ -136,7 +136,7 @@ func (c *matcherCache) compile(req prom.SelectRequest) ([]*labels.Matcher, error
 	for _, m := range req.Matchers {
 		matcher, err := c.compileMatcher(m)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", prom.ErrInvalidSelect, err)
+			return nil, fmt.Errorf("%w: %s", prom.ErrInvalidSelect, err.Error())
 		}
 		matchers = append(matchers, matcher)
 	}
@@ -343,11 +343,12 @@ func (c *byteCache[K, V]) putLocked(key K, value V, bytes int64) {
 }
 
 func (c *byteCache[K, V]) touch(e *list.Element, entry *cacheEntry[K, V]) {
-	if c.protectedTail == nil {
+	switch {
+	case c.protectedTail == nil:
 		c.lru.MoveToFront(e)
-	} else if !entry.protected {
+	case !entry.protected:
 		c.lru.MoveAfter(e, c.protectedTail)
-	} else if e != c.lru.Front() {
+	case e != c.lru.Front():
 		if e == c.protectedTail {
 			c.protectedTail = e.Prev()
 		}

@@ -3,113 +3,124 @@ package carbonserver
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/v2read"
-	"github.com/go-graphite/go-whisper"
-	"go.uber.org/zap"
 )
 
-// SetNativeGraphiteReader enables native HTTP reads before the listener starts.
-// The caller owns the reader. A classic copy is used for names absent from the
-// native dictionary.
-func (listener *CarbonserverListener) SetNativeGraphiteReader(reader *v2read.Reader) {
-	listener.nativeArchive = &nativeArchiveReader{reader: reader, now: func() time.Time { return whisper.Now() }, unionClassic: true}
+// SetV2UnionReader keeps the classic engine as immutable historical authority.
+// The runtime owns its read-only handle and admits new writes only through v2.
+func (l *CarbonserverListener) SetV2UnionReader(reader *v2read.Reader) {
+	l.SetV2Reader(reader)
+	l.v2Union = reader != nil
 }
 
-// A glob expansion failure uses the classic Render error body and status.
-type nativeRenderGlobError struct{ error }
-
-func (listener *CarbonserverListener) renderNativeUnion(ctx context.Context, logger *zap.Logger, targets map[timeRange][]target, cacheSecond *int64, emit func(response)) error {
-	var patterns []string
-	literalFastPath := len(listener.globQueryRateLimiters) == 0
-	for _, name := range getUniqueMetricNames(targets) {
-		if !literalFastPath || !literalRenderTargets([]string{name}) {
-			patterns = append(patterns, name)
-		}
-	}
-	var expanded map[string]globs
-	if len(patterns) != 0 {
-		matches, err := listener.getNativeFindGlobs(ctx, logger, patterns)
-		if err != nil {
-			if errors.Is(err, os.ErrClosed) {
-				return err
-			}
-			return nativeRenderGlobError{err}
-		}
-		expanded = getMetricGlobMapFromExpandedGlobs(matches)
-	}
-	native := listener.nativeArchive
-	var now int64
-	if cacheSecond == nil {
-		now = native.now().Unix()
-	} else {
-		now = *cacheSecond
-	}
-	return native.reader.WithFetch(ctx, func(fetch v2read.FetchFunc) error {
-		total := 0
-		fetchName := func(name, expression string, tr timeRange, literal bool) error {
-			series, err := fetch(name, int64(tr.from), int64(tr.until), now)
-			var out response
-			switch {
-			case errors.Is(err, v2read.ErrNotFound):
-				// The native dictionary owns overlapping names, even outside
-				// retention or if a requested slot has no data.
-				out, err = listener.fetchSingleMetric(ctx, name, expression, tr.from, tr.until)
-				if err != nil {
-					return ctx.Err() // Classic Render skips failed series.
-				}
-			case errors.Is(err, v2read.ErrRange):
-				return nil
-			case err != nil:
-				return err
-			case series == nil:
-				return nil
-			default:
-				out = nativeRenderSeries(name, expression, tr, series)
-			}
-			total += len(out.Values)
-			if total > v2read.MaxRenderPoints {
-				return v2read.ErrTooLarge
-			}
-			listener.accountNativeRender(name, len(out.Values), literal)
-			emit(out)
-			return nil
-		}
-		for tr, names := range targets {
-			for _, t := range names {
-				if literalFastPath && literalRenderTargets([]string{t.Name}) {
-					if err := fetchName(t.Name, t.PathExpression, tr, true); err != nil {
-						return err
-					}
-					continue
-				}
-				matches := expanded[strings.ReplaceAll(t.Name, "/", ".")]
-				for i, name := range matches.Files[:min(len(matches.Files), listener.maxMetricsRendered)] {
-					if matches.Leafs[i] {
-						if err := fetchName(name, t.PathExpression, tr, false); err != nil {
-							return err
-						}
-					}
-				}
-			}
-		}
-		return nil
-	})
-}
-
-func (listener *CarbonserverListener) nativeMetricInfo(ctx context.Context, name string) (metricInfo, error, bool) {
-	info, err := listener.nativeArchive.info(ctx, name)
-	if listener.nativeArchive.unionClassic && errors.Is(err, os.ErrNotExist) {
-		info, err = listener.getMetricInfo(name)
-		return info, err, false
-	}
-	return info, err, true
-}
-
-func missingMetricInfo(err error) bool {
+func classicMissing(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, store.ErrNotFound)
+}
+
+func (l *CarbonserverListener) fetchV2Union(ctx context.Context, name string, from, until int32) (*metricFromDisk, error) {
+	started := time.Now()
+	newer, masked, err := l.v2Reader.FetchWithMask(ctx, name, int(from), int(until))
+	if err != nil && !errors.Is(err, v2read.ErrNotFound) {
+		return nil, err
+	}
+	if !l.v2Union {
+		if err != nil {
+			return nil, err
+		}
+		if newer == nil {
+			return nil, errors.New("time range not found")
+		}
+		return v2DiskResult(started, newer), nil
+	}
+	if masked {
+		if newer == nil {
+			return nil, v2read.ErrNotFound
+		}
+		return v2DiskResult(started, newer), nil
+	}
+	classic, classicErr := l.fetchClassicFromDisk(ctx, name, from, until)
+	if classicErr != nil && !classicMissing(classicErr) {
+		return nil, classicErr
+	}
+	if newer == nil {
+		if classicErr != nil {
+			return nil, classicErr
+		}
+		return classic, nil
+	}
+	if classicErr != nil {
+		return v2DiskResult(started, newer), nil
+	}
+	prior := classic.Timeseries
+	if prior.FromTime() != newer.FromTime() || prior.UntilTime() != newer.UntilTime() || prior.Step() != newer.Step() || len(prior.Values()) != len(newer.Values()) {
+		return nil, errors.New("classic/v2 union archive shape mismatch")
+	}
+	info, err := l.getClassicMetricInfo(name)
+	if err != nil {
+		return nil, err
+	}
+	if err = validateUnionPolicy(info, newer.Metric); err != nil {
+		return nil, err
+	}
+	values := prior.Values()
+	for i, occupied := range newer.Occupied {
+		if occupied {
+			values[i] = newer.Values()[i]
+		}
+	}
+	// The classic result owns its detached values. Its metadata is identical to
+	// the validated v2 policy, and no live writer owns the classic source.
+	classic.CacheData = nil
+	return classic, nil
+}
+
+func v2DiskResult(started time.Time, s *v2read.FetchSeries) *metricFromDisk {
+	return &metricFromDisk{DiskStartTime: started, Timeseries: s, Metadata: Metadata{ConsolidationFunc: titleizeAggrMethod(s.Metric.AggregationMethod), XFilesFactor: s.Metric.XFilesFactor}}
+}
+
+func validateUnionPolicy(classic metricInfo, newer v2read.Metric) error {
+	if !strings.EqualFold(classic.aggregationMethod, newer.AggregationMethod) || math.Float32bits(classic.xFilesFactor) != math.Float32bits(newer.XFilesFactor) || len(classic.retentions) != len(newer.Archives) {
+		return errors.New("classic/v2 union policy mismatch")
+	}
+	for i, a := range newer.Archives {
+		if int64(classic.retentions[i].secondsPerPoint) != a.Step || int64(classic.retentions[i].numberOfPoints) != a.Points {
+			return errors.New("classic/v2 union retention mismatch")
+		}
+	}
+	return nil
+}
+
+// ValidateV2UnionPolicy is called once when admitting an existing classic name.
+// Multiarchive admission requires an installed, immutable classic baseline.
+func (l *CarbonserverListener) ValidateV2UnionPolicy(name string, newer v2read.Metric) error {
+	classic, err := l.getClassicMetricInfo(name)
+	if classicMissing(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = validateUnionPolicy(classic, newer); err != nil {
+		return err
+	}
+	if len(newer.Archives) > 1 {
+		if l.v2Reader != nil {
+			baseline, err := l.v2Reader.BaselineMetadata(context.Background(), name)
+			if err == nil {
+				return validateUnionPolicy(classic, baseline)
+			}
+			if !errors.Is(err, v2read.ErrNotFound) {
+				return err
+			}
+		}
+		return fmt.Errorf("classic/v2 cutover for %q requires seeded rollup archives", name)
+	}
+	return nil
 }

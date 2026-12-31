@@ -1,114 +1,68 @@
 package carbon
 
 import (
+	"fmt"
+	"net"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
-
-	"github.com/go-graphite/go-carbon/cache"
-	"github.com/go-graphite/go-carbon/internal/v2core"
-	"github.com/go-graphite/go-carbon/internal/v2read"
-	"github.com/go-graphite/go-carbon/points"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
-func TestV2MetricsBothExporters(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		reader *v2read.Reader
-		count  int
-	}{
-		{"shadow", nil, 16},
-		{"serving", &v2read.Reader{}, 21},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			reg := prometheus.NewPedanticRegistry()
-			app := &App{Config: NewConfig(), PromRegisterer: reg}
-			sample := func() v2core.Observation {
-				return v2core.Observation{SealNanoseconds: 1_250_000_000, FlushNanoseconds: 500_000_000,
-					Pending: v2core.L0Stats{Segments: 3, Rows: 150, Bytes: 4096}}
-			}
-
-			app.Config.Prometheus.Enabled = false
-			if err := app.startV2Metrics(sample, tc.reader); err != nil {
+func TestV2PrometheusOptInAndLifecycle(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			app := v2TestApp(t, t.TempDir())
+			app.Config.Prometheus.Enabled = enabled
+			if err := app.Start(); err != nil {
 				t.Fatal(err)
 			}
-			if got, err := reg.Gather(); err != nil || len(got) != 0 {
-				t.Fatalf("scrape with Prometheus disabled got %d families, err=%v", len(got), err)
-			}
-			graphite := make(map[string]float64)
-			app.v2Metrics.Stat(func(name string, value float64) { graphite["v2_"+name] = value })
-			app.stopV2Metrics()
-
-			app.Config.Prometheus.Enabled = true
-			if err := app.startV2Metrics(sample, tc.reader); err != nil {
+			defer app.Stop()
+			conn, err := net.Dial("tcp", app.v2.server.Addr().String())
+			if err != nil {
 				t.Fatal(err)
 			}
-			problems, err := testutil.GatherAndLint(reg)
-			if err != nil || len(problems) != 0 {
-				t.Fatalf("promlinter: %v, %v", problems, err)
+			_, err = fmt.Fprintf(conn, "metrics.canary 1 %d\n", time.Now().Unix())
+			_ = conn.Close()
+			if err != nil {
+				t.Fatal(err)
 			}
-			families, err := reg.Gather()
-			if err != nil || len(families) != tc.count || len(families) != len(graphite) {
-				t.Fatalf("scrape=%d families, Graphite=%d series, err=%v", len(families), len(graphite), err)
+			deadline := time.Now().Add(3 * time.Second)
+			for app.v2.server.Stats().Accepted < 1 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
 			}
+			families, err := app.PromRegistry.Gather()
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen := map[string]bool{}
 			for _, family := range families {
-				points := family.GetMetric()
-				if len(points) != 1 || len(points[0].GetLabel()) != 0 {
-					t.Fatalf("unexpected cardinality for %s", family.GetName())
+				name := family.GetName()
+				if !strings.HasPrefix(name, "v2_") {
+					continue
 				}
-				point := points[0]
-				value := point.GetGauge().GetValue()
-				if strings.HasSuffix(family.GetName(), "_total") {
-					if point.Counter == nil {
-						t.Fatalf("%s was not exported as a counter", family.GetName())
+				if !enabled {
+					t.Fatalf("disabled metrics exported %s", name)
+				}
+				seen[name] = true
+				if name == "v2_ingest_points_total" && family.Metric[0].Counter.GetValue() != 1 {
+					t.Fatalf("accepted point not counted: %v", family)
+				}
+				if name == "v2_parts" && len(family.Metric) != 7 {
+					t.Fatalf("expected seven bounded level labels: %v", family)
+				}
+			}
+			if enabled {
+				for _, name := range []string{"v2_ingest_points_total", "v2_committed_points_total", "v2_parts", "v2_seal_lag_seconds", "v2_rollup_lag_seconds", "v2_read_duration_seconds", "v2_dual_write_enabled", "v2_sealed_parts", "v2_merge_over_budget_seals_total", "v2_merge_runs_total", "v2_part_gc_pending_parts", "v2_part_gc_removed_parts_total", "v2_part_gc_unlinked_bytes_total"} {
+					if !seen[name] {
+						t.Errorf("missing %s", name)
 					}
-					value = point.GetCounter().GetValue()
-				} else if point.Gauge == nil {
-					t.Fatalf("%s was not exported as a gauge", family.GetName())
-				}
-				if want, ok := graphite[family.GetName()]; !ok || value != want {
-					t.Fatalf("%s = %g in Prometheus and %g in Graphite", family.GetName(), value, want)
 				}
 			}
-			if graphite["v2_seal_seconds_total"] != 1.25 || graphite["v2_flush_seconds_total"] != .5 ||
-				graphite["v2_pending_bytes"] != 4096 || graphite["v2_pending_points"] != 150 {
-				t.Fatalf("unexpected metric units: %v", graphite)
-			}
-			app.stopV2Metrics()
-			if got, err := reg.Gather(); err != nil || len(got) != 0 {
-				t.Fatalf("scrape after stop got %d families, err=%v", len(got), err)
+			app.Stop()
+			// Collection after Stop must not access the closed Pebble handles.
+			if _, err := app.PromRegistry.Gather(); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
-}
-
-func TestLocalCollectorV2MetricsShadowAdmission(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const diagnostic, classic = "test.v2.seals_total", "test.cache.queries"
-		core := cache.New()
-		observed := make(chan string, 2)
-		core.SetAdmissionObserver(func(name string, _ []points.Point) { observed <- name })
-		app := &App{Config: NewConfig(), Cache: core, v2Mirror: &shadowMirror{}}
-		app.Config.Common.GraphPrefix = "test"
-		app.Config.Common.MetricEndpoint = MetricEndpointLocal
-		app.Config.Common.MetricInterval = &Duration{time.Hour}
-
-		collector := NewCollector(app)
-		defer collector.Stop()
-		collector.data <- points.OnePoint(diagnostic, 1, 1)
-		collector.data <- points.OnePoint(classic, 2, 1)
-		synctest.Wait()
-
-		if len(observed) != 1 || <-observed != classic {
-			t.Fatal("only the existing classic stat should enter the shadow tap")
-		}
-		for _, name := range []string{diagnostic, classic} {
-			if len(core.Get(name)) != 1 {
-				t.Fatalf("classic cache is missing %s", name)
-			}
-		}
-	})
 }

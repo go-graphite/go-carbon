@@ -15,8 +15,8 @@ import (
 	"github.com/golang/snappy"
 	"github.com/prometheus/prometheus/prompb"
 
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
 	"github.com/go-graphite/go-carbon/internal/prom/rulergen"
-	"github.com/go-graphite/go-carbon/internal/v2daemon"
 	receiver "github.com/go-graphite/go-carbon/receiver/prometheus"
 )
 

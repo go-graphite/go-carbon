@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 const (
@@ -212,7 +212,7 @@ func (p *S3BlockPublisher) readIntakeBaseShard(ctx context.Context, key string, 
 		var extra [1]byte
 		if _, err = io.ReadFull(body, extra[:]); err == nil {
 			err = fmt.Errorf("%w: oversized full checkpoint shard %q", ErrS3Corrupt, key)
-		} else if err == io.EOF {
+		} else if errors.Is(err, io.EOF) {
 			err = nil
 		}
 	}

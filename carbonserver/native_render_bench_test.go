@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/v2core"
-	"github.com/go-graphite/go-carbon/internal/v2read"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2core"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2read"
 )
 
 func BenchmarkNativeRender(b *testing.B) {

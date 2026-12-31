@@ -13,6 +13,7 @@ import (
 
 func TestExact(t *testing.T) {
 	r := rand.New(rand.NewSource(14))
+	var workspace Workspace
 	for _, n := range []int{0, 1, 24, 118, 513} {
 		for _, regular := range []bool{false, true} {
 			want := make([]Sample, n)
@@ -25,7 +26,7 @@ func TestExact(t *testing.T) {
 				}
 			}
 			prefix := []byte("prefix")
-			encoded, err := Append(prefix, 1794701000, n, func(i int) Sample { return want[i] })
+			encoded, err := AppendWithWorkspace(prefix, 1794701000, n, func(i int) Sample { return want[i] }, &workspace)
 			if err != nil || !bytes.Equal(encoded[:len(prefix)], prefix) {
 				t.Fatal(err)
 			}
@@ -35,12 +36,12 @@ func TestExact(t *testing.T) {
 				t.Fatal(h, err)
 			}
 			got := make([]Sample, 0, n)
-			err = Visit(encoded, n, func(p Sample) error { got = append(got, p); return nil })
+			err = VisitWithWorkspace(encoded, n, func(p Sample) error { got = append(got, p); return nil }, &workspace)
 			if err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatal(n, regular, err)
 			}
 			for end := 0; end < len(encoded); end++ {
-				if Visit(encoded[:end], n, func(Sample) error { return nil }) == nil {
+				if VisitWithWorkspace(encoded[:end], n, func(Sample) error { return nil }, &workspace) == nil {
 					t.Fatalf("accepted truncation %d/%d", end, len(encoded))
 				}
 			}
@@ -53,22 +54,29 @@ func TestExact(t *testing.T) {
 	}
 }
 func TestInvalidAndVisitorFailure(t *testing.T) {
-	encoded, err := Append(nil, 0, 1, func(int) Sample { return Sample{Bits: 0x7ff80000000000ab} })
+	var workspace Workspace
+	encoded, err := AppendWithWorkspace(nil, 0, 1, func(int) Sample { return Sample{Bits: 0x7ff80000000000ab} }, &workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
 	stop := errors.New("stop")
-	if err = Visit(encoded, 1, func(Sample) error { return stop }); !errors.Is(err, stop) {
+	if err = VisitWithWorkspace(encoded, 1, func(Sample) error { return stop }, &workspace); !errors.Is(err, stop) {
 		t.Fatal(err)
 	}
-	if Visit(encoded, 1, nil) == nil {
+	if VisitWithWorkspace(encoded, 1, nil, &workspace) == nil {
 		t.Fatal("nil visitor")
+	}
+	if err = VisitWithWorkspace(encoded, 0, func(Sample) error {
+		t.Fatal("visitor called past manifest bound")
+		return nil
+	}, &workspace); err == nil {
+		t.Fatal("visitor accepted a run past the manifest bound")
 	}
 	binary.BigEndian.PutUint64(encoded[2:], 1<<40)
 	if _, err = Inspect(encoded, 1<<30); err == nil {
 		t.Fatal("unbounded count")
 	}
-	if _, err = Append(nil, 0, -1, nil); err == nil {
+	if _, err = AppendWithWorkspace(nil, 0, -1, nil, &workspace); err == nil {
 		t.Fatal("negative count")
 	}
 }

@@ -21,7 +21,7 @@ import (
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 const (
@@ -197,23 +197,22 @@ func (e *catalogFenceError) Unwrap() error { return ErrS3CatalogCoverage }
 // CatalogFenceWait returns a retry delay only when a bounded catalog fence is
 // the sole failure. In particular, a failed lease or lock release rules it out.
 func CatalogFenceWait(err error) time.Duration {
-	for {
-		switch e := err.(type) {
-		case *catalogFenceError:
-			return e.wait
-		case interface{ Unwrap() []error }:
-			causes := e.Unwrap()
+	for cause := err; cause != nil; {
+		if joined, ok := cause.(interface{ Unwrap() []error }); ok {
+			causes := joined.Unwrap()
 			if len(causes) != 1 {
 				return 0
 			}
-			err = causes[0]
-		default:
-			err = errors.Unwrap(err)
-			if err == nil {
-				return 0
-			}
+			cause = causes[0]
+		} else {
+			cause = errors.Unwrap(cause)
 		}
 	}
+	var fence *catalogFenceError
+	if errors.As(err, &fence) {
+		return fence.wait
+	}
+	return 0
 }
 
 func (s *s3ReadSource) catalogFenceTTL() time.Duration {
@@ -649,7 +648,8 @@ func (s *s3ReadSource) withCatalogFence(ctx context.Context, prefix, seals strin
 		return err
 	}
 	if err := receipt.mutable(seals); err != nil {
-		if held, ok := err.(*catalogFenceError); ok && receipt.clock != 0 {
+		var held *catalogFenceError
+		if receipt.clock != 0 && errors.As(err, &held) {
 			remaining := receipt.state.FenceUntil.Sub(receipt.now)
 			limit := s.catalogFenceTTL()
 			if remaining <= limit {

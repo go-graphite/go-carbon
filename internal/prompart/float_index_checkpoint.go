@@ -13,7 +13,7 @@ import (
 	"sync"
 
 	"github.com/go-graphite/go-carbon/internal/filesync"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/klauspost/compress/zstd"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -140,7 +140,8 @@ func writeFloatIndexCheckpoint(ctx context.Context, root *os.Root, digest v2part
 	out = append(out, sum[:]...)
 	if scratch != nil {
 		scratch.raw = out
-		dst := append(scratch.packed[:0], floatIndexCompressedMagic...)
+		dst := scratch.packed[:0]
+		dst = append(dst, floatIndexCompressedMagic...)
 		packed, err := scratch.encoder.encode(dst, out)
 		if err != nil {
 			return err

@@ -103,7 +103,9 @@ func TestOwnerWriteRequestMetrics(t *testing.T) {
 		r := writeRequest("one", "", snappy.Encode(nil, raw))
 		r.Header.Set("Content-Type", "application/x-protobuf;proto="+writeV2Proto)
 		defer func() {
-			if got := recover(); got != http.ErrAbortHandler {
+			got := recover()
+			err, _ := got.(error)
+			if !errors.Is(err, http.ErrAbortHandler) {
 				t.Fatalf("expected abort, got %v", got)
 			}
 		}()

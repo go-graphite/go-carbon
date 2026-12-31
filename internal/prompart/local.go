@@ -12,8 +12,8 @@ import (
 	"math"
 	"os"
 
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/go-graphite/go-carbon/internal/prom"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 // partReader holds the opened objects for one exact descriptor. Every byte
@@ -268,7 +268,7 @@ func (p *partInput) close() error {
 }
 
 func (p *partInput) finish() error {
-	if _, err := p.ReadByte(); err != io.EOF {
+	if _, err := p.ReadByte(); !errors.Is(err, io.EOF) {
 		if err == nil {
 			err = errors.New("unexpected trailing bytes")
 		}

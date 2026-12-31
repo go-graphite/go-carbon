@@ -199,11 +199,12 @@ func decodeSelectRequest(b []byte, windows, fallback bool) (SelectRequest, error
 			if typ != protowire.BytesType {
 				return errSelectType
 			}
-			if n == 8 {
+			switch {
+			case n == 8:
 				req.Label = string(data)
-			} else if windows {
+			case windows:
 				req.Func = string(data)
-			} else if string(data) != "series" {
+			case string(data) != "series":
 				return errors.New("unsupported select function")
 			}
 		default:

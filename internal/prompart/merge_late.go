@@ -68,7 +68,7 @@ func openArchiveLateRows(ctx context.Context, root *os.Root, rows uint64, ref bl
 
 func (l *archiveLateRows) advance() error {
 	gap, err := binary.ReadUvarint(l.in)
-	if err == io.EOF && l.next != 0 && l.read.N == 1 && bytes.Equal(l.hash.Sum(nil), l.ref.SHA256[:]) {
+	if errors.Is(err, io.EOF) && l.next != 0 && l.read.N == 1 && bytes.Equal(l.hash.Sum(nil), l.ref.SHA256[:]) {
 		l.next, l.samples = 0, prom.LateSamples{}
 		return nil
 	}

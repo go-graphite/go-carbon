@@ -1,116 +1,74 @@
-// Package sealrollup evaluates portable archive cells from an immutable
-// checkpoint with classic Whisper aggregation and retention policies.
 package sealrollup
 
 import (
-	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
-	"slices"
 )
 
-// Seal starts with occupied native slots. It rolls each finer archive into its
-// neighbor and feeds the resulting winners to the next level. The fence is an
-// exclusive upper bound on the time covered by a coarse cell. Existing closed
-// cells survive where finer data cannot establish a replacement.
+// Frontier belongs to one metric in one ordered input stream. Persist it in the
+// same transaction as the original raw input and the archive replacements.
+// Policy prevents a restart from silently applying a different stored schema.
+type Frontier struct {
+	Order   uint64
+	MaxTime int64
+	Policy  [32]byte
+}
+
+// Record is an authoritative physical-slot replacement. A correction has the
+// same read semantics as an initial record: greatest Order wins before time
+// filtering. The flag is diagnostic; it must never select a partial-sum path.
+type Record struct {
+	Delta
+	Correction bool
+	Kind       Kind
+	// Upto is a Mat or None record's newest event order (a Tick) that its
+	// window accounts for; 0 for Raw and Ghost records and for the seal's
+	// fallback windows. Merges write it when they write windows down.
+	Upto uint64
+}
+
+// Kind says what a stored record version is. Raw is a point at the archive
+// its batch's admission clock routed it to, aligned to that archive's step.
+// Mat is a window value written down: merges write windows down (WriteDown) before
+// dropping superseded versions. Ghost is a point whose physical slot a later point of
+// the same batch (another epoch) took: an event, never a value. None is a
+// written-down absence: it bounds the event walk and never holds a value.
+// Version readers resolve windows from raw events and merge write-downs.
+type Kind uint8
+
+const (
+	KindRaw Kind = iota
+	KindMat
+	KindGhost
+	KindNone
+)
+
+// SealPlan is detached from the immutable input view. Install Records and Next
+// only after the transaction containing raw input, records and frontier commits.
 //
-// The result is sorted by time within each archive and owns its backing slices.
-// A checkpoint has slot winners but no original admission log, so Seal uses the
-// checkpoint fence and archive contents as its complete input.
-func Seal(c Config, fence int64, source [][]Sample) ([][]Sample, error) {
-	return new(Workspace).Seal(c, fence, source, nil)
+// The last Versions entries of Records are superseded versions of this seal
+// (RouteInto only): a Raw point of an earlier batch whose slot a later
+// batch took, or a Ghost. They are sorted by (archive,
+// slot), oldest first, and every one shares its (archive, slot) with exactly
+// one of the leading len(Records)-Versions records, the slot's winner. Part
+// writers store each slot's versions before its winner; state and per-slot
+// readers use the winners only.
+type SealPlan struct {
+	Records  []Record
+	Versions int
+	Next     Frontier
 }
 
-// Workspace reuses the physical-slot map while evaluating a group of policies.
-// It is local to one worker. Returned samples do not borrow its storage.
-type Workspace struct {
-	slots map[int64]Sample
-}
+// Winners returns the records that resolve each touched slot.
+func (p SealPlan) Winners() []Record { return p.Records[:len(p.Records)-p.Versions] }
 
-// Seal evaluates the same closed windows as Seal, with an optional previous
-// checkpoint. Previously sealed cells can carry forward after the finer data
-// ages out. A complete finer window is always evaluated from the current input.
-func (w *Workspace) Seal(c Config, fence int64, source, previous [][]Sample) ([][]Sample, error) {
-	return w.reduce(c, fence, fence, source, previous)
-}
-
-// Project evaluates one query window, including any open buckets with enough
-// data to propagate. Retention uses the reader's clock, independently of end.
-func (w *Workspace) Project(c Config, now, end int64, source [][]Sample) ([][]Sample, error) {
-	return w.reduce(c, now, end, source, nil)
-}
-
-func (w *Workspace) reduce(c Config, now, fence int64, source, previous [][]Sample) ([][]Sample, error) {
+// PolicyDigest includes full archive counts and the exact float32 XFF bits.
+func PolicyDigest(c Config) ([32]byte, error) {
 	if err := c.Validate(); err != nil {
-		return nil, err
+		return [32]byte{}, err
 	}
-	if fence <= 0 || fence > math.MaxUint32 {
-		return nil, fmt.Errorf("invalid rollup fence %d", fence)
-	}
-	if len(source) != len(c.Archives) || previous != nil && len(previous) != len(source) {
-		return nil, fmt.Errorf("sample archives do not match retention policy")
-	}
-	sealed := make([][]Sample, len(source))
-	if w.slots == nil {
-		w.slots = make(map[int64]Sample)
-	}
-	slots := w.slots
-	for i, a := range c.Archives {
-		if len(slots) > 64<<10 {
-			slots = make(map[int64]Sample)
-			w.slots = slots
-		} else {
-			clear(slots)
-		}
-		for _, p := range source[i] {
-			if p.Time <= 0 || p.Time > math.MaxUint32 || p.Time%a.Step != 0 {
-				return nil, fmt.Errorf("invalid timestamp in archive %d", i)
-			}
-			slot := a.slot(p.Time)
-			if _, duplicate := slots[slot]; duplicate {
-				return nil, fmt.Errorf("unresolved ring-slot versions in archive %d", i)
-			}
-			slots[slot] = p
-		}
-		if i > 0 {
-			for slot, p := range slots {
-				if !closed(p.Time, a.Step, fence) {
-					delete(slots, slot)
-				}
-			}
-			if previous != nil {
-				for _, p := range previous[i] {
-					if !closed(p.Time, a.Step, fence) || p.Time%a.Step != 0 {
-						return nil, fmt.Errorf("invalid previous timestamp in archive %d", i)
-					}
-					slot := a.slot(p.Time)
-					if old, ok := slots[slot]; !ok || p.Time >= old.Time {
-						slots[slot] = p
-					}
-				}
-			}
-			rollWindows(c.Method, c.XFilesFactor, c.Archives[i-1], a, now, fence, sealed[i-1], func(p Sample) {
-				slot := a.slot(p.Time)
-				if old, ok := slots[slot]; !ok || p.Time >= old.Time {
-					slots[slot] = p
-				}
-			})
-		}
-		sealed[i] = make([]Sample, 0, len(slots))
-		for _, p := range slots {
-			sealed[i] = append(sealed[i], p)
-		}
-		slices.SortFunc(sealed[i], func(a, b Sample) int { return cmp.Compare(a.Time, b.Time) })
-	}
-	return sealed, nil
-}
-
-// PolicyDigest includes full retention counts and the exact float32 XFF bits.
-// c must have passed Validate.
-func PolicyDigest(c Config) [32]byte {
 	b := []byte("sealed-archive-policy-v1")
 	b = binary.BigEndian.AppendUint32(b, uint32(c.Method))
 	b = binary.BigEndian.AppendUint32(b, math.Float32bits(c.XFilesFactor))
@@ -118,36 +76,117 @@ func PolicyDigest(c Config) [32]byte {
 		b = binary.BigEndian.AppendUint64(b, uint64(a.Step))
 		b = binary.BigEndian.AppendUint64(b, uint64(a.Count))
 	}
-	return sha256.Sum256(b)
+	return sha256.Sum256(b), nil
 }
 
-// EncodeRecord writes the published singleton value of a baseline slot.
-func EncodeRecord(p Sample, order uint64) []byte {
-	var b [26]byte
-	PutRecord(&b, p, order, false)
-	return b[:]
+// Plan runs once per seal, preserving every original UpdateMany boundary and
+// admission clock. It performs no database reads or publication. Replayed
+// batches at or below prior.Order must be removed by the input-log owner before
+// calling; accepting them here could apply an old correction twice.
+func Plan(c Config, prior Frontier, view View, batches []Batch) (SealPlan, error) {
+	policy, err := PolicyDigest(c)
+	if err != nil {
+		return SealPlan{}, err
+	}
+	p := Prepared{config: c, policy: policy}
+	return p.Plan(prior, view, nil, batches)
 }
 
-// PutRecord writes a singleton slot and its correction flag into caller storage.
-func PutRecord(b *[26]byte, p Sample, order uint64, correction bool) {
-	b[0], b[1] = 1, 0
-	if correction {
+// Prepared owns a validated, immutable policy. Reuse it across metrics/seals
+// with that policy; configuration changes require a newly prepared value.
+type Prepared struct {
+	config Config
+	policy [32]byte
+}
+
+func Prepare(c Config) (*Prepared, error) {
+	policy, err := PolicyDigest(c)
+	if err != nil {
+		return nil, err
+	}
+	c.Archives = append([]Archive(nil), c.Archives...)
+	return &Prepared{config: c, policy: policy}, nil
+}
+func (p *Prepared) Plan(prior Frontier, view View, ranges RangeView, batches []Batch) (SealPlan, error) {
+	return p.PlanWithWorkspace(prior, view, ranges, batches, nil)
+}
+
+// PlanWithWorkspace is Plan with reusable owner-local scratch. Records remain
+// detached and may be retained until the atomic ingest completes.
+func (p *Prepared) PlanWithWorkspace(prior Frontier, view View, ranges RangeView, batches []Batch, w *Workspace) (SealPlan, error) {
+	c, policy := p.config, p.policy
+	if prior.Policy != ([32]byte{}) && prior.Policy != policy {
+		return SealPlan{}, fmt.Errorf("stored rollup policy changed")
+	}
+	if prior.Order != 0 && prior.Policy == ([32]byte{}) {
+		return SealPlan{}, fmt.Errorf("rollup frontier lacks policy")
+	}
+	next := prior
+	next.Policy = policy
+	for _, b := range batches {
+		if b.Order <= next.Order {
+			return SealPlan{}, fmt.Errorf("rollup batch %d is not after frontier %d", b.Order, next.Order)
+		}
+		next.Order = b.Order
+		for _, p := range b.Points {
+			next.MaxTime = max(next.MaxTime, p.Time)
+		}
+	}
+	deltas, err := reduce(c, view, ranges, batches, w)
+	if err != nil {
+		return SealPlan{}, err
+	}
+	plan := SealPlan{Next: next, Records: make([]Record, 0, len(deltas))}
+	for _, d := range deltas {
+		d.Correction = d.Sample.Time <= prior.MaxTime
+		if view != nil {
+			p, ok := view(d.Archive, d.Slot)
+			d.Correction = d.Correction || (ok && p.Time == d.Sample.Time)
+		}
+		plan.Records = append(plan.Records, d)
+	}
+	return plan, nil
+}
+
+// EncodeRecord preserves occupied NaNs, signed zero, source order and the actual
+// epoch of a ring slot. Key identity supplies metric/archive/physical slot.
+// Singleton values stay in their published form, which has no record kind:
+// kinds and versions live in dense runs only (v2part).
+func EncodeRecord(r Record) []byte {
+	return AppendRecord(nil, r)
+}
+
+// AppendRecord allows a seal writer to own one contiguous key/value arena.
+// Bytes are identical to EncodeRecord; the returned slice may alias dst.
+func AppendRecord(dst []byte, r Record) []byte {
+	at := len(dst)
+	dst = append(dst, make([]byte, 26)...)
+	b := dst[at:]
+	b[0] = 1
+	if r.Correction {
 		b[1] = 1
 	}
-	binary.BigEndian.PutUint64(b[2:10], uint64(p.Time))
-	binary.BigEndian.PutUint64(b[10:18], p.Bits)
-	binary.BigEndian.PutUint64(b[18:], order)
+	binary.BigEndian.PutUint64(b[2:], uint64(r.Sample.Time))
+	binary.BigEndian.PutUint64(b[10:], r.Sample.Bits)
+	binary.BigEndian.PutUint64(b[18:], r.Order)
+	return dst
 }
 
-// ReadRecord decodes a singleton archive value and preserves its float bits.
-func ReadRecord(b []byte) (sample Sample, order uint64, correction bool, err error) {
-	if len(b) != 26 || b[0] != 1 || b[1] > 1 {
-		return Sample{}, 0, false, errors.New("invalid sealed archive record")
+func DecodeRecord(archive int, physicalSlot int64, b []byte) (Record, error) {
+	if len(b) != 26 || b[0] != 1 || b[1] > 1 || archive < 0 || physicalSlot < 0 {
+		return Record{}, fmt.Errorf("invalid sealed archive record")
 	}
-	t := binary.BigEndian.Uint64(b[2:10])
-	order = binary.BigEndian.Uint64(b[18:])
-	if t == 0 || t > math.MaxUint32 || order == 0 {
-		return Sample{}, 0, false, errors.New("invalid sealed archive record clock/order")
+	order := binary.BigEndian.Uint64(b[18:])
+	t := int64(binary.BigEndian.Uint64(b[2:]))
+	if order == 0 || t <= 0 || t > math.MaxUint32 {
+		return Record{}, fmt.Errorf("invalid sealed archive record clock/order")
 	}
-	return Sample{Time: int64(t), Bits: binary.BigEndian.Uint64(b[10:18])}, order, b[1] == 1, nil
+	return Record{Delta: Delta{Archive: archive, Slot: physicalSlot, Order: order,
+		Sample: Sample{Time: t, Bits: binary.BigEndian.Uint64(b[10:]), Sequence: order}}, Correction: b[1] == 1}, nil
 }
+
+// Digest returns the immutable schema identity validated by Prepare.
+func (p *Prepared) Digest() [32]byte { return p.policy }
+
+// Config borrows this validated immutable schema; callers must not mutate Archives.
+func (p *Prepared) Config() Config { return p.config }

@@ -11,7 +11,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 // The sealed stream's frame boundaries allow independent readers to seek
@@ -77,7 +77,7 @@ func scanDataFrames(ctx context.Context, src io.Reader, d partDescriptor, observ
 	if at != int64(ref.Bytes) {
 		return nil, errors.New("sealed data length mismatch")
 	}
-	if _, err := in.ReadByte(); err != io.EOF {
+	if _, err := in.ReadByte(); !errors.Is(err, io.EOF) {
 		if err == nil {
 			err = errors.New("unexpected trailing sealed data")
 		}

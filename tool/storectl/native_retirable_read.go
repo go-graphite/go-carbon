@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/carbonserver"
-	"github.com/go-graphite/go-carbon/internal/v2core"
-	"github.com/go-graphite/go-carbon/internal/v2daemon/moveadmin"
-	"github.com/go-graphite/go-carbon/internal/v2read"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2core"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon/moveadmin"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2read"
 	"github.com/go-graphite/go-carbon/internal/v2root"
 )
 

@@ -11,8 +11,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/go-graphite/go-carbon/internal/prom"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -21,13 +21,14 @@ func groupedImageSource(t *testing.T) string {
 	var rows []testSeries
 	for i := range 99 {
 		ls := []prom.Label{{Name: prom.NameLabel, Value: "grouped"}, {Name: "instance", Value: fmt.Sprintf("%03d", i)}}
-		if i == 38 {
+		switch {
+		case i == 38:
 			for j := range 66 {
 				ls = append(ls, prom.Label{Name: fmt.Sprintf("wide_%03d", j), Value: "present"})
 			}
-		} else if i%7 == 0 {
+		case i%7 == 0:
 			ls = append(ls, prom.Label{Name: "status", Value: "ok"})
-		} else if i%11 == 0 {
+		case i%11 == 0:
 			ls = append(ls, prom.Label{Name: "status", Value: ""})
 		}
 		rows = append(rows, testSeries{labels: ls, times: [][]int64{{0, 7}, {12, 19}}})

@@ -17,7 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 var errCompactSealPinChanged = errors.New("canonical seal manifest pin changed")
@@ -449,7 +449,7 @@ func (s *s3ReadSource) walkCompactRetirementSlots(ctx context.Context, prefix st
 		}
 		return nil
 	})
-	if err == end {
+	if errors.Is(err, end) {
 		return nil
 	}
 	return err

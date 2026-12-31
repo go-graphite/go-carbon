@@ -1,182 +1,125 @@
+// Package v2convert contains offline, part-resumable conversion primitives.
+// Source files must be immutable and owned by the caller. Never open a running
+// database here: a loose SST set is not a logical Pebble snapshot.
 package v2convert
 
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+	"hash"
+	"io"
 	"os"
-	"path/filepath"
-	"runtime"
-	"slices"
-	"strings"
-	"time"
-	"unicode/utf8"
 
-	"github.com/go-graphite/go-carbon/internal/chunkstore"
-	"github.com/go-graphite/go-carbon/internal/v2part"
-	"github.com/go-graphite/go-carbon/internal/whisperio"
-	"golang.org/x/sync/errgroup"
+	"github.com/cockroachdb/pebble/sstable"
 )
 
-// ClassicClosed evaluates only closed rollup windows using the checkpoint policy.
-const ClassicClosed = "classic-closed"
-
-type File struct {
-	Name   string
-	SHA256 string
-	Bytes  uint64
+// Entry retains Pebble's internal sequence and kind. Dropping these while
+// scanning a live store's SST set would resurrect overwritten/deleted values.
+type Entry struct {
+	Key, Value []byte
+	Trailer    uint64
+}
+type ScanStats struct {
+	Bytes                         int64
+	Entries, KeyBytes, ValueBytes uint64
+	Kinds                         map[string]uint64
+	Prefixes                      map[string]uint64
+	Digest                        string
+	RangeDeletes, RangeKeys       uint64
 }
 
-// Plan identifies one offline checkpoint and the exact names to materialize.
-// Files is the immutable flat inventory certified by the checkpoint owner.
-// Order is the asserted baseline in Stream. A native checkpoint does not
-// retain the original admission order of each point.
-type Plan struct {
-	Version      int
-	Group        v2part.Group
-	Part         v2part.PartID
-	Incarnation  v2part.PartID
-	Stream       string
-	Order        uint64
-	Now          int64  // interpretation clock and rollup fence in Unix seconds
-	RollupPolicy string // empty preserves occupied native slots
-	Names        []string
-	NameBytes    [][]byte `json:",omitempty"`
-	Files        []File
+func hashEntry(h hash.Hash, e Entry) {
+	var b [24]byte
+	binary.LittleEndian.PutUint64(b[:8], uint64(len(e.Key)))
+	binary.LittleEndian.PutUint64(b[8:16], uint64(len(e.Value)))
+	binary.LittleEndian.PutUint64(b[16:], e.Trailer)
+	h.Write(b[:])
+	h.Write(e.Key)
+	h.Write(e.Value)
 }
 
-func (p *Plan) validate(packed bool) error {
-	if p.Version != 1 || p.Now <= 0 || p.Order == 0 || p.Part == (v2part.PartID{}) ||
-		p.Incarnation == (v2part.PartID{}) || p.Group == "" || len(p.Group) > v2part.MaxNameBytes ||
-		!utf8.ValidString(string(p.Group)) || p.Stream == "" || !utf8.ValidString(p.Stream) {
-		return errors.New("invalid checkpoint plan version, clock or baseline identity")
-	}
-	switch p.RollupPolicy {
-	case "":
-	case ClassicClosed:
-		if p.Now > math.MaxUint32 {
-			return errors.New("rollup fence is outside the archive timestamp range")
-		}
-	default:
-		return fmt.Errorf("unknown converter rollup policy %q", p.RollupPolicy)
-	}
-	names, err := exactNames(p.Names, p.NameBytes, packed)
+// ScanSST walks each data block forwards, without per-name lookups. Callback
+// slices are borrowed. It inventories range records too; point entries alone
+// must never be treated as an authoritative database image.
+func ScanSST(ctx context.Context, path string, fn func(Entry) error) (out ScanStats, err error) {
+	out.Kinds = map[string]uint64{}
+	out.Prefixes = map[string]uint64{}
+	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return out, err
 	}
-	if len(names) == 0 {
-		return errors.New("checkpoint plan needs a selection of metric names")
-	}
-	p.Names = slices.Clone(names)
-	slices.Sort(p.Names)
-	for i, name := range p.Names {
-		if name == "" || len(name) > v2part.MaxNameBytes || (!packed && !utf8.ValidString(name)) || (i > 0 && p.Names[i-1] == name) {
-			return errors.New("invalid or duplicate metric name")
-		}
-	}
-	p.Files = slices.Clone(p.Files)
-	slices.SortFunc(p.Files, func(a, b File) int { return strings.Compare(a.Name, b.Name) })
-	hasMarker, hasCurrent := false, false
-	for i, file := range p.Files {
-		data, err := hex.DecodeString(file.SHA256)
-		if !filepath.IsLocal(file.Name) || filepath.Base(file.Name) != file.Name || file.Name == "." ||
-			file.Name == "LOCK" || err != nil || len(data) != sha256.Size ||
-			hex.EncodeToString(data) != file.SHA256 || (i > 0 && p.Files[i-1].Name == file.Name) {
-			return errors.New("invalid or duplicate checkpoint file")
-		}
-		hasMarker = hasMarker || file.Name == "CHUNKSTORE"
-		hasCurrent = hasCurrent || file.Name == "CURRENT"
-	}
-	if !hasMarker || !hasCurrent {
-		return errors.New("checkpoint inventory requires CHUNKSTORE and CURRENT")
-	}
-	return nil
-}
-
-// checkpointInventory also records file identity and modification time to
-// recheck the inputs after reading, without hashing the entire checkpoint twice.
-func checkpointInventory(ctx context.Context, root *os.Root, files []File, before []os.FileInfo) ([]os.FileInfo, error) {
-	dir, err := root.Open(".")
+	st, err := f.Stat()
 	if err != nil {
-		return nil, err
+		f.Close()
+		return out, err
 	}
-	entries, err := dir.ReadDir(-1)
-	if err := errors.Join(err, dir.Close()); err != nil {
-		return nil, err
+	out.Bytes = st.Size()
+	readable, err := sstable.NewSimpleReadable(f)
+	if err != nil {
+		f.Close()
+		return out, err
 	}
-	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
-	var infos []os.FileInfo
-	if before == nil {
-		infos = make([]os.FileInfo, 0, len(files))
+	r, err := sstable.NewReader(readable, sstable.ReaderOptions{}, sstable.Mergers{"go-carbon.chunks.v1": nil, "go-carbon.chunks.exact.v1": nil})
+	if err != nil {
+		readable.Close()
+		return out, err
 	}
-	n := 0
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("nonregular checkpoint entry %q", entry.Name())
-		}
-		if entry.Name() == "LOCK" {
-			continue
-		}
-		if n >= len(files) || entry.Name() != files[n].Name || uint64(info.Size()) != files[n].Bytes {
-			return nil, fmt.Errorf("unbound or changed checkpoint entry %q", entry.Name())
-		}
-		if before == nil {
-			infos = append(infos, info)
-		} else if !os.SameFile(info, before[n]) || !info.ModTime().Equal(before[n].ModTime()) {
-			return nil, fmt.Errorf("checkpoint changed during conversion: %s", entry.Name())
-		}
-		n++
+	defer func() { err = errors.Join(err, r.Close()) }()
+	out.RangeDeletes = r.Properties.NumRangeDeletions
+	out.RangeKeys = r.Properties.NumRangeKeys()
+	it, err := r.NewIter(nil, nil)
+	if err != nil {
+		return out, err
 	}
-	if n != len(files) {
-		return nil, fmt.Errorf("checkpoint file missing: %s", files[n].Name)
+	defer func() { err = errors.Join(err, it.Close()) }()
+	h := sha256.New()
+	var prefixes [256]string
+	for i := range prefixes {
+		prefixes[i] = fmt.Sprintf("%02x", i)
 	}
-	return infos, nil
-}
-
-func verifyFiles(ctx context.Context, root *os.Root, files []File) error {
-	g, ctx := errgroup.WithContext(ctx)
-	g.SetLimit(min(16, runtime.GOMAXPROCS(0)))
-	for _, file := range files {
-		if ctx.Err() != nil {
-			break
+	for k, v := it.First(); k != nil; k, v = it.Next() {
+		if err = ctx.Err(); err != nil {
+			return out, err
 		}
-		g.Go(func() error {
-			size, digest, err := v2part.FingerprintFile(ctx, root, file.Name)
-			if err != nil {
-				return fmt.Errorf("checkpoint file %q: %w", file.Name, err)
+		value, _, e := v.Value(nil)
+		if e != nil {
+			return out, e
+		}
+		entry := Entry{Key: k.UserKey, Value: value, Trailer: k.Trailer}
+		hashEntry(h, entry)
+		out.Entries++
+		out.KeyBytes += uint64(len(entry.Key))
+		out.ValueBytes += uint64(len(value))
+		out.Kinds[k.Kind().String()]++
+		prefix := "empty"
+		if len(entry.Key) > 0 {
+			prefix = prefixes[entry.Key[0]]
+		}
+		out.Prefixes[prefix]++
+		if fn != nil {
+			if err = fn(entry); err != nil {
+				return out, err
 			}
-			if size != file.Bytes || hex.EncodeToString(digest[:]) != file.SHA256 {
-				return fmt.Errorf("checkpoint checksum mismatch: %s", file.Name)
-			}
-			return nil
-		})
+		}
 	}
-	return g.Wait()
+	if err = it.Error(); err != nil {
+		return out, err
+	}
+	out.Digest = hex.EncodeToString(h.Sum(nil))
+	return out, nil
 }
 
-func checkpointDigest(files []File) (v2part.Digest, error) {
-	data, err := json.Marshal(files)
+func FileSum(path string) (string, int64, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return v2part.Digest{}, err
+		return "", 0, err
 	}
-	return sha256.Sum256(append([]byte("go-carbon-native-checkpoint-v1\x00"), data...)), nil
-}
-
-func openSource(dir string, now int64) (*chunkstore.TransferSource, error) {
-	return chunkstore.OpenCheckpointSource(dir, chunkstore.TransferSourceOptions{
-		Continuation: &whisperio.ContinuationCodec{},
-		CacheBytes:   64 << 20,
-		Now:          func() time.Time { return time.Unix(now, 0) },
-	})
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	return hex.EncodeToString(h.Sum(nil)), n, err
 }

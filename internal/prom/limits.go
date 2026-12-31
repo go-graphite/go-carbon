@@ -2,6 +2,7 @@ package prom
 
 import (
 	"fmt"
+
 	"github.com/go-graphite/go-carbon/prom"
 
 	"github.com/BurntSushi/toml"

@@ -94,11 +94,14 @@ func ReadCaptureFileBorrowed(path string, visit func([]byte, []points.Point)) (i
 	}
 	return ReadCaptureReaderBorrowed(f, visit)
 }
+
+// ReadCaptureReader passes records whose names and points the visitor can retain.
 func ReadCaptureReader(reader io.Reader, visit func(*points.Points)) (int, error) {
 	return ReadCaptureReaderBorrowed(reader, func(name []byte, data []points.Point) {
 		visit(&points.Points{Metric: string(name), Data: append([]points.Point(nil), data...)})
 	})
 }
+
 func ReadCaptureReaderBorrowed(reader io.Reader, visit func([]byte, []points.Point)) (int, error) {
 	return ReadCaptureFrames(reader, func(raw []byte, n int) error {
 		actual := 0

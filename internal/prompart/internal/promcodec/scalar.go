@@ -79,11 +79,12 @@ func encodePromGorilla(ps []Point) []byte {
 	for i, p := range ps {
 		next := p.Timestamp / unit
 		d := next - t
-		if i == 0 {
+		switch {
+		case i == 0:
 			b.put(uint64(next), 64)
-		} else if i == 1 {
+		case i == 1:
 			b.put(uint64(d), 64)
-		} else {
+		default:
 			dd := d - delta
 			switch {
 			case dd == 0:
@@ -104,11 +105,12 @@ func encodePromGorilla(ps []Point) []byte {
 		}
 		v := math.Float64bits(p.Value)
 		x := v ^ previous
-		if i == 0 {
+		switch {
+		case i == 0:
 			b.put(v, 64)
-		} else if x == 0 {
+		case x == 0:
 			b.put(0, 1)
-		} else {
+		default:
 			b.put(1, 1)
 			l, z := bits.LeadingZeros64(x), bits.TrailingZeros64(x)
 			if leading != 64 && l >= leading && z >= trailing {
@@ -146,12 +148,13 @@ func decodePromGorilla(data []byte, count int, dst []Point) ([]Point, error) {
 	var v uint64
 	leading, trailing := 64, 0
 	for i := range ps {
-		if i == 0 {
+		switch {
+		case i == 0:
 			t = int64(b.get(64))
-		} else if i == 1 {
+		case i == 1:
 			d = int64(b.get(64))
 			t += d
-		} else {
+		default:
 			code := 0
 			for code < 4 && b.get(1) != 0 {
 				code++
@@ -326,25 +329,25 @@ func appendPromInts(dst []byte, vs []int64) []byte {
 	}
 	return dst
 }
-func readPromIntsInto(data []byte, out []int64) ([]int64, []byte, error) {
+func readPromIntsInto(data []byte, out []int64) ([]byte, error) {
 	n := len(out)
 	for i := 0; i < n; {
 		u, k := binary.Uvarint(data)
 		if k <= 0 {
-			return nil, nil, errInvalidChunk
+			return nil, errInvalidChunk
 		}
 		data = data[k:]
 		if u == 0 {
 			run, k := binary.Uvarint(data)
 			if k <= 0 || run == 0 || run > uint64(n-i) {
-				return nil, nil, errInvalidChunk
+				return nil, errInvalidChunk
 			}
 			data = data[k:]
 			i += int(run)
 		} else {
 			if u == 1 {
 				if len(data) == 0 || data[0] != 0 {
-					return nil, nil, errInvalidChunk
+					return nil, errInvalidChunk
 				}
 				data = data[1:]
 				out[i] = math.MinInt64
@@ -355,7 +358,7 @@ func readPromIntsInto(data []byte, out []int64) ([]int64, []byte, error) {
 			i++
 		}
 	}
-	return out, data, nil
+	return data, nil
 }
 
 func encodePromFloatRun(ps []Point, codec uint8) []byte {
@@ -423,9 +426,9 @@ func decodePromFloatRunInto(data []byte, dst []Point) ([]Point, error) {
 	}
 	data = data[4+k:]
 	var ts, vs [promRunSamples]int64
-	_, data, err = readPromIntsInto(data, ts[:n])
+	data, err = readPromIntsInto(data, ts[:n])
 	if err == nil {
-		_, data, err = readPromIntsInto(data, vs[:n])
+		data, err = readPromIntsInto(data, vs[:n])
 	}
 	if err != nil || len(data) != 0 {
 		return nil, errInvalidChunk

@@ -49,7 +49,7 @@ func planSelect(ctx context.Context, req prom.SelectRequest, cache *matcherCache
 		return selectPlan{}, err
 	}
 	if err := validateSelect(req.Tenant, req.Start, req.End, matchers); err != nil {
-		return selectPlan{}, fmt.Errorf("%w: %v", prom.ErrInvalidSelect, err)
+		return selectPlan{}, fmt.Errorf("%w: %s", prom.ErrInvalidSelect, err.Error())
 	}
 	return selectPlan{
 		tenant: req.Tenant, window: sourceWindow{req.Start, req.End},

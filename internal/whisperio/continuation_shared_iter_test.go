@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sync"
 	"testing"
@@ -14,6 +15,14 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	whisper "github.com/go-graphite/go-whisper"
 )
+
+var temporaryOOOKey = regexp.MustCompile(`\.ooo\.[0-9a-f]{32}\.tmp$`)
+
+// recordingKey normalizes only the independently randomized temporary identity.
+// Stable paths, operations, values and errors remain part of the comparison.
+func recordingKey(key []byte) []byte {
+	return temporaryOOOKey.ReplaceAll(key, []byte(".ooo.<temporary>.tmp"))
+}
 
 // Snapshots of operation, key, value and error preserve raw bytes even if
 // the codec reuses a buffer. Quote the bytes only when reporting a mismatch.
@@ -30,7 +39,7 @@ func (r recordingIO) add(op string, key, value []byte, err error) {
 	if err != nil {
 		message = err.Error()
 	}
-	*r.log = append(*r.log, recordedCall{op, string(key), string(value), message})
+	*r.log = append(*r.log, recordedCall{op, string(recordingKey(key)), string(value), message})
 }
 
 func (r recordingIO) TimeBuckets() bool {
@@ -70,7 +79,7 @@ func (r recordingIO) DeletePrefix(prefix []byte) error {
 
 func (r recordingIO) Visit(prefix []byte, visit func([]byte, []byte) error) error {
 	err := r.ContinuationIO.Visit(prefix, func(key, value []byte) error {
-		*r.log = append(*r.log, recordedCall{"visit", string(prefix), string(key), string(value)})
+		*r.log = append(*r.log, recordedCall{"visit", string(recordingKey(prefix)), string(recordingKey(key)), string(value)})
 		return visit(key, value)
 	})
 	r.add("visit end", prefix, nil, err)

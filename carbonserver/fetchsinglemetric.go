@@ -12,6 +12,7 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
+	"github.com/go-graphite/go-carbon/internal/v2read"
 	"github.com/go-graphite/go-carbon/points"
 	protov2 "github.com/go-graphite/protocol/carbonapi_v2_pb"
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
@@ -28,6 +29,8 @@ type response struct {
 	XFilesFactor      float32
 	RequestStartTime  int64
 	RequestStopTime   int64
+	// With known occupancy, every unoccupied slot contains a gap.
+	occupied []bool
 }
 
 func (r response) enrichFromCache(listener *CarbonserverListener, cacheData []points.Point) {
@@ -147,6 +150,9 @@ func (listener *CarbonserverListener) fetchSingleMetric(ctx context.Context, met
 			RequestStopTime:   int64(untilTime),
 		}
 
+		if series, ok := m.Timeseries.(*v2read.FetchSeries); ok && m.CacheData == nil {
+			resp.occupied = series.Occupied
+		}
 		resp.enrichFromCache(listener, m.CacheData)
 
 		if listener.logger.Core().Enabled(zap.DebugLevel) {

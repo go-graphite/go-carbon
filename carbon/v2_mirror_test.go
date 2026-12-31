@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/go-graphite/go-carbon/cache"
-	"github.com/go-graphite/go-carbon/internal/v2recv"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2recv"
 	"github.com/go-graphite/go-carbon/points"
 )
 

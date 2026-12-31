@@ -1,388 +1,166 @@
 package v2core
 
 import (
-	"bytes"
-	"errors"
+	"encoding/binary"
 	"fmt"
-	"maps"
-	"os"
-	"os/exec"
+	"math/rand/v2"
 	"path/filepath"
-	"reflect"
 	"slices"
-	"strconv"
-	"syscall"
 	"testing"
-	"time"
 
-	"github.com/go-graphite/go-carbon/internal/sealrollup"
-	"github.com/go-graphite/go-carbon/internal/v2convert"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/cockroachdb/pebble"
 )
 
-var testMaintenance = MaintenanceOptions{MaxPartBytes: 1 << 20}
-
-func commitReplayRows(t *testing.T, root string, rows ...v2part.Row) L0Stats {
-	t.Helper()
-	stats, err := Replay(t.Context(), root, replayRows(rows...))
-	check(t, err)
-	return stats
-}
-
-func partInventory(t *testing.T, snap *Snapshot) []PartInfo {
-	t.Helper()
-	parts, err := snap.Parts()
-	check(t, err)
-	return parts
-}
-
-func maintenanceView(t *testing.T, root string) (map[string][]byte, []PartInfo, L0Stats) {
-	t.Helper()
-	e, err := OpenReadOnly(t.Context(), root)
-	check(t, err)
-	defer func() { check(t, e.Close()) }()
-	s, err := e.Snapshot()
-	check(t, err)
-	defer func() { check(t, s.Close()) }()
-	stats, err := s.L0()
-	check(t, err)
-	return ownerRows(t, s), partInventory(t, s), stats
-}
-
-func runMaintenance(t *testing.T, root string, opts MaintenanceOptions) MaintenanceStats {
-	t.Helper()
-	e, err := OpenMaintenance(t.Context(), root)
-	check(t, err)
-	defer func() { check(t, e.Close()) }()
-	stats, err := e.Maintain(t.Context(), opts)
-	check(t, err)
-	return stats
-}
-
-func TestNativeMaintainReplayDifferential(t *testing.T) {
-	root := replayFixture(t)
-	base, beforeParts, pending := maintenanceView(t, root)
-	if pending != (L0Stats{}) || len(beforeParts) != 1 {
-		t.Fatalf("G34 owner parts=%d l0=%+v", len(beforeParts), pending)
-	}
-	if stats := runMaintenance(t, root, testMaintenance); stats != (MaintenanceStats{}) {
-		t.Fatalf("maintenance rewrote owner with no replay: %+v", stats)
-	}
-	from := firstData(t, base)
-	// These occupy one exact slot across two turns of the ring. Include an
-	// original sealed overlap, negative zero and distinct NaN payloads.
-	removeZero := makeReplayRow(t, from, -10, 0x8000000000000000, 9, false)
-	sealedOverlap := makeReplayRow(t, from, 0, 0x7ff8000000000011, 100, true)
-	newer := makeReplayRow(t, from, 110, 0x7ff8000000000012, 1, false)
-	tied := makeReplayRow(t, from, 110, 0x7ff8000000000013, 1, false)
-	negativeZero := makeReplayRow(t, from, -20, 0x8000000000000000, 2, false)
-	if !bytes.Equal(removeZero.Key, newer.Key) {
-		t.Fatal("fixture must overlap")
-	}
-	commitReplayRows(t, root, sealedOverlap, removeZero)
-	commitReplayRows(t, root, newer, negativeZero)
-	commitReplayRows(t, root, tied)
-
-	control := filepath.Join(t.TempDir(), "control")
-	want, l0 := readReplay(t, root, control)
-	if l0.Segments != 3 || !bytes.Equal(want[string(newer.Key)], newer.Value) ||
-		!bytes.Equal(want[string(negativeZero.Key)], negativeZero.Value) ||
-		!bytes.Equal(want[string(from.Key)], from.Value) {
-		t.Fatal("unexpected G35 overlap winners")
-	}
-	stats := runMaintenance(t, root, testMaintenance)
-	if stats.ScopesCompacted != 1 || stats.PartsReplaced != 1 || stats.SegmentsRetired != 3 ||
-		stats.RemovedFiles != 4 || stats.DeferredFiles != 0 {
-		t.Fatalf("unexpected maintenance result %+v", stats)
-	}
-	saved := filepath.Join(t.TempDir(), "compacted")
-	got, pending := readReplay(t, root, saved)
-	if !reflect.DeepEqual(got, want) || pending != (L0Stats{}) {
-		t.Fatal("compaction changed logical keys or values")
-	}
-	for _, path := range []string{root, saved} {
-		if stats := commitReplayRows(t, path, removeZero, sealedOverlap); stats != (L0Stats{}) {
-			t.Fatalf("compacted batch retry changed pending inventory: %+v", stats)
+func TestCoreCompactEveryRow(t *testing.T) {
+	rng := rand.New(rand.NewPCG(813, 92))
+	var w coreCompactWorkspace
+	for _, n := range []int{1, 2, 255, 256, 4096} {
+		rows := make([]row, n)
+		for i := range rows {
+			rows[i] = row{ID: rng.Uint64(), Time: int64(rng.Uint64()), Bits: rng.Uint64(), Seq: rng.Uint64()}
 		}
-		if stats := runMaintenance(t, path, testMaintenance); stats != (MaintenanceStats{}) {
-			t.Fatalf("maintenance retry had work: %+v", stats)
+		for i, bits := range []uint64{0, 1, 1 << 63, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000042} {
+			if i < n {
+				rows[i].Bits = bits
+			}
 		}
-	}
-	// Compare future replay with the uncompacted G35 control. A newer
-	// correction can replace a folded winner, and an equal rank cannot.
-	correction := makeReplayRow(t, from, 110, 0xfff8000000000014, 1, true)
-	correctionTie := makeReplayRow(t, from, 110, 0xfff8000000000015, 1, true)
-	laterSealedOverlap := makeReplayRow(t, from, 0, 0x7ff8000000000016, 200, true)
-	for _, path := range []string{root, saved, control} {
-		commitReplayRows(t, path, correction, laterSealedOverlap)
-		commitReplayRows(t, path, correctionTie)
-	}
-	wantLater, _ := readReplay(t, control, "")
-	if !bytes.Equal(wantLater[string(correction.Key)], correction.Value) {
-		t.Fatal("control did not select the later correction")
-	}
-	for _, path := range []string{root, saved} {
-		got, _ := readReplay(t, path, "")
-		if !reflect.DeepEqual(got, wantLater) {
-			t.Fatal("replay ranking changed after compaction")
+		encoded, err := w.encode(rows)
+		if err != nil {
+			t.Fatal(err)
 		}
-		runMaintenance(t, path, testMaintenance)
-		got, _ = readReplay(t, path, "")
-		if !reflect.DeepEqual(got, wantLater) {
-			t.Fatal("repeated compaction changed replay ranking")
+		var got []row
+		if err = w.visit(encoded, func(r row) error { got = append(got, r); return nil }); err != nil || !slices.Equal(rows, got) {
+			t.Fatalf("n=%d roundtrip %v", n, err)
+		}
+		step := 1
+		if n > 256 {
+			step = 257
+		}
+		var d RawDecoder
+		key := coreKey(rows[0], 0, 0, 0)
+		binary.BigEndian.PutUint32(key[17:21], 1)
+		var decoded []row
+		if err = d.Visit(key, encoded, func(r row) error { decoded = append(decoded, r); return nil }); err != nil || !slices.Equal(rows, decoded) {
+			t.Fatal("streaming decoder", err)
+		}
+		for i := 0; i < len(encoded); i += step {
+			if err = w.visit(encoded[:i], func(row) error { return nil }); err == nil {
+				t.Fatalf("accepted truncation %d/%d", i, len(encoded))
+			}
 		}
 	}
 }
-
-func TestNativeMaintainScopedSegment(t *testing.T) {
-	base := t.TempDir()
-	now := time.Date(2025, 3, 1, 0, 0, 10, 0, time.UTC)
-	checkpoint, plan := makeCheckpointAt(t, base, []string{"fixture.scope"}, now)
-	export, dictionary, root := filepath.Join(base, "export"), filepath.Join(base, "dict"), filepath.Join(base, "owner")
-	_, err := v2convert.ConvertWithKeyPolicy(t.Context(), checkpoint, export, dictionary, v2convert.SingletonLayout, v2convert.PackedKeys, plan, 1<<20)
-	check(t, err)
-	check(t, BootstrapWithKeyPolicy(t.Context(), root, export, dictionary, v2convert.PackedKeys))
-	rows, parts, _ := maintenanceView(t, root)
-	if len(parts) != 2 {
-		t.Fatalf("expected two scopes, got %d", len(parts))
-	}
-	var batch []v2part.Row
-	for key, value := range rows {
-		k, err := v2part.Decode([]byte(key))
-		check(t, err)
-		if k.Archive == v2part.MetadataArchive {
-			continue
-		}
-		p, _, _, err := sealrollup.ReadRecord(value)
-		check(t, err)
-		delta := int64(-10)
-		if p.Time == k.Partition {
-			delta = 10
-		}
-		batch = append(batch, makeReplayRow(t, v2part.Row{Key: []byte(key), Value: value}, delta, 0x7ff8000000000017, 9, true))
-	}
-	if len(batch) != 2 {
-		t.Fatal("expected data in both scopes")
-	}
-	committed := commitReplayRows(t, root, batch...)
-	want, _ := readReplay(t, root, "")
-	opts := testMaintenance
-	opts.Scope = &parts[0].Scope
-	first := runMaintenance(t, root, opts)
-	if first.ScopesCompacted != 1 || first.PartsReplaced != 1 || first.SegmentsRetired != 0 || first.RemovedFiles != 1 {
-		t.Fatalf("first scope collected data from a second scope: %+v", first)
-	}
-	saved := filepath.Join(base, "saved")
-	got, l0 := readReplay(t, root, saved)
-	if !reflect.DeepEqual(got, want) || l0 != committed {
-		t.Fatal("the shared L0 segment or logical rows changed after the first scope")
-	}
-	for _, path := range []string{root, saved} {
-		if again := runMaintenance(t, path, opts); again != (MaintenanceStats{}) {
-			t.Fatalf("the folded scope was replayed on reopen: %+v", again)
-		}
-		remaining := testMaintenance
-		remaining.Scope = &parts[1].Scope
-		if last := runMaintenance(t, path, remaining); last.ScopesCompacted != 1 || last.SegmentsRetired != 1 || last.RemovedFiles != 2 {
-			t.Fatalf("shared segment was not reclaimed after its last scope: %+v", last)
-		}
-		got, _, l0 := maintenanceView(t, path)
-		if !reflect.DeepEqual(got, want) || l0 != (L0Stats{}) {
-			t.Fatal("both compacted scopes must reopen exactly")
-		}
-	}
-}
-
-func TestNativeMaintainPinsAndRetention(t *testing.T) {
-	root := replayFixture(t)
-	base, _, _ := maintenanceView(t, root)
-	from := firstData(t, base)
-	commitReplayRows(t, root, makeReplayRow(t, from, -10, 0x8000000000000000, 99, false))
-
-	e, err := OpenMaintenance(t.Context(), root)
-	check(t, err)
-	defer func() { check(t, e.Close()) }()
-	s, err := e.Snapshot()
-	check(t, err)
-	defer func() { check(t, s.Close()) }()
-	oldFiles := maps.Clone(s.view.files)
-	oldParts := partInventory(t, s)
-	before := ownerRows(t, s)
-	keep := 20 * time.Minute
-	now := time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC)
-	opts := maintenanceOptions{MaintenanceOptions: testMaintenance, now: func() time.Time { return now }}
-	opts.RetainFor = keep
-
-	stats, err := e.maintain(t.Context(), opts)
-	check(t, err)
-	if stats.PartsReplaced != 1 || stats.SegmentsRetired != 1 || stats.DeferredFiles != 2 || stats.RemovedFiles != 0 {
-		t.Fatalf("replaced files must stay until release and deadline: %+v", stats)
-	}
-	if !reflect.DeepEqual(partInventory(t, s), oldParts) || !reflect.DeepEqual(ownerRows(t, s), before) {
-		t.Fatal("pinned reader lost its part or data")
-	}
-	now = now.Add(keep)
-	stats, err = e.maintain(t.Context(), opts)
-	check(t, err)
-	if stats.DeferredFiles != 2 || stats.RemovedFiles != 0 {
-		t.Fatalf("expired grace must still honor a live pin: %+v", stats)
-	}
-	for name := range oldFiles {
-		_, err := e.root.Lstat(name)
-		check(t, err)
-	}
-	check(t, s.Close())
-	now = now.Add(-time.Nanosecond)
-	opts.RetainFor = 0 // cannot bring an already recorded deadline forward
-	stats, err = e.maintain(t.Context(), opts)
-	check(t, err)
-	if stats.DeferredFiles != 2 || stats.RemovedFiles != 0 {
-		t.Fatalf("released pins must still honor the recorded deadline: %+v", stats)
-	}
-	now = now.Add(time.Nanosecond)
-	stats, err = e.maintain(t.Context(), opts)
-	check(t, err)
-	if stats.DeferredFiles != 0 || stats.RemovedFiles != 2 {
-		t.Fatalf("unreferenced replacements should be reclaimed at deadline: %+v", stats)
-	}
-	for name := range oldFiles {
-		if _, err := e.root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("retired file %s remains: %v", name, err)
-		}
-	}
-	fresh, err := e.Snapshot()
-	check(t, err)
-	defer func() { check(t, fresh.Close()) }()
-	if reflect.DeepEqual(partInventory(t, fresh), oldParts) || !reflect.DeepEqual(ownerRows(t, fresh), before) {
-		t.Fatal("new snapshot did not pin the replacement with the same logical rows")
-	}
-}
-
-func TestNativeMaintainQuota(t *testing.T) {
-	root := replayFixture(t)
-	base, _, _ := maintenanceView(t, root)
-	from := firstData(t, base)
-	commitReplayRows(t, root, makeReplayRow(t, from, -10, 0x8000000000000000, 99, false))
-	want, beforeParts, beforeL0 := maintenanceView(t, root)
-	e, err := OpenMaintenance(t.Context(), root)
-	check(t, err)
-	stats, err := e.Maintain(t.Context(), MaintenanceOptions{MaxPartBytes: 1})
-	if !errors.Is(err, v2part.ErrPartLimit) || stats != (MaintenanceStats{}) {
-		t.Fatalf("quota refusal = %+v, %v", stats, err)
-	}
-	if _, err := e.root.Lstat(partStage); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("quota refusal left a stage: %v", err)
-	}
-	check(t, e.Close())
-	got, afterParts, afterL0 := maintenanceView(t, root)
-	if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(afterParts, beforeParts) || afterL0 != beforeL0 {
-		t.Fatal("quota refusal changed the active inventory")
-	}
-	runMaintenance(t, root, testMaintenance)
-}
-
-func TestNativeMaintainCrashRecovery(t *testing.T) {
-	if root := os.Getenv("TEST_NATIVE_MAINTAIN_ROOT"); root != "" {
-		step, err := strconv.Atoi(os.Getenv("TEST_NATIVE_MAINTAIN_STEP"))
-		check(t, err)
-		e, err := OpenMaintenance(t.Context(), root)
-		check(t, err)
-		_, err = e.maintain(t.Context(), maintenanceOptions{
-			MaintenanceOptions: testMaintenance, now: time.Now,
-			observe: func(s maintenanceStep) error {
-				if s == maintenanceStep(step) {
-					return syscall.Kill(os.Getpid(), syscall.SIGKILL)
+func TestCoreCompactDifferentialAndReopen(t *testing.T) {
+	t.Parallel()
+	for _, appendParts := range []bool{false, true} {
+		for _, blind := range []bool{false, true} {
+			t.Run(fmt.Sprint(appendParts, blind), func(t *testing.T) {
+				t.Parallel()
+				cfg := coreTestConfig()
+				cfg.AppendParts = appendParts
+				cfg.BlindBatch = blind
+				var digests []string
+				for _, codec := range []string{"legacy", "run1"} {
+					cfg.RawCodec = codec
+					root := t.TempDir()
+					e, err := openCore(root, cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for b := 1; b <= 9; b++ {
+						for p := 0; p < cfg.Producers; p++ {
+							if err = e.submit(p, coreRows(p, b), uint64(b), true); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+					var count int
+					for _, o := range e.owners {
+						snap := o.db.NewSnapshot()
+						err = ScanRaw(snap, func(Row) error { count++; return nil })
+						_ = snap.Close()
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					if count != 9*cfg.Producers*43 {
+						t.Fatalf("scan count %d", count)
+					}
+					if err = e.close(); err != nil {
+						t.Fatal(err)
+					}
+					digest, err := coreDigest(root, cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					digests = append(digests, digest)
+					e, err = openCore(root, cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = e.close(); err != nil {
+						t.Fatal(err)
+					}
+					cfg.RawCodec = "unknown"
+					if e, err = openCore(root, cfg); err == nil {
+						e.close()
+						t.Fatal("accepted unknown codec")
+					}
+					cfg.RawCodec = codec
+					other := cfg
+					if codec == "legacy" {
+						other.RawCodec = "run1"
+					} else {
+						other.RawCodec = "legacy"
+					}
+					if e, err = openCore(root, other); err == nil {
+						e.close()
+						t.Fatal("accepted changed codec")
+					}
 				}
-				return nil
-			},
-		})
-		check(t, err)
-		check(t, e.Close())
-		t.Fatal("requested fault point not reached")
-	}
-
-	seed := replayFixture(t)
-	base, _, _ := maintenanceView(t, seed)
-	from := firstData(t, base)
-	commitReplayRows(t, seed, makeReplayRow(t, from, -10, 0x8000000000000000, 99, false))
-	for _, step := range []maintenanceStep{
-		partWritten, partSynced, partLinked, retirementPrepared,
-		inventoryCommitted, beforeRetiredUnlink, afterRetiredUnlink, beforeRetirementClear,
-	} {
-		t.Run(fmt.Sprint(step), func(t *testing.T) {
-			root := filepath.Join(t.TempDir(), "crash")
-			want, oldStats := readReplay(t, seed, root)
-			_, oldParts, _ := maintenanceView(t, root)
-			cmd := exec.Command(os.Args[0], "-test.run=^TestNativeMaintainCrashRecovery$")
-			cmd.Env = append(os.Environ(), "TEST_NATIVE_MAINTAIN_ROOT="+root, fmt.Sprintf("TEST_NATIVE_MAINTAIN_STEP=%d", step))
-			out, err := cmd.CombinedOutput()
-			var exited *exec.ExitError
-			if !errors.As(err, &exited) || exited.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
-				t.Fatalf("wanted SIGKILL at step %d, got %v\n%s", step, err, out)
-			}
-			got, parts, l0 := maintenanceView(t, root)
-			if !reflect.DeepEqual(got, want) || len(parts) != 1 {
-				t.Fatal("reopen after kill changed the logical inventory")
-			}
-			if step < inventoryCommitted {
-				if l0 != oldStats || !reflect.DeepEqual(parts, oldParts) {
-					t.Fatal("replacement became visible before the commit")
+				if digests[0] != digests[1] {
+					t.Fatal("codec changed row digest", digests)
 				}
-			} else if l0 != (L0Stats{}) || reflect.DeepEqual(parts, oldParts) {
-				t.Fatal("reopen did not see the complete committed replacement")
-			}
-			stats := runMaintenance(t, root, testMaintenance)
-			got, parts, l0 = maintenanceView(t, root)
-			if stats.DeferredFiles != 0 || !reflect.DeepEqual(got, want) || l0 != (L0Stats{}) || len(parts) != 1 {
-				t.Fatalf("retry failed to converge: %+v", stats)
-			}
-			files, err := filepath.Glob(filepath.Join(root, firstOwner, "parts", "*"))
-			check(t, err)
-			if !slices.Equal(files, []string{filepath.Join(root, parts[0].Name)}) {
-				t.Fatalf("retry left old or unpublished parts: %v", files)
-			}
-			runs, err := os.ReadDir(filepath.Join(root, firstOwner, l0Directory))
-			check(t, err)
-			if len(runs) != 0 {
-				t.Fatal("retry left retired segments")
-			}
-			if again := runMaintenance(t, root, testMaintenance); again != (MaintenanceStats{}) {
-				t.Fatalf("maintenance repeated completed work: %+v", again)
-			}
-		})
+			})
+		}
 	}
 }
-
-func TestNativeMaintainRetirementSurvivesReplay(t *testing.T) {
-	root := replayFixture(t)
-	base, _, _ := maintenanceView(t, root)
-	from := firstData(t, base)
-	folded := makeReplayRow(t, from, -10, 0x8000000000000000, 9, false)
-	commitReplayRows(t, root, folded)
-	opts := testMaintenance
-	opts.RetainFor = time.Hour
-	keep := runMaintenance(t, root, opts)
-	if keep.RemovedFiles != 0 || keep.DeferredFiles != 2 {
-		t.Fatalf("new retirement skipped grace: %+v", keep)
+func TestCoreCompactCorruption(t *testing.T) {
+	t.Parallel()
+	var w coreCompactWorkspace
+	b, err := w.encode([]row{{ID: 9, Time: -1, Bits: 1, Seq: 99}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	dir := filepath.Join(root, firstOwner, l0Directory)
-	old, err := os.ReadDir(dir)
-	check(t, err)
-	if len(old) != 1 {
-		t.Fatal("retained replay file missing")
+	bad := slices.Clone(b)
+	binary.BigEndian.PutUint32(bad[4:], ^uint32(0))
+	if w.visit(bad, func(row) error { return nil }) == nil {
+		t.Fatal("accepted corrupt lengths")
 	}
-	next := makeReplayRow(t, from, -20, 0x7ff8000000000042, 10, true)
-	if l0 := commitReplayRows(t, root, next); l0.Segments != 1 {
-		t.Fatalf("new replay did not use the compacted catalog: %+v", l0)
+	cfg := coreTestConfig()
+	cfg.RawCodec = "run1"
+	cfg.Shards = 1
+	root := t.TempDir()
+	e, err := openCore(root, cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, err = os.Stat(filepath.Join(dir, old[0].Name()))
-	check(t, err)
-	if l0 := commitReplayRows(t, root, folded); l0.Segments != 1 {
-		t.Fatalf("already compacted replay was admitted again: %+v", l0)
+	if err = e.close(); err != nil {
+		t.Fatal(err)
 	}
-	opts.RetainFor = 0
-	keep = runMaintenance(t, root, opts)
-	if keep.RemovedFiles != 2 || keep.DeferredFiles != 2 {
-		t.Fatalf("retry shortened an existing recorded deadline: %+v", keep)
+	db, err := pebble.Open(filepath.Join(root, "owner-000"), &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	key := coreKey(row{ID: 9}, 0, 0, 0)
+	binary.BigEndian.PutUint32(key[17:21], 1)
+	if err = db.Set(key, bad, pebble.Sync); err != nil {
+		t.Fatal(err)
+	}
+	snap := db.NewSnapshot()
+	defer snap.Close()
+	if _, err = Read(snap, 9); err == nil {
+		t.Fatal("read accepted corrupt run")
 	}
 }

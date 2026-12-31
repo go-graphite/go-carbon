@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 )
 
 type lazyFloatPart struct {

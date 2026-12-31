@@ -10,31 +10,28 @@ type Position struct {
 type Frontier []Position
 
 func (f Frontier) Validate() error {
-	_, err := f.cursors()
-	return err
-}
-
-func (f Frontier) cursors() (map[string]uint64, error) {
+	seen := map[string]bool{}
 	if len(f) == 0 {
-		return nil, fmt.Errorf("empty frontier")
+		return fmt.Errorf("empty frontier")
 	}
-	cursors := make(map[string]uint64, len(f))
 	for _, p := range f {
-		if _, seen := cursors[p.Owner]; p.Owner == "" || seen {
-			return nil, fmt.Errorf("invalid frontier")
+		if p.Owner == "" || seen[p.Owner] {
+			return fmt.Errorf("invalid frontier")
 		}
-		cursors[p.Owner] = p.Cursor
+		seen[p.Owner] = true
 	}
-	return cursors, nil
+	return nil
 }
-
 func (f Frontier) Covers(other Frontier) bool {
-	cursors, err := f.cursors()
-	if err != nil || other.Validate() != nil {
+	if f.Validate() != nil || other.Validate() != nil {
 		return false
 	}
 	for _, p := range other {
-		if cursor, found := cursors[p.Owner]; !found || cursor < p.Cursor {
+		found := false
+		for _, q := range f {
+			found = found || q.Owner == p.Owner && q.Cursor >= p.Cursor
+		}
+		if !found {
 			return false
 		}
 	}
@@ -81,32 +78,26 @@ type Fence struct {
 
 func (f Fence) Digest() string { return digest(f) }
 func (f Fence) Validate(d Document) error {
-	r, err := d.Lookup(f.Group, f.Replica)
-	if err != nil {
-		return err
+	r, e := d.Lookup(f.Group, f.Replica)
+	if e != nil {
+		return e
 	}
-	return f.validate(r, d.Digest())
-}
-
-func (f Fence) validate(r Replica, mapDigest string) error {
-	if f.Epoch != r.Epoch || f.MapDigest != mapDigest {
-		return fmt.Errorf("fence: %w", ErrStaleEpoch)
-	}
-	if f.Store != r.Writer || f.Operation == "" || f.WriterSet != digest(r.Producers) || len(f.Ends) != len(r.Producers) {
+	if f.Store != r.Writer || f.Epoch != r.Epoch || f.MapDigest != d.Digest() || f.Operation == "" || f.WriterSet != digest(r.Producers) || len(f.Ends) != len(r.Producers) {
 		return fmt.Errorf("fence identity mismatch")
 	}
-	remaining := make(map[Lane]struct{}, len(r.Producers))
-	for _, l := range r.Producers {
-		remaining[l] = struct{}{}
-	}
+	seen := map[Lane]bool{}
 	for _, m := range f.Ends {
-		if _, found := remaining[m.Lane]; !found || m.Final != m.Durable {
+		found := false
+		for _, l := range r.Producers {
+			found = found || l == m.Lane
+		}
+		if !found || seen[m.Lane] || m.Final != m.Durable {
 			return fmt.Errorf("missing or undrained producer lane")
 		}
-		delete(remaining, m.Lane)
+		seen[m.Lane] = true
 	}
-	if err := f.Frontier.Validate(); err != nil {
-		return err
+	if e = f.Frontier.Validate(); e != nil {
+		return e
 	}
 	return f.Roots.Validate()
 }
@@ -133,24 +124,27 @@ type Activation struct {
 	Coverage Coverage `json:"coverage"`
 }
 
-func (a Activation) validate(before, after Replica, oldDigest, nextDigest, operation string) error {
+func (a Activation) Validate(old, next Document) error {
 	f, c := a.Fence, a.Coverage
-	if err := f.validate(before, oldDigest); err != nil {
-		return err
+	if e := f.Validate(old); e != nil {
+		return e
 	}
-	if c.Epoch != after.Epoch || c.MapDigest != nextDigest {
-		return fmt.Errorf("coverage: %w", ErrStaleEpoch)
+	before, e := old.Lookup(f.Group, f.Replica)
+	if e != nil {
+		return e
 	}
-	if before.Epoch == ^uint64(0) || after.Epoch != before.Epoch+1 ||
-		f.Operation != operation || c.Operation != operation || c.Group != f.Group ||
-		c.Replica != f.Replica || c.Store != after.Writer || c.FenceDigest != f.Digest() {
+	after, e := next.Lookup(f.Group, f.Replica)
+	if e != nil {
+		return e
+	}
+	if before.Epoch == ^uint64(0) || after.Epoch != before.Epoch+1 || f.Operation != next.Operation || c.Operation != next.Operation || c.Group != f.Group || c.Replica != f.Replica || c.Store != after.Writer || c.Epoch != after.Epoch || c.MapDigest != next.Digest() || c.FenceDigest != f.Digest() {
 		return fmt.Errorf("activation identity mismatch")
 	}
 	if !c.Frontier.Covers(f.Frontier) {
 		return fmt.Errorf("target frontier has gaps")
 	}
-	if err := c.Roots.Validate(); err != nil {
-		return err
+	if e = c.Roots.Validate(); e != nil {
+		return e
 	}
 	seen := map[Requirement]bool{}
 	for _, q := range c.Required {
@@ -170,39 +164,38 @@ func (a Activation) validate(before, after Replica, oldDigest, nextDigest, opera
 	return nil
 }
 func (d Document) ValidateTransition(next Document, receipts []Activation) error {
-	after := next.replicaIndex()
-	if err := d.validateSuccessor(next, after); err != nil {
-		return err
+	if e := d.ValidateSuccessor(next); e != nil {
+		return e
 	}
-	byScope := make(map[replicaKey]Activation, len(receipts))
-	for _, a := range receipts {
-		key := replicaKey{a.Fence.Group, a.Fence.Replica}
-		if _, exists := byScope[key]; exists {
-			return fmt.Errorf("duplicate activation for %s/%s", key.group, key.replica)
-		}
-		byScope[key] = a
-	}
-	oldDigest, nextDigest := d.Digest(), next.Digest()
+	used := make([]bool, len(receipts))
 	for _, g := range d.Groups {
-		group := g.Selector.GroupID()
 		for _, r := range g.Replicas {
-			key := replicaKey{group, r.ID}
-			n := after[key]
+			n, _ := next.Lookup(g.Selector.GroupID(), r.ID)
 			if n.Epoch == r.Epoch {
 				continue
 			}
-			a, present := byScope[key]
-			if !present {
-				return fmt.Errorf("epoch activation for %s/%s requires fence and coverage", group, r.ID)
+			found := false
+			for i, a := range receipts {
+				if a.Fence.Group == g.Selector.GroupID() && a.Fence.Replica == r.ID {
+					if found {
+						return fmt.Errorf("duplicate activation")
+					}
+					if e := a.Validate(d, next); e != nil {
+						return e
+					}
+					used[i] = true
+					found = true
+				}
 			}
-			if err := a.validate(r, n, oldDigest, nextDigest, next.Operation); err != nil {
-				return fmt.Errorf("activation %s/%s: %w", group, r.ID, err)
+			if !found {
+				return fmt.Errorf("epoch activation requires fence and coverage")
 			}
-			delete(byScope, key)
 		}
 	}
-	if len(byScope) != 0 {
-		return fmt.Errorf("%d unrelated activation receipt(s)", len(byScope))
+	for _, v := range used {
+		if !v {
+			return fmt.Errorf("unrelated activation receipt")
+		}
 	}
 	return nil
 }

@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/go-graphite/go-carbon/internal/downsize"
@@ -72,11 +74,22 @@ func runCLI(args []string) int {
 
 func upstreamCommands() map[string]func([]string) error {
 	return map[string]func([]string) error{
-		"serve-readonly":    serveReadOnly,
-		"maintain":          maintain,
-		"inventory":         inventoryMain,
-		"placement":         func(args []string) error { return placementMain(args, os.Stdout) },
-		"move":              func(args []string) error { return moveMain(args, os.Stdout) },
+		"serve-readonly": serveReadOnly,
+		"maintain":       maintain,
+		"inventory":      inventoryMain,
+		"placement": func(args []string) error {
+			if len(args) > 0 && strings.HasPrefix(args[0], "-") {
+				return placement(args, os.Stdout)
+			}
+			return placementMain(args, os.Stdout)
+		},
+		"move": func(args []string) error {
+			if len(args) > 0 && strings.HasPrefix(args[0], "-") {
+				return moveAdmin(args, os.Stdout)
+			}
+			return moveMain(args, os.Stdout)
+		},
+		"move-stage":        func(args []string) error { return moveStage(args, os.Stdout) },
 		"native":            nativeMain,
 		"verify-checkpoint": verifyPrometheusCheckpoint,
 		"clone":             cloneMain,
@@ -133,8 +146,11 @@ func isBuiltin(name string) bool {
 
 func run(args []string) error {
 	commands := mainCommands()
-	if len(args) >= 2 && args[0] == "sync" && args[1] == "--parts" {
-		return partSyncMain(args[2:])
+	if len(args) >= 2 && args[0] == "sync" && slices.Contains(args[1:], "--parts") {
+		if len(args) >= 3 && args[1] == "--parts" && !strings.HasPrefix(args[2], "-") {
+			return nativePartSyncMain(args[2:])
+		}
+		return partSyncMain(args[1:])
 	}
 	if len(args) > 0 {
 		if handler, ok := commands[args[0]]; ok {

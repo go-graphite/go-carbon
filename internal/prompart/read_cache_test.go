@@ -25,6 +25,7 @@ func TestVerifiedFrameCacheSharesMiss(t *testing.T) {
 		admission := &frameAdmission{}
 		release := make(chan struct{})
 		var reads int
+		//nolint:unparam // verified requires a reader callback returning an error.
 		read := func(bool) ([]byte, error) {
 			reads++
 			<-release
@@ -123,7 +124,7 @@ func TestSingleReadCachesMatchMaster(t *testing.T) {
 					load := func(bool) ([]byte, error) { return raw, nil }
 					want, wantErr := frames.verified(t.Context(), bk, charge, nil, load)
 					got, err := caches.blocks.verified(t.Context(), bk, charge, nil, load)
-					if err != wantErr || !bytes.Equal(got, want) {
+					if !errors.Is(err, wantErr) || !bytes.Equal(got, want) {
 						t.Fatalf("step %d: verified frame differs from master", i)
 					}
 				} else {

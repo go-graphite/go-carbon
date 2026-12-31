@@ -1,6 +1,6 @@
 // Package partsrun encodes immutable metric runs without changing timestamp,
 // float bits, order or sequence. Keys, policy and archive identity live outside
-// the value. The offline owner uses these values in committed L0 segments.
+// the value. Version 1 is shared by the compact head and persisted archive runs.
 package partsrun
 
 import (
@@ -27,13 +27,13 @@ type Workspace struct {
 	payload, compressed, decoded []byte
 }
 
-// Append reads the accessor repeatedly and appends one complete version-1 run. The accessor must
-// remain stable until Append returns. No expanded sample slice is allocated.
+// Append appends one run without requiring caller-owned scratch.
 func Append(dst []byte, clock int64, count int, at func(int) Sample) ([]byte, error) {
 	return AppendWithWorkspace(dst, clock, count, at, nil)
 }
 
-// AppendWithWorkspace is byte-identical to Append, with reusable temporary bytes.
+// AppendWithWorkspace appends one complete version-1 run using reusable scratch.
+// The accessor must remain stable until the call returns.
 func AppendWithWorkspace(dst []byte, clock int64, count int, at func(int) Sample, w *Workspace) ([]byte, error) {
 	if count < 0 || count > 1<<26 || at == nil {
 		return dst, errors.New("invalid run input")

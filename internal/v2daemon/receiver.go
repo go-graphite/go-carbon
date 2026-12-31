@@ -1,293 +1,261 @@
 package v2daemon
 
 import (
-	"context"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net"
-	"os"
+	"slices"
+	"strings"
+	"time"
 
-	"github.com/go-graphite/go-carbon/internal/inputlog"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/internal/namefp"
 	"github.com/go-graphite/go-carbon/internal/v2recv"
-	"github.com/go-graphite/go-carbon/internal/v2wire"
+	"github.com/go-graphite/go-carbon/points"
 )
 
-const (
-	maxIntakeStreams = 1024
-	orderShift       = 20
-	maxIntakeSeq     = (1 << (63 - orderShift)) - 1
-)
+// PolicyResolver returns the immutable policy for a newly admitted name.
+// TCP contains points rather than classic persister UpdateMany boundaries. Each
+// point is an explicit application; batching socket reads must not change it.
+// An error refuses only that name's point.
+type PolicyResolver func(string) ([]byte, error)
 
-type intakeStep uint8
+// ErrNameTooLong refuses names classic cannot store either: longer than
+// points.MaxMetricNameBytes, or with a Whisper path component (the leaf with
+// its ".wsp") over the 255-byte filesystem name limit.
+var ErrNameTooLong = errors.New("metric name too long")
 
-const (
-	requestDurable intakeStep = iota + 1
-	ownerCommitted
-	checkpointDurable
-	requestRetired
-)
-
-type intake struct {
-	log      *inputlog.RequestLog
-	sequence uint64
-	receipts map[string]v2recv.Receipt
-	mirror   MirrorCheckpoint
-	resolve  func(string, int64, uint64, uint64) (v2part.Row, bool, error)
-	observe  func(intakeStep)
+func checkNameLimits(name string) error {
+	if len(name) > points.MaxMetricNameBytes {
+		return fmt.Errorf("%w: %d bytes, limit %d", ErrNameTooLong, len(name), points.MaxMetricNameBytes)
+	}
+	for rest := name; ; {
+		i := strings.IndexByte(rest, '.')
+		leaf := i < 0
+		if leaf {
+			i = len(rest) + len(".wsp")
+		}
+		if i > maxFileNameBytes {
+			return fmt.Errorf("%w: path component of %d bytes, limit %d", ErrNameTooLong, i, maxFileNameBytes)
+		}
+		if leaf {
+			return nil
+		}
+		rest = rest[i+1:]
+	}
 }
 
-func (i *intake) reached(step intakeStep) {
-	if i.observe != nil {
-		i.observe(step)
-	}
+const maxFileNameBytes = 255 // NAME_MAX on Linux filesystems
+
+// FutureTimestampError refuses one point stamped more than Config.FutureLimit
+// after its batch's admission clock. Like VictoriaMetrics, v2 keeps no ring:
+// a point it accepts stays, so far-future garbage would stay forever.
+type FutureTimestampError struct{ Timestamp, Clock int64 }
+
+func (e *FutureTimestampError) Error() string {
+	return fmt.Sprintf("timestamp %d is beyond the future limit (admission clock %d)", e.Timestamp, e.Clock)
 }
 
-type application struct {
-	Rows    []v2part.Row
-	Receipt *v2recv.Receipt
-	Mirror  *MirrorCheckpoint `json:",omitempty"`
+// applicationOwner maps a name to its local ID (its producer catalog ID, or
+// in a dictionary store its producer bind order) with one namefp.Table probe
+// keyed by the name's 96-bit fingerprint. No name bytes are read or kept. A
+// miss checks the store dictionary (or the producer catalog) first; only a
+// name absent there resolves its admission policy and registers a new identity.
+type applicationOwner struct {
+	p        *Producer
+	resolve  PolicyResolver
+	throttle func(*points.Points, bool) bool
+	reject   func(name string, err error) // one refused point; nil ignores
+	future   int64                        // seconds a point may lead its batch clock; 0 = no limit
+	names    namefp.Table                 // fingerprint → local ID
+	apps     []Application
+	sequence []uint64
 }
 
-func streamKey(r *v2recv.Receipt) string { return hex.EncodeToString(r.Stream[:]) }
-
-// Listen opens an explicit Graphite TCP endpoint and recovers its journal
-// before accepting data. The store owns the listener through Close.
-func (s *Store) Listen(ctx context.Context, address string, key []byte) (*v2recv.Server, error) {
-	return s.listen(ctx, address, key, nil)
-}
-
-func (s *Store) listen(ctx context.Context, address string, key []byte, observe func(intakeStep)) (_ *v2recv.Server, err error) {
-	s.listenMu.Lock()
-	defer s.listenMu.Unlock()
-	if s.closing.Load() {
-		return nil, os.ErrClosed
+// register admits a new name; the borrowed batch name is not retained. Its
+// errors refuse only this name unless the producer itself failed; a catalog
+// I/O failure surfaces at the next Drain.
+func (o *applicationOwner) register(name string, fp namefp.Fingerprint) (uint32, error) {
+	if err := checkNameLimits(name); err != nil {
+		return 0, err
 	}
-	if s.receiver != nil {
-		return nil, errors.New("native intake listener already started")
+	if o.p.failed != nil {
+		return 0, o.p.failed
 	}
-	if address == "" || len(key) != 0 && (len(key) < v2wire.MinKeyBytes || len(key) > 4096) {
-		return nil, errors.New("native intake requires an address and an optional 32–4096 byte key")
-	}
-	l, err := net.Listen("tcp", address)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, l.Close())
-		}
-	}()
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	root, err := s.writer.OpenIntakeRoot()
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, root.Close())
-		}
-	}()
-	i, err := s.recoverIntake(ctx, root)
-	if err != nil {
-		return nil, err
-	}
-	i.observe = observe
-	s.intakeRoot = root
-	s.receiver = v2recv.Start(l, key, func(points []v2recv.Point, receipt *v2recv.Receipt) (v2recv.Result, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.intakeErr != nil {
-			return v2recv.Result{}, s.intakeErr
-		}
-		result, err := s.receive(i, points, receipt)
-		if err != nil && !errors.Is(err, v2recv.ErrRequest) {
-			s.intakeErr = err
-		}
-		return result, err
-	})
-	return s.receiver, nil
-}
-
-func (s *Store) recoverIntake(ctx context.Context, root *os.Root) (*intake, error) {
-	journal, checkpoint, pending, err := inputlog.OpenRequestLog(root)
-	if err != nil {
-		return nil, err
-	}
-	i := &intake{log: journal, sequence: checkpoint.Sequence, receipts: make(map[string]v2recv.Receipt), resolve: s.writer.GraphiteResolver()}
-	if checkpoint.Sequence != 0 {
-		if err := i.restoreCheckpoint(checkpoint.Payload); err != nil {
-			return nil, fmt.Errorf("decode native intake checkpoint: %w", err)
-		}
-	}
-	if pending.Sequence != 0 {
-		var app application
-		if err := json.Unmarshal(pending.Payload, &app); err != nil {
-			return nil, fmt.Errorf("decode pending native intake: %w", err)
-		}
-		if pending.Sequence > maxIntakeSeq || len(app.Rows) >= 1<<orderShift {
-			return nil, errors.New("invalid pending native intake bounds")
-		}
-		if app.Receipt != nil {
-			if retry, err := i.checkReceipt(app.Receipt); !app.Receipt.Position.Valid() || retry || err != nil {
-				return nil, errors.New("invalid pending native intake receipt")
+	// Recovered producers open on first demand. Resolve persisted names before
+	// consulting today's admission policy, as an eagerly opened catalog did.
+	var id uint64
+	if o.p.dictStore() {
+		if o.p.mirror == nil {
+			h, err := o.p.engine.FindIdentity(name)
+			if err != nil {
+				return 0, err
+			}
+			if h != nil {
+				id = o.p.bind(h)
 			}
 		}
-		if app.Mirror != nil && (app.Receipt != nil || len(app.Rows) == 0 || len(app.Rows) > MirrorBatchPoints ||
-			!app.Mirror.valid() || app.Mirror.Points <= i.mirror.Points || app.Mirror.Points-i.mirror.Points != uint64(len(app.Rows))) {
-			return nil, errors.New("invalid pending classic shadow checkpoint")
+	} else if err := o.p.openCatalog(); err != nil {
+		return 0, err
+	} else if o.p.mirror == nil {
+		id = o.p.catalog.Find(name)
+	}
+	if id != 0 {
+		// Recovery already validated this name's immutable admission policy.
+		// The receiver table is process-local, so its first miss after restart
+		// must not repeat schema matching or classic-baseline admission I/O.
+		// Mirrored writes still validate against the live classic writer.
+		if _, _, err := o.p.application(id); err != nil {
+			return 0, err
 		}
-		if err := s.commitIntake(ctx, i, pending.Sequence, app); err != nil {
-			return nil, err
-		}
-	}
-	return i, nil
-}
-
-// Keep the listener's checkpoint bytes unchanged when shadow has never
-// written. The reserved key cannot collide with a client's hex stream ID.
-func (i *intake) restoreCheckpoint(payload []byte) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &fields); err != nil {
-		return err
-	}
-	if fields == nil || i.sequence > maxIntakeSeq {
-		return errors.New("invalid native intake checkpoint")
-	}
-	if raw, ok := fields[mirrorKey]; ok {
-		if err := json.Unmarshal(raw, &i.mirror); err != nil || !i.mirror.valid() || i.mirror.Points == 0 {
-			return errors.New("invalid classic shadow checkpoint")
-		}
-		delete(fields, mirrorKey)
-	}
-	if len(fields) > maxIntakeStreams {
-		return errors.New("too many native intake checkpoint streams")
-	}
-	for key, raw := range fields {
-		var receipt v2recv.Receipt
-		if err := json.Unmarshal(raw, &receipt); err != nil || !receipt.Position.Valid() || key != streamKey(&receipt) {
-			return errors.New("invalid native intake checkpoint receipt")
-		}
-		i.receipts[key] = receipt
-	}
-	return nil
-}
-
-func (i *intake) checkpoint() ([]byte, error) {
-	raw, err := json.Marshal(i.receipts)
-	if err != nil || i.mirror.Points == 0 {
-		return raw, err
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return nil, err
-	}
-	shadow, err := json.Marshal(i.mirror)
-	if err != nil {
-		return nil, err
-	}
-	fields[mirrorKey] = shadow
-	return json.Marshal(fields)
-}
-
-func (i *intake) checkReceipt(r *v2recv.Receipt) (bool, error) {
-	previous, found := i.receipts[streamKey(r)]
-	if found && *r == previous {
-		return true, nil
-	}
-	if r.Sequence == 0 || r.Sequence-1 != previous.Sequence || !found && len(i.receipts) == maxIntakeStreams {
-		return false, v2recv.ErrRequest
-	}
-	return false, nil
-}
-
-func (s *Store) receive(i *intake, points []v2recv.Point, receipt *v2recv.Receipt) (v2recv.Result, error) {
-	return s.receiveApplication(i, points, receipt, nil)
-}
-
-func (s *Store) receiveApplication(i *intake, points []v2recv.Point, receipt *v2recv.Receipt, mirror *MirrorCheckpoint) (v2recv.Result, error) {
-	if receipt != nil {
-		retry, err := i.checkReceipt(receipt)
-		if retry || err != nil {
-			return v2recv.Result{Retry: retry}, err
-		}
-	}
-	sequence := i.sequence + 1
-	if sequence > maxIntakeSeq || len(points) >= 1<<orderShift {
-		return v2recv.Result{}, errors.New("native intake sequence or point limit reached")
-	}
-	app := application{Rows: make([]v2part.Row, 0, len(points)), Receipt: receipt, Mirror: mirror}
-	var rejected uint64
-	for j, p := range points {
-		// Native intake corrections sort after converted archive rows. The
-		// durable request sequence and row position reproduce the same order
-		// on every retry, including across restart.
-		order := 1<<63 | sequence<<orderShift | uint64(j)
-		row, ok, err := i.resolve(p.Name, p.Timestamp, math.Float64bits(p.Value), order)
+	} else {
+		policy, err := o.resolve(name)
 		if err != nil {
-			return v2recv.Result{}, err
+			return 0, err
 		}
-		if ok {
-			app.Rows = append(app.Rows, row)
+		_, id, err = o.p.RegisterApplication(name, policy)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if id > namefp.MaxLocal {
+		return 0, errors.New("receiver name table: producer catalog ID exceeds 32 bits")
+	}
+	o.names.Put(fp, uint32(id))
+	return uint32(id), nil
+}
+
+func (o *applicationOwner) Append(names []string, hashes []uint64, data []points.Point, _ []uint64, clock int64) error {
+	return o.appendNames(names, nil, nil, hashes, data, clock)
+}
+
+func (o *applicationOwner) AppendBytes(text []byte, ends []int, hashes []uint64, data []points.Point, _ []uint64, clock int64) error {
+	return o.appendNames(nil, text, ends, hashes, data, clock)
+}
+
+func (o *applicationOwner) appendNames(names []string, text []byte, ends []int, hashes []uint64, data []points.Point, clock int64) error {
+	o.apps = slices.Grow(o.apps[:0], len(data))
+	o.sequence = slices.Grow(o.sequence[:0], len(data))[:len(data)]
+	apps := o.apps[:0]
+	admitted := o.names.Len()
+	defer func() { clear(apps); o.apps = apps[:0] }()
+	var previous namefp.Fingerprint
+	var local uint32 // 0 until the first admitted name: catalog IDs start at 1
+	start := 0
+	latest := int64(math.MaxInt64)
+	if o.future > 0 {
+		latest = clock + o.future
+	}
+	for i := range data {
+		var name string
+		var raw []byte
+		if ends != nil {
+			raw = text[start:ends[i]]
+			start = ends[i]
 		} else {
-			rejected++
+			name = names[i]
 		}
-	}
-	if mirror != nil && rejected != 0 {
-		return v2recv.Result{}, fmt.Errorf("classic shadow rejected %d points outside the packed catalog or scopes: %w", rejected, v2recv.ErrRequest)
-	}
-	if receipt != nil && rejected != 0 {
-		return v2recv.Result{}, v2recv.ErrRequest
-	}
-	result := v2recv.Result{Applied: uint64(len(app.Rows)), Rejected: rejected}
-	if len(app.Rows) == 0 && receipt == nil {
-		return result, nil
-	}
-	raw, err := json.Marshal(app)
-	if err != nil {
-		return v2recv.Result{}, err
-	}
-	if err := i.log.Stage(inputlog.RequestRecord{Sequence: sequence, Payload: raw}); err != nil {
-		return v2recv.Result{}, err
-	}
-	i.reached(requestDurable)
-	return result, s.commitIntake(context.Background(), i, sequence, app)
-}
-
-func (s *Store) commitIntake(ctx context.Context, i *intake, sequence uint64, app application) error {
-	if _, err := s.writer.Apply(ctx, func(yield func(v2part.Row, error) bool) {
-		for _, row := range app.Rows {
-			if !yield(row, nil) {
-				return
+		if data[i].Timestamp > latest {
+			if o.reject != nil {
+				if ends != nil {
+					name = string(raw)
+				}
+				o.reject(name, &FutureTimestampError{Timestamp: data[i].Timestamp, Clock: clock})
+			}
+			continue
+		}
+		var route uint64
+		switch {
+		case hashes != nil:
+			route = hashes[i]
+		case ends != nil:
+			route = namefp.Route(raw)
+		default:
+			route = namefp.Route(name)
+		}
+		var hash uint64
+		if ends != nil {
+			hash = namefp.HashBytes(raw)
+		} else {
+			hash = namefp.Hash(name)
+		}
+		fp := namefp.Of(hash, route)
+		if local == 0 || previous != fp {
+			local, _ = o.names.Get(fp)
+			previous = fp
+		}
+		if ends != nil {
+			if local == 0 {
+				name = string(raw)
+			} else if o.throttle != nil {
+				name = o.p.handle(uint64(local)).Name() // quota checks reuse the identity's string
 			}
 		}
-	}); err != nil {
-		return fmt.Errorf("apply native intake request %d: %w", sequence, err)
+		if o.throttle != nil && o.throttle(&points.Points{Metric: name, Data: data[i : i+1]}, false) {
+			continue
+		}
+		if local == 0 {
+			var err error
+			if local, err = o.register(name, fp); err != nil {
+				if o.p.failed != nil {
+					return err
+				}
+				if o.reject != nil {
+					o.reject(name, err)
+				}
+				continue // local is 0, so the next point probes again
+			}
+		}
+		index := len(apps)
+		order := o.p.applyOrder + uint64(index) + 1
+		o.sequence[index] = order
+		apps = append(apps, Application{Registered: o.p.handle(uint64(local)), LocalID: uint64(local), Order: order, Clock: clock, Points: data[i : i+1], Sequence: o.sequence[index : index+1 : index+1]})
 	}
-	i.reached(ownerCommitted)
-	if app.Receipt != nil {
-		i.receipts[streamKey(app.Receipt)] = *app.Receipt
+	if len(apps) == 0 {
+		return nil
 	}
-	if app.Mirror != nil {
-		i.mirror = *app.Mirror
-	}
-	checkpoint, err := i.checkpoint()
-	if err != nil {
+	if err := o.p.AppendApplications(apps); err != nil {
 		return err
 	}
-	if err := i.log.Checkpoint(inputlog.RequestRecord{Sequence: sequence, Payload: checkpoint}); err != nil {
-		return err
+	// A first admission must not stack the producer drain tick behind the
+	// receiver batch wait. Established names retain ordinary grouped writes.
+	if o.names.Len() != admitted {
+		return o.p.Drain()
 	}
-	i.reached(checkpointDurable)
-	if err := i.log.Retire(); err != nil {
-		return err
-	}
-	i.reached(requestRetired)
-	i.sequence = sequence
 	return nil
+}
+
+// Ordinary ticks sync the journal; only maintenance requires a core frontier.
+func (o *applicationOwner) Seal() error  { return nil }
+func (o *applicationOwner) Drain() error { return o.p.Drain() }
+func (o *applicationOwner) Flush() error { return o.p.Flush() }
+
+func (s *Store) ReceiveTCP(l net.Listener, cfg v2recv.Config) (*v2recv.Server, error) {
+	if s.cfg.Layer != 1 {
+		return nil, errors.New("raw TCP adapter requires named layer 1")
+	}
+	owners := make([]v2recv.Owner, len(s.Producers))
+	for i, p := range s.Producers {
+		owners[i] = p
+	}
+	return v2recv.Start(l, owners, cfg)
+}
+
+// ReceiveApplicationsTCP wires canonical L3 rollups and lossless journal replay.
+// Geometry and original application order survive receiver/restart boundaries.
+func (s *Store) ReceiveApplicationsTCP(l net.Listener, cfg v2recv.Config, resolve PolicyResolver) (*v2recv.Server, error) {
+	return s.ReceiveApplicationsTCPWithAdmission(l, cfg, resolve, nil, nil)
+}
+
+// ReceiveApplicationsTCPWithAdmission applies the host quota gate before
+// journaling. reject sees each point refused by its name; intake continues.
+func (s *Store) ReceiveApplicationsTCPWithAdmission(l net.Listener, cfg v2recv.Config, resolve PolicyResolver, throttle func(*points.Points, bool) bool, reject func(string, error)) (*v2recv.Server, error) {
+	if s.cfg.Layer != 3 || resolve == nil {
+		return nil, errors.New("L3 TCP requires a policy resolver")
+	}
+	owners := make([]v2recv.Owner, len(s.Producers))
+	for i, p := range s.Producers {
+		owners[i] = &applicationOwner{p: p, resolve: resolve, throttle: throttle, reject: reject, future: int64(s.cfg.FutureLimit / time.Second)}
+	}
+	return v2recv.Start(l, owners, cfg)
 }

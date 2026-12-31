@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/go-graphite/go-carbon/internal/v2daemon"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
 )
 
 func verifyPrometheusCheckpoint(args []string) error {

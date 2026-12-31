@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/v2core"
-	"github.com/go-graphite/go-carbon/internal/v2daemon"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2core"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-whisper"
 	protov2 "github.com/go-graphite/protocol/carbonapi_v2_pb"

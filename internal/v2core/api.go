@@ -1,172 +1,150 @@
-// Package v2core opens offline native owners for inventory, archive reads and
-// explicit replay of pending archive rows.
+// Package v2core provides the offline numeric immutable-part owner engine.
+// Callers own the durable input journal and canonical numeric ID allocation.
+// This experimental format is not the portable production parts format.
 package v2core
 
 import (
-	"context"
 	"errors"
-	"fmt"
+	"math"
 	"os"
-	"path/filepath"
-	"sync"
-	"sync/atomic"
 
-	"github.com/go-graphite/go-carbon/internal/partsformat"
-	"github.com/go-graphite/go-carbon/internal/v2part"
-	"github.com/go-graphite/go-carbon/internal/v2root"
+	"github.com/cockroachdb/pebble"
 )
 
-// ErrNoCatalog means no committed archive catalog is present at the root.
-var ErrNoCatalog = errors.New("no committed native catalog")
+// Row preserves value bits and original input sequence exactly.
+type Row = row
 
-// Engine holds the offline owner lock and the verified part descriptors.
-// Use Snapshot to read the catalog and its rows.
-type Engine struct {
-	path string
-	root *os.Root
-	lock *os.File
-	// Read-only owners retain the same rollup inodes verified during open.
-	rollupPins map[string]*v2part.PinnedPart
-	*ownerView
-	intakeGeneration atomic.Uint64
+// Config fixes the persisted routing and journal identity.
+type Config = coreConfig
 
-	// An offline process holds the root lock for its lifetime. Maintenance
-	// can publish a successor while this process still has snapshot readers.
-	mu             sync.Mutex
-	closing        bool
-	readers        sync.WaitGroup
-	snapshots      map[*ownerView]int
-	obsolete       map[*v2part.PinnedPart]string
-	retired        map[retiredFile]int64
-	maintenance    bool
-	reopenRequired bool
-	closeOnce      sync.Once
-	closeErr       error
+// Batch preserves one original apply boundary, policy and ingest clock.
+type Batch = coreBatch
+
+// Frontier is an owner's durable replay position.
+type Frontier = coreFrontier
+
+// SealInput contains borrowed owner-local input, valid during PlanSeal only.
+type SealInput = coreSealInput
+
+// KV is one extension record, ordered by key.
+type KV = coreKV
+
+// SealPlan stages additional or replacement SSTs, post-durability publication
+// and pre-durability cleanup. Replacement callers own the persisted data format.
+type SealPlan = coreSealPlan
+
+// Hooks connects seal planning and immutable snapshot publication.
+type Hooks = coreHooks
+
+// Engine owns the shard workers. Each producer must append serially.
+// Close must run after all producers stop.
+type Engine = coreEngine
+
+func Open(root string, cfg Config, hooks Hooks) (*Engine, error) {
+	return openCoreWithHooks(root, cfg, hooks)
 }
 
-// All fields are immutable after a view is published to a snapshot.
-type ownerView struct {
-	parts   []part
-	byScope map[v2part.Scope]int
-	files   map[string]struct{}
-	names   map[nameID]string
-	packed  *packedCatalog
-
-	catalogOwner string
-	meta         catalog
-	pending      pendingView
-	livePending  [][]pendingRun
-	l0Stats      L0Stats
-	applied      map[string]struct{}
-	rollups      rollupView
+// OpenReadOnly opens immutable snapshots without rebuilding writable reducer
+// state. All admission and direct database writes are refused. Close after
+// releasing snapshots. The fixed-corpus raw/journal oracle is its first consumer.
+func OpenReadOnly(root string, cfg Config) (*Engine, error) {
+	return openCoreMode(root, cfg, Hooks{}, true)
 }
 
-// OpenReadOnly opens a committed native root without creating, repairing or
-// deleting any files. Parts must be immutable for the lifetime of the engine.
-func OpenReadOnly(ctx context.Context, path string) (*Engine, error) {
-	return openOwner(ctx, path, true)
+// DBs borrows the engine-owned databases in owner order. A caller may recover
+// or initialize its own namespaces before the first Append/AppendBatches call.
+// After intake starts, publish writes only through PlanSeal. Never close these
+// handles, replace their files or modify the engine's reserved raw/frontier keys.
+// The returned slice is detached; handles remain valid only until Engine.Close.
+func (e *coreEngine) DBs() []*pebble.DB {
+	out := make([]*pebble.DB, len(e.owners))
+	for i, o := range e.owners {
+		out[i] = o.db
+	}
+	return out
 }
 
-func openOwner(ctx context.Context, path string, pinRollups bool) (*Engine, error) {
-	e, err := lockOwner(ctx, path, true)
-	if err != nil {
-		return nil, err
-	}
-	if pinRollups {
-		e.rollupPins = make(map[string]*v2part.PinnedPart)
-	}
-	if err := e.load(ctx, e.root); err != nil {
-		return nil, errors.Join(err, e.Close())
-	}
-	return e, nil
+// Append copies rows before returning; cursor strictly increases per producer.
+// A seal waits for durable ingestion in every owner.
+func (e *coreEngine) Append(producer int, rows []Row, cursor uint64, seal bool) error {
+	return e.submit(producer, rows, cursor, seal)
 }
 
-func lockOwner(ctx context.Context, path string, legacyLock bool) (*Engine, error) {
-	var err error
-	if path == "" {
-		return nil, errors.New("native root required")
+// AppendPipelined copies rows into the same bounded owner queues as Append.
+// A seal preserves the per-producer FIFO boundary but returns after admission,
+// before durable core ingestion. Its dispatch credit returns only after the
+// seal completes. Callers must fsync their input journal before acknowledging
+// input; core durability is observed through DurableFrontiers, a synchronous
+// Append seal, or Close. Owner failures are sticky and also returned by Close.
+func (e *coreEngine) AppendPipelined(producer int, rows []Row, cursor uint64, seal bool) error {
+	if producer < 0 || producer >= e.cfg.Producers || cursor == 0 {
+		return os.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	path, err = filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-	path, err = filepath.EvalSymlinks(path)
-	if err != nil {
-		return nil, err
-	}
-	root, err := os.OpenRoot(path)
-	if err != nil {
-		return nil, err
-	}
-	lock, err := v2root.AcquireExisting(root, legacyLock)
-	if err != nil {
-		return nil, fmt.Errorf("lock native owner: %w", errors.Join(err, root.Close()))
-	}
-	e := &Engine{path: path, root: root, lock: lock, ownerView: &ownerView{
-		byScope: make(map[v2part.Scope]int), files: make(map[string]struct{}), names: make(map[nameID]string),
-	}}
-	return e, nil
+	return e.submitPacketMode(producer, rows, nil, nil, cursor, seal, false)
 }
 
-// Snapshot acquires a reader of the exact opened catalog and files.
-func (e *Engine) Snapshot() (*Snapshot, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closing {
-		return nil, os.ErrClosed
-	}
-	if e.reopenRequired {
-		return nil, errReopenMaintenance
-	}
-	e.readers.Add(1)
-	if e.maintenance {
-		e.snapshots[e.ownerView]++
-	}
-	return &Snapshot{owner: e, view: e.ownerView}, nil
+// AppendBatches also preserves the original application groups for seal hooks.
+func (e *coreEngine) AppendBatches(producer int, batches []Batch, cursor uint64, seal bool) error {
+	return e.submitBatches(producer, batches, cursor, seal)
 }
 
-// Close prevents new snapshots and waits for existing readers before releasing
-// the pinned files and owner lock. Concurrent callers receive the same result.
-func (e *Engine) Close() error {
-	e.closeOnce.Do(func() {
-		e.mu.Lock()
-		e.closing = true
-		e.mu.Unlock()
-		e.readers.Wait()
-		for _, p := range e.parts {
-			e.closeErr = errors.Join(e.closeErr, p.pin.Close())
+// AppendBatchesPipelined preserves the original applications with the bounded
+// admission and durability semantics of AppendPipelined. A synchronous batch
+// seal or Close fences prior pipelined applications in the same producer FIFO.
+func (e *coreEngine) AppendBatchesPipelined(producer int, batches []Batch, cursor uint64, seal bool) error {
+	return e.submitBatchesMode(producer, batches, cursor, seal, false)
+}
+
+// AppendOutboxPipelined submits an outbox with the semantics of
+// AppendBatchesPipelined. On return the outbox is empty and holds the arrays
+// the owners released, ready for the producer's next applications.
+func (e *coreEngine) AppendOutboxPipelined(producer int, out *Outbox, cursor uint64, seal bool) error {
+	if producer < 0 || producer >= e.cfg.Producers || cursor == 0 || !e.cfg.Rollups || out == nil || out.catalog != e.identities {
+		return errors.New("invalid outbox producer/cursor")
+	}
+	return e.submitPacketMode(producer, nil, nil, out, cursor, seal, false)
+}
+
+// ResumeMerges releases merges held by DeferMerges. It is idempotent.
+func (e *coreEngine) ResumeMerges() {
+	if e.mergeHold != nil && e.resumed.CompareAndSwap(false, true) {
+		close(e.mergeHold)
+	}
+}
+
+// DurableFrontiers returns conservative owner snapshots safe during intake.
+// Log retirement must also respect the journal's own fsync frontier.
+func (e *coreEngine) DurableFrontiers() [][]uint64 { return e.durableFrontiers() }
+
+// DurableFrontier is the producer cursor every owner has durably committed:
+// the minimum of its DurableFrontiers column, read without copying them.
+func (e *coreEngine) DurableFrontier(producer int) uint64 {
+	if len(e.owners) == 0 {
+		return 0
+	}
+	durable := uint64(math.MaxUint64)
+	for _, o := range e.owners {
+		durable = min(durable, o.frontier.Load().Cursors[producer])
+	}
+	return durable
+}
+
+// BenchmarkStats samples atomic owner counters and Pebble metrics. Call while
+// the experiment is open, before Close; it never reads mutable reducer state.
+func (e *coreEngine) BenchmarkStats() map[string]any {
+	var calls, nanos, maximum, parts, written uint64
+	var files int64
+	for _, o := range e.owners {
+		calls += o.syncCalls.Load()
+		nanos += o.syncNS.Load()
+		maximum = max(maximum, o.syncMaxNS.Load())
+		parts += o.parts.Load()
+		written += o.bytes.Load()
+		for _, level := range o.db.Metrics().Levels {
+			files += level.NumFiles
 		}
-		for _, pin := range e.rollupPins {
-			e.closeErr = errors.Join(e.closeErr, pin.Close())
-		}
-		for pin := range e.obsolete {
-			e.closeErr = errors.Join(e.closeErr, pin.Close())
-		}
-		e.closeErr = errors.Join(e.closeErr, e.root.Close(), e.lock.Close())
-	})
-	return e.closeErr
+	}
+	return map[string]any{"sst_sync_calls": calls, "sst_sync_seconds": float64(nanos) / 1e9, "sst_sync_max_seconds": float64(maximum) / 1e9, "sealed_parts": parts, "sst_bytes": written, "live_sst_files": files}
 }
 
-func (e *Engine) addNames(names []nameBinding) error {
-	type scopedName struct {
-		group v2part.Group
-		name  string
-	}
-	seen := make(map[scopedName]struct{}, len(names))
-	for _, n := range names {
-		if n.Group == "" || n.Name == "" || len(n.Name) > v2part.MaxNameBytes || partsformat.Route(v2part.ID(n.Name)) != n.Shard {
-			return errors.New("invalid native name binding")
-		}
-		key := scopedName{n.Group, n.Name}
-		_, duplicateName := seen[key]
-		if _, duplicateID := e.names[n.nameID]; duplicateID || duplicateName {
-			return errors.New("duplicate native name binding")
-		}
-		seen[key] = struct{}{}
-		e.names[n.nameID] = n.Name
-	}
-	return nil
-}
+func (e *coreEngine) Close() error { return e.close() }

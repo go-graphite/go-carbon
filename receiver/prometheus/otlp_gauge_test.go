@@ -22,7 +22,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 )
 
-func compareOTLPReceivers(t *testing.T, body []byte, contentType, encoding string, opts OTLPOptions) {
+func compareOTLPReceivers(t *testing.T, body []byte, encoding string, opts OTLPOptions) {
 	t.Helper()
 	run := func(reference bool) (*httptest.ResponseRecorder, otlpRecordingSink) {
 		rcv, _ := otlpReceiver(t, opts)
@@ -34,7 +34,7 @@ func compareOTLPReceivers(t *testing.T, body []byte, contentType, encoding strin
 		rcv.settings.maxSize = 4 << 20
 		req := httptest.NewRequest(http.MethodPost, "/otlp/v1/metrics", bytes.NewReader(body))
 		req.Header.Set(TenantHeader, "tenant")
-		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("Content-Type", otlpProtobuf)
 		req.Header.Set("Content-Encoding", encoding)
 		res := httptest.NewRecorder()
 		rcv.serveOTLP(res, req)
@@ -130,15 +130,15 @@ func TestOTLPGaugeDifferential(t *testing.T) {
 				otlptranslator.NoUTF8EscapingWithSuffixes,
 				otlptranslator.NoTranslation,
 			} {
-				compareOTLPReceivers(t, data, otlpProtobuf, "", OTLPOptions{TranslationStrategy: string(strategy)})
+				compareOTLPReceivers(t, data, "", OTLPOptions{TranslationStrategy: string(strategy)})
 			}
 		})
 	}
 	for _, encoding := range []string{"gzip", "lz4", "zstd"} {
-		compareOTLPReceivers(t, compressOTLP(t, gaugeBody, encoding), otlpProtobuf, encoding, OTLPOptions{})
+		compareOTLPReceivers(t, compressOTLP(t, gaugeBody, encoding), encoding, OTLPOptions{})
 	}
 	for end := 0; end < len(gaugeBody); end++ {
-		compareOTLPReceivers(t, gaugeBody[:end], otlpProtobuf, "", OTLPOptions{})
+		compareOTLPReceivers(t, gaugeBody[:end], "", OTLPOptions{})
 	}
 }
 
@@ -173,7 +173,7 @@ func TestOTLPRecordedGaugeDifferential(t *testing.T) {
 			if _, ok := decodeOTLPGauges(context.Background(), body, settings); !ok {
 				t.Fatal("expected the recorded request to use the direct decoder")
 			}
-			compareOTLPReceivers(t, body, otlpProtobuf, "", OTLPOptions{})
+			compareOTLPReceivers(t, body, "", OTLPOptions{})
 		})
 	}
 }
@@ -258,7 +258,7 @@ func TestOTLPGaugeResourcePromotionDifferential(t *testing.T) {
 			} else if !tc.scope {
 				t.Fatal("enabled resource promotion or created timestamps disabled gauge decoding")
 			}
-			compareOTLPReceivers(t, body, otlpProtobuf, "", opts)
+			compareOTLPReceivers(t, body, "", opts)
 		})
 	}
 }

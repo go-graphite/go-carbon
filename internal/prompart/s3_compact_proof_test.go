@@ -17,8 +17,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/go-graphite/go-carbon/internal/s3store"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 func newCompactCaptureTestReclaimer(t *testing.T, client s3store.Config) *IntakeReclaimer {

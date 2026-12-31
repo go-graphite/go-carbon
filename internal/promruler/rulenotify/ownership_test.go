@@ -163,7 +163,11 @@ func TestSendFailsClosedWithoutOwnershipMetadata(t *testing.T) {
 	}}
 	req := httptest.NewRequest(http.MethodPost, "/api/v2/alerts",
 		strings.NewReader(`[{"labels":{"alertname":"probe"},"generatorURL":"/graph"}]`))
-	if _, err := n.send(t.Context(), t.Context(), nil, req, "tenant"); !errors.Is(err, rulelease.ErrExpired) {
+	response, err := n.send(t.Context(), t.Context(), nil, req, "tenant")
+	if response != nil {
+		defer response.Body.Close()
+	}
+	if !errors.Is(err, rulelease.ErrExpired) {
 		t.Fatalf("send error = %v", err)
 	}
 }

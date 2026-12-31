@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -149,7 +150,7 @@ func TestValidateConfig(t *testing.T) {
 			}
 		})
 	}
-	if _, err := s.GetConfig(context.Background(), "Example"); err != alertstore.ErrNotFound {
+	if _, err := s.GetConfig(context.Background(), "Example"); !errors.Is(err, alertstore.ErrNotFound) {
 		t.Fatalf("invalid requests changed bucket: %v", err)
 	}
 }

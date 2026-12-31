@@ -1,139 +1,179 @@
 package v2daemon
 
 import (
-	"crypto/sha256"
-	"errors"
 	"fmt"
-	"os"
+	"math"
 	"path/filepath"
-	"runtime"
-	"syscall"
+	"slices"
 	"testing"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/chunkstore"
-	"github.com/go-graphite/go-carbon/internal/partsformat"
-	"github.com/go-graphite/go-carbon/internal/sealrollup"
-	"github.com/go-graphite/go-carbon/internal/v2convert"
 	"github.com/go-graphite/go-carbon/internal/v2core"
-	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/go-graphite/go-carbon/points"
 )
 
-func require(t *testing.T, err error) {
-	t.Helper()
+func TestLayersPreserveExactCore(t *testing.T) {
+	t.Parallel()
+	bits := []uint64{0, 1 << 63, 1, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000042, 0x7ff0000000000001, 0x3ff0000000000000}
+	for layer := 0; layer <= 1; layer++ {
+		t.Run(fmt.Sprint(layer), func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			cfg := Config{Layer: layer, Producers: 2, Shards: 2, MaxCoreRows: 256, GroupInterval: time.Hour, SealInterval: time.Hour}
+			s, err := Open(root, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed := false
+			defer func() {
+				if !closed {
+					_ = s.Close()
+				}
+			}()
+			want := map[uint64][]v2core.Row{}
+			for round := 0; round < 8; round++ {
+				for p, producer := range s.Producers {
+					names := []string{"same.name", "other\x00name"}
+					data := make([]points.Point, 2)
+					seq := []uint64{uint64(round + 1), uint64(round + 1)}
+					rows := make([]v2core.Row, 2)
+					for i := range data {
+						data[i] = points.Point{Timestamp: int64(round - 4), Value: math.Float64frombits(bits[(round+i)%len(bits)])}
+						id := NumericID(uint64(i+1), p, 2)
+						rows[i] = v2core.Row{ID: id, Time: data[i].Timestamp, Bits: math.Float64bits(data[i].Value), Seq: uint64(round + 1)}
+						want[id] = append(want[id], rows[i])
+					}
+					if layer == 0 {
+						err = producer.AppendNumeric(rows)
+					} else {
+						err = producer.Append(names, nil, data, seq, int64(100+round))
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					// Borrowed caller buffers can be reused immediately.
+					clear(data)
+					clear(rows)
+					clear(names)
+				}
+				if round == 3 || round == 7 {
+					for _, producer := range s.Producers {
+						if err = producer.Drain(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err = sealDrainedProducers(s); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err = s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			closed = true
+			if layer < 2 {
+				if _, err = Open(root, cfg); err == nil {
+					t.Fatal("non-durable reopen accepted")
+				}
+			} else {
+				recovered, e := Open(root, cfg)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if e = recovered.Close(); e != nil {
+					t.Fatal(e)
+				}
+			}
+			reader, err := v2core.OpenReadOnly(filepath.Join(root, "placement-group-00000001", "core"), coreConfig(cfg))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			for id, expected := range want {
+				snap := reader.DBs()[v2core.Shard(id, cfg.Shards)].NewSnapshot()
+				got, err := v2core.Read(snap, id)
+				_ = snap.Close()
+				if err != nil || !slices.Equal(got, expected) {
+					t.Fatalf("id %d got %#v want %#v: %v", id, got, expected, err)
+				}
+			}
+		})
+	}
+}
+
+func TestPendingQuotaAndStickyFailure(t *testing.T) {
+	t.Parallel()
+	s, err := Open(t.TempDir(), Config{Layer: 1, Producers: 1, Shards: 1, MaxPendingRows: 1, GroupInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
+	p := s.Producers[0]
+	if err = p.Append([]string{"a"}, nil, []points.Point{{Timestamp: 1, Value: 1}}, []uint64{1}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if p.ForcedGroups != 1 || len(p.packets) != 0 {
+		t.Fatal("quota did not release rows")
+	}
+	if err = p.Append([]string{"a"}, nil, nil, nil, 2); err == nil {
+		t.Fatal("bad batch accepted")
+	}
+	if err = p.Seal(); err == nil {
+		t.Fatal("failed stream kept publishing")
+	}
 }
 
-func createArchive(t *testing.T) (string, v2part.Row) {
-	t.Helper()
-	base := t.TempDir()
-	path, checkpoint := filepath.Join(base, "writer"), filepath.Join(base, "checkpoint")
-	now := time.Unix(1_740_000_060, 0)
-	store, err := chunkstore.Open(path, chunkstore.Options{
-		ExactBlocks: true, Now: func() time.Time { return now },
-	})
-	require(t, err)
-	const name = "fixture.daemon"
-	retention := chunkstore.Retention{Step: 10, Count: 12}
-	meta := chunkstore.Metadata{MetricConfig: chunkstore.MetricConfig{
-		Name: name, Retentions: []chunkstore.Retention{retention},
-		AggregationMethod: chunkstore.Last, XFilesFactor: 0.5,
-	}}
-	_, err = store.CreateFromSnapshot(t.Context(), chunkstore.Snapshot{
-		Metadata: meta, Archives: []chunkstore.Archive{{Retention: retention, Points: []chunkstore.Point{
-			{Timestamp: now.Unix() - 10, Value: 1},
-		}}},
-	})
-	require(t, err)
-	require(t, store.Flush())
-	require(t, store.Checkpoint(checkpoint))
-	require(t, store.Close())
-
-	plan := v2convert.Plan{
-		Version: 1, Group: "example/archive", Part: v2part.PartID{1}, Incarnation: v2part.PartID{2},
-		Stream: "fixture", Order: 7, Now: now.Unix(), Names: []string{name},
+func TestCatalogAdmissionAfterSeal(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	cfg := Config{Layer: 1, Producers: 1, Shards: 1}
+	s, err := Open(root, cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
-	files, err := os.ReadDir(checkpoint)
-	require(t, err)
-	for _, f := range files {
-		raw, err := os.ReadFile(filepath.Join(checkpoint, f.Name()))
-		require(t, err)
-		plan.Files = append(plan.Files, v2convert.File{
-			Name: f.Name(), SHA256: fmt.Sprintf("%x", sha256.Sum256(raw)), Bytes: uint64(len(raw)),
-		})
-	}
-	export, dict, root := filepath.Join(base, "export"), filepath.Join(base, "dict"), filepath.Join(base, "native")
-	_, err = v2convert.ConvertWithKeyPolicy(t.Context(), checkpoint, export, dict, v2convert.DenseLayout, v2convert.PackedKeys, plan, 1<<20)
-	require(t, err)
-	require(t, v2core.BootstrapWithKeyPolicy(t.Context(), root, export, dict, v2convert.PackedKeys))
-	stamp := now.Unix() - 20
-	key, err := partsformat.Encode(v2part.Key{
-		Group: plan.Group, Metric: name, VShard: partsformat.Route(name),
-		Partition: v2part.MonthPartition(stamp), Part: plan.Part, BlockStart: stamp / 10 % 12,
-	})
-	require(t, err)
-	var value [26]byte
-	sealrollup.PutRecord(&value, sealrollup.Sample{Time: stamp, Bits: 0x8000000000000000}, 8, false)
-	return root, v2part.Row{Key: key, Value: value[:]}
-}
-
-func TestCloseDrainsApplication(t *testing.T) {
-	root, row := createArchive(t)
-	store, err := Open(t.Context(), root)
-	require(t, err)
-	entered, release := make(chan struct{}), make(chan struct{})
-	applied, closed := make(chan error, 1), make(chan error, 1)
+	closed := false
 	defer func() {
-		if release != nil {
-			close(release)
+		if !closed {
+			_ = s.Close()
 		}
-		require(t, store.Close())
 	}()
-	unblock := release
-	go func() {
-		_, err := store.Apply(t.Context(), func(yield func(v2part.Row, error) bool) {
-			close(entered)
-			<-unblock
-			yield(row, nil)
-		})
-		applied <- err
-	}()
-	<-entered
-	go func() { closed <- store.Close() }()
-	deadline := time.Now().Add(time.Second)
-	for !store.closing.Load() {
-		if time.Now().After(deadline) {
-			t.Fatal("close did not stop admission")
+	p := s.Producers[0]
+	appendPoint := func(name string, stamp int64) {
+		t.Helper()
+		if err := p.Append([]string{name}, nil, []points.Point{{Timestamp: stamp, Value: float64(stamp)}}, []uint64{uint64(stamp)}, stamp); err != nil {
+			t.Fatal(err)
 		}
-		runtime.Gosched()
 	}
-	select {
-	case err := <-closed:
-		t.Fatalf("close returned while the application was in progress: %v", err)
-	default:
+	appendPoint("a", 1)
+	if err = p.Seal(); err != nil {
+		t.Fatal(err)
 	}
-	if other, err := Open(t.Context(), root); !errors.Is(err, syscall.EWOULDBLOCK) {
-		if other != nil {
-			require(t, other.Close())
+	appendPoint("a", 2)
+	appendPoint("b", 3)
+	appendPoint("a", 4)
+	if err = p.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closed = true
+	reader, err := v2core.OpenReadOnly(filepath.Join(root, "placement-group-00000001", "core"), coreConfig(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	snap := reader.DBs()[0].NewSnapshot()
+	defer snap.Close()
+	for id, want := range map[uint64][]int64{1: {1, 2, 4}, 2: {3}} {
+		rows, err := v2core.Read(snap, id)
+		if err != nil || len(rows) != len(want) {
+			t.Fatal(id, rows, err)
 		}
-		t.Fatalf("root lock was released during drain: %v", err)
-	}
-	close(release)
-	release = nil
-	require(t, <-applied)
-	require(t, <-closed)
-	if _, err := store.Apply(t.Context(), nil); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("application after close: %v", err)
-	}
-	owner, err := v2core.OpenReadOnly(t.Context(), root)
-	require(t, err)
-	defer func() { require(t, owner.Close()) }()
-	snap, err := owner.Snapshot()
-	require(t, err)
-	defer func() { require(t, snap.Close()) }()
-	if stats, err := snap.L0(); err != nil || stats.Segments != 1 || stats.Rows != 1 {
-		t.Fatalf("close lost the drained application: %+v, %v", stats, err)
+		for i, row := range rows {
+			if row.Time != want[i] || row.Seq != uint64(want[i]) || row.Bits != math.Float64bits(float64(want[i])) {
+				t.Fatal(row)
+			}
+		}
 	}
 }

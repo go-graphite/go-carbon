@@ -2,6 +2,7 @@ package prompart
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
@@ -72,7 +73,7 @@ func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lan
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		_, hitLimit := b.err.(*prom.QueryLimitError)
+		_, hitLimit := errors.AsType[*prom.QueryLimitError](b.err)
 		if !hitLimit && accounting.acceptBatch(&b.accounting) {
 			rows = append(rows, b.series...)
 			b.series = nil
@@ -108,15 +109,16 @@ func (r *Reader) selectLocalBatches(ctx context.Context, parts []sealedPart, lan
 		scan := func() {
 			b.scan(ctx, plan, r.caches, accounting.limits, accounting.uniqueRows, accounting.maxChunkBytes)
 		}
-		if pushed {
+		switch {
+		case pushed:
 			if b.ready == nil {
 				b.ready = make(chan bool)
 				b.consumed = make(chan struct{})
 			}
 			b.done.Go(scan)
-		} else if submitted%slots == 0 {
+		case submitted%slots == 0:
 			scan()
-		} else {
+		default:
 			b.done.Go(scan)
 		}
 		return recycled, nil

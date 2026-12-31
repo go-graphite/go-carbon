@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/v2index"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2index"
 	"go.uber.org/zap"
 )
 

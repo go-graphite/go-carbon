@@ -4,14 +4,11 @@ package v2placement
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"hash/crc32"
 	"hash/fnv"
-	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 const Version = 1
@@ -95,12 +92,8 @@ func (r Routing) Select(name string) (Selector, uint32, error) {
 	if err := r.Validate(); err != nil {
 		return Selector{}, 0, err
 	}
-	return r.selectName(name)
-}
-
-func (r Routing) selectName(name string) (Selector, uint32, error) {
-	if name == "" || !utf8.ValidString(name) {
-		return Selector{}, 0, fmt.Errorf("routing name must be nonempty UTF-8")
+	if name == "" {
+		return Selector{}, 0, fmt.Errorf("empty routing name")
 	}
 	ns := ""
 	length := -1
@@ -151,68 +144,4 @@ func (r Routing) groupCount() (uint64, error) {
 		n *= factor
 	}
 	return n, nil
-}
-
-// bootstrap creates every feasible cell/range, preserving each explicit slot.
-func bootstrap(r Routing, replicas []BootstrapReplica, bytesLeft int, place func(BootstrapReplica, string) Replica) ([]Group, error) {
-	if e := r.Validate(); e != nil {
-		return nil, e
-	}
-	count, e := r.groupCount()
-	if e != nil {
-		return nil, e
-	}
-	indexes := make([]int, len(replicas))
-	for i, b := range replicas {
-		index, exists := slices.BinarySearch(r.JumpSizes, b.JumpSize)
-		if !exists || len(b.Slots) != int(b.JumpSize) {
-			return nil, fmt.Errorf("invalid bootstrap slots")
-		}
-		indexes[i] = index
-	}
-	groups := make([]Group, 0, min(int(count), 1024))
-	cell := make([]uint32, len(r.JumpSizes))
-	var visit func(int) error
-	visit = func(i int) error {
-		if i < len(cell) {
-			var start uint32
-			if i > 0 {
-				cell[i] = cell[i-1]
-				if err := visit(i + 1); err != nil {
-					return err
-				}
-				start = r.JumpSizes[i-1]
-			}
-			for v := start; v < r.JumpSizes[i]; v++ {
-				cell[i] = v
-				if err := visit(i + 1); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		for _, ns := range r.Namespaces {
-			for start := uint32(0); start < VShards; start += r.Span {
-				g := Group{Selector: Selector{Namespace: ns.ID, Cell: append([]uint32(nil), cell...), Start: start, End: start + r.Span}}
-				for i, b := range replicas {
-					id := b.Slots[cell[indexes[i]]]
-					g.Replicas = append(g.Replicas, place(b, id))
-				}
-				encoded, err := json.Marshal(g)
-				if err != nil {
-					return err
-				}
-				bytesLeft -= len(encoded) + 1
-				if bytesLeft < 0 {
-					return fmt.Errorf("derived placement exceeds 16 MiB")
-				}
-				groups = append(groups, g)
-			}
-		}
-		return nil
-	}
-	if err := visit(0); err != nil {
-		return nil, err
-	}
-	return groups, nil
 }

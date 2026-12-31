@@ -11,10 +11,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-graphite/go-carbon/internal/v2core"
-	"github.com/go-graphite/go-carbon/internal/v2daemon/moveadmin"
-	"github.com/go-graphite/go-carbon/internal/v2placement"
-	"github.com/go-graphite/go-carbon/internal/v2read"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2core"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon/moveadmin"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2placement"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2read"
 )
 
 func TestMoveApplyGraphite(t *testing.T) {

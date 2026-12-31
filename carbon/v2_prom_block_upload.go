@@ -9,7 +9,7 @@ import (
 
 	"github.com/go-graphite/go-carbon/carbonserver"
 	"github.com/go-graphite/go-carbon/internal/blockupload"
-	"github.com/go-graphite/go-carbon/internal/v2daemon"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
 )
 
 type promBlockUploadConfig struct {

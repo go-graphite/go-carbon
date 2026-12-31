@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
-	"github.com/go-graphite/go-carbon/internal/v2daemon"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/histogram"

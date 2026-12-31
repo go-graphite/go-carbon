@@ -4,82 +4,155 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
-	"iter"
-	"os"
+	"reflect"
 	"slices"
+	"sync"
 	"testing"
 )
 
-func TestProjectionRestart(t *testing.T) {
-	root, err := os.OpenRoot(t.TempDir())
-	if err != nil {
+func TestCatalogMergeCancellation(t *testing.T) {
+	c := &Catalog{}
+	if err := c.Publish(1, []string{"existing.name"}); err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
-	names := []string{"fixture.zone", "fixture.zone.cpu", "fixture.zone.ram", "fixture..zone.ram", "fixture.tag;group=sample"}
-	open := func(digest string, count int, source iter.Seq[string]) *Snapshot {
-		t.Helper()
-		s, err := Open(t.Context(), root, digest, count, 4000, source)
-		if err != nil {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.ApplyBeforePublishContext(ctx, 2, []string{"new.name"}, nil, func(*Snapshot) error {
+		t.Fatal("canceled merge reached quota publication")
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if c.Snapshot().Revision() != 1 {
+		t.Fatal("canceled merge changed the published snapshot")
+	}
+}
+
+func TestCatalogPublication(t *testing.T) {
+	c := &Catalog{}
+	input := []string{"a.child", "a", "a", "z.cpu"}
+	if err := c.Publish(1, input); err != nil {
+		t.Fatal(err)
+	}
+	old := c.Snapshot()
+	input[0] = "overwritten"
+	if err := c.Apply(2, []string{"new.cpu", "z.cpu"}, []string{"a.child", "z.cpu"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := slices.Collect(c.Snapshot().Names()); !reflect.DeepEqual(got, []string{"a", "new.cpu"}) {
+		t.Fatal(got)
+	}
+	if got := slices.Collect(old.Names()); !reflect.DeepEqual(got, []string{"a", "a.child", "z.cpu"}) {
+		t.Fatal("snapshot changed", got)
+	}
+	for _, err := range []error{c.Publish(2, nil), c.Apply(1, nil, nil), c.Publish(3, []string{"bad/path"}), c.Apply(3, []string{"bad..component"}, nil)} {
+		if err == nil {
+			t.Fatal("invalid publication accepted")
+		}
+	}
+	if c.Snapshot().Revision() != 2 {
+		t.Fatal("failed publication changed revision")
+	}
+	if err := c.Apply(3, []string{"a.child"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if c.Snapshot().Len() != 3 {
+		t.Fatal("recreation missing")
+	}
+	if err := c.Publish(4, nil); err != nil {
+		t.Fatal(err)
+	}
+	if c.Snapshot().Len() != 0 {
+		t.Fatal("empty publication lost")
+	}
+}
+
+func TestCatalogConcurrentReaders(t *testing.T) {
+	c := &Catalog{}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 1000 {
+				s := c.Snapshot()
+				if !slices.IsSorted(slices.Collect(s.Names())) {
+					t.Error("not sorted")
+				}
+			}
+		}()
+	}
+	for i := uint64(1); i < 100; i++ {
+		if err := c.Apply(i, []string{fmt.Sprintf("service.%03d", i)}, nil); err != nil {
 			t.Fatal(err)
 		}
-		return s
 	}
-	assertPaths := func(s *Snapshot, prefix string, depth int, want ...string) {
-		t.Helper()
-		var got []string
-		err := s.VisitPaths(t.Context(), prefix, depth, func(path string, leaf bool) {
-			got = append(got, fmt.Sprintf("%s:%t", path, leaf))
-		})
-		if err != nil || !slices.Equal(got, want) {
-			t.Fatalf("paths %q = %v, %v, want %v", prefix, got, err, want)
+	wg.Wait()
+}
+
+// The writer state has no lock: ordered writers on different goroutines are
+// fine, overlapping ones panic instead of racing on the background merge job.
+func TestCatalogSingleWriter(t *testing.T) {
+	c := &Catalog{}
+	if err := c.Publish(1, []string{"a.base"}); err != nil {
+		t.Fatal(err)
+	}
+	handoff := make(chan error)
+	go func() { handoff <- c.Apply(2, []string{"b.other"}, nil) }() // starts a base merge
+	if err := <-handoff; err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		handoff <- c.ApplyBeforePublish(3, []string{"c.blocked"}, nil, func(*Snapshot) error { close(entered); <-release; return nil })
+	}()
+	<-entered
+	for name, write := range map[string]func(){
+		"publish": func() { _ = c.Publish(4, nil) },
+		"apply":   func() { _ = c.Apply(4, []string{"d.late"}, nil) },
+		"close":   c.Close,
+	} {
+		func() {
+			defer func() {
+				if r := recover(); r != "v2 index: concurrent catalog writers" {
+					t.Errorf("%s during a blocked Apply: recovered %v", name, r)
+				}
+			}()
+			write()
+		}()
+	}
+	close(release)
+	if err := <-handoff; err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if got := slices.Collect(c.Snapshot().Names()); !reflect.DeepEqual(got, []string{"a.base", "b.other", "c.blocked"}) {
+		t.Fatal(got)
+	}
+}
+
+// TestPublishSortedNames checks the single validation pass: sorted unique
+// input is used as is, a sorted duplicate or unsorted input is still
+// deduplicated, and the caller's slice is never modified.
+func TestPublishSortedNames(t *testing.T) {
+	var c Catalog
+	for i, tc := range []struct{ in, want []string }{
+		{[]string{"a.b", "a.c", "b"}, []string{"a.b", "a.c", "b"}},
+		{[]string{"a.b", "a.c", "a.c", "b"}, []string{"a.b", "a.c", "b"}},
+		{[]string{"b", "a.c", "a.b", "b"}, []string{"a.b", "a.c", "b"}},
+	} {
+		in := slices.Clone(tc.in)
+		if err := c.Publish(uint64(i+1), in); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(in, tc.in) {
+			t.Fatalf("case %d: input modified: %q", i, in)
+		}
+		if s := c.Snapshot(); s.Len() != len(tc.want) || !s.EqualNames(tc.want) {
+			t.Fatalf("case %d: got %q", i, slices.Collect(s.Names()))
 		}
 	}
-
-	first := open("first", len(names), slices.Values(names))
-	assertPaths(first, "fixture/", 2, "fixture/tag;group=sample:true", "fixture/zone:true", "fixture/zone:false")
-	assertPaths(first, "fixture/zone/", 3, "fixture/zone/cpu:true", "fixture/zone/ram:true")
-	unused := func(func(string) bool) { t.Fatal("valid restart must reuse the base without enumerating names") }
-	assertPaths(open("first", len(names), unused), "fixture/zone/", 3, "fixture/zone/cpu:true", "fixture/zone/ram:true")
-
-	// Keep the packed count the same to exercise the dictionary identity.
-	next := []string{"fixture.other", "fixture.zone.io", "fixture.zone2.io", "fixture.zone2.ram", "fixture.extra"}
-	assertPaths(open("next", len(next), slices.Values(next)), "fixture/zone/", 3, "fixture/zone/io:true")
-	assertPaths(open("next", len(next), unused), "fixture/zone/", 3, "fixture/zone/io:true")
-	assertPaths(first, "fixture/zone/", 3, "fixture/zone/cpu:true", "fixture/zone/ram:true")
-
-	cache, err := root.ReadFile(baseName)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cache[len(cache)-1] ^= 0x80 // Keep a well-formed file with a bad checksum.
-	if err := root.WriteFile(baseName, cache, 0600); err != nil {
-		t.Fatal(err)
-	}
-	assertPaths(open("next", len(next), slices.Values(next)), "fixture/zone/", 3, "fixture/zone/io:true")
-	assertPaths(open("next", len(next), unused), "fixture/zone/", 3, "fixture/zone/io:true")
-
-	// A projection which cannot be written still answers from its catalog.
-	if err := root.Remove(baseName); err != nil {
-		t.Fatal(err)
-	}
-	if err := root.Mkdir(baseName, 0700); err != nil {
-		t.Fatal(err)
-	}
-	assertPaths(open("next", len(next), slices.Values(next)), "fixture/zone/", 3, "fixture/zone/io:true")
-	entries, err := fs.ReadDir(root.FS(), ".")
-	if err != nil || len(entries) != 1 || entries[0].Name() != baseName {
-		t.Fatalf("interrupted publication left scratch entries: %v, %v", entries, err)
-	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	err = first.VisitPaths(ctx, "", 1, func(string, bool) { t.Error("canceled scan visited a path") })
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled scan returned %v", err)
-	}
-	if _, err := Open(ctx, root, "next", len(next), 4000, unused); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled open returned %v", err)
+	if err := c.Publish(9, []string{"a.b", "a..c"}); err == nil {
+		t.Fatal("invalid name published")
 	}
 }

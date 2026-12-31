@@ -61,6 +61,14 @@ func (app *App) DumpStop() (err error) {
 	app.stopLiveStoreMigration()
 	app.Lock()
 	defer app.Unlock()
+	if app.v2 != nil {
+		// Stop intake and reads before closing the store, which seals the
+		// remaining points while their L0 files still exist.
+		<-app.stopListeners()
+		err := app.closeV2()
+		app.closeInputLog()
+		return err
+	}
 	if app.v2Mirror != nil {
 		defer app.stopV2Mirror()
 	}

@@ -110,9 +110,10 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 		rulestore.Bucket
 		io.Closer
 	}
-	if *dir != "" {
+	switch {
+	case *dir != "":
 		bucket, err = rulestore.OpenFilesystem(*dir)
-	} else if ownership.mode == "s3" {
+	case ownership.mode == "s3":
 		client, clientErr := s3Config.client(ctx)
 		if clientErr != nil {
 			return clientErr
@@ -122,7 +123,7 @@ func evaluate(ctx context.Context, args []string, output io.Writer) error {
 			return err
 		}
 		bucket, err = rulestore.OpenS3(client, s3Config.bucket, s3Config.prefix, s3Config.cache)
-	} else {
+	default:
 		bucket, err = s3Config.open(ctx)
 	}
 	if err != nil {

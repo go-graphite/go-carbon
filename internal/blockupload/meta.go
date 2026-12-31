@@ -2,6 +2,7 @@ package blockupload
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,7 +49,7 @@ type blockFile struct {
 
 func readMetadata(w http.ResponseWriter, r *http.Request, id ulid.ULID, now time.Time, retention time.Duration, cutover int64) ([]byte, bool) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxMetaBytes))
-	if _, tooLarge := err.(*http.MaxBytesError); tooLarge {
+	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
 		http.Error(w, "The block metadata was too large (maximum size allowed is 1048576 bytes)", http.StatusRequestEntityTooLarge)
 		return nil, false
 	}

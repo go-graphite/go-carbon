@@ -11,8 +11,8 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2part"
 	"github.com/go-graphite/go-carbon/internal/prom"
-	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/prometheus/prometheus/model/labels"
 )
 

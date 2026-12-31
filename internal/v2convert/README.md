@@ -1,138 +1,199 @@
-# Convert a native checkpoint to portable parts
+# Offline v2 conversion boundary (experimental)
 
-`v2convert` is an offline command for an immutable, operator-owned chunkstore
-checkpoint. Use a checkpoint made by `chunkstore.Store.Checkpoint` or a
-complete offline copy. A checkpoint captured while intake is running covers
-the data persisted by that checkpoint. The operator owns the intake fence and
-any data still in memory or in an external input log.
-
-Give the converter a version 1 JSON plan with the following fields.
-
-| Field | Value |
-| --- | --- |
-| `Version` | `1` |
-| `Names` | Exact metric names to export, each listed once |
-| `Files` | Flat inventory of every regular checkpoint file except `LOCK`. Each entry has a base `Name`, integer `Bytes` and lowercase hex `SHA256`. Include `CHUNKSTORE`, `CURRENT`, and the checkpoint's Pebble files. |
-| `Now` | Unix seconds for native archive interpretation and the optional rollup fence |
-| `RollupPolicy` | Optional. Omit to copy occupied slots. Use `classic-closed` to evaluate closed rollups. |
-| `Group`, `Stream` | Portable placement group and producer stream |
-| `Incarnation`, `Part` | Nonzero 16-byte IDs expressed as JSON arrays of integers. Use a fresh part ID for a different materialization. |
-| `Order` | Positive producer order assigned to all rows in this baseline. Native storage does not preserve the original admission order of each slot. |
-
-Run these commands from the repository root with the vendored dependencies.
+The forward scanner and per-input-SST transaction accept **materialized current
+GCP3 archive/metadata records**. Source owners must resolve database visibility,
+merge operands, range deletion, obsolete generations and native continuation
+state before conversion. Raw native SSTs remain scan-only; the coherent native
+checkpoint path described below resolves them through the existing store reader.
+This command never opens or adopts a running database.
 
 ```sh
-go build -mod=vendor -o v2convert ./internal/v2convert/cmd
-go build -mod=vendor -o storectl ./tool/storectl
-./v2convert -checkpoint ./checkpoint -plan ./plan.json -dest ./sealed
-./storectl inventory parts -dir ./sealed
+go run ./internal/v2convert/cmd -source /owned/frozen-ssts
+# Use the original source incarnation and ordering stream, not the converter's:
+go run ./internal/v2convert/cmd -source /owned/gcp3-input -output /owned/output \
+  -source-incarnation 09000000000000000000000000000000 -source-stream journal-0
 ```
 
-The destination must be absent or empty, with an existing parent directory
-outside the checkpoint. The converter reads the checkpoint through Pebble's
-read-only mode. It preserves every occupied archive slot's timestamp and
-floating-point bits, including coarse values already present in the source.
-It writes singleton GCP3 SSTs and canonical descriptors scoped to a virtual
-shard and UTC month. The part holds the policy and original metadata for each
-name. The receipt binds the checkpoint inventory, name selection, ordering
-identity and output fingerprints.
+The GCP3 converter accepts published singleton and shared dense values. Metadata
+must accompany every metric in each original part. `CoreWriter` uses
+`v2core.WriteDenseRollupPart`, `v2part.NewDenseWriter` and
+`v2part.ReadExpanded`; there is no private output codec. It retains exact GCP3
+logical keys, float bits, occupied slots, original replacement orders,
+correction flags and policy/activity/revision metadata. It groups all vshards
+of one `(placement group, partition, original part ID)` into a schema-2 SST.
+Different original part IDs are never silently relabelled or combined.
 
-The converter checks every written key and value before publishing the directory
-in one rename. A failed conversion before publication can be retried with the
-same empty destination. After publication, retain the receipt and use a new
-destination for another conversion. `-max-row-bytes` limits materialized row
-storage and defaults to 512 MiB. The native reader also holds its read cache
-and the current metric snapshot. Choose a smaller name selection when a plan
-exceeds the row budget.
+The decoded input bound includes record headers and all expanded singleton
+keys/values. A dense input cannot bypass it. Within that bound, records are
+sorted once and each original part produces a checksum-addressed `.sst` and a
+canonical `.sst.descriptor`. Exact readback checks each reconstructed key and
+value against the sorted input, rejecting duplicates, missing and extra rows;
+physical files need not concatenate in global key order. An ordered transaction
+digest records the verified logical stream. Persistent progress and transport
+verification use whole-file SHA-256, with no per-name digests.
 
-## Evaluate closed rollups
+A source checksum plus adapter/writer versions selects the destination. Closed,
+synced SSTs and descriptor sidecars are checksummed into `receipt.json`, synced,
+and published together by directory rename and parent sync. Resume verifies
+all recorded files. Source files must remain immutable throughout the operation.
+Killed runs can leave private `.building-*` directories; remove them only after
+confirming that no converter is using them.
 
-Set `"RollupPolicy": "classic-closed"` in the plan to use the checkpoint's
-retention ladder, aggregation method and xFilesFactor to evaluate coarse cells.
-The converter walks adjacent archives from fine to coarse. It evaluates a
-window when its start is within the finer archive's retention and its end is
-at or before `Now`. Missing slots reduce coverage. An occupied NaN counts
-toward xFilesFactor, as in classic Whisper. A window that meets the threshold
-replaces its coarse slot. An existing closed cell can supply older history
-or survive when the finer archive has insufficient coverage. Open coarse
-cells are omitted. The finest archive is copied as checkpoint data.
+Synthetic tests compare full dense SST bytes with the existing native exact
+128-slot point-block encoder under the same outer Zstd settings. The two
+retention ladders and a 229,155-slot/1,720-name generated daily corpus pass the
+1.2x SST byte target and exact readback. These tests do not reproduce captured
+native SSTs or prove whole-database/allocated-byte density. The original source
+part-ID distribution still bounds coalescing. Separate source SST transactions
+are not combined. Source checksum and decoding are separate passes; exact
+readback adds an output pass. Disk-speed conversion remains unqualified.
 
-A native checkpoint contains the winning sample in each slot. This policy
-evaluates those samples as of the plan clock. Use a fresh part ID and
-destination when changing the policy. The receipt records the opted-in
-policy. Omitting `RollupPolicy` keeps the occupied-slot export above.
+Catalog/policy/tombstone authority, migration frontiers, native source semantics,
+source reclamation and live publication remain external responsibilities. A
+conversion receipt is not a live adoption or complete coverage certificate.
 
-## Assign stable dictionary IDs
+## Native checkpoint materialization
 
-Pass `-dictionary ./names` to attach a durable ID map to the conversion receipt.
-The directory may be new or an existing dictionary. Give it an existing parent
-and keep it disjoint from the checkpoint and destination. Reuse this directory
-for subsequent selections and snapshots of the same allocation history.
+`-native-plan plan.json` enables a separate coherent-checkpoint source path:
 
 ```sh
-./v2convert -checkpoint ./checkpoint -plan ./plan.json -dest ./sealed -dictionary ./names
+go run ./internal/v2convert/cmd -source /owned/native-checkpoint \
+  -native-plan /owned/plan.json -native-workers 16 -native-limit 10000 \
+  -part-mib 256 -output /owned/converted
 ```
 
-Each `Dictionary` entry in `receipt.json` records the full name, virtual shard and
-local ID in the receipt's placement group. IDs start at zero per group and
-virtual shard. A replay reuses existing IDs even if the selection changes.
-A new dictionary starts a separate allocation history.
+`NativeCheckpointPlan` contains `Version:1`, a fixed `Now` Unix clock, complete
+`Files` inventory (`Name`, `SHA256`, `Bytes`; every file except `LOCK`), an
+optional bounded `Names` selection, and `Baseline`. An omitted selection reads
+up to `-native-limit` names under `-native-prefix`. `Baseline` contains the exact
+placement `Group`, new `Part`, `Source` incarnation/stream, nonzero `Order` and
+`Snapshot` digest. Compute `Snapshot` using `plan.InventoryDigest()`, which hashes
+the sorted canonical complete file inventory under a versioned domain prefix.
+The command opens an ordinary exclusively locked `chunkstore.TransferSource`
+and verifies every inventory file before conversion. It cannot open the live
+store or turn a loose set of SSTs into a coherent source. The existing native
+reader resolves catalog generations, tombstones, merges, continuation files,
+occupied NaNs and archive snapshots; there is no second native decoder here.
 
-The converter commits assignments before publishing output. A failed
-publication can leave reserved IDs in the dictionary, and retries reuse them.
-The dictionary has one exclusive directory owner. Sealed SSTs and descriptors
-retain the portable GCP3 name keys and values. With the flag omitted the
-receipt omits the `Dictionary` field.
+The caller must certify that this checkpoint is coherent and that its input-log
+catch-up boundary establishes a **new fenced baseline authority**. Historical
+native archives lack original per-point admission orders and correction flags.
+The converter explicitly stamps resolved slots with `Baseline.Order`, preserving
+the original archive policies, exact timestamps/value bits, metric IDs, activity
+and revisions. It never infers original application orders from SST sequences.
+Catch-up must be strictly after this authority; an arbitrary nonzero order or
+matching file hashes alone cannot establish that fence. This is staging output,
+with no live adoption, source reclamation or READY claim. Original GCP3 input
+uses the GCP3 converter, retaining its original identity.
 
-## Select dense parts
+`NativeRecords` feeds the same `CoreWriter` as ordinary materialized input.
+Resolved slots from different source SSTs share one explicitly selected new part,
+removing source table/transaction boundaries from dense packing. Archive values
+are copied without re-running rollups. Duplicate ring-slot epochs fail closed.
+`MaterializeNativeWorkers` owns one source decoder per worker (1–64), sorts the
+result once, and produces identical part bytes/descriptors at 16 and 32 workers.
+The aggregate decoded output is bounded by `-part-mib`; the source owner must also
+bound each metric snapshot before this API constructs it. The current reader
+visits selected metrics, so sequential device-speed scanning remains a separate
+performance qualification.
 
-Use `-part-layout dense` to group occupied slots of each metric and archive
-into bounded runs. The converter keeps the GCP3 name keys, month and shard
-boundaries, dictionary assignments, and exact timestamps, sample bits and
-metadata. It checks every expanded row before publishing. The default
-`-part-layout singleton` emits one SST row per logical row.
+Whole-part checksummed output and a `NativeReceipt` publish atomically through a
+staging directory. Resume verifies complete files. The receipt records exact
+selected names and the snapshot authority; it does not create per-name digests.
+Its `InputBytes` is the **entire checkpoint inventory**. For a subset selection,
+that number cannot be used as a selected-name density denominator. Count the
+same names and archive ranges on both sides, include descriptors/authority
+metadata, and report native SST bytes separately from native WAL/manifest bytes.
+
+## Parallel scan diagnostics
+
+The scan-only command accepts `-scan-workers N` (default 1). Each worker walks
+one physical SST forwards with its own reader, counters and SHA-256 digest.
+Results retain input-file order, including individual file errors; any error
+sets the process exit status and the final `failed` field. Workers are bounded
+by both N and the file count. Concurrent scanning does not resolve visibility
+across SSTs and cannot make a loose hard-link inventory a database snapshot.
+Parallel workers are rejected in output mode: conversion still publishes one
+materialized input transaction at a time through the shared dense writer.
 
 ```sh
-./v2convert -checkpoint ./checkpoint -plan ./plan.json -dest ./sealed-dense \
-  -dictionary ./names -part-layout dense
-./storectl inventory parts -dir ./sealed-dense
+go run ./internal/v2convert/cmd -source /owned/frozen-ssts -scan-workers 8
 ```
 
-A dense descriptor uses `core-rollup-dense-v1` and counts physical SST rows.
-The receipt records `PartLayout: "dense"` and counts expanded logical rows.
-On Linux with cgo the reader can map the read-only SST. It can also use
-positional reads, which is the default on other builds. Both paths use the
-same descriptor, checksum validation and run decoder.
+When measuring, distinguish physical direct-I/O byte reads, warm decoded scans,
+and complete conversion plus verified publication. Record concurrent host load,
+physical-read counters, CPU time and exact per-file digest parity. A decoded
+scan rate does not qualify native conversion density or whole-name readback.
 
-The converter syncs staged data before writing and syncing its descriptor.
-It syncs the completed staging directory, renames it into place, then syncs
-the parent directory. A process killed before the rename may leave a hidden
-staging directory. A retry in the empty destination creates its own staging
-directory and reuses any assigned dictionary IDs.
+## Native checkpoint materialization
 
-## Create a packed native owner
-
-Use `-key-policy packed` on both the conversion and the owner bootstrap.
-Supply the converter's completed dictionary at bootstrap.
+`-native-plan plan.json` enables a separate coherent-checkpoint source path:
 
 ```sh
-./v2convert -checkpoint ./checkpoint -plan ./plan.json -dest ./sealed-packed \
-  -dictionary ./names -part-layout dense -key-policy packed
-./storectl native bootstrap -root ./owner -from ./sealed-packed \
-  -dictionary ./names -key-policy packed
-./storectl inventory parts -native-root ./owner
-./storectl native snapshot -root ./owner -dest ./saved-owner
+go run ./internal/v2convert/cmd -source /owned/native-checkpoint \
+  -native-plan /owned/plan.json -native-workers 16 -native-limit 10000 \
+  -part-mib 256 -output /owned/converted
 ```
 
-Packed parts use GCI2 keys with a scoped local ID, archive and slot. The
-receipt and each descriptor bind the selected IDs, exact names and application
-policies by digest. Bootstrap verifies the dictionary and every part before
-publishing the bindings and descriptors in the same owner catalog. The owner
-and its snapshots can reopen independently of the converter's dictionary.
-Snapshot scans resolve GCI2 keys to logical name keys in physical part order.
+`NativeCheckpointPlan` contains `Version:1`, a fixed `Now` Unix clock, complete
+`Files` inventory (`Name`, `SHA256`, `Bytes`; every file except `LOCK`), an
+optional bounded `Names` selection, and `Baseline`. An omitted selection reads
+up to `-native-limit` names under `-native-prefix`. `Baseline` contains the exact
+placement `Group`, new `Part`, `Source` incarnation/stream, nonzero `Order` and
+`Snapshot` digest. Compute `Snapshot` using `plan.InventoryDigest()`, which hashes
+the sorted canonical complete file inventory under a versioned domain prefix.
+The command opens an ordinary exclusively locked `chunkstore.TransferSource`
+and verifies every inventory file before conversion. It cannot open the live
+store or turn a loose set of SSTs into a coherent source. The existing native
+reader resolves catalog generations, tombstones, merges, continuation files,
+occupied NaNs and archive snapshots; there is no second native decoder here.
 
-For names containing non-UTF-8 bytes, packed plans can specify `NameBytes` as
-a list of base64 strings in place of `Names`. The catalog preserves the exact
-bytes. Omitting `-key-policy` selects the name-keyed export and owner format.
-A reader that only supports the name-keyed catalog requires a new export
-from the checkpoint for a format rollback.
+The caller must certify that this checkpoint is coherent and that its input-log
+catch-up boundary establishes a **new fenced baseline authority**. Historical
+native archives lack original per-point admission orders and correction flags.
+The converter explicitly stamps resolved slots with `Baseline.Order`, preserving
+the original archive policies, exact timestamps/value bits, metric IDs, activity
+and revisions. It never infers original application orders from SST sequences.
+Catch-up must be strictly after this authority; an arbitrary nonzero order or
+matching file hashes alone cannot establish that fence. This is staging output,
+with no live adoption, source reclamation or READY claim. Original GCP3 input
+uses the GCP3 converter, retaining its original identity.
+
+`NativeRecords` feeds the same `CoreWriter` as ordinary materialized input.
+Resolved slots from different source SSTs share one explicitly selected new part,
+removing source table/transaction boundaries from dense packing. Archive values
+are copied without re-running rollups. Duplicate ring-slot epochs fail closed.
+`MaterializeNativeWorkers` owns one source decoder per worker (1–64), sorts the
+result once, and produces identical part bytes/descriptors at 16 and 32 workers.
+The aggregate decoded output is bounded by `-part-mib`; the source owner must also
+bound each metric snapshot before this API constructs it. The current reader
+visits selected metrics, so sequential device-speed scanning remains a separate
+performance qualification.
+
+Whole-part checksummed output and a `NativeReceipt` publish atomically through a
+staging directory. Resume verifies complete files. The receipt records exact
+selected names and the snapshot authority; it does not create per-name digests.
+Its `InputBytes` is the **entire checkpoint inventory**. For a subset selection,
+that number cannot be used as a selected-name density denominator. Count the
+same names and archive ranges on both sides, include descriptors/authority
+metadata, and report native SST bytes separately from native WAL/manifest bytes.
+
+## Parallel scan-only inspection
+
+The scan-only command accepts `-scan-workers N` (default 1). Each worker walks
+one physical SST forwards with its own reader, counters and SHA-256 digest.
+Results retain input-file order, including individual file errors; any error
+sets the process exit status and the final `failed` field. Workers are bounded
+by both N and the file count. Concurrent scanning does not resolve visibility
+across SSTs and cannot make a loose hard-link inventory a database snapshot.
+Parallel workers are rejected in output mode: conversion still publishes one
+materialized input transaction at a time through the shared dense writer.
+
+```sh
+go run ./internal/v2convert/cmd -source /owned/frozen-ssts -scan-workers 8
+```
+
+When measuring, distinguish physical direct-I/O byte reads, warm decoded scans,
+and complete conversion plus verified publication. Record concurrent host load,
+physical-read counters, CPU time and exact per-file digest parity. A decoded
+scan rate does not qualify native conversion density or whole-name readback.

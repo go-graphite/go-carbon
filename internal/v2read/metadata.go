@@ -2,70 +2,341 @@ package v2read
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
 
-	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2core"
 )
 
-type Metric struct {
-	ID     uint64
-	Policy sealrollup.Config
+// Metadata pins exactly the same publication used by render. It does not need
+// a renderable time range and works for stored policies with no current points.
+func (r *Reader) Metadata(ctx context.Context, name string) (Metric, error) {
+	metric, _, err := r.MetadataWithMask(ctx, name)
+	return metric, err
 }
 
-func (r *Reader) resolve(name string) (Metric, error) {
-	id, ok, err := r.snapshot.PackedID(r.group, name)
+// MetadataWithMask reads discovery policy and reset authority from the same pins.
+func (r *Reader) MetadataWithMask(ctx context.Context, name string) (Metric, bool, error) {
+	return r.metadataWithMask(ctx, name, false)
+}
+
+// BaselineMetadata also returns expired policy so readmission keeps the installed
+// baseline authority while the reset barrier prevents historical resurrection.
+func (r *Reader) BaselineMetadata(ctx context.Context, name string) (Metric, error) {
+	m, _, err := r.metadataWithMask(ctx, name, true)
+	if err == nil && m.BaselineOrder == 0 {
+		return Metric{}, ErrNotFound
+	}
+	return m, err
+}
+
+func (r *Reader) metadataWithMask(ctx context.Context, name string, includeExpired bool) (Metric, bool, error) {
+	masked := false
+	var result Metric
+	found := false
+	pins, err := r.loadOwners(ctx)
 	if err != nil {
-		return Metric{}, fmt.Errorf("snapshot %q: %w", name, err)
+		return Metric{}, masked, err
 	}
-	if !ok {
-		return Metric{}, fmt.Errorf("snapshot %q: %w", name, ErrNotFound)
+	defer releaseOwners(pins)
+	views, errs := r.viewsForNames(ctx, pins, []string{name})
+	for i, g := range views {
+		if pins[i] == nil {
+			continue
+		}
+		if errs[i] != nil {
+			return Metric{}, masked, errs[i]
+		}
+		if g == nil {
+			continue
+		}
+		m := g.lookup(name)
+		if m != nil {
+			masked = masked || masksClassic(m.meta)
+		}
+		if m != nil && (includeExpired || !m.meta.Expired) {
+			if found {
+				return Metric{}, masked, ErrNotFound
+			}
+			found = true
+			result = m.renderMetric()
+			result.BaselineOrder = m.meta.BaselineOrder
+		}
 	}
-	p, ok, err := r.snapshot.LookupApplicationPolicy(id)
+	if !found {
+		return Metric{}, masked, ErrNotFound
+	}
+	return result, masked, nil
+}
+
+func (m *metricState) renderMetric() Metric {
+	cfg := m.policy.Config
+	archives := make([]Archive, len(cfg.Archives))
+	for i, a := range cfg.Archives {
+		archives[i] = Archive{Step: a.Step, Points: a.Count}
+	}
+	return Metric{ID: m.meta.ID, Archives: archives, XFilesFactor: cfg.XFilesFactor, AggregationMethod: aggregationName(cfg.Method)}
+}
+
+func masksClassic(meta v2core.RollupMetadata) bool {
+	return meta.BaselineOrder > 0 || meta.Expired || meta.ResetOrder > 0
+}
+
+// Names projects the pinned reader publications, including admitted pending
+// applications; producer-local mutable catalogs are never inspected.
+func (r *Reader) Names(ctx context.Context) ([]string, error) {
+	names, _, err := r.NamesWithMasks(ctx)
+	return names, err
+}
+
+// NamesWithMasks projects visible names and classic reset barriers together.
+// Each owner is pinned once; masks never sample a later publication than names.
+// Owners are independent, so up to GOMAXPROCS of them discover at once; each
+// holds one decoded part at a time. Errors surface in owner order.
+func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool, error) {
+	pins, err := r.loadOwners(ctx)
 	if err != nil {
-		return Metric{}, fmt.Errorf("policy %q: %w", name, err)
+		return nil, nil, err
 	}
-	if !ok {
-		return Metric{}, fmt.Errorf("policy %q: no policy for packed ID %d", name, id)
+	defer releaseOwners(pins)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type owned struct {
+		names, masked []string
+		err           error
 	}
-	return Metric{ID: id, Policy: p.Config()}, nil
+	out := make([]owned, len(pins))
+	slots := make(chan struct{}, runtime.GOMAXPROCS(0))
+	var wg sync.WaitGroup
+	for i, g := range pins {
+		if g == nil {
+			continue
+		}
+		wg.Go(func() {
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-ctx.Done():
+				out[i].err = ctx.Err()
+				return
+			}
+			o := &out[i]
+			visit := func(n string, meta v2core.RollupMetadata) {
+				if masksClassic(meta) {
+					o.masked = append(o.masked, n)
+				}
+				if !meta.Expired {
+					o.names = append(o.names, n)
+				}
+			}
+			d, err := g.discover(ctx)
+			if err == nil {
+				// Ordinary renders already have direct part lookups. Copied
+				// renders reuse the directory prepared for this publication.
+				defer func() {
+					g.cache.mu.Lock()
+					if g.cache.index == d.sealed && !d.sealed.MatchesCopiedSnapshot(g.snapshot) {
+						g.cache.index = nil
+					}
+					g.cache.mu.Unlock()
+				}()
+				err = d.sealed.MetadataContext(ctx, func(n string, _ v2core.RollupPolicy, meta v2core.RollupMetadata) {
+					if pending := d.metrics[n]; pending != nil {
+						meta = pending.meta
+					}
+					visit(n, meta)
+				})
+			}
+			if err != nil {
+				o.err = err
+				cancel()
+				return
+			}
+			for n, m := range d.metrics {
+				visit(n, m.meta)
+			}
+			slices.Sort(o.names)
+			o.names = slices.Compact(o.names)
+		})
+	}
+	wg.Wait()
+	// The first failing owner cancels the rest; report its error, not theirs.
+	var failed error
+	for _, o := range out {
+		if o.err != nil && (failed == nil || errors.Is(failed, context.Canceled) && !errors.Is(o.err, context.Canceled)) {
+			failed = o.err
+		}
+	}
+	if failed != nil {
+		return nil, nil, failed
+	}
+	masks := make(map[string]bool)
+	lists := make([][]string, len(out))
+	for i, o := range out {
+		lists[i] = o.names
+		for _, n := range o.masked {
+			masks[n] = true
+		}
+	}
+	return MergeNames(lists...), masks, nil
 }
 
-// Info returns the retention ladder, aggregation and xFilesFactor from the
-// same pinned policy used by Fetch.
-func (r *Reader) Info(ctx context.Context, name string) (Metric, error) {
-	if err := r.begin(ctx); err != nil {
-		return Metric{}, err
+// MergeNames merges sorted, duplicate-free lists into one sorted list, keeping
+// a name present in several lists once. The name range is cut into one span
+// per processor at quantiles of the longest list; each span merges its slice
+// of every list in pairwise rounds, so all rounds run in parallel, including
+// the last ones, which one tree merges serially.
+func MergeNames(lists ...[]string) []string {
+	if len(lists) < 2 {
+		return mergeRounds(slices.Clone(lists))
 	}
-	defer r.mu.RUnlock()
-	return r.resolve(name)
+	longest, total := lists[0], 0
+	for _, l := range lists {
+		total += len(l)
+		if len(l) > len(longest) {
+			longest = l
+		}
+	}
+	var bounds []string
+	for k, parts := 1, min(runtime.GOMAXPROCS(0), total/mergeSpanMin+1); k < parts; k++ {
+		if b := longest[k*len(longest)/parts]; len(bounds) == 0 || b > bounds[len(bounds)-1] {
+			bounds = append(bounds, b)
+		}
+	}
+	if len(bounds) == 0 {
+		return mergeRounds(slices.Clone(lists))
+	}
+	spans := make([][]string, len(bounds)+1)
+	var wg sync.WaitGroup
+	for k := range spans {
+		wg.Go(func() {
+			sub := make([][]string, 0, len(lists))
+			for _, l := range lists {
+				lo, hi := 0, len(l)
+				if k > 0 {
+					lo, _ = slices.BinarySearch(l, bounds[k-1])
+				}
+				if k < len(bounds) {
+					hi, _ = slices.BinarySearch(l, bounds[k])
+				}
+				if lo < hi {
+					sub = append(sub, l[lo:hi])
+				}
+			}
+			spans[k] = mergeRounds(sub)
+		})
+	}
+	wg.Wait()
+	return slices.Concat(spans...)
 }
 
-// RenderGeneration reports a cache generation for a literal owned by this
-// reader. The fixed dictionary cannot acquire names from classic storage.
-func (r *Reader) RenderGeneration(ctx context.Context, name string) (uint64, bool) {
-	if err := r.begin(ctx); err != nil {
-		return 0, false
+// mergeSpanMin is the fewest names worth a parallel span.
+const mergeSpanMin = 1 << 16
+
+// mergeRounds merges lists (which it reuses) in pairwise rounds.
+func mergeRounds(lists [][]string) []string {
+	for len(lists) > 1 {
+		next := lists[:0]
+		for i := 0; i < len(lists); i += 2 {
+			if i+1 == len(lists) {
+				next = append(next, lists[i])
+			} else {
+				next = append(next, mergeTwo(lists[i], lists[i+1]))
+			}
+		}
+		lists = next
 	}
-	defer r.mu.RUnlock()
-	_, found, err := r.snapshot.PackedID(r.group, name)
-	if err != nil || !found {
-		return 0, false
+	if len(lists) == 0 {
+		return nil
 	}
-	if r.live == nil {
-		return 0, true
-	}
-	generation, err := r.snapshot.(*v2core.Snapshot).LiveIntakeGeneration()
-	return generation, err == nil
+	return lists[0]
 }
 
-// VisitPolicies passes the admitted retention grids to quota accounting.
-func (r *Reader) VisitPolicies(ctx context.Context, visit func(string, sealrollup.Config) error) error {
-	if err := r.begin(ctx); err != nil {
+func mergeTwo(a, b []string) []string {
+	out := make([]string, 0, len(a)+len(b))
+	for len(a) > 0 && len(b) > 0 {
+		switch c := strings.Compare(a[0], b[0]); {
+		case c < 0:
+			out, a = append(out, a[0]), a[1:]
+		case c > 0:
+			out, b = append(out, b[0]), b[1:]
+		default:
+			out, a, b = append(out, a[0]), a[1:], b[1:]
+		}
+	}
+	return append(append(out, a...), b...)
+}
+
+// loadOwners pins publications without starting any directory work.
+func (r *Reader) loadOwners(ctx context.Context) ([]*generation, error) {
+	// Requests own these pins until their synchronous work or callback ends.
+	pins := make([]*generation, len(r.owners))
+	ok := false
+	defer func() {
+		if !ok {
+			releaseOwners(pins)
+		}
+	}()
+	for i := range r.owners {
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			g := r.owners[i].Load()
+			if g == nil {
+				break
+			}
+			if g.retain() {
+				pins[i] = g
+				break
+			}
+		}
+	}
+	ok = true
+	return pins, nil
+}
+
+func releaseOwners(pins []*generation) {
+	for _, g := range pins {
+		if g != nil {
+			g.release()
+		}
+	}
+}
+
+// Masked reports durable whole-name reset authority from the same pinned
+// publication as the data. A reset keeps masking classic history after resume.
+func (r *Reader) Masked(ctx context.Context, name string) (bool, error) {
+	_, masked, err := r.metadataWithMask(ctx, name, true)
+	if errors.Is(err, ErrNotFound) {
+		err = nil
+	}
+	return masked, err
+}
+
+// AwaitHydration fences find's projected names on their physical owners. With
+// no names (directory or negative lookup) it fences every owner. Exact render
+// and metadata requests validate only their requested immutable rows.
+func (r *Reader) AwaitHydration(ctx context.Context, names ...string) error {
+	pins, err := r.loadOwners(ctx)
+	if err != nil {
 		return err
 	}
-	defer r.mu.RUnlock()
-	return r.snapshot.VisitPolicies(ctx, func(policy v2core.ApplicationPolicy) error {
-		return visit(policy.Name, policy.Config())
-	})
+	defer releaseOwners(pins)
+	errs := make([]error, len(pins))
+	selected := make([]bool, len(pins))
+	for _, name := range names {
+		selected[OwnerFor(name, len(pins))] = true
+	}
+	var wg sync.WaitGroup
+	for i, g := range pins {
+		if g != nil && (len(names) == 0 || selected[i]) {
+			wg.Go(func() { errs[i] = g.inventory.AwaitHydration(ctx) })
+		}
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
