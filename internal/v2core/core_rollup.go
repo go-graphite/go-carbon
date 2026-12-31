@@ -72,6 +72,7 @@ type rollupCoverage struct {
 type coreRollups struct {
 	db          *pebble.DB // nil only for standalone, non-durable planner fixtures
 	identities  *PolicyCatalog
+	mounts      []partsformat.Descriptor // immutable copied coverage for first local writes
 	lanes       []rollupPlannerLane
 	parallelism int
 	expire      func(RollupPolicy, RollupMetadata, time.Time) bool
@@ -616,6 +617,17 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 		return coreSealPlan{}, errors.New("too many seal batches")
 	}
 	stages, metrics := r.stages[:0], r.stageMetrics[:0]
+	var mounted *headerCursor
+	if len(r.mounts) != 0 && view.Len() != 0 {
+		snapshot := r.db.NewSnapshot()
+		defer snapshot.Close()
+		it, err := snapshot.NewIter(rollupScanBounds())
+		if err != nil {
+			return coreSealPlan{}, err
+		}
+		mounted = newHeaderCursor(it, nil)
+		defer mounted.Close()
+	}
 
 	if dict == nil && len(r.unranked) > 0 && len(r.unranked)*rankSlack >= len(r.dense) {
 		r.renumber()
@@ -718,6 +730,11 @@ func (r *coreRollups) planParts(in coreSealInput) (coreSealPlan, error) {
 			}
 			if _, ok := r.pendingNames.Get(fp); ok {
 				return coreSealPlan{}, errors.New("canonical name has multiple pending IDs")
+			}
+			if mounted != nil {
+				if err := r.seedMount(mounted, m, &meta); err != nil {
+					return coreSealPlan{}, err
+				}
 			}
 			r.pendingNames.Put(fp, uint32(len(stages)))
 		}
@@ -1060,18 +1077,25 @@ func (r *coreRollups) recover(gc *sealedPartGC) (bool, error) {
 		return false, err
 	}
 	if copied {
+		r.mounts, err = readMounts(snapshot)
+		if err != nil {
+			return false, err
+		}
 		index, err := NewRollupSnapshot(context.Background(), snapshot, nil, r.identities, nil, 0)
 		if err != nil {
 			return false, err
 		}
 		for _, m := range index.metrics {
-			if index.moves[m] != nil && index.moves[m].copied && index.moves[m].authority == nil {
+			if index.moves[m] != nil && index.moves[m].copied && !index.moves[m].mounted && index.moves[m].authority == nil {
 				return false, errors.New("copied-part catalog requires live reducer and numeric identity adoption before writable open")
 			}
 		}
 		var scratch []slotCandidate
 		ctx := context.WithValue(context.Background(), rollupRecoveryScratchKey{}, &scratch)
 		for name, m := range index.metrics {
+			if move := index.moves[m]; move != nil && move.mounted && move.origin.Class == CopiedPart {
+				continue // mounted rows never become local reducer slots
+			}
 			// Validate the full copied record stream without accumulating records
 			// that the writable planner never uses.
 			if err := index.scanRecords(ctx, name, func(sealrollup.Record) error { return nil }); err != nil {

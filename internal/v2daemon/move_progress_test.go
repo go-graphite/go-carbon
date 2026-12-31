@@ -27,7 +27,7 @@ func moveProgressFixture(t *testing.T) (*MoveAdmin, *Store, *moveRecord) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	admin := NewMoveAdmin(root, store, func(_ int, run func() error) error { return run() })
-	m, e := admin.create(strings.Repeat("a", 64), 100, []MoveFileStatus{{Name: strings.Repeat("b", 64), Size: 9, Checksum: strings.Repeat("b", 64), State: "pending"}})
+	m, e := admin.create(strings.Repeat("a", 64), 100, []MoveFileStatus{{Name: strings.Repeat("b", 64), Size: 9, Checksum: strings.Repeat("b", 64), State: "pending"}}, false)
 	if e != nil {
 		t.Fatal(e)
 	}

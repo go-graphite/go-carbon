@@ -36,6 +36,7 @@ type partImport struct {
 	Pending    bool            `json:",omitempty"`
 	Owner      int             `json:",omitempty"`
 	Owners     int             `json:",omitempty"`
+	Mount      string          `json:",omitempty"`
 }
 
 type partOrigin struct {
@@ -230,38 +231,50 @@ func installCopiedPartVerified(ctx context.Context, db *pebble.DB, dir, path str
 	if err = ctx.Err(); err != nil {
 		return false, err
 	}
+	_, err = ingestCopiedPart(ctx, db, dir, path, key, value)
+	return err == nil, err
+}
+
+// ingestCopiedPart atomically adds the pinned immutable data and its binding.
+// The caller has verified the file and excluded conflicting scope identities.
+func ingestCopiedPart(ctx context.Context, db *pebble.DB, dir, path string, key, value []byte) (int64, error) {
+	var err error
 	if err = os.MkdirAll(dir, 0700); err != nil {
-		return false, err
+		return 0, err
 	}
 	stage, err := os.MkdirTemp(dir, ".move-install-")
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	defer os.RemoveAll(stage)
 	data := filepath.Join(stage, "data.sst")
 	if err = os.Link(path, data); err != nil {
-		return false, err
+		return 0, err
 	}
 	catalog := filepath.Join(stage, "catalog.sst")
 	f, err := vfs.Default.Create(catalog)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	w := sstable.NewWriter(objstorageprovider.NewFileWritable(f), sstable.WriterOptions{})
 	if err = w.Set(key, value); err != nil {
 		_ = w.Close()
-		return false, err
+		return 0, err
 	}
 	if err = w.Close(); err != nil {
-		return false, err
+		return 0, err
+	}
+	info, err := os.Stat(catalog)
+	if err != nil {
+		return 0, err
 	}
 	if err = ctx.Err(); err != nil {
-		return false, err
+		return 0, err
 	}
 	if err = db.Ingest([]string{data, catalog}); err != nil {
-		return false, fmt.Errorf("install copied part: %w", err)
+		return 0, fmt.Errorf("install copied part: %w", err)
 	}
-	return true, nil
+	return info.Size(), nil
 }
 
 // A valid transport checksum alone cannot certify archive/frontier semantics.

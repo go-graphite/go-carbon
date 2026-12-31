@@ -28,6 +28,7 @@ type RollupSnapshot struct {
 	sourceIdentities map[partOrigin]*PolicyCatalog
 	partOverrides    map[*snapshotMetric][]*readPartMetric
 	copiedLSMOnly    bool // the pinned manifest has no external parts
+	hasMounted       bool // the pinned manifest includes mounted coverage
 
 	snapshot       *pebble.Snapshot
 	directory      string
@@ -118,6 +119,7 @@ type snapshotMove struct {
 	origin    partOrigin
 	origins   map[partOrigin]sourceMetadata
 	copied    bool
+	mounted   bool
 	authority *moveAuthority
 }
 
@@ -372,6 +374,16 @@ func (s *RollupSnapshot) LookupMetadata(name string) (RollupPolicy, RollupMetada
 	}
 	policy, meta := m.latest.metadataForName(name)
 	return policy, meta, true
+}
+
+// MountedDonorOnly reports whether metadata still belongs to the mounted
+// stream. The receiver's first pending write starts its own ID and frontier.
+func (s *RollupSnapshot) MountedDonorOnly(name string) bool {
+	if s == nil || !s.hasMounted {
+		return false
+	}
+	m := s.moves[s.metrics[name]]
+	return m != nil && m.mounted && m.origin.Class == CopiedPart
 }
 
 // MatchesName checks a pending identity against the request's exact name.
@@ -1287,6 +1299,8 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 			out.parts[scopeID] = part
 			out.routes[partRoute{part.key.Group, part.key.VShard}] = append(out.routes[partRoute{part.key.Group, part.key.VShard}], part)
 			out.directoryBytes += int64(unsafe.Sizeof(readPart{}) + uintptr(len(scopeID)) + 64)
+			mounted := part.imported != nil && part.imported.Mount != ""
+			out.hasMounted = out.hasMounted || mounted
 			for name, p := range part.metrics {
 				m := out.metrics[name]
 				if m == nil {
@@ -1299,6 +1313,9 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 					return nil, errors.New("inconsistent rollup identity/policy")
 				}
 				out.moves[m].copied = out.moves[m].copied || p.part.origin.Class == CopiedPart
+				if mounted {
+					out.moves[m].mounted = true
+				}
 				old, seen := out.moves[m].origins[p.part.origin]
 				if seen && old.ID != p.id {
 					return nil, errors.New("source changed numeric metric identity")
