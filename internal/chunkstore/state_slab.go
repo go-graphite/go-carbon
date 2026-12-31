@@ -536,7 +536,11 @@ func decodeStateRecord(rec []byte) *metricState {
 var emptyStateKeys = []byte{0, 0, 0, 0, 8, 0, 0, 0}
 
 func encodeStateKeys(keys map[string][]byte, complete map[string]bool) []byte {
-	names := make([]string, 0, len(keys)+len(complete))
+	var scratch [32]string
+	names := scratch[:0]
+	if count := len(keys) + len(complete); count > cap(names) {
+		names = make([]string, 0, count)
+	}
 	for k := range keys {
 		names = append(names, k)
 	}
