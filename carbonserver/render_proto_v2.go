@@ -8,8 +8,6 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-var renderProtoV2LittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
-
 func renderProtoV2DelimitedSize(n int) int {
 	return 1 + protowire.SizeBytes(n)
 }
@@ -59,32 +57,23 @@ func marshalRenderProtoV2(metrics []response, wireSize int) []byte {
 			out = protowire.AppendVarint(out, uint64(n))
 			start = len(out)
 			out = out[:start+n]
-			writeRenderProtoV2Values(r.Values, packed, out[start:], renderProtoV2LittleEndian)
+			writeRenderProtoV2Values(r.Values, packed, out[start:])
 		}
 	}
 	return out
 }
 
-// The absence bytes come from a fresh zeroed buffer. NaNs are represented by
-// positive zero in values, with the corresponding absence byte set to one.
-func writeRenderProtoV2Values(values []float64, packed, absent []byte, littleEndian bool) {
-	if littleEndian {
-		// Fixed64 protobuf fields have the same byte order as native float64
-		// on little-endian hosts. Only the copy is patched for absent points.
-		copy(packed, unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(values))), len(packed)))
-		for i, v := range values {
-			if math.IsNaN(v) {
-				binary.LittleEndian.PutUint64(packed[i*8:], 0)
-				absent[i] = 1
-			}
-		}
-		return
-	}
+// Both output slices are freshly zeroed. Leave the fixed64 zero for NaNs
+// and the absence byte zero for present values.
+func writeRenderProtoV2Values(values []float64, packed, absent []byte) {
+	// Group the packed bytes into fixed64 slots with byte alignment.
+	slots := unsafe.Slice((*[8]byte)(unsafe.Pointer(unsafe.SliceData(packed))), len(packed)/8)[:len(values)]
+	absent = absent[:len(values)]
 	for i, v := range values {
 		if math.IsNaN(v) {
-			v = 0
 			absent[i] = 1
+		} else {
+			binary.LittleEndian.PutUint64(slots[i][:], math.Float64bits(v))
 		}
-		binary.LittleEndian.PutUint64(packed[i*8:], math.Float64bits(v))
 	}
 }
