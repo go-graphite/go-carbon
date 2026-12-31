@@ -838,9 +838,7 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 			}
 			if record.Slot >= first && record.Slot < last && meta.recordVisible(seq, record.Order) {
 				if versions && s.hasCopied {
-					var err error
-					record, err = moveVersionRecord(record, part.part.imported)
-					if err != nil {
+					if err := moveVersionRecord(&record, part.part.imported); err != nil {
 						return err
 					}
 				}
