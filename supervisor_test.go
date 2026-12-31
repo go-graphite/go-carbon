@@ -11,8 +11,12 @@ import (
 const testWorkerEnv = "GO_CARBON_TEST_SUPERVISED_MODE"
 const testWorkerGateEnv = "GO_CARBON_TEST_SUPERVISED_GATE"
 
-// TestMain lets the test binary act as the supervised worker.
+// TestMain lets the test binary act as the daemon or a supervised worker.
 func TestMain(m *testing.M) {
+	if os.Getenv(testDaemonEnv) == "1" {
+		main()
+		return
+	}
 	if mode := os.Getenv(testWorkerEnv); mode != "" && os.Getenv(supervisedEnv) != "" {
 		release, err := supervisedRelease()
 		if err != nil || release == nil || os.Getenv(supervisedEnv) != "" {

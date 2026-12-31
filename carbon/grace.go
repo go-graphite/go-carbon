@@ -68,7 +68,7 @@ func (app *App) DumpStop() (err error) {
 		app.stopAll()
 		return nil
 	}
-	if app.Config.promReadOnly() {
+	if app.Config.PrometheusReadOnly() {
 		if app.Carbonserver != nil {
 			return app.Carbonserver.Stop()
 		}
@@ -702,7 +702,7 @@ func readHandoffPath(conf *Config) string { return path.Join(conf.Dump.Path, "re
 // offers it. Call it as early as possible after parsing the config: a stopping
 // instance waits only handoff.RegisterTimeout before closing its listener.
 func (app *App) RegisterReadHandoff() {
-	if !app.Config.promReadOnly() && app.Config.Dump.Path != "" && app.Config.Carbonserver.Enabled {
+	if !app.Config.PrometheusReadOnly() && app.Config.Dump.Path != "" && app.Config.Carbonserver.Enabled {
 		app.handoffClaim = handoff.Register(readHandoffPath(app.Config))
 	}
 }

@@ -74,7 +74,8 @@ type promQueryConfig struct {
 	AuxiliaryEnabled bool   `toml:"auxiliary-enabled"`
 }
 
-func (cfg *Config) promReadOnly() bool {
+// PrometheusReadOnly reports whether this daemon runs the dedicated Prometheus reader.
+func (cfg *Config) PrometheusReadOnly() bool {
 	return cfg.V2 != nil && cfg.V2.Enabled && cfg.V2.PromReadOnly
 }
 
@@ -123,7 +124,7 @@ func validateV2Config(cfg *Config) error {
 		options.CacheShards <= 1 && options.SelectWorkers == 0 && options.RowReadBytes == 0 && options.LabelResidentBytes == 0 {
 		return nil
 	}
-	if !cfg.promReadOnly() {
+	if !cfg.PrometheusReadOnly() {
 		return errors.New("v2 requires both enabled and prom-read-only")
 	}
 	hasHistory := v.PromHistory != nil && len(v.PromHistory.Tenants) != 0

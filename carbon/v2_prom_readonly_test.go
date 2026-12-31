@@ -40,7 +40,7 @@ func TestClassicConfigWithoutPromReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if optOut.promReadOnly() || len(optOut.unknownKeys) != 0 {
+	if optOut.PrometheusReadOnly() || len(optOut.unknownKeys) != 0 {
 		t.Fatalf("explicit opt-out selected v2 or had unknown keys (%v)", optOut.unknownKeys)
 	}
 	optOut.V2 = nil

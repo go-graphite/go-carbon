@@ -50,7 +50,7 @@ out-of-order-time-window = "1m"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.PrometheusWritable() || cfg.promReadOnly() || len(cfg.unknownKeys) != 0 ||
+	if !cfg.PrometheusWritable() || cfg.PrometheusReadOnly() || len(cfg.unknownKeys) != 0 ||
 		cfg.V2.Prometheus.TenantHeader != "X-Test-Tenant" || cfg.V2.Prometheus.MaxMessageSize != 1048576 ||
 		cfg.V2.Prometheus.MaxLabels != 100 {
 		t.Fatalf("unexpected writable config: %+v, unknown keys %v", cfg.V2, cfg.unknownKeys)

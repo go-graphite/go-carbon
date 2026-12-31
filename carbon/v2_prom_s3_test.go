@@ -79,7 +79,7 @@ sample = "` + strings.Repeat("12", 32) + `"
 				t.Fatal(err)
 			}
 			options := cfg.V2.PromPartsS3.readerConfig()
-			if !cfg.promReadOnly() || options.Bucket != "example-metrics" || options.Client.Region != "us-east-1" ||
+			if !cfg.PrometheusReadOnly() || options.Bucket != "example-metrics" || options.Client.Region != "us-east-1" ||
 				!options.Client.PathStyle || options.ConcurrentGets != 4 || options.StartupTimeout != 4*time.Minute ||
 				options.RequestTimeout != 20*time.Second || options.Manifests["sample"] != strings.Repeat("12", 32) {
 				t.Fatalf("unexpected S3 config: %+v", options)
